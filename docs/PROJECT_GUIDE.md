@@ -770,7 +770,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `status` / `diagnose` | 无 | 状态/诊断查询，返回结构化字典 |
 | `version` / `sn` / `ftype` | 无 | 版本 / 出厂 SN / 文件类型支持 |
 | `model_info` / `sys_time_info` | 无 | 机型与运行时间（结构化字典） |
-| `play` / `suspend` / `resume` / `abort` | `path`（play） | 加工控制 |
+| `play` / `suspend` / `resume` / `abort` | `path`（play；`local_path` 可选，先上传本地文件到设备再加工） | 加工控制 |
 | `estop` / `hold` / `resume_hold` | 无 | 急停 / 暂停 / 解除暂停 |
 | `unlock` / `reset` / `home` | 无 | 解除锁定（$X）/ 重启 MCU / 归零（$H） |
 | `jog` | `axis`、`distance` | 点动轴（G91G0） |
@@ -795,7 +795,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `do_margin` | `x`,`y`（`scan_margin`+`xmax`,`ymax` 可选） | 扫描加工边界（M495…P1/CiDj） |
 | `do_zprobe` | `x`,`y`,`probe_x`,`probe_y` | Z 轴高度探测（M495…OiFj） |
 | `do_leveling` | `x`,`y`,`width`,`height`,`x_points`,`y_points`,`clearance` | 自动调平（M495…O0F0AaBbIiJjHh） |
-| `config_and_run` | `path`,`x`,`y` + 可选 scan_margin/z_probe/leveling 组 | buffer 预置 + play（Config and Run，规约 3.5） |
+| `config_and_run` | `path`,`x`,`y` + 可选 `local_path`（先上传本地文件）与 scan_margin/z_probe/leveling 组 | buffer 预置 + play（Config and Run，规约 3.5） |
 | `sync_time` / `query_time` | `timestamp` 可选 | 时间同步 / 查询机器时间 |
 | `config_set` / `config_get` / `config_restore` / `config_default` | `key`,`value`（set/get） | Config 参数读写与恢复（规约 2.7） |
 | `list_files` / `mkdir` / `remove` / `rename` | `path` / `src`,`dst` | SD 卡目录管理 |
@@ -1111,6 +1111,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | POST | `/api/manual/carvera/execute` | 用保存的 Carvera 配置执行任意设备操作（body `{"operation", "params"}`）；连接常驻复用（`_manual_carvera()`），配置变更自动重建，仿真状态在指令间保持 |
 | POST | `/api/manual/carvera/disconnect` | 断开手动控制常驻连接 |
 | GET | `/api/protocols/carvera/files?path=` | 列出设备文件（限 `/sd` 下），返回带完整路径的条目，供流程编辑器文件下拉与手动控制共用 |
+| GET | `/api/local-files?path=` | 浏览工作站文件系统：空路径列盘符（Windows）或根目录，目录在前排序、上限 500 条；文件下载/上传的本地路径选择弹窗数据源 |
 
 ### 报告 API
 
@@ -1197,7 +1198,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - 当前产品：`#unit-sn`、`#unit-model`、`#unit-station` 等。
 - 操作员：`#operator-input`，只读展示当前登录账号，后端启动运行时强制使用会话用户名。
 - 开始与清空：`#start-test`、`#reset-test`。
-- 最近报告：`#recent-reports`。
+- 最近报告：`#recent-reports-select` 下拉框紧凑展示（编号 · SN · 结果 · 时间）+「查看报告」按钮。
 
 扫码枪通常模拟键盘输入，因此结束符配置为 Enter 后可以直接提交表单，不需要额外扫码枪 SDK。
 
@@ -1329,7 +1330,7 @@ UTC 时间转本地时间；毫秒根据大小显示为 ms 或秒。
 
 ### `loadDashboard()`
 
-读取统计和最近报告，更新指标卡及最近报告表格。
+读取统计和最近报告，更新指标卡；最近报告填充到下拉框，选中后点「查看报告」打开详情。
 
 ### `loadScripts()`
 
@@ -1450,6 +1451,10 @@ UTC 时间转本地时间；毫秒根据大小显示为 ms 或秒。
 ### 单步调试（`openDebugModal()` / `startDebugRun()` / `renderDebugRun()` / `sendDebugCommand()`）
 
 流程编排工具栏「单步调试」打开弹窗：勾选断点测试项后以 `debug.breakpoints` 调 `POST /api/test-runs` 创建调试运行；轮询运行详情渲染暂停横幅、逐项状态（断点圆点）、变量快照，「继续/单步/中止」调 `POST /api/test-runs/{id}/debug`；关闭未结束的调试会先确认并中止，避免暂停的运行一直占用工位。
+
+### 工作站文件浏览弹窗（`openLocalFilePicker()` / `loadLocalFiles()` / `openParamLocalPicker()`）
+
+文件下载/上传的 `local_path` 参数旁渲染「浏览…」按钮（`localPicker: "open"|"save"` 标记在 `carveraParamSpecs`）：`open` 模式点选文件、`save` 模式进入目标文件夹后确认文件名，选中真实绝对路径回填输入框并触发既有写回委托。数据来自 `GET /api/local-files`；React 画布编辑器经 `window.PilotLocalFilePicker.open()` 复用同一弹窗。
 
 ## 8.8 通讯配置函数
 

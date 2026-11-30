@@ -400,36 +400,69 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 }
 
 /* ---- Carvera 手动控制页 ---- */
-.manual-layout { display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 18px; align-items: start; }
-.manual-status-card, .manual-log-card { padding: 19px; }
-.manual-log-card { grid-column: 1; }
-.manual-command-card { grid-row: span 2; padding: 19px; }
+.manual-layout { display: grid; grid-template-columns: 400px minmax(0, 1fr); gap: 18px; align-items: start; }
+/* min-width:0：日志/JSON 里的超长无空格报文不得把卡片顶破（grid 项目默认 min-width:auto 会溢出轨道） */
+.manual-control-card, .manual-command-card, .manual-log-card { min-width: 0; padding: 19px; }
 .manual-estop { background: var(--red); box-shadow: 0 3px 8px rgba(206, 72, 72, .25); }
+.manual-updated { align-self: center; color: var(--muted); font-size: 9px; }
 .manual-status { display: grid; gap: 12px; }
-.manual-state-line { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 11px; color: var(--text); }
-.manual-axes { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
-.manual-axes-head { display: contents; font-size: 9px; color: var(--muted); }
-.manual-axes-head strong, .manual-axes-head small { font-weight: 400; }
-.manual-axes > div:not(.manual-axes-head) { display: grid; gap: 2px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: #f8fbfb; }
-.manual-axes span { font-size: 9px; color: var(--muted); }
-.manual-axes strong { font-size: 12px; }
-.manual-axes small { font-size: 9px; color: var(--muted); }
-.manual-raw pre, .code-view { margin-top: 7px; padding: 10px; max-height: 260px; overflow: auto; background: #f5f8f8; border-radius: 6px; white-space: pre-wrap; font: 10px/1.6 Consolas, monospace; color: #4c6165; }
-.manual-jog { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
-.jog-axis { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
-.jog-axis-name { flex: 1; font-size: 12px; font-weight: 700; color: var(--sidebar); }
-.jog-axis .btn { min-width: 38px; }
+
+/* 状态面板：大字状态 + 进度条 + 坐标表 + 信息芯片 */
+.manual-state-hero { display: grid; gap: 9px; padding: 14px 16px; border-radius: 10px; background: #f3f6f8; }
+.manual-state-hero strong { font-size: 22px; letter-spacing: 1.5px; color: var(--sidebar); }
+.manual-state-hero.run { background: var(--green-soft); }
+.manual-state-hero.run strong { color: var(--green); }
+.manual-state-hero.fail { background: var(--red-soft); }
+.manual-state-hero.fail strong { color: var(--red); }
+.manual-state-hero small { color: var(--muted); font-size: 10px; }
+.manual-progress { height: 6px; overflow: hidden; border-radius: 3px; background: rgba(20, 43, 58, .08); }
+.manual-progress i { display: block; height: 100%; border-radius: 3px; background: var(--primary); transition: width .4s ease; }
+.manual-coords { width: 100%; border-collapse: collapse; }
+.manual-coords th { padding: 4px 8px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 9px; font-weight: 400; text-align: right; }
+.manual-coords td { padding: 6px 8px; border-bottom: 1px solid #eef2f4; font: 12px Consolas, monospace; text-align: right; }
+.manual-coords th:first-child, .manual-coords td:first-child { text-align: left; }
+.manual-coords td:first-child { color: var(--sidebar); font-family: inherit; font-weight: 700; }
+.manual-coords tbody tr:last-child td { border-bottom: 0; }
+.manual-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.manual-chips span { padding: 4px 10px; border: 1px solid var(--border); border-radius: 20px; background: #f8fbfb; color: var(--muted); font-size: 10px; }
+.manual-chips strong { color: var(--text); font-weight: 600; }
+.manual-raw pre, .code-view { margin-top: 7px; padding: 10px; max-height: 260px; overflow: auto; background: #f5f8f8; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font: 10px/1.6 Consolas, monospace; color: #4c6165; }
+
+/* 点动与快捷操作：与状态同卡，分隔线区分 */
+.manual-jog-divider { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 16px 0 12px; padding-top: 14px; border-top: 1px solid var(--border); }
+.manual-jog-divider > span { font-size: 12px; font-weight: 700; color: var(--sidebar); }
 .manual-jog-step { display: flex; align-items: center; gap: 8px; font-size: 10px; color: var(--muted); }
-.manual-jog-step select { padding: 4px 8px; }
-.manual-group { margin-bottom: 16px; }
-.manual-group h3 { margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border); font-size: 11px; color: var(--sidebar); }
-.manual-command { display: flex; align-items: flex-end; gap: 10px; padding: 6px 0; border-bottom: 1px dashed #eef2f4; }
-.manual-command-label { flex: 0 0 168px; font-size: 11px; color: var(--text); }
-.manual-command-fields { flex: 1; display: flex; flex-wrap: wrap; gap: 8px; }
-.manual-command-fields label { display: grid; gap: 3px; font-size: 9px; color: var(--muted); }
-.manual-command-fields input, .manual-command-fields select { min-width: 130px; padding: 5px 8px; font-size: 11px; }
-.manual-log { min-height: 180px; max-height: 420px; overflow: auto; margin: 0; padding: 12px; background: #10222e; border-radius: 8px; color: #b9d4d2; white-space: pre-wrap; font: 10px/1.7 Consolas, monospace; }
-@media (max-width: 1200px) { .manual-layout { grid-template-columns: 1fr; } .manual-command-card { grid-row: auto; } }
+.manual-jog-step label { margin: 0; }
+.manual-jog-step select { padding: 4px 8px; width: auto; }
+.manual-jog { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+.jog-axis { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: #f8fbfb; }
+.jog-axis-name { flex: 1; font-size: 13px; font-weight: 700; color: var(--sidebar); }
+.jog-axis .btn { min-width: 42px; font-size: 14px; }
+.manual-quick { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px dashed var(--border); }
+
+/* 执行日志：页底普通卡片（不吸底、不自动弹出），即时反馈走 toast，可折叠 */
+.manual-log-card { grid-column: 1 / -1; }
+.manual-log-actions { display: flex; gap: 12px; }
+.manual-log { min-height: 70px; max-height: 160px; overflow: auto; margin: 0; padding: 12px; background: #10222e; border-radius: 8px; color: #b9d4d2; white-space: pre-wrap; overflow-wrap: anywhere; font: 10px/1.7 Consolas, monospace; }
+.manual-log-card.collapsed .manual-log { display: none; }
+
+/* 指令区：分组页签 + 搜索 + 单组列表 */
+.manual-command-card { min-height: 420px; }
+.manual-filter { width: 230px; padding: 6px 11px; font-size: 11px; }
+.manual-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.manual-tab { padding: 6px 13px; border: 1px solid var(--border); border-radius: 20px; background: #fff; color: var(--text); font-size: 11px; cursor: pointer; }
+.manual-tab small { margin-left: 5px; color: var(--muted); }
+.manual-tab:hover { border-color: var(--primary); }
+.manual-tab.active { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-dark); font-weight: 600; }
+.manual-group h3 { margin: 12px 0 6px; font-size: 11px; color: var(--sidebar); }
+.manual-command { display: flex; align-items: flex-end; gap: 12px; padding: 8px 0; border-bottom: 1px dashed #eef2f4; }
+.manual-command:last-child { border-bottom: 0; }
+.manual-command-label { flex: 0 0 185px; padding-bottom: 6px; font-size: 12px; color: var(--text); }
+.manual-command-fields { flex: 1; display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.manual-command-fields label { display: grid; gap: 3px; font-size: 10px; color: var(--muted); }
+.manual-command-fields input, .manual-command-fields select { min-width: 150px; padding: 6px 9px; font-size: 12px; }
+.manual-command .btn { margin-bottom: 1px; }
+@media (max-width: 1200px) { .manual-layout { grid-template-columns: 1fr; } }
 
 /* ---- 流程单步调试弹窗 ---- */
 .debug-modal { max-width: 640px; }
@@ -438,6 +471,8 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .debug-breakpoints > label { display: block; margin-bottom: 7px; font-size: 10px; color: var(--muted); }
 .debug-breakpoint-list { display: grid; gap: 6px; max-height: 260px; overflow: auto; }
 .debug-breakpoint-item { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; font-size: 11px; cursor: pointer; }
+/* 复选框不受全局 input{width:100%} 影响，保持自适应宽度 */
+.debug-breakpoint-item input[type="checkbox"] { width: auto; flex: 0 0 auto; margin: 0; }
 .debug-breakpoint-item small { margin-left: auto; color: var(--muted); font-size: 9px; }
 .debug-bp-dot { flex: 0 0 9px; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid #c6d2d8; background: transparent; }
 .debug-breakpoint-item input:checked + .debug-bp-dot, .debug-bp-dot.on { border-color: var(--red); background: var(--red); }
@@ -453,3 +488,138 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .debug-vars { margin-bottom: 14px; }
 .debug-vars > label { display: block; margin-bottom: 5px; font-size: 10px; color: var(--muted); }
 .debug-vars pre { max-height: 180px; }
+
+/* ---- 工作站文件浏览弹窗（下载/上传本地路径选择） ---- */
+.local-file-modal { display: flex; flex-direction: column; max-width: 620px; max-height: calc(100vh - 90px); }
+.local-file-modal .card-header { flex-shrink: 0; }
+.local-file-bar { display: flex; flex-shrink: 0; align-items: center; gap: 10px; margin-bottom: 10px; padding: 0 20px; }
+.local-file-path { overflow: hidden; color: var(--muted); font: 11px Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.local-file-list { display: grid; flex: 1; gap: 4px; min-height: 160px; margin: 0 20px 12px; overflow: auto; }
+.local-file-entry { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; background: #fff; cursor: pointer; text-align: left; }
+.local-file-entry:hover { border-color: var(--primary); background: var(--primary-soft); }
+.local-file-kind { flex: 0 0 40px; color: var(--muted); font-size: 9px; }
+.local-file-entry.dir .local-file-kind { color: var(--primary-dark); font-weight: 700; }
+.local-file-entry-name { flex: 1; overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.local-file-entry small { color: var(--muted); font-size: 9px; }
+.local-file-save-row { display: flex; flex-shrink: 0; gap: 10px; margin-bottom: 10px; padding: 0 20px; }
+.local-file-save-row input { flex: 1; }
+.local-file-tip { flex-shrink: 0; margin: 0; padding: 0 20px 16px; color: var(--muted); font-size: 9px; }
+.local-pick-wrap { display: flex; gap: 6px; align-items: center; }
+.local-pick-wrap input { flex: 1; min-width: 0; }
+.local-pick-btn { flex: 0 0 auto; white-space: nowrap; }
+
+/* ==== 全局可读性与舒适度优化（覆盖前文过小的字号，保持布局不变） ==== */
+/* 通用控件 */
+label { font-size: 12.5px; }
+.btn { font-size: 12.5px; padding: 9px 16px; }
+.btn-small { font-size: 11.5px; padding: 7px 12px; }
+.btn-large { font-size: 14px; }
+.btn-large kbd { font-size: 10px; }
+.text-button { font-size: 12px; }
+.icon-button { width: 28px; height: 28px; font-size: 12.5px; }
+.badge { font-size: 10.5px; padding: 4px 9px; }
+.eyebrow { font-size: 10px; letter-spacing: 1.4px; }
+.count-badge { font-size: 11px; }
+.empty-row { font-size: 12px; }
+
+/* 侧边栏 */
+.brand small { font-size: 9px; }
+.station-online { font-size: 11px; }
+.nav-item span { font-size: 14px; }
+.nav-item small { font-size: 10px; }
+.user-session strong { font-size: 11.5px; }
+.user-session small { font-size: 9px; }
+.user-session button { font-size: 10px; }
+.sidebar-footer { font-size: 10px; }
+.server-state { font-size: 11px; }
+
+/* 顶栏 */
+.topbar p { font-size: 13px; }
+.topbar-right { font-size: 12px; }
+.env-badge { font-size: 9px; }
+.role-badge { font-size: 10.5px; }
+
+/* 指标卡与执行台 */
+.metric-card > span { font-size: 12px; }
+.metric-card small { font-size: 11px; }
+.script-picker label { font-size: 11px; }
+.script-picker select { font-size: 13px; }
+.banner-cell span { font-size: 10px; }
+.banner-flow small { font-size: 11px; }
+.scan-zone form > label { font-size: 12px; }
+.scan-feedback { font-size: 12px; }
+.sequence-heading span:not(.badge) { font-size: 11px; }
+.status-ring span { font-size: 12px; }
+.unit-status p { font-size: 12px; }
+.unit-details > div { font-size: 11.5px; padding: 9px 0; }
+.operator-field input { font-size: 12.5px; }
+.mes-state { font-size: 10.5px; }
+.mes-state strong { font-size: 10.5px; }
+.shortcut-tip { font-size: 10px; }
+
+/* 表格：更大的字号、行高与悬浮反馈 */
+.data-table th { font-size: 11px; padding: 12px 16px; }
+.data-table td { font-size: 12.5px; padding: 13px 16px; }
+.data-table tbody tr:hover { background: #f5fafa; }
+.item-message { font-size: 10.5px; }
+.sn-secondary { font-size: 10.5px; }
+
+/* 流程编排 */
+.page-toolbar p { font-size: 12.5px; }
+.script-list-item strong { font-size: 12.5px; }
+.script-list-item span { font-size: 10.5px; }
+.script-list-item small { font-size: 10px; }
+.script-group-code { font-size: 12.5px; }
+.script-group summary small { font-size: 10.5px; }
+.script-group-add { font-size: 10.5px; }
+.script-group-empty { font-size: 10.5px; }
+.version-box span { font-size: 10.5px; }
+.editor-section-heading p { font-size: 11.5px; }
+.step-number { font-size: 11px; }
+.step-header strong { font-size: 13px; }
+.step-header .step-protocol-label { font-size: 10.5px; }
+.action-field textarea { font-size: 11.5px; }
+.advanced-editor textarea { font-size: 12px; }
+
+/* 通讯配置 / MES / 账号 */
+.config-section-title h3 { font-size: 13px; }
+.config-section-title p { font-size: 11px; }
+.protocol-description { font-size: 12px; }
+.role-summary p { font-size: 11.5px; }
+.field small, .config-grid small { font-size: 10.5px; }
+
+/* 报告弹窗 */
+.report-head p { font-size: 11.5px; }
+.assertion-detail { font-size: 10.5px; }
+
+/* 手动控制页 */
+.manual-group h3 { font-size: 12px; }
+.manual-command-label { font-size: 12.5px; }
+.manual-command-fields label { font-size: 11px; }
+.manual-command-fields input, .manual-command-fields select { font-size: 12.5px; }
+.manual-tab { font-size: 12px; }
+.manual-filter { font-size: 12px; }
+.manual-chips span { font-size: 11px; }
+.manual-coords th { font-size: 10.5px; }
+.manual-coords td { font-size: 12.5px; }
+.manual-state-hero small { font-size: 11px; }
+.manual-log { font-size: 11px; }
+.manual-jog-step { font-size: 11px; }
+.manual-updated { font-size: 10px; }
+.jog-axis-name { font-size: 13.5px; }
+
+/* 调试与文件弹窗 */
+.debug-tip { font-size: 11px; }
+.debug-breakpoint-item { font-size: 12px; }
+.debug-steps li { font-size: 12px; }
+.debug-banner { font-size: 12.5px; }
+.local-file-entry-name { font-size: 12px; }
+.local-file-kind { font-size: 10px; }
+.local-file-entry small { font-size: 10px; }
+.local-file-tip { font-size: 10.5px; }
+.local-file-path { font-size: 12px; }
+
+/* 执行台最近报告：下拉框紧凑展示 */
+.recent-reports-bar { display: flex; gap: 10px; padding: 4px 0 2px; }
+.recent-reports-bar select { flex: 1; min-width: 0; font-size: 12.5px; }
+.recent-reports-bar .btn { flex-shrink: 0; }

@@ -213,16 +213,12 @@ async function loadDashboard() {
     $("#metric-failed").textContent = data.failed;
     $("#metric-pass-rate").textContent = data.today ? `${(data.today_passed / data.today * 100).toFixed(1)}%` : "—";
     $("#metric-today-pass").textContent = `${data.today_passed} 项通过`;
-    $("#recent-reports").innerHTML = data.recent_reports.length ? data.recent_reports.map((report) => `
-      <tr>
-        <td><span class="sn-primary">${escapeHtml(report.report_no)}</span></td>
-        <td><span class="sn-primary">${escapeHtml(report.sn)}</span></td>
-        <td>${escapeHtml(report.product_model)}</td>
-        <td>${escapeHtml(formatTime(report.finished_at))}</td>
-        <td>${statusBadge(report.status)}</td>
-        <td>${statusBadge(report.mes_status)} <span class="sn-secondary">${mesStatusText(report.mes_status)}</span></td>
-        <td><button class="text-button" data-report-id="${escapeHtml(report.id)}">查看</button></td>
-      </tr>`).join("") : '<tr><td colspan="7" class="empty-row">暂无报告，扫描 SN 开始第一台产品测试</td></tr>';
+    // 最近报告用下拉框紧凑展示（编号 · SN · 结果 · 时间），选中后点“查看报告”打开详情
+    const select = $("#recent-reports-select");
+    select.innerHTML = data.recent_reports.length ? data.recent_reports.map((report) =>
+      `<option value="${escapeHtml(report.id)}">${escapeHtml(report.report_no)} · ${escapeHtml(report.sn)} · ${report.status === "PASS" ? "合格" : "不合格"} · ${escapeHtml(formatTime(report.finished_at))}</option>`,
+    ).join("") : '<option value="">暂无报告，扫描 SN 开始第一台产品测试</option>';
+    $("#view-recent-report").disabled = !data.recent_reports.length;
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -655,7 +651,10 @@ const carveraLevelingParams = [
   { key: "clearance", label: "Clearance Height", number: true },
 ];
 const carveraParamSpecs = {
-  play: [{ key: "path", label: "G 代码路径（设备端，如 /sd/gcodes/a.nc）", picker: "file" }],
+  play: [
+    { key: "path", label: "G 代码路径（设备端，如 /sd/gcodes/a.nc）", picker: "file" },
+    { key: "local_path", label: "本地 G 代码（可选，选择后先上传到设备）", localPicker: "open" },
+  ],
   jog: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "distance", label: "步长（带符号，非 0）", number: true }],
   set_work_position: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "value", label: "工作坐标值", number: true }],
   set_work_origin: [{ key: "x", label: "工作原点 X", number: true }, { key: "y", label: "工作原点 Y", number: true }],
@@ -693,6 +692,7 @@ const carveraParamSpecs = {
   do_leveling: [...carveraXYParams, ...carveraLevelingParams],
   config_and_run: [
     { key: "path", label: "G 代码路径（设备端）", picker: "file" },
+    { key: "local_path", label: "本地 G 代码（可选，选择后先上传到设备）", localPicker: "open" },
     ...carveraXYParams,
     { key: "scan_margin", label: "扫描加工边界", bool: true },
     { key: "xmax", label: "X 最大值（扫描时）", number: true },
@@ -713,8 +713,8 @@ const carveraParamSpecs = {
   wifi_connect: [{ key: "ssid", label: "热点名称" }, { key: "password", label: "密码" }],
   config_set: [{ key: "key", label: "参数键名" }, { key: "value", label: "参数值" }],
   config_get: [{ key: "key", label: "参数键名" }],
-  download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径" }],
-  upload_file: [{ key: "local_path", label: "本地文件路径" }, { key: "path", label: "设备保存路径" }],
+  download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径", localPicker: "save" }],
+  upload_file: [{ key: "local_path", label: "本地文件路径", localPicker: "open" }, { key: "path", label: "设备保存路径" }],
   discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }],
   raw: [{ key: "command", label: "原始指令文本" }],
 };
@@ -775,7 +775,11 @@ function carveraParamField(spec, params, si, ai) {
   }
   const type = spec.number ? "number" : "text";
   const picker = spec.picker ? ` list="carvera-file-options" data-file-picker="${spec.picker}"` : "";
-  return `<div class="action-field"><label>${escapeHtml(spec.label)}</label><input type="${type}" step="any" ${attrs} data-param-type="${type}"${picker} value="${escapeHtml(value ?? "")}"></div>`;
+  const browse = spec.localPicker
+    ? `<button type="button" class="btn btn-small btn-secondary local-pick-btn" data-local-pick="${spec.localPicker}" title="打开工作站文件夹选择">浏览…</button>`
+    : "";
+  const input = `<input type="${type}" step="any" ${attrs} data-param-type="${type}"${picker} value="${escapeHtml(value ?? "")}">`;
+  return `<div class="action-field"><label>${escapeHtml(spec.label)}</label>${browse ? `<div class="local-pick-wrap">${input}${browse}</div>` : input}</div>`;
 }
 
 /** Carvera 文件下拉：聚焦带 data-file-picker 的输入框时，按当前路径的目录部分加载设备文件到共享 datalist。 */
@@ -2105,6 +2109,7 @@ const manualOpGroups = [
 ];
 
 let manualPollTimer = null;
+let manualActiveTab = manualOpGroups[0].title;
 
 /** 进入手动控制页：渲染一次指令面板并开始状态轮询；离开页面停止轮询。 */
 function startManualPage() {
@@ -2122,17 +2127,46 @@ function stopManualPage() {
   manualPollTimer = null;
 }
 
-/** 渲染点动面板与全部指令分组；每条指令一行：参数输入 + 执行按钮。 */
+/** 渲染点动/快捷操作、分组页签与当前指令列表。 */
 function renderManualCommands() {
+  renderManualJog();
+  renderManualTabs();
+  renderManualCommandList();
+}
+
+/** 点动面板（X/Y/Z/A ±）与常用无参指令的快捷按钮。 */
+function renderManualJog() {
   $("#manual-jog").innerHTML = ["X", "Y", "Z", "A"].map((axis) => `
     <div class="jog-axis"><span class="jog-axis-name">${axis}</span>
       <button class="btn btn-secondary" data-manual-jog="${axis}|-1" title="${axis} 负向点动">−</button>
       <button class="btn btn-secondary" data-manual-jog="${axis}|1" title="${axis} 正向点动">＋</button>
     </div>`).join("");
-  $("#manual-commands").innerHTML = manualOpGroups.map((group) => `
+  const quick = [
+    ["home", "归零 $H"], ["unlock", "解锁 $X"], ["hold", "Hold"], ["resume_hold", "解除 Hold"],
+    ["suspend", "暂停加工"], ["resume", "恢复加工"], ["abort", "停止加工"],
+  ];
+  $("#manual-quick").innerHTML = quick.map(([op, label]) =>
+    `<button class="btn btn-small btn-secondary" data-manual-run="${op}">${label}</button>`).join("");
+}
+
+/** 分组页签：点击切换指令列表；搜索时页签高亮取消（跨组匹配）。 */
+function renderManualTabs() {
+  $("#manual-tabs").innerHTML = manualOpGroups.map((group) =>
+    `<button class="manual-tab ${group.title === manualActiveTab ? "active" : ""}" data-manual-tab="${escapeHtml(group.title)}">${escapeHtml(group.title)}<small>${group.ops.length}</small></button>`).join("");
+}
+
+/** 指令列表：默认显示当前页签分组；有搜索词时跨全部组按名称/操作名过滤。 */
+function renderManualCommandList() {
+  const filter = ($("#manual-filter").value || "").trim().toLowerCase();
+  const groups = filter
+    ? manualOpGroups
+      .map((group) => ({ title: group.title, ops: group.ops.filter((op) => op.toLowerCase().includes(filter) || (carveraOperations[op] || "").toLowerCase().includes(filter)) }))
+      .filter((group) => group.ops.length)
+    : manualOpGroups.filter((group) => group.title === manualActiveTab);
+  $("#manual-commands").innerHTML = groups.length ? groups.map((group) => `
     <section class="manual-group"><h3>${escapeHtml(group.title)}</h3>
       ${group.ops.map((op) => manualCommandRow(op)).join("")}
-    </section>`).join("");
+    </section>`).join("") : '<p class="empty-row">没有匹配的指令</p>';
 }
 
 function manualCommandRow(op) {
@@ -2153,7 +2187,10 @@ function manualParamField(spec) {
     return `<label>${escapeHtml(spec.label)}<select ${attrs}>${optionTags({ true: "是", false: "否" }, String(Boolean(spec.boolDefault)))}</select></label>`;
   }
   const picker = spec.picker ? ` list="carvera-file-options" data-file-picker="${spec.picker}"` : "";
-  return `<label>${escapeHtml(spec.label)}<input type="${spec.number ? "number" : "text"}" step="any" ${attrs}${picker}></label>`;
+  const browse = spec.localPicker
+    ? `<button type="button" class="btn btn-small btn-secondary local-pick-btn" data-local-pick="${spec.localPicker}" title="打开工作站文件夹选择">浏览…</button>`
+    : "";
+  return `<label>${escapeHtml(spec.label)}<span class="local-pick-wrap"><input type="${spec.number ? "number" : "text"}" step="any" ${attrs}${picker}>${browse}</span></label>`;
 }
 
 /** 采集某条指令行内的参数输入，按类型转换后返回 params 对象。 */
@@ -2169,15 +2206,18 @@ function collectManualParams(op) {
   return params;
 }
 
-/** 执行一条手动指令并写日志；成功后刷新状态面板。 */
+/** 执行一条手动指令：toast 即时反馈结果（自动消失），完整记录写入底部执行日志，随后刷新状态面板。 */
 async function executeManual(op, params) {
   const label = carveraOperations[op] || op;
   try {
     const data = await api("/api/manual/carvera/execute", { method: "POST", body: { operation: op, params } });
-    manualLog(`${label} ${formatManualParams(params)}\n→ ${formatManualResult(data.result)}`, "ok");
+    const result = formatManualResult(data.result);
+    manualLog(`${label} ${formatManualParams(params)}\n→ ${result}`, "ok");
+    toast(`${label} → ${result.length > 60 ? `${result.slice(0, 60)}…` : result}`, "success");
     refreshManualStatus();
   } catch (error) {
     manualLog(`${label} ${formatManualParams(params)}\n→ 失败：${error.message}`, "error");
+    toast(`${label} 失败：${error.message}`, "error");
   }
 }
 
@@ -2187,12 +2227,15 @@ function formatManualParams(params) {
 }
 
 function formatManualResult(result) {
-  if (result === null || result === undefined) return "ok";
-  if (typeof result === "object") return JSON.stringify(result, null, 1).replace(/\n\s*/g, " ");
-  return String(result);
+  let text;
+  if (result === null || result === undefined) text = "ok";
+  else if (typeof result === "object") text = JSON.stringify(result, null, 1).replace(/\n\s*/g, " ");
+  else text = String(result);
+  // 超长结果（如状态查询的 raw 报文）截断展示，完整内容看状态面板的原始 JSON
+  return text.length > 300 ? `${text.slice(0, 300)} …` : text;
 }
 
-/** 追加一条执行日志（最多保留 200 行，新的在顶部）。 */
+/** 追加一条执行日志（最多保留 200 行，新的在顶部）；日志卡不自动弹出，即时反馈走 toast。 */
 function manualLog(text, kind) {
   const log = $("#manual-log");
   const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -2200,8 +2243,11 @@ function manualLog(text, kind) {
   log.textContent = `[${time}] ${prefix} ${text}\n\n${log.textContent}`.split("\n").slice(0, 400).join("\n");
 }
 
-/** 查询并渲染机器状态面板；连接状态同步到徽标。 */
+/** 查询并渲染机器状态面板；连接状态同步到徽标。上一次请求未返回时跳过本轮，避免慢连接下请求堆积。 */
+let manualStatusPending = false;
 async function refreshManualStatus() {
+  if (manualStatusPending) return;
+  manualStatusPending = true;
   const badge = $("#manual-conn-badge");
   try {
     const data = await api("/api/manual/carvera/execute", { method: "POST", body: { operation: "status", params: {} } });
@@ -2212,23 +2258,38 @@ async function refreshManualStatus() {
     badge.textContent = "连接失败";
     badge.className = "badge badge-fail";
     $("#manual-status").innerHTML = `<p class="empty-row">${escapeHtml(error.message)}</p>`;
+  } finally {
+    manualStatusPending = false;
   }
 }
 
 function renderManualStatus(status) {
   if (!status || typeof status !== "object") return;
+  // 轮询重绘时保持“原始状态 JSON”的展开状态，避免每 2 秒被折叠
+  const rawOpen = $("#manual-status details")?.open ? " open" : "";
   const axes = ["X", "Y", "Z", "A", "B"];
-  const axisCells = axes.map((axis, index) => `
-    <div><span>${axis}</span><strong>${Number(status.mpos?.[index] ?? 0).toFixed(3)}</strong><small>${Number(status.wpos?.[index] ?? 0).toFixed(3)}</small></div>`).join("");
+  const number = (value) => Number(value ?? 0).toFixed(3);
+  const stateClass = status.state === "Alarm" ? "fail" : status.state === "Run" ? "run" : "idle";
+  const progress = Math.max(0, Math.min(100, Number(status.progress?.percent ?? 0)));
   $("#manual-status").innerHTML = `
-    <div class="manual-state-line"><span class="badge ${status.state === "Alarm" ? "badge-fail" : status.state === "Run" ? "badge-pending" : "badge-pass"}">${escapeHtml(status.state || "—")}</span>
-      <span>刀具 T${escapeHtml(String(status.tool?.number ?? "—"))}</span>
-      <span>主轴 ${escapeHtml(String(status.spindle?.current ?? 0))} rpm（倍率 ${escapeHtml(String(status.spindle?.override ?? 100))}%）</span>
-      <span>进给倍率 ${escapeHtml(String(status.feed?.override ?? 100))}%</span>
-      <span>激光 ${status.laser?.mode ? `模式开${status.laser?.on ? " · 输出中" : ""}` : "关"}</span>
-      <span>加工进度 ${escapeHtml(String(status.progress?.percent ?? 0))}%</span></div>
-    <div class="manual-axes"><div class="manual-axes-head"><span>轴</span><strong>机械坐标</strong><small>工作坐标</small></div>${axisCells}</div>
-    <details class="manual-raw"><summary class="text-button">原始状态 JSON</summary><pre class="code-view">${escapeHtml(JSON.stringify(status, null, 2))}</pre></details>`;
+    <div class="manual-state-hero ${stateClass}">
+      <strong>${escapeHtml(status.state || "—")}</strong>
+      <div class="manual-progress"><i style="width:${progress}%"></i></div>
+      <small>加工进度 ${progress}% · 第 ${escapeHtml(String(status.progress?.line ?? 0))} 行 · 预计剩余 ${escapeHtml(String(status.progress?.remaining_s ?? 0))} s</small>
+    </div>
+    <table class="manual-coords">
+      <thead><tr><th>轴</th><th>机械坐标</th><th>工作坐标</th></tr></thead>
+      <tbody>${axes.map((axis, index) => `<tr><td>${axis}</td><td>${number(status.mpos?.[index])}</td><td>${number(status.wpos?.[index])}</td></tr>`).join("")}</tbody>
+    </table>
+    <div class="manual-chips">
+      <span>刀具 <strong>T${escapeHtml(String(status.tool?.number ?? "—"))}</strong></span>
+      <span>主轴 <strong>${escapeHtml(String(status.spindle?.current ?? 0))} rpm</strong> · ${escapeHtml(String(status.spindle?.override ?? 100))}%</span>
+      <span>进给倍率 <strong>${escapeHtml(String(status.feed?.override ?? 100))}%</strong></span>
+      <span>激光 <strong>${status.laser?.mode ? (status.laser?.on ? "输出中" : "模式开") : "关"}</strong></span>
+      <span>探针电压 <strong>${escapeHtml(String(status.probe_voltage ?? "—"))} V</strong></span>
+    </div>
+    <details class="manual-raw"${rawOpen}><summary class="text-button">原始状态 JSON</summary><pre class="code-view">${escapeHtml(JSON.stringify(status, null, 2))}</pre></details>`;
+  $("#manual-updated").textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
 }
 
 // ---------- 流程单步调试（断点 / 单步 / 中止） ----------
@@ -2330,6 +2391,123 @@ async function sendDebugCommand(command, silent = false) {
   }
 }
 
+// ---------- 工作站文件浏览弹窗（下载/上传的本地路径选择） ----------
+
+const localFilePicker = { mode: "open", data: null, onPick: null };
+
+/** 打开工作站文件浏览弹窗：mode=open 选择文件，mode=save 选择保存文件夹并确认文件名。 */
+function openLocalFilePicker({ mode = "open", current = "", fileName = "", onPick }) {
+  localFilePicker.mode = mode;
+  localFilePicker.onPick = onPick;
+  $("#local-file-title").textContent = mode === "save" ? "选择保存位置" : "选择文件";
+  $("#local-file-save-row").hidden = mode !== "save";
+  $("#local-file-tip").textContent = mode === "save"
+    ? "进入目标文件夹，确认文件名后点「保存到此文件夹」。"
+    : "点击文件夹进入，点击文件即选中。";
+  $("#local-file-name").value = fileName;
+  $("#local-file-modal").hidden = false;
+  // 已填路径作为起始目录：文件路径取其目录部分；不存在时逐级回退到盘符列表
+  loadLocalFiles(parentDirOf(current));
+}
+
+/** 取路径的目录部分（同时兼容 \\ 与 / 分隔符）；不足两级时返回空（盘符列表）。 */
+function parentDirOf(path) {
+  const text = String(path || "").trim();
+  const index = Math.max(text.lastIndexOf("\\"), text.lastIndexOf("/"));
+  return index > 2 ? text.slice(0, index) : "";
+}
+
+async function loadLocalFiles(path) {
+  try {
+    const data = await api(`/api/local-files?path=${encodeURIComponent(path || "")}`);
+    localFilePicker.data = data;
+    renderLocalFiles(data);
+  } catch (error) {
+    toast(error.message, "error");
+    if (path) loadLocalFiles(""); // 目录不可用时回退到盘符列表
+  }
+}
+
+function renderLocalFiles(data) {
+  $("#local-file-path").textContent = data.path || "此电脑";
+  $("#local-file-up").disabled = !data.path;
+  $("#local-file-list").innerHTML = data.entries.length ? data.entries.map((entry) => `
+    <button type="button" class="local-file-entry ${entry.directory ? "dir" : "file"}" data-local-entry="${escapeHtml(entry.path)}" data-directory="${entry.directory ? 1 : 0}">
+      <span class="local-file-kind">${entry.directory ? "文件夹" : "文件"}</span>
+      <span class="local-file-entry-name">${escapeHtml(entry.name)}</span>
+      <small>${entry.directory ? "" : escapeHtml(formatFileSize(entry.size))}</small>
+    </button>`).join("") : '<p class="empty-row">空文件夹</p>';
+}
+
+function formatFileSize(size) {
+  if (size >= 1048576) return `${(size / 1048576).toFixed(1)} MB`;
+  if (size >= 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${size} B`;
+}
+
+function handleLocalFileEntry(event) {
+  const entryButton = event.target.closest("[data-local-entry]");
+  if (!entryButton) return;
+  const path = entryButton.dataset.localEntry;
+  if (entryButton.dataset.directory === "1") {
+    loadLocalFiles(path);
+    return;
+  }
+  if (localFilePicker.mode === "open") {
+    pickLocalPath(path);
+  } else {
+    $("#local-file-name").value = entryButton.querySelector(".local-file-entry-name").textContent;
+  }
+}
+
+/** save 模式确认：当前文件夹 + 文件名拼成完整保存路径。 */
+function pickLocalSaveDir() {
+  const name = $("#local-file-name").value.trim();
+  const base = localFilePicker.data?.path || "";
+  if (!base) return toast("请先进入目标文件夹", "error");
+  if (!name) return toast("请输入保存文件名", "error");
+  const separator = base.includes("\\") ? "\\" : "/";
+  pickLocalPath(base.endsWith(separator) ? base + name : base + separator + name);
+}
+
+function pickLocalPath(path) {
+  localFilePicker.onPick?.(path);
+  closeLocalFilePicker();
+}
+
+function closeLocalFilePicker() {
+  $("#local-file-modal").hidden = true;
+  localFilePicker.onPick = null;
+}
+
+/** 「浏览…」按钮入口：定位同一行/同一动作里的输入框与设备路径，选择后回填并触发写回。 */
+function openParamLocalPicker(button) {
+  const wrap = button.closest(".local-pick-wrap");
+  const input = wrap?.querySelector("input");
+  if (!input) return;
+  const row = button.closest("[data-manual-row], .action-row");
+  const pathInput = row?.querySelector('[data-manual-param="path"], [data-param-key="path"]');
+  const fileName = (pathInput?.value || input.value).split(/[\\/]/).filter(Boolean).pop() || "download.nc";
+  const paramKey = input.dataset.paramKey || input.dataset.manualParam || "";
+  openLocalFilePicker({
+    mode: button.dataset.localPick,
+    current: input.value,
+    fileName,
+    onPick: (path) => {
+      input.value = path;
+      input.dispatchEvent(new Event("input", { bubbles: true })); // 走既有委托写回草稿/参数
+      // 选择本地文件而设备路径为空时，自动带出 /sd/gcodes/<文件名>
+      if (paramKey === "local_path" && pathInput && !pathInput.value.trim()) {
+        pathInput.value = `/sd/gcodes/${path.split(/[\\/]/).filter(Boolean).pop()}`;
+        pathInput.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    },
+  });
+}
+
+// React 画布编辑器经此入口复用同一弹窗
+window.PilotLocalFilePicker = { open: openLocalFilePicker };
+
 /**
  * 绑定全部事件：登录/账号、导航、执行台（扫码、开始、F2 快捷键、三个索引下拉）、
  * 流程编辑器、协议/固件/MES/主数据表单，以及报告相关的文档级事件委托。
@@ -2373,6 +2551,10 @@ function bindEvents() {
     resetConsole();
   });
   $("#report-filter").addEventListener("submit", (event) => { event.preventDefault(); loadReports(); });
+  $("#view-recent-report").addEventListener("click", () => {
+    const reportId = $("#recent-reports-select").value;
+    if (reportId) viewReport(reportId);
+  });
   $("#save-protocol").addEventListener("click", async () => {
     try { await saveProtocol(); } catch (error) { toast(error.message, "error"); }
   });
@@ -2418,6 +2600,19 @@ function bindEvents() {
     } catch (error) { toast(error.message, "error"); }
   });
   $("#manual-clear-log").addEventListener("click", () => { $("#manual-log").textContent = ""; });
+  $("#manual-log-toggle").addEventListener("click", () => {
+    const collapsed = $("#manual-log-card").classList.toggle("collapsed");
+    $("#manual-log-toggle").textContent = collapsed ? "展开" : "收起";
+  });
+  $("#manual-tabs").addEventListener("click", (event) => {
+    const tab = event.target.closest("[data-manual-tab]");
+    if (!tab) return;
+    manualActiveTab = tab.dataset.manualTab;
+    $("#manual-filter").value = "";
+    renderManualTabs();
+    renderManualCommandList();
+  });
+  $("#manual-filter").addEventListener("input", renderManualCommandList);
   $("#page-manual").addEventListener("click", (event) => {
     const runButton = event.target.closest("[data-manual-run]");
     if (runButton) {
@@ -2442,6 +2637,16 @@ function bindEvents() {
   // Carvera 文件下拉：聚焦文件参数输入框时加载设备文件列表
   document.addEventListener("focusin", (event) => {
     if (event.target.matches?.("[data-file-picker]")) loadCarveraFileOptions(event.target);
+  });
+  // 工作站文件浏览弹窗（下载/上传本地路径选择）
+  $("#local-file-up").addEventListener("click", () => loadLocalFiles(localFilePicker.data?.parent ?? ""));
+  $("#local-file-pick-dir").addEventListener("click", pickLocalSaveDir);
+  $("#local-file-list").addEventListener("click", handleLocalFileEntry);
+  $$("[data-close-local-file]").forEach((button) => button.addEventListener("click", closeLocalFilePicker));
+  $("#local-file-modal").addEventListener("click", (event) => { if (event.target === $("#local-file-modal")) closeLocalFilePicker(); });
+  document.addEventListener("click", (event) => {
+    const pickButton = event.target.closest("[data-local-pick]");
+    if (pickButton) openParamLocalPicker(pickButton);
   });
   document.addEventListener("click", (event) => {
     const navigateButton = event.target.closest("[data-navigate]");
@@ -2473,6 +2678,7 @@ function bindEvents() {
     if (event.key === "Escape" && !$("#report-modal").hidden) closeReport();
     if (event.key === "Escape" && !$("#password-modal").hidden) closePasswordModal();
     if (event.key === "Escape" && !$("#debug-modal").hidden) closeDebugModal();
+    if (event.key === "Escape" && !$("#local-file-modal").hidden) closeLocalFilePicker();
     if (event.key === "F2" && $("#page-production").classList.contains("active") && $("#report-modal").hidden) {
       event.preventDefault();
       startTest();

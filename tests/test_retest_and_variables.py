@@ -255,8 +255,15 @@ def test_failure_reports_kept_and_uploaded_to_mes(isolated_api: Database, monkey
     assert run_to_completion(admin, failing_id, sn)["status"] == "FAIL"
     assert run_to_completion(admin, passing_id, sn)["status"] == "PASS"
 
-    # 失败报告在复测通过后仍保留：共 2 份（1 FAIL + 1 PASS），且都已自动上传 MES
-    reports = admin.get(f"/api/reports?sn={sn}").json()["items"]
+    # 失败报告在复测通过后仍保留：共 2 份（1 FAIL + 1 PASS），且都已自动上传 MES；
+    # 自动上传在运行收尾后异步执行，轮询等待两份报告均上传完成再断言
+    deadline = time.monotonic() + 5
+    reports = []
+    while time.monotonic() < deadline:
+        reports = admin.get(f"/api/reports?sn={sn}").json()["items"]
+        if len(reports) == 2 and all(item["mes_status"] == "SUCCESS" for item in reports):
+            break
+        time.sleep(0.05)
     assert len(reports) == 2
     by_status = {item["status"]: item for item in reports}
     assert set(by_status) == {"FAIL", "PASS"}

@@ -744,6 +744,7 @@ class CarveraProtocol(BaseProtocol):
             path = str(params.get("path", "")).strip()
             if not path:
                 raise ProtocolError("play 操作需要 path 参数（设备上的 G 代码绝对路径）")
+            self._upload_local_if_given(params, path, timeout)
             return self.request(f"play {path}", timeout_ms=timeout)
         if operation in {"abort", "suspend", "resume"}:
             return self.request(operation, timeout_ms=timeout)
@@ -873,6 +874,7 @@ class CarveraProtocol(BaseProtocol):
             raise ProtocolError("target 仅支持 clearance/work_origin/anchor1/anchor2/path_origin")
         if operation == "config_and_run":  # buffer … + play（Config and Run，规约 2.4-24、3.5）
             path = self._required(params, "path")
+            self._upload_local_if_given(params, path, timeout)
             if params.get("leveling"):
                 buffer = self._leveling_command(params, buffered=True)
             elif params.get("z_probe"):
@@ -944,6 +946,12 @@ class CarveraProtocol(BaseProtocol):
                    f"I{self._num(params, 'x_points')}J{self._num(params, 'y_points')}"
                    f"H{self._num(params, 'clearance')}")
         return f"buffer {command}" if buffered else command
+
+    def _upload_local_if_given(self, params: dict[str, Any], device_path: str, timeout_ms: int) -> None:
+        """play/config_and_run 的可选 local_path：给了本地文件就先上传到设备目标路径再执行。"""
+        local_path = str(params.get("local_path", "")).strip()
+        if local_path:
+            self._upload_file({"local_path": local_path, "path": device_path}, timeout_ms)
 
     def _expect_frame(self, accepted: set[int], deadline: float) -> CarveraFrame:
         """等待指定类型的帧；告警(0x91)/错误(0x85)帧直接抛错，无关帧跳过。"""

@@ -649,7 +649,7 @@ const carveraOperations: Record<string, string> = {
 };
 // 各 Carvera 操作的参数输入项：number 用数字输入框，bool 用是/否下拉（默认值与驱动一致），
 // options 用枚举下拉，picker 带设备文件下拉（聚焦时从 /api/protocols/carvera/files 加载），其余用文本输入框
-type CarveraParamSpec = { key: string; label: string; number?: boolean; bool?: boolean; boolDefault?: boolean; options?: Array<{ value: string; label: string }>; picker?: "file" | "dir" | "any" };
+type CarveraParamSpec = { key: string; label: string; number?: boolean; bool?: boolean; boolDefault?: boolean; options?: Array<{ value: string; label: string }>; picker?: "file" | "dir" | "any"; localPicker?: "open" | "save" };
 const carveraAxisOptions = ["X", "Y", "Z", "A"].map((axis) => ({ value: axis, label: axis }));
 const carveraXYParams: CarveraParamSpec[] = [{ key: "x", label: "X 坐标（刀路最小值）", number: true }, { key: "y", label: "Y 坐标（刀路最小值）", number: true }];
 const carveraLevelingParams: CarveraParamSpec[] = [
@@ -660,7 +660,10 @@ const carveraLevelingParams: CarveraParamSpec[] = [
   { key: "clearance", label: "Clearance Height", number: true },
 ];
 const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
-  play: [{ key: "path", label: "G 代码路径（设备端，如 /sd/gcodes/a.nc）", picker: "file" }],
+  play: [
+    { key: "path", label: "G 代码路径（设备端，如 /sd/gcodes/a.nc）", picker: "file" },
+    { key: "local_path", label: "本地 G 代码（可选，选择后先上传到设备）", localPicker: "open" },
+  ],
   jog: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "distance", label: "步长（带符号，非 0）", number: true }],
   set_work_position: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "value", label: "工作坐标值", number: true }],
   set_work_origin: [{ key: "x", label: "工作原点 X", number: true }, { key: "y", label: "工作原点 Y", number: true }],
@@ -698,6 +701,7 @@ const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   do_leveling: [...carveraXYParams, ...carveraLevelingParams],
   config_and_run: [
     { key: "path", label: "G 代码路径（设备端）", picker: "file" },
+    { key: "local_path", label: "本地 G 代码（可选，选择后先上传到设备）", localPicker: "open" },
     ...carveraXYParams,
     { key: "scan_margin", label: "扫描加工边界", bool: true },
     { key: "xmax", label: "X 最大值（扫描时）", number: true },
@@ -718,8 +722,8 @@ const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   wifi_connect: [{ key: "ssid", label: "热点名称" }, { key: "password", label: "密码" }],
   config_set: [{ key: "key", label: "参数键名" }, { key: "value", label: "参数值" }],
   config_get: [{ key: "key", label: "参数键名" }],
-  download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径" }],
-  upload_file: [{ key: "local_path", label: "本地文件路径" }, { key: "path", label: "设备保存路径" }],
+  download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径", localPicker: "save" }],
+  upload_file: [{ key: "local_path", label: "本地文件路径", localPicker: "open" }, { key: "path", label: "设备保存路径" }],
   discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }],
   raw: [{ key: "command", label: "原始指令文本" }],
 };
@@ -756,8 +760,27 @@ function ActionFields({ action, protocol, firmware, onChange }: { action: Action
   const updateParam = (key: string, value: unknown) => update({ params: { ...params, [key]: value } });
   const numberParam = (key: string, label: string) => <Field label={label}><input type="number" step="any" value={String(params[key] ?? "")} onChange={(event) => updateParam(key, event.target.value === "" ? "" : Number(event.target.value))} /></Field>;
   const operation = String(action.operation || "");
+  // 「浏览…」：经宿主页面（app.js）的工作站文件弹窗选择本地路径，回填到参数
+  const openLocalPicker = (spec: CarveraParamSpec) => {
+    const devicePath = String(params.path ?? "");
+    const fileName = (devicePath || String(params[spec.key] ?? "")).split(/[\\/]/).filter(Boolean).pop() || "download.nc";
+    (window as unknown as { PilotLocalFilePicker?: { open: (options: { mode: string; current: string; fileName: string; onPick: (path: string) => void }) => void } })
+      .PilotLocalFilePicker?.open({
+        mode: spec.localPicker || "open",
+        current: String(params[spec.key] ?? ""),
+        fileName,
+        onPick: (path) => {
+          // 选择本地文件而设备路径为空时，自动带出 /sd/gcodes/<文件名>
+          const patch: Record<string, unknown> = { ...params, [spec.key]: path };
+          if (spec.key === "local_path" && !String(params.path ?? "").trim()) {
+            patch.path = `/sd/gcodes/${path.split(/[\\/]/).filter(Boolean).pop()}`;
+          }
+          update({ params: patch });
+        },
+      });
+  };
   return <>
-    <Field label="动作类型"><select value={action.type} onChange={(event) => onChange(createAction(event.target.value))}>{Object.entries(actionLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
+    <Field label="动作类型"><select value={action.type} onChange={(event) => onChange(createAction(event.target.value, protocol))}>{Object.entries(actionLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
     {["request", "send"].includes(action.type) && <>
       <Field label="十进制数据 / 文本指令 / 变量" hint="数值只填十进制，多个数值用逗号分隔；数据类型、字节序和缩放由当前协议配置统一决定。"><textarea rows={2} inputMode="decimal" value={String(action.data ?? "")} onChange={(event) => update({ data: event.target.value })} /></Field>
       {action.type === "request" && <Field label="响应保存为" hint="后续动作通过 ${变量名} 使用此响应"><input value={String(action.save_as ?? "")} onChange={(event) => update({ save_as: event.target.value })} /></Field>}
@@ -783,7 +806,9 @@ function ActionFields({ action, protocol, firmware, onChange }: { action: Action
           ? <Field key={spec.key} label={spec.label}><select value={String(params[spec.key] === true || (params[spec.key] === undefined && spec.boolDefault) ? 1 : 0)} onChange={(event) => updateParam(spec.key, event.target.value === "1")}><option value="1">是</option><option value="0">否</option></select></Field>
           : spec.options
             ? <Field key={spec.key} label={spec.label}><select value={String(params[spec.key] ?? spec.options[0].value)} onChange={(event) => updateParam(spec.key, event.target.value)}>{spec.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>
-            : <Field key={spec.key} label={spec.label}><input list={spec.picker ? "carvera-file-options" : undefined} value={String(params[spec.key] ?? "")} onFocus={spec.picker ? (event) => loadCarveraFileOptions(spec, event.target.value) : undefined} onChange={(event) => updateParam(spec.key, event.target.value)} /></Field>)}
+            : <Field key={spec.key} label={spec.label}>{spec.localPicker
+              ? <span className="local-pick-wrap"><input value={String(params[spec.key] ?? "")} onChange={(event) => updateParam(spec.key, event.target.value)} /><button type="button" className="pilot-secondary-button local-pick-btn" onClick={() => openLocalPicker(spec)}>浏览…</button></span>
+              : <input list={spec.picker ? "carvera-file-options" : undefined} value={String(params[spec.key] ?? "")} onFocus={spec.picker ? (event) => loadCarveraFileOptions(spec, event.target.value) : undefined} onChange={(event) => updateParam(spec.key, event.target.value)} />}</Field>)}
       {protocol === "carvera" && operation === "list_files" && <Field label="详细列表"><select value={String(params.detailed === false ? 0 : 1)} onChange={(event) => updateParam("detailed", event.target.value === "1")}><option value="1">是（含大小与日期）</option><option value="0">否（仅名称）</option></select></Field>}
       {!["modbus", "jlink", "carvera"].includes(protocol || "") && <Field label="操作参数（十进制 JSON）"><JsonField value={params} onChange={(value) => update({ params: value })} /></Field>}
       <Field label="结果保存为"><input value={String(action.save_as ?? "")} onChange={(event) => update({ save_as: event.target.value })} /></Field>
@@ -866,7 +891,7 @@ function Inspector({ definition, node, path, currentFlow, firmware, onUpdate, on
       <div className="pilot-inspector-section"><div className="pilot-section-title"><strong>执行动作</strong><span>从上到下依次执行</span></div>{(node.actions || []).map((action, index) => <div className="pilot-action-editor" key={index}>
         <div className="pilot-action-toolbar"><span><i>{index + 1}</i>{actionLabels[action.type]}</span><div><button title="上移动作" disabled={index === 0} onClick={() => onUpdate((current) => { const next = clone(current); [next.actions![index - 1], next.actions![index]] = [next.actions![index], next.actions![index - 1]]; return next; })}>↑</button><button title="下移动作" disabled={index === node.actions!.length - 1} onClick={() => onUpdate((current) => { const next = clone(current); [next.actions![index + 1], next.actions![index]] = [next.actions![index], next.actions![index + 1]]; return next; })}>↓</button><button title="删除动作" onClick={() => onUpdate((current) => { const next = clone(current); next.actions!.splice(index, 1); return next; })}>×</button></div></div>
         <ActionFields action={action} protocol={node.protocol} firmware={firmware} onChange={(updated) => onUpdate((current) => { const next = clone(current); next.actions![index] = updated; return next; })} />
-      </div>)}<ActionAdder onAdd={(type) => update({ actions: [...(node.actions || []), createAction(type)] })} /><p className="pilot-inspector-note">先采集数据，再添加断言。动作结果用变量连接，无需手工编写编码或执行代码。</p></div>
+      </div>)}<ActionAdder onAdd={(type) => update({ actions: [...(node.actions || []), createAction(type, node.protocol)] })} /><p className="pilot-inspector-note">先采集数据，再添加断言。动作结果用变量连接，无需手工编写编码或执行代码。</p></div>
     </>}
 
     {node.type === "condition" && <>

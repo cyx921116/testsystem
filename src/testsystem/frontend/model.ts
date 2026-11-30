@@ -17,7 +17,11 @@ export function createId(prefix: string): string {
 }
 
 /** 各动作类型的默认参数（与 app.js 的 defaultAction 保持一致）。 */
-export function createAction(type: string): Action {
+export function createAction(type: string, protocol?: string): Action {
+  // carvera 步骤的 execute 默认“查询机器状态”，而不是 Modbus 读寄存器（与 app.js defaultActionFor 一致）
+  if (type === "execute" && protocol === "carvera") {
+    return clone({ type, operation: "status", params: {}, save_as: "result" });
+  }
   const defaults: Record<string, Action> = {
     request: { type, data: "AT+SELFTEST?", save_as: "response" },
     send: { type, data: "AT+START\r\n" },

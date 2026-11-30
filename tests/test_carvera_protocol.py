@@ -428,6 +428,29 @@ def test_execute_config_and_run_starts_play(device: CarveraProtocol) -> None:
         device.execute("config_and_run", {"x": 0, "y": 0})
 
 
+def test_play_and_config_and_run_with_local_file(device: CarveraProtocol, tmp_path) -> None:
+    """play/config_and_run 带 local_path：先把本地文件上传到设备目标路径再执行。"""
+    local = tmp_path / "local.nc"
+    local.write_bytes(b"G21\nG1 X1 F500\n")
+    assert device.execute("play", {"path": "/sd/gcodes/local.nc", "local_path": str(local)}) == "ok"
+    assert device.execute("status", {})["state"] == "Run"
+    assert device.execute("playing_file", {})["path"] == "/sd/gcodes/local.nc"
+    device.execute("abort", {})
+    # 设备端内容与本地文件一致（下载回来校验）
+    back = tmp_path / "back.nc"
+    device.execute("download_file", {"path": "/sd/gcodes/local.nc", "local_path": str(back)})
+    assert back.read_bytes() == local.read_bytes()
+    # config_and_run 同样先传后执行
+    local.write_bytes(b"G21\nG0 X0 Y0\n")
+    assert device.execute("config_and_run", {"path": "/sd/gcodes/cr.nc", "local_path": str(local), "x": 0, "y": 0}) == "ok"
+    assert device.execute("status", {})["state"] == "Run"
+    device.execute("abort", {})
+    # 本地文件不存在时按上传失败报错，不执行加工
+    with pytest.raises(ProtocolError, match="读取失败"):
+        device.execute("play", {"path": "/sd/gcodes/none.nc", "local_path": str(tmp_path / "ghost.nc")})
+    assert device.execute("status", {})["state"] == "Idle"
+
+
 def test_execute_config_and_time_operations(device: CarveraProtocol) -> None:
     assert device.execute("config_get", {"key": "stop_on_cover_open"}) == "true"  # config-get sd
     assert device.execute("config_set", {"key": "stop_on_cover_open", "value": "false"}) == "ok"  # config-set sd

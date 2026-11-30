@@ -133,6 +133,37 @@ def test_carvera_device_files_endpoint(admin: TestClient) -> None:
     assert outside.status_code == 422
 
 
+def test_local_files_browse(admin: TestClient, tmp_path) -> None:
+    """工作站文件浏览：目录列表（目录在前）、上级导航与异常路径。"""
+    (tmp_path / "subdir").mkdir()
+    (tmp_path / "demo.nc").write_bytes(b"G21\n")
+    listed = admin.get("/api/local-files", params={"path": str(tmp_path)})
+    assert listed.status_code == 200, listed.text
+    data = listed.json()
+    assert data["path"] == str(tmp_path)
+    assert data["parent"]
+    entries = data["entries"]
+    assert entries[0]["directory"] is True and entries[0]["name"] == "subdir"
+    file_entry = next(entry for entry in entries if entry["name"] == "demo.nc")
+    assert file_entry["directory"] is False and file_entry["size"] == 4
+    # 上级目录导航
+    parent = admin.get("/api/local-files", params={"path": data["parent"]})
+    assert parent.status_code == 200
+    # 空路径：盘符（Windows）或根目录（POSIX）
+    roots = admin.get("/api/local-files").json()
+    assert roots["entries"] and all(entry["directory"] for entry in roots["entries"])
+    # 不存在的目录 422
+    assert admin.get("/api/local-files", params={"path": str(tmp_path / "ghost")}).status_code == 422
+    # 文件路径不是目录同样 422
+    assert admin.get("/api/local-files", params={"path": str(tmp_path / "demo.nc")}).status_code == 422
+
+
+def test_local_files_requires_admin(admin: TestClient) -> None:
+    operator = TestClient(app_module.app)
+    login(operator, "operator", "operator123")
+    assert operator.get("/api/local-files").status_code == 403
+
+
 def test_manual_endpoints_require_admin(admin: TestClient) -> None:
     operator = TestClient(app_module.app)
     login(operator, "operator", "operator123")
@@ -218,6 +249,26 @@ def test_debug_stop_aborts_run(admin: TestClient) -> None:
 def test_debug_command_rejected_when_not_paused(admin: TestClient) -> None:
     response = admin.post("/api/test-runs/run_missing/debug", json={"command": "step"})
     assert response.status_code == 409
+
+
+def test_debug_follows_script_bound_station(admin: TestClient) -> None:
+    """流程绑定工站与终端默认工站不同时：调试未指定工站自动跟随流程绑定工站，正式执行仍拦截。"""
+    definition = step_script()
+    definition["station_code"] = "AUD-01"
+    script_id = create_script(admin, definition)
+    started = admin.post("/api/test-runs", json={
+        "sn": "DBG-STATION-1", "script_id": script_id, "debug": {"breakpoints": []},
+    })
+    assert started.status_code == 201, started.text
+    run = started.json()
+    assert run["station"] == "AUD-01"
+    wait_debug_pause(admin, run["id"])
+    admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
+    wait_run_finished(admin, run["id"])
+    # 正式执行不带工站仍按终端默认工站校验并拦截
+    blocked = admin.post("/api/test-runs", json={"sn": "DBG-STATION-2", "script_id": script_id})
+    assert blocked.status_code == 409
+    assert "AUD-01" in blocked.json()["detail"]
 
 
 def test_debug_requires_admin_and_v1_script(admin: TestClient) -> None:

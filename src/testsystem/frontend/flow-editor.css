@@ -95,3 +95,29 @@
 .pilot-secondary-button.danger { color: #cf4545; border-color: #eccdcd; }
 .pilot-subflow-error { padding: 8px; border-radius: 5px; color: #b43838 !important; background: #fff0ef; font-size: 9px !important; overflow-wrap: anywhere; }
 .pilot-branch-editor > small code { font-size: 8px; overflow-wrap: anywhere; }
+
+/* ==== 可读性优化：覆盖过小的字号 ==== */
+.pilot-flow-panel-title span { font-size: 10px; }
+.pilot-flow-palette > p { font-size: 10.5px; }
+.pilot-canvas-banner strong { font-size: 11.5px; }
+.pilot-canvas-banner span { font-size: 10px; }
+.pilot-inspector-title > span { font-size: 10px; }
+.pilot-field > span { font-size: 11px; }
+.pilot-field-hint { font-size: 10px; }
+.pilot-secondary-button { font-size: 11px; }
+.pilot-action-toolbar > span { font-size: 11.5px; }
+.pilot-action-toolbar > span i { font-size: 10px; }
+.pilot-section-title span { font-size: 10px; }
+.pilot-action-adder select, .pilot-nested-adder select { font-size: 11px; }
+.pilot-branch-editor small { font-size: 10px; }
+.pilot-rf-heading > span { font-size: 10px; }
+.pilot-rf-body { font-size: 10.5px; }
+.pilot-rf-body > small { font-size: 10px; }
+.branch-labels span { font-size: 10px; }
+.pilot-rf-fail { font-size: 10px; }
+.pilot-flow-canvas .react-flow__edge-text { font-size: 10px; }
+.pilot-control-branch span { font-size: 10px; }
+.pilot-subflow-error { font-size: 10.5px !important; }
+.pilot-branch-editor > small code { font-size: 10px; }
+.pilot-library-node span { font-size: 12px; }
+.pilot-library-node small { font-size: 10px; }

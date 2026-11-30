@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import string
 import tempfile
 import threading
 from contextlib import asynccontextmanager
@@ -617,6 +619,48 @@ def carvera_device_files(path: str = Query(default="/sd/gcodes", max_length=200)
     }
 
 
+@app.get("/api/local-files")
+def browse_local_files(path: str = Query(default="", max_length=500)) -> dict[str, Any]:
+    """浏览工作站文件系统（管理员）：文件下载/上传的本地路径选择弹窗数据源。
+
+    path 为空时列出可用盘符（Windows）或根目录（POSIX）；目录条目按“目录在前、
+    名称不区分大小写”排序，最多返回 500 条；无权限的条目跳过。
+    """
+    target_text = path.strip()
+    if not target_text:
+        if os.name == "nt":
+            drives = [f"{letter}:\\" for letter in string.ascii_uppercase if Path(f"{letter}:\\").exists()]
+            return {"path": "", "parent": "", "entries": [
+                {"name": drive, "path": drive, "directory": True, "size": 0} for drive in drives
+            ]}
+        target_text = "/"
+    target = Path(target_text)
+    if not target.is_dir():
+        raise HTTPException(422, f"目录不存在或不可访问：{target_text}")
+    entries: list[dict[str, Any]] = []
+    try:
+        children = sorted(target.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
+    except PermissionError as exc:
+        raise HTTPException(422, f"目录不可读：{exc}") from exc
+    for child in children[:500]:
+        try:
+            is_dir = child.is_dir()
+            entries.append({
+                "name": child.name,
+                "path": str(child),
+                "directory": is_dir,
+                "size": 0 if is_dir else child.stat().st_size,
+            })
+        except OSError:
+            continue  # 无权限/已删除的条目直接跳过
+    parent = target.parent
+    return {
+        "path": str(target),
+        "parent": "" if parent == target else str(parent),
+        "entries": entries,
+    }
+
+
 @app.get("/api/firmware")
 def list_firmware() -> list[dict[str, Any]]:
     """固件仓清单（含版本、适用型号、SHA-256 校验和）。"""
@@ -944,6 +988,9 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
             raise HTTPException(422, "debug.breakpoints 必须是步骤 ID 列表")
         debug_breakpoints = [str(item) for item in raw_breakpoints]
     script_station = (script["station_code"] or "").strip()
+    if debug_breakpoints is not None and not (payload.station or "").strip() and script_station:
+        # 调试未显式选择工站时跟随流程绑定工站，避免与终端默认工站不一致被误拦
+        station = script_station
     if script_station and script_station != station:
         raise HTTPException(409, f"该流程绑定工站 {script_station}，与所选测试工站 {station} 不一致，禁止执行")
     run_id = new_id("run")
@@ -1123,7 +1170,19 @@ def upload_report(report_id: str) -> dict[str, Any]:
 
 
 STATIC_DIR = Path(__file__).with_name("static")
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+class NoCacheStaticFiles(StaticFiles):
+    """静态资源统一带 Cache-Control: no-cache：浏览器每次回源校验（ETag 未变则 304），
+    避免前端更新后 HTML 已新、CSS/JS 仍是旧缓存导致的页面错乱。"""
+
+    async def get_response(self, path: str, scope: Any) -> Any:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/static", NoCacheStaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.get("/", include_in_schema=False)

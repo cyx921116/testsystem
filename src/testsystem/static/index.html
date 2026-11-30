@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#142b3a">
   <title>Pilot 生产测试系统</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.3.7">
-  <link rel="stylesheet" href="/static/flow-editor.css?v=0.3.7">
-  <script src="/static/flow-model.js?v=0.3.7" defer></script>
-  <script src="/static/flow-editor.js?v=0.3.7" defer></script>
-  <script src="/static/app.js?v=0.3.7" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=0.4.7">
+  <link rel="stylesheet" href="/static/flow-editor.css?v=0.4.7">
+  <script src="/static/flow-model.js?v=0.4.7" defer></script>
+  <script src="/static/flow-editor.js?v=0.4.7" defer></script>
+  <script src="/static/app.js?v=0.4.7" defer></script>
 </head>
 <body>
   <div class="auth-screen" id="auth-screen">
@@ -162,7 +162,7 @@
 
           <article class="card recent-card">
             <div class="card-header"><div><span class="eyebrow">TRACEABILITY</span><h2>最近测试报告</h2></div><button class="text-button" data-navigate="reports">查看全部报告 →</button></div>
-            <div class="table-wrap"><table class="data-table"><thead><tr><th>报告编号</th><th>SN</th><th>产品型号</th><th>完成时间</th><th>结果</th><th>MES</th><th></th></tr></thead><tbody id="recent-reports"></tbody></table></div>
+            <div class="recent-reports-bar"><select id="recent-reports-select" aria-label="最近测试报告"></select><button class="btn btn-secondary" id="view-recent-report">查看报告</button></div>
           </article>
         </section>
 
@@ -205,21 +205,23 @@
 
         <section class="page" id="page-manual">
           <div class="page-toolbar"><div><h2>Carvera 手动控制</h2><p>使用“通讯配置”中保存的 Carvera 连接直接下发设备指令；连接常驻复用，配置变更后自动重建。</p></div>
-            <div class="toolbar-actions"><button class="btn btn-ghost" id="manual-refresh">刷新状态</button><button class="btn btn-secondary" id="manual-disconnect">断开连接</button><button class="btn btn-primary manual-estop" id="manual-estop">急停</button></div>
+            <div class="toolbar-actions"><span id="manual-conn-badge" class="badge badge-idle">未连接</span><button class="btn btn-ghost" id="manual-refresh">刷新状态</button><button class="btn btn-secondary" id="manual-disconnect">断开连接</button><button class="btn btn-primary manual-estop" id="manual-estop">急停</button></div>
           </div>
           <div class="manual-layout">
-            <article class="card manual-status-card">
-              <div class="card-header"><div><span class="eyebrow">MACHINE STATUS</span><h2>机器状态</h2></div><span id="manual-conn-badge" class="badge badge-idle">未连接</span></div>
+            <article class="card manual-control-card">
+              <div class="card-header"><div><span class="eyebrow">CONTROL &amp; STATUS</span><h2>点动与机器状态</h2></div><span class="manual-updated" id="manual-updated"></span></div>
               <div id="manual-status" class="manual-status"><p class="empty-row">尚未查询：点击“刷新状态”或执行任意指令后自动更新。</p></div>
+              <div class="manual-jog-divider"><span>点动</span><div class="manual-jog-step"><label for="manual-jog-distance">步长</label><select id="manual-jog-distance"><option>0.1</option><option>1</option><option selected>10</option><option>50</option></select></div></div>
+              <div id="manual-jog" class="manual-jog"></div>
+              <div id="manual-quick" class="manual-quick"></div>
             </article>
             <article class="card manual-command-card">
-              <div class="card-header"><div><span class="eyebrow">JOG</span><h2>点动</h2></div><div class="manual-jog-step"><label for="manual-jog-distance">步长</label><select id="manual-jog-distance"><option>0.1</option><option>1</option><option selected>10</option><option>50</option></select></div></div>
-              <div id="manual-jog" class="manual-jog"></div>
-              <div class="card-header"><div><span class="eyebrow">COMMANDS</span><h2>指令操作</h2></div></div>
+              <div class="card-header"><div><span class="eyebrow">COMMANDS</span><h2>指令操作</h2></div><input id="manual-filter" class="manual-filter" placeholder="搜索指令：主轴 / spindle …" spellcheck="false"></div>
+              <div id="manual-tabs" class="manual-tabs"></div>
               <div id="manual-commands" class="manual-commands"></div>
             </article>
-            <article class="card manual-log-card">
-              <div class="card-header"><div><span class="eyebrow">LOG</span><h2>执行日志</h2></div><button class="text-button" id="manual-clear-log">清空</button></div>
+            <article class="card manual-log-card" id="manual-log-card">
+              <div class="card-header"><div><span class="eyebrow">LOG</span><h2>执行日志</h2></div><div class="manual-log-actions"><button class="text-button" id="manual-log-toggle">收起</button><button class="text-button" id="manual-clear-log">清空</button></div></div>
               <pre id="manual-log" class="manual-log"></pre>
             </article>
           </div>
@@ -397,6 +399,18 @@
           <button class="btn btn-ghost" id="debug-close" hidden>关闭</button>
         </div>
       </div>
+    </div>
+  </div>
+  <div class="modal-backdrop" id="local-file-modal" hidden>
+    <div class="modal local-file-modal" role="dialog" aria-modal="true" aria-labelledby="local-file-title">
+      <div class="card-header"><div><span class="eyebrow">WORKSTATION FILES</span><h2 id="local-file-title">选择文件</h2></div><button class="modal-close" data-close-local-file aria-label="关闭">×</button></div>
+      <div class="local-file-bar"><button class="btn btn-small btn-secondary" id="local-file-up">上级目录</button><span id="local-file-path" class="local-file-path">此电脑</span></div>
+      <div id="local-file-list" class="local-file-list"></div>
+      <div class="local-file-save-row" id="local-file-save-row" hidden>
+        <input id="local-file-name" placeholder="保存文件名" spellcheck="false">
+        <button class="btn btn-primary" id="local-file-pick-dir">保存到此文件夹</button>
+      </div>
+      <p class="local-file-tip" id="local-file-tip"></p>
     </div>
   </div>
   <div class="toast-container" id="toast-container" aria-live="polite"></div>
