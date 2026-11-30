@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS test_runs (
     status TEXT NOT NULL CHECK(status IN ('RUNNING', 'PASS', 'FAIL')),
     current_item TEXT,
     error TEXT,
+    debug INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     finished_at TEXT,
     FOREIGN KEY(sn) REFERENCES products(sn),
@@ -410,6 +411,12 @@ class Database:
             }
             if "station_code" not in script_columns:
                 connection.execute("ALTER TABLE scripts ADD COLUMN station_code TEXT NOT NULL DEFAULT ''")
+            # test_runs 为单步调试补 debug 列（调试运行不生成报告、不计入复测次数）
+            run_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(test_runs)").fetchall()
+            }
+            if "debug" not in run_columns:
+                connection.execute("ALTER TABLE test_runs ADD COLUMN debug INTEGER NOT NULL DEFAULT 0")
             now = utc_now()
             # 协议配置：缺失的协议补默认配置；已有配置与默认值合并（新增字段自动获得默认值），
             # 并兼容旧字段名 response_format → receive_format

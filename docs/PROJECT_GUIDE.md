@@ -12,7 +12,7 @@
 4. 每个测试项独立记录实测值、期望、断言明细、重试次数、耗时和 PASS/FAIL。
 5. 一个 SN 最多生成一份报告，由数据库唯一约束保证，而不是只依赖页面判断。
 6. 报告可查询、打印、下载，并通过可配置 HTTP 报文上传 MES。
-7. 串口、CAN、TCP、Modbus、BLE、WiFi、MQTT、J-Link 使用统一协议接口。
+7. 串口、CAN、TCP、Modbus、BLE、WiFi、MQTT、J-Link、Carvera/Makera 使用统一协议接口。
 8. 默认内置产品仿真器，无硬件也能验证完整业务流程。
 9. v2 控制流支持条件、并行、循环和可复用子流程，复杂画布使用 React Flow。
 
@@ -317,6 +317,7 @@ MES 是产品型号和工站编号的权威来源，测试系统本地缓存这�
 - `status`：`RUNNING`、`PASS` 或 `FAIL`。
 - `current_item`：当前步骤 ID，供页面显示。
 - `error`：执行器或系统异常。
+- `debug`：单步调试运行标记（1 时复测统计排除本运行、定稿不生成报告）。
 - `started_at`、`finished_at`：开始与完成时间。
 
 部分唯一索引：
@@ -752,6 +753,58 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 
 烧录算法、量产 Flash 下载和安全解锁需要按具体芯片进一步封装，不应把当前内存读写误认为完整烧录方案。
 
+### `CarveraProtocol`
+
+Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报文类型 + 数据 + CRC16 + `0x55AA` 帧尾，帧编解码与设备仿真在 `carvera.py`。
+
+- `connect()`：按 `transport` 选择内置仿真（`CarveraDeviceSim`，无依赖）/ USB 串口 / WiFi TCP（默认 2222 端口，设备经 UDP 3333 广播地址）。
+- `request()`：`?`/`diagnose` 返回解析后的状态/诊断字典；`version`、`sn-get` 等返回 0x90 信息文本；`ls`/`mkdir`/`rm`/`mv`/`wlan` 聚合 0x83 信息行直到 0x84 结束（0x85 抛错）；0x91 告警帧按设备异常抛出。
+- `send()`：单字节指令（`?` `!` `~` 0x18）走 0xA1 帧，其余走 0xA2 帧。
+- `test_connection()`：连接并查询状态，返回机器运行状态。
+- CRC16 变体由 `crc16_variant` 配置（规约附录未随文档提供，默认 `modbus`，联机时按固件核对）。
+
+`execute()` 支持操作（覆盖规约 2.3~2.7 全部指令）：
+
+| operation | 参数 | 作用 |
+| --- | --- | --- |
+| `status` / `diagnose` | 无 | 状态/诊断查询，返回结构化字典 |
+| `version` / `sn` / `ftype` | 无 | 版本 / 出厂 SN / 文件类型支持 |
+| `model_info` / `sys_time_info` | 无 | 机型与运行时间（结构化字典） |
+| `play` / `suspend` / `resume` / `abort` | `path`（play） | 加工控制 |
+| `estop` / `hold` / `resume_hold` | 无 | 急停 / 暂停 / 解除暂停 |
+| `unlock` / `reset` / `home` | 无 | 解除锁定（$X）/ 重启 MCU / 归零（$H） |
+| `jog` | `axis`、`distance` | 点动轴（G91G0） |
+| `set_work_position` | `axis`、`value` | 设置轴工作坐标（G10L20P0） |
+| `set_work_origin` | `x`、`y` | 设置工作原点（G10L2P0） |
+| `probe_work_origin` | `probe_height`、`tool_diameter` | XYZ 探测工作原点（M495.3） |
+| `goto` | `target`（clearance/work_origin/anchor1/anchor2/path_origin）、`x`,`y` | Goto 定位（M496.1~.5） |
+| `change_tool` / `drop_tool` / `calibrate_tool` / `set_tool_number` | `tool`（change/set） | 换刀（M6Tn）/ 卸刀 / 校准刀长（M491）/ 指定刀号（M493.2） |
+| `laser_enter` / `laser_exit` / `laser_test_enter` / `laser_test_exit` | 无 | 激光模式与测试模式（M321~M324） |
+| `set_laser_power` | `percent`（10~100） | 激光输出比率（M325） |
+| `probe_pair` / `probe_laser_on` | 无 | 无线探针配对 / 探针激光输出（M471/M472） |
+| `set_feed_override` / `set_spindle_override` | `percent`（50~200） | 进给/转速倍率（M220/M223） |
+| `set_aux_mode` | `feature`（vacuum/extout/blow/bed_clean/esd）、`enabled` | 自动功能开关（M331/M332 系列） |
+| `spindle_on` / `spindle_off` | `rpm`（0~15000，spindle_on） | 主轴开关（M3/M5，激光模式下 M3 为激光输出） |
+| `spindle_fan_on` / `spindle_fan_off` | `percent`（20~100） | 主轴风扇（M811/M812） |
+| `vacuum_on` / `vacuum_off` | `percent`（0~100） | 内置集尘/电源风扇（M801/M802） |
+| `light_on` / `light_off` / `air_blow_on` / `air_blow_off` / `beep_on` / `beep_off` | 无 | 照明（M821/M822）/ 吹气（M7/M9）/ 蜂鸣器（M861/M862） |
+| `tool_sensor_power_on` / `tool_sensor_power_off` / `wp_change_power_on` / `wp_change_power_off` | 无 | ToolSensorPWR（M831/M832）/ WPChangePWR（M841/M842） |
+| `ext_out_on` / `ext_out_off` | `percent`（0~100，ext_out_on） | 外部输出（M851/M852） |
+| `timelapse_on` / `timelapse_off` | 无 | 加工自动延时录像（M951/M952） |
+| `clear_leveling` | 无 | 清除调平数据（M370） |
+| `do_margin` | `x`,`y`（`scan_margin`+`xmax`,`ymax` 可选） | 扫描加工边界（M495…P1/CiDj） |
+| `do_zprobe` | `x`,`y`,`probe_x`,`probe_y` | Z 轴高度探测（M495…OiFj） |
+| `do_leveling` | `x`,`y`,`width`,`height`,`x_points`,`y_points`,`clearance` | 自动调平（M495…O0F0AaBbIiJjHh） |
+| `config_and_run` | `path`,`x`,`y` + 可选 scan_margin/z_probe/leveling 组 | buffer 预置 + play（Config and Run，规约 3.5） |
+| `sync_time` / `query_time` | `timestamp` 可选 | 时间同步 / 查询机器时间 |
+| `config_set` / `config_get` / `config_restore` / `config_default` | `key`,`value`（set/get） | Config 参数读写与恢复（规约 2.7） |
+| `list_files` / `mkdir` / `remove` / `rename` | `path` / `src`,`dst` | SD 卡目录管理 |
+| `wifi_scan` / `wifi_connect` / `wifi_disconnect` | `ssid`,`password` | WiFi 配网 |
+| `playing_file` | 无 | 当前加工文件路径与 MD5（0xB7） |
+| `download_file` / `upload_file` | `path`、`local_path` | 文件传输（0xB0~0xB6，支持重传） |
+| `discover` | `timeout_ms` 可选 | 监听 UDP 3333 广播发现设备 |
+| `raw` | `command` | 透传任意文本指令 |
+
 ### 工厂和目录
 
 - `PROTOCOL_CLASSES`：协议名到实现类的映射；`wifi` 映射到 `TcpProtocol`。
@@ -799,7 +852,21 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 
 ### `TestExecutor.__init__()`
 
-保存数据库实例，并创建单工作线程的 `ThreadPoolExecutor`。单线程意味着同一个服务实例一次只执行一个产品，避免硬件并发访问。
+保存数据库实例，并创建单工作线程的 `ThreadPoolExecutor`。单线程意味着同一个服务实例一次只执行一个产品，避免硬件并发访问。同时初始化调试会话表 `debug_sessions`（run_id → `_DebugSession`）与保护锁。
+
+### `DebugAborted` / `_DebugSession`
+
+单步调试支持（仅 v1 步骤式流程）：`_DebugSession` 保存断点集合、单步/继续模式、命令事件与暂停时的变量快照；起步 `mode=step`（第一个测试项前即暂停）。`DebugAborted` 在调试中止时抛出，按执行异常收尾（调试运行不生成报告）。
+
+### `start_debug(run_id, breakpoints)` / `debug_command(run_id, command)` / `debug_state(run_id)`
+
+- `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话。
+- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；仅暂停中受理。
+- `debug_state()`：运行详情附带暂停位置、模式、断点与变量快照。
+
+### `_debug_checkpoint(session, run_id, step, context)`
+
+每个测试项执行前的检查点：单步模式或命中断点时置暂停状态、保存变量快照、更新 `current_item`，阻塞等待调试命令；`stop` 抛 `DebugAborted`，`step`/`continue` 切换模式后继续执行。
 
 ### `submit(run_id)`
 
@@ -807,7 +874,7 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 
 ### `shutdown()`
 
-停止线程池接收新任务，取消尚未开始的任务，并等待正在执行的测试结束，避免退出时数据库连接和硬件线程交叉关闭。
+先把所有暂停中的调试会话按中止唤醒，再停止线程池接收新任务，取消尚未开始的任务，并等待正在执行的测试结束，避免退出时数据库连接和硬件线程交叉关闭。
 
 ### `_protocol(name, cache, context)`
 
@@ -841,8 +908,8 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 
 1. 调用 `_execute_run()`。
 2. 捕获未预期异常，把未完成项标记为 FAIL，并记录运行异常。
-3. 无论成功失败，最终关闭所有协议连接。
-4. 调用 `_finalize()` 生成正式报告。
+3. 无论成功失败，最终关闭所有协议连接并清理调试会话。
+4. 调用 `_finalize()` 生成正式报告（调试运行返回空 ID，跳过报告与上传）。
 5. 如果开启 `auto_upload`，创建 `MESUploader` 上传；上传失败只记录，不删除报告。
 
 ### `_execute_run(run_id, protocols)`
@@ -852,7 +919,7 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 1. 读取运行和脚本快照。
 2. 建立上下文：`sn`、`station`、`operator`、`run_id`、`product_model` 和脚本变量。
 3. 按顺序遍历步骤。
-4. 更新运行 `current_item` 和测试项 `RUNNING`。
+4. 更新运行 `current_item` 和测试项 `RUNNING`；调试运行的会话在此进入 `_debug_checkpoint()` 暂停等待。
 5. 根据 `retries` 计算最大尝试次数。
 6. 每次尝试调用 `_execute_actions()`，成功则停止重试。
 7. 失败后若还有次数，更新“正在重试”消息。
@@ -868,11 +935,12 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 3. 把仍为 PENDING/RUNNING 的项按 FAIL 处理。
 4. 统计总数、通过数和失败数。
 5. 只有项目非空且全部 PASS，报告才是 PASS。
-6. 创建报告 ID 和 `RPT-日期-随机码` 报告编号。
-7. 构造完整标准报告 JSON，包括脚本、工位、操作员、明细和统计。
-8. 更新运行状态与产品最后测试时间。
-9. 插入 `reports`，利用唯一约束做最后防线。
-10. 返回报告 ID，供自动 MES 上传使用。
+6. 调试运行（`debug=1`）到此为止：只更新运行状态与产品最后测试时间，返回空 ID——不生成报告、不进入 MES 上传与复测统计。
+7. 创建报告 ID 和 `RPT-日期-随机码` 报告编号。
+8. 构造完整标准报告 JSON，包括脚本、工位、操作员、明细和统计。
+9. 更新运行状态与产品最后测试时间。
+10. 插入 `reports`，利用唯一约束做最后防线。
+11. 返回报告 ID，供自动 MES 上传使用。
 
 ## 7.7 `mes.py`：MES 报文和上传
 
@@ -1030,7 +1098,19 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 `GET /api/test-runs/active`：页面刷新后恢复尚未完成的运行。
 
-`GET /api/test-runs/{run_id}`：返回当前状态和逐项明细，供前端轮询。
+`GET /api/test-runs/{run_id}`：返回当前状态和逐项明细，供前端轮询；调试运行附带 `debug_run` 标记与 `debug` 状态（暂停位置、模式、断点、变量快照）。
+
+`POST /api/test-runs/{run_id}/debug`：单步调试控制（仅管理员），body `{"command": "continue"|"step"|"stop"}`；仅在调试暂停中受理，否则 409。
+
+`POST /api/test-runs` 的 `debug` 字段（仅管理员、仅 v1 步骤式流程）：`{"breakpoints": [步骤ID]}` 创建调试运行——跳过合格/复测次数复检（工位占用限制仍生效），运行写入 `debug=1`，执行器起步即暂停在第一个测试项前；调试运行不生成报告、不计复测次数。
+
+### 手动控制与设备文件 API（仅管理员）
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST | `/api/manual/carvera/execute` | 用保存的 Carvera 配置执行任意设备操作（body `{"operation", "params"}`）；连接常驻复用（`_manual_carvera()`），配置变更自动重建，仿真状态在指令间保持 |
+| POST | `/api/manual/carvera/disconnect` | 断开手动控制常驻连接 |
+| GET | `/api/protocols/carvera/files?path=` | 列出设备文件（限 `/sd` 下），返回带完整路径的条目，供流程编辑器文件下拉与手动控制共用 |
 
 ### 报告 API
 
@@ -1101,10 +1181,10 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 ### 侧边栏和顶部栏
 
 - 登录页：账号密码登录、角色说明和默认账号快捷填充。
-- `.sidebar`：品牌、当前工位、六个主导航、当前用户、修改密码和退出入口。
+- `.sidebar`：品牌、当前工位、八个主导航、当前用户、修改密码和退出入口。
 - `.topbar`：页面标题、说明、本地时间、当前角色和 PRODUCTION 标识。
 
-导航通过 `data-page` 与六个 `<section>` 对应，不依赖第三方路由。操作工只显示生产测试和报告中心，管理页面同时由前端隐藏、导航拦截和后端中间件保护。
+导航通过 `data-page` 与八个 `<section>` 对应，不依赖第三方路由。操作工只显示生产测试和报告中心，管理页面同时由前端隐藏、导航拦截和后端中间件保护。
 
 ### 生产测试页 `#page-production`
 
@@ -1124,13 +1204,22 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 ### 流程编排页 `#page-scripts`
 
 - 流程库：`#script-list`。
-- 新建、校验、保存按钮。
+- 新建、校验、单步调试、保存按钮。
 - 名称和型号：`#draft-name`、`#draft-model`。
 - 步骤容器：`#steps-container`。
 - 校验结果：`#validation-results`。
 - 高级 JSON：`#script-json`。
+- 调试弹窗 `#debug-modal`：断点勾选、暂停横幅、逐项状态、变量快照与继续/单步/中止控制。
+- 共享设备文件下拉数据源 `#carvera-file-options`（Carvera 文件参数聚焦时填充）。
 
 表单模式和 JSON 模式编辑的是同一个 `state.draft`，保存前都经过后端编译。
+
+### 手动控制页 `#page-manual`
+
+- 机器状态面板：`#manual-status`、`#manual-conn-badge`（进入页面 2 秒轮询）。
+- 点动面板：`#manual-jog` + 步长 `#manual-jog-distance`。
+- 指令分组：`#manual-commands`（由 `manualOpGroups` 生成全部规约指令行）。
+- 执行日志：`#manual-log`；工具栏「刷新状态 / 断开连接 / 急停」。
 
 ### 通讯配置页 `#page-protocols`
 
@@ -1304,19 +1393,19 @@ UTC 时间转本地时间；毫秒根据大小显示为 ms 或秒。
 
 生成下拉选项和动作输入框，减少重复 HTML。
 
-### `renderAction(action, si, ai)`
+### `renderAction(action, si, ai, protocol)`
 
 根据动作类型动态生成不同字段：
 
 - request/send：数据、编码、保存变量。
 - receive：变量、超时、字节数。
-- execute：操作名、JSON 参数、结果变量。
+- execute：操作名、JSON 参数、结果变量；`protocol === "carvera"` 时改为设备操作下拉（`carveraOperations`，与 protocols.py 的 execute 分支一一对应）+ 按 `carveraParamSpecs` 渲染的结构化参数（数字/是否/枚举/文本，经 `data-param-key` 回写 params），切换操作时清空旧参数并整体重渲染；新建 execute 动作由 `defaultActionFor()` 按协议给默认值（carvera 默认 `status`）。
 - set：变量名和值。
 - assert：实际值、操作符、期望值、失败提示。
 - sleep：毫秒。
 - flash：固件名称（下拉候选来自固件仓，可手输 `${变量}`）、目标槽位、结果变量、烧录超时与擦除/校验/复位开关。
 
-`si`、`ai` 分别是步骤和动作下标，用于事件更新正确定位。
+`si`、`ai` 分别是步骤和动作下标，用于事件更新正确定位；`protocol` 为步骤协议，决定 execute 动作的表单形态。
 
 ### `renderSteps()`
 
@@ -1346,7 +1435,23 @@ UTC 时间转本地时间；毫秒根据大小显示为 ms 或秒。
 
 集中绑定新建、校验、保存、添加步骤、步骤排序、动作增删、字段输入和高级 JSON 应用事件。
 
-## 8.7 通讯配置函数
+## 8.7 Carvera 文件下拉、手动控制与单步调试函数
+
+### `loadCarveraFileOptions(input)`
+
+带 `data-file-picker` 的文件参数输入框（play/config_and_run/download_file 的 path、list_files 目录、remove/rename 路径）聚焦时，按其目录部分请求 `/api/protocols/carvera/files`，把设备文件填入共享 `#carvera-file-options` datalist；目录选中后再次聚焦可逐级进入。React 画布编辑器复用同一 datalist（`FlowEditor.tsx` 的 `loadCarveraFileOptions()`）。
+
+### 手动控制页（`manualOpGroups` / `renderManualCommands()` / `executeManual()` / `refreshManualStatus()`）
+
+- `manualOpGroups`：全部规约指令的分组表（状态查询/加工控制/运动与原点/刀具/激光与探针/主轴与辅助/探测调平/文件管理/网络配置），参数表单复用 `carveraParamSpecs`。
+- 点动面板按当前步长对 X/Y/Z/A 发 `jog`；顶部「急停」直发 `estop`。
+- `executeManual()` 调 `/api/manual/carvera/execute` 并写执行日志，成功后刷新状态面板；进入页面开始 2 秒状态轮询，离开停止（`startManualPage()`/`stopManualPage()`）。
+
+### 单步调试（`openDebugModal()` / `startDebugRun()` / `renderDebugRun()` / `sendDebugCommand()`）
+
+流程编排工具栏「单步调试」打开弹窗：勾选断点测试项后以 `debug.breakpoints` 调 `POST /api/test-runs` 创建调试运行；轮询运行详情渲染暂停横幅、逐项状态（断点圆点）、变量快照，「继续/单步/中止」调 `POST /api/test-runs/{id}/debug`；关闭未结束的调试会先确认并中止，避免暂停的运行一直占用工位。
+
+## 8.8 通讯配置函数
 
 ### `loadProtocols() / selectedProtocol()`
 
@@ -1368,7 +1473,7 @@ PUT 保存当前协议，更新本地配置和 JSON 编辑器。
 
 先保存，再调用连接测试 API；显示成功或具体驱动/连接错误。
 
-## 8.8 MES 与工位配置函数
+## 8.9 MES 与工位配置函数
 
 ### `loadMesSettings()`
 
@@ -1382,7 +1487,7 @@ PUT 保存当前协议，更新本地配置和 JSON 编辑器。
 
 先保存配置，再请求本地预览。不会调用真实 MES。
 
-## 8.9 报告和全局事件函数
+## 8.10 报告和全局事件函数
 
 ### `loadReports()`
 
@@ -1415,7 +1520,7 @@ PUT 保存当前协议，更新本地配置和 JSON 编辑器。
 5. 恢复活动运行。
 6. 根据 URL hash 打开对应页面。
 
-## 8.10 React Flow 复杂图形编辑器
+## 8.11 React Flow 复杂图形编辑器
 
 复杂画布现在使用 React + TypeScript + React Flow，源码位于 `src/testsystem/frontend`，支持五类节点：test、condition、parallel、loop 和 subflow。节点采用递归 AST，画布由 AST 生成，保存时仍使用原来的 `state.draft` 和脚本 API。
 
@@ -1471,7 +1576,7 @@ PUT 保存当前协议，更新本地配置和 JSON 编辑器。
 | --- | --- | --- |
 | `id` | 是 | 字母开头，只允许字母、数字、下划线、连字符，同一脚本唯一 |
 | `name` | 是 | 页面和报告中的测试项名称 |
-| `protocol` | 是 | simulator/serial/can/tcp/modbus/bluetooth/wifi/mqtt/jlink |
+| `protocol` | 是 | simulator/serial/can/tcp/modbus/bluetooth/wifi/mqtt/jlink/carvera |
 | `timeout_ms` | 否 | 步骤超时，默认 5000 |
 | `retries` | 否 | 失败后额外重试次数，默认 0 |
 | `on_fail` | 否 | `stop` 停止后续或 `continue` 继续 |

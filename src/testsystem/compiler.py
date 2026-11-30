@@ -24,6 +24,7 @@ SUPPORTED_PROTOCOLS = {
     "wifi",
     "mqtt",
     "jlink",
+    "carvera",
 }
 # 动作类型：收发/执行设备操作/变量赋值/断言/延时/固件烧录
 ACTION_TYPES = {"request", "send", "receive", "execute", "set", "assert", "sleep", "flash"}

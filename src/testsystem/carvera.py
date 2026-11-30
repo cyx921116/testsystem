@@ -1,0 +1,826 @@
+"""Carvera/Makera 设备通讯规约核心：帧编解码、状态/诊断解析与设备仿真。
+
+依据《Carvera-Controller 通讯规约设计》（V0.16，Makera-01-1000000002）实现：
+
+- 帧结构（上下行同构）：``[帧头 0x8668][数据长度 2B][报文类型 1B][数据内容][CRC16 2B][帧尾 0x55AA]``，
+  数据长度 = 报文类型 + 数据内容 + CRC16 的总长度；CRC16 覆盖“数据长度+报文类型+数据内容”。
+- 下行报文类型：0xA1 单字节指令（? / 0x18 / ! / ~）、0xA2 多字节指令与 G 代码、0xB0-0xB7 文件传输。
+- 上行报文类型：0x81 状态查询响应、0x82 诊断查询响应、0x83/0x84/0x85 目录与配网信息、
+  0x90 MDI 普通信息、0x91 告警信息、0xB0-0xB7 文件传输、0x71 固件版本上送。
+
+待核对事项（现有规约提取件缺少文档第 54-67 页，拿到完整文档后修正）：
+
+- 附录 12.1（CRC16 计算方法）不在现有提取件中，``crc16()`` 提供多种常见 CRC16
+  变体，由通讯配置 ``crc16_variant`` 选择（默认 Modbus），拿到完整文档后核对默认值；
+- 多字节字段（数据长度、CRC16）的字节序按大端处理，待附录示例帧核对。
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from dataclasses import dataclass
+from typing import Any
+
+FRAME_HEADER = b"\x86\x68"
+FRAME_TAIL = b"\x55\xAA"
+# 多字节字段字节序（长度与 CRC16），待完整规约附录核对
+FRAME_BYTE_ORDER = "big"
+
+# 文件传输默认帧长度（规约 2.2 节注 1）：WiFi 通道 8192、USB 串口通道 128
+DEFAULT_FRAME_SIZE_WIFI = 8192
+DEFAULT_FRAME_SIZE_USB = 128
+
+# 下行报文类型（Controller → 设备）
+PTYPE_CTRL_SINGLE = 0xA1  # 单字节状态查询类控制指令
+PTYPE_CTRL_MULTI = 0xA2  # 多字节控制指令或 G 代码
+# 文件传输（上下行共用类型值，本次仅定义常量，传输流程待后续实现）
+PTYPE_FILE_START = 0xB0
+PTYPE_FILE_MD5 = 0xB1
+PTYPE_FILE_VIEW = 0xB2
+PTYPE_FILE_DATA = 0xB3
+PTYPE_FILE_END = 0xB4
+PTYPE_FILE_CAN = 0xB5
+PTYPE_FILE_RETRY = 0xB6
+PTYPE_FILE_QUERY = 0xB7
+
+# 上行报文类型（设备 → Controller）
+PTYPE_FIRM_VER = 0x71  # LPC1768 上送固件版本号
+PTYPE_STATUS_RES = 0x81  # 状态查询响应（? 指令）
+PTYPE_DIAG_RES = 0x82  # 诊断查询响应（diagnose 指令）
+PTYPE_LOAD_INFO = 0x83  # 目录/WiFi 列表信息
+PTYPE_LOAD_FINISH = 0x84  # 目录/WiFi 列表结束
+PTYPE_LOAD_ERROR = 0x85  # 目录/WiFi 列表错误
+PTYPE_NORMAL_INFO = 0x90  # MDI 窗口显示的普通信息
+PTYPE_ALARM_INFO = 0x91  # 需要弹窗提醒的告警信息
+
+# 单字节指令（0xA1）：状态查询 ?、急停 0x18、Hold !、解除 Hold ~
+CMD_STATUS = "?"
+CMD_ESTOP = "\x18"
+CMD_HOLD = "!"
+CMD_RESUME_HOLD = "~"
+SINGLE_BYTE_COMMANDS = {CMD_STATUS, CMD_ESTOP, CMD_HOLD, CMD_RESUME_HOLD}
+
+# 机器运行状态（规约 3.3 节第 1 字段）
+MACHINE_STATES = ("Idle", "Run", "Sleep", "Pause", "Wait", "Tool", "Alarm", "Home", "Hold")
+
+
+def _build_crc16_table(poly: int, reflected: bool) -> list[int]:
+    """生成查表法 CRC16 表（规约要求查表法以减小单片机开销，此处同样在模块加载时生成）。"""
+    table = []
+    for byte in range(256):
+        if reflected:
+            value = byte
+            for _ in range(8):
+                value = (value >> 1) ^ poly if value & 1 else value >> 1
+        else:
+            value = byte << 8
+            for _ in range(8):
+                value = ((value << 1) ^ poly) & 0xFFFF if value & 0x8000 else (value << 1) & 0xFFFF
+        table.append(value)
+    return table
+
+
+_CRC16_TABLES = {
+    "msb": _build_crc16_table(0x1021, False),
+    "lsb": _build_crc16_table(0xA001, True),
+}
+
+# CRC16 变体：名称 → (查表, 初值)。规约附录缺失，联机时按固件实际算法选择
+CRC16_VARIANTS = {
+    "modbus": ("lsb", 0xFFFF),
+    "ccitt-false": ("msb", 0xFFFF),
+    "xmodem": ("msb", 0x0000),
+    "arc": ("lsb", 0x0000),
+}
+
+
+def crc16(data: bytes, variant: str = "modbus") -> int:
+    """查表法计算帧 CRC16（覆盖 数据长度+报文类型+数据内容）。
+
+    TODO: 规约附录 12.1（CRC16 计算方法）不在现有提取件中，默认 Modbus 变体
+    （多项式 0xA001、初值 0xFFFF）为占位，拿到完整文档后核对默认变体。
+    """
+    try:
+        table_name, value = CRC16_VARIANTS[variant]
+    except KeyError:
+        raise ValueError(f"不支持的 CRC16 变体：{variant}") from None
+    table = _CRC16_TABLES[table_name]
+    for byte in data:
+        if table_name == "msb":
+            value = ((value << 8) & 0xFFFF) ^ table[((value >> 8) ^ byte) & 0xFF]
+        else:
+            value = (value >> 8) ^ table[(value ^ byte) & 0xFF]
+    return value
+
+
+@dataclass
+class CarveraFrame:
+    """一帧已解析的报文：类型 + 数据内容（负载为文本时经 ``text`` 取用）。"""
+
+    type: int
+    payload: bytes = b""
+
+    @property
+    def text(self) -> str:
+        return self.payload.decode("utf-8", errors="replace").strip()
+
+
+def pack_frame(msg_type: int, payload: bytes = b"", variant: str = "modbus") -> bytes:
+    """按规约组帧：帧头 + 长度 + 类型 + 数据 + CRC16 + 帧尾。"""
+    length = 1 + len(payload) + 2
+    body = length.to_bytes(2, FRAME_BYTE_ORDER) + bytes([msg_type]) + payload
+    return FRAME_HEADER + body + crc16(body, variant).to_bytes(2, FRAME_BYTE_ORDER) + FRAME_TAIL
+
+
+class FrameError(ValueError):
+    """帧解析失败（CRC/帧尾校验不通过），FrameParser 内部吞掉并重新同步，不向外抛。"""
+
+
+class FrameParser:
+    """流式帧解析器：串口/TCP 字节流喂入，吐出完整帧；坏帧自动重新同步。
+
+    处理粘包/拆包：不足一帧时缓存等待，CRC 或帧尾错误时丢弃帧头逐字节重扫。
+    """
+
+    def __init__(self, variant: str = "modbus") -> None:
+        if variant not in CRC16_VARIANTS:
+            raise ValueError(f"不支持的 CRC16 变体：{variant}")
+        self.variant = variant
+        self._buffer = bytearray()
+
+    def feed(self, data: bytes) -> list[CarveraFrame]:
+        self._buffer.extend(data)
+        frames = []
+        while True:
+            try:
+                frame = self._extract()
+            except FrameError:
+                continue
+            if frame is None:
+                break
+            frames.append(frame)
+        return frames
+
+    def _extract(self) -> CarveraFrame | None:
+        start = self._buffer.find(FRAME_HEADER)
+        if start < 0:
+            # 保留可能是帧头前一个 0x86 的字节，其余丢弃
+            self._buffer = self._buffer[-1:] if self._buffer.endswith(b"\x86") else bytearray()
+            return None
+        if start:
+            del self._buffer[:start]
+        if len(self._buffer) < 4:
+            return None
+        length = int.from_bytes(self._buffer[2:4], FRAME_BYTE_ORDER)
+        total = 2 + 2 + length + 2
+        if length < 3 or total > 2 + 2 + 8192 + 2 + 16:
+            raise FrameError("数据长度非法")
+        if len(self._buffer) < total:
+            return None
+        raw = bytes(self._buffer[:total])
+        del self._buffer[:total]
+        if raw[total - 2:] != FRAME_TAIL:
+            raise FrameError("帧尾校验失败")
+        if crc16(raw[2:total - 4], self.variant) != int.from_bytes(raw[total - 4:total - 2], FRAME_BYTE_ORDER):
+            raise FrameError("CRC16 校验失败")
+        return CarveraFrame(type=raw[4], payload=raw[5:total - 4])
+
+
+def _numbers(text: str) -> list[Any]:
+    """把逗号分隔字段解析为数值列表（整数值给 int，其余 float，无法解析保留字符串）。"""
+    values = []
+    for part in text.split(","):
+        part = part.strip()
+        try:
+            values.append(int(part))
+        except ValueError:
+            try:
+                values.append(float(part))
+            except ValueError:
+                values.append(part)
+    return values
+
+
+def parse_status(text: str) -> dict[str, Any]:
+    """解析状态查询响应（规约 3.3）：``<Idle|MPos:...|WPos:...|...>`` → 结构化字典。
+
+    字段随固件版本增减，未识别的字段保留在 ``extra`` 中；``raw`` 保留原始字符串。
+    """
+    content = text.strip()
+    if content.startswith("<") and content.endswith(">"):
+        content = content[1:-1]
+    segments = [segment for segment in content.split("|") if segment]
+    result: dict[str, Any] = {"state": segments[0].strip() if segments else "", "raw": text.strip()}
+    extra: dict[str, Any] = {}
+    for segment in segments[1:]:
+        key, sep, value = segment.partition(":")
+        if not sep:
+            continue
+        key = key.strip()
+        values = _numbers(value)
+        if key == "MPos":
+            result["mpos"] = values
+        elif key == "WPos":
+            result["wpos"] = values
+        elif key == "F":
+            result["feed"] = {"current": values[0], "target": values[1], "override": values[2]}
+        elif key == "S":
+            names = ["current", "target", "override", "dust_on", "temp", "cabinet_temp",
+                     "auto_blow", "auto_bed_clean", "auto_ext_out", "static_remove"]
+            result["spindle"] = dict(zip(names, values))
+        elif key == "T":
+            tool = {"number": values[0], "tlo": values[1] if len(values) > 1 else None}
+            if len(values) > 2:  # 手动换刀机型第 3 个参数为下一把刀号
+                tool["next_number"] = values[2]
+            result["tool"] = tool
+        elif key == "W":
+            result["probe_voltage"] = values[0]
+        elif key == "L":
+            names = ["mode", "on", "test", "power", "override"]
+            result["laser"] = dict(zip(names, values))
+        elif key == "P":
+            result["progress"] = {"line": values[0], "percent": values[1], "remaining_s": values[2]}
+        elif key == "A":
+            result["atc"] = values[0]
+        elif key == "O":
+            result["leveling_offset"] = values[0]
+        elif key == "H":
+            result["halt_reason"] = values[0]
+        elif key == "C":
+            names = ["machine_code", "factory_code", "inch", "absolute"]
+            result["config"] = dict(zip(names, values))
+        elif key == "E":
+            names = ["file_transfer", "timelapse_auto", "timelapse_recording", "tf_used_mb", "tf_total_mb"]
+            result["ext"] = dict(zip(names, values))
+        else:
+            extra[key] = values
+    if extra:
+        result["extra"] = extra
+    return result
+
+
+def parse_diag(text: str) -> dict[str, Any]:
+    """解析诊断查询响应（规约 3.4）：``{S:...|L:...|...|RSSI:-37}`` → 结构化字典。"""
+    content = text.strip()
+    if content.startswith("{") and content.endswith("}"):
+        content = content[1:-1]
+    result: dict[str, Any] = {"raw": text.strip()}
+    extra: dict[str, Any] = {}
+    for segment in (item for item in content.split("|") if item):
+        key, sep, value = segment.partition(":")
+        if not sep:
+            continue
+        key = key.strip()
+        values = _numbers(value)
+        if key == "S":
+            result["spindle"] = {"on": values[0], "rpm": values[1] if len(values) > 1 else None}
+        elif key == "L":
+            result["laser"] = {"on": values[0], "power": values[1] if len(values) > 1 else None}
+        elif key == "V":
+            # Carvera 为集尘器，Air/Z1 为电控箱风扇（规约 3.4 第 3 条）
+            result["vacuum"] = {"on": values[0], "power": values[1] if len(values) > 1 else None}
+        elif key == "F":
+            result["fan"] = {"on": values[0], "power": values[1] if len(values) > 1 else None}
+        elif key == "G":
+            names = ["light", "beep", "ext_in", "ext_out", "ext_out_level"]
+            result["misc"] = dict(zip(names, values))
+        elif key == "T":
+            result["tool_sensor_pwr"] = values[0]
+        elif key == "R":
+            result["air"] = values[0]
+        elif key == "C":
+            result["probe_charge"] = values[0]
+        elif key == "E":
+            names = ["x_minus", "x_plus", "y_minus", "y_plus", "z_plus", "cover", "a_plus", "c_plus"]
+            result["limits"] = dict(zip(names, values))
+        elif key == "P":
+            result["probe"] = {"probe": values[0], "calib": values[1] if len(values) > 1 else None}
+        elif key == "A":
+            result["atc"] = {"atc_limit": values[0], "tool_sensor": values[1] if len(values) > 1 else None}
+        elif key == "I":
+            result["estop"] = values[0]
+        elif key == "RSSI":
+            result["rssi"] = values[0]
+        else:
+            extra[key] = values
+    if extra:
+        result["extra"] = extra
+    return result
+
+
+def parse_kv_text(text: str) -> tuple[str, str] | None:
+    """解析 ``version = 1.0.7.0.1.4`` 形式的键值文本响应，非键值形式返回 None。"""
+    key, sep, value = text.partition("=")
+    if not sep:
+        return None
+    return key.strip(), value.strip()
+
+
+def _scalar(text: str) -> Any:
+    """单值转数值（整数优先，其次浮点），失败保留字符串。"""
+    values = _numbers(text)
+    return values[0] if values else ""
+
+
+def parse_model(text: str) -> dict[str, Any]:
+    """解析 model 应答（规约 2.4-31）：``model = C1, 1, 4, 1085,Idle``
+    → 机型字符串/类型代码/厂内设置码/探针地址/运行状态。"""
+    pair = parse_kv_text(text)
+    parts = [item.strip() for item in (pair[1] if pair else text).split(",")]
+    result: dict[str, Any] = {"raw": text.strip(), "model": parts[0] if parts else ""}
+    for name, index in [("type_code", 1), ("config_code", 2), ("probe_address", 3), ("state", 4)]:
+        if len(parts) > index and parts[index]:
+            result[name] = _scalar(parts[index])
+    return result
+
+
+def parse_sys_time(text: str) -> dict[str, Any]:
+    """解析 sys-time 应答（规约 2.4-36）：``sys-time-data = 2026/04/09 16:20,61737,881``
+    → 首次开机时间/总开机时间(秒)/总加工时间(秒)。"""
+    pair = parse_kv_text(text)
+    parts = [item.strip() for item in (pair[1] if pair else text).split(",")]
+    result: dict[str, Any] = {"raw": text.strip()}
+    for name, index in [("first_power_on", 0), ("total_power_on", 1), ("total_running", 2)]:
+        if len(parts) > index and parts[index]:
+            result[name] = _scalar(parts[index])
+    return result
+
+
+def parse_list_entry(line: str) -> dict[str, Any]:
+    """解析 ls -s 返回的一行（规约 2.5-1）：目录名以 / 结尾、大小为 0，大小与日期间以空格分割。"""
+    text = line.strip()
+    name, _, rest = text.partition(" ")
+    size_text, _, date = rest.strip().partition(" ")
+    entry: dict[str, Any] = {"name": name, "raw": text}
+    entry["directory"] = name.endswith("/")
+    try:
+        entry["size"] = int(size_text)
+    except ValueError:
+        entry["size"] = 0
+        entry["date"] = rest.strip()
+        return entry
+    entry["date"] = date.strip()
+    return entry
+
+
+def parse_wifi_entry(line: str) -> dict[str, Any]:
+    """解析 wlan -e 扫描结果一行（规约 2.6-1）：``SSID,是否需要密码,信号强度,是否当前连接``。"""
+    parts = [item.strip() for item in line.strip().split(",")]
+    entry: dict[str, Any] = {"ssid": parts[0] if parts else "", "raw": line.strip()}
+    if len(parts) > 1:
+        entry["auth"] = parts[1] == "1"
+    if len(parts) > 2:
+        entry["rssi"] = _scalar(parts[2])
+    if len(parts) > 3:
+        entry["connected"] = parts[3] == "1"
+    return entry
+
+
+def parse_udp_broadcast(text: str) -> dict[str, Any] | None:
+    """解析 UDP 3333 广播（规约 3.6）：``名称,IP,TCP端口,busy标志,运行状态``，字段不足返回 None。"""
+    parts = [item.strip() for item in text.strip().split(",")]
+    if len(parts) < 5:
+        return None
+    return {
+        "name": parts[0],
+        "ip": parts[1],
+        "port": _scalar(parts[2]),
+        "busy": parts[3] == "1",
+        "state": parts[4],
+    }
+
+
+class CarveraDeviceSim:
+    """Carvera/Makera 设备仿真器：接收下行帧并生成符合规约的上行帧。
+
+    维护一台虚拟机器的状态机（Idle/Run/Pause/Hold/Alarm）、加工进度与虚拟
+    SD 卡文件系统，响应状态/诊断查询、目录管理（ls/mkdir/rm/mv）、WiFi 配网
+    （wlan）、当前加工文件查询（0xB7）与文件上传/下载（0xB0~0xB6），
+    并跟踪坐标/刀具/主轴/激光/辅助开关等可被 G 代码与 M 代码指令改写的状态，
+    用于无硬件验证帧编解码与测试流程。
+    配置项：sn、version、model、factory_code、probe_address、latency_ms、
+    files（虚拟文件 {路径: 文本内容}）、wifi_list（扫描结果文本）。
+    """
+
+    def __init__(self, config: dict[str, Any] | None = None):
+        config = config or {}
+        self.sn = str(config.get("sn", "Z1SIM0001"))
+        self.version = str(config.get("version", "1.0.7.0.1.4"))
+        self.model = str(config.get("model", "Z1"))
+        self.factory_code = int(config.get("factory_code", 4))
+        self.probe_address = int(config.get("probe_address", 1085))
+        self.latency_ms = max(0, int(config.get("latency_ms", 0)))
+        self.state = "Idle"
+        self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
+        self.feed_override = 100
+        self.spindle_override = 100
+        self.started_at = time.time()
+        self.playing_file = ""
+        files = config.get("files") or {"/sd/gcodes/demo.nc": "G21\nG1 X10 F3000\n", "/sd/config.txt": "stop_on_cover_open true\n"}
+        self.files: dict[str, bytes] = {str(path): str(content).encode() for path, content in files.items()}
+        self.wifi_list = str(config.get("wifi_list", "MakeraOffice_2L,1,-38,0\nOUCK,1,-70,0"))
+        self.wifi_connected = ""
+        # 运动/刀具/主轴/激光/辅助开关等可被指令改写的仿真状态
+        self.mpos = {"X": -1.0, "Y": -1.0, "Z": -1.0, "A": 0.0, "B": 0.0}
+        self.wpos = {"X": 144.412, "Y": 158.7, "Z": 77.955, "A": 8.001, "B": 0.0}
+        self.tool_number = 1
+        self.tlo = -15.18
+        self.spindle_rpm = 0.0
+        self.laser = {"mode": 0, "on": 0, "test": 0, "power": 0.0, "override": 100.0}
+        self.aux = {"dust_on": 0, "auto_blow": 0, "auto_bed_clean": 0, "auto_ext_out": 0, "static_remove": 0}
+        self.timelapse_auto = 1
+        self.fan = 0
+        self.vacuum = 0
+        self.light = 1
+        self.beep = 0
+        self.ext_out = 0
+        self.ext_out_level = 0
+        self.air = 0
+        self.tool_sensor_pwr = 0
+        self.wp_change_pwr = 0
+        self.config_store = {"stop_on_cover_open": "true"}
+        self._download: dict[str, Any] | None = None
+        self._upload: dict[str, Any] | None = None
+
+    def handle(self, frame: CarveraFrame) -> list[CarveraFrame]:
+        """处理一帧下行报文，返回零或多帧上行响应（诊断查询走 0x82 独立帧）。"""
+        if self.latency_ms:
+            time.sleep(self.latency_ms / 1000)
+        if frame.type == PTYPE_CTRL_SINGLE:
+            return self._handle_single(frame.payload[:1])
+        if frame.type == PTYPE_CTRL_MULTI:
+            return self._handle_multi(frame.text)
+        if frame.type == PTYPE_FILE_QUERY:
+            if not self.playing_file:
+                return [CarveraFrame(PTYPE_FILE_QUERY, b"")]
+            md5 = hashlib.md5(self.files.get(self.playing_file, b"")).hexdigest()
+            return [CarveraFrame(PTYPE_FILE_QUERY, f"{self.playing_file}|{md5}".encode())]
+        if frame.type in {PTYPE_FILE_VIEW, PTYPE_FILE_DATA, PTYPE_FILE_END, PTYPE_FILE_CAN, PTYPE_FILE_RETRY}:
+            return self._handle_transfer(frame)
+        return [CarveraFrame(PTYPE_NORMAL_INFO, b"unsupported frame type")]
+
+    def _handle_single(self, command: bytes) -> list[CarveraFrame]:
+        if command == CMD_STATUS.encode():
+            return [CarveraFrame(PTYPE_STATUS_RES, self._status_text().encode())]
+        if command == CMD_ESTOP.encode():
+            self.state = "Alarm"
+            self.spindle_rpm = 0.0
+            return [CarveraFrame(PTYPE_NORMAL_INFO, b"ok")]
+        if command == CMD_HOLD.encode():
+            if self.state == "Run":
+                self.state = "Hold"
+            return [CarveraFrame(PTYPE_NORMAL_INFO, b"ok")]
+        if command == CMD_RESUME_HOLD.encode():
+            if self.state == "Hold":
+                self.state = "Run"
+            return [CarveraFrame(PTYPE_NORMAL_INFO, b"ok")]
+        return [CarveraFrame(PTYPE_NORMAL_INFO, b"unknown command")]
+
+    def _handle_multi(self, command: str) -> list[CarveraFrame]:
+        head = command.strip().partition(" ")[0]
+        if head == "diagnose":
+            return [CarveraFrame(PTYPE_DIAG_RES, self._diag_text().encode())]
+        if head == "ls":
+            return self._list_dir(command)
+        if head in {"mkdir", "rm", "mv"}:
+            return self._manage_path(head, command)
+        if head == "wlan":
+            return self._wlan(command)
+        if head == "download":
+            return self._start_download(command)
+        if head == "upload":
+            return self._start_upload(command)
+        return self._text_response(self._run_command(command))
+
+    def _run_command(self, command: str) -> str:
+        """执行多字节指令并返回响应文本（仿真约定：控制类指令统一应答 ok）。"""
+        head, _, argument = command.partition(" ")
+        head = head.strip()
+        argument = argument.strip()
+        if head == "version":
+            return f"version = {self.version}"
+        if head == "model":
+            return f"model = {self.model}, 1, {self.factory_code}, {self.probe_address},{self.state}"
+        if head == "sn-get":
+            return f"sn = {self.sn}"
+        if head == "ftype":
+            return "ftype = lz"
+        if head == "sys-time":
+            uptime = int(time.time() - self.started_at)
+            return f"sys-time-data = 2026/04/09 16:20,{uptime},{int(uptime / 2)}"
+        if head == "time":
+            return f"time = {argument or int(time.time())}"
+        if head == "play":
+            self.state = "Run"
+            self.playing_file = argument
+            self.spindle_rpm = 10000.0
+            self.progress = {"line": 0, "percent": 0, "remaining_s": 600}
+            return "ok"
+        if head == "suspend" and self.state == "Run":
+            self.state = "Pause"
+            return "ok"
+        if head == "resume" and self.state == "Pause":
+            self.state = "Run"
+            return "ok"
+        if head == "abort":
+            self.state = "Idle"
+            self.spindle_rpm = 0.0
+            self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
+            return "ok"
+        if head == "M220":
+            self.feed_override = int(argument.lstrip("S") or 100)
+            return "ok"
+        if head == "M223":
+            self.spindle_override = int(argument.lstrip("S") or 100)
+            return "ok"
+        return self._run_gcode(head, argument)
+
+    # 坐标设置/点动（G10、G91G0）、归零（$H）、解锁（$X）等 G 代码与 M 代码指令（规约 2.4）
+    def _run_gcode(self, head: str, argument: str) -> str:
+        match = re.fullmatch(r"G10L20P0([XYZA])(-?\d+(?:\.\d+)?)", head)
+        if match:  # 菜单 X=0 / Set X 等：设置轴工作坐标
+            self.wpos[match[1]] = float(match[2])
+            return "ok"
+        match = re.fullmatch(r"G10L2P0X(-?\d+(?:\.\d+)?)Y(-?\d+(?:\.\d+)?)", head)
+        if match:  # Set work origin：设置工作原点
+            self.wpos["X"], self.wpos["Y"] = float(match[1]), float(match[2])
+            return "ok"
+        match = re.fullmatch(r"G91G0([XYZA])(-?\d+(?:\.\d+)?)", head)
+        if match:  # 手动控制页面点动：机械坐标与工作坐标同步偏移
+            axis, delta = match[1], float(match[2])
+            self.mpos[axis] += delta
+            self.wpos[axis] += delta
+            return "ok"
+        if head == "$X":  # Unlock：解除故障锁定
+            if self.state == "Alarm":
+                self.state = "Idle"
+            return "ok"
+        if head == "$H":  # 归零
+            self.mpos = dict.fromkeys(self.mpos, 0.0)
+            return "ok"
+        if head == "reset":  # 重启 MCU
+            self.state = "Idle"
+            self.spindle_rpm = 0.0
+            self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
+            return "ok"
+        match = re.fullmatch(r"M33([12])(?:\.(\d))?", head)
+        if match:  # M331/M332(.1/.2/.4)：自动外部输出/吹气/清理平台/静电清除开关
+            key = {"": "auto_ext_out", "1": "auto_blow", "2": "auto_bed_clean", "4": "static_remove"}[match[2] or ""]
+            self.aux[key] = 1 if match[1] == "1" else 0
+            return "ok"
+        match = re.fullmatch(r"M6T(-?\d+)", head) or re.fullmatch(r"M493\.2T(\d+)", head)
+        if match:  # 换刀（M6T-1 为卸刀）/指定当前刀具号
+            self.tool_number = int(match[1])
+            return "ok"
+        if head in {"M321", "M323"}:  # 进入激光模式 / 激光测试模式
+            self.laser["mode"] = 1
+            self.laser["test"] = 1 if head == "M323" else 0
+            return "ok"
+        if head == "M322":  # 退出激光模式
+            self.laser.update(mode=0, on=0)
+            return "ok"
+        if head == "M324":  # 退出激光测试模式
+            self.laser.update(test=0, on=0)
+            return "ok"
+        if head == "M3":  # 开主轴（激光模式下为激光输出，n 为 0~100 的功率比）
+            value = float(argument.lstrip("S") or 0)
+            if self.laser["mode"]:
+                self.laser.update(on=1, power=value)
+            else:
+                self.spindle_rpm = value
+            return "ok"
+        if head == "M5":  # 关主轴 / 关激光输出
+            self.spindle_rpm = 0.0
+            self.laser["on"] = 0
+            return "ok"
+        if head == "M325":  # 激光输出比率 10~100
+            self.laser["override"] = float(argument.lstrip("S") or 100)
+            return "ok"
+        if head == "M811":  # 主轴风扇 20~100
+            self.fan = int(argument.lstrip("S") or 0)
+            return "ok"
+        if head == "M801":  # 内置集尘/电源风扇 0~100
+            self.vacuum = int(argument.lstrip("S") or 0)
+            return "ok"
+        if head == "M851":  # 外部输出 0~100
+            self.ext_out = 1
+            self.ext_out_level = int(argument.lstrip("S") or 0)
+            return "ok"
+        switch = {
+            "M812": ("fan", 0), "M802": ("vacuum", 0), "M852": ("ext_out", 0),
+            "M821": ("light", 1), "M822": ("light", 0),
+            "M7": ("air", 1), "M9": ("air", 0),
+            "M831": ("tool_sensor_pwr", 1), "M832": ("tool_sensor_pwr", 0),
+            "M841": ("wp_change_pwr", 1), "M842": ("wp_change_pwr", 0),
+            "M861": ("beep", 1), "M862": ("beep", 0),
+        }.get(head)
+        if switch:
+            setattr(self, switch[0], switch[1])
+            return "ok"
+        if head == "M951":  # 加工自动启动延时录像 开/关
+            self.timelapse_auto = 1
+            return "ok"
+        if head == "M952":
+            self.timelapse_auto = 0
+            return "ok"
+        if head == "config-set":  # config-set sd <key> <value>
+            parts = argument.split(None, 2)
+            if len(parts) == 3 and parts[0] == "sd":
+                self.config_store[parts[1]] = parts[2]
+            return "ok"
+        if head == "config-get":  # config-get sd <key>
+            parts = argument.split()
+            key = parts[1] if len(parts) > 1 else ""
+            if key in self.config_store:
+                return f"{key} = {self.config_store[key]}"
+            return f"unknown config key: {key}"
+        if head == "config-restore":  # 从 default 恢复
+            self.config_store = {"stop_on_cover_open": "true"}
+            return "ok"
+        if head == "config-default":  # 当前配置设为 default
+            return "ok"
+        # M370 清调平、M491 刀具校准、M471/M472 无线探针、M495/M496 探测与 Goto、buffer 预置指令：
+        # 仿真不改变状态，统一应答 ok
+        return "ok"
+
+    # ---------- 目录管理与 WiFi（0x83/0x84/0x85 多帧应答） ----------
+
+    @staticmethod
+    def _finish() -> list[CarveraFrame]:
+        return [CarveraFrame(PTYPE_LOAD_FINISH, b"")]
+
+    @staticmethod
+    def _load_error(message: str) -> list[CarveraFrame]:
+        return [CarveraFrame(PTYPE_LOAD_ERROR, message.encode())]
+
+    def _list_dir(self, command: str) -> list[CarveraFrame]:
+        argument = command.strip().partition(" ")[2].strip()
+        detailed = argument.startswith("-s")
+        path = (argument[2:].strip() if detailed else argument) or "/sd"
+        prefix = path.rstrip("/") + "/"
+        entries: list[str] = []
+        subdirs: set[str] = set()
+        for file_path, content in sorted(self.files.items()):
+            if not file_path.startswith(prefix):
+                continue
+            rest = file_path[len(prefix):]
+            if "/" in rest:
+                subdirs.add(rest.split("/", 1)[0])
+                continue
+            entries.append(f"{rest} {len(content)} 2026-06-01 12:00" if detailed else rest)
+        frames = [CarveraFrame(PTYPE_LOAD_INFO, f"{name}/ 0".encode()) for name in sorted(subdirs)]
+        frames += [CarveraFrame(PTYPE_LOAD_INFO, entry.encode()) for entry in entries]
+        if not frames:
+            return self._load_error(f"no such directory: {path}")
+        return frames + self._finish()
+
+    def _manage_path(self, head: str, command: str) -> list[CarveraFrame]:
+        arguments = command.strip().split(" ", 1)[1].split() if " " in command.strip() else []
+        if head == "mkdir":
+            return self._finish()  # 目录由文件路径隐含，创建即成功
+        if head == "rm" and arguments:
+            target = arguments[0]
+            prefix = target.rstrip("/") + "/"
+            matched = [path for path in self.files if path == target or path.startswith(prefix)]
+            if not matched:
+                return self._load_error(f"no such file or directory: {target}")
+            for path in matched:
+                del self.files[path]
+            return self._finish()
+        if head == "mv" and len(arguments) >= 2:
+            src, dst = arguments[0], arguments[1]
+            if src not in self.files:
+                return self._load_error(f"no such file: {src}")
+            self.files[dst] = self.files.pop(src)
+            return self._finish()
+        return self._load_error(f"invalid {head} command")
+
+    def _wlan(self, command: str) -> list[CarveraFrame]:
+        argument = command.strip().partition(" ")[2].strip()
+        if argument == "-e":
+            return [CarveraFrame(PTYPE_LOAD_INFO, self.wifi_list.encode())] + self._finish()
+        if argument == "-d disconnect":
+            self.wifi_connected = ""
+            return [CarveraFrame(PTYPE_LOAD_INFO, b"Wifi Disconnected!")] + self._finish()
+        parts = argument.split()
+        ssid = parts[0] if parts else ""
+        known = {line.split(",")[0] for line in self.wifi_list.split("\n") if line.strip()}
+        if ssid in known:
+            self.wifi_connected = ssid
+            ip = "192.168.4.100"
+            return [CarveraFrame(PTYPE_LOAD_INFO, f"Wifi connected, ip: {ip}".encode())] + self._finish()
+        return [
+            CarveraFrame(PTYPE_LOAD_INFO, f"Wifi connect failed: {ssid} not found".encode()),
+            CarveraFrame(PTYPE_LOAD_ERROR, b"connect failed"),
+        ]
+
+    # ---------- 文件传输（0xB0~0xB6） ----------
+
+    def _start_download(self, command: str) -> list[CarveraFrame]:
+        path = command.strip().partition(" ")[2].strip()
+        if path not in self.files:
+            return self._load_error(f"no such file: {path}")
+        self._download = {"path": path, "data": self.files[path], "frame_len": DEFAULT_FRAME_SIZE_WIFI}
+        return [CarveraFrame(PTYPE_FILE_START, path.encode())]
+
+    def _start_upload(self, command: str) -> list[CarveraFrame]:
+        path = command.strip().partition(" ")[2].strip()
+        self._upload = {"path": path, "total": 0, "frame_len": 0, "data": bytearray()}
+        return [CarveraFrame(PTYPE_FILE_START, path.encode())]
+
+    def _handle_transfer(self, frame: CarveraFrame) -> list[CarveraFrame]:
+        if frame.type == PTYPE_FILE_VIEW and self._download is not None:
+            # 上位机请求文件摘要：4 字节空 + 期望帧长，设备回复 总帧数+帧长度
+            want = int.from_bytes(frame.payload[4:6], FRAME_BYTE_ORDER) or DEFAULT_FRAME_SIZE_WIFI
+            data = self._download["data"]
+            frame_len = min(want, DEFAULT_FRAME_SIZE_WIFI)
+            total = (len(data) + frame_len - 1) // frame_len if data else 0
+            self._download.update(frame_len=frame_len, total=total)
+            return [CarveraFrame(PTYPE_FILE_VIEW, total.to_bytes(4, FRAME_BYTE_ORDER) + frame_len.to_bytes(2, FRAME_BYTE_ORDER))]
+        if frame.type == PTYPE_FILE_DATA and self._download is not None:
+            # 上位机按帧序号请求数据
+            seq = int.from_bytes(frame.payload[0:4], FRAME_BYTE_ORDER)
+            data, frame_len = self._download["data"], self._download["frame_len"]
+            chunk = data[seq * frame_len : (seq + 1) * frame_len]
+            return [CarveraFrame(PTYPE_FILE_DATA, seq.to_bytes(4, FRAME_BYTE_ORDER) + chunk)]
+        if frame.type == PTYPE_FILE_END and self._download is not None:
+            self._download = None
+            return []
+        if frame.type == PTYPE_FILE_VIEW and self._upload is not None:
+            # 上位机告知文件摘要后，设备从第 0 帧开始逐帧请求
+            self._upload["total"] = int.from_bytes(frame.payload[0:4], FRAME_BYTE_ORDER)
+            self._upload["frame_len"] = int.from_bytes(frame.payload[4:6], FRAME_BYTE_ORDER)
+            if self._upload["total"] == 0:
+                self.files[self._upload["path"]] = b""
+                self._upload = None
+                return [CarveraFrame(PTYPE_FILE_END, b"")]
+            return [CarveraFrame(PTYPE_FILE_DATA, (0).to_bytes(4, FRAME_BYTE_ORDER))]
+        if frame.type == PTYPE_FILE_DATA and self._upload is not None:
+            seq = int.from_bytes(frame.payload[0:4], FRAME_BYTE_ORDER)
+            self._upload["data"] += frame.payload[4:]
+            next_seq = seq + 1
+            if next_seq >= self._upload["total"]:
+                self.files[self._upload["path"]] = bytes(self._upload["data"])
+                self._upload = None
+                return [CarveraFrame(PTYPE_FILE_END, b"")]
+            return [CarveraFrame(PTYPE_FILE_DATA, next_seq.to_bytes(4, FRAME_BYTE_ORDER))]
+        if frame.type == PTYPE_FILE_CAN:
+            self._download = None
+            self._upload = None
+            return []
+        return [CarveraFrame(PTYPE_NORMAL_INFO, b"unexpected transfer frame")]
+
+    # ---------- 状态/诊断文本 ----------
+
+    def _tick_progress(self) -> None:
+        """加工中每次状态查询推进一次进度，模拟真实加工过程。"""
+        if self.state != "Run":
+            return
+        self.progress["line"] += 25
+        self.progress["percent"] = min(100, self.progress["percent"] + 5)
+        self.progress["remaining_s"] = max(0, self.progress["remaining_s"] - 30)
+        if self.progress["percent"] >= 100:
+            self.state = "Idle"
+            self.spindle_rpm = 0.0
+
+    def _status_text(self) -> str:
+        self._tick_progress()
+        progress = self.progress
+        running = self.state == "Run"
+        feed = 3000.0 if running else 0.0
+        axes = ("X", "Y", "Z", "A", "B")
+        mpos = ",".join(f"{self.mpos[axis]:.4f}" for axis in axes)
+        wpos = ",".join(f"{self.wpos[axis]:.4f}" for axis in axes)
+        laser = self.laser
+        return (
+            f"<{self.state}"
+            f"|MPos:{mpos}"
+            f"|WPos:{wpos}"
+            f"|F:{feed},3000.0,{float(self.feed_override)}"
+            f"|S:{self.spindle_rpm},10000.0,{float(self.spindle_override)},{self.aux['dust_on']},27.0,25.0"
+            f",{self.aux['auto_blow']},{self.aux['auto_bed_clean']},{self.aux['auto_ext_out']},{self.aux['static_remove']}"
+            f"|T:{self.tool_number},{self.tlo:.3f}|W:4.13"
+            f"|L:{laser['mode']},{laser['on']},{laser['test']},{laser['power']:.1f},{laser['override']:.1f}"
+            f"|P:{progress['line']},{progress['percent']},{progress['remaining_s']}"
+            "|A:1|O:-1.351|H:0"
+            f"|C:1,{self.factory_code},0,1"
+            f"|E:0,{self.timelapse_auto},0,1234,5678>\n"
+        )
+
+    def _diag_text(self) -> str:
+        vacuum_on = 1 if self.vacuum else 0
+        fan_on = 1 if self.fan else 0
+        return (
+            f"{{S:{1 if self.spindle_rpm else 0},{int(self.spindle_rpm)}"
+            f"|L:{self.laser['on']},{self.laser['power']:.1f}"
+            f"|V:{vacuum_on},{self.vacuum}"
+            f"|F:{fan_on},{self.fan}"
+            f"|G:{self.light},{self.beep},0,{self.ext_out},{self.ext_out_level}"
+            f"|T:{self.tool_sensor_pwr}|R:{self.air}|C:0"
+            f"|E:0,0,0,0,0,1,1,0|P:0,0|A:0,0|I:{1 if self.state == 'Alarm' else 0}|RSSI:-37}}\n"
+        )
+
+    @staticmethod
+    def _text_response(text: str) -> list[CarveraFrame]:
+        return [CarveraFrame(PTYPE_NORMAL_INFO, text.encode())]

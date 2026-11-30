@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +40,37 @@ class StepFailure(RuntimeError):
         self.actual = actual
         self.expected = expected
         self.assertions = assertions or []
+
+
+class DebugAborted(RuntimeError):
+    """单步调试中被手动中止：按执行异常收尾（调试运行不生成报告）。"""
+
+
+class _DebugSession:
+    """一次调试运行的暂停状态：断点集合、单步/继续模式与命令事件。
+
+    mode 初始为 step（起步即暂停，从第一个测试项开始单步）；
+    暂停时保存变量快照供前端展示，命令由 API 线程写入后 event 唤醒执行线程。
+    """
+
+    def __init__(self, breakpoints: list[str]):
+        self.breakpoints = set(breakpoints)
+        self.mode = "step"
+        self.event = threading.Event()
+        self.command: str | None = None
+        self.paused_at: str | None = None
+        self.variables: dict[str, Any] = {}
+
+
+def _safe_snapshot(context: dict[str, Any]) -> dict[str, Any]:
+    """变量快照：逐项转 JSON 安全值（不可序列化的转字符串），供调试面板展示。"""
+    snapshot: dict[str, Any] = {}
+    for key, value in context.items():
+        try:
+            snapshot[key] = json.loads(json.dumps(value, ensure_ascii=False, default=str))
+        except (TypeError, ValueError):
+            snapshot[key] = str(value)
+    return snapshot
 
 
 def _text(value: Any) -> str:
@@ -97,13 +129,64 @@ class TestExecutor:
         self.db = database
         # 单工作线程：运行串行执行，避免并发争用串口等硬件；多运行自动排队
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="production-test")
+        # 进行中的调试会话（run_id → 会话）；仅 v1 步骤式流程支持
+        self.debug_sessions: dict[str, _DebugSession] = {}
+        self._debug_lock = threading.Lock()
 
     def submit(self, run_id: str) -> None:
         """把运行提交到后台线程（立即返回，前端轮询运行状态）。"""
         self.pool.submit(self._run_safely, run_id)
 
+    def start_debug(self, run_id: str, breakpoints: list[str]) -> None:
+        """为运行注册调试会话（须在 submit 前调用，保证执行线程起步即见会话）。"""
+        with self._debug_lock:
+            self.debug_sessions[run_id] = _DebugSession(breakpoints)
+
+    def debug_command(self, run_id: str, command: str) -> bool:
+        """下发调试命令（continue/step/stop）；仅在暂停中接受，返回是否已受理。"""
+        with self._debug_lock:
+            session = self.debug_sessions.get(run_id)
+            if session is None or session.paused_at is None:
+                return False
+            session.command = command
+            session.event.set()
+            return True
+
+    def debug_state(self, run_id: str) -> dict[str, Any] | None:
+        """调试状态（暂停位置/模式/断点/变量快照）；非调试运行返回 None。"""
+        session = self.debug_sessions.get(run_id)
+        if session is None:
+            return None
+        return {
+            "paused": session.paused_at is not None,
+            "paused_at": session.paused_at,
+            "mode": session.mode,
+            "breakpoints": sorted(session.breakpoints),
+            "variables": session.variables if session.paused_at is not None else {},
+        }
+
+    def _debug_checkpoint(self, session: _DebugSession, run_id: str, step: dict[str, Any], context: dict[str, Any]) -> None:
+        """测试项执行前的调试检查点：命中断点或单步模式时暂停，等待调试命令。"""
+        if session.mode != "step" and step["id"] not in session.breakpoints:
+            return
+        session.paused_at = step["id"]
+        session.variables = _safe_snapshot(context)
+        self.db.execute("UPDATE test_runs SET current_item = ? WHERE id = ?", (step["id"], run_id))
+        session.event.wait()
+        command, session.command = session.command, None
+        session.event.clear()
+        session.paused_at = None
+        if command == "stop":
+            raise DebugAborted("调试已手动中止")
+        session.mode = "step" if command == "step" else "continue"
+
     def shutdown(self) -> None:
-        """服务停止时等待当前运行结束并取消排队任务。"""
+        """服务停止时等待当前运行结束并取消排队任务；暂停中的调试会话按中止唤醒。"""
+        with self._debug_lock:
+            sessions = list(self.debug_sessions.values())
+        for session in sessions:
+            session.command = "stop"
+            session.event.set()
         self.pool.shutdown(wait=True, cancel_futures=True)
 
     def _protocol(self, name: str, cache: dict[str, BaseProtocol], context: dict[str, Any]) -> BaseProtocol:
@@ -310,6 +393,7 @@ class TestExecutor:
                 (str(exc), run_id),
             )
         finally:
+            self.debug_sessions.pop(run_id, None)
             # 关闭本次运行打开的所有硬件连接（正常/异常路径都要释放）
             for protocol in protocols.values():
                 try:
@@ -323,7 +407,7 @@ class TestExecutor:
                     pass
         try:
             report_id = self._finalize(run_id)
-            if self.db.setting("auto_upload", False):
+            if report_id and self.db.setting("auto_upload", False):
                 from .mes import MESUploader
 
                 try:
@@ -372,6 +456,10 @@ class TestExecutor:
                 "UPDATE test_runs SET current_item = ? WHERE id = ?",
                 (step["id"], run_id),
             )
+            session = self.debug_sessions.get(run_id)
+            if session is not None:
+                # 调试检查点：命中断点或单步模式时在此暂停，等待继续/单步/中止命令
+                self._debug_checkpoint(session, run_id, step, context)
             self.db.execute(
                 "UPDATE test_items SET status = 'RUNNING', started_at = ?, message = ? WHERE run_id = ? AND item_id = ?",
                 (item_started, "正在测试", run_id, step["id"]),
@@ -473,6 +561,17 @@ class TestExecutor:
             ).fetchall()
             if any(control["status"] in {"FAIL", "RUNNING", "INTERRUPTED"} for control in controls):
                 status = "FAIL"
+            if run["debug"]:
+                # 调试运行：只更新运行状态，不生成正式报告（不进入 MES 上传与复测统计）
+                connection.execute(
+                    "UPDATE test_runs SET status = ?, current_item = NULL, finished_at = ? WHERE id = ?",
+                    (status, finished_at, run_id),
+                )
+                connection.execute(
+                    "UPDATE products SET last_tested_at = ? WHERE sn = ?",
+                    (finished_at, run["sn"]),
+                )
+                return ""
             report = {
                 "schema_version": "1.0",
                 "id": report_id,

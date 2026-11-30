@@ -9,17 +9,58 @@
 硬件驱动（pyserial/python-can/pymodbus/bleak/paho-mqtt/pylink）都是可选依赖，
 未安装时对应协议在通讯配置页标记“驱动缺失”，调用时给出明确安装提示；
 内置仿真器（SimulatorProtocol）无任何依赖，可完整演示测试流程。
+CarveraProtocol（Carvera/Makera 雕刻机）自带设备仿真传输，帧编解码见 carvera.py。
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import socket
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
+from .carvera import (
+    CMD_ESTOP,
+    CMD_HOLD,
+    CMD_RESUME_HOLD,
+    CMD_STATUS,
+    DEFAULT_FRAME_SIZE_USB,
+    DEFAULT_FRAME_SIZE_WIFI,
+    PTYPE_ALARM_INFO,
+    PTYPE_CTRL_MULTI,
+    PTYPE_CTRL_SINGLE,
+    PTYPE_DIAG_RES,
+    PTYPE_FILE_CAN,
+    PTYPE_FILE_DATA,
+    PTYPE_FILE_END,
+    PTYPE_FILE_QUERY,
+    PTYPE_FILE_RETRY,
+    PTYPE_FILE_START,
+    PTYPE_FILE_VIEW,
+    PTYPE_FIRM_VER,
+    PTYPE_LOAD_ERROR,
+    PTYPE_LOAD_FINISH,
+    PTYPE_LOAD_INFO,
+    PTYPE_NORMAL_INFO,
+    PTYPE_STATUS_RES,
+    SINGLE_BYTE_COMMANDS,
+    CarveraDeviceSim,
+    CarveraFrame,
+    FrameParser,
+    pack_frame,
+    parse_diag,
+    parse_kv_text,
+    parse_list_entry,
+    parse_model,
+    parse_status,
+    parse_sys_time,
+    parse_udp_broadcast,
+    parse_wifi_entry,
+)
 from .data_codec import decode_payload, encode_payload
 from .protocol_definitions import PROTOCOL_DEFINITIONS
 
@@ -546,6 +587,607 @@ class JLinkProtocol(BaseProtocol):
         return {"ok": True, "message": f"J-Link 已连接，Core ID: {self.device.core_id()}"}
 
 
+class CarveraProtocol(BaseProtocol):
+    """Carvera/Makera 雕刻机（规约 V0.16）：0x8668 帧 + 文本指令。
+
+    传输层由 config.transport 选择：simulator（内置设备仿真，无依赖）、
+    serial（USB 串口，需 pyserial）、tcp（WiFi，设备经 UDP 3333 广播自身地址与端口）。
+    - request("?") / request("diagnose") 返回解析后的状态/诊断字典；
+      version、sn-get 等查询返回 0x90 响应文本；ls/wlan/mkdir/rm/mv 聚合
+      0x83/0x84/0x85 多帧应答返回信息行列表；
+    - execute 覆盖规约 2.3~2.7 全部指令：状态/诊断/版本/型号/SN/时间查询、
+      加工控制（play/suspend/resume/abort/estop/hold/unlock/reset/home）、
+      坐标与原点（set_work_position/set_work_origin/probe_work_origin/jog）、
+      刀具（change_tool/drop_tool/calibrate_tool/set_tool_number）、
+      激光（laser_enter/laser_exit/laser_test_enter/laser_test_exit/set_laser_power）、
+      倍率与辅助开关（set_feed_override/set_spindle_override/set_aux_mode/
+      spindle_on/spindle_fan_on/vacuum_on/light_on/air_blow_on/ext_out_on 等）、
+      探测与调平（clear_leveling/do_margin/do_zprobe/do_leveling/goto/config_and_run）、
+      目录管理、WiFi 配网、Config 参数（config_set/config_get/config_restore/
+      config_default）、延时录像（timelapse_on/timelapse_off）、
+      当前加工文件查询（0xB7）、文件上传/下载（0xB0~0xB6）、UDP 发现设备；
+    - CRC16 变体由 config.crc16_variant 选择（规约附录缺失，默认 modbus 待核对）。
+    """
+
+    #: 以 0x83/0x84/0x85 多帧应答的“收集模式”指令首词（列目录、目录管理、配网）
+    COLLECT_COMMANDS = {"ls", "mkdir", "rm", "mv", "wlan"}
+
+    #: 无参数的固定指令操作（规约 2.3/2.4/2.7）：操作名 → 下行指令文本
+    FIXED_COMMANDS = {
+        "unlock": "$X",
+        "home": "$H",
+        "reset": "reset",
+        "clear_leveling": "M370",
+        "drop_tool": "M6T-1",
+        "calibrate_tool": "M491",
+        "laser_enter": "M321",
+        "laser_exit": "M322",
+        "laser_test_enter": "M323",
+        "laser_test_exit": "M324",
+        "probe_pair": "M471",
+        "probe_laser_on": "M472",
+        "spindle_off": "M5",
+        "spindle_fan_off": "M812",
+        "vacuum_off": "M802",
+        "light_on": "M821",
+        "light_off": "M822",
+        "air_blow_on": "M7",
+        "air_blow_off": "M9",
+        "tool_sensor_power_on": "M831",
+        "tool_sensor_power_off": "M832",
+        "wp_change_power_on": "M841",
+        "wp_change_power_off": "M842",
+        "ext_out_off": "M852",
+        "beep_on": "M861",
+        "beep_off": "M862",
+        "timelapse_on": "M951",
+        "timelapse_off": "M952",
+        "config_restore": "config-restore",
+        "config_default": "config-default",
+    }
+
+    def connect(self) -> None:
+        if self.connected:
+            return
+        transport = self.config.get("transport", "simulator")
+        if transport == "simulator":
+            self._io: Any = _CarveraSimIO(self.config)
+        elif transport == "serial":
+            self._io = _CarveraSerialIO(self.config)
+        elif transport == "tcp":
+            self._io = _CarveraTcpIO(self.config)
+        else:
+            raise ProtocolError(f"未知的 Carvera 连接方式：{transport}")
+        self._variant = str(self.config.get("crc16_variant", "modbus"))
+        self._parser = FrameParser(self._variant)
+        self._pending: list[CarveraFrame] = []
+        self.connected = True
+
+    def request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
+        """下发指令并等待响应：? / diagnose 返回解析字典，其余返回 0x90 响应文本。
+
+        ls/mkdir/rm/mv/wlan 为收集模式：聚合 0x83 信息行直到 0x84 结束（0x85 抛错）。
+        等待期间收到 0x91 告警帧按设备异常抛出（规约要求客户端弹窗提醒用户）。
+        """
+        self.connect()
+        command = str(data).strip()
+        msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
+        self._io.write(pack_frame(msg_type, command.encode(), self._variant))
+        deadline = time.monotonic() + timeout_ms / 1000
+        if command.partition(" ")[0] in self.COLLECT_COMMANDS:
+            return self._collect_load(deadline)
+        while True:
+            frame = self._wait_frame(deadline)
+            if frame.type == PTYPE_STATUS_RES:
+                return parse_status(frame.text)
+            if frame.type == PTYPE_DIAG_RES:
+                return parse_diag(frame.text)
+            if frame.type == PTYPE_ALARM_INFO:
+                raise ProtocolError(f"设备告警：{frame.text}")
+            if frame.type == PTYPE_LOAD_ERROR:
+                raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
+            if frame.type in {PTYPE_NORMAL_INFO, PTYPE_FIRM_VER}:
+                return frame.text
+            # 其余帧类型（文件传输等）与当前请求无关，丢弃继续等待
+
+    def _collect_load(self, deadline: float) -> Any:
+        """收集模式：聚合 0x83 信息行直到 0x84 结束；0x85 抛错并附带已收信息。"""
+        lines: list[str] = []
+        while True:
+            frame = self._wait_frame(deadline)
+            if frame.type == PTYPE_LOAD_INFO:
+                lines.append(frame.text)
+            elif frame.type == PTYPE_LOAD_FINISH:
+                return lines if lines else "OK"
+            elif frame.type == PTYPE_LOAD_ERROR:
+                # 失败原因由 0x83 信息行携带（规约 2.6 节），0x85 仅表示失败
+                detail = lines[-1] if lines else (frame.text or "未知原因")
+                raise ProtocolError(f"设备返回错误：{detail}")
+            elif frame.type == PTYPE_ALARM_INFO:
+                raise ProtocolError(f"设备告警：{frame.text}")
+
+    def send(self, data: Any, encoding: str | None = None) -> None:
+        """仅发送不等响应（急停、G 代码流等场景）。"""
+        self.connect()
+        command = str(data).strip()
+        msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
+        self._io.write(pack_frame(msg_type, command.encode(), self._variant))
+
+    def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
+        """等待任意上行帧并按类型解析（用于接收设备主动上送）。"""
+        self.connect()
+        frame = self._wait_frame(time.monotonic() + timeout_ms / 1000)
+        if frame.type == PTYPE_STATUS_RES:
+            return parse_status(frame.text)
+        if frame.type == PTYPE_DIAG_RES:
+            return parse_diag(frame.text)
+        return frame.text
+
+    def execute(self, operation: str, params: dict[str, Any]) -> Any:
+        """结构化设备操作，供测试流程 execute 动作按名调用。"""
+        self.connect()
+        timeout = int(params.get("timeout_ms", self.config.get("timeout_ms", 2000)))
+        if operation == "status":
+            return self.request(CMD_STATUS, timeout_ms=timeout)
+        if operation == "diagnose":
+            return self.request("diagnose", timeout_ms=timeout)
+        if operation in {"version", "model", "sn", "sys_time", "ftype"}:
+            command = {"sn": "sn-get", "sys_time": "sys-time"}.get(operation, operation.replace("_", "-"))
+            text = self.request(command, timeout_ms=timeout)
+            pair = parse_kv_text(str(text))
+            return pair[1] if pair else text
+        if operation == "model_info":
+            return parse_model(str(self.request("model", timeout_ms=timeout)))
+        if operation == "sys_time_info":
+            return parse_sys_time(str(self.request("sys-time", timeout_ms=timeout)))
+        if operation == "play":
+            path = str(params.get("path", "")).strip()
+            if not path:
+                raise ProtocolError("play 操作需要 path 参数（设备上的 G 代码绝对路径）")
+            return self.request(f"play {path}", timeout_ms=timeout)
+        if operation in {"abort", "suspend", "resume"}:
+            return self.request(operation, timeout_ms=timeout)
+        if operation == "estop":
+            return self.request(CMD_ESTOP, timeout_ms=timeout)
+        if operation == "hold":
+            return self.request(CMD_HOLD, timeout_ms=timeout)
+        if operation == "resume_hold":
+            return self.request(CMD_RESUME_HOLD, timeout_ms=timeout)
+        if operation in {"set_feed_override", "set_spindle_override"}:
+            percent = int(params.get("percent", 100))
+            if not 50 <= percent <= 200:
+                raise ProtocolError("倍率取值范围为 50~200（规约 M220/M223）")
+            command = "M220" if operation == "set_feed_override" else "M223"
+            return self.request(f"{command} S{percent}", timeout_ms=timeout)
+        if operation == "sync_time":
+            return self.request(f"time {int(params.get('timestamp') or time.time())}", timeout_ms=timeout)
+        if operation == "list_files":
+            path = str(params.get("path", "/sd/gcodes")).strip() or "/sd/gcodes"
+            command = f"ls -s {path}" if params.get("detailed", True) else f"ls {path}"
+            result = self.request(command, timeout_ms=timeout)
+            lines = result if isinstance(result, list) else [result]
+            return [parse_list_entry(str(line)) for line in lines]
+        if operation in {"mkdir", "remove", "rename"}:
+            if operation == "mkdir":
+                command = f"mkdir {self._required(params, 'path')}"
+            elif operation == "remove":
+                command = f"rm {self._required(params, 'path')}"
+            else:
+                command = f"mv {self._required(params, 'src')} {self._required(params, 'dst')}"
+            result = self.request(command, timeout_ms=timeout)
+            return result if isinstance(result, str) else "；".join(str(line) for line in result)
+        if operation == "wifi_scan":
+            result = self.request("wlan -e", timeout_ms=max(timeout, 10000))
+            lines = result if isinstance(result, list) else [result]
+            # 扫描结果可能在一条报文内以 \n 分隔多个热点
+            entries = [seg for line in lines for seg in str(line).split("\n") if seg.strip()]
+            return [parse_wifi_entry(line) for line in entries]
+        if operation == "wifi_connect":
+            ssid = self._required(params, "ssid")
+            password = str(params.get("password", "")).strip()
+            command = f"wlan {ssid} {password} -e" if password else f"wlan {ssid} -e"
+            result = self.request(command, timeout_ms=max(timeout, 15000))
+            lines = result if isinstance(result, list) else [result]
+            ip = ""
+            for line in lines:
+                _, sep, tail = str(line).partition("ip:")
+                if sep:
+                    ip = tail.strip().strip(".")
+            return {"message": "；".join(str(line) for line in lines), "ip": ip}
+        if operation == "wifi_disconnect":
+            result = self.request("wlan -d disconnect", timeout_ms=timeout)
+            return result if isinstance(result, str) else "；".join(str(line) for line in result)
+        # ---- 规约 2.3/2.4/2.7：运动、刀具、激光、辅助开关、探测调平与 Config 指令 ----
+        if operation in self.FIXED_COMMANDS:
+            return self.request(self.FIXED_COMMANDS[operation], timeout_ms=timeout)
+        if operation == "set_work_position":  # G10L20P0<axis><value>（菜单 X=0 / Set X，规约 2.4-8~16）
+            return self.request(f"G10L20P0{self._axis(params)}{self._num(params, 'value')}", timeout_ms=timeout)
+        if operation == "set_work_origin":  # G10L2P0X<x>Y<y>（Set work origin，规约 2.4-23）
+            return self.request(f"G10L2P0X{self._num(params, 'x')}Y{self._num(params, 'y')}", timeout_ms=timeout)
+        if operation == "probe_work_origin":  # M495.3 H<h> D<d>（Set By XYZ probe，规约 2.4-23）
+            command = f"M495.3 H{self._num(params, 'probe_height')} D{self._num(params, 'tool_diameter')}"
+            return self.request(command, timeout_ms=timeout)
+        if operation == "jog":  # G91G0<axis><±n>（手动控制点动，规约 2.4-22）
+            if float(self._num(params, "distance")) == 0:
+                raise ProtocolError("jog 的 distance 不能为 0")
+            return self.request(f"G91G0{self._axis(params)}{self._num(params, 'distance')}", timeout_ms=timeout)
+        if operation == "set_aux_mode":  # M331/M332(.1/.2/.4)（自动外部输出/吹气/清理平台/静电清除，规约 2.4-18）
+            feature = str(params.get("feature", "extout")).strip()
+            suffix = {"vacuum": "", "extout": "", "blow": ".1", "bed_clean": ".2", "esd": ".4"}.get(feature)
+            if suffix is None:
+                raise ProtocolError("feature 仅支持 vacuum/extout/blow/bed_clean/esd")
+            enabled = bool(params.get("enabled", True))
+            return self.request(f"M33{1 if enabled else 2}{suffix}", timeout_ms=timeout)
+        if operation == "change_tool":  # M6T<n>（T0 探针、T8888 激光、T9999 3D 探针、T-1 卸刀，规约 2.4-19）
+            tool = int(params.get("tool", -999))
+            if tool not in {-1, 8888, 9999} and not 0 <= tool <= 1000:
+                raise ProtocolError("tool 取值范围为 0~1000，或 8888（激光）/9999（3D 探针）/-1（卸刀）")
+            return self.request(f"M6T{tool}", timeout_ms=timeout)
+        if operation == "set_tool_number":  # M493.2T<n>（指定当前刀具号）
+            tool = int(params.get("tool", -1))
+            if not 0 <= tool <= 1000:
+                raise ProtocolError("tool 取值范围为 0~1000")
+            return self.request(f"M493.2T{tool}", timeout_ms=timeout)
+        if operation == "set_laser_power":  # M325 S<n>（激光输出比率 10~100，规约 2.4-20）
+            percent = int(params.get("percent", 100))
+            if not 10 <= percent <= 100:
+                raise ProtocolError("激光输出比率取值范围为 10~100（规约 M325）")
+            return self.request(f"M325 S{percent}", timeout_ms=timeout)
+        if operation == "spindle_on":  # M3 S<n>（主轴转速；激光模式下为激光输出功率 0~100，规约 2.4-34）
+            rpm = int(params.get("rpm", 0))
+            if not 0 <= rpm <= 15000:
+                raise ProtocolError("主轴转速取值范围为 0~15000（规约 M3）")
+            return self.request(f"M3 S{rpm}", timeout_ms=timeout)
+        if operation == "spindle_fan_on":  # M811 S<n>（主轴风扇 20~100）
+            percent = int(params.get("percent", 100))
+            if not 20 <= percent <= 100:
+                raise ProtocolError("主轴风扇取值范围为 20~100（规约 M811）")
+            return self.request(f"M811 S{percent}", timeout_ms=timeout)
+        if operation == "vacuum_on":  # M801 S<n>（内置集尘/电源风扇 0~100）
+            percent = int(params.get("percent", 100))
+            if not 0 <= percent <= 100:
+                raise ProtocolError("集尘功率取值范围为 0~100（规约 M801）")
+            return self.request(f"M801 S{percent}", timeout_ms=timeout)
+        if operation == "ext_out_on":  # M851 S<n>（外部输出 0~100）
+            percent = int(params.get("percent", 100))
+            if not 0 <= percent <= 100:
+                raise ProtocolError("外部输出取值范围为 0~100（规约 M851）")
+            return self.request(f"M851 S{percent}", timeout_ms=timeout)
+        if operation == "do_margin":  # M495 X<x>Y<y>P1 / C<i>D<j>（Do Margin，规约 2.4-23）
+            command = f"M495 X{self._num(params, 'x')}Y{self._num(params, 'y')}"
+            command += f"C{self._num(params, 'xmax')}D{self._num(params, 'ymax')}" if params.get("scan_margin") else "P1"
+            return self.request(command, timeout_ms=timeout)
+        if operation == "do_zprobe":  # M495 X<x>Y<y>O<i>F<j>（Config and Do ZProbe，规约 2.4-25）
+            command = (f"M495 X{self._num(params, 'x')}Y{self._num(params, 'y')}"
+                       f"O{self._num(params, 'probe_x')}F{self._num(params, 'probe_y')}")
+            return self.request(command, timeout_ms=timeout)
+        if operation == "do_leveling":  # M495 X<x>Y<y>O0F0A<a>B<b>I<i>J<j>H<h>（规约 2.4-26）
+            return self.request(self._leveling_command(params, buffered=False), timeout_ms=timeout)
+        if operation == "goto":  # M496.1~.5（Goto 菜单，规约 2.4-27）
+            target = str(params.get("target", "")).strip()
+            fixed = {"clearance": "M496.1", "work_origin": "M496.2", "anchor1": "M496.3", "anchor2": "M496.4"}
+            if target in fixed:
+                return self.request(fixed[target], timeout_ms=timeout)
+            if target == "path_origin":
+                return self.request(f"M496.5 X{self._num(params, 'x')}Y{self._num(params, 'y')}", timeout_ms=timeout)
+            raise ProtocolError("target 仅支持 clearance/work_origin/anchor1/anchor2/path_origin")
+        if operation == "config_and_run":  # buffer … + play（Config and Run，规约 2.4-24、3.5）
+            path = self._required(params, "path")
+            if params.get("leveling"):
+                buffer = self._leveling_command(params, buffered=True)
+            elif params.get("z_probe"):
+                buffer = (f"buffer M495 X{self._num(params, 'x')}Y{self._num(params, 'y')}"
+                          f"O{self._num(params, 'probe_x')}F{self._num(params, 'probe_y')}")
+            elif params.get("scan_margin"):
+                buffer = (f"buffer M495 X{self._num(params, 'x')}Y{self._num(params, 'y')}"
+                          f"C{self._num(params, 'xmax')}D{self._num(params, 'ymax')}")
+            else:
+                buffer = f"buffer X{self._num(params, 'x')}Y{self._num(params, 'y')}P1"
+            self.request(buffer, timeout_ms=timeout)
+            return self.request(f"play {path}", timeout_ms=timeout)
+        if operation == "query_time":  # time（不带参数查询机器当前时间，规约 2.4-29）
+            text = str(self.request("time", timeout_ms=timeout))
+            pair = parse_kv_text(text)
+            return pair[1] if pair else text
+        if operation == "config_set":  # config-set sd <key> <value>（规约 2.7-1）
+            command = f"config-set sd {self._required(params, 'key')} {self._required(params, 'value')}"
+            return self.request(command, timeout_ms=timeout)
+        if operation == "config_get":  # config-get sd <key>（规约 2.7-2）
+            text = str(self.request(f"config-get sd {self._required(params, 'key')}", timeout_ms=timeout))
+            pair = parse_kv_text(text)
+            return pair[1] if pair else text
+        if operation == "playing_file":
+            return self._playing_file(timeout)
+        if operation == "download_file":
+            return self._download_file(params, timeout)
+        if operation == "upload_file":
+            return self._upload_file(params, timeout)
+        if operation == "discover":
+            return self._discover(params)
+        if operation == "raw":
+            command = str(params.get("command", "")).strip()
+            if not command:
+                raise ProtocolError("raw 操作需要 command 参数")
+            return self.request(command, timeout_ms=timeout)
+        raise ProtocolError(f"不支持的 Carvera 操作：{operation}")
+
+    @staticmethod
+    def _required(params: dict[str, Any], key: str) -> str:
+        value = str(params.get(key, "")).strip()
+        if not value:
+            raise ProtocolError(f"缺少参数：{key}")
+        return value
+
+    @staticmethod
+    def _axis(params: dict[str, Any]) -> str:
+        axis = str(params.get("axis", "")).strip().upper()
+        if axis not in {"X", "Y", "Z", "A"}:
+            raise ProtocolError("axis 仅支持 X/Y/Z/A")
+        return axis
+
+    @staticmethod
+    def _num(params: dict[str, Any], key: str) -> str:
+        """数值参数格式化为指令文本（拒绝布尔与非数字），如 144.412 → ``144.412``。"""
+        value = params.get(key)
+        if isinstance(value, bool):
+            raise ProtocolError(f"参数 {key} 必须是数字")
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ProtocolError(f"参数 {key} 必须是数字") from None
+        return f"{number:g}"
+
+    def _leveling_command(self, params: dict[str, Any], buffered: bool) -> str:
+        """拼装 M495 自动调平指令（规约 2.4-24/26）；buffered 时加 buffer 前缀（Config and Run）。"""
+        command = (f"M495 X{self._num(params, 'x')}Y{self._num(params, 'y')}O0F0"
+                   f"A{self._num(params, 'width')}B{self._num(params, 'height')}"
+                   f"I{self._num(params, 'x_points')}J{self._num(params, 'y_points')}"
+                   f"H{self._num(params, 'clearance')}")
+        return f"buffer {command}" if buffered else command
+
+    def _expect_frame(self, accepted: set[int], deadline: float) -> CarveraFrame:
+        """等待指定类型的帧；告警(0x91)/错误(0x85)帧直接抛错，无关帧跳过。"""
+        while True:
+            frame = self._wait_frame(deadline)
+            if frame.type in accepted:
+                return frame
+            if frame.type == PTYPE_ALARM_INFO:
+                raise ProtocolError(f"设备告警：{frame.text}")
+            if frame.type == PTYPE_LOAD_ERROR:
+                raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
+
+    def _playing_file(self, timeout_ms: int) -> dict[str, Any]:
+        """0xB7 查询当前加工文件：应答数据为 ``绝对路径|MD5``（规约 0.1/3.2 节）。"""
+        self._io.write(pack_frame(PTYPE_FILE_QUERY, b"", self._variant))
+        frame = self._expect_frame({PTYPE_FILE_QUERY}, time.monotonic() + timeout_ms / 1000)
+        path, _, md5 = frame.text.partition("|")
+        return {"path": path.strip(), "md5": md5.strip()}
+
+    def _file_frame_size(self) -> int:
+        configured = int(self.config.get("file_frame_size", 0) or 0)
+        if configured > 0:
+            return configured
+        if self.config.get("transport", "simulator") == "serial":
+            return DEFAULT_FRAME_SIZE_USB
+        return DEFAULT_FRAME_SIZE_WIFI
+
+    def _download_file(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
+        """下载设备文件：上位机先请求文件摘要（0xB2），再逐帧请求数据（0xB3），最后回结束帧。"""
+        remote_path = self._required(params, "path")
+        local_path = Path(self._required(params, "local_path"))
+        deadline = time.monotonic() + timeout_ms / 1000
+        self._io.write(pack_frame(PTYPE_CTRL_MULTI, f"download {remote_path}".encode(), self._variant))
+        self._expect_frame({PTYPE_FILE_START}, deadline)
+        frame_size = self._file_frame_size()
+        self._io.write(pack_frame(PTYPE_FILE_VIEW, (0).to_bytes(4, "big") + frame_size.to_bytes(2, "big"), self._variant))
+        view = self._expect_frame({PTYPE_FILE_VIEW}, deadline)
+        if len(view.payload) < 6:
+            raise ProtocolError(f"文件摘要报文格式错误：{view.payload.hex(' ')}")
+        total_frames = int.from_bytes(view.payload[0:4], "big")
+        data = bytearray()
+        seq = 0
+        retries = 0
+        while seq < total_frames:
+            self._io.write(pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big"), self._variant))
+            frame = self._expect_frame({PTYPE_FILE_DATA, PTYPE_FILE_CAN, PTYPE_FILE_RETRY}, deadline)
+            if frame.type == PTYPE_FILE_CAN:
+                raise ProtocolError("设备取消了文件下载")
+            got_seq = int.from_bytes(frame.payload[0:4], "big") if len(frame.payload) >= 4 else -1
+            if frame.type == PTYPE_FILE_RETRY or got_seq != seq:
+                retries += 1
+                if retries > 10:
+                    raise ProtocolError(f"文件下载重传次数过多（第 {seq} 帧）")
+                self._io.write(pack_frame(PTYPE_FILE_RETRY, b"", self._variant))
+                continue
+            data += frame.payload[4:]
+            seq += 1
+        self._io.write(pack_frame(PTYPE_FILE_END, b"", self._variant))
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(bytes(data))
+        return {
+            "path": remote_path,
+            "local_path": str(local_path),
+            "size": len(data),
+            "frames": total_frames,
+            "md5": hashlib.md5(bytes(data)).hexdigest(),
+        }
+
+    def _upload_file(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
+        """上传文件到设备：上位机发送文件摘要（0xB2）后，按设备请求的帧序号逐帧应答（0xB3）。"""
+        local_path = Path(self._required(params, "local_path"))
+        remote_path = self._required(params, "path")
+        try:
+            data = local_path.read_bytes()
+        except OSError as exc:
+            raise ProtocolError(f"本地文件读取失败：{exc}") from exc
+        frame_size = self._file_frame_size()
+        total_frames = (len(data) + frame_size - 1) // frame_size
+        deadline = time.monotonic() + timeout_ms / 1000
+        self._io.write(pack_frame(PTYPE_CTRL_MULTI, f"upload {remote_path}".encode(), self._variant))
+        self._expect_frame({PTYPE_FILE_START}, deadline)
+        self._io.write(
+            pack_frame(PTYPE_FILE_VIEW, total_frames.to_bytes(4, "big") + frame_size.to_bytes(2, "big"), self._variant)
+        )
+        retries = 0
+        while True:
+            frame = self._expect_frame(
+                {PTYPE_FILE_DATA, PTYPE_FILE_RETRY, PTYPE_FILE_END, PTYPE_FILE_CAN}, deadline
+            )
+            if frame.type == PTYPE_FILE_END:
+                break
+            if frame.type == PTYPE_FILE_CAN:
+                raise ProtocolError("设备取消了文件上传")
+            if frame.type == PTYPE_FILE_RETRY:
+                retries += 1
+                if retries > 10:
+                    raise ProtocolError("文件上传重传次数过多")
+            else:
+                retries = 0
+            seq = int.from_bytes(frame.payload[0:4], "big") if len(frame.payload) >= 4 else 0
+            if seq >= total_frames:
+                raise ProtocolError(f"设备请求了超出范围的帧序号：{seq}")
+            chunk = data[seq * frame_size : (seq + 1) * frame_size]
+            self._io.write(pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big") + chunk, self._variant))
+        return {
+            "path": remote_path,
+            "local_path": str(local_path),
+            "size": len(data),
+            "frames": total_frames,
+            "md5": hashlib.md5(data).hexdigest(),
+        }
+
+    @staticmethod
+    def _discover(params: dict[str, Any]) -> list[dict[str, Any]]:
+        """监听 UDP 3333 广播发现局域网设备（规约 3.6 节），返回去重后的设备列表。"""
+        timeout = int(params.get("timeout_ms", 3000)) / 1000
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("", int(params.get("udp_port", 3333))))
+            devices: dict[str, dict[str, Any]] = {}
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
+                try:
+                    data, _ = sock.recvfrom(2048)
+                except (socket.timeout, TimeoutError):
+                    break
+                info = parse_udp_broadcast(data.decode("utf-8", errors="replace"))
+                if info:
+                    devices[info["name"]] = info
+            return list(devices.values())
+        finally:
+            sock.close()
+
+    def _wait_frame(self, deadline: float) -> CarveraFrame:
+        """读字节流并喂给帧解析器，直到凑出完整帧或超时；同批多帧先入队再逐个消费。"""
+        while True:
+            if self._pending:
+                return self._pending.pop(0)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProtocolError("Carvera 设备响应超时")
+            data = self._io.read(max(0.05, min(remaining, 0.2)))
+            self._pending.extend(self._parser.feed(data))
+
+    def close(self) -> None:
+        if self.connected:
+            self._io.close()
+        super().close()
+
+    def test_connection(self) -> dict[str, Any]:
+        self.connect()
+        status = self.request(CMD_STATUS, timeout_ms=int(self.config.get("timeout_ms", 2000)))
+        return {"ok": True, "message": f"设备已连接，当前状态：{status['state']}"}
+
+
+class _CarveraSimIO:
+    """仿真传输：写入的下行帧交给 CarveraDeviceSim，响应帧排队等待读取。"""
+
+    def __init__(self, config: dict[str, Any]):
+        self.device = CarveraDeviceSim(config)
+        self._variant = str(config.get("crc16_variant", "modbus"))
+        self._parser = FrameParser(self._variant)
+        self._outbox = bytearray()
+
+    def write(self, data: bytes) -> None:
+        for frame in self._parser.feed(data):
+            for response in self.device.handle(frame):
+                self._outbox.extend(pack_frame(response.type, response.payload, self._variant))
+
+    def read(self, timeout_s: float) -> bytes:
+        deadline = time.monotonic() + timeout_s
+        while not self._outbox:
+            if time.monotonic() >= deadline:
+                return b""
+            time.sleep(0.005)
+        data = bytes(self._outbox)
+        self._outbox.clear()
+        return data
+
+    def close(self) -> None:
+        self._outbox.clear()
+
+
+class _CarveraSerialIO:
+    """USB 串口传输（pyserial，可选依赖）。"""
+
+    def __init__(self, config: dict[str, Any]):
+        try:
+            import serial
+        except ImportError as exc:
+            raise ProtocolError("缺少 pyserial，请执行 uv sync --extra hardware") from exc
+        try:
+            self._serial = serial.Serial(
+                port=config["port"],
+                baudrate=int(config.get("baudrate", 115200)),
+                timeout=0.05,
+                write_timeout=float(config.get("timeout_ms", 2000)) / 1000,
+            )
+        except Exception as exc:
+            raise ProtocolError(f"串口连接失败：{exc}") from exc
+
+    def write(self, data: bytes) -> None:
+        self._serial.write(data)
+        self._serial.flush()
+
+    def read(self, timeout_s: float) -> bytes:
+        self._serial.timeout = timeout_s
+        return self._serial.read(4096)
+
+    def close(self) -> None:
+        self._serial.close()
+
+
+class _CarveraTcpIO:
+    """WiFi TCP 传输（设备端口见 UDP 3333 广播，默认 2222）。"""
+
+    def __init__(self, config: dict[str, Any]):
+        try:
+            self._socket = socket.create_connection(
+                (config["host"], int(config.get("tcp_port", 2222))),
+                timeout=float(config.get("timeout_ms", 2000)) / 1000,
+            )
+        except OSError as exc:
+            raise ProtocolError(f"TCP 连接失败：{exc}") from exc
+
+    def write(self, data: bytes) -> None:
+        self._socket.sendall(data)
+
+    def read(self, timeout_s: float) -> bytes:
+        self._socket.settimeout(timeout_s)
+        try:
+            return self._socket.recv(8192)
+        except socket.timeout:
+            return b""
+
+    def close(self) -> None:
+        self._socket.close()
+
+
 # 协议名 → 驱动类（wifi 复用 TCP 实现）
 PROTOCOL_CLASSES = {
     "simulator": SimulatorProtocol,
@@ -557,6 +1199,7 @@ PROTOCOL_CLASSES = {
     "bluetooth": BluetoothProtocol,
     "mqtt": MqttProtocol,
     "jlink": JLinkProtocol,
+    "carvera": CarveraProtocol,
 }
 
 # 协议名 → 依赖的驱动模块（None 表示无外部依赖），用于“驱动可用”状态展示
@@ -570,6 +1213,7 @@ DRIVER_MODULES = {
     "bluetooth": "bleak",
     "mqtt": "paho",
     "jlink": "pylink",
+    "carvera": None,
 }
 
 

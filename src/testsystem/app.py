@@ -18,6 +18,7 @@ import json
 import re
 import sqlite3
 import tempfile
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -126,6 +127,8 @@ class StartPayload(SNPayload):
     """开始测试请求体；operator 字段仅为兼容保留，实际取登录用户名（防伪造）。"""
 
     operator: str | None = Field(default=None, max_length=64)
+    # 管理员单步调试：{"breakpoints": [步骤ID, ...]}；调试运行不生成报告、不计复测次数
+    debug: dict[str, Any] | None = None
 
 
 class ConfigPayload(BaseModel):
@@ -274,6 +277,8 @@ def _run(run_id: str) -> dict[str, Any]:
         "report_id": report["id"] if report else None,
         "report_no": report["report_no"] if report else None,
         "mes_status": report["mes_status"] if report else None,
+        "debug_run": bool(row["debug"]),
+        "debug": executor.debug_state(run_id),
         "items": [
             {
                 "item_id": item["item_id"],
@@ -533,6 +538,83 @@ def test_protocol(name: str, payload: ConfigPayload) -> dict[str, Any]:
             protocol.close()
         except Exception:
             pass
+
+
+# ---- Carvera 手动控制与设备文件（管理员）：复用保存的通讯配置，连接常驻复用 ----
+
+_manual_lock = threading.Lock()
+_manual_session: dict[str, Any] = {"key": None, "protocol": None}
+
+
+def _carvera_saved_config() -> dict[str, Any]:
+    """读取已保存的 Carvera 通讯配置（未保存时回退协议默认值，即内置仿真）。"""
+    row = database.one("SELECT config_json FROM protocol_configs WHERE name = 'carvera'")
+    return json.loads(row["config_json"]) if row else dict(DEFAULT_PROTOCOL_CONFIGS["carvera"])
+
+
+def _manual_carvera() -> Any:
+    """取手动控制专用的常驻 Carvera 连接：配置不变则复用（仿真状态得以保持），变更自动重建。"""
+    config = _carvera_saved_config()
+    key = json_dumps(config)
+    with _manual_lock:
+        if _manual_session["protocol"] is None or _manual_session["key"] != key:
+            if _manual_session["protocol"] is not None:
+                try:
+                    _manual_session["protocol"].close()
+                except Exception:
+                    pass
+            _manual_session["protocol"] = create_protocol("carvera", config)
+            _manual_session["key"] = key
+        return _manual_session["protocol"]
+
+
+class ManualExecutePayload(BaseModel):
+    operation: str = Field(min_length=1, max_length=64)
+    params: dict[str, Any] = {}
+
+
+@app.post("/api/manual/carvera/execute")
+def manual_carvera_execute(payload: ManualExecutePayload) -> dict[str, Any]:
+    """手动控制：用保存的 Carvera 配置执行任意设备操作（规约 2.3~2.7 全部指令）。"""
+    protocol = _manual_carvera()
+    try:
+        result = protocol.execute(payload.operation, payload.params)
+    except (ProtocolError, KeyError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"ok": True, "operation": payload.operation, "result": result}
+
+
+@app.post("/api/manual/carvera/disconnect")
+def manual_carvera_disconnect() -> dict[str, Any]:
+    """断开手动控制的常驻连接（下次指令按最新保存配置重建）。"""
+    with _manual_lock:
+        protocol = _manual_session["protocol"]
+        _manual_session["key"] = None
+        _manual_session["protocol"] = None
+    if protocol is not None:
+        try:
+            protocol.close()
+        except Exception:
+            pass
+    return {"message": "手动控制连接已断开"}
+
+
+@app.get("/api/protocols/carvera/files")
+def carvera_device_files(path: str = Query(default="/sd/gcodes", max_length=200)) -> dict[str, Any]:
+    """列出 Carvera 设备文件（流程编辑器的文件下拉与手动控制文件管理共用）。"""
+    path = path.strip() or "/sd/gcodes"
+    if not path.startswith("/sd"):
+        raise HTTPException(422, "设备路径必须以 /sd 开头")
+    protocol = _manual_carvera()
+    try:
+        entries = protocol.execute("list_files", {"path": path, "detailed": True})
+    except (ProtocolError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    base = path.rstrip("/")
+    return {
+        "path": path,
+        "entries": [{**entry, "path": f"{base}/{entry['name'].rstrip('/')}"} for entry in entries],
+    }
 
 
 @app.get("/api/firmware")
@@ -812,9 +894,10 @@ def scan_sn(payload: SNPayload) -> dict[str, Any]:
     )
     max_retests = _effective_max_retests(script)
     max_attempts = 1 + max_retests
-    # 复测计数按 SN 跨全部测试流程累计：换流程、换脚本版本都不能绕过失败次数限制
+    # 复测计数按 SN 跨全部测试流程累计：换流程、换脚本版本都不能绕过失败次数限制；
+    # 调试运行（debug=1）不计入次数
     attempts = database.one(
-        "SELECT COUNT(*) AS count FROM test_runs WHERE sn = ? AND status IN ('PASS', 'FAIL')", (sn,)
+        "SELECT COUNT(*) AS count FROM test_runs WHERE sn = ? AND status IN ('PASS', 'FAIL') AND debug = 0", (sn,)
     )["count"]
     result = {
         "sn": sn,
@@ -848,39 +931,58 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     script = _get_script(payload.script_id)
     station = _effective_station(payload.station)
     operator = request.state.user["username"]
+    definition = json.loads(script["definition_json"])
+    debug_breakpoints: list[str] | None = None
+    if payload.debug is not None:
+        # 单步调试：仅管理员、仅 v1 步骤式流程；调试运行不生成报告、不计复测次数
+        if request.state.user["role"] != "admin":
+            raise HTTPException(403, "单步调试仅管理员可用")
+        if definition.get("schema_version", 1) != 1:
+            raise HTTPException(422, "单步调试暂仅支持步骤式（v1）流程")
+        raw_breakpoints = payload.debug.get("breakpoints", [])
+        if not isinstance(raw_breakpoints, list):
+            raise HTTPException(422, "debug.breakpoints 必须是步骤 ID 列表")
+        debug_breakpoints = [str(item) for item in raw_breakpoints]
     script_station = (script["station_code"] or "").strip()
     if script_station and script_station != station:
         raise HTTPException(409, f"该流程绑定工站 {script_station}，与所选测试工站 {station} 不一致，禁止执行")
     run_id = new_id("run")
     started_at = utc_now()
-    definition = json.loads(script["definition_json"])
     try:
         with database.transaction() as connection:
             # 与扫码预检相同的规则在事务内复检，防止并发请求绕过限制：
             # 1) 已有 PASS 报告禁止再测；2) 跨全部流程累计的失败/完成次数达到上限禁止再测。
-            if connection.execute(
-                "SELECT 1 FROM reports WHERE sn = ? AND status = 'PASS' LIMIT 1", (sn,)
-            ).fetchone():
-                raise HTTPException(409, "该 SN 已测试合格，禁止重复测试")
-            max_attempts = 1 + _effective_max_retests(script)
-            attempts = connection.execute(
-                "SELECT COUNT(*) AS count FROM test_runs WHERE sn = ? AND status IN ('PASS', 'FAIL')", (sn,)
-            ).fetchone()["count"]
-            if attempts >= max_attempts:
-                raise HTTPException(409, f"该 SN 复测次数已用完（已测 {attempts}/{max_attempts} 次），禁止重复测试")
+            # 调试运行跳过这两条限制（开发联调不消耗复测次数），工位占用限制仍然生效。
+            if debug_breakpoints is None:
+                if connection.execute(
+                    "SELECT 1 FROM reports WHERE sn = ? AND status = 'PASS' LIMIT 1", (sn,)
+                ).fetchone():
+                    raise HTTPException(409, "该 SN 已测试合格，禁止重复测试")
+                max_attempts = 1 + _effective_max_retests(script)
+                attempts = connection.execute(
+                    "SELECT COUNT(*) AS count FROM test_runs WHERE sn = ? AND status IN ('PASS', 'FAIL') AND debug = 0",
+                    (sn,),
+                ).fetchone()["count"]
+                if attempts >= max_attempts:
+                    raise HTTPException(409, f"该 SN 复测次数已用完（已测 {attempts}/{max_attempts} 次），禁止重复测试")
             if connection.execute(
                 "SELECT 1 FROM test_runs WHERE station = ? AND status = 'RUNNING'", (station,)
             ).fetchone():
                 raise HTTPException(409, "当前工位有测试正在执行")
             if connection.execute("SELECT 1 FROM products WHERE sn = ?", (sn,)).fetchone() is None:
-                raise HTTPException(422, "请先扫描并绑定 SN，再开始测试")
+                if debug_breakpoints is None:
+                    raise HTTPException(422, "请先扫描并绑定 SN，再开始测试")
+                connection.execute(
+                    "INSERT INTO products(sn, product_model, first_seen_at) VALUES (?, ?, ?)",
+                    (sn, script["product_model"], started_at),
+                )
             connection.execute(
                 "UPDATE products SET product_model = ? WHERE sn = ?",
                 (script["product_model"], sn),
             )
             connection.execute(
                 "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
-                "station, operator, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?)",
+                "station, operator, status, debug, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?)",
                 (
                     run_id,
                     sn,
@@ -890,6 +992,7 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                     script["definition_json"],
                     station,
                     operator,
+                    1 if debug_breakpoints is not None else 0,
                     started_at,
                 ),
             )
@@ -902,20 +1005,37 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                     )
     except sqlite3.IntegrityError as exc:
         raise HTTPException(409, "SN 或工位状态冲突，请刷新后重试") from exc
+    if debug_breakpoints is not None:
+        # 先注册调试会话再提交执行，保证执行线程起步即进入暂停
+        executor.start_debug(run_id, debug_breakpoints)
     executor.submit(run_id)
     return _run(run_id)
 
 
 @app.get("/api/test-runs/active")
 def active_run() -> dict[str, Any] | None:
-    """当前活动运行（页面刷新后恢复执行台状态用）；无则返回 null。"""
-    row = database.one("SELECT id FROM test_runs WHERE status = 'RUNNING' ORDER BY started_at DESC LIMIT 1")
+    """当前活动运行（页面刷新后恢复执行台状态用）；调试运行不在执行台恢复，无则返回 null。"""
+    row = database.one(
+        "SELECT id FROM test_runs WHERE status = 'RUNNING' AND debug = 0 ORDER BY started_at DESC LIMIT 1"
+    )
     return _run(row["id"]) if row else None
 
 
 @app.get("/api/test-runs/{run_id}")
 def get_run(run_id: str) -> dict[str, Any]:
     """运行详情（状态 + 逐项结果 + 控制流 + 烧录记录），前端执行中每 450ms 轮询一次。"""
+    return _run(run_id)
+
+
+class DebugCommandPayload(BaseModel):
+    command: str = Field(pattern="^(continue|step|stop)$")
+
+
+@app.post("/api/test-runs/{run_id}/debug")
+def control_debug_run(run_id: str, payload: DebugCommandPayload) -> dict[str, Any]:
+    """单步调试控制（管理员）：continue 继续到下一断点 / step 执行下一测试项 / stop 中止调试。"""
+    if not executor.debug_command(run_id, payload.command):
+        raise HTTPException(409, "该运行当前未处于调试暂停状态")
     return _run(run_id)
 
 

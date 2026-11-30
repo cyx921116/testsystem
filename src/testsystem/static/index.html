@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#142b3a">
   <title>Pilot 生产测试系统</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.3.5">
-  <link rel="stylesheet" href="/static/flow-editor.css?v=0.3.5">
-  <script src="/static/flow-model.js?v=0.3.5" defer></script>
-  <script src="/static/flow-editor.js?v=0.3.5" defer></script>
-  <script src="/static/app.js?v=0.3.5" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=0.3.7">
+  <link rel="stylesheet" href="/static/flow-editor.css?v=0.3.7">
+  <script src="/static/flow-model.js?v=0.3.7" defer></script>
+  <script src="/static/flow-editor.js?v=0.3.7" defer></script>
+  <script src="/static/app.js?v=0.3.7" defer></script>
 </head>
 <body>
   <div class="auth-screen" id="auth-screen">
@@ -55,21 +55,25 @@
           <svg viewBox="0 0 24 24"><path d="M8 12h8M12 8v8M5 3H3v4m16-4h2v4M5 21H3v-4m16 4h2v-4M7 7h10v10H7z"/></svg>
           <span>通讯配置</span><small>03</small>
         </button>
+        <button class="nav-item" data-page="manual" data-admin-only>
+          <svg viewBox="0 0 24 24"><path d="M12 2v4m0 12v4M2 12h4m12 0h4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z"/></svg>
+          <span>手动控制</span><small>04</small>
+        </button>
         <button class="nav-item" data-page="firmware" data-admin-only>
           <svg viewBox="0 0 24 24"><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M7 5h10v14H7zM10 9h4v6h-4z"/></svg>
-          <span>固件烧录</span><small>04</small>
+          <span>固件烧录</span><small>05</small>
         </button>
         <button class="nav-item" data-page="mes" data-admin-only>
           <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 15v5h14v-5"/></svg>
-          <span>MES 集成</span><small>05</small>
+          <span>MES 集成</span><small>06</small>
         </button>
         <button class="nav-item" data-page="reports">
           <svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6zM15 3v5h4M9 12h6M9 16h6"/></svg>
-          <span>报告中心</span><small>06</small>
+          <span>报告中心</span><small>07</small>
         </button>
         <button class="nav-item" data-page="users" data-admin-only>
           <svg viewBox="0 0 24 24"><path d="M16 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8M19 8v6M16 11h6"/></svg>
-          <span>账号权限</span><small>07</small>
+          <span>账号权限</span><small>08</small>
         </button>
       </nav>
       <div class="user-session">
@@ -163,7 +167,7 @@
         </section>
 
         <section class="page" id="page-scripts">
-          <div class="page-toolbar"><div><h2>低代码测试流程</h2><p>通过测试项和动作组合逻辑，保存时由后端编译校验并固化版本。</p></div><div class="toolbar-actions"><button class="btn btn-ghost" id="new-script">新建流程</button><button class="btn btn-secondary" id="validate-script">编译校验</button><button class="btn btn-primary" id="save-script">保存新版本</button></div></div>
+          <div class="page-toolbar"><div><h2>低代码测试流程</h2><p>通过测试项和动作组合逻辑，保存时由后端编译校验并固化版本。</p></div><div class="toolbar-actions"><button class="btn btn-ghost" id="new-script">新建流程</button><button class="btn btn-secondary" id="validate-script">编译校验</button><button class="btn btn-secondary" id="debug-script">单步调试</button><button class="btn btn-primary" id="save-script">保存新版本</button></div></div>
           <div class="script-layout">
             <aside class="card script-list-card"><div class="card-header"><h3>流程库</h3><span id="script-count" class="count-badge">0</span></div><div id="script-list" class="script-list"></div></aside>
             <article class="card script-editor-card">
@@ -179,6 +183,7 @@
               <div id="react-flow-editor" class="react-flow-editor"></div>
               <div id="steps-container" class="steps-container" hidden></div>
               <datalist id="firmware-options"></datalist>
+              <datalist id="carvera-file-options"></datalist>
               <details class="advanced-editor"><summary>高级 JSON 模式 <span>画布与列表最终都生成同一份 JSON</span></summary><textarea id="script-json" spellcheck="false"></textarea><button class="btn btn-small btn-secondary" id="apply-script-json">应用 JSON</button></details>
             </article>
           </div>
@@ -194,6 +199,28 @@
               <form id="protocol-form" class="config-grid"></form>
               <details class="advanced-editor"><summary>完整 JSON 配置 <span>可填写驱动特定的扩展参数</span></summary><textarea id="protocol-json" spellcheck="false"></textarea></details>
               <div class="form-actions"><button class="btn btn-primary" id="save-protocol">保存配置</button><button class="btn btn-secondary" id="test-protocol">测试连接</button><span id="protocol-test-result"></span></div>
+            </article>
+          </div>
+        </section>
+
+        <section class="page" id="page-manual">
+          <div class="page-toolbar"><div><h2>Carvera 手动控制</h2><p>使用“通讯配置”中保存的 Carvera 连接直接下发设备指令；连接常驻复用，配置变更后自动重建。</p></div>
+            <div class="toolbar-actions"><button class="btn btn-ghost" id="manual-refresh">刷新状态</button><button class="btn btn-secondary" id="manual-disconnect">断开连接</button><button class="btn btn-primary manual-estop" id="manual-estop">急停</button></div>
+          </div>
+          <div class="manual-layout">
+            <article class="card manual-status-card">
+              <div class="card-header"><div><span class="eyebrow">MACHINE STATUS</span><h2>机器状态</h2></div><span id="manual-conn-badge" class="badge badge-idle">未连接</span></div>
+              <div id="manual-status" class="manual-status"><p class="empty-row">尚未查询：点击“刷新状态”或执行任意指令后自动更新。</p></div>
+            </article>
+            <article class="card manual-command-card">
+              <div class="card-header"><div><span class="eyebrow">JOG</span><h2>点动</h2></div><div class="manual-jog-step"><label for="manual-jog-distance">步长</label><select id="manual-jog-distance"><option>0.1</option><option>1</option><option selected>10</option><option>50</option></select></div></div>
+              <div id="manual-jog" class="manual-jog"></div>
+              <div class="card-header"><div><span class="eyebrow">COMMANDS</span><h2>指令操作</h2></div></div>
+              <div id="manual-commands" class="manual-commands"></div>
+            </article>
+            <article class="card manual-log-card">
+              <div class="card-header"><div><span class="eyebrow">LOG</span><h2>执行日志</h2></div><button class="text-button" id="manual-clear-log">清空</button></div>
+              <pre id="manual-log" class="manual-log"></pre>
             </article>
           </div>
         </section>
@@ -348,6 +375,28 @@
         <div class="field"><label for="confirm-own-password">确认新密码</label><input id="confirm-own-password" type="password" autocomplete="new-password" minlength="8" required></div>
         <div class="form-actions"><button class="btn btn-primary" type="submit">保存新密码</button><button class="btn btn-ghost" type="button" data-close-password>取消</button></div>
       </form>
+    </div>
+  </div>
+  <div class="modal-backdrop" id="debug-modal" hidden>
+    <div class="modal debug-modal" role="dialog" aria-modal="true" aria-labelledby="debug-modal-title">
+      <div class="card-header"><div><span class="eyebrow">STEP DEBUG</span><h2 id="debug-modal-title">单步调试</h2></div><button class="modal-close" data-close-debug aria-label="关闭">×</button></div>
+      <div id="debug-setup">
+        <p class="debug-tip">调试以当前<b>已保存</b>的流程版本运行：不生成报告、不计复测次数。勾选断点测试项；开始后流程先停在第一个测试项前，用「单步 / 继续 / 中止」控制执行。</p>
+        <div class="field"><label for="debug-sn">调试 SN</label><input id="debug-sn" placeholder="DEBUG-001" maxlength="128"></div>
+        <div class="debug-breakpoints"><label>断点测试项（在执行到该项前暂停）</label><div id="debug-breakpoint-list" class="debug-breakpoint-list"></div></div>
+        <div class="form-actions"><button class="btn btn-primary" id="debug-start">开始调试</button><button class="btn btn-ghost" data-close-debug>取消</button></div>
+      </div>
+      <div id="debug-session" hidden>
+        <div class="debug-banner" id="debug-banner">—</div>
+        <ol class="debug-steps" id="debug-steps"></ol>
+        <div class="debug-vars"><label>变量快照（暂停时更新）</label><pre id="debug-vars" class="code-view">{}</pre></div>
+        <div class="form-actions">
+          <button class="btn btn-primary" id="debug-continue" disabled>继续</button>
+          <button class="btn btn-secondary" id="debug-step" disabled>单步</button>
+          <button class="btn btn-ghost" id="debug-stop" disabled>中止</button>
+          <button class="btn btn-ghost" id="debug-close" hidden>关闭</button>
+        </div>
+      </div>
     </div>
   </div>
   <div class="toast-container" id="toast-container" aria-live="polite"></div>

@@ -547,7 +547,7 @@ function DecimalListInput({ value, onChange }: { value: unknown; onChange: (valu
   }} />;
 }
 
-// execute 动作的设备操作选项（Modbus / J-Link），与 protocols.py 的执行分支一一对应
+// execute 动作的设备操作选项（Modbus / J-Link / Carvera），与 protocols.py 的执行分支一一对应
 const modbusOperations: Record<string, string> = {
   read_holding_registers: "读保持寄存器",
   read_input_registers: "读输入寄存器",
@@ -565,6 +565,189 @@ const jlinkOperations: Record<string, string> = {
   halt: "暂停",
   go: "运行",
 };
+// Carvera/Makera 设备操作（与 protocols.py 的 execute 分支一一对应）
+const carveraOperations: Record<string, string> = {
+  status: "查询机器状态",
+  diagnose: "查询诊断数据",
+  version: "查询固件版本",
+  model_info: "查询机器型号（结构化）",
+  sn: "查询出厂 SN",
+  sys_time_info: "查询运行时间（结构化）",
+  ftype: "查询支持的文件类型",
+  query_time: "查询机器时间",
+  play: "加工文件",
+  suspend: "暂停加工",
+  resume: "恢复加工",
+  abort: "停止加工",
+  estop: "急停",
+  hold: "Hold 暂停",
+  resume_hold: "解除 Hold",
+  unlock: "解除故障锁定",
+  reset: "重启 MCU",
+  home: "归零",
+  jog: "点动轴",
+  set_work_position: "设置轴工作坐标",
+  set_work_origin: "设置工作原点",
+  probe_work_origin: "XYZ 探测工作原点",
+  goto: "Goto 定位",
+  change_tool: "换刀",
+  drop_tool: "卸下当前刀具",
+  calibrate_tool: "校准刀具长度",
+  set_tool_number: "指定当前刀具号",
+  laser_enter: "进入激光模式",
+  laser_exit: "退出激光模式",
+  laser_test_enter: "进入激光测试",
+  laser_test_exit: "退出激光测试",
+  set_laser_power: "设置激光输出比率",
+  probe_pair: "无线探针配对",
+  probe_laser_on: "无线探针激光输出",
+  set_feed_override: "设置进给倍率",
+  set_spindle_override: "设置转速倍率",
+  set_aux_mode: "自动功能开关（集尘/吹气/清理/静电）",
+  spindle_on: "打开主轴",
+  spindle_off: "关闭主轴",
+  spindle_fan_on: "打开主轴风扇",
+  spindle_fan_off: "关闭主轴风扇",
+  vacuum_on: "打开内置集尘",
+  vacuum_off: "关闭内置集尘",
+  light_on: "打开照明灯",
+  light_off: "关闭照明灯",
+  air_blow_on: "打开吹气",
+  air_blow_off: "关闭吹气",
+  tool_sensor_power_on: "ToolSensorPWR 开",
+  tool_sensor_power_off: "ToolSensorPWR 关",
+  wp_change_power_on: "WPChangePWR 开",
+  wp_change_power_off: "WPChangePWR 关",
+  ext_out_on: "打开外部输出",
+  ext_out_off: "关闭外部输出",
+  beep_on: "蜂鸣器开",
+  beep_off: "蜂鸣器关",
+  timelapse_on: "开启自动延时录像",
+  timelapse_off: "关闭自动延时录像",
+  clear_leveling: "清除调平数据",
+  do_margin: "扫描加工边界",
+  do_zprobe: "Z 轴高度探测",
+  do_leveling: "自动调平",
+  config_and_run: "Config and Run 加工",
+  sync_time: "同步时间",
+  list_files: "列出文件目录",
+  mkdir: "创建目录",
+  remove: "删除文件/目录",
+  rename: "重命名",
+  wifi_scan: "扫描 WiFi 热点",
+  wifi_connect: "连接 WiFi",
+  wifi_disconnect: "断开 WiFi",
+  config_set: "修改 Config 参数",
+  config_get: "读取 Config 参数",
+  config_restore: "从默认恢复 Config",
+  config_default: "保存为默认 Config",
+  playing_file: "查询当前加工文件",
+  download_file: "下载设备文件",
+  upload_file: "上传文件到设备",
+  discover: "UDP 发现设备",
+  raw: "原始指令",
+};
+// 各 Carvera 操作的参数输入项：number 用数字输入框，bool 用是/否下拉（默认值与驱动一致），
+// options 用枚举下拉，picker 带设备文件下拉（聚焦时从 /api/protocols/carvera/files 加载），其余用文本输入框
+type CarveraParamSpec = { key: string; label: string; number?: boolean; bool?: boolean; boolDefault?: boolean; options?: Array<{ value: string; label: string }>; picker?: "file" | "dir" | "any" };
+const carveraAxisOptions = ["X", "Y", "Z", "A"].map((axis) => ({ value: axis, label: axis }));
+const carveraXYParams: CarveraParamSpec[] = [{ key: "x", label: "X 坐标（刀路最小值）", number: true }, { key: "y", label: "Y 坐标（刀路最小值）", number: true }];
+const carveraLevelingParams: CarveraParamSpec[] = [
+  { key: "width", label: "调平宽度 X（xmax-xmin）", number: true },
+  { key: "height", label: "调平高度 Y（ymax-ymin）", number: true },
+  { key: "x_points", label: "X 方向探测点数", number: true },
+  { key: "y_points", label: "Y 方向探测点数", number: true },
+  { key: "clearance", label: "Clearance Height", number: true },
+];
+const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
+  play: [{ key: "path", label: "G 代码路径（设备端，如 /sd/gcodes/a.nc）", picker: "file" }],
+  jog: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "distance", label: "步长（带符号，非 0）", number: true }],
+  set_work_position: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "value", label: "工作坐标值", number: true }],
+  set_work_origin: [{ key: "x", label: "工作原点 X", number: true }, { key: "y", label: "工作原点 Y", number: true }],
+  probe_work_origin: [{ key: "probe_height", label: "Probe Height", number: true }, { key: "tool_diameter", label: "Tool Diameter", number: true }],
+  goto: [
+    { key: "target", label: "目标位置", options: [
+      { value: "clearance", label: "Clearance" },
+      { value: "work_origin", label: "工作原点" },
+      { value: "anchor1", label: "锚点 1" },
+      { value: "anchor2", label: "锚点 2" },
+      { value: "path_origin", label: "路径起点（需 X/Y）" },
+    ] },
+    { key: "x", label: "X（仅路径起点）", number: true },
+    { key: "y", label: "Y（仅路径起点）", number: true },
+  ],
+  change_tool: [{ key: "tool", label: "刀具号（0~1000，8888 激光，9999 3D 探针，-1 卸刀）", number: true }],
+  set_tool_number: [{ key: "tool", label: "刀具号（0~1000）", number: true }],
+  set_laser_power: [{ key: "percent", label: "激光输出比率 %（10~100）", number: true }],
+  spindle_on: [{ key: "rpm", label: "主轴转速（0~15000）", number: true }],
+  spindle_fan_on: [{ key: "percent", label: "风扇功率 %（20~100）", number: true }],
+  vacuum_on: [{ key: "percent", label: "集尘功率 %（0~100）", number: true }],
+  ext_out_on: [{ key: "percent", label: "外部输出功率 %（0~100）", number: true }],
+  set_aux_mode: [
+    { key: "feature", label: "功能", options: [
+      { value: "extout", label: "自动外部输出（Air/Z1）" },
+      { value: "vacuum", label: "自动集尘（Carvera）" },
+      { value: "blow", label: "自动主轴吹气" },
+      { value: "bed_clean", label: "台面自动清理" },
+      { value: "esd", label: "静电清除模式" },
+    ] },
+    { key: "enabled", label: "开启", bool: true, boolDefault: true },
+  ],
+  do_margin: [...carveraXYParams, { key: "scan_margin", label: "扫描边界（Scan Margin）", bool: true }, { key: "xmax", label: "X 最大值（勾选扫描时）", number: true }, { key: "ymax", label: "Y 最大值（勾选扫描时）", number: true }],
+  do_zprobe: [...carveraXYParams, { key: "probe_x", label: "探测点 X 偏移", number: true }, { key: "probe_y", label: "探测点 Y 偏移", number: true }],
+  do_leveling: [...carveraXYParams, ...carveraLevelingParams],
+  config_and_run: [
+    { key: "path", label: "G 代码路径（设备端）", picker: "file" },
+    ...carveraXYParams,
+    { key: "scan_margin", label: "扫描加工边界", bool: true },
+    { key: "xmax", label: "X 最大值（扫描时）", number: true },
+    { key: "ymax", label: "Y 最大值（扫描时）", number: true },
+    { key: "z_probe", label: "Z 轴高度探测", bool: true },
+    { key: "probe_x", label: "探测点 X 偏移（Z 探测时）", number: true },
+    { key: "probe_y", label: "探测点 Y 偏移（Z 探测时）", number: true },
+    { key: "leveling", label: "自动调平", bool: true },
+    ...carveraLevelingParams,
+  ],
+  set_feed_override: [{ key: "percent", label: "进给倍率 %（50~200）", number: true }],
+  set_spindle_override: [{ key: "percent", label: "转速倍率 %（50~200）", number: true }],
+  sync_time: [{ key: "timestamp", label: "Unix 时间戳（留空为当前时间）", number: true }],
+  list_files: [{ key: "path", label: "目录路径（默认 /sd/gcodes）", picker: "dir" }],
+  mkdir: [{ key: "path", label: "目录路径" }],
+  remove: [{ key: "path", label: "文件/目录路径", picker: "any" }],
+  rename: [{ key: "src", label: "原路径", picker: "any" }, { key: "dst", label: "新路径" }],
+  wifi_connect: [{ key: "ssid", label: "热点名称" }, { key: "password", label: "密码" }],
+  config_set: [{ key: "key", label: "参数键名" }, { key: "value", label: "参数值" }],
+  config_get: [{ key: "key", label: "参数键名" }],
+  download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径" }],
+  upload_file: [{ key: "local_path", label: "本地文件路径" }, { key: "path", label: "设备保存路径" }],
+  discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }],
+  raw: [{ key: "command", label: "原始指令文本" }],
+};
+
+// 设备文件下拉：与步骤列表编辑器共用 index.html 中的 #carvera-file-options，
+// 聚焦文件参数输入框时按其目录部分加载设备文件列表
+async function loadCarveraFileOptions(spec: CarveraParamSpec, current: string) {
+  const datalist = document.getElementById("carvera-file-options");
+  if (!datalist) return;
+  const fallback = spec.picker === "dir" ? "/sd" : "/sd/gcodes";
+  const base = current.includes("/") ? current.slice(0, current.lastIndexOf("/")) || "/sd" : fallback;
+  try {
+    const response = await fetch(`/api/protocols/carvera/files?path=${encodeURIComponent(base)}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data?.detail === "string" ? data.detail : "设备文件列表加载失败");
+    const entries = ((data.entries || []) as Array<{ path: string; directory: boolean; size: number }>)
+      .filter((entry) => (spec.picker === "dir" ? entry.directory : true));
+    datalist.innerHTML = "";
+    for (const entry of entries) {
+      const option = document.createElement("option");
+      option.value = entry.path;
+      option.label = entry.directory ? "目录（选中后再次聚焦可进入）" : `${entry.size} B`;
+      datalist.append(option);
+    }
+  } catch {
+    datalist.innerHTML = "";
+  }
+}
 
 /** 动作参数编辑表单：按动作类型渲染对应字段；Modbus/J-Link 的 execute 提供结构化参数。 */
 function ActionFields({ action, protocol, firmware, onChange }: { action: Action; protocol?: string; firmware: FirmwareInfo[]; onChange: (action: Action) => void }) {
@@ -584,7 +767,7 @@ function ActionFields({ action, protocol, firmware, onChange }: { action: Action
       <div className="pilot-field-grid"><Field label="超时 ms"><input type="number" min={1} value={Number(action.timeout_ms || 1000)} onChange={(event) => update({ timeout_ms: Number(event.target.value) })} /></Field><Field label="字节数"><input type="number" min={1} value={Number(action.size || 4096)} onChange={(event) => update({ size: Number(event.target.value) })} /></Field></div>
     </>}
     {action.type === "execute" && <>
-      <Field label="设备操作">{protocol === "modbus" || protocol === "jlink" ? <select value={operation} onChange={(event) => update({ operation: event.target.value, params: {} })}>{Object.entries(protocol === "modbus" ? modbusOperations : jlinkOperations).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select> : <input value={operation} onChange={(event) => update({ operation: event.target.value })} />}</Field>
+      <Field label="设备操作">{["modbus", "jlink", "carvera"].includes(protocol || "") ? <select value={operation} onChange={(event) => update({ operation: event.target.value, params: {} })}>{Object.entries(protocol === "modbus" ? modbusOperations : protocol === "jlink" ? jlinkOperations : carveraOperations).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select> : <input value={operation} onChange={(event) => update({ operation: event.target.value })} />}</Field>
       {["read_holding_registers", "read_input_registers", "read_coils", "read_discrete_inputs", "write_register", "write_coil"].includes(operation) && protocol === "modbus" && numberParam("address", "寄存器地址（十进制）")}
       {["read_holding_registers", "read_input_registers", "read_coils", "read_discrete_inputs"].includes(operation) && protocol === "modbus" && numberParam("count", "读取数量")}
       {operation === "write_register" && protocol === "modbus" && numberParam("value", "写入值（十进制）")}
@@ -594,7 +777,15 @@ function ActionFields({ action, protocol, firmware, onChange }: { action: Action
       {operation === "write_memory" && protocol === "jlink" && <Field label="写入字节（十进制）"><DecimalListInput value={params.data} onChange={(value) => updateParam("data", value)} /></Field>}
       {["read_register", "write_register"].includes(operation) && protocol === "jlink" && numberParam("register", "寄存器编号（十进制）")}
       {operation === "write_register" && protocol === "jlink" && numberParam("value", "写入值（十进制）")}
-      {!["modbus", "jlink"].includes(protocol || "") && <Field label="操作参数（十进制 JSON）"><JsonField value={params} onChange={(value) => update({ params: value })} /></Field>}
+      {protocol === "carvera" && (carveraParamSpecs[operation] || []).map((spec) => spec.number
+        ? numberParam(spec.key, spec.label)
+        : spec.bool
+          ? <Field key={spec.key} label={spec.label}><select value={String(params[spec.key] === true || (params[spec.key] === undefined && spec.boolDefault) ? 1 : 0)} onChange={(event) => updateParam(spec.key, event.target.value === "1")}><option value="1">是</option><option value="0">否</option></select></Field>
+          : spec.options
+            ? <Field key={spec.key} label={spec.label}><select value={String(params[spec.key] ?? spec.options[0].value)} onChange={(event) => updateParam(spec.key, event.target.value)}>{spec.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>
+            : <Field key={spec.key} label={spec.label}><input list={spec.picker ? "carvera-file-options" : undefined} value={String(params[spec.key] ?? "")} onFocus={spec.picker ? (event) => loadCarveraFileOptions(spec, event.target.value) : undefined} onChange={(event) => updateParam(spec.key, event.target.value)} /></Field>)}
+      {protocol === "carvera" && operation === "list_files" && <Field label="详细列表"><select value={String(params.detailed === false ? 0 : 1)} onChange={(event) => updateParam("detailed", event.target.value === "1")}><option value="1">是（含大小与日期）</option><option value="0">否（仅名称）</option></select></Field>}
+      {!["modbus", "jlink", "carvera"].includes(protocol || "") && <Field label="操作参数（十进制 JSON）"><JsonField value={params} onChange={(value) => update({ params: value })} /></Field>}
       <Field label="结果保存为"><input value={String(action.save_as ?? "")} onChange={(event) => update({ save_as: event.target.value })} /></Field>
     </>}
     {action.type === "set" && <>
@@ -670,7 +861,7 @@ function Inspector({ definition, node, path, currentFlow, firmware, onUpdate, on
     <Field label="失败策略"><select value={node.on_fail} onChange={(event) => update({ on_fail: event.target.value as "stop" | "continue" })}><option value="stop">停止后续</option><option value="continue">继续</option></select></Field>
 
     {node.type === "test" && <>
-      <Field label="通讯协议"><select value={node.protocol} onChange={(event) => update({ protocol: event.target.value })}>{["simulator", "serial", "can", "tcp", "modbus", "bluetooth", "wifi", "mqtt", "jlink"].map((protocol) => <option key={protocol}>{protocol}</option>)}</select></Field>
+      <Field label="通讯协议"><select value={node.protocol} onChange={(event) => update({ protocol: event.target.value })}>{["simulator", "serial", "can", "tcp", "modbus", "bluetooth", "wifi", "mqtt", "jlink", "carvera"].map((protocol) => <option key={protocol}>{protocol}</option>)}</select></Field>
       <div className="pilot-field-grid"><Field label="超时 ms"><input type="number" value={node.timeout_ms} onChange={(event) => update({ timeout_ms: Number(event.target.value) })} /></Field><Field label="重试"><input type="number" value={node.retries} onChange={(event) => update({ retries: Number(event.target.value) })} /></Field></div>
       <div className="pilot-inspector-section"><div className="pilot-section-title"><strong>执行动作</strong><span>从上到下依次执行</span></div>{(node.actions || []).map((action, index) => <div className="pilot-action-editor" key={index}>
         <div className="pilot-action-toolbar"><span><i>{index + 1}</i>{actionLabels[action.type]}</span><div><button title="上移动作" disabled={index === 0} onClick={() => onUpdate((current) => { const next = clone(current); [next.actions![index - 1], next.actions![index]] = [next.actions![index], next.actions![index - 1]]; return next; })}>↑</button><button title="下移动作" disabled={index === node.actions!.length - 1} onClick={() => onUpdate((current) => { const next = clone(current); [next.actions![index + 1], next.actions![index]] = [next.actions![index], next.actions![index + 1]]; return next; })}>↓</button><button title="删除动作" onClick={() => onUpdate((current) => { const next = clone(current); next.actions!.splice(index, 1); return next; })}>×</button></div></div>

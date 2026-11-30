@@ -398,3 +398,58 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 @media (max-width: 600px) {
   .auth-screen { padding: 18px 14px 35px; }.auth-card { padding: 26px 22px 22px; border-radius: 14px; }.auth-brand { margin-bottom: 25px; }.auth-heading h1 { font-size: 22px; }.auth-footnote { display: none; }.account-shortcuts { grid-template-columns: 1fr; }.role-summary-grid { gap: 10px; }.role-summary { padding: 14px; }.user-create-card .user-form, .config-section-fields { grid-template-columns: 1fr; }.config-section-fields .span-2 { grid-column: span 1; }.config-section-title { display: block; }.config-section-title p { margin-top: 5px; line-height: 1.6; }
 }
+
+/* ---- Carvera 手动控制页 ---- */
+.manual-layout { display: grid; grid-template-columns: minmax(300px, 380px) minmax(0, 1fr); gap: 18px; align-items: start; }
+.manual-status-card, .manual-log-card { padding: 19px; }
+.manual-log-card { grid-column: 1; }
+.manual-command-card { grid-row: span 2; padding: 19px; }
+.manual-estop { background: var(--red); box-shadow: 0 3px 8px rgba(206, 72, 72, .25); }
+.manual-status { display: grid; gap: 12px; }
+.manual-state-line { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 11px; color: var(--text); }
+.manual-axes { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+.manual-axes-head { display: contents; font-size: 9px; color: var(--muted); }
+.manual-axes-head strong, .manual-axes-head small { font-weight: 400; }
+.manual-axes > div:not(.manual-axes-head) { display: grid; gap: 2px; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: #f8fbfb; }
+.manual-axes span { font-size: 9px; color: var(--muted); }
+.manual-axes strong { font-size: 12px; }
+.manual-axes small { font-size: 9px; color: var(--muted); }
+.manual-raw pre, .code-view { margin-top: 7px; padding: 10px; max-height: 260px; overflow: auto; background: #f5f8f8; border-radius: 6px; white-space: pre-wrap; font: 10px/1.6 Consolas, monospace; color: #4c6165; }
+.manual-jog { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
+.jog-axis { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.jog-axis-name { flex: 1; font-size: 12px; font-weight: 700; color: var(--sidebar); }
+.jog-axis .btn { min-width: 38px; }
+.manual-jog-step { display: flex; align-items: center; gap: 8px; font-size: 10px; color: var(--muted); }
+.manual-jog-step select { padding: 4px 8px; }
+.manual-group { margin-bottom: 16px; }
+.manual-group h3 { margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border); font-size: 11px; color: var(--sidebar); }
+.manual-command { display: flex; align-items: flex-end; gap: 10px; padding: 6px 0; border-bottom: 1px dashed #eef2f4; }
+.manual-command-label { flex: 0 0 168px; font-size: 11px; color: var(--text); }
+.manual-command-fields { flex: 1; display: flex; flex-wrap: wrap; gap: 8px; }
+.manual-command-fields label { display: grid; gap: 3px; font-size: 9px; color: var(--muted); }
+.manual-command-fields input, .manual-command-fields select { min-width: 130px; padding: 5px 8px; font-size: 11px; }
+.manual-log { min-height: 180px; max-height: 420px; overflow: auto; margin: 0; padding: 12px; background: #10222e; border-radius: 8px; color: #b9d4d2; white-space: pre-wrap; font: 10px/1.7 Consolas, monospace; }
+@media (max-width: 1200px) { .manual-layout { grid-template-columns: 1fr; } .manual-command-card { grid-row: auto; } }
+
+/* ---- 流程单步调试弹窗 ---- */
+.debug-modal { max-width: 640px; }
+.debug-tip { margin: 0 0 14px; padding: 10px 12px; border-radius: 7px; background: var(--primary-soft); color: var(--primary-dark); font-size: 10px; line-height: 1.7; }
+.debug-breakpoints { margin: 14px 0; }
+.debug-breakpoints > label { display: block; margin-bottom: 7px; font-size: 10px; color: var(--muted); }
+.debug-breakpoint-list { display: grid; gap: 6px; max-height: 260px; overflow: auto; }
+.debug-breakpoint-item { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; font-size: 11px; cursor: pointer; }
+.debug-breakpoint-item small { margin-left: auto; color: var(--muted); font-size: 9px; }
+.debug-bp-dot { flex: 0 0 9px; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid #c6d2d8; background: transparent; }
+.debug-breakpoint-item input:checked + .debug-bp-dot, .debug-bp-dot.on { border-color: var(--red); background: var(--red); }
+.debug-banner { margin-bottom: 12px; padding: 10px 14px; border-radius: 7px; background: #f3f6f8; font-size: 12px; font-weight: 600; color: var(--text); }
+.debug-banner.paused { background: var(--amber-soft); color: var(--amber); }
+.debug-banner.pass { background: var(--green-soft); color: var(--green); }
+.debug-banner.fail { background: var(--red-soft); color: var(--red); }
+.debug-steps { display: grid; gap: 5px; max-height: 240px; overflow: auto; margin: 0 0 12px; padding: 0; list-style: none; }
+.debug-steps li { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; font-size: 11px; }
+.debug-steps li.paused { border-color: var(--amber); background: var(--amber-soft); }
+.debug-steps li small { margin-left: auto; color: var(--muted); font-size: 9px; }
+.debug-step-name { font-weight: 600; color: var(--text); }
+.debug-vars { margin-bottom: 14px; }
+.debug-vars > label { display: block; margin-bottom: 5px; font-size: 10px; color: var(--muted); }
+.debug-vars pre { max-height: 180px; }

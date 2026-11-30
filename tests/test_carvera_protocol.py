@@ -1,0 +1,527 @@
+"""Carvera/Makera 通讯规约（V0.16）测试：帧编解码、CRC16、报文解析与端到端收发。
+
+端到端用两条通路验证同一套协议逻辑：
+- 内置仿真传输（transport=simulator），无需任何硬件与依赖；
+- 本机 TCP 假设备（线程内 socket 服务 + CarveraDeviceSim），验证真实字节流收发。
+"""
+from __future__ import annotations
+
+import socket
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+import testsystem.app as app_module
+from testsystem.carvera import (
+    CarveraDeviceSim,
+    FrameParser,
+    crc16,
+    pack_frame,
+    parse_diag,
+    parse_list_entry,
+    parse_model,
+    parse_status,
+    parse_sys_time,
+    parse_udp_broadcast,
+    parse_wifi_entry,
+)
+from testsystem.protocols import CarveraProtocol, ProtocolError, create_protocol, protocol_catalog
+from testsystem.database import Database
+
+STATUS_EXAMPLE = (
+    "<Idle|MPos:-1.0000,-1.0000,-1.0000,0.0000,0.0000"
+    "|WPos:144.4120,158.7000,77.9550,8.0010,0.0000"
+    "|F:0.0,3000.0,100.0|S:0.0,10000.0,100.0,0,27.0,25.0,0,0,0,0"
+    "|T:1,-15.180|W:4.13|L:0, 0, 0, 0.0,100.0|P:1234,50,1200"
+    "|A:1|O:-1.351|H:1|C:1,5,0,1|E:0,1,1,1234,5678>\n"
+)
+DIAG_EXAMPLE = "{S:0,10000|L:0,0|V:0,0|F:0,0|G:1|T:0|R:0|C:0|E:0,0,0,0,0,1,1,0|P:0,0|A:0,0|I:0|RSSI:-37}\n"
+
+
+# ---------- 帧编解码与 CRC16 ----------
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected"),
+    [
+        ("modbus", 0x4B37),
+        ("ccitt-false", 0x29B1),
+        ("xmodem", 0x31C3),
+        ("arc", 0xBB3D),
+    ],
+)
+def test_crc16_variants_match_reference_vectors(variant: str, expected: int) -> None:
+    assert crc16(b"123456789", variant) == expected
+
+
+def test_crc16_rejects_unknown_variant() -> None:
+    with pytest.raises(ValueError, match="CRC16"):
+        crc16(b"data", "unknown")
+
+
+def test_pack_frame_layout_and_roundtrip() -> None:
+    frame = pack_frame(0xA2, "version".encode())
+    assert frame.startswith(b"\x86\x68") and frame.endswith(b"\x55\xAA")
+    # 数据长度 = 报文类型 + 数据内容 + CRC16 = 1 + 7 + 2
+    assert int.from_bytes(frame[2:4], "big") == 10
+    parsed = FrameParser().feed(frame)
+    assert len(parsed) == 1
+    assert parsed[0].type == 0xA2 and parsed[0].text == "version"
+
+
+def test_frame_parser_resyncs_after_garbage_and_bad_crc() -> None:
+    good = pack_frame(0x90, b"ok")
+    bad = bytearray(good)
+    bad[5] ^= 0xFF  # 破坏 CRC
+    parser = FrameParser()
+    frames = parser.feed(b"\x00\xff" + bytes(bad) + good)
+    assert [(f.type, f.text) for f in frames] == [(0x90, "ok")]
+
+
+def test_frame_parser_handles_split_frames() -> None:
+    parser = FrameParser()
+    frame = pack_frame(0x81, STATUS_EXAMPLE.encode())
+    assert parser.feed(frame[:7]) == []
+    parsed = parser.feed(frame[7:])
+    assert len(parsed) == 1 and parsed[0].type == 0x81
+
+
+# ---------- 上行报文解析 ----------
+
+
+def test_parse_status_uses_documented_fields() -> None:
+    status = parse_status(STATUS_EXAMPLE)
+    assert status["state"] == "Idle"
+    assert status["mpos"] == [-1.0, -1.0, -1.0, 0.0, 0.0]
+    assert status["feed"] == {"current": 0.0, "target": 3000.0, "override": 100.0}
+    assert status["spindle"]["target"] == 10000.0
+    assert status["spindle"]["cabinet_temp"] == 25.0
+    assert status["tool"] == {"number": 1, "tlo": -15.18}
+    assert status["probe_voltage"] == 4.13
+    assert status["progress"] == {"line": 1234, "percent": 50, "remaining_s": 1200}
+    assert status["config"] == {"machine_code": 1, "factory_code": 5, "inch": 0, "absolute": 1}
+    assert status["ext"] == {
+        "file_transfer": 0, "timelapse_auto": 1, "timelapse_recording": 1,
+        "tf_used_mb": 1234, "tf_total_mb": 5678,
+    }
+
+
+def test_parse_diag_uses_documented_fields() -> None:
+    diag = parse_diag(DIAG_EXAMPLE)
+    assert diag["spindle"] == {"on": 0, "rpm": 10000}
+    assert diag["limits"]["cover"] == 1
+    assert diag["estop"] == 0
+    assert diag["rssi"] == -37
+
+
+def test_parse_query_responses() -> None:
+    model = parse_model("model = C1, 1, 4, 1085,Idle")
+    assert model == {"raw": "model = C1, 1, 4, 1085,Idle", "model": "C1", "type_code": 1,
+                     "config_code": 4, "probe_address": 1085, "state": "Idle"}
+    sys_time = parse_sys_time("sys-time-data = 2026/04/09 16:20,61737,881")
+    assert sys_time["first_power_on"] == "2026/04/09 16:20"
+    assert sys_time["total_power_on"] == 61737
+    assert sys_time["total_running"] == 881
+
+
+def test_parse_list_wifi_and_broadcast_entries() -> None:
+    assert parse_list_entry("test/ 0") == {"name": "test/", "raw": "test/ 0", "directory": True, "size": 0, "date": ""}
+    entry = parse_list_entry("gcode.nc 10240 2026-04-01 13:57")
+    assert entry["size"] == 10240 and entry["directory"] is False
+    wifi = parse_wifi_entry("MakeraOffice_2L,1,-38,1")
+    assert wifi == {"ssid": "MakeraOffice_2L", "raw": "MakeraOffice_2L,1,-38,1",
+                    "auth": True, "rssi": -38, "connected": True}
+    broadcast = parse_udp_broadcast("MakeraZ1_01001,192.168.4.1,2222,0,Idle")
+    assert broadcast == {"name": "MakeraZ1_01001", "ip": "192.168.4.1", "port": 2222, "busy": False, "state": "Idle"}
+    assert parse_udp_broadcast("bad,payload") is None
+
+
+# ---------- 协议驱动（内置仿真传输） ----------
+
+
+@pytest.fixture()
+def device() -> CarveraProtocol:
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 500})
+    yield protocol
+    protocol.close()
+
+
+def test_request_status_and_diagnose_return_dicts(device: CarveraProtocol) -> None:
+    status = device.request("?", timeout_ms=500)
+    assert status["state"] == "Idle"
+    assert status["spindle"]["target"] == 10000.0
+    diag = device.request("diagnose", timeout_ms=500)
+    assert diag["rssi"] == -37
+
+
+def test_request_collect_mode_aggregates_load_frames(device: CarveraProtocol) -> None:
+    lines = device.request("ls -s /sd/gcodes", timeout_ms=500)
+    assert lines == ["demo.nc 17 2026-06-01 12:00"]
+    with pytest.raises(ProtocolError, match="no such"):
+        device.request("ls -s /sd/nowhere", timeout_ms=500)
+
+
+def test_execute_query_operations(device: CarveraProtocol) -> None:
+    assert device.execute("version", {}) == "1.0.7.0.1.4"
+    assert device.execute("sn", {}) == "Z1SIM0001"
+    model = device.execute("model_info", {})
+    assert model["model"] == "Z1" and model["probe_address"] == 1085
+    sys_time = device.execute("sys_time_info", {})
+    assert set(sys_time) >= {"first_power_on", "total_power_on", "total_running"}
+    with pytest.raises(ProtocolError, match="不支持的 Carvera 操作"):
+        device.execute("nonsense", {})
+
+
+def test_execute_play_and_playing_file(device: CarveraProtocol) -> None:
+    assert device.execute("play", {"path": "/sd/gcodes/demo.nc"}) == "ok"
+    playing = device.execute("playing_file", {})
+    assert playing["path"] == "/sd/gcodes/demo.nc"
+    assert len(playing["md5"]) == 32
+    status = device.execute("status", {})
+    assert status["state"] == "Run"
+    assert device.execute("abort", {}) == "ok"
+
+
+def test_execute_override_range_check(device: CarveraProtocol) -> None:
+    assert device.execute("set_feed_override", {"percent": 150}) == "ok"
+    with pytest.raises(ProtocolError, match="50~200"):
+        device.execute("set_spindle_override", {"percent": 300})
+
+
+def test_file_download_upload_roundtrip(device: CarveraProtocol, tmp_path) -> None:
+    local = tmp_path / "demo.nc"
+    result = device.execute("download_file", {"path": "/sd/gcodes/demo.nc", "local_path": str(local)})
+    assert result["size"] == 17 and local.read_bytes() == b"G21\nG1 X10 F3000\n"
+    payload = b"G21\n" + b"G0 X5 Y5\n" * 3000  # 超过单帧长度，验证多帧传输
+    local.write_bytes(payload)
+    uploaded = device.execute("upload_file", {"local_path": str(local), "path": "/sd/gcodes/up.nc"})
+    assert uploaded["size"] == len(payload)
+    back = tmp_path / "back.nc"
+    device.execute("download_file", {"path": "/sd/gcodes/up.nc", "local_path": str(back)})
+    assert back.read_bytes() == payload
+
+
+def test_wifi_and_directory_operations(device: CarveraProtocol) -> None:
+    ssids = device.execute("wifi_scan", {})
+    assert [item["ssid"] for item in ssids] == ["MakeraOffice_2L", "OUCK"]
+    connected = device.execute("wifi_connect", {"ssid": "OUCK", "password": "88888888"})
+    assert connected["ip"] == "192.168.4.100"
+    with pytest.raises(ProtocolError, match="not found"):
+        device.execute("wifi_connect", {"ssid": "ghost", "password": "x"})
+    assert device.execute("rename", {"src": "/sd/gcodes/demo.nc", "dst": "/sd/gcodes/d2.nc"}) == "OK"
+    assert device.execute("remove", {"path": "/sd/gcodes/d2.nc"}) == "OK"
+
+
+def test_test_connection_reports_machine_state(device: CarveraProtocol) -> None:
+    result = device.test_connection()
+    assert result["ok"] is True and "Idle" in result["message"]
+
+
+def test_protocol_catalog_includes_carvera() -> None:
+    entry = next(item for item in protocol_catalog() if item["name"] == "carvera")
+    assert entry["driver_available"] is True
+    keys = {field["key"] for field in entry["fields"]}
+    assert {"transport", "crc16_variant", "timeout_ms"} <= keys
+
+
+# ---------- 协议驱动（TCP 假设备，验证真实字节流） ----------
+
+
+class _FakeTcpDevice:
+    """线程内 TCP 假设备：按规约帧格式收发，业务应答交给 CarveraDeviceSim。"""
+
+    def __init__(self) -> None:
+        self.sim = CarveraDeviceSim()
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.port = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        conn, _ = self.listener.accept()
+        parser = FrameParser()
+        with conn:
+            while True:
+                try:
+                    data = conn.recv(4096)
+                except OSError:
+                    return
+                if not data:
+                    return
+                for frame in parser.feed(data):
+                    for response in self.sim.handle(frame):
+                        conn.sendall(pack_frame(response.type, response.payload))
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+def test_tcp_transport_end_to_end(tmp_path) -> None:
+    server = _FakeTcpDevice()
+    protocol = create_protocol(
+        "carvera", {"transport": "tcp", "host": "127.0.0.1", "tcp_port": server.port, "timeout_ms": 1000}
+    )
+    try:
+        status = protocol.execute("status", {})
+        assert status["state"] == "Idle"
+        assert protocol.execute("version", {}) == "1.0.7.0.1.4"
+        local = tmp_path / "demo.nc"
+        result = protocol.execute("download_file", {"path": "/sd/gcodes/demo.nc", "local_path": str(local)})
+        assert result["size"] == 17
+        assert protocol.request("ls -s /sd/gcodes", timeout_ms=1000) == ["demo.nc 17 2026-06-01 12:00"]
+    finally:
+        protocol.close()
+        server.close()
+
+
+# ---------- 规约 2.3/2.4/2.7 全指令的 execute 封装（内置仿真传输） ----------
+
+
+def test_execute_unlock_and_reset(device: CarveraProtocol) -> None:
+    device.execute("play", {"path": "/sd/gcodes/demo.nc"})
+    device.execute("estop", {})
+    assert device.execute("status", {})["state"] == "Alarm"
+    assert device.execute("unlock", {}) == "ok"  # $X 解除故障锁定
+    assert device.execute("status", {})["state"] == "Idle"
+    device.execute("play", {"path": "/sd/gcodes/demo.nc"})
+    assert device.execute("reset", {}) == "ok"  # 重启 MCU
+    assert device.execute("status", {})["state"] == "Idle"
+
+
+def test_execute_motion_and_origin_operations(device: CarveraProtocol) -> None:
+    assert device.execute("set_work_position", {"axis": "X", "value": 0}) == "ok"  # G10L20P0X0.0
+    assert device.execute("status", {})["wpos"][0] == 0.0
+    assert device.execute("jog", {"axis": "X", "distance": 5.5}) == "ok"  # G91G0X5.5
+    status = device.execute("status", {})
+    assert status["mpos"][0] == 4.5  # 初始 -1.0 + 5.5
+    assert status["wpos"][0] == 5.5
+    assert device.execute("set_work_origin", {"x": 10, "y": 20}) == "ok"  # G10L2P0X10Y20
+    status = device.execute("status", {})
+    assert status["wpos"][0] == 10 and status["wpos"][1] == 20
+    assert device.execute("probe_work_origin", {"probe_height": 15, "tool_diameter": 3.175}) == "ok"  # M495.3
+    assert device.execute("home", {}) == "ok"  # $H 归零
+    assert device.execute("status", {})["mpos"][:4] == [0.0, 0.0, 0.0, 0.0]
+    with pytest.raises(ProtocolError, match="axis"):
+        device.execute("jog", {"axis": "B", "distance": 1})
+    with pytest.raises(ProtocolError, match="不能为 0"):
+        device.execute("jog", {"axis": "X", "distance": 0})
+    with pytest.raises(ProtocolError, match="必须是数字"):
+        device.execute("set_work_origin", {"x": "abc", "y": 0})
+
+
+def test_execute_tool_operations(device: CarveraProtocol) -> None:
+    assert device.execute("change_tool", {"tool": 3}) == "ok"  # M6T3
+    assert device.execute("status", {})["tool"]["number"] == 3
+    assert device.execute("set_tool_number", {"tool": 5}) == "ok"  # M493.2T5
+    assert device.execute("status", {})["tool"]["number"] == 5
+    assert device.execute("calibrate_tool", {}) == "ok"  # M491
+    assert device.execute("drop_tool", {}) == "ok"  # M6T-1
+    assert device.execute("status", {})["tool"]["number"] == -1
+    with pytest.raises(ProtocolError, match="tool"):
+        device.execute("change_tool", {"tool": 1001})
+
+
+def test_execute_laser_operations(device: CarveraProtocol) -> None:
+    assert device.execute("laser_enter", {}) == "ok"  # M321
+    assert device.execute("set_laser_power", {"percent": 60}) == "ok"  # M325 S60
+    status = device.execute("status", {})
+    assert status["laser"]["mode"] == 1
+    assert status["laser"]["override"] == 60.0
+    # 激光模式下 M3 控制激光输出（规约 2.4-34）
+    assert device.execute("spindle_on", {"rpm": 50}) == "ok"
+    status = device.execute("status", {})
+    assert status["laser"]["on"] == 1 and status["laser"]["power"] == 50.0
+    assert device.execute("laser_test_enter", {}) == "ok"  # M323
+    assert device.execute("status", {})["laser"]["test"] == 1
+    assert device.execute("laser_test_exit", {}) == "ok"  # M324
+    assert device.execute("laser_exit", {}) == "ok"  # M322
+    status = device.execute("status", {})
+    assert status["laser"]["mode"] == 0 and status["laser"]["on"] == 0
+    with pytest.raises(ProtocolError, match="10~100"):
+        device.execute("set_laser_power", {"percent": 5})
+
+
+def test_execute_spindle_and_aux_switch_operations(device: CarveraProtocol) -> None:
+    assert device.execute("spindle_on", {"rpm": 12000}) == "ok"  # M3 S12000
+    assert device.execute("status", {})["spindle"]["current"] == 12000.0
+    assert device.execute("diagnose", {})["spindle"] == {"on": 1, "rpm": 12000}
+    assert device.execute("spindle_off", {}) == "ok"  # M5
+    assert device.execute("status", {})["spindle"]["current"] == 0.0
+    with pytest.raises(ProtocolError, match="0~15000"):
+        device.execute("spindle_on", {"rpm": 20000})
+    # 诊断页辅助开关：风扇/集尘/照明/吹气/外部输出/蜂鸣器/探针供电（规约 2.4-34）
+    device.execute("spindle_fan_on", {"percent": 80})
+    device.execute("vacuum_on", {"percent": 60})
+    device.execute("light_off", {})
+    device.execute("air_blow_on", {})
+    device.execute("ext_out_on", {"percent": 70})
+    device.execute("beep_on", {})
+    device.execute("tool_sensor_power_on", {})
+    device.execute("wp_change_power_on", {})
+    diag = device.execute("diagnose", {})
+    assert diag["fan"] == {"on": 1, "power": 80}
+    assert diag["vacuum"] == {"on": 1, "power": 60}
+    assert diag["misc"]["light"] == 0 and diag["misc"]["beep"] == 1
+    assert diag["misc"]["ext_out"] == 1 and diag["misc"]["ext_out_level"] == 70
+    assert diag["air"] == 1 and diag["tool_sensor_pwr"] == 1
+    for operation in ["spindle_fan_off", "vacuum_off", "air_blow_off", "ext_out_off", "beep_off", "tool_sensor_power_off"]:
+        device.execute(operation, {})
+    diag = device.execute("diagnose", {})
+    assert diag["fan"]["on"] == 0 and diag["vacuum"]["on"] == 0
+    assert diag["misc"]["beep"] == 0 and diag["air"] == 0
+    with pytest.raises(ProtocolError, match="20~100"):
+        device.execute("spindle_fan_on", {"percent": 10})
+
+
+def test_execute_aux_mode_and_timelapse_operations(device: CarveraProtocol) -> None:
+    # M331/M332 系列自动功能开关（规约 2.4-18）与状态 S 字段一一对应
+    assert device.execute("set_aux_mode", {"feature": "blow", "enabled": True}) == "ok"  # M331.1
+    assert device.execute("set_aux_mode", {"feature": "esd", "enabled": True}) == "ok"  # M331.4
+    assert device.execute("set_aux_mode", {"feature": "extout", "enabled": True}) == "ok"  # M331
+    status = device.execute("status", {})
+    assert status["spindle"]["auto_blow"] == 1
+    assert status["spindle"]["static_remove"] == 1
+    assert status["spindle"]["auto_ext_out"] == 1
+    assert device.execute("set_aux_mode", {"feature": "blow", "enabled": False}) == "ok"  # M332.1
+    assert device.execute("status", {})["spindle"]["auto_blow"] == 0
+    with pytest.raises(ProtocolError, match="feature"):
+        device.execute("set_aux_mode", {"feature": "unknown"})
+    # 加工自动延时录像（M951/M952）
+    assert device.execute("status", {})["ext"]["timelapse_auto"] == 1
+    assert device.execute("timelapse_off", {}) == "ok"
+    assert device.execute("status", {})["ext"]["timelapse_auto"] == 0
+    assert device.execute("timelapse_on", {}) == "ok"
+    assert device.execute("status", {})["ext"]["timelapse_auto"] == 1
+
+
+def test_execute_probe_margin_leveling_and_goto_operations(device: CarveraProtocol) -> None:
+    assert device.execute("clear_leveling", {}) == "ok"  # M370
+    assert device.execute("probe_pair", {}) == "ok"  # M471
+    assert device.execute("probe_laser_on", {}) == "ok"  # M472
+    assert device.execute("do_margin", {"x": -5, "y": -3}) == "ok"  # M495 X-5Y-3P1
+    assert device.execute("do_margin", {"x": -5, "y": -3, "scan_margin": True, "xmax": 50, "ymax": 30}) == "ok"
+    assert device.execute("do_zprobe", {"x": -5, "y": -3, "probe_x": 1.5, "probe_y": 2.5}) == "ok"
+    leveling = {"x": -5, "y": -3, "width": 55, "height": 33, "x_points": 5, "y_points": 5, "clearance": 2}
+    assert device.execute("do_leveling", leveling) == "ok"  # M495 …O0F0AaBbIiJjHh
+    for target in ["clearance", "work_origin", "anchor1", "anchor2"]:
+        assert device.execute("goto", {"target": target}) == "ok"  # M496.1~.4
+    assert device.execute("goto", {"target": "path_origin", "x": -5, "y": -3}) == "ok"  # M496.5
+    with pytest.raises(ProtocolError, match="target"):
+        device.execute("goto", {"target": "moon"})
+
+
+def test_execute_config_and_run_starts_play(device: CarveraProtocol) -> None:
+    assert device.execute("config_and_run", {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}) == "ok"
+    assert device.execute("status", {})["state"] == "Run"
+    device.execute("abort", {})
+    leveling = {"width": 55, "height": 33, "x_points": 5, "y_points": 5, "clearance": 2}
+    assert device.execute("config_and_run", {
+        "path": "/sd/gcodes/demo.nc", "x": -5, "y": -3, "leveling": True, **leveling,
+    }) == "ok"
+    assert device.execute("status", {})["state"] == "Run"
+    device.execute("abort", {})
+    with pytest.raises(ProtocolError, match="path"):
+        device.execute("config_and_run", {"x": 0, "y": 0})
+
+
+def test_execute_config_and_time_operations(device: CarveraProtocol) -> None:
+    assert device.execute("config_get", {"key": "stop_on_cover_open"}) == "true"  # config-get sd
+    assert device.execute("config_set", {"key": "stop_on_cover_open", "value": "false"}) == "ok"  # config-set sd
+    assert device.execute("config_get", {"key": "stop_on_cover_open"}) == "false"
+    assert device.execute("config_restore", {}) == "ok"  # config-restore
+    assert device.execute("config_get", {"key": "stop_on_cover_open"}) == "true"
+    assert device.execute("config_default", {}) == "ok"  # config-default
+    assert int(device.execute("query_time", {})) > 0  # time（无参查询）
+    with pytest.raises(ProtocolError, match="key"):
+        device.execute("config_get", {})
+
+
+# ---------- 流程编排端到端（execute 操作写入脚本经 API 执行） ----------
+
+
+@pytest.fixture()
+def isolated_api(tmp_path, monkeypatch):
+    database = Database(tmp_path / "carvera-test.db")
+    database.initialize()
+    monkeypatch.setattr(app_module, "database", database)
+    monkeypatch.setattr(app_module.executor, "db", database)
+    monkeypatch.setattr(app_module.auth_service, "db", database)
+    return database
+
+
+def login(client: TestClient, username: str, password: str) -> None:
+    response = client.post("/api/auth/login", json={"username": username, "password": password})
+    assert response.status_code == 200, response.text
+
+
+def test_full_run_with_carvera_operations(isolated_api: Database) -> None:
+    admin = TestClient(app_module.app)
+    login(admin, "admin", "admin123")
+    catalog = {item["name"]: item for item in admin.get("/api/protocols").json()}
+    assert catalog["carvera"]["driver_available"] is True
+    tested = admin.post("/api/protocols/carvera/test", json={"config": {"transport": "simulator"}})
+    assert tested.status_code == 200, tested.text
+    assert tested.json()["ok"] is True
+    script = {
+        "schema_version": 1,
+        "name": "Carvera 加工前检查流程",
+        "product_model": "Z1",
+        "variables": {},
+        "steps": [
+            {
+                "id": "prepare",
+                "name": "运动与刀具检查",
+                "protocol": "carvera",
+                "timeout_ms": 10000,
+                "retries": 0,
+                "on_fail": "stop",
+                "actions": [
+                    {"type": "execute", "operation": "status", "save_as": "st"},
+                    {"type": "assert", "actual": "${st.state}", "operator": "equals", "expected": "Idle"},
+                    {"type": "execute", "operation": "set_work_position", "params": {"axis": "X", "value": 0}},
+                    {"type": "execute", "operation": "jog", "params": {"axis": "X", "distance": 2.5}},
+                    {"type": "execute", "operation": "status", "save_as": "st2"},
+                    {"type": "assert", "actual": "${st2.wpos.0}", "operator": "equals", "expected": 2.5},
+                    {"type": "execute", "operation": "change_tool", "params": {"tool": 2}},
+                    {"type": "execute", "operation": "status", "save_as": "st3"},
+                    {"type": "assert", "actual": "${st3.tool.number}", "operator": "equals", "expected": 2},
+                ],
+            },
+            {
+                "id": "machining",
+                "name": "Config and Run 加工",
+                "protocol": "carvera",
+                "timeout_ms": 10000,
+                "retries": 0,
+                "on_fail": "stop",
+                "actions": [
+                    {"type": "execute", "operation": "config_and_run",
+                     "params": {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}},
+                    {"type": "execute", "operation": "status", "save_as": "run_st"},
+                    {"type": "assert", "actual": "${run_st.state}", "operator": "equals", "expected": "Run"},
+                    {"type": "execute", "operation": "abort"},
+                    {"type": "execute", "operation": "config_get", "params": {"key": "stop_on_cover_open"}, "save_as": "cover"},
+                    {"type": "assert", "actual": "${cover}", "operator": "equals", "expected": "true"},
+                ],
+            },
+        ],
+    }
+    created = admin.post("/api/scripts", json={"definition": script})
+    assert created.status_code == 201, created.text
+    script_id = created.json()["id"]
+    scan = admin.post("/api/test-runs/scan", json={"sn": "SN-CARVERA-0001", "script_id": script_id})
+    assert scan.status_code == 200, scan.text
+    assert scan.json()["can_start"] is True
+    started = admin.post("/api/test-runs", json={"sn": "SN-CARVERA-0001", "script_id": script_id})
+    assert started.status_code == 201, started.text
+    run = started.json()
+    for _ in range(200):
+        run = admin.get(f"/api/test-runs/{run['id']}").json()
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+    assert run["status"] == "PASS", run

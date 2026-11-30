@@ -45,6 +45,9 @@ const state = {
   selectedStep: 0,
   selectedAction: null,
   drag: null,
+  debugRunId: null,
+  debugActive: false,
+  debugTimer: null,
 };
 
 /** 页面元信息：hash 路由 → 顶栏标题/副标题。 */
@@ -52,6 +55,7 @@ const pageMeta = {
   production: ["生产测试", "扫描产品 SN，执行测试并绑定唯一报告"],
   scripts: ["流程编排", "低代码编辑测试逻辑，后端统一编译执行"],
   protocols: ["通讯配置", "管理串口、总线、网络与调试器连接"],
+  manual: ["手动控制", "Carvera 设备指令面板：状态监控与全部规约指令"],
   firmware: ["固件烧录", "登记固件入仓，选择烧录后端并验证连接"],
   mes: ["MES 集成", "配置报告报文、接口与工位上传策略"],
   reports: ["报告中心", "按 SN 追溯测试数据与 MES 上传状态"],
@@ -61,7 +65,7 @@ const pageMeta = {
 /** 协议缩写图标（通讯配置页左侧导航）。 */
 const protocolSymbols = {
   simulator: "SIM", serial: "COM", can: "CAN", tcp: "TCP", modbus: "MB",
-  bluetooth: "BLE", wifi: "WiFi", mqtt: "MQTT", jlink: "JLK",
+  bluetooth: "BLE", wifi: "WiFi", mqtt: "MQTT", jlink: "JLK", carvera: "CVR",
 };
 
 /** 动作类型 → 中文名（流程编排编辑器）。 */
@@ -183,7 +187,7 @@ function parseSmartValue(value) {
  */
 function navigate(page) {
   if (!pageMeta[page]) return;
-  if (state.user?.role !== "admin" && ["scripts", "protocols", "firmware", "mes", "users"].includes(page)) page = "production";
+  if (state.user?.role !== "admin" && ["scripts", "protocols", "manual", "firmware", "mes", "users"].includes(page)) page = "production";
   $$(".page").forEach((element) => element.classList.toggle("active", element.id === `page-${page}`));
   $$(".nav-item").forEach((element) => element.classList.toggle("active", element.dataset.page === page));
   $("#page-title").textContent = pageMeta[page][0];
@@ -193,6 +197,7 @@ function navigate(page) {
   if (page === "production") { loadDashboard(); loadMasterData(); loadScripts().then(renderPreview); }
   if (page === "scripts") { renderScriptLibrary(); loadFirmware(); loadMasterData(); }
   if (page === "protocols") loadProtocols();
+  if (page === "manual") startManualPage(); else stopManualPage();
   if (page === "firmware") loadFirmware();
   if (page === "mes") { loadMesSettings(); loadMasterData(); }
   if (page === "reports") loadReports();
@@ -553,6 +558,167 @@ async function resumeRun(runId) {
   if (state.run.status === "RUNNING") pollRun();
 }
 
+/** Carvera/Makera 设备操作（与 protocols.py 的 execute 分支一一对应，execute 动作下拉用）。 */
+const carveraOperations = {
+  status: "查询机器状态",
+  diagnose: "查询诊断数据",
+  version: "查询固件版本",
+  model_info: "查询机器型号（结构化）",
+  sn: "查询出厂 SN",
+  sys_time_info: "查询运行时间（结构化）",
+  ftype: "查询支持的文件类型",
+  query_time: "查询机器时间",
+  play: "加工文件",
+  suspend: "暂停加工",
+  resume: "恢复加工",
+  abort: "停止加工",
+  estop: "急停",
+  hold: "Hold 暂停",
+  resume_hold: "解除 Hold",
+  unlock: "解除故障锁定",
+  reset: "重启 MCU",
+  home: "归零",
+  jog: "点动轴",
+  set_work_position: "设置轴工作坐标",
+  set_work_origin: "设置工作原点",
+  probe_work_origin: "XYZ 探测工作原点",
+  goto: "Goto 定位",
+  change_tool: "换刀",
+  drop_tool: "卸下当前刀具",
+  calibrate_tool: "校准刀具长度",
+  set_tool_number: "指定当前刀具号",
+  laser_enter: "进入激光模式",
+  laser_exit: "退出激光模式",
+  laser_test_enter: "进入激光测试",
+  laser_test_exit: "退出激光测试",
+  set_laser_power: "设置激光输出比率",
+  probe_pair: "无线探针配对",
+  probe_laser_on: "无线探针激光输出",
+  set_feed_override: "设置进给倍率",
+  set_spindle_override: "设置转速倍率",
+  set_aux_mode: "自动功能开关（集尘/吹气/清理/静电）",
+  spindle_on: "打开主轴",
+  spindle_off: "关闭主轴",
+  spindle_fan_on: "打开主轴风扇",
+  spindle_fan_off: "关闭主轴风扇",
+  vacuum_on: "打开内置集尘",
+  vacuum_off: "关闭内置集尘",
+  light_on: "打开照明灯",
+  light_off: "关闭照明灯",
+  air_blow_on: "打开吹气",
+  air_blow_off: "关闭吹气",
+  tool_sensor_power_on: "ToolSensorPWR 开",
+  tool_sensor_power_off: "ToolSensorPWR 关",
+  wp_change_power_on: "WPChangePWR 开",
+  wp_change_power_off: "WPChangePWR 关",
+  ext_out_on: "打开外部输出",
+  ext_out_off: "关闭外部输出",
+  beep_on: "蜂鸣器开",
+  beep_off: "蜂鸣器关",
+  timelapse_on: "开启自动延时录像",
+  timelapse_off: "关闭自动延时录像",
+  clear_leveling: "清除调平数据",
+  do_margin: "扫描加工边界",
+  do_zprobe: "Z 轴高度探测",
+  do_leveling: "自动调平",
+  config_and_run: "Config and Run 加工",
+  sync_time: "同步时间",
+  list_files: "列出文件目录",
+  mkdir: "创建目录",
+  remove: "删除文件/目录",
+  rename: "重命名",
+  wifi_scan: "扫描 WiFi 热点",
+  wifi_connect: "连接 WiFi",
+  wifi_disconnect: "断开 WiFi",
+  config_set: "修改 Config 参数",
+  config_get: "读取 Config 参数",
+  config_restore: "从默认恢复 Config",
+  config_default: "保存为默认 Config",
+  playing_file: "查询当前加工文件",
+  download_file: "下载设备文件",
+  upload_file: "上传文件到设备",
+  discover: "UDP 发现设备",
+  raw: "原始指令",
+};
+
+/** 各 Carvera 操作的参数输入项：number 数字框、bool 是/否下拉（默认值与驱动一致）、options 枚举下拉，其余文本框。 */
+const carveraAxisOptions = ["X", "Y", "Z", "A"].map((axis) => ({ value: axis, label: axis }));
+const carveraXYParams = [
+  { key: "x", label: "X 坐标（刀路最小值）", number: true },
+  { key: "y", label: "Y 坐标（刀路最小值）", number: true },
+];
+const carveraLevelingParams = [
+  { key: "width", label: "调平宽度 X（xmax-xmin）", number: true },
+  { key: "height", label: "调平高度 Y（ymax-ymin）", number: true },
+  { key: "x_points", label: "X 方向探测点数", number: true },
+  { key: "y_points", label: "Y 方向探测点数", number: true },
+  { key: "clearance", label: "Clearance Height", number: true },
+];
+const carveraParamSpecs = {
+  play: [{ key: "path", label: "G 代码路径（设备端，如 /sd/gcodes/a.nc）", picker: "file" }],
+  jog: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "distance", label: "步长（带符号，非 0）", number: true }],
+  set_work_position: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "value", label: "工作坐标值", number: true }],
+  set_work_origin: [{ key: "x", label: "工作原点 X", number: true }, { key: "y", label: "工作原点 Y", number: true }],
+  probe_work_origin: [{ key: "probe_height", label: "Probe Height", number: true }, { key: "tool_diameter", label: "Tool Diameter", number: true }],
+  goto: [
+    { key: "target", label: "目标位置", options: [
+      { value: "clearance", label: "Clearance" },
+      { value: "work_origin", label: "工作原点" },
+      { value: "anchor1", label: "锚点 1" },
+      { value: "anchor2", label: "锚点 2" },
+      { value: "path_origin", label: "路径起点（需 X/Y）" },
+    ] },
+    { key: "x", label: "X（仅路径起点）", number: true },
+    { key: "y", label: "Y（仅路径起点）", number: true },
+  ],
+  change_tool: [{ key: "tool", label: "刀具号（0~1000，8888 激光，9999 3D 探针，-1 卸刀）", number: true }],
+  set_tool_number: [{ key: "tool", label: "刀具号（0~1000）", number: true }],
+  set_laser_power: [{ key: "percent", label: "激光输出比率 %（10~100）", number: true }],
+  spindle_on: [{ key: "rpm", label: "主轴转速（0~15000）", number: true }],
+  spindle_fan_on: [{ key: "percent", label: "风扇功率 %（20~100）", number: true }],
+  vacuum_on: [{ key: "percent", label: "集尘功率 %（0~100）", number: true }],
+  ext_out_on: [{ key: "percent", label: "外部输出功率 %（0~100）", number: true }],
+  set_aux_mode: [
+    { key: "feature", label: "功能", options: [
+      { value: "extout", label: "自动外部输出（Air/Z1）" },
+      { value: "vacuum", label: "自动集尘（Carvera）" },
+      { value: "blow", label: "自动主轴吹气" },
+      { value: "bed_clean", label: "台面自动清理" },
+      { value: "esd", label: "静电清除模式" },
+    ] },
+    { key: "enabled", label: "开启", bool: true, boolDefault: true },
+  ],
+  do_margin: [...carveraXYParams, { key: "scan_margin", label: "扫描边界（Scan Margin）", bool: true }, { key: "xmax", label: "X 最大值（勾选扫描时）", number: true }, { key: "ymax", label: "Y 最大值（勾选扫描时）", number: true }],
+  do_zprobe: [...carveraXYParams, { key: "probe_x", label: "探测点 X 偏移", number: true }, { key: "probe_y", label: "探测点 Y 偏移", number: true }],
+  do_leveling: [...carveraXYParams, ...carveraLevelingParams],
+  config_and_run: [
+    { key: "path", label: "G 代码路径（设备端）", picker: "file" },
+    ...carveraXYParams,
+    { key: "scan_margin", label: "扫描加工边界", bool: true },
+    { key: "xmax", label: "X 最大值（扫描时）", number: true },
+    { key: "ymax", label: "Y 最大值（扫描时）", number: true },
+    { key: "z_probe", label: "Z 轴高度探测", bool: true },
+    { key: "probe_x", label: "探测点 X 偏移（Z 探测时）", number: true },
+    { key: "probe_y", label: "探测点 Y 偏移（Z 探测时）", number: true },
+    { key: "leveling", label: "自动调平", bool: true },
+    ...carveraLevelingParams,
+  ],
+  set_feed_override: [{ key: "percent", label: "进给倍率 %（50~200）", number: true }],
+  set_spindle_override: [{ key: "percent", label: "转速倍率 %（50~200）", number: true }],
+  sync_time: [{ key: "timestamp", label: "Unix 时间戳（留空为当前时间）", number: true }],
+  list_files: [{ key: "path", label: "目录路径（默认 /sd/gcodes）", picker: "dir" }],
+  mkdir: [{ key: "path", label: "目录路径" }],
+  remove: [{ key: "path", label: "文件/目录路径", picker: "any" }],
+  rename: [{ key: "src", label: "原路径", picker: "any" }, { key: "dst", label: "新路径" }],
+  wifi_connect: [{ key: "ssid", label: "热点名称" }, { key: "password", label: "密码" }],
+  config_set: [{ key: "key", label: "参数键名" }, { key: "value", label: "参数值" }],
+  config_get: [{ key: "key", label: "参数键名" }],
+  download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径" }],
+  upload_file: [{ key: "local_path", label: "本地文件路径" }, { key: "path", label: "设备保存路径" }],
+  discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }],
+  raw: [{ key: "command", label: "原始指令文本" }],
+};
+
 /** 各动作类型的默认参数（编辑器新建动作时使用）。 */
 function defaultAction(type = "request") {
   const defaults = {
@@ -566,6 +732,14 @@ function defaultAction(type = "request") {
     flash: { type, firmware: "", target: "", save_as: "flash_result", options: { erase: true, verify: true, reset: true, timeout_ms: 60000 } },
   };
   return clone(defaults[type] || defaults.request);
+}
+
+/** 新建动作时按步骤协议给默认参数：carvera 的 execute 默认“查询机器状态”而非 Modbus 读寄存器。 */
+function defaultActionFor(type, protocol) {
+  if (type === "execute" && protocol === "carvera") {
+    return { type, operation: "status", params: {}, save_as: "result" };
+  }
+  return defaultAction(type);
 }
 
 /** 新建测试项模板：仿真器协议 + 请求/断言两个默认动作。 */
@@ -587,8 +761,47 @@ function textActionField(si, ai, key, label, value, wide = false, type = "text",
   return `<div class="action-field ${wide ? "wide" : ""}"><label>${escapeHtml(label)}</label><input type="${type}"${list ? ` list="${list}"` : ""} data-action-field data-s="${si}" data-a="${ai}" data-key="${key}" value="${escapeHtml(value ?? "")}"></div>`;
 }
 
-/** 按动作类型渲染其参数编辑表单（列表编辑器与节点检查器共用）。 */
-function renderAction(action, si, ai) {
+/** Carvera execute 参数输入框：按规格渲染数字/是否/枚举/文本，回写走 data-param-key（见 updateActionField）。 */
+function carveraParamField(spec, params, si, ai) {
+  const attrs = `data-action-field data-s="${si}" data-a="${ai}" data-param-key="${escapeHtml(spec.key)}"`;
+  const value = params[spec.key];
+  if (spec.options) {
+    const options = Object.fromEntries(spec.options.map((option) => [option.value, option.label]));
+    return `<div class="action-field"><label>${escapeHtml(spec.label)}</label><select ${attrs} data-param-type="text">${optionTags(options, String(value ?? spec.options[0].value))}</select></div>`;
+  }
+  if (spec.bool) {
+    const current = value === undefined ? Boolean(spec.boolDefault) : Boolean(value);
+    return `<div class="action-field"><label>${escapeHtml(spec.label)}</label><select ${attrs} data-param-type="bool">${optionTags({ true: "是", false: "否" }, String(current))}</select></div>`;
+  }
+  const type = spec.number ? "number" : "text";
+  const picker = spec.picker ? ` list="carvera-file-options" data-file-picker="${spec.picker}"` : "";
+  return `<div class="action-field"><label>${escapeHtml(spec.label)}</label><input type="${type}" step="any" ${attrs} data-param-type="${type}"${picker} value="${escapeHtml(value ?? "")}"></div>`;
+}
+
+/** Carvera 文件下拉：聚焦带 data-file-picker 的输入框时，按当前路径的目录部分加载设备文件到共享 datalist。 */
+let lastFilePickerError = "";
+async function loadCarveraFileOptions(input) {
+  const mode = input.dataset.filePicker;
+  const current = String(input.value || "").trim();
+  const fallback = mode === "dir" ? "/sd" : "/sd/gcodes";
+  const base = current.includes("/") ? current.slice(0, current.lastIndexOf("/")) || "/sd" : fallback;
+  try {
+    const data = await api(`/api/protocols/carvera/files?path=${encodeURIComponent(base)}`);
+    const entries = (data.entries || []).filter((entry) => (mode === "dir" ? entry.directory : true));
+    $("#carvera-file-options").innerHTML = entries.map((entry) =>
+      `<option value="${escapeHtml(entry.path)}">${entry.directory ? "目录（选中后再次聚焦可进入）" : `${entry.size} B`}</option>`).join("");
+    lastFilePickerError = "";
+  } catch (error) {
+    $("#carvera-file-options").innerHTML = "";
+    if (lastFilePickerError !== error.message) {
+      lastFilePickerError = error.message;
+      toast(`设备文件列表加载失败：${error.message}`, "error");
+    }
+  }
+}
+
+/** 按动作类型渲染其参数编辑表单（列表编辑器与节点检查器共用）；carvera 的 execute 提供结构化操作与参数。 */
+function renderAction(action, si, ai, protocol = "") {
   let fields = "";
   if (["request", "send"].includes(action.type)) {
     fields += textActionField(si, ai, "data", "十进制数据 / 文本指令 / 支持 ${变量}", action.data, true);
@@ -598,8 +811,16 @@ function renderAction(action, si, ai) {
     fields += textActionField(si, ai, "timeout_ms", "超时 ms", action.timeout_ms, false, "number");
     fields += textActionField(si, ai, "size", "字节数", action.size, false, "number");
   } else if (action.type === "execute") {
-    fields += textActionField(si, ai, "operation", "操作名称", action.operation, true);
-    fields += `<div class="action-field wide"><label>操作参数（JSON）</label><textarea data-action-field data-s="${si}" data-a="${ai}" data-key="params">${escapeHtml(JSON.stringify(action.params || {}))}</textarea></div>`;
+    if (protocol === "carvera") {
+      // 协议目录外的历史操作名保留为可选，避免打开旧草稿时下拉显示空白
+      const operations = carveraOperations[action.operation] ? carveraOperations
+        : { [action.operation || "status"]: `${action.operation || "status"}（未识别）`, ...carveraOperations };
+      fields += `<div class="action-field wide"><label>设备操作</label><select data-action-field data-s="${si}" data-a="${ai}" data-key="operation">${optionTags(operations, action.operation)}</select></div>`;
+      fields += (carveraParamSpecs[action.operation] || []).map((spec) => carveraParamField(spec, action.params || {}, si, ai)).join("");
+    } else {
+      fields += textActionField(si, ai, "operation", "操作名称", action.operation, true);
+      fields += `<div class="action-field wide"><label>操作参数（JSON）</label><textarea data-action-field data-s="${si}" data-a="${ai}" data-key="params">${escapeHtml(JSON.stringify(action.params || {}))}</textarea></div>`;
+    }
     fields += textActionField(si, ai, "save_as", "结果保存为", action.save_as);
   } else if (action.type === "set") {
     fields += textActionField(si, ai, "variable", "变量名", action.variable);
@@ -672,7 +893,7 @@ function renderNodeInspector() {
   const si = state.selectedStep;
   const action = state.selectedAction === null ? null : step.actions[state.selectedAction];
   if (action) {
-    inspector.innerHTML = `<div class="inspector-header"><span class="eyebrow">ACTION ${state.selectedAction + 1}</span><h3>${escapeHtml(actionLabels[action.type])}</h3><p>${escapeHtml(step.name)}</p></div><div class="inspector-action">${renderAction(action, si, state.selectedAction)}</div><p class="inspector-tip">动作在测试项内按顺序执行。可拖到其他动作前后或其他测试项中。</p>`;
+    inspector.innerHTML = `<div class="inspector-header"><span class="eyebrow">ACTION ${state.selectedAction + 1}</span><h3>${escapeHtml(actionLabels[action.type])}</h3><p>${escapeHtml(step.name)}</p></div><div class="inspector-action">${renderAction(action, si, state.selectedAction, step.protocol)}</div><p class="inspector-tip">动作在测试项内按顺序执行。可拖到其他动作前后或其他测试项中。</p>`;
     return;
   }
   inspector.innerHTML = `<div class="inspector-header"><span class="eyebrow">STEP ${si + 1}</span><h3>测试项属性</h3><p>${escapeHtml(step.id)}</p></div>
@@ -729,7 +950,11 @@ function handleEditorInput(event) {
 
 /** 编辑器 change 事件：下拉类字段变更后按需重渲染；切换动作类型时整体替换默认参数。 */
 function handleEditorChange(event) {
-  if (event.target.closest("[data-step-field]")) renderVisualEditor();
+  if (event.target.closest("[data-step-field]")) {
+    // 协议切换影响 execute 动作的参数表单（如 carvera 的结构化操作），需整体重渲染
+    if (event.target.dataset.stepField === "protocol") renderSteps();
+    else renderVisualEditor();
+  }
   if (event.target.matches("[data-action-field]")) {
     updateActionField(event.target);
     if (event.target.dataset.key !== "operator") renderVisualEditor();
@@ -737,7 +962,7 @@ function handleEditorChange(event) {
   if (event.target.matches("[data-action-type]")) {
     const si = Number(event.target.dataset.s);
     const ai = Number(event.target.dataset.a);
-    state.draft.steps[si].actions[ai] = defaultAction(event.target.value);
+    state.draft.steps[si].actions[ai] = defaultActionFor(event.target.value, state.draft.steps[si]?.protocol);
     state.selectedStep = si;
     state.selectedAction = ai;
     renderSteps();
@@ -799,7 +1024,7 @@ function renderSteps() {
         <div class="field"><label>失败策略</label><select data-step-field="on_fail" data-s="${si}">${optionTags({ stop: "停止后续", continue: "继续测试" }, step.on_fail)}</select></div>
       </div>
       <div class="actions-label"><strong>逻辑动作（依次执行）</strong><button class="text-button" data-step-command="add-action" data-s="${si}">+ 添加动作</button></div>
-      <div class="action-list">${(step.actions || []).map((action, ai) => renderAction(action, si, ai)).join("")}</div>
+      <div class="action-list">${(step.actions || []).map((action, ai) => renderAction(action, si, ai, step.protocol)).join("")}</div>
     </section>`).join("") : '<div class="validation error">尚无测试项，请点击“添加测试项”。</div>';
   $("#script-json").value = JSON.stringify(state.draft, null, 2);
   renderVisualEditor();
@@ -930,6 +1155,15 @@ function updateActionField(element) {
   const step = state.draft.steps[Number(element.dataset.s)];
   const action = step?.actions[Number(element.dataset.a)];
   if (!action) return;
+  // Carvera execute 的结构化参数：按 data-param-key 写入 params，数字/布尔按类型转换
+  if (element.dataset.paramKey) {
+    action.params ||= {};
+    let paramValue = element.value;
+    if (element.dataset.paramType === "number") paramValue = paramValue === "" ? "" : Number(paramValue);
+    if (element.dataset.paramType === "bool") paramValue = paramValue === "true";
+    action.params[element.dataset.paramKey] = paramValue;
+    return;
+  }
   const key = element.dataset.key;
   let value = element.value;
   if (action.type === "flash" && ["erase", "verify", "reset", "timeout_ms"].includes(key)) {
@@ -948,6 +1182,12 @@ function updateActionField(element) {
   }
   if (key === "value") value = parseSmartValue(value);
   action[key] = value;
+  if (key === "operation" && step.protocol === "carvera") {
+    // 切换设备操作时清空旧参数并整体重渲染，参数表单跟随新操作刷新
+    action.params = {};
+    renderSteps();
+    return;
+  }
   if (key === "operator") {
     if (["truthy", "exists"].includes(value)) delete action.expected;
     else if (action.expected === undefined) action.expected = value === "between" ? [0, 1] : "PASS";
@@ -1014,7 +1254,7 @@ function bindVisualEditor() {
         const offset = event.clientY > rect.top + rect.height / 2 ? 1 : 0;
         const ai = Number(actionTarget.dataset.dropAction) + offset;
         state.draft = drag.kind === "palette-action"
-          ? FlowModel.insertAction(state.draft, si, defaultAction(drag.actionType), ai)
+          ? FlowModel.insertAction(state.draft, si, defaultActionFor(drag.actionType, state.draft.steps[si]?.protocol), ai)
           : FlowModel.moveAction(state.draft, drag.fromStep, drag.fromAction, si, ai);
         state.selectedStep = si;
         state.selectedAction = null;
@@ -1023,7 +1263,7 @@ function bindVisualEditor() {
         if (["palette-action", "action"].includes(drag.kind)) {
           const ai = state.draft.steps[si].actions.length;
           state.draft = drag.kind === "palette-action"
-            ? FlowModel.insertAction(state.draft, si, defaultAction(drag.actionType), ai)
+            ? FlowModel.insertAction(state.draft, si, defaultActionFor(drag.actionType, state.draft.steps[si]?.protocol), ai)
             : FlowModel.moveAction(state.draft, drag.fromStep, drag.fromAction, si, ai);
         } else {
           const rect = stepTarget.getBoundingClientRect();
@@ -1065,7 +1305,7 @@ function bindVisualEditor() {
         return;
       }
       const si = state.selectedStep;
-      state.draft = FlowModel.insertAction(state.draft, si, defaultAction(paletteAction.dataset.paletteAction));
+      state.draft = FlowModel.insertAction(state.draft, si, defaultActionFor(paletteAction.dataset.paletteAction, state.draft.steps[si]?.protocol));
       state.selectedAction = state.draft.steps[si].actions.length - 1;
       renderSteps();
       return;
@@ -1849,6 +2089,247 @@ function closeReport() {
   $("#report-modal-content").innerHTML = "";
 }
 
+// ---------- Carvera 手动控制页 ----------
+
+/** 手动控制页的指令分组（覆盖 carveraOperations 全部规约指令；参数表单复用 carveraParamSpecs）。 */
+const manualOpGroups = [
+  { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model_info", "sys_time_info", "ftype", "query_time"] },
+  { title: "加工控制", ops: ["play", "suspend", "resume", "abort", "hold", "resume_hold", "estop", "unlock", "reset", "sync_time", "playing_file", "timelapse_on", "timelapse_off"] },
+  { title: "运动与原点", ops: ["jog", "home", "set_work_position", "set_work_origin", "probe_work_origin", "goto"] },
+  { title: "刀具", ops: ["change_tool", "drop_tool", "calibrate_tool", "set_tool_number"] },
+  { title: "激光与探针", ops: ["laser_enter", "laser_exit", "laser_test_enter", "laser_test_exit", "set_laser_power", "probe_pair", "probe_laser_on"] },
+  { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_fan_on", "spindle_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
+  { title: "探测与调平", ops: ["clear_leveling", "do_margin", "do_zprobe", "do_leveling", "config_and_run"] },
+  { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file"] },
+  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "discover", "config_set", "config_get", "config_restore", "config_default", "raw"] },
+];
+
+let manualPollTimer = null;
+
+/** 进入手动控制页：渲染一次指令面板并开始状态轮询；离开页面停止轮询。 */
+function startManualPage() {
+  if (!$("#manual-commands").dataset.rendered) {
+    renderManualCommands();
+    $("#manual-commands").dataset.rendered = "1";
+  }
+  refreshManualStatus();
+  clearInterval(manualPollTimer);
+  manualPollTimer = setInterval(refreshManualStatus, 2000);
+}
+
+function stopManualPage() {
+  clearInterval(manualPollTimer);
+  manualPollTimer = null;
+}
+
+/** 渲染点动面板与全部指令分组；每条指令一行：参数输入 + 执行按钮。 */
+function renderManualCommands() {
+  $("#manual-jog").innerHTML = ["X", "Y", "Z", "A"].map((axis) => `
+    <div class="jog-axis"><span class="jog-axis-name">${axis}</span>
+      <button class="btn btn-secondary" data-manual-jog="${axis}|-1" title="${axis} 负向点动">−</button>
+      <button class="btn btn-secondary" data-manual-jog="${axis}|1" title="${axis} 正向点动">＋</button>
+    </div>`).join("");
+  $("#manual-commands").innerHTML = manualOpGroups.map((group) => `
+    <section class="manual-group"><h3>${escapeHtml(group.title)}</h3>
+      ${group.ops.map((op) => manualCommandRow(op)).join("")}
+    </section>`).join("");
+}
+
+function manualCommandRow(op) {
+  const fields = (carveraParamSpecs[op] || []).map((spec) => manualParamField(spec)).join("");
+  return `<div class="manual-command" data-manual-row="${escapeHtml(op)}">
+    <span class="manual-command-label" title="${escapeHtml(op)}">${escapeHtml(carveraOperations[op] || op)}</span>
+    <span class="manual-command-fields">${fields}</span>
+    <button class="btn btn-small btn-secondary" data-manual-run="${escapeHtml(op)}">执行</button>
+  </div>`;
+}
+
+function manualParamField(spec) {
+  const attrs = `data-manual-param="${escapeHtml(spec.key)}" data-param-type="${spec.number ? "number" : spec.bool ? "bool" : "text"}"`;
+  if (spec.options) {
+    return `<label>${escapeHtml(spec.label)}<select ${attrs}>${spec.options.map((option) => `<option value="${escapeHtml(option.value)}">${escapeHtml(option.label)}</option>`).join("")}</select></label>`;
+  }
+  if (spec.bool) {
+    return `<label>${escapeHtml(spec.label)}<select ${attrs}>${optionTags({ true: "是", false: "否" }, String(Boolean(spec.boolDefault)))}</select></label>`;
+  }
+  const picker = spec.picker ? ` list="carvera-file-options" data-file-picker="${spec.picker}"` : "";
+  return `<label>${escapeHtml(spec.label)}<input type="${spec.number ? "number" : "text"}" step="any" ${attrs}${picker}></label>`;
+}
+
+/** 采集某条指令行内的参数输入，按类型转换后返回 params 对象。 */
+function collectManualParams(op) {
+  const row = $(`[data-manual-row="${op}"]`);
+  const params = {};
+  row?.querySelectorAll("[data-manual-param]").forEach((input) => {
+    let value = input.value;
+    if (input.dataset.paramType === "number") value = value === "" ? "" : Number(value);
+    if (input.dataset.paramType === "bool") value = value === "true";
+    if (value !== "") params[input.dataset.manualParam] = value;
+  });
+  return params;
+}
+
+/** 执行一条手动指令并写日志；成功后刷新状态面板。 */
+async function executeManual(op, params) {
+  const label = carveraOperations[op] || op;
+  try {
+    const data = await api("/api/manual/carvera/execute", { method: "POST", body: { operation: op, params } });
+    manualLog(`${label} ${formatManualParams(params)}\n→ ${formatManualResult(data.result)}`, "ok");
+    refreshManualStatus();
+  } catch (error) {
+    manualLog(`${label} ${formatManualParams(params)}\n→ 失败：${error.message}`, "error");
+  }
+}
+
+function formatManualParams(params) {
+  const text = JSON.stringify(params || {});
+  return text === "{}" ? "" : text;
+}
+
+function formatManualResult(result) {
+  if (result === null || result === undefined) return "ok";
+  if (typeof result === "object") return JSON.stringify(result, null, 1).replace(/\n\s*/g, " ");
+  return String(result);
+}
+
+/** 追加一条执行日志（最多保留 200 行，新的在顶部）。 */
+function manualLog(text, kind) {
+  const log = $("#manual-log");
+  const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  const prefix = kind === "error" ? "✕" : "✓";
+  log.textContent = `[${time}] ${prefix} ${text}\n\n${log.textContent}`.split("\n").slice(0, 400).join("\n");
+}
+
+/** 查询并渲染机器状态面板；连接状态同步到徽标。 */
+async function refreshManualStatus() {
+  const badge = $("#manual-conn-badge");
+  try {
+    const data = await api("/api/manual/carvera/execute", { method: "POST", body: { operation: "status", params: {} } });
+    renderManualStatus(data.result);
+    badge.textContent = "已连接";
+    badge.className = "badge badge-pass";
+  } catch (error) {
+    badge.textContent = "连接失败";
+    badge.className = "badge badge-fail";
+    $("#manual-status").innerHTML = `<p class="empty-row">${escapeHtml(error.message)}</p>`;
+  }
+}
+
+function renderManualStatus(status) {
+  if (!status || typeof status !== "object") return;
+  const axes = ["X", "Y", "Z", "A", "B"];
+  const axisCells = axes.map((axis, index) => `
+    <div><span>${axis}</span><strong>${Number(status.mpos?.[index] ?? 0).toFixed(3)}</strong><small>${Number(status.wpos?.[index] ?? 0).toFixed(3)}</small></div>`).join("");
+  $("#manual-status").innerHTML = `
+    <div class="manual-state-line"><span class="badge ${status.state === "Alarm" ? "badge-fail" : status.state === "Run" ? "badge-pending" : "badge-pass"}">${escapeHtml(status.state || "—")}</span>
+      <span>刀具 T${escapeHtml(String(status.tool?.number ?? "—"))}</span>
+      <span>主轴 ${escapeHtml(String(status.spindle?.current ?? 0))} rpm（倍率 ${escapeHtml(String(status.spindle?.override ?? 100))}%）</span>
+      <span>进给倍率 ${escapeHtml(String(status.feed?.override ?? 100))}%</span>
+      <span>激光 ${status.laser?.mode ? `模式开${status.laser?.on ? " · 输出中" : ""}` : "关"}</span>
+      <span>加工进度 ${escapeHtml(String(status.progress?.percent ?? 0))}%</span></div>
+    <div class="manual-axes"><div class="manual-axes-head"><span>轴</span><strong>机械坐标</strong><small>工作坐标</small></div>${axisCells}</div>
+    <details class="manual-raw"><summary class="text-button">原始状态 JSON</summary><pre class="code-view">${escapeHtml(JSON.stringify(status, null, 2))}</pre></details>`;
+}
+
+// ---------- 流程单步调试（断点 / 单步 / 中止） ----------
+
+/** 打开调试弹窗：以当前已保存流程版本为准，列出全部测试项供勾选断点。 */
+function openDebugModal() {
+  if (!state.draft) return toast("请先从流程库打开一个流程", "error");
+  if (!state.draftId) return toast("请先保存流程，再开始调试", "error");
+  if (Number(state.draft.schema_version || 1) !== 1) return toast("单步调试暂仅支持步骤式（v1）流程", "error");
+  $("#debug-sn").value = `DEBUG-${Date.now().toString(36).toUpperCase()}`;
+  $("#debug-breakpoint-list").innerHTML = (state.draft.steps || []).map((step) => `
+    <label class="debug-breakpoint-item"><input type="checkbox" value="${escapeHtml(step.id)}"><span class="debug-bp-dot"></span>${escapeHtml(step.name)}<small>${escapeHtml(step.id)}</small></label>`).join("");
+  $("#debug-setup").hidden = false;
+  $("#debug-session").hidden = true;
+  $("#debug-modal").hidden = false;
+}
+
+function closeDebugModal() {
+  const active = state.debugRunId && state.debugActive;
+  if (active && !window.confirm("调试尚未结束，关闭将中止本次调试运行。确定中止并关闭吗？")) return;
+  if (active) sendDebugCommand("stop", true);
+  stopDebugPolling();
+  state.debugRunId = null;
+  state.debugActive = false;
+  $("#debug-modal").hidden = true;
+}
+
+/** 开始调试运行：携带断点列表创建运行（不生成报告、不计复测次数），随后轮询。 */
+async function startDebugRun() {
+  const sn = $("#debug-sn").value.trim() || `DEBUG-${Date.now().toString(36).toUpperCase()}`;
+  const breakpoints = $$("#debug-breakpoint-list input:checked").map((input) => input.value);
+  try {
+    const run = await api("/api/test-runs", { method: "POST", body: { sn, script_id: state.draftId, debug: { breakpoints } } });
+    state.debugRunId = run.id;
+    state.debugActive = true;
+    $("#debug-setup").hidden = true;
+    $("#debug-session").hidden = false;
+    renderDebugRun(run);
+    stopDebugPolling();
+    state.debugTimer = setInterval(pollDebugRun, 500);
+  } catch (error) { toast(error.message, "error"); }
+}
+
+async function pollDebugRun() {
+  if (!state.debugRunId) return;
+  try {
+    const run = await api(`/api/test-runs/${state.debugRunId}`);
+    renderDebugRun(run);
+    if (run.status !== "RUNNING") {
+      state.debugActive = false;
+      stopDebugPolling();
+    }
+  } catch (error) {
+    stopDebugPolling();
+    toast(error.message, "error");
+  }
+}
+
+function stopDebugPolling() {
+  clearInterval(state.debugTimer);
+  state.debugTimer = null;
+}
+
+/** 渲染调试会话：暂停横幅、逐项状态（含断点标记）、变量快照与控制按钮可用性。 */
+function renderDebugRun(run) {
+  const debug = run.debug || {};
+  const paused = run.status === "RUNNING" && debug.paused;
+  const banner = $("#debug-banner");
+  if (run.status !== "RUNNING") {
+    banner.textContent = `调试结束：${run.status}${run.error ? `（${run.error}）` : ""} · 调试运行不生成报告`;
+    banner.className = `debug-banner ${run.status === "PASS" ? "pass" : "fail"}`;
+  } else if (paused) {
+    const step = run.items.find((item) => item.item_id === debug.paused_at);
+    banner.textContent = `已暂停：${step ? step.name : debug.paused_at}（${debug.mode === "step" ? "单步模式" : "断点"}）`;
+    banner.className = "debug-banner paused";
+  } else {
+    banner.textContent = "运行中…";
+    banner.className = "debug-banner";
+  }
+  $("#debug-steps").innerHTML = run.items.map((item) => `
+    <li class="${item.item_id === debug.paused_at && paused ? "paused" : ""}">
+      <span class="debug-bp-dot ${debug.breakpoints?.includes(item.item_id) ? "on" : ""}"></span>
+      <span class="debug-step-name">${escapeHtml(item.name)}</span>
+      ${statusBadge(item.status)}<small>${escapeHtml(item.message || "")}</small>
+    </li>`).join("");
+  $("#debug-vars").textContent = JSON.stringify(paused ? debug.variables || {} : {}, null, 2);
+  ["#debug-continue", "#debug-step", "#debug-stop"].forEach((selector) => { $(selector).disabled = !paused; });
+  $("#debug-close").hidden = run.status === "RUNNING";
+}
+
+/** 下发调试命令（继续/单步/中止）；silent 用于关闭弹窗时的静默中止。 */
+async function sendDebugCommand(command, silent = false) {
+  if (!state.debugRunId) return;
+  try {
+    const run = await api(`/api/test-runs/${state.debugRunId}/debug`, { method: "POST", body: { command } });
+    renderDebugRun(run);
+  } catch (error) {
+    if (!silent) toast(error.message, "error");
+  }
+}
+
 /**
  * 绑定全部事件：登录/账号、导航、执行台（扫码、开始、F2 快捷键、三个索引下拉）、
  * 流程编辑器、协议/固件/MES/主数据表单，以及报告相关的文档级事件委托。
@@ -1926,6 +2407,42 @@ function bindEvents() {
     $(meta.cancel).addEventListener("click", () => resetMasterForm(entity));
   });
   bindScriptEditor();
+  // 手动控制页
+  $("#manual-refresh").addEventListener("click", refreshManualStatus);
+  $("#manual-estop").addEventListener("click", () => executeManual("estop", {}));
+  $("#manual-disconnect").addEventListener("click", async () => {
+    try {
+      const data = await api("/api/manual/carvera/disconnect", { method: "POST" });
+      toast(data.message, "success");
+      refreshManualStatus();
+    } catch (error) { toast(error.message, "error"); }
+  });
+  $("#manual-clear-log").addEventListener("click", () => { $("#manual-log").textContent = ""; });
+  $("#page-manual").addEventListener("click", (event) => {
+    const runButton = event.target.closest("[data-manual-run]");
+    if (runButton) {
+      executeManual(runButton.dataset.manualRun, collectManualParams(runButton.dataset.manualRun));
+      return;
+    }
+    const jogButton = event.target.closest("[data-manual-jog]");
+    if (jogButton) {
+      const [axis, sign] = jogButton.dataset.manualJog.split("|");
+      executeManual("jog", { axis, distance: Number($("#manual-jog-distance").value) * Number(sign) });
+    }
+  });
+  // 流程单步调试
+  $("#debug-script").addEventListener("click", openDebugModal);
+  $("#debug-start").addEventListener("click", startDebugRun);
+  $("#debug-continue").addEventListener("click", () => sendDebugCommand("continue"));
+  $("#debug-step").addEventListener("click", () => sendDebugCommand("step"));
+  $("#debug-stop").addEventListener("click", () => sendDebugCommand("stop"));
+  $("#debug-close").addEventListener("click", closeDebugModal);
+  $$("[data-close-debug]").forEach((button) => button.addEventListener("click", closeDebugModal));
+  $("#debug-modal").addEventListener("click", (event) => { if (event.target === $("#debug-modal")) closeDebugModal(); });
+  // Carvera 文件下拉：聚焦文件参数输入框时加载设备文件列表
+  document.addEventListener("focusin", (event) => {
+    if (event.target.matches?.("[data-file-picker]")) loadCarveraFileOptions(event.target);
+  });
   document.addEventListener("click", (event) => {
     const navigateButton = event.target.closest("[data-navigate]");
     if (navigateButton) navigate(navigateButton.dataset.navigate);
@@ -1955,6 +2472,7 @@ function bindEvents() {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !$("#report-modal").hidden) closeReport();
     if (event.key === "Escape" && !$("#password-modal").hidden) closePasswordModal();
+    if (event.key === "Escape" && !$("#debug-modal").hidden) closeDebugModal();
     if (event.key === "F2" && $("#page-production").classList.contains("active") && $("#report-modal").hidden) {
       event.preventDefault();
       startTest();
