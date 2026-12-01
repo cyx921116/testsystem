@@ -283,7 +283,8 @@ onUnmounted(() => window.clearInterval(commTimer));
   transition: background .12s;
 }
 .protocol-tab:hover { background: var(--surface-2); }
-.protocol-tab.active { background: linear-gradient(90deg, rgba(34, 211, 238, .14), rgba(129, 140, 248, .06)); }
+/* 激活页签：金→橙渐变底，与设计令牌联动 */
+.protocol-tab.active { background: linear-gradient(90deg, color-mix(in srgb, var(--primary) 15%, transparent), color-mix(in srgb, var(--accent) 7%, transparent)); }
 .protocol-symbol {
   display: grid;
   place-items: center;

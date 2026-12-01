@@ -66,10 +66,10 @@ const ast = computed(() => props.data.ast!);
 <style>
 /* 节点样式不 scoped：画布节点由 Vue Flow 渲染到库内部容器 */
 .pilot-rf-node { width: 250px; min-height: 120px; border: 1px solid var(--border-strong); border-top: 3px solid var(--primary); border-radius: 8px; background: var(--surface); box-shadow: 0 5px 15px rgba(0, 0, 0, .35); color: var(--text); }
-.pilot-rf-node.selected { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(34, 211, 238, .22), 0 0 18px rgba(34, 211, 238, .25); }
+.pilot-rf-node.selected { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 22%, transparent), 0 0 18px color-mix(in srgb, var(--primary) 25%, transparent); }
 .pilot-rf-condition { border-top-color: var(--warning); }
 .pilot-rf-parallel { border-top-color: var(--running); }
-.pilot-rf-loop { border-top-color: #a78bfa; }
+.pilot-rf-loop { border-top-color: var(--accent); }
 .pilot-rf-subflow { border-top-color: var(--pass); }
 .pilot-rf-heading { padding: 10px 12px 8px; }
 .pilot-rf-heading > span { display: block; margin-bottom: 4px; color: var(--text-3); font-size: 10px; font-weight: 700; letter-spacing: .5px; }

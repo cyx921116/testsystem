@@ -112,7 +112,7 @@ const stationLabel = computed(() => data.settings?.station_id || "STATION-01");
       <!-- 页脚：后端连通状态灯（随健康检查自动变色）与版本号 -->
       <div class="sidebar-footer">
         <div class="server-state"><i :class="{ offline: !serverOk }" /><span>{{ serverOk ? "后端服务已连接" : "后端服务连接失败" }}</span></div>
-        <span>v0.4.0</span>
+        <span>v0.5.0</span>
       </div>
     </aside>
 

@@ -122,6 +122,6 @@ function actionsOf(step: any): any[] {
 .action-row-card { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .action-row-toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .action-row-toolbar span { font-size: 12px; font-weight: 700; color: var(--text-2); }
-.validation.error { padding: 12px 14px; border: 1px solid rgba(248, 113, 113, .4); border-radius: var(--radius); background: var(--fail-soft); color: var(--fail); font-size: 12.5px; }
+.validation.error { padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--fail) 40%, transparent); border-radius: var(--radius); background: var(--fail-soft); color: var(--fail); font-size: 12.5px; }
 @media (max-width: 1100px) { .step-fields { grid-template-columns: repeat(3, 1fr); } }
 </style>

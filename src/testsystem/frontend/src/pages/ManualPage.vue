@@ -424,7 +424,7 @@ onUnmounted(() => window.clearInterval(pollTimer));
 .manual-jog-divider > span { font-size: 13px; font-weight: 700; }
 .manual-jog-step { display: flex; align-items: center; gap: 7px; }
 .manual-jog-step label { color: var(--text-3); font-size: 11.5px; }
-.manual-jog-step select { padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: rgba(10, 16, 28, .6); color: var(--text); font-size: 12.5px; }
+.manual-jog-step select { padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 12.5px; }
 .manual-jog { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 0 18px; }
 .jog-axis { display: flex; align-items: center; gap: 8px; }
 .jog-axis-name { width: 20px; font-weight: 800; font-family: var(--mono); }
@@ -442,13 +442,13 @@ onUnmounted(() => window.clearInterval(pollTimer));
 .manual-tab.active { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary-strong); font-weight: 700; }
 .manual-commands { padding: 12px 18px 18px; max-height: 640px; overflow-y: auto; }
 .manual-group h3 { margin: 10px 0 8px; font-size: 12.5px; color: var(--text-2); }
-.manual-command { margin-bottom: 8px; padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius); background: rgba(10, 16, 28, .45); transition: border-color .15s; }
+.manual-command { margin-bottom: 8px; padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--input-bg); transition: border-color .15s; }
 .manual-command:hover { border-color: var(--border-strong); }
 .manual-command-main { display: flex; align-items: center; gap: 10px; }
 .manual-command-label { flex: none; width: 168px; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .manual-command-fields { flex: 1; display: flex; flex-wrap: wrap; gap: 8px; }
 .manual-command-fields label { display: flex; flex-direction: column; gap: 3px; color: var(--text-3); font-size: 10.5px; min-width: 110px; flex: 1; }
-.manual-command-fields input, .manual-command-fields select { padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: rgba(10, 16, 28, .6); color: var(--text); font-size: 12px; }
+.manual-command-fields input, .manual-command-fields select { padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 12px; }
 .manual-command-result { margin-top: 8px; padding: 7px 10px; border-radius: 6px; font: 11.5px/1.5 var(--mono); word-break: break-all; }
 .manual-command-result.ok { background: var(--pass-soft); color: var(--pass); }
 .manual-command-result.error { background: var(--fail-soft); color: var(--fail); }

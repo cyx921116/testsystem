@@ -296,7 +296,7 @@ watch(currentFlow, () => {
         <template #node-pilot="nodeProps">
           <FlowNode v-bind="nodeProps" />
         </template>
-        <Background :gap="18" :size="1" pattern-color="rgba(56, 189, 248, .16)" />
+        <Background :gap="18" :size="1" pattern-color="rgba(240, 182, 74, .13)" />
         <Controls />
         <MiniMap pannable zoomable />
       </VueFlow>
@@ -338,13 +338,13 @@ watch(currentFlow, () => {
 .pilot-library-test { border-left-color: var(--primary); }
 .pilot-library-condition { border-left-color: var(--warning); }
 .pilot-library-parallel { border-left-color: var(--running); }
-.pilot-library-loop { border-left-color: #a78bfa; }
+.pilot-library-loop { border-left-color: var(--accent); }
 .pilot-library-subflow { border-left-color: var(--pass); }
 .pilot-flow-palette > p { margin: 12px 3px; color: var(--text-3); font-size: 11px; line-height: 1.6; }
 .pilot-flow-palette select { width: 100%; margin-bottom: 8px; padding: 7px 8px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 12px; background: var(--surface-2); color: var(--text); }
 .pilot-subflow-label { display: block; margin: 12px 3px 6px; color: var(--text-2); font-size: 11px; font-weight: 600; }
-.pilot-flow-canvas { position: relative; min-width: 0; min-height: 0; background: #0b1322; }
-.pilot-canvas-banner { position: absolute; z-index: 5; top: 12px; left: 50%; display: flex; align-items: center; gap: 12px; max-width: calc(100% - 190px); padding: 7px 12px; border: 1px solid var(--border); border-radius: 7px; background: rgba(16, 26, 43, .92); box-shadow: var(--shadow); transform: translateX(-50%); pointer-events: none; white-space: nowrap; }
+.pilot-flow-canvas { position: relative; min-width: 0; min-height: 0; background: #0b0d11; }
+.pilot-canvas-banner { position: absolute; z-index: 5; top: 12px; left: 50%; display: flex; align-items: center; gap: 12px; max-width: calc(100% - 190px); padding: 7px 12px; border: 1px solid var(--border); border-radius: 7px; background: color-mix(in srgb, var(--surface-2) 92%, transparent); box-shadow: var(--shadow); transform: translateX(-50%); pointer-events: none; white-space: nowrap; }
 .pilot-canvas-banner strong { color: var(--text); font-size: 11.5px; }
 .pilot-canvas-banner span { color: var(--text-3); font-size: 10.5px; }
 .pilot-flow-inspector { min-width: 0; padding: 14px; overflow-y: auto; border-left: 1px solid var(--border); background: var(--surface); }
@@ -355,7 +355,7 @@ watch(currentFlow, () => {
 .pilot-field { display: block; margin-bottom: 10px; }
 .pilot-field > span { display: block; margin-bottom: 4px; color: var(--text-2); font-size: 11.5px; font-weight: 600; }
 .pilot-field input, .pilot-field select, .pilot-field textarea, .pilot-branch-editor input { width: 100%; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 12.5px; background: var(--surface-2); color: var(--text); outline: none; }
-.pilot-field input:focus, .pilot-field select:focus, .pilot-field textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(34, 211, 238, .18); }
+.pilot-field input:focus, .pilot-field select:focus, .pilot-field textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
 .pilot-field textarea { font-family: var(--mono); font-size: 12px; line-height: 1.5; }
 .pilot-field textarea.invalid, .pilot-field input.invalid { border-color: var(--fail); background: var(--fail-soft); }
 .pilot-field-hint { display: block; margin-top: 4px; color: var(--text-3); font-size: 10.5px; font-weight: 400; line-height: 1.5; }
@@ -405,9 +405,9 @@ watch(currentFlow, () => {
 .pilot-flow-canvas .vue-flow__handle { width: 7px; height: 7px; background: var(--primary); }
 .pilot-flow-canvas .vue-flow__edge-text { fill: var(--text-2); font-size: 10px; }
 .pilot-flow-canvas .vue-flow__edge-textbg { fill: var(--surface); }
-.pilot-flow-canvas .vue-flow__edge-path { stroke: #3d5a80; stroke-width: 1.4; }
+.pilot-flow-canvas .vue-flow__edge-path { stroke: var(--border-strong); stroke-width: 1.4; }
 .pilot-flow-canvas .vue-flow__minimap { width: 110px; height: 75px; background: var(--surface); border: 1px solid var(--border); }
-.pilot-flow-canvas .vue-flow__minimap-mask { fill: rgba(10, 16, 28, .7); }
+.pilot-flow-canvas .vue-flow__minimap-mask { fill: rgba(8, 9, 11, .72); }
 .pilot-flow-canvas .vue-flow__minimap-node { fill: var(--surface-3); }
 .pilot-flow-canvas .vue-flow__controls { box-shadow: var(--shadow); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
 .pilot-flow-canvas .vue-flow__controls-button { background: var(--surface-2); border-bottom: 1px solid var(--border); color: var(--text-2); fill: var(--text-2); }

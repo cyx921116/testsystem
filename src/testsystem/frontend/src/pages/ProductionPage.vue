@@ -295,8 +295,6 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
-const recentReportId = ref("");
-
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   // 先同步清空执行台再加载数据：避免加载期间操作员已扫码的 SN 被 resetConsole 覆盖
@@ -321,9 +319,9 @@ onUnmounted(() => {
 
 <template>
   <div>
-    <!-- 指标卡带：今日测试 / 一次通过率 / 累计报告 / 累计失败，hover 上浮 -->
+    <!-- 指标卡带：今日测试 / 一次通过率 / 累计报告 / 累计失败，左侧色调光条 + hover 上浮 -->
     <div class="metrics-grid">
-      <article class="metric-card tone-cyan">
+      <article class="metric-card tone-gold">
         <span class="metric-icon"><NavIcon name="bolt" /></span>
         <span class="metric-label">今日测试</span>
         <strong>{{ dashboard?.today ?? 0 }}</strong>
@@ -335,7 +333,7 @@ onUnmounted(() => {
         <strong>{{ dashboard?.today ? `${((dashboard.today_passed / dashboard.today) * 100).toFixed(1)}%` : "—" }}</strong>
         <small>{{ dashboard?.today_passed ?? 0 }} 项通过</small>
       </article>
-      <article class="metric-card tone-violet">
+      <article class="metric-card tone-sky">
         <span class="metric-icon"><NavIcon name="layers" /></span>
         <span class="metric-label">累计报告</span>
         <strong>{{ dashboard?.total ?? 0 }}</strong>
@@ -473,20 +471,28 @@ onUnmounted(() => {
       </aside>
     </div>
 
-    <!-- 最近测试报告：下拉选择最近报告并跳转详情弹窗 -->
+    <!-- 最近测试报告：最近 5 份以芯片卡横向排列，点击直接打开报告详情弹窗 -->
     <article class="card recent-card">
       <div class="card-header">
         <div><span class="eyebrow">TRACEABILITY</span><h2>最近测试报告</h2></div>
         <RouterLink class="text-button" to="/reports">查看全部报告 →</RouterLink>
       </div>
-      <div class="recent-reports-bar">
-        <select v-model="recentReportId" aria-label="最近测试报告">
-          <option v-if="!dashboard?.recent_reports.length" value="">暂无报告，扫描 SN 开始第一台产品测试</option>
-          <option v-for="report in dashboard?.recent_reports || []" :key="report.id" :value="report.id">
-            {{ report.report_no }} · {{ report.sn }} · {{ report.status === "PASS" ? "合格" : "不合格" }} · {{ formatTime(report.finished_at) }}
-          </option>
-        </select>
-        <button class="btn btn-secondary" :disabled="!recentReportId" @click="openReport(recentReportId)">查看报告</button>
+      <div class="recent-reports-list">
+        <button
+          v-for="report in (dashboard?.recent_reports || []).slice(0, 5)"
+          :key="report.id"
+          class="recent-report-chip"
+          :class="report.status.toLowerCase()"
+          type="button"
+          @click="openReport(report.id)"
+        >
+          <span class="chip-dot" aria-hidden="true" />
+          <strong class="mono">{{ report.report_no }}</strong>
+          <span>{{ report.sn }}</span>
+          <small>{{ formatTime(report.finished_at) }}</small>
+          <em>{{ report.status === "PASS" ? "合格" : "不合格" }}</em>
+        </button>
+        <p v-if="!dashboard?.recent_reports?.length" class="recent-empty">暂无报告，扫描 SN 开始第一台产品测试</p>
       </div>
     </article>
   </div>
@@ -497,8 +503,8 @@ onUnmounted(() => {
 .metrics-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 18px; }
 .metric-card {
   position: relative;
-  padding: 16px 18px 14px;
-  background: linear-gradient(180deg, rgba(21, 34, 56, .5), rgba(13, 21, 36, .85));
+  padding: 16px 18px 14px 20px;
+  background: var(--card-grad);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow);
@@ -506,22 +512,23 @@ onUnmounted(() => {
   transition: transform .18s, border-color .18s, box-shadow .18s;
 }
 .metric-card:hover { transform: translateY(-3px); border-color: var(--border-strong); box-shadow: var(--shadow-lg); }
-/* 卡内右上角色调光晕（颜色随 tone-* 变化） */
-.metric-card::after {
+/* 卡内左侧色调光条（颜色随 tone-* 变化），替代旧版右上角光晕，横向排列更整齐 */
+.metric-card::before {
   content: "";
   position: absolute;
-  top: -34px;
-  right: -34px;
-  width: 110px;
-  height: 110px;
-  border-radius: 50%;
-  background: radial-gradient(circle, var(--tone, var(--primary)) 0%, transparent 70%);
-  opacity: .14;
-  pointer-events: none;
+  left: 0;
+  top: 14px;
+  bottom: 14px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--tone, var(--primary));
+  box-shadow: 0 0 10px var(--tone, var(--primary));
+  opacity: .75;
 }
-.tone-cyan { --tone: #22d3ee; }
-.tone-green { --tone: #34d399; }
-.tone-violet { --tone: #818cf8; }
+/* 指标色调色板：金（主色）/ 绿（通过）/ 冰青（运行）/ 红（失败） */
+.tone-gold { --tone: #f0b64a; }
+.tone-green { --tone: #4ade80; }
+.tone-sky { --tone: #4cc9f0; }
 .tone-red { --tone: #f87171; }
 .metric-icon {
   display: grid;
@@ -556,7 +563,7 @@ onUnmounted(() => {
   border: 1px solid var(--primary-border);
   border-radius: var(--radius);
 }
-.script-banner.no-match { background: var(--warning-soft); border-color: rgba(251, 191, 36, .4); }
+.script-banner.no-match { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 42%, transparent); }
 .banner-cell span { display: block; color: var(--text-3); font-size: 11px; }
 .banner-cell strong { font-size: 13px; }
 .banner-flow { flex: 1; min-width: 0; text-align: right; }
@@ -574,14 +581,14 @@ onUnmounted(() => {
   padding: 10px 12px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
-  background: rgba(10, 16, 28, .6);
+  background: var(--input-bg);
   color: var(--text);
   font: 15px var(--mono);
   letter-spacing: .5px;
   outline: none;
   transition: border-color .15s, box-shadow .15s;
 }
-.scan-input-row input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(34, 211, 238, .18); }
+.scan-input-row input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
 .scan-feedback { min-height: 22px; margin-top: 7px; font-size: 12.5px; color: var(--text-3); }
 .scan-feedback.success { color: var(--pass); }
 .scan-feedback.error { color: var(--fail); }
@@ -597,9 +604,10 @@ onUnmounted(() => {
 .test-table td { font-size: 12.5px; }
 .test-table td:nth-child(3) { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-message { display: block; color: var(--fail); font-size: 11.5px; }
-.row-pass { background: rgba(52, 211, 153, .07); }
-.row-fail { background: rgba(248, 113, 113, .07); }
-.row-running { background: rgba(56, 189, 248, .09); }
+/* 测试项行底色：结果语义色 7% 透明叠加，保持整表对齐可读 */
+.row-pass { background: color-mix(in srgb, var(--pass) 7%, transparent); }
+.row-fail { background: color-mix(in srgb, var(--fail) 7%, transparent); }
+.row-running { background: color-mix(in srgb, var(--running) 9%, transparent); }
 
 /* 当前产品面板：状态环旋转指示运行中，颜色随结果变化 */
 .run-panel { position: sticky; top: calc(var(--topbar-h) + 16px); }
@@ -622,8 +630,8 @@ onUnmounted(() => {
 }
 .unit-status.running .status-ring { border-color: var(--running-soft); color: var(--running); border-top-color: var(--running); animation: spin 1.2s linear infinite; }
 .unit-status.running .status-ring span { animation: spin 1.2s linear infinite reverse; }
-.unit-status.pass .status-ring { border-color: var(--pass); color: var(--pass); box-shadow: 0 0 18px rgba(52, 211, 153, .25); }
-.unit-status.fail .status-ring { border-color: var(--fail); color: var(--fail); box-shadow: 0 0 18px rgba(248, 113, 113, .25); }
+.unit-status.pass .status-ring { border-color: var(--pass); color: var(--pass); box-shadow: 0 0 18px color-mix(in srgb, var(--pass) 26%, transparent); }
+.unit-status.fail .status-ring { border-color: var(--fail); color: var(--fail); box-shadow: 0 0 18px color-mix(in srgb, var(--fail) 26%, transparent); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .unit-status p { color: var(--text-2); font-size: 12.5px; }
 .unit-details { padding: 8px 18px; }
@@ -645,18 +653,37 @@ onUnmounted(() => {
 .mes-state span { color: var(--text-3); }
 .shortcut-tip { padding: 12px 18px 16px; color: var(--text-3); font-size: 11px; text-align: center; }
 
-/* 最近报告条：下拉 + 查看按钮 */
+/* 最近报告：芯片卡横向排列（最多 5 份），点击直达详情；左点颜色区分合格/不合格 */
 .recent-card { margin-top: 16px; }
-.recent-reports-bar { display: flex; gap: 10px; padding: 14px 18px; }
-.recent-reports-bar select {
-  flex: 1;
-  padding: 8px 10px;
-  border: 1px solid var(--border-strong);
+.recent-reports-list { display: flex; flex-wrap: wrap; gap: 10px; padding: 14px 18px; }
+.recent-report-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 13px;
+  border: 1px solid var(--border);
   border-radius: var(--radius);
-  font-size: 13px;
-  background: rgba(10, 16, 28, .6);
-  color: var(--text);
+  background: var(--input-bg);
+  font-size: 12.5px;
+  transition: border-color .15s, background .15s, transform .15s;
 }
+.recent-report-chip:hover { border-color: var(--border-strong); background: var(--surface-2); transform: translateY(-1px); }
+.recent-report-chip .chip-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.recent-report-chip.pass .chip-dot { background: var(--pass); box-shadow: 0 0 7px var(--pass); }
+.recent-report-chip.fail .chip-dot { background: var(--fail); box-shadow: 0 0 7px var(--fail); }
+.recent-report-chip strong { font-size: 12px; letter-spacing: .3px; }
+.recent-report-chip span:not(.chip-dot) { color: var(--text-2); }
+.recent-report-chip small { color: var(--text-3); font-size: 11px; }
+.recent-report-chip em {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-style: normal;
+}
+.recent-report-chip.pass em { background: var(--pass-soft); color: var(--pass); }
+.recent-report-chip.fail em { background: var(--fail-soft); color: var(--fail); }
+.recent-empty { padding: 6px 2px; color: var(--text-3); font-size: 12.5px; }
 
 /* 窄屏：单栏堆叠，指标卡两列 */
 @media (max-width: 1100px) {

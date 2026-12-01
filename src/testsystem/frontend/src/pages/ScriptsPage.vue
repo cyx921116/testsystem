@@ -487,12 +487,13 @@ function onSaveShortcut(event: KeyboardEvent) {
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
-  background: rgba(10, 16, 28, .45);
+  background: var(--input-bg);
   cursor: pointer;
   transition: border-color .15s, background .15s;
 }
 .script-list-item:hover { border-color: var(--primary); }
-.script-list-item.active { border-color: var(--primary-border); background: linear-gradient(90deg, rgba(34, 211, 238, .13), rgba(129, 140, 248, .06)); }
+/* 选中流程：金→橙渐变底高亮（令牌驱动） */
+.script-list-item.active { border-color: var(--primary-border); background: linear-gradient(90deg, color-mix(in srgb, var(--primary) 14%, transparent), color-mix(in srgb, var(--accent) 7%, transparent)); }
 .script-list-item.disabled { opacity: .6; }
 .script-item-main { flex: 1; min-width: 0; }
 .script-item-main strong { display: block; font-size: 12.5px; }
@@ -513,7 +514,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 .version-box em { display: block; margin-top: 2px; color: var(--warning); font-size: 10px; font-style: normal; }
 .version-box.dirty { border-color: var(--warning); }
 /* 有未保存更改时保存按钮带警示辉光 */
-.btn-attention { box-shadow: 0 0 0 3px var(--warning-soft), 0 0 14px rgba(251, 191, 36, .35); }
+.btn-attention { box-shadow: 0 0 0 3px var(--warning-soft), 0 0 14px color-mix(in srgb, var(--warning) 36%, transparent); }
 
 /* 步骤区标题栏：模式切换（图形画布/步骤列表/JSON）+ 添加测试项 */
 .editor-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 12px; }
@@ -527,14 +528,14 @@ function onSaveShortcut(event: KeyboardEvent) {
 /* 编译校验结果条 */
 .validation-area { padding: 0 18px 12px; }
 .validation { padding: 11px 14px; border-radius: var(--radius); font-size: 12.5px; }
-.validation.success { background: var(--pass-soft); border: 1px solid rgba(52, 211, 153, .4); color: var(--pass); }
-.validation.error { background: var(--fail-soft); border: 1px solid rgba(248, 113, 113, .4); color: var(--fail); }
+.validation.success { background: var(--pass-soft); border: 1px solid color-mix(in srgb, var(--pass) 40%, transparent); color: var(--pass); }
+.validation.error { background: var(--fail-soft); border: 1px solid color-mix(in srgb, var(--fail) 40%, transparent); color: var(--fail); }
 .validation.error ul { margin: 6px 0 0; padding-left: 18px; }
 
 /* 画布容器与 JSON 直编区 */
 .react-flow-editor { height: 660px; margin: 0 18px; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; background: var(--surface); }
 .steps-container, .json-editor { margin: 0 18px; }
-.json-editor textarea { width: 100%; min-height: 420px; padding: 12px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: rgba(10, 16, 28, .6); color: var(--text); font: 12.5px/1.6 var(--mono); }
+.json-editor textarea { width: 100%; min-height: 420px; padding: 12px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font: 12.5px/1.6 var(--mono); }
 .json-hint { color: var(--text-3); font-size: 12px; }
 
 /* 窄屏：单栏堆叠 */

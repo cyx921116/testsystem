@@ -241,16 +241,17 @@ onMounted(() => {
   align-items: center;
   gap: 13px;
   padding: 15px 17px;
-  background: linear-gradient(180deg, rgba(21, 34, 56, .5), rgba(13, 21, 36, .85));
+  background: var(--card-grad);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   transition: transform .18s, border-color .18s;
 }
 .role-summary:hover { transform: translateY(-2px); border-color: var(--border-strong); }
 .role-icon { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 11px; font-weight: 800; font-size: 14px; flex: none; }
-.role-icon.admin { background: var(--primary-soft); color: var(--primary-strong); box-shadow: 0 0 12px rgba(34, 211, 238, .18); }
-.role-icon.engineer { background: var(--running-soft); color: var(--running); box-shadow: 0 0 12px rgba(56, 189, 248, .18); }
-.role-icon.operator { background: var(--pass-soft); color: var(--pass); box-shadow: 0 0 12px rgba(52, 211, 153, .18); }
+/* 角色图标辉光统一走 color-mix 引用语义令牌，随设计令牌换色 */
+.role-icon.admin { background: var(--primary-soft); color: var(--primary-strong); box-shadow: 0 0 12px color-mix(in srgb, var(--primary) 19%, transparent); }
+.role-icon.engineer { background: var(--running-soft); color: var(--running); box-shadow: 0 0 12px color-mix(in srgb, var(--running) 19%, transparent); }
+.role-icon.operator { background: var(--pass-soft); color: var(--pass); box-shadow: 0 0 12px color-mix(in srgb, var(--pass) 19%, transparent); }
 .role-summary strong { font-size: 14px; }
 .role-summary p { color: var(--text-2); font-size: 12px; margin-top: 2px; }
 

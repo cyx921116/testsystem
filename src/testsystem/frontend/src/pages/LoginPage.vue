@@ -81,7 +81,7 @@ async function submit() {
 </template>
 
 <style scoped>
-/* 整屏布局：左右两栏居中；背景叠三束氛围光 + 网格纹理 */
+/* 整屏布局：左右两栏居中；背景叠琥珀金/暖橙/冰青三束氛围光 + 暖灰网格纹理 */
 .auth-screen {
   position: relative;
   display: flex;
@@ -91,16 +91,16 @@ async function submit() {
   min-height: 100vh;
   padding: 32px 48px;
   background:
-    radial-gradient(720px 420px at 24% 30%, rgba(34, 211, 238, .14), transparent 62%),
-    radial-gradient(640px 460px at 82% 70%, rgba(129, 140, 248, .12), transparent 60%),
-    radial-gradient(520px 380px at 60% 8%, rgba(14, 165, 233, .09), transparent 60%),
-    linear-gradient(rgba(56, 189, 248, .035) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(56, 189, 248, .035) 1px, transparent 1px),
+    radial-gradient(720px 420px at 24% 30%, rgba(240, 182, 74, .13), transparent 62%),
+    radial-gradient(640px 460px at 82% 70%, rgba(232, 131, 63, .11), transparent 60%),
+    radial-gradient(520px 380px at 60% 8%, rgba(76, 201, 240, .08), transparent 60%),
+    linear-gradient(rgba(240, 182, 74, .03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(240, 182, 74, .03) 1px, transparent 1px),
     var(--bg);
   background-size: auto, auto, auto, 36px 36px, 36px 36px, auto;
 }
 
-/* 左侧品牌区：大号标语 + 渐变文字强调 */
+/* 左侧品牌区：大号标语 + 白→金→橙渐变文字强调 */
 .auth-hero { max-width: 460px; animation: rise-in .4s ease-out; }
 .auth-hero-brand { display: flex; align-items: center; gap: 11px; margin-bottom: 34px; }
 .auth-hero-brand strong { display: block; font-size: 18px; letter-spacing: 3px; }
@@ -111,7 +111,7 @@ async function submit() {
   height: 24px;
   border-radius: 2px;
   background: var(--grad-primary);
-  box-shadow: 0 0 12px rgba(34, 211, 238, .55);
+  box-shadow: 0 0 12px rgba(240, 182, 74, .55);
 }
 .brand-mark span:nth-child(2) { height: 17px; margin-top: 7px; opacity: .75; }
 .brand-mark span:nth-child(3) { height: 11px; margin-top: 13px; opacity: .5; }
@@ -119,7 +119,7 @@ async function submit() {
   font-size: 46px;
   line-height: 1.18;
   letter-spacing: 1px;
-  background: linear-gradient(120deg, #e8f4ff 30%, var(--primary-strong) 70%, var(--accent));
+  background: linear-gradient(120deg, #f7f3ea 30%, var(--primary-strong) 70%, var(--accent));
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -128,11 +128,12 @@ async function submit() {
 .hero-points { margin: 30px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 13px; }
 .hero-points li { display: flex; align-items: center; gap: 11px; color: var(--text-2); font-size: 13px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+/* 特性列点三色：金（主色）/ 橙（辅色）/ 冰青（运行态） */
 .dot-cyan { background: var(--primary); box-shadow: 0 0 9px var(--primary); }
 .dot-violet { background: var(--accent); box-shadow: 0 0 9px var(--accent); }
 .dot-blue { background: var(--running); box-shadow: 0 0 9px var(--running); }
 
-/* 右侧登录卡：毛玻璃 + 渐变描边辉光 */
+/* 右侧登录卡：毛玻璃 + 金色描边辉光 */
 .auth-card {
   width: 100%;
   max-width: 400px;
@@ -140,7 +141,7 @@ async function submit() {
   background: var(--surface-glass);
   border: 1px solid var(--primary-border);
   border-radius: 18px;
-  box-shadow: var(--shadow-lg), 0 0 54px rgba(34, 211, 238, .1);
+  box-shadow: var(--shadow-lg), 0 0 54px rgba(240, 182, 74, .1);
   backdrop-filter: blur(14px);
   animation: rise-in .35s ease-out;
 }
@@ -155,11 +156,11 @@ async function submit() {
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: rgba(10, 16, 28, .5);
+  background: var(--input-bg);
   text-align: left;
   transition: border-color .15s, background .15s, box-shadow .15s;
 }
-.account-shortcuts button:hover { border-color: var(--primary); background: var(--primary-soft); box-shadow: 0 0 14px rgba(34, 211, 238, .14); }
+.account-shortcuts button:hover { border-color: var(--primary); background: var(--primary-soft); box-shadow: 0 0 14px color-mix(in srgb, var(--primary) 15%, transparent); }
 .account-shortcuts span { display: block; font-size: 13px; font-weight: 700; }
 .account-shortcuts small { display: block; margin-top: 2px; color: var(--text-3); font-size: 11px; }
 .auth-note { margin-top: 16px; color: var(--text-3); font-size: 11.5px; line-height: 1.7; text-align: center; }
