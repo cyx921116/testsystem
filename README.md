@@ -6,9 +6,13 @@
 
 - [用户使用手册](docs/USER_MANUAL.md)：按页面说明登录、生产测试、流程编排、通讯配置、固件烧录、MES 集成、报告中心与账号权限的日常操作。
 - [详细项目开发说明](docs/PROJECT_GUIDE.md)：架构、目录、数据库、后端函数、前端函数、脚本、协议、MES、API 和扩展方法。
-- [控制流与 React Flow 开发说明](docs/CONTROL_FLOW.md)：条件、并行、循环、子流程、v2 JSON、执行语义和前端构建。
+- [控制流与图形编辑器开发说明](docs/CONTROL_FLOW.md)：条件、并行、循环、子流程、v2 JSON、执行语义和前端构建。
 - [固件烧录框架开发说明](docs/FIRMWARE_FLASH.md)：固件仓、烧录后端、烧录记录和接入主系统的路线。
 - [Git 与 GitHub 配置指南](docs/GIT_GITHUB.md)：Windows 环境、提交身份、登录授权、创建仓库、推送和常见问题。
+
+## 界面设计
+
+前端为深色科技风单页应用（Vue 3 + TypeScript）：近黑蓝底色叠加青/紫/蓝环境光与网格纹理，毛玻璃卡片、渐变发光按钮与状态呼吸灯；执行台采用指标卡带 + 左右双栏布局，流程编排提供图形画布 / 步骤列表 / JSON 三种编辑模式。窄屏下所有双栏布局自动堆叠为单栏。
 
 ## 启动
 
@@ -57,7 +61,7 @@ uv run testsystem
 
 ## 低代码流程
 
-“流程编排”的**流程库按产品分组索引**：每个产品一组（含未建流程的产品），组内可一键为该产品新建流程；编辑器使用 React Flow 复杂图形画布，支持：
+“流程编排”的**流程库按产品分组索引**：每个产品一组（含未建流程的产品），支持搜索与折叠，组内可一键为该产品新建流程；编辑器使用 Vue Flow 复杂图形画布，支持：
 
 - `test` 测试项：组合请求、接收、设备操作、变量、断言和延时；
 - `condition` 条件判断：按断言结果选择 TRUE/FALSE 分支；
@@ -78,14 +82,14 @@ uv run testsystem
 
 ### 前端构建
 
-仓库已经包含构建后的 `flow-editor.js` 和 `flow-editor.css`，正常运行系统不需要 Node.js。只有修改 `src/testsystem/frontend` 中的 React/TypeScript 源码时才需要：
+前端为 Vue 3 + TypeScript 单页应用（源码在 `src/testsystem/frontend`）。仓库已经包含构建产物（`src/testsystem/static/` 下的 `index.html` 与 `assets/`），正常运行系统不需要 Node.js。只有修改前端源码时才需要：
 
 ```bash
 npm ci
 npm run build
 ```
 
-`npm run build` 先执行 TypeScript 类型检查，再用 Vite 构建到 FastAPI 静态目录。生产部署仍只需要 Python 和浏览器。
+`npm run build` 先执行 vue-tsc 类型检查，再用 Vite 构建到 FastAPI 静态目录。生产部署仍只需要 Python 和浏览器。
 
 脚本使用受限 JSON 结构，不执行任意 Python 代码。模板变量格式为 `${sn}`、`${station}`、`${run_id}`、`${response}`；列表可用 `${registers.0}` 访问。发送数据和期望值都支持模板替换。
 

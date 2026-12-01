@@ -169,3 +169,78 @@ export function findSubflowReferences(definition: FlowDefinition, target: string
   for (const [id, subflow] of Object.entries(definition.subflows)) visit(subflow.steps, id);
   return references;
 }
+
+/* ---------- 步骤列表编辑器的不可变操作（替代旧 flow-model.js，语义一致） ---------- */
+
+import type { FlowDefinition as Def } from "./types";
+
+function checkIndex(value: number, length: number, allowEnd = false): void {
+  const maximum = allowEnd ? length : length - 1;
+  if (!Number.isInteger(value) || value < 0 || value > maximum) {
+    throw new RangeError(`Index ${value} is outside 0..${maximum}`);
+  }
+}
+
+/** 在 index 处插入测试项（缺省追加到末尾），返回新草稿。 */
+export function insertStep(draft: Def, step: FlowNode, index?: number): Def {
+  const next = clone(draft);
+  next.steps ||= [];
+  const target = index ?? next.steps.length;
+  checkIndex(target, next.steps.length, true);
+  next.steps.splice(target, 0, clone(step));
+  return next;
+}
+
+/** 移动测试项：target 为“插入点”下标（允许等于 length 表示移到末尾）；先删后插时落点需 -1 修正。 */
+export function moveStep(draft: Def, source: number, target: number): Def {
+  const next = clone(draft);
+  checkIndex(source, next.steps.length);
+  checkIndex(target, next.steps.length, true);
+  const [step] = next.steps.splice(source, 1);
+  const adjusted = source < target ? target - 1 : target;
+  next.steps.splice(adjusted, 0, step);
+  return next;
+}
+
+/** 在指定测试项的 actionIndex 处插入动作（缺省追加），返回新草稿。 */
+export function insertAction(draft: Def, stepIndex: number, action: Action, actionIndex?: number): Def {
+  const next = clone(draft);
+  checkIndex(stepIndex, next.steps.length);
+  const actions = (next.steps[stepIndex].actions ||= []);
+  const target = actionIndex ?? actions.length;
+  checkIndex(target, actions.length, true);
+  actions.splice(target, 0, clone(action));
+  return next;
+}
+
+/** 移动动作（支持跨测试项）；同测试项内后移时落点同样需要做 -1 修正。 */
+export function moveAction(draft: Def, sourceStep: number, sourceAction: number, targetStep: number, targetAction: number): Def {
+  const next = clone(draft);
+  checkIndex(sourceStep, next.steps.length);
+  checkIndex(targetStep, next.steps.length);
+  const sourceActions = next.steps[sourceStep].actions!;
+  checkIndex(sourceAction, sourceActions.length);
+  const targetLength = next.steps[targetStep].actions!.length;
+  checkIndex(targetAction, targetLength, true);
+  const [action] = sourceActions.splice(sourceAction, 1);
+  const adjusted = sourceStep === targetStep && sourceAction < targetAction ? targetAction - 1 : targetAction;
+  next.steps[targetStep].actions!.splice(adjusted, 0, action);
+  return next;
+}
+
+/** 删除指定测试项，返回新草稿。 */
+export function removeStep(draft: Def, index: number): Def {
+  const next = clone(draft);
+  checkIndex(index, next.steps.length);
+  next.steps.splice(index, 1);
+  return next;
+}
+
+/** 删除指定测试项中的动作，返回新草稿。 */
+export function removeAction(draft: Def, stepIndex: number, actionIndex: number): Def {
+  const next = clone(draft);
+  checkIndex(stepIndex, next.steps.length);
+  checkIndex(actionIndex, next.steps[stepIndex].actions!.length);
+  next.steps[stepIndex].actions!.splice(actionIndex, 1);
+  return next;
+}

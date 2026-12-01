@@ -1,4 +1,4 @@
-# 控制流与 React Flow 开发说明
+# 控制流与图形编辑器开发说明
 
 ## 1. 为什么使用 v2 控制流
 
@@ -12,7 +12,7 @@ v1 是线性测试项数组，只适合按顺序执行。v2 在不改变 SN、�
 
 v2 使用递归结构，而不是允许用户任意画边。这样执行语义明确，能够检查非法引用、循环调用、嵌套深度和迭代上限。
 
-已有 `schema_version: 1` 脚本继续走原线性执行器，不需要迁移。React 编辑器修改老脚本时会规范化为 v2。
+已有 `schema_version: 1` 脚本继续走原线性执行器，不需要迁移。图形编辑器修改老脚本时会规范化为 v2。
 
 ## 2. 顶层结构
 
@@ -246,19 +246,20 @@ root/call_identity<identity>/identity_test
 - 创建 `control_events`；
 - 保留旧 v1 脚本、运行和报告。
 
-## 6. React Flow 前端
+## 6. Vue Flow 前端
 
-### 6.1 混合架构
+### 6.1 技术栈
 
-只有复杂流程编辑器使用 React：
+整个前端为单页 Vue 应用，复杂流程画布基于 Vue Flow：
 
-- React 19；
+- Vue 3（组合式 API + `<script setup>`）；
 - TypeScript；
 - Vite；
-- `@xyflow/react`（React Flow）；
-- `@dagrejs/dagre` 自动布局。
+- `@vue-flow/core`（Vue Flow）+ background / controls / minimap 插件；
+- `@dagrejs/dagre` 自动布局；
+- `vue-router`（hash 路由）。
 
-生产测试、协议、MES 和报告页面继续使用原生 JavaScript。Node.js 只用于开发构建，正常运行不需要 Node.js。
+Node.js 只用于开发构建，正常运行不需要 Node.js。
 
 ### 6.2 专用编辑面板
 
@@ -270,61 +271,61 @@ root/call_identity<identity>/identity_test
 ### 6.3 源文件
 
 ```text
-src/testsystem/frontend/
-├── FlowEditor.tsx       React 组件、画布、拖放、检查器、全局挂载
+src/testsystem/frontend/src/flow/
+├── FlowEditor.vue       画布组件：节点库、拖放、子流程切换、布局同步
+├── FlowNode.vue         五类自定义节点与并行汇合点的渲染
+├── Inspector.vue        右侧节点检查器（五类节点属性表单）
+├── ActionFields.vue     八类动作参数表单（含 Modbus/J-Link/Carvera 具名参数）
+├── AssertionFields.vue  条件/断言字段组
+├── JsonField.vue        JSON 编辑框（保留非法输入态）
+├── DecimalListInput.vue 十进制列表输入
+├── TypeAdder.vue        类型选择 + 添加按钮（动作/嵌套节点追加器）
+├── StepListEditor.vue   步骤列表编辑器（与画布共享草稿）
+├── graph.ts             AST → Vue Flow 节点/边转换 + dagre 布局
 ├── model.ts             AST 创建、规范化、路径读写、插入、删除、重排
-├── types.ts             v2 类型、节点/动作/操作符标签
-└── flow-editor.css      React Flow 和检查器样式
+├── preview.ts           展开定义中的全部测试节点（执行台预览/计数）
+└── types.ts             v2 类型、节点/动作/操作符标签
 ```
 
-构建产物：
+构建产物（Vite 输出，随 wheel 发布）：
 
 ```text
 src/testsystem/static/
-├── flow-editor.js
-└── flow-editor.css
+├── index.html
+└── assets/index-[hash].js / index-[hash].css
 ```
 
 产物随源码提交并打入 wheel，产线无需执行 npm。
 
-### 6.4 `FlowEditor.tsx` 主要函数
+### 6.4 画布组件职责
 
-- `PilotNode`：显示五类节点、动作摘要、分支和失败策略。
-- `buildGraph`：把递归 AST 转为 React Flow 节点和边。
-- `sequence`：构建一个顺序序列并连接前后节点。
-- `expand`：展开条件、并行和循环内部结构。
-- `FlowEditorApp`：维护当前定义、子流程、选中路径和节点位置。
-- `addNode` / `addFromPalette`：从节点库插入节点。
-- `onNodeDragStop`：按拖动后的纵向顺序重排同层节点。
-- `onDrop`：把新节点放到画布或目标控制节点。
-- `addSubflow`：创建并切换到可复用子流程。
-- `Inspector`：编辑五类节点及失败策略。
-- `NestedNodeAdder`：在条件分支、循环体或并行分支内选择并添加任意控制节点。
-- `editSubflow`：从调用节点直接跳转到对应子任务。
-- `deleteCurrentSubflow`：删除当前子任务前检查所有嵌套引用，仍被引用时阻止删除。
-- `ActionFields`：编辑七类测试动作；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link 常用参数使用具名十进制表单。
-- `AssertionFields`：编辑条件和断言，区间上下限与比较值使用十进制输入。
-- `ActionAdder` / 动作排序 / 测试项复制：无需编辑 JSON 即可组合和调整执行步骤。
-- `JsonField`：编辑操作参数和子流程输入，保留临时非法 JSON 的输入状态。
-- `mount`：向现有页面挂载 React 编辑器。
-- `setDefinition`：从旧页面同步新草稿，避免异步初始化丢失数据。
+- `FlowEditor.vue`：维护当前子流程、选中路径和节点位置；所有编辑经 `updateDefinition` 规范化后通过 `v-model:definition` 回写父页面草稿。
+- `buildGraph`（`graph.ts`）：把递归 AST 转为 Vue Flow 节点和边；`sequence` 构建顺序序列，`expand` 展开条件、并行和循环内部结构。
+- `FlowNode.vue`：显示五类节点、动作摘要、分支和失败策略。
+- 节点拖动结束按画布纵坐标重排同层节点；从节点库拖放可落在容器节点内部或目标节点之后。
+- `Inspector.vue`：编辑五类节点及失败策略；条件分支、循环体、并行分支内经 `TypeAdder` 添加任意控制节点；子任务调用节点可跳转到被引用子任务。
+- `ActionFields.vue`：编辑八类测试动作；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link/Carvera 常用参数使用具名表单。
+- `AssertionFields.vue`：编辑条件和断言，区间上下限与比较值使用十进制输入。
+- `JsonField.vue`：编辑操作参数和子流程输入，保留临时非法 JSON 的输入状态。
+- 画布从隐藏变为可见（切换编辑模式）时经 ResizeObserver 自动 fitView。
 
 ### 6.5 `model.ts` 主要函数
 
 - `createNode`：创建五类节点的合法默认结构。
-- `createAction`：创建七类动作。
+- `createAction`：创建八类动作。
 - `emptyDefinition` / `normalizeDefinition`：创建和规范化 v2。
 - `getAt` / `setAt`：按路径读取和不可变更新嵌套对象。
 - `updateNode`：更新指定节点。
 - `insertNode` / `removeNode`：插入和删除节点。
 - `reorderSequence`：按节点原下标重排序列。
+- `insertStep` / `moveStep` / `removeStep` / `insertAction` / `moveAction` / `removeAction`：步骤列表编辑器的不可变操作（替代旧 flow-model.js）。
 - `currentStepsPath`：计算主流程或当前子流程的 steps 路径。
 - `findSubflowReferences`：递归查找主流程、条件、并行、循环和其他子任务中的引用，防止误删。
-- `pathKey` / `pathId`：生成选择键和 React Flow 节点 ID。
+- `pathKey` / `pathId`：生成选择键和画布节点 ID。
 
-### 6.6 与原页面同步
+### 6.6 与页面同步
 
-React 不直接调用保存 API。它通过 `onChange` 把完整 v2 definition 传回原页面的 `state.draft`，原页面继续负责：
+画布不直接调用保存 API。它是受控组件：流程编排页持有草稿（`draft`），画布经 `v-model:definition` 把规范化后的完整 v2 definition 回写，页面继续负责：
 
 - 编译校验；
 - 创建和更新脚本；
@@ -332,7 +333,7 @@ React 不直接调用保存 API。它通过 `onChange` 把完整 v2 definition �
 - 生产测试选择；
 - 报告和 MES。
 
-原页面打开脚本、应用 JSON 或切换列表时，通过 `PilotFlowEditor.setDefinition()` 同步回 React。同步过程不会再次触发 onChange 循环。
+打开脚本、应用 JSON 或步骤列表编辑会直接替换/更新同一份草稿，画布经 `computed` 自动重建布局，不存在双向同步循环。
 
 ## 7. 后端源文件
 
@@ -373,14 +374,14 @@ uv sync
 uv run testsystem
 ```
 
-修改 React 源码后：
+修改前端源码后：
 
 ```bash
 npm ci
 npm run build
 ```
 
-单独执行 TypeScript 检查：
+`npm run build` 先执行 vue-tsc 类型检查，再由 Vite 输出到 `src/testsystem/static/`。单独执行类型检查：
 
 ```bash
 npm run typecheck
@@ -400,4 +401,4 @@ uv build
 - 并行分支会全部等待，驱动自身永久阻塞时不能安全强杀。
 - 当前没有子流程版本独立发布机制，子流程跟随所属脚本版本一起保存。
 - 并行硬件是否安全取决于设备和驱动，配置人员必须确认端口和通道不冲突。
-- React 构建文件较大，但只在内网加载一次；正常部署不依赖 npm 或外部 CDN。
+- 前端构建文件较大，但只在内网加载一次；正常部署不依赖 npm 或外部 CDN。

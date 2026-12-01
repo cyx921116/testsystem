@@ -94,6 +94,102 @@ def test_operator_can_complete_test_but_cannot_upload(isolated_api: Database) ->
     assert client.post(f"/api/reports/{run['report_id']}/upload").status_code == 403
 
 
+def test_engineer_role_and_feature_assignment(isolated_api: Database) -> None:
+    """工程师角色：默认功能生效；管理员分配/收回功能立即生效，无需重新登录。"""
+    admin = TestClient(app_module.app)
+    login(admin, "admin", "admin123")
+
+    catalog = admin.get("/api/auth/features").json()
+    assert {item["key"] for item in catalog["features"]} >= {"production", "scripts", "mes", "reports"}
+    assert catalog["role_defaults"]["operator"] == ["production", "reports"]
+
+    created = admin.post("/api/auth/users", json={
+        "username": "eng1",
+        "display_name": "工艺工程师",
+        "role": "engineer",
+        "password": "engineer123",
+    })
+    assert created.status_code == 201, created.text
+    assert set(created.json()["features"]) == {"production", "reports", "scripts", "protocols", "manual", "firmware"}
+
+    engineer = TestClient(app_module.app)
+    login(engineer, "eng1", "engineer123")
+    assert engineer.get("/api/auth/me").json()["user"]["role"] == "engineer"
+    # 默认功能内：流程编排可用；默认功能外：MES 集成、账号管理不可用
+    assert engineer.post("/api/scripts/validate", json={"definition": {}}).status_code != 403
+    assert engineer.get("/api/mes/config").status_code == 403
+    assert engineer.get("/api/auth/users").status_code == 403
+    assert engineer.put("/api/auth/users/operator/features", json={"features": []}).status_code == 403
+
+    # 管理员收回 scripts、授予 mes：同一会话立即生效
+    updated = admin.put("/api/auth/users/eng1/features", json={"features": ["production", "mes"]})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["features"] == ["production", "mes"]
+    assert engineer.post("/api/scripts/validate", json={"definition": {}}).status_code == 403
+    assert engineer.get("/api/mes/config").status_code == 200
+    assert engineer.post("/api/test-runs/scan", json={"sn": "SN-ENG-1", "script_id": 1}).status_code != 403
+
+    # 非法分配：未知功能键 422；管理员无需分配 422
+    assert admin.put("/api/auth/users/eng1/features", json={"features": ["nonsense"]}).status_code == 422
+    assert admin.put("/api/auth/users/admin/features", json={"features": ["production"]}).status_code == 422
+
+
+def test_create_user_with_custom_features(isolated_api: Database) -> None:
+    """创建账号时显式指定功能（含空列表）按分配值生效，而非角色默认。"""
+    admin = TestClient(app_module.app)
+    login(admin, "admin", "admin123")
+    created = admin.post("/api/auth/users", json={
+        "username": "op_reports",
+        "display_name": "报告专员",
+        "role": "operator",
+        "password": "operator123",
+        "features": ["reports"],
+    })
+    assert created.status_code == 201, created.text
+    assert created.json()["features"] == ["reports"]
+
+    client = TestClient(app_module.app)
+    login(client, "op_reports", "operator123")
+    assert client.get("/api/reports").status_code == 200
+    assert client.post("/api/test-runs/scan", json={"sn": "SN-CUSTOM-1", "script_id": 1}).status_code == 403
+
+
+def test_users_table_migration_from_legacy_schema(tmp_path) -> None:
+    """老库（角色 CHECK 仅 admin/operator、无 features 列）启动时自动重建升级。"""
+    import sqlite3
+
+    path = tmp_path / "legacy.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        CREATE TABLE users (
+            username TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('admin', 'operator')),
+            password_salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            session_version INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO users VALUES ('admin', '管理员', 'admin', 'aa', 'bb', 1, 1, '2026-01-01', '2026-01-01');
+        """
+    )
+    connection.close()
+
+    database = Database(path)
+    database.initialize()
+    row = database.one("SELECT role, features FROM users WHERE username = 'admin'")
+    assert row["role"] == "admin" and row["features"] is None
+    # 新 CHECK 约束允许 engineer 角色写入
+    database.execute(
+        "INSERT INTO users(username, display_name, role, password_salt, password_hash, enabled, "
+        "session_version, created_at, updated_at) VALUES ('eng', '工程师', 'engineer', 'aa', 'bb', 1, 1, '2026-01-01', '2026-01-01')"
+    )
+    assert database.one("SELECT role FROM users WHERE username = 'eng'")["role"] == "engineer"
+
+
 def test_password_change_reissues_valid_session(isolated_api: Database) -> None:
     client = TestClient(app_module.app)
     login(client, "operator", "operator123")

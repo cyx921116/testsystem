@@ -20,8 +20,9 @@ import json
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .carvera import (
     CMD_ESTOP,
@@ -608,10 +609,21 @@ class CarveraProtocol(BaseProtocol):
       config_default）、延时录像（timelapse_on/timelapse_off）、
       当前加工文件查询（0xB7）、文件上传/下载（0xB0~0xB6）、UDP 发现设备；
     - CRC16 变体由 config.crc16_variant 选择（规约附录缺失，默认 modbus 待核对）。
+    - 线程安全：request/send/receive/execute 全程持有设备互斥锁（_io_guard），
+      状态轮询与指令执行并发时不会互相吞掉响应帧；锁等待超时按“设备正忙”报错。
     """
 
     #: 以 0x83/0x84/0x85 多帧应答的“收集模式”指令首词（列目录、目录管理、配网）
     COLLECT_COMMANDS = {"ls", "mkdir", "rm", "mv", "wlan"}
+
+    #: 设备互斥锁的获取超时（秒）：超时说明有长操作（如文件传输）正在执行
+    IO_LOCK_TIMEOUT_S = 10.0
+
+    def __init__(self, config: dict[str, Any]):
+        super().__init__(config)
+        # 一问一答协议：状态轮询与指令执行并发时，响应帧会被并发的等待方互相吞掉
+        # （查询指令拿到状态报文）。所有公开 I/O 入口必须经 _io_guard 整段互斥。
+        self._io_lock = threading.RLock()
 
     #: 无参数的固定指令操作（规约 2.3/2.4/2.7）：操作名 → 下行指令文本
     FIXED_COMMANDS = {
@@ -696,13 +708,40 @@ class CarveraProtocol(BaseProtocol):
         detail = frame.payload.hex(" ") if 0 < len(frame.payload) <= 32 else ""
         log_comm("RX", f"0x{frame.type:02X} {name}  {summary}".rstrip(), detail)
 
+    @contextmanager
+    def _io_guard(self) -> Iterator[None]:
+        """设备访问互斥：整个“发送→收齐响应”过程持有锁，超时按设备忙报错。"""
+        if not self._io_lock.acquire(timeout=self.IO_LOCK_TIMEOUT_S):
+            raise ProtocolError("设备正忙：上一条指令尚未执行完，请稍后重试")
+        try:
+            yield
+        finally:
+            self._io_lock.release()
+
+    def _drain_stale_frames(self) -> None:
+        """发送前丢弃滞留帧（上一指令超时后的迟到响应等），避免被当作本指令的响应。"""
+        self._pending.clear()
+        while True:
+            data = self._io.read(0.02)
+            if not data:
+                return
+            for frame in self._parser.feed(data):
+                name = self._FRAME_NAMES.get(frame.type, "未知")
+                log_comm("EVT", f"丢弃滞留帧 0x{frame.type:02X} {name}  {frame.text[:60]}".rstrip())
+
     def request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
         """下发指令并等待响应：? / diagnose 返回解析字典，其余返回 0x90 响应文本。
 
         ls/mkdir/rm/mv/wlan 为收集模式：聚合 0x83 信息行直到 0x84 结束（0x85 抛错）。
-        等待期间收到 0x91 告警帧按设备异常抛出（规约要求客户端弹窗提醒用户）。
+        等待期间收到 0x91 告警帧按设备异常抛出（规约要求客户端弹窗提醒用户）；
+        与本指令无关的状态/诊断帧（滞留或设备主动上送）跳过不消费。
         """
+        with self._io_guard():
+            return self._request(data, encoding, timeout_ms)
+
+    def _request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
         self.connect()
+        self._drain_stale_frames()
         command = str(data).strip()
         msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
         self._tx(pack_frame(msg_type, command.encode(), self._variant), f"指令 {command}")
@@ -712,9 +751,13 @@ class CarveraProtocol(BaseProtocol):
         while True:
             frame = self._wait_frame(deadline)
             if frame.type == PTYPE_STATUS_RES:
-                return parse_status(frame.text)
+                if command == CMD_STATUS:
+                    return parse_status(frame.text)
+                continue
             if frame.type == PTYPE_DIAG_RES:
-                return parse_diag(frame.text)
+                if command == "diagnose":
+                    return parse_diag(frame.text)
+                continue
             if frame.type == PTYPE_ALARM_INFO:
                 raise ProtocolError(f"设备告警：{frame.text}")
             if frame.type == PTYPE_LOAD_ERROR:
@@ -741,23 +784,29 @@ class CarveraProtocol(BaseProtocol):
 
     def send(self, data: Any, encoding: str | None = None) -> None:
         """仅发送不等响应（急停、G 代码流等场景）。"""
-        self.connect()
-        command = str(data).strip()
-        msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
-        self._tx(pack_frame(msg_type, command.encode(), self._variant), f"仅发送 {command}")
+        with self._io_guard():
+            self.connect()
+            command = str(data).strip()
+            msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
+            self._tx(pack_frame(msg_type, command.encode(), self._variant), f"仅发送 {command}")
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
         """等待任意上行帧并按类型解析（用于接收设备主动上送）。"""
-        self.connect()
-        frame = self._wait_frame(time.monotonic() + timeout_ms / 1000)
-        if frame.type == PTYPE_STATUS_RES:
-            return parse_status(frame.text)
-        if frame.type == PTYPE_DIAG_RES:
-            return parse_diag(frame.text)
-        return frame.text
+        with self._io_guard():
+            self.connect()
+            frame = self._wait_frame(time.monotonic() + timeout_ms / 1000)
+            if frame.type == PTYPE_STATUS_RES:
+                return parse_status(frame.text)
+            if frame.type == PTYPE_DIAG_RES:
+                return parse_diag(frame.text)
+            return frame.text
 
     def execute(self, operation: str, params: dict[str, Any]) -> Any:
-        """结构化设备操作，供测试流程 execute 动作按名调用。"""
+        """结构化设备操作，供测试流程 execute 动作按名调用（全程持有设备互斥锁）。"""
+        with self._io_guard():
+            return self._execute(operation, params)
+
+    def _execute(self, operation: str, params: dict[str, Any]) -> Any:
         self.connect()
         params_text = json.dumps(params, ensure_ascii=False, default=str)
         log_comm("EVT", f"操作 {operation} {params_text[:80]}")

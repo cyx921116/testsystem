@@ -15,6 +15,8 @@ from fastapi.testclient import TestClient
 
 import testsystem.app as app_module
 from testsystem.carvera import (
+    PTYPE_NORMAL_INFO,
+    PTYPE_STATUS_RES,
     CarveraDeviceSim,
     FrameParser,
     crc16,
@@ -174,6 +176,65 @@ def test_execute_query_operations(device: CarveraProtocol) -> None:
         device.execute("nonsense", {})
 
 
+class _ScriptedIO:
+    """按脚本应答的桩传输层：write 后吐出预置上行帧，可预置发送前已在缓冲区的滞留帧。"""
+
+    def __init__(self, pending: bytes = b"", replies: list[bytes] | None = None):
+        self._outbox = pending
+        self._replies = list(replies or [])
+
+    def write(self, data: bytes) -> None:
+        if self._replies:
+            self._outbox += self._replies.pop(0)
+
+    def read(self, timeout_s: float) -> bytes:
+        data, self._outbox = self._outbox, b""
+        return data
+
+    def close(self) -> None:
+        pass
+
+
+def test_request_skips_unrelated_status_frame(device: CarveraProtocol) -> None:
+    """等待查询响应时收到状态帧（并发轮询滞留/设备主动上送）：跳过而非张冠李戴。"""
+    stale = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.encode(), "modbus")
+    reply = pack_frame(PTYPE_NORMAL_INFO, b"version = 9.9.9", "modbus")
+    device.connect()
+    device._io = _ScriptedIO(replies=[stale + reply])
+    assert device.request("version", timeout_ms=500) == "version = 9.9.9"
+
+
+def test_request_drains_stale_frames_before_send(device: CarveraProtocol) -> None:
+    """发送前缓冲区里的迟到响应（如上一条流式指令的 ok）直接丢弃，不作为本指令响应。"""
+    stale = pack_frame(PTYPE_NORMAL_INFO, b"ok", "modbus")
+    reply = pack_frame(PTYPE_NORMAL_INFO, b"version = 9.9.9", "modbus")
+    device.connect()
+    device._io = _ScriptedIO(pending=stale, replies=[reply])
+    assert device.request("version", timeout_ms=500) == "version = 9.9.9"
+
+
+def test_io_lock_serializes_concurrent_access(device: CarveraProtocol) -> None:
+    """设备互斥锁：其他线程持有锁时 execute 按“设备正忙”快速失败，而非并发收发。"""
+    device.IO_LOCK_TIMEOUT_S = 0.05
+    outcome: list[str] = []
+
+    def contender() -> None:
+        try:
+            device.execute("status", {})
+            outcome.append("acquired")
+        except ProtocolError as exc:
+            outcome.append(str(exc))
+
+    device._io_lock.acquire()
+    try:
+        worker = threading.Thread(target=contender)
+        worker.start()
+        worker.join()
+    finally:
+        device._io_lock.release()
+    assert outcome == ["设备正忙：上一条指令尚未执行完，请稍后重试"]
+
+
 def test_execute_play_and_playing_file(device: CarveraProtocol) -> None:
     assert device.execute("play", {"path": "/sd/gcodes/demo.nc"}) == "ok"
     playing = device.execute("playing_file", {})
@@ -182,8 +243,6 @@ def test_execute_play_and_playing_file(device: CarveraProtocol) -> None:
     status = device.execute("status", {})
     assert status["state"] == "Run"
     assert device.execute("abort", {}) == "ok"
-
-
 def test_execute_override_range_check(device: CarveraProtocol) -> None:
     assert device.execute("set_feed_override", {"percent": 150}) == "ok"
     with pytest.raises(ProtocolError, match="50~200"):

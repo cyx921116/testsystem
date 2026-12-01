@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS users (
     username TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('admin', 'operator')),
+    role TEXT NOT NULL CHECK(role IN ('admin', 'engineer', 'operator')),
+    features TEXT,
     password_salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -343,6 +344,33 @@ def _reports_sn_is_unique(connection: sqlite3.Connection) -> bool:
     return False
 
 
+# 旧版 users 表角色 CHECK 仅 admin/operator 且无 features 列。CHECK 约束无法 ALTER，
+# 重建表以扩展工程师角色并补功能分配列；features 为 NULL 时按角色默认功能生效。
+_USERS_REBUILD_SCRIPT = """
+BEGIN IMMEDIATE;
+CREATE TABLE users_rebuilt (
+    username TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin', 'engineer', 'operator')),
+    features TEXT,
+    password_salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    session_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+INSERT INTO users_rebuilt
+    SELECT username, display_name, role, NULL, password_salt, password_hash,
+           enabled, session_version, created_at, updated_at
+    FROM users;
+DROP TABLE users;
+ALTER TABLE users_rebuilt RENAME TO users;
+CREATE INDEX IF NOT EXISTS idx_users_role ON users(role, enabled);
+COMMIT;
+"""
+
+
 class Database:
     """SQLite 访问入口：负责连接管理、初始化迁移、事务与 settings 读写。
 
@@ -381,7 +409,8 @@ class Database:
     def initialize(self) -> None:
         """建表 + 轻量迁移 + 写入默认配置与演示流程；服务启动时调用一次。
 
-        迁移内容：reports 表重建（去掉 SN 唯一约束）、test_items/scripts 补列、
+        迁移内容：reports 表重建（去掉 SN 唯一约束）、users 表重建（工程师角色 +
+        features 功能分配列）、test_items/scripts/test_runs 补列、
         协议配置与 MES 配置按“默认值 + 已存值”合并（老配置自动获得新增字段）。
         """
         with self.session() as connection:
@@ -417,6 +446,16 @@ class Database:
             }
             if "debug" not in run_columns:
                 connection.execute("ALTER TABLE test_runs ADD COLUMN debug INTEGER NOT NULL DEFAULT 0")
+            # users 为工程师角色与功能分配重建（角色 CHECK 扩展 engineer + 补 features 列）
+            user_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "features" not in user_columns:
+                connection.execute("PRAGMA foreign_keys = OFF")
+                try:
+                    connection.executescript(_USERS_REBUILD_SCRIPT)
+                finally:
+                    connection.execute("PRAGMA foreign_keys = ON")
             now = utc_now()
             # 协议配置：缺失的协议补默认配置；已有配置与默认值合并（新增字段自动获得默认值），
             # 并兼容旧字段名 response_format → receive_format

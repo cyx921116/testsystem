@@ -14,7 +14,7 @@
 6. 报告可查询、打印、下载，并通过可配置 HTTP 报文上传 MES。
 7. 串口、CAN、TCP、Modbus、BLE、WiFi、MQTT、J-Link、Carvera/Makera 使用统一协议接口。
 8. 默认内置产品仿真器，无硬件也能验证完整业务流程。
-9. v2 控制流支持条件、并行、循环和可复用子流程，复杂画布使用 React Flow。
+9. v2 控制流支持条件、并行、循环和可复用子流程，复杂画布使用 Vue Flow。
 
 当前版本适合隔离产线内网中的单进程、单工位部署，已提供登录、管理员/操作工后端权限、账号管理和会话失效控制。它仍不是包含电子签名、审计审批和多工位调度的大型 MES，而是一个可继续扩展的生产测试执行系统。
 
@@ -22,7 +22,7 @@
 
 ```text
 ┌─────────────────────────────────────────────────────────────┐
-│ 浏览器：原生 JavaScript + React Flow 编辑器岛               │
+│ 浏览器：Vue 3 单页应用 + Vue Flow 图形画布                  │
 │ 生产测试 / 复杂流程编排 / 通讯配置 / MES 集成 / 报告中心     │
 └──────────────────────────┬──────────────────────────────────┘
                            │ HTTP JSON API
@@ -62,11 +62,13 @@ SQLite 随 Python 自带，无需额外数据库服务，适合单工位工作�
 
 如果以后需要多工位集中管理、网页远程访问、多用户权限或高并发查询，建议把数据访问层迁移到 PostgreSQL，并把执行器留在各工位边缘服务中。
 
-### 2.2 混合前端架构
+### 2.2 前端架构（Vue 3 单页应用）
 
-生产测试、通讯配置、MES 和报告页面继续使用原生 HTML、CSS 和 JavaScript，状态集中在 `state` 对象中。复杂流程编辑器使用 React + TypeScript + React Flow，以“编辑器岛”挂载到现有页面。
+全部页面（登录、生产测试、流程编排、通讯配置、手动控制、固件烧录、MES、报告中心、账号权限）统一为 Vue 3 + TypeScript 单页应用，源码位于 `src/testsystem/frontend/src/`。hash 路由（`router.ts`）驱动页面切换，侧边栏导航按角色和功能授权过滤。图形流程画布使用 Vue Flow，支持条件、并行、循环和子流程。
 
-这种方案避免全站重写，同时支持条件、并行、循环和子流程。Node.js 只负责开发构建，Vite 产物由 FastAPI 托管，产线运行仍只需要 Python 和浏览器。构建后的 JS/CSS 随 wheel 发布，不依赖外部 CDN。详见 [控制流与 React Flow 开发说明](CONTROL_FLOW.md)。
+视觉采用深色科技风设计系统（`styles/main.css`）：近黑蓝底色叠加青/紫/蓝三束环境光与细网格纹理，毛玻璃卡片、渐变主按钮、发光状态灯与滚动入场动效；页面卡片遵循统一的栅格布局（指标卡带 + 主内容双栏 + 窄屏单栏堆叠）。
+
+Node.js 只负责开发构建，Vite 产物输出到 `src/testsystem/static/`（`index.html` 与 `assets/`）由 FastAPI 托管，产线运行仍只需要 Python 和浏览器。构建后的 JS/CSS 随 wheel 发布，不依赖外部 CDN。详见 [控制流与图形编辑器开发说明](CONTROL_FLOW.md)。
 
 ## 3. 目录和文件职责
 
@@ -77,14 +79,14 @@ Testsystem/
 ├── .python-version            指定 Python 3.12
 ├── pyproject.toml             Python 项目元数据、依赖和启动命令
 ├── uv.lock                    Python 依赖锁文件
-├── package.json               React、React Flow、Vite 和构建命令
+├── package.json               Vue 3、Vue Flow、Vite 和构建命令
 ├── package-lock.json          npm 依赖锁文件
 ├── tsconfig.json              TypeScript 严格检查配置
-├── vite.config.ts             React 编辑器库构建配置
+├── vite.config.ts             前端构建配置（输出到 FastAPI 静态目录）
 ├── README.md                  快速启动和常用配置
 ├── docs/
 │   ├── PROJECT_GUIDE.md       本详细开发说明
-│   ├── CONTROL_FLOW.md        v2 控制流、执行语义和 React 构建
+│   ├── CONTROL_FLOW.md        v2 控制流、执行语义和前端画布构建
 │   ├── FIRMWARE_FLASH.md      固件烧录框架、固件仓与后端接入路线
 │   └── GIT_GITHUB.md          Git、GitHub 登录与上传指南
 └── src/
@@ -105,18 +107,21 @@ Testsystem/
         ├── protocols.py       各通讯协议适配器
         ├── protocol_definitions.py 协议字段元数据和默认连接参数
         ├── utils.py           时间、ID、JSON、模板变量工具
-        ├── frontend/
-        │   ├── FlowEditor.tsx React Flow 组件、拖放、检查器和挂载 API
-        │   ├── model.ts       v2 AST 创建、路径更新和重排
-        │   ├── types.ts       控制流 TypeScript 类型
-        │   └── flow-editor.css React 编辑器样式
+        ├── frontend/          Vue 3 单页应用源码
+        │   ├── index.html     Vite 入口页
+        │   └── src/
+        │       ├── main.ts        应用入口
+        │       ├── App.vue        工作台骨架（侧边栏 + 顶栏）
+        │       ├── router.ts      hash 路由与主导航定义
+        │       ├── styles/        全局设计系统（深色科技风）
+        │       ├── lib/           API 封装、类型、格式化与常量
+        │       ├── stores/        会话、数据缓存、弹窗与 Toast 状态
+        │       ├── pages/         九个页面（生产/编排/通讯/手动/固件/MES/报告/账号/登录）
+        │       ├── flow/          图形流程画布（Vue Flow）与步骤列表编辑器
+        │       └── components/    弹窗、状态徽标、图标等共享组件
         └── static/
-            ├── index.html     全部页面结构和 React 挂载容器
-            ├── styles.css     工业风界面、响应式布局、打印样式
-            ├── flow-model.js  旧顺序列表的纯数据模型
-            ├── flow-editor.js React Flow 构建产物
-            ├── flow-editor.css React Flow 构建样式
-            └── app.js         前端状态、API 调用、交互和渲染
+            ├── index.html     构建产物入口
+            └── assets/        构建产物 JS/CSS（随 wheel 发布）
 ```
 
 运行时还会出现 `data/testsystem.db`，它是本地产线数据，不属于源码，已被 `.gitignore` 排除。
@@ -228,9 +233,9 @@ Python 包不等于全部硬件驱动。例如 PCAN 还需要厂商驱动，J-Li
 uv build
 ```
 
-构建生成源码包和 wheel。前端 `index.html`、`app.js`、`styles.css`、React 构建产物也属于 Python wheel 内容，否则安装包会只有 API 没有页面。
+构建生成源码包和 wheel。前端构建产物（`static/index.html` 与 `static/assets/`）也属于 Python wheel 内容，否则安装包会只有 API 没有页面。
 
-修改 React/TypeScript 源码后，先执行 `npm ci` 和 `npm run build`。该命令先进行 TypeScript 严格检查，再由 Vite 生成 `static/flow-editor.js` 和 `flow-editor.css`。`package-lock.json` 保证 npm 依赖可复现，`node_modules/` 不提交。正常运行和安装 wheel 不需要 Node.js。
+修改 Vue/TypeScript 源码后，先执行 `npm ci` 和 `npm run build`。该命令先进行 vue-tsc 严格类型检查，再由 Vite 生成 `static/index.html` 与 `static/assets/` 下的 JS/CSS。`package-lock.json` 保证 npm 依赖可复现，`node_modules/` 不提交。正常运行和安装 wheel 不需要 Node.js。
 
 ## 6. 数据库详细设计
 
@@ -286,7 +291,7 @@ uv build
 
 ### 6.4.1 `users`：登录账号与角色
 
-保存用户名、显示名称、`admin/operator` 角色、随机盐、PBKDF2-HMAC-SHA256 密码哈希、启用状态和会话版本。修改或重置密码、启停账号会递增会话版本，使旧 Cookie 失效。默认账号只在首次初始化时创建，重启不会重置密码。数据库中不保存明文密码。
+保存用户名、显示名称、`admin/engineer/operator` 角色、功能分配（`features` JSON 数组，NULL 时按角色默认功能）、随机盐、PBKDF2-HMAC-SHA256 密码哈希、启用状态和会话版本。修改或重置密码、启停账号会递增会话版本，使旧 Cookie 失效。默认账号只在首次初始化时创建，重启不会重置密码。数据库中不保存明文密码。
 
 ### 6.4.2 `mes_products` / `mes_stations`：产品与工站主数据
 
@@ -987,7 +992,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 `AuthService` 负责默认账号初始化、PBKDF2 密码校验、HMAC 签名 Cookie、12 小时会话、用户启停和密码重置。`create_auth_router()` 提供 `/api/auth/login`、`logout`、`me`、`password` 及管理员用户管理 API。
 
-`app.py` 的 `authenticate_request` 中间件对除健康检查和登录以外的 `/api` 请求鉴权。操作工只允许读取测试所需流程、工位、运行和报告，以及调用扫码和开始测试接口；其他写操作和配置接口全部要求管理员。开始测试时操作员直接取登录用户名，忽略客户端伪造的 operator 字段。
+`app.py` 的 `authenticate_request` 中间件对除健康检查和登录以外的 `/api` 请求鉴权。非管理员按“接口 → 功能”映射（`_FEATURE_RULES`）裁决：登录即可的只读基础数据（执行台产品/工站下拉等）放行，功能接口要求用户 features 含任一所需功能，未映射接口仅管理员。工程师/操作工的功能由管理员在账号权限页按账号分配（`PUT /api/auth/users/{username}/features`），未分配时按角色默认功能生效；开始测试时操作员直接取登录用户名，忽略客户端伪造的 operator 字段。
 
 ## 7.9 `app.py`：API 和页面入口
 
@@ -1177,382 +1182,82 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 `start_test()` 启动前额外校验：脚本绑定的 `station_code` 与当前工位 `settings.station_id` 不一致时返回 409，防止在错误工站执行流程。
 
-## 8. 前端详细说明
+## 8. 前端详细说明（Vue 3 单页应用）
 
-## 8.1 `static/index.html`：页面结构
+前端源码位于 `src/testsystem/frontend/src/`，使用 Vue 3 `<script setup>` + TypeScript；构建产物输出到 `src/testsystem/static/` 由 FastAPI 托管。视觉为深色科技风设计系统（v2）：近黑蓝底 + 青/紫/蓝环境光与网格纹理，毛玻璃卡片、渐变发光主按钮、状态呼吸灯与滚动入场动效。
 
-### 侧边栏和顶部栏
+## 8.1 应用骨架
 
-- 登录页：账号密码登录、角色说明和默认账号快捷填充。
-- `.sidebar`：品牌、当前工位、八个主导航、当前用户、修改密码和退出入口。
-- `.topbar`：页面标题、说明、本地时间、当前角色和 PRODUCTION 标识。
+- `main.ts`：创建 Vue 应用、注册路由、引入全局样式并挂载 `#app`。
+- `router.ts`：`navItems` 数组同时驱动侧边栏导航与 hash 路由注册；`meta.feature`/`meta.adminOnly` 标记功能键与仅管理员页面。全局守卫先探测会话，未登录跳 `/login`，无权限回落到第一个可见页面（`firstAllowedPath()`）。
+- `App.vue`：登录页（`meta.public`）直接渲染路由；登录后展示「侧边栏 + 顶栏 + 内容区」骨架。侧边栏含品牌、当前工位卡、功能导航（按角色过滤）、用户会话与后端连通状态灯；顶栏为毛玻璃粘性定位，含页面标题、实时时钟、角色与环境徽标。健康检查每 15 秒一次，连通状态灯随结果变色。
 
-导航通过 `data-page` 与八个 `<section>` 对应，不依赖第三方路由。操作工只显示生产测试和报告中心，管理页面同时由前端隐藏、导航拦截和后端中间件保护。
+## 8.2 设计系统 `styles/main.css`
 
-### 生产测试页 `#page-production`
+- `:root` 设计令牌：分层表面色（`--surface` 系列）、主色青（`--primary`）与辅助紫（`--accent`）、渐变对（`--grad-primary`）、语义色（pass/fail/running/pending/warning）、圆角/阴影/辉光、布局尺寸（`--sidebar-w`、`--topbar-h`）。
+- `body` 背景：三束径向环境光 + 双轴细网格，`fixed` 平铺。
+- 布局骨架：`.sidebar`（固定左栏，顶部渐变光带、激活导航项渐变胶囊 + 发光指示条）、`.topbar`（毛玻璃 sticky）、`.page-container`（内容区，子元素入场动效 `rise-in`）。
+- 通用组件：`.card`（玻璃面板 + 顶部高光线）、`.btn`（主按钮渐变 + 辉光）、`.badge`（胶囊状态点）、`.field`/`.input`（聚焦发光）、`.data-table`、`.page-toolbar`、`.modal`、`.toast` 等。
+- `@media print` 隐藏导航与装饰，仅保留报告内容。
 
-- 指标卡：今日测试、今日通过率、累计报告、累计失败。
-- 流程选择：`#production-script`。
-- 扫码表单：`#scan-form`、`#sn-input`。
-- 扫码反馈：`#scan-feedback`。
-- 进度：`#run-progress`、`#overall-badge`。
-- 测试项表格：`#test-items`。
-- 当前产品：`#unit-sn`、`#unit-model`、`#unit-station` 等。
-- 操作员：`#operator-input`，只读展示当前登录账号，后端启动运行时强制使用会话用户名。
-- 开始与清空：`#start-test`、`#reset-test`。
-- 最近报告：`#recent-reports-select` 下拉框紧凑展示（编号 · SN · 结果 · 时间）+「查看报告」按钮。
+## 8.3 状态管理 `stores/`
 
-扫码枪通常模拟键盘输入，因此结束符配置为 Enter 后可以直接提交表单，不需要额外扫码枪 SDK。
+- `session.ts`：当前登录用户、会话探测（`probeSession()`）、登录/退出、功能授权判断（`hasFeature()`）。
+- `data.ts`：流程列表、主数据（产品/工站）、固件仓、工位策略的共享缓存；`reportsVersion` 作为报告列表刷新信号。
+- `modals.ts`：报告详情、修改密码、本地文件选择器的全局开关。
+- `toast.ts`：右下角通知队列，4.2 秒自动消失。
+- `carveraFiles.ts`：Carvera 工作站文件浏览的目录缓存。
 
-### 流程编排页 `#page-scripts`
+## 8.4 通用库 `lib/`
 
-- 流程库：`#script-list`。
-- 新建、校验、单步调试、保存按钮。
-- 名称和型号：`#draft-name`、`#draft-model`。
-- 步骤容器：`#steps-container`。
-- 校验结果：`#validation-results`。
-- 高级 JSON：`#script-json`。
-- 调试弹窗 `#debug-modal`：断点勾选、暂停横幅、逐项状态、变量快照与继续/单步/中止控制。
-- 共享设备文件下拉数据源 `#carvera-file-options`（Carvera 文件参数聚焦时填充）。
+- `api.ts`：统一 `fetch` 封装——对象 body 自动 JSON 序列化；非 2xx 提取 FastAPI `detail`/编译错误抛出可读 Error；连通性变化回调驱动侧边栏状态灯。
+- `types.ts`：与后端响应结构对应的 TypeScript 接口。
+- `format.ts`：时间/时长/值格式化、JSON 输入解析、智能类型转换、角色与 MES 状态文案。
+- `constants.ts`：协议图标、动作/断言文案、Carvera 设备操作与参数规格（`carveraOperations`、`carveraParamSpecs`）、手动控制指令分组（`manualOpGroups`）。
 
-表单模式和 JSON 模式编辑的是同一个 `state.draft`，保存前都经过后端编译。
+## 8.5 生产测试页 `pages/ProductionPage.vue`
 
-### 手动控制页 `#page-manual`
+顶部四张指标卡（今日测试/一次通过率/累计报告/累计失败，带色调光晕与 hover 上浮）；下方左宽右窄双栏：
 
-- 机器状态面板：`#manual-status`、`#manual-conn-badge`（进入页面 2 秒轮询）。
-- 点动面板：`#manual-jog` + 步长 `#manual-jog-distance`。
-- 指令分组：`#manual-commands`（由 `manualOpGroups` 生成全部规约指令行）；每行带 `data-manual-result` 结果区，行内回显最近一次执行结果，结果存于 `manualResults` 映射，重绘后恢复。
-- 执行日志：`#manual-log`（「下载」导出 .log）；工具栏「刷新状态 / 断开连接 / 急停」。
+- 左侧执行台：产品 → 工站 → 流程三级索引（候选规则：启用主数据在前、未绑定工站保留“不限工站”、主数据外型号附加标注），流程横幅快照，扫码区（SN 校验反馈），测试项明细表（未运行时为 PENDING 预览，运行中实时刷新）。
+- 右侧当前产品面板（sticky）：状态环（运行中旋转、PASS 绿光/FAIL 红光）、运行明细、只读操作员（会话用户名）、开始测试（F2）/清空、MES 状态。
 
-### 通讯配置页 `#page-protocols`
+运行轮询 450ms 一次，失败退避 1500ms；页面加载时探测活动运行并恢复。底部最近报告下拉 + 查看按钮。
 
-- 协议列表：`#protocol-tabs`。
-- 动态字段表单：`#protocol-form`。
-- 完整 JSON：`#protocol-json`。
-- 驱动状态：`#driver-badge`。
-- 连接测试结果：`#protocol-test-result`。
-- Carvera 通讯日志：`#manual-comm-log`（进入页面 2 秒轮询，离开停止，见 `startProtocolPage()`/`stopProtocolPage()`；「下载」导出 .log）。
+## 8.6 流程编排页与图形画布
 
-### MES 页 `#page-mes`
+`pages/ScriptsPage.vue`：左侧流程库（按产品分组、搜索、状态筛选、折叠，hover 露出“+ 新建”），右侧草稿编辑器。未保存更改通过快照对比（`savedSnapshot`）实现脏标记与切换守卫；Ctrl/Cmd+S 快捷保存；保存前调用 `/api/scripts/validate` 编译校验。
 
-顶部是「产品与工站主数据」卡片：`#sync-products` / `#sync-stations` / `#sync-master` 手动触发同步并显示统计，`#master-products` / `#master-stations` 两个表格展示编号、名称、来源（MES/本地）、启用状态和操作，表格下方表单支持本地添加与编辑（编辑时编号锁定，MES 同步数据只能启停、不能删除或改名）。接口配置卡片下方是「主数据接口」：数据来源（模拟器/HTTP）、产品与工站的查询地址、列表路径和字段映射 JSON。其余包含地址、方法、超时、请求头、幂等头、报文模式、字段映射，以及工位号（带工站主数据下拉）、默认操作员、SN 正则和自动上传。`#mes-preview` 只展示本地预览。
+三种编辑模式共享同一份草稿：
 
-### 报告中心 `#page-reports`
+- 图形画布（`flow/FlowEditor.vue`）：基于 Vue Flow，Dagre 自动布局，节点拖入/连线/缩放/小地图，点选节点打开右侧属性检查器（`flow/Inspector.vue`）。节点类型：test/condition/parallel/loop/subflow（`flow/types.ts`、`flow/model.ts` 提供类型与不可变路径更新；`flow/graph.ts` 把 AST 转为节点与边）。
+- 步骤列表（`flow/StepListEditor.vue`）：表单化逐条编辑，动作字段由 `flow/ActionFields.vue`（按类型渲染，Carvera execute 用结构化参数表单）、`flow/AssertionFields.vue`（断言操作符与期望值）等子组件组成。
+- 高级 JSON：直接编辑同一份草稿，应用后需重新校验。
 
-- 筛选：`#report-filter`。
-- 表格：`#reports-table`。
-- 报告弹窗：`#report-modal`。
-- 全局消息：`#toast-container`。
+`flow/preview.ts` 把嵌套流程展开为扁平测试项列表，供执行台预览与计数。单步调试由 `components/DebugModal.vue` 实现：勾选断点创建调试运行，轮询渲染暂停横幅与变量快照，支持继续/单步/中止。
 
-## 8.2 `static/styles.css`：视觉与布局
+## 8.7 手动控制与通讯配置页
 
-主要分组：
+- `pages/ManualPage.vue`：左侧设备状态卡（状态主显、进度条、坐标表、状态芯片、点动面板、急停，sticky），右侧指令面板（`manualOpGroups` 分组页签 + 指令行内字段与执行结果回显）与通讯日志。进入页面开始 2 秒状态轮询，离开停止。
+- `pages/ProtocolsPage.vue`：左侧协议类型导航（符号方块页签），右侧按协议元数据动态生成字段表单 + 完整 JSON + 连接测试；页底 Carvera 通讯日志（可折叠、可下载 .log）。
 
-- `:root`：颜色、边框、阴影和字体变量，便于统一换主题。
-- `.app-shell`：桌面端左侧导航 + 右侧内容网格。
-- `.metric-card`、`.card`：指标与业务卡片。
-- `.scan-input-row`：扫码输入区域，扫码时保持明显焦点。
-- `.badge-pass/.badge-fail/.badge-running`：结果状态色。
-- `.step-card/.action-row`：低代码步骤与动作编辑器。
-- `.config-grid`：协议和 MES 配置表单。
-- `.modal-backdrop`：报告详情弹窗。
-- `.toast-container`：操作成功和错误提示。
+## 8.8 MES、固件、报告与账号页
 
-响应式：
+- `pages/MesPage.vue`：顶部主数据卡（产品/工站双栏，MES 同步 + 本地维护表单），下区左接口配置（地址/方法/请求头/幂等头/报文模式/字段映射），右列主数据接口、工位策略（工位下拉来自主数据、SN 正则、复测上限、自动上传开关）与报文预览。
+- `pages/FirmwarePage.vue`：左固件仓清单（SHA-256 校验），右登记固件（本地路径或上传入仓）与烧录后端配置/连接测试。
+- `pages/ReportsPage.vue`：SN 模糊 + 结果 + MES 状态筛选，表格行内详情/上传/下载，执行台完成测试时经 `reportsVersion` 自动刷新。
+- `pages/UsersPage.vue`（仅管理员）：角色说明卡带 + 新建用户表单（功能按角色默认带出、可调整）+ 用户列表（启停、重置密码、功能分配弹窗）。
 
-- 1200px 以下缩小侧边栏和步骤字段列数。
-- 900px 以下导航变为顶部图标，业务面板改为单列。
-- 600px 以下进一步压缩指标、表单和报告弹窗。
+## 8.9 共享组件 `components/`
 
-`@media print` 只显示报告弹窗，隐藏系统导航和操作按钮，实现直接打印测试报告。
-
-## 8.3 `static/app.js`：全局状态
-
-`state` 主要字段：
-
-| 字段 | 用途 |
-| --- | --- |
-| `scripts` | 后端流程库 |
-| `selectedScriptId` | 生产台当前流程 |
-| `draft` / `draftId` / `draftVersion` | 编辑器草稿和版本 |
-| `scan` | 当前 SN 校验结果 |
-| `run` | 当前运行与逐项状态 |
-| `pollTimer` | 运行轮询定时器 |
-| `protocols` / `selectedProtocol` | 协议目录和选中项 |
-| `mesConfig` / `settings` | MES 与工位配置 |
-| `master` | 产品/工站主数据缓存与同步状态（`products`、`stations`、`productsSync`、`stationsSync`、`mode`） |
-| `reports` | 报告中心当前查询结果 |
-
-## 8.4 前端通用函数
-
-### `$()` 和 `$$()`
-
-`querySelector` 和 `querySelectorAll` 简写，后者转换为数组，便于遍历。
-
-### `clone(value)`
-
-通过 JSON 序列化深拷贝脚本，避免编辑器草稿直接修改流程库原对象。
-
-### `escapeHtml(value)`
-
-替换 `& < > ' "`，所有来自 SN、配置、报告和错误的动态文本在插入 `innerHTML` 前转义，降低存储型 XSS 风险。
-
-### `displayValue(value)`
-
-把空值显示为 `—`，对象显示为 JSON，其余转为字符串。
-
-### `formatTime()` / `formatDuration()`
-
-UTC 时间转本地时间；毫秒根据大小显示为 ms 或秒。
-
-### `statusBadge()` / `mesStatusText()`
-
-生成状态徽章和 MES 中文说明。
-
-### `api(url, options)`
-
-统一 `fetch` 封装：
-
-1. 对象 body 自动 JSON 序列化并添加 Content-Type。
-2. 尝试解析 JSON 响应。
-3. 非 2xx 时提取 FastAPI `detail`、编译错误或参数错误。
-4. 抛出带可读消息的 Error。
-5. 成功时返回解析后的数据。
-
-### `toast()` / `parseJsonField()` / `parseSmartValue()`
-
-- `toast()`：右下角临时消息。
-- `parseJsonField()`：JSON 配置解析并标注是哪个字段出错。
-- `parseSmartValue()`：把编辑器中的数字、`true`、`false`、`null` 转成对应类型，普通文本保持字符串。
-
-### `navigate(page)`
-
-切换页面和导航状态，更新标题与 URL hash，并按需加载仪表盘、协议、MES 或报告数据。
-
-## 8.5 生产测试函数
-
-### `loadDashboard()`
-
-读取统计和最近报告，更新指标卡；最近报告填充到下拉框，选中后点「查看报告」打开详情。
-
-### `loadScripts()`
-
-加载启用流程，保持合理选中项，并生成生产台下拉框。
-
-### `renderProductionPicker()`
-
-渲染执行台索引：产品型号与 MES 产品主数据一致（有多少启用产品就列出多少，含未建流程的产品；已有流程但不在主数据的型号附加在末尾并标注）；测试工站显示工站主数据中的全部启用工站（产品有未绑定工站的流程时保留“不限工站”入口）；产品与工站选定后，若流程编排中已绑定该组合则直接带出测试流程（唯一匹配也显示流程下拉）。选中的测试工站即本次执行工站，随扫码/开始传入后端并写入运行与报告。
-
-### `currentProductionScript()`
-
-根据当前下拉值从 `state.scripts` 找完整脚本。
-
-### `renderTestItems(items)`
-
-统一渲染预览、运行中和已完成测试项，包括状态行颜色、实测、期望、消息、耗时和结果。
-
-### `renderPreview()`
-
-尚未开始运行时，根据选中脚本生成 PENDING 预览，显示型号、版本和当前 SN，设置开始按钮状态。
-
-### `resetConsole()`
-
-停止轮询、清空 SN/扫码/运行状态，重新启用流程选择并聚焦扫码框，为下一台产品做准备。
-
-### `scanSn()`
-
-1. 读取 SN 和流程，连同所选测试工站调用 `/api/test-runs/scan`。
-2. 展示唯一性和工位检查结果。
-3. 可以开始时启用按钮。
-4. 已有报告时提供查看入口。
-5. 工位有活动运行时恢复对应运行。
-
-### `startTest()`
-
-确认扫码状态和操作员，调用 `POST /api/test-runs`（携带所选测试工站，后端据此校验流程绑定并把工站写入运行/报告），锁定 SN 和流程选择，随后开始轮询。
-
-### `renderRun()`
-
-把后端运行状态完整反映到页面：进度、当前产品、步骤明细、运行状态、MES 状态和报告入口。
-
-### `pollRun()`
-
-运行中每 450ms 查询一次；完成后提示 PASS/FAIL 并刷新仪表盘。请求失败时退到 1500ms 后重试，避免网络短暂波动直接丢失当前运行。
-
-### `resumeRun(runId)`
-
-页面刷新或发现活动运行时恢复 SN、脚本、状态和轮询。
-
-## 8.6 低代码编辑器函数
-
-### `defaultAction(type)`
-
-为动作类型生成默认参数。例如 request 默认 AT 指令，assert 默认等于 PASS，Modbus execute 默认读保持寄存器。
-
-### `newStep(index)`
-
-生成带唯一步骤 ID、默认仿真协议、超时和 request + assert 两个动作的新步骤。
-
-### `optionTags()` / `textActionField()`
-
-生成下拉选项和动作输入框，减少重复 HTML。
-
-### `renderAction(action, si, ai, protocol)`
-
-根据动作类型动态生成不同字段：
-
-- request/send：数据、编码、保存变量。
-- receive：变量、超时、字节数。
-- execute：操作名、JSON 参数、结果变量；`protocol === "carvera"` 时改为设备操作下拉（`carveraOperations`，与 protocols.py 的 execute 分支一一对应）+ 按 `carveraParamSpecs` 渲染的结构化参数（数字/是否/枚举/文本，经 `data-param-key` 回写 params），切换操作时清空旧参数并整体重渲染；新建 execute 动作由 `defaultActionFor()` 按协议给默认值（carvera 默认 `status`）。
-- set：变量名和值。
-- assert：实际值、操作符、期望值、失败提示。
-- sleep：毫秒。
-- flash：固件名称（下拉候选来自固件仓，可手输 `${变量}`）、目标槽位、结果变量、烧录超时与擦除/校验/复位开关。
-
-`si`、`ai` 分别是步骤和动作下标，用于事件更新正确定位；`protocol` 为步骤协议，决定 execute 动作的表单形态。
-
-### `renderSteps()`
-
-渲染所有步骤卡片、上下移动、删除、协议、超时、重试、失败策略和动作列表。
-
-### `openScript()` / `renderScriptLibrary()`
-
-打开已有脚本为草稿；刷新流程库列表、元数据、JSON 和步骤编辑器。流程库按产品分组索引：启用中的产品主数据在前（含未建流程的产品，组内可一键“+ 新建”该产品流程），流程绑定但不在启用主数据中的型号附加在末尾；有流程的分组默认展开，空分组折叠。
-
-### `createNewScript(productCode)`
-
-创建未保存草稿，清空 draftId 和版本；传入产品编号时草稿直接关联该产品。
-
-### `validateScript(showSuccess)`
-
-调用后端 `/api/scripts/validate`，显示成功信息或全部字段错误，不直接保存。
-
-### `saveScript()`
-
-先校验，再按 draftId 决定 POST 新建或 PUT 更新；保存后刷新版本、流程库和生产台下拉框。
-
-### `updateActionField(element)`
-
-把输入事件写回草稿，处理数字、JSON 参数、数值区间、布尔值等类型；操作符变化时重新渲染期望字段。
-
-### `bindScriptEditor()`
-
-集中绑定新建、校验、保存、添加步骤、步骤排序、动作增删、字段输入和高级 JSON 应用事件。
-
-## 8.7 Carvera 文件下拉、手动控制与单步调试函数
-
-### `loadCarveraFileOptions(input)`
-
-带 `data-file-picker` 的文件参数输入框（play/config_and_run/download_file 的 path、list_files 目录、remove/rename 路径）聚焦时，按其目录部分请求 `/api/protocols/carvera/files`，把设备文件填入共享 `#carvera-file-options` datalist；目录选中后再次聚焦可逐级进入。React 画布编辑器复用同一 datalist（`FlowEditor.tsx` 的 `loadCarveraFileOptions()`）。
-
-### 手动控制页（`manualOpGroups` / `renderManualCommands()` / `executeManual()` / `refreshManualStatus()`）
-
-- `manualOpGroups`：全部规约指令的分组表（状态查询/加工控制/运动与原点/刀具/激光与探针/主轴与辅助/探测调平/文件管理/网络配置），参数表单复用 `carveraParamSpecs`。
-- 点动面板按当前步长对 X/Y/Z/A 发 `jog`；顶部「急停」直发 `estop`。
-- `executeManual()` 调 `/api/manual/carvera/execute`，结果经 `setManualResult()` 回显到指令行下方（存 `manualResults` 映射）并写执行日志（`downloadExecLog()` 可导出 .log），成功后刷新状态面板；进入页面开始 2 秒状态轮询，离开停止（`startManualPage()`/`stopManualPage()`）。通讯日志卡在通讯配置页，轮询随该页启停（`startProtocolPage()`/`stopProtocolPage()`）。
-- 结果格式化：`manualResultFormatters` 为 status/diagnose/model_info/sys_time_info 提供摘要格式化（提取状态、进度、坐标、刀具、主轴等主要字段，`formatUptime()` 把秒数转成可读时长），其余指令走 `formatManualResult()` 通用截断。
-
-### 单步调试（`openDebugModal()` / `startDebugRun()` / `renderDebugRun()` / `sendDebugCommand()`）
-
-流程编排工具栏「单步调试」打开弹窗：勾选断点测试项后以 `debug.breakpoints` 调 `POST /api/test-runs` 创建调试运行；轮询运行详情渲染暂停横幅、逐项状态（断点圆点）、变量快照，「继续/单步/中止」调 `POST /api/test-runs/{id}/debug`；关闭未结束的调试会先确认并中止，避免暂停的运行一直占用工位。
-
-### 工作站文件浏览弹窗（`openLocalFilePicker()` / `loadLocalFiles()` / `openParamLocalPicker()`）
-
-文件下载/上传的 `local_path` 参数旁渲染「浏览…」按钮（`localPicker: "open"|"save"` 标记在 `carveraParamSpecs`）：`open` 模式点选文件、`save` 模式进入目标文件夹后确认文件名，选中真实绝对路径回填输入框并触发既有写回委托。数据来自 `GET /api/local-files`；React 画布编辑器经 `window.PilotLocalFilePicker.open()` 复用同一弹窗。
-
-## 8.8 通讯配置函数
-
-### `loadProtocols() / selectedProtocol()`
-
-加载协议元数据、配置和驱动状态，并保持当前选中协议。
-
-### `renderProtocols()`
-
-动态生成协议导航和字段表单，同时显示完整 JSON 与驱动状态。
-
-### `collectProtocolConfig()`
-
-先解析高级 JSON，再用页面字段覆盖对应键。数字、复选框和 JSON 字段分别转换类型。
-
-### `saveProtocol(showToast)`
-
-PUT 保存当前协议，更新本地配置和 JSON 编辑器。
-
-### `testProtocol()`
-
-先保存，再调用连接测试 API；显示成功或具体驱动/连接错误。
-
-## 8.9 MES 与工位配置函数
-
-### `loadMesSettings()`
-
-并行读取 MES 和工位配置，填充页面，同时更新侧边工位和生产台默认操作员。工位策略的“工位编号”为下拉选择，候选来自工站主数据（`renderStationSettingOptions()`，同步工站后自动刷新；当前配置不在主数据中时保留并标注“已停用/不在主数据”）。
-
-### `saveMesSettings(showToast)`
-
-解析请求头和映射 JSON，并行保存 MES 与工位策略，更新本地状态。
-
-### `previewMes()`
-
-先保存配置，再请求本地预览。不会调用真实 MES。
-
-## 8.10 报告和全局事件函数
-
-### `loadReports()`
-
-按 SN、结果、MES 状态查询，渲染详情、上传和下载操作。
-
-### `viewReport(reportId)`
-
-并行读取完整报告与上传日志，显示报告摘要、逐项断言、MES 响应，以及打印、下载和上传按钮。
-
-### `uploadReport(reportId, button)`
-
-调用上传 API，防止按钮重复点击；成功后刷新报告、仪表盘和当前运行 MES 状态；失败后显示原因并恢复操作。
-
-### `closeReport()`
-
-关闭并清空报告弹窗。
-
-### `bindEvents()`
-
-统一绑定导航、扫码、F2、筛选、配置保存、报告操作、弹窗关闭和打印事件。大量按钮使用事件委托，因此动态重新渲染表格后仍然有效。
-
-### `initialize()`
-
-页面入口：
-
-1. 绑定事件并启动本地时钟。
-2. 检查后端健康状态。
-3. 并行加载流程、MES 和工位配置。
-4. 初始化生产台。
-5. 恢复活动运行。
-6. 根据 URL hash 打开对应页面。
-
-## 8.11 React Flow 复杂图形编辑器
-
-复杂画布现在使用 React + TypeScript + React Flow，源码位于 `src/testsystem/frontend`，支持五类节点：test、condition、parallel、loop 和 subflow。节点采用递归 AST，画布由 AST 生成，保存时仍使用原来的 `state.draft` 和脚本 API。
-
-### 页面区域
-
-- 节点库：拖入测试、条件、并行、循环和子流程调用。
-- React Flow 画布：条件 TRUE/FALSE 分支、并行分支汇聚、循环回边、缩放和小地图。
-- 属性检查器：编辑节点、条件、分支、循环参数、子流程输入和八类动作。
-- 子流程切换：主流程与多个可复用子流程分别编辑。
-- 步骤列表和高级 JSON：与 React 编辑器共享草稿。
-
-### React 源码职责
-
-- `FlowEditor.tsx`：React Flow 节点、Dagre 布局、拖放、子流程切换、属性检查器和全局挂载。
-- `model.ts`：v2 默认节点、不可变路径更新、插入、删除和同层重排。
-- `types.ts`：递归节点定义和界面标签。
-- `flow-editor.css`：React Flow 和检查器样式。
-
-`PilotFlowEditor.mount()` 把编辑器挂载到现有页面；`setDefinition()` 同步原页面草稿；`setFirmware()` 同步固件仓清单，烧录动作的固件字段据此给出下拉候选。React 的 `onChange` 只更新 `state.draft`，保存和编译仍由原页面负责。
-
-旧 `flow-model.js` 继续服务于传统顺序列表。旧的 `renderVisualEditor()` 和 `bindVisualEditor()` 保留为兼容代码，但默认画布由 React 接管。
-
-完整结构、执行语义、构建方式和函数说明见 [控制流与 React Flow 开发说明](CONTROL_FLOW.md)。
+- `AppModal.vue`：通用弹窗容器（Esc/遮罩关闭、锁定滚动）。
+- `ReportModal.vue`：报告详情弹窗（逐项断言、快照、MES 上传记录、打印/下载）。
+- `DebugModal.vue`：单步调试弹窗。
+- `PasswordModal.vue`：修改密码。
+- `LocalFilePicker.vue`：工作站本地文件浏览（open/save 两种模式）。
+- `CarveraDatalist.vue`：Carvera 文件路径输入框的共享 datalist 数据源。
+- `StatusBadge.vue`：状态码 → 彩色胶囊 + 中文文案。
+- `NavIcon.vue`：导航与指标卡图标（SVG path 描边风格）。
 
 ## 9. 低代码脚本完整参考
 
@@ -1849,10 +1554,9 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 1. `compiler.py` 的 `ACTION_TYPES`。
 2. `_validate_action()` 增加字段规则。
 3. `executor.py` 的 `_execute_actions()` 增加执行分支。
-4. `static/app.js` 的 `actionLabels`。
-5. `defaultAction()` 提供默认参数。
-6. `renderAction()` 提供低代码字段。
-7. 文档和端到端验证。
+4. 前端 `flow/types.ts` 的 `actionLabels`。
+5. 前端动作字段组件（`flow/ActionFields.vue`）提供低代码表单。
+6. 文档和端到端验证。
 
 不要只在执行器中增加动作而跳过编译器，否则前端无法得到明确配置错误。
 
@@ -1865,7 +1569,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 3. 实现 connect/send/receive/execute/close 中需要的接口。
 4. 注册到 `PROTOCOL_CLASSES` 和 `DRIVER_MODULES`。
 5. 把协议名加入 compiler 的 `SUPPORTED_PROTOCOLS`。
-6. 在前端 `protocolSymbols` 增加简称。
+6. 在前端 `lib/constants.ts` 的 `protocolSymbols` 增加简称。
 7. 在 `pyproject.toml` 硬件依赖中增加必要驱动。
 8. 用真实设备验证连接、超时、断线和关闭。
 
@@ -1937,7 +1641,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 - 自定义脚本创建、编辑升到 v2、执行并生成 v2 快照报告。
 - v2 条件 TRUE/FALSE、计数/while 循环、并行、子流程输出、失败继续和循环上限验证。
 - 非法子流程引用、循环调用、控制事件 FAIL 对最终报告的影响验证。
-- React 五类节点工厂、嵌套插入、不可变重排、后端编译及 React Flow 渲染初始化验证。
+- Vue 五类节点工厂、嵌套插入、不可变重排、后端编译及 Vue Flow 渲染初始化验证。
 - 条件、并行、循环和子任务专用编辑面板渲染，以及子任务递归引用检查验证。
 - 图形数据模型的步骤插入/排序、动作插入/跨项移动、边界检查和不可变性验证。
 - 实际调用前端拖放事件生成流程，再交由后端编译、执行并生成报告。

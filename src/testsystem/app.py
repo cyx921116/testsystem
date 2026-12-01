@@ -75,31 +75,49 @@ app = FastAPI(
 app.include_router(create_auth_router(auth_service))
 
 
-def _operator_allowed(method: str, path: str) -> bool:
-    """操作工权限白名单：生产必需的只读接口 + 扫码/开始测试；其余一律要求管理员。"""
-    if path in {"/api/auth/me", "/api/auth/password"}:
-        return True
-    if method == "POST" and path in {"/api/test-runs", "/api/test-runs/scan"}:
-        return True
-    if method != "GET":
-        return False
-    return any(
-        path == root or path.startswith(f"{root}/")
-        for root in (
-            "/api/dashboard",
-            "/api/scripts",
-            "/api/settings",
-            "/api/test-runs",
-            "/api/reports",
-            "/api/mes/products",
-            "/api/mes/stations",
-        )
-    )
+# 接口 → 功能映射（自上而下首条命中生效）：
+#   None   登录即可访问（多页共用的只读基础数据，如执行台的产品/工站下拉）
+#   集合   拥有任一功能即可访问（如流程文件下拉同时服务流程编排与手动控制）
+#   未命中  仅管理员（默认拒绝：新增接口不会意外暴露给非管理员）
+_FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
+    ("*", "/api/auth/me", None),
+    ("*", "/api/auth/password", None),
+    ("*", "/api/auth/users", frozenset()),  # 账号管理与功能分配：仅管理员
+    ("GET", "/api/dashboard", None),
+    ("GET", "/api/settings", None),
+    ("GET", "/api/scripts", None),
+    ("*", "/api/scripts", frozenset({"scripts"})),
+    ("GET", "/api/mes/products", None),
+    ("GET", "/api/mes/stations", None),
+    ("*", "/api/mes", frozenset({"mes"})),
+    # 扫码/开始/继续/单步调试：生产测试与流程编排（调试）共用
+    ("*", "/api/test-runs", frozenset({"production", "scripts"})),
+    ("POST", "/api/reports", frozenset({"mes"})),  # 报告重传 MES 属 MES 操作
+    ("*", "/api/reports", frozenset({"production", "reports"})),
+    ("*", "/api/manual/carvera/comm-log", frozenset({"manual", "protocols"})),
+    ("*", "/api/manual", frozenset({"manual"})),
+    ("*", "/api/protocols/carvera/files", frozenset({"manual", "scripts", "protocols"})),
+    ("*", "/api/protocols", frozenset({"protocols"})),
+    ("GET", "/api/local-files", frozenset({"manual", "scripts", "firmware", "protocols"})),
+    ("*", "/api/firmware", frozenset({"firmware"})),
+    ("*", "/api/flasher", frozenset({"firmware"})),
+    ("*", "/api/flashers", frozenset({"firmware"})),
+)
+
+
+def _required_features(method: str, path: str) -> frozenset[str] | None:
+    """返回访问接口所需的功能集合：None 登录即可；空集仅管理员；集合任一可满足。"""
+    for rule_method, root, features in _FEATURE_RULES:
+        if rule_method != "*" and rule_method != method:
+            continue
+        if path == root or path.startswith(f"{root}/"):
+            return features
+    return frozenset()
 
 
 @app.middleware("http")
 async def authenticate_request(request: Request, call_next: Any) -> Any:
-    """认证与授权中间件：解析会话 Cookie，未登录 401，操作工越权 403。"""
+    """认证与授权中间件：解析会话 Cookie，未登录 401，无功能权限 403。"""
     path = request.url.path
     if not (path == "/api" or path.startswith("/api/")) or path in {"/api/health", "/api/auth/login", "/api/auth/logout"}:
         return await call_next(request)
@@ -107,8 +125,10 @@ async def authenticate_request(request: Request, call_next: Any) -> Any:
     if user is None:
         return JSONResponse(status_code=401, content={"detail": "登录已失效，请重新登录"})
     request.state.user = user
-    if user["role"] != "admin" and not _operator_allowed(request.method, path):
-        return JSONResponse(status_code=403, content={"detail": "操作工仅可执行测试和查看测试结果"})
+    if user["role"] != "admin":
+        required = _required_features(request.method, path)
+        if required is not None and not required.intersection(user["features"]):
+            return JSONResponse(status_code=403, content={"detail": "没有该功能的访问权限，请联系管理员分配"})
     return await call_next(request)
 
 
@@ -993,9 +1013,9 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     definition = json.loads(script["definition_json"])
     debug_breakpoints: list[str] | None = None
     if payload.debug is not None:
-        # 单步调试：仅管理员、仅 v1 步骤式流程；调试运行不生成报告、不计复测次数
-        if request.state.user["role"] != "admin":
-            raise HTTPException(403, "单步调试仅管理员可用")
+        # 单步调试：需流程编排功能、仅 v1 步骤式流程；调试运行不生成报告、不计复测次数
+        if "scripts" not in request.state.user["features"]:
+            raise HTTPException(403, "单步调试需要流程编排功能权限")
         if definition.get("schema_version", 1) != 1:
             raise HTTPException(422, "单步调试暂仅支持步骤式（v1）流程")
         raw_breakpoints = payload.debug.get("breakpoints", [])

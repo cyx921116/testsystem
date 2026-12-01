@@ -1,28 +1,21 @@
 import { fileURLToPath, URL } from "node:url";
-import react from "@vitejs/plugin-react";
+import vue from "@vitejs/plugin-vue";
 import { defineConfig } from "vite";
 
 const projectRoot = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig({
   root: `${projectRoot}src/testsystem/frontend`,
-  plugins: [react()],
-  define: {
-    "process.env.NODE_ENV": JSON.stringify("production"),
-  },
+  base: "/static/",
+  plugins: [vue()],
   build: {
     outDir: `${projectRoot}src/testsystem/static`,
-    emptyOutDir: false,
-    lib: {
-      entry: `${projectRoot}src/testsystem/frontend/FlowEditor.tsx`,
-      name: "PilotFlowEditor",
-      formats: ["iife"],
-      fileName: () => "flow-editor.js",
-    },
-    rollupOptions: {
-      output: {
-        assetFileNames: "flow-editor.css",
-      },
+    emptyOutDir: true,
+    chunkSizeWarningLimit: 1200,
+  },
+  server: {
+    proxy: {
+      "/api": "http://127.0.0.1:8000",
     },
   },
 });

@@ -1,4 +1,4 @@
-"""认证与账号权限：口令哈希、签名会话 Cookie、角色（管理员/操作工）与账号管理 API。
+"""认证与账号权限：口令哈希、签名会话 Cookie、角色（管理员/工程师/操作工）与账号管理 API。
 
 安全设计：
 - 口令使用 PBKDF2-HMAC-SHA256（24 万次迭代 + 随机盐）存储，永不保存明文；
@@ -7,7 +7,9 @@
 - 令牌携带 ``session_version``，改密/重置/停用时递增版本号，旧令牌立即失效；
 - 每次服务启动轮换签名密钥（auth_secret），重启后所有已签发 Cookie 失效，
   强制全员重新登录（产线共用终端的安全策略）；
-- 角色仅 admin / operator 两种，接口级权限由 app.py 的认证中间件统一裁决。
+- 角色分 admin / engineer / operator 三种：admin 拥有全部功能与账号管理；
+  engineer / operator 的功能（页面模块）由管理员按账号分配（users.features），
+  未分配时按角色默认功能生效，接口级裁决由 app.py 的认证中间件统一执行。
 """
 from __future__ import annotations
 
@@ -33,7 +35,25 @@ if TYPE_CHECKING:
 SESSION_COOKIE = "pilot_session"          # 会话 Cookie 名称
 SESSION_SECONDS = 12 * 60 * 60            # 会话有效期：12 小时
 USERNAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{1,31}$")
-ROLES = {"admin", "operator"}
+ROLES = {"admin", "engineer", "operator"}
+
+#: 可分配的功能（页面模块）目录：键与前端导航/中间件裁决共用，账号权限页不开放分配
+FEATURES: dict[str, str] = {
+    "production": "生产测试",
+    "scripts": "流程编排",
+    "protocols": "通讯配置",
+    "manual": "手动控制",
+    "firmware": "固件烧录",
+    "mes": "MES 集成",
+    "reports": "报告中心",
+}
+
+#: 各角色的默认功能（users.features 为 NULL 时生效）：操作工保持最小生产闭环，
+#: 工程师默认开放技术调试类功能（不含 MES 集成与账号管理）
+ROLE_DEFAULT_FEATURES: dict[str, list[str]] = {
+    "operator": ["production", "reports"],
+    "engineer": ["production", "reports", "scripts", "protocols", "manual", "firmware"],
+}
 
 
 def _b64encode(value: bytes) -> str:
@@ -93,11 +113,22 @@ class AuthService:
         return str(secret).encode("utf-8")
 
     def _public_user(self, row: Any) -> dict[str, Any]:
-        """输出给前端的用户信息（剔除口令哈希、盐、会话版本等敏感字段）。"""
+        """输出给前端的用户信息（剔除口令哈希、盐、会话版本等敏感字段）。
+
+        features 为生效功能列表：admin 恒为全部功能；其余角色取 users.features
+        （JSON 数组），未分配（NULL）时回退到角色默认功能。
+        """
+        if row["role"] == "admin":
+            features = list(FEATURES)
+        elif row["features"]:
+            features = [key for key in json.loads(row["features"]) if key in FEATURES]
+        else:
+            features = list(ROLE_DEFAULT_FEATURES.get(row["role"], []))
         return {
             "username": row["username"],
             "display_name": row["display_name"],
             "role": row["role"],
+            "features": features,
             "enabled": bool(row["enabled"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -151,8 +182,26 @@ class AuthService:
         """账号列表（管理员按角色+用户名排序）。"""
         return [self._public_user(row) for row in self.db.all("SELECT * FROM users ORDER BY role, username")]
 
-    def create_user(self, username: str, display_name: str, role: str, password: str) -> dict[str, Any]:
-        """创建账号：校验用户名格式、显示名、角色与口令强度；重名返回 409。"""
+    @staticmethod
+    def _validate_features(features: list[str]) -> list[str]:
+        """校验功能分配列表：键必须在功能目录内；去重并保持目录顺序。"""
+        unknown = [key for key in features if key not in FEATURES]
+        if unknown:
+            raise HTTPException(422, f"未知功能：{'、'.join(unknown)}")
+        return [key for key in FEATURES if key in features]
+
+    def create_user(
+        self,
+        username: str,
+        display_name: str,
+        role: str,
+        password: str,
+        features: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """创建账号：校验用户名格式、显示名、角色与口令强度；重名返回 409。
+
+        features 为 None 时按角色默认功能；显式传入（含空列表）则按分配值存储。
+        """
         username = username.strip()
         display_name = display_name.strip()
         if not USERNAME_PATTERN.fullmatch(username):
@@ -160,19 +209,34 @@ class AuthService:
         if not display_name or len(display_name) > 64:
             raise HTTPException(422, "显示名称不能为空且不能超过 64 个字符")
         if role not in ROLES:
-            raise HTTPException(422, "角色仅支持 admin 或 operator")
+            raise HTTPException(422, "角色仅支持 admin、engineer 或 operator")
         _validate_password(password)
         if self.db.one("SELECT 1 FROM users WHERE username = ?", (username,)):
             raise HTTPException(409, "用户名已存在")
+        stored_features = None if features is None or role == "admin" else json_dumps(self._validate_features(features))
         salt = secrets.token_hex(16)
         now = utc_now()
         self.db.execute(
-            "INSERT INTO users(username, display_name, role, password_salt, password_hash, enabled, "
-            "session_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?)",
-            (username, display_name, role, salt, _password_hash(password, salt), now, now),
+            "INSERT INTO users(username, display_name, role, features, password_salt, password_hash, enabled, "
+            "session_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)",
+            (username, display_name, role, stored_features, salt, _password_hash(password, salt), now, now),
         )
         row = self.db.one("SELECT * FROM users WHERE username = ?", (username,))
         return self._public_user(row)
+
+    def set_features(self, username: str, features: list[str]) -> dict[str, Any]:
+        """管理员为工程师/操作工分配功能：立即生效（中间件逐请求读取用户功能）。"""
+        row = self.db.one("SELECT * FROM users WHERE username = ?", (username,))
+        if row is None:
+            raise HTTPException(404, "用户不存在")
+        if row["role"] == "admin":
+            raise HTTPException(422, "管理员拥有全部功能，无需分配")
+        validated = self._validate_features(features)
+        self.db.execute(
+            "UPDATE users SET features = ?, updated_at = ? WHERE username = ?",
+            (json_dumps(validated), utc_now(), username),
+        )
+        return self._public_user(self.db.one("SELECT * FROM users WHERE username = ?", (username,)))
 
     def set_enabled(self, username: str, enabled: bool, current_username: str) -> dict[str, Any]:
         """启用/停用账号：不能停用自己，且至少保留一个可用管理员；变更后旧会话失效。"""
@@ -225,6 +289,12 @@ class UserPayload(BaseModel):
     display_name: str = Field(min_length=1, max_length=64)
     role: str
     password: str = Field(min_length=8, max_length=128)
+    # 功能分配（可选）：缺省按角色默认功能；仅对 engineer/operator 生效
+    features: list[str] | None = None
+
+
+class FeaturesPayload(BaseModel):
+    features: list[str] = Field(max_length=32)
 
 
 class EnabledPayload(BaseModel):
@@ -294,9 +364,21 @@ def create_auth_router(service: AuthService) -> APIRouter:
     def users() -> list[dict[str, Any]]:
         return service.list_users()
 
+    @router.get("/features")
+    def features() -> dict[str, Any]:
+        """可分配功能目录与各角色默认功能（账号权限页的功能勾选项数据源）。"""
+        return {
+            "features": [{"key": key, "label": label} for key, label in FEATURES.items()],
+            "role_defaults": ROLE_DEFAULT_FEATURES,
+        }
+
     @router.post("/users", status_code=201)
     def create_user(payload: UserPayload) -> dict[str, Any]:
-        return service.create_user(payload.username, payload.display_name, payload.role, payload.password)
+        return service.create_user(payload.username, payload.display_name, payload.role, payload.password, payload.features)
+
+    @router.put("/users/{username}/features")
+    def set_features(username: str, payload: FeaturesPayload) -> dict[str, Any]:
+        return service.set_features(username, payload.features)
 
     @router.put("/users/{username}/enabled")
     def set_enabled(username: str, payload: EnabledPayload, request: Request) -> dict[str, Any]:

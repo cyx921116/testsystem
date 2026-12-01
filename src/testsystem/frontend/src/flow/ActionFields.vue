@@ -1,0 +1,268 @@
+<script setup lang="ts">
+/** 动作字段表单：按动作类型渲染对应参数项（通讯、延时、固件烧录、Carvera 设备等）。 */
+import { computed } from "vue";
+import { carveraOperations, carveraParamSpecs } from "../lib/constants";
+import type { CarveraParamSpec } from "../lib/constants";
+import { loadCarveraFileOptions } from "../stores/carveraFiles";
+import { openLocalFilePicker } from "../stores/modals";
+import { data } from "../stores/data";
+import DecimalListInput from "./DecimalListInput.vue";
+import AssertionFields from "./AssertionFields.vue";
+import JsonField from "./JsonField.vue";
+import { createAction } from "./model";
+import type { Action, Assertion } from "./types";
+import { actionLabels } from "./types";
+
+/** 动作参数编辑表单：按动作类型渲染对应字段；Modbus/J-Link/Carvera 的 execute 提供结构化参数。 */
+const props = defineProps<{ action: Action; protocol?: string }>();
+const emit = defineEmits<{ change: [action: Action] }>();
+
+const firmware = computed(() => data.firmware);
+const params = computed<Record<string, unknown>>(() => (props.action.params || {}) as Record<string, unknown>);
+const operation = computed(() => String(props.action.operation || ""));
+const assertion = computed(() => props.action as unknown as Assertion);
+
+function update(patch: Partial<Action>) {
+  emit("change", { ...props.action, ...patch });
+}
+
+function updateParam(key: string, value: unknown) {
+  update({ params: { ...params.value, [key]: value } });
+}
+
+function onTypeChange(event: Event) {
+  emit("change", createAction((event.target as HTMLSelectElement).value, props.protocol));
+}
+
+function onOperationChange(event: Event) {
+  update({ operation: (event.target as HTMLSelectElement).value, params: {} });
+}
+
+function inputValue(event: Event): string {
+  return (event.target as HTMLInputElement).value;
+}
+
+function numberOrEmpty(event: Event): unknown {
+  const text = inputValue(event);
+  return text === "" ? "" : Number(text);
+}
+
+/** 输入文本智能转型：纯十进制数字转 Number，其余保持字符串。 */
+function decimalOrText(text: string): unknown {
+  const trimmed = text.trim();
+  return /^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : text;
+}
+
+// execute 动作的设备操作选项（Modbus / J-Link / Carvera），与 protocols.py 的执行分支一一对应
+const modbusOperations: Record<string, string> = {
+  read_holding_registers: "读保持寄存器",
+  read_input_registers: "读输入寄存器",
+  read_coils: "读线圈",
+  read_discrete_inputs: "读离散输入",
+  write_register: "写单个寄存器",
+  write_coil: "写单个线圈",
+};
+const jlinkOperations: Record<string, string> = {
+  read_memory: "读内存",
+  write_memory: "写内存",
+  read_register: "读寄存器",
+  write_register: "写寄存器",
+  reset: "复位",
+  halt: "暂停",
+  go: "运行",
+};
+const operationOptions = computed<Record<string, string>>(() =>
+  props.protocol === "modbus" ? modbusOperations : props.protocol === "jlink" ? jlinkOperations : carveraOperations);
+
+/** 「浏览…」：打开工作站文件弹窗选择本地路径回填；选本地文件而设备路径为空时自动带出 /sd/gcodes/<文件名>。 */
+function openPicker(spec: CarveraParamSpec) {
+  const devicePath = String(params.value.path ?? "");
+  const fileName = (devicePath || String(params.value[spec.key] ?? "")).split(/[\\/]/).filter(Boolean).pop() || "download.nc";
+  openLocalFilePicker({
+    mode: spec.localPicker || "open",
+    current: String(params.value[spec.key] ?? ""),
+    fileName,
+    onPick: (path) => {
+      const patch: Record<string, unknown> = { ...params.value, [spec.key]: path };
+      if (spec.key === "local_path" && !String(params.value.path ?? "").trim()) {
+        patch.path = `/sd/gcodes/${path.split(/[\\/]/).filter(Boolean).pop()}`;
+      }
+      update({ params: patch });
+    },
+  });
+}
+</script>
+
+<template>
+  <label class="pilot-field">
+    <span>动作类型</span>
+    <select :value="action.type" @change="onTypeChange">
+      <option v-for="(label, key) in actionLabels" :key="key" :value="key">{{ label }}</option>
+    </select>
+  </label>
+
+  <template v-if="['request', 'send'].includes(action.type)">
+    <label class="pilot-field">
+      <span>十进制数据 / 文本指令 / 变量</span>
+      <textarea rows="2" inputmode="decimal" :value="String(action.data ?? '')" @input="update({ data: inputValue($event) })" />
+      <small class="pilot-field-hint">数值只填十进制，多个数值用逗号分隔；数据类型、字节序和缩放由当前协议配置统一决定。</small>
+    </label>
+    <label v-if="action.type === 'request'" class="pilot-field">
+      <span>响应保存为</span>
+      <input :value="String(action.save_as ?? '')" @input="update({ save_as: inputValue($event) })">
+      <small class="pilot-field-hint">后续动作通过 ${变量名} 使用此响应</small>
+    </label>
+  </template>
+
+  <template v-if="action.type === 'receive'">
+    <label class="pilot-field"><span>响应保存为</span><input :value="String(action.save_as ?? '')" @input="update({ save_as: inputValue($event) })"></label>
+    <div class="pilot-field-grid">
+      <label class="pilot-field"><span>超时 ms</span><input type="number" min="1" :value="Number(action.timeout_ms || 1000)" @input="update({ timeout_ms: Number(inputValue($event)) })"></label>
+      <label class="pilot-field"><span>字节数</span><input type="number" min="1" :value="Number(action.size || 4096)" @input="update({ size: Number(inputValue($event)) })"></label>
+    </div>
+  </template>
+
+  <template v-if="action.type === 'execute'">
+    <label class="pilot-field">
+      <span>设备操作</span>
+      <select v-if="['modbus', 'jlink', 'carvera'].includes(protocol || '')" :value="operation" @change="onOperationChange">
+        <option v-for="(label, key) in operationOptions" :key="key" :value="key">{{ label }}</option>
+      </select>
+      <input v-else :value="operation" @input="update({ operation: inputValue($event) })">
+    </label>
+
+    <template v-if="protocol === 'modbus'">
+      <label v-if="['read_holding_registers', 'read_input_registers', 'read_coils', 'read_discrete_inputs', 'write_register', 'write_coil'].includes(operation)" class="pilot-field">
+        <span>寄存器地址（十进制）</span><input type="number" step="any" :value="String(params.address ?? '')" @input="updateParam('address', numberOrEmpty($event))">
+      </label>
+      <label v-if="['read_holding_registers', 'read_input_registers', 'read_coils', 'read_discrete_inputs'].includes(operation)" class="pilot-field">
+        <span>读取数量</span><input type="number" step="any" :value="String(params.count ?? '')" @input="updateParam('count', numberOrEmpty($event))">
+      </label>
+      <label v-if="operation === 'write_register'" class="pilot-field">
+        <span>写入值（十进制）</span><input type="number" step="any" :value="String(params.value ?? '')" @input="updateParam('value', numberOrEmpty($event))">
+      </label>
+      <label v-if="operation === 'write_coil'" class="pilot-field">
+        <span>线圈值</span>
+        <select :value="String(params.value === true ? 1 : params.value === false ? 0 : params.value ?? 0)" @change="updateParam('value', Number(inputValue($event)))">
+          <option value="0">0 · 断开</option><option value="1">1 · 闭合</option>
+        </select>
+      </label>
+    </template>
+
+    <template v-if="protocol === 'jlink'">
+      <label v-if="['read_memory', 'write_memory'].includes(operation)" class="pilot-field">
+        <span>内存地址（十进制）</span><input type="number" step="any" :value="String(params.address ?? '')" @input="updateParam('address', numberOrEmpty($event))">
+      </label>
+      <label v-if="operation === 'read_memory'" class="pilot-field">
+        <span>读取字节数</span><input type="number" step="any" :value="String(params.size ?? '')" @input="updateParam('size', numberOrEmpty($event))">
+      </label>
+      <label v-if="operation === 'write_memory'" class="pilot-field">
+        <span>写入字节（十进制）</span><DecimalListInput :value="params.data" @change="(value) => updateParam('data', value)" />
+      </label>
+      <label v-if="['read_register', 'write_register'].includes(operation)" class="pilot-field">
+        <span>寄存器编号（十进制）</span><input type="number" step="any" :value="String(params.register ?? '')" @input="updateParam('register', numberOrEmpty($event))">
+      </label>
+      <label v-if="operation === 'write_register'" class="pilot-field">
+        <span>写入值（十进制）</span><input type="number" step="any" :value="String(params.value ?? '')" @input="updateParam('value', numberOrEmpty($event))">
+      </label>
+    </template>
+
+    <template v-if="protocol === 'carvera'">
+      <template v-for="spec in carveraParamSpecs[operation] || []" :key="spec.key">
+        <label v-if="spec.number" class="pilot-field">
+          <span>{{ spec.label }}</span>
+          <input type="number" step="any" :value="String(params[spec.key] ?? '')" @input="updateParam(spec.key, numberOrEmpty($event))">
+        </label>
+        <label v-else-if="spec.bool" class="pilot-field">
+          <span>{{ spec.label }}</span>
+          <select :value="String(params[spec.key] === true || (params[spec.key] === undefined && spec.boolDefault) ? 1 : 0)" @change="updateParam(spec.key, inputValue($event) === '1')">
+            <option value="1">是</option><option value="0">否</option>
+          </select>
+        </label>
+        <label v-else-if="spec.options" class="pilot-field">
+          <span>{{ spec.label }}</span>
+          <select :value="String(params[spec.key] ?? spec.options[0].value)" @change="updateParam(spec.key, inputValue($event))">
+            <option v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+          </select>
+        </label>
+        <label v-else class="pilot-field">
+          <span>{{ spec.label }}</span>
+          <span v-if="spec.localPicker" class="local-pick-wrap">
+            <input :value="String(params[spec.key] ?? '')" @input="updateParam(spec.key, inputValue($event))">
+            <button type="button" class="pilot-secondary-button local-pick-btn" @click="openPicker(spec)">浏览…</button>
+          </span>
+          <input
+            v-else
+            :list="spec.picker ? 'carvera-file-options' : undefined"
+            :value="String(params[spec.key] ?? '')"
+            @focus="spec.picker && loadCarveraFileOptions(spec.picker, inputValue($event))"
+            @input="updateParam(spec.key, inputValue($event))"
+          >
+        </label>
+      </template>
+      <label v-if="operation === 'list_files'" class="pilot-field">
+        <span>详细列表</span>
+        <select :value="String(params.detailed === false ? 0 : 1)" @change="updateParam('detailed', inputValue($event) === '1')">
+          <option value="1">是（含大小与日期）</option><option value="0">否（仅名称）</option>
+        </select>
+      </label>
+    </template>
+
+    <label v-if="!['modbus', 'jlink', 'carvera'].includes(protocol || '')" class="pilot-field">
+      <span>操作参数（十进制 JSON）</span>
+      <JsonField :value="params" @change="(value) => update({ params: value })" />
+    </label>
+    <label class="pilot-field"><span>结果保存为</span><input :value="String(action.save_as ?? '')" @input="update({ save_as: inputValue($event) })"></label>
+  </template>
+
+  <template v-if="action.type === 'set'">
+    <label class="pilot-field"><span>变量名</span><input :value="String(action.variable ?? '')" @input="update({ variable: inputValue($event) })"></label>
+    <label class="pilot-field"><span>十进制数值 / 文本 / 变量</span><input :value="String(action.value ?? '')" @input="update({ value: decimalOrText(inputValue($event)) })"></label>
+  </template>
+
+  <AssertionFields v-if="action.type === 'assert'" :value="assertion" @change="(value) => emit('change', { ...value, type: 'assert' })" />
+
+  <label v-if="action.type === 'sleep'" class="pilot-field">
+    <span>延时 ms</span>
+    <input type="number" min="0" :value="Number(action.duration_ms || 0)" @input="update({ duration_ms: Number(inputValue($event)) })">
+  </label>
+
+  <template v-if="action.type === 'flash'">
+    <label class="pilot-field">
+      <span>固件</span>
+      <input
+        list="pilot-firmware-options"
+        :placeholder="firmware.length ? '选择或输入固件名称' : '固件仓为空，请先在“固件烧录”页面登记'"
+        :value="String(action.firmware ?? '')"
+        @input="update({ firmware: inputValue($event) })"
+      >
+      <datalist id="pilot-firmware-options">
+        <option v-for="item in firmware" :key="item.name" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }}</option>
+      </datalist>
+      <small class="pilot-field-hint">候选来自“固件烧录”页面登记的固件仓；也可填 ${变量} 在运行时解析。</small>
+    </label>
+    <div class="pilot-field-grid">
+      <label class="pilot-field"><span>目标槽位（可选）</span><input :value="String(action.target ?? '')" @input="update({ target: inputValue($event) })"></label>
+      <label class="pilot-field">
+        <span>结果保存为</span>
+        <input :value="String(action.save_as ?? '')" @input="update({ save_as: inputValue($event) })">
+        <small class="pilot-field-hint">保存烧录结果，可断言 ${变量.ok} 判定烧录是否成功</small>
+      </label>
+    </div>
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>烧录超时 ms</span>
+        <input type="number" min="1" :value="Number((action.options as Record<string, unknown>)?.timeout_ms ?? 60000)" @input="update({ options: { ...((action.options || {}) as Record<string, unknown>), timeout_ms: Number(inputValue($event)) } })">
+      </label>
+      <label v-for="key in ['erase', 'verify', 'reset']" :key="key" class="pilot-field">
+        <span>{{ { erase: '烧录前擦除', verify: '烧录后校验', reset: '烧录后复位' }[key] }}</span>
+        <select
+          :value="String(((action.options || {}) as Record<string, unknown>)[key] ?? true)"
+          @change="update({ options: { ...((action.options || {}) as Record<string, unknown>), [key]: inputValue($event) === 'true' } })"
+        >
+          <option value="true">是</option><option value="false">否</option>
+        </select>
+      </label>
+    </div>
+  </template>
+</template>
