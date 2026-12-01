@@ -54,7 +54,7 @@ const state = {
 const pageMeta = {
   production: ["生产测试", "扫描产品 SN，执行测试并绑定唯一报告"],
   scripts: ["流程编排", "低代码编辑测试逻辑，后端统一编译执行"],
-  protocols: ["通讯配置", "管理串口、总线、网络与调试器连接"],
+  protocols: ["通讯配置", "管理串口、总线、网络与调试器连接，页底查看 Carvera 通讯日志"],
   manual: ["手动控制", "Carvera 设备指令面板：状态监控与全部规约指令"],
   firmware: ["固件烧录", "登记固件入仓，选择烧录后端并验证连接"],
   mes: ["MES 集成", "配置报告报文、接口与工位上传策略"],
@@ -196,7 +196,7 @@ function navigate(page) {
   // 切回生产页时刷新流程列表与主数据，保证编排页新建/停用的流程和 MES 同步的产品即时反映到执行台索引
   if (page === "production") { loadDashboard(); loadMasterData(); loadScripts().then(renderPreview); }
   if (page === "scripts") { renderScriptLibrary(); loadFirmware(); loadMasterData(); }
-  if (page === "protocols") loadProtocols();
+  if (page === "protocols") { loadProtocols(); startProtocolPage(); } else stopProtocolPage();
   if (page === "manual") startManualPage(); else stopManualPage();
   if (page === "firmware") loadFirmware();
   if (page === "mes") { loadMesSettings(); loadMasterData(); }
@@ -2110,6 +2110,8 @@ const manualOpGroups = [
 
 let manualPollTimer = null;
 let manualActiveTab = manualOpGroups[0].title;
+/** 各指令最近一次执行结果（key=操作名），切换页签/搜索重绘后仍保留展示。 */
+const manualResults = {};
 
 /** 进入手动控制页：渲染一次指令面板并开始状态轮询；离开页面停止轮询。 */
 function startManualPage() {
@@ -2125,6 +2127,21 @@ function startManualPage() {
 function stopManualPage() {
   clearInterval(manualPollTimer);
   manualPollTimer = null;
+}
+
+/** 通讯日志已移至通讯配置页：进入该页开始 2 秒轮询（折叠时暂停），离开停止。 */
+let protocolPollTimer = null;
+function startProtocolPage() {
+  loadCommLog();
+  clearInterval(protocolPollTimer);
+  protocolPollTimer = setInterval(() => {
+    if (!$("#manual-comm-card").classList.contains("collapsed")) loadCommLog();
+  }, 2000);
+}
+
+function stopProtocolPage() {
+  clearInterval(protocolPollTimer);
+  protocolPollTimer = null;
 }
 
 /** 渲染点动/快捷操作、分组页签与当前指令列表。 */
@@ -2169,12 +2186,17 @@ function renderManualCommandList() {
     </section>`).join("") : '<p class="empty-row">没有匹配的指令</p>';
 }
 
+/** 单条指令行：标签 + 参数表单 + 执行按钮，行下方为最近一次执行结果区（重绘时从 manualResults 恢复）。 */
 function manualCommandRow(op) {
   const fields = (carveraParamSpecs[op] || []).map((spec) => manualParamField(spec)).join("");
+  const last = manualResults[op];
   return `<div class="manual-command" data-manual-row="${escapeHtml(op)}">
-    <span class="manual-command-label" title="${escapeHtml(op)}">${escapeHtml(carveraOperations[op] || op)}</span>
-    <span class="manual-command-fields">${fields}</span>
-    <button class="btn btn-small btn-secondary" data-manual-run="${escapeHtml(op)}">执行</button>
+    <div class="manual-command-main">
+      <span class="manual-command-label" title="${escapeHtml(op)}">${escapeHtml(carveraOperations[op] || op)}</span>
+      <span class="manual-command-fields">${fields}</span>
+      <button class="btn btn-small btn-secondary" data-manual-run="${escapeHtml(op)}">执行</button>
+    </div>
+    <div class="manual-command-result ${last ? last.kind : ""}" data-manual-result="${escapeHtml(op)}"${last ? "" : " hidden"}>${last ? escapeHtml(last.text) : ""}</div>
   </div>`;
 }
 
@@ -2206,19 +2228,32 @@ function collectManualParams(op) {
   return params;
 }
 
-/** 执行一条手动指令：toast 即时反馈结果（自动消失），完整记录写入底部执行日志，随后刷新状态面板。 */
+/** 执行一条手动指令：结果回显在指令行下方并写入执行日志，toast 即时反馈，随后刷新状态面板。 */
 async function executeManual(op, params) {
   const label = carveraOperations[op] || op;
+  setManualResult(op, "执行中…", "pending");
   try {
     const data = await api("/api/manual/carvera/execute", { method: "POST", body: { operation: op, params } });
-    const result = formatManualResult(data.result);
+    const result = (manualResultFormatters[op] || formatManualResult)(data.result);
+    setManualResult(op, result, "ok");
     manualLog(`${label} ${formatManualParams(params)}\n→ ${result}`, "ok");
     toast(`${label} → ${result.length > 60 ? `${result.slice(0, 60)}…` : result}`, "success");
     refreshManualStatus();
   } catch (error) {
+    setManualResult(op, `失败：${error.message}`, "error");
     manualLog(`${label} ${formatManualParams(params)}\n→ 失败：${error.message}`, "error");
     toast(`${label} 失败：${error.message}`, "error");
   }
+}
+
+/** 回显指令结果到对应行（指令行可能因切换页签未渲染，仅存结果映射，重绘时恢复）。 */
+function setManualResult(op, text, kind) {
+  manualResults[op] = { text, kind };
+  const element = $(`[data-manual-result="${op}"]`);
+  if (!element) return;
+  element.textContent = text;
+  element.className = `manual-command-result ${kind}`;
+  element.hidden = false;
 }
 
 function formatManualParams(params) {
@@ -2235,12 +2270,128 @@ function formatManualResult(result) {
   return text.length > 300 ? `${text.slice(0, 300)} …` : text;
 }
 
+/** 「状态与查询」结构化应答的摘要格式化：行内回显主要信息，完整 JSON 看左侧状态面板/执行日志 toast。 */
+const manualResultFormatters = {
+  status: formatStatusSummary,
+  diagnose: formatDiagnoseSummary,
+  model_info: formatModelSummary,
+  sys_time_info: formatSysTimeSummary,
+};
+
+function formatOnOff(value) {
+  return value ? "开" : "关";
+}
+
+/** 状态查询 → 状态 · 进度 · 工件坐标 · 刀具/主轴/进给/激光/探针 摘要。 */
+function formatStatusSummary(status) {
+  if (!status || typeof status !== "object") return formatManualResult(status);
+  const parts = [status.state || "—"];
+  if (status.progress) {
+    const progress = status.progress;
+    parts.push(`进度 ${progress.percent ?? 0}% · 第 ${progress.line ?? 0} 行 · 剩余 ${progress.remaining_s ?? 0}s`);
+  }
+  if (Array.isArray(status.wpos)) {
+    const axis = (index) => Number(status.wpos[index] ?? 0).toFixed(3);
+    parts.push(`工件坐标 X${axis(0)} Y${axis(1)} Z${axis(2)}`);
+  }
+  if (status.tool) parts.push(`刀具 T${status.tool.number ?? "—"}`);
+  if (status.spindle) parts.push(`主轴 ${status.spindle.current ?? 0} rpm（${status.spindle.override ?? 100}%）`);
+  if (status.feed) parts.push(`进给倍率 ${status.feed.override ?? 100}%`);
+  if (status.laser) parts.push(`激光 ${status.laser.mode ? (status.laser.on ? "输出中" : "模式开") : "关"}`);
+  if (status.probe_voltage !== undefined) parts.push(`探针 ${status.probe_voltage} V`);
+  if (status.halt_reason) parts.push(`停机原因 ${status.halt_reason}`);
+  return parts.join(" ｜ ");
+}
+
+/** 诊断查询 → 主轴/激光/集尘/风扇/灯/急停/WiFi 信号 摘要。 */
+function formatDiagnoseSummary(diag) {
+  if (!diag || typeof diag !== "object") return formatManualResult(diag);
+  const parts = [];
+  if (diag.spindle) parts.push(`主轴 ${formatOnOff(diag.spindle.on)}${diag.spindle.rpm != null ? ` ${diag.spindle.rpm} rpm` : ""}`);
+  if (diag.laser) parts.push(`激光 ${formatOnOff(diag.laser.on)}${diag.laser.power != null && diag.laser.on ? ` ${diag.laser.power}%` : ""}`);
+  if (diag.vacuum) parts.push(`集尘 ${formatOnOff(diag.vacuum.on)}`);
+  if (diag.fan) parts.push(`风扇 ${formatOnOff(diag.fan.on)}`);
+  if (diag.misc) parts.push(`灯 ${formatOnOff(diag.misc.light)} · 蜂鸣 ${formatOnOff(diag.misc.beep)}`);
+  if (diag.estop !== undefined) parts.push(`急停 ${diag.estop ? "已触发" : "正常"}`);
+  if (diag.rssi !== undefined) parts.push(`WiFi ${diag.rssi} dBm`);
+  return parts.length ? parts.join(" ｜ ") : formatManualResult(diag);
+}
+
+/** 机型查询 → 机型 · 类型 · 设置码 · 探针地址 · 状态 摘要。 */
+function formatModelSummary(info) {
+  if (!info || typeof info !== "object") return formatManualResult(info);
+  const parts = [info.model || "—"];
+  if (info.type_code !== undefined) parts.push(`类型 ${info.type_code}`);
+  if (info.config_code !== undefined) parts.push(`设置码 ${info.config_code}`);
+  if (info.probe_address !== undefined) parts.push(`探针地址 ${info.probe_address}`);
+  if (info.state) parts.push(`状态 ${info.state}`);
+  return parts.join(" ｜ ");
+}
+
+/** 运行时间查询 → 首次开机时间与累计时长摘要。 */
+function formatSysTimeSummary(info) {
+  if (!info || typeof info !== "object") return formatManualResult(info);
+  const parts = [];
+  if (info.first_power_on) parts.push(`首次开机 ${info.first_power_on}`);
+  if (info.total_power_on !== undefined) parts.push(`累计开机 ${formatUptime(info.total_power_on)}`);
+  if (info.total_running !== undefined) parts.push(`累计加工 ${formatUptime(info.total_running)}`);
+  return parts.length ? parts.join(" ｜ ") : formatManualResult(info);
+}
+
+/** 秒数 → 可读时长（如 2 天 3 小时 / 5 分钟 / 42 秒）；与 formatDuration（毫秒）区分。 */
+function formatUptime(seconds) {
+  const total = Number(seconds) || 0;
+  if (total >= 86400) return `${Math.floor(total / 86400)} 天 ${Math.floor((total % 86400) / 3600)} 小时`;
+  if (total >= 3600) return `${Math.floor(total / 3600)} 小时 ${Math.floor((total % 3600) / 60)} 分钟`;
+  if (total >= 60) return `${Math.floor(total / 60)} 分钟`;
+  return `${total} 秒`;
+}
+
 /** 追加一条执行日志（最多保留 200 行，新的在顶部）；日志卡不自动弹出，即时反馈走 toast。 */
 function manualLog(text, kind) {
   const log = $("#manual-log");
   const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
   const prefix = kind === "error" ? "✕" : "✓";
   log.textContent = `[${time}] ${prefix} ${text}\n\n${log.textContent}`.split("\n").slice(0, 400).join("\n");
+}
+
+/** 拉取并渲染通讯调试日志（最新在顶部；TX/RX/EVT/ERR + 可选 hex 明细行）。 */
+async function loadCommLog() {
+  try {
+    const data = await api("/api/manual/carvera/comm-log?limit=200");
+    const lines = data.entries.slice().reverse().map((entry) => {
+      const head = `[${entry.time}] ${String(entry.direction).padEnd(3)} ${entry.summary}`;
+      return entry.detail ? `${head}\n      ${entry.detail}` : head;
+    });
+    $("#manual-comm-log").textContent = lines.join("\n") || "暂无通讯记录：手动控制页执行指令或此处「测试连接」后，显示收发的帧与事件。";
+  } catch {
+    // 面板刷新失败静默处理，不打断操作
+  }
+}
+
+/** 下载文本内容为 .log 文件（通讯日志/执行日志共用）。 */
+function downloadText(filename, text) {
+  const blob = new Blob([text || "（空）"], { type: "text/plain;charset=utf-8" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+
+/** 下载全部通讯日志为文本文件（离线分析/发给同事排查用）。 */
+async function downloadCommLog() {
+  try {
+    const data = await api("/api/manual/carvera/comm-log?limit=500");
+    const text = data.entries.map((entry) =>
+      `[${entry.time}] ${entry.direction} ${entry.summary}${entry.detail ? `\n      ${entry.detail}` : ""}`).join("\n");
+    downloadText(`carvera-comm-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.log`, text);
+  } catch (error) { toast(error.message, "error"); }
+}
+
+/** 下载执行日志（前端内存中的最近记录，新的在顶部）。 */
+function downloadExecLog() {
+  downloadText(`carvera-exec-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.log`, $("#manual-log").textContent);
 }
 
 /** 查询并渲染机器状态面板；连接状态同步到徽标。上一次请求未返回时跳过本轮，避免慢连接下请求堆积。 */
@@ -2600,9 +2751,22 @@ function bindEvents() {
     } catch (error) { toast(error.message, "error"); }
   });
   $("#manual-clear-log").addEventListener("click", () => { $("#manual-log").textContent = ""; });
+  $("#manual-log-download").addEventListener("click", downloadExecLog);
   $("#manual-log-toggle").addEventListener("click", () => {
     const collapsed = $("#manual-log-card").classList.toggle("collapsed");
     $("#manual-log-toggle").textContent = collapsed ? "展开" : "收起";
+  });
+  $("#manual-comm-refresh").addEventListener("click", loadCommLog);
+  $("#manual-comm-download").addEventListener("click", downloadCommLog);
+  $("#manual-comm-clear").addEventListener("click", async () => {
+    try {
+      await api("/api/manual/carvera/comm-log", { method: "DELETE" });
+      loadCommLog();
+    } catch (error) { toast(error.message, "error"); }
+  });
+  $("#manual-comm-toggle").addEventListener("click", () => {
+    const collapsed = $("#manual-comm-card").classList.toggle("collapsed");
+    $("#manual-comm-toggle").textContent = collapsed ? "展开" : "收起";
   });
   $("#manual-tabs").addEventListener("click", (event) => {
     const tab = event.target.closest("[data-manual-tab]");

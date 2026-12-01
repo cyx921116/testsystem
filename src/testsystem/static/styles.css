@@ -440,8 +440,9 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .jog-axis .btn { min-width: 42px; font-size: 14px; }
 .manual-quick { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px dashed var(--border); }
 
-/* 执行日志：页底普通卡片（不吸底、不自动弹出），即时反馈走 toast，可折叠 */
+/* 执行日志：页底普通卡片（不吸底、不自动弹出），即时反馈走 toast，可折叠；通讯日志卡在通讯配置页 */
 .manual-log-card { grid-column: 1 / -1; }
+#page-protocols .manual-log-card { margin-top: 18px; }
 .manual-log-actions { display: flex; gap: 12px; }
 .manual-log { min-height: 70px; max-height: 160px; overflow: auto; margin: 0; padding: 12px; background: #10222e; border-radius: 8px; color: #b9d4d2; white-space: pre-wrap; overflow-wrap: anywhere; font: 10px/1.7 Consolas, monospace; }
 .manual-log-card.collapsed .manual-log { display: none; }
@@ -455,13 +456,18 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .manual-tab:hover { border-color: var(--primary); }
 .manual-tab.active { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-dark); font-weight: 600; }
 .manual-group h3 { margin: 12px 0 6px; font-size: 11px; color: var(--sidebar); }
-.manual-command { display: flex; align-items: flex-end; gap: 12px; padding: 8px 0; border-bottom: 1px dashed #eef2f4; }
+.manual-command { display: grid; gap: 4px; padding: 8px 0; border-bottom: 1px dashed #eef2f4; }
 .manual-command:last-child { border-bottom: 0; }
+.manual-command-main { display: flex; align-items: flex-end; gap: 12px; }
 .manual-command-label { flex: 0 0 185px; padding-bottom: 6px; font-size: 12px; color: var(--text); }
 .manual-command-fields { flex: 1; display: flex; flex-wrap: wrap; gap: 8px 12px; }
 .manual-command-fields label { display: grid; gap: 3px; font-size: 10px; color: var(--muted); }
 .manual-command-fields input, .manual-command-fields select { min-width: 150px; padding: 6px 9px; font-size: 12px; }
 .manual-command .btn { margin-bottom: 1px; }
+/* 指令行内结果回显：执行后显示在指令行下方（成功绿 / 失败红 / 执行中灰） */
+.manual-command-result { padding: 2px 2px 4px; font: 11px/1.6 Consolas, monospace; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.manual-command-result.ok { color: var(--green); }
+.manual-command-result.error { color: var(--red); }
 @media (max-width: 1200px) { .manual-layout { grid-template-columns: 1fr; } }
 
 /* ---- 流程单步调试弹窗 ---- */

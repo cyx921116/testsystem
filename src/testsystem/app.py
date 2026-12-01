@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .auth import SESSION_COOKIE, AuthService, create_auth_router
+from .carvera import COMM_LOG
 from .compiler import ScriptValidationError, SUPPORTED_PROTOCOLS, compile_script
 from .data_codec import DataCodecError, validate_codec_config
 from .database import DEFAULT_FLASHER_CONFIG, DEFAULT_MES_CONFIG, DEFAULT_SETTINGS, Database
@@ -599,6 +600,20 @@ def manual_carvera_disconnect() -> dict[str, Any]:
         except Exception:
             pass
     return {"message": "手动控制连接已断开"}
+
+
+@app.get("/api/manual/carvera/comm-log")
+def carvera_comm_log(limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
+    """Carvera 通讯调试日志（内存环形缓冲 500 条，最新在后）：收发帧、连接事件、丢帧与传输进度。"""
+    entries = list(COMM_LOG)
+    return {"entries": entries[-limit:], "total": len(entries)}
+
+
+@app.delete("/api/manual/carvera/comm-log")
+def clear_carvera_comm_log() -> dict[str, Any]:
+    """清空通讯调试日志。"""
+    COMM_LOG.clear()
+    return {"message": "通讯日志已清空"}
 
 
 @app.get("/api/protocols/carvera/files")

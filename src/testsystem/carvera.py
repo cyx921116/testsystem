@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -63,6 +64,20 @@ SINGLE_BYTE_COMMANDS = {CMD_STATUS, CMD_ESTOP, CMD_HOLD, CMD_RESUME_HOLD}
 
 # 机器运行状态（规约 3.3 节第 1 字段）
 MACHINE_STATES = ("Idle", "Run", "Sleep", "Pause", "Wait", "Tool", "Alarm", "Home", "Hold")
+
+# ---- 通讯调试日志：内存环形缓冲，通讯配置页“通讯日志”面板读取 ----
+
+COMM_LOG: deque = deque(maxlen=500)
+
+
+def log_comm(direction: str, summary: str, detail: str = "") -> None:
+    """追加一条通讯调试日志（TX 发送 / RX 接收 / EVT 事件 / ERR 错误），供联机排障查看。"""
+    COMM_LOG.append({
+        "time": time.strftime("%H:%M:%S"),
+        "direction": direction,
+        "summary": summary,
+        "detail": detail,
+    })
 
 
 def _build_crc16_table(poly: int, reflected: bool) -> list[int]:
@@ -148,6 +163,8 @@ class FrameParser:
             raise ValueError(f"不支持的 CRC16 变体：{variant}")
         self.variant = variant
         self._buffer = bytearray()
+        # 因 CRC/帧尾/长度校验失败被丢弃的帧数（联机排障时判断变体是否选对）
+        self.dropped = 0
 
     def feed(self, data: bytes) -> list[CarveraFrame]:
         self._buffer.extend(data)
@@ -156,6 +173,7 @@ class FrameParser:
             try:
                 frame = self._extract()
             except FrameError:
+                self.dropped += 1
                 continue
             if frame is None:
                 break

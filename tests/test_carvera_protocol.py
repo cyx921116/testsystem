@@ -548,3 +548,34 @@ def test_full_run_with_carvera_operations(isolated_api: Database) -> None:
             break
         time.sleep(0.05)
     assert run["status"] == "PASS", run
+
+
+def test_frame_parser_counts_dropped_frames() -> None:
+    """解析器统计 CRC/帧尾校验失败的丢帧数（联机判断 CRC16 变体是否选对）。"""
+    good = pack_frame(0x90, b"ok")
+    bad = bytearray(good)
+    bad[5] ^= 0xFF  # 破坏数据内容，CRC 校验失败
+    parser = FrameParser()
+    frames = parser.feed(bytes(bad) + good)
+    assert [frame.text for frame in frames] == ["ok"]
+    assert parser.dropped == 1
+
+
+def test_driver_writes_comm_log() -> None:
+    """驱动收发自动写通讯调试日志：EVT 连接/操作 + TX/RX 帧（含 hex 明细）。"""
+    from testsystem.carvera import COMM_LOG
+
+    COMM_LOG.clear()
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 500})
+    try:
+        protocol.execute("version", {})
+    finally:
+        protocol.close()
+    entries = list(COMM_LOG)
+    directions = [entry["direction"] for entry in entries]
+    assert "EVT" in directions and "TX" in directions and "RX" in directions
+    tx = next(entry for entry in entries if entry["direction"] == "TX")
+    assert tx["detail"].startswith("86 68")
+    rx = next(entry for entry in entries if entry["direction"] == "RX")
+    assert "0x90" in rx["summary"]
+    COMM_LOG.clear()

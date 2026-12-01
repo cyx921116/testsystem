@@ -1110,6 +1110,8 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | --- | --- | --- |
 | POST | `/api/manual/carvera/execute` | 用保存的 Carvera 配置执行任意设备操作（body `{"operation", "params"}`）；连接常驻复用（`_manual_carvera()`），配置变更自动重建，仿真状态在指令间保持 |
 | POST | `/api/manual/carvera/disconnect` | 断开手动控制常驻连接 |
+| GET | `/api/manual/carvera/comm-log?limit=` | 通讯调试日志（`carvera.COMM_LOG` 内存环形缓冲 500 条）：TX/RX 帧（含 hex）、连接事件、丢帧计数、UDP 发现与传输进度 |
+| DELETE | `/api/manual/carvera/comm-log` | 清空通讯调试日志 |
 | GET | `/api/protocols/carvera/files?path=` | 列出设备文件（限 `/sd` 下），返回带完整路径的条目，供流程编辑器文件下拉与手动控制共用 |
 | GET | `/api/local-files?path=` | 浏览工作站文件系统：空路径列盘符（Windows）或根目录，目录在前排序、上限 500 条；文件下载/上传的本地路径选择弹窗数据源 |
 
@@ -1219,8 +1221,8 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 - 机器状态面板：`#manual-status`、`#manual-conn-badge`（进入页面 2 秒轮询）。
 - 点动面板：`#manual-jog` + 步长 `#manual-jog-distance`。
-- 指令分组：`#manual-commands`（由 `manualOpGroups` 生成全部规约指令行）。
-- 执行日志：`#manual-log`；工具栏「刷新状态 / 断开连接 / 急停」。
+- 指令分组：`#manual-commands`（由 `manualOpGroups` 生成全部规约指令行）；每行带 `data-manual-result` 结果区，行内回显最近一次执行结果，结果存于 `manualResults` 映射，重绘后恢复。
+- 执行日志：`#manual-log`（「下载」导出 .log）；工具栏「刷新状态 / 断开连接 / 急停」。
 
 ### 通讯配置页 `#page-protocols`
 
@@ -1229,6 +1231,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - 完整 JSON：`#protocol-json`。
 - 驱动状态：`#driver-badge`。
 - 连接测试结果：`#protocol-test-result`。
+- Carvera 通讯日志：`#manual-comm-log`（进入页面 2 秒轮询，离开停止，见 `startProtocolPage()`/`stopProtocolPage()`；「下载」导出 .log）。
 
 ### MES 页 `#page-mes`
 
@@ -1446,7 +1449,8 @@ UTC 时间转本地时间；毫秒根据大小显示为 ms 或秒。
 
 - `manualOpGroups`：全部规约指令的分组表（状态查询/加工控制/运动与原点/刀具/激光与探针/主轴与辅助/探测调平/文件管理/网络配置），参数表单复用 `carveraParamSpecs`。
 - 点动面板按当前步长对 X/Y/Z/A 发 `jog`；顶部「急停」直发 `estop`。
-- `executeManual()` 调 `/api/manual/carvera/execute` 并写执行日志，成功后刷新状态面板；进入页面开始 2 秒状态轮询，离开停止（`startManualPage()`/`stopManualPage()`）。
+- `executeManual()` 调 `/api/manual/carvera/execute`，结果经 `setManualResult()` 回显到指令行下方（存 `manualResults` 映射）并写执行日志（`downloadExecLog()` 可导出 .log），成功后刷新状态面板；进入页面开始 2 秒状态轮询，离开停止（`startManualPage()`/`stopManualPage()`）。通讯日志卡在通讯配置页，轮询随该页启停（`startProtocolPage()`/`stopProtocolPage()`）。
+- 结果格式化：`manualResultFormatters` 为 status/diagnose/model_info/sys_time_info 提供摘要格式化（提取状态、进度、坐标、刀具、主轴等主要字段，`formatUptime()` 把秒数转成可读时长），其余指令走 `formatManualResult()` 通用截断。
 
 ### 单步调试（`openDebugModal()` / `startDebugRun()` / `renderDebugRun()` / `sendDebugCommand()`）
 

@@ -51,6 +51,7 @@ from .carvera import (
     CarveraDeviceSim,
     CarveraFrame,
     FrameParser,
+    log_comm,
     pack_frame,
     parse_diag,
     parse_kv_text,
@@ -650,18 +651,50 @@ class CarveraProtocol(BaseProtocol):
         if self.connected:
             return
         transport = self.config.get("transport", "simulator")
-        if transport == "simulator":
-            self._io: Any = _CarveraSimIO(self.config)
-        elif transport == "serial":
-            self._io = _CarveraSerialIO(self.config)
-        elif transport == "tcp":
-            self._io = _CarveraTcpIO(self.config)
-        else:
-            raise ProtocolError(f"未知的 Carvera 连接方式：{transport}")
+        try:
+            if transport == "simulator":
+                self._io: Any = _CarveraSimIO(self.config)
+            elif transport == "serial":
+                self._io = _CarveraSerialIO(self.config)
+            elif transport == "tcp":
+                self._io = _CarveraTcpIO(self.config)
+            else:
+                raise ProtocolError(f"未知的 Carvera 连接方式：{transport}")
+        except ProtocolError as exc:
+            log_comm("ERR", f"连接失败（{transport}）：{exc}")
+            raise
         self._variant = str(self.config.get("crc16_variant", "modbus"))
         self._parser = FrameParser(self._variant)
         self._pending: list[CarveraFrame] = []
+        self._dropped_seen = 0
         self.connected = True
+        endpoint = {
+            "simulator": "内置仿真",
+            "serial": f"串口 {self.config.get('port', '')}@{self.config.get('baudrate', '')}",
+            "tcp": f"TCP {self.config.get('host', '')}:{self.config.get('tcp_port', '')}",
+        }.get(transport, transport)
+        log_comm("EVT", f"连接建立：{endpoint}，CRC16 变体={self._variant}")
+
+    #: 上行帧类型 → 日志显示名
+    _FRAME_NAMES = {
+        PTYPE_STATUS_RES: "状态", PTYPE_DIAG_RES: "诊断", PTYPE_LOAD_INFO: "信息行",
+        PTYPE_LOAD_FINISH: "收集结束", PTYPE_LOAD_ERROR: "错误", PTYPE_NORMAL_INFO: "信息",
+        PTYPE_ALARM_INFO: "告警", PTYPE_FIRM_VER: "固件版本", PTYPE_FILE_START: "传输开始",
+        PTYPE_FILE_VIEW: "文件摘要", PTYPE_FILE_DATA: "数据帧", PTYPE_FILE_END: "传输结束",
+        PTYPE_FILE_CAN: "传输取消", PTYPE_FILE_RETRY: "重传请求", PTYPE_FILE_QUERY: "加工文件查询",
+    }
+
+    def _tx(self, frame: bytes, note: str) -> None:
+        """发送一帧并记录通讯日志（数据帧等大流量帧由调用方决定是否记录）。"""
+        log_comm("TX", note, frame.hex(" "))
+        self._io.write(frame)
+
+    def _log_rx(self, frame: CarveraFrame) -> None:
+        """记录一条上行帧：类型名 + 文本摘要；短负载附 hex 便于核对字节序/CRC。"""
+        name = self._FRAME_NAMES.get(frame.type, "未知")
+        summary = frame.text[:120] if frame.payload else ""
+        detail = frame.payload.hex(" ") if 0 < len(frame.payload) <= 32 else ""
+        log_comm("RX", f"0x{frame.type:02X} {name}  {summary}".rstrip(), detail)
 
     def request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
         """下发指令并等待响应：? / diagnose 返回解析字典，其余返回 0x90 响应文本。
@@ -672,7 +705,7 @@ class CarveraProtocol(BaseProtocol):
         self.connect()
         command = str(data).strip()
         msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
-        self._io.write(pack_frame(msg_type, command.encode(), self._variant))
+        self._tx(pack_frame(msg_type, command.encode(), self._variant), f"指令 {command}")
         deadline = time.monotonic() + timeout_ms / 1000
         if command.partition(" ")[0] in self.COLLECT_COMMANDS:
             return self._collect_load(deadline)
@@ -711,7 +744,7 @@ class CarveraProtocol(BaseProtocol):
         self.connect()
         command = str(data).strip()
         msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
-        self._io.write(pack_frame(msg_type, command.encode(), self._variant))
+        self._tx(pack_frame(msg_type, command.encode(), self._variant), f"仅发送 {command}")
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
         """等待任意上行帧并按类型解析（用于接收设备主动上送）。"""
@@ -726,6 +759,8 @@ class CarveraProtocol(BaseProtocol):
     def execute(self, operation: str, params: dict[str, Any]) -> Any:
         """结构化设备操作，供测试流程 execute 动作按名调用。"""
         self.connect()
+        params_text = json.dumps(params, ensure_ascii=False, default=str)
+        log_comm("EVT", f"操作 {operation} {params_text[:80]}")
         timeout = int(params.get("timeout_ms", self.config.get("timeout_ms", 2000)))
         if operation == "status":
             return self.request(CMD_STATUS, timeout_ms=timeout)
@@ -966,7 +1001,7 @@ class CarveraProtocol(BaseProtocol):
 
     def _playing_file(self, timeout_ms: int) -> dict[str, Any]:
         """0xB7 查询当前加工文件：应答数据为 ``绝对路径|MD5``（规约 0.1/3.2 节）。"""
-        self._io.write(pack_frame(PTYPE_FILE_QUERY, b"", self._variant))
+        self._tx(pack_frame(PTYPE_FILE_QUERY, b"", self._variant), "查询当前加工文件（0xB7）")
         frame = self._expect_frame({PTYPE_FILE_QUERY}, time.monotonic() + timeout_ms / 1000)
         path, _, md5 = frame.text.partition("|")
         return {"path": path.strip(), "md5": md5.strip()}
@@ -984,10 +1019,14 @@ class CarveraProtocol(BaseProtocol):
         remote_path = self._required(params, "path")
         local_path = Path(self._required(params, "local_path"))
         deadline = time.monotonic() + timeout_ms / 1000
-        self._io.write(pack_frame(PTYPE_CTRL_MULTI, f"download {remote_path}".encode(), self._variant))
+        log_comm("EVT", f"开始下载设备文件 {remote_path}")
+        self._tx(pack_frame(PTYPE_CTRL_MULTI, f"download {remote_path}".encode(), self._variant), f"指令 download {remote_path}")
         self._expect_frame({PTYPE_FILE_START}, deadline)
         frame_size = self._file_frame_size()
-        self._io.write(pack_frame(PTYPE_FILE_VIEW, (0).to_bytes(4, "big") + frame_size.to_bytes(2, "big"), self._variant))
+        self._tx(
+            pack_frame(PTYPE_FILE_VIEW, (0).to_bytes(4, "big") + frame_size.to_bytes(2, "big"), self._variant),
+            f"请求文件摘要（期望帧长 {frame_size}）",
+        )
         view = self._expect_frame({PTYPE_FILE_VIEW}, deadline)
         if len(view.payload) < 6:
             raise ProtocolError(f"文件摘要报文格式错误：{view.payload.hex(' ')}")
@@ -1003,15 +1042,17 @@ class CarveraProtocol(BaseProtocol):
             got_seq = int.from_bytes(frame.payload[0:4], "big") if len(frame.payload) >= 4 else -1
             if frame.type == PTYPE_FILE_RETRY or got_seq != seq:
                 retries += 1
+                log_comm("ERR", f"下载第 {seq} 帧重传（第 {retries} 次）")
                 if retries > 10:
                     raise ProtocolError(f"文件下载重传次数过多（第 {seq} 帧）")
-                self._io.write(pack_frame(PTYPE_FILE_RETRY, b"", self._variant))
+                self._tx(pack_frame(PTYPE_FILE_RETRY, b"", self._variant), f"请求重传第 {seq} 帧")
                 continue
             data += frame.payload[4:]
             seq += 1
-        self._io.write(pack_frame(PTYPE_FILE_END, b"", self._variant))
+        self._tx(pack_frame(PTYPE_FILE_END, b"", self._variant), "下载结束帧")
         local_path.parent.mkdir(parents=True, exist_ok=True)
         local_path.write_bytes(bytes(data))
+        log_comm("EVT", f"下载完成 {remote_path} → {local_path}（{len(data)} 字节，{total_frames} 帧，重传 {retries} 次）")
         return {
             "path": remote_path,
             "local_path": str(local_path),
@@ -1031,10 +1072,12 @@ class CarveraProtocol(BaseProtocol):
         frame_size = self._file_frame_size()
         total_frames = (len(data) + frame_size - 1) // frame_size
         deadline = time.monotonic() + timeout_ms / 1000
-        self._io.write(pack_frame(PTYPE_CTRL_MULTI, f"upload {remote_path}".encode(), self._variant))
+        log_comm("EVT", f"开始上传 {local_path} → 设备 {remote_path}（{len(data)} 字节，{total_frames} 帧）")
+        self._tx(pack_frame(PTYPE_CTRL_MULTI, f"upload {remote_path}".encode(), self._variant), f"指令 upload {remote_path}")
         self._expect_frame({PTYPE_FILE_START}, deadline)
-        self._io.write(
-            pack_frame(PTYPE_FILE_VIEW, total_frames.to_bytes(4, "big") + frame_size.to_bytes(2, "big"), self._variant)
+        self._tx(
+            pack_frame(PTYPE_FILE_VIEW, total_frames.to_bytes(4, "big") + frame_size.to_bytes(2, "big"), self._variant),
+            f"发送文件摘要（{total_frames} 帧 × {frame_size} 字节）",
         )
         retries = 0
         while True:
@@ -1047,6 +1090,7 @@ class CarveraProtocol(BaseProtocol):
                 raise ProtocolError("设备取消了文件上传")
             if frame.type == PTYPE_FILE_RETRY:
                 retries += 1
+                log_comm("ERR", f"上传被请求重传（第 {retries} 次）")
                 if retries > 10:
                     raise ProtocolError("文件上传重传次数过多")
             else:
@@ -1056,6 +1100,7 @@ class CarveraProtocol(BaseProtocol):
                 raise ProtocolError(f"设备请求了超出范围的帧序号：{seq}")
             chunk = data[seq * frame_size : (seq + 1) * frame_size]
             self._io.write(pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big") + chunk, self._variant))
+        log_comm("EVT", f"上传完成 {remote_path}（{len(data)} 字节，{total_frames} 帧，重传 {retries} 次）")
         return {
             "path": remote_path,
             "local_path": str(local_path),
@@ -1071,7 +1116,9 @@ class CarveraProtocol(BaseProtocol):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("", int(params.get("udp_port", 3333))))
+            udp_port = int(params.get("udp_port", 3333))
+            sock.bind(("", udp_port))
+            log_comm("EVT", f"开始监听 UDP {udp_port} 广播发现设备（{int(timeout)} 秒）")
             devices: dict[str, dict[str, Any]] = {}
             deadline = time.monotonic() + timeout
             while True:
@@ -1080,12 +1127,15 @@ class CarveraProtocol(BaseProtocol):
                     break
                 sock.settimeout(remaining)
                 try:
-                    data, _ = sock.recvfrom(2048)
+                    data, addr = sock.recvfrom(2048)
                 except (socket.timeout, TimeoutError):
                     break
-                info = parse_udp_broadcast(data.decode("utf-8", errors="replace"))
+                text = data.decode("utf-8", errors="replace")
+                log_comm("RX", f"UDP 广播 来自 {addr[0]}:{addr[1]}", text.strip()[:120])
+                info = parse_udp_broadcast(text)
                 if info:
                     devices[info["name"]] = info
+            log_comm("EVT", f"发现结束：共 {len(devices)} 台设备" + ("" if devices else "（未收到广播：确认电脑与设备在同一网络，或防火墙放行 UDP）"))
             return list(devices.values())
         finally:
             sock.close()
@@ -1094,12 +1144,22 @@ class CarveraProtocol(BaseProtocol):
         """读字节流并喂给帧解析器，直到凑出完整帧或超时；同批多帧先入队再逐个消费。"""
         while True:
             if self._pending:
-                return self._pending.pop(0)
+                frame = self._pending.pop(0)
+                # 文件数据帧流量大不入日志（传输起止与重传另有事件日志）
+                if frame.type != PTYPE_FILE_DATA:
+                    self._log_rx(frame)
+                return frame
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                log_comm("ERR", "等待设备响应超时")
                 raise ProtocolError("Carvera 设备响应超时")
             data = self._io.read(max(0.05, min(remaining, 0.2)))
             self._pending.extend(self._parser.feed(data))
+            if self._parser.dropped != self._dropped_seen:
+                # CRC/帧尾校验失败的丢帧：联机时通常意味着 CRC16 变体选错
+                missed = self._parser.dropped - self._dropped_seen
+                self._dropped_seen = self._parser.dropped
+                log_comm("ERR", f"丢帧 ×{missed}：CRC/帧尾校验失败（当前 CRC16 变体={self._variant}，可尝试切换变体）")
 
     def close(self) -> None:
         if self.connected:

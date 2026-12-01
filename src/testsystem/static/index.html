@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#142b3a">
   <title>Pilot 生产测试系统</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.4.7">
-  <link rel="stylesheet" href="/static/flow-editor.css?v=0.4.7">
-  <script src="/static/flow-model.js?v=0.4.7" defer></script>
-  <script src="/static/flow-editor.js?v=0.4.7" defer></script>
-  <script src="/static/app.js?v=0.4.7" defer></script>
+  <link rel="stylesheet" href="/static/styles.css?v=0.4.8">
+  <link rel="stylesheet" href="/static/flow-editor.css?v=0.4.8">
+  <script src="/static/flow-model.js?v=0.4.8" defer></script>
+  <script src="/static/flow-editor.js?v=0.4.8" defer></script>
+  <script src="/static/app.js?v=0.4.8" defer></script>
 </head>
 <body>
   <div class="auth-screen" id="auth-screen">
@@ -201,6 +201,10 @@
               <div class="form-actions"><button class="btn btn-primary" id="save-protocol">保存配置</button><button class="btn btn-secondary" id="test-protocol">测试连接</button><span id="protocol-test-result"></span></div>
             </article>
           </div>
+          <article class="card manual-log-card" id="manual-comm-card">
+            <div class="card-header"><div><span class="eyebrow">COMM DEBUG</span><h2>Carvera 通讯日志</h2></div><div class="manual-log-actions"><button class="text-button" id="manual-comm-refresh">刷新</button><button class="text-button" id="manual-comm-download">下载</button><button class="text-button" id="manual-comm-clear">清空</button><button class="text-button" id="manual-comm-toggle">收起</button></div></div>
+            <pre id="manual-comm-log" class="manual-log"></pre>
+          </article>
         </section>
 
         <section class="page" id="page-manual">
@@ -221,7 +225,7 @@
               <div id="manual-commands" class="manual-commands"></div>
             </article>
             <article class="card manual-log-card" id="manual-log-card">
-              <div class="card-header"><div><span class="eyebrow">LOG</span><h2>执行日志</h2></div><div class="manual-log-actions"><button class="text-button" id="manual-log-toggle">收起</button><button class="text-button" id="manual-clear-log">清空</button></div></div>
+              <div class="card-header"><div><span class="eyebrow">LOG</span><h2>执行日志</h2></div><div class="manual-log-actions"><button class="text-button" id="manual-log-download">下载</button><button class="text-button" id="manual-log-toggle">收起</button><button class="text-button" id="manual-clear-log">清空</button></div></div>
               <pre id="manual-log" class="manual-log"></pre>
             </article>
           </div>

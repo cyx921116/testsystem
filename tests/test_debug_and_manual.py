@@ -171,6 +171,24 @@ def test_manual_endpoints_require_admin(admin: TestClient) -> None:
     assert denied.status_code == 403
     assert operator.get("/api/protocols/carvera/files").status_code == 403
     assert operator.post("/api/manual/carvera/disconnect").status_code == 403
+    assert operator.get("/api/manual/carvera/comm-log").status_code == 403
+
+
+def test_comm_log_records_frames_and_clears(admin: TestClient) -> None:
+    """通讯调试日志：执行指令后记录 TX/RX/EVT，含帧 hex；DELETE 清空。"""
+    admin.delete("/api/manual/carvera/comm-log")
+    admin.post("/api/manual/carvera/execute", json={"operation": "version", "params": {}})
+    data = admin.get("/api/manual/carvera/comm-log").json()
+    assert data["total"] > 0
+    directions = {entry["direction"] for entry in data["entries"]}
+    assert {"TX", "RX", "EVT"} <= directions
+    tx = next(entry for entry in data["entries"] if entry["direction"] == "TX")
+    assert tx["detail"].startswith("86 68")  # 帧头 hex，便于核对字节序与 CRC
+    rx = next(entry for entry in data["entries"] if entry["direction"] == "RX")
+    assert "0x90" in rx["summary"] and "version" in rx["summary"]
+    cleared = admin.delete("/api/manual/carvera/comm-log")
+    assert cleared.status_code == 200
+    assert admin.get("/api/manual/carvera/comm-log").json()["total"] == 0
 
 
 # ---------- 单步调试（断点 / 单步 / 中止） ----------
