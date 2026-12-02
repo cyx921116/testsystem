@@ -85,6 +85,7 @@ Testsystem/
 ├── vite.config.ts             前端构建配置（输出到 FastAPI 静态目录）
 ├── README.md                  快速启动和常用配置
 ├── docs/
+│   ├── USER_MANUAL.md         用户使用手册（按页面的日常操作说明）
 │   ├── PROJECT_GUIDE.md       本详细开发说明
 │   ├── CONTROL_FLOW.md        v2 控制流、执行语义和前端画布构建
 │   ├── FIRMWARE_FLASH.md      固件烧录框架、固件仓与后端接入路线
@@ -236,6 +237,25 @@ uv build
 构建生成源码包和 wheel。前端构建产物（`static/index.html` 与 `static/assets/`）也属于 Python wheel 内容，否则安装包会只有 API 没有页面。
 
 修改 Vue/TypeScript 源码后，先执行 `npm ci` 和 `npm run build`。该命令先进行 vue-tsc 严格类型检查，再由 Vite 生成 `static/index.html` 与 `static/assets/` 下的 JS/CSS。`package-lock.json` 保证 npm 依赖可复现，`node_modules/` 不提交。正常运行和安装 wheel 不需要 Node.js。
+
+### 5.4 PyInstaller 单文件打包（产线免安装部署）
+
+产线工控机通常不装 Python，发布时用 PyInstaller 把解释器、全部依赖（含 hardware 可选依赖）与前端构建产物打进一个 exe：
+
+```bash
+uv pip install pyinstaller   # 首次打包前安装（不写入项目依赖）
+uv run pyinstaller --onefile --name testsystem \
+  --add-data "src/testsystem/static;testsystem/static" \
+  --paths src src/main.py
+```
+
+（上面是 Git Bash 写法；CMD/PowerShell 中把行续符 `\` 换成反引号或写为一行。）输出为 `dist/testsystem.exe`（约 19 MB，`dist/` 已被 .gitignore 排除）。要点：
+
+- `--add-data` 把前端产物释放到解压根目录的 `testsystem/static`；`app.py` 通过 `sys.frozen` / `sys._MEIPASS` 分支在打包运行时定位该目录，源码运行时仍用包内 `static/`；
+- 协议与烧录驱动（pyserial、python-can、pymodbus、bleak、paho-mqtt、pylink-square）虽在函数内延迟 import，PyInstaller 静态分析会一并收进 exe，目标机器无需再装任何 Python 包；
+- 数据目录为 exe 启动目录下的 `data/`（可用 `TESTSYSTEM_DATA_DIR` 覆盖），监听地址/端口用 `TESTSYSTEM_HOST` / `TESTSYSTEM_PORT`；
+- 硬件厂商驱动不属于 Python 包，不在 exe 内：CAN 适配器驱动、SEGGER J-Link Software 需在工控机上另行安装；
+- 打包前先执行 `npm run build` 刷新前端产物，否则 exe 内是旧页面。
 
 ## 6. 数据库详细设计
 

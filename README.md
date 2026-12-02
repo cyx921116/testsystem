@@ -16,7 +16,13 @@
 
 ## 启动
 
-要求 Python 3.12+，项目使用 `uv` 管理依赖。
+方式一（免安装）：直接运行 PyInstaller 打包的单文件程序，无需安装 Python 与任何依赖（数据库保存在启动目录的 `data/` 下）：
+
+```bash
+dist/testsystem.exe
+```
+
+方式二（源码运行）：要求 Python 3.12+，项目使用 `uv` 管理依赖。
 
 ```bash
 uv sync
@@ -89,7 +95,7 @@ npm ci
 npm run build
 ```
 
-`npm run build` 先执行 vue-tsc 类型检查，再用 Vite 构建到 FastAPI 静态目录。生产部署仍只需要 Python 和浏览器。
+`npm run build` 先执行 vue-tsc 类型检查，再用 Vite 构建到 FastAPI 静态目录。生产部署仍只需要 Python 和浏览器。重新打包单文件 exe（PyInstaller）的命令见 [项目开发说明 §5.4](docs/PROJECT_GUIDE.md)。
 
 脚本使用受限 JSON 结构，不执行任意 Python 代码。模板变量格式为 `${sn}`、`${station}`、`${run_id}`、`${response}`；列表可用 `${registers.0}` 访问。发送数据和期望值都支持模板替换。
 
@@ -114,7 +120,7 @@ npm run build
 
 ## 通讯协议
 
-默认安装只包含内置仿真器、TCP 和 WiFi(TCP) 所需能力。真实硬件驱动统一通过可选依赖安装：
+默认安装只包含内置仿真器、TCP、WiFi(TCP) 与 Carvera（含内置设备仿真）所需能力。真实硬件驱动统一通过可选依赖安装：
 
 ```bash
 uv sync --extra hardware
@@ -129,6 +135,7 @@ uv sync --extra hardware
 | Bluetooth | BLE GATT 特征读写；经典蓝牙 SPP 使用系统虚拟串口 |
 | MQTT | 请求/响应主题、QoS、账号密码和 TLS 可配置 |
 | J-Link | 通过 pylink-square 与 J-Link 连接，读写内存/寄存器及复位控制 |
+| Carvera / Makera | 雕刻机规约 V0.16（0x8668 帧 + CRC16 + 0x55AA 帧尾）：内置仿真 / USB 串口 / WiFi TCP，状态与诊断解析、加工控制、目录管理、文件上传/下载、WiFi 配网、UDP 广播发现设备 |
 
 “通讯配置”页面可保存参数并测试连接。真实硬件测试需要相应厂商驱动，例如 CAN 适配器驱动或 SEGGER J-Link Software。WiFi 配置负责已建立网络后的 TCP 通讯，不负责修改操作系统无线网络。
 
