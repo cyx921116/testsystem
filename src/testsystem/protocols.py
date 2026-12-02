@@ -108,13 +108,16 @@ class BaseProtocol:
     """
 
     def __init__(self, config: dict[str, Any]):
+        """保存连接配置；connected 标记当前是否已建立连接。"""
         self.config = config
         self.connected = False
 
     def connect(self) -> None:
+        """建立连接；基类仅置位标记，子类覆盖为真实连接。"""
         self.connected = True
 
     def close(self) -> None:
+        """关闭连接并复位标记；子类覆盖时在末尾调用 super().close()。"""
         self.connected = False
 
     def encode_data(self, data: Any, encoding: str | None = None) -> bytes:
@@ -126,16 +129,20 @@ class BaseProtocol:
         return decode_payload(data, self.config, response_format)
 
     def send(self, data: Any, encoding: str | None = None) -> None:
+        """发送数据（不等响应）；基类默认不支持，子类按需覆盖。"""
         raise ProtocolError("当前协议不支持 send 动作")
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
+        """接收一条响应；基类默认不支持，子类按需覆盖。"""
         raise ProtocolError("当前协议不支持 receive 动作")
 
     def request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
+        """一问一答：默认实现为 send + receive，子类可覆盖为原子操作。"""
         self.send(data, encoding)
         return self.receive(timeout_ms=timeout_ms)
 
     def execute(self, operation: str, params: dict[str, Any]) -> Any:
+        """执行结构化设备操作；基类默认不支持，子类按操作名覆盖。"""
         raise ProtocolError(f"当前协议不支持 execute/{operation}")
 
     def test_connection(self) -> dict[str, Any]:
@@ -152,6 +159,7 @@ class SimulatorProtocol(BaseProtocol):
     """
 
     def __init__(self, config: dict[str, Any]):
+        """保存配置并初始化运行上下文（SN 等）。"""
         super().__init__(config)
         self.context: dict[str, Any] = {}
 
@@ -160,6 +168,7 @@ class SimulatorProtocol(BaseProtocol):
         self.context = context
 
     def request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
+        """按“请求响应映射 → 内置 AT 应答 → 回显/默认响应”的顺序生成应答，可模拟设备延迟。"""
         self.connect()
         time.sleep(max(0, int(self.config.get("latency_ms", 30))) / 1000)
         text = str(data).strip()
@@ -180,12 +189,15 @@ class SimulatorProtocol(BaseProtocol):
         return self.config.get("default_response", "OK")
 
     def send(self, data: Any, encoding: str | None = None) -> None:
+        """仿真发送：仅确保处于连接状态。"""
         self.connect()
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
+        """仿真接收：返回配置的默认响应。"""
         return self.config.get("default_response", "OK")
 
     def execute(self, operation: str, params: dict[str, Any]) -> Any:
+        """仿真操作：从 values 映射取结果，缺省返回 OK。"""
         return self.config.get("values", {}).get(operation, "OK")
 
 
@@ -193,6 +205,7 @@ class SerialProtocol(BaseProtocol):
     """串口（pyserial）：RS-232 / USB 转串口设备。"""
 
     def connect(self) -> None:
+        """打开串口（端口/波特率等取自配置）；失败抛 ProtocolError。"""
         if self.connected:
             return
         try:
@@ -214,21 +227,25 @@ class SerialProtocol(BaseProtocol):
             raise ProtocolError(f"串口连接失败：{exc}") from exc
 
     def send(self, data: Any, encoding: str | None = None) -> None:
+        """编码后写入串口并 flush。"""
         self.connect()
         self.client.write(self.encode_data(data, encoding))
         self.client.flush()
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
+        """按 timeout_ms 读取至多 size 字节并解码。"""
         self.connect()
         self.client.timeout = timeout_ms / 1000
         return self.decode_data(self.client.read(size))
 
     def close(self) -> None:
+        """关闭串口并复位连接标记。"""
         if self.connected:
             self.client.close()
         super().close()
 
     def test_connection(self) -> dict[str, Any]:
+        """打开串口验证可用性。"""
         self.connect()
         return {"ok": True, "message": f"串口 {self.config['port']} 已打开"}
 
@@ -237,6 +254,7 @@ class TcpProtocol(BaseProtocol):
     """TCP 客户端：文本指令或可配置的二进制数据；WiFi 协议复用本实现。"""
 
     def connect(self) -> None:
+        """建立 TCP 连接并设置超时；失败抛 ProtocolError。"""
         if self.connected:
             return
         try:
@@ -250,10 +268,12 @@ class TcpProtocol(BaseProtocol):
             raise ProtocolError(f"TCP 连接失败：{exc}") from exc
 
     def send(self, data: Any, encoding: str | None = None) -> None:
+        """编码后发送全部字节。"""
         self.connect()
         self.client.sendall(self.encode_data(data, encoding))
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
+        """接收一段数据并解码；超时或对端关闭抛 ProtocolError。"""
         self.connect()
         self.client.settimeout(timeout_ms / 1000)
         try:
@@ -265,11 +285,13 @@ class TcpProtocol(BaseProtocol):
         return self.decode_data(data)
 
     def close(self) -> None:
+        """关闭套接字并复位连接标记。"""
         if self.connected:
             self.client.close()
         super().close()
 
     def test_connection(self) -> dict[str, Any]:
+        """建立 TCP 连接验证可达性。"""
         self.connect()
         return {"ok": True, "message": f"已连接 {self.config['host']}:{self.config['port']}"}
 
@@ -278,6 +300,7 @@ class CanProtocol(BaseProtocol):
     """CAN 总线（python-can）：按仲裁 ID 收发帧，可配置响应 ID 过滤。"""
 
     def connect(self) -> None:
+        """打开 CAN 总线（接口/通道/波特率取自配置）；失败抛 ProtocolError。"""
         if self.connected:
             return
         try:
@@ -296,6 +319,7 @@ class CanProtocol(BaseProtocol):
             raise ProtocolError(f"CAN 连接失败：{exc}") from exc
 
     def send(self, data: Any, encoding: str | None = None) -> None:
+        """按配置的仲裁 ID 组帧发送。"""
         self.connect()
         message = self.can.Message(
             arbitration_id=_as_int(self.config.get("arbitration_id", "0x701")),
@@ -322,6 +346,7 @@ class CanProtocol(BaseProtocol):
             return self.decode_data(message.data)
 
     def close(self) -> None:
+        """关闭 CAN 总线并复位连接标记。"""
         if self.connected:
             self.bus.shutdown()
         super().close()
@@ -331,6 +356,7 @@ class ModbusProtocol(BaseProtocol):
     """Modbus（pymodbus）：TCP/RTU 两种模式，execute 提供寄存器/线圈读写。"""
 
     def connect(self) -> None:
+        """按 mode 建立 TCP 或 RTU 连接；失败抛 ProtocolError。"""
         if self.connected:
             return
         try:
@@ -388,6 +414,7 @@ class ModbusProtocol(BaseProtocol):
         return "OK"
 
     def close(self) -> None:
+        """关闭 Modbus 客户端并复位连接标记。"""
         if self.connected:
             self.client.close()
         super().close()
@@ -406,6 +433,7 @@ class BluetoothProtocol(BaseProtocol):
             raise ProtocolError(f"BLE 通讯失败：{exc}") from exc
 
     async def _request(self, data: Any, encoding: str | None, read: bool) -> Any:
+        """建立 BLE 连接并写请求特征值；read 为真时再读响应特征值返回。"""
         try:
             from bleak import BleakClient
         except ImportError as exc:
@@ -425,13 +453,17 @@ class BluetoothProtocol(BaseProtocol):
         return None
 
     def request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
+        """写请求特征值后读响应特征值（同一次连接内完成）。"""
         return self._run(self._request(data, encoding, True))
 
     def send(self, data: Any, encoding: str | None = None) -> None:
+        """仅写请求特征值，不读响应。"""
         self._run(self._request(data, encoding, False))
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
+        """连接设备并读取一次响应特征值。"""
         async def read() -> str:
+            """建立连接并读取响应特征值。"""
             try:
                 from bleak import BleakClient
             except ImportError as exc:
@@ -443,7 +475,9 @@ class BluetoothProtocol(BaseProtocol):
         return self._run(read())
 
     def test_connection(self) -> dict[str, Any]:
+        """尝试建立 BLE 连接验证设备可达。"""
         async def connect() -> bool:
+            """建立连接并返回是否成功。"""
             try:
                 from bleak import BleakClient
             except ImportError as exc:
@@ -462,6 +496,7 @@ class MqttProtocol(BaseProtocol):
     """MQTT（paho-mqtt）：向请求主题发布、在响应主题等待；后台 loop 线程接收消息。"""
 
     def connect(self) -> None:
+        """连接 Broker、启动后台 loop 线程并订阅响应主题。"""
         if self.connected:
             return
         try:
@@ -479,6 +514,7 @@ class MqttProtocol(BaseProtocol):
 
         def on_message(client: Any, userdata: Any, message: Any) -> None:
             # 响应主题收到消息：记录负载并唤醒等待中的 receive/request
+            """响应主题回调：记录负载并唤醒等待中的 receive/request。"""
             with self.response_lock:
                 self.last_response = bytes(message.payload)
             self.response_event.set()
@@ -497,6 +533,7 @@ class MqttProtocol(BaseProtocol):
             raise ProtocolError(f"MQTT 连接失败：{exc}") from exc
 
     def send(self, data: Any, encoding: str | None = None) -> None:
+        """向请求主题发布消息并等待发送完成。"""
         self.connect()
         result = self.client.publish(
             self.config["request_topic"], self.encode_data(data, encoding), qos=int(self.config.get("qos", 1))
@@ -504,6 +541,7 @@ class MqttProtocol(BaseProtocol):
         result.wait_for_publish(timeout=float(self.config.get("timeout_ms", 3000)) / 1000)
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
+        """等待响应主题消息并解码；超时抛 ProtocolError。"""
         self.connect()
         self.response_event.clear()
         if not self.response_event.wait(timeout_ms / 1000):
@@ -522,6 +560,7 @@ class MqttProtocol(BaseProtocol):
             return self.decode_data(self.last_response or b"")
 
     def close(self) -> None:
+        """停止 loop 线程、断开 Broker 并复位连接标记。"""
         if self.connected:
             self.client.loop_stop()
             self.client.disconnect()
@@ -532,6 +571,7 @@ class JLinkProtocol(BaseProtocol):
     """SEGGER J-Link（pylink-square）：内存/寄存器读写与复位控制，常用于烧录后校验。"""
 
     def connect(self) -> None:
+        """打开 J-Link、选择调试接口并连接目标芯片；失败抛 ProtocolError。"""
         if self.connected:
             return
         try:
@@ -580,11 +620,13 @@ class JLinkProtocol(BaseProtocol):
             raise ProtocolError(f"J-Link 操作失败：{exc}") from exc
 
     def close(self) -> None:
+        """断开 J-Link 并复位连接标记。"""
         if self.connected:
             self.device.close()
         super().close()
 
     def test_connection(self) -> dict[str, Any]:
+        """连接目标芯片并读取 Core ID 验证通讯。"""
         self.connect()
         return {"ok": True, "message": f"J-Link 已连接，Core ID: {self.device.core_id()}"}
 
@@ -620,6 +662,7 @@ class CarveraProtocol(BaseProtocol):
     IO_LOCK_TIMEOUT_S = 10.0
 
     def __init__(self, config: dict[str, Any]):
+        """保存配置并创建设备互斥锁（一问一答协议，防止并发等待方互相吞掉响应帧）。"""
         super().__init__(config)
         # 一问一答协议：状态轮询与指令执行并发时，响应帧会被并发的等待方互相吞掉
         # （查询指令拿到状态报文）。所有公开 I/O 入口必须经 _io_guard 整段互斥。
@@ -660,6 +703,7 @@ class CarveraProtocol(BaseProtocol):
     }
 
     def connect(self) -> None:
+        """按 transport 创建传输层（仿真/串口/TCP），并初始化帧解析器与滞留帧队列。"""
         if self.connected:
             return
         transport = self.config.get("transport", "simulator")
@@ -740,6 +784,7 @@ class CarveraProtocol(BaseProtocol):
             return self._request(data, encoding, timeout_ms)
 
     def _request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
+        """request 的无锁实现：发送指令帧并分派响应（状态/诊断/文本/收集模式）。"""
         self.connect()
         self._drain_stale_frames()
         command = str(data).strip()
@@ -807,6 +852,7 @@ class CarveraProtocol(BaseProtocol):
             return self._execute(operation, params)
 
     def _execute(self, operation: str, params: dict[str, Any]) -> Any:
+        """execute 的无锁实现：把结构化操作映射为规约指令并校验参数范围。"""
         self.connect()
         params_text = json.dumps(params, ensure_ascii=False, default=str)
         log_comm("EVT", f"操作 {operation} {params_text[:80]}")
@@ -999,6 +1045,7 @@ class CarveraProtocol(BaseProtocol):
 
     @staticmethod
     def _required(params: dict[str, Any], key: str) -> str:
+        """取必填字符串参数；缺失或空白抛 ProtocolError。"""
         value = str(params.get(key, "")).strip()
         if not value:
             raise ProtocolError(f"缺少参数：{key}")
@@ -1006,6 +1053,7 @@ class CarveraProtocol(BaseProtocol):
 
     @staticmethod
     def _axis(params: dict[str, Any]) -> str:
+        """取轴参数并校验为 X/Y/Z/A。"""
         axis = str(params.get("axis", "")).strip().upper()
         if axis not in {"X", "Y", "Z", "A"}:
             raise ProtocolError("axis 仅支持 X/Y/Z/A")
@@ -1056,6 +1104,7 @@ class CarveraProtocol(BaseProtocol):
         return {"path": path.strip(), "md5": md5.strip()}
 
     def _file_frame_size(self) -> int:
+        """文件传输帧长：配置优先，否则串口/WiFi 取规约默认值。"""
         configured = int(self.config.get("file_frame_size", 0) or 0)
         if configured > 0:
             return configured
@@ -1211,11 +1260,13 @@ class CarveraProtocol(BaseProtocol):
                 log_comm("ERR", f"丢帧 ×{missed}：CRC/帧尾校验失败（当前 CRC16 变体={self._variant}，可尝试切换变体）")
 
     def close(self) -> None:
+        """关闭传输层并复位连接标记。"""
         if self.connected:
             self._io.close()
         super().close()
 
     def test_connection(self) -> dict[str, Any]:
+        """连接设备并查询一次状态验证通讯。"""
         self.connect()
         status = self.request(CMD_STATUS, timeout_ms=int(self.config.get("timeout_ms", 2000)))
         return {"ok": True, "message": f"设备已连接，当前状态：{status['state']}"}
@@ -1225,17 +1276,20 @@ class _CarveraSimIO:
     """仿真传输：写入的下行帧交给 CarveraDeviceSim，响应帧排队等待读取。"""
 
     def __init__(self, config: dict[str, Any]):
+        """初始化仿真设备与帧解析器，清空待读队列。"""
         self.device = CarveraDeviceSim(config)
         self._variant = str(config.get("crc16_variant", "modbus"))
         self._parser = FrameParser(self._variant)
         self._outbox = bytearray()
 
     def write(self, data: bytes) -> None:
+        """解析下行帧交给仿真设备处理，响应帧打包进入待读队列。"""
         for frame in self._parser.feed(data):
             for response in self.device.handle(frame):
                 self._outbox.extend(pack_frame(response.type, response.payload, self._variant))
 
     def read(self, timeout_s: float) -> bytes:
+        """在超时内等待并取出全部待读字节；超时返回空。"""
         deadline = time.monotonic() + timeout_s
         while not self._outbox:
             if time.monotonic() >= deadline:
@@ -1246,6 +1300,7 @@ class _CarveraSimIO:
         return data
 
     def close(self) -> None:
+        """清空待读队列。"""
         self._outbox.clear()
 
 
@@ -1253,6 +1308,7 @@ class _CarveraSerialIO:
     """USB 串口传输（pyserial，可选依赖）。"""
 
     def __init__(self, config: dict[str, Any]):
+        """打开串口；缺少 pyserial 或打开失败抛 ProtocolError。"""
         try:
             import serial
         except ImportError as exc:
@@ -1268,14 +1324,17 @@ class _CarveraSerialIO:
             raise ProtocolError(f"串口连接失败：{exc}") from exc
 
     def write(self, data: bytes) -> None:
+        """写入全部字节并 flush。"""
         self._serial.write(data)
         self._serial.flush()
 
     def read(self, timeout_s: float) -> bytes:
+        """按 timeout_s 读取一段字节。"""
         self._serial.timeout = timeout_s
         return self._serial.read(4096)
 
     def close(self) -> None:
+        """关闭串口。"""
         self._serial.close()
 
 
@@ -1283,6 +1342,7 @@ class _CarveraTcpIO:
     """WiFi TCP 传输（设备端口见 UDP 3333 广播，默认 2222）。"""
 
     def __init__(self, config: dict[str, Any]):
+        """建立 TCP 连接；失败抛 ProtocolError。"""
         try:
             self._socket = socket.create_connection(
                 (config["host"], int(config.get("tcp_port", 2222))),
@@ -1292,9 +1352,11 @@ class _CarveraTcpIO:
             raise ProtocolError(f"TCP 连接失败：{exc}") from exc
 
     def write(self, data: bytes) -> None:
+        """发送全部字节。"""
         self._socket.sendall(data)
 
     def read(self, timeout_s: float) -> bytes:
+        """按 timeout_s 读取一段字节；超时返回空。"""
         self._socket.settimeout(timeout_s)
         try:
             return self._socket.recv(8192)
@@ -1302,6 +1364,7 @@ class _CarveraTcpIO:
             return b""
 
     def close(self) -> None:
+        """关闭套接字。"""
         self._socket.close()
 
 

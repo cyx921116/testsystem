@@ -71,6 +71,7 @@ def render_template(value: Any, context: dict[str, Any]) -> Any:
             return None
 
     def replace(match: re.Match[str]) -> str:
+        """替换单个占位符：路径解析失败保留原文，None 转空串，对象转 JSON。"""
         try:
             resolved = resolve_path(context, match.group(1).strip())
         except KeyError:

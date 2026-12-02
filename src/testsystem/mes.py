@@ -23,6 +23,7 @@ class MESUploadError(RuntimeError):
     """上传失败：response 保留 MES 返回原文（截断后入库），便于排查对端问题。"""
 
     def __init__(self, message: str, response: str = ""):
+        """记录失败消息与 MES 响应原文。"""
         super().__init__(message)
         self.response = response
 
@@ -45,6 +46,7 @@ class MESUploader:
     """上传器：状态机 PENDING → UPLOADING → SUCCESS/FAILED，每次尝试都留痕。"""
 
     def __init__(self, database: Database):
+        """绑定数据库实例。"""
         self.db = database
 
     def upload(self, report_id: str) -> dict[str, Any]:

@@ -156,6 +156,7 @@ def _subflow_graph(steps: Any, subflows: dict[str, Any]) -> dict[str, set[str]]:
     graph: dict[str, set[str]] = {ROOT_FLOW: set()}
 
     def visit(nodes: Any, owner: str) -> None:
+        """递归遍历节点树，把 subflow 调用记录到 owner 名下。"""
         if not isinstance(nodes, list):
             return
         for node in nodes:
@@ -196,6 +197,7 @@ def _check_subflow_calls(
     visited: set[str] = set()
 
     def walk(name: str, depth: int, trail: list[str]) -> None:
+        """深度优先遍历调用图：检测循环调用与超过 6 层的调用链。"""
         if name in visiting:
             errors.append(f"子流程存在循环调用：{' -> '.join([*trail, name])}")
             return

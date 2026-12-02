@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 账号权限页（管理员）：用户创建/启停/重置密码，以及按角色的功能分配。 */
 import { onMounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatTime, roleText } from "../lib/format";

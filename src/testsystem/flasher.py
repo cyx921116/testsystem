@@ -180,6 +180,7 @@ class BaseFlasher:
     name = "base"
 
     def __init__(self, config: dict[str, Any] | None = None):
+        """保存后端配置；connected 标记烧录器连接状态。"""
         self.config = config or {}
         self.connected = False
 
@@ -188,13 +189,16 @@ class BaseFlasher:
         raise NotImplementedError
 
     def flash(self, request: dict[str, Any], on_progress: ProgressCallback | None = None) -> dict[str, Any]:
+        """执行烧录并返回结果字典；子类必须实现。"""
         raise NotImplementedError
 
     def close(self) -> None:
+        """复位连接标记；持有真实句柄的子类覆盖时先释放资源。"""
         self.connected = False
 
     @staticmethod
     def _tick(on_progress: ProgressCallback | None, percent: int, message: str) -> None:
+        """上报一次进度（百分比 + 阶段消息）；无回调时跳过。"""
         if on_progress:
             on_progress(percent, message)
 
@@ -205,6 +209,7 @@ class SimulatorFlasher(BaseFlasher):
     name = "simulator"
 
     def probe(self) -> dict[str, Any]:
+        """仿真后端始终可用。"""
         return {"ok": True, "message": "仿真烧录器就绪"}
 
     def flash(self, request: dict[str, Any], on_progress: ProgressCallback | None = None) -> dict[str, Any]:
@@ -252,6 +257,7 @@ class JLinkFlasher(BaseFlasher):
     name = "jlink"
 
     def probe(self) -> dict[str, Any]:
+        """检查 pylink-square 是否已安装。"""
         module = DRIVER_MODULES[self.name]
         if module and importlib.util.find_spec(module) is None:
             return {"ok": False, "message": "缺少 pylink-square，请执行 uv sync --extra hardware"}
@@ -320,6 +326,7 @@ class ExternalToolFlasher(BaseFlasher):
     name = "external_tool"
 
     def probe(self) -> dict[str, Any]:
+        """检查是否已配置烧录命令模板。"""
         if not str(self.config.get("command", "")).strip():
             return {"ok": False, "message": "未配置烧录命令模板"}
         return {"ok": True, "message": "已配置外部烧录命令"}
@@ -371,6 +378,7 @@ class ExternalToolFlasher(BaseFlasher):
 
 def _split_command(command: str) -> list[str]:
     # Windows 路径含反斜杠，POSIX 拆分规则会把反斜杠当转义符，因此按非 POSIX 规则拆分后去掉引号。
+    """拆分命令行：Windows 按非 POSIX 规则（保留路径反斜杠）再去引号，其余平台按 POSIX 规则。"""
     if os.name == "nt":
         return [part.strip('"') for part in shlex.split(command, posix=False)]
     return shlex.split(command)

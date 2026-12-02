@@ -156,10 +156,12 @@ class StartPayload(SNPayload):
 
 
 class ConfigPayload(BaseModel):
+    """通用配置请求体：协议通讯、MES 等以 JSON 对象整体读写的配置。"""
     config: dict[str, Any]
 
 
 class SettingsPayload(BaseModel):
+    """系统设置请求体：工位号、操作员、SN 校验正则、自动上传开关与最大复测次数。"""
     station_id: str = Field(min_length=1, max_length=64)
     operator: str = Field(min_length=1, max_length=64)
     sn_pattern: str = Field(min_length=1, max_length=500)
@@ -168,6 +170,7 @@ class SettingsPayload(BaseModel):
 
 
 class FirmwareRegisterPayload(BaseModel):
+    """固件登记请求体：固件来源路径、版本号、适用产品型号与描述。"""
     source: str = Field(min_length=1, max_length=500)
     version: str = Field(min_length=1, max_length=64)
     product_model: str = Field(default="", max_length=64)
@@ -175,15 +178,18 @@ class FirmwareRegisterPayload(BaseModel):
 
 
 class FlasherConfigPayload(BaseModel):
+    """烧录器配置请求体：烧录后端类型及其参数字典。"""
     backend: str = Field(min_length=1, max_length=32)
     config: dict[str, Any] = Field(default_factory=dict)
 
 
 class MasterSyncPayload(BaseModel):
+    """MES 主数据同步请求体：target 指定同步产品、工位或两者。"""
     target: str = Field(default="both", pattern="^(products|stations|both)$")
 
 
 class MasterItemPayload(BaseModel):
+    """MES 主数据条目请求体：产品/工位的编码、名称与规格。"""
     code: str = Field(default="", max_length=64)
     name: str = Field(default="", max_length=200)
     spec: str = Field(default="", max_length=200)
@@ -593,6 +599,7 @@ def _manual_carvera() -> Any:
 
 
 class ManualExecutePayload(BaseModel):
+    """手动控制请求体：设备操作名与参数字典。"""
     operation: str = Field(min_length=1, max_length=64)
     params: dict[str, Any] = {}
 
@@ -1111,6 +1118,7 @@ def get_run(run_id: str) -> dict[str, Any]:
 
 
 class DebugCommandPayload(BaseModel):
+    """单步调试指令请求体：continue 继续 / step 下一测试项 / stop 中止。"""
     command: str = Field(pattern="^(continue|step|stop)$")
 
 
@@ -1217,6 +1225,7 @@ class NoCacheStaticFiles(StaticFiles):
     避免前端更新后 HTML 已新、CSS/JS 仍是旧缓存导致的页面错乱。"""
 
     async def get_response(self, path: str, scope: Any) -> Any:
+        """在静态资源响应上追加 no-cache 头。"""
         response = await super().get_response(path, scope)
         response.headers["Cache-Control"] = "no-cache"
         return response
@@ -1228,4 +1237,5 @@ app.mount("/static", NoCacheStaticFiles(directory=STATIC_DIR), name="static")
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     # no-cache：浏览器每次都回源校验首页，避免服务重启/前端更新后仍展示缓存的旧页面
+    """首页：返回前端入口 index.html（no-cache，前端更新后浏览器立即取到新页面）。"""
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})

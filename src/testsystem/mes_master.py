@@ -100,6 +100,7 @@ class MESMasterData:
     """主数据服务：封装两种来源（模拟器/HTTP）的同步与本地维护规则。"""
 
     def __init__(self, database: Database):
+        """绑定数据库实例。"""
         self.db = database
 
     def master_config(self) -> dict[str, Any]:

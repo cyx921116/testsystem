@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** MES 配置页：上报参数与字段映射、工位策略，以及主数据（产品/工位）的同步与本地维护。 */
 import { computed, onMounted, reactive, ref } from "vue";
 import { api } from "../lib/api";
 import { formatTime, parseJsonField } from "../lib/format";

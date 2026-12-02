@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 通讯配置页：各协议的参数表单/JSON 编辑、保存与“测试连接”验证。 */
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { api } from "../lib/api";
 import { downloadText, fileTimestamp, parseJsonField } from "../lib/format";

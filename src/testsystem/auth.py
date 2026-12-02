@@ -82,6 +82,7 @@ class AuthService:
     """账号与会话服务：初始化默认账号、登录校验、令牌签发/校验、账号管理。"""
 
     def __init__(self, database: Database):
+        """绑定数据库实例。"""
         self.db = database
 
     def initialize(self) -> None:
@@ -280,11 +281,13 @@ class AuthService:
 
 
 class LoginPayload(BaseModel):
+    """登录请求体：用户名与密码。"""
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=128)
 
 
 class UserPayload(BaseModel):
+    """创建账号请求体：用户名、显示名、角色、初始密码与可选功能分配。"""
     username: str = Field(min_length=2, max_length=32)
     display_name: str = Field(min_length=1, max_length=64)
     role: str
@@ -294,18 +297,22 @@ class UserPayload(BaseModel):
 
 
 class FeaturesPayload(BaseModel):
+    """功能分配请求体：生效功能 key 列表，整体覆盖。"""
     features: list[str] = Field(max_length=32)
 
 
 class EnabledPayload(BaseModel):
+    """账号启用/停用请求体。"""
     enabled: bool
 
 
 class PasswordPayload(BaseModel):
+    """重置密码请求体：新密码。"""
     password: str = Field(min_length=8, max_length=128)
 
 
 class ChangePasswordPayload(BaseModel):
+    """修改密码请求体：当前密码与新密码。"""
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=8, max_length=128)
 
@@ -336,6 +343,7 @@ def create_auth_router(service: AuthService) -> APIRouter:
 
     @router.post("/login")
     def login(payload: LoginPayload, response: Response) -> dict[str, Any]:
+        """登录：校验口令后签发会话 Cookie；失败统一返回 401，不区分用户不存在或密码错误。"""
         user = service.authenticate(payload.username, payload.password)
         if user is None:
             raise HTTPException(401, "用户名或密码错误，或账号已停用")
@@ -344,16 +352,19 @@ def create_auth_router(service: AuthService) -> APIRouter:
 
     @router.post("/logout")
     def logout(response: Response) -> dict[str, str]:
+        """登出：删除会话 Cookie。"""
         response.delete_cookie(SESSION_COOKIE, path="/")
         return {"message": "已退出登录"}
 
     @router.get("/me")
     def me(request: Request) -> dict[str, Any]:
         # 用户由认证中间件解析并挂到 request.state.user
+        """返回当前登录用户信息（由认证中间件解析挂载）。"""
         return {"user": request.state.user}
 
     @router.post("/password")
     def change_password(payload: ChangePasswordPayload, request: Request, response: Response) -> dict[str, str]:
+        """修改当前用户密码；改密后重新签发会话 Cookie，避免当前用户被登出。"""
         username = request.state.user["username"]
         service.change_password(username, payload.current_password, payload.new_password)
         # 改密后旧令牌已因会话版本递增而失效，这里为当前用户重新签发，避免被登出
@@ -362,6 +373,7 @@ def create_auth_router(service: AuthService) -> APIRouter:
 
     @router.get("/users")
     def users() -> list[dict[str, Any]]:
+        """列出全部账号（管理员）。"""
         return service.list_users()
 
     @router.get("/features")
@@ -374,18 +386,22 @@ def create_auth_router(service: AuthService) -> APIRouter:
 
     @router.post("/users", status_code=201)
     def create_user(payload: UserPayload) -> dict[str, Any]:
+        """创建账号（管理员）。"""
         return service.create_user(payload.username, payload.display_name, payload.role, payload.password, payload.features)
 
     @router.put("/users/{username}/features")
     def set_features(username: str, payload: FeaturesPayload) -> dict[str, Any]:
+        """整体覆盖指定账号的功能分配（管理员）。"""
         return service.set_features(username, payload.features)
 
     @router.put("/users/{username}/enabled")
     def set_enabled(username: str, payload: EnabledPayload, request: Request) -> dict[str, Any]:
+        """启用/停用指定账号（管理员）。"""
         return service.set_enabled(username, payload.enabled, request.state.user["username"])
 
     @router.put("/users/{username}/password")
     def reset_password(username: str, payload: PasswordPayload) -> dict[str, str]:
+        """重置指定账号密码（管理员）；会话版本递增使该用户旧会话立即失效。"""
         service.reset_password(username, payload.password)
         return {"message": "密码已重置，该用户需要重新登录"}
 

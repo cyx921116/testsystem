@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 手动控制页：Carvera 设备连接与状态/诊断查询，手动执行点动、主轴、激光等设备操作。 */
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { api } from "../lib/api";
 import { carveraOperations, carveraParamSpecs, manualOpGroups } from "../lib/constants";

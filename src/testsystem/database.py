@@ -381,6 +381,7 @@ class Database:
 
     def __init__(self, path: str | Path | None = None):
         # 未显式指定路径时，使用 <工作目录>/data/testsystem.db（可用 TESTSYSTEM_DATA_DIR 覆盖）
+        """确定数据库文件路径（默认 <工作目录>/data/testsystem.db）并确保目录存在。"""
         if path is None:
             data_dir = Path(os.getenv("TESTSYSTEM_DATA_DIR", str(Path.cwd() / "data")))
             data_dir.mkdir(parents=True, exist_ok=True)

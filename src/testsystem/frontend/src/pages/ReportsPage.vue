@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 报告页：按 SN/结果/MES 状态筛选查询报告，支持查看详情、下载与手动上传 MES。 */
 import { onMounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatDuration, formatTime, mesStatusText } from "../lib/format";

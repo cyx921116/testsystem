@@ -55,6 +55,7 @@ class ScriptValidationError(ValueError):
     """编译失败：errors 为逐条错误描述（含字段路径），整体消息用中文分号连接。"""
 
     def __init__(self, errors: list[str]):
+        """保存逐条错误列表；整体消息用中文分号连接。"""
         super().__init__("；".join(errors))
         self.errors = errors
 

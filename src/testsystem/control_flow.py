@@ -36,6 +36,7 @@ class ControlFlowRunner:
         protocols: dict[str, BaseProtocol],
         flashers: dict[str, Any] | None = None,
     ):
+        """绑定执行器与运行记录，保存脚本、协议/烧录连接池并初始化执行状态。"""
         self.service = service
         self.db = service.db
         self.run = run
@@ -272,6 +273,7 @@ class ControlFlowRunner:
         started_at = self._start_control(node, path)
 
         def branch_run(branch: dict[str, Any]) -> dict[str, Any]:
+            """在独立连接与隔离上下文中执行一个并行分支，返回成功标记与结果。"""
             branch_context = deepcopy(context)
             branch_protocols: dict[str, BaseProtocol] = {}
             branch_flashers: dict[str, Any] = {}

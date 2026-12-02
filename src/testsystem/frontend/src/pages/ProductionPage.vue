@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 生产执行台：扫码开工、运行状态轮询、单步调试入口与逐项结果展示的主操作页。 */
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { displayValue, formatDuration, formatTime, mesStatusText } from "../lib/format";

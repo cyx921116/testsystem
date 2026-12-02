@@ -138,6 +138,7 @@ class CarveraFrame:
 
     @property
     def text(self) -> str:
+        """负载按 UTF-8 解码为文本并去除首尾空白。"""
         return self.payload.decode("utf-8", errors="replace").strip()
 
 
@@ -159,6 +160,7 @@ class FrameParser:
     """
 
     def __init__(self, variant: str = "modbus") -> None:
+        """校验并保存 CRC16 变体，初始化接收缓冲与丢帧计数。"""
         if variant not in CRC16_VARIANTS:
             raise ValueError(f"不支持的 CRC16 变体：{variant}")
         self.variant = variant
@@ -167,6 +169,7 @@ class FrameParser:
         self.dropped = 0
 
     def feed(self, data: bytes) -> list[CarveraFrame]:
+        """喂入一段字节流，返回解析出的完整帧列表（坏帧丢弃并计入 dropped）。"""
         self._buffer.extend(data)
         frames = []
         while True:
@@ -181,6 +184,7 @@ class FrameParser:
         return frames
 
     def _extract(self) -> CarveraFrame | None:
+        """从缓冲区尝试取出一帧；数据不足返回 None，校验失败抛 FrameError。"""
         start = self._buffer.find(FRAME_HEADER)
         if start < 0:
             # 保留可能是帧头前一个 0x86 的字节，其余丢弃
@@ -422,6 +426,7 @@ class CarveraDeviceSim:
     """
 
     def __init__(self, config: dict[str, Any] | None = None):
+        """按配置初始化虚拟机器状态、虚拟 SD 卡文件与 WiFi 扫描结果。"""
         config = config or {}
         self.sn = str(config.get("sn", "Z1SIM0001"))
         self.version = str(config.get("version", "1.0.7.0.1.4"))
@@ -479,6 +484,7 @@ class CarveraDeviceSim:
         return [CarveraFrame(PTYPE_NORMAL_INFO, b"unsupported frame type")]
 
     def _handle_single(self, command: bytes) -> list[CarveraFrame]:
+        """处理单字节指令帧：状态查询（?）、急停（!）、暂停/恢复保持。"""
         if command == CMD_STATUS.encode():
             return [CarveraFrame(PTYPE_STATUS_RES, self._status_text().encode())]
         if command == CMD_ESTOP.encode():
@@ -496,6 +502,7 @@ class CarveraDeviceSim:
         return [CarveraFrame(PTYPE_NORMAL_INFO, b"unknown command")]
 
     def _handle_multi(self, command: str) -> list[CarveraFrame]:
+        """处理多字节指令帧：诊断、目录管理、WiFi、文件传输与文本指令。"""
         head = command.strip().partition(" ")[0]
         if head == "diagnose":
             return [CarveraFrame(PTYPE_DIAG_RES, self._diag_text().encode())]
@@ -556,6 +563,7 @@ class CarveraDeviceSim:
 
     # 坐标设置/点动（G10、G91G0）、归零（$H）、解锁（$X）等 G 代码与 M 代码指令（规约 2.4）
     def _run_gcode(self, head: str, argument: str) -> str:
+        """仿真 G 代码与 M 代码指令：改写坐标/刀具/主轴/激光/开关等状态并统一应答。"""
         match = re.fullmatch(r"G10L20P0([XYZA])(-?\d+(?:\.\d+)?)", head)
         if match:  # 菜单 X=0 / Set X 等：设置轴工作坐标
             self.wpos[match[1]] = float(match[2])
@@ -666,13 +674,16 @@ class CarveraDeviceSim:
 
     @staticmethod
     def _finish() -> list[CarveraFrame]:
+        """生成收集结束帧（0x84）。"""
         return [CarveraFrame(PTYPE_LOAD_FINISH, b"")]
 
     @staticmethod
     def _load_error(message: str) -> list[CarveraFrame]:
+        """生成收集失败帧（0x85），负载为失败原因文本。"""
         return [CarveraFrame(PTYPE_LOAD_ERROR, message.encode())]
 
     def _list_dir(self, command: str) -> list[CarveraFrame]:
+        """仿真 ls：列出虚拟目录内容（-s 附大小与日期）；目录不存在回 0x85。"""
         argument = command.strip().partition(" ")[2].strip()
         detailed = argument.startswith("-s")
         path = (argument[2:].strip() if detailed else argument) or "/sd"
@@ -694,6 +705,7 @@ class CarveraDeviceSim:
         return frames + self._finish()
 
     def _manage_path(self, head: str, command: str) -> list[CarveraFrame]:
+        """仿真 mkdir/rm/mv：改写虚拟文件系统，应答结束帧或错误帧。"""
         arguments = command.strip().split(" ", 1)[1].split() if " " in command.strip() else []
         if head == "mkdir":
             return self._finish()  # 目录由文件路径隐含，创建即成功
@@ -715,6 +727,7 @@ class CarveraDeviceSim:
         return self._load_error(f"invalid {head} command")
 
     def _wlan(self, command: str) -> list[CarveraFrame]:
+        """仿真 wlan：扫描（-e）、断开（-d disconnect）与连接（按 wifi_list 判定成败）。"""
         argument = command.strip().partition(" ")[2].strip()
         if argument == "-e":
             return [CarveraFrame(PTYPE_LOAD_INFO, self.wifi_list.encode())] + self._finish()
@@ -736,6 +749,7 @@ class CarveraDeviceSim:
     # ---------- 文件传输（0xB0~0xB6） ----------
 
     def _start_download(self, command: str) -> list[CarveraFrame]:
+        """开始下载：文件存在则进入下载态并回 0xB0 开始帧，否则回 0x85。"""
         path = command.strip().partition(" ")[2].strip()
         if path not in self.files:
             return self._load_error(f"no such file: {path}")
@@ -743,11 +757,13 @@ class CarveraDeviceSim:
         return [CarveraFrame(PTYPE_FILE_START, path.encode())]
 
     def _start_upload(self, command: str) -> list[CarveraFrame]:
+        """开始上传：进入上传态并回 0xB0 开始帧，等待上位机发送文件摘要。"""
         path = command.strip().partition(" ")[2].strip()
         self._upload = {"path": path, "total": 0, "frame_len": 0, "data": bytearray()}
         return [CarveraFrame(PTYPE_FILE_START, path.encode())]
 
     def _handle_transfer(self, frame: CarveraFrame) -> list[CarveraFrame]:
+        """处理文件传输帧：下载按帧序号供数、上传按序请求下一帧并在收齐后写入虚拟文件。"""
         if frame.type == PTYPE_FILE_VIEW and self._download is not None:
             # 上位机请求文件摘要：4 字节空 + 期望帧长，设备回复 总帧数+帧长度
             want = int.from_bytes(frame.payload[4:6], FRAME_BYTE_ORDER) or DEFAULT_FRAME_SIZE_WIFI
@@ -803,6 +819,7 @@ class CarveraDeviceSim:
             self.spindle_rpm = 0.0
 
     def _status_text(self) -> str:
+        """生成状态报文文本（<...> 格式）；加工中每次查询先推进一次进度。"""
         self._tick_progress()
         progress = self.progress
         running = self.state == "Run"
@@ -827,6 +844,7 @@ class CarveraDeviceSim:
         )
 
     def _diag_text(self) -> str:
+        """生成诊断报文文本（{...} 格式），反映当前各开关与告警状态。"""
         vacuum_on = 1 if self.vacuum else 0
         fan_on = 1 if self.fan else 0
         return (
@@ -841,4 +859,5 @@ class CarveraDeviceSim:
 
     @staticmethod
     def _text_response(text: str) -> list[CarveraFrame]:
+        """把文本包成 0x90 普通信息帧返回。"""
         return [CarveraFrame(PTYPE_NORMAL_INFO, text.encode())]

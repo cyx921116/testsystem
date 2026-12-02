@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 流程编排页：测试流程的创建与编辑（画布/步骤列表双模式）、编译校验与版本发布。 */
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { clone, parseJsonField } from "../lib/format";

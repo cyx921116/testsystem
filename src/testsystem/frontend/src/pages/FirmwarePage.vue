@@ -1,4 +1,5 @@
 <script setup lang="ts">
+/** 固件管理页：固件登记与列表、烧录器后端配置与测试、烧录记录查询。 */
 import { onMounted, reactive, ref } from "vue";
 import { api } from "../lib/api";
 import { formatTime, parseJsonField } from "../lib/format";

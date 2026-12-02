@@ -36,6 +36,7 @@ class StepFailure(RuntimeError):
         expected: Any = None,
         assertions: list[dict[str, Any]] | None = None,
     ):
+        """记录失败消息及实际值/期望值/断言明细。"""
         super().__init__(message)
         self.actual = actual
         self.expected = expected
@@ -54,6 +55,7 @@ class _DebugSession:
     """
 
     def __init__(self, breakpoints: list[str]):
+        """保存断点集合；初始为单步模式（起步即暂停）。"""
         self.breakpoints = set(breakpoints)
         self.mode = "step"
         self.event = threading.Event()
@@ -126,6 +128,7 @@ class TestExecutor:
     """后台执行器：接收运行 ID，串行执行并负责收尾（报告 + 自动上传）。"""
 
     def __init__(self, database: Database):
+        """绑定数据库，创建单工作线程池（运行串行执行）与调试会话表。"""
         self.db = database
         # 单工作线程：运行串行执行，避免并发争用串口等硬件；多运行自动排队
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="production-test")
@@ -368,6 +371,7 @@ class TestExecutor:
     def _flash_progress(self, run_id: str, item_id: str) -> Any:
         """生成烧录进度回调：把百分比与阶段消息写到测试项 message，前端轮询可见。"""
         def report(percent: int, message: str) -> None:
+            """把烧录进度写入测试项 message 字段，前端轮询可见。"""
             self.db.execute(
                 "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
                 (f"烧录 {percent}%：{message}", run_id, item_id),
