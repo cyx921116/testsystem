@@ -86,6 +86,7 @@ Testsystem/
 ├── README.md                  快速启动和常用配置
 ├── docs/
 │   ├── USER_MANUAL.md         用户使用手册（按页面的日常操作说明）
+│   ├── BEGINNER_GUIDE.md      新手开发指南（基础 Python、无前端经验的动手改造教程）
 │   ├── PROJECT_GUIDE.md       本详细开发说明
 │   ├── CONTROL_FLOW.md        v2 控制流、执行语义和前端画布构建
 │   ├── FIRMWARE_FLASH.md      固件烧录框架、固件仓与后端接入路线
