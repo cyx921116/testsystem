@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import string
+import sys
 import tempfile
 import threading
 from contextlib import asynccontextmanager
@@ -1204,7 +1205,11 @@ def upload_report(report_id: str) -> dict[str, Any]:
         raise HTTPException(502, str(exc)) from exc
 
 
-STATIC_DIR = Path(__file__).with_name("static")
+if getattr(sys, "frozen", False):
+    # PyInstaller 打包运行：静态资源经 --add-data 释放到解压根目录下
+    STATIC_DIR = Path(sys._MEIPASS) / "testsystem" / "static"  # type: ignore[attr-defined]
+else:
+    STATIC_DIR = Path(__file__).with_name("static")
 
 
 class NoCacheStaticFiles(StaticFiles):
