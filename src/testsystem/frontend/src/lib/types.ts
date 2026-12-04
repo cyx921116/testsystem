@@ -185,6 +185,33 @@ export interface CarveraFileEntry {
   size: number;
 }
 
+/** 手动控制页的串口选项（GET /api/manual/carvera/ports）。 */
+export interface CarveraSerialPort {
+  device: string;
+  description: string;
+  hwid: string;
+}
+
+/** UDP 3333 广播发现的设备（GET /api/manual/carvera/discover）；Carvera 固件 1.0.9 没有运行状态字段。 */
+export interface CarveraDiscoveredDevice {
+  name: string;
+  ip: string;
+  port: number;
+  busy: boolean;
+  state?: string;
+}
+
+/** 手动控制连接状态（GET /api/manual/carvera/connection）；未连接时只有 connected=false。 */
+export interface CarveraConnection {
+  connected: boolean;
+  transport?: "serial" | "tcp" | "simulator";
+  port?: string;
+  baudrate?: number;
+  host?: string;
+  tcp_port?: number;
+  connected_at?: string;
+}
+
 export interface ReportDetail extends ReportSummary {
   started_at: string;
   script: { name: string; version: number; definition?: any };

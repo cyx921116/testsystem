@@ -8,12 +8,16 @@
 - 上行报文类型：0x81 状态查询响应、0x82 诊断查询响应、0x83/0x84/0x85 目录与配网信息、
   0x90 MDI 普通信息、0x91 告警信息、0xB0-0xB7 文件传输、0x71 固件版本上送。
 
-待核对事项（现有规约提取件缺少文档第 54-67 页，拿到完整文档后修正）：
+与固件源码（CarveraFirmware-1.0.9）逐项对照后确认、联机（2026-12-04，USB 串口 COM5，
+固件 v1.0.9-serfix）实测过的实现细节（规约文档里没写或与固件不一致的地方）：
 
-- 附录 12.1（CRC16 计算方法）不在现有提取件中；已联机核对（固件 1.0.9，USB 串口通道，
-  2026-12-04）：设备实际使用 XMODEM 变体（0x1021 / 初值 0），``crc16_variant`` 默认 xmodem，
-  其余变体保留备用；
-- 多字节字段（数据长度、CRC16）的字节序按大端处理，待附录示例帧核对。
+- CRC16 为 XMODEM 变体（0x1021 / 初值 0），长度与 CRC 均为 big-endian；
+- G/M 代码行：模块可能先打印若干 0x90 信息帧，分发器最后统一补一行 ``ok``/``error``，
+  所以要等到终帧才算指令结束；``!``/``~``/``time <ts>``/未锁定时的 ``$X`` 没有任何应答；
+- 目录项（每条以 \\r\\n 结尾）会多条攒进同一个 0x83 帧，名称里的空格被替换成 0x01；
+- 文件传输：``download``/``upload`` 之后设备不发 0xB0，而是 0xB1（MD5）↔ 0xB2（摘要）握手，
+  数据帧序号从 1 开始，下载帧长由设备决定（串口 128、WiFi 8192）；
+- ``config-get sd <key>`` 应答为 ``sd: <key> is set to <value>``，不是 ``key = value``。
 """
 from __future__ import annotations
 
@@ -36,7 +40,7 @@ DEFAULT_FRAME_SIZE_USB = 128
 # 下行报文类型（Controller → 设备）
 PTYPE_CTRL_SINGLE = 0xA1  # 单字节状态查询类控制指令
 PTYPE_CTRL_MULTI = 0xA2  # 多字节控制指令或 G 代码
-# 文件传输（上下行共用类型值，本次仅定义常量，传输流程待后续实现）
+# 文件传输（上下行共用类型值；握手流程见 CarveraProtocol._download_file/_upload_file）
 PTYPE_FILE_START = 0xB0
 PTYPE_FILE_MD5 = 0xB1
 PTYPE_FILE_VIEW = 0xB2
@@ -62,6 +66,9 @@ CMD_ESTOP = "\x18"
 CMD_HOLD = "!"
 CMD_RESUME_HOLD = "~"
 SINGLE_BYTE_COMMANDS = {CMD_STATUS, CMD_ESTOP, CMD_HOLD, CMD_RESUME_HOLD}
+
+# 固件交给 Player 模块处理的控制台指令：HALT 状态下整组被忽略（不应答）
+PLAYER_COMMANDS = {"play", "progress", "abort", "suspend", "resume", "goto", "buffer", "upload", "download"}
 
 # 机器运行状态（规约 3.3 节第 1 字段）
 MACHINE_STATES = ("Idle", "Run", "Sleep", "Pause", "Wait", "Tool", "Alarm", "Home", "Hold")
@@ -280,6 +287,7 @@ def parse_status(text: str) -> dict[str, Any]:
             names = ["mode", "on", "test", "power", "override"]
             result["laser"] = dict(zip(names, values))
         elif key == "P":
+            # 第 3 个值：规约 V0.16 为剩余时间；Carvera 固件 1.0.9 给的是已用时间（elapsed_secs）
             result["progress"] = _pick(values, ["line", "percent", "remaining_s"])
         elif key == "A":
             result["atc"] = values[0]
@@ -388,11 +396,14 @@ def parse_sys_time(text: str) -> dict[str, Any]:
 
 
 def parse_list_entry(line: str) -> dict[str, Any]:
-    """解析 ls -s 返回的一行（规约 2.5-1）：目录名以 / 结尾、大小为 0，大小与日期间以空格分割。"""
+    """解析 ls -s 返回的一行（规约 2.5-1）：目录名以 / 结尾、大小为 0，大小与日期间以空格分割。
+
+    固件把名称里的空格替换成 0x01（避免与分隔符混淆），这里还原为空格。
+    """
     text = line.strip()
     name, _, rest = text.partition(" ")
     size_text, _, date = rest.strip().partition(" ")
-    entry: dict[str, Any] = {"name": name, "raw": text}
+    entry: dict[str, Any] = {"name": name.replace("\x01", " "), "raw": text}
     entry["directory"] = name.endswith("/")
     try:
         entry["size"] = int(size_text)
@@ -405,9 +416,12 @@ def parse_list_entry(line: str) -> dict[str, Any]:
 
 
 def parse_wifi_entry(line: str) -> dict[str, Any]:
-    """解析 wlan -e 扫描结果一行（规约 2.6-1）：``SSID,是否需要密码,信号强度,是否当前连接``。"""
+    """解析 wlan -e 扫描结果一行（规约 2.6-1）：``SSID,是否需要密码,信号强度,是否当前连接``。
+
+    固件把 SSID 里的空格替换成 0x01，这里还原为空格。
+    """
     parts = [item.strip() for item in line.strip().split(",")]
-    entry: dict[str, Any] = {"ssid": parts[0] if parts else "", "raw": line.strip()}
+    entry: dict[str, Any] = {"ssid": parts[0].replace("\x01", " ") if parts else "", "raw": line.strip()}
     if len(parts) > 1:
         entry["auth"] = parts[1] == "1"
     if len(parts) > 2:
@@ -418,30 +432,63 @@ def parse_wifi_entry(line: str) -> dict[str, Any]:
 
 
 def parse_udp_broadcast(text: str) -> dict[str, Any] | None:
-    """解析 UDP 3333 广播（规约 3.6）：``名称,IP,TCP端口,busy标志,运行状态``，字段不足返回 None。"""
+    """解析 UDP 3333 广播（规约 3.6）：``名称,IP,TCP端口,busy标志[,运行状态]``，字段不足返回 None。
+
+    运行状态是规约 V0.16 新增的第 5 个字段；Carvera 固件 1.0.9 只广播前 4 个字段。
+    """
     parts = [item.strip() for item in text.strip().split(",")]
-    if len(parts) < 5:
+    if len(parts) < 4:
         return None
     return {
         "name": parts[0],
         "ip": parts[1],
         "port": _scalar(parts[2]),
         "busy": parts[3] == "1",
-        "state": parts[4],
+        "state": parts[4] if len(parts) > 4 and parts[4] else "",
     }
 
 
+def parse_config_get(text: str) -> str | None:
+    """解析 config-get 应答并返回参数值；参数不存在返回 None。
+
+    固件格式（Configurator.cpp，联机实测）：``sd: uart.baud_rate is set to 115200``、
+    ``sd: uart.baud_rate is not in config``；``<key> = <value>`` 形式同样接受。
+    其他应答（如 ``sd source does not exist``）不是查询结果，原样作为 ValueError 抛出。
+    """
+    value = text.strip()
+    match = re.match(r"^\S+: (.+?) is set to (.*)$", value)
+    if match:
+        return match[2].strip()
+    if re.match(r"^\S+: .+? is not in config$", value):
+        return None
+    pair = parse_kv_text(value)
+    if pair:
+        return pair[1]
+    raise ValueError(value)
+
+
 class CarveraDeviceSim:
-    """Carvera/Makera 设备仿真器：接收下行帧并生成符合规约的上行帧。
+    """Carvera/Makera 设备仿真器：接收下行帧并生成与固件一致的上行帧。
+
+    应答行为按 Carvera 固件 1.0.9（源码对照 + 联机实测）建模：
+    - ``!``/``~``/``time <ts>``/未锁定时的 ``$X`` 不回任何帧，``!`` 之后状态为 Hold；
+    - ``play``/``abort``/``reset`` 等回固件原文（不是统一的 ok），HALT 状态下忽略 Player 指令；
+    - ``ls`` 把多条目录项（\\r\\n 结尾）攒进同一个 0x83 帧，``rm``/``mv``/``mkdir`` 以
+      0x84/0x85 结束而原因走 0x90；``wlan`` 只有带 ``-e`` 才回 0x84 结束帧；
+    - 文件传输用 0xB1(MD5)↔0xB2(摘要) 握手，数据帧序号从 1 开始，下载帧长由设备决定。
+    规约 V0.16 里 1.0.9 固件未实现的指令（sn-get、sys-time、0xB7 查询等）按规约应答。
 
     维护一台虚拟机器的状态机（Idle/Run/Pause/Hold/Alarm）、加工进度与虚拟
     SD 卡文件系统，响应状态/诊断查询、目录管理（ls/mkdir/rm/mv）、WiFi 配网
-    （wlan）、当前加工文件查询（0xB7）与文件上传/下载（0xB0~0xB6），
+    （wlan）、当前加工文件查询（0xB7）与文件上传/下载（0xB1~0xB6），
     并跟踪坐标/刀具/主轴/激光/辅助开关等可被 G 代码与 M 代码指令改写的状态，
     用于无硬件验证帧编解码与测试流程。
     配置项：sn、version、model、factory_code、probe_address、latency_ms、
     files（虚拟文件 {路径: 文本内容}）、wifi_list（扫描结果文本）。
     """
+
+    #: 文件取消帧负载：固件按 ``char buf[] = "ok\\r\\n"`` 的 sizeof 发送，带结尾 NUL
+    CAN_PAYLOAD = b"ok\r\n\x00"
 
     def __init__(self, config: dict[str, Any] | None = None):
         """按配置初始化虚拟机器状态、虚拟 SD 卡文件与 WiFi 扫描结果。"""
@@ -452,11 +499,16 @@ class CarveraDeviceSim:
         self.factory_code = int(config.get("factory_code", 4))
         self.probe_address = int(config.get("probe_address", 1085))
         self.latency_ms = max(0, int(config.get("latency_ms", 0)))
+        #: 设备端下载帧长的默认值（固件：串口 128 / WiFi 8192；仿真取 WiFi 值，上位机可在 0xB2 里指定）
+        self.download_frame_size = DEFAULT_FRAME_SIZE_WIFI
         self.state = "Idle"
+        self._hold_from = ""
         self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
         self.feed_override = 100
         self.spindle_override = 100
         self.started_at = time.time()
+        #: 机器时钟（Unix 秒）；未同步时 ``time`` 返回开机以来的秒数
+        self.clock = 0
         self.playing_file = ""
         files = config.get("files") or {"/sd/gcodes/demo.nc": "G21\nG1 X10 F3000\n", "/sd/config.txt": "stop_on_cover_open true\n"}
         self.files: dict[str, bytes] = {str(path): str(content).encode() for path, content in files.items()}
@@ -481,13 +533,21 @@ class CarveraDeviceSim:
         self.tool_sensor_pwr = 0
         self.wp_change_pwr = 0
         self.config_store = {"stop_on_cover_open": "true"}
+        # 文件传输状态（下载/上传互斥）；md5_store 保存上传时上位机告知的 MD5（固件写入 .md5 旁路文件）
         self._download: dict[str, Any] | None = None
         self._upload: dict[str, Any] | None = None
+        self.md5_store: dict[str, str] = {}
 
     def handle(self, frame: CarveraFrame) -> list[CarveraFrame]:
         """处理一帧下行报文，返回零或多帧上行响应（诊断查询走 0x82 独立帧）。"""
         if self.latency_ms:
             time.sleep(self.latency_ms / 1000)
+        if self._download is not None or self._upload is not None:
+            # 传输期间固件的普通指令解析不运行（? 也不应答），只有文件帧交给传输状态机
+            if frame.type in {PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA,
+                              PTYPE_FILE_END, PTYPE_FILE_CAN, PTYPE_FILE_RETRY}:
+                return self._handle_transfer(frame)
+            return []
         if frame.type == PTYPE_CTRL_SINGLE:
             return self._handle_single(frame.payload[:1])
         if frame.type == PTYPE_CTRL_MULTI:
@@ -497,31 +557,35 @@ class CarveraDeviceSim:
                 return [CarveraFrame(PTYPE_FILE_QUERY, b"")]
             md5 = hashlib.md5(self.files.get(self.playing_file, b"")).hexdigest()
             return [CarveraFrame(PTYPE_FILE_QUERY, f"{self.playing_file}|{md5}".encode())]
-        if frame.type in {PTYPE_FILE_VIEW, PTYPE_FILE_DATA, PTYPE_FILE_END, PTYPE_FILE_CAN, PTYPE_FILE_RETRY}:
-            return self._handle_transfer(frame)
         return [CarveraFrame(PTYPE_NORMAL_INFO, b"unsupported frame type")]
 
     def _handle_single(self, command: bytes) -> list[CarveraFrame]:
-        """处理单字节指令帧：状态查询（?）、急停（!）、暂停/恢复保持。"""
+        """处理单字节指令帧：状态查询（?）、急停（0x18）、Hold（!）/解除 Hold（~）。
+
+        ``!``/``~`` 固件不应答；``?`` 回 0x81 状态帧；急停回一行告警文本。
+        """
         if command == CMD_STATUS.encode():
             return [CarveraFrame(PTYPE_STATUS_RES, self._status_text().encode())]
         if command == CMD_ESTOP.encode():
             self.state = "Alarm"
             self.spindle_rpm = 0.0
-            return [CarveraFrame(PTYPE_NORMAL_INFO, b"ok")]
+            return [CarveraFrame(PTYPE_NORMAL_INFO, b"ALARM: Abort during cycle\r\n")]
         if command == CMD_HOLD.encode():
-            if self.state == "Run":
+            if self.state in {"Idle", "Run"}:
+                self._hold_from = self.state
                 self.state = "Hold"
-            return [CarveraFrame(PTYPE_NORMAL_INFO, b"ok")]
+            return []
         if command == CMD_RESUME_HOLD.encode():
             if self.state == "Hold":
-                self.state = "Run"
-            return [CarveraFrame(PTYPE_NORMAL_INFO, b"ok")]
+                self.state = self._hold_from or "Idle"
+            return []
         return [CarveraFrame(PTYPE_NORMAL_INFO, b"unknown command")]
 
     def _handle_multi(self, command: str) -> list[CarveraFrame]:
         """处理多字节指令帧：诊断、目录管理、WiFi、文件传输与文本指令。"""
         head = command.strip().partition(" ")[0]
+        if head in PLAYER_COMMANDS and self.state == "Alarm":
+            return []  # HALT 状态下固件忽略 Player 指令，不应答
         if head == "diagnose":
             return [CarveraFrame(PTYPE_DIAG_RES, self._diag_text().encode())]
         if head == "ls":
@@ -534,10 +598,12 @@ class CarveraDeviceSim:
             return self._start_download(command)
         if head == "upload":
             return self._start_upload(command)
-        return self._text_response(self._run_command(command))
+        text = self._run_command(command)
+        texts = [text] if isinstance(text, str) else text
+        return [CarveraFrame(PTYPE_NORMAL_INFO, item.encode()) for item in texts if item]
 
-    def _run_command(self, command: str) -> str:
-        """执行多字节指令并返回响应文本（仿真约定：控制类指令统一应答 ok）。"""
+    def _run_command(self, command: str) -> str | list[str]:
+        """执行多字节指令并返回响应文本（空文本表示固件不应答）。"""
         head, _, argument = command.partition(" ")
         head = head.strip()
         argument = argument.strip()
@@ -553,24 +619,43 @@ class CarveraDeviceSim:
             uptime = int(time.time() - self.started_at)
             return f"sys-time-data = 2026/04/09 16:20,{uptime},{int(uptime / 2)}"
         if head == "time":
-            return f"time = {argument or int(time.time())}"
+            if argument:  # time <ts>：固件只设置时钟，不应答
+                self.clock = int(argument)
+                return ""
+            return f"time = {self.clock or int(time.time() - self.started_at)}"
         if head == "play":
+            if self.state in {"Run", "Pause"}:
+                return "Currently printing, abort print first"
+            if argument not in self.files:
+                return f"File not found: {argument}"
             self.state = "Run"
             self.playing_file = argument
             self.spindle_rpm = 10000.0
             self.progress = {"line": 0, "percent": 0, "remaining_s": 600}
-            return "ok"
-        if head == "suspend" and self.state == "Run":
+            return [f"Playing {argument}", f"  File size {len(self.files[argument])}"]
+        if head == "progress":
+            return ""  # 仿真不在加工中回显进度，与固件空闲时一致
+        if head == "suspend":
+            if self.state == "Pause":
+                return "Already suspended!"
+            if self.state != "Run":
+                return "Can not suspend when not playing file!"
             self.state = "Pause"
-            return "ok"
-        if head == "resume" and self.state == "Pause":
+            return "Suspending , waiting for queue to empty..."
+        if head == "resume":
+            if self.state != "Pause":
+                return "Not suspended"
             self.state = "Run"
-            return "ok"
+            return "Resuming playing..."
         if head == "abort":
+            if self.state not in {"Run", "Pause"}:
+                return "Not currently playing"
             self.state = "Idle"
             self.spindle_rpm = 0.0
             self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
-            return "ok"
+            return "Aborted playing or paused file."
+        if head == "buffer":
+            return f"Command buffered: {argument}"
         if head == "M220":
             self.feed_override = int(argument.lstrip("S") or 100)
             return "ok"
@@ -596,22 +681,27 @@ class CarveraDeviceSim:
             self.mpos[axis] += delta
             self.wpos[axis] += delta
             return "ok"
-        if head == "$X":  # Unlock：解除故障锁定
+        if head == "$X":  # Unlock：固件只在 HALT 状态下应答 $X，其余时候静默
             if self.state == "Alarm":
                 self.state = "Idle"
-            return "ok"
+                return "[Caution: Unlocked]\nok"
+            return ""
         if head == "$H":  # 归零
             self.mpos = dict.fromkeys(self.mpos, 0.0)
             return "ok"
-        if head == "reset":  # 重启 MCU
+        if head == "reset":  # 重启 MCU：固件回显后约 3 秒复位，复位期间不应答
             self.state = "Idle"
             self.spindle_rpm = 0.0
             self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
-            return "ok"
+            return "Rebooting machine in 3 seconds..."
         match = re.fullmatch(r"M33([12])(?:\.(\d))?", head)
-        if match:  # M331/M332(.1/.2/.4)：自动外部输出/吹气/清理平台/静电清除开关
-            key = {"": "auto_ext_out", "1": "auto_blow", "2": "auto_bed_clean", "4": "static_remove"}[match[2] or ""]
-            self.aux[key] = 1 if match[1] == "1" else 0
+        if match:
+            # M331/M332：自动集尘；M331.3/M332.3：自动外部输出（固件 SimpleShell.cpp）；
+            # .1/.2/.4 为规约里的自动吹气/清理台面/静电清除（Carvera 固件 1.0.9 未实现）
+            key = {"": "dust_on", "3": "auto_ext_out", "1": "auto_blow",
+                   "2": "auto_bed_clean", "4": "static_remove"}.get(match[2] or "")
+            if key:
+                self.aux[key] = 1 if match[1] == "1" else 0
             return "ok"
         match = re.fullmatch(r"M6T(-?\d+)", head) or re.fullmatch(r"M493\.2T(\d+)", head)
         if match:  # 换刀（M6T-1 为卸刀）/指定当前刀具号
@@ -668,22 +758,25 @@ class CarveraDeviceSim:
         if head == "M952":
             self.timelapse_auto = 0
             return "ok"
-        if head == "config-set":  # config-set sd <key> <value>
+        if head == "config-set":  # config-set sd <key> <value>（应答为固件 Configurator.cpp 的原文）
             parts = argument.split(None, 2)
             if len(parts) == 3 and parts[0] == "sd":
                 self.config_store[parts[1]] = parts[2]
-            return "ok"
+                return f"sd: {parts[1]} has been set to {parts[2]}"
+            return "Usage: config-set source setting value # where source is sd, setting is the key and value is the new value"
         if head == "config-get":  # config-get sd <key>
             parts = argument.split()
-            key = parts[1] if len(parts) > 1 else ""
-            if key in self.config_store:
-                return f"{key} = {self.config_store[key]}"
-            return f"unknown config key: {key}"
+            if len(parts) == 2 and parts[0] == "sd":
+                key = parts[1]
+                if key in self.config_store:
+                    return f"sd: {key} is set to {self.config_store[key]}"
+                return f"sd: {key} is not in config"
+            return ""  # 不带来源的 config-get 要加载整份配置缓存，无 SD 卡的固件 1.0.9 会挂死，不应答
         if head == "config-restore":  # 从 default 恢复
             self.config_store = {"stop_on_cover_open": "true"}
-            return "ok"
+            return "Settings restored complete."
         if head == "config-default":  # 当前配置设为 default
-            return "ok"
+            return "Settings save as default complete."
         # M370 清调平、M491 刀具校准、M471/M472 无线探针、M495/M496 探测与 Goto、buffer 预置指令：
         # 仿真不改变状态，统一应答 ok
         return "ok"
@@ -692,22 +785,31 @@ class CarveraDeviceSim:
 
     @staticmethod
     def _finish() -> list[CarveraFrame]:
-        """生成收集结束帧（0x84）。"""
-        return [CarveraFrame(PTYPE_LOAD_FINISH, b"")]
+        """生成收集结束帧（0x84，固件负载为 ok\\r\\n）。"""
+        return [CarveraFrame(PTYPE_LOAD_FINISH, b"ok\r\n")]
 
     @staticmethod
     def _load_error(message: str) -> list[CarveraFrame]:
         """生成收集失败帧（0x85），负载为失败原因文本。"""
         return [CarveraFrame(PTYPE_LOAD_ERROR, message.encode())]
 
+    @staticmethod
+    def _ls_line(name: str, size: int, detailed: bool) -> str:
+        """目录项文本：名称里的空格替换成 0x01；带 -s 时附 ``大小 日期``（日期 YYYYMMDDhhmmss）。"""
+        text = name.replace(" ", "\x01")
+        return f"{text} {size} 20260601120000" if detailed else text
+
     def _list_dir(self, command: str) -> list[CarveraFrame]:
-        """仿真 ls：列出虚拟目录内容（-s 附大小与日期）；目录不存在回 0x85。"""
+        """仿真 ls：目录项以 \\r\\n 结尾、多条攒进同一个 0x83 帧（固件约 4000 字节切一帧）。
+
+        -s 附大小与日期；目录不存在回 0x85（无 SD 卡的固件也是这条应答，且约 1.5 秒后才回）。
+        """
         argument = command.strip().partition(" ")[2].strip()
         detailed = argument.startswith("-s")
         path = (argument[2:].strip() if detailed else argument) or "/sd"
         prefix = path.rstrip("/") + "/"
-        entries: list[str] = []
         subdirs: set[str] = set()
+        files: list[tuple[str, int]] = []
         for file_path, content in sorted(self.files.items()):
             if not file_path.startswith(prefix):
                 continue
@@ -715,113 +817,193 @@ class CarveraDeviceSim:
             if "/" in rest:
                 subdirs.add(rest.split("/", 1)[0])
                 continue
-            entries.append(f"{rest} {len(content)} 2026-06-01 12:00" if detailed else rest)
-        frames = [CarveraFrame(PTYPE_LOAD_INFO, f"{name}/ 0".encode()) for name in sorted(subdirs)]
-        frames += [CarveraFrame(PTYPE_LOAD_INFO, entry.encode()) for entry in entries]
-        if not frames:
-            return self._load_error(f"no such directory: {path}")
+            files.append((rest, len(content)))
+        if not subdirs and not files:
+            return self._load_error("Could not open directory!")
+        lines = [self._ls_line(f"{name}/", 0, detailed) for name in sorted(subdirs)]
+        lines += [self._ls_line(name, size, detailed) for name, size in files]
+        frames: list[CarveraFrame] = []
+        chunk = ""
+        for line in lines:
+            chunk += line + "\r\n"
+            if len(chunk) >= 4000:
+                frames.append(CarveraFrame(PTYPE_LOAD_INFO, chunk.encode()))
+                chunk = ""
+        if chunk:
+            frames.append(CarveraFrame(PTYPE_LOAD_INFO, chunk.encode()))
         return frames + self._finish()
 
     def _manage_path(self, head: str, command: str) -> list[CarveraFrame]:
-        """仿真 mkdir/rm/mv：改写虚拟文件系统，应答结束帧或错误帧。"""
+        """仿真 mkdir/rm/mv：改写虚拟文件系统。
+
+        与固件一致：成功回 0x84 ``ok``（mv/mkdir 随后用 0x90 回显说明）；失败回 0x85 ``ok``，
+        真正的原因走 0x90——rm 在 0x85 之前打印，mv/mkdir 在之后打印。
+        """
         arguments = command.strip().split(" ", 1)[1].split() if " " in command.strip() else []
         if head == "mkdir":
-            return self._finish()  # 目录由文件路径隐含，创建即成功
+            target = arguments[0] if arguments else ""
+            # 目录由文件路径隐含，创建即成功
+            return self._finish() + self._text_response(f"created directory {target}\r\n")
         if head == "rm" and arguments:
             target = arguments[0]
             prefix = target.rstrip("/") + "/"
             matched = [path for path in self.files if path == target or path.startswith(prefix)]
             if not matched:
-                return self._load_error(f"no such file or directory: {target}")
+                return self._text_response(f"Could not delete {target} \r\n") + self._load_error("ok\r\n")
             for path in matched:
                 del self.files[path]
+                self.md5_store.pop(path, None)
             return self._finish()
         if head == "mv" and len(arguments) >= 2:
             src, dst = arguments[0], arguments[1]
             if src not in self.files:
-                return self._load_error(f"no such file: {src}")
+                return self._load_error("ok\r\n") + self._text_response(f"Could not rename {src} to {dst}\r\n")
             self.files[dst] = self.files.pop(src)
-            return self._finish()
+            self.md5_store[dst] = self.md5_store.pop(src, "")
+            return self._finish() + self._text_response(f"renamed {src} to {dst}\r\n")
         return self._load_error(f"invalid {head} command")
 
     def _wlan(self, command: str) -> list[CarveraFrame]:
-        """仿真 wlan：扫描（-e）、断开（-d disconnect）与连接（按 wifi_list 判定成败）。"""
-        argument = command.strip().partition(" ")[2].strip()
-        if argument == "-e":
-            return [CarveraFrame(PTYPE_LOAD_INFO, self.wifi_list.encode())] + self._finish()
-        if argument == "-d disconnect":
-            self.wifi_connected = ""
-            return [CarveraFrame(PTYPE_LOAD_INFO, b"Wifi Disconnected!")] + self._finish()
-        parts = argument.split()
-        ssid = parts[0] if parts else ""
-        known = {line.split(",")[0] for line in self.wifi_list.split("\n") if line.strip()}
-        if ssid in known:
-            self.wifi_connected = ssid
-            ip = "192.168.4.100"
-            return [CarveraFrame(PTYPE_LOAD_INFO, f"Wifi connected, ip: {ip}".encode())] + self._finish()
-        return [
-            CarveraFrame(PTYPE_LOAD_INFO, f"Wifi connect failed: {ssid} not found".encode()),
-            CarveraFrame(PTYPE_LOAD_ERROR, b"connect failed"),
-        ]
+        """仿真 wlan：扫描（-e）、断开（-d）与连接（按 wifi_list 判定成败）。
 
-    # ---------- 文件传输（0xB0~0xB6） ----------
+        与固件一致：只有带 -e 才回 0x84/0x85 结束帧；不带 -e 时过程提示走 0x90 且没有结束帧。
+        """
+        arguments = command.strip().split()[1:]
+        send_eof = "-e" in arguments
+        disconnect = "-d" in arguments
+        words = [item for item in arguments if not item.startswith("-")]
+        ssid = words[0] if words else ""
+        password = words[1] if len(words) > 1 else ""
+        if not disconnect and ssid:
+            prompt = [] if send_eof else self._text_response(f"Connecting to wifi: {ssid}...\n")
+            known = {line.split(",")[0] for line in self.wifi_list.split("\n") if line.strip()}
+            if ssid in known:
+                self.wifi_connected = ssid
+                return prompt + [CarveraFrame(PTYPE_LOAD_INFO, b"Wifi connected, ip: 192.168.4.100\n")] + (
+                    self._finish() if send_eof else [])
+            return prompt + [CarveraFrame(PTYPE_LOAD_INFO, f"Error: No wifi ssid found: {ssid}!\n".encode())] + (
+                self._load_error("Connect or Disconnect error.\r\n") if send_eof else [])
+        if disconnect:
+            self.wifi_connected = ""
+            done = [CarveraFrame(PTYPE_LOAD_INFO, b"Wifi Disconnected!\n")]
+            if send_eof:
+                return done + self._finish()
+            return self._text_response("Disconnecting from wifi...\n") + done
+        # 扫描
+        prompt = [] if send_eof else self._text_response("Scanning wifi signals...\n")
+        if not self.wifi_list.strip():
+            return prompt + (self._load_error("No wlan detected\r\n") if send_eof else self._text_response("No wlan detected\n"))
+        return prompt + [CarveraFrame(PTYPE_LOAD_INFO, self.wifi_list.encode())] + (self._finish() if send_eof else [])
+
+    # ---------- 文件传输（固件 Player.cpp：0xB1 MD5 ↔ 0xB2 摘要握手，数据帧序号从 1 开始） ----------
 
     def _start_download(self, command: str) -> list[CarveraFrame]:
-        """开始下载：文件存在则进入下载态并回 0xB0 开始帧，否则回 0x85。"""
+        """开始下载：文件存在则进入下载态并先回 0xB1（文件 MD5），否则回 0xB5 并用 0x90 说明原因。"""
         path = command.strip().partition(" ")[2].strip()
         if path not in self.files:
-            return self._load_error(f"no such file: {path}")
-        self._download = {"path": path, "data": self.files[path], "frame_len": DEFAULT_FRAME_SIZE_WIFI}
-        return [CarveraFrame(PTYPE_FILE_START, path.encode())]
+            self._download = None
+            return [self._can()] + self._text_response(f"Error: failed to open file [{path[:30]}]!\r\n")
+        self._download = {"path": path, "data": self.files[path], "frame_len": self.download_frame_size, "last": None}
+        return [CarveraFrame(PTYPE_FILE_MD5, self._file_md5(path).encode())]
+
+    def _file_md5(self, path: str) -> str:
+        """设备端 MD5：上传时上位机告知的值（固件存为 .md5 旁路文件），否则按文件内容计算。"""
+        return self.md5_store.get(path) or hashlib.md5(self.files.get(path, b"")).hexdigest()
 
     def _start_upload(self, command: str) -> list[CarveraFrame]:
-        """开始上传：进入上传态并回 0xB0 开始帧，等待上位机发送文件摘要。"""
+        """开始上传：进入上传态等待上位机的 0xB1（MD5），固件此时不发任何帧（不发 0xB0）。"""
         path = command.strip().partition(" ")[2].strip()
-        self._upload = {"path": path, "total": 0, "frame_len": 0, "data": bytearray()}
-        return [CarveraFrame(PTYPE_FILE_START, path.encode())]
+        self._upload = {"path": path, "stage": "md5", "total": 0, "seq": 1, "data": bytearray()}
+        return []
+
+    @classmethod
+    def _can(cls) -> CarveraFrame:
+        """生成取消帧（0xB5）。"""
+        return CarveraFrame(PTYPE_FILE_CAN, cls.CAN_PAYLOAD)
 
     def _handle_transfer(self, frame: CarveraFrame) -> list[CarveraFrame]:
-        """处理文件传输帧：下载按帧序号供数、上传按序请求下一帧并在收齐后写入虚拟文件。"""
-        if frame.type == PTYPE_FILE_VIEW and self._download is not None:
-            # 上位机请求文件摘要：4 字节空 + 期望帧长，设备回复 总帧数+帧长度
-            want = int.from_bytes(frame.payload[4:6], FRAME_BYTE_ORDER) or DEFAULT_FRAME_SIZE_WIFI
-            data = self._download["data"]
-            frame_len = min(want, DEFAULT_FRAME_SIZE_WIFI)
-            total = (len(data) + frame_len - 1) // frame_len if data else 0
-            self._download.update(frame_len=frame_len, total=total)
-            return [CarveraFrame(PTYPE_FILE_VIEW, total.to_bytes(4, FRAME_BYTE_ORDER) + frame_len.to_bytes(2, FRAME_BYTE_ORDER))]
-        if frame.type == PTYPE_FILE_DATA and self._download is not None:
-            # 上位机按帧序号请求数据
-            seq = int.from_bytes(frame.payload[0:4], FRAME_BYTE_ORDER)
-            data, frame_len = self._download["data"], self._download["frame_len"]
-            chunk = data[seq * frame_len : (seq + 1) * frame_len]
-            return [CarveraFrame(PTYPE_FILE_DATA, seq.to_bytes(4, FRAME_BYTE_ORDER) + chunk)]
-        if frame.type == PTYPE_FILE_END and self._download is not None:
-            self._download = None
+        """文件传输状态机：下载按 1 起始的帧序号供数；上传按序请求并在收齐后写入虚拟文件。"""
+        if self._download is not None:
+            return self._download_step(frame)
+        if self._upload is not None:
+            return self._upload_step(frame)
+        return []
+
+    def _download_step(self, frame: CarveraFrame) -> list[CarveraFrame]:
+        """下载态：0xB2 回摘要（总帧数 + 帧长），0xB3 按序号供数，0xB4 结束，0xB6 重发上一帧。"""
+        state = self._download
+        if state is None:
             return []
-        if frame.type == PTYPE_FILE_VIEW and self._upload is not None:
-            # 上位机告知文件摘要后，设备从第 0 帧开始逐帧请求
-            self._upload["total"] = int.from_bytes(frame.payload[0:4], FRAME_BYTE_ORDER)
-            self._upload["frame_len"] = int.from_bytes(frame.payload[4:6], FRAME_BYTE_ORDER)
-            if self._upload["total"] == 0:
-                self.files[self._upload["path"]] = b""
-                self._upload = None
-                return [CarveraFrame(PTYPE_FILE_END, b"")]
-            return [CarveraFrame(PTYPE_FILE_DATA, (0).to_bytes(4, FRAME_BYTE_ORDER))]
-        if frame.type == PTYPE_FILE_DATA and self._upload is not None:
-            seq = int.from_bytes(frame.payload[0:4], FRAME_BYTE_ORDER)
-            self._upload["data"] += frame.payload[4:]
-            next_seq = seq + 1
-            if next_seq >= self._upload["total"]:
-                self.files[self._upload["path"]] = bytes(self._upload["data"])
-                self._upload = None
-                return [CarveraFrame(PTYPE_FILE_END, b"")]
-            return [CarveraFrame(PTYPE_FILE_DATA, next_seq.to_bytes(4, FRAME_BYTE_ORDER))]
+        if frame.type == PTYPE_FILE_VIEW:
+            # 负载：4 字节空数据 + 期望帧长；真实固件忽略期望值，按通道固定 128（串口）/8192（WiFi）
+            wanted = int.from_bytes(frame.payload[4:6], FRAME_BYTE_ORDER) if len(frame.payload) >= 6 else 0
+            if 0 < wanted <= DEFAULT_FRAME_SIZE_WIFI:
+                state["frame_len"] = wanted
+            size = state["frame_len"]
+            total = (len(state["data"]) + size - 1) // size
+            return [CarveraFrame(PTYPE_FILE_VIEW, total.to_bytes(4, FRAME_BYTE_ORDER) + size.to_bytes(2, FRAME_BYTE_ORDER))]
+        if frame.type == PTYPE_FILE_DATA:
+            seq = int.from_bytes(frame.payload[:4], FRAME_BYTE_ORDER)
+            size = state["frame_len"]
+            chunk = state["data"][(seq - 1) * size : seq * size] if seq >= 1 else b""
+            if not chunk:
+                self._download = None
+                return [self._can()] + self._text_response("Error: Machine read file error!\r\n")
+            state["last"] = CarveraFrame(PTYPE_FILE_DATA, seq.to_bytes(4, FRAME_BYTE_ORDER) + chunk)
+            return [state["last"]]
+        if frame.type == PTYPE_FILE_RETRY:
+            return [state["last"]] if state["last"] is not None else []
+        if frame.type == PTYPE_FILE_MD5:
+            return [CarveraFrame(PTYPE_FILE_MD5, self._file_md5(state["path"]).encode())]
+        if frame.type == PTYPE_FILE_END:
+            self._download = None
+            return [CarveraFrame(PTYPE_FILE_END, b"ok\r\n")] + self._text_response(
+                f"Info: download success: {state['path']}.\r\n")
         if frame.type == PTYPE_FILE_CAN:
             self._download = None
-            self._upload = None
+            return self._text_response("Info: Download canceled by Controller!\r\n")
+        return []
+
+    def _upload_step(self, frame: CarveraFrame) -> list[CarveraFrame]:
+        """上传态：等 0xB1(MD5) → 回 0xB2 索取摘要 → 按 0xB2 的总帧数从 1 开始逐帧请求 → 0xB4 结束。"""
+        state = self._upload
+        if state is None:
             return []
-        return [CarveraFrame(PTYPE_NORMAL_INFO, b"unexpected transfer frame")]
+        if frame.type == PTYPE_FILE_CAN:
+            self._upload = None
+            return self._text_response("Info: Upload canceled by Controller!\r\n")
+        if state["stage"] == "md5":
+            if frame.type == PTYPE_FILE_MD5:
+                self.md5_store[state["path"]] = frame.text[:32]
+                state["stage"] = "view"
+                return [CarveraFrame(PTYPE_FILE_VIEW, b"ok\r\n")]  # request File view
+            return [CarveraFrame(PTYPE_FILE_MD5, b"ok\r\n")]  # request MD5
+        if frame.type == PTYPE_FILE_VIEW:
+            state["total"], state["seq"], state["stage"] = int.from_bytes(frame.payload[:4], FRAME_BYTE_ORDER), 1, "data"
+            return [self._file_request(1)]  # 固件无论总帧数是多少都先请求第 1 帧（空文件则回空数据帧）
+        if state["stage"] == "data":
+            seq = int.from_bytes(frame.payload[:4], FRAME_BYTE_ORDER)
+            if frame.type == PTYPE_FILE_DATA and seq == state["seq"]:
+                state["data"] += frame.payload[4:]
+                if seq >= state["total"]:
+                    return self._finish_upload(bytes(state["data"]))
+                state["seq"] = seq + 1
+            return [self._file_request(state["seq"])]  # 下一帧，或重发被丢/错序的那一帧请求
+        return []
+
+    def _file_request(self, seq: int) -> CarveraFrame:
+        """生成“请发第 seq 帧”请求（0xB3，负载为 4 字节帧序号）。"""
+        return CarveraFrame(PTYPE_FILE_DATA, seq.to_bytes(4, FRAME_BYTE_ORDER))
+
+    def _finish_upload(self, data: bytes) -> list[CarveraFrame]:
+        """上传收尾：写入虚拟文件，回 0xB4 ok 和成功信息（固件原文）。"""
+        state = self._upload
+        if state is None:
+            return []
+        self._upload = None
+        self.files[state["path"]] = data
+        return [CarveraFrame(PTYPE_FILE_END, b"ok\r\n")] + self._text_response(
+            f"Info: upload success: {state['path']}.\r\n")
 
     # ---------- 状态/诊断文本 ----------
 

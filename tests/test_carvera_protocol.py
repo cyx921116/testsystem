@@ -159,9 +159,10 @@ def test_request_status_and_diagnose_return_dicts(device: CarveraProtocol) -> No
 
 
 def test_request_collect_mode_aggregates_load_frames(device: CarveraProtocol) -> None:
+    # 固件把目录项以 \r\n 结尾攒进同一个 0x83 帧，日期为 YYYYMMDDhhmmss
     lines = device.request("ls -s /sd/gcodes", timeout_ms=500)
-    assert lines == ["demo.nc 17 2026-06-01 12:00"]
-    with pytest.raises(ProtocolError, match="no such"):
+    assert lines == ["demo.nc 17 20260601120000"]
+    with pytest.raises(ProtocolError, match="Could not open directory"):
         device.request("ls -s /sd/nowhere", timeout_ms=500)
 
 
@@ -236,13 +237,16 @@ def test_io_lock_serializes_concurrent_access(device: CarveraProtocol) -> None:
 
 
 def test_execute_play_and_playing_file(device: CarveraProtocol) -> None:
-    assert device.execute("play", {"path": "/sd/gcodes/demo.nc"}) == "ok"
+    # play/abort 回固件原文（Player.cpp），不是统一的 ok
+    assert device.execute("play", {"path": "/sd/gcodes/demo.nc"}) == "Playing /sd/gcodes/demo.nc"
     playing = device.execute("playing_file", {})
     assert playing["path"] == "/sd/gcodes/demo.nc"
     assert len(playing["md5"]) == 32
     status = device.execute("status", {})
     assert status["state"] == "Run"
-    assert device.execute("abort", {}) == "ok"
+    assert device.execute("abort", {}) == "Aborted playing or paused file."
+
+
 def test_execute_override_range_check(device: CarveraProtocol) -> None:
     assert device.execute("set_feed_override", {"percent": 150}) == "ok"
     with pytest.raises(ProtocolError, match="50~200"):
@@ -267,8 +271,11 @@ def test_wifi_and_directory_operations(device: CarveraProtocol) -> None:
     assert [item["ssid"] for item in ssids] == ["MakeraOffice_2L", "OUCK"]
     connected = device.execute("wifi_connect", {"ssid": "OUCK", "password": "88888888"})
     assert connected["ip"] == "192.168.4.100"
-    with pytest.raises(ProtocolError, match="not found"):
+    # 连接失败：原因在 0x83 信息行里，0x85 只表示失败
+    with pytest.raises(ProtocolError, match="No wifi ssid found"):
         device.execute("wifi_connect", {"ssid": "ghost", "password": "x"})
+    # 断开 WiFi：带 -e 固件才回结束帧（不带 -e 时固件 1.0.9 没有结束帧，会一直等到超时）
+    assert device.execute("wifi_disconnect", {}) == "Wifi Disconnected!"
     assert device.execute("rename", {"src": "/sd/gcodes/demo.nc", "dst": "/sd/gcodes/d2.nc"}) == "OK"
     assert device.execute("remove", {"path": "/sd/gcodes/d2.nc"}) == "OK"
 
@@ -331,7 +338,7 @@ def test_tcp_transport_end_to_end(tmp_path) -> None:
         local = tmp_path / "demo.nc"
         result = protocol.execute("download_file", {"path": "/sd/gcodes/demo.nc", "local_path": str(local)})
         assert result["size"] == 17
-        assert protocol.request("ls -s /sd/gcodes", timeout_ms=1000) == ["demo.nc 17 2026-06-01 12:00"]
+        assert protocol.request("ls -s /sd/gcodes", timeout_ms=1000) == ["demo.nc 17 20260601120000"]
     finally:
         protocol.close()
         server.close()
@@ -344,10 +351,13 @@ def test_execute_unlock_and_reset(device: CarveraProtocol) -> None:
     device.execute("play", {"path": "/sd/gcodes/demo.nc"})
     device.execute("estop", {})
     assert device.execute("status", {})["state"] == "Alarm"
-    assert device.execute("unlock", {}) == "ok"  # $X 解除故障锁定
+    # HALT 状态下 $X 应答 “[Caution: Unlocked]\nok”，归一为 ok
+    assert device.execute("unlock", {}) == "ok"
     assert device.execute("status", {})["state"] == "Idle"
+    # 未锁定时固件对 $X 静默：不能等应答，直接视为成功
+    assert device.execute("unlock", {}) == "ok"
     device.execute("play", {"path": "/sd/gcodes/demo.nc"})
-    assert device.execute("reset", {}) == "ok"  # 重启 MCU
+    assert device.execute("reset", {}) == "Rebooting machine in 3 seconds..."  # 重启 MCU
     assert device.execute("status", {})["state"] == "Idle"
 
 
@@ -474,13 +484,14 @@ def test_execute_probe_margin_leveling_and_goto_operations(device: CarveraProtoc
 
 
 def test_execute_config_and_run_starts_play(device: CarveraProtocol) -> None:
-    assert device.execute("config_and_run", {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}) == "ok"
+    # config_and_run 的返回值就是 play 的应答（固件原文）
+    assert device.execute("config_and_run", {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}) == "Playing /sd/gcodes/demo.nc"
     assert device.execute("status", {})["state"] == "Run"
     device.execute("abort", {})
     leveling = {"width": 55, "height": 33, "x_points": 5, "y_points": 5, "clearance": 2}
     assert device.execute("config_and_run", {
         "path": "/sd/gcodes/demo.nc", "x": -5, "y": -3, "leveling": True, **leveling,
-    }) == "ok"
+    }) == "Playing /sd/gcodes/demo.nc"
     assert device.execute("status", {})["state"] == "Run"
     device.execute("abort", {})
     with pytest.raises(ProtocolError, match="path"):
@@ -491,17 +502,18 @@ def test_play_and_config_and_run_with_local_file(device: CarveraProtocol, tmp_pa
     """play/config_and_run 带 local_path：先把本地文件上传到设备目标路径再执行。"""
     local = tmp_path / "local.nc"
     local.write_bytes(b"G21\nG1 X1 F500\n")
-    assert device.execute("play", {"path": "/sd/gcodes/local.nc", "local_path": str(local)}) == "ok"
+    assert device.execute("play", {"path": "/sd/gcodes/local.nc", "local_path": str(local)}) == "Playing /sd/gcodes/local.nc"
     assert device.execute("status", {})["state"] == "Run"
     assert device.execute("playing_file", {})["path"] == "/sd/gcodes/local.nc"
     device.execute("abort", {})
-    # 设备端内容与本地文件一致（下载回来校验）
+    # 设备端内容与本地文件一致（下载回来校验，设备 MD5 就是上传时告知的 MD5）
     back = tmp_path / "back.nc"
-    device.execute("download_file", {"path": "/sd/gcodes/local.nc", "local_path": str(back)})
+    downloaded = device.execute("download_file", {"path": "/sd/gcodes/local.nc", "local_path": str(back)})
     assert back.read_bytes() == local.read_bytes()
+    assert downloaded["md5_ok"] is True
     # config_and_run 同样先传后执行
     local.write_bytes(b"G21\nG0 X0 Y0\n")
-    assert device.execute("config_and_run", {"path": "/sd/gcodes/cr.nc", "local_path": str(local), "x": 0, "y": 0}) == "ok"
+    assert device.execute("config_and_run", {"path": "/sd/gcodes/cr.nc", "local_path": str(local), "x": 0, "y": 0}) == "Playing /sd/gcodes/cr.nc"
     assert device.execute("status", {})["state"] == "Run"
     device.execute("abort", {})
     # 本地文件不存在时按上传失败报错，不执行加工
@@ -511,13 +523,20 @@ def test_play_and_config_and_run_with_local_file(device: CarveraProtocol, tmp_pa
 
 
 def test_execute_config_and_time_operations(device: CarveraProtocol) -> None:
+    # 固件 config-get 应答为 “sd: <key> is set to <value>”，不是 key = value
     assert device.execute("config_get", {"key": "stop_on_cover_open"}) == "true"  # config-get sd
     assert device.execute("config_set", {"key": "stop_on_cover_open", "value": "false"}) == "ok"  # config-set sd
     assert device.execute("config_get", {"key": "stop_on_cover_open"}) == "false"
+    with pytest.raises(ProtocolError, match="参数不存在"):
+        device.execute("config_get", {"key": "no_such_key"})
     assert device.execute("config_restore", {}) == "ok"  # config-restore
     assert device.execute("config_get", {"key": "stop_on_cover_open"}) == "true"
     assert device.execute("config_default", {}) == "ok"  # config-default
-    assert int(device.execute("query_time", {})) > 0  # time（无参查询）
+    assert int(device.execute("query_time", {})) >= 0  # time（无参查询）
+    # time <ts> 固件不应答：同步后用 time 回读校验
+    synced = device.execute("sync_time", {"timestamp": 1700000000})
+    assert synced == {"timestamp": 1700000000, "device_time": 1700000000}
+    assert device.execute("query_time", {}) == "1700000000"
     with pytest.raises(ProtocolError, match="key"):
         device.execute("config_get", {})
 

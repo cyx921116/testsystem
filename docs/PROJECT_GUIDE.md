@@ -691,9 +691,13 @@ steps[2].actions[1].expected
 
 ### `SerialProtocol`
 
-- `connect()`：延迟导入 `serial`，按端口、波特率、数据位、校验、停止位和超时打开串口。
+- `connect()`：延迟导入 `serial`，按端口、波特率、数据位、校验、停止位打开串口（非阻塞模式，`timeout=0`）。
 - `send()`：编码并写入，随后 `flush()`。
-- `receive()`：按动作指定超时读取给定字节数。
+- `receive()`：按动作指定超时读取至多给定字节数（累计够或超时即返回）。
+- 读写实现约束：写串口之后不再改动串口配置。Windows 上 pyserial 给 `serial.timeout` 赋值会触发
+  `SetCommState`，FTDI 驱动会把刚写入、尚未发完的字节丢弃（Carvera COM5 联机实测约 2/3 的请求
+  因此没发到设备，表现为「设备响应超时」）；所以读超时统一由 `_read_serial()` 轮询非阻塞读实现，
+  新增串口相关代码请沿用，不要直接给 `timeout` 赋值（回归用例见 `tests/test_serial_read_timing.py`）。
 - `close()`：关闭串口。
 - `test_connection()`：确认端口可打开。
 - 自动重连：读写时句柄已被系统销毁（USB 选择性暂停/重新枚举等）则丢弃旧句柄，按
@@ -788,21 +792,60 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报文类型 + 数据 + CRC16 + `0x55AA` 帧尾，帧编解码与设备仿真在 `carvera.py`。
 
 - `connect()`：按 `transport` 选择内置仿真（`CarveraDeviceSim`，无依赖）/ USB 串口 / WiFi TCP（默认 2222 端口，设备经 UDP 3333 广播地址）。
-- `request()`：`?`/`diagnose` 返回解析后的状态/诊断字典；`version`、`sn-get` 等返回 0x90 信息文本；`ls`/`mkdir`/`rm`/`mv`/`wlan` 聚合 0x83 信息行直到 0x84 结束（0x85 抛错）；0x91 告警帧按设备异常抛出。
+- `request()`：`?`/`diagnose` 返回解析后的状态/诊断字典；G/M 代码行等到固件分发器补充的终帧（通常为 `ok`）才返回；
+  `version`、`time` 等返回 0x90 信息文本；`ls`/`mkdir`/`rm`/`mv`/`wlan` 为收集模式，把 0x83 信息帧按行拆开、
+  聚合到 0x84 结束。设备以 `error`/`ALARM` 开头的应答、0x85 错误帧、0x91 告警帧一律按 `ProtocolError` 抛出。
 - `send()`：单字节指令（`?` `!` `~` 0x18）走 0xA1 帧，其余走 0xA2 帧。
 - `test_connection()`：连接并查询状态，返回机器运行状态。
 - CRC16 变体由 `crc16_variant` 配置（已联机核对固件 1.0.9 实际使用 XMODEM，默认 `xmodem`，其余变体保留备用）。
+- USB 串口联机实测（固件 1.0.9，FT4232H 四通道之一，2026-12-04）：状态查询应答 15~30 ms；设备只应答
+  CRC 正确的完整帧，其它 CRC 变体不应答也无报错。若一帧在传输中被截断，设备端解析器会吞掉其后的请求
+  再自行恢复（截在帧头 2 字节后：吞 1 个请求；截在 3 字节处：约再收 130 字节），期间表现为连续超时；
+  向设备发送 `0x00` 填充无害，可让被截断的帧立即凑满而恢复。
+
+**与 Carvera 固件 1.0.9 的对照结论**（固件源码 `CarveraFirmware-1.0.9` 逐文件对照 + 联机实测；回归用例见
+`tests/test_carvera_firmware_compat.py`）。规约 V0.16 没写清楚或与固件不一致的地方，驱动一律按固件行为处理：
+
+| 差异点 | 固件 1.0.9 的实际行为 | 驱动的处理 |
+| --- | --- | --- |
+| G/M 代码应答 | 各模块可能先打印若干 0x90 信息帧（如 M6 的 `Start atc…`、M220 的 `Speed factor…`），分发器最后统一补一行 `ok`/`error` | 等到终帧再返回（通常为 `ok`）；信息帧以 error/ALARM 开头即判失败 |
+| 设备错误应答 | SimpleShell 回 `error:Unsupported command - xxx` 等 | 按 `ProtocolError` 抛出，不再当查询结果返回 |
+| `!` / `~` | 不应答（`!` 后状态为 `Hold`） | 只发不等，用状态查询确认；状态没变则报错 |
+| `time <ts>` | 只设置时钟，不应答 | 发完用 `time` 回读校验 |
+| `$X` | 仅 HALT（状态 `Alarm`）时应答 `[Caution: Unlocked]\nok`，其余静默 | 先查状态：已锁定才等应答，否则只发不等 |
+| `ls` | 多条目录项（`\r\n` 结尾）攒进同一个 0x83 帧，名称里的空格换成 `0x01`，日期 `YYYYMMDDhhmmss`；空目录只回结束帧 | 按行拆分、还原空格；空目录返回空列表 |
+| `rm`/`mv`/`mkdir` 失败 | 0x85 的负载只是 `ok`，真正原因在相邻的 0x90（rm 在前，mv/mkdir 在后） | 把原因带进错误信息 |
+| `wlan -d disconnect` | 不带 `-e` 时没有 0x84 结束帧 | 发 `wlan -d disconnect -e` |
+| `config-get sd k` | 应答 `sd: k is set to v` / `is not in config`；无 SD 卡时不应答 | 解析句子格式；超时提示检查 SD 卡 |
+| `config-set sd k v` | 应答 `sd: k has been set to v`，失败另有说明文字 | 成功归一为 `ok`，失败抛错 |
+| `play` / `abort` / `reset` | 回固件原文（`Playing …` / `Aborted playing or paused file.` / `Rebooting machine in 3 seconds...`），不是 `ok` | 原样返回；断言请按原文写 |
+| `play` 不应答的情形 | 未回零、处于 HALT 状态（此时所有加工指令都被忽略） | 超时信息里附带原因 |
+| 文件传输 | `download`/`upload` 后设备不发 0xB0：先 0xB1（MD5）↔ 0xB2（摘要）握手，数据帧序号从 1 开始，下载帧长由设备决定（串口 128 / WiFi 8192）；传输出错后设备盲等 1 秒 | 按该握手实现；上位机出错时发 0xB5 取消帧并等待 1 秒再放下一条指令 |
+| UDP 发现广播 | 4 个字段（名称,IP,TCP端口,busy），没有运行状态 | 4/5 字段都接受 |
+| WiFi TCP | 客户端 10 秒无通讯即被设备断开 | 空闲超过 8 秒后的下一次发送先重连；发送失败重连一次 |
+| `set_aux_mode` 的 extout | 规约写成 M331，但固件里 M331 是自动集尘、自动外部输出是 `M331.3` | 发 `M331.3`/`M332.3` |
+
+固件 1.0.9 **没有实现**的规约指令（设备会回 `ok` 但不执行，或直接报不支持）：`sn-get`、`sys-time`、0xB7 加工文件查询
+（`playing_file`）、蜂鸣器 M861/M862（`beep_on/off`）、延时录像 M951/M952（`timelapse_on/off`）、自动吹气/清台面/
+静电清除 M331.1/.2/.4（`set_aux_mode` 的 blow/bed_clean/esd）。这些功能需要更新固件；用 1.0.9 做产测时不要把它们
+写成会通过的断言。
+
+固件侧还要注意：**不要发不带来源的 `config-get <key>`**——它要加载整份配置缓存，在没有 SD 卡的板子上会让固件挂死，
+10 秒后被看门狗复位重启（联机实测）。驱动只发带 `sd` 的形式，手写 `raw` 指令时也要避免。没有 SD 卡时每次 `ls`
+要等约 1.5 秒才回报目录错误；`reset` 之后数秒内设备不应答。
+
+内置仿真器（`CarveraDeviceSim`）的应答按上表的固件行为建模，仿真跑通的流程不会依赖规约里固件没实现的行为。
 
 `execute()` 支持操作（覆盖规约 2.3~2.7 全部指令）：
 
 | operation | 参数 | 作用 |
 | --- | --- | --- |
 | `status` / `diagnose` | 无 | 状态/诊断查询，返回结构化字典 |
-| `version` / `sn` / `ftype` | 无 | 版本 / 出厂 SN / 文件类型支持 |
-| `model_info` / `sys_time_info` | 无 | 机型与运行时间（结构化字典） |
-| `play` / `suspend` / `resume` / `abort` | `path`（play；`local_path` 可选，先上传本地文件到设备再加工） | 加工控制 |
-| `estop` / `hold` / `resume_hold` | 无 | 急停 / 暂停 / 解除暂停 |
-| `unlock` / `reset` / `home` | 无 | 解除锁定（$X）/ 重启 MCU / 归零（$H） |
+| `version` / `sn` / `ftype` | 无 | 版本 / 出厂 SN（固件 1.0.9 不支持）/ 文件类型支持 |
+| `model_info` / `sys_time_info` | 无 | 机型与运行时间（结构化字典；`sys-time` 固件 1.0.9 不支持） |
+| `play` / `suspend` / `resume` / `abort` | `path`（play；`local_path` 可选，先上传本地文件到设备再加工） | 加工控制，返回固件原文（如 `Playing …`） |
+| `estop` / `hold` / `resume_hold` | 无 | 急停 / Hold / 解除 Hold（`!` `~` 固件不应答，驱动用状态查询确认后返回 `ok`） |
+| `unlock` / `reset` / `home` | 无 | 解除锁定（$X，仅 HALT 状态有应答）/ 重启 MCU / 归零（$H） |
 | `jog` | `axis`、`distance` | 点动轴（G91G0） |
 | `set_work_position` | `axis`、`value` | 设置轴工作坐标（G10L20P0） |
 | `set_work_origin` | `x`、`y` | 设置工作原点（G10L2P0） |
@@ -813,25 +856,25 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `set_laser_power` | `percent`（10~100） | 激光输出比率（M325） |
 | `probe_pair` / `probe_laser_on` | 无 | 无线探针配对 / 探针激光输出（M471/M472） |
 | `set_feed_override` / `set_spindle_override` | `percent`（50~200） | 进给/转速倍率（M220/M223） |
-| `set_aux_mode` | `feature`（vacuum/extout/blow/bed_clean/esd）、`enabled` | 自动功能开关（M331/M332 系列） |
+| `set_aux_mode` | `feature`（vacuum/extout/blow/bed_clean/esd）、`enabled` | 自动功能开关（M331/M332 系列；extout 发 M331.3，blow/bed_clean/esd 固件 1.0.9 未实现） |
 | `spindle_on` / `spindle_off` | `rpm`（0~15000，spindle_on） | 主轴开关（M3/M5，激光模式下 M3 为激光输出） |
 | `spindle_fan_on` / `spindle_fan_off` | `percent`（20~100） | 主轴风扇（M811/M812） |
 | `vacuum_on` / `vacuum_off` | `percent`（0~100） | 内置集尘/电源风扇（M801/M802） |
-| `light_on` / `light_off` / `air_blow_on` / `air_blow_off` / `beep_on` / `beep_off` | 无 | 照明（M821/M822）/ 吹气（M7/M9）/ 蜂鸣器（M861/M862） |
+| `light_on` / `light_off` / `air_blow_on` / `air_blow_off` / `beep_on` / `beep_off` | 无 | 照明（M821/M822）/ 吹气（M7/M9）/ 蜂鸣器（M861/M862，固件 1.0.9 未实现） |
 | `tool_sensor_power_on` / `tool_sensor_power_off` / `wp_change_power_on` / `wp_change_power_off` | 无 | ToolSensorPWR（M831/M832）/ WPChangePWR（M841/M842） |
 | `ext_out_on` / `ext_out_off` | `percent`（0~100，ext_out_on） | 外部输出（M851/M852） |
-| `timelapse_on` / `timelapse_off` | 无 | 加工自动延时录像（M951/M952） |
+| `timelapse_on` / `timelapse_off` | 无 | 加工自动延时录像（M951/M952，固件 1.0.9 未实现） |
 | `clear_leveling` | 无 | 清除调平数据（M370） |
 | `do_margin` | `x`,`y`（`scan_margin`+`xmax`,`ymax` 可选） | 扫描加工边界（M495…P1/CiDj） |
 | `do_zprobe` | `x`,`y`,`probe_x`,`probe_y` | Z 轴高度探测（M495…OiFj） |
 | `do_leveling` | `x`,`y`,`width`,`height`,`x_points`,`y_points`,`clearance` | 自动调平（M495…O0F0AaBbIiJjHh） |
 | `config_and_run` | `path`,`x`,`y` + 可选 `local_path`（先上传本地文件）与 scan_margin/z_probe/leveling 组 | buffer 预置 + play（Config and Run，规约 3.5） |
-| `sync_time` / `query_time` | `timestamp` 可选 | 时间同步 / 查询机器时间 |
-| `config_set` / `config_get` / `config_restore` / `config_default` | `key`,`value`（set/get） | Config 参数读写与恢复（规约 2.7） |
+| `sync_time` / `query_time` | `timestamp` 可选 | 时间同步（返回下发值与设备回读值）/ 查询机器时间 |
+| `config_set` / `config_get` / `config_restore` / `config_default` | `key`,`value`（set/get） | Config 参数读写与恢复（规约 2.7；`config_get` 返回参数值，不存在则报错） |
 | `list_files` / `mkdir` / `remove` / `rename` | `path` / `src`,`dst` | SD 卡目录管理 |
 | `wifi_scan` / `wifi_connect` / `wifi_disconnect` | `ssid`,`password` | WiFi 配网 |
-| `playing_file` | 无 | 当前加工文件路径与 MD5（0xB7） |
-| `download_file` / `upload_file` | `path`、`local_path` | 文件传输（0xB0~0xB6，支持重传） |
+| `playing_file` | 无 | 当前加工文件路径与 MD5（0xB7，固件 1.0.9 未实现） |
+| `download_file` / `upload_file` | `path`、`local_path` | 文件传输（0xB1~0xB6，MD5 握手、序号从 1 起，出错发取消帧） |
 | `discover` | `timeout_ms` 可选 | 监听 UDP 3333 广播发现设备 |
 | `raw` | `command` | 透传任意文本指令 |
 
@@ -1138,11 +1181,15 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| POST | `/api/manual/carvera/execute` | 用保存的 Carvera 配置执行任意设备操作（body `{"operation", "params"}`）；连接常驻复用（`_manual_carvera()`），配置变更自动重建，仿真状态在指令间保持 |
-| POST | `/api/manual/carvera/disconnect` | 断开手动控制常驻连接 |
+| POST | `/api/manual/carvera/connect` | 连接设备，body 三选一：`{"transport": "serial", "port", "baudrate"}` / `{"transport": "tcp", "host", "tcp_port"}` / `{"transport": "simulator"}`。校验参数（422）→ 释放已有会话 → 建连并查询一次状态；失败返回 422 `连接失败：…` 且不留会话（串口随即释放）。成功返回 `message`（含当前状态）、`connection` 快照与首屏 `status` |
+| POST | `/api/manual/carvera/disconnect` | 断开并释放串口/TCP：调用协议的 `release()`，之后任何调用（含在途请求）都不会自动重连；没有连接时返回「当前没有连接」 |
+| GET | `/api/manual/carvera/connection` | 当前连接快照：未连接为 `{"connected": false}`，否则含 `transport` 与 `port/baudrate` 或 `host/tcp_port`、`connected_at`。页面进入时据此恢复显示，不会触发建连 |
+| POST | `/api/manual/carvera/execute` | 对当前会话执行任意设备操作（body `{"operation", "params"}`）；未连接返回 409「设备未连接…」，不会用保存的配置自动建连。会话内仿真状态在指令间保持 |
+| GET | `/api/manual/carvera/ports` | 枚举工作站串口：`{"driver_available", "ports": [{"device", "description", "hwid"}]}`（按端口名自然排序） |
+| GET | `/api/manual/carvera/discover?timeout_ms=` | UDP 3333 广播发现设备（默认 3000 ms）：`{"devices": [{"name", "ip", "port", "busy"}]}`；网卡不可用返回 422 |
 | GET | `/api/manual/carvera/comm-log?limit=` | 通讯调试日志（`carvera.COMM_LOG` 内存环形缓冲 500 条）：TX/RX 帧（含 hex）、连接事件、丢帧计数、UDP 发现与传输进度 |
 | DELETE | `/api/manual/carvera/comm-log` | 清空通讯调试日志 |
-| GET | `/api/protocols/carvera/files?path=` | 列出设备文件（限 `/sd` 下），返回带完整路径的条目，供流程编辑器文件下拉与手动控制共用 |
+| GET | `/api/protocols/carvera/files?path=` | 列出设备文件（限 `/sd` 下），返回带完整路径的条目，供流程编辑器文件下拉与手动控制共用；手动控制已连接时复用其会话，否则用保存的 Carvera 配置临时建连、列出后立即释放 |
 | GET | `/api/local-files?path=` | 浏览工作站文件系统：空路径列盘符（Windows）或根目录，目录在前排序、上限 500 条；文件下载/上传的本地路径选择弹窗数据源 |
 
 ### 报告 API
@@ -1263,7 +1310,8 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 ## 8.7 手动控制与通讯配置页
 
-- `pages/ManualPage.vue`：左侧设备状态卡（状态主显、进度条、坐标表、状态芯片、点动面板、急停，sticky），右侧指令面板（`manualOpGroups` 分组页签 + 指令行内字段与执行结果回显）与通讯日志。进入页面开始 2 秒状态轮询，离开停止。
+- `pages/ManualPage.vue`：左上「设备连接」卡（串口/WiFi 分段选择；串口下拉 + 波特率；设备 IP/TCP 端口 + UDP 扫描；连接/断开；内置仿真入口；上次的连接参数存 `localStorage`），其下设备状态卡（状态主显、进度条、坐标表、状态芯片、点动面板，sticky），右侧指令面板（`manualOpGroups` 分组页签 + 指令行内字段与执行结果回显）与执行日志。**显式连接**：未连接时所有控制置灰、不轮询；连接后开始 2 秒状态轮询。进入页面只调 `/connection` 恢复显示（不建连）；离开页面（路由切换或 `pagehide`）用 `sendBeacon` 调 `disconnect` 释放串口；执行中收到 409 即回到未连接。
+- 后端会话：`app.py` 的 `_manual_session`（`_manual_lock` 保护）保存当前协议实例，`connect` 建连、`disconnect` 调 `protocol.release()`。`release()` 置 `_released` 标记并关闭串口/TCP，之后读写一律抛「连接已断开」，因此断开后在途请求、迟到的心跳都不会触发自动重连把串口重新占住。
 - `pages/ProtocolsPage.vue`：左侧协议类型导航（符号方块页签），右侧按协议元数据动态生成字段表单 + 完整 JSON + 连接测试；页底 Carvera 通讯日志（可折叠、可下载 .log）。
 
 ## 8.8 MES、固件、报告与账号页

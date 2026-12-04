@@ -1,7 +1,9 @@
 """Carvera 手动控制、设备文件下拉数据源与流程单步调试（断点/单步/中止）测试。"""
 from __future__ import annotations
 
+import sys
 import time
+import types
 
 import pytest
 from fastapi.testclient import TestClient
@@ -38,13 +40,14 @@ def admin(tmp_path, monkeypatch):
 
 def _reset_manual_session() -> None:
     protocol = app_module._manual_session["protocol"]
-    app_module._manual_session["key"] = None
-    app_module._manual_session["protocol"] = None
-    if protocol is not None:
-        try:
-            protocol.close()
-        except Exception:
-            pass
+    app_module._manual_session.update(protocol=None, config=None, connected_at=None)
+    app_module._release_protocol(protocol)
+
+
+def connect_simulator(admin: TestClient) -> None:
+    """手动控制改为显式连接：测试里用内置仿真连上（不依赖硬件）。"""
+    response = admin.post("/api/manual/carvera/connect", json={"transport": "simulator"})
+    assert response.status_code == 200, response.text
 
 
 def step_script() -> dict:
@@ -102,7 +105,86 @@ def wait_run_finished(admin: TestClient, run_id: str) -> dict:
 # ---------- 手动控制与设备文件 ----------
 
 
+def test_manual_control_requires_explicit_connect(admin: TestClient) -> None:
+    """手动控制：必须先点「连接」才能下发指令；断开后指令被拒绝且串口释放。"""
+    denied = admin.post("/api/manual/carvera/execute", json={"operation": "status", "params": {}})
+    assert denied.status_code == 409
+    assert "未连接" in denied.json()["detail"]
+    assert admin.get("/api/manual/carvera/connection").json() == {"connected": False}
+    connect_simulator(admin)
+    state = admin.get("/api/manual/carvera/connection").json()
+    assert state["connected"] is True and state["transport"] == "simulator" and state["connected_at"]
+    assert admin.post("/api/manual/carvera/execute", json={"operation": "status", "params": {}}).json()["result"]["state"] == "Idle"
+    # 断开：会话清空、指令再次被拒，页面能查到“未连接”
+    disconnected = admin.post("/api/manual/carvera/disconnect")
+    assert disconnected.status_code == 200 and disconnected.json()["connection"] == {"connected": False}
+    assert admin.post("/api/manual/carvera/execute", json={"operation": "status", "params": {}}).status_code == 409
+    assert admin.post("/api/manual/carvera/disconnect").json()["message"] == "当前没有连接"
+
+
+def test_manual_connect_response_reports_device_state(admin: TestClient) -> None:
+    """连接接口的提示和 status 字段带真实设备状态（页面首屏直接用，不必再查一次）。"""
+    response = admin.post("/api/manual/carvera/connect", json={"transport": "simulator"})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert "当前状态：Idle" in data["message"]
+    assert data["status"]["state"] == "Idle"
+    assert data["connection"]["transport"] == "simulator"
+
+
+def test_manual_connect_validates_parameters(admin: TestClient) -> None:
+    """串口/WiFi 连接参数校验：缺串口、缺 IP、端口越界、未知连接方式都按 422 拒绝且不留下会话。"""
+    bad = [
+        {"transport": "serial"},
+        {"transport": "serial", "port": "COM9", "baudrate": 0},
+        {"transport": "tcp"},
+        {"transport": "tcp", "host": "192.168.4.1", "tcp_port": 70000},
+        {"transport": "bluetooth"},
+    ]
+    for payload in bad:
+        assert admin.post("/api/manual/carvera/connect", json=payload).status_code == 422, payload
+    assert admin.get("/api/manual/carvera/connection").json() == {"connected": False}
+
+
+def test_manual_connect_reports_busy_port(admin: TestClient, monkeypatch) -> None:
+    """串口被其他程序占用时连接失败：报错里带占用提示，且不留会话。"""
+    class OccupiedSerial:
+        def __init__(self, *args, **kwargs):
+            raise OSError("could not open port 'COM5': PermissionError(13, '拒绝访问。', None, 5)")
+
+    module = types.ModuleType("serial")
+    module.Serial = OccupiedSerial
+    monkeypatch.setitem(sys.modules, "serial", module)
+    response = admin.post("/api/manual/carvera/connect", json={"transport": "serial", "port": "COM5"})
+    assert response.status_code == 422
+    assert "连接失败" in response.json()["detail"] and "被其他程序占用" in response.json()["detail"]
+    assert admin.get("/api/manual/carvera/connection").json() == {"connected": False}
+
+
+def test_manual_connect_failure_releases_port(admin: TestClient, monkeypatch) -> None:
+    """连不上的串口不能被留着占用：连接失败后会话仍是未连接（之前连着的会话也已被替换掉）。"""
+    connect_simulator(admin)
+    module = types.ModuleType("serial")
+    monkeypatch.setitem(sys.modules, "serial", module)  # 缺 pyserial：打开串口必然失败，不依赖本机端口
+    response = admin.post("/api/manual/carvera/connect", json={"transport": "serial", "port": "COM250"})
+    assert response.status_code == 422 and "连接失败" in response.json()["detail"]
+    assert admin.get("/api/manual/carvera/connection").json() == {"connected": False}
+
+
+def test_manual_ports_and_discover(admin: TestClient, monkeypatch) -> None:
+    """串口列表与 UDP 发现：端口按编号自然排序，发现结果原样返回给页面。"""
+    listed = admin.get("/api/manual/carvera/ports")
+    assert listed.status_code == 200
+    assert {"driver_available", "ports"} <= set(listed.json())
+    monkeypatch.setattr(app_module, "discover_carvera_devices", lambda timeout_ms: [
+        {"name": "CARVERA_01001", "ip": "192.168.4.10", "port": 2222, "busy": False, "state": ""},
+    ])
+    found = admin.get("/api/manual/carvera/discover", params={"timeout_ms": 500})
+    assert found.status_code == 200 and found.json()["devices"][0]["ip"] == "192.168.4.10"
+
+
 def test_manual_control_keeps_device_state(admin: TestClient) -> None:
+    connect_simulator(admin)
     execute = lambda operation, params=None: admin.post(  # noqa: E731
         "/api/manual/carvera/execute", json={"operation": operation, "params": params or {}}
     )
@@ -167,16 +249,21 @@ def test_local_files_requires_admin(admin: TestClient) -> None:
 def test_manual_endpoints_require_admin(admin: TestClient) -> None:
     operator = TestClient(app_module.app)
     login(operator, "operator", "operator123")
-    denied = operator.post("/api/manual/carvera/execute", json={"operation": "status", "params": {}})
-    assert denied.status_code == 403
+    assert operator.post("/api/manual/carvera/execute", json={"operation": "status", "params": {}}).status_code == 403
     assert operator.get("/api/protocols/carvera/files").status_code == 403
     assert operator.post("/api/manual/carvera/disconnect").status_code == 403
     assert operator.get("/api/manual/carvera/comm-log").status_code == 403
+    # 连接管理接口同样仅管理员可用：操作员不能建连/断开，也看不到串口列表与局域网设备
+    assert operator.post("/api/manual/carvera/connect", json={"transport": "simulator"}).status_code == 403
+    assert operator.get("/api/manual/carvera/connection").status_code == 403
+    assert operator.get("/api/manual/carvera/ports").status_code == 403
+    assert operator.get("/api/manual/carvera/discover").status_code == 403
 
 
 def test_comm_log_records_frames_and_clears(admin: TestClient) -> None:
     """通讯调试日志：执行指令后记录 TX/RX/EVT，含帧 hex；DELETE 清空。"""
     admin.delete("/api/manual/carvera/comm-log")
+    connect_simulator(admin)
     admin.post("/api/manual/carvera/execute", json={"operation": "version", "params": {}})
     data = admin.get("/api/manual/carvera/comm-log").json()
     assert data["total"] > 0
@@ -184,8 +271,9 @@ def test_comm_log_records_frames_and_clears(admin: TestClient) -> None:
     assert {"TX", "RX", "EVT"} <= directions
     tx = next(entry for entry in data["entries"] if entry["direction"] == "TX")
     assert tx["detail"].startswith("86 68")  # 帧头 hex，便于核对字节序与 CRC
-    rx = next(entry for entry in data["entries"] if entry["direction"] == "RX")
-    assert "0x90" in rx["summary"] and "version" in rx["summary"]
+    # 连接时的状态查询应答（0x81）也记在日志里，这里找 version 指令的信息应答（0x90）
+    rx = next(entry for entry in data["entries"] if entry["direction"] == "RX" and "0x90" in entry["summary"])
+    assert "version" in rx["summary"]
     cleared = admin.delete("/api/manual/carvera/comm-log")
     assert cleared.status_code == 200
     assert admin.get("/api/manual/carvera/comm-log").json()["total"] == 0

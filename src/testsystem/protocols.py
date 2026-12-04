@@ -18,6 +18,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import re
 import socket
 import threading
 import time
@@ -39,6 +40,7 @@ from .carvera import (
     PTYPE_FILE_CAN,
     PTYPE_FILE_DATA,
     PTYPE_FILE_END,
+    PTYPE_FILE_MD5,
     PTYPE_FILE_QUERY,
     PTYPE_FILE_RETRY,
     PTYPE_FILE_START,
@@ -55,6 +57,7 @@ from .carvera import (
     FrameParser,
     log_comm,
     pack_frame,
+    parse_config_get,
     parse_diag,
     parse_kv_text,
     parse_list_entry,
@@ -100,6 +103,34 @@ def _decode(data: bytes, charset: str = "utf-8", response_format: str = "text") 
     if response_format == "hex":
         return data.hex(" ").upper()
     return data.decode(charset, errors="replace").strip()
+
+
+#: 非阻塞串口的轮询间隔（秒）：响应到达后最多再等这么久就被读走
+SERIAL_POLL_INTERVAL_S = 0.002
+
+
+def _read_serial(serial: Any, timeout_s: float, size: int = 4096, collect_all: bool = False) -> bytes:
+    """从非阻塞（timeout=0）串口读取数据；读超时在 Python 侧轮询实现，超时返回 b""。
+
+    collect_all=False：返回 timeout_s 内到达的第一批字节（调用方按帧自行续读）；
+    collect_all=True：持续读到累计 size 字节或超时（即“至多 size 字节”的阻塞读语义）。
+
+    不给 serial.timeout 赋值来实现超时：Windows 上 pyserial 的 timeout 赋值会触发 SetCommState，
+    FTDI 驱动（联机实测 2.12.36.20）会把刚写入、尚未发完的字节丢弃——请求根本没发到设备，
+    设备自然不应答（Carvera COM5 联机实测约 2/3 的请求因此丢失）。
+    """
+    deadline = time.monotonic() + timeout_s
+    data = bytearray()
+    while True:
+        chunk = serial.read(size - len(data))
+        if chunk:
+            data += chunk
+            if not collect_all or len(data) >= size:
+                return bytes(data)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return bytes(data)
+        time.sleep(min(SERIAL_POLL_INTERVAL_S, remaining))
 
 
 class BaseProtocol:
@@ -224,7 +255,8 @@ class SerialProtocol(BaseProtocol):
                 bytesize=int(self.config.get("bytesize", 8)),
                 parity=self.config.get("parity", "N"),
                 stopbits=float(self.config.get("stopbits", 1)),
-                timeout=float(self.config.get("timeout_ms", 1500)) / 1000,
+                # 非阻塞打开：读超时由 _read_serial 轮询实现（见该函数说明）
+                timeout=0,
                 write_timeout=float(self.config.get("timeout_ms", 1500)) / 1000,
             )
             self.connected = True
@@ -263,13 +295,11 @@ class SerialProtocol(BaseProtocol):
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
         """按 timeout_ms 读取至多 size 字节并解码；句柄失效自动重连后继续读取。"""
         self.connect()
-        self.client.timeout = timeout_ms / 1000
         try:
-            data = self.client.read(size)
+            data = _read_serial(self.client, timeout_ms / 1000, size, collect_all=True)
         except OSError:
             self._reconnect()
-            self.client.timeout = timeout_ms / 1000
-            data = self.client.read(size)
+            data = _read_serial(self.client, timeout_ms / 1000, size, collect_all=True)
         return self.decode_data(data)
 
     def close(self) -> None:
@@ -714,6 +744,10 @@ class CarveraProtocol(BaseProtocol):
       config_default）、延时录像（timelapse_on/timelapse_off）、
       当前加工文件查询（0xB7）、文件上传/下载（0xB0~0xB6）、UDP 发现设备；
     - CRC16 变体由 config.crc16_variant 选择（已联机核对固件 1.0.9 为 XMODEM，默认 xmodem）。
+    - 应答时序按 Carvera 固件 1.0.9 的实际行为处理（源码对照 + 联机实测，2026-12-04）：
+      G/M 代码行等到分发器补充的终帧 ok/error 才返回；设备以 error/ALARM 开头的应答按
+      ProtocolError 抛出；!/~、time <ts>、未锁定时的 $X 不应有应答，改用状态查询或回读校验；
+      文件传输走 0xB1(MD5)↔0xB2(摘要) 握手、数据帧序号从 1 开始。
     - 线程安全：request/send/receive/execute 全程持有设备互斥锁（_io_guard），
       状态轮询与指令执行并发时不会互相吞掉响应帧；锁等待超时按“设备正忙”报错。
     """
@@ -723,6 +757,46 @@ class CarveraProtocol(BaseProtocol):
 
     #: 设备互斥锁的获取超时（秒）：超时说明有长操作（如文件传输）正在执行
     IO_LOCK_TIMEOUT_S = 10.0
+
+    #: G/M 代码行：固件把这些行交给 GcodeDispatch，模块处理完后统一补一行 ok/error
+    GCODE_LINE_PREFIXES = "GMTSN"
+
+    #: 设备信息帧里的失败标志（固件各模块打印，多数随后进入 HALT 状态）
+    FAILURE_TEXT = re.compile(r"^(error|Error|ERROR|ALARM)\b")
+
+    #: G/M 代码行的成功终帧：ok 或 “ok <附加文本>”（如 M114 的 ok C: X:… Y:… Z:…）
+    TERMINAL_OK = re.compile(r"^ok\b", re.IGNORECASE)
+
+    #: 等待设备响应超时的错误文本
+    TIMEOUT_MESSAGE = "Carvera 设备响应超时"
+
+    #: 固件在特定状态下不应答的指令首词 → 超时错误里附带的提示（避免误判为通讯故障）
+    SILENT_HINTS = {
+        "play": "play 仅在已回零、未处于 HALT 状态且文件存在时才有应答",
+        "abort": "HALT 状态下固件忽略 abort/suspend/resume/play 等加工指令",
+        "suspend": "HALT 状态下固件忽略 abort/suspend/resume/play 等加工指令",
+        "resume": "HALT 状态下固件忽略 abort/suspend/resume/play 等加工指令",
+        "config-get": "设备没有 SD 卡（或卡上没有 config.txt）时不应答 config-get sd",
+    }
+
+    #: 设备在结束帧/取消帧之后还可能紧跟打印原因（mv/mkdir 的回显、取消传输的原因），再收这么久
+    TAIL_READ_S = 0.15
+
+    #: 固件在传输出错或被取消后固定盲等 1 秒（Player.cpp 的 safe_delay_ms(1000)），期间收到的指令会丢
+    TRANSFER_ABORT_SETTLE_S = 1.1
+
+    #: 发出 upload 后稍等再发首帧：设备要先把指令派发给 Player 并切入传输态，早到的 0xB1 会被丢弃
+    TRANSFER_START_DELAY_S = 0.05
+
+    #: 文件传输单帧最大重试次数
+    TRANSFER_MAX_RETRIES = 10
+
+    #: 连接被 release() 之后的调用一律报这个错（手动控制页据此回到“未连接”状态）
+    RELEASED_MESSAGE = "连接已断开，请重新连接设备"
+    _released = False
+
+    #: 设备已自行结束当前文件传输（收到 0xB5）：出错收尾时不必再发取消帧
+    _transfer_closed = False
 
     def __init__(self, config: dict[str, Any]):
         """保存配置并创建设备互斥锁（一问一答协议，防止并发等待方互相吞掉响应帧）。"""
@@ -767,6 +841,8 @@ class CarveraProtocol(BaseProtocol):
 
     def connect(self) -> None:
         """按 transport 创建传输层（仿真/串口/TCP），并初始化帧解析器与滞留帧队列。"""
+        if self._released:
+            raise ProtocolError(self.RELEASED_MESSAGE)
         if self.connected:
             return
         transport = self.config.get("transport", "simulator")
@@ -786,6 +862,7 @@ class CarveraProtocol(BaseProtocol):
         self._parser = FrameParser(self._variant)
         self._pending: list[CarveraFrame] = []
         self._dropped_seen = 0
+        self._transfer_closed = False
         self.connected = True
         endpoint = {
             "simulator": "内置仿真",
@@ -829,7 +906,12 @@ class CarveraProtocol(BaseProtocol):
         """发送前丢弃滞留帧（上一指令超时后的迟到响应等），避免被当作本指令的响应。"""
         self._pending.clear()
         while True:
-            data = self._io.read(0.02)
+            try:
+                data = self._io.read(0.02)
+            except ProtocolError as exc:
+                # TCP 连接已被设备断开：下一次发送会自动重连
+                log_comm("EVT", f"读取滞留帧时连接已失效（下次发送自动重连）：{exc}")
+                return
             if not data:
                 return
             for frame in self._parser.feed(data):
@@ -839,23 +921,38 @@ class CarveraProtocol(BaseProtocol):
     def request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
         """下发指令并等待响应：? / diagnose 返回解析字典，其余返回 0x90 响应文本。
 
-        ls/mkdir/rm/mv/wlan 为收集模式：聚合 0x83 信息行直到 0x84 结束（0x85 抛错）。
-        等待期间收到 0x91 告警帧按设备异常抛出（规约要求客户端弹窗提醒用户）；
-        与本指令无关的状态/诊断帧（滞留或设备主动上送）跳过不消费。
+        - G/M 代码行等到固件分发器补充的终帧（通常为 ok）才返回；
+        - ls/mkdir/rm/mv/wlan 为收集模式：聚合 0x83 信息行直到 0x84 结束（0x85 抛错）；
+        - 设备以 error/ALARM 开头的应答、0x85 错误帧、0x91 告警帧都按 ProtocolError 抛出；
+        - 与本指令无关的状态/诊断帧（滞留或设备主动上送）跳过不消费。
         """
         with self._io_guard():
             return self._request(data, encoding, timeout_ms)
 
     def _request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
-        """request 的无锁实现：发送指令帧并分派响应（状态/诊断/文本/收集模式）。"""
+        """request 的无锁实现：发送指令帧并分派响应（状态/诊断/文本/G 代码/收集模式）。"""
         self.connect()
         self._drain_stale_frames()
         command = str(data).strip()
         msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
-        self._tx(pack_frame(msg_type, command.encode(), self._variant), f"指令 {command}")
         deadline = time.monotonic() + timeout_ms / 1000
-        if command.partition(" ")[0] in self.COLLECT_COMMANDS:
-            return self._collect_load(deadline)
+        self._tx(pack_frame(msg_type, command.encode(), self._variant), f"指令 {command}")
+        head = command.partition(" ")[0]
+        try:
+            if head in self.COLLECT_COMMANDS:
+                return self._collect_load(deadline)
+            if command[:1] in self.GCODE_LINE_PREFIXES:
+                return self._request_gcode(deadline)
+            return self._request_text(deadline, command)
+        except ProtocolError as exc:
+            hint = self.SILENT_HINTS.get(head)
+            # 固件在特定状态下对个别指令不应答：超时不是通讯故障，把原因带出来
+            if hint and str(exc).startswith(self.TIMEOUT_MESSAGE):
+                raise ProtocolError(f"{exc}（{hint}）") from None
+            raise
+
+    def _request_text(self, deadline: float, command: str) -> Any:
+        """普通文本指令：返回第一个 0x90 应答；? / diagnose 返回解析后的字典。"""
         while True:
             frame = self._wait_frame(deadline)
             if frame.type == PTYPE_STATUS_RES:
@@ -871,24 +968,80 @@ class CarveraProtocol(BaseProtocol):
             if frame.type == PTYPE_LOAD_ERROR:
                 raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
             if frame.type in {PTYPE_NORMAL_INFO, PTYPE_FIRM_VER}:
+                # SimpleShell 的失败应答以 error: 开头（error:Unsupported command - xxx 等）
+                if re.match(r"^error\b", frame.text, re.IGNORECASE):
+                    raise ProtocolError(f"设备返回错误：{frame.text}")
                 return frame.text
             # 其余帧类型（文件传输等）与当前请求无关，丢弃继续等待
 
+    def _request_gcode(self, deadline: float) -> str:
+        """G/M 代码行：等到分发器补充的终帧（ok/error）再返回，而不是第一个信息帧。
+
+        固件各模块可能先打印若干 0x90 信息帧（如 M6 的“Start atc, old tool: T3, new tool: T5”、
+        M220 的“Speed factor at 100.00 %”），最后由 GcodeDispatch 统一回一行 ok。返回终帧文本
+        （通常为 ok）；信息帧以 error/ALARM 开头说明执行失败，直接按设备错误抛出。
+        """
+        info: list[str] = []
+        while True:
+            try:
+                frame = self._wait_frame(deadline)
+            except ProtocolError as exc:
+                seen = f"（设备已输出：{' / '.join(info[:3])}）" if info else ""
+                raise ProtocolError(f"{exc}{seen}") from None
+            if frame.type in {PTYPE_STATUS_RES, PTYPE_DIAG_RES}:
+                continue  # 滞留的状态/诊断帧与当前指令无关
+            if frame.type == PTYPE_ALARM_INFO:
+                raise ProtocolError(f"设备告警：{frame.text}")
+            if frame.type == PTYPE_LOAD_ERROR:
+                raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
+            if frame.type != PTYPE_NORMAL_INFO:
+                continue
+            lines = [line.strip() for line in frame.text.splitlines() if line.strip()]
+            failure = next((line for line in lines if self.FAILURE_TEXT.match(line)), None)
+            if failure:
+                raise ProtocolError(f"设备返回错误：{failure}")
+            terminal = next((line for line in lines if self.TERMINAL_OK.match(line)), None)
+            if terminal:
+                return terminal
+            info.extend(lines)
+
     def _collect_load(self, deadline: float) -> Any:
-        """收集模式：聚合 0x83 信息行直到 0x84 结束；0x85 抛错并附带已收信息。"""
+        """收集模式：聚合 0x83 信息行直到 0x84 结束；0x85 抛错并附带原因。
+
+        固件把多条目录项（每条以 \\r\\n 结尾）攒进同一个 0x83 帧，这里按行拆开；名称/SSID 里的
+        空格被固件换成 0x01，这里还原。rm/mv/mkdir 失败时 0x85 的负载只是“ok”，真正的原因在
+        相邻的 0x90 信息帧里（rm 在 0x85 之前打印，mv/mkdir 在之后打印），一并收集。
+        """
         lines: list[str] = []
+        notes: list[str] = []
         while True:
             frame = self._wait_frame(deadline)
             if frame.type == PTYPE_LOAD_INFO:
-                lines.append(frame.text)
+                lines += [part.replace("\x01", " ") for part in re.split(r"\r\n|\r|\n", frame.text) if part.strip()]
             elif frame.type == PTYPE_LOAD_FINISH:
                 return lines if lines else "OK"
             elif frame.type == PTYPE_LOAD_ERROR:
-                # 失败原因由 0x83 信息行携带（规约 2.6 节），0x85 仅表示失败
-                detail = lines[-1] if lines else (frame.text or "未知原因")
-                raise ProtocolError(f"设备返回错误：{detail}")
+                self._read_tail(notes, self.TAIL_READ_S)
+                reason = next((item for item in reversed(notes) if re.search(r"could not|fail|error", item, re.I)), "")
+                detail = reason or (lines[-1] if lines else "")
+                if not detail or detail == "ok":
+                    detail = frame.text if frame.text and frame.text != "ok" else ""
+                raise ProtocolError(f"设备返回错误：{detail or '未知原因'}")
+            elif frame.type == PTYPE_NORMAL_INFO:
+                notes.append(frame.text)  # rm 的失败原因、配网过程提示
             elif frame.type == PTYPE_ALARM_INFO:
                 raise ProtocolError(f"设备告警：{frame.text}")
+
+    def _read_tail(self, notes: list[str], seconds: float) -> None:
+        """再收一小段时间内的信息帧（0x90）加入 notes：收集 0x85/0xB5 之后才打印的原因。"""
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                frame = self._wait_frame(deadline, quiet=True)
+            except ProtocolError:
+                return
+            if frame.type == PTYPE_NORMAL_INFO:
+                notes.append(frame.text)
 
     def send(self, data: Any, encoding: str | None = None) -> None:
         """仅发送不等响应（急停、G 代码流等场景）。"""
@@ -944,9 +1097,11 @@ class CarveraProtocol(BaseProtocol):
         if operation == "estop":
             return self.request(CMD_ESTOP, timeout_ms=timeout)
         if operation == "hold":
-            return self.request(CMD_HOLD, timeout_ms=timeout)
+            self.send(CMD_HOLD)  # 固件对 ! 不应答，用状态查询确认
+            return self._wait_state(lambda state: state == "Hold", timeout, "设备未进入 Hold 状态（固件可能未启用进给保持）")
         if operation == "resume_hold":
-            return self.request(CMD_RESUME_HOLD, timeout_ms=timeout)
+            self.send(CMD_RESUME_HOLD)
+            return self._wait_state(lambda state: state != "Hold", timeout, "设备未解除 Hold 状态")
         if operation in {"set_feed_override", "set_spindle_override"}:
             percent = int(params.get("percent", 100))
             if not 50 <= percent <= 200:
@@ -954,13 +1109,20 @@ class CarveraProtocol(BaseProtocol):
             command = "M220" if operation == "set_feed_override" else "M223"
             return self.request(f"{command} S{percent}", timeout_ms=timeout)
         if operation == "sync_time":
-            return self.request(f"time {int(params.get('timestamp') or time.time())}", timeout_ms=timeout)
+            # 固件收到 time <ts> 只设置时钟、不应答：发完后用 time 回读校验
+            timestamp = int(params.get("timestamp") or time.time())
+            self.send(f"time {timestamp}")
+            device_time = self._machine_time(timeout)
+            if abs(device_time - timestamp) > 5:
+                raise ProtocolError(f"时间同步校验失败：下发 {timestamp}，设备回读 {device_time}")
+            return {"timestamp": timestamp, "device_time": device_time}
         if operation == "list_files":
             path = str(params.get("path", "/sd/gcodes")).strip() or "/sd/gcodes"
             command = f"ls -s {path}" if params.get("detailed", True) else f"ls {path}"
             result = self.request(command, timeout_ms=timeout)
-            lines = result if isinstance(result, list) else [result]
-            return [parse_list_entry(str(line)) for line in lines]
+            if not isinstance(result, list):
+                return []  # 空目录：固件只回结束帧
+            return [parse_list_entry(str(line)) for line in result]
         if operation in {"mkdir", "remove", "rename"}:
             if operation == "mkdir":
                 command = f"mkdir {self._required(params, 'path')}"
@@ -972,8 +1134,8 @@ class CarveraProtocol(BaseProtocol):
             return result if isinstance(result, str) else "；".join(str(line) for line in result)
         if operation == "wifi_scan":
             result = self.request("wlan -e", timeout_ms=max(timeout, 10000))
-            lines = result if isinstance(result, list) else [result]
-            # 扫描结果可能在一条报文内以 \n 分隔多个热点
+            lines = result if isinstance(result, list) else []
+            # 扫描结果可能在一条报文内以 \n 分隔多个热点（收集模式已按行拆开）
             entries = [seg for line in lines for seg in str(line).split("\n") if seg.strip()]
             return [parse_wifi_entry(line) for line in entries]
         if operation == "wifi_connect":
@@ -989,9 +1151,19 @@ class CarveraProtocol(BaseProtocol):
                     ip = tail.strip().strip(".")
             return {"message": "；".join(str(line) for line in lines), "ip": ip}
         if operation == "wifi_disconnect":
-            result = self.request("wlan -d disconnect", timeout_ms=timeout)
+            # 带 -e 固件才回 0x84 结束帧（规约里的 wlan -d disconnect 在固件 1.0.9 上没有结束帧）
+            result = self.request("wlan -d disconnect -e", timeout_ms=timeout)
             return result if isinstance(result, str) else "；".join(str(line) for line in result)
         # ---- 规约 2.3/2.4/2.7：运动、刀具、激光、辅助开关、探测调平与 Config 指令 ----
+        if operation == "unlock":
+            return self._unlock(timeout)
+        if operation in {"config_restore", "config_default"}:
+            text = str(self.request(self.FIXED_COMMANDS[operation], timeout_ms=timeout))
+            # 固件成功时回 Settings restored complete. / Settings save as default complete.，
+            # 失败时回 Default file not found: … 等（无 SD 卡时）
+            if not re.search(r"complete|^ok\b", text, re.IGNORECASE):
+                raise ProtocolError(f"设备返回错误：{text}")
+            return "ok"
         if operation in self.FIXED_COMMANDS:
             return self.request(self.FIXED_COMMANDS[operation], timeout_ms=timeout)
         if operation == "set_work_position":  # G10L20P0<axis><value>（菜单 X=0 / Set X，规约 2.4-8~16）
@@ -1005,9 +1177,11 @@ class CarveraProtocol(BaseProtocol):
             if float(self._num(params, "distance")) == 0:
                 raise ProtocolError("jog 的 distance 不能为 0")
             return self.request(f"G91G0{self._axis(params)}{self._num(params, 'distance')}", timeout_ms=timeout)
-        if operation == "set_aux_mode":  # M331/M332(.1/.2/.4)（自动外部输出/吹气/清理平台/静电清除，规约 2.4-18）
+        if operation == "set_aux_mode":  # M331/M332(.1/.2/.3/.4)（自动集尘/外部输出/吹气/清理平台/静电清除，规约 2.4-18）
             feature = str(params.get("feature", "extout")).strip()
-            suffix = {"vacuum": "", "extout": "", "blow": ".1", "bed_clean": ".2", "esd": ".4"}.get(feature)
+            # 规约把外部输出也写成 M331/M332，但固件里 M331 是自动集尘、自动外部输出是 M331.3
+            # （SimpleShell.cpp）；.1/.2/.4 为规约里的吹气/清台面/静电清除，Carvera 固件 1.0.9 未实现
+            suffix = {"vacuum": "", "extout": ".3", "blow": ".1", "bed_clean": ".2", "esd": ".4"}.get(feature)
             if suffix is None:
                 raise ProtocolError("feature 仅支持 vacuum/extout/blow/bed_clean/esd")
             enabled = bool(params.get("enabled", True))
@@ -1086,13 +1260,30 @@ class CarveraProtocol(BaseProtocol):
             return pair[1] if pair else text
         if operation == "config_set":  # config-set sd <key> <value>（规约 2.7-1）
             command = f"config-set sd {self._required(params, 'key')} {self._required(params, 'value')}"
-            return self.request(command, timeout_ms=timeout)
+            text = str(self.request(command, timeout_ms=timeout))
+            # 固件成功时回 “sd: <key> has been set to <value>”，失败时回 not enough space / source does not exist
+            if not re.search(r"has been set to|^ok\b", text, re.IGNORECASE):
+                raise ProtocolError(f"设备返回错误：{text}")
+            return "ok"
         if operation == "config_get":  # config-get sd <key>（规约 2.7-2）
-            text = str(self.request(f"config-get sd {self._required(params, 'key')}", timeout_ms=timeout))
-            pair = parse_kv_text(text)
-            return pair[1] if pair else text
+            key = self._required(params, "key")
+            text = str(self.request(f"config-get sd {key}", timeout_ms=timeout))
+            try:
+                value = parse_config_get(text)
+            except ValueError as exc:
+                raise ProtocolError(f"设备返回错误：{exc}") from None
+            if value is None:
+                raise ProtocolError(f"Config 参数不存在：{key}")
+            return value
         if operation == "playing_file":
-            return self._playing_file(timeout)
+            try:
+                return self._playing_file(timeout)
+            except ProtocolError as exc:
+                if str(exc).startswith(self.TIMEOUT_MESSAGE):
+                    raise ProtocolError(
+                        "设备未应答 0xB7 加工文件查询：Carvera 固件 1.0.9 尚未实现该指令（规约 V0.16 新增）"
+                    ) from None
+                raise
         if operation == "download_file":
             return self._download_file(params, timeout)
         if operation == "upload_file":
@@ -1148,16 +1339,88 @@ class CarveraProtocol(BaseProtocol):
         if local_path:
             self._upload_file({"local_path": local_path, "path": device_path}, timeout_ms)
 
-    def _expect_frame(self, accepted: set[int], deadline: float) -> CarveraFrame:
-        """等待指定类型的帧；告警(0x91)/错误(0x85)帧直接抛错，无关帧跳过。"""
+    def _wait_state(self, reached: Any, timeout_ms: int, message: str) -> str:
+        """轮询状态查询直到条件满足（用于 ! / ~ 这类没有应答帧的指令），超时按设备错误抛出。"""
+        deadline = time.monotonic() + timeout_ms / 1000
+        last_seen = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                state = str(self.request(CMD_STATUS, timeout_ms=max(1, int(remaining * 1000))).get("state", ""))
+                if reached(state):
+                    return "ok"
+                last_seen = f"（当前状态 {state or '未知'}）"
+            except ProtocolError as exc:
+                last_seen = f"（{exc}）"
+            time.sleep(0.05)
+        raise ProtocolError(message + last_seen)
+
+    def _machine_time(self, timeout_ms: int) -> int:
+        """查询机器时钟（time，无参数）：返回整数秒，应答不是 time = <整数> 时按设备错误抛出。"""
+        text = str(self.request("time", timeout_ms=timeout_ms))
+        pair = parse_kv_text(text)
+        value = pair[1] if pair and pair[0].strip() == "time" else ""
+        if not value.isdigit():
+            raise ProtocolError(f"设备返回错误：{text}")
+        return int(value)
+
+    def _unlock(self, timeout_ms: int) -> str:
+        """$X 解锁：固件只在 HALT（Alarm）状态下应答 “[Caution: Unlocked]\\nok”，其余时候静默。
+
+        所以先查状态：已锁定就发 $X 等应答；未锁定时 $X 是空操作，只发不等。
+        """
+        state = self.request(CMD_STATUS, timeout_ms=timeout_ms).get("state")
+        if state != "Alarm":
+            self.send("$X")
+            return "ok"
+        text = str(self.request("$X", timeout_ms=timeout_ms))
+        return "ok" if any(self.TERMINAL_OK.match(line.strip()) for line in text.splitlines()) else text
+
+    def _expect_frame(
+        self, accepted: set[int], deadline: float, notes: list[str] | None = None,
+    ) -> CarveraFrame:
+        """等待指定类型的文件传输帧；告警/错误/取消帧直接抛错，0x90 信息帧收进 notes。"""
         while True:
             frame = self._wait_frame(deadline)
             if frame.type in accepted:
                 return frame
-            if frame.type == PTYPE_ALARM_INFO:
-                raise ProtocolError(f"设备告警：{frame.text}")
-            if frame.type == PTYPE_LOAD_ERROR:
-                raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
+            if frame.type == PTYPE_NORMAL_INFO:
+                if notes is not None:
+                    notes.append(frame.text)
+                continue
+            self._raise_transfer_error(frame)
+
+    def _raise_transfer_error(self, frame: CarveraFrame) -> None:
+        """文件传输中收到告警/错误/取消帧：带上设备给出的原因抛错；其他类型由调用方继续等待。"""
+        if frame.type == PTYPE_ALARM_INFO:
+            raise ProtocolError(f"设备告警：{frame.text}")
+        if frame.type == PTYPE_LOAD_ERROR:
+            raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
+        if frame.type == PTYPE_FILE_CAN:
+            notes: list[str] = []
+            self._read_tail(notes, self.TAIL_READ_S)  # 固件在取消帧之后才打印原因
+            self._settle_after_abort()
+            self._transfer_closed = True  # 设备已自行退出传输态，不必再发取消帧
+            raise ProtocolError("设备取消了文件传输" + (f"：{' / '.join(notes)}" if notes else ""))
+
+    def _settle_after_abort(self) -> None:
+        """传输出错/取消后固件盲等 1 秒才恢复指令处理，等它结束再放行下一条指令。"""
+        time.sleep(self.TRANSFER_ABORT_SETTLE_S)
+
+    def _cancel_transfer(self) -> None:
+        """给设备发取消帧（0xB5），让它退出传输态——否则设备最长 29 秒不处理普通指令。"""
+        if self._transfer_closed:
+            self._transfer_closed = False
+            return
+        self._transfer_closed = False
+        try:
+            self._tx(pack_frame(PTYPE_FILE_CAN, b"", self._variant), "取消文件传输（0xB5）")
+        except Exception as exc:  # 取消失败不能盖住原始错误
+            log_comm("ERR", f"发送取消帧失败：{exc}")
+            return
+        self._settle_after_abort()
 
     def _playing_file(self, timeout_ms: int) -> dict[str, Any]:
         """0xB7 查询当前加工文件：应答数据为 ``绝对路径|MD5``（规约 0.1/3.2 节）。"""
@@ -1182,56 +1445,91 @@ class CarveraProtocol(BaseProtocol):
         return DEFAULT_FRAME_SIZE_WIFI
 
     def _download_file(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
-        """下载设备文件：上位机先请求文件摘要（0xB2），再逐帧请求数据（0xB3），最后回结束帧。"""
+        """下载设备文件（固件 Player.cpp 的 download 流程，序号从 1 开始）。
+
+        ``download <path>`` → 设备先回 0xB1（文件 MD5）→ 上位机 0xB2 索取摘要 → 设备 0xB2
+        （总帧数 4B + 帧长 2B，帧长由设备决定：串口 128 / WiFi 8192）→ 上位机逐帧发 0xB3
+        索取（序号从 1 开始）→ 上位机 0xB4 → 设备 0xB4 ok。
+        设备busy或文件不存在时回 0xB5 取消帧，原因在随后的 0x90 里。
+        """
         remote_path = self._required(params, "path")
         local_path = Path(self._required(params, "local_path"))
-        deadline = time.monotonic() + timeout_ms / 1000
+        notes: list[str] = []
         log_comm("EVT", f"开始下载设备文件 {remote_path}")
-        self._tx(pack_frame(PTYPE_CTRL_MULTI, f"download {remote_path}".encode(), self._variant), f"指令 download {remote_path}")
-        self._expect_frame({PTYPE_FILE_START}, deadline)
-        frame_size = self._file_frame_size()
-        self._tx(
-            pack_frame(PTYPE_FILE_VIEW, (0).to_bytes(4, "big") + frame_size.to_bytes(2, "big"), self._variant),
-            f"请求文件摘要（期望帧长 {frame_size}）",
-        )
-        view = self._expect_frame({PTYPE_FILE_VIEW}, deadline)
-        if len(view.payload) < 6:
-            raise ProtocolError(f"文件摘要报文格式错误：{view.payload.hex(' ')}")
-        total_frames = int.from_bytes(view.payload[0:4], "big")
-        data = bytearray()
-        seq = 0
-        retries = 0
-        while seq < total_frames:
-            # 每帧单独计算超时：timeout_ms 是单帧应答上限，而不是整段传输的总预算
+        self._transfer_closed = False
+        try:
+            self._drain_stale_frames()
             deadline = time.monotonic() + timeout_ms / 1000
-            self._io.write(pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big"), self._variant))
-            frame = self._expect_frame({PTYPE_FILE_DATA, PTYPE_FILE_CAN, PTYPE_FILE_RETRY}, deadline)
-            if frame.type == PTYPE_FILE_CAN:
-                raise ProtocolError("设备取消了文件下载")
-            got_seq = int.from_bytes(frame.payload[0:4], "big") if len(frame.payload) >= 4 else -1
-            if frame.type == PTYPE_FILE_RETRY or got_seq != seq:
-                retries += 1
-                log_comm("ERR", f"下载第 {seq} 帧重传（第 {retries} 次）")
-                if retries > 10:
-                    raise ProtocolError(f"文件下载重传次数过多（第 {seq} 帧）")
-                self._tx(pack_frame(PTYPE_FILE_RETRY, b"", self._variant), f"请求重传第 {seq} 帧")
-                continue
-            data += frame.payload[4:]
-            seq += 1
-        self._tx(pack_frame(PTYPE_FILE_END, b"", self._variant), "下载结束帧")
+            self._tx(
+                pack_frame(PTYPE_CTRL_MULTI, f"download {remote_path}".encode(), self._variant),
+                f"指令 download {remote_path}",
+            )
+            device_md5 = self._expect_frame({PTYPE_FILE_MD5}, deadline, notes).text
+            preferred = self._file_frame_size()
+            self._tx(
+                pack_frame(PTYPE_FILE_VIEW, (0).to_bytes(4, "big") + preferred.to_bytes(2, "big"), self._variant),
+                f"索取文件摘要（期望帧长 {preferred}）",
+            )
+            view = self._expect_frame({PTYPE_FILE_VIEW}, deadline, notes)
+            if len(view.payload) < 6:
+                raise ProtocolError(f"文件摘要报文格式错误：{view.payload.hex(' ')}")
+            total_frames = int.from_bytes(view.payload[0:4], "big")
+            frame_size = int.from_bytes(view.payload[4:6], "big")
+            if total_frames and not frame_size:
+                raise ProtocolError("文件摘要报文格式错误：帧长为 0")
+            data = bytearray()
+            retries = 0
+            seq = 1
+            while seq <= total_frames:
+                # 每帧单独计算超时：timeout_ms 是单帧应答上限，而不是整段传输的总预算
+                deadline = time.monotonic() + timeout_ms / 1000
+                self._io.write(pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big"), self._variant))
+                frame = self._expect_frame({PTYPE_FILE_DATA, PTYPE_FILE_RETRY}, deadline, notes)
+                got_seq = int.from_bytes(frame.payload[0:4], "big") if len(frame.payload) >= 4 else -1
+                if frame.type == PTYPE_FILE_RETRY or got_seq != seq:
+                    retries += 1
+                    log_comm("ERR", f"下载第 {seq} 帧未收到有效数据，重发请求（第 {retries} 次）")
+                    if retries > self.TRANSFER_MAX_RETRIES:
+                        raise ProtocolError(f"文件下载重传次数过多（第 {seq} 帧）")
+                    continue
+                data += frame.payload[4:]
+                seq += 1
+            deadline = time.monotonic() + timeout_ms / 1000
+            self._tx(pack_frame(PTYPE_FILE_END, b"", self._variant), "下载结束帧")
+            self._expect_frame({PTYPE_FILE_END}, deadline, notes)
+        except BaseException:
+            self._cancel_transfer()
+            raise
         local_path.parent.mkdir(parents=True, exist_ok=True)
         local_path.write_bytes(bytes(data))
-        log_comm("EVT", f"下载完成 {remote_path} → {local_path}（{len(data)} 字节，{total_frames} 帧，重传 {retries} 次）")
+        md5 = hashlib.md5(bytes(data)).hexdigest()
+        # 设备的 MD5 来自上传时存的旁路文件，可能过期或为空：对不上只记录，不判失败
+        md5_ok = device_md5.lower() == md5 if re.fullmatch(r"[0-9a-fA-F]{32}", device_md5) else None
+        if md5_ok is False:
+            log_comm("ERR", f"下载文件 MD5 与设备不一致：本地 {md5}，设备 {device_md5}")
+        log_comm(
+            "EVT",
+            f"下载完成 {remote_path} → {local_path}（{len(data)} 字节，{total_frames} 帧 × {frame_size}，重试 {retries} 次）",
+        )
         return {
             "path": remote_path,
             "local_path": str(local_path),
             "size": len(data),
             "frames": total_frames,
-            "md5": hashlib.md5(bytes(data)).hexdigest(),
+            "frame_size": frame_size,
+            "md5": md5,
+            "device_md5": device_md5,
+            "md5_ok": md5_ok,
         }
 
     def _upload_file(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
-        """上传文件到设备：上位机发送文件摘要（0xB2）后，按设备请求的帧序号逐帧应答（0xB3）。"""
+        """上传文件到设备（固件 Player.cpp 的 upload 流程，数据帧序号从 1 开始）。
+
+        ``upload <path>``（设备此时不应答）→ 上位机 0xB1（文件 MD5，32 字节）→ 设备 0xB2 索取摘要 →
+        上位机 0xB2（总帧数 4B + 帧长 2B）→ 设备逐帧发 0xB3 请求序号（从 1 开始）→ 上位机逐帧回
+        0xB3（序号 4B + 数据）→ 收齐后设备 0xB4 ok。设备中途重发 0xB1/0xB2/0xB3 表示没收到对应内容，
+        上位机照发即可；机器 busy 或建不了文件时设备回 0xB5 取消帧。
+        """
         local_path = Path(self._required(params, "local_path"))
         remote_path = self._required(params, "path")
         try:
@@ -1240,78 +1538,79 @@ class CarveraProtocol(BaseProtocol):
             raise ProtocolError(f"本地文件读取失败：{exc}") from exc
         frame_size = self._file_frame_size()
         total_frames = (len(data) + frame_size - 1) // frame_size
-        deadline = time.monotonic() + timeout_ms / 1000
-        log_comm("EVT", f"开始上传 {local_path} → 设备 {remote_path}（{len(data)} 字节，{total_frames} 帧）")
-        self._tx(pack_frame(PTYPE_CTRL_MULTI, f"upload {remote_path}".encode(), self._variant), f"指令 upload {remote_path}")
-        self._expect_frame({PTYPE_FILE_START}, deadline)
-        self._tx(
-            pack_frame(PTYPE_FILE_VIEW, total_frames.to_bytes(4, "big") + frame_size.to_bytes(2, "big"), self._variant),
-            f"发送文件摘要（{total_frames} 帧 × {frame_size} 字节）",
-        )
-        retries = 0
-        while True:
+        md5 = hashlib.md5(data).hexdigest()
+        notes: list[str] = []
+        log_comm("EVT", f"开始上传 {local_path} → 设备 {remote_path}（{len(data)} 字节，{total_frames} 帧 × {frame_size}）")
+        self._transfer_closed = False
+        try:
+            self._drain_stale_frames()
             deadline = time.monotonic() + timeout_ms / 1000
-            frame = self._expect_frame(
-                {PTYPE_FILE_DATA, PTYPE_FILE_RETRY, PTYPE_FILE_END, PTYPE_FILE_CAN}, deadline
-            )
-            if frame.type == PTYPE_FILE_END:
-                break
-            if frame.type == PTYPE_FILE_CAN:
-                raise ProtocolError("设备取消了文件上传")
-            if frame.type == PTYPE_FILE_RETRY:
-                retries += 1
-                log_comm("ERR", f"上传被请求重传（第 {retries} 次）")
-                if retries > 10:
-                    raise ProtocolError("文件上传重传次数过多")
-            else:
-                retries = 0
-            seq = int.from_bytes(frame.payload[0:4], "big") if len(frame.payload) >= 4 else 0
-            if seq >= total_frames:
-                raise ProtocolError(f"设备请求了超出范围的帧序号：{seq}")
-            chunk = data[seq * frame_size : (seq + 1) * frame_size]
-            self._io.write(pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big") + chunk, self._variant))
-        log_comm("EVT", f"上传完成 {remote_path}（{len(data)} 字节，{total_frames} 帧，重传 {retries} 次）")
+            self._tx(pack_frame(PTYPE_CTRL_MULTI, f"upload {remote_path}".encode(), self._variant), f"指令 upload {remote_path}")
+            time.sleep(self.TRANSFER_START_DELAY_S)
+            self._io.write(pack_frame(PTYPE_FILE_MD5, md5.encode(), self._variant))
+            self._expect_frame({PTYPE_FILE_VIEW}, deadline, notes)  # 设备：request File view
+            view = total_frames.to_bytes(4, "big") + frame_size.to_bytes(2, "big")
+            self._tx(pack_frame(PTYPE_FILE_VIEW, view, self._variant), f"发送文件摘要（{total_frames} 帧 × {frame_size} 字节）")
+            retries = 0
+            sent = 0
+            while True:
+                deadline = time.monotonic() + timeout_ms / 1000
+                frame = self._expect_frame(
+                    {PTYPE_FILE_DATA, PTYPE_FILE_END, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_RETRY},
+                    deadline, notes,
+                )
+                if frame.type == PTYPE_FILE_END:
+                    break
+                if frame.type == PTYPE_FILE_MD5:  # 设备（重新）索要 MD5
+                    self._io.write(pack_frame(PTYPE_FILE_MD5, md5.encode(), self._variant))
+                    continue
+                if frame.type == PTYPE_FILE_VIEW:  # 设备（重新）索要文件摘要
+                    self._tx(pack_frame(PTYPE_FILE_VIEW, view, self._variant), "重发文件摘要")
+                    continue
+                if frame.type == PTYPE_FILE_RETRY:  # 设备长时间没收到数据：把上一帧再发一次
+                    if not sent:
+                        continue
+                    seq = sent
+                else:
+                    seq = int.from_bytes(frame.payload[0:4], "big") if len(frame.payload) >= 4 else 0
+                # 空文件时设备仍会请求第 1 帧，回一个空数据帧即可
+                if not 1 <= seq <= max(total_frames, 1):
+                    raise ProtocolError(f"设备请求了超出范围的帧序号：{seq}")
+                if seq <= sent:
+                    retries += 1
+                    log_comm("ERR", f"设备没有收到第 {seq} 帧，重发（第 {retries} 次）")
+                    if retries > self.TRANSFER_MAX_RETRIES:
+                        raise ProtocolError("文件上传重传次数过多")
+                self._io.write(
+                    pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big") + data[(seq - 1) * frame_size : seq * frame_size], self._variant)
+                )
+                sent = max(sent, seq)
+        except BaseException:
+            self._cancel_transfer()
+            raise
+        self._transfer_closed = False
+        log_comm("EVT", f"上传完成 {remote_path}（{len(data)} 字节，{total_frames} 帧，重发 {retries} 次）")
         return {
             "path": remote_path,
             "local_path": str(local_path),
             "size": len(data),
             "frames": total_frames,
-            "md5": hashlib.md5(data).hexdigest(),
+            "frame_size": frame_size,
+            "md5": md5,
         }
 
     @staticmethod
     def _discover(params: dict[str, Any]) -> list[dict[str, Any]]:
         """监听 UDP 3333 广播发现局域网设备（规约 3.6 节），返回去重后的设备列表。"""
-        timeout = int(params.get("timeout_ms", 3000)) / 1000
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            udp_port = int(params.get("udp_port", 3333))
-            sock.bind(("", udp_port))
-            log_comm("EVT", f"开始监听 UDP {udp_port} 广播发现设备（{int(timeout)} 秒）")
-            devices: dict[str, dict[str, Any]] = {}
-            deadline = time.monotonic() + timeout
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                sock.settimeout(remaining)
-                try:
-                    data, addr = sock.recvfrom(2048)
-                except (socket.timeout, TimeoutError):
-                    break
-                text = data.decode("utf-8", errors="replace")
-                log_comm("RX", f"UDP 广播 来自 {addr[0]}:{addr[1]}", text.strip()[:120])
-                info = parse_udp_broadcast(text)
-                if info:
-                    devices[info["name"]] = info
-            log_comm("EVT", f"发现结束：共 {len(devices)} 台设备" + ("" if devices else "（未收到广播：确认电脑与设备在同一网络，或防火墙放行 UDP）"))
-            return list(devices.values())
-        finally:
-            sock.close()
+        return discover_carvera_devices(
+            int(params.get("timeout_ms", 3000)), int(params.get("udp_port", 3333)),
+        )
 
-    def _wait_frame(self, deadline: float) -> CarveraFrame:
-        """读字节流并喂给帧解析器，直到凑出完整帧或超时；同批多帧先入队再逐个消费。"""
+    def _wait_frame(self, deadline: float, quiet: bool = False) -> CarveraFrame:
+        """读字节流并喂给帧解析器，直到凑出完整帧或超时；同批多帧先入队再逐个消费。
+
+        quiet=True 时超时不写错误日志（用于可选的尾随帧收取）。
+        """
         while True:
             if self._pending:
                 frame = self._pending.pop(0)
@@ -1321,8 +1620,9 @@ class CarveraProtocol(BaseProtocol):
                 return frame
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                log_comm("ERR", "等待设备响应超时")
-                raise ProtocolError("Carvera 设备响应超时")
+                if not quiet:
+                    log_comm("ERR", "等待设备响应超时")
+                raise ProtocolError(self.TIMEOUT_MESSAGE)
             data = self._io.read(max(0.05, min(remaining, 0.2)))
             self._pending.extend(self._parser.feed(data))
             if self._parser.dropped != self._dropped_seen:
@@ -1332,10 +1632,22 @@ class CarveraProtocol(BaseProtocol):
                 log_comm("ERR", f"丢帧 ×{missed}：CRC/帧尾校验失败（当前 CRC16 变体={self._variant}，可尝试切换变体）")
 
     def close(self) -> None:
-        """关闭传输层并复位连接标记。"""
+        """关闭传输层并复位连接标记（之后第一次调用会按配置重新建连）。"""
         if self.connected:
             self._io.close()
         super().close()
+
+    def release(self) -> None:
+        """断开并标记为已释放：之后的调用直接报错，在途请求也不会触发自动重连。
+
+        手动控制页「断开」用它而不是 close()：close() 之后下一次调用（或一条还没返回的轮询
+        遇到串口失效时的自动重连）会把串口重新打开，端口实际上没有让出来。
+        """
+        self._released = True
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def test_connection(self) -> dict[str, Any]:
         """连接设备并查询一次状态验证通讯。"""
@@ -1353,15 +1665,23 @@ class _CarveraSimIO:
         self._variant = str(config.get("crc16_variant", "xmodem"))
         self._parser = FrameParser(self._variant)
         self._outbox = bytearray()
+        self._released = False
+
+    def _check_released(self) -> None:
+        """连接已释放：后续读写直接报错，而不是继续驱动仿真设备。"""
+        if self._released:
+            raise ProtocolError(CarveraProtocol.RELEASED_MESSAGE)
 
     def write(self, data: bytes) -> None:
         """解析下行帧交给仿真设备处理，响应帧打包进入待读队列。"""
+        self._check_released()
         for frame in self._parser.feed(data):
             for response in self.device.handle(frame):
                 self._outbox.extend(pack_frame(response.type, response.payload, self._variant))
 
     def read(self, timeout_s: float) -> bytes:
         """在超时内等待并取出全部待读字节；超时返回空。"""
+        self._check_released()
         deadline = time.monotonic() + timeout_s
         while not self._outbox:
             if time.monotonic() >= deadline:
@@ -1372,15 +1692,22 @@ class _CarveraSimIO:
         return data
 
     def close(self) -> None:
-        """清空待读队列。"""
+        """清空待读队列并标记为已释放。"""
+        self._released = True
         self._outbox.clear()
 
 
 class _CarveraSerialIO:
-    """USB 串口传输（pyserial，可选依赖）；句柄被系统重置（USB 重新枚举等）后自动重连。"""
+    """USB 串口传输（pyserial，可选依赖）；句柄被系统重置（USB 重新枚举等）后自动重连。
+
+    close() 之后不再自动重连：断开连接必须让出串口，不能被在途请求的重连重新占住。
+    """
 
     #: 掉线重连的退避等待（秒），逐次递增
     RECONNECT_DELAYS = (0.5, 1.0, 2.0)
+
+    #: 打开串口失败且错误文本含这些关键词时，提示串口可能被其他程序占用
+    BUSY_MARKERS = ("permission", "access is denied", "access denied", "拒绝访问", "being used by another process")
 
     def __init__(self, config: dict[str, Any]):
         """打开串口；缺少 pyserial 或打开失败抛 ProtocolError。"""
@@ -1390,22 +1717,33 @@ class _CarveraSerialIO:
             raise ProtocolError("缺少 pyserial，请执行 uv sync --extra hardware") from exc
         self._serial_module = serial
         self._config = config
+        self._released = False
         self._serial = self._open()
 
     def _open(self) -> Any:
-        """按配置打开串口；失败抛 ProtocolError。"""
+        """按配置打开串口；失败抛 ProtocolError（被占用时附处理提示）。"""
         try:
             return self._serial_module.Serial(
                 port=self._config["port"],
                 baudrate=int(self._config.get("baudrate", 115200)),
-                timeout=0.05,
+                # 非阻塞打开：读超时由 _read_serial 轮询实现（见该函数说明）
+                timeout=0,
                 write_timeout=float(self._config.get("timeout_ms", 2000)) / 1000,
             )
         except Exception as exc:
-            raise ProtocolError(f"串口连接失败：{exc}") from exc
+            message = f"串口连接失败：{exc}"
+            if any(marker in str(exc).lower() for marker in self.BUSY_MARKERS):
+                message += f"（串口 {self._config.get('port', '')} 可能被其他程序占用：手动控制页、官方上位机或串口助手，请先断开）"
+            raise ProtocolError(message) from exc
+
+    def _check_released(self) -> None:
+        """连接已释放：不再读写，更不能自动重连把串口重新占住。"""
+        if self._released:
+            raise ProtocolError(CarveraProtocol.RELEASED_MESSAGE)
 
     def _reconnect(self, cause: OSError) -> None:
         """句柄失效后丢弃旧连接并按退避策略重开串口；全部失败抛 ProtocolError。"""
+        self._check_released()
         try:
             self._serial.close()
         except Exception:
@@ -1415,6 +1753,7 @@ class _CarveraSerialIO:
         last_error: Exception | None = None
         for delay in self.RECONNECT_DELAYS:
             time.sleep(delay)
+            self._check_released()
             try:
                 self._serial = self._open()
                 self._serial.reset_input_buffer()
@@ -1427,6 +1766,7 @@ class _CarveraSerialIO:
 
     def write(self, data: bytes) -> None:
         """写入全部字节并 flush；句柄失效自动重连后重发一次。"""
+        self._check_released()
         try:
             self._serial.write(data)
             self._serial.flush()
@@ -1436,17 +1776,17 @@ class _CarveraSerialIO:
             self._serial.flush()
 
     def read(self, timeout_s: float) -> bytes:
-        """按 timeout_s 读取一段字节；句柄失效自动重连后继续读取。"""
-        self._serial.timeout = timeout_s
+        """在 timeout_s 内读取到达的第一批字节（无数据返回 b""）；句柄失效自动重连后继续读取。"""
+        self._check_released()
         try:
-            return self._serial.read(4096)
+            return _read_serial(self._serial, timeout_s)
         except OSError as exc:
             self._reconnect(exc)
-            self._serial.timeout = timeout_s
-            return self._serial.read(4096)
+            return _read_serial(self._serial, timeout_s)
 
     def close(self) -> None:
-        """关闭串口；句柄已被系统销毁时忽略报错。"""
+        """关闭串口（释放给其他程序）；句柄已被系统销毁时忽略报错。"""
+        self._released = True
         try:
             self._serial.close()
         except Exception:
@@ -1454,33 +1794,124 @@ class _CarveraSerialIO:
 
 
 class _CarveraTcpIO:
-    """WiFi TCP 传输（设备端口见 UDP 3333 广播，默认 2222）。"""
+    """WiFi TCP 传输（设备端口见 UDP 3333 广播，默认 2222）。
+
+    固件把 TCP 服务器设成“客户端 10 秒无通讯即自动断开”（wifi.tcp_timeout_s），所以
+    空闲超过 IDLE_RECONNECT_S 后的下一次发送先重建连接；发送/读取失败也重连一次再试。
+    """
+
+    #: 空闲多久后视为设备已断开链接（固件 10 秒无通讯自动断开，留 2 秒余量）
+    IDLE_RECONNECT_S = 8.0
 
     def __init__(self, config: dict[str, Any]):
+        """保存配置并建立 TCP 连接；失败抛 ProtocolError。"""
+        self._config = config
+        self._released = False
+        self._last_io = time.monotonic()
+        self._socket = self._open()
+
+    def _open(self) -> Any:
         """建立 TCP 连接；失败抛 ProtocolError。"""
         try:
-            self._socket = socket.create_connection(
-                (config["host"], int(config.get("tcp_port", 2222))),
-                timeout=float(config.get("timeout_ms", 2000)) / 1000,
+            return socket.create_connection(
+                (self._config["host"], int(self._config.get("tcp_port", 2222))),
+                timeout=float(self._config.get("timeout_ms", 2000)) / 1000,
             )
         except OSError as exc:
             raise ProtocolError(f"TCP 连接失败：{exc}") from exc
 
+    def _check_released(self) -> None:
+        """连接已释放：后续读写直接报错，不再自动重连。"""
+        if self._released:
+            raise ProtocolError(CarveraProtocol.RELEASED_MESSAGE)
+
+    def _reconnect(self, cause: object = None) -> None:
+        """丢弃旧连接并重连；失败抛 ProtocolError。"""
+        self._check_released()
+        try:
+            self._socket.close()
+        except OSError:
+            pass
+        log_comm("EVT", f"TCP 重新连接 {self._config['host']}:{self._config.get('tcp_port', 2222)}"
+                 + (f"（{cause}）" if cause else "（空闲超时，设备端已自动断开）"))
+        self._socket = self._open()
+        self._last_io = time.monotonic()
+
     def write(self, data: bytes) -> None:
-        """发送全部字节。"""
-        self._socket.sendall(data)
+        """发送全部字节；空闲超时先重连，发送失败重连后重发一次。"""
+        self._check_released()
+        if time.monotonic() - self._last_io > self.IDLE_RECONNECT_S:
+            self._reconnect()
+        try:
+            self._socket.sendall(data)
+        except OSError as exc:
+            self._reconnect(exc)
+            try:
+                self._socket.sendall(data)
+            except OSError as exc2:
+                raise ProtocolError(f"TCP 发送失败：{exc2}") from exc2
+        self._last_io = time.monotonic()
 
     def read(self, timeout_s: float) -> bytes:
-        """按 timeout_s 读取一段字节；超时返回空。"""
-        self._socket.settimeout(timeout_s)
+        """按 timeout_s 读取一段字节；超时返回空；套接字失效或被设备关闭按 ProtocolError 抛出。"""
+        self._check_released()
         try:
-            return self._socket.recv(8192)
+            self._socket.settimeout(timeout_s)
+            data = self._socket.recv(8192)
         except socket.timeout:
             return b""
+        except OSError as exc:
+            raise ProtocolError(f"TCP 连接中断：{exc}") from exc
+        if not data:
+            raise ProtocolError("TCP 连接已被设备关闭")
+        self._last_io = time.monotonic()
+        return data
 
     def close(self) -> None:
-        """关闭套接字。"""
-        self._socket.close()
+        """关闭套接字并标记为已释放。"""
+        self._released = True
+        try:
+            self._socket.close()
+        except OSError:
+            pass
+
+
+def discover_carvera_devices(timeout_ms: int = 3000, udp_port: int = 3333) -> list[dict[str, Any]]:
+    """监听 UDP 广播发现局域网内的 Carvera 设备（规约 3.6 节），返回按名称去重后的设备列表。
+
+    设备每秒向 udp_port 广播“名称,IP,TCP端口,busy[,运行状态]”；不需要先建立连接，
+    手动控制页连 WiFi 前用它找出设备的地址。
+    """
+    timeout = timeout_ms / 1000
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", udp_port))
+        log_comm("EVT", f"开始监听 UDP {udp_port} 广播发现设备（{timeout:g} 秒）")
+        devices: dict[str, dict[str, Any]] = {}
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            try:
+                data, addr = sock.recvfrom(2048)
+            except (socket.timeout, TimeoutError):
+                break
+            text = data.decode("utf-8", errors="replace")
+            log_comm("RX", f"UDP 广播 来自 {addr[0]}:{addr[1]}", text.strip()[:120])
+            info = parse_udp_broadcast(text)
+            if info:
+                devices[info["name"]] = info
+        log_comm(
+            "EVT",
+            f"发现结束：共 {len(devices)} 台设备"
+            + ("" if devices else "（未收到广播：确认电脑与设备在同一网络，或防火墙放行 UDP）"),
+        )
+        return list(devices.values())
+    finally:
+        sock.close()
 
 
 # 协议名 → 驱动类（wifi 复用 TCP 实现）

@@ -49,7 +49,7 @@ from .flasher import (
 from .mes import MESUploadError, MESUploadInProgress, MESUploader, build_payload
 from .mes_master import MESMasterConflictError, MESMasterData, MESMasterError, MESMasterMissingError, MESSyncError
 from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
-from .protocols import ProtocolError, create_protocol, protocol_catalog
+from .protocols import ProtocolError, create_protocol, discover_carvera_devices, protocol_catalog
 from .utils import json_dumps, new_id, utc_now
 
 
@@ -570,10 +570,13 @@ def test_protocol(name: str, payload: ConfigPayload) -> dict[str, Any]:
             pass
 
 
-# ---- Carvera 手动控制与设备文件（管理员）：复用保存的通讯配置，连接常驻复用 ----
+# ---- Carvera 手动控制与设备文件（管理员）：显式连接/断开，连接常驻复用，断开即释放串口 ----
 
 _manual_lock = threading.Lock()
-_manual_session: dict[str, Any] = {"key": None, "protocol": None}
+_manual_session: dict[str, Any] = {"protocol": None, "config": None, "connected_at": None}
+
+#: 手动控制未连接时指令接口的应答（HTTP 409）：前端据此回到“未连接”状态
+MANUAL_NOT_CONNECTED = "设备未连接：请先选择串口或 WiFi 并点击「连接」"
 
 
 def _carvera_saved_config() -> dict[str, Any]:
@@ -582,20 +585,76 @@ def _carvera_saved_config() -> dict[str, Any]:
     return json.loads(row["config_json"]) if row else dict(DEFAULT_PROTOCOL_CONFIGS["carvera"])
 
 
-def _manual_carvera() -> Any:
-    """取手动控制专用的常驻 Carvera 连接：配置不变则复用（仿真状态得以保持），变更自动重建。"""
-    config = _carvera_saved_config()
-    key = json_dumps(config)
-    with _manual_lock:
-        if _manual_session["protocol"] is None or _manual_session["key"] != key:
-            if _manual_session["protocol"] is not None:
-                try:
-                    _manual_session["protocol"].close()
-                except Exception:
-                    pass
-            _manual_session["protocol"] = create_protocol("carvera", config)
-            _manual_session["key"] = key
-        return _manual_session["protocol"]
+def _release_protocol(protocol: Any) -> None:
+    """释放一个手动控制连接：关闭串口/TCP，并保证在途请求不会把它自动重连回来。"""
+    if protocol is None:
+        return
+    try:
+        protocol.release()
+    except Exception:
+        pass
+
+
+def _connection_snapshot() -> dict[str, Any]:
+    """当前手动控制连接的状态快照（调用方需持有 _manual_lock）。"""
+    protocol = _manual_session["protocol"]
+    if protocol is None:
+        return {"connected": False}
+    config = _manual_session["config"] or {}
+    return {
+        "connected": True,
+        "transport": config.get("transport"),
+        "port": config.get("port", ""),
+        "baudrate": config.get("baudrate"),
+        "host": config.get("host", ""),
+        "tcp_port": config.get("tcp_port"),
+        "connected_at": _manual_session["connected_at"],
+    }
+
+
+def _connection_label(config: dict[str, Any]) -> str:
+    """连接的可读名称：串口 COM5@115200 / WiFi 192.168.4.1:2222 / 内置仿真。"""
+    transport = config.get("transport")
+    if transport == "serial":
+        return f"串口 {config.get('port')} @ {config.get('baudrate')}"
+    if transport == "tcp":
+        return f"WiFi {config.get('host')}:{config.get('tcp_port')}"
+    return "内置仿真"
+
+
+class ManualConnectPayload(BaseModel):
+    """手动控制连接请求体：transport 为 serial（串口）/ tcp（WiFi）/ simulator（内置仿真）。"""
+
+    transport: str = Field(min_length=1, max_length=16)
+    port: str = Field(default="", max_length=128)
+    baudrate: int = 115200
+    host: str = Field(default="", max_length=255)
+    tcp_port: int = 2222
+    timeout_ms: int = 2000
+
+
+def _manual_connect_config(payload: ManualConnectPayload) -> dict[str, Any]:
+    """校验连接参数并生成 Carvera 协议配置；参数不合法按 422 报错。"""
+    if payload.transport not in {"serial", "tcp", "simulator"}:
+        raise HTTPException(422, "连接方式仅支持串口或 WiFi")
+    timeout_ms = min(10000, max(200, payload.timeout_ms))
+    if payload.transport == "serial":
+        port = payload.port.strip()
+        if not port:
+            raise HTTPException(422, "请选择串口")
+        if not 1200 <= payload.baudrate <= 4_000_000:
+            raise HTTPException(422, "波特率超出范围（1200~4000000）")
+        return {"transport": "serial", "port": port, "baudrate": payload.baudrate,
+                "timeout_ms": timeout_ms, "crc16_variant": "xmodem"}
+    if payload.transport == "tcp":
+        host = payload.host.strip()
+        if not host:
+            raise HTTPException(422, "请填写设备的 IP 地址")
+        if not 1 <= payload.tcp_port <= 65535:
+            raise HTTPException(422, "TCP 端口超出范围（1~65535）")
+        return {"transport": "tcp", "host": host, "tcp_port": payload.tcp_port,
+                "timeout_ms": timeout_ms, "crc16_variant": "xmodem"}
+    return {"transport": "simulator", "timeout_ms": timeout_ms, "crc16_variant": "xmodem"}
 
 
 class ManualExecutePayload(BaseModel):
@@ -604,30 +663,112 @@ class ManualExecutePayload(BaseModel):
     params: dict[str, Any] = {}
 
 
-@app.post("/api/manual/carvera/execute")
-def manual_carvera_execute(payload: ManualExecutePayload) -> dict[str, Any]:
-    """手动控制：用保存的 Carvera 配置执行任意设备操作（规约 2.3~2.7 全部指令）。"""
-    protocol = _manual_carvera()
-    try:
-        result = protocol.execute(payload.operation, payload.params)
-    except (ProtocolError, KeyError, ValueError) as exc:
-        raise HTTPException(422, str(exc)) from exc
-    return {"ok": True, "operation": payload.operation, "result": result}
+@app.post("/api/manual/carvera/connect")
+def manual_carvera_connect(payload: ManualConnectPayload) -> dict[str, Any]:
+    """连接设备（串口 / WiFi / 内置仿真）：已有连接先释放，再建连并查询一次状态验证。"""
+    config = _manual_connect_config(payload)
+    with _manual_lock:
+        previous = _manual_session["protocol"]
+        _manual_session.update(protocol=None, config=None, connected_at=None)
+        _release_protocol(previous)
+        protocol = None
+        try:
+            protocol = create_protocol("carvera", config)
+            protocol.test_connection()
+            status = protocol.execute("status", {})  # 结构化状态：用于连接提示和面板首屏
+        except (ProtocolError, KeyError, ValueError, OSError) as exc:
+            _release_protocol(protocol)  # 连不上就不能留着占串口
+            raise HTTPException(422, f"连接失败：{exc}") from exc
+        _manual_session.update(protocol=protocol, config=config, connected_at=utc_now())
+        state = _connection_snapshot()
+    return {
+        "ok": True,
+        "message": f"已连接 {_connection_label(config)}，当前状态：{status.get('state', '—')}",
+        "connection": state,
+        "status": status,
+    }
 
 
 @app.post("/api/manual/carvera/disconnect")
 def manual_carvera_disconnect() -> dict[str, Any]:
-    """断开手动控制的常驻连接（下次指令按最新保存配置重建）。"""
+    """断开手动控制连接：立即释放串口/TCP 连接，之后的指令需要重新点「连接」。"""
     with _manual_lock:
         protocol = _manual_session["protocol"]
-        _manual_session["key"] = None
-        _manual_session["protocol"] = None
-    if protocol is not None:
-        try:
-            protocol.close()
-        except Exception:
-            pass
-    return {"message": "手动控制连接已断开"}
+        was_connected = protocol is not None
+        _manual_session.update(protocol=None, config=None, connected_at=None)
+        _release_protocol(protocol)
+        state = _connection_snapshot()
+    return {"message": "已断开连接，串口已释放" if was_connected else "当前没有连接", "connection": state}
+
+
+@app.get("/api/manual/carvera/connection")
+def manual_carvera_connection() -> dict[str, Any]:
+    """手动控制连接状态：页面刷新或换了标签页后据此恢复显示（未连接时不会自动建连）。"""
+    with _manual_lock:
+        return _connection_snapshot()
+
+
+@app.get("/api/manual/carvera/ports")
+def manual_carvera_ports() -> dict[str, Any]:
+    """列出本机的串口（手动控制页的串口下拉；需要 pyserial）。"""
+
+    def port_order(item: Any) -> tuple[str, int]:
+        match = re.match(r"^([^0-9]*)(\d+)$", item.device)
+        return (match[1], int(match[2])) if match else (item.device, 0)
+
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return {"driver_available": False, "ports": [], "message": "缺少 pyserial，无法列出串口：请执行 uv sync --extra hardware"}
+    ports = sorted(list_ports.comports(), key=port_order)
+    return {
+        "driver_available": True,
+        "ports": [{"device": item.device, "description": item.description or "", "hwid": item.hwid or ""} for item in ports],
+    }
+
+
+@app.get("/api/manual/carvera/discover")
+def manual_carvera_discover(timeout_ms: int = Query(default=3000, ge=200, le=10000)) -> dict[str, Any]:
+    """UDP 发现局域网内的 Carvera 设备（不需要先连接；设备每秒向 3333 端口广播名称、IP 与 TCP 端口）。"""
+    try:
+        return {"devices": discover_carvera_devices(timeout_ms)}
+    except OSError as exc:
+        raise HTTPException(422, f"UDP 发现设备失败：{exc}") from exc
+
+
+def _manual_protocol() -> Any:
+    """取当前已连接的手动控制协议实例；未连接返回 None（不会自动建连）。"""
+    with _manual_lock:
+        return _manual_session["protocol"]
+
+
+def _device_entries(protocol: Any, path: str) -> list[dict[str, Any]]:
+    """列出设备目录；设备报错（无 SD 卡等）与连接已释放分别转成对应的 HTTP 错误。"""
+    try:
+        return protocol.execute("list_files", {"path": path, "detailed": True})
+    except ProtocolError as exc:
+        if str(exc) == protocol.RELEASED_MESSAGE:
+            raise HTTPException(409, MANUAL_NOT_CONNECTED) from exc
+        raise HTTPException(422, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/manual/carvera/execute")
+def manual_carvera_execute(payload: ManualExecutePayload) -> dict[str, Any]:
+    """手动控制：在已连接的会话上执行设备操作；未连接时拒绝（不会悄悄建连占住串口）。"""
+    protocol = _manual_protocol()
+    if protocol is None:
+        raise HTTPException(409, MANUAL_NOT_CONNECTED)
+    try:
+        result = protocol.execute(payload.operation, payload.params)
+    except ProtocolError as exc:
+        if str(exc) == protocol.RELEASED_MESSAGE:
+            raise HTTPException(409, MANUAL_NOT_CONNECTED) from exc
+        raise HTTPException(422, str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"ok": True, "operation": payload.operation, "result": result}
 
 
 @app.get("/api/manual/carvera/comm-log")
@@ -646,15 +787,23 @@ def clear_carvera_comm_log() -> dict[str, Any]:
 
 @app.get("/api/protocols/carvera/files")
 def carvera_device_files(path: str = Query(default="/sd/gcodes", max_length=200)) -> dict[str, Any]:
-    """列出 Carvera 设备文件（流程编辑器的文件下拉与手动控制文件管理共用）。"""
+    """列出 Carvera 设备文件（流程编辑器的文件下拉与手动控制文件管理共用）。
+
+    手动控制页已连接时用它的会话；未连接时用通讯配置页保存的 Carvera 配置临时建连，
+    列完立即释放——流程编辑器的文件下拉不依赖手动控制页是否开着。
+    """
     path = path.strip() or "/sd/gcodes"
     if not path.startswith("/sd"):
         raise HTTPException(422, "设备路径必须以 /sd 开头")
-    protocol = _manual_carvera()
-    try:
-        entries = protocol.execute("list_files", {"path": path, "detailed": True})
-    except (ProtocolError, ValueError) as exc:
-        raise HTTPException(422, str(exc)) from exc
+    protocol = _manual_protocol()
+    if protocol is not None:
+        entries = _device_entries(protocol, path)
+    else:
+        temporary = create_protocol("carvera", _carvera_saved_config())
+        try:
+            entries = _device_entries(temporary, path)
+        finally:
+            _release_protocol(temporary)
     base = path.rstrip("/")
     return {
         "path": path,

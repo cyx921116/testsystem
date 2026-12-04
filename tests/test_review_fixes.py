@@ -287,7 +287,7 @@ def test_config_and_run_default_branch_sends_m495() -> None:
     sent: list[bytes] = []
     original_write = protocol._io.write
     protocol._io.write = lambda data: (sent.append(data), original_write(data))  # type: ignore[attr-defined]
-    assert protocol.execute("config_and_run", {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}) == "ok"
+    assert protocol.execute("config_and_run", {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}) == "Playing /sd/gcodes/demo.nc"
     parser = FrameParser("xmodem")
     commands = [frame.text for frame in parser.feed(b"".join(sent))]
     assert "buffer M495 X-5Y-3P1" in commands
