@@ -28,6 +28,19 @@ class MESUploadError(RuntimeError):
         self.response = response
 
 
+class MESUploadInProgress(MESUploadError):
+    """同一报告已有一次上传正在进行（并发请求被拒绝，未发起网络请求）。"""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止自动跟随重定向：urllib 跟随 301/302 时会把 POST 改写成无请求体的 GET，
+    最终拿到对端 200 却从未把报告送到 MES，因此任何 3xx 都按失败处理。"""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        """拒绝跟随：返回 None 让 urllib 以 HTTPError(3xx) 形式抛出。"""
+        return None
+
+
 def build_payload(report: dict[str, Any], config: dict[str, Any]) -> Any:
     """构造待发送报文：full 模式原样返回报告；mapped 模式渲染字段映射模板。
 
@@ -58,6 +71,9 @@ class MESUploader:
                 raise MESUploadError("报告不存在")
             if row["mes_status"] == "SUCCESS":
                 return {"status": "SUCCESS", "message": "报告已上传，无需重复上传"}
+            if row["mes_status"] == "UPLOADING":
+                # 事务内占位后另一请求进来：不再递增次数、不重复发送
+                raise MESUploadInProgress("报告正在上传中，请稍后刷新查看结果")
             attempt = int(row["mes_attempts"]) + 1
             connection.execute(
                 "UPDATE reports SET mes_status = 'UPLOADING', mes_attempts = ? WHERE id = ?",
@@ -119,21 +135,24 @@ class MESUploader:
             method=method,
         )
         # 产线自签名证书场景可配置 verify_tls=false 跳过校验（默认校验）
-        ssl_context = None
+        handlers: list[Any] = [_NoRedirectHandler()]
         if endpoint.startswith("https://") and config.get("verify_tls", True) is False:
-            ssl_context = ssl._create_unverified_context()
+            handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+        opener = urllib.request.build_opener(*handlers)
         try:
-            with urllib.request.urlopen(
-                request,
-                timeout=float(config.get("timeout_seconds", 10)),
-                context=ssl_context,
-            ) as response:
+            with opener.open(request, timeout=float(config.get("timeout_seconds", 10))) as response:
                 body = response.read(65536).decode("utf-8", errors="replace")
                 if not 200 <= response.status < 300:
                     raise MESUploadError(f"MES 返回 HTTP {response.status}", body)
                 return body or f"HTTP {response.status}"
         except urllib.error.HTTPError as exc:
             body = exc.read(65536).decode("utf-8", errors="replace")
+            if 300 <= exc.code < 400:
+                location = exc.headers.get("Location", "") if exc.headers else ""
+                raise MESUploadError(
+                    f"MES 返回重定向 HTTP {exc.code}（Location: {location or '无'}），"
+                    f"报告未被接收，请把 MES 地址改为最终地址", body
+                ) from exc
             raise MESUploadError(f"MES 返回 HTTP {exc.code}：{body[:500]}", body) from exc
         except urllib.error.URLError as exc:
             raise MESUploadError(f"MES 网络连接失败：{exc.reason}") from exc

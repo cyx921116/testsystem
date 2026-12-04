@@ -13,11 +13,17 @@ watch(() => localFilePicker.open, (open) => {
   if (open) loadLocalFiles(parentDirOf(localFilePicker.current));
 });
 
+// 请求序号：快速切换目录时，迟到的旧响应不得覆盖当前目录列表
+let loadSeq = 0;
+
 async function loadLocalFiles(path: string) {
+  const seq = ++loadSeq;
   try {
     const data = await api<LocalFileListing>(`/api/local-files?path=${encodeURIComponent(path || "")}`);
+    if (seq !== loadSeq) return;
     localFilePicker.data = data;
   } catch (error) {
+    if (seq !== loadSeq) return;
     toast((error as Error).message, "error");
     if (path) loadLocalFiles(""); // 目录不可用时回退到盘符列表
   }

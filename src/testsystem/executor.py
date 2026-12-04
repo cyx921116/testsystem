@@ -245,14 +245,23 @@ class TestExecutor:
         flashers: dict[str, Any],
         on_progress: Any,
         item_path: str,
+        budget_ms: int,
     ) -> dict[str, Any]:
-        """执行固件烧录动作：渲染模板参数 → 调烧录后端 → 留痕；失败转为 StepFailure。"""
+        """执行固件烧录动作：渲染模板参数 → 调烧录后端 → 留痕；失败转为 StepFailure。
+
+        budget_ms 为测试项剩余时限：烧录超时取“动作超时与剩余时限”的较小者，
+        避免 sleep/flash 这类阻塞动作把测试项拖过 timeout_ms 仍判 PASS。
+        """
         flasher = self._flasher(flashers)
+        options = render_template(action.get("options", {}), context)
+        if isinstance(options, dict):
+            requested = int(options.get("timeout_ms") or budget_ms)
+            options = {**options, "timeout_ms": max(1, min(requested, budget_ms))}
         request = {
             "firmware": render_template(action["firmware"], context),
             "sn": str(context.get("sn", "")),
             "target": render_template(action.get("target", ""), context),
-            "options": render_template(action.get("options", {}), context),
+            "options": options,
             "variables": render_template(action.get("variables", {}), context),
         }
         record_context = {
@@ -297,7 +306,8 @@ class TestExecutor:
         assertions: list[dict[str, Any]] = []
         for action in step["actions"]:
             elapsed_ms = (time.monotonic() - started) * 1000
-            if elapsed_ms > int(step["timeout_ms"]):
+            remaining_ms = int(step["timeout_ms"]) - elapsed_ms
+            if remaining_ms <= 0:
                 raise StepFailure(
                     f"测试项超过 {step['timeout_ms']} ms 超时限制",
                     actual=last_value,
@@ -306,14 +316,25 @@ class TestExecutor:
                 )
             action_type = action["type"]
             if action_type == "sleep":
-                time.sleep(int(action["duration_ms"]) / 1000)
+                duration_ms = int(action["duration_ms"])
+                if duration_ms > remaining_ms:
+                    # sleep 不得超出测试项时限：睡到时限即按超时失败
+                    time.sleep(remaining_ms / 1000)
+                    raise StepFailure(
+                        f"测试项超过 {step['timeout_ms']} ms 超时限制（sleep {duration_ms} ms）",
+                        actual=last_value,
+                        expected=last_expected,
+                        assertions=assertions,
+                    )
+                time.sleep(duration_ms / 1000)
                 continue
             if action_type == "set":
                 context[action["variable"]] = render_template(action.get("value"), context)
                 continue
             if action_type == "flash":
                 result = self._execute_flash(
-                    action, step, context, flashers if flashers is not None else {}, on_progress, item_path
+                    action, step, context, flashers if flashers is not None else {}, on_progress, item_path,
+                    max(1, int(remaining_ms)),
                 )
                 last_value = result["message"]
                 context["last_response"] = result
@@ -325,8 +346,7 @@ class TestExecutor:
             if action_type == "request":
                 data = render_template(action["data"], context)
                 # 请求超时取“测试项剩余预算”，避免单动作耗尽整个测试项时限
-                remaining = max(1, int(step["timeout_ms"] - elapsed_ms))
-                last_value = protocol.request(data, action.get("encoding"), remaining)
+                last_value = protocol.request(data, action.get("encoding"), max(1, int(remaining_ms)))
                 context["last_response"] = last_value
                 if action.get("save_as"):
                     context[action["save_as"]] = last_value
@@ -490,7 +510,7 @@ class TestExecutor:
                         expected = exc.expected
                         assertions = exc.assertions
                     final_message = str(exc)
-                    if attempt < attempts:
+                    if attempt < max_attempts:
                         self.db.execute(
                             "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
                             (f"第 {attempt} 次失败，正在重试", run_id, step["id"]),

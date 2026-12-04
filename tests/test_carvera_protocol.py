@@ -197,18 +197,18 @@ class _ScriptedIO:
 
 def test_request_skips_unrelated_status_frame(device: CarveraProtocol) -> None:
     """等待查询响应时收到状态帧（并发轮询滞留/设备主动上送）：跳过而非张冠李戴。"""
-    stale = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.encode(), "modbus")
-    reply = pack_frame(PTYPE_NORMAL_INFO, b"version = 9.9.9", "modbus")
     device.connect()
+    stale = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.encode(), device._variant)
+    reply = pack_frame(PTYPE_NORMAL_INFO, b"version = 9.9.9", device._variant)
     device._io = _ScriptedIO(replies=[stale + reply])
     assert device.request("version", timeout_ms=500) == "version = 9.9.9"
 
 
 def test_request_drains_stale_frames_before_send(device: CarveraProtocol) -> None:
     """发送前缓冲区里的迟到响应（如上一条流式指令的 ok）直接丢弃，不作为本指令响应。"""
-    stale = pack_frame(PTYPE_NORMAL_INFO, b"ok", "modbus")
-    reply = pack_frame(PTYPE_NORMAL_INFO, b"version = 9.9.9", "modbus")
     device.connect()
+    stale = pack_frame(PTYPE_NORMAL_INFO, b"ok", device._variant)
+    reply = pack_frame(PTYPE_NORMAL_INFO, b"version = 9.9.9", device._variant)
     device._io = _ScriptedIO(pending=stale, replies=[reply])
     assert device.request("version", timeout_ms=500) == "version = 9.9.9"
 

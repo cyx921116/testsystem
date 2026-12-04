@@ -10,8 +10,9 @@
 
 待核对事项（现有规约提取件缺少文档第 54-67 页，拿到完整文档后修正）：
 
-- 附录 12.1（CRC16 计算方法）不在现有提取件中，``crc16()`` 提供多种常见 CRC16
-  变体，由通讯配置 ``crc16_variant`` 选择（默认 Modbus），拿到完整文档后核对默认值；
+- 附录 12.1（CRC16 计算方法）不在现有提取件中；已联机核对（固件 1.0.9，USB 串口通道，
+  2026-12-04）：设备实际使用 XMODEM 变体（0x1021 / 初值 0），``crc16_variant`` 默认 xmodem，
+  其余变体保留备用；
 - 多字节字段（数据长度、CRC16）的字节序按大端处理，待附录示例帧核对。
 """
 from __future__ import annotations
@@ -101,7 +102,7 @@ _CRC16_TABLES = {
     "lsb": _build_crc16_table(0xA001, True),
 }
 
-# CRC16 变体：名称 → (查表, 初值)。规约附录缺失，联机时按固件实际算法选择
+# CRC16 变体：名称 → (查表, 初值)。已联机核对设备固件（1.0.9）实际使用 XMODEM
 CRC16_VARIANTS = {
     "modbus": ("lsb", 0xFFFF),
     "ccitt-false": ("msb", 0xFFFF),
@@ -110,11 +111,11 @@ CRC16_VARIANTS = {
 }
 
 
-def crc16(data: bytes, variant: str = "modbus") -> int:
+def crc16(data: bytes, variant: str = "xmodem") -> int:
     """查表法计算帧 CRC16（覆盖 数据长度+报文类型+数据内容）。
 
-    TODO: 规约附录 12.1（CRC16 计算方法）不在现有提取件中，默认 Modbus 变体
-    （多项式 0xA001、初值 0xFFFF）为占位，拿到完整文档后核对默认变体。
+    已联机核对（固件 1.0.9，USB 串口通道）：设备使用 XMODEM 变体（多项式 0x1021、
+    初值 0），其余变体保留以兼容其他固件。
     """
     try:
         table_name, value = CRC16_VARIANTS[variant]
@@ -142,7 +143,7 @@ class CarveraFrame:
         return self.payload.decode("utf-8", errors="replace").strip()
 
 
-def pack_frame(msg_type: int, payload: bytes = b"", variant: str = "modbus") -> bytes:
+def pack_frame(msg_type: int, payload: bytes = b"", variant: str = "xmodem") -> bytes:
     """按规约组帧：帧头 + 长度 + 类型 + 数据 + CRC16 + 帧尾。"""
     length = 1 + len(payload) + 2
     body = length.to_bytes(2, FRAME_BYTE_ORDER) + bytes([msg_type]) + payload
@@ -159,7 +160,7 @@ class FrameParser:
     处理粘包/拆包：不足一帧时缓存等待，CRC 或帧尾错误时丢弃帧头逐字节重扫。
     """
 
-    def __init__(self, variant: str = "modbus") -> None:
+    def __init__(self, variant: str = "xmodem") -> None:
         """校验并保存 CRC16 变体，初始化接收缓冲与丢帧计数。"""
         if variant not in CRC16_VARIANTS:
             raise ValueError(f"不支持的 CRC16 变体：{variant}")
@@ -183,8 +184,16 @@ class FrameParser:
             frames.append(frame)
         return frames
 
+    #: 长度字段上限：数据内容最大 8192 字节，再加报文类型与 CRC16 字段及规约余量
+    MAX_FRAME_LENGTH = 8192 + 16
+
     def _extract(self) -> CarveraFrame | None:
-        """从缓冲区尝试取出一帧；数据不足返回 None，校验失败抛 FrameError。"""
+        """从缓冲区尝试取出一帧；数据不足返回 None，校验失败抛 FrameError。
+
+        校验失败（长度非法/帧尾/CRC 不符）时只丢弃帧头 2 字节再重新找帧头，
+        保证每次失败缓冲区都至少前进 2 字节（feed 循环必然终止），
+        且坏帧后面紧跟的有效帧不会被整段吞掉。
+        """
         start = self._buffer.find(FRAME_HEADER)
         if start < 0:
             # 保留可能是帧头前一个 0x86 的字节，其余丢弃
@@ -196,16 +205,19 @@ class FrameParser:
             return None
         length = int.from_bytes(self._buffer[2:4], FRAME_BYTE_ORDER)
         total = 2 + 2 + length + 2
-        if length < 3 or total > 2 + 2 + 8192 + 2 + 16:
+        if length < 3 or length > self.MAX_FRAME_LENGTH:
+            del self._buffer[:2]
             raise FrameError("数据长度非法")
         if len(self._buffer) < total:
             return None
         raw = bytes(self._buffer[:total])
-        del self._buffer[:total]
         if raw[total - 2:] != FRAME_TAIL:
+            del self._buffer[:2]
             raise FrameError("帧尾校验失败")
         if crc16(raw[2:total - 4], self.variant) != int.from_bytes(raw[total - 4:total - 2], FRAME_BYTE_ORDER):
+            del self._buffer[:2]
             raise FrameError("CRC16 校验失败")
+        del self._buffer[:total]
         return CarveraFrame(type=raw[4], payload=raw[5:total - 4])
 
 
@@ -222,6 +234,11 @@ def _numbers(text: str) -> list[Any]:
             except ValueError:
                 values.append(part)
     return values
+
+
+def _pick(values: list[Any], names: list[str]) -> dict[str, Any]:
+    """按位置把数值列表映射为具名字段；字段数量不足时缺失项补 None。"""
+    return {name: values[index] if index < len(values) else None for index, name in enumerate(names)}
 
 
 def parse_status(text: str) -> dict[str, Any]:
@@ -246,7 +263,8 @@ def parse_status(text: str) -> dict[str, Any]:
         elif key == "WPos":
             result["wpos"] = values
         elif key == "F":
-            result["feed"] = {"current": values[0], "target": values[1], "override": values[2]}
+            # 旧固件可能只上报部分字段（如 F:0.0），缺失项补 None 而不是抛 IndexError
+            result["feed"] = _pick(values, ["current", "target", "override"])
         elif key == "S":
             names = ["current", "target", "override", "dust_on", "temp", "cabinet_temp",
                      "auto_blow", "auto_bed_clean", "auto_ext_out", "static_remove"]
@@ -262,7 +280,7 @@ def parse_status(text: str) -> dict[str, Any]:
             names = ["mode", "on", "test", "power", "override"]
             result["laser"] = dict(zip(names, values))
         elif key == "P":
-            result["progress"] = {"line": values[0], "percent": values[1], "remaining_s": values[2]}
+            result["progress"] = _pick(values, ["line", "percent", "remaining_s"])
         elif key == "A":
             result["atc"] = values[0]
         elif key == "O":

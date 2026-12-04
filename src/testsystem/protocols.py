@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib.util
+import inspect
 import json
 import socket
 import threading
@@ -64,6 +65,7 @@ from .carvera import (
     parse_wifi_entry,
 )
 from .data_codec import decode_payload, encode_payload
+from .flasher import jlink_interface
 from .protocol_definitions import PROTOCOL_DEFINITIONS
 
 
@@ -428,12 +430,14 @@ class ModbusProtocol(BaseProtocol):
             "read_discrete_inputs": self.client.read_discrete_inputs,
         }
         try:
+            # pymodbus 3.9 起把从站关键字 slave= 改名为 device_id=，按实际签名选择
+            unit_keyword = "slave" if "slave" in inspect.signature(readers["read_holding_registers"]).parameters else "device_id"
             if operation in readers:
-                result = readers[operation](address=address, count=count, slave=unit)
+                result = readers[operation](address=address, count=count, **{unit_keyword: unit})
             elif operation == "write_register":
-                result = self.client.write_register(address=address, value=_as_int(params.get("value", 0)), slave=unit)
+                result = self.client.write_register(address=address, value=_as_int(params.get("value", 0)), **{unit_keyword: unit})
             elif operation == "write_coil":
-                result = self.client.write_coil(address=address, value=bool(params.get("value")), slave=unit)
+                result = self.client.write_coil(address=address, value=bool(params.get("value")), **{unit_keyword: unit})
             else:
                 raise ProtocolError(f"不支持的 Modbus 操作：{operation}")
         except ProtocolError:
@@ -541,6 +545,10 @@ class MqttProtocol(BaseProtocol):
         self.response_event = threading.Event()
         self.response_lock = threading.Lock()
         self.last_response: bytes | None = None
+        # 响应序号：on_message 递增，receive 消费后记录已消费序号，
+        # 使 receive 开始等待之前已到达的响应不会被 clear() 丢掉
+        self.response_seq = 0
+        self.consumed_seq = 0
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=self.config.get("client_id", ""))
         if self.config.get("username"):
             self.client.username_pw_set(self.config["username"], self.config.get("password", ""))
@@ -548,10 +556,10 @@ class MqttProtocol(BaseProtocol):
             self.client.tls_set()
 
         def on_message(client: Any, userdata: Any, message: Any) -> None:
-            # 响应主题收到消息：记录负载并唤醒等待中的 receive/request
             """响应主题回调：记录负载并唤醒等待中的 receive/request。"""
             with self.response_lock:
                 self.last_response = bytes(message.payload)
+                self.response_seq += 1
             self.response_event.set()
 
         self.client.on_message = on_message
@@ -565,6 +573,12 @@ class MqttProtocol(BaseProtocol):
             self.client.subscribe(self.config["response_topic"], qos=int(self.config.get("qos", 1)))
             self.connected = True
         except Exception as exc:
+            # 连接半途失败：已启动的 loop 线程与已建立的连接必须回收，否则每次重试都会泄漏
+            for cleanup in (self.client.loop_stop, self.client.disconnect):
+                try:
+                    cleanup()
+                except Exception:
+                    pass
             raise ProtocolError(f"MQTT 连接失败：{exc}") from exc
 
     def send(self, data: Any, encoding: str | None = None) -> None:
@@ -575,24 +589,30 @@ class MqttProtocol(BaseProtocol):
         )
         result.wait_for_publish(timeout=float(self.config.get("timeout_ms", 3000)) / 1000)
 
-    def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
-        """等待响应主题消息并解码；超时抛 ProtocolError。"""
-        self.connect()
-        self.response_event.clear()
+    def _await_response(self, timeout_ms: int) -> Any:
+        """等待未被消费的响应并解码；超时抛 ProtocolError。"""
+        with self.response_lock:
+            if self.response_seq == self.consumed_seq:
+                self.response_event.clear()
         if not self.response_event.wait(timeout_ms / 1000):
             raise ProtocolError("MQTT 响应超时")
         with self.response_lock:
+            self.consumed_seq = self.response_seq
             return self.decode_data(self.last_response or b"")
+
+    def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
+        """等待响应主题消息并解码（发送后、调用 receive 前已到达的响应同样返回）；超时抛 ProtocolError。"""
+        self.connect()
+        return self._await_response(timeout_ms)
 
     def request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
         """先清事件再发送，避免把上一次遗留的响应误当本次应答。"""
         self.connect()
-        self.response_event.clear()
-        self.send(data, encoding)
-        if not self.response_event.wait(timeout_ms / 1000):
-            raise ProtocolError("MQTT 响应超时")
         with self.response_lock:
-            return self.decode_data(self.last_response or b"")
+            self.consumed_seq = self.response_seq
+            self.response_event.clear()
+        self.send(data, encoding)
+        return self._await_response(timeout_ms)
 
     def close(self) -> None:
         """停止 loop 线程、断开 Broker 并复位连接标记。"""
@@ -616,13 +636,17 @@ class JLinkProtocol(BaseProtocol):
         try:
             self.pylink = pylink
             self.device = pylink.JLink()
-            self.device.open(self.config.get("dll_path") or None)
-            interface = self.config.get("interface", "SWD")
-            self.device.set_tif(pylink.enums.JLinkInterfaces[interface])
-            self.device.connect(
-                self.config.get("chip_name", "Cortex-M4"),
-                speed=int(self.config.get("speed_khz", 4000)),
-            )
+            try:
+                self.device.open(self.config.get("dll_path") or None)
+                self.device.set_tif(jlink_interface(pylink, self.config.get("interface", "SWD")))
+                self.device.connect(
+                    self.config.get("chip_name", "Cortex-M4"),
+                    speed=int(self.config.get("speed_khz", 4000)),
+                )
+            except Exception:
+                # 打开后连接失败必须释放句柄，否则重试一次泄漏一个 J-Link 会话
+                self.close()
+                raise
             self.connected = True
         except Exception as exc:
             raise ProtocolError(f"J-Link 连接失败：{exc}") from exc
@@ -655,9 +679,13 @@ class JLinkProtocol(BaseProtocol):
             raise ProtocolError(f"J-Link 操作失败：{exc}") from exc
 
     def close(self) -> None:
-        """断开 J-Link 并复位连接标记。"""
-        if self.connected:
-            self.device.close()
+        """断开 J-Link 并复位连接标记；打开后未连接成功的句柄同样需要关闭。"""
+        device, self.device = getattr(self, "device", None), None
+        if device is not None:
+            try:
+                device.close()
+            except Exception:
+                pass
         super().close()
 
     def test_connection(self) -> dict[str, Any]:
@@ -685,7 +713,7 @@ class CarveraProtocol(BaseProtocol):
       目录管理、WiFi 配网、Config 参数（config_set/config_get/config_restore/
       config_default）、延时录像（timelapse_on/timelapse_off）、
       当前加工文件查询（0xB7）、文件上传/下载（0xB0~0xB6）、UDP 发现设备；
-    - CRC16 变体由 config.crc16_variant 选择（规约附录缺失，默认 modbus 待核对）。
+    - CRC16 变体由 config.crc16_variant 选择（已联机核对固件 1.0.9 为 XMODEM，默认 xmodem）。
     - 线程安全：request/send/receive/execute 全程持有设备互斥锁（_io_guard），
       状态轮询与指令执行并发时不会互相吞掉响应帧；锁等待超时按“设备正忙”报错。
     """
@@ -754,7 +782,7 @@ class CarveraProtocol(BaseProtocol):
         except ProtocolError as exc:
             log_comm("ERR", f"连接失败（{transport}）：{exc}")
             raise
-        self._variant = str(self.config.get("crc16_variant", "modbus"))
+        self._variant = str(self.config.get("crc16_variant", "xmodem"))
         self._parser = FrameParser(self._variant)
         self._pending: list[CarveraFrame] = []
         self._dropped_seen = 0
@@ -1049,7 +1077,7 @@ class CarveraProtocol(BaseProtocol):
                 buffer = (f"buffer M495 X{self._num(params, 'x')}Y{self._num(params, 'y')}"
                           f"C{self._num(params, 'xmax')}D{self._num(params, 'ymax')}")
             else:
-                buffer = f"buffer X{self._num(params, 'x')}Y{self._num(params, 'y')}P1"
+                buffer = f"buffer M495 X{self._num(params, 'x')}Y{self._num(params, 'y')}P1"
             self.request(buffer, timeout_ms=timeout)
             return self.request(f"play {path}", timeout_ms=timeout)
         if operation == "query_time":  # time（不带参数查询机器当前时间，规约 2.4-29）
@@ -1139,8 +1167,14 @@ class CarveraProtocol(BaseProtocol):
         return {"path": path.strip(), "md5": md5.strip()}
 
     def _file_frame_size(self) -> int:
-        """文件传输帧长：配置优先，否则串口/WiFi 取规约默认值。"""
+        """文件传输帧长：配置优先，否则串口/WiFi 取规约默认值；超出单帧上限的配置直接报错。
+
+        数据帧负载 = 4 字节序号 + 帧数据，长度字段再加类型与 CRC16 共 3 字节。
+        """
         configured = int(self.config.get("file_frame_size", 0) or 0)
+        max_chunk = FrameParser.MAX_FRAME_LENGTH - 7
+        if configured > max_chunk:
+            raise ProtocolError(f"file_frame_size 不能超过 {max_chunk} 字节（当前 {configured}）")
         if configured > 0:
             return configured
         if self.config.get("transport", "simulator") == "serial":
@@ -1168,6 +1202,8 @@ class CarveraProtocol(BaseProtocol):
         seq = 0
         retries = 0
         while seq < total_frames:
+            # 每帧单独计算超时：timeout_ms 是单帧应答上限，而不是整段传输的总预算
+            deadline = time.monotonic() + timeout_ms / 1000
             self._io.write(pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big"), self._variant))
             frame = self._expect_frame({PTYPE_FILE_DATA, PTYPE_FILE_CAN, PTYPE_FILE_RETRY}, deadline)
             if frame.type == PTYPE_FILE_CAN:
@@ -1214,6 +1250,7 @@ class CarveraProtocol(BaseProtocol):
         )
         retries = 0
         while True:
+            deadline = time.monotonic() + timeout_ms / 1000
             frame = self._expect_frame(
                 {PTYPE_FILE_DATA, PTYPE_FILE_RETRY, PTYPE_FILE_END, PTYPE_FILE_CAN}, deadline
             )
@@ -1313,7 +1350,7 @@ class _CarveraSimIO:
     def __init__(self, config: dict[str, Any]):
         """初始化仿真设备与帧解析器，清空待读队列。"""
         self.device = CarveraDeviceSim(config)
-        self._variant = str(config.get("crc16_variant", "modbus"))
+        self._variant = str(config.get("crc16_variant", "xmodem"))
         self._parser = FrameParser(self._variant)
         self._outbox = bytearray()
 

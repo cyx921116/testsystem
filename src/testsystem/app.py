@@ -46,7 +46,7 @@ from .flasher import (
     load_firmware_index,
     register_firmware,
 )
-from .mes import MESUploadError, MESUploader, build_payload
+from .mes import MESUploadError, MESUploadInProgress, MESUploader, build_payload
 from .mes_master import MESMasterConflictError, MESMasterData, MESMasterError, MESMasterMissingError, MESSyncError
 from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
 from .protocols import ProtocolError, create_protocol, protocol_catalog
@@ -706,8 +706,11 @@ def browse_local_files(path: str = Query(default="", max_length=500)) -> dict[st
 
 @app.get("/api/firmware")
 def list_firmware() -> list[dict[str, Any]]:
-    """固件仓清单（含版本、适用型号、SHA-256 校验和）。"""
-    return load_firmware_index()
+    """固件仓清单（含版本、适用型号、SHA-256 校验和）；清单损坏时返回可读错误而不是 500。"""
+    try:
+        return load_firmware_index()
+    except FlashError as exc:
+        raise HTTPException(409, f"{exc}；请修复或移除固件仓目录下的 firmware.json 后重试") from exc
 
 
 @app.post("/api/firmware", status_code=201)
@@ -732,7 +735,7 @@ async def upload_firmware_api(
 ) -> dict[str, Any]:
     """浏览器文件选择上传：请求体为固件原始字节，元信息走查询参数。"""
     filename = Path(name.replace("\\", "/")).name
-    if not filename:
+    if not filename or filename in {".", ".."}:
         raise HTTPException(422, "固件文件名不能为空")
     data = await request.body()
     if not data:
@@ -1206,9 +1209,13 @@ def get_upload_logs(report_id: str) -> list[dict[str, Any]]:
 
 @app.post("/api/reports/{report_id}/upload")
 def upload_report(report_id: str) -> dict[str, Any]:
-    """手动上传/重试上传报告到 MES（管理员）；失败返回 502 并保留响应原文。"""
+    """手动上传/重试上传报告到 MES（管理员）；报告不存在 404、正在上传 409、失败 502 并保留响应原文。"""
+    if database.one("SELECT 1 FROM reports WHERE id = ?", (report_id,)) is None:
+        raise HTTPException(404, "报告不存在")
     try:
         return MESUploader(database).upload(report_id)
+    except MESUploadInProgress as exc:
+        raise HTTPException(409, str(exc)) from exc
     except MESUploadError as exc:
         raise HTTPException(502, str(exc)) from exc
 

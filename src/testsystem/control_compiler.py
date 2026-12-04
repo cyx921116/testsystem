@@ -21,6 +21,7 @@ from .compiler import (
     SUPPORTED_PROTOCOLS,
     ScriptValidationError,
     _normalize_max_retests,
+    _integer,
     _number,
     _validate_action,
 )
@@ -92,7 +93,7 @@ def _sequence(
             if node.get("protocol") not in SUPPORTED_PROTOCOLS:
                 errors.append(f"{node_path}.protocol 不受支持")
             _number(node.get("timeout_ms", 5000), f"{node_path}.timeout_ms", errors, 1, 300000)
-            _number(node.get("retries", 0), f"{node_path}.retries", errors, 0, 10)
+            _integer(node.get("retries", 0), f"{node_path}.retries", errors, 0, 10)
             actions = node.get("actions")
             if not isinstance(actions, list) or not actions:
                 errors.append(f"{node_path}.actions 至少需要一个动作")
@@ -125,18 +126,18 @@ def _sequence(
                     continue
                 _register_id(branch, branch_path, errors, ids)
                 _sequence(branch.get("steps"), f"{branch_path}.steps", errors, ids, depth + 1, counter)
-            _number(node.get("max_workers", len(branches)), f"{node_path}.max_workers", errors, 1, 8)
+            _integer(node.get("max_workers", len(branches)), f"{node_path}.max_workers", errors, 1, 8)
             node.setdefault("max_workers", len(branches))
         elif node_type == "loop":
             mode = node.get("mode", "count")
             if mode not in {"count", "while"}:
                 errors.append(f"{node_path}.mode 仅支持 count 或 while")
             if mode == "count":
-                _number(node.get("count", 1), f"{node_path}.count", errors, 1, 100)
+                _integer(node.get("count", 1), f"{node_path}.count", errors, 1, 100)
             else:
                 _condition(node.get("condition"), f"{node_path}.condition", errors)
             # max_iterations 是 while 循环的保险丝：条件恒真时也能终止
-            _number(node.get("max_iterations", 20), f"{node_path}.max_iterations", errors, 1, 100)
+            _integer(node.get("max_iterations", 20), f"{node_path}.max_iterations", errors, 1, 100)
             if not isinstance(node.get("break_on_fail", True), bool):
                 errors.append(f"{node_path}.break_on_fail 必须是布尔值")
             _sequence(node.get("steps"), f"{node_path}.steps", errors, ids, depth + 1, counter)

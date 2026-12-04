@@ -127,7 +127,13 @@ function openScript(scriptId: number) {
   draftVersion.value = script.version;
   draft.value = clone(script.definition);
   validation.value = null;
+  syncJsonText();
   takeSnapshot();
+}
+
+/** 把当前草稿写入 JSON 文本框：切换/新建/复制/保存流程时同步，避免 JSON 模式下“应用”的是上一份流程。 */
+function syncJsonText() {
+  jsonText.value = draft.value ? JSON.stringify(draft.value, null, 2) : "";
 }
 
 function newScriptDraft(productCode = ""): any {
@@ -148,6 +154,7 @@ function createNewScript(productCode = "") {
   draftVersion.value = null;
   draft.value = newScriptDraft(productCode);
   validation.value = null;
+  syncJsonText();
   takeSnapshot();
 }
 
@@ -159,6 +166,7 @@ function duplicateScript(script: ScriptInfo) {
   draft.value = clone(script.definition);
   draft.value.name = `${script.name}（副本）`;
   validation.value = null;
+  syncJsonText();
   savedSnapshot.value = ""; // 副本尚未落库，立即视为未保存更改
   toast("已复制为新草稿，保存后生效", "success");
 }
@@ -234,18 +242,26 @@ async function saveScript() {
   if (saving.value) return;
   saving.value = true;
   try {
+    const submitted = JSON.stringify(draft.value);
     if (!await validateScript(false)) { toast("请先修正脚本校验错误", "error"); return; }
     const isNew = !draftId.value;
     const saved = await api<ScriptInfo>(isNew ? "/api/scripts" : `/api/scripts/${draftId.value}`, {
       method: isNew ? "POST" : "PUT",
-      body: { definition: draft.value },
+      body: { definition: JSON.parse(submitted) },
     });
     draftId.value = saved.id;
     draftVersion.value = saved.version;
-    draft.value = clone(saved.definition);
-    takeSnapshot();
+    if (JSON.stringify(draft.value) === submitted) {
+      // 保存往返期间草稿没有被继续编辑：用服务端规范化结果覆盖并清除脏标记
+      draft.value = clone(saved.definition);
+      syncJsonText();
+      takeSnapshot();
+      toast(`流程已保存为 v${saved.version}`, "success");
+    } else {
+      // 保存期间画布/列表仍有新编辑：保留当前草稿（仍为未保存状态），不被服务端结果覆盖
+      toast(`已保存提交时的内容（v${saved.version}）；保存期间的新编辑尚未保存，请再次保存`, "error");
+    }
     await loadScripts();
-    toast(`流程已保存为 v${saved.version}`, "success");
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
@@ -259,7 +275,7 @@ function addStep() {
 }
 
 watch(mode, (next) => {
-  if (next === "json") jsonText.value = JSON.stringify(draft.value, null, 2);
+  if (next === "json") syncJsonText();
 });
 
 function applyJson() {

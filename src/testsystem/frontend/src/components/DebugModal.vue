@@ -16,11 +16,14 @@ const breakpoints = ref<string[]>([]);
 const run = ref<TestRun | null>(null);
 const active = ref(false);
 let timer = 0;
+// 会话序号：关闭弹窗/重新开始后，迟到的 stop 响应与轮询响应不再写回 run
+let sessionSeq = 0;
 
 const inSession = computed(() => !!run.value);
 
 watch(() => props.open, (open) => {
   if (!open) return;
+  sessionSeq += 1;
   sn.value = `DEBUG-${Date.now().toString(36).toUpperCase()}`;
   breakpoints.value = [];
   run.value = null;
@@ -44,11 +47,14 @@ const banner = computed(() => {
 
 async function start() {
   const value = sn.value.trim() || `DEBUG-${Date.now().toString(36).toUpperCase()}`;
+  const seq = ++sessionSeq;
   try {
-    run.value = await api<TestRun>("/api/test-runs", {
+    const created = await api<TestRun>("/api/test-runs", {
       method: "POST",
       body: { sn: value, script_id: props.draftId, debug: { breakpoints: breakpoints.value } },
     });
+    if (seq !== sessionSeq) return;
+    run.value = created;
     active.value = true;
     stopPolling();
     timer = window.setInterval(poll, 500);
@@ -59,13 +65,18 @@ async function start() {
 
 async function poll() {
   if (!run.value) return;
+  const seq = sessionSeq;
+  const runId = run.value.id;
   try {
-    run.value = await api<TestRun>(`/api/test-runs/${run.value.id}`);
-    if (run.value.status !== "RUNNING") {
+    const result = await api<TestRun>(`/api/test-runs/${runId}`);
+    if (seq !== sessionSeq) return;
+    run.value = result;
+    if (result.status !== "RUNNING") {
       active.value = false;
       stopPolling();
     }
   } catch (error) {
+    if (seq !== sessionSeq) return;
     stopPolling();
     toast((error as Error).message, "error");
   }
@@ -79,10 +90,13 @@ function stopPolling() {
 /** 下发调试命令（继续/单步/中止）；silent 用于关闭弹窗时的静默中止。 */
 async function command(cmd: "continue" | "step" | "stop", silent = false) {
   if (!run.value) return;
+  const seq = sessionSeq;
+  const runId = run.value.id;
   try {
-    run.value = await api<TestRun>(`/api/test-runs/${run.value.id}/debug`, { method: "POST", body: { command: cmd } });
+    const result = await api<TestRun>(`/api/test-runs/${runId}/debug`, { method: "POST", body: { command: cmd } });
+    if (seq === sessionSeq) run.value = result;
   } catch (error) {
-    if (!silent) toast((error as Error).message, "error");
+    if (!silent && seq === sessionSeq) toast((error as Error).message, "error");
   }
 }
 
@@ -92,6 +106,7 @@ function close() {
     command("stop", true);
   }
   stopPolling();
+  sessionSeq += 1; // 中止命令的响应与在途轮询不再回写，避免已关闭的会话“复活”
   run.value = null;
   active.value = false;
   emit("close");

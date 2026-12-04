@@ -148,7 +148,7 @@ def decode_payload(data: bytes, config: dict[str, Any], legacy_format: str | Non
     values = [item[0] for item in struct.iter_unpack(order + VALUE_FORMATS[value_type], payload)]
     try:
         scale = float(config.get("receive_scale", 1))
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise DataCodecError("响应缩放系数无效") from exc
     if not math.isfinite(scale):
         raise DataCodecError("响应缩放系数必须是有限数值")
@@ -169,11 +169,14 @@ def _nonnegative_int(value: Any, label: str) -> int:
     """非负整数校验（拒绝布尔与小数），label 用于错误消息定位字段。"""
     if isinstance(value, bool):
         raise DataCodecError(f"{label}必须是非负整数")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise DataCodecError(f"{label}必须是非负整数")
     try:
         number = int(value)
-    except (TypeError, ValueError) as exc:
+        integral = number == value
+    except (TypeError, ValueError, OverflowError) as exc:
         raise DataCodecError(f"{label}必须是非负整数") from exc
-    if number < 0 or number != float(value):
+    if number < 0 or not integral:
         raise DataCodecError(f"{label}必须是非负整数")
     return number
 
@@ -197,7 +200,7 @@ def validate_codec_config(config: dict[str, Any]) -> None:
         _nonnegative_int(config.get("receive_length", 0), "响应截取长度")
         try:
             scale = float(config.get("receive_scale", 1))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise DataCodecError("响应缩放系数无效") from exc
         if not math.isfinite(scale):
             raise DataCodecError("响应缩放系数必须是有限数值")

@@ -18,20 +18,28 @@ const loadError = ref("");
 const uploading = ref(false);
 const emit = defineEmits<{ uploaded: [] }>();
 
+// 请求序号：弹窗快速切换报告时，迟到的旧响应不得覆盖当前报告
+let loadSeq = 0;
+
 watch(() => modals.reportId, async (id) => {
+  const seq = ++loadSeq;
   if (!id) { report.value = null; logs.value = []; return; }
   loading.value = true;
   loadError.value = "";
   report.value = null;
   try {
-    [report.value, logs.value] = await Promise.all([
+    const [detail, uploadLogs] = await Promise.all([
       api<ReportDetail>(`/api/reports/${id}`),
       api<unknown[]>(`/api/reports/${id}/upload-logs`),
     ]);
+    if (seq !== loadSeq) return;
+    report.value = detail;
+    logs.value = uploadLogs;
   } catch (error) {
+    if (seq !== loadSeq) return;
     loadError.value = (error as Error).message;
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 });
 

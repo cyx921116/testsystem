@@ -28,6 +28,10 @@ const scanFeedback = ref<{ kind: "" | "success" | "error"; message: string; repo
 const run = ref<TestRun | null>(null);
 const snInput = ref<HTMLInputElement | null>(null);
 let pollTimer = 0;
+// 轮询令牌：清空执行台/离开页面时递增，使在途请求与已排队的下一次轮询全部作废
+let pollToken = 0;
+// 开始测试的提交锁：双击/F2 连按只发一次 POST，避免第二个请求被 409 误报为“工位忙”
+const starting = ref(false);
 
 // ---------- 索引候选（与旧 app.js 同一套规则） ----------
 
@@ -122,7 +126,7 @@ function onFlowChange() {
 // ---------- 执行台状态 ----------
 
 const running = computed(() => run.value?.status === "RUNNING");
-const pickersDisabled = computed(() => running.value);
+const pickersDisabled = computed(() => running.value || starting.value);
 
 /** 未运行时的测试项预览（PENDING）；运行中显示运行明细。 */
 const tableItems = computed<RunItem[]>(() => {
@@ -198,7 +202,7 @@ async function initScripts() {
 }
 
 function resetConsole() {
-  window.clearTimeout(pollTimer);
+  stopPolling();
   run.value = null;
   scan.value = null;
   sn.value = "";
@@ -232,41 +236,58 @@ async function scanSn() {
 
 /** 开始测试：创建运行（携带所选工站）、锁定选择器并开始轮询。 */
 async function startTest() {
-  if (!scan.value?.can_start || running.value) return;
+  if (!scan.value?.can_start || running.value || starting.value) return;
   const script = currentScript.value;
   const operator = session.user?.username || "";
   if (!operator) { toast("请填写测试操作员", "error"); return; }
+  starting.value = true;
   try {
-    run.value = await api<TestRun>("/api/test-runs", {
+    const token = pollToken;
+    const created = await api<TestRun>("/api/test-runs", {
       method: "POST",
       body: { sn: scan.value.sn, script_id: script!.id, operator, station: selectedStation.value || undefined },
     });
-    scanFeedback.value = { kind: "", message: `正在测试 ${run.value.sn}，请勿断开产品连接` };
+    if (token !== pollToken) return; // 请求期间执行台已被清空
+    run.value = created;
+    scanFeedback.value = { kind: "", message: `正在测试 ${created.sn}，请勿断开产品连接` };
     pollRun();
   } catch (error) {
     toast((error as Error).message, "error");
+  } finally {
+    starting.value = false;
   }
+}
+
+/** 停止轮询并作废在途响应：清空执行台、离开页面、恢复其他运行时调用。 */
+function stopPolling() {
+  pollToken += 1;
+  window.clearTimeout(pollTimer);
 }
 
 /** 轮询运行状态：执行中每 450ms 一次；完成时提示结果并刷新仪表盘；失败退避到 1500ms。 */
 async function pollRun() {
   if (!run.value || run.value.status !== "RUNNING") return;
+  const token = pollToken;
+  const runId = run.value.id;
   try {
-    run.value = await api<TestRun>(`/api/test-runs/${run.value.id}`);
-    if (run.value.status === "RUNNING") {
-      scanFeedback.value = { kind: "", message: `正在测试 ${run.value.sn}，请勿断开产品连接` };
+    const result = await api<TestRun>(`/api/test-runs/${runId}`);
+    if (token !== pollToken) return;
+    run.value = result;
+    if (result.status === "RUNNING") {
+      scanFeedback.value = { kind: "", message: `正在测试 ${result.sn}，请勿断开产品连接` };
       pollTimer = window.setTimeout(pollRun, 450);
     } else {
       scanFeedback.value = {
-        kind: run.value.status === "PASS" ? "success" : "error",
-        message: `测试完成，报告 ${run.value.report_no} 已与 ${run.value.sn} 一对一绑定`,
-        reportId: run.value.report_id || undefined,
+        kind: result.status === "PASS" ? "success" : "error",
+        message: `测试完成，报告 ${result.report_no} 已与 ${result.sn} 一对一绑定`,
+        reportId: result.report_id || undefined,
       };
-      toast(`${run.value.sn} 测试完成：${run.value.status}`, run.value.status === "PASS" ? "success" : "error");
+      toast(`${result.sn} 测试完成：${result.status}`, result.status === "PASS" ? "success" : "error");
       data.reportsVersion += 1;
       loadDashboard();
     }
   } catch (error) {
+    if (token !== pollToken) return;
     toast(`状态刷新失败：${(error as Error).message}`, "error");
     pollTimer = window.setTimeout(pollRun, 1500);
   }
@@ -274,18 +295,21 @@ async function pollRun() {
 
 /** 恢复运行：页面刷新或扫码发现活动运行时，重建选中项与轮询。 */
 async function resumeRun(runId: string) {
-  window.clearTimeout(pollTimer);
-  run.value = await api<TestRun>(`/api/test-runs/${runId}`);
-  selectedScriptId.value = run.value.script_id;
-  const boundScript = data.scripts.find((item) => item.id === run.value!.script_id);
-  selectedProduct.value = boundScript ? boundScript.product_model : run.value.product_model;
+  stopPolling();
+  const token = pollToken;
+  const result = await api<TestRun>(`/api/test-runs/${runId}`);
+  if (token !== pollToken) return;
+  run.value = result;
+  selectedScriptId.value = result.script_id;
+  const boundScript = data.scripts.find((item) => item.id === result.script_id);
+  selectedProduct.value = boundScript ? boundScript.product_model : result.product_model;
   selectedStation.value = boundScript ? (boundScript.station_code || "") : "";
   ensureSelection();
-  sn.value = run.value.sn;
-  scanFeedback.value = run.value.status === "RUNNING"
-    ? { kind: "", message: `正在测试 ${run.value.sn}，请勿断开产品连接` }
-    : { kind: run.value.status === "PASS" ? "success" : "error", message: `测试完成，报告 ${run.value.report_no} 已与 ${run.value.sn} 一对一绑定`, reportId: run.value.report_id || undefined };
-  if (run.value.status === "RUNNING") pollRun();
+  sn.value = result.sn;
+  scanFeedback.value = result.status === "RUNNING"
+    ? { kind: "", message: `正在测试 ${result.sn}，请勿断开产品连接` }
+    : { kind: result.status === "PASS" ? "success" : "error", message: `测试完成，报告 ${result.report_no} 已与 ${result.sn} 一对一绑定`, reportId: result.report_id || undefined };
+  if (result.status === "RUNNING") pollRun();
 }
 
 /** F2 快捷键开始测试（报告弹窗打开时不触发）。 */
@@ -314,7 +338,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
-  window.clearTimeout(pollTimer);
+  stopPolling();
 });
 </script>
 
@@ -460,7 +484,7 @@ onUnmounted(() => {
           <label for="operator-input">测试操作员（登录账号）</label>
           <input id="operator-input" :value="run?.operator || session.user?.username" readonly title="由当前登录账号自动记录，不能手工修改">
         </div>
-        <button class="btn btn-primary btn-large btn-block" :disabled="!scan?.can_start || running" @click="startTest">
+        <button class="btn btn-primary btn-large btn-block" :disabled="!scan?.can_start || running || starting" @click="startTest">
           <span>开始测试</span><kbd>F2</kbd>
         </button>
         <button class="btn btn-ghost btn-block" @click="resetConsole">清空 / 下一台</button>

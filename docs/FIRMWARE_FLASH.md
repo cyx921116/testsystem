@@ -49,7 +49,7 @@ flasher.py
 
 管理函数：
 
-- `register_firmware(source, version, product_model="", description="")`：复制文件入仓、计算校验和、写入清单。同名固件重新登记会**覆盖**旧条目和旧文件，因此产线建议文件名带版本号（如 `app_v1.2.0.bin`）。
+- `register_firmware(source, version, product_model="", description="")`：复制文件入仓、计算校验和、写入清单。同名固件重新登记会**覆盖**旧条目和旧文件，因此产线建议文件名带版本号（如 `app_v1.2.0.bin`）。文件名为 `firmware.json`（不区分大小写）的固件会被拒绝，防止覆盖清单；清单写入采用临时文件 + 原子替换，并发登记由进程内互斥锁保护。
 - `find_firmware(name_or_id)`：按名称或 ID 查找，并校验文件存在且 SHA-256 与登记一致，防止文件被替换后烧入错误固件。
 - `load_firmware_index()` / `save_firmware_index()` / `validate_firmware()`：清单读写与单条校验。
 
@@ -66,13 +66,13 @@ flasher.py
         "erase": True,               # 烧录前擦除
         "verify": True,              # 烧录后校验
         "reset": True,               # 烧录后复位运行
-        "timeout_ms": 60000          # 烧录总超时
+        "timeout_ms": 60000          # 可选，烧录总超时；填写时优先于烧录后端配置的 timeout_ms
     },
     "variables": {}                  # 传给命令模板的额外变量
 }
 ```
 
-`validate_flash_request()` 负责规范化：固件必须已登记，选项与 `default_flash_options()` 合并，超时必须是正数。
+`validate_flash_request()` 负责规范化：固件必须已登记，选项与 `default_flash_options()` 合并，超时必须是正数；未填写 `timeout_ms` 时由烧录后端配置决定（外部工具后端默认 120 s）。测试项 `timeout_ms` 仍是上限：烧录动作的实际超时取“动作超时”与“测试项剩余时限”的较小者。
 
 在测试流程脚本中，一次烧录就是一个 `flash` 动作（v1 步骤与 v2 测试节点均可使用）：
 
@@ -114,7 +114,7 @@ flasher.py
 J-Link 烧录骨架，流程为：连接（复用通讯配置中的 `dll_path`、`interface`、`chip_name`、`speed_khz`）→ 擦除 → `flash_file()` 下载（使用 SEGGER J-Link 自带设备算法，`base_address` 可配，默认 `0x0`）→ 复位。已明确的 TODO：
 
 - 安全解锁（RDP/TrustZone 回退）按芯片封装；
-- 量产校验（CRC 或回读比对）按芯片封装，当前 `verify=True` 时只记录 `verify_note` 说明未校验，**不会**静默声称已校验。
+- 量产校验（CRC 或回读比对）按芯片封装，当前 `verify=True` 时只记录 `verify_note` 说明未校验，**不会**静默声称已校验；烧录结果的 `message` 会带“未校验”标注，`details.verified` 为 `false`，流程可据此断言。
 
 需要 `uv sync --extra hardware` 安装 `pylink-square`，并安装 SEGGER J-Link Software。尚未在真实硬件上验证。
 

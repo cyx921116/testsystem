@@ -791,7 +791,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 - `request()`：`?`/`diagnose` 返回解析后的状态/诊断字典；`version`、`sn-get` 等返回 0x90 信息文本；`ls`/`mkdir`/`rm`/`mv`/`wlan` 聚合 0x83 信息行直到 0x84 结束（0x85 抛错）；0x91 告警帧按设备异常抛出。
 - `send()`：单字节指令（`?` `!` `~` 0x18）走 0xA1 帧，其余走 0xA2 帧。
 - `test_connection()`：连接并查询状态，返回机器运行状态。
-- CRC16 变体由 `crc16_variant` 配置（规约附录未随文档提供，默认 `modbus`，联机时按固件核对）。
+- CRC16 变体由 `crc16_variant` 配置（已联机核对固件 1.0.9 实际使用 XMODEM，默认 `xmodem`，其余变体保留备用）。
 
 `execute()` 支持操作（覆盖规约 2.3~2.7 全部指令）：
 

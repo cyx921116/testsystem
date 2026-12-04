@@ -11,6 +11,7 @@ import ProtocolsPage from "./pages/ProtocolsPage.vue";
 import ManualPage from "./pages/ManualPage.vue";
 import FirmwarePage from "./pages/FirmwarePage.vue";
 import MesPage from "./pages/MesPage.vue";
+import NoAccessPage from "./pages/NoAccessPage.vue";
 import ReportsPage from "./pages/ReportsPage.vue";
 import UsersPage from "./pages/UsersPage.vue";
 
@@ -21,6 +22,7 @@ declare module "vue-router" {
     subtitle?: string;
     feature?: string;
     adminOnly?: boolean;
+    noAccess?: boolean;
   }
 }
 
@@ -46,6 +48,8 @@ export const router = createRouter({
       component: { production: ProductionPage, scripts: ScriptsPage, protocols: ProtocolsPage, manual: ManualPage, firmware: FirmwarePage, mes: MesPage, reports: ReportsPage, users: UsersPage }[item.name],
       meta: { title: item.title, subtitle: item.subtitle, feature: item.feature, adminOnly: item.adminOnly },
     })),
+    // 登录成功但没有任何可见功能的账号的落点（守卫不再在 / 与 /login 之间来回重定向）
+    { path: "/no-access", component: NoAccessPage, meta: { noAccess: true, title: "未分配功能", subtitle: "请联系管理员为当前账号分配功能" } },
     { path: "/:pathMatch(.*)*", redirect: "/" },
   ],
 });
@@ -54,13 +58,14 @@ router.beforeEach(async (to) => {
   if (!session.probed) await probeSession();
   if (to.meta.public) return session.user ? "/" : true;
   if (!session.user) return "/login";
+  if (to.meta.noAccess) return true;
   if (to.meta.adminOnly && session.user.role !== "admin") return firstAllowedPath();
   if (to.meta.feature && !hasFeature(to.meta.feature)) return firstAllowedPath();
   return true;
 });
 
-/** 无权限访问时的回退落点：当前用户可见的第一个导航页（一个功能都没有时回登录页）。 */
+/** 无权限访问时的回退落点：当前用户可见的第一个导航页；一个功能都没有时落到提示页。 */
 export function firstAllowedPath(): string {
   const first = navItems.find((item) => (item.adminOnly ? session.user?.role === "admin" : hasFeature(item.feature)));
-  return first ? first.path : "/login";
+  return first ? first.path : "/no-access";
 }

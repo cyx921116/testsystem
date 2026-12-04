@@ -559,6 +559,11 @@ class Database:
         """
         now = utc_now()
         with self.transaction() as connection:
+            # 上传中途服务退出：UPLOADING 残留会让报告永远无法再次上传，按失败收尾
+            connection.execute(
+                "UPDATE reports SET mes_status = 'FAILED', mes_response = ? WHERE mes_status = 'UPLOADING'",
+                ("服务重启导致上传中断，请重试",),
+            )
             running = connection.execute("SELECT id FROM test_runs WHERE status = 'RUNNING'").fetchall()
             for run in running:
                 connection.execute(

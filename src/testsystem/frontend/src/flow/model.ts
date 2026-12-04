@@ -84,10 +84,14 @@ export function normalizeDefinition(input: FlowDefinition): FlowDefinition {
   return next;
 }
 
-/** 按路径取值。 */
+/** 按路径取值；路径中途遇到 null/undefined（节点已删除、分支不存在）时抛错，调用方可据此校验路径。 */
 export function getAt<T>(root: unknown, path: Path): T {
   let value: unknown = root;
-  for (const key of path) value = (value as Record<string | number, unknown>)[key];
+  for (const key of path) {
+    if (value === null || value === undefined) throw new Error(`路径不存在：${path.join(".")}`);
+    value = (value as Record<string | number, unknown>)[key];
+  }
+  if (value === undefined) throw new Error(`路径不存在：${path.join(".")}`);
   return value as T;
 }
 

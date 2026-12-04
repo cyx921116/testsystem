@@ -13,6 +13,8 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -22,6 +24,9 @@ from .utils import json_dumps, new_id, render_template, utc_now
 ProgressCallback = Callable[[int, str], None]
 
 INDEX_FILE = "firmware.json"
+
+# 固件仓清单的读-改-写互斥（单进程内多线程并发登记时不丢条目）
+_INDEX_LOCK = threading.Lock()
 
 
 class FlashError(RuntimeError):
@@ -58,10 +63,13 @@ def load_firmware_index() -> list[dict[str, Any]]:
 
 
 def save_firmware_index(index: list[dict[str, Any]]) -> None:
-    """把固件仓清单写回 firmware.json（目录不存在时自动创建）。"""
+    """把固件仓清单写回 firmware.json：先写临时文件再原子替换，崩溃不会留下半截清单。"""
     directory = firmware_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / INDEX_FILE).write_text(json_dumps(index), encoding="utf-8")
+    target = directory / INDEX_FILE
+    temp_path = directory / f"{INDEX_FILE}.{os.getpid()}.tmp"
+    temp_path.write_text(json_dumps(index), encoding="utf-8")
+    os.replace(temp_path, target)
 
 
 def register_firmware(
@@ -70,31 +78,37 @@ def register_firmware(
     product_model: str = "",
     description: str = "",
 ) -> dict[str, Any]:
-    """把固件文件复制进固件仓并登记到清单，返回清单条目。同名固件重新登记会覆盖旧条目。"""
+    """把固件文件复制进固件仓并登记到清单，返回清单条目。同名固件重新登记会覆盖旧条目。
+
+    文件名与清单文件 firmware.json 相同（不区分大小写）的固件会被拒绝，防止覆盖清单。
+    """
     source_path = Path(source)
     if not source_path.is_file():
         raise FlashError(f"固件文件不存在：{source_path}")
     if not str(version).strip():
         raise FlashError("固件版本不能为空")
-    directory = firmware_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    target_path = directory / source_path.name
-    if not (target_path.exists() and sha256_file(target_path) == sha256_file(source_path)):
-        shutil.copy2(source_path, target_path)
-    entry = {
-        "id": new_id("fw"),
-        "name": source_path.name,
-        "version": str(version),
-        "product_model": product_model,
-        "description": description,
-        "size": target_path.stat().st_size,
-        "sha256": sha256_file(target_path),
-        "registered_at": utc_now(),
-    }
-    index = [item for item in load_firmware_index() if item.get("name") != entry["name"]]
-    index.append(entry)
-    save_firmware_index(index)
-    return entry
+    if source_path.name.lower() == INDEX_FILE:
+        raise FlashError(f"固件文件名不能为 {INDEX_FILE}（与固件清单文件冲突）")
+    with _INDEX_LOCK:
+        directory = firmware_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        target_path = directory / source_path.name
+        if not (target_path.exists() and sha256_file(target_path) == sha256_file(source_path)):
+            shutil.copy2(source_path, target_path)
+        entry = {
+            "id": new_id("fw"),
+            "name": source_path.name,
+            "version": str(version),
+            "product_model": product_model,
+            "description": description,
+            "size": target_path.stat().st_size,
+            "sha256": sha256_file(target_path),
+            "registered_at": utc_now(),
+        }
+        index = [item for item in load_firmware_index() if item.get("name") != entry["name"]]
+        index.append(entry)
+        save_firmware_index(index)
+        return entry
 
 
 def validate_firmware(entry: dict[str, Any]) -> dict[str, Any]:
@@ -116,12 +130,12 @@ def find_firmware(name_or_id: str) -> dict[str, Any]:
 
 
 def default_flash_options() -> dict[str, Any]:
-    """烧录默认选项：擦除、校验、复位开启，超时 60 秒。"""
-    return {"erase": True, "verify": True, "reset": True, "timeout_ms": 60000}
+    """烧录默认选项：擦除、校验、复位开启；超时未指定时由烧录后端配置决定。"""
+    return {"erase": True, "verify": True, "reset": True}
 
 
 def validate_flash_request(request: dict[str, Any]) -> dict[str, Any]:
-    """规范化烧录请求：固件必须已登记，选项与默认值合并。"""
+    """规范化烧录请求：固件必须已登记，选项与默认值合并；请求级 timeout_ms 必须为正数。"""
     if not isinstance(request, dict):
         raise FlashError("烧录请求必须是对象")
     firmware = request.get("firmware")
@@ -133,12 +147,13 @@ def validate_flash_request(request: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_options, dict):
         raise FlashError("烧录选项必须是对象")
     options = {**default_flash_options(), **raw_options}
-    try:
-        options["timeout_ms"] = int(options.get("timeout_ms", 60000))
-    except (TypeError, ValueError) as exc:
-        raise FlashError("烧录超时必须是数字") from exc
-    if options["timeout_ms"] <= 0:
-        raise FlashError("烧录超时必须大于 0")
+    if "timeout_ms" in options:
+        try:
+            options["timeout_ms"] = int(options["timeout_ms"])
+        except (TypeError, ValueError) as exc:
+            raise FlashError("烧录超时必须是数字") from exc
+        if options["timeout_ms"] <= 0:
+            raise FlashError("烧录超时必须大于 0")
     for key in ("erase", "verify", "reset"):
         options[key] = bool(options.get(key))
     variables = request.get("variables")
@@ -247,6 +262,20 @@ class SimulatorFlasher(BaseFlasher):
         }
 
 
+def jlink_interface(pylink: Any, name: Any) -> Any:
+    """把接口名（SWD/JTAG/ICSP/FINE...，不区分大小写）解析为 pylink 的接口枚举值。
+
+    pylink-square 的 JLinkInterfaces 是普通类而非 Enum，只能用属性访问；未知名称抛 ValueError。
+    """
+    try:
+        interface = getattr(pylink.enums.JLinkInterfaces, str(name).upper())
+    except AttributeError as exc:
+        raise ValueError(f"不支持的 J-Link 接口：{name}") from exc
+    if isinstance(interface, int):
+        return interface
+    raise ValueError(f"不支持的 J-Link 接口：{name}")
+
+
 class JLinkFlasher(BaseFlasher):
     """J-Link 烧录：连接、擦除、下载、复位的骨架。
 
@@ -278,8 +307,7 @@ class JLinkFlasher(BaseFlasher):
         try:
             device = pylink.JLink()
             device.open(self.config.get("dll_path") or None)
-            interface = self.config.get("interface", "SWD")
-            device.set_tif(pylink.enums.JLinkInterfaces[interface])
+            device.set_tif(jlink_interface(pylink, self.config.get("interface", "SWD")))
             device.connect(details["chip"], speed=int(self.config.get("speed_khz", 4000)))
             self.connected = True
             self._tick(on_progress, 5, "J-Link 已连接")
@@ -290,10 +318,12 @@ class JLinkFlasher(BaseFlasher):
             base_address = int(str(self.config.get("base_address", "0x0")), 0)
             self._tick(on_progress, 30, f"下载固件 {firmware['name']}")
             device.flash_file(firmware["path"], base_address)
+            message = f"J-Link 烧录完成：{firmware['name']} v{firmware['version']}"
             if options["verify"]:
                 self._tick(on_progress, 85, "校验 Flash")
                 # TODO: 量产校验按芯片封装（CRC 或回读比对），当前明确标记为未校验。
                 details["verify_note"] = "校验尚未按芯片封装，已跳过"
+                message += "（未校验：verify 尚未按芯片封装实现）"
             if options["reset"]:
                 self._tick(on_progress, 95, "复位运行")
                 device.reset()
@@ -302,7 +332,7 @@ class JLinkFlasher(BaseFlasher):
                 "backend": self.name,
                 "firmware": firmware,
                 "duration_ms": int((time.monotonic() - started) * 1000),
-                "message": f"J-Link 烧录完成：{firmware['name']} v{firmware['version']}",
+                "message": message,
                 "details": details,
                 "finished_at": utc_now(),
             }
@@ -345,7 +375,8 @@ class ExternalToolFlasher(BaseFlasher):
             **request["variables"],
         }
         command = render_template(command_template, context)
-        timeout_ms = int(self.config.get("timeout_ms", 120000))
+        # 请求级 timeout_ms（流程动作里填写）优先，其次才是烧录后端配置
+        timeout_ms = int(request["options"].get("timeout_ms") or self.config.get("timeout_ms", 120000))
         self._tick(on_progress, 10, "启动外部烧录工具")
         started = time.monotonic()
         try:

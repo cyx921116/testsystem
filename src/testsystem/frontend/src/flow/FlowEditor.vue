@@ -55,18 +55,53 @@ function updateDefinition(next: FlowDefinition) {
   emit("update:definition", normalizeDefinition(next));
 }
 
+let selectionMark: { path: string; length: number; signature: string } | null = null;
+
+function markSelection() {
+  if (!selectedPath.value) {
+    selectionMark = null;
+    return;
+  }
+  try {
+    const sequence = getAt<AstNode[]>(normalized.value, selectedPath.value.slice(0, -1));
+    selectionMark = {
+      path: pathKey(selectedPath.value),
+      length: Array.isArray(sequence) ? sequence.length : 0,
+      signature: JSON.stringify(getAt<AstNode>(normalized.value, selectedPath.value)),
+    };
+  } catch {
+    selectionMark = null;
+  }
+}
+
 /** 外部草稿替换（打开流程/列表编辑/JSON 应用）后校验选中路径仍有效。 */
 watch(() => props.definition, () => {
+  const previous = selectionMark;
   if (selectedPath.value) {
+    let valid = true;
+    let length = 0;
+    let signature = "";
     try {
-      getAt(normalized.value, selectedPath.value);
+      const sequence = getAt<AstNode[]>(normalized.value, selectedPath.value.slice(0, -1));
+      if (!Array.isArray(sequence)) valid = false;
+      else {
+        length = sequence.length;
+        signature = JSON.stringify(getAt<AstNode>(normalized.value, selectedPath.value));
+      }
     } catch {
-      selectedPath.value = normalized.value.steps.length ? ["steps", 0] : null;
+      valid = false;
     }
+    // 所在序列变短且该位置已不是原来选中的节点：选中项本身或它前面的节点在步骤列表里被删除
+    if (valid && previous && previous.path === pathKey(selectedPath.value)
+      && length < previous.length && signature !== previous.signature) valid = false;
+    if (!valid) selectedPath.value = normalized.value.steps.length ? ["steps", 0] : null;
   } else if (normalized.value.steps.length && !selectedPath.value) {
     selectedPath.value = ["steps", 0];
   }
+  markSelection();
 }, { deep: false });
+
+watch(selectedPath, markSelection);
 
 const selectedNode = computed<AstNode | null>(() => {
   if (!selectedPath.value) return null;
@@ -94,14 +129,14 @@ function addNode(type: NodeType, sequencePath?: Path, index?: number) {
   selectedPath.value = [...path, target];
 }
 
-/** 节点库点击添加：落在选中节点的内部（条件/循环/并行）或其后。 */
+/** 节点库点击添加：落在选中节点的内部（条件/循环/并行）或其后；选中路径已失效时按未选中处理。 */
 function addFromPalette(type: NodeType) {
-  if (!selectedPath.value) {
+  if (!selectedPath.value || !selectedNode.value) {
     addNode(type);
     return;
   }
   const path = selectedPath.value;
-  const selected = getAt<AstNode>(normalized.value, path);
+  const selected = selectedNode.value;
   if (selected.type === "condition") {
     addNode(type, [...path, "then"]);
   } else if (selected.type === "loop") {
@@ -201,8 +236,8 @@ function deleteCurrentSubflow() {
 /** 复制选中的测试项（新 ID + “副本”名称），插到原节点之后。 */
 function duplicateSelected() {
   if (!selectedPath.value) return;
-  const original = getAt<AstNode>(normalized.value, selectedPath.value);
-  if (original.type !== "test") return;
+  const original = selectedNode.value;
+  if (!original || original.type !== "test") return;
   const sequencePath = selectedPath.value.slice(0, -1);
   const index = Number(selectedPath.value[selectedPath.value.length - 1]) + 1;
   const copy = { ...clone(original), id: createId("test"), name: `${original.name} 副本` };

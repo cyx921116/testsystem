@@ -119,10 +119,10 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             field("tcp_port", "TCP 端口", "number", 2222,
                   depends_on={"key": "transport", "value": "tcp"}),
             field("timeout_ms", "通讯超时（毫秒）", "number", 2000),
-            field("crc16_variant", "CRC16 变体", "select", "modbus", options=[
+            field("crc16_variant", "CRC16 变体", "select", "xmodem", options=[
+                {"value": "xmodem", "label": "XMODEM（0x1021 / 初值 0，固件 1.0.9 已核对）"},
                 {"value": "modbus", "label": "Modbus（0xA001 / 初值 0xFFFF）"},
                 {"value": "ccitt-false", "label": "CCITT-FALSE（0x1021 / 初值 0xFFFF）"},
-                {"value": "xmodem", "label": "XMODEM（0x1021 / 初值 0）"},
                 {"value": "arc", "label": "ARC（0xA001 / 初值 0）"},
             ], help="规约附录（CRC16 计算方法）未随文档提供，联机时按固件实际算法选择。"),
             field("file_frame_size", "文件传输帧长（0 自动）", "number", 0,

@@ -71,8 +71,11 @@ def test_validate_flash_request_merges_defaults(firmware_repo):
     register_firmware(firmware_repo, version="1.0.0")
     request = validate_flash_request({"firmware": "app.bin", "sn": "SN-1"})
     assert request["firmware"] == "app.bin"
-    assert request["options"] == {"erase": True, "verify": True, "reset": True, "timeout_ms": 60000}
+    # 超时不在请求默认值里：未填写时由烧录后端配置决定
+    assert request["options"] == {"erase": True, "verify": True, "reset": True}
     assert request["variables"] == {}
+    explicit = validate_flash_request({"firmware": "app.bin", "options": {"timeout_ms": 1500}})
+    assert explicit["options"]["timeout_ms"] == 1500
 
 
 def test_validate_flash_request_rejects_bad_input(firmware_repo):

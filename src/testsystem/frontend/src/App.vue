@@ -65,7 +65,7 @@ const stationLabel = computed(() => data.settings?.station_id || "STATION-01");
   <ToastHost />
   <CarveraDatalist />
   <LocalFilePicker />
-  <ReportModal />
+  <ReportModal @uploaded="data.reportsVersion += 1" />
 
   <!-- 公共路由（登录页）：不套工作台骨架，直接渲染 -->
   <router-view v-if="route.meta.public" />

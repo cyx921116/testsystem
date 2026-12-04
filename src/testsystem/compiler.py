@@ -143,6 +143,13 @@ def _number(value: Any, label: str, errors: list[str], minimum: int, maximum: in
         errors.append(f"{label} 必须是 {minimum}~{maximum} 之间的数字")
 
 
+def _integer(value: Any, label: str, errors: list[str], minimum: int, maximum: int) -> None:
+    """整数范围校验：执行端会 int() 截断的字段（次数、帧长等）拒绝小数，避免静默取整。"""
+    _number(value, label, errors, minimum, maximum)
+    if not isinstance(value, bool) and isinstance(value, float) and value != int(value):
+        errors.append(f"{label} 必须是整数")
+
+
 def _validate_action(action: Any, path: str, errors: list[str]) -> None:
     """按动作类型逐项校验字段；path 为字段路径（如 steps[0].actions[1]），用于错误定位。"""
     if not isinstance(action, dict):
@@ -164,7 +171,7 @@ def _validate_action(action: Any, path: str, errors: list[str]) -> None:
         if not VARIABLE_PATTERN.fullmatch(str(action.get("save_as", ""))):
             errors.append(f"{path}.save_as 必须填写合法变量名")
         _number(action.get("timeout_ms", 1000), f"{path}.timeout_ms", errors, 1, 300000)
-        _number(action.get("size", 4096), f"{path}.size", errors, 1, 1048576)
+        _integer(action.get("size", 4096), f"{path}.size", errors, 1, 1048576)
     elif action_type == "execute":
         if not str(action.get("operation", "")).strip():
             errors.append(f"{path}.operation 不能为空")
@@ -276,7 +283,7 @@ def compile_script(source: dict[str, Any]) -> dict[str, Any]:
         if step.get("protocol") not in SUPPORTED_PROTOCOLS:
             errors.append(f"{path}.protocol 不受支持")
         _number(step.get("timeout_ms", 5000), f"{path}.timeout_ms", errors, 1, 300000)
-        _number(step.get("retries", 0), f"{path}.retries", errors, 0, 10)
+        _integer(step.get("retries", 0), f"{path}.retries", errors, 0, 10)
         if step.get("on_fail", "stop") not in {"stop", "continue"}:
             errors.append(f"{path}.on_fail 仅支持 stop 或 continue")
         actions = step.get("actions")

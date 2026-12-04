@@ -17,12 +17,27 @@ export const carveraFiles = reactive({
 
 let lastError = "";
 
+async function fetchEntries(path: string): Promise<CarveraFileEntry[]> {
+  const data = await api<{ entries: CarveraFileEntry[] }>(`/api/protocols/carvera/files?path=${encodeURIComponent(path)}`);
+  return data.entries || [];
+}
+
 export async function loadCarveraFileOptions(mode: "file" | "dir" | "any", current: string) {
   const fallback = mode === "dir" ? "/sd" : "/sd/gcodes";
-  const base = current.includes("/") ? current.slice(0, current.lastIndexOf("/")) || "/sd" : fallback;
+  const parent = current.includes("/") ? current.slice(0, current.lastIndexOf("/")) || "/sd" : fallback;
   try {
-    const data = await api<{ entries: CarveraFileEntry[] }>(`/api/protocols/carvera/files?path=${encodeURIComponent(base)}`);
-    carveraFiles.entries = (data.entries || []).filter((entry) => (mode === "dir" ? entry.directory : true));
+    let entries: CarveraFileEntry[];
+    if (mode === "dir" && current.startsWith("/")) {
+      // 目录模式下当前值本身就是目录：先列出它本身（选中后再次聚焦可逐级下钻），不是目录再回退到父级
+      try {
+        entries = await fetchEntries(current);
+      } catch {
+        entries = await fetchEntries(parent);
+      }
+    } else {
+      entries = await fetchEntries(parent);
+    }
+    carveraFiles.entries = mode === "dir" ? entries.filter((entry) => entry.directory) : entries;
     lastError = "";
   } catch (error) {
     carveraFiles.entries = [];

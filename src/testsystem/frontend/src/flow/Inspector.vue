@@ -77,6 +77,7 @@ function onLoopModeChange(event: Event) {
 }
 
 function onSubflowNameInput(event: Event) {
+  if (!props.definition.subflows[props.currentFlow]) return;
   const next = clone(props.definition);
   next.subflows[props.currentFlow].name = inputValue(event);
   emit("updateDefinition", next);
@@ -202,7 +203,7 @@ const protocolOptions = ["simulator", "serial", "can", "tcp", "modbus", "bluetoo
       <p class="pilot-inspector-note">输入可使用 ${sn} 等父流程变量；输出通过 <code>${subflows.{{ node.id }}.变量名}</code> 访问。子任务使用独立变量作用域。</p>
     </template>
 
-    <label v-if="currentFlow !== 'main'" class="pilot-field">
+    <label v-if="currentFlow !== 'main' && definition.subflows[currentFlow]" class="pilot-field">
       <span>当前子任务显示名称</span>
       <input :value="definition.subflows[currentFlow].name" @input="onSubflowNameInput">
     </label>
