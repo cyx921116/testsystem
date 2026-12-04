@@ -202,7 +202,10 @@ class SimulatorProtocol(BaseProtocol):
 
 
 class SerialProtocol(BaseProtocol):
-    """串口（pyserial）：RS-232 / USB 转串口设备。"""
+    """串口（pyserial）：RS-232 / USB 转串口设备；句柄被系统重置（USB 重新枚举等）后自动重连。"""
+
+    #: 掉线重连的退避等待（秒），逐次递增
+    RECONNECT_DELAYS = (0.5, 1.0, 2.0)
 
     def connect(self) -> None:
         """打开串口（端口/波特率等取自配置）；失败抛 ProtocolError。"""
@@ -226,22 +229,54 @@ class SerialProtocol(BaseProtocol):
         except Exception as exc:
             raise ProtocolError(f"串口连接失败：{exc}") from exc
 
+    def _reconnect(self) -> None:
+        """句柄失效后丢弃旧连接并按退避策略重开串口；全部失败抛 ProtocolError。"""
+        self.connected = False
+        try:
+            self.client.close()
+        except Exception:
+            pass
+        last_error: Exception | None = None
+        for delay in self.RECONNECT_DELAYS:
+            time.sleep(delay)
+            try:
+                self.connect()
+                return
+            except ProtocolError as exc:
+                last_error = exc
+        raise ProtocolError(f"串口 {self.config.get('port', '')} 连接中断，自动重连失败：{last_error}")
+
     def send(self, data: Any, encoding: str | None = None) -> None:
-        """编码后写入串口并 flush。"""
+        """编码后写入串口并 flush；句柄失效自动重连后重发一次。"""
         self.connect()
-        self.client.write(self.encode_data(data, encoding))
-        self.client.flush()
+        payload = self.encode_data(data, encoding)
+        try:
+            self.client.write(payload)
+            self.client.flush()
+        except OSError:
+            self._reconnect()
+            self.client.write(payload)
+            self.client.flush()
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096) -> Any:
-        """按 timeout_ms 读取至多 size 字节并解码。"""
+        """按 timeout_ms 读取至多 size 字节并解码；句柄失效自动重连后继续读取。"""
         self.connect()
         self.client.timeout = timeout_ms / 1000
-        return self.decode_data(self.client.read(size))
+        try:
+            data = self.client.read(size)
+        except OSError:
+            self._reconnect()
+            self.client.timeout = timeout_ms / 1000
+            data = self.client.read(size)
+        return self.decode_data(data)
 
     def close(self) -> None:
-        """关闭串口并复位连接标记。"""
+        """关闭串口并复位连接标记；句柄已被系统销毁时忽略报错。"""
         if self.connected:
-            self.client.close()
+            try:
+                self.client.close()
+            except Exception:
+                pass
         super().close()
 
     def test_connection(self) -> dict[str, Any]:
@@ -1305,7 +1340,10 @@ class _CarveraSimIO:
 
 
 class _CarveraSerialIO:
-    """USB 串口传输（pyserial，可选依赖）。"""
+    """USB 串口传输（pyserial，可选依赖）；句柄被系统重置（USB 重新枚举等）后自动重连。"""
+
+    #: 掉线重连的退避等待（秒），逐次递增
+    RECONNECT_DELAYS = (0.5, 1.0, 2.0)
 
     def __init__(self, config: dict[str, Any]):
         """打开串口；缺少 pyserial 或打开失败抛 ProtocolError。"""
@@ -1313,29 +1351,69 @@ class _CarveraSerialIO:
             import serial
         except ImportError as exc:
             raise ProtocolError("缺少 pyserial，请执行 uv sync --extra hardware") from exc
+        self._serial_module = serial
+        self._config = config
+        self._serial = self._open()
+
+    def _open(self) -> Any:
+        """按配置打开串口；失败抛 ProtocolError。"""
         try:
-            self._serial = serial.Serial(
-                port=config["port"],
-                baudrate=int(config.get("baudrate", 115200)),
+            return self._serial_module.Serial(
+                port=self._config["port"],
+                baudrate=int(self._config.get("baudrate", 115200)),
                 timeout=0.05,
-                write_timeout=float(config.get("timeout_ms", 2000)) / 1000,
+                write_timeout=float(self._config.get("timeout_ms", 2000)) / 1000,
             )
         except Exception as exc:
             raise ProtocolError(f"串口连接失败：{exc}") from exc
 
+    def _reconnect(self, cause: OSError) -> None:
+        """句柄失效后丢弃旧连接并按退避策略重开串口；全部失败抛 ProtocolError。"""
+        try:
+            self._serial.close()
+        except Exception:
+            pass
+        port = self._config.get("port", "")
+        log_comm("ERR", f"串口 {port} 通讯中断（{cause}），尝试自动重连…")
+        last_error: Exception | None = None
+        for delay in self.RECONNECT_DELAYS:
+            time.sleep(delay)
+            try:
+                self._serial = self._open()
+                self._serial.reset_input_buffer()
+                log_comm("EVT", f"串口 {port} 已自动重连")
+                return
+            except ProtocolError as exc:
+                last_error = exc
+        log_comm("ERR", f"串口 {port} 自动重连失败：{last_error}")
+        raise ProtocolError(f"串口连接中断且自动重连失败：{last_error}")
+
     def write(self, data: bytes) -> None:
-        """写入全部字节并 flush。"""
-        self._serial.write(data)
-        self._serial.flush()
+        """写入全部字节并 flush；句柄失效自动重连后重发一次。"""
+        try:
+            self._serial.write(data)
+            self._serial.flush()
+        except OSError as exc:
+            self._reconnect(exc)
+            self._serial.write(data)
+            self._serial.flush()
 
     def read(self, timeout_s: float) -> bytes:
-        """按 timeout_s 读取一段字节。"""
+        """按 timeout_s 读取一段字节；句柄失效自动重连后继续读取。"""
         self._serial.timeout = timeout_s
-        return self._serial.read(4096)
+        try:
+            return self._serial.read(4096)
+        except OSError as exc:
+            self._reconnect(exc)
+            self._serial.timeout = timeout_s
+            return self._serial.read(4096)
 
     def close(self) -> None:
-        """关闭串口。"""
-        self._serial.close()
+        """关闭串口；句柄已被系统销毁时忽略报错。"""
+        try:
+            self._serial.close()
+        except Exception:
+            pass
 
 
 class _CarveraTcpIO:

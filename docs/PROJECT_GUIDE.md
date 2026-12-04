@@ -696,6 +696,10 @@ steps[2].actions[1].expected
 - `receive()`：按动作指定超时读取给定字节数。
 - `close()`：关闭串口。
 - `test_connection()`：确认端口可打开。
+- 自动重连：读写时句柄已被系统销毁（USB 选择性暂停/重新枚举等）则丢弃旧句柄，按
+  `RECONNECT_DELAYS`（0.5s/1s/2s）退避重连并重发/续读一次；重连仍失败抛 `ProtocolError`，
+  无需人工断开再连。Carvera 的 USB 串口传输（`_CarveraSerialIO`）同样具备该能力，
+  重连事件写入通讯调试日志（手动控制页可见）。
 
 真实 AT 设备通常需要 `\r\n` 结束符，应在脚本 `data` 中明确写出。
 
