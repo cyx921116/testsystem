@@ -366,7 +366,8 @@ ON test_runs(station) WHERE status = 'RUNNING';
 - `message`：通过、失败、重试或未执行原因。
 - `attempts`：实际执行次数，包含第一次，不只是额外重试次数。
 - `details_json`：所有已执行断言的结构化明细。
-- `started_at`、`finished_at`、`duration_ms`：步骤时间和耗时。
+- `prints_json`：「打印变量」动作的输出列表 `[{label, value, attempt}]`（老库启动时自动补列，默认 `[]`）。
+- `started_at`、`finished_at`、`duration_ms`：步骤时间和耗时（调试运行的耗时从暂停结束、真正开始执行算起）。
 
 前序步骤设置为 `stop` 且失败时，后续步骤会记录为 FAIL，消息为“前序测试失败，本项未执行”，从而保证报告中每项都明确是 PASS 或 FAIL。
 
@@ -500,7 +501,7 @@ registers.0
 ### 常量集合
 
 - `SUPPORTED_PROTOCOLS`：后端允许执行的协议名。
-- `ACTION_TYPES`：允许的动作类型。
+- `ACTION_TYPES`：允许的动作类型（`request`、`send`、`receive`、`execute`、`set`、`assert`、`sleep`、`flash`、`print`）。
 - `ASSERT_OPERATORS`：允许的断言操作符。
 - `ID_PATTERN`：步骤 ID 规则，字母开头，最长 40 位。
 - `VARIABLE_PATTERN`：变量名规则。
@@ -925,21 +926,23 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 ### `TestExecutor.__init__()`
 
-保存数据库实例，并创建单工作线程的 `ThreadPoolExecutor`。单线程意味着同一个服务实例一次只执行一个产品，避免硬件并发访问。同时初始化调试会话表 `debug_sessions`（run_id → `_DebugSession`）与保护锁。
+保存数据库实例，并创建单工作线程的 `ThreadPoolExecutor`。单线程意味着同一个服务实例一次只执行一个产品，避免硬件并发访问。同时初始化调试会话表 `debug_sessions`（run_id → `_DebugSession`）、已结束调试运行的最终状态缓存 `debug_history`（最多保留 `DEBUG_HISTORY_LIMIT`=32 个运行）与保护锁。
 
 ### `DebugAborted` / `_DebugSession`
 
-单步调试支持（仅 v1 步骤式流程）：`_DebugSession` 保存断点集合、单步/继续模式、命令事件与暂停时的变量快照；起步 `mode=step`（第一个测试项前即暂停）。`DebugAborted` 在调试中止时抛出，按执行异常收尾（调试运行不生成报告）。
+单步调试支持（仅 v1 步骤式流程）：`_DebugSession` 保存断点集合、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；起步 `mode=step`（第一个测试项前即暂停）。`DebugAborted` 在调试中止时抛出，按执行异常收尾（调试运行不生成报告）。
+
+变量快照有两个更新点：暂停时写入该测试项**执行前**的变量；每个测试项执行完（无论成败）再刷新为**执行后**的变量，并把该项的打印输出（带测试项名）追加到 `prints`。因此断言失败、运行就此结束时，弹窗里看到的是执行后的值而不是空对象。
 
 ### `start_debug(run_id, breakpoints)` / `debug_command(run_id, command)` / `debug_state(run_id)`
 
 - `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话。
 - `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；仅暂停中受理。
-- `debug_state()`：运行详情附带暂停位置、模式、断点与变量快照。
+- `debug_state()`：运行详情附带暂停位置、模式、断点、变量快照与打印输出 `prints`，以及 `finished`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
 
 ### `_debug_checkpoint(session, run_id, step, context)`
 
-每个测试项执行前的检查点：单步模式或命中断点时置暂停状态、保存变量快照、更新 `current_item`，阻塞等待调试命令；`stop` 抛 `DebugAborted`，`step`/`continue` 切换模式后继续执行。
+每个测试项执行前的检查点：单步模式或命中断点时置暂停状态、保存变量快照、更新 `current_item`，阻塞等待调试命令；`stop` 抛 `DebugAborted`，`step`/`continue` 切换模式后继续执行。测试项的计时（`started_at`/`duration_ms`）从暂停结束、真正开始执行算起，不包含暂停等待的时间。
 
 ### `submit(run_id)`
 
@@ -956,22 +959,23 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 - 如果是仿真器，更新当前 SN 等上下文。
 - 运行结束后统一关闭缓存中的所有协议。
 
-### `_execute_actions(step, context, protocols, flashers, on_progress, item_path)`
+### `_execute_actions(step, context, protocols, flashers, on_progress, item_path, prints, attempt)`
 
 按数组顺序执行一个步骤中的所有动作：
 
 1. 每个动作前检查步骤耗时是否超过 `timeout_ms`。
 2. `sleep`：延时。
 3. `set`：模板渲染后写入上下文变量。
-4. `flash`：按工位烧录配置创建/复用烧录器，执行固件烧录；进度经 `on_progress` 写入测试项消息，结果（无论成败）写入 `flash_records`，失败抛 `StepFailure` 按步骤失败处理；`save_as` 保存结果供后续断言。
-5. 获取该步骤指定的协议。
-6. `request`：发送并接收，保存到 `last_response` 和可选变量。
-7. `send`：只发送。
-8. `receive`：接收并保存变量。
-9. `execute`：执行 Modbus/J-Link 等特定操作。
-10. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸变量路径），执行断言并记录明细。
+4. `print`：打印变量。`value` 按断言同一套规则取值（`${}` 模板 / 裸变量路径，对象整体转 JSON），`label` 为可选显示名（缺省用表达式原文）；结果 `{label, value, attempt}` 追加到调用方传入的 `prints` 列表。动作一执行就写入，所以后面的断言失败时之前打印的内容仍保留。`${}` 里是不存在的变量时明确标注“未定义的变量”；单条文本超过 `PRINT_MAX_CHARS`（4000）截断并注明原长度。不改变任何判定。
+5. `flash`：按工位烧录配置创建/复用烧录器，执行固件烧录；进度经 `on_progress` 写入测试项消息，结果（无论成败）写入 `flash_records`，失败抛 `StepFailure` 按步骤失败处理；`save_as` 保存结果供后续断言。
+6. 获取该步骤指定的协议。
+7. `request`：发送并接收，保存到 `last_response` 和可选变量。
+8. `send`：只发送。
+9. `receive`：接收并保存变量。
+10. `execute`：执行 Modbus/J-Link 等特定操作。
+11. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸变量路径），执行断言并记录明细。
 
-返回最后一个实际值、最后一个期望值和断言数组。断言失败时抛出 `StepFailure`。
+返回最后一个实际值、最后一个期望值和断言数组。断言失败时抛出 `StepFailure`。调用方（v1 的 `_execute_run` 与 v2 的 `ControlFlowRunner._execute_test`）把 `prints` 写入测试项的 `prints_json`，随运行详情和报告返回。
 
 注意：步骤超时是协作式检查。底层驱动也必须设置合理超时；如果厂商驱动自身永久阻塞，Python 无法安全地强杀其内部 C 调用。
 
@@ -981,7 +985,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 1. 调用 `_execute_run()`。
 2. 捕获未预期异常，把未完成项标记为 FAIL，并记录运行异常。
-3. 无论成功失败，最终关闭所有协议连接并清理调试会话。
+3. 无论成功失败，最终关闭所有协议连接；调试会话移入 `debug_history`（保留最终变量快照与打印输出供弹窗查看）。
 4. 调用 `_finalize()` 生成正式报告（调试运行返回空 ID，跳过报告与上传）。
 5. 如果开启 `auto_upload`，创建 `MESUploader` 上传；上传失败只记录，不删除报告。
 
@@ -1171,7 +1175,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 `GET /api/test-runs/active`：页面刷新后恢复尚未完成的运行。
 
-`GET /api/test-runs/{run_id}`：返回当前状态和逐项明细，供前端轮询；调试运行附带 `debug_run` 标记与 `debug` 状态（暂停位置、模式、断点、变量快照）。
+`GET /api/test-runs/{run_id}`：返回当前状态和逐项明细（每项含 `prints` 打印输出），供前端轮询；调试运行附带 `debug_run` 标记与 `debug` 状态（暂停位置、模式、断点、变量快照、打印输出 `prints`、是否已结束 `finished`；调试结束后仍返回最终状态）。
 
 `POST /api/test-runs/{run_id}/debug`：单步调试控制（仅管理员），body `{"command": "continue"|"step"|"stop"}`；仅在调试暂停中受理，否则 409。
 
@@ -1306,7 +1310,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - 步骤列表（`flow/StepListEditor.vue`）：表单化逐条编辑，动作字段由 `flow/ActionFields.vue`（按类型渲染，Carvera execute 用结构化参数表单）、`flow/AssertionFields.vue`（断言操作符与期望值）等子组件组成。
 - 高级 JSON：直接编辑同一份草稿，应用后需重新校验。
 
-`flow/preview.ts` 把嵌套流程展开为扁平测试项列表，供执行台预览与计数。单步调试由 `components/DebugModal.vue` 实现：勾选断点创建调试运行，轮询渲染暂停横幅与变量快照，支持继续/单步/中止。
+`flow/preview.ts` 把嵌套流程展开为扁平测试项列表，供执行台预览与计数。单步调试由 `components/DebugModal.vue` 实现：勾选断点创建调试运行，轮询渲染暂停横幅、测试项结果（完整信息、打印值、可展开的完整数据）、变量快照（标题说明当前是执行前还是执行后的值，调试结束后保留）与打印输出面板，支持继续/单步/中止。注意 `FlowEditor.vue` 每次从画布侧（含属性面板）发出更新都会经 `normalizeDefinition()` 把流程规范成 v2，而单步调试只支持 v1。
 
 ## 8.7 手动控制与通讯配置页
 
@@ -1520,7 +1524,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 
 - `item_id`、`node_id`、`path`、`iteration`、`name`、`sequence`。
 - `status`、`expected`、`actual`、`message`。
-- `attempts`、`assertions`。
+- `attempts`、`assertions`、`prints`（「打印变量」动作的输出 `{label, value, attempt}`）。
 - `started_at`、`finished_at`、`duration_ms`。
 
 ## 10.2 默认 MES 包装报文
@@ -1627,11 +1631,12 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 1. `compiler.py` 的 `ACTION_TYPES`。
 2. `_validate_action()` 增加字段规则。
 3. `executor.py` 的 `_execute_actions()` 增加执行分支。
-4. 前端 `flow/types.ts` 的 `actionLabels`。
+4. 前端 `flow/types.ts` 的 `actionLabels`（`lib/constants.ts` 里有一份同名的标签/角标表，一并补上）。
 5. 前端动作字段组件（`flow/ActionFields.vue`）提供低代码表单。
-6. 文档和端到端验证。
+6. 前端 `flow/model.ts` 的 `createAction()` 补该类型的默认参数，`flow/FlowNode.vue` 的 `actionSummary()` 补节点上的摘要文案。
+7. 文档和端到端验证。
 
-不要只在执行器中增加动作而跳过编译器，否则前端无法得到明确配置错误。
+不要只在执行器中增加动作而跳过编译器，否则前端无法得到明确配置错误。`print`（打印变量）是按这套步骤加入的一个完整示例，含回归测试 `tests/test_print_action.py`。
 
 ### 12.3 增加一种协议
 

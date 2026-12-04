@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS test_items (
     message TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     details_json TEXT NOT NULL DEFAULT '[]',
+    prints_json TEXT NOT NULL DEFAULT '[]',
     started_at TEXT,
     finished_at TEXT,
     duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -425,11 +426,17 @@ class Database:
                     connection.executescript(_REPORTS_REBUILD_SCRIPT)
                 finally:
                     connection.execute("PRAGMA foreign_keys = ON")
-            # test_items 为控制流版本补 node_id/path/iteration 列，并用 item_id 回填历史数据
+            # test_items 为控制流版本补 node_id/path/iteration 列，并用 item_id 回填历史数据；
+            # 后续新增列（打印变量动作的输出 prints_json）同样按需补齐
             item_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(test_items)").fetchall()
             }
-            for name, definition in {"node_id": "TEXT", "path": "TEXT", "iteration": "INTEGER"}.items():
+            for name, definition in {
+                "node_id": "TEXT",
+                "path": "TEXT",
+                "iteration": "INTEGER",
+                "prints_json": "TEXT NOT NULL DEFAULT '[]'",
+            }.items():
                 if name not in item_columns:
                     connection.execute(f"ALTER TABLE test_items ADD COLUMN {name} {definition}")
             connection.execute(

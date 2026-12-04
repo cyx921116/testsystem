@@ -1,8 +1,9 @@
 <script setup lang="ts">
-/** 单步调试弹窗：逐条执行流程步骤，实时展示每步结果与设备返回，便于排错。 */
+/** 单步调试弹窗：逐条执行流程步骤，实时展示每步结果、打印的变量值与变量快照，便于排错。 */
 import { computed, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
-import type { DebugState, TestRun } from "../lib/types";
+import { formatDuration } from "../lib/format";
+import type { DebugState, RunItem, TestRun } from "../lib/types";
 import { toast } from "../stores/toast";
 import AppModal from "../components/AppModal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
@@ -15,6 +16,8 @@ const sn = ref("");
 const breakpoints = ref<string[]>([]);
 const run = ref<TestRun | null>(null);
 const active = ref(false);
+/** 失败信息默认折叠成 3 行，点“展开全部”才完整显示（按测试项记录展开状态） */
+const expanded = ref<Set<string>>(new Set());
 let timer = 0;
 // 会话序号：关闭弹窗/重新开始后，迟到的 stop 响应与轮询响应不再写回 run
 let sessionSeq = 0;
@@ -28,6 +31,7 @@ watch(() => props.open, (open) => {
   breakpoints.value = [];
   run.value = null;
   active.value = false;
+  expanded.value = new Set();
 });
 
 const debug = computed<DebugState>(() => run.value?.debug ?? { paused: false });
@@ -44,6 +48,50 @@ const banner = computed(() => {
   }
   return { text: "运行中…", className: "" };
 });
+
+/** 变量快照的含义随调试阶段变化：暂停时是该测试项执行前的值，执行后立即刷新为执行后的值。 */
+const variablesTitle = computed(() => {
+  if (paused.value) {
+    const step = run.value?.items.find((item) => item.item_id === debug.value.paused_at);
+    return `变量快照（即将执行「${step ? step.name : debug.value.paused_at}」· 以下是执行前的值）`;
+  }
+  if (run.value?.status === "RUNNING") return "变量快照（最近一个测试项执行后）";
+  return "变量快照（最后一个测试项执行后）";
+});
+
+const hasVariables = computed(() => Object.keys(debug.value.variables || {}).length > 0);
+
+/** 打印输出面板的文本：每行一条，前面标明所属测试项。 */
+const printLog = computed(() => (debug.value.prints || [])
+  .map((entry) => `[${entry.step || "打印"}] ${entry.label} = ${entry.value}`)
+  .join("\n"));
+
+function toggleExpand(itemKey: string) {
+  const next = new Set(expanded.value);
+  if (next.has(itemKey)) next.delete(itemKey);
+  else next.add(itemKey);
+  expanded.value = next;
+}
+
+/** 后端把实际值/期望值存成文本：对象/数组的 JSON 缩进展示，标量原样显示（避免 "12.0" 被解析成 12）。 */
+function readable(value: unknown): unknown {
+  if (typeof value !== "string" || !/^[[{]/.test(value.trim())) return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+/** 测试项完整数据：实际值、期望值、断言明细——失败信息里被省略的内容在这里看全。 */
+function itemDetail(item: RunItem): string {
+  return JSON.stringify({
+    实际值: readable(item.actual),
+    期望值: readable(item.expected),
+    断言: item.assertions,
+    打印: item.prints?.length ? item.prints : undefined,
+  }, null, 2);
+}
 
 async function start() {
   const value = sn.value.trim() || `DEBUG-${Date.now().toString(36).toUpperCase()}`;
@@ -116,7 +164,7 @@ onUnmounted(stopPolling);
 </script>
 
 <template>
-  <AppModal :open="open" width="640px" @close="close">
+  <AppModal :open="open" width="760px" @close="close">
     <div class="card-header">
       <div><span class="eyebrow">STEP DEBUG</span><h2>单步调试</h2></div>
       <button class="modal-close" aria-label="关闭" @click="close">×</button>
@@ -124,6 +172,7 @@ onUnmounted(stopPolling);
 
     <div v-if="!inSession" class="debug-setup">
       <p class="debug-tip">调试以当前<b>已保存</b>的流程版本运行：不生成报告、不计复测次数。勾选断点测试项；开始后流程先停在第一个测试项前，用「单步 / 继续 / 中止」控制执行。</p>
+      <p class="debug-tip">想看某个变量的值：在测试项里加一个「打印变量」动作，填 ${变量名}，放在断言<b>之前</b>。执行时结果会显示在“打印输出”里；全部变量在“变量快照”里查看。</p>
       <div class="field"><label for="debug-sn">调试 SN</label><input id="debug-sn" v-model="sn" placeholder="DEBUG-001" maxlength="128"></div>
       <div class="debug-breakpoints">
         <label>断点测试项（在执行到该项前暂停）</label>
@@ -145,16 +194,51 @@ onUnmounted(stopPolling);
       <div class="debug-banner" :class="banner.className">{{ banner.text }}</div>
       <ol class="debug-steps">
         <li v-for="item in run?.items || []" :key="item.item_id" :class="{ paused: item.item_id === debug.paused_at && paused }">
-          <span class="debug-bp-dot" :class="{ on: debug.breakpoints?.includes(item.item_id!) }" />
-          <span class="debug-step-name">{{ item.name }}</span>
-          <StatusBadge :status="item.status" />
-          <small>{{ item.message || "" }}</small>
+          <span class="debug-bp-dot" :class="{ on: debug.breakpoints?.includes(item.item_id || '') }" />
+          <div class="debug-step-body">
+            <div class="debug-step-head">
+              <span class="debug-step-name">{{ item.name }}</span>
+              <StatusBadge :status="item.status" />
+              <small v-if="item.duration_ms">{{ formatDuration(item.duration_ms) }}</small>
+            </div>
+            <p
+              v-if="item.message"
+              class="debug-step-message"
+              :class="{ fail: item.status === 'FAIL', clamped: !expanded.has(item.item_id || '') && item.message.length > 160 }"
+            >{{ item.message }}</p>
+            <button
+              v-if="item.message && item.message.length > 160"
+              type="button"
+              class="text-button debug-expand"
+              @click="toggleExpand(item.item_id || '')"
+            >{{ expanded.has(item.item_id || '') ? "收起" : "展开全部" }}</button>
+            <ul v-if="item.prints?.length" class="debug-prints">
+              <li v-for="(entry, index) in item.prints" :key="index">
+                <span class="debug-print-label">{{ entry.label }}</span> = <span class="debug-print-value">{{ entry.value }}</span>
+                <small v-if="(item.attempts || 0) > 1 && entry.attempt">第 {{ entry.attempt }} 次</small>
+              </li>
+            </ul>
+            <details v-if="['PASS', 'FAIL'].includes(item.status) && (item.assertions?.length || item.actual || item.expected)" class="debug-detail">
+              <summary class="text-button">完整数据（实际值 / 期望值 / 断言）</summary>
+              <pre class="code-view">{{ itemDetail(item) }}</pre>
+            </details>
+          </div>
         </li>
       </ol>
-      <div class="debug-vars">
-        <label>变量快照（暂停时更新）</label>
-        <pre class="code-view">{{ JSON.stringify(paused ? debug.variables || {} : {}, null, 2) }}</pre>
+
+      <div class="debug-panel">
+        <label>{{ variablesTitle }}</label>
+        <pre v-if="hasVariables" class="code-view">{{ JSON.stringify(debug.variables, null, 2) }}</pre>
+        <p v-else class="debug-empty">暂无变量</p>
+        <small class="debug-hint">取值方法：设备操作 / 收发动作的「结果保存为」会把结果存成变量；最近一次设备结果固定是 last_response，取某个字段写 ${last_response.state} 这样的路径。</small>
       </div>
+
+      <div class="debug-panel">
+        <label>打印输出（「打印变量」动作）</label>
+        <pre v-if="debug.prints?.length" class="code-view debug-print-log">{{ printLog }}</pre>
+        <p v-else class="debug-empty">还没有打印输出：在测试项的断言之前加一个「打印变量」动作，填 ${变量名}</p>
+      </div>
+
       <div class="form-actions">
         <button class="btn btn-primary" :disabled="!paused" @click="command('continue')">继续</button>
         <button class="btn btn-secondary" :disabled="!paused" @click="command('step')">单步</button>
@@ -167,8 +251,9 @@ onUnmounted(stopPolling);
 
 <style scoped>
 .debug-setup, .debug-session { padding: 16px 18px 18px; }
-.debug-tip { margin-bottom: 14px; color: var(--text-2); font-size: 12.5px; line-height: 1.7; }
+.debug-tip { margin-bottom: 10px; color: var(--text-2); font-size: 12.5px; line-height: 1.7; }
 .debug-setup .field { margin-bottom: 14px; }
+.debug-breakpoints { margin-top: 14px; }
 .debug-breakpoints > label { display: block; margin-bottom: 6px; color: var(--text-2); font-size: 12px; font-weight: 600; }
 .debug-breakpoint-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); padding: 6px; }
 .debug-breakpoint-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; font-size: 13px; cursor: pointer; }
@@ -181,11 +266,34 @@ onUnmounted(stopPolling);
 .debug-banner.paused { background: var(--warning-soft); color: var(--warning); }
 .debug-banner.pass { background: var(--pass-soft); color: var(--pass); }
 .debug-banner.fail { background: var(--fail-soft); color: var(--fail); }
-.debug-steps { margin: 0 0 12px; padding: 0; list-style: none; max-height: 260px; overflow-y: auto; }
-.debug-steps li { display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-bottom: 1px solid var(--border); font-size: 13px; }
-.debug-steps li.paused { background: var(--warning-soft); }
-.debug-steps li small { color: var(--text-3); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 测试项列表：名称 + 状态 + 完整结果信息（长信息默认 3 行，可展开）+ 打印值 + 可展开的完整数据 */
+.debug-steps { margin: 0 0 12px; padding: 0; list-style: none; max-height: 300px; overflow-y: auto; }
+.debug-steps > li { display: flex; align-items: flex-start; gap: 9px; padding: 8px 9px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.debug-steps > li.paused { background: var(--warning-soft); }
+.debug-steps > li > .debug-bp-dot { margin-top: 6px; }
+.debug-step-body { flex: 1; min-width: 0; }
+.debug-step-head { display: flex; align-items: center; gap: 9px; }
+.debug-step-head small { margin-left: auto; color: var(--text-3); font-size: 11px; }
 .debug-step-name { flex: none; font-weight: 600; }
-.debug-vars label { display: block; margin-bottom: 5px; color: var(--text-2); font-size: 12px; font-weight: 600; }
-.debug-vars .code-view { max-height: 180px; }
+.debug-step-message { margin: 4px 0 0; color: var(--text-3); font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; }
+.debug-step-message.fail { color: var(--fail); }
+.debug-step-message.clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.debug-expand { margin-top: 2px; font-size: 11.5px; }
+.debug-prints { margin: 6px 0 0; padding: 0; list-style: none; }
+.debug-prints li { padding: 3px 8px; border-radius: 5px; background: var(--surface-2); font: 11.5px/1.5 var(--mono); word-break: break-all; }
+.debug-prints li + li { margin-top: 3px; }
+.debug-prints li small { margin-left: 8px; color: var(--text-3); font-size: 11px; }
+.debug-print-label { color: var(--text-2); }
+.debug-print-value { color: var(--primary-strong); }
+.debug-detail { margin-top: 5px; }
+.debug-detail .code-view { max-height: 260px; margin-top: 4px; overflow: auto; }
+
+/* 变量快照与打印输出面板 */
+.debug-panel { margin-bottom: 12px; }
+.debug-panel > label { display: block; margin-bottom: 5px; color: var(--text-2); font-size: 12px; font-weight: 600; }
+.debug-panel .code-view { max-height: 200px; overflow: auto; }
+.debug-print-log { white-space: pre-wrap; word-break: break-all; }
+.debug-empty { margin: 0; padding: 10px 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius); color: var(--text-3); font-size: 12px; line-height: 1.6; }
+.debug-hint { display: block; margin-top: 6px; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
 </style>

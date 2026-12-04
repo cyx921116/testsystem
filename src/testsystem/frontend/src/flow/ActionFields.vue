@@ -220,6 +220,19 @@ function openPicker(spec: CarveraParamSpec) {
     <label class="pilot-field"><span>十进制数值 / 文本 / 变量</span><input :value="String(action.value ?? '')" @input="update({ value: decimalOrText(inputValue($event)) })"></label>
   </template>
 
+  <template v-if="action.type === 'print'">
+    <label class="pilot-field">
+      <span>变量 / 表达式</span>
+      <input :value="String(action.value ?? '')" @input="update({ value: inputValue($event) })">
+      <small class="pilot-field-hint">填 ${变量名}（如 ${version}、${last_response.state}）或变量路径（version）；也可以写“状态=${state}”这样的混排文本。变量不存在时会明确提示“未定义的变量”。</small>
+      <small class="pilot-field-hint">打印不影响判定，结果随测试项保存：单步调试弹窗的“打印输出”和报告里都能看到。想看断言时的值，把打印放在断言<b>之前</b>——断言失败会中断后面的动作。</small>
+    </label>
+    <label class="pilot-field">
+      <span>显示名（可选）</span>
+      <input :value="String(action.label ?? '')" maxlength="64" placeholder="不填则显示表达式本身" @input="update({ label: inputValue($event) })">
+    </label>
+  </template>
+
   <AssertionFields v-if="action.type === 'assert'" :value="assertion" @change="(value) => emit('change', { ...value, type: 'assert' })" />
 
   <label v-if="action.type === 'sleep'" class="pilot-field">

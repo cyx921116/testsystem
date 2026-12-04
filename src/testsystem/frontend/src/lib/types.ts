@@ -69,6 +69,15 @@ export interface ReportSummary {
   summary: { passed: number; failed: number; total: number };
 }
 
+/** “打印变量”动作的输出（随测试项保存，进入报告）：label 为显示名或表达式原文，value 为执行到该动作时的值。 */
+export interface RunPrint {
+  label: string;
+  value: string;
+  attempt?: number;
+  /** 仅调试状态里带：打印所属的测试项名称 */
+  step?: string;
+}
+
 export interface RunItem {
   item_id?: string;
   node_id?: string;
@@ -80,6 +89,7 @@ export interface RunItem {
   duration_ms?: number;
   attempts?: number;
   assertions?: unknown[];
+  prints?: RunPrint[];
   path?: string;
   iteration?: number;
 }
@@ -89,7 +99,12 @@ export interface DebugState {
   paused_at?: string;
   mode?: string;
   breakpoints?: string[];
+  /** 最近一次变量快照：暂停时为该测试项执行前的变量，测试项执行后刷新为执行后的值 */
   variables?: Record<string, unknown>;
+  /** “打印变量”动作的累计输出 */
+  prints?: RunPrint[];
+  /** 调试运行已结束（快照与打印输出仍保留，可继续查看） */
+  finished?: boolean;
 }
 
 export interface TestRun {

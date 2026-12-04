@@ -3,7 +3,7 @@
 import { ref, watch } from "vue";
 import { api } from "../lib/api";
 import { displayValue, formatDuration, formatTime, mesStatusText } from "../lib/format";
-import type { ReportDetail } from "../lib/types";
+import type { ReportDetail, RunItem } from "../lib/types";
 import { closeReport, modals } from "../stores/modals";
 import { session } from "../stores/session";
 import { toast } from "../stores/toast";
@@ -54,6 +54,13 @@ function summaryFields(r: ReportDetail): [string, string][] {
     ["总耗时", formatDuration(r.duration_ms)],
     ["结果统计", `${r.summary.passed} PASS / ${r.summary.failed} FAIL`],
   ];
+}
+
+/** “打印变量”动作的输出：一行一条“显示名 = 值”，重试时注明第几次。 */
+function printLines(item: RunItem): string {
+  return (item.prints || [])
+    .map((entry) => `${entry.label} = ${entry.value}${(item.attempts || 0) > 1 && entry.attempt ? `（第 ${entry.attempt} 次）` : ""}`)
+    .join("\n");
 }
 
 /** 上传/重试上传报告到 MES，成功后刷新并通知父页面。 */
@@ -120,6 +127,10 @@ function printReport() {
                 <td>
                   <span class="sn-primary">{{ item.name }}</span>
                   <span class="sn-secondary">{{ item.message || "" }}</span>
+                  <details v-if="item.prints?.length">
+                    <summary class="text-button">打印内容（{{ item.prints.length }} 条）</summary>
+                    <pre class="assertion-detail">{{ printLines(item) }}</pre>
+                  </details>
                   <details v-if="item.assertions?.length">
                     <summary class="text-button">断言明细</summary>
                     <pre class="assertion-detail">{{ JSON.stringify(item.assertions, null, 2) }}</pre>

@@ -155,6 +155,8 @@ class ControlFlowRunner:
         actual: Any = None
         expected: Any = None
         assertions: list[dict[str, Any]] = []
+        # 本测试项全部尝试的“打印变量”输出（与 v1 执行器一致，重试时逐次累计）
+        item_prints: list[dict[str, Any]] = []
         attempts = 0
         for attempt in range(1, int(step["retries"]) + 2):
             attempts = attempt
@@ -162,6 +164,7 @@ class ControlFlowRunner:
                 actual, expected, assertions = self.service._execute_actions(
                     step, context, protocols, flashers,
                     self.service._flash_progress(self.run["id"], path), path,
+                    prints=item_prints, attempt=attempt,
                 )
                 final_status = "PASS"
                 final_message = "测试通过"
@@ -180,7 +183,7 @@ class ControlFlowRunner:
         duration = round((time.monotonic() - monotonic_start) * 1000)
         self.db.execute(
             "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "
-            "details_json = ?, finished_at = ?, duration_ms = ? WHERE run_id = ? AND item_id = ?",
+            "details_json = ?, finished_at = ?, duration_ms = ?, prints_json = ? WHERE run_id = ? AND item_id = ?",
             (
                 final_status,
                 _text(expected),
@@ -190,6 +193,7 @@ class ControlFlowRunner:
                 json_dumps(assertions),
                 utc_now(),
                 duration,
+                json_dumps(item_prints),
                 self.run["id"],
                 path,
             ),

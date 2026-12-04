@@ -14,6 +14,7 @@ function actionSummary(action: Action): string {
   if (action.type === "assert") return `${String(action.actual ?? "")} ${String(action.operator)} ${String(action.expected ?? "")}`;
   if (action.type === "execute") return String(action.operation ?? "");
   if (action.type === "set") return `${String(action.variable)} = ${String(action.value)}`;
+  if (action.type === "print") return `${String(action.label || action.value || "")}`;
   if (action.type === "sleep") return `${String(action.duration_ms)} ms`;
   if (action.type === "flash") return `烧录 ${String(action.firmware || "未选择固件")}`;
   return String(action.save_as ?? action.type);

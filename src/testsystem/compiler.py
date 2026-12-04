@@ -26,8 +26,8 @@ SUPPORTED_PROTOCOLS = {
     "jlink",
     "carvera",
 }
-# 动作类型：收发/执行设备操作/变量赋值/断言/延时/固件烧录
-ACTION_TYPES = {"request", "send", "receive", "execute", "set", "assert", "sleep", "flash"}
+# 动作类型：收发/执行设备操作/变量赋值/断言/延时/固件烧录/打印变量
+ACTION_TYPES = {"request", "send", "receive", "execute", "set", "assert", "sleep", "flash", "print"}
 # 断言操作符（assert 动作的判定方式）
 ASSERT_OPERATORS = {
     "equals",
@@ -202,6 +202,12 @@ def _validate_action(action: Any, path: str, errors: list[str]) -> None:
                 errors.append(f"{path}.expected 正则无效：{exc}")
     elif action_type == "sleep":
         _number(action.get("duration_ms"), f"{path}.duration_ms", errors, 0, 60000)
+    elif action_type == "print":
+        # 打印变量：value 填 ${变量名} 或变量路径（也可是固定值）；label 为可选的显示名
+        if action.get("value") is None or action.get("value") == "":
+            errors.append(f"{path}.value 不能为空（填 ${{变量名}} 或变量路径）")
+        if not isinstance(action.get("label", ""), str):
+            errors.append(f"{path}.label 必须是文本")
     elif action_type == "flash":
         firmware = action.get("firmware")
         if not isinstance(firmware, str) or not firmware.strip():

@@ -9,13 +9,13 @@ export const protocolSymbols: Record<string, string> = {
 /** 动作类型 → 中文名。 */
 export const actionLabels: Record<string, string> = {
   request: "发送并等待响应", send: "仅发送", receive: "等待接收", execute: "设备操作",
-  set: "设置变量", assert: "结果断言", sleep: "延时等待", flash: "固件烧录",
+  set: "设置变量", assert: "结果断言", sleep: "延时等待", flash: "固件烧录", print: "打印变量",
 };
 
 /** 动作类型 → 节点角标缩写。 */
 export const actionSymbols: Record<string, string> = {
   request: "REQ", send: "TX", receive: "RX", execute: "EXE",
-  set: "SET", assert: "IF", sleep: "WAIT", flash: "FLASH",
+  set: "SET", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
 };
 
 /** 断言操作符 → 中文名。 */

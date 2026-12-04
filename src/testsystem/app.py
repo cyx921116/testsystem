@@ -323,6 +323,7 @@ def _run(run_id: str) -> dict[str, Any]:
                 "message": item["message"],
                 "attempts": item["attempts"],
                 "assertions": json.loads(item["details_json"]),
+                "prints": json.loads(item["prints_json"]),
                 "started_at": item["started_at"],
                 "finished_at": item["finished_at"],
                 "duration_ms": item["duration_ms"],

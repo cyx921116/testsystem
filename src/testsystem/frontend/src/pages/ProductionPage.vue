@@ -451,6 +451,10 @@ onUnmounted(() => {
                 <td>
                   {{ item.name }}
                   <span v-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message">{{ item.message }}</span>
+                  <details v-if="item.prints?.length" class="item-prints">
+                    <summary class="text-button">打印（{{ item.prints.length }} 条）</summary>
+                    <pre>{{ item.prints.map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
+                  </details>
                 </td>
                 <td :title="displayValue(item.actual)">{{ displayValue(item.actual) }}</td>
                 <td>{{ displayValue(item.expected) }}</td>
@@ -629,6 +633,8 @@ onUnmounted(() => {
 .test-table td { font-size: 12.5px; }
 .test-table td:nth-child(3) { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-message { display: block; color: var(--fail); font-size: 11.5px; }
+/* “打印变量”动作的输出：默认收起，点开看每条“显示名 = 值” */
+.item-prints pre { max-height: 160px; overflow: auto; margin: 4px 0 0; padding: 6px 8px; background: var(--surface-3); border-radius: 6px; font: 11px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
 /* 测试项行底色：结果语义色 7% 透明叠加，保持整表对齐可读 */
 .row-pass { background: color-mix(in srgb, var(--pass) 7%, transparent); }
 .row-fail { background: color-mix(in srgb, var(--fail) 7%, transparent); }

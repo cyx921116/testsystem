@@ -22,7 +22,7 @@ from typing import Any
 from .database import DEFAULT_FLASHER_CONFIG, Database
 from .flasher import FlashError, build_flash_record, create_flasher
 from .protocols import BaseProtocol, ProtocolError, create_protocol
-from .utils import json_dumps, new_id, render_template, resolve_value, utc_now
+from .utils import json_dumps, new_id, render_template, resolve_path, resolve_value, utc_now
 
 
 class StepFailure(RuntimeError):
@@ -52,6 +52,8 @@ class _DebugSession:
 
     mode 初始为 step（起步即暂停，从第一个测试项开始单步）；
     暂停时保存变量快照供前端展示，命令由 API 线程写入后 event 唤醒执行线程。
+    变量快照在每个测试项执行后也会刷新（断言失败时才能看到执行后的值）；
+    prints 累计“打印变量”动作的输出，随调试状态返回给弹窗。
     """
 
     def __init__(self, breakpoints: list[str]):
@@ -62,6 +64,7 @@ class _DebugSession:
         self.command: str | None = None
         self.paused_at: str | None = None
         self.variables: dict[str, Any] = {}
+        self.prints: list[dict[str, Any]] = []
 
 
 def _safe_snapshot(context: dict[str, Any]) -> dict[str, Any]:
@@ -82,6 +85,49 @@ def _text(value: Any) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False)
     return str(value)
+
+
+#: 单条打印文本的保存上限：超长响应只保留开头，避免整段数据写进数据库和调试面板
+PRINT_MAX_CHARS = 4000
+#: 调试结束后仍保留最终调试状态（变量快照、打印输出）的运行个数，超出淘汰最早的
+DEBUG_HISTORY_LIMIT = 32
+# ${...} 占位符：与 utils.render_template 的模板语法一致
+_PLACEHOLDER = re.compile(r"\$\{([^{}]+)\}")
+
+
+def _display(value: Any) -> str:
+    """打印值的展示文本：对象/数组转 JSON，布尔与空值按 JSON 写法（true/false/null），其余按文本。"""
+    if value is None or isinstance(value, (dict, list, bool)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    return str(value)
+
+
+def _resolve_print(action: dict[str, Any], context: dict[str, Any]) -> str:
+    """打印动作的取值文本。
+
+    与断言取值同一套规则：${变量} / 裸变量路径按变量取值（对象整体打印为 JSON），混排文本逐个替换。
+    ${} 里写了不存在的变量时明确标注“未定义的变量”——打印的目的就是确认变量到底有没有值，
+    留白或原样显示占位符都会让人误以为变量存在。
+    """
+    value = action.get("value")
+    missing: list[str] = []
+    if isinstance(value, str):
+        if "${" in value:
+            for match in _PLACEHOLDER.finditer(value):
+                try:
+                    resolve_path(context, match.group(1).strip())
+                except KeyError:
+                    missing.append(match.group(1).strip())
+            value = render_template(value, context)
+        else:
+            # 裸变量路径（如 last_response.state）能取到就按变量取值，否则按普通文本打印
+            value = resolve_value(value, context)
+    text = _display(value)
+    if missing:
+        text = f"{text}（未定义的变量：{'、'.join(dict.fromkeys(missing))}）"
+    if len(text) > PRINT_MAX_CHARS:
+        text = f"{text[:PRINT_MAX_CHARS]}…（共 {len(text)} 字符，已截断）"
+    return text
 
 
 def _elapsed_ms(started_at: str) -> int:
@@ -134,6 +180,8 @@ class TestExecutor:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="production-test")
         # 进行中的调试会话（run_id → 会话）；仅 v1 步骤式流程支持
         self.debug_sessions: dict[str, _DebugSession] = {}
+        # 已结束的调试运行的最终状态（run_id → 状态字典），调试结束后弹窗仍可查看变量与打印输出
+        self.debug_history: dict[str, dict[str, Any]] = {}
         self._debug_lock = threading.Lock()
 
     def submit(self, run_id: str) -> None:
@@ -156,17 +204,41 @@ class TestExecutor:
             return True
 
     def debug_state(self, run_id: str) -> dict[str, Any] | None:
-        """调试状态（暂停位置/模式/断点/变量快照）；非调试运行返回 None。"""
-        session = self.debug_sessions.get(run_id)
-        if session is None:
-            return None
-        return {
-            "paused": session.paused_at is not None,
-            "paused_at": session.paused_at,
+        """调试状态（暂停位置/模式/断点/最近一次变量快照/打印输出）；非调试运行返回 None。
+
+        运行进行中取活动会话；运行结束后取保留的最终状态（finished=True），
+        所以断言失败导致调试结束时，弹窗里仍能看到最后一个测试项执行后的变量。
+        """
+        with self._debug_lock:
+            session = self.debug_sessions.get(run_id)
+            if session is None:
+                return self.debug_history.get(run_id)
+            return {
+                "paused": session.paused_at is not None,
+                "paused_at": session.paused_at,
+                "mode": session.mode,
+                "breakpoints": sorted(session.breakpoints),
+                # 暂停时为该测试项执行前的变量；测试项执行后立即刷新为执行后的值
+                "variables": dict(session.variables),
+                "prints": [dict(entry) for entry in session.prints],
+                "finished": False,
+            }
+
+    def _remember_debug(self, run_id: str, session: _DebugSession) -> None:
+        """缓存已结束的调试会话最终状态（最多 DEBUG_HISTORY_LIMIT 个运行，超出淘汰最早的）。"""
+        state = {
+            "paused": False,
+            "paused_at": None,
             "mode": session.mode,
             "breakpoints": sorted(session.breakpoints),
-            "variables": session.variables if session.paused_at is not None else {},
+            "variables": dict(session.variables),
+            "prints": [dict(entry) for entry in session.prints],
+            "finished": True,
         }
+        with self._debug_lock:
+            self.debug_history[run_id] = state
+            while len(self.debug_history) > DEBUG_HISTORY_LIMIT:
+                del self.debug_history[next(iter(self.debug_history))]
 
     def _debug_checkpoint(self, session: _DebugSession, run_id: str, step: dict[str, Any], context: dict[str, Any]) -> None:
         """测试项执行前的调试检查点：命中断点或单步模式时暂停，等待调试命令。"""
@@ -294,16 +366,21 @@ class TestExecutor:
         flashers: dict[str, Any] | None = None,
         on_progress: Any = None,
         item_path: str = "",
+        prints: list[dict[str, Any]] | None = None,
+        attempt: int = 1,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         """顺序执行一个测试项的全部动作，返回（最后值, 期望值, 断言明细）。
 
         每个动作前检查测试项级超时；通讯响应存入 last_response 与 save_as 变量
         供后续动作/断言用 ${} 引用；断言失败立即抛 StepFailure 中断本测试项。
+        prints 由调用方传入，收集“打印变量”动作的输出（带第几次尝试）：动作一执行
+        就写入列表，所以后面的断言失败时，之前打印的内容仍然保留。
         """
         started = time.monotonic()
         last_value: Any = None
         last_expected: Any = None
         assertions: list[dict[str, Any]] = []
+        output = prints if prints is not None else []
         for action in step["actions"]:
             elapsed_ms = (time.monotonic() - started) * 1000
             remaining_ms = int(step["timeout_ms"]) - elapsed_ms
@@ -330,6 +407,14 @@ class TestExecutor:
                 continue
             if action_type == "set":
                 context[action["variable"]] = render_template(action.get("value"), context)
+                continue
+            if action_type == "print":
+                # 打印变量：不改变任何判定，只把变量当前的值记到测试项和调试面板
+                output.append({
+                    "label": str(action.get("label") or action.get("value") or "")[:64],
+                    "value": _resolve_print(action, context),
+                    "attempt": attempt,
+                })
                 continue
             if action_type == "flash":
                 result = self._execute_flash(
@@ -417,7 +502,10 @@ class TestExecutor:
                 (str(exc), run_id),
             )
         finally:
-            self.debug_sessions.pop(run_id, None)
+            session = self.debug_sessions.pop(run_id, None)
+            if session is not None:
+                # 调试结束：保留最终的变量快照与打印输出，弹窗在运行结束后仍可查看
+                self._remember_debug(run_id, session)
             # 关闭本次运行打开的所有硬件连接（正常/异常路径都要释放）
             for protocol in protocols.values():
                 try:
@@ -474,8 +562,6 @@ class TestExecutor:
                 )
                 continue
 
-            item_started = utc_now()
-            monotonic_start = time.monotonic()
             self.db.execute(
                 "UPDATE test_runs SET current_item = ? WHERE id = ?",
                 (step["id"], run_id),
@@ -484,6 +570,9 @@ class TestExecutor:
             if session is not None:
                 # 调试检查点：命中断点或单步模式时在此暂停，等待继续/单步/中止命令
                 self._debug_checkpoint(session, run_id, step, context)
+            # 计时从调试暂停结束、测试项真正开始执行算起：暂停等待的时间不计入耗时
+            item_started = utc_now()
+            monotonic_start = time.monotonic()
             self.db.execute(
                 "UPDATE test_items SET status = 'RUNNING', started_at = ?, message = ? WHERE run_id = ? AND item_id = ?",
                 (item_started, "正在测试", run_id, step["id"]),
@@ -493,13 +582,16 @@ class TestExecutor:
             actual: Any = None
             expected: Any = None
             assertions: list[dict[str, Any]] = []
+            # 本测试项全部尝试的打印输出（重试时逐次累计，带第几次尝试）
+            item_prints: list[dict[str, Any]] = []
             max_attempts = int(step["retries"]) + 1
             attempts = 0
             for attempt in range(1, max_attempts + 1):
                 attempts = attempt
                 try:
                     actual, expected, assertions = self._execute_actions(
-                        step, context, protocols, flashers, self._flash_progress(run_id, step["id"]), step["id"]
+                        step, context, protocols, flashers, self._flash_progress(run_id, step["id"]), step["id"],
+                        prints=item_prints, attempt=attempt,
                     )
                     final_status = "PASS"
                     final_message = "测试通过"
@@ -518,7 +610,7 @@ class TestExecutor:
             duration = round((time.monotonic() - monotonic_start) * 1000)
             self.db.execute(
                 "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "
-                "details_json = ?, finished_at = ?, duration_ms = ? WHERE run_id = ? AND item_id = ?",
+                "details_json = ?, finished_at = ?, duration_ms = ?, prints_json = ? WHERE run_id = ? AND item_id = ?",
                 (
                     final_status,
                     _text(expected),
@@ -528,10 +620,16 @@ class TestExecutor:
                     json_dumps(assertions),
                     utc_now(),
                     duration,
+                    json_dumps(item_prints),
                     run_id,
                     step["id"],
                 ),
             )
+            if session is not None:
+                # 调试：测试项执行后刷新变量快照并累计打印输出——断言失败、运行就此结束时
+                # 弹窗里看到的是执行后的变量，而不是执行前的旧快照或空对象
+                session.variables = _safe_snapshot(context)
+                session.prints.extend({**entry, "step": step["name"]} for entry in item_prints)
             if final_status == "FAIL" and step["on_fail"] == "stop":
                 stop_remaining = True
 
@@ -566,6 +664,8 @@ class TestExecutor:
                     "message": row["message"],
                     "attempts": row["attempts"],
                     "assertions": json.loads(row["details_json"]),
+                    # “打印变量”动作的输出：报告里保留测试时各变量的实际取值，便于追溯
+                    "prints": json.loads(row["prints_json"]),
                     "started_at": row["started_at"],
                     "finished_at": row["finished_at"],
                     "duration_ms": row["duration_ms"],

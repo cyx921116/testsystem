@@ -8,7 +8,7 @@ export type NodeType = "test" | "condition" | "parallel" | "loop" | "subflow";
 /** 路径：从流程定义根到目标值的键/下标序列（不可变更新用）。 */
 export type Path = Array<string | number>;
 
-/** 动作（request/send/receive/execute/set/assert/sleep/flash），字段随类型而异。 */
+/** 动作（request/send/receive/execute/set/assert/sleep/flash/print），字段随类型而异。 */
 export interface Action {
   type: string;
   [key: string]: unknown;
@@ -102,6 +102,7 @@ export const actionLabels: Record<string, string> = {
   assert: "结果断言",
   sleep: "延时等待",
   flash: "固件烧录",
+  print: "打印变量",
 };
 
 /** 断言操作符 → 中文名。 */

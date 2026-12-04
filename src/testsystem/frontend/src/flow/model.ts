@@ -31,6 +31,7 @@ export function createAction(type: string, protocol?: string): Action {
     assert: { type, actual: "${response}", operator: "equals", expected: "PASS" },
     sleep: { type, duration_ms: 500 },
     flash: { type, firmware: "", target: "", save_as: "flash_result", options: { erase: true, verify: true, reset: true, timeout_ms: 60000 } },
+    print: { type, value: "${last_response}", label: "" },
   };
   return clone(defaults[type] || defaults.request);
 }
