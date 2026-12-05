@@ -10,6 +10,8 @@ node_modules/
 .vscode/
 data/
 dist/
+# PyInstaller 的工作目录（构建脚本会清理，发布包在 dist/ 下）
+build/
 *.db
 *.db-shm
 *.db-wal

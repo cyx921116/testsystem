@@ -1,18 +1,30 @@
-"""应用入口与启动辅助：PID 文件管理、残留服务进程的端口释放。
+"""应用入口与启动辅助：配置、PID 文件管理、残留服务进程的端口释放、命令行恢复备份与自检。
 
 直接运行 ``python src/main.py``（或 ``python -m testsystem``）时由 ``main()`` 启动 uvicorn。
-考虑到生产工作站常被直接断电/关窗，端口可能被上次异常退出的进程占用，
-启动前会按 PID 文件与端口监听记录找到残留的 python 进程并结束它（仅限 python 进程，
-避免误杀其他程序）；无法确认归属时给出明确的手动处理提示并退出。
+考虑到生产工作站常被直接断电/关窗，端口可能被上次异常退出的进程占用：启动前先用健康检查
+分辨“上次的服务还活着”与“残留进程”——前者不重复启动，后者确认是本系统的进程后结束它；
+无法确认归属时给出明确的手动处理提示并退出，不会误杀其他程序。
+
+命令行：``testsystem``（启动服务）；``--restore <备份文件>``（恢复数据，服务须已停止）；
+``--check``（自检后退出，不启动服务）；``--config <文件>``、``--host``、``--port``、``--data-dir``、
+``--log-level`` 临时覆盖配置（优先级见 config.py）。
 """
 from __future__ import annotations
 
+import argparse
+import json
+import logging
+import multiprocessing
 import os
 import signal
 import socket
 import subprocess
+import sys
 import time
+import urllib.request
 from pathlib import Path
+
+from . import config
 
 _PID_FILE_NAME = "testsystem.pid"
 _STILL_ACTIVE = 259  # Windows GetExitCodeProcess 的“仍在运行”退出码
@@ -20,12 +32,8 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
 def _data_dir() -> Path:
-    """数据目录：默认 ``<启动时工作目录>/data``，可用 TESTSYSTEM_DATA_DIR 环境变量统一指定。
-
-    注意：从项目根目录与从 src 目录启动会得到不同的数据目录（数据库也随之不同），
-    部署时应固定启动目录或显式设置 TESTSYSTEM_DATA_DIR。
-    """
-    return Path(os.getenv("TESTSYSTEM_DATA_DIR", str(Path.cwd() / "data")))
+    """数据目录（数据库、PID 文件、固件仓、日志所在）：由 config.data_dir() 统一决定。"""
+    return config.data_dir()
 
 
 def _pid_file() -> Path:
@@ -145,8 +153,13 @@ def _parse_netstat_pids(output: str, port: int) -> list[int]:
     return sorted(pids)
 
 
+def _parse_lsof_pids(output: str) -> list[int]:
+    """解析 Linux/macOS 的 lsof -tiTCP:<端口> -sTCP:LISTEN 输出（每行一个 PID）。"""
+    return sorted({int(token) for token in output.split() if token.isdigit()})
+
+
 def _listening_pids(port: int) -> list[int]:
-    """列出正在监听指定端口的进程 PID：Windows 用 netstat，其他系统用 lsof。"""
+    """列出正在监听指定端口的进程 PID：Windows 用 netstat，其他系统用 lsof（没装 lsof 时返回空列表）。"""
     if os.name == "nt":
         command = ["netstat", "-ano"]
     else:
@@ -157,7 +170,7 @@ def _listening_pids(port: int) -> list[int]:
         return []
     if os.name == "nt":
         return _parse_netstat_pids(result.stdout, port)
-    return sorted({int(token) for token in result.stdout.split() if token.isdigit()})
+    return _parse_lsof_pids(result.stdout)
 
 
 def _terminate(pid: int) -> bool:
@@ -174,24 +187,86 @@ def _terminate(pid: int) -> bool:
     return False
 
 
-def _release_stale_server(host: str, port: int) -> None:
-    """启动前端口被占用时，尝试识别并结束上次残留的 python 服务进程。
+def _probe_host(host: str) -> str:
+    """健康检查用的地址：通配地址改用回环地址，IPv6 字面量加方括号。"""
+    if host in {"0.0.0.0", "::"}:
+        return "[::1]" if ":" in host else "127.0.0.1"
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
-    只结束“镜像名含 python”的进程（PID 文件记录的优先，其次端口监听者）；
-    占用者不是 python 或结束后端口仍不释放时，抛出带手动处理命令的 SystemExit。
+
+def _probe_running_service(host: str, port: int) -> bool:
+    """端口上是否有一个正常应答健康检查的本系统服务（说明上次的服务还活着，不是残留进程）。"""
+    url = f"http://{_probe_host(host)}:{port}/api/health"
+    try:
+        with urllib.request.urlopen(url, timeout=3) as response:
+            payload = json.loads(response.read(4096))
+            return response.status == 200 and payload.get("service") == "testsystem" and payload.get("status") == "ok"
+    except (OSError, ValueError):
+        return False
+
+
+def _process_command_line(pid: int) -> str:
+    """取进程的命令行（判断是不是本系统的服务进程用）；取不到返回空串。"""
+    if pid <= 0:
+        return ""
+    try:
+        if os.name == "nt":
+            command = [
+                "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+            ]
+        else:
+            command = ["ps", "-o", "args=", "-p", str(int(pid))]
+        result = subprocess.run(command, capture_output=True, text=True, errors="ignore", timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return (result.stdout or "").strip()
+
+
+#: 源码运行时，服务进程命令行里一定带有的标记（python src/main.py / uv run testsystem / uvicorn testsystem.app…）
+_SOURCE_MARKERS = ("testsystem", "src/main.py", "src\\main.py")
+
+
+def _is_our_process(pid: int) -> bool:
+    """进程是不是本系统的服务进程。
+
+    打包成 exe 后按文件名认（解包运行的子进程与本程序同名）；源码运行时要求是 python，
+    且命令行里带本项目的入口——只凭“是 python”就结束，会误杀占用同一端口的其他 Python 服务。
+    """
+    image = _process_image(pid)
+    name = Path(image).name.lower()
+    if getattr(sys, "frozen", False):
+        return bool(name) and name == Path(sys.executable).name.lower()
+    if "python" not in name:
+        return False
+    command = _process_command_line(pid).lower()
+    return any(marker in command for marker in _SOURCE_MARKERS)
+
+
+def _release_stale_server(host: str, port: int) -> None:
+    """启动前端口被占用时的处理，分三种情况：
+
+    1. 占用者能正常应答本系统的健康检查——上一次启动的服务还在运行：不重复启动，提示后退出
+       （以前会把还在跑的那个直接结束掉，正在执行的测试和老化的通道会跟着中断）；
+    2. 占用者能确认是本系统的残留进程（PID 文件记录的，或命令行/文件名对得上）但不响应——
+       上次异常退出留下的，结束它并释放端口；
+    3. 无法确认归属（其他程序，或结束后端口仍不释放）——不结束任何进程，打印手动处理的命令后退出。
     """
     if _port_available(host, port):
         return
-    candidates: list[int] = []
+    if _probe_running_service(host, port):
+        url = f"http://{_probe_host(host)}:{port}"
+        print(
+            f"服务已经在运行，无需重复启动。请直接在浏览器打开：{url}\n"
+            "如需重启，请先关闭原来的服务窗口（或在任务管理器里结束它）再启动。",
+            flush=True,
+        )
+        raise SystemExit(0)
     recorded = _read_pid_file()
-    if recorded:
-        candidates.append(recorded)
-    candidates.extend(pid for pid in _listening_pids(port) if pid not in candidates)
-    for pid in candidates:
+    for pid in _listening_pids(port):
         if pid == os.getpid() or not _pid_alive(pid):
             continue
-        image = _process_image(pid)
-        if "python" not in image.lower():
+        if pid != recorded and not _is_our_process(pid):
             continue
         print(f"检测到上次异常退出的服务进程仍占用端口 {port}（PID {pid}），正在结束该进程…", flush=True)
         if _terminate(pid) and _wait_port_free(host, port):
@@ -207,23 +282,194 @@ def _release_stale_server(host: str, port: int) -> None:
     )
 
 
-def main() -> None:
-    """服务入口：释放残留端口占用 → 记录 PID → 启动 uvicorn → 退出时清理 PID 文件。
+def restore_main(arguments: list[str]) -> None:
+    """命令行恢复备份：``python src/main.py --restore <备份文件> [--data-dir <数据目录>]``。"""
+    parser = argparse.ArgumentParser(prog="testsystem", description="用备份文件恢复 Pilot 生产测试系统的数据。")
+    parser.add_argument("--restore", metavar="备份文件", required=True, help="系统设置页下载的、或数据目录 backups/ 下的 zip 文件")
+    parser.add_argument("--data-dir", metavar="目录", default="", help="数据目录（默认取 TESTSYSTEM_DATA_DIR，否则按配置文件 / 默认位置）")
+    args, _unknown = parser.parse_known_args(arguments)
+    data_dir = Path(args.data_dir) if args.data_dir else config.data_dir()
+    from .backup import BackupError, restore_backup
 
-    监听地址由 TESTSYSTEM_HOST / TESTSYSTEM_PORT 环境变量控制，默认 127.0.0.1:8000。
+    try:
+        result = restore_backup(args.restore, data_dir)
+    except BackupError as exc:
+        print(f"恢复失败：{exc}", flush=True)
+        raise SystemExit(1) from exc
+    print(
+        f"已从 {result['restored_from']} 恢复数据到 {data_dir}。\n"
+        f"恢复前的数据已挪到：{result['previous_data']}\n"
+        "现在可以启动服务；恢复后所有账号需要重新登录。",
+        flush=True,
+    )
+
+
+#: 命令行里可以临时覆盖配置的参数 → load_settings 的键
+_OVERRIDE_KEYS = {"--config": "config", "--host": "host", "--port": "port", "--data-dir": "data_dir", "--log-level": "log_level"}
+
+
+def _parse_overrides(arguments: list[str]) -> tuple[dict[str, str], list[str]]:
+    """从命令行里取出 --config / --host / --port / --data-dir / --log-level（支持 --key=value 和 --key value）。
+
+    返回（覆盖项、其余参数）；其余参数原样留下（比如 --check，或打包版子进程带的 --multiprocessing-fork）。
     """
+    overrides: dict[str, str] = {}
+    remaining: list[str] = []
+    index = 0
+    while index < len(arguments):
+        name, separator, inline = arguments[index].partition("=")
+        if name not in _OVERRIDE_KEYS:
+            remaining.append(arguments[index])
+            index += 1
+            continue
+        if separator:
+            value = inline
+        else:
+            index += 1
+            if index >= len(arguments):
+                raise config.ConfigError(f"{name} 后面要跟一个值")
+            value = arguments[index]
+        overrides[_OVERRIDE_KEYS[name]] = value
+        index += 1
+    return overrides, remaining
+
+
+#: 自检时顺带确认能否导入的可选驱动：缺了只提示，不影响使用别的硬件
+_OPTIONAL_DRIVERS = (
+    ("串口（pyserial）", "serial"),
+    ("CAN 总线（python-can）", "can"),
+    ("Modbus（pymodbus）", "pymodbus"),
+    ("蓝牙 BLE（bleak）", "bleak"),
+    ("MQTT（paho-mqtt）", "paho.mqtt.client"),
+    ("J-Link（pylink-square）", "pylink"),
+)
+
+
+def check_main(settings: config.Settings) -> int:
+    """自检：打印生效的配置，逐项检查前端页面文件、数据目录、数据库、依赖和端口。全部通过返回 0，否则 1。
+
+    部署到新机器后先跑一次 ``testsystem --check``：缺文件、没写权限、少依赖、端口被占这些问题在启动前就能看到。
+    """
+    import importlib
+    import platform
+    import sqlite3
+
+    problems = 0
+    print("Pilot 生产测试系统自检", flush=True)
+    for line in config.describe(settings):
+        print(f"  {line}", flush=True)
+    print(f"  Python {platform.python_version()} / {platform.system()} {platform.machine()}", flush=True)
+    print(f"  程序位置：{sys.executable}", flush=True)
+    print("检查项目", flush=True)
+
+    def ok(message: str) -> None:
+        print(f"  [通过] {message}", flush=True)
+
+    def fail(message: str) -> None:
+        nonlocal problems
+        problems += 1
+        print(f"  [问题] {message}", flush=True)
+
+    def note(message: str) -> None:
+        print(f"  [提示] {message}", flush=True)
+
+    index_page = config.static_dir() / "index.html"
+    if index_page.is_file():
+        ok(f"前端页面文件 {index_page}")
+    else:
+        fail(f"找不到前端页面文件 {index_page}：源码运行请先构建前端，打包版请重新打包")
+    try:
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        probe = settings.data_dir / f".write-check-{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        ok(f"数据目录可读写：{settings.data_dir}")
+    except OSError as exc:
+        fail(f"数据目录不可读写：{settings.data_dir}（{exc}）")
+    database_path = settings.data_dir / "testsystem.db"
+    if not database_path.is_file():
+        note("数据库尚未创建（服务第一次启动时自动建表）")
+    else:
+        try:
+            with sqlite3.connect(f"{database_path.resolve().as_uri()}?mode=ro", uri=True) as connection:
+                healthy = connection.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        except sqlite3.Error as exc:
+            fail(f"数据库打不开：{database_path}（{exc}）")
+        else:
+            if healthy:
+                ok(f"数据库可以打开：{database_path}")
+            else:
+                fail(f"数据库完整性检查未通过：{database_path}")
+    try:
+        importlib.import_module("openpyxl")
+    except Exception as exc:  # noqa: BLE001 - 任何导入失败都算缺依赖
+        fail(f"缺少 openpyxl，Excel 表格导入不可用：{exc}（安装依赖后重启服务：uv sync，或 pip install openpyxl）")
+    else:
+        ok("Excel 表格导入（openpyxl）可用")
+    for label, module in _OPTIONAL_DRIVERS:
+        try:
+            importlib.import_module(module)
+        except Exception as exc:  # noqa: BLE001 - 驱动导入失败的原因很多（缺 DLL、缺系统库），原样提示
+            note(f"{label}驱动导入失败：{exc}（不用这种硬件可以忽略）")
+        else:
+            note(f"{label}驱动可用")
+    if _port_available(settings.host, settings.port):
+        ok(f"端口 {settings.port} 空闲，可以启动服务")
+    elif _probe_running_service(settings.host, settings.port):
+        note(f"端口 {settings.port} 上是本系统正在运行的服务")
+    else:
+        fail(f"端口 {settings.port} 已被其他程序占用，启动服务会失败")
+
+    print("自检通过，没有发现问题。" if not problems else f"自检发现 {problems} 项问题，请按上面的提示处理。", flush=True)
+    return 1 if problems else 0
+
+
+def main(argv: list[str] | None = None) -> None:
+    """服务入口：读配置 → 释放残留端口占用 → 记录 PID → 启动 uvicorn → 退出时清理 PID 文件。
+
+    监听地址、端口、数据目录、日志级别由“命令行 > 环境变量 > testsystem.conf > 默认值”决定（见 config.py）。
+    带 ``--restore <备份文件>`` 时不启动服务，而是用备份恢复数据（服务须已停止）；
+    带 ``--check`` 时做自检后退出，不启动服务。
+    """
+    # 打包成可执行程序后，老化通道的子进程会带着 --multiprocessing-fork 参数重新启动本程序，
+    # 必须先交给 freeze_support 处理，否则每个子进程都会再启动一个服务；源码运行时这一行什么都不做
+    multiprocessing.freeze_support()
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if "--restore" in arguments:
+        restore_main(arguments)
+        return
+    try:
+        overrides, arguments = _parse_overrides(arguments)
+        settings = config.load_settings(overrides)
+    except config.ConfigError as exc:
+        raise SystemExit(f"配置错误：{exc}") from exc
+    if "--check" in arguments:
+        raise SystemExit(check_main(settings))
+
     import uvicorn
 
-    from .app import app
-
-    host = os.getenv("TESTSYSTEM_HOST", "127.0.0.1")
-    port = int(os.getenv("TESTSYSTEM_PORT", "8000"))
-    _release_stale_server(host, port)
-    _write_pid_file()
+    # 先登记配置再导入应用：数据库、固件仓在导入时就要确定数据目录（含命令行 --data-dir 的覆盖）
+    config.set_active_settings(settings)
+    log_file = None
     try:
-        uvicorn.run(app, host=host, port=port, timeout_graceful_shutdown=3)
+        log_file = config.configure_logging(settings)
+        from .app import app
+
+        logger = logging.getLogger("testsystem")
+        for line in config.describe(settings):
+            logger.info(line)
+        if log_file is None:
+            logger.warning("日志文件不可用，本次运行只输出到控制台")
+        _release_stale_server(settings.host, settings.port)
+        _write_pid_file()
+        try:
+            # log_config=None：uvicorn 不再自建日志处理器，访问日志和错误日志跟着进同一个文件
+            uvicorn.run(app, host=settings.host, port=settings.port, timeout_graceful_shutdown=3, log_config=None)
+        finally:
+            _remove_pid_file()
     finally:
-        _remove_pid_file()
+        config.reset_logging()
+        config.reset_active_settings()
 
 
 __all__ = ["main"]

@@ -61,6 +61,10 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             field("parity", "校验位", "select", "N", options=[{"value": "N", "label": "无"}, {"value": "E", "label": "偶校验"}, {"value": "O", "label": "奇校验"}]),
             field("stopbits", "停止位", "number", 1),
             field("timeout_ms", "读取超时（毫秒）", "number", 1500),
+            field(
+                "idle_gap_ms", "帧间隔（毫秒）", "number", 30,
+                help="收到数据后连续这么多久没有新字节，即认为一条应答结束；设备应答分几次到达时适当调大。",
+            ),
             field("encoding", "字符编码", default="utf-8"),
         ],
     },
@@ -87,6 +91,11 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             field("timeout_ms", "通讯超时（毫秒）", "number", 1500),
             field("read_size", "接收字节数", "number", 4096),
             field("encoding", "字符编码", default="utf-8"),
+            field(
+                "allow_shared", "允许多个连接共用", "checkbox", False,
+                help="模拟器、Modbus 网关这类支持多个客户端的服务端才勾选。真实设备一般只接受一个连接："
+                     "不勾选时，生产测试、老化通道、手动控制会互相检查，谁先连上谁用，后来的会被告知是谁占着",
+            ),
         ],
     },
     "wifi": {
@@ -99,6 +108,11 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             field("timeout_ms", "通讯超时（毫秒）", "number", 2000),
             field("read_size", "接收字节数", "number", 4096),
             field("encoding", "字符编码", default="utf-8"),
+            field(
+                "allow_shared", "允许多个连接共用", "checkbox", False,
+                help="模拟器、Modbus 网关这类支持多个客户端的服务端才勾选。真实设备一般只接受一个连接："
+                     "不勾选时，生产测试、老化通道、手动控制会互相检查，谁先连上谁用，后来的会被告知是谁占着",
+            ),
         ],
     },
     "carvera": {
@@ -148,6 +162,11 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             field("baudrate", "RTU 波特率", "number", 9600),
             field("unit_id", "从站地址", "number", 1),
             field("timeout_ms", "通讯超时（毫秒）", "number", 1500),
+            field(
+                "allow_shared", "允许多个连接共用", "checkbox", False,
+                help="模拟器、Modbus 网关这类支持多个客户端的服务端才勾选。真实设备一般只接受一个连接："
+                     "不勾选时，生产测试、老化通道、手动控制会互相检查，谁先连上谁用，后来的会被告知是谁占着",
+            ),
         ],
     },
     "bluetooth": {
@@ -275,3 +294,125 @@ DEFAULT_PROTOCOL_CONFIGS = {
     name: {item["key"]: item["default"] for item in definition["fields"]}
     for name, definition in PROTOCOL_DEFINITIONS.items()
 }
+
+
+# ---------- 通讯项摘要（流程编辑器展示用，不含密码等敏感值） ----------
+
+
+def _order_text(byte_order: Any) -> str:
+    return "小端" if str(byte_order) == "little" else "大端"
+
+
+def _scale_text(scale: Any) -> str:
+    try:
+        return "不缩放" if float(scale) == 1 else f"×{scale}"
+    except (TypeError, ValueError):
+        return f"×{scale}"
+
+
+def describe_send_codec(config: dict[str, Any]) -> str:
+    """下发转换的一句话描述（如“十进制 → uint16 · 大端 · ×10”）。"""
+    send_format = str(config.get("send_format", "text"))
+    if send_format == "text":
+        return "文本"
+    if send_format == "json":
+        return "JSON"
+    if send_format == "decimal":
+        return (
+            f"十进制 → {config.get('send_type', 'uint16')} · {_order_text(config.get('send_byte_order', 'big'))}"
+            f" · {_scale_text(config.get('send_scale', 1))}"
+        )
+    return send_format
+
+
+def describe_receive_codec(config: dict[str, Any]) -> str:
+    """响应解析的一句话描述（如“二进制 → uint16 · 大端 · 偏移 0 · 全部字节 · 不缩放”）。"""
+    receive_format = str(config.get("receive_format") or config.get("response_format", "text"))
+    if receive_format == "text":
+        return "文本"
+    if receive_format == "json":
+        return "JSON"
+    if receive_format == "hex":
+        return "原始 HEX"
+    if receive_format == "decimal":
+        length = config.get("receive_length", 0)
+        return (
+            f"二进制 → {config.get('receive_type', 'uint16')} · {_order_text(config.get('receive_byte_order', 'big'))}"
+            f" · 偏移 {config.get('receive_offset', 0)} · {length if length else '全部字节'}"
+            f" · {_scale_text(config.get('receive_scale', 1))}"
+        )
+    return receive_format
+
+
+def _id_text(value: Any) -> str:
+    """CAN 仲裁 ID：配置按十进制编辑（兼容旧的 0x 前缀写法），摘要同时给出十六进制。"""
+    text = str(value)
+    try:
+        number = int(text, 16) if text.lower().startswith("0x") else int(text)
+    except ValueError:
+        return text
+    return f"0x{number:X}（{number}）"
+
+
+def _describe_connection(protocol: str, config: dict[str, Any]) -> str:
+    """连接参数的一句话描述，按协议类型挑最关键的几项。"""
+    if protocol == "simulator":
+        return "内置仿真（无需硬件）"
+    if protocol == "serial":
+        return f"{config.get('port', '')} @ {config.get('baudrate', 115200)}"
+    if protocol == "can":
+        parts = [str(config.get("interface", "pcan")), str(config.get("channel", ""))]
+        if config.get("bitrate"):
+            parts.append(f"{config.get('bitrate')} bit/s")
+        parts.append(f"发 ID {_id_text(config.get('arbitration_id', 0))}")
+        parts.append(f"收 ID {_id_text(config.get('response_id'))}" if config.get("response_id") else "收 ID 不限")
+        return " · ".join(parts)
+    if protocol in {"tcp", "wifi"}:
+        address = f"{config.get('host', '')}:{config.get('port', '')}"
+        if protocol == "wifi" and config.get("network_name"):
+            return f"{config.get('network_name')} · {address}"
+        return address
+    if protocol == "modbus":
+        unit = f"从站 {config.get('unit_id', 1)}"
+        if str(config.get("mode", "tcp")) == "rtu":
+            return f"Modbus RTU {config.get('serial_port', '')} @ {config.get('baudrate', 9600)} · {unit}"
+        return f"Modbus TCP {config.get('host', '')}:{config.get('port', 502)} · {unit}"
+    if protocol == "bluetooth":
+        return f"BLE {config.get('address', '')}"
+    if protocol == "mqtt":
+        return (
+            f"{config.get('host', '')}:{config.get('port', 1883)}"
+            f" · 请求 {config.get('request_topic', '')} · 响应 {config.get('response_topic', '')}"
+        )
+    if protocol == "jlink":
+        return f"J-Link {config.get('interface', 'SWD')} · {config.get('chip_name', '')} · {config.get('speed_khz', 4000)} kHz"
+    if protocol == "carvera":
+        transport = str(config.get("transport", "simulator"))
+        if transport == "serial":
+            return f"USB 串口 {config.get('port', '')} @ {config.get('baudrate', 115200)}"
+        if transport == "tcp":
+            return f"WiFi TCP {config.get('host', '')}:{config.get('tcp_port', 2222)}"
+        return "内置仿真（无需硬件）"
+    # 其他类型：列出连接参数组里非空的普通字段（跳过密码和 JSON 字段）
+    items = []
+    for item in PROTOCOL_DEFINITIONS.get(protocol, {}).get("fields", []):
+        if (
+            item["group"] != "connection" or item["type"] in {"password", "json"}
+            or item["key"] == "allow_shared" or not config.get(item["key"])
+        ):
+            continue  # 密码不显示；是否允许多连接共用不算连接参数
+        items.append(f"{item['label']} {config[item['key']]}")
+    return " · ".join(items)
+
+
+def describe_comm_config(protocol: str, config: dict[str, Any]) -> dict[str, str]:
+    """通讯项摘要：连接参数、下发转换、响应解析各一句话。
+
+    供流程编辑器显示所选通讯项；不使用通用编解码的协议（Modbus、J-Link、Carvera）后两项为空串。
+    """
+    has_codec = any(item["group"] == "downlink" for item in PROTOCOL_DEFINITIONS.get(protocol, {}).get("fields", []))
+    return {
+        "connection": _describe_connection(protocol, config),
+        "send": describe_send_codec(config) if has_codec else "",
+        "receive": describe_receive_codec(config) if has_codec else "",
+    }

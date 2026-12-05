@@ -1,0 +1,24 @@
+[Unit]
+Description=Pilot 生产测试系统 (testsystem)
+Documentation=file:///opt/testsystem/DEPLOY.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=testsystem
+Group=testsystem
+WorkingDirectory=/opt/testsystem
+# 配置文件：监听地址、端口、数据目录、日志级别都写在这里（安装脚本生成 /etc/testsystem/testsystem.conf）
+Environment=TESTSYSTEM_CONFIG=/etc/testsystem/testsystem.conf
+ExecStart=/opt/testsystem/testsystem/testsystem
+# 异常退出后自动拉起；手动停止（systemctl stop）不会重启
+Restart=on-failure
+RestartSec=5
+# 停止时给收尾留时间：老化通道最多等 10 秒 + 3 秒退出宽限，生产测试的当前运行也要跑完
+TimeoutStopSec=40
+KillMode=mixed
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

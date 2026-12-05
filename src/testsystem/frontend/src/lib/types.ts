@@ -7,6 +7,8 @@ export interface User {
   features?: string[];
   enabled?: boolean;
   updated_at?: string;
+  /** 仅在登录响应里出现：这个账号还在用初始密码（顶栏提醒尽快修改） */
+  default_password?: boolean;
 }
 
 export interface ScriptInfo {
@@ -35,25 +37,50 @@ export interface MasterSyncInfo {
   mode?: string;
 }
 
+/** 系统设置：工位策略（终端工站、默认操作员、SN 正则、自动上传、复测上限）+ 扫码即测 + 记录保留 + 自动备份。 */
 export interface StationSettings {
   station_id: string;
   operator: string;
   sn_pattern: string;
   max_retests: number;
   auto_upload: boolean;
+  /** 扫码即测：扫码预检通过后自动开始测试 */
+  auto_start?: boolean;
+  /** 老化“通过”轮次记录保留天数（0 = 不清理） */
+  aging_keep_days?: number;
+  auto_backup?: boolean;
+  backup_interval_hours?: number;
+  backup_keep?: number;
+  audit_keep_days?: number;
+}
+
+/** 失败项排行的一项：最近多少天内失败最多的测试项。 */
+export interface FailRankingEntry {
+  name: string;
+  count: number;
+  products: string[];
 }
 
 export interface DashboardData {
   today: number;
   total: number;
   failed: number;
+  passed?: number;
   today_passed: number;
+  today_failed?: number;
+  today_yield?: number | null;
+  yield?: number;
+  /** 工位上正在执行的测试（单步调试不算） */
+  active_run_id?: string | null;
   recent_reports: ReportSummary[];
+  fail_ranking?: FailRankingEntry[];
+  fail_ranking_days?: number;
 }
 
 export interface ReportSummary {
   id: string;
   report_no: string;
+  run_id?: string;
   sn: string;
   product_model: string;
   station: string;
@@ -67,6 +94,25 @@ export interface ReportSummary {
   finished_at: string;
   duration_ms: number;
   summary: { passed: number; failed: number; total: number };
+  /** 回收站：进了回收站的报告带删除时间与删除人 */
+  deleted_at?: string | null;
+  deleted_by?: string | null;
+}
+
+export interface ReportListResponse {
+  total: number;
+  items: ReportSummary[];
+}
+
+/** 报告列表的筛选条件（列表与 CSV 导出共用）。 */
+export interface ReportFilters {
+  sn: string;
+  status: string;
+  mes_status: string;
+  product_model: string;
+  station: string;
+  date_from: string;
+  date_to: string;
 }
 
 /** “打印变量”动作的输出（随测试项保存，进入报告）：label 为显示名或表达式原文，value 为执行到该动作时的值。 */
@@ -132,7 +178,10 @@ export interface ScanResult {
   can_start: boolean;
   message: string;
   active_run_id?: string;
-  report?: { id: string } | null;
+  report?: { id: string; report_no?: string; status?: string } | null;
+  /** 这是该 SN 的第几次测试 / 最多允许几次 */
+  attempt?: number;
+  max_attempts?: number;
 }
 
 export interface ProtocolField {
@@ -148,13 +197,61 @@ export interface ProtocolField {
   depends_on?: { key: string; value: string };
 }
 
+/** 通讯项摘要：连接参数、下发转换、响应解析各一句话（不使用通用编解码的协议后两句为空串）。 */
+export interface CommSummary {
+  connection: string;
+  send: string;
+  receive: string;
+}
+
+/** 通讯项（通讯配置页）：内置项名字即协议类型，自定义项（如 serial_2）由 protocol 指明类型。 */
 export interface ProtocolInfo {
   name: string;
+  /** 协议类型（serial、can…）：驱动与字段定义按它取。 */
+  protocol: string;
+  /** 协议类型的中文名（串口 Serial…）。 */
+  protocol_label: string;
+  /** 显示名：内置项即类型名，自定义项由用户起（如“串口-主板”）。 */
   label: string;
+  builtin: boolean;
   description: string;
   driver_available: boolean;
   fields: ProtocolField[];
   config: Record<string, any>;
+  summary: CommSummary;
+}
+
+/** 通讯项摘要条目（流程编辑器用）：不含原始配置，避免带出密码。 */
+export interface CommItem {
+  name: string;
+  label: string;
+  protocol: string;
+  protocol_label: string;
+  builtin: boolean;
+  driver_available: boolean;
+  summary: CommSummary;
+}
+
+/** 结构化帧里的一个字段（下发）：数值类型 / HEX / 自动校验 / 自动长度。 */
+export interface FrameField {
+  type: string;
+  value?: unknown;
+  byte_order?: string;
+  scale?: number | string;
+  /** checksum / length：从第几个字节开始算（默认 0）。 */
+  from?: number | string;
+  algorithm?: string;
+}
+
+export interface FrameSpec {
+  fields: FrameField[];
+}
+
+/** “按字段拆分”的响应解析规则。 */
+export interface ParseSpec {
+  header?: string;
+  checksum?: { algorithm: string; offset?: number; from?: number | string; byte_order?: string } | null;
+  fields: { name: string; type: string; offset?: number | string; byte_order?: string; scale?: number | string }[];
 }
 
 export interface FirmwareItem {
@@ -242,4 +339,204 @@ export interface ReportDetail extends ReportSummary {
   }[];
   uploaded_at?: string;
   mes_response?: string;
+}
+
+/** 老化通道状态：未开始 / 运行中（含启动中）/ 通过 / 失败 / 已停止 / 异常（进程崩溃、失联）/ 已中断（服务重启）。 */
+export type AgingChannelStatus = "IDLE" | "RUNNING" | "PASS" | "FAIL" | "STOPPED" | "ERROR" | "INTERRUPTED";
+
+/** 老化任务参数：循环间隔、运行时长（分钟）与循环次数（0 = 不限）、失败处理、监控变量。 */
+export interface AgingConfig {
+  scan_mode: boolean;
+  interval_s: number;
+  duration_minutes: number;
+  max_cycles: number;
+  fail_policy: "stop" | "continue";
+  fail_limit: number;
+  metrics: string[];
+}
+
+/** 老化一轮里一个测试项的结果（与功能测试的逐项结果对应，外加打印输出）。 */
+export interface AgingStepResult {
+  id: string;
+  name: string;
+  status: string;
+  actual: string;
+  expected: string;
+  message: string;
+  duration_ms: number;
+  attempts: number;
+  assertions: any[];
+  prints: { label: string; value: string; attempt: number }[];
+}
+
+/** 监控变量的累计统计（整个老化期间）。 */
+export interface AgingStat {
+  min: number | null;
+  max: number | null;
+  avg: number | null;
+  count: number;
+}
+
+/** 老化通道：一台产品一个通道，各自一个子进程循环执行流程。 */
+export interface AgingChannel {
+  channel_no: number;
+  sn: string | null;
+  status: AgingChannelStatus;
+  pid: number | null;
+  cycle_count: number;
+  pass_count: number;
+  fail_count: number;
+  first_fail_at: string | null;
+  first_fail_cycle: number | null;
+  last_cycle_at: string | null;
+  last_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  elapsed_s: number;
+  /** 流程里的通讯项 → 本通道实际使用的通讯项（没映射的用流程自己的） */
+  comm: Record<string, string>;
+  /** 最近一轮各监控变量的数值与累计统计 */
+  values: Record<string, number>;
+  stats: Record<string, AgingStat>;
+  /** 最近一轮各测试项的结果 */
+  steps: AgingStepResult[];
+  running: boolean;
+  pending: boolean;
+  current_step: string | null;
+  current_step_name: string | null;
+  stopping: boolean;
+}
+
+/** 流程里用到的一个通讯项，以及同类型下可以替换成的通讯项。 */
+export interface AgingFlowComm {
+  name: string;
+  protocol: string;
+  label: string;
+  options: { name: string; label: string }[];
+}
+
+export interface AgingSummary {
+  total: number;
+  running: number;
+  idle: number;
+  pass: number;
+  fail: number;
+  stopped: number;
+}
+
+/** 老化任务（详情：含通道实时状态，页面轮询）。 */
+export interface AgingJob {
+  id: string;
+  name: string;
+  product_model: string;
+  script_id: number;
+  script_version: number;
+  script_name: string;
+  operator: string;
+  created_at: string;
+  script: { id: number; name: string; version: number };
+  config: AgingConfig;
+  steps: { id: string; name: string; protocol: string; comm?: string | null }[];
+  flow_comms: AgingFlowComm[];
+  channels: AgingChannel[];
+  summary: AgingSummary;
+  status: "IDLE" | "RUNNING" | "FINISHED";
+}
+
+/** 老化任务（列表项）。 */
+export interface AgingJobSummary {
+  id: string;
+  name: string;
+  product_model: string;
+  script: { id: number; name: string; version: number };
+  config: AgingConfig;
+  operator: string;
+  created_at: string;
+  summary: AgingSummary;
+  cycles: number;
+  fails: number;
+  status: "IDLE" | "RUNNING" | "FINISHED";
+}
+
+/** 一轮老化记录。 */
+export interface AgingCycle {
+  id: number;
+  cycle_no: number;
+  sn: string | null;
+  status: string;
+  started_at: string;
+  duration_ms: number;
+  message: string | null;
+  values: Record<string, number>;
+}
+
+/** 一轮的明细（失败/停止的轮次带各测试项结果）。 */
+export interface AgingCycleDetail extends AgingCycle {
+  channel_no: number;
+  steps: AgingStepResult[] | null;
+}
+
+/** 流程能否用于老化，以及用到的通讯项与可作监控变量的变量名。 */
+export interface AgingFlowPreview {
+  script_id: number;
+  name: string;
+  version: number;
+  enabled: boolean;
+  supported: boolean;
+  message: string;
+  steps?: { id: string; name: string; protocol: string; comm?: string | null }[];
+  comms?: { name: string; protocol: string; label: string }[];
+  variables?: string[];
+}
+
+/** 趋势图的一条曲线：按轮次先后排列的数值，取不到数值的位置用 NaN 占位（折线断开）。 */
+export interface TrendSeries {
+  name: string;
+  points: number[];
+  color: string;
+}
+
+/** 一份备份文件（数据目录 backups/ 下的 zip）。 */
+export interface BackupInfo {
+  name: string;
+  size: number;
+  created_at: string;
+  auto: boolean;
+  db_bytes?: number;
+  firmware_files?: number;
+  broken?: boolean;
+}
+
+/** 操作日志的一条记录：谁在什么时候做了什么（只增不改）。 */
+export interface AuditLogEntry {
+  id: number;
+  created_at: string;
+  username: string;
+  role: string;
+  action: string;
+  target: string;
+  ip: string;
+  status_code: number;
+  success: boolean;
+  detail: Record<string, unknown>;
+}
+
+export interface AuditLogResponse {
+  total: number;
+  actions: string[];
+  items: AuditLogEntry[];
+}
+
+/** 一轮维护的结果：清掉的老化轮次记录数、操作日志条数、是否做了自动备份。 */
+export interface MaintenanceResult {
+  cycles: number;
+  logs: number;
+  backup: BackupInfo | null;
+  errors: string[];
+}
+
+/** 登录页的初始账号提示：只有还在用初始密码的账号才会出现（改过密码后自动消失）。 */
+export interface LoginHints {
+  quick_fill: boolean;
+  accounts: { username: string; password: string; role: string; display_name: string }[];
 }

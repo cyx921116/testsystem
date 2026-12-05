@@ -53,9 +53,68 @@ v2 使用递归结构，而不是允许用户任意画边。这样执行语义�
 }
 ```
 
-动作类型和断言操作符与 v1 完全一致（含 `flash` 固件烧录动作，见 [固件烧录框架开发说明](FIRMWARE_FLASH.md)）。`retries` 是失败后的额外重试次数，报告中的 `attempts` 包含第一次执行。
+动作类型和断言操作符与 v1 完全一致（含 `flash` 固件烧录动作，见 [固件烧录框架开发说明](FIRMWARE_FLASH.md)；`print` 打印变量见下文）。`retries` 是失败后的额外重试次数，报告中的 `attempts` 包含第一次执行。
 
 断言的 `actual`/`expected` 与条件节点的判断值都支持两种变量写法：`${voltage}` 模板，或裸路径 `voltage`、`flash_result.ok`——裸路径在能解析为上下文变量时按变量取值，解析不到时按字面量处理（例如期望值 `PASS`、`1.0.0` 不受影响）。
+
+**文本提数 `extract`**：设备应答是带前缀的文本（如无线探针模块回的 `V3.85`）时，数值断言和老化曲线都用不上——用 `extract` 按正则把数取出来存进变量：
+
+```json
+{"type": "request", "data": "Q", "save_as": "reply"},
+{"type": "extract", "source": "${reply}", "pattern": "V([\\d.]+)", "variable": "voltage"},
+{"type": "assert", "actual": "${voltage}", "operator": "between", "expected": [3.6, 4.2]}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `source` | 是 | 要查找的文本：`${变量名}`、裸变量路径或混排文本（取值规则同「打印变量」）；对象整体转成 JSON 文本再查找。`${}` 里是不存在的变量时直接判失败 |
+| `pattern` | 是 | 正则表达式（Python `re` 语法），取文本中第一处匹配 |
+| `variable` | 是 | 结果存进这个变量，后面的动作用 `${变量名}` 引用 |
+| `group` | 否 | 捕获组序号（0 = 整个匹配）或命名捕获组的名字；不填 = 第 1 个捕获组，正则里没有圆括号时取整个匹配 |
+| `value_type` | 否 | `auto`（默认）：像数字的文本转成数值（`3.85` → 3.85、`12` → 12），其余保持文本；`number`：必须是数值，否则测试项失败；`text`：一律保持文本（纯数字的编号如 `007` 要保留原样时用） |
+| `default` | 否 | 没匹配到时存的值（可含 `${变量}`）；不填则没匹配到按测试项失败处理——实测值是原文（超过 200 字符只留开头），期望值是正则 |
+
+保存时校验正则合法、捕获组在范围内，并拦下 `(a+)+` 这类会灾难性回溯的写法（`utils.regex_backtracking_risk`，与 SN 规则同一套检查；`(?:\.\d+)?` 这种“出现 0 或 1 次”的可选组不算）。`extract` 存的变量会出现在老化任务「监控变量」的候选里。
+
+**打印变量 `print`**：把变量当前的值记到该测试项，不改变任何判定；单步调试的“打印输出”、执行台的测试项和报告里都能查看：
+
+```json
+{"type": "request", "data": "AT+VOLTAGE?", "save_as": "voltage"},
+{"type": "print", "value": "${voltage}", "label": "电源电压"},
+{"type": "assert", "actual": "${voltage}", "operator": "between", "expected": [11.5, 12.5]}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `value` | 是 | `${变量名}` 模板、裸变量路径（如 `flash_result.ok`）或固定文本，取值规则同断言的 `actual`；对象和数组整体转成 JSON 文本。`${}` 里是不存在的变量时记为“未定义的变量”，不算失败 |
+| `label` | 否 | 显示名，不填用表达式原文 |
+
+每条输出是 `{label, value, attempt}`（`attempt` 是这一步第几次尝试），追加在测试项的 `prints` 里——运行详情、报告和老化的轮次明细都带。单条超过 4000 字符只保留开头并注明原长度。要看断言那一刻的值，把 `print` 放在断言**之前**：断言失败会中断后面的动作，而失败之前打印的内容都会保留。
+
+**通讯项 `comm`（可选）**：`protocol` 是协议类型，`comm` 是这个测试项实际使用的通讯项名字（通讯配置页里的某一项）。不填或为空表示用该协议的内置通讯项（名字即协议类型，如 `serial`）；填了自定义通讯项（如 `serial_2`）则连接参数取它的配置，驱动仍按 `protocol` 类型创建。保存时校验：通讯项必须存在，且类型与 `protocol` 一致。
+
+**动作里的数据转换（可选）**：`request` / `send` / `receive` 动作可以单独设置怎么转，不设置就沿用通讯项的配置（串口、CAN、TCP、WiFi、蓝牙、MQTT 使用通用编解码；仿真器只按文本应答，Modbus / J-Link / Carvera 走各自的设备操作）。
+
+| 字段 | 适用动作 | 取值 | 说明 |
+| --- | --- | --- | --- |
+| `send_mode` | request / send | `config`（默认）/ `decimal` / `frame` / `text` / `json` | 下发格式。`decimal` 按 `codec.send_*` 打包；`frame` 由 `frame.fields` 组帧（此时不需要 `data`）；`text` / `json` 按该格式编码 |
+| `codec` | 三个动作 | `{"send_type": "uint16", "send_byte_order": "big", "send_scale": 10, "receive_type": "int16", "receive_byte_order": "big", "receive_offset": 0, "receive_length": 0, "receive_scale": 0.1}` | 与通讯配置页同名的覆盖项，只写用到的键；运行时覆盖通讯项配置 |
+| `frame` | send_mode=frame | `{"fields": [{"type": "hex", "value": "AA 55"}, {"type": "uint16", "value": "${cmd}"}, {"type": "int16", "value": 12.3, "scale": 10}, {"type": "checksum", "algorithm": "sum8", "from": 0}]}` | 字段表，从上到下拼成一条帧。字段类型：`uint8…float64`、`hex`、`checksum`（`algorithm`：`sum8` / `xor8` / `crc16_modbus` / `crc16_xmodem` / `crc16_ccitt_false` / `crc16_arc`）、`length`；`from` 指定校验/长度从第几字节算起；`value` 支持 `${变量}` |
+| `receive_mode` | request / receive | `config`（默认）/ `decimal` / `fields` / `text` / `json` / `hex` | 响应解析。`decimal` 按 `codec.receive_*`；`fields` 由 `parse` 按字段拆分 |
+| `parse` | receive_mode=fields | `{"header": "AA 55", "checksum": {"algorithm": "crc16_modbus", "from": 2, "offset": -1}, "fields": [{"name": "status", "type": "uint16"}, {"name": "voltage", "type": "int16", "scale": 0.1}]}` | 帧头或校验不符 → 测试项失败。字段的 `offset` 为绝对字节位置，留空表示紧接上一个字段；结果为 `{字段名: 数值, …, "raw_hex": "…"}` |
+| `can_id` / `response_id` | CAN 协议 | 十进制或 `0x` 十六进制 | 仅 CAN：本动作的发送 / 响应仲裁 ID，留空用通讯配置 |
+
+示例（结构化帧下发 + 按字段拆分）：
+
+```json
+{"type": "set", "variable": "cmd", "value": 1},
+{"type": "request", "send_mode": "frame", "receive_mode": "fields", "save_as": "resp",
+ "frame": {"fields": [{"type": "hex", "value": "AA 55"}, {"type": "uint16", "value": "${cmd}"}, {"type": "checksum", "algorithm": "sum8"}]},
+ "parse": {"header": "AA 55", "fields": [{"name": "status", "type": "uint16"}, {"name": "voltage", "type": "int16", "scale": 0.1}]}},
+{"type": "assert", "actual": "${resp.voltage}", "operator": "equals", "expected": 12.3}
+```
+
+`cmd = 1` 时发出 `AA 55 00 01 00`（累加和 `AA+55+00+01 = 0x100`，取低字节 `00`）；设备回 `AA 55 00 01 00 7B` 时解析为 `{"status": 1, "voltage": 12.3, "raw_hex": "AA 55 00 01 00 7B"}`。编辑器里的十六进制预览由 `POST /api/comm/frame-preview` 按同一套规则试算。
 
 ## 3.2 条件节点 `condition`
 
@@ -275,7 +334,11 @@ src/testsystem/frontend/src/flow/
 ├── FlowEditor.vue       画布组件：节点库、拖放、子流程切换、布局同步
 ├── FlowNode.vue         五类自定义节点与并行汇合点的渲染
 ├── Inspector.vue        右侧节点检查器（五类节点属性表单）
-├── ActionFields.vue     八类动作参数表单（含 Modbus/J-Link/Carvera 具名参数）
+├── ActionFields.vue     十类动作参数表单（含 Modbus/J-Link/Carvera 具名参数、动作级数据转换、CAN ID）
+├── CodecFields.vue      十进制转换设置（数值类型 / 字节序 / 缩放，响应方向含偏移与字节数）
+├── FrameFieldsEditor.vue 结构化帧字段表编辑 + 十六进制实时预览
+├── ParseFieldsEditor.vue “按字段拆分”规则（帧头 / 校验 / 字段表）
+├── CommItemPicker.vue   测试项的通讯项选择（下拉 + 摘要 + 跳转通讯配置 / 就地新建）
 ├── AssertionFields.vue  条件/断言字段组
 ├── JsonField.vue        JSON 编辑框（保留非法输入态）
 ├── DecimalListInput.vue 十进制列表输入
@@ -304,7 +367,7 @@ src/testsystem/static/
 - `FlowNode.vue`：显示五类节点、动作摘要、分支和失败策略。
 - 节点拖动结束按画布纵坐标重排同层节点；从节点库拖放可落在容器节点内部或目标节点之后。
 - `Inspector.vue`：编辑五类节点及失败策略；条件分支、循环体、并行分支内经 `TypeAdder` 添加任意控制节点；子任务调用节点可跳转到被引用子任务。
-- `ActionFields.vue`：编辑八类测试动作；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link/Carvera 常用参数使用具名表单。
+- `ActionFields.vue`：编辑十类测试动作；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link/Carvera 常用参数使用具名表单。
 - `AssertionFields.vue`：编辑条件和断言，区间上下限与比较值使用十进制输入。
 - `JsonField.vue`：编辑操作参数和子流程输入，保留临时非法 JSON 的输入状态。
 - 画布从隐藏变为可见（切换编辑模式）时经 ResizeObserver 自动 fitView。
@@ -312,7 +375,7 @@ src/testsystem/static/
 ### 6.5 `model.ts` 主要函数
 
 - `createNode`：创建五类节点的合法默认结构。
-- `createAction`：创建八类动作。
+- `createAction`：创建十类动作。
 - `emptyDefinition` / `normalizeDefinition`：创建和规范化 v2。
 - `getAt` / `setAt`：按路径读取和不可变更新嵌套对象。
 - `updateNode`：更新指定节点。

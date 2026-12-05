@@ -873,7 +873,6 @@ class CarveraDeviceSim:
         disconnect = "-d" in arguments
         words = [item for item in arguments if not item.startswith("-")]
         ssid = words[0] if words else ""
-        password = words[1] if len(words) > 1 else ""
         if not disconnect and ssid:
             prompt = [] if send_eof else self._text_response(f"Connecting to wifi: {ssid}...\n")
             known = {line.split(",")[0] for line in self.wifi_list.split("\n") if line.strip()}

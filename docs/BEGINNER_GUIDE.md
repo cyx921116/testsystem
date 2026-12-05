@@ -33,7 +33,7 @@
 | --- | --- | --- |
 | 测试流程（脚本） | 一份 JSON，描述"测哪几项、每项发什么指令、怎么算合格" | 存在数据库 `scripts` 表 |
 | 协议 | 一种和设备说话的方式（串口、网口…），统一成"连接/发/收"三个动作 | `src/testsystem/protocols.py` |
-| 报告 | 一次测试的完整留档，永久保存，是 MES 上传的数据源 | 数据库 `reports` 表 |
+| 报告 | 一次测试的完整留档，默认一直保存（管理员删除时先进回收站，可恢复），是 MES 上传的数据源 | 数据库 `reports` 表 |
 
 ## 2. 先把系统跑起来
 
@@ -49,9 +49,11 @@ uv run testsystem
 
 浏览器打开 <http://127.0.0.1:8000>，用 `admin / admin123` 登录。
 
+想在不接设备、不碰自己数据的情况下把整条流程试一遍，可以用演练环境：`uv run python tools/sandbox.py serve`（独立端口 8800 + 临时数据目录 + 虚拟设备 + 虚拟 MES + 演示数据），说明见 README 的「演练环境」。
+
 两个调试利器，先记住：
 
-- **<http://127.0.0.1:8000/docs>**：FastAPI 自动生成的 API 文档，能直接点开试每个接口，改后端时用它验证最快；
+- **<http://127.0.0.1:8000/docs>**：FastAPI 自动生成的 API 文档，能直接点开试每个接口，改后端时用它验证最快（要先在系统里登录，未登录会返回 401）；每个接口的字段说明见[接口参考](API.md)；
 - **浏览器按 F12**：打开开发者工具，Console 看前端报错，Network 看每个请求发了什么、回了什么。
 
 **前端改动特别注意**：浏览器里看到的页面是 `src/testsystem/static/` 下的**构建产物**，
@@ -69,7 +71,7 @@ npm run build      # 先类型检查再打包，输出到 src/testsystem/static/
 
 | 文件 | 干什么 | 什么时候改它 |
 | --- | --- | --- |
-| `app.py` ★★★ | 所有 HTTP 接口（API）都定义在这里，约 1200 行 | 加接口、改接口行为 |
+| `app.py` ★★★ | 所有 HTTP 接口（API）都定义在这里，约 2300 行 | 加接口、改接口行为 |
 | `protocols.py` ★★★ | 10 种通讯协议的实现 + 内置仿真器 | 加协议、改仿真应答 |
 | `executor.py` ★★ | 测试执行器：逐项跑测试、做断言、生成报告 | 加动作类型、加断言操作符 |
 | `compiler.py` ★★ | 流程 JSON 的"体检员"：保存流程时校验合法性 | 加动作/断言时要同步加白名单 |
@@ -80,13 +82,16 @@ npm run build      # 先类型检查再打包，输出到 src/testsystem/static/
 | `flasher.py` ★ | 固件烧录（仿真 / J-Link / 外部工具） | 接真实烧录器 |
 | `control_flow.py` / `control_compiler.py` | v2 控制流（条件/并行/循环/子流程）的执行与校验 | 改控制流语义 |
 | `data_codec.py` | 十进制数值 ↔ 二进制字节的编解码 | 改数值编码规则 |
+| `aging.py` / `aging_worker.py` ★ | 老化测试：多通道并行循环跑流程，每个通道一个子进程 | 改老化行为 |
+| `audit.py` / `backup.py` / `maintenance.py` | 操作日志、数据备份与恢复、后台清理 | 改日志范围、备份策略 |
+| `comm_resources.py` | 串口 / 设备的占用登记（同一时间只归一个连接） | 加新的独占设备类型 |
 | `utils.py` | 时间、ID、`${变量}` 模板替换等小工具 | 很少改 |
 
 ### 前端（Vue 3 + TypeScript，全在 `src/testsystem/frontend/src/`）
 
 | 目录/文件 | 干什么 |
 | --- | --- |
-| `pages/` | 9 个页面，一个页面对应一个 `.vue` 文件（生产测试、流程编排、通讯配置…） |
+| `pages/` | 12 个页面，一个页面对应一个 `.vue` 文件（生产测试、老化测试、报告中心、流程编排、通讯配置、手动控制、固件烧录、MES 集成、系统设置、账号权限、登录、未分配功能） |
 | `lib/api.ts` | 所有页面调后端都走这里的 `api()` 函数 |
 | `lib/types.ts` | 后端数据的 TypeScript 类型定义 |
 | `lib/constants.ts` | 界面上的中文文案表（动作名、断言名、协议图标…） |
@@ -146,10 +151,10 @@ database.setting("mes", {})                                         # 读 settin
 点击"开始测试"：app.py 创建 test_runs 记录
    ▼
 executor.py 的 TestExecutor 在后台线程逐项执行：
-   每个测试项 → 按 actions 列表逐个动作执行（executor.py 约 307 行起）：
+   每个测试项 → 按 actions 列表逐个动作执行（`executor.py` 的 `TestExecutor._execute_actions()`）：
      request  → 通过协议发指令并收应答，存进变量
      assert   → 拿变量和期望值比较（_assert 函数），不合格抛 StepFailure
-     sleep / set / execute / flash → 延时 / 赋值 / 设备操作 / 烧录
+     sleep / set / extract / execute / flash / print → 延时 / 赋值 / 文本提数 / 设备操作 / 烧录 / 打印变量
    ▼
 每项结果写 test_items 表 → 全部结束生成 reports 记录 → 按配置自动传 MES
 ```
@@ -251,7 +256,7 @@ await api("/api/settings", { method: "PUT", body: form });       // PUT + JSON �
 它内置了几条 AT 指令，我们加一条 `AT+TEMP?` 返回温度。
 
 1. 打开 `src/testsystem/protocols.py`，找到 `SimulatorProtocol.request()` 里的
-   `builtins` 字典（大约 170 行附近）：
+   `builtins` 字典（在编辑器里搜 `builtins = {`）：
 
    ```python
    builtins = {
@@ -278,7 +283,7 @@ await api("/api/settings", { method: "PUT", body: form });       // PUT + JSON �
 
 **第 1 处：编译器白名单**（不加的话，保存流程时会报"未知断言操作符"）。
 
-`compiler.py` 约 32 行：
+`compiler.py` 开头的 `ASSERT_OPERATORS` 集合：
 
 ```python
 ASSERT_OPERATORS = {
@@ -339,7 +344,7 @@ def report_stats_by_product() -> list[dict[str, Any]]:
     )
 ```
 
-重启后到 <http://127.0.0.1:8000/docs> 找到这个接口点 "Try it out"，能返回数据即成功。
+重启后先登录系统，再到 <http://127.0.0.1:8000/docs> 找到这个接口点 "Try it out"，能返回数据即成功。
 
 > 权限说明：`app.py` 里有一个认证中间件统一拦截未登录请求，新接口自动被保护，
 > 不用额外写登录校验；如需"仅管理员"，参考 `auth.py` 里 users 系列接口的做法
@@ -371,10 +376,9 @@ onMounted(loadStats);        // 页面加载时执行
 
 和任务 4 一样是"三处联动"，只是链路更长一点：
 
-1. **编译器**（`compiler.py`）：`ACTION_TYPES` 集合加入 `"beep"`（约 30 行）；
-   若动作有必填参数，在 `_validate_action()` 里加对应校验分支（参考 `sleep` 的写法，
-   约 196 行）；
-2. **执行器**（`executor.py` 约 307 行的动作分发处）：加一个分支——
+1. **编译器**（`compiler.py`）：文件开头的 `ACTION_TYPES` 集合加入 `"beep"`；
+   若动作有必填参数，在 `_validate_action()` 里加对应校验分支（参考 `sleep` 的写法）；
+2. **执行器**（`executor.py` 的 `TestExecutor._execute_actions()` 里的动作分发处）：加一个分支——
 
    ```python
    if action_type == "beep":
@@ -396,7 +400,7 @@ onMounted(loadStats);        // 页面加载时执行
 
 1. `database.py` 的 `SCHEMA` 里找到 `CREATE TABLE IF NOT EXISTS reports`，
    在列定义中加上 `shift TEXT NOT NULL DEFAULT '',`；
-2. 同文件 `initialize()` 方法里（约 444 行附近，参考 `test_runs` 补 `debug` 列的写法）加：
+2. 同文件 `initialize()` 方法里（搜 `report_columns = {`，参考 `test_runs` 补 `debug` 列的写法）加：
 
    ```python
    report_columns = {
@@ -433,14 +437,14 @@ onMounted(loadStats);        // 页面加载时执行
 每次改完，按这张清单走一遍再交付（全绿才算完成）：
 
 ```bash
-uv run pytest -q          # ① 后端 120 个测试全过
+uv run pytest -q          # ① 后端全部测试通过（400 多个，最后一行看到 passed 就行）
 npm run typecheck         # ② 前端类型检查（改了 .vue/.ts 才需要）
 npm run build             # ③ 前端构建（改了前端必须执行，否则页面不更新）
 uv run testsystem         # ④ 重启服务，把改的功能手动点一遍
 ```
 
-想发布到产线工控机（打 exe）时再执行打包命令，见
-[项目开发说明 §5.4](PROJECT_GUIDE.md)。
+想把系统装到别的电脑上（Windows 免安装包、Linux 服务器）时，打包和部署的命令见
+[部署手册](DEPLOY.md)；配置文件、`--check` 自检和日志在它的第五节。
 
 ## 9. 出错了怎么办（排错速查）
 

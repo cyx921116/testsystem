@@ -4,14 +4,16 @@
 
 ## 1. 当前环境检查结果
 
-本项目开始配置时的状态如下：
+本项目最初开始配置 Git 时的状态如下（下面各节就是从这个状态一步步配置的记录）：
 
 - 已安装 Git：`git version 2.55.0.windows.2`。
 - 已安装 Git Credential Manager，可用于保存 GitHub HTTPS 登录凭据。
-- 当前项目目录尚未执行 `git init`。
-- 尚未配置全局 `user.name`、`user.email` 和 `init.defaultBranch`。
-- 尚未安装 GitHub CLI（`gh`）。
+- 当时项目目录还不是 Git 仓库（没有执行过 `git init`）。
+- 当时还没有配置全局 `user.name`、`user.email` 和 `init.defaultBranch`。
+- 当时还没有安装 GitHub CLI（`gh`）。
 - 系统存在 `winget`，可用于安装 GitHub CLI。
+
+**现在的状态**（照着本文做完之后）：仓库根目录是 `D:\PythonPro`（`.git` 在这里），本项目在它下面的 `PythonPro-test\`；提交身份已配置；远端是 GitHub 上的 `cyx921116/testsystem`。所以日常只需要第 7 节“日常提交和更新”，前面的初始化步骤**不要重做**。
 
 Git 提交姓名和邮箱会写入每一条提交记录。不要使用别人的身份，也不要随便填写一个不存在的邮箱。
 
@@ -176,7 +178,7 @@ git@github.com:用户名/仓库名.git
 
 ## 4. 初始化本地仓库
 
-在项目根目录 `D:\project_demo\Testsystem` 的 Git Bash 中：
+在本项目目录 `D:\PythonPro\PythonPro-test` 打开 Git Bash（现在仓库根目录是上一级 `D:\PythonPro`，`.git` 在那里；下面以初始化时的做法为例，目录名按你自己的实际情况替换）：
 
 ```bash
 git init -b main

@@ -10,22 +10,33 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import config
 from .compiler import DEFAULT_SCRIPT, compile_script
 from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
 from .utils import json_dumps, utc_now
+
+
+def merge_protocol_config(defaults: dict[str, Any], stored: dict[str, Any]) -> dict[str, Any]:
+    """通讯项配置与类型默认值合并：已保存的值优先，新增字段自动获得默认值。
+
+    并兼容旧字段名 response_format → receive_format（仅当新字段名不存在时）。
+    """
+    merged = {**defaults, **stored}
+    if "receive_format" not in stored and "response_format" in stored:
+        merged["receive_format"] = stored["response_format"]
+    return merged
 
 
 # 全量建表脚本。各表用途：
 #   products        SN 登记表：证明“先扫码后测试”，记录 SN 与产品型号的绑定
 #   scripts         测试流程（低代码 JSON 定义，含版本与启停；station_code 为绑定工站）
 #   mes_products / mes_stations  MES 主数据本地缓存（产品/工站，source 区分 MES 同步与本地添加）
-#   protocol_configs 通讯协议连接配置（按协议名一行）
+#   protocol_configs 通讯项（内置协议项各一行；自定义通讯项按名字追加，protocol 指明协议类型）
 #   settings        键值配置（工位策略、MES、烧录后端、登录密钥等，value 为 JSON）
 #   users           登录账号（角色、加盐口令哈希、会话版本号）
 #   test_runs       测试运行（一次扫码测试一条，含脚本快照，保证报告可复现）
@@ -34,6 +45,10 @@ from .utils import json_dumps, utc_now
 #   reports         正式报告（每次测试一份，含完整报告 JSON 与 MES 上传状态）
 #   mes_upload_logs MES 上传日志（每次尝试一条，含请求与响应原文）
 #   flash_records   固件烧录记录（固件、校验和、后端、结果）
+#   aging_jobs      老化任务（流程快照 + 老化参数：循环间隔、时长、失败处理等）
+#   aging_channels  老化任务的通道（SN、通讯项映射、状态、轮次统计、监控变量统计）
+#   aging_cycles    老化逐轮记录（每通道每轮一条：状态、耗时、监控变量数值；失败轮次含测试项明细）
+#   audit_logs      操作日志（谁在什么时候做了什么：登录、配置变更、启停老化、删除报告…）
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS products (
     sn TEXT PRIMARY KEY,
@@ -79,10 +94,14 @@ CREATE TABLE IF NOT EXISTS mes_stations (
     updated_at TEXT NOT NULL
 );
 
+-- 通讯项：内置项的名字就是协议类型（serial、can…）；自定义通讯项（如 serial_2）由 protocol
+-- 指明协议类型、label 为显示名，配置从该类型的默认值开始——同一个流程可以引用多个串口/CAN 通道
 CREATE TABLE IF NOT EXISTS protocol_configs (
     name TEXT PRIMARY KEY,
     config_json TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    protocol TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -192,6 +211,10 @@ CREATE TABLE IF NOT EXISTS reports (
     mes_attempts INTEGER NOT NULL DEFAULT 0,
     mes_response TEXT,
     uploaded_at TEXT,
+    -- 回收站：管理员删除报告只做标记（deleted_at 为删除时刻，deleted_by 为删除人），可恢复；
+    -- 已删除的报告不计入复测次数、看板统计与 MES 预览，彻底删除后才真正移除
+    deleted_at TEXT,
+    deleted_by TEXT,
     FOREIGN KEY(sn) REFERENCES products(sn),
     FOREIGN KEY(run_id) REFERENCES test_runs(id)
 );
@@ -232,6 +255,78 @@ CREATE TABLE IF NOT EXISTS flash_records (
 
 CREATE INDEX IF NOT EXISTS idx_flash_records_run ON flash_records(run_id, id);
 CREATE INDEX IF NOT EXISTS idx_flash_records_sn ON flash_records(sn, id);
+
+CREATE TABLE IF NOT EXISTS aging_jobs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    product_model TEXT NOT NULL,
+    script_id INTEGER NOT NULL,
+    script_version INTEGER NOT NULL,
+    script_name TEXT NOT NULL,
+    steps_json TEXT NOT NULL,
+    variables_json TEXT NOT NULL DEFAULT '{}',
+    config_json TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS aging_channels (
+    job_id TEXT NOT NULL,
+    channel_no INTEGER NOT NULL,
+    sn TEXT,
+    comm_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'IDLE',
+    pid INTEGER,
+    cycle_count INTEGER NOT NULL DEFAULT 0,
+    pass_count INTEGER NOT NULL DEFAULT 0,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    first_fail_at TEXT,
+    first_fail_cycle INTEGER,
+    last_cycle_at TEXT,
+    last_message TEXT,
+    last_values_json TEXT NOT NULL DEFAULT '{}',
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    steps_json TEXT NOT NULL DEFAULT '[]',
+    started_at TEXT,
+    finished_at TEXT,
+    elapsed_s REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (job_id, channel_no),
+    FOREIGN KEY(job_id) REFERENCES aging_jobs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS aging_cycles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    channel_no INTEGER NOT NULL,
+    cycle_no INTEGER NOT NULL,
+    sn TEXT,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    message TEXT,
+    values_json TEXT NOT NULL DEFAULT '{}',
+    steps_json TEXT,
+    FOREIGN KEY(job_id, channel_no) REFERENCES aging_channels(job_id, channel_no) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_aging_cycles_ch ON aging_cycles(job_id, channel_no, id);
+CREATE INDEX IF NOT EXISTS idx_aging_cycles_sn ON aging_cycles(sn, id);
+
+-- 操作日志：登录、配置变更、流程/通讯项维护、老化启停、报告删除等关键操作留痕（只增不改）
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    username TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    ip TEXT NOT NULL DEFAULT '',
+    status_code INTEGER NOT NULL DEFAULT 0,
+    success INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(created_at DESC);
 """
 
 # MES 默认配置：报告上传（endpoint/映射模板）+ 主数据同步（master_data 段）。
@@ -281,6 +376,16 @@ DEFAULT_SETTINGS = {
     "sn_pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$",
     "auto_upload": False,
     "max_retests": 3,
+    # 扫码即测：扫码预检通过后直接开始测试，不用再点“开始测试”或按 F2
+    "auto_start": False,
+    # 老化“通过”轮次记录的保留天数（0 = 不清理）；失败/停止的轮次一直保留到删除任务
+    "aging_keep_days": 30,
+    # 自动备份：服务启动时距上次自动备份超过这些小时就备一次，只保留最近 backup_keep 份
+    "auto_backup": True,
+    "backup_interval_hours": 24,
+    "backup_keep": 7,
+    # 操作日志保留天数（0 = 不清理）
+    "audit_keep_days": 365,
 }
 
 # 烧录后端默认配置：仿真器后端（无硬件时可完整演示烧录流程）
@@ -381,10 +486,10 @@ class Database:
     """
 
     def __init__(self, path: str | Path | None = None):
-        # 未显式指定路径时，使用 <工作目录>/data/testsystem.db（可用 TESTSYSTEM_DATA_DIR 覆盖）
-        """确定数据库文件路径（默认 <工作目录>/data/testsystem.db）并确保目录存在。"""
+        """确定数据库文件路径（默认在数据目录下，见 config.data_dir()）并确保目录存在。"""
         if path is None:
-            data_dir = Path(os.getenv("TESTSYSTEM_DATA_DIR", str(Path.cwd() / "data")))
+            # 未显式指定路径：数据目录由“启动配置 > TESTSYSTEM_DATA_DIR > testsystem.conf > 默认位置”决定
+            data_dir = config.data_dir()
             data_dir.mkdir(parents=True, exist_ok=True)
             path = data_dir / "testsystem.db"
         self.path = Path(path)
@@ -439,9 +544,18 @@ class Database:
             }.items():
                 if name not in item_columns:
                     connection.execute(f"ALTER TABLE test_items ADD COLUMN {name} {definition}")
+            # 只回填还为空的行（老库升级时补过一次之后，平时这里是空操作，不再整表重写）
             connection.execute(
-                "UPDATE test_items SET node_id = COALESCE(node_id, item_id), path = COALESCE(path, item_id)"
+                "UPDATE test_items SET node_id = COALESCE(node_id, item_id), path = COALESCE(path, item_id) "
+                "WHERE node_id IS NULL OR path IS NULL"
             )
+            # reports 为回收站补 deleted_at / deleted_by 列
+            report_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(reports)").fetchall()
+            }
+            for name in ("deleted_at", "deleted_by"):
+                if name not in report_columns:
+                    connection.execute(f"ALTER TABLE reports ADD COLUMN {name} TEXT")
             # scripts 为工站绑定补 station_code 列
             script_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(scripts)").fetchall()
@@ -464,23 +578,49 @@ class Database:
                     connection.executescript(_USERS_REBUILD_SCRIPT)
                 finally:
                     connection.execute("PRAGMA foreign_keys = ON")
+            # protocol_configs 为“多个通讯项”补 label / protocol 列；内置项的协议类型就是它的名字
+            protocol_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(protocol_configs)").fetchall()
+            }
+            for name, definition in {"label": "TEXT NOT NULL DEFAULT ''", "protocol": "TEXT NOT NULL DEFAULT ''"}.items():
+                if name not in protocol_columns:
+                    connection.execute(f"ALTER TABLE protocol_configs ADD COLUMN {name} {definition}")
+            builtin_names = list(DEFAULT_PROTOCOL_CONFIGS)
+            connection.execute(
+                f"UPDATE protocol_configs SET protocol = name WHERE protocol = '' "
+                f"AND name IN ({','.join('?' * len(builtin_names))})",
+                builtin_names,
+            )
             now = utc_now()
             # 协议配置：缺失的协议补默认配置；已有配置与默认值合并（新增字段自动获得默认值），
             # 并兼容旧字段名 response_format → receive_format
             for name, config in DEFAULT_PROTOCOL_CONFIGS.items():
                 connection.execute(
-                    "INSERT OR IGNORE INTO protocol_configs(name, config_json, updated_at) VALUES (?, ?, ?)",
-                    (name, json_dumps(config), now),
+                    "INSERT OR IGNORE INTO protocol_configs(name, config_json, updated_at, protocol) VALUES (?, ?, ?, ?)",
+                    (name, json_dumps(config), now, name),
                 )
                 row = connection.execute("SELECT config_json FROM protocol_configs WHERE name = ?", (name,)).fetchone()
                 stored = json.loads(row["config_json"])
-                merged = {**config, **stored}
-                if "receive_format" not in stored and "response_format" in stored:
-                    merged["receive_format"] = stored["response_format"]
+                merged = merge_protocol_config(config, stored)
                 if merged != stored:
                     connection.execute(
                         "UPDATE protocol_configs SET config_json = ? WHERE name = ?",
                         (json_dumps(merged), name),
+                    )
+            # 自定义通讯项：按各自的协议类型与默认值合并（新增字段同样自动获得默认值）
+            for row in connection.execute(
+                f"SELECT name, protocol, config_json FROM protocol_configs WHERE name NOT IN ({','.join('?' * len(builtin_names))})",
+                builtin_names,
+            ).fetchall():
+                defaults = DEFAULT_PROTOCOL_CONFIGS.get(row["protocol"])
+                if defaults is None:
+                    continue
+                stored = json.loads(row["config_json"])
+                merged = merge_protocol_config(defaults, stored)
+                if merged != stored:
+                    connection.execute(
+                        "UPDATE protocol_configs SET config_json = ? WHERE name = ?",
+                        (json_dumps(merged), row["name"]),
                     )
             # 键值配置：工位策略、MES、烧录后端，缺失时写默认值
             for key, value in {**DEFAULT_SETTINGS, "mes": DEFAULT_MES_CONFIG, "flasher": DEFAULT_FLASHER_CONFIG}.items():
@@ -539,6 +679,25 @@ class Database:
         """查询多行，返回 Row 列表（可按列名访问）。"""
         with self.session() as connection:
             return connection.execute(sql, params).fetchall()
+
+    def iter_rows(self, sql: str, params: tuple[Any, ...] = ()) -> Iterator[sqlite3.Row]:
+        """逐行查询（游标取完之前连接保持打开）：大批量导出时用，不把全部行读进内存。"""
+        with self.session() as connection:
+            yield from connection.execute(sql, params)
+
+    def backup_to(self, target: Path) -> int:
+        """把数据库在线备份到另一个文件（SQLite backup API，读写不中断）；返回目标文件字节数。"""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source = self.connect()
+        try:
+            destination = sqlite3.connect(target)
+            try:
+                source.backup(destination)
+            finally:
+                destination.close()
+        finally:
+            source.close()
+        return target.stat().st_size
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
         """执行单条写语句，返回受影响行数。"""

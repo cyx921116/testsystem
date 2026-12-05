@@ -13,12 +13,12 @@ import os
 import shlex
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .config import data_dir as config_data_dir
 from .utils import json_dumps, new_id, render_template, utc_now
 
 ProgressCallback = Callable[[int, str], None]
@@ -34,9 +34,8 @@ class FlashError(RuntimeError):
 
 
 def firmware_dir() -> Path:
-    """固件仓目录：TESTSYSTEM_DATA_DIR/firmware，默认当前目录 data/firmware。"""
-    base = Path(os.getenv("TESTSYSTEM_DATA_DIR", str(Path.cwd() / "data")))
-    return base / "firmware"
+    """固件仓目录：<数据目录>/firmware（数据目录由 config.data_dir() 决定）。"""
+    return config_data_dir() / "firmware"
 
 
 def sha256_file(path: str | Path) -> str:

@@ -1,0 +1,209 @@
+"""构建发布包：PyInstaller 目录式打包 + 各平台的部署脚本，产出一个压缩包。
+
+用法（在 PythonPro-test 目录下；PyInstaller 不写进项目依赖，用 uv 的临时环境带上）：
+    uv run --extra hardware --with pyinstaller python packaging/build.py
+    uv run --extra hardware --with pyinstaller python packaging/build.py --allow-stale-frontend   # 前端源码比构建产物新时也照常打包
+    uv run --extra hardware --with pyinstaller python packaging/build.py --skip-build             # 不重新打包，只把已有的 dist/testsystem 组装成发布包
+
+--extra hardware 不能省：发布包要带上全部硬件驱动（串口、CAN、Modbus、蓝牙、MQTT、J-Link），缺了构建脚本会直接报错。
+先构建前端（仓库根目录 npm run build），再运行本脚本。
+
+产物（dist/ 下）：
+    Windows：testsystem-<版本>-windows-x64.zip
+    Linux：  testsystem-<版本>-linux-x64.tar.gz
+PyInstaller 不能交叉打包：在哪个系统上构建，得到的就用哪个系统的包。
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGING = ROOT / "packaging"
+DIST = ROOT / "dist"
+STATIC = ROOT / "src" / "testsystem" / "static"
+FRONTEND_SRC = ROOT / "src" / "testsystem" / "frontend" / "src"
+#: 前端源码比构建产物新出这么多秒才认定“忘了重新构建”（刚 git checkout 完时两者时间几乎相同，不算）
+STALE_TOLERANCE_SECONDS = 60
+WINDOWS_SCRIPTS = ("启动.bat", "安装开机自启.bat", "取消开机自启.bat")
+LINUX_FILES = ("install.sh", "uninstall.sh", "testsystem.service")
+
+
+def app_version() -> str:
+    source = (ROOT / "src" / "testsystem" / "version.py").read_text(encoding="utf-8")
+    match = re.search(r'^APP_VERSION = "([^"]+)"', source, re.M)
+    if not match:
+        raise SystemExit("读不到 src/testsystem/version.py 里的 APP_VERSION")
+    version = match.group(1)
+    # 版本号有两处手写（这里和 pyproject.toml 的项目版本）：发布包按 version.py 命名、程序里显示的也是它，不一致就拦下
+    declared = re.search(r'^version\s*=\s*"([^"]+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+    if declared and declared.group(1) != version:
+        raise SystemExit(
+            f"版本号不一致：src/testsystem/version.py 是 {version}，pyproject.toml 是 {declared.group(1)}。请改成一致后再打包"
+        )
+    return version
+
+
+def platform_tag() -> str:
+    system = {"win32": "windows", "linux": "linux"}.get(sys.platform)
+    if system is None:
+        raise SystemExit(f"不支持的构建系统：{sys.platform}（目前支持在 Windows 和 Linux 上构建）")
+    arch = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower(), platform.machine().lower())
+    return f"{system}-{arch}"
+
+
+def newest_mtime(directory: Path) -> float:
+    return max((path.stat().st_mtime for path in directory.rglob("*") if path.is_file()), default=0.0)
+
+
+def check_frontend(allow_stale: bool) -> None:
+    index = STATIC / "index.html"
+    if not index.is_file():
+        raise SystemExit(
+            f"找不到前端构建产物 {index}：请先构建前端（在仓库根目录执行 npm run build），再打包。"
+        )
+    stale = newest_mtime(FRONTEND_SRC) - index.stat().st_mtime
+    if stale > STALE_TOLERANCE_SECONDS and not allow_stale:
+        raise SystemExit(
+            f"前端源码比构建产物新 {int(stale)} 秒：打进包里的会是旧页面。\n"
+            "请先在仓库根目录执行 npm run build 再打包；确认前端是最新的话可以加 --allow-stale-frontend。"
+        )
+
+
+#: 发布包必须带上的库：Excel 导入（基础依赖）和 pyproject 里 hardware 可选依赖的全部驱动。
+#: 构建环境里缺了，PyInstaller 只会打一行警告，出来的包就没有对应驱动——所以构建前先拦下。
+REQUIRED_MODULES = {
+    "openpyxl": "openpyxl（基础依赖）", "serial": "pyserial", "can": "python-can", "pymodbus": "pymodbus",
+    "bleak": "bleak", "paho.mqtt.client": "paho-mqtt", "pylink": "pylink-square",
+}
+
+
+def check_build_env() -> None:
+    missing = sorted({package for module, package in REQUIRED_MODULES.items() if importlib.util.find_spec(module) is None})
+    if missing:
+        raise SystemExit(
+            "构建环境里缺少下面的依赖，打出来的发布包会没有对应的硬件驱动：\n    " + "\n    ".join(missing)
+            + "\n请带上 hardware 可选依赖再构建：\n    uv run --extra hardware --with pyinstaller python packaging/build.py"
+        )
+
+
+def run_pyinstaller(tag: str) -> None:
+    if importlib.util.find_spec("PyInstaller") is None:
+        raise SystemExit(
+            "当前的 Python 环境里没有 PyInstaller。请用下面的命令构建（不把 PyInstaller 写进项目依赖）：\n"
+            "    uv run --extra hardware --with pyinstaller python packaging/build.py"
+        )
+    check_build_env()
+    print(f"==> PyInstaller 目录式打包（{tag}）", flush=True)
+    subprocess.run(
+        [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", str(PACKAGING / "testsystem.spec")],
+        cwd=ROOT, check=True,
+    )
+
+
+def copy_text(source: Path, target: Path, eol: str, encoding: str = "utf-8") -> None:
+    """按指定的换行符和编码复制脚本文本。
+
+    .bat 必须 CRLF（cmd 读 LF 批处理会出怪问题）并且用 GBK：cmd 在 chcp 65001 下读含中文的批处理会算错文件位置，
+    把半行当成命令执行，所以 Windows 脚本不能用 UTF-8 + 65001 的写法。.sh / .service 必须 LF。
+    """
+    text = source.read_text(encoding="utf-8").replace("\r\n", "\n")
+    try:
+        payload = text.replace("\n", eol).encode(encoding)
+    except UnicodeEncodeError as exc:
+        raise SystemExit(f"{source.name} 里有 {encoding} 表示不了的字符（{exc.object[exc.start:exc.end]!r}）：Windows 批处理只能用中文 Windows 的 GBK 字符") from exc
+    target.write_bytes(payload)
+
+
+def assemble(version: str, tag: str) -> Path:
+    """把 PyInstaller 的输出和部署脚本组装成 dist/testsystem-<版本>-<平台>/，返回这个目录。"""
+    program = DIST / "testsystem"
+    built_executable = program / ("testsystem.exe" if tag.startswith("windows") else "testsystem")
+    if not built_executable.is_file():
+        raise SystemExit(f"找不到 {built_executable}：PyInstaller 没有产出程序目录，请看上面的打包输出")
+    if not (ROOT / "docs" / "DEPLOY.md").is_file():
+        raise SystemExit("找不到 docs/DEPLOY.md：发布包里要附带部署说明")
+
+    release = DIST / f"testsystem-{version}-{tag}"
+    if release.exists():
+        shutil.rmtree(release)
+    shutil.copytree(program, release / "testsystem")
+    # 配置示例放在程序旁边：改名为 testsystem.conf 就会生效
+    copy_text(PACKAGING / "testsystem.conf.example", release / "testsystem" / "testsystem.conf.example", "\n")
+    shutil.copy2(ROOT / "docs" / "DEPLOY.md", release / "DEPLOY.md")
+    if tag.startswith("windows"):
+        for name in WINDOWS_SCRIPTS:
+            copy_text(PACKAGING / "windows" / name, release / name, "\r\n", encoding="gbk")
+    else:
+        for name in LINUX_FILES:
+            copy_text(PACKAGING / "linux" / name, release / name, "\n")
+            (release / name).chmod(0o755)
+        (release / "testsystem" / "testsystem").chmod(0o755)
+    return release
+
+
+def archive(release: Path, tag: str) -> Path:
+    if tag.startswith("windows"):
+        target = Path(f"{release}.zip")
+        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for path in sorted(release.rglob("*")):
+                if path.is_file():
+                    bundle.write(path, path.relative_to(DIST).as_posix())
+        return target
+
+    target = Path(f"{release}.tar.gz")
+
+    def normalize(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        # 压缩包里的权限与构建机器无关：目录和可执行文件 755，其余 644；属主统一为 root
+        executable = info.name.endswith("/testsystem/testsystem") or info.name.endswith(".sh")
+        info.mode = 0o755 if (info.isdir() or executable or info.mode & 0o111) else 0o644
+        info.uid = info.gid = 0
+        info.uname = info.gname = "root"
+        return info
+
+    with tarfile.open(target, "w:gz") as bundle:
+        bundle.add(release, arcname=release.name, filter=normalize)
+    return target
+
+
+def size_text(path: Path) -> str:
+    size = path.stat().st_size
+    return f"{size / 1024 / 1024:.1f} MB"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="构建 Pilot 生产测试系统的发布包")
+    parser.add_argument("--allow-stale-frontend", action="store_true", help="前端源码比构建产物新时也照常打包")
+    parser.add_argument("--skip-build", action="store_true", help="不运行 PyInstaller，只把已有的 dist/testsystem 组装成发布包")
+    arguments = parser.parse_args()
+
+    version, tag = app_version(), platform_tag()
+    check_frontend(arguments.allow_stale_frontend)
+    DIST.mkdir(exist_ok=True)
+    if not arguments.skip_build:
+        run_pyinstaller(tag)
+    release = assemble(version, tag)
+    target = archive(release, tag)
+    # 中间目录占空间：发布包目录和压缩包已经有了，PyInstaller 的原始输出不再保留
+    shutil.rmtree(DIST / "testsystem", ignore_errors=True)
+    print()
+    print(f"发布包：{target}（{size_text(target)}）")
+    print(f"解压后的目录：{release.name}/")
+    if tag.startswith("windows"):
+        print("Windows：解压后双击「启动.bat」运行；需要开机自启就再运行「安装开机自启.bat」。")
+    else:
+        print("Linux：解压后执行 sudo ./install.sh 安装成 systemd 服务。")
+    print("注意：PyInstaller 不能交叉打包，这个包只能在构建它的系统类型上运行。")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -75,9 +75,15 @@ async function verify(name: string) {
   }
 }
 
-async function saveFlasherConfig(showToast = true) {
+/** 解析后端参数文本；不是 JSON 对象时抛出可读错误。 */
+function parseFlasherConfig(): Record<string, unknown> {
   const config = parseJsonField(flasherConfigText.value, "烧录后端参数");
   if (!config || Array.isArray(config) || typeof config !== "object") throw new Error("烧录后端参数必须是 JSON 对象");
+  return config;
+}
+
+async function saveFlasherConfig(showToast = true) {
+  const config = parseFlasherConfig();
   const saved = await api<{ backend: string; config: Record<string, unknown> }>("/api/flasher/config", {
     method: "PUT",
     body: { backend: flasherBackend.value, config },
@@ -90,20 +96,33 @@ async function onSaveFlasher() {
   try { await saveFlasherConfig(); } catch (error) { toast((error as Error).message, "error"); }
 }
 
-/** 探测烧录后端可用性。 */
+const testing = ref(false);
+
+/** 探测烧录后端可用性：用表单里的当前参数直接探测（不保存），通过后再保存。 */
 async function testFlasher() {
+  if (testing.value) return;
+  let config: Record<string, unknown>;
+  try {
+    config = parseFlasherConfig();
+  } catch (error) {
+    toast((error as Error).message, "error");
+    return;
+  }
+  testing.value = true;
   flasherResult.kind = "";
   flasherResult.text = "正在检查…";
   try {
-    const saved = await saveFlasherConfig(false);
-    const response = await api<{ ok: boolean; message: string }>("/api/flasher/test", { method: "POST", body: saved });
+    const response = await api<{ ok: boolean; message: string }>("/api/flasher/test", {
+      method: "POST",
+      body: { backend: flasherBackend.value, config },
+    });
     flasherResult.kind = response.ok ? "success" : "error";
     flasherResult.text = response.message;
-    toast(response.message, response.ok ? "success" : "error");
   } catch (error) {
     flasherResult.kind = "error";
     flasherResult.text = (error as Error).message;
-    toast((error as Error).message, "error");
+  } finally {
+    testing.value = false;
   }
 }
 
@@ -190,10 +209,10 @@ onMounted(() => {
               <small>仿真器：step_delay_ms、fail_at_stage；J-Link：chip_name、interface、speed_khz、base_address；外部工具：command、timeout_ms、success_text。</small>
             </div>
           </div>
-          <div class="form-actions" style="padding: 0 18px 18px">
-            <button class="btn btn-primary" @click="onSaveFlasher">保存后端配置</button>
-            <button class="btn btn-secondary" @click="testFlasher">测试连接</button>
-            <span :class="flasherResult.kind">{{ flasherResult.text }}</span>
+          <div class="form-actions backend-actions">
+            <span v-if="flasherResult.text" :class="flasherResult.kind">{{ testing ? "" : flasherResult.text }}</span>
+            <button class="btn btn-secondary" type="button" :disabled="testing" @click="testFlasher">{{ testing ? "检查中…" : "测试连接" }}</button>
+            <button class="btn btn-primary" type="button" @click="onSaveFlasher">保存后端配置</button>
           </div>
         </article>
       </div>
@@ -205,7 +224,6 @@ onMounted(() => {
 /* 双栏布局：左固件仓清单（宽），右登记/烧录后端（窄、纵向堆叠） */
 .mes-layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, 1fr); gap: 16px; align-items: start; }
 .stacked-cards { display: flex; flex-direction: column; gap: 16px; }
-.form-actions .success { color: var(--pass); font-size: 12.5px; }
-.form-actions .error { color: var(--fail); font-size: 12.5px; }
+.backend-actions { padding: 0 18px 18px; }
 @media (max-width: 1100px) { .mes-layout { grid-template-columns: 1fr; } }
 </style>

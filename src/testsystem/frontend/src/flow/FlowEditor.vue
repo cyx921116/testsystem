@@ -13,6 +13,7 @@ import { buildGraph } from "./graph";
 import type { PilotNodeData, PilotRfNode } from "./graph";
 import FlowNode from "./FlowNode.vue";
 import Inspector from "./Inspector.vue";
+import { confirmDialog } from "../stores/confirm";
 import {
   clone,
   createId,
@@ -217,14 +218,20 @@ function editSubflow(id: string) {
 }
 
 /** 删除当前子流程：仍被引用时拒绝并列出引用位置。 */
-function deleteCurrentSubflow() {
+async function deleteCurrentSubflow() {
   if (currentFlow.value === "main") return;
   const references = findSubflowReferences(normalized.value, currentFlow.value);
   if (references.length) {
     subflowError.value = `无法删除：仍被 ${references.join("、")} 引用`;
     return;
   }
-  if (!window.confirm(`确定删除未被引用的子任务 ${currentFlow.value} 吗？`)) return;
+  const ok = await confirmDialog({
+    title: "删除子流程",
+    message: `确定删除未被引用的子流程「${normalized.value.subflows[currentFlow.value]?.name || currentFlow.value}」吗？`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   const next = clone(normalized.value);
   delete next.subflows[currentFlow.value];
   updateDefinition(next);

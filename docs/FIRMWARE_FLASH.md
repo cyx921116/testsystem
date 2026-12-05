@@ -30,7 +30,7 @@ flasher.py
 
 ## 3. 固件仓
 
-固件仓位于 `TESTSYSTEM_DATA_DIR/firmware`，默认是当前目录下 `data/firmware`，与 SQLite 数据库同受数据目录环境变量控制。两个部分：
+固件仓位于数据目录下的 `firmware/`（`flasher.firmware_dir()`；默认是程序目录下的 `data/firmware`，数据目录可以用配置文件 `paths.data_dir`、环境变量 `TESTSYSTEM_DATA_DIR` 或命令行 `--data-dir` 改到别处，见 `config.py`），与 SQLite 数据库共用同一个数据目录。两个部分：
 
 - 固件文件本体：二进制文件原样复制入仓；
 - `firmware.json` 清单：JSON 数组，每个固件一条记录。
@@ -111,7 +111,7 @@ flasher.py
 
 ### 5.3 `JLinkFlasher`
 
-J-Link 烧录骨架，流程为：连接（复用通讯配置中的 `dll_path`、`interface`、`chip_name`、`speed_khz`）→ 擦除 → `flash_file()` 下载（使用 SEGGER J-Link 自带设备算法，`base_address` 可配，默认 `0x0`）→ 复位。已明确的 TODO：
+J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固件烧录页保存的烧录器参数，不是通讯配置：`dll_path`、`interface`、`chip_name`、`speed_khz`）→ 擦除 → `flash_file()` 下载（使用 SEGGER J-Link 自带设备算法，`base_address` 可配，默认 `0x0`）→ 复位。已明确的 TODO：
 
 - 安全解锁（RDP/TrustZone 回退）按芯片封装；
 - 量产校验（CRC 或回读比对）按芯片封装，当前 `verify=True` 时只记录 `verify_note` 说明未校验，**不会**静默声称已校验；烧录结果的 `message` 会带“未校验”标注，`details.verified` 为 `false`，流程可据此断言。
@@ -133,7 +133,7 @@ J-Link 烧录骨架，流程为：连接（复用通讯配置中的 `dll_path`�
 ### 5.5 工厂与目录
 
 - `create_flasher(name, config)`：按名称创建后端，未知名称抛 `FlashError`；
-- `flasher_catalog()`：列出后端名称、说明和驱动可用状态（`pylink` 未安装时 `jlink` 标记为不可用），风格与 `protocol_catalog()` 一致，供未来配置页面使用。
+- `flasher_catalog()`：列出后端名称、说明和驱动可用状态（`pylink` 未安装时 `jlink` 标记为不可用），风格与 `protocol_catalog()` 一致；固件烧录页的后端下拉和「测试连接」用的就是它（`GET /api/flashers`、`POST /api/flasher/test`）。
 
 ## 6. 主系统接入
 
@@ -143,7 +143,7 @@ J-Link 烧录骨架，流程为：连接（复用通讯配置中的 `dll_path`�
 2. **执行器**：`executor.py` 的 `_execute_actions()` 增加 `flash` 分支，按工位烧录配置（settings 表 `flasher` 键）经 `create_flasher()` 创建烧录器并在运行内缓存复用；烧录进度通过 `on_progress` 回调实时写入测试项消息，前端轮询即可看到“烧录 40%：写入固件”；`FlashError` 转换为 `StepFailure`，按步骤失败处理（重试/`on_fail`）；并行分支使用独立烧录器实例，运行结束统一关闭。
 3. **数据库**：`flash_records` 表保存每次烧录的 `build_flash_record()` 结果（运行、测试项路径、SN、固件名称/版本/校验和、后端、结果、耗时、时间），`/api/test-runs/{id}` 与正式报告 JSON 均携带记录。
 4. **前端**：脚本编辑器（列表与 Vue Flow 图形画布）提供“固件烧录”动作字段，固件名称带固件仓下拉候选；“固件烧录”管理页提供固件登记（工作站路径或打开文件夹选择文件上传）、清单、SHA-256 校验和后端选择、`probe()` 测试；生产测试页经测试项消息展示烧录进度；报告详情展示烧录记录。
-5. **API**：`/api/firmware`（清单/按路径登记/校验）、`/api/firmware/upload`（浏览器文件上传登记）、`/api/flashers`（后端目录）、`/api/flasher/config`（后端配置）、`/api/flasher/test`（连接测试），均仅管理员可用。
+5. **API**：`/api/firmware`（清单/按路径登记/校验）、`/api/firmware/upload`（浏览器文件上传登记）、`/api/flashers`（后端目录）、`/api/flasher/config`（后端配置）、`/api/flasher/test`（连接测试），都需要“固件烧录”功能权限（管理员和默认配置下的工程师）。字段与错误码见[接口参考](API.md)。
 6. **MES**：如需上报烧录事件，复用现有 MES 报文映射，`${report.flash_records}` 等字段可进入映射上下文。
 
 ## 7. 安全与生产注意

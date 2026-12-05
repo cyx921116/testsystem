@@ -11,6 +11,9 @@ export const modals = reactive({
   passwordOpen: false,
 });
 
+/** 当前打开着的弹窗（按打开顺序，后开的在后面）：AppModal 用它判断 Escape 该关哪一个。 */
+export const modalStack: symbol[] = [];
+
 export function openReport(reportId: string) {
   modals.reportId = reportId;
 }

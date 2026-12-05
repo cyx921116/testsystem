@@ -1,17 +1,20 @@
 <script setup lang="ts">
 /**
  * 应用骨架：登录页直接渲染路由；登录后展示「侧边栏 + 顶栏 + 内容区」工作台。
- * 负责：实时时钟、后端健康轮询（驱动侧边栏连通状态灯）、按角色过滤导航。
+ * 负责：侧边栏分组导航与收起、实时时钟、后端健康轮询（驱动工位状态灯）、全局声音开关。
  */
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, setConnectivityHandler } from "./lib/api";
 import { roleText } from "./lib/format";
-import { navItems } from "./router";
+import { playTick, setSoundEnabled, sound, warmUpSound } from "./lib/sound";
+import { navGroups, navItems } from "./router";
 import { data } from "./stores/data";
 import { modals } from "./stores/modals";
 import { hasFeature, logout, session } from "./stores/session";
 import CarveraDatalist from "./components/CarveraDatalist.vue";
+import CommItemModal from "./components/CommItemModal.vue";
+import ConfirmDialog from "./components/ConfirmDialog.vue";
 import LocalFilePicker from "./components/LocalFilePicker.vue";
 import NavIcon from "./components/NavIcon.vue";
 import PasswordModal from "./components/PasswordModal.vue";
@@ -22,13 +25,18 @@ const route = useRoute();
 const router = useRouter();
 const now = ref(new Date().toLocaleString("zh-CN", { hour12: false }));
 const serverOk = ref(true);
+const version = ref("");
+const collapsed = ref(localStorage.getItem("pilot.sidebar") === "collapsed");
 let clock = 0;
 let healthPoll = 0;
 
 async function checkHealth() {
   try {
-    const health = await api<{ station: string }>("/api/health");
-    if (!data.settings) data.settings = { station_id: health.station, operator: "", sn_pattern: "", max_retests: 3, auto_upload: false };
+    const health = await api<{ station: string; version?: string }>("/api/health");
+    version.value = health.version || "";
+    if (!data.settings) {
+      data.settings = { station_id: health.station, operator: "", sn_pattern: "", max_retests: 3, auto_upload: false };
+    }
     serverOk.value = true;
   } catch {
     serverOk.value = false;
@@ -40,22 +48,42 @@ async function onLogout() {
   router.push("/login");
 }
 
+function toggleSidebar() {
+  collapsed.value = !collapsed.value;
+  localStorage.setItem("pilot.sidebar", collapsed.value ? "collapsed" : "expanded");
+}
+
+function toggleSound() {
+  setSoundEnabled(!sound.enabled);
+  if (sound.enabled) playTick();
+}
+
 onMounted(async () => {
   clock = window.setInterval(() => { now.value = new Date().toLocaleString("zh-CN", { hour12: false }); }, 1000);
   // 任何接口请求都会刷新连通状态；周期健康检查让指示器在服务恢复后自动转绿
   setConnectivityHandler((online) => { serverOk.value = online; });
   healthPoll = window.setInterval(checkHealth, 15000);
   await checkHealth();
+  // 浏览器只允许在用户交互之后出声：第一次点击/按键时把音频上下文预热好
+  window.addEventListener("pointerdown", warmUpSound, { once: true });
+  window.addEventListener("keydown", warmUpSound, { once: true });
 });
 onUnmounted(() => {
   window.clearInterval(clock);
   window.clearInterval(healthPoll);
   setConnectivityHandler(() => {});
+  window.removeEventListener("pointerdown", warmUpSound);
+  window.removeEventListener("keydown", warmUpSound);
 });
 
-const currentNav = computed(() => navItems.find((item) => item.path === route.path));
 const visibleNav = computed(() =>
   navItems.filter((item) => (item.adminOnly ? session.user?.role === "admin" : hasFeature(item.feature))),
+);
+/** 按分组组织导航；当前用户在该分组里一个页面都看不到时整组不显示 */
+const groups = computed(() =>
+  navGroups
+    .map((group) => ({ ...group, items: visibleNav.value.filter((item) => item.group === group.key) }))
+    .filter((group) => group.items.length > 0),
 );
 const stationLabel = computed(() => data.settings?.station_id || "STATION-01");
 </script>
@@ -65,68 +93,98 @@ const stationLabel = computed(() => data.settings?.station_id || "STATION-01");
   <ToastHost />
   <CarveraDatalist />
   <LocalFilePicker />
-  <ReportModal @uploaded="data.reportsVersion += 1" />
+  <CommItemModal />
+  <ConfirmDialog />
+  <ReportModal @changed="data.reportsVersion += 1" />
 
   <!-- 公共路由（登录页）：不套工作台骨架，直接渲染 -->
   <router-view v-if="route.meta.public" />
 
-  <!-- 工作台骨架：左侧固定导航栏 + 右侧毛玻璃顶栏与页面内容 -->
-  <div v-else-if="session.user" class="app-shell">
+  <!-- 工作台骨架：左侧固定导航栏 + 右侧工具条与页面内容 -->
+  <div v-else-if="session.user" class="app-shell" :class="{ collapsed }">
     <aside class="sidebar">
-      <!-- 品牌标识：发光柱状 Logo + 系统名称 -->
-      <div class="brand">
+      <!-- 品牌标识：三段柱状 Logo + 系统名称 -->
+      <div class="brand" :title="collapsed ? 'PILOT · PRODUCTION TEST OS' : ''">
         <div class="brand-mark"><span /><span /><span /></div>
         <div><strong>PILOT</strong><small>PRODUCTION TEST OS</small></div>
       </div>
-      <!-- 当前工位卡：显示后端配置的工位编号与就绪状态 -->
-      <div class="station-card">
-        <span class="eyebrow">当前工位</span>
-        <strong>{{ stationLabel }}</strong>
-        <span class="station-online"><i />系统就绪</span>
-      </div>
-      <!-- 功能导航：按角色与功能授权过滤；激活项带渐变胶囊与发光指示条 -->
-      <div class="nav-section">功能导航</div>
+      <!-- 功能导航：按“生产执行 / 工程配置 / 系统”分组，按角色与功能授权过滤 -->
       <nav class="main-nav" aria-label="主导航">
-        <RouterLink
-          v-for="(item, index) in visibleNav"
-          :key="item.path"
-          :to="item.path"
-          class="nav-item"
-          :class="{ active: route.path === item.path }"
-        >
-          <NavIcon :name="item.icon" />
-          <span>{{ item.title }}</span>
-          <small>{{ String(index + 1).padStart(2, "0") }}</small>
-        </RouterLink>
+        <div v-for="group in groups" :key="group.key" class="nav-group">
+          <div class="nav-group-label">{{ group.label }}</div>
+          <RouterLink
+            v-for="item in group.items"
+            :key="item.path"
+            :to="item.path"
+            class="nav-item"
+            :class="{ active: route.path === item.path }"
+            :title="collapsed ? item.title : ''"
+          >
+            <NavIcon :name="item.icon" />
+            <span>{{ item.title }}</span>
+          </RouterLink>
+        </div>
       </nav>
       <!-- 用户会话：头像、姓名角色、修改密码与退出 -->
       <div class="user-session">
-        <span class="user-avatar">{{ (session.user.display_name || "—").slice(0, 1).toUpperCase() }}</span>
+        <span class="user-avatar">{{ (session.user.display_name || session.user.username || "—").slice(0, 1).toUpperCase() }}</span>
         <div>
           <strong>{{ session.user.display_name }}</strong>
           <small>{{ roleText(session.user.role) }} · {{ session.user.username }}</small>
         </div>
-        <button title="修改密码" @click="modals.passwordOpen = true">密码</button>
-        <button title="退出登录" @click="onLogout">退出</button>
-      </div>
-      <!-- 页脚：后端连通状态灯（随健康检查自动变色）与版本号 -->
-      <div class="sidebar-footer">
-        <div class="server-state"><i :class="{ offline: !serverOk }" /><span>{{ serverOk ? "后端服务已连接" : "后端服务连接失败" }}</span></div>
-        <span>v0.5.0</span>
+        <div class="user-session-actions">
+          <button title="修改密码" @click="modals.passwordOpen = true">密码</button>
+          <button title="退出登录" @click="onLogout">退出</button>
+        </div>
       </div>
     </aside>
 
     <main class="main-content">
-      <!-- 顶栏：页面标题/副标题 + 实时时钟 + 角色与环境徽标 -->
+      <!-- 顶栏工具条：折叠导航、工位状态、声音开关、实时时钟、角色 -->
       <header class="topbar">
-        <div>
-          <h1>{{ currentNav?.title || route.meta.title }}</h1>
-          <p>{{ currentNav?.subtitle || route.meta.subtitle }}</p>
+        <div class="topbar-left">
+          <button
+            class="icon-button"
+            type="button"
+            :title="collapsed ? '展开侧边栏' : '收起侧边栏'"
+            :aria-label="collapsed ? '展开侧边栏' : '收起侧边栏'"
+            @click="toggleSidebar"
+          >
+            <NavIcon name="sidebar" />
+          </button>
+          <span
+            class="station-chip"
+            :title="serverOk ? `后端服务已连接${version ? `（v${version}）` : ''}` : '后端服务连接失败：请检查服务是否在运行'"
+          >
+            <i :class="{ offline: !serverOk }" />
+            <span>工位</span>
+            <b>{{ stationLabel }}</b>
+            <span>{{ serverOk ? "就绪" : "服务断开" }}</span>
+          </span>
         </div>
         <div class="topbar-right">
+          <button
+            v-if="session.defaultPassword"
+            class="warn-chip"
+            type="button"
+            title="当前账号仍在使用初始密码，建议立即修改"
+            @click="modals.passwordOpen = true"
+          >
+            <NavIcon name="alert" />
+            <span>仍在使用初始密码，点击修改</span>
+          </button>
+          <button
+            class="icon-button"
+            :class="{ active: sound.enabled }"
+            type="button"
+            :title="sound.enabled ? '声音提示：开（点击关闭）' : '声音提示：关（点击开启）'"
+            :aria-label="sound.enabled ? '关闭声音提示' : '开启声音提示'"
+            @click="toggleSound"
+          >
+            <NavIcon :name="sound.enabled ? 'sound-on' : 'sound-off'" />
+          </button>
           <span id="current-time">{{ now }}</span>
           <span class="role-badge">{{ roleText(session.user.role) }}</span>
-          <span class="env-badge">PRODUCTION</span>
         </div>
       </header>
       <div class="page-container">

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 /** 属性检查器：画布右侧滑出面板，编辑选中节点/动作的全部属性。 */
+import { protocolLabels, protocolTypes } from "../lib/constants";
 import { actionLabels, nodeLabels } from "./types";
 import type { FlowDefinition, FlowNode, NodeType, Path } from "./types";
 import { clone, createAction, createId, createNode } from "./model";
 import ActionFields from "./ActionFields.vue";
 import AssertionFields from "./AssertionFields.vue";
+import CommItemPicker from "./CommItemPicker.vue";
 import JsonField from "./JsonField.vue";
 import TypeAdder from "./TypeAdder.vue";
 
@@ -83,7 +85,13 @@ function onSubflowNameInput(event: Event) {
   emit("updateDefinition", next);
 }
 
-const protocolOptions = ["simulator", "serial", "can", "tcp", "modbus", "bluetooth", "wifi", "mqtt", "jlink", "carvera"];
+const protocolOptions = protocolTypes;
+
+/** 切换通讯协议：原来选的通讯项是别的类型，不再适用，回到“默认”。 */
+function onProtocolChange(event: Event) {
+  const protocol = inputValue(event);
+  update({ protocol, ...(props.node.comm ? { comm: "" } : {}) });
+}
 </script>
 
 <template>
@@ -105,10 +113,11 @@ const protocolOptions = ["simulator", "serial", "can", "tcp", "modbus", "bluetoo
     <template v-if="node.type === 'test'">
       <label class="pilot-field">
         <span>通讯协议</span>
-        <select :value="node.protocol" @change="update({ protocol: inputValue($event) })">
-          <option v-for="protocol in protocolOptions" :key="protocol" :value="protocol">{{ protocol }}</option>
+        <select :value="node.protocol" @change="onProtocolChange">
+          <option v-for="protocol in protocolOptions" :key="protocol" :value="protocol">{{ protocolLabels[protocol] }}</option>
         </select>
       </label>
+      <CommItemPicker :protocol="node.protocol || ''" :comm="node.comm" @change="(comm) => update({ comm })" />
       <div class="pilot-field-grid">
         <label class="pilot-field"><span>超时 ms</span><input type="number" :value="node.timeout_ms" @input="update({ timeout_ms: Number(inputValue($event)) })"></label>
         <label class="pilot-field"><span>重试</span><input type="number" :value="node.retries" @input="update({ retries: Number(inputValue($event)) })"></label>

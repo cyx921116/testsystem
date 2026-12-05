@@ -1,23 +1,41 @@
 <script setup lang="ts">
 /**
- * 登录页：左右分栏布局 —— 左侧品牌视觉区（产品标语 / 特性列点 / 氛围光斑），
- * 右侧玻璃质感登录卡（账号密码 + 初始账号快捷填充）。
+ * 登录页：左右分栏布局 —— 左侧品牌视觉区（产品标语 / 特性列点），右侧登录卡。
+ * 「初始账号」快捷填充只在后端确认账号还在用初始密码时出现（改过密码后自动消失）。
  * 登录成功后跳转生产测试页；身份会写入测试运行与报告，配置操作由后端按角色授权。
  */
-import { ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
+import { api } from "../lib/api";
+import type { LoginHints } from "../lib/types";
 import { login, session } from "../stores/session";
+
+type HintAccount = LoginHints["accounts"][number];
 
 const router = useRouter();
 const username = ref("");
 const password = ref("");
 const error = ref("");
 const submitting = ref(false);
+/** 初始账号提示：后端只返回密码仍是初始值的默认账号；取不到就不显示 */
+const accounts = ref<HintAccount[]>([]);
 
-/** 初始账号快捷填充：点击即填入预置的管理员/操作工凭据。 */
-function fillAccount(account: string) {
-  username.value = account;
-  password.value = account === "admin" ? "admin123" : "operator123";
+const hintText = computed(() => accounts.value.length
+  ? `初始账号：${accounts.value.map((item) => `${item.username} / ${item.password}`).join("，")}。首次登录后请点左下角「密码」尽快修改。`
+  : "");
+
+onMounted(async () => {
+  try {
+    accounts.value = (await api<LoginHints>("/api/auth/login-hints")).accounts;
+  } catch {
+    accounts.value = [];
+  }
+});
+
+/** 初始账号快捷填充：点击即填入该账号凭据。 */
+function fillAccount(account: HintAccount) {
+  username.value = account.username;
+  password.value = account.password;
 }
 
 /** 提交登录：成功后回首页；失败在表单下方展示后端返回的原因。 */
@@ -44,15 +62,15 @@ async function submit() {
         <div><strong>PILOT</strong><small>PRODUCTION TEST OS</small></div>
       </div>
       <h1>生产测试，<br>一屏掌控。</h1>
-      <p class="hero-sub">低代码流程编排 · 扫码即测 · 报告全程追溯 · MES 无缝集成</p>
+      <p class="hero-sub">低代码流程编排 · 扫码即测 · 多通道老化 · 报告全程追溯 · MES 无缝集成</p>
       <ul class="hero-points">
-        <li><i class="dot dot-cyan" />图形化流程画布，步骤逻辑一目了然</li>
-        <li><i class="dot dot-violet" />SN 与报告一对一绑定，失败复测受控</li>
-        <li><i class="dot dot-blue" />Carvera 全指令手动控制与通讯日志</li>
+        <li><i class="dot dot-gold" />图形化流程画布，测试逻辑一目了然</li>
+        <li><i class="dot dot-orange" />SN 与报告一对一绑定，失败复测受控</li>
+        <li><i class="dot dot-blue" />多通道老化并行跑，每个通道独立进程互不干扰</li>
       </ul>
     </section>
 
-    <!-- 右侧登录卡：毛玻璃面板 + 表单 + 初始账号快捷键 -->
+    <!-- 右侧登录卡：表单 + 初始账号快捷填充（仅初始密码未修改时显示） -->
     <section class="auth-card" aria-labelledby="login-title">
       <span class="eyebrow">WORKSTATION ACCESS</span>
       <h2 id="login-title">登录生产工作站</h2>
@@ -67,21 +85,24 @@ async function submit() {
           <input id="login-password" v-model="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
         </div>
         <p class="login-error" role="alert">{{ error }}</p>
-        <button class="btn btn-primary btn-large btn-block" type="submit" :disabled="submitting">登录工作站</button>
+        <button class="btn btn-primary btn-large btn-block" type="submit" :disabled="submitting">{{ submitting ? "登录中…" : "登录工作站" }}</button>
       </form>
-      <!-- 初始账号快捷填充：便于演示与首次使用 -->
-      <div class="account-shortcuts">
-        <button type="button" @click="fillAccount('admin')"><span>管理员</span><small>流程、协议、MES、账号与测试</small></button>
-        <button type="button" @click="fillAccount('operator')"><span>操作工</span><small>扫码、测试与结果追溯</small></button>
-      </div>
-      <p class="auth-note">初始账号 admin / admin123，operator / operator123<br>首次登录后请通过“修改密码”更新凭据。</p>
+      <template v-if="accounts.length">
+        <div class="account-shortcuts">
+          <button v-for="account in accounts" :key="account.username" type="button" @click="fillAccount(account)">
+            <span>{{ account.display_name }}</span>
+            <small>{{ account.role === "admin" ? "全部功能：流程、协议、MES、账号与设置" : "扫码、测试与结果追溯" }}</small>
+          </button>
+        </div>
+        <p class="auth-note">{{ hintText }}</p>
+      </template>
     </section>
     <div class="auth-footnote">PILOT · 安全、清晰、可追溯的生产测试</div>
   </div>
 </template>
 
 <style scoped>
-/* 整屏布局：左右两栏居中；背景叠琥珀金/暖橙/冰青三束氛围光 + 暖灰网格纹理 */
+/* 整屏布局：左右两栏居中；左上角一束淡暖光呼应主色，不再铺网格 */
 .auth-screen {
   position: relative;
   display: flex;
@@ -91,58 +112,47 @@ async function submit() {
   min-height: 100vh;
   padding: 32px 48px;
   background:
-    radial-gradient(720px 420px at 24% 30%, rgba(240, 182, 74, .13), transparent 62%),
-    radial-gradient(640px 460px at 82% 70%, rgba(232, 131, 63, .11), transparent 60%),
-    radial-gradient(520px 380px at 60% 8%, rgba(76, 201, 240, .08), transparent 60%),
-    linear-gradient(rgba(240, 182, 74, .03) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(240, 182, 74, .03) 1px, transparent 1px),
+    radial-gradient(760px 460px at 22% 28%, rgba(245, 185, 75, .10), transparent 62%),
+    radial-gradient(620px 420px at 84% 78%, rgba(88, 181, 232, .06), transparent 60%),
     var(--bg);
-  background-size: auto, auto, auto, 36px 36px, 36px 36px, auto;
 }
 
-/* 左侧品牌区：大号标语 + 白→金→橙渐变文字强调 */
-.auth-hero { max-width: 460px; animation: rise-in .4s ease-out; }
+/* 左侧品牌区：大号标语 + 白→金渐变文字强调 */
+.auth-hero { max-width: 470px; animation: rise-in .4s ease-out; }
 .auth-hero-brand { display: flex; align-items: center; gap: 11px; margin-bottom: 34px; }
 .auth-hero-brand strong { display: block; font-size: 18px; letter-spacing: 3px; }
 .auth-hero-brand small { display: block; color: var(--text-3); font-size: 9.5px; letter-spacing: 1.6px; }
 .brand-mark { display: flex; gap: 3px; }
-.brand-mark span {
-  width: 6px;
-  height: 24px;
-  border-radius: 2px;
-  background: var(--grad-primary);
-  box-shadow: 0 0 12px rgba(240, 182, 74, .55);
-}
+.brand-mark span { width: 6px; height: 24px; border-radius: 2px; background: var(--grad-primary); }
 .brand-mark span:nth-child(2) { height: 17px; margin-top: 7px; opacity: .75; }
 .brand-mark span:nth-child(3) { height: 11px; margin-top: 13px; opacity: .5; }
 .auth-hero h1 {
   font-size: 46px;
   line-height: 1.18;
   letter-spacing: 1px;
-  background: linear-gradient(120deg, #f7f3ea 30%, var(--primary-strong) 70%, var(--accent));
+  background: linear-gradient(120deg, #f7f3ea 55%, var(--primary-strong) 90%, var(--accent));
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
 }
-.hero-sub { margin-top: 14px; color: var(--text-2); font-size: 14.5px; letter-spacing: .5px; }
+.hero-sub { margin-top: 14px; color: var(--text-2); font-size: 14.5px; letter-spacing: .3px; }
 .hero-points { margin: 30px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 13px; }
 .hero-points li { display: flex; align-items: center; gap: 11px; color: var(--text-2); font-size: 13px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-/* 特性列点三色：金（主色）/ 橙（辅色）/ 冰青（运行态） */
-.dot-cyan { background: var(--primary); box-shadow: 0 0 9px var(--primary); }
-.dot-violet { background: var(--accent); box-shadow: 0 0 9px var(--accent); }
-.dot-blue { background: var(--running); box-shadow: 0 0 9px var(--running); }
+.dot-gold { background: var(--primary); }
+.dot-orange { background: var(--accent); }
+.dot-blue { background: var(--running); }
+@keyframes rise-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 
-/* 右侧登录卡：毛玻璃 + 金色描边辉光 */
+/* 右侧登录卡：单层表面 + 细边框 */
 .auth-card {
   width: 100%;
   max-width: 400px;
   padding: 30px 32px 24px;
-  background: var(--surface-glass);
-  border: 1px solid var(--primary-border);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
   border-radius: 18px;
-  box-shadow: var(--shadow-lg), 0 0 54px rgba(240, 182, 74, .1);
-  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-lg);
   animation: rise-in .35s ease-out;
 }
 .auth-card h2 { margin: 5px 0 7px; font-size: 21px; }
@@ -150,20 +160,20 @@ async function submit() {
 .login-form { display: flex; flex-direction: column; gap: 13px; margin-top: 20px; }
 .login-error { min-height: 18px; color: var(--fail); font-size: 12.5px; }
 
-/* 初始账号快捷键：双列卡片按钮 */
-.account-shortcuts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
+/* 初始账号快捷键：按账号并排的小卡片按钮 */
+.account-shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 16px; }
 .account-shortcuts button {
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: var(--input-bg);
+  background: var(--surface-2);
   text-align: left;
-  transition: border-color .15s, background .15s, box-shadow .15s;
+  transition: border-color .15s, background .15s;
 }
-.account-shortcuts button:hover { border-color: var(--primary); background: var(--primary-soft); box-shadow: 0 0 14px color-mix(in srgb, var(--primary) 15%, transparent); }
+.account-shortcuts button:hover { border-color: var(--primary-border); background: var(--primary-soft); }
 .account-shortcuts span { display: block; font-size: 13px; font-weight: 700; }
 .account-shortcuts small { display: block; margin-top: 2px; color: var(--text-3); font-size: 11px; }
-.auth-note { margin-top: 16px; color: var(--text-3); font-size: 11.5px; line-height: 1.7; text-align: center; }
+.auth-note { margin-top: 14px; color: var(--text-3); font-size: 12px; line-height: 1.7; text-align: center; }
 
 /* 页脚标语：固定在整屏底部居中 */
 .auth-footnote { position: absolute; bottom: 22px; left: 0; right: 0; text-align: center; color: var(--text-3); font-size: 11.5px; letter-spacing: 1px; }

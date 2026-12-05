@@ -15,14 +15,16 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
+from .data_codec import CODEC_OVERRIDE_KEYS, DataCodecError, build_frame, parse_frame
 from .database import DEFAULT_FLASHER_CONFIG, Database
 from .flasher import FlashError, build_flash_record, create_flasher
 from .protocols import BaseProtocol, ProtocolError, create_protocol
-from .utils import json_dumps, new_id, render_template, resolve_path, resolve_value, utc_now
+from .utils import json_dumps, log_exception, new_id, render_template, resolve_path, resolve_value, utc_now
 
 
 class StepFailure(RuntimeError):
@@ -45,6 +47,10 @@ class StepFailure(RuntimeError):
 
 class DebugAborted(RuntimeError):
     """单步调试中被手动中止：按执行异常收尾（调试运行不生成报告）。"""
+
+
+class RunCancelled(RuntimeError):
+    """执行被外部取消（老化通道收到停止命令）：不算测试失败，由调用方收尾。"""
 
 
 class _DebugSession:
@@ -85,6 +91,18 @@ def _text(value: Any) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False)
     return str(value)
+
+
+def _sleep(seconds: float, cancel: Callable[[], bool] | None = None) -> None:
+    """可中断的延时：分段睡，每段之间检查取消（老化通道停止时不必等 sleep 睡完）。"""
+    deadline = time.monotonic() + seconds
+    while True:
+        if cancel is not None and cancel():
+            raise RunCancelled("执行已被停止")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.2, remaining))
 
 
 #: 单条打印文本的保存上限：超长响应只保留开头，避免整段数据写进数据库和调试面板
@@ -128,6 +146,166 @@ def _resolve_print(action: dict[str, Any], context: dict[str, Any]) -> str:
     if len(text) > PRINT_MAX_CHARS:
         text = f"{text[:PRINT_MAX_CHARS]}…（共 {len(text)} 字符，已截断）"
     return text
+
+
+#: “文本提数”失败时随失败信息带回的原文上限：够看出设备回了什么，又不把整段应答写进数据库
+EXTRACT_TEXT_MAX_CHARS = 200
+#: 看起来是整数的文本（``"12"``、``"-3"``）
+_INTEGER_TEXT = re.compile(r"^[+-]?\d+$")
+#: 看起来是小数的文本（``"3.85"``、``".5"``、``"4."``、``"1e-3"``）；不认 nan / inf
+_FLOAT_TEXT = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def _has_path(context: dict[str, Any], path: str) -> bool:
+    """变量路径能否取到值。"""
+    try:
+        resolve_path(context, path)
+    except KeyError:
+        return False
+    return True
+
+
+def _text_number(text: str) -> int | float | None:
+    """像数字的文本转成 int / float（``"3.85"`` → 3.85，``"12"`` → 12），其余返回 None。"""
+    if _INTEGER_TEXT.fullmatch(text):
+        return int(text)
+    if _FLOAT_TEXT.fullmatch(text):
+        return float(text)
+    return None
+
+
+def _extract_value(action: dict[str, Any], context: dict[str, Any], assertions: list[dict[str, Any]]) -> Any:
+    """“文本提数”动作：在 source 文本里按正则取一个捕获组，转成数值或文本后返回（由调用方存进变量）。
+
+    典型用法：设备回的是 ``V3.85`` 这样的带前缀文本，数值断言比较不了，先在这里取出 3.85 再断言、画曲线。
+    - source 的取值规则与“打印变量”相同（${} 模板 / 裸变量路径 / 混排文本），对象整体转成 JSON 文本再查找；
+      但 ${} 里出现不存在的变量直接判失败——拿一段“未定义”的占位文本去匹配，结果没有意义；
+    - 没填 group：正则里有捕获组就取第 1 个，没有就取整个匹配；
+    - value_type：auto（缺省）能转成数字的存数值、其余保持文本；number 必须是数值；text 一律保持文本；
+    - 没匹配到：填了 default 就存 default，否则按测试项失败处理（设备应答里找不到要的数值）。
+    """
+    def fail(message: str, text: str, expected: Any = None) -> StepFailure:
+        shown = text if len(text) <= EXTRACT_TEXT_MAX_CHARS else f"{text[:EXTRACT_TEXT_MAX_CHARS]}…（共 {len(text)} 字符）"
+        return StepFailure(f"文本提数失败：{message}", actual=shown, expected=expected, assertions=assertions)
+
+    source = action.get("source")
+    if isinstance(source, str) and "${" in source:
+        missing = list(dict.fromkeys(
+            name.strip() for name in _PLACEHOLDER.findall(source) if not _has_path(context, name.strip())
+        ))
+        if missing:
+            raise fail(f"未定义的变量：{'、'.join(missing)}", source)
+        text = _display(render_template(source, context))
+    else:
+        text = _display(resolve_value(source, context))
+
+    pattern = str(action["pattern"])
+    try:
+        match = re.search(pattern, text)
+    except re.error as exc:  # 正则在保存流程时校验过；走到这里说明流程数据被绕过校验改过
+        raise fail(f"正则无效：{exc}", text, pattern) from exc
+    if match is None:
+        if "default" in action:
+            return render_template(action["default"], context)
+        raise fail("文本里没有与正则匹配的内容", text, pattern)
+
+    group: int | str = 1 if match.re.groups else 0
+    requested = action.get("group")
+    if requested not in (None, ""):
+        name = str(requested).strip()
+        group = int(name) if name.isdigit() else name
+    try:
+        picked = match.group(group)
+    except (IndexError, re.error) as exc:
+        raise fail(f"正则里没有捕获组 {group!r}", text, pattern) from exc
+    if picked is None:
+        raise fail(f"捕获组 {group!r} 没有参与匹配（命中的分支里没有这一组）", text, pattern)
+
+    value_type = str(action.get("value_type") or "auto")
+    number = _text_number(picked.strip())
+    if value_type == "number" and number is None:
+        raise fail(f"提取到的 {picked!r} 不是数值", text, pattern)
+    if value_type == "text" or number is None:
+        return picked
+    return number
+
+
+def _codec_overrides(action: dict[str, Any], direction: str, **leading: Any) -> dict[str, Any]:
+    """收集动作 codec 里属于某个方向（send_ / receive_）的覆盖项，并在最前面放上固定键（如下发格式）。
+
+    codec 用的是和通讯配置页相同的键名，所以直接并入协议层 options 就能覆盖通讯项里的配置。
+    """
+    options: dict[str, Any] = dict(leading)
+    codec = action.get("codec")
+    if isinstance(codec, dict):
+        options.update(
+            {key: value for key, value in codec.items() if key in CODEC_OVERRIDE_KEYS and key.startswith(f"{direction}_")}
+        )
+    return options
+
+
+def _can_ids(action: dict[str, Any]) -> dict[str, str]:
+    """动作里单独填写的 CAN ID（仅 CAN 通讯项使用）；留空则不带，协议层回退到通讯配置。"""
+    return {
+        key: str(action[key]).strip()
+        for key in ("can_id", "response_id")
+        if str(action.get(key) or "").strip()
+    }
+
+
+def _send_plan(action: dict[str, Any], context: dict[str, Any]) -> tuple[Any, Any, dict[str, Any]]:
+    """按动作的“下发格式”算出要发的数据、编码参数和协议层覆盖项，返回 (data, encoding, options)。
+
+    - config（默认，老流程没有该字段时等同此项）：数据原样，encoding 取动作的 encoding，编解码沿用通讯项配置；
+    - decimal：数据原样，按十进制格式 + 动作里设置的数值类型 / 字节序 / 缩放编码；
+    - frame：数据换成按字段表拼好的字节（协议层遇到 bytes 原样发出）；
+    - text / json：按该格式编码。
+    """
+    mode = str(action.get("send_mode") or "config")
+    data = render_template(action.get("data"), context)
+    if mode == "decimal":
+        # encoding 置空：旧版 encoding 字段优先级高于配置，带着它会盖掉这里的十进制设置
+        return data, None, _codec_overrides(action, "send", send_format="decimal")
+    if mode == "frame":
+        try:
+            data = build_frame(action.get("frame") or {}, context)
+        except DataCodecError as exc:
+            raise StepFailure(f"组帧失败：{exc}") from exc
+        return data, None, {}
+    if mode in {"text", "json"}:
+        return data, mode, {}
+    return data, action.get("encoding"), {}
+
+
+def _receive_options(action: dict[str, Any]) -> dict[str, Any]:
+    """按动作的“响应解析”生成协议层覆盖项；config（默认）返回空，沿用通讯项配置。"""
+    mode = str(action.get("receive_mode") or "config")
+    if mode == "decimal":
+        return _codec_overrides(action, "receive", receive_format="decimal")
+    if mode in {"text", "json", "hex"}:
+        return {"receive_format": mode}
+    if mode == "fields":
+        # 先取原始字节，收到后再按字段表拆分（见 _finish_receive）
+        return {"receive_format": "raw"}
+    return {}
+
+
+def _finish_receive(action: dict[str, Any], value: Any) -> Any:
+    """响应后处理：“按字段拆分”把原始字节解成 {字段名: 数值, …, raw_hex}，其余格式原样返回。
+
+    拆分失败（帧头 / 校验不符、字段越界）抛 StepFailure，并把收到的原始数据（HEX）作为实际值
+    带进报告，便于对照是哪一字节不对。
+    """
+    if str(action.get("receive_mode") or "config") != "fields":
+        return value
+    raw_hex = ""
+    try:
+        if not isinstance(value, (bytes, bytearray)):
+            raise DataCodecError("通讯项没有返回原始字节，无法按字段拆分")
+        raw_hex = bytes(value).hex(" ").upper()
+        return parse_frame(bytes(value), action.get("parse") or {})
+    except DataCodecError as exc:
+        raise StepFailure(f"响应拆分失败：{exc}", actual=raw_hex or None) from exc
 
 
 def _elapsed_ms(started_at: str) -> int:
@@ -182,6 +360,8 @@ class TestExecutor:
         self.debug_sessions: dict[str, _DebugSession] = {}
         # 已结束的调试运行的最终状态（run_id → 状态字典），调试结束后弹窗仍可查看变量与打印输出
         self.debug_history: dict[str, dict[str, Any]] = {}
+        # 一次运行彻底结束时调用（app.py 用它释放本次运行占用的串口/设备）
+        self.on_finished: Callable[[str], None] | None = None
         self._debug_lock = threading.Lock()
 
     def submit(self, run_id: str) -> None:
@@ -194,10 +374,15 @@ class TestExecutor:
             self.debug_sessions[run_id] = _DebugSession(breakpoints)
 
     def debug_command(self, run_id: str, command: str) -> bool:
-        """下发调试命令（continue/step/stop）；仅在暂停中接受，返回是否已受理。"""
+        """下发调试命令（continue/step/stop）；仅在暂停中接受，返回是否已受理。
+
+        受理与执行线程取命令共用 _debug_lock：交接进行中（执行线程已经醒来、还没解除暂停）不受理，
+        这时受理的命令会被随后的清事件弄丢。上一条命令还没被执行线程取走时同样不受理：
+        会话里只放得下一条命令，这时受理等于让后到的把先到的覆盖掉，接口说“已受理”的那条不会被执行。
+        """
         with self._debug_lock:
             session = self.debug_sessions.get(run_id)
-            if session is None or session.paused_at is None:
+            if session is None or session.paused_at is None or session.command is not None:
                 return False
             session.command = command
             session.event.set()
@@ -248,9 +433,14 @@ class TestExecutor:
         session.variables = _safe_snapshot(context)
         self.db.execute("UPDATE test_runs SET current_item = ? WHERE id = ?", (step["id"], run_id))
         session.event.wait()
-        command, session.command = session.command, None
-        session.event.clear()
-        session.paused_at = None
+        # 取命令、清事件、解除暂停三步在锁内一次做完（与 debug_command 同一把锁）。
+        # 接口线程是看到“暂停中”才受理命令并置起事件的：这三步要是不加锁，一条命令可能在执行线程
+        # 读完旧命令之后、清事件之前被受理，它置起的事件随即被清掉——接口返回“已受理”，命令却永远不被执行，
+        # 运行停在下一个测试项，而执行器只有一个工作线程，后面的测试都会跟着排队。
+        with self._debug_lock:
+            session.paused_at = None
+            command, session.command = session.command, None
+            session.event.clear()
         if command == "stop":
             raise DebugAborted("调试已手动中止")
         session.mode = "step" if command == "step" else "continue"
@@ -265,12 +455,16 @@ class TestExecutor:
         self.pool.shutdown(wait=True, cancel_futures=True)
 
     def _protocol(self, name: str, cache: dict[str, BaseProtocol], context: dict[str, Any]) -> BaseProtocol:
-        """按协议名取本次运行的协议连接（懒创建并缓存），并向仿真器注入运行上下文。"""
+        """按通讯项名字取本次运行的协议连接（懒创建并缓存），并向仿真器注入运行上下文。
+
+        通讯项是通讯配置页里的某一项（内置项名字即协议类型，如 serial；自定义项如 serial_2），
+        连接参数取它的配置，驱动按它所属的协议类型创建。
+        """
         if name not in cache:
-            row = self.db.one("SELECT config_json FROM protocol_configs WHERE name = ?", (name,))
+            row = self.db.one("SELECT protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
             if row is None:
-                raise ProtocolError(f"通讯协议 {name} 尚未配置")
-            cache[name] = create_protocol(name, json.loads(row["config_json"]))
+                raise ProtocolError(f"通讯项 {name} 不存在（可能已被删除），请在流程编排里重新选择通讯项")
+            cache[name] = create_protocol(row["protocol"] or name, json.loads(row["config_json"]))
         protocol = cache[name]
         if hasattr(protocol, "set_context"):
             protocol.set_context(context)
@@ -368,6 +562,7 @@ class TestExecutor:
         item_path: str = "",
         prints: list[dict[str, Any]] | None = None,
         attempt: int = 1,
+        cancel: Callable[[], bool] | None = None,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         """顺序执行一个测试项的全部动作，返回（最后值, 期望值, 断言明细）。
 
@@ -375,6 +570,8 @@ class TestExecutor:
         供后续动作/断言用 ${} 引用；断言失败立即抛 StepFailure 中断本测试项。
         prints 由调用方传入，收集“打印变量”动作的输出（带第几次尝试）：动作一执行
         就写入列表，所以后面的断言失败时，之前打印的内容仍然保留。
+        cancel（可选）返回 True 时在每个动作前和 sleep 的分段之间抛 RunCancelled：
+        老化通道靠它及时响应停止命令；生产测试不传，行为不变。
         """
         started = time.monotonic()
         last_value: Any = None
@@ -382,6 +579,8 @@ class TestExecutor:
         assertions: list[dict[str, Any]] = []
         output = prints if prints is not None else []
         for action in step["actions"]:
+            if cancel is not None and cancel():
+                raise RunCancelled("执行已被停止")
             elapsed_ms = (time.monotonic() - started) * 1000
             remaining_ms = int(step["timeout_ms"]) - elapsed_ms
             if remaining_ms <= 0:
@@ -396,14 +595,14 @@ class TestExecutor:
                 duration_ms = int(action["duration_ms"])
                 if duration_ms > remaining_ms:
                     # sleep 不得超出测试项时限：睡到时限即按超时失败
-                    time.sleep(remaining_ms / 1000)
+                    _sleep(remaining_ms / 1000, cancel)
                     raise StepFailure(
                         f"测试项超过 {step['timeout_ms']} ms 超时限制（sleep {duration_ms} ms）",
                         actual=last_value,
                         expected=last_expected,
                         assertions=assertions,
                     )
-                time.sleep(duration_ms / 1000)
+                _sleep(duration_ms / 1000, cancel)
                 continue
             if action_type == "set":
                 context[action["variable"]] = render_template(action.get("value"), context)
@@ -416,6 +615,10 @@ class TestExecutor:
                     "attempt": attempt,
                 })
                 continue
+            if action_type == "extract":
+                # 文本提数：从应答文本里按正则取出数值（或文本）存进变量；取不到按测试项失败处理（或存 default）
+                context[action["variable"]] = _extract_value(action, context, assertions)
+                continue
             if action_type == "flash":
                 result = self._execute_flash(
                     action, step, context, flashers if flashers is not None else {}, on_progress, item_path,
@@ -427,18 +630,42 @@ class TestExecutor:
                     context[action["save_as"]] = result
                 continue
 
-            protocol = self._protocol(step["protocol"], protocols, context)
+            # 通讯项：测试项指定了自定义通讯项（comm）就用它，否则用该协议的内置项
+            protocol = self._protocol(str(step.get("comm") or step["protocol"]), protocols, context)
             if action_type == "request":
-                data = render_template(action["data"], context)
+                data, encoding, options = _send_plan(action, context)
                 # 请求超时取“测试项剩余预算”，避免单动作耗尽整个测试项时限
-                last_value = protocol.request(data, action.get("encoding"), max(1, int(remaining_ms)))
+                try:
+                    last_value = _finish_receive(
+                        action,
+                        protocol.request(
+                            data, encoding, max(1, int(remaining_ms)),
+                            {**options, **_receive_options(action), **_can_ids(action)},
+                        ),
+                    )
+                except StepFailure as exc:
+                    if exc.actual is not None:
+                        last_value = exc.actual
+                    raise
                 context["last_response"] = last_value
                 if action.get("save_as"):
                     context[action["save_as"]] = last_value
             elif action_type == "send":
-                protocol.send(render_template(action["data"], context), action.get("encoding"))
+                data, encoding, options = _send_plan(action, context)
+                protocol.send(data, encoding, {**options, **_can_ids(action)})
             elif action_type == "receive":
-                last_value = protocol.receive(int(action.get("timeout_ms", 1000)), int(action.get("size", 4096)))
+                try:
+                    last_value = _finish_receive(
+                        action,
+                        protocol.receive(
+                            int(action.get("timeout_ms", 1000)), int(action.get("size", 4096)),
+                            {**_receive_options(action), **_can_ids(action)},
+                        ),
+                    )
+                except StepFailure as exc:
+                    if exc.actual is not None:
+                        last_value = exc.actual
+                    raise
                 context["last_response"] = last_value
                 context[action["save_as"]] = last_value
             elif action_type == "execute":
@@ -532,6 +759,13 @@ class TestExecutor:
                 "UPDATE test_runs SET status = 'FAIL', error = ?, finished_at = ? WHERE id = ?",
                 ("报告生成失败，请联系管理员", utc_now(), run_id),
             )
+        finally:
+            # 运行彻底结束（报告与 MES 上传都处理完）：通知外部释放本次运行占用的串口/设备
+            if self.on_finished is not None:
+                try:
+                    self.on_finished(run_id)
+                except Exception:
+                    log_exception()
 
     def _execute_run(self, run_id: str, protocols: dict[str, BaseProtocol], flashers: dict[str, Any]) -> None:
         """执行一次运行：v2 控制流交 ControlFlowRunner；v1 逐步骤执行并处理重试/失败策略。"""
@@ -675,7 +909,8 @@ class TestExecutor:
             status = "PASS" if failed == 0 and items and not run["error"] else "FAIL"
             duration_ms = _elapsed_ms(run["started_at"])
             report_id = new_id("report")
-            report_no = f"RPT-{datetime.now(UTC):%Y%m%d}-{uuid.uuid4().hex[:8].upper()}"
+            # 报告编号里的日期用本地日期：凌晨测试的报告编号不该是前一天
+            report_no = f"RPT-{datetime.now().astimezone():%Y%m%d}-{uuid.uuid4().hex[:8].upper()}"
             summary = {"total": len(items), "passed": passed, "failed": failed}
             controls = connection.execute(
                 "SELECT * FROM control_events WHERE run_id = ? ORDER BY id", (run_id,)

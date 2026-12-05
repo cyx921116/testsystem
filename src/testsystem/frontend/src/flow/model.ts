@@ -1,7 +1,7 @@
 /**
  * 图形流程编辑器的数据模型层：节点/动作的工厂函数与不可变路径更新工具。
  *
- * 所有编辑操作返回新对象（setAt 沿路径逐层浅拷贝），配合 React 状态更新触发重渲染；
+ * 所有编辑操作返回新对象（setAt 沿路径逐层浅拷贝），赋回响应式草稿即可触发重渲染；
  * Path 为从流程定义根到目标值的下标/键序列（如 ["steps", 0, "then", 1]）。
  */
 import type { Action, FlowDefinition, FlowNode, NodeType, Path } from "./types";
@@ -28,6 +28,8 @@ export function createAction(type: string, protocol?: string): Action {
     receive: { type, save_as: "response", timeout_ms: 1000, size: 4096 },
     execute: { type, operation: "read_holding_registers", params: { address: 0, count: 1 }, save_as: "result" },
     set: { type, variable: "expected_value", value: "PASS" },
+    // 文本提数：从最近一次应答里取第一个数字（圆括号里的内容）存进变量
+    extract: { type, source: "${last_response}", pattern: "([\\d.]+)", variable: "value" },
     assert: { type, actual: "${response}", operator: "equals", expected: "PASS" },
     sleep: { type, duration_ms: 500 },
     flash: { type, firmware: "", target: "", save_as: "flash_result", options: { erase: true, verify: true, reset: true, timeout_ms: 60000 } },
@@ -139,7 +141,7 @@ export function reorderSequence(definition: FlowDefinition, sequencePath: Path, 
   }) as FlowDefinition;
 }
 
-/** 路径 → 字符串键（React key / 选中态标识）。 */
+/** 路径 → 字符串键（列表 key / 选中态标识）。 */
 export function pathKey(path: Path): string {
   return path.join(".");
 }

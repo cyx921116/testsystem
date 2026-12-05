@@ -4,23 +4,37 @@ import { computed } from "vue";
 import { Handle, Position } from "@vue-flow/core";
 import type { PilotNodeData } from "./graph";
 import type { Action } from "./types";
+import type { FrameSpec } from "../lib/types";
+import { protocolLabel } from "../lib/constants";
+import { commItems } from "../stores/commItems";
 import { actionLabels, nodeLabels } from "./types";
 
 /** 自定义画布节点：按节点类型渲染摘要信息（测试项动作、条件分支计数、并行分支等）。 */
 const props = defineProps<{ data: PilotNodeData; selected?: boolean }>();
 
 function actionSummary(action: Action): string {
-  if (["request", "send"].includes(action.type)) return String(action.data ?? "");
+  if (["request", "send"].includes(action.type)) {
+    const mode = String(action.send_mode || "config");
+    if (mode === "frame") return `结构化帧 · ${(action.frame as FrameSpec | undefined)?.fields?.length || 0} 个字段`;
+    return mode === "config" ? String(action.data ?? "") : `${mode} · ${String(action.data ?? "")}`;
+  }
   if (action.type === "assert") return `${String(action.actual ?? "")} ${String(action.operator)} ${String(action.expected ?? "")}`;
   if (action.type === "execute") return String(action.operation ?? "");
   if (action.type === "set") return `${String(action.variable)} = ${String(action.value)}`;
+  if (action.type === "extract") return `${String(action.variable ?? "")} ← /${String(action.pattern ?? "")}/`;
   if (action.type === "print") return `${String(action.label || action.value || "")}`;
   if (action.type === "sleep") return `${String(action.duration_ms)} ms`;
   if (action.type === "flash") return `烧录 ${String(action.firmware || "未选择固件")}`;
+  if (String(action.receive_mode || "config") === "fields") return `按字段拆分 → ${String(action.save_as ?? "")}`;
   return String(action.save_as ?? action.type);
 }
 
 const ast = computed(() => props.data.ast!);
+/** 测试项选用的自定义通讯项显示名（如“串口-主板”）；没选或已删除时为空。 */
+const commLabel = computed(() => {
+  const name = ast.value.comm;
+  return name ? commItems.items.find((item) => item.name === name)?.label || name : "";
+});
 </script>
 
 <template>
@@ -37,7 +51,7 @@ const ast = computed(() => props.data.ast!);
       <small>{{ ast.id }}</small>
     </div>
     <div v-if="ast.type === 'test'" class="pilot-rf-body">
-      <span>{{ ast.protocol }} · {{ ast.timeout_ms }} ms · 重试 {{ ast.retries }}</span>
+      <span>{{ protocolLabel(ast.protocol) }}<template v-if="commLabel"> · {{ commLabel }}</template> · {{ ast.timeout_ms }} ms · 重试 {{ ast.retries }}</span>
       <div class="pilot-rf-actions">
         <code v-for="(action, index) in (ast.actions || []).slice(0, 3)" :key="index">{{ index + 1 }}. {{ actionLabels[action.type] }} · {{ actionSummary(action) }}</code>
         <small v-if="(ast.actions || []).length > 3">另 {{ ast.actions!.length - 3 }} 个动作</small>
