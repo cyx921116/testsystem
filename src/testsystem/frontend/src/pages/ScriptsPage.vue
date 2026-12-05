@@ -146,6 +146,7 @@ watch(draftId, expandDraftGroup);
 
 async function openScript(scriptId: number) {
   if (scriptId === draftId.value) return;
+  if (saving.value) { toast("正在保存流程，请等保存完成后再切换", "error"); return; }
   if (!(await confirmDiscard())) return;
   const script = data.scripts.find((item) => item.id === scriptId);
   if (!script) return;
@@ -175,6 +176,7 @@ function newScriptDraft(productCode = ""): any {
 }
 
 async function createNewScript(productCode = "") {
+  if (saving.value) { toast("正在保存流程，请等保存完成后再新建", "error"); return; }
   if (!(await confirmDiscard())) return;
   draftId.value = null;
   draftVersion.value = null;
@@ -247,12 +249,12 @@ const stationOptions = computed(() => masterOptions(data.master.stations, draft.
 
 // ---------- 校验 / 保存 / JSON ----------
 
-/** 编译校验草稿并展示结果；返回是否通过。 */
-async function validateScript(showSuccess = true): Promise<boolean> {
+/** 编译校验草稿并展示结果；返回是否通过。可传入要校验的定义（保存时校验提交快照，而不是此刻的草稿）。 */
+async function validateScript(showSuccess = true, target?: unknown): Promise<boolean> {
   try {
     const result = await api<{ valid: boolean; message?: string; errors?: string[] }>("/api/scripts/validate", {
       method: "POST",
-      body: { definition: draft.value },
+      body: { definition: target ?? draft.value },
     });
     validation.value = result;
     if (showSuccess && result.valid) toast("脚本编译校验通过", "success");
@@ -268,13 +270,20 @@ async function saveScript() {
   if (saving.value) return;
   saving.value = true;
   try {
+    // 目标与内容在进入时就固定：校验/请求往返期间切换流程不会把 A 的内容写进 B
+    const targetId = draftId.value;
     const submitted = JSON.stringify(draft.value);
-    if (!await validateScript(false)) { toast("请先修正脚本校验错误", "error"); return; }
-    const isNew = !draftId.value;
-    const saved = await api<ScriptInfo>(isNew ? "/api/scripts" : `/api/scripts/${draftId.value}`, {
-      method: isNew ? "POST" : "PUT",
+    if (!await validateScript(false, JSON.parse(submitted))) { toast("请先修正脚本校验错误", "error"); return; }
+    const saved = await api<ScriptInfo>(targetId ? `/api/scripts/${targetId}` : "/api/scripts", {
+      method: targetId ? "PUT" : "POST",
       body: { definition: JSON.parse(submitted) },
     });
+    if (draftId.value !== targetId) {
+      // 保存往返期间用户已切到别的流程：目标流程保存成功，但不打扰当前正在编辑的草稿
+      toast(`「${saved.name}」已保存为 v${saved.version}（保存期间切换了流程，当前编辑未受影响）`, "success");
+      await loadScripts();
+      return;
+    }
     draftId.value = saved.id;
     draftVersion.value = saved.version;
     if (JSON.stringify(draft.value) === submitted) {

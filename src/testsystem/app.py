@@ -40,6 +40,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from .aging import AgingError, AgingManager
@@ -1406,7 +1407,11 @@ async def upload_firmware_api(
     product_model: str = Query(default="", max_length=64),
     description: str = Query(default="", max_length=500),
 ) -> dict[str, Any]:
-    """浏览器文件选择上传：请求体为固件原始字节，元信息走查询参数。"""
+    """浏览器文件选择上传：请求体为固件原始字节，元信息走查询参数。
+
+    落盘与 SHA-256 计算交给线程池：256 MB 的文件同步做这几步会把事件循环卡住，
+    期间所有请求（含健康检查）都无响应。
+    """
     filename = Path(name.replace("\\", "/")).name
     if not filename or filename in {".", ".."}:
         raise HTTPException(422, "固件文件名不能为空")
@@ -1415,13 +1420,18 @@ async def upload_firmware_api(
         raise HTTPException(422, "固件文件内容为空")
     if len(data) > MAX_FIRMWARE_UPLOAD_BYTES:
         raise HTTPException(422, "固件文件超过 256 MB 上限")
-    with tempfile.TemporaryDirectory() as staging:
-        staged = Path(staging) / filename
-        staged.write_bytes(data)
-        try:
-            return register_firmware(staged, version, product_model, description)
-        except FlashError as exc:
-            raise HTTPException(422, str(exc)) from exc
+
+    def stage_and_register() -> dict[str, Any]:
+        """把上传内容写到临时目录并登记入仓（同步、耗时，在线程池里执行）。"""
+        with tempfile.TemporaryDirectory() as staging:
+            staged = Path(staging) / filename
+            staged.write_bytes(data)
+            try:
+                return register_firmware(staged, version, product_model, description)
+            except FlashError as exc:
+                raise HTTPException(422, str(exc)) from exc
+
+    return await run_in_threadpool(stage_and_register)
 
 
 @app.post("/api/firmware/{name}/verify")
@@ -1582,9 +1592,13 @@ def create_master_product(payload: MasterItemPayload) -> dict[str, Any]:
 
 @app.put("/api/mes/products/{code}")
 def update_master_product(code: str, payload: MasterItemPayload) -> dict[str, Any]:
-    """更新产品：本地行可改名称/规格，MES 行仅支持启用/停用。"""
+    """更新产品：本地行可改名称/规格，MES 行仅支持启用/停用。
+
+    只更新请求里带上的字段（exclude_unset）：页面的启用/停用只发 `{enabled}`，
+    未传的名称不能被 Pydantic 的默认空串覆盖，否则本地行会误报“名称不能为空”。
+    """
     try:
-        item = MESMasterData(database).update_item("products", code, payload.model_dump())
+        item = MESMasterData(database).update_item("products", code, payload.model_dump(exclude_unset=True))
     except MESMasterError as exc:
         raise _master_error(exc) from exc
     return {"message": "产品已更新", "item": item}
@@ -1612,9 +1626,9 @@ def create_master_station(payload: MasterItemPayload) -> dict[str, Any]:
 
 @app.put("/api/mes/stations/{code}")
 def update_master_station(code: str, payload: MasterItemPayload) -> dict[str, Any]:
-    """更新工站：本地行可改名称/产线/类型，MES 行仅支持启用/停用。"""
+    """更新工站：本地行可改名称/产线/类型，MES 行仅支持启用/停用；只更新请求里带上的字段。"""
     try:
-        item = MESMasterData(database).update_item("stations", code, payload.model_dump())
+        item = MESMasterData(database).update_item("stations", code, payload.model_dump(exclude_unset=True))
     except MESMasterError as exc:
         raise _master_error(exc) from exc
     return {"message": "工站已更新", "item": item}
@@ -1631,26 +1645,41 @@ def delete_master_station(code: str) -> dict[str, str]:
 
 
 @app.post("/api/test-runs/scan")
-def scan_sn(payload: SNPayload) -> dict[str, Any]:
+def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
     """扫码预检：判定该 SN 是否允许（复）测。
 
     判定规则（对所有测试流程统一生效）：
-    1. 已存在 PASS 报告 → 禁止重复测试；
-    2. 已完成次数（按 SN 跨全部流程累计的正式报告数）达到 1 + 生效复测上限 → 禁止再测；
+    1. SN 已绑定了别的产品型号 → 拒绝（换用对应产品的流程，或由管理员处理）；绑定只在首次扫码时建立，
+       不会被后来的扫码改写；
+    2. 已存在 PASS 报告 → 禁止重复测试；
+    3. 已完成次数（按 SN 跨全部流程累计的正式报告数）达到 1 + 生效复测上限 → 禁止再测；
        失败数据全部保留，不会因复测被清除；
-    3. 本工位有正在执行的测试 → 提示等待；工位被暂停的单步调试占着时同样不能开始（提示里说明是谁占的，
+    4. 本工位有正在执行的测试 → 提示等待；工位被暂停的单步调试占着时同样不能开始（提示里说明是谁占的，
        但不把它当作活动运行交给执行台恢复——调试运行不属于执行台）；
-    4. 流程要用的串口/设备正被老化通道、手动控制占用 → 提示先停止。
+    5. 流程要用的串口/设备正被老化通道、手动控制占用 → 提示先停止。
     """
+    user = request.state.user
+    if user["role"] != "admin" and "production" not in user["features"]:
+        # 只有“流程编排”权限的账号不能借预检/开始接口跑正式测试（调试另需流程编排权限）
+        raise HTTPException(403, "扫码测试需要生产测试功能权限")
     sn = _validate_sn(payload.sn)
     script = _get_script(payload.script_id)
     now = utc_now()
-    with database.transaction() as connection:
-        connection.execute(
-            "INSERT INTO products(sn, product_model, first_seen_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(sn) DO UPDATE SET product_model = excluded.product_model",
-            (sn, script["product_model"], now),
-        )
+    # SN 与产品型号的绑定只写一次：已存在的 SN 不因扫码被改绑，绑定不一致直接拒绝——
+    # 被拒绝的操作不该留下副作用，否则追溯链里产品型号会被悄悄换掉
+    existing = database.one("SELECT product_model FROM products WHERE sn = ?", (sn,))
+    binding_conflict = (
+        existing is not None
+        and bool(existing["product_model"])
+        and existing["product_model"] != script["product_model"]
+    )
+    if existing is None:
+        with database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO products(sn, product_model, first_seen_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(sn) DO NOTHING",
+                (sn, script["product_model"], now),
+            )
     passed = database.one(_PASSED_SQL, (sn,))
     # 最新一份报告仅用于前端展示“查看已有报告”，不再作为能否复测的依据
     latest_report = database.one(
@@ -1675,14 +1704,22 @@ def scan_sn(payload: SNPayload) -> dict[str, Any]:
     result = {
         "sn": sn,
         "product_model": script["product_model"],
-        "can_start": passed is None and attempts < max_attempts and active is None and debug_active is None and not conflict,
+        "can_start": (
+            passed is None and attempts < max_attempts and active is None and debug_active is None
+            and not binding_conflict and not conflict
+        ),
         "report": dict(latest_report) if latest_report else None,
         "active_run_id": active["id"] if active else None,
         "attempt": attempts + 1,
         "max_attempts": max_attempts,
         "message": "SN 校验通过，可以开始测试",
     }
-    if passed is not None:
+    if binding_conflict:
+        result["message"] = (
+            f"该 SN 已绑定产品型号 {existing['product_model']}，与当前流程的产品 {script['product_model']} 不一致："
+            "请改用对应产品的流程测试（绑定不会因扫码被改写，需要改绑请联系管理员）"
+        )
+    elif passed is not None:
         result["message"] = "该 SN 已测试合格，禁止重复测试"
     elif attempts >= max_attempts:
         result["message"] = f"该 SN 复测次数已用完（已测 {attempts}/{max_attempts} 次），禁止重复测试"
@@ -1723,6 +1760,9 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
         if not isinstance(raw_breakpoints, list):
             raise HTTPException(422, "debug.breakpoints 必须是步骤 ID 列表")
         debug_breakpoints = [str(item) for item in raw_breakpoints]
+    elif request.state.user["role"] != "admin" and "production" not in request.state.user["features"]:
+        # “流程编排”权限不含正式测试：只分配了流程编排的账号不能消耗 SN、生成正式报告、占工位
+        raise HTTPException(403, "正式测试需要生产测试功能权限")
     script_station = (script["station_code"] or "").strip()
     if debug_breakpoints is not None and not (payload.station or "").strip() and script_station:
         # 调试未显式选择工站时跟随流程绑定工站，避免与终端默认工站不一致被误拦
@@ -1762,17 +1802,29 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                         f"当前工位有单步调试尚未结束（{blocking['sn']}），请先到流程编排的单步调试里继续运行或中止",
                     )
                 raise HTTPException(409, "当前工位有测试正在执行")
-            if connection.execute("SELECT 1 FROM products WHERE sn = ?", (sn,)).fetchone() is None:
+            existing_product = connection.execute(
+                "SELECT product_model FROM products WHERE sn = ?", (sn,)
+            ).fetchone()
+            if existing_product is None:
                 if not debug_run:
                     raise HTTPException(422, "请先扫描并绑定 SN，再开始测试")
                 connection.execute(
                     "INSERT INTO products(sn, product_model, first_seen_at) VALUES (?, ?, ?)",
                     (sn, script["product_model"], started_at),
                 )
-            connection.execute(
-                "UPDATE products SET product_model = ? WHERE sn = ?",
-                (script["product_model"], sn),
-            )
+            elif not existing_product["product_model"]:
+                # 旧数据里绑定是空的：这里算首次绑定，不是改绑
+                connection.execute(
+                    "UPDATE products SET product_model = ? WHERE sn = ?",
+                    (script["product_model"], sn),
+                )
+            elif existing_product["product_model"] != script["product_model"]:
+                # 绑定不可改写：用另一个产品的流程测同一台 SN 直接拒绝（与扫码预检同一规则）
+                raise HTTPException(
+                    409,
+                    f"该 SN 已绑定产品型号 {existing_product['product_model']}，与当前流程的产品 "
+                    f"{script['product_model']} 不一致，禁止执行",
+                )
             connection.execute(
                 "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
                 "station, operator, status, debug, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?)",

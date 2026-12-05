@@ -440,27 +440,51 @@ class TcpProtocol(BaseProtocol):
     def receive(self, timeout_ms: int = 1000, size: int = 4096, options: dict[str, Any] | None = None) -> Any:
         """接收一段数据并解码；超时或对端关闭抛 ProtocolError。
 
-        超时和对端关闭都会丢掉当前连接：下一次发送前重连。超时后留着旧连接没有好处——
-        如果设备其实已经断了，重试还是会卡在同一个坏连接上。
+        动作里配置了 size（0 < size < 4096，明确的期望字节数）时循环读满为止：TCP 是字节流，
+        一次 recv 可能只拿到半包，静默按短数据解析会得出“看起来合法”的错误数值。没配置
+        （默认 4096）保持一次读取——文本应答多短算完只有设备自己知道，等满只会白耗测试项时限。
+        超时和对端关闭都会丢掉当前连接：下一次发送前重连。
         """
         self.connect()
-        self.client.settimeout(timeout_ms / 1000)
-        try:
-            data = self.client.recv(int(self.config.get("read_size", size)))
-        except socket.timeout as exc:
-            self._drop()
-            raise ProtocolError("TCP 接收超时") from exc
-        except OSError as exc:
-            self._drop()
-            raise ProtocolError(f"TCP 连接中断：{exc}") from exc
-        if not data:
-            # 对端关闭了连接：记下断线，下一次发送前重连（设备重启、WiFi 短暂掉线的常见表现）
-            self._drop()
-            raise ProtocolError("TCP 对端已关闭连接")
-        # 有的设备每应答一条就断开：应答之后稍等一下看关闭通知是否紧跟着到，到了就记下来，
-        # 下一条指令直接重连，而不是把指令发到一个已经关掉的连接上再等到超时
-        self._closed_by_peer = self._closed_notice_pending(self.FIN_GRACE_S)
-        return self.decode_data(data, None, options)
+        expect = 0 < size < 4096
+        deadline = time.monotonic() + timeout_ms / 1000
+        chunks: list[bytes] = []
+        while True:
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            if expect and remaining_ms <= 0:
+                received = sum(len(item) for item in chunks)
+                self._drop()
+                raise ProtocolError(
+                    f"TCP 接收超时：期望 {size} 字节，实际收到 {received} 字节" if chunks else "TCP 接收超时"
+                )
+            self.client.settimeout(max(0.001, remaining_ms / 1000))
+            try:
+                buffer = int(self.config.get("read_size", size))
+                if expect:
+                    buffer = min(buffer, max(1, size - sum(len(item) for item in chunks)))
+                data = self.client.recv(buffer)
+            except socket.timeout as exc:
+                self._drop()
+                if expect and chunks:
+                    received = sum(len(item) for item in chunks)
+                    raise ProtocolError(f"TCP 接收超时：期望 {size} 字节，实际收到 {received} 字节") from exc
+                raise ProtocolError("TCP 接收超时") from exc
+            except OSError as exc:
+                self._drop()
+                raise ProtocolError(f"TCP 连接中断：{exc}") from exc
+            if not data:
+                # 对端关闭了连接：记下断线，下一次发送前重连（设备重启、WiFi 短暂掉线的常见表现）
+                self._drop()
+                raise ProtocolError("TCP 对端已关闭连接")
+            if not expect:
+                # 有的设备每应答一条就断开：应答之后稍等一下看关闭通知是否紧跟着到，到了就记下来，
+                # 下一条指令直接重连，而不是把指令发到一个已经关掉的连接上再等到超时
+                self._closed_by_peer = self._closed_notice_pending(self.FIN_GRACE_S)
+                return self.decode_data(data, None, options)
+            chunks.append(data)
+            if sum(len(item) for item in chunks) >= size:
+                self._closed_by_peer = self._closed_notice_pending(self.FIN_GRACE_S)
+                return self.decode_data(b"".join(chunks), None, options)
 
     def _closed_notice_pending(self, wait_s: float) -> bool:
         """wait_s 内是否收到对端的关闭通知（套接字可读但一个字节也读不到）。"""
@@ -1187,6 +1211,29 @@ class CarveraProtocol(BaseProtocol):
         with self._io_guard():
             return self._execute(operation, params)
 
+    #: 设备以普通文本应答的“拒绝执行”场景（固件对这些场景不回 error: 前缀，只回一句说明）：
+    #: 出现这些字样按设备错误抛出，而不是把说明文本当成功结果回显给页面/断言
+    REFUSAL_MARKERS = (
+        "File not found",
+        "Can not suspend",
+        "Currently printing, abort print first",
+        "Not currently playing",
+    )
+
+    def _refusal(self, result: Any) -> str | None:
+        """应答文本是不是设备拒绝执行的说明；是则返回原文，否则 None。"""
+        if isinstance(result, str) and any(marker in result for marker in self.REFUSAL_MARKERS):
+            return result
+        return None
+
+    def _checked_request(self, command: str, timeout_ms: int) -> Any:
+        """下发一条文本指令并核对拒绝应答：play/suspend 这类指令被设备拒绝时按错误抛出。"""
+        result = self.request(command, timeout_ms=timeout_ms)
+        refusal = self._refusal(result)
+        if refusal:
+            raise ProtocolError(f"设备拒绝执行：{refusal}")
+        return result
+
     def _execute(self, operation: str, params: dict[str, Any]) -> Any:
         """execute 的无锁实现：把结构化操作映射为规约指令并校验参数范围。"""
         self.connect()
@@ -1211,9 +1258,9 @@ class CarveraProtocol(BaseProtocol):
             if not path:
                 raise ProtocolError("play 操作需要 path 参数（设备上的 G 代码绝对路径）")
             self._upload_local_if_given(params, path, timeout)
-            return self.request(f"play {path}", timeout_ms=timeout)
+            return self._checked_request(f"play {path}", timeout)
         if operation in {"abort", "suspend", "resume"}:
-            return self.request(operation, timeout_ms=timeout)
+            return self._checked_request(operation, timeout)
         if operation == "estop":
             return self.request(CMD_ESTOP, timeout_ms=timeout)
         if operation == "hold":

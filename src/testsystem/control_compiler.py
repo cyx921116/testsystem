@@ -53,7 +53,9 @@ def _condition(value: Any, path: str, errors: list[str]) -> None:
     if not isinstance(value, dict):
         errors.append(f"{path} 必须是断言对象")
         return
-    condition = {"type": "assert", **value}
+    # 用户在 condition 里写的 type 不能覆盖断言类型：写了 "type": "sleep" 之类的值
+    # 会按错误的动作校验通过、运行期在 condition["operator"] 上 KeyError
+    condition = {"type": "assert", **{key: item for key, item in value.items() if key != "type"}}
     _validate_action(condition, path, errors)
 
 

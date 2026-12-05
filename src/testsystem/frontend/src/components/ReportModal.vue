@@ -82,6 +82,8 @@ async function upload() {
   busy.value = "upload";
   try {
     await api(`/api/reports/${id}/upload`, { method: "POST" });
+    // 弹窗已经切到别的报告时结果不再写回：迟到的响应不能把 A 的内容盖到 B 上
+    if (modals.reportId !== id) { emit("changed"); return; }
     toast("报告已成功上传 MES", "success");
     [report.value, logs.value] = await fetchReport(id);
     emit("changed");
@@ -107,8 +109,9 @@ async function deleteReport() {
   busy.value = "delete";
   try {
     toast((await api<{ message: string }>(`/api/reports/${current.id}`, { method: "DELETE" })).message, "success");
-    [report.value, logs.value] = await fetchReport(current.id);
     emit("changed");
+    if (modals.reportId !== current.id) return; // 弹窗已切到别的报告：这次结果不再写回
+    [report.value, logs.value] = await fetchReport(current.id);
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
@@ -122,8 +125,9 @@ async function restoreReport() {
   busy.value = "restore";
   try {
     toast((await api<{ message: string }>(`/api/reports/${current.id}/restore`, { method: "POST" })).message, "success");
-    [report.value, logs.value] = await fetchReport(current.id);
     emit("changed");
+    if (modals.reportId !== current.id) return; // 弹窗已切到别的报告：这次结果不再写回
+    [report.value, logs.value] = await fetchReport(current.id);
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {

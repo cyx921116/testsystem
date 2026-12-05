@@ -226,9 +226,17 @@ function resetConsole() {
   void nextTick(focusSn);
 }
 
+// 扫码预检只对扫进去的那个 SN 有效：手工改了 SN（还没重新扫码）就作废预检结果，
+// 防止界面显示 SN B、实际却把扫码时的 A 拿去测试（追溯错位）
+watch(sn, (value) => {
+  if (scan.value && value.trim() !== scan.value.sn) {
+    scan.value = null;
+    scanFeedback.value = { kind: "error", message: "SN 与扫码预检结果不一致，请重新扫码" };
+  }
+});
+
 /** 扫码预检：提交 SN、流程与所选工站，展示能否开始及原因；有活动运行时恢复该运行。 */
-async function scanSn() {
-  const value = sn.value.trim();
+async function scanSn() {  const value = sn.value.trim();
   const script = currentScript.value;
   if (!value) { toast("请先扫描或输入 SN", "error"); return; }
   if (!script) { toast("没有可用的测试流程", "error"); return; }
@@ -310,6 +318,8 @@ async function pollRun() {
       scanFeedback.value = { kind: "", message: `正在测试 ${result.sn}，请勿断开产品连接` };
       pollTimer = window.setTimeout(pollRun, 450);
     } else {
+      // 一台测完：清掉扫码预检，开始按钮回到不可用——下一台要重新扫码，不能凭旧预检直接开测
+      scan.value = null;
       scanFeedback.value = {
         kind: result.status === "PASS" ? "success" : "error",
         message: result.report_no ? `报告 ${result.report_no} 已生成` : "测试结束，报告尚未生成",

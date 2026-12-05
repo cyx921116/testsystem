@@ -325,6 +325,7 @@ onMounted(() => {
             <div class="field">
               <label for="setting-operator">默认操作员</label>
               <input id="setting-operator" v-model="policy.operator" required>
+              <small>仅用于 MES 报文预览等未登录场景；正式测试记录的操作员始终是登录账号</small>
             </div>
           </div>
 

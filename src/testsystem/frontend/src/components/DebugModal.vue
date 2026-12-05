@@ -26,6 +26,24 @@ let sessionSeq = 0;
 const inSession = computed(() => !!run.value);
 /** 打开弹窗时正在查找有没有未结束的调试运行：查完之前不许开始新的（否则会在它后面排队，界面却一直显示“运行中”） */
 const restoring = ref(false);
+/** 「开始调试」请求在途：请求返回前关闭/卸载弹窗时，返回后要立即中止这次运行，避免它暂停后一直占着工位 */
+const starting = ref(false);
+
+/**
+ * 后台中止一次调试运行：只在暂停中受理 stop，所以运行还在执行测试项时要等它暂停后重试，
+ * 直到运行结束（最多约 6 秒，正常情况下起步即暂停）。
+ */
+async function abortRun(runId: string) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      const result = await api<TestRun>(`/api/test-runs/${runId}/debug`, { method: "POST", body: { command: "stop" } });
+      if (result.status !== "RUNNING") return;
+    } catch {
+      // 未暂停时后端回 409：等下一轮再试
+    }
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+}
 
 /**
  * 打开弹窗时先找回未结束的调试运行：调试暂停多久由调试的人决定，页面刷新或切走再回来后
@@ -120,18 +138,25 @@ function itemDetail(item: RunItem): string {
 async function start() {
   const value = sn.value.trim() || `DEBUG-${Date.now().toString(36).toUpperCase()}`;
   const seq = ++sessionSeq;
+  starting.value = true;
   try {
     const created = await api<TestRun>("/api/test-runs", {
       method: "POST",
       body: { sn: value, script_id: props.draftId, debug: { breakpoints: breakpoints.value } },
     });
-    if (seq !== sessionSeq) return;
+    if (seq !== sessionSeq) {
+      // 请求返回前弹窗已被关闭/重新打开：这个运行不再被本弹窗跟踪，立即中止，别让它占着工位
+      void abortRun(created.id);
+      return;
+    }
     run.value = created;
     active.value = true;
     stopPolling();
     timer = window.setInterval(poll, 500);
   } catch (error) {
-    toast((error as Error).message, "error");
+    if (seq === sessionSeq) toast((error as Error).message, "error");
+  } finally {
+    if (seq === sessionSeq) starting.value = false;
   }
 }
 
@@ -181,7 +206,8 @@ async function close() {
       danger: true,
     });
     if (!ok) return;
-    command("stop", true);
+    // stop 只在暂停中受理：运行还在执行测试项时由 abortRun 等它暂停后重试
+    void abortRun(run.value.id);
   }
   stopPolling();
   sessionSeq += 1; // 中止命令的响应与在途轮询不再回写，避免已关闭的会话“复活”
@@ -190,7 +216,13 @@ async function close() {
   emit("close");
 }
 
-onUnmounted(stopPolling);
+onUnmounted(() => {
+  stopPolling();
+  // 离开页面（路由切换/组件卸载）时调试可能还在暂停中：后台把它停掉并释放工位，
+  // 否则这个运行既不在执行台、也没有窗口可操作，正式测试一直被拦
+  if (run.value && run.value.status === "RUNNING") void abortRun(run.value.id);
+  sessionSeq += 1;
+});
 </script>
 
 <template>
@@ -216,7 +248,7 @@ onUnmounted(stopPolling);
       </div>
       <div class="form-actions">
         <button class="btn btn-ghost" type="button" @click="close">取消</button>
-        <button class="btn btn-primary" type="button" :disabled="restoring" @click="start">{{ restoring ? "正在检查…" : "开始调试" }}</button>
+        <button class="btn btn-primary" type="button" :disabled="restoring || starting" @click="start">{{ restoring || starting ? "请稍候…" : "开始调试" }}</button>
       </div>
     </div>
 

@@ -173,3 +173,17 @@ def test_flasher_catalog_lists_backends():
     simulator = next(item for item in catalog if item["name"] == "simulator")
     assert simulator["driver_available"] is True
     assert simulator["description"]
+
+
+def test_corrupted_index_entries_raise_readable_errors(firmware_repo):
+    """L7：清单被改坏（元素不是对象、缺名字）时给出可读错误，而不是 AttributeError 变成 500。"""
+    from testsystem.flasher import firmware_dir
+
+    index_path = firmware_dir() / "firmware.json"
+    register_firmware(firmware_repo, version="1.0.0")
+    index_path.write_text("[1]", encoding="utf-8")
+    with pytest.raises(FlashError, match="不是对象"):
+        load_firmware_index()
+    index_path.write_text('[{"version": "1.0.0"}]', encoding="utf-8")
+    with pytest.raises(FlashError, match="缺少固件名称"):
+        load_firmware_index()

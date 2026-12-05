@@ -313,3 +313,23 @@ def test_save_mes_config_validates_master_data(isolated_api: Database) -> None:
     config["master_data"]["products"]["url"] = "http://mes.example.com/api/products"
     config["master_data"]["stations"]["url"] = "http://mes.example.com/api/stations"
     assert client.put("/api/mes/config", json={"config": config}).status_code == 200
+
+
+# ---------- 本地行只发 enabled 的启停也要能用（审阅 M3） ----------
+
+
+def test_local_master_toggle_with_enabled_only(isolated_api) -> None:
+    client = admin_client()
+    assert client.post("/api/mes/products", json={"code": "LOCAL-P", "name": "本地产品"}).status_code == 201
+    assert client.post("/api/mes/stations", json={"code": "LOCAL-S", "name": "本地工站"}).status_code == 201
+
+    response = client.put("/api/mes/products/LOCAL-P", json={"enabled": False})
+    assert response.status_code == 200, response.text
+    assert response.json()["item"]["enabled"] is False
+    response = client.put("/api/mes/products/LOCAL-P", json={"enabled": True})
+    assert response.status_code == 200 and response.json()["item"]["enabled"] is True
+
+    response = client.put("/api/mes/stations/LOCAL-S", json={"enabled": False})
+    assert response.status_code == 200, response.text
+    assert response.json()["item"]["enabled"] is False
+    assert response.json()["item"]["name"] == "本地工站"

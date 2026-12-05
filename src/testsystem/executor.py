@@ -356,6 +356,9 @@ class TestExecutor:
         self.db = database
         # 单工作线程：运行串行执行，避免并发争用串口等硬件；多运行自动排队
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="production-test")
+        # MES 自动上传用独立线程：上传慢（超时最长 120 秒）时不能占住执行线程，
+        # 否则下一台产品已创建运行却一直 PENDING，产线节拍被 MES 网络质量拖慢
+        self.upload_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mes-upload")
         # 进行中的调试会话（run_id → 会话）；仅 v1 步骤式流程支持
         self.debug_sessions: dict[str, _DebugSession] = {}
         # 已结束的调试运行的最终状态（run_id → 状态字典），调试结束后弹窗仍可查看变量与打印输出
@@ -453,6 +456,7 @@ class TestExecutor:
             session.command = "stop"
             session.event.set()
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.upload_pool.shutdown(wait=True)
 
     def _protocol(self, name: str, cache: dict[str, BaseProtocol], context: dict[str, Any]) -> BaseProtocol:
         """按通讯项名字取本次运行的协议连接（懒创建并缓存），并向仿真器注入运行上下文。
@@ -655,10 +659,13 @@ class TestExecutor:
                 protocol.send(data, encoding, {**options, **_can_ids(action)})
             elif action_type == "receive":
                 try:
+                    # 接收超时不得超出测试项剩余预算：慢动作作为最后一步时没有下一次检查，
+                    # 必须在这里收口（动作自身配了更短的超时就用更短的）
                     last_value = _finish_receive(
                         action,
                         protocol.receive(
-                            int(action.get("timeout_ms", 1000)), int(action.get("size", 4096)),
+                            min(int(action.get("timeout_ms", 1000)), max(1, int(remaining_ms))),
+                            int(action.get("size", 4096)),
                             {**_receive_options(action), **_can_ids(action)},
                         ),
                     )
@@ -681,7 +688,7 @@ class TestExecutor:
                 last_expected = expected
                 try:
                     passed = _assert(actual, action["operator"], expected)
-                except (TypeError, ValueError, IndexError) as exc:
+                except (TypeError, ValueError, IndexError, OverflowError) as exc:
                     raise StepFailure(
                         f"断言数据无法比较：{exc}",
                         actual=actual,
@@ -698,6 +705,15 @@ class TestExecutor:
                 if not passed:
                     message = action.get("message") or f"断言失败：实际 {_text(actual)!r}，期望 {action['operator']} {_text(expected)!r}"
                     raise StepFailure(message, actual=actual, expected=expected, assertions=assertions)
+        # 收尾前再核对一次预算：慢动作（receive/execute 等受驱动自身超时约束的）作为最后一步时，
+        # 循环顶部的检查轮不到它，超时必须在这里判出来，否则测试项会以 PASS 超出配置时限
+        if (time.monotonic() - started) * 1000 > int(step["timeout_ms"]):
+            raise StepFailure(
+                f"测试项超过 {step['timeout_ms']} ms 超时限制",
+                actual=last_value,
+                expected=last_expected,
+                assertions=assertions,
+            )
         return last_value, last_expected, assertions
 
     def _flash_progress(self, run_id: str, item_id: str) -> Any:
@@ -747,13 +763,8 @@ class TestExecutor:
         try:
             report_id = self._finalize(run_id)
             if report_id and self.db.setting("auto_upload", False):
-                from .mes import MESUploader
-
-                try:
-                    MESUploader(self.db).upload(report_id)
-                except Exception:
-                    # 自动上传失败不阻塞测试流程：报告已保留 FAILED 状态，可在报告中心重试
-                    pass
+                # 上传投递给独立线程：执行器立刻空出来跑下一台，MES 慢/超时不阻塞产线
+                self.upload_pool.submit(self._upload_report, report_id)
         except Exception:
             self.db.execute(
                 "UPDATE test_runs SET status = 'FAIL', error = ?, finished_at = ? WHERE id = ?",
@@ -766,6 +777,16 @@ class TestExecutor:
                     self.on_finished(run_id)
                 except Exception:
                     log_exception()
+
+    def _upload_report(self, report_id: str) -> None:
+        """后台自动上传一份报告到 MES：失败只保留 FAILED 状态，可在报告中心重试。"""
+        from .mes import MESUploader
+
+        try:
+            MESUploader(self.db).upload(report_id)
+        except Exception:
+            # 自动上传失败不阻塞测试流程：报告已保留 FAILED 状态，可在报告中心重试
+            log_exception()
 
     def _execute_run(self, run_id: str, protocols: dict[str, BaseProtocol], flashers: dict[str, Any]) -> None:
         """执行一次运行：v2 控制流交 ControlFlowRunner；v1 逐步骤执行并处理重试/失败策略。"""
@@ -907,6 +928,13 @@ class TestExecutor:
             passed = sum(item["status"] == "PASS" for item in items)
             failed = len(items) - passed
             status = "PASS" if failed == 0 and items and not run["error"] else "FAIL"
+            if not items and not run["error"]:
+                # 合法的“按条件全部跳过”路径也判 FAIL：但要让人看得出“什么都没执行”，
+                # 而不是对着一列空明细和一份失败报告猜原因
+                connection.execute(
+                    "UPDATE test_runs SET error = ? WHERE id = ?",
+                    ("没有执行任何测试项（流程条件未满足或流程为空），请检查流程配置", run_id),
+                )
             duration_ms = _elapsed_ms(run["started_at"])
             report_id = new_id("report")
             # 报告编号里的日期用本地日期：凌晨测试的报告编号不该是前一天
@@ -921,14 +949,11 @@ class TestExecutor:
             if any(control["status"] in {"FAIL", "RUNNING", "INTERRUPTED"} for control in controls):
                 status = "FAIL"
             if run["debug"]:
-                # 调试运行：只更新运行状态，不生成正式报告（不进入 MES 上传与复测统计）
+                # 调试运行：只更新运行状态，不生成正式报告（不进入 MES 上传与复测统计），
+                # 也不更新产品的最近测试时间——调试不是正式测试，不该污染生产追溯字段
                 connection.execute(
                     "UPDATE test_runs SET status = ?, current_item = NULL, finished_at = ? WHERE id = ?",
                     (status, finished_at, run_id),
-                )
-                connection.execute(
-                    "UPDATE products SET last_tested_at = ? WHERE sn = ?",
-                    (finished_at, run["sn"]),
                 )
                 return ""
             report = {

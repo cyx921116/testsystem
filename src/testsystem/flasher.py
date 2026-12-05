@@ -58,6 +58,13 @@ def load_firmware_index() -> list[dict[str, Any]]:
         raise FlashError(f"固件清单读取失败：{exc}") from exc
     if not isinstance(data, list):
         raise FlashError("固件清单格式错误：firmware.json 应为数组")
+    for position, entry in enumerate(data):
+        # 逐项校验：清单被手工改坏（元素不是对象、缺名字）时给出可读错误，
+        # 而不是让 find_firmware/接口在 entry.get 上抛 AttributeError 变成 500
+        if not isinstance(entry, dict):
+            raise FlashError(f"固件清单格式错误：第 {position + 1} 项不是对象，请修复或删除 firmware.json")
+        if not isinstance(entry.get("name"), str) or not entry["name"]:
+            raise FlashError(f"固件清单格式错误：第 {position + 1} 项缺少固件名称，请修复或删除 firmware.json")
     return data
 
 

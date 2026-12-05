@@ -45,9 +45,15 @@ export function closeLocalFilePicker() {
   localFilePicker.onPick = null;
 }
 
-/** 取路径的目录部分（同时兼容 \\ 与 / 分隔符）；不足两级时返回空（盘符列表）。 */
+/** 取路径的目录部分（同时兼容 \\ 与 / 分隔符）；盘符根目录的上一级是空串（盘符列表）。 */
 export function parentDirOf(path: string): string {
   const text = String(path || "").trim();
+  // 盘符根目录（C:\ 或 C:/）：再上一级就是盘符列表
+  if (/^[a-zA-Z]:[\\/]*$/.test(text)) return "";
   const index = Math.max(text.lastIndexOf("\\"), text.lastIndexOf("/"));
-  return index > 2 ? text.slice(0, index) : "";
+  if (index <= 0) return "";
+  const parent = text.slice(0, index);
+  // “C:\folder”的上一级是盘符本身 C:\（不是空串——那代表盘符列表）
+  if (/^[a-zA-Z]:$/.test(parent)) return `${parent}\\`;
+  return parent;
 }

@@ -159,10 +159,10 @@
 | GET | `/api/mes/stations` | 登录即可 | `?include_disabled=` → `{mode, last_sync, items: 工站[]}` | 401 |
 | POST | `/api/mes/sync` | MES 集成 | `{target?: "products"\|"stations"\|"both"}`（默认 both）→ `{products: {total, added, updated, disabled, synced_at}, stations: {…}}`。只同步一项时只有那一个键 | 422 `target` 不合法；502 上游同步失败 |
 | POST | `/api/mes/products` | MES 集成 | `{code?, name?, spec?, enabled?}` → 201 `{message, item: 产品}`。本地产品 | 409 `编号已存在：…`；422 `编号不能为空` / `名称不能为空` |
-| PUT | `/api/mes/products/{code}` | MES 集成 | `{code, name, spec, enabled}`（**整条提交**，`name` 必填）→ `{message, item}`。MES 同步来的行只能改 `enabled` | 404 `编号不存在`；422 `名称不能为空` / `MES 同步的数据仅支持启用/停用…` |
+| PUT | `/api/mes/products/{code}` | MES 集成 | 只更新请求里带上的字段：本地行可发完整对象，也可只发 `{enabled}` 启停；MES 同步来的行只能改 `enabled` | 404 `编号不存在`；422 `名称不能为空` / `MES 同步的数据仅支持启用/停用…` |
 | DELETE | `/api/mes/products/{code}` | MES 集成 | → `{message}` | 404；409 `该数据来自 MES 同步，不能本地删除…` |
 | POST | `/api/mes/stations` | MES 集成 | `{code?, name?, line?, station_type?, enabled?}` → 201 `{message, item: 工站}` | 409 `编号已存在`；422 |
-| PUT | `/api/mes/stations/{code}` | MES 集成 | `{code, name, line, station_type, enabled}`（整条提交）→ `{message, item}` | 404；422 同产品 |
+| PUT | `/api/mes/stations/{code}` | MES 集成 | 只更新请求里带上的字段（同产品） | 404；422 同产品 |
 | DELETE | `/api/mes/stations/{code}` | MES 集成 | → `{message}` | 404；409 同产品 |
 
 **设置对象**：`station_id`（终端工位）、`operator`（默认操作员）、`sn_pattern`（SN 正则）、`auto_upload`（报告完成后自动上传 MES）、`max_retests`（失败复测上限 0~20）、`auto_start`（扫码即测）、`aging_keep_days`（老化“通过”轮次保留天数，0 = 不清理）、`auto_backup`、`backup_interval_hours`（1~720）、`backup_keep`（1~100）、`audit_keep_days`（操作日志保留天数）。
@@ -173,8 +173,8 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| POST | `/api/test-runs/scan` | 生产测试或流程编排 | `{sn(≤128), script_id, station?}` → `{sn, product_model, can_start, report, active_run_id, attempt, max_attempts, message}`。`station` 是执行台选的工站，不传用终端工位。不写运行记录 | 404 流程不存在或已停用；422 `SN 格式不符合规则：…`；500 SN 规则本身配置错了 |
-| POST | `/api/test-runs` | 生产测试或流程编排；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {breakpoints: [步骤ID]}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）/ `单步调试暂仅支持步骤式（v1）流程`；403 `单步调试需要流程编排功能权限`；409 `该 SN 已测试合格…` / `该 SN 复测次数已用完…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
+| POST | `/api/test-runs/scan` | 生产测试（正式测试的预检；“流程编排”权限不能借它跑正式测试） | `{sn(≤128), script_id, station?}` → `{sn, product_model, can_start, report, active_run_id, attempt, max_attempts, message}`。`station` 是执行台选的工站，不传用终端工位。不写运行记录 | 404 流程不存在或已停用；422 `SN 格式不符合规则：…`；500 SN 规则本身配置错了。SN 已绑定别的产品型号时 `can_start: false`，`message` 说明已绑型号（绑定只在首次扫码建立，不会被改写） |
+| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {breakpoints: [步骤ID]}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）/ `单步调试暂仅支持步骤式（v1）流程`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 已测试合格…` / `该 SN 复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
 | GET | `/api/test-runs/active` | 生产测试或流程编排 | → `运行详情` 或 `null`。只看正式运行，**调试运行不在内**（执行台刷新后恢复用） | — |
 | GET | `/api/test-runs/debug-active` | 流程编排 | → 未结束的调试运行详情，或 `null`。流程编排页刷新后找回调试窗口用 | 401 / 403 |
 | GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次 | 404 运行不存在 |

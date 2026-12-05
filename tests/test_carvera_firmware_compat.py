@@ -500,11 +500,15 @@ def test_download_reports_stale_device_md5_without_failing(tmp_path: Path) -> No
 
 
 def test_simulator_mirrors_firmware_replies(device: CarveraProtocol) -> None:
-    assert device.execute("play", {"path": "/sd/gcodes/ghost.nc"}) == "File not found: /sd/gcodes/ghost.nc"
+    # 设备拒绝执行的应答（文件不存在、状态不符）按错误抛出，不再当成功文本回显
+    with pytest.raises(ProtocolError, match="File not found"):
+        device.execute("play", {"path": "/sd/gcodes/ghost.nc"})
     device.execute("play", {"path": "/sd/gcodes/demo.nc"})
-    assert device.execute("play", {"path": "/sd/gcodes/demo.nc"}) == "Currently printing, abort print first"
+    with pytest.raises(ProtocolError, match="Currently printing"):
+        device.execute("play", {"path": "/sd/gcodes/demo.nc"})
     assert device.execute("abort", {}) == "Aborted playing or paused file."
-    assert device.execute("abort", {}) == "Not currently playing"
+    with pytest.raises(ProtocolError, match="Not currently playing"):
+        device.execute("abort", {})
     # HALT 状态下固件忽略 Player 指令
     device.execute("estop", {})
     with pytest.raises(ProtocolError, match="HALT 状态下固件忽略"):

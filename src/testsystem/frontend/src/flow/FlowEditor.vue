@@ -47,7 +47,17 @@ const { fitView } = useVueFlow();
 
 /** 显示用规范化定义：v1 步骤式草稿补 type/on_fail 等默认字段（首次编辑时才回写升级为 v2）。 */
 const normalized = computed(() => normalizeDefinition(props.definition));
-const layout = computed(() => buildGraph(normalized.value, currentFlow.value));
+
+/**
+ * 当前正在编辑的子流程：草稿里已经不存在（切换流程 / 新建 / 应用 JSON / 删除子流程）时回退主流程。
+ * 不做这道保险，buildGraph 会抛“路径不存在：subflows.xxx.steps”，画布整个渲染失败。
+ */
+const safeFlow = computed(() => {
+  const flow = currentFlow.value;
+  if (flow === "main") return "main";
+  return normalized.value.subflows && normalized.value.subflows[flow] ? flow : "main";
+});
+const layout = computed(() => buildGraph(normalized.value, safeFlow.value));
 
 watch(layout, (next) => { nodes.value = next.nodes; }, { immediate: true });
 
@@ -77,6 +87,11 @@ function markSelection() {
 
 /** 外部草稿替换（打开流程/列表编辑/JSON 应用）后校验选中路径仍有效。 */
 watch(() => props.definition, () => {
+  // 正在编辑的子流程在新草稿里已经不存在：回到主流程，别让画布停在失效视图上
+  if (currentFlow.value !== "main" && !(normalized.value.subflows || {})[currentFlow.value]) {
+    currentFlow.value = "main";
+    selectedPath.value = normalized.value.steps.length ? ["steps", 0] : null;
+  }
   const previous = selectionMark;
   if (selectedPath.value) {
     let valid = true;
@@ -120,7 +135,7 @@ function addNode(type: NodeType, sequencePath?: Path, index?: number) {
     next = clone(next);
     next.subflows.self_check = { name: "产品自检子流程", steps: [createNode("test")] };
   }
-  const path = sequencePath || currentStepsPath(currentFlow.value);
+  const path = sequencePath || currentStepsPath(safeFlow.value);
   const sequence = getAt<AstNode[]>(next, path);
   const target = index ?? sequence.length;
   const node = createNode(type);

@@ -14,6 +14,7 @@ parse_frame 按字段表拆帧（帧头与校验核对、多字段命名解析�
 """
 from __future__ import annotations
 
+import codecs
 import json
 import math
 import re
@@ -27,6 +28,22 @@ from .utils import render_template, resolve_path
 
 class DataCodecError(ValueError):
     """编解码配置或数据错误（消息面向用户，可直接展示）。"""
+
+
+def _encode_text(text: str, charset: str) -> bytes:
+    """按配置的字符编码转字节；编码名无效（LookupError）转成可读的配置错误。"""
+    try:
+        return text.encode(charset)
+    except LookupError as exc:
+        raise DataCodecError(f"字符编码不支持：{charset!r}（{exc}），请在通讯配置里改用 utf-8/gbk 等常见编码") from exc
+
+
+def _decode_text(data: bytes, charset: str, errors: str = "strict") -> str:
+    """按配置的字符编码解析字节；编码名无效（LookupError）转成可读的配置错误。"""
+    try:
+        return data.decode(charset, errors=errors)
+    except LookupError as exc:
+        raise DataCodecError(f"字符编码不支持：{charset!r}（{exc}），请在通讯配置里改用 utf-8/gbk 等常见编码") from exc
 
 
 # 十进制数值与 struct 打包格式的映射（整数/浮点、位宽、符号）
@@ -104,9 +121,9 @@ def encode_payload(data: Any, config: dict[str, Any], legacy_encoding: str | Non
     charset = str(config.get("encoding", "utf-8"))
     data_format = legacy_encoding or str(config.get("send_format", "text"))
     if data_format == "text":
-        return str(data).encode(charset)
+        return _encode_text(str(data), charset)
     if data_format == "json":
-        return json.dumps(data, ensure_ascii=False).encode(charset)
+        return _encode_text(json.dumps(data, ensure_ascii=False), charset)
     if data_format == "hex":
         if not isinstance(data, str):
             raise DataCodecError("旧版 HEX 发送数据必须是字符串")
@@ -152,10 +169,10 @@ def decode_payload(data: bytes, config: dict[str, Any], legacy_format: str | Non
     if data_format == "hex":
         return data.hex(" ").upper()
     if data_format == "text":
-        return data.decode(charset, errors="replace").strip()
+        return _decode_text(data, charset, errors="replace").strip()
     if data_format == "json":
         try:
-            return json.loads(data.decode(charset).strip())
+            return json.loads(_decode_text(data, charset).strip())
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise DataCodecError(f"响应不是合法 JSON：{exc}") from exc
     if data_format != "decimal":
@@ -169,6 +186,12 @@ def decode_payload(data: bytes, config: dict[str, Any], legacy_format: str | Non
     if offset > len(data):
         raise DataCodecError(f"响应偏移 {offset} 超过实际字节数 {len(data)}")
     payload = data[offset:] if length == 0 else data[offset:offset + length]
+    if length and len(payload) != length:
+        # 配置了截取长度就必须收满：半包/截断时静默按短数据解析会得出“看起来合法”的错误数值
+        raise DataCodecError(
+            f"响应数据不足：配置截取 {length} 字节，从偏移 {offset} 起实际只有 {len(payload)} 字节"
+            "（检查帧间隔/接收超时配置，或设备是否分片发送）"
+        )
     item_size = struct.calcsize(VALUE_FORMATS[value_type])
     if not payload or len(payload) % item_size:
         raise DataCodecError(f"响应数据 {len(payload)} 字节，不能按 {value_type}（{item_size} 字节）完整解析")
@@ -221,13 +244,19 @@ def _nonnegative_int(value: Any, label: str) -> int:
 
 
 def validate_codec_config(config: dict[str, Any]) -> None:
-    """保存协议配置前的预检：格式合法、数值类型/字节序/偏移/缩放可用（用样例值试算）。"""
+    """保存协议配置前的预检：格式合法、数值类型/字节序/偏移/缩放可用（用样例值试算）、字符编码存在。"""
     send_format = str(config.get("send_format", "text"))
     receive_format = str(config.get("receive_format") or config.get("response_format", "text"))
     if send_format not in SEND_FORMATS:
         raise DataCodecError("下发格式仅支持 text、decimal 或 json")
     if receive_format not in RECEIVE_FORMATS:
         raise DataCodecError("响应格式仅支持 text、decimal、json 或 hex")
+    charset = str(config.get("encoding", "utf-8"))
+    try:
+        codecs.lookup(charset)
+    except LookupError as exc:
+        # 编码名错了保存时不拦，运行期才会抛 LookupError 并中断整条流程
+        raise DataCodecError(f"字符编码不支持：{charset!r}（{exc}），请改用 utf-8/gbk 等常见编码") from exc
     if send_format == "decimal":
         _validate_type_and_order(str(config.get("send_type", "uint16")), str(config.get("send_byte_order", "big")))
         _scaled_numbers(0, config.get("send_scale", 1))
