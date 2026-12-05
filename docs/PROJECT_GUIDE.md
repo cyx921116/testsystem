@@ -10,13 +10,15 @@
 2. SN 与产品型号、脚本版本、工位、操作员和测试运行绑定。
 3. 测试脚本采用低代码 JSON，后端编译校验后执行，不运行任意 Python 代码。
 4. 每个测试项独立记录实测值、期望、断言明细、重试次数、耗时和 PASS/FAIL。
-5. 一个 SN 最多生成一份报告，由数据库唯一约束保证，而不是只依赖页面判断。
-6. 报告可查询、打印、下载，并通过可配置 HTTP 报文上传 MES。
+5. 每次测试生成一份独立报告，由数据库唯一约束（一次运行一份、报告编号不重复）保证，而不是只依赖页面判断；已合格的 SN 禁止再测，失败后可在复测上限内复测，历史报告全部保留。
+6. 报告可查询、筛选、导出 CSV、打印、下载，并通过可配置 HTTP 报文上传 MES；管理员可删除报告（先进回收站，可恢复）。
 7. 串口、CAN、TCP、Modbus、BLE、WiFi、MQTT、J-Link、Carvera/Makera 使用统一协议接口。
 8. 默认内置产品仿真器，无硬件也能验证完整业务流程。
 9. v2 控制流支持条件、并行、循环和可复用子流程，复杂画布使用 Vue Flow。
+10. 老化测试：同一套低代码流程多通道并行循环执行，每个通道一个独立子进程（各跑各的、互不影响），支持扫码 / 不扫码，逐轮记录与监控变量曲线按 SN 留档。
+11. 横向支撑：操作日志（谁在何时做了什么）、数据备份与命令行恢复、后台定期清理与自动备份、通讯资源占用登记（串口 / 设备同一时刻只归一方，冲突时说明是谁在用）。
 
-当前版本适合隔离产线内网中的单进程、单工位部署，已提供登录、管理员/操作工后端权限、账号管理和会话失效控制。它仍不是包含电子签名、审计审批和多工位调度的大型 MES，而是一个可继续扩展的生产测试执行系统。
+当前版本适合隔离产线内网中的单进程、单工位部署，已提供登录、管理员/工程师/操作工三种角色与按功能授权的后端权限、账号管理、会话失效控制和操作日志。它仍不是包含电子签名、审计审批和多工位调度的大型 MES，而是一个可继续扩展的生产测试执行系统。
 
 ## 2. 总体架构
 
@@ -56,7 +58,7 @@ SQLite 随 Python 自带，无需额外数据库服务，适合单工位工作�
 - 外键约束：防止报告引用不存在的 SN 或运行记录。
 - WAL（Write-Ahead Logging）：改善读取与写入并发。
 - `busy_timeout`：减少短时间锁竞争直接失败。
-- 唯一索引：从数据库层保证 SN 报告唯一和单工位活动运行唯一。
+- 唯一索引：从数据库层保证一次运行只有一份报告、报告编号不重复和单工位活动运行唯一。
 - 显式事务：扫码、创建运行、生成报告等关键操作要么全部成功，要么全部回滚。
 - 显式关闭连接：避免 Windows 上 SQLite 文件被后台连接长期占用。
 
@@ -64,11 +66,29 @@ SQLite 随 Python 自带，无需额外数据库服务，适合单工位工作�
 
 ### 2.2 前端架构（Vue 3 单页应用）
 
-全部页面（登录、生产测试、流程编排、通讯配置、手动控制、固件烧录、MES、报告中心、账号权限）统一为 Vue 3 + TypeScript 单页应用，源码位于 `src/testsystem/frontend/src/`。hash 路由（`router.ts`）驱动页面切换，侧边栏导航按角色和功能授权过滤。图形流程画布使用 Vue Flow，支持条件、并行、循环和子流程。
+全部页面（登录、生产测试、老化测试、报告中心、流程编排、通讯配置、手动控制、固件烧录、MES 集成、系统设置、账号权限、未分配功能）统一为 Vue 3 + TypeScript 单页应用，源码位于 `src/testsystem/frontend/src/`。hash 路由（`router.ts`）驱动页面切换；侧边栏导航按“生产执行 / 工程配置 / 系统”三组排列，并按角色和功能授权过滤，可收起成图标栏给执行台让出宽度；一个功能都没分配的账号落到“未分配功能”页。图形流程画布使用 Vue Flow，支持条件、并行、循环和子流程。
 
-视觉采用曜石灰 + 琥珀金深色设计系统（`styles/main.css`，v3）：中性曜石灰底色叠加琥珀金/暖橙/冰青三束环境光与暖灰细网格纹理，毛玻璃卡片、金色渐变主按钮、发光状态灯与滚动入场动效；全部颜色由 `:root` CSS 令牌驱动，页面内通过 `var()`/`color-mix()` 引用，换肤只需改令牌一处；页面卡片遵循统一的栅格布局（指标卡带 + 主内容双栏 + 窄屏单栏堆叠）。
+视觉采用曜石灰 + 琥珀金深色设计系统（`styles/main.css`，v4）：中性曜石灰分层表面做底，保留琥珀金主色与暖橙辅色，背景只留左上角一束很淡的暖光；相对 v3 **做减法**——金色只留给主按钮和当前所在的导航项，链接、眉题、开关改用中性色，次要文字对比度提到 4.6:1 以上，字号 / 圆角 / 间距收敛成少数几档，数字统一等宽对齐，去掉网格纹理与大部分辉光，补齐键盘焦点环（`:focus-visible`）和减少动效（`prefers-reduced-motion`）；全部颜色由 `:root` CSS 令牌驱动，页面内通过 `var()`/`color-mix()` 引用，换肤只需改令牌一处；页面卡片遵循统一的栅格布局（指标卡带 + 主内容双栏 + 窄屏单栏堆叠）。
 
 Node.js 只负责开发构建，Vite 产物输出到 `src/testsystem/static/`（`index.html` 与 `assets/`）由 FastAPI 托管，产线运行仍只需要 Python 和浏览器。构建后的 JS/CSS 随 wheel 发布，不依赖外部 CDN。详见 [控制流与图形编辑器开发说明](CONTROL_FLOW.md)。
+
+### 2.3 老化测试的进程模型
+
+老化测试不在 FastAPI 进程里跑流程。`app.py` 持有一个 `AgingManager`（`aging.py`），每启动一个通道就拉起一个 `multiprocessing`（spawn）子进程，目标函数是 `aging_worker.channel_worker_main`：
+
+```text
+FastAPI 进程                                每个通道一个子进程
+┌──────────────────────────────┐            ┌──────────────────────────────┐
+│ AgingManager                 │   管道     │ channel_worker_main           │
+│  · 任务/通道数据（SQLite）    │◀──消息─────│  · 循环执行流程（复用执行器）  │
+│  · 监视线程：收消息、落库     │───stop ───▶│  · 累计轮次/失败/监控变量统计  │
+│  · 看门狗、停止、重启恢复     │            │  · 不连数据库                 │
+└──────────────────────────────┘            └──────────────────────────────┘
+```
+
+子进程启动时拿到一份快照（流程步骤、通讯项配置、老化参数、通道的 SN 与映射），每轮把结果经管道报给管理器统一落库；管理器只发 `stop` 命令。这样某个通道的驱动卡死或进程崩溃不会拖垮服务端和其他通道；服务端退出时管道断开，子进程自行结束，不留孤儿进程。详见 7.13。
+
+除主链路外还有四个横向支撑模块（见 7.14）：`audit.py`（操作日志）、`backup.py`（备份与恢复）、`maintenance.py`（后台清理与自动备份）、`comm_resources.py`（通讯资源占用登记——生产测试、单步调试、手动控制和老化通道在启动前互相检查“谁占着串口 / 设备”）。
 
 ## 3. 目录和文件职责
 
@@ -86,17 +106,39 @@ Testsystem/
 ├── README.md                  快速启动和常用配置
 ├── docs/
 │   ├── USER_MANUAL.md         用户使用手册（按页面的日常操作说明）
+│   ├── DEPLOY.md              部署手册：构建发布包、Windows / Linux 安装、配置文件、自检、日志、升级与迁移
+│   ├── API.md                 后端接口参考：全部接口的地址、权限、请求 / 返回字段、错误码
+│   ├── CHANGELOG.md           变更记录：每个版本改了什么、接口和流程格式怎么变、升级要注意什么
 │   ├── BEGINNER_GUIDE.md      新手开发指南（基础 Python、无前端经验的动手改造教程）
 │   ├── PROJECT_GUIDE.md       本详细开发说明
 │   ├── CONTROL_FLOW.md        v2 控制流、执行语义和前端画布构建
 │   ├── FIRMWARE_FLASH.md      固件烧录框架、固件仓与后端接入路线
+│   ├── CODE_REVIEW.md         代码审阅记录与修复结论
 │   └── GIT_GITHUB.md          Git、GitHub 登录与上传指南
+├── packaging/                 发布包构建（Windows / Linux 共用，见 5.4）
+│   ├── build.py               一条命令出包：PyInstaller 目录式打包 + 部署脚本 → dist/ 下的 zip / tar.gz
+│   ├── testsystem.spec        PyInstaller 说明：入口、前端产物、按磁盘扫描出的隐藏导入
+│   ├── entry.py               打包入口（调用 testsystem.main）
+│   ├── testsystem.conf.example 运行配置示例（随包放在程序旁边）
+│   ├── windows/               启动.bat、安装 / 取消开机自启.bat（仓库里是 UTF-8，打包时转成 GBK + CRLF）
+│   └── linux/                 install.sh、uninstall.sh、testsystem.service（systemd）
+├── tests/                    自动化测试（pytest，`uv run pytest`）
+├── tools/
+│   └── sandbox.py             演练环境：虚拟设备 + 虚拟 MES + 演示数据，不接真实设备跑通全流程
 └── src/
     ├── main.py                兼容直接运行该脚本时调用系统入口
     └── testsystem/
-        ├── __init__.py        `uv run testsystem` 的主入口
+        ├── __init__.py        `uv run testsystem` 的主入口：读配置、--check 自检、日志、端口占用处理、PID 文件、--restore 恢复备份
+        ├── config.py          运行配置：testsystem.conf（TOML）+ 环境变量 + 命令行的合并，数据目录解析，日志初始化
+        ├── version.py         程序版本号（APP_VERSION，唯一出处）
         ├── app.py             FastAPI 应用、API、权限中间件、静态页面
+        ├── aging.py           老化测试：任务/通道数据、通道子进程的拉起/监视/落库
+        ├── aging_worker.py    老化通道子进程：循环执行流程、统计、响应停止
+        ├── audit.py           操作日志：ASGI 中间件记录写请求与越权访问
         ├── auth.py            用户、密码哈希、签名会话和角色 API
+        ├── backup.py          数据备份与恢复（数据库 + 固件仓打成 zip）
+        ├── carvera.py         Carvera/Makera 通讯规约：帧编解码、状态解析、设备仿真
+        ├── comm_resources.py  通讯资源标识与占用登记（串口/设备同一时刻只归一方）
         ├── data_codec.py      十进制数值与协议二进制编解码
         ├── compiler.py        v1 校验和 v2 编译入口
         ├── control_compiler.py 条件、并行、循环、子流程的递归校验
@@ -104,11 +146,13 @@ Testsystem/
         ├── executor.py        运行生命周期、v1 执行、报告定稿
         ├── control_flow.py    v2 递归执行、并行、循环和控制事件
         ├── flasher.py         固件烧录框架：固件仓、烧录后端与记录
+        ├── flow_table.py      Excel 表格导入：列定义与别名、xlsx 读取、表格 → v1 流程、模板生成
+        ├── maintenance.py     后台维护：清理过期轮次记录/操作日志、按设置自动备份
         ├── mes.py             MES 报文构造、HTTP 上传、上传日志
         ├── mes_master.py      MES 主数据同步（产品/工站）与本地维护
         ├── protocols.py       各通讯协议适配器
         ├── protocol_definitions.py 协议字段元数据和默认连接参数
-        ├── utils.py           时间、ID、JSON、模板变量工具
+        ├── utils.py           时间、ID、JSON、模板变量、附件下载头工具
         ├── frontend/          Vue 3 单页应用源码
         │   ├── index.html     Vite 入口页
         │   └── src/
@@ -116,9 +160,9 @@ Testsystem/
         │       ├── App.vue        工作台骨架（侧边栏 + 顶栏）
         │       ├── router.ts      hash 路由与主导航定义
         │       ├── styles/        全局设计系统（曜石灰 + 琥珀金，令牌驱动）
-        │       ├── lib/           API 封装、类型、格式化与常量
-        │       ├── stores/        会话、数据缓存、弹窗与 Toast 状态
-        │       ├── pages/         九个页面（生产/编排/通讯/手动/固件/MES/报告/账号/登录）
+        │       ├── lib/           API 封装、类型、格式化、常量与提示音
+        │       ├── stores/        会话、数据缓存、弹窗、确认框与 Toast 状态
+        │       ├── pages/         十二个页面（生产/老化/报告/编排/通讯/手动/固件/MES/设置/账号/登录/未分配功能）
         │       ├── flow/          图形流程画布（Vue Flow）与步骤列表编辑器
         │       └── components/    弹窗、状态徽标、图标等共享组件
         └── static/
@@ -126,26 +170,45 @@ Testsystem/
             └── assets/        构建产物 JS/CSS（随 wheel 发布）
 ```
 
-运行时还会出现 `data/testsystem.db`，它是本地产线数据，不属于源码，已被 `.gitignore` 排除。
+运行时还会在数据目录里出现 `testsystem.db`（数据库）、`firmware/`（固件仓）、`backups/`（备份）、`logs/`（运行日志）和 `testsystem.pid`（服务进程 PID），它们是本地产线数据，不属于源码，整个 `data/` 已被 `.gitignore` 排除。数据目录的位置由 `config.py` 解析（默认是程序目录下的 `data/`，可用配置文件、环境变量或命令行改到别处，见 7.15）。
 
 ## 4. 启动入口和初始化顺序
 
 ### 4.1 `src/testsystem/__init__.py`
 
-`main()` 是项目的命令行入口：
+`main()` 是项目的命令行入口（源码运行的 `uv run testsystem`、发布包里的 `testsystem.exe` 都走它）：
 
-1. 延迟导入 `uvicorn`，避免仅引用包时加载服务器。
-2. 导入 `app.py` 中的 FastAPI `app`。
-3. 从环境变量读取监听地址和端口。
-4. 调用 `uvicorn.run()` 启动 HTTP 服务。
+1. 先调 `multiprocessing.freeze_support()`：打包后老化通道的子进程会带着 `--multiprocessing-fork` 参数重新启动本程序，由它接管，后面的步骤都不会走到；源码运行时这一行什么都不做。
+2. `_parse_overrides()` 从命令行里取出 `--config / --host / --port / --data-dir / --log-level`，交给 `config.load_settings()` 合并出本次运行的 `Settings`（优先级：命令行 > 环境变量 > 配置文件 > 默认值，见 7.15）。配置文件写错、`--config` 指向的文件不存在时打印 `配置错误：…` 并以非零码退出，不会带着错误的配置启动。
+3. 命令行带 `--restore <备份文件>` 时不启动服务，转去 `restore_main()`：用备份恢复数据目录（服务必须已停止；数据目录按第 2 步解析出来的算，`--data-dir` 仍然可用），恢复前的数据挪到 `restore-previous/`。
+4. 命令行带 `--check` 时转去 `check_main(settings)`：自检——生效的配置、前端页面文件、数据目录可读写、数据库能打开、Excel 库和各硬件驱动库能否导入、端口是否空闲，逐项打印，退出码 0（通过）或 1（有问题），不启动服务。
+5. `config.set_active_settings(settings)` 把合并好的配置登记为本次运行生效的配置；之后 `database.py`、`flasher.py`、`auth.py` 经 `config.data_dir()` / `config.secure_cookie()` 取值，`--data-dir` 这类命令行覆盖因此对整条链路都生效。
+6. `config.configure_logging(settings)`：根 logger 同时输出到控制台和数据目录的 `logs/testsystem.log`（5 MB 一份、保留 5 份，UTF-8），并用 `config.describe()` 把生效的配置记进日志。
+7. 延迟导入 `uvicorn` 和 `app.py` 的 FastAPI `app`（导入 `app` 时才打开数据库），避免仅引用包时加载服务器。
+8. 调 `_release_stale_server()` 处理端口占用（见下）。
+9. `_write_pid_file()` 把当前进程 PID 写到数据目录的 `testsystem.pid`，供下次启动识别残留进程。
+10. 调用 `uvicorn.run(app, host, port, timeout_graceful_shutdown=3, log_config=None)` 启动 HTTP 服务——`log_config=None` 让 uvicorn 沿用第 6 步的根 logger，访问日志和错误日志一起进文件。退出时删除 PID 文件，`finally` 里撤掉日志配置、清掉登记的配置。
 
-可用环境变量：
+`_release_stale_server()`：端口空闲直接返回；被占用时分三种情况——
 
-| 环境变量 | 默认值 | 用途 |
-| --- | --- | --- |
-| `TESTSYSTEM_HOST` | `127.0.0.1` | HTTP 监听地址；改成 `0.0.0.0` 才允许其他机器访问 |
-| `TESTSYSTEM_PORT` | `8000` | HTTP 端口 |
-| `TESTSYSTEM_DATA_DIR` | 当前目录下的 `data` | SQLite 数据目录 |
+1. 占用者能应答本系统的健康检查（`GET /api/health` 返回 `service=testsystem`）：上一次启动的服务还在运行，**不重复启动也不结束它**（否则正在跑的测试和老化通道会被打断），打印访问地址后退出。
+2. 占用者不响应，但 PID 文件记录的、或经命令行 / 可执行文件名确认是本系统的进程：上次异常退出留下的残留，结束它并等端口释放后继续启动。
+3. 无法确认归属（其他程序，或结束后端口仍不释放）：不结束任何进程，打印 `netstat`/`taskkill`（Linux 为 `lsof`/`kill`）的手动处理命令后退出。
+
+源码运行时只凭“是 python 进程”不会结束——命令行里必须带本项目入口（`testsystem`、`src/main.py`），避免误杀占用同一端口的其他 Python 服务。
+
+配置来源（优先级：命令行 > 环境变量 > 配置文件 > 默认值；实现见 7.15）：
+
+| 配置项 | 环境变量 | 命令行 | 默认值 |
+| --- | --- | --- | --- |
+| 监听地址 | `TESTSYSTEM_HOST` | `--host` | `127.0.0.1`；改成 `0.0.0.0` 才允许其他机器访问 |
+| HTTP 端口 | `TESTSYSTEM_PORT` | `--port` | `8000` |
+| 数据目录 | `TESTSYSTEM_DATA_DIR` | `--data-dir` | 发布包：程序所在目录的 `data`；源码运行：当前目录的 `data` |
+| 配置文件 | `TESTSYSTEM_CONFIG` | `--config` | 没指定时找程序所在目录（源码运行是当前目录）的 `testsystem.conf`，没有就全用默认值 |
+| 安全 Cookie | `TESTSYSTEM_SECURE_COOKIE` | — | `false` |
+| 日志级别 | — | `--log-level` | `info` |
+
+源码运行时通常没有配置文件，行为和以前一样（环境变量照旧有效）；发布包里带 `testsystem.conf.example`，部署时把地址、端口、数据目录写在那里。TOML 写法和部署示例见[部署手册](DEPLOY.md)第五节。`TESTSYSTEM_ADMIN_PASSWORD` / `TESTSYSTEM_OPERATOR_PASSWORD` 只在首次建库时决定初始密码，不属于运行配置。
 
 `pyproject.toml` 中：
 
@@ -177,12 +240,16 @@ if __name__ == "__main__":
 
 1. `database.initialize()` 创建表和默认配置。
 2. `database.recover_interrupted_runs()` 处理上次异常退出留下的运行。
-3. 开始接收 API 请求。
+3. `aging_manager.start()` 把上次残留的 RUNNING 老化通道标为 INTERRUPTED，并启动监视线程。
+4. `maintenance.start()` 起后台维护线程（启动后先跑一轮，之后每 6 小时一轮）。
+5. 开始接收 API 请求。
 
 关闭：
 
-1. `executor.shutdown()` 停止接收新任务并等待已提交任务结束。
-2. 服务退出。
+1. `maintenance.stop()` 结束维护线程（最多等 2 秒）。
+2. `aging_manager.shutdown()` 请所有老化通道停止并等待片刻，仍不结束的子进程强制结束。
+3. `executor.shutdown()` 停止接收新任务并等待已提交任务结束。
+4. 服务退出。
 
 不要在生产环境随意强制结束 Python 进程。如果必须停止，应先停止新产品扫码，再等待当前产品测试结束。
 
@@ -194,6 +261,7 @@ if __name__ == "__main__":
 
 - `fastapi`：HTTP API、请求参数校验、静态文件和文档。
 - `uvicorn`：ASGI HTTP 服务器。
+- `openpyxl`：Excel 表格导入与模板生成（`flow_table.py`；纯 Python，Windows / Linux 通用）。
 
 开发依赖：
 
@@ -235,28 +303,31 @@ Python 包不等于全部硬件驱动。例如 PCAN 还需要厂商驱动，J-Li
 uv build
 ```
 
-构建生成源码包和 wheel。前端构建产物（`static/index.html` 与 `static/assets/`）也属于 Python wheel 内容，否则安装包会只有 API 没有页面。
+构建生成源码包和 wheel。前端构建产物（`static/index.html` 与 `static/assets/`）也属于 Python wheel 内容，否则安装包会只有 API 没有页面（`uv build` 默认收进模块目录下的非 Python 文件，已核对 wheel 里有 `testsystem/static/`）。
 
 修改 Vue/TypeScript 源码后，先执行 `npm ci` 和 `npm run build`。该命令先进行 vue-tsc 严格类型检查，再由 Vite 生成 `static/index.html` 与 `static/assets/` 下的 JS/CSS。`package-lock.json` 保证 npm 依赖可复现，`node_modules/` 不提交。正常运行和安装 wheel 不需要 Node.js。
 
-### 5.4 PyInstaller 单文件打包（产线免安装部署）
+### 5.4 发布包（PyInstaller 目录式打包）
 
-产线工控机通常不装 Python，发布时用 PyInstaller 把解释器、全部依赖（含 hardware 可选依赖）与前端构建产物打进一个 exe：
+产线工控机和服务器通常不装 Python。发布时用 PyInstaller 把解释器、全部依赖（含 hardware 可选依赖）与前端构建产物打成**目录式**程序（`testsystem.exe` + `_internal/`），再和部署脚本一起压成一个包（目录式启动快、老化通道子进程不用每次解压，也对杀毒软件友好）：
 
 ```bash
-uv pip install pyinstaller   # 首次打包前安装（不写入项目依赖）
-uv run pyinstaller --onefile --name testsystem \
-  --add-data "src/testsystem/static;testsystem/static" \
-  --paths src src/main.py
+uv run --extra hardware --with pyinstaller python packaging/build.py
 ```
 
-（上面是 Git Bash 写法；CMD/PowerShell 中把行续符 `\` 换成反引号或写为一行。）输出为 `dist/testsystem.exe`（约 19 MB，`dist/` 已被 .gitignore 排除）。要点：
+产物在 `dist/` 下（已被 .gitignore 排除）：Windows 是 `testsystem-<版本>-windows-x64.zip`，Linux 是 `testsystem-<版本>-linux-x64.tar.gz`——在哪个系统上构建就得到哪个系统的包，PyInstaller 不能交叉打包。解压后 Windows 双击「启动.bat」，Linux 执行 `sudo ./install.sh`；安装、升级、开机自启、配置文件的完整说明见[部署手册](DEPLOY.md)。
 
-- `--add-data` 把前端产物释放到解压根目录的 `testsystem/static`；`app.py` 通过 `sys.frozen` / `sys._MEIPASS` 分支在打包运行时定位该目录，源码运行时仍用包内 `static/`；
-- 协议与烧录驱动（pyserial、python-can、pymodbus、bleak、paho-mqtt、pylink-square）虽在函数内延迟 import，PyInstaller 静态分析会一并收进 exe，目标机器无需再装任何 Python 包；
-- 数据目录为 exe 启动目录下的 `data/`（可用 `TESTSYSTEM_DATA_DIR` 覆盖），监听地址/端口用 `TESTSYSTEM_HOST` / `TESTSYSTEM_PORT`；
-- 硬件厂商驱动不属于 Python 包，不在 exe 内：CAN 适配器驱动、SEGGER J-Link Software 需在工控机上另行安装；
-- 打包前先执行 `npm run build` 刷新前端产物，否则 exe 内是旧页面。
+- `packaging/build.py`：构建脚本。先做两项检查——前端产物不比前端源码旧（旧了就报错，防止把旧页面打进包；确认前端是最新的可加 `--allow-stale-frontend`）、构建环境装齐了 hardware 可选依赖和 openpyxl（`--extra hardware` 不能省，缺了 PyInstaller 只打一行警告、出来的包却没有对应驱动，所以直接报错），并核对 `version.py` 与 `pyproject.toml` 的版本号一致；然后调用 PyInstaller，把 `testsystem.conf.example`、`docs/DEPLOY.md` 和对应平台的脚本组装成 `dist/testsystem-<版本>-<平台>/` 并压缩，最后删掉 PyInstaller 的中间目录。
+- `packaging/testsystem.spec`：PyInstaller 说明。入口是 `packaging/entry.py`，`pathex` 指向 `src/`，前端产物作为数据文件放到 `testsystem/static`（`app.py` 经 `config.static_dir()` 在打包运行时定位 `sys._MEIPASS` 下的这个目录，源码运行仍用包内 `static/`）。uvicorn（按 `"auto"` 这类配置名动态选实现）、python-can 和 bleak（按名字选各厂商后端）的子模块静态分析找不到，spec **扫磁盘上的 `.py` 文件**生成隐藏导入——不能用 `pkgutil.walk_packages`，它会逐个 import，有的厂商后端（如 python-can 的 ETAS 接口）一导入就加载本机的驱动 DLL，构建机器上没装会直接报错。排除 tkinter、pytest、httpx。
+- `packaging/windows/*.bat`：仓库里是 UTF-8，`build.py` 打包时转成 **GBK + CRLF**。cmd 在 `chcp 65001` 下读含中文的批处理会算错文件位置（把半行当成命令执行，实测可复现），所以批处理不能用“UTF-8 + 65001”的写法，脚本里统一 `chcp 936 >nul`。
+- `packaging/linux/`：`install.sh`（建系统用户并加入 `dialout` 组、程序装到 `/opt/testsystem`、数据 `/var/lib/testsystem`、配置 `/etc/testsystem/testsystem.conf`、systemd 服务）、`uninstall.sh`（`--purge` 连数据一起删）、`testsystem.service`（`Restart=on-failure`；`TimeoutStopSec=40` 覆盖老化的停止宽限期）。
+
+其他要点：
+
+- 硬件厂商驱动不属于 Python 包，不在包内：CAN 适配器驱动、SEGGER J-Link Software 需在目标机器上另行安装；
+- 数据目录默认是程序所在目录的 `data/`，由 `config.py` 统一解析（见 7.15）；
+- `main()` 开头的 `multiprocessing.freeze_support()` 必须保留（见 4.1），否则打包后每个老化通道子进程都会再启动一个服务；
+- 实测情况：Windows 发布包已在打包产物上跑过自检、配置文件启动、Excel 导入流程、2 通道老化（每个通道一个子进程）和 `--restore`；**Linux 包没有在真实 Linux 上构建和运行过**（开发机没有 WSL / Docker，只做了脚本语法、换行符和 systemd 单元的静态检查），第一次部署到 Linux 服务器时请按部署手册走一遍并留意 `install.sh` 的输出。
 
 ## 6. 数据库详细设计
 
@@ -288,13 +359,17 @@ uv run pyinstaller --onefile --name testsystem \
 
 脚本更新不是原地覆盖历史运行。`test_runs` 会额外保存启动时的 `script_snapshot_json`，所以脚本继续编辑不会改变旧报告。
 
-### 6.3 `protocol_configs`：通讯配置表
+### 6.3 `protocol_configs`：通讯项表
 
-每个协议一行：
+每个**通讯项**一行。内置通讯项每个协议一行（名字即协议类型），用户还可以为同一协议新建多个自定义通讯项（如两个串口各一项）：
 
-- `name`：`serial`、`can`、`tcp` 等协议名，主键。
-- `config_json`：该协议的全部连接参数。
+- `name`：主键。内置项是 `serial`、`can`、`tcp` 等协议名；自定义项由系统生成，如 `serial_2`（流程的测试项用 `comm` 引用它）。
+- `protocol`：所属的协议类型（驱动、字段定义按它取）。内置项等于 `name`。
+- `label`：显示名。内置项为空时取协议类型的中文名；自定义项由用户填写（如“串口-主板”），同一类型下不能重名。
+- `config_json`：这一项的全部连接参数与编解码配置（自定义项从该类型的默认值开始）。
 - `updated_at`：最后保存时间。
+
+老库升级：`initialize()` 自动补 `label` / `protocol` 两列，并把内置项的 `protocol` 填成名字；随后每项的已保存配置都与所属类型的默认值合并（`merge_protocol_config`），协议新增字段自动获得默认值。
 
 这种设计便于增加驱动特定参数，不需要每加一个串口字段就修改数据库。
 
@@ -306,9 +381,15 @@ uv run pyinstaller --onefile --name testsystem \
 - `operator`：默认操作员。
 - `sn_pattern`：SN 正则表达式。
 - `auto_upload`：报告生成后是否自动上传 MES。
-- `max_retests`：工位级失败复测次数上限，默认 3；0 表示失败后禁止复测。流程定义中的 `max_retests` 字段可针对单个流程覆盖该值（留空则跟随工位策略）。复测计次按 SN 跨全部测试流程累计；已合格的 SN 始终禁止重复测试。
+- `max_retests`：工位级失败复测次数上限，默认 3；0 表示失败后禁止复测。流程定义中的 `max_retests` 字段可针对单个流程覆盖该值（留空则跟随工位策略）。复测计次按 SN 跨全部测试流程累计，数的是**未删除的报告**（管理员删除进回收站的那次不再计入，恢复后重新计入）；已合格的 SN（有未删除的 PASS 报告）始终禁止重复测试。
+- `auto_start`：扫码即测，默认 `false`。打开后扫码预检通过就直接开始测试。
+- `aging_keep_days`：老化“通过”轮次记录的保留天数，默认 30；0 表示不清理。失败和手动停止的轮次一直保留到删除任务。
+- `auto_backup` / `backup_interval_hours` / `backup_keep`：自动备份开关（默认开）、间隔小时（默认 24）、自动备份保留份数（默认 7）；手动备份不受份数限制。
+- `audit_keep_days`：操作日志保留天数，默认 365；0 表示不清理。
 - `mes`：MES 地址、方法、请求头、报文映射等完整 JSON，另含 `master_data` 主数据段（模式、产品/工站查询地址、列表路径、字段映射，见 `DEFAULT_MES_CONFIG`）。
 - `auth_secret`：仅用于签名登录 Cookie 的本地随机密钥，不通过工位设置 API 返回。每次服务启动都会轮换该密钥，重启后所有已签发的登录 Cookie 失效，需重新登录。
+
+`GET /api/settings` 只返回 `DEFAULT_SETTINGS` 里的键（不含 `mes` 和 `auth_secret`）；`PUT /api/settings` 支持**部分更新**——请求体里的键都可选，只改带上的键，其余保持原值（系统设置页的“工位策略”和“备份策略”两张表单各提交自己那一部分）。
 
 ### 6.4.1 `users`：登录账号与角色
 
@@ -373,20 +454,21 @@ ON test_runs(station) WHERE status = 'RUNNING';
 
 v2 另外增加 `node_id`、`path` 和 `iteration`。`item_id` 表示一次实际执行的唯一路径，`node_id` 表示脚本中的逻辑节点；循环项通过路径中的迭代序号避免覆盖。v2 只记录实际到达的执行项，未选分支和未发生的迭代不创建记录。
 
-### 6.7 `reports`：一对一正式报告
+### 6.7 `reports`：正式报告与回收站
 
 最重要的约束：
 
 ```sql
-sn TEXT NOT NULL UNIQUE
 run_id TEXT NOT NULL UNIQUE
 report_no TEXT NOT NULL UNIQUE
 ```
 
 分别保证：
 
-- 一次运行只能生成一份报告；一个 SN 可以保留多份报告（每次测试含每次失败复测各一份，失败数据永不清除，旧库启动时自动迁移去掉 `sn` 唯一约束）。
+- 一次运行只能生成一份报告。`sn` 上没有唯一约束——一个 SN 可以保留多份报告（每次测试含每次失败复测各一份，失败数据永不清除）；旧库启动时自动迁移去掉早期的 `sn` 唯一约束。
 - 报告编号不能重复，可作为 MES 幂等键。
+
+**回收站**：`deleted_at`（删除时刻）和 `deleted_by`（删除人）非空表示报告在回收站里。管理员删除报告只是打标记，随时可恢复；回收站里的报告不计入复测次数、看板统计、MES 预览和 CSV 导出，对非管理员按“不存在”处理。只有「彻底删除 / 清空回收站」才真正删除数据——连同这次运行的 `test_runs` / `test_items` / `control_events` / `flash_records` 一起删（上传日志随外键级联删除），该 SN 没有其他引用时 `products` 记录一并删除。已上传到 MES 的数据不受本地删除影响。
 
 其他字段保存产品、工位、操作员、脚本、状态、统计、完整 JSON、起止时间、耗时，以及 MES 状态：
 
@@ -424,7 +506,27 @@ report_no TEXT NOT NULL UNIQUE
 
 运行详情 `/api/test-runs/{id}` 和正式报告 JSON 都会携带这些记录。
 
-### 6.11 表关系
+### 6.11 `aging_jobs` / `aging_channels` / `aging_cycles`：老化测试
+
+老化任务建立时固化流程快照，通道和逐轮记录跟着任务走（删除任务时级联删除）：
+
+- `aging_jobs`：一个老化任务。`steps_json` 是规范化的测试项快照（`extract_steps()` 的结果，每项只留 `id/name/protocol/comm/timeout_ms/retries/on_fail/actions`），`variables_json` 是流程变量，`config_json` 是老化参数（`scan_mode`、`interval_s`、`duration_minutes`、`max_cycles`、`fail_policy`、`fail_limit`、`metrics`）；`script_id/version/name` 记录流程来源。
+- `aging_channels`：任务的一个通道，`(job_id, channel_no)` 为主键。`sn` 是绑定的产品 SN（不扫码模式为空），`comm_json` 是通讯项映射（流程里的通讯项名字 → 本通道实际用的通讯项名字），`status` 取 `IDLE / RUNNING / PASS / FAIL / STOPPED / ERROR / INTERRUPTED`，其余是累计（轮次、通过、失败、首个失败、运行时长）、最近一轮的监控变量（`last_values_json`）、统计（`stats_json`：每个变量的 min/max/sum/count）和测试项结果（`steps_json`）。`pid` 是通道子进程的进程号（拉起时写入，通道结束或被标为 INTERRUPTED 时清空）；“正在执行的测试项”只在内存里（`AgingManager._active`），接口返回时叠加。
+- `aging_cycles`：每通道每轮一条——轮次号、SN、状态（`PASS / FAIL / STOPPED`）、开始时间、耗时、消息和监控变量（`values_json`）；失败和停止的轮次另存测试项明细（`steps_json`），通过的轮次只存数值，控制长时间老化的数据量。`sn` 上有索引，可按 SN 追溯。
+
+### 6.11.1 `audit_logs`：操作日志
+
+只增不改，由 `audit.py` 的 ASGI 中间件在响应发出后写入：
+
+- `created_at`、`username`、`role`、`ip`：谁、何时、从哪个地址。
+- `action`：操作名（`ACTION_LABELS` 把“方法 + 路由模板”翻译成中文，如“保存流程”“删除报告”；没列的接口按 `方法 路径` 显示）。
+- `target`：操作对象——从路径参数和响应里摘出的标识 / 名称（流程名、报告编号、账号名、SN 等）。
+- `detail_json`：路径参数与响应摘要，**不含请求体**（里面可能有密码），响应最多保留 16 KB。
+- `status_code`、`success`：HTTP 状态与是否成功（2xx / 3xx 为成功）。
+
+记录范围：所有改动数据的请求（POST / PUT / PATCH / DELETE；登录由登录接口自己记，含登录失败），以及已登录但功能不足被拦下的请求（403，记为“越权访问（已拒绝）”）。不记只读请求和高频的只读型 POST（扫码预检、组帧预览）。按 `audit_keep_days` 由后台维护清理。
+
+### 6.12 表关系
 
 ```text
 products 1 ──────── N test_runs
@@ -435,11 +537,14 @@ test_runs 1 ─────── N test_items
 test_runs 1 ─────── N control_events
 test_runs 1 ─────── N flash_records
 test_runs 1 ─────── 0..1 reports
-products 1 ─────── 0..1 reports
+products 1 ─────── 0..N reports
 reports  1 ─────── N mes_upload_logs
+aging_jobs 1 ───── N aging_channels
+aging_channels 1 ─ N aging_cycles
+audit_logs（独立表，不与业务表建外键）
 ```
 
-同一 SN 可能有“异常中断但未生成报告”的历史运行；一旦正式报告生成，就不能再开始新的运行。
+同一 SN 可能有“异常中断但未生成报告”的历史运行，也可以有多份报告（失败后复测）。能不能再开始新的运行由扫码预检决定：有未删除的 PASS 报告禁止，未删除的报告数达到“1 + 复测上限”禁止。
 
 ## 7. 后端逐文件、逐函数说明
 
@@ -492,6 +597,14 @@ registers.0
 
 该函数同时用于测试脚本变量和 MES 报文映射。
 
+### `attachment_headers(filename, fallback="download")`
+
+文件下载响应的 `Content-Disposition` 头：中文等非 ASCII 文件名按 RFC 5987 写成 `filename*=UTF-8''…`，同时给一个纯 ASCII 的 `filename="…"` 兜底（老浏览器和不支持 RFC 5987 的客户端用它）。Excel 导入模板下载用这个函数，文件名「测试流程导入模板.xlsx」在各浏览器里都能正确显示。
+
+### `log_exception()`
+
+后台任务（维护线程、老化监视线程等）出错时的统一出口：根 logger 已经有处理器（服务启动时 `config.configure_logging()` 装上的）就走 `logging` 记 ERROR 带堆栈，进控制台和日志文件；没有处理器（测试、`--check` 这类没启动服务的路径）时退回 `traceback.print_exc()` 输出到 stderr。
+
 ### `resolve_value(value, context)`
 
 断言/条件专用的取值入口：字符串不含 `${` 且整体是裸变量路径（如 `voltage`、`flash_result.ok`）时，先在上下文中按 `resolve_path()` 解析；解析不到或含模板时回退 `render_template()`。因此断言里变量名可以省略 `${}`，字面量（`PASS`、`1.0.0`、中文文本）不受影响。
@@ -501,7 +614,8 @@ registers.0
 ### 常量集合
 
 - `SUPPORTED_PROTOCOLS`：后端允许执行的协议名。
-- `ACTION_TYPES`：允许的动作类型（`request`、`send`、`receive`、`execute`、`set`、`assert`、`sleep`、`flash`、`print`）。
+- `ACTION_TYPES`：允许的动作类型（`request`、`send`、`receive`、`execute`、`set`、`extract`、`assert`、`sleep`、`flash`、`print`）。
+- `EXTRACT_VALUE_TYPES`：「文本提数」存入变量的方式（`auto` / `number` / `text`）；`_validate_extract()` 校验`source` / `pattern` / `variable` 必填、正则合法、捕获组在范围内，并用 `utils.regex_backtracking_risk()` 拦下灾难性回溯的写法。
 - `ASSERT_OPERATORS`：允许的断言操作符。
 - `ID_PATTERN`：步骤 ID 规则，字母开头，最长 40 位。
 - `VARIABLE_PATTERN`：变量名规则。
@@ -517,9 +631,9 @@ registers.0
 
 内部工具，检查数字范围并拒绝布尔值。用于超时、重试、接收长度等字段。
 
-### `_validate_action(action, path, errors)`
+### `_validate_action(action, path, errors, protocol=None)`
 
-根据动作类型检查必填字段、编码、变量名、参数对象、正则表达式和区间格式。`path` 类似：
+根据动作类型检查必填字段、编码、变量名、参数对象、正则表达式和区间格式。`protocol` 为所属测试项的协议类型，用于校验 CAN ID 这类协议专属设置。`path` 类似：
 
 ```text
 steps[2].actions[1].expected
@@ -527,28 +641,55 @@ steps[2].actions[1].expected
 
 工程师可以根据路径快速定位 JSON 中的问题。
 
-### `compile_script(source)`
+`request` / `send` / `receive` 动作另外经过 `_validate_transfer()`：校验 `send_mode` / `receive_mode` 的取值（`send` 动作不能带响应解析、`receive` 动作不能带下发格式）、`codec` 覆盖项（按“十进制”复用 `validate_codec_config`，并拒绝未知键）、`frame`（`validate_frame_spec`，固定值会试算一次，提前暴露超范围 / 非整数）、`parse`（`validate_parse_spec`）、CAN ID（十进制或 `0x` 十六进制，≤ 0x1FFFFFFF）。选“结构化帧”时 `data` 可以不填；选 JSON 时 `data` 允许对象 / 数组。
+
+### `_validate_comm(step, path, errors, comm_items)` 与 `iter_test_nodes(definition)`
+
+`comm` 是测试项引用的通讯项名字：必须符合 `ID_PATTERN`；保存流程时（传入 `comm_items`：名字 → 协议类型）还必须存在且类型与 `protocol` 一致。不填表示用内置通讯项。`iter_test_nodes()` 遍历流程里的全部测试节点（v1 为各步骤，v2 含嵌套的分支、循环体和子流程），删除通讯项前用它检查是否被启用中的流程引用。
+
+### `compile_script(source, comm_items=None)`
 
 脚本唯一入口，主要步骤：
 
 1. 深拷贝输入，避免校验过程修改调用者对象。
 2. 检查 `schema_version`、名称、产品型号和变量对象。
 3. 检查至少一个测试项，最多 100 项。
-4. 逐项检查 ID 唯一性、协议、超时、重试和失败策略。
+4. 逐项检查 ID 唯一性、协议、通讯项（`comm`）、超时、重试和失败策略。
 5. 每项至少一个动作，最多 50 个动作。
 6. 调用 `_validate_action()` 检查全部动作。
 7. 有任何错误则抛出 `ScriptValidationError`。
 8. 补齐默认值并返回规范化脚本。
 
+`comm_items` 不传时（如初始化写入演示流程）只检查 `comm` 的名字格式。v2 控制流原样转交 `compile_control_script(source, comm_items)`。
+
 这里不使用 `eval()` 或 `exec()`，因此测试工程师编写的是受控数据流，而不是可直接访问服务器文件和系统的 Python 程序。
+
+### `control_compiler.py`：v2 控制流编译
+
+`compile_control_script(source, comm_items=None)` 是 `schema_version: 2` 流程的编译入口（`compile_script()` 按版本分派）。节点类型 `NODE_TYPES`：`test`（测试项，与 v1 步骤同构，动作和断言复用 `_validate_action()` 的规则）、`condition`（`condition` 是一条断言，`then` / `else` 是两段子节点序列）、`parallel`（2~8 个分支，`max_workers` 控制并发度）、`loop`（`count` 固定次数或 `while` 条件循环，都有 `max_iterations` 保险丝）、`subflow`（用 `call` 引用脚本级 `subflows` 字典里的子流程，`inputs` 传参）。编译期保证：
+
+- 节点 ID 全局唯一：`_register_id()` 把主流程和全部子流程的 ID 放在一个集合里查重。
+- 嵌套不超过 6 层、节点总数不超过 500：`_sequence()` 递归时用 `depth` 和计数器限制，防止失控的深层嵌套拖垮执行器。
+- 子流程引用必须存在、没有循环调用、里面必须有测试节点：`_subflow_graph()` 建调用图，`_check_subflow_calls()` 沿调用链检测环，`_contains_test()` 兜住空子流程。
+- 整个流程至少含一个 `test` 节点；流程级 `max_retests` 由 `_normalize_max_retests()` 校验（与 v1 共用）。
+
+详细的结构、字段与示例见 [控制流说明](CONTROL_FLOW.md)。
+
+### `control_flow.py`：v2 控制流执行
+
+`ControlFlowRunner` 是一次运行的控制流执行器（`TestExecutor._execute_run()` 对 v2 流程创建它并调用 `execute()`）：
+
+- 变量上下文贯穿整个运行：流程变量 + 内置变量（`sn`、`station`、`operator`、`run_id`、`product_model`）+ 两个聚合入口 `branches`（并行分支的结果）和 `subflows`（子流程的结果）。循环体内另有 `iteration`（从 1 起）和 `iteration0`（从 0 起）。
+- `_sequence()` 顺序执行一段节点序列，任一节点失败且 `on_fail = stop` 时中断；`_execute_node()` 按类型分派到 `_execute_test()`（复用 `TestExecutor._execute_actions()`）、`_execute_condition()`、`_execute_parallel()`、`_execute_loop()`、`_execute_subflow()`。
+- 并行分支各用独立线程、独立的协议 / 烧录连接（串口这类硬件句柄不能跨线程共享），分支上下文深拷贝隔离，结果按分支 ID 回写主上下文；测试项序号由带锁的 `_next_sequence()` 发放，并发写入时仍然唯一。
+- 控制节点每执行一次写一条 `control_events`（路径唯一，重试覆盖），供报告回放。
 
 ## 7.3 `database.py`：数据库访问层
 
 ### `Database.__init__(path=None)`
 
 - 显式传入路径时使用该路径。
-- 否则读取 `TESTSYSTEM_DATA_DIR`。
-- 默认数据库为当前工作目录下 `data/testsystem.db`。
+- 否则取数据目录下的 `testsystem.db`。数据目录经 `config.data_dir()` 解析（启动时登记的配置 > `TESTSYSTEM_DATA_DIR` > 配置文件 > 默认值），默认是程序目录的 `data/`（源码运行时是当前目录）。固件仓（`flasher.firmware_dir()`）同样从这里取，不再各自读环境变量。
 - 自动创建父目录。
 
 ### `connect()`
@@ -626,13 +767,27 @@ steps[2].actions[1].expected
 
 ### `PROTOCOL_DEFINITIONS`
 
-描述九种协议的名称、说明和配置字段。前端不是把每种协议表单写死，而是读取这些元数据动态生成页面。
+描述十种协议（仿真器、串口、CAN、TCP、WiFi、Carvera、Modbus、蓝牙、MQTT、J-Link）的名称、说明和配置字段。前端不是把每种协议表单写死，而是读取这些元数据动态生成页面。
 
 ### `DEFAULT_PROTOCOL_CONFIGS`
 
 从字段默认值生成首次启动的配置 JSON，写入 `protocol_configs`。
 
 增加协议字段时，通常只需要修改这里和对应适配器，前端表单会自动出现新字段。
+
+### 通讯项摘要
+
+`describe_comm_config(protocol, config)` 返回 `{connection, send, receive}` 三句话（如 `COM3 @ 115200`、`十进制 → uint16 · 大端 · ×10`），供流程编辑器显示所选通讯项；不返回原始配置，避免把 MQTT 密码带进摘要。不使用通用编解码的协议（Modbus、J-Link、Carvera）后两句为空串。
+
+### `data_codec.py`：编解码与结构化帧
+
+`encode_payload(data, config, legacy_encoding)` / `decode_payload(data, config, legacy_format)` 按配置转换单个动作的数据（文本 / 十进制 / JSON / HEX）；`data` 已是 `bytes` 时原样返回，内部格式 `raw` 原样返回字节。
+
+- `CODEC_OVERRIDE_KEYS`：动作级可覆盖的配置键（`send_*` / `receive_*`，与通讯配置页同名）。`ACTION_SEND_MODES` / `ACTION_RECEIVE_MODES`：动作可选的下发 / 响应格式。
+- `build_frame(frame, context)`：按字段表组帧。字段类型为数值（`uint8…float64`，可设字节序、缩放）、`hex`、`checksum`（累加和 / 异或 / CRC16 四种变体，CRC 复用 `carvera.crc16`；`from` 指定从第几字节算）、`length`（自 `from` 起的字节数）。`value` 支持 `${变量}`，变量未定义抛 `DataCodecError`。
+- `parse_frame(data, spec)`：核对帧头与校验后，按字段表把响应解成 `{字段名: 数值, …, raw_hex}`；`offset` 为绝对字节位置，留空则紧接上一个字段。帧头 / 校验不符、字段越界都抛 `DataCodecError`（消息即失败原因）。
+- `validate_frame_spec()` / `validate_parse_spec()`：保存流程时的预检。
+- 缩放还原按十进制相乘（`_scaled_value`），避免 `123 × 0.1 = 12.300000000000001` 让“等于 12.3”的断言误判。
 
 ## 7.5 `protocols.py`：统一通讯适配层
 
@@ -649,6 +804,8 @@ steps[2].actions[1].expected
 
 旧 `_encode()` / `_decode()` 以及动作中的 `encoding` 字段仅用于兼容既有脚本。新动作不带 `encoding` 时，执行器把 `None` 传给协议适配器，由该协议的 `send_*`、`receive_*` 配置决定实际格式。
 
+**动作级覆盖项 `options`**：`send` / `receive` / `request` 末尾都有可选参数 `options`（None 或字典）。`BaseProtocol.encode_data()` / `decode_data()` 用 `_merged_config()` 把其中属于 `CODEC_OVERRIDE_KEYS` 的键（`send_type`、`receive_scale`…）盖到协议配置上，再交给 `data_codec`；CAN 另外从里面读 `can_id` / `response_id`。执行器按动作的 `send_mode` / `receive_mode` 组装 `options`（见 7.6），不填则为空、完全沿用通讯项配置。`BaseProtocol.request()` 在没有覆盖项时按旧参数形式调用 `send` / `receive`，兼容未加 `options` 形参的旧版子类。
+
 ### `ProtocolError`
 
 协议层统一异常。执行器捕获后把它转成测试项失败原因，前端“测试连接”则显示具体连接错误。
@@ -661,13 +818,13 @@ steps[2].actions[1].expected
 | --- | --- |
 | `connect()` | 建立连接 |
 | `close()` | 释放连接 |
-| `send(data, encoding)` | 只发送 |
-| `receive(timeout_ms, size)` | 只接收 |
-| `request(data, encoding, timeout_ms)` | 默认组合 send + receive |
+| `send(data, encoding, options)` | 只发送 |
+| `receive(timeout_ms, size, options)` | 只接收 |
+| `request(data, encoding, timeout_ms, options)` | 默认组合 send + receive（`options` 同时作用于两端） |
 | `execute(operation, params)` | 寄存器、内存等协议特定操作 |
 | `test_connection()` | 页面连接测试 |
 
-执行器只依赖这个接口，不需要知道底层是串口还是网络。
+`encoding` 与 `options` 都可省略。执行器只依赖这个接口，不需要知道底层是串口还是网络。
 
 ### `SimulatorProtocol`
 
@@ -694,7 +851,7 @@ steps[2].actions[1].expected
 
 - `connect()`：延迟导入 `serial`，按端口、波特率、数据位、校验、停止位打开串口（非阻塞模式，`timeout=0`）。
 - `send()`：编码并写入，随后 `flush()`。
-- `receive()`：按动作指定超时读取至多给定字节数（累计够或超时即返回）。
+- `receive()`：读回一条完整应答（至多给定字节数）。收到数据后线上连续 `idle_gap_ms`（配置项“帧间隔”，默认 30 ms）没有新字节即认为一帧结束、立即返回；不能等满 `timeout_ms`——执行器把测试项的剩余时限作为 `request` 的超时传进来，读满超时会让同一测试项里后面的断言必然报“超过超时限制”。
 - 读写实现约束：写串口之后不再改动串口配置。Windows 上 pyserial 给 `serial.timeout` 赋值会触发
   `SetCommState`，FTDI 驱动会把刚写入、尚未发完的字节丢弃（Carvera COM5 联机实测约 2/3 的请求
   因此没发到设备，表现为「设备响应超时」）；所以读超时统一由 `_read_serial()` 轮询非阻塞读实现，
@@ -721,8 +878,8 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 ### `CanProtocol`
 
 - `connect()`：通过 `python-can` 打开指定接口和通道。
-- `send()`：构造仲裁 ID、扩展帧、CAN FD 和数据字节。
-- `receive()`：在总超时内循环读取；配置 `response_id` 时过滤其他帧。
+- `send()`：构造仲裁 ID、扩展帧、CAN FD 和数据字节；动作带了 `options.can_id` 就用它，否则用配置的 `arbitration_id`。
+- `receive()`：在总超时内循环读取；按 `options.response_id`（其次配置 `response_id`）过滤其他帧。
 - `close()`：关闭总线。
 
 新流程的 CAN ID 和数据均按十进制编辑，默认按 `uint16 + 大端` 编解码，可在协议配置中修改。旧 HEX 动作仍可执行。实际 CANopen、UDS 等上层协议可在动作组合或新适配器中扩展，本类提供 CAN 帧收发基础。
@@ -937,12 +1094,12 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 ### `start_debug(run_id, breakpoints)` / `debug_command(run_id, command)` / `debug_state(run_id)`
 
 - `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话。
-- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；仅暂停中受理。
+- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。只在**暂停中、且上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。
 - `debug_state()`：运行详情附带暂停位置、模式、断点、变量快照与打印输出 `prints`，以及 `finished`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
 
 ### `_debug_checkpoint(session, run_id, step, context)`
 
-每个测试项执行前的检查点：单步模式或命中断点时置暂停状态、保存变量快照、更新 `current_item`，阻塞等待调试命令；`stop` 抛 `DebugAborted`，`step`/`continue` 切换模式后继续执行。测试项的计时（`started_at`/`duration_ms`）从暂停结束、真正开始执行算起，不包含暂停等待的时间。
+每个测试项执行前的检查点：单步模式或命中断点时置暂停状态、保存变量快照、更新 `current_item`，阻塞等待调试命令；`stop` 抛 `DebugAborted`，`step`/`continue` 切换模式后继续执行。醒来后“取命令、清事件、解除暂停”三步在 `_debug_lock` 里一次做完，和 `debug_command()` 是同一把锁——不这样做的话，一条命令可能在“读完旧命令、还没清事件”的空隙里被受理，它置起的事件随即被清掉：接口返回“已受理”，命令却永远不被执行，运行停在下一个测试项，而执行器只有一个工作线程，后面的测试都会跟着排队。测试项的计时（`started_at`/`duration_ms`）从暂停结束、真正开始执行算起，不包含暂停等待的时间。
 
 ### `submit(run_id)`
 
@@ -954,30 +1111,39 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 ### `_protocol(name, cache, context)`
 
-- 第一次使用某协议时，从数据库读取配置并调用 `create_protocol()`。
-- 在一次运行内缓存协议实例，多个步骤可以复用连接。
+`name` 是测试项的通讯项名字（`step.comm`，没填时为 `step.protocol` 即内置项）。
+
+- 第一次使用某个通讯项时，从数据库读取它的 `protocol` 与配置，按 `protocol` 类型调用 `create_protocol()`；通讯项已被删除时抛 `ProtocolError`，提示到流程编排里重新选择。
+- 在一次运行内按通讯项缓存协议实例，多个步骤可以复用连接（两个串口通讯项就是两条连接）。
 - 如果是仿真器，更新当前 SN 等上下文。
 - 运行结束后统一关闭缓存中的所有协议。
 
-### `_execute_actions(step, context, protocols, flashers, on_progress, item_path, prints, attempt)`
+### `_execute_actions(step, context, protocols, flashers, on_progress, item_path, prints, attempt, cancel=None)`
 
 按数组顺序执行一个步骤中的所有动作：
 
-1. 每个动作前检查步骤耗时是否超过 `timeout_ms`。
+1. 每个动作前检查步骤耗时是否超过 `timeout_ms`；传了 `cancel` 回调时先问它一次，返回 True 就抛 `RunCancelled`（老化通道靠这个及时响应停止，生产测试不传、行为不变）。`sleep` 由 `_sleep(seconds, cancel)` 分段睡（每段最长 0.2 秒），每段之间同样检查取消。
 2. `sleep`：延时。
-3. `set`：模板渲染后写入上下文变量。
+3. `set`：模板渲染后写入上下文变量；`extract`（文本提数）：`_extract_value()` 在 `source` 文本里按正则取一个捕获组，按 `value_type` 转成数值或文本后写入 `variable` 变量——没匹配到时填了 `default` 就存 `default`，否则抛 `StepFailure`（实测值为原文、期望值为正则）。取到的数是数值，所以能直接做数值断言、进老化的监控曲线。
 4. `print`：打印变量。`value` 按断言同一套规则取值（`${}` 模板 / 裸变量路径，对象整体转 JSON），`label` 为可选显示名（缺省用表达式原文）；结果 `{label, value, attempt}` 追加到调用方传入的 `prints` 列表。动作一执行就写入，所以后面的断言失败时之前打印的内容仍保留。`${}` 里是不存在的变量时明确标注“未定义的变量”；单条文本超过 `PRINT_MAX_CHARS`（4000）截断并注明原长度。不改变任何判定。
 5. `flash`：按工位烧录配置创建/复用烧录器，执行固件烧录；进度经 `on_progress` 写入测试项消息，结果（无论成败）写入 `flash_records`，失败抛 `StepFailure` 按步骤失败处理；`save_as` 保存结果供后续断言。
-6. 获取该步骤指定的协议。
+6. 获取该步骤指定的通讯项（`_protocol()`）。
 7. `request`：发送并接收，保存到 `last_response` 和可选变量。
 8. `send`：只发送。
 9. `receive`：接收并保存变量。
 10. `execute`：执行 Modbus/J-Link 等特定操作。
-11. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸变量路径），执行断言并记录明细。
+11. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸路径），执行断言并记录明细。
+
+通讯动作（7~9）的数据转换由三个模块级函数组装，都只在动作带了 `send_mode` / `receive_mode` 时生效：
+
+- `_send_plan(action, context) -> (data, encoding, options)`：`config`（默认）原样返回数据与旧版 `encoding`；`decimal` 返回 `send_format=decimal` + `codec.send_*`（并把旧版 `encoding` 置空，免得它盖掉十进制设置）；`frame` 调 `build_frame()` 得到 `bytes`（出错抛 `StepFailure("组帧失败：…")`）；`text` / `json` 把编码换成该格式。
+- `_receive_options(action) -> options`：`decimal` 带 `codec.receive_*`，`text` / `json` / `hex` 换 `receive_format`，`fields` 先取原始字节（`receive_format=raw`）。
+- `_finish_receive(action, value)`：`fields` 模式调 `parse_frame()` 把原始字节解成对象；帧头 / 校验不符时抛 `StepFailure("响应拆分失败：…")`，并把收到的原始数据（HEX）作为实际值带进报告。
+- CAN：动作里的 `can_id` / `response_id`（`_can_ids()`）并入 `options`，空串不传。
 
 返回最后一个实际值、最后一个期望值和断言数组。断言失败时抛出 `StepFailure`。调用方（v1 的 `_execute_run` 与 v2 的 `ControlFlowRunner._execute_test`）把 `prints` 写入测试项的 `prints_json`，随运行详情和报告返回。
 
-注意：步骤超时是协作式检查。底层驱动也必须设置合理超时；如果厂商驱动自身永久阻塞，Python 无法安全地强杀其内部 C 调用。
+注意：步骤超时是协作式检查。底层驱动也必须设置合理超时；如果厂商驱动自身永久阻塞，Python 无法安全地强杀其内部 C 调用（老化通道靠独立进程 + 看门狗兜底：整个子进程可以被结束）。`RunCancelled` 不是测试失败，只有老化通道的子进程会捕获它。
 
 ### `_run_safely(run_id)`
 
@@ -989,7 +1155,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 4. 调用 `_finalize()` 生成正式报告（调试运行返回空 ID，跳过报告与上传）。
 5. 如果开启 `auto_upload`，创建 `MESUploader` 上传；上传失败只记录，不删除报告。
 
-### `_execute_run(run_id, protocols)`
+### `_execute_run(run_id, protocols, flashers)`
 
 核心状态机：
 
@@ -1064,17 +1230,21 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 `AuthService` 负责默认账号初始化、PBKDF2 密码校验、HMAC 签名 Cookie、12 小时会话、用户启停和密码重置。`create_auth_router()` 提供 `/api/auth/login`、`logout`、`me`、`password` 及管理员用户管理 API。
 
-`app.py` 的 `authenticate_request` 中间件对除健康检查和登录以外的 `/api` 请求鉴权。非管理员按“接口 → 功能”映射（`_FEATURE_RULES`）裁决：登录即可的只读基础数据（执行台产品/工站下拉等）放行，功能接口要求用户 features 含任一所需功能，未映射接口仅管理员。工程师/操作工的功能由管理员在账号权限页按账号分配（`PUT /api/auth/users/{username}/features`），未分配时按角色默认功能生效；开始测试时操作员直接取登录用户名，忽略客户端伪造的 operator 字段。
+默认密码提醒：`GET /api/auth/login-hints`（免登录）只列出**密码仍是初始值**且未被停用的默认账号，供登录页做快捷填充，改过密码或停用后自动消失（结果缓存 30 秒，改密码 / 重置 / 停用时作废）。登录响应里 `user.default_password = true` 表示该账号仍在用初始密码，前端据此在顶栏给出“仍在使用初始密码，点击修改”的提醒。
+
+`app.py` 的 `authenticate_request` 中间件对除健康检查和登录以外的 `/api` 请求鉴权。非管理员按“接口 → 功能”映射（`_FEATURE_RULES`）裁决：登录即可的只读基础数据（执行台产品/工站下拉等）放行，功能接口要求用户 features 含任一所需功能，未映射接口仅管理员；规则自上而下首条命中，所以更具体的规则要排在前面（例如 `GET /api/test-runs/debug-active` 排在 `/api/test-runs` 之前，才是“只给流程编排”而不是“生产测试或流程编排”）。不在 `/api` 下的交互式接口文档（`/docs`、`/redoc`、`/openapi.json`）由同一中间件单独要求登录（`_DOCS_PATHS`）。工程师/操作工的功能由管理员在账号权限页按账号分配（`PUT /api/auth/users/{username}/features`），未分配时按角色默认功能生效；开始测试时操作员直接取登录用户名，忽略客户端伪造的 operator 字段。
 
 ## 7.9 `app.py`：API 和页面入口
+
+这一节按模块说明接口的职责和内部逻辑；**逐个接口的地址、权限、请求 / 返回字段和错误码以[接口参考](API.md)为准**（有测试保证它覆盖全部接口）。改了接口时两处一起改，并记到[变更记录](CHANGELOG.md)。
 
 ### 请求模型
 
 - `ScriptPayload`：接收 `definition` 脚本对象。
 - `SNPayload`：接收 `sn` 和 `script_id`，限制 SN 长度。
-- `StartPayload`：在 SNPayload 上增加可选 `operator`。
+- `StartPayload`：在 SNPayload 上增加可选 `operator`（仅为兼容保留，实际取登录用户名）和 `debug`（单步调试：`{"breakpoints": [步骤ID, ...]}`）。
 - `ConfigPayload`：通用配置对象。
-- `SettingsPayload`：工位、操作员、SN 正则和自动上传开关。
+- `SettingsPayload`：系统设置的 11 个可选字段——工位 `station_id`、操作员 `operator`、SN 正则 `sn_pattern`、自动上传 `auto_upload`、复测上限 `max_retests`（0~20）、扫码即测 `auto_start`、老化通过轮次保留天数 `aging_keep_days`、自动备份 `auto_backup` / `backup_interval_hours`（1~720）/ `backup_keep`（1~100）、操作日志保留天数 `audit_keep_days`。
 
 Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
@@ -1100,6 +1270,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | GET | `/static/*` | 返回 CSS、JavaScript 等静态资源 |
 | GET | `/api/health` | 服务健康、当前时间和工位 |
 | GET | `/api/dashboard` | 总量、今日数量、通过率、最近报告和活动运行 |
+| GET | `/docs`、`/redoc`、`/openapi.json` | 交互式接口文档与 OpenAPI 清单。不在 `/api` 下，但同样要求已登录（`_DOCS_PATHS`，未登录 401），不把接口结构对外公开 |
 
 ### 脚本 API
 
@@ -1110,14 +1281,23 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | POST | `/api/scripts/validate` | `validate_script()`：只校验不保存，返回全部错误 |
 | PUT | `/api/scripts/{id}` | `update_script()`：编译后保存，版本自动加 1 |
 | DELETE | `/api/scripts/{id}` | `disable_script()`：逻辑停用，不删除历史追溯 |
+| GET | `/api/scripts/import-table/template` | `download_import_template()`：下载 Excel 导入模板（流程表格 + 流程信息 + 说明三张工作表），登录即可 |
+| POST | `/api/scripts/import-table` | `import_flow_table()`：请求体是 `.xlsx` 文件的原始字节（可选 `?sheet=` 指定工作表），只解析和编译、**不落库**，返回流程定义、逐行动作预览、带 Excel 行号和列名的错误。空文件 / 超过 5 MB / 不是 xlsx / 找不到表头返回 422；表格里有行级错误返回 200 和 `valid: false`，前端据此列出“第 N 行「某列」：原因” |
+
+流程的下载 / 导出全部不经过后端（流程库列表里已经有完整定义，前端直接存成 JSON）；导入也不新增落库接口——单个流程和 Excel 表格确认后走 `POST /api/scripts`（另存为新流程）或 `PUT /api/scripts/{id}`（替换并存为新版本），主数据校验、同型号同工站唯一性与手动保存完全一致。文件格式见[用户使用手册 4.4 / 4.5 节](USER_MANUAL.md)，解析实现见 7.16。
 
 ### 通讯 API
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/protocols` | 合并协议元数据、当前配置和驱动可用状态 |
-| PUT | `/api/protocols/{name}` | 保存连接 JSON |
-| POST | `/api/protocols/{name}/test` | 用提交的配置实际尝试连接，并在 finally 中关闭 |
+| GET | `/api/protocols` | 全部通讯项（内置 + 自定义）：`name`、`protocol`、`protocol_label`、`label`、`builtin`、字段定义、驱动可用状态、已保存配置与摘要 |
+| POST | `/api/protocols` | 新建自定义通讯项（`protocol` + `label`）：配置取该类型默认值，名字自动生成（`serial_2`…）；同类型显示名重复 409 |
+| PATCH | `/api/protocols/{name}` | 修改自定义通讯项的显示名（内置项 409） |
+| DELETE | `/api/protocols/{name}` | 删除自定义通讯项；被启用中的流程引用时 409，`detail` 带 `message` 与 `scripts`（引用它的流程名） |
+| PUT | `/api/protocols/{name}` | 保存连接 JSON（先过编解码预检） |
+| POST | `/api/protocols/{name}/test` | 用提交的配置实际尝试连接（驱动按该项的 `protocol` 类型创建），并在 finally 中关闭 |
+| GET | `/api/comm-items` | 通讯项摘要（名字、显示名、协议类型、连接 / 下发 / 响应三句话），给流程编辑器用；不含原始配置。有“流程编排”或“通讯配置”功能即可读 |
+| POST | `/api/comm/frame-preview` | 结构化帧预览：`{frame, variables}` → `{hex, length, error}`；算不出时 `error` 为原因（HTTP 仍为 200） |
 
 “测试连接”会访问真实设备，只有用户点击或调用 API 时才执行；普通页面加载不会主动连接硬件。
 
@@ -1134,14 +1314,14 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | PUT | `/api/flasher/config` | 保存烧录后端与参数 |
 | POST | `/api/flasher/test` | 用提交的配置调用后端 `probe()` 检查可用性 |
 
-以上接口仅管理员可用；操作工通过运行详情间接看到烧录进度与记录。
+以上接口需要有“固件烧录”功能（管理员和默认配置下的工程师都有；操作工没有）。操作工通过运行详情间接看到烧录进度与记录。
 
 ### 工位与 MES 配置 API
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/settings` | 读取工位策略 |
-| PUT | `/api/settings` | 校验 SN 正则并保存工位策略 |
+| GET | `/api/settings` | 读取工位策略与备份 / 清理策略（登录即可；不含 `mes`、`auth_secret`） |
+| PUT | `/api/settings` | 保存系统设置（管理员）：**支持部分更新**，只改请求里带上的键；SN 正则先做编译校验并拦下会灾难性回溯的写法 |
 | GET | `/api/mes/config` | 读取 MES 配置 |
 | PUT | `/api/mes/config` | 校验并保存 MES 配置（含 `master_data` 主数据段） |
 | GET | `/api/mes/preview` | 用最新报告或示例报告生成预览，不发送网络请求 |
@@ -1158,30 +1338,36 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 1. 校验 SN 和脚本；`station` 为执行台选中的测试工站（可选，缺省回退到工位策略的终端工站）。
 2. 把 SN 登记到 `products`，记录首次扫码时间。
-3. 查询是否已有 PASS 报告（存在即禁止再测）；按该 SN 在 `test_runs` 中已完成（PASS/FAIL）的运行数跨全部流程计次，达到 1 + 生效 `max_retests`（流程定义优先，缺省跟随工位设置）即禁止复测。
-4. 查询所选工站是否有活动运行（活动运行按工站隔离，其他工站的运行不影响本站扫码）。
-5. 返回 `can_start`、已有报告、活动运行、当前次数 `attempt`/`max_attempts` 和提示消息。
+3. 查询是否已有未删除的 PASS 报告（存在即禁止再测）；按该 SN **未删除的报告数**跨全部流程计次，达到 1 + 生效 `max_retests`（流程定义优先，缺省跟随工位设置）即禁止复测。
+4. 查询所选工站是否有活动运行（活动运行按工站隔离，其他工站的运行不影响本站扫码）。工位被**暂停中的单步调试**占着时同样不能开始：提示里说明是哪个 SN 的调试在占着，但不把它当作活动运行（`active_run_id` 仍为 `null`）——调试运行不属于执行台。
+5. 检查流程用到的独占型通讯资源是否正被老化通道、手动控制或别的运行占用（见下面的“通讯资源占用”）。
+6. 返回 `can_start`、最近一份报告、活动运行、当前次数 `attempt`/`max_attempts` 和提示消息（不能开始时说明原因）。
+
+扫码预检只是给页面提示，不写运行记录，因此不进操作日志。开启“扫码即测”后，前端在 `can_start` 为真时直接调用开始接口。
 
 `POST /api/test-runs` → `start_test()`：
 
 1. 再次校验 SN、脚本、工站和操作员；执行工站取执行台选中的测试工站（缺省回退终端工站），脚本绑定的工站与所选工站不一致时返回 409。
-2. 在一个 `BEGIN IMMEDIATE` 事务中检查正式报告（合格禁止、复测超限 409）和工位占用。
-3. 检查 `products` 是否已有扫码记录，没有则拒绝，防止 API 绕过扫码。
-4. 创建 RUNNING 运行和脚本快照。
-5. 按脚本创建全部 PENDING 测试项。
-6. 提交后台执行器并返回运行 ID。
+2. 先登记本次运行要占用的通讯资源：老化通道、手动控制或别的运行正占着任何一个，直接 409 并说明是谁在用（事务失败时立刻释放；运行结束后由 `executor.on_finished` 释放）。
+3. 在一个 `BEGIN IMMEDIATE` 事务中检查正式报告（合格禁止、复测超限 409）和工位占用（同一工位已有 RUNNING 运行时 409；占着的是调试运行时提示里带它的 SN，并指引到流程编排的单步调试里继续或中止）。
+4. 检查 `products` 是否已有扫码记录，没有则拒绝，防止 API 绕过扫码。
+5. 创建 RUNNING 运行和脚本快照。
+6. 步骤式（v1）流程按脚本预先创建全部 PENDING 测试项；控制流（v2）流程的测试项在执行到时才写入（循环和并行会产生多条）。
+7. 提交后台执行器并返回运行 ID。
 
 数据库唯一索引处理极端并发（同一运行重复出报告、报告编号撞号），冲突返回 409。复测运行完成时执行器直接写入一份新报告：旧的 FAIL 报告与其 MES 上传日志全部保留，每次尝试都有独立的本地报告并各自等待/完成 MES 上传；历史尝试同时保留在 `test_runs`/`test_items`/`flash_records` 中。
 
-`GET /api/test-runs/active`：页面刷新后恢复尚未完成的运行。
+`GET /api/test-runs/active`：页面刷新后恢复尚未完成的运行；只看正式运行（`debug = 0`），调试运行不进执行台，没有则返回 `null`。
+
+`GET /api/test-runs/debug-active`：未结束的调试运行（没有则 `null`），给流程编排页刷新 / 切页后找回调试窗口用。需要有“流程编排”功能。调试暂停多久由调试的人决定，期间一直占着工位，没有这个接口就只剩重启服务一条路能解除。
 
 `GET /api/test-runs/{run_id}`：返回当前状态和逐项明细（每项含 `prints` 打印输出），供前端轮询；调试运行附带 `debug_run` 标记与 `debug` 状态（暂停位置、模式、断点、变量快照、打印输出 `prints`、是否已结束 `finished`；调试结束后仍返回最终状态）。
 
-`POST /api/test-runs/{run_id}/debug`：单步调试控制（仅管理员），body `{"command": "continue"|"step"|"stop"}`；仅在调试暂停中受理，否则 409。
+`POST /api/test-runs/{run_id}/debug`：单步调试控制，body `{"command": "continue"|"step"|"stop"}`；需要有“流程编排”功能（管理员和默认配置下的工程师）。只在调试暂停中、且没有待执行的命令时受理并返回运行详情，否则 409 `该运行当前未处于调试暂停状态`——所以**接口返回 200 的命令一定会被执行**。
 
-`POST /api/test-runs` 的 `debug` 字段（仅管理员、仅 v1 步骤式流程）：`{"breakpoints": [步骤ID]}` 创建调试运行——跳过合格/复测次数复检（工位占用限制仍生效），运行写入 `debug=1`，执行器起步即暂停在第一个测试项前；调试运行不生成报告、不计复测次数。
+`POST /api/test-runs` 的 `debug` 字段（需要有“流程编排”功能、仅 v1 步骤式流程，控制流流程返回 422）：`{"breakpoints": [步骤ID]}` 创建调试运行——跳过合格/复测次数复检（工位占用限制仍生效），运行写入 `debug=1`，执行器起步即暂停在第一个测试项前；调试运行不生成报告、不计复测次数。
 
-### 手动控制与设备文件 API（仅管理员）
+### 手动控制与设备文件 API（需“手动控制”功能，功能键 `manual`）
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
@@ -1200,13 +1386,64 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/reports` | 按 SN 模糊搜索、结果、MES 状态筛选，支持 limit/offset |
-| GET | `/api/reports/{id}` | 返回完整报告和 MES 状态 |
+| GET | `/api/reports` | 按 SN 模糊、结果、MES 状态、产品型号、工站、完成日期范围筛选，分页（`limit` ≤ 200、`offset`），返回 `{total, items}`；`deleted=true` 查回收站（仅管理员） |
+| GET | `/api/reports/export.csv` | 按同一组筛选条件导出全部未删除报告为 CSV（带 BOM，Excel 可直接打开；不含回收站） |
+| GET | `/api/reports/{id}` | 返回完整报告和 MES 状态；回收站里的报告仅管理员可见，其他人按 404 处理 |
 | GET | `/api/reports/{id}/download` | 下载标准 JSON，文件名使用报告编号 |
 | GET | `/api/reports/{id}/upload-logs` | 查询每次 MES 请求和响应 |
-| POST | `/api/reports/{id}/upload` | 手动上传或失败重试 |
+| POST | `/api/reports/{id}/upload` | 手动上传或失败重试；报告在回收站里返回 409 |
+| DELETE | `/api/reports/{id}` | 删除报告（管理员）：移入回收站，返回里的 `mes_uploaded` 表示这份报告是否已上传过 MES |
+| POST | `/api/reports/{id}/restore` | 从回收站恢复（管理员） |
+| DELETE | `/api/reports/{id}/purge` | 彻底删除回收站里的报告（管理员，不可恢复；报告不在回收站 409） |
+| POST | `/api/reports/empty-trash` | 清空回收站（管理员），返回删除份数 |
 
 `upload_report()` 把 MES 异常转换为 HTTP 502，表示上游 MES 不可用或拒绝，不是本地报告丢失。
+
+回收站是“两步删除”：`DELETE` 只打标记、可恢复，`purge` / `empty-trash` 才真正删除数据。删除、恢复、彻底删除的每一步都进操作日志（谁删的哪份）。功能映射（`_FEATURE_RULES`）：`DELETE /api/reports` 仅管理员；恢复与清空在处理函数里再判断角色；查看报告需要“生产测试”或“报告中心”功能，重传 MES 需要 MES 功能。
+
+### 老化 API（需“老化测试”功能，功能键 `aging`）
+
+接口逻辑都在 `AgingManager` 里，`app.py` 只做请求模型校验并用 `_aging_errors` 把 `AgingError.status_code` 转成 HTTP 状态码（422 参数不合法 / 404 不存在 / 409 状态冲突）。
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/aging/flow-preview?script_id=` | 流程能否用于老化：测试项、用到的通讯项、监控变量候选 |
+| GET / POST | `/api/aging/jobs` | 任务列表（带通道汇总）/ 新建任务（固化流程快照、按通道数建通道） |
+| GET / PATCH / DELETE | `/api/aging/jobs/{id}` | 任务详情（通道实时状态，页面每 2 秒轮询）/ 改名称与参数 / 删除（有通道运行时 409） |
+| POST | `/api/aging/jobs/{id}/channels` | 追加通道 `{count}`（总数上限 64） |
+| DELETE | `/api/aging/jobs/{id}/channels/{no}` | 移除从未启动过的通道 |
+| PUT | `/api/aging/jobs/{id}/channels/{no}/comm` | 通道的通讯项映射 `{mapping: {流程里的通讯项: 实际通讯项}}`，类型必须一致 |
+| POST | `/api/aging/jobs/{id}/channels/{no}/sn` | 绑定 SN（换 SN 时清掉上一台的统计） |
+| POST | `/api/aging/jobs/{id}/channels/{no}/reset` | 清空通道：解绑 SN、统计清零，轮次记录不删 |
+| POST | `/api/aging/jobs/{id}/channels/{no}/start` / `stop` | 启动（已结束的通道即继续老化）/ 停止 |
+| POST | `/api/aging/jobs/{id}/start-all` / `stop-all` | 全部启动（返回 `started` 与跳过的 `skipped` 原因）/ 全部停止 |
+| POST | `/api/aging/jobs/{id}/scan` | 扫码上通道：SN 绑定到第一个空闲通道并启动 |
+| GET | `/api/aging/jobs/{id}/channels/{no}/cycles` | 轮次记录（新的在前；`status`、`limit`≤5000、`offset`） |
+| GET | `/api/aging/jobs/{id}/cycles/{cycle_id}` | 某一轮的测试项明细 |
+| GET | `/api/aging/jobs/{id}/export` | 轮次记录 CSV（可按 `channel_no`、`sn`、`status` 筛选） |
+
+### 通讯资源占用
+
+串口在 Windows 上是独占打开的，TCP 设备通常也只接受一个客户端，CAN 适配器、蓝牙、J-Link 同理。生产测试、单步调试、手动控制和老化通道都会去连产品 / 治具，以前各开各的，撞上了操作工只能看到一句系统报错（`PermissionError(13)` 之类），不知道是谁占着。现在由 `comm_resources.py` 统一管理：
+
+- `resource_key(protocol, config)`：把通讯项配置归一成资源标识——`serial:COM5`、`tcp:192.168.1.100:5025`、`can:usb0:0`、`ble:AA:BB:CC:DD:EE:FF`、`mqtt:host:1883/client_id`、`jlink:local`，Carvera 按传输方式落到串口或 TCP。不同名字的通讯项只要指向同一个串口 / 设备，就是同一个资源；`COM5` 与 `com5`、`\\.\COM10` 视为同一个口。内置仿真器不占资源；TCP / WiFi / Modbus TCP 通讯项勾选**允许多个连接共用**（`allow_shared`，用于模拟器、网关）后也不算独占。
+- `ResourceRegistry`（模块级实例 `RESOURCES`）：服务进程内的占用登记。`bind(owner, label, keys)` 为占用者一次性占住一组资源——其中任何一个已被别人占用就一个都不占，并返回那个占用者的说明（接口据此拼 409 提示）；`release(owner)` 在运行结束或手动控制断开时释放。
+- 老化通道在子进程里，没法共用这份登记：`AgingManager.occupied_resources()` 按运行中 / 启动中 / 待启动通道的流程快照和通讯项映射另外统计，两边在启动前互相检查。
+
+受影响的入口：扫码预检（`can_start=false` 并说明原因）、开始测试 / 单步调试（409）、启动老化通道（`AgingError` 409）、通讯配置「测试连接」（409）、手动控制连接设备（409）。提示统一写成“… 正被 … 占用 / 使用”，占用者的说法如“老化任务「夜间老化」通道 3”“生产测试（SN …）”“单步调试（SN …）”“手动控制”。
+
+### 系统维护 API（仅管理员）
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/backup` | 备份列表（新的在前）：名字、大小、本地时间、是否自动备份、库大小、固件文件数 |
+| POST | `/api/backup` | 立即创建一份手动备份（数据库在线备份 + 固件仓打成 zip），服务运行中即可 |
+| GET | `/api/backup/{name}/download` | 下载备份文件 |
+| DELETE | `/api/backup/{name}` | 删除一份备份 |
+| POST | `/api/maintenance/purge` | 立即执行一轮维护，返回 `{cycles, logs, backup, errors}` |
+| GET | `/api/audit-logs?username=&action=&limit=&offset=` | 操作日志（新的在前），按账号、操作名模糊筛选，附带可筛选的操作名列表 `actions` |
+
+恢复备份没有 API（必须在服务停止时做）：`python src/main.py --restore <备份文件.zip>`。
 
 ## 7.10 `flasher.py`：固件烧录
 
@@ -1256,49 +1493,192 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 1. 主数据非空时，`product_model` 必须是 `mes_products` 中已启用的产品；`station_code` 非空时必须是 `mes_stations` 中已启用的工站；主数据为空则保持自由文本（demo / 离线兼容）。
 2. 绑定了工站的流程，同产品同工站只允许一个启用版本（409）；未绑工站的流程保持原有自由模式，允许同产品多个启用流程。
 
-`start_test()` 启动前额外校验：脚本绑定的 `station_code` 与当前工位 `settings.station_id` 不一致时返回 409，防止在错误工站执行流程。
+`start_test()` 启动前额外校验：脚本绑定的 `station_code` 与本次运行的工站不一致时返回 409，防止在错误工站执行流程。本次运行的工站取请求里的 `station`（执行台选中的测试工站），没传时回退到工位策略的 `settings.station_id`；单步调试没指定工站时跟随流程绑定的工站，不会被终端默认工站误拦。
+
+## 7.13 `aging.py` / `aging_worker.py`：老化测试
+
+进程模型见 2.3，表结构见 6.11，接口见 7.9 的“老化 API”。两个文件的分工：
+
+### `aging.py`：服务端的管理器
+
+模块级函数：
+
+- `extract_steps(definition)`：从流程定义取出要循环执行的测试项（深拷贝，只留执行需要的字段）。v1 直接取 `steps`；v2 要求主流程全是 `test` 节点，遇到控制节点抛 `AgingError` 并指出是哪个节点；含 `flash` 动作、没有测试项同样拒绝。
+- `referenced_comms(steps)`：流程用到的通讯项 → 协议类型（测试项没写 `comm` 时就是该协议的内置项）。
+- `watchdog_seconds(steps, interval_s)`：看门狗阈值 = max(60 秒, 2 ×（Σ 每项超时 ×（重试 + 1）+ 循环间隔）+ 30)。
+
+`AgingManager`（`app.py` 持有一个实例 `aging_manager`）：
+
+- 生命周期：`start()`（服务启动：`recover()` 把残留的 RUNNING 通道标为 INTERRUPTED，再 `ensure_started()` 起监视线程）、`shutdown()`（请所有通道停止、等 `STOP_GRACE_S`，仍不结束的强制结束）。测试没走 lifespan 时，首次启动通道会 `ensure_started()`。
+- 任务维护：`create_job`、`update_job`、`delete_job`、`add_channels`、`remove_channel`、`set_comm`、`bind_sn`、`reset_channel`、`flow_preview`、`list_jobs`、`get_job`。
+- 启动/停止：`start_channel`、`start_all`、`scan_start`、`stop_channel`、`stop_all`，核心是 `_launch()`——校验（扫码模式必须有 SN、通讯项必须存在）→ 按通道映射换掉测试项的 `comm` 并快照通讯项配置 → 组装子进程 spec → 事务内复检并标 RUNNING → 放进 `_pending` 交给监视线程拉起进程（拉起较慢，不挡接口）。
+- 监视线程 `_supervise()` / `_poll_once()`：处理 `_pending`（`_spawn()`）、用 `multiprocessing.connection.wait` 等待所有子进程的管道、`_drain()` 读消息并 `_handle()` 分派、`_check()` 做看门狗。线程里兜底捕获一切异常，不会退出。
+- 消息处理：`step` / `cycle_start` 只更新内存里的“正在执行”；`cycle` 调 `_record_cycle()` 在一个事务里写轮次记录并更新通道累计（`_apply_summary`）；`done` 调 `_finish()` 写最终状态、回收进程与管道。
+- 异常兜底：子进程退出但没有 `done` 消息 → ERROR“通道进程异常退出（退出码 N）”；停止命令 10 秒没响应 → 强制结束；超过看门狗阈值没有消息 → 强制结束并标 ERROR；`Process.start()` 失败 → ERROR“通道进程启动失败”。`_RESET_SQL` 是清零通道统计的公共语句。
+
+线程安全：`_active` / `_pending` 由 `RLock` 保护；扫码上通道在锁内串行选通道，两把扫码枪同时扫不会抢到同一个通道；数据库每次操作都是独立短连接。
+
+### `aging_worker.py`：通道子进程
+
+- `channel_worker_main(conn, spec)`：子进程入口。任何异常兜底成最终结果（ERROR）经管道报回；Ctrl+C 同时发给服务端和所有子进程，按“服务停止”收尾。
+- `_Link`：管道的一端。`stop_command`（收到停止命令，本轮收尾后把结果报回去）和 `parent_gone`（管道断开，服务端已退出，直接结束）是两个独立标志；`send()` 只在后者抛 `_ParentGone`。
+- `run_channel(send, stop_requested, spec)`：主循环。每轮先查停止、轮次上限、运行时长（累计运行时间，跨多次启动），再 `run_cycle()`；一轮结束把结果和累计（`pass_count` / `fail_count` / `elapsed_s` / `values` / `stats`）报给服务端；失败按 `fail_policy`（`stop` 立即停，`continue` 到 `fail_limit` 停）；循环间隔由 `_wait_interval()` 分段等待、随时响应停止。完成后只要出现过失败轮次，结果就是 FAIL。这个函数不依赖进程和管道，可以直接在进程内调用做单元测试。
+- `run_cycle()`：一轮。顺序执行测试项，各项的重试与 `on_fail` 语义同 v1 执行器；被打断的测试项记为“手动停止，本项未完成”，本轮状态 STOPPED、不计入通过/失败；意外的异常记为失败轮次而不是让进程退出。连接缓存 `protocols` 由调用方创建和关闭：通过的轮次之后连接保持打开（带自动复位电路的板子重开串口会被复位，BLE / CAN / J-Link 重连也费时间），通道结束时统一释放。
+- `_run_step()`：调 `TestExecutor._execute_actions(..., cancel=stop_requested)`，捕获 `RunCancelled` 转成 `_Stopped`。
+- `ChannelRunner(TestExecutor)`：子进程里的执行器。`_protocol()` 用快照里的通讯项配置建连接，`_flasher()` 直接拒绝（老化不支持烧录）。
+- `collect_metrics()` / `accumulate_stats()`：指定了监控变量就按名字取（支持点路径），否则自动收集数值变量（对象变量展开一层记为 `变量.字段`，上限 32 个）；统计累计 min/max/sum/count。
+
+子进程不导入 `app.py`，所以不会在子进程里再建 FastAPI 应用或数据库初始化。
+
+## 7.14 横向支撑：`audit.py` / `backup.py` / `maintenance.py` / `comm_resources.py`
+
+### `audit.py`：操作日志
+
+- `AuditMiddleware`：ASGI 中间件，压在认证中间件**内侧**（`app.add_middleware` 后注册的在里层），这样记录时能拿到已解析的登录用户。等响应发完再落库，日志写失败不影响请求本身。
+- `AuditLog.attach(app)` / `template_of(scope)`：把实际路径还原成路由模板（`/api/reports/123` → `/api/reports/{report_id}`），日志里不出现具体 ID。
+- `record(...)`：写一条日志（登录、越权访问和中间件都走它），任何失败都吞掉。
+- `record_request(scope, status_code, response, duration_ms)`：只记 `POST/PUT/PATCH/DELETE`，跳过 `SKIPPED_PATHS`（登录由登录接口自己记；扫码预检、组帧预览是高频的只读型 POST）。不读请求体，只从路径参数和响应里按 `TARGET_KEYS`摘标识与名称；操作名查 `ACTION_LABELS`，没有的按“方法 路径”显示。
+- `list(username, action, limit, offset)`、`purge(keep_days)`：查询与按天数清理。
+
+### `backup.py`：备份与恢复
+
+- `BackupManager.create(auto=False)`：`sqlite3` 在线备份接口导出 `testsystem.db`（服务运行中也能备，拿到的是一致快照）+ 整个 `firmware/` + `manifest.json`（备份时间、库字节数、固件文件数），打成 `backups/testsystem-YYYYMMDD-HHMMSS.zip`（自动备份多一段 `auto-`，同一秒内撞名追加 `-2`、`-3`）。先写 `.partial` 写完再改名，中途失败不会留下半截文件。
+- `list()` / `describe(path)` / `path(name)` / `delete(name)`：名字必须符合 `NAME_PATTERN`（防止 `../` 之类路径穿越）；清单读不出来的标 `broken`。
+- `prune(keep)`：只删旧的**自动**备份，手动备份不受影响；`latest_auto_time()` 按文件名取最近一份自动备份的时间；`auto_backup_if_due(interval_hours, keep)`：距上次自动备份超过间隔才备，备完按份数轮换。
+- `restore_backup(archive_path, data_dir)`：`service_pid()` 发现 PID 文件记录的服务进程还活着就拒绝；校验 zip（必须是有效 zip、含数据库、条目不越出临时目录）→ 备份里的库必须打开并通过 `PRAGMA integrity_check` → 当前数据（库及其 `-wal/-shm/-journal`、固件仓）整体挪到 `restore-previous/<时间戳>/` → 解包新数据。任何一步出错都在动原文件之前退出。
+
+### `maintenance.py`：后台维护
+
+`Maintenance` 在守护线程里先跑一轮 `run_once()`，之后每 6 小时（`INTERVAL_S`）一轮：
+
+1. `aging_manager.purge_cycles()`：删除超过 `aging_keep_days` 的“通过”轮次记录。
+2. `audit_log.purge()`：删除超过 `audit_keep_days` 的操作日志。
+3. `auto_backup` 打开时 `backups.auto_backup_if_due(...)`：按间隔自动备份并只保留 `backup_keep` 份。
+
+三项互相独立，一项出错（磁盘满、目录无权限）不影响其余，也不会影响服务；后台线程与系统设置页的「立即清理过期记录」（`POST /api/maintenance/purge`）用同一把锁排队执行。`start()` 幂等，`stop()` 置停止标志并最多等线程 2 秒。
+
+### `comm_resources.py`：通讯资源占用
+
+`resource_key()`、`resource_label()`、`ResourceRegistry` 的说明见 7.9 的“通讯资源占用”。
+
+## 7.15 `config.py`：运行配置与日志
+
+要部署到服务器上，监听地址、数据目录这些不能写死在代码里，也不该每次靠环境变量。`config.py` 把配置来源收敛到一处，数据库、固件仓、会话 Cookie 都从这里取值。
+
+### `Settings` 与 `load_settings(overrides, environ)`
+
+- `Settings`：一次运行生效的全部配置——`host`、`port`、`data_dir`、`secure_cookie`、`log_level`、`config_path`（`None` 表示没用配置文件）；`log_dir` 是数据目录下的 `logs/`。
+- `load_settings()` 按 **命令行 > 环境变量 > 配置文件 > 默认值** 合并。`overrides` 是启动器 `_parse_overrides()` 从命令行取出的键（`config / host / port / data_dir / log_level`，没传的不参与）；环境变量是 `TESTSYSTEM_CONFIG / DATA_DIR / HOST / PORT / SECURE_COOKIE`；默认值 `127.0.0.1:8000`、`secure_cookie=False`、日志级别 `info`。端口越界、日志级别不认识、`--config` 指向的文件不存在都抛 `ConfigError`，启动器打印 `配置错误：…` 后以非零码退出。
+
+### 配置文件：`config_file_path()` / `load_file_settings(path)`
+
+- 位置：环境变量 `TESTSYSTEM_CONFIG` 指定的文件（必须存在），否则程序所在目录下的 `testsystem.conf`，都没有返回 `None`。
+- 格式是 TOML，用标准库 `tomllib` 读，只认四段：`[server] host / port`、`[paths] data_dir`、`[security] secure_cookie`、`[log] level`。不认识的键**忽略**（旧版本程序也能读新版本的配置文件）；认得的键类型不对、端口越界、级别不认识则抛 `ConfigError`。相对的 `data_dir` 按配置文件所在目录算——整个部署目录挪到别处不用改配置。
+- `_load_toml()` 按（路径、修改时间、大小）缓存解析结果：`flasher.firmware_dir()` 这类运行中会反复调用的函数不必每次读文件，改了配置文件也会自动失效。
+
+### 打包与源码的位置差异：`is_frozen()` / `program_dir()` / `default_data_dir()` / `static_dir()`
+
+打包版（`sys.frozen`）的“程序目录”是可执行文件所在目录，前端页面在 `sys._MEIPASS` 下的 `testsystem/static`；源码运行的“程序目录”是当前工作目录，前端页面是包内的 `static/`。数据目录默认是程序目录下的 `data`——所以打包版不再跟着启动时的工作目录走（从“启动.bat”、快捷方式、systemd 启动都不会各建一个数据库）。
+
+### 生效配置：`set_active_settings()` / `data_dir()` / `secure_cookie()`
+
+`main()` 在启动服务前把合并好的 `Settings` 登记（`set_active_settings`），`database.py`、`flasher.py`、`auth.py` 经 `data_dir()`、`secure_cookie()` 取值，命令行 `--data-dir` 这类覆盖因此对整条链路生效，这三处也不必各自再读环境变量。没有登记时（测试里直接导入模块、`--restore`）退回“环境变量 > 配置文件 > 默认值”。
+
+### 日志：`configure_logging(settings)` / `reset_logging()`
+
+- 根 logger 同时输出到控制台（stderr）和数据目录的 `logs/testsystem.log`（`RotatingFileHandler`，5 MB 一份、保留 5 份，UTF-8），格式 `时间 级别 [记录器] 内容`。日志目录建不出来（比如只读介质）时只用控制台并打印提醒，服务照常启动。
+- uvicorn 用 `log_config=None` 启动，沿用根 logger，访问日志和错误日志进同一个文件；`utils.log_exception()` 在根 logger 有处理器时走 logging，后台任务的异常也进文件。
+- 自己装的处理器都打了 `_testsystem` 标记，`configure_logging()` 重复调用先撤掉上一次的，`reset_logging()` 只撤这些并还原根 logger 的级别，不碰别的库装的处理器。
+
+### `describe(settings)` 与 `--check`
+
+`describe()` 把生效的配置写成几行文字（版本、配置文件、监听地址与可访问范围、数据目录、日志文件、安全 Cookie），`main()` 记进日志。`__init__.check_main(settings)`（命令行 `--check`）不导入 `app`、不启动服务，逐项检查并打印：前端页面文件、数据目录可读写、数据库能打开、`openpyxl` 与各硬件驱动库能否导入（驱动缺失记为提示而不是问题——只用仿真器的部署也正常）、端口是否空闲（被本系统自己占着算通过）。有问题退出码 1，否则 0，适合写进部署脚本和巡检。
+
+## 7.16 `flow_table.py`：Excel 表格导入
+
+把“一行一个测试项”的 `.xlsx` 表格转成 v1 流程定义。表格格式见[用户使用手册 4.5 节](USER_MANUAL.md)；规则的权威出处是模块顶部的 `COLUMNS`（每列的内部键、模板表头、别名、是否必填、帮助文字）和模板里的「说明」工作表——两处由同一份定义生成，改列只改 `COLUMNS`。
+
+### `read_workbook(data, sheet=None) -> WorkbookTables`
+
+- `_check_container()`：先确认是 zip 容器（xlsx 的外层格式），并检查解压后的总大小（上限 50 MB，防解压炸弹）。`.xls` / CSV 在这里被拦下，提示另存为 `.xlsx`。
+- `openpyxl` 只在导入模板 / 表格时才延迟导入（`_openpyxl()`），缺了给出安装提示而不是一个难懂的 `ImportError`。
+- `_find_header()`：在前 30 行里找含「测试项名称」的那一行当表头（表格上方可以有标题行）。表头按 `_keyword()` 归一后匹配（NFKC 全角转半角、去空白、转小写），所以「超时(ms)」「超时（毫秒）」「超时时间」都是同一列；同一列出现两次取左边那个；认不出的表头记进 `unknown_headers`（后面变成警告，列本身忽略）。
+- `_cell_text()` 把单元格统一转成文本（整数不带小数点、布尔转 `true/false`、日期转时间字符串）。空行跳过，每行记住自己的 Excel 行号。
+- 同时读「流程信息」工作表（两列：项目、值）里给的流程名称 / 型号 / 工站 / 复测次数默认值。`sheet` 不指定时取第一张非辅助工作表（「流程信息」「说明」不算）。
+
+### `build_definition(tables, comm_items, comm_labels) -> BuildResult`
+
+逐行生成测试项，行内动作顺序固定为 **主动作 → 文本提数 → 结果断言 → 打印变量**：
+
+- 协议与通讯项：「协议」留空沿用上一行（合并单元格因此可用）；「通讯项」填显示名时经 `comm_labels` 换成名字，并据此反推协议；不存在的通讯项只报一次（后面的行沿用它，逐行重复报没有意义）。
+- `infer_main_action()`：「动作」留空时按填了哪些列判断（填了发送数据且带保存为 / 判定 / 提取 / 打印 → 发送并等待响应，只有发送数据 → 仅发送，其余见用户手册）。
+- 值的类型由 `_typed()` 决定：默认按文本；`json:` 前缀强制按 JSON；设备操作 / 固件烧录 / 设置变量的行（`STRUCTURED_MAIN_ACTIONS`）结果是数字或对象，按 JSON 解析（带英文双引号的当 JSON 字符串，其余如 `OK`、`1.0.0` 仍是文本）。期望值再按判定方式收口（`_expected_value()`）：区间 → `[下限, 上限]`，数值比较 → 数值，其余按文本或按内容解析。
+- 「判定对象」留空取本行刚产出的变量（提取存为 / 保存为 / 设置的变量），都没有时取 `last_response`。
+- 延时行的「超时(ms)」留空时放宽到 `max(5000, 延时 + 1000)`，否则会按默认 5 秒判失败。
+- 行错误一次收集成 `{row, column, message}`（列名用模板表头，用户在 Excel 里找得到）；随后用 `compile_script()` 做编译校验，`_map_compile_errors()` 把 `steps[i].actions[j].字段` 换算回 Excel 行号和列名。有任何错误时不返回定义。
+
+### `import_table(...)` 与 `template_workbook()`
+
+- `import_table(data, sheet, *, comm_items, comm_labels) -> dict`：读表 + 转换的组合，返回接口需要的全部字段（`sheet`、`sheets`、`meta`、`rows`、`comm_items`、`definition`、`valid`、`errors`、`warnings`）。`comm_items` 是“通讯项名字 → 协议类型”、`comm_labels` 是“显示名 → 名字”，由 `app.py` 从 `protocol_configs` 表取。
+- `template_workbook() -> bytes`：生成模板——「测试流程」（8 行仿真器示例；动作 / 判定方式 / 失败后 / 编码 / 协议列带下拉选项）、「流程信息」、「说明」。
+
+上限：文件 5 MB（接口层）、解压后 50 MB、100 行（与 `compile_script` 对 v1 流程的上限一致）。表格只能表达按顺序执行的步骤；条件 / 循环 / 并行 / 子流程、结构化帧、按字段拆分、CAN 的收发 ID 等高级设置导入后在流程编排里补。
+
+## 7.17 `version.py`
+
+`APP_VERSION` 是程序版本号的唯一出处：FastAPI 应用信息（`/docs` 页顶部）、`/api/health`、`--check` 和启动日志显示的都是它，`build.py` 用它给发布包命名。它与 `pyproject.toml` 的 `version` 是两处手写，改版本要一起改——`build.py` 构建前会核对，不一致直接报错。
 
 ## 8. 前端详细说明（Vue 3 单页应用）
 
-前端源码位于 `src/testsystem/frontend/src/`，使用 Vue 3 `<script setup>` + TypeScript；构建产物输出到 `src/testsystem/static/` 由 FastAPI 托管。视觉为曜石灰 + 琥珀金深色设计系统（v3）：中性曜石灰底 + 琥珀金/暖橙/冰青环境光与暖灰网格纹理，毛玻璃卡片、金色渐变发光主按钮、状态呼吸灯与滚动入场动效；全部颜色令牌化（`var()`/`color-mix()` 引用），与旧版蓝黑科技风（v2 及之前）形成明显区分。
+前端源码位于 `src/testsystem/frontend/src/`，使用 Vue 3 `<script setup>` + TypeScript；构建产物输出到 `src/testsystem/static/` 由 FastAPI 托管。视觉为曜石灰 + 琥珀金深色设计系统（v4）：中性曜石灰分层表面 + 琥珀金主色，金色只留给主按钮和当前导航项，次要文字对比度 ≥ 4.6:1，字号 / 圆角 / 间距收敛，数字等宽对齐；全部颜色令牌化（`var()`/`color-mix()` 引用），与旧版蓝黑科技风（v2 及之前）形成明显区分。
+
+两条交互约定：① 危险或不可逆的操作（删除、彻底删除、放弃未保存的修改）一律走全局确认框 `confirmDialog()`，页面里不再使用 `window.confirm / prompt / alert`（内嵌浏览器不支持 `prompt`，原生框也没法自动化）；② 跨页面的结果提示统一走右下角 Toast，页内的状态说明放在就地横幅 / 提示条里。布局按产线习惯：常用动作放在视线落点上（执行台的「开始测试」紧挨扫码框、扫完自动回焦），只有管理员用的设置收进「系统」分组。
 
 ## 8.1 应用骨架
 
 - `main.ts`：创建 Vue 应用、注册路由、引入全局样式并挂载 `#app`。
-- `router.ts`：`navItems` 数组同时驱动侧边栏导航与 hash 路由注册；`meta.feature`/`meta.adminOnly` 标记功能键与仅管理员页面。全局守卫先探测会话，未登录跳 `/login`，无权限回落到第一个可见页面（`firstAllowedPath()`）。
-- `App.vue`：登录页（`meta.public`）直接渲染路由；登录后展示「侧边栏 + 顶栏 + 内容区」骨架。侧边栏含品牌、当前工位卡、功能导航（按角色过滤）、用户会话与后端连通状态灯；顶栏为毛玻璃粘性定位，含页面标题、实时时钟、角色与环境徽标。健康检查每 15 秒一次，连通状态灯随结果变色。
+- `router.ts`：`navItems` 数组同时驱动侧边栏导航与 hash 路由注册；`meta.feature`/`meta.adminOnly` 标记功能键与仅管理员页面。全局守卫先探测会话，未登录跳 `/login`，无权限回落到第一个可见页面（`firstAllowedPath()`）。`navItems` 的 `group` 字段决定导航项落在“生产执行 / 工程配置 / 系统”哪一组；一个功能都没有的账号落到 `/no-access`（未分配功能页）。带参数的地址由目标页面自己读取，如 `#/protocols?name=serial_2`（直达某通讯项）、`#/reports?status=FAIL`（执行台「查失败报告」）。
+- `App.vue`：登录页（`meta.public`）直接渲染路由；登录后展示「侧边栏 + 顶栏 + 内容区」骨架。侧边栏自上而下是品牌、按三组分段的功能导航（按角色与功能授权过滤）、用户会话（头像、显示名、“角色 · 账号”，以及「密码」「退出」两个按钮）。顶栏左侧是收起 / 展开侧边栏的按钮（收起后成图标栏，给执行台让出宽度）和工位状态芯片（工位编号 + 后端连通灯，健康检查每 15 秒一次）；右侧依次是“仍在使用初始密码”提醒（仅当前账号还在用初始密码时出现，点击打开修改密码）、声音提示开关（所有页面共用，状态存 `localStorage`）、实时时钟和角色徽标。`App.vue` 同时挂载全局悬浮组件：Toast、确认框、报告详情弹窗、新建通讯项弹窗、本地文件选择器。
+- `pages/LoginPage.vue`：左侧品牌区（产品标语 / 特性列点），右侧登录卡。`GET /api/auth/login-hints`（免登录）只对密码仍是初始值的默认账号返回凭据，有则显示「初始账号」说明和一键填充的快捷按钮，改过密码后整块自动消失；登录成功把 `default_password` 记进会话。
 
 ## 8.2 设计系统 `styles/main.css`
 
-- `:root` 设计令牌：分层表面色（`--surface` 系列）、主色琥珀金（`--primary`）与暖橙辅色（`--accent`）、渐变对（`--grad-primary`）、语义色（pass/fail/running/pending/warning）、卡片底色渐变（`--card-grad`）、输入框底色（`--input-bg`）、圆角/阴影/辉光、布局尺寸（`--sidebar-w`、`--topbar-h`）。所有组件与页面均通过 `var()`/`color-mix()` 引用令牌，禁止散落硬编码色值。
-- `body` 背景：琥珀金/暖橙/冰青三束径向环境光 + 双轴暖灰细网格，`fixed` 平铺。
-- 布局骨架：`.sidebar`（固定左栏，顶部金色渐变光带、激活导航项金→橙渐变胶囊 + 发光指示条）、`.topbar`（毛玻璃 sticky，标题左侧金色短棒）、`.page-container`（内容区，子元素入场动效 `rise-in`）。
-- 通用组件：`.card`（曜石玻璃面板 + 顶部金色高光线）、`.btn`（主按钮金色渐变 + 辉光）、`.badge`（胶囊状态点）、`.field`/`.input`（聚焦金色外发光）、`.data-table`、`.page-toolbar`、`.modal`、`.toast` 等。
-- `@media print` 隐藏导航与装饰，仅保留报告内容。
+- `:root` 设计令牌：分层表面色（`--bg`、`--surface` / `-2` / `-3`、`--surface-glass`）、边框（`--border`、`--border-strong`）、四级文字色（`--text` 正文、`--text-2` 次级、`--text-3` 辅助——深底上对比度 ≥ 4.6:1、`--text-4` 仅禁用态与装饰）、主色琥珀金（`--primary`、`--primary-strong`、`--primary-soft`、`--on-primary`）与暖橙辅色（`--accent`）、链接色（`--link`，中性蓝）、语义色及各自的淡底（pass / fail / running / pending / warning，带 `-soft`）、圆角（`--radius` 8 控件 / `--radius-lg` 12 卡片）、阴影、字体（`--font-sans`、`--font-mono`，`--mono` 是别名）、布局尺寸（`--sidebar-w` 232，收起时 68；`--topbar-h`）。所有组件与页面均通过 `var()`/`color-mix()` 引用令牌，禁止散落硬编码色值。
+- 分层结构：设计令牌 → 基础元素 → 布局骨架 → 通用组件；页面专属样式写在各 `.vue` 的 `<style scoped>` 里，打印规则单列在文件末尾。
+- `body` 背景：纯色曜石灰底 + 左上角一束很淡的暖光，`fixed` 固定；不再铺网格纹理。
+- 布局骨架：`.app-shell`（侧边栏 + 主区；`.collapsed` 把 `--sidebar-w` 收到 68px，文字隐藏只留图标）、`.sidebar`、`.nav-group-label`（分组小标题）、`.nav-item`（激活项淡金底 + 金色文字 + 左侧指示条——全站只有这里和主按钮用金）、`.topbar`（粘性，`--surface-glass` 毛玻璃）、`.station-chip`、`.warn-chip`、`.page-container`（页面内容淡入）。
+- 通用组件：`.card` / `.card-header`（配 `.eyebrow` 眉题、`.count-badge`）、`.btn`（`btn-primary` 金色实心，一屏只放一个；`btn-secondary` 描边、`btn-ghost`、`btn-danger` / `btn-danger-ghost`、`btn-small` / `btn-large`；按钮里可用 `<kbd>` 标快捷键）、`.badge`（胶囊状态点，按 pass / fail / running / pending / stopped / interrupted / warning 着色）、`.field` / `.input`（聚焦为描边 + 焦点环）、`.toggle-row`（开关）、`.checkbox-field`、`.filter-bar`（筛选条）、`.data-table` / `.table-wrap` / `.table-actions` / `.table-footer`、`.pager`（分页）、`.section-tabs`（页内分区标签）、`.stat-strip` / `.stat`（一行数字指标）、`.notice`（提示条，`warning` / `danger`）、`.empty-state` / `.empty-row`、`.text-button` / `.icon-button`、`.role-badge`、`.skeleton`（加载骨架）、`.modal`（见 8.9）、`.toast`。
+- 工具类：`.mono` / `.num`（等宽、数字对齐）、`.danger-text`、`.span-2`。
+- 无障碍与动效：交互控件都有 `:focus-visible` 焦点环；系统开了“减少动画”（`prefers-reduced-motion`）时不播任何过渡与动画。没有纯装饰的循环动画，唯一的循环动效是执行台“测试中”的图标脉冲。
+- `@media print`：隐藏侧边栏、顶栏、Toast 和页面内容，只保留标了 `printable` 的弹窗（报告详情），并整体切换成浅色变量、去掉边框阴影——打印出来是白底黑字的一页报告。
 
 ## 8.3 状态管理 `stores/`
 
-- `session.ts`：当前登录用户、会话探测（`probeSession()`）、登录/退出、功能授权判断（`hasFeature()`）。
+- `session.ts`：当前登录用户、会话探测（`probeSession()`）、登录/退出、功能授权判断（`hasFeature()`）；`defaultPassword`（登录响应带来，存 `sessionStorage`）驱动顶栏的初始密码提醒，改密成功后 `markPasswordChanged()` 清掉它。
 - `data.ts`：流程列表、主数据（产品/工站）、固件仓、工位策略的共享缓存；`reportsVersion` 作为报告列表刷新信号。
-- `modals.ts`：报告详情、修改密码、本地文件选择器的全局开关。
-- `toast.ts`：右下角通知队列，4.2 秒自动消失。
+- `modals.ts`：报告详情、修改密码、本地文件选择器的全局开关；`modalStack` 记录弹窗的打开顺序，`AppModal` 据此给叠在上层的弹窗更高的 `z-index`。
+- `toast.ts`：右下角通知队列，4.2 秒自动消失；`toastOnce(key, …)` 让同一个 key 只留一条（轮询报错时不会刷屏），`clearToastKey(key)` 清掉它。
+- `confirm.ts`：全局确认框。`await confirmDialog({ title, message, confirmLabel?, cancelLabel?, danger? })` 得到 `Promise<boolean>`；`danger` 时确认按钮变红、默认焦点落在「取消」上（回车 / Esc 不会误触）。同一时刻只显示一个，新调用会先把上一个按取消结束。
 - `carveraFiles.ts`：Carvera 工作站文件浏览的目录缓存。
+- `commItems.ts`：通讯项摘要列表（`GET /api/comm-items`，`loadCommItems()` / `commItemsFor(protocol)`），流程编辑器按名字选用；`commItemCreator` + `openCommItemCreator()` 是全局“新建通讯项”弹窗的状态（通讯配置页与流程编辑器共用）。
 
 ## 8.4 通用库 `lib/`
 
 - `api.ts`：统一 `fetch` 封装——对象 body 自动 JSON 序列化；非 2xx 提取 FastAPI `detail`/编译错误抛出可读 Error；连通性变化回调驱动侧边栏状态灯。
 - `types.ts`：与后端响应结构对应的 TypeScript 接口。
 - `format.ts`：时间/时长/值格式化、JSON 输入解析、智能类型转换、角色与 MES 状态文案。
-- `constants.ts`：协议图标、动作/断言文案、Carvera 设备操作与参数规格（`carveraOperations`、`carveraParamSpecs`）、手动控制指令分组（`manualOpGroups`）。
+- `constants.ts`：协议图标与中文名（`protocolSymbols`、`protocolLabels`）、使用通用编解码的协议集合（`codecProtocols`）、动作/断言文案、数据转换选项（数值类型、字节序、校验算法、下发 / 响应格式）、Carvera 设备操作与参数规格（`carveraOperations`、`carveraParamSpecs`）、手动控制指令分组（`manualOpGroups`）。
+- `sound.ts`：用 Web Audio 现场合成提示音，不依赖音频文件——`playPass()` 两声上行、`playFail()` 三声下行、`playAlarm()` 老化报警（三组高低双音）、`playTick()` 扫码确认音。`sound.enabled` 是全局开关（`localStorage` 键 `pilot.sound`，默认开）；浏览器要求音频上下文由用户手势解锁，所以第一次点击 / 按键时 `warmUpSound()` 预热。
 
 ## 8.5 生产测试页 `pages/ProductionPage.vue`
 
-顶部四张指标卡（今日测试/一次通过率/累计报告/累计失败，左侧色调光条 + 图标气泡，金/绿/冰青/红四色，hover 上浮）；下方左宽右窄双栏：
+按“扫完就走”的习惯重排，一屏之内只有一条从上到下的视线动线：
 
-- 左侧执行台：产品 → 工站 → 流程三级索引（候选规则：启用主数据在前、未绑定工站保留“不限工站”、主数据外型号附加标注），流程横幅快照，扫码区（SN 校验反馈），测试项明细表（未运行时为 PENDING 预览，运行中实时刷新）。
-- 右侧当前产品面板（sticky）：状态环（运行中旋转、PASS 绿光/FAIL 红光）、运行明细、只读操作员（会话用户名）、开始测试（F2）/清空、MES 状态。
+- 页头一行：标题说明 + 一行数字（今日 / 通过 / 不合格 / 一次通过率 / 累计，已删除的报告不计入）。
+- 执行台卡片（通栏）：产品 → 工站 → 流程三级下拉（候选规则：启用主数据在前、未绑定工站保留“不限工站”、主数据外型号附加标注）→ **结果横幅**（通栏大字“合格 PASS / 不合格 FAIL / 测试中 / 等待扫码 / 不能开始”，隔几米也看得出；不能开始时直接写原因，如“该 SN 已测试合格”“串口 COM5 正被老化任务「…」通道 3 占用”）→ 扫码行（SN 输入框 + 「开始测试 F2」大按钮 + 「清空」在同一排）→ 预检反馈一行（第几次测试、能否开始、「查看已有报告」）→ 测试项明细表（进度条 + 逐项实测值 / 判定条件 / 耗时 / 结果；有「打印变量」输出的项可展开）。
+- 底部两张卡：「最近测试报告」（最近 6 份，状态色点 + 合格 / 不合格，点击打开报告详情）和「失败项排行」（最近 7 天失败最多的测试项及涉及的产品；「查失败报告 →」跳到 `#/reports?status=FAIL`）。
 
-运行轮询 450ms 一次，失败退避 1500ms；页面加载时探测活动运行并恢复。底部最近报告为横向芯片卡排列（最多 5 份，状态色点 + 合格/不合格标签），点击直接打开报告详情弹窗。
+键盘与焦点：光标默认停在 SN 框，扫码枪回车即预检；测试结束、点「下一台」清空后焦点自动回到 SN 框（输入框重新可用后下一拍再聚焦）；F2 开始测试（有弹窗开着时不生效）；在 SN 框里 Enter 等同「绑定 SN」。开启“扫码即测”后预检通过直接开始。上一台测完直接扫下一个 SN——新 SN 预检通过时自动清掉上一台的结果。运行轮询 450ms 一次，失败退避 1500ms；页面加载时探测活动运行并恢复。
 
 ## 8.6 流程编排页与图形画布
 
@@ -1308,33 +1688,60 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 - 图形画布（`flow/FlowEditor.vue`）：基于 Vue Flow，Dagre 自动布局，节点拖入/连线/缩放/小地图，点选节点打开右侧属性检查器（`flow/Inspector.vue`）。节点类型：test/condition/parallel/loop/subflow（`flow/types.ts`、`flow/model.ts` 提供类型与不可变路径更新；`flow/graph.ts` 把 AST 转为节点与边）。
 - 步骤列表（`flow/StepListEditor.vue`）：表单化逐条编辑，动作字段由 `flow/ActionFields.vue`（按类型渲染，Carvera execute 用结构化参数表单）、`flow/AssertionFields.vue`（断言操作符与期望值）等子组件组成。
+- 测试项的通讯项（步骤列表与画布属性面板共用 `flow/CommItemPicker.vue`）：「通讯协议」下拉显示中文类型名；「通讯项」下拉列出该类型的内置项（“默认”）与自定义项，下方是所选通讯项的连接 / 下发 / 响应摘要，以及「修改通讯配置」（`router.push('/protocols?name=…')`；跳走前由 `ScriptsPage` 的 `onBeforeRouteLeave(() => confirmDiscard())` 做未保存确认）和「+ 新建通讯项」（打开全局弹窗，创建后自动选进当前测试项）。引用的通讯项已不在列表里（`commItems.loaded` 之后仍找不到）时标红提示；切换协议类型时把 `comm` 清回默认。画布节点（`FlowNode.vue`）标题行显示中文协议名与自定义通讯项显示名，动作摘要会标出“结构化帧 · N 个字段”“按字段拆分”。
+- 动作里的数据转换（仅 `codecProtocols` 里的协议显示）：`ActionFields.vue` 的「下发格式」「响应解析」下拉 + 三个子组件——`flow/CodecFields.vue`（数值类型 / 字节序 / 缩放，响应方向另有偏移与字节数，键名与通讯配置页一致，存在动作的 `codec` 里）、`flow/FrameFieldsEditor.vue`（结构化帧字段表：增删、上下移、按类型切换参数；防抖 300 ms 调 `/api/comm/frame-preview` 实时显示十六进制，`${变量}` 自动生成“示例值”输入框）、`flow/ParseFieldsEditor.vue`（帧头 / 校验算法与位置 / 字段表）。切回“沿用通讯配置”时清掉本方向的键，保持流程 JSON 干净；旧流程动作里的 `encoding` 字段以提示条展示并可一键清除。CAN 协议另显示「发送 ID」「响应 ID」。
 - 高级 JSON：直接编辑同一份草稿，应用后需重新校验。
 
-`flow/preview.ts` 把嵌套流程展开为扁平测试项列表，供执行台预览与计数。单步调试由 `components/DebugModal.vue` 实现：勾选断点创建调试运行，轮询渲染暂停横幅、测试项结果（完整信息、打印值、可展开的完整数据）、变量快照（标题说明当前是执行前还是执行后的值，调试结束后保留）与打印输出面板，支持继续/单步/中止。注意 `FlowEditor.vue` 每次从画布侧（含属性面板）发出更新都会经 `normalizeDefinition()` 把流程规范成 v2，而单步调试只支持 v1。
+`flow/preview.ts` 把嵌套流程展开为扁平测试项列表，供执行台预览与计数。单步调试由 `components/DebugModal.vue` 实现：勾选断点创建调试运行，轮询渲染暂停横幅、测试项结果（完整信息、打印值、可展开的完整数据）、变量快照（标题说明当前是执行前还是执行后的值，调试结束后保留）与打印输出面板，支持继续/单步/中止。**调试会话找回**：弹窗每次打开都先查 `GET /api/test-runs/debug-active`，有未结束的调试运行就接着显示那个会话（提示“已找回暂停中的调试会话”），查完之前「开始调试」不可点——调试暂停多久由调试的人决定，期间一直占着工位，页面刷新或切走再回来后运行 ID 就没了，没有这一步就只剩重启服务一条路。`ScriptsPage` 进页面时也查一次：有未结束的调试运行就在工具栏下方显示提示条（谁的调试、占着哪个工位），给出「继续调试」（直接打开调试窗口）和「中止」（确认后下发 `stop`，等运行结束再刷新）两个入口；调试窗口关闭后 `refreshActiveDebug()` 最多等 3 秒刷新提示条。注意 `FlowEditor.vue` 每次从画布侧（含属性面板）发出更新都会经 `normalizeDefinition()` 把流程规范成 v2，而单步调试只支持 v1。
+
+**流程文件导入导出**（`components/ScriptImportModal.vue` + `ScriptsPage.vue` 工具栏）：流程库每个流程右侧的「下载」把定义原样存成 `流程名-v版本.json`（`downloadScript()`，`safeFileName()` 去掉文件名里的非法字符），「导出全部」把启用中的流程打成 `{"format": "testsystem-flows", "exported_at": …, "scripts": […]}`（`exportAllScripts()`）。两件事都只在前端做——流程库列表里已经有完整定义，后端不加导出接口。「导入流程」弹窗四种模式：`pick`（选来源，并提供 Excel 模板下载链接）→ `single`（流程文件：`loadJson()` 先 `POST /api/scripts/validate`，通过后显示格式 / 测试项数 / 引用的通讯项）→ `table`（Excel：`loadTable()` 把文件作为请求体 `POST /api/scripts/import-table`，显示逐行动作摘要和带行号列名的错误，多工作表时 `switchSheet()` 切换）→ `bundle`（「导出全部」的文件：`prepareBundle()` 逐条列出，每条单独选“新建 / 替换 / 跳过”，`importBundle()` 逐条调接口并把结果写在行里，弹窗不自动关）。**导入不经过新的落库接口**：单个流程和表格在共用表单里确认名称 / 型号 / 工站 / 复测次数后，`saveOne()` 走 `POST /api/scripts`（另存为新流程）或 `PUT /api/scripts/{id}`（替换并存为新版本），主数据校验和同型号同工站冲突与手动保存一致；成功后发出 `imported`（页面刷新流程库并打开它）或 `changed`（只刷新流程库）。`defaultTarget()` 在每次载入文件时重算默认目标（同型号同工站已有启用流程就替换，否则新建——不能只靠 `watch`，型号和工站可能与上一个文件完全相同而不触发），型号 / 工站改动时 `watch` 再跟着重选。文件里的型号不在主数据（或已停用）时下拉保留它并标注，让用户看见而不是悄悄变成空。
 
 ## 8.7 手动控制与通讯配置页
 
 - `pages/ManualPage.vue`：左上「设备连接」卡（串口/WiFi 分段选择；串口下拉 + 波特率；设备 IP/TCP 端口 + UDP 扫描；连接/断开；内置仿真入口；上次的连接参数存 `localStorage`），其下设备状态卡（状态主显、进度条、坐标表、状态芯片、点动面板，sticky），右侧指令面板（`manualOpGroups` 分组页签 + 指令行内字段与执行结果回显）与执行日志。**显式连接**：未连接时所有控制置灰、不轮询；连接后开始 2 秒状态轮询。进入页面只调 `/connection` 恢复显示（不建连）；离开页面（路由切换或 `pagehide`）用 `sendBeacon` 调 `disconnect` 释放串口；执行中收到 409 即回到未连接。
 - 后端会话：`app.py` 的 `_manual_session`（`_manual_lock` 保护）保存当前协议实例，`connect` 建连、`disconnect` 调 `protocol.release()`。`release()` 置 `_released` 标记并关闭串口/TCP，之后读写一律抛「连接已断开」，因此断开后在途请求、迟到的心跳都不会触发自动重连把串口重新占住。
-- `pages/ProtocolsPage.vue`：左侧协议类型导航（符号方块页签），右侧按协议元数据动态生成字段表单 + 完整 JSON + 连接测试；页底 Carvera 通讯日志（可折叠、可下载 .log）。
+- `pages/ProtocolsPage.vue`：左侧通讯项导航**按协议类型分组**（组头：符号 + 类型名 + 驱动状态 + 「＋」新建；组内内置项在前、自定义项按创建顺序，`#/protocols?name=通讯项名字` 直达某一项、`?new=协议类型` 直接弹出新建，页面已打开时改地址参数同样生效），右侧按协议元数据动态生成字段表单 + 完整 JSON + 连接测试；自定义通讯项在标题处就地「改名」（不用 `window.prompt`——内嵌浏览器不支持）、底部「删除」（被启用中的流程引用时后端 409 并列出流程名）；页底 Carvera 通讯日志（可折叠、可下载 .log）。右侧表单有未保存的修改时标题旁出现「有未保存的修改」标记，切换通讯项或离开页面（`onBeforeRouteLeave`）都会先确认；「测试连接」用表单里的当前参数验证但**不保存**（通过后提示“配置尚未保存”）。TCP / WiFi / Modbus TCP 的连接参数里有「允许多个连接共用」开关（`allow_shared`），默认关——这些设备按独占资源登记（见 7.9 的“通讯资源占用”）。
 
 ## 8.8 MES、固件、报告与账号页
 
-- `pages/MesPage.vue`：顶部主数据卡（产品/工站双栏，MES 同步 + 本地维护表单），下区左接口配置（地址/方法/请求头/幂等头/报文模式/字段映射），右列主数据接口、工位策略（工位下拉来自主数据、SN 正则、复测上限、自动上传开关）与报文预览。
-- `pages/FirmwarePage.vue`：左固件仓清单（SHA-256 校验），右登记固件（本地路径或上传入仓）与烧录后端配置/连接测试。
-- `pages/ReportsPage.vue`：SN 模糊 + 结果 + MES 状态筛选，表格行内详情/上传/下载，执行台完成测试时经 `reportsVersion` 自动刷新。
-- `pages/UsersPage.vue`（仅管理员）：角色说明卡带 + 新建用户表单（功能按角色默认带出、可调整）+ 用户列表（启停、重置密码、功能分配弹窗）。
+- `pages/MesPage.vue`：顶部主数据卡（产品 / 工站双栏：MES 同步、本地添加 / 启停 / 删除——删除需确认），下区左接口配置（地址 / 方法 / 请求头 / 幂等头 / 报文模式 / 字段映射），右列主数据接口与报文预览。页面只保存 MES 配置；工位策略已移到系统设置页（见 8.10）。
+- `pages/FirmwarePage.vue`：左固件仓清单（SHA-256 校验），右登记固件（本地路径或上传入仓）与烧录后端配置 / 连接测试；「测试连接」用表单里的当前参数探测，不保存配置。
+- `pages/ReportsPage.vue`：筛选条（SN 模糊、结果、MES 状态、产品型号、工站、完成日期范围；型号 / 工站候选 = 主数据 + 当前列表里出现过的值），「查询」生效、「清空条件」复位，分页（`Pager`，每页 50）；行内详情 / 上传 / 下载；顶部「导出 CSV」按当前筛选条件导出。管理员有「报告列表 / 回收站」两个分区：删除（确认后进回收站）、恢复、彻底删除与清空回收站（都要二次确认）。地址栏参数可直接带入筛选（`#/reports?status=FAIL`，只认已知的键和取值）；执行台跑完测试或报告弹窗里做了删除 / 恢复时经 `reportsVersion` 自动刷新。
+- `pages/UsersPage.vue`（仅管理员）：顶部角色说明带（三种角色的默认功能，取自后端 `ROLE_DEFAULT_FEATURES`），下面是账号列表一张卡（搜索、「新建账号」；表格列出用户、角色徽标、可用功能芯片、状态、更新时间），行内「分配功能」「重置密码」「停用 / 启用」；新建账号、分配功能、重置密码都在 `AppModal` 里完成（重置密码要输入两遍新密码），停用账号需确认。不能停用当前登录的账号，后端还保证至少保留一个可用管理员。
+- `pages/AgingPage.vue`（老化测试）：左侧任务列表（新建、状态、运行 / 失败计数、删除），右侧通道看板——任务参数标签、汇总数字带（通道数 / 运行中 / 通过 / 失败）、扫码框（扫码模式，回车即上通道；启动通道后焦点回到扫码框）、全部启动 / 停止、添加通道、导出 CSV；通道卡片网格。任务详情每 2 秒轮询、任务列表每 8 秒。对比上次轮询的通道状态：刚失败 / 异常的通道弹错误提示并响报警音（启动后不到一个刷新间隔就失败的通道也能报出来；同一个通道只报一次），刚完成（通过）的通道弹成功提示；轮询请求本身出错只用 `toastOnce` 提示一次。声音开关在顶栏，所有页面共用。清空 / 删除 / 全部停止等确认都走 `confirmDialog()`。
+
+### 老化测试页的配套组件
+
+- `components/AgingJobModal.vue`：新建 / 修改老化任务。选流程后调 `flow-preview` 显示能否用于老化、测试项、通讯项；扫码模式、通道数、循环间隔、运行时长、循环次数、失败处理与上限、监控变量（候选勾选 + 手填）。修改时流程固定，只改名称与参数。
+- `components/AgingChannelCard.vue`：通道卡片。SN（扫码模式未绑定时可就地输入绑定）、状态徽标、轮次/通过/失败/运行时长、正在执行的测试项、监控变量最近值、通讯项映射下拉（独占型协议被两个通道同时选用时提示冲突）、启动 / 停止 / 清空 / 移除 / 详情。运行中蓝色描边（不做呼吸动画），失败 / 异常红色描边加淡红底；点了「启动」还在“启动中”时按钮就变成「停止」，可以取消启动。
+- `components/AgingChannelModal.vue`：通道详情。最近一轮各测试项（含打印输出）、趋势（变量勾选 + `TrendChart` + 最小/平均/最大/次数）、轮次记录（全部 / 失败 / 已停止筛选、分页、失败轮次展开明细）、导出本通道 CSV；通道运行时每 4 秒刷新。刷新不打断正在看的内容：展开的轮次明细和筛选条件都保留；通道刚停下来时补拉一次，最后一轮记录和曲线终点不缺。用标准 `AppModal` 头部（`CHANNEL NN` 眉题 + 标题）和底部（导出本通道 CSV / 关闭），状态徽标放在信息栏里，分页用 `Pager`。
+- `components/TrendChart.vue`：手写 SVG 折线图（项目没有图表库）。多条曲线共用纵轴、横轴按轮次先后，`ResizeObserver` 让 viewBox 宽跟随容器（文字和线宽不被拉伸），悬停显示参考线与各曲线的值；缺数据的点断开折线。
 
 ## 8.9 共享组件 `components/`
 
-- `AppModal.vue`：通用弹窗容器（Esc/遮罩关闭、锁定滚动）。
-- `ReportModal.vue`：报告详情弹窗（逐项断言、快照、MES 上传记录、打印/下载）。
-- `DebugModal.vue`：单步调试弹窗。
-- `PasswordModal.vue`：修改密码。
+- `AppModal.vue`：通用弹窗容器（Esc / 遮罩关闭、锁定滚动）。标准模式用 `title` + `eyebrow`（眉题）+ `.modal-footer`（左侧 `.left` 放次要说明或危险操作，右侧放主按钮），`printable` 让它在打印时保留；不带 `title` 的旧式模式仍被单步调试、本地文件选择器、新建通讯项、老化任务弹窗使用。打开时按顺序压进 `modals.modalStack`，`z-index = 100 + 所在层`——确认框叠在报告弹窗之上时才看得见（以前两者同层，后挂载的反而被压住）。
+- `ConfirmDialog.vue`：`confirm.ts` 的界面（常驻 `App.vue`）：取消在左、确认在右，Esc / 遮罩都算取消。
+- `Pager.vue`：分页条（上一页 / 下一页 + “第 X–Y 条，共 N 条”），`change` 事件带回新页码。
+- `ToastHost.vue`：右下角 Toast 队列的渲染宿主。
+- `CommItemModal.vue`：全局“新建通讯项”弹窗（选协议类型 + 填显示名），常驻 `App.vue`，由 `stores/commItems.ts` 的 `openCommItemCreator()` 打开；创建后刷新通讯项摘要并回调 `onCreated`。
+- `ReportModal.vue`：报告详情弹窗。顶部结论条（合格 / 不合格、用时、报告编号、MES 状态），正文是逐项结果（断言明细、「打印变量」输出可展开）、流程快照、控制流记录、烧录记录、MES 上传记录；底部左侧「删除报告」（管理员，确认后进回收站——弹窗保持打开并提示已在回收站，可就地「恢复」），右侧「打印报告」「下载 JSON」「上传 MES」「关闭」。删除或恢复后发出 `changed`，`App.vue` 让 `reportsVersion` 加一，报告列表随之刷新。打印走 `printable` 规则，只打印这份报告。
+- `DebugModal.vue`：单步调试弹窗，含未结束调试会话的找回，见 8.6。
+- `ScriptImportModal.vue`：导入流程弹窗（流程文件 .json 的单个 / 全部两种文件、Excel 表格 .xlsx 三种来源），见 8.6。文件选择走隐藏的 `<input type="file">`（`pickFile()` 动态设置 `accept`，选完清空 `input.value`，同一个文件改完再选也能触发 `change`）。
+- `PasswordModal.vue`：修改密码（当前用户自己改：旧密码 + 两遍新密码），成功后 `markPasswordChanged()`。
 - `LocalFilePicker.vue`：工作站本地文件浏览（open/save 两种模式）。
 - `CarveraDatalist.vue`：Carvera 文件路径输入框的共享 datalist 数据源。
 - `StatusBadge.vue`：状态码 → 彩色胶囊 + 中文文案。
 - `NavIcon.vue`：导航与指标卡图标（SVG path 描边风格）。
+
+## 8.10 系统设置页 `pages/SettingsPage.vue`（仅管理员）
+
+侧边栏「系统 → 系统设置」，页内三个分区标签：
+
+- **工位策略**：工位编号（下拉来自启用的工站主数据）、默认操作员、SN 正则（旁边可用样例 SN 试规则）、失败复测次数上限、扫码即测、报告完成后自动上传 MES、老化“通过”轮次记录保留天数、操作日志保留天数。
+- **数据备份**：上半是备份策略（自动备份开关、间隔小时、自动备份保留份数），下半是备份列表（立即备份 / 下载 / 删除，删除需确认）、「立即清理过期记录」和恢复说明。
+- **操作日志**：按账号、操作名筛选，分页查看（`Pager`），「详情」展开请求参数与响应摘要。
+
+每张表单用自己的快照判断有没有未保存的修改（`JSON.stringify(form) !== snapshot`，快照放在 `ref` 里，保存后重置——否则保存回来和表单一模一样时表单不变，“未保存”标记会一直亮着）。有修改时卡片标题旁出现「有未保存的修改」，「保存」只提交这张表单的键（`PUT /api/settings` 支持部分更新），「放弃修改」还原；带着未保存的修改离开本页会先确认（`onBeforeRouteLeave`）。
 
 ## 9. 低代码脚本完整参考
 
@@ -1355,12 +1762,13 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 }
 ```
 
-- `schema_version` 当前固定为 1。
+- `schema_version` 为 1（步骤式）或 2（控制流，见 [控制流说明](CONTROL_FLOW.md)）；缺省按 1。
 - `name` 和 `product_model` 会进入运行及报告快照；`product_model` 应为主数据中的产品编号。
 - `station_code` 为可选的工站绑定（v1、v2 均支持），来自工站主数据；留空表示不限工站，保存时唯一性校验仅对绑定了工站的流程生效。
 - `variables` 是初始上下文，可被 `set` 动作覆盖。
 - `steps` 按数组顺序执行。
-
+- `max_retests`（可选）：这个流程的失败复测次数上限，0~20 的整数；缺省时跟随工位策略里的全局设置。
+```
 ## 9.2 步骤字段
 
 | 字段 | 必填 | 含义 |
@@ -1368,6 +1776,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | `id` | 是 | 字母开头，只允许字母、数字、下划线、连字符，同一脚本唯一 |
 | `name` | 是 | 页面和报告中的测试项名称 |
 | `protocol` | 是 | simulator/serial/can/tcp/modbus/bluetooth/wifi/mqtt/jlink/carvera |
+| `comm` | 否 | 选用的通讯项名字（通讯配置页里同类型的自定义项，如 `serial_2`）；不填用该协议的内置通讯项。保存时校验存在且类型与 `protocol` 一致 |
 | `timeout_ms` | 否 | 步骤超时，默认 5000 |
 | `retries` | 否 | 失败后额外重试次数，默认 0 |
 | `on_fail` | 否 | `stop` 停止后续或 `continue` 继续 |
@@ -1387,13 +1796,15 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 返回同时写入 `last_response` 和 `firmware`。新动作不填写 `encoding`，由协议配置决定下发格式；旧动作的 `encoding: text/hex/json` 仍兼容。
 
+**动作级数据转换（可选）**：`request` / `send` / `receive` 可以用 `send_mode`、`receive_mode`、`codec`、`frame`、`parse`、`can_id` / `response_id` 单独设置这一条动作怎么转，不填就沿用所选通讯项的配置。字段说明与示例见 [控制流说明 §3.1](CONTROL_FLOW.md)。
+
 ### send：只发送
 
 ```json
 {"type": "send", "data": "1, 3, 0, 2"}
 ```
 
-适合先发后收，或不需要响应的指令。十进制数据按协议配置的数值类型和字节序下发；文本协议也可以直接填写 AT 等指令。
+适合先发后收，或不需要响应的指令。十进制数据按协议配置的数值类型和字节序下发（也可以在本动作里用 `send_mode` 单独设置）；文本协议也可以直接填写 AT 等指令。
 
 ### receive：等待接收
 
@@ -1405,6 +1816,8 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
   "size": 4096
 }
 ```
+
+响应格式同样可以在本动作里用 `receive_mode` 单独设置（十进制 / 按字段拆分 / 文本 / JSON / 原始 HEX）。
 
 ### execute：设备特定操作
 
@@ -1428,6 +1841,30 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 ```json
 {"type": "set", "variable": "command", "value": "BIND:${sn}"}
 ```
+
+### extract：文本提数
+
+```json
+{"type": "extract", "source": "${reply}", "pattern": "V([\\d.]+)", "variable": "voltage"}
+```
+
+设备应答是带前缀的文本（如无线探针模块回的 `V3.85`）时，数值断言没法直接比较；`extract` 在 `source` 文本里按正则取一个捕获组，转成数值或文本后存进 `variable`。字段：`source`（要查找的文本，取值规则同「打印变量」）、`pattern`（Python `re` 语法）、`variable`、可选的 `group`（捕获组序号，0 = 整个匹配；或命名捕获组；不填取第 1 个，没有圆括号取整个匹配）、`value_type`（`auto` 缺省：像数字就转数值；`number`；`text`）、`default`（没匹配到时存的值；不填则测试项失败）。保存时校验正则合法、捕获组在范围内，并拦下灾难性回溯的写法。字段表见 [控制流说明 §3.1](CONTROL_FLOW.md)。
+
+### print：打印变量
+
+```json
+{"type": "print", "value": "${voltage}", "label": "电源电压"}
+```
+
+`value` 必填，取值规则同断言的 `actual`（`${变量名}` 模板、裸变量路径如 `flash_result.ok`，对象整体转 JSON）；`label` 是可选的显示名，缺省用表达式原文。结果 `{label, value, attempt}` 追加到测试项的 `prints` 和调试面板的“打印输出”，不改变任何判定。想看某个变量的值，把它放在断言**之前**。
+
+### flash：固件烧录
+
+```json
+{"type": "flash", "firmware": "app-v1.2.0.bin", "options": {"erase": true, "verify": true, "reset": true, "timeout_ms": 60000}, "save_as": "flash_result"}
+```
+
+按工位的烧录后端配置烧录已登记的固件（见 [固件烧录框架开发说明](FIRMWARE_FLASH.md)）。`firmware` 必填，填固件仓里的名称或 ID（可含 `${}`，运行时再解析）；`options` 可选（`erase` / `verify` / `reset` 布尔值、`timeout_ms` 1~600000）；`variables` 可选，传给后端模板的键值；`save_as` 可选，把烧录结果存成变量供后面的断言用。无论成败都写一条 `flash_records`，失败按测试项失败处理。
 
 ### assert：判定结果
 
@@ -1501,6 +1938,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 - `${product_model}`：产品型号。
 - `${last_response}`：最近一次协议响应。
 - 顶层 variables 和 save_as/set 创建的变量。
+- 仅 v2 控制流：循环体内有 `${iteration}`（本轮序号，从 1 起）和 `${iteration0}`（从 0 起）；并行分支的结果在 `${branches.分支ID}`，子流程的返回值在 `${subflows.子流程名}`。
 
 ## 10. 标准报告和 MES 配置参考
 
@@ -1510,7 +1948,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 | --- | --- | --- |
 | `schema_version` | string | 报告结构版本 |
 | `id` / `report_no` | string | 内部报告 ID / 对外唯一编号 |
-| `sn` / `run_id` | string | 唯一 SN / 对应运行 |
+| `sn` / `run_id` | string | 产品 SN / 对应运行（同一 SN 每次测试各一份报告） |
 | `product_model` | string | 型号快照 |
 | `station` / `operator` | string | 工位与操作员快照 |
 | `script` | object | 脚本 ID、名称、版本 |
@@ -1519,6 +1957,8 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 | `duration_ms` | number | 总耗时 |
 | `summary` | object | total、passed、failed |
 | `items` | array | 逐项结果 |
+| `controls` | array | 控制流执行轨迹（v2 流程才有）：每个控制节点一条，含 `path`、类型、结果与细节 |
+| `flash_records` | array | 本次运行的固件烧录记录（固件名、版本、SHA-256、后端、成败与耗时） |
 
 每个 item 包含：
 
@@ -1598,17 +2038,21 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 ## 11. 典型业务流程时序
 
 ```text
-扫码枪 → 前端 scanSn() → POST /scan
-                         → SN 正则、产品登记、报告/工位检查
-用户 F2 → 前端 startTest() → POST /test-runs
+扫码枪 → 前端 scanSn() → POST /api/test-runs/scan
+                         → SN 正则、产品登记、报告/复测次数/工位/通讯资源检查
+（扫码即测：can_start 为真时直接进入下一步；否则等用户点“开始测试”或按 F2）
+用户 F2 → 前端 startTest() → POST /api/test-runs
+                           → 登记通讯资源（被占用 409，说明是谁在用）
                            → 再检查扫码/报告/工位
                            → 创建 RUNNING + PENDING 明细
                            → 返回 run_id
 后台 TestExecutor → 逐动作通讯 → 逐项断言/重试 → 更新 SQLite
 前端 pollRun() → 每 450ms GET run → 更新页面
-执行结束 → _finalize() 事务 → 唯一正式报告
+执行结束 → _finalize() 事务 → 正式报告（每次测试一份）
          → auto_upload 开启时调用 MESUploader
-用户报告中心 → 查看/打印/下载/手动上传或重试
+         → 释放本次运行占用的通讯资源
+用户报告中心 → 查看/打印/下载/导出 CSV/手动上传或重试
+管理员报告中心 → 删除（进回收站）/ 恢复 / 彻底删除，每一步记入操作日志
 ```
 
 ## 12. 如何扩展
@@ -1636,7 +2080,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 6. 前端 `flow/model.ts` 的 `createAction()` 补该类型的默认参数，`flow/FlowNode.vue` 的 `actionSummary()` 补节点上的摘要文案。
 7. 文档和端到端验证。
 
-不要只在执行器中增加动作而跳过编译器，否则前端无法得到明确配置错误。`print`（打印变量）是按这套步骤加入的一个完整示例，含回归测试 `tests/test_print_action.py`。
+不要只在执行器中增加动作而跳过编译器，否则前端无法得到明确配置错误。`print`（打印变量）是按这套步骤加入的一个完整示例，含回归测试 `tests/test_print_action.py`；`extract`（文本提数）是另一个，见 `tests/test_extract_action.py`。动作要存的变量如果该进老化的「监控变量」候选，记得在 `aging.py` 的 `flow_preview()` 里把这种动作类型算进去（`set`、`extract` 用 `variable`，通讯类动作用 `save_as`）。
 
 ### 12.3 增加一种协议
 
@@ -1663,15 +2107,15 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 
 ### 12.5 增加重测审批
 
-当前严格“一 SN 一报告”，没有页面重测入口。若业务需要重测，不建议删除唯一约束后直接重跑。更合理的设计：
+当前复测由次数控制：失败的 SN 可以复测到 `max_retests` 上限，已合格的 SN 禁止再测，每次尝试各留一份报告。如果现场要求“复测必须有人审批”（例如二次失败后要工程师确认），在现有模型上扩展即可，不要改动唯一约束（`run_id`、`report_no` 唯一保证一次运行一份报告、编号不重复）：
 
-- 保留首份报告不可变。
+- 保持“每次尝试一份报告、历史不清除”的规则不变。
 - 新增 `retest_authorizations`，记录审批人、原因、时间。
 - 报告增加 `test_round` 或建立 SN 与报告的一对多版本关系。
 - MES 明确是否支持更新原报告或追加新报告。
 - 保留原始失败数据和全部重测历史。
 
-这是业务模型变化，需要现场质量/MES 团队确认，不能简单删除唯一索引。
+这属于业务流程变化，需要现场质量 / MES 团队确认后再做。
 
 ### 12.6 多工位集中化
 
@@ -1693,16 +2137,19 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 
 ## 13. 部署与安全建议
 
-1. 使用 Windows 服务或受控进程管理器启动，避免用户误关终端。
-2. 数据目录放在可备份、权限受控的磁盘，不要放在源码目录同步盘中。
-3. 定期备份 SQLite，备份时采用 SQLite 在线备份或停止写入，避免直接复制不一致文件。
+1. 用发布包部署（[部署手册](DEPLOY.md)）：Windows 工控机双击「启动.bat」，需要通电即用就再运行「安装开机自启.bat」（当前用户登录后自动弹出服务窗口，关闭窗口即停止服务）；Linux 服务器用 `install.sh` 装成 systemd 服务，异常退出自动拉起、串口走 `dialout` 组。不要用多个 Uvicorn worker 共用同一个物理工位。
+2. 数据目录放在可备份、权限受控的磁盘，不要放在源码目录同步盘中；发布包的数据目录在 `testsystem.conf` 的 `paths.data_dir` 里改（Linux 默认 `/var/lib/testsystem`，与程序目录分开，升级程序不动数据）。
+3. 定期备份数据：系统设置页可「立即备份」并下载，默认每天自动备份一份、保留 7 份在数据目录的 `backups/` 下（服务启动后先检查一次）。备份用的是 SQLite 在线备份接口，服务运行中也能备；不要直接复制正在写入的库文件。备份文件要定期下载到 U 盘或网盘——和数据放在同一块盘上，盘坏了就一起没了。恢复先停服务，再执行 `testsystem --restore <备份文件.zip>`（源码运行是 `uv run testsystem --restore …` 或 `python src/main.py --restore …`；恢复前的数据会挪到 `restore-previous/`）。只搬流程不搬数据时，用流程编排页的「下载 / 导出全部 / 导入流程」。
 4. 只允许受信产线内网访问；跨网段时增加反向代理、TLS 和身份认证。
-5. 系统已有登录和角色权限，但仍不应直接暴露到公网；上线前修改所有初始密码，HTTPS 环境启用安全 Cookie。
+5. 系统已有登录和角色权限，但仍不应直接暴露到公网；上线前修改所有初始密码（仍在用初始密码的账号登录后顶栏会一直提醒，登录页的初始账号快捷按钮也只对这类账号显示），HTTPS 环境启用安全 Cookie。
 6. MQTT、MES 密码存储在本地数据库，必须限制文件访问。
 7. 流程编辑、协议配置和 MES 上传已由后端限定为管理员权限，不要仅依赖隐藏前端按钮。
 8. 为关键硬件设置断开恢复策略和 watchdog，但不要让 watchdog 删除失败数据。
 9. 实际产品协议应增加样例记录和边界测试：超时、空响应、非法 HEX、错误 SN、重复帧、断线、重试成功等。
-10. 生产升级前先备份数据库，并用仿真流程验证升级版本。
+10. 生产升级前先备份数据库，并用仿真流程验证升级版本（`tools/sandbox.py serve` 可以在独立端口 + 临时数据目录里起一套带虚拟设备、虚拟 MES 和演示数据的演练环境，不碰产线数据）。
+11. 操作日志（系统设置 → 操作日志）记录了谁改了流程 / 通讯配置 / MES、谁开始测试、谁删除了报告、谁登过录；日志只增不改、不记请求体（避免带出密码），按设置的天数保留。出现“谁动了配置”的争议先查这里。
+12. 管理员删除报告是先进回收站（可恢复），但「彻底删除 / 清空回收站」不可逆且会把那一版从追溯链里抹掉——质量体系要求报告不可销毁的产线，请只用了“进回收站 + 恢复”，不要用彻底删除。
+13. 部署到新机器或改完配置后先跑 `testsystem --check`：配置文件写错、数据目录没写权限、少驱动库、端口被占这些问题在启动前就能看到；运行日志在数据目录的 `logs/testsystem.log`（5 MB × 5 轮转），后台任务出错会连堆栈一起记在这里，排查时先看它。通过反向代理上 HTTPS 时把 `security.secure_cookie` 设为 `true`。
 
 ## 14. 验证记录与已知边界
 
@@ -1715,7 +2162,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 - 仿真产品四个测试项全部 PASS。
 - 修改仿真电压为 13.5 后对应项 FAIL，后续 continue 项仍执行。
 - 未扫码直接调用开始 API 被拒绝；正常扫码后测试通过。
-- 同一 SN 重复扫码和重复开始被拦截，数据库只有一份报告。
+- 同一 SN 已合格后重复扫码和重复开始被拦截；失败后的复测受 `max_retests` 限制，每次尝试各有一份报告。
 - 自定义脚本创建、编辑升到 v2、执行并生成 v2 快照报告。
 - v2 条件 TRUE/FALSE、计数/while 循环、并行、子流程输出、失败继续和循环上限验证。
 - 非法子流程引用、循环调用、控制事件 FAIL 对最终报告的影响验证。
@@ -1729,20 +2176,52 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 - 固件烧录框架：固件登记/查找/校验和校验、仿真烧录进度与失败注入、外部工具烧录成功/失败/超时、后端工厂与目录的自动化测试。
 - 固件烧录集成：编译校验（含未登记固件拦截）、固件与烧录配置 API 及权限、v1/v2 流程烧录通过、失败注入标记步骤失败并落库 `flash_records`、报告携带烧录记录。
 - MES 主数据：模拟器同步产品与工站、重复同步幂等更新、本地数据增删改及与同步隔离、MES 响应缺失行自动停用、MES 行删除/改名拦截（409/422）、脚本绑定校验（未知产品/工站 422、停用 422、同工站重复 409、未绑工站保持自由模式）、启动测试工站不一致 409、执行台按所选测试工站执行（station 参数与 409 拦截）、扫码活动运行按工站隔离、操作工只读权限、旧 MES 配置自动合并 `master_data` 默认值、HTTP 模式配置校验。
+- 老化测试（`tests/test_aging.py`）：流程能否用于老化的判定、任务/通道的建立与参数校验、通讯项映射、**真实子进程**跑仿真器通讯项——单个通道在自己的进程里跑满轮次并落库（进程 PID 确认不是服务端、结束后进程退出）、长延时中途停止（sleep 里 0.3 秒内生效）、停止后继续老化轮次接着编号、扫码把不同 SN 分到空闲通道 / 正在老化与已完成的 SN 拒绝 / 新 SN 上用过的通道统计清零、一个通道失败时另一个照常跑完、失败即停与“继续运行到上限”、服务重启后 RUNNING 通道标为中断且可继续、服务端管道关闭后子进程自行退出与 stop 命令正常收尾、拉起进程失败标 ERROR、CSV 导出、老化功能权限。浏览器实测覆盖新建任务、扫码上通道、失败报警、详情曲线、停止/清空/全部启动、服务端被强制结束后子进程自退与重启恢复。
+- 报告回收站（`tests/test_report_trash.py`）：删除 / 恢复 / 彻底删除 / 清空回收站；回收站里的报告不计入复测次数与看板统计、非管理员不可见、上传返回 409；CSV 导出；操作日志记录写请求与越权访问且不含密码、扫码预检不记；系统设置部分更新。
+- 通讯资源占用（`tests/test_resource_conflicts.py`）：同一个串口 / 设备在生产测试、单步调试、手动控制、老化通道之间互相 409 并说明占用者，释放后恢复；不同名字的通讯项指向同一串口视为同一资源；勾选“允许多个连接共用”的网络设备不冲突；老化通道的停止 / 重启在“启动中”窗口内也能生效、连接跨轮次保持并在设备重启后重连、服务端消失后子进程自行释放连接。
+- 启动器（`tests/test_server_startup.py`）：端口空闲直接启动；端口上还有能应答健康检查的本系统实例时不结束它；占用者是不相干的 python 进程时不结束、报错退出；确认是残留（PID 文件记录 / 命令行带本项目入口）才结束并释放；PID 文件在启动时写入、正常退出和 Ctrl+C 时删除；`--restore` 走恢复而不是启动服务。
+- 备份与维护（`tests/test_resource_conflicts.py`）：备份创建（服务运行中）/ 列表 / 下载 / 删除 / 自动备份轮换（手动备份不受影响）/ 恢复（旧数据挪到 restore-previous、服务未停止时拒绝、损坏的备份不动原数据）；后台维护清理过期轮次记录（只清“通过”的）与操作日志并按需自动备份；旧库启动时给 `reports` 补回收站两列。
+- 登录提示（`tests/test_auth_and_permissions.py`）：`login-hints` 只对仍用初始密码且未停用的默认账号返回，改密 / 停用后消失。
+- 文本提数动作（`tests/test_extract_action.py`）：编译校验（必填、正则合法性、灾难性回溯、捕获组范围）、类型转换与捕获组选择、没匹配到时的 default / 失败、正式运行与报告、v2 循环节点、老化任务的监控变量候选与逐轮记录（记的是数值）。
+- 流程导入导出与 Excel 表格（`tests/test_flow_transfer.py`）：模板自解析与往返、表头别名 / 顺序 / 多余列、「流程信息」与工作表选择、合并单元格与协议沿用、动作推断、延时行超时放宽、期望值类型规则、行错误与编译错误回映射到行列、重复步骤 ID、行数上限、坏文件与超限的 422、模板下载的附件文件名（RFC 5987）、权限（操作工不能导入表格但能下载模板）、通讯项按名字或显示名识别、导入 → 新建 → 仿真器跑通 PASS 且报告里有打印输出。浏览器实测：下载单个流程、导出全部、Excel 模板导入、JSON 导入并替换成 v2、全部流程文件逐条结果、错误行展示、非法 JSON 的提示。
+- 运行配置与自检（`tests/test_config.py`）：命令行 > 环境变量 > 配置文件 > 默认值、配置文件发现顺序（环境变量 / 程序目录）、TOML 解析与错误提示、未知键忽略、相对数据目录、打包版默认数据目录（`sys.frozen` / `sys._MEIPASS`）、`--check` 通过 / 失败的退出码、`main()` 把日志写进文件并把 `log_config=None` 交给 uvicorn、启动报配置错误时不启动、端口占用处理的 POSIX（lsof）分支解析。
+- Windows 发布包（PyInstaller 目录式，`packaging/`）：在构建出的 zip 解压后实测——`testsystem.exe --check`（配置文件发现、前端页面文件、全部硬件驱动库可导入）、用 `testsystem.conf` 指定端口启动、首页与静态资源、Excel 模板下载 → 导入 → 新建流程 → 仿真器 PASS、JSON 流程校验 / 新建 / 替换成 v2 / 重复绑定 409、2 通道老化各跑 3 轮 PASS（每个通道一个子进程）、`--restore`、`启动.bat --check`。同时修掉了打包脚本里的三个问题：spec 用 `pkgutil.walk_packages` 枚举 python-can 接口会触发 ETAS 驱动 DLL 加载失败、`collect_data_files` 未导入、uvicorn 的隐藏导入列表与当前版本不符；以及 `.bat` 用 UTF-8 + `chcp 65001` 时 cmd 会把半行当成命令执行（对照实验可复现，改为打包时转 GBK）。
+- Linux 发布包：只做了静态检查（`bash -n`、全部 LF、systemd 单元字段），**未在真实 Linux 上构建和运行**（开发机没有 WSL / Docker）。
+- 单步调试（`tests/test_debug_and_manual.py`）：命令交接期间不受理新命令（用“清事件很慢”的事件对象把竞态放大到必然出现——修复前这条测试失败，修复后通过）；上一条命令还没被执行线程取走时不受理新命令；调试暂停期间占着工位时，扫码预检与开始测试的提示里带上是谁占的、且不把它当作活动运行，`debug-active` 能找回它（管理员可查、操作工 403），中止后工位释放。另在真实服务上用探针复核：暂停后立刻连发“单步 → 继续”各 40 轮，顺序连发 0 条丢失，两线程同时发 0 条被覆盖。
+- 接口文档一致性（`tests/test_docs_coverage.py`）：`docs/API.md` 必须覆盖应用里的每一个接口，也不能留着已经删掉的接口；标“公开”的接口与代码里的 `_PUBLIC_API_PATHS` 完全一致。接口清单取自 OpenAPI（这一版 FastAPI 把 `include_router` 进来的认证路由放在 `_IncludedRouter` 里，`app.routes` 顶层看不到）。
+- 接口级全量业务测试：对着隔离演练环境（`tools/sandbox.py`，虚拟设备 + 虚拟 MES）跑一遍全部业务，15 个模块 473 项断言全部通过，覆盖全部 101 个接口（含权限、错误码和边界：未登录 401、越权 403、非法参数 422、工位 / 资源冲突 409、MES 不可用 502）。
+- 浏览器逐页走查（同一套演练环境，桌面宽度 1440）：登录（错误密码提示、快捷填充）、生产测试（合格 / 不合格、「下一台」、报告弹窗）、老化（停止 / 重启通道、详情曲线）、报告中心（筛选、移入回收站、恢复、CSV 下载）、流程编排（搜索、三种编辑模式、Excel 与 JSON 导入、导出全部、单步调试与刷新后找回）、通讯配置、手动控制（内置仿真）、固件、MES 同步、系统设置三个页签、账号、改密全流程（旧密码失效、初始密码提醒消失），以及操作工和工程师两种受限视角（菜单范围、直接输入无权限地址被送回首页）。全程没有控制台报错或 Vue 警告。
+- 浏览器联动实测（隔离实例 + `tools/sandbox.py` 的虚拟设备 / 虚拟 MES）：初始账号快捷登录与默认密码提醒；删除报告 → 回收站 → 恢复 → 复测次数随之变化 → 彻底删除；操作日志逐条落库；老化通道占着 TCP 设备时测试连接 / 生产测试 / 第二个老化通道均被拒并写明占用者，停止后恢复；通讯配置与固件后端“测试连接”不落库；流程编排与通讯配置的未保存守卫；扫码即测与 F2、测试结束后焦点回到扫码框；老化通道启动后立即失败也能弹出报警；通道详情运行中刷新不打断展开的行；弹窗叠放（确认框在报告弹窗之上）；执行台「查失败报告」直达已筛选的报告中心。
 
 尚未在真实串口、CAN、Modbus、BLE、MQTT、J-Link 硬件上联调。协议适配代码已提供，但现场仍需验证具体设备驱动、电气连接、产品协议和超时。固件烧录框架同样未在真实烧录器上联调，J-Link 后端的安全解锁和量产校验仍是 TODO，详见 [固件烧录框架开发说明](FIRMWARE_FLASH.md)。
 
-自动化测试位于 `tests/`，覆盖控制流编译、十进制编解码、协议旧配置迁移、未登录拦截、管理员/操作工权限、用户管理、密码会话失效和操作工完整仿真测试。运行 `uv run pytest`；前端运行 `npm run typecheck` 和 `npm run build`。真实硬件和现场 MES 仍需按设备协议单独联调。
+自动化测试位于 `tests/`，覆盖控制流编译、十进制编解码、通讯项与动作级数据转换、协议旧配置迁移、未登录拦截、三种角色与按功能授权、用户管理、密码会话失效、单步调试与调试会话找回、老化测试、回收站、资源占用、备份恢复、流程导入导出与 Excel 表格、运行配置与自检、发布包脚本，以及接口文档与代码的一致性，另有操作工完整仿真测试。运行 `uv run pytest`；前端运行 `npm run typecheck` 和 `npm run build`。尚未验证的：报告打印的实际纸面效果（打印样式已写，自动化里没法触发系统打印对话框，需人工打一份确认）、真实硬件（见上）、现场 MES，以及 Linux 发布包在真实 Linux 上的构建与运行。
 
 ## 15. 常见问题排查
 
 ### 页面打不开
 
-检查 `uv run testsystem` 是否仍在运行、端口是否被占用、访问地址是否与 `TESTSYSTEM_HOST/PORT` 一致。
+检查 `uv run testsystem` 是否仍在运行、端口是否被占用、访问地址是否与配置里的监听地址 / 端口一致（`testsystem.conf`、环境变量或命令行参数，见 7.15）。打包版先看服务窗口和 `data/logs/testsystem.log`。
+
+### 启动报“配置错误”，或 `--check` 不通过
+
+启动器读不懂 `testsystem.conf`（不是合法的 TOML、键的类型不对、端口越界）或 `--config` 指向的文件不存在时，会打印 `配置错误：…` 并退出，不会带着错误的配置启动——按提示改文件。`testsystem --check` 逐项列出前端页面文件、数据目录可读写、数据库、驱动库和端口的状态，退出码 0 表示全部通过；带 `[问题]` 的行就是原因。配置的优先级是命令行 > 环境变量 > 配置文件 > 默认值，怀疑“改了配置没生效”时先看启动日志开头的“监听地址 / 数据目录 / 配置文件”三行，确认实际读到的是哪份文件。
 
 ### 扫码后不能开始
 
-查看扫码反馈：可能是 SN 正则不匹配、已有报告或工位仍有活动运行。不要直接删除数据库；先确认质量和追溯要求。
+查看扫码反馈（横幅和输入框下方会写原因）：可能是 SN 正则不匹配、该 SN 已合格或复测次数用完、工位仍有活动运行，或流程要用的串口 / 设备正被老化通道、手动控制占用。不要直接删除数据库；确需重测时由管理员在报告中心删除对应报告（进回收站，可恢复），这一步会记入操作日志。
+
+### 提示“… 正被 … 占用 / 使用”
+
+同一个串口或设备同一时间只能被一个连接打开。提示里写明了占用者（哪个老化通道、哪次测试、手动控制），等它结束或先停掉；多台产品共用一台网络设备（模拟器、网关）时，在通讯配置里勾选「允许多个连接共用」。
+
+### 启动提示“服务已经在运行”或“端口已被其他程序占用”
+
+前者说明上一次启动的服务还活着，启动器不会重复启动——要重启先关掉原来的服务窗口。后者启动器不敢确认占用者是本系统，没有自动结束任何进程，按打印的 `netstat` / `taskkill` 命令手动释放。
+
+### 误删了报告 / 换电脑怎么恢复
+
+误删：管理员到「报告中心 → 回收站」里「恢复」。换机或数据目录损坏：停服务后执行 `testsystem --restore <备份文件.zip>`（源码运行 `python src/main.py --restore …`），恢复前的数据在数据目录的 `restore-previous/` 下。只想把流程带到另一台机器：流程编排页「导出全部」，到新机器上「导入流程」，再在新机器的通讯配置页建好同名的通讯项。
 
 ### 测试一直 RUNNING
 
@@ -1750,7 +2229,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 
 ### 串口/CAN/J-Link 驱动不可用
 
-执行 `uv sync --extra hardware`，再检查厂商驱动、端口占用、设备管理器和连接参数。
+源码运行时执行 `uv sync --extra hardware`；发布包已经带上这些驱动库，缺哪个用 `testsystem --check` 能看出来。再检查厂商驱动（PCAN、SEGGER J-Link Software 等）、端口占用、设备管理器和连接参数；Linux 上串口设备要在 `dialout` 组里（`install.sh` 已处理）。
 
 ### MES 失败但报告存在
 

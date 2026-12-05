@@ -1,0 +1,25 @@
+# Pilot 生产测试系统运行配置（示例）。
+#
+# 用法：复制一份，改名为 testsystem.conf，放在程序（testsystem / testsystem.exe）同一个目录；
+# Linux 用 install.sh 安装时，配置文件在 /etc/testsystem/testsystem.conf。
+# 改完重启服务生效。命令行参数和环境变量（TESTSYSTEM_HOST / TESTSYSTEM_PORT / TESTSYSTEM_DATA_DIR …）
+# 仍然有效，优先级：命令行 > 环境变量 > 本文件 > 默认值。
+
+[server]
+# 监听地址：0.0.0.0 = 局域网里的其他电脑也能用浏览器访问；127.0.0.1 = 只限本机
+host = "0.0.0.0"
+port = 8000
+
+[paths]
+# 数据目录（数据库、固件仓、备份、日志都在这里）。
+# 相对路径按本配置文件所在目录算；Windows 下保持 "data" 就是程序目录下的 data\，
+# Linux 服务器安装脚本会把它设成 /var/lib/testsystem。换到别的盘时填绝对路径，如 "D:/PilotData"。
+data_dir = "data"
+
+[security]
+# 通过 HTTPS（反向代理）访问时改成 true，会话 Cookie 才会带 Secure 标记；纯 HTTP 内网保持 false
+secure_cookie = false
+
+[log]
+# debug / info / warning / error；日志文件在 <数据目录>/logs/testsystem.log（5 MB 一份，保留 5 份）
+level = "info"

@@ -16,6 +16,7 @@ def isolated_api(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "database", database)
     monkeypatch.setattr(app_module.executor, "db", database)
     monkeypatch.setattr(app_module.auth_service, "db", database)
+    app_module.auth_service._login_hints = None  # 登录页提示的缓存不跨测试
     return database
 
 
@@ -66,6 +67,23 @@ def test_authentication_and_role_permissions(isolated_api: Database) -> None:
     assert login_response.status_code == 401
 
 
+def test_api_docs_require_login(isolated_api: Database) -> None:
+    """交互式接口文档和 OpenAPI 清单不在 /api 下，但会公开全部接口结构：未登录 401，登录后可看。"""
+    anonymous = TestClient(app_module.app)
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        response = anonymous.get(path)
+        assert response.status_code == 401, path
+        assert response.json()["detail"] == "登录后才能查看接口文档"
+    # 页面本身和健康检查不受影响
+    assert anonymous.get("/").status_code == 200
+    assert anonymous.get("/api/health").status_code == 200
+    client = TestClient(app_module.app)
+    login(client, "operator", "operator123")
+    assert client.get("/docs").status_code == 200
+    schema = client.get("/openapi.json").json()
+    assert "/api/scripts" in schema["paths"]
+
+
 def test_operator_can_complete_test_but_cannot_upload(isolated_api: Database) -> None:
     client = TestClient(app_module.app)
     login(client, "operator", "operator123")
@@ -100,8 +118,9 @@ def test_engineer_role_and_feature_assignment(isolated_api: Database) -> None:
     login(admin, "admin", "admin123")
 
     catalog = admin.get("/api/auth/features").json()
-    assert {item["key"] for item in catalog["features"]} >= {"production", "scripts", "mes", "reports"}
-    assert catalog["role_defaults"]["operator"] == ["production", "reports"]
+    assert {item["key"] for item in catalog["features"]} >= {"production", "scripts", "mes", "reports", "aging"}
+    # 操作工与工程师的默认功能都含老化测试（产线执行类功能）
+    assert catalog["role_defaults"]["operator"] == ["production", "reports", "aging"]
 
     created = admin.post("/api/auth/users", json={
         "username": "eng1",
@@ -110,7 +129,9 @@ def test_engineer_role_and_feature_assignment(isolated_api: Database) -> None:
         "password": "engineer123",
     })
     assert created.status_code == 201, created.text
-    assert set(created.json()["features"]) == {"production", "reports", "scripts", "protocols", "manual", "firmware"}
+    assert set(created.json()["features"]) == {
+        "production", "reports", "aging", "scripts", "protocols", "manual", "firmware",
+    }
 
     engineer = TestClient(app_module.app)
     login(engineer, "eng1", "engineer123")
@@ -217,3 +238,38 @@ def test_service_restart_invalidates_all_sessions(isolated_api: Database) -> Non
     # 重新登录后签发的新 Cookie 正常工作
     login(client, "admin", "admin123")
     assert client.get("/api/auth/me").status_code == 200
+
+
+def test_login_hints_only_while_default_password(isolated_api: Database) -> None:
+    """登录页提示只在默认账号还用初始密码时出现；改密后消失。仍用初始密码登录的响应带提醒标记。"""
+    app_module.auth_service._login_hints = None  # 上一个测试可能留有缓存
+    anonymous = TestClient(app_module.app)
+    hints = anonymous.get("/api/auth/login-hints")
+    assert hints.status_code == 200, hints.text
+    payload = hints.json()
+    assert payload["quick_fill"] is True
+    assert [item["username"] for item in payload["accounts"]] == ["admin", "operator"]
+    assert payload["accounts"][0] == {
+        "username": "admin", "display_name": "系统管理员", "role": "admin", "password": "admin123",
+    }
+
+    response = anonymous.post("/api/auth/login", json={"username": "operator", "password": "operator123"})
+    assert response.status_code == 200, response.text
+    assert response.json()["user"]["default_password"] is True
+
+    admin = TestClient(app_module.app)
+    login(admin, "admin", "admin123")
+    assert admin.put("/api/auth/users/operator/password", json={"password": "newpass123"}).status_code == 200
+    payload = anonymous.get("/api/auth/login-hints").json()
+    assert payload["quick_fill"] is True
+    assert [item["username"] for item in payload["accounts"]] == ["admin"]
+
+    # 改过密码的账号：登录响应不再带提醒标记
+    changed = TestClient(app_module.app)
+    response = changed.post("/api/auth/login", json={"username": "operator", "password": "newpass123"})
+    assert response.status_code == 200, response.text
+    assert "default_password" not in response.json()["user"]
+
+    # 所有默认账号都改过密码：不再提示
+    assert admin.put("/api/auth/users/admin/password", json={"password": "admin-new-pass"}).status_code == 200
+    assert anonymous.get("/api/auth/login-hints").json() == {"quick_fill": False, "accounts": []}

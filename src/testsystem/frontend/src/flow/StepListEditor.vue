@@ -1,10 +1,12 @@
 <script setup lang="ts">
 /** 步骤列表编辑模式：以表单列表逐条编辑测试项/动作，适合不熟悉画布的操作。 */
 import { computed } from "vue";
+import { protocolLabel, protocolLabels, protocolTypes } from "../lib/constants";
 import { actionLabels } from "./types";
 import type { Action, FlowNode } from "./types";
 import { createAction, insertAction, moveStep, removeAction, removeStep, updateNode } from "./model";
 import ActionFields from "./ActionFields.vue";
+import CommItemPicker from "./CommItemPicker.vue";
 import TypeAdder from "./TypeAdder.vue";
 
 /** 步骤列表编辑器：与图形画布共享同一份草稿，所有编辑为不可变更新。 */
@@ -13,7 +15,7 @@ const emit = defineEmits<{ change: [draft: any] }>();
 
 const steps = computed<any[]>(() => props.draft?.steps || []);
 
-const protocolOptions = ["simulator", "serial", "can", "tcp", "modbus", "bluetooth", "wifi", "mqtt", "jlink", "carvera"];
+const protocolOptions = protocolTypes;
 
 function inputValue(event: Event): string {
   return (event.target as HTMLInputElement).value;
@@ -25,6 +27,12 @@ function updateStep(si: number, updater: (step: FlowNode) => FlowNode) {
 
 function updateStepField(si: number, key: string, value: unknown) {
   updateStep(si, (step) => ({ ...step, [key]: value }));
+}
+
+/** 切换通讯协议：原来选的通讯项是别的类型，不再适用，回到“默认”。 */
+function onProtocolChange(si: number, event: Event) {
+  const protocol = inputValue(event);
+  updateStep(si, (step) => ({ ...step, protocol, ...(step.comm ? { comm: "" } : {}) }));
 }
 
 function updateAction(si: number, ai: number, updated: Action) {
@@ -64,7 +72,7 @@ function actionsOf(step: any): any[] {
       <div class="step-header">
         <span class="step-number">{{ si + 1 }}</span>
         <strong>{{ step.name }}</strong>
-        <span class="step-protocol-label">{{ step.protocol }}</span>
+        <span class="step-protocol-label">{{ protocolLabel(step.protocol) }}</span>
         <div class="step-order">
           <button class="icon-button" title="上移" :disabled="si === 0" @click="move(si, -1)">↑</button>
           <button class="icon-button" title="下移" :disabled="si === steps.length - 1" @click="move(si, 1)">↓</button>
@@ -76,8 +84,8 @@ function actionsOf(step: any): any[] {
         <div class="field"><label>测试项名称</label><input :value="step.name" @input="updateStepField(si, 'name', inputValue($event))"></div>
         <div class="field">
           <label>通讯协议</label>
-          <select :value="step.protocol" @change="updateStepField(si, 'protocol', inputValue($event))">
-            <option v-for="protocol in protocolOptions" :key="protocol" :value="protocol">{{ protocol }}</option>
+          <select :value="step.protocol" @change="onProtocolChange(si, $event)">
+            <option v-for="protocol in protocolOptions" :key="protocol" :value="protocol">{{ protocolLabels[protocol] }}</option>
           </select>
         </div>
         <div class="field"><label>超时 ms</label><input type="number" :value="step.timeout_ms" @input="updateStepField(si, 'timeout_ms', Number(inputValue($event)))"></div>
@@ -88,6 +96,9 @@ function actionsOf(step: any): any[] {
             <option value="stop">停止后续</option><option value="continue">继续测试</option>
           </select>
         </div>
+      </div>
+      <div class="step-comm">
+        <CommItemPicker :protocol="step.protocol" :comm="step.comm" @change="(comm) => updateStepField(si, 'comm', comm)" />
       </div>
       <div class="actions-label">
         <strong>逻辑动作（依次执行）</strong>
@@ -116,6 +127,8 @@ function actionsOf(step: any): any[] {
 .step-protocol-label { padding: 2px 8px; border-radius: 5px; background: var(--surface-3); color: var(--text-2); font: 11px var(--mono); }
 .step-order { display: flex; gap: 4px; }
 .step-fields { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; padding: 12px 14px; }
+.step-comm { padding: 0 14px 4px; }
+.step-comm .comm-picker { max-width: 520px; }
 .actions-label { padding: 0 14px 8px; }
 .actions-label strong { font-size: 12px; color: var(--text-2); }
 .action-list { display: flex; flex-direction: column; gap: 10px; padding: 0 14px 14px; }

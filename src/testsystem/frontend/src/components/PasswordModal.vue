@@ -1,7 +1,8 @@
 <script setup lang="ts">
-/** 修改密码弹窗：当前用户自助改密，成功后后端会使旧会话失效。 */
+/** 修改密码弹窗：当前用户自助改密（需验证当前密码），成功后去掉“初始密码”提醒。 */
 import { reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
+import { markPasswordChanged } from "../stores/session";
 import { modals } from "../stores/modals";
 import { toast } from "../stores/toast";
 import AppModal from "./AppModal.vue";
@@ -10,16 +11,22 @@ import AppModal from "./AppModal.vue";
 const form = reactive({ current: "", next: "", confirm: "" });
 const submitting = ref(false);
 
+function close() {
+  modals.passwordOpen = false;
+}
+
 watch(() => modals.passwordOpen, (open) => {
   if (open) { form.current = ""; form.next = ""; form.confirm = ""; }
 });
 
 async function submit() {
+  if (submitting.value) return;
   if (form.next !== form.confirm) { toast("两次输入的新密码不一致", "error"); return; }
   submitting.value = true;
   try {
     await api("/api/auth/password", { method: "POST", body: { current_password: form.current, new_password: form.next } });
-    modals.passwordOpen = false;
+    markPasswordChanged();
+    close();
     toast("密码已更新", "success");
   } catch (error) {
     toast((error as Error).message, "error");
@@ -30,23 +37,28 @@ async function submit() {
 </script>
 
 <template>
-  <AppModal :open="modals.passwordOpen" width="440px" @close="modals.passwordOpen = false">
-    <div class="card-header">
-      <div><span class="eyebrow">ACCOUNT SECURITY</span><h2>修改我的密码</h2></div>
-      <button class="modal-close" aria-label="关闭" @click="modals.passwordOpen = false">×</button>
-    </div>
-    <form class="password-form" @submit.prevent="submit">
-      <div class="field"><label for="current-password">当前密码</label><input id="current-password" v-model="form.current" type="password" autocomplete="current-password" required></div>
-      <div class="field"><label for="new-own-password">新密码</label><input id="new-own-password" v-model="form.next" type="password" autocomplete="new-password" minlength="8" placeholder="8~128 位" required></div>
-      <div class="field"><label for="confirm-own-password">确认新密码</label><input id="confirm-own-password" v-model="form.confirm" type="password" autocomplete="new-password" minlength="8" required></div>
-      <div class="form-actions">
-        <button class="btn btn-primary" type="submit" :disabled="submitting">保存新密码</button>
-        <button class="btn btn-ghost" type="button" @click="modals.passwordOpen = false">取消</button>
+  <AppModal :open="modals.passwordOpen" title="修改我的密码" eyebrow="ACCOUNT SECURITY" width="440px" @close="close">
+    <form id="password-form" class="password-form" @submit.prevent="submit">
+      <div class="field">
+        <label for="current-password">当前密码</label>
+        <input id="current-password" v-model="form.current" type="password" autocomplete="current-password" required>
+      </div>
+      <div class="field">
+        <label for="new-own-password">新密码</label>
+        <input id="new-own-password" v-model="form.next" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="8~128 位" required>
+      </div>
+      <div class="field">
+        <label for="confirm-own-password">确认新密码</label>
+        <input id="confirm-own-password" v-model="form.confirm" type="password" autocomplete="new-password" minlength="8" required>
       </div>
     </form>
+    <template #footer>
+      <button class="btn btn-ghost" type="button" @click="close">取消</button>
+      <button class="btn btn-primary" type="submit" form="password-form" :disabled="submitting">{{ submitting ? "保存中…" : "保存新密码" }}</button>
+    </template>
   </AppModal>
 </template>
 
 <style scoped>
-.password-form { display: flex; flex-direction: column; gap: 13px; padding: 16px 18px 18px; }
+.password-form { display: flex; flex-direction: column; gap: 13px; }
 </style>

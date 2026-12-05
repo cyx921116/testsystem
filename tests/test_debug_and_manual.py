@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 import types
 
@@ -355,6 +356,103 @@ def test_debug_stop_aborts_run(admin: TestClient) -> None:
 def test_debug_command_rejected_when_not_paused(admin: TestClient) -> None:
     response = admin.post("/api/test-runs/run_missing/debug", json={"command": "step"})
     assert response.status_code == 409
+
+
+def test_debug_command_during_handoff_is_not_lost(admin: TestClient, monkeypatch) -> None:
+    """命令交接进行中不受理新命令。
+
+    执行线程取命令、清事件、解除暂停三步在同一把锁里做完。以前这三步不加锁：一条命令在“读完旧命令、
+    还没清事件”的空隙里被受理，它置起的事件随即被清掉——接口返回“已受理”，运行却永远停在下一个测试项，
+    而执行器只有一个工作线程，后面的测试都跟着排队。这里用“清事件很慢”的事件对象把这个空隙放大到必然出现。
+    """
+    class SlowClearEvent(threading.Event):
+        def clear(self) -> None:
+            time.sleep(0.15)  # 执行线程取完命令后卡在清事件上
+            super().clear()
+
+    executor = app_module.executor
+    session_class = sys.modules[type(executor).__module__]._DebugSession
+    original_init = session_class.__init__
+
+    def slow_init(self, breakpoints):
+        original_init(self, breakpoints)
+        self.event = SlowClearEvent()
+
+    monkeypatch.setattr(session_class, "__init__", slow_init)
+    script_id = create_script(admin, step_script())
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-HANDOFF-1", "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    assert run["debug"]["paused_at"] == "step1"
+    assert executor.debug_command(run["id"], "step") is True
+    time.sleep(0.05)  # 此刻执行线程已经取走 step，正卡在清事件上
+    assert executor.debug_command(run["id"], "continue") is False, "交接期间受理的命令会被清事件弄丢"
+    run = wait_debug_pause(admin, run["id"])
+    assert run["debug"]["paused_at"] == "step2" and run["items"][0]["status"] == "PASS"
+    assert executor.debug_command(run["id"], "continue") is True
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS" and all(item["status"] == "PASS" for item in run["items"])
+
+
+def test_debug_command_does_not_overwrite_pending_command(admin: TestClient) -> None:
+    """上一条命令还没被执行线程取走时，不接受新命令。
+
+    会话里只放得下一条命令：这时受理新命令等于让它把先到的覆盖掉，接口说“已受理”的那条不会被执行
+    （暂停后连点“单步”“继续”就会出现）。直接在会话上构造“暂停中且已有待执行命令”的状态，不依赖线程时序。
+    """
+    executor = app_module.executor
+    session = sys.modules[type(executor).__module__]._DebugSession([])
+    executor.debug_sessions["run_pending"] = session
+    try:
+        session.paused_at = "step1"
+        assert executor.debug_command("run_pending", "step") is True
+        assert executor.debug_command("run_pending", "continue") is False, "上一条还没被取走，新命令不能覆盖它"
+        # 执行线程取走命令、执行完这个测试项、停在下一个检查点之后，下一条命令才被受理
+        with executor._debug_lock:
+            session.paused_at = None
+            session.command = None
+            session.event.clear()
+        session.paused_at = "step2"
+        assert executor.debug_command("run_pending", "continue") is True
+    finally:
+        executor.debug_sessions.pop("run_pending", None)
+
+
+def test_paused_debug_session_occupies_station_and_can_be_found(admin: TestClient) -> None:
+    """调试暂停期间占着工位：扫码和开始测试都说清楚是谁占的，并且能找回这个调试会话。
+
+    调试暂停多久由调试的人决定，页面刷新后调试窗口里的运行 ID 就没了。以前扫码预检把它当成“活动运行”
+    交给执行台恢复（执行台显示的是别人的调试），开始测试只说“当前工位有测试正在执行”，除了重启服务没法解除。
+    """
+    script_id = create_script(admin, step_script())
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-LOCK-1", "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+
+    # 扫码预检：不能开始，原因里带上是谁占的；不把这个调试运行当成活动运行（执行台不恢复调试运行）
+    scan = admin.post("/api/test-runs/scan", json={"sn": "DBG-LOCK-2", "script_id": script_id}).json()
+    assert scan["can_start"] is False and scan["active_run_id"] is None
+    assert "单步调试" in scan["message"] and "DBG-LOCK-1" in scan["message"]
+    started = admin.post("/api/test-runs", json={"sn": "DBG-LOCK-2", "script_id": script_id})
+    assert started.status_code == 409
+    assert "单步调试" in started.json()["detail"] and "DBG-LOCK-1" in started.json()["detail"]
+
+    # 找回：管理员能查到；只有生产测试权限的操作工查不到
+    found = admin.get("/api/test-runs/debug-active")
+    assert found.status_code == 200
+    assert found.json()["id"] == run["id"] and found.json()["debug"]["paused"] is True
+    operator = TestClient(app_module.app)
+    login(operator, "operator", "operator123")
+    assert operator.get("/api/test-runs/debug-active").status_code == 403
+
+    # 中止后工位释放：查不到调试会话，同一工位可以开始正式测试
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"}).status_code == 200
+    wait_run_finished(admin, run["id"])
+    assert admin.get("/api/test-runs/debug-active").json() is None
+    scan = admin.post("/api/test-runs/scan", json={"sn": "DBG-LOCK-2", "script_id": script_id}).json()
+    assert scan["can_start"] is True, scan
 
 
 def test_debug_follows_script_bound_station(admin: TestClient) -> None:

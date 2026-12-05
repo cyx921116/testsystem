@@ -6,10 +6,14 @@ import { reactive } from "vue";
 import { api } from "../lib/api";
 import type { User } from "../lib/types";
 
+const DEFAULT_PASSWORD_KEY = "pilot.defaultPassword";
+
 /** 登录会话：user 为当前登录用户；probed 标记启动时的会话探测已完成（路由守卫等待它）。 */
 export const session = reactive({
   user: null as User | null,
   probed: false,
+  /** 当前账号仍在使用初始密码：登录时由后端标记，刷新页面后从 sessionStorage 恢复 */
+  defaultPassword: sessionStorage.getItem(DEFAULT_PASSWORD_KEY) === "1",
 });
 
 /** 启动时用已有 Cookie 会话恢复登录（/api/auth/me）。 */
@@ -27,11 +31,20 @@ export async function probeSession() {
 export async function login(username: string, password: string) {
   const result = await api<{ user: User }>("/api/auth/login", { method: "POST", body: { username, password } });
   session.user = result.user;
+  session.defaultPassword = Boolean(result.user.default_password);
+  sessionStorage.setItem(DEFAULT_PASSWORD_KEY, session.defaultPassword ? "1" : "0");
 }
 
 export async function logout() {
   try { await api("/api/auth/logout", { method: "POST" }); } catch { /* 忽略登出请求失败 */ }
   session.user = null;
+  markPasswordChanged();
+}
+
+/** 改密成功后调用：去掉“仍在使用初始密码”的提醒。 */
+export function markPasswordChanged() {
+  session.defaultPassword = false;
+  sessionStorage.removeItem(DEFAULT_PASSWORD_KEY);
 }
 
 /** 当前用户是否拥有某功能：管理员恒有；其余角色按管理员分配的功能列表（后端逐请求裁决，此处仅控制导航可见性）。 */

@@ -8,7 +8,7 @@ export type NodeType = "test" | "condition" | "parallel" | "loop" | "subflow";
 /** 路径：从流程定义根到目标值的键/下标序列（不可变更新用）。 */
 export type Path = Array<string | number>;
 
-/** 动作（request/send/receive/execute/set/assert/sleep/flash/print），字段随类型而异。 */
+/** 动作（request/send/receive/execute/set/extract/assert/sleep/flash/print），字段随类型而异。 */
 export interface Action {
   type: string;
   [key: string]: unknown;
@@ -28,7 +28,10 @@ export interface FlowNode {
   type: NodeType;
   on_fail: "stop" | "continue";
   // test 节点
+  /** 通讯协议类型（serial、can…）。 */
   protocol?: string;
+  /** 选用的通讯项名字（通讯配置页里同一类型可建多个，如 serial_2）；不填 = 用该协议的内置项。 */
+  comm?: string;
   timeout_ms?: number;
   retries?: number;
   actions?: Action[];
@@ -99,6 +102,7 @@ export const actionLabels: Record<string, string> = {
   receive: "等待接收",
   execute: "设备操作",
   set: "设置变量",
+  extract: "文本提数",
   assert: "结果断言",
   sleep: "延时等待",
   flash: "固件烧录",

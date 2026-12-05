@@ -1,6 +1,9 @@
 /**
  * 路由与主导航定义：navItems 同时驱动侧边栏导航与 hash 路由注册；
  * 全局守卫负责会话探测、登录重定向与按角色/功能键的访问控制。
+ *
+ * 导航按使用场景分三组（group）：产线上天天用的“生产执行”、工程师维护用的“工程配置”、
+ * 管理员才看的“系统”；组内顺序即侧边栏顺序。
  */
 import { createRouter, createWebHashHistory } from "vue-router";
 import { hasFeature, probeSession, session } from "./stores/session";
@@ -13,7 +16,9 @@ import FirmwarePage from "./pages/FirmwarePage.vue";
 import MesPage from "./pages/MesPage.vue";
 import NoAccessPage from "./pages/NoAccessPage.vue";
 import ReportsPage from "./pages/ReportsPage.vue";
+import AgingPage from "./pages/AgingPage.vue";
 import UsersPage from "./pages/UsersPage.vue";
+import SettingsPage from "./pages/SettingsPage.vue";
 
 declare module "vue-router" {
   interface RouteMeta {
@@ -26,18 +31,41 @@ declare module "vue-router" {
   }
 }
 
-/** 主导航项：path 即 hash 路由，title/subtitle 显示在顶栏；feature 为所需功能键（管理员全量可见），
- *  adminOnly 仅账号权限页使用（功能分配不开放）。 */
-export const navItems = [
-  { path: "/", name: "production", title: "生产测试", subtitle: "扫描产品 SN，执行测试并绑定唯一报告", icon: "production", feature: "production", adminOnly: false },
-  { path: "/scripts", name: "scripts", title: "流程编排", subtitle: "低代码编辑测试逻辑，后端统一编译执行", icon: "scripts", feature: "scripts", adminOnly: false },
-  { path: "/protocols", name: "protocols", title: "通讯配置", subtitle: "管理串口、总线、网络与调试器连接，页底查看 Carvera 通讯日志", icon: "protocols", feature: "protocols", adminOnly: false },
-  { path: "/manual", name: "manual", title: "手动控制", subtitle: "Carvera 设备指令面板：状态监控与全部规约指令", icon: "manual", feature: "manual", adminOnly: false },
-  { path: "/firmware", name: "firmware", title: "固件烧录", subtitle: "登记固件入仓，选择烧录后端并验证连接", icon: "firmware", feature: "firmware", adminOnly: false },
-  { path: "/mes", name: "mes", title: "MES 集成", subtitle: "配置报告报文、接口与工位上传策略", icon: "mes", feature: "mes", adminOnly: false },
-  { path: "/reports", name: "reports", title: "报告中心", subtitle: "按 SN 追溯测试数据与 MES 上传状态", icon: "reports", feature: "reports", adminOnly: false },
-  { path: "/users", name: "users", title: "账号权限", subtitle: "管理登录账号、角色与功能分配", icon: "users", feature: "", adminOnly: true },
+/** 导航分组：键用于侧边栏分组渲染，label 为分组标题。 */
+export const navGroups = [
+  { key: "run", label: "生产执行" },
+  { key: "setup", label: "工程配置" },
+  { key: "system", label: "系统" },
 ] as const;
+export type NavGroupKey = (typeof navGroups)[number]["key"];
+
+/** 主导航项：path 即 hash 路由；feature 为所需功能键（管理员全量可见），
+ *  adminOnly 仅管理员可见（账号权限、系统设置），group 决定在侧边栏的哪个分组里。 */
+export const navItems = [
+  { path: "/", name: "production", title: "生产测试", subtitle: "扫描产品 SN，执行测试并生成报告", icon: "production", feature: "production", adminOnly: false, group: "run" },
+  { path: "/aging", name: "aging", title: "老化测试", subtitle: "多通道并行循环执行测试流程，逐通道监控与记录", icon: "aging", feature: "aging", adminOnly: false, group: "run" },
+  { path: "/reports", name: "reports", title: "报告中心", subtitle: "按 SN 追溯测试数据与 MES 上传状态", icon: "reports", feature: "reports", adminOnly: false, group: "run" },
+  { path: "/scripts", name: "scripts", title: "流程编排", subtitle: "低代码编辑测试逻辑，后端统一编译执行", icon: "scripts", feature: "scripts", adminOnly: false, group: "setup" },
+  { path: "/protocols", name: "protocols", title: "通讯配置", subtitle: "管理串口、总线、网络与调试器连接，页底查看 Carvera 通讯日志", icon: "protocols", feature: "protocols", adminOnly: false, group: "setup" },
+  { path: "/manual", name: "manual", title: "手动控制", subtitle: "Carvera 设备指令面板：状态监控与全部规约指令", icon: "manual", feature: "manual", adminOnly: false, group: "setup" },
+  { path: "/firmware", name: "firmware", title: "固件烧录", subtitle: "登记固件入仓，选择烧录后端并验证连接", icon: "firmware", feature: "firmware", adminOnly: false, group: "setup" },
+  { path: "/mes", name: "mes", title: "MES 集成", subtitle: "配置报告报文与接口，维护产品/工站主数据", icon: "mes", feature: "mes", adminOnly: false, group: "system" },
+  { path: "/settings", name: "settings", title: "系统设置", subtitle: "工位策略、数据备份与操作日志", icon: "settings", feature: "", adminOnly: true, group: "system" },
+  { path: "/users", name: "users", title: "账号权限", subtitle: "管理登录账号、角色与功能分配", icon: "users", feature: "", adminOnly: true, group: "system" },
+] as const;
+
+const pageComponents = {
+  production: ProductionPage,
+  scripts: ScriptsPage,
+  protocols: ProtocolsPage,
+  manual: ManualPage,
+  firmware: FirmwarePage,
+  mes: MesPage,
+  reports: ReportsPage,
+  aging: AgingPage,
+  users: UsersPage,
+  settings: SettingsPage,
+} as const;
 
 export const router = createRouter({
   history: createWebHashHistory(),
@@ -45,7 +73,7 @@ export const router = createRouter({
     { path: "/login", component: LoginPage, meta: { public: true, title: "登录" } },
     ...navItems.map((item) => ({
       path: item.path,
-      component: { production: ProductionPage, scripts: ScriptsPage, protocols: ProtocolsPage, manual: ManualPage, firmware: FirmwarePage, mes: MesPage, reports: ReportsPage, users: UsersPage }[item.name],
+      component: pageComponents[item.name],
       meta: { title: item.title, subtitle: item.subtitle, feature: item.feature, adminOnly: item.adminOnly },
     })),
     // 登录成功但没有任何可见功能的账号的落点（守卫不再在 / 与 /login 之间来回重定向）

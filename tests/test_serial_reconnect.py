@@ -132,7 +132,6 @@ def test_carvera_release_fends_off_reconnect_midway(monkeypatch) -> None:
     """重连退避等待期间连接被释放：不再继续重开串口。"""
     import threading
 
-    release_now = threading.Event()
     monkeypatch.setattr(protocols_module._CarveraSerialIO, "RECONNECT_DELAYS", (0.05, 0.05, 0.05))
     protocol = CarveraProtocol({"transport": "serial", "port": "COM5", "baudrate": 115200})
     protocol.send("$X")

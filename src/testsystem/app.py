@@ -2,39 +2,55 @@
 
 路由分组：
 - /api/auth/*        登录、会话与账号管理（auth.py 提供路由，此处统一鉴权）
-- /api/scripts*      测试流程的编译、保存、停用（保存即固化版本）
+- /api/scripts*      测试流程的编译、保存、停用（保存即固化版本）；Excel 表格导入与模板下载
 - /api/protocols*    通讯协议配置与连接测试
 - /api/firmware*     固件仓登记/上传/校验；/api/flashers 烧录后端
 - /api/settings      工位策略；/api/mes/* MES 配置、报文预览与主数据同步维护
 - /api/test-runs*    扫码预检、开始测试、运行状态轮询（生产执行核心）
-- /api/reports*      报告查询、下载、MES 上传与上传日志
+- /api/reports*      报告查询、下载、MES 上传、回收站（删除/恢复/彻底删除，仅管理员）
+- /api/aging*        老化测试：多通道并行循环执行流程，每个通道一个子进程（aging.py）
+- /api/backup*       数据备份（创建、列表、下载、删除）；/api/maintenance 立即清理过期记录
+- /api/audit-logs    操作日志（仅管理员）
 
 鉴权模型：除健康检查与登录外的 /api 请求都经过 authenticate_request 中间件；
 操作工只放行生产必需的只读接口与扫码/开始测试，其余写操作要求管理员。
+
+跨功能的协作：
+- 通讯资源（串口/设备）同一时刻只能被一方使用：生产测试、单步调试、手动控制在服务进程里登记
+  （comm_resources.RESOURCES），老化通道由 aging_manager 统计；建连前互相检查并给出“谁占着”的提示；
+- 关键操作写入操作日志（audit.AuditMiddleware 挂在认证中间件内侧，记录所有写请求）。
 """
 from __future__ import annotations
 
+import csv
+import functools
+import io
 import json
 import os
 import re
 import sqlite3
 import string
-import sys
 import tempfile
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .aging import AgingError, AgingManager
+from .audit import AuditLog, AuditMiddleware
 from .auth import SESSION_COOKIE, AuthService, create_auth_router
+from .backup import BackupError, BackupManager
 from .carvera import COMM_LOG
-from .compiler import ScriptValidationError, SUPPORTED_PROTOCOLS, compile_script
-from .data_codec import DataCodecError, validate_codec_config
+from .comm_resources import RESOURCES, resource_key, resource_label
+from .compiler import ScriptValidationError, compile_script, iter_test_nodes
+from .config import static_dir
+from .data_codec import DataCodecError, build_frame, validate_codec_config
 from .database import DEFAULT_FLASHER_CONFIG, DEFAULT_MES_CONFIG, DEFAULT_SETTINGS, Database
 from .executor import TestExecutor
 from .flasher import (
@@ -46,34 +62,60 @@ from .flasher import (
     load_firmware_index,
     register_firmware,
 )
+from .flow_table import FlowTableError, import_table, template_workbook
+from .maintenance import Maintenance
 from .mes import MESUploadError, MESUploadInProgress, MESUploader, build_payload
 from .mes_master import MESMasterConflictError, MESMasterData, MESMasterError, MESMasterMissingError, MESSyncError
-from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
-from .protocols import ProtocolError, create_protocol, discover_carvera_devices, protocol_catalog
-from .utils import json_dumps, new_id, utc_now
-
+from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS, describe_comm_config
+from .protocols import ProtocolError, create_protocol, discover_carvera_devices, protocol_type_info
+from .utils import (
+    attachment_headers,
+    json_dumps,
+    local_date_bounds_utc,
+    local_day_bounds_utc,
+    local_time_text,
+    new_id,
+    regex_backtracking_risk,
+    utc_now,
+    utc_time_before_days,
+)
+from .version import APP_VERSION
 
 database = Database()
 executor = TestExecutor(database)
 auth_service = AuthService(database)
+aging_manager = AgingManager(database)
+# 下面三个都通过函数在用到时才取数据库对象（测试里会整体替换 database，这样它们始终跟着当前库走）
+audit_log = AuditLog(lambda: database)
+backups = BackupManager(lambda: database)
+maintenance = Maintenance(lambda: database, aging_manager, audit_log, backups)
+auth_service.audit_hook = audit_log.record
+# 运行结束（报告与 MES 上传都处理完）后释放它占住的串口/设备
+executor.on_finished = lambda run_id: RESOURCES.release(f"run:{run_id}")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期：启动时初始化数据库（建表/迁移/默认数据）并收尾中断的运行。"""
+    """应用生命周期：启动时初始化数据库（建表/迁移/默认数据）并收尾中断的运行；停止时收尾老化通道。"""
     database.initialize()
     database.recover_interrupted_runs()
+    aging_manager.start()
+    maintenance.start()
     yield
+    maintenance.stop()
+    aging_manager.shutdown()
     executor.shutdown()
 
 
 app = FastAPI(
     title="Pilot 生产测试系统",
     description="SN 追溯、低代码测试编排、多协议通讯与 MES 报告上传",
-    version="0.3.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 app.include_router(create_auth_router(auth_service))
+# 操作日志压在认证中间件内侧（先注册的在里层）：这样记录时能拿到已解析的登录用户
+app.add_middleware(AuditMiddleware, store=audit_log)
 
 
 # 接口 → 功能映射（自上而下首条命中生效）：
@@ -91,18 +133,28 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("GET", "/api/mes/products", None),
     ("GET", "/api/mes/stations", None),
     ("*", "/api/mes", frozenset({"mes"})),
-    # 扫码/开始/继续/单步调试：生产测试与流程编排（调试）共用
+    # 扫码/开始测试：生产测试与流程编排共用；单步调试的控制接口在处理函数里另外要求流程编排功能。
+    # 未结束的调试运行（流程编排页刷新后找回调试窗口）只有流程编排能查：这条要排在上面那条前面才生效（首条命中）
+    ("GET", "/api/test-runs/debug-active", frozenset({"scripts"})),
     ("*", "/api/test-runs", frozenset({"production", "scripts"})),
+    # 删除报告（移入回收站、彻底删除）与清空回收站、恢复报告：仅管理员。
+    # 恢复与清空没法用前缀单独放行，在处理函数里判断角色
+    ("DELETE", "/api/reports", frozenset()),
     ("POST", "/api/reports", frozenset({"mes"})),  # 报告重传 MES 属 MES 操作
     ("*", "/api/reports", frozenset({"production", "reports"})),
     ("*", "/api/manual/carvera/comm-log", frozenset({"manual", "protocols"})),
     ("*", "/api/manual", frozenset({"manual"})),
     ("*", "/api/protocols/carvera/files", frozenset({"manual", "scripts", "protocols"})),
     ("*", "/api/protocols", frozenset({"protocols"})),
+    # 通讯项摘要给流程编辑器用（只读、不含密码）；帧预览由流程编排的动作编辑器调用
+    ("GET", "/api/comm-items", frozenset({"scripts", "protocols"})),
+    ("POST", "/api/comm/frame-preview", frozenset({"scripts"})),
     ("GET", "/api/local-files", frozenset({"manual", "scripts", "firmware", "protocols"})),
     ("*", "/api/firmware", frozenset({"firmware"})),
     ("*", "/api/flasher", frozenset({"firmware"})),
     ("*", "/api/flashers", frozenset({"firmware"})),
+    # 老化测试：任务、通道的启动/停止与记录导出（扫码/不扫码都在这个功能里）
+    ("*", "/api/aging", frozenset({"aging"})),
 )
 
 
@@ -116,11 +168,20 @@ def _required_features(method: str, path: str) -> frozenset[str] | None:
     return frozenset()
 
 
+#: 不需要登录的接口：健康检查（启动器探测）、登录/登出、登录页的初始账号提示
+_PUBLIC_API_PATHS = frozenset({"/api/health", "/api/auth/login", "/api/auth/logout", "/api/auth/login-hints"})
+
+#: 交互式接口文档与 OpenAPI 清单不在 /api 下，但会把全部接口结构公开出去：同样要求登录
+_DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
+
+
 @app.middleware("http")
 async def authenticate_request(request: Request, call_next: Any) -> Any:
     """认证与授权中间件：解析会话 Cookie，未登录 401，无功能权限 403。"""
     path = request.url.path
-    if not (path == "/api" or path.startswith("/api/")) or path in {"/api/health", "/api/auth/login", "/api/auth/logout"}:
+    if not (path == "/api" or path.startswith("/api/")) or path in _PUBLIC_API_PATHS:
+        if path in _DOCS_PATHS and auth_service.user_from_token(request.cookies.get(SESSION_COOKIE)) is None:
+            return JSONResponse(status_code=401, content={"detail": "登录后才能查看接口文档"})
         return await call_next(request)
     user = auth_service.user_from_token(request.cookies.get(SESSION_COOKIE))
     if user is None:
@@ -129,8 +190,23 @@ async def authenticate_request(request: Request, call_next: Any) -> Any:
     if user["role"] != "admin":
         required = _required_features(request.method, path)
         if required is not None and not required.intersection(user["features"]):
+            # 越权尝试留痕：谁想动没权限的功能（被拒的请求到不了里层的操作日志中间件，这里直接记）
+            client = request.client or (None,)
+            audit_log.record(
+                action="越权访问（已拒绝）", username=user["username"], role=user["role"],
+                ip=client[0] or "", target=f"{request.method} {path}", status_code=403, success=False,
+            )
             return JSONResponse(status_code=403, content={"detail": "没有该功能的访问权限，请联系管理员分配"})
     return await call_next(request)
+
+
+# ---- SN 正则的安全护栏 ----
+
+
+def _sn_pattern_risk(pattern: str) -> str:
+    """SN 规则里有没有会让扫码接口长时间卡住的写法（嵌套的可变长度重复，如 ``(a+)+$``）；返回空串表示没问题。"""
+    risk = regex_backtracking_risk(pattern)
+    return f"SN 规则里{risk}（例如 (a+)+），遇到不匹配的输入会长时间卡住，请简化写法" if risk else ""
 
 
 class ScriptPayload(BaseModel):
@@ -160,13 +236,40 @@ class ConfigPayload(BaseModel):
     config: dict[str, Any]
 
 
+class CommItemCreatePayload(BaseModel):
+    """新建自定义通讯项：protocol 为协议类型（serial、can…），label 为显示名（如“串口-主板”）。"""
+
+    protocol: str = Field(min_length=1, max_length=32)
+    label: str = Field(min_length=1, max_length=40)
+
+
+class CommItemLabelPayload(BaseModel):
+    """修改通讯项显示名。"""
+
+    label: str = Field(min_length=1, max_length=40)
+
+
+class FramePreviewPayload(BaseModel):
+    """结构化帧预览请求：frame 为字段表（与动作里的 frame 相同），variables 为示例变量值（如 {"cmd": 1}）。"""
+
+    frame: dict[str, Any]
+    variables: dict[str, Any] = {}
+
+
 class SettingsPayload(BaseModel):
-    """系统设置请求体：工位号、操作员、SN 校验正则、自动上传开关与最大复测次数。"""
-    station_id: str = Field(min_length=1, max_length=64)
-    operator: str = Field(min_length=1, max_length=64)
-    sn_pattern: str = Field(min_length=1, max_length=500)
-    auto_upload: bool = False
-    max_retests: int = Field(default=3, ge=0, le=20)
+    """系统设置请求体：所有项都可选，没传的保持原值（工位策略表单和备份策略表单各提交自己那一部分）。"""
+
+    station_id: str | None = Field(default=None, min_length=1, max_length=64)
+    operator: str | None = Field(default=None, min_length=1, max_length=64)
+    sn_pattern: str | None = Field(default=None, min_length=1, max_length=500)
+    auto_upload: bool | None = None
+    max_retests: int | None = Field(default=None, ge=0, le=20)
+    auto_start: bool | None = None
+    aging_keep_days: int | None = Field(default=None, ge=0, le=3650)
+    auto_backup: bool | None = None
+    backup_interval_hours: int | None = Field(default=None, ge=1, le=720)
+    backup_keep: int | None = Field(default=None, ge=1, le=100)
+    audit_keep_days: int | None = Field(default=None, ge=0, le=3650)
 
 
 class FirmwareRegisterPayload(BaseModel):
@@ -196,6 +299,65 @@ class MasterItemPayload(BaseModel):
     line: str = Field(default="", max_length=200)
     station_type: str = Field(default="", max_length=200)
     enabled: bool | None = None
+
+
+class AgingConfigPayload(BaseModel):
+    """老化参数：扫码模式、循环间隔、运行时长/循环次数（0 = 不限）、失败处理、监控变量。"""
+
+    scan_mode: bool = True
+    interval_s: float = Field(default=5, ge=1, le=3600)
+    duration_minutes: int = Field(default=0, ge=0, le=525600)
+    max_cycles: int = Field(default=0, ge=0, le=100_000_000)
+    fail_policy: Literal["stop", "continue"] = "stop"
+    fail_limit: int = Field(default=0, ge=0, le=1_000_000)
+    metrics: list[str] = Field(default_factory=list, max_length=32)
+
+
+class AgingJobPayload(BaseModel):
+    """新建老化任务：名称、要循环执行的流程、通道数与老化参数。"""
+
+    name: str = Field(min_length=1, max_length=64)
+    script_id: int
+    channels: int = Field(default=4, ge=1, le=64)
+    config: AgingConfigPayload = Field(default_factory=AgingConfigPayload)
+
+
+class AgingJobPatchPayload(BaseModel):
+    """修改老化任务：名称与整套老化参数（对之后启动的通道生效）；不传的项保持不变。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    config: AgingConfigPayload | None = None
+
+
+class AgingChannelsPayload(BaseModel):
+    """给老化任务追加通道。"""
+
+    count: int = Field(default=1, ge=1, le=64)
+
+
+class AgingCommPayload(BaseModel):
+    """通道的通讯项映射：{流程里的通讯项名字: 本通道实际使用的通讯项名字}，留空表示不替换。"""
+
+    mapping: dict[str, str]
+
+
+class AgingSnPayload(BaseModel):
+    """通道绑定 SN / 扫码上通道。"""
+
+    sn: str = Field(min_length=1, max_length=128)
+
+
+def _aging_errors(handler: Any) -> Any:
+    """把老化业务错误转成 HTTP 状态码（422 参数不合法 / 404 不存在 / 409 状态冲突）。"""
+
+    @functools.wraps(handler)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return handler(*args, **kwargs)
+        except AgingError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
+
+    return wrapper
 
 
 def _script(row: sqlite3.Row) -> dict[str, Any]:
@@ -282,13 +444,65 @@ def _effective_max_retests(script: sqlite3.Row) -> int:
     return int(database.setting("max_retests", DEFAULT_SETTINGS["max_retests"]))
 
 
+# 复测次数按“有效的正式报告”累计（每个 SN 跨全部流程）：一次测试对应一份报告；
+# 服务重启被打断、报告生成失败的运行没有报告，不算这台产品的测试次数；进了回收站的报告也不算。
+_ATTEMPTS_SQL = "SELECT COUNT(*) AS count FROM reports WHERE sn = ? AND deleted_at IS NULL"
+_PASSED_SQL = "SELECT 1 FROM reports WHERE sn = ? AND status = 'PASS' AND deleted_at IS NULL LIMIT 1"
+
+
+def _flow_comm_names(definition: dict[str, Any]) -> list[str]:
+    """流程里各测试项引用的通讯项名字（没指定 comm 的就是该协议的内置项），去重并保持出现顺序。"""
+    names: list[str] = []
+    for node in iter_test_nodes(definition):
+        name = str(node.get("comm") or node.get("protocol") or "")
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _flow_resource_keys(definition: dict[str, Any]) -> list[str | None]:
+    """流程运行要独占的通讯资源标识（内置仿真器之类不独占的为 None）。"""
+    keys: list[str | None] = []
+    for name in _flow_comm_names(definition):
+        row = database.one("SELECT protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
+        if row is not None:
+            keys.append(resource_key(row["protocol"] or name, json.loads(row["config_json"])))
+    return keys
+
+
+def _resource_conflict(protocol_type: str, config: dict[str, Any]) -> str:
+    """一个通讯配置指向的资源当前是否被别人占着（老化通道 / 生产测试 / 手动控制）；占着时返回说明文字。"""
+    key = resource_key(protocol_type, config)
+    if not key:
+        return ""
+    holder = RESOURCES.holder(key) or aging_manager.occupied_resources().get(key)
+    return f"{resource_label(key)} 正被 {holder} 占用，请先停止后再试" if holder else ""
+
+
+def _flow_resource_conflict(definition: dict[str, Any]) -> str:
+    """流程要用的串口/设备是否正被老化通道、别的测试或手动控制占着；占着时返回说明文字。"""
+    occupied = aging_manager.occupied_resources()
+    for name in _flow_comm_names(definition):
+        row = database.one("SELECT label, protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
+        if row is None:
+            continue
+        key = resource_key(row["protocol"] or name, json.loads(row["config_json"]))
+        holder = (RESOURCES.holder(key) or occupied.get(key)) if key else None
+        if holder:
+            return f"{resource_label(key)}（通讯项「{row['label'] or name}」）正被 {holder} 占用，请等它结束或停止后再测"
+    return ""
+
+
 def _run(run_id: str) -> dict[str, Any]:
     """组装运行详情：运行状态 + 逐项结果 + 控制流轨迹 + 烧录记录 + 关联报告，供前端轮询。"""
     row = database.one("SELECT * FROM test_runs WHERE id = ?", (run_id,))
     if row is None:
         raise HTTPException(404, "测试运行记录不存在")
     items = database.all("SELECT * FROM test_items WHERE run_id = ? ORDER BY sequence", (run_id,))
-    report = database.one("SELECT id, report_no, mes_status FROM reports WHERE run_id = ?", (run_id,))
+    # 这次运行的报告进了回收站就不再带出（非管理员本来也看不到它）
+    report = database.one(
+        "SELECT id, report_no, mes_status FROM reports WHERE run_id = ? AND deleted_at IS NULL", (run_id,)
+    )
     controls = database.all("SELECT * FROM control_events WHERE run_id = ? ORDER BY id", (run_id,))
     flash_records = database.all("SELECT * FROM flash_records WHERE run_id = ? ORDER BY id", (run_id,))
     return {
@@ -365,6 +579,7 @@ def _report_list_item(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "report_no": row["report_no"],
+        "run_id": row["run_id"],
         "sn": row["sn"],
         "product_model": row["product_model"],
         "station": row["station"],
@@ -380,6 +595,8 @@ def _report_list_item(row: sqlite3.Row) -> dict[str, Any]:
         "mes_attempts": row["mes_attempts"],
         "mes_response": row["mes_response"],
         "uploaded_at": row["uploaded_at"],
+        "deleted_at": row["deleted_at"],
+        "deleted_by": row["deleted_by"],
     }
 
 
@@ -428,33 +645,82 @@ def _validate_mes_config(config: dict[str, Any]) -> None:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    """健康检查（免登录）：服务状态、当前时间与终端工站。"""
-    return {"status": "ok", "time": utc_now(), "station": database.setting("station_id")}
+    """健康检查（免登录）：服务标识（启动器据此分辨“已在运行”与“残留进程”）、状态、时间与终端工站。"""
+    return {
+        "status": "ok", "service": "testsystem", "version": APP_VERSION,
+        "time": utc_now(), "station": database.setting("station_id"),
+    }
+
+
+#: 失败项排行统计最近多少天
+FAIL_RANKING_DAYS = 7
+#: 失败项排行最多列几项
+FAIL_RANKING_LIMIT = 5
+
+
+def _fail_ranking(since: str) -> list[dict[str, Any]]:
+    """失败项排行：最近一段时间哪些测试项失败得最多，各涉及哪些产品型号。
+
+    汇总的是失败报告里的测试项；“前序测试失败，本项未执行”的项不算（它不是自己失败的）。
+    """
+    counter: dict[str, dict[str, Any]] = {}
+    for row in database.iter_rows(
+        "SELECT product_model, report_json FROM reports "
+        "WHERE deleted_at IS NULL AND status = 'FAIL' AND finished_at >= ?",
+        (since,),
+    ):
+        report = json.loads(row["report_json"])
+        for item in report.get("items") or []:
+            if item.get("status") != "FAIL" or "未执行" in str(item.get("message") or ""):
+                continue
+            name = str(item.get("name") or item.get("item_id") or "未命名测试项")
+            entry = counter.setdefault(name, {"name": name, "count": 0, "products": set()})
+            entry["count"] += 1
+            entry["products"].add(row["product_model"])
+    ranking = sorted(counter.values(), key=lambda entry: (-entry["count"], entry["name"]))[:FAIL_RANKING_LIMIT]
+    for entry in ranking:
+        entry["products"] = sorted(entry["products"])[:4]
+    return ranking
 
 
 @app.get("/api/dashboard")
 def dashboard() -> dict[str, Any]:
-    """生产页指标卡与最近报告：今日/累计测试、通过率、活动运行。"""
+    """生产页指标卡与最近报告：今日/累计测试、通过率、活动运行与失败项排行。
+
+    “今日”按本地日历日算：库里存的是 UTC 时间，直接截日期会把本地凌晨的测试算到前一天。
+    回收站里的报告不计入任何统计。
+    """
+    today_start, today_end = local_day_bounds_utc()
     totals = database.one(
         "SELECT COUNT(*) AS total, SUM(status = 'PASS') AS passed, SUM(status = 'FAIL') AS failed "
-        "FROM reports"
+        "FROM reports WHERE deleted_at IS NULL"
     )
     today = database.one(
-        "SELECT COUNT(*) AS total, SUM(status = 'PASS') AS passed FROM reports "
-        "WHERE substr(finished_at, 1, 10) = substr(?, 1, 10)",
-        (utc_now(),),
+        "SELECT COUNT(*) AS total, SUM(status = 'PASS') AS passed, SUM(status = 'FAIL') AS failed "
+        "FROM reports WHERE deleted_at IS NULL AND finished_at >= ? AND finished_at < ?",
+        (today_start, today_end),
     )
-    recent = database.all("SELECT * FROM reports ORDER BY finished_at DESC LIMIT 8")
-    active = database.one("SELECT id FROM test_runs WHERE status = 'RUNNING' ORDER BY started_at DESC LIMIT 1")
+    recent = database.all("SELECT * FROM reports WHERE deleted_at IS NULL ORDER BY finished_at DESC LIMIT 8")
+    # 单步调试不算“工位正在测试”（调试不占工位、也不会在执行台上恢复）
+    active = database.one(
+        "SELECT id FROM test_runs WHERE status = 'RUNNING' AND debug = 0 ORDER BY started_at DESC LIMIT 1"
+    )
+    total = totals["total"] or 0
+    today_total = today["total"] or 0
+    today_passed = today["passed"] or 0
     return {
-        "total": totals["total"] or 0,
+        "total": total,
         "passed": totals["passed"] or 0,
         "failed": totals["failed"] or 0,
-        "today": today["total"] or 0,
-        "today_passed": today["passed"] or 0,
-        "yield": round((totals["passed"] or 0) / totals["total"] * 100, 2) if totals["total"] else 0,
+        "today": today_total,
+        "today_passed": today_passed,
+        "today_failed": today["failed"] or 0,
+        "today_yield": round(today_passed / today_total * 100, 1) if today_total else None,
+        "yield": round((totals["passed"] or 0) / total * 100, 2) if total else 0,
         "active_run_id": active["id"] if active else None,
         "recent_reports": [_report_list_item(row) for row in recent],
+        "fail_ranking": _fail_ranking(utc_time_before_days(FAIL_RANKING_DAYS)),
+        "fail_ranking_days": FAIL_RANKING_DAYS,
     }
 
 
@@ -468,7 +734,7 @@ def list_scripts() -> list[dict[str, Any]]:
 def create_script(payload: ScriptPayload) -> dict[str, Any]:
     """新建流程：先编译校验，再校验产品/工站绑定（主数据非空时必须在主数据内）。"""
     try:
-        definition = compile_script(payload.definition)
+        definition = compile_script(payload.definition, _comm_item_types())
     except ScriptValidationError as exc:
         raise HTTPException(422, {"message": "脚本校验失败", "errors": exc.errors}) from exc
     station_code = _validate_script_binding(definition)
@@ -488,18 +754,59 @@ def create_script(payload: ScriptPayload) -> dict[str, Any]:
 def validate_script(payload: ScriptPayload) -> dict[str, Any]:
     """仅编译校验不保存：返回是否通过、错误列表或规范化后的定义。"""
     try:
-        compiled = compile_script(payload.definition)
+        compiled = compile_script(payload.definition, _comm_item_types())
     except ScriptValidationError as exc:
         return {"valid": False, "errors": exc.errors}
     return {"valid": True, "message": f"校验通过，共 {len(compiled['steps'])} 个测试项", "compiled": compiled}
 
 
+#: 上传的导入表格大小上限（流程表格通常只有几十 KB）
+MAX_IMPORT_TABLE_BYTES = 5 * 1024 * 1024
+
+
+def _comm_labels() -> dict[str, str]:
+    """通讯项显示名 → 名字：导入表格的「通讯项」列填显示名时据此换成名字（显示名重复时取先建的那个）。"""
+    return {row["label"]: row["name"] for row in database.all("SELECT name, label FROM protocol_configs") if row["label"]}
+
+
+@app.get("/api/scripts/import-table/template")
+def download_import_template() -> Response:
+    """下载 Excel 导入模板：示例行 + 流程信息 + 列说明；导入按同一套列定义解析。"""
+    try:
+        data = template_workbook()
+    except FlowTableError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=attachment_headers("测试流程导入模板.xlsx", "flow-table-template.xlsx"),
+    )
+
+
+@app.post("/api/scripts/import-table")
+async def import_flow_table(request: Request, sheet: str | None = Query(default=None, max_length=64)) -> dict[str, Any]:
+    """解析上传的 Excel 表格并转成流程定义（只解析和校验，不保存；保存走新建 / 更新流程接口）。
+
+    请求体是 .xlsx 文件的原始内容；sheet 指定要导入的工作表（不传取第一张流程表格）。
+    表格本身读不了返回 422；能读但有行错误时返回 200，errors 里逐条带 Excel 行号与列名。
+    """
+    data = await request.body()
+    if not data:
+        raise HTTPException(422, "上传的文件是空的")
+    if len(data) > MAX_IMPORT_TABLE_BYTES:
+        raise HTTPException(422, "表格文件超过 5 MB 上限")
+    try:
+        return import_table(data, sheet, comm_items=_comm_item_types(), comm_labels=_comm_labels())
+    except FlowTableError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @app.put("/api/scripts/{script_id}")
 def update_script(script_id: int, payload: ScriptPayload) -> dict[str, Any]:
     """更新流程：版本号 +1 并重新启用；历史报告仍引用各自的脚本快照。"""
-    current = _get_script(script_id, enabled_only=False)
+    _get_script(script_id, enabled_only=False)
     try:
-        definition = compile_script(payload.definition)
+        definition = compile_script(payload.definition, _comm_item_types())
     except ScriptValidationError as exc:
         raise HTTPException(422, {"message": "脚本校验失败", "errors": exc.errors}) from exc
     station_code = _validate_script_binding(definition, exclude_id=script_id)
@@ -526,40 +833,244 @@ def disable_script(script_id: int) -> dict[str, str]:
     return {"message": "脚本已停用，历史报告仍保留原脚本快照"}
 
 
+# ---- 通讯项（内置协议项 + 自定义通讯项）----
+
+#: 通讯项总数上限（内置 10 项 + 自定义项），防止误建过多
+MAX_COMM_ITEMS = 50
+
+
+def _comm_item_types() -> dict[str, str]:
+    """通讯项名字 → 协议类型；保存流程时据此校验测试项引用的通讯项存在且类型一致。"""
+    return {
+        row["name"]: row["protocol"] or row["name"]
+        for row in database.all("SELECT name, protocol FROM protocol_configs")
+    }
+
+
+#: 密码类字段在接口里的占位符：前端原样带回表示“不修改”
+SECRET_MASK = "••••••••"
+
+
+def _secret_fields(protocol_type: str) -> list[str]:
+    """协议配置里密码类的字段名（接口返回时打码，保存时遇到占位符就沿用库里的值）。"""
+    info = protocol_type_info(protocol_type)
+    return [field["key"] for field in (info["fields"] if info else []) if field.get("type") == "password"]
+
+
+def _mask_secrets(protocol_type: str, config: dict[str, Any]) -> dict[str, Any]:
+    """把密码类字段换成占位符（返回副本）：接口不再把 MQTT 之类的密码明文发给浏览器。"""
+    masked = dict(config)
+    for key in _secret_fields(protocol_type):
+        if masked.get(key):
+            masked[key] = SECRET_MASK
+    return masked
+
+
+def _restore_secrets(protocol_type: str, config: dict[str, Any], stored: dict[str, Any]) -> dict[str, Any]:
+    """提交上来的配置里密码字段仍是占位符的，换回库里已保存的值（返回副本）。"""
+    restored = dict(config)
+    for key in _secret_fields(protocol_type):
+        if restored.get(key) == SECRET_MASK:
+            restored[key] = stored.get(key, "")
+    return restored
+
+
+def _comm_item(row: sqlite3.Row) -> dict[str, Any]:
+    """把一行通讯项组装成接口返回：字段定义与驱动状态来自它所属的协议类型，并附上已保存的配置（密码打码）和摘要。"""
+    protocol_type = row["protocol"] or row["name"]
+    config = _mask_secrets(protocol_type, json.loads(row["config_json"]))
+    info = protocol_type_info(protocol_type)
+    summary = describe_comm_config(protocol_type, config)
+    if info is None:
+        # 类型已不受支持（例如旧版本的协议被移除）：仍然列出，便于改配置或删除
+        return {
+            "name": row["name"], "protocol": protocol_type, "protocol_label": protocol_type,
+            "label": row["label"] or row["name"], "builtin": False, "description": "该协议类型已不受支持",
+            "fields": [], "driver_available": False, "config": config, "summary": summary,
+        }
+    return {
+        "name": row["name"],
+        "protocol": protocol_type,
+        "protocol_label": info["label"],
+        "label": row["label"] or info["label"],
+        "builtin": row["name"] == protocol_type,
+        "description": info["description"],
+        "fields": info["fields"],
+        "driver_available": info["driver_available"],
+        "config": config,
+        "summary": summary,
+    }
+
+
 @app.get("/api/protocols")
 def get_protocols() -> list[dict[str, Any]]:
-    """协议目录（字段定义 + 驱动可用性）并附上已保存的连接配置。"""
-    configs = {row["name"]: json.loads(row["config_json"]) for row in database.all("SELECT * FROM protocol_configs")}
-    return [{**item, "config": configs.get(item["name"], {})} for item in protocol_catalog()]
+    """通讯项目录：内置协议项（名字即类型）+ 自定义通讯项，按创建顺序；每项带字段定义、驱动可用性与已保存配置。"""
+    return [_comm_item(row) for row in database.all("SELECT * FROM protocol_configs ORDER BY rowid")]
+
+
+@app.get("/api/comm-items")
+def list_comm_items() -> list[dict[str, Any]]:
+    """通讯项摘要（流程编辑器用）：名字、显示名、协议类型与“连接 / 下发 / 响应”三句话，不含原始配置。"""
+    items = []
+    for row in database.all("SELECT * FROM protocol_configs ORDER BY rowid"):
+        item = _comm_item(row)
+        items.append({
+            "name": item["name"],
+            "label": item["label"],
+            "protocol": item["protocol"],
+            "protocol_label": item["protocol_label"],
+            "builtin": item["builtin"],
+            "driver_available": item["driver_available"],
+            "summary": describe_comm_config(item["protocol"], item["config"]),
+        })
+    return items
+
+
+@app.post("/api/protocols", status_code=201)
+def create_comm_item(payload: CommItemCreatePayload) -> dict[str, Any]:
+    """新建自定义通讯项：配置从该协议类型的默认值开始；名字自动生成（如 serial_2），流程里按名字引用。"""
+    info = protocol_type_info(payload.protocol)
+    if info is None:
+        raise HTTPException(422, f"不支持的协议类型：{payload.protocol}")
+    label = payload.label.strip()
+    if not label:
+        raise HTTPException(422, "显示名不能为空")
+    rows = database.all("SELECT * FROM protocol_configs")
+    if len(rows) >= MAX_COMM_ITEMS:
+        raise HTTPException(422, f"通讯项最多 {MAX_COMM_ITEMS} 个")
+    if any((row["protocol"] or row["name"]) == payload.protocol and _comm_item(row)["label"] == label for row in rows):
+        raise HTTPException(409, f"{info['label']} 下已有名为“{label}”的通讯项")
+    used = {row["name"] for row in rows}
+    index = 2
+    while f"{payload.protocol}_{index}" in used:
+        index += 1
+    name = f"{payload.protocol}_{index}"
+    database.execute(
+        "INSERT INTO protocol_configs(name, config_json, updated_at, label, protocol) VALUES (?, ?, ?, ?, ?)",
+        (name, json_dumps(DEFAULT_PROTOCOL_CONFIGS[payload.protocol]), utc_now(), label, payload.protocol),
+    )
+    return _comm_item(database.one("SELECT * FROM protocol_configs WHERE name = ?", (name,)))
+
+
+@app.patch("/api/protocols/{name}")
+def rename_comm_item(name: str, payload: CommItemLabelPayload) -> dict[str, Any]:
+    """修改自定义通讯项的显示名（内置项的名字固定为协议名）；同一类型下显示名不能重复。"""
+    row = database.one("SELECT * FROM protocol_configs WHERE name = ?", (name,))
+    if row is None:
+        raise HTTPException(404, "通讯项不存在")
+    protocol_type = row["protocol"] or row["name"]
+    if protocol_type == name:
+        raise HTTPException(409, "内置通讯项不能改名")
+    label = payload.label.strip()
+    if not label:
+        raise HTTPException(422, "显示名不能为空")
+    for other in database.all("SELECT * FROM protocol_configs WHERE name <> ?", (name,)):
+        if (other["protocol"] or other["name"]) == protocol_type and _comm_item(other)["label"] == label:
+            raise HTTPException(409, "同一类型下已有同名的通讯项")
+    database.execute("UPDATE protocol_configs SET label = ?, updated_at = ? WHERE name = ?", (label, utc_now(), name))
+    return _comm_item(database.one("SELECT * FROM protocol_configs WHERE name = ?", (name,)))
+
+
+def _aging_jobs_using_comm(name: str) -> list[str]:
+    """引用了某个通讯项的老化任务名：流程快照里直接用到它，或某个通道的通讯项映射拿它顶替别的通讯项。"""
+    jobs: list[str] = []
+    for job in database.all("SELECT id, name, steps_json FROM aging_jobs ORDER BY created_at"):
+        steps = json.loads(job["steps_json"])
+        if any(str(step.get("comm") or step.get("protocol")) == name for step in steps):
+            jobs.append(job["name"])
+            continue
+        for channel in database.all("SELECT comm_json FROM aging_channels WHERE job_id = ?", (job["id"],)):
+            if name in (json.loads(channel["comm_json"] or "{}") or {}).values():
+                jobs.append(job["name"])
+                break
+    return jobs
+
+
+@app.delete("/api/protocols/{name}")
+def delete_comm_item(name: str) -> dict[str, Any]:
+    """删除自定义通讯项：内置项不能删；被启用中的流程或老化任务引用时拒绝，并列出引用它们。"""
+    row = database.one("SELECT * FROM protocol_configs WHERE name = ?", (name,))
+    if row is None:
+        raise HTTPException(404, "通讯项不存在")
+    if (row["protocol"] or row["name"]) == name:
+        raise HTTPException(409, "内置通讯项不能删除")
+    referencing = [
+        script["name"]
+        for script in database.all("SELECT name, definition_json FROM scripts WHERE enabled = 1")
+        if any(node.get("comm") == name for node in iter_test_nodes(json.loads(script["definition_json"])))
+    ]
+    if referencing:
+        shown = "、".join(referencing[:5]) + ("等" if len(referencing) > 5 else "")
+        raise HTTPException(409, {
+            "message": f"有 {len(referencing)} 个启用中的流程引用了通讯项“{row['label']}”，请先修改这些流程：{shown}",
+            "scripts": referencing,
+        })
+    # 老化任务保存的是流程快照，改流程不会跟着变；删掉它引用的通讯项，之后这个任务的通道就都启动不了
+    aging_jobs = _aging_jobs_using_comm(name)
+    if aging_jobs:
+        shown = "、".join(aging_jobs[:5]) + ("等" if len(aging_jobs) > 5 else "")
+        raise HTTPException(409, {
+            "message": f"有 {len(aging_jobs)} 个老化任务引用了通讯项“{row['label']}”，请先删除这些老化任务"
+                       f"或改用别的通讯项：{shown}",
+            "aging_jobs": aging_jobs,
+        })
+    database.execute("DELETE FROM protocol_configs WHERE name = ?", (name,))
+    return {"message": "通讯项已删除", "name": name}
+
+
+@app.post("/api/comm/frame-preview")
+def preview_frame(payload: FramePreviewPayload) -> dict[str, Any]:
+    """结构化帧预览：按字段表和示例变量试算，返回十六进制与字节数；算不出时返回原因（不是 422）。"""
+    try:
+        data = build_frame(payload.frame, payload.variables)
+    except (DataCodecError, TypeError, ValueError, KeyError) as exc:
+        return {"hex": "", "length": 0, "error": str(exc)}
+    return {"hex": data.hex(" ").upper(), "length": len(data), "error": ""}
 
 
 @app.put("/api/protocols/{name}")
 def save_protocol(name: str, payload: ConfigPayload) -> dict[str, Any]:
-    """保存协议连接配置（先过编解码预检）。"""
-    if name not in SUPPORTED_PROTOCOLS:
-        raise HTTPException(404, "通讯协议不存在")
+    """保存通讯项配置（先过编解码预检）；密码字段带占位符表示不修改。"""
+    row = database.one("SELECT protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
+    if row is None:
+        raise HTTPException(404, "通讯项不存在")
+    config = _restore_secrets(row["protocol"] or name, payload.config, json.loads(row["config_json"]))
     try:
-        validate_codec_config(payload.config)
+        validate_codec_config(config)
     except DataCodecError as exc:
         raise HTTPException(422, str(exc)) from exc
     database.execute(
-        "INSERT INTO protocol_configs(name, config_json, updated_at) VALUES (?, ?, ?) "
-        "ON CONFLICT(name) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at",
-        (name, json_dumps(payload.config), utc_now()),
+        "UPDATE protocol_configs SET config_json = ?, updated_at = ? WHERE name = ?",
+        (json_dumps(config), utc_now(), name),
     )
-    return {"message": "通讯配置已保存", "name": name, "config": payload.config}
+    return {"message": "通讯配置已保存", "name": name, "config": _mask_secrets(row["protocol"] or name, config)}
+
+
+def _resource_conflict(protocol_type: str, config: dict[str, Any]) -> str:
+    """通讯配置指向的资源当前是否被别人占着（老化通道 / 生产测试 / 手动控制）；占着时返回说明文字。"""
+    key = resource_key(protocol_type, config)
+    if not key:
+        return ""
+    holder = RESOURCES.holder(key) or aging_manager.occupied_resources().get(key)
+    return f"{resource_label(key)} 正被 {holder} 占用，请先停止后再试" if holder else ""
 
 
 @app.post("/api/protocols/{name}/test")
 def test_protocol(name: str, payload: ConfigPayload) -> dict[str, Any]:
-    """测试连接：用请求体中的配置即时建立连接验证（不要求先保存）。"""
-    if name not in SUPPORTED_PROTOCOLS:
-        raise HTTPException(404, "通讯协议不存在")
+    """测试连接：用请求体中的配置即时建立连接验证（不落库）；驱动按通讯项所属的协议类型创建。"""
+    row = database.one("SELECT protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
+    if row is None:
+        raise HTTPException(404, "通讯项不存在")
+    protocol_type = row["protocol"] or name
+    config = _restore_secrets(protocol_type, payload.config, json.loads(row["config_json"]))
     try:
-        validate_codec_config(payload.config)
+        validate_codec_config(config)
     except DataCodecError as exc:
         raise HTTPException(422, str(exc)) from exc
-    protocol = create_protocol(name, payload.config)
+    conflict = _resource_conflict(protocol_type, config)
+    if conflict:
+        raise HTTPException(409, f"无法测试连接：{conflict}")
+    protocol = create_protocol(protocol_type, config)
     try:
         return protocol.test_connection()
     except (ProtocolError, KeyError, ValueError) as exc:
@@ -575,6 +1086,8 @@ def test_protocol(name: str, payload: ConfigPayload) -> dict[str, Any]:
 
 _manual_lock = threading.Lock()
 _manual_session: dict[str, Any] = {"protocol": None, "config": None, "connected_at": None}
+#: 手动控制在资源占用登记里的名字
+MANUAL_OWNER = "manual"
 
 #: 手动控制未连接时指令接口的应答（HTTP 409）：前端据此回到“未连接”状态
 MANUAL_NOT_CONNECTED = "设备未连接：请先选择串口或 WiFi 并点击「连接」"
@@ -666,12 +1179,20 @@ class ManualExecutePayload(BaseModel):
 
 @app.post("/api/manual/carvera/connect")
 def manual_carvera_connect(payload: ManualConnectPayload) -> dict[str, Any]:
-    """连接设备（串口 / WiFi / 内置仿真）：已有连接先释放，再建连并查询一次状态验证。"""
+    """连接设备（串口 / WiFi / 内置仿真）：已有连接先释放，再建连并查询一次状态验证。
+
+    要连的串口/设备正被生产测试或老化通道占用时直接拒绝并说明是谁占着，
+    而不是等系统报“拒绝访问”。
+    """
     config = _manual_connect_config(payload)
     with _manual_lock:
+        conflict = _resource_conflict("carvera", config)
+        if conflict:
+            raise HTTPException(409, f"无法连接：{conflict}")
         previous = _manual_session["protocol"]
         _manual_session.update(protocol=None, config=None, connected_at=None)
         _release_protocol(previous)
+        RESOURCES.release(MANUAL_OWNER)
         protocol = None
         try:
             protocol = create_protocol("carvera", config)
@@ -680,6 +1201,7 @@ def manual_carvera_connect(payload: ManualConnectPayload) -> dict[str, Any]:
         except (ProtocolError, KeyError, ValueError, OSError) as exc:
             _release_protocol(protocol)  # 连不上就不能留着占串口
             raise HTTPException(422, f"连接失败：{exc}") from exc
+        RESOURCES.bind(MANUAL_OWNER, "手动控制", [resource_key("carvera", config)])
         _manual_session.update(protocol=protocol, config=config, connected_at=utc_now())
         state = _connection_snapshot()
     return {
@@ -698,6 +1220,7 @@ def manual_carvera_disconnect() -> dict[str, Any]:
         was_connected = protocol is not None
         _manual_session.update(protocol=None, config=None, connected_at=None)
         _release_protocol(protocol)
+        RESOURCES.release(MANUAL_OWNER)
         state = _connection_snapshot()
     return {"message": "已断开连接，串口已释放" if was_connected else "当前没有连接", "connection": state}
 
@@ -950,18 +1473,23 @@ def test_flasher(payload: FlasherConfigPayload) -> dict[str, Any]:
 
 @app.get("/api/settings")
 def get_settings() -> dict[str, Any]:
-    """读取工位策略（终端工站、默认操作员、SN 正则、自动上传、复测上限）。"""
+    """读取系统设置（终端工站、默认操作员、SN 正则、自动上传、复测上限、扫码即测、记录保留、自动备份）。"""
     return {key: database.setting(key, value) for key, value in DEFAULT_SETTINGS.items()}
 
 
 @app.put("/api/settings")
 def save_settings(payload: SettingsPayload) -> dict[str, Any]:
-    """保存工位策略（仅管理员）：SN 正则会先做编译校验。"""
-    try:
-        re.compile(payload.sn_pattern)
-    except re.error as exc:
-        raise HTTPException(422, f"SN 正则表达式无效：{exc}") from exc
-    for key, value in payload.model_dump().items():
+    """保存系统设置（仅管理员）：只改请求里带上的项；SN 正则先做编译校验，并拦下会灾难性回溯的写法。"""
+    changes = payload.model_dump(exclude_none=True)
+    if "sn_pattern" in changes:
+        try:
+            re.compile(changes["sn_pattern"])
+        except re.error as exc:
+            raise HTTPException(422, f"SN 正则表达式无效：{exc}") from exc
+        risk = _sn_pattern_risk(changes["sn_pattern"])
+        if risk:
+            raise HTTPException(422, risk)
+    for key, value in changes.items():
         database.save_setting(key, value.strip() if isinstance(value, str) else value)
     return get_settings()
 
@@ -982,8 +1510,10 @@ def save_mes_config(payload: ConfigPayload) -> dict[str, Any]:
 
 @app.get("/api/mes/preview")
 def preview_mes_payload() -> dict[str, Any]:
-    """报文预览：用最新报告（没有则用内置示例）渲染实际发送结构，不发起网络请求。"""
-    row = database.one("SELECT report_json FROM reports ORDER BY finished_at DESC LIMIT 1")
+    """报文预览：用最新一份报告（没有则用内置示例）渲染实际发送结构，不发起网络请求。"""
+    row = database.one(
+        "SELECT report_json FROM reports WHERE deleted_at IS NULL ORDER BY finished_at DESC LIMIT 1"
+    )
     if row:
         report = json.loads(row["report_json"])
     else:
@@ -1106,9 +1636,11 @@ def scan_sn(payload: SNPayload) -> dict[str, Any]:
 
     判定规则（对所有测试流程统一生效）：
     1. 已存在 PASS 报告 → 禁止重复测试；
-    2. 已完成次数（按 SN 跨全部流程累计 test_runs 中的 PASS/FAIL）达到
-       1 + 生效复测上限 → 禁止再测；失败数据全部保留，不会因复测被清除；
-    3. 本工位有正在执行的测试 → 提示等待。
+    2. 已完成次数（按 SN 跨全部流程累计的正式报告数）达到 1 + 生效复测上限 → 禁止再测；
+       失败数据全部保留，不会因复测被清除；
+    3. 本工位有正在执行的测试 → 提示等待；工位被暂停的单步调试占着时同样不能开始（提示里说明是谁占的，
+       但不把它当作活动运行交给执行台恢复——调试运行不属于执行台）；
+    4. 流程要用的串口/设备正被老化通道、手动控制占用 → 提示先停止。
     """
     sn = _validate_sn(payload.sn)
     script = _get_script(payload.script_id)
@@ -1119,30 +1651,31 @@ def scan_sn(payload: SNPayload) -> dict[str, Any]:
             "ON CONFLICT(sn) DO UPDATE SET product_model = excluded.product_model",
             (sn, script["product_model"], now),
         )
-    passed = database.one(
-        "SELECT id, report_no FROM reports WHERE sn = ? AND status = 'PASS' LIMIT 1", (sn,)
-    )
+    passed = database.one(_PASSED_SQL, (sn,))
     # 最新一份报告仅用于前端展示“查看已有报告”，不再作为能否复测的依据
     latest_report = database.one(
-        "SELECT id, report_no, status FROM reports WHERE sn = ? "
+        "SELECT id, report_no, status FROM reports WHERE sn = ? AND deleted_at IS NULL "
         "ORDER BY finished_at DESC, rowid DESC LIMIT 1",
         (sn,),
     )
+    station = _effective_station(payload.station)
     active = database.one(
-        "SELECT id, sn FROM test_runs WHERE status = 'RUNNING' AND station = ?",
-        (_effective_station(payload.station),),
+        "SELECT id, sn FROM test_runs WHERE status = 'RUNNING' AND station = ? AND debug = 0",
+        (station,),
+    )
+    # 同一工位最多一条 RUNNING（数据库唯一索引保证），所以“活动运行”和“暂停中的调试”至多有一个非空
+    debug_active = database.one(
+        "SELECT sn FROM test_runs WHERE status = 'RUNNING' AND station = ? AND debug = 1",
+        (station,),
     )
     max_retests = _effective_max_retests(script)
     max_attempts = 1 + max_retests
-    # 复测计数按 SN 跨全部测试流程累计：换流程、换脚本版本都不能绕过失败次数限制；
-    # 调试运行（debug=1）不计入次数
-    attempts = database.one(
-        "SELECT COUNT(*) AS count FROM test_runs WHERE sn = ? AND status IN ('PASS', 'FAIL') AND debug = 0", (sn,)
-    )["count"]
+    attempts = database.one(_ATTEMPTS_SQL, (sn,))["count"]
+    conflict = _flow_resource_conflict(json.loads(script["definition_json"]))
     result = {
         "sn": sn,
         "product_model": script["product_model"],
-        "can_start": passed is None and attempts < max_attempts and active is None,
+        "can_start": passed is None and attempts < max_attempts and active is None and debug_active is None and not conflict,
         "report": dict(latest_report) if latest_report else None,
         "active_run_id": active["id"] if active else None,
         "attempt": attempts + 1,
@@ -1155,6 +1688,13 @@ def scan_sn(payload: SNPayload) -> dict[str, Any]:
         result["message"] = f"该 SN 复测次数已用完（已测 {attempts}/{max_attempts} 次），禁止重复测试"
     elif active:
         result["message"] = f"工位正在测试 {active['sn']}，请等待完成"
+    elif debug_active:
+        result["message"] = (
+            f"工位被暂停的单步调试占着（{debug_active['sn']}），正式测试无法开始："
+            "请等调试结束，或请有流程编排权限的同事到流程编排页中止它"
+        )
+    elif conflict:
+        result["message"] = f"暂时不能开始测试：{conflict}"
     elif attempts > 0:
         result["message"] = f"该 SN 上次测试失败，允许复测（第 {attempts + 1}/{max_attempts} 次）"
     return result
@@ -1191,29 +1731,39 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
         raise HTTPException(409, f"该流程绑定工站 {script_station}，与所选测试工站 {station} 不一致，禁止执行")
     run_id = new_id("run")
     started_at = utc_now()
+    # 先查本次运行要用的串口/设备：被老化通道、别的测试或手动控制占着就直接说明是谁，不白跑一次失败的测试
+    owner = f"run:{run_id}"
+    debug_run = debug_breakpoints is not None
+    conflict = _flow_resource_conflict(definition) or RESOURCES.bind(
+        owner, f"{'单步调试' if debug_run else '生产测试'}（SN {sn}）", _flow_resource_keys(definition)
+    )
+    if conflict:
+        raise HTTPException(409, f"无法开始测试：{conflict}")
     try:
         with database.transaction() as connection:
             # 与扫码预检相同的规则在事务内复检，防止并发请求绕过限制：
-            # 1) 已有 PASS 报告禁止再测；2) 跨全部流程累计的失败/完成次数达到上限禁止再测。
+            # 1) 已有 PASS 报告禁止再测；2) 跨全部流程累计的正式报告数达到上限禁止再测。
             # 调试运行跳过这两条限制（开发联调不消耗复测次数），工位占用限制仍然生效。
-            if debug_breakpoints is None:
-                if connection.execute(
-                    "SELECT 1 FROM reports WHERE sn = ? AND status = 'PASS' LIMIT 1", (sn,)
-                ).fetchone():
+            if not debug_run:
+                if connection.execute(_PASSED_SQL, (sn,)).fetchone():
                     raise HTTPException(409, "该 SN 已测试合格，禁止重复测试")
                 max_attempts = 1 + _effective_max_retests(script)
-                attempts = connection.execute(
-                    "SELECT COUNT(*) AS count FROM test_runs WHERE sn = ? AND status IN ('PASS', 'FAIL') AND debug = 0",
-                    (sn,),
-                ).fetchone()["count"]
+                attempts = connection.execute(_ATTEMPTS_SQL, (sn,)).fetchone()["count"]
                 if attempts >= max_attempts:
                     raise HTTPException(409, f"该 SN 复测次数已用完（已测 {attempts}/{max_attempts} 次），禁止重复测试")
-            if connection.execute(
-                "SELECT 1 FROM test_runs WHERE station = ? AND status = 'RUNNING'", (station,)
-            ).fetchone():
+            blocking = connection.execute(
+                "SELECT sn, debug FROM test_runs WHERE station = ? AND status = 'RUNNING'", (station,)
+            ).fetchone()
+            if blocking is not None:
+                if blocking["debug"]:
+                    # 调试运行暂停多久由调试的人决定：说清楚是谁占着、去哪里解除，别让人对着“正在执行”干等
+                    raise HTTPException(
+                        409,
+                        f"当前工位有单步调试尚未结束（{blocking['sn']}），请先到流程编排的单步调试里继续运行或中止",
+                    )
                 raise HTTPException(409, "当前工位有测试正在执行")
             if connection.execute("SELECT 1 FROM products WHERE sn = ?", (sn,)).fetchone() is None:
-                if debug_breakpoints is None:
+                if not debug_run:
                     raise HTTPException(422, "请先扫描并绑定 SN，再开始测试")
                 connection.execute(
                     "INSERT INTO products(sn, product_model, first_seen_at) VALUES (?, ?, ?)",
@@ -1235,7 +1785,7 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                     script["definition_json"],
                     station,
                     operator,
-                    1 if debug_breakpoints is not None else 0,
+                    1 if debug_run else 0,
                     started_at,
                 ),
             )
@@ -1247,7 +1797,11 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                         (run_id, step["id"], step["id"], step["id"], step["name"], sequence),
                     )
     except sqlite3.IntegrityError as exc:
+        RESOURCES.release(owner)
         raise HTTPException(409, "SN 或工位状态冲突，请刷新后重试") from exc
+    except Exception:
+        RESOURCES.release(owner)
+        raise
     if debug_breakpoints is not None:
         # 先注册调试会话再提交执行，保证执行线程起步即进入暂停
         executor.start_debug(run_id, debug_breakpoints)
@@ -1264,6 +1818,20 @@ def active_run() -> dict[str, Any] | None:
     return _run(row["id"]) if row else None
 
 
+# 必须注册在 /api/test-runs/{run_id} 前面：否则 "debug-active" 会被当成运行 ID 去查
+@app.get("/api/test-runs/debug-active")
+def active_debug_run() -> dict[str, Any] | None:
+    """未结束的调试运行（流程编排页刷新后找回调试窗口用）；无则返回 null。
+
+    调试运行暂停多久由调试的人决定，期间一直占着工位：页面刷新、切换页面后调试窗口里的运行 ID 就没了，
+    没有这个接口就只剩重启服务一条路。权限在 _FEATURE_RULES 里限定为流程编排功能。
+    """
+    row = database.one(
+        "SELECT id FROM test_runs WHERE status = 'RUNNING' AND debug = 1 ORDER BY started_at DESC LIMIT 1"
+    )
+    return _run(row["id"]) if row else None
+
+
 @app.get("/api/test-runs/{run_id}")
 def get_run(run_id: str) -> dict[str, Any]:
     """运行详情（状态 + 逐项结果 + 控制流 + 烧录记录），前端执行中每 450ms 轮询一次。"""
@@ -1276,22 +1844,32 @@ class DebugCommandPayload(BaseModel):
 
 
 @app.post("/api/test-runs/{run_id}/debug")
-def control_debug_run(run_id: str, payload: DebugCommandPayload) -> dict[str, Any]:
-    """单步调试控制（管理员）：continue 继续到下一断点 / step 执行下一测试项 / stop 中止调试。"""
+def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Request) -> dict[str, Any]:
+    """单步调试控制：continue 继续到下一断点 / step 执行下一测试项 / stop 中止调试。
+
+    需要流程编排功能：只有生产测试权限的操作工不能控制别人正在进行的调试会话。
+    """
+    if "scripts" not in request.state.user["features"]:
+        raise HTTPException(403, "单步调试需要流程编排功能权限")
     if not executor.debug_command(run_id, payload.command):
         raise HTTPException(409, "该运行当前未处于调试暂停状态")
     return _run(run_id)
 
 
-@app.get("/api/reports")
-def list_reports(
-    sn: str = "",
-    status: str = "",
-    mes_status: str = "",
-    limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-) -> dict[str, Any]:
-    """报告列表：SN 模糊搜索 + 结果/MES 状态筛选，按完成时间倒序分页。"""
+# ---- 报告查询与回收站 ----
+
+
+def _require_admin(request: Request, message: str) -> None:
+    """仅管理员可做的操作（回收站的恢复/清空）在处理函数里判断角色。"""
+    if request.state.user["role"] != "admin":
+        raise HTTPException(403, message)
+
+
+def _report_filters(
+    sn: str = "", status: str = "", mes_status: str = "", product_model: str = "", station: str = "",
+    date_from: str = "", date_to: str = "",
+) -> tuple[list[str], list[Any]]:
+    """报告列表/导出共用的筛选条件（SQL 片段列表与参数）。"""
     conditions: list[str] = []
     params: list[Any] = []
     if sn.strip():
@@ -1307,7 +1885,46 @@ def list_reports(
             raise HTTPException(422, "MES 状态筛选值无效")
         conditions.append("mes_status = ?")
         params.append(mes_status)
-    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    if product_model.strip():
+        conditions.append("product_model = ?")
+        params.append(product_model.strip())
+    if station.strip():
+        conditions.append("station = ?")
+        params.append(station.strip())
+    for text, operator in ((date_from, ">="), (date_to, "<")):
+        if text.strip():
+            # 按本地日期筛：起止换算成 UTC 时刻（库里存的是 UTC）
+            bounds = local_date_bounds_utc(text)
+            if bounds is None:
+                raise HTTPException(422, "日期格式应为 YYYY-MM-DD")
+            conditions.append(f"finished_at {operator} ?")
+            params.append(bounds[0 if operator == ">=" else 1])
+    return conditions, params
+
+
+@app.get("/api/reports")
+def list_reports(
+    request: Request,
+    sn: str = "",
+    status: str = "",
+    mes_status: str = "",
+    product_model: str = "",
+    station: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    deleted: bool = False,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """报告列表：SN 模糊搜索 + 结果/MES 状态/型号/工站/日期筛选，按完成时间倒序分页。
+
+    deleted=true 查回收站（仅管理员）；非管理员始终只看得到未删除的报告。
+    """
+    if deleted:
+        _require_admin(request, "只有管理员可以查看回收站")
+    conditions, params = _report_filters(sn, status, mes_status, product_model, station, date_from, date_to)
+    conditions.append("deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL")
+    where = f"WHERE {' AND '.join(conditions)}"
     total = database.one(f"SELECT COUNT(*) AS count FROM reports {where}", tuple(params))["count"]
     rows = database.all(
         f"SELECT * FROM reports {where} ORDER BY finished_at DESC LIMIT ? OFFSET ?",
@@ -1316,23 +1933,65 @@ def list_reports(
     return {"total": total, "items": [_report_list_item(row) for row in rows]}
 
 
-@app.get("/api/reports/{report_id}")
-def get_report(report_id: str) -> dict[str, Any]:
-    """报告详情：完整报告 JSON（含脚本快照、测试项、控制流、烧录记录）+ MES 状态。"""
+@app.get("/api/reports/export.csv")
+def export_reports(
+    sn: str = "",
+    status: str = "",
+    mes_status: str = "",
+    product_model: str = "",
+    station: str = "",
+    date_from: str = "",
+    date_to: str = "",
+) -> PlainTextResponse:
+    """导出报告列表为 CSV（当前筛选条件下的全部报告，每份报告一行，带 BOM，Excel 可直接打开）。"""
+    conditions, params = _report_filters(sn, status, mes_status, product_model, station, date_from, date_to)
+    conditions.append("deleted_at IS NULL")
+    where = f"WHERE {' AND '.join(conditions)}"
+    rows = database.iter_rows(f"SELECT * FROM reports {where} ORDER BY finished_at DESC", tuple(params))
+    buffer = io.StringIO()
+    buffer.write("\ufeff")
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow([
+        "报告编号", "SN", "产品型号", "工站", "操作员", "测试流程", "流程版本", "结果",
+        "通过/总数", "开始时间", "完成时间", "耗时(ms)", "MES 状态", "MES 上传次数",
+    ])
+    for row in rows:
+        summary = json.loads(row["summary_json"])
+        writer.writerow([
+            row["report_no"], row["sn"], row["product_model"], row["station"], row["operator"],
+            row["script_name"], row["script_version"], row["status"],
+            f"{summary.get('passed', 0)}/{summary.get('total', 0)}",
+            local_time_text(row["started_at"]), local_time_text(row["finished_at"]), row["duration_ms"],
+            row["mes_status"], row["mes_attempts"],
+        ])
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return PlainTextResponse(
+        buffer.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="reports-{stamp}.csv"'},
+    )
+
+
+def _report_row(report_id: str, request: Request) -> sqlite3.Row:
+    """取报告行；已进回收站的报告只有管理员能看（非管理员按不存在处理）。"""
     row = database.one("SELECT * FROM reports WHERE id = ?", (report_id,))
-    if row is None:
+    if row is None or (row["deleted_at"] and request.state.user["role"] != "admin"):
         raise HTTPException(404, "报告不存在")
+    return row
+
+
+@app.get("/api/reports/{report_id}")
+def get_report(report_id: str, request: Request) -> dict[str, Any]:
+    """报告详情：完整报告 JSON（含脚本快照、测试项、控制流、烧录记录）+ MES 状态。"""
+    row = _report_row(report_id, request)
     report = json.loads(row["report_json"])
     report.update(_report_list_item(row))
     return report
 
 
 @app.get("/api/reports/{report_id}/download")
-def download_report(report_id: str) -> JSONResponse:
+def download_report(report_id: str, request: Request) -> JSONResponse:
     """下载报告 JSON 文件（文件名即报告编号）。"""
-    row = database.one("SELECT report_no, report_json FROM reports WHERE id = ?", (report_id,))
-    if row is None:
-        raise HTTPException(404, "报告不存在")
+    row = _report_row(report_id, request)
     return JSONResponse(
         content=json.loads(row["report_json"]),
         headers={"Content-Disposition": f'attachment; filename="{row["report_no"]}.json"'},
@@ -1340,8 +1999,9 @@ def download_report(report_id: str) -> JSONResponse:
 
 
 @app.get("/api/reports/{report_id}/upload-logs")
-def get_upload_logs(report_id: str) -> list[dict[str, Any]]:
+def get_upload_logs(report_id: str, request: Request) -> list[dict[str, Any]]:
     """报告的 MES 上传日志（每次尝试的请求与响应留痕）。"""
+    _report_row(report_id, request)
     rows = database.all(
         "SELECT * FROM mes_upload_logs WHERE report_id = ? ORDER BY id DESC", (report_id,)
     )
@@ -1358,10 +2018,11 @@ def get_upload_logs(report_id: str) -> list[dict[str, Any]]:
 
 
 @app.post("/api/reports/{report_id}/upload")
-def upload_report(report_id: str) -> dict[str, Any]:
-    """手动上传/重试上传报告到 MES（管理员）；报告不存在 404、正在上传 409、失败 502 并保留响应原文。"""
-    if database.one("SELECT 1 FROM reports WHERE id = ?", (report_id,)) is None:
-        raise HTTPException(404, "报告不存在")
+def upload_report(report_id: str, request: Request) -> dict[str, Any]:
+    """手动上传/重试上传报告到 MES；报告不存在 404、正在上传 409、失败 502 并保留响应原文。"""
+    row = _report_row(report_id, request)
+    if row["deleted_at"]:
+        raise HTTPException(409, "报告已在回收站里，请先恢复再上传 MES")
     try:
         return MESUploader(database).upload(report_id)
     except MESUploadInProgress as exc:
@@ -1370,11 +2031,304 @@ def upload_report(report_id: str) -> dict[str, Any]:
         raise HTTPException(502, str(exc)) from exc
 
 
-if getattr(sys, "frozen", False):
-    # PyInstaller 打包运行：静态资源经 --add-data 释放到解压根目录下
-    STATIC_DIR = Path(sys._MEIPASS) / "testsystem" / "static"  # type: ignore[attr-defined]
-else:
-    STATIC_DIR = Path(__file__).with_name("static")
+@app.delete("/api/reports/{report_id}")
+def delete_report(report_id: str, request: Request) -> dict[str, Any]:
+    """删除报告（管理员）：进回收站而不是直接抹掉，可随时恢复。
+
+    删除后这份报告不再计入复测次数、看板统计与 MES 预览；已经上传到 MES 的数据不受影响。
+    """
+    row = _report_row(report_id, request)
+    if row["deleted_at"]:
+        raise HTTPException(409, "报告已经在回收站里")
+    database.execute(
+        "UPDATE reports SET deleted_at = ?, deleted_by = ? WHERE id = ?",
+        (utc_now(), request.state.user["username"], report_id),
+    )
+    return {
+        "message": f"报告 {row['report_no']} 已移入回收站",
+        "report": _report_list_item(database.one("SELECT * FROM reports WHERE id = ?", (report_id,))),
+        "mes_uploaded": row["mes_status"] == "SUCCESS",
+    }
+
+
+@app.post("/api/reports/{report_id}/restore")
+def restore_report(report_id: str, request: Request) -> dict[str, Any]:
+    """从回收站恢复报告（管理员）。"""
+    row = _report_row(report_id, request)
+    if not row["deleted_at"]:
+        raise HTTPException(409, "报告不在回收站里")
+    database.execute("UPDATE reports SET deleted_at = NULL, deleted_by = NULL WHERE id = ?", (report_id,))
+    return {
+        "message": f"报告 {row['report_no']} 已恢复",
+        "report": _report_list_item(database.one("SELECT * FROM reports WHERE id = ?", (report_id,))),
+    }
+
+
+def _purge_report(connection: sqlite3.Connection, report_id: str) -> None:
+    """彻底删除一份报告及其运行记录；产品记录在没有别的引用时一并删除。"""
+    row = connection.execute("SELECT sn, run_id FROM reports WHERE id = ?", (report_id,)).fetchone()
+    if row is None:
+        return
+    connection.execute("DELETE FROM reports WHERE id = ?", (report_id,))  # 上传日志随外键级联删除
+    run_id = row["run_id"]
+    connection.execute("DELETE FROM test_items WHERE run_id = ?", (run_id,))
+    connection.execute("DELETE FROM control_events WHERE run_id = ?", (run_id,))
+    connection.execute("DELETE FROM flash_records WHERE run_id = ?", (run_id,))
+    connection.execute("DELETE FROM test_runs WHERE id = ?", (run_id,))
+    sn = row["sn"]
+    if (
+        sn
+        and not connection.execute("SELECT 1 FROM test_runs WHERE sn = ? LIMIT 1", (sn,)).fetchone()
+        and not connection.execute("SELECT 1 FROM reports WHERE sn = ? LIMIT 1", (sn,)).fetchone()
+    ):
+        connection.execute("DELETE FROM products WHERE sn = ?", (sn,))
+
+
+@app.delete("/api/reports/{report_id}/purge")
+def purge_report(report_id: str, request: Request) -> dict[str, Any]:
+    """彻底删除回收站里的报告（管理员）：连同这次运行的逐项结果一起删除，不可恢复。
+
+    只能对回收站里的报告执行（移入回收站是第一步确认，这里是第二步）；谁删的哪份会留在操作日志里。
+    """
+    row = _report_row(report_id, request)
+    if not row["deleted_at"]:
+        raise HTTPException(409, "只能彻底删除回收站里的报告")
+    with database.transaction() as connection:
+        _purge_report(connection, report_id)
+    return {"message": f"报告 {row['report_no']} 已彻底删除"}
+
+
+@app.post("/api/reports/empty-trash")
+def empty_trash(request: Request) -> dict[str, Any]:
+    """清空回收站（管理员）：彻底删除全部已删除的报告。"""
+    _require_admin(request, "只有管理员可以清空回收站")
+    with database.transaction() as connection:
+        rows = connection.execute("SELECT id FROM reports WHERE deleted_at IS NOT NULL").fetchall()
+        for row in rows:
+            _purge_report(connection, row["id"])
+    return {"message": f"已彻底删除 {len(rows)} 份报告", "count": len(rows)}
+
+
+# ---------------------------------------------------------------- 老化测试
+# 多个通道并行地循环执行同一份测试流程，每个通道一个独立子进程（aging.py）。
+# 流程在“流程编排”里编辑，这里只选流程、设老化参数、管通道；记录不生成功能测试报告。
+
+
+@app.get("/api/aging/flow-preview")
+@_aging_errors
+def aging_flow_preview(script_id: int) -> dict[str, Any]:
+    """流程能否用于老化：测试项、用到的通讯项、可作为监控变量的变量名。"""
+    return aging_manager.flow_preview(script_id)
+
+
+@app.get("/api/aging/jobs")
+@_aging_errors
+def list_aging_jobs() -> list[dict[str, Any]]:
+    """老化任务列表（每条带通道汇总计数）。"""
+    return aging_manager.list_jobs()
+
+
+@app.post("/api/aging/jobs", status_code=201)
+@_aging_errors
+def create_aging_job(payload: AgingJobPayload, request: Request) -> dict[str, Any]:
+    """新建老化任务：固化流程快照，按通道数建通道。"""
+    return aging_manager.create_job(
+        name=payload.name, script_id=payload.script_id, channels=payload.channels,
+        config=payload.config.model_dump(), operator=request.state.user["username"],
+    )
+
+
+@app.get("/api/aging/jobs/{job_id}")
+@_aging_errors
+def get_aging_job(job_id: str) -> dict[str, Any]:
+    """老化任务详情：参数、通道实时状态与累计；页面轮询用。"""
+    return aging_manager.get_job(job_id)
+
+
+@app.patch("/api/aging/jobs/{job_id}")
+@_aging_errors
+def update_aging_job(job_id: str, payload: AgingJobPatchPayload) -> dict[str, Any]:
+    """修改任务名称/老化参数：运行中的通道按启动时的参数跑完，新参数对之后启动的通道生效。"""
+    return aging_manager.update_job(
+        job_id, name=payload.name, config=payload.config.model_dump() if payload.config else None
+    )
+
+
+@app.delete("/api/aging/jobs/{job_id}")
+@_aging_errors
+def delete_aging_job(job_id: str) -> dict[str, Any]:
+    """删除老化任务及其通道与轮次记录；还有通道在运行时 409。"""
+    aging_manager.delete_job(job_id)
+    return {"message": "老化任务已删除"}
+
+
+@app.post("/api/aging/jobs/{job_id}/channels")
+@_aging_errors
+def add_aging_channels(job_id: str, payload: AgingChannelsPayload) -> dict[str, Any]:
+    """给任务追加通道（编号接着往后排）。"""
+    return aging_manager.add_channels(job_id, payload.count)
+
+
+@app.delete("/api/aging/jobs/{job_id}/channels/{channel_no}")
+@_aging_errors
+def remove_aging_channel(job_id: str, channel_no: int) -> dict[str, Any]:
+    """删除从未启动过的通道。"""
+    return aging_manager.remove_channel(job_id, channel_no)
+
+
+@app.put("/api/aging/jobs/{job_id}/channels/{channel_no}/comm")
+@_aging_errors
+def set_aging_comm(job_id: str, channel_no: int, payload: AgingCommPayload) -> dict[str, Any]:
+    """设置通道的通讯项映射（这个通道用哪个串口/CAN 通讯项）；通道运行中 409。"""
+    return aging_manager.set_comm(job_id, channel_no, payload.mapping)
+
+
+@app.post("/api/aging/jobs/{job_id}/channels/{channel_no}/sn")
+@_aging_errors
+def bind_aging_sn(job_id: str, channel_no: int, payload: AgingSnPayload) -> dict[str, Any]:
+    """给通道绑定 SN（手工输入代替扫码）；换了 SN 就清掉上一台的统计。"""
+    return aging_manager.bind_sn(job_id, channel_no, payload.sn)
+
+
+@app.post("/api/aging/jobs/{job_id}/channels/{channel_no}/reset")
+@_aging_errors
+def reset_aging_channel(job_id: str, channel_no: int) -> dict[str, Any]:
+    """清空通道：解绑 SN、统计清零、回到未开始（已记录的轮次不删）。"""
+    return aging_manager.reset_channel(job_id, channel_no)
+
+
+@app.post("/api/aging/jobs/{job_id}/channels/{channel_no}/start")
+@_aging_errors
+def start_aging_channel(job_id: str, channel_no: int, request: Request) -> dict[str, Any]:
+    """启动一个通道（拉起子进程循环执行流程）；已结束的通道再次启动即继续老化。"""
+    return aging_manager.start_channel(job_id, channel_no, request.state.user["username"])
+
+
+@app.post("/api/aging/jobs/{job_id}/channels/{channel_no}/stop")
+@_aging_errors
+def stop_aging_channel(job_id: str, channel_no: int) -> dict[str, Any]:
+    """停止一个通道：子进程收尾后通道变为已停止，当前轮不计入。"""
+    return aging_manager.stop_channel(job_id, channel_no)
+
+
+@app.post("/api/aging/jobs/{job_id}/start-all")
+@_aging_errors
+def start_aging_channels(job_id: str, request: Request) -> dict[str, Any]:
+    """全部启动：启动所有没在运行的通道；扫码模式下没绑定 SN 的通道跳过并说明原因。"""
+    return aging_manager.start_all(job_id, request.state.user["username"])
+
+
+@app.post("/api/aging/jobs/{job_id}/stop-all")
+@_aging_errors
+def stop_aging_channels(job_id: str) -> dict[str, Any]:
+    """停止任务的全部通道。"""
+    return aging_manager.stop_all(job_id)
+
+
+@app.post("/api/aging/jobs/{job_id}/scan")
+@_aging_errors
+def scan_aging_sn(job_id: str, payload: AgingSnPayload, request: Request) -> dict[str, Any]:
+    """扫码上通道：SN 绑定到第一个空闲通道并启动；正在老化/已完成的老化 SN 返回 409。"""
+    return aging_manager.scan_start(job_id, payload.sn, request.state.user["username"])
+
+
+@app.get("/api/aging/jobs/{job_id}/channels/{channel_no}/cycles")
+@_aging_errors
+def list_aging_cycles(
+    job_id: str, channel_no: int,
+    status: str | None = Query(default=None, pattern="^(PASS|FAIL|STOPPED)$"),
+    limit: int = Query(default=200, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """通道的轮次记录（新的在前）：每轮的状态、耗时与监控变量数值。"""
+    return aging_manager.cycles(job_id, channel_no, status=status, limit=limit, offset=offset)
+
+
+@app.get("/api/aging/jobs/{job_id}/cycles/{cycle_id}")
+@_aging_errors
+def get_aging_cycle(job_id: str, cycle_id: int) -> dict[str, Any]:
+    """某一轮的测试项明细（失败/停止的轮次保存了明细）。"""
+    return aging_manager.cycle_detail(job_id, cycle_id)
+
+
+@app.get("/api/aging/jobs/{job_id}/export")
+@_aging_errors
+def export_aging_cycles(
+    job_id: str,
+    channel_no: int | None = Query(default=None, ge=1),
+    sn: str | None = Query(default=None, max_length=128),
+    status: str | None = Query(default=None, pattern="^(PASS|FAIL|STOPPED)$"),
+) -> PlainTextResponse:
+    """导出轮次记录 CSV（每轮一行，监控变量各占一列；可按通道/SN/状态筛选）。
+
+    记录可能有几十万行，按段流式输出，不把整个文件攒在内存里。
+    """
+    return StreamingResponse(
+        aging_manager.iter_csv(job_id, channel_no=channel_no, sn=sn, status=status),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="aging-{job_id}.csv"'},
+    )
+
+
+# ---------------------------------------------------------------- 系统维护：备份 / 清理 / 操作日志（仅管理员）
+
+
+@app.get("/api/backup")
+def list_backups() -> list[dict[str, Any]]:
+    """备份列表（新的在前）：名字、大小、时间、是否自动备份。"""
+    return backups.list()
+
+
+@app.post("/api/backup", status_code=201)
+def create_backup() -> dict[str, Any]:
+    """立即创建一份手动备份（数据库 + 固件仓，服务运行中即可进行）。"""
+    try:
+        return backups.create()
+    except BackupError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/backup/{name}/download")
+def download_backup(name: str) -> FileResponse:
+    """下载备份文件（建议存到 U 盘或网盘，别只留在本机）。"""
+    try:
+        path = backups.path(name)
+    except BackupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if not path.is_file():
+        raise HTTPException(404, "备份文件不存在")
+    return FileResponse(path, filename=path.name, media_type="application/zip")
+
+
+@app.delete("/api/backup/{name}")
+def delete_backup(name: str) -> dict[str, str]:
+    """删除一份备份。"""
+    try:
+        backups.delete(name)
+    except BackupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"message": "备份已删除"}
+
+
+@app.post("/api/maintenance/purge")
+def run_maintenance() -> dict[str, Any]:
+    """立即执行一轮维护：清理过期的老化轮次记录与操作日志，按需自动备份。"""
+    return maintenance.run_once()
+
+
+@app.get("/api/audit-logs")
+def list_audit_logs(
+    username: str = Query(default="", max_length=64),
+    action: str = Query(default="", max_length=64),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """操作日志（新的在前）：按账号、操作名筛选。"""
+    return audit_log.list(username=username, action=action, limit=limit, offset=offset)
+
+
+#: 前端构建产物目录：打包版在解包目录下，源码运行在包内（见 config.static_dir）
+STATIC_DIR = static_dir()
 
 
 class NoCacheStaticFiles(StaticFiles):
@@ -1396,3 +2350,7 @@ def index() -> FileResponse:
     # no-cache：浏览器每次都回源校验首页，避免服务重启/前端更新后仍展示缓存的旧页面
     """首页：返回前端入口 index.html（no-cache，前端更新后浏览器立即取到新页面）。"""
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+# 路由都登记完之后再建立“处理函数 → 路由模板”的对照（操作日志用）
+audit_log.attach(app)

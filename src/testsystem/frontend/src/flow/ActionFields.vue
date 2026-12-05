@@ -1,14 +1,22 @@
 <script setup lang="ts">
-/** 动作字段表单：按动作类型渲染对应参数项（通讯、延时、固件烧录、Carvera 设备等）。 */
+/**
+ * 动作字段表单：按动作类型渲染对应参数项（通讯、延时、固件烧录、Carvera 设备等）。
+ * 通讯类动作（发送并等待响应 / 仅发送 / 等待接收）可单独设置数据转换：下发格式、响应解析、CAN ID，
+ * 不设置时沿用测试项所选通讯项的配置。
+ */
 import { computed } from "vue";
-import { carveraOperations, carveraParamSpecs } from "../lib/constants";
+import { carveraOperations, carveraParamSpecs, codecProtocols, receiveModeLabels, sendModeLabels } from "../lib/constants";
 import type { CarveraParamSpec } from "../lib/constants";
+import type { FrameSpec, ParseSpec } from "../lib/types";
 import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
 import { data } from "../stores/data";
 import DecimalListInput from "./DecimalListInput.vue";
 import AssertionFields from "./AssertionFields.vue";
+import CodecFields from "./CodecFields.vue";
+import FrameFieldsEditor from "./FrameFieldsEditor.vue";
 import JsonField from "./JsonField.vue";
+import ParseFieldsEditor from "./ParseFieldsEditor.vue";
 import { createAction } from "./model";
 import type { Action, Assertion } from "./types";
 import { actionLabels } from "./types";
@@ -21,6 +29,108 @@ const firmware = computed(() => data.firmware);
 const params = computed<Record<string, unknown>>(() => (props.action.params || {}) as Record<string, unknown>);
 const operation = computed(() => String(props.action.operation || ""));
 const assertion = computed(() => props.action as unknown as Assertion);
+
+// ---------- 通讯动作的数据转换（下发格式 / 响应解析 / CAN ID） ----------
+
+/** 当前协议是否使用通用编解码：是，动作里才能单独设置数据转换。 */
+const codecCapable = computed(() => codecProtocols.has(props.protocol || ""));
+const sendMode = computed(() => String(props.action.send_mode || "config"));
+const receiveMode = computed(() => String(props.action.receive_mode || "config"));
+/** 动作里保存的覆盖项：键名与通讯配置页的字段一致（send_type、receive_scale…），两个方向共用一个对象。 */
+const codec = computed<Record<string, any>>(() => (props.action.codec as Record<string, any>) || {});
+const frame = computed<FrameSpec>(() => (props.action.frame as FrameSpec) || { fields: [] });
+const parseSpec = computed<ParseSpec>(() => (props.action.parse as ParseSpec) || { fields: [] });
+/** 旧版流程动作里的 encoding 字段：优先级高于通讯配置，编辑器里不再提供输入，只在存在时提示可清除。 */
+const legacyEncoding = computed(() =>
+  sendMode.value === "config" && ["text", "hex", "json"].includes(String(props.action.encoding)) ? String(props.action.encoding) : "");
+
+/** 选“十进制”时写入的完整默认值：编辑器里显示什么，运行时就按什么算。 */
+const SEND_DECIMAL_DEFAULTS = { send_type: "uint16", send_byte_order: "big", send_scale: 1 };
+const RECEIVE_DECIMAL_DEFAULTS = { receive_type: "uint16", receive_byte_order: "big", receive_offset: 0, receive_length: 0, receive_scale: 1 };
+
+/** 新建结构化帧 / 拆分规则时的起步模板：帧头 + 一个字段 + 校验。 */
+function defaultFrame(): FrameSpec {
+  return {
+    fields: [
+      { type: "hex", value: "AA 55" },
+      { type: "uint8", value: 1, byte_order: "big", scale: 1 },
+      { type: "checksum", algorithm: "sum8", byte_order: "big", from: 0 },
+    ],
+  };
+}
+
+function defaultParse(): ParseSpec {
+  return { header: "AA 55", fields: [{ name: "value", type: "uint8", byte_order: "big", scale: 1 }] };
+}
+
+function setCodec(next: Record<string, any>) {
+  const action: Record<string, unknown> = { ...props.action };
+  if (Object.keys(next).length) action.codec = next;
+  else delete action.codec;
+  emit("change", action as Action);
+}
+
+/** 切换下发格式：换掉本方向的设置（响应方向的保留），并移除与新格式无关的字段。 */
+function setSendMode(mode: string) {
+  const kept = Object.fromEntries(Object.entries(codec.value).filter(([key]) => !key.startsWith("send_")));
+  const action: Record<string, unknown> = { ...props.action };
+  delete action.send_mode;
+  delete action.frame;
+  delete action.encoding;  // 显式格式不再需要旧版 encoding
+  if (mode !== "config") action.send_mode = mode;
+  if (mode === "frame") action.frame = defaultFrame();
+  const next = mode === "decimal" ? { ...kept, ...SEND_DECIMAL_DEFAULTS } : kept;
+  if (Object.keys(next).length) action.codec = next;
+  else delete action.codec;
+  emit("change", action as Action);
+}
+
+/** 切换响应解析：换掉本方向的设置（下发方向的保留），并移除与新格式无关的字段。 */
+function setReceiveMode(mode: string) {
+  const kept = Object.fromEntries(Object.entries(codec.value).filter(([key]) => !key.startsWith("receive_")));
+  const action: Record<string, unknown> = { ...props.action };
+  delete action.receive_mode;
+  delete action.parse;
+  if (mode !== "config") action.receive_mode = mode;
+  if (mode === "fields") action.parse = defaultParse();
+  const next = mode === "decimal" ? { ...kept, ...RECEIVE_DECIMAL_DEFAULTS } : kept;
+  if (Object.keys(next).length) action.codec = next;
+  else delete action.codec;
+  emit("change", action as Action);
+}
+
+const dataLabel = computed(() => ({
+  config: "十进制数据 / 文本指令 / 变量", decimal: "十进制数值 / ${变量}", text: "文本指令", json: "JSON 数据",
+}[sendMode.value] || "发送数据"));
+const dataHint = computed(() => ({
+  config: "数值只填十进制，多个数值用逗号分隔；数据类型、字节序和缩放由所选通讯项的配置决定，也可以在上方给这个动作单独设置。",
+  decimal: "填十进制数值（可带小数），多个数值用逗号分隔；也可以填 ${变量}。按上面的数值类型、字节序和缩放转成字节。",
+  text: "原样按文本发送，可以混排 ${变量}。",
+  json: "填 JSON 对象或数组，按 JSON 文本发送。",
+}[sendMode.value] || ""));
+const saveHint = computed(() => (receiveMode.value === "fields"
+  ? "拆分结果是对象：断言里用 ${变量.字段名}（如 ${response.voltage}），原始数据的十六进制在 ${变量.raw_hex}"
+  : "后续动作通过 ${变量名} 使用此响应"));
+
+/** 数据输入框的显示文本：JSON 格式下 data 可能是对象 / 数组。 */
+const dataText = computed(() => {
+  const value = props.action.data;
+  return value !== null && typeof value === "object" ? JSON.stringify(value) : String(value ?? "");
+});
+
+function setData(event: Event) {
+  const text = inputValue(event);
+  let value: unknown = text;
+  // JSON 格式下，输入已是合法 JSON 对象 / 数组时按结构保存；其余（含输入到一半、${变量}）按文本
+  if (sendMode.value === "json" && /^[[{]/.test(text.trim())) {
+    try { value = JSON.parse(text); } catch { /* 还不是合法 JSON：先按文本保存 */ }
+  }
+  update({ data: value });
+}
+
+function selectValue(event: Event): string {
+  return (event.target as HTMLSelectElement).value;
+}
 
 function update(patch: Partial<Action>) {
   emit("change", { ...props.action, ...patch });
@@ -51,6 +161,23 @@ function numberOrEmpty(event: Event): unknown {
 function decimalOrText(text: string): unknown {
   const trimmed = text.trim();
   return /^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : text;
+}
+
+/** 「文本提数」的捕获组：纯数字按序号存，其余按名称；清空则删掉这个键（留空 = 第 1 个捕获组）。 */
+function setExtractGroup(event: Event) {
+  const text = inputValue(event).trim();
+  update({ group: text === "" ? undefined : /^\d+$/.test(text) ? Number(text) : text });
+}
+
+/** 「文本提数」存为什么类型：auto 是后端的缺省值，选它就不往流程 JSON 里写这个键。 */
+function setExtractValueType(value: string) {
+  update({ value_type: value === "auto" ? undefined : value });
+}
+
+/** 「文本提数」没匹配到时存的值：清空 = 没匹配到判失败（删掉这个键）；输入像数字就按数字存。 */
+function setExtractDefault(event: Event) {
+  const text = inputValue(event);
+  update({ default: text.trim() === "" ? undefined : decimalOrText(text) });
 }
 
 // execute 动作的设备操作选项（Modbus / J-Link / Carvera），与 protocols.py 的执行分支一一对应
@@ -102,16 +229,36 @@ function openPicker(spec: CarveraParamSpec) {
   </label>
 
   <template v-if="['request', 'send'].includes(action.type)">
-    <label class="pilot-field">
-      <span>十进制数据 / 文本指令 / 变量</span>
-      <textarea rows="2" inputmode="decimal" :value="String(action.data ?? '')" @input="update({ data: inputValue($event) })" />
-      <small class="pilot-field-hint">数值只填十进制，多个数值用逗号分隔；数据类型、字节序和缩放由当前协议配置统一决定。</small>
+    <template v-if="codecCapable">
+      <label class="pilot-field">
+        <span>下发格式</span>
+        <select :value="sendMode" @change="setSendMode(selectValue($event))">
+          <option v-for="(label, key) in sendModeLabels" :key="key" :value="key">{{ label }}</option>
+        </select>
+        <small v-if="sendMode === 'config'" class="pilot-field-hint">按所选通讯项的“下发编码”设置转换（在通讯配置页修改）。</small>
+      </label>
+      <p v-if="legacyEncoding" class="transfer-note transfer-legacy">
+        此动作带有旧版编码设置「{{ legacyEncoding }}」，它优先于通讯配置。
+        <button type="button" class="text-button" @click="update({ encoding: undefined })">清除，改为沿用通讯配置</button>
+      </p>
+    </template>
+    <label v-if="sendMode !== 'frame'" class="pilot-field">
+      <span>{{ dataLabel }}</span>
+      <textarea rows="2" inputmode="decimal" :value="dataText" @input="setData" />
+      <small class="pilot-field-hint">{{ dataHint }}</small>
     </label>
-    <label v-if="action.type === 'request'" class="pilot-field">
-      <span>响应保存为</span>
-      <input :value="String(action.save_as ?? '')" @input="update({ save_as: inputValue($event) })">
-      <small class="pilot-field-hint">后续动作通过 ${变量名} 使用此响应</small>
-    </label>
+    <CodecFields v-if="codecCapable && sendMode === 'decimal'" :model-value="codec" direction="send" @update:model-value="setCodec" />
+    <FrameFieldsEditor v-else-if="sendMode === 'frame'" :model-value="frame" @update:model-value="(value) => update({ frame: value })" />
+    <div v-if="protocol === 'can'" class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>发送 ID（CAN）</span>
+        <input :value="String(action.can_id ?? '')" placeholder="留空用通讯配置" @input="update({ can_id: inputValue($event) })">
+      </label>
+      <label v-if="action.type === 'request'" class="pilot-field">
+        <span>响应 ID（CAN）</span>
+        <input :value="String(action.response_id ?? '')" placeholder="留空用通讯配置" @input="update({ response_id: inputValue($event) })">
+      </label>
+    </div>
   </template>
 
   <template v-if="action.type === 'receive'">
@@ -120,6 +267,25 @@ function openPicker(spec: CarveraParamSpec) {
       <label class="pilot-field"><span>超时 ms</span><input type="number" min="1" :value="Number(action.timeout_ms || 1000)" @input="update({ timeout_ms: Number(inputValue($event)) })"></label>
       <label class="pilot-field"><span>字节数</span><input type="number" min="1" :value="Number(action.size || 4096)" @input="update({ size: Number(inputValue($event)) })"></label>
     </div>
+  </template>
+
+  <template v-if="action.type === 'request' || action.type === 'receive'">
+    <template v-if="codecCapable">
+      <label class="pilot-field">
+        <span>响应解析</span>
+        <select :value="receiveMode" @change="setReceiveMode(selectValue($event))">
+          <option v-for="(label, key) in receiveModeLabels" :key="key" :value="key">{{ label }}</option>
+        </select>
+        <small v-if="receiveMode === 'config'" class="pilot-field-hint">按所选通讯项的“响应解析”设置转换（在通讯配置页修改）。</small>
+      </label>
+      <CodecFields v-if="receiveMode === 'decimal'" :model-value="codec" direction="receive" @update:model-value="setCodec" />
+      <ParseFieldsEditor v-else-if="receiveMode === 'fields'" :model-value="parseSpec" @update:model-value="(value) => update({ parse: value })" />
+    </template>
+    <label v-if="action.type === 'request'" class="pilot-field">
+      <span>响应保存为</span>
+      <input :value="String(action.save_as ?? '')" @input="update({ save_as: inputValue($event) })">
+      <small class="pilot-field-hint">{{ saveHint }}</small>
+    </label>
   </template>
 
   <template v-if="action.type === 'execute'">
@@ -233,6 +399,47 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
   </template>
 
+  <template v-if="action.type === 'extract'">
+    <label class="pilot-field">
+      <span>要查找的文本</span>
+      <input :value="String(action.source ?? '')" spellcheck="false" autocomplete="off" @input="update({ source: inputValue($event) })">
+      <small class="pilot-field-hint">填 ${变量名}（如 ${response}，即上一个动作“响应保存为”的变量）或混排文本；在这个文本里查找下面的正则。</small>
+    </label>
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>正则表达式</span>
+        <input class="mono" :value="String(action.pattern ?? '')" placeholder="V([\d.]+)" spellcheck="false" autocomplete="off" @input="update({ pattern: inputValue($event) })">
+        <small class="pilot-field-hint">取第 1 个圆括号里的内容；正则里没有圆括号时取整个匹配。</small>
+      </label>
+      <label class="pilot-field">
+        <span>保存为变量</span>
+        <input :value="String(action.variable ?? '')" placeholder="voltage" spellcheck="false" autocomplete="off" @input="update({ variable: inputValue($event) })">
+        <small class="pilot-field-hint">后面的动作用 ${变量名} 取这个值。</small>
+      </label>
+    </div>
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>捕获组（可选）</span>
+        <input :value="String(action.group ?? '')" placeholder="留空 = 第 1 个" spellcheck="false" autocomplete="off" @input="setExtractGroup($event)">
+        <small class="pilot-field-hint">序号（0 = 整个匹配）或命名捕获组的名字。</small>
+      </label>
+      <label class="pilot-field">
+        <span>存为</span>
+        <select :value="String(action.value_type || 'auto')" @change="setExtractValueType(inputValue($event))">
+          <option value="auto">自动（是数字就转数值）</option>
+          <option value="number">数值（不是数字就判失败）</option>
+          <option value="text">文本（保持原样）</option>
+        </select>
+        <small class="pilot-field-hint">纯数字的编号（如 007）要保留原样时选“文本”。</small>
+      </label>
+    </div>
+    <label class="pilot-field">
+      <span>没匹配到时存（可选）</span>
+      <input :value="String(action.default ?? '')" placeholder="不填 = 没匹配到判失败" @input="setExtractDefault($event)">
+      <small class="pilot-field-hint">提数失败会中断后面的动作；想看那一刻设备回了什么，在本动作前面加一个「打印变量」。</small>
+    </label>
+  </template>
+
   <AssertionFields v-if="action.type === 'assert'" :value="assertion" @change="(value) => emit('change', { ...value, type: 'assert' })" />
 
   <label v-if="action.type === 'sleep'" class="pilot-field">
@@ -279,3 +486,10 @@ function openPicker(spec: CarveraParamSpec) {
     </div>
   </template>
 </template>
+
+
+<style scoped>
+/* 旧版 encoding 提示条：淡黄底，说明它与通讯配置的优先级关系 */
+.transfer-note { margin: -4px 0 10px; padding: 7px 9px; border-radius: 6px; color: var(--text-2); background: var(--warning-soft); font-size: 10.5px; line-height: 1.6; }
+.transfer-note .text-button { font-size: 10.5px; }
+</style>

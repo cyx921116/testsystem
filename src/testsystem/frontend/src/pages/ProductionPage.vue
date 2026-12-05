@@ -1,21 +1,24 @@
 <script setup lang="ts">
-/** 生产执行台：扫码开工、运行状态轮询、单步调试入口与逐项结果展示的主操作页。 */
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+/** 生产执行台：扫码开工、运行状态轮询与逐项结果展示的主操作页。 */
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { displayValue, formatDuration, formatTime, mesStatusText } from "../lib/format";
+import { playFail, playPass, playTick } from "../lib/sound";
 import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "../lib/types";
 import { previewTestNodes } from "../flow/preview";
 import StatusBadge from "../components/StatusBadge.vue";
 import NavIcon from "../components/NavIcon.vue";
 import { data, loadMasterData, loadScripts, loadStationSettings } from "../stores/data";
-import { openReport, modals } from "../stores/modals";
-import { session } from "../stores/session";
-import { toast } from "../stores/toast";
+import { modalStack, openReport } from "../stores/modals";
+import { toast, toastOnce } from "../stores/toast";
 
 /**
  * 生产测试执行台：产品/工站/流程三级索引 → 扫码绑定 → 开始测试 → 轮询结果。
  * 选择规则与旧版一致：候选流程为全部启用流程；工站候选来自主数据（含“不限工站”）；
  * 产品 + 工站精确匹配出测试流程。
+ *
+ * 操作动线：扫码框和“开始测试”在同一排，光标始终停在扫码框里；测完一台的结果用通栏大字横幅显示，
+ * 焦点自动回到扫码框——直接扫下一台就行（扫到新 SN 会先把上一台的结果清掉）。
  */
 
 const dashboard = ref<DashboardData | null>(null);
@@ -24,7 +27,7 @@ const selectedStation = ref("");
 const selectedScriptId = ref<number | null>(null);
 const sn = ref("");
 const scan = ref<ScanResult | null>(null);
-const scanFeedback = ref<{ kind: "" | "success" | "error"; message: string; reportId?: string }>({ kind: "", message: "SN 将与本次测试脚本快照和唯一报告绑定" });
+const scanFeedback = ref<{ kind: "" | "success" | "error"; message: string; reportId?: string }>({ kind: "", message: "" });
 const run = ref<TestRun | null>(null);
 const snInput = ref<HTMLInputElement | null>(null);
 let pollTimer = 0;
@@ -33,7 +36,7 @@ let pollToken = 0;
 // 开始测试的提交锁：双击/F2 连按只发一次 POST，避免第二个请求被 409 误报为“工位忙”
 const starting = ref(false);
 
-// ---------- 索引候选（与旧 app.js 同一套规则） ----------
+// ---------- 索引候选 ----------
 
 const candidates = computed(() => data.scripts.filter((script) => script.enabled));
 
@@ -82,7 +85,7 @@ const matches = computed(() =>
 const currentScript = computed<ScriptInfo | null>(() =>
   data.scripts.find((script) => script.id === selectedScriptId.value) || null);
 
-/** 选择收敛：数据源或选择变化后，保证三级选择都落在合法候选上（对应旧 renderProductionPicker 的修正逻辑）。 */
+/** 选择收敛：数据源或选择变化后，保证三级选择都落在合法候选上。 */
 function ensureSelection() {
   const products = productOptions.value.map((option) => option.code);
   if (products.length && !products.includes(selectedProduct.value ?? "")) {
@@ -151,26 +154,31 @@ const overallBadge = computed(() => {
   return scan.value ? "BOUND" : "READY";
 });
 
-const unitStatus = computed(() => {
-  if (!run.value) return { className: "", ring: "READY", text: "等待开始测试" };
-  const status = run.value.status;
-  return {
-    className: status.toLowerCase(),
-    ring: status === "RUNNING" ? "TESTING" : status,
-    text: status === "RUNNING" ? "正在执行产品测试" : status === "PASS" ? "全部测试项通过" : "测试未通过，请查看失败项",
-  };
+/** 结果横幅的状态：等待扫码 / 已绑定可开始 / 已绑定但不能开始 / 测试中 / 合格 / 不合格。 */
+const resultState = computed(() => {
+  if (run.value) return run.value.status === "RUNNING" ? "running" : run.value.status.toLowerCase();
+  if (scan.value) return scan.value.can_start ? "ready" : "blocked";
+  return "idle";
 });
 
-const bannerFlow = computed(() => {
-  const script = currentScript.value;
-  if (script) {
-    return { name: script.name, meta: `流程 v${script.version} · ${previewTestNodes(script.definition).length} 个测试项`, noMatch: false };
-  }
-  return {
-    name: productOptions.value.length ? "该产品在当前工站下没有绑定的测试流程" : "暂无可用流程，请在流程编排中创建并启用",
-    meta: "",
-    noMatch: true,
-  };
+/** 正在执行的测试项（横幅里显示当前走到哪一步）。 */
+const currentItem = computed(() => run.value?.items.find((item) => item.status === "RUNNING") || null);
+
+/** 第一条自己失败的测试项（“前序测试失败，本项未执行”的不算）：横幅里直接告诉操作员坏在哪。 */
+const firstFailure = computed(() =>
+  run.value?.items.find((item) => item.status === "FAIL" && !String(item.message || "").includes("未执行")) || null);
+
+const runDuration = computed(() => {
+  if (!run.value?.started_at) return "—";
+  const end = run.value.finished_at ? new Date(run.value.finished_at).getTime() : Date.now();
+  return formatDuration(Math.max(0, end - new Date(run.value.started_at).getTime()));
+});
+
+const autoStart = computed(() => Boolean(data.settings?.auto_start));
+
+const todayYield = computed(() => {
+  if (dashboard.value?.today_yield !== undefined && dashboard.value?.today_yield !== null) return `${dashboard.value.today_yield}%`;
+  return "—";
 });
 
 // ---------- 数据加载与运行控制 ----------
@@ -179,7 +187,7 @@ async function loadDashboard() {
   try {
     dashboard.value = await api<DashboardData>("/api/dashboard");
   } catch (error) {
-    toast((error as Error).message, "error");
+    toastOnce("production-dashboard", `看板数据加载失败：${(error as Error).message}`, "error");
   }
 }
 
@@ -201,13 +209,21 @@ async function initScripts() {
   ensureSelection();
 }
 
+/** 把光标放回扫码框并选中已有内容：扫码枪打进来的字符直接替换掉上一台的 SN。 */
+function focusSn() {
+  const input = snInput.value;
+  if (!input) return;
+  input.focus();
+  input.select();
+}
+
 function resetConsole() {
   stopPolling();
   run.value = null;
   scan.value = null;
   sn.value = "";
-  scanFeedback.value = { kind: "", message: "SN 将与本次测试脚本快照和唯一报告绑定" };
-  snInput.value?.focus();
+  scanFeedback.value = { kind: "", message: "" };
+  void nextTick(focusSn);
 }
 
 /** 扫码预检：提交 SN、流程与所选工站，展示能否开始及原因；有活动运行时恢复该运行。 */
@@ -216,21 +232,38 @@ async function scanSn() {
   const script = currentScript.value;
   if (!value) { toast("请先扫描或输入 SN", "error"); return; }
   if (!script) { toast("没有可用的测试流程", "error"); return; }
-  scanFeedback.value = { kind: "", message: "正在校验 SN 与报告唯一性…" };
+  if (running.value) return;
+  scanFeedback.value = { kind: "", message: "正在校验 SN…" };
   try {
     const result = await api<ScanResult>("/api/test-runs/scan", {
       method: "POST",
       body: { sn: value, script_id: script.id, station: selectedStation.value || undefined },
     });
+    if (result.active_run_id) {
+      await resumeRun(result.active_run_id);
+      return;
+    }
+    // 上一台已经测完：扫到新 SN 就先把它的结果清掉，别让表格和横幅还停在上一台上
+    if (run.value) stopPolling();
+    run.value = null;
     scan.value = result;
     sn.value = result.sn;
-    scanFeedback.value = result.report
-      ? { kind: result.can_start ? "success" : "error", message: result.message, reportId: result.report.id }
-      : { kind: result.can_start ? "success" : "error", message: result.message };
-    if (result.active_run_id) await resumeRun(result.active_run_id);
+    scanFeedback.value = result.can_start
+      ? { kind: "success", message: result.message, reportId: result.report?.id }
+      : { kind: "error", message: result.message, reportId: result.report?.id };
+    if (result.can_start) {
+      playTick();
+      // 扫码即测：预检通过直接开测，不用再点“开始测试”
+      if (autoStart.value) await startTest();
+    } else {
+      playFail();
+      focusSn();
+    }
   } catch (error) {
     scan.value = null;
     scanFeedback.value = { kind: "error", message: (error as Error).message };
+    playFail();
+    focusSn();
   }
 }
 
@@ -238,14 +271,13 @@ async function scanSn() {
 async function startTest() {
   if (!scan.value?.can_start || running.value || starting.value) return;
   const script = currentScript.value;
-  const operator = session.user?.username || "";
-  if (!operator) { toast("请填写测试操作员", "error"); return; }
+  if (!script) return;
   starting.value = true;
   try {
     const token = pollToken;
     const created = await api<TestRun>("/api/test-runs", {
       method: "POST",
-      body: { sn: scan.value.sn, script_id: script!.id, operator, station: selectedStation.value || undefined },
+      body: { sn: scan.value.sn, script_id: script.id, station: selectedStation.value || undefined },
     });
     if (token !== pollToken) return; // 请求期间执行台已被清空
     run.value = created;
@@ -253,6 +285,7 @@ async function startTest() {
     pollRun();
   } catch (error) {
     toast((error as Error).message, "error");
+    focusSn();
   } finally {
     starting.value = false;
   }
@@ -264,7 +297,7 @@ function stopPolling() {
   window.clearTimeout(pollTimer);
 }
 
-/** 轮询运行状态：执行中每 450ms 一次；完成时提示结果并刷新仪表盘；失败退避到 1500ms。 */
+/** 轮询运行状态：执行中每 450ms 一次；完成时提示结果并刷新看板；失败退避到 1500ms。 */
 async function pollRun() {
   if (!run.value || run.value.status !== "RUNNING") return;
   const token = pollToken;
@@ -279,16 +312,20 @@ async function pollRun() {
     } else {
       scanFeedback.value = {
         kind: result.status === "PASS" ? "success" : "error",
-        message: `测试完成，报告 ${result.report_no} 已与 ${result.sn} 一对一绑定`,
+        message: result.report_no ? `报告 ${result.report_no} 已生成` : "测试结束，报告尚未生成",
         reportId: result.report_id || undefined,
       };
-      toast(`${result.sn} 测试完成：${result.status}`, result.status === "PASS" ? "success" : "error");
+      // 声音 + 看板刷新 + 焦点回到扫码框：操作员不看屏幕也知道结果，直接扫下一台
+      if (result.status === "PASS") playPass();
+      else playFail();
       data.reportsVersion += 1;
       loadDashboard();
+      // 等界面更新完再聚焦：此刻扫码框还是禁用状态（测试中禁用），同步调用 focus() 不会生效
+      void nextTick(focusSn);
     }
   } catch (error) {
     if (token !== pollToken) return;
-    toast(`状态刷新失败：${(error as Error).message}`, "error");
+    toastOnce("production-poll", `状态刷新失败：${(error as Error).message}`, "error");
     pollTimer = window.setTimeout(pollRun, 1500);
   }
 }
@@ -306,24 +343,24 @@ async function resumeRun(runId: string) {
   selectedStation.value = boundScript ? (boundScript.station_code || "") : "";
   ensureSelection();
   sn.value = result.sn;
+  scan.value = { sn: result.sn, can_start: false, message: "", report: null } as ScanResult;
   scanFeedback.value = result.status === "RUNNING"
     ? { kind: "", message: `正在测试 ${result.sn}，请勿断开产品连接` }
-    : { kind: result.status === "PASS" ? "success" : "error", message: `测试完成，报告 ${result.report_no} 已与 ${result.sn} 一对一绑定`, reportId: result.report_id || undefined };
+    : { kind: result.status === "PASS" ? "success" : "error", message: `报告 ${result.report_no || ""} 已与 ${result.sn} 绑定`, reportId: result.report_id || undefined };
   if (result.status === "RUNNING") pollRun();
 }
 
-/** F2 快捷键开始测试（报告弹窗打开时不触发）。 */
+/** 快捷键：F2 开始测试；任何弹窗开着的时候都不响应（免得在弹窗里按 F2 把测试开起来）。 */
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === "F2" && !modals.reportId) {
-    event.preventDefault();
-    startTest();
-  }
+  if (event.key !== "F2" || modalStack.length > 0) return;
+  event.preventDefault();
+  startTest();
 }
 
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   // 先同步清空执行台再加载数据：避免加载期间操作员已扫码的 SN 被 resetConsole 覆盖
-  resetConsole();
+  stopPolling();
   await Promise.all([
     loadStationSettings().catch((error) => toast((error as Error).message, "error")),
     loadMasterData(),
@@ -334,6 +371,7 @@ onMounted(async () => {
     const active = await api<TestRun | null>("/api/test-runs/active");
     if (active) await resumeRun(active.id);
   } catch { /* 无活动运行或探测失败均可忽略 */ }
+  focusSn();
 });
 
 onUnmounted(() => {
@@ -344,382 +382,348 @@ onUnmounted(() => {
 
 <template>
   <div>
-    <!-- 指标卡带：今日测试 / 一次通过率 / 累计报告 / 累计失败，左侧色调光条 + hover 上浮 -->
-    <div class="metrics-grid">
-      <article class="metric-card tone-gold">
-        <span class="metric-icon"><NavIcon name="bolt" /></span>
-        <span class="metric-label">今日测试</span>
-        <strong>{{ dashboard?.today ?? 0 }}</strong>
-        <small>产品数量</small>
-      </article>
-      <article class="metric-card tone-green">
-        <span class="metric-icon"><NavIcon name="check-circle" /></span>
-        <span class="metric-label">今日一次通过率</span>
-        <strong>{{ dashboard?.today ? `${((dashboard.today_passed / dashboard.today) * 100).toFixed(1)}%` : "—" }}</strong>
-        <small>{{ dashboard?.today_passed ?? 0 }} 项通过</small>
-      </article>
-      <article class="metric-card tone-sky">
-        <span class="metric-icon"><NavIcon name="layers" /></span>
-        <span class="metric-label">累计报告</span>
-        <strong>{{ dashboard?.total ?? 0 }}</strong>
-        <small>每次测试一份报告</small>
-      </article>
-      <article class="metric-card tone-red">
-        <span class="metric-icon"><NavIcon name="alert" /></span>
-        <span class="metric-label">累计失败</span>
-        <strong>{{ dashboard?.failed ?? 0 }}</strong>
-        <small>待分析与处理</small>
-      </article>
+    <!-- 页头：标题说明 + 今日/累计数字（一行，不占首屏） -->
+    <div class="page-toolbar">
+      <div>
+        <h2>生产测试</h2>
+        <p>选好产品与流程，扫描 SN 后开始测试；每次测试生成一份报告。</p>
+      </div>
+      <div class="stat-strip">
+        <span class="stat">今日 <b>{{ dashboard?.today ?? 0 }}</b></span>
+        <span class="stat pass">通过 <b>{{ dashboard?.today_passed ?? 0 }}</b></span>
+        <span class="stat fail">不合格 <b>{{ dashboard?.today_failed ?? 0 }}</b></span>
+        <span class="stat">一次通过率 <b>{{ todayYield }}</b></span>
+        <span class="stat">累计 <b>{{ dashboard?.total ?? 0 }}</b></span>
+      </div>
     </div>
 
-    <div class="test-layout">
-      <!-- 测试执行台：三级索引选择器 → 流程横幅 → 扫码区 → 测试项明细表 -->
-      <article class="card test-console">
-        <div class="card-header">
-          <div><span class="eyebrow">TEST SEQUENCE</span><h2>测试执行台</h2></div>
-          <StatusBadge :status="overallBadge" />
+    <article class="card console">
+      <!-- 三级索引：产品型号 / 测试工站 / 测试流程 -->
+      <div class="pickers">
+        <div class="field">
+          <label for="production-product">产品型号</label>
+          <select id="production-product" v-model="selectedProduct" :disabled="pickersDisabled" @change="onProductChange">
+            <option v-if="!productOptions.length" value="">无可用产品</option>
+            <option v-for="option in productOptions" :key="option.code" :value="option.code">{{ option.label }}</option>
+          </select>
         </div>
+        <div class="field">
+          <label for="production-station">测试工站</label>
+          <select id="production-station" v-model="selectedStation" :disabled="pickersDisabled" @change="onStationChange">
+            <option v-if="!stationOptions.length" value="">—</option>
+            <option v-for="code in stationOptions" :key="code" :value="code">{{ stationLabel(code) }}</option>
+          </select>
+        </div>
+        <div v-if="matches.length" class="field">
+          <label for="production-flow">测试流程</label>
+          <select id="production-flow" v-model="selectedScriptId" :disabled="pickersDisabled" @change="onFlowChange">
+            <option v-for="script in matches" :key="script.id" :value="script.id">{{ script.name }} · v{{ script.version }}</option>
+          </select>
+        </div>
+      </div>
 
-        <div class="picker-row">
-          <div class="field">
-            <label for="production-product">产品型号</label>
-            <select id="production-product" v-model="selectedProduct" :disabled="pickersDisabled" @change="onProductChange">
-              <option v-if="!productOptions.length" value="">无可用产品</option>
-              <option v-for="option in productOptions" :key="option.code" :value="option.code">{{ option.label }}</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="production-station">测试工站</label>
-            <select id="production-station" v-model="selectedStation" :disabled="pickersDisabled" @change="onStationChange">
-              <option v-if="!stationOptions.length" value="">—</option>
-              <option v-for="code in stationOptions" :key="code" :value="code">{{ stationLabel(code) }}</option>
-            </select>
-          </div>
-          <div v-if="matches.length" class="field">
-            <label for="production-flow">测试流程</label>
-            <select id="production-flow" v-model="selectedScriptId" :disabled="pickersDisabled" @change="onFlowChange">
-              <option v-for="script in matches" :key="script.id" :value="script.id">{{ script.name }} · v{{ script.version }}</option>
-            </select>
-          </div>
+      <!-- 结果横幅：通栏大字，隔几米也看得出合格 / 不合格 -->
+      <div class="result-banner" :class="resultState" aria-live="polite">
+        <span class="banner-icon">
+          <NavIcon :name="resultState === 'pass' ? 'check-circle' : resultState === 'fail' || resultState === 'blocked' ? 'alert' : 'scan'" />
+        </span>
+        <div class="banner-text">
+          <template v-if="resultState === 'idle'">
+            <strong>等待扫码</strong>
+            <span>{{ currentScript ? `当前流程：${currentScript.name}（v${currentScript.version}）` : "该产品在当前工站下没有绑定的测试流程" }}</span>
+          </template>
+          <template v-else-if="resultState === 'running'">
+            <strong>测试中 <small>{{ run?.sn }}</small></strong>
+            <span>正在执行：{{ currentItem?.name || "准备中" }} · 已用时 {{ runDuration }}</span>
+          </template>
+          <template v-else-if="resultState === 'pass'">
+            <strong class="verdict">合格 <small>PASS</small></strong>
+            <span>{{ run?.sn }} · 用时 {{ runDuration }} · MES {{ run?.report_id ? mesStatusText(run.mes_status) : "报告生成中" }}</span>
+          </template>
+          <template v-else-if="resultState === 'fail'">
+            <strong class="verdict">不合格 <small>FAIL</small></strong>
+            <span>{{ run?.sn }} · {{ firstFailure ? `${firstFailure.name}：${firstFailure.message}` : "请查看下方失败项" }}</span>
+          </template>
+          <template v-else-if="resultState === 'ready'">
+            <strong>已绑定 <small>{{ scan?.sn }}</small></strong>
+            <span>{{ scan?.attempt && scan?.max_attempts ? `第 ${scan.attempt}/${scan.max_attempts} 次 · ` : "" }}可以开始测试{{ autoStart ? "（扫码即测已开启）" : "" }}</span>
+          </template>
+          <template v-else>
+            <strong>不能开始测试 <small>{{ scan?.sn }}</small></strong>
+            <span>{{ scanFeedback.message }}</span>
+          </template>
         </div>
+        <div class="banner-actions">
+          <button v-if="scanFeedback.reportId" class="btn btn-secondary btn-small" type="button" @click="openReport(scanFeedback.reportId!)">查看报告</button>
+          <button v-if="resultState === 'pass' || resultState === 'fail'" class="btn btn-secondary btn-small" type="button" @click="resetConsole">下一台</button>
+        </div>
+      </div>
 
-        <div class="script-banner" :class="{ 'no-match': bannerFlow.noMatch }">
-          <div class="banner-cell"><span>产品型号</span><strong>{{ selectedProduct || "—" }}</strong></div>
-          <div class="banner-cell"><span>测试工站</span><strong>{{ stationOptions.length ? (selectedStation || "不限工站") : "—" }}</strong></div>
-          <div class="banner-flow">
-            <span>{{ bannerFlow.name }}</span>
-            <small>{{ bannerFlow.meta }}</small>
-          </div>
-        </div>
-
-        <form class="scan-zone" @submit.prevent="scanSn">
-          <label for="sn-input">产品序列号（SN）</label>
-          <div class="scan-input-row">
-            <span class="scan-icon"><NavIcon name="scan" /></span>
-            <input
-              id="sn-input"
-              ref="snInput"
-              v-model="sn"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="扫描或输入 SN，按 Enter 确认"
-              maxlength="128"
-              :disabled="running"
-            >
-            <button class="btn btn-secondary" type="submit" :disabled="running">绑定 SN</button>
-          </div>
-          <div class="scan-feedback" :class="scanFeedback.kind">
-            {{ scanFeedback.message }}
-            <button v-if="scanFeedback.reportId" class="text-button" type="button" @click="openReport(scanFeedback.reportId!)">查看已有报告</button>
-          </div>
-        </form>
-
-        <div class="sequence-heading">
-          <div>
-            <h3>测试项目</h3>
-            <span>{{ run ? run.id : (scan ? `${scan.sn} · 已绑定当前流程` : "等待扫描产品") }}</span>
-          </div>
-          <StatusBadge :status="overallBadge" />
-        </div>
-        <div class="progress-track"><i :style="{ width: `${progress}%` }" :class="{ failed: run?.status === 'FAIL' }" /></div>
-        <div class="table-wrap test-table-wrap">
-          <table class="data-table test-table">
-            <thead><tr><th>#</th><th>测试项</th><th>实测值</th><th>判定条件</th><th>耗时</th><th>结果</th></tr></thead>
-            <tbody>
-              <tr v-for="(item, index) in tableItems" :key="index" :class="`row-${(item.status || 'PENDING').toLowerCase()}`">
-                <td>{{ String(index + 1).padStart(2, "0") }}</td>
-                <td>
-                  {{ item.name }}
-                  <span v-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message">{{ item.message }}</span>
-                  <details v-if="item.prints?.length" class="item-prints">
-                    <summary class="text-button">打印（{{ item.prints.length }} 条）</summary>
-                    <pre>{{ item.prints.map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
-                  </details>
-                </td>
-                <td :title="displayValue(item.actual)">{{ displayValue(item.actual) }}</td>
-                <td>{{ displayValue(item.expected) }}</td>
-                <td>{{ item.status === "PENDING" ? "—" : formatDuration(item.duration_ms) }}</td>
-                <td><StatusBadge :status="item.status" /></td>
-              </tr>
-              <tr v-if="!tableItems.length"><td colspan="6" class="empty-row">请选择测试流程</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </article>
-
-      <!-- 当前产品面板：状态环 + 运行明细 + 开始/清空操作 + MES 状态 -->
-      <aside class="card run-panel">
-        <div class="card-header">
-          <div><span class="eyebrow">CURRENT UNIT</span><h2>当前产品</h2></div>
-          <span class="live-dot" :class="{ running }" />
-        </div>
-        <div class="unit-status" :class="unitStatus.className">
-          <div class="status-ring"><span>{{ unitStatus.ring }}</span></div>
-          <p>{{ unitStatus.text }}</p>
-        </div>
-        <dl class="unit-details">
-          <div><dt>产品 SN</dt><dd>{{ run?.sn || scan?.sn || "—" }}</dd></div>
-          <div><dt>产品型号</dt><dd>{{ run?.product_model || currentScript?.product_model || "—" }}</dd></div>
-          <div><dt>工位</dt><dd>{{ run?.station || selectedStation || data.settings?.station_id || "STATION-01" }}</dd></div>
-          <div><dt>脚本版本</dt><dd>{{ run ? `v${run.script_version}` : (currentScript ? `v${currentScript.version}` : "—") }}</dd></div>
-          <div><dt>开始时间</dt><dd>{{ run ? formatTime(run.started_at) : "—" }}</dd></div>
-        </dl>
-        <div class="operator-field field">
-          <label for="operator-input">测试操作员（登录账号）</label>
-          <input id="operator-input" :value="run?.operator || session.user?.username" readonly title="由当前登录账号自动记录，不能手工修改">
-        </div>
-        <button class="btn btn-primary btn-large btn-block" :disabled="!scan?.can_start || running || starting" @click="startTest">
+      <!-- 扫码 + 开始：同一排，光标始终在扫码框 -->
+      <form class="scan-row" @submit.prevent="scanSn">
+        <label class="sr-only" for="sn-input">产品序列号（SN）</label>
+        <span class="scan-icon" aria-hidden="true"><NavIcon name="scan" /></span>
+        <input
+          id="sn-input"
+          ref="snInput"
+          v-model="sn"
+          class="sn-input"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="扫描或输入 SN，按 Enter 确认"
+          maxlength="128"
+          :disabled="running"
+        >
+        <button
+          class="btn btn-primary btn-large start-button"
+          type="button"
+          :disabled="!scan?.can_start || running || starting"
+          @click="startTest"
+        >
           <span>开始测试</span><kbd>F2</kbd>
         </button>
-        <button class="btn btn-ghost btn-block" @click="resetConsole">清空 / 下一台</button>
-        <div class="mes-state">
-          <span>MES 状态</span>
-          <strong>{{ run ? (run.report_id ? mesStatusText(run.mes_status) : "报告生成中") : "等待生成报告" }}</strong>
-        </div>
-        <p class="shortcut-tip">扫码枪确认：Enter　·　开始测试：F2</p>
-      </aside>
-    </div>
+        <button class="btn btn-ghost" type="button" :disabled="running" title="清空当前结果，换下一台" @click="resetConsole">清空</button>
+        <!-- 隐形的提交按钮：保证在 SN 框里按 Enter 一定触发扫码预检 -->
+        <button type="submit" tabindex="-1" aria-hidden="true" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">绑定 SN</button>
+      </form>
+      <p class="scan-feedback" :class="scanFeedback.kind">
+        {{ scanFeedback.message }}
+        <button v-if="scanFeedback.reportId && resultState !== 'pass' && resultState !== 'fail'" class="text-button" type="button" @click="openReport(scanFeedback.reportId!)">查看已有报告</button>
+      </p>
 
-    <!-- 最近测试报告：最近 5 份以芯片卡横向排列，点击直接打开报告详情弹窗 -->
-    <article class="card recent-card">
-      <div class="card-header">
-        <div><span class="eyebrow">TRACEABILITY</span><h2>最近测试报告</h2></div>
-        <RouterLink class="text-button" to="/reports">查看全部报告 →</RouterLink>
+      <!-- 测试项明细 -->
+      <div class="table-head">
+        <div>
+          <h3>测试项目</h3>
+          <span class="mono">{{ run ? `${run.id} · ${run.station} · ${run.operator}` : (scan ? `${scan.sn} · 已绑定当前流程` : "等待扫描产品") }}</span>
+        </div>
+        <StatusBadge :status="overallBadge" />
       </div>
-      <div class="recent-reports-list">
-        <button
-          v-for="report in (dashboard?.recent_reports || []).slice(0, 5)"
-          :key="report.id"
-          class="recent-report-chip"
-          :class="report.status.toLowerCase()"
-          type="button"
-          @click="openReport(report.id)"
-        >
-          <span class="chip-dot" aria-hidden="true" />
-          <strong class="mono">{{ report.report_no }}</strong>
-          <span>{{ report.sn }}</span>
-          <small>{{ formatTime(report.finished_at) }}</small>
-          <em>{{ report.status === "PASS" ? "合格" : "不合格" }}</em>
-        </button>
-        <p v-if="!dashboard?.recent_reports?.length" class="recent-empty">暂无报告，扫描 SN 开始第一台产品测试</p>
+      <div class="progress-track"><i :style="{ width: `${progress}%` }" :class="{ failed: run?.status === 'FAIL' }" /></div>
+      <div class="table-wrap test-table-wrap">
+        <table class="data-table test-table">
+          <thead><tr><th>#</th><th>测试项</th><th>实测值</th><th>判定条件</th><th>耗时</th><th>结果</th></tr></thead>
+          <tbody>
+            <tr v-for="(item, index) in tableItems" :key="index" :class="`row-${(item.status || 'PENDING').toLowerCase()}`">
+              <td class="num">{{ String(index + 1).padStart(2, "0") }}</td>
+              <td>
+                {{ item.name }}
+                <span v-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message">{{ item.message }}</span>
+                <details v-if="item.prints?.length" class="item-prints">
+                  <summary class="text-button">打印（{{ item.prints.length }} 条）</summary>
+                  <pre>{{ item.prints.map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
+                </details>
+              </td>
+              <td class="mono" :title="displayValue(item.actual)">{{ displayValue(item.actual) }}</td>
+              <td>{{ displayValue(item.expected) }}</td>
+              <td class="num">{{ item.status === "PENDING" ? "—" : formatDuration(item.duration_ms) }}</td>
+              <td><StatusBadge :status="item.status" /></td>
+            </tr>
+            <tr v-if="!tableItems.length"><td colspan="6" class="empty-row">请选择测试流程</td></tr>
+          </tbody>
+        </table>
       </div>
     </article>
+
+    <div class="bottom-grid">
+      <!-- 最近测试报告：点击直接打开报告详情弹窗 -->
+      <article class="card">
+        <div class="card-header">
+          <div><span class="eyebrow">TRACEABILITY</span><h2>最近测试报告</h2></div>
+          <RouterLink class="text-button" to="/reports">查看全部报告 →</RouterLink>
+        </div>
+        <div class="recent-list">
+          <button
+            v-for="report in (dashboard?.recent_reports || []).slice(0, 6)"
+            :key="report.id"
+            class="recent-item"
+            :class="report.status.toLowerCase()"
+            type="button"
+            @click="openReport(report.id)"
+          >
+            <span class="chip-dot" aria-hidden="true" />
+            <strong class="mono">{{ report.sn }}</strong>
+            <span>{{ report.product_model }}</span>
+            <small>{{ formatTime(report.finished_at) }}</small>
+            <em>{{ report.status === "PASS" ? "合格" : "不合格" }}</em>
+          </button>
+          <p v-if="!dashboard?.recent_reports?.length" class="recent-empty">暂无报告，扫描 SN 开始第一台产品测试</p>
+        </div>
+      </article>
+
+      <!-- 失败项排行：最近 7 天哪些测试项失败得最多，分析质量问题时先看这里 -->
+      <article class="card">
+        <div class="card-header">
+          <div><span class="eyebrow">TOP FAILURES</span><h2>失败项排行 · 近 {{ dashboard?.fail_ranking_days || 7 }} 天</h2></div>
+          <RouterLink class="text-button" to="/reports?status=FAIL">查失败报告 →</RouterLink>
+        </div>
+        <ol v-if="dashboard?.fail_ranking?.length" class="ranking">
+          <li v-for="(entry, index) in dashboard.fail_ranking" :key="entry.name">
+            <span class="rank num">{{ index + 1 }}</span>
+            <div class="rank-body">
+              <div class="rank-line"><strong>{{ entry.name }}</strong><b class="num">{{ entry.count }} 次</b></div>
+              <div class="rank-bar"><i :style="{ width: `${(entry.count / (dashboard.fail_ranking?.[0]?.count || 1)) * 100}%` }" /></div>
+              <small v-if="entry.products.length">{{ entry.products.join("、") }}</small>
+            </div>
+          </li>
+        </ol>
+        <p v-else class="recent-empty">这段时间没有失败记录</p>
+      </article>
+    </div>
   </div>
 </template>
 
 <style scoped>
-/* 指标卡带：四列等宽；卡片含左侧图标气泡、大数字与色调光晕 */
-.metrics-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 18px; }
-.metric-card {
-  position: relative;
-  padding: 16px 18px 14px 20px;
-  background: var(--card-grad);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow);
-  overflow: hidden;
-  transition: transform .18s, border-color .18s, box-shadow .18s;
-}
-.metric-card:hover { transform: translateY(-3px); border-color: var(--border-strong); box-shadow: var(--shadow-lg); }
-/* 卡内左侧色调光条（颜色随 tone-* 变化），替代旧版右上角光晕，横向排列更整齐 */
-.metric-card::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 14px;
-  bottom: 14px;
-  width: 3px;
-  border-radius: 2px;
-  background: var(--tone, var(--primary));
-  box-shadow: 0 0 10px var(--tone, var(--primary));
-  opacity: .75;
-}
-/* 指标色调色板：金（主色）/ 绿（通过）/ 冰青（运行）/ 红（失败） */
-.tone-gold { --tone: #f0b64a; }
-.tone-green { --tone: #4ade80; }
-.tone-sky { --tone: #4cc9f0; }
-.tone-red { --tone: #f87171; }
-.metric-icon {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  margin-bottom: 10px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--tone, var(--primary)) 14%, transparent);
-  color: var(--tone, var(--primary));
-  box-shadow: 0 0 12px color-mix(in srgb, var(--tone, var(--primary)) 22%, transparent);
-}
-.metric-icon svg { width: 19px; height: 19px; }
-.metric-label { display: block; color: var(--text-2); font-size: 12px; }
-.metric-card strong { display: block; margin: 3px 0 2px; font-size: 26px; font-variant-numeric: tabular-nums; letter-spacing: .3px; }
-.metric-card small { color: var(--text-3); font-size: 11.5px; }
+/* 结果横幅 + 扫码排之间留白；三级索引一行排开 */
+.pickers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 16px 18px 0; }
 
-/* 主布局：左侧执行台（宽）+ 右侧当前产品面板（窄、sticky 跟随） */
-.test-layout { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(280px, 1fr); gap: 16px; align-items: start; }
-
-/* 三级索引选择器：产品型号 / 测试工站 / 测试流程 */
-.picker-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 14px 18px 0; }
-
-/* 流程横幅：当前收敛出的产品/工站/流程快照；无匹配时转警示色 */
-.script-banner {
+/* 结果横幅：状态决定底色与图标；合格/不合格时左侧大字 */
+.result-banner {
   display: flex;
   align-items: center;
-  gap: 22px;
+  gap: 14px;
+  min-height: 76px;
   margin: 14px 18px 0;
-  padding: 11px 14px;
-  background: var(--primary-soft);
-  border: 1px solid var(--primary-border);
-  border-radius: var(--radius);
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
 }
-.script-banner.no-match { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 42%, transparent); }
-.banner-cell span { display: block; color: var(--text-3); font-size: 11px; }
-.banner-cell strong { font-size: 13px; }
-.banner-flow { flex: 1; min-width: 0; text-align: right; }
-.banner-flow span { display: block; font-weight: 700; font-size: 13px; }
-.banner-flow small { color: var(--text-2); font-size: 11.5px; }
+.banner-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--surface-3);
+  color: var(--text-3);
+  flex: none;
+}
+.banner-icon svg { width: 24px; height: 24px; }
+.banner-text { flex: 1; min-width: 0; }
+.banner-text strong { display: block; font-size: 16px; font-weight: 600; line-height: 1.3; }
+.banner-text strong small { margin-left: 8px; font-family: var(--mono); font-size: 14px; font-weight: 600; opacity: .85; }
+.banner-text span { display: block; margin-top: 2px; color: var(--text-2); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.banner-text .verdict { font-size: 32px; font-weight: 700; letter-spacing: 4px; line-height: 1.15; }
+.banner-text .verdict small { font-size: 16px; letter-spacing: 2px; }
+.banner-actions { display: flex; gap: 8px; flex: none; }
 
-/* 扫码区：SN 输入框 + 绑定按钮 + 校验反馈 */
-.scan-zone { padding: 14px 18px 0; }
-.scan-zone > label { display: block; margin-bottom: 6px; color: var(--text-2); font-size: 12px; font-weight: 600; }
-.scan-input-row { display: flex; gap: 10px; }
-.scan-icon { display: grid; place-items: center; width: 42px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--surface-2); color: var(--primary); }
+.result-banner.ready { background: var(--running-soft); border-color: color-mix(in srgb, var(--running) 40%, transparent); }
+.result-banner.ready .banner-icon { background: color-mix(in srgb, var(--running) 18%, transparent); color: var(--running); }
+.result-banner.running { background: var(--running-soft); border-color: color-mix(in srgb, var(--running) 55%, transparent); }
+.result-banner.running .banner-icon { background: color-mix(in srgb, var(--running) 20%, transparent); color: var(--running); animation: pulse 1.2s ease-in-out infinite; }
+.result-banner.pass { background: var(--pass-soft); border-color: color-mix(in srgb, var(--pass) 55%, transparent); }
+.result-banner.pass .verdict { color: var(--pass); }
+.result-banner.pass .banner-icon { background: color-mix(in srgb, var(--pass) 18%, transparent); color: var(--pass); }
+.result-banner.fail { background: var(--fail-soft); border-color: color-mix(in srgb, var(--fail) 55%, transparent); }
+.result-banner.fail .verdict { color: var(--fail); }
+.result-banner.fail .banner-icon { background: color-mix(in srgb, var(--fail) 18%, transparent); color: var(--fail); }
+.result-banner.blocked { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 50%, transparent); }
+.result-banner.blocked .banner-icon { background: color-mix(in srgb, var(--warning) 18%, transparent); color: var(--warning); }
+@keyframes pulse { 50% { opacity: .45; } }
+
+/* 扫码排：图标 + SN 输入框 + 开始（主操作）+ 清空 */
+.scan-row { display: flex; align-items: stretch; gap: 10px; padding: 14px 18px 0; }
+.scan-icon {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text-3);
+  flex: none;
+}
+.scan-row:focus-within .scan-icon { border-color: var(--primary); color: var(--primary); }
 .scan-icon svg { width: 20px; height: 20px; }
-.scan-input-row input {
+.sn-input {
   flex: 1;
-  padding: 10px 12px;
+  min-width: 0;
+  height: 46px;
+  padding: 0 14px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--input-bg);
   color: var(--text);
-  font: 15px var(--mono);
+  font: 600 17px var(--mono);
   letter-spacing: .5px;
   outline: none;
   transition: border-color .15s, box-shadow .15s;
 }
-.scan-input-row input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
-.scan-feedback { min-height: 22px; margin-top: 7px; font-size: 12.5px; color: var(--text-3); }
-.scan-feedback.success { color: var(--pass); }
+.sn-input:focus { border-color: var(--primary); box-shadow: var(--glow-primary); }
+.sn-input::placeholder { font: 400 14px var(--font-sans); letter-spacing: 0; }
+.start-button { height: 46px; padding: 0 20px; flex: none; }
+.scan-row .btn-ghost { flex: none; }
+.scan-feedback { min-height: 20px; margin: 8px 18px 0; font-size: 13px; color: var(--text-3); }
+.scan-feedback.success { color: var(--text-2); }
 .scan-feedback.error { color: var(--fail); }
+.scan-feedback .text-button { margin-left: 8px; }
 
 /* 测试项明细：序号 / 名称 / 实测值 / 判定条件 / 耗时 / 结果 */
-.sequence-heading { display: flex; align-items: center; justify-content: space-between; padding: 12px 18px 8px; }
-.sequence-heading h3 { font-size: 14px; }
-.sequence-heading span { color: var(--text-3); font-size: 11.5px; font-family: var(--mono); }
-.progress-track { height: 5px; margin: 0 18px 10px; background: var(--surface-3); border-radius: 3px; overflow: hidden; }
-.progress-track i { display: block; height: 100%; background: var(--grad-primary); border-radius: 3px; transition: width .3s; }
+.table-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px 8px; }
+.table-head h3 { font-size: 14px; font-weight: 600; }
+.table-head span { margin-left: 10px; color: var(--text-3); font-size: 12px; }
+.progress-track { height: 4px; margin: 0 18px 10px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
+.progress-track i { display: block; height: 100%; background: var(--primary); border-radius: 2px; transition: width .3s; }
 .progress-track i.failed { background: var(--fail); }
-.test-table-wrap { max-height: 430px; overflow-y: auto; }
-.test-table td { font-size: 12.5px; }
-.test-table td:nth-child(3) { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.item-message { display: block; color: var(--fail); font-size: 11.5px; }
+.test-table-wrap { max-height: 460px; overflow-y: auto; }
+.test-table td { font-size: 13px; }
+.test-table td:nth-child(3) { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item-message { display: block; margin-top: 2px; color: var(--fail); font-size: 12px; }
 /* “打印变量”动作的输出：默认收起，点开看每条“显示名 = 值” */
-.item-prints pre { max-height: 160px; overflow: auto; margin: 4px 0 0; padding: 6px 8px; background: var(--surface-3); border-radius: 6px; font: 11px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
-/* 测试项行底色：结果语义色 7% 透明叠加，保持整表对齐可读 */
+.item-prints pre { max-height: 160px; overflow: auto; margin: 6px 0 2px; padding: 6px 8px; background: var(--surface-3); border-radius: 6px; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
+/* 测试项行底色：结果语义色的淡淡一层 */
 .row-pass { background: color-mix(in srgb, var(--pass) 7%, transparent); }
-.row-fail { background: color-mix(in srgb, var(--fail) 7%, transparent); }
-.row-running { background: color-mix(in srgb, var(--running) 9%, transparent); }
+.row-fail { background: color-mix(in srgb, var(--fail) 8%, transparent); }
+.row-running { background: color-mix(in srgb, var(--running) 10%, transparent); }
 
-/* 当前产品面板：状态环旋转指示运行中，颜色随结果变化 */
-.run-panel { position: sticky; top: calc(var(--topbar-h) + 16px); }
-.live-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--border-strong); }
-.live-dot.running { background: var(--running); box-shadow: 0 0 8px var(--running); animation: pulse 1.1s infinite; }
-@keyframes pulse { 50% { opacity: .35; } }
-.unit-status { padding: 18px 16px 10px; text-align: center; }
-.status-ring {
+/* 底部两栏：最近报告 + 失败项排行 */
+.bottom-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }
+.recent-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; padding: 14px 18px; }
+.recent-item {
   display: grid;
-  place-items: center;
-  width: 108px;
-  height: 108px;
-  margin: 0 auto 10px;
-  border: 5px solid var(--surface-3);
-  border-radius: 50%;
-  color: var(--text-3);
-  font-size: 15px;
-  font-weight: 800;
-  letter-spacing: 1px;
-}
-.unit-status.running .status-ring { border-color: var(--running-soft); color: var(--running); border-top-color: var(--running); animation: spin 1.2s linear infinite; }
-.unit-status.running .status-ring span { animation: spin 1.2s linear infinite reverse; }
-.unit-status.pass .status-ring { border-color: var(--pass); color: var(--pass); box-shadow: 0 0 18px color-mix(in srgb, var(--pass) 26%, transparent); }
-.unit-status.fail .status-ring { border-color: var(--fail); color: var(--fail); box-shadow: 0 0 18px color-mix(in srgb, var(--fail) 26%, transparent); }
-@keyframes spin { to { transform: rotate(360deg); } }
-.unit-status p { color: var(--text-2); font-size: 12.5px; }
-.unit-details { padding: 8px 18px; }
-.unit-details > div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px dashed var(--border); }
-.unit-details dt { color: var(--text-3); font-size: 12px; }
-.unit-details dd { font-size: 12.5px; font-weight: 600; text-align: right; word-break: break-all; }
-.operator-field { padding: 10px 18px 0; }
-.run-panel .btn-block { width: calc(100% - 36px); margin: 12px 18px 0; }
-.mes-state {
-  display: flex;
-  justify-content: space-between;
-  margin: 14px 18px 0;
-  padding: 9px 12px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  font-size: 12px;
-}
-.mes-state span { color: var(--text-3); }
-.shortcut-tip { padding: 12px 18px 16px; color: var(--text-3); font-size: 11px; text-align: center; }
-
-/* 最近报告：芯片卡横向排列（最多 5 份），点击直达详情；左点颜色区分合格/不合格 */
-.recent-card { margin-top: 16px; }
-.recent-reports-list { display: flex; flex-wrap: wrap; gap: 10px; padding: 14px 18px; }
-.recent-report-chip {
-  display: inline-flex;
+  grid-template-columns: auto auto 1fr;
   align-items: center;
-  gap: 9px;
-  padding: 9px 13px;
+  gap: 4px 8px;
+  padding: 9px 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: var(--input-bg);
-  font-size: 12.5px;
-  transition: border-color .15s, background .15s, transform .15s;
+  background: var(--surface-2);
+  text-align: left;
+  font-size: 13px;
+  transition: border-color .12s, background .12s;
 }
-.recent-report-chip:hover { border-color: var(--border-strong); background: var(--surface-2); transform: translateY(-1px); }
-.recent-report-chip .chip-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
-.recent-report-chip.pass .chip-dot { background: var(--pass); box-shadow: 0 0 7px var(--pass); }
-.recent-report-chip.fail .chip-dot { background: var(--fail); box-shadow: 0 0 7px var(--fail); }
-.recent-report-chip strong { font-size: 12px; letter-spacing: .3px; }
-.recent-report-chip span:not(.chip-dot) { color: var(--text-2); }
-.recent-report-chip small { color: var(--text-3); font-size: 11px; }
-.recent-report-chip em {
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 700;
-  font-style: normal;
-}
-.recent-report-chip.pass em { background: var(--pass-soft); color: var(--pass); }
-.recent-report-chip.fail em { background: var(--fail-soft); color: var(--fail); }
-.recent-empty { padding: 6px 2px; color: var(--text-3); font-size: 12.5px; }
+.recent-item:hover { border-color: var(--border-strong); background: var(--surface-3); }
+.recent-item .chip-dot { width: 7px; height: 7px; border-radius: 50%; grid-row: span 2; align-self: center; }
+.recent-item.pass .chip-dot { background: var(--pass); }
+.recent-item.fail .chip-dot { background: var(--fail); }
+.recent-item strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-item em { font-style: normal; font-weight: 600; }
+.recent-item.pass em { color: var(--pass); }
+.recent-item.fail em { color: var(--fail); }
+.recent-item span { grid-column: 2; color: var(--text-2); }
+.recent-item small { grid-column: 2; color: var(--text-3); font-size: 12px; }
+.recent-empty { padding: 6px 2px; color: var(--text-3); font-size: 13px; }
+.ranking { margin: 0; padding: 10px 18px 14px; list-style: none; }
+.ranking li { display: flex; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--border); }
+.ranking li:last-child { border-bottom: 0; }
+.rank { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--surface-3); color: var(--text-2); font-size: 12px; font-weight: 700; flex: none; }
+.ranking li:first-child .rank { background: var(--fail-soft); color: var(--fail); }
+.rank-body { flex: 1; min-width: 0; }
+.rank-line { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; }
+.rank-line b { color: var(--text-2); font-weight: 600; }
+.rank-bar { height: 4px; margin: 6px 0 4px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
+.rank-bar i { display: block; height: 100%; background: var(--fail); border-radius: 2px; opacity: .75; }
+.rank-body small { color: var(--text-3); font-size: 12px; }
 
-/* 窄屏：单栏堆叠，指标卡两列 */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* 窄屏：底部两栏堆叠，索引选择器竖排 */
 @media (max-width: 1100px) {
-  .test-layout { grid-template-columns: 1fr; }
-  .metrics-grid { grid-template-columns: repeat(2, 1fr); }
-  .run-panel { position: static; }
+  .bottom-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .pickers { grid-template-columns: 1fr; }
+  .banner-text .verdict { font-size: 24px; letter-spacing: 2px; }
 }
 </style>

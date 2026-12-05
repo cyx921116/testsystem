@@ -1,21 +1,43 @@
 <script setup lang="ts">
-/** 通讯配置页：各协议的参数表单/JSON 编辑、保存与“测试连接”验证。 */
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+/**
+ * 通讯配置页：通讯项的参数表单/JSON 编辑、保存与“测试连接”验证。
+ * 通讯项按协议类型分组：每组的内置项（名字即类型）+ 用户新建的自定义项（如“串口-主板”，同类型可建多个）。
+ * 地址支持 ?name=通讯项名字（直接选中）与 ?new=协议类型（直接弹出新建）。
+ */
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import { api } from "../lib/api";
 import { downloadText, fileTimestamp, parseJsonField } from "../lib/format";
 import { protocolSymbols } from "../lib/constants";
 import type { CommLogEntry, ProtocolInfo } from "../lib/types";
+import NavIcon from "../components/NavIcon.vue";
+import { confirmDialog } from "../stores/confirm";
+import { loadCommItems, openCommItemCreator } from "../stores/commItems";
 import { toast } from "../stores/toast";
 
-/** 通讯配置页：左侧协议导航 + 右侧按分组的动态参数表单（字段元数据来自后端），页底 Carvera 通讯日志。 */
+/** 通讯配置页：左侧通讯项导航（按协议类型分组）+ 右侧按分组的动态参数表单（字段元数据来自后端），页底 Carvera 通讯日志。 */
 const protocols = ref<ProtocolInfo[]>([]);
 const selectedName = ref("simulator");
 const formValues = reactive<Record<string, any>>({});
 const protocolJson = ref("");
 const testResult = reactive<{ kind: "" | "success" | "error"; text: string }>({ kind: "", text: "" });
 const saving = ref(false);
+const route = useRoute();
+const router = useRouter();
 
 const protocol = computed(() => protocols.value.find((item) => item.name === selectedName.value));
+
+/** 左侧导航：按协议类型分组，组内内置项在前、自定义项按创建顺序。 */
+const protocolGroups = computed(() => {
+  const byProtocol: Record<string, ProtocolInfo[]> = {};
+  protocols.value.forEach((item) => (byProtocol[item.protocol] ||= []).push(item));
+  return Object.entries(byProtocol).map(([type, items]) => ({
+    type,
+    label: items[0].protocol_label || type,
+    driverAvailable: items.some((item) => item.driver_available),
+    items,
+  }));
+});
 
 const groups = computed(() => {
   const result: Record<string, any[]> = { connection: [], downlink: [], uplink: [] };
@@ -47,12 +69,54 @@ function loadFormValues() {
   protocolJson.value = JSON.stringify(protocol.value?.config || {}, null, 2);
   testResult.kind = "";
   testResult.text = "";
+  savedFingerprint.value = fingerprint();
 }
 
-function selectProtocol(name: string) {
-  selectedName.value = name;
-  loadFormValues();
+/** 表单当前内容的指纹（JSON 写坏了返回 null）：和已保存的指纹不一致就是“有未保存的修改”。 */
+function fingerprint(): string | null {
+  try {
+    return JSON.stringify(collectConfig());
+  } catch {
+    return null;
+  }
 }
+const savedFingerprint = ref<string | null>(null);
+const dirty = computed(() => fingerprint() !== savedFingerprint.value);
+const testing = ref(false);
+
+/** 选中通讯项并把名字写进地址栏（?name=xxx），刷新或分享链接后仍是这一项。 */
+function selectProtocol(name: string, syncAddress = true) {
+  selectedName.value = name;
+  renaming.value = false;
+  loadFormValues();
+  if (syncAddress && route.query.name !== name) router.replace({ query: { ...route.query, name } });
+}
+
+/** 用户点左侧导航切换通讯项：当前项有未保存的修改时先确认（程序内部的切换走 selectProtocol）。 */
+async function switchProtocol(name: string) {
+  if (name === selectedName.value) return;
+  if (dirty.value) {
+    const ok = await confirmDialog({
+      title: "放弃未保存的修改？",
+      message: `通讯项「${protocol.value?.label || ""}」的修改还没有保存，切换到别的通讯项后会丢失。`,
+      confirmLabel: "放弃修改",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  selectProtocol(name);
+}
+
+/** 切到别的页面（侧边栏导航）：同样先确认，避免未保存的连接参数悄悄丢掉。 */
+onBeforeRouteLeave(async () => {
+  if (!dirty.value) return true;
+  return confirmDialog({
+    title: "放弃未保存的修改？",
+    message: `通讯项「${protocol.value?.label || ""}」的修改还没有保存，离开本页后会丢失。`,
+    confirmLabel: "放弃修改",
+    danger: true,
+  });
+});
 
 /** 协议表单字段联动：depends_on 不满足时隐藏字段。 */
 function fieldVisible(field: any): boolean {
@@ -63,10 +127,93 @@ function fieldVisible(field: any): boolean {
 async function loadProtocols() {
   try {
     protocols.value = await api<ProtocolInfo[]>("/api/protocols");
-    if (!protocols.value.some((item) => item.name === selectedName.value)) {
+    const wanted = String(route.query.name || "");
+    if (wanted && protocols.value.some((item) => item.name === wanted)) selectedName.value = wanted;
+    else if (!protocols.value.some((item) => item.name === selectedName.value)) {
       selectedName.value = protocols.value[0]?.name || "simulator";
     }
     loadFormValues();
+    // 地址带 ?new=协议类型（流程编辑器的“+ 新建通讯项”跳转过来）：直接弹出新建
+    const preset = String(route.query.new || "");
+    if (preset) {
+      openCreator(preset);
+      await router.replace({ query: { ...route.query, new: undefined } });
+    }
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+/** 页面已打开时地址栏参数再变化（?name= 选中某项、?new= 弹出新建）也要生效：路由复用同一页面实例，不会重新挂载。 */
+watch([() => route.query.name, () => route.query.new], ([name, preset]) => {
+  const wanted = String(name || "");
+  if (wanted && wanted !== selectedName.value && protocols.value.some((item) => item.name === wanted)) {
+    selectProtocol(wanted, false);
+  }
+  if (String(preset || "")) openCreator(String(preset));
+});
+
+/** 新建通讯项：创建成功后刷新左侧列表并选中新项，方便马上改连接参数。 */
+function openCreator(type?: string) {
+  openCommItemCreator({
+    protocol: type,
+    onCreated: async (item) => {
+      protocols.value = await api<ProtocolInfo[]>("/api/protocols");
+      selectProtocol(item.name);
+    },
+  });
+}
+
+// 自定义通讯项改显示名：在标题处就地编辑（不用 window.prompt——内嵌浏览器不支持它）
+const renaming = ref(false);
+const renameDraft = ref("");
+const renameInput = ref<HTMLInputElement | null>(null);
+const renamingBusy = ref(false);
+
+function startRename() {
+  if (!protocol.value || protocol.value.builtin) return;
+  renameDraft.value = protocol.value.label;
+  renaming.value = true;
+  nextTick(() => renameInput.value?.focus());
+}
+
+/** 提交显示名：只更新列表里的这一项，不动正在编辑的表单。 */
+async function commitRename() {
+  const current = protocol.value;
+  const label = renameDraft.value.trim();
+  if (!current || current.builtin || renamingBusy.value) return;
+  if (!label) { toast("显示名不能为空", "error"); return; }
+  if (label === current.label) { renaming.value = false; return; }
+  renamingBusy.value = true;
+  try {
+    const updated = await api<ProtocolInfo>(`/api/protocols/${current.name}`, { method: "PATCH", body: { label } });
+    protocols.value = protocols.value.map((item) => (item.name === updated.name ? updated : item));
+    renaming.value = false;
+    loadCommItems();
+    toast("显示名已更新", "success");
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    renamingBusy.value = false;
+  }
+}
+
+/** 删除自定义通讯项：被启用中的流程引用时后端会拒绝并说明是哪些流程。 */
+async function removeItem() {
+  const current = protocol.value;
+  if (!current || current.builtin) return;
+  const ok = await confirmDialog({
+    title: "删除通讯项",
+    message: `确定删除通讯项「${current.label}」吗？引用它的流程需要先改用其他通讯项；被启用中的流程引用时无法删除。`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/protocols/${current.name}`, { method: "DELETE" });
+    toast("通讯项已删除", "success");
+    selectProtocol(current.protocol);
+    await Promise.all([loadProtocols(), loadCommItems()]);
   } catch (error) {
     toast((error as Error).message, "error");
   }
@@ -89,6 +236,7 @@ function collectConfig(): Record<string, any> {
 async function saveProtocol(showToast = true) {
   const config = collectConfig();
   await api(`/api/protocols/${selectedName.value}`, { method: "PUT", body: { config } });
+  savedFingerprint.value = JSON.stringify(config);
   if (protocol.value) protocol.value.config = config;
   protocolJson.value = JSON.stringify(config, null, 2);
   if (showToast) toast("通讯配置已保存", "success");
@@ -102,20 +250,28 @@ async function onSave() {
   finally { saving.value = false; }
 }
 
-/** 测试连接：先保存配置再调用后端探测。 */
+/** 测试连接：用表单里的当前内容直接探测（不落库）；通过后再点“保存配置”才会生效。 */
 async function testProtocol() {
+  if (testing.value) return;
+  let config: Record<string, any>;
+  try {
+    config = collectConfig();
+  } catch (error) {
+    toast((error as Error).message, "error");
+    return;
+  }
+  testing.value = true;
   testResult.kind = "";
   testResult.text = "正在连接…";
   try {
-    const config = await saveProtocol(false);
     const response = await api<{ message: string }>(`/api/protocols/${selectedName.value}/test`, { method: "POST", body: { config } });
     testResult.kind = "success";
-    testResult.text = response.message;
-    toast(response.message, "success");
+    testResult.text = dirty.value ? `${response.message}（配置尚未保存）` : response.message;
   } catch (error) {
     testResult.kind = "error";
     testResult.text = (error as Error).message;
-    toast((error as Error).message, "error");
+  } finally {
+    testing.value = false;
   }
 }
 
@@ -171,33 +327,59 @@ onUnmounted(() => window.clearInterval(commTimer));
     <div class="page-toolbar">
       <div>
         <h2>产品通讯配置</h2>
-        <p>统一配置硬件连接，测试流程按测试项引用协议。硬件驱动为可选依赖。</p>
+        <p>统一配置硬件连接，测试流程的测试项按通讯项引用。同一种协议可以建多个通讯项（如两个串口）。硬件驱动为可选依赖。</p>
       </div>
+      <button class="btn btn-secondary" type="button" @click="openCreator()"><NavIcon name="plus" />新建通讯项</button>
     </div>
 
     <div class="protocol-layout">
       <aside class="card protocol-nav">
-        <button
-          v-for="item in protocols"
-          :key="item.name"
-          class="protocol-tab"
-          :class="{ active: item.name === selectedName }"
-          @click="selectProtocol(item.name)"
-        >
-          <span class="protocol-symbol">{{ protocolSymbols[item.name] }}</span>
-          <span>
-            <strong>{{ item.label }}</strong>
-            <small>{{ item.driver_available ? "驱动可用" : "需安装硬件依赖" }}</small>
-          </span>
-        </button>
+        <section v-for="group in protocolGroups" :key="group.type" class="protocol-group">
+          <header class="protocol-group-head">
+            <span class="protocol-symbol">{{ protocolSymbols[group.type] || group.type.slice(0, 4).toUpperCase() }}</span>
+            <strong>{{ group.label }}</strong>
+            <button class="protocol-add" :title="`新建${group.label}通讯项`" @click="openCreator(group.type)">＋</button>
+          </header>
+          <button
+            v-for="item in group.items"
+            :key="item.name"
+            class="protocol-tab"
+            :class="{ active: item.name === selectedName }"
+            :title="item.summary?.connection || item.label"
+            @click="switchProtocol(item.name)"
+          >
+            <span class="protocol-tab-text">
+              <strong>{{ item.label }}</strong>
+              <small>{{ item.builtin ? "内置通讯项" : item.name }}</small>
+            </span>
+          </button>
+          <small class="protocol-group-driver">{{ group.driverAvailable ? "驱动可用" : "需安装硬件依赖" }}</small>
+        </section>
       </aside>
 
       <article v-if="protocol" class="card protocol-editor">
         <div class="card-header">
-          <div><span class="eyebrow">CONNECTION PROFILE</span><h2>{{ protocol.label }}</h2></div>
-          <span class="badge" :class="protocol.driver_available ? 'badge-pass' : 'badge-pending'">{{ protocol.driver_available ? "DRIVER READY" : "DRIVER MISSING" }}</span>
+          <div>
+            <span class="eyebrow">CONNECTION PROFILE</span>
+            <h2 v-if="!renaming">{{ protocol.label }}</h2>
+            <div v-else class="comm-item-rename">
+              <input ref="renameInput" v-model="renameDraft" maxlength="40" aria-label="通讯项显示名" @keyup.enter="commitRename" @keyup.esc="renaming = false">
+              <button class="btn btn-primary" :disabled="renamingBusy" @click="commitRename">保存名称</button>
+              <button class="btn btn-ghost" @click="renaming = false">取消</button>
+            </div>
+          </div>
+          <div class="toolbar-actions">
+            <span v-if="dirty" class="badge badge-warning">有未保存的修改</span>
+            <template v-if="!protocol.builtin">
+              <button class="btn btn-small btn-ghost" type="button" title="修改显示名" @click="startRename">改名</button>
+              <button class="btn btn-small btn-danger-ghost" type="button" title="删除这个自定义通讯项" @click="removeItem">删除</button>
+            </template>
+            <span class="badge" :class="protocol.driver_available ? 'badge-pass' : 'badge-pending'">{{ protocol.driver_available ? "驱动可用" : "驱动未安装" }}</span>
+          </div>
         </div>
-        <p class="protocol-description">{{ protocol.description }}</p>
+        <p class="protocol-description">
+          <template v-if="!protocol.builtin">{{ protocol.protocol_label }} · 内部名字 <code>{{ protocol.name }}</code>（流程里按它引用） · </template>{{ protocol.description }}
+        </p>
 
         <form class="protocol-form" @submit.prevent>
           <section v-for="(fields, group) in groups" v-show="fields.length" :key="group" class="config-section">
@@ -245,9 +427,9 @@ onUnmounted(() => window.clearInterval(commTimer));
         </details>
 
         <div class="form-actions">
-          <button class="btn btn-primary" :disabled="saving" @click="onSave">保存配置</button>
-          <button class="btn btn-secondary" @click="testProtocol">测试连接</button>
-          <span :class="testResult.kind">{{ testResult.text }}</span>
+          <span v-if="testResult.text" :class="testResult.kind">{{ testing ? "" : testResult.text }}</span>
+          <button class="btn btn-secondary" type="button" :disabled="testing" @click="testProtocol">{{ testing ? "连接中…" : "测试连接" }}</button>
+          <button class="btn btn-primary" type="button" :disabled="saving || !dirty" @click="onSave">{{ saving ? "保存中…" : "保存配置" }}</button>
         </div>
       </article>
     </div>
@@ -270,37 +452,60 @@ onUnmounted(() => window.clearInterval(commTimer));
 <style scoped>
 /* 双栏布局：左侧协议类型导航（sticky）+ 右侧配置编辑区 */
 .protocol-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 16px; align-items: start; margin-bottom: 16px; }
-.protocol-nav { padding: 10px; display: flex; flex-direction: column; gap: 4px; }
+/* 左侧导航：按协议类型分组——组头（符号 + 类型名 + 新建按钮 + 驱动状态），组内为各通讯项 */
+.protocol-nav { padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+.protocol-group { display: flex; flex-direction: column; gap: 3px; }
+.protocol-group-head { display: flex; align-items: center; gap: 8px; padding: 0 4px 2px; }
+.protocol-group-head strong { flex: 1; font-size: 12px; color: var(--text-2); }
+.protocol-group-driver { padding: 0 4px; color: var(--text-3); font-size: 10.5px; }
+.protocol-add {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  background: var(--surface-2);
+  font-size: 13px;
+  line-height: 1;
+}
+.protocol-add:hover { color: var(--text); background: var(--surface-3); border-color: var(--border-strong); }
 
-/* 协议类型页签：符号方块 + 名称/说明；激活项高亮 */
+/* 通讯项页签：显示名 + 内置标记 / 内部名字；激活项高亮 */
 .protocol-tab {
   display: flex;
   align-items: center;
-  gap: 10px;
   width: 100%;
-  padding: 9px 10px;
+  padding: 8px 10px 8px 12px;
+  border-left: 2px solid transparent;
   border-radius: 8px;
   text-align: left;
   transition: background .12s;
 }
 .protocol-tab:hover { background: var(--surface-2); }
-/* 激活页签：金→橙渐变底，与设计令牌联动 */
-.protocol-tab.active { background: linear-gradient(90deg, color-mix(in srgb, var(--primary) 15%, transparent), color-mix(in srgb, var(--accent) 7%, transparent)); }
+/* 激活页签：与侧边栏当前项一致的淡金底 + 左侧金条 */
+.protocol-tab.active { background: var(--primary-soft); border-left-color: var(--primary); }
+.protocol-tab.active strong { color: var(--primary-strong); }
 .protocol-symbol {
   display: grid;
   place-items: center;
   width: 40px;
-  height: 30px;
+  height: 26px;
   border-radius: 7px;
   background: var(--surface-3);
   color: var(--text-2);
   font: 700 10.5px var(--mono);
   flex: none;
-  transition: background .12s, color .12s;
 }
-.protocol-tab.active .protocol-symbol { background: var(--grad-primary); color: var(--on-primary); }
-.protocol-tab strong { display: block; font-size: 13px; }
-.protocol-tab small { display: block; color: var(--text-3); font-size: 11px; }
+.protocol-tab-text strong { display: block; font-size: 13px; }
+.protocol-tab-text small { display: block; color: var(--text-3); font: 10.5px var(--mono); }
+.protocol-description code { padding: 1px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-2); font-size: 11.5px; color: var(--text); overflow-wrap: anywhere; }
+.page-toolbar .btn { align-self: center; }
+.page-toolbar .btn :deep(svg) { width: 15px; height: 15px; }
+/* 标题处的就地改名：输入框 + 保存 / 取消 */
+.comm-item-rename { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.comm-item-rename input { width: min(260px, 100%); padding: 7px 10px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--text); background: var(--surface-2); font-size: 14px; outline: none; }
+.comm-item-rename input:focus { border-color: var(--primary); }
+.comm-item-rename .btn { padding: 6px 12px; font-size: 12px; }
 
 /* 配置编辑区：描述文字 + 双列字段栅格 */
 .protocol-description { padding: 12px 18px 0; color: var(--text-2); font-size: 12.5px; }

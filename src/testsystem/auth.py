@@ -21,11 +21,13 @@ import os
 import re
 import secrets
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from .config import secure_cookie as config_secure_cookie
 from .utils import json_dumps, utc_now
 
 if TYPE_CHECKING:
@@ -46,14 +48,23 @@ FEATURES: dict[str, str] = {
     "firmware": "固件烧录",
     "mes": "MES 集成",
     "reports": "报告中心",
+    "aging": "老化测试",
 }
 
-#: 各角色的默认功能（users.features 为 NULL 时生效）：操作工保持最小生产闭环，
-#: 工程师默认开放技术调试类功能（不含 MES 集成与账号管理）
+#: 各角色的默认功能（users.features 为 NULL 时生效）：操作工保持最小生产闭环
+#: （生产测试与老化测试都是产线执行类功能），工程师默认开放技术调试类功能（不含 MES 集成与账号管理）
 ROLE_DEFAULT_FEATURES: dict[str, list[str]] = {
-    "operator": ["production", "reports"],
-    "engineer": ["production", "reports", "scripts", "protocols", "manual", "firmware"],
+    "operator": ["production", "reports", "aging"],
+    "engineer": ["production", "reports", "aging", "scripts", "protocols", "manual", "firmware"],
 }
+
+#: 默认账号：(用户名, 显示名, 角色, 初始密码环境变量名, 初始密码)。初始化时写入；
+#: 登录页只在某个账号的密码仍是初始值时才提示它（见 AuthService.login_hints）。
+DEFAULT_ACCOUNTS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("admin", "系统管理员", "admin", "TESTSYSTEM_ADMIN_PASSWORD", "admin123"),
+    ("operator", "生产操作工", "operator", "TESTSYSTEM_OPERATOR_PASSWORD", "operator123"),
+)
+LOGIN_HINTS_TTL_S = 30.0  # 登录页提示的缓存时长：免登录接口，别让人刷着算口令哈希
 
 
 def _b64encode(value: bytes) -> str:
@@ -72,6 +83,14 @@ def _password_hash(password: str, salt: str) -> str:
     return digest.hex()
 
 
+def _default_password(username: str, password: str) -> bool:
+    """这对账号密码是否仍是某个默认账号的初始密码。"""
+    for default_name, _display_name, _role, env_name, fallback in DEFAULT_ACCOUNTS:
+        if default_name == username and hmac.compare_digest(password, os.getenv(env_name, fallback)):
+            return True
+    return False
+
+
 def _validate_password(password: str) -> None:
     """口令长度校验（8~128 位），不满足时抛 422。"""
     if not 8 <= len(password) <= 128:
@@ -82,18 +101,25 @@ class AuthService:
     """账号与会话服务：初始化默认账号、登录校验、令牌签发/校验、账号管理。"""
 
     def __init__(self, database: Database):
-        """绑定数据库实例。"""
+        """绑定数据库实例；audit_hook 由 app.py 接到操作日志（记录登录成功/失败），没接时不记录。"""
         self.db = database
+        self.audit_hook: Callable[..., None] | None = None
+        self._login_hints: tuple[float, list[dict[str, Any]]] | None = None  # (过期时刻, 提示列表)
+
+    def record_login(self, username: str, success: bool, ip: str = "", role: str = "") -> None:
+        """把一次登录尝试记进操作日志（不含密码）。"""
+        if self.audit_hook is not None:
+            self.audit_hook(
+                action="登录" if success else "登录失败", username=username, role=role, ip=ip, target=username,
+                detail={"ip": ip}, status_code=200 if success else 401, success=success,
+            )
 
     def initialize(self) -> None:
         """写入默认账号（admin/operator，可用环境变量覆盖初始密码），并轮换会话签名密钥。"""
         now = utc_now()
-        defaults = [
-            ("admin", "系统管理员", "admin", os.getenv("TESTSYSTEM_ADMIN_PASSWORD", "admin123")),
-            ("operator", "生产操作工", "operator", os.getenv("TESTSYSTEM_OPERATOR_PASSWORD", "operator123")),
-        ]
         with self.db.transaction() as connection:
-            for username, display_name, role, password in defaults:
+            for username, display_name, role, env_name, fallback in DEFAULT_ACCOUNTS:
+                password = os.getenv(env_name, fallback)
                 salt = secrets.token_hex(16)
                 connection.execute(
                     "INSERT OR IGNORE INTO users(username, display_name, role, password_salt, password_hash, "
@@ -143,7 +169,29 @@ class AuthService:
         candidate = _password_hash(password, row["password_salt"])
         if not hmac.compare_digest(candidate, row["password_hash"]):
             return None
-        return self._public_user(row)
+        user = self._public_user(row)
+        if _default_password(row["username"], password):
+            user["default_password"] = True  # 仍在用初始密码：前端提醒尽快修改
+        return user
+
+    def login_hints(self) -> list[dict[str, Any]]:
+        """仍在使用初始密码、且未被停用的默认账号（登录页快捷填充用）。
+
+        每个默认账号要算一次口令哈希，所以把结果缓存一小会儿；改密/重置/停用后缓存作废。
+        """
+        now = time.monotonic()
+        if self._login_hints is not None and now < self._login_hints[0]:
+            return self._login_hints[1]
+        hints: list[dict[str, Any]] = []
+        for username, display_name, role, env_name, fallback in DEFAULT_ACCOUNTS:
+            row = self.db.one("SELECT password_salt, password_hash, enabled FROM users WHERE username = ?", (username,))
+            if row is None or not row["enabled"]:
+                continue
+            password = os.getenv(env_name, fallback)
+            if hmac.compare_digest(_password_hash(password, row["password_salt"]), row["password_hash"]):
+                hints.append({"username": username, "display_name": display_name, "role": role, "password": password})
+        self._login_hints = (now + LOGIN_HINTS_TTL_S, hints)
+        return hints
 
     def issue_token(self, username: str) -> str:
         """签发会话令牌：payload（用户、会话版本、签发/过期时间）+ HMAC-SHA256 签名。"""
@@ -254,6 +302,7 @@ class AuthService:
             "UPDATE users SET enabled = ?, session_version = session_version + 1, updated_at = ? WHERE username = ?",
             (int(enabled), utc_now(), username),
         )
+        self._login_hints = None
         return self._public_user(self.db.one("SELECT * FROM users WHERE username = ?", (username,)))
 
     def reset_password(self, username: str, new_password: str) -> None:
@@ -272,6 +321,7 @@ class AuthService:
 
     def _update_password(self, username: str, password: str) -> None:
         """写入新盐与新哈希，并递增会话版本号使旧令牌全部失效。"""
+        self._login_hints = None
         salt = secrets.token_hex(16)
         self.db.execute(
             "UPDATE users SET password_salt = ?, password_hash = ?, session_version = session_version + 1, "
@@ -328,25 +378,28 @@ def create_auth_router(service: AuthService) -> APIRouter:
     def set_session(response: Response, username: str) -> None:
         """签发会话 Cookie：HttpOnly（防 XSS 读取）+ SameSite=Strict（防 CSRF）。
 
-        仅在 TESTSYSTEM_SECURE_COOKIE=true（HTTPS 部署）时附加 Secure 标记，
-        产线 HTTP 内网默认关闭以免 Cookie 无法写入。
+        仅在开启 HTTPS 安全 Cookie 时附加 Secure 标记（TESTSYSTEM_SECURE_COOKIE=true 或配置文件
+        security.secure_cookie = true），产线 HTTP 内网默认关闭以免 Cookie 无法写入。
         """
         response.set_cookie(
             SESSION_COOKIE,
             service.issue_token(username),
             max_age=SESSION_SECONDS,
             httponly=True,
-            secure=os.getenv("TESTSYSTEM_SECURE_COOKIE", "false").lower() == "true",
+            secure=config_secure_cookie(),
             samesite="strict",
             path="/",
         )
 
     @router.post("/login")
-    def login(payload: LoginPayload, response: Response) -> dict[str, Any]:
+    def login(payload: LoginPayload, request: Request, response: Response) -> dict[str, Any]:
         """登录：校验口令后签发会话 Cookie；失败统一返回 401，不区分用户不存在或密码错误。"""
+        ip = request.client[0] if request.client else ""
         user = service.authenticate(payload.username, payload.password)
         if user is None:
+            service.record_login(payload.username.strip(), False, ip)
             raise HTTPException(401, "用户名或密码错误，或账号已停用")
+        service.record_login(user["username"], True, ip, user["role"])
         set_session(response, user["username"])
         return {"user": user}
 
@@ -355,6 +408,12 @@ def create_auth_router(service: AuthService) -> APIRouter:
         """登出：删除会话 Cookie。"""
         response.delete_cookie(SESSION_COOKIE, path="/")
         return {"message": "已退出登录"}
+
+    @router.get("/login-hints")
+    def login_hints() -> dict[str, Any]:
+        """登录页的初始账号提示（免登录）：只列出密码仍是初始值的默认账号，改过密码后自动消失。"""
+        accounts = service.login_hints()
+        return {"quick_fill": bool(accounts), "accounts": accounts}
 
     @router.get("/me")
     def me(request: Request) -> dict[str, Any]:

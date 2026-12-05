@@ -4,6 +4,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatDuration } from "../lib/format";
 import type { DebugState, RunItem, TestRun } from "../lib/types";
+import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 import AppModal from "../components/AppModal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
@@ -23,15 +24,38 @@ let timer = 0;
 let sessionSeq = 0;
 
 const inSession = computed(() => !!run.value);
+/** 打开弹窗时正在查找有没有未结束的调试运行：查完之前不许开始新的（否则会在它后面排队，界面却一直显示“运行中”） */
+const restoring = ref(false);
 
-watch(() => props.open, (open) => {
+/**
+ * 打开弹窗时先找回未结束的调试运行：调试暂停多久由调试的人决定，页面刷新或切走再回来后
+ * 运行 ID 就没了，而它还占着工位（正式测试开始不了）。有就接着显示那个会话，没有才进入“选断点”界面。
+ */
+watch(() => props.open, async (open) => {
   if (!open) return;
   sessionSeq += 1;
+  const seq = sessionSeq;
   sn.value = `DEBUG-${Date.now().toString(36).toUpperCase()}`;
   breakpoints.value = [];
   run.value = null;
   active.value = false;
   expanded.value = new Set();
+  restoring.value = true;
+  try {
+    const existing = await api<TestRun | null>("/api/test-runs/debug-active");
+    if (seq !== sessionSeq) return;
+    if (existing) {
+      run.value = existing;
+      active.value = existing.status === "RUNNING";
+      stopPolling();
+      if (active.value) timer = window.setInterval(poll, 500);
+      toast(existing.status === "RUNNING" && existing.debug?.paused ? "已找回暂停中的调试会话" : "已找回未结束的调试会话");
+    }
+  } catch (error) {
+    if (seq === sessionSeq) toast((error as Error).message, "error");
+  } finally {
+    if (seq === sessionSeq) restoring.value = false;
+  }
 });
 
 const debug = computed<DebugState>(() => run.value?.debug ?? { paused: false });
@@ -148,9 +172,15 @@ async function command(cmd: "continue" | "step" | "stop", silent = false) {
   }
 }
 
-function close() {
+async function close() {
   if (run.value && active.value && run.value.status === "RUNNING") {
-    if (!window.confirm("调试尚未结束，关闭将中止本次调试运行。确定中止并关闭吗？")) return;
+    const ok = await confirmDialog({
+      title: "中止调试？",
+      message: "调试尚未结束，关闭将中止本次调试运行。确定中止并关闭吗？",
+      confirmLabel: "中止并关闭",
+      danger: true,
+    });
+    if (!ok) return;
     command("stop", true);
   }
   stopPolling();
@@ -185,8 +215,8 @@ onUnmounted(stopPolling);
         </div>
       </div>
       <div class="form-actions">
-        <button class="btn btn-primary" @click="start">开始调试</button>
-        <button class="btn btn-ghost" @click="close">取消</button>
+        <button class="btn btn-ghost" type="button" @click="close">取消</button>
+        <button class="btn btn-primary" type="button" :disabled="restoring" @click="start">{{ restoring ? "正在检查…" : "开始调试" }}</button>
       </div>
     </div>
 

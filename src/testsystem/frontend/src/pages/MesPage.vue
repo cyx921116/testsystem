@@ -1,15 +1,16 @@
 <script setup lang="ts">
-/** MES 配置页：上报参数与字段映射、工位策略，以及主数据（产品/工位）的同步与本地维护。 */
+/** MES 配置页：报告上报接口与字段映射，以及主数据（产品/工站）的同步与本地维护。 */
 import { computed, onMounted, reactive, ref } from "vue";
 import { api } from "../lib/api";
 import { formatTime, parseJsonField } from "../lib/format";
 import type { MasterItem } from "../lib/types";
-import { data, loadMasterData, loadStationSettings } from "../stores/data";
+import { data, loadMasterData } from "../stores/data";
+import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 
-/** MES 数据集成页：主数据同步与维护、报告接口与字段映射、工位策略、报文预览。 */
+/** MES 数据集成页：主数据同步与维护、报告接口与字段映射、报文预览。工位策略在「系统设置」页。 */
 
-// ---------- MES 配置与工位策略表单 ----------
+// ---------- MES 配置表单 ----------
 
 const mesConfig = ref<Record<string, any>>({});
 const form = reactive({
@@ -28,19 +29,12 @@ const form = reactive({
   stationsPath: "",
   stationsMap: "{}",
 });
-const settingsForm = reactive({
-  station: "",
-  operator: "",
-  snPattern: "",
-  maxRetests: 3,
-  autoUpload: false,
-});
 const preview = ref("点击“保存并预览”查看实际发送的数据结构。预览不会调用 MES。");
 const saving = ref(false);
 
 async function loadMesSettings() {
   try {
-    const [config] = await Promise.all([api<Record<string, any>>("/api/mes/config"), loadStationSettings()]);
+    const config = await api<Record<string, any>>("/api/mes/config");
     mesConfig.value = config;
     form.endpoint = config.endpoint || "";
     form.method = config.method || "POST";
@@ -57,18 +51,12 @@ async function loadMesSettings() {
     form.stationsUrl = master.stations?.url || "";
     form.stationsPath = master.stations?.items_path || "";
     form.stationsMap = JSON.stringify(master.stations?.field_map || {}, null, 2);
-    const settings = data.settings!;
-    settingsForm.station = settings.station_id || "";
-    settingsForm.operator = settings.operator || "";
-    settingsForm.snPattern = settings.sn_pattern || "";
-    settingsForm.maxRetests = settings.max_retests ?? 3;
-    settingsForm.autoUpload = Boolean(settings.auto_upload);
   } catch (error) {
     toast((error as Error).message, "error");
   }
 }
 
-/** 保存 MES 配置与工位策略（保留未在表单暴露的配置键）。 */
+/** 保存 MES 配置（保留未在表单暴露的配置键）。 */
 async function saveMesSettings(showToast = true) {
   const headers = parseJsonField(form.headers, "请求头");
   const mapping = parseJsonField(form.mapping, "字段映射");
@@ -98,20 +86,8 @@ async function saveMesSettings(showToast = true) {
       },
     },
   };
-  const settings = {
-    station_id: settingsForm.station.trim(),
-    operator: settingsForm.operator.trim(),
-    sn_pattern: settingsForm.snPattern.trim(),
-    max_retests: Math.max(0, Math.min(20, Math.trunc(Number(settingsForm.maxRetests) || 0))),
-    auto_upload: settingsForm.autoUpload,
-  };
-  const [savedConfig, savedSettings] = await Promise.all([
-    api<Record<string, any>>("/api/mes/config", { method: "PUT", body: { config } }),
-    api("/api/settings", { method: "PUT", body: settings }),
-  ]);
-  mesConfig.value = savedConfig;
-  data.settings = savedSettings as any;
-  if (showToast) toast("MES 与工位配置已保存", "success");
+  mesConfig.value = await api<Record<string, any>>("/api/mes/config", { method: "PUT", body: { config } });
+  if (showToast) toast("MES 配置已保存", "success");
 }
 
 async function onSaveAll() {
@@ -226,7 +202,13 @@ async function toggleMasterItem(entity: Entity, item: MasterItem) {
 
 /** 删除本地主数据行（需确认；MES 行后端会拒绝）。 */
 async function deleteMasterItem(entity: Entity, item: MasterItem) {
-  if (!window.confirm(`确认删除本地${entityMeta[entity].label} ${item.code}？`)) return;
+  const ok = await confirmDialog({
+    title: `删除本地${entityMeta[entity].label}`,
+    message: `确认删除本地${entityMeta[entity].label} ${item.code}（${item.name}）？`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api(`/api/mes/${entity}/${encodeURIComponent(item.code)}`, { method: "DELETE" });
     toast(`本地${entityMeta[entity].label}已删除`, "success");
@@ -235,19 +217,6 @@ async function deleteMasterItem(entity: Entity, item: MasterItem) {
     toast((error as Error).message, "error");
   }
 }
-
-/** 工位策略的工位编号候选：启用工站 + 当前值兜底。 */
-const stationOptions = computed(() => {
-  const enabled = data.master.stations.filter((item) => item.enabled);
-  const options = [{ value: "", label: "请选择工站" }];
-  options.push(...enabled.map((item) => ({ value: item.code, label: `${item.code} · ${item.name}` })));
-  const current = settingsForm.station;
-  if (current && !enabled.some((item) => item.code === current)) {
-    const known = data.master.stations.find((item) => item.code === current);
-    options.push({ value: current, label: `${current} · ${known ? "已停用" : "不在主数据"}` });
-  }
-  return options;
-});
 
 onMounted(() => {
   loadMesSettings();
@@ -262,7 +231,7 @@ onMounted(() => {
         <h2>MES 数据集成</h2>
         <p>配置 HTTP 接口与字段映射；报告编号作为幂等键，避免重复上传。</p>
       </div>
-      <button class="btn btn-primary" :disabled="saving" @click="onSaveAll">保存全部配置</button>
+      <button class="btn btn-primary" :disabled="saving" @click="onSaveAll">保存 MES 配置</button>
     </div>
 
     <!-- 主数据卡：产品/工站双栏，支持 MES 同步与本地维护 -->
@@ -323,7 +292,7 @@ onMounted(() => {
               :disabled="field === 'code' && !!masterForms[entity].editCode"
               :required="field === 'code' || field === 'name'"
             >
-            <button class="btn btn-small btn-primary" type="submit">{{ masterForms[entity].editCode ? `保存${entityMeta[entity].label}` : `添加本地${entityMeta[entity].label}` }}</button>
+            <button class="btn btn-small btn-secondary" type="submit">{{ masterForms[entity].editCode ? `保存${entityMeta[entity].label}` : `添加本地${entityMeta[entity].label}` }}</button>
             <button v-if="masterForms[entity].editCode" class="btn btn-small btn-ghost" type="button" @click="resetMasterForm(entity)">取消编辑</button>
           </form>
         </section>
@@ -331,7 +300,7 @@ onMounted(() => {
       <p class="master-hint">「同步」从 MES 拉取产品与工站（模拟器模式使用内置示例数据）；本地添加的数据不受同步影响，同编号时以 MES 为准。</p>
     </article>
 
-    <!-- 下区：左接口配置（宽），右主数据接口/工位策略/报文预览（纵向堆叠） -->
+    <!-- 下区：左接口配置（宽），右主数据接口/报文预览（纵向堆叠） -->
     <div class="mes-layout">
       <article class="card config-card">
         <div class="card-header"><div><span class="eyebrow">HTTP ENDPOINT</span><h2>接口配置</h2></div></div>
@@ -389,30 +358,6 @@ onMounted(() => {
         </article>
 
         <article class="card config-card">
-          <div class="card-header"><div><span class="eyebrow">STATION POLICY</span><h2>工位策略</h2></div></div>
-          <div class="config-grid single card-body">
-            <div class="field">
-              <label for="setting-station">工位编号</label>
-              <select id="setting-station" v-model="settingsForm.station">
-                <option v-for="option in stationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-              </select>
-              <small>候选来自工站主数据，点“同步工站”后更新</small>
-            </div>
-            <div class="field"><label for="setting-operator">默认操作员</label><input id="setting-operator" v-model="settingsForm.operator"></div>
-            <div class="field"><label for="setting-sn-pattern">SN 正则校验规则</label><input id="setting-sn-pattern" v-model="settingsForm.snPattern" class="mono"></div>
-            <div class="field">
-              <label for="setting-max-retests">失败复测次数上限（0-20）</label>
-              <input id="setting-max-retests" v-model="settingsForm.maxRetests" type="number" min="0" max="20" step="1">
-              <small>测试失败的 SN 允许复测的次数；0 表示失败后禁止复测，已合格的 SN 始终禁止重复测试</small>
-            </div>
-            <label class="toggle-row">
-              <span><strong>报告完成后自动上传 MES</strong><small>失败时保留报告，可在报告中心重试</small></span>
-              <input v-model="settingsForm.autoUpload" type="checkbox"><i />
-            </label>
-          </div>
-        </article>
-
-        <article class="card config-card">
           <div class="card-header">
             <div><span class="eyebrow">PAYLOAD PREVIEW</span><h2>报文预览</h2></div>
             <button class="btn btn-small btn-secondary" @click="previewMes">保存并预览</button>
@@ -442,7 +387,7 @@ onMounted(() => {
 .master-form input:disabled { background: var(--surface-3); color: var(--text-3); }
 .master-hint { padding: 0 18px 14px; color: var(--text-3); font-size: 11.5px; }
 
-/* 下区双栏：左接口配置，右三张卡纵向堆叠 */
+/* 下区双栏：左接口配置，右两张卡纵向堆叠 */
 .mes-layout { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(320px, 1fr); gap: 16px; align-items: start; }
 .stacked-cards { display: flex; flex-direction: column; gap: 16px; }
 .mapping-input { min-height: 220px; }

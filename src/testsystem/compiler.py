@@ -10,8 +10,19 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from typing import Any
+from typing import Any, Iterator
 
+from .data_codec import (
+    ACTION_RECEIVE_MODES,
+    ACTION_SEND_MODES,
+    CODEC_OVERRIDE_KEYS,
+    DataCodecError,
+    validate_codec_config,
+    validate_frame_spec,
+    validate_parse_spec,
+)
+
+from .utils import regex_backtracking_risk
 
 # 支持的通讯协议（与 protocols.py 的驱动一一对应）
 SUPPORTED_PROTOCOLS = {
@@ -26,8 +37,10 @@ SUPPORTED_PROTOCOLS = {
     "jlink",
     "carvera",
 }
-# 动作类型：收发/执行设备操作/变量赋值/断言/延时/固件烧录/打印变量
-ACTION_TYPES = {"request", "send", "receive", "execute", "set", "assert", "sleep", "flash", "print"}
+# 动作类型：收发/执行设备操作/变量赋值/文本提数/断言/延时/固件烧录/打印变量
+ACTION_TYPES = {"request", "send", "receive", "execute", "set", "extract", "assert", "sleep", "flash", "print"}
+#: “文本提数”存入变量的方式：auto 能转成数字的转数值、其余保持文本；number 必须是数值；text 一律保持文本
+EXTRACT_VALUE_TYPES = {"auto", "number", "text"}
 # 断言操作符（assert 动作的判定方式）
 ASSERT_OPERATORS = {
     "equals",
@@ -150,8 +163,73 @@ def _integer(value: Any, label: str, errors: list[str], minimum: int, maximum: i
         errors.append(f"{label} 必须是整数")
 
 
-def _validate_action(action: Any, path: str, errors: list[str]) -> None:
-    """按动作类型逐项校验字段；path 为字段路径（如 steps[0].actions[1]），用于错误定位。"""
+def _can_id(value: Any, label: str, errors: list[str]) -> None:
+    """CAN 仲裁 ID：十进制或 0x 前缀的十六进制，范围 0 ~ 0x1FFF_FFFF（覆盖扩展帧）。"""
+    text = str(value).strip()
+    try:
+        number = int(text, 16) if text.lower().startswith("0x") else int(text, 10)
+    except ValueError:
+        errors.append(f"{label} 必须是十进制整数或 0x 开头的十六进制")
+        return
+    if not 0 <= number <= 0x1FFFFFFF:
+        errors.append(f"{label} 超出 CAN 仲裁 ID 范围（0 ~ 0x1FFFFFFF）")
+
+
+def _validate_transfer(action: dict[str, Any], path: str, errors: list[str], protocol: Any) -> None:
+    """校验动作里的数据转换设置：下发格式、响应解析、覆盖项、结构化帧 / 拆分规则、CAN ID。
+
+    不填或选 config（沿用通讯项配置）时不做检查，所以老流程不受影响。
+    """
+    action_type = action.get("type")
+    send_mode = action.get("send_mode", "config")
+    if send_mode not in ACTION_SEND_MODES:
+        errors.append(f"{path}.send_mode 不支持：{send_mode!r}")
+    receive_mode = action.get("receive_mode", "config")
+    if receive_mode not in ACTION_RECEIVE_MODES:
+        errors.append(f"{path}.receive_mode 不支持：{receive_mode!r}")
+    if action_type == "send" and receive_mode != "config":
+        errors.append(f"{path}.receive_mode 无效：仅发送动作没有响应，无需设置响应解析")
+    if action_type == "receive" and send_mode != "config":
+        errors.append(f"{path}.send_mode 无效：等待接收动作不发送数据，无需设置下发格式")
+
+    codec = action.get("codec")
+    if codec is not None and not isinstance(codec, dict):
+        errors.append(f"{path}.codec 必须是 JSON 对象")
+        codec = None
+    if codec:
+        # 覆盖项与通讯配置页是同一套字段，按“十进制”配置复用同一套校验（类型 / 字节序 / 缩放 / 偏移 / 字节数）
+        for direction in ("send", "receive"):
+            overrides = {key: value for key, value in codec.items() if key in CODEC_OVERRIDE_KEYS and key.startswith(f"{direction}_")}
+            if overrides:
+                try:
+                    validate_codec_config({f"{direction}_format": "decimal", **overrides})
+                except DataCodecError as exc:
+                    errors.append(f"{path}.codec {exc}")
+        unknown = sorted(key for key in codec if key not in CODEC_OVERRIDE_KEYS)
+        if unknown:
+            errors.append(f"{path}.codec 含不支持的设置项：{'、'.join(unknown)}")
+
+    if send_mode == "frame":
+        try:
+            validate_frame_spec(action.get("frame"), f"{path}.frame")
+        except DataCodecError as exc:
+            errors.append(str(exc))
+    if receive_mode == "fields":
+        try:
+            validate_parse_spec(action.get("parse"), f"{path}.parse")
+        except DataCodecError as exc:
+            errors.append(str(exc))
+    if protocol == "can":
+        for key, label in (("can_id", "发送 ID"), ("response_id", "响应 ID")):
+            if str(action.get(key) or "").strip():
+                _can_id(action[key], f"{path}.{key}（{label}）", errors)
+
+
+def _validate_action(action: Any, path: str, errors: list[str], protocol: Any = None) -> None:
+    """按动作类型逐项校验字段；path 为字段路径（如 steps[0].actions[1]），用于错误定位。
+
+    protocol 为所属测试项的通讯协议，用于校验 CAN ID 这类协议专属设置。
+    """
     if not isinstance(action, dict):
         errors.append(f"{path} 必须是对象")
         return
@@ -161,17 +239,25 @@ def _validate_action(action: Any, path: str, errors: list[str]) -> None:
         return
 
     if action_type in {"request", "send"}:
-        if not isinstance(action.get("data"), (str, int, float)):
+        send_mode = action.get("send_mode", "config")
+        # 结构化帧：发送内容由字段表生成，不填 data；JSON 格式允许直接填对象 / 数组
+        data = action.get("data")
+        data_ok = isinstance(data, (str, int, float)) or (
+            send_mode == "json" and isinstance(data, (dict, list))
+        )
+        if send_mode != "frame" and not data_ok:
             errors.append(f"{path}.data 不能为空")
         if action.get("encoding", "text") not in {"text", "hex", "json"}:
             errors.append(f"{path}.encoding 仅支持 text、hex、json")
         if "save_as" in action and not VARIABLE_PATTERN.fullmatch(str(action["save_as"])):
             errors.append(f"{path}.save_as 不是合法变量名")
+        _validate_transfer(action, path, errors, protocol)
     elif action_type == "receive":
         if not VARIABLE_PATTERN.fullmatch(str(action.get("save_as", ""))):
             errors.append(f"{path}.save_as 必须填写合法变量名")
         _number(action.get("timeout_ms", 1000), f"{path}.timeout_ms", errors, 1, 300000)
         _integer(action.get("size", 4096), f"{path}.size", errors, 1, 1048576)
+        _validate_transfer(action, path, errors, protocol)
     elif action_type == "execute":
         if not str(action.get("operation", "")).strip():
             errors.append(f"{path}.operation 不能为空")
@@ -208,6 +294,8 @@ def _validate_action(action: Any, path: str, errors: list[str]) -> None:
             errors.append(f"{path}.value 不能为空（填 ${{变量名}} 或变量路径）")
         if not isinstance(action.get("label", ""), str):
             errors.append(f"{path}.label 必须是文本")
+    elif action_type == "extract":
+        _validate_extract(action, path, errors)
     elif action_type == "flash":
         firmware = action.get("firmware")
         if not isinstance(firmware, str) or not firmware.strip():
@@ -236,18 +324,106 @@ def _validate_action(action: Any, path: str, errors: list[str]) -> None:
             errors.append(f"{path}.variables 必须是 JSON 对象")
 
 
-def compile_script(source: dict[str, Any]) -> dict[str, Any]:
+def _validate_extract(action: Any, path: str, errors: list[str]) -> None:
+    """校验“文本提数”动作：source / pattern / variable 必填；正则要合法、不能有灾难性回溯的写法，捕获组要在范围内。"""
+    if action.get("source") is None or action.get("source") == "":
+        errors.append(f"{path}.source 不能为空（填 ${{变量名}} 或要查找的文本）")
+    pattern = action.get("pattern")
+    if not isinstance(pattern, str) or not pattern.strip():
+        errors.append(f"{path}.pattern 不能为空（填正则表达式，如 V([\\d.]+)）")
+    else:
+        try:
+            regexp = re.compile(pattern)
+        except re.error as exc:
+            errors.append(f"{path}.pattern 正则无效：{exc}")
+        else:
+            _validate_extract_group(action.get("group"), regexp, path, errors)
+            risk = regex_backtracking_risk(pattern)
+            if risk:
+                errors.append(f"{path}.pattern {risk}（例如 (a+)+），遇到不匹配的文本会长时间卡住，请简化写法")
+    if not VARIABLE_PATTERN.fullmatch(str(action.get("variable", ""))):
+        errors.append(f"{path}.variable 不是合法变量名")
+    if action.get("value_type", "auto") not in EXTRACT_VALUE_TYPES:
+        errors.append(f"{path}.value_type 仅支持 auto、number、text")
+
+
+def _validate_extract_group(group: Any, regexp: re.Pattern[str], path: str, errors: list[str]) -> None:
+    """捕获组：不填取第 1 个（没有捕获组则取整个匹配）；填了必须是范围内的序号（0 = 整个匹配）或正则里的命名组。"""
+    if group is None or group == "":
+        return
+    if isinstance(group, bool) or not isinstance(group, (int, str)):
+        errors.append(f"{path}.group 必须是捕获组序号（0 表示整个匹配）或捕获组名称")
+        return
+    name = str(group).strip()
+    if name.isdigit():
+        if int(name) > regexp.groups:
+            errors.append(f"{path}.group 超出范围：正则里只有 {regexp.groups} 个捕获组（0 表示整个匹配）")
+    elif name not in regexp.groupindex:
+        errors.append(f"{path}.group 不存在：正则里没有名为 {name!r} 的捕获组")
+
+
+def _validate_comm(step: dict[str, Any], path: str, errors: list[str], comm_items: dict[str, str] | None) -> None:
+    """校验测试项引用的通讯项（comm）：名字合法；保存流程时（传入 comm_items）还须存在且类型一致。
+
+    comm_items 为“通讯项名字 → 协议类型”；不填 comm 表示用该协议的内置通讯项。
+    """
+    comm = step.get("comm")
+    if comm is None or comm == "":
+        return
+    if not isinstance(comm, str) or not ID_PATTERN.fullmatch(comm):
+        errors.append(f"{path}.comm 需以字母开头，仅含字母、数字、下划线或连字符")
+        return
+    if comm_items is None:
+        return
+    if comm not in comm_items:
+        errors.append(f"{path}.comm 不存在：{comm}（请先在通讯配置页新建该通讯项）")
+    elif comm_items[comm] != step.get("protocol"):
+        errors.append(f"{path}.comm 与通讯协议不一致：{comm} 是 {comm_items[comm]} 类型的通讯项")
+
+
+def iter_test_nodes(definition: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """遍历流程里的全部测试节点：v1 为各步骤；v2 含嵌套的分支、循环体与子流程。供检查引用关系用。"""
+    if definition.get("schema_version", 1) == 1:
+        yield from definition.get("steps", [])
+        return
+
+    def walk(nodes: Any) -> Iterator[dict[str, Any]]:
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            node_type = node.get("type", "test")
+            if node_type == "test":
+                yield node
+            elif node_type == "condition":
+                yield from walk(node.get("then"))
+                yield from walk(node.get("else"))
+            elif node_type == "parallel":
+                for branch in node.get("branches") or []:
+                    if isinstance(branch, dict):
+                        yield from walk(branch.get("steps"))
+            elif node_type == "loop":
+                yield from walk(node.get("steps"))
+
+    yield from walk(definition.get("steps"))
+    for subflow in (definition.get("subflows") or {}).values():
+        if isinstance(subflow, dict):
+            yield from walk(subflow.get("steps"))
+
+
+def compile_script(source: dict[str, Any], comm_items: dict[str, str] | None = None) -> dict[str, Any]:
     """编译入口：校验并规范化流程定义，失败抛 ScriptValidationError（含全部错误）。
 
     v2 控制流流程分派给 control_compiler；v1 步骤式流程逐项校验步骤与动作，
     通过后补默认值（超时/重试/失败策略）并裁剪空白，返回可固化的定义。
+    comm_items 为现有通讯项（名字 → 协议类型），传入时校验测试项引用的通讯项存在；
+    不传入（如初始化写入演示流程）则只检查名字格式。
     """
     if not isinstance(source, dict):
         raise ScriptValidationError(["脚本根节点必须是 JSON 对象"])
     if source.get("schema_version") == 2:
         from .control_compiler import compile_control_script
 
-        return compile_control_script(source)
+        return compile_control_script(source, comm_items)
 
     script = deepcopy(source)
     errors: list[str] = []
@@ -288,6 +464,7 @@ def compile_script(source: dict[str, Any]) -> dict[str, Any]:
             errors.append(f"{path}.name 不能为空")
         if step.get("protocol") not in SUPPORTED_PROTOCOLS:
             errors.append(f"{path}.protocol 不受支持")
+        _validate_comm(step, path, errors, comm_items)
         _number(step.get("timeout_ms", 5000), f"{path}.timeout_ms", errors, 1, 300000)
         _integer(step.get("retries", 0), f"{path}.retries", errors, 0, 10)
         if step.get("on_fail", "stop") not in {"stop", "continue"}:
@@ -299,7 +476,7 @@ def compile_script(source: dict[str, Any]) -> dict[str, Any]:
         if len(actions) > 50:
             errors.append(f"{path} 最多 50 个动作")
         for action_index, action in enumerate(actions):
-            _validate_action(action, f"{path}.actions[{action_index}]", errors)
+            _validate_action(action, f"{path}.actions[{action_index}]", errors, step.get("protocol"))
 
     if errors:
         raise ScriptValidationError(errors)
@@ -314,4 +491,6 @@ def compile_script(source: dict[str, Any]) -> dict[str, Any]:
         step.setdefault("timeout_ms", 5000)
         step.setdefault("retries", 0)
         step.setdefault("on_fail", "stop")
+        if step.get("comm") == "":
+            step.pop("comm", None)  # 空字符串表示用该协议的内置通讯项
     return script

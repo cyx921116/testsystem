@@ -24,6 +24,7 @@ from .compiler import (
     _integer,
     _number,
     _validate_action,
+    _validate_comm,
 )
 
 
@@ -63,10 +64,12 @@ def _sequence(
     ids: set[str],
     depth: int,
     counter: list[int],
+    comm_items: dict[str, str] | None = None,
 ) -> None:
     """递归校验一段节点序列（主流程、分支、循环体、子流程体共用）。
 
     depth 限制嵌套层级（≤6），counter 统计节点总数（≤500），防止失控的深层嵌套拖垮执行器。
+    comm_items 为现有通讯项（名字 → 协议类型），用于校验测试节点引用的通讯项。
     """
     if not isinstance(steps, list):
         errors.append(f"{path} 必须是节点数组")
@@ -92,6 +95,7 @@ def _sequence(
         if node_type == "test":
             if node.get("protocol") not in SUPPORTED_PROTOCOLS:
                 errors.append(f"{node_path}.protocol 不受支持")
+            _validate_comm(node, node_path, errors, comm_items)
             _number(node.get("timeout_ms", 5000), f"{node_path}.timeout_ms", errors, 1, 300000)
             _integer(node.get("retries", 0), f"{node_path}.retries", errors, 0, 10)
             actions = node.get("actions")
@@ -101,17 +105,19 @@ def _sequence(
             if len(actions) > 50:
                 errors.append(f"{node_path} 最多 50 个动作")
             for action_index, action in enumerate(actions):
-                _validate_action(action, f"{node_path}.actions[{action_index}]", errors)
+                _validate_action(action, f"{node_path}.actions[{action_index}]", errors, node.get("protocol"))
             node.setdefault("timeout_ms", 5000)
             node.setdefault("retries", 0)
+            if node.get("comm") == "":
+                node.pop("comm", None)  # 空字符串表示用该协议的内置通讯项
         elif node_type == "condition":
             _condition(node.get("condition"), f"{node_path}.condition", errors)
             then_steps = node.get("then", [])
             else_steps = node.get("else", [])
             if not then_steps and not else_steps:
                 errors.append(f"{node_path} 的 then 和 else 不能同时为空")
-            _sequence(then_steps, f"{node_path}.then", errors, ids, depth + 1, counter)
-            _sequence(else_steps, f"{node_path}.else", errors, ids, depth + 1, counter)
+            _sequence(then_steps, f"{node_path}.then", errors, ids, depth + 1, counter, comm_items)
+            _sequence(else_steps, f"{node_path}.else", errors, ids, depth + 1, counter, comm_items)
             node.setdefault("then", [])
             node.setdefault("else", [])
         elif node_type == "parallel":
@@ -125,7 +131,7 @@ def _sequence(
                     errors.append(f"{branch_path} 必须是对象")
                     continue
                 _register_id(branch, branch_path, errors, ids)
-                _sequence(branch.get("steps"), f"{branch_path}.steps", errors, ids, depth + 1, counter)
+                _sequence(branch.get("steps"), f"{branch_path}.steps", errors, ids, depth + 1, counter, comm_items)
             _integer(node.get("max_workers", len(branches)), f"{node_path}.max_workers", errors, 1, 8)
             node.setdefault("max_workers", len(branches))
         elif node_type == "loop":
@@ -140,7 +146,8 @@ def _sequence(
             _integer(node.get("max_iterations", 20), f"{node_path}.max_iterations", errors, 1, 100)
             if not isinstance(node.get("break_on_fail", True), bool):
                 errors.append(f"{node_path}.break_on_fail 必须是布尔值")
-            _sequence(node.get("steps"), f"{node_path}.steps", errors, ids, depth + 1, counter)
+            _sequence(node.get("steps"), f"{node_path}.steps", errors, ids, depth + 1, counter, comm_items)
+            node.setdefault("mode", mode)  # 执行器直接读 node["mode"]，缺省值在编译期补齐
             node.setdefault("count", 1)
             node.setdefault("max_iterations", 20)
             node.setdefault("break_on_fail", True)
@@ -240,8 +247,11 @@ def _contains_test(steps: Any) -> bool:
     return False
 
 
-def compile_control_script(source: dict[str, Any]) -> dict[str, Any]:
-    """编译 v2 控制流流程：校验元信息、递归校验节点、检查子流程调用、确认含测试节点。"""
+def compile_control_script(source: dict[str, Any], comm_items: dict[str, str] | None = None) -> dict[str, Any]:
+    """编译 v2 控制流流程：校验元信息、递归校验节点、检查子流程调用、确认含测试节点。
+
+    comm_items 为现有通讯项（名字 → 协议类型），传入时校验测试节点引用的通讯项存在。
+    """
     script = deepcopy(source)
     errors: list[str] = []
     if not str(script.get("name", "")).strip():
@@ -263,7 +273,7 @@ def compile_control_script(source: dict[str, Any]) -> dict[str, Any]:
         subflows = {}
     ids: set[str] = set()
     counter = [0]
-    _sequence(steps, "steps", errors, ids, 0, counter)
+    _sequence(steps, "steps", errors, ids, 0, counter, comm_items)
     for name, definition in subflows.items():
         if not ID_PATTERN.fullmatch(name):
             errors.append(f"子流程 ID 不合法：{name}")
@@ -272,7 +282,7 @@ def compile_control_script(source: dict[str, Any]) -> dict[str, Any]:
             continue
         if not str(definition.get("name", "")).strip():
             errors.append(f"subflows.{name}.name 不能为空")
-        _sequence(definition.get("steps"), f"subflows.{name}.steps", errors, ids, 0, counter)
+        _sequence(definition.get("steps"), f"subflows.{name}.steps", errors, ids, 0, counter, comm_items)
     _check_subflow_calls(steps, subflows, errors)
     has_test = _contains_test(steps) or any(
         isinstance(definition, dict) and _contains_test(definition.get("steps"))

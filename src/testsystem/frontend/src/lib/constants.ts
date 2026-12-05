@@ -6,16 +6,73 @@ export const protocolSymbols: Record<string, string> = {
   bluetooth: "BLE", wifi: "WiFi", mqtt: "MQTT", jlink: "JLK", carvera: "CVR",
 };
 
+/** 协议类型 → 中文名（与后端 protocol_definitions 的 label 一致）。 */
+export const protocolLabels: Record<string, string> = {
+  simulator: "内置仿真器", serial: "串口 Serial", can: "CAN 总线", tcp: "TCP", modbus: "Modbus",
+  bluetooth: "蓝牙 BLE", wifi: "WiFi（TCP）", mqtt: "MQTT", jlink: "SEGGER J-Link", carvera: "Carvera/Makera 设备",
+};
+/** 全部协议类型（流程编辑器的通讯协议下拉顺序）。 */
+export const protocolTypes = Object.keys(protocolLabels);
+/** 使用通用编解码（文本 / 十进制）的协议：动作里可以单独设置数据转换；其余协议走各自的设备操作或专有帧格式。 */
+export const codecProtocols: ReadonlySet<string> = new Set(["serial", "can", "tcp", "wifi", "bluetooth", "mqtt"]);
+
+export function protocolLabel(protocol?: string): string {
+  return protocolLabels[protocol || ""] || protocol || "";
+}
+
+/** 数值类型选项（十进制 ⇄ 二进制、结构化帧字段、按字段拆分共用）。 */
+export const valueTypeOptions = [
+  { value: "uint8", label: "uint8 · 无符号 8 位" },
+  { value: "int8", label: "int8 · 有符号 8 位" },
+  { value: "uint16", label: "uint16 · 无符号 16 位" },
+  { value: "int16", label: "int16 · 有符号 16 位" },
+  { value: "uint32", label: "uint32 · 无符号 32 位" },
+  { value: "int32", label: "int32 · 有符号 32 位" },
+  { value: "float32", label: "float32 · 32 位浮点" },
+  { value: "float64", label: "float64 · 64 位浮点" },
+];
+export const byteOrderOptions = [
+  { value: "big", label: "大端（高字节在前）" },
+  { value: "little", label: "小端（低字节在前）" },
+];
+/** 校验算法选项：累加和 / 异或 / CRC16 各变体。 */
+export const checksumOptions = [
+  { value: "sum8", label: "累加和 sum8（1 字节）" },
+  { value: "xor8", label: "异或 xor8（1 字节）" },
+  { value: "crc16_modbus", label: "CRC16-Modbus（2 字节）" },
+  { value: "crc16_xmodem", label: "CRC16-XMODEM（2 字节）" },
+  { value: "crc16_ccitt_false", label: "CRC16-CCITT-FALSE（2 字节）" },
+  { value: "crc16_arc", label: "CRC16-ARC（2 字节）" },
+];
+/** 结构化帧的字段类型：数值类型 + HEX 字节 + 自动计算的两类。 */
+export const frameTypeOptions = [
+  ...valueTypeOptions,
+  { value: "hex", label: "HEX 字节（如 AA 55）" },
+  { value: "checksum", label: "校验（自动计算）" },
+  { value: "length", label: "长度（自动计算）" },
+];
+
+/** 动作里可选的下发格式；config 表示沿用通讯项里的配置。 */
+export const sendModeLabels: Record<string, string> = {
+  config: "沿用通讯配置", decimal: "十进制数值 → 二进制", frame: "结构化帧（帧头 + 多个字段 + 校验）",
+  text: "文本", json: "JSON",
+};
+/** 动作里可选的响应解析；config 表示沿用通讯项里的配置。 */
+export const receiveModeLabels: Record<string, string> = {
+  config: "沿用通讯配置", decimal: "二进制 → 十进制数值", fields: "按字段拆分（帧头 / 校验 / 多个字段）",
+  text: "文本", json: "JSON", hex: "原始 HEX（诊断）",
+};
+
 /** 动作类型 → 中文名。 */
 export const actionLabels: Record<string, string> = {
   request: "发送并等待响应", send: "仅发送", receive: "等待接收", execute: "设备操作",
-  set: "设置变量", assert: "结果断言", sleep: "延时等待", flash: "固件烧录", print: "打印变量",
+  set: "设置变量", extract: "文本提数", assert: "结果断言", sleep: "延时等待", flash: "固件烧录", print: "打印变量",
 };
 
 /** 动作类型 → 节点角标缩写。 */
 export const actionSymbols: Record<string, string> = {
   request: "REQ", send: "TX", receive: "RX", execute: "EXE",
-  set: "SET", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
+  set: "SET", extract: "RE", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
 };
 
 /** 断言操作符 → 中文名。 */
@@ -216,3 +273,26 @@ export const manualOpGroups = [
   { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file"] },
   { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "discover", "config_set", "config_get", "config_restore", "config_default", "raw"] },
 ];
+
+/** 老化通道状态的中文说明（与后端 aging.STATUS_LABELS 一致）。 */
+export const agingStatusLabels: Record<string, string> = {
+  IDLE: "未开始", RUNNING: "运行中", PASS: "通过", FAIL: "失败", STOPPED: "已停止", ERROR: "异常", INTERRUPTED: "已中断",
+};
+
+/** 老化任务状态的中文说明。 */
+export const agingJobStatusLabels: Record<string, string> = {
+  IDLE: "未开始", RUNNING: "老化中", FINISHED: "已结束",
+};
+
+/** 循环状态码 → 徽标样式类名（badge-*）：已停止/中断/未开始按灰色，异常按红色。 */
+export const agingBadgeClass: Record<string, string> = {
+  IDLE: "badge-idle", RUNNING: "badge-running", PASS: "badge-pass", FAIL: "badge-fail", STOPPED: "badge-idle",
+  ERROR: "badge-fail", INTERRUPTED: "badge-idle",
+};
+
+export function agingStatusText(status?: string): string {
+  return agingStatusLabels[status || ""] || status || "";
+}
+
+/** 趋势图曲线配色（多条监控变量叠加时按顺序取用）。 */
+export const metricColors = ["#f0b64a", "#4cc9f0", "#4ade80", "#e8833f", "#c084fc", "#f472b6", "#a3e635", "#facc15"];

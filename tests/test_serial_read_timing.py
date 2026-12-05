@@ -15,7 +15,7 @@ import types
 import pytest
 
 from testsystem.carvera import FrameParser, pack_frame
-from testsystem.protocols import CarveraProtocol, SerialProtocol, _read_serial
+from testsystem.protocols import CarveraProtocol, ProtocolError, SerialProtocol, _read_serial
 
 STATUS_FRAME = pack_frame(0x81, b"<Idle|MPos:0.0000,0.0000,0.0000|WPos:0.0000,0.0000,3.0000>")
 
@@ -165,3 +165,50 @@ def test_read_serial_collect_all_waits_until_size_or_timeout() -> None:
     assert _read_serial(port, 1.0, size=4, collect_all=True) == b"ABCD"   # 攒够 4 字节即返回
     port.write(b"?")
     assert _read_serial(port, 0.12, size=8, collect_all=True) == b"ABCD"  # 不够 8 字节，超时返回已有的
+
+
+class Dribble(FakeFtdiSerial):
+    """设备分两拍应答：先回 AB，20ms 后再回 CD（模拟 USB 转串口把一条应答拆成两次上报）。"""
+
+    def _deliver(self, reply: bytes) -> None:
+        self._rx += b"AB"
+        threading.Timer(0.02, lambda: self._rx.extend(b"CD")).start()
+
+
+def test_read_serial_idle_gap_returns_the_whole_reply_without_waiting_for_timeout() -> None:
+    """帧间隔判定：两拍应答读齐；线上安静超过 idle_gap_s 立即返回，不等满超时。"""
+    port = Dribble("COM5", timeout=0)
+    port.write(b"?")
+    started = time.monotonic()
+    assert _read_serial(port, 2.0, collect_all=True, idle_gap_s=0.06) == b"ABCD"
+    assert time.monotonic() - started < 1.0
+    # 不传 idle_gap_s 时保持原语义：一直读到超时
+    port.write(b"?")
+    started = time.monotonic()
+    assert _read_serial(port, 0.2, collect_all=True) == b"ABCD"
+    assert time.monotonic() - started >= 0.19
+
+
+def test_serial_receive_returns_as_soon_as_the_line_goes_quiet(fake_serial, monkeypatch) -> None:
+    """通用串口 receive：收到应答后很快返回（不等满 timeout_ms），分两拍的应答不丢后半截。
+
+    以前 receive 会读满 timeout_ms 才返回，执行器里 request 的超时取的是测试项剩余时限，
+    于是一次接收就耗光时限，同一测试项里后面的断言必然报“超过超时限制”。
+    """
+    def pong_in_two_beats(data: bytes) -> bytes:
+        port = fake_serial[0]
+        threading.Timer(0.02, lambda: port._rx.extend(b"NG")).start()
+        return b"PO"
+
+    monkeypatch.setattr(FakeFtdiSerial, "default_respond", staticmethod(pong_in_two_beats))
+    protocol = SerialProtocol({"port": "COM5", "baudrate": 115200, "idle_gap_ms": 50})
+    protocol.send("?")
+    started = time.monotonic()
+    assert protocol.receive(timeout_ms=3000) == "PONG"
+    assert time.monotonic() - started < 1.0
+
+
+def test_invalid_idle_gap_is_a_clear_configuration_error(fake_serial) -> None:
+    protocol = SerialProtocol({"port": "COM5", "idle_gap_ms": "abc"})
+    with pytest.raises(ProtocolError, match="帧间隔"):
+        protocol.receive(timeout_ms=100)
