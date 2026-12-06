@@ -106,3 +106,17 @@
 | Terminal 里 `uv` / `npm` 不认识 | PyCharm Terminal 用的是系统 PATH：uv 装在 `%USERPROFILE%\.local\bin`（重开 Terminal 生效）；npm 见第 4 节 |
 | 断点在老化通道里不停 | 老化通道是独立子进程，主进程断点管不到它；老化问题先看通道报错和服务日志 |
 | Commit 时列出 `.zcode/` 下的文件 | 已在 .gitignore；若还看到说明该文件此前被跟踪过，`git rm --cached` 一次即可 |
+
+## 9. 在其他电脑上开发
+
+**CI/CD 不需要在电脑上做任何配置**——检查和发版都在 GitHub 侧自动完成：push 到 `main`/`test` 自动触发检查，任何一台电脑打 `v*` 标签都会出双平台发布包。新电脑只负责写代码和 push：
+
+1. 装基础工具：Python 3.12+ 和 [uv](https://docs.astral.sh/uv/)（改前端才需要 Node.js 22）；PyCharm 从官网装；
+2. PyCharm → **Get from VCS** → 登录 GitHub（仓库是私有的，需要你自己的账号授权）→ 选 `testsystem` → Clone；
+3. Terminal 里 `uv sync --extra hardware` 建本项目 `.venv`，PyCharm 解释器指向它（第 2 节）；
+4. `uv run testsystem` 起服务验证（浏览器 <http://127.0.0.1:8000>，默认账号见 [部署手册](DEPLOY.md)）；
+5. 首次 push 时 PyCharm / Git 凭据管理器会弹 GitHub 登录，登录一次即可；
+6. **要在这台电脑跑真实数据**：从原电脑把 `data\`（以及 8000 实例用的 `src\data\`，如果在用）拷过来——测试数据不在 GitHub 上，新克隆里没有；
+7. 确认能跑、能推之后，原电脑上的旧目录就是普通文件夹了，可随意处置。
+
+注意：一台电脑上的本地数据（测试报告、SN 记录）不会自动同步到另一台——多机共享数据走的是"数据库中心化"规划，见 [路线图](ROADMAP.md)。
