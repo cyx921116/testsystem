@@ -93,6 +93,15 @@ def wait_debug_pause(admin: TestClient, run_id: str) -> dict:
     raise AssertionError(f"调试运行未在预期时间内暂停：{run}")
 
 
+def wait_item_settled(admin: TestClient, run: dict, index: int = 0, expect: str = "PASS") -> dict:
+    """慢机上"已暂停"可能先于上一项的状态落库可见：等该测试项状态落定再返回。"""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and run["items"][index]["status"] != expect:
+        time.sleep(0.05)
+        run = admin.get(f"/api/test-runs/{run['id']}").json()
+    return run
+
+
 def wait_run_finished(admin: TestClient, run_id: str) -> dict:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -304,6 +313,7 @@ def test_debug_run_step_and_breakpoint(admin: TestClient) -> None:
     assert stepped.status_code == 200, stepped.text
     run = wait_debug_pause(admin, run["id"])
     assert run["debug"]["paused_at"] == "step2"
+    run = wait_item_settled(admin, run)
     assert run["items"][0]["status"] == "PASS"
     assert "var_step1" in run["debug"]["variables"]
     # 继续：跳过剩余断点直接跑完
@@ -389,6 +399,7 @@ def test_debug_command_during_handoff_is_not_lost(admin: TestClient, monkeypatch
     time.sleep(0.05)  # 此刻执行线程已经取走 step，正卡在清事件上
     assert executor.debug_command(run["id"], "continue") is False, "交接期间受理的命令会被清事件弄丢"
     run = wait_debug_pause(admin, run["id"])
+    run = wait_item_settled(admin, run)
     assert run["debug"]["paused_at"] == "step2" and run["items"][0]["status"] == "PASS"
     assert executor.debug_command(run["id"], "continue") is True
     run = wait_run_finished(admin, run["id"])
