@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import socket
 import subprocess
 import sys
@@ -137,6 +138,7 @@ def test_is_our_process_matches_project_markers(monkeypatch):
         assert testsystem._is_our_process(4242) is expected, command
 
 
+@pytest.mark.skipif(os.name != "nt", reason="用 Windows 风格路径样例测打包进程识别；POSIX 上反斜杠不是路径分隔符，Path.name 解不出文件名")
 def test_is_our_process_frozen_uses_executable_name(monkeypatch):
     """打包成 exe 后：按文件名认（解包运行的子进程与本程序同名），不是 python 也要认。"""
     monkeypatch.setattr(testsystem.sys, "frozen", True, raising=False)
@@ -169,7 +171,8 @@ def test_release_stale_server_refuses_foreign_python_listener(monkeypatch):
         _wait_until_listening(port)
         with pytest.raises(SystemExit) as excinfo:
             testsystem._release_stale_server("127.0.0.1", port)
-        assert "taskkill" in str(excinfo.value)
+        # 提示里带平台对应的手动释放命令（Windows 用 taskkill，POSIX 用 kill）
+        assert ("taskkill" if os.name == "nt" else "kill") in str(excinfo.value)
         assert child.poll() is None, "不是本系统的进程不能被结束"
     finally:
         child.kill()
