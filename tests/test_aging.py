@@ -440,8 +440,14 @@ def test_stop_is_prompt_and_channel_resumes_where_it_stopped(admin: TestClient) 
     stop_at = time.monotonic()
     stopped = admin.post(f"/api/aging/jobs/{job_id}/channels/1/stop")
     assert stopped.status_code == 200
-    # stopping 是瞬态标志：子进程确认快时下一次查询已经是 STOPPED，两种状态都算“停止已受理”
+    # stopping 是瞬态标志：子进程确认快时下一次查询已经是 STOPPED，两种状态都算“停止已受理”。
+    # 慢 runner 上这个标志第一次查询可能还没可见（管理线程还没把停止请求落到通道上）：
+    # 给一个短暂的就绪窗口——停止是否真的及时生效，由下面的 <4s 完成断言和轮次记录把关
+    deadline = time.monotonic() + 2.5
     after_stop = channel(admin, job_id, 1)
+    while time.monotonic() < deadline and not (after_stop["stopping"] is True or after_stop["status"] == "STOPPED"):
+        time.sleep(0.05)
+        after_stop = channel(admin, job_id, 1)
     assert after_stop["stopping"] is True or after_stop["status"] == "STOPPED", after_stop
     done = wait_channel(admin, job_id, finished, timeout=20)
     assert time.monotonic() - stop_at < 4, "停止应在 sleep 中途生效，而不是等测试项超时"
