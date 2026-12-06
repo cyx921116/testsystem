@@ -196,7 +196,12 @@ def _subflow_graph(steps: Any, subflows: dict[str, Any]) -> dict[str, set[str]]:
 def _check_subflow_calls(
     steps: Any, subflows: dict[str, Any], errors: list[str]
 ) -> None:
-    """基于调用图检查：引用的子流程必须存在；深度优先检测循环调用与调用层级（≤6）。"""
+    """基于调用图检查：引用的子流程必须存在；检测循环调用与超过 6 层的调用链。
+
+    层级按“从每个入口出发的最长调用链”计算（缓存递归），不依赖深度优先的首次访问路径——
+    子流程定义的先后顺序不能影响检查结果，否则深链被浅层的 visited 标记挡住，超限流程
+    保存成功、运行到第 7 层才失败，白耗一次复测。
+    """
     graph = _subflow_graph(steps, subflows)
     for name, targets in graph.items():
         for target in targets:
@@ -204,27 +209,51 @@ def _check_subflow_calls(
                 owner = "主流程" if name == ROOT_FLOW else f"子流程 {name}"
                 errors.append(f"{owner}引用了不存在的 {target}")
     visiting: set[str] = set()
-    visited: set[str] = set()
 
-    def walk(name: str, depth: int, trail: list[str]) -> None:
-        """深度优先遍历调用图：检测循环调用与超过 6 层的调用链。"""
+    def detect_cycle(name: str, trail: list[str]) -> None:
+        """深度优先检测循环调用；有环时层级没有意义，报完环就不再算深度。"""
         if name in visiting:
             errors.append(f"子流程存在循环调用：{' -> '.join([*trail, name])}")
-            return
-        if depth > 6:
-            errors.append(f"子流程调用层级超过 6 层：{' -> '.join([*trail, name])}")
-            return
-        if name in visited:
             return
         visiting.add(name)
         for target in graph.get(name, set()):
             if target in subflows:
-                walk(target, depth + 1, [*trail, name])
+                detect_cycle(target, [*trail, name])
         visiting.remove(name)
-        visited.add(name)
 
     for name in subflows:
-        walk(name, 1, [])
+        detect_cycle(name, [])
+    if errors:
+        return
+
+    depth_cache: dict[str, int] = {}
+
+    def depth(name: str) -> int:
+        """从 name 出发的最长子流程调用链长度（叶子为 1）。"""
+        if name not in depth_cache:
+            depth_cache[name] = 1  # 先占位再递归：图已确认无环，这里只是防御
+            deepest = max((depth(target) for target in graph.get(name, set()) if target in subflows), default=0)
+            depth_cache[name] = 1 + deepest
+        return depth_cache[name]
+
+    def longest_chain(name: str) -> list[str]:
+        """沿最深的孩子走，还原 depth(name) 对应的那条调用链（报错里能看到完整路径）。"""
+        chain = [name]
+        current = name
+        while True:
+            targets = [target for target in graph.get(current, set()) if target in subflows]
+            if not targets:
+                return chain
+            current = max(targets, key=depth)
+            chain.append(current)
+
+    reported: set[str] = set()  # 已出现在某条报错链里的子流程：它的子链不再重复报
+    for name in sorted(subflows, key=depth, reverse=True):
+        if name in reported or depth(name) <= 6:
+            continue
+        chain = longest_chain(name)
+        errors.append(f"子流程调用层级超过 6 层：{' -> '.join(chain)}")
+        reported.update(chain)
 
 
 def _contains_test(steps: Any) -> bool:

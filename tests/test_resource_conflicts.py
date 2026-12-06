@@ -207,9 +207,15 @@ class _SlowContext:
 
 
 def test_stop_during_spawn_window_really_stops_channel(api: TestClient, monkeypatch) -> None:
-    """启动一批通道，在进程还在拉起时点“全部停止”：不能出现“界面显示已停止、设备还在跑”。"""
+    """启动一批通道，在进程还在拉起时点“全部停止”：不能出现“界面显示已停止、设备还在跑”。
+
+    监视线程是逐个拉起的（每个 3 秒），通道会先后进入“排队 / 正在拉起 / 刚进运行表”的窗口；
+    停在窗口里的通道无论处于哪一步，都必须全部停住，一轮都不能多跑。
+    （以前断言“4 个通道同时躺在拉起队列里”，那是特定时序下的巧合：监视线程的第一个空轮询
+    恰好给了启动接口把 4 个通道都登记完的时间；启动路径加锁后拉起变成逐个出队，窗口语义不变。）
+    """
     manager = app_module.aging_manager
-    monkeypatch.setattr(manager, "_ctx", _SlowContext(manager._ctx, 1.2))
+    monkeypatch.setattr(manager, "_ctx", _SlowContext(manager._ctx, 3.0))
     created = api.post("/api/scripts", json={"definition": simulator_flow("慢启动老化")})
     assert created.status_code == 201, created.text
     job_id = create_job(api, created.json()["id"], channels=4, name="慢启动老化")
@@ -217,17 +223,19 @@ def test_stop_during_spawn_window_really_stops_channel(api: TestClient, monkeypa
     started = api.post(f"/api/aging/jobs/{job_id}/start-all")
     assert started.status_code == 200, started.text
     assert started.json()["started"] == [1, 2, 3, 4]
-    # 等监视线程开始拉起第一个进程（此时它不在运行表里，只在“拉起中”）
-    # 监视线程一次把 4 个通道都从队列取走、逐个拉起（每个 1.2 秒）：此刻它们既不在运行表也不在队列里
-    wait_until(lambda: len(manager._spawning) == 4, timeout=20, message="监视线程没有开始拉起进程")
-    assert manager._pending == [] and manager._active == {}
+    # 等全部通道都进入“排队 / 正在拉起 / 刚进运行表”的启动窗口（此时还没有任何通道跑出第一轮）
+    wait_until(
+        lambda: all(manager.is_running(job_id, number) for number in range(1, 5)),
+        timeout=20,
+        message="通道没有全部进入启动窗口",
+    )
 
     stopped = api.post(f"/api/aging/jobs/{job_id}/stop-all")
     assert stopped.status_code == 200, stopped.text
     assert all(item["status"] == "STOPPED" for item in stopped.json()["channels"])
 
     # 剩下的进程陆续拉起：每一个一起来就被叫停，没有任何通道进入运行表
-    wait_until(lambda: not manager._spawning and not manager._discarding, timeout=40, message="被取消的进程没有回收")
+    wait_until(lambda: not manager._spawning and not manager._discarding, timeout=60, message="被取消的进程没有回收")
     assert manager._active == {} and manager._pending == []
     time.sleep(2)  # 再给它们一次跑起来的机会：轮次必须一条都没多
     for number in range(1, 5):
@@ -331,6 +339,41 @@ def test_aging_channel_blocks_production_test_manual_control_and_test_connection
         scan = api.post("/api/test-runs/scan", json={"sn": "SN-RES-0001", "script_id": script_id}).json()
         assert scan["can_start"] is True
         assert api.post(f"/api/protocols/{comm}/test", json={"config": {"host": "127.0.0.1", "port": device.port}}).status_code == 200
+    finally:
+        device.close()
+
+
+def test_concurrent_channel_starts_on_same_device_refuse_the_second(api: TestClient) -> None:
+    """两个通道映射到同一个独占设备时并发启动（审阅 B5）：资源检查与登记在同一把锁里，后到的 409。
+
+    以前检查与登记之间隔着 spec 组装和写事务，并发毫秒级窗口里两个通道都能通过检查、
+    各自拉起子进程去抢同一个串口/设备，出现难以理解的打开失败轮次。
+    """
+    device = EchoDevice()
+    try:
+        comm = make_tcp_comm(api, device.port)
+        created = api.post("/api/scripts", json={"definition": tcp_flow("并发启动流程", comm)})
+        job_id = create_job(api, created.json()["id"], channels=2, name="并发启动")
+        barrier = threading.Barrier(2)
+        statuses: dict[int, int] = {}
+
+        def launch(channel_no: int) -> None:
+            barrier.wait()
+            statuses[channel_no] = api.post(f"/api/aging/jobs/{job_id}/channels/{channel_no}/start").status_code
+
+        threads = [threading.Thread(target=launch, args=(no,)) for no in (1, 2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert sorted(statuses.values()) == [200, 409], statuses
+        running = [no for no in (1, 2) if channel(api, job_id, no)["status"] == "RUNNING"]
+        assert len(running) == 1
+        # 收尾：把启动成功的通道停掉，设备让出来
+        assert api.post(f"/api/aging/jobs/{job_id}/channels/{running[0]}/stop").status_code == 200
+        wait_until(lambda: channel(api, job_id, running[0])["status"] == "STOPPED", timeout=30)
+        wait_until(lambda: app_module.aging_manager.occupied_resources() == {}, timeout=10)
     finally:
         device.close()
 
@@ -707,6 +750,35 @@ def test_restore_backup_roundtrip_and_guards(tmp_path) -> None:
     (tmp_path / "empty.zip").write_bytes(_zip_without_db())
     with pytest.raises(BackupError, match="不是本系统"):
         restore_backup(tmp_path / "empty.zip", data_dir)
+
+
+def test_concurrent_backup_creates_do_not_collide(tmp_path) -> None:
+    """同一秒并发建备份（审阅 B4）：.partial 临时名带随机后缀，Windows 上不再互相踩出 PermissionError。"""
+    data_dir = tmp_path / "data"
+    database = Database(data_dir / "testsystem.db")
+    database.initialize()
+    database.save_setting("station_id", "STATION-CONC")
+    manager = BackupManager(database)
+    barrier = threading.Barrier(4)
+    created: list[str] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        barrier.wait()
+        try:
+            created.append(manager.create()["name"])
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == [], errors
+    assert len(set(created)) == 4, "同一秒的四份备份都成功且互不覆盖"
+    assert sorted(item["name"] for item in manager.list()) == sorted(created)
 
 
 def manager_path(manager: BackupManager, name: str) -> Path:

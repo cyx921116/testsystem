@@ -17,6 +17,8 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
+import uuid
 import zipfile
 from collections.abc import Callable
 from datetime import datetime
@@ -58,6 +60,11 @@ def service_pid(data_dir: Path) -> int | None:
 class BackupManager:
     """备份文件的创建、列表、删除与轮换。"""
 
+    # 创建过程全程串行（类级锁，多个实例也互斥）：同一秒并发建备份时，最终名的去重循环
+    # 都在别人落盘前跑完、算出同一个 zip 名，Windows 上并发 os.replace 同一目标会
+    # PermissionError（审阅 B4）。备份是低频操作（手动点击 / 每日自动），串行没有代价。
+    _create_lock = threading.Lock()
+
     def __init__(self, source: Callable[[], Any] | Any):
         # 数据库对象的提供者：可以是 Database 本身，也可以是返回它的函数（与 AuditLog 同样的做法）
         self._source = source
@@ -78,16 +85,21 @@ class BackupManager:
         """创建一份备份（先写 .partial，写完再改名，中途失败不会留下半截文件）。"""
         if not self.db.path.exists():
             raise BackupError("数据库文件还不存在，无法备份")
+        with BackupManager._create_lock:
+            return self._create_locked(auto=auto)
+
+    def _create_locked(self, *, auto: bool) -> dict[str, Any]:
         self.directory.mkdir(parents=True, exist_ok=True)
         stem = f"testsystem-{'auto-' if auto else ''}{_local_stamp()}"
-        # 同一秒内连着建两份时文件名会撞：撞了就在后面加序号
+        # 同一秒内连着建两份时文件名会撞：撞了就在后面加序号（并发创建由类级 _create_lock 排除）
         name = f"{stem}.zip"
         index = 2
         while (self.directory / name).exists():
             name = f"{stem}-{index}.zip"
             index += 1
         target = self.directory / name
-        partial = target.with_name(target.name + ".partial")
+        # .partial 名带随机后缀：万一有绕开类级锁的调用方（如未来多进程自动备份）也不至于互踩
+        partial = target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}.partial")
         firmware_dir = self.data_dir / FIRMWARE_DIR_NAME
         firmware_files = 0
         with tempfile.TemporaryDirectory() as staging:

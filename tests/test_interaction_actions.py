@@ -438,6 +438,37 @@ def test_aging_rejects_interaction_actions() -> None:
         extract_steps(v1_script([step("s1", "校准", [{"type": "input", "message": "填数", "variable": "v"}])]))
 
 
+def test_input_rejects_non_finite_numbers(admin: TestClient) -> None:
+    """NaN 不是有限数：它与 min/max 的两头比较都是 False，会绕过范围校验，必须显式拒绝。
+
+    浏览器的数字输入框输不出 NaN，但接口是开放的（脚本 / MES 对接可能提交）；
+    被污染的变量会让后面的数值断言恒假——测试项假 FAIL、白耗一次复测，还会经 send_data 发给下位机。
+    """
+    script_id = create_script(admin, v1_script([
+        step("cal", "校准", [{"type": "input", "message": "请输入校准值", "variable": "v", "min": 0, "max": 100}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0011")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    # NaN / Infinity 以原始请求体发（TestClient 的 json= 参数默认拒绝非有限数；脚本对接是直接发的字面量）
+    def respond_raw(literal: str):
+        body = f'{{"interaction_id": "{popup["id"]}", "action": "input", "value": {literal}}}'.encode("utf-8")
+        return admin.post(
+            f"/api/test-runs/{run['id']}/interaction",
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+
+    nan = respond_raw("NaN")
+    assert nan.status_code == 422 and "有效数字" in nan.json()["detail"]
+    infinity = respond_raw("Infinity")
+    assert infinity.status_code == 422 and "有效数字" in infinity.json()["detail"]
+    # 被拒绝的提交不影响弹窗：它还在等，之后正常输入仍然受理
+    assert [item["id"] for item in get_run(admin, run["id"])["interactions"]] == [popup["id"]]
+    assert respond(admin, run["id"], popup, "input", 12.5).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS" and run["items"][0]["actual"] == "12.5"
+
+
 # ---------- 弹窗提示文字 ----------
 
 

@@ -911,14 +911,13 @@ class AgingManager:
     # ---------------------------------------------------------------- 启动 / 停止
 
     def _launch(self, job: sqlite3.Row, channel: sqlite3.Row, *, sn: str | None, reset: bool, operator: str) -> None:
-        """启动一个通道：校验 → 固化子进程 spec → 事务内复检并标 RUNNING → 交给监视线程拉起进程。"""
+        """启动一个通道：校验 → 固化子进程 spec → 锁内做资源检查、事务内复检并标 RUNNING、登记 → 交给监视线程拉起进程。"""
         number = channel["channel_no"]
         config = json.loads(job["config_json"])
         sn = sn if sn is not None else (channel["sn"] or "")
         if config.get("scan_mode") and not sn:
             raise AgingError(f"扫码模式：通道 {number} 还没有绑定 SN，请先扫码", 409)
         steps, comm_items = self._channel_steps(job, channel)
-        self._check_resources((job["id"], number), _spec_resources({"comm_items": comm_items}), number)
         spec = {
             "job_id": job["id"], "channel_no": number, "sn": sn, "product_model": job["product_model"],
             "station": str(self.db.setting("station_id", DEFAULT_SETTINGS["station_id"])),
@@ -937,23 +936,29 @@ class AgingManager:
             "stats": {} if reset else json.loads(channel["stats_json"] or "{}"),
         }
         self.ensure_started()
-        with self.db.transaction() as connection:
-            current = connection.execute(
-                "SELECT status FROM aging_channels WHERE job_id = ? AND channel_no = ?", (job["id"], number)
-            ).fetchone()
-            if current is None:
-                raise AgingError("通道不存在", 404)
-            if current["status"] == "RUNNING":
-                raise AgingError(f"通道 {number} 正在运行", 409)
-            if reset:
-                # 换了一台产品：先清零上一台的统计，再标 RUNNING
-                connection.execute(_RESET_SQL, (job["id"], number))
-            connection.execute(
-                "UPDATE aging_channels SET status = 'RUNNING', sn = ?, pid = NULL, started_at = ?, finished_at = NULL, "
-                "last_message = '正在启动通道进程…' WHERE job_id = ? AND channel_no = ?",
-                (sn, utc_now(), job["id"], number),
-            )
+        # 资源检查、状态复核与登记放进同一把锁：两个通道映射到同一独占串口时并发启动，
+        # 检查与登记之间没有缝——后到的在检查里看到先到的占用，按 409 拒绝，
+        # 不再双双通过检查、各自拉起子进程去抢同一个串口。
+        # （_aging_holder 自己也要拿这把锁，RLock 可重入，没有死锁问题）
         with self._lock:
+            self._check_resources((job["id"], number), _spec_resources({"comm_items": comm_items}), number)
+            with self.db.transaction() as connection:
+                current = connection.execute(
+                    "SELECT status FROM aging_channels WHERE job_id = ? AND channel_no = ?", (job["id"], number)
+                ).fetchone()
+                if current is None:
+                    raise AgingError("通道不存在", 404)
+                if current["status"] == "RUNNING":
+                    raise AgingError(f"通道 {number} 正在运行", 409)
+                if reset:
+                    # 换了一台产品：先清零上一台的统计，再标 RUNNING
+                    connection.execute(_RESET_SQL, (job["id"], number))
+                connection.execute(
+                    "UPDATE aging_channels SET status = 'RUNNING', sn = ?, pid = NULL, started_at = ?, finished_at = NULL, "
+                    "last_message = '正在启动通道进程…' WHERE job_id = ? AND channel_no = ?",
+                    (sn, utc_now(), job["id"], number),
+                )
+            # 登记放在事务提交之后、仍在锁内：事务回滚时不会留下幽灵登记，并发的检查又能看到它
             self._pending.append((job["id"], number, spec))
 
     def start_channel(self, job_id: str, channel_no: int, operator: str = "") -> dict[str, Any]:

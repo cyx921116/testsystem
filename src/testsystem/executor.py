@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
@@ -552,8 +553,9 @@ class TestExecutor:
                 interaction.command = ("abort", None)
             elif action == interaction.request["kind"]:
                 if action == "input":
-                    if isinstance(value, bool) or not isinstance(value, (int, float)):
-                        return "invalid", "请输入数字"
+                    # bool 是 int 的子类要显式排除；NaN 与两头范围比较都是 False，会绕过 min/max，必须显式拒绝
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                        return "invalid", "请输入有效数字"
                     low, high = interaction.request.get("min"), interaction.request.get("max")
                     if low is not None and value < low:
                         return "invalid", f"输入值不能小于 {low}"

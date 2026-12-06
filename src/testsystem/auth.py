@@ -293,20 +293,27 @@ class AuthService:
         return self._public_user(self.db.one("SELECT * FROM users WHERE username = ?", (username,)))
 
     def set_enabled(self, username: str, enabled: bool, current_username: str) -> dict[str, Any]:
-        """启用/停用账号：不能停用自己，且至少保留一个可用管理员；变更后旧会话失效。"""
-        row = self.db.one("SELECT * FROM users WHERE username = ?", (username,))
-        if row is None:
-            raise HTTPException(404, "用户不存在")
-        if username == current_username and not enabled:
-            raise HTTPException(422, "不能停用当前登录账号")
-        if row["role"] == "admin" and not enabled:
-            admins = self.db.one("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND enabled = 1")
-            if admins["count"] <= 1:
-                raise HTTPException(422, "至少需要保留一个可用的管理员账号")
-        self.db.execute(
-            "UPDATE users SET enabled = ?, session_version = session_version + 1, updated_at = ? WHERE username = ?",
-            (int(enabled), utc_now(), username),
-        )
+        """启用/停用账号：不能停用自己，且至少保留一个可用管理员；变更后旧会话失效。
+
+        检查与更新放进同一个写事务（BEGIN IMMEDIATE）并在事务内复核数量：
+        两个管理员并发互停时都读到“还有 2 个”的竞态会把最后一个管理员停掉，系统锁死。
+        """
+        with self.db.transaction() as connection:
+            row = connection.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "用户不存在")
+            if username == current_username and not enabled:
+                raise HTTPException(422, "不能停用当前登录账号")
+            if row["role"] == "admin" and not enabled:
+                admins = connection.execute(
+                    "SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND enabled = 1"
+                ).fetchone()
+                if admins["count"] <= 1:
+                    raise HTTPException(422, "至少需要保留一个可用的管理员账号")
+            connection.execute(
+                "UPDATE users SET enabled = ?, session_version = session_version + 1, updated_at = ? WHERE username = ?",
+                (int(enabled), utc_now(), username),
+            )
         self._login_hints = None
         return self._public_user(self.db.one("SELECT * FROM users WHERE username = ?", (username,)))
 

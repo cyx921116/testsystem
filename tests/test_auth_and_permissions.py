@@ -155,6 +155,46 @@ def test_engineer_role_and_feature_assignment(isolated_api: Database) -> None:
     assert admin.put("/api/auth/users/admin/features", json={"features": ["production"]}).status_code == 422
 
 
+def test_concurrent_disable_cannot_remove_last_admin(isolated_api: Database) -> None:
+    """两个管理员并发互停：检查与更新在同一写事务里复核，最后一个管理员不会被停掉（审阅 B3）。
+
+    以前检查（读到 count=2）与更新不在同一事务：并发提交的两个请求都通过检查，
+    实测可用管理员归零——无人可登录，只能改库或恢复备份。
+    """
+    import threading
+
+    admin = TestClient(app_module.app)
+    login(admin, "admin", "admin123")
+    created = admin.post("/api/auth/users", json={
+        "username": "admin_b", "display_name": "二号管理员", "role": "admin", "password": "admin-b-12345",
+    })
+    assert created.status_code == 201, created.text
+    # 现在只有两个可用管理员：admin 与 admin_b，并发互停
+    barrier = threading.Barrier(2)
+    results: dict[str, str] = {}
+
+    def disable(target: str, operator: str) -> None:
+        barrier.wait()
+        try:
+            app_module.auth_service.set_enabled(target, False, operator)
+            results[target] = "已停用"
+        except Exception as exc:
+            results[target] = str(getattr(exc, "detail", None) or exc)
+
+    threads = [
+        threading.Thread(target=disable, args=("admin", "admin_b")),
+        threading.Thread(target=disable, args=("admin_b", "admin")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(results.values()) == ["已停用", "至少需要保留一个可用的管理员账号"], results
+    enabled = isolated_api.one("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND enabled = 1")["count"]
+    assert enabled >= 1, "可用管理员不能归零"
+
+
 def test_create_user_with_custom_features(isolated_api: Database) -> None:
     """创建账号时显式指定功能（含空列表）按分配值生效，而非角色默认。"""
     admin = TestClient(app_module.app)
