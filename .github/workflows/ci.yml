@@ -73,6 +73,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [frontend, test]
     runs-on: ${{ matrix.os }}
+    # build.py 的输出全是中文：Windows runner 的控制台缺省是 cp1252，没有这个变量
+    # （或脚本里的 stdout reconfigure 兜底）就会 UnicodeEncodeError 中断打包
+    env:
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:

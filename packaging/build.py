@@ -26,6 +26,13 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+# 脚本输出全是中文：Windows 控制台缺省编码（cp1252/GBK 之外的老码页）编不了时会直接
+# UnicodeEncodeError 中断打包（CI 的 Windows runner 实测过）。这里强制 stdout/stderr 走 UTF-8，
+# 不依赖调用方设置 PYTHONUTF8。
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGING = ROOT / "packaging"
 DIST = ROOT / "dist"
