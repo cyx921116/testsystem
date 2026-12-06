@@ -54,6 +54,27 @@ class RunCancelled(RuntimeError):
     """执行被外部取消（老化通道收到停止命令）：不算测试失败，由调用方收尾。"""
 
 
+class RunAborted(RuntimeError):
+    """操作员在人工确认/输入弹窗点了“终止测试”：整个运行按失败收尾。"""
+
+
+class _Interaction:
+    """一次人工交互（人工确认/人工输入）的待处理状态。
+
+    request 为给前端弹窗展示的完整描述（含提示文字、单位、范围、超时）；
+    命令由 API 线程写入后 event 唤醒执行线程，交接与 debug_command 同一套规则：
+    受理与取命令共用同一把锁，命令没被取走前不接受下一条；
+    closed 表示执行线程已取走命令（或已超时/取消退出），此后到达的响应一律按“已处理”拒绝。
+    """
+
+    def __init__(self, request: dict[str, Any]):
+        """保存弹窗描述；命令待 API 线程受理后写入。"""
+        self.request = request
+        self.event = threading.Event()
+        self.command: tuple[str, Any] | None = None
+        self.closed = False
+
+
 class _DebugSession:
     """一次调试运行的暂停状态：断点集合、单步/继续模式与命令事件。
 
@@ -372,6 +393,12 @@ class TestExecutor:
         self.debug_sessions: dict[str, _DebugSession] = {}
         # 已结束的调试运行的最终状态（run_id → 状态字典），调试结束后弹窗仍可查看变量与打印输出
         self.debug_history: dict[str, dict[str, Any]] = {}
+        # 待处理的人工交互（interaction_id → 会话）：confirm/input 动作运行到这里时登记，
+        # 员工在页面上确认/输入后由 API 线程受理唤醒
+        self.interactions: dict[str, _Interaction] = {}
+        # 已被操作员终止的运行（run_id 集合）：终止后这次运行里新登记的弹窗直接按终止退出，运行收尾时清除
+        self.aborted_runs: set[str] = set()
+        self._interaction_lock = threading.Lock()
         # 一次运行彻底结束时调用（app.py 用它释放本次运行占用的串口/设备）
         self.on_finished: Callable[[str], None] | None = None
         self._debug_lock = threading.Lock()
@@ -412,11 +439,28 @@ class TestExecutor:
         """
         with self._debug_lock:
             session = self.debug_sessions.get(run_id)
-            if session is None or session.paused_at is None or session.command is not None:
+            if session is None:
                 return False
-            session.command = command
-            session.event.set()
+            if session.paused_at is not None:
+                if session.command is not None:
+                    return False
+                session.command = command
+                session.event.set()
+                return True
+        # 不在断点上：流程可能正停在人工确认/输入弹窗里等员工——中止对它同样生效（按终止唤醒弹窗），
+        # 否则关掉调试窗口后这次运行既中止不了、又占着工位
+        if command == "stop" and self._interaction_waiting(run_id):
+            self._abort_interactions(run_id)
             return True
+        return False
+
+    def _interaction_waiting(self, run_id: str) -> bool:
+        """某次运行是否有员工还没处理的人工交互弹窗。"""
+        with self._interaction_lock:
+            return any(
+                not interaction.closed and interaction.request["run_id"] == run_id
+                for interaction in self.interactions.values()
+            )
 
     def debug_state(self, run_id: str) -> dict[str, Any] | None:
         """调试状态（暂停位置/模式/断点/最近一次变量快照/打印输出）；非调试运行返回 None。
@@ -475,8 +519,165 @@ class TestExecutor:
             raise DebugAborted("调试已手动中止")
         session.mode = "step" if command == "step" else "continue"
 
+    # ---- 人工交互（confirm/input 动作）：运行暂停，等员工在页面上确认或输入 ----
+
+    def interaction_states(self, run_id: str) -> list[dict[str, Any]]:
+        """某次运行当前待处理的人工交互列表（进运行详情载荷，前端轮询后弹窗）。
+
+        已被执行线程取走命令的（员工刚点了确认 / 输入）不再列出：摘除登记与取命令之间
+        只差几条指令，但轮询恰好落在这条缝里的话，刚处理过的弹窗会在下一帧里再闪一次。
+        """
+        with self._interaction_lock:
+            return [
+                dict(interaction.request)
+                for interaction in self.interactions.values()
+                if not interaction.closed and interaction.request["run_id"] == run_id
+            ]
+
+    def interaction_response(self, run_id: str, interaction_id: str, action: str, value: Any) -> tuple[str, str]:
+        """受理员工在弹窗上的操作（confirm/input/abort），返回（结果码, 错误说明）。
+
+        ok 表示已受理；gone/busy 对应 409（交互不存在/已处理/命令还没被取走）；
+        invalid 对应 422（操作类型与弹窗不符、输入值不是数字或超出配置范围）。
+        受理与执行线程取命令共用 _interaction_lock（与 debug_command 同一套防丢规则）：
+        上一条命令还没被取走时不受理下一条，避免“接口说已受理、命令却被覆盖丢失”。
+        """
+        with self._interaction_lock:
+            interaction = self.interactions.get(interaction_id)
+            if interaction is None or interaction.closed or interaction.request["run_id"] != run_id:
+                return "gone", "该交互不存在或已被处理"
+            if interaction.command is not None:
+                return "busy", "该交互已受理，请等待执行"
+            if action == "abort":
+                interaction.command = ("abort", None)
+            elif action == interaction.request["kind"]:
+                if action == "input":
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        return "invalid", "请输入数字"
+                    low, high = interaction.request.get("min"), interaction.request.get("max")
+                    if low is not None and value < low:
+                        return "invalid", f"输入值不能小于 {low}"
+                    if high is not None and value > high:
+                        return "invalid", f"输入值不能大于 {high}"
+                interaction.command = ("ok", value)
+            else:
+                return "invalid", "操作类型与弹窗不符"
+            interaction.event.set()
+        return "ok", ""
+
+    def _abort_interactions(self, run_id: str, except_id: str | None = None) -> None:
+        """把某次运行标记为已终止，并唤醒其余待处理的交互（一处点了终止，并行分支里的其他弹窗不必再等）。
+
+        标记是粘性的、直到运行收尾才清：并行分支里还没走到自己弹窗的那一支，之后登记弹窗时
+        看到标记直接按终止退出——否则主线程正卡在等各分支结束，它登记的弹窗永远没有人来点。
+        """
+        with self._interaction_lock:
+            self.aborted_runs.add(run_id)
+            for key, interaction in self.interactions.items():
+                if (
+                    key != except_id and not interaction.closed
+                    and interaction.request["run_id"] == run_id and interaction.command is None
+                ):
+                    interaction.command = ("abort", None)
+                    interaction.event.set()
+
+    def _clear_interactions(self, run_id: str) -> None:
+        """运行收尾：清掉该运行的交互登记与终止标记（正常路径 worker 自己会清，这里兜底防幽灵弹窗）。"""
+        with self._interaction_lock:
+            for key in [key for key, interaction in self.interactions.items() if interaction.request["run_id"] == run_id]:
+                interaction = self.interactions.pop(key)
+                interaction.closed = True
+                if interaction.command is None:
+                    interaction.command = ("abort", None)
+                    interaction.event.set()
+            self.aborted_runs.discard(run_id)
+
+    def _wait_interaction(
+        self,
+        action: dict[str, Any],
+        context: dict[str, Any],
+        item_path: str,
+        prints: list[dict[str, Any]] | None,
+        attempt: int,
+        cancel: Callable[[], bool] | None,
+        timing: dict[str, int] | None,
+    ) -> tuple[Any, int]:
+        """执行 confirm/input 动作：登记交互 → 阻塞等员工操作 → 超时/终止/成功三分支。
+
+        返回（动作产出, 等待毫秒数）：等待时间由调用方从测试项 timeout_ms 预算里扣除，
+        并累加进 timing["paused_ms"]（重试也累计，落库耗时里扣除）——否则员工多等几分钟，
+        就把配置了几秒时限的测试项判超时了。动作产出：input 为员工输入的数值（显示在测试项
+        “实际值”里）；confirm 只是暂停，没有产出（None）。
+        """
+        run_id = str(context.get("run_id", ""))
+        kind = action["type"]
+        interaction_id = f"{run_id}-{uuid.uuid4().hex[:8]}"
+        timeout_ms = action.get("timeout_ms")
+        has_timeout = timeout_ms not in (None, "")
+        # 提示文字支持 ${变量}：弹窗里能直接显示此刻测到的值（如“电压 ${voltage} V，请对照仪表确认”）
+        rendered = render_template(str(action.get("message", "")), context)
+        message = str(action.get("message", "")) if rendered is None else str(rendered)
+        request = {
+            "id": interaction_id,
+            "run_id": run_id,
+            "kind": kind,
+            "message": message,
+            "item_path": item_path,
+            "unit": str(action.get("unit") or ""),
+            "min": action.get("min"),
+            "max": action.get("max"),
+            "timeout_ms": int(timeout_ms) if has_timeout else None,
+            "created_at": utc_now(),
+        }
+        interaction = _Interaction(request)
+        with self._interaction_lock:
+            if run_id in self.aborted_runs:
+                # 这次运行已被操作员终止（并行分支里别的弹窗点了终止）：不再登记等待，直接按终止退出
+                raise RunAborted("操作员终止了测试")
+            self.interactions[interaction_id] = interaction
+        wait_started = time.monotonic()
+        deadline = wait_started + int(timeout_ms) / 1000 if has_timeout else None
+        outcome: Any = None
+        waited_ms = 0
+        try:
+            while not interaction.event.wait(0.5):
+                # 分段等：老化通道停止时不必干等员工操作（生产运行不传 cancel，不会触发）
+                if cancel is not None and cancel():
+                    raise RunCancelled("执行已被停止")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise StepFailure(
+                        f"人工{'确认' if kind == 'confirm' else '输入'}超时（{int(timeout_ms)} ms 内无操作）"
+                    )
+            with self._interaction_lock:
+                command, interaction.command = interaction.command, None
+                # 标记已收口：执行线程取走命令之后才到的响应一律按“已处理”拒绝
+                interaction.closed = True
+            verb, payload = command if command is not None else ("abort", None)
+            if verb == "abort":
+                # 一处终止全部终止：并行分支里的其他弹窗也被唤醒，运行不再卡在等待上
+                self._abort_interactions(run_id, except_id=interaction_id)
+                raise RunAborted("操作员终止了测试")
+            if kind == "confirm":
+                if prints is not None:
+                    prints.append({"label": "人工确认", "value": request["message"][:64], "attempt": attempt})
+            else:
+                # input：数值已由 interaction_response 按配置范围校验过，这里直接写入上下文
+                context[action["variable"]] = payload
+                if prints is not None:
+                    prints.append({"label": str(action["variable"])[:64], "value": payload, "attempt": attempt})
+                outcome = payload
+        finally:
+            # 登记、摘除、计时三件事成功失败都要做：超时/终止/重试失败之后测试项的耗时同样要扣掉等待
+            with self._interaction_lock:
+                interaction.closed = True
+                self.interactions.pop(interaction_id, None)
+            waited_ms = round((time.monotonic() - wait_started) * 1000)
+            if timing is not None:
+                timing["paused_ms"] += waited_ms
+        return outcome, waited_ms
+
     def shutdown(self) -> None:
-        """服务停止时等待所有运行线程结束；暂停中的调试会话按中止唤醒。"""
+        """服务停止时等待所有运行线程结束；暂停中的调试会话与等待中的人工交互按终止唤醒。"""
         with self._threads_lock:
             self._shutting_down = True
             threads = list(self._run_threads.values())
@@ -485,6 +686,11 @@ class TestExecutor:
         for session in sessions:
             session.command = "stop"
             session.event.set()
+        # 等员工确认/输入的运行无法等到人：按终止处理（标记 + 唤醒），让线程能退出来
+        with self._interaction_lock:
+            pending_runs = {interaction.request["run_id"] for interaction in self.interactions.values()}
+        for pending_run_id in pending_runs:
+            self._abort_interactions(pending_run_id)
         for thread in threads:
             thread.join()
         self.upload_pool.shutdown(wait=True)
@@ -598,6 +804,7 @@ class TestExecutor:
         prints: list[dict[str, Any]] | None = None,
         attempt: int = 1,
         cancel: Callable[[], bool] | None = None,
+        timing: dict[str, int] | None = None,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         """顺序执行一个测试项的全部动作，返回（最后值, 期望值, 断言明细）。
 
@@ -607,16 +814,20 @@ class TestExecutor:
         就写入列表，所以后面的断言失败时，之前打印的内容仍然保留。
         cancel（可选）返回 True 时在每个动作前和 sleep 的分段之间抛 RunCancelled：
         老化通道靠它及时响应停止命令；生产测试不传，行为不变。
+        timing（可选）为调用方提供的计时字典：confirm/input 动作等员工操作的耗时
+        累计进 timing["paused_ms"]，不计入测试项 timeout_ms 预算（员工操作不该判设备超时）。
         """
         started = time.monotonic()
         last_value: Any = None
         last_expected: Any = None
         assertions: list[dict[str, Any]] = []
+        # 本次尝试里人工交互的等待累计：从测试项超时预算里扣除（员工操作不该判设备超时）
+        paused_ms = 0
         output = prints if prints is not None else []
         for action in step["actions"]:
             if cancel is not None and cancel():
                 raise RunCancelled("执行已被停止")
-            elapsed_ms = (time.monotonic() - started) * 1000
+            elapsed_ms = (time.monotonic() - started) * 1000 - paused_ms
             remaining_ms = int(step["timeout_ms"]) - elapsed_ms
             if remaining_ms <= 0:
                 raise StepFailure(
@@ -638,6 +849,25 @@ class TestExecutor:
                         assertions=assertions,
                     )
                 _sleep(duration_ms / 1000, cancel)
+                continue
+            if action_type in {"confirm", "input"}:
+                # 人工交互：登记弹窗 → 阻塞等员工确认/输入。等待时长不占测试项时限（从预算里扣除），
+                # 同时经 timing 累计给调用方，从落库的测试项耗时里扣除
+                value, waited_ms = self._wait_interaction(
+                    action, context, item_path, output, attempt, cancel, timing,
+                )
+                paused_ms += waited_ms
+                if action_type == "input":
+                    # 输入的数值就是这一项的“实测值”（报告里能对照仪表读数）；
+                    # confirm 只是暂停，不改变任何变量与最后值
+                    last_value = value
+                    context["last_response"] = value
+                if action.get("send_data"):
+                    # 配了下发命令：把员工输入（${变量}）填进模板，经本测试项的通讯项下发。
+                    # 下发格式/编码规则与「仅发送」动作一致（_send_plan 读 data 字段，这里把 send_data 映射过去）
+                    protocol = self._protocol(str(step.get("comm") or step["protocol"]), protocols, context)
+                    data, encoding, options = _send_plan({**action, "data": action["send_data"]}, context)
+                    protocol.send(data, encoding, {**options, **_can_ids(action)})
                 continue
             if action_type == "set":
                 context[action["variable"]] = render_template(action.get("value"), context)
@@ -738,7 +968,8 @@ class TestExecutor:
                     raise StepFailure(message, actual=actual, expected=expected, assertions=assertions)
         # 收尾前再核对一次预算：慢动作（receive/execute 等受驱动自身超时约束的）作为最后一步时，
         # 循环顶部的检查轮不到它，超时必须在这里判出来，否则测试项会以 PASS 超出配置时限
-        if (time.monotonic() - started) * 1000 > int(step["timeout_ms"]):
+        # （人工交互的等待不计入，见循环里的 paused_ms）
+        if (time.monotonic() - started) * 1000 - paused_ms > int(step["timeout_ms"]):
             raise StepFailure(
                 f"测试项超过 {step['timeout_ms']} ms 超时限制",
                 actual=last_value,
@@ -764,6 +995,29 @@ class TestExecutor:
         flashers: dict[str, Any] = {}
         try:
             self._execute_run(run_id, protocols, flashers)
+        except RunAborted:
+            # 操作员在人工确认/输入弹窗点了“终止测试”：不是程序异常，按“人为终止”落库——
+            # 正在执行的测试项记终止，后面没轮到的项注明未执行；运行带 error，整体判 FAIL
+            now = utc_now()
+            self.db.execute(
+                "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
+                "WHERE run_id = ? AND status = 'RUNNING'",
+                ("操作员终止测试（人工确认/输入弹窗）", now, run_id),
+            )
+            self.db.execute(
+                "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
+                "WHERE run_id = ? AND status = 'PENDING'",
+                ("操作员终止测试，本项未执行", now, run_id),
+            )
+            # v2 控制流：终止时还开着的控制节点（并行/循环/子任务）记为中断
+            self.db.execute(
+                "UPDATE control_events SET status = 'INTERRUPTED', finished_at = ? WHERE run_id = ? AND status = 'RUNNING'",
+                (now, run_id),
+            )
+            self.db.execute(
+                "UPDATE test_runs SET error = ? WHERE id = ?",
+                ("操作员终止了测试", run_id),
+            )
         except Exception as exc:
             now = utc_now()
             self.db.execute(
@@ -780,6 +1034,8 @@ class TestExecutor:
             if session is not None:
                 # 调试结束：保留最终的变量快照与打印输出，弹窗在运行结束后仍可查看
                 self._remember_debug(run_id, session)
+            # 兜底清掉该运行的人工交互登记（正常路径 worker 的 finally 已清，防异常退出留幽灵弹窗）
+            self._clear_interactions(run_id)
             # 关闭本次运行打开的所有硬件连接（正常/异常路径都要释放）
             for protocol in protocols.values():
                 try:
@@ -870,6 +1126,8 @@ class TestExecutor:
             assertions: list[dict[str, Any]] = []
             # 本测试项全部尝试的打印输出（重试时逐次累计，带第几次尝试）
             item_prints: list[dict[str, Any]] = []
+            # 人工交互（confirm/input）等待耗时：动作执行累计，落库耗时里扣除
+            timing = {"paused_ms": 0}
             max_attempts = int(step["retries"]) + 1
             attempts = 0
             for attempt in range(1, max_attempts + 1):
@@ -877,7 +1135,7 @@ class TestExecutor:
                 try:
                     actual, expected, assertions = self._execute_actions(
                         step, context, protocols, flashers, self._flash_progress(run_id, step["id"]), step["id"],
-                        prints=item_prints, attempt=attempt,
+                        prints=item_prints, attempt=attempt, timing=timing,
                     )
                     final_status = "PASS"
                     final_message = "测试通过"
@@ -893,7 +1151,7 @@ class TestExecutor:
                             "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
                             (f"第 {attempt} 次失败，正在重试", run_id, step["id"]),
                         )
-            duration = round((time.monotonic() - monotonic_start) * 1000)
+            duration = round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"])
             self.db.execute(
                 "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "
                 "details_json = ?, finished_at = ?, duration_ms = ?, prints_json = ? WHERE run_id = ? AND item_id = ?",
@@ -905,7 +1163,7 @@ class TestExecutor:
                     attempts,
                     json_dumps(assertions),
                     utc_now(),
-                    duration,
+                    max(0, duration),
                     json_dumps(item_prints),
                     run_id,
                     step["id"],

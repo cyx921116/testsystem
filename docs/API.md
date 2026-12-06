@@ -178,7 +178,8 @@
 | GET | `/api/test-runs/active` | 生产测试或流程编排 | → `运行详情[]`（**列表**，全部工位的活动正式运行，按开始时间倒序）。多工位并行时一台电脑只取自己工位的那条，**调试运行不在内** | — |
 | GET | `/api/test-runs/debug-active` | 流程编排 | → 未结束的调试运行详情，或 `null`。流程编排页刷新后找回调试窗口用 | 401 / 403 |
 | GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次 | 404 运行不存在 |
-| POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"stop"}` → `运行详情`。只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行 | 403；409 `该运行当前未处于调试暂停状态`（没暂停、已结束、上一条还没被执行） |
+| POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"stop"}` → `运行详情`。只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行。例外：运行正停在人工确认 / 人工输入弹窗上（不在断点上）时，`stop` 同样受理，按“操作员终止测试”收尾 | 403；409 `该运行当前未处于调试暂停状态`（没暂停、已结束、上一条还没被执行） |
+| POST | `/api/test-runs/{run_id}/interaction` | 生产测试或流程编排（弹窗等谁，谁就能确认；产线操作工不需要流程编排权限） | `{interaction_id, action: "confirm"\|"input"\|"abort", value?}` → `运行详情`。受理员工在人工确认 / 人工输入弹窗上的操作：`confirm` 确认继续；`input` 提交数值（`value` 必须是 JSON 数字，整数保持整数；按流程里配置的最小 / 最大值校验）；`abort` 终止整次测试。**返回 200 的操作一定会被执行**（与调试命令同一套防丢规则）；并行分支里一处 `abort`，这次运行其余的弹窗一并终止 | 404 运行不存在；409 `该交互不存在或已被处理`（交互 ID 不属于这次运行、已被处理、已超时、上一条还没被执行）/ `该交互已受理，请等待执行`；422 `请输入数字` / `输入值不能小于 X` / `输入值不能大于 X` / `操作类型与弹窗不符`（弹窗继续等，改了重提） |
 
 **运行详情**：
 
@@ -193,10 +194,12 @@
   mes_status,            // PENDING / SUCCESS / FAILED …
   debug_run,             // 是否调试运行
   debug,                 // 调试状态，见下；非调试运行为 null
+  interactions,          // 待处理的人工交互弹窗，见下；没有待处理的为 []
   items: [{item_id, node_id, path, iteration, name, sequence, status, expected, actual,
            assertions: [{actual, operator, expected, pass, message}],
-           attempts, duration_ms, message,
-           prints: [{label, value, attempt}],      // “打印变量”的输出
+           attempts, duration_ms,   // duration_ms 不含等员工确认 / 输入的时间
+           message,
+           prints: [{label, value, attempt}],      // “打印变量”的输出（人工确认 / 人工输入也记在这里）
            started_at, finished_at}],
   controls,              // v2 控制流的执行轨迹
   flash_records          // 固件烧录记录
@@ -204,6 +207,8 @@
 ```
 
 **调试状态** `{paused, paused_at, mode: "step"|"continue", breakpoints: [步骤ID], variables, prints: [{label, value, attempt, step}], finished}`。`variables` 暂停时是即将执行的那个测试项**执行前**的变量，执行完立刻刷新为执行后的值；调试结束后仍返回最终状态（`finished: true`）。
+
+**人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作）`interactions: [{id, run_id, kind: "confirm"|"input", message, item_path, unit, min, max, timeout_ms, created_at}]`。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面的项为 `操作员终止测试，本项未执行`。含这两个动作的流程不能用于老化（无人值守，通道会一直等）。
 
 **扫码预检的判定顺序**（`message` 按先命中的那条给出）：已有合格报告 → 复测次数用完 → 本工位有正式测试在跑（`active_run_id` 是它，执行台据此恢复）→ 本工位被暂停的单步调试占着（`active_run_id` 仍为 `null`，不交给执行台）→ 该 SN 正在其他工位测试中 → 流程要用的串口 / 设备被占用 → 全部工位 RUNNING 总数达到并行上限（`max_parallel_tests`）→ 上次失败允许复测 → 可以开始。
 
@@ -354,6 +359,7 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 | 老化测试 | `/api/aging/…` 整组 19 个接口 |
 | 运维 | `GET /api/backup`、`POST /api/backup`、`GET /api/backup/{name}/download`、`DELETE /api/backup/{name}`、`POST /api/maintenance/purge`、`GET /api/audit-logs` |
 | 单步调试 | `GET /api/test-runs/debug-active`（找回未结束的调试运行） |
+| 人工交互 | `POST /api/test-runs/{run_id}/interaction`（受理人工确认 / 人工输入弹窗上的操作） |
 
 **行为有变化的已有接口**
 

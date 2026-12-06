@@ -76,6 +76,12 @@ export function playAlarm() {
   }
 }
 
+/** 需要人工操作：两声饱满的中音（人工确认/人工输入弹窗出现时提醒，与合格、不合格、报警音都区分得开）。 */
+export function playAttention() {
+  tone(659.3, 0, 0.22, { type: "triangle", gain: 0.16 });
+  tone(659.3, 0.3, 0.22, { type: "triangle", gain: 0.16 });
+}
+
 /** 轻提示：扫码识别到 SN 等操作的确认音。 */
 export function playTick() {
   tone(1200, 0, 0.06, { gain: 0.05 });

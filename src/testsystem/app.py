@@ -41,7 +41,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictFloat, StrictInt
 
 from .aging import AgingError, AgingManager
 from .audit import AuditLog, AuditMiddleware
@@ -532,6 +532,8 @@ def _run(run_id: str) -> dict[str, Any]:
         "mes_status": report["mes_status"] if report else None,
         "debug_run": bool(row["debug"]),
         "debug": executor.debug_state(run_id),
+        # 待处理的人工交互（confirm/input 动作弹窗）：前端轮询到非空列表就弹窗等员工操作
+        "interactions": executor.interaction_states(run_id),
         "items": [
             {
                 "item_id": item["item_id"],
@@ -1960,6 +1962,31 @@ def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Reques
         raise HTTPException(403, "单步调试需要流程编排功能权限")
     if not executor.debug_command(run_id, payload.command):
         raise HTTPException(409, "该运行当前未处于调试暂停状态")
+    return _run(run_id)
+
+
+class InteractionPayload(BaseModel):
+    """人工交互受理请求体：confirm 确认继续 / input 提交输入值 / abort 终止测试。"""
+
+    interaction_id: str = Field(min_length=1, max_length=128)
+    action: str = Field(pattern="^(confirm|input|abort)$")
+    # input 时为员工输入的数值（整数保持整数：填 5 下发就是 5，不是 5.0）；confirm/abort 不带。
+    # 严格类型：只认 JSON 数字，文本 "12.5" 这类不替员工猜着转换
+    value: StrictInt | StrictFloat | None = None
+
+
+@app.post("/api/test-runs/{run_id}/interaction")
+def respond_interaction(run_id: str, payload: InteractionPayload) -> dict[str, Any]:
+    """受理员工在人工确认/输入弹窗上的操作：confirm 确认继续 / input 提交数值 / abort 终止测试。
+
+    权限沿用 /api/test-runs 通配规则（生产测试或流程编排功能即可）：弹窗等谁，谁就该能确认。
+    交互不存在/已处理/命令尚未执行返回 409，输入值越界返回 422（前端拦截后可改了重提）。
+    """
+    result, detail = executor.interaction_response(run_id, payload.interaction_id, payload.action, payload.value)
+    if result in {"gone", "busy"}:
+        raise HTTPException(409, detail)
+    if result == "invalid":
+        raise HTTPException(422, detail)
     return _run(run_id)
 
 

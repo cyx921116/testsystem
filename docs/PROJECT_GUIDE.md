@@ -1119,11 +1119,11 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 - 如果是仿真器，更新当前 SN 等上下文。
 - 运行结束后统一关闭缓存中的所有协议。
 
-### `_execute_actions(step, context, protocols, flashers, on_progress, item_path, prints, attempt, cancel=None)`
+### `_execute_actions(step, context, protocols, flashers, on_progress, item_path, prints, attempt, cancel=None, timing=None)`
 
 按数组顺序执行一个步骤中的所有动作：
 
-1. 每个动作前检查步骤耗时是否超过 `timeout_ms`；传了 `cancel` 回调时先问它一次，返回 True 就抛 `RunCancelled`（老化通道靠这个及时响应停止，生产测试不传、行为不变）。`sleep` 由 `_sleep(seconds, cancel)` 分段睡（每段最长 0.2 秒），每段之间同样检查取消。
+1. 每个动作前检查步骤耗时是否超过 `timeout_ms`（耗时里扣除等员工确认 / 输入的时间，见下面的 `confirm` / `input`）；传了 `cancel` 回调时先问它一次，返回 True 就抛 `RunCancelled`（老化通道靠这个及时响应停止，生产测试不传、行为不变）。`sleep` 由 `_sleep(seconds, cancel)` 分段睡（每段最长 0.2 秒），每段之间同样检查取消。
 2. `sleep`：延时。
 3. `set`：模板渲染后写入上下文变量；`extract`（文本提数）：`_extract_value()` 在 `source` 文本里按正则取一个捕获组，按 `value_type` 转成数值或文本后写入 `variable` 变量——没匹配到时填了 `default` 就存 `default`，否则抛 `StepFailure`（实测值为原文、期望值为正则）。取到的数是数值，所以能直接做数值断言、进老化的监控曲线。
 4. `print`：打印变量。`value` 按断言同一套规则取值（`${}` 模板 / 裸变量路径，对象整体转 JSON），`label` 为可选显示名（缺省用表达式原文）；结果 `{label, value, attempt}` 追加到调用方传入的 `prints` 列表。动作一执行就写入，所以后面的断言失败时之前打印的内容仍保留。`${}` 里是不存在的变量时明确标注“未定义的变量”；单条文本超过 `PRINT_MAX_CHARS`（4000）截断并注明原长度。不改变任何判定。
@@ -1134,6 +1134,8 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 9. `receive`：接收并保存变量。
 10. `execute`：执行 Modbus/J-Link 等特定操作。
 11. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸路径），执行断言并记录明细。
+
+**人工交互动作 `confirm` / `input`**（在取通讯项之前执行，不需要硬件）：`_wait_interaction()` 登记一个 `_Interaction`（`id` / 提示文字 / 单位 / 范围 / 超时）到 `TestExecutor.interactions`，执行线程停在 `event.wait(0.5)` 的循环里等 `interaction_response()` 受理员工的操作。受理与取命令共用 `_interaction_lock`，规则与 `debug_command()` 一致：**返回 200 的操作一定会被执行**（命令没被取走前不受理下一条；取走后标 `closed`，迟到的响应按 409 拒绝）。三种出口：`confirm` / `input` 成功（`input` 把数值写入 `variable` 并作为实测值，配了 `send_data` 就按 `send` 的规则经本测试项的通讯项下发；`confirm` 不改变任何值）、超时抛 `StepFailure("人工确认/输入超时（…）")`（走重试，每次重试重新登记一个弹窗）、`abort` 抛 `RunAborted`。等待毫秒数一方面从本次尝试的 `timeout_ms` 预算里扣除，一方面累加进调用方传入的 `timing["paused_ms"]`（v1 的 `_execute_run` 与 v2 的 `_execute_test` 用它从落库的 `duration_ms` 里扣掉）。每次确认 / 输入记一条 `prints`。`RunAborted` 由 `_run_safely()` 单独捕获：正在执行的项记“操作员终止测试”、未执行的项记“本项未执行”、还开着的控制节点记 `INTERRUPTED`，运行带 `error = 操作员终止了测试` 判 FAIL。终止是整次运行粘性的（`aborted_runs`，运行收尾时清）：并行分支里一处终止，其余弹窗一并唤醒，还没走到弹窗的分支登记时直接按终止退出——否则主线程卡在等各分支结束，它登记的弹窗永远没有人来点。`shutdown()` 把等待中的交互全部按终止唤醒；调试的 `stop` 对停在弹窗上的调试运行同样生效。
 
 通讯动作（7~9）的数据转换由三个模块级函数组装，都只在动作带了 `send_mode` / `receive_mode` 时生效：
 
@@ -1720,8 +1722,9 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 ## 8.9 共享组件 `components/`
 
-- `AppModal.vue`：通用弹窗容器（Esc / 遮罩关闭、锁定滚动）。标准模式用 `title` + `eyebrow`（眉题）+ `.modal-footer`（左侧 `.left` 放次要说明或危险操作，右侧放主按钮），`printable` 让它在打印时保留；不带 `title` 的旧式模式仍被单步调试、本地文件选择器、新建通讯项、老化任务弹窗使用。打开时按顺序压进 `modals.modalStack`，`z-index = 100 + 所在层`——确认框叠在报告弹窗之上时才看得见（以前两者同层，后挂载的反而被压住）。
+- `AppModal.vue`：通用弹窗容器（Esc / 遮罩关闭、锁定滚动）。标准模式用 `title` + `eyebrow`（眉题）+ `.modal-footer`（左侧 `.left` 放次要说明或危险操作，右侧放主按钮），`printable` 让它在打印时保留；`mandatory` 表示必须操作才能继续的弹窗（没有关闭按钮，Esc / 遮罩都不关，焦点圈定与弹窗栈登记照常）。不带 `title` 的旧式模式仍被单步调试、本地文件选择器、新建通讯项、老化任务弹窗使用。打开时按顺序压进 `modals.modalStack`，`z-index = 100 + 所在层`——确认框叠在报告弹窗之上时才看得见（以前两者同层，后挂载的反而被压住）。
 - `ConfirmDialog.vue`：`confirm.ts` 的界面（常驻 `App.vue`）：取消在左、确认在右，Esc / 遮罩都算取消。
+- `InteractionModal.vue`：人工确认 / 人工输入数值弹窗（`mandatory` 模式的 `AppModal`）。接收页面轮询到的运行详情，`interactions` 非空就弹窗：显示测试项名、提示文字、倒计时（配了超时）；数值弹窗有输入框 + 单位 + 允许范围，前端先按范围拦一道，后端 422 的提示显示在弹窗里。按钮「终止测试」（二次确认后 `abort`）与「确认继续 / 提交数值」。「确认继续」不自动获焦（回车、扫码枪的换行不会替员工点掉确认）；数值弹窗出现或切换时焦点进输入框，窗口重新获得焦点时也把焦点放回去。409（交互已被别处处理 / 已超时）静默当作已处理。发出 `done` 后页面立刻刷新一次运行状态。生产执行台（`ProductionPage.vue`）与单步调试窗口（`DebugModal.vue`）各挂一个。
 - `Pager.vue`：分页条（上一页 / 下一页 + “第 X–Y 条，共 N 条”），`change` 事件带回新页码。
 - `ToastHost.vue`：右下角 Toast 队列的渲染宿主。
 - `CommItemModal.vue`：全局“新建通讯项”弹窗（选协议类型 + 填显示名），常驻 `App.vue`，由 `stores/commItems.ts` 的 `openCommItemCreator()` 打开；创建后刷新通讯项摘要并回调 `onCreated`。
@@ -2082,6 +2085,8 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 7. 文档和端到端验证。
 
 不要只在执行器中增加动作而跳过编译器，否则前端无法得到明确配置错误。`print`（打印变量）是按这套步骤加入的一个完整示例，含回归测试 `tests/test_print_action.py`；`extract`（文本提数）是另一个，见 `tests/test_extract_action.py`。动作要存的变量如果该进老化的「监控变量」候选，记得在 `aging.py` 的 `flow_preview()` 里把这种动作类型算进去（`set`、`extract` 用 `variable`，通讯类动作用 `save_as`）。
+
+`confirm` / `input`（人工确认 / 人工输入数值）是**需要在执行中暂停等员工操作**的动作，除了上面 7 步还涉及：运行详情载荷 `interactions` 与受理接口 `POST /api/test-runs/{run_id}/interaction`、执行线程的等待与唤醒（`_wait_interaction` / `interaction_response`，与单步调试同一套命令交接规则）、终止的落库、前端 `components/InteractionModal.vue`（执行台与调试窗口各挂一个）、提示音 `playAttention()`；因为老化无人值守，`aging.extract_steps()` 要拒绝这类动作。回归测试 `tests/test_interaction_actions.py`，字段与语义见 [控制流说明](CONTROL_FLOW.md)。
 
 ### 12.3 增加一种协议
 

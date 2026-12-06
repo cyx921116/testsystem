@@ -34,6 +34,10 @@ export function createAction(type: string, protocol?: string): Action {
     sleep: { type, duration_ms: 500 },
     flash: { type, firmware: "", target: "", save_as: "flash_result", options: { erase: true, verify: true, reset: true, timeout_ms: 60000 } },
     print: { type, value: "${last_response}", label: "" },
+    // 人工确认：默认不设超时（一直等员工点确认）；timeout_ms 留空即不限制
+    confirm: { type, message: "" },
+    // 人工输入数值：存进 manual_value 变量；需要直接下发时再配 send_data（支持 ${} 引用变量）
+    input: { type, message: "", variable: "manual_value" },
   };
   return clone(defaults[type] || defaults.request);
 }

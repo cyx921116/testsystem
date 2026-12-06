@@ -171,6 +171,7 @@ executor.py 的 TestExecutor 在后台线程逐项执行：
      request  → 通过协议发指令并收应答，存进变量
      assert   → 拿变量和期望值比较（_assert 函数），不合格抛 StepFailure
      sleep / set / extract / execute / flash / print → 延时 / 赋值 / 文本提数 / 设备操作 / 烧录 / 打印变量
+     confirm / input → 执行线程停在这里等员工在弹窗上确认 / 输入数值（接口见 docs/API.md 的 interaction）
    ▼
 每项结果写 test_items 表 → 全部结束生成 reports 记录 → 按配置自动传 MES
 ```

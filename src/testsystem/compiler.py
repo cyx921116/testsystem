@@ -37,8 +37,10 @@ SUPPORTED_PROTOCOLS = {
     "jlink",
     "carvera",
 }
-# 动作类型：收发/执行设备操作/变量赋值/文本提数/断言/延时/固件烧录/打印变量
-ACTION_TYPES = {"request", "send", "receive", "execute", "set", "extract", "assert", "sleep", "flash", "print"}
+# 动作类型：收发/执行设备操作/变量赋值/文本提数/断言/延时/固件烧录/打印变量/人工确认/人工输入
+ACTION_TYPES = {"request", "send", "receive", "execute", "set", "extract", "assert", "sleep", "flash", "print", "confirm", "input"}
+# 人工交互（confirm/input）超时上限：1 小时（等员工操作的等待不该受测试项 timeout_ms 那种短时限约束）
+INTERACTION_TIMEOUT_MAX_MS = 3600000
 #: “文本提数”存入变量的方式：auto 能转成数字的转数值、其余保持文本；number 必须是数值；text 一律保持文本
 EXTRACT_VALUE_TYPES = {"auto", "number", "text"}
 # 断言操作符（assert 动作的判定方式）
@@ -154,6 +156,53 @@ def _number(value: Any, label: str, errors: list[str], minimum: int, maximum: in
     """数值范围校验（拒绝布尔），错误信息带字段路径。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not minimum <= value <= maximum:
         errors.append(f"{label} 必须是 {minimum}~{maximum} 之间的数字")
+
+
+def _validate_interaction_common(action: dict[str, Any], path: str, errors: list[str]) -> None:
+    """人工交互动作（confirm/input）的公共字段校验：提示文案必填，timeout_ms 可选（留空一直等）。"""
+    message = action.get("message")
+    if not isinstance(message, str) or not message.strip():
+        errors.append(f"{path}.message 不能为空（弹窗给员工看的提示文字）")
+    else:
+        action["message"] = message.strip()
+    # 留空的超时统一去掉这个键：执行端只认“有 timeout_ms 键”才计时，免得空串/None 混进去
+    if action.get("timeout_ms") in (None, ""):
+        action.pop("timeout_ms", None)
+    else:
+        _number(action["timeout_ms"], f"{path}.timeout_ms", errors, 1, INTERACTION_TIMEOUT_MAX_MS)
+
+
+def _validate_input_action(action: dict[str, Any], path: str, errors: list[str]) -> None:
+    """人工输入数值（弹窗）：员工填一个数（可选范围校验）存进变量；send_data 配了就顺手下发。
+
+    可选字段（unit/min/max/send_data）留空即去掉这个键——执行端与老化/导出等下游只认“键存在”，
+    空串混进去会被当成真的限制（min="" 没法比较大小）。
+    """
+    _validate_interaction_common(action, path, errors)
+    if not VARIABLE_PATTERN.fullmatch(str(action.get("variable", ""))):
+        errors.append(f"{path}.variable 必须填写合法变量名（输入值存入该变量）")
+    unit = action.get("unit")
+    if unit is not None and not isinstance(unit, str):
+        errors.append(f"{path}.unit 必须是文本")
+    for bound in ("min", "max"):
+        value = action.get(bound)
+        if value is None or value == "":
+            action.pop(bound, None)
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append(f"{path}.{bound} 必须是十进制数值")
+    low, high = action.get("min"), action.get("max")
+    if (
+        isinstance(low, (int, float)) and not isinstance(low, bool)
+        and isinstance(high, (int, float)) and not isinstance(high, bool)
+        and low > high
+    ):
+        errors.append(f"{path}.min 不能大于 max")
+    send_data = action.get("send_data")
+    if send_data is None or (isinstance(send_data, str) and not send_data.strip()):
+        action.pop("send_data", None)  # 留空 = 只存变量不下发
+    elif not isinstance(send_data, str):
+        errors.append(f"{path}.send_data 必须是下发命令文本（支持 ${{变量}}）")
 
 
 def _integer(value: Any, label: str, errors: list[str], minimum: int, maximum: int) -> None:
@@ -288,6 +337,11 @@ def _validate_action(action: Any, path: str, errors: list[str], protocol: Any = 
                 errors.append(f"{path}.expected 正则无效：{exc}")
     elif action_type == "sleep":
         _number(action.get("duration_ms"), f"{path}.duration_ms", errors, 0, 60000)
+    elif action_type == "confirm":
+        # 人工确认（弹窗）：运行到此处暂停，等员工在页面上点“确认继续”；timeout_ms 留空表示一直等
+        _validate_interaction_common(action, path, errors)
+    elif action_type == "input":
+        _validate_input_action(action, path, errors)
     elif action_type == "print":
         # 打印变量：value 填 ${变量名} 或变量路径（也可是固定值）；label 为可选的显示名
         if action.get("value") is None or action.get("value") == "":

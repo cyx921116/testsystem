@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from typing import Any, TYPE_CHECKING
 
-from .executor import StepFailure, _assert, _text
+from .executor import RunAborted, StepFailure, _assert, _text
 from .protocols import BaseProtocol, ProtocolError
 from .utils import json_dumps, render_template, resolve_value, utc_now
 
@@ -157,6 +157,8 @@ class ControlFlowRunner:
         assertions: list[dict[str, Any]] = []
         # 本测试项全部尝试的“打印变量”输出（与 v1 执行器一致，重试时逐次累计）
         item_prints: list[dict[str, Any]] = []
+        # 人工交互（confirm/input）等待耗时：动作执行累计，落库耗时里扣除
+        timing = {"paused_ms": 0}
         attempts = 0
         for attempt in range(1, int(step["retries"]) + 2):
             attempts = attempt
@@ -164,7 +166,7 @@ class ControlFlowRunner:
                 actual, expected, assertions = self.service._execute_actions(
                     step, context, protocols, flashers,
                     self.service._flash_progress(self.run["id"], path), path,
-                    prints=item_prints, attempt=attempt,
+                    prints=item_prints, attempt=attempt, timing=timing,
                 )
                 final_status = "PASS"
                 final_message = "测试通过"
@@ -180,7 +182,7 @@ class ControlFlowRunner:
                         "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
                         (f"第 {attempt} 次失败，正在重试", self.run["id"], path),
                     )
-        duration = round((time.monotonic() - monotonic_start) * 1000)
+        duration = max(0, round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"]))
         self.db.execute(
             "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "
             "details_json = ?, finished_at = ?, duration_ms = ?, prints_json = ? WHERE run_id = ? AND item_id = ?",
@@ -311,6 +313,9 @@ class ControlFlowRunner:
                 branch = futures[future]
                 try:
                     results.append(future.result())
+                except RunAborted:
+                    # 操作员终止：不折算成单个分支的失败，直接中断整个运行
+                    raise
                 except Exception as exc:
                     results.append({"id": branch["id"], "success": False, "error": str(exc), "context": {}})
         results.sort(key=lambda item: item["id"])

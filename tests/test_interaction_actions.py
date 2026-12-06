@@ -1,0 +1,647 @@
+"""“人工确认” / “人工输入数值”动作：流程跑到这里暂停，等员工在弹窗上操作。
+
+对应的使用场景：
+- 打开红灯 / 蜂鸣器后，要人看到或听到才继续下一项（confirm：弹窗只等确认）；
+- 校准时把外部仪表读到的数填进去，下发给下位机（input：存变量，可选直接下发，可选范围校验）。
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+import testsystem.app as app_module
+from testsystem import executor as executor_module
+from testsystem.aging import AgingError, extract_steps
+from testsystem.compiler import ScriptValidationError, compile_script
+from testsystem.database import Database
+from testsystem.protocols import SimulatorProtocol
+
+
+def login(client: TestClient, username: str, password: str) -> None:
+    response = client.post("/api/auth/login", json={"username": username, "password": password})
+    assert response.status_code == 200, response.text
+
+
+@pytest.fixture()
+def admin(tmp_path, monkeypatch):
+    database = Database(tmp_path / "interaction-test.db")
+    database.initialize()
+    monkeypatch.setattr(app_module, "database", database)
+    monkeypatch.setattr(app_module.executor, "db", database)
+    monkeypatch.setattr(app_module.auth_service, "db", database)
+    client = TestClient(app_module.app)
+    login(client, "admin", "admin123")
+    yield client
+    # 收尾：没处理完的交互按终止唤醒（执行线程在等待里，不唤醒会卡死后续测试与进程退出）
+    executor = app_module.executor
+    for interaction in list(executor.interactions.values()):
+        with executor._interaction_lock:
+            if interaction.command is None:
+                interaction.command = ("abort", None)
+            interaction.event.set()
+    deadline = time.monotonic() + 5
+    while executor.interactions and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+def step(step_id: str, name: str, actions: list[dict], timeout_ms: int = 5000, retries: int = 0) -> dict:
+    return {
+        "id": step_id,
+        "name": name,
+        "protocol": "simulator",
+        "timeout_ms": timeout_ms,
+        "retries": retries,
+        "on_fail": "stop",
+        "actions": actions,
+    }
+
+
+def v1_script(steps: list[dict], name: str = "人工交互演示流程") -> dict:
+    return {
+        "schema_version": 1,
+        "name": name,
+        "product_model": "INTERACT-100",
+        "variables": {},
+        "steps": steps,
+    }
+
+
+def create_script(client: TestClient, definition: dict) -> int:
+    created = client.post("/api/scripts", json={"definition": definition})
+    assert created.status_code == 201, created.text
+    return created.json()["id"]
+
+
+def start_run(client: TestClient, script_id: int, sn: str) -> dict:
+    scan = client.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id})
+    assert scan.status_code == 200 and scan.json()["can_start"] is True, scan.text
+    started = client.post("/api/test-runs", json={"sn": sn, "script_id": script_id})
+    assert started.status_code == 201, started.text
+    return started.json()
+
+
+def get_run(client: TestClient, run_id: str) -> dict:
+    response = client.get(f"/api/test-runs/{run_id}")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def wait_for_interaction(client: TestClient, run_id: str) -> dict:
+    """轮询到运行登记了待处理的弹窗为止（超时 5 秒）；运行先结束则直接失败。"""
+    deadline = time.monotonic() + 5
+    run = get_run(client, run_id)
+    while time.monotonic() < deadline:
+        if run["interactions"]:
+            return run
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+        run = get_run(client, run_id)
+    raise AssertionError(f"运行未登记人工交互弹窗：{run}")
+
+
+def wait_for_next_interaction(client: TestClient, run_id: str, previous_id: str) -> dict:
+    """轮询到运行登记了一个新的弹窗（与上一个 id 不同）为止；运行先结束则直接失败。"""
+    deadline = time.monotonic() + 5
+    run = get_run(client, run_id)
+    while time.monotonic() < deadline:
+        fresh = [item for item in run["interactions"] if item["id"] != previous_id]
+        if fresh:
+            return run
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+        run = get_run(client, run_id)
+    raise AssertionError(f"运行未登记新的人工交互弹窗：{run}")
+
+
+def next_popup(client: TestClient, run_id: str, previous_id: str) -> dict:
+    """等下一个弹窗并返回它。按交互 ID 区分：上一次刚受理的那一条在收尾前可能还列在运行详情里，
+    慢机器上不能靠“列表非空”判断新一轮弹窗已经出来（否则会把旧弹窗再提交一次，吃到 409）。"""
+    return next(
+        item for item in wait_for_next_interaction(client, run_id, previous_id)["interactions"]
+        if item["id"] != previous_id
+    )
+
+
+def wait_run_finished(client: TestClient, run_id: str) -> dict:
+    deadline = time.monotonic() + 10
+    run = get_run(client, run_id)
+    while time.monotonic() < deadline and run["status"] == "RUNNING":
+        time.sleep(0.05)
+        run = get_run(client, run_id)
+    assert run["status"] != "RUNNING", f"运行未在预期时间内结束：{run}"
+    return run
+
+
+def respond(client: TestClient, run_id: str, interaction: dict, action: str, value=None):
+    return client.post(
+        f"/api/test-runs/{run_id}/interaction",
+        json={"interaction_id": interaction["id"], "action": action, "value": value},
+    )
+
+
+# ---------- 编译校验 ----------
+
+
+def test_compile_rejects_invalid_interaction_actions() -> None:
+    """缺提示文字、变量名不合法、范围写反、超时越界、字段类型不对：逐项报出字段路径。"""
+    bad_cases = [
+        ([{"type": "confirm"}], "actions[0].message 不能为空"),
+        ([{"type": "confirm", "message": "   "}], "actions[0].message 不能为空"),
+        ([{"type": "confirm", "message": "看灯", "timeout_ms": 0}], "actions[0].timeout_ms 必须是 1~3600000"),
+        ([{"type": "confirm", "message": "看灯", "timeout_ms": 3600001}], "actions[0].timeout_ms 必须是 1~3600000"),
+        ([{"type": "confirm", "message": "看灯", "timeout_ms": "soon"}], "actions[0].timeout_ms 必须是 1~3600000"),
+        ([{"type": "input", "message": "填数"}], "actions[0].variable 必须填写合法变量名"),
+        ([{"type": "input", "message": "填数", "variable": "1bad"}], "actions[0].variable 必须填写合法变量名"),
+        ([{"type": "input", "message": "填数", "variable": "v", "min": 10, "max": 5}], "actions[0].min 不能大于 max"),
+        ([{"type": "input", "message": "填数", "variable": "v", "min": "abc"}], "actions[0].min 必须是十进制数值"),
+        ([{"type": "input", "message": "填数", "variable": "v", "max": True}], "actions[0].max 必须是十进制数值"),
+        ([{"type": "input", "message": "填数", "variable": "v", "unit": 3}], "actions[0].unit 必须是文本"),
+        ([{"type": "input", "message": "填数", "variable": "v", "send_data": 5}], "actions[0].send_data 必须是下发命令文本"),
+    ]
+    for actions, fragment in bad_cases:
+        with pytest.raises(ScriptValidationError) as excinfo:
+            compile_script(v1_script([step("s1", "测试项", actions)]))
+        assert fragment in str(excinfo.value), f"{actions} 应报「{fragment}」，实际：{excinfo.value.errors}"
+
+
+def test_compile_normalizes_optional_fields() -> None:
+    """可选字段留空即去掉：执行端只认“键存在”，空串混进去会被当成真的限制。"""
+    compiled = compile_script(v1_script([step("s1", "测试项", [
+        {"type": "confirm", "message": "  看红灯  ", "timeout_ms": ""},
+        {"type": "input", "message": "填数", "variable": "v", "min": "", "max": None, "send_data": "   "},
+        {"type": "input", "message": "填数", "variable": "v", "min": 0, "max": 100, "unit": "V", "send_data": "AT+CAL=${v}", "timeout_ms": 30000},
+    ])]))
+    first, second, third = compiled["steps"][0]["actions"]
+    assert first == {"type": "confirm", "message": "看红灯"}
+    assert second == {"type": "input", "message": "填数", "variable": "v"}
+    assert third == {
+        "type": "input", "message": "填数", "variable": "v", "min": 0, "max": 100,
+        "unit": "V", "send_data": "AT+CAL=${v}", "timeout_ms": 30000,
+    }
+
+
+# ---------- 人工确认 ----------
+
+
+def test_confirm_pauses_run_until_operator_confirms(admin: TestClient) -> None:
+    """人工确认：运行停在弹窗上不往下走，员工点了确认才继续，确认记录留在测试项的打印输出里。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯与蜂鸣器", [
+            {"type": "send", "data": "AT+LED=RED,BUZZ=ON"},
+            {"type": "confirm", "message": "红灯已亮、蜂鸣器已响，请确认后继续"},
+        ]),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0001")
+    run = wait_for_interaction(admin, run["id"])
+    assert run["status"] == "RUNNING"
+    popup = run["interactions"][0]
+    assert popup["kind"] == "confirm"
+    assert popup["message"] == "红灯已亮、蜂鸣器已响，请确认后继续"
+    assert popup["item_path"] == "light"
+    assert popup["timeout_ms"] is None  # 没配超时：一直等
+    time.sleep(1.0)  # 员工迟迟不点：运行一直停在这一项
+    waiting = get_run(admin, run["id"])
+    assert waiting["status"] == "RUNNING"
+    assert [item["id"] for item in waiting["interactions"]] == [popup["id"]]
+    assert waiting["items"][0]["status"] == "RUNNING"
+    assert waiting["items"][1]["status"] == "PENDING"
+
+    confirmed = respond(admin, run["id"], popup, "confirm")
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["interactions"] == []
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS"
+    light = run["items"][0]
+    assert light["status"] == "PASS"
+    assert light["prints"] == [{"label": "人工确认", "value": "红灯已亮、蜂鸣器已响，请确认后继续", "attempt": 1}]
+    assert run["items"][1]["status"] == "PASS"
+    # 确认之后再点一次：交互已处理，409
+    assert respond(admin, run["id"], popup, "confirm").status_code == 409
+
+
+def test_confirm_timeout_fails_item_and_retries_reprompt(admin: TestClient) -> None:
+    """配了超时：员工没点就按超时判失败；有重试次数时每次重试重新弹一次窗。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认", "timeout_ms": 300}], retries=1),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0002")
+    run = wait_for_interaction(admin, run["id"])
+    first_popup = run["interactions"][0]
+    assert first_popup["timeout_ms"] == 300
+    # 两次尝试（首次 + 1 次重试）各弹一次窗，超时之后旧弹窗不再受理
+    deadline = time.monotonic() + 5
+    second_popup = None
+    while time.monotonic() < deadline:
+        current = get_run(admin, run["id"])
+        if current["status"] != "RUNNING":
+            break
+        if current["interactions"] and current["interactions"][0]["id"] != first_popup["id"]:
+            second_popup = current["interactions"][0]
+            break
+        time.sleep(0.05)
+    assert second_popup is not None, "重试时应重新登记一次弹窗"
+    assert respond(admin, run["id"], first_popup, "confirm").status_code == 409
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    light = run["items"][0]
+    assert light["status"] == "FAIL"
+    assert light["attempts"] == 2
+    assert "人工确认超时" in light["message"] and "300 ms" in light["message"]
+    assert run["items"][1]["status"] == "FAIL"
+    assert run["items"][1]["message"] == "前序测试失败，本项未执行"
+
+
+def test_wait_time_not_counted_in_item_timeout(admin: TestClient) -> None:
+    """等员工的时间不算设备耗时：测试项时限 1.5 秒，员工 2 秒后才确认，照样通过且耗时很短。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认"}], timeout_ms=1500),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0003")
+    run = wait_for_interaction(admin, run["id"])
+    time.sleep(2.0)
+    assert get_run(admin, run["id"])["status"] == "RUNNING"  # 没有人工交互超时配置：等再久也不判超时
+    assert respond(admin, run["id"], run["interactions"][0], "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+    assert run["items"][0]["duration_ms"] < 1000
+
+
+# ---------- 人工输入数值 ----------
+
+
+def test_input_validates_range_stores_variable_and_sends_data(admin: TestClient, monkeypatch) -> None:
+    """人工输入：范围外的值不许提交（弹窗继续等），范围内的存进变量并按命令模板下发。"""
+    sent: list = []
+    monkeypatch.setattr(SimulatorProtocol, "send", lambda self, data, encoding=None, options=None: sent.append(data))
+    database = app_module.database
+    database.execute(
+        "UPDATE protocol_configs SET config_json = ? WHERE name = 'simulator'",
+        (json.dumps({"responses": {"AT+VERIFY=12.5": "CAL:12.5"}}),),
+    )
+    script_id = create_script(admin, v1_script([
+        step("cal", "校准电压", [
+            {"type": "input", "message": "请输入外部仪表读到的电压", "variable": "cal_voltage", "unit": "V",
+             "min": 0, "max": 100, "send_data": "AT+CAL=${cal_voltage}"},
+            # 后续动作引用员工输入的值：也可以不配 send_data，改用后面的「发送并等待响应」下发
+            {"type": "request", "data": "AT+VERIFY=${cal_voltage}", "save_as": "reply"},
+            {"type": "assert", "actual": "${reply}", "operator": "equals", "expected": "CAL:12.5"},
+        ]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0004")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "input"
+    assert (popup["unit"], popup["min"], popup["max"]) == ("V", 0, 100)
+    assert sent == []  # 员工提交之前什么都不下发
+
+    below = respond(admin, run["id"], popup, "input", -1)
+    assert below.status_code == 422 and "不能小于 0" in below.json()["detail"]
+    above = respond(admin, run["id"], popup, "input", 100.5)
+    assert above.status_code == 422 and "不能大于 100" in above.json()["detail"]
+    assert respond(admin, run["id"], popup, "input", None).status_code == 422  # 没填数
+    assert respond(admin, run["id"], popup, "input", "12.5").status_code == 422  # 文本不是数字
+    assert sent == []
+    # 被拒绝的提交不影响弹窗：它还在等
+    assert [item["id"] for item in get_run(admin, run["id"])["interactions"]] == [popup["id"]]
+
+    accepted = respond(admin, run["id"], popup, "input", 12.5)
+    assert accepted.status_code == 200, accepted.text
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]
+    assert sent == ["AT+CAL=12.5"]  # ${cal_voltage} 替换成员工输入的数值下发
+    cal = run["items"][0]
+    assert cal["actual"] == "CAL:12.5"
+    assert cal["prints"] == [{"label": "cal_voltage", "value": 12.5, "attempt": 1}]
+
+
+def test_input_integer_is_sent_as_integer(admin: TestClient, monkeypatch) -> None:
+    """员工填 5 就下发 5：不能因为接口按小数解析变成 5.0。"""
+    sent: list = []
+    monkeypatch.setattr(SimulatorProtocol, "send", lambda self, data, encoding=None, options=None: sent.append(data))
+    script_id = create_script(admin, v1_script([
+        step("cal", "校准", [
+            {"type": "input", "message": "请输入校准值", "variable": "offset", "send_data": "AT+OFFSET=${offset}\r\n"},
+            {"type": "assert", "actual": "${offset}", "operator": "equals", "expected": 5},
+        ]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0005")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["min"] is None and popup["max"] is None and popup["unit"] == ""
+    assert respond(admin, run["id"], popup, "input", 5).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]
+    assert sent == ["AT+OFFSET=5\r\n"]
+    assert run["items"][0]["prints"][0]["value"] == 5
+
+
+# ---------- 终止、误操作与服务停止 ----------
+
+
+def test_abort_marks_run_failed(admin: TestClient) -> None:
+    """弹窗上点“终止测试”：当前测试项记终止，后面的项注明未执行，整个运行判失败。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认"}]),
+        step("second", "第二项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        step("third", "第三项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0006")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    aborted = respond(admin, run["id"], popup, "abort")
+    assert aborted.status_code == 200, aborted.text
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    assert run["error"] == "操作员终止了测试"
+    assert [item["status"] for item in run["items"]] == ["FAIL", "FAIL", "FAIL"]
+    assert run["items"][0]["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert run["items"][1]["message"] == "操作员终止测试，本项未执行"
+    assert run["items"][2]["message"] == "操作员终止测试，本项未执行"
+    assert run["interactions"] == []
+    report = admin.get(f"/api/reports/{run['report_id']}").json()
+    assert report["status"] == "FAIL"
+
+
+def test_response_must_match_popup_and_run(admin: TestClient) -> None:
+    """操作类型与弹窗不符 422；交互不属于这次运行或不存在 409；被拒的响应不影响弹窗继续等。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0007")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    mismatch = respond(admin, run["id"], popup, "input", 3)
+    assert mismatch.status_code == 422 and "不符" in mismatch.json()["detail"]
+    assert respond(admin, "SN-OTHER-RUN", popup, "confirm").status_code == 409
+    assert respond(admin, run["id"], {"id": "no-such-interaction"}, "confirm").status_code == 409
+    assert [item["id"] for item in get_run(admin, run["id"])["interactions"]] == [popup["id"]]
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    assert wait_run_finished(admin, run["id"])["status"] == "PASS"
+
+
+def test_operator_with_production_feature_can_respond(admin: TestClient) -> None:
+    """弹窗是给产线操作工看的：只有生产测试权限的账号也能确认（不需要流程编排权限）。"""
+    created = admin.post("/api/auth/users", json={
+        "username": "op9", "display_name": "操作工", "role": "operator", "password": "operator123",
+        "features": ["production"],
+    })
+    assert created.status_code == 201, created.text
+    operator = TestClient(app_module.app)
+    login(operator, "op9", "operator123")
+    script_id = create_script(admin, v1_script([
+        step("cal", "校准", [{"type": "input", "message": "请输入校准值", "variable": "offset", "min": 1, "max": 9}]),
+    ]))
+    run = start_run(operator, script_id, "SN-INTER-0008")
+    popup = wait_for_interaction(operator, run["id"])["interactions"][0]
+    assert respond(operator, run["id"], popup, "input", 4).status_code == 200
+    assert wait_run_finished(operator, run["id"])["status"] == "PASS"
+
+
+def test_service_shutdown_wakes_run_waiting_for_operator(admin: TestClient, monkeypatch) -> None:
+    """服务停止时等不到人：等待中的交互按终止唤醒，运行线程能收尾退出，不会卡住服务关闭。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认"}]),
+    ]))
+    # 只建运行记录、不让全局执行器起线程：这次运行交给下面的独立执行器跑
+    monkeypatch.setattr(app_module.executor, "submit", lambda run_id: None)
+    run = start_run(admin, script_id, "SN-INTER-0009")
+    # 另起一个独立执行器：shutdown 会关掉它的上传线程池，不能动全局那个
+    standalone = executor_module.TestExecutor(app_module.database)
+    standalone.on_finished = app_module.executor.on_finished
+    thread = threading.Thread(target=standalone._run_safely, args=(run["id"],), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not standalone.interaction_states(run["id"]):
+        time.sleep(0.05)
+    assert standalone.interaction_states(run["id"]), "独立执行器应登记弹窗后停在等待里"
+    standalone.shutdown()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "shutdown 之后运行线程应能退出"
+    assert standalone.interaction_states(run["id"]) == []
+    finished = get_run(admin, run["id"])
+    assert finished["status"] == "FAIL"
+    assert finished["error"] == "操作员终止了测试"
+    assert finished["interactions"] == []
+
+
+def test_aging_rejects_interaction_actions() -> None:
+    """老化通道无人值守：含人工确认/输入的流程不能用于老化，否则通道会一直卡在等待里。"""
+    assert extract_steps(v1_script([step("s1", "普通测试", [{"type": "sleep", "duration_ms": 0}])]))
+    with pytest.raises(AgingError, match="人工确认/人工输入动作：「指示灯确认」"):
+        extract_steps(v1_script([step("s1", "指示灯确认", [{"type": "confirm", "message": "请确认"}])]))
+    with pytest.raises(AgingError, match="人工确认/人工输入动作：「校准」"):
+        extract_steps(v1_script([step("s1", "校准", [{"type": "input", "message": "填数", "variable": "v"}])]))
+
+
+# ---------- 弹窗提示文字 ----------
+
+
+def test_popup_message_renders_variables(admin: TestClient) -> None:
+    """弹窗提示文字支持 ${变量}：能直接显示此刻测到的值；变量不存在时保留原文，不报错。"""
+    script_id = create_script(admin, v1_script([
+        step("triple", "连续弹窗", [
+            {"type": "set", "variable": "voltage", "value": 12.3},
+            {"type": "confirm", "message": "电压 ${voltage} V，请对照仪表确认；产品 ${sn}"},
+            {"type": "input", "message": "请输入校准值（参考 ${missing_var}）", "variable": "cal"},
+            {"type": "confirm", "message": "校准值 ${cal} 已写入，请确认"},
+        ]),
+        step("only_confirm", "只确认", [{"type": "confirm", "message": "请确认"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0010")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["message"] == "电压 12.3 V，请对照仪表确认；产品 SN-INTER-0010"
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    popup = next_popup(admin, run["id"], popup["id"])
+    assert popup["kind"] == "input"
+    assert popup["message"] == "请输入校准值（参考 ${missing_var}）"
+    assert respond(admin, run["id"], popup, "input", 5).status_code == 200
+    popup = next_popup(admin, run["id"], popup["id"])
+    assert popup["kind"] == "confirm"
+    assert popup["message"] == "校准值 5 已写入，请确认"  # 整数输入替换后还是 5，不是 5.0
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    popup = next_popup(admin, run["id"], popup["id"])
+    assert popup["item_path"] == "only_confirm"
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS"
+    # 打印输出里留着每次确认的文字与输入的数值
+    assert [entry["value"] for entry in run["items"][0]["prints"]] == [
+        "电压 12.3 V，请对照仪表确认；产品 SN-INTER-0010", 5, "校准值 5 已写入，请确认",
+    ]
+    assert run["items"][0]["actual"] == "5"  # 实测值来自输入动作（确认动作本身不产生实测值）
+    assert run["items"][1]["actual"] in ("", None)  # 只有确认动作的测试项没有实测值
+    assert run["items"][1]["prints"] == [{"label": "人工确认", "value": "请确认", "attempt": 1}]
+
+
+# ---------- 与单步调试的衔接 ----------
+
+
+def start_debug_run(client: TestClient, script_id: int, sn: str) -> dict:
+    """发起一次调试运行并等它起步即停的第一个测试项前（单步模式）。"""
+    run = client.post("/api/test-runs", json={
+        "sn": sn, "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not get_run(client, run["id"])["debug"]["paused"]:
+        time.sleep(0.05)
+    return get_run(client, run["id"])
+
+
+def test_debug_run_pauses_on_interaction_and_can_confirm(admin: TestClient) -> None:
+    """调试运行里的人工确认：弹窗照常登记（不算断点暂停），确认后流程继续，调试运行照旧不出报告。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认"}]),
+    ]))
+    run = start_debug_run(admin, script_id, "DBG-INTER-1")
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "continue"}).status_code == 200
+    run = wait_for_interaction(admin, run["id"])
+    assert run["debug"]["paused"] is False  # 停在弹窗上，而不是断点上
+    assert respond(admin, run["id"], run["interactions"][0], "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS"
+    assert run["report_id"] is None
+    assert run["debug"]["finished"] is True
+    assert run["debug"]["prints"] == [{**run["items"][0]["prints"][0], "step": "指示灯确认"}]
+
+
+def test_debug_stop_aborts_run_waiting_in_interaction_popup(admin: TestClient) -> None:
+    """调试运行停在人工确认弹窗里（不在断点上）：关闭调试窗口时下发的 stop 也要能中止它，不能占着工位。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认"}]),
+    ]))
+    run = start_debug_run(admin, script_id, "DBG-INTER-2")
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "continue"}).status_code == 200
+    run = wait_for_interaction(admin, run["id"])
+    assert run["debug"]["paused"] is False
+    stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
+    assert stopped.status_code == 200, stopped.text
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    assert run["error"] == "操作员终止了测试"
+    assert run["report_id"] is None  # 调试运行照旧不生成报告
+    assert app_module.executor.debug_sessions == {}
+
+
+# ---------- v2 控制流 ----------
+
+
+def v2_test(node_id: str, name: str, actions: list[dict]) -> dict:
+    return {"type": "test", "id": node_id, "name": name, "protocol": "simulator", "on_fail": "stop", "actions": actions}
+
+
+def test_v2_control_flow_pauses_on_interaction_in_loop(admin: TestClient) -> None:
+    """v2 控制流：循环体里的人工输入每次迭代各弹一次窗，输入值存进变量供后续断言。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流人工输入",
+        "product_model": "INTERACT-200",
+        "variables": {},
+        "steps": [
+            {
+                "type": "loop", "id": "cal_loop", "name": "两点校准", "mode": "count", "count": 2,
+                "max_iterations": 5, "break_on_fail": True, "on_fail": "stop",
+                "steps": [v2_test("cal", "校准点", [
+                    {"type": "input", "message": "请输入本校准点的读数", "variable": "reading", "min": 0},
+                    {"type": "assert", "actual": "${reading}", "operator": "gte", "expected": 0},
+                ])],
+            },
+            v2_test("done", "收尾检查", [{"type": "assert", "actual": "${reading}", "operator": "equals", "expected": 2.5}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-0100")
+    seen_ids: list[str] = []
+    previous_id = ""
+    for value in (1.0, 2.5):
+        popup = next_popup(admin, run["id"], previous_id)
+        previous_id = popup["id"]
+        seen_ids.append(popup["id"])
+        assert popup["kind"] == "input" and popup["item_path"].endswith("/cal")
+        assert respond(admin, run["id"], popup, "input", value).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", [(item["name"], item["message"]) for item in run["items"]]
+    assert len(set(seen_ids)) == 2  # 每次迭代是新的一次弹窗
+    cal_items = [item for item in run["items"] if item["node_id"] == "cal"]
+    assert [item["name"] for item in cal_items] == ["校准点（第 1 次）", "校准点（第 2 次）"]
+    assert [item["prints"][0]["value"] for item in cal_items] == [1.0, 2.5]
+
+
+def test_parallel_abort_stops_sibling_branches(admin: TestClient) -> None:
+    """并行分支里一处点了终止：已经弹出的兄弟弹窗被唤醒，还没走到弹窗的那一支也不会再卡住等待。"""
+    definition = {
+        "schema_version": 2,
+        "name": "并行人工输入",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [{
+            "type": "parallel", "id": "par", "name": "并行确认", "max_workers": 2, "on_fail": "stop",
+            "branches": [
+                {"id": "branch_fast", "name": "快分支", "steps": [v2_test("quick", "快分支确认", [
+                    {"type": "confirm", "message": "请确认 A"},
+                ])]},
+                # 慢分支先做别的动作，等它走到弹窗时这次运行已经被终止：直接按终止退出，不再等人
+                {"id": "branch_slow", "name": "慢分支", "steps": [v2_test("slow", "慢分支确认", [
+                    {"type": "sleep", "duration_ms": 1500},
+                    {"type": "confirm", "message": "请确认 B"},
+                ])]},
+            ],
+        }],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-0101")
+    run = wait_for_interaction(admin, run["id"])
+    popup = next(item for item in run["interactions"] if item["item_path"].endswith("/quick"))
+    assert respond(admin, run["id"], popup, "abort").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    assert run["error"] == "操作员终止了测试"
+    assert run["interactions"] == []
+    by_name = {item["name"]: item for item in run["items"]}
+    # 两个测试项终止时都已开始执行（慢分支正卡在 sleep 里）：都记“终止”，而不是“未执行”
+    assert by_name["快分支确认"]["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert by_name["慢分支确认"]["status"] == "FAIL"
+    assert by_name["慢分支确认"]["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert app_module.executor.aborted_runs == set()  # 运行收尾后终止标记清掉，不影响同一执行器的下一次运行
+
+
+def test_parallel_branches_each_get_their_own_popup(admin: TestClient) -> None:
+    """并行分支各弹各的窗：两个弹窗同时在等，分别输入后两条分支都通过，变量回到各自的分支结果里。"""
+    definition = {
+        "schema_version": 2,
+        "name": "并行人工输入",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [{
+            "type": "parallel", "id": "par", "name": "并行输入", "max_workers": 2, "on_fail": "stop",
+            "branches": [
+                {"id": "branch_a", "name": "分支 A", "steps": [v2_test("input_a", "输入 A", [
+                    {"type": "input", "message": "请输入 A", "variable": "value"},
+                ])]},
+                {"id": "branch_b", "name": "分支 B", "steps": [v2_test("input_b", "输入 B", [
+                    {"type": "input", "message": "请输入 B", "variable": "value"},
+                ])]},
+            ],
+        }, v2_test("check", "核对分支结果", [
+            {"type": "assert", "actual": "${branches.branch_a.value}", "operator": "equals", "expected": 11},
+            {"type": "assert", "actual": "${branches.branch_b.value}", "operator": "equals", "expected": 22},
+        ])],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-0102")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and len(get_run(admin, run["id"])["interactions"]) < 2:
+        time.sleep(0.05)
+    popups = {item["item_path"].rsplit("/", 1)[-1]: item for item in get_run(admin, run["id"])["interactions"]}
+    assert set(popups) == {"input_a", "input_b"}
+    assert respond(admin, run["id"], popups["input_a"], "input", 11).status_code == 200
+    assert respond(admin, run["id"], popups["input_b"], "input", 22).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", [(item["name"], item["message"]) for item in run["items"]]
