@@ -7,6 +7,18 @@
 > 本文只讲"怎么动手改"。系统架构的完整细节见 [项目开发说明](PROJECT_GUIDE.md)，
 > 页面操作见 [用户使用手册](USER_MANUAL.md)。
 
+**文档地图（按这个顺序学/查）**：
+
+| 阶段 | 看哪份 |
+| --- | --- |
+| 刚接手，想跑起来、学会改代码 | 本文（新手开发指南） |
+| 想懂某个文件/函数为什么这么写 | [项目开发说明](PROJECT_GUIDE.md)（当字典查） |
+| 要查某个接口的参数/错误码 | [接口参考](API.md) |
+| 产线机器怎么装、配置、升级 | [部署手册](DEPLOY.md) |
+| 出了故障不知道哪坏了 | [故障排查手册](TROUBLESHOOTING.md) |
+| 改完怎么提交、怎么发新版本 | [CI/CD 与版本管理](CI_CD.md) |
+| 以后想上中心数据库/云端 | [路线图](ROADMAP.md)（规划与预留） |
+
 ## 1. 三分钟看懂这个系统是干什么的
 
 一句话：**扫码 → 跑测试 → 出报告 → 传 MES**。
@@ -448,6 +460,9 @@ uv run testsystem         # ④ 重启服务，把改的功能手动点一遍
 
 ## 9. 出错了怎么办（排错速查）
 
+> 本节是开发时的快速自检。**产线部署层面的故障**（装不上、连不上、硬件占用、多工位冲突等）
+> 有专门的[故障排查手册](TROUBLESHOOTING.md)，按现象查。
+
 **后端报错**：看运行 `uv run testsystem` 那个终端的 traceback，最后一行是错误原因，
 往上的第一个"你自己项目文件"的行号就是出错位置。
 
@@ -481,3 +496,22 @@ git checkout -- 文件名      # 放弃这个文件的全部改动（还原到�
 3. **SQL**：会 `SELECT / WHERE / GROUP BY / JOIN` 就够，搜"SQL 教程 菜鸟"；
 4. **Vue 3**：官方文档的"响应式基础"和"模板语法"两章（组合式 API 部分）；
 5. 回到本项目：把 `docs/PROJECT_GUIDE.md` 当字典查——它逐个函数解释了每个文件。
+
+## 11. 改完之后：提交与发版（CI/CD）
+
+改动验证通过后，push 到 GitHub 会**自动**触发类型检查和 Ubuntu/Windows 双平台测试（GitHub Actions，
+配置在 `.github/workflows/ci.yml`）；打一个 `v*` 标签还会自动打出双平台发布包挂到 Releases 页面——
+不需要在本机装 Node 或 Linux 环境也能发版。
+
+完整规则（分支怎么用、版本号改哪三处、发版步骤照抄清单）见 [CI/CD 与版本管理](CI_CD.md)；
+日常 Git 操作（提交、推送到哪个仓库）见 [Git 与 GitHub 配置指南](GIT_GITHUB.md)。
+
+最小流程（开发时）：
+
+```bash
+uv run pytest -q        # 本地先跑一遍测试，绿了再 push
+git add -A -- . ':(exclude).awb' ':(exclude).zcode'
+git commit -m "fix: 修复了什么问题"     # 格式：类型: 中文说明（feat/fix/docs/chore）
+git push origin main
+# 打开 GitHub → Actions 看绿勾/红叉，红了按第 9 节的办法本地复现
+```
