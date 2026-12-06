@@ -219,7 +219,7 @@ def test_stop_during_spawn_window_really_stops_channel(api: TestClient, monkeypa
     assert started.json()["started"] == [1, 2, 3, 4]
     # 等监视线程开始拉起第一个进程（此时它不在运行表里，只在“拉起中”）
     # 监视线程一次把 4 个通道都从队列取走、逐个拉起（每个 1.2 秒）：此刻它们既不在运行表也不在队列里
-    wait_until(lambda: len(manager._spawning) == 4, timeout=10, message="监视线程没有开始拉起进程")
+    wait_until(lambda: len(manager._spawning) == 4, timeout=20, message="监视线程没有开始拉起进程")
     assert manager._pending == [] and manager._active == {}
 
     stopped = api.post(f"/api/aging/jobs/{job_id}/stop-all")

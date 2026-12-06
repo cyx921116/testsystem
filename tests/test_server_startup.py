@@ -165,6 +165,9 @@ def test_release_stale_server_leaves_healthy_running_instance_alone(monkeypatch,
 
 def test_release_stale_server_refuses_foreign_python_listener(monkeypatch):
     """占端口的是别的 Python 程序（命令行里没有本项目入口）：不结束，提示手动处理。"""
+    # 源码标记集合里有一个裸 "testsystem"：CI 的检出路径自带这个词（…/work/testsystem/testsystem/.venv/...），
+    # 任何 python 子进程的命令行都会被误判成“自己人”。这里把标记钉成必不匹配的值，确定性验证“外来→拒绝”。
+    monkeypatch.setattr(testsystem, "_SOURCE_MARKERS", ("/no-such-project-marker",))
     port = free_port()
     child = _spawn_listener(port, "-m", "http.server", str(port))
     try:

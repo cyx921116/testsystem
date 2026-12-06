@@ -407,7 +407,10 @@ def test_channel_runs_in_its_own_process_and_records_cycles(admin: TestClient) -
     assert 0 < done["elapsed_s"] < 60 and done["values"] == {"voltage": 12.3, "temp": 41.5}
     assert done["stats"]["voltage"] == {"min": 12.3, "max": 12.3, "avg": 12.3, "count": 3}
     assert [item["status"] for item in done["steps"]] == ["PASS", "PASS"]
-    # 子进程确实退出了，没有残留
+    # 子进程确实退出了，没有残留（通道状态先翻转，OS 进程退出有个小滞后窗口）
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and _pid_alive(running["pid"]):
+        time.sleep(0.05)
     assert not _pid_alive(running["pid"])
 
     cycles = admin.get(f"/api/aging/jobs/{job_id}/channels/1/cycles").json()
