@@ -150,7 +150,7 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/settings` | 登录即可 | → 设置对象（11 个字段，见下） | 401 |
+| GET | `/api/settings` | 登录即可 | → 设置对象（12 个字段，见下） | 401 |
 | PUT | `/api/settings` | 管理员 | 设置对象里**要改的字段**（支持部分更新）→ 更新后的设置对象 | 422 取值越界 / `SN 正则表达式无效：…` / 正则有灾难性回溯风险 |
 | GET | `/api/mes/config` | MES 集成 | → `{endpoint, method, timeout_seconds, headers, idempotency_header, payload_mode, payload_mapping, master_data: {mode, products: {url, method, headers, items_path, field_map, enabled}, stations: {…}}}` | 401 / 403 |
 | PUT | `/api/mes/config` | MES 集成 | `{config: 同上结构}` → 保存后的配置 | 422 地址 / 方法 / 超时 / 报文模式不合法 |
@@ -165,7 +165,7 @@
 | PUT | `/api/mes/stations/{code}` | MES 集成 | 只更新请求里带上的字段（同产品） | 404；422 同产品 |
 | DELETE | `/api/mes/stations/{code}` | MES 集成 | → `{message}` | 404；409 同产品 |
 
-**设置对象**：`station_id`（终端工位）、`operator`（默认操作员）、`sn_pattern`（SN 正则）、`auto_upload`（报告完成后自动上传 MES）、`max_retests`（失败复测上限 0~20）、`auto_start`（扫码即测）、`aging_keep_days`（老化“通过”轮次保留天数，0 = 不清理）、`auto_backup`、`backup_interval_hours`（1~720）、`backup_keep`（1~100）、`audit_keep_days`（操作日志保留天数）。
+**设置对象**：`station_id`（终端工位）、`operator`（默认操作员）、`sn_pattern`（SN 正则）、`auto_upload`（报告完成后自动上传 MES）、`max_retests`（失败复测上限 0~20）、`auto_start`（扫码即测）、`aging_keep_days`（老化“通过”轮次保留天数，0 = 不清理）、`auto_backup`、`backup_interval_hours`（1~720）、`backup_keep`（1~100）、`audit_keep_days`（操作日志保留天数）、`max_parallel_tests`（最大并行测试数 1~32，默认 8：全部工位同时 RUNNING 的运行总数上限）。
 
 **产品** `{code, name, spec, source: "MES"|"本地", enabled, synced_at, updated_at}`；**工站** `{code, name, line, station_type, source, enabled, synced_at, updated_at}`。
 
@@ -359,7 +359,6 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 | 老化测试 | `/api/aging/…` 整组 19 个接口 |
 | 运维 | `GET /api/backup`、`POST /api/backup`、`GET /api/backup/{name}/download`、`DELETE /api/backup/{name}`、`POST /api/maintenance/purge`、`GET /api/audit-logs` |
 | 单步调试 | `GET /api/test-runs/debug-active`（找回未结束的调试运行） |
-| 人工交互 | `POST /api/test-runs/{run_id}/interaction`（受理人工确认 / 人工输入弹窗上的操作） |
 
 **行为有变化的已有接口**
 
@@ -376,3 +375,30 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 | `/docs`、`/redoc`、`/openapi.json` | 从免登录改为要求登录 |
 
 **新增的数据表**：`aging_jobs` / `aging_channels` / `aging_cycles`（老化测试）、`audit_logs`（操作日志）。已有的表补了列：`reports.deleted_at` / `deleted_by`（回收站）、`protocol_configs` 的自定义通讯项字段。服务启动时自动补，不需要手工迁移。
+
+## 16. 0.4.0 的改动（相对提交 `7d34045`）
+
+0.4.0 相对 0.3.0 变更记录定稿的提交 `7d34045`（2026-12-05）新增了 1 个接口，另有 10 组已有接口的行为有变化。来历和升级注意事项见[变更记录](CHANGELOG.md)，这里只列接口层面的对照，方便对接时逐条核对。
+
+**新增接口（1 个）**
+
+| 模块 | 接口 |
+| --- | --- |
+| 人工交互 | `POST /api/test-runs/{run_id}/interaction`（受理人工确认 / 人工输入弹窗上的操作：`confirm` / `input` / `abort`） |
+
+**行为有变化的已有接口**
+
+| 接口 | 变化 |
+| --- | --- |
+| `GET /api/test-runs/active` | 从单个 `运行详情` 或 `null` 改为**列表**（全部工位的活动正式运行，按开始时间倒序）；多工位并行时执行台只恢复自己所选工位的那条 |
+| `POST /api/test-runs` | 多工位并行：请求里的 `station` 决定执行工站，不同工位的运行同时跑（上限见 `max_parallel_tests`）。新增 409：`该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` |
+| `POST /api/test-runs/scan` | 判定顺序多了两条：该 SN 正在其他工位测试中、全部工位 RUNNING 总数达到并行上限；命中时 `can_start: false`，`message` 说明原因 |
+| `GET /api/test-runs/{run_id}` | 运行详情新增 `interactions`（待处理的人工交互弹窗）；`items[].duration_ms` 不含等员工确认 / 输入的时间 |
+| `POST /api/test-runs/{run_id}/debug` | `stop` 对正停在人工确认 / 人工输入弹窗上的调试运行（不在断点上）同样受理，按“操作员终止测试”收尾 |
+| `GET /api/settings`、`PUT /api/settings` | 新增 `max_parallel_tests`（最大并行测试数，1~32，默认 8）；老库启动时自动补这个键 |
+| `GET /api/auth/login-hints` | 配置 `security.login_hints = false`（或环境变量 `TESTSYSTEM_LOGIN_HINTS=false`）时固定返回空列表 |
+| `GET /api/local-files` | 从“手动控制、流程编排、通讯配置或固件烧录任一功能”收紧为**仅管理员**（其他角色 403） |
+| `POST /api/scripts`、`PUT /api/scripts/{script_id}`、`POST /api/scripts/validate` | 流程定义新增 `confirm`（人工确认）/ `input`（人工输入数值）两种动作，编译时校验字段 |
+| `GET /api/aging/flow-preview`、`POST /api/aging/jobs` | 含 `confirm` / `input` 动作的流程不能用于老化：预览返回 `supported: false` 并说明是哪个测试项，新建任务返回 422 |
+
+**没有新增数据表**，只多了设置键 `max_parallel_tests`（服务启动时自动补，不需要手工迁移）。
