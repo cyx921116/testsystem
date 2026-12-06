@@ -173,6 +173,23 @@ export interface TestRun {
   error?: string;
   debug_run?: boolean;
   debug?: DebugState;
+  /** 待处理的人工交互（confirm/input 动作弹窗）：非空时执行台弹窗等员工操作 */
+  interactions?: RunInteraction[];
+}
+
+/** 一次人工交互的弹窗描述：kind=confirm 只等确认；kind=input 要输入数值（可选范围校验）。 */
+export interface RunInteraction {
+  id: string;
+  run_id: string;
+  kind: "confirm" | "input";
+  message: string;
+  item_path: string;
+  unit?: string;
+  min?: number | null;
+  max?: number | null;
+  /** 可选超时 ms：配置后员工超时未操作，该测试项按失败处理 */
+  timeout_ms?: number | null;
+  created_at: string;
 }
 
 export interface ScanResult {

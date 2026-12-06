@@ -25,6 +25,8 @@ function actionSummary(action: Action): string {
   if (action.type === "print") return `${String(action.label || action.value || "")}`;
   if (action.type === "sleep") return `${String(action.duration_ms)} ms`;
   if (action.type === "flash") return `烧录 ${String(action.firmware || "未选择固件")}`;
+  if (action.type === "confirm") return String(action.message || "（未填提示文字）");
+  if (action.type === "input") return `${String(action.variable || "?")} ← 员工输入`;
   if (String(action.receive_mode || "config") === "fields") return `按字段拆分 → ${String(action.save_as ?? "")}`;
   return String(action.save_as ?? action.type);
 }

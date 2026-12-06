@@ -9,11 +9,13 @@
  * 用法一（推荐）：传 title，默认插槽是正文，#footer 插槽是底部按钮。
  * 用法二（兼容旧弹窗）：不传 title，默认插槽里自己放 card-header / 正文 / 按钮。
  * printable：打印时保留这个弹窗（比如报告详情），其余页面内容与弹窗都不打印。
+ * mandatory：必须操作才能继续的弹窗（人工确认/输入）——没有关闭按钮，Escape 与点遮罩都不关，
+ * 由页面在流程推进后把它收起；焦点圈定与弹窗栈登记照常（开着时屏蔽 F2 这类页面快捷键）。
  */
 import { nextTick, onUnmounted, ref, watch } from "vue";
 import { modalStack } from "../stores/modals";
 
-const props = defineProps<{ open: boolean; width?: string; title?: string; eyebrow?: string; closeOnBackdrop?: boolean; printable?: boolean }>();
+const props = defineProps<{ open: boolean; width?: string; title?: string; eyebrow?: string; closeOnBackdrop?: boolean; printable?: boolean; mandatory?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 
 const panel = ref<HTMLElement | null>(null);
@@ -23,12 +25,13 @@ const zIndex = ref(100);
 let previousFocus: HTMLElement | null = null;
 
 function onBackdrop() {
-  if (props.closeOnBackdrop !== false) emit("close");
+  if (props.closeOnBackdrop !== false && !props.mandatory) emit("close");
 }
 
 function onKeydown(event: KeyboardEvent) {
   if (modalStack[modalStack.length - 1] !== id) return; // 不是最上面的弹窗：不处理
   if (event.key === "Escape") {
+    if (props.mandatory) return; // 必须操作的弹窗：Escape 不能关（上面再开着确认框时由确认框自己处理）
     event.preventDefault();
     event.stopPropagation();
     emit("close");
@@ -101,7 +104,7 @@ onUnmounted(onClose);
               <span v-if="eyebrow" class="eyebrow">{{ eyebrow }}</span>
               <h3>{{ title }}</h3>
             </div>
-            <button class="modal-close" type="button" aria-label="关闭" @click="emit('close')">×</button>
+            <button v-if="!mandatory" class="modal-close" type="button" aria-label="关闭" @click="emit('close')">×</button>
           </div>
           <div class="modal-body"><slot /></div>
           <div v-if="$slots.footer" class="modal-footer"><slot name="footer" /></div>

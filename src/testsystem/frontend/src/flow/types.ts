@@ -107,6 +107,8 @@ export const actionLabels: Record<string, string> = {
   sleep: "延时等待",
   flash: "固件烧录",
   print: "打印变量",
+  confirm: "人工确认（弹窗）",
+  input: "人工输入数值（弹窗）",
 };
 
 /** 断言操作符 → 中文名。 */

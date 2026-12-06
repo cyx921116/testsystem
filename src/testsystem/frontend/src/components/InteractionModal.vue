@@ -1,0 +1,209 @@
+<script setup lang="ts">
+/**
+ * 人工交互弹窗：流程里的「人工确认」/「人工输入数值」动作运行到这里时，
+ * 执行线程阻塞等员工操作；运行详情轮询返回的 interactions 非空时弹出。
+ *
+ * 必须操作才能继续：没有关闭按钮，Escape / 点遮罩也不关（AppModal 的 mandatory 模式）。
+ * 「确认继续」不自动获得焦点：回车、扫码枪的换行都不会替员工把“我看到了”点掉。
+ * 数值范围前端先拦一道，后端受理接口会再校验一次（422 的提示显示在弹窗里，改了重提）。
+ * 生产执行台与单步调试弹窗共用：两边都把各自轮询到的运行详情传进来。
+ */
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
+import AppModal from "./AppModal.vue";
+import { ApiError, api } from "../lib/api";
+import { playAttention } from "../lib/sound";
+import type { RunInteraction, TestRun } from "../lib/types";
+import { confirmDialog } from "../stores/confirm";
+
+const props = defineProps<{ run: TestRun | null }>();
+/** 员工的操作已受理（或已被别处处理）：页面立刻刷新一次运行状态，不等下一次轮询 */
+const emit = defineEmits<{ done: [] }>();
+
+/** 待处理的交互；并行分支可能同时有几个，逐个处理。运行结束就不再弹。 */
+const interaction = computed<RunInteraction | null>(() => {
+  const run = props.run;
+  if (!run || run.status !== "RUNNING") return null;
+  return run.interactions?.[0] ?? null;
+});
+/** 排在后面还没处理的弹窗数（弹窗上提示一句，免得员工以为确认完就该结束了） */
+const queuedCount = computed(() => Math.max(0, (props.run?.interactions?.length || 0) - 1));
+const isInput = computed(() => interaction.value?.kind === "input");
+const itemName = computed(() => {
+  const path = interaction.value?.item_path;
+  return path ? props.run?.items.find((item) => item.path === path)?.name ?? "" : "";
+});
+/** 允许范围提示：至少填了一边才显示 */
+const rangeText = computed(() => {
+  const { min, max } = interaction.value || {};
+  if (min == null && max == null) return "";
+  if (min != null && max != null) return `允许范围：${min} ~ ${max}`;
+  return min != null ? `允许范围：不小于 ${min}` : `允许范围：不大于 ${max}`;
+});
+
+const numberText = ref("");
+const error = ref("");
+const submitting = ref(false);
+const remainingSeconds = ref<number | null>(null);
+const inputEl = ref<HTMLInputElement | null>(null);
+const messageEl = ref<HTMLElement | null>(null);
+
+/** 换了一个新的待处理弹窗：清掉上一个的输入与报错，提示音喊人，焦点落进弹窗 */
+watch(() => interaction.value?.id, async (id, previous) => {
+  if (!id) return;
+  numberText.value = "";
+  error.value = "";
+  if (id !== previous) playAttention();
+  await nextTick();
+  // 数值弹窗：光标直接进输入框；确认弹窗：焦点落在提示文字上（回车不会误触「确认继续」）
+  if (isInput.value) inputEl.value?.focus();
+  else messageEl.value?.focus();
+});
+
+function tickCountdown() {
+  const current = interaction.value;
+  if (!current?.timeout_ms || !current.created_at) {
+    remainingSeconds.value = null;
+    return;
+  }
+  // 后端是超时的裁判，这里只是把剩余时间显示出来：按登记时刻 + 超时算截止时间
+  const deadline = Date.parse(current.created_at) + current.timeout_ms;
+  remainingSeconds.value = Number.isNaN(deadline) ? null : Math.max(0, Math.round((deadline - Date.now()) / 1000));
+}
+const countdownTimer = window.setInterval(tickCountdown, 500);
+watch(() => interaction.value?.id, tickCountdown, { immediate: true });
+
+/** 操作员切回这个页面时（窗口重新获得焦点）：数值弹窗的输入框拿回焦点，直接就能输入。 */
+function focusNumberInput() {
+  if (isInput.value && interaction.value && document.activeElement !== inputEl.value) inputEl.value?.focus();
+}
+window.addEventListener("focus", focusNumberInput);
+onUnmounted(() => {
+  window.clearInterval(countdownTimer);
+  window.removeEventListener("focus", focusNumberInput);
+});
+
+const remainingText = computed(() => {
+  const total = remainingSeconds.value;
+  if (total == null) return "";
+  return `剩余 ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}，超时未操作本测试项按失败处理`;
+});
+
+async function submit(action: "confirm" | "input" | "abort") {
+  const current = interaction.value;
+  if (!current || submitting.value) return;
+  let value: number | undefined;
+  if (action === "input") {
+    const text = numberText.value.trim();
+    if (text === "") {
+      error.value = "请输入数值";
+      return;
+    }
+    value = Number(text);
+    if (!Number.isFinite(value)) {
+      error.value = "请输入有效数字";
+      return;
+    }
+    if (current.min != null && value < current.min) {
+      error.value = `输入值不能小于 ${current.min}`;
+      return;
+    }
+    if (current.max != null && value > current.max) {
+      error.value = `输入值不能大于 ${current.max}`;
+      return;
+    }
+  }
+  if (action === "abort") {
+    // 终止整个测试是重操作：二次确认防手滑（确认框叠在本弹窗上面）
+    const ok = await confirmDialog({
+      title: "终止测试",
+      message: "确定终止本次测试吗？本次运行将按不合格处理，后面的测试项不再执行。",
+      confirmLabel: "终止",
+      danger: true,
+    });
+    // 确认框开着的那几秒里，这个弹窗可能已经被处理（超时、别处点了确认）：不再对它发终止
+    if (!ok || interaction.value?.id !== current.id) return;
+  }
+  submitting.value = true;
+  error.value = "";
+  try {
+    await api(`/api/test-runs/${current.run_id}/interaction`, {
+      method: "POST",
+      body: { interaction_id: current.id, action, value },
+    });
+  } catch (err) {
+    // 409：这次交互已经处理过了（比如另一台电脑先点了，或者已经超时）——弹窗随刷新收起，不算错误
+    if (!(err instanceof ApiError && err.status === 409)) error.value = (err as Error).message;
+  } finally {
+    submitting.value = false;
+  }
+  emit("done");
+}
+</script>
+
+<template>
+  <AppModal
+    :open="!!interaction"
+    :title="isInput ? '请输入数值' : '请确认后继续'"
+    :eyebrow="isInput ? '人工输入数值' : '人工确认'"
+    width="480px"
+    mandatory
+  >
+    <p v-if="itemName" class="interaction-item">
+      测试项：{{ itemName }}<template v-if="queuedCount"> · 另有 {{ queuedCount }} 个弹窗待处理</template>
+    </p>
+    <!-- tabindex=-1：确认弹窗的焦点落在这里，键盘焦点不出弹窗，回车也不会误触确认 -->
+    <p ref="messageEl" class="interaction-message" tabindex="-1">{{ interaction?.message }}</p>
+    <form v-if="isInput" class="interaction-input-row" @submit.prevent="submit('input')">
+      <input
+        ref="inputEl"
+        class="input"
+        :value="numberText"
+        type="number"
+        step="any"
+        inputmode="decimal"
+        autocomplete="off"
+        placeholder="请输入数值"
+        :min="interaction?.min ?? undefined"
+        :max="interaction?.max ?? undefined"
+        :disabled="submitting"
+        aria-label="数值"
+        @input="numberText = ($event.target as HTMLInputElement).value"
+      >
+      <span v-if="interaction?.unit" class="interaction-unit">{{ interaction.unit }}</span>
+    </form>
+    <p v-if="rangeText" class="interaction-range">{{ rangeText }}</p>
+    <p v-if="error" class="interaction-error" role="alert">{{ error }}</p>
+    <p v-if="remainingText" class="interaction-countdown">{{ remainingText }}</p>
+
+    <template #footer>
+      <div class="left">
+        <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting" @click="submit('abort')">终止测试</button>
+      </div>
+      <button v-if="isInput" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('input')">
+        {{ submitting ? "提交中…" : "提交数值" }}
+      </button>
+      <button v-else class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
+        {{ submitting ? "请稍候…" : "确认继续" }}
+      </button>
+    </template>
+  </AppModal>
+</template>
+
+<style scoped>
+.interaction-item { margin: 0 0 8px; color: var(--text-3); font-size: 12.5px; }
+.interaction-message { margin: 0; color: var(--text); font-size: 16px; font-weight: 600; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+.interaction-message:focus { outline: none; }
+.interaction-input-row { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+/* 沿用全局 .input 的深色底与聚焦描边；数值用等宽字体放大，产线上看得清 */
+.interaction-input-row .input { flex: 1; min-width: 0; height: 42px; font: 600 18px/1.3 var(--font-mono); color-scheme: dark; }
+.interaction-unit { flex: none; color: var(--text-2); font-size: 13px; }
+/* 去掉 number 输入框的上下微调按钮：读数靠键盘输入，按钮在深色主题下也难看 */
+.interaction-input-row .input::-webkit-inner-spin-button,
+.interaction-input-row .input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.interaction-input-row .input { appearance: textfield; }
+.interaction-range { margin: 6px 0 0; color: var(--text-3); font-size: 12.5px; }
+.interaction-error { margin: 8px 0 0; color: var(--fail); font-size: 12.5px; }
+.interaction-countdown { margin: 10px 0 0; color: var(--warning); font-size: 12.5px; }
+.interaction-abort { color: var(--fail); }
+.interaction-abort:hover:not(:disabled) { background: var(--fail-soft); }
+</style>

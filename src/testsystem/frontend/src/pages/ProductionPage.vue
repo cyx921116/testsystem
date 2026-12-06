@@ -6,6 +6,7 @@ import { displayValue, formatDuration, formatTime, mesStatusText } from "../lib/
 import { playFail, playPass, playTick } from "../lib/sound";
 import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "../lib/types";
 import { previewTestNodes } from "../flow/preview";
+import InteractionModal from "../components/InteractionModal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import NavIcon from "../components/NavIcon.vue";
 import { data, loadMasterData, loadScripts, loadStationSettings, rememberStation, savedStation } from "../stores/data";
@@ -309,6 +310,13 @@ function stopPolling() {
   window.clearTimeout(pollTimer);
 }
 
+/** 员工处理了人工确认/输入弹窗：立刻刷新一次运行状态（不等下一次轮询），弹窗随之收起或换成下一个。 */
+function refreshRun() {
+  if (!run.value || run.value.status !== "RUNNING") return;
+  stopPolling();
+  void pollRun();
+}
+
 /** 轮询运行状态：执行中每 450ms 一次；完成时提示结果并刷新看板；失败退避到 1500ms。 */
 async function pollRun() {
   if (!run.value || run.value.status !== "RUNNING") return;
@@ -592,6 +600,8 @@ onUnmounted(() => {
         <p v-else class="recent-empty">这段时间没有失败记录</p>
       </article>
     </div>
+    <!-- 流程里的人工确认/人工输入动作：运行停在这类动作上时弹窗等员工操作（必须操作才继续） -->
+    <InteractionModal :run="run" @done="refreshRun" />
   </div>
 </template>
 

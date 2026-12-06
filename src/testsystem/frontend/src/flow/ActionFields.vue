@@ -180,6 +180,24 @@ function setExtractDefault(event: Event) {
   update({ default: text.trim() === "" ? undefined : decimalOrText(text) });
 }
 
+/** 人工确认/输入的可选超时 ms：清空 = 一直等（删掉这个键）。 */
+function setInteractionTimeout(event: Event) {
+  const value = numberOrEmpty(event);
+  update({ timeout_ms: value === "" ? undefined : value });
+}
+
+/** 人工输入的可选范围边界：清空 = 不限制（删掉这个键）。 */
+function setInputBound(key: "min" | "max", event: Event) {
+  const value = numberOrEmpty(event);
+  update({ [key]: value === "" ? undefined : value });
+}
+
+/** 人工输入的下发命令：清空 = 只存变量不下发（删掉这个键）。 */
+function setInputSendData(event: Event) {
+  const text = inputValue(event);
+  update({ send_data: text.trim() === "" ? undefined : text });
+}
+
 // execute 动作的设备操作选项（Modbus / J-Link / Carvera），与 protocols.py 的执行分支一一对应
 const modbusOperations: Record<string, string> = {
   read_holding_registers: "读保持寄存器",
@@ -446,6 +464,59 @@ function openPicker(spec: CarveraParamSpec) {
     <span>延时 ms</span>
     <input type="number" min="0" :value="Number(action.duration_ms || 0)" @input="update({ duration_ms: Number(inputValue($event)) })">
   </label>
+
+  <template v-if="action.type === 'confirm'">
+    <label class="pilot-field">
+      <span>弹窗提示文字</span>
+      <textarea rows="2" :value="String(action.message ?? '')" placeholder="如：红灯已亮、蜂鸣器已响，请目视确认后点击继续" @input="update({ message: inputValue($event) })" />
+      <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工点「确认继续」才执行后面的动作；弹窗里也可以直接终止测试。文字里可以写 ${变量名}，弹窗显示当时的值（如“电压 ${voltage} V，请对照仪表确认”）。</small>
+    </label>
+    <label class="pilot-field">
+      <span>超时 ms（可选）</span>
+      <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
+      <small class="pilot-field-hint">配置后员工超时未确认，本测试项按失败处理；等待时间不计入测试项自身的超时限制。</small>
+    </label>
+  </template>
+
+  <template v-if="action.type === 'input'">
+    <label class="pilot-field">
+      <span>弹窗提示文字</span>
+      <textarea rows="2" :value="String(action.message ?? '')" placeholder="如：请输入外部仪表读到的电压值" @input="update({ message: inputValue($event) })" />
+      <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工填数提交后才继续；文字里可以写 ${变量名} 显示当时的值。</small>
+    </label>
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>保存为变量</span>
+        <input :value="String(action.variable ?? '')" placeholder="manual_value" spellcheck="false" autocomplete="off" @input="update({ variable: inputValue($event) })">
+        <small class="pilot-field-hint">后面的动作用 ${变量名} 取这个值。</small>
+      </label>
+      <label class="pilot-field">
+        <span>单位（可选）</span>
+        <input :value="String(action.unit ?? '')" placeholder="V" @input="update({ unit: inputValue($event) })">
+      </label>
+    </div>
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>最小值（可选）</span>
+        <input type="number" step="any" :value="action.min == null ? '' : Number(action.min)" placeholder="不限制" @input="setInputBound('min', $event)">
+      </label>
+      <label class="pilot-field">
+        <span>最大值（可选）</span>
+        <input type="number" step="any" :value="action.max == null ? '' : Number(action.max)" placeholder="不限制" @input="setInputBound('max', $event)">
+        <small class="pilot-field-hint">填了范围时，超出范围的输入不允许提交，需修改后重填。</small>
+      </label>
+    </div>
+    <label class="pilot-field">
+      <span>下发给下位机（可选）</span>
+      <textarea rows="2" :value="String(action.send_data ?? '')" placeholder="如 AT+CAL=${manual_value}；留空 = 只存变量不下发" @input="setInputSendData($event)" />
+      <small class="pilot-field-hint">员工提交后把这条命令按本测试项的通讯项下发，${} 替换成输入的数值（也可引用其他变量）。需要十进制打包等复杂下发时，改用后面的「仅发送」动作。</small>
+    </label>
+    <label class="pilot-field">
+      <span>超时 ms（可选）</span>
+      <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
+      <small class="pilot-field-hint">配置后员工超时未输入，本测试项按失败处理。</small>
+    </label>
+  </template>
 
   <template v-if="action.type === 'flash'">
     <label class="pilot-field">

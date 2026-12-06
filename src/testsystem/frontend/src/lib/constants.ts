@@ -67,12 +67,14 @@ export const receiveModeLabels: Record<string, string> = {
 export const actionLabels: Record<string, string> = {
   request: "发送并等待响应", send: "仅发送", receive: "等待接收", execute: "设备操作",
   set: "设置变量", extract: "文本提数", assert: "结果断言", sleep: "延时等待", flash: "固件烧录", print: "打印变量",
+  confirm: "人工确认（弹窗）", input: "人工输入数值（弹窗）",
 };
 
 /** 动作类型 → 节点角标缩写。 */
 export const actionSymbols: Record<string, string> = {
   request: "REQ", send: "TX", receive: "RX", execute: "EXE",
   set: "SET", extract: "RE", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
+  confirm: "ACK", input: "IN",
 };
 
 /** 断言操作符 → 中文名。 */
