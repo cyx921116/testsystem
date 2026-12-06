@@ -24,7 +24,35 @@ export const data = reactive({
   firmware: [] as FirmwareItem[],
   /** 运行完成时递增，报告中心监听后自动刷新列表。 */
   reportsVersion: 0,
+  /** 这台电脑执行台记住的工位（多工位并行：工位跟电脑走，不跟账号走），见 savedStation/rememberStation。 */
+  rememberedStation: "",
 });
+
+// ---------- 工位记忆（多工位并行） ----------
+// 选中的工位存浏览器 localStorage，下次打开自动选中；同一台电脑上顶栏标签、执行台恢复共用这份值。
+const STATION_MEMORY_KEY = "pilot.station";
+
+/** 这台电脑上次用的工位；隐私模式禁用 localStorage 等场景返回空串（退回工位策略默认值）。 */
+export function savedStation(): string {
+  try {
+    return window.localStorage.getItem(STATION_MEMORY_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+/** 记住工位：同时写响应式镜像（顶栏标签即时更新）和 localStorage（下次打开自动选中）。 */
+export function rememberStation(code: string) {
+  data.rememberedStation = code;
+  try {
+    window.localStorage.setItem(STATION_MEMORY_KEY, code);
+  } catch {
+    /* 存不进去就算了：只是失去“下次自动选中”的便利 */
+  }
+}
+
+// 模块加载时把持久化的记忆灌进响应式镜像
+data.rememberedStation = savedStation();
 
 export async function loadScripts() {
   data.scripts = await api<ScriptInfo[]>("/api/scripts");

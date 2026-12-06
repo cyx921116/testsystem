@@ -301,7 +301,7 @@ def test_dashboard_ignores_paused_debug_session(api: TestClient) -> None:
     run_id = start_debug_paused(api, script_id, "SN-TRASH-0010", "step2")
     try:
         assert api.get("/api/dashboard").json()["active_run_id"] is None
-        assert api.get("/api/test-runs/active").json() is None
+        assert api.get("/api/test-runs/active").json() == []
     finally:
         api.post(f"/api/test-runs/{run_id}/debug", json={"command": "stop"})
         wait_finished(api, run_id)

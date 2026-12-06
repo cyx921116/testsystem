@@ -376,6 +376,9 @@ DEFAULT_SETTINGS = {
     "sn_pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$",
     "auto_upload": False,
     "max_retests": 3,
+    # 多工位并行上限：全部工位同时 RUNNING 的运行总数（含调试）。
+    # 不同工位的测试并行执行、互不阻塞；同一工位同时仍只有一台在测
+    "max_parallel_tests": 8,
     # 扫码即测：扫码预检通过后直接开始测试，不用再点“开始测试”或按 F2
     "auto_start": False,
     # 老化“通过”轮次记录的保留天数（0 = 不清理）；失败/停止的轮次一直保留到删除任务

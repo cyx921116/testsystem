@@ -19,6 +19,8 @@ data_dir = "data"
 [security]
 # 通过 HTTPS（反向代理）访问时改成 true，会话 Cookie 才会带 Secure 标记；纯 HTTP 内网保持 false
 secure_cookie = false
+# 登录页“初始账号”快捷提示（免登录接口，会回初始密码明文）：跨网段 / 非可信网络部署时改成 false
+# login_hints = true
 
 [log]
 # debug / info / warning / error；日志文件在 <数据目录>/logs/testsystem.log（5 MB 一份，保留 5 份）

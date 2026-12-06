@@ -43,6 +43,8 @@ export interface StationSettings {
   operator: string;
   sn_pattern: string;
   max_retests: number;
+  /** 多工位并行上限：全部工位同时 RUNNING 的运行总数（含调试），超出时新测试拒绝开始 */
+  max_parallel_tests?: number;
   auto_upload: boolean;
   /** 扫码即测：扫码预检通过后自动开始测试 */
   auto_start?: boolean;

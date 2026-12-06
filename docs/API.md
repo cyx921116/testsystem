@@ -66,7 +66,7 @@
 | --- | --- | --- | --- | --- |
 | POST | `/api/auth/login` | 公开 | `{username(≤64), password(≤128)}` → `{user: 用户对象}`，并下发 Cookie。`user.default_password` 为真表示这个账号还在用初始密码 | 401 `用户名或密码错误，或账号已停用` |
 | POST | `/api/auth/logout` | 公开 | 无请求体 → `{message}`，清除 Cookie | — |
-| GET | `/api/auth/login-hints` | 公开 | → `{quick_fill: bool, accounts: [{username, display_name, role, password}]}`。只列出**仍在用初始密码**的账号（登录页的快捷入口用），全部改过密码后 `accounts` 为空、`quick_fill` 为 false | — |
+| GET | `/api/auth/login-hints` | 公开 | → `{quick_fill: bool, accounts: [{username, display_name, role, password}]}`。只列出**仍在用初始密码**的账号（登录页的快捷入口用），全部改过密码后 `accounts` 为空、`quick_fill` 为 false。配置 `security.login_hints = false`（或环境变量 `TESTSYSTEM_LOGIN_HINTS=false`）时固定返回空列表——跨网段 / 非可信网络部署建议关闭 | — |
 | GET | `/api/auth/me` | 登录即可 | → `{user: 用户对象}` | 401 |
 | POST | `/api/auth/password` | 登录即可 | `{current_password, new_password(8~128 位)}` → `{message}`。改完后旧会话全部失效，需要重新登录 | 422 `当前密码不正确` / `密码长度必须为 8~128 位` |
 | GET | `/api/auth/users` | 管理员 | → `用户对象[]` | 401 / 403 |
@@ -129,7 +129,7 @@
 | GET | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | `?limit=`（默认 200）→ `{entries: [{time, direction, summary, detail}], total}`。内存里的最近 500 条 | — |
 | DELETE | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | → `{message}` | — |
 | GET | `/api/protocols/carvera/files` | 手动控制、流程编排或通讯配置 | `?path=`（默认 `/sd/gcodes`）→ `{path, entries: [{name, raw, directory, size, date, path}]}` | 422 `设备路径必须以 /sd 开头` |
-| GET | `/api/local-files` | 手动控制、流程编排、通讯配置或固件烧录 | `?path=`（空 = 盘符 / 根目录）→ `{path, parent, entries: [{name, path, directory, size}]}`，目录在前，最多 500 条 | 422 `目录不存在或不可访问：…` |
+| GET | `/api/local-files` | **仅管理员** | `?path=`（空 = 盘符 / 根目录）→ `{path, parent, entries: [{name, path, directory, size}]}`，目录在前，最多 500 条。它能枚举服务器上任意目录，不开放给普通功能角色（固件登记、烧录工具路径等页面选服务器文件时由管理员操作） | 403；422 `目录不存在或不可访问：…` |
 
 ## 7. 固件与烧录后端
 
@@ -174,8 +174,8 @@
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
 | POST | `/api/test-runs/scan` | 生产测试（正式测试的预检；“流程编排”权限不能借它跑正式测试） | `{sn(≤128), script_id, station?}` → `{sn, product_model, can_start, report, active_run_id, attempt, max_attempts, message}`。`station` 是执行台选的工站，不传用终端工位。不写运行记录 | 404 流程不存在或已停用；422 `SN 格式不符合规则：…`；500 SN 规则本身配置错了。SN 已绑定别的产品型号时 `can_start: false`，`message` 说明已绑型号（绑定只在首次扫码建立，不会被改写） |
-| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {breakpoints: [步骤ID]}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）/ `单步调试暂仅支持步骤式（v1）流程`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 已测试合格…` / `该 SN 复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
-| GET | `/api/test-runs/active` | 生产测试或流程编排 | → `运行详情` 或 `null`。只看正式运行，**调试运行不在内**（执行台刷新后恢复用） | — |
+| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {breakpoints: [步骤ID]}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）/ `单步调试暂仅支持步骤式（v1）流程`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 已测试合格…` / `该 SN 复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
+| GET | `/api/test-runs/active` | 生产测试或流程编排 | → `运行详情[]`（**列表**，全部工位的活动正式运行，按开始时间倒序）。多工位并行时一台电脑只取自己工位的那条，**调试运行不在内** | — |
 | GET | `/api/test-runs/debug-active` | 流程编排 | → 未结束的调试运行详情，或 `null`。流程编排页刷新后找回调试窗口用 | 401 / 403 |
 | GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次 | 404 运行不存在 |
 | POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"stop"}` → `运行详情`。只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行 | 403；409 `该运行当前未处于调试暂停状态`（没暂停、已结束、上一条还没被执行） |
@@ -205,7 +205,7 @@
 
 **调试状态** `{paused, paused_at, mode: "step"|"continue", breakpoints: [步骤ID], variables, prints: [{label, value, attempt, step}], finished}`。`variables` 暂停时是即将执行的那个测试项**执行前**的变量，执行完立刻刷新为执行后的值；调试结束后仍返回最终状态（`finished: true`）。
 
-**扫码预检的判定顺序**（`message` 按先命中的那条给出）：已有合格报告 → 复测次数用完 → 本工位有正式测试在跑（`active_run_id` 是它，执行台据此恢复）→ 本工位被暂停的单步调试占着（`active_run_id` 仍为 `null`，不交给执行台）→ 流程要用的串口 / 设备被占用 → 上次失败允许复测 → 可以开始。
+**扫码预检的判定顺序**（`message` 按先命中的那条给出）：已有合格报告 → 复测次数用完 → 本工位有正式测试在跑（`active_run_id` 是它，执行台据此恢复）→ 本工位被暂停的单步调试占着（`active_run_id` 仍为 `null`，不交给执行台）→ 该 SN 正在其他工位测试中 → 流程要用的串口 / 设备被占用 → 全部工位 RUNNING 总数达到并行上限（`max_parallel_tests`）→ 上次失败允许复测 → 可以开始。
 
 ## 10. 报告 `/api/reports`
 

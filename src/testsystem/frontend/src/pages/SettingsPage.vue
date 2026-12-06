@@ -28,6 +28,7 @@ const policy = reactive({
   operator: "",
   snPattern: "",
   maxRetests: 3,
+  maxParallelTests: 8,
   autoUpload: false,
   autoStart: false,
   agingKeepDays: 30,
@@ -69,6 +70,7 @@ function applySettings(settings: StationSettings) {
   policy.operator = settings.operator || "";
   policy.snPattern = settings.sn_pattern || "";
   policy.maxRetests = settings.max_retests ?? 3;
+  policy.maxParallelTests = settings.max_parallel_tests ?? 8;
   policy.autoUpload = Boolean(settings.auto_upload);
   policy.autoStart = Boolean(settings.auto_start);
   policy.agingKeepDays = settings.aging_keep_days ?? 30;
@@ -107,6 +109,7 @@ async function savePolicy() {
         operator: policy.operator.trim(),
         sn_pattern: policy.snPattern.trim(),
         max_retests: clampInt(policy.maxRetests, 0, 20),
+        max_parallel_tests: clampInt(policy.maxParallelTests, 1, 32),
         auto_upload: policy.autoUpload,
         auto_start: policy.autoStart,
         aging_keep_days: clampInt(policy.agingKeepDays, 0, 3650),
@@ -340,6 +343,11 @@ onMounted(() => {
               <label for="setting-max-retests">失败复测次数上限（0–20）</label>
               <input id="setting-max-retests" v-model.number="policy.maxRetests" type="number" min="0" max="20" step="1">
               <small>测试失败的 SN 允许复测的次数，0 表示失败后禁止复测；已合格的 SN 始终禁止重复测试</small>
+            </div>
+            <div class="field">
+              <label for="setting-max-parallel">最大并行测试数（1–32）</label>
+              <input id="setting-max-parallel" v-model.number="policy.maxParallelTests" type="number" min="1" max="32" step="1">
+              <small>全部工位同时测试的运行总数上限：不同工位的测试互不阻塞，超出台数的新测试要等空位</small>
             </div>
             <div class="field">
               <label for="sn-sample">用样例 SN 试一下规则</label>

@@ -275,7 +275,7 @@ def test_debug_history_is_bounded(tmp_path) -> None:
         assert executor.debug_state("run_0") is None
         assert executor.debug_state(f"run_{DEBUG_HISTORY_LIMIT + 4}")["finished"] is True
     finally:
-        executor.pool.shutdown(wait=True)
+        executor.shutdown()
 
 
 # ---------- 老数据库升级 ----------

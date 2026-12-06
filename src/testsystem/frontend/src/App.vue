@@ -85,7 +85,8 @@ const groups = computed(() =>
     .map((group) => ({ ...group, items: visibleNav.value.filter((item) => item.group === group.key) }))
     .filter((group) => group.items.length > 0),
 );
-const stationLabel = computed(() => data.settings?.station_id || "STATION-01");
+/** 顶栏工位标签：这台电脑执行台记住的工位优先（多工位并行时各电脑各测各的），否则用工位策略默认工站。 */
+const stationLabel = computed(() => data.rememberedStation || data.settings?.station_id || "STATION-01");
 </script>
 
 <template>

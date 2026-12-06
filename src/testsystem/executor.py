@@ -1,8 +1,9 @@
 """测试执行器：在后台线程中运行测试流程，落库逐项结果并生成唯一报告。
 
 结构：
-- ``TestExecutor`` 用单工作线程池串行执行运行（单工位一次只测一台产品，
-  也避免并发访问同一套硬件；并行需求由控制流 parallel 节点在运行内部解决）；
+- ``TestExecutor`` 为每次运行起独立工作线程（不同工位的运行并行执行，
+  同一工位的串行与硬件互斥由数据库唯一索引、app 层复检和通讯资源登记保证；
+  运行内部的并行需求由控制流 parallel 节点解决）；
 - v1 步骤式流程由 ``_execute_run`` 顺序执行，v2 控制流流程转交 ControlFlowRunner；
 - 动作执行（``_execute_actions``）与断言（``_assert``）为两种流程共用；
 - 运行结束统一走 ``_finalize``：汇总测试项/控制流/烧录记录生成唯一正式报告，
@@ -349,14 +350,22 @@ def _assert(actual: Any, operator: str, expected: Any) -> bool:
 
 
 class TestExecutor:
-    """后台执行器：接收运行 ID，串行执行并负责收尾（报告 + 自动上传）。"""
+    """后台执行器：接收运行 ID，为每次运行起独立线程并负责收尾（报告 + 自动上传）。
+
+    不同工位的运行并行执行；同一工位同时只有一条 RUNNING（数据库唯一索引 + app 层复检），
+    串口等硬件互斥由通讯资源登记（comm_resources）保证。
+    """
 
     def __init__(self, database: Database):
-        """绑定数据库，创建单工作线程池（运行串行执行）与调试会话表。"""
+        """绑定数据库，初始化调试会话表与运行线程登记表。"""
         self.db = database
-        # 单工作线程：运行串行执行，避免并发争用串口等硬件；多运行自动排队
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="production-test")
-        # MES 自动上传用独立线程：上传慢（超时最长 120 秒）时不能占住执行线程，
+        # 每次运行一个独立线程：不同工位的运行并行执行；同一工位同时只能有一条 RUNNING
+        # （数据库唯一索引 + app 层事务内复检保证），串口等硬件互斥由通讯资源登记保证，
+        # 所以线程数天然有界（≤ 工位数 × 1），不需要线程池排队
+        self._run_threads: dict[str, threading.Thread] = {}
+        self._threads_lock = threading.Lock()
+        self._shutting_down = False
+        # MES 自动上传用独立线程池：上传慢（超时最长 120 秒）时不能占住执行线程，
         # 否则下一台产品已创建运行却一直 PENDING，产线节拍被 MES 网络质量拖慢
         self.upload_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mes-upload")
         # 进行中的调试会话（run_id → 会话）；仅 v1 步骤式流程支持
@@ -368,8 +377,26 @@ class TestExecutor:
         self._debug_lock = threading.Lock()
 
     def submit(self, run_id: str) -> None:
-        """把运行提交到后台线程（立即返回，前端轮询运行状态）。"""
-        self.pool.submit(self._run_safely, run_id)
+        """把运行提交到独立后台线程（立即返回，前端轮询运行状态）。
+
+        服务 shutdown 中不再受理新运行（与原线程池 shutdown 的语义一致）。
+        """
+        with self._threads_lock:
+            if self._shutting_down:
+                raise RuntimeError("服务正在停止，不再受理新的测试运行")
+            thread = threading.Thread(
+                target=self._run_with_cleanup, args=(run_id,), name=f"production-test-{run_id}", daemon=False
+            )
+            self._run_threads[run_id] = thread
+        thread.start()
+
+    def _run_with_cleanup(self, run_id: str) -> None:
+        """线程入口：执行完（无论成败）把自己从登记表摘除。"""
+        try:
+            self._run_safely(run_id)
+        finally:
+            with self._threads_lock:
+                self._run_threads.pop(run_id, None)
 
     def start_debug(self, run_id: str, breakpoints: list[str]) -> None:
         """为运行注册调试会话（须在 submit 前调用，保证执行线程起步即见会话）。"""
@@ -439,7 +466,7 @@ class TestExecutor:
         # 取命令、清事件、解除暂停三步在锁内一次做完（与 debug_command 同一把锁）。
         # 接口线程是看到“暂停中”才受理命令并置起事件的：这三步要是不加锁，一条命令可能在执行线程
         # 读完旧命令之后、清事件之前被受理，它置起的事件随即被清掉——接口返回“已受理”，命令却永远不被执行，
-        # 运行停在下一个测试项，而执行器只有一个工作线程，后面的测试都会跟着排队。
+        # 运行就停在下一个测试项再也不动。
         with self._debug_lock:
             session.paused_at = None
             command, session.command = session.command, None
@@ -449,13 +476,17 @@ class TestExecutor:
         session.mode = "step" if command == "step" else "continue"
 
     def shutdown(self) -> None:
-        """服务停止时等待当前运行结束并取消排队任务；暂停中的调试会话按中止唤醒。"""
+        """服务停止时等待所有运行线程结束；暂停中的调试会话按中止唤醒。"""
+        with self._threads_lock:
+            self._shutting_down = True
+            threads = list(self._run_threads.values())
         with self._debug_lock:
             sessions = list(self.debug_sessions.values())
         for session in sessions:
             session.command = "stop"
             session.event.set()
-        self.pool.shutdown(wait=True, cancel_futures=True)
+        for thread in threads:
+            thread.join()
         self.upload_pool.shutdown(wait=True)
 
     def _protocol(self, name: str, cache: dict[str, BaseProtocol], context: dict[str, Any]) -> BaseProtocol:

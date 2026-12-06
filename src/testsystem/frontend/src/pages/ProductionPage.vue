@@ -8,7 +8,7 @@ import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "..
 import { previewTestNodes } from "../flow/preview";
 import StatusBadge from "../components/StatusBadge.vue";
 import NavIcon from "../components/NavIcon.vue";
-import { data, loadMasterData, loadScripts, loadStationSettings } from "../stores/data";
+import { data, loadMasterData, loadScripts, loadStationSettings, rememberStation, savedStation } from "../stores/data";
 import { modalStack, openReport } from "../stores/modals";
 import { toast, toastOnce } from "../stores/toast";
 
@@ -35,6 +35,10 @@ let pollTimer = 0;
 let pollToken = 0;
 // 开始测试的提交锁：双击/F2 连按只发一次 POST，避免第二个请求被 409 误报为“工位忙”
 const starting = ref(false);
+
+// 工位记忆（多工位并行）：选中工位变化即记住，下次打开这台电脑自动选中；
+// savedStation/rememberStation 在 stores/data 里（响应式镜像 + localStorage 持久化）
+watch(selectedStation, (value) => rememberStation(value || ""));
 
 // ---------- 索引候选 ----------
 
@@ -95,7 +99,8 @@ function ensureSelection() {
   }
   const stations = stationOptions.value;
   if (!stations.includes(selectedStation.value || "")) {
-    const preferred = data.settings?.station_id || "";
+    // 工位记忆优先：这台电脑上次用的工位，其次才是工位策略的终端默认工站
+    const preferred = savedStation() || data.settings?.station_id || "";
     selectedStation.value = stations.includes(preferred) ? preferred : (stations[0] || "");
     selectedScriptId.value = null;
   }
@@ -108,9 +113,8 @@ watch([productOptions, stationOptions, matches], ensureSelection);
 
 function onProductChange() {
   const stations = stationOptions.value;
-  const preferred = data.settings?.station_id && stations.includes(data.settings.station_id)
-    ? data.settings.station_id
-    : stations[0] || "";
+  const preferredStation = savedStation() || data.settings?.station_id || "";
+  const preferred = preferredStation && stations.includes(preferredStation) ? preferredStation : stations[0] || "";
   if (!stations.includes(selectedStation.value)) selectedStation.value = preferred;
   ensureSelection();
   resetConsole();
@@ -350,7 +354,8 @@ async function resumeRun(runId: string) {
   selectedScriptId.value = result.script_id;
   const boundScript = data.scripts.find((item) => item.id === result.script_id);
   selectedProduct.value = boundScript ? boundScript.product_model : result.product_model;
-  selectedStation.value = boundScript ? (boundScript.station_code || "") : "";
+  // 运行实际记录的工站优先：不限工站的流程在 STATION-02 上跑，恢复后应仍显示 STATION-02 而不是空
+  selectedStation.value = result.station || "";
   ensureSelection();
   sn.value = result.sn;
   scan.value = { sn: result.sn, can_start: false, message: "", report: null } as ScanResult;
@@ -377,9 +382,16 @@ onMounted(async () => {
     initScripts().catch((error) => toast((error as Error).message, "error")),
   ]);
   loadDashboard();
+  // 恢复这台电脑上次用的工位：要在恢复活动运行之前做，恢复过滤按当前选中的工位来
+  const saved = savedStation();
+  if (saved && stationOptions.value.includes(saved)) {
+    selectedStation.value = saved;
+  }
   try {
-    const active = await api<TestRun | null>("/api/test-runs/active");
-    if (active) await resumeRun(active.id);
+    // 多工位并行后活动运行是列表：只恢复当前选中工位的那一台，别的工位的运行与这台电脑无关
+    const activeList = await api<TestRun[]>("/api/test-runs/active");
+    const mine = activeList.find((item) => (item.station || "") === (selectedStation.value || ""));
+    if (mine) await resumeRun(mine.id);
   } catch { /* 无活动运行或探测失败均可忽略 */ }
   focusSn();
 });

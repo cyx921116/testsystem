@@ -26,6 +26,7 @@ ENV_DATA_DIR = "TESTSYSTEM_DATA_DIR"
 ENV_HOST = "TESTSYSTEM_HOST"
 ENV_PORT = "TESTSYSTEM_PORT"
 ENV_SECURE_COOKIE = "TESTSYSTEM_SECURE_COOKIE"
+ENV_LOGIN_HINTS = "TESTSYSTEM_LOGIN_HINTS"
 LOG_LEVELS = ("debug", "info", "warning", "error")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -48,6 +49,7 @@ class Settings:
     port: int
     data_dir: Path
     secure_cookie: bool
+    login_hints: bool
     log_level: str
     config_path: Path | None
 
@@ -66,6 +68,7 @@ class FileSettings:
     port: int | None = None
     data_dir: Path | None = None
     secure_cookie: bool | None = None
+    login_hints: bool | None = None
     log_level: str | None = None
 
 
@@ -179,6 +182,9 @@ def load_file_settings(path: Path | None) -> FileSettings:
     secure_cookie = security.get("secure_cookie")
     if secure_cookie is not None and not isinstance(secure_cookie, bool):
         raise ConfigError(f"配置文件 {path}：security.secure_cookie 只能是 true 或 false")
+    login_hints = security.get("login_hints")
+    if login_hints is not None and not isinstance(login_hints, bool):
+        raise ConfigError(f"配置文件 {path}：security.login_hints 只能是 true 或 false")
     log_level = log.get("level")
     if log_level is not None and log_level not in LOG_LEVELS:
         raise ConfigError(f"配置文件 {path}：log.level 只能是 {' / '.join(LOG_LEVELS)}，现在是 {log_level!r}")
@@ -188,6 +194,7 @@ def load_file_settings(path: Path | None) -> FileSettings:
         port=port,
         data_dir=data_dir,
         secure_cookie=secure_cookie,
+        login_hints=login_hints,
         log_level=log_level,
     )
 
@@ -229,6 +236,22 @@ def secure_cookie(environ: Mapping[str, str] | None = None) -> bool:
     return bool(load_file_settings(config_file_path(environ)).secure_cookie)
 
 
+def login_hints_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """登录页是否显示“仍在用初始密码的默认账号”快捷提示：TESTSYSTEM_LOGIN_HINTS > 配置文件 > 开。
+
+    提示会把初始密码直接回给未登录的浏览器：产线内网单机是便利设计；一旦部署到
+    跨网段或非可信网络（配合 HTTPS 远程访问），应把它关掉。
+    """
+    if _ACTIVE is not None:
+        return _ACTIVE.login_hints
+    environ = _environ(environ)
+    value = environ.get(ENV_LOGIN_HINTS)
+    if value is not None and value.strip():
+        return value.strip().lower() != "false"
+    file_value = load_file_settings(config_file_path(environ)).login_hints
+    return True if file_value is None else file_value
+
+
 def load_settings(overrides: Mapping[str, Any] | None = None, environ: Mapping[str, str] | None = None) -> Settings:
     """按“命令行 > 环境变量 > 配置文件 > 默认值”合并出本次启动的配置。
 
@@ -248,6 +271,11 @@ def load_settings(overrides: Mapping[str, Any] | None = None, environ: Mapping[s
     data_dir_path = Path(str(data_dir_value)) if data_dir_value else (file_settings.data_dir or default_data_dir())
     cookie_value = environ.get(ENV_SECURE_COOKIE)
     secure = (cookie_value.strip().lower() == "true") if cookie_value else bool(file_settings.secure_cookie)
+    hints_value = environ.get(ENV_LOGIN_HINTS)
+    if hints_value is not None and hints_value.strip():
+        login_hints = hints_value.strip().lower() != "false"
+    else:
+        login_hints = True if file_settings.login_hints is None else file_settings.login_hints
     log_level = str(overrides.get("log_level") or file_settings.log_level or DEFAULT_LOG_LEVEL).strip().lower()
     if log_level not in LOG_LEVELS:
         raise ConfigError(f"日志级别只能是 {' / '.join(LOG_LEVELS)}，现在是 {log_level!r}")
@@ -256,6 +284,7 @@ def load_settings(overrides: Mapping[str, Any] | None = None, environ: Mapping[s
         port=port,
         data_dir=data_dir_path,
         secure_cookie=secure,
+        login_hints=login_hints,
         log_level=log_level,
         config_path=config_path,
     )
@@ -271,6 +300,7 @@ def describe(settings: Settings) -> list[str]:
         f"数据目录：{settings.data_dir}",
         f"日志文件：{settings.log_dir / LOG_FILE_NAME}（级别 {settings.log_level}）",
         f"HTTPS 安全 Cookie：{'开' if settings.secure_cookie else '关'}",
+        f"登录页初始账号提示：{'开' if settings.login_hints else '关'}",
     ]
 
 

@@ -150,7 +150,9 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     # 通讯项摘要给流程编辑器用（只读、不含密码）；帧预览由流程编排的动作编辑器调用
     ("GET", "/api/comm-items", frozenset({"scripts", "protocols"})),
     ("POST", "/api/comm/frame-preview", frozenset({"scripts"})),
-    ("GET", "/api/local-files", frozenset({"manual", "scripts", "firmware", "protocols"})),
+    # 服务器目录浏览（固件登记、烧录工具路径等页面选择服务器上的文件用）：仅管理员。
+    # 它能枚举服务器上任意目录的文件名和大小，不能开放给普通功能角色。
+    ("GET", "/api/local-files", frozenset()),
     ("*", "/api/firmware", frozenset({"firmware"})),
     ("*", "/api/flasher", frozenset({"firmware"})),
     ("*", "/api/flashers", frozenset({"firmware"})),
@@ -265,6 +267,7 @@ class SettingsPayload(BaseModel):
     sn_pattern: str | None = Field(default=None, min_length=1, max_length=500)
     auto_upload: bool | None = None
     max_retests: int | None = Field(default=None, ge=0, le=20)
+    max_parallel_tests: int | None = Field(default=None, ge=1, le=32)
     auto_start: bool | None = None
     aging_keep_days: int | None = Field(default=None, ge=0, le=3650)
     auto_backup: bool | None = None
@@ -443,6 +446,11 @@ def _effective_max_retests(script: sqlite3.Row) -> int:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return int(database.setting("max_retests", DEFAULT_SETTINGS["max_retests"]))
+
+
+def _effective_max_parallel() -> int:
+    """多工位并行的上限：全部工位同时 RUNNING 的运行总数（含调试），取工位策略设置。"""
+    return int(database.setting("max_parallel_tests", DEFAULT_SETTINGS["max_parallel_tests"]))
 
 
 # 复测次数按“有效的正式报告”累计（每个 SN 跨全部流程）：一次测试对应一份报告；
@@ -1697,16 +1705,24 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
         "SELECT sn FROM test_runs WHERE status = 'RUNNING' AND station = ? AND debug = 1",
         (station,),
     )
+    # 同一 SN 不允许同时在两个工位测：多工位并行后各工位互不阻塞，SN 级别要单独挡
+    sn_running = database.one(
+        "SELECT station FROM test_runs WHERE status = 'RUNNING' AND sn = ? AND station != ?", (sn, station)
+    )
     max_retests = _effective_max_retests(script)
     max_attempts = 1 + max_retests
     attempts = database.one(_ATTEMPTS_SQL, (sn,))["count"]
     conflict = _flow_resource_conflict(json.loads(script["definition_json"]))
+    # 多工位并行上限：全部工位的 RUNNING 总数达到工位策略上限时不能再开新测试
+    max_parallel = _effective_max_parallel()
+    running_count = database.one("SELECT COUNT(*) AS count FROM test_runs WHERE status = 'RUNNING'")["count"]
+    at_parallel_cap = running_count >= max_parallel
     result = {
         "sn": sn,
         "product_model": script["product_model"],
         "can_start": (
             passed is None and attempts < max_attempts and active is None and debug_active is None
-            and not binding_conflict and not conflict
+            and sn_running is None and not binding_conflict and not conflict and not at_parallel_cap
         ),
         "report": dict(latest_report) if latest_report else None,
         "active_run_id": active["id"] if active else None,
@@ -1730,8 +1746,15 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
             f"工位被暂停的单步调试占着（{debug_active['sn']}），正式测试无法开始："
             "请等调试结束，或请有流程编排权限的同事到流程编排页中止它"
         )
+    elif sn_running is not None:
+        result["message"] = f"该 SN 正在其他工位（{sn_running['station']}）测试中，等它结束再测"
     elif conflict:
         result["message"] = f"暂时不能开始测试：{conflict}"
+    elif at_parallel_cap:
+        result["message"] = (
+            f"已达最大并行测试数（{running_count}/{max_parallel}）：等一台测完再开始，"
+            "或让管理员在系统设置→工位策略里调高上限"
+        )
     elif attempts > 0:
         result["message"] = f"该 SN 上次测试失败，允许复测（第 {attempts + 1}/{max_attempts} 次）"
     return result
@@ -1782,8 +1805,10 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     try:
         with database.transaction() as connection:
             # 与扫码预检相同的规则在事务内复检，防止并发请求绕过限制：
-            # 1) 已有 PASS 报告禁止再测；2) 跨全部流程累计的正式报告数达到上限禁止再测。
-            # 调试运行跳过这两条限制（开发联调不消耗复测次数），工位占用限制仍然生效。
+            # 1) 已有 PASS 报告禁止再测；2) 跨全部流程累计的正式报告数达到上限禁止再测；
+            # 3) 同工位已有 RUNNING 禁止再测；4) 全部工位 RUNNING 总数达到并行上限禁止再测；
+            # 5) 已有调试运行在进行时禁止再开调试。
+            # 调试运行跳过前两条限制（开发联调不消耗复测次数），其余限制仍然生效。
             if not debug_run:
                 if connection.execute(_PASSED_SQL, (sn,)).fetchone():
                     raise HTTPException(409, "该 SN 已测试合格，禁止重复测试")
@@ -1802,6 +1827,33 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                         f"当前工位有单步调试尚未结束（{blocking['sn']}），请先到流程编排的单步调试里继续运行或中止",
                     )
                 raise HTTPException(409, "当前工位有测试正在执行")
+            # 多工位并行后不同工位的运行真正同时在跑：同一 SN 不允许两台工位同时测，
+            # 否则同一台产品会同时出现在两份报告里（全局串行时代这条被隐式挡住）
+            sn_running = connection.execute(
+                "SELECT station FROM test_runs WHERE status = 'RUNNING' AND sn = ? AND station != ?", (sn, station)
+            ).fetchone()
+            if sn_running is not None:
+                raise HTTPException(409, f"该 SN 正在其他工位（{sn_running['station']}）测试中，等它结束再测")
+            # 多工位并行：执行器为每次运行起独立线程，这里限制全部工位 RUNNING 总数
+            # （含调试运行，它们同样占线程和硬件）。检查与下面的 INSERT 同事务，并发提交不会挤破上限。
+            max_parallel = _effective_max_parallel()
+            running_count = connection.execute(
+                "SELECT COUNT(*) AS count FROM test_runs WHERE status = 'RUNNING'"
+            ).fetchone()["count"]
+            if running_count >= max_parallel:
+                raise HTTPException(
+                    409,
+                    f"已达最大并行测试数（{running_count}/{max_parallel}），等一台测完再开始，"
+                    "或让管理员在系统设置→工位策略里调高上限",
+                )
+            if debug_run:
+                # 调试运行全局只允许一个：调试状态接口按单个运行设计，且暂停时长不可控，
+                # 并行的多个调试互相不知道对方停在哪里，排查起来混乱
+                other_debug = connection.execute(
+                    "SELECT sn FROM test_runs WHERE status = 'RUNNING' AND debug = 1 AND id != ? LIMIT 1", (run_id,)
+                ).fetchone()
+                if other_debug is not None:
+                    raise HTTPException(409, f"已有调试运行在进行（{other_debug['sn']}），请先结束它再开始新的调试")
             existing_product = connection.execute(
                 "SELECT product_model FROM products WHERE sn = ?", (sn,)
             ).fetchone()
@@ -1862,12 +1914,15 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/test-runs/active")
-def active_run() -> dict[str, Any] | None:
-    """当前活动运行（页面刷新后恢复执行台状态用）；调试运行不在执行台恢复，无则返回 null。"""
-    row = database.one(
-        "SELECT id FROM test_runs WHERE status = 'RUNNING' AND debug = 0 ORDER BY started_at DESC LIMIT 1"
+def active_runs() -> list[dict[str, Any]]:
+    """全部活动正式运行（多工位可并行，执行台按自己选中的工位取用）；调试运行不在执行台恢复。
+
+    上限 50 条只是防御：正常运行数受工位数和工位策略的并行上限约束，远到不了这个数。
+    """
+    rows = database.all(
+        "SELECT id FROM test_runs WHERE status = 'RUNNING' AND debug = 0 ORDER BY started_at DESC LIMIT 50"
     )
-    return _run(row["id"]) if row else None
+    return [_run(row["id"]) for row in rows]
 
 
 # 必须注册在 /api/test-runs/{run_id} 前面：否则 "debug-active" 会被当成运行 ID 去查

@@ -146,6 +146,7 @@ data_dir = "/var/lib/testsystem"   # 相对路径按配置文件所在目录算
 
 [security]
 secure_cookie = false      # 通过 HTTPS 访问时改 true
+login_hints = true         # 跨网段 / 非可信网络部署时改 false（登录页不再提示初始账号）
 
 [log]
 level = "info"             # debug / info / warning / error
@@ -157,6 +158,7 @@ level = "info"             # debug / info / warning / error
 | `server.port` | `TESTSYSTEM_PORT` | `--port` | `8000` | 端口 |
 | `paths.data_dir` | `TESTSYSTEM_DATA_DIR` | `--data-dir` | 程序目录下的 `data/` | 数据目录 |
 | `security.secure_cookie` | `TESTSYSTEM_SECURE_COOKIE` | — | `false` | 会话 Cookie 加 Secure 标记 |
+| `security.login_hints` | `TESTSYSTEM_LOGIN_HINTS` | — | `true` | 登录页“初始账号”快捷提示；跨网段部署建议关（提示接口免登录、含初始密码明文） |
 | `log.level` | — | `--log-level` | `info` | 日志级别 |
 | — | `TESTSYSTEM_CONFIG` | `--config` | — | 指定配置文件 |
 | — | `TESTSYSTEM_ADMIN_PASSWORD` | — | `admin123` | 首次建库时的管理员密码 |
@@ -193,6 +195,13 @@ location / {
 
 这时把 `server.host` 改成 `"127.0.0.1"`，只让反向代理访问服务。
 
+服务一旦暴露到本机之外的网络的**不可信网段**（跨厂区、公网入口等），再做两件事：
+
+1. 把 `security.login_hints` 改成 `false`：登录页“初始账号”快捷提示是免登录接口，会直接把仍在用初始密码的账号和密码明文回给浏览器，产线内网是便利设计，跨网段就是泄露面。
+2. 知道“服务器目录浏览”（固件登记、烧录工具路径选择用的文件选择器）已收紧为**仅管理员**可用；给普通账号分配的工程师 / 操作工功能里不包含它。
+
+反过来，同一受信产线内网里的多台电脑只是**各自用浏览器访问同一台服务器**：登录各自账号（多台电脑共用同一个操作工账号也没问题），在执行台选好自己的工位——工位会记住在这台电脑上（下次打开自动选中），不同工位的测试互不阻塞，同时最多测几台由工位策略的「最大并行测试数」控制。
+
 ## 七、备份、恢复与搬到另一台机器
 
 - **整库备份与恢复**：“系统设置 → 数据备份”里手动备份或设自动备份，得到含数据库和固件仓的 zip。恢复前先停止服务，再执行 `testsystem --restore <备份文件.zip>`：Windows 是 `testsystem\testsystem.exe --restore <备份文件.zip>`；Linux 先 `systemctl stop testsystem`，再 `sudo -u testsystem /opt/testsystem/testsystem/testsystem --restore <备份文件.zip>`（要用服务用户执行，恢复出来的文件才归它所有），然后 `systemctl start testsystem`。恢复前的数据会挪到数据目录的 `restore-previous/` 下，不会丢。恢复后所有账号要重新登录。
@@ -201,4 +210,4 @@ location / {
 
 ## 八、以后的架构：中心服务器 + 多工位机（尚未实现）
 
-目标是服务器统一管理流程、报告和 MES 对接，各工位机本地执行测试并把结果上报。这次没有做这部分，需要单独设计（哪些数据下行 / 上行、离线时怎么缓存、冲突怎么处理）。目前已就绪的基础：配置和数据目录可以完全放在程序之外（服务器部署不依赖程序目录）；流程可以用文件在服务器和工位机之间迁移。
+一台服务器的**多工位并行**已经实现：各工位电脑用浏览器访问同一台服务器，各自选工位同时测试（见第六节的说明）。还没有做的是“中心服务器统一管理流程、报告和 MES 对接、各工位机本地执行测试并上报结果”的**分机部署**架构——硬件必须接在执行测试的那台机器上，所以服务器放到云端时工厂里的机器够不着串口，这部分需要单独设计（哪些数据下行 / 上行、离线时怎么缓存、冲突怎么处理）。目前已就绪的基础：配置和数据目录可以完全放在程序之外（服务器部署不依赖程序目录）；流程可以用文件在服务器和工位机之间迁移。
