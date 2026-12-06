@@ -78,6 +78,9 @@ npm run build      # 先类型检查再打包，输出到 src/testsystem/static/
 
 ## 3. 代码地图（改哪里先看这里）
 
+> 项目根目录下每个文件/文件夹（含 `data/`、`build/` 这些不进 git 的）逐个说明，
+> 见 [PyCharm 指南第 9 节](PYCHARM.md)。
+
 ### 后端（Python，全在 `src/testsystem/`）
 
 按"改动频率"排序，★越多越常改：

@@ -107,7 +107,48 @@
 | 断点在老化通道里不停 | 老化通道是独立子进程，主进程断点管不到它；老化问题先看通道报错和服务日志 |
 | Commit 时列出 `.zcode/` 下的文件 | 已在 .gitignore；若还看到说明该文件此前被跟踪过，`git rm --cached` 一次即可 |
 
-## 9. 在其他电脑上开发
+## 9. 项目根目录里每一项是什么（能不能删）
+
+按"会不会进 GitHub"分三类——这决定了删掉之后是"能重建"还是"真没了"。
+
+**第一类：源码与配置（进 GitHub，核心资产，跟着 git 走，别动）**
+
+| 项目 | 干什么 |
+| --- | --- |
+| `src/` | **全部源码**：`src/main.py` 启动入口；`src/testsystem/` 后端包（`app.py` 全部接口、`executor.py` 测试执行、`protocols.py` 通讯协议、`database.py` 数据库、`auth.py` 登录权限、`aging.py` 老化……）；`src/testsystem/frontend/` 前端源码；`src/testsystem/static/` 前端**构建产物**（页面实际从这里读） |
+| `tests/` | 452 个自动化测试（pytest），push 后 CI 跑的就是它们 |
+| `docs/` | 全部文档（API 参考、部署手册、新手指南、CI/CD、故障排查、路线图……） |
+| `packaging/` | 打包发版：`build.py` 构建脚本、`testsystem.spec`（PyInstaller 配置）、`linux/` systemd 安装、`windows/` 启动 .bat |
+| `.github/workflows/ci.yml` | CI/CD 流水线：push 自动检查、打 tag 自动出双平台发布包 |
+| `pyproject.toml` | Python 项目清单：依赖列表、版本号（与 `version.py` 同步）、入口命令 |
+| `uv.lock` | 依赖的精确版本锁——保证每台电脑装到的版本完全一致 |
+| `package.json` / `package-lock.json` | 前端依赖清单（npm） |
+| `tsconfig.json` / `vite.config.ts` | TypeScript 配置 / 前端构建配置（产物进 `static/`） |
+| `.gitignore` / `.gitattributes` | 哪些文件不进 git / 换行符规则 |
+| `README.md` | 项目总览 + 文档索引 |
+
+**第二类：工具自动生成（不进 GitHub，删了能用命令重建）**
+
+| 项目 | 干什么 | 重建命令 |
+| --- | --- | --- |
+| `.venv/` | Python 虚拟环境（依赖装在这） | `uv sync --extra hardware` |
+| `node_modules/` | 前端依赖 | `npm ci` |
+| `build/` / `dist/` | PyInstaller 打包的中间产物 / 发布包 | 重新打包（[部署手册第二节](DEPLOY.md)） |
+| `.pytest_cache/` | pytest 缓存 | 自动 |
+| `.idea/` | **PyCharm 项目配置**（解释器路径、窗口布局） | PyCharm 重新配置（第 2 节） |
+| `.zcode/` | ZCode 工具目录 | 与项目无关 |
+
+**第三类：运行数据与手写脚本（不进 GitHub，删了找不回来）**
+
+| 项目 | 干什么 |
+| --- | --- |
+| `data/` | **运行数据**：`testsystem.db`（数据库——测试报告、SN、账号全在这）、`firmware/` 固件仓、`backups/` 备份、`logs/` 服务日志；还有你自己写的台架调试脚本（`carvera_com5_*.py` 等，这些没进 git，只存在这台电脑） |
+| `.python-version` | uv 记录的 Python 版本（3.12） |
+| `.git/` | git 仓库本体（全部历史）——**绝对不能删** |
+
+一句话：第一类跟着 git 走，任何电脑 clone 下来都有；第二类是各台电脑自己的"工作台面"，命令能重建；第三类是这台电脑独有的数据，`data/` 要备份好（系统设置里的自动备份只备份数据库和固件仓，`data/` 里你手写的脚本要自己留档）。
+
+## 10. 在其他电脑上开发
 
 **CI/CD 不需要在电脑上做任何配置**——检查和发版都在 GitHub 侧自动完成：push 到 `main`/`test` 自动触发检查，任何一台电脑打 `v*` 标签都会出双平台发布包。新电脑只负责写代码和 push：
 
