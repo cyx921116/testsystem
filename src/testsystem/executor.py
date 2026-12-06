@@ -522,12 +522,16 @@ class TestExecutor:
     # ---- 人工交互（confirm/input 动作）：运行暂停，等员工在页面上确认或输入 ----
 
     def interaction_states(self, run_id: str) -> list[dict[str, Any]]:
-        """某次运行当前待处理的人工交互列表（进运行详情载荷，前端轮询后弹窗）。"""
+        """某次运行当前待处理的人工交互列表（进运行详情载荷，前端轮询后弹窗）。
+
+        已被执行线程取走命令的（员工刚点了确认 / 输入）不再列出：摘除登记与取命令之间
+        只差几条指令，但轮询恰好落在这条缝里的话，刚处理过的弹窗会在下一帧里再闪一次。
+        """
         with self._interaction_lock:
             return [
                 dict(interaction.request)
                 for interaction in self.interactions.values()
-                if interaction.request["run_id"] == run_id
+                if not interaction.closed and interaction.request["run_id"] == run_id
             ]
 
     def interaction_response(self, run_id: str, interaction_id: str, action: str, value: Any) -> tuple[str, str]:

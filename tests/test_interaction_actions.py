@@ -119,6 +119,15 @@ def wait_for_next_interaction(client: TestClient, run_id: str, previous_id: str)
     raise AssertionError(f"运行未登记新的人工交互弹窗：{run}")
 
 
+def next_popup(client: TestClient, run_id: str, previous_id: str) -> dict:
+    """等下一个弹窗并返回它。按交互 ID 区分：上一次刚受理的那一条在收尾前可能还列在运行详情里，
+    慢机器上不能靠“列表非空”判断新一轮弹窗已经出来（否则会把旧弹窗再提交一次，吃到 409）。"""
+    return next(
+        item for item in wait_for_next_interaction(client, run_id, previous_id)["interactions"]
+        if item["id"] != previous_id
+    )
+
+
 def wait_run_finished(client: TestClient, run_id: str) -> dict:
     deadline = time.monotonic() + 10
     run = get_run(client, run_id)
@@ -447,15 +456,15 @@ def test_popup_message_renders_variables(admin: TestClient) -> None:
     popup = wait_for_interaction(admin, run["id"])["interactions"][0]
     assert popup["message"] == "电压 12.3 V，请对照仪表确认；产品 SN-INTER-0010"
     assert respond(admin, run["id"], popup, "confirm").status_code == 200
-    popup = wait_for_next_interaction(admin, run["id"], popup["id"])["interactions"][0]
+    popup = next_popup(admin, run["id"], popup["id"])
     assert popup["kind"] == "input"
     assert popup["message"] == "请输入校准值（参考 ${missing_var}）"
     assert respond(admin, run["id"], popup, "input", 5).status_code == 200
-    popup = wait_for_next_interaction(admin, run["id"], popup["id"])["interactions"][0]
+    popup = next_popup(admin, run["id"], popup["id"])
     assert popup["kind"] == "confirm"
     assert popup["message"] == "校准值 5 已写入，请确认"  # 整数输入替换后还是 5，不是 5.0
     assert respond(admin, run["id"], popup, "confirm").status_code == 200
-    popup = wait_for_next_interaction(admin, run["id"], popup["id"])["interactions"][0]
+    popup = next_popup(admin, run["id"], popup["id"])
     assert popup["item_path"] == "only_confirm"
     assert respond(admin, run["id"], popup, "confirm").status_code == 200
     run = wait_run_finished(admin, run["id"])
@@ -547,9 +556,11 @@ def test_v2_control_flow_pauses_on_interaction_in_loop(admin: TestClient) -> Non
     }
     script_id = create_script(admin, definition)
     run = start_run(admin, script_id, "SN-INTER-0100")
-    seen_ids = []
+    seen_ids: list[str] = []
+    previous_id = ""
     for value in (1.0, 2.5):
-        popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+        popup = next_popup(admin, run["id"], previous_id)
+        previous_id = popup["id"]
         seen_ids.append(popup["id"])
         assert popup["kind"] == "input" and popup["item_path"].endswith("/cal")
         assert respond(admin, run["id"], popup, "input", value).status_code == 200
@@ -593,9 +604,10 @@ def test_parallel_abort_stops_sibling_branches(admin: TestClient) -> None:
     assert run["error"] == "操作员终止了测试"
     assert run["interactions"] == []
     by_name = {item["name"]: item for item in run["items"]}
+    # 两个测试项终止时都已开始执行（慢分支正卡在 sleep 里）：都记“终止”，而不是“未执行”
     assert by_name["快分支确认"]["message"] == "操作员终止测试（人工确认/输入弹窗）"
     assert by_name["慢分支确认"]["status"] == "FAIL"
-    assert by_name["慢分支确认"]["message"] == "操作员终止测试，本项未执行" or "终止" in by_name["慢分支确认"]["message"]
+    assert by_name["慢分支确认"]["message"] == "操作员终止测试（人工确认/输入弹窗）"
     assert app_module.executor.aborted_runs == set()  # 运行收尾后终止标记清掉，不影响同一执行器的下一次运行
 
 
