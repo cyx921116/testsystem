@@ -13,6 +13,7 @@
 - [控制流与图形编辑器开发说明](docs/CONTROL_FLOW.md)：条件、并行、循环、子流程、v2 JSON、执行语义和前端构建。
 - [固件烧录框架开发说明](docs/FIRMWARE_FLASH.md)：固件仓、烧录后端、烧录记录和接入主系统的路线。
 - [Git 与 GitHub 配置指南](docs/GIT_GITHUB.md)：Windows 环境、提交身份、登录授权、创建仓库、推送和常见问题。
+- [PyCharm 开发环境指南](docs/PYCHARM.md)：解释器配置、运行/调试/测试、前端构建、PyCharm 里的 Git 操作与日常工作流。
 - [故障排查手册](docs/TROUBLESHOOTING.md)：按现象查的排错手册——启动、登录、测试执行（含多工位并行冲突）、老化、硬件、前端、网络与数据备份。
 - [CI/CD 与版本管理](docs/CI_CD.md)：push 自动检查、打 tag 自动出双平台发布包；分支约定、版本号三处同步、发版步骤。
 - [路线图](docs/ROADMAP.md)：现状能力边界与规划预留——数据库中心化（共库分机）、中心服务器 + 工位机边缘执行、小项积压。
