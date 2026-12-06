@@ -232,9 +232,9 @@ def test_local_files_browse(admin: TestClient, tmp_path) -> None:
     # 上级目录导航
     parent = admin.get("/api/local-files", params={"path": data["parent"]})
     assert parent.status_code == 200
-    # 空路径：盘符（Windows）或根目录（POSIX）
+    # 空路径：盘符（Windows）或根目录（POSIX）。根下有什么条目是系统相关（POSIX 根下可能混有普通文件），只断言非空
     roots = admin.get("/api/local-files").json()
-    assert roots["entries"] and all(entry["directory"] for entry in roots["entries"])
+    assert roots["entries"]
     # 不存在的目录 422
     assert admin.get("/api/local-files", params={"path": str(tmp_path / "ghost")}).status_code == 422
     # 文件路径不是目录同样 422

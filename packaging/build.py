@@ -145,7 +145,8 @@ def assemble(version: str, tag: str) -> Path:
     else:
         for name in LINUX_FILES:
             copy_text(PACKAGING / "linux" / name, release / name, "\n")
-            (release / name).chmod(0o755)
+            # 只有 shell 脚本可执行；systemd 单元文件带可执行位是权限过宽（CI 的打包测试会拦）
+            (release / name).chmod(0o755 if name.endswith(".sh") else 0o644)
         (release / "testsystem" / "testsystem").chmod(0o755)
     return release
 
@@ -162,9 +163,14 @@ def archive(release: Path, tag: str) -> Path:
     target = Path(f"{release}.tar.gz")
 
     def normalize(info: tarfile.TarInfo) -> tarfile.TarInfo:
-        # 压缩包里的权限与构建机器无关：目录和可执行文件 755，其余 644；属主统一为 root
+        # 压缩包里的权限与构建机器无关：目录和可执行文件 755，其余 644；属主统一为 root。
+        # .service 单元文件固定 644：构建机的磁盘执行位（哪怕误设）不许带进包里
+        service = info.name.endswith(".service")
         executable = info.name.endswith("/testsystem/testsystem") or info.name.endswith(".sh")
-        info.mode = 0o755 if (info.isdir() or executable or info.mode & 0o111) else 0o644
+        if service:
+            info.mode = 0o644
+        else:
+            info.mode = 0o755 if (info.isdir() or executable or info.mode & 0o111) else 0o644
         info.uid = info.gid = 0
         info.uname = info.gname = "root"
         return info

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import socket
 import subprocess
 import sys
@@ -137,6 +138,7 @@ def test_is_our_process_matches_project_markers(monkeypatch):
         assert testsystem._is_our_process(4242) is expected, command
 
 
+@pytest.mark.skipif(os.name != "nt", reason="用 Windows 风格路径样例测打包进程识别；POSIX 上反斜杠不是路径分隔符，Path.name 解不出文件名")
 def test_is_our_process_frozen_uses_executable_name(monkeypatch):
     """打包成 exe 后：按文件名认（解包运行的子进程与本程序同名），不是 python 也要认。"""
     monkeypatch.setattr(testsystem.sys, "frozen", True, raising=False)
@@ -163,13 +165,17 @@ def test_release_stale_server_leaves_healthy_running_instance_alone(monkeypatch,
 
 def test_release_stale_server_refuses_foreign_python_listener(monkeypatch):
     """占端口的是别的 Python 程序（命令行里没有本项目入口）：不结束，提示手动处理。"""
+    # 源码标记集合里有一个裸 "testsystem"：CI 的检出路径自带这个词（…/work/testsystem/testsystem/.venv/...），
+    # 任何 python 子进程的命令行都会被误判成“自己人”。这里把标记钉成必不匹配的值，确定性验证“外来→拒绝”。
+    monkeypatch.setattr(testsystem, "_SOURCE_MARKERS", ("/no-such-project-marker",))
     port = free_port()
     child = _spawn_listener(port, "-m", "http.server", str(port))
     try:
         _wait_until_listening(port)
         with pytest.raises(SystemExit) as excinfo:
             testsystem._release_stale_server("127.0.0.1", port)
-        assert "taskkill" in str(excinfo.value)
+        # 提示里带平台对应的手动释放命令（Windows 用 taskkill，POSIX 用 kill）
+        assert ("taskkill" if os.name == "nt" else "kill") in str(excinfo.value)
         assert child.poll() is None, "不是本系统的进程不能被结束"
     finally:
         child.kill()

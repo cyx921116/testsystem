@@ -407,7 +407,10 @@ def test_channel_runs_in_its_own_process_and_records_cycles(admin: TestClient) -
     assert 0 < done["elapsed_s"] < 60 and done["values"] == {"voltage": 12.3, "temp": 41.5}
     assert done["stats"]["voltage"] == {"min": 12.3, "max": 12.3, "avg": 12.3, "count": 3}
     assert [item["status"] for item in done["steps"]] == ["PASS", "PASS"]
-    # 子进程确实退出了，没有残留
+    # 子进程确实退出了，没有残留（通道状态先翻转，OS 进程退出有个小滞后窗口）
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and _pid_alive(running["pid"]):
+        time.sleep(0.05)
     assert not _pid_alive(running["pid"])
 
     cycles = admin.get(f"/api/aging/jobs/{job_id}/channels/1/cycles").json()
@@ -436,10 +439,17 @@ def test_stop_is_prompt_and_channel_resumes_where_it_stopped(admin: TestClient) 
     time.sleep(0.4)  # 进到 sleep 动作里再停：停止不必等 sleep 睡完
     stop_at = time.monotonic()
     stopped = admin.post(f"/api/aging/jobs/{job_id}/channels/1/stop")
-    assert stopped.status_code == 200 and channel(admin, job_id, 1)["stopping"] is True
+    assert stopped.status_code == 200
+    # stopping 是瞬态标志：子进程确认快时下一次查询已经是 STOPPED，两种状态都算“停止已受理”
+    after_stop = channel(admin, job_id, 1)
+    assert after_stop["stopping"] is True or after_stop["status"] == "STOPPED", after_stop
     done = wait_channel(admin, job_id, finished, timeout=20)
     assert time.monotonic() - stop_at < 4, "停止应在 sleep 中途生效，而不是等测试项超时"
     assert done["status"] == "STOPPED" and done["last_message"] == "手动停止"
+    # 通道状态先于 OS 进程退出：进程真正消失要等收尾，慢机上有一个小窗口
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and _pid_alive(pid):
+        time.sleep(0.05)
     assert done["cycle_count"] == 0 and not _pid_alive(pid)
     cycles = admin.get(f"/api/aging/jobs/{job_id}/channels/1/cycles").json()
     assert cycles["total"] == 1 and cycles["items"][0]["status"] == "STOPPED"
