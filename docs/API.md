@@ -438,6 +438,32 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 
 **没有新增数据表**，`aging_channels` 补了 `script_id` / `script_name` / `script_version` / `flow_json` 四列（服务启动时自动补，不需要手工迁移）。
 
+## 19. 0.7.0 的改动（相对提交 `1fc8af6`）
+
+0.7.0 相对 0.6.0（合并提交 `1fc8af6`，2026-12-08）新增 5 组接口、改动 2 组已有接口，另有烧录后端目录与权限模型扩容。来历和升级注意事项见[变更记录](CHANGELOG.md)。
+
+**新增接口**（每组接口的字段、权限与错误码以第 4 / 7 节的表格为准，这里只列清单）
+
+- 烧录通道：`GET|PUT /api/flasher/profiles`（读取放宽给烧录台与流程编排；保存同步旧 `flasher` 键）
+- 本机串口：`GET /api/serial-ports`（烧录通道 / 通讯配置 / 手动控制的串口下拉）
+- 烧录台任务：`POST /api/flash-jobs`（批量提交）、`GET /api/flash-jobs/active`（轮询进度）、`GET /api/flash-jobs`（历史）、`POST /api/flash-jobs/{job_id}/cancel`（只取消排队中的）
+- 流程：`POST /api/scripts/{script_id}/disable`（停用，原 `DELETE` 的语义拆分）、`DELETE /api/firmware/{name}`（删除固件，被启用流程引用时 409）
+
+**行为有变化的已有接口**
+
+| 接口 | 变化 |
+| --- | --- |
+| `DELETE /api/scripts/{script_id}` | 语义从“停用”改为“**删除**”：从流程库移除（`deleted_at` 标记），列表不再返回；被进行中的老化任务引用时 409。停用改调 `POST /api/scripts/{script_id}/disable` |
+| `GET /api/scripts` | 已删除的流程不再出现在列表里 |
+
+**数据与依赖**
+
+- `scripts` 表补 `deleted_at` 列（服务启动自动迁移）；settings 表新增 `flasher_profiles`（旧 `flasher` 键自动迁移成 `default` 通道）与 `flasher_profiles` 相关的 `flash_job_parallel` 设置项。
+- 权限模型新增功能键 `flash`（烧录台），工程师默认功能包含；`/api/firmware`、`/api/flasher/profiles`、`/api/serial-ports` 的 GET 对 `flash` / `scripts` 放宽（见第 1.2 节表）。
+- hardware 可选依赖新增 `esptool>=4.7,<5` 与 `pyocd>=0.36,<1`。
+
+---
+
 ## 18. 0.6.0 的改动（相对提交 `2db834f`）
 
 0.6.0 相对 0.5.0 变更记录定稿的提交 `2db834f`（2026-12-07）没有新增接口，3 组已有接口的行为有变化。来历和升级注意事项见[变更记录](CHANGELOG.md)，这里只列接口层面的对照，方便对接时逐条核对。

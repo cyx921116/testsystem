@@ -6,6 +6,36 @@
 
 ---
 
+## 0.7.0（2026-12-08）
+
+包含 0.6.0 发版（提交 `2db834f`，2026-12-07）之后的全部改动：多芯片固件烧录扩展（STM32 / LPC1768 / ESP32 / SWD / 峰岹 FU68xx / CC2530）、烧录台多工位并行手动烧录、测试流程与固件的删除功能、画布偶发空白修复。接口层面的逐条对照见[接口参考第 19 节](API.md#19-070-的改动相对提交-1fc8af6)。
+
+### 新增
+
+**业务功能**
+
+- **烧录台**（新页面，独立功能键 `flash`，权限管理可单独分配）：按烧录通道批量提交手动烧录任务——每行一台目标（通道 + 固件 + 可选 SN），多工位并行执行（上限 `flash_job_parallel`，默认 4），逐任务实时进度（写库节流 + 页面轮询），排队中的任务可取消；服务重启把中断任务标失败；完成的任务写 `flash_records`（`run_id` 空、`item_path` 为 `flash-job:<id>`），与流程烧录共用 SN 追溯。烧录通道（`flasher_profiles`）在固件烧录页维护：名字 + 后端 + 连接参数，多工位一条通道、同一通道同时只烧一台。
+- **多芯片烧录后端**（flashers 子包，全带虚拟芯片端到端测试）：STM32 串口 ISP（AN3155：同步/扩展擦除回退标准/256B 分块写/回读校验/Go，DTR-RTS 自动复位与读保护解除）；LPC17xx 串口 ISP（UM10360：自动波特率/解锁/扇区擦除/4KB uuencode 写入（20 行校验和 + RESEND 重发）/回读校验——CRP 芯片按“无法校验”处理不算失败）；ESP32（esptool 库：stub 压缩写、片上 MD5 校验、硬复位，Flash 加密防砖保护，单文件整包）；SWD（pyOCD：CMSIS-DAP/ST-Link/J-Link 探针，内置 STM32F1/LPC1768，后端自行回读校验）；峰岹 ForgeWriter（FU68xx/FU6861L：封装官方工具静默命令行，翻译 `0xFF0000` 系退出码，失败附 Result.log 尾部，工具整目录入库自动加载）；CC2530 走 external_tool 配方 + vendor 携带 TI Flash Programmer 1.12.8 安装器。
+- **vendor 入库外部工具**：峰岹 ForgeWriter 整目录（通道 `tool_path` 留空自动加载）、SEGGER J-Link 安装器、TI Flash Programmer 安装器、ST-Link 驱动安装器（ST-LINK Utility）——构建脚本把 `vendor/` 打进 Windows 发布包，工位解包后按需双击装驱动即可，无需再从官网下载。
+- **固件仓删除**（`DELETE /api/firmware/{name}`）：清单条目与文件一并删除；被启用中的流程按名引用时拒绝（409 列出流程名）；历史烧录记录存快照不受影响。
+- **测试流程删除**（`DELETE /api/scripts/{id}`）：从流程库移除（`scripts` 补 `deleted_at` 列，服务启动自动迁移）；被进行中的老化任务引用时拒绝（409）；历史运行与报告保留脚本快照。原“停用”拆分为 `POST /api/scripts/{id}/disable`，两者在页面上是独立按钮。
+- **烧录台独立功能键**：权限管理里可单独分配“烧录台”（`flash`），不再与“固件烧录”捆绑；工程师默认功能包含。流程编排读通道配置的接口对流程编排功能开放（编辑器的通道下拉）。
+
+**修复**
+
+- 画布偶发空白：切流程 / 增删节点后 dagre 位置整体挪动但视口不动，节点全在可视区外——现在结构变化时自动重新 fitView（纯内容编辑不跳视野）。
+- LPC uuencode 编码用按位或代替加法导致数据错位（`32|48` 丢 32 位）；ESP32 固件非 4 字节对齐时 MD5 回读必失败；`Database.execute` 返回值误当 lastrowid 用导致烧录台任务 ID 错乱（新增 `Database.insert`）。
+
+### 升级注意
+
+- `scripts` 表补 `deleted_at` 列，服务启动自动补，不需要手工迁移。
+- `DELETE /api/scripts/{id}` 的语义从“停用”变成“删除”：原来对接这个接口做停用的脚本要改调 `POST /api/scripts/{id}/disable`。
+- hardware 可选依赖新增 `esptool`（锁 4.x）与 `pyocd`：源码运行记得 `uv sync --extra hardware`；发布包已自带。
+- 峰岹烧录的工位要启用 .NET Framework 3.5+（Win10/11 可选功能）；ST-Link 探针的驱动安装器在发布包 `vendor/st_link/`。
+- 生产环境的 `flasher` 全局配置键升级后自动迁移成名为 `default` 的烧录通道；旧 `PUT /api/flasher/config` 接口保留并同步默认通道。
+
+---
+
 ## 0.6.0（2026-12-07）
 
 包含 0.5.0 发版（提交 `2db834f`，2026-12-07）之后的全部改动：MES 主数据的「模拟数据」开关。接口层面的逐条对照见[接口参考第 18 节](API.md#18-060-的改动相对提交-2db834f)。
