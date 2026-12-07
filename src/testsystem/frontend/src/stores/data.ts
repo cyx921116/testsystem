@@ -19,6 +19,8 @@ export const data = reactive({
     productsSync: null as string | null,
     stationsSync: null as string | null,
     mode: "simulator",
+    /** 模拟数据开关（master_data.simulator_enabled）：关闭后模拟器不能同步、同步来的数据已清掉 */
+    simulatorEnabled: true,
   },
   settings: null as StationSettings | null,
   firmware: [] as FirmwareItem[],
@@ -61,14 +63,15 @@ export async function loadScripts() {
 export async function loadMasterData() {
   try {
     const [products, stations] = await Promise.all([
-      api<{ items: MasterItem[]; last_sync: string | null; mode?: string }>("/api/mes/products"),
-      api<{ items: MasterItem[]; last_sync: string | null; mode?: string }>("/api/mes/stations"),
+      api<{ items: MasterItem[]; last_sync: string | null; mode?: string; simulator_enabled?: boolean }>("/api/mes/products"),
+      api<{ items: MasterItem[]; last_sync: string | null; mode?: string; simulator_enabled?: boolean }>("/api/mes/stations"),
     ]);
     data.master.products = products.items;
     data.master.stations = stations.items;
     data.master.productsSync = products.last_sync;
     data.master.stationsSync = stations.last_sync;
     data.master.mode = products.mode || "simulator";
+    data.master.simulatorEnabled = products.simulator_enabled !== false;
   } catch (error) {
     toast((error as Error).message, "error");
   }

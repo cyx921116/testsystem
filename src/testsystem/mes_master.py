@@ -4,6 +4,9 @@ MES 是产品与工站编号的权威来源，本地缓存于 mes_products / mes
 - 同步（sync）：simulator 模式用内置示例数据（SIMULATOR_PRODUCTS/STATIONS），
   http 模式按 MES 配置（地址、列表路径、字段映射）拉取；以 code 为准 upsert，
   MES 响应中消失的行自动停用，本地添加的行不受同步影响；
+  每行记录同步时的模式（sync_mode），供“关闭模拟数据”精确清理；
+- 模拟数据开关（master_data.simulator_enabled，默认开）：关闭后模拟器不能再同步，
+  已同步的模拟行由保存配置时清掉（本地行与 HTTP 同步的行不动），重新打开再同步即可灌回；
 - 本地维护：本地行可增删改，MES 行只能启用/停用（权威数据不可本地篡改）；
 - 主数据为空时脚本绑定保持自由文本模式，便于 demo 与离线使用。
 """
@@ -109,6 +112,10 @@ class MESMasterData:
         master = mes.get("master_data")
         return master if isinstance(master, dict) else {}
 
+    def simulator_enabled(self) -> bool:
+        """模拟数据开关（master_data.simulator_enabled，默认开）：关闭后模拟器不能同步，已同步的模拟行清掉。"""
+        return self.master_config().get("simulator_enabled") is not False
+
     @staticmethod
     def _require_entity(entity: str) -> None:
         """实体白名单校验：只允许 products / stations，防注入拼表名。"""
@@ -124,10 +131,14 @@ class MESMasterData:
         return {entity: self._sync_entity(entity) for entity in entities}
 
     def _sync_entity(self, entity: str) -> dict[str, Any]:
-        """同步单个实体：按 code upsert MES 行，响应中消失的 MES 行停用（本地行不动）。"""
+        """同步单个实体：按 code upsert MES 行，响应中消失的 MES 行停用（本地行不动）。
+
+        每行记下当时的主数据模式（sync_mode）：关闭模拟数据时按它清掉模拟器同步的行。
+        """
         config = self.master_config().get(entity) or {}
         if config.get("enabled", True) is False:
             raise MESMasterError(f"{entity} 同步未启用，请先在 MES 配置中开启")
+        mode = self.master_mode()
         items = self._fetch_items(entity, config)
         now = utc_now()
         added = updated = disabled = 0
@@ -144,18 +155,18 @@ class MESMasterData:
                 raw = item.get("raw")
                 raw_json = json_dumps(raw if isinstance(raw, (dict, list)) else item)
                 cursor = connection.execute(
-                    f"UPDATE mes_{entity} SET {assignments}, source = 'mes', enabled = 1, "
+                    f"UPDATE mes_{entity} SET {assignments}, source = 'mes', enabled = 1, sync_mode = ?, "
                     "raw_json = ?, synced_at = ?, updated_at = ? WHERE code = ?",
-                    (*values, raw_json, now, now, code),
+                    (*values, mode, raw_json, now, now, code),
                 )
                 if cursor.rowcount:
                     updated += 1
                     continue
                 placeholders = ", ".join("?" * len(fields))
                 connection.execute(
-                    f"INSERT INTO mes_{entity}(code, {', '.join(fields[1:])}, source, enabled, raw_json, "
-                    f"synced_at, created_at, updated_at) VALUES ({placeholders}, 'mes', 1, ?, ?, ?, ?)",
-                    (code, *values, raw_json, now, now, now),
+                    f"INSERT INTO mes_{entity}(code, {', '.join(fields[1:])}, source, enabled, sync_mode, raw_json, "
+                    f"synced_at, created_at, updated_at) VALUES ({placeholders}, 'mes', 1, ?, ?, ?, ?, ?)",
+                    (code, *values, mode, raw_json, now, now, now),
                 )
                 added += 1
             stale = connection.execute(
@@ -170,10 +181,18 @@ class MESMasterData:
                     )
         return {"total": len(seen), "added": added, "updated": updated, "disabled": disabled, "synced_at": now}
 
+    def master_mode(self) -> str:
+        """当前主数据模式：simulator / http（缺省按 simulator）。"""
+        return str(self.master_config().get("mode", "simulator")).strip().lower()
+
     def _fetch_items(self, entity: str, config: dict[str, Any]) -> list[dict[str, Any]]:
-        """按主数据模式取数：simulator 返回内置示例，http 走真实接口。"""
-        mode = str(self.master_config().get("mode", "simulator")).strip().lower()
+        """按主数据模式取数：simulator 返回内置示例（模拟数据关闭时拒绝），http 走真实接口。"""
+        mode = self.master_mode()
         if mode == "simulator":
+            if not self.simulator_enabled():
+                raise MESMasterError(
+                    "模拟数据已关闭，无法从模拟器同步；请重新打开模拟数据，或改用 HTTP 接口拉取真实 MES"
+                )
             source = SIMULATOR_PRODUCTS if entity == "products" else SIMULATOR_STATIONS
             return [dict(item, raw=dict(item)) for item in source]
         if mode == "http":
@@ -235,16 +254,36 @@ class MESMasterData:
 
     # ------------------------------------------------------------------ 查询
     def list_items(self, entity: str, include_disabled: bool = True) -> dict[str, Any]:
-        """列出主数据（可按需隐藏停用行），附带数据模式与最近同步时间。"""
+        """列出主数据（可按需隐藏停用行），附带数据模式、模拟数据开关与最近同步时间。"""
         self._require_entity(entity)
         where = "" if include_disabled else "WHERE enabled = 1"
         rows = self.db.all(f"SELECT * FROM mes_{entity} {where} ORDER BY code")
         last_sync = self.db.one(f"SELECT MAX(synced_at) AS last FROM mes_{entity} WHERE source = 'mes'")["last"]
         return {
-            "mode": str(self.master_config().get("mode", "simulator")),
+            "mode": self.master_mode(),
+            "simulator_enabled": self.simulator_enabled(),
             "last_sync": last_sync,
             "items": [self._serialize(entity, row) for row in rows],
         }
+
+    def purge_simulator_rows(self) -> int:
+        """清掉模拟器同步来的产品/工站行（关闭模拟数据时调用），返回删除条数。
+
+        只删 source='mes' 的行，本地维护的数据不动；按 sync_mode 精确清理，另外
+        兜底 sync_mode 为空（升级前同步、还没回填来源）且当前模式是模拟器的行——
+        老库里这类行几乎都是模拟器灌的演示数据；已在用 HTTP 模式的老库不受影响。
+        """
+        mode = self.master_mode()
+        total = 0
+        with self.db.transaction() as connection:
+            for entity in ("products", "stations"):
+                cursor = connection.execute(
+                    f"DELETE FROM mes_{entity} WHERE source = 'mes' AND "
+                    "(sync_mode = 'simulator' OR (sync_mode = '' AND ? = 'simulator'))",
+                    (mode,),
+                )
+                total += cursor.rowcount
+        return total
 
     def get_item(self, entity: str, code: str) -> dict[str, Any]:
         """按编号取单条主数据；不存在抛 MESMasterMissingError（映射为 404）。"""

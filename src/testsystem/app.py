@@ -682,6 +682,9 @@ def _validate_mes_config(config: dict[str, Any]) -> None:
         raise HTTPException(422, "master_data 必须是 JSON 对象")
     if str(master.get("mode", "simulator")) not in {"simulator", "http"}:
         raise HTTPException(422, "master_data.mode 仅支持 simulator 或 http")
+    enabled = master.get("simulator_enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise HTTPException(422, "master_data.simulator_enabled 必须是布尔值")
     for entity in ("products", "stations"):
         entity_config = master.get(entity)
         if entity_config is None:
@@ -1574,10 +1577,18 @@ def get_mes_config() -> dict[str, Any]:
 
 @app.put("/api/mes/config")
 def save_mes_config(payload: ConfigPayload) -> dict[str, Any]:
-    """保存 MES 配置（先整体校验，含 master_data 段）。"""
+    """保存 MES 配置（先整体校验，含 master_data 段）。
+
+    关闭模拟数据（master_data.simulator_enabled = false）时顺带清掉模拟器同步来的
+    产品/工站行（本地数据与 HTTP 同步的数据不动），返回值带清理条数 purged_simulator。
+    """
     _validate_mes_config(payload.config)
     database.save_setting("mes", payload.config)
-    return payload.config
+    purged = 0
+    master = payload.config.get("master_data")
+    if isinstance(master, dict) and master.get("simulator_enabled") is False:
+        purged = MESMasterData(database).purge_simulator_rows()
+    return {**payload.config, "purged_simulator": purged}
 
 
 @app.get("/api/mes/preview")

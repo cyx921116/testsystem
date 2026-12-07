@@ -152,12 +152,12 @@
 | --- | --- | --- | --- | --- |
 | GET | `/api/settings` | 登录即可 | → 设置对象（12 个字段，见下） | 401 |
 | PUT | `/api/settings` | 管理员 | 设置对象里**要改的字段**（支持部分更新）→ 更新后的设置对象 | 422 取值越界 / `SN 正则表达式无效：…` / 正则有灾难性回溯风险 |
-| GET | `/api/mes/config` | MES 集成 | → `{endpoint, method, timeout_seconds, headers, idempotency_header, payload_mode, payload_mapping, master_data: {mode, products: {url, method, headers, items_path, field_map, enabled}, stations: {…}}}` | 401 / 403 |
-| PUT | `/api/mes/config` | MES 集成 | `{config: 同上结构}` → 保存后的配置 | 422 地址 / 方法 / 超时 / 报文模式不合法 |
+| GET | `/api/mes/config` | MES 集成 | → `{endpoint, method, timeout_seconds, headers, idempotency_header, payload_mode, payload_mapping, master_data: {mode, simulator_enabled, products: {url, method, headers, items_path, field_map, enabled}, stations: {…}}}` | 401 / 403 |
+| PUT | `/api/mes/config` | MES 集成 | `{config: 同上结构}` → 保存后的配置 + `purged_simulator`（关闭模拟数据时清掉的模拟同步行条数，未清理为 0）。`master_data.simulator_enabled`（默认 true）关闭后模拟器不能同步，保存时自动清掉模拟器同步来的产品/工站行（本地行与 HTTP 同步行不动） | 422 地址 / 方法 / 超时 / 报文模式不合法 / `simulator_enabled 必须是布尔值` |
 | GET | `/api/mes/preview` | MES 集成 | → `{event, idempotencyKey, data: 报告}`。用最新一份报告（没有就用内置示例）渲染，不发送 | — |
-| GET | `/api/mes/products` | 登录即可 | `?include_disabled=`（默认 true）→ `{mode, last_sync, items: 产品[]}` | 401 |
-| GET | `/api/mes/stations` | 登录即可 | `?include_disabled=` → `{mode, last_sync, items: 工站[]}` | 401 |
-| POST | `/api/mes/sync` | MES 集成 | `{target?: "products"\|"stations"\|"both"}`（默认 both）→ `{products: {total, added, updated, disabled, synced_at}, stations: {…}}`。只同步一项时只有那一个键 | 422 `target` 不合法；502 上游同步失败 |
+| GET | `/api/mes/products` | 登录即可 | `?include_disabled=`（默认 true）→ `{mode, simulator_enabled, last_sync, items: 产品[]}` | 401 |
+| GET | `/api/mes/stations` | 登录即可 | `?include_disabled=` → `{mode, simulator_enabled, last_sync, items: 工站[]}` | 401 |
+| POST | `/api/mes/sync` | MES 集成 | `{target?: "products"\|"stations"\|"both"}`（默认 both）→ `{products: {total, added, updated, disabled, synced_at}, stations: {…}}`。只同步一项时只有那一个键 | 422 `target` 不合法 / 模拟数据已关闭；502 上游同步失败 |
 | POST | `/api/mes/products` | MES 集成 | `{code?, name?, spec?, enabled?}` → 201 `{message, item: 产品}`。本地产品 | 409 `编号已存在：…`；422 `编号不能为空` / `名称不能为空` |
 | PUT | `/api/mes/products/{code}` | MES 集成 | 只更新请求里带上的字段：本地行可发完整对象，也可只发 `{enabled}` 启停；MES 同步来的行只能改 `enabled` | 404 `编号不存在`；422 `名称不能为空` / `MES 同步的数据仅支持启用/停用…` |
 | DELETE | `/api/mes/products/{code}` | MES 集成 | → `{message}` | 404；409 `该数据来自 MES 同步，不能本地删除…` |
