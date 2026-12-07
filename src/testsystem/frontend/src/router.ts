@@ -44,7 +44,7 @@ export type NavGroupKey = (typeof navGroups)[number]["key"];
  *  adminOnly 仅管理员可见（账号权限、系统设置），group 决定在侧边栏的哪个分组里。 */
 export const navItems = [
   { path: "/", name: "production", title: "生产测试", subtitle: "扫描产品 SN，执行测试并生成报告", icon: "production", feature: "production", adminOnly: false, group: "run" },
-  { path: "/flash", name: "flash", title: "烧录台", subtitle: "按通道并行烧录固件：多工位同时进行，逐任务进度与追溯", icon: "bolt", feature: "firmware", adminOnly: false, group: "run" },
+  { path: "/flash", name: "flash", title: "烧录台", subtitle: "按通道并行烧录固件：多工位同时进行，逐任务进度与追溯", icon: "bolt", feature: "flash", adminOnly: false, group: "run" },
   { path: "/aging", name: "aging", title: "老化测试", subtitle: "多通道并行循环执行测试流程，逐通道监控与记录", icon: "aging", feature: "aging", adminOnly: false, group: "run" },
   { path: "/reports", name: "reports", title: "报告中心", subtitle: "按 SN 追溯测试数据与 MES 上传状态", icon: "reports", feature: "reports", adminOnly: false, group: "run" },
   { path: "/scripts", name: "scripts", title: "流程编排", subtitle: "低代码编辑测试逻辑，后端统一编译执行", icon: "scripts", feature: "scripts", adminOnly: false, group: "setup" },

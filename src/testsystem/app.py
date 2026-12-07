@@ -185,13 +185,17 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     # 服务器目录浏览（固件登记、烧录工具路径等页面选择服务器上的文件用）：仅管理员。
     # 它能枚举服务器上任意目录的文件名和大小，不能开放给普通功能角色。
     ("GET", "/api/local-files", frozenset()),
+    # 烧录台（flash 功能）要读固件仓清单、烧录通道配置和串口列表：只读接口放宽给 flash；
+    # 固件/通道的增删改仍只在固件烧录功能里（GET 规则要排在对应 * 规则前面才生效）
+    ("GET", "/api/firmware", frozenset({"firmware", "flash"})),
+    ("GET", "/api/flasher/profiles", frozenset({"firmware", "flash", "scripts"})),
     ("*", "/api/firmware", frozenset({"firmware"})),
     ("*", "/api/flasher", frozenset({"firmware"})),
     ("*", "/api/flashers", frozenset({"firmware"})),
-    # 烧录台（手动批量烧录、多工位并行）：与固件烧录同一功能权限
-    ("*", "/api/flash-jobs", frozenset({"firmware"})),
+    # 烧录台（手动批量烧录、多工位并行）：烧录台功能
+    ("*", "/api/flash-jobs", frozenset({"flash"})),
     # 串口列表给烧录通道/通讯配置/手动控制的串口下拉用（只读枚举，不建立连接）
-    ("GET", "/api/serial-ports", frozenset({"firmware", "protocols", "manual"})),
+    ("GET", "/api/serial-ports", frozenset({"firmware", "flash", "protocols", "manual"})),
     # 老化测试：任务、通道的启动/停止与记录导出（扫码/不扫码都在这个功能里）
     ("*", "/api/aging", frozenset({"aging"})),
 )

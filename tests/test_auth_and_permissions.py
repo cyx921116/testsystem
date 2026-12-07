@@ -130,7 +130,7 @@ def test_engineer_role_and_feature_assignment(isolated_api: Database) -> None:
     })
     assert created.status_code == 201, created.text
     assert set(created.json()["features"]) == {
-        "production", "reports", "aging", "scripts", "protocols", "manual", "firmware",
+        "production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash",
     }
 
     engineer = TestClient(app_module.app)
