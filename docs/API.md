@@ -425,3 +425,17 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 | `POST /api/test-runs`（流程断言） | 断言「等于 / 不等于」在两侧都是数值时按近似相等比较（相对容差 1e-9、绝对容差 1e-12）；文本与数值仍严格区分，其余判定方式不变 |
 
 **没有新增数据表**，`aging_channels` 补了 `script_id` / `script_name` / `script_version` / `flow_json` 四列（服务启动时自动补，不需要手工迁移）。
+
+## 18. 0.6.0 的改动（相对提交 `2db834f`）
+
+0.6.0 相对 0.5.0 变更记录定稿的提交 `2db834f`（2026-12-07）没有新增接口，3 组已有接口的行为有变化。来历和升级注意事项见[变更记录](CHANGELOG.md)，这里只列接口层面的对照，方便对接时逐条核对。
+
+**行为有变化的已有接口**
+
+| 接口 | 变化 |
+| --- | --- |
+| `PUT /api/mes/config` | `master_data` 新增 `simulator_enabled`（布尔，默认 true，非布尔 422）；关闭时保存会顺带清掉模拟器同步来的主数据行，响应在配置对象上追加 `purged_simulator`（本次清理条数，未清理为 0） |
+| `GET /api/mes/products`、`GET /api/mes/stations` | 响应新增 `simulator_enabled`（当前模拟数据开关状态） |
+| `POST /api/mes/sync` | 模拟数据关闭且数据来源为模拟器时返回 422 `模拟数据已关闭，无法从模拟器同步…`（以前模拟器模式总是可同步） |
+
+**没有新增数据表**，`mes_products` / `mes_stations` 补了 `sync_mode` 列（服务启动时自动补，不需要手工迁移）。
