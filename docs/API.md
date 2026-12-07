@@ -247,7 +247,8 @@
 | DELETE | `/api/aging/jobs/{job_id}` | 老化测试 | → `{message}`。连同通道与轮次记录一起删 | 404；409 还有通道在运行 |
 | POST | `/api/aging/jobs/{job_id}/channels` | 老化测试 | `{count?(默认 1)}` → `任务详情`（通道总数 ≤ 64） | 404；422 超过上限 |
 | DELETE | `/api/aging/jobs/{job_id}/channels/{channel_no}` | 老化测试 | → `任务详情`。只能删从未启动过的通道 | 404；409 已启动过 |
-| PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/comm` | 老化测试 | `{mapping: {流程里的通讯项名: 实际使用的通讯项名}}` → `任务详情`。类型必须一致 | 404；409 通道运行中；422 通讯项不存在 / 类型不一致 |
+| PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/comm` | 老化测试 | `{mapping: {流程里的通讯项名: 实际使用的通讯项名}}` → `任务详情`。类型必须一致；映射按通道生效的流程校验（通道另选了流程就按它的快照） | 404；409 通道运行中；422 通讯项不存在 / 类型不一致 |
+| PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/script` | 老化测试 | `{script_id: int \| null}` → `任务详情`。给通道单独另选流程（`null` = 清除，回到跟随任务流程）；设置时固化流程快照，换了流程会清空该通道的通讯项映射。通道详情里 `flow`（`{script_id, script_name, script_version, custom}`）与 `flow_comms`（仅 `custom` 时下发，跟随任务时为 `null`，用任务级的 `flow_comms`） | 404；409 通道运行中；422 流程不能用于老化（含控制节点等） |
 | POST | `/api/aging/jobs/{job_id}/channels/{channel_no}/sn` | 老化测试 | `{sn}` → `任务详情`。换 SN 会清掉上一台的统计 | 404；409 |
 | POST | `/api/aging/jobs/{job_id}/channels/{channel_no}/reset` | 老化测试 | → `任务详情`。解绑 SN、统计清零、回到未开始；轮次记录不删 | 404；409 通道运行中 |
 | POST | `/api/aging/jobs/{job_id}/channels/{channel_no}/start` | 老化测试 | → `任务详情`。已结束的通道再启动即继续老化 | 404；409 扫码模式没绑 SN / 通讯项不存在 / 资源被占 / 已在运行 |

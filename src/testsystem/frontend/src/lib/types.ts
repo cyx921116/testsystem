@@ -396,6 +396,14 @@ export interface AgingStat {
   count: number;
 }
 
+/** 通道的流程选择：custom=false 表示跟随任务的默认流程（script_* 为空）。 */
+export interface AgingChannelFlow {
+  script_id: number | null;
+  script_name: string | null;
+  script_version: number | null;
+  custom: boolean;
+}
+
 /** 老化通道：一台产品一个通道，各自一个子进程循环执行流程。 */
 export interface AgingChannel {
   channel_no: number;
@@ -414,6 +422,10 @@ export interface AgingChannel {
   elapsed_s: number;
   /** 流程里的通讯项 → 本通道实际使用的通讯项（没映射的用流程自己的） */
   comm: Record<string, string>;
+  /** 本通道生效的流程：跟随任务，或自己另选的（设置时固化了快照） */
+  flow: AgingChannelFlow;
+  /** 本通道另选了流程时的通讯项列表（含可替换项）；跟随任务时为 null，用 job.flow_comms */
+  flow_comms: AgingFlowComm[] | null;
   /** 最近一轮各监控变量的数值与累计统计 */
   values: Record<string, number>;
   stats: Record<string, AgingStat>;

@@ -46,7 +46,7 @@ def merge_protocol_config(defaults: dict[str, Any], stored: dict[str, Any]) -> d
 #   mes_upload_logs MES 上传日志（每次尝试一条，含请求与响应原文）
 #   flash_records   固件烧录记录（固件、校验和、后端、结果）
 #   aging_jobs      老化任务（流程快照 + 老化参数：循环间隔、时长、失败处理等）
-#   aging_channels  老化任务的通道（SN、通讯项映射、状态、轮次统计、监控变量统计）
+#   aging_channels  老化任务的通道（SN、流程选择快照、通讯项映射、状态、轮次统计、监控变量统计）
 #   aging_cycles    老化逐轮记录（每通道每轮一条：状态、耗时、监控变量数值；失败轮次含测试项明细）
 #   audit_logs      操作日志（谁在什么时候做了什么：登录、配置变更、启停老化、删除报告…）
 SCHEMA = """
@@ -275,6 +275,10 @@ CREATE TABLE IF NOT EXISTS aging_channels (
     channel_no INTEGER NOT NULL,
     sn TEXT,
     comm_json TEXT NOT NULL DEFAULT '{}',
+    script_id INTEGER,
+    script_name TEXT,
+    script_version INTEGER,
+    flow_json TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'IDLE',
     pid INTEGER,
     cycle_count INTEGER NOT NULL DEFAULT 0,
@@ -571,6 +575,18 @@ class Database:
             }
             if "debug" not in run_columns:
                 connection.execute("ALTER TABLE test_runs ADD COLUMN debug INTEGER NOT NULL DEFAULT 0")
+            # aging_channels 为“每个通道独立选流程”补列（老库的通道都跟随任务流程，补默认空值即可）
+            channel_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(aging_channels)").fetchall()
+            }
+            for name, definition in {
+                "script_id": "INTEGER",
+                "script_name": "TEXT",
+                "script_version": "INTEGER",
+                "flow_json": "TEXT NOT NULL DEFAULT ''",
+            }.items():
+                if name not in channel_columns:
+                    connection.execute(f"ALTER TABLE aging_channels ADD COLUMN {name} {definition}")
             # users 为工程师角色与功能分配重建（角色 CHECK 扩展 engineer + 补 features 列）
             user_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()

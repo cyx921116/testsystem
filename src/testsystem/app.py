@@ -345,6 +345,12 @@ class AgingCommPayload(BaseModel):
     mapping: dict[str, str]
 
 
+class AgingScriptPayload(BaseModel):
+    """通道单独选的流程：null 表示清除，回到跟随任务流程。"""
+
+    script_id: int | None = None
+
+
 class AgingSnPayload(BaseModel):
     """通道绑定 SN / 扫码上通道。"""
 
@@ -983,14 +989,19 @@ def rename_comm_item(name: str, payload: CommItemLabelPayload) -> dict[str, Any]
 
 
 def _aging_jobs_using_comm(name: str) -> list[str]:
-    """引用了某个通讯项的老化任务名：流程快照里直接用到它，或某个通道的通讯项映射拿它顶替别的通讯项。"""
+    """引用了某个通讯项的老化任务名：任务流程快照、某个通道自己另选的流程快照里直接用到它，
+    或某个通道的通讯项映射拿它顶替别的通讯项。"""
     jobs: list[str] = []
     for job in database.all("SELECT id, name, steps_json FROM aging_jobs ORDER BY created_at"):
         steps = json.loads(job["steps_json"])
         if any(str(step.get("comm") or step.get("protocol")) == name for step in steps):
             jobs.append(job["name"])
             continue
-        for channel in database.all("SELECT comm_json FROM aging_channels WHERE job_id = ?", (job["id"],)):
+        for channel in database.all("SELECT comm_json, flow_json FROM aging_channels WHERE job_id = ?", (job["id"],)):
+            flow = json.loads(channel["flow_json"] or "null")
+            if flow and any(str(step.get("comm") or step.get("protocol")) == name for step in flow.get("steps") or []):
+                jobs.append(job["name"])
+                break
             if name in (json.loads(channel["comm_json"] or "{}") or {}).values():
                 jobs.append(job["name"])
                 break
@@ -2315,6 +2326,13 @@ def remove_aging_channel(job_id: str, channel_no: int) -> dict[str, Any]:
 def set_aging_comm(job_id: str, channel_no: int, payload: AgingCommPayload) -> dict[str, Any]:
     """设置通道的通讯项映射（这个通道用哪个串口/CAN 通讯项）；通道运行中 409。"""
     return aging_manager.set_comm(job_id, channel_no, payload.mapping)
+
+
+@app.put("/api/aging/jobs/{job_id}/channels/{channel_no}/script")
+@_aging_errors
+def set_aging_script(job_id: str, channel_no: int, payload: AgingScriptPayload) -> dict[str, Any]:
+    """给通道单独选流程（null = 恢复跟随任务流程）：设置时固化流程快照，换了流程会清空通讯项映射。"""
+    return aging_manager.set_script(job_id, channel_no, payload.script_id)
 
 
 @app.post("/api/aging/jobs/{job_id}/channels/{channel_no}/sn")

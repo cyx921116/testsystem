@@ -489,6 +489,18 @@ def test_comm_item_used_by_aging_job_cannot_be_deleted(api: TestClient) -> None:
     assert api.put(f"/api/aging/jobs/{job_id}/channels/1/comm", json={"mapping": {flow_comm: mapped}}).status_code == 200
     assert api.delete(f"/api/protocols/{mapped}").status_code == 409
 
+    # 通道自己另选的流程（设置时固化的快照）里用到它的也算引用
+    channel_comm = make_tcp_comm(api, free_port(), "通道流程用")
+    created = api.post("/api/scripts", json={"definition": tcp_flow("通道流程", channel_comm)})
+    other = created.json()["id"]
+    job_id = create_job(api, other, name="通道流程老化")
+    assert api.put(f"/api/aging/jobs/{job_id}/channels/1/script", json={"script_id": other}).status_code == 200
+    # 原流程删掉也不影响：通道存的是快照，照样引用这个通讯项
+    assert api.delete(f"/api/scripts/{other}").status_code == 200
+    refused = api.delete(f"/api/protocols/{channel_comm}")
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["aging_jobs"] == ["通道流程老化"]
+
 
 # ---------- TCP 重连 ----------
 

@@ -2,6 +2,7 @@
 /**
  * 老化测试页：左侧老化任务列表，右侧是选中任务的通道看板。
  * - 流程在“流程编排”里编辑；这里新建任务时选流程、设老化参数和通道数；
+ * - 每个通道默认跑任务的流程，也可以在通道卡片上单独另选别的流程；
  * - 扫码模式：扫一个 SN 自动上第一个空闲通道并启动；不扫码模式：用“全部启动”；
  * - 每个通道一个独立进程，卡片每 2 秒刷新；通道失败/异常时提示并报警（声音开关在顶栏）。
  */
@@ -14,7 +15,7 @@ import { api } from "../lib/api";
 import { agingBadgeClass, agingJobStatusLabels } from "../lib/constants";
 import { formatTime, formatUptime } from "../lib/format";
 import { playAlarm, playTick } from "../lib/sound";
-import type { AgingChannel, AgingJob, AgingJobSummary } from "../lib/types";
+import type { AgingChannel, AgingJob, AgingJobSummary, ScriptInfo } from "../lib/types";
 import { confirmDialog } from "../stores/confirm";
 import { clearToastKey, toast, toastOnce } from "../stores/toast";
 
@@ -29,12 +30,17 @@ const scanFeedback = ref<{ kind: "" | "ok" | "bad"; text: string }>({ kind: "", 
 const scanInput = ref<HTMLInputElement | null>(null);
 const adding = ref(false);
 const addCount = ref(1);
+/** 通道上可选的流程（“流程编排”里启用着的）；选中任务时刷新一次，改完流程切回来就能看到 */
+const scripts = ref<ScriptInfo[]>([]);
 /** 上次轮询时的通道状态：用来发现“刚刚失败 / 刚刚完成”的通道再提示 */
 let previous = new Map<number, AgingChannel>();
 let jobTimer: number | undefined;
 let listTimer: number | undefined;
 
 const detailChannel = computed(() => job.value?.channels.find((channel) => channel.channel_no === detailNo.value) ?? null);
+
+/** 通道流程下拉里列的流程：启用中的（停用的流程设置时会 404，不列出来） */
+const enabledScripts = computed(() => scripts.value.filter((script) => script.enabled));
 
 /** 工具条上的汇总：运行中的任务数 / 通道数 / 失败通道数 */
 const totals = computed(() => ({
@@ -83,7 +89,10 @@ function select(id: string) {
   detailNo.value = null;
   scanFeedback.value = { kind: "", text: "" };
   adding.value = false;
-  if (id) void refreshJob();
+  if (id) {
+    void refreshJob();
+    api<ScriptInfo[]>("/api/scripts").then((list) => (scripts.value = list)).catch(() => { /* 失败不打扰，下次选中再取 */ });
+  }
 }
 
 async function refreshJob() {
@@ -157,6 +166,13 @@ async function removeChannel(no: number) {
 
 function setComm(no: number, mapping: Record<string, string>) {
   void run(() => api(`/api/aging/jobs/${selectedId.value}/channels/${no}/comm`, { method: "PUT", body: { mapping } }));
+}
+
+function setScript(no: number, scriptId: number | null) {
+  void run(
+    () => api(`/api/aging/jobs/${selectedId.value}/channels/${no}/script`, { method: "PUT", body: { script_id: scriptId } }),
+    scriptId ? `通道 ${no} 已切换流程` : `通道 ${no} 已恢复跟随任务流程`,
+  );
 }
 
 function bindSn(no: number, sn: string) {
@@ -280,7 +296,7 @@ onUnmounted(() => {
     <div class="page-toolbar">
       <div>
         <h2>老化测试</h2>
-        <p>多通道并行循环执行同一份测试流程，每个通道一个独立进程；扫码模式下扫一个 SN 就自动上通道并启动。</p>
+        <p>多通道并行循环执行测试流程，每个通道一个独立进程，可以各跑各的流程；扫码模式下扫一个 SN 就自动上通道并启动。</p>
       </div>
       <div class="toolbar-actions">
         <div v-if="jobs.length" class="stat-strip">
@@ -331,7 +347,7 @@ onUnmounted(() => {
             <div class="board-head">
               <div class="board-title">
                 <h2>{{ job.name }}</h2>
-                <p>{{ job.product_model }} · {{ job.script.name }} v{{ job.script.version }} · {{ job.steps.length }} 个测试项 · 建任务人 {{ job.operator }}</p>
+                <p>{{ job.product_model }} · 默认流程 {{ job.script.name }} v{{ job.script.version }} · {{ job.steps.length }} 个测试项 · 建任务人 {{ job.operator }}</p>
               </div>
               <div class="board-actions">
                 <button class="btn btn-ghost btn-small" type="button" @click="openEdit">修改参数</button>
@@ -388,11 +404,13 @@ onUnmounted(() => {
               :key="channel.channel_no"
               :channel="channel"
               :job="job"
+              :scripts="enabledScripts"
               @start="startChannel(channel.channel_no)"
               @stop="stopChannel(channel.channel_no)"
               @clear="clearChannel(channel.channel_no)"
               @remove="removeChannel(channel.channel_no)"
               @detail="detailNo = channel.channel_no"
+              @flow="setScript(channel.channel_no, $event)"
               @comm="setComm(channel.channel_no, $event)"
               @sn="bindSn(channel.channel_no, $event)"
             />

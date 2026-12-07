@@ -1,4 +1,4 @@
-"""老化测试：多个通道并行地循环执行同一份测试流程，每个通道是一个独立的子进程。
+"""老化测试：多个通道并行地循环执行测试流程，每个通道是一个独立的子进程，可以各跑各的流程。
 
 结构：
 - ``AgingManager`` 是服务端里的老化管理器：维护老化任务与通道的数据（表结构见 database.SCHEMA），
@@ -9,6 +9,8 @@
 - 服务重启后仍在 RUNNING 的通道标为 INTERRUPTED，可重新启动，轮次与失败次数继续累计。
 
 流程取自“流程编排”里保存的流程：v1 步骤流程，或主流程里只有测试节点的 v2 流程。
+建任务时固化一份任务级默认流程；每个通道还可以单独另选流程（设置时同样固化快照，
+之后改/停用/删除那个流程都不影响已设置的通道），不另选的就跟随任务默认流程。
 """
 from __future__ import annotations
 
@@ -635,10 +637,17 @@ class AgingManager:
             "variables": candidates,
         }
 
+    def _channel_flow(self, job: sqlite3.Row, channel: sqlite3.Row) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """通道生效的流程：通道自己选了流程就用设置时固化的快照，否则用任务的流程快照。返回 (steps, variables)。"""
+        if channel["flow_json"]:
+            flow = json.loads(channel["flow_json"])
+            return flow["steps"], flow.get("variables") or {}
+        return json.loads(job["steps_json"]), json.loads(job["variables_json"] or "{}")
+
     def _channel_steps(self, job: sqlite3.Row, channel: sqlite3.Row) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         """按通道的通讯项映射换掉测试项里的通讯项，并快照实际用到的通讯项配置（给子进程）。"""
         mapping = json.loads(channel["comm_json"] or "{}")
-        steps = json.loads(job["steps_json"])
+        steps, _variables = self._channel_flow(job, channel)
         comm_items: dict[str, dict[str, Any]] = {}
         resolved: list[dict[str, Any]] = []
         for step in steps:
@@ -657,7 +666,20 @@ class AgingManager:
             resolved.append({**step, "comm": actual})
         return resolved, comm_items
 
-    def _channel_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _flow_comms(self, catalog: dict[str, dict[str, str]], steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """一份流程用到的通讯项，以及同类型下可替换成的通讯项（流程卡片上的通讯项下拉数据）。"""
+        return [
+            {
+                "name": name, "protocol": protocol, "label": catalog.get(name, {}).get("label", name),
+                "options": [
+                    {"name": item_name, "label": meta["label"]}
+                    for item_name, meta in catalog.items() if meta["protocol"] == protocol
+                ],
+            }
+            for name, protocol in referenced_comms(steps).items()
+        ]
+
+    def _channel_dict(self, row: sqlite3.Row, job: sqlite3.Row, catalog: dict[str, dict[str, str]]) -> dict[str, Any]:
         """通道行 → 接口返回：解析 JSON 列、补上监控变量平均值，叠加运行中进程的实时状态。"""
         data = {key: row[key] for key in CHANNEL_COLUMNS}
         data["comm"] = json.loads(row["comm_json"] or "{}")
@@ -670,6 +692,13 @@ class AgingManager:
             for name, entry in json.loads(row["stats_json"] or "{}").items()
         }
         data["steps"] = json.loads(row["steps_json"] or "[]")
+        # 通道的流程：跟随任务（custom=False，flow_comms 用任务级的，不重复下发）或自己另选的快照
+        custom = bool(row["flow_json"])
+        data["flow"] = {
+            "script_id": row["script_id"], "script_name": row["script_name"],
+            "script_version": row["script_version"], "custom": custom,
+        }
+        data["flow_comms"] = self._flow_comms(catalog, self._channel_flow(job, row)[0]) if custom else None
         key = (row["job_id"], row["channel_no"])
         with self._lock:
             entry = self._active.get(key)
@@ -702,23 +731,13 @@ class AgingManager:
             else:
                 counts["stopped"] += 1
         catalog = self._comm_catalog()
-        comms = referenced_comms(steps)
         return {
             **job,
             "script": {"id": row["script_id"], "name": row["script_name"], "version": row["script_version"]},
             "config": config,
             "steps": [{key: step.get(key) for key in ("id", "name", "protocol", "comm")} for step in steps],
-            "flow_comms": [
-                {
-                    "name": name, "protocol": protocol, "label": catalog.get(name, {}).get("label", name),
-                    "options": [
-                        {"name": item_name, "label": meta["label"]}
-                        for item_name, meta in catalog.items() if meta["protocol"] == protocol
-                    ],
-                }
-                for name, protocol in comms.items()
-            ],
-            "channels": [self._channel_dict(channel) for channel in channels],
+            "flow_comms": self._flow_comms(catalog, steps),
+            "channels": [self._channel_dict(channel, row, catalog) for channel in channels],
             "summary": {"total": len(channels), **counts},
             "status": "RUNNING" if counts["running"] else ("IDLE" if counts["idle"] == len(channels) else "FINISHED"),
         }
@@ -846,7 +865,8 @@ class AgingManager:
         """设置通道的通讯项映射：流程里的某个通讯项在本通道用哪个同类型的通讯项代替；留空表示不替换。"""
         job = self._job_row(job_id)
         channel = self._ensure_idle(job_id, channel_no)
-        refs = referenced_comms(json.loads(job["steps_json"]))
+        # 通道自己选了流程的话，映射的“流程里的通讯项”按它自己的快照校验
+        refs = referenced_comms(self._channel_flow(job, channel)[0])
         cleaned: dict[str, str] = {}
         for ref, target in (mapping or {}).items():
             if ref not in refs:
@@ -863,6 +883,34 @@ class AgingManager:
         self.db.execute(
             "UPDATE aging_channels SET comm_json = ? WHERE job_id = ? AND channel_no = ?",
             (json_dumps(cleaned), job_id, channel["channel_no"]),
+        )
+        return self.get_job(job_id)
+
+    def set_script(self, job_id: str, channel_no: int, script_id: int | None) -> dict[str, Any]:
+        """给通道单独选流程（script_id 为 None 表示清除，回到跟随任务流程）：设置时固化流程快照。
+
+        换了流程，之前按旧流程设置的通讯项映射就对不上了，一并清空（通讯项在界面上重新选“流程自带”或另选）。
+        """
+        self._job_row(job_id)
+        channel = self._ensure_idle(job_id, channel_no)
+        if script_id is None or script_id == 0:
+            self.db.execute(
+                "UPDATE aging_channels SET script_id = NULL, script_name = NULL, script_version = NULL, "
+                "flow_json = '', comm_json = '{}' WHERE job_id = ? AND channel_no = ?",
+                (job_id, channel["channel_no"]),
+            )
+            return self.get_job(job_id)
+        script = self.db.one("SELECT * FROM scripts WHERE id = ?", (script_id,))
+        if script is None or not script["enabled"]:
+            raise AgingError("测试流程不存在或已停用", 404)
+        definition = json.loads(script["definition_json"])
+        # 设置时就校验并固化快照：之后这个流程被改/停用/删除都不影响已设置的通道，启动时也不再依赖它
+        steps = extract_steps(definition)
+        flow = {"steps": steps, "variables": _variables_of(definition)}
+        self.db.execute(
+            "UPDATE aging_channels SET script_id = ?, script_name = ?, script_version = ?, flow_json = ?, "
+            "comm_json = '{}' WHERE job_id = ? AND channel_no = ?",
+            (script["id"], script["name"], script["version"], json_dumps(flow), job_id, channel["channel_no"]),
         )
         return self.get_job(job_id)
 
@@ -918,11 +966,12 @@ class AgingManager:
         if config.get("scan_mode") and not sn:
             raise AgingError(f"扫码模式：通道 {number} 还没有绑定 SN，请先扫码", 409)
         steps, comm_items = self._channel_steps(job, channel)
+        variables = self._channel_flow(job, channel)[1]
         spec = {
             "job_id": job["id"], "channel_no": number, "sn": sn, "product_model": job["product_model"],
             "station": str(self.db.setting("station_id", DEFAULT_SETTINGS["station_id"])),
             "operator": operator,
-            "steps": steps, "variables": json.loads(job["variables_json"] or "{}"), "comm_items": comm_items,
+            "steps": steps, "variables": variables, "comm_items": comm_items,
             "settings": {
                 "interval_s": config["interval_s"], "duration_s": config["duration_minutes"] * 60,
                 "max_cycles": config["max_cycles"], "fail_policy": config["fail_policy"],
