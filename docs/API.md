@@ -403,3 +403,25 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 | `GET /api/aging/flow-preview`、`POST /api/aging/jobs` | 含 `confirm` / `input` 动作的流程不能用于老化：预览返回 `supported: false` 并说明是哪个测试项，新建任务返回 422 |
 
 **没有新增数据表**，只多了设置键 `max_parallel_tests`（服务启动时自动补，不需要手工迁移）。
+
+## 17. 0.5.0 的改动（相对提交 `9043cf7`）
+
+0.5.0 相对 0.4.0 变更记录定稿的提交 `9043cf7`（2026-12-07）新增了 1 个接口，另有 4 组已有接口的行为有变化。来历和升级注意事项见[变更记录](CHANGELOG.md)，这里只列接口层面的对照，方便对接时逐条核对。
+
+**新增接口（1 个）**
+
+| 模块 | 接口 |
+| --- | --- |
+| 老化测试 | `PUT /api/aging/jobs/{job_id}/channels/{channel_no}/script`（通道单独另选流程，`{script_id: int \| null}`，null = 恢复跟随任务；设置时固化流程快照并清空该通道通讯项映射） |
+
+**行为有变化的已有接口**
+
+| 接口 | 变化 |
+| --- | --- |
+| `GET /api/aging/jobs/{job_id}` | 通道对象新增 `flow`（`{script_id, script_name, script_version, custom}`）与 `flow_comms`（通道另选了流程时为该流程的通讯项与可替换项；跟随任务时为 `null`，用任务级 `flow_comms`） |
+| `POST /api/aging/jobs`、`PATCH /api/aging/jobs/{job_id}` | 老化参数新增 `stop_conditions: {mode: "any"\|"all", cycles: 1~10000, rules: [{variable, operator: "gte"\|"lte", value}]（最多 8 条）}`；不传 = 不启用。规则满足且连续 `cycles` 轮时通道提前正常结束 |
+| `PUT /api/aging/jobs/{job_id}/channels/{channel_no}/comm` | 映射按通道**生效流程**校验（通道另选了流程就按它的快照）；并发的通道启动插队时守卫 409 |
+| 所有带参数校验的接口 | 参数不合法的 422 详情里，非法输入为 NaN / Infinity 时 `input` 字段从数字改为文本标记 `"NaN"` / `"Infinity"` / `"-Infinity"`（以前整个响应序列化失败变成 500） |
+| `POST /api/test-runs`（流程断言） | 断言「等于 / 不等于」在两侧都是数值时按近似相等比较（相对容差 1e-9、绝对容差 1e-12）；文本与数值仍严格区分，其余判定方式不变 |
+
+**没有新增数据表**，`aging_channels` 补了 `script_id` / `script_name` / `script_version` / `flow_json` 四列（服务启动时自动补，不需要手工迁移）。
