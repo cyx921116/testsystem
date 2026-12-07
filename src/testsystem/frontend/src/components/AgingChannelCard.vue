@@ -1,19 +1,20 @@
 <script setup lang="ts">
 /**
  * 老化通道卡片：一个通道对应一台产品。显示 SN、状态、轮次/通过/失败、运行时长、正在执行的测试项、
- * 监控变量最近值；没在运行时可以选本通道用的通讯项、绑定 SN、启动；运行中可以停止。
+ * 监控变量最近值；没在运行时可以给本通道选流程、选通讯项、绑定 SN、启动；运行中可以停止。
  */
 import { computed, ref } from "vue";
 import { agingBadgeClass, agingStatusText } from "../lib/constants";
-import type { AgingChannel, AgingJob } from "../lib/types";
+import type { AgingChannel, AgingJob, ScriptInfo } from "../lib/types";
 
-const props = defineProps<{ channel: AgingChannel; job: AgingJob }>();
+const props = defineProps<{ channel: AgingChannel; job: AgingJob; scripts: ScriptInfo[] }>();
 const emit = defineEmits<{
   start: [];
   stop: [];
   clear: [];
   remove: [];
   detail: [];
+  flow: [scriptId: number | null];
   comm: [mapping: Record<string, string>];
   sn: [sn: string];
 }>();
@@ -24,6 +25,15 @@ const canStart = computed(() => idle.value && (!props.job.config.scan_mode || !!
 const canClear = computed(() => idle.value && (!!props.channel.sn || props.channel.cycle_count > 0 || props.channel.status !== "IDLE"));
 /** 从未跑过（也没绑定 SN）的通道可以移除；其余通道编号是历史记录的索引，只能清空 */
 const canRemove = computed(() => idle.value && props.channel.status === "IDLE" && !props.channel.sn && props.channel.cycle_count === 0);
+
+/** 本通道生效流程的通讯项列表：自己另选了流程用通道自己的，跟随任务就用任务默认流程的 */
+const flowComms = computed(() => props.channel.flow_comms ?? props.job.flow_comms);
+/** 流程显示名：另选的带版本号，跟随任务标注出来 */
+const flowLabel = computed(() =>
+  props.channel.flow.custom
+    ? `${props.channel.flow.script_name} v${props.channel.flow.script_version}`
+    : `跟随任务 · ${props.job.script.name} v${props.job.script.version}`,
+);
 
 function clock(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds));
@@ -44,7 +54,7 @@ function actualName(commName: string): string {
 const EXCLUSIVE_PROTOCOLS = new Set(["serial", "can", "bluetooth", "jlink", "carvera"]);
 const conflicts = computed(() => {
   const messages: string[] = [];
-  for (const comm of props.job.flow_comms) {
+  for (const comm of flowComms.value) {
     if (!EXCLUSIVE_PROTOCOLS.has(comm.protocol)) continue;
     const actual = actualName(comm.name);
     const other = props.job.channels.find(
@@ -54,6 +64,11 @@ const conflicts = computed(() => {
   }
   return messages;
 });
+
+function onFlow(event: Event) {
+  const value = (event.target as HTMLSelectElement).value;
+  emit("flow", value ? Number(value) : null);
+}
 
 function onComm(commName: string, event: Event) {
   const value = (event.target as HTMLSelectElement).value;
@@ -105,8 +120,19 @@ function bindSn() {
       <span v-for="(value, name) in channel.values" :key="name"><i>{{ name }}</i>{{ metric(value) }}</span>
     </div>
 
-    <div v-if="idle && job.flow_comms.length" class="channel-comm">
-      <label v-for="comm in job.flow_comms" :key="comm.name">
+    <div v-if="idle" class="channel-flow">
+      <span>流程</span>
+      <select class="input" :value="channel.flow.custom ? channel.flow.script_id : ''" @change="onFlow">
+        <option value="">跟随任务（{{ job.script.name }}）</option>
+        <option v-for="script in scripts" :key="script.id" :value="script.id">
+          {{ script.name }} · v{{ script.version }}
+        </option>
+      </select>
+    </div>
+    <p v-else class="channel-flow-readonly" :class="{ custom: channel.flow.custom }" :title="flowLabel">流程：{{ flowLabel }}</p>
+
+    <div v-if="idle && flowComms.length" class="channel-comm">
+      <label v-for="comm in flowComms" :key="comm.name">
         <span>{{ comm.label }}{{ comm.name !== comm.protocol ? `（${comm.name}）` : "" }}</span>
         <select class="input" :value="channel.comm[comm.name] || ''" @change="onComm(comm.name, $event)">
           <option value="">流程自带</option>
@@ -173,7 +199,15 @@ function bindSn() {
 }
 .channel-values i { color: var(--text-3); font-size: 10.5px; font-style: normal; }
 
-.channel-comm { display: grid; gap: 6px; padding-top: 2px; border-top: 1px dashed var(--border); }
+.channel-flow { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; padding-top: 2px; border-top: 1px dashed var(--border); }
+.channel-flow > span { color: var(--text-3); font-size: 11px; font-weight: 700; letter-spacing: .5px; }
+.channel-flow select { padding: 5px 8px; font-size: 12px; color: var(--text); }
+.channel-flow-readonly {
+  margin: 0; padding-top: 2px; border-top: 1px dashed var(--border);
+  color: var(--text-3); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.channel-flow-readonly.custom { color: var(--primary-strong); }
+.channel-comm { display: grid; gap: 6px; }
 .channel-comm label { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); align-items: center; gap: 8px; }
 .channel-comm label > span { color: var(--text-2); font-size: 11.5px; overflow-wrap: anywhere; }
 .channel-comm select { padding: 5px 8px; font-size: 12px; color: var(--text); }

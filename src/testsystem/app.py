@@ -26,6 +26,7 @@ import csv
 import functools
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -38,6 +39,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -117,6 +119,28 @@ app = FastAPI(
 app.include_router(create_auth_router(auth_service))
 # 操作日志压在认证中间件内侧（先注册的在里层）：这样记录时能拿到已解析的登录用户
 app.add_middleware(AuditMiddleware, store=audit_log)
+
+
+def _json_safe(value: Any) -> Any:
+    """把 NaN / Infinity 这类 JSON 不允许的浮点值换成文本标记，递归处理容器。
+
+    参数校验失败的 422 会把非法输入原样回显；不替换的话，回显那一步自己就序列化失败
+    （json.dumps 的 allow_nan=False），客户端收到 500 而不是校验原因。
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if value != value else ("Infinity" if value > 0 else "-Infinity")
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """参数校验失败统一回 422：错误里的非法输入（NaN / Infinity 等）先转成 JSON 安全的文本。"""
+    errors = [{key: _json_safe(item) for key, item in error.items()} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": errors})
 
 
 # 接口 → 功能映射（自上而下首条命中生效）：
@@ -305,8 +329,24 @@ class MasterItemPayload(BaseModel):
     enabled: bool | None = None
 
 
+class StopRulePayload(BaseModel):
+    """停止条件的一条规则：监控变量、比较方向（gte ≥ / lte ≤）、阈值。"""
+
+    variable: str
+    operator: str = "gte"
+    value: float
+
+
+class StopConditionsPayload(BaseModel):
+    """按变量值停止：任一/全部规则满足且连续 cycles 轮，通道正常结束（rules 为空 = 不启用）。"""
+
+    mode: str = "any"
+    cycles: int = Field(default=1, ge=1, le=10000)
+    rules: list[StopRulePayload] = Field(default_factory=list, max_length=8)
+
+
 class AgingConfigPayload(BaseModel):
-    """老化参数：扫码模式、循环间隔、运行时长/循环次数（0 = 不限）、失败处理、监控变量。"""
+    """老化参数：扫码模式、循环间隔、运行时长/循环次数（0 = 不限）、失败处理、监控变量、停止条件。"""
 
     scan_mode: bool = True
     interval_s: float = Field(default=5, ge=1, le=3600)
@@ -315,6 +355,7 @@ class AgingConfigPayload(BaseModel):
     fail_policy: Literal["stop", "continue"] = "stop"
     fail_limit: int = Field(default=0, ge=0, le=1_000_000)
     metrics: list[str] = Field(default_factory=list, max_length=32)
+    stop_conditions: StopConditionsPayload = Field(default_factory=StopConditionsPayload)
 
 
 class AgingJobPayload(BaseModel):
@@ -343,6 +384,12 @@ class AgingCommPayload(BaseModel):
     """通道的通讯项映射：{流程里的通讯项名字: 本通道实际使用的通讯项名字}，留空表示不替换。"""
 
     mapping: dict[str, str]
+
+
+class AgingScriptPayload(BaseModel):
+    """通道单独选的流程：null 表示清除，回到跟随任务流程。"""
+
+    script_id: int | None = None
 
 
 class AgingSnPayload(BaseModel):
@@ -983,14 +1030,19 @@ def rename_comm_item(name: str, payload: CommItemLabelPayload) -> dict[str, Any]
 
 
 def _aging_jobs_using_comm(name: str) -> list[str]:
-    """引用了某个通讯项的老化任务名：流程快照里直接用到它，或某个通道的通讯项映射拿它顶替别的通讯项。"""
+    """引用了某个通讯项的老化任务名：任务流程快照、某个通道自己另选的流程快照里直接用到它，
+    或某个通道的通讯项映射拿它顶替别的通讯项。"""
     jobs: list[str] = []
     for job in database.all("SELECT id, name, steps_json FROM aging_jobs ORDER BY created_at"):
         steps = json.loads(job["steps_json"])
         if any(str(step.get("comm") or step.get("protocol")) == name for step in steps):
             jobs.append(job["name"])
             continue
-        for channel in database.all("SELECT comm_json FROM aging_channels WHERE job_id = ?", (job["id"],)):
+        for channel in database.all("SELECT comm_json, flow_json FROM aging_channels WHERE job_id = ?", (job["id"],)):
+            flow = json.loads(channel["flow_json"] or "null")
+            if flow and any(str(step.get("comm") or step.get("protocol")) == name for step in flow.get("steps") or []):
+                jobs.append(job["name"])
+                break
             if name in (json.loads(channel["comm_json"] or "{}") or {}).values():
                 jobs.append(job["name"])
                 break
@@ -2315,6 +2367,13 @@ def remove_aging_channel(job_id: str, channel_no: int) -> dict[str, Any]:
 def set_aging_comm(job_id: str, channel_no: int, payload: AgingCommPayload) -> dict[str, Any]:
     """设置通道的通讯项映射（这个通道用哪个串口/CAN 通讯项）；通道运行中 409。"""
     return aging_manager.set_comm(job_id, channel_no, payload.mapping)
+
+
+@app.put("/api/aging/jobs/{job_id}/channels/{channel_no}/script")
+@_aging_errors
+def set_aging_script(job_id: str, channel_no: int, payload: AgingScriptPayload) -> dict[str, Any]:
+    """给通道单独选流程（null = 恢复跟随任务流程）：设置时固化流程快照，换了流程会清空通讯项映射。"""
+    return aging_manager.set_script(job_id, channel_no, payload.script_id)
 
 
 @app.post("/api/aging/jobs/{job_id}/channels/{channel_no}/sn")

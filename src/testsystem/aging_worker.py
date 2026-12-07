@@ -37,6 +37,9 @@ MSG_STEP = "step"
 #: 发给服务端的消息：一轮结束
 MSG_CYCLE = "cycle"
 
+#: 停止条件的比较方向：内部记号 → 展示用的数学符号（aging.py 校验配置时也用这份表）
+STOP_OPERATOR_LABELS = {"gte": "≥", "lte": "≤"}
+
 
 class _Stopped(Exception):
     """通道收到停止命令：本轮按“已停止”收尾，不计入通过/失败。"""
@@ -90,6 +93,46 @@ def accumulate_stats(stats: dict[str, dict[str, Any]], values: dict[str, float])
         entry["max"] = max(entry["max"], value)
         entry["sum"] += value
         entry["count"] += 1
+
+
+def _num_text(value: Any) -> str:
+    """数值的紧凑显示（阈值与实测值共用）：3.0 → "3"，2.98 → "2.98"。"""
+    return f"{value:g}" if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value)
+
+
+def _rule_text(rule: dict[str, Any]) -> str:
+    """一条规则的展示文本：voltage ≤ 3。"""
+    symbol = STOP_OPERATOR_LABELS.get(rule.get("operator"), "≥")
+    return f"{rule.get('variable')} {symbol} {_num_text(rule.get('value'))}"
+
+
+def stop_rule_met(rule: dict[str, Any], values: dict[str, float]) -> bool:
+    """一条停止规则在本轮是否满足：变量没记到数值（没采集到、采到的是字符串）就不算满足。"""
+    value = values.get(str(rule.get("variable") or ""))
+    threshold = rule.get("value")
+    if not _is_number(value) or not _is_number(threshold):
+        return False
+    return value <= threshold if rule.get("operator") == "lte" else value >= threshold
+
+
+def stop_conditions_met(conditions: dict[str, Any] | None, values: dict[str, float]) -> bool | None:
+    """本轮停止条件是否满足；没配规则返回 None（这个通道不按变量值停止）。多条规则按“任一/全部”。"""
+    rules = [rule for rule in (conditions or {}).get("rules") or [] if isinstance(rule, dict)]
+    if not rules:
+        return None
+    checks = (stop_rule_met(rule, values) for rule in rules)
+    if (conditions or {}).get("mode", "any") == "all":
+        return all(checks)
+    return any(checks)
+
+
+def stop_trigger_text(conditions: dict[str, Any] | None, values: dict[str, float], streak_needed: int) -> str:
+    """触发时的说明：哪些规则满足了、实测多少、连续了几轮（大于 1 才提）。"""
+    rules = [rule for rule in (conditions or {}).get("rules") or [] if isinstance(rule, dict)]
+    satisfied = [rule for rule in rules if stop_rule_met(rule, values)]
+    detail = "、".join(f"{_rule_text(rule)}（实测 {_num_text(values.get(str(rule.get('variable') or '')))}）" for rule in satisfied)
+    streak_note = f"，连续 {streak_needed} 轮" if streak_needed > 1 else ""
+    return f"停止条件满足：{detail}{streak_note}"
 
 
 def build_context(spec: dict[str, Any], cycle: int) -> dict[str, Any]:
@@ -269,7 +312,7 @@ def run_channel(
     stop_requested: Callable[[], bool],
     spec: dict[str, Any],
 ) -> dict[str, Any]:
-    """通道主循环：一轮一轮执行流程，直到达到时长/轮次、失败策略触发或被停止。
+    """通道主循环：一轮一轮执行流程，直到达到时长/轮次、变量值满足停止条件、失败策略触发或被停止。
 
     send 把消息报给服务端（管道断开时抛 OSError/EOFError，循环立即结束）；stop_requested
     在测试项之间和 sleep 的分段之间被轮询。返回最终结果（status / message / 累计统计）。
@@ -289,6 +332,11 @@ def run_channel(
     values: dict[str, float] = {}
     started = time.monotonic()
     base_elapsed = float(spec.get("elapsed_s") or 0.0)
+    # 按变量值停止：每轮结束后用本轮采集的监控变量评估；连续满足 cycles 轮才停（防瞬时毛刺）。
+    # 失败策略优先：失败的通道按失败处理收尾，不让停止条件把失败结果“洗白”成正常结束
+    conditions = spec.get("stop_conditions") or {}
+    streak_needed = max(1, int(conditions.get("cycles") or 1))
+    streak = 0
 
     def summary() -> dict[str, Any]:
         return {
@@ -349,6 +397,13 @@ def run_channel(
                     return final("FAIL", f"第 {cycle} 轮失败：{outcome['message']}")
                 if limit and fail_count >= limit:
                     return final("FAIL", f"失败次数达到上限 {limit} 次：{outcome['message']}")
+            met = stop_conditions_met(conditions, values)
+            streak = streak + 1 if met else 0
+            if met and streak >= streak_needed:
+                head = stop_trigger_text(conditions, values, streak_needed)
+                if fail_count:
+                    return final("FAIL", f"{head}，提前结束老化：共 {pass_count + fail_count} 轮，其中失败 {fail_count} 轮")
+                return final("PASS", f"{head}，提前结束老化：共 {pass_count} 轮全部通过")
             cycle += 1
             if not _wait_interval(float(settings.get("interval_s") or 0), stop_requested):
                 return final("STOPPED", "手动停止")

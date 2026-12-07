@@ -1,6 +1,8 @@
-"""老化测试：多个通道并行循环执行同一份流程，每个通道一个独立子进程。
+"""老化测试：多个通道并行循环执行流程，每个通道一个独立子进程，可以各跑各的流程。
 
-覆盖：流程能否用于老化的判定、任务/通道的建立与参数校验、扫码/不扫码两种上通道方式、
+覆盖：流程能否用于老化的判定、任务/通道的建立与参数校验、每个通道单独另选流程（快照、校验、
+通讯项映射随流程切换）、按变量值停止（规则评估、任一/全部、连续轮数、参数校验、真实通道触发）、
+扫码/不扫码两种上通道方式、
 真实子进程跑仿真器通讯项（跑满轮次、失败即停、中途停止后继续老化）、通道之间互不影响、
 子进程循环的单元测试（时长/轮次/失败策略/统计）、服务重启后的恢复、记录导出与功能权限。
 """
@@ -17,7 +19,15 @@ from fastapi.testclient import TestClient
 import testsystem.app as app_module
 from testsystem import _pid_alive
 from testsystem.aging import AgingError, AgingManager, extract_steps
-from testsystem.aging_worker import _ParentGone, channel_worker_main, collect_metrics, run_channel
+from testsystem.aging_worker import (
+    _ParentGone,
+    channel_worker_main,
+    collect_metrics,
+    run_channel,
+    stop_conditions_met,
+    stop_rule_met,
+    stop_trigger_text,
+)
 from testsystem.compiler import compile_script
 from testsystem.database import Database
 from testsystem.protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
@@ -105,6 +115,23 @@ def control_definition() -> dict:
     }
 
 
+def single_definition(comm: str | None = None) -> dict:
+    """只有一个测试项的流程：给“通道另选流程”用，跑出来的轮次内容与任务默认流程不一样。
+
+    comm 传通讯项名字时测试项用它（用自定义项的话，这个流程的通讯项引用就与默认流程不同名）。
+    """
+    one = step("short", "快速检查", [
+        {"type": "request", "data": "AT+SELFTEST?", "save_as": "selftest"},
+        {"type": "assert", "actual": "${selftest}", "operator": "equals", "expected": "PASS"},
+    ])
+    if comm:
+        one["comm"] = comm
+    return {
+        "schema_version": 1, "name": "单步老化流程", "product_model": "AGING-1", "variables": {},
+        "steps": [one],
+    }
+
+
 def create_simulator(admin: TestClient, label: str, voltage: object) -> str:
     """新建仿真器类型的通讯项，电压询问固定回答 voltage；返回通讯项名字。"""
     created = admin.post("/api/protocols", json={"protocol": "simulator", "label": label})
@@ -154,9 +181,12 @@ def finished(item: dict) -> bool:
     return not item["running"] and not item["pending"] and item["status"] != "RUNNING"
 
 
-def in_process_spec(definition: dict, *, settings: dict[str, object] | None = None, metrics: list[str] | None = None, voltage: object = 12.3) -> dict:
+def in_process_spec(
+    definition: dict, *, settings: dict[str, object] | None = None, metrics: list[str] | None = None,
+    voltage: object = 12.3, stop_conditions: dict | None = None,
+) -> dict:
     """不经接口，直接给子进程主循环准备一份 spec（单元测试用）。"""
-    return {
+    spec = {
         "job_id": "aging_unit", "channel_no": 7, "sn": "SN-UNIT-0001", "product_model": "AGING-1",
         "steps": extract_steps(compile_script(definition)),
         "variables": {"limit": 10},
@@ -170,6 +200,9 @@ def in_process_spec(definition: dict, *, settings: dict[str, object] | None = No
         "metrics": metrics or [],
         "start_cycle": 1, "pass_count": 0, "fail_count": 0, "elapsed_s": 0, "stats": {},
     }
+    if stop_conditions is not None:
+        spec["stop_conditions"] = stop_conditions
+    return spec
 
 
 # ---------- 子进程循环（不起进程，直接跑主循环） ----------
@@ -254,6 +287,74 @@ def test_run_channel_ends_when_server_disappears() -> None:
 
     with pytest.raises(_ParentGone):
         run_channel(send, lambda: False, in_process_spec(aging_definition()))
+
+
+# ---------- 按变量值停止（条件评估 + 主循环集成） ----------
+
+
+def test_stop_condition_helpers() -> None:
+    """规则评估：边界值算满足；没记到数值（缺失/字符串）不算；任一/全部；触发文案带实测与连续轮数。"""
+    lte = {"variable": "voltage", "operator": "lte", "value": 3.0}
+    gte = {"variable": "current", "operator": "gte", "value": 0.5}
+    assert stop_rule_met(lte, {"voltage": 3.0}) is True  # 等于阈值即“达到”
+    assert stop_rule_met(gte, {"current": 3.0}) is True
+    assert stop_rule_met(lte, {"voltage": 3.1}) is False
+    assert stop_rule_met(lte, {}) is False  # 本轮没采集到
+    assert stop_rule_met(lte, {"voltage": "2.9"}) is False  # 字符串数值不参与比较
+    assert stop_conditions_met(None, {"voltage": 1}) is None  # 没配规则 = 不启用
+    assert stop_conditions_met({"mode": "any", "rules": [lte, gte]}, {"voltage": 2.9}) is True
+    assert stop_conditions_met({"mode": "all", "rules": [lte, gte]}, {"voltage": 2.9}) is False
+    assert stop_conditions_met({"mode": "all", "rules": [lte, gte]}, {"voltage": 2.9, "current": 0.6}) is True
+    assert stop_trigger_text({"mode": "any", "rules": [lte]}, {"voltage": 2.98}, 1) == "停止条件满足：voltage ≤ 3（实测 2.98）"
+    text = stop_trigger_text({"mode": "all", "rules": [lte, gte]}, {"voltage": 2.98, "current": 0.6}, 3)
+    assert text == "停止条件满足：voltage ≤ 3（实测 2.98）、current ≥ 0.5（实测 0.6），连续 3 轮"
+
+
+def test_run_channel_stops_when_condition_met() -> None:
+    # 用宽断言的监控流程（1~100 都通过），让停止条件而不是断言决定通道何时结束
+    # 电压降到阈值以下：一轮后正常结束（通过），消息写明触发条件与实测值
+    spec = in_process_spec(
+        monitor_definition(), settings={"max_cycles": 0},
+        stop_conditions={"mode": "any", "cycles": 1, "rules": [{"variable": "voltage", "operator": "lte", "value": 10.5}]},
+        voltage=9.9,
+    )
+    result = run_channel(lambda _m: None, lambda: False, spec)
+    assert result["status"] == "PASS" and result["cycle_count"] == 1
+    assert "停止条件满足" in result["message"] and "voltage ≤ 10.5" in result["message"] and "实测 9.9" in result["message"]
+    # 方向相反（升到 10.5 以上，实测 9.9）永不满足 → 跑满轮次上限，普通完成消息
+    spec = in_process_spec(
+        monitor_definition(), settings={"max_cycles": 2},
+        stop_conditions={"mode": "any", "cycles": 1, "rules": [{"variable": "voltage", "operator": "gte", "value": 10.5}]},
+        voltage=9.9,
+    )
+    result = run_channel(lambda _m: None, lambda: False, spec)
+    assert result["status"] == "PASS" and result["cycle_count"] == 2 and "老化完成" in result["message"]
+    # 全部满足才停：电压到了但温度没到（监控流程不产 temp）→ 不停，跑满轮次
+    spec = in_process_spec(
+        monitor_definition(), settings={"max_cycles": 2},
+        stop_conditions={"mode": "all", "cycles": 1, "rules": [
+            {"variable": "voltage", "operator": "lte", "value": 10.5}, {"variable": "temp", "operator": "gte", "value": 100},
+        ]},
+        voltage=9.9,
+    )
+    result = run_channel(lambda _m: None, lambda: False, spec)
+    assert result["cycle_count"] == 2 and "停止条件" not in result["message"]
+    # 连续 3 轮都满足才停：条件每轮都满足 → 恰好第 3 轮结束，消息带连续轮数
+    spec = in_process_spec(
+        monitor_definition(), settings={"max_cycles": 0},
+        stop_conditions={"mode": "any", "cycles": 3, "rules": [{"variable": "voltage", "operator": "lte", "value": 10.5}]},
+        voltage=9.9,
+    )
+    result = run_channel(lambda _m: None, lambda: False, spec)
+    assert result["cycle_count"] == 3 and "连续 3 轮" in result["message"]
+    # 失败策略优先：电压≥9 的条件与断言失败同轮发生 → 仍按“遇失败即停”收失败，不让条件把失败洗白
+    spec = in_process_spec(
+        aging_definition(),
+        stop_conditions={"mode": "any", "cycles": 1, "rules": [{"variable": "voltage", "operator": "gte", "value": 9.0}]},
+        voltage=9.9,
+    )
+    result = run_channel(lambda _m: None, lambda: False, spec)
+    assert result["status"] == "FAIL" and "停止条件" not in result["message"]
 
 
 def test_collect_metrics_and_extract_steps() -> None:
@@ -383,6 +484,130 @@ def test_channel_setup_comm_mapping_and_reset(admin: TestClient) -> None:
     item = channel(admin, job_id, 1)
     assert item["status"] == "IDLE" and item["sn"] is None and item["cycle_count"] == 0 and item["stats"] == {}
     assert admin.get(f"/api/aging/jobs/{job_id}/channels/1/cycles").json()["total"] == 3
+
+
+def test_channel_picks_its_own_flow(admin: TestClient) -> None:
+    """每个通道可以单独另选流程：设置时固化快照，启动时各跑各的；换流程会清空通讯项映射。"""
+    default_id = make_script(admin, aging_definition())
+    other_id = make_script(admin, single_definition())
+    control_id = make_script(admin, control_definition())
+    job = create_job(admin, default_id, channels=2)
+    job_id = job["id"]
+
+    # 默认：通道都跟随任务流程（custom=False，通讯项列表用任务级的，不重复下发）
+    assert channel(admin, job_id, 1)["flow"] == {"script_id": None, "script_name": None, "script_version": None, "custom": False}
+    assert channel(admin, job_id, 1)["flow_comms"] is None
+
+    # 通道 2 另选流程：固化快照（流程名与版本一起存下），通道 1 不受影响
+    picked = admin.put(f"/api/aging/jobs/{job_id}/channels/2/script", json={"script_id": other_id})
+    assert picked.status_code == 200, picked.text
+    flow = channel(admin, job_id, 2)["flow"]
+    assert flow["custom"] is True and flow["script_id"] == other_id
+    assert flow["script_name"] == "单步老化流程" and flow["script_version"] == 1
+    assert [item["name"] for item in channel(admin, job_id, 2)["flow_comms"]] == ["simulator"]
+    # 通道 1 仍跟随任务：flow_comms 保持 null（通讯项列表用任务级的）
+    assert channel(admin, job_id, 1)["flow"]["custom"] is False and channel(admin, job_id, 1)["flow_comms"] is None
+
+    # 校验：不存在的流程 404、含控制节点的流程 422、运行中的通道 409
+    assert admin.put(f"/api/aging/jobs/{job_id}/channels/2/script", json={"script_id": 999999}).status_code == 404
+    refused = admin.put(f"/api/aging/jobs/{job_id}/channels/2/script", json={"script_id": control_id})
+    assert refused.status_code == 422 and "只支持按顺序执行的流程" in refused.json()["detail"]
+    admin.post(f"/api/aging/jobs/{job_id}/channels/1/start")
+    wait_channel(admin, job_id, lambda item: item["running"] or item["pending"], 1)
+    assert admin.put(f"/api/aging/jobs/{job_id}/channels/1/script", json={"script_id": other_id}).status_code == 409
+    wait_channel(admin, job_id, finished, 1)
+
+    # 换了流程，按旧流程设置的通讯项映射就清空（映射的 key 属于旧流程，留着对不上）
+    good = create_simulator(admin, "仿真-好", 12.3)
+    assert admin.put(f"/api/aging/jobs/{job_id}/channels/2/comm", json={"mapping": {"simulator": good}}).status_code == 200
+    assert channel(admin, job_id, 2)["comm"] == {"simulator": good}
+    admin.put(f"/api/aging/jobs/{job_id}/channels/2/script", json={"script_id": other_id})
+    assert channel(admin, job_id, 2)["comm"] == {}
+
+    # 通讯项映射按通道自己的流程校验：另选的流程用「仿真-好」时，“流程里的通讯项”就不再是 simulator
+    custom_id = make_script(admin, single_definition(good))
+    assert admin.put(f"/api/aging/jobs/{job_id}/channels/2/script", json={"script_id": custom_id}).status_code == 200
+    wrong_ref = admin.put(f"/api/aging/jobs/{job_id}/channels/2/comm", json={"mapping": {"simulator": good}})
+    assert wrong_ref.status_code == 422 and "流程里没有用到通讯项「simulator」" in wrong_ref.json()["detail"]
+    ok_ref = admin.put(f"/api/aging/jobs/{job_id}/channels/2/comm", json={"mapping": {good: "simulator"}})
+    assert ok_ref.status_code == 200, ok_ref.text
+
+    # 清除另选流程：回到跟随任务，快照与通讯项列表一并还原
+    cleared = admin.put(f"/api/aging/jobs/{job_id}/channels/2/script", json={"script_id": None})
+    assert cleared.status_code == 200, cleared.text
+    assert channel(admin, job_id, 2)["flow"]["custom"] is False and channel(admin, job_id, 2)["flow_comms"] is None
+    assert channel(admin, job_id, 2)["comm"] == {}
+    admin.delete(f"/api/scripts/{control_id}")
+
+
+def test_stop_conditions_config_validation(admin: TestClient) -> None:
+    """按变量值停止的配置校验：合法配置存得下，模式/方向/变量名/阈值/条数/连续轮数不合法都 422（NaN 也拦下）。"""
+    script_id = make_script(admin, aging_definition())
+    base = {"name": "停止条件任务", "script_id": script_id}
+    rules = [
+        {"variable": "voltage", "operator": "lte", "value": 3.0},
+        {"variable": "resp.current", "operator": "gte", "value": 0.5},
+    ]
+    ok = admin.post("/api/aging/jobs", json={**base, "config": {"stop_conditions": {"mode": "all", "cycles": 2, "rules": rules}}})
+    assert ok.status_code == 201, ok.text
+    job = ok.json()
+    assert job["config"]["stop_conditions"] == {"mode": "all", "cycles": 2, "rules": rules}
+    job_id = job["id"]
+
+    bad_configs = [
+        {"stop_conditions": {"mode": "weird", "rules": []}},
+        {"stop_conditions": {"mode": "any", "cycles": 0, "rules": []}},
+        {"stop_conditions": {"mode": "any", "cycles": 10001, "rules": []}},
+        {"stop_conditions": {"mode": "any", "rules": [{"variable": "voltage", "operator": "between", "value": 3}]}},
+        {"stop_conditions": {"mode": "any", "rules": [{"variable": "not a name", "operator": "lte", "value": 3}]}},
+        {"stop_conditions": {"mode": "any", "rules": [{"variable": "voltage", "operator": "lte", "value": 3}, {"variable": "voltage"}]}},
+        {"stop_conditions": {"mode": "any", "rules": [{"variable": f"v{i}", "operator": "lte", "value": 1} for i in range(9)]}},
+        {"stop_conditions": "电压低于 3 就停"},
+    ]
+    for config in bad_configs:
+        refused = admin.post("/api/aging/jobs", json={**base, "config": config})
+        assert refused.status_code == 422, refused.text
+
+    # NaN 阈值顺着 JSON 原文溜进来（python json 允许 NaN 字面量）：保存时必须拦下，不能存进库里永不触发
+    nan_body = json.dumps({**base, "config": {"stop_conditions": {"mode": "any", "rules": [
+        {"variable": "voltage", "operator": "lte", "value": float("nan")},
+    ]}}}).encode()
+    nan_response = admin.post("/api/aging/jobs", content=nan_body, headers={"Content-Type": "application/json"})
+    assert nan_response.status_code == 422 and "有效数字" in nan_response.json()["detail"]
+
+    # 不传 stop_conditions（老客户端）：默认不启用；修改参数整体替换生效
+    legacy = admin.post("/api/aging/jobs", json={"name": "老客户端", "script_id": script_id})
+    assert legacy.status_code == 201 and legacy.json()["config"]["stop_conditions"]["rules"] == []
+    patched = admin.patch(f"/api/aging/jobs/{job_id}", json={"config": {"stop_conditions": {"mode": "any", "cycles": 4, "rules": [rules[0]]}}})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["config"]["stop_conditions"] == {"mode": "any", "cycles": 4, "rules": [rules[0]]}
+    admin.delete(f"/api/aging/jobs/{job_id}")
+    admin.delete(f"/api/aging/jobs/{legacy.json()['id']}")
+
+
+def test_channels_run_different_flows_independently(admin: TestClient) -> None:
+    """通道 1 跑任务默认流程、通道 2 跑自己另选的流程：两个子进程各跑各的，互不影响。"""
+    default_id = make_script(admin, aging_definition())
+    other_id = make_script(admin, single_definition())
+    job = create_job(admin, default_id, channels=2)
+    job_id = job["id"]
+    assert admin.put(f"/api/aging/jobs/{job_id}/channels/2/script", json={"script_id": other_id}).status_code == 200
+
+    started = admin.post(f"/api/aging/jobs/{job_id}/start-all").json()
+    assert started == {"started": [1, 2], "skipped": []}
+    wait_channel(admin, job_id, finished, 1)
+    wait_channel(admin, job_id, finished, 2)
+    one, two = channel(admin, job_id, 1), channel(admin, job_id, 2)
+    assert one["status"] == two["status"] == "PASS"
+    # 通道 1 跑默认流程的两个测试项、记到流程变量 limit 与温度（内置仿真器的电压是字符串，不计数值）；
+    # 通道 2 跑自己另选的单步流程，只有自检，一个数值变量都没有
+    assert [item["id"] for item in one["steps"]] == ["volt", "selftest"]
+    assert one["values"] == {"limit": 10, "temp": 41.5}
+    assert [item["id"] for item in two["steps"]] == ["short"]
+    assert two["values"] == {}
+    one_cycles = admin.get(f"/api/aging/jobs/{job_id}/channels/1/cycles").json()
+    two_cycles = admin.get(f"/api/aging/jobs/{job_id}/channels/2/cycles").json()
+    assert one_cycles["total"] == two_cycles["total"] == 3
 
 
 # ---------- 真实子进程 ----------
@@ -566,6 +791,46 @@ def test_fail_limit_with_continue_policy(admin: TestClient) -> None:
     done = wait_channel(admin, job["id"], finished)
     assert done["status"] == "FAIL" and "失败次数达到上限 3 次" in done["last_message"]
     assert done["cycle_count"] == done["fail_count"] == 3
+
+
+def monitor_definition() -> dict:
+    """只采电压不严判的流程：断言区间放宽到 1~100，好坏电压都通过，给“按变量值停止”的集成测试用。"""
+    return {
+        "schema_version": 1, "name": "电压监控流程", "product_model": "AGING-1", "variables": {},
+        "steps": [step("volt", "电压采集", [
+            {"type": "request", "data": "AT+VOLTAGE?", "save_as": "voltage"},
+            {"type": "assert", "actual": "${voltage}", "operator": "between", "expected": [1.0, 100.0]},
+        ])],
+    }
+
+
+def test_stop_condition_ends_one_channel_while_another_keeps_running(admin: TestClient) -> None:
+    """真实子进程：同一任务两个通道接不同电压的设备，电压降到阈值的通道提前结束，另一个跑满轮次。
+
+    任务只勾了 temp 一个监控变量——停止条件的 voltage 变量靠“自动并入监控变量”才每轮有值，
+    通道 1 能在第 1 轮后停住本身就证明了这个合并生效。
+    """
+    good = create_simulator(admin, "仿真-好", 12.3)
+    bad = create_simulator(admin, "仿真-坏", 9.9)
+    script_id = make_script(admin, monitor_definition())
+    job = create_job(
+        admin, script_id, channels=2, metrics=["temp"],
+        stop_conditions={"mode": "any", "cycles": 1, "rules": [{"variable": "voltage", "operator": "lte", "value": 10.5}]},
+    )
+    job_id = job["id"]
+    admin.put(f"/api/aging/jobs/{job_id}/channels/1/comm", json={"mapping": {"simulator": bad}})
+    admin.put(f"/api/aging/jobs/{job_id}/channels/2/comm", json={"mapping": {"simulator": good}})
+    started = admin.post(f"/api/aging/jobs/{job_id}/start-all").json()
+    assert started == {"started": [1, 2], "skipped": []}
+
+    stopped = wait_channel(admin, job_id, finished, 1)
+    assert stopped["status"] == "PASS" and stopped["cycle_count"] == 1
+    assert "停止条件满足" in stopped["last_message"] and "voltage ≤ 10.5" in stopped["last_message"] and "实测 9.9" in stopped["last_message"]
+    passed = wait_channel(admin, job_id, finished, 2)
+    assert passed["status"] == "PASS" and passed["cycle_count"] == 3 and "停止条件" not in passed["last_message"]
+    assert stopped["values"] == {"voltage": 9.9} and passed["values"] == {"voltage": 12.3}
+    rows = admin.get(f"/api/aging/jobs/{job_id}/channels/1/cycles").json()["items"]
+    assert rows[0]["values"] == {"voltage": 9.9}
 
 
 # ---------- 恢复、孤儿进程保护、权限 ----------

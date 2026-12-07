@@ -235,7 +235,7 @@
 
 整组接口都需要“老化测试”功能。业务错误统一来自 `AgingError`：422 参数不合法、404 任务 / 通道 / 轮次不存在、409 状态冲突（通道在运行、SN 已完成老化、通讯资源被占等），`detail` 是具体原因。
 
-**老化参数** `{scan_mode: bool, interval_s: 1~3600 秒, duration_minutes: 0~525600（0 = 不限）, max_cycles: 0~1e8（0 = 不限）, fail_policy: "stop"|"continue", fail_limit: 0~1e6, metrics: [变量名，最多 32 个]}`。
+**老化参数** `{scan_mode: bool, interval_s: 1~3600 秒, duration_minutes: 0~525600（0 = 不限）, max_cycles: 0~1e8（0 = 不限）, fail_policy: "stop"|"continue", fail_limit: 0~1e6, metrics: [变量名，最多 32 个], stop_conditions: {mode: "any"|"all", cycles: 1~10000, rules: [{variable, operator: "gte"|"lte", value}]}}`。`stop_conditions` 是"按变量值停止"：每轮结束后按本轮采集的变量值评估，任一（`any`）或全部（`all`）规则满足且连续 `cycles` 轮都满足时，该通道提前正常结束（最终说明含触发条件与实测值，如 `停止条件满足：voltage ≤ 10.5（实测 9.9）`）；`rules` 为空 = 不启用；条件变量自动并入监控变量一起记录。
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
@@ -247,7 +247,8 @@
 | DELETE | `/api/aging/jobs/{job_id}` | 老化测试 | → `{message}`。连同通道与轮次记录一起删 | 404；409 还有通道在运行 |
 | POST | `/api/aging/jobs/{job_id}/channels` | 老化测试 | `{count?(默认 1)}` → `任务详情`（通道总数 ≤ 64） | 404；422 超过上限 |
 | DELETE | `/api/aging/jobs/{job_id}/channels/{channel_no}` | 老化测试 | → `任务详情`。只能删从未启动过的通道 | 404；409 已启动过 |
-| PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/comm` | 老化测试 | `{mapping: {流程里的通讯项名: 实际使用的通讯项名}}` → `任务详情`。类型必须一致 | 404；409 通道运行中；422 通讯项不存在 / 类型不一致 |
+| PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/comm` | 老化测试 | `{mapping: {流程里的通讯项名: 实际使用的通讯项名}}` → `任务详情`。类型必须一致；映射按通道生效的流程校验（通道另选了流程就按它的快照） | 404；409 通道运行中；422 通讯项不存在 / 类型不一致 |
+| PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/script` | 老化测试 | `{script_id: int \| null}` → `任务详情`。给通道单独另选流程（`null` = 清除，回到跟随任务流程）；设置时固化流程快照，换了流程会清空该通道的通讯项映射。通道详情里 `flow`（`{script_id, script_name, script_version, custom}`）与 `flow_comms`（仅 `custom` 时下发，跟随任务时为 `null`，用任务级的 `flow_comms`） | 404；409 通道运行中；422 流程不能用于老化（含控制节点等） |
 | POST | `/api/aging/jobs/{job_id}/channels/{channel_no}/sn` | 老化测试 | `{sn}` → `任务详情`。换 SN 会清掉上一台的统计 | 404；409 |
 | POST | `/api/aging/jobs/{job_id}/channels/{channel_no}/reset` | 老化测试 | → `任务详情`。解绑 SN、统计清零、回到未开始；轮次记录不删 | 404；409 通道运行中 |
 | POST | `/api/aging/jobs/{job_id}/channels/{channel_no}/start` | 老化测试 | → `任务详情`。已结束的通道再启动即继续老化 | 404；409 扫码模式没绑 SN / 通讯项不存在 / 资源被占 / 已在运行 |
