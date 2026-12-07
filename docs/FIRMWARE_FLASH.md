@@ -5,27 +5,39 @@
 生产测试经常要求在测试前或测试过程中把指定固件烧录到产品，并记录“哪个 SN 在什么时间烧了什么版本的固件”。本框架为该系统提供统一的固件烧录能力：
 
 - 固件文件统一入仓管理，带版本和 SHA-256 校验和，防止烧错文件；
-- 烧录后端与具体烧录器解耦，同一套流程可换 J-Link、外部 CLI 工具或仿真器；
-- 烧录结果生成可追溯记录，为后续写入数据库和报告做准备。
+- 烧录后端与具体烧录器解耦，同一套流程可换串口 ISP、SWD 调试器、外部 CLI 工具或仿真器；
+- 烧录结果生成可追溯记录，写入数据库并随报告追溯；
+- **烧录通道（profiles）**：一条通道 = 名字 + 后端 + 连接参数（串口/探针/器件名/基地址），多工位并行烧录时每个工位一条通道；
+- **烧录台**：独立页面，按通道批量提交、并行执行、逐任务进度，供“摆好板子就点烧录”的手动场景。
 
-当前**已接入主系统**：流程脚本通过 `flash` 动作烧录已登记固件，烧录器连接由执行器按工位配置管理，结果写入 `flash_records` 表并随运行和报告追溯，前端提供固件管理页面和烧录动作字段。接入方式见第 6 节。J-Link 后端的安全解锁和量产校验仍是 TODO，量产前必须按芯片封装。
+当前已接入主系统：流程脚本通过 `flash` 动作烧录已登记固件（可按通道名选择烧录器），烧录器连接由执行器按通道配置管理，结果写入 `flash_records` 表并随运行和报告追溯；前端提供固件管理页（固件仓 + 烧录通道）、烧录台页和烧录动作字段。J-Link 后端的安全解锁和量产校验仍是 TODO，量产前必须按芯片封装。
 
 ## 2. 总体结构
 
 ```text
-烧录请求（固件名称/ID + SN + 选项）
+烧录请求（固件名称/ID + SN + 选项 + 通道名）
         │
         ▼
 flasher.py
 ├── 固件仓 firmware_dir()/register_firmware()/find_firmware()
 │   └── data/firmware/ + firmware.json 清单（版本、SHA-256）
 ├── validate_flash_request()  规范化请求与默认选项
-├── BaseFlasher               统一后端接口
-│   ├── SimulatorFlasher      仿真烧录，无硬件验证流程
-│   ├── JLinkFlasher          J-Link 烧录骨架（待按芯片封装）
-│   └── ExternalToolFlasher   调用外部 CLI 烧录工具
-├── build_flash_record()      可追溯烧录记录
+├── BaseFlasher               统一后端接口（含 resource_keys() 串口互斥声明）
+│   ├── SimulatorFlasher            仿真烧录，无硬件验证流程
+│   ├── STM32ISPFlasher   (flashers/stm32_isp.py)  ST AN3155 串口 bootloader
+│   ├── LPCISPFlasher     (flashers/lpc_isp.py)    NXP UM10360 UART ISP
+│   ├── EsptoolFlasher    (flashers/esp.py)        乐鑫 esptool 库
+│   ├── PyOCDFlasher      (flashers/pyocd.py)      SWD 调试器（pyOCD）
+│   ├── ForgeWriterFlasher (flashers/forge_writer.py) 峰岹 FTMCU ForgeWriter（FU68xx）
+│   ├── JLinkFlasher               J-Link 烧录骨架（待按芯片封装）
+│   └── ExternalToolFlasher        调用外部 CLI 烧录工具
+├── 通道 resolve_flasher_profile()/normalize_flasher_profiles()
+│   └── settings 表 flasher_profiles 键：{"default": 名, "profiles": [...]}
+├── build_flash_record()/insert_flash_record()  可追溯烧录记录
 └── create_flasher()/flasher_catalog()  工厂与目录
+
+flash_jobs.py  FlashJobManager：烧录台批量任务（并行上限、排队、取消、启动恢复）
+        └── flash_jobs 表（任务本体） + flash_records 表（完成留痕，与流程烧录共用）
 ```
 
 ## 3. 固件仓
@@ -51,6 +63,7 @@ flasher.py
 
 - `register_firmware(source, version, product_model="", description="")`：复制文件入仓、计算校验和、写入清单。同名固件重新登记会**覆盖**旧条目和旧文件，因此产线建议文件名带版本号（如 `app_v1.2.0.bin`）。文件名为 `firmware.json`（不区分大小写）的固件会被拒绝，防止覆盖清单；清单写入采用临时文件 + 原子替换，并发登记由进程内互斥锁保护。
 - `find_firmware(name_or_id)`：按名称或 ID 查找，并校验文件存在且 SHA-256 与登记一致，防止文件被替换后烧入错误固件。
+- `delete_firmware(name_or_id)`：删除固件（清单条目 + 仓里文件一并移除）。`DELETE /api/firmware/{name}` 会先检查启用中的流程：flash 动作按名引用该固件时拒绝删除并列出流程名（防止产线烧录跑到一半“固件未登记”）；历史烧录记录存的是名称/版本/校验和快照，删除不影响追溯。
 - `load_firmware_index()` / `save_firmware_index()` / `validate_firmware()`：清单读写与单条校验。
 
 ## 4. 烧录请求与选项
@@ -77,11 +90,11 @@ flasher.py
 在测试流程脚本中，一次烧录就是一个 `flash` 动作（v1 步骤与 v2 测试节点均可使用）：
 
 ```json
-{"type": "flash", "firmware": "app_v1.2.0.bin", "save_as": "flash_result",
+{"type": "flash", "firmware": "app_v1.2.0.bin", "flasher": "工位1-STM32串口", "save_as": "flash_result",
  "options": {"erase": true, "verify": true, "reset": true, "timeout_ms": 60000}}
 ```
 
-`firmware` 支持 `${变量}` 在运行时解析，前端编辑器会列出固件仓中已登记的固件供选择；`save_as` 保存烧录结果，后续动作可用 `${flash_result.ok}` 判定烧录是否成功、用 `${flash_result.firmware.version}` 等路径断言版本；`target`、`variables` 会透传给烧录后端（如外部工具命令模板）。
+`firmware` 支持 `${变量}` 在运行时解析，前端编辑器会列出固件仓中已登记的固件供选择；`flasher` 可选，填烧录通道名（在固件烧录页维护），不填走默认通道；`save_as` 保存烧录结果，后续动作可用 `${flash_result.ok}` 判定烧录是否成功、用 `${flash_result.firmware.version}` 等路径断言版本；`target`、`variables` 会透传给烧录后端（如外部工具命令模板）。
 
 ## 5. 烧录后端
 
@@ -91,6 +104,7 @@ flasher.py
 | --- | --- |
 | `probe()` | 检查驱动/配置是否可用，返回 `{"ok": bool, "message": str}` |
 | `flash(request, on_progress=None)` | 执行烧录，返回结果 dict |
+| `resource_keys()` | 烧录时要独占的资源标识（`serial:COM7` 等）；执行器与烧录台经 `comm_resources.RESOURCES` 据此与生产测试/手动控制/老化通道互斥 |
 | `close()` | 释放资源 |
 
 `flash()` 统一返回：
@@ -103,13 +117,71 @@ flasher.py
 | `duration_ms` / `finished_at` | 耗时与完成时间 |
 | `message` / `details` | 人类可读结果与结构化明细 |
 
-`on_progress(percent, message)` 回调用于后续前端进度条。
+`on_progress(percent, message)` 回调：流程烧录写入测试项消息、烧录台写入任务进度列，前端轮询可见。
 
 ### 5.2 `SimulatorFlasher`
 
 仿真烧录器，不访问硬件。按“连接烧录器 → 擦除 → 写入 → 校验 → 复位”分阶段推进，阶段间隔由 `step_delay_ms` 控制；`fail_at_stage` 可指定在某个阶段注入失败，用于验证失败流程和重试逻辑。默认选项中的 `erase/verify/reset=false` 会跳过对应阶段。
 
-### 5.3 `JLinkFlasher`
+### 5.3 `STM32ISPFlasher`（STM32 串口 ISP）
+
+ST AN3155 USART bootloader 协议的纯 pyserial 实现（8E1 偶校验，ACK=0x79）：`0x7F` 同步 → Get ID（识别芯片）→ 擦除（扩展命令 0x44 优先，NAK 自动回退标准 0x43；都是整片擦除）→ 写内存 0x31（256 字节一帧，逐块进度）→ 读回校验 0x11 → 复位。配置：
+
+| 配置 | 含义 |
+| --- | --- |
+| `port` / `baudrate` | 串口与波特率（默认 115200） |
+| `enter_mode` | `manual`（人工 BOOT0=1 复位）或 `dtr_rts`（自动复位电路：DTR→BOOT0、RTS→NRST，烧完自动放 BOOT0 复位进应用） |
+| `base_address` | 固件基地址，默认 `0x08000000` |
+| `unprotect` | 解除读保护（Readout Unprotect 0x76）。**会整片擦除**，bootloader 自动复位后本模块重新同步继续烧 |
+| `erase_timeout_ms` | 整片擦除超时，默认 60000 |
+| `boot0_dtr_high` / `reset_rts_low` | 复位电路极性（一键下载电路的 DTR/RTS 反相时调整） |
+
+串口接线按 AN2606：多数 F1 系列用 USART1（PA9/PA10），部分系列可选引脚，接线前核对芯片数据手册。PID（芯片识别号）会写进 `details.chip`，未收录的型号显示十六进制值。
+
+### 5.4 `LPCISPFlasher`（LPC17xx 串口 ISP，LPC1768 等）
+
+NXP UM10360 第 32 章 UART ISP 协议（8N1，ASCII 命令）：`?` 自动波特率同步（`Synchronized` 握手）→ `U 23130` 解锁 → `J` 读 Part ID → `P`/`E` 准备并擦除扇区 → `W` 写 RAM + `C` 拷贝到 Flash（4KB 一块，uuencode 传输：每行 ≤45 字节、每 20 行跟两位十六进制校验和，`RESEND` 整组重发）→ `R` 回读校验 → `G` 运行。配置：
+
+| 配置 | 含义 |
+| --- | --- |
+| `port` / `baudrate` | 串口与波特率（默认 115200） |
+| `enter_mode` | `manual`（人工按住 ISP 键 P2.10 复位）、`dtr_rts`（DTR→ISP、RTS→NRST 自动复位）或 `auto_baud`（芯片已在 bootloader） |
+| `base_address` | 固件基地址，默认 `0x0`（需 512 字节边界） |
+| `flash_kb` | 芯片容量 KB，默认 512（LPC1768）；小容量型号（LPC1752=128 等）务必改小，防止越界擦写 |
+| `isp_dtr_low` / `reset_rts_low` | 自动复位电路极性 |
+
+校验：`R` 命令回读比对；开了 CRP 的芯片回读被拒（返回码 13）时按“无法校验”处理（`details.verified=false` 并附说明），不算失败。RAM 缓冲固定 `0x10001000`（避开 ISP 自用 RAM 与 CRP1 限制）。
+
+### 5.5 `EsptoolFlasher`（ESP32-S3 等乐鑫芯片）
+
+esptool 4.x 库封装（锁 4.x，5.x 改了库 API）：`detect_chip` 自动识别芯片 → ROM 同步 → 高速 stub 下载（deflate 压缩写入，4MB 镜像约几十秒）→ 片上 MD5 回读校验 → `hard_reset` 复位。固件用**单文件整包**：ESP-IDF 构建后 `idf.py merge-bin`（或 esptool `merge_bin`）把 bootloader/分区表/应用合成一个镜像，烧到通道配置的基地址。配置：
+
+| 配置 | 含义 |
+| --- | --- |
+| `port` / `baudrate` | 串口与波特率（默认 921600） |
+| `base_address` | 烧录基地址：整包烧 `0x0`；只烧应用镜像（不带 bootloader）填 `0x10000` |
+| `connect_mode` | `default_reset`（DTR/RTS 自动复位进下载模式）或 `no_reset`（手动进 boot） |
+| `no_stub` | 不走 stub 的慢速兼容模式 |
+| `erase_guard` | 检测到 Flash 加密/安全启动时拒绝擦除（默认开），防止把量产加密芯片刷成砖 |
+
+镜像头里的 flash 模式/频率/容量参数在 merge 时已定好，烧录侧不再改动——merge-bin 时请按产线硬件设置正确的 `--flash_mode/--flash_freq/--flash_size`。
+
+### 5.6 `PyOCDFlasher`（SWD 调试器，覆盖 STM32 / LPC1768 等）
+
+pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可；STM32F1、LPC1768 等常见芯片内置支持（无需 CMSIS Pack），其它型号给 `pack` 配 .pack 文件。流程：选探针 → `FileProgrammer` 擦除+编程（按需擦除，`chip_erase=auto` 自动选最快）→ 复位。配置：
+
+| 配置 | 含义 |
+| --- | --- |
+| `target` | 器件名（必填），如 `stm32f103rc`、`lpc1768`；pyocd `list` 可查 |
+| `probe_serial` | 探针序列号（多个探针时选一个） |
+| `frequency` | SWD 频率 Hz（默认 4000000） |
+| `base_address` | `.bin` 固件的烧录基地址（默认 Flash 起始）；`.hex/.elf` 按文件内地址烧录，不支持该参数 |
+| `pack` | CMSIS Pack 路径（可选） |
+| `chip_erase` | `auto` / `sector` / `chip` |
+
+注意：pyOCD 的编程器写完**不做回读校验**（其 FlashLoader 校验仍是 TODO），本后端在 `verify=True` 时自己按块 `read_memory_block8` 回读比对；`.hex/.elf` 固件按格式自带地址、无法简单回读，会明确标记未校验。多个 SWD 后端/流程同时用一台探针时经 `pyocd:<serial>` 资源标识互斥。
+
+### 5.7 `JLinkFlasher`
 
 J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固件烧录页保存的烧录器参数，不是通讯配置：`dll_path`、`interface`、`chip_name`、`speed_khz`）→ 擦除 → `flash_file()` 下载（使用 SEGGER J-Link 自带设备算法，`base_address` 可配，默认 `0x0`）→ 复位。已明确的 TODO：
 
@@ -118,9 +190,9 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 
 需要 `uv sync --extra hardware` 安装 `pylink-square`，并安装 SEGGER J-Link Software。尚未在真实硬件上验证。
 
-### 5.4 `ExternalToolFlasher`
+### 5.8 `ExternalToolFlasher`（外部 CLI 工具，含 CC2530 / CC Debugger 配方）
 
-通过命令模板调用外部烧录工具（如 STM32CubeProgrammer CLI、openocd、厂商量产工具），适合框架阶段就有真实工具可用的产线。配置：
+通过命令模板调用外部烧录工具（如 STM32CubeProgrammer CLI、openocd、TI SmartRF Flash Programmer），适合框架阶段就有真实工具可用的产线。配置：
 
 | 配置 | 含义 |
 | --- | --- |
@@ -130,27 +202,125 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 
 工具返回码非 0 或超时抛出 `FlashError`，错误信息带输出尾部，便于排查。Windows 下按非 POSIX 规则拆分命令以兼容反斜杠路径。
 
-### 5.5 工厂与目录
+**CC2530（CC Debugger）配方**：CC2530 走 CC Debugger 硬件 + TI 工具，工位上装一次工具，通道里选 external_tool 后端填命令模板：
+
+- **SmartRF Flash Programmer v1**（CC2530 社区最常用，`srfprog.exe`）：
+  `"<SFP1 安装目录>\srfprog.exe" -c CC2530 -o flash -f ${firmware} -v`
+  （参数以所装版本的 `srfprog --help` / SWRU069 第 5 章为准；`-v` 打开校验）
+- **SmartRF Flash Programmer 2**（`flashprogrammer.exe`，主要面向 CC13xx/CC26xx，部分版本也能烧 CC2530）：
+  `"<FP2 安装目录>\flashprogrammer.exe" --d "CC2530" -f ${firmware} -er -p -v`
+  （以 `flashprogrammer --help` 输出为准）
+- **cc-tool**（开源，Linux 产线常用）：`cc-tool -c ${firmware} -e -v -p`
+
+`${firmware}` 会被替换成固件仓里的 .hex/.bin 绝对路径；烧录器（CC Debugger）本身是 USB 独占设备，多个通道同时用一台时建议各工位配各自的调试器。
+
+**STM32 经 SWD 用 ST-Link 的配方**（不想装 pyOCD 时）：
+`STM32_Programmer_CLI -c port=SWD mode=UR -w ${firmware} 0x08000000 -v -rst`
+
+### 5.9 `ForgeWriterFlasher`（峰岹 FTMCU，FU68xx 系列，FU6861L 等）
+
+封装峰岹官方烧录工具 `FTMcuForgeWriter.exe` 的静默命令行模式（操作说明 V1.7 §4.1）：`-q` 不出界面、`-auto` 自动执行、`-exit` 结束自动退出，`-act0/1/2` 对应界面上的 Erase/Program/Verify。硬件是「MCU USB Debug Adapter」USB 仿真器（FICEK/FICED/VDD/GND 四线接目标板，VDD 接目标板 VDD5——注意仿真器 VDD 输出 4.5~5.5V，**不能接 MCU 的 VCC**，否则烧毁仿真器）。
+
+配置：
+
+| 配置 | 含义 |
+| --- | --- |
+| `tool_path` | **一般不用配置**：留空即自动加载程序自带的工具（Windows 发布包在程序目录 `vendor/forge_writer/`，源码运行在仓库 `vendor/forge_writer/`），通道表单里没有这个输入框；确要指定别的路径时，在通道的「完整 JSON 参数」里写 `{"tool_path": "..."}`，自带工具升级时整目录替换 |
+| `chip_index` | `-F` 型号索引：对照工具界面 Chip Type 下拉顺序（文档：F0=FU68XX、F1=FU6812、F2=FU6813，依次类推）；本台架 FU6861L 实测用 `7` |
+| `timeout_ms` | 单次工具调用超时，默认 120000 |
+| `extra_args` | 追加的命令行参数（可选） |
+
+按流程动作选项组合调用：`erase=true` 先跑 `-act0`（擦除），然后 `-act1` 烧录固件（`-open"<bin>"`），`verify=true` 再跑 `-act2` 校验（同一 bin）。`FTMcuForgeWriter_AU.exe` 只是管理员权限的授权启动器，命令行烧录不用它。
+
+**返回值表**（这是必须做专用后端的原因——成功码是 `0xFF0000` 而不是 0）：成功 `0xFF0000`；`0xFF0001` 参数不正确、`0xFF0002` 文件不存在、`0xFF0003` BIN 大小与芯片不匹配、`0xFF0004` act 参数不正确、`0xFF0005` 检测不到烧录器、`0xFF0006~A` 执行第 1~5 步失败、`0xFF0064` 手动退出；`0x0000~0xFFFF` 是 ReadCrc 操作的 CRC 返回值。失败时工具目录下新鲜的 `Result.log` 尾部会附进错误消息。
+
+注意：
+
+- BIN 文件大小必须与芯片匹配（FU68xx/FU6812 为 16KB、FU6813 为 32KB，按实际容量），不符时报 0xFF0003——固件入仓前按芯片规格补齐；
+- 工具没有多设备选择参数，一台电脑同时只跑一个烧录器（资源标识 `forge_writer:local` 互斥）；多工位并行请每台电脑各接各的；
+- `ReadCrc`（读芯片 CRC）暂未接入，需要时可用 `extra_args` 传 `-ReadCrc` 或扩展本后端。
+
+### 5.10 工厂与目录
 
 - `create_flasher(name, config)`：按名称创建后端，未知名称抛 `FlashError`；
-- `flasher_catalog()`：列出后端名称、说明和驱动可用状态（`pylink` 未安装时 `jlink` 标记为不可用），风格与 `protocol_catalog()` 一致；固件烧录页的后端下拉和「测试连接」用的就是它（`GET /api/flashers`、`POST /api/flasher/test`）。
+- `flasher_catalog()`：列出后端名称、说明和驱动可用状态（`pylink` 未安装时 `jlink` 标记为不可用，`esptool`/`pyocd` 未安装时同理），风格与 `protocol_catalog()` 一致；固件烧录页的后端下拉和「测试连接」用的就是它（`GET /api/flashers`、`POST /api/flasher/test`）。
 
-## 6. 主系统接入
+## 6. 烧录通道（profiles）
+
+一条通道 = 名字 + 后端 + 该后端的连接参数。settings 表 `flasher_profiles` 键存：
+
+```json
+{
+  "default": "工位1-STM32",
+  "profiles": [
+    {"name": "工位1-STM32", "backend": "stm32_isp", "config": {"port": "COM7", "enter_mode": "dtr_rts"}},
+    {"name": "工位2-ESP32", "backend": "esptool", "config": {"port": "COM8", "base_address": "0x0"}}
+  ]
+}
+```
+
+- 流程 `flash` 动作的 `flasher` 字段按名字选通道，不填走 `default` 通道；通道在运行时才解析，编译期只校验字段形态；
+- 执行器在同一运行内按通道名缓存烧录器实例，并行分支各自持有独立实例（不共用串口句柄）；
+- 串口类后端经 `resource_keys()` 声明占用的串口，开始测试前与通讯项一起做占用预检（409 提示谁占着）；
+- 老库迁移：没有 `flasher_profiles` 键时由旧的全局 `flasher` 键生成名为 `default` 的通道（服务启动时自动补，不需要手工迁移）；旧 `PUT /api/flasher/config` 接口保留并同步默认通道；
+- 通道管理在固件烧录页：新增/编辑/删除、设默认、测试连接，串口参数的下拉候选来自 `GET /api/serial-ports`。
+
+## 7. 烧录台（手动批量烧录）
+
+烧录台（`/flash` 页面）面向“摆好板子就点烧录”的工位场景：
+
+- 一次提交多行（通道 + 固件 + 可选 SN/槽位），每行一个任务；`POST /api/flash-jobs` 批量提交前校验通道存在、固件已登记、串口没被占、同一批里没有两行挤同一通道；
+- 每条任务独立线程执行，并行上限 = 系统设置 `flash_job_parallel`（默认 4，1–16）；同一通道同时只跑一个任务，不同通道（不同串口/探针）并行；
+- 任务状态机 `QUEUED → RUNNING → OK/FAIL/CANCELLED`，进度（百分比 + 阶段消息）节流写库，前端 700ms 轮询；
+- **取消只对排队中的任务有效**：串口烧录写到一半被打断会把芯片刷成半砖，RUNNING 的任务不支持中断；
+- 服务重启时把上次中断的任务标记失败（进程没了，串口状态未知，烧录结果必须人工确认）；
+- 完成的任务（含失败）同步写一条 `flash_records`（`run_id` 为空、`item_path` 为 `flash-job:<id>`），与流程烧录共用同一份 SN 追溯。
+
+## 8. 主系统接入
 
 固件烧录已按以下方式接入主系统：
 
-1. **编译器**：`compiler.py` 的 `ACTION_TYPES` 包含 `flash`，`_validate_action()` 校验固件名称非空且已登记（含 `${变量}` 的固件名留到运行时解析）、`options` 中擦除/校验/复位为布尔值、超时为正数；v2 控制流经 `control_compiler.py` 复用同一校验。
-2. **执行器**：`executor.py` 的 `_execute_actions()` 增加 `flash` 分支，按工位烧录配置（settings 表 `flasher` 键）经 `create_flasher()` 创建烧录器并在运行内缓存复用；烧录进度通过 `on_progress` 回调实时写入测试项消息，前端轮询即可看到“烧录 40%：写入固件”；`FlashError` 转换为 `StepFailure`，按步骤失败处理（重试/`on_fail`）；并行分支使用独立烧录器实例，运行结束统一关闭。
-3. **数据库**：`flash_records` 表保存每次烧录的 `build_flash_record()` 结果（运行、测试项路径、SN、固件名称/版本/校验和、后端、结果、耗时、时间），`/api/test-runs/{id}` 与正式报告 JSON 均携带记录。
-4. **前端**：脚本编辑器（列表与 Vue Flow 图形画布）提供“固件烧录”动作字段，固件名称带固件仓下拉候选；“固件烧录”管理页提供固件登记（工作站路径或打开文件夹选择文件上传）、清单、SHA-256 校验和后端选择、`probe()` 测试；生产测试页经测试项消息展示烧录进度；报告详情展示烧录记录。
-5. **API**：`/api/firmware`（清单/按路径登记/校验）、`/api/firmware/upload`（浏览器文件上传登记）、`/api/flashers`（后端目录）、`/api/flasher/config`（后端配置）、`/api/flasher/test`（连接测试），都需要“固件烧录”功能权限（管理员和默认配置下的工程师）。字段与错误码见[接口参考](API.md)。
-6. **MES**：如需上报烧录事件，复用现有 MES 报文映射，`${report.flash_records}` 等字段可进入映射上下文。
+1. **编译器**：`compiler.py` 的 `ACTION_TYPES` 包含 `flash`，`_validate_action()` 校验固件名称非空且已登记（含 `${变量}` 的固件名留到运行时解析）、`flasher` 通道名（可选）为非空文本、`options` 中擦除/校验/复位为布尔值、超时为正数；v2 控制流经 `control_compiler.py` 复用同一校验。
+2. **执行器**：`executor.py` 的 `_execute_actions()` 增加 `flash` 分支，按动作指定的通道（settings 表 `flasher_profiles` 键）经 `resolve_flasher_profile()` + `create_flasher()` 创建烧录器并在运行内缓存复用；烧录进度通过 `on_progress` 回调实时写入测试项消息，前端轮询即可看到“烧录 40%：写入固件”；`FlashError` 转换为 `StepFailure`，按步骤失败处理（重试/`on_fail`）；并行分支使用独立烧录器实例，运行结束统一关闭。
+3. **开始测试预检**：`app.py` 的 `_flow_resource_conflict()` 除通讯项外也解析流程 flash 动作引用的通道（含默认通道）的资源键，串口被老化通道/别的测试/手动控制占着时 409 直接说明是谁，不白跑一次失败的测试。
+4. **数据库**：`flash_records` 表保存每次烧录的 `build_flash_record()` 结果（运行、测试项路径、SN、固件名称/版本/校验和、后端、结果、耗时、时间），`/api/test-runs/{id}` 与正式报告 JSON 均携带记录；`flash_jobs` 表保存烧录台任务本体。
+5. **前端**：脚本编辑器（列表与 Vue Flow 图形画布）提供“固件烧录”动作字段（固件仓下拉候选 + 烧录通道下拉）；“固件烧录”管理页提供固件登记（工作站路径或打开文件夹选择文件上传）、清单、SHA-256 校验和、烧录通道管理（分字段表单 + JSON 高级框 + 测试连接 + 设默认）；烧录台页提供批量提交、实时进度卡片与历史；生产测试页经测试项消息展示烧录进度；报告详情展示烧录记录。
+6. **API**：`/api/firmware`（清单/按路径登记/校验）、`/api/firmware/upload`（浏览器文件上传登记）、`/api/flashers`（后端目录）、`/api/flasher/profiles`（通道配置）、`/api/flasher/config`（默认通道视图，兼容旧接口）、`/api/flasher/test`（连接测试）、`/api/serial-ports`（串口枚举）、`/api/flash-jobs`（烧录台任务），都需要“固件烧录”功能权限（管理员和默认配置下的工程师；串口枚举另对通讯配置/手动控制开放）。字段与错误码见[接口参考](API.md)。
+7. **MES**：如需上报烧录事件，复用现有 MES 报文映射，`${report.flash_records}` 等字段可进入映射上下文。
+8. **打包**：`esptool`、`pyocd` 进入 hardware 可选依赖；PyInstaller spec 按 `esptool.targets`、`pyocd.probe`、`pyocd.target.builtin` 子模块收齐运行时动态加载的芯片/探针实现；峰岹 ForgeWriter 工具整目录放在仓库 `vendor/forge_writer/`，构建脚本把它拷进 Windows 发布包的 `testsystem/vendor/forge_writer/`（烧录通道 tool_path 留空即用自带的，Linux 包不带该工具）。
 
-## 7. 安全与生产注意
+## 9. 外部依赖一览（部署工位要装什么）
+
+| 芯片 | 烧录软件 | 随发布包自带？ | 工位上还要装的东西 |
+| --- | --- | --- | --- |
+| STM32（串口 ISP） | 本系统内置（AN3155 纯 pyserial 实现） | ✔ 无需外部软件 | 无；一条 USB 转串口线（自动复位模式要 BOOT0/RESET 接 DTR/RTS） |
+| LPC1768（串口 ISP） | 本系统内置（UM10360 纯 pyserial 实现） | ✔ 无需外部软件 | 无；同上 |
+| ESP32-S3 等 | esptool 库 | ✔ 已打进程序（hardware 依赖 + PyInstaller 收齐 targets） | 无；USB 转串口线（DTR/RTS 自动下载电路，或手动进 boot） |
+| STM32 / LPC1768（SWD） | pyOCD 库 | ✔ 已打进程序；**ST-Link 驱动安装器随包**（`vendor/st_link/`，ST-LINK Utility 4.6.0 安装器含 USB 驱动） | CMSIS-DAP/DAPLink 一般免驱（HID）；ST-Link 工位双击 `vendor/st_link/` 里的 setup 装一次；目标型号不在 pyOCD 内置列表时另下载厂商 CMSIS .pack 配到通道 `pack` 参数 |
+| J-Link（后端 jlink） | pylink-square（已打包）+ SEGGER 软件 | ✔ **安装器随包**（`vendor/jlink/JLink_Windows_*.exe`） | 工位双击安装器装一次（默认选项即可，含 J-Link USB 驱动）；pylink 自动找到安装目录里的 DLL。量产校验/解锁尚未封装（见 §5.7 TODO），SWD 烧录优先用 pyocd |
+| CC2530（external_tool 配方） | TI SmartRF Flash Programmer 1.12.8 | ✔ **安装包随包**（`vendor/cc_tool/Flash-programmer-1.12.8.zip`） | 解压后双击 Setup 安装一次（含 CC Debugger USB 驱动），通道命令模板指向安装目录。开源 cc-tool 没有官方 Windows 预编译构建（原项目只支持 Linux/macOS），所以选 TI 工具；TI 许可限公司内部部署使用、不得对外再分发 |
+| 峰岹 FU68xx（ForgeWriter） | `FTMcuForgeWriter.exe` | ✔ 工具整目录随 Windows 发布包（`vendor/forge_writer/`） | 工位要启用 **.NET Framework 3.5+**（Win10/11：控制面板 → 程序 → 启用或关闭 Windows 功能）；MCU USB Debug Adapter 免驱（USB 大容量存储类） |
+
+共同前提：hardware 可选依赖（pyserial 等）已在发布包里，源码运行时 `uv sync --extra hardware` 装齐。
+J-Link / TI 安装器的源文件在仓库 `vendor/jlink/`、`vendor/cc_tool/`（各目录 README 是部署说明），
+打包缺失时构建只告警不拦截；峰岹 ForgeWriter 是运行时默认路径的来源，缺失会拦构建。
+
+## 10. 芯片最小验证清单（实机联调）
+
+每颗芯片接好线后，按此顺序验证（通道先配好，烧录台手动烧）：
+
+1. **STM32 串口 ISP**：BOOT0=1 复位 → 通道「测试连接」（只查配置）→ 烧录台烧一版固件 → 看 `details.chip_id` 是否与芯片相符 → 复位后应用正常运行 → 再烧一次验证重复烧录；
+2. **LPC1768 ISP**：按住 ISP 键复位 → 烧录 → `details.part_id` 应为 637615927（LPC1768）→ 校验通过 → `G` 后应用运行；
+3. **ESP32-S3**：`idf.py merge-bin` 出整包 → 烧 0x0 → MD5 校验通过 → `hard_reset` 后应用起来；换 921600/460800 波特率各试一次确认下载电路稳定；
+4. **CC2530**：装 `vendor/cc_tool/` 里的 TI Flash Programmer（解压双击 Setup，含驱动）→ CC Debugger 接好（良态灯亮）→ external_tool 命令模板指向安装目录的烧录程序 → 烧录台提交 → 工具输出进 `details.log_tail`（返回码与输出尾部都有留痕）；
+5. **峰岹 FU6861L（ForgeWriter）**：MCU USB Debug Adapter 插好（PWR 灯亮）→ 通道 tool_path 留空（用自带工具）+ chip_index → 测试连接 → 烧录台烧 16KB 整片 bin → 校验通过 → 失败时先看错误里的 Result.log 尾部与返回值含义（§5.9）；
+6. **SWD（pyOCD）**：`pyocd list` 确认探针 → 通道填 target → 烧 + 回读校验 + 复位。
+
+## 11. 安全与生产注意
 
 1. 固件仓纳入数据目录权限控制和备份范围，防止固件被替换；`find_firmware()` 的 SHA-256 校验是入烧前的最后防线。
 2. 烧录是写操作：确认型号匹配（`product_model`）、供电稳定和断电恢复策略，避免把产品刷成砖。
-3. 解锁和整片擦除会清除设备数据，必须确认业务允许，并在烧录记录中保留原始状态。
-4. 外部工具后端务必配置 `timeout_ms`，防止厂商工具挂死阻塞工位。
-5. 烧录失败的产品不要直接重测同一 SN，先按第 6 节的记录定位是文件、连接还是目标芯片问题。
+3. 解锁和整片擦除会清除设备数据（STM32 ISP 的擦除是整片擦、`unprotect` 还会再整片擦一次），必须确认业务允许，并在烧录记录中保留原始状态。
+4. 外部工具后端务必配置 `timeout_ms`，防止厂商工具挂死阻塞工位；串口 ISP 的进度回调在执行器预算内跑，测试项超时会按超时判失败。
+5. 烧录失败的产品不要直接重测同一 SN，先按第 8 节的记录定位是文件、连接还是目标芯片问题。
 6. 与测试流程一样，烧录脚本和固件版本应由管理员维护，操作工只执行。

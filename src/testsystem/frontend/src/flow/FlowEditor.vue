@@ -3,7 +3,7 @@
  * 图形流程画布编辑器：基于 Vue Flow 渲染节点与连线，
  * 支持拖拽排序、连线重组逻辑、点选节点打开属性检查器；与步骤列表/JSON 共享同一份草稿。
  */
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { Background } from "@vue-flow/background";
 import { Controls } from "@vue-flow/controls";
 import { MiniMap } from "@vue-flow/minimap";
@@ -59,7 +59,19 @@ const safeFlow = computed(() => {
 });
 const layout = computed(() => buildGraph(normalized.value, safeFlow.value));
 
-watch(layout, (next) => { nodes.value = next.nodes; }, { immediate: true });
+watch(layout, async (next, previous) => {
+  nodes.value = next.nodes;
+  // 结构变化（切换流程、增删节点、应用 JSON、导入）时 dagre 位置整体挪动：等渲染完
+  // 重新 fitView，否则新节点可能整个落在视口外，画布看起来是空的（只剩背景网格）。
+  // 仅内容编辑（改名/改参数）节点集合不变，保持当前视口不跳动。
+  const previousIds = new Set((previous?.nodes ?? []).map((node) => node.id));
+  const structureChanged =
+    !previous || next.nodes.length !== previousIds.size || next.nodes.some((node) => !previousIds.has(node.id));
+  if (!structureChanged) return;
+  await nextTick();
+  if (!canvasRef.value) return;
+  requestAnimationFrame(() => fitView({ padding: 0.15, maxZoom: 1 }));
+}, { immediate: true });
 
 /** 所有编辑的统一出口：规范化 → 回写父页面草稿。 */
 function updateDefinition(next: FlowDefinition) {

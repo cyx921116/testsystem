@@ -342,6 +342,8 @@ _OPTIONAL_DRIVERS = (
     ("蓝牙 BLE（bleak）", "bleak"),
     ("MQTT（paho-mqtt）", "paho.mqtt.client"),
     ("J-Link（pylink-square）", "pylink"),
+    ("ESP32 烧录（esptool）", "esptool"),
+    ("SWD 烧录（pyOCD）", "pyocd"),
 )
 
 

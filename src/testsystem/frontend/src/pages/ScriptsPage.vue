@@ -13,7 +13,7 @@ import NavIcon from "../components/NavIcon.vue";
 import ScriptImportModal from "../components/ScriptImportModal.vue";
 import { loadCommItems } from "../stores/commItems";
 import { confirmDialog } from "../stores/confirm";
-import { data, loadFirmware, loadMasterData, loadScripts } from "../stores/data";
+import { data, loadFlasherProfiles, loadFirmware, loadMasterData, loadScripts } from "../stores/data";
 import { toast } from "../stores/toast";
 
 /**
@@ -203,7 +203,7 @@ async function duplicateScript(script: ScriptInfo) {
 async function toggleScriptEnabled(script: ScriptInfo) {
   try {
     if (script.enabled) {
-      await api(`/api/scripts/${script.id}`, { method: "DELETE" });
+      await api(`/api/scripts/${script.id}/disable`, { method: "POST" });
       toast(`流程「${script.name}」已停用，历史报告保留快照`, "success");
     } else {
       const saved = await api<ScriptInfo>(`/api/scripts/${script.id}`, { method: "PUT", body: { definition: script.definition } });
@@ -211,6 +211,37 @@ async function toggleScriptEnabled(script: ScriptInfo) {
       toast(`流程「${script.name}」已重新启用（v${saved.version}）`, "success");
     }
     await loadScripts();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+/** 删除流程：从流程库移除（历史运行与报告保留快照）；正被进行中的老化任务引用时后端拒绝。 */
+async function deleteScript(script: ScriptInfo) {
+  const ok = await confirmDialog({
+    title: "删除测试流程？",
+    message: `流程「${script.name}」将从流程库移除。历史运行与报告保留脚本快照，不受影响；`
+      + "但执行台/老化将无法再选用它，进行中的老化任务需先停止。此操作不可撤销。",
+    confirmLabel: "删除流程",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const result = await api<{ message: string }>(`/api/scripts/${script.id}`, { method: "DELETE" });
+    toast(result.message, "success");
+    const wasOpen = draftId.value === script.id;
+    await loadScripts();
+    if (wasOpen) {
+      // 删掉的是当前打开的流程：编辑器切走，避免对着已删除的草稿保存
+      draftId.value = null;
+      draftVersion.value = 0;
+      draft.value = null;
+      if (data.scripts.length) openScript(data.scripts[0].id);
+      else {
+        draft.value = newScriptDraft();
+        takeSnapshot();
+      }
+    }
   } catch (error) {
     toast((error as Error).message, "error");
   }
@@ -456,7 +487,7 @@ onMounted(async () => {
   window.addEventListener("keydown", onSaveShortcut);
   window.addEventListener("beforeunload", onBeforeUnload);
   await Promise.all([
-    loadMasterData(), loadFirmware(), loadScripts().catch((error) => toast((error as Error).message, "error")),
+    loadMasterData(), loadFirmware(), loadFlasherProfiles(), loadScripts().catch((error) => toast((error as Error).message, "error")),
     loadCommItems(),
     loadActiveDebug(),
   ]);
@@ -555,6 +586,7 @@ function onSaveShortcut(event: KeyboardEvent) {
                     :title="script.enabled ? '停用后执行台不再索引，历史报告保留' : '重新启用（保存通道，版本 +1）'"
                     @click.stop="toggleScriptEnabled(script)"
                   >{{ script.enabled ? "停用" : "启用" }}</button>
+                  <button title="从流程库删除（历史报告保留快照；正被进行中的老化任务引用时会拒绝）" class="script-delete" @click.stop="deleteScript(script)">删除</button>
                 </div>
               </div>
               <div v-if="!group.scripts.length" class="script-group-empty">该产品暂无流程</div>
@@ -699,6 +731,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 .script-list-item:hover .script-item-actions, .script-list-item.active .script-item-actions { visibility: visible; }
 .script-item-actions button { padding: 2px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text-2); font-size: 11px; white-space: nowrap; }
 .script-item-actions button:hover { border-color: var(--link); color: var(--link); }
+.script-item-actions button.script-delete:hover { border-color: var(--fail); color: var(--fail); }
 .script-group-empty { padding: 6px 10px; color: var(--text-3); font-size: 11.5px; }
 
 /* 编辑器元信息栅格：名称 / 产品 / 工站 / 复测次数 / 版本状态盒 */

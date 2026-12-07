@@ -46,6 +46,7 @@ FEATURES: dict[str, str] = {
     "protocols": "通讯配置",
     "manual": "手动控制",
     "firmware": "固件烧录",
+    "flash": "烧录台",
     "mes": "MES 集成",
     "reports": "报告中心",
     "aging": "老化测试",
@@ -55,7 +56,7 @@ FEATURES: dict[str, str] = {
 #: （生产测试与老化测试都是产线执行类功能），工程师默认开放技术调试类功能（不含 MES 集成与账号管理）
 ROLE_DEFAULT_FEATURES: dict[str, list[str]] = {
     "operator": ["production", "reports", "aging"],
-    "engineer": ["production", "reports", "aging", "scripts", "protocols", "manual", "firmware"],
+    "engineer": ["production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash"],
 }
 
 #: 默认账号：(用户名, 显示名, 角色, 初始密码环境变量名, 初始密码)。初始化时写入；

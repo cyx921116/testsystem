@@ -26,6 +26,8 @@ const props = defineProps<{ action: Action; protocol?: string }>();
 const emit = defineEmits<{ change: [action: Action] }>();
 
 const firmware = computed(() => data.firmware);
+/** 烧录通道候选：固件烧录页维护；未加载/未配置时空列表，下拉里只剩"默认通道"。 */
+const flashProfiles = computed(() => data.flashProfiles?.profiles ?? []);
 const params = computed<Record<string, unknown>>(() => (props.action.params || {}) as Record<string, unknown>);
 const operation = computed(() => String(props.action.operation || ""));
 const assertion = computed(() => props.action as unknown as Assertion);
@@ -134,6 +136,17 @@ function selectValue(event: Event): string {
 
 function update(patch: Partial<Action>) {
   emit("change", { ...props.action, ...patch });
+}
+
+/** 选烧录通道：选"默认通道"时删掉 flasher 字段（留空与不填都走默认通道）。 */
+function updateFlasher(event: Event) {
+  const name = (event.target as HTMLSelectElement).value;
+  if (name) update({ flasher: name });
+  else {
+    const next: Record<string, unknown> = { ...props.action };
+    delete next.flasher;
+    emit("change", next as Action);
+  }
 }
 
 function updateParam(key: string, value: unknown) {
@@ -531,6 +544,18 @@ function openPicker(spec: CarveraParamSpec) {
         <option v-for="item in firmware" :key="item.name" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }}</option>
       </datalist>
       <small class="pilot-field-hint">候选来自“固件烧录”页面登记的固件仓；也可填 ${变量} 在运行时解析。</small>
+    </label>
+    <label class="pilot-field">
+      <span>烧录通道（可选）</span>
+      <select :value="String(action.flasher ?? '')" @change="updateFlasher($event)">
+        <option value="">默认通道</option>
+        <option v-for="profile in flashProfiles" :key="profile.name" :value="profile.name">
+          {{ profile.name }} · {{ profile.backend }}
+        </option>
+      </select>
+      <small class="pilot-field-hint">
+        {{ flashProfiles.length ? "通道在固件烧录页维护（串口 ISP / SWD / esptool 各自的串口与器件参数）；不选走默认通道。" : "尚无烧录通道：到固件烧录页新增，或留空用默认配置。" }}
+      </small>
     </label>
     <div class="pilot-field-grid">
       <label class="pilot-field"><span>目标槽位（可选）</span><input :value="String(action.target ?? '')" @input="update({ target: inputValue($event) })"></label>

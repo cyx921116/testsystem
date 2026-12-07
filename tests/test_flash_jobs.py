@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from testsystem.comm_resources import RESOURCES
+from testsystem.database import Database
+from testsystem.flasher import FlashError, register_firmware
+from testsystem.flash_jobs import FlashJobManager
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    """独立数据目录与库：固件仓、烧录通道、任务管理器各一套。"""
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
+    database = Database(tmp_path / "jobs.db")
+    database.initialize()
+    firmware = tmp_path / "app_v9.9.9.bin"
+    firmware.write_bytes(b"\x5A" * 512)
+    register_firmware(firmware, version="9.9.9")
+    RESOURCES.reset()
+    manager = FlashJobManager(database, occupied_resources=lambda: {})
+    manager.recover()
+    yield manager
+    manager.shutdown()
+    RESOURCES.reset()
+
+
+def wait_finished(manager: FlashJobManager, job_id: int, timeout: float = 15.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = manager.get(job_id)
+        assert job is not None
+        if job["status"] not in {"QUEUED", "RUNNING"}:
+            return job
+        time.sleep(0.05)
+    raise AssertionError("任务没有在时限内结束")
+
+
+def test_submit_runs_and_records(env):
+    jobs = env.submit([{"profile": "default", "firmware": "app_v9.9.9.bin", "sn": "SN-A", "target": ""}], "STATION-1", "op1")
+    assert len(jobs) == 1
+    job = wait_finished(env, jobs[0]["id"])
+    assert job["status"] == "OK"
+    assert job["progress"] == 100
+    assert "app_v9.9.9.bin" in job["message"]
+    # 完成的任务同步写了一条 flash_records（run_id 为 NULL：手动烧录不关联测试运行）
+    record = env._db.one("SELECT * FROM flash_records WHERE sn = 'SN-A'")
+    assert record is not None
+    assert record["ok"] == 1
+    assert record["run_id"] is None
+    assert record["item_path"] == f"flash-job:{jobs[0]['id']}"
+
+
+def test_batch_parallel_two_simulator_channels(env):
+    database = env._db
+    database.save_setting("flasher_profiles", {
+        "default": "工位1",
+        "profiles": [
+            {"name": "工位1", "backend": "simulator", "config": {"step_delay_ms": 100}},
+            {"name": "工位2", "backend": "simulator", "config": {"step_delay_ms": 100}},
+        ],
+    })
+    jobs = env.submit([
+        {"profile": "工位1", "firmware": "app_v9.9.9.bin", "sn": "SN-1", "target": ""},
+        {"profile": "工位2", "firmware": "app_v9.9.9.bin", "sn": "SN-2", "target": ""},
+    ], "STATION-1", "op")
+    results = [wait_finished(env, job["id"]) for job in jobs]
+    assert all(job["status"] == "OK" for job in results)
+    assert all(job["details"]["duration_ms"] >= 0 for job in results)
+
+
+def test_duplicate_channel_in_batch_rejected(env):
+    with pytest.raises(FlashError, match="两次"):
+        env.submit([
+            {"profile": "default", "firmware": "app_v9.9.9.bin", "sn": "SN-1", "target": ""},
+            {"profile": "default", "firmware": "app_v9.9.9.bin", "sn": "SN-2", "target": ""},
+        ], "STATION-1", "op")
+
+
+def test_missing_firmware_rejected(env):
+    with pytest.raises(FlashError, match="未登记"):
+        env.submit([{"profile": "default", "firmware": "no_such.bin"}], "STATION-1", "op")
+
+
+def test_unknown_profile_rejected(env):
+    with pytest.raises(FlashError, match="烧录通道"):
+        env.submit([{"profile": "不存在", "firmware": "app_v9.9.9.bin"}], "STATION-1", "op")
+
+
+def test_cancel_queued_only(env):
+    """并行上限 1：第一个在跑不能取消，第二个（另一批提交）还在排队可以取消。"""
+    env._db.save_setting("flasher_profiles", {
+        "default": "慢速",
+        "profiles": [{"name": "慢速", "backend": "simulator", "config": {"step_delay_ms": 300}}],
+    })
+    env._db.save_setting("flash_job_parallel", 1)
+    first = env.submit([{"profile": "慢速", "firmware": "app_v9.9.9.bin", "sn": "SN-1", "target": ""}], "STATION-1", "op")
+    second = env.submit([{"profile": "慢速", "firmware": "app_v9.9.9.bin", "sn": "SN-2", "target": ""}], "STATION-1", "op")
+    running, queued = first[0], second[0]
+    # 等第一个真正开跑（QUEUED → RUNNING），第二个被并行上限卡在排队
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and env.get(running["id"])["status"] == "QUEUED":
+        time.sleep(0.02)
+    cancelled = env.cancel(queued["id"])
+    assert cancelled["status"] == "CANCELLED"
+    with pytest.raises(FlashError, match="不支持中途取消"):
+        env.cancel(running["id"])
+    assert wait_finished(env, running["id"])["status"] == "OK"
+
+
+def test_recover_marks_interrupted(env):
+    now = "2026-12-08T00:00:00+00:00"
+    env._db.execute(
+        "INSERT INTO flash_jobs(profile, backend, firmware_name, sn, status, progress, message, details_json, "
+        "created_at, updated_at) VALUES ('default', 'simulator', 'app_v9.9.9.bin', '', 'RUNNING', 40, '', '{}', ?, ?)",
+        (now, now),
+    )
+    env.recover()
+    row = env._db.one("SELECT status, message FROM flash_jobs")
+    assert row["status"] == "FAIL"
+    assert "中断" in row["message"]
+
+
+def test_history_and_active_split(env):
+    jobs = env.submit([{"profile": "default", "firmware": "app_v9.9.9.bin", "sn": "SN-H", "target": ""}], "STATION-1", "op")
+    wait_finished(env, jobs[0]["id"])
+    assert env.active() == []
+    history = env.history()
+    assert [job["id"] for job in history] == [jobs[0]["id"]]
+    assert history[0]["details"]["duration_ms"] >= 0

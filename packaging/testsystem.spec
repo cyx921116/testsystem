@@ -40,10 +40,16 @@ hiddenimports = [
     # Excel 模板在函数里导入的子模块；--check 自检按名字导入的驱动
     "openpyxl.styles", "openpyxl.utils", "openpyxl.worksheet.datavalidation", "et_xmlfile",
     "serial", "can", "pymodbus", "bleak", "paho.mqtt.client", "pylink",
+    # 烧录后端：esptool / pyOCD 在烧录动作里才 import，顶层名要先收进来
+    "esptool", "pyocd",
 ]
 # 下面这些包在运行时按名字动态加载子模块（uvicorn 按 "auto" 这类配置名选实现，
-# python-can 和 bleak 选各厂商后端）：构建机器上有什么就收什么（Windows 上没有 bluez，Linux 上没有 winrt）
-for _package in ("uvicorn.loops", "uvicorn.protocols", "uvicorn.lifespan", "can.interfaces", "bleak.backends"):
+# python-can 和 bleak 选各厂商后端，esptool/pyocd 按芯片型号与探针类型挑子模块）：
+# 构建机器上有什么就收什么（Windows 上没有 bluez，Linux 上没有 winrt）
+for _package in (
+    "uvicorn.loops", "uvicorn.protocols", "uvicorn.lifespan", "can.interfaces", "bleak.backends",
+    "esptool.targets", "pyocd.probe", "pyocd.target.builtin",
+):
     hiddenimports += submodule_names(_package)
 
 a = Analysis(

@@ -39,6 +39,32 @@ def test_register_and_find_firmware(firmware_repo):
     assert by_name["path"]
 
 
+def test_delete_firmware_removes_entry_and_file(firmware_repo):
+    from testsystem.flasher import delete_firmware
+    from testsystem.flasher import firmware_dir
+
+    entry = register_firmware(firmware_repo, version="1.0.0")
+    deleted = delete_firmware("app.bin")
+    assert deleted["id"] == entry["id"]
+    assert load_firmware_index() == []
+    assert not (firmware_dir() / "app.bin").exists()
+    with pytest.raises(FlashError, match="固件未登记"):
+        find_firmware("app.bin")
+    # 同名固件可以重新登记（拿到新条目）
+    again = register_firmware(firmware_repo, version="1.1.0")
+    assert again["name"] == "app.bin" and again["id"] != entry["id"]
+
+
+def test_delete_firmware_by_id_and_missing(firmware_repo):
+    from testsystem.flasher import delete_firmware
+
+    entry = register_firmware(firmware_repo, version="1.0.0")
+    deleted = delete_firmware(entry["id"])
+    assert deleted["name"] == "app.bin"
+    with pytest.raises(FlashError, match="固件未登记"):
+        delete_firmware("app.bin")
+
+
 def test_register_same_name_replaces_index_entry(firmware_repo):
     register_firmware(firmware_repo, version="1.0.0")
     register_firmware(firmware_repo, version="1.1.0")
@@ -169,10 +195,12 @@ def test_create_flasher_unknown_backend():
 def test_flasher_catalog_lists_backends():
     catalog = flasher_catalog()
     names = {item["name"] for item in catalog}
-    assert names == {"simulator", "jlink", "external_tool"}
+    assert names == {"simulator", "jlink", "external_tool", "stm32_isp", "lpc_isp", "esptool", "pyocd", "forge_writer"}
     simulator = next(item for item in catalog if item["name"] == "simulator")
     assert simulator["driver_available"] is True
     assert simulator["description"]
+    # 串口 ISP 只依赖 pyserial（hardware extra 必装），目录里应标记为可用
+    assert next(item for item in catalog if item["name"] == "stm32_isp")["driver_available"] is True
 
 
 def test_corrupted_index_entries_raise_readable_errors(firmware_repo):

@@ -18,6 +18,9 @@ hardware = [
     "bleak>=0.22,<2",
     "paho-mqtt>=2.1,<3",
     "pylink-square>=1.4,<2",
+    # 烧录后端：esptool 5.x 改了库 API，锁 4.x；pyOCD 覆盖 STM32/LPC1768 等 SWD 芯片
+    "esptool>=4.7,<5",
+    "pyocd>=0.36,<1",
 ]
 
 [dependency-groups]

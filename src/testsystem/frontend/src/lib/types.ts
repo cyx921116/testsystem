@@ -45,6 +45,8 @@ export interface StationSettings {
   max_retests: number;
   /** 多工位并行上限：全部工位同时 RUNNING 的运行总数（含调试），超出时新测试拒绝开始 */
   max_parallel_tests?: number;
+  /** 烧录台并行上限：同时执行的手动烧录任务数 */
+  flash_job_parallel?: number;
   auto_upload: boolean;
   /** 扫码即测：扫码预检通过后自动开始测试 */
   auto_start?: boolean;
@@ -287,6 +289,47 @@ export interface FlasherInfo {
   name: string;
   description: string;
   driver_available: boolean;
+}
+
+/** 一条烧录通道：名字 + 后端 + 该后端的连接参数（串口/探针/器件名/基地址等）。 */
+export interface FlasherProfile {
+  name: string;
+  backend: string;
+  config: Record<string, any>;
+}
+
+/** 烧录通道配置整体：default 为默认通道名。 */
+export interface FlasherProfiles {
+  default: string;
+  profiles: FlasherProfile[];
+}
+
+/** 本机串口（GET /api/serial-ports）：烧录通道与通讯配置的串口下拉用。 */
+export interface SerialPortInfo {
+  device: string;
+  description: string;
+  hwid: string;
+}
+
+/** 烧录台任务：QUEUED 排队中 → RUNNING 执行 → OK / FAIL / CANCELLED。 */
+export interface FlashJob {
+  id: number;
+  profile: string;
+  backend: string;
+  firmware_name: string;
+  firmware_version: string;
+  firmware_sha256: string;
+  sn: string;
+  target: string;
+  station: string;
+  operator: string;
+  status: "QUEUED" | "RUNNING" | "OK" | "FAIL" | "CANCELLED";
+  progress: number;
+  message: string;
+  details?: Record<string, any>;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
 }
 
 export interface CommLogEntry {

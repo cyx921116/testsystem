@@ -135,6 +135,27 @@ def find_firmware(name_or_id: str) -> dict[str, Any]:
     raise FlashError(f"固件未登记：{name_or_id}")
 
 
+def delete_firmware(name_or_id: str) -> dict[str, Any]:
+    """删除固件：从清单移除条目并删除仓里的文件，返回被删的条目；未登记抛 FlashError。
+
+    历史烧录记录（flash_records）保存的是名称/版本/校验和的快照，不受删除影响。
+    """
+    with _INDEX_LOCK:
+        index = load_firmware_index()
+        entry = next((item for item in index if item.get("name") == name_or_id or item.get("id") == name_or_id), None)
+        if entry is None:
+            raise FlashError(f"固件未登记：{name_or_id}")
+        index.remove(entry)
+        save_firmware_index(index)
+    path = firmware_dir() / str(entry.get("name", ""))
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError as exc:
+        raise FlashError(f"固件已从清单移除，但文件删除失败（可手动删）：{path}：{exc}") from exc
+    return entry
+
+
 def default_flash_options() -> dict[str, Any]:
     """烧录默认选项：擦除、校验、复位开启；超时未指定时由烧录后端配置决定。"""
     return {"erase": True, "verify": True, "reset": True}
@@ -195,6 +216,35 @@ def build_flash_record(
     }
 
 
+def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
+    """把 build_flash_record() 的结果写入 flash_records 表（流程烧录与烧录台共用）。
+
+    run_id 为空（烧录台手动任务不关联测试运行）时存 NULL：该列带外键，空字符串会违约。
+    """
+    firmware = record.get("firmware") or {}
+    db.execute(
+        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, firmware_name, firmware_version, "
+        "firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            record.get("run_id") or None,
+            record.get("item", ""),
+            record.get("sn", ""),
+            record.get("station", ""),
+            record.get("operator", ""),
+            firmware.get("name", ""),
+            firmware.get("version", ""),
+            firmware.get("sha256", ""),
+            record.get("backend", ""),
+            int(record.get("ok", False)),
+            record.get("message", ""),
+            int(record.get("duration_ms", 0)),
+            json_dumps(record.get("details") or {}),
+            record.get("finished_at") or utc_now(),
+        ),
+    )
+
+
 class BaseFlasher:
     """烧录后端统一接口。config 为该后端的连接参数，结构与协议配置一致为普通 dict。"""
 
@@ -212,6 +262,11 @@ class BaseFlasher:
     def flash(self, request: dict[str, Any], on_progress: ProgressCallback | None = None) -> dict[str, Any]:
         """执行烧录并返回结果字典；子类必须实现。"""
         raise NotImplementedError
+
+    def resource_keys(self) -> list[str]:
+        """烧录时要独占的通讯资源标识（``serial:COM7`` 等），经 comm_resources 与
+        生产测试/手动控制/老化通道互斥；不占共享资源的后端返回空列表。"""
+        return []
 
     def close(self) -> None:
         """复位连接标记；持有真实句柄的子类覆盖时先释放资源。"""
@@ -290,6 +345,10 @@ class JLinkFlasher(BaseFlasher):
     """
 
     name = "jlink"
+
+    def resource_keys(self) -> list[str]:
+        """同一台 J-Link 同一时刻只能被一方使用（与通讯层的 jlink 资源标识一致）。"""
+        return ["jlink:local"]
 
     def probe(self) -> dict[str, Any]:
         """检查 pylink-square 是否已安装。"""
@@ -421,35 +480,137 @@ def _split_command(command: str) -> list[str]:
     return shlex.split(command)
 
 
-# 烧录后端注册表：名称 → 实现类
-FLASHER_CLASSES = {
+# 烧录后端注册表。simulator/jlink/external_tool 的实现就在本文件；串口 ISP /
+# esptool / pyOCD / 峰岹 ForgeWriter 在 flashers 子包里，这里只登记（模块路径, 类名）
+# 按需导入——直接在文件底部 from .flashers.x import 会形成循环导入
+# （先导入子包模块时：子包 → flasher → 子包还没执行完，类还不存在）。
+LAZY_FLASHERS: dict[str, tuple[str, str]] = {
+    "stm32_isp": ("testsystem.flashers.stm32_isp", "STM32ISPFlasher"),
+    "lpc_isp": ("testsystem.flashers.lpc_isp", "LPCISPFlasher"),
+    "esptool": ("testsystem.flashers.esp", "EsptoolFlasher"),
+    "pyocd": ("testsystem.flashers.pyocd", "PyOCDFlasher"),
+    "forge_writer": ("testsystem.flashers.forge_writer", "ForgeWriterFlasher"),
+}
+
+FLASHER_CLASSES: dict[str, type[BaseFlasher]] = {
     "simulator": SimulatorFlasher,
     "jlink": JLinkFlasher,
     "external_tool": ExternalToolFlasher,
 }
 
+#: 全部后端名（目录顺序即前端下拉顺序）
+FLASHER_NAME_ORDER = ("simulator", "stm32_isp", "lpc_isp", "esptool", "pyocd", "forge_writer", "jlink", "external_tool")
+
 # 后端 → 依赖的驱动模块（None 表示无外部依赖），用于目录中的“驱动可用”标记
 DRIVER_MODULES = {
     "simulator": None,
+    "stm32_isp": "serial",
+    "lpc_isp": "serial",
+    "esptool": "esptool",
+    "pyocd": "pyocd",
+    "forge_writer": None,
     "jlink": "pylink",
     "external_tool": None,
 }
 
 
+def has_flasher(name: str) -> bool:
+    """名字是否是已注册的烧录后端（含 flashers 子包里按需导入的那批）。"""
+    return name in FLASHER_CLASSES or name in LAZY_FLASHERS
+
+
+def _flasher_class(name: str) -> type[BaseFlasher]:
+    """取后端实现类：子包后端首次取用时导入对应模块并缓存。"""
+    if name not in FLASHER_CLASSES:
+        module_name, class_name = LAZY_FLASHERS[name]
+        module = importlib.import_module(module_name)
+        FLASHER_CLASSES[name] = getattr(module, class_name)
+    return FLASHER_CLASSES[name]
+
+
 def create_flasher(name: str, config: dict[str, Any] | None = None) -> BaseFlasher:
     """按名称实例化烧录后端；未知名称抛 FlashError。"""
-    try:
-        return FLASHER_CLASSES[name](config)
-    except KeyError as exc:
-        raise FlashError(f"不支持的烧录后端：{name}") from exc
+    if not has_flasher(name):
+        raise FlashError(f"不支持的烧录后端：{name}")
+    return _flasher_class(name)(config)
+
+
+# ---------- 烧录通道（profiles） ----------
+#
+# 一条通道 = 名字 + 后端 + 该后端的连接参数（串口/探针/器件名/基地址……）。
+# settings 表 ``flasher_profiles`` 键存 {"default": 名, "profiles": [...]}；
+# 测试流程的 flash 动作用 ``flasher`` 字段按名字选通道，烧录台多工位并行时
+# 每个工位一条通道。旧部署只有一个全局 ``flasher`` 键：数据库初始化时迁移成
+# 名为 default 的通道，executor 找不到 profiles 时也回退到旧键，行为不变。
+
+DEFAULT_FLASHER_PROFILES = {
+    "default": "default",
+    "profiles": [{"name": "default", "backend": "simulator", "config": {"step_delay_ms": 50}}],
+}
+
+
+def normalize_flasher_profiles(value: Any) -> dict[str, Any]:
+    """校验并规范化通道配置；不合法抛 FlashError（API 层转 422）。
+
+    校验：default 名字必须存在；每个通道名字非空且唯一、backend 在注册表里、
+    config 是字典。返回 {"default": 名, "profiles": [{"name","backend","config"}]}。
+    """
+    if not isinstance(value, dict):
+        raise FlashError("烧录通道配置必须是对象")
+    profiles = value.get("profiles")
+    if not isinstance(profiles, list) or not profiles:
+        raise FlashError("烧录通道配置里至少要有一条通道（profiles 不能为空）")
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for position, entry in enumerate(profiles):
+        if not isinstance(entry, dict):
+            raise FlashError(f"第 {position + 1} 条通道必须是对象")
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            raise FlashError(f"第 {position + 1} 条通道缺少名字")
+        if len(name) > 40:
+            raise FlashError(f"通道名字过长（{len(name)} > 40）：{name}")
+        if name in seen:
+            raise FlashError(f"通道名字重复：{name}")
+        backend = str(entry.get("backend") or "").strip()
+        if not has_flasher(backend):
+            raise FlashError(f"通道 {name} 的后端不支持：{backend or '（空）'}")
+        config = entry.get("config")
+        if not isinstance(config, dict):
+            raise FlashError(f"通道 {name} 的参数必须是对象")
+        seen.add(name)
+        normalized.append({"name": name, "backend": backend, "config": config})
+    default = str(value.get("default") or "").strip()
+    if default not in seen:
+        raise FlashError(f"默认通道 {default or '（空）'} 不在通道列表里")
+    return {"default": default, "profiles": normalized}
+
+
+def resolve_flasher_profile(profiles: Any, name: str = "") -> tuple[str, dict[str, Any], str]:
+    """按名字找通道，返回 (backend, config, 通道名)；name 为空用默认通道。
+
+    profiles 为 None/空（旧库尚未迁移）时抛 FlashError——executor 调用前会先
+    回退到旧 ``flasher`` 键，这里只处理 profiles 里找不到名字的情况。
+    """
+    normalized = normalize_flasher_profiles(profiles)
+    wanted = name.strip()
+    profile_name = wanted or normalized["default"]
+    for entry in normalized["profiles"]:
+        if entry["name"] == profile_name:
+            return entry["backend"], entry["config"], entry["name"]
+    available = "、".join(entry["name"] for entry in normalized["profiles"])
+    raise FlashError(
+        f"烧录通道 {profile_name or '（空）'} 不存在（可用通道：{available}）；"
+        "检查流程里 flash 动作的 flasher 字段，或在固件烧录页新增通道"
+    )
 
 
 def flasher_catalog() -> list[dict[str, Any]]:
     """烧录后端目录（固件烧录页下拉用）：描述取类 docstring 首行，并标记驱动可用性。"""
     catalog = []
-    for name, cls in FLASHER_CLASSES.items():
+    for name in FLASHER_NAME_ORDER:
         module = DRIVER_MODULES[name]
-        description = (cls.__doc__ or "").strip()
+        description = (_flasher_class(name).__doc__ or "").strip()
         catalog.append({
             "name": name,
             "description": description.splitlines()[0] if description else "",

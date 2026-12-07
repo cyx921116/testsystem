@@ -365,6 +365,11 @@ def _validate_action(action: Any, path: str, errors: list[str], protocol: Any = 
                 errors.append(f"{path}.firmware {exc}")
         if "save_as" in action and not VARIABLE_PATTERN.fullmatch(str(action["save_as"])):
             errors.append(f"{path}.save_as 不是合法变量名")
+        if "flasher" in action:
+            # 烧录通道（固件烧录页配置的通道名）：编译期只查形态，名字是否存在留到
+            # 运行时报错（通道配置随时可改，编译期校验会把合法流程误拦在保存时）
+            if not isinstance(action["flasher"], str) or not action["flasher"].strip():
+                errors.append(f"{path}.flasher 必须是非空文本（烧录通道名，在固件烧录页配置）")
         options = action.get("options", {})
         if not isinstance(options, dict):
             errors.append(f"{path}.options 必须是 JSON 对象")

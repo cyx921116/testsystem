@@ -1,0 +1,241 @@
+<script setup lang="ts">
+/**
+ * 烧录台：多工位并行手动烧录。
+ * 一次提交多行（烧录通道 + 固件 + 可选 SN），每行一个任务独立执行；进行中的任务
+ * 以卡片展示实时进度（后端逐块上报，页面 700ms 轮询），只能取消还在排队的任务。
+ * 烧录完成的任务与流程烧录共用 flash_records 追溯，报告中心按 SN 可查。
+ */
+import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { api } from "../lib/api";
+import { formatTime } from "../lib/format";
+import type { FlashJob } from "../lib/types";
+import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
+import { toast } from "../stores/toast";
+import StatusBadge from "../components/StatusBadge.vue";
+
+interface JobRow {
+  profile: string;
+  firmware: string;
+  sn: string;
+  target: string;
+}
+
+const rows = reactive<JobRow[]>([emptyRow()]);
+const submitting = ref(false);
+const activeJobs = ref<FlashJob[]>([]);
+const history = ref<FlashJob[]>([]);
+let timer: number | null = null;
+
+function emptyRow(): JobRow {
+  return { profile: "", firmware: "", sn: "", target: "" };
+}
+
+const profileList = computed(() => data.flashProfiles?.profiles ?? []);
+const defaultProfile = computed(() => data.flashProfiles?.default ?? "");
+const busyCount = computed(() => activeJobs.value.filter((job) => job.status === "RUNNING").length);
+
+onMounted(async () => {
+  await Promise.all([loadFlasherProfiles(false), loadFirmware()]);
+  if (!rows[0].profile && defaultProfile.value) rows[0].profile = defaultProfile.value;
+  await refresh();
+});
+
+onUnmounted(() => {
+  if (timer !== null) window.clearTimeout(timer);
+});
+
+/** 轮询：有任务在跑 700ms 一查，空闲时放缓到 5s（页面只是不活跃，历史仍会刷新）。 */
+async function refresh() {
+  try {
+    const [active, past] = await Promise.all([
+      api<FlashJob[]>("/api/flash-jobs/active"),
+      api<FlashJob[]>("/api/flash-jobs?limit=30"),
+    ]);
+    activeJobs.value = active;
+    history.value = past;
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+  timer = window.setTimeout(refresh, activeJobs.value.length ? 700 : 5000);
+}
+
+function addRow() {
+  rows.push(emptyRow());
+}
+
+function removeRow(index: number) {
+  rows.splice(index, 1);
+  if (!rows.length) {
+    rows.push(emptyRow());
+    if (defaultProfile.value) rows[0].profile = defaultProfile.value;
+  }
+}
+
+async function submit() {
+  if (submitting.value) return;
+  const items = rows
+    .filter((row) => row.profile || row.firmware || row.sn || row.target)
+    .map((row) => ({ profile: row.profile.trim(), firmware: row.firmware.trim(), sn: row.sn.trim(), target: row.target.trim() }));
+  if (!items.length) {
+    toast("至少填写一行烧录任务（通道 + 固件）", "error");
+    return;
+  }
+  const incomplete = items.findIndex((item) => !item.profile || !item.firmware);
+  if (incomplete >= 0) {
+    toast(`第 ${incomplete + 1} 行没有选完通道和固件`, "error");
+    return;
+  }
+  submitting.value = true;
+  try {
+    const created = await api<FlashJob[]>("/api/flash-jobs", { method: "POST", body: { items } });
+    toast(`已提交 ${created.length} 个烧录任务`, "success");
+    rows.splice(0, rows.length, emptyRow());
+    if (defaultProfile.value) rows[0].profile = defaultProfile.value;
+    await refresh();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function cancel(job: FlashJob) {
+  try {
+    await api(`/api/flash-jobs/${job.id}/cancel`, { method: "POST" });
+    toast(`任务 #${job.id} 已取消`, "success");
+    await refresh();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+function badgeStatus(job: FlashJob): string {
+  if (job.status === "OK") return "PASS";
+  if (job.status === "FAIL") return "FAIL";
+  return job.status;
+}
+
+function statusText(status: string): string {
+  return { QUEUED: "排队中", RUNNING: "烧录中", OK: "完成", FAIL: "失败", CANCELLED: "已取消" }[status] || status;
+}
+</script>
+
+<template>
+  <div>
+    <div class="page-toolbar">
+      <div>
+        <h2>烧录台</h2>
+        <p>按烧录通道并行烧录固件：每行一台目标（通道 + 固件 + 可选 SN），同一通道一次一台，不同通道（不同串口/探针）同时进行。</p>
+      </div>
+      <span class="count-badge">执行中 {{ busyCount }} / 排队 {{ activeJobs.length - busyCount }}</span>
+    </div>
+
+    <div class="flash-layout">
+      <div class="stacked-cards">
+        <!-- 提交区 -->
+        <article class="card">
+          <div class="card-header">
+            <div><span class="eyebrow">SUBMIT</span><h2>提交烧录</h2></div>
+            <button class="btn btn-small btn-secondary" @click="addRow">＋ 加一行</button>
+          </div>
+          <div class="card-body submit-body">
+            <div v-for="(row, index) in rows" :key="index" class="submit-row">
+              <span class="row-index">{{ index + 1 }}</span>
+              <select v-model="row.profile" class="row-profile" :aria-label="`第 ${index + 1} 行烧录通道`">
+                <option value="" disabled>选择通道</option>
+                <option v-for="profile in profileList" :key="profile.name" :value="profile.name">
+                  {{ profile.name }}（{{ profile.backend }}）
+                </option>
+              </select>
+              <select v-model="row.firmware" class="row-firmware" :aria-label="`第 ${index + 1} 行固件`">
+                <option value="" disabled>选择固件</option>
+                <option v-for="item in data.firmware" :key="item.name" :value="item.name">v{{ item.version }} · {{ item.name }}</option>
+              </select>
+              <input v-model="row.sn" class="row-sn" placeholder="SN（可选）" :aria-label="`第 ${index + 1} 行 SN`">
+              <input v-model="row.target" class="row-target" placeholder="槽位（可选）" :aria-label="`第 ${index + 1} 行槽位`">
+              <button class="btn btn-small btn-ghost" type="button" :disabled="rows.length <= 1" @click="removeRow(index)">删除</button>
+            </div>
+            <div class="form-actions submit-actions">
+              <span v-if="!profileList.length" class="error">尚无烧录通道：请先到「固件烧录」页新增通道</span>
+              <button class="btn btn-primary" type="button" :disabled="submitting || !profileList.length || !data.firmware.length" @click="submit">
+                {{ submitting ? "提交中…" : "开始烧录" }}
+              </button>
+            </div>
+          </div>
+        </article>
+
+        <!-- 进行中 -->
+        <article class="card">
+          <div class="card-header">
+            <div><span class="eyebrow">ACTIVE</span><h2>进行中</h2></div>
+            <span class="count-badge">{{ activeJobs.length }}</span>
+          </div>
+          <div class="card-body active-grid">
+            <div v-for="job in activeJobs" :key="job.id" class="job-card" :class="{ 'job-running': job.status === 'RUNNING' }">
+              <div class="job-head">
+                <span class="sn-primary">#{{ job.id }} {{ job.profile }}</span>
+                <StatusBadge :status="badgeStatus(job)" />
+              </div>
+              <div class="job-meta">{{ job.firmware_name }} v{{ job.firmware_version || "?" }}</div>
+              <div v-if="job.sn || job.target" class="job-meta">{{ [job.sn, job.target].filter(Boolean).join(" · ") }}</div>
+              <div class="progress-track" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100">
+                <div class="progress-fill" :style="{ width: `${job.progress}%` }" />
+              </div>
+              <div class="job-message">{{ job.status === "QUEUED" ? "排队等待空闲通道…" : `${job.progress}% · ${job.message || "…"}` }}</div>
+              <button v-if="job.status === 'QUEUED'" class="btn btn-small btn-ghost" @click="cancel(job)">取消</button>
+            </div>
+            <p v-if="!activeJobs.length" class="empty-note">没有进行中的任务。提交后这里会显示每个工位的实时进度。</p>
+          </div>
+        </article>
+      </div>
+
+      <!-- 历史 -->
+      <article class="card">
+        <div class="card-header">
+          <div><span class="eyebrow">HISTORY</span><h2>最近任务</h2></div>
+          <span class="count-badge">{{ history.length }}</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>#</th><th>通道</th><th>固件</th><th>SN</th><th>状态</th><th>结果</th><th>完成时间</th></tr></thead>
+            <tbody>
+              <tr v-for="job in history" :key="job.id">
+                <td>{{ job.id }}</td>
+                <td>{{ job.profile }}</td>
+                <td><span class="sn-primary">{{ job.firmware_name }}</span><span class="sn-secondary">v{{ job.firmware_version || "?" }}</span></td>
+                <td>{{ job.sn || "—" }}</td>
+                <td><StatusBadge :status="badgeStatus(job)" /></td>
+                <td><span class="sn-secondary" :title="job.message">{{ job.message || statusText(job.status) }}</span></td>
+                <td>{{ formatTime(job.finished_at || job.updated_at) }}</td>
+              </tr>
+              <tr v-if="!history.length"><td colspan="7" class="empty-row">还没有完成的烧录任务</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card-body history-note">
+          <small>烧录记录同时写入烧录追溯（flash_records）：报告中心按 SN 可查每次烧录的固件版本与校验和。</small>
+        </div>
+      </article>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.flash-layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(360px, 1fr); gap: 16px; align-items: start; }
+.stacked-cards { display: flex; flex-direction: column; gap: 16px; }
+.submit-body { display: flex; flex-direction: column; gap: 10px; }
+.submit-row { display: grid; grid-template-columns: 28px minmax(140px, 1.1fr) minmax(160px, 1.3fr) minmax(110px, 1fr) minmax(90px, 0.8fr) auto; gap: 8px; align-items: center; }
+.row-index { color: var(--text-3); font-size: 12px; text-align: center; }
+.submit-actions { justify-content: flex-end; }
+.active-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.job-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+.job-running { border-color: var(--running, #2563eb); }
+.job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.job-meta { color: var(--text-2); font-size: 12px; }
+.progress-track { height: 7px; border-radius: 999px; background: var(--track, rgba(127, 127, 127, 0.18)); overflow: hidden; }
+.progress-fill { height: 100%; border-radius: 999px; background: var(--running, #2563eb); transition: width 0.4s ease; }
+.job-message { color: var(--text-3); font-size: 11.5px; line-height: 1.5; min-height: 17px; }
+.empty-note { margin: 4px 0; color: var(--text-3); font-size: 12.5px; }
+.history-note { padding-top: 8px; }
+@media (max-width: 1100px) { .flash-layout { grid-template-columns: 1fr; } }
+</style>

@@ -33,8 +33,28 @@ def build() -> ModuleType:
 
 @pytest.fixture
 def workspace(build: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """把 dist 目录指到临时目录，并放一个假的 PyInstaller 程序目录。"""
+    """把 dist 目录指到临时目录，并放一个假的 PyInstaller 程序目录；vendor 各目录也换成假货（不拷真的几十 MB）。"""
     monkeypatch.setattr(build, "DIST", tmp_path / "dist")
+    fake_vendor = tmp_path / "vendor" / "forge_writer"
+    fake_vendor.mkdir(parents=True)
+    (fake_vendor / "FTMcuForgeWriter.exe").write_bytes(b"MZ fake forge writer")
+    (fake_vendor / "FTechUsbDownloadDllU.dll").write_bytes(b"fake dll")
+    monkeypatch.setattr(build, "VENDOR_TOOL", fake_vendor)
+    # 外部烧录工具的安装器（jlink / cc_tool）：假的 exe/zip 即可，只验证“有就带、缺就告警”
+    jlink_dir = tmp_path / "vendor" / "jlink"
+    jlink_dir.mkdir(parents=True)
+    (jlink_dir / "JLink_Windows_V9999_x86_64.exe").write_bytes(b"MZ fake jlink installer")
+    cc_dir = tmp_path / "vendor" / "cc_tool"
+    cc_dir.mkdir(parents=True)
+    (cc_dir / "Setup_SmartRF_Flash_Programmer-1.12.8.exe").write_bytes(b"MZ fake flash programmer")
+    st_dir = tmp_path / "vendor" / "st_link"
+    st_dir.mkdir(parents=True)
+    (st_dir / "STM32_ST-LINK_Utility_v4.6.0_setup.exe").write_bytes(b"MZ fake st-link setup")
+    monkeypatch.setattr(build, "VENDOR_INSTALLERS", {
+        "jlink": (jlink_dir, "JLink_Windows_*.exe", "SEGGER J-Link 软件"),
+        "cc_tool": (cc_dir, "Setup_SmartRF_Flash_Programmer*.exe", "TI SmartRF Flash Programmer"),
+        "st_link": (st_dir, "*ST-LINK*setup.exe", "ST-Link 探针驱动（ST-LINK Utility）"),
+    })
     return tmp_path / "dist"
 
 
@@ -156,6 +176,7 @@ def test_assemble_linux_release(build: ModuleType, workspace: Path) -> None:
     assert (release / "DEPLOY.md").is_file()
     assert (release / "testsystem" / "testsystem").is_file()
     assert not list(release.glob("*.bat")), "Linux 包里不该有 Windows 脚本"
+    assert not (release / "testsystem" / "vendor").exists(), "Linux 包不带峰岹烧录工具（仅 Windows 可跑）"
 
 
 def test_linux_archive_has_normalized_modes(build: ModuleType, workspace: Path) -> None:
@@ -189,13 +210,50 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
     assert (release / "testsystem" / "testsystem.conf.example").is_file()
     assert not any((release / name).exists() for name in LINUX_SCRIPTS), "Windows 包里不该有 Linux 脚本"
 
+    # 外部烧录工具安装器（J-Link / TI Flash Programmer / ST-Link 驱动）随包分发
+    assert (release / "testsystem" / "vendor" / "jlink" / "JLink_Windows_V9999_x86_64.exe").is_file()
+    assert (release / "testsystem" / "vendor" / "cc_tool" / "Setup_SmartRF_Flash_Programmer-1.12.8.exe").is_file()
+    assert (release / "testsystem" / "vendor" / "st_link" / "STM32_ST-LINK_Utility_v4.6.0_setup.exe").is_file()
+
     target = build.archive(release, "windows-x64")
     assert target.name == "testsystem-9.9.9-windows-x64.zip"
     with zipfile.ZipFile(target) as bundle:
         names = bundle.namelist()
     assert "testsystem-9.9.9-windows-x64/启动.bat" in names
     assert "testsystem-9.9.9-windows-x64/testsystem/testsystem.exe" in names
+    assert "testsystem-9.9.9-windows-x64/testsystem/vendor/jlink/JLink_Windows_V9999_x86_64.exe" in names
+    assert "testsystem-9.9.9-windows-x64/testsystem/vendor/st_link/STM32_ST-LINK_Utility_v4.6.0_setup.exe" in names
     assert all(name.startswith("testsystem-9.9.9-windows-x64/") for name in names)
+
+
+def test_assemble_windows_release_warns_without_installers(build: ModuleType, workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    """jlink/cc_tool 安装器缺失：不拦构建，打印告警让部署的人从官网下载。"""
+    fake_program(workspace, "windows-x64")
+    monkeypatch.setattr(build, "VENDOR_INSTALLERS", {"jlink": (workspace.parent / "no-such-jlink", "JLink_*.exe", "SEGGER J-Link 软件")})
+    release = build.assemble("9.9.9", "windows-x64")
+    assert "警告" in capsys.readouterr().out
+    assert not (release / "testsystem" / "vendor" / "jlink").exists()
+
+
+def test_assemble_windows_release_bundles_forge_writer(build: ModuleType, workspace: Path) -> None:
+    """峰岹 ForgeWriter 工具整目录随 Windows 发布包分发（通道 tool_path 留空时运行时默认用它）。"""
+    fake_program(workspace, "windows-x64")
+    release = build.assemble("9.9.9", "windows-x64")
+    bundled = release / "testsystem" / "vendor" / "forge_writer"
+    assert (bundled / "FTMcuForgeWriter.exe").is_file()
+    assert (bundled / "FTechUsbDownloadDllU.dll").is_file()
+
+    target = build.archive(release, "windows-x64")
+    with zipfile.ZipFile(target) as bundle:
+        assert "testsystem-9.9.9-windows-x64/testsystem/vendor/forge_writer/FTMcuForgeWriter.exe" in bundle.namelist()
+
+
+def test_assemble_windows_release_needs_forge_writer(build: ModuleType, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """仓库里缺峰岹工具：Windows 打包直接报错，不让静默少带的包流到产线。"""
+    fake_program(workspace, "windows-x64")
+    monkeypatch.setattr(build, "VENDOR_TOOL", workspace.parent / "no-such-vendor" / "forge_writer")
+    with pytest.raises(SystemExit, match="峰岹烧录工具"):
+        build.assemble("9.9.9", "windows-x64")
 
 
 def test_assemble_needs_pyinstaller_output_and_deploy_doc(build: ModuleType, workspace: Path) -> None:

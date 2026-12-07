@@ -24,7 +24,13 @@ from typing import Any
 
 from .data_codec import CODEC_OVERRIDE_KEYS, DataCodecError, build_frame, parse_frame
 from .database import DEFAULT_FLASHER_CONFIG, Database
-from .flasher import FlashError, build_flash_record, create_flasher
+from .flasher import (
+    FlashError,
+    build_flash_record,
+    create_flasher,
+    insert_flash_record,
+    resolve_flasher_profile,
+)
 from .protocols import BaseProtocol, ProtocolError, create_protocol
 from .utils import json_dumps, log_exception, new_id, render_template, resolve_path, resolve_value, utc_now
 
@@ -730,38 +736,28 @@ class TestExecutor:
             protocol.set_context(context)
         return protocol
 
-    def _flasher(self, cache: dict[str, Any]) -> Any:
-        """取本次运行的烧录器（按工位烧录配置懒创建并缓存）。"""
-        if "active" not in cache:
-            config = self.db.setting("flasher", DEFAULT_FLASHER_CONFIG)
-            cache["active"] = create_flasher(config.get("backend", "simulator"), config.get("config") or {})
-        return cache["active"]
+    def _flasher(self, cache: dict[str, Any], profile: str = "") -> Any:
+        """取本次运行的烧录器：按 flash 动作指定的烧录通道名懒创建并缓存。
+
+        通道配置存 settings 表 ``flasher_profiles`` 键（固件烧录页维护：名字 + 后端 +
+        串口/探针等参数），找不到通道名字会给出可读错误；没有该键的旧库回退到旧的
+        全局 ``flasher`` 键，行为与升级前一致。同一通道本次运行只创建一次，并行分支
+        各自持有独立缓存（互不共用串口句柄）。
+        """
+        key = profile or "default"
+        if key not in cache:
+            profiles = self.db.setting("flasher_profiles", None)
+            if profiles is None:
+                legacy = self.db.setting("flasher", DEFAULT_FLASHER_CONFIG)
+                cache[key] = create_flasher(str(legacy.get("backend") or "simulator"), legacy.get("config") or {})
+            else:
+                backend, config, _ = resolve_flasher_profile(profiles, profile)
+                cache[key] = create_flasher(backend, config)
+        return cache[key]
 
     def _record_flash(self, request: dict[str, Any], result: dict[str, Any], context: dict[str, Any]) -> None:
         """烧录留痕：无论成败都写入 flash_records（固件、校验和、结果），供报告追溯。"""
-        record = build_flash_record(request, result, context)
-        firmware = record.get("firmware") or {}
-        self.db.execute(
-            "INSERT INTO flash_records(run_id, item_path, sn, station, operator, firmware_name, firmware_version, "
-            "firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                record["run_id"],
-                record["item"],
-                record["sn"],
-                record["station"],
-                record["operator"],
-                firmware.get("name", ""),
-                firmware.get("version", ""),
-                firmware.get("sha256", ""),
-                record["backend"],
-                int(record["ok"]),
-                record["message"],
-                int(record["duration_ms"]),
-                json_dumps(record["details"]),
-                record["finished_at"],
-            ),
-        )
+        insert_flash_record(self.db, build_flash_record(request, result, context))
 
     def _execute_flash(
         self,
@@ -778,7 +774,9 @@ class TestExecutor:
         budget_ms 为测试项剩余时限：烧录超时取“动作超时与剩余时限”的较小者，
         避免 sleep/flash 这类阻塞动作把测试项拖过 timeout_ms 仍判 PASS。
         """
-        flasher = self._flasher(flashers)
+        raw_profile = action.get("flasher")
+        profile = str(render_template(raw_profile, context)).strip() if isinstance(raw_profile, str) else ""
+        flasher = self._flasher(flashers, profile)
         options = render_template(action.get("options", {}), context)
         if isinstance(options, dict):
             requested = int(options.get("timeout_ms") or budget_ms)

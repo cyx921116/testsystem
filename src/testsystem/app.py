@@ -56,14 +56,18 @@ from .config import static_dir
 from .data_codec import DataCodecError, build_frame, validate_codec_config
 from .database import DEFAULT_FLASHER_CONFIG, DEFAULT_MES_CONFIG, DEFAULT_SETTINGS, Database
 from .executor import TestExecutor
+from .flash_jobs import FlashJobManager
 from .flasher import (
-    FLASHER_CLASSES,
     FlashError,
     create_flasher,
+    delete_firmware,
     find_firmware,
     flasher_catalog,
+    has_flasher,
     load_firmware_index,
+    normalize_flasher_profiles,
     register_firmware,
+    resolve_flasher_profile,
 )
 from .flow_table import FlowTableError, import_table, template_workbook
 from .maintenance import Maintenance
@@ -88,6 +92,8 @@ database = Database()
 executor = TestExecutor(database)
 auth_service = AuthService(database)
 aging_manager = AgingManager(database)
+# 烧录台：多工位并行手动烧录；老化通道在子进程里占的资源要提交前另行检查
+flash_jobs = FlashJobManager(database, occupied_resources=aging_manager.occupied_resources)
 # 下面三个都通过函数在用到时才取数据库对象（测试里会整体替换 database，这样它们始终跟着当前库走）
 audit_log = AuditLog(lambda: database)
 backups = BackupManager(lambda: database)
@@ -102,11 +108,13 @@ async def lifespan(app: FastAPI):
     """应用生命周期：启动时初始化数据库（建表/迁移/默认数据）并收尾中断的运行；停止时收尾老化通道。"""
     database.initialize()
     database.recover_interrupted_runs()
+    flash_jobs.recover()
     aging_manager.start()
     maintenance.start()
     yield
     maintenance.stop()
     aging_manager.shutdown()
+    flash_jobs.shutdown()
     executor.shutdown()
 
 
@@ -177,9 +185,17 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     # 服务器目录浏览（固件登记、烧录工具路径等页面选择服务器上的文件用）：仅管理员。
     # 它能枚举服务器上任意目录的文件名和大小，不能开放给普通功能角色。
     ("GET", "/api/local-files", frozenset()),
+    # 烧录台（flash 功能）要读固件仓清单、烧录通道配置和串口列表：只读接口放宽给 flash；
+    # 固件/通道的增删改仍只在固件烧录功能里（GET 规则要排在对应 * 规则前面才生效）
+    ("GET", "/api/firmware", frozenset({"firmware", "flash"})),
+    ("GET", "/api/flasher/profiles", frozenset({"firmware", "flash", "scripts"})),
     ("*", "/api/firmware", frozenset({"firmware"})),
     ("*", "/api/flasher", frozenset({"firmware"})),
     ("*", "/api/flashers", frozenset({"firmware"})),
+    # 烧录台（手动批量烧录、多工位并行）：烧录台功能
+    ("*", "/api/flash-jobs", frozenset({"flash"})),
+    # 串口列表给烧录通道/通讯配置/手动控制的串口下拉用（只读枚举，不建立连接）
+    ("GET", "/api/serial-ports", frozenset({"firmware", "flash", "protocols", "manual"})),
     # 老化测试：任务、通道的启动/停止与记录导出（扫码/不扫码都在这个功能里）
     ("*", "/api/aging", frozenset({"aging"})),
 )
@@ -293,6 +309,7 @@ class SettingsPayload(BaseModel):
     max_retests: int | None = Field(default=None, ge=0, le=20)
     max_parallel_tests: int | None = Field(default=None, ge=1, le=32)
     auto_start: bool | None = None
+    flash_job_parallel: int | None = Field(default=None, ge=1, le=16)
     aging_keep_days: int | None = Field(default=None, ge=0, le=3650)
     auto_backup: bool | None = None
     backup_interval_hours: int | None = Field(default=None, ge=1, le=720)
@@ -312,6 +329,33 @@ class FlasherConfigPayload(BaseModel):
     """烧录器配置请求体：烧录后端类型及其参数字典。"""
     backend: str = Field(min_length=1, max_length=32)
     config: dict[str, Any] = Field(default_factory=dict)
+
+
+class FlasherProfilePayload(BaseModel):
+    """一条烧录通道：名字 + 后端 + 该后端的连接参数（串口/探针/器件名/基地址等）。"""
+    name: str = Field(min_length=1, max_length=40)
+    backend: str = Field(min_length=1, max_length=32)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class FlasherProfilesPayload(BaseModel):
+    """烧录通道配置整体保存：default 指默认通道名，profiles 为全部通道。"""
+    default: str = Field(min_length=1, max_length=40)
+    profiles: list[FlasherProfilePayload] = Field(min_length=1)
+
+
+class FlashJobItemPayload(BaseModel):
+    """一条烧录台任务：通道 + 固件（名称或 ID）+ 可选 SN / 目标槽位。"""
+    profile: str = Field(min_length=1, max_length=40)
+    firmware: str = Field(min_length=1, max_length=255)
+    sn: str = Field(default="", max_length=64)
+    target: str = Field(default="", max_length=64)
+
+
+class FlashJobsPayload(BaseModel):
+    """烧录台批量提交：一次多行（每行一个工位/目标），并行上限由系统设置控制。"""
+    items: list[FlashJobItemPayload] = Field(min_length=1, max_length=32)
+    station: str = Field(default="", max_length=64)
 
 
 class MasterSyncPayload(BaseModel):
@@ -456,8 +500,8 @@ def _validate_script_binding(definition: dict[str, Any], exclude_id: int | None 
 
 
 def _get_script(script_id: int, enabled_only: bool = True) -> sqlite3.Row:
-    """取流程行；默认只取启用中的（停用流程不可再执行，历史报告不受影响）。"""
-    row = database.one("SELECT * FROM scripts WHERE id = ?", (script_id,))
+    """取流程行；默认只取启用中的（停用流程不可再执行，历史报告不受影响）；已删除的同样不可见。"""
+    row = database.one("SELECT * FROM scripts WHERE id = ? AND deleted_at IS NULL", (script_id,))
     if row is None or (enabled_only and not row["enabled"]):
         raise HTTPException(404, "测试脚本不存在或已停用")
     return row
@@ -516,6 +560,36 @@ def _flow_comm_names(definition: dict[str, Any]) -> list[str]:
     return names
 
 
+def _flow_flasher_names(definition: dict[str, Any]) -> list[str]:
+    """流程里 flash 动作要用的烧录通道名（未指定走默认通道，记作空串），去重保序。"""
+    names: list[str] = []
+    uses_default = False
+    for node in iter_test_nodes(definition):
+        for action in node.get("actions") or []:
+            if action.get("type") == "flash":
+                name = str(action.get("flasher") or "").strip()
+                if name:
+                    if name not in names:
+                        names.append(name)
+                else:
+                    uses_default = True
+    if uses_default:
+        names.append("")
+    return names
+
+
+def _flasher_profile_keys(profiles: Any, names: list[str]) -> list[str | None]:
+    """按通道名取资源标识；通道不存在时跳过（运行时 executor 会给出可读错误）。"""
+    keys: list[str | None] = []
+    for name in names:
+        try:
+            backend, config, _ = resolve_flasher_profile(profiles, name)
+            keys.extend(create_flasher(backend, config).resource_keys())
+        except FlashError:
+            continue
+    return keys
+
+
 def _flow_resource_keys(definition: dict[str, Any]) -> list[str | None]:
     """流程运行要独占的通讯资源标识（内置仿真器之类不独占的为 None）。"""
     keys: list[str | None] = []
@@ -523,6 +597,7 @@ def _flow_resource_keys(definition: dict[str, Any]) -> list[str | None]:
         row = database.one("SELECT protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
         if row is not None:
             keys.append(resource_key(row["protocol"] or name, json.loads(row["config_json"])))
+    keys.extend(_flasher_profile_keys(database.setting("flasher_profiles", None), _flow_flasher_names(definition)))
     return keys
 
 
@@ -546,6 +621,19 @@ def _flow_resource_conflict(definition: dict[str, Any]) -> str:
         holder = (RESOURCES.holder(key) or occupied.get(key)) if key else None
         if holder:
             return f"{resource_label(key)}（通讯项「{row['label'] or name}」）正被 {holder} 占用，请等它结束或停止后再测"
+    profiles = database.setting("flasher_profiles", None)
+    for name in _flow_flasher_names(definition):
+        if profiles is None:
+            break
+        try:
+            _backend, _config, resolved_name = resolve_flasher_profile(profiles, name)
+            keys = _flasher_profile_keys(profiles, [name])
+        except FlashError:
+            continue
+        for key in keys:
+            holder = (RESOURCES.holder(key) or occupied.get(key)) if key else None
+            if holder:
+                return f"{resource_label(key)}（烧录通道「{resolved_name}」）正被 {holder} 占用，请等它结束或停止后再测"
     return ""
 
 
@@ -787,8 +875,10 @@ def dashboard() -> dict[str, Any]:
 
 @app.get("/api/scripts")
 def list_scripts() -> list[dict[str, Any]]:
-    """流程列表（启用在前、按更新时间倒序），执行台与流程库共用。"""
-    return [_script(row) for row in database.all("SELECT * FROM scripts ORDER BY enabled DESC, updated_at DESC")]
+    """流程列表（启用在前、按更新时间倒序），执行台与流程库共用；已删除的不出现。"""
+    return [_script(row) for row in database.all(
+        "SELECT * FROM scripts WHERE deleted_at IS NULL ORDER BY enabled DESC, updated_at DESC"
+    )]
 
 
 @app.post("/api/scripts", status_code=201)
@@ -886,12 +976,38 @@ def update_script(script_id: int, payload: ScriptPayload) -> dict[str, Any]:
     return _script(_get_script(script_id))
 
 
-@app.delete("/api/scripts/{script_id}")
+@app.post("/api/scripts/{script_id}/disable")
 def disable_script(script_id: int) -> dict[str, str]:
-    """停用流程（软删除）：执行台不再索引，历史报告保留快照。"""
+    """停用流程：执行台不再索引，历史报告保留快照；可随时重新启用（走保存通道，版本 +1）。"""
     _get_script(script_id)
     database.execute("UPDATE scripts SET enabled = 0, updated_at = ? WHERE id = ?", (utc_now(), script_id))
     return {"message": "脚本已停用，历史报告仍保留原脚本快照"}
+
+
+@app.delete("/api/scripts/{script_id}")
+def delete_script(script_id: int) -> dict[str, Any]:
+    """删除流程：从流程库移除（deleted_at 标记），历史运行与报告保留快照、不受影响。
+
+    有进行中的老化任务引用该流程时拒绝（409）——先停止老化再删。
+    """
+    script = _get_script(script_id, enabled_only=False)
+    running_aging = database.one(
+        "SELECT j.id, j.name FROM aging_jobs j WHERE j.script_id = ? AND EXISTS ("
+        "SELECT 1 FROM aging_channels c WHERE c.job_id = j.id AND c.status = 'RUNNING') LIMIT 1",
+        (script_id,),
+    )
+    if running_aging is None:
+        # 通道级引用：老化任务建任务后改选过流程，通道按自己的 script_id 跑
+        running_aging = database.one(
+            "SELECT j.id, j.name FROM aging_jobs j JOIN aging_channels c ON c.job_id = j.id "
+            "WHERE c.script_id = ? AND c.status = 'RUNNING' LIMIT 1",
+            (script_id,),
+        )
+    if running_aging is not None:
+        raise HTTPException(409, f"流程 {script['name']} 正被进行中的老化任务「{running_aging['name']}」引用，请先停止该老化任务再删除")
+    now = utc_now()
+    database.execute("UPDATE scripts SET deleted_at = ?, enabled = 0, updated_at = ? WHERE id = ?", (now, now, script_id))
+    return {"ok": True, "message": f"流程「{script['name']}」已删除；历史报告保留脚本快照，不受影响"}
 
 
 # ---- 通讯项（内置协议项 + 自定义通讯项）----
@@ -1509,6 +1625,42 @@ def verify_firmware(name: str) -> dict[str, Any]:
     return {"ok": True, "message": f"固件 {entry['name']} 校验通过，SHA-256 与登记一致", "firmware": entry}
 
 
+def _firmware_referencing_scripts(name: str) -> list[dict[str, str]]:
+    """启用的流程里有哪些 flash 动作按名字引用了这个固件（含 ${变量} 模板的按文本匹配）。"""
+    referencing: list[dict[str, str]] = []
+    for row in database.all("SELECT id, name, definition_json FROM scripts WHERE enabled = 1"):
+        try:
+            definition = json.loads(row["definition_json"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        referenced = any(
+            str(action.get("firmware") or "").strip() == name
+            for node in iter_test_nodes(definition)
+            for action in node.get("actions") or []
+            if action.get("type") == "flash"
+        )
+        if referenced:
+            referencing.append({"id": row["id"], "name": row["name"]})
+    return referencing
+
+
+@app.delete("/api/firmware/{name}")
+def delete_firmware_api(name: str) -> dict[str, Any]:
+    """删除固件：清单条目与仓里文件一并移除；被启用中的流程按名引用时拒绝（409）。
+
+    历史烧录记录保存的是名称/版本/校验和快照，删除不影响追溯。
+    """
+    referencing = _firmware_referencing_scripts(name)
+    if referencing:
+        names = "、".join(item["name"] for item in referencing)
+        raise HTTPException(409, f"固件 {name} 正被流程引用（{names}），请先修改或停用这些流程再删除")
+    try:
+        entry = delete_firmware(name)
+    except FlashError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True, "message": f"固件 {entry['name']}（v{entry.get('version', '?')}）已从固件仓删除", "firmware": entry}
+
+
 @app.get("/api/flashers")
 def get_flashers() -> list[dict[str, Any]]:
     """烧录后端目录（名称、描述、驱动可用性）。"""
@@ -1517,16 +1669,35 @@ def get_flashers() -> list[dict[str, Any]]:
 
 @app.get("/api/flasher/config")
 def get_flasher_config() -> dict[str, Any]:
-    """读取当前烧录后端配置。"""
+    """读取当前生效的烧录配置：取通道配置里的默认通道（旧字段视图，运行时以此为准）。"""
+    profiles = database.setting("flasher_profiles", None)
+    if profiles:
+        try:
+            backend, config, _ = resolve_flasher_profile(profiles, "")
+            return {"backend": backend, "config": config}
+        except FlashError:
+            pass
     return database.setting("flasher", DEFAULT_FLASHER_CONFIG)
 
 
 @app.put("/api/flasher/config")
 def save_flasher_config(payload: FlasherConfigPayload) -> dict[str, Any]:
-    """保存烧录后端配置（后端类型必须在注册表内）。"""
-    if payload.backend not in FLASHER_CLASSES:
+    """保存烧录后端配置（兼容旧接口）：同步成通道配置里的默认通道，执行器按通道执行。"""
+    if not has_flasher(payload.backend):
         raise HTTPException(422, f"不支持的烧录后端：{payload.backend}")
     config = {"backend": payload.backend, "config": payload.config}
+    profiles = database.setting("flasher_profiles", None)
+    if profiles:
+        try:
+            normalized = normalize_flasher_profiles(profiles)
+        except FlashError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        default_name = normalized["default"]
+        normalized["profiles"] = [
+            entry if entry["name"] != default_name else {"name": default_name, "backend": payload.backend, "config": payload.config}
+            for entry in normalized["profiles"]
+        ]
+        database.save_setting("flasher_profiles", normalized)
     database.save_setting("flasher", config)
     return config
 
@@ -1534,7 +1705,7 @@ def save_flasher_config(payload: FlasherConfigPayload) -> dict[str, Any]:
 @app.post("/api/flasher/test")
 def test_flasher(payload: FlasherConfigPayload) -> dict[str, Any]:
     """探测烧录后端可用性（驱动是否安装、命令模板是否配置等）。"""
-    if payload.backend not in FLASHER_CLASSES:
+    if not has_flasher(payload.backend):
         raise HTTPException(422, f"不支持的烧录后端：{payload.backend}")
     flasher = create_flasher(payload.backend, payload.config)
     try:
@@ -1544,6 +1715,75 @@ def test_flasher(payload: FlasherConfigPayload) -> dict[str, Any]:
             flasher.close()
         except Exception:
             pass
+
+
+@app.get("/api/flasher/profiles")
+def get_flasher_profiles() -> dict[str, Any]:
+    """烧录通道配置：默认通道名 + 全部通道（名字、后端、参数）。"""
+    return database.setting("flasher_profiles", {"default": "", "profiles": []})
+
+
+@app.put("/api/flasher/profiles")
+def save_flasher_profiles(payload: FlasherProfilesPayload) -> dict[str, Any]:
+    """整体保存烧录通道配置：校验名字唯一、后端合法、默认通道存在；旧 flasher 键同步默认通道。"""
+    value = {
+        "default": payload.default,
+        "profiles": [entry.model_dump() for entry in payload.profiles],
+    }
+    try:
+        normalized = normalize_flasher_profiles(value)
+    except FlashError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    database.save_setting("flasher_profiles", normalized)
+    # 旧 ``flasher`` 键同步成默认通道：升级前的代码/工具读它也能拿到当前生效配置
+    default_profile = next(entry for entry in normalized["profiles"] if entry["name"] == normalized["default"])
+    database.save_setting("flasher", {"backend": default_profile["backend"], "config": default_profile["config"]})
+    return normalized
+
+
+@app.get("/api/serial-ports")
+def list_serial_ports() -> list[dict[str, Any]]:
+    """本机串口列表（烧录通道、通讯配置、手动控制的串口下拉用）：只枚举不连接。"""
+    try:
+        from serial.tools import list_ports
+    except ImportError as exc:
+        raise HTTPException(409, "缺少 pyserial，请执行 uv sync --extra hardware") from exc
+    return [
+        {"device": port.device, "description": port.description or "", "hwid": port.hwid or ""}
+        for port in list_ports.comports()
+    ]
+
+
+@app.post("/api/flash-jobs", status_code=201)
+def submit_flash_jobs(payload: FlashJobsPayload, request: Request) -> list[dict[str, Any]]:
+    """烧录台批量提交：每行一个任务独立执行，并行上限由系统设置 flash_job_parallel 控制。"""
+    items = [entry.model_dump() for entry in payload.items]
+    station = payload.station.strip() or _effective_station("")
+    try:
+        return flash_jobs.submit(items, station, request.state.user["username"])
+    except FlashError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.get("/api/flash-jobs/active")
+def active_flash_jobs() -> list[dict[str, Any]]:
+    """排队与执行中的烧录任务（烧录台轮询进度用）。"""
+    return flash_jobs.active()
+
+
+@app.get("/api/flash-jobs")
+def list_flash_jobs(limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, Any]]:
+    """最近结束的烧录任务（含失败与取消）。"""
+    return flash_jobs.history(limit)
+
+
+@app.post("/api/flash-jobs/{job_id}/cancel")
+def cancel_flash_job(job_id: int) -> dict[str, Any]:
+    """取消还在排队的烧录任务；执行中的任务不支持中断（串口半砖风险）。"""
+    try:
+        return flash_jobs.cancel(job_id)
+    except FlashError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.get("/api/settings")
