@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS mes_products (
     source TEXT NOT NULL DEFAULT 'local' CHECK(source IN ('mes', 'local')),
     enabled INTEGER NOT NULL DEFAULT 1,
     raw_json TEXT NOT NULL DEFAULT '{}',
+    sync_mode TEXT NOT NULL DEFAULT '',
     synced_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -89,6 +90,7 @@ CREATE TABLE IF NOT EXISTS mes_stations (
     source TEXT NOT NULL DEFAULT 'local' CHECK(source IN ('mes', 'local')),
     enabled INTEGER NOT NULL DEFAULT 1,
     raw_json TEXT NOT NULL DEFAULT '{}',
+    sync_mode TEXT NOT NULL DEFAULT '',
     synced_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -349,6 +351,7 @@ DEFAULT_MES_CONFIG = {
     },
     "master_data": {
         "mode": "simulator",
+        "simulator_enabled": True,
         "products": {
             "url": "",
             "method": "GET",
@@ -587,6 +590,12 @@ class Database:
             }.items():
                 if name not in channel_columns:
                     connection.execute(f"ALTER TABLE aging_channels ADD COLUMN {name} {definition}")
+            # mes_products / mes_stations 补 sync_mode 列：记录每行来自哪种主数据模式（simulator/http），
+            # 关闭模拟数据时按它清掉模拟器同步的行（老数据空值按“当前模式”兜底，见 MESMasterData）
+            for table in ("mes_products", "mes_stations"):
+                columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "sync_mode" not in columns:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN sync_mode TEXT NOT NULL DEFAULT ''")
             # users 为工程师角色与功能分配重建（角色 CHECK 扩展 engineer + 补 features 列）
             user_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()

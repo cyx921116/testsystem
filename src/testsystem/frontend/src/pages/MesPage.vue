@@ -22,6 +22,7 @@ const form = reactive({
   payloadMode: "mapped",
   mapping: "{}",
   masterMode: "simulator",
+  simulatorEnabled: true,
   productsUrl: "",
   productsPath: "",
   productsMap: "{}",
@@ -45,6 +46,7 @@ async function loadMesSettings() {
     form.mapping = JSON.stringify(config.payload_mapping || {}, null, 2);
     const master = config.master_data || {};
     form.masterMode = master.mode || "simulator";
+    form.simulatorEnabled = master.simulator_enabled !== false;
     form.productsUrl = master.products?.url || "";
     form.productsPath = master.products?.items_path || "";
     form.productsMap = JSON.stringify(master.products?.field_map || {}, null, 2);
@@ -56,13 +58,15 @@ async function loadMesSettings() {
   }
 }
 
-/** 保存 MES 配置（保留未在表单暴露的配置键）。 */
+/** 保存 MES 配置（保留未在表单暴露的配置键）。关闭模拟数据时后端顺带清掉模拟器同步的行。 */
 async function saveMesSettings(showToast = true) {
   const headers = parseJsonField(form.headers, "请求头");
   const mapping = parseJsonField(form.mapping, "字段映射");
   const previousMaster = mesConfig.value.master_data || {};
+  // 上次保存响应里带的 purged_simulator 是回执不是配置，存回去会污染 settings
+  const { purged_simulator: _purged, ...previousConfig } = mesConfig.value;
   const config = {
-    ...mesConfig.value,
+    ...previousConfig,
     endpoint: form.endpoint.trim(),
     method: form.method,
     timeout_seconds: Number(form.timeout),
@@ -72,6 +76,7 @@ async function saveMesSettings(showToast = true) {
     payload_mapping: mapping,
     master_data: {
       mode: form.masterMode,
+      simulator_enabled: form.simulatorEnabled,
       products: {
         ...(previousMaster.products || {}),
         url: form.productsUrl.trim(),
@@ -86,8 +91,12 @@ async function saveMesSettings(showToast = true) {
       },
     },
   };
-  mesConfig.value = await api<Record<string, any>>("/api/mes/config", { method: "PUT", body: { config } });
-  if (showToast) toast("MES 配置已保存", "success");
+  const saved = await api<Record<string, any> & { purged_simulator?: number }>("/api/mes/config", { method: "PUT", body: { config } });
+  mesConfig.value = saved;
+  if (showToast) {
+    const purged = saved.purged_simulator ?? 0;
+    toast(purged > 0 ? `MES 配置已保存，已清掉 ${purged} 条模拟同步的数据` : "MES 配置已保存", "success");
+  }
 }
 
 async function onSaveAll() {
@@ -125,7 +134,8 @@ const masterForms = reactive<Record<Entity, { values: Record<string, string>; ed
 const masterSearch = reactive<Record<Entity, string>>({ products: "", stations: "" });
 
 const syncMeta = computed(() => {
-  const modeText = data.master.mode === "simulator" ? "模拟器" : "HTTP 接口";
+  const simulatorOff = data.master.mode === "simulator" && data.master.simulatorEnabled === false;
+  const modeText = data.master.mode === "simulator" ? (simulatorOff ? "模拟器（模拟数据已关闭）" : "模拟器") : "HTTP 接口";
   const fmt = (value: string | null) => (value ? formatTime(value) : "未同步");
   return `来源：${modeText} · 产品 ${fmt(data.master.productsSync)} · 工站 ${fmt(data.master.stationsSync)}`;
 });
@@ -297,7 +307,7 @@ onMounted(() => {
           </form>
         </section>
       </div>
-      <p class="master-hint">「同步」从 MES 拉取产品与工站（模拟器模式使用内置示例数据）；本地添加的数据不受同步影响，同编号时以 MES 为准。</p>
+      <p class="master-hint">「同步」从 MES 拉取产品与工站（模拟器模式使用内置示例数据，可在下方「主数据接口」里关闭模拟数据）；本地添加的数据不受同步影响，同编号时以 MES 为准。</p>
     </article>
 
     <!-- 下区：左接口配置（宽），右主数据接口/报文预览（纵向堆叠） -->
@@ -339,6 +349,10 @@ onMounted(() => {
                 <option value="http">HTTP 接口</option>
               </select>
             </div>
+            <label class="toggle-row">
+              <span><strong>模拟数据</strong><small>关闭后「模拟器」来源不能再同步，保存时会清掉模拟器同步来的产品 / 工站（本地添加的、HTTP 同步的数据不受影响）；重新打开后点「同步」即可灌回演示数据</small></span>
+              <input v-model="form.simulatorEnabled" type="checkbox"><i />
+            </label>
             <div class="field"><label for="mes-master-products-url">产品查询地址</label><input id="mes-master-products-url" v-model="form.productsUrl" placeholder="https://mes.example.com/api/products"></div>
             <div class="field"><label for="mes-master-products-path">产品列表路径</label><input id="mes-master-products-path" v-model="form.productsPath" class="mono" placeholder="data.list"></div>
             <div class="field">

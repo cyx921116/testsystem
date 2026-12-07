@@ -333,3 +333,84 @@ def test_local_master_toggle_with_enabled_only(isolated_api) -> None:
     assert response.status_code == 200, response.text
     assert response.json()["item"]["enabled"] is False
     assert response.json()["item"]["name"] == "本地工站"
+
+
+# ---------- 模拟数据开关（master_data.simulator_enabled） ----------
+
+
+def test_simulator_toggle_purges_synced_rows_and_blocks_sync(isolated_api: Database) -> None:
+    """关闭模拟数据：模拟器同步的行清掉、本地行与 HTTP 行保留；同步被拒绝；重新打开可灌回。"""
+    client = admin_client()
+    sync(client)  # 模拟器灌入演示数据，每行记录 sync_mode='simulator'
+    assert client.post("/api/mes/products", json={"code": "LOCAL-1", "name": "本地产品"}).status_code == 201
+    with isolated_api.transaction() as connection:
+        connection.execute(
+            "INSERT INTO mes_products(code, name, source, enabled, raw_json, sync_mode, created_at, updated_at) "
+            "VALUES ('MES-REAL-1', '真实产品', 'mes', 1, '{}', 'http', '2026-01-01', '2026-01-01')"
+        )
+
+    config = client.get("/api/mes/config").json()
+    config["master_data"]["simulator_enabled"] = False
+    saved = client.put("/api/mes/config", json={"config": config})
+    assert saved.status_code == 200, saved.text
+    expected = len(mes_master.SIMULATOR_PRODUCTS) + len(mes_master.SIMULATOR_STATIONS)
+    assert saved.json()["purged_simulator"] == expected
+    codes = [row["code"] for row in isolated_api.all("SELECT code FROM mes_products ORDER BY code")]
+    assert codes == ["LOCAL-1", "MES-REAL-1"]
+    assert isolated_api.one("SELECT COUNT(*) AS n FROM mes_stations")["n"] == 0
+
+    # 关闭后模拟器同步被拒绝；列表接口带开关状态
+    refused = client.post("/api/mes/sync", json={"target": "products"})
+    assert refused.status_code == 422 and "模拟数据已关闭" in refused.json()["detail"]
+    assert client.get("/api/mes/products").json()["simulator_enabled"] is False
+
+    # 重新打开：同步恢复，数据灌回并记录来源模式
+    config = client.get("/api/mes/config").json()
+    config["master_data"]["simulator_enabled"] = True
+    assert client.put("/api/mes/config", json={"config": config}).status_code == 200
+    result = sync(client, "products")
+    assert result["products"]["added"] == len(mes_master.SIMULATOR_PRODUCTS)
+    assert isolated_api.one("SELECT sync_mode FROM mes_products WHERE code = 'DEMO-100'")["sync_mode"] == "simulator"
+
+
+def test_simulator_toggle_cleans_legacy_rows_by_current_mode(isolated_api: Database) -> None:
+    """升级前的老数据没有 sync_mode：模拟器模式下关闭时一并清掉；HTTP 模式下的老行不动。"""
+    client = admin_client()
+    with isolated_api.transaction() as connection:
+        connection.execute(
+            "INSERT INTO mes_products(code, name, source, enabled, raw_json, created_at, updated_at) "
+            "VALUES ('LEGACY-1', '升级前同步', 'mes', 1, '{}', '2026-01-01', '2026-01-01')"
+        )
+    config = client.get("/api/mes/config").json()
+    config["master_data"]["simulator_enabled"] = False
+    assert client.put("/api/mes/config", json={"config": config}).json()["purged_simulator"] == 1
+
+    # HTTP 模式下 sync_mode 为空的老行不算模拟数据：切到 http 再关闭，什么都不清
+    config = client.get("/api/mes/config").json()
+    config["master_data"]["simulator_enabled"] = True
+    assert client.put("/api/mes/config", json={"config": config}).status_code == 200
+    with isolated_api.transaction() as connection:
+        connection.execute(
+            "INSERT INTO mes_products(code, name, source, enabled, raw_json, created_at, updated_at) "
+            "VALUES ('LEGACY-2', 'HTTP 模式的老行', 'mes', 1, '{}', '2026-01-01', '2026-01-01')"
+        )
+        connection.execute(
+            "UPDATE settings SET value_json = json_set(value_json, '$.master_data.mode', 'http') WHERE key = 'mes'"
+        )
+    config = client.get("/api/mes/config").json()
+    config["master_data"]["simulator_enabled"] = False
+    # http 模式保存要带合法的查询地址（校验规则），但不会真的去请求
+    config["master_data"]["products"]["url"] = "http://mes.example.com/api/products"
+    config["master_data"]["stations"]["url"] = "http://mes.example.com/api/stations"
+    assert client.put("/api/mes/config", json={"config": config}).json()["purged_simulator"] == 0
+    assert isolated_api.one("SELECT COUNT(*) AS n FROM mes_products WHERE code = 'LEGACY-2'")["n"] == 1
+
+
+def test_simulator_toggle_defaults_on_and_validates_type(isolated_api: Database) -> None:
+    """老配置启动迁移时按默认值补 simulator_enabled=true；非布尔值保存 422。"""
+    client = admin_client()
+    assert client.get("/api/mes/config").json()["master_data"]["simulator_enabled"] is True
+    config = client.get("/api/mes/config").json()
+    config["master_data"]["simulator_enabled"] = "off"
+    refused = client.put("/api/mes/config", json={"config": config})
+    assert refused.status_code == 422 and "布尔值" in refused.json()["detail"]
