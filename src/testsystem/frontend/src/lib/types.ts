@@ -363,7 +363,21 @@ export interface ReportDetail extends ReportSummary {
 /** 老化通道状态：未开始 / 运行中（含启动中）/ 通过 / 失败 / 已停止 / 异常（进程崩溃、失联）/ 已中断（服务重启）。 */
 export type AgingChannelStatus = "IDLE" | "RUNNING" | "PASS" | "FAIL" | "STOPPED" | "ERROR" | "INTERRUPTED";
 
-/** 老化任务参数：循环间隔、运行时长（分钟）与循环次数（0 = 不限）、失败处理、监控变量。 */
+/** 一条停止规则：监控变量达到阈值（gte = 升到及以上，lte = 降到及以下）。 */
+export interface AgingStopRule {
+  variable: string;
+  operator: "gte" | "lte";
+  value: number;
+}
+
+/** 按变量值停止：任一/全部规则满足且连续 cycles 轮，通道正常结束（rules 为空 = 不启用）。 */
+export interface AgingStopConditions {
+  mode: "any" | "all";
+  cycles: number;
+  rules: AgingStopRule[];
+}
+
+/** 老化任务参数：循环间隔、运行时长（分钟）与循环次数（0 = 不限）、失败处理、监控变量、停止条件。 */
 export interface AgingConfig {
   scan_mode: boolean;
   interval_s: number;
@@ -372,6 +386,7 @@ export interface AgingConfig {
   fail_policy: "stop" | "continue";
   fail_limit: number;
   metrics: string[];
+  stop_conditions: AgingStopConditions;
 }
 
 /** 老化一轮里一个测试项的结果（与功能测试的逐项结果对应，外加打印输出）。 */

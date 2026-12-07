@@ -53,7 +53,7 @@ const totals = computed(() => ({
 const chips = computed(() => {
   const config = job.value?.config;
   if (!config) return [];
-  return [
+  const list = [
     { label: "模式", value: config.scan_mode ? "扫码" : "不扫码" },
     { label: "循环间隔", value: `${config.interval_s} 秒` },
     { label: "运行时长", value: config.duration_minutes ? formatUptime(config.duration_minutes * 60) : "不限" },
@@ -61,6 +61,15 @@ const chips = computed(() => {
     { label: "失败处理", value: config.fail_policy === "stop" ? "遇失败即停" : `继续运行${config.fail_limit ? `（上限 ${config.fail_limit} 次）` : ""}` },
     { label: "监控变量", value: config.metrics.length ? config.metrics.join("、") : "自动收集数值变量" },
   ];
+  const stop = config.stop_conditions;
+  if (stop?.rules?.length) {
+    const joiner = stop.mode === "all" ? " 且 " : " 或 ";
+    const detail = stop.rules
+      .map((rule) => `${rule.variable} ${rule.operator === "lte" ? "≤" : "≥"} ${rule.value}`)
+      .join(joiner);
+    list.push({ label: "停止条件", value: `${detail}${stop.cycles > 1 ? `（连续 ${stop.cycles} 轮）` : ""}` });
+  }
+  return list;
 });
 
 function isBad(status: string): boolean {

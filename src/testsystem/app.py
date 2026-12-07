@@ -305,8 +305,24 @@ class MasterItemPayload(BaseModel):
     enabled: bool | None = None
 
 
+class StopRulePayload(BaseModel):
+    """停止条件的一条规则：监控变量、比较方向（gte ≥ / lte ≤）、阈值。"""
+
+    variable: str
+    operator: str = "gte"
+    value: float
+
+
+class StopConditionsPayload(BaseModel):
+    """按变量值停止：任一/全部规则满足且连续 cycles 轮，通道正常结束（rules 为空 = 不启用）。"""
+
+    mode: str = "any"
+    cycles: int = Field(default=1, ge=1, le=10000)
+    rules: list[StopRulePayload] = Field(default_factory=list, max_length=8)
+
+
 class AgingConfigPayload(BaseModel):
-    """老化参数：扫码模式、循环间隔、运行时长/循环次数（0 = 不限）、失败处理、监控变量。"""
+    """老化参数：扫码模式、循环间隔、运行时长/循环次数（0 = 不限）、失败处理、监控变量、停止条件。"""
 
     scan_mode: bool = True
     interval_s: float = Field(default=5, ge=1, le=3600)
@@ -315,6 +331,7 @@ class AgingConfigPayload(BaseModel):
     fail_policy: Literal["stop", "continue"] = "stop"
     fail_limit: int = Field(default=0, ge=0, le=1_000_000)
     metrics: list[str] = Field(default_factory=list, max_length=32)
+    stop_conditions: StopConditionsPayload = Field(default_factory=StopConditionsPayload)
 
 
 class AgingJobPayload(BaseModel):

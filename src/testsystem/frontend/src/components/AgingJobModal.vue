@@ -1,11 +1,12 @@
 <script setup lang="ts">
 /**
- * 新建 / 修改老化任务弹窗：选流程、设老化参数（扫码模式、循环间隔、运行时长、轮次、失败处理、监控变量）。
+ * 新建 / 修改老化任务弹窗：选流程、设老化参数（扫码模式、循环间隔、运行时长、轮次、失败处理、
+ * 监控变量、按变量值停止的条件）。
  * 选中流程后调 flow-preview：说明它能否用于老化、用到哪些通讯项、哪些变量可以监控。
  */
 import { computed, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
-import type { AgingFlowPreview, AgingJob, ScriptInfo } from "../lib/types";
+import type { AgingFlowPreview, AgingJob, AgingStopRule, ScriptInfo } from "../lib/types";
 import { toast } from "../stores/toast";
 import AppModal from "./AppModal.vue";
 
@@ -19,6 +20,10 @@ const submitting = ref(false);
 /** 监控变量：勾选的候选变量 + 手工填写的其他变量（逗号分隔）；都不填 = 自动记录全部数值变量 */
 const checkedMetrics = ref<string[]>([]);
 const extraMetrics = ref("");
+/** 按变量值停止：规则列表 + 任一/全部 + 连续轮数（防瞬时毛刺）；规则为空 = 不启用 */
+const stopRules = ref<AgingStopRule[]>([]);
+const stopMode = ref<"any" | "all">("any");
+const stopCycles = ref(1);
 
 const form = reactive({
   name: "",
@@ -45,11 +50,25 @@ const scriptGroups = computed(() => {
   return [...groups.entries()].map(([model, list]) => ({ model, list }));
 });
 
+/** 停止条件变量名的候选：流程变量候选 + 勾选/手填的监控变量 + 已填的规则变量 */
+const stopVarOptions = computed(() => {
+  const names = [...(preview.value?.variables ?? []), ...checkedMetrics.value];
+  for (const raw of extraMetrics.value.split(/[\s,，]+/)) {
+    const name = raw.trim();
+    if (name) names.push(name);
+  }
+  for (const rule of stopRules.value) if (rule.variable) names.push(rule.variable);
+  return [...new Set(names)];
+});
+
 watch(() => props.open, async (open) => {
   if (!open) return;
   checkedMetrics.value = [];
   extraMetrics.value = "";
   preview.value = null;
+  stopRules.value = [];
+  stopMode.value = "any";
+  stopCycles.value = 1;
   if (props.job) {
     Object.assign(form, {
       name: props.job.name, script_id: props.job.script.id, channels: props.job.channels.length,
@@ -58,6 +77,12 @@ watch(() => props.open, async (open) => {
       fail_policy: props.job.config.fail_policy, fail_limit: props.job.config.fail_limit,
     });
     checkedMetrics.value = [...props.job.config.metrics];
+    const stop = props.job.config.stop_conditions;
+    if (stop?.rules?.length) {
+      stopRules.value = stop.rules.map((rule) => ({ ...rule }));
+      stopMode.value = stop.mode;
+      stopCycles.value = stop.cycles;
+    }
     return;
   }
   const now = new Date();
@@ -93,16 +118,38 @@ function metricNames(): string[] {
   return names.slice(0, 32);
 }
 
+function addStopRule() {
+  stopRules.value.push({ variable: "", operator: "gte", value: 0 });
+}
+
+/** 整理停止条件：丢掉没填变量名的行；填了变量没填有效阈值的行报错。 */
+function stopConditionPayload(): { mode: "any" | "all"; cycles: number; rules: AgingStopRule[] } | null {
+  const rules: AgingStopRule[] = [];
+  for (const rule of stopRules.value) {
+    const variable = rule.variable.trim();
+    if (!variable) continue;
+    if (!Number.isFinite(rule.value)) {
+      toast(`停止条件「${variable}」的阈值要填数字`, "error");
+      return null;
+    }
+    rules.push({ variable, operator: rule.operator, value: rule.value });
+  }
+  return { mode: stopMode.value, cycles: Math.max(1, Math.floor(stopCycles.value) || 1), rules };
+}
+
 async function submit() {
   if (submitting.value) return;
   if (!form.name.trim()) { toast("请填写任务名称", "error"); return; }
   if (!isEdit.value && !form.script_id) { toast("请选择要循环执行的测试流程", "error"); return; }
   if (preview.value && !preview.value.supported) { toast(preview.value.message, "error"); return; }
+  const stop = stopConditionPayload();
+  if (!stop) return;
   submitting.value = true;
   try {
     const config = {
       scan_mode: form.scan_mode, interval_s: form.interval_s, duration_minutes: form.duration_minutes,
       max_cycles: form.max_cycles, fail_policy: form.fail_policy, fail_limit: form.fail_limit, metrics: metricNames(),
+      stop_conditions: stop,
     };
     const saved = props.job
       ? await api<AgingJob>(`/api/aging/jobs/${props.job.id}`, { method: "PATCH", body: { name: form.name.trim(), config } })
@@ -211,6 +258,34 @@ async function submit() {
         <small>通道卡片显示最近值，详情里画趋势曲线。都不选 = 自动记录流程里全部数值变量（最多 32 个）。</small>
       </div>
 
+      <div class="field">
+        <label>按变量值停止（可选）</label>
+        <p v-if="!stopRules.length" class="stop-empty">不启用。添加规则后，监控变量达到阈值就提前结束老化——比如电压降到截止值、电流升到上限、电量充满到目标值。</p>
+        <div v-for="(rule, index) in stopRules" :key="index" class="stop-rule">
+          <input v-model="rule.variable" list="aging-stop-vars" placeholder="变量名（如 voltage）" maxlength="64" spellcheck="false">
+          <select v-model="rule.operator" aria-label="比较方向">
+            <option value="gte">≥ 升到</option>
+            <option value="lte">≤ 降到</option>
+          </select>
+          <input v-model.number="rule.value" type="number" step="any" placeholder="阈值" aria-label="阈值">
+          <button class="text-button muted" type="button" @click="stopRules.splice(index, 1)">删除</button>
+        </div>
+        <div class="stop-tools">
+          <button class="btn btn-ghost btn-small" type="button" :disabled="stopRules.length >= 8" @click="addStopRule">+ 添加规则（最多 8 条）</button>
+          <select v-if="stopRules.length > 1" v-model="stopMode" aria-label="匹配方式">
+            <option value="any">任一满足就停</option>
+            <option value="all">全部满足才停</option>
+          </select>
+          <label v-if="stopRules.length" class="stop-cycles">连续
+            <input v-model.number="stopCycles" type="number" min="1" max="10000" step="1"> 轮满足才停
+          </label>
+        </div>
+        <datalist id="aging-stop-vars">
+          <option v-for="name in stopVarOptions" :key="name" :value="name"></option>
+        </datalist>
+        <small>每轮结束按本轮采集的变量值判断；条件变量自动加入监控变量（趋势曲线留痕）。满足的通道正常结束，结果说明里写明触发原因与实测值。</small>
+      </div>
+
       <div class="form-actions">
         <button class="btn btn-primary" type="submit" :disabled="submitting || (!isEdit && (!form.script_id || previewLoading || (!!preview && !preview.supported)))">
           {{ job ? "保存" : "新建" }}
@@ -232,6 +307,16 @@ async function submit() {
 .form-note { margin: -4px 0 0; color: var(--text-3); font-size: 11.5px; }
 .metric-checks { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 8px; font-size: 12.5px; }
 .metric-check { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); cursor: pointer; }
+.stop-empty { margin: 0; color: var(--text-3); font-size: 12px; }
+.stop-rule { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; gap: 8px; margin-bottom: 8px; align-items: center; }
+.stop-rule input, .stop-rule select { padding: 6px 8px; font-size: 12.5px; }
+.stop-rule input:first-child { font-family: var(--mono); }
+.stop-rule input[type="number"] { width: 110px; font-family: var(--mono); }
+.stop-rule button { padding: 4px 6px; }
+.stop-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 6px; }
+.stop-tools select { padding: 5px 8px; font-size: 12.5px; }
+.stop-cycles { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12.5px; }
+.stop-cycles input { width: 74px; padding: 5px 8px; font-family: var(--mono); }
 @media (max-width: 720px) {
   .form-grid { grid-template-columns: 1fr; }
   .form-grid .span-2 { grid-column: span 1; }

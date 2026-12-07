@@ -18,6 +18,7 @@ import copy
 import csv
 import io
 import json
+import math
 import multiprocessing
 import re
 import sqlite3
@@ -26,7 +27,7 @@ import time
 from multiprocessing.connection import wait
 from typing import Any
 
-from .aging_worker import MSG_CYCLE, MSG_CYCLE_START, MSG_STEP, channel_worker_main
+from .aging_worker import MSG_CYCLE, MSG_CYCLE_START, MSG_STEP, STOP_OPERATOR_LABELS, channel_worker_main
 from .comm_resources import RESOURCES, resource_key, resource_label
 from .database import DEFAULT_SETTINGS, Database
 from .protocols import protocol_type_info
@@ -36,6 +37,8 @@ from .utils import json_dumps, local_time_text, log_exception, new_id, utc_now, 
 MAX_CHANNELS = 64
 #: 一个任务最多指定的监控变量个数
 MAX_METRICS = 32
+#: 停止条件最多几条规则（电压、电流、电量…各一条）
+MAX_STOP_RULES = 8
 #: 停止命令发出后等子进程自行收尾的时间，超过后强制结束进程
 STOP_GRACE_S = 10.0
 #: 子进程结束后等待其退出的上限
@@ -45,7 +48,8 @@ WATCHDOG_MIN_S = 60.0
 #: 监控变量名：标识符或点路径（如 resp.voltage）
 METRIC_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
-#: 老化任务参数默认值（scan_mode：扫码绑定 SN 后才能启动；时长与轮次为 0 表示不限）
+#: 老化任务参数默认值（scan_mode：扫码绑定 SN 后才能启动；时长与轮次为 0 表示不限；
+#: stop_conditions：监控变量达到阈值就停止，rules 为空 = 不按变量值停止）
 DEFAULT_JOB_CONFIG: dict[str, Any] = {
     "scan_mode": True,
     "interval_s": 5,
@@ -54,6 +58,7 @@ DEFAULT_JOB_CONFIG: dict[str, Any] = {
     "fail_policy": "stop",
     "fail_limit": 0,
     "metrics": [],
+    "stop_conditions": {"mode": "any", "cycles": 1, "rules": []},
 }
 #: 流程快照里每个测试项保留的字段
 STEP_FIELDS = ("id", "name", "protocol", "comm", "timeout_ms", "retries", "on_fail", "actions")
@@ -95,6 +100,40 @@ def _bounded(value: Any, label: str, low: float, high: float, *, integer: bool =
     if not low <= value <= high:
         raise AgingError(f"{label}须在 {low:g}~{high:g} 之间")
     return int(value) if integer else float(value)
+
+
+def _clean_stop_conditions(config: Any) -> dict[str, Any]:
+    """校验并规范化“按变量值停止”：匹配方式（任一/全部）、连续轮数、规则列表（变量 + 方向 + 阈值）。
+
+    阈值拒绝 NaN / 无穷 / 布尔值——NaN 与两头比较都是 False 的规则永远不会触发，还容易顺着
+    接口存进库里，必须在保存时拦下。
+    """
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise AgingError("停止条件格式不正确")
+    mode = config.get("mode") or "any"
+    if mode not in {"any", "all"}:
+        raise AgingError("停止条件的匹配方式只能是“任一满足”或“全部满足”")
+    cycles = _bounded(config.get("cycles", 1), "停止条件的连续轮数", 1, 10000, integer=True)
+    rules = config.get("rules")
+    if not isinstance(rules, list) or len(rules) > MAX_STOP_RULES:
+        raise AgingError(f"停止条件最多 {MAX_STOP_RULES} 条规则")
+    cleaned: list[dict[str, Any]] = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise AgingError("停止条件的每条规则须是对象：变量、方向、阈值")
+        variable = rule.get("variable")
+        if not isinstance(variable, str) or not METRIC_NAME.match(variable):
+            raise AgingError("停止条件的变量名须是变量名（如 voltage、resp.voltage）")
+        operator = rule.get("operator")
+        if operator not in STOP_OPERATOR_LABELS:
+            raise AgingError("停止条件的方向只能是“升到及以上（gte）”或“降到及以下（lte）”")
+        value = rule.get("value")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise AgingError(f"停止条件「{variable}」的阈值必须是有效数字")
+        cleaned.append({"variable": variable, "operator": operator, "value": float(value)})
+    return {"mode": mode, "cycles": cycles, "rules": cleaned}
 
 
 def extract_steps(definition: dict[str, Any]) -> list[dict[str, Any]]:
@@ -583,6 +622,7 @@ class AgingManager:
         ):
             raise AgingError(f"监控变量须是最多 {MAX_METRICS} 个变量名（如 voltage、resp.voltage）")
         merged["metrics"] = list(dict.fromkeys(metrics))
+        merged["stop_conditions"] = _clean_stop_conditions(merged["stop_conditions"])
         return merged
 
     def _protocol_label(self, protocol_type: str) -> str:
@@ -967,6 +1007,12 @@ class AgingManager:
             raise AgingError(f"扫码模式：通道 {number} 还没有绑定 SN，请先扫码", 409)
         steps, comm_items = self._channel_steps(job, channel)
         variables = self._channel_flow(job, channel)[1]
+        # 停止条件的变量自动并入监控变量：条件要能算就得每轮取到值，取到的值也顺手进了趋势曲线，
+        # 之后回看“为什么停了”有据可查
+        metrics = list(config.get("metrics") or [])
+        for rule in (config.get("stop_conditions") or {}).get("rules") or []:
+            if rule["variable"] not in metrics:
+                metrics.append(rule["variable"])
         spec = {
             "job_id": job["id"], "channel_no": number, "sn": sn, "product_model": job["product_model"],
             "station": str(self.db.setting("station_id", DEFAULT_SETTINGS["station_id"])),
@@ -977,7 +1023,8 @@ class AgingManager:
                 "max_cycles": config["max_cycles"], "fail_policy": config["fail_policy"],
                 "fail_limit": config["fail_limit"],
             },
-            "metrics": config.get("metrics") or [],
+            "stop_conditions": config.get("stop_conditions") or {"mode": "any", "cycles": 1, "rules": []},
+            "metrics": metrics,
             "start_cycle": 0 if reset else int(channel["cycle_count"]) + 1,
             "pass_count": 0 if reset else int(channel["pass_count"]),
             "fail_count": 0 if reset else int(channel["fail_count"]),

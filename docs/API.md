@@ -235,7 +235,7 @@
 
 整组接口都需要“老化测试”功能。业务错误统一来自 `AgingError`：422 参数不合法、404 任务 / 通道 / 轮次不存在、409 状态冲突（通道在运行、SN 已完成老化、通讯资源被占等），`detail` 是具体原因。
 
-**老化参数** `{scan_mode: bool, interval_s: 1~3600 秒, duration_minutes: 0~525600（0 = 不限）, max_cycles: 0~1e8（0 = 不限）, fail_policy: "stop"|"continue", fail_limit: 0~1e6, metrics: [变量名，最多 32 个]}`。
+**老化参数** `{scan_mode: bool, interval_s: 1~3600 秒, duration_minutes: 0~525600（0 = 不限）, max_cycles: 0~1e8（0 = 不限）, fail_policy: "stop"|"continue", fail_limit: 0~1e6, metrics: [变量名，最多 32 个], stop_conditions: {mode: "any"|"all", cycles: 1~10000, rules: [{variable, operator: "gte"|"lte", value}]}}`。`stop_conditions` 是"按变量值停止"：每轮结束后按本轮采集的变量值评估，任一（`any`）或全部（`all`）规则满足且连续 `cycles` 轮都满足时，该通道提前正常结束（最终说明含触发条件与实测值，如 `停止条件满足：voltage ≤ 10.5（实测 9.9）`）；`rules` 为空 = 不启用；条件变量自动并入监控变量一起记录。
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
