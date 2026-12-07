@@ -26,6 +26,7 @@ import csv
 import functools
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -38,6 +39,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -117,6 +119,28 @@ app = FastAPI(
 app.include_router(create_auth_router(auth_service))
 # 操作日志压在认证中间件内侧（先注册的在里层）：这样记录时能拿到已解析的登录用户
 app.add_middleware(AuditMiddleware, store=audit_log)
+
+
+def _json_safe(value: Any) -> Any:
+    """把 NaN / Infinity 这类 JSON 不允许的浮点值换成文本标记，递归处理容器。
+
+    参数校验失败的 422 会把非法输入原样回显；不替换的话，回显那一步自己就序列化失败
+    （json.dumps 的 allow_nan=False），客户端收到 500 而不是校验原因。
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if value != value else ("Infinity" if value > 0 else "-Infinity")
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """参数校验失败统一回 422：错误里的非法输入（NaN / Infinity 等）先转成 JSON 安全的文本。"""
+    errors = [{key: _json_safe(item) for key, item in error.items()} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": errors})
 
 
 # 接口 → 功能映射（自上而下首条命中生效）：

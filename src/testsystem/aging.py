@@ -72,12 +72,13 @@ STATUS_LABELS: dict[str, str] = {
     "IDLE": "未开始", "RUNNING": "运行中", "PASS": "通过", "FAIL": "失败", "STOPPED": "已停止",
     "ERROR": "异常", "INTERRUPTED": "已中断",
 }
-#: 清零通道统计的 SQL：回到未开始（解绑 SN 由调用方决定）
+#: 清零通道统计的 SQL：回到未开始（解绑 SN 由调用方决定；带状态守卫，
+#: 校验和写入之间通道被并发启动时清不动，调用方按 rowcount 收 409）
 _RESET_SQL = (
     "UPDATE aging_channels SET status = 'IDLE', pid = NULL, cycle_count = 0, pass_count = 0, fail_count = 0, "
     "first_fail_at = NULL, first_fail_cycle = NULL, last_cycle_at = NULL, last_message = '已清空', "
     "last_values_json = '{}', stats_json = '{}', steps_json = '[]', elapsed_s = 0, started_at = NULL, "
-    "finished_at = NULL WHERE job_id = ? AND channel_no = ?"
+    "finished_at = NULL WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'"
 )
 
 
@@ -898,7 +899,12 @@ class AgingManager:
         row = self._channel_row(job_id, channel_no)
         if row["status"] != "IDLE" or row["cycle_count"] or self.is_running(job_id, channel_no):
             raise AgingError("只能删除从未启动过的通道；已有记录的通道请用“清空”", 409)
-        self.db.execute("DELETE FROM aging_channels WHERE job_id = ? AND channel_no = ?", (job_id, channel_no))
+        # 校验和删除之间通道可能被并发启动（扫码上通道抢了这个通道）：状态守卫兜底，删不动收 409
+        if not self.db.execute(
+            "DELETE FROM aging_channels WHERE job_id = ? AND channel_no = ? AND status = 'IDLE' AND cycle_count = 0",
+            (job_id, channel_no),
+        ):
+            raise AgingError("通道状态已变化（可能刚被扫码上通道），请刷新后重试", 409)
         return self.get_job(job_id)
 
     def set_comm(self, job_id: str, channel_no: int, mapping: dict[str, Any]) -> dict[str, Any]:
@@ -920,10 +926,12 @@ class AgingManager:
             if (row["protocol"] or target) != refs[ref]:
                 raise AgingError(f"通讯项「{target}」不是{self._protocol_label(refs[ref])}类型，不能用于本流程")
             cleaned[ref] = target
-        self.db.execute(
-            "UPDATE aging_channels SET comm_json = ? WHERE job_id = ? AND channel_no = ?",
+        # 校验和写入之间通道可能被并发启动：状态守卫 + rowcount 兜底 409，不给运行中的通道换映射
+        if not self.db.execute(
+            "UPDATE aging_channels SET comm_json = ? WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
             (json_dumps(cleaned), job_id, channel["channel_no"]),
-        )
+        ):
+            raise AgingError("通道正在运行，请先停止", 409)
         return self.get_job(job_id)
 
     def set_script(self, job_id: str, channel_no: int, script_id: int | None) -> dict[str, Any]:
@@ -934,11 +942,13 @@ class AgingManager:
         self._job_row(job_id)
         channel = self._ensure_idle(job_id, channel_no)
         if script_id is None or script_id == 0:
-            self.db.execute(
+            # 校验和写入之间通道可能被并发启动：状态守卫 + rowcount 兜底 409
+            if not self.db.execute(
                 "UPDATE aging_channels SET script_id = NULL, script_name = NULL, script_version = NULL, "
-                "flow_json = '', comm_json = '{}' WHERE job_id = ? AND channel_no = ?",
+                "flow_json = '', comm_json = '{}' WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
                 (job_id, channel["channel_no"]),
-            )
+            ):
+                raise AgingError("通道正在运行，请先停止", 409)
             return self.get_job(job_id)
         script = self.db.one("SELECT * FROM scripts WHERE id = ?", (script_id,))
         if script is None or not script["enabled"]:
@@ -947,11 +957,12 @@ class AgingManager:
         # 设置时就校验并固化快照：之后这个流程被改/停用/删除都不影响已设置的通道，启动时也不再依赖它
         steps = extract_steps(definition)
         flow = {"steps": steps, "variables": _variables_of(definition)}
-        self.db.execute(
+        if not self.db.execute(
             "UPDATE aging_channels SET script_id = ?, script_name = ?, script_version = ?, flow_json = ?, "
-            "comm_json = '{}' WHERE job_id = ? AND channel_no = ?",
+            "comm_json = '{}' WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
             (script["id"], script["name"], script["version"], json_dumps(flow), job_id, channel["channel_no"]),
-        )
+        ):
+            raise AgingError("通道正在运行，请先停止", 409)
         return self.get_job(job_id)
 
     def bind_sn(self, job_id: str, channel_no: int, sn: str) -> dict[str, Any]:
@@ -990,10 +1001,12 @@ class AgingManager:
         """清空通道：解绑 SN、统计清零、回到未开始（已记录的轮次不删）。"""
         channel = self._ensure_idle(job_id, channel_no)
         self.db.execute(
-            "UPDATE aging_channels SET sn = NULL WHERE job_id = ? AND channel_no = ?",
+            "UPDATE aging_channels SET sn = NULL WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
             (job_id, channel["channel_no"]),
         )
-        self.db.execute(_RESET_SQL, (job_id, channel["channel_no"]))
+        # 校验和写入之间通道可能被并发启动（扫码上通道等）：守卫让写入清不动，按 rowcount 补 409
+        if not self.db.execute(_RESET_SQL, (job_id, channel["channel_no"])):
+            raise AgingError("通道正在运行，请先停止", 409)
         return self.get_job(job_id)
 
     # ---------------------------------------------------------------- 启动 / 停止

@@ -337,16 +337,33 @@ def _elapsed_ms(started_at: str) -> int:
     return max(0, round((datetime.now(UTC) - started).total_seconds() * 1000))
 
 
+#: 数值相等判定的容差：设备应答与文本提数转出来的浮点数带二进制尾数误差
+#: （0.1 + 0.2 ≠ 0.3、文本 "12.300000001"），严格 == 会把正常读数误判成不等
+_FLOAT_EQUALITY_RTOL = 1e-9
+_FLOAT_EQUALITY_ATOL = 1e-12
+
+
+def _numbers_equal(left: Any, right: Any) -> bool:
+    """两个数值按近似相等比较（相对 + 绝对容差）；任一侧不是数值时按原样比较。"""
+    if (
+        isinstance(left, (int, float)) and not isinstance(left, bool)
+        and isinstance(right, (int, float)) and not isinstance(right, bool)
+    ):
+        return math.isclose(left, right, rel_tol=_FLOAT_EQUALITY_RTOL, abs_tol=_FLOAT_EQUALITY_ATOL)
+    return left == right
+
+
 def _assert(actual: Any, operator: str, expected: Any) -> bool:
     """断言判定：相等/包含/正则/数值比较/区间/为真/非空。
 
-    数值类比较会把两侧转为 float，转换失败抛 ValueError，由调用方包装为
-    “断言数据无法比较”的测试项失败。
+    equals / not_equals 在**两侧都是数值**时按近似相等（带容差）比较——文本提数、设备应答
+    转出来的浮点数带尾数误差，严格 == 会把 0.1+0.2 与 0.3 判成不等；文本与数值仍然严格区分
+    （设备回文本数值要先做“文本提数”，或改用数值比较操作符）。数值类比较会把两侧转为 float，
+    转换失败抛 ValueError，由调用方包装为“断言数据无法比较”的测试项失败。
     """
-    if operator == "equals":
-        return actual == expected
-    if operator == "not_equals":
-        return actual != expected
+    if operator in {"equals", "not_equals"}:
+        equal = _numbers_equal(actual, expected)
+        return equal if operator == "equals" else not equal
     if operator == "contains":
         return actual is not None and expected in actual
     if operator == "not_contains":
