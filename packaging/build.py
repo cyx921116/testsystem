@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -90,6 +92,7 @@ def check_frontend(allow_stale: bool) -> None:
 REQUIRED_MODULES = {
     "openpyxl": "openpyxl（基础依赖）", "serial": "pyserial", "can": "python-can", "pymodbus": "pymodbus",
     "bleak": "bleak", "paho.mqtt.client": "paho-mqtt", "pylink": "pylink-square",
+    "esptool": "esptool", "pyocd": "pyOCD",
 }
 
 
@@ -130,6 +133,73 @@ def copy_text(source: Path, target: Path, eol: str, encoding: str = "utf-8") -> 
     target.write_bytes(payload)
 
 
+#: 峰岹 ForgeWriter 工具目录（随 Windows 发布包分发；tool_path 留空时运行时默认用它）
+VENDOR_TOOL = ROOT / "vendor" / "forge_writer"
+
+#: 外部烧录工具的安装器目录（J-Link 软件、TI Flash Programmer、ST-Link 驱动）：随 Windows
+#: 发布包带上的是“安装器”，部署工位双击装一次（各自带 USB 驱动）；缺失只告警不拦构建
+VENDOR_INSTALLERS = {
+    "jlink": (ROOT / "vendor" / "jlink", "JLink_Windows_*.exe", "SEGGER J-Link 软件"),
+    "cc_tool": (ROOT / "vendor" / "cc_tool", "Setup_SmartRF_Flash_Programmer*.exe", "TI SmartRF Flash Programmer"),
+    "st_link": (ROOT / "vendor" / "st_link", "*ST-LINK*setup.exe", "ST-Link 探针驱动（ST-LINK Utility）"),
+}
+
+
+def _clear_readonly(root: Path) -> None:
+    """去掉目录里全部文件的只读属性：厂商工具（ForgeWriter 的 Runner.exe 等）带着只读位，
+    copytree 会原样带进发布包，下次构建 rmtree 清旧目录时就删不动（WinError 5）。
+
+    注意 Python 的 os.stat 在 Windows 上不会把只读位反映到 S_IWRITE（要用
+    st_file_attributes 才看得到），所以这里无条件补一次写位——非只读文件是无操作。"""
+    for path in root.rglob("*"):
+        if path.is_file():
+            path.chmod(path.stat().st_mode | stat.S_IWRITE)
+
+
+def _rmtree_force(directory: Path) -> None:
+    """rmtree 遇只读文件先清只读位再删（Windows 上 os.unlink 对只读文件报拒绝访问）。"""
+    shutil.rmtree(directory, onexc=lambda func, path, _exc: (os.chmod(path, stat.S_IWRITE), func(path)))
+
+
+def copy_vendor_tool(release: Path, tag: str) -> None:
+    """把峰岹 ForgeWriter 烧录工具（vendor/forge_writer/）拷进 Windows 发布包。
+
+    烧录通道的 tool_path 留空时运行时默认用它（config.vendor_dir）。工具只在 Windows
+    上能跑，Linux 包不带；仓库里缺文件直接报错，不让"静默少带"流到产线。
+    """
+    if not tag.startswith("windows"):
+        return
+    if not (VENDOR_TOOL / "FTMcuForgeWriter.exe").is_file():
+        raise SystemExit(
+            f"找不到 {VENDOR_TOOL / 'FTMcuForgeWriter.exe'}：峰岹烧录工具要随 Windows 发布包分发"
+            "（vendor/forge_writer/ 整目录在仓库里），不要从打包环境里省略"
+        )
+    target = release / "testsystem" / "vendor" / "forge_writer"
+    shutil.copytree(VENDOR_TOOL, target)
+    _clear_readonly(target)
+
+
+def copy_vendor_installers(release: Path, tag: str) -> None:
+    """把外部烧录工具的安装器（J-Link、TI Flash Programmer）拷进 Windows 发布包。
+
+    这些是“装一次”的安装器（自带 USB 驱动），不是运行时依赖：仓库里有就带上、
+    缺了只告警——部署的人也可以从 SEGGER/TI 官网下载（见 vendor 各目录的 README）。
+    """
+    if not tag.startswith("windows"):
+        return
+    for name, (source, pattern, label) in VENDOR_INSTALLERS.items():
+        if not source.is_dir():
+            print(f"==> 警告：{label} 安装器不在 {source}，发布包将不带它（部署工位需从官网下载，见目录 README）", flush=True)
+            continue
+        if not list(source.glob(pattern)):
+            print(f"==> 警告：{source} 里没有 {pattern}，发布包将不带 {label} 安装器（部署工位需从官网下载）", flush=True)
+            continue
+        print(f"==> 打进发布包：{label}（{source}）", flush=True)
+        target = release / "testsystem" / "vendor" / name
+        shutil.copytree(source, target)
+        _clear_readonly(target)
+
+
 def assemble(version: str, tag: str) -> Path:
     """把 PyInstaller 的输出和部署脚本组装成 dist/testsystem-<版本>-<平台>/，返回这个目录。"""
     program = DIST / "testsystem"
@@ -141,11 +211,14 @@ def assemble(version: str, tag: str) -> Path:
 
     release = DIST / f"testsystem-{version}-{tag}"
     if release.exists():
-        shutil.rmtree(release)
+        # 上次包里的 vendor 工具可能带只读属性（厂商文件原样拷贝）：遇到删不动的先清只读位再删
+        _rmtree_force(release)
     shutil.copytree(program, release / "testsystem")
     # 配置示例放在程序旁边：改名为 testsystem.conf 就会生效
     copy_text(PACKAGING / "testsystem.conf.example", release / "testsystem" / "testsystem.conf.example", "\n")
     shutil.copy2(ROOT / "docs" / "DEPLOY.md", release / "DEPLOY.md")
+    copy_vendor_tool(release, tag)
+    copy_vendor_installers(release, tag)
     if tag.startswith("windows"):
         for name in WINDOWS_SCRIPTS:
             copy_text(PACKAGING / "windows" / name, release / name, "\r\n", encoding="gbk")

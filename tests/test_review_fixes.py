@@ -580,9 +580,10 @@ def test_external_tool_flash_honours_request_timeout(firmware_env) -> None:
     """M9：流程动作里的 options.timeout_ms 优先于烧录后端配置。"""
     database, source = firmware_env
     register_firmware(source, version="1.0.0")
-    database.save_setting("flasher", {"backend": "external_tool", "config": {
-        "command": f'"{sys.executable}" -c "import time; time.sleep(3)"', "timeout_ms": 30000,
-    }})
+    database.save_setting("flasher_profiles", {"default": "default", "profiles": [{
+        "name": "default", "backend": "external_tool",
+        "config": {"command": f'"{sys.executable}" -c "import time; time.sleep(3)"', "timeout_ms": 30000},
+    }]})
     definition = simple_script("烧录超时", [{
         "type": "flash",
         "firmware": "app.bin",

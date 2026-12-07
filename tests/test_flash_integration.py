@@ -150,7 +150,7 @@ def test_firmware_and_flasher_api(flash_env) -> None:
 
     catalog = admin.get("/api/flashers")
     assert catalog.status_code == 200
-    assert {item["name"] for item in catalog.json()} == {"simulator", "jlink", "external_tool"}
+    assert {item["name"] for item in catalog.json()} == {"simulator", "jlink", "external_tool", "stm32_isp", "lpc_isp", "esptool", "pyocd", "forge_writer"}
 
     config = admin.get("/api/flasher/config")
     assert config.status_code == 200

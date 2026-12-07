@@ -100,6 +100,15 @@ def static_dir() -> Path:
     return Path(__file__).resolve().parent / "static"
 
 
+def vendor_dir(name: str) -> Path:
+    """随程序分发的第三方工具目录：打包版在程序目录 vendor/<name>/（构建脚本从仓库
+    vendor/ 原样拷贝），源码运行是仓库根 vendor/<name>/。目前只有 forge_writer（峰岹
+    ForgeWriter，Windows 发布包携带）。"""
+    if is_frozen():
+        return program_dir() / "vendor" / name
+    return Path(__file__).resolve().parents[2] / "vendor" / name
+
+
 def config_file_path(environ: Mapping[str, str] | None = None) -> Path | None:
     """配置文件的位置：TESTSYSTEM_CONFIG 指定的文件（必须存在）；否则程序所在目录下的 testsystem.conf；都没有返回 None。"""
     environ = _environ(environ)

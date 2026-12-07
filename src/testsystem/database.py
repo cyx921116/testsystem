@@ -45,6 +45,7 @@ def merge_protocol_config(defaults: dict[str, Any], stored: dict[str, Any]) -> d
 #   reports         正式报告（每次测试一份，含完整报告 JSON 与 MES 上传状态）
 #   mes_upload_logs MES 上传日志（每次尝试一条，含请求与响应原文）
 #   flash_records   固件烧录记录（固件、校验和、后端、结果）
+#   flash_jobs      烧录台任务（多工位并行手动烧录：通道、固件、进度、状态）
 #   aging_jobs      老化任务（流程快照 + 老化参数：循环间隔、时长、失败处理等）
 #   aging_channels  老化任务的通道（SN、流程选择快照、通讯项映射、状态、轮次统计、监控变量统计）
 #   aging_cycles    老化逐轮记录（每通道每轮一条：状态、耗时、监控变量数值；失败轮次含测试项明细）
@@ -66,7 +67,8 @@ CREATE TABLE IF NOT EXISTS scripts (
     enabled INTEGER NOT NULL DEFAULT 1,
     definition_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS mes_products (
@@ -258,6 +260,29 @@ CREATE TABLE IF NOT EXISTS flash_records (
 CREATE INDEX IF NOT EXISTS idx_flash_records_run ON flash_records(run_id, id);
 CREATE INDEX IF NOT EXISTS idx_flash_records_sn ON flash_records(sn, id);
 
+CREATE TABLE IF NOT EXISTS flash_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    firmware_name TEXT NOT NULL,
+    firmware_version TEXT NOT NULL DEFAULT '',
+    firmware_sha256 TEXT NOT NULL DEFAULT '',
+    sn TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    station TEXT NOT NULL DEFAULT '',
+    operator TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK(status IN ('QUEUED', 'RUNNING', 'OK', 'FAIL', 'CANCELLED')),
+    progress INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_flash_jobs_status ON flash_jobs(status, id);
+CREATE INDEX IF NOT EXISTS idx_flash_jobs_created ON flash_jobs(created_at DESC);
+
 CREATE TABLE IF NOT EXISTS aging_jobs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -388,6 +413,8 @@ DEFAULT_SETTINGS = {
     "max_parallel_tests": 8,
     # 扫码即测：扫码预检通过后直接开始测试，不用再点“开始测试”或按 F2
     "auto_start": False,
+    # 烧录台并行上限：同时执行的手动烧录任务数（多工位并行烧录）
+    "flash_job_parallel": 4,
     # 老化“通过”轮次记录的保留天数（0 = 不清理）；失败/停止的轮次一直保留到删除任务
     "aging_keep_days": 30,
     # 自动备份：服务启动时距上次自动备份超过这些小时就备一次，只保留最近 backup_keep 份
@@ -566,12 +593,15 @@ class Database:
             for name in ("deleted_at", "deleted_by"):
                 if name not in report_columns:
                     connection.execute(f"ALTER TABLE reports ADD COLUMN {name} TEXT")
-            # scripts 为工站绑定补 station_code 列
+            # scripts 为工站绑定补 station_code 列；删除功能补 deleted_at 列（删除即隐藏，
+            # 历史运行/报告引用的脚本 id 仍指向这一行，快照保证可复现）
             script_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(scripts)").fetchall()
             }
             if "station_code" not in script_columns:
                 connection.execute("ALTER TABLE scripts ADD COLUMN station_code TEXT NOT NULL DEFAULT ''")
+            if "deleted_at" not in script_columns:
+                connection.execute("ALTER TABLE scripts ADD COLUMN deleted_at TEXT")
             # test_runs 为单步调试补 debug 列（调试运行不生成报告、不计入复测次数）
             run_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(test_runs)").fetchall()
@@ -656,6 +686,24 @@ class Database:
                     "INSERT OR IGNORE INTO settings(key, value_json, updated_at) VALUES (?, ?, ?)",
                     (key, json_dumps(value), now),
                 )
+            # 烧录通道：旧部署只有单个全局烧录配置（flasher 键），没有通道键时按它生成
+            # 名为 default 的通道——多工位并行烧录、流程 flash 动作按名字选通道都从这起步
+            if connection.execute("SELECT 1 FROM settings WHERE key = 'flasher_profiles'").fetchone() is None:
+                legacy = json.loads(
+                    connection.execute("SELECT value_json FROM settings WHERE key = 'flasher'").fetchone()["value_json"]
+                )
+                profiles = {
+                    "default": "default",
+                    "profiles": [{
+                        "name": "default",
+                        "backend": str(legacy.get("backend") or "simulator"),
+                        "config": legacy.get("config") if isinstance(legacy.get("config"), dict) else {},
+                    }],
+                }
+                connection.execute(
+                    "INSERT INTO settings(key, value_json, updated_at) VALUES ('flasher_profiles', ?, ?)",
+                    (json_dumps(profiles), now),
+                )
             # MES 配置合并：老配置缺 master_data 段或段内字段时按默认值补齐
             stored_mes = json.loads(
                 connection.execute("SELECT value_json FROM settings WHERE key = 'mes'").fetchone()["value_json"]
@@ -732,6 +780,12 @@ class Database:
         with self.session() as connection:
             cursor = connection.execute(sql, params)
             return cursor.rowcount
+
+    def insert(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        """执行 INSERT 并返回自增主键（lastrowid）；必须用同一连接取，跨连接会拿到别人的号。"""
+        with self.session() as connection:
+            cursor = connection.execute(sql, params)
+            return int(cursor.lastrowid or 0)
 
     def setting(self, key: str, default: Any = None) -> Any:
         """读取 settings 表中的 JSON 配置；不存在时返回 default。"""

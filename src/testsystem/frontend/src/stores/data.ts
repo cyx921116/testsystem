@@ -4,7 +4,7 @@
  */
 import { reactive } from "vue";
 import { api } from "../lib/api";
-import type { FirmwareItem, MasterItem, ScriptInfo, StationSettings } from "../lib/types";
+import type { FirmwareItem, FlasherProfiles, MasterItem, ScriptInfo, StationSettings } from "../lib/types";
 import { toast } from "./toast";
 
 /**
@@ -24,6 +24,8 @@ export const data = reactive({
   },
   settings: null as StationSettings | null,
   firmware: [] as FirmwareItem[],
+  /** 烧录通道（固件烧录页维护）：流程 flash 动作与烧录台按名字选用 */
+  flashProfiles: null as FlasherProfiles | null,
   /** 运行完成时递增，报告中心监听后自动刷新列表。 */
   reportsVersion: 0,
   /** 这台电脑执行台记住的工位（多工位并行：工位跟电脑走，不跟账号走），见 savedStation/rememberStation。 */
@@ -88,5 +90,15 @@ export async function loadFirmware() {
     data.firmware = await api<FirmwareItem[]>("/api/firmware");
   } catch (error) {
     toast((error as Error).message, "error");
+  }
+}
+
+/** 烧录通道：固件烧录页/烧录台/流程编辑器共用；失败静默置空（页面会给可读提示）。 */
+export async function loadFlasherProfiles(silent = true) {
+  try {
+    data.flashProfiles = await api<FlasherProfiles>("/api/flasher/profiles");
+  } catch (error) {
+    data.flashProfiles = null;
+    if (!silent) toast((error as Error).message, "error");
   }
 }

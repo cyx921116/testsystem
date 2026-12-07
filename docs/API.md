@@ -95,7 +95,8 @@
 | POST | `/api/scripts` | 流程编排 | `{definition: 流程定义}` → 201 `流程对象`（版本 1）。先编译，再校验产品 / 工站绑定 | 422 编译失败 `{message, errors[]}`；422 产品 / 工站不在主数据或已停用；409 同产品同工站已有启用流程 |
 | POST | `/api/scripts/validate` | 流程编排 | `{definition}` → `{valid: true, message, compiled}` 或 `{valid: false, errors: [逐条错误]}`。只校验不保存 | 401 / 403 |
 | PUT | `/api/scripts/{script_id}` | 流程编排 | `{definition}` → `流程对象`（版本号 +1，已停用的会重新启用）。历史报告仍引用各自的快照 | 404 `测试脚本不存在或已停用`；422 / 409 同新建 |
-| DELETE | `/api/scripts/{script_id}` | 流程编排 | → `{message}`。停用（软删除），历史报告保留 | 404 |
+| POST | `/api/scripts/{script_id}/disable` | 流程编排 | → `{message}`。停用（执行台不再索引），历史报告保留；可重新启用 | 404 `测试脚本不存在或已停用` |
+| DELETE | `/api/scripts/{script_id}` | 流程编排 | → `{ok, message}`。**删除**流程（从流程库移除，`deleted_at` 标记），历史运行与报告保留脚本快照不受影响 | 409 `流程 … 正被进行中的老化任务「…」引用，请先停止该老化任务再删除`；404 `测试脚本不存在或已停用` |
 | GET | `/api/scripts/import-table/template` | 登录即可 | → `.xlsx` 文件（示例行 + 「流程信息」+ 「说明」三张工作表） | — |
 | POST | `/api/scripts/import-table` | 流程编排 | 请求体 = `.xlsx` 原始字节（≤ 5 MB），可选 `?sheet=工作表名` → `{sheet, sheets: [], meta: {name, product_model, station_code, max_retests}, rows: [{row, name, summary}], comm_items: [{name, protocol, label, exists}], definition, valid, errors: [{row, column, message}], warnings: []}`。**只解析不保存**：确认后把 `definition` 交给新建 / 更新接口 | 422 空文件 / 超过 5 MB / 不是 xlsx / 找不到表头 / 工作表不存在 |
 
@@ -139,12 +140,22 @@
 | POST | `/api/firmware` | 固件烧录 | `{source: 工作站本地路径(≤500), version(≤64), product_model?, description?}` → 201 `固件`。复制进固件仓并记录 SHA-256 | 422 文件不存在 / 同名同版本已存在等 |
 | POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`description` 可选 → 201 `固件` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 |
 | POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过 | 422 固件不存在 / 文件缺失 / 校验和不符 |
-| GET | `/api/flashers` | 固件烧录 | → `[{name, description, driver_available}]`（simulator / jlink / external_tool） | 401 / 403 |
-| GET | `/api/flasher/config` | 固件烧录 | → `{backend, config}` | 401 / 403 |
-| PUT | `/api/flasher/config` | 固件烧录 | `{backend, config?: 参数对象}` → `{backend, config}` | 422 `不支持的烧录后端：…` |
+| DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware}`。清单条目与仓里文件一并删除；按名称或 ID 均可 | 409 `固件 … 正被流程引用（…）`（启用中的流程 flash 动作按名引用）；404 `固件未登记：…` |
+| GET | `/api/flashers` | 固件烧录 | → `[{name, description, driver_available}]`（simulator / stm32_isp / lpc_isp / esptool / pyocd / forge_writer / jlink / external_tool） | 401 / 403 |
+| GET | `/api/flasher/profiles` | 固件烧录 | → `{default: 通道名, profiles: [{name, backend, config}]}`（烧录通道：流程 flash 动作与烧录台按名字选用） | 401 / 403 |
+| PUT | `/api/flasher/profiles` | 固件烧录 | `{default, profiles: [{name(≤40), backend, config?}]}` → 同结构；整体保存，名字唯一、backend 必须在注册表内、default 必须在列表里；旧 `flasher` 键同步默认通道 | 422 `烧录通道配置…`（名字重复/后端不支持等） |
+| GET | `/api/flasher/config` | 固件烧录 | → `{backend, config}`（视图 = 通道配置里的默认通道，兼容旧字段） | 401 / 403 |
+| PUT | `/api/flasher/config` | 固件烧录 | `{backend, config?: 参数对象}` → `{backend, config}`；同步成通道配置的默认通道（兼容旧接口） | 422 `不支持的烧录后端：…` |
 | POST | `/api/flasher/test` | 固件烧录 | `{backend, config?}` → `{ok, message}`。用请求体里的参数探测，不保存 | 422 `不支持的烧录后端：…` |
+| GET | `/api/serial-ports` | 固件烧录、通讯配置、手动控制 | → `[{device, description, hwid}]`（本机串口枚举，不连接） | 409 缺 pyserial |
+| POST | `/api/flash-jobs` | 固件烧录 | `{items: [{profile, firmware, sn?, target?}] (1–32), station?}` → 201 `任务[]`。烧录台批量提交，每条任务独立执行，并行上限 = 设置 `flash_job_parallel`；提交前校验通道/固件/串口占用 | 409 `烧录通道…不存在` / `固件未登记` / `串口 … 正被 … 占用` / `同一批里被选了两次` |
+| GET | `/api/flash-jobs/active` | 固件烧录 | → `任务[]`（QUEUED/RUNNING，烧录台轮询进度） | 401 / 403 |
+| GET | `/api/flash-jobs` | 固件烧录 | 查询参数 `limit`（默认 50，≤200）→ 最近结束的 `任务[]`（含失败与取消） | 401 / 403 |
+| POST | `/api/flash-jobs/{job_id}/cancel` | 固件烧录 | → `任务`。只能取消还在排队的任务（RUNNING 不支持中断，防半砖） | 409 `任务 #… 已在执行…` / `不存在` |
 
 **固件**：`{id, name, version, product_model, description, size, sha256, registered_at}`（校验接口的返回里另带 `path`）。
+
+**烧录任务**：`{id, profile, backend, firmware_name, firmware_version, firmware_sha256, sn, target, station, operator, status(QUEUED/RUNNING/OK/FAIL/CANCELLED), progress(0–100), message, details, created_at, updated_at, finished_at}`。完成的任务（含失败）同步写一条 `flash_records`（`run_id` 为空、`item_path` 为 `flash-job:<id>`），报告中心按 SN 可追溯。
 
 ## 8. 系统设置与 MES
 

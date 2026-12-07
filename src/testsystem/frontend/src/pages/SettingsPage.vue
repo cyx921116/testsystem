@@ -29,6 +29,7 @@ const policy = reactive({
   snPattern: "",
   maxRetests: 3,
   maxParallelTests: 8,
+  flashJobParallel: 4,
   autoUpload: false,
   autoStart: false,
   agingKeepDays: 30,
@@ -71,6 +72,7 @@ function applySettings(settings: StationSettings) {
   policy.snPattern = settings.sn_pattern || "";
   policy.maxRetests = settings.max_retests ?? 3;
   policy.maxParallelTests = settings.max_parallel_tests ?? 8;
+  policy.flashJobParallel = settings.flash_job_parallel ?? 4;
   policy.autoUpload = Boolean(settings.auto_upload);
   policy.autoStart = Boolean(settings.auto_start);
   policy.agingKeepDays = settings.aging_keep_days ?? 30;
@@ -110,6 +112,7 @@ async function savePolicy() {
         sn_pattern: policy.snPattern.trim(),
         max_retests: clampInt(policy.maxRetests, 0, 20),
         max_parallel_tests: clampInt(policy.maxParallelTests, 1, 32),
+        flash_job_parallel: clampInt(policy.flashJobParallel, 1, 16),
         auto_upload: policy.autoUpload,
         auto_start: policy.autoStart,
         aging_keep_days: clampInt(policy.agingKeepDays, 0, 3650),
@@ -348,6 +351,11 @@ onMounted(() => {
               <label for="setting-max-parallel">最大并行测试数（1–32）</label>
               <input id="setting-max-parallel" v-model.number="policy.maxParallelTests" type="number" min="1" max="32" step="1">
               <small>全部工位同时测试的运行总数上限：不同工位的测试互不阻塞，超出台数的新测试要等空位</small>
+            </div>
+            <div class="field">
+              <label for="setting-flash-parallel">烧录台并行数（1–16）</label>
+              <input id="setting-flash-parallel" v-model.number="policy.flashJobParallel" type="number" min="1" max="16" step="1">
+              <small>烧录台同时执行的烧录任务数：不同通道（不同串口/探针）并行，同一通道一次只烧一台</small>
             </div>
             <div class="field">
               <label for="sn-sample">用样例 SN 试一下规则</label>

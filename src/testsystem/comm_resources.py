@@ -20,6 +20,7 @@ from typing import Any
 #: 通讯项配置里指向同一类资源的键
 RESOURCE_LABELS: dict[str, str] = {
     "serial": "串口", "tcp": "TCP 设备", "can": "CAN 通道", "ble": "蓝牙设备", "mqtt": "MQTT 连接", "jlink": "J-Link",
+    "pyocd": "调试探针",
 }
 
 
@@ -30,6 +31,11 @@ def _serial_key(port: Any) -> str | None:
         return None
     name = text.replace("\\", "/").rsplit("/", 1)[-1].upper()
     return f"serial:{name}"
+
+
+def serial_resource_key(port: Any) -> str | None:
+    """串口号 → 资源标识的公开入口：烧录通道等非通讯项的配置也用同一套键互斥。"""
+    return _serial_key(port)
 
 
 def _tcp_key(host: Any, port: Any) -> str | None:
