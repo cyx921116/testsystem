@@ -42,6 +42,10 @@ hiddenimports = [
     "serial", "can", "pymodbus", "bleak", "paho.mqtt.client", "pylink",
     # 烧录后端：esptool / pyOCD 在烧录动作里才 import，顶层名要先收进来
     "esptool", "pyocd",
+    # 烧录后端子包：flasher.py 的 LAZY_FLASHERS 注册表按字符串名字导入，
+    # PyInstaller 静态分析看不到，缺了的话打包版 /api/flashers 直接 500
+    "testsystem.flashers.stm32_isp", "testsystem.flashers.lpc_isp",
+    "testsystem.flashers.esp", "testsystem.flashers.pyocd", "testsystem.flashers.forge_writer",
 ]
 # 下面这些包在运行时按名字动态加载子模块（uvicorn 按 "auto" 这类配置名选实现，
 # python-can 和 bleak 选各厂商后端，esptool/pyocd 按芯片型号与探针类型挑子模块）：

@@ -606,14 +606,24 @@ def resolve_flasher_profile(profiles: Any, name: str = "") -> tuple[str, dict[st
 
 
 def flasher_catalog() -> list[dict[str, Any]]:
-    """烧录后端目录（固件烧录页下拉用）：描述取类 docstring 首行，并标记驱动可用性。"""
+    """烧录后端目录（固件烧录页下拉用）：描述取类 docstring 首行，并标记驱动可用性。
+
+    单个后端模块加载失败（打包漏收、依赖损坏）时降级为"不可用"条目，
+    不让一个后端把整个目录接口打成 500。
+    """
     catalog = []
     for name in FLASHER_NAME_ORDER:
         module = DRIVER_MODULES[name]
-        description = (_flasher_class(name).__doc__ or "").strip()
+        try:
+            description = (_flasher_class(name).__doc__ or "").strip()
+            description = description.splitlines()[0] if description else ""
+            available = module is None or importlib.util.find_spec(module) is not None
+        except Exception as exc:
+            description = f"后端模块加载失败：{exc}"
+            available = False
         catalog.append({
             "name": name,
-            "description": description.splitlines()[0] if description else "",
-            "driver_available": module is None or importlib.util.find_spec(module) is not None,
+            "description": description,
+            "driver_available": available,
         })
     return catalog
