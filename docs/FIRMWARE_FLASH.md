@@ -217,6 +217,11 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 **STM32 经 SWD 用 ST-Link 的配方**（不想装 pyOCD 时）：
 `STM32_Programmer_CLI -c port=SWD mode=UR -w ${firmware} 0x08000000 -v -rst`
 
+**Carvera 主板（LPC1768）经 Flash Magic 的配方**（真机验证过）：
+`"D:\Program Files (x86)\Flash Magic\fm.exe" --device LPC1768 --serialport COM3 --baudrate 57600 --hardwareispentry --erasedevice --program="${firmware}" --verify="${firmware}"`
+要点：LPC1768 只在 57600 下 autobaud 可靠（115200/9600/38400 实测失败）；`--hardwareispentry` 用 DTR/RTS 把芯片复位进 ISP（接线需支持）；`--erasedevice` 整片擦除。本系统自己的 lpc_isp 后端也支持该芯片（含 Intel HEX 解析），已在真机验证同步与擦除，写入阶段尚待联调。
+
+
 ### 5.9 `ForgeWriterFlasher`（峰岹 FTMCU，FU68xx 系列，FU6861L 等）
 
 封装峰岹官方烧录工具 `FTMcuForgeWriter.exe` 的静默命令行模式（操作说明 V1.7 §4.1）：`-q` 不出界面、`-auto` 自动执行、`-exit` 结束自动退出，`-act0/1/2` 对应界面上的 Erase/Program/Verify。硬件是「MCU USB Debug Adapter」USB 仿真器（FICEK/FICED/VDD/GND 四线接目标板，VDD 接目标板 VDD5——注意仿真器 VDD 输出 4.5~5.5V，**不能接 MCU 的 VCC**，否则烧毁仿真器）。

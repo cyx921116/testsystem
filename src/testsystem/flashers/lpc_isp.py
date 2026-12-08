@@ -28,6 +28,7 @@ from typing import Any
 from ..comm_resources import serial_resource_key
 from ..flasher import BaseFlasher, FlashError, ProgressCallback, find_firmware, validate_flash_request
 from ..utils import utc_now
+from .intel_hex import load_firmware_image
 
 #: LPC17xx 扇区表：(起始地址, 结束地址含)——0-15 扇区 4KB，16-29 扇区 32KB（UM10360 表 567）
 SECTOR_TABLE = [(i, 0x1000 * i, 0x1000 * (i + 1) - 1) for i in range(16)] + [
@@ -216,40 +217,80 @@ def _open_link(config: dict[str, Any]) -> _IspLink:
 def _synchronize(link: _IspLink, enter_mode: str) -> None:
     """进入 bootloader 并完成自动波特率同步（``?`` → ``Synchronized`` → ``OK``）。
 
-    开着回显（默认 ON）时设备会把收到的字符原样回发，所以这里不做整行匹配，
-    只按"读到 Synchronized"判定，随后回发同样文本等 OK。
+    两种芯片状态都要兼容：
+    - 刚复位进 bootloader（自动波特率未锁）：发 ``?`` 触发同步，芯片回 ``Synchronized``；
+    - 已被别的工具同步过波特率（自动波特率已锁）：``?`` 被当无效命令回十进制码，
+      补发 ``Synchronized`` 握手即可确认同步状态。
+
+    开着回显（默认 ON）时设备会把收到的字符原样回发，所以这里按"读到什么"宽松判定。
     """
     if enter_mode == "dtr_rts":
         link.enter_bootloader()
-    deadline = time.monotonic() + 8.0
+    deadline = time.monotonic() + 12.0
     synchronized = False
-    while time.monotonic() < deadline:
-        link.write("?")
-        try:
-            reply = link.read_line(1.0)
-        except FlashError:
-            continue  # 芯片还没进 bootloader：读超时，重发 ?
-        if "Synchronized" in reply:
-            synchronized = True
-            break
-    if not synchronized:
+    locked_command_mode = False  # 十进制返回码应答 = 波特率已锁、芯片在 ISP 命令模式
+    while time.monotonic() < deadline and not (synchronized or locked_command_mode):
+        # "?", "?"：第一个 ? 启动自动波特率测量（芯片静默），第二个 ? 提供测量位模式并
+        # 完成同步（回 Synchronized）；随后 Synchronized\r\n 完成握手。已锁命令模式的
+        # 芯片对三者都回十进制无效码 → 走命令模式分支
+        for attempt_text in ("?", "?", "Synchronized\r\n"):
+            link.write(attempt_text)
+            try:
+                reply = link.read_line(1.0)
+            except FlashError:
+                continue  # 读超时：换下一个探测词
+            if "Synchronized" in reply:
+                synchronized = True
+                break
+            # 回显开启时回复可能是「命令回显+返回码」（如 "?\r1"）：取最后一段判断
+            text = reply.strip().rsplit("\r", 1)[-1].strip()
+            if text.isdigit() and int(text) <= 17:
+                # 十进制码（1 无效命令 ~ 17 范围类）：芯片在 ISP 命令模式且波特率已锁，
+                # 不再可能自动波特率同步——直接按命令模式继续烧录
+                locked_command_mode = True
+                break
+    if not synchronized and not locked_command_mode:
         raise FlashError(
             "同步失败：芯片没有回 Synchronized（确认已进入 bootloader：enter_mode=dtr_rts "
-            "或人工按住 ISP 键复位；晶振频率差异不影响自动波特率）"
+            "或人工按住 ISP 键复位；若芯片曾被其他工具同步过波特率，先复位芯片再烧）"
         )
-    link.write("Synchronized\r\n")
-    reply = link.read_line(2.0)
-    if "OK" not in reply:
-        raise FlashError(f"同步握手失败：期望 OK 收到 {reply!r}")
-    # 晶振频率（kHz）：ISP 只用它算自身波特率分频，保持当前波特率不变即可
+    # 握手确认：只在刚完成自动波特率同步时需要；已锁命令模式的芯片把 Synchronized
+    # 也当无效命令，直接跳过
+    if synchronized:
+        link.write("Synchronized\r\n")
+        confirmed = False
+        reply = ""
+        confirm_deadline = time.monotonic() + 3.0
+        while time.monotonic() < confirm_deadline:
+            try:
+                reply = link.read_line(1.0)
+            except FlashError:
+                break
+            if "OK" in reply:
+                confirmed = True
+                break
+            if "Synchronized" in reply:
+                link.write("OK\r\n")
+                continue
+        if not confirmed:
+            raise FlashError(f"同步握手未完成：{reply!r}")
+    # 晶振频率（kHz）：ISP 只用它算自身波特率分频，保持当前波特率不变即可；
+    # 已锁命令模式下 "12000" 是无效命令（回 1），与我们无关（不改波特率），忽略
     link.write("12000\r\n")
     reply = link.read_line(2.0)
-    if "OK" not in reply:
+    if not locked_command_mode and "OK" not in reply:
         raise FlashError(f"晶振频率应答异常：{reply!r}")
-    # 关回显：之后的命令应答就是干净的返回码行
+    # 关回显：回显开启的芯片会先回显命令本体再给返回码（如 "A 0\r0" 或连写的 "A 0OK"），
+    # 读到带 OK 或以返回码 0 结尾的行才算关掉；之后的命令应答就是干净的返回码行
     link.write("A 0\r\n")
-    reply = link.read_line(2.0)
-    if "OK" not in reply:
+    confirmed = False
+    reply = ""
+    for _ in range(4):
+        reply = link.read_line(2.0)
+        if "OK" in reply or reply.strip().endswith("\r0") or reply.strip() == "0":
+            confirmed = True
+            break
+    if not confirmed:
         raise FlashError(f"关闭回显失败：{reply!r}")
 
 
@@ -350,9 +391,6 @@ class LPCISPFlasher(BaseFlasher):
         firmware = find_firmware(request["firmware"])
         options = request["options"]
         started = time.monotonic()
-        data = Path(firmware["path"]).read_bytes()
-        if not data:
-            raise FlashError(f"固件文件为空：{firmware['name']}")
         try:
             base_address = int(str(self.config.get("base_address", "0x0")), 0)
         except ValueError as exc:
@@ -363,7 +401,22 @@ class LPCISPFlasher(BaseFlasher):
         if enter_mode not in {"manual", "dtr_rts", "auto_baud"}:
             raise FlashError(f"enter_mode 只支持 manual / dtr_rts / auto_baud，当前是 {enter_mode}")
         flash_kb = int(self.config.get("flash_kb", 512))
-        details: dict[str, Any] = {"base_address": base_address, "enter_mode": enter_mode}
+        # .hex 按 Intel HEX 解析成二进制（LPC 工具链常产出 hex）；.bin 按原始字节。
+        # hex 里的起始地址必须与通道基地址一致（LPC 的 hex 从 0x0 起）
+        data, hex_start = load_firmware_image(firmware["path"])
+        if not data:
+            raise FlashError(f"固件文件为空：{firmware['name']}")
+        is_hex = Path(firmware["path"]).suffix.lower() == ".hex"
+        if is_hex and hex_start != base_address:
+            raise FlashError(
+                f"HEX 起始地址 0x{hex_start:X} 与通道基地址 0x{base_address:X} 不一致："
+                "确认导出的 hex 版本与烧录位置匹配，或调整通道的 base_address"
+            )
+        details: dict[str, Any] = {
+            "base_address": base_address,
+            "enter_mode": enter_mode,
+            "format": "hex" if is_hex else "bin",
+        }
         link = _open_link(self.config)
         try:
             self.connected = True
