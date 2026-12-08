@@ -35,8 +35,6 @@ interface BackendField {
   help?: string;
   required?: boolean;
   serialPort?: boolean;
-  /** 从固件仓动态生成下拉（引导程序等），选项来自 data.firmware */
-  firmwareSelect?: boolean;
   /** 收进「高级参数」：默认收起，少占版面 */
   advanced?: boolean;
 }
@@ -54,8 +52,8 @@ const BACKEND_FIELDS: Record<string, BackendField[]> = {
       help: "Flash Magic 器件名，如 LPC1768 / LPC1769（--device 参数）" },
     { key: "tool_path", label: "fm.exe 路径（可选）", type: "text", advanced: true,
       placeholder: "留空 = 用程序自带的 vendor/flash_magic 工具" },
-    { key: "extra_firmwares", label: "引导程序（自动随应用烧录）", type: "select", firmwareSelect: true,
-      help: "从固件仓选 bootloader（从 0x0 开始、不超过 16KB）。烧录任务选应用固件时，会先烧引导程序再烧应用——新板/换片一次点完；任务直接选引导程序或整片镜像时不会重复附带" },
+    { key: "full_erase", label: "整片擦除（--erasedevice）", type: "checkbox", default: false, advanced: true,
+      help: "默认只擦固件覆盖的扇区：烧应用保留引导程序、烧引导程序保留应用，两者可以分别选、分别烧。勾选后整片擦除（两半都清空，之后要按顺序分别烧）" },
     { key: "timeout_ms", label: "超时 ms（整片擦除+烧录+校验）", type: "number", default: 300000, advanced: true },
   ],
   esptool: [
@@ -112,13 +110,6 @@ function firmwareRange(item: FirmwareItem): string {
   return `0x${item.start_address.toString(16).toUpperCase()}–0x${item.end_address.toString(16).toUpperCase()}`;
 }
 
-/** 引导程序下拉候选：优先只列识别为引导程序的固件；一个都没有时退回全部（避免通道没法配置）。 */
-const bootloaderCandidates = computed(() => {
-  const all = data.firmware;
-  const looks = all.filter((item) => firmwareRole(item) === "引导程序");
-  return looks.length ? looks : all;
-});
-
 /** 高级参数默认收起：通道表单只占一屏，避免一堆工具路径/超时把页面拉得很长。 */
 const showAdvanced = ref(false);
 const hasAdvancedFields = computed(() =>
@@ -133,25 +124,7 @@ function profileSummary(profile: FlasherProfile): string {
   if (port) parts.push(String(port));
   if (config.baudrate) parts.push(String(config.baudrate));
   if (config.target) parts.push(String(config.target));
-  const extra = config.extra_firmwares;
-  const boot = (Array.isArray(extra) ? extra : String(extra || "").split(","))
-    .map((item: unknown) => String(item).trim())
-    .filter(Boolean)
-    .join("、");
-  if (boot) parts.push(`引导:${boot}`);
   return parts.join(" · ") || `${Object.keys(config).length} 项参数`;
-}
-
-/** 哪些通道把这个固件当引导程序（固件列表里直接标出来，方便对照）。 */
-function bootloaderChannels(name: string): string[] {
-  return profiles.value
-    .filter((profile) => {
-      const extra = profile.config?.extra_firmwares;
-      const names = (Array.isArray(extra) ? extra : String(extra || "").split(","))
-        .map((item: unknown) => String(item).trim());
-      return names.includes(name);
-    })
-    .map((profile) => profile.name);
 }
 
 const profiles = computed<FlasherProfile[]>(() => data.flashProfiles?.profiles ?? []);
@@ -187,13 +160,21 @@ async function loadAll() {
   }
 }
 
+/** 重新枚举本机串口（插拔 USB 转串口后点一下）。 */
+async function refreshSerialPorts() {
+  try {
+    serialPorts.value = await api<SerialPortInfo[]>("/api/serial-ports");
+    toast(`已刷新串口：${serialPorts.value.length} 个`, "success");
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
 /** 表单字段初始值：已存配置 → 字段默认值。 */
 function loadEditForm(config: Record<string, any>) {
   Object.keys(editForm).forEach((key) => delete editForm[key]);
   (BACKEND_FIELDS[editBackend.value] ?? []).forEach((field) => {
-    let value = config[field.key] ?? field.default;
-    // 引导程序下拉是单选：老配置若是数组（多固件）只显示第一个，保存时按单选写回
-    if (field.firmwareSelect && Array.isArray(value)) value = value[0] ?? "";
+    const value = config[field.key] ?? field.default;
     editForm[field.key] = field.type === "checkbox" ? Boolean(value) : value ?? "";
   });
   editJson.value = JSON.stringify(config ?? {}, null, 2);
@@ -418,7 +399,7 @@ onMounted(() => {
     <div class="page-toolbar">
       <div>
         <h2>固件烧录管理</h2>
-        <p>① 登记固件（自动识别引导程序 / 应用与地址范围）→ ② 烧录通道里为应用选好引导程序 → ③ 烧录台选应用固件，一次烧完 bootloader + 应用。</p>
+        <p>① 登记固件（自动识别引导程序 / 应用与地址范围）→ ② 烧录通道配一次串口 → ③ 烧录台选哪个固件就烧哪个，默认按扇区擦、互不清除。</p>
       </div>
     </div>
 
@@ -445,9 +426,6 @@ onMounted(() => {
                 <td>
                   <span v-if="firmwareRole(item)" class="sn-primary">{{ firmwareRole(item) }}</span>
                   <span class="sn-secondary mono">{{ firmwareRange(item) }}</span>
-                  <span v-if="bootloaderChannels(item.name).length" class="sn-secondary">
-                    通道 {{ bootloaderChannels(item.name).join("、") }} 的引导程序
-                  </span>
                 </td>
                 <td>{{ (Number(item.size || 0) / 1024).toFixed(1) }} KB</td>
                 <td><span class="sn-secondary mono" :title="item.sha256">{{ String(item.sha256 || "").slice(0, 16) }}…</span></td>
@@ -462,7 +440,7 @@ onMounted(() => {
           </table>
         </div>
         <div class="card-body">
-          <small class="channel-hint">LPC1768：引导程序从 0x0 起（≤16KB），应用从 0x4000 起，登记 HEX 时自动识别；通道里为应用选好引导程序后，烧录时会自动先烧它、再烧应用。</small>
+          <small class="channel-hint">LPC1768：引导程序从 0x0 起（≤16KB），应用从 0x4000 起，登记 HEX 时自动识别。烧录台选引导程序就只烧引导程序、选应用就只烧应用；默认按扇区擦除，两者互不清除。</small>
         </div>
       </article>
 
@@ -543,10 +521,13 @@ onMounted(() => {
               </div>
               <div v-else class="field" :class="{ advanced: field.advanced }">
                 <label :for="`profile-${field.key}`">{{ field.label }}{{ field.required ? " *" : "" }}</label>
-                <select v-if="field.firmwareSelect" :id="`profile-${field.key}`" v-model="editForm[field.key]">
-                  <option value="">（不附带引导程序）</option>
-                  <option v-for="item in bootloaderCandidates" :key="item.name" :value="item.name">
-                    {{ item.name }}（{{ firmwareRole(item) || "未识别" }}）
+                <select v-if="field.serialPort" :id="`profile-${field.key}`" v-model="editForm[field.key]">
+                  <option value="" disabled>选择本机串口</option>
+                  <option v-if="editForm[field.key] && !serialPorts.some((port) => port.device === editForm[field.key])" :value="editForm[field.key]">
+                    {{ editForm[field.key] }}（当前未检测到）
+                  </option>
+                  <option v-for="port in serialPorts" :key="port.device" :value="port.device">
+                    {{ port.device }}{{ port.description ? ` · ${port.description}` : "" }}
                   </option>
                 </select>
                 <select v-else-if="field.type === 'select'" :id="`profile-${field.key}`" v-model="editForm[field.key]">
@@ -557,9 +538,14 @@ onMounted(() => {
                   :id="`profile-${field.key}`"
                   v-model="editForm[field.key]"
                   :type="field.type === 'number' ? 'number' : 'text'"
-                  :list="field.serialPort ? 'profile-serial-ports' : undefined"
                   :placeholder="field.placeholder || ''"
                 >
+                <button
+                  v-if="field.serialPort"
+                  class="btn btn-small btn-ghost serial-refresh"
+                  type="button"
+                  @click="refreshSerialPorts"
+                >刷新串口列表（{{ serialPorts.length }} 个）</button>
                 <small v-if="field.help">{{ field.help }}</small>
               </div>
             </template>
@@ -570,9 +556,6 @@ onMounted(() => {
               type="button"
               @click="showAdvanced = !showAdvanced"
             >{{ showAdvanced ? "收起高级参数" : "显示高级参数（工具路径 / 超时）" }}</button>
-            <datalist id="profile-serial-ports">
-              <option v-for="port in serialPorts" :key="port.device" :value="port.device">{{ port.description || port.device }}</option>
-            </datalist>
             <details class="advanced-editor">
               <summary>完整 JSON 参数 <span>可填写后端特定的扩展参数</span></summary>
               <textarea v-model="editJson" class="code-input" rows="5" spellcheck="false" />
@@ -600,6 +583,7 @@ onMounted(() => {
 .backend-fields .advanced { display: none; }
 .backend-fields.show-advanced .advanced { display: block; }
 .advanced-toggle { align-self: flex-start; }
+.serial-refresh { align-self: flex-start; padding-left: 0; }
 .default-badge { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft, rgba(59, 130, 246, 0.14)); color: var(--accent, #3b82f6); font-size: 10.5px; }
 .driver-warn { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: var(--warning-soft); color: var(--warning, #b45309); font-size: 10.5px; }
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }

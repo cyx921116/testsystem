@@ -160,18 +160,18 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 ### 5.5 `FlashMagicFlasher`（NXP LPC 系列，LPC1768 等——真机验证）
 
 封装 Flash Magic（Embedded Systems Academy）命令行 fm.exe 烧录 NXP LPC 系列：
-`fm.exe --device LPC1768 --serialport COM3 --baudrate 57600 --hardwareispentry --erasedevice --program="<hex>" --verify="<hex>"`——擦整片 → 烧录 → 校验一条命令完成。
+`fm.exe --device LPC1768 --serialport COM3 --baudrate 57600 --hardwareispentry --eraseneeded="<hex>" --program="<hex>" --verify="<hex>"`——擦固件覆盖的扇区 → 烧录 → 校验一条命令完成（通道勾「整片擦除」时把 `--eraseneeded` 换成 `--erasedevice`）。
 
 配置：
 
 | 配置 | 含义 |
 | --- | --- |
 | `tool_path` | fm.exe 路径；**留空 = 程序自带的 vendor/flash_magic/fm.exe**（Windows 发布包携带） |
-| `serialport` | 烧录串口（如 COM3） |
+| `serialport` | 烧录串口——固件烧录页是**本机串口下拉**（自动枚举，插拔后可点「刷新串口列表」） |
 | `baudrate` | **57600**——LPC1768 实测只在 57600 下 autobaud 可靠（115200/9600/38400 均失败） |
 | `device` | 器件名（--device 参数），默认 LPC1768 |
-| `extra_firmwares` | **引导程序**（固件仓里的 bootloader 文件名）：烧录应用固件时自动**先烧它、再烧应用**，一条命令完成；任务直接选引导程序/整片镜像时不会重复附带 |
-| `app_base_address` | 应用固件的链接基址，默认 `0x4000`（LPC1768：前 16KB 给 bootloader）；用于区分引导程序与应用 |
+| `full_erase` | 整片擦除（`--erasedevice`），默认关。**默认只擦固件覆盖的扇区**：烧应用保留引导程序、烧引导程序保留应用，两者可以分别选、分别烧 |
+| `app_base_address` | 应用固件的链接基址，默认 `0x4000`（LPC1768：前 16KB 给 bootloader）；只用于判断固件角色与消息文案 |
 | `timeout_ms` | 超时，默认 300000（整片擦除+烧录+校验需要几分钟） |
 | `extra_args` | 追加的命令行参数（可选） |
 
@@ -185,18 +185,17 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 固件登记时地址范围写进清单（`start_address`/`end_address`，老条目在列表时自动补算），
 固件烧录页的「类型 / 地址」列与烧录台的任务行都会直接显示，不需要用户自己猜哪个文件是 bootloader。
 
-**一次烧完 bootloader + 应用**：通道里把 `extra_firmwares` 选成引导程序（固件烧录页的下拉只列识别出的引导程序），
-烧录台/流程任务选**应用固件**时，后端自动拼成
-`--erasedevice --program="<bootloader>" --program="<应用>" --verify="<bootloader>" --verify="<应用>"`
-（Flash Magic 按任务顺序执行、中间不复位芯片）；任务本身选的是引导程序或整片镜像时不会重复附带。
-只更新应用（保留 bootloader）时：把通道的引导程序留空即可——后端识别到「应用 + 无引导程序」会**自动**
-改用 `--eraseneeded` 只擦应用覆盖的扇区（整片擦会把前 16KB 的 bootloader 一起擦掉、板子变砖），
-`details.erase_note` 会记录这次自动降级；流程 `flash` 动作的 `options.erase=false` 语义相同。
+**通道只配一次，烧录时选固件即可**：通道里只填串口/波特率/器件名（串口是下拉枚举），不再配置“哪个是引导程序”。
+烧录台/流程任务选**引导程序固件**就只烧引导程序、选**应用固件**就只烧应用——后端按 Intel HEX 地址自动识别角色，
+消息里写明「引导程序 · 按扇区擦除」或「应用程序 · 按扇区擦除」。
+**默认按固件覆盖的扇区擦（`--eraseneeded`）**：烧应用不会擦掉前 16KB 的引导程序，烧引导程序也不会擦掉应用，
+两半可以分开烧、任意顺序补烧。只有通道里勾了「整片擦除」才会 `--erasedevice` 清空整片（之后要按顺序把两半都烧回去）。
+`details.erase_note` 会记录“请求里的 erase 被忽略”的说明；流程 `flash` 动作的 `options.erase` 对 LPC 后端不再生效。
 
-**A1S 主板（v0.0.12.0.0.8）实机配方**：`A1S_bootloader.hex`（实测地址 `0x0–0x2070`）登记为引导程序、
-`lpc1768.hex`（`0x4000–0x6D3DC`）登记为应用；通道（LPC1768、COM3、57600）的「引导程序」选 `A1S_bootloader.hex`；
-烧录台选 `lpc1768.hex` 提交即可一次烧完（`Mainboard-flash.bin`/`firmware-v0.0.12.0.0.8.bin` 是主控外置
-Flash/整机升级包，不走 LPC 的 ISP，别选错）。
+**A1S 主板（v0.0.12.0.0.8）实机配方**：`A1S_bootloader.hex`（实测地址 `0x0–0x2070`，识别为引导程序）和
+`lpc1768.hex`（`0x4000–0x6D3DC`，识别为应用）各登记一次；通道（LPC1768、COM3、57600）配一次；
+烧录台选 `A1S_bootloader.hex` 提交就是烧引导程序，选 `lpc1768.hex` 提交就是烧应用——互不清除，新板先烧引导再烧应用即可。
+（`Mainboard-flash.bin`/`firmware-v0.0.12.0.0.8.bin` 是主控外置 Flash/整机升级包，不走 LPC 的 ISP，别选错。）
 
 **实时进度**：fm.exe 的输出是逐行实时的，后端按 `STATUS: Erasing device...`、`Programming 0x…`、`Verifying 0x…` 的行把地址换算成百分比（擦除 12–28%：整片擦除按扇区号推进 → 烧录 30–85% → 校验 85–95%），进度条随实际烧录推进；擦除整片阶段 fm.exe 没有细分输出，按心跳每 2 秒更新“已 N 秒”并缓慢推进（不会出现“10% 一动不动”）。整体一条命令跑完仍需几分钟（LPC1768 实测 64KB 约 4 分钟），以 “RESULT: File verified” 为成功判据。
 
@@ -281,8 +280,7 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
     {"name": "工位1-STM32", "backend": "pyocd", "config": {"target": "stm32f103rc", "base_address": "0x08000000"}},
     {"name": "工位2-ESP32", "backend": "esptool", "config": {"port": "COM8", "base_address": "0x0"}},
     {"name": "A1S主板-LPC1768", "backend": "flashmagic",
-     "config": {"serialport": "COM3", "baudrate": 57600, "device": "LPC1768",
-                "extra_firmwares": "A1S_bootloader.hex"}}
+     "config": {"serialport": "COM3", "baudrate": 57600, "device": "LPC1768"}}
   ]
 }
 ```
