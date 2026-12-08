@@ -3,7 +3,7 @@
 import { computed, onMounted, reactive, ref } from "vue";
 import { api } from "../lib/api";
 import { formatTime, parseJsonField } from "../lib/format";
-import type { FlasherInfo, FlasherProfile, FlasherProfiles, SerialPortInfo } from "../lib/types";
+import type { FirmwareItem, FlasherInfo, FlasherProfile, FlasherProfiles, SerialPortInfo } from "../lib/types";
 import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
@@ -35,6 +35,8 @@ interface BackendField {
   help?: string;
   required?: boolean;
   serialPort?: boolean;
+  /** 从固件仓动态生成下拉（引导程序等），选项来自 data.firmware */
+  firmwareSelect?: boolean;
 }
 
 const BACKEND_FIELDS: Record<string, BackendField[]> = {
@@ -50,6 +52,8 @@ const BACKEND_FIELDS: Record<string, BackendField[]> = {
       help: "Flash Magic 器件名，如 LPC1768 / LPC1769（--device 参数）" },
     { key: "tool_path", label: "fm.exe 路径（可选）", type: "text",
       placeholder: "留空 = 用程序自带的 vendor/flash_magic 工具" },
+    { key: "extra_firmwares", label: "引导程序（自动随应用烧录）", type: "select", firmwareSelect: true,
+      help: "从固件仓选 bootloader（从 0x0 开始、不超过 16KB）。烧录任务选应用固件时，会先烧引导程序再烧应用——新板/换片一次点完；任务直接选引导程序或整片镜像时不会重复附带" },
     { key: "timeout_ms", label: "超时 ms（整片擦除+烧录+校验）", type: "number", default: 300000 },
   ],
   esptool: [
@@ -90,6 +94,29 @@ const BACKEND_FIELDS: Record<string, BackendField[]> = {
   ],
 };
 
+/** 固件角色（LPC 约定）：引导程序从 0x0 起且不超过 16KB，应用从 0x4000 起；.bin 无地址信息。 */
+function firmwareRole(item: FirmwareItem): "" | "引导程序" | "应用程序" | "整片镜像" {
+  const start = item.start_address;
+  const end = item.end_address;
+  if (start == null || end == null) return "";
+  if (start >= 0x100000) return "";  // 高位地址（如 STM32 0x08000000）不是 LPC 布局，不做角色标注
+  if (start === 0) return end <= 0x4000 ? "引导程序" : "整片镜像";
+  if (start >= 0x4000) return "应用程序";
+  return "";
+}
+
+function firmwareRange(item: FirmwareItem): string {
+  if (item.start_address == null || item.end_address == null) return "—";
+  return `0x${item.start_address.toString(16).toUpperCase()}–0x${item.end_address.toString(16).toUpperCase()}`;
+}
+
+/** 引导程序下拉候选：优先只列识别为引导程序的固件；一个都没有时退回全部（避免通道没法配置）。 */
+const bootloaderCandidates = computed(() => {
+  const all = data.firmware;
+  const looks = all.filter((item) => firmwareRole(item) === "引导程序");
+  return looks.length ? looks : all;
+});
+
 const profiles = computed<FlasherProfile[]>(() => data.flashProfiles?.profiles ?? []);
 const defaultProfile = computed(() => data.flashProfiles?.default ?? "");
 const editing = ref(false);
@@ -127,7 +154,9 @@ async function loadAll() {
 function loadEditForm(config: Record<string, any>) {
   Object.keys(editForm).forEach((key) => delete editForm[key]);
   (BACKEND_FIELDS[editBackend.value] ?? []).forEach((field) => {
-    const value = config[field.key] ?? field.default;
+    let value = config[field.key] ?? field.default;
+    // 引导程序下拉是单选：老配置若是数组（多固件）只显示第一个，保存时按单选写回
+    if (field.firmwareSelect && Array.isArray(value)) value = value[0] ?? "";
     editForm[field.key] = field.type === "checkbox" ? Boolean(value) : value ?? "";
   });
   editJson.value = JSON.stringify(config ?? {}, null, 2);
@@ -362,7 +391,7 @@ onMounted(() => {
         </div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>固件</th><th>版本 / 型号</th><th>大小</th><th>SHA-256</th><th>登记时间</th><th>操作</th></tr></thead>
+            <thead><tr><th>固件</th><th>版本 / 型号</th><th>类型 / 地址</th><th>大小</th><th>SHA-256</th><th>登记时间</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="item in data.firmware" :key="item.name">
                 <td>
@@ -373,6 +402,10 @@ onMounted(() => {
                   <span class="sn-primary">v{{ item.version }}</span>
                   <span class="sn-secondary">{{ item.product_model || "通用" }}</span>
                 </td>
+                <td>
+                  <span v-if="firmwareRole(item)" class="sn-primary">{{ firmwareRole(item) }}</span>
+                  <span class="sn-secondary mono">{{ firmwareRange(item) }}</span>
+                </td>
                 <td>{{ (Number(item.size || 0) / 1024).toFixed(1) }} KB</td>
                 <td><span class="sn-secondary mono" :title="item.sha256">{{ String(item.sha256 || "").slice(0, 16) }}…</span></td>
                 <td>{{ formatTime(item.registered_at) }}</td>
@@ -381,9 +414,12 @@ onMounted(() => {
                   <button class="btn btn-small btn-ghost" @click="removeFirmware(item.name)">删除</button>
                 </td>
               </tr>
-              <tr v-if="!data.firmware.length"><td colspan="6" class="empty-row">固件仓为空，请先登记固件</td></tr>
+              <tr v-if="!data.firmware.length"><td colspan="7" class="empty-row">固件仓为空，请先登记固件</td></tr>
             </tbody>
           </table>
+        </div>
+        <div class="card-body">
+          <small class="channel-hint">Intel HEX 登记时自动读取地址范围：LPC1768 引导程序从 0x0 开始（≤16KB），应用程序从 0x4000 开始。烧录通道里选好引导程序后，任务选应用固件会自动先烧引导程序。</small>
         </div>
       </article>
 
@@ -463,7 +499,13 @@ onMounted(() => {
               </div>
               <div v-else class="field">
                 <label :for="`profile-${field.key}`">{{ field.label }}{{ field.required ? " *" : "" }}</label>
-                <select v-if="field.type === 'select'" :id="`profile-${field.key}`" v-model="editForm[field.key]">
+                <select v-if="field.firmwareSelect" :id="`profile-${field.key}`" v-model="editForm[field.key]">
+                  <option value="">（不附带引导程序）</option>
+                  <option v-for="item in bootloaderCandidates" :key="item.name" :value="item.name">
+                    {{ item.name }} v{{ item.version }}（{{ firmwareRole(item) || "未知类型" }}）
+                  </option>
+                </select>
+                <select v-else-if="field.type === 'select'" :id="`profile-${field.key}`" v-model="editForm[field.key]">
                   <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
                 </select>
                 <input

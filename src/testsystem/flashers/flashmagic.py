@@ -23,7 +23,8 @@ from typing import Any, Callable
 
 from ..comm_resources import serial_resource_key
 from ..config import vendor_dir
-from ..flasher import BaseFlasher, FlashError, ProgressCallback, find_firmware, validate_flash_request
+from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
+                       firmware_address_range, validate_flash_request)
 from ..utils import utc_now
 
 #: fm.exe 输出里的关键令牌 → 语义
@@ -63,47 +64,36 @@ _ADDRESS_LINE = re.compile(r"(Programming(?: \(filling memory\))?|Verifying) 0x(
 _ERASE_LINE = re.compile(r"Erasing (?:sector|page) (\d+)")
 
 
-def _firmware_extent(path: Path) -> tuple[int, int] | None:
-    """估算固件的地址范围 (起, 止)，用于把 fm.exe 的块地址换算成百分比。
+#: LPC1768 应用固件的链接基址：前 16KB（0x0–0x4000）留给 bootloader
+DEFAULT_APP_BASE = 0x4000
 
-    只解析 Intel HEX 的记录头（**不校验内容**——真正烧什么由 fm.exe 说了算，这里
-    只服务进度显示）；.bin 没有地址信息，返回 None（进度退回按阶段取值）。
+
+def _firmware_extent(path: Path) -> tuple[int, int] | None:
+    """固件地址范围（起, 止）——用于进度换算与 bootloader/应用区分。
+
+    实现在 flasher.firmware_address_range（带缓存，只解析 Intel HEX 记录头）；
+    这里保留名字作为后端内部与现代码的入口。
     """
-    if path.suffix.lower() not in (".hex", ".ihex"):
-        return None
-    try:
-        text = path.read_text(encoding="ascii", errors="ignore")
-    except OSError:
-        return None
-    base = 0
-    low: int | None = None
-    high: int | None = None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith(":"):
-            continue
-        try:
-            payload = bytes.fromhex(line[1:])
-        except ValueError:
-            return None
-        if len(payload) < 5:
-            return None
-        count = payload[0]
-        offset = (payload[1] << 8) | payload[2]
-        record_type = payload[3]
-        if record_type == 0:
-            address = base + offset
-            low = address if low is None else min(low, address)
-            high = address + count if high is None else max(high, address + count)
-        elif record_type == 2 and len(payload) >= 6:
-            base = ((payload[4] << 8) | payload[5]) << 4
-        elif record_type == 4 and len(payload) >= 6:
-            base = ((payload[4] << 8) | payload[5]) << 16
-        elif record_type == 1:
-            break
-    if low is None or high is None or high <= low:
-        return None
-    return low, high
+    return firmware_address_range(path)
+
+
+def _classify_firmware(path: str | Path, app_base: int) -> tuple[str, tuple[int, int] | None]:
+    """按 Intel HEX 地址范围判断固件角色：bootloader / application / combined / unknown。
+
+    - 从 0x0 开始且不越过应用基址（LPC1768 = 0x4000）→ bootloader；
+    - 从应用基址或更高开始 → application；
+    - 从 0x0 开始但跨过应用基址 → combined（单文件整片镜像，含引导程序区）；
+    - .bin 或解析失败 → unknown（烧录行为退回“按应用处理”）。
+    """
+    extent = firmware_address_range(path)
+    if extent is None:
+        return "unknown", None
+    low, high = extent
+    if low == 0:
+        return ("bootloader" if high <= app_base else "combined"), extent
+    if low >= app_base:
+        return "application", extent
+    return "unknown", extent
 
 
 def _progress_from_line(line: str, extent: tuple[int, int] | None) -> tuple[int | None, str] | None:
@@ -176,7 +166,7 @@ def _failure_summary(output: str) -> tuple[str, str]:
 
 
 def _run_streaming(
-    command: str,
+    command: str | list[str],
     timeout_s: float,
     cwd: str,
     on_line: Callable[[str], None] | None = None,
@@ -280,9 +270,29 @@ class FlashMagicFlasher(BaseFlasher):
         bundled = vendor_dir("flash_magic") / self.BUNDLED_TOOL
         return (bundled, "bundled") if bundled.is_file() else (None, "")
 
-    def _command_line(self, firmware_path: str | None) -> str:
-        """拼 Flash Magic 命令行：擦整个器件 → 烧录 hex → 校验。
+    def _extra_firmwares(self) -> list[str]:
+        """通道上配置的引导程序名（随应用自动先烧）。支持列表或逗号分隔文本。"""
+        value = self.config.get("extra_firmwares") or []
+        if isinstance(value, str):
+            value = [item.strip() for item in value.split(",")]
+        return [str(item).strip() for item in value if str(item).strip()]
 
+    def _app_base(self) -> int:
+        """应用固件的链接基址（LPC1768 默认 0x4000：前 16KB 是 bootloader 区）。"""
+        text = str(self.config.get("app_base_address") or "").strip()
+        if text:
+            try:
+                return int(text, 0)
+            except ValueError as exc:
+                raise FlashError(f"app_base_address 不是合法数字：{text}") from exc
+        return DEFAULT_APP_BASE
+
+    def _command_line(self, firmware_path: str | list[str] | None, erase: bool = True) -> str:
+        """拼 Flash Magic 命令行：擦除 → 按顺序烧录/校验每个固件。
+
+        erase=True 用 ``--erasedevice`` 整片擦；False 用 ``--eraseneeded`` 只擦各固件
+        覆盖的扇区（只更新应用程序时保留 bootloader）。传多个文件就是一次任务里先烧
+        bootloader 再烧应用——Flash Magic 按任务出现顺序执行，中间不会复位芯片。
         引号包住含空格的路径；整行交给 CreateProcess，避免参数转义吃掉引号。
         """
         tool, _source = self._resolve_tool()
@@ -297,11 +307,16 @@ class FlashMagicFlasher(BaseFlasher):
         device = str(self.config.get("device") or "LPC1768").strip() or "LPC1768"
         parts = [f'"{tool}"', f'--device "{device}"', f'--serialport "{serialport}"',
                  f"--baudrate {baudrate}", "--hardwareispentry"]
-        # Flash Magic 按出现顺序执行任务：先擦整个器件，再烧录，再校验
-        parts.append("--erasedevice")
-        if firmware_path:
-            parts.append(f'--program="{firmware_path}"')
-            parts.append(f'--verify="{firmware_path}"')
+        paths = [firmware_path] if isinstance(firmware_path, str) else list(firmware_path or [])
+        # Flash Magic 按出现顺序执行任务：先擦（或按文件擦扇区），再逐个烧录+校验
+        if erase:
+            parts.append("--erasedevice")
+        else:
+            for path in paths:
+                parts.append(f'--eraseneeded="{path}"')
+        for path in paths:
+            parts.append(f'--program="{path}"')
+            parts.append(f'--verify="{path}"')
         extra = str(self.config.get("extra_args") or "").strip()
         if extra:
             parts.append(extra)
@@ -325,11 +340,43 @@ class FlashMagicFlasher(BaseFlasher):
             listed = "、".join(ports) if ports else "无"
             raise FlashError(f"串口 {serialport} 不存在（当前可用：{listed}）——请检查 USB 线缆、"
                              "板子电源与串口驱动")
-        firmware_path = str(Path(firmware["path"]).resolve())
-        line = self._command_line(firmware_path)
+        main_path = str(Path(firmware["path"]).resolve())
+        app_base = self._app_base()
+        main_role, _main_extent = _classify_firmware(main_path, app_base)
+        extra_entries: list[dict[str, Any]] = []
+        skipped_extras: list[str] = []
+        configured_extras = self._extra_firmwares()
+        if main_role in ("bootloader", "combined"):
+            # 任务选的就是引导程序/整片镜像：不能再叠通道配置的引导程序（会重复烧同一个区域）
+            skipped_extras = configured_extras
+        else:
+            for name in configured_extras:
+                try:
+                    entry = find_firmware(name)
+                except FlashError as exc:
+                    raise FlashError(f"附加固件 {name} 不可用：{exc}") from exc
+                role, extent = _classify_firmware(entry["path"], app_base)
+                if role in ("application", "combined") and extent is not None:
+                    raise FlashError(
+                        f"附加固件 {name} 不是引导程序（地址 0x{extent[0]:X}–0x{extent[1]:X}，"
+                        f"应用从 0x{app_base:X} 开始）——通道里应选 bootloader 文件"
+                    )
+                extra_entries.append(entry)
+        # 先引导程序、后应用：Flash Magic 按任务顺序执行，中间不复位芯片
+        paths = [str(Path(entry["path"]).resolve()) for entry in extra_entries] + [main_path]
+        erase = bool(options.get("erase", True))
+        erase_note = ""
+        if main_role == "application" and not extra_entries:
+            # 只烧应用时绝不能整片擦：LPC 的 bootloader 在前 16KB，整片擦会把它一起擦掉，
+            # 板子复位后无法启动（变砖）。改用 --eraseneeded 只擦应用覆盖的扇区。
+            if erase:
+                erase_note = "只烧应用时自动改用按扇区擦除（--eraseneeded），保留 bootloader"
+            erase = False
+        line = self._command_line(paths, erase=erase)
         timeout_ms = int(options.get("timeout_ms") or self.config.get("timeout_ms", 300000))
         timeout_s = max(1, timeout_ms) / 1000
-        extent = _firmware_extent(Path(firmware_path))
+        extents = [extent for extent in (_firmware_extent(Path(path)) for path in paths) if extent]
+        extent = (min(low for low, _ in extents), max(high for _, high in extents)) if extents else None
         state = {"progress": 10, "label": "连接"}
 
         def tick(percent: float | None, label: str | None = None) -> None:
@@ -370,7 +417,21 @@ class FlashMagicFlasher(BaseFlasher):
         verified = SUCCESS_TOKEN in output
         details: dict[str, Any] = {"device": str(self.config.get("device") or "LPC1768"),
                                    "serialport": str(self.config.get("serialport") or ""),
-                                   "verified": verified}
+                                   "verified": verified,
+                                   "erase": "device" if erase else "needed",
+                                   "main_role": main_role,
+                                   "app_base": f"0x{app_base:X}"}
+        if extra_entries:
+            details["extra_firmwares"] = [
+                {"name": entry["name"], "version": entry["version"]} for entry in extra_entries
+            ]
+        if skipped_extras:
+            details["extra_firmwares_skipped"] = skipped_extras
+        elif main_role == "application" and not extra_entries:
+            details["bootloader_note"] = ("通道未配置引导程序，本次只烧录应用程序"
+                                          "（新板需要先烧 bootloader，旧板应用升级可忽略）")
+        if erase_note:
+            details["erase_note"] = erase_note
         output_tail = output.strip()[-600:]
         if output_tail:
             details["log_tail"] = output_tail
@@ -386,12 +447,22 @@ class FlashMagicFlasher(BaseFlasher):
         if options.get("reset") is False:
             details["reset_note"] = "Flash Magic 烧录完成后芯片自动复位运行，reset=false 已忽略"
         self._tick(on_progress, 100, "完成")
+        if extra_entries:
+            extra_note = f"（含引导程序 {len(extra_entries)} 个 + 应用，已校验）"
+        elif main_role == "bootloader":
+            extra_note = "（引导程序，已校验）"
+        elif main_role == "combined":
+            extra_note = "（整片镜像，含引导程序，已校验）"
+        elif main_role == "application":
+            extra_note = "（仅应用：按扇区擦、保留引导程序，已校验）"
+        else:
+            extra_note = "（已校验）"
         return {
             "ok": True,
             "backend": self.name,
             "firmware": firmware,
             "duration_ms": int(elapsed * 1000),
-            "message": f"Flash Magic 烧录完成：{firmware['name']} v{firmware['version']}（已校验）",
+            "message": f"Flash Magic 烧录完成：{firmware['name']} v{firmware['version']}{extra_note}",
             "details": details,
             "finished_at": utc_now(),
         }

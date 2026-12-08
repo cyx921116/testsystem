@@ -8,7 +8,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
-import type { FlashJob } from "../lib/types";
+import type { FirmwareItem, FlashJob } from "../lib/types";
 import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
 import { toast } from "../stores/toast";
 import { confirmDialog } from "../stores/confirm";
@@ -66,6 +66,36 @@ function emptyRow(): JobRow {
 const profileList = computed(() => data.flashProfiles?.profiles ?? []);
 const defaultProfile = computed(() => data.flashProfiles?.default ?? "");
 const busyCount = computed(() => activeJobs.value.filter((job) => job.status === "RUNNING").length);
+
+/** 固件角色（LPC 约定）：引导程序从 0x0 起且不超过 16KB，应用从 0x4000 起。 */
+function firmwareRole(item: FirmwareItem): "" | "引导程序" | "应用程序" | "整片镜像" {
+  const start = item.start_address;
+  const end = item.end_address;
+  if (start == null || end == null) return "";
+  if (start >= 0x100000) return "";  // 高位地址（如 STM32 0x08000000）不是 LPC 布局，不做角色标注
+  if (start === 0) return end <= 0x4000 ? "引导程序" : "整片镜像";
+  if (start >= 0x4000) return "应用程序";
+  return "";
+}
+
+function firmwareRoleByName(name: string): string {
+  const item = data.firmware.find((entry) => entry.name === name);
+  return item ? firmwareRole(item) : "";
+}
+
+function firmwareOptionLabel(item: FirmwareItem): string {
+  const role = firmwareRole(item);
+  return `v${item.version} · ${item.name}${role ? `（${role}）` : ""}`;
+}
+
+/** 该通道配置的引导程序（烧录应用固件时后端会自动先烧它）。 */
+function profileBootloader(profileName: string): string {
+  const profile = profileList.value.find((item) => item.name === profileName);
+  if (!profile) return "";
+  const raw = profile.config?.extra_firmwares;
+  const names = Array.isArray(raw) ? raw : String(raw || "").split(",");
+  return names.map((item) => String(item).trim()).filter(Boolean).join("、");
+}
 
 onMounted(async () => {
   await Promise.all([loadFlasherProfiles(false), loadFirmware()]);
@@ -238,11 +268,20 @@ function toolOutput(job: FlashJob): string {
               </select>
               <select v-model="row.firmware" class="row-firmware" :aria-label="`第 ${index + 1} 行固件`">
                 <option value="" disabled>选择固件</option>
-                <option v-for="item in data.firmware" :key="item.name" :value="item.name">v{{ item.version }} · {{ item.name }}</option>
+                <option v-for="item in data.firmware" :key="item.name" :value="item.name">{{ firmwareOptionLabel(item) }}</option>
               </select>
               <input v-model="row.sn" class="row-sn" placeholder="SN（可选）" :aria-label="`第 ${index + 1} 行 SN`">
               <input v-model="row.target" class="row-target" placeholder="槽位（可选）" :aria-label="`第 ${index + 1} 行槽位`">
               <button class="btn btn-small btn-ghost" type="button" :disabled="rows.length <= 1" @click="removeRow(index)">删除</button>
+              <div v-if="row.profile && profileBootloader(row.profile)" class="row-boot">
+                自动附带引导程序：{{ profileBootloader(row.profile) }}（任务选应用固件时先烧它，再烧应用）
+              </div>
+              <div
+                v-else-if="row.firmware && firmwareRoleByName(row.firmware) === '应用程序' && row.profile"
+                class="row-boot row-warn"
+              >
+                所选是应用程序，但通道没配引导程序：新板请先到「固件烧录」页给通道选 bootloader，否则只烧应用会缺引导
+              </div>
             </div>
             <div class="form-actions submit-actions">
               <span v-if="!profileList.length" class="error">尚无烧录通道：请先到「固件烧录」页新增通道</span>
@@ -349,6 +388,8 @@ function toolOutput(job: FlashJob): string {
 .submit-body { display: flex; flex-direction: column; gap: 10px; }
 .submit-row { display: grid; grid-template-columns: 28px minmax(140px, 1.1fr) minmax(160px, 1.3fr) minmax(110px, 1fr) minmax(90px, 0.8fr) auto; gap: 8px; align-items: center; }
 .row-index { color: var(--text-3); font-size: 12px; text-align: center; }
+.row-boot { grid-column: 2 / -1; margin-top: -2px; color: var(--text-3); font-size: 11.5px; line-height: 1.5; }
+.row-warn { color: var(--warn, #b45309); }
 .submit-actions { justify-content: flex-end; }
 .active-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
 .job-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }

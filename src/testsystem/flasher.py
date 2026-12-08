@@ -104,6 +104,65 @@ def sha256_file(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+#: 固件地址范围缓存：键 =（绝对路径, mtime_ns, size），避免每次列表/烧录都重新解析 MB 级 hex
+_ADDRESS_RANGE_CACHE: dict[tuple[str, int, int], tuple[int, int] | None] = {}
+
+
+def firmware_address_range(path: str | Path) -> tuple[int, int] | None:
+    """估算固件的地址范围 (起, 止)，用于区分引导程序/应用程序与烧录进度换算。
+
+    只解析 Intel HEX 的记录头（**不校验内容**；真正烧什么由烧录工具说了算）；
+    .bin 没有地址信息，返回 None。扩展地址记录类型 02（段）/04（线性）都支持。
+    """
+    target = Path(path)
+    if target.suffix.lower() not in (".hex", ".ihex"):
+        return None
+    try:
+        stat = target.stat()
+    except OSError:
+        return None
+    key = (str(target.resolve()), stat.st_mtime_ns, stat.st_size)
+    if key in _ADDRESS_RANGE_CACHE:
+        return _ADDRESS_RANGE_CACHE[key]
+    extent: tuple[int, int] | None = None
+    try:
+        text = target.read_text(encoding="ascii", errors="ignore")
+    except OSError:
+        text = ""
+    base = 0
+    low: int | None = None
+    high: int | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith(":"):
+            continue
+        try:
+            payload = bytes.fromhex(line[1:])
+        except ValueError:
+            extent = None
+            break
+        if len(payload) < 5:
+            extent = None
+            break
+        count = payload[0]
+        offset = (payload[1] << 8) | payload[2]
+        record_type = payload[3]
+        if record_type == 0:
+            address = base + offset
+            low = address if low is None else min(low, address)
+            high = address + count if high is None else max(high, address + count)
+        elif record_type == 2 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 4
+        elif record_type == 4 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 16
+        elif record_type == 1:
+            break
+    if low is not None and high is not None and high > low:
+        extent = (low, high)
+    _ADDRESS_RANGE_CACHE[key] = extent
+    return extent
+
+
 def load_firmware_index() -> list[dict[str, Any]]:
     """读取固件仓清单（firmware.json）；文件不存在视为空仓，格式错误抛 FlashError。"""
     index_path = firmware_dir() / INDEX_FILE
@@ -122,6 +181,14 @@ def load_firmware_index() -> list[dict[str, Any]]:
             raise FlashError(f"固件清单格式错误：第 {position + 1} 项不是对象，请修复或删除 firmware.json")
         if not isinstance(entry.get("name"), str) or not entry["name"]:
             raise FlashError(f"固件清单格式错误：第 {position + 1} 项缺少固件名称，请修复或删除 firmware.json")
+    # 升级前登记的老条目没有地址范围：按仓里的文件补算一次（只补内存里的返回结果，
+    # 下次登记/删除重写清单时自然落盘），前端据此区分引导程序与应用程序
+    directory = firmware_dir()
+    for entry in data:
+        if entry.get("start_address") is None:
+            extent = firmware_address_range(directory / str(entry["name"]))
+            if extent is not None:
+                entry["start_address"], entry["end_address"] = extent
     return data
 
 
@@ -168,6 +235,10 @@ def register_firmware(
             "sha256": sha256_file(target_path),
             "registered_at": utc_now(),
         }
+        extent = firmware_address_range(target_path)
+        if extent is not None:
+            # Intel HEX 的地址范围：引导程序从 0x0 开始，应用从链接基址开始（LPC1768 是 0x4000）
+            entry["start_address"], entry["end_address"] = extent
         index = [item for item in load_firmware_index() if item.get("name") != entry["name"]]
         index.append(entry)
         save_firmware_index(index)

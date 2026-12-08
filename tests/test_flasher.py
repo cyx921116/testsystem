@@ -246,3 +246,43 @@ def test_summarize_tool_error_fallback_and_truncation():
 def test_summarize_tool_error_keeps_chinese_error_line():
     summary = summarize_tool_error("提示：开始\n烧录失败：芯片无应答\n完成")
     assert summary == "烧录失败：芯片无应答"
+
+
+def test_register_firmware_records_hex_address_range(tmp_path):
+    """Intel HEX 登记时记录地址范围（LPC：引导程序 0x0 起、应用 0x4000 起），前端据此区分。"""
+    from testsystem.flasher import firmware_address_range
+
+    app = tmp_path / "lpc1768_app.hex"
+    app.write_text(":10400000104E0020AD080008AD080008AD08000800\n:00000001FF\n", encoding="ascii")
+    entry = register_firmware(app, version="1.0.0")
+    assert entry["start_address"] == 0x4000
+    assert entry["end_address"] == 0x4010
+    assert firmware_address_range(app) == (0x4000, 0x4010)
+
+    binary = tmp_path / "app.bin"
+    binary.write_bytes(b"\x00" * 32)
+    entry = register_firmware(binary, version="1.0.0")
+    assert "start_address" not in entry  # .bin 没有地址信息
+
+
+def test_load_firmware_index_backfills_address_range(tmp_path, monkeypatch, firmware_repo):
+    """升级前登记的老条目没有地址范围：列表时按仓里的文件补算，不改坏清单。"""
+    from testsystem.flasher import firmware_dir, load_firmware_index, save_firmware_index
+
+    register_firmware(firmware_repo, version="1.0.0")
+    index = load_firmware_index()
+    stripped = [{key: value for key, value in item.items()
+                 if key not in ("start_address", "end_address")} for item in index]
+    save_firmware_index(stripped)
+    reloaded = load_firmware_index()
+    assert reloaded[0]["name"] == "app.bin"
+    assert "start_address" not in reloaded[0]  # .bin 仍没有地址信息
+
+    hex_file = firmware_dir() / "fw.hex"
+    hex_file.write_text(":10400000104E0020AD080008AD080008AD08000800\n:00000001FF\n", encoding="ascii")
+    stripped.append({"id": "fw_old", "name": "fw.hex", "version": "0.1", "size": hex_file.stat().st_size,
+                     "sha256": "0" * 64, "registered_at": "2026-01-01T00:00:00+00:00"})
+    save_firmware_index(stripped)
+    reloaded = load_firmware_index()
+    old = next(item for item in reloaded if item["name"] == "fw.hex")
+    assert (old["start_address"], old["end_address"]) == (0x4000, 0x4010)

@@ -137,7 +137,7 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/firmware` | 固件烧录、烧录台 | → `固件[]` | 409 `…请修复或移除固件仓目录下的 firmware.json 后重试`（清单损坏） |
+| GET | `/api/firmware` | 固件烧录、烧录台 | → `固件[]`（Intel HEX 带 `start_address`/`end_address` 地址范围，用于区分引导程序/应用；.bin 无） | 409 `…请修复或移除固件仓目录下的 firmware.json 后重试`（清单损坏） |
 | POST | `/api/firmware` | 固件烧录 | `{source: 工作站本地路径(≤500), version(≤64), product_model?, description?}` → 201 `固件`。复制进固件仓并记录 SHA-256 | 422 文件不存在 / 同名同版本已存在等 |
 | POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`description` 可选 → 201 `固件` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 |
 | POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过 | 422 固件不存在 / 文件缺失 / 校验和不符 |

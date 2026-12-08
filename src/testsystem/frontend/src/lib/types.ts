@@ -283,6 +283,9 @@ export interface FirmwareItem {
   size: number;
   sha256: string;
   registered_at: string;
+  /** Intel HEX 的地址范围（.bin 没有）；LPC：引导程序 0x0 起、应用 0x4000 起 */
+  start_address?: number;
+  end_address?: number;
 }
 
 export interface FlasherInfo {

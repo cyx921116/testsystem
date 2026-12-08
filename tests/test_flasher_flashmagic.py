@@ -177,6 +177,118 @@ def test_erase_heartbeat_creeps_progress(firmware_repo, fm_exe, monkeypatch):
     assert erase_ticks and max(erase_ticks) > 12  # 心跳把擦除阶段从 12% 往前推
 
 
+def test_command_line_with_multiple_firmwares_and_erase_modes(fm_exe):
+    """一次命令里先烧 bootloader 再烧应用；erase=False 时按文件擦扇区（保留 bootloader）。"""
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    boot, app = r"C:\fw\A1S_bootloader.hex", r"C:\fw\lpc1768.hex"
+    line = flasher._command_line([boot, app])
+    assert line.index("--erasedevice") < line.index(f'--program="{boot}"')
+    assert line.index(f'--verify="{boot}"') < line.index(f'--program="{app}"')
+    assert line.index(f'--program="{app}"') < line.index(f'--verify="{app}"')
+
+    partial = flasher._command_line([app], erase=False)
+    assert "--erasedevice" not in partial
+    assert f'--eraseneeded="{app}"' in partial
+    assert partial.index(f'--eraseneeded="{app}"') < partial.index(f'--program="{app}"')
+
+
+def _write_hex(path: Path, records: list[tuple[int, bytes]]) -> None:
+    """写一个最小 Intel HEX（校验和随便填，地址解析不校验内容）。"""
+    lines = [f":10{offset:04X}00{payload.hex().upper()}00" for offset, payload in records]
+    lines.append(":00000001FF")
+    path.write_bytes(("\n".join(lines) + "\n").encode("ascii"))
+
+
+def _register_hex(tmp_path, name: str, offset: int, version: str = "1.0.0") -> Path:
+    path = tmp_path / name
+    _write_hex(path, [(offset, bytes(range(16)))])
+    register_firmware(path, version=version)
+    return path
+
+
+def test_classify_firmware_roles(tmp_path):
+    """按 Intel HEX 地址范围区分：bootloader（0x0 起 ≤16KB）/ 应用（≥0x4000）/ 整片 / bin。"""
+    boot = tmp_path / "boot.hex"
+    _write_hex(boot, [(0x0, bytes(16))])
+    app = tmp_path / "app.hex"
+    _write_hex(app, [(0x4000, bytes(16))])
+    combined = tmp_path / "all.hex"
+    _write_hex(combined, [(0x0, bytes(16)), (0x4000, bytes(16))])
+    binary = tmp_path / "app.bin"
+    binary.write_bytes(bytes(16))
+
+    assert flashmagic._classify_firmware(boot, 0x4000)[0] == "bootloader"
+    assert flashmagic._classify_firmware(app, 0x4000)[0] == "application"
+    assert flashmagic._classify_firmware(combined, 0x4000)[0] == "combined"
+    assert flashmagic._classify_firmware(binary, 0x4000)[0] == "unknown"
+
+
+def test_flash_application_auto_flashes_bootloader(firmware_repo, tmp_path, fm_exe, monkeypatch):
+    """任务固件=应用：通道配的引导程序自动先烧，命令顺序与 details/消息都对。"""
+    boot = tmp_path / "A1S_bootloader.hex"
+    _write_hex(boot, [(0x0, bytes(16))])
+    register_firmware(boot, version="0.0.1")
+    _register_hex(tmp_path, "lpc1768_app.hex", 0x4000, version="0.0.12")
+
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({
+        "tool_path": str(fm_exe), "serialport": "COM3",
+        "extra_firmwares": "A1S_bootloader.hex",
+    })
+    result = flasher.flash({"firmware": "lpc1768_app.hex", "sn": "SN-LPC", "options": {}})
+
+    assert result["ok"] is True
+    line = fake.calls[0]
+    assert "--erasedevice" in line
+    assert line.index("A1S_bootloader.hex") < line.index("lpc1768_app.hex")
+    assert result["details"]["main_role"] == "application"
+    assert result["details"]["extra_firmwares"] == [
+        {"name": "A1S_bootloader.hex", "version": "0.0.1"}
+    ]
+    assert "含引导程序" in result["message"]
+
+
+def test_bootloader_firmware_does_not_double_flash(firmware_repo, fm_exe, monkeypatch):
+    """任务选的就是引导程序（或整片镜像）：不再叠通道里的引导程序，避免重复烧同一区域。"""
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({
+        "tool_path": str(fm_exe), "serialport": "COM3",
+        "extra_firmwares": "bench_serfix_0x0.hex",
+    })
+    # 夹具里的 bench_serfix_0x0.hex 是 0x0–0x810：按引导程序处理
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+
+    assert result["details"]["main_role"] == "bootloader"
+    assert result["details"]["extra_firmwares_skipped"] == ["bench_serfix_0x0.hex"]
+    assert len(fake.calls) == 1
+    assert fake.calls[0].count("--program=") == 1
+    assert "引导程序" in result["message"]
+
+
+def test_flash_extra_firmware_not_registered(firmware_repo, tmp_path, fm_exe):
+    _register_hex(tmp_path, "lpc1768_app.hex", 0x4000)
+    flasher = FlashMagicFlasher({
+        "tool_path": str(fm_exe), "serialport": "COM3",
+        "extra_firmwares": ["no_such_boot.hex"],
+    })
+    with pytest.raises(FlashError, match="附加固件 no_such_boot.hex 不可用"):
+        flasher.flash({"firmware": "lpc1768_app.hex", "sn": "", "options": {}})
+
+
+def test_flash_app_only_uses_eraseneeded(firmware_repo, tmp_path, fm_exe, monkeypatch):
+    """只更新应用（erase=False）：按扇区擦，不整片擦，bootloader 保留。"""
+    _register_hex(tmp_path, "lpc1768_app.hex", 0x4000)
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    result = flasher.flash({"firmware": "lpc1768_app.hex", "sn": "", "options": {"erase": False}})
+    assert result["details"]["erase"] == "needed"
+    assert "--erasedevice" not in fake.calls[0]
+    assert "--eraseneeded=" in fake.calls[0]
+
+
 def test_missing_success_token_fails(firmware_repo, fm_exe, monkeypatch):
     """退出码 0 但输出没有 File verified（比如烧了没校验）按失败处理，不静默声称成功。"""
     fake = FakeStream(returncode=0, output="RESULT: 2 operations OK")
@@ -217,7 +329,7 @@ def test_run_streaming_real_process():
     """真实子进程验证逐行回调与超时杀进程（fm.exe 也是逐行吐输出）。"""
     lines: list[str] = []
     code, output, timed_out, _elapsed = flashmagic._run_streaming(
-        f'"{sys.executable}" -c "print(\'one\', flush=True); print(\'two\', flush=True)"',
+        [sys.executable, "-c", "print('one', flush=True); print('two', flush=True)"],
         10.0,
         cwd=str(Path.cwd()),
         on_line=lines.append,
@@ -226,7 +338,7 @@ def test_run_streaming_real_process():
     assert len(lines) == 2 and "one" in output and "two" in output
 
     code, _output, timed_out, _elapsed = flashmagic._run_streaming(
-        f'"{sys.executable}" -c "import time; time.sleep(30)"',
+        [sys.executable, "-c", "import time; time.sleep(30)"],
         0.5,
         cwd=str(Path.cwd()),
     )
@@ -360,3 +472,27 @@ def test_reset_false_note(firmware_repo, fm_exe, monkeypatch):
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
     result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {"reset": False}})
     assert "reset_note" in result["details"]
+
+def test_extra_firmware_must_be_bootloader(firmware_repo, tmp_path, fm_exe):
+    """通道里误把应用配成引导程序：直接报错，不让它盖掉真正的 bootloader 区。"""
+    _register_hex(tmp_path, "lpc1768_app.hex", 0x4000)
+    flasher = FlashMagicFlasher({
+        "tool_path": str(fm_exe), "serialport": "COM3",
+        "extra_firmwares": ["lpc1768_app.hex"],
+    })
+    with pytest.raises(FlashError, match="不是引导程序"):
+        flasher.flash({"firmware": "lpc1768_app.hex", "sn": "", "options": {}})
+
+def test_app_without_bootloader_never_full_erases(firmware_repo, tmp_path, fm_exe, monkeypatch):
+    """只烧应用且通道没配引导程序：默认也绝不能整片擦（会擦掉 bootloader 变砖），自动按扇区擦。"""
+    _register_hex(tmp_path, "lpc1768_app.hex", 0x4000)
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    result = flasher.flash({"firmware": "lpc1768_app.hex", "sn": "", "options": {}})
+
+    assert "--erasedevice" not in fake.calls[0]
+    assert "--eraseneeded=" in fake.calls[0]
+    assert result["details"]["erase"] == "needed"
+    assert "erase_note" in result["details"]
+    assert "bootloader_note" in result["details"]
