@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from ..comm_resources import serial_resource_key
-from ..flasher import BaseFlasher, FlashError, ProgressCallback, find_firmware, validate_flash_request
+from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
+                       summarize_tool_error, validate_flash_request)
 from ..utils import utc_now
 
 
@@ -163,11 +164,15 @@ class EsptoolFlasher(BaseFlasher):
         except FlashError:
             raise
         except FatalError as exc:
-            raise FlashError(f"esptool 烧录失败：{exc}") from exc
+            raw = log.getvalue().strip()
+            detail = summarize_tool_error(f"{exc}\n{raw}") or "未知错误"
+            raise FlashError(f"esptool 烧录失败：{detail}",
+                             details={"log_tail": raw[-2000:]}) from exc
         except Exception as exc:
-            log_tail = log.getvalue().strip()[-500:]
-            suffix = f"；工具输出：{log_tail}" if log_tail else ""
-            raise FlashError(f"esptool 烧录失败：{exc}{suffix}") from exc
+            raw = log.getvalue().strip()
+            detail = summarize_tool_error(str(exc)) or type(exc).__name__
+            raise FlashError(f"esptool 烧录失败：{detail}",
+                             details={"log_tail": raw[-2000:]}) from exc
         finally:
             if esp is not None:
                 try:

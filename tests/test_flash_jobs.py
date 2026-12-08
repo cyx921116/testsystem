@@ -130,3 +130,43 @@ def test_history_and_active_split(env):
     history = env.history()
     assert [job["id"] for job in history] == [jobs[0]["id"]]
     assert history[0]["details"]["duration_ms"] >= 0
+
+
+def test_failed_job_keeps_tool_output_details(env, tmp_path):
+    """厂商工具失败：任务消息只留一行摘要，完整输出进 details（页面「详情」展开）。"""
+    import sys
+
+    stub = tmp_path / "fail_tool.py"
+    stub.write_text(
+        "import sys\nprint('line one')\nprint('boom in tool')\nsys.exit(3)\n",
+        encoding="utf-8",
+    )
+    env._db.save_setting("flasher_profiles", {
+        "default": "外部",
+        "profiles": [{"name": "外部", "backend": "external_tool",
+                      "config": {"command": f'"{sys.executable}" "{stub}"', "timeout_ms": 30000}}],
+    })
+    jobs = env.submit([{"profile": "外部", "firmware": "app_v9.9.9.bin", "sn": "SN-X", "target": ""}], "STATION-1", "op")
+    job = wait_finished(env, jobs[0]["id"])
+    assert job["status"] == "FAIL"
+    assert "\n" not in job["message"]  # 一行摘要，历史表格不会被撑爆
+    assert "boom in tool" in job["message"]
+    assert "boom in tool" in job["details"]["output_tail"]
+    assert job["details"]["returncode"] == 3
+
+
+def test_fail_summarizes_multiline_message(env):
+    """兜底：后端漏了摘要、消息带多行时，_fail 压成一行并把原始尾部存进 details。"""
+    now = "2026-12-08T00:00:00+00:00"
+    env._db.execute(
+        "INSERT INTO flash_jobs(profile, backend, firmware_name, sn, status, progress, message, details_json, "
+        "created_at, updated_at) VALUES ('default', 'simulator', 'app_v9.9.9.bin', '', 'RUNNING', 40, '', '{}', ?, ?)",
+        (now, now),
+    )
+    row = dict(env._db.one("SELECT * FROM flash_jobs"))
+    env._fail(row["id"], row, "开始烧录\nERROR: boom happened\n后续输出", time.monotonic())
+    job = env.get(row["id"])
+    assert job["status"] == "FAIL"
+    assert "\n" not in job["message"]
+    assert "boom happened" in job["message"]
+    assert "boom happened" in job["details"]["log_tail"]

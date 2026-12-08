@@ -28,6 +28,7 @@ from .flasher import (
     find_firmware,
     insert_flash_record,
     resolve_flasher_profile,
+    summarize_tool_error,
     validate_flash_request,
 )
 from .utils import json_dumps, utc_now
@@ -345,7 +346,7 @@ class FlashJobManager:
                 int((time.monotonic() - started) * 1000),
             )
         except FlashError as exc:
-            self._fail(job_id, job, str(exc), started)
+            self._fail(job_id, job, str(exc), started, getattr(exc, "details", None))
         except Exception as exc:
             self._fail(job_id, job, f"烧录异常：{exc}", started)
         finally:
@@ -356,10 +357,21 @@ class FlashJobManager:
                     pass
             RESOURCES.release(owner)
 
-    def _fail(self, job_id: int, job: dict[str, Any], message: str, started: float) -> None:
-        """失败收尾：更新任务状态 + 写一条失败的 flash_records（成败都要可追溯）。"""
+    def _fail(self, job_id: int, job: dict[str, Any], message: str, started: float,
+              details: dict[str, Any] | None = None) -> None:
+        """失败收尾：更新任务状态 + 写一条失败的 flash_records（成败都要可追溯）。
+
+        details 带后端给的排错信息（工具输出尾部、返回码），页面「详情」可展开。
+        兜底：任何后端漏了摘要、消息里带多行的，这里压成一行并保留原始尾部——
+        烧录台历史的结果列不能被厂商工具的整段输出撑爆。"""
+        if "\n" in message or "\r" in message:
+            raw = message
+            summary = summarize_tool_error(raw)
+            if summary:
+                message = summary
+            details = {"log_tail": raw[-2000:], **(details or {})}
         duration_ms = int((time.monotonic() - started) * 1000)
-        self._finish(job_id, "FAIL", message, {}, duration_ms)
+        self._finish(job_id, "FAIL", message, details or {}, duration_ms)
         request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": {}, "variables": {}}
         result = {
             "ok": False,

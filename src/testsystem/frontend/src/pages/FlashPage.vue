@@ -13,6 +13,7 @@ import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
 import { toast } from "../stores/toast";
 import { confirmDialog } from "../stores/confirm";
 import StatusBadge from "../components/StatusBadge.vue";
+import AppModal from "../components/AppModal.vue";
 
 interface JobRow {
   profile: string;
@@ -54,6 +55,8 @@ function restoreRowsMemory(): JobRow[] | null {
 
 const activeJobs = ref<FlashJob[]>([]);
 const history = ref<FlashJob[]>([]);
+/** 历史/进行中任务的「详情」弹窗（查看完整消息与工具原始输出尾部）。 */
+const detailJob = ref<FlashJob | null>(null);
 let timer: number | null = null;
 
 function emptyRow(): JobRow {
@@ -192,6 +195,18 @@ function badgeStatus(job: FlashJob): string {
 function statusText(status: string): string {
   return { QUEUED: "排队中", RUNNING: "烧录中", OK: "完成", FAIL: "失败", CANCELLED: "已取消" }[status] || status;
 }
+
+/** 有可展开的详情：后端附带了工具输出尾部，或消息本身较长。 */
+function hasDetail(job: FlashJob): boolean {
+  const details = job.details || {};
+  return Boolean(details.log_tail || details.output_tail || (job.message || "").length > 60);
+}
+
+/** 工具原始输出（flashmagic 是 log_tail，external_tool 是 output_tail）。 */
+function toolOutput(job: FlashJob): string {
+  const details = job.details || {};
+  return String(details.log_tail || details.output_tail || "");
+}
 </script>
 
 <template>
@@ -255,7 +270,7 @@ function statusText(status: string): string {
               <div class="progress-track" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100">
                 <div class="progress-fill" :style="{ width: `${job.progress}%` }" />
               </div>
-              <div class="job-message">{{ job.status === "QUEUED" ? "排队等待空闲通道…" : `${job.progress}% · ${job.message || "…"}` }}</div>
+              <div class="job-message" :title="job.message">{{ job.status === "QUEUED" ? "排队等待空闲通道…" : `${job.progress}% · ${job.message || "…"}` }}</div>
               <button v-if="job.status === 'QUEUED'" class="btn btn-small btn-ghost" @click="cancel(job)">取消</button>
             </div>
             <p v-if="!activeJobs.length" class="empty-note">没有进行中的任务。提交后这里会显示每个工位的实时进度。</p>
@@ -284,7 +299,10 @@ function statusText(status: string): string {
                 <td><span class="sn-primary">{{ job.firmware_name }}</span><span class="sn-secondary">v{{ job.firmware_version || "?" }}</span></td>
                 <td>{{ job.sn || "—" }}</td>
                 <td><StatusBadge :status="badgeStatus(job)" /></td>
-                <td><span class="sn-secondary" :title="job.message">{{ job.message || statusText(job.status) }}</span></td>
+                <td class="result-cell">
+                  <span class="result-text" :title="job.message || statusText(job.status)">{{ job.message || statusText(job.status) }}</span>
+                  <button v-if="hasDetail(job)" class="btn btn-small btn-ghost result-detail" @click="detailJob = job">详情</button>
+                </td>
                 <td>{{ formatTime(job.finished_at || job.updated_at) }}</td>
                 <td><button class="btn btn-small btn-ghost history-delete" title="从历史移除（追溯保留）" @click="removeHistoryRow(job)">删除</button></td>
               </tr>
@@ -297,6 +315,31 @@ function statusText(status: string): string {
         </div>
       </article>
     </div>
+
+    <!-- 任务详情：完整消息 + 厂商工具输出尾部（历史表格里只显示一行摘要） -->
+    <AppModal
+      :open="!!detailJob"
+      :title="detailJob ? `任务 #${detailJob.id} · ${detailJob.profile}` : ''"
+      eyebrow="FLASH JOB"
+      width="720px"
+      @close="detailJob = null"
+    >
+      <template v-if="detailJob">
+        <div class="detail-grid">
+          <div><span class="detail-label">状态</span><StatusBadge :status="badgeStatus(detailJob)" /></div>
+          <div><span class="detail-label">固件</span>{{ detailJob.firmware_name }} <span class="sn-secondary">v{{ detailJob.firmware_version || "?" }}</span></div>
+          <div><span class="detail-label">通道</span>{{ detailJob.profile }}（{{ detailJob.backend }}）</div>
+          <div><span class="detail-label">SN</span>{{ detailJob.sn || "—" }}<template v-if="detailJob.target"> · {{ detailJob.target }}</template></div>
+          <div><span class="detail-label">完成时间</span>{{ formatTime(detailJob.finished_at || detailJob.updated_at) }}</div>
+        </div>
+        <h4 class="detail-heading">结果</h4>
+        <p class="detail-message">{{ detailJob.message || statusText(detailJob.status) }}</p>
+        <template v-if="toolOutput(detailJob)">
+          <h4 class="detail-heading">工具输出（尾部）</h4>
+          <pre class="log-tail">{{ toolOutput(detailJob) }}</pre>
+        </template>
+      </template>
+    </AppModal>
   </div>
 </template>
 
@@ -314,10 +357,19 @@ function statusText(status: string): string {
 .job-meta { color: var(--text-2); font-size: 12px; }
 .progress-track { height: 7px; border-radius: 999px; background: var(--track, rgba(127, 127, 127, 0.18)); overflow: hidden; }
 .progress-fill { height: 100%; border-radius: 999px; background: var(--running, #2563eb); transition: width 0.4s ease; }
-.job-message { color: var(--text-3); font-size: 11.5px; line-height: 1.5; min-height: 17px; }
+.job-message { color: var(--text-3); font-size: 11.5px; line-height: 1.5; min-height: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .empty-note { margin: 4px 0; color: var(--text-3); font-size: 12.5px; }
 .history-note { padding-top: 8px; }
 .history-delete { color: var(--text-2); }
 .history-delete:hover { color: var(--fail); }
+/* 历史结果列：只露两行摘要（长文本换行会把整张表撑高撑宽），完整内容点「详情」 */
+.result-cell { max-width: 260px; }
+.result-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; font-size: 12px; line-height: 1.45; }
+.result-detail { margin-top: 2px; padding-left: 0; }
+.detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 16px; margin-bottom: 8px; }
+.detail-label { display: block; color: var(--text-3); font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; margin-bottom: 2px; }
+.detail-heading { margin: 14px 0 6px; font-size: 13px; color: var(--text-2); }
+.detail-message { margin: 0; color: var(--text-1); word-break: break-word; line-height: 1.6; }
+.log-tail { margin: 0; padding: 10px 12px; background: rgba(127, 127, 127, 0.1); border: 1px solid var(--border); border-radius: 8px; font-family: var(--mono, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11.5px; line-height: 1.55; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 @media (max-width: 1100px) { .flash-layout { grid-template-columns: 1fr; } }
 </style>

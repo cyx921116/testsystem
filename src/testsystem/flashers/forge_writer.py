@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import Any
 
 from ..config import vendor_dir
-from ..flasher import BaseFlasher, FlashError, ProgressCallback, find_firmware, validate_flash_request
+from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
+                       summarize_tool_error, validate_flash_request)
 from ..utils import utc_now
 
 #: 工具退出码 → 含义（Forge Writer 操作说明 V1.7「返回值含义」表）
@@ -158,9 +159,7 @@ class ForgeWriterFlasher(BaseFlasher):
         if code != 0xFF0000:
             known = EXIT_CODES.get(code)
             hint = known or (f"返回值 0x{code:08X}（0x0000~0xFFFF 为 ReadCrc 的 CRC 值，烧录操作不应返回它）" if code <= 0xFFFF else f"未知返回值 0x{code:08X}")
-            tail = self._log_tail(tool)
-            if tail:
-                hint += f"；工具日志：{tail}"
+            tail = self._log_tail(tool)  # Result.log 尾部只进 details，不进一行消息
             raise ForgeExitError(f"峰岹 ForgeWriter {stage}失败：{hint}", code, duration, tail)
         return self._log_tail(tool)
 
@@ -226,7 +225,8 @@ class ForgeWriterFlasher(BaseFlasher):
         except FlashError:
             raise
         except Exception as exc:
-            raise FlashError(f"峰岹烧录失败：{exc}") from exc
+            detail = summarize_tool_error(str(exc)) or type(exc).__name__
+            raise FlashError(f"峰岹烧录失败：{detail}") from exc
         finally:
             self.connected = False
 
@@ -241,7 +241,10 @@ class ForgeExitError(FlashError):
     """带退出码与日志尾部的 ForgeWriter 失败：调用方（留痕）可取 details。"""
 
     def __init__(self, message: str, exit_code: int, duration_ms: int, log_tail: str):
-        super().__init__(message)
+        details: dict[str, Any] = {"returncode": exit_code}
+        if log_tail:
+            details["log_tail"] = log_tail
+        super().__init__(message, details=details)
         self.exit_code = exit_code
         self.duration_ms = duration_ms
         self.log_tail = log_tail

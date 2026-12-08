@@ -118,6 +118,12 @@ flash_jobs.py  FlashJobManager：烧录台批量任务（并行上限、排队�
 
 `on_progress(percent, message)` 回调：流程烧录写入测试项消息、烧录台写入任务进度列，前端轮询可见。
 
+**失败消息约定（所有后端一致）**：`FlashError` 的 message 只放**一行摘要**——`summarize_tool_error()`
+(flasher.py) 负责跳过厂商工具的横幅/驱动版本清单/traceback/栈帧/URL，优先取 error/fatal/失败 这样的行，
+截断到 200 字符；完整原始输出放 `FlashError.details`（`log_tail` / `returncode`）里，烧录台存进任务
+details，页面「详情」弹窗展开。烧录台的失败收尾还有一层兜底：任何消息带换行的，都会再压成一行并把
+原始尾部存进 details——历史表格只显示两行摘要，不会被厂商工具的整段输出撑爆。
+
 ### 5.2 `SimulatorFlasher`
 
 仿真烧录器，不访问硬件。按“连接烧录器 → 擦除 → 写入 → 校验 → 复位”分阶段推进，阶段间隔由 `step_delay_ms` 控制；`fail_at_stage` 可指定在某个阶段注入失败，用于验证失败流程和重试逻辑。默认选项中的 `erase/verify/reset=false` 会跳过对应阶段。
@@ -170,6 +176,10 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 **为什么用 Flash Magic 而不是自研串口 ISP**：LPC 的 autobaud/握手/uuencode 校验和细节非常挑剔（自研实现在真机写入阶段无法通过校验），Flash Magic 打磨二十多年，是 NXP LPC 系列烧录的事实标准。本系统曾在真机联调中修出自研实现的同步三状态兼容与 Intel HEX 解析，最终仍决定切换到官方工具直调。
 
 真机验证：Carvera 主板（LPC1768）COM3@57600 经 `--hardwareispentry --erasedevice --program --verify` 烧录 bench_serfix_0x0.hex（64KB）成功。
+
+**实时进度**：fm.exe 的输出是逐行实时的，后端按 `STATUS: Erasing device...`、`Programming 0x…`、`Verifying 0x…` 的行把地址换算成百分比（擦除 12–28%：整片擦除按扇区号推进 → 烧录 30–85% → 校验 85–95%），进度条随实际烧录推进；擦除整片阶段 fm.exe 没有细分输出，按心跳每 2 秒更新“已 N 秒”并缓慢推进（不会出现“10% 一动不动”）。整体一条命令跑完仍需几分钟（LPC1768 实测 64KB 约 4 分钟），以 “RESULT: File verified” 为成功判据。
+
+**串口预检**：烧录前先在系统里查该串口是否枚举得到，不在位直接报“串口 COM3 不存在（当前可用：…）——检查 USB 线缆、板子电源与串口驱动”，不会白跑一次 fm.exe；若端口在位但 fm.exe 仍报 `Failed to open`（被 Flash Magic 图形界面/串口助手/本系统另一实例占着），错误信息会补一句“多半被其他程序占用，先关掉再试”。手动进 ISP 的板子注意：预检只枚举、不打开串口（打开会拉 DTR/RTS 把板子复位）。
 
 ### 5.6 `JLinkFlasher`
 
@@ -269,6 +279,7 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 - **取消只对排队中的任务有效**：串口烧录写到一半被打断会把芯片刷成半砖，RUNNING 的任务不支持中断；
 - 服务重启时把上次中断的任务标记失败（进程没了，串口状态未知，烧录结果必须人工确认）；
 - 完成的任务（含失败）同步写一条 `flash_records`（`run_id` 为空、`item_path` 为 `flash-job:<id>`），与流程烧录共用同一份 SN 追溯。
+- 历史表格的「结果」列只显示两行摘要（后端把厂商工具失败输出解析成一行：跳过横幅/驱动清单，只留 ERROR 行 + 处理提示，网页链接也去掉），完整内容点「详情」弹窗看：任务信息 + 完整消息 + 工具输出尾部（flashmagic `log_tail` / external_tool `output_tail`）。
 
 ## 8. 主系统接入
 

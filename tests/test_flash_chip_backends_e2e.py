@@ -12,7 +12,6 @@
 """
 from __future__ import annotations
 
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -138,12 +137,16 @@ def test_lpc_flashmagic_through_flash_bench(chip_env, monkeypatch):
 
     calls: list[str] = []
 
-    def fake_run(command, **kwargs):
+    def fake_stream(command, timeout_s, cwd, on_line=None, on_heartbeat=None):
         calls.append(command)
-        return subprocess.CompletedProcess(args=command, returncode=0,
-                                           stdout="RESULT: File verified", stderr="")
+        if on_line:
+            on_line("STATUS: Erasing device...\n")
+            on_line("STATUS: Programming 0x00000000...\n")
+            on_line("RESULT: File verified\n")
+        return 0, "RESULT: File verified", False, 0.1
 
-    monkeypatch.setattr(flashmagic_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(flashmagic_module, "_run_streaming", fake_stream)
+    monkeypatch.setattr(flashmagic_module, "_port_exists", lambda port: True)
 
     jobs = manager.submit([{"profile": "工位-lpc", "firmware": FW_NAME, "sn": "SN-LPC", "target": ""}], "STATION-1", "op")
     job, _ = wait_finished(manager, jobs[0]["id"])
@@ -193,14 +196,17 @@ def test_chips_run_in_parallel_across_channels(chip_env, monkeypatch):
 
     fake = ForgeFakeRun([0xFF0000, 0xFF0000, 0xFF0000])
 
-    # 两个封装官方工具的后端共用全局 subprocess.run——按命令行里工具名路由各自的假应答
-    def fake_tool_run(command, **kwargs):
-        if "fm.exe" in str(command):
-            return subprocess.CompletedProcess(args=command, returncode=0,
-                                               stdout="RESULT: File verified", stderr="")
-        return fake(command, **kwargs)
+    monkeypatch.setattr(forge_writer_module.subprocess, "run", fake)
+    import testsystem.flashers.flashmagic as flashmagic_module
 
-    monkeypatch.setattr(forge_writer_module.subprocess, "run", fake_tool_run)
+    def fake_stream(command, timeout_s, cwd, on_line=None, on_heartbeat=None):
+        if on_line:
+            on_line("STATUS: Erasing device...\n")
+            on_line("RESULT: File verified\n")
+        return 0, "RESULT: File verified", False, 0.1
+
+    monkeypatch.setattr(flashmagic_module, "_run_streaming", fake_stream)
+    monkeypatch.setattr(flashmagic_module, "_port_exists", lambda port: True)
 
     jobs = manager.submit([
         {"profile": "工位-esp", "firmware": FW_NAME, "sn": "SN-P1", "target": ""},

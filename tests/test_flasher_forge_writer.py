@@ -116,8 +116,11 @@ def test_exit_failure_reports_log(firmware_repo, tool_exe, monkeypatch):
     # Result.log 的 mtime 要是"新的"（_log_tail 只取 30 秒内写过的）
     (tool_exe.parent / "Result.log").touch()
     flasher = ForgeWriterFlasher({"tool_path": str(tool_exe)})
-    with pytest.raises(FlashError, match="第四步失败.*7844"):
+    with pytest.raises(FlashError, match="第四步失败") as excinfo:
         flasher.flash({"firmware": "fu6861_v1.0.0.bin", "sn": "", "options": {}})
+    # 工具日志尾部只进 details（一行消息不塞多行日志），页面「详情」可展开
+    assert "7844" in excinfo.value.details["log_tail"]
+    assert "\n" not in str(excinfo.value)
 
 
 def test_timeout(firmware_repo, tool_exe, monkeypatch):

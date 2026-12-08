@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -30,7 +31,63 @@ _INDEX_LOCK = threading.Lock()
 
 
 class FlashError(RuntimeError):
-    """固件烧录相关错误的统一异常。"""
+    """固件烧录相关错误的统一异常。
+
+    ``details`` 是可选的排错信息（工具原始输出尾部、返回码等）：烧录台把它存进
+    任务 details 供页面「详情」查看；生产测试流程只取 message，不进测试项消息。
+    """
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details: dict[str, Any] = dict(details or {})
+
+
+#: 厂商工具输出里不算错误内容的行前缀（横幅、驱动版本清单等）
+_NOISE_LINE_PREFIXES = (
+    "FlashMagic", "(c) Embedded", "Use -h", "ARM7", "Cortex",
+    "External Memory Driver", "CAN Driver", "USB Driver",
+)
+_NOISE_LINE_PATTERNS = (
+    re.compile(r"^[\d.]+\s+build\s+\d+", re.IGNORECASE),
+    re.compile(r"^Traceback \(most recent call last\):"),
+    re.compile(r'^\s*File "[^"]+", line \d+'),
+    re.compile(r"^https?://\S+$"),
+)
+#: 看起来像错误的关键词（中英文）
+_ERROR_HINTS = (
+    "error", "fatal", "exception", "failed", "failure", "unable",
+    "timeout", "timed out", "denied", "refused", "no ack", "not found",
+    "失败", "错误", "异常", "超时", "无法", "未找到", "不一致", "不匹配",
+)
+
+
+def summarize_tool_error(text: str, max_length: int = 200) -> str:
+    """把厂商工具/库的多行报错压成一行（产线看摘要，完整输出放 details）。
+
+    跳过空行、横幅与驱动版本清单、traceback 头与栈帧、纯 URL 行；优先取像错误的
+    那一行（error/fatal/failed/超时/失败…），没有就取最后一条有内容的行。
+    """
+    lines: list[str] = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(_NOISE_LINE_PREFIXES):
+            continue
+        if any(pattern.match(line) for pattern in _NOISE_LINE_PATTERNS):
+            continue
+        line = re.sub(r"\s*See https?://\S+", "", line)
+        line = re.sub(r"https?://\S+", "", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    if not lines:
+        return ""
+    chosen = next(
+        (line for line in lines if any(hint in line.lower() for hint in _ERROR_HINTS)),
+        lines[-1],
+    )
+    if len(chosen) > max_length:
+        chosen = chosen[: max_length - 1].rstrip() + "…"
+    return chosen
 
 
 def firmware_dir() -> Path:
@@ -404,7 +461,8 @@ class JLinkFlasher(BaseFlasher):
         except FlashError:
             raise
         except Exception as exc:
-            raise FlashError(f"J-Link 烧录失败：{exc}") from exc
+            detail = summarize_tool_error(str(exc)) or type(exc).__name__
+            raise FlashError(f"J-Link 烧录失败：{detail}") from exc
         finally:
             if device is not None:
                 device.close()
@@ -460,7 +518,17 @@ class ExternalToolFlasher(BaseFlasher):
         output = (completed.stdout or "") + (completed.stderr or "")
         success_text = str(self.config.get("success_text", ""))
         if completed.returncode != 0 or (success_text and success_text not in output):
-            raise FlashError(f"外部烧录工具失败（返回码 {completed.returncode}）：{output.strip()[-500:]}")
+            # 消息只放一行（历史表格不被厂商工具的整段输出撑爆），完整尾部进 details
+            last_line = ""
+            for raw in reversed(output.splitlines()):
+                if raw.strip():
+                    last_line = raw.strip()[:160]
+                    break
+            message = f"外部烧录工具失败（返回码 {completed.returncode}）"
+            if last_line:
+                message += f"：{last_line}"
+            raise FlashError(message, details={"returncode": completed.returncode,
+                                               "output_tail": output.strip()[-2000:]})
         return {
             "ok": True,
             "backend": self.name,

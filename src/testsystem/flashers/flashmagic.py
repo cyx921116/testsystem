@@ -13,11 +13,13 @@ tool_path 留空即自动加载）；LPC1768 实测只在 57600 波特率下 aut
 """
 from __future__ import annotations
 
-import os
+import queue
+import re
 import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..comm_resources import serial_resource_key
 from ..config import vendor_dir
@@ -26,6 +28,208 @@ from ..utils import utc_now
 
 #: fm.exe 输出里的关键令牌 → 语义
 SUCCESS_TOKEN = "RESULT: File verified"
+
+
+def _available_ports() -> list[str] | None:
+    """当前系统枚举到的串口名；pyserial 不可用时返回 None（查不了就不拦）。"""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return None
+    return [port.device for port in list_ports.comports()]
+
+
+def _normalize_port(name: str) -> str:
+    """统一串口名写法：去掉 Windows 的 ``\\\\.\\`` 前缀，大写比较。"""
+    return name.replace("\\\\.\\", "").strip().upper()
+
+
+def _port_exists(port: str) -> bool:
+    """串口当前是否枚举得到。
+
+    注意只查“存在”，不去 open：Windows 上 open 会默认拉起 DTR/RTS，
+    可能把目标板复位掉，反而干扰手动进 ISP 的时序（fm.exe 自己会开）。
+    """
+    ports = _available_ports()
+    if ports is None:
+        return True
+    wanted = _normalize_port(port)
+    return any(_normalize_port(item) == wanted for item in ports)
+
+
+#: fm.exe 逐块输出里的地址行：Programming 0x0007DE00... / Programming (filling memory) 0x... / Verifying 0x...
+_ADDRESS_LINE = re.compile(r"(Programming(?: \(filling memory\))?|Verifying) 0x([0-9A-Fa-f]+)")
+#: 擦除按扇区/页输出：Erasing sector 12...
+_ERASE_LINE = re.compile(r"Erasing (?:sector|page) (\d+)")
+
+
+def _firmware_extent(path: Path) -> tuple[int, int] | None:
+    """估算固件的地址范围 (起, 止)，用于把 fm.exe 的块地址换算成百分比。
+
+    只解析 Intel HEX 的记录头（**不校验内容**——真正烧什么由 fm.exe 说了算，这里
+    只服务进度显示）；.bin 没有地址信息，返回 None（进度退回按阶段取值）。
+    """
+    if path.suffix.lower() not in (".hex", ".ihex"):
+        return None
+    try:
+        text = path.read_text(encoding="ascii", errors="ignore")
+    except OSError:
+        return None
+    base = 0
+    low: int | None = None
+    high: int | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith(":"):
+            continue
+        try:
+            payload = bytes.fromhex(line[1:])
+        except ValueError:
+            return None
+        if len(payload) < 5:
+            return None
+        count = payload[0]
+        offset = (payload[1] << 8) | payload[2]
+        record_type = payload[3]
+        if record_type == 0:
+            address = base + offset
+            low = address if low is None else min(low, address)
+            high = address + count if high is None else max(high, address + count)
+        elif record_type == 2 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 4
+        elif record_type == 4 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 16
+        elif record_type == 1:
+            break
+    if low is None or high is None or high <= low:
+        return None
+    return low, high
+
+
+def _progress_from_line(line: str, extent: tuple[int, int] | None) -> tuple[int | None, str] | None:
+    """把 fm.exe 的一行输出翻译成（进度百分比, 阶段说明）；识别不了返回 None。
+
+    进度区间：擦除 12–28、烧录 30–85、校验 85–95、校验通过 99。擦除阶段 fm.exe
+    只报“Erasing device...”，没有地址，具体推进靠调用方的心跳按时间慢慢爬。
+    """
+    if SUCCESS_TOKEN in line:
+        return 99, "校验通过"
+    match = _ADDRESS_LINE.search(line)
+    if match:
+        kind, address_text = match.group(1), match.group(2)
+        address = int(address_text, 16)
+        fraction = None
+        if extent is not None:
+            low, high = extent
+            fraction = min(1.0, max(0.0, (address - low) / (high - low)))
+        if kind == "Verifying":
+            percent = 85 + 10 * fraction if fraction is not None else 88
+            return int(percent), f"校验 {address:#010x}"
+        percent = 30 + 55 * fraction if fraction is not None else 40
+        return int(percent), f"烧录 {address:#010x}"
+    if "Erasing device" in line:
+        return 12, "擦除整片"
+    erase = _ERASE_LINE.search(line)
+    if erase:
+        # 扇区号近似换算进度（LPC1768 共 30 个扇区；别的器件扇区更少，封顶 28%）
+        sector = int(erase.group(1))
+        return 12 + min(16, sector * 0.5), f"擦除扇区 {sector}"
+    return None
+
+
+#: fm.exe 启动时的横幅/驱动清单行（失败消息里不展示）
+_BANNER_PREFIXES = (
+    "FlashMagic", "(c) Embedded", "Use -h", "ARM7", "Cortex",
+    "External Memory Driver", "CAN Driver", "USB Driver",
+)
+_BANNER_VERSION_LINE = re.compile(r"^[\d.]+\s+build\s+\d+", re.IGNORECASE)
+
+
+def _failure_summary(output: str) -> tuple[str, str]:
+    """从 fm.exe 原始输出提炼（一行错误, 处理提示），横幅与驱动清单不进消息。
+
+    真机实测的失败输出形如 ``ERROR: Operation Failed.  Failed to autobaud - step 1. See http://...``，
+    前面还跟着十几行驱动版本——直接塞进任务消息会把烧录台的历史表格撑爆。
+    """
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line.upper().startswith("ERROR:"):
+            continue
+        detail = line.split(":", 1)[1].strip()
+        detail = re.sub(r"\s*See https?://\S+", "", detail)  # 网页链接不进消息
+        detail = re.sub(r"\s+", " ", detail)
+        lowered = detail.lower()
+        if "autobaud" in lowered:
+            return detail, ("芯片没有应答（autobaud 失败）：确认板子已进入 ISP/bootloader"
+                            "（按住 ISP 键复位），LPC1768 用 57600 波特率，并确认串口选对了")
+        if "failed to open" in lowered:
+            return detail, "串口打不开：多半被 Flash Magic 图形界面、串口助手或本系统另一实例占用"
+        return detail, ""
+    for raw in reversed(output.splitlines()):
+        line = raw.strip()
+        if not line or line.startswith(_BANNER_PREFIXES) or _BANNER_VERSION_LINE.match(line):
+            continue
+        if line.upper().startswith(("STATUS:", "TASK:", "RESULT:")):
+            continue
+        return line[:160], ""
+    return "", ""
+
+
+def _run_streaming(
+    command: str,
+    timeout_s: float,
+    cwd: str,
+    on_line: Callable[[str], None] | None = None,
+    on_heartbeat: Callable[[float], None] | None = None,
+) -> tuple[int, str, bool, float]:
+    """跑外部命令行，边跑边读输出（fm.exe 是逐行吐的，不缓冲）。
+
+    返回（返回码, 全部输出, 是否超时, 耗时秒）。读管道阻塞在子线程里，主线程
+    用队列带超时取行——取不到就调 on_heartbeat（界面据此显示“已 N 秒”，
+    不会看着像卡死）。超时用定时器杀进程。
+    """
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=cwd,
+    )
+    timed_out = threading.Event()
+    timer = threading.Timer(timeout_s, lambda: (timed_out.set(), process.kill()))
+    timer.daemon = True
+    timer.start()
+
+    lines: list[str] = []
+
+    def reader() -> None:
+        try:
+            assert process.stdout is not None
+            for raw in process.stdout:
+                pending.put(raw)
+        finally:
+            pending.put(None)
+
+    pending: "queue.Queue[str | None]" = queue.Queue()
+    threading.Thread(target=reader, daemon=True).start()
+    started = time.monotonic()
+    while True:
+        try:
+            item = pending.get(timeout=2.0)
+        except queue.Empty:
+            if on_heartbeat is not None:
+                on_heartbeat(time.monotonic() - started)
+            continue
+        if item is None:
+            break
+        lines.append(item)
+        if on_line is not None:
+            on_line(item)
+    process.wait()
+    timer.cancel()
+    return process.returncode, "".join(lines), timed_out.is_set(), time.monotonic() - started
 
 
 class FlashMagicFlasher(BaseFlasher):
@@ -44,15 +248,23 @@ class FlashMagicFlasher(BaseFlasher):
     BUNDLED_TOOL = "fm.exe"
 
     def probe(self) -> dict[str, Any]:
-        """检查工具路径已配置且文件存在。"""
+        """检查工具路径已配置且文件存在、烧录串口当前在位。"""
         tool, source = self._resolve_tool()
         if tool is None:
             return {"ok": False, "message": "未找到 Flash Magic 工具：请在通道参数里填 tool_path，"
                     "或把 fm.exe 放到程序目录 vendor/flash_magic/ 下"}
         if not tool.is_file():
             return {"ok": False, "message": f"Flash Magic 工具不存在：{tool}"}
+        serialport = str(self.config.get("serialport") or "").strip()
+        if not serialport:
+            return {"ok": False, "message": "未配置串口号（serialport）"}
+        if not _port_exists(serialport):
+            ports = _available_ports() or []
+            listed = "、".join(ports) if ports else "无"
+            return {"ok": False, "message": f"串口 {serialport} 不存在（当前可用：{listed}）——"
+                    "检查 USB 线缆、板子电源与串口驱动"}
         prefix = "自带" if source == "bundled" else "已配置"
-        return {"ok": True, "message": f"{prefix}Flash Magic 工具：{tool}"}
+        return {"ok": True, "message": f"{prefix}Flash Magic 工具：{tool}；串口 {serialport} 在位"}
 
     def resource_keys(self) -> list[str]:
         """烧录走串口：独占该串口（与生产测试、手动控制互斥）。"""
@@ -100,37 +312,61 @@ class FlashMagicFlasher(BaseFlasher):
         request = validate_flash_request(request)
         firmware = find_firmware(request["firmware"])
         options = request["options"]
-        started = time.monotonic()
         tool, source = self._resolve_tool()
         if tool is None:
             raise FlashError("未找到 Flash Magic 工具（tool_path 或 vendor/flash_magic/fm.exe）")
         if not tool.is_file():
             raise FlashError(f"Flash Magic 工具不存在：{tool}")
+        serialport = str(self.config.get("serialport") or "").strip()
+        if not serialport:
+            raise FlashError("未配置串口号（serialport）")
+        if not _port_exists(serialport):
+            ports = _available_ports() or []
+            listed = "、".join(ports) if ports else "无"
+            raise FlashError(f"串口 {serialport} 不存在（当前可用：{listed}）——请检查 USB 线缆、"
+                             "板子电源与串口驱动")
         firmware_path = str(Path(firmware["path"]).resolve())
         line = self._command_line(firmware_path)
         timeout_ms = int(options.get("timeout_ms") or self.config.get("timeout_ms", 300000))
         timeout_s = max(1, timeout_ms) / 1000
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        extent = _firmware_extent(Path(firmware_path))
+        state = {"progress": 10, "label": "连接"}
+
+        def tick(percent: float | None, label: str | None = None) -> None:
+            # 进度只增不减（烧录/校验的地址整体递增，但填充分区可能回跳）
+            if percent is not None:
+                state["progress"] = max(state["progress"], min(99, int(percent)))
+            if label:
+                state["label"] = label
+            self._tick(on_progress, state["progress"], f"Flash Magic：{state['label']}")
+
+        def handle_line(raw: str) -> None:
+            parsed = _progress_from_line(raw.strip(), extent)
+            if parsed and parsed[1]:
+                tick(parsed[0], parsed[1])
+
+        def heartbeat(elapsed: float) -> None:
+            # 擦除整片是 fm.exe 最长的阶段且没有细分输出：按时间缓慢推进 12%→28%
+            if state["progress"] < 28 and "擦除" in state["label"]:
+                state["progress"] = min(28, state["progress"] + 0.05)
+            self._tick(on_progress, state["progress"],
+                       f"Flash Magic：{state['label']} · 已 {int(elapsed)} 秒")
 
         self._tick(on_progress, 10, "启动 Flash Magic（擦除 → 烧录 → 校验）")
         try:
-            completed = subprocess.run(
+            returncode, output, timed_out, elapsed = _run_streaming(
                 line,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
+                timeout_s=timeout_s,
                 cwd=str(tool.parent),  # fm.exe 从自己的目录加载器件定义
-                creationflags=creationflags,
+                on_line=handle_line,
+                on_heartbeat=heartbeat,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise FlashError(f"Flash Magic 超时（{timeout_ms} ms）——擦整片 + 烧录 + 校验可能需要更长时间，"
-                             "可在通道参数里调大 timeout_ms") from exc
         except OSError as exc:
             raise FlashError(f"Flash Magic 启动失败：{exc}") from exc
+        if timed_out:
+            raise FlashError(f"Flash Magic 超时（{timeout_ms} ms）——擦整片 + 烧录 + 校验可能需要更长时间，"
+                             "可在通道参数里调大 timeout_ms")
 
-        output = (completed.stdout or "") + (completed.stderr or "")
         verified = SUCCESS_TOKEN in output
         details: dict[str, Any] = {"device": str(self.config.get("device") or "LPC1768"),
                                    "serialport": str(self.config.get("serialport") or ""),
@@ -138,11 +374,15 @@ class FlashMagicFlasher(BaseFlasher):
         output_tail = output.strip()[-600:]
         if output_tail:
             details["log_tail"] = output_tail
-        if completed.returncode != 0 or not verified:
-            raise FlashError(
-                f"Flash Magic 烧录失败（返回码 {completed.returncode}）："
-                f"{output.strip()[-400:] or '无输出'}"
-            )
+        if returncode != 0 or not verified:
+            detail, hint = _failure_summary(output)
+            message = f"Flash Magic 烧录失败（返回码 {returncode}）：{detail or '无输出'}"
+            if hint:
+                message += f"；{hint}"
+            failure_details = dict(details)
+            failure_details["returncode"] = returncode
+            failure_details["log_tail"] = output.strip()[-2000:] or "无输出"
+            raise FlashError(message, details=failure_details)
         if options.get("reset") is False:
             details["reset_note"] = "Flash Magic 烧录完成后芯片自动复位运行，reset=false 已忽略"
         self._tick(on_progress, 100, "完成")
@@ -150,7 +390,7 @@ class FlashMagicFlasher(BaseFlasher):
             "ok": True,
             "backend": self.name,
             "firmware": firmware,
-            "duration_ms": int((time.monotonic() - started) * 1000),
+            "duration_ms": int(elapsed * 1000),
             "message": f"Flash Magic 烧录完成：{firmware['name']} v{firmware['version']}（已校验）",
             "details": details,
             "finished_at": utc_now(),

@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import subprocess
+import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -10,14 +9,34 @@ from testsystem.flasher import FlashError, register_firmware
 from testsystem.flashers import flashmagic
 from testsystem.flashers.flashmagic import FlashMagicFlasher
 
-FM_OK = "IRC watchdog reset\nRESULT: 0 operations OK\nRESULT: File verified"
+# fm.exe 成功输出里的关键行（真机实测：逐行 STATUS + 最后的 RESULT: File verified）
+FM_OK = (
+    "STATUS: Connecting to LPC1768 on COM3 at 57600...\n"
+    "STATUS: Using DTR/RTS with 240ms/120ms\n"
+    "STATUS: Erasing device...\n"
+    "STATUS: Programming 0x00000000...\n"
+    "STATUS: Programming 0x00000800...\n"
+    "STATUS: Verifying 0x00000800...\n"
+    "RESULT: File verified"
+)
+
+
+@pytest.fixture(autouse=True)
+def assume_ports_present(monkeypatch):
+    """单测关注命令行与工具调用：默认视作串口在位，专门的用例再覆盖。"""
+    monkeypatch.setattr(flashmagic, "_port_exists", lambda port: True)
 
 
 @pytest.fixture()
 def firmware_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
     source = tmp_path / "bench_serfix_0x0.hex"
-    source.write_bytes(b":10000000104E0020AD080008AD080008AD080008D4\n:00000001FF\n")
+    # 两段数据：0x0000 起 16 字节、0x0800 起 16 字节（进度换算按 0x0–0x810）
+    source.write_bytes(
+        b":10000000104E0020AD080008AD080008AD080008D4\n"
+        b":10080000AABBCCDDEEFF00112233445566778899E8\n"
+        b":00000001FF\n"
+    )
     register_firmware(source, version="1.0.0")
     return source
 
@@ -31,20 +50,30 @@ def fm_exe(tmp_path):
     return tool
 
 
-class FakeRun:
-    """替身 subprocess.run：记录调用并回放退出码与输出。"""
+class FakeStream:
+    """替身 _run_streaming：回放输出行/心跳，记录命令行与工作目录。"""
 
-    def __init__(self, returncode: int = 0, stdout: str = FM_OK):
+    def __init__(self, returncode: int = 0, output: str = FM_OK, timed_out: bool = False,
+                 heartbeats: tuple[float, ...] = ()):
         self.returncode = returncode
-        self.stdout = stdout
+        self.output = output
+        self.timed_out = timed_out
+        self.heartbeats = heartbeats
         self.calls: list[str] = []
-        self.kwargs: list[dict[str, Any]] = []
+        self.cwds: list[str] = []
+        self.timeouts: list[float] = []
 
-    def __call__(self, command: str, **kwargs: Any):
+    def __call__(self, command: str, timeout_s: float, cwd: str, on_line=None, on_heartbeat=None):
         self.calls.append(command)
-        self.kwargs.append(kwargs)
-        return subprocess.CompletedProcess(args=command, returncode=self.returncode,
-                                           stdout=self.stdout, stderr="")
+        self.cwds.append(cwd)
+        self.timeouts.append(timeout_s)
+        for line in self.output.splitlines(keepends=True):
+            if on_line:
+                on_line(line)
+        if on_heartbeat:
+            for elapsed in self.heartbeats:
+                on_heartbeat(elapsed)
+        return self.returncode, self.output, self.timed_out, 0.25
 
 
 def test_command_line_construction(fm_exe):
@@ -72,56 +101,136 @@ def test_custom_device_baudrate_and_extra_args(fm_exe):
 
 def test_full_flash_flow(firmware_repo, fm_exe, monkeypatch):
     """一条命令完成擦除 → 烧录 → 校验；输出带 RESULT: File verified 才算已校验。"""
-    fake = FakeRun()
-    monkeypatch.setattr(flashmagic.subprocess, "run", fake)
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    ticks: list[tuple[int, str]] = []
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
-    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "SN-FM", "options": {}})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "SN-FM", "options": {}},
+                           on_progress=lambda percent, message: ticks.append((percent, message)))
 
     assert result["ok"] is True
     assert result["details"]["verified"] is True
     assert len(fake.calls) == 1
     assert "--erasedevice" in fake.calls[0] and '--program=' in fake.calls[0]
     # 工作目录设成工具所在目录（fm.exe 从自己的目录加载器件定义）
-    assert fake.kwargs[0]["cwd"] == str(fm_exe.parent)
+    assert fake.cwds[0] == str(fm_exe.parent)
     assert result["details"]["device"] == "LPC1768"
     assert result["details"]["serialport"] == "COM3"
+    # 进度：开始 10%，中间按擦除/烧录/校验地址推进，最后 100%
+    percents = [percent for percent, _ in ticks]
+    assert percents[0] == 10 and percents[-1] == 100
+    assert percents == sorted(percents)  # 只增不减
+    labels = " ".join(message for _, message in ticks)
+    assert "擦除整片" in labels and "烧录" in labels and "校验" in labels
+
+
+def test_progress_from_line():
+    extent = (0, 0x10000)
+    assert flashmagic._progress_from_line("STATUS: Erasing device...", extent) == (12, "擦除整片")
+    percent, label = flashmagic._progress_from_line("STATUS: Erasing sector 3...", extent)
+    assert 12 <= percent <= 28 and label == "擦除扇区 3"
+    percent, label = flashmagic._progress_from_line("STATUS: Programming 0x00008000...", extent)
+    assert 50 <= percent <= 60 and label.startswith("烧录")  # 30 + 55 * 0.5
+    percent, label = flashmagic._progress_from_line("STATUS: Verifying 0x00008000...", extent)
+    assert 85 <= percent <= 95 and label.startswith("校验")
+    assert flashmagic._progress_from_line("RESULT: File verified", extent)[0] == 99
+    assert flashmagic._progress_from_line("STATUS: Connecting to LPC1768 on COM3...", extent) is None
+    # 没有地址范围（.bin 或解析失败）：退回按阶段取值
+    assert flashmagic._progress_from_line("STATUS: Programming 0x00008000...", None)[0] == 40
+    assert flashmagic._progress_from_line("STATUS: Verifying 0x00008000...", None)[0] == 88
+
+
+def test_firmware_extent(tmp_path):
+    hex_file = tmp_path / "fw.hex"
+    hex_file.write_text(
+        ":0400000001020304F2\n"
+        ":0400100005060708DE\n"
+        ":00000001FF\n",
+        encoding="ascii",
+    )
+    assert flashmagic._firmware_extent(hex_file) == (0, 0x14)
+    bin_file = tmp_path / "fw.bin"
+    bin_file.write_bytes(b"\x00" * 16)
+    assert flashmagic._firmware_extent(bin_file) is None
+
+
+def test_erase_heartbeat_creeps_progress(firmware_repo, fm_exe, monkeypatch):
+    """擦除整片没有细分输出：心跳按时间推进进度并显示“已 N 秒”，界面不像卡死。"""
+    def fake_stream(command, timeout_s, cwd, on_line=None, on_heartbeat=None):
+        if on_line:
+            on_line("STATUS: Erasing device...\n")
+        if on_heartbeat:  # 擦除过程中 fm.exe 长时间不出新行：靠心跳更新
+            on_heartbeat(10.0)
+            on_heartbeat(60.0)
+        if on_line:
+            on_line("RESULT: File verified\n")
+        return 0, "STATUS: Erasing device...\nRESULT: File verified", False, 65.0
+
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake_stream)
+    ticks: list[tuple[int, str]] = []
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}},
+                  on_progress=lambda percent, message: ticks.append((percent, message)))
+    messages = " ".join(message for _, message in ticks)
+    assert "已 60 秒" in messages
+    erase_ticks = [percent for percent, message in ticks if "擦除整片" in message]
+    assert erase_ticks and max(erase_ticks) > 12  # 心跳把擦除阶段从 12% 往前推
 
 
 def test_missing_success_token_fails(firmware_repo, fm_exe, monkeypatch):
     """退出码 0 但输出没有 File verified（比如烧了没校验）按失败处理，不静默声称成功。"""
-    fake = FakeRun(returncode=0, stdout="RESULT: 2 operations OK")
-    monkeypatch.setattr(flashmagic.subprocess, "run", fake)
+    fake = FakeStream(returncode=0, output="RESULT: 2 operations OK")
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
     with pytest.raises(FlashError, match="返回码 0"):
         flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
 
 
 def test_nonzero_exit_reports_output_tail(firmware_repo, fm_exe, monkeypatch):
-    fake = FakeRun(returncode=1, stdout="(E) Error: Unable to autobaud")
-    monkeypatch.setattr(flashmagic.subprocess, "run", fake)
+    fake = FakeStream(returncode=1, output="(E) Error: Unable to autobaud")
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
     with pytest.raises(FlashError, match="返回码 1.*autobaud"):
         flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
 
 
 def test_timeout(firmware_repo, fm_exe, monkeypatch):
-    def hang(command: str, **kwargs: Any):
-        raise subprocess.TimeoutExpired(cmd=command, timeout=1)
-
-    monkeypatch.setattr(flashmagic.subprocess, "run", hang)
+    fake = FakeStream(timed_out=True)
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3", "timeout_ms": 1000})
     with pytest.raises(FlashError, match="超时.*timeout_ms"):
         flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert fake.timeouts == [1.0]  # timeout_ms 换算成秒传给流式执行器
 
 
 def test_os_error_wrapped(firmware_repo, fm_exe, monkeypatch):
-    def boom(command: str, **kwargs: Any):
+    def boom(command: str, timeout_s: float, cwd: str, on_line=None, on_heartbeat=None):
         raise OSError("access denied")
 
-    monkeypatch.setattr(flashmagic.subprocess, "run", boom)
+    monkeypatch.setattr(flashmagic, "_run_streaming", boom)
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
     with pytest.raises(FlashError, match="启动失败"):
         flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+
+
+def test_run_streaming_real_process():
+    """真实子进程验证逐行回调与超时杀进程（fm.exe 也是逐行吐输出）。"""
+    lines: list[str] = []
+    code, output, timed_out, _elapsed = flashmagic._run_streaming(
+        f'"{sys.executable}" -c "print(\'one\', flush=True); print(\'two\', flush=True)"',
+        10.0,
+        cwd=str(Path.cwd()),
+        on_line=lines.append,
+    )
+    assert code == 0 and not timed_out
+    assert len(lines) == 2 and "one" in output and "two" in output
+
+    code, _output, timed_out, _elapsed = flashmagic._run_streaming(
+        f'"{sys.executable}" -c "import time; time.sleep(30)"',
+        0.5,
+        cwd=str(Path.cwd()),
+    )
+    assert timed_out is True
 
 
 def test_missing_serialport_rejected(firmware_repo, fm_exe):
@@ -131,10 +240,78 @@ def test_missing_serialport_rejected(firmware_repo, fm_exe):
 
 
 def test_probe_and_resource_key(fm_exe):
-    assert FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"}).probe()["ok"] is True
+    probe = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"}).probe()
+    assert probe["ok"] is True and "COM3" in probe["message"] and "在位" in probe["message"]
     assert FlashMagicFlasher({"tool_path": str(fm_exe / "missing.exe"),
                               "serialport": "COM3"}).probe()["ok"] is False
+    assert FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"}).resource_keys() == ["serial:COM3"]
     assert FlashMagicFlasher({"serialport": r"\\.\COM10"}).resource_keys() == ["serial:COM10"]
+
+
+def test_probe_without_serialport_reports(fm_exe):
+    probe = FlashMagicFlasher({"tool_path": str(fm_exe)}).probe()
+    assert probe["ok"] is False and "serialport" in probe["message"]
+
+
+def test_missing_port_rejected_before_running_tool(firmware_repo, fm_exe, monkeypatch):
+    """串口不在位：不启动 fm.exe，直接给“不存在 + 当前可用口”的可读错误（产线不猜原始输出）。"""
+    monkeypatch.setattr(flashmagic, "_port_exists", lambda port: False)
+    monkeypatch.setattr(flashmagic, "_available_ports", lambda: ["COM5", "COM6"])
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    with pytest.raises(FlashError, match="串口 COM3 不存在.*COM5、COM6"):
+        flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert fake.calls == []  # 没有白跑一次 fm.exe
+
+
+def test_probe_reports_missing_port(fm_exe, monkeypatch):
+    monkeypatch.setattr(flashmagic, "_port_exists", lambda port: False)
+    monkeypatch.setattr(flashmagic, "_available_ports", lambda: ["COM5"])
+    probe = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"}).probe()
+    assert probe["ok"] is False and "COM3" in probe["message"] and "COM5" in probe["message"]
+
+
+def test_failed_to_open_hint(firmware_repo, fm_exe, monkeypatch):
+    """端口存在但打不开（被占用）：错误信息补一句“多半被其他程序占用”。"""
+    fake = FakeStream(returncode=1, output="ERROR: Unable to communicate. Failed to open COM3")
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    with pytest.raises(FlashError, match="Failed to open COM3.*占用"):
+        flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+
+
+def test_failure_summary_skips_banner():
+    """失败摘要跳过横幅/驱动清单，只留一行 ERROR + 处理提示，网页链接也去掉。"""
+    output = (
+        "FlashMagic\n13.65 build 6730\n(c) Embedded Systems Academy, Inc. 2001-2024\n"
+        "ARM7 UART Driver 5.06.6367\nCortex UART Driver 8.80.6730\nUSB Driver 3.02\n\n"
+        "Use -h to get some help\n\n"
+        "STATUS: Connecting to LPC1768 on COM3 at 57600...\n"
+        "STATUS: Using DTR/RTS with 240ms/120ms\n"
+        "ERROR: Operation Failed.  Failed to autobaud - step 1. See http://www.flashmagictool.com/autobaud.html"
+    )
+    detail, hint = flashmagic._failure_summary(output)
+    assert "autobaud" in detail and "http" not in detail
+    assert "ISP" in hint
+    # 没有 ERROR 行时取最后一条有意义输出，不返回横幅
+    detail, hint = flashmagic._failure_summary("FlashMagic\nARM7 UART Driver 5.06\nSTATUS: x\nboom happened")
+    assert detail == "boom happened" and hint == ""
+
+
+def test_failure_carries_log_tail_details(firmware_repo, fm_exe, monkeypatch):
+    """失败时原始输出（尾部 2000 字符）放进 FlashError.details，烧录台存进任务供「详情」查看。"""
+    output = "FlashMagic\nARM7 UART Driver 5.06.6367\nUSB Driver 3.02\n\nERROR: Operation Failed.  Failed to autobaud - step 1."
+    fake = FakeStream(returncode=1, output=output)
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    with pytest.raises(FlashError) as excinfo:
+        flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert "\n" not in str(excinfo.value)  # 消息只有一行
+    assert excinfo.value.details["returncode"] == 1
+    assert "autobaud" in excinfo.value.details["log_tail"]
+    assert "ARM7 UART Driver" in excinfo.value.details["log_tail"]  # 原始输出完整保留
 
 
 def test_bundled_tool_used_when_tool_path_empty(tmp_path, monkeypatch):
@@ -178,8 +355,8 @@ def test_explicit_tool_path_overrides_bundled(fm_exe, tmp_path, monkeypatch):
 
 def test_reset_false_note(firmware_repo, fm_exe, monkeypatch):
     """Flash Magic 烧完芯片自动复位运行：reset=false 无法执行，记录说明。"""
-    fake = FakeRun()
-    monkeypatch.setattr(flashmagic.subprocess, "run", fake)
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
     result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {"reset": False}})
     assert "reset_note" in result["details"]

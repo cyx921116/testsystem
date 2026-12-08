@@ -6,6 +6,7 @@ import pytest
 
 from testsystem.flasher import (
     FlashError,
+    summarize_tool_error,
     SimulatorFlasher,
     create_flasher,
     find_firmware,
@@ -199,7 +200,7 @@ def test_flasher_catalog_lists_backends():
     simulator = next(item for item in catalog if item["name"] == "simulator")
     assert simulator["driver_available"] is True
     assert simulator["description"]
-    # 串口 ISP 只依赖 pyserial（hardware extra 必装），目录里应标记为可用
+    # esptool 依赖随 hardware extra 安装，目录里应标记为可用
     assert next(item for item in catalog if item["name"] == "esptool")["driver_available"] is True
 
 
@@ -215,3 +216,33 @@ def test_corrupted_index_entries_raise_readable_errors(firmware_repo):
     index_path.write_text('[{"version": "1.0.0"}]', encoding="utf-8")
     with pytest.raises(FlashError, match="缺少固件名称"):
         load_firmware_index()
+
+
+def test_summarize_tool_error_skips_noise_and_picks_error_line():
+    """厂商工具的多行输出压成一行：跳过横幅/驱动清单/traceback/URL，优先取错误行。"""
+    output = (
+        "FlashMagic\n13.65 build 6730\n(c) Embedded Systems Academy\n"
+        "ARM7 UART Driver 5.06.6367\nCortex UART Driver 8.80.6730\nUSB Driver 3.02\n\n"
+        "Use -h to get some help\n\n"
+        "Traceback (most recent call last):\n"
+        '  File "tool.py", line 10, in <module>\n'
+        "RuntimeError: No ACK received from target. See https://example.com/help\n"
+    )
+    summary = summarize_tool_error(output)
+    assert summary == "RuntimeError: No ACK received from target."
+    assert "\n" not in summary
+
+
+def test_summarize_tool_error_fallback_and_truncation():
+    """没有错误关键词时取最后一条有内容的行；超长截断加省略号；全噪声返回空串。"""
+    assert summarize_tool_error("第一步完成\n最后一行内容") == "最后一行内容"
+    long_line = "x" * 500
+    summary = summarize_tool_error(long_line, max_length=80)
+    assert len(summary) == 80 and summary.endswith("…")
+    assert summarize_tool_error("FlashMagic\nUSB Driver 3.02\n\n") == ""
+    assert summarize_tool_error("") == ""
+
+
+def test_summarize_tool_error_keeps_chinese_error_line():
+    summary = summarize_tool_error("提示：开始\n烧录失败：芯片无应答\n完成")
+    assert summary == "烧录失败：芯片无应答"

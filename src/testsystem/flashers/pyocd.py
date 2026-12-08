@@ -16,7 +16,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..flasher import BaseFlasher, FlashError, ProgressCallback, find_firmware, validate_flash_request
+from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
+                       summarize_tool_error, validate_flash_request)
 from ..utils import utc_now
 
 
@@ -143,9 +144,11 @@ class PyOCDFlasher(BaseFlasher):
         except FlashError:
             raise
         except PyOCDError as exc:
-            raise FlashError(f"pyOCD 烧录失败：{exc}") from exc
+            detail = summarize_tool_error(str(exc)) or "未知错误"
+            raise FlashError(f"pyOCD 烧录失败：{detail}") from exc
         except Exception as exc:
-            raise FlashError(f"pyOCD 烧录失败：{exc}") from exc
+            detail = summarize_tool_error(str(exc)) or type(exc).__name__
+            raise FlashError(f"pyOCD 烧录失败：{detail}") from exc
         finally:
             if session is not None:
                 try:
