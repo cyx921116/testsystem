@@ -112,6 +112,27 @@ function firmwareRange(item: FirmwareItem): string {
   return `0x${item.start_address.toString(16).toUpperCase()}–0x${item.end_address.toString(16).toUpperCase()}`;
 }
 
+/** 新增通道时默认沿用上次选的后端类型（下拉不要每次都跳回第一个）。 */
+const LAST_BACKEND_KEY = "pilot.flash.lastBackend";
+
+function rememberedBackend(): string {
+  try {
+    const saved = window.localStorage.getItem(LAST_BACKEND_KEY);
+    if (saved && BACKEND_FIELDS[saved]) return saved;
+  } catch {
+    /* 忽略 */
+  }
+  return "simulator";
+}
+
+function rememberBackend(backend: string) {
+  try {
+    window.localStorage.setItem(LAST_BACKEND_KEY, backend);
+  } catch {
+    /* 忽略 */
+  }
+}
+
 /** 高级参数默认收起：通道表单只占一屏，避免一堆工具路径/超时把页面拉得很长。 */
 const showAdvanced = ref(false);
 const hasAdvancedFields = computed(() =>
@@ -187,7 +208,7 @@ function startAdd() {
   showAdvanced.value = false;
   editOriginalName.value = "";
   editName.value = "";
-  editBackend.value = "simulator";
+  editBackend.value = rememberedBackend();
   loadEditForm({});
   channelResult.kind = "";
   channelResult.text = "";
@@ -259,6 +280,7 @@ async function saveChannel() {
   savingProfiles.value = true;
   try {
     await saveProfiles({ default: defaultProfile.value || name, profiles: list });
+    rememberBackend(editBackend.value);
     editing.value = false;
     toast(`通道「${name}」已保存`, "success");
   } catch (error) {

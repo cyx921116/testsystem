@@ -62,6 +62,29 @@ const recordTotal = ref(0);
 const recordsLoading = ref(false);
 const printOpen = ref(false);
 const recordQuery = reactive({ sn: "", ok: "", date_from: "", date_to: "" });
+const RECORD_QUERY_KEY = "pilot.flash.records.query";
+
+function saveRecordQuery() {
+  try {
+    window.localStorage.setItem(RECORD_QUERY_KEY, JSON.stringify(recordQuery));
+  } catch {
+    /* 存不进去就算了 */
+  }
+}
+
+function restoreRecordQuery() {
+  try {
+    const raw = window.localStorage.getItem(RECORD_QUERY_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<typeof recordQuery>;
+    recordQuery.sn = String(parsed.sn ?? "");
+    recordQuery.ok = String(parsed.ok ?? "");
+    recordQuery.date_from = String(parsed.date_from ?? "");
+    recordQuery.date_to = String(parsed.date_to ?? "");
+  } catch {
+    /* 忽略坏数据 */
+  }
+}
 let previousActive = 0;
 
 function recordSearchParams(): string {
@@ -164,10 +187,12 @@ onMounted(async () => {
   } else if (defaultProfile.value) {
     rows[0].profile = defaultProfile.value;
   }
+  restoreRecordQuery();
   await Promise.all([refresh(), loadRecords()]);
 });
 
 watch(rows, saveRowsMemory, { deep: true });
+watch(recordQuery, saveRecordQuery, { deep: true });
 
 onUnmounted(() => {
   if (timer !== null) window.clearTimeout(timer);
@@ -220,9 +245,9 @@ async function submit() {
   try {
     const created = await api<FlashJob[]>("/api/flash-jobs", { method: "POST", body: { items } });
     toast(`已提交 ${created.length} 个烧录任务`, "success");
-    saveRowsMemory(); // 记住这次选的通道/固件，下次打开自动回填
-    rows.splice(0, rows.length, emptyRow());
-    if (defaultProfile.value) rows[0].profile = defaultProfile.value;
+    // 提交后保留刚才的选择（通道/固件/SN/槽位）：重复烧同一工位不用重新选，
+    // 下拉框不会自己跳回默认值；要换就手动改
+    saveRowsMemory();
     await refresh();
   } catch (error) {
     toast((error as Error).message, "error");

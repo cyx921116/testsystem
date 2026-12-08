@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from ..config import vendor_dir
 from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
-                       summarize_tool_error, validate_flash_request)
+                       save_flash_log, summarize_tool_error, validate_flash_request)
 from ..utils import utc_now
 
 #: 工具退出码 → 含义（Forge Writer 操作说明 V1.7「返回值含义」表）
@@ -130,15 +131,28 @@ class ForgeWriterFlasher(BaseFlasher):
 
     # ---------- 执行 ----------
 
-    def _run_tool(self, act: int, firmware_path: str | None, timeout_ms: int, on_progress: ProgressCallback | None, stage: str) -> str:
-        """跑一次工具调用：成功（0xFF0000）返回输出尾部，其余按返回值表抛 FlashError。"""
+    def _run_tool(self, act: int, firmware_path: str | None, timeout_ms: int,
+                  on_progress: ProgressCallback | None, stage: str) -> tuple[str, str]:
+        """跑一次工具调用：成功（0xFF0000）返回（输出尾部, 完整日志文件）；其余按返回值表抛错。"""
         line = self._command_line(act, firmware_path)
         tool = self._tool_path()
         assert tool is not None
         timeout = max(1, int(timeout_ms)) / 1000
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        self._tick(on_progress, 0, f"{stage}：启动烧录工具")
+        # 进度按阶段给基础值（擦除 10 / 烧录 40 / 校验 80）：工具本身不报细进度，
+        # 卡死判失败时任务进度不会停在 0 让人以为还没开始
+        stage_percent = {"擦除": 10, "烧录": 40, "校验": 80}.get(stage, 10)
+        self._tick(on_progress, stage_percent, f"{stage}：启动烧录工具")
         started = time.monotonic()
+        label = Path(firmware_path).name if firmware_path else f"forge_{stage}"
+        done = threading.Event()
+
+        def heartbeat() -> None:
+            # 工具不吐进度：每 2 秒刷一次“已 N 秒”，烧录台/卡死检测都能看到还活着
+            while not done.wait(2.0):
+                self._tick(on_progress, stage_percent, f"{stage}中… 已 {int(time.monotonic() - started)} 秒")
+
+        threading.Thread(target=heartbeat, name=f"forge-{stage}-beat", daemon=True).start()
         try:
             completed = subprocess.run(
                 line,
@@ -151,17 +165,27 @@ class ForgeWriterFlasher(BaseFlasher):
                 creationflags=creationflags,
             )
         except subprocess.TimeoutExpired as exc:
-            raise FlashError(f"峰岹烧录工具超时（{int(timeout_ms)} ms）：{stage}") from exc
+            tail = self._log_tail(tool)
+            log_file = save_flash_log(tail or f"（{stage}超时，工具无输出）", label)
+            raise FlashError(
+                f"峰岹烧录工具超时（{int(timeout_ms)} ms）：{stage}——检查设备是否掉线/工具是否弹窗卡住",
+                details={"log_file": log_file, "log_tail": tail, "stage": stage},
+            ) from exc
         except OSError as exc:
             raise FlashError(f"峰岹烧录工具启动失败：{exc}") from exc
+        finally:
+            done.set()
         duration = int((time.monotonic() - started) * 1000)
+        output = ((completed.stdout or "") + (completed.stderr or "")).strip()
+        tail = self._log_tail(tool)
+        log_text = output or tail
+        log_file = save_flash_log(log_text, label) if log_text else ""
         code = completed.returncode & 0xFFFFFFFF  # Windows 退出码按 32 位无符号解读
         if code != 0xFF0000:
             known = EXIT_CODES.get(code)
             hint = known or (f"返回值 0x{code:08X}（0x0000~0xFFFF 为 ReadCrc 的 CRC 值，烧录操作不应返回它）" if code <= 0xFFFF else f"未知返回值 0x{code:08X}")
-            tail = self._log_tail(tool)  # Result.log 尾部只进 details，不进一行消息
-            raise ForgeExitError(f"峰岹 ForgeWriter {stage}失败：{hint}", code, duration, tail)
-        return self._log_tail(tool)
+            raise ForgeExitError(f"峰岹 ForgeWriter {stage}失败：{hint}", code, duration, tail, log_file)
+        return tail, log_file
 
     def _log_tail(self, tool: Path) -> str:
         """收集工具的输出尾部：stdout/stderr 由 subprocess 捕获，这里补上工具目录的 Result.log。"""
@@ -194,17 +218,19 @@ class ForgeWriterFlasher(BaseFlasher):
         self.connected = True
         details: dict[str, Any] = {"chip_index": self._chip_index(), "tool": str(tool), "verified": False}
         log_tail = ""
+        log_file = ""
         try:
             if options["erase"]:
-                log_tail = self._run_tool(ACT_ERASE, None, self._timeout_for(options), on_progress, "擦除")
+                log_tail, log_file = self._run_tool(ACT_ERASE, None, self._timeout_for(options), on_progress, "擦除")
             self._tick(on_progress, 40, f"写入固件 {firmware['name']}")
-            log_tail = self._run_tool(ACT_PROGRAM, firmware["path"], self._timeout_for(options), on_progress, "烧录")
+            log_tail, log_file = self._run_tool(ACT_PROGRAM, firmware["path"], self._timeout_for(options), on_progress, "烧录")
             message = f"峰岹 ForgeWriter 烧录完成：{firmware['name']} v{firmware['version']}"
             if options["verify"]:
                 self._tick(on_progress, 80, "校验")
-                verify_tail = self._run_tool(ACT_VERIFY, firmware["path"], self._timeout_for(options), on_progress, "校验")
+                verify_tail, verify_log = self._run_tool(ACT_VERIFY, firmware["path"], self._timeout_for(options), on_progress, "校验")
                 details["verified"] = True
                 log_tail = verify_tail or log_tail
+                log_file = verify_log or log_file
             else:
                 message += "（未校验）"
             if not options["reset"]:
@@ -212,6 +238,8 @@ class ForgeWriterFlasher(BaseFlasher):
                 details["reset_note"] = "ForgeWriter 不支持烧录后不复位，reset=false 已忽略"
             if log_tail:
                 details["log_tail"] = log_tail
+            if log_file:
+                details["log_file"] = log_file
             self._tick(on_progress, 100, "完成")
             return {
                 "ok": True,
@@ -240,11 +268,15 @@ class ForgeWriterFlasher(BaseFlasher):
 class ForgeExitError(FlashError):
     """带退出码与日志尾部的 ForgeWriter 失败：调用方（留痕）可取 details。"""
 
-    def __init__(self, message: str, exit_code: int, duration_ms: int, log_tail: str):
+    def __init__(self, message: str, exit_code: int, duration_ms: int, log_tail: str,
+                 log_file: str = ""):
         details: dict[str, Any] = {"returncode": exit_code}
         if log_tail:
             details["log_tail"] = log_tail
+        if log_file:
+            details["log_file"] = log_file
         super().__init__(message, details=details)
         self.exit_code = exit_code
         self.duration_ms = duration_ms
         self.log_tail = log_tail
+        self.log_file = log_file

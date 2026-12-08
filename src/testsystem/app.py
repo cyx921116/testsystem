@@ -313,6 +313,7 @@ class SettingsPayload(BaseModel):
     max_parallel_tests: int | None = Field(default=None, ge=1, le=32)
     auto_start: bool | None = None
     flash_job_parallel: int | None = Field(default=None, ge=1, le=16)
+    flash_stall_timeout_s: int | None = Field(default=None, ge=30, le=3600)
     aging_keep_days: int | None = Field(default=None, ge=0, le=3650)
     auto_backup: bool | None = None
     backup_interval_hours: int | None = Field(default=None, ge=1, le=720)

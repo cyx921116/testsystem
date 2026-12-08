@@ -47,6 +47,8 @@ export interface StationSettings {
   max_parallel_tests?: number;
   /** 烧录台并行上限：同时执行的手动烧录任务数 */
   flash_job_parallel?: number;
+  /** 烧录卡死判定：连续多少秒没有进度就断开烧录器并判失败 */
+  flash_stall_timeout_s?: number;
   auto_upload: boolean;
   /** 扫码即测：扫码预检通过后自动开始测试 */
   auto_start?: boolean;

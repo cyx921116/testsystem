@@ -170,3 +170,75 @@ def test_fail_summarizes_multiline_message(env):
     assert "\n" not in job["message"]
     assert "boom happened" in job["message"]
     assert "boom happened" in job["details"]["log_tail"]
+
+
+def test_stalled_backend_is_failed_by_watchdog(env, monkeypatch):
+    """厂商库/工具卡死（长时间没有进度回调）：看门狗断开烧录器并把任务判失败，不留 RUNNING。"""
+    import testsystem.flash_jobs as flash_jobs_module
+
+    class HangingFlasher:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def flash(self, request, on_progress=None):
+            if on_progress:
+                on_progress(10, "开始烧录")  # 只有最开始一次进度，之后卡住
+            time.sleep(5)
+            return {}
+
+        def close(self) -> None:
+            self.closed = True
+
+        def resource_keys(self) -> list[str]:
+            return []
+
+    monkeypatch.setattr(flash_jobs_module, "create_flasher", lambda backend, config: HangingFlasher())
+    monkeypatch.setattr(flash_jobs_module, "_MIN_STALL_SECONDS", 0.3)
+    env._db.save_setting("flash_stall_timeout_s", 0.3)
+
+    started = time.monotonic()
+    jobs = env.submit([{"profile": "default", "firmware": "app_v9.9.9.bin", "sn": "SN-HANG", "target": ""}],
+                      "STATION-1", "op")
+    job = wait_finished(env, jobs[0]["id"], timeout=12)
+    assert job["status"] == "FAIL"
+    assert "卡死" in job["message"]
+    assert time.monotonic() - started < 8
+
+
+def test_stuck_flash_fails_and_late_progress_cannot_overwrite(env, monkeypatch):
+    """工具卡死：卡死检测判 FAIL + 留一条失败记录；之后迟到的进度不能把状态/消息改回去。"""
+    import testsystem.flash_jobs as flash_jobs_module
+
+    class HangingFlasher:
+        def flash(self, request, on_progress=None):
+            time.sleep(5)
+            if on_progress:
+                on_progress(90, "迟到的进度")  # 卡死判定后子线程苏醒：不能覆盖 FAIL
+            return {"ok": True, "backend": "simulator", "firmware": {}, "message": "迟到的成功",
+                    "details": {}, "duration_ms": 5000, "finished_at": "2026-12-08T00:00:00Z"}
+
+        def close(self):
+            pass
+
+        def resource_keys(self):
+            return []
+
+    env._db.save_setting("flasher_profiles", {
+        "default": "卡死",
+        "profiles": [{"name": "卡死", "backend": "simulator", "config": {}}],
+    })
+    env._db.save_setting("flash_stall_timeout_s", 1)
+    monkeypatch.setattr(flash_jobs_module, "_MIN_STALL_SECONDS", 1.0)
+    monkeypatch.setattr(flash_jobs_module, "create_flasher", lambda backend, config: HangingFlasher())
+
+    jobs = env.submit([{"profile": "卡死", "firmware": "app_v9.9.9.bin", "sn": "SN-STUCK", "target": ""}], "STATION-1", "op")
+    job = wait_finished(env, jobs[0]["id"], timeout=20)
+    assert job["status"] == "FAIL"
+    assert "卡死" in job["message"]
+
+    time.sleep(6)  # 等卡住的子线程苏醒并尝试写进度/成功结果
+    after = env.get(jobs[0]["id"])
+    assert after["status"] == "FAIL"
+    assert "卡死" in after["message"]  # 迟到进度没有覆盖收尾消息
+    record = env._db.one("SELECT ok FROM flash_records WHERE sn = 'SN-STUCK'")
+    assert record is not None and record["ok"] == 0
