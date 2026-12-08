@@ -5,7 +5,7 @@
     uv run --extra hardware --with pyinstaller python packaging/build.py --allow-stale-frontend   # 前端源码比构建产物新时也照常打包
     uv run --extra hardware --with pyinstaller python packaging/build.py --skip-build             # 不重新打包，只把已有的 dist/testsystem 组装成发布包
     uv run --extra hardware --with pyinstaller python packaging/build.py --with-data              # 把 src/data（数据库+固件仓）装进发布包
-    uv run --extra hardware --with pyinstaller python packaging/build.py --data-dir D:\path\data     # 指定现网数据目录（隐含 --with-data）
+    uv run --extra hardware --with pyinstaller python packaging/build.py --data-dir D:/path/data      # 指定现网数据目录（隐含 --with-data）
 
 --extra hardware 不能省：发布包要带上全部硬件驱动（串口、CAN、Modbus、蓝牙、MQTT、J-Link），缺了构建脚本会直接报错。
 先构建前端（仓库根目录 npm run build），再运行本脚本。
