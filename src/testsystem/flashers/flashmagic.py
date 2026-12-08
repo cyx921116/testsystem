@@ -13,9 +13,12 @@ tool_path 留空即自动加载）；LPC1768 实测只在 57600 波特率下 aut
 """
 from __future__ import annotations
 
+import contextlib
+import os
 import queue
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -24,7 +27,8 @@ from typing import Any, Callable
 from ..comm_resources import serial_resource_key
 from ..config import vendor_dir
 from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
-                       firmware_address_range, validate_flash_request)
+                       firmware_address_range, firmware_block_count, summarize_tool_error,
+                       validate_flash_request)
 from ..utils import utc_now
 
 #: fm.exe 输出里的关键令牌 → 语义
@@ -96,35 +100,83 @@ def _classify_firmware(path: str | Path, app_base: int) -> tuple[str, tuple[int,
     return "unknown", extent
 
 
-def _progress_from_line(line: str, extent: tuple[int, int] | None) -> tuple[int | None, str] | None:
-    """把 fm.exe 的一行输出翻译成（进度百分比, 阶段说明）；识别不了返回 None。
+#: fm.exe 的烧录/校验块大小（输出行按 0x200 递增）
+FLASH_BLOCK = 0x200
 
-    进度区间：擦除 12–28、烧录 30–85、校验 85–95、校验通过 99。擦除阶段 fm.exe
-    只报“Erasing device...”，没有地址，具体推进靠调用方的心跳按时间慢慢爬。
+
+def _line_event(line: str) -> tuple[str, int | None, str]:
+    """把 fm.exe 的一行输出解析成（类型, 数值, 阶段说明）。
+
+    类型：program / verify（数值=块地址）、erase_device、erase_sector（数值=扇区号）、
+    verified。进度不在这里算——调用方按「已完成块数 / 总块数」计算，与 fm.exe 的输出
+    顺序无关（真机实测应用固件是从高地址往低地址烧的，按地址比例会一开始就冲到 90%）。
     """
     if SUCCESS_TOKEN in line:
-        return 99, "校验通过"
+        return "verified", None, "校验通过"
     match = _ADDRESS_LINE.search(line)
     if match:
         kind, address_text = match.group(1), match.group(2)
         address = int(address_text, 16)
-        fraction = None
-        if extent is not None:
-            low, high = extent
-            fraction = min(1.0, max(0.0, (address - low) / (high - low)))
         if kind == "Verifying":
-            percent = 85 + 10 * fraction if fraction is not None else 88
-            return int(percent), f"校验 {address:#010x}"
-        percent = 30 + 55 * fraction if fraction is not None else 40
-        return int(percent), f"烧录 {address:#010x}"
+            return "verify", address, f"校验 {address:#010x}"
+        return "program", address, f"烧录 {address:#010x}"
     if "Erasing device" in line:
-        return 12, "擦除整片"
+        return "erase_device", None, "擦除整片"
     erase = _ERASE_LINE.search(line)
     if erase:
-        # 扇区号近似换算进度（LPC1768 共 30 个扇区；别的器件扇区更少，封顶 28%）
         sector = int(erase.group(1))
-        return 12 + min(16, sector * 0.5), f"擦除扇区 {sector}"
-    return None
+        return "erase_sector", sector, f"擦除扇区 {sector}"
+    return "", None, ""
+
+
+def _hex_bytes(path: Path, start: int, length: int) -> bytes | None:
+    """从 Intel HEX 文件里取出 [start, start+length) 的字节；缺失返回 None。"""
+    if not path.is_file():
+        return None
+    memory: dict[int, int] = {}
+    base = 0
+    for raw in path.read_text(encoding="ascii", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line.startswith(":"):
+            continue
+        try:
+            payload = bytes.fromhex(line[1:])
+        except ValueError:
+            return None
+        if len(payload) < 5:
+            return None
+        count = payload[0]
+        offset = (payload[1] << 8) | payload[2]
+        record_type = payload[3]
+        if record_type == 0:
+            for index in range(count):
+                memory[base + offset + index] = payload[4 + index]
+        elif record_type == 2 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 4
+        elif record_type == 4 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 16
+        elif record_type == 1:
+            break
+    if any(address not in memory for address in range(start, start + length)):
+        return None
+    return bytes(memory[address] for address in range(start, start + length))
+
+
+def _vector_table_problem(table: bytes | None, flash_size_kb: int) -> str:
+    """检查 0x0 处的 Cortex-M 向量表；正常返回空串，异常返回可读原因。"""
+    if table is None or len(table) < 8:
+        return "读不到 0x0 处的向量表"
+    if all(byte == 0xFF for byte in table) or all(byte == 0 for byte in table):
+        return "0x0 处为空（引导程序缺失？）"
+    stack = int.from_bytes(table[0:4], "little")
+    reset = int.from_bytes(table[4:8], "little")
+    if reset & 1 != 1:
+        return f"复位向量 0x{reset:08X} 不是 Thumb 地址"
+    if reset >= flash_size_kb * 1024:
+        return f"复位向量 0x{reset:08X} 超出 Flash 范围（{flash_size_kb} KB）"
+    if not 0x10000000 <= stack < 0x10010000:
+        return f"初始栈指针 0x{stack:08X} 不像 LPC 的 SRAM（板子可能没起来）"
+    return ""
 
 
 #: fm.exe 启动时的横幅/驱动清单行（失败消息里不展示）
@@ -280,6 +332,34 @@ class FlashMagicFlasher(BaseFlasher):
                 raise FlashError(f"app_base_address 不是合法数字：{text}") from exc
         return DEFAULT_APP_BASE
 
+    def _check_vector_table(self, tool: Path, timeout_s: float) -> str:
+        """读回 0x0–0x8 的向量表做设备级校验；正常返回空串，异常返回原因。"""
+        device = str(self.config.get("device") or "LPC1768").strip() or "LPC1768"
+        serialport = str(self.config.get("serialport") or "").strip()
+        baudrate = str(self.config.get("baudrate", 57600)).strip() or "57600"
+        flash_size_kb = int(self.config.get("flash_size_kb", 512) or 512)
+        for path in list(Path(tempfile.gettempdir()).glob("fm_vector_*.hex")):
+            with contextlib.suppress(OSError):
+                path.unlink()
+        fd, raw_path = tempfile.mkstemp(prefix="fm_vector_", suffix=".hex")
+        os.close(fd)
+        path = Path(raw_path)
+        line = (f'"{tool}" --device "{device}" --serialport "{serialport}" --baudrate {baudrate} '
+                f'--hardwareispentry --read="0x0,0x3FF,{path}"')  # LPC ISP 读太小的区间会报传输错误，按 1KB 读
+        try:
+            returncode, output, timed_out, _elapsed = _run_streaming(
+                line, timeout_s=timeout_s, cwd=str(tool.parent)
+            )
+            if timed_out or returncode != 0:
+                summary = summarize_tool_error(output) or "读回失败"
+                return f"读回 0x0 失败（{summary}）"
+            return _vector_table_problem(_hex_bytes(path, 0, 8), flash_size_kb)
+        except OSError as exc:
+            return f"读回 0x0 失败（{exc}）"
+        finally:
+            with contextlib.suppress(OSError):
+                path.unlink()
+
     def _command_line(self, firmware_path: str | None, erase: bool = False) -> str:
         """拼 Flash Magic 命令行：擦除 → 烧录 → 校验一个固件。
 
@@ -340,21 +420,40 @@ class FlashMagicFlasher(BaseFlasher):
         line = self._command_line(main_path, erase=full_erase)
         timeout_ms = int(options.get("timeout_ms") or self.config.get("timeout_ms", 300000))
         timeout_s = max(1, timeout_ms) / 1000
-        extent = _firmware_extent(Path(main_path))
+        total_blocks = firmware_block_count(Path(main_path), FLASH_BLOCK)
+        program_blocks: set[int] = set()
+        verify_blocks: set[int] = set()
         state = {"progress": 10, "label": "连接"}
 
         def tick(percent: float | None, label: str | None = None) -> None:
-            # 进度只增不减（烧录/校验的地址整体递增，但填充分区可能回跳）
+            # 进度只增不减：擦除/烧录/校验各自阶段内按已完成块数推进
             if percent is not None:
                 state["progress"] = max(state["progress"], min(99, int(percent)))
             if label:
                 state["label"] = label
             self._tick(on_progress, state["progress"], f"Flash Magic：{state['label']}")
 
+        def block_percent(seen: set[int], base: int, span: int, fallback: int) -> int:
+            if total_blocks <= 0:
+                return fallback
+            return base + int(span * min(1.0, len(seen) / total_blocks))
+
         def handle_line(raw: str) -> None:
-            parsed = _progress_from_line(raw.strip(), extent)
-            if parsed and parsed[1]:
-                tick(parsed[0], parsed[1])
+            kind, value, label = _line_event(raw.strip())
+            if not label:
+                return
+            if kind == "program" and value is not None:
+                program_blocks.add(value // FLASH_BLOCK)
+                tick(block_percent(program_blocks, 30, 55, 40), label)
+            elif kind == "verify" and value is not None:
+                verify_blocks.add(value // FLASH_BLOCK)
+                tick(block_percent(verify_blocks, 85, 10, 88), label)
+            elif kind == "erase_device":
+                tick(12, label)
+            elif kind == "erase_sector" and value is not None:
+                tick(12 + min(16, value * 0.5), label)
+            elif kind == "verified":
+                tick(99, label)
 
         def heartbeat(elapsed: float) -> None:
             # 擦除整片是 fm.exe 最长的阶段且没有细分输出：按时间缓慢推进 12%→28%
@@ -400,6 +499,19 @@ class FlashMagicFlasher(BaseFlasher):
             failure_details["returncode"] = returncode
             failure_details["log_tail"] = output.strip()[-2000:] or "无输出"
             raise FlashError(message, details=failure_details)
+        # 文件级校验（RESULT: File verified）只证明写进去的内容等于文件；再读回 0x0 的
+        # 向量表做设备级校验，能抓住「应用烧了但引导程序是空的，板子根本不会启动」。
+        if bool(self.config.get("verify_device", True)):
+            tick(None, "设备校验：读回 0x0 向量表")
+            problem = self._check_vector_table(tool, min(timeout_s, 60.0))
+            if problem:
+                details["bootloader_present"] = False
+                raise FlashError(
+                    f"文件已写入并校验，但设备校验未通过：{problem}——板子可能无法启动；"
+                    "请先烧录引导程序（bootloader）再烧应用，或确认通道是全片擦除后把两半都烧回去",
+                    details={**details, "log_tail": (details.get("log_tail") or "")},
+                )
+            details["bootloader_present"] = True
         if options.get("reset") is False:
             details["reset_note"] = "Flash Magic 烧录完成后芯片自动复位运行，reset=false 已忽略"
         self._tick(on_progress, 100, "完成")

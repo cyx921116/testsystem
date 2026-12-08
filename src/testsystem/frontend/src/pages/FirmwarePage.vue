@@ -52,6 +52,8 @@ const BACKEND_FIELDS: Record<string, BackendField[]> = {
       help: "Flash Magic 器件名，如 LPC1768 / LPC1769（--device 参数）" },
     { key: "tool_path", label: "fm.exe 路径（可选）", type: "text", advanced: true,
       placeholder: "留空 = 用程序自带的 vendor/flash_magic 工具" },
+    { key: "verify_device", label: "烧录后读回向量表校验（设备级）", type: "checkbox", default: true, advanced: true,
+      help: "文件校验后再读回 0x0 的向量表：引导程序缺失/空片/复位向量异常会判失败，避免「显示成功但板子不启动」" },
     { key: "full_erase", label: "整片擦除（--erasedevice）", type: "checkbox", default: false, advanced: true,
       help: "默认只擦固件覆盖的扇区：烧应用保留引导程序、烧引导程序保留应用，两者可以分别选、分别烧。勾选后整片擦除（两半都清空，之后要按顺序分别烧）" },
     { key: "timeout_ms", label: "超时 ms（整片擦除+烧录+校验）", type: "number", default: 300000, advanced: true },

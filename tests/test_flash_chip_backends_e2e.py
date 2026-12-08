@@ -138,6 +138,10 @@ def test_lpc_flashmagic_through_flash_bench(chip_env, monkeypatch):
     calls: list[str] = []
 
     def fake_stream(command, timeout_s, cwd, on_line=None, on_heartbeat=None):
+        if "--read=" in command:
+            _, _, raw_path = command.split('--read="', 1)[1].rsplit('"', 1)[0].split(",", 2)
+            Path(raw_path).write_text(":08000000008000100120000000\n:00000001FF\n", encoding="ascii")
+            return 0, "RESULT: Read completed", False, 0.05
         calls.append(command)
         if on_line:
             on_line("STATUS: Erasing device...\n")
@@ -200,6 +204,10 @@ def test_chips_run_in_parallel_across_channels(chip_env, monkeypatch):
     import testsystem.flashers.flashmagic as flashmagic_module
 
     def fake_stream(command, timeout_s, cwd, on_line=None, on_heartbeat=None):
+        if "--read=" in command:
+            _, _, raw_path = command.split('--read="', 1)[1].rsplit('"', 1)[0].split(",", 2)
+            Path(raw_path).write_text(":08000000008000100120000000\n:00000001FF\n", encoding="ascii")
+            return 0, "RESULT: Read completed", False, 0.05
         if on_line:
             on_line("STATUS: Erasing device...\n")
             on_line("RESULT: File verified\n")

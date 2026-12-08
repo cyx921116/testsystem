@@ -50,20 +50,37 @@ def fm_exe(tmp_path):
     return tool
 
 
+#: 正常的 LPC1768 向量表：SP=0x10008000、复位向量=0x00002001（Thumb）
+VECTOR_TABLE = bytes.fromhex("0080001001200000")
+
+
 class FakeStream:
-    """替身 _run_streaming：回放输出行/心跳，记录命令行与工作目录。"""
+    """替身 _run_streaming：回放输出行/心跳，记录命令行与工作目录。
+
+    --read 读回命令单独处理：按 ``vector_table`` 写一个最小的 Intel HEX 结果文件，
+    让烧录后的设备向量表校验能拿到数据；烧录/读回命令分别记在 calls / read_calls。
+    """
 
     def __init__(self, returncode: int = 0, output: str = FM_OK, timed_out: bool = False,
-                 heartbeats: tuple[float, ...] = ()):
+                 heartbeats: tuple[float, ...] = (), vector_table: bytes | None = VECTOR_TABLE):
         self.returncode = returncode
         self.output = output
         self.timed_out = timed_out
         self.heartbeats = heartbeats
+        self.vector_table = vector_table
         self.calls: list[str] = []
+        self.read_calls: list[str] = []
         self.cwds: list[str] = []
         self.timeouts: list[float] = []
 
     def __call__(self, command: str, timeout_s: float, cwd: str, on_line=None, on_heartbeat=None):
+        if "--read=" in command:
+            self.read_calls.append(command)
+            _, _, raw_path = command.split('--read="', 1)[1].rsplit('"', 1)[0].split(",", 2)
+            table = self.vector_table
+            data_hex = table.hex().upper() if table else ""
+            Path(raw_path).write_text(f":08{0:04X}00{data_hex}00\n:00000001FF\n", encoding="ascii")
+            return 0, "RESULT: Read completed", False, 0.05
         self.calls.append(command)
         self.cwds.append(cwd)
         self.timeouts.append(timeout_s)
@@ -124,6 +141,9 @@ def test_full_flash_flow(firmware_repo, fm_exe, monkeypatch):
     assert fake.cwds[0] == str(fm_exe.parent)
     assert result["details"]["device"] == "LPC1768"
     assert result["details"]["serialport"] == "COM3"
+    # 烧录后读回 0x0 向量表做设备级校验
+    assert result["details"]["bootloader_present"] is True
+    assert len(fake.read_calls) == 1 and "--read=" in fake.read_calls[0]
     # 进度：开始 10%，中间按擦除/烧录/校验地址推进，最后 100%
     percents = [percent for percent, _ in ticks]
     assert percents[0] == 10 and percents[-1] == 100
@@ -132,20 +152,52 @@ def test_full_flash_flow(firmware_repo, fm_exe, monkeypatch):
     assert "擦除整片" in labels and "烧录" in labels and "校验" in labels
 
 
-def test_progress_from_line():
-    extent = (0, 0x10000)
-    assert flashmagic._progress_from_line("STATUS: Erasing device...", extent) == (12, "擦除整片")
-    percent, label = flashmagic._progress_from_line("STATUS: Erasing sector 3...", extent)
-    assert 12 <= percent <= 28 and label == "擦除扇区 3"
-    percent, label = flashmagic._progress_from_line("STATUS: Programming 0x00008000...", extent)
-    assert 50 <= percent <= 60 and label.startswith("烧录")  # 30 + 55 * 0.5
-    percent, label = flashmagic._progress_from_line("STATUS: Verifying 0x00008000...", extent)
-    assert 85 <= percent <= 95 and label.startswith("校验")
-    assert flashmagic._progress_from_line("RESULT: File verified", extent)[0] == 99
-    assert flashmagic._progress_from_line("STATUS: Connecting to LPC1768 on COM3...", extent) is None
-    # 没有地址范围（.bin 或解析失败）：退回按阶段取值
-    assert flashmagic._progress_from_line("STATUS: Programming 0x00008000...", None)[0] == 40
-    assert flashmagic._progress_from_line("STATUS: Verifying 0x00008000...", None)[0] == 88
+def test_line_event_parsing():
+    assert flashmagic._line_event("STATUS: Erasing device...") == ("erase_device", None, "擦除整片")
+    assert flashmagic._line_event("STATUS: Erasing sector 3...") == ("erase_sector", 3, "擦除扇区 3")
+    kind, address, label = flashmagic._line_event("STATUS: Programming 0x00008000...")
+    assert kind == "program" and address == 0x8000 and label.startswith("烧录")
+    kind, address, label = flashmagic._line_event("STATUS: Verifying 0x00008000...")
+    assert kind == "verify" and address == 0x8000 and label.startswith("校验")
+    assert flashmagic._line_event("RESULT: File verified")[0] == "verified"
+    assert flashmagic._line_event("STATUS: Connecting to LPC1768 on COM3...") == ("", None, "")
+
+
+def test_firmware_block_count(tmp_path):
+    """块数按实际覆盖的 512 字节块统计（与地址顺序无关）。"""
+    from testsystem.flasher import firmware_block_count
+
+    path = tmp_path / "fw.hex"
+    path.write_text(
+        ":100000000102030405060708090A0B0C0D0E0F1000\n"
+        ":10080000112233445566778899AABBCCDDEEFF0000\n"
+        ":00000001FF\n",
+        encoding="ascii",
+    )
+    assert firmware_block_count(path) == 2  # 0x0 与 0x800 各一块
+    binary = tmp_path / "fw.bin"
+    binary.write_bytes(b"\x00" * 1024)
+    assert firmware_block_count(binary) == 2
+
+
+def test_progress_uses_block_count_not_address_order(firmware_repo, fm_exe, monkeypatch):
+    """fm.exe 从高地址往低地址烧时，进度应随已完成块数推进，而不是一开始就跳到 90%。"""
+    output = (
+        "STATUS: Programming 0x00000800...\n"
+        "STATUS: Programming 0x00000000...\n"
+        "STATUS: Verifying 0x00000800...\n"
+        "STATUS: Verifying 0x00000000...\n"
+        "RESULT: File verified\n"
+    )
+    fake = FakeStream(output=output)
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    ticks: list[tuple[int, str]] = []
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}},
+                  on_progress=lambda percent, message: ticks.append((percent, message)))
+    program_ticks = [percent for percent, message in ticks if message.startswith("Flash Magic：烧录")]
+    assert program_ticks and program_ticks[0] < 60  # 旧算法对 0x800 会直接算成 ~84%
+    assert program_ticks == sorted(program_ticks)
 
 
 def test_firmware_extent(tmp_path):
@@ -176,7 +228,8 @@ def test_erase_heartbeat_creeps_progress(firmware_repo, fm_exe, monkeypatch):
 
     monkeypatch.setattr(flashmagic, "_run_streaming", fake_stream)
     ticks: list[tuple[int, str]] = []
-    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    # 这个用例只测擦除心跳：读回校验用不着，关掉避免额外命令
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3", "verify_device": False})
     flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}},
                   on_progress=lambda percent, message: ticks.append((percent, message)))
     messages = " ".join(message for _, message in ticks)
@@ -453,3 +506,32 @@ def test_app_without_bootloader_never_full_erases(firmware_repo, tmp_path, fm_ex
     assert "--eraseneeded=" in fake.calls[0]
     assert result["details"]["erase"] == "needed"
     assert "erase_note" in result["details"]  # 请求里的 erase 被忽略时记录说明
+
+def test_device_vector_check_catches_blank_bootloader(firmware_repo, tmp_path, fm_exe, monkeypatch):
+    """文件校验通过但 0x0 是空的（引导程序缺失）：必须判失败，不能显示成功。"""
+    _register_hex(tmp_path, "lpc1768_app.hex", 0x4000)
+    fake = FakeStream(vector_table=b"\xff" * 8)
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    with pytest.raises(FlashError, match="引导程序缺失") as excinfo:
+        flasher.flash({"firmware": "lpc1768_app.hex", "sn": "", "options": {}})
+    assert "文件已写入并校验" in str(excinfo.value)
+    assert excinfo.value.details["bootloader_present"] is False
+
+
+def test_device_vector_check_can_be_disabled(firmware_repo, fm_exe, monkeypatch):
+    fake = FakeStream(vector_table=None)  # 一旦读回就会失败
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3", "verify_device": False})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert result["ok"] is True
+    assert fake.read_calls == []
+
+
+def test_vector_table_problem_rules():
+    good = bytes.fromhex("0080001001200000")
+    assert flashmagic._vector_table_problem(good, 512) == ""
+    assert "为空" in flashmagic._vector_table_problem(b"\xff" * 8, 512)
+    assert "Thumb" in flashmagic._vector_table_problem(bytes.fromhex("0080001000200000"), 512)
+    assert "超出 Flash" in flashmagic._vector_table_problem(bytes.fromhex("0080001001000C00"), 512)
+    assert "SRAM" in flashmagic._vector_table_problem(bytes.fromhex("0000000001200000"), 512)

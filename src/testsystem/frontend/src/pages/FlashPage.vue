@@ -88,6 +88,23 @@ function firmwareOptionLabel(item: FirmwareItem): string {
   return `v${item.version} · ${item.name}${role ? `（${role}）` : ""}`;
 }
 
+/** 毫秒 → 「1分25秒」；不足一分钟显示秒。 */
+function durationText(ms?: number | null): string {
+  const total = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return minutes ? `${minutes}分${String(seconds).padStart(2, "0")}秒` : `${seconds}秒`;
+}
+
+/** 任务已用时：从提交时间算到完成（或现在），页面轮询刷新时自动走秒。 */
+function elapsedText(job: FlashJob): string {
+  const start = Date.parse(job.finished_at || job.updated_at || job.created_at);
+  const submitted = Date.parse(job.created_at);
+  const from = job.finished_at ? start : Date.now();
+  const base = Number.isNaN(submitted) ? from : submitted;
+  return durationText(from - base);
+}
+
 /** 选中的固件类型说明：只烧这一半、按扇区擦除，不会清掉另一部分。 */
 function roleHint(name: string): string {
   const role = firmwareRoleByName(name);
@@ -303,6 +320,10 @@ function toolOutput(job: FlashJob): string {
               <div class="progress-track" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100">
                 <div class="progress-fill" :style="{ width: `${job.progress}%` }" />
               </div>
+              <div class="job-timer">
+                <span>{{ job.status === "RUNNING" ? "烧录中" : job.status === "QUEUED" ? "排队中" : statusText(job.status) }}</span>
+                <span>已 {{ elapsedText(job) }}</span>
+              </div>
               <div class="job-message" :title="job.message">{{ job.status === "QUEUED" ? "排队等待空闲通道…" : `${job.progress}% · ${job.message || "…"}` }}</div>
               <button v-if="job.status === 'QUEUED'" class="btn btn-small btn-ghost" @click="cancel(job)">取消</button>
             </div>
@@ -336,7 +357,10 @@ function toolOutput(job: FlashJob): string {
                   <span class="result-text" :title="job.message || statusText(job.status)">{{ job.message || statusText(job.status) }}</span>
                   <button v-if="hasDetail(job)" class="btn btn-small btn-ghost result-detail" @click="detailJob = job">详情</button>
                 </td>
-                <td>{{ formatTime(job.finished_at || job.updated_at) }}</td>
+                <td>
+                  <span>{{ formatTime(job.finished_at || job.updated_at) }}</span>
+                  <span v-if="job.details?.duration_ms != null" class="sn-secondary">耗时 {{ durationText(job.details.duration_ms) }}</span>
+                </td>
                 <td><button class="btn btn-small btn-ghost history-delete" title="从历史移除（追溯保留）" @click="removeHistoryRow(job)">删除</button></td>
               </tr>
               <tr v-if="!history.length"><td colspan="8" class="empty-row">还没有完成的烧录任务</td></tr>
@@ -364,6 +388,7 @@ function toolOutput(job: FlashJob): string {
           <div><span class="detail-label">通道</span>{{ detailJob.profile }}（{{ detailJob.backend }}）</div>
           <div><span class="detail-label">SN</span>{{ detailJob.sn || "—" }}<template v-if="detailJob.target"> · {{ detailJob.target }}</template></div>
           <div><span class="detail-label">完成时间</span>{{ formatTime(detailJob.finished_at || detailJob.updated_at) }}</div>
+          <div v-if="detailJob.details?.duration_ms != null"><span class="detail-label">耗时</span>{{ durationText(detailJob.details.duration_ms) }}</div>
         </div>
         <h4 class="detail-heading">结果</h4>
         <p class="detail-message">{{ detailJob.message || statusText(detailJob.status) }}</p>
@@ -391,6 +416,7 @@ function toolOutput(job: FlashJob): string {
 .job-meta { color: var(--text-2); font-size: 12px; }
 .progress-track { height: 7px; border-radius: 999px; background: var(--track, rgba(127, 127, 127, 0.18)); overflow: hidden; }
 .progress-fill { height: 100%; border-radius: 999px; background: var(--running, #2563eb); transition: width 0.4s ease; }
+.job-timer { display: flex; justify-content: space-between; gap: 8px; color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .job-message { color: var(--text-3); font-size: 11.5px; line-height: 1.5; min-height: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .empty-note { margin: 4px 0; color: var(--text-3); font-size: 12.5px; }
 .history-note { padding-top: 8px; }

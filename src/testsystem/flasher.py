@@ -163,6 +163,64 @@ def firmware_address_range(path: str | Path) -> tuple[int, int] | None:
     return extent
 
 
+#: 固件块数缓存（键同地址范围缓存）
+_BLOCK_COUNT_CACHE: dict[tuple[str, int, int], int] = {}
+
+
+def firmware_block_count(path: str | Path, block_size: int = 0x200) -> int:
+    """固件覆盖的烧录块数（默认 512 字节/块），用于按完成块数算烧录进度。
+
+    fm.exe 的 Programming/Verifying 行只给块起始地址，而且**不保证按地址升序**输出；
+    用「地址范围的比例」会把进度算错（实测应用固件会从高地址往低地址走，进度一下子就
+    冲到 90% 然后不动）。按已见块数 / 总块数统计与顺序无关，进度才和实际工作量一致。
+    .bin 没有地址信息，按文件大小估算。
+    """
+    target = Path(path)
+    try:
+        stat = target.stat()
+    except OSError:
+        return 0
+    key = (str(target.resolve()), stat.st_mtime_ns, stat.st_size)
+    if key in _BLOCK_COUNT_CACHE:
+        return _BLOCK_COUNT_CACHE[key]
+    if target.suffix.lower() not in (".hex", ".ihex"):
+        count = (stat.st_size + block_size - 1) // block_size
+        _BLOCK_COUNT_CACHE[key] = count
+        return count
+    try:
+        text = target.read_text(encoding="ascii", errors="ignore")
+    except OSError:
+        return 0
+    base = 0
+    blocks: set[int] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith(":"):
+            continue
+        try:
+            payload = bytes.fromhex(line[1:])
+        except ValueError:
+            return 0
+        if len(payload) < 5:
+            return 0
+        count = payload[0]
+        offset = (payload[1] << 8) | payload[2]
+        record_type = payload[3]
+        if record_type == 0 and count:
+            start = base + offset
+            end = start + count
+            blocks.update(range(start // block_size, (end - 1) // block_size + 1))
+        elif record_type == 2 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 4
+        elif record_type == 4 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 16
+        elif record_type == 1:
+            break
+    result = len(blocks)
+    _BLOCK_COUNT_CACHE[key] = result
+    return result
+
+
 def load_firmware_index() -> list[dict[str, Any]]:
     """读取固件仓清单（firmware.json）；文件不存在视为空仓，格式错误抛 FlashError。"""
     index_path = firmware_dir() / INDEX_FILE
