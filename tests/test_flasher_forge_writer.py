@@ -208,3 +208,24 @@ def test_error_dialog_text_reported(firmware_repo, tool_exe, monkeypatch):
     flasher = ForgeWriterFlasher({"tool_path": str(tool_exe)})
     with pytest.raises(FlashError, match="Read Chip ID Error"):
         flasher.flash({"firmware": "fu6861_v1.0.0.bin", "sn": "", "options": {}})
+
+def test_log_watcher_catches_communication_error(tmp_path):
+    """工具写 Result.log 报通讯错误：监看线程要立刻抓到（真实运行时随后 taskkill 工具）。"""
+    import os
+    import time
+
+    if os.name != "nt":
+        pytest.skip("峰岹工具只在 Windows 上运行")
+    tool = tmp_path / "FTMcuForgeWriter.exe"
+    tool.write_bytes(b"MZ fake")
+    log = tmp_path / "Result.log"
+    log.write_text("", encoding="utf-8")
+    stop, captured = forge_writer._start_log_watcher(tool)
+    try:
+        log.write_text("Failed: USB communication lost\n", encoding="utf-8")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not captured:
+            time.sleep(0.1)
+    finally:
+        stop.set()
+    assert captured and "USB communication lost" in captured[0]

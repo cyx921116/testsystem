@@ -52,6 +52,89 @@ ACT_PROGRAM = 1
 ACT_VERIFY = 2
 
 
+def _ensure_auto_update_disabled() -> bool:
+    """关掉峰岹工具的在线自动更新检查（HKCU 注册表 AutoCheck=0）。
+
+    真机实测每次启动工具都会先访问 developer.fortiortech.com 检查版本；网络不通时
+    界面会停在“擦除中”几十秒到两分半，被误认为烧录卡死。生产环境不应该在烧录时联网
+    升级，这里每次烧录前幂等写成 0（工具自己的更新日志也显示它读这个键）。
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        path = r"Software\FortiorTech\FTMcuForgeWriter\Updater"
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "AutoCheck", 0, winreg.REG_DWORD, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _start_log_watcher(tool: Path) -> tuple[threading.Event, list[str]]:
+    """实时盯工具的错误日志：通讯断开/异常时工具会写 log/ErrInfo.log 或 Result.log。
+
+    一旦发现新的错误内容，立刻 taskkill 工具进程（不用等总超时），把日志原文带回
+    失败消息——这就是“通讯断了直接报错停”，而不是只调用工具干等。
+    """
+    stop = threading.Event()
+    captured: list[str] = []
+    if os.name != "nt":
+        return stop, captured
+    paths = [tool.parent / "log" / "ErrInfo.log", tool.parent / "Result.log"]
+    offsets: dict[Path, int] = {}
+    for path in paths:
+        try:
+            offsets[path] = path.stat().st_size if path.is_file() else 0
+        except OSError:
+            offsets[path] = 0
+    failure_hints = ("failed", "failure", "error", "exception", "失败", "错误", "检测不到", "通讯", "无法连接", "断开")
+
+    def decode(data: bytes) -> str:
+        text = data.decode("utf-8", errors="replace")
+        if "\ufffd" in text:
+            text = data.decode("gbk", errors="replace")
+        return text
+
+    def kill_tool() -> None:
+        with contextlib.suppress(Exception):
+            subprocess.Popen(
+                ["taskkill", "/F", "/IM", tool.name],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).wait(timeout=5)
+
+    def loop() -> None:
+        while not stop.wait(0.5):
+            for path in paths:
+                try:
+                    if not path.is_file():
+                        continue
+                    size = path.stat().st_size
+                    offset = offsets.get(path, 0)
+                    if size <= offset:
+                        continue
+                    with path.open("rb") as handle:
+                        handle.seek(offset)
+                        data = handle.read(size - offset)
+                    offsets[path] = size
+                    text = decode(data).strip()
+                    if not text:
+                        continue
+                    is_error_log = path.name.lower().startswith("errinfo")
+                    lowered = text.lower()
+                    if is_error_log or any(hint in lowered for hint in failure_hints):
+                        captured.append(f"{path.name}：{text[-400:]}")
+                        stop.set()
+                        kill_tool()
+                        return
+                except OSError:
+                    continue
+
+    threading.Thread(target=loop, name="forge-log-watch", daemon=True).start()
+    return stop, captured
+
+
 def _start_dialog_watcher(tool: Path) -> tuple[threading.Event, list[str]]:
     """Windows 上监看峰岹工具的模态错误框并自动点掉。
 
@@ -260,6 +343,7 @@ class ForgeWriterFlasher(BaseFlasher):
 
         threading.Thread(target=heartbeat, name=f"forge-{stage}-beat", daemon=True).start()
         dialog_stop, dialogs = _start_dialog_watcher(tool)
+        log_stop, log_errors = _start_log_watcher(tool)
         try:
             completed = subprocess.run(
                 line,
@@ -273,9 +357,10 @@ class ForgeWriterFlasher(BaseFlasher):
             )
         except subprocess.TimeoutExpired as exc:
             tail = self._log_tail(tool)
-            dialog_note = f"；工具弹窗：{' / '.join(dialogs[-2:])}" if dialogs else ""
+            notes = [*dialogs, *log_errors]
+            dialog_note = f"；工具报错：{' / '.join(notes[-2:])}" if notes else ""
             log_file = save_flash_log(
-                ("\n".join(dialogs) + "\n" + tail) if dialogs else (tail or f"（{stage}超时，工具无输出）"),
+                ("\n".join(notes) + "\n" + tail) if notes else (tail or f"（{stage}超时，工具无输出）"),
                 label,
             )
             raise FlashError(
@@ -287,14 +372,22 @@ class ForgeWriterFlasher(BaseFlasher):
             raise FlashError(f"峰岹烧录工具启动失败：{exc}") from exc
         finally:
             dialog_stop.set()
+            log_stop.set()
             done.set()
         duration = int((time.monotonic() - started) * 1000)
         output = ((completed.stdout or "") + (completed.stderr or "")).strip()
         tail = self._log_tail(tool)
-        dialog_text = "；工具弹窗：" + " / ".join(dialogs[-2:]) if dialogs else ""
-        log_text = "\n".join(filter(None, ["\n".join(dialogs), output, tail]))
+        notes = [*dialogs, *log_errors]
+        dialog_text = "；工具报错：" + " / ".join(notes[-2:]) if notes else ""
+        log_text = "\n".join(filter(None, ["\n".join(notes), output, tail]))
         log_file = save_flash_log(log_text, label) if log_text else ""
         code = completed.returncode & 0xFFFFFFFF  # Windows 退出码按 32 位无符号解读
+        if log_errors and code == 0xFF0000:
+            # 日志已经报了通讯错误，工具却返回成功：不能信
+            raise FlashError(
+                f"峰岹 ForgeWriter {stage}失败：工具日志报错{dialog_text}",
+                details={"log_file": log_file, "log_tail": tail, "stage": stage},
+            )
         if code != 0xFF0000:
             known = EXIT_CODES.get(code)
             hint = known or (f"返回值 0x{code:08X}（0x0000~0xFFFF 为 ReadCrc 的 CRC 值，烧录操作不应返回它）" if code <= 0xFFFF else f"未知返回值 0x{code:08X}")
@@ -331,6 +424,8 @@ class ForgeWriterFlasher(BaseFlasher):
             raise FlashError(f"烧录工具不存在：{tool}")
         self.connected = True
         details: dict[str, Any] = {"chip_index": self._chip_index(), "tool": str(tool), "verified": False}
+        if _ensure_auto_update_disabled():
+            details["auto_update"] = "disabled"
         log_tail = ""
         log_file = ""
         # 整体预算：擦除+烧录+校验三次调用共用 timeout_ms，任何一步卡住都不会无限等
