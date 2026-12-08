@@ -11,6 +11,15 @@ from testsystem.flashers import forge_writer
 from testsystem.flashers.forge_writer import ForgeWriterFlasher
 
 
+@pytest.fixture(autouse=True)
+def fake_adapter(monkeypatch):
+    """单测不依赖真机适配器：默认视作 USB Debug Adapter 在位。"""
+    monkeypatch.setattr(
+        forge_writer, "_present_fortior_devices",
+        lambda vid: {"USB\\VID_1B3F&PID_8000\\fake"},
+    )
+
+
 @pytest.fixture()
 def firmware_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))

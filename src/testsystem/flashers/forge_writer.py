@@ -72,7 +72,59 @@ def _ensure_auto_update_disabled() -> bool:
         return False
 
 
-def _start_log_watcher(tool: Path) -> tuple[threading.Event, list[str]]:
+def _present_fortior_devices(vid: str) -> set[str]:
+    """枚举当前在位的峰岹烧录器 USB 设备（默认 VID_1B3F 的 USB Debug Adapter）。"""
+    if os.name != "nt" or not vid:
+        return set()
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        cfg = ctypes.windll.cfgmgr32
+        size = wintypes.ULONG()
+        # CM_GETIDLIST_FILTER_PRESENT = 0x100：只枚举当前插着的设备
+        if cfg.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), None, 0x100) != 0 or size.value <= 0:
+            return set()
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if cfg.CM_Get_Device_ID_ListW(None, buffer, size.value, 0x100) != 0:
+            return set()
+        wanted = f"VID_{vid}".upper()
+        return {device for device in buffer[:].split("\x00") if wanted in device.upper()}
+    except OSError:
+        return set()
+
+
+def _start_usb_watcher(initial: set[str], vid: str) -> tuple[threading.Event, list[str]]:
+    """烧录期间监看烧录器 USB 设备：适配器被拔掉/掉线就立刻杀掉工具并判失败。
+
+    真机情况：USB 通讯断了以后峰岹工具可能既不写日志也不弹窗、内部一直重试，光看日志
+    看不出来；这里按设备实例 ID 每秒对比，设备消失就 taskkill，任务马上 FAIL。
+    """
+    stop = threading.Event()
+    captured: list[str] = []
+    if os.name != "nt" or not initial:
+        return stop, captured
+
+    def loop() -> None:
+        while not stop.wait(1.0):
+            current = _present_fortior_devices(vid)
+            # 只要还有峰岹设备在位就不算断（工具工作期间可能换 PID 重新枚举）；
+            # 全部消失才判定适配器被拔掉
+            if not current:
+                captured.append("烧录器已从系统移除（USB VID_%s 设备全部消失）" % vid)
+                stop.set()
+                with contextlib.suppress(Exception):
+                    subprocess.Popen(
+                        ["taskkill", "/F", "/IM", "FTMcuForgeWriter.exe"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    ).wait(timeout=5)
+                return
+
+    threading.Thread(target=loop, name="forge-usb-watch", daemon=True).start()
+    return stop, captured
+
+
+def _start_log_watcher(tool: Path, stall_seconds: float = 60.0) -> tuple[threading.Event, list[str]]:
     """实时盯工具的错误日志：通讯断开/异常时工具会写 log/ErrInfo.log 或 Result.log。
 
     一旦发现新的错误内容，立刻 taskkill 工具进程（不用等总超时），把日志原文带回
@@ -84,6 +136,7 @@ def _start_log_watcher(tool: Path) -> tuple[threading.Event, list[str]]:
         return stop, captured
     paths = [tool.parent / "log" / "ErrInfo.log", tool.parent / "Result.log"]
     offsets: dict[Path, int] = {}
+    last_activity = time.monotonic()
     for path in paths:
         try:
             offsets[path] = path.stat().st_size if path.is_file() else 0
@@ -105,7 +158,14 @@ def _start_log_watcher(tool: Path) -> tuple[threading.Event, list[str]]:
             ).wait(timeout=5)
 
     def loop() -> None:
+        nonlocal last_activity
         while not stop.wait(0.5):
+            now = time.monotonic()
+            if stall_seconds > 0 and now - last_activity > stall_seconds:
+                captured.append(f"工具 {int(stall_seconds)} 秒没有任何日志/弹窗活动，判定通讯中断")
+                stop.set()
+                kill_tool()
+                return
             for path in paths:
                 try:
                     if not path.is_file():
@@ -118,6 +178,7 @@ def _start_log_watcher(tool: Path) -> tuple[threading.Event, list[str]]:
                         handle.seek(offset)
                         data = handle.read(size - offset)
                     offsets[path] = size
+                    last_activity = time.monotonic()
                     text = decode(data).strip()
                     if not text:
                         continue
@@ -342,8 +403,16 @@ class ForgeWriterFlasher(BaseFlasher):
                 self._tick(on_progress, stage_percent, f"{stage}中… 已 {int(time.monotonic() - started)} 秒")
 
         threading.Thread(target=heartbeat, name=f"forge-{stage}-beat", daemon=True).start()
+        vid = str(self.config.get("usb_vid") or "1B3F").strip().upper()
+        initial_devices = _present_fortior_devices(vid) if self.config.get("usb_check", True) else set()
+        if self.config.get("usb_check", True) and not initial_devices:
+            raise FlashError(
+                f"未检测到峰岹烧录器（USB VID_{vid}）——USB Debug Adapter 没插好、被拔出或驱动异常"
+            )
+        stall_seconds = float(self.config.get("tool_stall_s", 60) or 0)
         dialog_stop, dialogs = _start_dialog_watcher(tool)
-        log_stop, log_errors = _start_log_watcher(tool)
+        log_stop, log_errors = _start_log_watcher(tool, stall_seconds)
+        usb_stop, usb_events = _start_usb_watcher(initial_devices, vid)
         try:
             completed = subprocess.run(
                 line,
@@ -357,7 +426,7 @@ class ForgeWriterFlasher(BaseFlasher):
             )
         except subprocess.TimeoutExpired as exc:
             tail = self._log_tail(tool)
-            notes = [*dialogs, *log_errors]
+            notes = [*dialogs, *log_errors, *usb_events]
             dialog_note = f"；工具报错：{' / '.join(notes[-2:])}" if notes else ""
             log_file = save_flash_log(
                 ("\n".join(notes) + "\n" + tail) if notes else (tail or f"（{stage}超时，工具无输出）"),
@@ -373,15 +442,21 @@ class ForgeWriterFlasher(BaseFlasher):
         finally:
             dialog_stop.set()
             log_stop.set()
+            usb_stop.set()
             done.set()
         duration = int((time.monotonic() - started) * 1000)
         output = ((completed.stdout or "") + (completed.stderr or "")).strip()
         tail = self._log_tail(tool)
-        notes = [*dialogs, *log_errors]
+        notes = [*dialogs, *log_errors, *usb_events]
         dialog_text = "；工具报错：" + " / ".join(notes[-2:]) if notes else ""
         log_text = "\n".join(filter(None, ["\n".join(notes), output, tail]))
         log_file = save_flash_log(log_text, label) if log_text else ""
         code = completed.returncode & 0xFFFFFFFF  # Windows 退出码按 32 位无符号解读
+        if usb_events:
+            raise FlashError(
+                f"峰岹 ForgeWriter {stage}失败：{usb_events[-1]}（工具已终止，检查适配器连接后重试）",
+                details={"log_file": log_file, "log_tail": tail, "stage": stage},
+            )
         if log_errors and code == 0xFF0000:
             # 日志已经报了通讯错误，工具却返回成功：不能信
             raise FlashError(

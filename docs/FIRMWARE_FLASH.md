@@ -247,7 +247,7 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 
 **自动更新检查会拖慢启动**：工具每次启动都会访问 `developer.fortiortech.com` 检查版本，网络不通时卡几十秒到两分半（日志 `updater_log.txt` 可见），表现为“擦除中”长时间不动。本系统每次烧录前会把 `HKCU\Software\FortiorTech\FTMcuForgeWriter\Updater\AutoCheck` 幂等写成 0，生产烧录不再联网升级。
 
-**通讯中断实时处理**：烧录期间有两个监看线程——① 工具的 Windows 弹窗（`Identify Chip`、`Read Chip ID Error` 等）自动抓文字并点“确定”；② 工具的 `log/ErrInfo.log` 与 `Result.log`，一出现 exception/失败/通讯断开等新内容就立即 `taskkill` 工具，任务马上判失败并带上日志原文——不用等总超时。工具返回成功但日志有报错时也按失败处理。
+**通讯中断实时处理**：烧录期间有三层监看——① 工具的 Windows 弹窗（`Identify Chip`、`Read Chip ID Error` 等）自动抓文字并点“确定”；② 工具的 `log/ErrInfo.log` 与 `Result.log`，一出现 exception/失败/通讯断开等新内容就立即 `taskkill` 工具；③ 用 `CM_Get_Device_ID_List` 每秒枚举峰岹烧录器 USB 设备（`usb_vid`，默认 `VID_1B3F`），适配器被拔掉/掉线立刻 taskkill；另外 `tool_stall_s`（默认 60 秒，0=关）内没有任何日志/弹窗活动也判通讯中断。任务马上判失败并带上日志原文——不用等总超时。工具返回成功但日志有报错时也按失败处理。开始烧录前如果枚举不到适配器会直接失败（不会白跑一次工具）。
 
 封装峰岹官方烧录工具 `FTMcuForgeWriter.exe` 的静默命令行模式（操作说明 V1.7 §4.1）：`-q` 不出界面、`-auto` 自动执行、`-exit` 结束自动退出，`-act0/1/2` 对应界面上的 Erase/Program/Verify。硬件是「MCU USB Debug Adapter」USB 仿真器（FICEK/FICED/VDD/GND 四线接目标板，VDD 接目标板 VDD5——注意仿真器 VDD 输出 4.5~5.5V，**不能接 MCU 的 VCC**，否则烧毁仿真器）。
 

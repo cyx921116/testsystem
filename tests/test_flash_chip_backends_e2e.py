@@ -120,6 +120,8 @@ def test_forge_writer_through_flash_bench(chip_env, monkeypatch):
 
     fake = ForgeFakeRun([0xFF0000, 0xFF0000, 0xFF0000])
     monkeypatch.setattr(forge_writer_module.subprocess, "run", fake)
+    monkeypatch.setattr(forge_writer_module, "_present_fortior_devices",
+                        lambda vid: {"USB\\VID_1B3F&PID_8000\\fake"})
 
     jobs = manager.submit([{"profile": "工位-峰岹", "firmware": FW_NAME, "sn": "SN-FU", "target": ""}], "STATION-1", "op")
     job, _ = wait_finished(manager, jobs[0]["id"])
@@ -201,6 +203,8 @@ def test_chips_run_in_parallel_across_channels(chip_env, monkeypatch):
     fake = ForgeFakeRun([0xFF0000, 0xFF0000, 0xFF0000])
 
     monkeypatch.setattr(forge_writer_module.subprocess, "run", fake)
+    monkeypatch.setattr(forge_writer_module, "_present_fortior_devices",
+                        lambda vid: {"USB\\VID_1B3F&PID_8000\\fake"})
     import testsystem.flashers.flashmagic as flashmagic_module
 
     def fake_stream(command, timeout_s, cwd, on_line=None, on_heartbeat=None):

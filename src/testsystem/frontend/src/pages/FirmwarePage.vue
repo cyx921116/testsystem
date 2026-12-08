@@ -81,7 +81,11 @@ const BACKEND_FIELDS: Record<string, BackendField[]> = {
   forge_writer: [
     { key: "chip_index", label: "芯片型号索引（-F）", type: "number", default: 7,
       help: "对照工具界面 Chip Type 下拉顺序（文档：F0=FU68XX、F1=FU6812、F2=FU6813…）；本台架 FU6861L 实测 7" },
-    { key: "timeout_ms", label: "单次调用超时 ms", type: "number", default: 120000 },
+    { key: "timeout_ms", label: "单次调用超时 ms", type: "number", default: 120000, advanced: true },
+    { key: "usb_vid", label: "烧录器 USB VID", type: "text", default: "1B3F", advanced: true,
+      help: "USB Debug Adapter 的 VID（默认 1B3F）；烧录期间每秒检查，设备被拔掉/掉线立即判失败" },
+    { key: "tool_stall_s", label: "工具无活动超时（秒，0=关）", type: "number", default: 60, advanced: true,
+      help: "工具连续这么久没有任何日志/弹窗活动就判定通讯中断并结束烧录" },
   ],
   jlink: [
     { key: "chip_name", label: "器件名", type: "text", default: "Cortex-M4", required: true },
