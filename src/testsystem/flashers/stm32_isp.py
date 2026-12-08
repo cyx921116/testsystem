@@ -24,6 +24,7 @@ from typing import Any
 from ..comm_resources import serial_resource_key
 from ..flasher import BaseFlasher, FlashError, ProgressCallback, find_firmware, validate_flash_request
 from ..utils import utc_now
+from .intel_hex import load_firmware_image
 
 #: AN3155 固定值
 ACK = 0x79
@@ -314,9 +315,16 @@ class STM32ISPFlasher(BaseFlasher):
         firmware = find_firmware(request["firmware"])
         options = request["options"]
         started = time.monotonic()
-        data = Path(firmware["path"]).read_bytes()
+        # .hex 按 Intel HEX 解析成二进制（起始地址须与基地址一致，STM32 的 hex 从 0x08000000 起）；.bin 按原始字节
+        is_hex = Path(firmware["path"]).suffix.lower() == ".hex"
+        data, hex_start = load_firmware_image(firmware["path"])
         if not data:
             raise FlashError(f"固件文件为空：{firmware['name']}")
+        if is_hex and hex_start != base_address:
+            raise FlashError(
+                f"HEX 起始地址 0x{hex_start:X} 与通道基地址 0x{base_address:X} 不一致："
+                "确认导出的 hex 版本与烧录位置匹配，或调整通道的 base_address"
+            )
         try:
             base_address = int(str(self.config.get("base_address", "0x08000000")), 0)
         except ValueError as exc:

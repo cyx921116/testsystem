@@ -188,7 +188,7 @@ def test_full_flash_flow(firmware_repo, monkeypatch):
     assert result["details"]["sectors"] == [0, 0]
     assert result["details"]["verified"] is True
     sent_text = "".join(link.sent)
-    assert "U 23130\r\n" in sent_text
+    assert "U 23130" + chr(13) + chr(10) in sent_text
     assert f"W {RAM_BUFFER} 4096\r\n" in sent_text
     assert f"C 0 {RAM_BUFFER} 4096\r\n" in sent_text
     assert "R 0 4096\r\n" in sent_text
@@ -235,6 +235,23 @@ def test_verify_skipped_under_crp(firmware_repo, monkeypatch):
     result = flasher.flash({"firmware": "lpc_v2.0.0.bin", "sn": "", "options": {}})
     assert result["ok"] is True
     assert result["details"]["verified"] is False
+
+
+def test_locked_command_mode_resumes_flashing(firmware_repo, monkeypatch):
+    """波特率已被先前工具锁定（探测回十进制码）：跳过握手直接继续烧录全流程。"""
+    link = ScriptedISP()
+    monkeypatch.setattr(lpc_isp, "_open_link", lambda config: link)
+    script_full_flow(link, firmware_repo)
+    # 锁定状态：同步探测（? / Synchronized）与 12000 都回十进制无效码 1，A 0 回 0
+    link.replies[0:4] = ["1", "1", "0"]  # 原同步段 4 条应答换成 3 条（跳过握手）
+
+    flasher = LPCISPFlasher({"port": "COM8", "enter_mode": "auto_baud"})
+    result = flasher.flash({"firmware": "lpc_v2.0.0.bin", "sn": "SN-LOCKED", "options": {}})
+    assert result["ok"] is True
+    assert result["details"]["part_id"] == 637615927
+    assert result["details"]["verified"] is True
+    sent_text = "".join(link.sent)
+    assert "U 23130" + chr(13) + chr(10) in sent_text
 
 
 def test_sector_overflow_rejected(tmp_path, monkeypatch):
