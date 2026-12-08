@@ -194,3 +194,17 @@ def test_log_tail_reads_gbk(tmp_path):
     flasher = ForgeWriterFlasher({"tool_path": str(tool)})
     tail = flasher._log_tail(tool)
     assert "烧录成功" in tail
+
+def test_error_dialog_text_reported(firmware_repo, tool_exe, monkeypatch):
+    """工具弹错误框（如 Read Chip ID Error）被自动点掉后，弹窗文字要进失败消息。"""
+    import threading
+
+    fake = FakeRun([0xFF0005])
+    monkeypatch.setattr(forge_writer.subprocess, "run", fake)
+    monkeypatch.setattr(
+        forge_writer, "_start_dialog_watcher",
+        lambda tool: (threading.Event(), ["Identify Chip | Read Chip ID Error! | 确定"]),
+    )
+    flasher = ForgeWriterFlasher({"tool_path": str(tool_exe)})
+    with pytest.raises(FlashError, match="Read Chip ID Error"):
+        flasher.flash({"firmware": "fu6861_v1.0.0.bin", "sn": "", "options": {}})

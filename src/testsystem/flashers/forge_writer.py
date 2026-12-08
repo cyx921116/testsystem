@@ -18,6 +18,7 @@ BIN 文件大小必须与芯片匹配（FU68xx/FU6812 为 16KB，FU6813 为 32KB
 from __future__ import annotations
 
 import os
+import contextlib
 import subprocess
 import threading
 import time
@@ -49,6 +50,111 @@ EXIT_CODES = {
 ACT_ERASE = 0
 ACT_PROGRAM = 1
 ACT_VERIFY = 2
+
+
+def _start_dialog_watcher(tool: Path) -> tuple[threading.Event, list[str]]:
+    """Windows 上监看峰岹工具的模态错误框并自动点掉。
+
+    工具在「Read Chip ID Error!」「检测不到烧录器」这类情况下会弹 MessageBox 等人点确定，
+    命令行的 subprocess 就永远等不到退出（界面看着就是卡死）。这里按进程可执行文件过滤，
+    只处理 FTMcuForgeWriter.exe 的窗口：抓到错误/警告弹窗就把标题与正文记下来并点「确定」，
+    工具随即返回错误码，任务能立刻判失败并显示真实原因。非 Windows 直接返回空监看。
+    """
+    stop = threading.Event()
+    captured: list[str] = []
+    if os.name != "nt":
+        return stop, captured
+
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    target = tool.name.lower()
+    WM_CLOSE = 0x0010
+    BM_CLICK = 0x00F5
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    def window_text(hwnd: int) -> str:
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return ""
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buffer, length + 1)
+        return buffer.value.strip()
+
+    def process_image(pid: int) -> str:
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(1024)
+            buffer = ctypes.create_unicode_buffer(1024)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                return Path(buffer.value).name.lower()
+            return ""
+        finally:
+            kernel32.CloseHandle(handle)
+
+    def child_texts(hwnd: int) -> list[str]:
+        texts: list[str] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum(child, _param):  # noqa: ANN001
+            text = window_text(child)
+            if text:
+                texts.append(text)
+            return True
+
+        user32.EnumChildWindows(hwnd, enum, 0)
+        return texts
+
+    def click_ok(hwnd: int) -> bool:
+        clicked = [False]
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum(child, _param):  # noqa: ANN001
+            text = window_text(child).strip().lower()
+            if text in ("确定", "ok", "是", "yes", "close", "关闭"):
+                class_name = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(child, class_name, 64)
+                if "button" in class_name.value.lower():
+                    user32.PostMessageW(child, BM_CLICK, 0, 0)
+                    clicked[0] = True
+            return True
+
+        user32.EnumChildWindows(hwnd, enum, 0)
+        return clicked[0]
+
+    def scan() -> None:
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum(hwnd, _param):  # noqa: ANN001
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            title = window_text(hwnd)
+            if not title:
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value or process_image(pid.value) != target:
+                return True
+            texts = child_texts(hwnd)
+            blob = " ".join([title, *texts]).lower()
+            if any(hint in blob for hint in ("error", "failed", "warning", "identify chip", "错误", "失败", "警告", "提示")):
+                captured.append(" | ".join([title, *texts]))
+                if not click_ok(hwnd):
+                    user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            return True
+
+        user32.EnumWindows(enum, 0)
+
+    def loop() -> None:
+        while not stop.wait(0.5):
+            with contextlib.suppress(Exception):
+                scan()
+
+    threading.Thread(target=loop, name="forge-dialog-watch", daemon=True).start()
+    return stop, captured
 
 
 class ForgeWriterFlasher(BaseFlasher):
@@ -153,6 +259,7 @@ class ForgeWriterFlasher(BaseFlasher):
                 self._tick(on_progress, stage_percent, f"{stage}中… 已 {int(time.monotonic() - started)} 秒")
 
         threading.Thread(target=heartbeat, name=f"forge-{stage}-beat", daemon=True).start()
+        dialog_stop, dialogs = _start_dialog_watcher(tool)
         try:
             completed = subprocess.run(
                 line,
@@ -166,25 +273,32 @@ class ForgeWriterFlasher(BaseFlasher):
             )
         except subprocess.TimeoutExpired as exc:
             tail = self._log_tail(tool)
-            log_file = save_flash_log(tail or f"（{stage}超时，工具无输出）", label)
+            dialog_note = f"；工具弹窗：{' / '.join(dialogs[-2:])}" if dialogs else ""
+            log_file = save_flash_log(
+                ("\n".join(dialogs) + "\n" + tail) if dialogs else (tail or f"（{stage}超时，工具无输出）"),
+                label,
+            )
             raise FlashError(
-                f"峰岹烧录工具超时（{int(timeout_ms)} ms）：{stage}——检查设备是否掉线/工具是否弹窗卡住",
+                f"峰岹烧录工具超时（{int(timeout_ms)} ms）：{stage}——检查设备是否掉线/工具是否弹窗卡住"
+                f"{dialog_note}",
                 details={"log_file": log_file, "log_tail": tail, "stage": stage},
             ) from exc
         except OSError as exc:
             raise FlashError(f"峰岹烧录工具启动失败：{exc}") from exc
         finally:
+            dialog_stop.set()
             done.set()
         duration = int((time.monotonic() - started) * 1000)
         output = ((completed.stdout or "") + (completed.stderr or "")).strip()
         tail = self._log_tail(tool)
-        log_text = output or tail
+        dialog_text = "；工具弹窗：" + " / ".join(dialogs[-2:]) if dialogs else ""
+        log_text = "\n".join(filter(None, ["\n".join(dialogs), output, tail]))
         log_file = save_flash_log(log_text, label) if log_text else ""
         code = completed.returncode & 0xFFFFFFFF  # Windows 退出码按 32 位无符号解读
         if code != 0xFF0000:
             known = EXIT_CODES.get(code)
             hint = known or (f"返回值 0x{code:08X}（0x0000~0xFFFF 为 ReadCrc 的 CRC 值，烧录操作不应返回它）" if code <= 0xFFFF else f"未知返回值 0x{code:08X}")
-            raise ForgeExitError(f"峰岹 ForgeWriter {stage}失败：{hint}", code, duration, tail, log_file)
+            raise ForgeExitError(f"峰岹 ForgeWriter {stage}失败：{hint}{dialog_text}", code, duration, tail, log_file)
         return tail, log_file
 
     def _log_tail(self, tool: Path) -> str:
