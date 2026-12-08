@@ -1786,6 +1786,23 @@ def cancel_flash_job(job_id: int) -> dict[str, Any]:
         raise HTTPException(409, str(exc)) from exc
 
 
+@app.delete("/api/flash-jobs/{job_id}")
+def delete_flash_job(job_id: int) -> dict[str, Any]:
+    """从烧录台历史删除一条已结束的任务；flash_records 的 SN 追溯保留。"""
+    try:
+        job = flash_jobs.delete_finished(job_id)
+    except FlashError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True, "message": f"任务 #{job_id} 已从烧录台历史删除（追溯保留）", "job": job}
+
+
+@app.delete("/api/flash-jobs")
+def clear_flash_job_history() -> dict[str, Any]:
+    """清空烧录台历史（删除全部已结束的任务行）；flash_records 的 SN 追溯保留。"""
+    count = flash_jobs.clear_history()
+    return {"ok": True, "cleared": count, "message": f"已清除 {count} 条历史任务（烧录追溯记录保留）"}
+
+
 @app.get("/api/settings")
 def get_settings() -> dict[str, Any]:
     """读取系统设置（终端工站、默认操作员、SN 正则、自动上传、复测上限、扫码即测、记录保留、自动备份）。"""

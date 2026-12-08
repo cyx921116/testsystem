@@ -5,12 +5,13 @@
  * 以卡片展示实时进度（后端逐块上报，页面 700ms 轮询），只能取消还在排队的任务。
  * 烧录完成的任务与流程烧录共用 flash_records 追溯，报告中心按 SN 可查。
  */
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
 import type { FlashJob } from "../lib/types";
 import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
 import { toast } from "../stores/toast";
+import { confirmDialog } from "../stores/confirm";
 import StatusBadge from "../components/StatusBadge.vue";
 
 interface JobRow {
@@ -22,6 +23,35 @@ interface JobRow {
 
 const rows = reactive<JobRow[]>([emptyRow()]);
 const submitting = ref(false);
+
+/** 记住上次提交的行内容（通道/固件/SN/槽位），下次打开自动回填；与工位记忆同一套 localStorage 模式。 */
+const ROWS_MEMORY_KEY = "pilot.flash.rows";
+
+function saveRowsMemory() {
+  try {
+    window.localStorage.setItem(ROWS_MEMORY_KEY, JSON.stringify(rows));
+  } catch {
+    /* 存不进去就算了 */
+  }
+}
+
+function restoreRowsMemory(): JobRow[] | null {
+  try {
+    const raw = window.localStorage.getItem(ROWS_MEMORY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as JobRow[];
+    if (!Array.isArray(parsed) || !parsed.length) return null;
+    return parsed.map((row) => ({
+      profile: String(row.profile ?? ""),
+      firmware: String(row.firmware ?? ""),
+      sn: String(row.sn ?? ""),
+      target: String(row.target ?? ""),
+    }));
+  } catch {
+    return null;
+  }
+}
+
 const activeJobs = ref<FlashJob[]>([]);
 const history = ref<FlashJob[]>([]);
 let timer: number | null = null;
@@ -36,9 +66,16 @@ const busyCount = computed(() => activeJobs.value.filter((job) => job.status ===
 
 onMounted(async () => {
   await Promise.all([loadFlasherProfiles(false), loadFirmware()]);
-  if (!rows[0].profile && defaultProfile.value) rows[0].profile = defaultProfile.value;
+  const remembered = restoreRowsMemory();
+  if (remembered) {
+    rows.splice(0, rows.length, ...remembered);
+  } else if (defaultProfile.value) {
+    rows[0].profile = defaultProfile.value;
+  }
   await refresh();
 });
+
+watch(rows, saveRowsMemory, { deep: true });
 
 onUnmounted(() => {
   if (timer !== null) window.clearTimeout(timer);
@@ -89,6 +126,7 @@ async function submit() {
   try {
     const created = await api<FlashJob[]>("/api/flash-jobs", { method: "POST", body: { items } });
     toast(`已提交 ${created.length} 个烧录任务`, "success");
+    saveRowsMemory(); // 记住这次选的通道/固件，下次打开自动回填
     rows.splice(0, rows.length, emptyRow());
     if (defaultProfile.value) rows[0].profile = defaultProfile.value;
     await refresh();
@@ -103,6 +141,42 @@ async function cancel(job: FlashJob) {
   try {
     await api(`/api/flash-jobs/${job.id}/cancel`, { method: "POST" });
     toast(`任务 #${job.id} 已取消`, "success");
+    await refresh();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+/** 清空烧录台历史（已结束的任务行）；flash_records 的 SN 追溯保留。 */
+async function clearHistory() {
+  const ok = await confirmDialog({
+    title: "清除烧录历史？",
+    message: `将移除 ${history.value.length} 条已结束的任务记录。烧录追溯（flash_records）保留：报告中心按 SN 仍可查每次烧录。`,
+    confirmLabel: "清除历史",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const result = await api<{ cleared: number; message: string }>("/api/flash-jobs", { method: "DELETE" });
+    toast(result.message || `已清除 ${result.cleared} 条历史任务`, "success");
+    await refresh();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+/** 删除单条历史任务行（追溯保留）。 */
+async function removeHistoryRow(job: FlashJob) {
+  const ok = await confirmDialog({
+    title: "删除这条历史任务？",
+    message: `任务 #${job.id}（${job.firmware_name}）将从烧录台历史移除，烧录追溯保留。`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/flash-jobs/${job.id}`, { method: "DELETE" });
+    toast(`任务 #${job.id} 已删除`, "success");
     await refresh();
   } catch (error) {
     toast((error as Error).message, "error");
@@ -193,11 +267,16 @@ function statusText(status: string): string {
       <article class="card">
         <div class="card-header">
           <div><span class="eyebrow">HISTORY</span><h2>最近任务</h2></div>
-          <span class="count-badge">{{ history.length }}</span>
+          <button
+            class="btn btn-small btn-ghost"
+            :disabled="!history.length"
+            title="移除全部已结束的任务行（烧录追溯保留）"
+            @click="clearHistory"
+          >清除历史</button>
         </div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>#</th><th>通道</th><th>固件</th><th>SN</th><th>状态</th><th>结果</th><th>完成时间</th></tr></thead>
+            <thead><tr><th>#</th><th>通道</th><th>固件</th><th>SN</th><th>状态</th><th>结果</th><th>完成时间</th><th></th></tr></thead>
             <tbody>
               <tr v-for="job in history" :key="job.id">
                 <td>{{ job.id }}</td>
@@ -207,8 +286,9 @@ function statusText(status: string): string {
                 <td><StatusBadge :status="badgeStatus(job)" /></td>
                 <td><span class="sn-secondary" :title="job.message">{{ job.message || statusText(job.status) }}</span></td>
                 <td>{{ formatTime(job.finished_at || job.updated_at) }}</td>
+                <td><button class="btn btn-small btn-ghost history-delete" title="从历史移除（追溯保留）" @click="removeHistoryRow(job)">删除</button></td>
               </tr>
-              <tr v-if="!history.length"><td colspan="7" class="empty-row">还没有完成的烧录任务</td></tr>
+              <tr v-if="!history.length"><td colspan="8" class="empty-row">还没有完成的烧录任务</td></tr>
             </tbody>
           </table>
         </div>
@@ -237,5 +317,7 @@ function statusText(status: string): string {
 .job-message { color: var(--text-3); font-size: 11.5px; line-height: 1.5; min-height: 17px; }
 .empty-note { margin: 4px 0; color: var(--text-3); font-size: 12.5px; }
 .history-note { padding-top: 8px; }
+.history-delete { color: var(--text-2); }
+.history-delete:hover { color: var(--fail); }
 @media (max-width: 1100px) { .flash-layout { grid-template-columns: 1fr; } }
 </style>

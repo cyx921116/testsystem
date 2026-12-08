@@ -240,3 +240,55 @@ def test_delete_firmware_blocked_when_referenced(bench_env):
     assert disabled.status_code == 200, disabled.text
     ok = client.delete("/api/firmware/bench_v1.0.0.bin")
     assert ok.status_code == 200 and ok.json()["ok"] is True
+
+
+def wait_job(client: TestClient, job_id: int, timeout: float = 15.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        active = [x for x in client.get("/api/flash-jobs/active").json() if x["id"] == job_id]
+        if not active:
+            return next(x for x in client.get("/api/flash-jobs").json() if x["id"] == job_id)
+        time.sleep(0.05)
+    raise AssertionError("任务超时未结束")
+
+
+def test_flash_job_history_cleanup(bench_env):
+    """历史清除：全部清除与单条删除都只动任务行，flash_records 追溯保留；进行中拒绝删。"""
+    client = TestClient(app_module.app)
+    login(client)
+    bench_env.save_setting("flasher_profiles", {
+        "default": "default",
+        "profiles": [{"name": "default", "backend": "simulator", "config": {"step_delay_ms": 10}}],
+    })
+    first = client.post("/api/flash-jobs", json={"items": [{"profile": "default", "firmware": "bench_v1.0.0.bin", "sn": "SN-CL1"}]})
+    second = client.post("/api/flash-jobs", json={"items": [{"profile": "default", "firmware": "bench_v1.0.0.bin", "sn": "SN-CL2"}]})
+    assert first.status_code == 201 and second.status_code == 201, (first.text, second.text)
+    ids = [first.json()[0]["id"], second.json()[0]["id"]]
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and client.get("/api/flash-jobs/active").json():
+        time.sleep(0.05)
+
+    # 单条删除：任务行没了，flash_records 保留
+    one = client.delete(f"/api/flash-jobs/{ids[0]}")
+    assert one.status_code == 200, (one.status_code, one.text)
+    assert one.json()["ok"] is True
+    assert all(job["id"] != ids[0] for job in client.get("/api/flash-jobs").json())
+    assert bench_env.one("SELECT COUNT(*) AS c FROM flash_records WHERE sn = 'SN-CL1'")["c"] == 1
+
+    # 排队中的任务不能直接删（先取消或等结束）
+    client.put("/api/flasher/profiles", json={"default": "default", "profiles": [
+        {"name": "default", "backend": "simulator", "config": {"step_delay_ms": 300}},
+    ]})
+    client.delete("/api/flash-jobs")  # 先清掉前面的历史
+    slow = client.post("/api/flash-jobs", json={"items": [{"profile": "default", "firmware": "bench_v1.0.0.bin", "sn": "SN-CL3"}]})
+    rid = slow.json()[0]["id"]
+    time.sleep(0.05)  # 任务已出队进入执行
+    refused = client.delete(f"/api/flash-jobs/{rid}")
+    assert refused.status_code == 409, refused.text
+    wait_ok = wait_job(client, rid)
+    assert wait_ok["status"] == "OK"
+    removed = client.delete(f"/api/flash-jobs/{rid}")
+    assert removed.status_code == 200 and removed.json()["ok"] is True
+    assert all(job["id"] != rid for job in client.get("/api/flash-jobs").json())
+    # 追溯都在（删除任务行不影响 flash_records）
+    assert bench_env.one("SELECT COUNT(*) AS c FROM flash_records WHERE sn = 'SN-CL3'")["c"] == 1

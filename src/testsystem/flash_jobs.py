@@ -209,6 +209,23 @@ class FlashJobManager:
         assert updated is not None
         return updated
 
+    def delete_finished(self, job_id: int) -> dict[str, Any]:
+        """从烧录台历史里删除一条已结束的任务（仅任务行；flash_records 的 SN 追溯保留）。"""
+        job = self.get(job_id)
+        if job is None:
+            raise FlashError(f"烧录任务 #{job_id} 不存在")
+        if job["status"] in {"QUEUED", "RUNNING"}:
+            raise FlashError(
+                f"任务 #{job_id} 还在排队/执行中，先取消或等它结束后再删除"
+            )
+        self._db.execute("DELETE FROM flash_jobs WHERE id = ?", (job_id,))
+        return job
+
+    def clear_history(self) -> int:
+        """清空烧录台历史（删除全部已结束的任务行）；flash_records 追溯保留。"""
+        count = self._db.execute("DELETE FROM flash_jobs WHERE status NOT IN ('QUEUED', 'RUNNING')")
+        return int(count)
+
     # ---------- 执行 ----------
 
     def _backend_of(self, profiles: Any, profile: str) -> str:
