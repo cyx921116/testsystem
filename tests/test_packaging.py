@@ -279,3 +279,45 @@ def test_size_text(build: ModuleType, tmp_path: Path) -> None:
     path = tmp_path / "big.bin"
     path.write_bytes(b"\0" * (3 * 1024 * 1024 + 512 * 1024))
     assert build.size_text(path) == "3.5 MB"
+
+
+def test_copy_data_dir_snapshots_database_and_skips_runtime_files(build: ModuleType, tmp_path: Path):
+    """--with-data：数据库用 backup API 做一致性快照，固件仓原样带，pid/WAL 运行期文件不进包。"""
+    import sqlite3
+
+    source = tmp_path / "srcdata"
+    source.mkdir()
+    source_db = source / "testsystem.db"
+    conn = sqlite3.connect(source_db)
+    conn.execute("CREATE TABLE demo(value TEXT)")
+    conn.execute("INSERT INTO demo VALUES ('带数据的库')")
+    conn.commit()
+    conn.close()
+    (source / "testsystem.db-wal").write_bytes(b"wal")
+    (source / "testsystem.db-shm").write_bytes(b"shm")
+    (source / "testsystem.pid").write_text("12345", encoding="utf-8")
+    firmware = source / "firmware"
+    firmware.mkdir()
+    (firmware / "firmware.json").write_text("[]", encoding="utf-8")
+
+    release = tmp_path / "release"
+    (release / "testsystem").mkdir(parents=True)
+    build.copy_data_dir(release, source)
+
+    data = release / "testsystem" / "data"
+    assert (data / "firmware" / "firmware.json").is_file()
+    assert not (data / "testsystem.db-wal").exists()
+    assert not (data / "testsystem.db-shm").exists()
+    assert not (data / "testsystem.pid").exists()
+    copied = sqlite3.connect(data / "testsystem.db")
+    try:
+        assert copied.execute("SELECT value FROM demo").fetchone()[0] == "带数据的库"
+    finally:
+        copied.close()
+
+
+def test_copy_data_dir_missing_source_fails(build: ModuleType, tmp_path: Path):
+    release = tmp_path / "release"
+    (release / "testsystem").mkdir(parents=True)
+    with pytest.raises(SystemExit, match="找不到数据目录"):
+        build.copy_data_dir(release, tmp_path / "no-such-data")

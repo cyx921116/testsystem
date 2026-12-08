@@ -4,6 +4,8 @@
     uv run --extra hardware --with pyinstaller python packaging/build.py
     uv run --extra hardware --with pyinstaller python packaging/build.py --allow-stale-frontend   # 前端源码比构建产物新时也照常打包
     uv run --extra hardware --with pyinstaller python packaging/build.py --skip-build             # 不重新打包，只把已有的 dist/testsystem 组装成发布包
+    uv run --extra hardware --with pyinstaller python packaging/build.py --with-data              # 把 src/data（数据库+固件仓）装进发布包
+    uv run --extra hardware --with pyinstaller python packaging/build.py --data-dir D:\path\data     # 指定现网数据目录（隐含 --with-data）
 
 --extra hardware 不能省：发布包要带上全部硬件驱动（串口、CAN、Modbus、蓝牙、MQTT、J-Link），缺了构建脚本会直接报错。
 先构建前端（仓库根目录 npm run build），再运行本脚本。
@@ -21,6 +23,7 @@ import os
 import platform
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -208,6 +211,44 @@ def copy_vendor_installers(release: Path, tag: str) -> None:
         _clear_readonly(target)
 
 
+#: 数据目录里不进发布包的运行期文件（SQLite 日志/共享内存、进程 pid）
+_DATA_RUNTIME_FILES = {"testsystem.db-wal", "testsystem.db-shm", "testsystem.pid"}
+
+
+def copy_data_dir(release: Path, source: Path) -> None:
+    """把现网数据目录（数据库 + 固件仓 + 备份等）装进发布包，开箱即用带着当前配置。
+
+    数据库用 SQLite 的 backup API 做一致性快照——服务可能正开着，直接拷文件可能拿到
+    半截事务（WAL 里已提交的内容不一定在主文件里）。固件仓 firmware/、backups/、logs/
+    原样拷贝；跳过 pid 与 SQLite 运行期文件。
+    """
+    if not source.is_dir():
+        raise SystemExit(f"找不到数据目录：{source}（用 --data-dir 指定现网 data 目录）")
+    target = release / "testsystem" / "data"
+    if target.exists():
+        _rmtree_force(target)
+    target.mkdir(parents=True)
+    db_source = source / "testsystem.db"
+    if db_source.is_file():
+        source_conn = sqlite3.connect(str(db_source))
+        target_conn = sqlite3.connect(str(target / "testsystem.db"))
+        try:
+            with target_conn:
+                source_conn.backup(target_conn)  # 一致性快照：服务在跑也能拿到完整的事务边界
+        finally:
+            source_conn.close()
+            target_conn.close()
+    for item in source.iterdir():
+        if item.name in _DATA_RUNTIME_FILES or item.name == "testsystem.db":
+            continue
+        if item.is_dir():
+            shutil.copytree(item, target / item.name)
+        else:
+            shutil.copy2(item, target / item.name)
+    print(f"==> 已带入数据目录：{source} → {target.relative_to(release)}")
+    print("    注意：数据里有账号密码哈希、MES 密钥等敏感配置，这个包不要外发。")
+
+
 def assemble(version: str, tag: str) -> Path:
     """把 PyInstaller 的输出和部署脚本组装成 dist/testsystem-<版本>-<平台>/，返回这个目录。"""
     program = DIST / "testsystem"
@@ -277,6 +318,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="构建 Pilot 生产测试系统的发布包")
     parser.add_argument("--allow-stale-frontend", action="store_true", help="前端源码比构建产物新时也照常打包")
     parser.add_argument("--skip-build", action="store_true", help="不运行 PyInstaller，只把已有的 dist/testsystem 组装成发布包")
+    parser.add_argument("--with-data", action="store_true",
+                        help="把现网数据目录（默认 src/data：数据库、固件仓、备份、日志）装进发布包")
+    parser.add_argument("--data-dir", default="",
+                        help="现网数据目录（默认 src/data；指定后隐含 --with-data）")
     arguments = parser.parse_args()
 
     version, tag = app_version(), platform_tag()
@@ -285,12 +330,19 @@ def main() -> int:
     if not arguments.skip_build:
         run_pyinstaller(tag)
     release = assemble(version, tag)
+    if arguments.with_data or arguments.data_dir:
+        source_data = Path(arguments.data_dir).expanduser() if arguments.data_dir else ROOT / "src" / "data"
+        if not source_data.is_absolute():
+            source_data = (ROOT / source_data).resolve()
+        copy_data_dir(release, source_data)
     target = archive(release, tag)
     # 中间目录占空间：发布包目录和压缩包已经有了，PyInstaller 的原始输出不再保留
     shutil.rmtree(DIST / "testsystem", ignore_errors=True)
     print()
     print(f"发布包：{target}（{size_text(target)}）")
     print(f"解压后的目录：{release.name}/")
+    if arguments.with_data or arguments.data_dir:
+        print(f"数据目录：{release.name}/testsystem/data/（直接双击启动即可带着当前配置）")
     if tag.startswith("windows"):
         print("Windows：解压后双击「启动.bat」运行；需要开机自启就再运行「安装开机自启.bat」。")
     else:
