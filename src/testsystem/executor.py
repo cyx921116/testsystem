@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import re
@@ -795,7 +796,10 @@ class TestExecutor:
             "operator": str(context.get("operator", "")),
         }
         try:
-            result = flasher.flash(request, on_progress=on_progress)
+            result = self._run_flash_with_timeout(
+                flasher, request, on_progress,
+                int(options.get("timeout_ms") or budget_ms) if isinstance(options, dict) else int(budget_ms),
+            )
         except FlashError as exc:
             self._record_flash(request, {
                 "ok": False,
@@ -809,6 +813,38 @@ class TestExecutor:
             raise StepFailure(f"固件烧录失败：{exc}") from exc
         self._record_flash(request, result, record_context)
         return result
+
+    def _run_flash_with_timeout(
+        self, flasher: Any, request: dict[str, Any], on_progress: Any, timeout_ms: int
+    ) -> dict[str, Any]:
+        """在子线程里跑烧录并强制超时：esptool / pyOCD 这类库调用卡住时，测试流程不会永远挂着。
+
+        超时后尝试关掉烧录器（串口/调试会话）并把测试项判失败；卡住的线程只能等它自己退出，
+        它占着的串口由 comm_resources 继续持有，避免同一串口被下一个动作抢去。
+        """
+        result_box: dict[str, Any] = {}
+        error_box: dict[str, BaseException] = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                result_box["result"] = flasher.flash(request, on_progress=on_progress)
+            except BaseException as exc:  # noqa: BLE001 - 带回主线程统一处理
+                error_box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=run, name=f"flow-flash-{getattr(flasher, 'name', 'flasher')}", daemon=True).start()
+        if not done.wait(timeout=max(1, int(timeout_ms)) / 1000):
+            with contextlib.suppress(Exception):
+                flasher.close()
+            raise FlashError(
+                f"烧录超时（卡死）：{int(timeout_ms)} ms 内没有完成（设备/探针可能掉线或厂商工具卡住）"
+                "——已尝试断开烧录器，确认设备后重试"
+            )
+        if "error" in error_box:
+            raise error_box["error"]
+        return result_box["result"]
 
     def _execute_actions(
         self,

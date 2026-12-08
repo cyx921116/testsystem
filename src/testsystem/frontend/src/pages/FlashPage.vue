@@ -60,6 +60,7 @@ const history = ref<FlashJob[]>([]);
 const records = ref<FlashRecordItem[]>([]);
 const recordTotal = ref(0);
 const recordsLoading = ref(false);
+const recordError = ref("");
 const printOpen = ref(false);
 const recordQuery = reactive({ sn: "", ok: "", date_from: "", date_to: "" });
 const RECORD_QUERY_KEY = "pilot.flash.records.query";
@@ -107,7 +108,9 @@ async function loadRecords() {
     );
     records.value = result.items;
     recordTotal.value = result.total;
+    recordError.value = "";
   } catch (error) {
+    recordError.value = `烧录记录加载失败：${(error as Error).message}（服务没重启到新版本时没有这个接口）`;
     toast((error as Error).message, "error");
   } finally {
     recordsLoading.value = false;
@@ -159,6 +162,14 @@ function durationText(ms?: number | null): string {
   const minutes = Math.floor(total / 60);
   const seconds = total % 60;
   return minutes ? `${minutes}分${String(seconds).padStart(2, "0")}秒` : `${seconds}秒`;
+}
+
+/** 距离上一次进度更新过了多少秒：长时间不更新说明设备可能没响应（进度条不动但时间在走）。 */
+function staleSeconds(job: FlashJob): number {
+  if (job.status !== "RUNNING") return 0;
+  const updated = Date.parse(job.updated_at || job.created_at);
+  if (Number.isNaN(updated)) return 0;
+  return Math.max(0, Math.round((Date.now() - updated) / 1000));
 }
 
 /** 任务已用时：从提交时间算到完成（或现在），页面轮询刷新时自动走秒。 */
@@ -386,12 +397,15 @@ function toolOutput(job: FlashJob): string {
               </div>
               <div class="job-meta">{{ job.firmware_name }} v{{ job.firmware_version || "?" }}</div>
               <div v-if="job.sn || job.target" class="job-meta">{{ [job.sn, job.target].filter(Boolean).join(" · ") }}</div>
-              <div class="progress-track" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100">
+              <div class="progress-track" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100" :class="{ 'progress-stalled': staleSeconds(job) >= 5 }">
                 <div class="progress-fill" :style="{ width: `${job.progress}%` }" />
               </div>
               <div class="job-timer">
                 <span>{{ job.status === "RUNNING" ? "烧录中" : job.status === "QUEUED" ? "排队中" : statusText(job.status) }}</span>
                 <span>已 {{ elapsedText(job) }}</span>
+              </div>
+              <div v-if="staleSeconds(job) >= 5" class="job-stale">
+                {{ staleSeconds(job) }} 秒没有新进度：设备可能没响应，烧录器仍在等待（超过卡死阈值会自动判失败）
               </div>
               <div class="job-message" :title="job.message">{{ job.status === "QUEUED" ? "排队等待空闲通道…" : `${job.progress}% · ${job.message || "…"}` }}</div>
               <button v-if="job.status === 'QUEUED'" class="btn btn-small btn-ghost" @click="cancel(job)">取消</button>
@@ -464,6 +478,7 @@ function toolOutput(job: FlashJob): string {
           {{ recordsLoading ? "查询中…" : "查询" }}
         </button>
         <span class="sn-secondary">共 {{ recordTotal }} 条</span>
+        <span v-if="recordError" class="error">{{ recordError }}</span>
       </div>
       <div class="table-wrap">
         <table class="data-table">
@@ -561,6 +576,9 @@ function toolOutput(job: FlashJob): string {
 .progress-track { height: 7px; border-radius: 999px; background: var(--track, rgba(127, 127, 127, 0.18)); overflow: hidden; }
 .progress-fill { height: 100%; border-radius: 999px; background: var(--running, #2563eb); transition: width 0.4s ease; }
 .job-timer { display: flex; justify-content: space-between; gap: 8px; color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.job-stale { color: var(--warn, #b45309); font-size: 11px; line-height: 1.5; }
+.progress-stalled .progress-fill { animation: progress-pulse 1.2s ease-in-out infinite; }
+@keyframes progress-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 .job-message { color: var(--text-3); font-size: 11.5px; line-height: 1.5; min-height: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .empty-note { margin: 4px 0; color: var(--text-3); font-size: 12.5px; }
 .history-note { padding-top: 8px; }

@@ -219,15 +219,22 @@ class ForgeWriterFlasher(BaseFlasher):
         details: dict[str, Any] = {"chip_index": self._chip_index(), "tool": str(tool), "verified": False}
         log_tail = ""
         log_file = ""
+        # 整体预算：擦除+烧录+校验三次调用共用 timeout_ms，任何一步卡住都不会无限等
+        budget_ms = self._timeout_for(options)
+        deadline = time.monotonic() + max(1, budget_ms) / 1000
+
+        def remaining_ms() -> int:
+            return max(1, int((deadline - time.monotonic()) * 1000))
+
         try:
             if options["erase"]:
-                log_tail, log_file = self._run_tool(ACT_ERASE, None, self._timeout_for(options), on_progress, "擦除")
+                log_tail, log_file = self._run_tool(ACT_ERASE, None, remaining_ms(), on_progress, "擦除")
             self._tick(on_progress, 40, f"写入固件 {firmware['name']}")
-            log_tail, log_file = self._run_tool(ACT_PROGRAM, firmware["path"], self._timeout_for(options), on_progress, "烧录")
+            log_tail, log_file = self._run_tool(ACT_PROGRAM, firmware["path"], remaining_ms(), on_progress, "烧录")
             message = f"峰岹 ForgeWriter 烧录完成：{firmware['name']} v{firmware['version']}"
             if options["verify"]:
                 self._tick(on_progress, 80, "校验")
-                verify_tail, verify_log = self._run_tool(ACT_VERIFY, firmware["path"], self._timeout_for(options), on_progress, "校验")
+                verify_tail, verify_log = self._run_tool(ACT_VERIFY, firmware["path"], remaining_ms(), on_progress, "校验")
                 details["verified"] = True
                 log_tail = verify_tail or log_tail
                 log_file = verify_log or log_file
@@ -259,7 +266,7 @@ class ForgeWriterFlasher(BaseFlasher):
             self.connected = False
 
     def _timeout_for(self, options: dict[str, Any]) -> int:
-        """单次工具调用的超时：请求级 timeout_ms 平摊到每次调用，兜底 120s。"""
+        """整个烧录流程的总预算（擦除+烧录+校验三次调用共用）：请求级 timeout_ms，兜底 120s。"""
         configured = int(self.config.get("timeout_ms", 120000))
         requested = int(options.get("timeout_ms") or 0)
         return requested if requested > 0 else configured
