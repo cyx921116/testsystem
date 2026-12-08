@@ -1,0 +1,117 @@
+/** 烧录后端的中文名与连接参数字段（固件烧录/烧录台共用）。
+ *
+ * 烧录台的行内“烧录方式 + 串口”直接按这里的主参数生成配置；命名通道卡片
+ * （流程烧录用）也用同一份字段定义，避免两处配置项漂移。
+ */
+
+export const backendLabels: Record<string, string> = {
+  simulator: "内置仿真器",
+  esptool: "ESP32（esptool）",
+  pyocd: "SWD（pyOCD）",
+  forge_writer: "峰岹 ForgeWriter",
+  flashmagic: "Flash Magic（LPC 系列）",
+  jlink: "SEGGER J-Link",
+  external_tool: "外部命令行工具",
+};
+
+export interface BackendField {
+  key: string;
+  label: string;
+  type: "text" | "number" | "checkbox" | "select";
+  default?: any;
+  options?: { value: string; label: string }[];
+  placeholder?: string;
+  help?: string;
+  required?: boolean;
+  serialPort?: boolean;
+  /** 收进「高级参数」：默认收起，少占版面 */
+  advanced?: boolean;
+}
+
+export const BACKEND_FIELDS: Record<string, BackendField[]> = {
+  simulator: [
+    { key: "step_delay_ms", label: "每阶段仿真延迟 ms", type: "number", default: 50 },
+    { key: "fail_at_stage", label: "注入失败的阶段（测试用）", type: "text", placeholder: "如：写入固件" },
+  ],
+  flashmagic: [
+    { key: "serialport", label: "串口号", type: "text", default: "", required: true, serialPort: true },
+    { key: "baudrate", label: "波特率", type: "number", default: 57600,
+      help: "LPC1768 实测只在 57600 下 autobaud 可靠（115200/9600/38400 均失败）" },
+    { key: "device", label: "器件名", type: "text", default: "LPC1768",
+      help: "Flash Magic 器件名，如 LPC1768 / LPC1769（--device 参数）" },
+    { key: "tool_path", label: "fm.exe 路径（可选）", type: "text", advanced: true,
+      placeholder: "留空 = 用程序自带的 vendor/flash_magic 工具" },
+    { key: "verify_device", label: "烧录后读回向量表校验（设备级）", type: "checkbox", default: true, advanced: true,
+      help: "文件校验后再读回 0x0 的向量表：引导程序缺失/空片/复位向量异常会判失败，避免「显示成功但板子不启动」" },
+    { key: "full_erase", label: "整片擦除（--erasedevice）", type: "checkbox", default: false, advanced: true,
+      help: "默认只擦固件覆盖的扇区：烧应用保留引导程序、烧引导程序保留应用，两者可以分别选、分别烧。勾选后整片擦除（两半都清空，之后要按顺序分别烧）" },
+    { key: "timeout_ms", label: "超时 ms（整片擦除+烧录+校验）", type: "number", default: 300000, advanced: true },
+  ],
+  esptool: [
+    { key: "port", label: "串口号", type: "text", default: "", required: true, serialPort: true },
+    { key: "baudrate", label: "波特率", type: "number", default: 921600 },
+    { key: "base_address", label: "烧录基地址", type: "text", default: "0x0", help: "merge-bin 整包烧 0x0；只烧应用镜像填 0x10000" },
+    { key: "connect_mode", label: "进下载模式", type: "select", default: "default_reset", options: [
+      { value: "default_reset", label: "default_reset · DTR/RTS 自动复位" }, { value: "no_reset", label: "no_reset · 手动进 boot" },
+    ] },
+    { key: "no_stub", label: "不走 stub（慢速兼容模式）", type: "checkbox", default: false },
+    { key: "erase_guard", label: "Flash 加密/安全启动时拒绝擦除", type: "checkbox", default: true },
+  ],
+  pyocd: [
+    { key: "target", label: "目标器件", type: "text", default: "", required: true, placeholder: "如 stm32f103rc / lpc1768" },
+    { key: "probe_serial", label: "探针序列号（多探针时填）", type: "text", advanced: true },
+    { key: "frequency", label: "SWD 频率 Hz", type: "number", default: 4000000, advanced: true },
+    { key: "base_address", label: "基地址（.bin）", type: "text", placeholder: "留空 = Flash 起始", advanced: true },
+    { key: "pack", label: "CMSIS Pack 路径（可选）", type: "text", placeholder: "内置支持 STM32F1/LPC1768 等，无需 Pack", advanced: true },
+    { key: "chip_erase", label: "擦除方式", type: "select", default: "auto", advanced: true, options: [
+      { value: "auto", label: "auto · 自动选最快" }, { value: "sector", label: "sector · 按扇区" }, { value: "chip", label: "chip · 整片" },
+    ] },
+  ],
+  forge_writer: [
+    { key: "chip_index", label: "芯片型号索引（-F）", type: "number", default: 7,
+      help: "对照工具界面 Chip Type 下拉顺序（文档：F0=FU68XX、F1=FU6812、F2=FU6813…）；本台架 FU6861L 实测 7" },
+    { key: "timeout_ms", label: "单次调用超时 ms", type: "number", default: 120000, advanced: true },
+    { key: "usb_vid", label: "烧录器 USB VID", type: "text", default: "1B3F", advanced: true,
+      help: "USB Debug Adapter 的 VID（默认 1B3F）；烧录期间每秒检查，设备被拔掉/掉线立即判失败" },
+    { key: "tool_stall_s", label: "工具无活动超时（秒，0=关）", type: "number", default: 60, advanced: true,
+      help: "工具连续这么久没有任何日志/弹窗活动就判定通讯中断并结束烧录" },
+  ],
+  jlink: [
+    { key: "chip_name", label: "器件名", type: "text", default: "Cortex-M4", required: true },
+    { key: "interface", label: "接口", type: "select", default: "SWD", options: [{ value: "SWD", label: "SWD" }, { value: "JTAG", label: "JTAG" }] },
+    { key: "speed_khz", label: "速度 kHz", type: "number", default: 4000, advanced: true },
+    { key: "base_address", label: "基地址", type: "text", default: "0x0", advanced: true },
+  ],
+  external_tool: [
+    { key: "command", label: "命令模板", type: "text", required: true, placeholder: "如 STM32_Programmer_CLI -c port=COM7 -w ${firmware} -v -rst", help: "支持 ${firmware} ${sn} ${target} 变量" },
+    { key: "timeout_ms", label: "超时 ms", type: "number", default: 120000, advanced: true },
+    { key: "success_text", label: "成功关键字（可选）", type: "text", advanced: true, help: "返回码 0 且输出包含该文本才算成功" },
+  ],
+};
+
+/** 烧录台行内只展示一个“主连接参数”：串口类选串口，其余填必要的目标/索引。 */
+export interface PrimaryField {
+  key: string;
+  label: string;
+  kind: "serialPort" | "text" | "number";
+  placeholder?: string;
+}
+
+export const PRIMARY_FIELDS: Record<string, PrimaryField> = {
+  flashmagic: { key: "serialport", label: "串口", kind: "serialPort" },
+  esptool: { key: "port", label: "串口", kind: "serialPort" },
+  pyocd: { key: "target", label: "目标器件", kind: "text", placeholder: "stm32f103rc / lpc1768" },
+  forge_writer: { key: "chip_index", label: "芯片索引", kind: "number", placeholder: "7" },
+  jlink: { key: "chip_name", label: "器件名", kind: "text", placeholder: "Cortex-M4" },
+  external_tool: { key: "command", label: "命令模板", kind: "text", placeholder: "烧录命令（含 ${firmware}）" },
+  simulator: { key: "", label: "", kind: "text" },
+};
+
+/** 后端默认配置（含高级项默认值）；主参数由调用方覆盖。 */
+export function backendDefaults(backend: string): Record<string, any> {
+  const config: Record<string, any> = {};
+  (BACKEND_FIELDS[backend] ?? []).forEach((field) => {
+    if (field.default !== undefined) config[field.key] = field.default;
+  });
+  return config;
+}

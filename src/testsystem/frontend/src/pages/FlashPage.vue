@@ -8,15 +8,20 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
-import type { FirmwareItem, FlashJob, FlashRecordItem } from "../lib/types";
+import type { FirmwareItem, FlashJob, FlashRecordItem, FlasherInfo, FlasherProfiles, SerialPortInfo } from "../lib/types";
 import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
 import { toast } from "../stores/toast";
 import { confirmDialog } from "../stores/confirm";
 import StatusBadge from "../components/StatusBadge.vue";
 import AppModal from "../components/AppModal.vue";
+import FlashChannelsCard from "../components/FlashChannelsCard.vue";
+import { BACKEND_FIELDS, PRIMARY_FIELDS, backendDefaults, backendLabels } from "../lib/flashBackends";
 
 interface JobRow {
-  profile: string;
+  /** 烧录方式（后端名，如 flashmagic / esptool / forge_writer） */
+  backend: string;
+  /** 主连接参数：串口类为 COMx，pyocd 为目标器件，峰岹为芯片索引，jlink 为器件名 */
+  param: string;
   firmware: string;
   sn: string;
   target: string;
@@ -40,14 +45,39 @@ function restoreRowsMemory(): JobRow[] | null {
   try {
     const raw = window.localStorage.getItem(ROWS_MEMORY_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as JobRow[];
+    const parsed = JSON.parse(raw) as any[];
     if (!Array.isArray(parsed) || !parsed.length) return null;
-    return parsed.map((row) => ({
-      profile: String(row.profile ?? ""),
-      firmware: String(row.firmware ?? ""),
-      sn: String(row.sn ?? ""),
-      target: String(row.target ?? ""),
-    }));
+    return parsed.map((row) => {
+      if (row.backend) {
+        return {
+          backend: String(row.backend),
+          param: String(row.param ?? ""),
+          firmware: String(row.firmware ?? ""),
+          sn: String(row.sn ?? ""),
+          target: String(row.target ?? ""),
+        };
+      }
+      // 旧版记忆存的是通道名：按通道配置还原成“烧录方式 + 主参数”
+      const profile = (data.flashProfiles?.profiles ?? []).find((entry) => entry.name === row.profile);
+      if (profile) {
+        const primary = PRIMARY_FIELDS[profile.backend];
+        const value = primary?.key ? profile.config?.[primary.key] : "";
+        return {
+          backend: profile.backend,
+          param: value == null ? "" : String(value),
+          firmware: String(row.firmware ?? ""),
+          sn: String(row.sn ?? ""),
+          target: String(row.target ?? ""),
+        };
+      }
+      return {
+        backend: "flashmagic",
+        param: "",
+        firmware: String(row.firmware ?? ""),
+        sn: String(row.sn ?? ""),
+        target: String(row.target ?? ""),
+      };
+    });
   } catch {
     return null;
   }
@@ -127,12 +157,52 @@ async function printRecords() {
 const detailJob = ref<FlashJob | null>(null);
 let timer: number | null = null;
 
-function emptyRow(): JobRow {
-  return { profile: "", firmware: "", sn: "", target: "" };
+const flasherList = ref<FlasherInfo[]>([]);
+const serialPorts = ref<SerialPortInfo[]>([]);
+
+function defaultParam(backend: string): string {
+  const primary = PRIMARY_FIELDS[backend];
+  if (!primary?.key) return "";
+  const value = backendDefaults(backend)[primary.key];
+  return value == null ? "" : String(value);
 }
 
-const profileList = computed(() => data.flashProfiles?.profiles ?? []);
-const defaultProfile = computed(() => data.flashProfiles?.default ?? "");
+function emptyRow(): JobRow {
+  const backend = "flashmagic";
+  return { backend, param: defaultParam(backend), firmware: "", sn: "", target: "" };
+}
+
+function primaryOf(backend: string) {
+  return PRIMARY_FIELDS[backend] ?? { key: "", label: "", kind: "text" as const };
+}
+
+function onRowBackendChange(row: JobRow) {
+  row.param = defaultParam(row.backend);
+}
+
+async function refreshSerialPorts() {
+  try {
+    serialPorts.value = await api<SerialPortInfo[]>("/api/serial-ports");
+    toast(`已刷新串口：${serialPorts.value.length} 个`, "success");
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+/** 行内“烧录方式 + 主参数” → 自动维护一条命名通道（流程也能复用）。 */
+function quickProfileName(backend: string, param: string): string {
+  const safe = (param || "默认").replace(/[\\/\s]+/g, "-").slice(0, 24);
+  return `烧录台-${backend}-${safe}`.slice(0, 40);
+}
+
+function quickProfileConfig(backend: string, param: string): Record<string, any> {
+  const config = backendDefaults(backend);
+  const primary = PRIMARY_FIELDS[backend];
+  if (primary?.key && String(param ?? "").trim() !== "") {
+    config[primary.key] = primary.kind === "number" ? Number(param) : param;
+  }
+  return config;
+}
 const busyCount = computed(() => activeJobs.value.filter((job) => job.status === "RUNNING").length);
 
 /** 固件角色（LPC 约定）：引导程序从 0x0 起且不超过 16KB，应用从 0x4000 起。 */
@@ -192,12 +262,30 @@ function roleHint(name: string): string {
 
 onMounted(async () => {
   await Promise.all([loadFlasherProfiles(false), loadFirmware()]);
+  try {
+    const [flashers, ports] = await Promise.all([
+      api<FlasherInfo[]>("/api/flashers"),
+      api<SerialPortInfo[]>("/api/serial-ports").catch(() => [] as SerialPortInfo[]),
+    ]);
+    flasherList.value = flashers;
+    serialPorts.value = ports;
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
   const remembered = restoreRowsMemory();
   if (remembered) {
     rows.splice(0, rows.length, ...remembered);
-  } else if (defaultProfile.value) {
-    rows[0].profile = defaultProfile.value;
+  } else {
+    rows.splice(0, rows.length, emptyRow());
   }
+  // 后端目录加载后兜底：记忆里的后端不存在（比如驱动没装/版本变化）就换成第一个可用后端
+  const available = new Set(flasherList.value.map((item) => item.name));
+  rows.forEach((row) => {
+    if (!row.backend || !available.has(row.backend)) {
+      row.backend = flasherList.value[0]?.name || "";
+      row.param = defaultParam(row.backend);
+    }
+  });
   restoreRecordQuery();
   await Promise.all([refresh(), loadRecords()]);
 });
@@ -232,32 +320,68 @@ function addRow() {
 
 function removeRow(index: number) {
   rows.splice(index, 1);
-  if (!rows.length) {
-    rows.push(emptyRow());
-    if (defaultProfile.value) rows[0].profile = defaultProfile.value;
-  }
+  if (!rows.length) rows.push(emptyRow());
 }
 
 async function submit() {
   if (submitting.value) return;
-  const items = rows
-    .filter((row) => row.profile || row.firmware || row.sn || row.target)
-    .map((row) => ({ profile: row.profile.trim(), firmware: row.firmware.trim(), sn: row.sn.trim(), target: row.target.trim() }));
-  if (!items.length) {
-    toast("至少填写一行烧录任务（通道 + 固件）", "error");
+  const picked = rows
+    .map((row, index) => ({ row, index }))
+    .filter(({ row }) => row.backend || row.firmware || row.sn || row.target);
+  if (!picked.length) {
+    toast("至少填写一行烧录任务（烧录方式 + 固件）", "error");
     return;
   }
-  const incomplete = items.findIndex((item) => !item.profile || !item.firmware);
-  if (incomplete >= 0) {
-    toast(`第 ${incomplete + 1} 行没有选完通道和固件`, "error");
-    return;
+  for (const { row, index } of picked) {
+    if (!row.backend) {
+      toast(`第 ${index + 1} 行没有选择烧录方式`, "error");
+      return;
+    }
+    const primary = primaryOf(row.backend);
+    if (primary.kind === "serialPort" && !row.param) {
+      toast(`第 ${index + 1} 行请选择烧录串口`, "error");
+      return;
+    }
+    const requiredField = (BACKEND_FIELDS[row.backend] ?? []).find((field) => field.required && field.key === primary.key);
+    if (requiredField && !String(row.param ?? "").trim()) {
+      toast(`第 ${index + 1} 行请填写${primary.label}`, "error");
+      return;
+    }
+    if (!row.firmware) {
+      toast(`第 ${index + 1} 行没有选择固件`, "error");
+      return;
+    }
   }
+
   submitting.value = true;
   try {
+    // 先按行内选择自动维护命名通道（同名覆盖配置），流程里也能直接引用
+    const current = data.flashProfiles ?? { default: "", profiles: [] };
+    const profiles = current.profiles.map((entry) => ({ ...entry, config: { ...entry.config } }));
+    const names: string[] = [];
+    for (const { row } of picked) {
+      const name = quickProfileName(row.backend, row.param);
+      names.push(name);
+      const entry = { name, backend: row.backend, config: quickProfileConfig(row.backend, row.param) };
+      const existing = profiles.findIndex((item) => item.name === name);
+      if (existing >= 0) profiles[existing] = entry;
+      else profiles.push(entry);
+    }
+    const saved = await api<FlasherProfiles>("/api/flasher/profiles", {
+      method: "PUT",
+      body: { default: current.default || names[0], profiles },
+    });
+    data.flashProfiles = saved;
+
+    const items = picked.map(({ row }, index) => ({
+      profile: names[index],
+      firmware: row.firmware.trim(),
+      sn: row.sn.trim(),
+      target: row.target.trim(),
+    }));
     const created = await api<FlashJob[]>("/api/flash-jobs", { method: "POST", body: { items } });
     toast(`已提交 ${created.length} 个烧录任务`, "success");
-    // 提交后保留刚才的选择（通道/固件/SN/槽位）：重复烧同一工位不用重新选，
-    // 下拉框不会自己跳回默认值；要换就手动改
+    // 保留行内选择（烧录方式/串口/固件/SN/槽位），重复烧同一工位不用重选
     saveRowsMemory();
     await refresh();
   } catch (error) {
@@ -341,7 +465,7 @@ function toolOutput(job: FlashJob): string {
     <div class="page-toolbar">
       <div>
         <h2>烧录台</h2>
-        <p>按烧录通道并行烧录固件：每行一台目标（通道 + 固件 + 可选 SN），同一通道一次一台，不同通道（不同串口/探针）同时进行。</p>
+        <p>每行直接选烧录方式和串口（峰岹选芯片索引、SWD 填目标器件）+ 固件，点开始烧录；同一串口一次只烧一台，不同串口/探针可并行。</p>
       </div>
       <span class="count-badge">执行中 {{ busyCount }} / 排队 {{ activeJobs.length - busyCount }}</span>
     </div>
@@ -352,17 +476,37 @@ function toolOutput(job: FlashJob): string {
         <article class="card">
           <div class="card-header">
             <div><span class="eyebrow">SUBMIT</span><h2>提交烧录</h2></div>
-            <button class="btn btn-small btn-secondary" @click="addRow">＋ 加一行</button>
+            <div class="submit-head-actions">
+              <button class="btn btn-small btn-ghost" type="button" @click="refreshSerialPorts">刷新串口（{{ serialPorts.length }}）</button>
+              <button class="btn btn-small btn-secondary" @click="addRow">＋ 加一行</button>
+            </div>
           </div>
           <div class="card-body submit-body">
             <div v-for="(row, index) in rows" :key="index" class="submit-row">
               <span class="row-index">{{ index + 1 }}</span>
-              <select v-model="row.profile" class="row-profile" :aria-label="`第 ${index + 1} 行烧录通道`">
-                <option value="" disabled>选择通道</option>
-                <option v-for="profile in profileList" :key="profile.name" :value="profile.name">
-                  {{ profile.name }}（{{ profile.backend }}）
+              <select v-model="row.backend" class="row-backend" :aria-label="`第 ${index + 1} 行烧录方式`" @change="onRowBackendChange(row)">
+                <option v-for="item in flasherList" :key="item.name" :value="item.name">
+                  {{ backendLabels[item.name] || item.name }}{{ item.driver_available ? "" : "（驱动缺失）" }}
                 </option>
               </select>
+              <select v-if="primaryOf(row.backend).kind === 'serialPort'" v-model="row.param" class="row-port" :aria-label="`第 ${index + 1} 行烧录串口`">
+                <option value="" disabled>选择串口</option>
+                <option v-if="row.param && !serialPorts.some((port) => port.device === row.param)" :value="row.param">
+                  {{ row.param }}（当前未检测到）
+                </option>
+                <option v-for="port in serialPorts" :key="port.device" :value="port.device">
+                  {{ port.device }}{{ port.description ? ` · ${port.description}` : "" }}
+                </option>
+              </select>
+              <input
+                v-else-if="primaryOf(row.backend).key"
+                v-model="row.param"
+                class="row-param"
+                :type="primaryOf(row.backend).kind === 'number' ? 'number' : 'text'"
+                :placeholder="primaryOf(row.backend).label"
+                :aria-label="`第 ${index + 1} 行${primaryOf(row.backend).label}`"
+              >
+              <span v-else class="row-param placeholder"></span>
               <select v-model="row.firmware" class="row-firmware" :aria-label="`第 ${index + 1} 行固件`">
                 <option value="" disabled>选择固件</option>
                 <option v-for="item in data.firmware" :key="item.name" :value="item.name">{{ firmwareOptionLabel(item) }}</option>
@@ -375,8 +519,8 @@ function toolOutput(job: FlashJob): string {
               </div>
             </div>
             <div class="form-actions submit-actions">
-              <span v-if="!profileList.length" class="error">尚无烧录通道：请先到「固件烧录」页新增通道</span>
-              <button class="btn btn-primary" type="button" :disabled="submitting || !profileList.length || !data.firmware.length" @click="submit">
+              <span v-if="!flasherList.length" class="error">没有可用的烧录后端（检查驱动是否安装）</span>
+              <button class="btn btn-primary" type="button" :disabled="submitting || !flasherList.length || !data.firmware.length" @click="submit">
                 {{ submitting ? "提交中…" : "开始烧录" }}
               </button>
             </div>
@@ -455,6 +599,11 @@ function toolOutput(job: FlashJob): string {
         </div>
       </article>
     </div>
+
+    <details class="channel-admin">
+      <summary>高级：命名通道（测试流程里的“固件烧录”动作用）</summary>
+      <FlashChannelsCard />
+    </details>
 
     <!-- 烧录记录（flash_records）：按 SN 追溯、导出 CSV、下载工具日志、打印 -->
     <article class="card records-card">
@@ -564,7 +713,12 @@ function toolOutput(job: FlashJob): string {
 .flash-layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(360px, 1fr); gap: 16px; align-items: start; }
 .stacked-cards { display: flex; flex-direction: column; gap: 16px; }
 .submit-body { display: flex; flex-direction: column; gap: 10px; }
-.submit-row { display: grid; grid-template-columns: 28px minmax(140px, 1.1fr) minmax(160px, 1.3fr) minmax(110px, 1fr) minmax(90px, 0.8fr) auto; gap: 8px; align-items: center; }
+.submit-row { display: grid; grid-template-columns: 28px minmax(150px, 1.05fr) minmax(110px, 0.8fr) minmax(160px, 1.25fr) minmax(110px, 0.9fr) minmax(90px, 0.7fr) auto; gap: 8px; align-items: center; }
+.submit-head-actions { display: flex; gap: 8px; align-items: center; }
+.row-param.placeholder { display: block; }
+.channel-admin { margin-top: 16px; }
+.channel-admin > summary { cursor: pointer; color: var(--text-2); font-size: 12.5px; padding: 8px 2px; }
+.channel-admin[open] > summary { margin-bottom: 10px; }
 .row-index { color: var(--text-3); font-size: 12px; text-align: center; }
 .row-boot { grid-column: 2 / -1; margin-top: -2px; color: var(--text-3); font-size: 11.5px; line-height: 1.5; }
 .submit-actions { justify-content: flex-end; }

@@ -191,6 +191,10 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("GET", "/api/firmware", frozenset({"firmware", "flash"})),
     ("GET", "/api/flasher/profiles", frozenset({"firmware", "flash", "scripts"})),
     ("*", "/api/firmware", frozenset({"firmware"})),
+    # 烧录台行内直接选“烧录方式 + 串口”时会自动维护一条通道：读写通道配置与后端目录对 flash 放开
+    ("PUT", "/api/flasher/profiles", frozenset({"firmware", "flash"})),
+    ("POST", "/api/flasher/test", frozenset({"firmware", "flash"})),
+    ("GET", "/api/flashers", frozenset({"firmware", "flash"})),
     ("*", "/api/flasher", frozenset({"firmware"})),
     ("*", "/api/flashers", frozenset({"firmware"})),
     # 烧录台（手动批量烧录、多工位并行）：烧录台功能
