@@ -18,7 +18,7 @@ PROFILES = {
     "default": "工位2",
     "profiles": [
         {"name": "工位2", "backend": "simulator", "config": {"step_delay_ms": 5}},
-        {"name": "主板串口", "backend": "stm32_isp", "config": {"port": "COM7"}},
+        {"name": "主板串口", "backend": "flashmagic", "config": {"serialport": "COM7"}},
     ],
 }
 
@@ -56,7 +56,7 @@ def test_resolve_default_and_named():
     backend, config, name = resolve_flasher_profile(PROFILES, "")
     assert (backend, config, name) == ("simulator", {"step_delay_ms": 5}, "工位2")
     backend, config, name = resolve_flasher_profile(PROFILES, "主板串口")
-    assert backend == "stm32_isp" and config == {"port": "COM7"} and name == "主板串口"
+    assert backend == "flashmagic" and config == {"serialport": "COM7"} and name == "主板串口"
 
 
 def test_resolve_unknown_lists_available():
@@ -95,14 +95,14 @@ def test_profile_channel_selection(tmp_path):
     second = executor._flasher(cache, "工位2")
     assert first is second
     board = executor._flasher(cache, "主板串口")
-    assert board.name == "stm32_isp"
+    assert board.name == "flashmagic"
     assert board.resource_keys() == ["serial:COM7"]
     with pytest.raises(FlashError, match="烧录通道 工位3 不存在"):
         executor._flasher(cache, "工位3")
 
 
 def test_serial_resource_key_normalization():
-    assert create_flasher("lpc_isp", {"port": r"\\.\COM10"}).resource_keys() == ["serial:COM10"]
+    assert create_flasher("flashmagic", {"serialport": r"\\.\COM10"}).resource_keys() == ["serial:COM10"]
     assert create_flasher("esptool", {"port": "/dev/ttyUSB0"}).resource_keys() == ["serial:TTYUSB0"]
     assert create_flasher("pyocd", {"probe_serial": "s3-probe"}).resource_keys() == ["pyocd:s3-probe"]
     assert create_flasher("jlink", {}).resource_keys() == ["jlink:local"]
@@ -118,7 +118,7 @@ def test_resource_conflict_between_jobs(tmp_path):
     database.initialize()
     profiles = {
         "default": "isp",
-        "profiles": [{"name": "isp", "backend": "stm32_isp", "config": {"port": "COM7"}}],
+        "profiles": [{"name": "isp", "backend": "flashmagic", "config": {"serialport": "COM7"}}],
     }
     database.save_setting("flasher_profiles", profiles)
     RESOURCES.reset()

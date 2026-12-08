@@ -23,6 +23,10 @@ uv run --extra hardware --with pyinstaller python packaging/build.py
 ```
 
 - 产物在 `dist/` 下：`testsystem-<版本>-windows-x64.zip` 或 `testsystem-<版本>-linux-x64.tar.gz`。
+- **带上现网数据（数据库、固件仓、备份）一起打包**：加 `--with-data`（默认取仓库 `src/data`，也可 `--data-dir <目录>` 指定）。数据库用 SQLite backup API 做一致性快照，服务开着也能打；解压后直接启动就带着当前账号、流程、烧录通道与固件仓。**这样的包含账号密码哈希与 MES 密钥，只用于自己部署，不要外发。**
+  ```bash
+  uv run --extra hardware --with pyinstaller python packaging/build.py --with-data
+  ```
 - **PyInstaller 不能交叉打包**：在 Windows 上构建得到 Windows 包，在 Linux 上构建得到 Linux 包。要给 Linux 服务器出包，就在一台 Linux 机器（或 CI）上用同样的命令构建（Linux 上同样先装 uv 和 Node.js 构建前端）。
 - 构建前先确认前端是最新的：脚本发现前端源码比构建产物新会直接报错，按提示执行 `npm run build` 即可。
 

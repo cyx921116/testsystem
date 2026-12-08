@@ -15,6 +15,7 @@ comm_resources.RESOURCES 登记，与生产测试、手动控制、老化通道�
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import time
@@ -27,13 +28,17 @@ from .flasher import (
     create_flasher,
     find_firmware,
     insert_flash_record,
+    next_auto_sn,
     resolve_flasher_profile,
+    summarize_tool_error,
     validate_flash_request,
 )
 from .utils import json_dumps, utc_now
 
 #: 进度落库的节流间隔（秒）：串口 ISP 逐块上报很密，全落库会把 SQLite 写爆
 _PROGRESS_MIN_INTERVAL = 0.3
+#: 卡死判定的最小秒数（配置 flash_stall_timeout_s 不能低于它，测试里可 monkeypatch）
+_MIN_STALL_SECONDS = 30.0
 
 
 class FlashJobManager:
@@ -52,6 +57,8 @@ class FlashJobManager:
         self._threads: dict[int, threading.Thread] = {}
         self._active = 0
         self._stopping = False
+        #: 每个任务最近一次进度回调的时间（monotonic）：卡死看门狗据此判定
+        self._last_progress: dict[int, float] = {}
 
     # ---------- 查询 ----------
 
@@ -162,6 +169,10 @@ class FlashJobManager:
         jobs: list[dict[str, Any]] = []
         for item in prepared:
             firmware = item["firmware"]
+            if not item["sn"]:
+                # 没填 SN：按实际提交顺序自动编号，任务与烧录记录用同一个编号
+                item["sn"] = next_auto_sn(self._db)
+                item["request"]["sn"] = item["sn"]
             job_id = self._db.insert(
                 "INSERT INTO flash_jobs(profile, backend, firmware_name, firmware_version, firmware_sha256, "
                 "sn, target, station, operator, status, progress, message, details_json, created_at, updated_at) "
@@ -259,13 +270,16 @@ class FlashJobManager:
 
         def save(percent: int, message: str) -> None:
             now = time.monotonic()
+            self._last_progress[job_id] = now
             if percent == last["percent"] and now - last["at"] < 2.0:
                 return
             if now - last["at"] < _PROGRESS_MIN_INTERVAL and percent not in (0, 100):
                 return
             last.update(percent=percent, at=now)
+            # 只更新还在执行的任务：卡死被判失败后，卡住的子线程可能又吐进度，不能把 FAIL 改成别的
             self._db.execute(
-                "UPDATE flash_jobs SET progress = ?, message = ?, updated_at = ? WHERE id = ?",
+                "UPDATE flash_jobs SET progress = ?, message = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'RUNNING'",
                 (max(0, min(int(percent), 100)), str(message)[:200], utc_now(), job_id),
             )
 
@@ -292,6 +306,7 @@ class FlashJobManager:
             except Exception:
                 pass
         finally:
+            self._last_progress.pop(job_id, None)
             with self._lock:
                 self._threads.pop(job_id, None)
 
@@ -316,6 +331,7 @@ class FlashJobManager:
             self._record_failure(job, job_id, message, 0)
             return
         flasher = None
+        stuck = False
         started = time.monotonic()
         try:
             backend, config, _ = resolve_flasher_profile(profiles, job["profile"])
@@ -332,7 +348,52 @@ class FlashJobManager:
                 "options": {},
                 "variables": {},
             }
-            result = flasher.flash(request, on_progress=self._progress_saver(job_id))
+            # flash 放到子线程里跑：主线程每秒检查一次进度有没有更新。厂商库/工具卡死时
+            # 既不能一直占着工位，也不能让任务永远 RUNNING——超过 stall 秒没进度就断开。
+            result_box: dict[str, Any] = {}
+            error_box: dict[str, BaseException] = {}
+            done = threading.Event()
+
+            def run_flash() -> None:
+                try:
+                    result_box["result"] = flasher.flash(
+                        request, on_progress=self._progress_saver(job_id)
+                    )
+                except BaseException as exc:  # noqa: BLE001 - 带回主线程统一处理
+                    error_box["error"] = exc
+                finally:
+                    done.set()
+
+            self._last_progress[job_id] = time.monotonic()
+            run_thread = threading.Thread(target=run_flash, name=f"flash-run-{job_id}", daemon=True)
+            run_thread.start()
+            configured_stall = float(self._db.setting("flash_stall_timeout_s", 180) or 180)
+            # 通道自己配了更长的单步超时（如整片擦除 300s）：卡死阈值至少给它留出余量，
+            # 不能把“正在跑但工具不报进度”的正常操作误杀
+            channel_timeout_s = float(config.get("timeout_ms") or 0) / 1000
+            stall_seconds = max(_MIN_STALL_SECONDS, configured_stall,
+                                channel_timeout_s + 30 if channel_timeout_s else 0)
+            stuck = False
+            while not done.wait(timeout=1.0):
+                last_at = self._last_progress.get(job_id, started)
+                if time.monotonic() - last_at <= stall_seconds:
+                    continue
+                # 卡死：先尝试关掉串口/调试会话把子线程逼醒，再判失败
+                stuck = True
+                with contextlib.suppress(Exception):
+                    flasher.close()
+                done.wait(timeout=5.0)
+                raise FlashError(
+                    f"烧录卡死：{int(stall_seconds)} 秒没有进度更新，已断开烧录器并终止任务"
+                    "——检查设备是否掉线/厂商工具是否弹窗卡住，确认后重新提交"
+                )
+            if "error" in error_box:
+                raise error_box["error"]
+            current = self.get(job_id)
+            if current is None or current["status"] != "RUNNING":
+                # 卡死检测已把任务判失败（或任务被别处收尾）：迟到的成功结果不再写留痕
+                return
+            result = result_box["result"]
             context = {
                 "run_id": "",
                 "item": f"flash-job:{job_id}",
@@ -345,7 +406,7 @@ class FlashJobManager:
                 int((time.monotonic() - started) * 1000),
             )
         except FlashError as exc:
-            self._fail(job_id, job, str(exc), started)
+            self._fail(job_id, job, str(exc), started, getattr(exc, "details", None))
         except Exception as exc:
             self._fail(job_id, job, f"烧录异常：{exc}", started)
         finally:
@@ -354,12 +415,35 @@ class FlashJobManager:
                     flasher.close()
                 except Exception:
                     pass
-            RESOURCES.release(owner)
+            if stuck and "run_thread" in locals() and run_thread.is_alive():
+                # 子线程还卡着：先不释放资源，等它退出后再释放，避免同一串口被下一个任务抢去
+                threading.Thread(
+                    target=lambda: (run_thread.join(), RESOURCES.release(owner)),
+                    name=f"flash-release-{job_id}",
+                    daemon=True,
+                ).start()
+            else:
+                RESOURCES.release(owner)
 
-    def _fail(self, job_id: int, job: dict[str, Any], message: str, started: float) -> None:
-        """失败收尾：更新任务状态 + 写一条失败的 flash_records（成败都要可追溯）。"""
+    def _fail(self, job_id: int, job: dict[str, Any], message: str, started: float,
+              details: dict[str, Any] | None = None) -> None:
+        """失败收尾：更新任务状态 + 写一条失败的 flash_records（成败都要可追溯）。
+
+        details 带后端给的排错信息（工具输出尾部、返回码），页面「详情」可展开。
+        兜底：任何后端漏了摘要、消息里带多行的，这里压成一行并保留原始尾部——
+        烧录台历史的结果列不能被厂商工具的整段输出撑爆。
+        已经在别的路径收尾（例如卡死检测）的任务不重复写失败记录。"""
+        current = self.get(job_id)
+        if current is None or current["status"] not in ("QUEUED", "RUNNING"):
+            return
+        if "\n" in message or "\r" in message:
+            raw = message
+            summary = summarize_tool_error(raw)
+            if summary:
+                message = summary
+            details = {"log_tail": raw[-2000:], **(details or {})}
         duration_ms = int((time.monotonic() - started) * 1000)
-        self._finish(job_id, "FAIL", message, {}, duration_ms)
+        self._finish(job_id, "FAIL", message, details or {}, duration_ms)
         request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": {}, "variables": {}}
         result = {
             "ok": False,

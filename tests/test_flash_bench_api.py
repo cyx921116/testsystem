@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -51,7 +52,7 @@ def test_profiles_roundtrip(bench_env):
         "default": "工位1",
         "profiles": [
             {"name": "工位1", "backend": "simulator", "config": {"step_delay_ms": 10}},
-            {"name": "主板", "backend": "stm32_isp", "config": {"port": "COM7", "enter_mode": "dtr_rts"}},
+            {"name": "主板", "backend": "forge_writer", "config": {"chip_index": 7}},
         ],
     })
     assert saved.status_code == 200, saved.text
@@ -162,7 +163,7 @@ def test_flow_resource_conflict_covers_flasher_channel(bench_env):
     database = bench_env
     database.save_setting("flasher_profiles", {
         "default": "default",
-        "profiles": [{"name": "default", "backend": "stm32_isp", "config": {"port": "COM77"}}],
+        "profiles": [{"name": "default", "backend": "flashmagic", "config": {"serialport": "COM77"}}],
     })
     definition = {
         "schema_version": 1,
@@ -292,3 +293,78 @@ def test_flash_job_history_cleanup(bench_env):
     assert all(job["id"] != rid for job in client.get("/api/flash-jobs").json())
     # 追溯都在（删除任务行不影响 flash_records）
     assert bench_env.one("SELECT COUNT(*) AS c FROM flash_records WHERE sn = 'SN-CL3'")["c"] == 1
+
+
+def _wait_no_active(client: TestClient, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not client.get("/api/flash-jobs/active").json():
+            return
+        time.sleep(0.05)
+    raise AssertionError("烧录任务没有在时限内结束")
+
+
+def test_auto_sn_and_flash_records_api(bench_env, tmp_path):
+    """没填 SN：按实际顺序生成 AUTO-000001/000002；记录可按 SN 查、导出 CSV、下载日志。"""
+    import os
+
+    bench_env.save_setting("flasher_profiles", {
+        "default": "default",
+        "profiles": [{"name": "default", "backend": "simulator", "config": {"step_delay_ms": 5}}],
+    })
+    client = TestClient(app_module.app)
+    login(client)
+
+    first = client.post("/api/flash-jobs", json={
+        "items": [{"profile": "default", "firmware": "bench_v1.0.0.bin", "sn": ""}],
+    })
+    assert first.status_code == 201, first.text
+    assert first.json()[0]["sn"] == "AUTO-000001"
+    _wait_no_active(client)
+    second = client.post("/api/flash-jobs", json={
+        "items": [{"profile": "default", "firmware": "bench_v1.0.0.bin", "sn": ""}],
+    })
+    assert second.json()[0]["sn"] == "AUTO-000002"
+    _wait_no_active(client)
+
+    listed = client.get("/api/flash-records?sn=AUTO-00000")
+    assert listed.status_code == 200, listed.text
+    payload = listed.json()
+    assert payload["total"] == 2
+    assert [item["sn"] for item in payload["items"]] == ["AUTO-000002", "AUTO-000001"]
+    assert all(item["ok"] for item in payload["items"])
+
+    # 手动补一条带日志文件的记录，验证下载
+    data_root = Path(os.environ["TESTSYSTEM_DATA_DIR"])
+    log_dir = data_root / "logs" / "flash"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "sample.log").write_text("RESULT: File verified\nline2", encoding="utf-8")
+    bench_env.execute(
+        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, firmware_name, firmware_version, "
+        "firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+        "VALUES (NULL, 'flash-job:99', 'SN-LOG', '', '', 'fw.bin', '1.0.0', '', 'flashmagic', 1, 'ok', 12, ?, ?)",
+        ('{"log_file": "logs/flash/sample.log"}', "2026-12-08T00:00:00Z"),
+    )
+    record_id = bench_env.one("SELECT id FROM flash_records WHERE sn = 'SN-LOG'")["id"]
+    logs = client.get(f"/api/flash-records/{record_id}/log")
+    assert logs.status_code == 200
+    assert "RESULT: File verified" in logs.text
+    assert "SN-LOG" in logs.headers.get("content-disposition", "")
+    missing = client.get("/api/flash-records/99999/log")
+    assert missing.status_code == 404
+
+    # 越界路径：details_json 里指到 logs/ 之外必须拒绝
+    bench_env.execute(
+        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, firmware_name, firmware_version, "
+        "firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+        "VALUES (NULL, '', 'SN-EVIL', '', '', '', '', '', 'simulator', 1, '', 0, ?, ?)",
+        ('{"log_file": "../../etc/passwd"}', "2026-12-08T00:00:00Z"),
+    )
+    evil_id = bench_env.one("SELECT id FROM flash_records WHERE sn = 'SN-EVIL'")["id"]
+    assert client.get(f"/api/flash-records/{evil_id}/log").status_code == 404
+
+    exported = client.get("/api/flash-records/export.csv?sn=AUTO-00000")
+    assert exported.status_code == 200
+    assert exported.text.startswith("\ufeff")
+    assert "记录号,SN,烧录结果" in exported.text
+    assert "AUTO-000001" in exported.text and "AUTO-000002" in exported.text

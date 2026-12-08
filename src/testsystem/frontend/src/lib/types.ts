@@ -47,6 +47,8 @@ export interface StationSettings {
   max_parallel_tests?: number;
   /** 烧录台并行上限：同时执行的手动烧录任务数 */
   flash_job_parallel?: number;
+  /** 烧录卡死判定：连续多少秒没有进度就断开烧录器并判失败 */
+  flash_stall_timeout_s?: number;
   auto_upload: boolean;
   /** 扫码即测：扫码预检通过后自动开始测试 */
   auto_start?: boolean;
@@ -283,6 +285,29 @@ export interface FirmwareItem {
   size: number;
   sha256: string;
   registered_at: string;
+  /** Intel HEX 的地址范围（.bin 没有）；LPC：引导程序 0x0 起、应用 0x4000 起 */
+  start_address?: number;
+  end_address?: number;
+}
+
+/** 烧录追溯记录（GET /api/flash-records）：按 SN 可查、可导出、可下载工具日志。 */
+export interface FlashRecordItem {
+  id: number;
+  run_id?: string | null;
+  item_path?: string | null;
+  sn: string;
+  station: string;
+  operator: string;
+  firmware_name: string;
+  firmware_version: string;
+  firmware_sha256: string;
+  backend: string;
+  ok: boolean;
+  message: string;
+  duration_ms: number;
+  finished_at: string;
+  log_file: string;
+  has_log: boolean;
 }
 
 export interface FlasherInfo {

@@ -6,6 +6,7 @@ import pytest
 
 from testsystem.flasher import (
     FlashError,
+    summarize_tool_error,
     SimulatorFlasher,
     create_flasher,
     find_firmware,
@@ -195,12 +196,12 @@ def test_create_flasher_unknown_backend():
 def test_flasher_catalog_lists_backends():
     catalog = flasher_catalog()
     names = {item["name"] for item in catalog}
-    assert names == {"simulator", "jlink", "external_tool", "stm32_isp", "lpc_isp", "esptool", "pyocd", "forge_writer"}
+    assert names == {"simulator", "jlink", "external_tool", "esptool", "pyocd", "forge_writer", "flashmagic"}
     simulator = next(item for item in catalog if item["name"] == "simulator")
     assert simulator["driver_available"] is True
     assert simulator["description"]
-    # 串口 ISP 只依赖 pyserial（hardware extra 必装），目录里应标记为可用
-    assert next(item for item in catalog if item["name"] == "stm32_isp")["driver_available"] is True
+    # esptool 依赖随 hardware extra 安装，目录里应标记为可用
+    assert next(item for item in catalog if item["name"] == "esptool")["driver_available"] is True
 
 
 def test_corrupted_index_entries_raise_readable_errors(firmware_repo):
@@ -215,3 +216,73 @@ def test_corrupted_index_entries_raise_readable_errors(firmware_repo):
     index_path.write_text('[{"version": "1.0.0"}]', encoding="utf-8")
     with pytest.raises(FlashError, match="缺少固件名称"):
         load_firmware_index()
+
+
+def test_summarize_tool_error_skips_noise_and_picks_error_line():
+    """厂商工具的多行输出压成一行：跳过横幅/驱动清单/traceback/URL，优先取错误行。"""
+    output = (
+        "FlashMagic\n13.65 build 6730\n(c) Embedded Systems Academy\n"
+        "ARM7 UART Driver 5.06.6367\nCortex UART Driver 8.80.6730\nUSB Driver 3.02\n\n"
+        "Use -h to get some help\n\n"
+        "Traceback (most recent call last):\n"
+        '  File "tool.py", line 10, in <module>\n'
+        "RuntimeError: No ACK received from target. See https://example.com/help\n"
+    )
+    summary = summarize_tool_error(output)
+    assert summary == "RuntimeError: No ACK received from target."
+    assert "\n" not in summary
+
+
+def test_summarize_tool_error_fallback_and_truncation():
+    """没有错误关键词时取最后一条有内容的行；超长截断加省略号；全噪声返回空串。"""
+    assert summarize_tool_error("第一步完成\n最后一行内容") == "最后一行内容"
+    long_line = "x" * 500
+    summary = summarize_tool_error(long_line, max_length=80)
+    assert len(summary) == 80 and summary.endswith("…")
+    assert summarize_tool_error("FlashMagic\nUSB Driver 3.02\n\n") == ""
+    assert summarize_tool_error("") == ""
+
+
+def test_summarize_tool_error_keeps_chinese_error_line():
+    summary = summarize_tool_error("提示：开始\n烧录失败：芯片无应答\n完成")
+    assert summary == "烧录失败：芯片无应答"
+
+
+def test_register_firmware_records_hex_address_range(tmp_path):
+    """Intel HEX 登记时记录地址范围（LPC：引导程序 0x0 起、应用 0x4000 起），前端据此区分。"""
+    from testsystem.flasher import firmware_address_range
+
+    app = tmp_path / "lpc1768_app.hex"
+    app.write_text(":10400000104E0020AD080008AD080008AD08000800\n:00000001FF\n", encoding="ascii")
+    entry = register_firmware(app, version="1.0.0")
+    assert entry["start_address"] == 0x4000
+    assert entry["end_address"] == 0x4010
+    assert firmware_address_range(app) == (0x4000, 0x4010)
+
+    binary = tmp_path / "app.bin"
+    binary.write_bytes(b"\x00" * 32)
+    entry = register_firmware(binary, version="1.0.0")
+    assert "start_address" not in entry  # .bin 没有地址信息
+
+
+def test_load_firmware_index_backfills_address_range(tmp_path, monkeypatch, firmware_repo):
+    """升级前登记的老条目没有地址范围：列表时按仓里的文件补算，不改坏清单。"""
+    from testsystem.flasher import firmware_dir, load_firmware_index, save_firmware_index
+
+    register_firmware(firmware_repo, version="1.0.0")
+    index = load_firmware_index()
+    stripped = [{key: value for key, value in item.items()
+                 if key not in ("start_address", "end_address")} for item in index]
+    save_firmware_index(stripped)
+    reloaded = load_firmware_index()
+    assert reloaded[0]["name"] == "app.bin"
+    assert "start_address" not in reloaded[0]  # .bin 仍没有地址信息
+
+    hex_file = firmware_dir() / "fw.hex"
+    hex_file.write_text(":10400000104E0020AD080008AD080008AD08000800\n:00000001FF\n", encoding="ascii")
+    stripped.append({"id": "fw_old", "name": "fw.hex", "version": "0.1", "size": hex_file.stat().st_size,
+                     "sha256": "0" * 64, "registered_at": "2026-01-01T00:00:00+00:00"})
+    save_firmware_index(stripped)
+    reloaded = load_firmware_index()
+    old = next(item for item in reloaded if item["name"] == "fw.hex")
+    assert (old["start_address"], old["end_address"]) == (0x4000, 0x4010)

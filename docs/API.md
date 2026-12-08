@@ -137,12 +137,12 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/firmware` | 固件烧录、烧录台 | → `固件[]` | 409 `…请修复或移除固件仓目录下的 firmware.json 后重试`（清单损坏） |
+| GET | `/api/firmware` | 固件烧录、烧录台 | → `固件[]`（Intel HEX 带 `start_address`/`end_address` 地址范围，用于区分引导程序/应用；.bin 无） | 409 `…请修复或移除固件仓目录下的 firmware.json 后重试`（清单损坏） |
 | POST | `/api/firmware` | 固件烧录 | `{source: 工作站本地路径(≤500), version(≤64), product_model?, description?}` → 201 `固件`。复制进固件仓并记录 SHA-256 | 422 文件不存在 / 同名同版本已存在等 |
 | POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`description` 可选 → 201 `固件` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 |
 | POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过 | 422 固件不存在 / 文件缺失 / 校验和不符 |
 | DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware}`。清单条目与仓里文件一并删除；按名称或 ID 均可 | 409 `固件 … 正被流程引用（…）`（启用中的流程 flash 动作按名引用）；404 `固件未登记：…` |
-| GET | `/api/flashers` | 固件烧录 | → `[{name, description, driver_available}]`（simulator / stm32_isp / lpc_isp / esptool / pyocd / forge_writer / jlink / external_tool） | 401 / 403 |
+| GET | `/api/flashers` | 固件烧录 | → `[{name, description, driver_available}]`（simulator / esptool / pyocd / forge_writer / flashmagic / jlink / external_tool） | 401 / 403 |
 | GET | `/api/flasher/profiles` | 固件烧录、烧录台、流程编排 | → `{default: 通道名, profiles: [{name, backend, config}]}`（烧录通道：流程 flash 动作与烧录台按名字选用） | 401 / 403 |
 | PUT | `/api/flasher/profiles` | 固件烧录 | `{default, profiles: [{name(≤40), backend, config?}]}` → 同结构；整体保存，名字唯一、backend 必须在注册表内、default 必须在列表里；旧 `flasher` 键同步默认通道 | 422 `烧录通道配置…`（名字重复/后端不支持等） |
 | GET | `/api/flasher/config` | 固件烧录 | → `{backend, config}`（视图 = 通道配置里的默认通道，兼容旧字段） | 401 / 403 |
@@ -155,6 +155,9 @@
 | POST | `/api/flash-jobs/{job_id}/cancel` | 烧录台 | → `任务`。只能取消还在排队的任务（RUNNING 不支持中断，防半砖） | 409 `任务 #… 已在执行…` / `不存在` |
 | DELETE | `/api/flash-jobs/{job_id}` | 烧录台 | → `{ok, message, job}`。从烧录台历史删除一条已结束的任务；flash_records 追溯保留 | 409 排队/执行中 / 不存在 |
 | DELETE | `/api/flash-jobs` | 烧录台 | → `{ok, cleared, message}`。清空全部已结束的历史任务行；flash_records 追溯保留 | 401 / 403 |
+| GET | `/api/flash-records` | 烧录台 / 报告中心 / 固件烧录 | 查询参数 `sn`（模糊）、`ok`（`1`/`0`）、`date_from`/`date_to`（本地日期）、`limit`（≤200）、`offset` → `{total, items}`；item 含 SN/固件/版本/SHA-256/后端/结果/耗时/完成时间/`has_log`（自动编号的 SN 形如 `AUTO-000001`） | 422 日期或结果筛选值无效 |
+| GET | `/api/flash-records/export.csv` | 同上 | 同筛选条件 → CSV（带 BOM，Excel 可直接打开） | 422 |
+| GET | `/api/flash-records/{record_id}/log` | 同上 | → 该条记录的厂商工具完整日志（text/plain 下载）；升级前的老记录没有日志文件 | 404 记录不存在 / 没有日志 / 日志文件已被清理 |
 
 **固件**：`{id, name, version, product_model, description, size, sha256, registered_at}`（校验接口的返回里另带 `path`）。
 

@@ -52,6 +52,7 @@ from .backup import BackupError, BackupManager
 from .carvera import COMM_LOG
 from .comm_resources import RESOURCES, resource_key, resource_label
 from .compiler import ScriptValidationError, compile_script, iter_test_nodes
+from .config import data_dir as config_data_dir
 from .config import static_dir
 from .data_codec import DataCodecError, build_frame, validate_codec_config
 from .database import DEFAULT_FLASHER_CONFIG, DEFAULT_MES_CONFIG, DEFAULT_SETTINGS, Database
@@ -194,6 +195,8 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("*", "/api/flashers", frozenset({"firmware"})),
     # 烧录台（手动批量烧录、多工位并行）：烧录台功能
     ("*", "/api/flash-jobs", frozenset({"flash"})),
+    # 烧录记录（按 SN 追溯、导出 CSV、下载工具日志）：烧录台/报告中心/固件烧录均可查
+    ("*", "/api/flash-records", frozenset({"flash", "reports", "firmware"})),
     # 串口列表给烧录通道/通讯配置/手动控制的串口下拉用（只读枚举，不建立连接）
     ("GET", "/api/serial-ports", frozenset({"firmware", "flash", "protocols", "manual"})),
     # 老化测试：任务、通道的启动/停止与记录导出（扫码/不扫码都在这个功能里）
@@ -310,6 +313,7 @@ class SettingsPayload(BaseModel):
     max_parallel_tests: int | None = Field(default=None, ge=1, le=32)
     auto_start: bool | None = None
     flash_job_parallel: int | None = Field(default=None, ge=1, le=16)
+    flash_stall_timeout_s: int | None = Field(default=None, ge=30, le=3600)
     aging_keep_days: int | None = Field(default=None, ge=0, le=3650)
     auto_backup: bool | None = None
     backup_interval_hours: int | None = Field(default=None, ge=1, le=720)
@@ -1801,6 +1805,126 @@ def clear_flash_job_history() -> dict[str, Any]:
     """清空烧录台历史（删除全部已结束的任务行）；flash_records 的 SN 追溯保留。"""
     count = flash_jobs.clear_history()
     return {"ok": True, "cleared": count, "message": f"已清除 {count} 条历史任务（烧录追溯记录保留）"}
+
+
+def _flash_record_filters(sn: str, ok: str, date_from: str, date_to: str) -> tuple[list[str], list[Any]]:
+    """烧录记录列表/导出共用的筛选条件（SN 模糊、结果、本地日期范围）。"""
+    conditions: list[str] = []
+    params: list[Any] = []
+    if sn.strip():
+        conditions.append("sn LIKE ?")
+        params.append(f"%{sn.strip()}%")
+    if ok not in ("", None):
+        if ok not in ("0", "1"):
+            raise HTTPException(422, "结果筛选值应为 1（成功）或 0（失败）")
+        conditions.append("ok = ?")
+        params.append(int(ok))
+    for text, operator in ((date_from, ">="), (date_to, "<")):
+        if text.strip():
+            bounds = local_date_bounds_utc(text)
+            if bounds is None:
+                raise HTTPException(422, "日期格式应为 YYYY-MM-DD")
+            conditions.append(f"finished_at {operator} ?")
+            params.append(bounds[0 if operator == ">=" else 1])
+    return conditions, params
+
+
+def _flash_record_item(row: sqlite3.Row) -> dict[str, Any]:
+    """烧录记录列表项：details 里只取日志文件名，不把两万行工具输出带回前端。"""
+    try:
+        details = json.loads(row["details_json"] or "{}")
+    except (TypeError, ValueError):
+        details = {}
+    log_file = str(details.get("log_file") or "")
+    return {
+        "id": row["id"],
+        "run_id": row["run_id"],
+        "item_path": row["item_path"],
+        "sn": row["sn"],
+        "station": row["station"],
+        "operator": row["operator"],
+        "firmware_name": row["firmware_name"],
+        "firmware_version": row["firmware_version"],
+        "firmware_sha256": row["firmware_sha256"],
+        "backend": row["backend"],
+        "ok": bool(row["ok"]),
+        "message": row["message"],
+        "duration_ms": row["duration_ms"],
+        "finished_at": row["finished_at"],
+        "log_file": log_file,
+        "has_log": bool(log_file),
+    }
+
+
+@app.get("/api/flash-records")
+def list_flash_records(
+    sn: str = "",
+    ok: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """烧录追溯记录（flash_records）：按 SN / 结果 / 完成日期筛选，最新的在前。"""
+    conditions, params = _flash_record_filters(sn, ok, date_from, date_to)
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    total = database.one(f"SELECT COUNT(*) AS count FROM flash_records {where}", tuple(params))["count"]
+    rows = database.all(
+        f"SELECT * FROM flash_records {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+        (*params, limit, offset),
+    )
+    return {"total": total, "items": [_flash_record_item(row) for row in rows]}
+
+
+@app.get("/api/flash-records/export.csv")
+def export_flash_records(sn: str = "", ok: str = "", date_from: str = "", date_to: str = "") -> PlainTextResponse:
+    """导出烧录记录为 CSV（当前筛选条件全部记录，带 BOM，Excel 可直接打开）。"""
+    conditions, params = _flash_record_filters(sn, ok, date_from, date_to)
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    rows = database.iter_rows(f"SELECT * FROM flash_records {where} ORDER BY id DESC", tuple(params))
+    buffer = io.StringIO()
+    buffer.write("﻿")
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow([
+        "记录号", "SN", "烧录结果", "固件", "版本", "SHA-256", "通道/后端", "工站", "操作员",
+        "耗时(ms)", "完成时间", "日志文件", "消息",
+    ])
+    for row in rows:
+        details = json.loads(row["details_json"] or "{}")
+        writer.writerow([
+            row["id"], row["sn"], "成功" if row["ok"] else "失败",
+            row["firmware_name"], row["firmware_version"], row["firmware_sha256"],
+            row["backend"], row["station"], row["operator"], row["duration_ms"],
+            local_time_text(row["finished_at"]), details.get("log_file", ""), row["message"],
+        ])
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return PlainTextResponse(
+        buffer.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="flash-records-{stamp}.csv"'},
+    )
+
+
+@app.get("/api/flash-records/{record_id}/log")
+def download_flash_log(record_id: int) -> FileResponse:
+    """下载某条烧录记录对应的厂商工具完整日志（flashmagic / external_tool 等）。"""
+    row = database.one("SELECT * FROM flash_records WHERE id = ?", (record_id,))
+    if row is None:
+        raise HTTPException(404, f"烧录记录 #{record_id} 不存在")
+    try:
+        details = json.loads(row["details_json"] or "{}")
+    except (TypeError, ValueError):
+        details = {}
+    relative = str(details.get("log_file") or "").strip()
+    if not relative:
+        raise HTTPException(404, "这条记录没有保存工具日志（升级前的记录只有摘要）")
+    data_root = config_data_dir().resolve()
+    logs_root = (data_root / "logs").resolve()
+    path = (data_root / relative).resolve()
+    # 只允许下载数据目录 logs/ 下的文件：details_json 是历史数据，不能当成任意路径读
+    if not str(path).startswith(str(logs_root)) or not path.is_file():
+        raise HTTPException(404, "日志文件已不存在（可能被清理）")
+    filename = f"{row['sn'] or 'record'}-{row['firmware_name'] or 'flash'}-{record_id}.log"
+    return FileResponse(path, filename=filename, media_type="text/plain; charset=utf-8")
 
 
 @app.get("/api/settings")

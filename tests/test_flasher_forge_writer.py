@@ -11,6 +11,15 @@ from testsystem.flashers import forge_writer
 from testsystem.flashers.forge_writer import ForgeWriterFlasher
 
 
+@pytest.fixture(autouse=True)
+def fake_adapter(monkeypatch):
+    """单测不依赖真机适配器：默认视作 USB Debug Adapter 在位。"""
+    monkeypatch.setattr(
+        forge_writer, "_present_fortior_devices",
+        lambda vid: {"USB\\VID_1B3F&PID_8000\\fake"},
+    )
+
+
 @pytest.fixture()
 def firmware_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
@@ -116,8 +125,11 @@ def test_exit_failure_reports_log(firmware_repo, tool_exe, monkeypatch):
     # Result.log 的 mtime 要是"新的"（_log_tail 只取 30 秒内写过的）
     (tool_exe.parent / "Result.log").touch()
     flasher = ForgeWriterFlasher({"tool_path": str(tool_exe)})
-    with pytest.raises(FlashError, match="第四步失败.*7844"):
+    with pytest.raises(FlashError, match="第四步失败") as excinfo:
         flasher.flash({"firmware": "fu6861_v1.0.0.bin", "sn": "", "options": {}})
+    # 工具日志尾部只进 details（一行消息不塞多行日志），页面「详情」可展开
+    assert "7844" in excinfo.value.details["log_tail"]
+    assert "\n" not in str(excinfo.value)
 
 
 def test_timeout(firmware_repo, tool_exe, monkeypatch):
@@ -191,3 +203,38 @@ def test_log_tail_reads_gbk(tmp_path):
     flasher = ForgeWriterFlasher({"tool_path": str(tool)})
     tail = flasher._log_tail(tool)
     assert "烧录成功" in tail
+
+def test_error_dialog_text_reported(firmware_repo, tool_exe, monkeypatch):
+    """工具弹错误框（如 Read Chip ID Error）被自动点掉后，弹窗文字要进失败消息。"""
+    import threading
+
+    fake = FakeRun([0xFF0005])
+    monkeypatch.setattr(forge_writer.subprocess, "run", fake)
+    monkeypatch.setattr(
+        forge_writer, "_start_dialog_watcher",
+        lambda tool: (threading.Event(), ["Identify Chip | Read Chip ID Error! | 确定"]),
+    )
+    flasher = ForgeWriterFlasher({"tool_path": str(tool_exe)})
+    with pytest.raises(FlashError, match="Read Chip ID Error"):
+        flasher.flash({"firmware": "fu6861_v1.0.0.bin", "sn": "", "options": {}})
+
+def test_log_watcher_catches_communication_error(tmp_path):
+    """工具写 Result.log 报通讯错误：监看线程要立刻抓到（真实运行时随后 taskkill 工具）。"""
+    import os
+    import time
+
+    if os.name != "nt":
+        pytest.skip("峰岹工具只在 Windows 上运行")
+    tool = tmp_path / "FTMcuForgeWriter.exe"
+    tool.write_bytes(b"MZ fake")
+    log = tmp_path / "Result.log"
+    log.write_text("", encoding="utf-8")
+    stop, captured = forge_writer._start_log_watcher(tool)
+    try:
+        log.write_text("Failed: USB communication lost\n", encoding="utf-8")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not captured:
+            time.sleep(0.1)
+    finally:
+        stop.set()
+    assert captured and "USB communication lost" in captured[0]

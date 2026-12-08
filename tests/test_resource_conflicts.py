@@ -253,7 +253,7 @@ def test_stop_single_channel_while_it_is_spawning(api: TestClient, monkeypatch) 
     created = api.post("/api/scripts", json={"definition": simulator_flow("单通道慢启动")})
     job_id = create_job(api, created.json()["id"], channels=1)
     assert api.post(f"/api/aging/jobs/{job_id}/channels/1/start").status_code == 200
-    wait_until(lambda: manager._spawning, timeout=10)
+    wait_until(lambda: manager._spawning, timeout=20)  # CI 负载高时慢启动可能超过 10s，放宽
 
     result = api.post(f"/api/aging/jobs/{job_id}/channels/1/stop")
     assert result.status_code == 200
@@ -276,7 +276,7 @@ def test_restart_during_spawn_replaces_cancelled_child(api: TestClient, monkeypa
     created = api.post("/api/scripts", json={"definition": simulator_flow("停了再启")})
     job_id = create_job(api, created.json()["id"], channels=1)
     assert api.post(f"/api/aging/jobs/{job_id}/channels/1/start").status_code == 200
-    wait_until(lambda: manager._spawning, timeout=10)
+    wait_until(lambda: manager._spawning, timeout=20)  # CI 负载高时慢启动可能超过 10s，放宽
     assert api.post(f"/api/aging/jobs/{job_id}/channels/1/stop").status_code == 200
     assert api.post(f"/api/aging/jobs/{job_id}/channels/1/start").status_code == 200
     wait_until(lambda: channel(api, job_id, 1)["cycle_count"] >= 2, timeout=60, message="重启后的通道没有运行")

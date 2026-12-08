@@ -3,7 +3,7 @@
 import { computed, onMounted, reactive, ref } from "vue";
 import { api } from "../lib/api";
 import { formatTime, parseJsonField } from "../lib/format";
-import type { FlasherInfo, FlasherProfile, FlasherProfiles, SerialPortInfo } from "../lib/types";
+import type { FirmwareItem, FlasherInfo, FlasherProfile, FlasherProfiles, SerialPortInfo } from "../lib/types";
 import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
@@ -19,8 +19,8 @@ const fileInput = ref<HTMLInputElement | null>(null);
 
 /** 烧录后端 → 中文名（与后端 flasher_catalog 的描述对应）。 */
 const backendLabels: Record<string, string> = {
-  simulator: "内置仿真器", stm32_isp: "STM32 串口 ISP", lpc_isp: "LPC17xx 串口 ISP",
-  esptool: "ESP32（esptool）", pyocd: "SWD（pyOCD）", forge_writer: "峰岹 ForgeWriter",
+  simulator: "内置仿真器", esptool: "ESP32（esptool）", pyocd: "SWD（pyOCD）",
+  forge_writer: "峰岹 ForgeWriter", flashmagic: "Flash Magic（LPC 系列）",
   jlink: "SEGGER J-Link", external_tool: "外部命令行工具",
 };
 
@@ -35,6 +35,8 @@ interface BackendField {
   help?: string;
   required?: boolean;
   serialPort?: boolean;
+  /** 收进「高级参数」：默认收起，少占版面 */
+  advanced?: boolean;
 }
 
 const BACKEND_FIELDS: Record<string, BackendField[]> = {
@@ -42,25 +44,19 @@ const BACKEND_FIELDS: Record<string, BackendField[]> = {
     { key: "step_delay_ms", label: "每阶段仿真延迟 ms", type: "number", default: 50 },
     { key: "fail_at_stage", label: "注入失败的阶段（测试用）", type: "text", placeholder: "如：写入固件" },
   ],
-  stm32_isp: [
-    { key: "port", label: "串口号", type: "text", default: "COM3", required: true, serialPort: true },
-    { key: "baudrate", label: "波特率", type: "number", default: 115200 },
-    { key: "enter_mode", label: "进 boot 方式", type: "select", default: "manual", options: [
-      { value: "manual", label: "manual · 人工 BOOT0=1 复位" }, { value: "dtr_rts", label: "dtr_rts · 自动复位电路" },
-    ] },
-    { key: "base_address", label: "基地址", type: "text", default: "0x08000000", help: "Flash 起始地址；固件带偏移时才需要改" },
-    { key: "unprotect", label: "解除读保护（整片擦除！）", type: "checkbox", default: false },
-    { key: "erase_timeout_ms", label: "擦除超时 ms", type: "number", default: 60000 },
-  ],
-  lpc_isp: [
-    { key: "port", label: "串口号", type: "text", default: "COM3", required: true, serialPort: true },
-    { key: "baudrate", label: "波特率", type: "number", default: 115200 },
-    { key: "enter_mode", label: "进 ISP 方式", type: "select", default: "manual", options: [
-      { value: "manual", label: "manual · 人工按住 ISP 键复位" }, { value: "dtr_rts", label: "dtr_rts · 自动复位电路" },
-      { value: "auto_baud", label: "auto_baud · 已在 bootloader" },
-    ] },
-    { key: "base_address", label: "基地址", type: "text", default: "0x0" },
-    { key: "flash_kb", label: "芯片容量 KB", type: "number", default: 512, help: "LPC1768 = 512；小容量型号改成实际值防止越界擦写" },
+  flashmagic: [
+    { key: "serialport", label: "串口号", type: "text", default: "COM3", required: true, serialPort: true },
+    { key: "baudrate", label: "波特率", type: "number", default: 57600,
+      help: "LPC1768 实测只在 57600 下 autobaud 可靠（115200/9600/38400 均失败）" },
+    { key: "device", label: "器件名", type: "text", default: "LPC1768",
+      help: "Flash Magic 器件名，如 LPC1768 / LPC1769（--device 参数）" },
+    { key: "tool_path", label: "fm.exe 路径（可选）", type: "text", advanced: true,
+      placeholder: "留空 = 用程序自带的 vendor/flash_magic 工具" },
+    { key: "verify_device", label: "烧录后读回向量表校验（设备级）", type: "checkbox", default: true, advanced: true,
+      help: "文件校验后再读回 0x0 的向量表：引导程序缺失/空片/复位向量异常会判失败，避免「显示成功但板子不启动」" },
+    { key: "full_erase", label: "整片擦除（--erasedevice）", type: "checkbox", default: false, advanced: true,
+      help: "默认只擦固件覆盖的扇区：烧应用保留引导程序、烧引导程序保留应用，两者可以分别选、分别烧。勾选后整片擦除（两半都清空，之后要按顺序分别烧）" },
+    { key: "timeout_ms", label: "超时 ms（整片擦除+烧录+校验）", type: "number", default: 300000, advanced: true },
   ],
   esptool: [
     { key: "port", label: "串口号", type: "text", default: "COM3", required: true, serialPort: true },
@@ -85,7 +81,11 @@ const BACKEND_FIELDS: Record<string, BackendField[]> = {
   forge_writer: [
     { key: "chip_index", label: "芯片型号索引（-F）", type: "number", default: 7,
       help: "对照工具界面 Chip Type 下拉顺序（文档：F0=FU68XX、F1=FU6812、F2=FU6813…）；本台架 FU6861L 实测 7" },
-    { key: "timeout_ms", label: "单次调用超时 ms", type: "number", default: 120000 },
+    { key: "timeout_ms", label: "单次调用超时 ms", type: "number", default: 120000, advanced: true },
+    { key: "usb_vid", label: "烧录器 USB VID", type: "text", default: "1B3F", advanced: true,
+      help: "USB Debug Adapter 的 VID（默认 1B3F）；烧录期间每秒检查，设备被拔掉/掉线立即判失败" },
+    { key: "tool_stall_s", label: "工具无活动超时（秒，0=关）", type: "number", default: 60, advanced: true,
+      help: "工具连续这么久没有任何日志/弹窗活动就判定通讯中断并结束烧录" },
   ],
   jlink: [
     { key: "chip_name", label: "器件名", type: "text", default: "Cortex-M4", required: true },
@@ -99,6 +99,60 @@ const BACKEND_FIELDS: Record<string, BackendField[]> = {
     { key: "success_text", label: "成功关键字（可选）", type: "text", help: "返回码 0 且输出包含该文本才算成功" },
   ],
 };
+
+/** 固件角色（LPC 约定）：引导程序从 0x0 起且不超过 16KB，应用从 0x4000 起；.bin 无地址信息。 */
+function firmwareRole(item: FirmwareItem): "" | "引导程序" | "应用程序" | "整片镜像" {
+  const start = item.start_address;
+  const end = item.end_address;
+  if (start == null || end == null) return "";
+  if (start >= 0x100000) return "";  // 高位地址（如 STM32 0x08000000）不是 LPC 布局，不做角色标注
+  if (start === 0) return end <= 0x4000 ? "引导程序" : "整片镜像";
+  if (start >= 0x4000) return "应用程序";
+  return "";
+}
+
+function firmwareRange(item: FirmwareItem): string {
+  if (item.start_address == null || item.end_address == null) return "—";
+  return `0x${item.start_address.toString(16).toUpperCase()}–0x${item.end_address.toString(16).toUpperCase()}`;
+}
+
+/** 新增通道时默认沿用上次选的后端类型（下拉不要每次都跳回第一个）。 */
+const LAST_BACKEND_KEY = "pilot.flash.lastBackend";
+
+function rememberedBackend(): string {
+  try {
+    const saved = window.localStorage.getItem(LAST_BACKEND_KEY);
+    if (saved && BACKEND_FIELDS[saved]) return saved;
+  } catch {
+    /* 忽略 */
+  }
+  return "simulator";
+}
+
+function rememberBackend(backend: string) {
+  try {
+    window.localStorage.setItem(LAST_BACKEND_KEY, backend);
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 高级参数默认收起：通道表单只占一屏，避免一堆工具路径/超时把页面拉得很长。 */
+const showAdvanced = ref(false);
+const hasAdvancedFields = computed(() =>
+  (BACKEND_FIELDS[editBackend.value] ?? []).some((field) => field.advanced),
+);
+
+/** 通道列表的参数摘要：串口/波特率/目标/引导程序，比“N 项参数”直观。 */
+function profileSummary(profile: FlasherProfile): string {
+  const config = profile.config || {};
+  const parts: string[] = [];
+  const port = config.serialport || config.port;
+  if (port) parts.push(String(port));
+  if (config.baudrate) parts.push(String(config.baudrate));
+  if (config.target) parts.push(String(config.target));
+  return parts.join(" · ") || `${Object.keys(config).length} 项参数`;
+}
 
 const profiles = computed<FlasherProfile[]>(() => data.flashProfiles?.profiles ?? []);
 const defaultProfile = computed(() => data.flashProfiles?.default ?? "");
@@ -133,6 +187,16 @@ async function loadAll() {
   }
 }
 
+/** 重新枚举本机串口（插拔 USB 转串口后点一下）。 */
+async function refreshSerialPorts() {
+  try {
+    serialPorts.value = await api<SerialPortInfo[]>("/api/serial-ports");
+    toast(`已刷新串口：${serialPorts.value.length} 个`, "success");
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
 /** 表单字段初始值：已存配置 → 字段默认值。 */
 function loadEditForm(config: Record<string, any>) {
   Object.keys(editForm).forEach((key) => delete editForm[key]);
@@ -145,9 +209,10 @@ function loadEditForm(config: Record<string, any>) {
 
 function startAdd() {
   editing.value = true;
+  showAdvanced.value = false;
   editOriginalName.value = "";
   editName.value = "";
-  editBackend.value = "simulator";
+  editBackend.value = rememberedBackend();
   loadEditForm({});
   channelResult.kind = "";
   channelResult.text = "";
@@ -155,6 +220,7 @@ function startAdd() {
 
 function startEdit(profile: FlasherProfile) {
   editing.value = true;
+  showAdvanced.value = false;
   editOriginalName.value = profile.name;
   editName.value = profile.name;
   editBackend.value = profile.backend;
@@ -218,6 +284,7 @@ async function saveChannel() {
   savingProfiles.value = true;
   try {
     await saveProfiles({ default: defaultProfile.value || name, profiles: list });
+    rememberBackend(editBackend.value);
     editing.value = false;
     toast(`通道「${name}」已保存`, "success");
   } catch (error) {
@@ -311,7 +378,8 @@ async function register() {
     Object.assign(registerForm, { source: "", version: "", model: "", description: "" });
     firmwareFile.value = null;
     if (fileInput.value) fileInput.value.value = "";
-    toast(`固件 ${entry.name} v${entry.version} 已登记入仓`, "success");
+    const role = firmwareRole(entry as FirmwareItem);
+    toast(`固件 ${entry.name} v${entry.version} 已登记${role ? `，识别为${role}（${firmwareRange(entry as FirmwareItem)}）` : ""}`, "success");
     await loadFirmware();
   } catch (error) {
     toast((error as Error).message, "error");
@@ -359,11 +427,11 @@ onMounted(() => {
     <div class="page-toolbar">
       <div>
         <h2>固件烧录管理</h2>
-        <p>固件登记入仓并记录 SHA-256 校验和；烧录通道定义每个工位的烧录器（串口 ISP / SWD / esptool / 外部工具），流程的“固件烧录”动作与烧录台都按通道执行。</p>
+        <p>① 登记固件（自动识别引导程序 / 应用与地址范围）→ ② 烧录通道配一次串口 → ③ 烧录台选哪个固件就烧哪个，默认按扇区擦、互不清除。</p>
       </div>
     </div>
 
-    <div class="mes-layout">
+    <div class="firmware-page">
       <!-- 左列：固件仓清单 -->
       <article class="card">
         <div class="card-header">
@@ -372,7 +440,7 @@ onMounted(() => {
         </div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>固件</th><th>版本 / 型号</th><th>大小</th><th>SHA-256</th><th>登记时间</th><th>操作</th></tr></thead>
+            <thead><tr><th>固件</th><th>版本 / 型号</th><th>类型 / 地址</th><th>大小</th><th>SHA-256</th><th>登记时间</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="item in data.firmware" :key="item.name">
                 <td>
@@ -383,6 +451,10 @@ onMounted(() => {
                   <span class="sn-primary">v{{ item.version }}</span>
                   <span class="sn-secondary">{{ item.product_model || "通用" }}</span>
                 </td>
+                <td>
+                  <span v-if="firmwareRole(item)" class="sn-primary">{{ firmwareRole(item) }}</span>
+                  <span class="sn-secondary mono">{{ firmwareRange(item) }}</span>
+                </td>
                 <td>{{ (Number(item.size || 0) / 1024).toFixed(1) }} KB</td>
                 <td><span class="sn-secondary mono" :title="item.sha256">{{ String(item.sha256 || "").slice(0, 16) }}…</span></td>
                 <td>{{ formatTime(item.registered_at) }}</td>
@@ -391,14 +463,17 @@ onMounted(() => {
                   <button class="btn btn-small btn-ghost" @click="removeFirmware(item.name)">删除</button>
                 </td>
               </tr>
-              <tr v-if="!data.firmware.length"><td colspan="6" class="empty-row">固件仓为空，请先登记固件</td></tr>
+              <tr v-if="!data.firmware.length"><td colspan="7" class="empty-row">固件仓为空，请先登记固件</td></tr>
             </tbody>
           </table>
+        </div>
+        <div class="card-body">
+          <small class="channel-hint">LPC1768：引导程序从 0x0 起（≤16KB），应用从 0x4000 起，登记 HEX 时自动识别。烧录台选引导程序就只烧引导程序、选应用就只烧应用；默认按扇区擦除，两者互不清除。</small>
         </div>
       </article>
 
       <!-- 右列：登记固件 + 烧录通道 -->
-      <div class="stacked-cards">
+      <div class="lower-grid">
         <article class="card config-card">
           <div class="card-header"><div><span class="eyebrow">REGISTER</span><h2>登记固件</h2></div></div>
           <form class="config-grid single card-body" @submit.prevent="register">
@@ -437,7 +512,7 @@ onMounted(() => {
                     <span v-if="driverAvailable[profile.backend] === false" class="driver-warn">驱动缺失</span>
                   </td>
                   <td>{{ backendLabels[profile.backend] || profile.backend }}</td>
-                  <td><span class="sn-secondary mono" :title="JSON.stringify(profile.config)">{{ Object.keys(profile.config || {}).length }} 项参数</span></td>
+                  <td><span class="sn-secondary" :title="JSON.stringify(profile.config)">{{ profileSummary(profile) }}</span></td>
                   <td class="row-actions">
                     <button v-if="profile.name !== defaultProfile" class="btn btn-small btn-ghost" @click="makeDefault(profile.name)">设为默认</button>
                     <button class="btn btn-small btn-secondary" @click="startEdit(profile)">编辑</button>
@@ -450,7 +525,7 @@ onMounted(() => {
             <small class="channel-hint">流程“固件烧录”动作与烧录台按通道名执行；同一通道同一时刻只跑一个任务，不同通道（不同串口/探针）并行。</small>
           </div>
 
-          <form v-else class="config-grid single card-body" @submit.prevent="saveChannel">
+          <form v-else class="card-body channel-form" @submit.prevent="saveChannel">
             <div class="config-grid">
               <div class="field">
                 <label for="profile-name">通道名字</label>
@@ -465,15 +540,25 @@ onMounted(() => {
                 </select>
               </div>
             </div>
+            <div class="backend-fields" :class="{ 'show-advanced': showAdvanced }">
             <template v-for="field in BACKEND_FIELDS[editBackend] || []" :key="field.key">
-              <div v-if="field.type === 'checkbox'" class="checkbox-field">
+              <div v-if="field.type === 'checkbox'" class="checkbox-field" :class="{ advanced: field.advanced }">
                 <input :id="`profile-${field.key}`" v-model="editForm[field.key]" type="checkbox">
                 <label :for="`profile-${field.key}`">{{ field.label }}</label>
                 <small v-if="field.help">{{ field.help }}</small>
               </div>
-              <div v-else class="field">
+              <div v-else class="field" :class="{ advanced: field.advanced }">
                 <label :for="`profile-${field.key}`">{{ field.label }}{{ field.required ? " *" : "" }}</label>
-                <select v-if="field.type === 'select'" :id="`profile-${field.key}`" v-model="editForm[field.key]">
+                <select v-if="field.serialPort" :id="`profile-${field.key}`" v-model="editForm[field.key]">
+                  <option value="" disabled>选择本机串口</option>
+                  <option v-if="editForm[field.key] && !serialPorts.some((port) => port.device === editForm[field.key])" :value="editForm[field.key]">
+                    {{ editForm[field.key] }}（当前未检测到）
+                  </option>
+                  <option v-for="port in serialPorts" :key="port.device" :value="port.device">
+                    {{ port.device }}{{ port.description ? ` · ${port.description}` : "" }}
+                  </option>
+                </select>
+                <select v-else-if="field.type === 'select'" :id="`profile-${field.key}`" v-model="editForm[field.key]">
                   <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
                 </select>
                 <input
@@ -481,15 +566,24 @@ onMounted(() => {
                   :id="`profile-${field.key}`"
                   v-model="editForm[field.key]"
                   :type="field.type === 'number' ? 'number' : 'text'"
-                  :list="field.serialPort ? 'profile-serial-ports' : undefined"
                   :placeholder="field.placeholder || ''"
                 >
+                <button
+                  v-if="field.serialPort"
+                  class="btn btn-small btn-ghost serial-refresh"
+                  type="button"
+                  @click="refreshSerialPorts"
+                >刷新串口列表（{{ serialPorts.length }} 个）</button>
                 <small v-if="field.help">{{ field.help }}</small>
               </div>
             </template>
-            <datalist id="profile-serial-ports">
-              <option v-for="port in serialPorts" :key="port.device" :value="port.device">{{ port.description || port.device }}</option>
-            </datalist>
+            </div>
+            <button
+              v-if="hasAdvancedFields"
+              class="btn btn-small btn-ghost advanced-toggle"
+              type="button"
+              @click="showAdvanced = !showAdvanced"
+            >{{ showAdvanced ? "收起高级参数" : "显示高级参数（工具路径 / 超时）" }}</button>
             <details class="advanced-editor">
               <summary>完整 JSON 参数 <span>可填写后端特定的扩展参数</span></summary>
               <textarea v-model="editJson" class="code-input" rows="5" spellcheck="false" />
@@ -508,12 +602,19 @@ onMounted(() => {
 </template>
 
 <style scoped>
-/* 双栏布局：左固件仓清单（宽），右登记/烧录通道（窄、纵向堆叠） */
-.mes-layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, 1fr); gap: 16px; align-items: start; }
-.stacked-cards { display: flex; flex-direction: column; gap: 16px; }
+/* 整页：固件清单全宽在上，登记与通道并排在下——不再把右侧表单挤成一条长列 */
+.firmware-page { display: grid; gap: 16px; }
+.lower-grid { display: grid; grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.25fr); gap: 16px; align-items: start; }
+/* 通道表单：字段两列自适应；工具路径/超时这类不常改的收进“高级参数” */
+.channel-form { display: flex; flex-direction: column; gap: 12px; }
+.backend-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px 16px; }
+.backend-fields .advanced { display: none; }
+.backend-fields.show-advanced .advanced { display: block; }
+.advanced-toggle { align-self: flex-start; }
+.serial-refresh { align-self: flex-start; padding-left: 0; }
 .default-badge { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft, rgba(59, 130, 246, 0.14)); color: var(--accent, #3b82f6); font-size: 10.5px; }
 .driver-warn { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: var(--warning-soft); color: var(--warning, #b45309); font-size: 10.5px; }
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .channel-hint { display: block; margin-top: 10px; color: var(--text-3); font-size: 11px; line-height: 1.6; }
-@media (max-width: 1100px) { .mes-layout { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) { .lower-grid { grid-template-columns: 1fr; } }
 </style>

@@ -238,6 +238,11 @@ CREATE TABLE IF NOT EXISTS mes_upload_logs (
     FOREIGN KEY(report_id) REFERENCES reports(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS flash_auto_numbers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS flash_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT,
@@ -415,6 +420,8 @@ DEFAULT_SETTINGS = {
     "auto_start": False,
     # 烧录台并行上限：同时执行的手动烧录任务数（多工位并行烧录）
     "flash_job_parallel": 4,
+    # 烧录卡死判定：连续这么多秒没有进度回调就断开烧录器并把任务判失败（防厂商工具挂死）
+    "flash_stall_timeout_s": 180,
     # 老化“通过”轮次记录的保留天数（0 = 不清理）；失败/停止的轮次一直保留到删除任务
     "aging_keep_days": 30,
     # 自动备份：服务启动时距上次自动备份超过这些小时就备一次，只保留最近 backup_keep 份

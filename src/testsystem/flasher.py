@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -30,7 +31,63 @@ _INDEX_LOCK = threading.Lock()
 
 
 class FlashError(RuntimeError):
-    """固件烧录相关错误的统一异常。"""
+    """固件烧录相关错误的统一异常。
+
+    ``details`` 是可选的排错信息（工具原始输出尾部、返回码等）：烧录台把它存进
+    任务 details 供页面「详情」查看；生产测试流程只取 message，不进测试项消息。
+    """
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details: dict[str, Any] = dict(details or {})
+
+
+#: 厂商工具输出里不算错误内容的行前缀（横幅、驱动版本清单等）
+_NOISE_LINE_PREFIXES = (
+    "FlashMagic", "(c) Embedded", "Use -h", "ARM7", "Cortex",
+    "External Memory Driver", "CAN Driver", "USB Driver",
+)
+_NOISE_LINE_PATTERNS = (
+    re.compile(r"^[\d.]+\s+build\s+\d+", re.IGNORECASE),
+    re.compile(r"^Traceback \(most recent call last\):"),
+    re.compile(r'^\s*File "[^"]+", line \d+'),
+    re.compile(r"^https?://\S+$"),
+)
+#: 看起来像错误的关键词（中英文）
+_ERROR_HINTS = (
+    "error", "fatal", "exception", "failed", "failure", "unable",
+    "timeout", "timed out", "denied", "refused", "no ack", "not found",
+    "失败", "错误", "异常", "超时", "无法", "未找到", "不一致", "不匹配",
+)
+
+
+def summarize_tool_error(text: str, max_length: int = 200) -> str:
+    """把厂商工具/库的多行报错压成一行（产线看摘要，完整输出放 details）。
+
+    跳过空行、横幅与驱动版本清单、traceback 头与栈帧、纯 URL 行；优先取像错误的
+    那一行（error/fatal/failed/超时/失败…），没有就取最后一条有内容的行。
+    """
+    lines: list[str] = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(_NOISE_LINE_PREFIXES):
+            continue
+        if any(pattern.match(line) for pattern in _NOISE_LINE_PATTERNS):
+            continue
+        line = re.sub(r"\s*See https?://\S+", "", line)
+        line = re.sub(r"https?://\S+", "", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    if not lines:
+        return ""
+    chosen = next(
+        (line for line in lines if any(hint in line.lower() for hint in _ERROR_HINTS)),
+        lines[-1],
+    )
+    if len(chosen) > max_length:
+        chosen = chosen[: max_length - 1].rstrip() + "…"
+    return chosen
 
 
 def firmware_dir() -> Path:
@@ -45,6 +102,123 @@ def sha256_file(path: str | Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+#: 固件地址范围缓存：键 =（绝对路径, mtime_ns, size），避免每次列表/烧录都重新解析 MB 级 hex
+_ADDRESS_RANGE_CACHE: dict[tuple[str, int, int], tuple[int, int] | None] = {}
+
+
+def firmware_address_range(path: str | Path) -> tuple[int, int] | None:
+    """估算固件的地址范围 (起, 止)，用于区分引导程序/应用程序与烧录进度换算。
+
+    只解析 Intel HEX 的记录头（**不校验内容**；真正烧什么由烧录工具说了算）；
+    .bin 没有地址信息，返回 None。扩展地址记录类型 02（段）/04（线性）都支持。
+    """
+    target = Path(path)
+    if target.suffix.lower() not in (".hex", ".ihex"):
+        return None
+    try:
+        stat = target.stat()
+    except OSError:
+        return None
+    key = (str(target.resolve()), stat.st_mtime_ns, stat.st_size)
+    if key in _ADDRESS_RANGE_CACHE:
+        return _ADDRESS_RANGE_CACHE[key]
+    extent: tuple[int, int] | None = None
+    try:
+        text = target.read_text(encoding="ascii", errors="ignore")
+    except OSError:
+        text = ""
+    base = 0
+    low: int | None = None
+    high: int | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith(":"):
+            continue
+        try:
+            payload = bytes.fromhex(line[1:])
+        except ValueError:
+            extent = None
+            break
+        if len(payload) < 5:
+            extent = None
+            break
+        count = payload[0]
+        offset = (payload[1] << 8) | payload[2]
+        record_type = payload[3]
+        if record_type == 0:
+            address = base + offset
+            low = address if low is None else min(low, address)
+            high = address + count if high is None else max(high, address + count)
+        elif record_type == 2 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 4
+        elif record_type == 4 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 16
+        elif record_type == 1:
+            break
+    if low is not None and high is not None and high > low:
+        extent = (low, high)
+    _ADDRESS_RANGE_CACHE[key] = extent
+    return extent
+
+
+#: 固件块数缓存（键同地址范围缓存）
+_BLOCK_COUNT_CACHE: dict[tuple[str, int, int], int] = {}
+
+
+def firmware_block_count(path: str | Path, block_size: int = 0x200) -> int:
+    """固件覆盖的烧录块数（默认 512 字节/块），用于按完成块数算烧录进度。
+
+    fm.exe 的 Programming/Verifying 行只给块起始地址，而且**不保证按地址升序**输出；
+    用「地址范围的比例」会把进度算错（实测应用固件会从高地址往低地址走，进度一下子就
+    冲到 90% 然后不动）。按已见块数 / 总块数统计与顺序无关，进度才和实际工作量一致。
+    .bin 没有地址信息，按文件大小估算。
+    """
+    target = Path(path)
+    try:
+        stat = target.stat()
+    except OSError:
+        return 0
+    key = (str(target.resolve()), stat.st_mtime_ns, stat.st_size)
+    if key in _BLOCK_COUNT_CACHE:
+        return _BLOCK_COUNT_CACHE[key]
+    if target.suffix.lower() not in (".hex", ".ihex"):
+        count = (stat.st_size + block_size - 1) // block_size
+        _BLOCK_COUNT_CACHE[key] = count
+        return count
+    try:
+        text = target.read_text(encoding="ascii", errors="ignore")
+    except OSError:
+        return 0
+    base = 0
+    blocks: set[int] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith(":"):
+            continue
+        try:
+            payload = bytes.fromhex(line[1:])
+        except ValueError:
+            return 0
+        if len(payload) < 5:
+            return 0
+        count = payload[0]
+        offset = (payload[1] << 8) | payload[2]
+        record_type = payload[3]
+        if record_type == 0 and count:
+            start = base + offset
+            end = start + count
+            blocks.update(range(start // block_size, (end - 1) // block_size + 1))
+        elif record_type == 2 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 4
+        elif record_type == 4 and len(payload) >= 6:
+            base = ((payload[4] << 8) | payload[5]) << 16
+        elif record_type == 1:
+            break
+    result = len(blocks)
+    _BLOCK_COUNT_CACHE[key] = result
+    return result
 
 
 def load_firmware_index() -> list[dict[str, Any]]:
@@ -65,6 +239,14 @@ def load_firmware_index() -> list[dict[str, Any]]:
             raise FlashError(f"固件清单格式错误：第 {position + 1} 项不是对象，请修复或删除 firmware.json")
         if not isinstance(entry.get("name"), str) or not entry["name"]:
             raise FlashError(f"固件清单格式错误：第 {position + 1} 项缺少固件名称，请修复或删除 firmware.json")
+    # 升级前登记的老条目没有地址范围：按仓里的文件补算一次（只补内存里的返回结果，
+    # 下次登记/删除重写清单时自然落盘），前端据此区分引导程序与应用程序
+    directory = firmware_dir()
+    for entry in data:
+        if entry.get("start_address") is None:
+            extent = firmware_address_range(directory / str(entry["name"]))
+            if extent is not None:
+                entry["start_address"], entry["end_address"] = extent
     return data
 
 
@@ -111,6 +293,10 @@ def register_firmware(
             "sha256": sha256_file(target_path),
             "registered_at": utc_now(),
         }
+        extent = firmware_address_range(target_path)
+        if extent is not None:
+            # Intel HEX 的地址范围：引导程序从 0x0 开始，应用从链接基址开始（LPC1768 是 0x4000）
+            entry["start_address"], entry["end_address"] = extent
         index = [item for item in load_firmware_index() if item.get("name") != entry["name"]]
         index.append(entry)
         save_firmware_index(index)
@@ -216,12 +402,38 @@ def build_flash_record(
     }
 
 
+def next_auto_sn(db: Any) -> str:
+    """未输入 SN 时按实际顺序生成编号：AUTO-000001、AUTO-000002……
+
+    用一张只增不减的序号表（INSERT 取 lastrowid），并发提交也不会重号；编号顺序就是
+    提交/写入的实际顺序，之后在 flash_records 里按 sn 能直接查。
+    """
+    sequence = db.insert("INSERT INTO flash_auto_numbers(created_at) VALUES (?)", (utc_now(),))
+    return f"AUTO-{int(sequence):06d}"
+
+
+def save_flash_log(text: str, label: str) -> str:
+    """把厂商工具的完整输出写到数据目录 logs/flash/，返回相对数据目录的路径。
+
+    flash_records 的 details_json 里存这个路径，烧录记录页按 SN 查到记录后可直接下载
+    完整日志；数据库里仍保留 log_tail 摘要（页面列表/详情不必读大文件）。
+    """
+    directory = config_data_dir() / "logs" / "flash"
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", Path(str(label)).stem)[:60] or "flash"
+    name = f"{stamp}-{safe}-{new_id('log')}.log"
+    (directory / name).write_text(str(text or ""), encoding="utf-8", errors="replace")
+    return f"logs/flash/{name}"
+
+
 def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
     """把 build_flash_record() 的结果写入 flash_records 表（流程烧录与烧录台共用）。
 
     run_id 为空（烧录台手动任务不关联测试运行）时存 NULL：该列带外键，空字符串会违约。
     """
     firmware = record.get("firmware") or {}
+    sn = str(record.get("sn") or "").strip() or next_auto_sn(db)
     db.execute(
         "INSERT INTO flash_records(run_id, item_path, sn, station, operator, firmware_name, firmware_version, "
         "firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
@@ -229,7 +441,7 @@ def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
         (
             record.get("run_id") or None,
             record.get("item", ""),
-            record.get("sn", ""),
+            sn,
             record.get("station", ""),
             record.get("operator", ""),
             firmware.get("name", ""),
@@ -404,7 +616,8 @@ class JLinkFlasher(BaseFlasher):
         except FlashError:
             raise
         except Exception as exc:
-            raise FlashError(f"J-Link 烧录失败：{exc}") from exc
+            detail = summarize_tool_error(str(exc)) or type(exc).__name__
+            raise FlashError(f"J-Link 烧录失败：{detail}") from exc
         finally:
             if device is not None:
                 device.close()
@@ -459,15 +672,30 @@ class ExternalToolFlasher(BaseFlasher):
             raise FlashError(f"外部烧录工具启动失败：{exc}") from exc
         output = (completed.stdout or "") + (completed.stderr or "")
         success_text = str(self.config.get("success_text", ""))
+        log_file = save_flash_log(output, firmware["name"]) if output.strip() else ""
         if completed.returncode != 0 or (success_text and success_text not in output):
-            raise FlashError(f"外部烧录工具失败（返回码 {completed.returncode}）：{output.strip()[-500:]}")
+            # 消息只放一行（历史表格不被厂商工具的整段输出撑爆），完整尾部进 details
+            last_line = ""
+            for raw in reversed(output.splitlines()):
+                if raw.strip():
+                    last_line = raw.strip()[:160]
+                    break
+            message = f"外部烧录工具失败（返回码 {completed.returncode}）"
+            if last_line:
+                message += f"：{last_line}"
+            failure_details = {"returncode": completed.returncode,
+                               "output_tail": output.strip()[-2000:]}
+            if log_file:
+                failure_details["log_file"] = log_file
+            raise FlashError(message, details=failure_details)
         return {
             "ok": True,
             "backend": self.name,
             "firmware": firmware,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "message": "外部烧录工具执行成功",
-            "details": {"returncode": completed.returncode, "output_tail": output.strip()[-500:]},
+            "details": {"returncode": completed.returncode, "output_tail": output.strip()[-500:],
+                        **({"log_file": log_file} if log_file else {})},
             "finished_at": utc_now(),
         }
 
@@ -480,16 +708,15 @@ def _split_command(command: str) -> list[str]:
     return shlex.split(command)
 
 
-# 烧录后端注册表。simulator/jlink/external_tool 的实现就在本文件；串口 ISP /
-# esptool / pyOCD / 峰岹 ForgeWriter 在 flashers 子包里，这里只登记（模块路径, 类名）
-# 按需导入——直接在文件底部 from .flashers.x import 会形成循环导入
-# （先导入子包模块时：子包 → flasher → 子包还没执行完，类还不存在）。
+# 烧录后端注册表。simulator/jlink/external_tool 的实现就在本文件；esptool /
+# pyOCD / 峰岹 ForgeWriter / Flash Magic 在 flashers 子包里，这里只登记
+# （模块路径, 类名）按需导入——直接在文件底部 from .flashers.x import 会形成
+# 循环导入（先导入子包模块时：子包 → flasher → 子包还没执行完，类还不存在）。
 LAZY_FLASHERS: dict[str, tuple[str, str]] = {
-    "stm32_isp": ("testsystem.flashers.stm32_isp", "STM32ISPFlasher"),
-    "lpc_isp": ("testsystem.flashers.lpc_isp", "LPCISPFlasher"),
     "esptool": ("testsystem.flashers.esp", "EsptoolFlasher"),
     "pyocd": ("testsystem.flashers.pyocd", "PyOCDFlasher"),
     "forge_writer": ("testsystem.flashers.forge_writer", "ForgeWriterFlasher"),
+    "flashmagic": ("testsystem.flashers.flashmagic", "FlashMagicFlasher"),
 }
 
 FLASHER_CLASSES: dict[str, type[BaseFlasher]] = {
@@ -499,16 +726,15 @@ FLASHER_CLASSES: dict[str, type[BaseFlasher]] = {
 }
 
 #: 全部后端名（目录顺序即前端下拉顺序）
-FLASHER_NAME_ORDER = ("simulator", "stm32_isp", "lpc_isp", "esptool", "pyocd", "forge_writer", "jlink", "external_tool")
+FLASHER_NAME_ORDER = ("simulator", "esptool", "pyocd", "forge_writer", "flashmagic", "jlink", "external_tool")
 
 # 后端 → 依赖的驱动模块（None 表示无外部依赖），用于目录中的“驱动可用”标记
 DRIVER_MODULES = {
     "simulator": None,
-    "stm32_isp": "serial",
-    "lpc_isp": "serial",
     "esptool": "esptool",
     "pyocd": "pyocd",
     "forge_writer": None,
+    "flashmagic": None,
     "jlink": "pylink",
     "external_tool": None,
 }

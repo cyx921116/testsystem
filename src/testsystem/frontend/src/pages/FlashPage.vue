@@ -5,14 +5,15 @@
  * 以卡片展示实时进度（后端逐块上报，页面 700ms 轮询），只能取消还在排队的任务。
  * 烧录完成的任务与流程烧录共用 flash_records 追溯，报告中心按 SN 可查。
  */
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
-import type { FlashJob } from "../lib/types";
+import type { FirmwareItem, FlashJob, FlashRecordItem } from "../lib/types";
 import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
 import { toast } from "../stores/toast";
 import { confirmDialog } from "../stores/confirm";
 import StatusBadge from "../components/StatusBadge.vue";
+import AppModal from "../components/AppModal.vue";
 
 interface JobRow {
   profile: string;
@@ -54,6 +55,76 @@ function restoreRowsMemory(): JobRow[] | null {
 
 const activeJobs = ref<FlashJob[]>([]);
 const history = ref<FlashJob[]>([]);
+
+// ---------- 烧录记录（flash_records 追溯） ----------
+const records = ref<FlashRecordItem[]>([]);
+const recordTotal = ref(0);
+const recordsLoading = ref(false);
+const recordError = ref("");
+const printOpen = ref(false);
+const recordQuery = reactive({ sn: "", ok: "", date_from: "", date_to: "" });
+const RECORD_QUERY_KEY = "pilot.flash.records.query";
+
+function saveRecordQuery() {
+  try {
+    window.localStorage.setItem(RECORD_QUERY_KEY, JSON.stringify(recordQuery));
+  } catch {
+    /* 存不进去就算了 */
+  }
+}
+
+function restoreRecordQuery() {
+  try {
+    const raw = window.localStorage.getItem(RECORD_QUERY_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<typeof recordQuery>;
+    recordQuery.sn = String(parsed.sn ?? "");
+    recordQuery.ok = String(parsed.ok ?? "");
+    recordQuery.date_from = String(parsed.date_from ?? "");
+    recordQuery.date_to = String(parsed.date_to ?? "");
+  } catch {
+    /* 忽略坏数据 */
+  }
+}
+let previousActive = 0;
+
+function recordSearchParams(): string {
+  const params = new URLSearchParams();
+  if (recordQuery.sn.trim()) params.set("sn", recordQuery.sn.trim());
+  if (recordQuery.ok) params.set("ok", recordQuery.ok);
+  if (recordQuery.date_from) params.set("date_from", recordQuery.date_from);
+  if (recordQuery.date_to) params.set("date_to", recordQuery.date_to);
+  return params.toString();
+}
+
+const exportUrl = computed(() => `/api/flash-records/export.csv?${recordSearchParams()}`);
+
+async function loadRecords() {
+  recordsLoading.value = true;
+  try {
+    const query = recordSearchParams();
+    const result = await api<{ total: number; items: FlashRecordItem[] }>(
+      `/api/flash-records?limit=100${query ? `&${query}` : ""}`,
+    );
+    records.value = result.items;
+    recordTotal.value = result.total;
+    recordError.value = "";
+  } catch (error) {
+    recordError.value = `烧录记录加载失败：${(error as Error).message}（服务没重启到新版本时没有这个接口）`;
+    toast((error as Error).message, "error");
+  } finally {
+    recordsLoading.value = false;
+  }
+}
+
+/** 打印当前筛选出的记录（打印样式只保留弹窗内容）。 */
+async function printRecords() {
+  printOpen.value = true;
+  await nextTick();
+  window.print();
+}
+/** 历史/进行中任务的「详情」弹窗（查看完整消息与工具原始输出尾部）。 */
+const detailJob = ref<FlashJob | null>(null);
 let timer: number | null = null;
 
 function emptyRow(): JobRow {
@@ -64,6 +135,61 @@ const profileList = computed(() => data.flashProfiles?.profiles ?? []);
 const defaultProfile = computed(() => data.flashProfiles?.default ?? "");
 const busyCount = computed(() => activeJobs.value.filter((job) => job.status === "RUNNING").length);
 
+/** 固件角色（LPC 约定）：引导程序从 0x0 起且不超过 16KB，应用从 0x4000 起。 */
+function firmwareRole(item: FirmwareItem): "" | "引导程序" | "应用程序" | "整片镜像" {
+  const start = item.start_address;
+  const end = item.end_address;
+  if (start == null || end == null) return "";
+  if (start >= 0x100000) return "";  // 高位地址（如 STM32 0x08000000）不是 LPC 布局，不做角色标注
+  if (start === 0) return end <= 0x4000 ? "引导程序" : "整片镜像";
+  if (start >= 0x4000) return "应用程序";
+  return "";
+}
+
+function firmwareRoleByName(name: string): string {
+  const item = data.firmware.find((entry) => entry.name === name);
+  return item ? firmwareRole(item) : "";
+}
+
+function firmwareOptionLabel(item: FirmwareItem): string {
+  const role = firmwareRole(item);
+  return `v${item.version} · ${item.name}${role ? `（${role}）` : ""}`;
+}
+
+/** 毫秒 → 「1分25秒」；不足一分钟显示秒。 */
+function durationText(ms?: number | null): string {
+  const total = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return minutes ? `${minutes}分${String(seconds).padStart(2, "0")}秒` : `${seconds}秒`;
+}
+
+/** 距离上一次进度更新过了多少秒：长时间不更新说明设备可能没响应（进度条不动但时间在走）。 */
+function staleSeconds(job: FlashJob): number {
+  if (job.status !== "RUNNING") return 0;
+  const updated = Date.parse(job.updated_at || job.created_at);
+  if (Number.isNaN(updated)) return 0;
+  return Math.max(0, Math.round((Date.now() - updated) / 1000));
+}
+
+/** 任务已用时：从提交时间算到完成（或现在），页面轮询刷新时自动走秒。 */
+function elapsedText(job: FlashJob): string {
+  const start = Date.parse(job.finished_at || job.updated_at || job.created_at);
+  const submitted = Date.parse(job.created_at);
+  const from = job.finished_at ? start : Date.now();
+  const base = Number.isNaN(submitted) ? from : submitted;
+  return durationText(from - base);
+}
+
+/** 选中的固件类型说明：只烧这一半、按扇区擦除，不会清掉另一部分。 */
+function roleHint(name: string): string {
+  const role = firmwareRoleByName(name);
+  if (role === "引导程序") return "只烧引导程序（按扇区擦除，保留应用程序）";
+  if (role === "应用程序") return "只烧应用程序（按扇区擦除，保留引导程序）";
+  if (role === "整片镜像") return "整片镜像：包含引导程序与应用，按扇区擦除后整片烧录";
+  return "";
+}
+
 onMounted(async () => {
   await Promise.all([loadFlasherProfiles(false), loadFirmware()]);
   const remembered = restoreRowsMemory();
@@ -72,10 +198,12 @@ onMounted(async () => {
   } else if (defaultProfile.value) {
     rows[0].profile = defaultProfile.value;
   }
-  await refresh();
+  restoreRecordQuery();
+  await Promise.all([refresh(), loadRecords()]);
 });
 
 watch(rows, saveRowsMemory, { deep: true });
+watch(recordQuery, saveRecordQuery, { deep: true });
 
 onUnmounted(() => {
   if (timer !== null) window.clearTimeout(timer);
@@ -90,6 +218,8 @@ async function refresh() {
     ]);
     activeJobs.value = active;
     history.value = past;
+    if (previousActive > 0 && active.length === 0) void loadRecords();
+    previousActive = active.length;
   } catch (error) {
     toast((error as Error).message, "error");
   }
@@ -126,9 +256,9 @@ async function submit() {
   try {
     const created = await api<FlashJob[]>("/api/flash-jobs", { method: "POST", body: { items } });
     toast(`已提交 ${created.length} 个烧录任务`, "success");
-    saveRowsMemory(); // 记住这次选的通道/固件，下次打开自动回填
-    rows.splice(0, rows.length, emptyRow());
-    if (defaultProfile.value) rows[0].profile = defaultProfile.value;
+    // 提交后保留刚才的选择（通道/固件/SN/槽位）：重复烧同一工位不用重新选，
+    // 下拉框不会自己跳回默认值；要换就手动改
+    saveRowsMemory();
     await refresh();
   } catch (error) {
     toast((error as Error).message, "error");
@@ -192,6 +322,18 @@ function badgeStatus(job: FlashJob): string {
 function statusText(status: string): string {
   return { QUEUED: "排队中", RUNNING: "烧录中", OK: "完成", FAIL: "失败", CANCELLED: "已取消" }[status] || status;
 }
+
+/** 有可展开的详情：后端附带了工具输出尾部，或消息本身较长。 */
+function hasDetail(job: FlashJob): boolean {
+  const details = job.details || {};
+  return Boolean(details.log_tail || details.output_tail || (job.message || "").length > 60);
+}
+
+/** 工具原始输出（flashmagic 是 log_tail，external_tool 是 output_tail）。 */
+function toolOutput(job: FlashJob): string {
+  const details = job.details || {};
+  return String(details.log_tail || details.output_tail || "");
+}
 </script>
 
 <template>
@@ -223,11 +365,14 @@ function statusText(status: string): string {
               </select>
               <select v-model="row.firmware" class="row-firmware" :aria-label="`第 ${index + 1} 行固件`">
                 <option value="" disabled>选择固件</option>
-                <option v-for="item in data.firmware" :key="item.name" :value="item.name">v{{ item.version }} · {{ item.name }}</option>
+                <option v-for="item in data.firmware" :key="item.name" :value="item.name">{{ firmwareOptionLabel(item) }}</option>
               </select>
               <input v-model="row.sn" class="row-sn" placeholder="SN（可选）" :aria-label="`第 ${index + 1} 行 SN`">
               <input v-model="row.target" class="row-target" placeholder="槽位（可选）" :aria-label="`第 ${index + 1} 行槽位`">
               <button class="btn btn-small btn-ghost" type="button" :disabled="rows.length <= 1" @click="removeRow(index)">删除</button>
+              <div v-if="row.firmware && roleHint(row.firmware)" class="row-boot">
+                {{ roleHint(row.firmware) }}
+              </div>
             </div>
             <div class="form-actions submit-actions">
               <span v-if="!profileList.length" class="error">尚无烧录通道：请先到「固件烧录」页新增通道</span>
@@ -252,10 +397,17 @@ function statusText(status: string): string {
               </div>
               <div class="job-meta">{{ job.firmware_name }} v{{ job.firmware_version || "?" }}</div>
               <div v-if="job.sn || job.target" class="job-meta">{{ [job.sn, job.target].filter(Boolean).join(" · ") }}</div>
-              <div class="progress-track" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100">
+              <div class="progress-track" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100" :class="{ 'progress-stalled': staleSeconds(job) >= 5 }">
                 <div class="progress-fill" :style="{ width: `${job.progress}%` }" />
               </div>
-              <div class="job-message">{{ job.status === "QUEUED" ? "排队等待空闲通道…" : `${job.progress}% · ${job.message || "…"}` }}</div>
+              <div class="job-timer">
+                <span>{{ job.status === "RUNNING" ? "烧录中" : job.status === "QUEUED" ? "排队中" : statusText(job.status) }}</span>
+                <span>已 {{ elapsedText(job) }}</span>
+              </div>
+              <div v-if="staleSeconds(job) >= 5" class="job-stale">
+                {{ staleSeconds(job) }} 秒没有新进度：设备可能没响应，烧录器仍在等待（超过卡死阈值会自动判失败）
+              </div>
+              <div class="job-message" :title="job.message">{{ job.status === "QUEUED" ? "排队等待空闲通道…" : `${job.progress}% · ${job.message || "…"}` }}</div>
               <button v-if="job.status === 'QUEUED'" class="btn btn-small btn-ghost" @click="cancel(job)">取消</button>
             </div>
             <p v-if="!activeJobs.length" class="empty-note">没有进行中的任务。提交后这里会显示每个工位的实时进度。</p>
@@ -284,8 +436,14 @@ function statusText(status: string): string {
                 <td><span class="sn-primary">{{ job.firmware_name }}</span><span class="sn-secondary">v{{ job.firmware_version || "?" }}</span></td>
                 <td>{{ job.sn || "—" }}</td>
                 <td><StatusBadge :status="badgeStatus(job)" /></td>
-                <td><span class="sn-secondary" :title="job.message">{{ job.message || statusText(job.status) }}</span></td>
-                <td>{{ formatTime(job.finished_at || job.updated_at) }}</td>
+                <td class="result-cell">
+                  <span class="result-text" :title="job.message || statusText(job.status)">{{ job.message || statusText(job.status) }}</span>
+                  <button v-if="hasDetail(job)" class="btn btn-small btn-ghost result-detail" @click="detailJob = job">详情</button>
+                </td>
+                <td>
+                  <span>{{ formatTime(job.finished_at || job.updated_at) }}</span>
+                  <span v-if="job.details?.duration_ms != null" class="sn-secondary">耗时 {{ durationText(job.details.duration_ms) }}</span>
+                </td>
                 <td><button class="btn btn-small btn-ghost history-delete" title="从历史移除（追溯保留）" @click="removeHistoryRow(job)">删除</button></td>
               </tr>
               <tr v-if="!history.length"><td colspan="8" class="empty-row">还没有完成的烧录任务</td></tr>
@@ -297,6 +455,108 @@ function statusText(status: string): string {
         </div>
       </article>
     </div>
+
+    <!-- 烧录记录（flash_records）：按 SN 追溯、导出 CSV、下载工具日志、打印 -->
+    <article class="card records-card">
+      <div class="card-header">
+        <div><span class="eyebrow">TRACEABILITY</span><h2>烧录记录</h2></div>
+        <div class="records-actions">
+          <a class="btn btn-small btn-secondary" :href="exportUrl">导出 CSV</a>
+          <button class="btn btn-small btn-ghost" type="button" :disabled="!records.length" @click="printRecords">打印</button>
+        </div>
+      </div>
+      <div class="card-body records-filters">
+        <input v-model="recordQuery.sn" placeholder="SN（含自动编号 AUTO-000001）" @keyup.enter="loadRecords">
+        <input v-model="recordQuery.date_from" type="date" aria-label="开始日期">
+        <input v-model="recordQuery.date_to" type="date" aria-label="结束日期">
+        <select v-model="recordQuery.ok">
+          <option value="">全部结果</option>
+          <option value="1">成功</option>
+          <option value="0">失败</option>
+        </select>
+        <button class="btn btn-small btn-primary" type="button" :disabled="recordsLoading" @click="loadRecords">
+          {{ recordsLoading ? "查询中…" : "查询" }}
+        </button>
+        <span class="sn-secondary">共 {{ recordTotal }} 条</span>
+        <span v-if="recordError" class="error">{{ recordError }}</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>时间</th><th>SN</th><th>固件</th><th>后端</th><th>结果</th><th>耗时</th><th>消息</th><th>日志</th></tr></thead>
+          <tbody>
+            <tr v-for="record in records" :key="record.id">
+              <td>{{ formatTime(record.finished_at) }}</td>
+              <td><span class="sn-primary">{{ record.sn }}</span></td>
+              <td>
+                <span class="sn-primary">{{ record.firmware_name }}</span>
+                <span class="sn-secondary">v{{ record.firmware_version || "?" }}</span>
+              </td>
+              <td>{{ record.backend }}</td>
+              <td><StatusBadge :status="record.ok ? 'PASS' : 'FAIL'" /></td>
+              <td>{{ durationText(record.duration_ms) }}</td>
+              <td class="result-cell">
+                <span class="result-text" :title="record.message">{{ record.message }}</span>
+              </td>
+              <td>
+                <a v-if="record.has_log" class="btn btn-small btn-ghost" :href="`/api/flash-records/${record.id}/log`">下载日志</a>
+                <span v-else class="sn-secondary">—</span>
+              </td>
+            </tr>
+            <tr v-if="!records.length"><td colspan="8" class="empty-row">没有符合条件的烧录记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <!-- 任务详情：完整消息 + 厂商工具输出尾部（历史表格里只显示一行摘要） -->
+    <AppModal
+      :open="!!detailJob"
+      :title="detailJob ? `任务 #${detailJob.id} · ${detailJob.profile}` : ''"
+      eyebrow="FLASH JOB"
+      width="720px"
+      @close="detailJob = null"
+    >
+      <template v-if="detailJob">
+        <div class="detail-grid">
+          <div><span class="detail-label">状态</span><StatusBadge :status="badgeStatus(detailJob)" /></div>
+          <div><span class="detail-label">固件</span>{{ detailJob.firmware_name }} <span class="sn-secondary">v{{ detailJob.firmware_version || "?" }}</span></div>
+          <div><span class="detail-label">通道</span>{{ detailJob.profile }}（{{ detailJob.backend }}）</div>
+          <div><span class="detail-label">SN</span>{{ detailJob.sn || "—" }}<template v-if="detailJob.target"> · {{ detailJob.target }}</template></div>
+          <div><span class="detail-label">完成时间</span>{{ formatTime(detailJob.finished_at || detailJob.updated_at) }}</div>
+          <div v-if="detailJob.details?.duration_ms != null"><span class="detail-label">耗时</span>{{ durationText(detailJob.details.duration_ms) }}</div>
+        </div>
+        <h4 class="detail-heading">结果</h4>
+        <p class="detail-message">{{ detailJob.message || statusText(detailJob.status) }}</p>
+        <template v-if="toolOutput(detailJob)">
+          <h4 class="detail-heading">工具输出（尾部）</h4>
+          <pre class="log-tail">{{ toolOutput(detailJob) }}</pre>
+        </template>
+      </template>
+    </AppModal>
+
+    <!-- 打印视图：只打印当前筛选出的记录 -->
+    <AppModal :open="printOpen" title="烧录记录" eyebrow="FLASH RECORDS" width="900px" printable @close="printOpen = false">
+      <p class="print-meta">
+        SN：{{ recordQuery.sn || "全部" }} · 结果：{{ recordQuery.ok === "1" ? "成功" : recordQuery.ok === "0" ? "失败" : "全部" }}
+        <template v-if="recordQuery.date_from || recordQuery.date_to"> · 日期：{{ recordQuery.date_from || "…" }} ~ {{ recordQuery.date_to || "…" }}</template>
+        · 共 {{ records.length }} 条
+      </p>
+      <table class="data-table">
+        <thead><tr><th>时间</th><th>SN</th><th>固件</th><th>版本</th><th>后端</th><th>结果</th><th>耗时</th><th>消息</th></tr></thead>
+        <tbody>
+          <tr v-for="record in records" :key="record.id">
+            <td>{{ formatTime(record.finished_at) }}</td>
+            <td>{{ record.sn }}</td>
+            <td>{{ record.firmware_name }}</td>
+            <td>{{ record.firmware_version }}</td>
+            <td>{{ record.backend }}</td>
+            <td>{{ record.ok ? "成功" : "失败" }}</td>
+            <td>{{ durationText(record.duration_ms) }}</td>
+            <td>{{ record.message }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </AppModal>
   </div>
 </template>
 
@@ -306,6 +566,7 @@ function statusText(status: string): string {
 .submit-body { display: flex; flex-direction: column; gap: 10px; }
 .submit-row { display: grid; grid-template-columns: 28px minmax(140px, 1.1fr) minmax(160px, 1.3fr) minmax(110px, 1fr) minmax(90px, 0.8fr) auto; gap: 8px; align-items: center; }
 .row-index { color: var(--text-3); font-size: 12px; text-align: center; }
+.row-boot { grid-column: 2 / -1; margin-top: -2px; color: var(--text-3); font-size: 11.5px; line-height: 1.5; }
 .submit-actions { justify-content: flex-end; }
 .active-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
 .job-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
@@ -314,10 +575,28 @@ function statusText(status: string): string {
 .job-meta { color: var(--text-2); font-size: 12px; }
 .progress-track { height: 7px; border-radius: 999px; background: var(--track, rgba(127, 127, 127, 0.18)); overflow: hidden; }
 .progress-fill { height: 100%; border-radius: 999px; background: var(--running, #2563eb); transition: width 0.4s ease; }
-.job-message { color: var(--text-3); font-size: 11.5px; line-height: 1.5; min-height: 17px; }
+.job-timer { display: flex; justify-content: space-between; gap: 8px; color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.job-stale { color: var(--warn, #b45309); font-size: 11px; line-height: 1.5; }
+.progress-stalled .progress-fill { animation: progress-pulse 1.2s ease-in-out infinite; }
+@keyframes progress-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+.job-message { color: var(--text-3); font-size: 11.5px; line-height: 1.5; min-height: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .empty-note { margin: 4px 0; color: var(--text-3); font-size: 12.5px; }
 .history-note { padding-top: 8px; }
 .history-delete { color: var(--text-2); }
 .history-delete:hover { color: var(--fail); }
+/* 历史结果列：只露两行摘要（长文本换行会把整张表撑高撑宽），完整内容点「详情」 */
+.result-cell { max-width: 260px; }
+.result-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; font-size: 12px; line-height: 1.45; }
+.result-detail { margin-top: 2px; padding-left: 0; }
+.detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 16px; margin-bottom: 8px; }
+.detail-label { display: block; color: var(--text-3); font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; margin-bottom: 2px; }
+.detail-heading { margin: 14px 0 6px; font-size: 13px; color: var(--text-2); }
+.detail-message { margin: 0; color: var(--text-1); word-break: break-word; line-height: 1.6; }
+.log-tail { margin: 0; padding: 10px 12px; background: rgba(127, 127, 127, 0.1); border: 1px solid var(--border); border-radius: 8px; font-family: var(--mono, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11.5px; line-height: 1.55; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.records-card { margin-top: 16px; }
+.records-actions { display: flex; gap: 8px; }
+.records-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.records-filters input, .records-filters select { min-width: 150px; }
+.print-meta { margin: 0 0 10px; color: var(--text-2); font-size: 12px; }
 @media (max-width: 1100px) { .flash-layout { grid-template-columns: 1fr; } }
 </style>

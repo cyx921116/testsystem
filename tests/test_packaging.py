@@ -40,6 +40,13 @@ def workspace(build: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     (fake_vendor / "FTMcuForgeWriter.exe").write_bytes(b"MZ fake forge writer")
     (fake_vendor / "FTechUsbDownloadDllU.dll").write_bytes(b"fake dll")
     monkeypatch.setattr(build, "VENDOR_TOOL", fake_vendor)
+    fake_fm = tmp_path / "vendor" / "flash_magic"
+    fake_fm.mkdir(parents=True)
+    (fake_fm / "fm.exe").write_bytes(b"MZ fake flash magic")
+    monkeypatch.setattr(build, "VENDOR_TOOLS_REQUIRED", {
+        "forge_writer": (fake_vendor, "FTMcuForgeWriter.exe", "峰岹 ForgeWriter 烧录工具"),
+        "flash_magic": (fake_fm, "fm.exe", "Flash Magic 烧录工具"),
+    })
     # 外部烧录工具的安装器（jlink / cc_tool）：假的 exe/zip 即可，只验证“有就带、缺就告警”
     jlink_dir = tmp_path / "vendor" / "jlink"
     jlink_dir.mkdir(parents=True)
@@ -211,6 +218,7 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
     assert not any((release / name).exists() for name in LINUX_SCRIPTS), "Windows 包里不该有 Linux 脚本"
 
     # 外部烧录工具安装器（J-Link / TI Flash Programmer / ST-Link 驱动）随包分发
+    assert (release / "testsystem" / "vendor" / "flash_magic" / "fm.exe").is_file()
     assert (release / "testsystem" / "vendor" / "jlink" / "JLink_Windows_V9999_x86_64.exe").is_file()
     assert (release / "testsystem" / "vendor" / "cc_tool" / "Setup_SmartRF_Flash_Programmer-1.12.8.exe").is_file()
     assert (release / "testsystem" / "vendor" / "st_link" / "STM32_ST-LINK_Utility_v4.6.0_setup.exe").is_file()
@@ -251,8 +259,10 @@ def test_assemble_windows_release_bundles_forge_writer(build: ModuleType, worksp
 def test_assemble_windows_release_needs_forge_writer(build: ModuleType, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """仓库里缺峰岹工具：Windows 打包直接报错，不让静默少带的包流到产线。"""
     fake_program(workspace, "windows-x64")
-    monkeypatch.setattr(build, "VENDOR_TOOL", workspace.parent / "no-such-vendor" / "forge_writer")
-    with pytest.raises(SystemExit, match="峰岹烧录工具"):
+    monkeypatch.setattr(build, "VENDOR_TOOLS_REQUIRED", {
+        "forge_writer": (workspace.parent / "no-such-vendor" / "forge_writer", "FTMcuForgeWriter.exe", "峰岹 ForgeWriter 烧录工具"),
+    })
+    with pytest.raises(SystemExit, match="峰岹 ForgeWriter 烧录工具"):
         build.assemble("9.9.9", "windows-x64")
 
 
@@ -269,3 +279,45 @@ def test_size_text(build: ModuleType, tmp_path: Path) -> None:
     path = tmp_path / "big.bin"
     path.write_bytes(b"\0" * (3 * 1024 * 1024 + 512 * 1024))
     assert build.size_text(path) == "3.5 MB"
+
+
+def test_copy_data_dir_snapshots_database_and_skips_runtime_files(build: ModuleType, tmp_path: Path):
+    """--with-data：数据库用 backup API 做一致性快照，固件仓原样带，pid/WAL 运行期文件不进包。"""
+    import sqlite3
+
+    source = tmp_path / "srcdata"
+    source.mkdir()
+    source_db = source / "testsystem.db"
+    conn = sqlite3.connect(source_db)
+    conn.execute("CREATE TABLE demo(value TEXT)")
+    conn.execute("INSERT INTO demo VALUES ('带数据的库')")
+    conn.commit()
+    conn.close()
+    (source / "testsystem.db-wal").write_bytes(b"wal")
+    (source / "testsystem.db-shm").write_bytes(b"shm")
+    (source / "testsystem.pid").write_text("12345", encoding="utf-8")
+    firmware = source / "firmware"
+    firmware.mkdir()
+    (firmware / "firmware.json").write_text("[]", encoding="utf-8")
+
+    release = tmp_path / "release"
+    (release / "testsystem").mkdir(parents=True)
+    build.copy_data_dir(release, source)
+
+    data = release / "testsystem" / "data"
+    assert (data / "firmware" / "firmware.json").is_file()
+    assert not (data / "testsystem.db-wal").exists()
+    assert not (data / "testsystem.db-shm").exists()
+    assert not (data / "testsystem.pid").exists()
+    copied = sqlite3.connect(data / "testsystem.db")
+    try:
+        assert copied.execute("SELECT value FROM demo").fetchone()[0] == "带数据的库"
+    finally:
+        copied.close()
+
+
+def test_copy_data_dir_missing_source_fails(build: ModuleType, tmp_path: Path):
+    release = tmp_path / "release"
+    (release / "testsystem").mkdir(parents=True)
+    with pytest.raises(SystemExit, match="找不到数据目录"):
+        build.copy_data_dir(release, tmp_path / "no-such-data")
