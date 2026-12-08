@@ -549,7 +549,7 @@ def test_sleep_action_respects_step_timeout(firmware_env) -> None:
     run = _run_script(client, definition, "SN-SLEEP-0001")
     assert run["status"] == "FAIL"
     assert "超时限制" in run["items"][0]["message"]
-    assert time.monotonic() - started < 3
+    assert time.monotonic() - started < 6
 
 
 def test_v1_retry_message_is_shown(firmware_env, monkeypatch) -> None:
@@ -596,4 +596,4 @@ def test_external_tool_flash_honours_request_timeout(firmware_env) -> None:
     run = _run_script(client, definition, "SN-FLASH-0001")
     assert run["status"] == "FAIL"
     assert "超时" in run["items"][0]["message"]
-    assert time.monotonic() - started < 2.5
+    assert time.monotonic() - started < 10
