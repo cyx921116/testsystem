@@ -195,12 +195,12 @@ def test_create_flasher_unknown_backend():
 def test_flasher_catalog_lists_backends():
     catalog = flasher_catalog()
     names = {item["name"] for item in catalog}
-    assert names == {"simulator", "jlink", "external_tool", "stm32_isp", "lpc_isp", "esptool", "pyocd", "forge_writer"}
+    assert names == {"simulator", "jlink", "external_tool", "esptool", "pyocd", "forge_writer", "flashmagic"}
     simulator = next(item for item in catalog if item["name"] == "simulator")
     assert simulator["driver_available"] is True
     assert simulator["description"]
     # 串口 ISP 只依赖 pyserial（hardware extra 必装），目录里应标记为可用
-    assert next(item for item in catalog if item["name"] == "stm32_isp")["driver_available"] is True
+    assert next(item for item in catalog if item["name"] == "esptool")["driver_available"] is True
 
 
 def test_corrupted_index_entries_raise_readable_errors(firmware_repo):

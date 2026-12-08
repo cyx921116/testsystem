@@ -142,7 +142,7 @@
 | POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`description` 可选 → 201 `固件` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 |
 | POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过 | 422 固件不存在 / 文件缺失 / 校验和不符 |
 | DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware}`。清单条目与仓里文件一并删除；按名称或 ID 均可 | 409 `固件 … 正被流程引用（…）`（启用中的流程 flash 动作按名引用）；404 `固件未登记：…` |
-| GET | `/api/flashers` | 固件烧录 | → `[{name, description, driver_available}]`（simulator / stm32_isp / lpc_isp / esptool / pyocd / forge_writer / jlink / external_tool） | 401 / 403 |
+| GET | `/api/flashers` | 固件烧录 | → `[{name, description, driver_available}]`（simulator / esptool / pyocd / forge_writer / flashmagic / jlink / external_tool） | 401 / 403 |
 | GET | `/api/flasher/profiles` | 固件烧录、烧录台、流程编排 | → `{default: 通道名, profiles: [{name, backend, config}]}`（烧录通道：流程 flash 动作与烧录台按名字选用） | 401 / 403 |
 | PUT | `/api/flasher/profiles` | 固件烧录 | `{default, profiles: [{name(≤40), backend, config?}]}` → 同结构；整体保存，名字唯一、backend 必须在注册表内、default 必须在列表里；旧 `flasher` 键同步默认通道 | 422 `烧录通道配置…`（名字重复/后端不支持等） |
 | GET | `/api/flasher/config` | 固件烧录 | → `{backend, config}`（视图 = 通道配置里的默认通道，兼容旧字段） | 401 / 403 |

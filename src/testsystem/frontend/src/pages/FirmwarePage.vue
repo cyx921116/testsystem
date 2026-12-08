@@ -19,8 +19,8 @@ const fileInput = ref<HTMLInputElement | null>(null);
 
 /** 烧录后端 → 中文名（与后端 flasher_catalog 的描述对应）。 */
 const backendLabels: Record<string, string> = {
-  simulator: "内置仿真器", stm32_isp: "STM32 串口 ISP", lpc_isp: "LPC17xx 串口 ISP",
-  esptool: "ESP32（esptool）", pyocd: "SWD（pyOCD）", forge_writer: "峰岹 ForgeWriter",
+  simulator: "内置仿真器", esptool: "ESP32（esptool）", pyocd: "SWD（pyOCD）",
+  forge_writer: "峰岹 ForgeWriter", flashmagic: "Flash Magic（LPC 系列）",
   jlink: "SEGGER J-Link", external_tool: "外部命令行工具",
 };
 
@@ -42,25 +42,15 @@ const BACKEND_FIELDS: Record<string, BackendField[]> = {
     { key: "step_delay_ms", label: "每阶段仿真延迟 ms", type: "number", default: 50 },
     { key: "fail_at_stage", label: "注入失败的阶段（测试用）", type: "text", placeholder: "如：写入固件" },
   ],
-  stm32_isp: [
-    { key: "port", label: "串口号", type: "text", default: "COM3", required: true, serialPort: true },
-    { key: "baudrate", label: "波特率", type: "number", default: 115200 },
-    { key: "enter_mode", label: "进 boot 方式", type: "select", default: "manual", options: [
-      { value: "manual", label: "manual · 人工 BOOT0=1 复位" }, { value: "dtr_rts", label: "dtr_rts · 自动复位电路" },
-    ] },
-    { key: "base_address", label: "基地址", type: "text", default: "0x08000000", help: "Flash 起始地址；固件带偏移时才需要改" },
-    { key: "unprotect", label: "解除读保护（整片擦除！）", type: "checkbox", default: false },
-    { key: "erase_timeout_ms", label: "擦除超时 ms", type: "number", default: 60000 },
-  ],
-  lpc_isp: [
-    { key: "port", label: "串口号", type: "text", default: "COM3", required: true, serialPort: true },
-    { key: "baudrate", label: "波特率", type: "number", default: 115200 },
-    { key: "enter_mode", label: "进 ISP 方式", type: "select", default: "manual", options: [
-      { value: "manual", label: "manual · 人工按住 ISP 键复位" }, { value: "dtr_rts", label: "dtr_rts · 自动复位电路" },
-      { value: "auto_baud", label: "auto_baud · 已在 bootloader" },
-    ] },
-    { key: "base_address", label: "基地址", type: "text", default: "0x0" },
-    { key: "flash_kb", label: "芯片容量 KB", type: "number", default: 512, help: "LPC1768 = 512；小容量型号改成实际值防止越界擦写" },
+  flashmagic: [
+    { key: "serialport", label: "串口号", type: "text", default: "COM3", required: true, serialPort: true },
+    { key: "baudrate", label: "波特率", type: "number", default: 57600,
+      help: "LPC1768 实测只在 57600 下 autobaud 可靠（115200/9600/38400 均失败）" },
+    { key: "device", label: "器件名", type: "text", default: "LPC1768",
+      help: "Flash Magic 器件名，如 LPC1768 / LPC1769（--device 参数）" },
+    { key: "tool_path", label: "fm.exe 路径（可选）", type: "text",
+      placeholder: "留空 = 用程序自带的 vendor/flash_magic 工具" },
+    { key: "timeout_ms", label: "超时 ms（整片擦除+烧录+校验）", type: "number", default: 300000 },
   ],
   esptool: [
     { key: "port", label: "串口号", type: "text", default: "COM3", required: true, serialPort: true },

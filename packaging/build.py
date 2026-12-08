@@ -161,22 +161,30 @@ def _rmtree_force(directory: Path) -> None:
     shutil.rmtree(directory, onexc=lambda func, path, _exc: (os.chmod(path, stat.S_IWRITE), func(path)))
 
 
-def copy_vendor_tool(release: Path, tag: str) -> None:
-    """把峰岹 ForgeWriter 烧录工具（vendor/forge_writer/）拷进 Windows 发布包。
+#: 随发布包硬必需分发的烧录工具目录：名字 → （仓库源目录, 目录内必须存在的关键文件）
+VENDOR_TOOLS_REQUIRED = {
+    "forge_writer": (VENDOR_TOOL, "FTMcuForgeWriter.exe", "峰岹 ForgeWriter 烧录工具"),
+    "flash_magic": (ROOT / "vendor" / "flash_magic", "fm.exe", "Flash Magic 烧录工具"),
+}
 
-    烧录通道的 tool_path 留空时运行时默认用它（config.vendor_dir）。工具只在 Windows
+
+def copy_vendor_tool(release: Path, tag: str) -> None:
+    """把烧录工具目录（峰岹 ForgeWriter、Flash Magic）整目录拷进 Windows 发布包。
+
+    烧录通道的 tool_path 留空时运行时默认用它们（config.vendor_dir）。工具只在 Windows
     上能跑，Linux 包不带；仓库里缺文件直接报错，不让"静默少带"流到产线。
     """
     if not tag.startswith("windows"):
         return
-    if not (VENDOR_TOOL / "FTMcuForgeWriter.exe").is_file():
-        raise SystemExit(
-            f"找不到 {VENDOR_TOOL / 'FTMcuForgeWriter.exe'}：峰岹烧录工具要随 Windows 发布包分发"
-            "（vendor/forge_writer/ 整目录在仓库里），不要从打包环境里省略"
-        )
-    target = release / "testsystem" / "vendor" / "forge_writer"
-    shutil.copytree(VENDOR_TOOL, target)
-    _clear_readonly(target)
+    for name, (source, key_file, label) in VENDOR_TOOLS_REQUIRED.items():
+        if not (source / key_file).is_file():
+            raise SystemExit(
+                f"找不到 {source / key_file}：{label}要随 Windows 发布包分发"
+                f"（vendor/{name}/ 整目录在仓库里），不要从打包环境里省略"
+            )
+        target = release / "testsystem" / "vendor" / name
+        shutil.copytree(source, target)
+        _clear_readonly(target)
 
 
 def copy_vendor_installers(release: Path, tag: str) -> None:

@@ -480,16 +480,15 @@ def _split_command(command: str) -> list[str]:
     return shlex.split(command)
 
 
-# 烧录后端注册表。simulator/jlink/external_tool 的实现就在本文件；串口 ISP /
-# esptool / pyOCD / 峰岹 ForgeWriter 在 flashers 子包里，这里只登记（模块路径, 类名）
-# 按需导入——直接在文件底部 from .flashers.x import 会形成循环导入
-# （先导入子包模块时：子包 → flasher → 子包还没执行完，类还不存在）。
+# 烧录后端注册表。simulator/jlink/external_tool 的实现就在本文件；esptool /
+# pyOCD / 峰岹 ForgeWriter / Flash Magic 在 flashers 子包里，这里只登记
+# （模块路径, 类名）按需导入——直接在文件底部 from .flashers.x import 会形成
+# 循环导入（先导入子包模块时：子包 → flasher → 子包还没执行完，类还不存在）。
 LAZY_FLASHERS: dict[str, tuple[str, str]] = {
-    "stm32_isp": ("testsystem.flashers.stm32_isp", "STM32ISPFlasher"),
-    "lpc_isp": ("testsystem.flashers.lpc_isp", "LPCISPFlasher"),
     "esptool": ("testsystem.flashers.esp", "EsptoolFlasher"),
     "pyocd": ("testsystem.flashers.pyocd", "PyOCDFlasher"),
     "forge_writer": ("testsystem.flashers.forge_writer", "ForgeWriterFlasher"),
+    "flashmagic": ("testsystem.flashers.flashmagic", "FlashMagicFlasher"),
 }
 
 FLASHER_CLASSES: dict[str, type[BaseFlasher]] = {
@@ -499,16 +498,15 @@ FLASHER_CLASSES: dict[str, type[BaseFlasher]] = {
 }
 
 #: 全部后端名（目录顺序即前端下拉顺序）
-FLASHER_NAME_ORDER = ("simulator", "stm32_isp", "lpc_isp", "esptool", "pyocd", "forge_writer", "jlink", "external_tool")
+FLASHER_NAME_ORDER = ("simulator", "esptool", "pyocd", "forge_writer", "flashmagic", "jlink", "external_tool")
 
 # 后端 → 依赖的驱动模块（None 表示无外部依赖），用于目录中的“驱动可用”标记
 DRIVER_MODULES = {
     "simulator": None,
-    "stm32_isp": "serial",
-    "lpc_isp": "serial",
     "esptool": "esptool",
     "pyocd": "pyocd",
     "forge_writer": None,
+    "flashmagic": None,
     "jlink": "pylink",
     "external_tool": None,
 }

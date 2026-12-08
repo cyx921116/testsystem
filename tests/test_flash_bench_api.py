@@ -51,7 +51,7 @@ def test_profiles_roundtrip(bench_env):
         "default": "工位1",
         "profiles": [
             {"name": "工位1", "backend": "simulator", "config": {"step_delay_ms": 10}},
-            {"name": "主板", "backend": "stm32_isp", "config": {"port": "COM7", "enter_mode": "dtr_rts"}},
+            {"name": "主板", "backend": "forge_writer", "config": {"chip_index": 7}},
         ],
     })
     assert saved.status_code == 200, saved.text
@@ -162,7 +162,7 @@ def test_flow_resource_conflict_covers_flasher_channel(bench_env):
     database = bench_env
     database.save_setting("flasher_profiles", {
         "default": "default",
-        "profiles": [{"name": "default", "backend": "stm32_isp", "config": {"port": "COM77"}}],
+        "profiles": [{"name": "default", "backend": "flashmagic", "config": {"serialport": "COM77"}}],
     })
     definition = {
         "schema_version": 1,
