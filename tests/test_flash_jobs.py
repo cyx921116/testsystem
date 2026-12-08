@@ -89,24 +89,54 @@ def test_unknown_profile_rejected(env):
         env.submit([{"profile": "不存在", "firmware": "app_v9.9.9.bin"}], "STATION-1", "op")
 
 
-def test_cancel_queued_only(env):
-    """并行上限 1：第一个在跑不能取消，第二个（另一批提交）还在排队可以取消。"""
+def test_cancel_queued_only(env, monkeypatch):
+    """并行上限 1：第一个在跑不能取消，第二个还在排队可以取消。
+
+    用可控的“阻塞式烧录器”代替慢速仿真：第一个任务一直 RUNNING 直到测试放行，
+    第二个稳定 QUEUED——不再依赖机器快慢，CI 上不会因为第一个提前跑完而偶发失败。
+    """
+    import threading
+
+    import testsystem.flash_jobs as flash_jobs_module
+
+    release = threading.Event()
+
+    class BlockingFlasher:
+        def flash(self, request, on_progress=None):
+            if on_progress:
+                on_progress(20, "等待测试放行")
+            release.wait(timeout=20)
+            return {"ok": True, "backend": "simulator", "firmware": {}, "message": "烧录完成",
+                    "details": {}, "duration_ms": 100, "finished_at": "2026-12-08T00:00:00Z"}
+
+        def close(self):
+            pass
+
+        def resource_keys(self):
+            return []
+
+    monkeypatch.setattr(flash_jobs_module, "create_flasher", lambda backend, config: BlockingFlasher())
     env._db.save_setting("flasher_profiles", {
-        "default": "慢速",
-        "profiles": [{"name": "慢速", "backend": "simulator", "config": {"step_delay_ms": 800}}],
+        "default": "阻塞",
+        "profiles": [{"name": "阻塞", "backend": "simulator", "config": {}}],
     })
     env._db.save_setting("flash_job_parallel", 1)
-    first = env.submit([{"profile": "慢速", "firmware": "app_v9.9.9.bin", "sn": "SN-1", "target": ""}], "STATION-1", "op")
-    second = env.submit([{"profile": "慢速", "firmware": "app_v9.9.9.bin", "sn": "SN-2", "target": ""}], "STATION-1", "op")
-    running, queued = first[0], second[0]
-    # 等第一个真正开跑（QUEUED → RUNNING），第二个被并行上限卡在排队
-    deadline = time.monotonic() + 12
+
+    running = env.submit([{"profile": "阻塞", "firmware": "app_v9.9.9.bin", "sn": "SN-1", "target": ""}], "STATION-1", "op")[0]
+    deadline = time.monotonic() + 10
     while time.monotonic() < deadline and env.get(running["id"])["status"] == "QUEUED":
         time.sleep(0.02)
+    assert env.get(running["id"])["status"] == "RUNNING"
+
+    queued = env.submit([{"profile": "阻塞", "firmware": "app_v9.9.9.bin", "sn": "SN-2", "target": ""}], "STATION-1", "op")[0]
+    assert env.get(queued["id"])["status"] == "QUEUED"
+
     cancelled = env.cancel(queued["id"])
     assert cancelled["status"] == "CANCELLED"
     with pytest.raises(FlashError, match="不支持中途取消"):
         env.cancel(running["id"])
+
+    release.set()
     assert wait_finished(env, running["id"])["status"] == "OK"
 
 
