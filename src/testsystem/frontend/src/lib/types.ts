@@ -288,6 +288,26 @@ export interface FirmwareItem {
   end_address?: number;
 }
 
+/** 烧录追溯记录（GET /api/flash-records）：按 SN 可查、可导出、可下载工具日志。 */
+export interface FlashRecordItem {
+  id: number;
+  run_id?: string | null;
+  item_path?: string | null;
+  sn: string;
+  station: string;
+  operator: string;
+  firmware_name: string;
+  firmware_version: string;
+  firmware_sha256: string;
+  backend: string;
+  ok: boolean;
+  message: string;
+  duration_ms: number;
+  finished_at: string;
+  log_file: string;
+  has_log: boolean;
+}
+
 export interface FlasherInfo {
   name: string;
   description: string;

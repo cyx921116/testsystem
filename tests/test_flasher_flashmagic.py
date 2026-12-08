@@ -535,3 +535,15 @@ def test_vector_table_problem_rules():
     assert "Thumb" in flashmagic._vector_table_problem(bytes.fromhex("0080001000200000"), 512)
     assert "超出 Flash" in flashmagic._vector_table_problem(bytes.fromhex("0080001001000C00"), 512)
     assert "SRAM" in flashmagic._vector_table_problem(bytes.fromhex("0000000001200000"), 512)
+
+def test_full_tool_log_saved_for_download(firmware_repo, fm_exe, monkeypatch):
+    """烧录（成功/失败）都把 fm.exe 完整输出写到 data/logs/flash/，details 里给相对路径。"""
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "AUTO-000001", "options": {}})
+    relative = result["details"]["log_file"]
+    assert relative.startswith("logs/flash/") and relative.endswith(".log")
+    path = Path(__import__("os").environ["TESTSYSTEM_DATA_DIR"]) / relative
+    assert path.is_file()
+    assert "RESULT: File verified" in path.read_text(encoding="utf-8")

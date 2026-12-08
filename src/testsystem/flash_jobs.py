@@ -27,6 +27,7 @@ from .flasher import (
     create_flasher,
     find_firmware,
     insert_flash_record,
+    next_auto_sn,
     resolve_flasher_profile,
     summarize_tool_error,
     validate_flash_request,
@@ -163,6 +164,10 @@ class FlashJobManager:
         jobs: list[dict[str, Any]] = []
         for item in prepared:
             firmware = item["firmware"]
+            if not item["sn"]:
+                # 没填 SN：按实际提交顺序自动编号，任务与烧录记录用同一个编号
+                item["sn"] = next_auto_sn(self._db)
+                item["request"]["sn"] = item["sn"]
             job_id = self._db.insert(
                 "INSERT INTO flash_jobs(profile, backend, firmware_name, firmware_version, firmware_sha256, "
                 "sn, target, station, operator, status, progress, message, details_json, created_at, updated_at) "

@@ -5,10 +5,10 @@
  * 以卡片展示实时进度（后端逐块上报，页面 700ms 轮询），只能取消还在排队的任务。
  * 烧录完成的任务与流程烧录共用 flash_records 追溯，报告中心按 SN 可查。
  */
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
-import type { FirmwareItem, FlashJob } from "../lib/types";
+import type { FirmwareItem, FlashJob, FlashRecordItem } from "../lib/types";
 import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
 import { toast } from "../stores/toast";
 import { confirmDialog } from "../stores/confirm";
@@ -55,6 +55,48 @@ function restoreRowsMemory(): JobRow[] | null {
 
 const activeJobs = ref<FlashJob[]>([]);
 const history = ref<FlashJob[]>([]);
+
+// ---------- 烧录记录（flash_records 追溯） ----------
+const records = ref<FlashRecordItem[]>([]);
+const recordTotal = ref(0);
+const recordsLoading = ref(false);
+const printOpen = ref(false);
+const recordQuery = reactive({ sn: "", ok: "", date_from: "", date_to: "" });
+let previousActive = 0;
+
+function recordSearchParams(): string {
+  const params = new URLSearchParams();
+  if (recordQuery.sn.trim()) params.set("sn", recordQuery.sn.trim());
+  if (recordQuery.ok) params.set("ok", recordQuery.ok);
+  if (recordQuery.date_from) params.set("date_from", recordQuery.date_from);
+  if (recordQuery.date_to) params.set("date_to", recordQuery.date_to);
+  return params.toString();
+}
+
+const exportUrl = computed(() => `/api/flash-records/export.csv?${recordSearchParams()}`);
+
+async function loadRecords() {
+  recordsLoading.value = true;
+  try {
+    const query = recordSearchParams();
+    const result = await api<{ total: number; items: FlashRecordItem[] }>(
+      `/api/flash-records?limit=100${query ? `&${query}` : ""}`,
+    );
+    records.value = result.items;
+    recordTotal.value = result.total;
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    recordsLoading.value = false;
+  }
+}
+
+/** 打印当前筛选出的记录（打印样式只保留弹窗内容）。 */
+async function printRecords() {
+  printOpen.value = true;
+  await nextTick();
+  window.print();
+}
 /** 历史/进行中任务的「详情」弹窗（查看完整消息与工具原始输出尾部）。 */
 const detailJob = ref<FlashJob | null>(null);
 let timer: number | null = null;
@@ -122,7 +164,7 @@ onMounted(async () => {
   } else if (defaultProfile.value) {
     rows[0].profile = defaultProfile.value;
   }
-  await refresh();
+  await Promise.all([refresh(), loadRecords()]);
 });
 
 watch(rows, saveRowsMemory, { deep: true });
@@ -140,6 +182,8 @@ async function refresh() {
     ]);
     activeJobs.value = active;
     history.value = past;
+    if (previousActive > 0 && active.length === 0) void loadRecords();
+    previousActive = active.length;
   } catch (error) {
     toast((error as Error).message, "error");
   }
@@ -373,6 +417,57 @@ function toolOutput(job: FlashJob): string {
       </article>
     </div>
 
+    <!-- 烧录记录（flash_records）：按 SN 追溯、导出 CSV、下载工具日志、打印 -->
+    <article class="card records-card">
+      <div class="card-header">
+        <div><span class="eyebrow">TRACEABILITY</span><h2>烧录记录</h2></div>
+        <div class="records-actions">
+          <a class="btn btn-small btn-secondary" :href="exportUrl">导出 CSV</a>
+          <button class="btn btn-small btn-ghost" type="button" :disabled="!records.length" @click="printRecords">打印</button>
+        </div>
+      </div>
+      <div class="card-body records-filters">
+        <input v-model="recordQuery.sn" placeholder="SN（含自动编号 AUTO-000001）" @keyup.enter="loadRecords">
+        <input v-model="recordQuery.date_from" type="date" aria-label="开始日期">
+        <input v-model="recordQuery.date_to" type="date" aria-label="结束日期">
+        <select v-model="recordQuery.ok">
+          <option value="">全部结果</option>
+          <option value="1">成功</option>
+          <option value="0">失败</option>
+        </select>
+        <button class="btn btn-small btn-primary" type="button" :disabled="recordsLoading" @click="loadRecords">
+          {{ recordsLoading ? "查询中…" : "查询" }}
+        </button>
+        <span class="sn-secondary">共 {{ recordTotal }} 条</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>时间</th><th>SN</th><th>固件</th><th>后端</th><th>结果</th><th>耗时</th><th>消息</th><th>日志</th></tr></thead>
+          <tbody>
+            <tr v-for="record in records" :key="record.id">
+              <td>{{ formatTime(record.finished_at) }}</td>
+              <td><span class="sn-primary">{{ record.sn }}</span></td>
+              <td>
+                <span class="sn-primary">{{ record.firmware_name }}</span>
+                <span class="sn-secondary">v{{ record.firmware_version || "?" }}</span>
+              </td>
+              <td>{{ record.backend }}</td>
+              <td><StatusBadge :status="record.ok ? 'PASS' : 'FAIL'" /></td>
+              <td>{{ durationText(record.duration_ms) }}</td>
+              <td class="result-cell">
+                <span class="result-text" :title="record.message">{{ record.message }}</span>
+              </td>
+              <td>
+                <a v-if="record.has_log" class="btn btn-small btn-ghost" :href="`/api/flash-records/${record.id}/log`">下载日志</a>
+                <span v-else class="sn-secondary">—</span>
+              </td>
+            </tr>
+            <tr v-if="!records.length"><td colspan="8" class="empty-row">没有符合条件的烧录记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+
     <!-- 任务详情：完整消息 + 厂商工具输出尾部（历史表格里只显示一行摘要） -->
     <AppModal
       :open="!!detailJob"
@@ -397,6 +492,30 @@ function toolOutput(job: FlashJob): string {
           <pre class="log-tail">{{ toolOutput(detailJob) }}</pre>
         </template>
       </template>
+    </AppModal>
+
+    <!-- 打印视图：只打印当前筛选出的记录 -->
+    <AppModal :open="printOpen" title="烧录记录" eyebrow="FLASH RECORDS" width="900px" printable @close="printOpen = false">
+      <p class="print-meta">
+        SN：{{ recordQuery.sn || "全部" }} · 结果：{{ recordQuery.ok === "1" ? "成功" : recordQuery.ok === "0" ? "失败" : "全部" }}
+        <template v-if="recordQuery.date_from || recordQuery.date_to"> · 日期：{{ recordQuery.date_from || "…" }} ~ {{ recordQuery.date_to || "…" }}</template>
+        · 共 {{ records.length }} 条
+      </p>
+      <table class="data-table">
+        <thead><tr><th>时间</th><th>SN</th><th>固件</th><th>版本</th><th>后端</th><th>结果</th><th>耗时</th><th>消息</th></tr></thead>
+        <tbody>
+          <tr v-for="record in records" :key="record.id">
+            <td>{{ formatTime(record.finished_at) }}</td>
+            <td>{{ record.sn }}</td>
+            <td>{{ record.firmware_name }}</td>
+            <td>{{ record.firmware_version }}</td>
+            <td>{{ record.backend }}</td>
+            <td>{{ record.ok ? "成功" : "失败" }}</td>
+            <td>{{ durationText(record.duration_ms) }}</td>
+            <td>{{ record.message }}</td>
+          </tr>
+        </tbody>
+      </table>
     </AppModal>
   </div>
 </template>
@@ -431,5 +550,10 @@ function toolOutput(job: FlashJob): string {
 .detail-heading { margin: 14px 0 6px; font-size: 13px; color: var(--text-2); }
 .detail-message { margin: 0; color: var(--text-1); word-break: break-word; line-height: 1.6; }
 .log-tail { margin: 0; padding: 10px 12px; background: rgba(127, 127, 127, 0.1); border: 1px solid var(--border); border-radius: 8px; font-family: var(--mono, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11.5px; line-height: 1.55; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.records-card { margin-top: 16px; }
+.records-actions { display: flex; gap: 8px; }
+.records-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.records-filters input, .records-filters select { min-width: 150px; }
+.print-meta { margin: 0 0 10px; color: var(--text-2); font-size: 12px; }
 @media (max-width: 1100px) { .flash-layout { grid-template-columns: 1fr; } }
 </style>

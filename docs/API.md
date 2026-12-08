@@ -155,6 +155,9 @@
 | POST | `/api/flash-jobs/{job_id}/cancel` | 烧录台 | → `任务`。只能取消还在排队的任务（RUNNING 不支持中断，防半砖） | 409 `任务 #… 已在执行…` / `不存在` |
 | DELETE | `/api/flash-jobs/{job_id}` | 烧录台 | → `{ok, message, job}`。从烧录台历史删除一条已结束的任务；flash_records 追溯保留 | 409 排队/执行中 / 不存在 |
 | DELETE | `/api/flash-jobs` | 烧录台 | → `{ok, cleared, message}`。清空全部已结束的历史任务行；flash_records 追溯保留 | 401 / 403 |
+| GET | `/api/flash-records` | 烧录台 / 报告中心 / 固件烧录 | 查询参数 `sn`（模糊）、`ok`（`1`/`0`）、`date_from`/`date_to`（本地日期）、`limit`（≤200）、`offset` → `{total, items}`；item 含 SN/固件/版本/SHA-256/后端/结果/耗时/完成时间/`has_log`（自动编号的 SN 形如 `AUTO-000001`） | 422 日期或结果筛选值无效 |
+| GET | `/api/flash-records/export.csv` | 同上 | 同筛选条件 → CSV（带 BOM，Excel 可直接打开） | 422 |
+| GET | `/api/flash-records/{record_id}/log` | 同上 | → 该条记录的厂商工具完整日志（text/plain 下载）；升级前的老记录没有日志文件 | 404 记录不存在 / 没有日志 / 日志文件已被清理 |
 
 **固件**：`{id, name, version, product_model, description, size, sha256, registered_at}`（校验接口的返回里另带 `path`）。
 

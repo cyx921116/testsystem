@@ -238,6 +238,11 @@ CREATE TABLE IF NOT EXISTS mes_upload_logs (
     FOREIGN KEY(report_id) REFERENCES reports(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS flash_auto_numbers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS flash_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT,

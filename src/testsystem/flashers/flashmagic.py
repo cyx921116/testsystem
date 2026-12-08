@@ -27,8 +27,8 @@ from typing import Any, Callable
 from ..comm_resources import serial_resource_key
 from ..config import vendor_dir
 from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
-                       firmware_address_range, firmware_block_count, summarize_tool_error,
-                       validate_flash_request)
+                       firmware_address_range, firmware_block_count, save_flash_log,
+                       summarize_tool_error, validate_flash_request)
 from ..utils import utc_now
 
 #: fm.exe 输出里的关键令牌 → 语义
@@ -484,6 +484,9 @@ class FlashMagicFlasher(BaseFlasher):
                                    "erase": "device" if full_erase else "needed",
                                    "main_role": main_role,
                                    "app_base": f"0x{app_base:X}"}
+        if output.strip():
+            # 完整日志落盘（失败也存）：烧录记录按 SN 可追溯、可下载
+            details["log_file"] = save_flash_log(output, firmware["name"])
         if not full_erase and options.get("erase"):
             details["erase_note"] = ("LPC 单文件烧录固定按扇区擦（--eraseneeded）：烧应用保留引导程序、"
                                      "烧引导程序保留应用；要整片擦请在通道里勾选「整片擦除」")

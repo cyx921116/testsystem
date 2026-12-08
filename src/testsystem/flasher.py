@@ -402,12 +402,38 @@ def build_flash_record(
     }
 
 
+def next_auto_sn(db: Any) -> str:
+    """未输入 SN 时按实际顺序生成编号：AUTO-000001、AUTO-000002……
+
+    用一张只增不减的序号表（INSERT 取 lastrowid），并发提交也不会重号；编号顺序就是
+    提交/写入的实际顺序，之后在 flash_records 里按 sn 能直接查。
+    """
+    sequence = db.insert("INSERT INTO flash_auto_numbers(created_at) VALUES (?)", (utc_now(),))
+    return f"AUTO-{int(sequence):06d}"
+
+
+def save_flash_log(text: str, label: str) -> str:
+    """把厂商工具的完整输出写到数据目录 logs/flash/，返回相对数据目录的路径。
+
+    flash_records 的 details_json 里存这个路径，烧录记录页按 SN 查到记录后可直接下载
+    完整日志；数据库里仍保留 log_tail 摘要（页面列表/详情不必读大文件）。
+    """
+    directory = config_data_dir() / "logs" / "flash"
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", Path(str(label)).stem)[:60] or "flash"
+    name = f"{stamp}-{safe}-{new_id('log')}.log"
+    (directory / name).write_text(str(text or ""), encoding="utf-8", errors="replace")
+    return f"logs/flash/{name}"
+
+
 def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
     """把 build_flash_record() 的结果写入 flash_records 表（流程烧录与烧录台共用）。
 
     run_id 为空（烧录台手动任务不关联测试运行）时存 NULL：该列带外键，空字符串会违约。
     """
     firmware = record.get("firmware") or {}
+    sn = str(record.get("sn") or "").strip() or next_auto_sn(db)
     db.execute(
         "INSERT INTO flash_records(run_id, item_path, sn, station, operator, firmware_name, firmware_version, "
         "firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
@@ -415,7 +441,7 @@ def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
         (
             record.get("run_id") or None,
             record.get("item", ""),
-            record.get("sn", ""),
+            sn,
             record.get("station", ""),
             record.get("operator", ""),
             firmware.get("name", ""),
@@ -646,6 +672,7 @@ class ExternalToolFlasher(BaseFlasher):
             raise FlashError(f"外部烧录工具启动失败：{exc}") from exc
         output = (completed.stdout or "") + (completed.stderr or "")
         success_text = str(self.config.get("success_text", ""))
+        log_file = save_flash_log(output, firmware["name"]) if output.strip() else ""
         if completed.returncode != 0 or (success_text and success_text not in output):
             # 消息只放一行（历史表格不被厂商工具的整段输出撑爆），完整尾部进 details
             last_line = ""
@@ -656,15 +683,19 @@ class ExternalToolFlasher(BaseFlasher):
             message = f"外部烧录工具失败（返回码 {completed.returncode}）"
             if last_line:
                 message += f"：{last_line}"
-            raise FlashError(message, details={"returncode": completed.returncode,
-                                               "output_tail": output.strip()[-2000:]})
+            failure_details = {"returncode": completed.returncode,
+                               "output_tail": output.strip()[-2000:]}
+            if log_file:
+                failure_details["log_file"] = log_file
+            raise FlashError(message, details=failure_details)
         return {
             "ok": True,
             "backend": self.name,
             "firmware": firmware,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "message": "外部烧录工具执行成功",
-            "details": {"returncode": completed.returncode, "output_tail": output.strip()[-500:]},
+            "details": {"returncode": completed.returncode, "output_tail": output.strip()[-500:],
+                        **({"log_file": log_file} if log_file else {})},
             "finished_at": utc_now(),
         }
 

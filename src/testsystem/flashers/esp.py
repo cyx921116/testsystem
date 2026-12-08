@@ -24,7 +24,7 @@ from typing import Any
 
 from ..comm_resources import serial_resource_key
 from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
-                       summarize_tool_error, validate_flash_request)
+                       save_flash_log, summarize_tool_error, validate_flash_request)
 from ..utils import utc_now
 
 
@@ -152,6 +152,7 @@ class EsptoolFlasher(BaseFlasher):
                 log_tail = log.getvalue().strip()[-500:]
                 if log_tail:
                     details["log_tail"] = log_tail
+                    details["log_file"] = save_flash_log(log.getvalue(), firmware["name"])
                 return {
                     "ok": True,
                     "backend": self.name,
@@ -166,13 +167,17 @@ class EsptoolFlasher(BaseFlasher):
         except FatalError as exc:
             raw = log.getvalue().strip()
             detail = summarize_tool_error(f"{exc}\n{raw}") or "未知错误"
-            raise FlashError(f"esptool 烧录失败：{detail}",
-                             details={"log_tail": raw[-2000:]}) from exc
+            failure_details = {"log_tail": raw[-2000:]}
+            if raw:
+                failure_details["log_file"] = save_flash_log(raw, firmware["name"])
+            raise FlashError(f"esptool 烧录失败：{detail}", details=failure_details) from exc
         except Exception as exc:
             raw = log.getvalue().strip()
             detail = summarize_tool_error(str(exc)) or type(exc).__name__
-            raise FlashError(f"esptool 烧录失败：{detail}",
-                             details={"log_tail": raw[-2000:]}) from exc
+            failure_details = {"log_tail": raw[-2000:]}
+            if raw:
+                failure_details["log_file"] = save_flash_log(raw, firmware["name"])
+            raise FlashError(f"esptool 烧录失败：{detail}", details=failure_details) from exc
         finally:
             if esp is not None:
                 try:
