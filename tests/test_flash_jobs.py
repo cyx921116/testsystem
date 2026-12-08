@@ -93,14 +93,14 @@ def test_cancel_queued_only(env):
     """并行上限 1：第一个在跑不能取消，第二个（另一批提交）还在排队可以取消。"""
     env._db.save_setting("flasher_profiles", {
         "default": "慢速",
-        "profiles": [{"name": "慢速", "backend": "simulator", "config": {"step_delay_ms": 300}}],
+        "profiles": [{"name": "慢速", "backend": "simulator", "config": {"step_delay_ms": 800}}],
     })
     env._db.save_setting("flash_job_parallel", 1)
     first = env.submit([{"profile": "慢速", "firmware": "app_v9.9.9.bin", "sn": "SN-1", "target": ""}], "STATION-1", "op")
     second = env.submit([{"profile": "慢速", "firmware": "app_v9.9.9.bin", "sn": "SN-2", "target": ""}], "STATION-1", "op")
     running, queued = first[0], second[0]
     # 等第一个真正开跑（QUEUED → RUNNING），第二个被并行上限卡在排队
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 12
     while time.monotonic() < deadline and env.get(running["id"])["status"] == "QUEUED":
         time.sleep(0.02)
     cancelled = env.cancel(queued["id"])
