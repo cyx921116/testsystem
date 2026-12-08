@@ -294,8 +294,12 @@ def _synchronize(link: _IspLink, enter_mode: str) -> None:
         raise FlashError(f"关闭回显失败：{reply!r}")
 
 
-def _send_uuencoded(link: _IspLink, data: bytes, stage: str) -> None:
-    """把一段数据按行发出去：每 20 行跟校验和，RESEND 时整组重发一次。"""
+def _send_uuencoded(link: _IspLink, data: bytes, stage: str, checksum_format: str = "hex") -> None:
+    """把一段数据按行发出去：每 20 行跟校验和，RESEND 时整组重发一次。
+
+    checksum_format："hex"（默认，两位大写十六进制）或 "dec"（十进制）——个别芯片
+    固件/协议实现对校验和行的解析不同，真机联调时用 checksum_format 配置切换。
+    """
     lines = _uuencode(data)
     offset = 0
     group_start = 0
@@ -307,7 +311,8 @@ def _send_uuencoded(link: _IspLink, data: bytes, stage: str) -> None:
         link.write(line)
         offset += 1
         if offset % LINES_PER_CHECKSUM == 0 or offset == len(lines):
-            link.write(f"{group_sum & 0xFF:02X}\r\n")
+            checksum_line = f"{group_sum & 0xFF:02X}\r\n" if checksum_format == "hex" else f"{group_sum & 0xFF}\r\n"
+            link.write(checksum_line)
             reply = link.read_line(2.0)
             if "OK" in reply:
                 group_start = offset
@@ -317,7 +322,7 @@ def _send_uuencoded(link: _IspLink, data: bytes, stage: str) -> None:
                 # 整组重发一次（UM10360 §32.7.4：校验和不匹配设备回 RESEND，主机应重传）
                 for resend_line in lines[group_start:offset]:
                     link.write(resend_line)
-                link.write(f"{group_sum & 0xFF:02X}\r\n")
+                link.write(checksum_line)
                 reply = link.read_line(2.0)
                 if "OK" not in reply:
                     raise FlashError(f"{stage} 校验和重发后仍失败：{reply!r}")
