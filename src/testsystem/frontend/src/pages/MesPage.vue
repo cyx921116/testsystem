@@ -77,8 +77,13 @@ const TAB_FIELDS: Record<Tab, (keyof typeof form)[]> = {
  *  必须是响应式的：保存成功后它变了，未保存标记要跟着消失（普通对象不会触发 computed 重算）。 */
 const savedForm = ref<Record<string, unknown>>({});
 
+/** 配置是否已成功加载：加载失败时表单是空默认值，绝不能拿它去保存（会把隐藏的配置覆盖成默认值）。 */
+const configLoaded = ref(false);
+
 const dirtyTabs = computed(() => new Set(
-  tabs.filter((item) => TAB_FIELDS[item.key].some((key) => (form as any)[key] !== savedForm.value[key])).map((item) => item.key),
+  configLoaded.value
+    ? tabs.filter((item) => TAB_FIELDS[item.key].some((key) => (form as any)[key] !== savedForm.value[key])).map((item) => item.key)
+    : [],
 ));
 const isDirty = computed(() => dirtyTabs.value.size > 0);
 
@@ -108,6 +113,7 @@ async function loadMesSettings() {
     // 老配置没有这一段：缺省按“开启”处理，与后端判定一致
     form.repeatGuard = config.repeat_test_guard?.enabled !== false;
     savedForm.value = { ...form };
+    configLoaded.value = true;
   } catch (error) {
     toast((error as Error).message, "error");
   }
@@ -158,6 +164,7 @@ async function saveMesSettings(showToast = true) {
 
 async function onSaveAll() {
   if (saving.value) return;
+  if (!configLoaded.value) { toast("MES 配置还没加载成功，请刷新页面后重试（现在保存会用空默认值覆盖已有配置）", "error"); return; }
   saving.value = true;
   try { await saveMesSettings(); } catch (error) { toast((error as Error).message, "error"); }
   finally { saving.value = false; }
@@ -259,6 +266,10 @@ function resetMasterForm(entity: Entity) {
 /** 「添加本地产品 / 工站」：清空表单，弹窗进入新建模式。 */
 function openCreate(entity: Entity) {
   resetMasterForm(entity);
+  // 工站正在按产品筛选时，新建的工站默认归到这个产品：否则保存后它不在筛选结果里，看起来像没建成
+  if (entity === "stations" && stationProductFilter.value) {
+    masterForms.stations.values = { product_model: stationProductFilter.value };
+  }
   masterModalEntity.value = entity;
 }
 
@@ -341,7 +352,7 @@ onMounted(() => {
       </div>
       <div class="toolbar-actions">
         <span v-if="isDirty" class="dirty-mark">● 有未保存的修改</span>
-        <button class="btn btn-primary" :class="{ 'btn-attention': isDirty }" :disabled="saving" @click="onSaveAll">
+        <button class="btn btn-primary" :class="{ 'btn-attention': isDirty }" :disabled="saving || !configLoaded" :title="configLoaded ? '' : '配置尚未加载成功，暂不能保存'" @click="onSaveAll">
           {{ saving ? "保存中…" : "保存配置" }}
         </button>
       </div>

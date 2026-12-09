@@ -187,6 +187,17 @@ def test_script_binding_validation(isolated_api: Database) -> None:
     reenabled = client.put(f"/api/scripts/{script_id}", json={"definition": renamed})
     assert reenabled.status_code == 200 and reenabled.json()["enabled"] is True
 
+    # 工站归属了产品时只能绑该产品的流程；通用工站（所属产品为空）不限
+    owned = client.post("/api/mes/stations", json={"code": "A-ONLY", "name": "A 专用站", "product_model": "SIM-200"})
+    assert owned.status_code == 201, owned.text
+    mismatch = client.post("/api/scripts", json={"definition": script_definition("SIM-300", "A-ONLY")})
+    assert mismatch.status_code == 422 and "不一致" in mismatch.json()["detail"]
+    matched = client.post("/api/scripts", json={"definition": script_definition("SIM-200", "A-ONLY")})
+    assert matched.status_code == 201, matched.text
+    generic = client.post("/api/mes/stations", json={"code": "ANY-ST", "name": "通用站"})
+    assert generic.status_code == 201
+    assert client.post("/api/scripts", json={"definition": script_definition("SIM-300", "ANY-ST")}).status_code == 201
+
 
 def test_start_test_rejects_station_mismatch(isolated_api: Database) -> None:
     admin = admin_client()

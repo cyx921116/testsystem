@@ -436,9 +436,10 @@ def test_reports_table_migration_keeps_history(tmp_path) -> None:
 
 
 def test_reports_script_id_backfilled_for_old_database(tmp_path) -> None:
-    """老库的 reports 没有 script_id 列：启动时补列，并从报告快照里的 script.id 回填。
+    """老库的 reports 没有 script_id 列：启动时补列，并从 test_runs.script_id 回填。
 
-    合格 / 复测按「SN + 流程」判定靠这一列区分同一台产品的不同流程；快照里没有流程 ID 的报告留空。
+    合格 / 复测按「SN + 流程」判定靠这一列区分同一台产品的不同流程；
+    运行记录上有流程 ID 时一定回填（不依赖报告快照里有没有 script.id），两者都没有才留空。
     """
     database = Database(tmp_path / "old-script-id.db")
     database.initialize()
@@ -480,4 +481,8 @@ def test_reports_script_id_backfilled_for_old_database(tmp_path) -> None:
     assert "script_id" in columns
     assert database.one("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_reports_sn_script'")
     rows = {row["id"]: row["script_id"] for row in database.all("SELECT id, script_id FROM reports")}
-    assert rows == {"report_with": legacy_script_id, "report_without": None}
+    # 两份报告所属的运行都记着流程 ID：即使快照里没有 script.id 也能从运行回填
+    assert rows == {"report_with": legacy_script_id, "report_without": legacy_script_id}
+    # 再跑一次 initialize：已经回填的不动、不报错（幂等）
+    database.initialize()
+    assert database.one("SELECT script_id FROM reports WHERE id = 'report_without'")["script_id"] == legacy_script_id

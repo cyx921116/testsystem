@@ -614,21 +614,18 @@ class Database:
                 if name not in report_columns:
                     connection.execute(f"ALTER TABLE reports ADD COLUMN {name} TEXT")
             # reports 补 script_id：合格 / 复测按「SN + 流程」判定，报告要能稳定归到流程上。
-            # 老数据从报告快照里的 script.id 回填（流程后来改过名也对得上；快照里没有流程 ID 的留空，不计入任何流程）
+            # 老数据从 test_runs.script_id 回填（同一次运行写入的就是它；快照里没有流程 ID 的老报告留空，
+            # 不计入任何流程）。回填每次启动都做：列存在但仍有 NULL（升级后跑过旧版本、异常中断等）也能补上；
+            # 用一条 UPDATE 关联而不是读 report_json——单份报告 JSON 可达几十 KB，历史量大时不该整表读进内存。
             if "script_id" not in report_columns:
                 connection.execute("ALTER TABLE reports ADD COLUMN script_id INTEGER")
-                legacy_reports = connection.execute(
-                    "SELECT id, report_json FROM reports WHERE script_id IS NULL"
-                ).fetchall()
-                for legacy in legacy_reports:
-                    try:
-                        legacy_script_id = json.loads(legacy["report_json"]).get("script", {}).get("id")
-                    except (ValueError, AttributeError):
-                        legacy_script_id = None
-                    if isinstance(legacy_script_id, int) and not isinstance(legacy_script_id, bool):
-                        connection.execute(
-                            "UPDATE reports SET script_id = ? WHERE id = ?", (legacy_script_id, legacy["id"])
-                        )
+            connection.execute(
+                "UPDATE reports SET script_id = ("
+                "  SELECT r.script_id FROM test_runs r WHERE r.id = reports.run_id"
+                ") WHERE script_id IS NULL AND EXISTS ("
+                "  SELECT 1 FROM test_runs r WHERE r.id = reports.run_id AND r.script_id IS NOT NULL"
+                ")"
+            )
             connection.execute("CREATE INDEX IF NOT EXISTS idx_reports_sn_script ON reports(sn, script_id)")
             # scripts 为工站绑定补 station_code 列；删除功能补 deleted_at 列（删除即隐藏，
             # 历史运行/报告引用的脚本 id 仍指向这一行，快照保证可复现）

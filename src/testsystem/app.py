@@ -504,11 +504,19 @@ def _validate_script_binding(definition: dict[str, Any]) -> str:
         if not product["enabled"]:
             raise HTTPException(422, f"产品 {product_model} 已停用，不能绑定新流程")
     if station_code and database.one("SELECT 1 FROM mes_stations LIMIT 1"):
-        station = database.one("SELECT enabled FROM mes_stations WHERE code = ?", (station_code,))
+        station = database.one("SELECT enabled, product_model FROM mes_stations WHERE code = ?", (station_code,))
         if station is None:
             raise HTTPException(422, f"工站 {station_code} 不在工站主数据中，请先在 MES 页同步或本地添加")
         if not station["enabled"]:
             raise HTTPException(422, f"工站 {station_code} 已停用，不能绑定新流程")
+        # 工站归属了某个产品时，只能绑该产品的流程（空 = 通用工站，不限产品）
+        station_product = str(station["product_model"] or "").strip()
+        if station_product and station_product != product_model:
+            raise HTTPException(
+                422,
+                f"工站 {station_code} 属于产品 {station_product}，与流程产品 {product_model} 不一致："
+                "换一个工站，或到 MES 页把该工站改成通用/对应产品",
+            )
     return station_code
 
 

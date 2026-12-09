@@ -5,7 +5,7 @@
  * 长流程先看全貌，需要时再展开；「展开全部 / 收起全部」一次控制。
  * 与大纲、JSON 共享同一份草稿，所有编辑为不可变更新，保持 v1（可单步调试）。
  */
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { protocolLabel, protocolLabels, protocolTypes } from "../lib/constants";
 import { actionLabels } from "./types";
 import type { Action, FlowNode } from "./types";
@@ -56,21 +56,32 @@ const canExpand = computed(() => steps.value.length > 0);
 /**
  * 展开全部：一次创建 63 张卡片（500+ 输入框）会有一帧 200ms 左右的长任务，
  * 按帧分批展开，界面保持可响应；用户点完能看到逐步铺开。
+ * 句柄存起来：点「收起全部」或卸载组件时取消，别让旧的分批任务继续铺卡片。
  */
+let expandFrame = 0;
+
+function stopExpand() {
+  if (expandFrame) cancelAnimationFrame(expandFrame);
+  expandFrame = 0;
+}
+
 function expandAll() {
+  stopExpand();
   const total = steps.value.length;
   const next = new Set(expanded.value);
   let index = 0;
   const grow = () => {
+    expandFrame = 0;
     const end = Math.min(index + 4, total);
     for (; index < end; index += 1) next.add(index);
     expanded.value = new Set(next);
-    if (index < total) requestAnimationFrame(grow);
+    if (index < total) expandFrame = requestAnimationFrame(grow);
   };
   grow();
 }
 
 function collapseAll() {
+  stopExpand();
   expanded.value = new Set();
   activeAction.value = null;
 }
@@ -115,17 +126,27 @@ function addAction(si: number, type: string) {
 
 function removeActionAt(si: number, ai: number) {
   emit("change", removeAction(props.draft, si, ai));
+  // 删掉的是正在编辑的动作（或它前面的动作让下标整体前移）：直接收起编辑表单，
+  // 否则原来的下标会落到“下一条动作”上，看起来像在编辑另一条
+  const active = activeAction.value;
+  if (active && active.step === si && active.action >= ai) activeAction.value = null;
 }
 
 function move(si: number, direction: -1 | 1) {
   const target = si + direction;
   emit("change", moveStep(props.draft, si, direction === 1 ? target + 1 : target));
+  // 序号是位置：移动后展开状态与正在编辑的动作都跟错行，统一收掉
+  expanded.value = new Set();
+  activeAction.value = null;
 }
 
 function removeStepAt(si: number) {
   emit("change", removeStep(props.draft, si));
   expanded.value = new Set();
+  activeAction.value = null;
 }
+
+onBeforeUnmount(stopExpand);
 
 /** 在末尾添加一个测试项并直接展开它。 */
 function addStep() {

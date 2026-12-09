@@ -83,7 +83,17 @@ watch(() => props.flowKey, () => {
   collapsed.value = new Set();
   expandedSteps.value = new Set();
   selectedPath.value = null;
+  subflowError.value = "";
 });
+
+/** 结构性操作（删除/移动/复制/拖放）后选中与折叠状态的下标都失效：
+ *  路径仍然“能找到节点”，但已经是另一个节点了——继续在 Inspector 里编辑会改错对象。
+ *  统一清空选中与折叠状态，让用户重新点选。 */
+function resetSelectionAfterRestructure() {
+  selectedPath.value = null;
+  collapsed.value = new Set();
+  expandedSteps.value = new Set();
+}
 
 // ---------- 行扁平化：按折叠状态把嵌套树摊平成可见行 ----------
 
@@ -203,16 +213,6 @@ function collapseAll() {
   collapsed.value = next;
 }
 
-/** 移动/添加之后把目标路径上的祖先容器全部展开，保证结果可见。 */
-function expandTo(sequencePath: Path) {
-  const next = new Set(collapsed.value);
-  for (let end = 2; end <= sequencePath.length; end += 1) {
-    const prefix = sequencePath.slice(0, end);
-    if (prefix.length % 2 === 0) next.delete(pathKey(prefix));
-  }
-  collapsed.value = next;
-}
-
 const visibleRows = computed<OutlineRow[]>(() => {
   const rows: OutlineRow[] = [];
   function walk(sequence: AstNode[], sequencePath: Path, depth: number, groupLabel?: string, groupTone?: ChildGroup["tone"]) {
@@ -227,7 +227,7 @@ const visibleRows = computed<OutlineRow[]>(() => {
       for (const group of groups) {
         rows.push({
           kind: "group",
-          key: `${key}>${group.label}`,
+          key: `${key}>${pathKey(group.stepsPath)}`,
           path,
           stepsPath: group.stepsPath,
           type: "group",
@@ -241,7 +241,15 @@ const visibleRows = computed<OutlineRow[]>(() => {
 
     });
   }
-  walk(getAt<AstNode[]>(props.draft, rootStepsPath.value), rootStepsPath.value, 0);
+  // 步骤/子任务结构异常（JSON 手改坏了）时不要整页崩：按空序列处理，用户仍能切回 JSON 修
+  let root: AstNode[] = [];
+  try {
+    const value = getAt<AstNode[]>(props.draft, rootStepsPath.value);
+    root = Array.isArray(value) ? value : [];
+  } catch {
+    root = [];
+  }
+  walk(root, rootStepsPath.value, 0);
   return rows;
 });
 
@@ -285,11 +293,12 @@ function moveSibling(row: OutlineRow, direction: -1 | 1) {
   const order = sequence.map((_, i) => i);
   [order[index], order[target]] = [order[target], order[index]];
   emitChange(reorderSequence(props.draft, sequencePath, order));
+  resetSelectionAfterRestructure();
 }
 
 function removeAt(path: Path) {
   emitChange(removeNode(props.draft, path));
-  if (selectedPath.value && pathKey(selectedPath.value).startsWith(pathKey(path))) selectedPath.value = null;
+  resetSelectionAfterRestructure();
 }
 
 /** 复制测试项（新 ID + “副本”名称），插到原节点之后。 */
@@ -300,6 +309,8 @@ function duplicateAt(path: Path) {
   const index = Number(path[path.length - 1]) + 1;
   const copy = { ...clone(original), id: createId("test"), name: `${original.name} 副本` } as AstNode;
   emitChange(insertNode(props.draft, sequencePath, index, copy));
+  // 插入点后面的容器下标都变了：折叠状态先清掉，选中落到副本上
+  resetSelectionAfterRestructure();
   selectedPath.value = [...sequencePath, index];
 }
 
@@ -317,8 +328,9 @@ function addNodeAt(type: NodeType, sequencePath: Path, index?: number) {
     node = { ...node, subflow: "self_check" };
   }
   emitChange(insertNode(base, sequencePath, target, node));
+  // 插入点后面的容器下标都变了：折叠状态清掉，选中落到新节点
+  resetSelectionAfterRestructure();
   selectedPath.value = [...sequencePath, target];
-  expandTo([...sequencePath, target]);
 }
 
 // ---------- 拖拽：行拖起 → 落到组头（追加进组）/ 容器行（进第一个子组）/ 叶子行（其后） ----------
@@ -366,7 +378,8 @@ function onDropAt(row: OutlineRow) {
   if (row.kind === "node" && pathKey(source) === pathKey(row.path)) return;
   try {
     emitChange(moveNode(props.draft, source, target.sequencePath, target.index));
-    expandTo(target.sequencePath);
+    // 移动后所有下标都可能变：折叠与选中先清空（清空即全部展开，目标位置可见）
+    resetSelectionAfterRestructure();
   } catch (error) {
     toast((error as Error).message, "error");
   }
@@ -381,6 +394,7 @@ function onContainerDrop() {
   try {
     const sequence = getAt<AstNode[]>(props.draft, rootStepsPath.value);
     emitChange(moveNode(props.draft, source, rootStepsPath.value, sequence.length));
+    resetSelectionAfterRestructure();
   } catch (error) {
     toast((error as Error).message, "error");
   }

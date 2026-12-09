@@ -757,32 +757,43 @@ class TestExecutor:
         protocol_type = str(row["protocol"]) if row is not None else ""
         return protocol_type, config
 
+    #: 通讯项配置里带设备地址的协议类型（摄像头走设备 WiFi 上的 ws_video）
+    _CAMERA_NETWORK_PROTOCOLS = frozenset({"tcp", "wifi", "modbus", "mqtt"})
+
     def _camera_target(self, action: dict[str, Any], comm_name: str, context: dict[str, Any]) -> dict[str, Any]:
         """解析摄像头画面弹窗要连的设备地址，返回 {host, port, mode} 随交互描述带给前端。
 
-        顺序：动作 host（支持 ${变量}）→ 通讯项配置里已填的 host（tcp 传输）→ UDP 广播发现。
+        顺序：动作 host（支持 ${变量}）→ 通讯项配置里已填的 host（网络类协议 / tcp 传输）→ UDP 广播发现
+        （只有恰好一台设备时才自动采用——同网段多台时替操作员挑一台，可能让人看着别的机器确认）。
         mode：device=前端直连设备 ws_video 拉流；simulator=仿真传输（无真实摄像头，前端显示
-        占位画面）；unavailable=取不到 IP（设备没联网 WiFi）。解析不到不报错——摄像头只是
-        辅助判定，取不到 IP 也要弹窗让人工目视，不能拦住整个测试项。
+        占位画面）；unavailable=取不到 IP（设备没联网 WiFi 或多台设备无法判定）。解析不到不报错——
+        摄像头只是辅助判定，取不到 IP 也要弹窗让人工目视，不能拦住整个测试项。
         """
         protocol_type, config = self._comm_config(comm_name)
         transport = str(config.get("transport") or "")
-        if transport == "simulator" or protocol_type == "simulator":
-            return {"host": "", "port": 0, "mode": "simulator"}
         host = ""
         raw_host = action.get("host")
         if isinstance(raw_host, str) and raw_host.strip():
-            host = str(render_template(raw_host, context)).strip()
-        if not host and transport == "tcp":
-            # 只认 tcp 传输显式填的地址：串口传输的配置里可能残留合并默认值（192.168.4.1），不能当真
+            rendered = render_template(raw_host, context)
+            # 模板变量缺失时 render_template 返回 None/空：不能把字符串 "None" 当主机名
+            if isinstance(rendered, (str, int, float)) and not isinstance(rendered, bool):
+                candidate = str(rendered).strip()
+                if candidate and candidate.lower() not in {"none", "null", "undefined"}:
+                    host = candidate
+        if not host and (transport == "simulator" or protocol_type == "simulator"):
+            return {"host": "", "port": 0, "mode": "simulator"}
+        if not host and (transport == "tcp" or protocol_type in self._CAMERA_NETWORK_PROTOCOLS):
+            # 网络类通讯项的配置里 host 就是设备地址；串口/CAN 的配置不读，避免残留的默认网关被当成设备
             host = str(config.get("host") or "").strip()
         if not host:
             try:
                 devices = discover_carvera_devices(3000)
             except Exception:
                 devices = []
-            if devices:
-                host = str(devices[0].get("ip") or "").strip()
+            hosts = [str(item.get("ip") or "").strip() for item in devices]
+            hosts = [value for value in hosts if value]
+            if len(hosts) == 1:
+                host = hosts[0]
         if not host:
             return {"host": "", "port": 0, "mode": "unavailable"}
         return {"host": host, "port": CAMERA_PORT, "mode": "device"}
@@ -963,8 +974,11 @@ class TestExecutor:
                 # 同时经 timing 累计给调用方，从落库的测试项耗时里扣除
                 extra: dict[str, Any] | None = None
                 if action_type == "camera_view":
-                    # 摄像头实时画面：解析设备地址随交互描述带给前端弹窗（失败不拦截测试项，前端提示人工目视）
+                    # 摄像头实时画面：解析设备地址随交互描述带给前端弹窗（失败不拦截测试项，前端提示人工目视）。
+                    # 串口传输时可能要 UDP 发现最多 3 秒，这段等待不计入测试项超时预算
+                    camera_started = time.monotonic()
                     extra = self._camera_target(action, str(step.get("comm") or step["protocol"]), context)
+                    paused_ms += int((time.monotonic() - camera_started) * 1000)
                 value, waited_ms = self._wait_interaction(
                     action, context, item_path, output, attempt, cancel, timing, extra,
                 )

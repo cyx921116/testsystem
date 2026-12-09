@@ -79,7 +79,7 @@ function onLoopModeChange(event: Event) {
 }
 
 function onSubflowNameInput(event: Event) {
-  if (!props.definition.subflows[props.currentFlow]) return;
+  if (!props.definition.subflows?.[props.currentFlow]) return;
   // setAt 沿路径浅拷贝，不再整树 clone（输入每个字符都会触发一次）
   const next = setAt(props.definition, ["subflows", props.currentFlow, "name"], () => inputValue(event)) as FlowDefinition;
   emit("updateDefinition", next);
@@ -204,7 +204,7 @@ function onProtocolChange(event: Event) {
           <option v-for="(subflow, id) in definition.subflows" :key="id" :value="id">{{ subflow.name }} · {{ id }}</option>
         </select>
       </label>
-      <button type="button" class="pilot-secondary-button" :disabled="!node.subflow || !definition.subflows[node.subflow]" @click="emit('editSubflow', node.subflow!)">编辑此子任务</button>
+      <button type="button" class="pilot-secondary-button" :disabled="!node.subflow || !definition.subflows?.[node.subflow]" @click="emit('editSubflow', node.subflow!)">编辑此子任务</button>
       <label class="pilot-field">
         <span>输入变量 JSON</span>
         <JsonField :value="node.inputs || {}" @change="(inputs) => update({ inputs: inputs as Record<string, unknown> })" />
@@ -212,9 +212,9 @@ function onProtocolChange(event: Event) {
       <p class="pilot-inspector-note">输入可使用 ${sn} 等父流程变量；输出通过 <code>${subflows.{{ node.id }}.变量名}</code> 访问。子任务使用独立变量作用域。</p>
     </template>
 
-    <label v-if="currentFlow !== 'main' && definition.subflows[currentFlow]" class="pilot-field">
+    <label v-if="currentFlow !== 'main' && definition.subflows?.[currentFlow]" class="pilot-field">
       <span>当前子任务显示名称</span>
-      <input :value="definition.subflows[currentFlow].name" @input="onSubflowNameInput">
+      <input :value="definition.subflows?.[currentFlow]?.name" @input="onSubflowNameInput">
     </label>
     <button v-if="node.type === 'test'" type="button" class="pilot-duplicate-button" @click="emit('duplicate')">复制此测试项</button>
     <button type="button" class="pilot-delete-button" @click="emit('delete')">删除此节点</button>

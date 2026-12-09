@@ -222,22 +222,25 @@ async function loadDashboard() {
  * 当成已选中的流程保留下来，终端工站绑定的流程就永远轮不到。
  */
 async function initScripts(settingsReady: Promise<unknown> = Promise.resolve()) {
-  await Promise.all([loadScripts(), settingsReady]);
-  const list = candidates.value;
-  const station = savedStation() || data.settings?.station_id || "";
-  // 没有终端工站（station 为空）时，“绑定的”就是不限工站的流程
-  const bound = list.filter((item) => (item.station_code || "") === station);
-  // 终端工站绑定了多个流程时，按「产品 + 工站」记住的那条认领，不按列表顺序随手取第一条
-  const script = bound.find((item) => savedFlow(item.product_model, station) === item.id)
-    || bound[0]
-    || list[0]
-    || undefined;
-  selectedScriptId.value = script ? script.id : null;
-  selectedProduct.value = script ? script.product_model : null;
-  selectedStation.value = script ? (script.station_code || "") : "";
   try {
+    await Promise.all([loadScripts(), settingsReady]);
+    const list = candidates.value;
+    const station = savedStation() || data.settings?.station_id || "";
+    // 没有终端工站（station 为空）时，“绑定的”就是不限工站的流程
+    const bound = list.filter((item) => (item.station_code || "") === station);
+    // 终端工站绑定了多个流程时，按「产品 + 工站」记住的那条认领，不按列表顺序随手取第一条
+    const script = bound.find((item) => savedFlow(item.product_model, station) === item.id)
+      || bound[0]
+      || list[0]
+      || undefined;
+    selectedScriptId.value = script ? script.id : null;
+    selectedProduct.value = script ? script.product_model : null;
+    selectedStation.value = script ? (script.station_code || "") : "";
     ensureSelection();
   } finally {
+    // 工位 watch 是异步 flush：等它跑完再关掉 priming，否则初始化选的终端工站会被当成“操作员的选择”记下来；
+    // loadScripts 失败也要走到这里，不能因此让整场会话都不再记工位
+    await nextTick();
     priming = false;
   }
 }
@@ -536,7 +539,7 @@ onUnmounted(() => {
           spellcheck="false"
           placeholder="扫描或输入 SN，按 Enter 确认"
           maxlength="128"
-          :disabled="running"
+          :disabled="pickersDisabled"
         >
         <button
           class="btn btn-primary btn-large start-button"
@@ -546,7 +549,7 @@ onUnmounted(() => {
         >
           <span>开始测试</span><kbd>F2</kbd>
         </button>
-        <button class="btn btn-ghost" type="button" :disabled="running" title="清空当前结果，换下一台" @click="resetConsole">清空</button>
+        <button class="btn btn-ghost" type="button" :disabled="pickersDisabled" title="清空当前结果，换下一台" @click="resetConsole">清空</button>
         <!-- 隐形的提交按钮：保证在 SN 框里按 Enter 一定触发扫码预检 -->
         <button type="submit" tabindex="-1" aria-hidden="true" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">绑定 SN</button>
       </form>

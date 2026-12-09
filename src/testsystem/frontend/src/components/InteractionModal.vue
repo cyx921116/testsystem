@@ -27,7 +27,8 @@ const interaction = computed<RunInteraction | null>(() => {
   return run.interactions?.find((item) => item.kind !== "camera_view") ?? null;
 });
 /** 排在后面还没处理的弹窗数（弹窗上提示一句，免得员工以为确认完就该结束了） */
-const queuedCount = computed(() => Math.max(0, (props.run?.interactions?.length || 0) - 1));
+const queuedCount = computed(() => Math.max(0, (props.run?.interactions || [])
+  .filter((item) => item.kind !== "camera_view").length - 1));
 const isInput = computed(() => interaction.value?.kind === "input");
 const itemName = computed(() => {
   const path = interaction.value?.item_path;

@@ -24,6 +24,8 @@ import { toast } from "../stores/toast";
 const draft = ref<any>(null);
 const draftId = ref<number | null>(null);
 const draftVersion = ref<number | null>(null);
+/** 编辑器实例标识：每次打开/新建/复制/导入草稿递增。新建草稿的 draftId 是 null，光靠 draftId 区分不开，大纲/列表的折叠与展开状态要按它复位。 */
+const draftKey = ref(0);
 /** 流程库概况（页头右侧）：总条数与启用条数 */
 const librarySummary = computed(() => {
   const total = data.scripts.length;
@@ -44,7 +46,9 @@ const importOpen = ref(false);
 // 保存防串写等需要精确对比的场景仍在那一刻单独 stringify。
 const draftRevision = ref(0);
 const savedRevision = ref(0);
-const isDirty = computed(() => !!draft.value && draftRevision.value !== savedRevision.value);
+/** JSON 编辑器里有还没解析回草稿的输入（防抖窗口内或 JSON 非法）：也算未保存，离开前要拦。 */
+const jsonDirty = ref(false);
+const isDirty = computed(() => !!draft.value && (draftRevision.value !== savedRevision.value || jsonDirty.value));
 
 watch(draft, () => {
   draftRevision.value += 1;
@@ -53,6 +57,7 @@ watch(draft, () => {
 /** 保存/打开/新建成功后调用：当前修订视为已保存基线。 */
 function markSaved() {
   savedRevision.value = draftRevision.value;
+  jsonDirty.value = false;
 }
 
 /** 有未保存更改时先确认；返回是否可以继续切换/新建/离开本页。 */
@@ -85,32 +90,61 @@ const outlinePicked = ref(false);
 watch(draftId, () => {
   if (!draft.value) return;
   if (isV1.value && !outlinePicked.value) mode.value = "list";
-  else if (!isV1.value) mode.value = "outline";
+  // 只在“列表”不适合 v2 时切走；用户正在 JSON 里看 v2 流程时不要把他踢回大纲
+  else if (!isV1.value && mode.value === "list") mode.value = "outline";
 });
 watch(isV1, (v1) => {
   if (v1 && mode.value === "outline" && !outlinePicked.value) mode.value = "list";
   if (!v1 && mode.value === "list") mode.value = "outline";
 });
 /** 用户主动选过模式（大纲/JSON/列表）：切到另一条流程时不再强行拉回默认。 */
-function pickMode(next: "list" | "outline" | "json") {
+async function pickMode(next: "list" | "outline" | "json") {
+  // 从 JSON 切走时还有没解析回草稿的输入：先确认，避免静默丢掉
+  if (mode.value === "json" && next !== "json" && jsonDirty.value) {
+    const ok = await confirmDialog({
+      title: "JSON 还有未生效的修改",
+      message: "JSON 里还有无法解析或尚未生效的内容，切换后会丢失。要继续吗？",
+      confirmLabel: "丢弃并切换",
+      danger: true,
+    });
+    if (!ok) return;
+    jsonDirty.value = false;
+  }
   outlinePicked.value = next !== "list";
   mode.value = next;
 }
 
+/** localStorage 读失败（隐私模式/禁用存储）不能让整页 setup 失败。 */
+function storedFlag(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function storeFlag(key: string, value: boolean) {
+  try {
+    localStorage.setItem(key, value ? "1" : "0");
+  } catch {
+    /* 存不进去就算了：只失去“下次记住”的便利 */
+  }
+}
+
 /** v1 提示条：说清楚规则就够，改一次记一次太吵——点「知道了」后不再显示（按浏览器记住）。 */
-const v1NoticeDismissed = ref(localStorage.getItem("pilot.v1NoticeDismissed") === "1");
+const v1NoticeDismissed = ref(storedFlag("pilot.v1NoticeDismissed"));
 function dismissV1Notice() {
   v1NoticeDismissed.value = true;
-  localStorage.setItem("pilot.v1NoticeDismissed", "1");
+  storeFlag("pilot.v1NoticeDismissed", true);
 }
 
 // ---------- 流程库折叠 ----------
 // 编辑（大纲/JSON）时把流程库整栏收起，给编辑器让出宽度；状态记忆在 localStorage。
-const libraryCollapsed = ref(localStorage.getItem("pilot.scriptLibraryCollapsed") === "1");
+const libraryCollapsed = ref(storedFlag("pilot.scriptLibraryCollapsed"));
 
 function toggleLibrary() {
   libraryCollapsed.value = !libraryCollapsed.value;
-  localStorage.setItem("pilot.scriptLibraryCollapsed", libraryCollapsed.value ? "1" : "0");
+  storeFlag("pilot.scriptLibraryCollapsed", libraryCollapsed.value);
 }
 
 // ---------- 流程库（按产品分组 + 搜索 + 折叠） ----------
@@ -198,6 +232,7 @@ async function openScript(scriptId: number) {
   draftId.value = script.id;
   draftVersion.value = script.version;
   draft.value = clone(script.definition);
+  draftKey.value += 1;
   validation.value = null;
   markSaved();
 }
@@ -220,6 +255,7 @@ async function createNewScript(productCode = "") {
   draftId.value = null;
   draftVersion.value = null;
   draft.value = newScriptDraft(productCode);
+  draftKey.value += 1;
   validation.value = null;
   markSaved();
 }
@@ -231,6 +267,7 @@ async function duplicateScript(script: ScriptInfo) {
   draftVersion.value = null;
   draft.value = clone(script.definition);
   draft.value.name = `${script.name}（副本）`;
+  draftKey.value += 1;
   validation.value = null;
   savedRevision.value = -1; // 副本尚未落库，立即视为未保存更改
   toast("已复制为新草稿，保存后生效", "success");
@@ -276,6 +313,7 @@ async function deleteScript(script: ScriptInfo) {
       if (data.scripts.length) openScript(data.scripts[0].id);
       else {
         draft.value = newScriptDraft();
+        draftKey.value += 1;
         markSaved();
       }
     }
@@ -337,6 +375,8 @@ async function validateScript(showSuccess = true, target?: unknown): Promise<boo
 /** 保存流程：先编译校验，再按 draftId 决定新建/更新；保存后刷新版本与列表。 */
 async function saveScript() {
   if (saving.value) return;
+  // JSON 里还有无法解析/尚未生效的内容：此刻的草稿是旧内容，保存等于把旧版本当新版本提交
+  if (jsonDirty.value) { toast("JSON 里还有无法解析的内容，请先修正（或切回大纲编辑）再保存", "error"); return; }
   saving.value = true;
   try {
     // 目标与内容在进入时就固定：校验/请求往返期间切换流程不会把 A 的内容写进 B
@@ -508,6 +548,7 @@ onMounted(async () => {
   if (!draft.value && data.scripts.length) openScript(data.scripts[0].id);
   if (!draft.value) {
     draft.value = newScriptDraft();
+    draftKey.value += 1;
     markSaved();
   }
   expandDraftGroup();
@@ -672,9 +713,9 @@ function onSaveShortcut(event: KeyboardEvent) {
 
           <div class="editor-body">
             <!-- 兜底：mode 残留在 list 但流程已不是 v1 时回退到大纲（列表只对步骤式有意义） -->
-            <StepListEditor v-if="mode === 'list' && isV1" :draft="draft" :flow-key="draftId" @change="(next) => (draft = next)" />
-            <JsonFlowEditor v-else-if="mode === 'json'" :draft="draft" @change="(next) => (draft = next)" />
-            <OutlineEditor v-else :draft="draft" :flow-key="draftId" @change="(next) => (draft = next)" />
+            <StepListEditor v-if="mode === 'list' && isV1" :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" />
+            <JsonFlowEditor v-else-if="mode === 'json'" :key="draftId ?? 'new'" :draft="draft" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
+            <OutlineEditor v-else :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" />
           </div>
         </template>
         <div v-else class="empty-row" style="padding: 60px 0">正在加载流程…</div>

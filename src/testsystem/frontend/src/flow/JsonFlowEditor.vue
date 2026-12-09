@@ -12,7 +12,7 @@ import { json } from "@codemirror/lang-json";
 import { oneDark } from "@codemirror/theme-one-dark";
 
 const props = defineProps<{ draft: any }>();
-const emit = defineEmits<{ change: [draft: any] }>();
+const emit = defineEmits<{ change: [draft: any]; dirty: [value: boolean] }>();
 
 const host = ref<HTMLDivElement | null>(null);
 const parseError = ref<{ message: string; line: number | null } | null>(null);
@@ -42,6 +42,9 @@ onMounted(() => {
         if (!update.docChanged) return;
         if (applyingExternal) return;
         localEdits = true;
+        // 本地有还没解析回草稿的输入（防抖窗口内 / JSON 非法）：父页面据此算“有未保存的修改”，
+        // 切流程或离开页面时才不会静默丢掉这段输入
+        emit("dirty", true);
         window.clearTimeout(applyTimer);
         applyTimer = window.setTimeout(applyDoc, 300);
       }),
@@ -70,9 +73,16 @@ function applyDoc() {
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("流程根节点必须是 JSON 对象");
     }
+    // 结构兜底：steps 必须是数组、subflows 必须是对象，否则大纲/Inspector 会直接崩
+    if (!Array.isArray(parsed.steps)) throw new Error("流程的 steps 必须是数组");
+    if (parsed.subflows !== undefined
+      && (parsed.subflows === null || typeof parsed.subflows !== "object" || Array.isArray(parsed.subflows))) {
+      throw new Error("流程的 subflows 必须是对象");
+    }
     parseError.value = null;
     lastEmitted = parsed;
     emit("change", parsed);
+    emit("dirty", false);
   } catch (error) {
     parseError.value = { message: (error as Error).message, line: lineOfError((error as Error).message, text) };
   }
@@ -93,9 +103,15 @@ watch(() => props.draft, (next) => {
   } catch {
     // 本地文本还不是合法 JSON：按外部替换处理
   }
-  if (localEdits && view.hasFocus) return;
+  if (localEdits && view.hasFocus) {
+    // 用户正在输入时不打断，但要把自己上一次的防抖作废：否则它会在 300ms 后用当前文档
+    // 再解析一遍回写，把外部刚载入的内容顶掉
+    window.clearTimeout(applyTimer);
+    return;
+  }
   localEdits = false;
   parseError.value = null;
+  emit("dirty", false);
   // 之前输入留下的待解析任务作废：它会把新文档再解析一遍回写出去，把刚打开的流程标成“未保存”
   window.clearTimeout(applyTimer);
   applyingExternal = true;

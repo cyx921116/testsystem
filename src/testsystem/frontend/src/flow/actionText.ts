@@ -24,7 +24,7 @@ export function actionSummary(action: Record<string, any>): string {
     case "assert":
       return `${text(action.actual)} ${operatorLabels[action.operator] || action.operator || ""} ${text(action.expected)}`.trim();
     case "sleep":
-      return `${text(action.ms ?? action.timeout_ms)} ms`;
+      return `${text(action.duration_ms ?? action.ms ?? action.timeout_ms)} ms`;
     case "flash":
       return text(action.firmware);
     case "print":
