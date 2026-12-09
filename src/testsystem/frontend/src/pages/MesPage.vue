@@ -416,8 +416,14 @@ onMounted(() => {
 
 /* 本地数据维护表单：跟随表格底部 */
 .master-form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.master-form input { flex: 1; min-width: 100px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--input-bg); color: var(--text); font-size: 12.5px; }
-.master-form input:disabled { background: var(--surface-3); color: var(--text-3); }
+/* input 与 select（工站「所属产品」下拉）统一深色主题样式 */
+.master-form input, .master-form select {
+  flex: 1; min-width: 100px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 7px;
+  background: var(--input-bg); color: var(--text); font-size: 12.5px;
+}
+.master-form select { padding-right: 26px; }
+.master-form select option { background: var(--surface-2); color: var(--text); }
+.master-form input:disabled, .master-form select:disabled { background: var(--surface-3); color: var(--text-3); }
 .master-hint { padding: 0 18px 14px; color: var(--text-3); font-size: 11.5px; }
 
 /* 下区双栏：左接口配置，右两张卡纵向堆叠 */
