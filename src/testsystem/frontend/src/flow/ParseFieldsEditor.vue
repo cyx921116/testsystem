@@ -151,7 +151,7 @@ function removeField(index: number) {
 
 <style scoped>
 .parse-editor { margin-bottom: 10px; }
-/* 自适应栅格：步骤列表里横向排开，画布属性面板里自动换行 */
+/* 自适应栅格：宽面板里横向排开，窄面板里自动换行 */
 .parse-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; }
 .parse-grid .pilot-field { margin-bottom: 0; }
 .parse-section-title { display: flex; align-items: center; justify-content: space-between; margin: 10px 0 8px; }

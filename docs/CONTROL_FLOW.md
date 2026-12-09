@@ -91,33 +91,36 @@ v2 使用递归结构，而不是允许用户任意画边。这样执行语义�
 
 每条输出是 `{label, value, attempt}`（`attempt` 是这一步第几次尝试），追加在测试项的 `prints` 里——运行详情、报告和老化的轮次明细都带。单条超过 4000 字符只保留开头并注明原长度。要看断言那一刻的值，把 `print` 放在断言**之前**：断言失败会中断后面的动作，而失败之前打印的内容都会保留。
 
-**人工确认 `confirm` / 人工输入数值 `input`**：有些项目机器判不了，要员工看一眼、听一下，或者把外部仪表的读数填进来。运行到这两种动作时**执行线程停下、执行台弹窗**，员工处理后经 `POST /api/test-runs/{run_id}/interaction` 受理才继续（见 [接口参考 §9](API.md)）：
+**人工确认 `confirm` / 人工输入数值 `input` / 摄像头实时画面 `camera_view`**：有些项目机器判不了，要员工看一眼、听一下，或者把外部仪表的读数填进来。运行到这三种动作时**执行线程停下、执行台弹窗**，员工处理后经 `POST /api/test-runs/{run_id}/interaction` 受理才继续（见 [接口参考 §9](API.md)）：
 
 ```json
 {"type": "send", "data": "AT+LED=RED,BUZZ=ON"},
 {"type": "confirm", "message": "红灯已亮、蜂鸣器已响，请确认后继续", "timeout_ms": 60000},
 {"type": "input", "message": "请输入外部仪表读到的电压", "variable": "cal_voltage", "unit": "V",
  "min": 0, "max": 100, "send_data": "AT+CAL=${cal_voltage}\r\n"},
+{"type": "camera_view", "message": "请观察摄像头实时画面：四角无虚焦、无污点后点确认",
+ "host": "", "timeout_ms": 120000},
 {"type": "assert", "actual": "${cal_voltage}", "operator": "between", "expected": [0, 100]}
 ```
 
 | 字段 | 适用动作 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `message` | 两个 | 是 | 弹窗上的提示文字；支持 `${变量名}`，弹窗显示动作执行那一刻的值（变量不存在时保留原文） |
-| `timeout_ms` | 两个 | 否 | 1 ~ 3600000。填了：员工超时没操作，本测试项按失败处理（`人工确认超时（N ms 内无操作）`），有重试次数时每次重试重新弹一次；不填：一直等 |
+| `message` | 三个 | 是 | 弹窗上的提示文字；支持 `${变量名}`，弹窗显示动作执行那一刻的值（变量不存在时保留原文） |
+| `timeout_ms` | 三个 | 否 | 1 ~ 3600000。填了：员工超时没操作，本测试项按失败处理（`人工确认超时（N ms 内无操作）`），有重试次数时每次重试重新弹一次；不填：一直等 |
 | `variable` | input | 是 | 员工输入的数值存进这个变量，后面的动作用 `${变量名}` 引用；同时作为本测试项的“实测值”（报告里能对照仪表读数） |
 | `unit` | input | 否 | 弹窗输入框旁显示的单位（如 `V`、`A`），仅用于显示 |
 | `min` / `max` | input | 否 | 允许范围（十进制数值，`min ≤ max`）。超出范围的提交被拒绝（接口 422，弹窗提示后继续等）；保存时校验 `min` 不大于 `max` |
 | `send_data` | input | 否 | 下发命令模板（文本，支持 `${变量}`）。员工提交后按本测试项的通讯项立刻下发，下发格式 / 编码规则与 `send` 动作一致（动作上的 `send_mode` / `encoding` 等字段同样生效）。不填则只存变量，由后面的 `send` / `request` / `execute` 动作引用 `${变量}` 下发 |
+| `host` | camera_view | 否 | 设备 IP / 主机名（支持 `${变量}`）。留空自动发现：通讯项 WiFi 配置里的地址 → 局域网 UDP 广播（3333 端口）。摄像头画面走设备的 WiFi 通道（`ws://IP:82/ws_video`，每帧一张 JPEG），与测试项的串口/仿真通讯互不影响；仿真通讯项弹窗显示占位动画，取不到 IP 显示提示让员工人工目视，都不会卡住流程 |
 
 执行语义：
 
 - **等待时间不算设备耗时**：不计入测试项的 `timeout_ms` 时限，报告与运行详情里该项的 `duration_ms` 也不包含它（否则员工等几分钟，配置了几秒时限的测试项就被判超时了）。
 - **终止**：弹窗上的「终止测试」让整次运行判 FAIL——`test_runs.error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面没轮到的项为 `操作员终止测试，本项未执行`，v2 里还开着的控制节点记为 `INTERRUPTED`。终止后**会生成不合格报告**（占一次复测次数，按工位策略自动上传 MES）。并行分支里一处终止，这次运行其余的弹窗一并终止（终止标记到运行收尾才清，还没走到弹窗的分支登记时直接按终止退出）。
-- **留痕**：每次确认 / 输入都记一条 `prints`——确认是 `{label: "人工确认", value: 提示文字}`，输入是 `{label: 变量名, value: 输入值}`。`confirm` 不改变任何变量，也不产生实测值。
+- **留痕**：每次确认 / 输入 / 画面确认都记一条 `prints`——确认是 `{label: "人工确认", value: 提示文字}`，输入是 `{label: 变量名, value: 输入值}`，画面确认是 `{label: "摄像头画面", value: 提示文字}`。`confirm` / `camera_view` 不改变任何变量，也不产生实测值。
 - **数值类型**：接口只认 JSON 数字，整数保持整数（填 `5` 下发就是 `5`，不是 `5.0`）。
 - **单步调试**：调试运行里同样弹窗（叠在调试窗口上面）；此时关闭调试窗口下发的 `stop` 也能中止它。
-- **老化测试不支持**这两种动作（无人值守，通道会一直等）：`aging.extract_steps` 直接拒绝，提示另存一个不含它们的流程。
+- **老化测试不支持**这三种动作（无人值守，通道会一直等）：`aging.extract_steps` 直接拒绝，提示另存一个不含它们的流程。
 
 **通讯项 `comm`（可选）**：`protocol` 是协议类型，`comm` 是这个测试项实际使用的通讯项名字（通讯配置页里的某一项）。不填或为空表示用该协议的内置通讯项（名字即协议类型，如 `serial`）；填了自定义通讯项（如 `serial_2`）则连接参数取它的配置，驱动仍按 `protocol` 类型创建。保存时校验：通讯项必须存在，且类型与 `protocol` 一致。
 
@@ -333,17 +336,16 @@ root/call_identity<identity>/identity_test
 - 创建 `control_events`；
 - 保留旧 v1 脚本、运行和报告。
 
-## 6. Vue Flow 前端
+## 6. 大纲编辑器前端
 
 ### 6.1 技术栈
 
-整个前端为单页 Vue 应用，复杂流程画布基于 Vue Flow：
+整个前端为单页 Vue 应用，流程编排用可折叠大纲树编辑器（曾经的 Vue Flow 图形画布已移除——它只负责“把递归树画出来”，连线自动生成、位置自动布局、编辑全在右侧表单，用大纲树编辑同一棵树更直接，也彻底消除了大流程下画布全量重渲染的性能问题）：
 
 - Vue 3（组合式 API + `<script setup>`）；
 - TypeScript；
 - Vite；
-- `@vue-flow/core`（Vue Flow）+ background / controls / minimap 插件；
-- `@dagrejs/dagre` 自动布局；
+- `codemirror` + `@codemirror/lang-json` + `@codemirror/theme-one-dark`（JSON 编辑模式）；
 - `vue-router`（hash 路由）。
 
 Node.js 只用于开发构建，正常运行不需要 Node.js。
@@ -353,15 +355,15 @@ Node.js 只用于开发构建，正常运行不需要 Node.js。
 - 条件节点分别显示 TRUE/FALSE 分支，可添加测试、条件、并行、循环或子任务。
 - 循环节点提供固定次数/while、最大迭代次数、失败中断开关和循环体节点添加器。
 - 并行节点可编辑分支名称和 ID、调整展示顺序、增删分支，并在每个分支内嵌套任意节点。
-- 子任务调用节点可直接跳转到被引用子任务；左侧可新建或删除子任务，删除前检查所有嵌套引用。
+- 子任务调用节点可直接跳转到被引用子任务；工具行可新建或删除子任务，删除前检查所有嵌套引用。
 
 ### 6.3 源文件
 
 ```text
 src/testsystem/frontend/src/flow/
-├── FlowEditor.vue       画布组件：节点库、拖放、子流程切换、布局同步
-├── FlowNode.vue         五类自定义节点与并行汇合点的渲染
-├── Inspector.vue        右侧节点检查器（五类节点属性表单）
+├── OutlineEditor.vue    大纲树编辑器：行扁平化、折叠/展开、拖拽排序与移入容器、子任务管理
+├── JsonFlowEditor.vue   JSON 编辑模式（CodeMirror 6，防抖实时解析写回草稿）
+├── Inspector.vue        右侧详情面板（五类节点属性表单）
 ├── ActionFields.vue     十类动作参数表单（含 Modbus/J-Link/Carvera 具名参数、动作级数据转换、CAN ID）
 ├── CodecFields.vue      十进制转换设置（数值类型 / 字节序 / 缩放，响应方向含偏移与字节数）
 ├── FrameFieldsEditor.vue 结构化帧字段表编辑 + 十六进制实时预览
@@ -371,9 +373,7 @@ src/testsystem/frontend/src/flow/
 ├── JsonField.vue        JSON 编辑框（保留非法输入态）
 ├── DecimalListInput.vue 十进制列表输入
 ├── TypeAdder.vue        类型选择 + 添加按钮（动作/嵌套节点追加器）
-├── StepListEditor.vue   步骤列表编辑器（与画布共享草稿）
-├── graph.ts             AST → Vue Flow 节点/边转换 + dagre 布局
-├── model.ts             AST 创建、规范化、路径读写、插入、删除、重排
+├── model.ts             AST 创建、规范化、路径读写、插入、删除、重排、移动
 ├── preview.ts           展开定义中的全部测试节点（执行台预览/计数）
 └── types.ts             v2 类型、节点/动作/操作符标签
 ```
@@ -388,17 +388,15 @@ src/testsystem/static/
 
 产物随源码提交并打入 wheel，产线无需执行 npm。
 
-### 6.4 画布组件职责
+### 6.4 编辑器组件职责
 
-- `FlowEditor.vue`：维护当前子流程、选中路径和节点位置；所有编辑经 `updateDefinition` 规范化后通过 `v-model:definition` 回写父页面草稿。
-- `buildGraph`（`graph.ts`）：把递归 AST 转为 Vue Flow 节点和边；`sequence` 构建顺序序列，`expand` 展开条件、并行和循环内部结构。
-- `FlowNode.vue`：显示五类节点、动作摘要、分支和失败策略。
-- 节点拖动结束按画布纵坐标重排同层节点；从节点库拖放可落在容器节点内部或目标节点之后。
+- `OutlineEditor.vue`：维护当前子任务、选中路径和折叠状态；按折叠状态把递归树摊平成可见行数组（纯遍历零拷贝），行的增删移动都是 `model.ts` 的不可变路径更新，经 `change` 事件把完整草稿回写父页面。行内 ↑↓ 同层移动、复制（测试项）、删除；HTML5 拖拽排序，拖到组头（TRUE/FALSE/分支/循环体）追加进组、拖到容器行进第一个子组、拖到叶子行插到其后。
 - `Inspector.vue`：编辑五类节点及失败策略；条件分支、循环体、并行分支内经 `TypeAdder` 添加任意控制节点；子任务调用节点可跳转到被引用子任务。
 - `ActionFields.vue`：编辑十类测试动作；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link/Carvera 常用参数使用具名表单。
 - `AssertionFields.vue`：编辑条件和断言，区间上下限与比较值使用十进制输入。
 - `JsonField.vue`：编辑操作参数和子流程输入，保留临时非法 JSON 的输入状态。
-- 画布从隐藏变为可见（切换编辑模式）时经 ResizeObserver 自动 fitView。
+- `JsonFlowEditor.vue`：CodeMirror 文档变更防抖 300 ms 实时解析，合法即整引用替换草稿、非法显示错误与行号；外部替换草稿在无未同步输入时同步进编辑器。
+- v1 兼容：v1 草稿的常规编辑直接写回原始草稿、保持 v1（显示时给步骤合成 `test` 视图节点），只有添加控制节点时才 `normalizeDefinition()` 升级 v2。
 
 ### 6.5 `model.ts` 主要函数
 
@@ -409,14 +407,14 @@ src/testsystem/static/
 - `updateNode`：更新指定节点。
 - `insertNode` / `removeNode`：插入和删除节点。
 - `reorderSequence`：按节点原下标重排序列。
-- `insertStep` / `moveStep` / `removeStep` / `insertAction` / `moveAction` / `removeAction`：步骤列表编辑器的不可变操作（替代旧 flow-model.js）。
-- `currentStepsPath`：计算主流程或当前子流程的 steps 路径。
+- `moveNode`：把节点移动到目标序列的指定位置（大纲拖拽排序/移入容器），带“不能移进自己子树”校验与同序列下标修正。
+- `currentStepsPath`：计算主流程或当前子任务的 steps 路径。
 - `findSubflowReferences`：递归查找主流程、条件、并行、循环和其他子任务中的引用，防止误删。
-- `pathKey` / `pathId`：生成选择键和画布节点 ID。
+- `pathKey` / `pathId`：生成选择键与行 key。
 
 ### 6.6 与页面同步
 
-画布不直接调用保存 API。它是受控组件：流程编排页持有草稿（`draft`），画布经 `v-model:definition` 把规范化后的完整 v2 definition 回写，页面继续负责：
+编辑器不直接调用保存 API。它是受控组件：流程编排页持有草稿（`draft`），大纲/JSON 编辑器经 `change` 事件把更新后的完整 definition 回写，页面继续负责：
 
 - 编译校验；
 - 创建和更新脚本；
@@ -424,7 +422,7 @@ src/testsystem/static/
 - 生产测试选择；
 - 报告和 MES。
 
-打开脚本、应用 JSON 或步骤列表编辑会直接替换/更新同一份草稿，画布经 `computed` 自动重建布局，不存在双向同步循环。
+打开脚本或保存回写会直接替换同一份草稿，大纲树按引用变化重新摊平行数组、JSON 编辑器同步文档内容，不存在双向同步循环。
 
 ## 7. 后端源文件
 

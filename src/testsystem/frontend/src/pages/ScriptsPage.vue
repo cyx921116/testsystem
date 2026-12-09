@@ -1,15 +1,14 @@
 <script setup lang="ts">
-/** 流程编排页：测试流程的创建与编辑（画布/步骤列表双模式）、编译校验与版本发布。 */
+/** 流程编排页：测试流程的创建与编辑（大纲树/JSON 双模式）、编译校验与版本发布。 */
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { onBeforeRouteLeave } from "vue-router";
 import { api } from "../lib/api";
-import { clone, downloadText, fileTimestamp, parseJsonField } from "../lib/format";
+import { clone, downloadText, fileTimestamp } from "../lib/format";
 import type { MasterItem, ScriptInfo, TestRun } from "../lib/types";
-import { createNode, insertStep } from "../flow/model";
-import FlowEditor from "../flow/FlowEditor.vue";
-import StepListEditor from "../flow/StepListEditor.vue";
+import { createNode } from "../flow/model";
+import OutlineEditor from "../flow/OutlineEditor.vue";
+import JsonFlowEditor from "../flow/JsonFlowEditor.vue";
 import DebugModal from "../components/DebugModal.vue";
-import NavIcon from "../components/NavIcon.vue";
 import ScriptImportModal from "../components/ScriptImportModal.vue";
 import { loadCommItems } from "../stores/commItems";
 import { confirmDialog } from "../stores/confirm";
@@ -17,16 +16,21 @@ import { data, loadFlasherProfiles, loadFirmware, loadMasterData, loadScripts } 
 import { toast } from "../stores/toast";
 
 /**
- * 流程编排页：左侧流程库（按产品分组，可搜索/折叠），右侧草稿编辑器
- * （图形画布 / 步骤列表 / 高级 JSON 三种模式共享同一份草稿，保存时后端编译固化版本）。
+ * 流程编排页：左侧流程库（按产品分组，可搜索/筛选，编辑时可整栏折叠），
+ * 右侧草稿编辑器（大纲树 / JSON 两种编辑模式共享同一份草稿，保存时后端编译固化版本）。
  */
 
 const draft = ref<any>(null);
 const draftId = ref<number | null>(null);
 const draftVersion = ref<number | null>(null);
-const mode = ref<"visual" | "list" | "json">("visual");
+/** 流程库概况（页头右侧）：总条数与启用条数 */
+const librarySummary = computed(() => {
+  const total = data.scripts.length;
+  const enabled = data.scripts.filter((script) => script.enabled).length;
+  return `共 ${total} 条流程 · ${enabled} 条启用`;
+});
+const mode = ref<"outline" | "json">("outline");
 const validation = ref<{ valid: boolean; message?: string; errors?: string[] } | null>(null);
-const jsonText = ref("");
 const librarySearch = ref("");
 const statusFilter = ref<"all" | "enabled" | "disabled">("all");
 const debugOpen = ref(false);
@@ -34,12 +38,20 @@ const saving = ref(false);
 const importOpen = ref(false);
 
 // ---------- 未保存更改跟踪 ----------
-// savedSnapshot 为最后一次“打开/新建/保存”时的草稿快照，用于脏标记与切换守卫
-const savedSnapshot = ref("");
-const isDirty = computed(() => !!draft.value && JSON.stringify(draft.value) !== savedSnapshot.value);
+// 修订号计数：任何编辑（草稿引用替换 / 元信息原地修改）递增 draftRevision，保存后 markSaved 对齐。
+// 不再用 JSON.stringify 逐字节对比（过去每次按键都整树序列化两次，大流程下明显拖慢输入）；
+// 保存防串写等需要精确对比的场景仍在那一刻单独 stringify。
+const draftRevision = ref(0);
+const savedRevision = ref(0);
+const isDirty = computed(() => !!draft.value && draftRevision.value !== savedRevision.value);
 
-function takeSnapshot() {
-  savedSnapshot.value = JSON.stringify(draft.value);
+watch(draft, () => {
+  draftRevision.value += 1;
+}, { flush: "sync" }); // 同步递增：openScript/saveScript 里“先替换再 markSaved()”的顺序才能对齐基线
+
+/** 保存/打开/新建成功后调用：当前修订视为已保存基线。 */
+function markSaved() {
+  savedRevision.value = draftRevision.value;
 }
 
 /** 有未保存更改时先确认；返回是否可以继续切换/新建/离开本页。 */
@@ -63,9 +75,24 @@ function onBeforeUnload(event: BeforeUnloadEvent) {
   event.returnValue = "";
 }
 
-/** 步骤式（v1）流程在画布里编辑后，保存时会升级为控制流（v2）格式，之后单步调试不可用：提前说明。 */
-const upgradeNotice = computed(() =>
-  !!draft.value && Number(draft.value.schema_version || 1) === 1 && mode.value === "visual");
+/** 步骤式（v1）流程：直接编辑测试项保持 v1（可单步调试），引入控制节点才升级 v2。 */
+const isV1 = computed(() => !!draft.value && Number(draft.value.schema_version || 1) === 1);
+
+/** v1 提示条：说清楚规则就够，改一次记一次太吵——点「知道了」后不再显示（按浏览器记住）。 */
+const v1NoticeDismissed = ref(localStorage.getItem("pilot.v1NoticeDismissed") === "1");
+function dismissV1Notice() {
+  v1NoticeDismissed.value = true;
+  localStorage.setItem("pilot.v1NoticeDismissed", "1");
+}
+
+// ---------- 流程库折叠 ----------
+// 编辑（大纲/JSON）时把流程库整栏收起，给编辑器让出宽度；状态记忆在 localStorage。
+const libraryCollapsed = ref(localStorage.getItem("pilot.scriptLibraryCollapsed") === "1");
+
+function toggleLibrary() {
+  libraryCollapsed.value = !libraryCollapsed.value;
+  localStorage.setItem("pilot.scriptLibraryCollapsed", libraryCollapsed.value ? "1" : "0");
+}
 
 // ---------- 流程库（按产品分组 + 搜索 + 折叠） ----------
 
@@ -75,8 +102,7 @@ interface ScriptGroup {
   scripts: ScriptInfo[];
 }
 
-const groups = computed<ScriptGroup[]>(() => {
-  const byProduct = new Map<string, ScriptInfo[]>();
+const groups = computed<ScriptGroup[]>(() => {  const byProduct = new Map<string, ScriptInfo[]>();
   data.scripts.forEach((script) => {
     const key = script.product_model || "";
     if (!byProduct.has(key)) byProduct.set(key, []);
@@ -154,13 +180,7 @@ async function openScript(scriptId: number) {
   draftVersion.value = script.version;
   draft.value = clone(script.definition);
   validation.value = null;
-  syncJsonText();
-  takeSnapshot();
-}
-
-/** 把当前草稿写入 JSON 文本框：切换/新建/复制/保存流程时同步，避免 JSON 模式下“应用”的是上一份流程。 */
-function syncJsonText() {
-  jsonText.value = draft.value ? JSON.stringify(draft.value, null, 2) : "";
+  markSaved();
 }
 
 function newScriptDraft(productCode = ""): any {
@@ -182,8 +202,7 @@ async function createNewScript(productCode = "") {
   draftVersion.value = null;
   draft.value = newScriptDraft(productCode);
   validation.value = null;
-  syncJsonText();
-  takeSnapshot();
+  markSaved();
 }
 
 /** 复制流程为新草稿（未保存状态，保存后成为独立流程）。 */
@@ -194,8 +213,7 @@ async function duplicateScript(script: ScriptInfo) {
   draft.value = clone(script.definition);
   draft.value.name = `${script.name}（副本）`;
   validation.value = null;
-  syncJsonText();
-  savedSnapshot.value = ""; // 副本尚未落库，立即视为未保存更改
+  savedRevision.value = -1; // 副本尚未落库，立即视为未保存更改
   toast("已复制为新草稿，保存后生效", "success");
 }
 
@@ -239,7 +257,7 @@ async function deleteScript(script: ScriptInfo) {
       if (data.scripts.length) openScript(data.scripts[0].id);
       else {
         draft.value = newScriptDraft();
-        takeSnapshot();
+        markSaved();
       }
     }
   } catch (error) {
@@ -254,9 +272,10 @@ function onMetaInput(key: string, event: Event) {
   if (key === "max_retests") {
     if (value === "") delete draft.value.max_retests;
     else draft.value.max_retests = Number(value);
-    return;
+  } else {
+    draft.value[key] = value;
   }
-  draft.value[key] = value;
+  draftRevision.value += 1; // 原地修改不替换 draft 引用，手动递增修订号
 }
 
 /** 主数据下拉选项：启用行 + 当前值兜底（已停用/不在主数据时保留并标注）。 */
@@ -278,7 +297,7 @@ const productOptions = computed(() => masterOptions(
 ));
 const stationOptions = computed(() => masterOptions(data.master.stations, draft.value?.station_code || "", "不限工站"));
 
-// ---------- 校验 / 保存 / JSON ----------
+// ---------- 校验 / 保存 ----------
 
 /** 编译校验草稿并展示结果；返回是否通过。可传入要校验的定义（保存时校验提交快照，而不是此刻的草稿）。 */
 async function validateScript(showSuccess = true, target?: unknown): Promise<boolean> {
@@ -320,11 +339,10 @@ async function saveScript() {
     if (JSON.stringify(draft.value) === submitted) {
       // 保存往返期间草稿没有被继续编辑：用服务端规范化结果覆盖并清除脏标记
       draft.value = clone(saved.definition);
-      syncJsonText();
-      takeSnapshot();
+      markSaved();
       toast(`流程已保存为 v${saved.version}`, "success");
     } else {
-      // 保存期间画布/列表仍有新编辑：保留当前草稿（仍为未保存状态），不被服务端结果覆盖
+      // 保存期间大纲/JSON 仍有新编辑：保留当前草稿（仍为未保存状态），不被服务端结果覆盖
       toast(`已保存提交时的内容（v${saved.version}）；保存期间的新编辑尚未保存，请再次保存`, "error");
     }
     await loadScripts();
@@ -378,8 +396,7 @@ async function onImported(script: ScriptInfo) {
   draft.value = clone(script.definition);
   draftVersion.value = script.version;
   validation.value = null;
-  syncJsonText();
-  takeSnapshot();
+  markSaved();
 }
 
 /** 全部流程导入后刷新流程库；编辑器里正打开的流程被替换时，没有未保存修改就直接换成新版本。 */
@@ -399,29 +416,7 @@ async function onScriptsChanged() {
   draft.value = clone(current.definition);
   draftVersion.value = current.version;
   validation.value = null;
-  syncJsonText();
-  takeSnapshot();
-}
-
-function addStep() {
-  const index = (draft.value?.steps || []).length;
-  draft.value = insertStep(draft.value, createNode("test"), index);
-}
-
-watch(mode, (next) => {
-  if (next === "json") syncJsonText();
-});
-
-function applyJson() {
-  try {
-    const parsed = parseJsonField(jsonText.value, "流程");
-    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") throw new Error("流程根节点必须是 JSON 对象");
-    parsed.steps ||= [];
-    draft.value = parsed;
-    toast("JSON 已应用，请执行编译校验", "success");
-  } catch (error) {
-    toast((error as Error).message, "error");
-  }
+  markSaved();
 }
 
 // ---------- 单步调试 ----------
@@ -494,7 +489,7 @@ onMounted(async () => {
   if (!draft.value && data.scripts.length) openScript(data.scripts[0].id);
   if (!draft.value) {
     draft.value = newScriptDraft();
-    takeSnapshot();
+    markSaved();
   }
   expandDraftGroup();
 });
@@ -514,21 +509,13 @@ function onSaveShortcut(event: KeyboardEvent) {
 
 <template>
   <div>
+    <!-- 页头：与站内其他页面一致（标题 + 一句说明 + 右侧概况） -->
     <div class="page-toolbar">
       <div>
-        <h2>低代码测试流程</h2>
-        <p>通过测试项和动作组合逻辑，保存时由后端编译校验并固化版本。</p>
+        <h2>流程编排</h2>
+        <p>按产品管理测试流程：大纲树编辑步骤与分支，JSON 直接改定义。</p>
       </div>
-      <div class="toolbar-actions">
-        <button class="btn btn-ghost" type="button" title="从流程文件（.json）或 Excel 表格（.xlsx）导入" @click="importOpen = true">导入流程</button>
-        <button class="btn btn-ghost" type="button" title="把流程库里全部启用中的流程导出成一个文件" @click="exportAllScripts">导出全部</button>
-        <button class="btn btn-ghost" type="button" @click="createNewScript()">新建流程</button>
-        <button class="btn btn-secondary" type="button" @click="validateScript()">编译校验</button>
-        <button class="btn btn-secondary" type="button" @click="openDebug">单步调试</button>
-        <button class="btn btn-primary" type="button" :class="{ 'btn-attention': isDirty }" :disabled="saving" @click="saveScript">
-          保存新版本<kbd>Ctrl S</kbd>
-        </button>
-      </div>
+      <span class="library-summary">{{ librarySummary }}</span>
     </div>
 
     <div v-if="activeDebug" class="notice warning debug-notice">
@@ -539,12 +526,18 @@ function onSaveShortcut(event: KeyboardEvent) {
       <button class="btn btn-ghost" type="button" @click="stopActiveDebug">中止</button>
     </div>
 
-    <div class="script-layout">
-      <!-- 流程库：按产品分组，支持搜索/状态筛选/折叠，点击载入草稿 -->
-      <aside class="card script-list-card">
+    <div class="script-layout" :class="{ 'library-collapsed': libraryCollapsed }">
+      <!-- 流程库：按产品分组，支持搜索/状态筛选；编辑时可整栏折叠 -->
+      <aside v-if="!libraryCollapsed" class="card script-list-card">
         <div class="card-header">
           <h3>流程库</h3>
           <span class="count-badge">{{ data.scripts.length }}</span>
+        </div>
+        <div class="library-tools">
+          <button class="btn btn-ghost btn-small library-create" type="button" @click="createNewScript()">＋ 新建流程</button>
+          <button class="btn btn-ghost btn-small" type="button" title="从流程文件（.json）或 Excel 表格（.xlsx）导入" @click="importOpen = true">导入</button>
+          <button class="btn btn-ghost btn-small" type="button" title="把流程库里全部启用中的流程导出成一个文件" @click="exportAllScripts">导出全部</button>
+          <button class="btn btn-ghost btn-small library-collapse" type="button" title="收起流程库，给编辑器让出宽度" @click="toggleLibrary">« 收起</button>
         </div>
         <div class="library-search">
           <input v-model="librarySearch" class="input" placeholder="搜索产品 / 流程 / 工站…" spellcheck="false">
@@ -576,8 +569,7 @@ function onSaveShortcut(event: KeyboardEvent) {
               >
                 <div class="script-item-main">
                   <strong>{{ script.name }}</strong>
-                  <span>{{ script.station_code || "不限工站" }} · {{ script.definition.steps.length }} 个测试项</span>
-                  <small>VERSION {{ script.version }}{{ script.enabled ? "" : " · 已停用" }}</small>
+                  <span>{{ script.station_code || "不限工站" }} · {{ script.definition.steps.length }} 项 · 版本 {{ script.version }}{{ script.enabled ? "" : " · 已停用" }}</span>
                 </div>
                 <div class="script-item-actions">
                   <button title="下载流程文件（JSON），可用「导入流程」原样导回" @click.stop="downloadScript(script)">下载</button>
@@ -596,50 +588,58 @@ function onSaveShortcut(event: KeyboardEvent) {
         </div>
       </aside>
 
-      <!-- 草稿编辑器：元信息 + 图形画布/步骤列表/JSON 三种编辑模式 -->
+      <!-- 流程库折叠后的窄把手：点一下展开 -->
+      <button v-if="libraryCollapsed" class="library-handle" type="button" title="展开流程库" @click="toggleLibrary">
+        <span class="library-handle-arrow">»</span>
+        <span class="library-handle-text">流程库</span>
+      </button>
+
+      <!-- 草稿编辑器：头栏（名称/主数据/版本/模式/操作）+ 横幅区 + 大纲树/JSON -->
       <article class="card script-editor-card">
         <template v-if="draft">
-          <div class="editor-meta">
-            <div class="field"><label for="draft-name">流程名称</label><input id="draft-name" :value="draft.name || ''" @input="onMetaInput('name', $event)"></div>
-            <div class="field">
-              <label for="draft-model">产品型号</label>
-              <select id="draft-model" :value="draft.product_model || ''" @change="onMetaInput('product_model', $event)">
-                <option v-for="option in productOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="draft-station">绑定工站</label>
-              <select id="draft-station" :value="draft.station_code || ''" @change="onMetaInput('station_code', $event)">
-                <option v-for="option in stationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-              </select>
-            </div>
-            <div class="field"><label for="draft-retests">失败复测次数</label><input id="draft-retests" type="number" min="0" max="20" step="1" placeholder="跟随工位策略" :value="draft.max_retests ?? ''" @input="onMetaInput('max_retests', $event)"></div>
-            <div class="version-box" :class="{ dirty: isDirty }">
-              <span>已保存版本</span>
-              <strong>{{ draftVersion ? `v${draftVersion}` : "未保存" }}</strong>
-              <em v-if="isDirty">● 未保存更改</em>
-            </div>
-          </div>
-
-          <div v-if="upgradeNotice" class="notice upgrade-notice">
-            <span>这是步骤式（v1）流程。在画布里拖动或修改节点后，保存时会升级为控制流（v2）格式：之后仍可用「步骤列表」编辑，但「单步调试」暂不支持 v2。想保留 v1，请改用步骤列表或 JSON 编辑。</span>
-          </div>
-
-          <div class="editor-section-heading">
-            <div>
-              <h3>测试步骤</h3>
-              <p>拖动画布节点组合逻辑，或切换为步骤列表；保存时统一编译。</p>
-            </div>
-            <div class="editor-heading-actions">
-              <div class="editor-mode-switch">
-                <button :class="{ active: mode === 'visual' }" @click="mode = 'visual'">图形画布</button>
-                <button :class="{ active: mode === 'list' }" @click="mode = 'list'">步骤列表</button>
-                <button :class="{ active: mode === 'json' }" @click="mode = 'json'">JSON</button>
+          <header class="editor-head">
+            <div class="editor-head-row">
+              <input class="editor-title" :value="draft.name || ''" placeholder="流程名称" spellcheck="false" @input="onMetaInput('name', $event)">
+              <div class="head-actions">
+                <div class="mode-switch">
+                  <button :class="{ active: mode === 'outline' }" @click="mode = 'outline'">大纲</button>
+                  <button :class="{ active: mode === 'json' }" @click="mode = 'json'">JSON</button>
+                </div>
+                <button class="btn btn-ghost btn-small" type="button" @click="validateScript()">编译校验</button>
+                <button class="btn btn-ghost btn-small" type="button" title="仅支持 v1 步骤式流程" @click="openDebug">单步调试</button>
+                <button class="btn btn-primary btn-small" type="button" title="Ctrl+S" :class="{ 'btn-attention': isDirty }" :disabled="saving" @click="saveScript">
+                  保存新版本<kbd>Ctrl S</kbd>
+                </button>
               </div>
-              <button v-if="mode === 'list'" class="btn btn-small btn-secondary" type="button" @click="addStep">
-                <NavIcon name="plus" />添加测试项
-              </button>
             </div>
+            <div class="editor-meta-row">
+              <span class="schema-chip" :class="isV1 ? 'v1' : 'v2'" :title="isV1 ? '步骤式：可直接单步调试' : '控制流：条件/并行/循环/子流程'">{{ isV1 ? "v1 步骤式" : "v2 控制流" }}</span>
+              <span class="version-chip" :class="{ dirty: isDirty }" :title="isDirty ? '有未保存的修改，Ctrl+S 保存' : '与已保存版本一致'">
+                {{ draftVersion ? `版本 ${draftVersion}` : "未保存" }}<em v-if="isDirty">● 未保存</em>
+              </span>
+              <span class="meta-sep" />
+              <label class="meta-field">
+                <span>产品型号</span>
+                <select :value="draft.product_model || ''" @change="onMetaInput('product_model', $event)">
+                  <option v-for="option in productOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                </select>
+              </label>
+              <label class="meta-field">
+                <span>绑定工站</span>
+                <select :value="draft.station_code || ''" @change="onMetaInput('station_code', $event)">
+                  <option v-for="option in stationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                </select>
+              </label>
+              <label class="meta-field meta-field-narrow">
+                <span>失败复测</span>
+                <input type="number" min="0" max="20" step="1" placeholder="跟随工位策略" :value="draft.max_retests ?? ''" @input="onMetaInput('max_retests', $event)">
+              </label>
+            </div>
+          </header>
+
+          <div v-if="isV1 && !v1NoticeDismissed" class="notice upgrade-notice">
+            <span>步骤式（v1）：编辑测试项保持 v1、可单步调试；添加条件/并行/循环等控制节点会升级为 v2。</span>
+            <button class="btn btn-ghost btn-small" type="button" @click="dismissV1Notice">知道了</button>
           </div>
 
           <div v-if="validation" class="validation-area">
@@ -650,16 +650,9 @@ function onSaveShortcut(event: KeyboardEvent) {
             </div>
           </div>
 
-          <div v-show="mode === 'visual'" class="react-flow-editor">
-            <FlowEditor v-model:definition="draft" />
-          </div>
-          <StepListEditor v-if="mode === 'list'" :draft="draft" @change="(next) => (draft = next)" />
-          <div v-if="mode === 'json'" class="json-editor">
-            <textarea v-model="jsonText" spellcheck="false" class="code-input" />
-            <div class="form-actions">
-              <span class="json-hint">画布与列表最终都生成同一份 JSON；应用后请执行编译校验。</span>
-              <button class="btn btn-secondary" type="button" @click="applyJson">应用 JSON</button>
-            </div>
+          <div class="editor-body">
+            <OutlineEditor v-if="mode === 'outline'" :draft="draft" :flow-key="draftId" @change="(next) => (draft = next)" />
+            <JsonFlowEditor v-else :draft="draft" @change="(next) => (draft = next)" />
           </div>
         </template>
         <div v-else class="empty-row" style="padding: 60px 0">正在加载流程…</div>
@@ -672,14 +665,43 @@ function onSaveShortcut(event: KeyboardEvent) {
 </template>
 
 <style scoped>
-/* 双栏布局：左侧流程库（sticky 跟随）+ 右侧草稿编辑器 */
+/* 页头右侧概况 */
+.library-summary { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+
+/* 双栏布局：左侧流程库（sticky 跟随，可折叠成窄把手）+ 右侧草稿编辑器 */
 .script-layout { display: grid; grid-template-columns: 290px minmax(0, 1fr); gap: 16px; align-items: start; }
 /* 网格项默认 min-width:auto，会被内部工具栏的 min-content 撑开整页（1024 宽时右侧溢出） */
 .script-layout > * { min-width: 0; }
+.script-layout.library-collapsed { grid-template-columns: 34px minmax(0, 1fr); }
 .script-list-card { position: sticky; top: calc(var(--topbar-h) + 16px); max-height: calc(100vh - var(--topbar-h) - 40px); display: flex; flex-direction: column; }
 
+/* 流程库折叠后的窄把手（竖排文字，点击展开） */
+.library-handle {
+  position: sticky;
+  top: calc(var(--topbar-h) + 16px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  height: 220px;
+  padding: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.library-handle:hover { border-color: var(--primary); color: var(--primary-strong); }
+.library-handle-text { writing-mode: vertical-rl; letter-spacing: 3px; }
+
+/* 流程库头部工具行：新建 / 导入 / 导出全部 / 收起 */
+.library-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 0 8px 8px; }
+.library-tools .btn { padding: 3px 6px; font-size: 11px; }
+.library-tools .library-create { color: var(--primary-strong); font-weight: 600; }
+.library-tools .library-collapse { margin-left: auto; color: var(--text-3); }
+
 /* 流程库搜索框与状态筛选胶囊组 */
-.library-search { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.library-search { padding: 0 12px 10px; border-bottom: 1px solid var(--border); }
 .library-filter { display: flex; gap: 4px; margin-top: 8px; padding: 3px; background: var(--surface-3); border-radius: 8px; }
 .library-filter button { flex: 1; padding: 4px 0; border-radius: 6px; color: var(--text-2); font-size: 11.5px; transition: background .12s, color .12s; }
 .library-filter button.active { background: var(--surface); color: var(--primary-strong); font-weight: 700; box-shadow: var(--shadow); }
@@ -706,15 +728,15 @@ function onSaveShortcut(event: KeyboardEvent) {
 .script-group-summary:hover .script-group-add { visibility: visible; }
 .script-group-add:hover { background: var(--primary-soft); }
 
-/* 流程条目：选中项渐变高亮；操作按钮 hover 才显示 */
+/* 流程条目：选中项淡金底；操作按钮 hover 才显示，2×2 小网格不再撑高卡片 */
 .script-group-items { padding: 2px 0 6px 18px; }
 .script-list-item {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 6px;
   width: 100%;
-  margin-bottom: 4px;
-  padding: 8px 10px;
+  margin-bottom: 3px;
+  padding: 7px 9px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--input-bg);
@@ -726,59 +748,82 @@ function onSaveShortcut(event: KeyboardEvent) {
 .script-list-item.active { border-color: var(--primary-border); background: var(--primary-soft); }
 .script-list-item.disabled { opacity: .6; }
 .script-item-main { flex: 1; min-width: 0; }
-.script-item-main strong { display: block; font-size: 12.5px; }
-.script-item-main span { display: block; margin-top: 2px; color: var(--text-2); font-size: 11.5px; }
-.script-item-main small { display: block; margin-top: 2px; color: var(--text-3); font-size: 10px; letter-spacing: .5px; }
-.script-item-actions { display: flex; flex-direction: column; gap: 4px; visibility: hidden; }
+.script-item-main strong { display: block; overflow: hidden; font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.script-item-main span { display: block; margin-top: 2px; overflow: hidden; color: var(--text-3); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.script-item-actions { display: grid; grid-template-columns: repeat(2, auto); gap: 3px; visibility: hidden; }
 .script-list-item:hover .script-item-actions, .script-list-item.active .script-item-actions { visibility: visible; }
-.script-item-actions button { padding: 2px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text-2); font-size: 11px; white-space: nowrap; }
+.script-item-actions button { padding: 2px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text-2); font-size: 10.5px; white-space: nowrap; }
 .script-item-actions button:hover { border-color: var(--link); color: var(--link); }
 .script-item-actions button.script-delete:hover { border-color: var(--fail); color: var(--fail); }
 .script-group-empty { padding: 6px 10px; color: var(--text-3); font-size: 11.5px; }
 
-/* 编辑器元信息栅格：名称 / 产品 / 工站 / 复测次数 / 版本状态盒 */
-.script-editor-card { padding-bottom: 16px; }
-/* 名称 / 产品 / 工站 / 复测次数 / 版本状态盒：minmax(0, …) 允许列宽收缩，下拉里的长文字不会把后面的列挤到第二行 */
-.editor-meta { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1.3fr) minmax(0, 1.1fr) minmax(0, 1fr) auto; gap: 12px; padding: 16px 18px 0; align-items: end; }
-.version-box { padding: 8px 14px; border: 1px dashed var(--border-strong); border-radius: var(--radius); text-align: center; }
-.version-box span { display: block; color: var(--text-3); font-size: 10.5px; }
-.version-box strong { font-size: 14px; font-family: var(--mono); }
-.version-box em { display: block; margin-top: 2px; color: var(--warning); font-size: 10px; font-style: normal; }
-.version-box.dirty { border-color: var(--warning); }
+/* 编辑器头栏：名称（大标题）+ 主操作一行；格式/版本与元数据在第二行
+   头栏用比主体稍浅的底，形成“工具条”与“工作区”的层次 */
+.script-editor-card { display: flex; flex-direction: column; }
+.editor-head { padding: 12px 18px 11px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--surface-2) 70%, transparent); border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
+.editor-head-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.editor-title {
+  flex: 1 1 240px;
+  min-width: 0;
+  margin-left: -8px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 800;
+}
+.editor-title:hover { border-color: var(--border); background: var(--surface-2); }
+.editor-title:focus { border-color: var(--primary); background: var(--input-bg); outline: none; }
+.head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.head-actions .btn kbd { margin-left: 6px; opacity: .75; font-size: 9.5px; }
+.head-actions .btn-primary { margin-left: 4px; }
 /* 有未保存更改时保存按钮带一圈琥珀色描边 */
 .btn-attention { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 30%, transparent); }
-.upgrade-notice { margin: 12px 18px 0; }
+
+/* 模式切换（大纲/JSON） */
+.mode-switch { display: flex; margin-right: 4px; padding: 3px; background: var(--surface-3); border-radius: 9px; }
+.mode-switch button { padding: 4px 12px; border-radius: 7px; color: var(--text-2); font-size: 12px; transition: background .12s, color .12s; }
+.mode-switch button.active { background: var(--surface); color: var(--primary-strong); font-weight: 700; box-shadow: var(--shadow); }
+
+/* 元信息行：格式/版本芯片 + 产品 / 工站 / 复测字段（小标签在上、控件在下，像一张紧凑表单） */
+.editor-meta-row { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px 14px; padding-top: 9px; }
+.schema-chip { flex: none; margin-bottom: 1px; padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700; }
+.schema-chip.v2 { color: var(--pass); background: var(--pass-soft); }
+.schema-chip.v1 { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.version-chip { flex: none; margin-bottom: 1px; padding: 2px 8px; border: 1px dashed var(--border-strong); border-radius: 999px; color: var(--text-2); font-family: var(--mono); font-size: 10.5px; }
+.version-chip em { margin-left: 5px; color: var(--warning); font-size: 10px; font-style: normal; }
+.version-chip.dirty { border-color: var(--warning); }
+.meta-sep { align-self: stretch; width: 1px; margin: 4px 2px; background: var(--border); }
+.meta-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.meta-field > span { color: var(--text-3); font-size: 10.5px; letter-spacing: .3px; }
+.meta-field select, .meta-field input { max-width: 220px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; }
+.meta-field select:focus, .meta-field input:focus { border-color: var(--primary); outline: none; }
+.meta-field-narrow input { width: 96px; }
+
+/* v1 提示条：一行说清规则，可关闭 */
+.upgrade-notice { display: flex; align-items: center; gap: 12px; margin: 10px 18px 0; padding: 7px 12px; font-size: 11.5px; line-height: 1.6; }
+.upgrade-notice span { flex: 1; min-width: 0; }
 /* 未结束的调试运行提示条：占着工位时给出继续调试 / 中止的入口 */
 .debug-notice { margin-bottom: 16px; align-items: center; flex-wrap: wrap; }
 .debug-notice span { flex: 1; min-width: 260px; }
-.editor-heading-actions .btn :deep(svg) { width: 14px; height: 14px; }
-
-/* 步骤区标题栏：模式切换（图形画布/步骤列表/JSON）+ 添加测试项 */
-.editor-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 12px; }
-.editor-section-heading h3 { font-size: 14px; }
-.editor-section-heading p { color: var(--text-3); font-size: 11.5px; margin-top: 2px; }
-.editor-heading-actions { display: flex; align-items: center; gap: 10px; }
-.editor-mode-switch { display: flex; padding: 3px; background: var(--surface-3); border-radius: 9px; }
-.editor-mode-switch button { padding: 5px 13px; border-radius: 7px; color: var(--text-2); font-size: 12.5px; transition: background .12s, color .12s; }
-.editor-mode-switch button.active { background: var(--surface); color: var(--primary-strong); font-weight: 700; box-shadow: var(--shadow); }
 
 /* 编译校验结果条 */
-.validation-area { padding: 0 18px 12px; }
+.validation-area { padding: 12px 18px 0; }
 .validation { padding: 11px 14px; border-radius: var(--radius); font-size: 12.5px; }
 .validation.success { background: var(--pass-soft); border: 1px solid color-mix(in srgb, var(--pass) 40%, transparent); color: var(--pass); }
 .validation.error { background: var(--fail-soft); border: 1px solid color-mix(in srgb, var(--fail) 40%, transparent); color: var(--fail); }
 .validation.error ul { margin: 6px 0 0; padding-left: 18px; }
 
-/* 画布容器与 JSON 直编区 */
-.react-flow-editor { height: 660px; margin: 0 18px; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; background: var(--surface); }
-.steps-container, .json-editor { margin: 0 18px; }
-.json-editor textarea { width: 100%; min-height: 420px; padding: 12px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font: 12.5px/1.6 var(--mono); }
-.json-hint { margin-right: auto; color: var(--text-3); font-size: 12.5px; }
+/* 编辑器主体：大纲树 / JSON 编辑器，固定高度内部滚动（随窗口高度伸缩；页头与头栏占掉的部分已扣除） */
+.editor-body { height: clamp(420px, calc(100vh - 340px), 620px); margin: 12px 18px 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; background: var(--surface); }
 
 /* 窄屏：单栏堆叠 */
 @media (max-width: 1100px) {
-  .script-layout { grid-template-columns: minmax(0, 1fr); }
+  .script-layout, .script-layout.library-collapsed { grid-template-columns: minmax(0, 1fr); }
   .script-list-card { position: static; max-height: 320px; }
-  .editor-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .library-handle { display: none; }
+  .editor-body { height: 520px; }
 }
 </style>

@@ -430,12 +430,14 @@ def test_service_shutdown_wakes_run_waiting_for_operator(admin: TestClient, monk
 
 
 def test_aging_rejects_interaction_actions() -> None:
-    """老化通道无人值守：含人工确认/输入的流程不能用于老化，否则通道会一直卡在等待里。"""
+    """老化通道无人值守：含人工确认/输入/摄像头画面的流程不能用于老化，否则通道会一直卡在等待里。"""
     assert extract_steps(v1_script([step("s1", "普通测试", [{"type": "sleep", "duration_ms": 0}])]))
-    with pytest.raises(AgingError, match="人工确认/人工输入动作：「指示灯确认」"):
+    with pytest.raises(AgingError, match="人工确认/人工输入/摄像头画面动作：「指示灯确认」"):
         extract_steps(v1_script([step("s1", "指示灯确认", [{"type": "confirm", "message": "请确认"}])]))
-    with pytest.raises(AgingError, match="人工确认/人工输入动作：「校准」"):
+    with pytest.raises(AgingError, match="人工确认/人工输入/摄像头画面动作：「校准」"):
         extract_steps(v1_script([step("s1", "校准", [{"type": "input", "message": "填数", "variable": "v"}])]))
+    with pytest.raises(AgingError, match="人工确认/人工输入/摄像头画面动作：「摄像头成像」"):
+        extract_steps(v1_script([step("s1", "摄像头成像", [{"type": "camera_view", "message": "看画面"}])]))
 
 
 def test_input_rejects_non_finite_numbers(admin: TestClient) -> None:
@@ -676,3 +678,122 @@ def test_parallel_branches_each_get_their_own_popup(admin: TestClient) -> None:
     assert respond(admin, run["id"], popups["input_b"], "input", 22).status_code == 200
     run = wait_run_finished(admin, run["id"])
     assert run["status"] == "PASS", [(item["name"], item["message"]) for item in run["items"]]
+
+
+# ---------- 摄像头实时画面 ----------
+
+
+def test_compile_validates_camera_view_actions() -> None:
+    """camera_view：提示文字必填；host 须为 IP/主机名（${} 模板放行到运行时解析）；留空 host 规范化去掉。"""
+    bad_cases = [
+        ([{"type": "camera_view"}], "actions[0].message 不能为空"),
+        ([{"type": "camera_view", "message": "看画面", "host": "bad host!"}], "actions[0].host 不是合法的 IP 或主机名"),
+        ([{"type": "camera_view", "message": "看画面", "host": 3}], "actions[0].host 必须是文本"),
+        ([{"type": "camera_view", "message": "看画面", "timeout_ms": 3600001}], "actions[0].timeout_ms 必须是 1~3600000"),
+    ]
+    for actions, fragment in bad_cases:
+        with pytest.raises(ScriptValidationError) as excinfo:
+            compile_script(v1_script([step("s1", "测试项", actions)]))
+        assert fragment in str(excinfo.value), f"{actions} 应报「{fragment}」，实际：{excinfo.value.errors}"
+    compiled = compile_script(v1_script([step("s1", "摄像头成像", [
+        {"type": "camera_view", "message": "  看画面  ", "host": "  ", "timeout_ms": ""},
+        {"type": "camera_view", "message": "看画面", "host": "${device_ip}", "timeout_ms": 120000},
+    ])]))
+    first, second = compiled["steps"][0]["actions"]
+    assert first == {"type": "camera_view", "message": "看画面"}
+    assert second == {"type": "camera_view", "message": "看画面", "host": "${device_ip}", "timeout_ms": 120000}
+
+
+def test_camera_view_pauses_run_until_operator_confirms(admin: TestClient) -> None:
+    """摄像头画面：运行停在弹窗上，仿真通讯项给出 mode=simulator；确认后继续，下一项的输入弹窗照常。"""
+    script_id = create_script(admin, v1_script([
+        step("cam", "摄像头成像", [
+            {"type": "camera_view", "message": "请观察摄像头实时画面：四角无虚焦、无污点"},
+            {"type": "input", "message": "画面是否合格", "variable": "judge_camera", "min": 0, "max": 1},
+        ]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0012")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "camera_view"
+    assert popup["mode"] == "simulator"  # 仿真通讯项没有真实摄像头
+    assert popup["message"] == "请观察摄像头实时画面：四角无虚焦、无污点"
+    assert respond(admin, run["id"], popup, "camera_view").status_code == 200
+    popup = next_popup(admin, run["id"], popup["id"])
+    assert popup["kind"] == "input"
+    assert respond(admin, run["id"], popup, "input", 1).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+    assert run["items"][0]["prints"][0] == {"label": "摄像头画面", "value": "请观察摄像头实时画面：四角无虚焦、无污点", "attempt": 1}
+    # 确认之后再点一次：交互已处理，409
+    assert respond(admin, run["id"], popup, "camera_view").status_code in {409, 422}
+
+
+def test_camera_view_timeout_fails_item(admin: TestClient) -> None:
+    """配了超时：员工没点确认，按“人工画面查看超时”判失败（弹窗自动消失）。"""
+    script_id = create_script(admin, v1_script([
+        step("cam", "摄像头成像", [{"type": "camera_view", "message": "请观察画面", "timeout_ms": 300}]),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0013")
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    assert run["items"][0]["status"] == "FAIL"
+    assert "人工画面查看超时" in run["items"][0]["message"] and "300 ms" in run["items"][0]["message"]
+    assert run["items"][1]["message"] == "前序测试失败，本项未执行"
+
+
+def test_camera_target_resolution(tmp_path, monkeypatch) -> None:
+    """设备地址解析：仿真→simulator；动作 host / tcp 配置 / UDP 发现依次兜底；解析不到 unavailable。"""
+    database = Database(tmp_path / "camera-target.db")
+    database.initialize()
+    ex = executor_module.TestExecutor(database)
+    action = {"type": "camera_view", "message": "看画面"}
+    # 内置 simulator 通讯项与 carvera 默认（transport=simulator）都没有真实摄像头
+    assert ex._camera_target(action, "simulator", {}) == {"host": "", "port": 0, "mode": "simulator"}
+    assert ex._camera_target(action, "carvera", {}) == {"host": "", "port": 0, "mode": "simulator"}
+
+    database.execute(
+        "UPDATE protocol_configs SET config_json = ? WHERE name = 'carvera'",
+        (json.dumps({"transport": "tcp", "host": "192.168.1.30"}),),
+    )
+    # tcp 通讯项的 host 兜底；动作里显式填的优先；${变量} 按运行变量渲染
+    assert ex._camera_target(action, "carvera", {}) == {"host": "192.168.1.30", "port": 82, "mode": "device"}
+    assert ex._camera_target({**action, "host": "10.1.2.3"}, "carvera", {})["host"] == "10.1.2.3"
+    assert ex._camera_target({**action, "host": "${device_ip}"}, "carvera", {"device_ip": "10.9.8.7"})["host"] == "10.9.8.7"
+
+    # 串口传输：配置里合并进来的默认 host（192.168.4.1）不能当真，走 UDP 发现兜底
+    database.execute(
+        "UPDATE protocol_configs SET config_json = ? WHERE name = 'carvera'",
+        (json.dumps({"transport": "serial", "port": "COM5", "host": "192.168.4.1"}),),
+    )
+    found = [{"name": "A1S-0001", "ip": "10.0.0.9", "port": 2222, "busy": False, "state": "Idle"}]
+    monkeypatch.setattr(executor_module, "discover_carvera_devices", lambda timeout_ms=3000: found)
+    assert ex._camera_target(action, "carvera", {}) == {"host": "10.0.0.9", "port": 82, "mode": "device"}
+    monkeypatch.setattr(executor_module, "discover_carvera_devices", lambda timeout_ms=3000: [])
+    assert ex._camera_target(action, "carvera", {}) == {"host": "", "port": 0, "mode": "unavailable"}
+    def _boom(timeout_ms: int = 3000):
+        raise RuntimeError("udp unavailable")
+    monkeypatch.setattr(executor_module, "discover_carvera_devices", _boom)
+    assert ex._camera_target(action, "carvera", {}) == {"host": "", "port": 0, "mode": "unavailable"}
+
+
+def test_camera_view_popup_carries_device_target(admin: TestClient) -> None:
+    """真实设备（carvera tcp 通讯项）上跑 camera_view：弹窗带上 host/port/mode，前端据此直连设备拉流。"""
+    app_module.database.execute(
+        "UPDATE protocol_configs SET config_json = ? WHERE name = 'carvera'",
+        (json.dumps({"transport": "tcp", "host": "192.168.1.30"}),),
+    )
+    carvera_step = {
+        **step("cam", "摄像头成像", [{"type": "camera_view", "message": "请观察画面"}]),
+        "protocol": "carvera",
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0014")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "camera_view"
+    assert popup["mode"] == "device"
+    assert popup["host"] == "192.168.1.30" and popup["port"] == 82
+    assert respond(admin, run["id"], popup, "camera_view").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]

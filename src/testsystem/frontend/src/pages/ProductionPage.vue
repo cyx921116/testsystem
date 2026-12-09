@@ -7,16 +7,18 @@ import { playFail, playPass, playTick } from "../lib/sound";
 import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "../lib/types";
 import { previewTestNodes } from "../flow/preview";
 import InteractionModal from "../components/InteractionModal.vue";
+import CameraLiveModal from "../components/CameraLiveModal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import NavIcon from "../components/NavIcon.vue";
-import { data, loadMasterData, loadScripts, loadStationSettings, rememberStation, savedStation } from "../stores/data";
+import { data, loadMasterData, loadScripts, loadStationSettings, rememberFlow, rememberStation, savedFlow, savedStation } from "../stores/data";
 import { modalStack, openReport } from "../stores/modals";
 import { toast, toastOnce } from "../stores/toast";
 
 /**
  * 生产测试执行台：产品/工站/流程三级索引 → 扫码绑定 → 开始测试 → 轮询结果。
- * 选择规则与旧版一致：候选流程为全部启用流程；工站候选来自主数据（含“不限工站”）；
- * 产品 + 工站精确匹配出测试流程。
+ * 候选流程为全部启用流程；工站候选来自主数据（含“不限工站”）；产品 + 工站精确匹配出候选流程。
+ * 一个工站可以绑定多个流程：候选有多条时默认选这台电脑上次在这个「产品 + 工站」下用的那条
+ * （savedFlow/rememberFlow），没有记忆才是第一条；流程下拉高亮提示，扫码前确认选对了。
  *
  * 操作动线：扫码框和“开始测试”在同一排，光标始终停在扫码框里；测完一台的结果用通栏大字横幅显示，
  * 焦点自动回到扫码框——直接扫下一台就行（扫到新 SN 会先把上一台的结果清掉）。
@@ -38,8 +40,13 @@ let pollToken = 0;
 const starting = ref(false);
 
 // 工位记忆（多工位并行）：选中工位变化即记住，下次打开这台电脑自动选中；
-// savedStation/rememberStation 在 stores/data 里（响应式镜像 + localStorage 持久化）
-watch(selectedStation, (value) => rememberStation(value || ""));
+// savedStation/rememberStation 在 stores/data 里（响应式镜像 + localStorage 持久化）。
+// 初始化确定三级选择期间（priming）不记：那段时间工位只是随数据到达的先后临时回退，不是操作员的选择，
+// 记下来会把这台电脑的工位记忆冲掉。
+let priming = true;
+watch(selectedStation, (value) => {
+  if (!priming) rememberStation(value || "");
+});
 
 // ---------- 索引候选 ----------
 
@@ -106,7 +113,12 @@ function ensureSelection() {
     selectedScriptId.value = null;
   }
   if (!matches.value.some((item) => item.id === selectedScriptId.value)) {
-    selectedScriptId.value = matches.value[0]?.id || null;
+    // 这台电脑在这个「产品 + 工站」下上次用的流程优先，其次候选里的第一条
+    const remembered = savedFlow(selectedProduct.value || "", selectedStation.value || "");
+    const preferred = matches.value.some((item) => item.id === remembered)
+      ? remembered
+      : (matches.value[0]?.id ?? null);
+    selectedScriptId.value = preferred;
   }
 }
 
@@ -128,6 +140,10 @@ function onStationChange() {
 
 function onFlowChange() {
   ensureSelection();
+  // 操作员明确选了流程：记住，下次在这个「产品 + 工站」下还是它（一个工站可以绑定多个流程）
+  if (selectedScriptId.value !== null) {
+    rememberFlow(selectedProduct.value || "", selectedStation.value || "", selectedScriptId.value);
+  }
   resetConsole();
 }
 
@@ -196,22 +212,34 @@ async function loadDashboard() {
   }
 }
 
-/** 加载流程列表并确定默认选中项：优先保持当前选中，其次绑定终端工站的流程，最后第一个启用流程。 */
-async function initScripts() {
-  await loadScripts();
+/**
+ * 加载流程列表并确定默认选中项：这台电脑的工位（记忆 > 工位策略的终端默认工站）下，
+ * 这台电脑上次用的流程优先，其次该工站绑定的第一条，最后第一条启用流程。
+ * 工位策略要先到（settingsReady），否则终端默认工站还看不到。
+ *
+ * 默认选择只在这里定，不“保留当前选中”：流程列表比主数据先回来时，ensureSelection 已经被触发过一次，
+ * 那次只是按列表顺序收敛出“第一个产品 + 不限工站 + 第一条流程”的临时值，不是谁选的；
+ * 当成已选中的流程保留下来，终端工站绑定的流程就永远轮不到。
+ */
+async function initScripts(settingsReady: Promise<unknown> = Promise.resolve()) {
+  await Promise.all([loadScripts(), settingsReady]);
   const list = candidates.value;
-  let script = list.find((item) => item.id === selectedScriptId.value);
-  if (!script) {
-    const station = data.settings?.station_id || "";
-    script = (selectedProduct.value && matches.value[0])
-      || list.find((item) => station && item.station_code === station)
-      || list[0]
-      || undefined;
-  }
+  const station = savedStation() || data.settings?.station_id || "";
+  // 没有终端工站（station 为空）时，“绑定的”就是不限工站的流程
+  const bound = list.filter((item) => (item.station_code || "") === station);
+  // 终端工站绑定了多个流程时，按「产品 + 工站」记住的那条认领，不按列表顺序随手取第一条
+  const script = bound.find((item) => savedFlow(item.product_model, station) === item.id)
+    || bound[0]
+    || list[0]
+    || undefined;
   selectedScriptId.value = script ? script.id : null;
   selectedProduct.value = script ? script.product_model : null;
   selectedStation.value = script ? (script.station_code || "") : "";
-  ensureSelection();
+  try {
+    ensureSelection();
+  } finally {
+    priming = false;
+  }
 }
 
 /** 把光标放回扫码框并选中已有内容：扫码枪打进来的字符直接替换掉上一台的 SN。 */
@@ -384,10 +412,12 @@ onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   // 先同步清空执行台再加载数据：避免加载期间操作员已扫码的 SN 被 resetConsole 覆盖
   stopPolling();
+  // 工位策略先于默认选择就绪：终端默认工站以它为准，不能看哪个请求先回来
+  const settingsReady = loadStationSettings().catch((error) => toast((error as Error).message, "error"));
   await Promise.all([
-    loadStationSettings().catch((error) => toast((error as Error).message, "error")),
+    settingsReady,
     loadMasterData(),
-    initScripts().catch((error) => toast((error as Error).message, "error")),
+    initScripts(settingsReady).catch((error) => toast((error as Error).message, "error")),
   ]);
   loadDashboard();
   // 恢复这台电脑上次用的工位：要在恢复活动运行之前做，恢复过滤按当前选中的工位来
@@ -444,11 +474,15 @@ onUnmounted(() => {
             <option v-for="code in stationOptions" :key="code" :value="code">{{ stationLabel(code) }}</option>
           </select>
         </div>
-        <div v-if="matches.length" class="field">
-          <label for="production-flow">测试流程</label>
+        <div v-if="matches.length" class="field flow-pick" :class="{ 'flow-pick-multi': matches.length > 1 }">
+          <label for="production-flow">
+            测试流程
+            <span v-if="matches.length > 1" class="flow-count">{{ matches.length }} 选 1</span>
+          </label>
           <select id="production-flow" v-model="selectedScriptId" :disabled="pickersDisabled" @change="onFlowChange">
             <option v-for="script in matches" :key="script.id" :value="script.id">{{ script.name }} · v{{ script.version }}</option>
           </select>
+          <small v-if="matches.length > 1">这个工站可跑 {{ matches.length }} 个流程，扫码前确认选对了</small>
         </div>
       </div>
 
@@ -602,12 +636,18 @@ onUnmounted(() => {
     </div>
     <!-- 流程里的人工确认/人工输入动作：运行停在这类动作上时弹窗等员工操作（必须操作才继续） -->
     <InteractionModal :run="run" @done="refreshRun" />
+    <!-- 流程里的摄像头实时画面动作：运行停在这类动作上时弹窗显示设备摄像头实时画面 -->
+    <CameraLiveModal :run="run" @done="refreshRun" />
   </div>
 </template>
 
 <style scoped>
 /* 结果横幅 + 扫码排之间留白；三级索引一行排开 */
 .pickers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 16px 18px 0; }
+/* 一个工站绑定多个流程：标签带“N 选 1”计数、下拉带提示描边，扫码前确认选对了 */
+.flow-pick label { display: flex; align-items: center; gap: 8px; }
+.flow-count { padding: 1px 7px; border-radius: 999px; color: var(--warning); background: var(--warning-soft); font-size: 10.5px; font-weight: 700; }
+.flow-pick-multi select { border-color: color-mix(in srgb, var(--warning) 55%, transparent); }
 
 /* 结果横幅：状态决定底色与图标；合格/不合格时左侧大字 */
 .result-banner {

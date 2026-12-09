@@ -207,6 +207,9 @@ CREATE TABLE IF NOT EXISTS reports (
     operator TEXT NOT NULL,
     script_name TEXT NOT NULL,
     script_version INTEGER NOT NULL,
+    -- 流程 ID：合格 / 复测按「SN + 流程」判定（一个工站可以绑定多个流程，同一台产品先后过几个流程互不影响）；
+    -- 早于这一列的报告由迁移从 report_json 的 script.id 回填
+    script_id INTEGER,
     status TEXT NOT NULL CHECK(status IN ('PASS', 'FAIL')),
     summary_json TEXT NOT NULL,
     report_json TEXT NOT NULL,
@@ -228,6 +231,7 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE INDEX IF NOT EXISTS idx_reports_finished ON reports(finished_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reports_mes ON reports(mes_status);
 CREATE INDEX IF NOT EXISTS idx_reports_sn ON reports(sn);
+-- idx_reports_sn_script（sn, script_id）在 initialize() 的补列迁移之后创建：老库的 reports 起初没有 script_id 列
 
 CREATE TABLE IF NOT EXISTS mes_upload_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -385,6 +389,9 @@ DEFAULT_MES_CONFIG = {
         "idempotencyKey": "${report_no}",
         "data": "${report}",
     },
+    # 合格 / 复测限制开关：开启时同一 SN 在同一流程上合格后禁止重复测试、正式报告数达到 1 + 复测上限禁止再测
+    # （按「SN + 流程」判定）；关闭后任何 SN 都可以用任意流程反复测试，不管之前是 PASS 还是 FAIL
+    "repeat_test_guard": {"enabled": True},
     "master_data": {
         "mode": "simulator",
         "simulator_enabled": True,
@@ -606,6 +613,23 @@ class Database:
             for name in ("deleted_at", "deleted_by"):
                 if name not in report_columns:
                     connection.execute(f"ALTER TABLE reports ADD COLUMN {name} TEXT")
+            # reports 补 script_id：合格 / 复测按「SN + 流程」判定，报告要能稳定归到流程上。
+            # 老数据从报告快照里的 script.id 回填（流程后来改过名也对得上；快照里没有流程 ID 的留空，不计入任何流程）
+            if "script_id" not in report_columns:
+                connection.execute("ALTER TABLE reports ADD COLUMN script_id INTEGER")
+                legacy_reports = connection.execute(
+                    "SELECT id, report_json FROM reports WHERE script_id IS NULL"
+                ).fetchall()
+                for legacy in legacy_reports:
+                    try:
+                        legacy_script_id = json.loads(legacy["report_json"]).get("script", {}).get("id")
+                    except (ValueError, AttributeError):
+                        legacy_script_id = None
+                    if isinstance(legacy_script_id, int) and not isinstance(legacy_script_id, bool):
+                        connection.execute(
+                            "UPDATE reports SET script_id = ? WHERE id = ?", (legacy_script_id, legacy["id"])
+                        )
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_reports_sn_script ON reports(sn, script_id)")
             # scripts 为工站绑定补 station_code 列；删除功能补 deleted_at 列（删除即隐藏，
             # 历史运行/报告引用的脚本 id 仍指向这一行，快照保证可复现）
             script_columns = {

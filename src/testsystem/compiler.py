@@ -37,8 +37,8 @@ SUPPORTED_PROTOCOLS = {
     "jlink",
     "carvera",
 }
-# 动作类型：收发/执行设备操作/变量赋值/文本提数/断言/延时/固件烧录/打印变量/人工确认/人工输入
-ACTION_TYPES = {"request", "send", "receive", "execute", "set", "extract", "assert", "sleep", "flash", "print", "confirm", "input"}
+# 动作类型：收发/执行设备操作/变量赋值/文本提数/断言/延时/固件烧录/打印变量/人工确认/人工输入/摄像头实时画面
+ACTION_TYPES = {"request", "send", "receive", "execute", "set", "extract", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view"}
 # 人工交互（confirm/input）超时上限：1 小时（等员工操作的等待不该受测试项 timeout_ms 那种短时限约束）
 INTERACTION_TIMEOUT_MAX_MS = 3600000
 #: “文本提数”存入变量的方式：auto 能转成数字的转数值、其余保持文本；number 必须是数值；text 一律保持文本
@@ -64,6 +64,8 @@ ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
 VARIABLE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # 工站编号：与 MES 主数据 code 同规则
 STATION_CODE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# 设备地址：IPv4 / 主机名（摄像头画面弹窗的 host 字段；含 ${} 模板的不在此校验）
+_HOST_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$")
 
 
 class ScriptValidationError(ValueError):
@@ -342,6 +344,17 @@ def _validate_action(action: Any, path: str, errors: list[str], protocol: Any = 
         _validate_interaction_common(action, path, errors)
     elif action_type == "input":
         _validate_input_action(action, path, errors)
+    elif action_type == "camera_view":
+        # 摄像头实时画面（弹窗）：运行到此处暂停并弹窗显示设备摄像头实时流，员工看画面后确认继续
+        _validate_interaction_common(action, path, errors)
+        host = action.get("host")
+        if host is None or (isinstance(host, str) and not host.strip()):
+            # 留空的设备地址去掉这个键：执行端按“键存在”才认填写的值，缺省走自动发现
+            action.pop("host", None)
+        elif not isinstance(host, str):
+            errors.append(f"{path}.host 必须是文本（设备 IP，留空则自动发现）")
+        elif "${" not in host and not _HOST_PATTERN.fullmatch(host.strip()):
+            errors.append(f"{path}.host 不是合法的 IP 或主机名")
     elif action_type == "print":
         # 打印变量：value 填 ${变量名} 或变量路径（也可是固定值）；label 为可选的显示名
         if action.get("value") is None or action.get("value") == "":

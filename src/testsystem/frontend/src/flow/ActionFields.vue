@@ -544,6 +544,24 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
   </template>
 
+  <template v-if="action.type === 'camera_view'">
+    <label class="pilot-field">
+      <span>弹窗提示文字</span>
+      <textarea rows="2" :value="String(action.message ?? '')" placeholder="如：请观察摄像头实时画面：四角无虚焦、无污点后点确认" @input="update({ message: inputValue($event) })" />
+      <small class="pilot-field-hint">运行到这一步时执行台弹窗显示设备摄像头实时画面并暂停，员工看完点「确认」才执行后面的动作；弹窗里也可以直接终止测试。文字里可以写 ${变量名} 显示当时的值。</small>
+    </label>
+    <label class="pilot-field">
+      <span>设备 IP（可选）</span>
+      <input :value="String(action.host ?? '')" placeholder="留空 = 自动发现（通讯项 WiFi 地址 → 局域网广播）" spellcheck="false" autocomplete="off" @input="update({ host: inputValue($event) })">
+      <small class="pilot-field-hint">摄像头画面走设备的 WiFi 通道（ws://IP:82/ws_video），与本测试项的串口/仿真通讯互不影响。通讯项是内置仿真或取不到 IP 时，弹窗显示占位画面/提示，不会卡住流程。</small>
+    </label>
+    <label class="pilot-field">
+      <span>超时 ms（可选）</span>
+      <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
+      <small class="pilot-field-hint">配置后员工超时未确认，本测试项按失败处理；等待时间不计入测试项自身的超时限制。</small>
+    </label>
+  </template>
+
   <template v-if="action.type === 'flash'">
     <label class="pilot-field">
       <span>固件</span>

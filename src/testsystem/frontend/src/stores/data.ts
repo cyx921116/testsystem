@@ -58,6 +58,34 @@ export function rememberStation(code: string) {
 // 模块加载时把持久化的记忆灌进响应式镜像
 data.rememberedStation = savedStation();
 
+// ---------- 流程记忆（一个工站可以绑定多个流程） ----------
+// 同一「产品 + 工站」下有多个流程时，记住这台电脑上次选用的那个，下次自动选中；只影响默认值，随时可以切换。
+// 键是「产品型号|工站编号」，值是流程 ID，整份存一个 localStorage 键。
+const FLOW_MEMORY_KEY = "pilot.flow";
+
+function flowMemory(): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(FLOW_MEMORY_KEY) || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 这台电脑在某个「产品 + 工站」下上次选用的流程 ID；没选过或存的那条已读不出来返回 null。 */
+export function savedFlow(product: string, station: string): number | null {
+  const id = flowMemory()[`${product}|${station}`];
+  return typeof id === "number" ? id : null;
+}
+
+export function rememberFlow(product: string, station: string, scriptId: number) {
+  try {
+    window.localStorage.setItem(FLOW_MEMORY_KEY, JSON.stringify({ ...flowMemory(), [`${product}|${station}`]: scriptId }));
+  } catch {
+    /* 存不进去就算了：只是失去“下次自动选中”的便利 */
+  }
+}
+
 export async function loadScripts() {
   data.scripts = await api<ScriptInfo[]>("/api/scripts");
 }

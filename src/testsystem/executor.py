@@ -33,7 +33,7 @@ from .flasher import (
     resolve_flasher_profile,
     with_serial_port,
 )
-from .protocols import BaseProtocol, ProtocolError, create_protocol
+from .protocols import BaseProtocol, ProtocolError, create_protocol, discover_carvera_devices
 from .utils import json_dumps, log_exception, new_id, render_template, resolve_path, resolve_value, utc_now
 
 
@@ -140,6 +140,10 @@ def _sleep(seconds: float, cancel: Callable[[], bool] | None = None) -> None:
 PRINT_MAX_CHARS = 4000
 #: 调试结束后仍保留最终调试状态（变量快照、打印输出）的运行个数，超出淘汰最早的
 DEBUG_HISTORY_LIMIT = 32
+# 人工交互超时文案的动词：按动作类型给“人工确认/人工输入/人工画面查看超时”
+_KIND_VERBS = {"confirm": "确认", "input": "输入", "camera_view": "画面查看"}
+# 设备摄像头实时流的固定端口与 WebSocket 路径：A1S 主板（ESP32 模块）固件写死的常量
+CAMERA_PORT = 82
 # ${...} 占位符：与 utils.render_template 的模板语法一致
 _PLACEHOLDER = re.compile(r"\$\{([^{}]+)\}")
 
@@ -628,13 +632,15 @@ class TestExecutor:
         attempt: int,
         cancel: Callable[[], bool] | None,
         timing: dict[str, int] | None,
+        extra: dict[str, Any] | None = None,
     ) -> tuple[Any, int]:
-        """执行 confirm/input 动作：登记交互 → 阻塞等员工操作 → 超时/终止/成功三分支。
+        """执行 confirm/input/camera_view 动作：登记交互 → 阻塞等员工操作 → 超时/终止/成功三分支。
 
         返回（动作产出, 等待毫秒数）：等待时间由调用方从测试项 timeout_ms 预算里扣除，
         并累加进 timing["paused_ms"]（重试也累计，落库耗时里扣除）——否则员工多等几分钟，
         就把配置了几秒时限的测试项判超时了。动作产出：input 为员工输入的数值（显示在测试项
-        “实际值”里）；confirm 只是暂停，没有产出（None）。
+        “实际值”里）；confirm/camera_view 只是暂停，没有产出（None）。
+        extra（可选）并入交互描述带给前端（camera_view 的 host/port/mode 等）。
         """
         run_id = str(context.get("run_id", ""))
         kind = action["type"]
@@ -656,6 +662,8 @@ class TestExecutor:
             "timeout_ms": int(timeout_ms) if has_timeout else None,
             "created_at": utc_now(),
         }
+        if extra:
+            request.update(extra)
         interaction = _Interaction(request)
         with self._interaction_lock:
             if run_id in self.aborted_runs:
@@ -673,7 +681,7 @@ class TestExecutor:
                     raise RunCancelled("执行已被停止")
                 if deadline is not None and time.monotonic() >= deadline:
                     raise StepFailure(
-                        f"人工{'确认' if kind == 'confirm' else '输入'}超时（{int(timeout_ms)} ms 内无操作）"
+                        f"人工{_KIND_VERBS.get(kind, kind)}超时（{int(timeout_ms)} ms 内无操作）"
                     )
             with self._interaction_lock:
                 command, interaction.command = interaction.command, None
@@ -684,9 +692,10 @@ class TestExecutor:
                 # 一处终止全部终止：并行分支里的其他弹窗也被唤醒，运行不再卡在等待上
                 self._abort_interactions(run_id, except_id=interaction_id)
                 raise RunAborted("操作员终止了测试")
-            if kind == "confirm":
+            if kind in {"confirm", "camera_view"}:
                 if prints is not None:
-                    prints.append({"label": "人工确认", "value": request["message"][:64], "attempt": attempt})
+                    label = "人工确认" if kind == "confirm" else "摄像头画面"
+                    prints.append({"label": label, "value": request["message"][:64], "attempt": attempt})
             else:
                 # input：数值已由 interaction_response 按配置范围校验过，这里直接写入上下文
                 context[action["variable"]] = payload
@@ -737,6 +746,46 @@ class TestExecutor:
         if hasattr(protocol, "set_context"):
             protocol.set_context(context)
         return protocol
+
+    def _comm_config(self, name: str) -> tuple[str, dict[str, Any]]:
+        """读通讯项的协议类型与配置字典（不创建连接）：摄像头画面据此判断是不是仿真、取已填的设备 IP。"""
+        row = self.db.one("SELECT protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
+        try:
+            config = json.loads(row["config_json"]) if row is not None else {}
+        except (TypeError, ValueError):
+            config = {}
+        protocol_type = str(row["protocol"]) if row is not None else ""
+        return protocol_type, config
+
+    def _camera_target(self, action: dict[str, Any], comm_name: str, context: dict[str, Any]) -> dict[str, Any]:
+        """解析摄像头画面弹窗要连的设备地址，返回 {host, port, mode} 随交互描述带给前端。
+
+        顺序：动作 host（支持 ${变量}）→ 通讯项配置里已填的 host（tcp 传输）→ UDP 广播发现。
+        mode：device=前端直连设备 ws_video 拉流；simulator=仿真传输（无真实摄像头，前端显示
+        占位画面）；unavailable=取不到 IP（设备没联网 WiFi）。解析不到不报错——摄像头只是
+        辅助判定，取不到 IP 也要弹窗让人工目视，不能拦住整个测试项。
+        """
+        protocol_type, config = self._comm_config(comm_name)
+        transport = str(config.get("transport") or "")
+        if transport == "simulator" or protocol_type == "simulator":
+            return {"host": "", "port": 0, "mode": "simulator"}
+        host = ""
+        raw_host = action.get("host")
+        if isinstance(raw_host, str) and raw_host.strip():
+            host = str(render_template(raw_host, context)).strip()
+        if not host and transport == "tcp":
+            # 只认 tcp 传输显式填的地址：串口传输的配置里可能残留合并默认值（192.168.4.1），不能当真
+            host = str(config.get("host") or "").strip()
+        if not host:
+            try:
+                devices = discover_carvera_devices(3000)
+            except Exception:
+                devices = []
+            if devices:
+                host = str(devices[0].get("ip") or "").strip()
+        if not host:
+            return {"host": "", "port": 0, "mode": "unavailable"}
+        return {"host": host, "port": CAMERA_PORT, "mode": "device"}
 
     def _flasher(self, cache: dict[str, Any], profile: str = "", serial_port: str = "") -> Any:
         """取本次运行的烧录器：按 flash 动作指定的烧录通道名懒创建并缓存。
@@ -909,16 +958,20 @@ class TestExecutor:
                     )
                 _sleep(duration_ms / 1000, cancel)
                 continue
-            if action_type in {"confirm", "input"}:
-                # 人工交互：登记弹窗 → 阻塞等员工确认/输入。等待时长不占测试项时限（从预算里扣除），
+            if action_type in {"confirm", "input", "camera_view"}:
+                # 人工交互：登记弹窗 → 阻塞等员工确认/输入/看画面确认。等待时长不占测试项时限（从预算里扣除），
                 # 同时经 timing 累计给调用方，从落库的测试项耗时里扣除
+                extra: dict[str, Any] | None = None
+                if action_type == "camera_view":
+                    # 摄像头实时画面：解析设备地址随交互描述带给前端弹窗（失败不拦截测试项，前端提示人工目视）
+                    extra = self._camera_target(action, str(step.get("comm") or step["protocol"]), context)
                 value, waited_ms = self._wait_interaction(
-                    action, context, item_path, output, attempt, cancel, timing,
+                    action, context, item_path, output, attempt, cancel, timing, extra,
                 )
                 paused_ms += waited_ms
                 if action_type == "input":
                     # 输入的数值就是这一项的“实测值”（报告里能对照仪表读数）；
-                    # confirm 只是暂停，不改变任何变量与最后值
+                    # confirm/camera_view 只是暂停，不改变任何变量与最后值
                     last_value = value
                     context["last_response"] = value
                 if action.get("send_data"):
@@ -1365,11 +1418,11 @@ class TestExecutor:
                 (finished_at, run["sn"]),
             )
             # 失败报告不再删除：每次测试（含每次复测）都会生成一份独立报告永久留档，
-            # 并各自等待上传 MES，保证失败追溯数据完整。
+            # 并各自等待上传 MES，保证失败追溯数据完整。script_id 让合格 / 复测能按「SN + 流程」判定。
             connection.execute(
                 "INSERT INTO reports(id, report_no, sn, run_id, product_model, station, operator, script_name, "
-                "script_version, status, summary_json, report_json, started_at, finished_at, duration_ms) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "script_version, script_id, status, summary_json, report_json, started_at, finished_at, duration_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     report_id,
                     report_no,
@@ -1380,6 +1433,7 @@ class TestExecutor:
                     run["operator"],
                     report["script"]["name"],
                     run["script_version"],
+                    run["script_id"],
                     status,
                     json_dumps(summary),
                     json_dumps(report),

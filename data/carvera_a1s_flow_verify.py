@@ -132,6 +132,11 @@ def answer_loop(executor: TestExecutor, run_id: str, message_map: list[tuple[str
                 executor.interaction_response(run_id, item["id"], "confirm", None)
                 print(f"[弹窗] 确认：{message[:60]}")
                 continue
+            if kind == "camera_view":
+                # 摄像头画面弹窗：仿真通讯项没有真实摄像头，直接确认（真机上操作员看完画面再点）
+                executor.interaction_response(run_id, item["id"], "camera_view", None)
+                print(f"[弹窗] 摄像头画面确认：{message[:60]}")
+                continue
             variable = next((name for prefix, name in message_map if message.startswith(prefix)), "")
             value = default_answer(variable) if variable else 1.0
             result, detail = executor.interaction_response(run_id, item["id"], "input", value)

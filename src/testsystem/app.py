@@ -490,8 +490,11 @@ def _script(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _validate_script_binding(definition: dict[str, Any], exclude_id: int | None = None) -> str:
-    """校验脚本绑定：产品/工站必须来自主数据（主数据非空时）；绑定了工站的流程同产品同工站唯一。"""
+def _validate_script_binding(definition: dict[str, Any]) -> str:
+    """校验脚本绑定：产品/工站必须来自主数据（主数据非空时）；返回规范化后的工站编号。
+
+    同一个工站可以绑定多个流程（同产品的也可以）：执行台按「产品 + 工站」列出全部候选，由操作员选用哪个。
+    """
     product_model = definition["product_model"]
     station_code = str(definition.get("station_code", "")).strip()
     if database.one("SELECT 1 FROM mes_products LIMIT 1"):
@@ -506,16 +509,6 @@ def _validate_script_binding(definition: dict[str, Any], exclude_id: int | None 
             raise HTTPException(422, f"工站 {station_code} 不在工站主数据中，请先在 MES 页同步或本地添加")
         if not station["enabled"]:
             raise HTTPException(422, f"工站 {station_code} 已停用，不能绑定新流程")
-    if station_code:
-        conflict = database.one(
-            "SELECT id, name FROM scripts WHERE product_model = ? AND station_code = ? "
-            "AND enabled = 1 AND id != ?",
-            (product_model, station_code, exclude_id or -1),
-        )
-        if conflict:
-            raise HTTPException(
-                409, f"产品 {product_model} 在工站 {station_code} 下已有启用流程「{conflict['name']}」(ID {conflict['id']})"
-            )
     return station_code
 
 
@@ -564,10 +557,25 @@ def _effective_max_parallel() -> int:
     return int(database.setting("max_parallel_tests", DEFAULT_SETTINGS["max_parallel_tests"]))
 
 
-# 复测次数按“有效的正式报告”累计（每个 SN 跨全部流程）：一次测试对应一份报告；
-# 服务重启被打断、报告生成失败的运行没有报告，不算这台产品的测试次数；进了回收站的报告也不算。
-_ATTEMPTS_SQL = "SELECT COUNT(*) AS count FROM reports WHERE sn = ? AND deleted_at IS NULL"
-_PASSED_SQL = "SELECT 1 FROM reports WHERE sn = ? AND status = 'PASS' AND deleted_at IS NULL LIMIT 1"
+# 复测次数按“有效的正式报告”累计，口径是「SN + 流程」：同一台产品先后过几个流程（一个工站可以绑定多个流程）
+# 互不影响，同一流程合格后仍禁止重复测。一次测试对应一份报告；服务重启被打断、报告生成失败的运行没有报告，
+# 不算这台产品的测试次数；进了回收站的报告也不算。script_id 为空的老报告（快照里没有流程 ID）不计入任何流程。
+_ATTEMPTS_SQL = (
+    "SELECT COUNT(*) AS count FROM reports WHERE sn = ? AND script_id = ? AND deleted_at IS NULL"
+)
+_PASSED_SQL = (
+    "SELECT 1 FROM reports WHERE sn = ? AND script_id = ? AND status = 'PASS' AND deleted_at IS NULL LIMIT 1"
+)
+
+
+def _repeat_test_guard() -> bool:
+    """合格 / 复测限制开关（MES 配置 repeat_test_guard.enabled，缺省开启）。
+
+    开启：同一 SN 在同一流程上已有 PASS 报告禁止再测，正式报告数达到 1 + 复测上限禁止再测；
+    关闭：任何 SN 都可以用任意流程反复测试，不管之前是 PASS 还是 FAIL（每次照常生成报告并上传 MES）。
+    """
+    guard = (database.setting("mes", DEFAULT_MES_CONFIG) or {}).get("repeat_test_guard")
+    return not (isinstance(guard, dict) and guard.get("enabled") is False)
 
 
 def _flow_comm_names(definition: dict[str, Any]) -> list[str]:
@@ -773,7 +781,7 @@ def _report_list_item(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _validate_mes_config(config: dict[str, Any]) -> None:
-    """保存 MES 配置前的整体校验：地址/方法/超时/报文模式/主数据段逐项检查。"""
+    """保存 MES 配置前的整体校验：地址/方法/超时/报文模式/复测开关/主数据段逐项检查。"""
     if not str(config.get("endpoint", "")).startswith(("http://", "https://")):
         raise HTTPException(422, "MES 地址必须是 HTTP/HTTPS URL")
     if str(config.get("method", "POST")).upper() not in {"POST", "PUT", "PATCH"}:
@@ -789,6 +797,12 @@ def _validate_mes_config(config: dict[str, Any]) -> None:
     timeout = config.get("timeout_seconds", 10)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 120:
         raise HTTPException(422, "MES 超时时间必须为 1~120 秒")
+    guard = config.get("repeat_test_guard")
+    if guard is not None:
+        if not isinstance(guard, dict):
+            raise HTTPException(422, "repeat_test_guard 必须是 JSON 对象")
+        if not isinstance(guard.get("enabled", True), bool):
+            raise HTTPException(422, "repeat_test_guard.enabled 必须是布尔值")
     master = config.get("master_data")
     if master is None:
         return
@@ -986,7 +1000,7 @@ def update_script(script_id: int, payload: ScriptPayload) -> dict[str, Any]:
         definition = compile_script(payload.definition, _comm_item_types())
     except ScriptValidationError as exc:
         raise HTTPException(422, {"message": "脚本校验失败", "errors": exc.errors}) from exc
-    station_code = _validate_script_binding(definition, exclude_id=script_id)
+    station_code = _validate_script_binding(definition)
     database.execute(
         "UPDATE scripts SET name = ?, product_model = ?, station_code = ?, version = version + 1, enabled = 1, "
         "definition_json = ?, updated_at = ? WHERE id = ?",
@@ -1983,7 +1997,7 @@ def save_settings(payload: SettingsPayload) -> dict[str, Any]:
 
 @app.get("/api/mes/config")
 def get_mes_config() -> dict[str, Any]:
-    """读取 MES 配置（报告上传 + master_data 主数据段）。"""
+    """读取 MES 配置（报告上传 + 复测开关 repeat_test_guard + master_data 主数据段）。"""
     return database.setting("mes", DEFAULT_MES_CONFIG)
 
 
@@ -2133,15 +2147,16 @@ def delete_master_station(code: str) -> dict[str, str]:
 def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
     """扫码预检：判定该 SN 是否允许（复）测。
 
-    判定规则（对所有测试流程统一生效）：
+    判定规则（第 2、3 条按「SN + 流程」判定，可由 MES 配置里的 repeat_test_guard 开关整体关闭）：
     1. SN 已绑定了别的产品型号 → 拒绝（换用对应产品的流程，或由管理员处理）；绑定只在首次扫码时建立，
        不会被后来的扫码改写；
-    2. 已存在 PASS 报告 → 禁止重复测试；
-    3. 已完成次数（按 SN 跨全部流程累计的正式报告数）达到 1 + 生效复测上限 → 禁止再测；
+    2. 本流程已有 PASS 报告 → 禁止重复测试（同一台产品可以接着测别的流程）；
+    3. 本流程已完成次数（该 SN 在本流程下的正式报告数）达到 1 + 生效复测上限 → 禁止再测；
        失败数据全部保留，不会因复测被清除；
     4. 本工位有正在执行的测试 → 提示等待；工位被暂停的单步调试占着时同样不能开始（提示里说明是谁占的，
        但不把它当作活动运行交给执行台恢复——调试运行不属于执行台）；
     5. 流程要用的串口/设备正被老化通道、手动控制占用 → 提示先停止。
+    开关关闭时第 2、3 条不拦截：任何 SN 都可以用任意流程反复测试，不管之前是 PASS 还是 FAIL。
     """
     user = request.state.user
     if user["role"] != "admin" and "production" not in user["features"]:
@@ -2165,12 +2180,15 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
                 "ON CONFLICT(sn) DO NOTHING",
                 (sn, script["product_model"], now),
             )
-    passed = database.one(_PASSED_SQL, (sn,))
-    # 最新一份报告仅用于前端展示“查看已有报告”，不再作为能否复测的依据
+    # 合格 / 复测限制按「SN + 流程」判定；开关关闭时这两条不拦截，次数照常统计给执行台显示
+    guard = _repeat_test_guard()
+    passed = database.one(_PASSED_SQL, (sn, script["id"])) if guard else None
+    # 最新一份报告仅用于前端展示“查看已有报告”，不再作为能否复测的依据；
+    # 和上面两条一样只看本流程的：判定按「SN + 流程」，链接指到别的流程的报告会让人以为本流程测过
     latest_report = database.one(
-        "SELECT id, report_no, status FROM reports WHERE sn = ? AND deleted_at IS NULL "
+        "SELECT id, report_no, status FROM reports WHERE sn = ? AND script_id = ? AND deleted_at IS NULL "
         "ORDER BY finished_at DESC, rowid DESC LIMIT 1",
-        (sn,),
+        (sn, script["id"]),
     )
     station = _effective_station(payload.station)
     active = database.one(
@@ -2186,9 +2204,9 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
     sn_running = database.one(
         "SELECT station FROM test_runs WHERE status = 'RUNNING' AND sn = ? AND station != ?", (sn, station)
     )
-    max_retests = _effective_max_retests(script)
-    max_attempts = 1 + max_retests
-    attempts = database.one(_ATTEMPTS_SQL, (sn,))["count"]
+    attempts = database.one(_ATTEMPTS_SQL, (sn, script["id"]))["count"]
+    # 限制关闭时上限不生效：max_attempts 回 0（执行台据此不显示“第 x/y 次”）
+    max_attempts = 1 + _effective_max_retests(script) if guard else 0
     conflict = _flow_resource_conflict(json.loads(script["definition_json"]))
     # 多工位并行上限：全部工位的 RUNNING 总数达到工位策略上限时不能再开新测试
     max_parallel = _effective_max_parallel()
@@ -2198,7 +2216,7 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
         "sn": sn,
         "product_model": script["product_model"],
         "can_start": (
-            passed is None and attempts < max_attempts and active is None and debug_active is None
+            passed is None and (not guard or attempts < max_attempts) and active is None and debug_active is None
             and sn_running is None and not binding_conflict and not conflict and not at_parallel_cap
         ),
         "report": dict(latest_report) if latest_report else None,
@@ -2213,9 +2231,9 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
             "请改用对应产品的流程测试（绑定不会因扫码被改写，需要改绑请联系管理员）"
         )
     elif passed is not None:
-        result["message"] = "该 SN 已测试合格，禁止重复测试"
-    elif attempts >= max_attempts:
-        result["message"] = f"该 SN 复测次数已用完（已测 {attempts}/{max_attempts} 次），禁止重复测试"
+        result["message"] = "该 SN 在本流程已测试合格，禁止重复测试"
+    elif guard and attempts >= max_attempts:
+        result["message"] = f"该 SN 在本流程复测次数已用完（已测 {attempts}/{max_attempts} 次），禁止重复测试"
     elif active:
         result["message"] = f"工位正在测试 {active['sn']}，请等待完成"
     elif debug_active:
@@ -2232,8 +2250,10 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
             f"已达最大并行测试数（{running_count}/{max_parallel}）：等一台测完再开始，"
             "或让管理员在系统设置→工位策略里调高上限"
         )
+    elif attempts > 0 and not guard:
+        result["message"] = f"合格与复测限制已关闭：该 SN 在本流程已测过 {attempts} 次，可以继续测试"
     elif attempts > 0:
-        result["message"] = f"该 SN 上次测试失败，允许复测（第 {attempts + 1}/{max_attempts} 次）"
+        result["message"] = f"该 SN 在本流程上次测试失败，允许复测（第 {attempts + 1}/{max_attempts} 次）"
     return result
 
 
@@ -2282,17 +2302,20 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     try:
         with database.transaction() as connection:
             # 与扫码预检相同的规则在事务内复检，防止并发请求绕过限制：
-            # 1) 已有 PASS 报告禁止再测；2) 跨全部流程累计的正式报告数达到上限禁止再测；
+            # 1) 本流程已有 PASS 报告禁止再测；2) 本流程的正式报告数达到上限禁止再测（按「SN + 流程」，
+            #    MES 配置的 repeat_test_guard 开关关闭时这两条不拦截）；
             # 3) 同工位已有 RUNNING 禁止再测；4) 全部工位 RUNNING 总数达到并行上限禁止再测；
             # 5) 已有调试运行在进行时禁止再开调试。
             # 调试运行跳过前两条限制（开发联调不消耗复测次数），其余限制仍然生效。
-            if not debug_run:
-                if connection.execute(_PASSED_SQL, (sn,)).fetchone():
-                    raise HTTPException(409, "该 SN 已测试合格，禁止重复测试")
+            if not debug_run and _repeat_test_guard():
+                if connection.execute(_PASSED_SQL, (sn, script["id"])).fetchone():
+                    raise HTTPException(409, "该 SN 在本流程已测试合格，禁止重复测试")
                 max_attempts = 1 + _effective_max_retests(script)
-                attempts = connection.execute(_ATTEMPTS_SQL, (sn,)).fetchone()["count"]
+                attempts = connection.execute(_ATTEMPTS_SQL, (sn, script["id"])).fetchone()["count"]
                 if attempts >= max_attempts:
-                    raise HTTPException(409, f"该 SN 复测次数已用完（已测 {attempts}/{max_attempts} 次），禁止重复测试")
+                    raise HTTPException(
+                        409, f"该 SN 在本流程复测次数已用完（已测 {attempts}/{max_attempts} 次），禁止重复测试"
+                    )
             blocking = connection.execute(
                 "SELECT sn, debug FROM test_runs WHERE station = ? AND status = 'RUNNING'", (station,)
             ).fetchone()
@@ -2441,10 +2464,10 @@ def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Reques
 
 
 class InteractionPayload(BaseModel):
-    """人工交互受理请求体：confirm 确认继续 / input 提交输入值 / abort 终止测试。"""
+    """人工交互受理请求体：confirm 确认继续 / input 提交输入值 / camera_view 看完摄像头画面确认 / abort 终止测试。"""
 
     interaction_id: str = Field(min_length=1, max_length=128)
-    action: str = Field(pattern="^(confirm|input|abort)$")
+    action: str = Field(pattern="^(confirm|input|camera_view|abort)$")
     # input 时为员工输入的数值（整数保持整数：填 5 下发就是 5，不是 5.0）；confirm/abort 不带。
     # 严格类型：只认 JSON 数字，文本 "12.5" 这类不替员工猜着转换
     value: StrictInt | StrictFloat | None = None

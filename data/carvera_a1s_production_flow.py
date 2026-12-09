@@ -1274,6 +1274,11 @@ FLOW = {
             "on_fail": "continue",
             "actions": [
                 {
+                    "type": "camera_view",
+                    "message": "请观察摄像头实时画面：四角无虚焦、无污点后点确认",
+                    "timeout_ms": 120000,
+                },
+                {
                     "type": "input", "variable": "judge_camera",
                     "message": "查看摄像头画面：四角无虚焦、无污点？（1=是，0=否）", "min": 0, "max": 1,
                 },
@@ -1294,6 +1299,11 @@ FLOW = {
             "on_fail": "continue",
             "actions": [
                 {"type": "confirm", "message": "标定板固定在锚点 1 位置，点继续执行 VCalStart"},
+                {
+                    "type": "camera_view",
+                    "message": "请观察摄像头实时画面：确认标定板识别与对位正常，VCal 结束（MDI 显示 success/fail）后点确认",
+                    "timeout_ms": 300000,
+                },
                 {
                     "type": "input", "variable": "judge_vcal",
                     "message": "VCalStart 显示 success？（失败已排查并重试成功也算，1=是，0=否）", "min": 0, "max": 1,

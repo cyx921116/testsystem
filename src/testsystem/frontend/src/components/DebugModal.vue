@@ -8,6 +8,7 @@ import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 import AppModal from "../components/AppModal.vue";
 import InteractionModal from "../components/InteractionModal.vue";
+import CameraLiveModal from "../components/CameraLiveModal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
 /** 流程单步调试：断点勾选 → 开始（不生成报告、不计复测次数）→ 单步/继续/中止。 */
@@ -312,6 +313,8 @@ onUnmounted(() => {
   </AppModal>
   <!-- 调试运行走到人工确认/人工输入动作：同样弹窗等操作（叠在调试窗口上面），处理完立刻刷新一次 -->
   <InteractionModal :run="run" @done="poll" />
+  <!-- 调试运行走到摄像头实时画面动作：弹窗显示设备摄像头实时画面，确认后立刻刷新一次 -->
+  <CameraLiveModal :run="run" @done="poll" />
 </template>
 
 <style scoped>

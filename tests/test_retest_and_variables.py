@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 
@@ -162,35 +163,122 @@ def failing_definition(name: str, max_retests: int | None = None) -> dict:
     return definition
 
 
-def test_retest_limit_counts_across_all_scripts(isolated_api: Database) -> None:
-    """复测次数按 SN 跨全部测试流程累计：换流程不能绕过失败次数限制。"""
+def _station_settings(client: TestClient, max_retests: int) -> None:
+    settings = client.get("/api/settings").json()
+    saved = client.put("/api/settings", json={
+        "station_id": "STATION-01", "operator": "OP-001",
+        "sn_pattern": settings["sn_pattern"], "auto_upload": False, "max_retests": max_retests,
+    })
+    assert saved.status_code == 200, saved.text
+
+
+def passing_definition(name: str) -> dict:
+    """必然通过的流程定义（与 failing_definition 同一个产品型号）。"""
+    return simple_script(name, [{"type": "assert", "actual": "1", "operator": "equals", "expected": "1"}])
+
+
+def test_retest_limit_is_per_script(isolated_api: Database) -> None:
+    """复测次数按「SN + 流程」累计：一个工站可以绑定多个流程，各流程的复测次数各算各的。"""
     admin = TestClient(app_module.app)
     login(admin, "admin", "admin123")
-    settings = admin.get("/api/settings").json()
-    admin.put("/api/settings", json={
-        "station_id": "STATION-01", "operator": "OP-001",
-        "sn_pattern": settings["sn_pattern"], "auto_upload": False, "max_retests": 1,
-    })
+    _station_settings(admin, 1)
     script_a = admin.post("/api/scripts", json={"definition": failing_definition("流程A")}).json()["id"]
     script_b = admin.post("/api/scripts", json={"definition": failing_definition("流程B")}).json()["id"]
 
     sn = "SN-CROSS-0001"
     assert run_to_completion(admin, script_a, sn)["status"] == "FAIL"
 
-    # 换另一个流程扫码：次数应累计为第 2 次（上限 = 1 次初测 + 1 次复测）
+    # 换另一个流程扫码：次数从第 1 次重新算，不继承流程 A 的失败次数（上限 = 1 次初测 + 1 次复测）
     scan = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_b}).json()
     assert scan["can_start"] is True
-    assert scan["attempt"] == 2
-    assert scan["max_attempts"] == 2
+    assert (scan["attempt"], scan["max_attempts"]) == (1, 2)
     assert run_to_completion(admin, script_b, sn)["status"] == "FAIL"
 
-    # 两个流程各失败一次后，任何流程都不能再测该 SN
+    # 流程 A 只算自己的一次失败：还有一次复测机会，流程 B 的次数不计进来
+    scan = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_a}).json()
+    assert scan["can_start"] is True and scan["attempt"] == 2
+    assert run_to_completion(admin, script_a, sn)["status"] == "FAIL"
+
+    # 流程 A 的次数用完：A 不能再测，B 仍有自己的复测机会
     scan = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_a}).json()
     assert scan["can_start"] is False
     assert "复测次数已用完" in scan["message"]
-    assert admin.post("/api/test-runs", json={"sn": sn, "script_id": script_b}).status_code == 409
-    # 两份失败报告全部保留
-    assert len(admin.get(f"/api/reports?sn={sn}").json()["items"]) == 2
+    assert admin.post("/api/test-runs", json={"sn": sn, "script_id": script_a}).status_code == 409
+    assert admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_b}).json()["can_start"] is True
+    # 三份失败报告全部保留
+    assert len(admin.get(f"/api/reports?sn={sn}").json()["items"]) == 3
+
+
+def test_pass_is_judged_per_script(isolated_api: Database) -> None:
+    """合格按「SN + 流程」判定：一个流程合格后同一台产品仍可以接着测别的流程，同一个流程不能重复测。"""
+    admin = TestClient(app_module.app)
+    login(admin, "admin", "admin123")
+    functional = admin.post("/api/scripts", json={"definition": passing_definition("功能测试")}).json()["id"]
+    fatigue = admin.post("/api/scripts", json={"definition": failing_definition("疲劳测试")}).json()["id"]
+
+    sn = "SN-FLOW-0001"
+    functional_report_id = run_to_completion(admin, functional, sn)["report_id"]
+    assert admin.get(f"/api/reports/{functional_report_id}").json()["status"] == "PASS"
+
+    # 同一个流程：已合格，禁止重复测试；“查看已有报告”指向本流程这份合格报告
+    scan = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": functional}).json()
+    assert scan["can_start"] is False and "已测试合格" in scan["message"]
+    assert (scan["report"]["id"], scan["report"]["status"]) == (functional_report_id, "PASS")
+    assert admin.post("/api/test-runs", json={"sn": sn, "script_id": functional}).status_code == 409
+
+    # 另一个流程：不受功能测试合格的影响，扫码与开始测试都放行，次数也是从第 1 次算；
+    # “查看已有报告”同样只看本流程：功能测试的报告不会挂到疲劳测试的扫码结果上
+    scan = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": fatigue}).json()
+    assert scan["can_start"] is True and scan["attempt"] == 1 and scan["report"] is None
+    fatigue_run = run_to_completion(admin, fatigue, sn)
+    assert fatigue_run["status"] == "FAIL"
+    scan = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": fatigue}).json()
+    assert scan["can_start"] is True and scan["report"]["id"] == fatigue_run["report_id"]
+    # 报告按流程 ID 归属：合格 / 复测判定靠它区分“同一台产品的不同流程”
+    rows = isolated_api.all("SELECT script_id, status FROM reports WHERE sn = ? ORDER BY finished_at", (sn,))
+    assert [(row["script_id"], row["status"]) for row in rows] == [(functional, "PASS"), (fatigue, "FAIL")]
+
+
+def test_repeat_test_guard_can_be_disabled(isolated_api: Database) -> None:
+    """MES 配置里的合格 / 复测限制开关关闭后：任何 SN 都可以用任意流程反复测试，不管之前 PASS 还是 FAIL。"""
+    admin = TestClient(app_module.app)
+    login(admin, "admin", "admin123")
+    _station_settings(admin, 0)
+    passing = admin.post("/api/scripts", json={"definition": passing_definition("通过的流程")}).json()["id"]
+    failing = admin.post("/api/scripts", json={"definition": failing_definition("失败的流程")}).json()["id"]
+
+    sn = "SN-GUARD-0001"
+    assert run_to_completion(admin, failing, sn)["status"] == "FAIL"
+    # 开关缺省开启：工位策略 max_retests = 0，失败一次即用完
+    scan = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": failing}).json()
+    assert scan["can_start"] is False and "复测次数已用完" in scan["message"]
+
+    config = admin.get("/api/mes/config").json()
+    assert config.get("repeat_test_guard", {}).get("enabled", True) is True
+    config["repeat_test_guard"] = {"enabled": False}
+    assert admin.put("/api/mes/config", json={"config": config}).status_code == 200
+
+    # 关闭后：失败过也能再测；上限不再生效（max_attempts = 0，执行台不显示“第 x/y 次”）
+    scan = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": failing}).json()
+    assert scan["can_start"] is True and scan["max_attempts"] == 0 and scan["attempt"] == 2
+    assert run_to_completion(admin, failing, sn)["status"] == "FAIL"
+    # 合格过也能再测
+    passed_sn = "SN-GUARD-0002"
+    assert run_to_completion(admin, passing, passed_sn)["status"] == "PASS"
+    scan = admin.post("/api/test-runs/scan", json={"sn": passed_sn, "script_id": passing}).json()
+    assert scan["can_start"] is True and "限制已关闭" in scan["message"]
+    assert run_to_completion(admin, passing, passed_sn)["status"] == "PASS"
+
+    # 重新打开：规则立即恢复，此前的合格 / 失败报告照常计入
+    config["repeat_test_guard"] = {"enabled": True}
+    assert admin.put("/api/mes/config", json={"config": config}).status_code == 200
+    scan = admin.post("/api/test-runs/scan", json={"sn": passed_sn, "script_id": passing}).json()
+    assert scan["can_start"] is False and "已测试合格" in scan["message"]
+    assert admin.post("/api/test-runs", json={"sn": sn, "script_id": failing}).status_code == 409
+
+    # 开关格式校验：enabled 必须是布尔值
+    config["repeat_test_guard"] = {"enabled": "yes"}
+    assert admin.put("/api/mes/config", json={"config": config}).status_code == 422
 
 
 def test_script_level_max_retests_overrides_station_setting(isolated_api: Database) -> None:
@@ -345,3 +433,51 @@ def test_reports_table_migration_keeps_history(tmp_path) -> None:
         "2, 'PASS', '{}', '{}', '2026-01-02T00:00:00Z', '2026-01-02T00:01:00Z', 60000)"
     )
     assert database.one("SELECT COUNT(*) AS c FROM reports WHERE sn = 'SN-OLD-1'")["c"] == 2
+
+
+def test_reports_script_id_backfilled_for_old_database(tmp_path) -> None:
+    """老库的 reports 没有 script_id 列：启动时补列，并从报告快照里的 script.id 回填。
+
+    合格 / 复测按「SN + 流程」判定靠这一列区分同一台产品的不同流程；快照里没有流程 ID 的报告留空。
+    """
+    database = Database(tmp_path / "old-script-id.db")
+    database.initialize()
+    with database.session() as connection:
+        connection.execute("DROP INDEX idx_reports_sn_script")
+        connection.execute("ALTER TABLE reports DROP COLUMN script_id")
+        legacy_script_id = connection.execute(
+            "INSERT INTO scripts(name, product_model, station_code, definition_json, created_at, updated_at) "
+            "VALUES ('旧流程', 'M-1', '', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        ).lastrowid
+        connection.execute(
+            "INSERT INTO products(sn, product_model, first_seen_at) VALUES ('SN-OLD-FLOW', 'M-1', '2026-01-01T00:00:00Z')"
+        )
+        for suffix, snapshot in (
+            ("with", {"script": {"id": legacy_script_id, "name": "旧流程", "version": 3}}),
+            ("without", {"script": {"name": "没有流程 ID 的快照"}}),
+        ):
+            connection.execute(
+                "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
+                "station, operator, status, started_at, finished_at) VALUES "
+                f"('run_old_{suffix}', 'SN-OLD-FLOW', 'M-1', {legacy_script_id}, 3, '{{}}', 'STATION-01', 'op', 'PASS', "
+                "'2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z')"
+            )
+            connection.execute(
+                "INSERT INTO reports(id, report_no, sn, run_id, product_model, station, operator, script_name, "
+                "script_version, status, summary_json, report_json, started_at, finished_at, duration_ms) "
+                f"VALUES ('report_{suffix}', 'RPT-OLD-{suffix}', 'SN-OLD-FLOW', 'run_old_{suffix}', 'M-1', "
+                f"'STATION-01', 'op', '旧流程', 3, 'PASS', '{{}}', ?, '2026-01-01T00:00:00Z', "
+                "'2026-01-01T00:01:00Z', 60000)",
+                (json.dumps(snapshot),),
+            )
+    assert "script_id" not in {
+        row["name"] for row in database.all("PRAGMA table_info(reports)")
+    }
+
+    database.initialize()
+
+    columns = {row["name"] for row in database.all("PRAGMA table_info(reports)")}
+    assert "script_id" in columns
+    assert database.one("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_reports_sn_script'")
+    rows = {row["id"]: row["script_id"] for row in database.all("SELECT id, script_id FROM reports")}
+    assert rows == {"report_with": legacy_script_id, "report_without": None}

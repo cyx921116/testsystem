@@ -200,7 +200,7 @@ onUnmounted(() => window.clearTimeout(timer));
 .frame-row-head > span { font-size: 11.5px; font-weight: 700; color: var(--text-2); }
 .frame-row-head button { width: 23px; height: 23px; margin-left: 3px; padding: 0; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-3); color: var(--text-2); }
 .frame-row-head button:disabled { opacity: .3; }
-/* 自适应栅格：步骤列表里横向排开，画布属性面板里自动换行 */
+/* 自适应栅格：宽面板里横向排开，窄面板里自动换行 */
 .frame-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(108px, 1fr)); gap: 8px; }
 .frame-grid .pilot-field { margin-bottom: 0; }
 .frame-value { grid-column: span 2; }

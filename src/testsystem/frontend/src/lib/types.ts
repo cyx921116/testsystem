@@ -181,15 +181,16 @@ export interface TestRun {
   error?: string;
   debug_run?: boolean;
   debug?: DebugState;
-  /** 待处理的人工交互（confirm/input 动作弹窗）：非空时执行台弹窗等员工操作 */
+  /** 待处理的人工交互（confirm/input/camera_view 动作弹窗）：非空时执行台弹窗等员工操作 */
   interactions?: RunInteraction[];
 }
 
-/** 一次人工交互的弹窗描述：kind=confirm 只等确认；kind=input 要输入数值（可选范围校验）。 */
+/** 一次人工交互的弹窗描述：kind=confirm 只等确认；kind=input 要输入数值（可选范围校验）；
+ *  kind=camera_view 弹窗显示设备摄像头实时画面（mode=device 时带直连设备拉流用的地址）。 */
 export interface RunInteraction {
   id: string;
   run_id: string;
-  kind: "confirm" | "input";
+  kind: "confirm" | "input" | "camera_view";
   message: string;
   item_path: string;
   unit?: string;
@@ -197,6 +198,11 @@ export interface RunInteraction {
   max?: number | null;
   /** 可选超时 ms：配置后员工超时未操作，该测试项按失败处理 */
   timeout_ms?: number | null;
+  /** camera_view 才有：画面来源（device=直连设备拉流；simulator=仿真占位画面；unavailable=取不到设备 IP） */
+  mode?: "device" | "simulator" | "unavailable";
+  /** camera_view 且 mode=device：设备 IP 与摄像头流端口（ws://host:port/ws_video） */
+  host?: string;
+  port?: number;
   created_at: string;
 }
 
