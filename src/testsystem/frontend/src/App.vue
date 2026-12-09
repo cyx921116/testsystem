@@ -3,9 +3,10 @@
  * 应用骨架：登录页直接渲染路由；登录后展示「侧边栏 + 顶栏 + 内容区」工作台。
  * 负责：侧边栏分组导航与收起、实时时钟、后端健康轮询（驱动工位状态灯）、全局声音开关。
  */
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, setConnectivityHandler } from "./lib/api";
+import type { MasterItem } from "./lib/types";
 import { roleText } from "./lib/format";
 import { playTick, setSoundEnabled, sound, warmUpSound } from "./lib/sound";
 import { navGroups, navItems } from "./router";
@@ -85,8 +86,23 @@ const groups = computed(() =>
     .map((group) => ({ ...group, items: visibleNav.value.filter((item) => item.group === group.key) }))
     .filter((group) => group.items.length > 0),
 );
-/** 顶栏工位标签：这台电脑执行台记住的工位优先（多工位并行时各电脑各测各的），否则用工位策略默认工站。 */
-const stationLabel = computed(() => data.rememberedStation || data.settings?.station_id || "STATION-01");
+/** 顶栏工位号：这台电脑执行台记住的工位优先（多工位并行时各电脑各测各的），否则用工位策略默认工站。 */
+const stationCode = computed(() => data.rememberedStation || data.settings?.station_id || "STATION-01");
+/** 工站全名：主数据里该工位号对应的工站名称（与生产页「测试工站」下拉的显示一致）；主数据没有这个工位号时为空，顶栏只显示工位号。 */
+const stationName = computed(() => data.master.stations.find((item) => item.code === stationCode.value)?.name || "");
+
+/** 登录后拉一次工站主数据，顶栏才能把工位号翻成全名；失败静默（顶栏退回只显示工位号），各页面挂载时也会各自刷新这份缓存。 */
+async function ensureStationsLoaded() {
+  if (data.master.stations.length) return;
+  try {
+    const stations = await api<{ items: MasterItem[]; last_sync: string | null }>("/api/mes/stations");
+    data.master.stations = stations.items;
+    data.master.stationsSync = stations.last_sync;
+  } catch {
+    /* 静默：顶栏标签不是关键数据 */
+  }
+}
+watch(() => session.user, (user) => { if (user) ensureStationsLoaded(); }, { immediate: true });
 </script>
 
 <template>
@@ -159,7 +175,7 @@ const stationLabel = computed(() => data.rememberedStation || data.settings?.sta
           >
             <i :class="{ offline: !serverOk }" />
             <span>工位</span>
-            <b>{{ stationLabel }}</b>
+            <b>{{ stationCode }}</b><span v-if="stationName"> · {{ stationName }}</span>
             <span>{{ serverOk ? "就绪" : "服务断开" }}</span>
           </span>
         </div>
