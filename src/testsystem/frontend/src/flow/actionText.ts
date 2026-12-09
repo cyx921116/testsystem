@@ -1,0 +1,39 @@
+/**
+ * 动作的一行摘要（步骤列表 / 大纲动作明细共用）：类型中文名 + 关键参数。
+ * 只做展示，不做编辑；编辑表单（ActionFields）按需渲染，避免长流程展开时一次创建上千个输入框。
+ */
+import { actionLabels, operatorLabels } from "./types";
+
+export function actionTitle(action: Record<string, any>): string {
+  return actionLabels[action.type] || String(action.type || "");
+}
+
+export function actionSummary(action: Record<string, any>): string {
+  const text = (value: unknown, max = 56) => (value === undefined || value === null ? "" : String(value).slice(0, max));
+  switch (action.type) {
+    case "request":
+    case "send":
+    case "receive":
+      return [text(action.comm), text(action.data ?? action.command)].filter(Boolean).join(" · ");
+    case "execute":
+      return text(action.operation);
+    case "set":
+      return [text(action.variable), "=", text(action.value)].filter(Boolean).join(" ");
+    case "extract":
+      return `${text(action.source)} → ${text(action.variable)}`;
+    case "assert":
+      return `${text(action.actual)} ${operatorLabels[action.operator] || action.operator || ""} ${text(action.expected)}`.trim();
+    case "sleep":
+      return `${text(action.ms ?? action.timeout_ms)} ms`;
+    case "flash":
+      return text(action.firmware);
+    case "print":
+      return text(action.value);
+    case "confirm":
+    case "input":
+    case "camera_view":
+      return text(action.message);
+    default:
+      return text(action.data ?? action.value ?? action.message);
+  }
+}

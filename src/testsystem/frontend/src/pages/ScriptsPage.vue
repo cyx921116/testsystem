@@ -6,6 +6,7 @@ import { api } from "../lib/api";
 import { clone, downloadText, fileTimestamp } from "../lib/format";
 import type { MasterItem, ScriptInfo, TestRun } from "../lib/types";
 import { createNode } from "../flow/model";
+import StepListEditor from "../flow/StepListEditor.vue";
 import OutlineEditor from "../flow/OutlineEditor.vue";
 import JsonFlowEditor from "../flow/JsonFlowEditor.vue";
 import DebugModal from "../components/DebugModal.vue";
@@ -29,7 +30,7 @@ const librarySummary = computed(() => {
   const enabled = data.scripts.filter((script) => script.enabled).length;
   return `共 ${total} 条流程 · ${enabled} 条启用`;
 });
-const mode = ref<"outline" | "json">("outline");
+const mode = ref<"list" | "outline" | "json">("list");
 const validation = ref<{ valid: boolean; message?: string; errors?: string[] } | null>(null);
 const librarySearch = ref("");
 const statusFilter = ref<"all" | "enabled" | "disabled">("all");
@@ -77,6 +78,24 @@ function onBeforeUnload(event: BeforeUnloadEvent) {
 
 /** 步骤式（v1）流程：直接编辑测试项保持 v1（可单步调试），引入控制节点才升级 v2。 */
 const isV1 = computed(() => !!draft.value && Number(draft.value.schema_version || 1) === 1);
+
+// 默认编辑方式跟随流程格式：步骤式用步骤列表，控制流用大纲树；用户手动切的模式在同一格式内保持。
+// 不能只 watch(isV1)：刷新后先加载 v2 流程时 isV1 一直是 false，watch 不触发，mode 会停在初始的列表。
+const outlinePicked = ref(false);
+watch(draftId, () => {
+  if (!draft.value) return;
+  if (isV1.value && !outlinePicked.value) mode.value = "list";
+  else if (!isV1.value) mode.value = "outline";
+});
+watch(isV1, (v1) => {
+  if (v1 && mode.value === "outline" && !outlinePicked.value) mode.value = "list";
+  if (!v1 && mode.value === "list") mode.value = "outline";
+});
+/** 用户主动选过模式（大纲/JSON/列表）：切到另一条流程时不再强行拉回默认。 */
+function pickMode(next: "list" | "outline" | "json") {
+  outlinePicked.value = next !== "list";
+  mode.value = next;
+}
 
 /** v1 提示条：说清楚规则就够，改一次记一次太吵——点「知道了」后不再显示（按浏览器记住）。 */
 const v1NoticeDismissed = ref(localStorage.getItem("pilot.v1NoticeDismissed") === "1");
@@ -528,7 +547,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 
     <div class="script-layout" :class="{ 'library-collapsed': libraryCollapsed }">
       <!-- 流程库：按产品分组，支持搜索/状态筛选；编辑时可整栏折叠 -->
-      <aside v-if="!libraryCollapsed" class="card script-list-card">
+      <aside v-if="!libraryCollapsed" class="script-list-card">
         <div class="card-header">
           <h3>流程库</h3>
           <span class="count-badge">{{ data.scripts.length }}</span>
@@ -595,15 +614,16 @@ function onSaveShortcut(event: KeyboardEvent) {
       </button>
 
       <!-- 草稿编辑器：头栏（名称/主数据/版本/模式/操作）+ 横幅区 + 大纲树/JSON -->
-      <article class="card script-editor-card">
+      <article class="script-editor-card">
         <template v-if="draft">
           <header class="editor-head">
             <div class="editor-head-row">
               <input class="editor-title" :value="draft.name || ''" placeholder="流程名称" spellcheck="false" @input="onMetaInput('name', $event)">
               <div class="head-actions">
                 <div class="mode-switch">
-                  <button :class="{ active: mode === 'outline' }" @click="mode = 'outline'">大纲</button>
-                  <button :class="{ active: mode === 'json' }" @click="mode = 'json'">JSON</button>
+                  <button :class="{ active: mode === 'list' }" :disabled="!isV1" title="步骤列表：仅步骤式（v1）流程可用" @click="pickMode('list')">列表</button>
+                  <button :class="{ active: mode === 'outline' }" @click="pickMode('outline')">大纲</button>
+                  <button :class="{ active: mode === 'json' }" @click="pickMode('json')">JSON</button>
                 </div>
                 <button class="btn btn-ghost btn-small" type="button" @click="validateScript()">编译校验</button>
                 <button class="btn btn-ghost btn-small" type="button" title="仅支持 v1 步骤式流程" @click="openDebug">单步调试</button>
@@ -651,8 +671,10 @@ function onSaveShortcut(event: KeyboardEvent) {
           </div>
 
           <div class="editor-body">
-            <OutlineEditor v-if="mode === 'outline'" :draft="draft" :flow-key="draftId" @change="(next) => (draft = next)" />
-            <JsonFlowEditor v-else :draft="draft" @change="(next) => (draft = next)" />
+            <!-- 兜底：mode 残留在 list 但流程已不是 v1 时回退到大纲（列表只对步骤式有意义） -->
+            <StepListEditor v-if="mode === 'list' && isV1" :draft="draft" :flow-key="draftId" @change="(next) => (draft = next)" />
+            <JsonFlowEditor v-else-if="mode === 'json'" :draft="draft" @change="(next) => (draft = next)" />
+            <OutlineEditor v-else :draft="draft" :flow-key="draftId" @change="(next) => (draft = next)" />
           </div>
         </template>
         <div v-else class="empty-row" style="padding: 60px 0">正在加载流程…</div>
@@ -668,28 +690,35 @@ function onSaveShortcut(event: KeyboardEvent) {
 /* 页头右侧概况 */
 .library-summary { color: var(--text-3); font-size: 12px; white-space: nowrap; }
 
-/* 双栏布局：左侧流程库（sticky 跟随，可折叠成窄把手）+ 右侧草稿编辑器 */
-.script-layout { display: grid; grid-template-columns: 290px minmax(0, 1fr); gap: 16px; align-items: start; }
-/* 网格项默认 min-width:auto，会被内部工具栏的 min-content 撑开整页（1024 宽时右侧溢出） */
+/* 工作台：一层面板里左右分栏（左侧流程库 + 右侧编辑器），用一条分隔线分开，
+   不再“两张卡片并排” */
+.script-layout {
+  display: grid;
+  grid-template-columns: 272px minmax(0, 1fr);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
 .script-layout > * { min-width: 0; }
 .script-layout.library-collapsed { grid-template-columns: 34px minmax(0, 1fr); }
-.script-list-card { position: sticky; top: calc(var(--topbar-h) + 16px); max-height: calc(100vh - var(--topbar-h) - 40px); display: flex; flex-direction: column; }
+.script-list-card { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); }
 
 /* 流程库折叠后的窄把手（竖排文字，点击展开） */
 .library-handle {
-  position: sticky;
-  top: calc(var(--topbar-h) + 16px);
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  height: 220px;
+  margin: 10px auto;
+  height: 180px;
   padding: 10px 0;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface-2);
   color: var(--text-2);
   font-size: 12px;
+  align-self: start;
 }
 .library-handle:hover { border-color: var(--primary); color: var(--primary-strong); }
 .library-handle-text { writing-mode: vertical-rl; letter-spacing: 3px; }
@@ -706,8 +735,8 @@ function onSaveShortcut(event: KeyboardEvent) {
 .library-filter button { flex: 1; padding: 4px 0; border-radius: 6px; color: var(--text-2); font-size: 11.5px; transition: background .12s, color .12s; }
 .library-filter button.active { background: var(--surface); color: var(--primary-strong); font-weight: 700; box-shadow: var(--shadow); }
 
-/* 流程分组：产品为单位可折叠，hover 露出“+ 新建”入口 */
-.script-list { flex: 1; overflow-y: auto; padding: 8px; }
+/* 流程库列表：无边框条目（hover 高亮、选中淡金底），像资源管理器而不是一摞卡片 */
+.script-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 8px 12px; }
 .script-group { margin-bottom: 4px; }
 .script-group-summary {
   display: flex;
@@ -728,24 +757,26 @@ function onSaveShortcut(event: KeyboardEvent) {
 .script-group-summary:hover .script-group-add { visibility: visible; }
 .script-group-add:hover { background: var(--primary-soft); }
 
-/* 流程条目：选中项淡金底；操作按钮 hover 才显示，2×2 小网格不再撑高卡片 */
+/* 流程条目：无边框列表项；选中淡金底 + 左侧高亮条；操作按钮 hover 才显示 */
 .script-group-items { padding: 2px 0 6px 18px; }
 .script-list-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
-  margin-bottom: 3px;
+  margin-bottom: 1px;
   padding: 7px 9px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--input-bg);
+  border: none;
+  border-radius: 6px;
+  background: transparent;
   cursor: pointer;
-  transition: border-color .15s, background .15s;
+  transition: background .12s;
 }
-.script-list-item:hover { border-color: var(--primary); }
-/* 选中流程：与侧边栏当前项一致的淡金底 */
-.script-list-item.active { border-color: var(--primary-border); background: var(--primary-soft); }
+.script-list-item:hover { background: var(--surface-2); }
+/* 选中流程：淡金底 + 左侧高亮条 */
+.script-list-item.active { background: var(--primary-soft); }
+.script-list-item.active::before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2px; border-radius: 2px; background: var(--primary); }
 .script-list-item.disabled { opacity: .6; }
 .script-item-main { flex: 1; min-width: 0; }
 .script-item-main strong { display: block; overflow: hidden; font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
@@ -760,7 +791,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 /* 编辑器头栏：名称（大标题）+ 主操作一行；格式/版本与元数据在第二行
    头栏用比主体稍浅的底，形成“工具条”与“工作区”的层次 */
 .script-editor-card { display: flex; flex-direction: column; }
-.editor-head { padding: 12px 18px 11px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--surface-2) 70%, transparent); border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
+.editor-head { padding: 12px 18px 11px; border-bottom: 1px solid var(--border); }
 .editor-head-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .editor-title {
   flex: 1 1 240px;
@@ -782,9 +813,10 @@ function onSaveShortcut(event: KeyboardEvent) {
 /* 有未保存更改时保存按钮带一圈琥珀色描边 */
 .btn-attention { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 30%, transparent); }
 
-/* 模式切换（大纲/JSON） */
+/* 模式切换（列表/大纲/JSON） */
 .mode-switch { display: flex; margin-right: 4px; padding: 3px; background: var(--surface-3); border-radius: 9px; }
-.mode-switch button { padding: 4px 12px; border-radius: 7px; color: var(--text-2); font-size: 12px; transition: background .12s, color .12s; }
+.mode-switch button { padding: 4px 10px; border-radius: 7px; color: var(--text-2); font-size: 12px; transition: background .12s, color .12s; }
+.mode-switch button:disabled { opacity: .3; }
 .mode-switch button.active { background: var(--surface); color: var(--primary-strong); font-weight: 700; box-shadow: var(--shadow); }
 
 /* 元信息行：格式/版本芯片 + 产品 / 工站 / 复测字段（小标签在上、控件在下，像一张紧凑表单） */
@@ -816,13 +848,13 @@ function onSaveShortcut(event: KeyboardEvent) {
 .validation.error { background: var(--fail-soft); border: 1px solid color-mix(in srgb, var(--fail) 40%, transparent); color: var(--fail); }
 .validation.error ul { margin: 6px 0 0; padding-left: 18px; }
 
-/* 编辑器主体：大纲树 / JSON 编辑器，固定高度内部滚动（随窗口高度伸缩；页头与头栏占掉的部分已扣除） */
-.editor-body { height: clamp(420px, calc(100vh - 340px), 620px); margin: 12px 18px 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; background: var(--surface); }
+/* 编辑器主体：大纲树 / 步骤列表 / JSON，内部滚动（随窗口高度伸缩；页头与头栏占掉的部分已扣除） */
+.editor-body { height: clamp(420px, calc(100vh - 340px), 780px); margin: 0; border-top: 1px solid var(--border); overflow: hidden; background: var(--surface); }
 
 /* 窄屏：单栏堆叠 */
 @media (max-width: 1100px) {
   .script-layout, .script-layout.library-collapsed { grid-template-columns: minmax(0, 1fr); }
-  .script-list-card { position: static; max-height: 320px; }
+  .script-list-card { max-height: 320px; border-right: none; border-bottom: 1px solid var(--border); }
   .library-handle { display: none; }
   .editor-body { height: 520px; }
 }

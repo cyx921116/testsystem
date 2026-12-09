@@ -147,6 +147,41 @@ export function reorderSequence(definition: FlowDefinition, sequencePath: Path, 
   }) as FlowDefinition;
 }
 
+// ---------- v1 步骤列表编辑器的辅助函数（步骤是整个流程最外层的序列） ----------
+
+/** 上移/下移测试项：target 是插入位置（0..length），后移时按插入位置换算。不可变更新，保持 v1。 */
+export function moveStep(definition: FlowDefinition, source: number, target: number): FlowDefinition {
+  const steps = [...(definition.steps || [])];
+  const [step] = steps.splice(source, 1);
+  steps.splice(source < target ? target - 1 : target, 0, step);
+  return { ...definition, steps } as FlowDefinition;
+}
+
+/** 删除测试项。 */
+export function removeStep(definition: FlowDefinition, index: number): FlowDefinition {
+  const steps = [...(definition.steps || [])];
+  steps.splice(index, 1);
+  return { ...definition, steps } as FlowDefinition;
+}
+
+/** 在指定测试项的动作序列中插入动作（缺省追加）。 */
+export function insertAction(definition: FlowDefinition, stepIndex: number, action: Action, actionIndex?: number): FlowDefinition {
+  return updateNode(definition, ["steps", stepIndex], (node) => {
+    const actions = [...(node.actions || [])];
+    actions.splice(actionIndex ?? actions.length, 0, clone(action));
+    return { ...node, actions };
+  });
+}
+
+/** 删除指定测试项中的动作。 */
+export function removeAction(definition: FlowDefinition, stepIndex: number, actionIndex: number): FlowDefinition {
+  return updateNode(definition, ["steps", stepIndex], (node) => {
+    const actions = [...(node.actions || [])];
+    actions.splice(actionIndex, 1);
+    return { ...node, actions };
+  });
+}
+
 /** 路径 → 字符串键（列表 key / 选中态标识）。 */
 export function pathKey(path: Path): string {
   return path.join(".");

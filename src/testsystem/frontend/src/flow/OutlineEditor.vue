@@ -28,7 +28,8 @@ import {
   updateNode,
 } from "./model";
 import type { FlowDefinition, FlowNode as AstNode, NodeType, Path } from "./types";
-import { actionLabels, nodeLabels, operatorLabels } from "./types";
+import { nodeLabels } from "./types";
+import { actionSummary, actionTitle } from "./actionText";
 import { outlineCollapsed as collapsed, outlineExpandedSteps as expandedSteps } from "./outlineState";
 
 const props = defineProps<{ draft: any; flowKey?: number | null }>();
@@ -169,35 +170,6 @@ function toggleStepActions(row: OutlineRow) {
 }
 
 /** 一条动作的一行摘要（步骤列表展开后每行显示：类型 + 关键参数）。 */
-function actionSummary(action: Record<string, any>): string {
-  const text = (value: unknown, max = 48) => (value === undefined || value === null ? "" : String(value).slice(0, max));
-  switch (action.type) {
-    case "request":
-    case "send":
-    case "receive":
-      return [text(action.comm), text(action.data ?? action.command)].filter(Boolean).join(" · ");
-    case "execute":
-      return text(action.operation);
-    case "set":
-      return [text(action.variable), "=", text(action.value)].filter(Boolean).join(" ");
-    case "extract":
-      return `${text(action.source)} → ${text(action.variable)}`;
-    case "assert":
-      return `${text(action.actual)} ${operatorLabels[action.operator] || action.operator || ""} ${text(action.expected)}`.trim();
-    case "sleep":
-      return `${text(action.ms ?? action.timeout_ms)} ms`;
-    case "flash":
-      return text(action.firmware);
-    case "print":
-      return text(action.value);
-    case "confirm":
-    case "input":
-    case "camera_view":
-      return text(action.message);
-    default:
-      return text(action.data ?? action.value ?? action.message);
-  }
-}
 
 /** 展开/收起对有内容可折叠的流程才有意义：v1 看步骤的动作明细，v2 看容器节点。 */
 const canFold = computed(() => (isV1.value
@@ -594,7 +566,7 @@ function onInspectorDuplicate() {
                 @click="selectedPath = row.path"
               >
                 <span class="step-action-index">{{ actionIndex + 1 }}</span>
-                <span class="step-action-type">{{ actionLabels[action.type] || action.type }}</span>
+                <span class="step-action-type">{{ actionTitle(action) }}</span>
                 <span class="step-action-text">{{ actionSummary(action) }}</span>
               </div>
               <div v-if="!hasActions(row.node)" class="step-action-empty">这条步骤没有动作</div>
