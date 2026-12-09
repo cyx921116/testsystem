@@ -19,6 +19,7 @@ import contextlib
 import json
 import threading
 import time
+import traceback
 from typing import Any, Callable
 
 from .comm_resources import RESOURCES, resource_label
@@ -27,9 +28,12 @@ from .flasher import (
     build_flash_record,
     create_flasher,
     find_firmware,
+    has_flasher,
     insert_flash_record,
     next_auto_sn,
     resolve_flasher_profile,
+    save_flash_log,
+    serial_port_key,
     summarize_tool_error,
     validate_flash_request,
 )
@@ -39,6 +43,22 @@ from .utils import json_dumps, utc_now
 _PROGRESS_MIN_INTERVAL = 0.3
 #: 卡死判定的最小秒数（配置 flash_stall_timeout_s 不能低于它，测试里可 monkeypatch）
 _MIN_STALL_SECONDS = 30.0
+
+
+def _manual_profile_label(backend: str, config: dict[str, Any]) -> str:
+    """烧录台手动任务的展示名（只用于历史和追溯，不会写进烧录通道配置）。
+
+    命名沿用 ``烧录台-<后端>-<串口/主参数>``，让人一眼看出是哪一行烧的；串口本身
+    随任务存 ``config_json``，通道配置里不再需要串口。
+    """
+    port_key = serial_port_key(backend)
+    param = str(config.get(port_key) or "").strip() if port_key else ""
+    if not param:
+        param = str(
+            config.get("target") or config.get("chip_name") or config.get("chip_index") or ""
+        ).strip()
+    safe = param.replace("\\", "-").replace("/", "-").replace(" ", "-") or "默认"
+    return f"烧录台-{backend}-{safe}"[:40]
 
 
 class FlashJobManager:
@@ -125,30 +145,50 @@ class FlashJobManager:
         prepared: list[dict[str, Any]] = []
         occupied = self._occupied_resources()
         profiles = self._db.setting("flasher_profiles", None)
-        if profiles is None:
-            raise FlashError("烧录通道未配置，请先在固件烧录页添加通道")
         for position, raw in enumerate(items, start=1):
             profile = str(raw.get("profile") or "").strip()
+            backend = str(raw.get("backend") or "").strip()
             firmware_name = str(raw.get("firmware") or "").strip()
-            if not profile:
-                raise FlashError(f"第 {position} 条任务未选择烧录通道")
             if not firmware_name:
                 raise FlashError(f"第 {position} 条任务未选择固件")
-            _, _, resolved_name = resolve_flasher_profile(profiles, profile)
-            if resolved_name in seen_profiles:
-                raise FlashError(
-                    f"烧录通道 {resolved_name} 在这一批里被选了两次：同一个通道一次只能烧一台，"
-                    "请拆成两批或改用不同通道"
-                )
-            seen_profiles.add(resolved_name)
+            manual_config: dict[str, Any] = {}
+            if backend:
+                # 烧录台手动任务：后端 + 本行参数（串口在这里随任务下发，不写进通道配置）
+                if not has_flasher(backend):
+                    raise FlashError(f"第 {position} 条任务的烧录方式不支持：{backend or '（空）'}")
+                raw_config = raw.get("config")
+                if raw_config is not None and not isinstance(raw_config, dict):
+                    raise FlashError(f"第 {position} 条任务的烧录参数必须是对象")
+                manual_config = dict(raw_config or {})
+                port_key = serial_port_key(backend)
+                if port_key and not str(manual_config.get(port_key) or "").strip():
+                    raise FlashError(f"第 {position} 条任务未选择串口：请在烧录台这一行选择串口")
+                display_name = _manual_profile_label(backend, manual_config)
+                backend_name = backend
+                channel_config = manual_config
+            else:
+                # 命名通道（测试流程复用）：通道本身不绑定串口，执行时按通道配置处理
+                if not profile:
+                    raise FlashError(f"第 {position} 条任务未选择烧录通道或烧录方式")
+                if profiles is None:
+                    raise FlashError("烧录通道未配置，请先在固件烧录页添加通道")
+                backend_name, channel_config, display_name = resolve_flasher_profile(profiles, profile)
+                if display_name in seen_profiles:
+                    raise FlashError(
+                        f"烧录通道 {display_name} 在这一批里被选了两次：同一个通道一次只能烧一台，"
+                        "请拆成两批或改用不同通道"
+                    )
+                seen_profiles.add(display_name)
             firmware = find_firmware(firmware_name)
             request = validate_flash_request({
                 "firmware": firmware["name"],
                 "sn": str(raw.get("sn") or "").strip(),
                 "target": str(raw.get("target") or "").strip(),
             })
-            keys = self._profile_resource_keys(profiles, profile)
+            keys = create_flasher(backend_name, channel_config).resource_keys()
             for key in keys:
+                if not key:
+                    continue
                 if key in seen_keys:
                     raise FlashError(
                         f"{resource_label(key)} 在这一批里被选了两次：同一个串口/探针一次只能烧一台，"
@@ -159,7 +199,10 @@ class FlashJobManager:
                     raise FlashError(f"{resource_label(key)} 正被 {holder} 占用，请先停止后再提交")
                 seen_keys.add(key)
             prepared.append({
-                "profile": resolved_name,
+                "profile": display_name,
+                "backend": backend_name,
+                "manual": bool(backend),
+                "config": manual_config,
                 "firmware": firmware,
                 "request": request,
                 "sn": request["sn"],
@@ -174,12 +217,15 @@ class FlashJobManager:
                 item["sn"] = next_auto_sn(self._db)
                 item["request"]["sn"] = item["sn"]
             job_id = self._db.insert(
-                "INSERT INTO flash_jobs(profile, backend, firmware_name, firmware_version, firmware_sha256, "
-                "sn, target, station, operator, status, progress, message, details_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
+                "INSERT INTO flash_jobs(profile, backend, manual, config_json, firmware_name, "
+                "firmware_version, firmware_sha256, sn, target, station, operator, status, progress, "
+                "message, details_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
                 (
                     item["profile"],
-                    self._backend_of(profiles, item["profile"]),
+                    item["backend"],
+                    1 if item["manual"] else 0,
+                    json_dumps(item["config"]) if item["manual"] else "{}",
                     firmware["name"],
                     firmware.get("version", ""),
                     firmware.get("sha256", ""),
@@ -239,16 +285,22 @@ class FlashJobManager:
 
     # ---------- 执行 ----------
 
-    def _backend_of(self, profiles: Any, profile: str) -> str:
-        try:
-            backend, _, _ = resolve_flasher_profile(profiles, profile)
-        except FlashError:
-            return ""
-        return backend
-
-    def _profile_resource_keys(self, profiles: Any, profile: str) -> list[str]:
-        backend, config, _ = resolve_flasher_profile(profiles, profile)
-        return create_flasher(backend, config).resource_keys()
+    def _job_backend_config(self, job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """任务实际使用的后端与参数：手动任务读 config_json，命名通道任务按名字解析。"""
+        if job.get("manual"):
+            try:
+                stored = json.loads(job.get("config_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                stored = {}
+            backend = str(job.get("backend") or "")
+            if not has_flasher(backend):
+                raise FlashError(f"任务 #{job['id']} 的烧录方式不存在：{backend or '（空）'}")
+            return backend, stored if isinstance(stored, dict) else {}
+        profiles = self._db.setting("flasher_profiles", None)
+        if profiles is None:
+            raise FlashError("烧录通道未配置")
+        backend, config, _ = resolve_flasher_profile(profiles, job["profile"])
+        return backend, config
 
     def _wait_slot(self) -> None:
         """排队等并行槽位：按设置 ``flash_job_parallel`` 轮询（0.3s 一查，改配置即时生效）。"""
@@ -311,12 +363,13 @@ class FlashJobManager:
                 self._threads.pop(job_id, None)
 
     def _run_job(self, job_id: int, job: dict[str, Any]) -> None:
-        profiles = self._db.setting("flasher_profiles", None)
-        if profiles is None:
-            self._finish(job_id, "FAIL", "烧录通道未配置", {})
+        try:
+            backend, config = self._job_backend_config(job)
+        except FlashError as exc:
+            self._finish(job_id, "FAIL", str(exc), {})
             return
         owner = f"flashjob:{job_id}"
-        keys = self._profile_resource_keys(profiles, job["profile"])
+        keys = create_flasher(backend, config).resource_keys()
         occupied = self._occupied_resources()
         for key in keys:
             holder = RESOURCES.holder(key) or occupied.get(key)
@@ -334,7 +387,6 @@ class FlashJobManager:
         stuck = False
         started = time.monotonic()
         try:
-            backend, config, _ = resolve_flasher_profile(profiles, job["profile"])
             flasher = create_flasher(backend, config)
             self._db.execute(
                 "UPDATE flash_jobs SET status = 'RUNNING', progress = 0, message = '开始烧录', backend = ?, updated_at = ? "
@@ -348,6 +400,19 @@ class FlashJobManager:
                 "options": {},
                 "variables": {},
             }
+            # 阶段时间线：每次烧录落一份完整日志（logs/flash/<时间>-<烧录方式>-<固件>-*.log），
+            # 记录每个阶段的进度播报、结果与失败原因——成败都存，页面「详情」可下载
+            stage_lines: list[str] = [
+                f"# 任务 #{job_id} · 烧录方式 {backend} · 固件 {job['firmware_name']} v{job['firmware_version'] or '?'}",
+                f"# SN {job['sn'] or '(自动编号)'} · 槽位 {job['target'] or '-'} · 工位 {job['station']} · 操作 {job['operator']}",
+                f"# 通道 {job['profile']} · 提交 {job['created_at']}",
+            ]
+            saver = self._progress_saver(job_id)
+
+            def record_progress(percent: int, message: str) -> None:
+                stage_lines.append(f"{utc_now()} [{int(percent):3d}%] {message}")
+                saver(percent, message)
+
             # flash 放到子线程里跑：主线程每秒检查一次进度有没有更新。厂商库/工具卡死时
             # 既不能一直占着工位，也不能让任务永远 RUNNING——超过 stall 秒没进度就断开。
             result_box: dict[str, Any] = {}
@@ -356,9 +421,7 @@ class FlashJobManager:
 
             def run_flash() -> None:
                 try:
-                    result_box["result"] = flasher.flash(
-                        request, on_progress=self._progress_saver(job_id)
-                    )
+                    result_box["result"] = flasher.flash(request, on_progress=record_progress)
                 except BaseException as exc:  # noqa: BLE001 - 带回主线程统一处理
                     error_box["error"] = exc
                 finally:
@@ -380,6 +443,7 @@ class FlashJobManager:
                     continue
                 # 卡死：先尝试关掉串口/调试会话把子线程逼醒，再判失败
                 stuck = True
+                stage_lines.append(f"{utc_now()} [!! ] 烧录卡死：超过 {int(stall_seconds)} 秒没有进度更新，断开烧录器")
                 with contextlib.suppress(Exception):
                     flasher.close()
                 done.wait(timeout=5.0)
@@ -394,6 +458,26 @@ class FlashJobManager:
                 # 卡死检测已把任务判失败（或任务被别处收尾）：迟到的成功结果不再写留痕
                 return
             result = result_box["result"]
+            details = dict(result.get("details") or {})
+            # 结果与校验结论写进时间线：每次烧录的日志里能直接看到“有没有烧成功、怎么确认的”
+            stage_lines.append(f"{utc_now()} [OK ] {result.get('message', '烧录完成')}")
+            verified = details.get("verified")
+            if verified is True:
+                stage_lines.append(f"{utc_now()} [OK ] 回读校验：通过（Flash 内容与固件一致）")
+            elif verified is False:
+                stage_lines.append(f"{utc_now()} [!! ] 回读校验：未执行/未开启（verify 选项关闭或该固件类型不支持回读）")
+            else:
+                stage_lines.append(f"{utc_now()} [?? ] 该烧录方式未上报回读校验结论（以工具返回码/成功标识判定）")
+            tool_log = details.get("log_file")
+            log_text = "\n".join(stage_lines)
+            if details.get("log_tail"):
+                log_text += f"\n\n# —— 工具输出尾部 ——\n{details['log_tail']}"
+            stage_log = self._save_stage_log(log_text, job, backend)
+            if stage_log:
+                details["log_file"] = stage_log  # 下载入口统一指向本次运行日志（含阶段时间线）
+                if tool_log and tool_log != stage_log:
+                    details["tool_log_file"] = tool_log  # 后端自己的工具完整输出另存一份
+            result["details"] = details
             context = {
                 "run_id": "",
                 "item": f"flash-job:{job_id}",
@@ -402,13 +486,26 @@ class FlashJobManager:
             }
             insert_flash_record(self._db, build_flash_record(request, result, context))
             self._finish(
-                job_id, "OK", result.get("message", "烧录完成"), result.get("details") or {},
+                job_id, "OK", result.get("message", "烧录完成"), details,
                 int((time.monotonic() - started) * 1000),
             )
         except FlashError as exc:
-            self._fail(job_id, job, str(exc), started, getattr(exc, "details", None))
+            fail_details = dict(getattr(exc, "details", None) or {})
+            stage_lines.append(f"{utc_now()} [FAIL] 烧录失败：{exc}")
+            log_text = "\n".join(stage_lines)
+            if fail_details.get("log_tail"):
+                log_text += f"\n\n# —— 工具输出尾部 ——\n{fail_details['log_tail']}"
+            stage_log = self._save_stage_log(log_text, job, backend)
+            if stage_log:
+                tool_log = fail_details.get("log_file")
+                fail_details["log_file"] = stage_log
+                if tool_log and tool_log != stage_log:
+                    fail_details["tool_log_file"] = tool_log
+            self._fail(job_id, job, str(exc), started, fail_details)
         except Exception as exc:
-            self._fail(job_id, job, f"烧录异常：{exc}", started)
+            stage_lines.append(f"{utc_now()} [FAIL] 烧录异常：{exc}")
+            stage_log = self._save_stage_log("\n".join(stage_lines), job, backend)
+            self._fail(job_id, job, f"烧录异常：{exc}", started, {"log_file": stage_log} if stage_log else None)
         finally:
             if flasher is not None:
                 try:
@@ -424,6 +521,14 @@ class FlashJobManager:
                 ).start()
             else:
                 RESOURCES.release(owner)
+
+    def _save_stage_log(self, text: str, job: dict[str, Any], backend: str) -> str:
+        """落盘本次烧录的阶段时间线日志；磁盘写失败不遮蔽任务本身的结果。"""
+        try:
+            return save_flash_log(text, job["firmware_name"], backend)
+        except Exception:
+            traceback.print_exc()  # 落盘失败要能从服务日志看到原因，不能无声吞掉
+            return ""
 
     def _fail(self, job_id: int, job: dict[str, Any], message: str, started: float,
               details: dict[str, Any] | None = None) -> None:
@@ -451,7 +556,7 @@ class FlashJobManager:
             "firmware": {},
             "message": message,
             "duration_ms": duration_ms,
-            "details": {},
+            "details": details or {},
             "finished_at": utc_now(),
         }
         context = {"run_id": "", "item": f"flash-job:{job_id}", "station": job["station"], "operator": job["operator"]}

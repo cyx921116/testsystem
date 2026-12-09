@@ -53,6 +53,75 @@ def test_submit_runs_and_records(env):
     assert record["item_path"] == f"flash-job:{jobs[0]['id']}"
 
 
+def test_stage_log_saved_for_success_and_failure(env):
+    """每次烧录落一份阶段时间线日志（文件名带烧录方式）：成败都存，含校验结论/失败原因。"""
+    import json as _json
+    import os
+
+    from testsystem.config import data_dir
+
+    # 成功：details.log_file 指向运行日志，内容含阶段时间线与校验结论
+    jobs = env.submit([{"backend": "simulator", "config": {"step_delay_ms": 0}, "firmware": "app_v9.9.9.bin", "sn": "SN-LOG1", "target": ""}], "STATION-1", "op")
+    job = wait_finished(env, jobs[0]["id"])
+    assert job["status"] == "OK"
+    log_file = (job["details"] or {}).get("log_file")
+    assert log_file and "simulator" in log_file
+    text = (data_dir() / log_file).read_text(encoding="utf-8")
+    assert "烧录方式 simulator" in text
+    assert "[OK ]" in text
+    assert "[?? ] 该烧录方式未上报回读校验结论" in text
+    # 追溯记录里同样带日志路径（报告中心可下载）
+    record = env._db.one("SELECT * FROM flash_records WHERE sn = 'SN-LOG1'")
+    assert _json.loads(record["details_json"]).get("log_file") == log_file
+
+    # 失败：日志含 [FAIL] 与失败原因，记录同样带日志路径
+    jobs2 = env.submit([{"backend": "simulator", "config": {"step_delay_ms": 0, "fail_at_stage": "校验"},
+                        "firmware": "app_v9.9.9.bin", "sn": "SN-LOG2", "target": ""}], "STATION-1", "op")
+    job2 = wait_finished(env, jobs2[0]["id"])
+    assert job2["status"] == "FAIL"
+    log2 = job2["details"]["log_file"]
+    text2 = (data_dir() / log2).read_text(encoding="utf-8")
+    assert "[FAIL]" in text2 and "校验" in text2
+    record2 = env._db.one("SELECT * FROM flash_records WHERE sn = 'SN-LOG2'")
+    assert _json.loads(record2["details_json"]).get("log_file") == log2
+    assert os.path.exists(data_dir() / log2)
+
+
+def test_manual_backend_config_does_not_touch_channels(env):
+    """烧录台行内直接选“烧录方式 + 参数”：任务自带 config，不新增/改写命名通道。"""
+    before = env._db.setting("flasher_profiles")
+    jobs = env.submit([{
+        "backend": "simulator",
+        "config": {"step_delay_ms": 0},
+        "firmware": "app_v9.9.9.bin",
+        "sn": "SN-MANUAL",
+    }], "STATION-1", "op")
+    job = wait_finished(env, jobs[0]["id"])
+    assert job["status"] == "OK"
+    assert job["backend"] == "simulator"
+    assert job["profile"].startswith("烧录台-simulator")
+    assert env._db.setting("flasher_profiles") == before
+
+
+def test_manual_job_requires_serial_port(env):
+    """串口只在提交时选：手动任务的后端是串口类却没带串口，提交直接拒绝。"""
+    with pytest.raises(FlashError, match="未选择串口"):
+        env.submit([{
+            "backend": "flashmagic",
+            "config": {"device": "LPC1768"},
+            "firmware": "app_v9.9.9.bin",
+        }], "STATION-1", "op")
+
+
+def test_manual_jobs_same_serial_port_rejected(env):
+    """同一批里两行选了同一个串口：同串口一次只能烧一台。"""
+    with pytest.raises(FlashError, match="两次"):
+        env.submit([
+            {"backend": "flashmagic", "config": {"serialport": "COM9"}, "firmware": "app_v9.9.9.bin"},
+            {"backend": "flashmagic", "config": {"serialport": "COM9"}, "firmware": "app_v9.9.9.bin"},
+        ], "STATION-1", "op")
+
+
 def test_batch_parallel_two_simulator_channels(env):
     database = env._db
     database.save_setting("flasher_profiles", {

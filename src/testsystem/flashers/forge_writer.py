@@ -431,6 +431,7 @@ class ForgeWriterFlasher(BaseFlasher):
             log_file = save_flash_log(
                 ("\n".join(notes) + "\n" + tail) if notes else (tail or f"（{stage}超时，工具无输出）"),
                 label,
+                self.name,
             )
             raise FlashError(
                 f"峰岹烧录工具超时（{int(timeout_ms)} ms）：{stage}——检查设备是否掉线/工具是否弹窗卡住"
@@ -450,7 +451,7 @@ class ForgeWriterFlasher(BaseFlasher):
         notes = [*dialogs, *log_errors, *usb_events]
         dialog_text = "；工具报错：" + " / ".join(notes[-2:]) if notes else ""
         log_text = "\n".join(filter(None, ["\n".join(notes), output, tail]))
-        log_file = save_flash_log(log_text, label) if log_text else ""
+        log_file = save_flash_log(log_text, label, self.name) if log_text else ""
         code = completed.returncode & 0xFFFFFFFF  # Windows 退出码按 32 位无符号解读
         if usb_events:
             raise FlashError(
