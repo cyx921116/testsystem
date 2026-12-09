@@ -79,8 +79,11 @@ git push origin v0.3.1
 #     正是打包版主程序启动时默认的数据目录；服务开着也能取，WAL/pid 运行期文件不会进包）
 python packaging/build.py --inject-data testsystem-0.3.1-windows-x64.zip
 python packaging/build.py --inject-data testsystem-0.3.1-linux-x64.tar.gz
+#    注入默认脱敏：users 表（密码哈希）与会话签名密钥不进包，解压首启自动重建默认账号
+#    （admin/admin123、operator/operator123，可用 TESTSYSTEM_ADMIN_PASSWORD / TESTSYSTEM_OPERATOR_PASSWORD
+#     环境变量覆盖初始密码），部署机器上再建正式账号改密；确实要连账号一起分发时加 --keep-credentials。
 #    然后在 Releases 页面把注入后的两个包重新上传（同名资产会提示覆盖）。
-#    注意：注入后的包里有账号密码哈希、MES 密钥等敏感配置，Release 必须保持仓库私有。
+#    注意：包里仍有 MES 上报配置、操作日志等现网业务数据，Release 必须保持仓库私有。
 ```
 
 升级产线机器：下载对应平台的包，按[部署手册的升级步骤](DEPLOY.md)操作（先备份数据目录，再换程序目录）。

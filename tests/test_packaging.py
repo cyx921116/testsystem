@@ -342,7 +342,7 @@ def test_copy_data_dir_missing_source_fails(build: ModuleType, tmp_path: Path):
 
 
 def _data_source(tmp_path: Path) -> Path:
-    """现网数据目录假货：数据库 + 固件仓 + 运行期文件（WAL/pid 注入后不进包）。"""
+    """现网数据目录假货：数据库（含账号与会话密钥）+ 固件仓 + 运行期文件（WAL/pid 注入后不进包）。"""
     import sqlite3
 
     source = tmp_path / "srcdata"
@@ -350,6 +350,10 @@ def _data_source(tmp_path: Path) -> Path:
     conn = sqlite3.connect(source / "testsystem.db")
     conn.execute("CREATE TABLE demo(value TEXT)")
     conn.execute("INSERT INTO demo VALUES ('现网库')")
+    conn.execute("CREATE TABLE users(username TEXT PRIMARY KEY, password_salt TEXT, password_hash TEXT)")
+    conn.executemany("INSERT INTO users VALUES (?, ?, ?)", [("admin", "salt-a", "hash-a"), ("operator", "salt-b", "hash-b")])
+    conn.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value_json TEXT)")
+    conn.executemany("INSERT INTO settings VALUES (?, ?)", [("auth_secret", "签名密钥"), ("station_id", '"001"')])
     conn.commit()
     conn.close()
     (source / "firmware").mkdir()
@@ -357,6 +361,28 @@ def _data_source(tmp_path: Path) -> Path:
     (source / "testsystem.db-wal").write_bytes(b"wal")
     (source / "testsystem.pid").write_text("12345", encoding="utf-8")
     return source
+
+
+def _seeded_db_rows(archive: Path, member: str, tag: str) -> tuple[int, set[str]]:
+    """注入后包内 testsystem/data/testsystem.db 的用户数与 settings 键集合（zip/tar.gz 各自取）。"""
+    import sqlite3
+
+    if tag == "zip":
+        with zipfile.ZipFile(archive) as bundle:
+            payload = bundle.read(member)
+    else:
+        with tarfile.open(archive, "r:gz") as bundle:
+            payload = bundle.extractfile(member).read()
+    seeded = Path(str(archive) + ".check.db")
+    seeded.write_bytes(payload)
+    conn = sqlite3.connect(seeded)
+    try:
+        users = conn.execute("SELECT count(*) FROM users").fetchone()[0]
+        keys = {row[0] for row in conn.execute("SELECT key FROM settings")}
+    finally:
+        conn.close()
+    seeded.unlink()
+    return users, keys
 
 
 def _fake_release(tmp_path: Path, tag: str) -> tuple[Path, Path]:
@@ -398,6 +424,30 @@ def test_inject_data_replaces_data_dir_in_zip(build: ModuleType, tmp_path: Path)
         assert copied.execute("SELECT value FROM demo").fetchone()[0] == "现网库"
     finally:
         copied.close()
+    # 默认脱敏：账号与会话密钥不进包，业务设置键与业务数据保留——首启 initialize() 重建默认账号
+    users, keys = _seeded_db_rows(archive, "testsystem-9.9.9-windows-x64/testsystem/data/testsystem.db", "zip")
+    assert users == 0
+    assert "auth_secret" not in keys and "station_id" in keys
+    copied = sqlite3.connect(seeded)
+    try:
+        assert copied.execute("SELECT value FROM demo").fetchone()[0] == "现网库"
+    finally:
+        copied.close()
+
+
+def test_inject_data_keep_credentials_preserves_accounts(build: ModuleType, tmp_path: Path):
+    """--keep-credentials（sanitize=False）：连账号一起带的分发场合，users 与 auth_secret 原样进包。"""
+    source = _data_source(tmp_path)
+    release, _program = _fake_release(tmp_path, "windows-x64")
+    archive = tmp_path / "testsystem-9.9.9-windows-x64.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for path in sorted(release.rglob("*")):
+            if path.is_file():
+                bundle.write(path, path.relative_to(tmp_path).as_posix())
+    build.inject_data(archive, source, sanitize=False)
+    users, keys = _seeded_db_rows(archive, "testsystem-9.9.9-windows-x64/testsystem/data/testsystem.db", "zip")
+    assert users == 2
+    assert "auth_secret" in keys
 
 
 def test_inject_data_replaces_data_dir_in_tar_gz(build: ModuleType, tmp_path: Path):
@@ -428,6 +478,8 @@ def test_inject_data_replaces_data_dir_in_tar_gz(build: ModuleType, tmp_path: Pa
         assert copied.execute("SELECT value FROM demo").fetchone()[0] == "现网库"
     finally:
         copied.close()
+    users, keys = _seeded_db_rows(archive, "testsystem-9.9.9-linux-x64/testsystem/data/testsystem.db", "tar")
+    assert users == 0 and "auth_secret" not in keys
 
 
 def test_inject_data_rejects_missing_archive_and_bad_format(build: ModuleType, tmp_path: Path):

@@ -222,13 +222,23 @@ def copy_vendor_installers(release: Path, tag: str) -> None:
 _DATA_RUNTIME_FILES = {"testsystem.db-wal", "testsystem.db-shm", "testsystem.pid"}
 
 
-def _stage_data_dir(source: Path) -> Path:
+#: 发版包脱敏时清掉的设置键：会话签名密钥（服务每次启动都会重新生成，包里那份留着也是纯风险）
+_SANITIZED_SETTINGS = ("auth_secret",)
+
+
+def _stage_data_dir(source: Path, sanitize: bool = False) -> Path:
     """把现网数据目录做成一致性快照，返回快照目录。
 
     数据库用 SQLite 的 backup API 做一致性快照——服务可能正开着，直接拷文件可能拿到
     半截事务（WAL 里已提交的内容不一定在主文件里）。固件仓 firmware/、backups/、logs/
     原样拷贝；跳过 pid 与 SQLite 运行期文件。装进发布包（copy_data_dir）和往 CI 出的
     发布包里补数据（inject_data）共用这一步。
+
+    sanitize=True 时在快照上做发版脱敏：清空 users 表（密码哈希不随包分发）与会话
+    签名密钥。服务启动时 initialize() 会用 INSERT OR IGNORE 重建默认账号
+    （admin/admin123、operator/operator123，可用 TESTSYSTEM_ADMIN_PASSWORD /
+    TESTSYSTEM_OPERATOR_PASSWORD 环境变量覆盖初始密码）并重新生成会话密钥——
+    解压首启等于全新库的状态，只带了流程、固件登记等业务数据。
     """
     if not source.is_dir():
         raise SystemExit(f"找不到数据目录：{source}（用 --data-dir 指定现网 data 目录）")
@@ -242,6 +252,14 @@ def _stage_data_dir(source: Path) -> Path:
         try:
             with target_conn:
                 source_conn.backup(target_conn)  # 一致性快照：服务在跑也能拿到完整的事务边界
+            if sanitize:
+                tables = {row[0] for row in target_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                with target_conn:
+                    if "users" in tables:
+                        target_conn.execute("DELETE FROM users")
+                    if "settings" in tables:
+                        for key in _SANITIZED_SETTINGS:
+                            target_conn.execute("DELETE FROM settings WHERE key = ?", (key,))
         finally:
             source_conn.close()
             target_conn.close()
@@ -252,6 +270,8 @@ def _stage_data_dir(source: Path) -> Path:
             shutil.copytree(item, target / item.name)
         else:
             shutil.copy2(item, target / item.name)
+    if sanitize:
+        print("==> 已脱敏：账号（含密码哈希）与会话签名密钥不进包；首启自动重建 admin/operator 默认账号")
     return target
 
 
@@ -321,13 +341,16 @@ def _inject_tar(archive: Path, data_prefix: str, staged: Path) -> None:
     temp.replace(archive)
 
 
-def inject_data(archive: Path, source: Path) -> Path:
+def inject_data(archive: Path, source: Path, *, sanitize: bool = True) -> Path:
     """把现网数据目录注进一个已打好的发布包（CI 出的 zip / tar.gz），原包覆盖后返回。
 
     包内 testsystem/data/ 整目录替换为一致性快照（数据库 + 固件仓 + 备份 + 日志）——
     打包版主程序启动时默认就用程序目录下的 data/，解压即带着现网数据开箱启动。
     CI 的 runner 上没有现网数据，发版流程是：CI 出基础包挂 Release → 本地跑本函数注入 →
     把注入后的包传回 Release（见 docs/CI_CD.md 发版步骤）。
+
+    默认 sanitize=True：账号（含密码哈希）与会话签名密钥不进包，首启重建默认账号；
+    --keep-credentials 关掉（比如内部分发、想连账号一起带）。
     """
     if not archive.is_file():
         raise SystemExit(f"找不到发布包：{archive}（--inject-data 要指向已打好的 zip / tar.gz）")
@@ -339,7 +362,7 @@ def inject_data(archive: Path, source: Path) -> Path:
         raise SystemExit(f"不认识的发布包格式：{archive.name}（要 .zip 或 .tar.gz）")
     data_prefix = f"{top}/testsystem/data/"
     program_prefix = f"{top}/testsystem/"
-    staged = _stage_data_dir(source)
+    staged = _stage_data_dir(source, sanitize=sanitize)
     try:
         if archive.suffix == ".zip":
             with zipfile.ZipFile(archive) as probe:
@@ -431,7 +454,10 @@ def main() -> int:
     parser.add_argument("--data-dir", default="",
                         help="现网数据目录（默认 src/data；指定后隐含 --with-data）")
     parser.add_argument("--inject-data", default="",
-                        help="把现网数据目录注进一个已打好的发布包（zip / tar.gz，CI 出的包），原包覆盖；不重新打包")
+                        help="把现网数据目录注进一个已打好的发布包（zip / tar.gz，CI 出的包），原包覆盖；不重新打包。"
+                             "默认脱敏：账号（密码哈希）与会话密钥不进包，首启自动重建默认账号")
+    parser.add_argument("--keep-credentials", action="store_true",
+                        help="--inject-data 时保留账号与会话密钥（默认脱敏；仅限确实要连账号一起分发的场合）")
     arguments = parser.parse_args()
 
     # 注入模式：不重新打包、不看前端新鲜度，把现网数据补进 CI 出的基础包就结束
@@ -439,10 +465,13 @@ def main() -> int:
         source_data = Path(arguments.data_dir).expanduser() if arguments.data_dir else ROOT / "src" / "data"
         if not source_data.is_absolute():
             source_data = (ROOT / source_data).resolve()
-        target = inject_data(Path(arguments.inject_data).expanduser(), source_data)
+        target = inject_data(Path(arguments.inject_data).expanduser(), source_data,
+                             sanitize=not arguments.keep_credentials)
         print()
         print(f"发布包（已注入数据）：{target}（{size_text(target)}）")
         print("包内数据位置：testsystem/data/（打包版主程序启动时默认的数据目录），解压即带着现网数据启动。")
+        if arguments.keep_credentials:
+            print("注意：账号（密码哈希）与会话密钥按 --keep-credentials 保留在包里，这个包不要外发。")
         return 0
 
     version, tag = app_version(), platform_tag()
