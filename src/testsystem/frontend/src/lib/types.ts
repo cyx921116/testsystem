@@ -27,6 +27,8 @@ export interface MasterItem {
   spec?: string;
   /** 产品说明（产品主索引实体的描述字段；本地维护/MES 同步均可带） */
   description?: string;
+  /** 工站所属产品型号（仅 stations；产品行该字段为空） */
+  product_model?: string;
   line?: string;
   station_type?: string;
   source: string;
@@ -283,6 +285,8 @@ export interface FirmwareItem {
   name: string;
   version: string;
   product_model?: string;
+  /** 固件所属整机部件（运控/主控/主轴电机/打刀电机/3D探针无线通讯模块），空 = 通用 */
+  component?: string;
   description?: string;
   size: number;
   sha256: string;

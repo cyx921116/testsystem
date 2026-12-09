@@ -10,9 +10,10 @@ import { unifiedProductOptions } from "../lib/products";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 import FlashChannelsCard from "../components/FlashChannelsCard.vue";
+import { FIRMWARE_COMPONENTS } from "../lib/constants";
 
 const verifying = ref("");
-const registerForm = reactive({ source: "", version: "", model: "", description: "" });
+const registerForm = reactive({ source: "", version: "", model: "", component: "", description: "" });
 const firmwareFile = ref<File | null>(null);
 const fileInput = ref<HTMLInputElement | null>(null);
 /** 清单的产品筛选："" = 全部，"(通用)" = 未指定产品型号的固件，其余为具体产品型号 */
@@ -73,6 +74,7 @@ async function register() {
     const meta = {
       version: registerForm.version.trim(),
       product_model: registerForm.model.trim(),
+      component: registerForm.component,
       description: registerForm.description.trim(),
     };
     let entry: any;
@@ -84,7 +86,7 @@ async function register() {
       if (!source) throw new Error("请填写固件文件路径，或打开文件夹选择固件文件");
       entry = await api("/api/firmware", { method: "POST", body: { source, ...meta } });
     }
-    Object.assign(registerForm, { source: "", version: "", model: "", description: "" });
+    Object.assign(registerForm, { source: "", version: "", model: "", component: "", description: "" });
     firmwareFile.value = null;
     if (fileInput.value) fileInput.value.value = "";
     const role = firmwareRole(entry as FirmwareItem);
@@ -179,7 +181,7 @@ onMounted(async () => {
                   </td>
                   <td>
                     <span class="sn-primary">v{{ item.version }}</span>
-                    <span class="sn-secondary">{{ item.product_model || "通用" }}</span>
+                    <span class="sn-secondary">{{ [item.product_model || "通用", item.component || ""].filter(Boolean).join(" · ") }}</span>
                   </td>
                   <td>
                     <span v-if="firmwareRole(item)" class="sn-primary">{{ firmwareRole(item) }}</span>
@@ -223,12 +225,20 @@ onMounted(async () => {
             </div>
             <div class="field"><label for="firmware-version">固件版本</label><input id="firmware-version" v-model="registerForm.version" placeholder="1.2.0" required></div>
             <div class="field">
-              <label for="firmware-model">适用产品型号（按产品索引固件）</label>
-              <input id="firmware-model" v-model="registerForm.model" list="firmware-model-options" placeholder="DEMO-100">
-              <datalist id="firmware-model-options">
+              <label for="firmware-model">适用产品（从已建立的产品下拉选择）</label>
+              <select id="firmware-model" v-model="registerForm.model">
+                <option value="">通用（未指定产品）</option>
                 <option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option>
-              </datalist>
-              <small>从下拉选已有产品型号或直接输入新产品；烧录台按这里的产品型号索引固件，留空归入「通用」</small>
+              </select>
+              <small>固件按产品索引：下拉来自「产品与工站主数据」里已建立的产品（新产品先到 MES 集成页添加）</small>
+            </div>
+            <div class="field">
+              <label for="firmware-component">固件部件</label>
+              <select id="firmware-component" v-model="registerForm.component">
+                <option value="">通用</option>
+                <option v-for="component in FIRMWARE_COMPONENTS" :key="component" :value="component">{{ component }}</option>
+              </select>
+              <small>固件按整机部件区分：运控 / 主控 / 主轴电机 / 打刀电机 / 3D探针无线通讯模块</small>
             </div>
             <div class="field"><label for="firmware-description">说明（可选）</label><input id="firmware-description" v-model="registerForm.description" placeholder="量产固件"></div>
             <button class="btn btn-primary btn-block" type="submit">登记入仓</button>

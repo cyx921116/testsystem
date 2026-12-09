@@ -328,10 +328,11 @@ class SettingsPayload(BaseModel):
 
 
 class FirmwareRegisterPayload(BaseModel):
-    """固件登记请求体：固件来源路径、版本号、适用产品型号与描述。"""
+    """固件登记请求体：固件来源路径、版本号、适用产品型号、部件与描述。"""
     source: str = Field(min_length=1, max_length=500)
     version: str = Field(min_length=1, max_length=64)
     product_model: str = Field(default="", max_length=64)
+    component: str = Field(default="", max_length=64)
     description: str = Field(default="", max_length=500)
 
 
@@ -388,6 +389,7 @@ class MasterItemPayload(BaseModel):
     description: str = Field(default="", max_length=500)
     line: str = Field(default="", max_length=200)
     station_type: str = Field(default="", max_length=200)
+    product_model: str = Field(default="", max_length=64)
     enabled: bool | None = None
 
 
@@ -1596,7 +1598,7 @@ def list_firmware() -> list[dict[str, Any]]:
 def register_firmware_api(payload: FirmwareRegisterPayload) -> dict[str, Any]:
     """按工作站本地路径登记固件入仓（复制进固件仓并记录校验和）。"""
     try:
-        return register_firmware(payload.source, payload.version, payload.product_model, payload.description)
+        return register_firmware(payload.source, payload.version, payload.product_model, payload.description, payload.component)
     except FlashError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -1610,6 +1612,7 @@ async def upload_firmware_api(
     name: str = Query(min_length=1, max_length=255),
     version: str = Query(min_length=1, max_length=64),
     product_model: str = Query(default="", max_length=64),
+    component: str = Query(default="", max_length=64),
     description: str = Query(default="", max_length=500),
 ) -> dict[str, Any]:
     """浏览器文件选择上传：请求体为固件原始字节，元信息走查询参数。
@@ -1632,7 +1635,7 @@ async def upload_firmware_api(
             staged = Path(staging) / filename
             staged.write_bytes(data)
             try:
-                return register_firmware(staged, version, product_model, description)
+                return register_firmware(staged, version, product_model, description, component)
             except FlashError as exc:
                 raise HTTPException(422, str(exc)) from exc
 

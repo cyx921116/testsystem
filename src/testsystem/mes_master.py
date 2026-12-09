@@ -96,7 +96,7 @@ SIMULATOR_STATIONS = [
 ENTITY_FIELDS = {
     # description 为产品主数据的说明列：产品是全系统主索引实体（code 即产品型号）
     "products": ["code", "name", "spec", "description"],
-    "stations": ["code", "name", "line", "station_type"],
+    "stations": ["code", "name", "line", "station_type", "product_model"],
 }
 
 

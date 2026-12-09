@@ -265,21 +265,30 @@ def save_firmware_index(index: list[dict[str, Any]]) -> None:
     os.replace(temp_path, target)
 
 
+#: 固件按整机部件分类（产品主索引下的二级索引）：登记、固件仓展示、烧录台/流程选固件都用这一份口径
+FIRMWARE_COMPONENTS = ("运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块")
+
+
 def register_firmware(
     source: str | Path,
     version: str,
     product_model: str = "",
     description: str = "",
+    component: str = "",
 ) -> dict[str, Any]:
     """把固件文件复制进固件仓并登记到清单，返回清单条目。同名固件重新登记会覆盖旧条目。
 
     文件名与清单文件 firmware.json 相同（不区分大小写）的固件会被拒绝，防止覆盖清单。
+    component 为固件所属部件（FIRMWARE_COMPONENTS 之一），按产品+部件二级索引；留空 = 通用。
     """
     source_path = Path(source)
     if not source_path.is_file():
         raise FlashError(f"固件文件不存在：{source_path}")
     if not str(version).strip():
         raise FlashError("固件版本不能为空")
+    component = str(component or "").strip()
+    if component and component not in FIRMWARE_COMPONENTS:
+        raise FlashError(f"固件部件应为 {' / '.join(FIRMWARE_COMPONENTS)} 之一，收到：{component}")
     if source_path.name.lower() == INDEX_FILE:
         raise FlashError(f"固件文件名不能为 {INDEX_FILE}（与固件清单文件冲突）")
     with _INDEX_LOCK:
@@ -293,6 +302,7 @@ def register_firmware(
             "name": source_path.name,
             "version": str(version),
             "product_model": product_model,
+            "component": component,
             "description": description,
             "size": target_path.stat().st_size,
             "sha256": sha256_file(target_path),

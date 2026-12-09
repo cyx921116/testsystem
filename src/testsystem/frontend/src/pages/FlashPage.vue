@@ -368,9 +368,11 @@ function firmwareRoleByName(name: string): string {
   return item ? firmwareRole(item) : "";
 }
 
-function firmwareOptionLabel(item: FirmwareItem): string {
+function firmwareOptionLabel(item: FirmwareItem, withComponent = false): string {
   const role = firmwareRole(item);
-  return `v${item.version} · ${item.name}${role ? `（${role}）` : ""}`;
+  const component = (item.component || "").trim();
+  const prefix = withComponent && component ? `[${component}] ` : "";
+  return `${prefix}v${item.version} · ${item.name}${role ? `（${role}）` : ""}`;
 }
 
 /** 固件仓里登记过的产品型号（去重排序）：烧录台行内产品索引下拉的选项。 */
@@ -390,18 +392,26 @@ function rowFirmwareGroups(row: JobRow): FirmwareGroup[] {
         return !model || model === wanted;
       })
     : data.firmware;
+  // 分组口径：选了产品 → 按部件分组（运控/主控/…，部件即产品下的二级索引）；
+  // 全部产品 → 按产品分组（选项文本带部件，见 firmwareOptionLabel）
+  const byComponent = Boolean(wanted);
   const groups = new Map<string, FirmwareItem[]>();
   for (const item of list) {
-    const model = (item.product_model || "").trim();
-    const label = model || "通用（未指定产品）";
+    const label = byComponent
+      ? (item.component || "").trim() || "通用部件"
+      : (item.product_model || "").trim() || "通用（未指定产品）";
     const bucket = groups.get(label);
     if (bucket) bucket.push(item);
     else groups.set(label, [item]);
   }
+  const order = byComponent ? ["运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块", "通用部件"] : [];
   const sorted = [...groups.entries()].sort((a, b) => {
-    // 选了产品时该产品组排最前；其余产品按名称排序，通用组固定在最后
-    if (wanted && a[0] === wanted) return -1;
-    if (wanted && b[0] === wanted) return 1;
+    // 按部件：走固定部件顺序，通用最后；按产品：选中产品组最前，通用最后
+    if (byComponent) {
+      const ia = order.indexOf(a[0]);
+      const ib = order.indexOf(b[0]);
+      return (ia < 0 ? order.length : ia) - (ib < 0 ? order.length : ib);
+    }
     if (a[0] === "通用（未指定产品）") return 1;
     if (b[0] === "通用（未指定产品）") return -1;
     return a[0].localeCompare(b[0]);
@@ -682,6 +692,13 @@ function toolOutput(job: FlashJob): string {
           <div class="card-body submit-body">
             <div v-for="(row, index) in rows" :key="index" class="submit-row">
               <span class="row-index">{{ index + 1 }}</span>
+              <select v-model="row.product" class="row-product" :aria-label="`第 ${index + 1} 行产品`" @change="onRowProductChange(row)">
+                <option value="">全部产品</option>
+                <option v-if="row.product && !productOptions.includes(row.product)" :value="row.product">
+                  {{ row.product }}（固件仓已无该产品）
+                </option>
+                <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
+              </select>
               <select v-model="row.backend" class="row-backend" :aria-label="`第 ${index + 1} 行烧录方式`" @change="onRowBackendChange(row)">
                 <option v-for="item in flasherList" :key="item.name" :value="item.name">
                   {{ backendLabels[item.name] || item.name }}{{ item.driver_available ? "" : "（驱动缺失）" }}
@@ -710,13 +727,6 @@ function toolOutput(job: FlashJob): string {
                 :aria-label="`第 ${index + 1} 行${primaryOf(row.backend).label}`"
               >
               <span v-else class="row-param placeholder"></span>
-              <select v-model="row.product" class="row-product" :aria-label="`第 ${index + 1} 行产品`" @change="onRowProductChange(row)">
-                <option value="">全部产品</option>
-                <option v-if="row.product && !productOptions.includes(row.product)" :value="row.product">
-                  {{ row.product }}（固件仓已无该产品）
-                </option>
-                <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
-              </select>
               <select v-model="row.firmware" class="row-firmware" :aria-label="`第 ${index + 1} 行固件`">
                 <option value="" disabled>选择固件</option>
                 <option v-if="row.firmware && !data.firmware.some((item) => item.name === row.firmware)" :value="row.firmware">
@@ -727,7 +737,7 @@ function toolOutput(job: FlashJob): string {
                   :key="group.label"
                   :label="`${group.label}（${group.items.length}）`"
                 >
-                  <option v-for="item in group.items" :key="item.name" :value="item.name">{{ firmwareOptionLabel(item) }}</option>
+                  <option v-for="item in group.items" :key="item.name" :value="item.name">{{ firmwareOptionLabel(item, !row.product) }}</option>
                 </optgroup>
               </select>
               <input v-model="row.sn" class="row-sn" placeholder="SN（可选）" :aria-label="`第 ${index + 1} 行 SN`">
@@ -1023,7 +1033,7 @@ function toolOutput(job: FlashJob): string {
 /* 大屏上不把单个下拉/输入拉到整行那么宽（保留操作区留白），窄屏仍可收缩/换行 */
 .row-backend { flex: 1 1 150px; max-width: 250px; }
 .row-port, .row-param { flex: 1 1 130px; max-width: 220px; }
-.row-product { flex: 0 1 150px; max-width: 180px; }
+.row-product { flex: 0 0 160px; max-width: 160px; font-weight: 600; }
 .row-firmware { flex: 1.4 1 200px; max-width: 400px; }
 .row-sn { flex: 1 1 130px; max-width: 260px; }
 .row-target { flex: 0.8 1 104px; max-width: 200px; }

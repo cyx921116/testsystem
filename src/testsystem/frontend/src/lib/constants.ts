@@ -298,3 +298,6 @@ export function agingStatusText(status?: string): string {
 
 /** 趋势图曲线配色（多条监控变量叠加时按顺序取用）。 */
 export const metricColors = ["#f0b64a", "#4cc9f0", "#4ade80", "#e8833f", "#c084fc", "#f472b6", "#a3e635", "#facc15"];
+
+/** 固件按整机部件分类：固件登记、固件仓展示、烧录台/流程选固件的二级索引口径（与后端 FIRMWARE_COMPONENTS 一致）。 */
+export const FIRMWARE_COMPONENTS = ["运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块"] as const;

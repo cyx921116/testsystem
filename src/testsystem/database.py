@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS mes_stations (
     name TEXT NOT NULL,
     line TEXT NOT NULL DEFAULT '',
     station_type TEXT NOT NULL DEFAULT '',
+    product_model TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'local' CHECK(source IN ('mes', 'local')),
     enabled INTEGER NOT NULL DEFAULT 1,
     raw_json TEXT NOT NULL DEFAULT '{}',
@@ -655,6 +656,10 @@ class Database:
             product_columns = {row["name"] for row in connection.execute("PRAGMA table_info(mes_products)").fetchall()}
             if "description" not in product_columns:
                 connection.execute("ALTER TABLE mes_products ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+            # mes_stations 补 product_model：工站按产品索引（建工站时从已建产品下拉选择，空 = 通用工站）
+            station_columns = {row["name"] for row in connection.execute("PRAGMA table_info(mes_stations)").fetchall()}
+            if "product_model" not in station_columns:
+                connection.execute("ALTER TABLE mes_stations ADD COLUMN product_model TEXT NOT NULL DEFAULT ''")
             # 烧录任务与追溯记录补 product_model：烧录台行选的产品随任务/记录留痕
             # （老数据留空 = 通用/未知，不做固件名反查回填）
             for table in ("flash_jobs", "flash_records"):
