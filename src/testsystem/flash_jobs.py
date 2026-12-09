@@ -374,14 +374,14 @@ class FlashJobManager:
         for key in keys:
             holder = RESOURCES.holder(key) or occupied.get(key)
             if holder:
-                self._finish(job_id, "FAIL", f"{resource_label(key)} 正被 {holder} 占用", {})
                 self._record_failure(job, job_id, f"{resource_label(key)} 正被 {holder} 占用", 0)
+                self._finish(job_id, "FAIL", f"{resource_label(key)} 正被 {holder} 占用", {})
                 return
         conflict = RESOURCES.bind(owner, f"烧录台任务 #{job_id}（{job['sn'] or job['firmware_name']}）", keys)
         if conflict:
             message = f"{resource_label(keys[0]) if keys else '资源'} 正被 {conflict} 占用"
-            self._finish(job_id, "FAIL", message, {})
             self._record_failure(job, job_id, message, 0)
+            self._finish(job_id, "FAIL", message, {})
             return
         flasher = None
         stuck = False
@@ -530,6 +530,24 @@ class FlashJobManager:
             traceback.print_exc()  # 落盘失败要能从服务日志看到原因，不能无声吞掉
             return ""
 
+    def _record_failure(self, job: dict[str, Any], job_id: int, message: str, duration_ms: int) -> None:
+        """资源冲突等无工具输出的失败留痕：先落追溯记录，调用方再更新任务状态。"""
+        request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": {}, "variables": {}}
+        result = {
+            "ok": False,
+            "backend": job.get("backend", ""),
+            "firmware": {},
+            "message": message,
+            "duration_ms": duration_ms,
+            "details": {},
+            "finished_at": utc_now(),
+        }
+        context = {"run_id": "", "item": f"flash-job:{job_id}", "station": job["station"], "operator": job["operator"]}
+        try:
+            insert_flash_record(self._db, build_flash_record(request, result, context))
+        except Exception:
+            pass  # 留痕失败不遮蔽任务本身的失败原因
+
     def _fail(self, job_id: int, job: dict[str, Any], message: str, started: float,
               details: dict[str, Any] | None = None) -> None:
         """失败收尾：更新任务状态 + 写一条失败的 flash_records（成败都要可追溯）。
@@ -548,7 +566,6 @@ class FlashJobManager:
                 message = summary
             details = {"log_tail": raw[-2000:], **(details or {})}
         duration_ms = int((time.monotonic() - started) * 1000)
-        self._finish(job_id, "FAIL", message, details or {}, duration_ms)
         request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": {}, "variables": {}}
         result = {
             "ok": False,
@@ -561,9 +578,11 @@ class FlashJobManager:
         }
         context = {"run_id": "", "item": f"flash-job:{job_id}", "station": job["station"], "operator": job["operator"]}
         try:
+            # 先落追溯记录再更新任务状态：调用方（测试/轮询）看到 FAIL 时记录必须已经可查
             insert_flash_record(self._db, build_flash_record(request, result, context))
         except Exception:
             pass  # 留痕失败不遮蔽任务本身的失败原因
+        self._finish(job_id, "FAIL", message, details or {}, duration_ms)
 
     def _finish(
         self,
