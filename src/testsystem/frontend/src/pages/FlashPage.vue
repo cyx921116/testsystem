@@ -24,6 +24,8 @@ interface JobRow {
   backend: string;
   /** 主连接参数：串口类为 COMx，pyocd 为目标器件，峰岹为芯片索引，jlink 为器件名 */
   param: string;
+  /** 产品型号索引："" = 全部产品；选中后固件下拉只显示该产品（含通用固件） */
+  product: string;
   firmware: string;
   sn: string;
   target: string;
@@ -73,6 +75,8 @@ function rowFromMemory(memory: any): JobRow {
   return {
     backend,
     param,
+    // 记忆里的产品可能已从固件仓消失：onMounted 同步时清不到的选择由下拉兜底显示
+    product: String(memory?.product ?? ""),
     firmware: String(memory?.firmware ?? ""),
     sn: String(memory?.sn ?? ""),
     target: String(memory?.target ?? ""),
@@ -194,6 +198,7 @@ function emptyRow(backend = "flashmagic"): JobRow {
   return {
     backend,
     param: defaultParam(backend),
+    product: "",
     firmware: "",
     sn: "",
     target: "",
@@ -363,6 +368,60 @@ function firmwareRoleByName(name: string): string {
 function firmwareOptionLabel(item: FirmwareItem): string {
   const role = firmwareRole(item);
   return `v${item.version} · ${item.name}${role ? `（${role}）` : ""}`;
+}
+
+/** 固件仓里登记过的产品型号（去重排序）：烧录台行内产品索引下拉的选项。 */
+const productOptions = computed<string[]>(() => {
+  const models = new Set<string>();
+  for (const item of data.firmware) {
+    const model = (item.product_model || "").trim();
+    if (model) models.add(model);
+  }
+  return [...models].sort((a, b) => a.localeCompare(b));
+});
+
+interface FirmwareGroup {
+  label: string;
+  items: FirmwareItem[];
+}
+
+/** 行内固件下拉按产品分组：选了产品只显示该产品 + 通用（未指定产品）的固件；"" 显示全部。 */
+function rowFirmwareGroups(row: JobRow): FirmwareGroup[] {
+  const wanted = row.product.trim();
+  const list = wanted
+    ? data.firmware.filter((item) => {
+        const model = (item.product_model || "").trim();
+        return !model || model === wanted;
+      })
+    : data.firmware;
+  const groups = new Map<string, FirmwareItem[]>();
+  for (const item of list) {
+    const model = (item.product_model || "").trim();
+    const label = model || "通用（未指定产品）";
+    const bucket = groups.get(label);
+    if (bucket) bucket.push(item);
+    else groups.set(label, [item]);
+  }
+  const sorted = [...groups.entries()].sort((a, b) => {
+    // 选了产品时该产品组排最前；其余产品按名称排序，通用组固定在最后
+    if (wanted && a[0] === wanted) return -1;
+    if (wanted && b[0] === wanted) return 1;
+    if (a[0] === "通用（未指定产品）") return 1;
+    if (b[0] === "通用（未指定产品）") return -1;
+    return a[0].localeCompare(b[0]);
+  });
+  return sorted.map(([label, items]) => ({ label, items }));
+}
+
+/** 切换行内产品索引：当前固件不在新索引里就清掉，避免选了别的产品还带着旧固件提交。 */
+function onRowProductChange(row: JobRow) {
+  const wanted = row.product.trim();
+  if (!row.firmware) return;
+  const match = data.firmware.find((item) => item.name === row.firmware);
+  const model = (match?.product_model || "").trim();
+  if (wanted && model && model !== wanted) {
+    row.firmware = "";
+  }
 }
 
 /** 毫秒 → 「1分25秒」；不足一分钟显示秒。 */
@@ -603,7 +662,7 @@ function toolOutput(job: FlashJob): string {
     <div class="page-toolbar">
       <div>
         <h2>烧录台</h2>
-        <p>每行选烧录方式和串口（峰岹选芯片索引、SWD 填目标器件）+ 固件，点本行「烧录」单独提交；各行互不影响，同一串口一次只烧一台，不同串口/探针可并行。</p>
+        <p>每行选烧录方式和串口（峰岹选芯片索引、SWD 填目标器件），按产品索引固件（行内选产品，固件下拉只出该产品与通用固件），点本行「烧录」单独提交；各行互不影响，同一串口一次只烧一台，不同串口/探针可并行。</p>
       </div>
       <div class="toolbar-actions">
         <RouterLink v-if="hasFeature('firmware')" class="btn btn-small btn-secondary" to="/firmware?focus=channels">烧录通道配置</RouterLink>
@@ -629,7 +688,12 @@ function toolOutput(job: FlashJob): string {
                   {{ backendLabels[item.name] || item.name }}{{ item.driver_available ? "" : "（驱动缺失）" }}
                 </option>
               </select>
-              <select v-if="primaryOf(row.backend).kind === 'serialPort'" v-model="row.param" class="row-port" :aria-label="`第 ${index + 1} 行烧录串口`">
+              <select
+                v-if="primaryOf(row.backend).kind === 'serialPort'"
+                v-model="row.param"
+                class="row-port"
+                :aria-label="`第 ${index + 1} 行烧录串口`"
+              >
                 <option value="" disabled>选择串口</option>
                 <option v-if="row.param && !serialPorts.some((port) => port.device === row.param)" :value="row.param">
                   {{ row.param }}（当前未检测到）
@@ -647,9 +711,25 @@ function toolOutput(job: FlashJob): string {
                 :aria-label="`第 ${index + 1} 行${primaryOf(row.backend).label}`"
               >
               <span v-else class="row-param placeholder"></span>
+              <select v-model="row.product" class="row-product" :aria-label="`第 ${index + 1} 行产品`" @change="onRowProductChange(row)">
+                <option value="">全部产品</option>
+                <option v-if="row.product && !productOptions.includes(row.product)" :value="row.product">
+                  {{ row.product }}（固件仓已无该产品）
+                </option>
+                <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
+              </select>
               <select v-model="row.firmware" class="row-firmware" :aria-label="`第 ${index + 1} 行固件`">
                 <option value="" disabled>选择固件</option>
-                <option v-for="item in data.firmware" :key="item.name" :value="item.name">{{ firmwareOptionLabel(item) }}</option>
+                <option v-if="row.firmware && !data.firmware.some((item) => item.name === row.firmware)" :value="row.firmware">
+                  {{ row.firmware }}（当前未登记）
+                </option>
+                <optgroup
+                  v-for="group in rowFirmwareGroups(row)"
+                  :key="group.label"
+                  :label="`${group.label}（${group.items.length}）`"
+                >
+                  <option v-for="item in group.items" :key="item.name" :value="item.name">{{ firmwareOptionLabel(item) }}</option>
+                </optgroup>
               </select>
               <input v-model="row.sn" class="row-sn" placeholder="SN（可选）" :aria-label="`第 ${index + 1} 行 SN`">
               <input v-model="row.target" class="row-target" placeholder="槽位（可选）" :aria-label="`第 ${index + 1} 行槽位`">
@@ -937,6 +1017,7 @@ function toolOutput(job: FlashJob): string {
 /* 大屏上不把单个下拉/输入拉到整行那么宽（保留操作区留白），窄屏仍可收缩/换行 */
 .row-backend { flex: 1 1 150px; max-width: 250px; }
 .row-port, .row-param { flex: 1 1 130px; max-width: 220px; }
+.row-product { flex: 0 1 150px; max-width: 180px; }
 .row-firmware { flex: 1.4 1 200px; max-width: 400px; }
 .row-sn { flex: 1 1 130px; max-width: 260px; }
 .row-target { flex: 0.8 1 104px; max-width: 200px; }
