@@ -198,6 +198,18 @@ const masterForms = reactive<Record<Entity, { values: Record<string, string>; ed
 });
 const masterSearch = reactive<Record<Entity, string>>({ products: "", stations: "" });
 
+/** 工站列表按所属产品筛选（空串 = 全部产品）。一个产品可能有多台工站，选产品后只看它名下的。 */
+const stationProductFilter = ref("");
+
+/** 产品筛选下拉的选项：主数据里的全部产品（含停用，停用的也允许查它名下的工站）。 */
+const stationProductOptions = computed(() =>
+  [...data.master.products]
+    .sort((a, b) => a.code.localeCompare(b.code))
+    .map((item) => ({ code: item.code, label: `${item.code} · ${item.name}${item.enabled ? "" : "（停用）"}` })),
+);
+
+const stationFilterActive = computed(() => Boolean(stationProductFilter.value));
+
 /** 正在添加 / 编辑的那一类主数据（弹窗开着时非空）。 */
 const masterModalEntity = ref<Entity | null>(null);
 const modalMeta = computed(() => (masterModalEntity.value ? entityMeta[masterModalEntity.value] : null));
@@ -212,7 +224,11 @@ const syncMeta = computed(() => {
 
 function filteredItems(entity: Entity): MasterItem[] {
   const keyword = masterSearch[entity].trim().toLowerCase();
-  const items = data.master[entity];
+  let items = data.master[entity];
+  // 工站额外按所属产品筛选：选中产品后只列出挂在这个产品下的工站（通用工站不显示）
+  if (entity === "stations" && stationProductFilter.value) {
+    items = items.filter((item) => (item.product_model || "") === stationProductFilter.value);
+  }
   if (!keyword) return items;
   return items.filter((item) =>
     item.code.toLowerCase().includes(keyword)
@@ -492,6 +508,15 @@ onMounted(() => {
         <div class="card-header">
           <div><span class="eyebrow">{{ entityMeta[entity].eyebrow }}</span><h2>{{ entityMeta[entity].label }}</h2></div>
           <div class="toolbar-actions">
+            <select
+              v-if="entity === 'stations'"
+              v-model="stationProductFilter"
+              class="input master-filter"
+              title="按所属产品筛选工站"
+            >
+              <option value="">全部产品</option>
+              <option v-for="option in stationProductOptions" :key="option.code" :value="option.code">{{ option.label }}</option>
+            </select>
             <input v-model="masterSearch[entity]" class="input master-search" :placeholder="`搜索${entityMeta[entity].label}…`" spellcheck="false">
             <button class="btn btn-small btn-secondary" type="button" @click="syncMaster(entity)">同步{{ entityMeta[entity].label }}</button>
             <button class="btn btn-small btn-primary" type="button" @click="openCreate(entity)">＋ 添加本地{{ entityMeta[entity].label }}</button>
@@ -536,7 +561,10 @@ onMounted(() => {
               </tr>
               <tr v-if="!filteredItems(entity).length">
                 <td :colspan="entity === 'products' ? 6 : 7" class="empty-row">
-                  暂无数据：点右上角「同步」从主数据来源拉取，或「添加本地{{ entityMeta[entity].label }}」
+                  <template v-if="entity === 'stations' && stationFilterActive">
+                    该产品下暂无工站：可切回「全部产品」，或点「＋ 添加本地工站」并把所属产品选成它
+                  </template>
+                  <template v-else>暂无数据：点右上角「同步」从主数据来源拉取，或「添加本地{{ entityMeta[entity].label }}」</template>
                 </td>
               </tr>
             </tbody>
@@ -641,6 +669,7 @@ onMounted(() => {
 .master-card { margin-bottom: 16px; }
 .master-card .card-header { flex-wrap: wrap; }
 .master-search { width: 220px; max-width: 100%; padding: 6px 9px; font-size: 12.5px; }
+.master-filter { width: 170px; max-width: 100%; padding: 6px 9px; font-size: 12.5px; }
 .master-table-wrap { max-height: 360px; overflow-y: auto; border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
 .source-tag { margin-left: 8px; padding: 1px 6px; border-radius: 4px; color: var(--text-2); background: var(--surface-3); font-size: 10.5px; font-weight: 600; vertical-align: 1px; }
 .master-hint { color: var(--text-3); font-size: 12px; line-height: 1.7; }
