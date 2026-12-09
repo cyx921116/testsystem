@@ -443,6 +443,25 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 
 **没有新增数据表**，`aging_channels` 补了 `script_id` / `script_name` / `script_version` / `flow_json` 四列（服务启动时自动补，不需要手工迁移）。
 
+## 22. 0.9.0 的改动（相对提交 `d728379`）
+
+0.9.0 相对 0.8.0（合并提交 `d728379`，2026-12-09）的主要变化：一个工站可以绑定多个流程、合格与复测按「SN + 流程」判定并可由 MES 配置整体关闭、MES 集成页与工站筛选、流程编排页重构（纯前端，接口不变）。来历与升级注意事项见[变更记录](CHANGELOG.md)。
+
+**有变化的接口**（字段、权限与错误码以第 4 / 9 / 11 节的表格为准，这里只列变化点）
+
+| 接口 | 变化 |
+| --- | --- |
+| `POST /api/scripts`、`PUT /api/scripts/{id}` | **不再**因「同产品同工站已有启用流程」返回 409；`station_code` 只校验主数据存在且启用 |
+| `POST /api/test-runs/scan` | 合格与复测判定按「SN + 流程」：`report` 只带本流程最近一份报告，`attempt` / `max_attempts` 只数本流程；MES 配置关闭 `repeat_test_guard` 时返回 `max_attempts: 0`（不限），`message` 说明限制已关闭 |
+| `POST /api/test-runs` | 事务内复检同样按「SN + 流程」；关闭 `repeat_test_guard` 时跳过「已合格」与次数上限（其余工位/资源/并行限制不变） |
+| `GET / PUT /api/mes/config` | 新增 `repeat_test_guard: {enabled}`（默认 `{enabled: true}`）；`enabled` 非布尔 422 |
+| `GET /api/reports`、`GET /api/reports/export.csv` 等 | 报告新增 `script_id`（所属流程）；筛选与分页字段不变 |
+
+**数据与迁移**
+
+- `reports` 新增 `script_id` 列：服务启动时自动补列，并从每份报告的 `report_json.script.id` 回填；同时建索引 `idx_reports_sn_script(sn, script_id)`。回填不到的老报告 `script_id` 为 `NULL`，不计入任何流程的合格/复测次数。
+- MES 配置 `repeat_test_guard` 缺省开启（与 0.8.0 行为一致），无需手工迁移。
+
 ## 21. 0.8.0 的改动（相对提交 `6c944a7`）
 
 0.8.0 相对 0.7.1（合并提交 `6c944a7`，2026-12-08）没有新增接口，主要是烧录域的字段与行为变化：CC2530 烧录后端、烧录通道与串口解耦、产品主索引贯穿固件/流程/老化/运行/报告。来历和升级注意事项见[变更记录](CHANGELOG.md)。
@@ -452,11 +471,11 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 | 接口 | 变化 |
 | --- | --- |
 | `GET /api/flashers` | 后端目录新增 `cc2530`（TI SmartRF Flash Programmer，资源标识 `cc2530:local`，固件要求 Intel HEX） |
-| `GET|PUT /api/flasher/profiles` | **通道不再保存串口**：串口改在烧录台每行或流程 `flash` 动作的 `serialport` 运行时指定；旧配置里的 `serialport`/`port` 仍兼容（没有运行时指定时沿用） |
+| `GET / PUT /api/flasher/profiles` | **通道不再保存串口**：串口改在烧录台每行或流程 `flash` 动作的 `serialport` 运行时指定；旧配置里的 `serialport`/`port` 仍兼容（没有运行时指定时沿用） |
 | `POST /api/flash-jobs` | items 支持 `backend` + `config`（与 `profile` 二选一，完整参数随任务存 `flash_jobs.config_json`，不写回通道）；新增 `product_model`（产品主索引随任务/追溯留痕；固件登记的产品与所选不一致时 422，通用固件放行） |
 | `GET /api/flash-records` | 新增 `product` 筛选参数（产品型号精确，`-` = 通用/未指定）；item 新增产品字段 |
 | `POST /api/firmware/upload`、`GET /api/firmware` | 固件登记新增 `component` 部件字段（运控 / 主控 / 主轴电机 / 打刀电机 / 3D探针无线通讯模块），清单按产品与部件分组 |
-| `GET|POST /api/mes/stations` | 工站新增 `product_model`（所属产品，空 = 通用工站） |
+| `GET / POST /api/mes/stations` | 工站新增 `product_model`（所属产品，空 = 通用工站） |
 
 **数据与依赖**
 
