@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /** 命名烧录通道管理（流程里的“固件烧录”动作按通道名执行）。
  *
- * 从固件烧录页搬到这里：烧录台默认行内直接选“烧录方式 + 串口”即可，命名通道属于
- * 高级用法（多工位/流程复用），折叠在烧录台里维护。
+ * 放在固件烧录页：这是工程配置页，流程作者在这里维护多工位的串口/探针参数；
+ * 烧录台每行的「参数」弹窗复用同一份后端字段定义做临时调整。
  */
 import { computed, onMounted, reactive, ref } from "vue";
 import { api } from "../lib/api";
@@ -12,6 +12,7 @@ import { data, loadFlasherProfiles } from "../stores/data";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 import { BACKEND_FIELDS, backendLabels } from "../lib/flashBackends";
+import FlashBackendFields from "./FlashBackendFields.vue";
 
 const flashers = ref<FlasherInfo[]>([]);
 const serialPorts = ref<SerialPortInfo[]>([]);
@@ -28,9 +29,10 @@ const testingChannel = ref(false);
 const showAdvanced = ref(false);
 const channelResult = reactive<{ kind: "" | "success" | "error"; text: string }>({ kind: "", text: "" });
 
-const hasAdvancedFields = computed(() =>
-  (BACKEND_FIELDS[editBackend.value] ?? []).some((field) => field.advanced),
-);
+/** 通道表单不显示串口字段：串口只在烧录台/流程烧录动作里按当次连接选择。 */
+const editFields = computed(() => (BACKEND_FIELDS[editBackend.value] ?? []).filter((field) => !field.serialPort));
+const hidesSerialPort = computed(() => (BACKEND_FIELDS[editBackend.value] ?? []).some((field) => field.serialPort));
+const hasAdvancedFields = computed(() => editFields.value.some((field) => field.advanced));
 const driverAvailable = computed(() => {
   const map: Record<string, boolean> = {};
   flashers.value.forEach((item) => (map[item.name] = item.driver_available));
@@ -60,8 +62,9 @@ function rememberBackend(backend: string) {
 function profileSummary(profile: FlasherProfile): string {
   const config = profile.config || {};
   const parts: string[] = [];
+  // 老通道里可能还存着串口：标成“旧串口”，新通道不再配置串口
   const port = config.serialport || config.port;
-  if (port) parts.push(String(port));
+  if (port) parts.push(`旧串口 ${port}`);
   if (config.baudrate) parts.push(String(config.baudrate));
   if (config.target) parts.push(String(config.target));
   return parts.join(" · ") || `${Object.keys(config).length} 项参数`;
@@ -92,7 +95,7 @@ async function refreshSerialPorts() {
 
 function loadEditForm(config: Record<string, any>) {
   Object.keys(editForm).forEach((key) => delete editForm[key]);
-  (BACKEND_FIELDS[editBackend.value] ?? []).forEach((field) => {
+  editFields.value.forEach((field) => {
     const value = config[field.key] ?? field.default;
     editForm[field.key] = field.type === "checkbox" ? Boolean(value) : value ?? "";
   });
@@ -132,7 +135,7 @@ function onBackendChange() {
 function collectChannelConfig(): Record<string, unknown> {
   const config = parseJsonField(editJson.value || "{}", "通道参数");
   if (!config || Array.isArray(config) || typeof config !== "object") throw new Error("通道参数必须是 JSON 对象");
-  (BACKEND_FIELDS[editBackend.value] ?? []).forEach((field) => {
+  editFields.value.forEach((field) => {
     const value = editForm[field.key];
     if (field.type === "checkbox") config[field.key] = Boolean(value);
     else if (field.type === "number") {
@@ -149,6 +152,14 @@ async function saveProfiles(next: FlasherProfiles) {
   data.flashProfiles = saved;
 }
 
+/** 保存前重新取一次最新列表：接口是“全量覆盖”，用页面打开时的旧列表保存，
+ * 会把另一个窗口/另一台机器刚加的通道冲掉（CC2530 这类通道消失的常见原因）。 */
+async function freshProfiles(): Promise<FlasherProfiles> {
+  const latest = await api<FlasherProfiles>("/api/flasher/profiles");
+  data.flashProfiles = latest;
+  return latest;
+}
+
 async function saveChannel() {
   if (savingProfiles.value) return;
   const name = editName.value.trim();
@@ -163,18 +174,19 @@ async function saveChannel() {
     toast((error as Error).message, "error");
     return;
   }
-  const list = profiles.value.map((entry) => ({ ...entry }));
-  const existing = list.findIndex((entry) => entry.name === (editOriginalName.value || name));
-  if (existing >= 0 && list.some((entry, index) => index !== existing && entry.name === name)) {
-    toast(`通道名字重复：${name}`, "error");
-    return;
-  }
-  const entry = { name, backend: editBackend.value, config };
-  if (existing >= 0) list[existing] = entry;
-  else list.push(entry);
   savingProfiles.value = true;
   try {
-    await saveProfiles({ default: defaultProfile.value || name, profiles: list });
+    const latest = await freshProfiles();
+    const list = latest.profiles.map((entry) => ({ ...entry }));
+    const existing = list.findIndex((entry) => entry.name === (editOriginalName.value || name));
+    if (existing >= 0 && list.some((entry, index) => index !== existing && entry.name === name)) {
+      toast(`通道名字重复：${name}`, "error");
+      return;
+    }
+    const entry = { name, backend: editBackend.value, config };
+    if (existing >= 0) list[existing] = entry;
+    else list.push(entry);
+    await saveProfiles({ default: latest.default || name, profiles: list });
     rememberBackend(editBackend.value);
     editing.value = false;
     toast(`通道「${name}」已保存`, "success");
@@ -187,7 +199,8 @@ async function saveChannel() {
 
 async function makeDefault(name: string) {
   try {
-    await saveProfiles({ default: name, profiles: profiles.value.map((entry) => ({ ...entry })) });
+    const latest = await freshProfiles();
+    await saveProfiles({ default: name, profiles: latest.profiles.map((entry) => ({ ...entry })) });
     toast(`默认通道已切换为「${name}」`, "success");
   } catch (error) {
     toast((error as Error).message, "error");
@@ -195,7 +208,14 @@ async function makeDefault(name: string) {
 }
 
 async function removeChannel(name: string) {
-  if (profiles.value.length <= 1) {
+  let latest: FlasherProfiles;
+  try {
+    latest = await freshProfiles();
+  } catch (error) {
+    toast((error as Error).message, "error");
+    return;
+  }
+  if (latest.profiles.length <= 1) {
     toast("至少保留一条通道", "error");
     return;
   }
@@ -206,9 +226,9 @@ async function removeChannel(name: string) {
     danger: true,
   });
   if (!ok) return;
-  const list = profiles.value.filter((entry) => entry.name !== name);
+  const list = latest.profiles.filter((entry) => entry.name !== name);
   try {
-    await saveProfiles({ default: defaultProfile.value === name ? list[0].name : defaultProfile.value, profiles: list });
+    await saveProfiles({ default: latest.default === name ? list[0].name : latest.default, profiles: list });
     toast(`通道「${name}」已删除`, "success");
   } catch (error) {
     toast((error as Error).message, "error");
@@ -222,6 +242,12 @@ async function testChannel() {
     config = collectChannelConfig();
   } catch (error) {
     toast((error as Error).message, "error");
+    return;
+  }
+  const serialField = (BACKEND_FIELDS[editBackend.value] ?? []).find((field) => field.serialPort);
+  if (serialField && !String(config[serialField.key] ?? "").trim()) {
+    channelResult.kind = "error";
+    channelResult.text = "串口不在通道里配置（到烧录台对应行选择）。保存后可在烧录台这一行的「参数」里测试连接。";
     return;
   }
   testingChannel.value = true;
@@ -246,9 +272,9 @@ onMounted(loadAll);
 </script>
 
 <template>
-  <article class="card">
+  <article id="flash-channels" class="card">
     <div class="card-header">
-      <div><span class="eyebrow">FLASHER PROFILES</span><h2>命名通道（流程烧录用）</h2></div>
+      <div><span class="eyebrow">FLASHER PROFILES</span><h2>烧录通道（烧录方式预设）</h2></div>
       <button v-if="!editing" class="btn btn-small btn-primary" @click="startAdd">＋ 新增通道</button>
     </div>
 
@@ -273,7 +299,7 @@ onMounted(loadAll);
           <tr v-if="!profiles.length"><td colspan="4" class="empty-row">还没有命名通道，点右上角「新增通道」创建</td></tr>
         </tbody>
       </table>
-      <small class="channel-hint">测试流程里的“固件烧录”动作按通道名执行；烧录台行内直接选的“烧录方式 + 串口”会自动生成通道，不用在这里手工配。</small>
+      <small class="channel-hint">测试流程里的“固件烧录”动作按通道名执行，通道只保存烧录方式与器件参数；串口在烧录台每行（或流程动作的“串口”字段）按当次连接选择，不写进通道配置。</small>
     </div>
 
     <form v-else class="card-body channel-form" @submit.prevent="saveChannel">
@@ -291,44 +317,17 @@ onMounted(loadAll);
           </select>
         </div>
       </div>
-      <div class="backend-fields" :class="{ 'show-advanced': showAdvanced }">
-        <template v-for="field in BACKEND_FIELDS[editBackend] || []" :key="field.key">
-          <div v-if="field.type === 'checkbox'" class="checkbox-field" :class="{ advanced: field.advanced }">
-            <input :id="`profile-${field.key}`" v-model="editForm[field.key]" type="checkbox">
-            <label :for="`profile-${field.key}`">{{ field.label }}</label>
-            <small v-if="field.help">{{ field.help }}</small>
-          </div>
-          <div v-else class="field" :class="{ advanced: field.advanced }">
-            <label :for="`profile-${field.key}`">{{ field.label }}{{ field.required ? " *" : "" }}</label>
-            <select v-if="field.serialPort" :id="`profile-${field.key}`" v-model="editForm[field.key]">
-              <option value="" disabled>选择本机串口</option>
-              <option v-if="editForm[field.key] && !serialPorts.some((port) => port.device === editForm[field.key])" :value="editForm[field.key]">
-                {{ editForm[field.key] }}（当前未检测到）
-              </option>
-              <option v-for="port in serialPorts" :key="port.device" :value="port.device">
-                {{ port.device }}{{ port.description ? ` · ${port.description}` : "" }}
-              </option>
-            </select>
-            <select v-else-if="field.type === 'select'" :id="`profile-${field.key}`" v-model="editForm[field.key]">
-              <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
-            </select>
-            <input
-              v-else
-              :id="`profile-${field.key}`"
-              v-model="editForm[field.key]"
-              :type="field.type === 'number' ? 'number' : 'text'"
-              :placeholder="field.placeholder || ''"
-            >
-            <button
-              v-if="field.serialPort"
-              class="btn btn-small btn-ghost serial-refresh"
-              type="button"
-              @click="refreshSerialPorts"
-            >刷新串口列表（{{ serialPorts.length }} 个）</button>
-            <small v-if="field.help">{{ field.help }}</small>
-          </div>
-        </template>
-      </div>
+      <p v-if="hidesSerialPort" class="channel-hint serial-hint">
+        串口不在通道里配置：烧录台每一行按当次连接的板子选择；测试流程里的「固件烧录」动作也可以在动作参数里指定本机串口。
+      </p>
+      <FlashBackendFields
+        :fields="editFields"
+        :form="editForm"
+        :serial-ports="serialPorts"
+        :show-advanced="showAdvanced"
+        id-prefix="profile"
+        @refresh-ports="refreshSerialPorts"
+      />
       <button
         v-if="hasAdvancedFields"
         class="btn btn-small btn-ghost advanced-toggle"
@@ -350,14 +349,13 @@ onMounted(loadAll);
 </template>
 
 <style scoped>
+/* 从烧录台跳转过来时卡片滚到顶部，避开吸顶工具条 */
+#flash-channels { scroll-margin-top: calc(var(--topbar-h) + 12px); }
 .channel-form { display: flex; flex-direction: column; gap: 12px; }
-.backend-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px 16px; }
-.backend-fields .advanced { display: none; }
-.backend-fields.show-advanced .advanced { display: block; }
 .advanced-toggle { align-self: flex-start; }
-.serial-refresh { align-self: flex-start; padding-left: 0; }
 .default-badge { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft, rgba(59, 130, 246, 0.14)); color: var(--accent, #3b82f6); font-size: 10.5px; }
 .driver-warn { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: var(--warning-soft); color: var(--warning, #b45309); font-size: 10.5px; }
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .channel-hint { display: block; margin-top: 10px; color: var(--text-3); font-size: 11px; line-height: 1.6; }
+.serial-hint { margin: 0; padding: 8px 10px; border: 1px dashed var(--border-strong); border-radius: var(--radius); background: var(--surface-2); }
 </style>

@@ -1,12 +1,14 @@
 <script setup lang="ts">
-/** 固件管理页：固件登记、列表与校验。烧录配置（烧录方式/串口/命名通道）在烧录台维护。 */
-import { onMounted, reactive, ref } from "vue";
+/** 固件管理页：固件登记、列表与校验，以及测试流程要用的烧录通道（串口/探针参数）。 */
+import { nextTick, onMounted, reactive, ref } from "vue";
+import { useRoute } from "vue-router";
 import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
 import type { FirmwareItem } from "../lib/types";
 import { data, loadFirmware } from "../stores/data";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
+import FlashChannelsCard from "../components/FlashChannelsCard.vue";
 
 const verifying = ref("");
 const registerForm = reactive({ source: "", version: "", model: "", description: "" });
@@ -94,8 +96,15 @@ async function removeFirmware(name: string) {
   }
 }
 
-onMounted(() => {
-  loadFirmware();
+const route = useRoute();
+
+onMounted(async () => {
+  await loadFirmware();
+  // 从烧录台「烧录通道配置」跳过来时滚到通道卡片（?focus=channels）
+  if (route.query.focus === "channels") {
+    await nextTick();
+    document.getElementById("flash-channels")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 });
 </script>
 
@@ -104,7 +113,7 @@ onMounted(() => {
     <div class="page-toolbar">
       <div>
         <h2>固件烧录管理</h2>
-        <p>① 登记固件（自动识别引导程序 / 应用与地址范围）→ ② 到「烧录台」直接选烧录方式和串口、点开始烧录即可（通道会自动生成），默认按扇区擦、互不清除。</p>
+        <p>① 登记固件（自动识别引导程序 / 应用与地址范围）→ ② 按需配置烧录通道（烧录方式、波特率、器件等，流程里按通道名引用；串口不写进通道）→ ③ 到「烧录台」选烧录方式和串口直接烧录，默认按扇区擦、互不清除。</p>
       </div>
     </div>
 
@@ -148,6 +157,9 @@ onMounted(() => {
           <small class="channel-hint">LPC1768：引导程序从 0x0 起（≤16KB），应用从 0x4000 起，登记 HEX 时自动识别。烧录台选引导程序就只烧引导程序、选应用就只烧应用；默认按扇区擦除，两者互不清除。</small>
         </div>
       </article>
+
+      <!-- 烧录通道：串口/探针参数，流程里的“固件烧录”动作按通道名引用 -->
+      <FlashChannelsCard />
 
       <!-- 登记固件 -->
       <div class="register-wrap">

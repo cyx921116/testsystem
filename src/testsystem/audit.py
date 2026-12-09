@@ -36,6 +36,7 @@ ACTION_LABELS: dict[tuple[str, str], str] = {
     ("POST", "/api/firmware/upload"): "上传固件",
     ("POST", "/api/firmware/{name}/verify"): "校验固件",
     ("PUT", "/api/flasher/config"): "保存烧录配置",
+    ("PUT", "/api/flasher/profiles"): "保存烧录通道",
     ("POST", "/api/flasher/test"): "测试烧录后端",
     ("PUT", "/api/settings"): "保存系统设置",
     ("PUT", "/api/mes/config"): "保存 MES 配置",

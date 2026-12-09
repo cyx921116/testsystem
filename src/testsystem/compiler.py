@@ -370,6 +370,16 @@ def _validate_action(action: Any, path: str, errors: list[str], protocol: Any = 
             # 运行时报错（通道配置随时可改，编译期校验会把合法流程误拦在保存时）
             if not isinstance(action["flasher"], str) or not action["flasher"].strip():
                 errors.append(f"{path}.flasher 必须是非空文本（烧录通道名，在固件烧录页配置）")
+        if "serialport" in action:
+            # 运行时串口覆盖：通道不再保存串口，流程烧录可在这里指定本机串口。
+            # 不做 ${变量}：开始测试前要按串口申请资源占用，变量要到运行中才知道是哪台设备
+            if not isinstance(action["serialport"], str) or not action["serialport"].strip():
+                errors.append(f"{path}.serialport 必须是非空文本（本机串口，如 COM5）")
+            elif "${" in action["serialport"]:
+                errors.append(
+                    f"{path}.serialport 请填写本机实际串口（如 COM5），不支持 ${{变量}}"
+                    "（开始测试前要确定占用哪个串口）"
+                )
         options = action.get("options", {})
         if not isinstance(options, dict):
             errors.append(f"{path}.options 必须是 JSON 对象")

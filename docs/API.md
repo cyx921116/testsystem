@@ -142,14 +142,14 @@
 | POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`description` 可选 → 201 `固件` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 |
 | POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过 | 422 固件不存在 / 文件缺失 / 校验和不符 |
 | DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware}`。清单条目与仓里文件一并删除；按名称或 ID 均可 | 409 `固件 … 正被流程引用（…）`（启用中的流程 flash 动作按名引用）；404 `固件未登记：…` |
-| GET | `/api/flashers` | 固件烧录、烧录台 | → `[{name, description, driver_available}]`（simulator / esptool / pyocd / forge_writer / flashmagic / jlink / external_tool） | 401 / 403 |
-| GET | `/api/flasher/profiles` | 固件烧录、烧录台、流程编排 | → `{default: 通道名, profiles: [{name, backend, config}]}`（烧录通道：流程 flash 动作与烧录台按名字选用） | 401 / 403 |
+| GET | `/api/flashers` | 固件烧录、烧录台 | → `[{name, description, driver_available}]`（simulator / esptool / pyocd / forge_writer / flashmagic / cc2530 / jlink / external_tool） | 401 / 403 |
+| GET | `/api/flasher/profiles` | 固件烧录、烧录台、流程编排 | → `{default: 通道名, profiles: [{name, backend, config}]}`（烧录通道：流程 flash 动作按名字选用；**通道不保存串口**，串口在烧录台每行或流程动作的 `serialport` 里运行时指定；旧配置里的 `serialport`/`port` 仍兼容） | 401 / 403 |
 | PUT | `/api/flasher/profiles` | 固件烧录、烧录台 | `{default, profiles: [{name(≤40), backend, config?}]}` → 同结构；整体保存，名字唯一、backend 必须在注册表内、default 必须在列表里；旧 `flasher` 键同步默认通道 | 422 `烧录通道配置…`（名字重复/后端不支持等） |
 | GET | `/api/flasher/config` | 固件烧录 | → `{backend, config}`（视图 = 通道配置里的默认通道，兼容旧字段） | 401 / 403 |
 | PUT | `/api/flasher/config` | 固件烧录 | `{backend, config?: 参数对象}` → `{backend, config}`；同步成通道配置的默认通道（兼容旧接口） | 422 `不支持的烧录后端：…` |
 | POST | `/api/flasher/test` | 固件烧录 | `{backend, config?}` → `{ok, message}`。用请求体里的参数探测，不保存 | 422 `不支持的烧录后端：…` |
 | GET | `/api/serial-ports` | 固件烧录、烧录台、通讯配置、手动控制 | → `[{device, description, hwid}]`（本机串口枚举，不连接） | 409 缺 pyserial |
-| POST | `/api/flash-jobs` | 烧录台 | `{items: [{profile, firmware, sn?, target?}] (1–32), station?}` → 201 `任务[]`。烧录台批量提交，每条任务独立执行，并行上限 = 设置 `flash_job_parallel`；提交前校验通道/固件/串口占用 | 409 `烧录通道…不存在` / `固件未登记` / `串口 … 正被 … 占用` / `同一批里被选了两次` |
+| POST | `/api/flash-jobs` | 烧录台 | `{items: [{profile? 或 backend?+config?, firmware, sn?, target?}] (1–32), station?}` → 201 `任务[]`。烧录台批量提交：行内手动烧录传 `backend` + 本行 `config`（串口随任务保存在 `flash_jobs.config_json`，不会写进通道），按命名通道提交只传 `profile`；每条任务独立执行，并行上限 = 设置 `flash_job_parallel`；提交前校验通道/固件/串口占用 | 409 `烧录通道…不存在` / `固件未登记` / `未选择串口` / `串口 … 正被 … 占用` / `同一批里被选了两次` |
 | GET | `/api/flash-jobs/active` | 烧录台 | → `任务[]`（QUEUED/RUNNING，烧录台轮询进度） | 401 / 403 |
 | GET | `/api/flash-jobs` | 烧录台 | 查询参数 `limit`（默认 50，≤200）→ 最近结束的 `任务[]`（含失败与取消） | 401 / 403 |
 | POST | `/api/flash-jobs/{job_id}/cancel` | 烧录台 | → `任务`。只能取消还在排队的任务（RUNNING 不支持中断，防半砖） | 409 `任务 #… 已在执行…` / `不存在` |

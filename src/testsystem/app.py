@@ -69,6 +69,8 @@ from .flasher import (
     normalize_flasher_profiles,
     register_firmware,
     resolve_flasher_profile,
+    serial_port_key,
+    with_serial_port,
 )
 from .flow_table import FlowTableError, import_table, template_workbook
 from .maintenance import Maintenance
@@ -353,8 +355,14 @@ class FlasherProfilesPayload(BaseModel):
 
 
 class FlashJobItemPayload(BaseModel):
-    """一条烧录台任务：通道 + 固件（名称或 ID）+ 可选 SN / 目标槽位。"""
-    profile: str = Field(min_length=1, max_length=40)
+    """一条烧录台任务：烧录方式（backend + 本行参数）或命名通道 + 固件 + 可选 SN/槽位。
+
+    烧录台行内直接选“烧录方式 + 串口”时走 backend/config，串口随任务下发，
+    不写进烧录通道配置；按命名通道提交（流程/接口）时仍可只传 profile。
+    """
+    profile: str = Field(default="", max_length=40)
+    backend: str = Field(default="", max_length=32)
+    config: dict[str, Any] = Field(default_factory=dict)
     firmware: str = Field(min_length=1, max_length=255)
     sn: str = Field(default="", max_length=64)
     target: str = Field(default="", max_length=64)
@@ -568,31 +576,30 @@ def _flow_comm_names(definition: dict[str, Any]) -> list[str]:
     return names
 
 
-def _flow_flasher_names(definition: dict[str, Any]) -> list[str]:
-    """流程里 flash 动作要用的烧录通道名（未指定走默认通道，记作空串），去重保序。"""
-    names: list[str] = []
-    uses_default = False
+def _flow_flasher_specs(definition: dict[str, Any]) -> list[tuple[str, str]]:
+    """流程里 flash 动作要用的（通道名, 运行时串口）：未指定通道走默认通道（空串），
+    串口为空表示用通道里保存的串口（旧配置）。按组合去重保序。"""
+    specs: list[tuple[str, str]] = []
     for node in iter_test_nodes(definition):
         for action in node.get("actions") or []:
             if action.get("type") == "flash":
                 name = str(action.get("flasher") or "").strip()
-                if name:
-                    if name not in names:
-                        names.append(name)
-                else:
-                    uses_default = True
-    if uses_default:
-        names.append("")
-    return names
+                port = str(action.get("serialport") or "").strip()
+                pair = (name, port)
+                if pair not in specs:
+                    specs.append(pair)
+    return specs
 
 
-def _flasher_profile_keys(profiles: Any, names: list[str]) -> list[str | None]:
-    """按通道名取资源标识；通道不存在时跳过（运行时 executor 会给出可读错误）。"""
+def _flasher_profile_keys(profiles: Any, specs: list[tuple[str, str]]) -> list[str | None]:
+    """按（通道名, 运行时串口）取资源标识；通道不存在时跳过（运行时 executor 会给可读错误）。"""
     keys: list[str | None] = []
-    for name in names:
+    for name, port in specs:
         try:
             backend, config, _ = resolve_flasher_profile(profiles, name)
-            keys.extend(create_flasher(backend, config).resource_keys())
+            keys.extend(
+                create_flasher(backend, with_serial_port(backend, config, port)).resource_keys()
+            )
         except FlashError:
             continue
     return keys
@@ -605,7 +612,7 @@ def _flow_resource_keys(definition: dict[str, Any]) -> list[str | None]:
         row = database.one("SELECT protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
         if row is not None:
             keys.append(resource_key(row["protocol"] or name, json.loads(row["config_json"])))
-    keys.extend(_flasher_profile_keys(database.setting("flasher_profiles", None), _flow_flasher_names(definition)))
+    keys.extend(_flasher_profile_keys(database.setting("flasher_profiles", None), _flow_flasher_specs(definition)))
     return keys
 
 
@@ -630,12 +637,19 @@ def _flow_resource_conflict(definition: dict[str, Any]) -> str:
         if holder:
             return f"{resource_label(key)}（通讯项「{row['label'] or name}」）正被 {holder} 占用，请等它结束或停止后再测"
     profiles = database.setting("flasher_profiles", None)
-    for name in _flow_flasher_names(definition):
+    for name, port in _flow_flasher_specs(definition):
         if profiles is None:
             break
         try:
             _backend, _config, resolved_name = resolve_flasher_profile(profiles, name)
-            keys = _flasher_profile_keys(profiles, [name])
+            effective = with_serial_port(_backend, _config, port)
+            port_key = serial_port_key(_backend)
+            if port_key and not str(effective.get(port_key) or "").strip():
+                return (
+                    f"烧录通道「{resolved_name}」没有串口：流程的 flash 动作请在「串口」字段指定本机串口"
+                    "（如 COM5）"
+                )
+            keys = _flasher_profile_keys(profiles, [(name, port)])
         except FlashError:
             continue
         for key in keys:

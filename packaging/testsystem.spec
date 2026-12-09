@@ -46,6 +46,7 @@ hiddenimports = [
     # PyInstaller 静态分析看不到，缺了的话打包版 /api/flashers 直接 500
     "testsystem.flashers.esp", "testsystem.flashers.pyocd",
     "testsystem.flashers.forge_writer", "testsystem.flashers.flashmagic",
+    "testsystem.flashers.cc2530",
 ]
 # 下面这些包在运行时按名字动态加载子模块（uvicorn 按 "auto" 这类配置名选实现，
 # python-can 和 bleak 选各厂商后端，esptool/pyocd 按芯片型号与探针类型挑子模块）：

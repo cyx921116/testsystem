@@ -31,6 +31,7 @@ from .flasher import (
     create_flasher,
     insert_flash_record,
     resolve_flasher_profile,
+    with_serial_port,
 )
 from .protocols import BaseProtocol, ProtocolError, create_protocol
 from .utils import json_dumps, log_exception, new_id, render_template, resolve_path, resolve_value, utc_now
@@ -737,23 +738,26 @@ class TestExecutor:
             protocol.set_context(context)
         return protocol
 
-    def _flasher(self, cache: dict[str, Any], profile: str = "") -> Any:
+    def _flasher(self, cache: dict[str, Any], profile: str = "", serial_port: str = "") -> Any:
         """取本次运行的烧录器：按 flash 动作指定的烧录通道名懒创建并缓存。
 
         通道配置存 settings 表 ``flasher_profiles`` 键（固件烧录页维护：名字 + 后端 +
-        串口/探针等参数），找不到通道名字会给出可读错误；没有该键的旧库回退到旧的
-        全局 ``flasher`` 键，行为与升级前一致。同一通道本次运行只创建一次，并行分支
-        各自持有独立缓存（互不共用串口句柄）。
+        器件参数），找不到通道名字会给出可读错误；没有该键的旧库回退到旧的全局
+        ``flasher`` 键。通道本身不绑定串口：flash 动作可在 ``serialport`` 里指定
+        本机串口（支持 ${变量}），运行到这里时合并进配置。同一通道 + 同一串口在
+        本次运行只创建一次，并行分支各自持有独立缓存（互不共用串口句柄）。
         """
-        key = profile or "default"
+        port = str(serial_port or "").strip()
+        key = f"{profile or 'default'}|{port}"
         if key not in cache:
             profiles = self.db.setting("flasher_profiles", None)
             if profiles is None:
                 legacy = self.db.setting("flasher", DEFAULT_FLASHER_CONFIG)
-                cache[key] = create_flasher(str(legacy.get("backend") or "simulator"), legacy.get("config") or {})
+                backend = str(legacy.get("backend") or "simulator")
+                config = dict(legacy.get("config") or {})
             else:
                 backend, config, _ = resolve_flasher_profile(profiles, profile)
-                cache[key] = create_flasher(backend, config)
+            cache[key] = create_flasher(backend, with_serial_port(backend, config, port))
         return cache[key]
 
     def _record_flash(self, request: dict[str, Any], result: dict[str, Any], context: dict[str, Any]) -> None:
@@ -777,7 +781,9 @@ class TestExecutor:
         """
         raw_profile = action.get("flasher")
         profile = str(render_template(raw_profile, context)).strip() if isinstance(raw_profile, str) else ""
-        flasher = self._flasher(flashers, profile)
+        raw_port = action.get("serialport")
+        serial_port = str(render_template(raw_port, context)).strip() if isinstance(raw_port, str) else ""
+        flasher = self._flasher(flashers, profile, serial_port)
         options = render_template(action.get("options", {}), context)
         if isinstance(options, dict):
             requested = int(options.get("timeout_ms") or budget_ms)

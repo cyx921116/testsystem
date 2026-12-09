@@ -196,7 +196,7 @@ def test_create_flasher_unknown_backend():
 def test_flasher_catalog_lists_backends():
     catalog = flasher_catalog()
     names = {item["name"] for item in catalog}
-    assert names == {"simulator", "jlink", "external_tool", "esptool", "pyocd", "forge_writer", "flashmagic"}
+    assert names == {"simulator", "jlink", "external_tool", "esptool", "pyocd", "forge_writer", "flashmagic", "cc2530"}
     simulator = next(item for item in catalog if item["name"] == "simulator")
     assert simulator["driver_available"] is True
     assert simulator["description"]
@@ -246,6 +246,18 @@ def test_summarize_tool_error_fallback_and_truncation():
 def test_summarize_tool_error_keeps_chinese_error_line():
     summary = summarize_tool_error("提示：开始\n烧录失败：芯片无应答\n完成")
     assert summary == "烧录失败：芯片无应答"
+
+
+def test_summarize_tool_error_keeps_serial_link_failure():
+    """esptool 的断链消息不含 error/failed，不能被最后的进度行盖掉。"""
+    raw = "Connecting...\nStub running...\nCompressed 16777216 bytes to 3513031..."
+    assert summarize_tool_error(f"Serial data stream stopped: Possible serial noise or corruption.\n{raw}") == (
+        "Serial data stream stopped: Possible serial noise or corruption."
+    )
+    assert summarize_tool_error(f"No serial data received.\n{raw}") == "No serial data received."
+    assert summarize_tool_error(f"Packet content transfer stopped (received 12 bytes)\n{raw}") == (
+        "Packet content transfer stopped (received 12 bytes)"
+    )
 
 
 def test_register_firmware_records_hex_address_range(tmp_path):

@@ -6,12 +6,13 @@
 - ESP32：注入假 esptool 模块树（官方工具库的调用序列）；
 - SWD：注入假 pyocd 模块树；
 - 峰岹 ForgeWriter：假 subprocess（按官方返回值表回退出码）；
-- CC2530（external_tool 配方）：真子进程跑一个 stub 脚本，验证 ${firmware} 替换与成功判定。
+- CC2530：`cc2530` 后端假 SmartRFProgConsole 进程；`external_tool` 配方真子进程跑 stub 脚本。
 
 实机联调清单见 docs/FIRMWARE_FLASH.md——替身验证的是系统栈，不是芯片本身。
 """
 from __future__ import annotations
 
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -43,6 +44,10 @@ def chip_env(tmp_path, monkeypatch):
     firmware = tmp_path / FW_NAME
     firmware.write_bytes(FW_DATA)
     register_firmware(firmware, version="1.0.0")
+    # CC2530 专用后端只吃 Intel HEX
+    cc_firmware = tmp_path / "cc2530_v1.0.0.hex"
+    cc_firmware.write_bytes(b":020000040000FA\n:0400000001020304F2\n:00000001FF\n")
+    register_firmware(cc_firmware, version="1.0.0")
     profiles = {
         "default": "工位-esp",
         "profiles": [
@@ -51,6 +56,7 @@ def chip_env(tmp_path, monkeypatch):
             {"name": "工位-峰岹", "backend": "forge_writer", "config": {"chip_index": 7}},
             {"name": "工位-lpc", "backend": "flashmagic", "config": {"serialport": "COM_LPC"}},
             {"name": "工位-cc2530", "backend": "external_tool", "config": {}},  # 命令模板在用例里填
+            {"name": "工位-cc2530-srf", "backend": "cc2530", "config": {}},
         ],
     }
     database.save_setting("flasher_profiles", profiles)
@@ -190,6 +196,32 @@ def test_cc2530_external_tool_through_flash_bench(chip_env, tmp_path):
     assert marker.read_text(encoding="utf-8").endswith(FW_NAME)
     record = record_of(database, "SN-CC")
     assert record["ok"] == 1 and record["backend"] == "external_tool"
+
+
+def test_cc2530_smartrf_through_flash_bench(chip_env, monkeypatch):
+    """CC2530 专用后端（cc2530）：假 SmartRFProgConsole 进程走完整系统栈。"""
+    database, manager = chip_env
+    import testsystem.flashers.cc2530 as cc2530_module
+
+    calls: list[str] = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(args=command, returncode=0,
+                                           stdout="Erase, program and verify OK\n", stderr="")
+
+    monkeypatch.setattr(cc2530_module.subprocess, "run", fake_run)
+    jobs = manager.submit([{
+        "profile": "工位-cc2530-srf", "firmware": "cc2530_v1.0.0.hex", "sn": "SN-CC-SRF", "target": "",
+    }], "STATION-1", "op")
+    job, _ = wait_finished(manager, jobs[0]["id"])
+    assert job["status"] == "OK", job["message"]
+    assert job["backend"] == "cc2530"
+    assert job["details"]["action"] == "EPV"
+    assert len(calls) == 1 and " S EPV " in calls[0]
+    assert 'F="' in calls[0] and "cc2530_v1.0.0.hex" in calls[0]
+    record = record_of(database, "SN-CC-SRF")
+    assert record["ok"] == 1 and record["backend"] == "cc2530"
 
 
 def test_chips_run_in_parallel_across_channels(chip_env, monkeypatch):

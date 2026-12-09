@@ -85,6 +85,20 @@ def test_compile_flash_action_checks_registration(flash_env) -> None:
     templated = compile_script(flash_script("${fw_name}"))
     assert templated["steps"][0]["actions"][0]["firmware"] == "${fw_name}"
 
+    # 通道不绑定串口：动作里指定本机串口；空值/变量（开始前无法确定占用）保存时直接报错
+    with_port = flash_script("app_v1.bin")
+    with_port["steps"][0]["actions"][0]["serialport"] = "COM5"
+    compiled_port = compile_script(with_port)
+    assert compiled_port["steps"][0]["actions"][0]["serialport"] == "COM5"
+    empty_port = flash_script("app_v1.bin")
+    empty_port["steps"][0]["actions"][0]["serialport"] = ""
+    with pytest.raises(ScriptValidationError, match="serialport"):
+        compile_script(empty_port)
+    templated_port = flash_script("app_v1.bin")
+    templated_port["steps"][0]["actions"][0]["serialport"] = "${flash_port}"
+    with pytest.raises(ScriptValidationError, match="serialport"):
+        compile_script(templated_port)
+
     with pytest.raises(ScriptValidationError, match="固件未登记"):
         compile_script(flash_script("missing.bin"))
 
@@ -150,7 +164,7 @@ def test_firmware_and_flasher_api(flash_env) -> None:
 
     catalog = admin.get("/api/flashers")
     assert catalog.status_code == 200
-    assert {item["name"] for item in catalog.json()} == {"simulator", "jlink", "external_tool", "esptool", "pyocd", "forge_writer", "flashmagic"}
+    assert {item["name"] for item in catalog.json()} == {"simulator", "jlink", "external_tool", "esptool", "pyocd", "forge_writer", "flashmagic", "cc2530"}
 
     config = admin.get("/api/flasher/config")
     assert config.status_code == 200

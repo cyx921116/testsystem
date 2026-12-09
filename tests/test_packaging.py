@@ -43,23 +43,26 @@ def workspace(build: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     fake_fm = tmp_path / "vendor" / "flash_magic"
     fake_fm.mkdir(parents=True)
     (fake_fm / "fm.exe").write_bytes(b"MZ fake flash magic")
+    # TI SmartRF：运行时工具目录（CC2530 后端 tool_path 留空时用），安装器也随目录一起带
+    cc_dir = tmp_path / "vendor" / "cc_tool"
+    (cc_dir / "smartrf_flash_programmer" / "bin").mkdir(parents=True)
+    (cc_dir / "smartrf_flash_programmer" / "bin" / "SmartRFProgConsole.exe").write_bytes(b"MZ fake smartrf")
+    (cc_dir / "smartrf_flash_programmer" / "bin" / "MSP430.dll").write_bytes(b"fake dll")
+    (cc_dir / "Setup_SmartRF_Flash_Programmer-1.12.8.exe").write_bytes(b"MZ fake flash programmer")
     monkeypatch.setattr(build, "VENDOR_TOOLS_REQUIRED", {
         "forge_writer": (fake_vendor, "FTMcuForgeWriter.exe", "峰岹 ForgeWriter 烧录工具"),
         "flash_magic": (fake_fm, "fm.exe", "Flash Magic 烧录工具"),
+        "cc_tool": (cc_dir, "smartrf_flash_programmer/bin/SmartRFProgConsole.exe", "TI SmartRF Flash Programmer（CC2530）"),
     })
-    # 外部烧录工具的安装器（jlink / cc_tool）：假的 exe/zip 即可，只验证“有就带、缺就告警”
+    # 外部烧录工具的安装器（jlink / st_link）：假的 exe/zip 即可，只验证“有就带、缺就告警”
     jlink_dir = tmp_path / "vendor" / "jlink"
     jlink_dir.mkdir(parents=True)
     (jlink_dir / "JLink_Windows_V9999_x86_64.exe").write_bytes(b"MZ fake jlink installer")
-    cc_dir = tmp_path / "vendor" / "cc_tool"
-    cc_dir.mkdir(parents=True)
-    (cc_dir / "Setup_SmartRF_Flash_Programmer-1.12.8.exe").write_bytes(b"MZ fake flash programmer")
     st_dir = tmp_path / "vendor" / "st_link"
     st_dir.mkdir(parents=True)
     (st_dir / "STM32_ST-LINK_Utility_v4.6.0_setup.exe").write_bytes(b"MZ fake st-link setup")
     monkeypatch.setattr(build, "VENDOR_INSTALLERS", {
         "jlink": (jlink_dir, "JLink_Windows_*.exe", "SEGGER J-Link 软件"),
-        "cc_tool": (cc_dir, "Setup_SmartRF_Flash_Programmer*.exe", "TI SmartRF Flash Programmer"),
         "st_link": (st_dir, "*ST-LINK*setup.exe", "ST-Link 探针驱动（ST-LINK Utility）"),
     })
     return tmp_path / "dist"
@@ -221,6 +224,7 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
     assert (release / "testsystem" / "vendor" / "flash_magic" / "fm.exe").is_file()
     assert (release / "testsystem" / "vendor" / "jlink" / "JLink_Windows_V9999_x86_64.exe").is_file()
     assert (release / "testsystem" / "vendor" / "cc_tool" / "Setup_SmartRF_Flash_Programmer-1.12.8.exe").is_file()
+    assert (release / "testsystem" / "vendor" / "cc_tool" / "smartrf_flash_programmer" / "bin" / "SmartRFProgConsole.exe").is_file()
     assert (release / "testsystem" / "vendor" / "st_link" / "STM32_ST-LINK_Utility_v4.6.0_setup.exe").is_file()
 
     target = build.archive(release, "windows-x64")
@@ -235,7 +239,7 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
 
 
 def test_assemble_windows_release_warns_without_installers(build: ModuleType, workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
-    """jlink/cc_tool 安装器缺失：不拦构建，打印告警让部署的人从官网下载。"""
+    """jlink/st_link 安装器缺失：不拦构建，打印告警让部署的人从官网下载。"""
     fake_program(workspace, "windows-x64")
     monkeypatch.setattr(build, "VENDOR_INSTALLERS", {"jlink": (workspace.parent / "no-such-jlink", "JLink_*.exe", "SEGGER J-Link 软件")})
     release = build.assemble("9.9.9", "windows-x64")
@@ -263,6 +267,20 @@ def test_assemble_windows_release_needs_forge_writer(build: ModuleType, workspac
         "forge_writer": (workspace.parent / "no-such-vendor" / "forge_writer", "FTMcuForgeWriter.exe", "峰岹 ForgeWriter 烧录工具"),
     })
     with pytest.raises(SystemExit, match="峰岹 ForgeWriter 烧录工具"):
+        build.assemble("9.9.9", "windows-x64")
+
+
+def test_assemble_windows_release_needs_smartrf(build: ModuleType, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """仓库里缺 SmartRF 工具：Windows 打包直接报错（CC2530 后端依赖自带的工具目录）。"""
+    fake_program(workspace, "windows-x64")
+    monkeypatch.setattr(build, "VENDOR_TOOLS_REQUIRED", {
+        "cc_tool": (
+            workspace.parent / "no-such-vendor" / "cc_tool",
+            "smartrf_flash_programmer/bin/SmartRFProgConsole.exe",
+            "TI SmartRF Flash Programmer（CC2530）",
+        ),
+    })
+    with pytest.raises(SystemExit, match="TI SmartRF Flash Programmer"):
         build.assemble("9.9.9", "windows-x64")
 
 
