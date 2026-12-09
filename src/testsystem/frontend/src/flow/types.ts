@@ -109,6 +109,7 @@ export const actionLabels: Record<string, string> = {
   print: "打印变量",
   confirm: "人工确认（弹窗）",
   input: "人工输入数值（弹窗）",
+  camera_view: "摄像头实时画面（弹窗）",
 };
 
 /** 断言操作符 → 中文名。 */

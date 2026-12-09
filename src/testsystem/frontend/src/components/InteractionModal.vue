@@ -19,14 +19,16 @@ const props = defineProps<{ run: TestRun | null }>();
 /** 员工的操作已受理（或已被别处处理）：页面立刻刷新一次运行状态，不等下一次轮询 */
 const emit = defineEmits<{ done: [] }>();
 
-/** 待处理的交互；并行分支可能同时有几个，逐个处理。运行结束就不再弹。 */
+/** 待处理的交互；并行分支可能同时有几个，逐个处理。运行结束就不再弹。
+ *  摄像头实时画面（camera_view）由 CameraLiveModal 接管，这里跳过。 */
 const interaction = computed<RunInteraction | null>(() => {
   const run = props.run;
   if (!run || run.status !== "RUNNING") return null;
-  return run.interactions?.[0] ?? null;
+  return run.interactions?.find((item) => item.kind !== "camera_view") ?? null;
 });
 /** 排在后面还没处理的弹窗数（弹窗上提示一句，免得员工以为确认完就该结束了） */
-const queuedCount = computed(() => Math.max(0, (props.run?.interactions?.length || 0) - 1));
+const queuedCount = computed(() => Math.max(0, (props.run?.interactions || [])
+  .filter((item) => item.kind !== "camera_view").length - 1));
 const isInput = computed(() => interaction.value?.kind === "input");
 const itemName = computed(() => {
   const path = interaction.value?.item_path;

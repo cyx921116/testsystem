@@ -64,7 +64,7 @@ async function submit() {
       <h1>生产测试，<br>一屏掌控。</h1>
       <p class="hero-sub">低代码流程编排 · 扫码即测 · 多通道老化 · 报告全程追溯 · MES 无缝集成</p>
       <ul class="hero-points">
-        <li><i class="dot dot-gold" />图形化流程画布，测试逻辑一目了然</li>
+        <li><i class="dot dot-gold" />大纲树流程编排，测试逻辑一目了然</li>
         <li><i class="dot dot-orange" />SN 与报告一对一绑定，失败复测受控</li>
         <li><i class="dot dot-blue" />多通道老化并行跑，每个通道独立进程互不干扰</li>
       </ul>

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-/** 属性检查器：画布右侧滑出面板，编辑选中节点/动作的全部属性。 */
+/** 属性检查器：大纲编辑器右侧详情面板，编辑选中节点/动作的全部属性。 */
 import { protocolLabels, protocolTypes } from "../lib/constants";
 import { actionLabels, nodeLabels } from "./types";
 import type { FlowDefinition, FlowNode, NodeType, Path } from "./types";
-import { clone, createAction, createId, createNode } from "./model";
+import { clone, createAction, createId, createNode, setAt } from "./model";
 import ActionFields from "./ActionFields.vue";
 import AssertionFields from "./AssertionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
@@ -79,9 +79,9 @@ function onLoopModeChange(event: Event) {
 }
 
 function onSubflowNameInput(event: Event) {
-  if (!props.definition.subflows[props.currentFlow]) return;
-  const next = clone(props.definition);
-  next.subflows[props.currentFlow].name = inputValue(event);
+  if (!props.definition.subflows?.[props.currentFlow]) return;
+  // setAt 沿路径浅拷贝，不再整树 clone（输入每个字符都会触发一次）
+  const next = setAt(props.definition, ["subflows", props.currentFlow, "name"], () => inputValue(event)) as FlowDefinition;
   emit("updateDefinition", next);
 }
 
@@ -204,7 +204,7 @@ function onProtocolChange(event: Event) {
           <option v-for="(subflow, id) in definition.subflows" :key="id" :value="id">{{ subflow.name }} · {{ id }}</option>
         </select>
       </label>
-      <button type="button" class="pilot-secondary-button" :disabled="!node.subflow || !definition.subflows[node.subflow]" @click="emit('editSubflow', node.subflow!)">编辑此子任务</button>
+      <button type="button" class="pilot-secondary-button" :disabled="!node.subflow || !definition.subflows?.[node.subflow]" @click="emit('editSubflow', node.subflow!)">编辑此子任务</button>
       <label class="pilot-field">
         <span>输入变量 JSON</span>
         <JsonField :value="node.inputs || {}" @change="(inputs) => update({ inputs: inputs as Record<string, unknown> })" />
@@ -212,11 +212,67 @@ function onProtocolChange(event: Event) {
       <p class="pilot-inspector-note">输入可使用 ${sn} 等父流程变量；输出通过 <code>${subflows.{{ node.id }}.变量名}</code> 访问。子任务使用独立变量作用域。</p>
     </template>
 
-    <label v-if="currentFlow !== 'main' && definition.subflows[currentFlow]" class="pilot-field">
+    <label v-if="currentFlow !== 'main' && definition.subflows?.[currentFlow]" class="pilot-field">
       <span>当前子任务显示名称</span>
-      <input :value="definition.subflows[currentFlow].name" @input="onSubflowNameInput">
+      <input :value="definition.subflows?.[currentFlow]?.name" @input="onSubflowNameInput">
     </label>
     <button v-if="node.type === 'test'" type="button" class="pilot-duplicate-button" @click="emit('duplicate')">复制此测试项</button>
     <button type="button" class="pilot-delete-button" @click="emit('delete')">删除此节点</button>
   </div>
 </template>
+
+<style>
+/* 详情面板及其内部动作/断言/帧编辑器的公共样式。
+   不 scoped：ActionFields 等子组件渲染在各自组件树里，pilot-* 前缀避免与页面样式冲突
+   （原挂在画布 FlowEditor 的全局样式块里，画布移除后迁到这里）。 */
+.pilot-inspector-title { padding-bottom: 12px; margin-bottom: 13px; border-bottom: 1px solid var(--border); }
+.pilot-inspector-title > span { display: inline-block; margin-bottom: 6px; padding: 3px 7px; border-radius: 4px; color: var(--primary-strong); background: var(--primary-soft); font-size: 10px; font-weight: 700; }
+.pilot-inspector-title strong { display: block; font-size: 13.5px; }
+.pilot-inspector-title small { display: block; margin-top: 4px; color: var(--text-3); font: 10px var(--mono); overflow-wrap: anywhere; }
+.pilot-field { display: block; margin-bottom: 10px; }
+.pilot-field > span { display: block; margin-bottom: 4px; color: var(--text-2); font-size: 11.5px; font-weight: 600; }
+.pilot-field input, .pilot-field select, .pilot-field textarea, .pilot-branch-editor input { width: 100%; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 12.5px; background: var(--surface-2); color: var(--text); outline: none; }
+.pilot-field input:focus, .pilot-field select:focus, .pilot-field textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
+.pilot-field textarea { font-family: var(--mono); font-size: 12px; line-height: 1.5; }
+.pilot-field textarea.invalid, .pilot-field input.invalid { border-color: var(--fail); background: var(--fail-soft); }
+.pilot-field-hint { display: block; margin-top: 4px; color: var(--text-3); font-size: 10.5px; font-weight: 400; line-height: 1.5; }
+.pilot-field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pilot-inspector-section { padding-top: 12px; margin-top: 13px; border-top: 1px dashed var(--border); }
+.pilot-inspector-section > strong { display: block; margin-bottom: 10px; font-size: 12px; }
+.pilot-secondary-button { display: inline-block; margin: 0 5px 7px 0; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface-2); font-size: 11.5px; }
+.pilot-secondary-button:hover { background: var(--primary-soft); border-color: var(--primary); }
+.pilot-secondary-button.danger { color: var(--fail); border-color: rgba(248, 113, 113, .4); }
+.pilot-delete-button { width: 100%; margin-top: 16px; padding: 8px; border: 1px solid rgba(248, 113, 113, .4); border-radius: 6px; color: var(--fail); background: var(--fail-soft); font-size: 11.5px; }
+.pilot-duplicate-button { width: 100%; margin-top: 12px; padding: 8px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface-2); font-size: 11.5px; }
+.pilot-duplicate-button:hover { background: var(--primary-soft); }
+.pilot-action-editor { margin-bottom: 9px; padding: 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2); }
+.pilot-action-toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; }
+.pilot-action-toolbar > span { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; }
+.pilot-action-toolbar > span i { display: grid; place-items: center; width: 19px; height: 19px; border-radius: 5px; color: var(--primary-strong); background: var(--primary-soft); font-size: 10.5px; font-style: normal; }
+.pilot-action-toolbar button { width: 23px; height: 23px; margin-left: 3px; padding: 0; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-3); color: var(--text-2); }
+.pilot-action-toolbar button:disabled { opacity: .3; }
+.pilot-section-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.pilot-section-title strong { font-size: 12px; }
+.pilot-section-title span { color: var(--text-3); font-size: 10.5px; }
+.pilot-nested-adder { display: flex; align-items: center; gap: 6px; margin: 7px 0; }
+.pilot-nested-adder select { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 11.5px; background: var(--surface-2); color: var(--text); }
+.pilot-nested-adder .pilot-secondary-button { flex: 0 0 auto; margin: 0; }
+.pilot-branch-editor { margin-bottom: 8px; padding: 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2); }
+.pilot-branch-editor small { display: block; margin: 6px 0; color: var(--text-3); font-size: 10.5px; }
+.pilot-branch-editor > small code { font-size: 10px; overflow-wrap: anywhere; }
+.pilot-branch-order { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; }
+.pilot-branch-order > strong { font-size: 11.5px; }
+.pilot-branch-order button { width: 25px; height: 24px; margin-left: 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-3); color: var(--text-2); }
+.pilot-control-branch { margin-bottom: 8px; padding: 9px; border: 1px solid var(--border); border-left: 3px solid var(--pass); border-radius: 7px; background: var(--surface-2); }
+.pilot-control-branch.false { border-left-color: var(--warning); }
+.pilot-control-branch > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+.pilot-control-branch strong { font-size: 11.5px; }
+.pilot-control-branch span { color: var(--text-3); font-size: 10.5px; }
+.pilot-checkbox { display: flex; align-items: center; gap: 7px; margin: 12px 0; color: var(--text-2); font-size: 12px; }
+.pilot-checkbox input { width: 15px; height: 15px; accent-color: var(--primary); }
+.pilot-inspector-note { padding: 9px; color: var(--text-2); background: var(--surface-3); border-radius: 6px; font-size: 10.5px; line-height: 1.6; overflow-wrap: anywhere; }
+.pilot-inspector-note code { font-size: 10px; }
+.local-pick-wrap { display: flex; gap: 6px; }
+.local-pick-wrap input { flex: 1; min-width: 0; }
+.local-pick-btn { flex: none; margin: 0; white-space: nowrap; }
+</style>

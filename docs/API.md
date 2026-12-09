@@ -93,9 +93,9 @@
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
 | GET | `/api/scripts` | 登录即可 | → `流程对象[]`（启用的在前，按更新时间倒序）。执行台和流程库共用 | 401 |
-| POST | `/api/scripts` | 流程编排 | `{definition: 流程定义}` → 201 `流程对象`（版本 1）。先编译，再校验产品 / 工站绑定 | 422 编译失败 `{message, errors[]}`；422 产品 / 工站不在主数据或已停用；409 同产品同工站已有启用流程 |
+| POST | `/api/scripts` | 流程编排 | `{definition: 流程定义}` → 201 `流程对象`（版本 1）。先编译，再校验产品 / 工站绑定。**一个工站可以绑定多个流程**，不再限制同产品同工站只能有一个启用流程 | 422 编译失败 `{message, errors[]}`；422 产品 / 工站不在主数据或已停用 |
 | POST | `/api/scripts/validate` | 流程编排 | `{definition}` → `{valid: true, message, compiled}` 或 `{valid: false, errors: [逐条错误]}`。只校验不保存 | 401 / 403 |
-| PUT | `/api/scripts/{script_id}` | 流程编排 | `{definition}` → `流程对象`（版本号 +1，已停用的会重新启用）。历史报告仍引用各自的快照 | 404 `测试脚本不存在或已停用`；422 / 409 同新建 |
+| PUT | `/api/scripts/{script_id}` | 流程编排 | `{definition}` → `流程对象`（版本号 +1，已停用的会重新启用）。历史报告仍引用各自的快照 | 404 `测试脚本不存在或已停用`；422 编译 / 绑定校验不通过 |
 | POST | `/api/scripts/{script_id}/disable` | 流程编排 | → `{message}`。停用（执行台不再索引），历史报告保留；可重新启用 | 404 `测试脚本不存在或已停用` |
 | DELETE | `/api/scripts/{script_id}` | 流程编排 | → `{ok, message}`。**删除**流程（从流程库移除，`deleted_at` 标记），历史运行与报告保留脚本快照不受影响 | 409 `流程 … 正被进行中的老化任务「…」引用，请先停止该老化任务再删除`；404 `测试脚本不存在或已停用` |
 | GET | `/api/scripts/import-table/template` | 登录即可 | → `.xlsx` 文件（示例行 + 「流程信息」+ 「说明」三张工作表） | — |
@@ -169,8 +169,8 @@
 | --- | --- | --- | --- | --- |
 | GET | `/api/settings` | 登录即可 | → 设置对象（12 个字段，见下） | 401 |
 | PUT | `/api/settings` | 管理员 | 设置对象里**要改的字段**（支持部分更新）→ 更新后的设置对象 | 422 取值越界 / `SN 正则表达式无效：…` / 正则有灾难性回溯风险 |
-| GET | `/api/mes/config` | MES 集成 | → `{endpoint, method, timeout_seconds, headers, idempotency_header, payload_mode, payload_mapping, master_data: {mode, simulator_enabled, products: {url, method, headers, items_path, field_map, enabled}, stations: {…}}}` | 401 / 403 |
-| PUT | `/api/mes/config` | MES 集成 | `{config: 同上结构}` → 保存后的配置 + `purged_simulator`（关闭模拟数据时清掉的模拟同步行条数，未清理为 0）。`master_data.simulator_enabled`（默认 true）关闭后模拟器不能同步，保存时自动清掉模拟器同步来的产品/工站行（本地行与 HTTP 同步行不动） | 422 地址 / 方法 / 超时 / 报文模式不合法 / `simulator_enabled 必须是布尔值` |
+| GET | `/api/mes/config` | MES 集成 | → `{endpoint, method, timeout_seconds, headers, idempotency_header, payload_mode, payload_mapping, repeat_test_guard: {enabled}, master_data: {mode, simulator_enabled, products: {url, method, headers, items_path, field_map, enabled}, stations: {…}}}` | 401 / 403 |
+| PUT | `/api/mes/config` | MES 集成 | `{config: 同上结构}` → 保存后的配置 + `purged_simulator`（关闭模拟数据时清掉的模拟同步行条数，未清理为 0）。`master_data.simulator_enabled`（默认 true）关闭后模拟器不能同步，保存时自动清掉模拟器同步来的产品/工站行（本地行与 HTTP 同步行不动）；`repeat_test_guard.enabled`（默认 true）关闭后扫码 / 开始测试不再拦「已合格」与复测次数上限（任何 SN 可用任意流程反复测试） | 422 地址 / 方法 / 超时 / 报文模式不合法 / `simulator_enabled 必须是布尔值` / `repeat_test_guard.enabled 必须是布尔值` |
 | GET | `/api/mes/preview` | MES 集成 | → `{event, idempotencyKey, data: 报告}`。用最新一份报告（没有就用内置示例）渲染，不发送 | — |
 | GET | `/api/mes/products` | 登录即可 | `?include_disabled=`（默认 true）→ `{mode, simulator_enabled, last_sync, items: 产品[]}` | 401 |
 | GET | `/api/mes/stations` | 登录即可 | `?include_disabled=` → `{mode, simulator_enabled, last_sync, items: 工站[]}` | 401 |
@@ -190,8 +190,8 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| POST | `/api/test-runs/scan` | 生产测试（正式测试的预检；“流程编排”权限不能借它跑正式测试） | `{sn(≤128), script_id, station?}` → `{sn, product_model, can_start, report, active_run_id, attempt, max_attempts, message}`。`station` 是执行台选的工站，不传用终端工位。不写运行记录 | 404 流程不存在或已停用；422 `SN 格式不符合规则：…`；500 SN 规则本身配置错了。SN 已绑定别的产品型号时 `can_start: false`，`message` 说明已绑型号（绑定只在首次扫码建立，不会被改写） |
-| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {breakpoints: [步骤ID]}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）/ `单步调试暂仅支持步骤式（v1）流程`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 已测试合格…` / `该 SN 复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
+| POST | `/api/test-runs/scan` | 生产测试（正式测试的预检；“流程编排”权限不能借它跑正式测试） | `{sn(≤128), script_id, station?}` → `{sn, product_model, can_start, report, active_run_id, attempt, max_attempts, message}`。`station` 是执行台选的工站，不传用终端工位。不写运行记录。**合格与复测按「SN + 流程」判定**：`report` 只带本流程最近一份报告（给“查看已有报告”用），`attempt` / `max_attempts` 也只数本流程；MES 配置关掉 `repeat_test_guard` 时这两条不拦截，`max_attempts` 返回 0（表示不限） | 404 流程不存在或已停用；422 `SN 格式不符合规则：…`；500 SN 规则本身配置错了。SN 已绑定别的产品型号时 `can_start: false`，`message` 说明已绑型号（绑定只在首次扫码建立，不会被改写） |
+| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {breakpoints: [步骤ID]}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）/ `单步调试暂仅支持步骤式（v1）流程`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 在本流程已测试合格…` / `该 SN 在本流程复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
 | GET | `/api/test-runs/active` | 生产测试或流程编排 | → `运行详情[]`（**列表**，全部工位的活动正式运行，按开始时间倒序）。多工位并行时一台电脑只取自己工位的那条，**调试运行不在内** | — |
 | GET | `/api/test-runs/debug-active` | 流程编排 | → 未结束的调试运行详情，或 `null`。流程编排页刷新后找回调试窗口用 | 401 / 403 |
 | GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次 | 404 运行不存在 |
@@ -227,7 +227,7 @@
 
 **人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作）`interactions: [{id, run_id, kind: "confirm"|"input", message, item_path, unit, min, max, timeout_ms, created_at}]`。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面的项为 `操作员终止测试，本项未执行`。含这两个动作的流程不能用于老化（无人值守，通道会一直等）。
 
-**扫码预检的判定顺序**（`message` 按先命中的那条给出）：已有合格报告 → 复测次数用完 → 本工位有正式测试在跑（`active_run_id` 是它，执行台据此恢复）→ 本工位被暂停的单步调试占着（`active_run_id` 仍为 `null`，不交给执行台）→ 该 SN 正在其他工位测试中 → 流程要用的串口 / 设备被占用 → 全部工位 RUNNING 总数达到并行上限（`max_parallel_tests`）→ 上次失败允许复测 → 可以开始。
+**扫码预检的判定顺序**（`message` 按先命中的那条给出）：本流程已有合格报告 → 本流程复测次数用完 → 本工位有正式测试在跑（`active_run_id` 是它，执行台据此恢复）→ 本工位被暂停的单步调试占着（`active_run_id` 仍为 `null`，不交给执行台）→ 该 SN 正在其他工位测试中 → 流程要用的串口 / 设备被占用 → 全部工位 RUNNING 总数达到并行上限（`max_parallel_tests`）→ 上次失败允许复测 → 可以开始。前两条按「SN + 流程」判定，MES 配置关掉 `repeat_test_guard` 时整体跳过（任何 SN 可用任意流程反复测试）。
 
 ## 10. 报告 `/api/reports`
 
@@ -443,6 +443,25 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 
 **没有新增数据表**，`aging_channels` 补了 `script_id` / `script_name` / `script_version` / `flow_json` 四列（服务启动时自动补，不需要手工迁移）。
 
+## 22. 0.9.0 的改动（相对提交 `d728379`）
+
+0.9.0 相对 0.8.0（合并提交 `d728379`，2026-12-09）的主要变化：一个工站可以绑定多个流程、合格与复测按「SN + 流程」判定并可由 MES 配置整体关闭、MES 集成页与工站筛选、流程编排页重构（纯前端，接口不变）。来历与升级注意事项见[变更记录](CHANGELOG.md)。
+
+**有变化的接口**（字段、权限与错误码以第 4 / 9 / 11 节的表格为准，这里只列变化点）
+
+| 接口 | 变化 |
+| --- | --- |
+| `POST /api/scripts`、`PUT /api/scripts/{id}` | **不再**因「同产品同工站已有启用流程」返回 409；`station_code` 只校验主数据存在且启用 |
+| `POST /api/test-runs/scan` | 合格与复测判定按「SN + 流程」：`report` 只带本流程最近一份报告，`attempt` / `max_attempts` 只数本流程；MES 配置关闭 `repeat_test_guard` 时返回 `max_attempts: 0`（不限），`message` 说明限制已关闭 |
+| `POST /api/test-runs` | 事务内复检同样按「SN + 流程」；关闭 `repeat_test_guard` 时跳过「已合格」与次数上限（其余工位/资源/并行限制不变） |
+| `GET / PUT /api/mes/config` | 新增 `repeat_test_guard: {enabled}`（默认 `{enabled: true}`）；`enabled` 非布尔 422 |
+| `GET /api/reports`、`GET /api/reports/export.csv` 等 | 报告新增 `script_id`（所属流程）；筛选与分页字段不变 |
+
+**数据与迁移**
+
+- `reports` 新增 `script_id` 列：服务启动时自动补列，并从每份报告的 `report_json.script.id` 回填；同时建索引 `idx_reports_sn_script(sn, script_id)`。回填不到的老报告 `script_id` 为 `NULL`，不计入任何流程的合格/复测次数。
+- MES 配置 `repeat_test_guard` 缺省开启（与 0.8.0 行为一致），无需手工迁移。
+
 ## 21. 0.8.0 的改动（相对提交 `6c944a7`）
 
 0.8.0 相对 0.7.1（合并提交 `6c944a7`，2026-12-08）没有新增接口，主要是烧录域的字段与行为变化：CC2530 烧录后端、烧录通道与串口解耦、产品主索引贯穿固件/流程/老化/运行/报告。来历和升级注意事项见[变更记录](CHANGELOG.md)。
@@ -452,11 +471,11 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 | 接口 | 变化 |
 | --- | --- |
 | `GET /api/flashers` | 后端目录新增 `cc2530`（TI SmartRF Flash Programmer，资源标识 `cc2530:local`，固件要求 Intel HEX） |
-| `GET|PUT /api/flasher/profiles` | **通道不再保存串口**：串口改在烧录台每行或流程 `flash` 动作的 `serialport` 运行时指定；旧配置里的 `serialport`/`port` 仍兼容（没有运行时指定时沿用） |
+| `GET / PUT /api/flasher/profiles` | **通道不再保存串口**：串口改在烧录台每行或流程 `flash` 动作的 `serialport` 运行时指定；旧配置里的 `serialport`/`port` 仍兼容（没有运行时指定时沿用） |
 | `POST /api/flash-jobs` | items 支持 `backend` + `config`（与 `profile` 二选一，完整参数随任务存 `flash_jobs.config_json`，不写回通道）；新增 `product_model`（产品主索引随任务/追溯留痕；固件登记的产品与所选不一致时 422，通用固件放行） |
 | `GET /api/flash-records` | 新增 `product` 筛选参数（产品型号精确，`-` = 通用/未指定）；item 新增产品字段 |
 | `POST /api/firmware/upload`、`GET /api/firmware` | 固件登记新增 `component` 部件字段（运控 / 主控 / 主轴电机 / 打刀电机 / 3D探针无线通讯模块），清单按产品与部件分组 |
-| `GET|POST /api/mes/stations` | 工站新增 `product_model`（所属产品，空 = 通用工站） |
+| `GET / POST /api/mes/stations` | 工站新增 `product_model`（所属产品，空 = 通用工站） |
 
 **数据与依赖**
 

@@ -9,6 +9,7 @@ import type { CarveraConnection, CarveraDiscoveredDevice, CarveraSerialPort, Pro
 import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
 import { toast } from "../stores/toast";
+import CameraLiveView from "../components/CameraLiveView.vue";
 
 /** Carvera 手动控制页：设备连接面板 + 状态轮询 + 点动 + 全部规约指令面板 + 执行日志。 */
 
@@ -310,6 +311,8 @@ const activeTab = ref(manualOpGroups[0].title);
 const filter = ref("");
 const logCollapsed = ref(false);
 const execLog = ref("");
+/** 摄像头实时画面卡片：打开即连设备摄像头通道（WiFi），与串口/TCP 控制连接互不影响 */
+const cameraOpen = ref(false);
 const results = reactive<Record<string, { text: string; kind: string }>>({});
 const paramValues = reactive<Record<string, Record<string, any>>>({});
 
@@ -711,6 +714,28 @@ onUnmounted(() => {
       </div>
 
       <div class="manual-side">
+        <article class="card manual-camera-card">
+          <div class="card-header">
+            <div><span class="eyebrow">CAMERA</span><h2>摄像头实时画面</h2></div>
+            <button type="button" class="btn btn-small" :class="cameraOpen ? 'btn-secondary' : 'btn-primary'" @click="cameraOpen = !cameraOpen">
+              {{ cameraOpen ? "关闭画面" : "打开画面" }}
+            </button>
+          </div>
+          <div class="manual-camera-fields">
+            <label>设备 IP
+              <span class="manual-port-pick">
+                <input v-model="wifiHost" class="input" list="camera-wifi-devices" placeholder="扫描选择或直接填写" spellcheck="false">
+                <button type="button" class="btn btn-small btn-secondary" :disabled="scanning" @click="scanDevices">{{ scanning ? "扫描中…" : "扫描" }}</button>
+              </span>
+            </label>
+          </div>
+          <datalist id="camera-wifi-devices">
+            <option v-for="device in devices" :key="device.ip" :value="device.ip">{{ device.name }}{{ device.busy ? "（忙）" : "" }}</option>
+          </datalist>
+          <CameraLiveView v-if="cameraOpen" :host="wifiHost" />
+          <p class="manual-camera-hint">摄像头画面走设备 WiFi 通道（ws://IP:82），与串口/TCP 控制连接互不影响；设备 IP 与连接表单共用，扫描结果同样填充。</p>
+        </article>
+
         <article class="card manual-command-card">
           <div class="card-header">
             <div><span class="eyebrow">COMMANDS</span><h2>指令操作</h2></div>
@@ -803,6 +828,10 @@ onUnmounted(() => {
 .manual-connect-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
 .manual-connect-error { margin: 0; padding: 7px 10px; border-radius: 6px; background: var(--fail-soft); color: var(--fail); font-size: 12px; word-break: break-all; }
 .manual-connect-hint { margin: 0; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
+/* 摄像头实时画面卡片：IP 行沿用连接表单的字段样式，画面区域由 CameraLiveView 自带 */
+.manual-camera-fields label { display: flex; flex-direction: column; gap: 4px; color: var(--text-3); font-size: 10.5px; }
+.manual-camera-fields input { min-width: 0; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 12.5px; }
+.manual-camera-hint { margin: 8px 0 0; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
 /* 产品索引字段：占满一行，下拉风格与其他连接字段一致 */
 .manual-product-field { display: grid; gap: 4px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
 .manual-product-field select { height: 34px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); padding: 0 10px; font-size: 13px; }

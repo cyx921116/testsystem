@@ -112,7 +112,7 @@ npm run build      # 先类型检查再打包，输出到 src/testsystem/static/
 | `lib/types.ts` | 后端数据的 TypeScript 类型定义 |
 | `lib/constants.ts` | 界面上的中文文案表（动作名、断言名、协议图标…） |
 | `styles/main.css` | 全局样式与设计令牌（所有颜色都在这里） |
-| `flow/` | 流程编排页的画布编辑器（最复杂的部分，新手先别碰） |
+| `flow/` | 流程编排页的大纲树编辑器与 JSON 编辑器（最复杂的部分，新手先别碰） |
 | `components/` | 弹窗、状态徽标等小组件 |
 | `stores/` | 跨页面共享的状态（登录用户、Toast 提示…） |
 
@@ -319,7 +319,7 @@ if operator == "startswith":
     return actual is not None and str(actual).startswith(str(expected))
 ```
 
-**第 3 处：前端文案**（不加的话，画布上操作符下拉显示英文 key）。
+**第 3 处：前端文案**（不加的话，大纲行和详情面板里的操作符下拉显示英文 key）。
 
 `frontend/src/lib/constants.ts` 的 `operatorLabels`：
 

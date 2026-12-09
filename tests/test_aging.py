@@ -739,7 +739,9 @@ def test_scan_mode_puts_each_sn_on_a_free_channel(admin: TestClient) -> None:
     third = admin.post(f"/api/aging/jobs/{job_id}/scan", json={"sn": "SN-AGING-0003"})
     assert third.status_code == 200, third.text
     fresh = channel(admin, job_id, 1)
-    assert fresh["sn"] == "SN-AGING-0003" and fresh["cycle_count"] == 0 and fresh["values"] == {}
+    # 上一台跑了 3 轮，清零后新 SN 从 0 开始；worker 启动很快，读到这里时可能已经跑完第 1 轮
+    #（Windows CI 上调度更慢、更容易读到 1），所以按 ≤1 断言——关键是绝不继承上一台的 3 轮。
+    assert fresh["sn"] == "SN-AGING-0003" and fresh["cycle_count"] <= 1 and fresh["pass_count"] <= 1
     admin.post(f"/api/aging/jobs/{job_id}/stop-all")
     wait_channel(admin, job_id, finished, 1)
     rows = admin.get(f"/api/aging/jobs/{job_id}/export", params={"channel_no": 1}).text

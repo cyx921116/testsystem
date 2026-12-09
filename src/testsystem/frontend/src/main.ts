@@ -4,10 +4,6 @@ import App from "./App.vue";
 import { router } from "./router";
 import { session } from "./stores/session";
 import { setUnauthorizedHandler } from "./lib/api";
-import "@vue-flow/core/dist/style.css";
-import "@vue-flow/core/dist/theme-default.css";
-import "@vue-flow/controls/dist/style.css";
-import "@vue-flow/minimap/dist/style.css";
 import "./styles/main.css";
 
 // 401 统一处理：清空会话并回到登录页（登录/会话探测接口自身除外，见 lib/api.ts）

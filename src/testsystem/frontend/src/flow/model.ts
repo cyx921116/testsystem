@@ -38,6 +38,8 @@ export function createAction(type: string, protocol?: string): Action {
     confirm: { type, message: "" },
     // 人工输入数值：存进 manual_value 变量；需要直接下发时再配 send_data（支持 ${} 引用变量）
     input: { type, message: "", variable: "manual_value" },
+    // 摄像头实时画面：弹窗显示设备摄像头流，员工看画面后确认；host 留空自动发现，默认等 2 分钟
+    camera_view: { type, message: "请观察摄像头实时画面", host: "", timeout_ms: 120000 },
   };
   return clone(defaults[type] || defaults.request);
 }
@@ -145,6 +147,41 @@ export function reorderSequence(definition: FlowDefinition, sequencePath: Path, 
   }) as FlowDefinition;
 }
 
+// ---------- v1 步骤列表编辑器的辅助函数（步骤是整个流程最外层的序列） ----------
+
+/** 上移/下移测试项：target 是插入位置（0..length），后移时按插入位置换算。不可变更新，保持 v1。 */
+export function moveStep(definition: FlowDefinition, source: number, target: number): FlowDefinition {
+  const steps = [...(definition.steps || [])];
+  const [step] = steps.splice(source, 1);
+  steps.splice(source < target ? target - 1 : target, 0, step);
+  return { ...definition, steps } as FlowDefinition;
+}
+
+/** 删除测试项。 */
+export function removeStep(definition: FlowDefinition, index: number): FlowDefinition {
+  const steps = [...(definition.steps || [])];
+  steps.splice(index, 1);
+  return { ...definition, steps } as FlowDefinition;
+}
+
+/** 在指定测试项的动作序列中插入动作（缺省追加）。 */
+export function insertAction(definition: FlowDefinition, stepIndex: number, action: Action, actionIndex?: number): FlowDefinition {
+  return updateNode(definition, ["steps", stepIndex], (node) => {
+    const actions = [...(node.actions || [])];
+    actions.splice(actionIndex ?? actions.length, 0, clone(action));
+    return { ...node, actions };
+  });
+}
+
+/** 删除指定测试项中的动作。 */
+export function removeAction(definition: FlowDefinition, stepIndex: number, actionIndex: number): FlowDefinition {
+  return updateNode(definition, ["steps", stepIndex], (node) => {
+    const actions = [...(node.actions || [])];
+    actions.splice(actionIndex, 1);
+    return { ...node, actions };
+  });
+}
+
 /** 路径 → 字符串键（列表 key / 选中态标识）。 */
 export function pathKey(path: Path): string {
   return path.join(".");
@@ -181,77 +218,26 @@ export function findSubflowReferences(definition: FlowDefinition, target: string
   return references;
 }
 
-/* ---------- 步骤列表编辑器的不可变操作（替代旧 flow-model.js，语义一致） ---------- */
-
-import type { FlowDefinition as Def } from "./types";
-
-function checkIndex(value: number, length: number, allowEnd = false): void {
-  const maximum = allowEnd ? length : length - 1;
-  if (!Number.isInteger(value) || value < 0 || value > maximum) {
-    throw new RangeError(`Index ${value} is outside 0..${maximum}`);
+/** 把 srcPath 处的节点移动到 targetSequencePath 序列的 insertIndex 处（大纲拖拽排序/移入容器用）。
+ * 不可变更新，不触碰 schema_version——v1 草稿的排序也保持 v1。 */
+export function moveNode(definition: FlowDefinition, srcPath: Path, targetSequencePath: Path, insertIndex: number): FlowDefinition {
+  // 两条路径从哪里开始分叉；被移动节点自身的下标
+  let fork = 0;
+  while (fork < srcPath.length && fork < targetSequencePath.length && srcPath[fork] === targetSequencePath[fork]) fork += 1;
+  // 目标序列以被移动节点的路径为前缀：把节点移进它自己的子树，会把树套进自己，直接拒绝
+  if (fork === srcPath.length) throw new Error("不能把节点移进它自己的内部");
+  const srcIndex = Number(srcPath[srcPath.length - 1]);
+  const source = getAt<FlowNode>(definition, srcPath);
+  const target = [...targetSequencePath];
+  // 先删后插：只有被移动节点所在的序列正好是目标序列的前缀（fork 落在它的父序列上）时，
+  // 删除才会让目标路径里同级的那个下标前移一位。源节点藏在别的分支里（fork < 父序列长度）时，
+  // 删除它不影响目标路径的任何下标——按这种情况去减，会把节点塞进根本不存在的子序列。
+  const sourceSequenceLength = srcPath.length - 1;
+  if (fork === sourceSequenceLength && fork < target.length && Number(target[fork]) > srcIndex) {
+    target[fork] = Number(target[fork]) - 1;
   }
-}
-
-/** 在 index 处插入测试项（缺省追加到末尾），返回新草稿。 */
-export function insertStep(draft: Def, step: FlowNode, index?: number): Def {
-  const next = clone(draft);
-  next.steps ||= [];
-  const target = index ?? next.steps.length;
-  checkIndex(target, next.steps.length, true);
-  next.steps.splice(target, 0, clone(step));
-  return next;
-}
-
-/** 移动测试项：target 为“插入点”下标（允许等于 length 表示移到末尾）；先删后插时落点需 -1 修正。 */
-export function moveStep(draft: Def, source: number, target: number): Def {
-  const next = clone(draft);
-  checkIndex(source, next.steps.length);
-  checkIndex(target, next.steps.length, true);
-  const [step] = next.steps.splice(source, 1);
-  const adjusted = source < target ? target - 1 : target;
-  next.steps.splice(adjusted, 0, step);
-  return next;
-}
-
-/** 在指定测试项的 actionIndex 处插入动作（缺省追加），返回新草稿。 */
-export function insertAction(draft: Def, stepIndex: number, action: Action, actionIndex?: number): Def {
-  const next = clone(draft);
-  checkIndex(stepIndex, next.steps.length);
-  const actions = (next.steps[stepIndex].actions ||= []);
-  const target = actionIndex ?? actions.length;
-  checkIndex(target, actions.length, true);
-  actions.splice(target, 0, clone(action));
-  return next;
-}
-
-/** 移动动作（支持跨测试项）；同测试项内后移时落点同样需要做 -1 修正。 */
-export function moveAction(draft: Def, sourceStep: number, sourceAction: number, targetStep: number, targetAction: number): Def {
-  const next = clone(draft);
-  checkIndex(sourceStep, next.steps.length);
-  checkIndex(targetStep, next.steps.length);
-  const sourceActions = next.steps[sourceStep].actions!;
-  checkIndex(sourceAction, sourceActions.length);
-  const targetLength = next.steps[targetStep].actions!.length;
-  checkIndex(targetAction, targetLength, true);
-  const [action] = sourceActions.splice(sourceAction, 1);
-  const adjusted = sourceStep === targetStep && sourceAction < targetAction ? targetAction - 1 : targetAction;
-  next.steps[targetStep].actions!.splice(adjusted, 0, action);
-  return next;
-}
-
-/** 删除指定测试项，返回新草稿。 */
-export function removeStep(draft: Def, index: number): Def {
-  const next = clone(draft);
-  checkIndex(index, next.steps.length);
-  next.steps.splice(index, 1);
-  return next;
-}
-
-/** 删除指定测试项中的动作，返回新草稿。 */
-export function removeAction(draft: Def, stepIndex: number, actionIndex: number): Def {
-  const next = clone(draft);
-  checkIndex(stepIndex, next.steps.length);
-  checkIndex(actionIndex, next.steps[stepIndex].actions!.length);
-  next.steps[stepIndex].actions!.splice(actionIndex, 1);
-  return next;
+  // 同一序列内移动：插入点在删除点之后时同样要 -1
+  const sameSequence = pathKey(srcPath.slice(0, -1)) === pathKey(targetSequencePath);
+  const index = sameSequence && srcIndex < insertIndex ? insertIndex - 1 : insertIndex;
+  return insertNode(removeNode(definition, srcPath), target, index, source);
 }

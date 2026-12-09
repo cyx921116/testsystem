@@ -3,7 +3,7 @@
  * 导入流程弹窗：两种文件来源，共用“预览 → 确认 → 导入”的流程。
  * - 流程文件（.json）：流程库里「下载」得到的单个流程定义，或「导出全部」得到的全部流程文件；
  * - Excel 表格（.xlsx）：按模板一行一个测试项，由后端转成步骤式流程定义。
- * 导入本身走现有的“新建流程 / 保存新版本”接口：主数据校验、同型号同工站的冲突提示与手动保存时一致。
+ * 导入本身走现有的“新建流程 / 保存新版本”接口：主数据校验与手动保存时一致。
  */
 import { computed, ref, watch } from "vue";
 import { previewTestNodes } from "../flow/preview";
@@ -27,7 +27,7 @@ interface TableImportResult {
   warnings: string[];
 }
 
-/** 全部流程文件里的一条：默认“同型号同工站有启用流程就替换，否则新建”，每一行可以单独改。 */
+/** 全部流程文件里的一条：默认“流程库里有同名同型号同工站的启用流程就替换，否则新建”，每一行可以单独改。 */
 interface BundleEntry {
   definition: any;
   name: string;
@@ -169,15 +169,15 @@ const tableCommItems = computed(() => (table.value?.valid ? table.value.comm_ite
 const replaceCandidates = computed(() =>
   data.scripts.filter((script) => script.enabled && script.product_model === form.value.product_model));
 
-/** 默认的导入目标：同型号同工站已有启用流程就替换它（新建会被“同型号同工站唯一”拦下），否则新建。 */
+/** 默认的导入目标：流程库里有同名、同型号、同工站的启用流程就替换它（存为新版本），否则新建。 */
 function defaultTarget() {
-  const match = findMatch(form.value.product_model, form.value.station_code);
+  const match = findMatch(form.value.product_model, form.value.station_code, form.value.name);
   return match ? `update:${match.id}` : "create";
 }
 
-/** 型号或工站改了，替换目标跟着重选：有同型号同工站的启用流程就默认替换它，否则新建。 */
+/** 型号或工站改了，替换目标跟着重选：有同名同型号同工站的启用流程就默认替换它，否则新建。 */
 watch([() => form.value.product_model, () => form.value.station_code], () => {
-  const match = findMatch(form.value.product_model, form.value.station_code);
+  const match = findMatch(form.value.product_model, form.value.station_code, form.value.name);
   if (match) {
     target.value = `update:${match.id}`;
   } else if (target.value !== "create" && !replaceCandidates.value.some((script) => `update:${script.id}` === target.value)) {
@@ -199,10 +199,18 @@ function selectOptions(items: MasterItem[], current: string, placeholder: string
   return options;
 }
 
-function findMatch(productModel: string, stationCode: string): ScriptInfo | null {
-  if (!stationCode) return null;
-  return data.scripts.find((script) =>
-    script.enabled && script.product_model === productModel && script.station_code === stationCode) || null;
+/**
+ * 文件里的流程对应流程库里的哪一条：产品、工站、名称都相同才算同一个流程。
+ * 一个工站可以绑定多个流程，光凭“同型号同工站”分不清是哪一条，所以要对上名称；
+ * 没给名称时只有“该产品在该工站下恰好只有一个启用流程”才能认定是它，多个时默认新建，由用户自己选。
+ */
+function findMatch(productModel: string, stationCode: string, name?: string): ScriptInfo | null {
+  if (!productModel) return null;
+  const candidates = data.scripts.filter((script) =>
+    script.enabled && script.product_model === productModel && (script.station_code || "") === stationCode);
+  if (!candidates.length) return null;
+  if (name !== undefined) return candidates.find((script) => script.name === name.trim()) || null;
+  return candidates.length === 1 ? candidates[0] : null;
 }
 
 function commNames(definition: any): string[] {
@@ -220,7 +228,7 @@ function prepareBundle(definitions: unknown[]) {
   entries.value = definitions
     .filter((definition): definition is Record<string, any> => !!definition && typeof definition === "object")
     .map((definition) => {
-      const match = findMatch(definition.product_model || "", definition.station_code || "");
+      const match = findMatch(definition.product_model || "", definition.station_code || "", definition.name || "");
       return {
         definition,
         name: definition.name || "（未命名）",

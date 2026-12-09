@@ -647,12 +647,17 @@ FUNCTIONAL_FLOW = {
         ], on_fail="continue"),
         # ==== 摄像头测试 / 摄像头标定 ====
         _step("mk4_camera", "摄像头清晰度与焦距", [
+            {"type": "camera_view", "message": "请观察摄像头实时画面：四角无虚焦、无污点后点确认", "timeout_ms": 120000},
             *_j("judge_camera", "1 摄像头画面是否清晰正常？（1=是，0=否）"),
             *_m("meas_focus", "2 摄像头焦距实测（cm，应 38cm 左右）", 20, 60, 35, 41, unit="cm"),
         ], on_fail="continue"),
         _step("mk4_camera_calib", "摄像头标定（VCalStart）", [
             _c("请清理台面密度板：标定板用销钉固定在锚点 1 位置（保持平整水平），摄像头无遮挡，"
                "点继续"),
+            {"type": "camera_view",
+             "message": "请观察摄像头实时画面：标定板识别与画面正常后点确认，确认后执行 VCalStart"
+                        "（标定期间可在设备屏幕观察输出）",
+             "timeout_ms": 300000},
             _raw("VCalStart", save_as="vcal", timeout_ms=240000),
             _p("${vcal}", "VCalStart 回显"),
             *_j("judge_vcal", "1 摄像头标定是否成功（MDI 显示 success，fail 排查后重试成功也算）？"

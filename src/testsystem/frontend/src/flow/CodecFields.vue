@@ -63,7 +63,7 @@ function setNumber(key: string, event: Event) {
 </template>
 
 <style scoped>
-/* 自适应栅格：步骤列表里横向排开，画布属性面板里自动换行 */
+/* 自适应栅格：宽面板里横向排开，窄面板里自动换行 */
 .codec-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; margin-bottom: 10px; }
 .codec-grid .pilot-field { margin-bottom: 0; }
 .codec-note { grid-column: 1 / -1; color: var(--text-3); font-size: 10.5px; line-height: 1.5; }

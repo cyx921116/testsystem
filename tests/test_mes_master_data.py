@@ -159,8 +159,14 @@ def test_script_binding_validation(isolated_api: Database) -> None:
     first = client.post("/api/scripts", json={"definition": script_definition("SIM-200", "ICT-01")})
     assert first.status_code == 201, first.text
     assert first.json()["station_code"] == "ICT-01"
-    duplicate = client.post("/api/scripts", json={"definition": script_definition("SIM-200", "ICT-01")})
-    assert duplicate.status_code == 409
+    # 同产品同工站可以绑定多个启用流程：执行台按「产品 + 工站」列出全部候选，由操作员选用哪个
+    second = client.post("/api/scripts", json={
+        "definition": dict(script_definition("SIM-200", "ICT-01"), name="ICT-01 第二流程"),
+    })
+    assert second.status_code == 201, second.text
+    assert second.json()["station_code"] == "ICT-01"
+    bound = client.get("/api/scripts").json()
+    assert {item["name"] for item in bound if item["station_code"] == "ICT-01"} == {"SIM-200 测试流程", "ICT-01 第二流程"}
     # 同产品不同工站可以各建流程
     other_station = client.post("/api/scripts", json={"definition": script_definition("SIM-200", "STATION-01")})
     assert other_station.status_code == 201
@@ -172,11 +178,25 @@ def test_script_binding_validation(isolated_api: Database) -> None:
     default_like = client.post("/api/scripts", json={"definition": script_definition("DEMO-100")})
     assert default_like.status_code == 201
 
-    # 更新脚本排除自身，仅修改名称不产生冲突
+    # 更新流程：改名没有唯一性冲突；停用后重新启用（走保存通道）也不会被同工站的其他启用流程拦下
     script_id = first.json()["id"]
     renamed = dict(script_definition("SIM-200", "ICT-01"), name="ICT 流程 v2")
     updated = client.put(f"/api/scripts/{script_id}", json={"definition": renamed})
     assert updated.status_code == 200
+    assert client.post(f"/api/scripts/{script_id}/disable").status_code == 200
+    reenabled = client.put(f"/api/scripts/{script_id}", json={"definition": renamed})
+    assert reenabled.status_code == 200 and reenabled.json()["enabled"] is True
+
+    # 工站归属了产品时只能绑该产品的流程；通用工站（所属产品为空）不限
+    owned = client.post("/api/mes/stations", json={"code": "A-ONLY", "name": "A 专用站", "product_model": "SIM-200"})
+    assert owned.status_code == 201, owned.text
+    mismatch = client.post("/api/scripts", json={"definition": script_definition("SIM-300", "A-ONLY")})
+    assert mismatch.status_code == 422 and "不一致" in mismatch.json()["detail"]
+    matched = client.post("/api/scripts", json={"definition": script_definition("SIM-200", "A-ONLY")})
+    assert matched.status_code == 201, matched.text
+    generic = client.post("/api/mes/stations", json={"code": "ANY-ST", "name": "通用站"})
+    assert generic.status_code == 201
+    assert client.post("/api/scripts", json={"definition": script_definition("SIM-300", "ANY-ST")}).status_code == 201
 
 
 def test_start_test_rejects_station_mismatch(isolated_api: Database) -> None:
