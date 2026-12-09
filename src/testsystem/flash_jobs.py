@@ -180,6 +180,14 @@ class FlashJobManager:
                     )
                 seen_profiles.add(display_name)
             firmware = find_firmware(firmware_name)
+            # 产品主索引：行选的产品随任务留痕；固件登记了产品且与所选不一致时拒绝（通用固件放行）
+            product_model = str(raw.get("product_model") or "").strip()
+            firmware_product = str(firmware.get("product_model") or "").strip()
+            if product_model and firmware_product and product_model != firmware_product:
+                raise FlashError(
+                    f"固件 {firmware['name']} 登记的产品是 {firmware_product}，与所选产品 {product_model} 不一致："
+                    "请到固件烧录页确认固件登记的产品型号，或选择对应产品的固件"
+                )
             request = validate_flash_request({
                 "firmware": firmware["name"],
                 "sn": str(raw.get("sn") or "").strip(),
@@ -207,6 +215,7 @@ class FlashJobManager:
                 "request": request,
                 "sn": request["sn"],
                 "target": request["target"],
+                "product_model": product_model or firmware_product,
             })
         now = utc_now()
         jobs: list[dict[str, Any]] = []
@@ -218,9 +227,9 @@ class FlashJobManager:
                 item["request"]["sn"] = item["sn"]
             job_id = self._db.insert(
                 "INSERT INTO flash_jobs(profile, backend, manual, config_json, firmware_name, "
-                "firmware_version, firmware_sha256, sn, target, station, operator, status, progress, "
-                "message, details_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
+                "firmware_version, firmware_sha256, sn, target, product_model, station, operator, "
+                "status, progress, message, details_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
                 (
                     item["profile"],
                     item["backend"],
@@ -231,6 +240,7 @@ class FlashJobManager:
                     firmware.get("sha256", ""),
                     item["sn"],
                     item["target"],
+                    item["product_model"],
                     station,
                     operator,
                     now,
@@ -459,8 +469,10 @@ class FlashJobManager:
                 return
             result = result_box["result"]
             details = dict(result.get("details") or {})
+            result["product_model"] = job.get("product_model", "")
             # 结果与校验结论写进时间线：每次烧录的日志里能直接看到“有没有烧成功、怎么确认的”
             stage_lines.append(f"{utc_now()} [OK ] {result.get('message', '烧录完成')}")
+            stage_lines.append(f"{utc_now()} [-- ] 产品 {job.get('product_model') or '通用（未指定）'} · SN {job.get('sn')}")
             verified = details.get("verified")
             if verified is True:
                 stage_lines.append(f"{utc_now()} [OK ] 回读校验：通过（Flash 内容与固件一致）")
@@ -537,6 +549,7 @@ class FlashJobManager:
             "ok": False,
             "backend": job.get("backend", ""),
             "firmware": {},
+            "product_model": job.get("product_model", ""),
             "message": message,
             "duration_ms": duration_ms,
             "details": {},
@@ -571,6 +584,7 @@ class FlashJobManager:
             "ok": False,
             "backend": job.get("backend", ""),
             "firmware": {},
+            "product_model": job.get("product_model", ""),
             "message": message,
             "duration_ms": duration_ms,
             "details": details or {},

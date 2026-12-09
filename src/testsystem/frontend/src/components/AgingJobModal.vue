@@ -39,16 +39,42 @@ const form = reactive({
 
 const isEdit = computed(() => props.job !== null);
 const enabledScripts = computed(() => scripts.value.filter((script) => script.enabled));
-/** 流程按产品型号分组显示 */
+/** 一级产品索引：选产品后流程下拉只显示该产品的流程；编辑时固定为任务所属产品 */
+const productFilter = ref("");
+/** 产品主数据（本地 + MES 云端）：产品下拉与流程里的型号合并 */
+const masterProducts = ref<string[]>([]);
+const productOptions = computed<string[]>(() => {
+  const models = new Set<string>();
+  for (const code of masterProducts.value) if (code) models.add(code);
+  for (const script of enabledScripts.value) {
+    const model = (script.product_model || "").trim();
+    if (model) models.add(model);
+  }
+  return [...models].sort((a, b) => a.localeCompare(b));
+});
+/** 流程按产品型号分组显示（受一级产品索引过滤） */
 const scriptGroups = computed(() => {
+  const wanted = productFilter.value.trim();
   const groups = new Map<string, ScriptInfo[]>();
   for (const script of enabledScripts.value) {
-    const list = groups.get(script.product_model) ?? [];
+    const model = (script.product_model || "").trim();
+    if (wanted && model !== wanted) continue;
+    const list = groups.get(model) ?? [];
     list.push(script);
-    groups.set(script.product_model, list);
+    groups.set(model, list);
   }
   return [...groups.entries()].map(([model, list]) => ({ model, list }));
 });
+/** 切换产品索引后，当前流程不属于该产品就清掉，避免选错产品的流程 */
+function onProductFilterChange() {
+  const wanted = productFilter.value.trim();
+  if (!form.script_id) return;
+  const match = enabledScripts.value.find((script) => script.id === form.script_id);
+  if (match && wanted && (match.product_model || "").trim() !== wanted) {
+    form.script_id = 0;
+    preview.value = null;
+  }
+}
 
 /** 停止条件变量名的候选：流程变量候选 + 勾选/手填的监控变量 + 已填的规则变量 */
 const stopVarOptions = computed(() => {
@@ -92,6 +118,13 @@ watch(() => props.open, async (open) => {
     max_cycles: 0, fail_policy: "stop", fail_limit: 0,
   });
   scripts.value = await api<ScriptInfo[]>("/api/scripts");
+  try {
+    // 产品主数据（本地 + MES 云端）作为产品索引来源；拉不到时静默，用流程里的型号兜底
+    const master = await api<{ items: { code: string }[] }>("/api/mes/products");
+    masterProducts.value = (master.items || []).map((item) => (item.code || "").trim()).filter(Boolean);
+  } catch {
+    masterProducts.value = [];
+  }
   form.script_id = enabledScripts.value[0]?.id ?? 0;
 });
 
@@ -182,10 +215,19 @@ async function submit() {
         <input :value="`${job.script.name} · v${job.script.version}`" disabled>
         <small>任务建立时已固化流程快照；要换流程请新建任务。</small>
       </div>
-      <div v-else class="field">
+      <div v-if="!isEdit" class="field">
+        <label for="aging-product">产品（索引流程）</label>
+        <select id="aging-product" v-model="productFilter" @change="onProductFilterChange">
+          <option value="">全部产品</option>
+          <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
+        </select>
+        <small>先选产品再挑流程：老化任务的产品型号随所选流程固化。</small>
+      </div>
+
+      <div v-if="!isEdit" class="field">
         <label for="aging-script">测试流程</label>
         <select id="aging-script" v-model="form.script_id">
-          <option v-if="!enabledScripts.length" :value="0">没有启用中的流程</option>
+          <option v-if="!scriptGroups.length" :value="0">没有可选流程（当前产品下没有启用中的流程）</option>
           <optgroup v-for="group in scriptGroups" :key="group.model" :label="group.model">
             <option v-for="script in group.list" :key="script.id" :value="script.id">{{ script.name }} · v{{ script.version }}</option>
           </optgroup>

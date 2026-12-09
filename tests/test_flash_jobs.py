@@ -113,6 +113,52 @@ def test_manual_job_requires_serial_port(env):
         }], "STATION-1", "op")
 
 
+def test_product_model_flows_through_jobs_and_records(env):
+    """产品主索引：提交带 product_model → 任务与追溯记录都带；固件产品不一致 422 拒绝；通用固件放行。"""
+    import json as _json
+    from pathlib import Path as _Path
+
+    from testsystem.config import data_dir
+    from testsystem.flasher import register_firmware as _register
+
+    # 登记一个绑定产品的固件（A1S）和一个通用固件
+    a1s = env._db and (_Path(data_dir()) / "fw_a1s.bin")
+    a1s.write_bytes(b"" * 64)
+    _register(a1s, version="2.0", product_model="A1S")
+    generic = _Path(data_dir()) / "fw_generic.bin"
+    generic.write_bytes(b"" * 64)
+    _register(generic, version="2.0")
+
+    # 1) 提交选了产品 + 产品固件：任务与记录都带 product_model
+    jobs = env.submit([{"backend": "simulator", "config": {"step_delay_ms": 0},
+                        "firmware": "fw_a1s.bin", "sn": "PROD-A", "product_model": "A1S"}], "STATION-1", "op")
+    job = wait_finished(env, jobs[0]["id"])
+    assert job["status"] == "OK"
+    assert job["product_model"] == "A1S"
+    record = env._db.one("SELECT * FROM flash_records WHERE sn = 'PROD-A'")
+    assert _json.loads(record["details_json"]) is not None
+    assert record["product_model"] == "A1S"
+
+    # 2) 通用固件 + 选了产品：放行，产品随任务记录
+    jobs2 = env.submit([{"backend": "simulator", "config": {"step_delay_ms": 0},
+                         "firmware": "fw_generic.bin", "sn": "PROD-B", "product_model": "A1S"}], "STATION-1", "op")
+    job2 = wait_finished(env, jobs2[0]["id"])
+    assert job2["status"] == "OK" and job2["product_model"] == "A1S"
+
+    # 3) 固件登记了别的产品、提交选了不一致的产品：拒绝
+    with pytest.raises(FlashError, match="不一致"):
+        env.submit([{"backend": "simulator", "config": {"step_delay_ms": 0},
+                     "firmware": "fw_a1s.bin", "sn": "PROD-C", "product_model": "DEMO-100"}], "STATION-1", "op")
+
+    # 4) 没选产品、固件有产品：按固件的产品落库
+    jobs4 = env.submit([{"backend": "simulator", "config": {"step_delay_ms": 0},
+                         "firmware": "fw_a1s.bin", "sn": "PROD-D"}], "STATION-1", "op")
+    job4 = wait_finished(env, jobs4[0]["id"])
+    assert job4["product_model"] == "A1S"
+    record4 = env._db.one("SELECT * FROM flash_records WHERE sn = 'PROD-D'")
+    assert record4["product_model"] == "A1S"
+
+
 def test_manual_jobs_same_serial_port_rejected(env):
     """同一批里两行选了同一个串口：同串口一次只能烧一台。"""
     with pytest.raises(FlashError, match="两次"):

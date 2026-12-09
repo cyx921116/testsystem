@@ -25,6 +25,8 @@ export interface MasterItem {
   code: string;
   name: string;
   spec?: string;
+  /** 产品说明（产品主索引实体的描述字段；本地维护/MES 同步均可带） */
+  description?: string;
   line?: string;
   station_type?: string;
   source: string;
@@ -298,6 +300,8 @@ export interface FlashRecordItem {
   sn: string;
   station: string;
   operator: string;
+  /** 产品型号（产品主索引）：烧录台行选产品随任务留痕，老数据为空 = 通用 */
+  product_model: string;
   firmware_name: string;
   firmware_version: string;
   firmware_sha256: string;
@@ -348,6 +352,8 @@ export interface FlashJob {
   target: string;
   station: string;
   operator: string;
+  /** 产品型号（产品主索引）：烧录台行选产品随任务留痕，老数据为空 = 通用 */
+  product_model: string;
   status: "QUEUED" | "RUNNING" | "OK" | "FAIL" | "CANCELLED";
   progress: number;
   message: string;

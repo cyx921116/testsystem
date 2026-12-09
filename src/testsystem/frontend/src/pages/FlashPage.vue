@@ -9,7 +9,8 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
 import type { FirmwareItem, FlashJob, FlashRecordItem, FlasherInfo, SerialPortInfo } from "../lib/types";
-import { data, loadFlasherProfiles, loadFirmware } from "../stores/data";
+import { data, loadFlasherProfiles, loadFirmware, loadMasterData } from "../stores/data";
+import { productLabel, unifiedProductOptions } from "../lib/products";
 import { hasFeature } from "../stores/session";
 import { toast } from "../stores/toast";
 import { confirmDialog } from "../stores/confirm";
@@ -119,7 +120,7 @@ const recordTotal = ref(0);
 const recordsLoading = ref(false);
 const recordError = ref("");
 const printOpen = ref(false);
-const recordQuery = reactive({ sn: "", ok: "", date_from: "", date_to: "" });
+const recordQuery = reactive({ sn: "", ok: "", product: "", date_from: "", date_to: "" });
 const RECORD_QUERY_KEY = "pilot.flash.records.query";
 
 function saveRecordQuery() {
@@ -136,6 +137,7 @@ function restoreRecordQuery() {
     if (!raw) return;
     const parsed = JSON.parse(raw) as Partial<typeof recordQuery>;
     recordQuery.sn = String(parsed.sn ?? "");
+    recordQuery.product = String(parsed.product ?? "");
     recordQuery.ok = String(parsed.ok ?? "");
     recordQuery.date_from = String(parsed.date_from ?? "");
     recordQuery.date_to = String(parsed.date_to ?? "");
@@ -148,6 +150,7 @@ let previousActive = 0;
 function recordSearchParams(): string {
   const params = new URLSearchParams();
   if (recordQuery.sn.trim()) params.set("sn", recordQuery.sn.trim());
+  if (recordQuery.product) params.set("product", recordQuery.product === "__general__" ? "-" : recordQuery.product);
   if (recordQuery.ok) params.set("ok", recordQuery.ok);
   if (recordQuery.date_from) params.set("date_from", recordQuery.date_from);
   if (recordQuery.date_to) params.set("date_to", recordQuery.date_to);
@@ -371,14 +374,7 @@ function firmwareOptionLabel(item: FirmwareItem): string {
 }
 
 /** 固件仓里登记过的产品型号（去重排序）：烧录台行内产品索引下拉的选项。 */
-const productOptions = computed<string[]>(() => {
-  const models = new Set<string>();
-  for (const item of data.firmware) {
-    const model = (item.product_model || "").trim();
-    if (model) models.add(model);
-  }
-  return [...models].sort((a, b) => a.localeCompare(b));
-});
+const productOptions = computed<string[]>(() => unifiedProductOptions({ firmware: data.firmware }));
 
 interface FirmwareGroup {
   label: string;
@@ -474,6 +470,8 @@ function roleHint(name: string): string {
 
 onMounted(async () => {
   await Promise.all([loadFlasherProfiles(false), loadFirmware()]);
+  // 产品主数据（本地 + MES 云端）作为产品索引来源之一；没权限/没配置时静默跳过
+  void loadMasterData().catch(() => undefined);
   try {
     const [flashers, ports] = await Promise.all([
       api<FlasherInfo[]>("/api/flashers"),
@@ -574,6 +572,7 @@ async function flashRow(index: number) {
       firmware: row.firmware.trim(),
       sn: row.sn.trim(),
       target: row.target.trim(),
+      product_model: row.product.trim(),
     };
     const created = await api<FlashJob[]>("/api/flash-jobs", { method: "POST", body: { items: [item] } });
     const job = created[0];
@@ -847,6 +846,11 @@ function toolOutput(job: FlashJob): string {
       </div>
       <div class="card-body records-filters">
         <input v-model="recordQuery.sn" class="input" placeholder="SN（含自动编号 AUTO-000001）" @keyup.enter="loadRecords">
+        <select v-model="recordQuery.product" class="input" aria-label="按产品筛选烧录记录" @change="loadRecords">
+          <option value="">全部产品</option>
+          <option v-for="model in productOptions" :key="model" :value="model">{{ productLabel(model) }}</option>
+          <option value="__general__">通用（未指定产品）</option>
+        </select>
         <input v-model="recordQuery.date_from" class="input" type="date" aria-label="开始日期">
         <input v-model="recordQuery.date_to" class="input" type="date" aria-label="结束日期">
         <select v-model="recordQuery.ok" class="input">
@@ -862,11 +866,12 @@ function toolOutput(job: FlashJob): string {
       </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th>时间</th><th>SN</th><th>固件</th><th>后端</th><th>结果</th><th>耗时</th><th>消息</th><th>日志</th></tr></thead>
+          <thead><tr><th>时间</th><th>SN</th><th>产品</th><th>固件</th><th>后端</th><th>结果</th><th>耗时</th><th>消息</th><th>日志</th></tr></thead>
           <tbody>
             <tr v-for="record in records" :key="record.id">
               <td>{{ formatTime(record.finished_at) }}</td>
               <td><span class="sn-primary">{{ record.sn }}</span></td>
+              <td>{{ record.product_model || "通用" }}</td>
               <td>
                 <span class="sn-primary">{{ record.firmware_name }}</span>
                 <span class="sn-secondary">v{{ record.firmware_version || "?" }}</span>
@@ -962,11 +967,12 @@ function toolOutput(job: FlashJob): string {
         · 共 {{ records.length }} 条
       </p>
       <table class="data-table">
-        <thead><tr><th>时间</th><th>SN</th><th>固件</th><th>版本</th><th>后端</th><th>结果</th><th>耗时</th><th>消息</th></tr></thead>
+        <thead><tr><th>时间</th><th>SN</th><th>产品</th><th>固件</th><th>版本</th><th>后端</th><th>结果</th><th>耗时</th><th>消息</th></tr></thead>
         <tbody>
           <tr v-for="record in records" :key="record.id">
             <td>{{ formatTime(record.finished_at) }}</td>
             <td>{{ record.sn }}</td>
+            <td>{{ record.product_model || "通用" }}</td>
             <td>{{ record.firmware_name }}</td>
             <td>{{ record.firmware_version }}</td>
             <td>{{ record.backend }}</td>

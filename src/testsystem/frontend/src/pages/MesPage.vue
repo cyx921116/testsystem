@@ -121,7 +121,7 @@ async function previewMes() {
 // ---------- 主数据 ----------
 
 const entityMeta = {
-  products: { label: "产品", fields: [["code", "编号"], ["name", "名称"], ["spec", "规格（可选）"]] as [string, string][] },
+  products: { label: "产品", fields: [["code", "编号（产品型号）"], ["name", "名称"], ["spec", "规格（可选）"], ["description", "说明（可选）"]] as [string, string][] },
   stations: { label: "工站", fields: [["code", "编号"], ["name", "名称"], ["line", "产线（可选）"], ["station_type", "类型（可选）"]] as [string, string][] },
 } as const;
 
@@ -265,7 +265,7 @@ onMounted(() => {
           <div class="table-wrap master-table-wrap">
             <table class="data-table">
               <thead>
-                <tr v-if="entity === 'products'"><th>编号</th><th>名称</th><th>规格</th><th>来源</th><th>状态</th><th>操作</th></tr>
+                <tr v-if="entity === 'products'"><th>编号（型号）</th><th>名称</th><th>规格</th><th>说明</th><th>来源</th><th>状态</th><th>操作</th></tr>
                 <tr v-else><th>编号</th><th>名称</th><th>产线</th><th>类型</th><th>来源</th><th>状态</th><th>操作</th></tr>
               </thead>
               <tbody>
@@ -273,6 +273,7 @@ onMounted(() => {
                   <td><span class="sn-primary">{{ item.code }}</span></td>
                   <td>{{ item.name }}</td>
                   <td v-if="entity === 'products'">{{ item.spec || "—" }}</td>
+                  <td v-if="entity === 'products'"><span class="sn-secondary">{{ item.description || "—" }}</span></td>
                   <template v-else>
                     <td>{{ item.line || "—" }}</td>
                     <td>{{ item.station_type || "—" }}</td>

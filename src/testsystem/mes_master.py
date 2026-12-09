@@ -94,7 +94,8 @@ SIMULATOR_STATIONS = [
 
 # 每个实体允许的目标字段（首列为主键），同步映射和本地维护都以此为白名单。
 ENTITY_FIELDS = {
-    "products": ["code", "name", "spec"],
+    # description 为产品主数据的说明列：产品是全系统主索引实体（code 即产品型号）
+    "products": ["code", "name", "spec", "description"],
     "stations": ["code", "name", "line", "station_type"],
 }
 

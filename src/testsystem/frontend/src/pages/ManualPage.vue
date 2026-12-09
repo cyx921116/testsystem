@@ -17,6 +17,9 @@ const CONNECT_API = "/api/manual/carvera";
 const SETTINGS_KEY = "pilot.manual.carvera.connection";
 const baudrates = [9600, 19200, 38400, 57600, 115200, 230400, 250000, 500000, 1000000];
 
+// ---------- 产品索引：连接前选产品，连接后徽标/摘要显示产品型号 ----------
+const selectedProduct = ref("");
+
 type Transport = "serial" | "tcp";
 const transports: [Transport, string][] = [["serial", "串口"], ["tcp", "WiFi"]];
 
@@ -51,12 +54,22 @@ const connectionLabel = computed(() => {
   return "内置仿真";
 });
 
+/** 产品型号选项（统一来源：MES 主数据 + 固件仓 + 流程）；MES 数据进页面时拉一次 */
+const productOptions = ref<string[]>([]);
+/** 连接后展示的产品型号：优先设备自报（状态轮询的 model），否则用连接前选的产品 */
+const displayModel = computed(() => {
+  const fromDevice = String((status.value as any)?.model ?? "").trim();
+  if (fromDevice) return fromDevice;
+  return selectedProduct.value.trim();
+});
+
 /** 顶部状态徽标：连接中 / 未连接 / 已连接 / 通讯异常（已连接但最近一次查询失败）。 */
 const connBadge = computed(() => {
   if (connecting.value) return { text: "连接中…", className: "badge-running" };
   if (!connected.value) return { text: "未连接", className: "badge-idle" };
   if (statusError.value) return { text: "通讯异常", className: "badge-fail" };
-  return { text: "已连接", className: "badge-pass" };
+  const model = displayModel.value;
+  return { text: model ? `已连接 · ${model}` : "已连接", className: "badge-pass" };
 });
 
 function portLabel(item: CarveraSerialPort): string {
@@ -91,11 +104,13 @@ function loadSettings(saved: Record<string, any>) {
   baudrate.value = Number(stored.baudrate ?? saved.baudrate ?? 115200);
   wifiHost.value = String(stored.host ?? saved.host ?? "");
   wifiPort.value = Number(stored.tcpPort ?? saved.tcp_port ?? 2222);
+  selectedProduct.value = String(stored.product ?? "");
 }
 
 function saveSettings() {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify({
-    transport: transport.value, port: selectedPort.value, baudrate: baudrate.value, host: wifiHost.value, tcpPort: wifiPort.value,
+    transport: transport.value, port: selectedPort.value, baudrate: baudrate.value,
+    host: wifiHost.value, tcpPort: wifiPort.value, product: selectedProduct.value,
   }));
 }
 
@@ -105,6 +120,30 @@ async function loadSavedDefaults() {
     loadSettings(protocols.find((item) => item.name === "carvera")?.config || {});
   } catch {
     loadSettings({});
+  }
+  // 产品索引选项：MES 主数据 + 固件仓 + 流程（任一来源拉不到就跳过，产品下拉仍可用已记住的值）
+  try {
+    const [master, firmware, scriptList] = await Promise.all([
+      api<{ items: { code: string }[] }>("/api/mes/products"),
+      api<{ product_model?: string }[]>("/api/firmware").catch(() => []),
+      api<{ product_model: string }[]>("/api/scripts").catch(() => []),
+    ]);
+    const models = new Set<string>();
+    for (const item of master.items || []) {
+      const code = (item.code || "").trim();
+      if (code) models.add(code);
+    }
+    for (const item of firmware as { product_model?: string }[]) {
+      const model = (item.product_model || "").trim();
+      if (model) models.add(model);
+    }
+    for (const item of scriptList as { product_model: string }[]) {
+      const model = (item.product_model || "").trim();
+      if (model) models.add(model);
+    }
+    productOptions.value = [...models].sort((a, b) => a.localeCompare(b));
+  } catch {
+    /* 主数据不可用时静默：产品下拉保留本机记住的上次选择 */
   }
 }
 
@@ -534,6 +573,16 @@ onUnmounted(() => {
 
           <div class="manual-connect">
             <template v-if="!connected">
+              <label class="manual-product-field">产品
+                <select v-model="selectedProduct" :disabled="connecting" aria-label="连接的产品型号" @change="saveSettings">
+                  <option value="">未指定产品</option>
+                  <option v-if="selectedProduct && !productOptions.includes(selectedProduct)" :value="selectedProduct">
+                    {{ selectedProduct }}（不在产品主数据里）
+                  </option>
+                  <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
+                </select>
+                <small>按产品索引：选了产品，连接后页面会显示该产品型号</small>
+              </label>
               <div class="manual-segment" role="tablist" aria-label="连接方式">
                 <button
                   v-for="[value, label] in transports"
@@ -592,7 +641,7 @@ onUnmounted(() => {
             </template>
 
             <template v-else>
-              <p class="manual-connect-summary"><strong>{{ connectionLabel }}</strong><small v-if="connection.connected_at"> · 连接于 {{ formatTime(connection.connected_at) }}</small></p>
+              <p class="manual-connect-summary"><strong>{{ connectionLabel }}<template v-if="displayModel"> · 产品 {{ displayModel }}</template></strong><small v-if="connection.connected_at"> · 连接于 {{ formatTime(connection.connected_at) }}</small></p>
               <p class="manual-connect-hint">断开或离开本页后释放串口。</p>
               <div class="manual-connect-actions">
                 <button type="button" class="btn btn-secondary" @click="disconnect">断开</button>
@@ -754,6 +803,10 @@ onUnmounted(() => {
 .manual-connect-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
 .manual-connect-error { margin: 0; padding: 7px 10px; border-radius: 6px; background: var(--fail-soft); color: var(--fail); font-size: 12px; word-break: break-all; }
 .manual-connect-hint { margin: 0; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
+/* 产品索引字段：占满一行，下拉风格与其他连接字段一致 */
+.manual-product-field { display: grid; gap: 4px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.manual-product-field select { height: 34px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); padding: 0 10px; font-size: 13px; }
+.manual-product-field small { font-weight: 400; color: var(--text-3); font-size: 11px; }
 .manual-connect-summary { margin: 0; font-size: 13.5px; word-break: break-all; }
 .manual-connect-summary small { color: var(--text-3); font-size: 11.5px; }
 .text-button:disabled { color: var(--text-3); cursor: not-allowed; text-decoration: none; }

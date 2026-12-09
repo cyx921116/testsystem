@@ -6,6 +6,7 @@ import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
 import type { FirmwareItem } from "../lib/types";
 import { data, loadFirmware } from "../stores/data";
+import { unifiedProductOptions } from "../lib/products";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 import FlashChannelsCard from "../components/FlashChannelsCard.vue";
@@ -18,18 +19,7 @@ const fileInput = ref<HTMLInputElement | null>(null);
 const productFilter = ref("");
 
 /** 产品型号选项：MES 主数据型号（已同步时）+ 固件仓里登记过的型号，去重排序。 */
-const modelOptions = computed<string[]>(() => {
-  const models = new Set<string>();
-  for (const item of data.firmware) {
-    const model = (item.product_model || "").trim();
-    if (model) models.add(model);
-  }
-  for (const product of data.master.products) {
-    const code = (product.code || "").trim();
-    if (code) models.add(code);
-  }
-  return [...models].sort((a, b) => a.localeCompare(b));
-});
+const modelOptions = computed<string[]>(() => unifiedProductOptions({ firmware: data.firmware }));
 
 /** 固件按产品分组：具体型号按名称排序在前，未指定产品的"通用"组排在最后。 */
 const groupedFirmware = computed<{ label: string; items: FirmwareItem[] }[]>(() => {

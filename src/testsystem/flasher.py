@@ -397,6 +397,7 @@ def build_flash_record(
         "sn": request.get("sn", ""),
         "station": context.get("station", ""),
         "operator": context.get("operator", ""),
+        "product_model": str(result.get("product_model") or context.get("product_model") or ""),
         "firmware": result.get("firmware", {}),
         "backend": result.get("backend", ""),
         "ok": bool(result.get("ok")),
@@ -442,15 +443,16 @@ def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
     firmware = record.get("firmware") or {}
     sn = str(record.get("sn") or "").strip() or next_auto_sn(db)
     db.execute(
-        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, firmware_name, firmware_version, "
-        "firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, product_model, firmware_name, "
+        "firmware_version, firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             record.get("run_id") or None,
             record.get("item", ""),
             sn,
             record.get("station", ""),
             record.get("operator", ""),
+            str(record.get("product_model") or ""),
             firmware.get("name", ""),
             firmware.get("version", ""),
             firmware.get("sha256", ""),

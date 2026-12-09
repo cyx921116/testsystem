@@ -366,5 +366,5 @@ def test_auto_sn_and_flash_records_api(bench_env, tmp_path):
     exported = client.get("/api/flash-records/export.csv?sn=AUTO-00000")
     assert exported.status_code == 200
     assert exported.text.startswith("\ufeff")
-    assert "记录号,SN,烧录结果" in exported.text
+    assert "记录号,SN,产品,烧录结果" in exported.text
     assert "AUTO-000001" in exported.text and "AUTO-000002" in exported.text

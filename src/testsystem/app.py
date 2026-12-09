@@ -366,6 +366,7 @@ class FlashJobItemPayload(BaseModel):
     firmware: str = Field(min_length=1, max_length=255)
     sn: str = Field(default="", max_length=64)
     target: str = Field(default="", max_length=64)
+    product_model: str = Field(default="", max_length=64)
 
 
 class FlashJobsPayload(BaseModel):
@@ -380,10 +381,11 @@ class MasterSyncPayload(BaseModel):
 
 
 class MasterItemPayload(BaseModel):
-    """MES 主数据条目请求体：产品/工位的编码、名称与规格。"""
+    """MES 主数据条目请求体：产品/工位的编码、名称、规格与说明。"""
     code: str = Field(default="", max_length=64)
     name: str = Field(default="", max_length=200)
     spec: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=500)
     line: str = Field(default="", max_length=200)
     station_type: str = Field(default="", max_length=200)
     enabled: bool | None = None
@@ -1825,13 +1827,19 @@ def clear_flash_job_history() -> dict[str, Any]:
     return {"ok": True, "cleared": count, "message": f"已清除 {count} 条历史任务（烧录追溯记录保留）"}
 
 
-def _flash_record_filters(sn: str, ok: str, date_from: str, date_to: str) -> tuple[list[str], list[Any]]:
-    """烧录记录列表/导出共用的筛选条件（SN 模糊、结果、本地日期范围）。"""
+def _flash_record_filters(sn: str, ok: str, product: str, date_from: str, date_to: str) -> tuple[list[str], list[Any]]:
+    """烧录记录列表/导出共用的筛选条件（SN 模糊、产品、结果、本地日期范围）。"""
     conditions: list[str] = []
     params: list[Any] = []
     if sn.strip():
         conditions.append("sn LIKE ?")
         params.append(f"%{sn.strip()}%")
+    if product.strip():
+        if product == "-":  # "-" = 通用（未指定产品，老数据/未选产品的记录）
+            conditions.append("product_model = ''")
+        else:
+            conditions.append("product_model = ?")
+            params.append(product.strip())
     if ok not in ("", None):
         if ok not in ("0", "1"):
             raise HTTPException(422, "结果筛选值应为 1（成功）或 0（失败）")
@@ -1861,6 +1869,7 @@ def _flash_record_item(row: sqlite3.Row) -> dict[str, Any]:
         "sn": row["sn"],
         "station": row["station"],
         "operator": row["operator"],
+        "product_model": row["product_model"],
         "firmware_name": row["firmware_name"],
         "firmware_version": row["firmware_version"],
         "firmware_sha256": row["firmware_sha256"],
@@ -1878,13 +1887,14 @@ def _flash_record_item(row: sqlite3.Row) -> dict[str, Any]:
 def list_flash_records(
     sn: str = "",
     ok: str = "",
+    product: str = "",
     date_from: str = "",
     date_to: str = "",
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    """烧录追溯记录（flash_records）：按 SN / 结果 / 完成日期筛选，最新的在前。"""
-    conditions, params = _flash_record_filters(sn, ok, date_from, date_to)
+    """烧录追溯记录（flash_records）：按 SN / 产品 / 结果 / 完成日期筛选，最新的在前。"""
+    conditions, params = _flash_record_filters(sn, ok, product, date_from, date_to)
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     total = database.one(f"SELECT COUNT(*) AS count FROM flash_records {where}", tuple(params))["count"]
     rows = database.all(
@@ -1895,22 +1905,22 @@ def list_flash_records(
 
 
 @app.get("/api/flash-records/export.csv")
-def export_flash_records(sn: str = "", ok: str = "", date_from: str = "", date_to: str = "") -> PlainTextResponse:
+def export_flash_records(sn: str = "", ok: str = "", product: str = "", date_from: str = "", date_to: str = "") -> PlainTextResponse:
     """导出烧录记录为 CSV（当前筛选条件全部记录，带 BOM，Excel 可直接打开）。"""
-    conditions, params = _flash_record_filters(sn, ok, date_from, date_to)
+    conditions, params = _flash_record_filters(sn, ok, product, date_from, date_to)
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     rows = database.iter_rows(f"SELECT * FROM flash_records {where} ORDER BY id DESC", tuple(params))
     buffer = io.StringIO()
     buffer.write("﻿")
     writer = csv.writer(buffer, lineterminator="\r\n")
     writer.writerow([
-        "记录号", "SN", "烧录结果", "固件", "版本", "SHA-256", "通道/后端", "工站", "操作员",
+        "记录号", "SN", "产品", "烧录结果", "固件", "版本", "SHA-256", "通道/后端", "工站", "操作员",
         "耗时(ms)", "完成时间", "日志文件", "消息",
     ])
     for row in rows:
         details = json.loads(row["details_json"] or "{}")
         writer.writerow([
-            row["id"], row["sn"], "成功" if row["ok"] else "失败",
+            row["id"], row["sn"], row["product_model"] or "通用", "成功" if row["ok"] else "失败",
             row["firmware_name"], row["firmware_version"], row["firmware_sha256"],
             row["backend"], row["station"], row["operator"], row["duration_ms"],
             local_time_text(row["finished_at"]), details.get("log_file", ""), row["message"],

@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS mes_products (
     code TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     spec TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'local' CHECK(source IN ('mes', 'local')),
     enabled INTEGER NOT NULL DEFAULT 1,
     raw_json TEXT NOT NULL DEFAULT '{}',
@@ -650,6 +651,21 @@ class Database:
                 columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
                 if "sync_mode" not in columns:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN sync_mode TEXT NOT NULL DEFAULT ''")
+            # mes_products 补 description：产品是全系统主索引实体（code 即产品型号），说明随实体存放
+            product_columns = {row["name"] for row in connection.execute("PRAGMA table_info(mes_products)").fetchall()}
+            if "description" not in product_columns:
+                connection.execute("ALTER TABLE mes_products ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+            # 烧录任务与追溯记录补 product_model：烧录台行选的产品随任务/记录留痕
+            # （老数据留空 = 通用/未知，不做固件名反查回填）
+            for table in ("flash_jobs", "flash_records"):
+                columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "product_model" not in columns:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN product_model TEXT NOT NULL DEFAULT ''")
+            # 产品主索引查询索引：流程/烧录任务/追溯记录/测试运行按产品筛选走索引
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_scripts_product ON scripts(product_model)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_flash_jobs_product ON flash_jobs(product_model)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_flash_records_product ON flash_records(product_model)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_test_runs_product ON test_runs(product_model)")
             # users 为工程师角色与功能分配重建（角色 CHECK 扩展 engineer + 补 features 列）
             user_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()
