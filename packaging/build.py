@@ -6,6 +6,7 @@
     uv run --extra hardware --with pyinstaller python packaging/build.py --skip-build             # 不重新打包，只把已有的 dist/testsystem 组装成发布包
     uv run --extra hardware --with pyinstaller python packaging/build.py --with-data              # 把 src/data（数据库+固件仓）装进发布包
     uv run --extra hardware --with pyinstaller python packaging/build.py --data-dir D:/path/data      # 指定现网数据目录（隐含 --with-data）
+    python packaging/build.py --inject-data dist/testsystem-0.8.0-windows-x64.zip      # 把现网数据注进 CI 已打好的发布包（zip / tar.gz 都行）
 
 --extra hardware 不能省：发布包要带上全部硬件驱动（串口、CAN、Modbus、蓝牙、MQTT、J-Link），缺了构建脚本会直接报错。
 先构建前端（仓库根目录 npm run build），再运行本脚本。
@@ -28,6 +29,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -220,19 +222,19 @@ def copy_vendor_installers(release: Path, tag: str) -> None:
 _DATA_RUNTIME_FILES = {"testsystem.db-wal", "testsystem.db-shm", "testsystem.pid"}
 
 
-def copy_data_dir(release: Path, source: Path) -> None:
-    """把现网数据目录（数据库 + 固件仓 + 备份等）装进发布包，开箱即用带着当前配置。
+def _stage_data_dir(source: Path) -> Path:
+    """把现网数据目录做成一致性快照，返回快照目录。
 
     数据库用 SQLite 的 backup API 做一致性快照——服务可能正开着，直接拷文件可能拿到
     半截事务（WAL 里已提交的内容不一定在主文件里）。固件仓 firmware/、backups/、logs/
-    原样拷贝；跳过 pid 与 SQLite 运行期文件。
+    原样拷贝；跳过 pid 与 SQLite 运行期文件。装进发布包（copy_data_dir）和往 CI 出的
+    发布包里补数据（inject_data）共用这一步。
     """
     if not source.is_dir():
         raise SystemExit(f"找不到数据目录：{source}（用 --data-dir 指定现网 data 目录）")
-    target = release / "testsystem" / "data"
-    if target.exists():
-        _rmtree_force(target)
-    target.mkdir(parents=True)
+    staging = Path(tempfile.mkdtemp(prefix="testsystem-data-"))
+    target = staging / "data"
+    target.mkdir()
     db_source = source / "testsystem.db"
     if db_source.is_file():
         source_conn = sqlite3.connect(str(db_source))
@@ -250,8 +252,109 @@ def copy_data_dir(release: Path, source: Path) -> None:
             shutil.copytree(item, target / item.name)
         else:
             shutil.copy2(item, target / item.name)
+    return target
+
+
+def copy_data_dir(release: Path, source: Path) -> None:
+    """把现网数据目录（数据库 + 固件仓 + 备份等）装进发布包，开箱即用带着当前配置。"""
+    staged = _stage_data_dir(source)
+    target = release / "testsystem" / "data"
+    if target.exists():
+        _rmtree_force(target)
+    shutil.copytree(staged, target)
+    shutil.rmtree(staged.parent, ignore_errors=True)
     print(f"==> 已带入数据目录：{source} → {target.relative_to(release)}")
     print("    注意：数据里有账号密码哈希、MES 密钥等敏感配置，这个包不要外发。")
+
+
+def _top_dir_of(archive: Path) -> str:
+    """发布包的顶层目录名（testsystem-<版本>-<平台>）：zip 看第一个条目，tar 看第一个成员。"""
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as bundle:
+            names = bundle.namelist()
+            if not names:
+                raise SystemExit(f"发布包是空的：{archive}")
+            return names[0].split("/")[0]
+    with tarfile.open(archive, "r:*") as bundle:
+        for member in bundle:
+            return member.name.split("/")[0]
+    raise SystemExit(f"发布包是空的：{archive}")
+
+
+def _inject_zip(archive: Path, data_prefix: str, staged: Path) -> None:
+    """zip 版注入：剥掉包里已有的 testsystem/data/ 条目，补上快照，重写回原文件。"""
+    temp = archive.with_name(archive.name + ".tmp")
+    with zipfile.ZipFile(archive) as original, zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for info in original.infolist():
+            if info.filename.startswith(data_prefix):
+                continue
+            bundle.writestr(info, original.read(info.filename))
+        for path in sorted(staged.rglob("*")):
+            if path.is_file():
+                bundle.write(path, data_prefix + path.relative_to(staged).as_posix())
+    temp.replace(archive)
+
+
+def _inject_tar(archive: Path, data_prefix: str, staged: Path) -> None:
+    """tar.gz 版注入：同 zip，新条目按 archive() 的口径归一化（目录 755 / 文件 644，属主 root）。"""
+    temp = archive.with_name(archive.name + ".tmp")
+    with tarfile.open(archive, "r:gz") as original, tarfile.open(temp, "w:gz") as bundle:
+        for member in original:
+            if member.name.startswith(data_prefix):
+                continue
+            bundle.addfile(member, original.extractfile(member) if member.isfile() else None)
+        for path in sorted(staged.rglob("*")):
+            arcname = data_prefix + path.relative_to(staged).as_posix()
+            info = tarfile.TarInfo(arcname + ("/" if path.is_dir() else ""))
+            info.uid = info.gid = 0
+            info.uname = info.gname = "root"
+            info.mtime = int(path.stat().st_mtime)
+            if path.is_dir():
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                bundle.addfile(info)
+            else:
+                info.size = path.stat().st_size
+                info.mode = 0o644
+                with path.open("rb") as handle:
+                    bundle.addfile(info, handle)
+    temp.replace(archive)
+
+
+def inject_data(archive: Path, source: Path) -> Path:
+    """把现网数据目录注进一个已打好的发布包（CI 出的 zip / tar.gz），原包覆盖后返回。
+
+    包内 testsystem/data/ 整目录替换为一致性快照（数据库 + 固件仓 + 备份 + 日志）——
+    打包版主程序启动时默认就用程序目录下的 data/，解压即带着现网数据开箱启动。
+    CI 的 runner 上没有现网数据，发版流程是：CI 出基础包挂 Release → 本地跑本函数注入 →
+    把注入后的包传回 Release（见 docs/CI_CD.md 发版步骤）。
+    """
+    if not archive.is_file():
+        raise SystemExit(f"找不到发布包：{archive}（--inject-data 要指向已打好的 zip / tar.gz）")
+    if archive.suffix == ".zip":
+        top, injector = _top_dir_of(archive), _inject_zip
+    elif archive.name.endswith(".tar.gz"):
+        top, injector = _top_dir_of(archive), _inject_tar
+    else:
+        raise SystemExit(f"不认识的发布包格式：{archive.name}（要 .zip 或 .tar.gz）")
+    data_prefix = f"{top}/testsystem/data/"
+    program_prefix = f"{top}/testsystem/"
+    staged = _stage_data_dir(source)
+    try:
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive) as probe:
+                if not any(name.startswith(program_prefix) for name in probe.namelist()):
+                    raise SystemExit(f"{archive.name} 里没有 {program_prefix}，不像本项目的发布包")
+        else:
+            with tarfile.open(archive, "r:*") as probe:
+                if not any(member.name.startswith(program_prefix) for member in probe):
+                    raise SystemExit(f"{archive.name} 里没有 {program_prefix}，不像本项目的发布包")
+        injector(archive, data_prefix, staged)
+    finally:
+        shutil.rmtree(staged.parent, ignore_errors=True)
+    print(f"==> 已把数据目录注进发布包：{source} → {archive.name} 的 {data_prefix}")
+    print("    注意：数据里有账号密码哈希、MES 密钥等敏感配置，注入后的包不要外发。")
+    return archive
 
 
 def assemble(version: str, tag: str) -> Path:
@@ -327,7 +430,20 @@ def main() -> int:
                         help="把现网数据目录（默认 src/data：数据库、固件仓、备份、日志）装进发布包")
     parser.add_argument("--data-dir", default="",
                         help="现网数据目录（默认 src/data；指定后隐含 --with-data）")
+    parser.add_argument("--inject-data", default="",
+                        help="把现网数据目录注进一个已打好的发布包（zip / tar.gz，CI 出的包），原包覆盖；不重新打包")
     arguments = parser.parse_args()
+
+    # 注入模式：不重新打包、不看前端新鲜度，把现网数据补进 CI 出的基础包就结束
+    if arguments.inject_data:
+        source_data = Path(arguments.data_dir).expanduser() if arguments.data_dir else ROOT / "src" / "data"
+        if not source_data.is_absolute():
+            source_data = (ROOT / source_data).resolve()
+        target = inject_data(Path(arguments.inject_data).expanduser(), source_data)
+        print()
+        print(f"发布包（已注入数据）：{target}（{size_text(target)}）")
+        print("包内数据位置：testsystem/data/（打包版主程序启动时默认的数据目录），解压即带着现网数据启动。")
+        return 0
 
     version, tag = app_version(), platform_tag()
     check_frontend(arguments.allow_stale_frontend)

@@ -74,6 +74,13 @@ git push origin main
 git push origin v0.3.1
 # 5. 打开 GitHub → Actions，等 package + release 两个 job 变绿（约 10~20 分钟）
 # 6. GitHub → Releases 页面：新 Release 下挂着 Windows zip 和 Linux tar.gz 两个包
+# 7. 发布包要带现网数据时：下载两个基础包，把现网数据目录注进去再传回 Release
+#    （注入 = 包内 testsystem/data/ 整目录替换为 src/data 的一致性快照：数据库 + 固件仓 + 备份 + 日志，
+#     正是打包版主程序启动时默认的数据目录；服务开着也能取，WAL/pid 运行期文件不会进包）
+python packaging/build.py --inject-data testsystem-0.3.1-windows-x64.zip
+python packaging/build.py --inject-data testsystem-0.3.1-linux-x64.tar.gz
+#    然后在 Releases 页面把注入后的两个包重新上传（同名资产会提示覆盖）。
+#    注意：注入后的包里有账号密码哈希、MES 密钥等敏感配置，Release 必须保持仓库私有。
 ```
 
 升级产线机器：下载对应平台的包，按[部署手册的升级步骤](DEPLOY.md)操作（先备份数据目录，再换程序目录）。

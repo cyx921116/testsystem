@@ -339,3 +339,102 @@ def test_copy_data_dir_missing_source_fails(build: ModuleType, tmp_path: Path):
     (release / "testsystem").mkdir(parents=True)
     with pytest.raises(SystemExit, match="找不到数据目录"):
         build.copy_data_dir(release, tmp_path / "no-such-data")
+
+
+def _data_source(tmp_path: Path) -> Path:
+    """现网数据目录假货：数据库 + 固件仓 + 运行期文件（WAL/pid 注入后不进包）。"""
+    import sqlite3
+
+    source = tmp_path / "srcdata"
+    source.mkdir()
+    conn = sqlite3.connect(source / "testsystem.db")
+    conn.execute("CREATE TABLE demo(value TEXT)")
+    conn.execute("INSERT INTO demo VALUES ('现网库')")
+    conn.commit()
+    conn.close()
+    (source / "firmware").mkdir()
+    (source / "firmware" / "fw.json").write_text("[]", encoding="utf-8")
+    (source / "testsystem.db-wal").write_bytes(b"wal")
+    (source / "testsystem.pid").write_text("12345", encoding="utf-8")
+    return source
+
+
+def _fake_release(tmp_path: Path, tag: str) -> tuple[Path, Path]:
+    """假发布目录（testsystem-9.9.9-<tag>/testsystem/程序 + 一个旧的 data 条目），返回 (目录, 程序目录)。"""
+    release = tmp_path / f"testsystem-9.9.9-{tag}"
+    program = release / "testsystem"
+    program.mkdir(parents=True)
+    (program / ("testsystem.exe" if "windows" in tag else "testsystem")).write_bytes(b"MZ fake program")
+    (program / "data").mkdir()
+    (program / "data" / "stale.txt").write_text("旧数据", encoding="utf-8")
+    return release, program
+
+
+def test_inject_data_replaces_data_dir_in_zip(build: ModuleType, tmp_path: Path):
+    """--inject-data（zip）：CI 出的基础包里 testsystem/data/ 整目录换成现网快照，程序条目保留。"""
+    import sqlite3
+    import zipfile
+
+    source = _data_source(tmp_path)
+    release, _program = _fake_release(tmp_path, "windows-x64")
+    archive = tmp_path / "testsystem-9.9.9-windows-x64.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for path in sorted(release.rglob("*")):
+            if path.is_file():
+                bundle.write(path, path.relative_to(tmp_path).as_posix())
+
+    assert build.inject_data(archive, source) == archive
+
+    with zipfile.ZipFile(archive) as bundle:
+        names = bundle.namelist()
+        assert "testsystem-9.9.9-windows-x64/testsystem/testsystem.exe" in names
+        assert "testsystem-9.9.9-windows-x64/testsystem/data/stale.txt" not in names
+        assert "testsystem-9.9.9-windows-x64/testsystem/data/firmware/fw.json" in names
+        assert not any(name.endswith(("testsystem.db-wal", "testsystem.pid")) for name in names)
+        seeded = tmp_path / "seeded.db"
+        seeded.write_bytes(bundle.read("testsystem-9.9.9-windows-x64/testsystem/data/testsystem.db"))
+    copied = sqlite3.connect(seeded)
+    try:
+        assert copied.execute("SELECT value FROM demo").fetchone()[0] == "现网库"
+    finally:
+        copied.close()
+
+
+def test_inject_data_replaces_data_dir_in_tar_gz(build: ModuleType, tmp_path: Path):
+    """--inject-data（tar.gz）：新条目按发布口径归一化（目录 755 / 文件 644、属主 root），旧 data 条目剥掉。"""
+    import sqlite3
+    import tarfile
+
+    source = _data_source(tmp_path)
+    release, _program = _fake_release(tmp_path, "linux-x64")
+    archive = tmp_path / "testsystem-9.9.9-linux-x64.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(release, arcname=release.name)
+
+    build.inject_data(archive, source)
+
+    with tarfile.open(archive, "r:gz") as bundle:
+        members = {member.name: member for member in bundle.getmembers()}
+        assert "testsystem-9.9.9-linux-x64/testsystem/testsystem" in members
+        assert "testsystem-9.9.9-linux-x64/testsystem/data/stale.txt" not in members
+        directory = members["testsystem-9.9.9-linux-x64/testsystem/data/firmware"]
+        assert directory.isdir() and directory.mode == 0o755 and directory.uid == 0
+        payload = members["testsystem-9.9.9-linux-x64/testsystem/data/firmware/fw.json"]
+        assert payload.isfile() and payload.mode == 0o644 and payload.uname == "root"
+        extracted = tmp_path / "seeded.db"
+        extracted.write_bytes(bundle.extractfile("testsystem-9.9.9-linux-x64/testsystem/data/testsystem.db").read())
+    copied = sqlite3.connect(extracted)
+    try:
+        assert copied.execute("SELECT value FROM demo").fetchone()[0] == "现网库"
+    finally:
+        copied.close()
+
+
+def test_inject_data_rejects_missing_archive_and_bad_format(build: ModuleType, tmp_path: Path):
+    source = _data_source(tmp_path)
+    with pytest.raises(SystemExit, match="找不到发布包"):
+        build.inject_data(tmp_path / "no-such.zip", source)
+    junk = tmp_path / "not-a-package.rar"
+    junk.write_bytes(b"junk")
+    with pytest.raises(SystemExit, match="不认识的发布包格式"):
+        build.inject_data(junk, source)
