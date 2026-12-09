@@ -443,6 +443,26 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 
 **没有新增数据表**，`aging_channels` 补了 `script_id` / `script_name` / `script_version` / `flow_json` 四列（服务启动时自动补，不需要手工迁移）。
 
+## 21. 0.8.0 的改动（相对提交 `6c944a7`）
+
+0.8.0 相对 0.7.1（合并提交 `6c944a7`，2026-12-08）没有新增接口，主要是烧录域的字段与行为变化：CC2530 烧录后端、烧录通道与串口解耦、产品主索引贯穿固件/流程/老化/运行/报告。来历和升级注意事项见[变更记录](CHANGELOG.md)。
+
+**有变化的接口**（每组接口的字段、权限与错误码以第 7 / 8 节的表格为准，这里只列变化点）
+
+| 接口 | 变化 |
+| --- | --- |
+| `GET /api/flashers` | 后端目录新增 `cc2530`（TI SmartRF Flash Programmer，资源标识 `cc2530:local`，固件要求 Intel HEX） |
+| `GET|PUT /api/flasher/profiles` | **通道不再保存串口**：串口改在烧录台每行或流程 `flash` 动作的 `serialport` 运行时指定；旧配置里的 `serialport`/`port` 仍兼容（没有运行时指定时沿用） |
+| `POST /api/flash-jobs` | items 支持 `backend` + `config`（与 `profile` 二选一，完整参数随任务存 `flash_jobs.config_json`，不写回通道）；新增 `product_model`（产品主索引随任务/追溯留痕；固件登记的产品与所选不一致时 422，通用固件放行） |
+| `GET /api/flash-records` | 新增 `product` 筛选参数（产品型号精确，`-` = 通用/未指定）；item 新增产品字段 |
+| `POST /api/firmware/upload`、`GET /api/firmware` | 固件登记新增 `component` 部件字段（运控 / 主控 / 主轴电机 / 打刀电机 / 3D探针无线通讯模块），清单按产品与部件分组 |
+| `GET|POST /api/mes/stations` | 工站新增 `product_model`（所属产品，空 = 通用工站） |
+
+**数据与依赖**
+
+- `scripts` / `flash_jobs` / `flash_records` / `test_runs` 补 `product_model` 产品索引，`mes_stations` 补 `product_model`，固件索引新增 `component`——全部服务启动时自动迁移，不需要手工改库。
+- 打包发布包支持携带现网数据（`packaging/build.py --inject-data`，构建脚本能力，接口无变化）。
+
 ## 20. 0.7.1 的改动（相对提交 `45a943a`）
 
 纯打包修复，接口无变化：`GET /api/flashers` 在 0.7.0 的 Windows 发布包里因 flashers 子包未被打进程序而 500（后端类型下拉为空的根因）；0.7.1 起 `flasher_catalog()` 对单个后端模块加载失败降级标记为不可用。详见[变更记录](CHANGELOG.md)。
