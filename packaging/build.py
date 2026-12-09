@@ -139,11 +139,11 @@ def copy_text(source: Path, target: Path, eol: str, encoding: str = "utf-8") -> 
 #: 峰岹 ForgeWriter 工具目录（随 Windows 发布包分发；tool_path 留空时运行时默认用它）
 VENDOR_TOOL = ROOT / "vendor" / "forge_writer"
 
-#: 外部烧录工具的安装器目录（J-Link 软件、TI Flash Programmer、ST-Link 驱动）：随 Windows
-#: 发布包带上的是“安装器”，部署工位双击装一次（各自带 USB 驱动）；缺失只告警不拦构建
+#: 外部烧录工具的安装器目录（J-Link 软件、ST-Link 驱动）：随 Windows 发布包带上的是
+#: “安装器”，部署工位双击装一次（各自带 USB 驱动）；缺失只告警不拦构建。
+#: TI SmartRF 已升级为运行时工具目录（见 VENDOR_TOOLS_REQUIRED），安装器也随目录一起带。
 VENDOR_INSTALLERS = {
     "jlink": (ROOT / "vendor" / "jlink", "JLink_Windows_*.exe", "SEGGER J-Link 软件"),
-    "cc_tool": (ROOT / "vendor" / "cc_tool", "Setup_SmartRF_Flash_Programmer*.exe", "TI SmartRF Flash Programmer"),
     "st_link": (ROOT / "vendor" / "st_link", "*ST-LINK*setup.exe", "ST-Link 探针驱动（ST-LINK Utility）"),
 }
 
@@ -168,11 +168,16 @@ def _rmtree_force(directory: Path) -> None:
 VENDOR_TOOLS_REQUIRED = {
     "forge_writer": (VENDOR_TOOL, "FTMcuForgeWriter.exe", "峰岹 ForgeWriter 烧录工具"),
     "flash_magic": (ROOT / "vendor" / "flash_magic", "fm.exe", "Flash Magic 烧录工具"),
+    "cc_tool": (
+        ROOT / "vendor" / "cc_tool",
+        "smartrf_flash_programmer/bin/SmartRFProgConsole.exe",
+        "TI SmartRF Flash Programmer（CC2530）",
+    ),
 }
 
 
 def copy_vendor_tool(release: Path, tag: str) -> None:
-    """把烧录工具目录（峰岹 ForgeWriter、Flash Magic）整目录拷进 Windows 发布包。
+    """把烧录工具目录（峰岹 ForgeWriter、Flash Magic、TI SmartRF）整目录拷进 Windows 发布包。
 
     烧录通道的 tool_path 留空时运行时默认用它们（config.vendor_dir）。工具只在 Windows
     上能跑，Linux 包不带；仓库里缺文件直接报错，不让"静默少带"流到产线。
@@ -191,7 +196,7 @@ def copy_vendor_tool(release: Path, tag: str) -> None:
 
 
 def copy_vendor_installers(release: Path, tag: str) -> None:
-    """把外部烧录工具的安装器（J-Link、TI Flash Programmer）拷进 Windows 发布包。
+    """把外部烧录工具的安装器（J-Link、ST-Link）拷进 Windows 发布包。
 
     这些是“装一次”的安装器（自带 USB 驱动），不是运行时依赖：仓库里有就带上、
     缺了只告警——部署的人也可以从 SEGGER/TI 官网下载（见 vendor 各目录的 README）。

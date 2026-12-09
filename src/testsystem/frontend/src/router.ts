@@ -50,7 +50,7 @@ export const navItems = [
   { path: "/scripts", name: "scripts", title: "流程编排", subtitle: "低代码编辑测试逻辑，后端统一编译执行", icon: "scripts", feature: "scripts", adminOnly: false, group: "setup" },
   { path: "/protocols", name: "protocols", title: "通讯配置", subtitle: "管理串口、总线、网络与调试器连接，页底查看 Carvera 通讯日志", icon: "protocols", feature: "protocols", adminOnly: false, group: "setup" },
   { path: "/manual", name: "manual", title: "手动控制", subtitle: "Carvera 设备指令面板：状态监控与全部规约指令", icon: "manual", feature: "manual", adminOnly: false, group: "setup" },
-  { path: "/firmware", name: "firmware", title: "固件烧录", subtitle: "登记固件入仓，选择烧录后端并验证连接", icon: "firmware", feature: "firmware", adminOnly: false, group: "setup" },
+  { path: "/firmware", name: "firmware", title: "固件烧录", subtitle: "登记固件入仓，配置烧录通道（烧录方式/器件参数）并验证连接", icon: "firmware", feature: "firmware", adminOnly: false, group: "setup" },
   { path: "/mes", name: "mes", title: "MES 集成", subtitle: "配置报告报文与接口，维护产品/工站主数据", icon: "mes", feature: "mes", adminOnly: false, group: "system" },
   { path: "/settings", name: "settings", title: "系统设置", subtitle: "工位策略、数据备份与操作日志", icon: "settings", feature: "", adminOnly: true, group: "system" },
   { path: "/users", name: "users", title: "账号权限", subtitle: "管理登录账号、角色与功能分配", icon: "users", feature: "", adminOnly: true, group: "system" },

@@ -674,6 +674,8 @@ function onSaveShortcut(event: KeyboardEvent) {
 <style scoped>
 /* 双栏布局：左侧流程库（sticky 跟随）+ 右侧草稿编辑器 */
 .script-layout { display: grid; grid-template-columns: 290px minmax(0, 1fr); gap: 16px; align-items: start; }
+/* 网格项默认 min-width:auto，会被内部工具栏的 min-content 撑开整页（1024 宽时右侧溢出） */
+.script-layout > * { min-width: 0; }
 .script-list-card { position: sticky; top: calc(var(--topbar-h) + 16px); max-height: calc(100vh - var(--topbar-h) - 40px); display: flex; flex-direction: column; }
 
 /* 流程库搜索框与状态筛选胶囊组 */
@@ -775,7 +777,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 
 /* 窄屏：单栏堆叠 */
 @media (max-width: 1100px) {
-  .script-layout { grid-template-columns: 1fr; }
+  .script-layout { grid-template-columns: minmax(0, 1fr); }
   .script-list-card { position: static; max-height: 320px; }
   .editor-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

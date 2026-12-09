@@ -11,6 +11,8 @@ from testsystem.flasher import (
     normalize_flasher_profiles,
     register_firmware,
     resolve_flasher_profile,
+    serial_port_key,
+    with_serial_port,
 )
 
 
@@ -108,6 +110,38 @@ def test_serial_resource_key_normalization():
     assert create_flasher("jlink", {}).resource_keys() == ["jlink:local"]
     assert create_flasher("simulator", {}).resource_keys() == []
     assert create_flasher("external_tool", {}).resource_keys() == []
+
+
+def test_channel_config_does_not_need_serial_port():
+    """通道配置本身不绑定串口；串口是运行时绑定（烧录台行/流程动作）的覆盖项。"""
+    assert serial_port_key("flashmagic") == "serialport"
+    assert serial_port_key("esptool") == "port"
+    assert serial_port_key("pyocd") is None
+    merged = with_serial_port("flashmagic", {"device": "LPC1768"}, "COM9")
+    assert merged == {"device": "LPC1768", "serialport": "COM9"}
+    assert with_serial_port("esptool", {}, "COM3") == {"port": "COM3"}
+    # 非串口后端不受影响；不传串口时保留通道里的旧值（兼容老配置）
+    assert with_serial_port("pyocd", {"target": "stm32f103rc"}, "COM3") == {"target": "stm32f103rc"}
+    assert with_serial_port("flashmagic", {"serialport": "COM1"}, "") == {"serialport": "COM1"}
+
+
+def test_flash_action_serial_port_overrides_channel(tmp_path):
+    """流程烧录动作指定串口：同一通道不同串口各自建实例，资源键按实际串口算。"""
+    database = Database(tmp_path / "port.db")
+    database.initialize()
+    database.save_setting("flasher_profiles", {
+        "default": "lpc",
+        "profiles": [{"name": "lpc", "backend": "flashmagic", "config": {"device": "LPC1768"}}],
+    })
+    executor = TestExecutor(database)
+    cache: dict = {}
+    first = executor._flasher(cache, "lpc", "COM9")
+    assert first.config["serialport"] == "COM9"
+    assert first.resource_keys() == ["serial:COM9"]
+    second = executor._flasher(cache, "lpc", "COM10")
+    assert second is not first
+    assert second.config["serialport"] == "COM10"
+    assert second.resource_keys() == ["serial:COM10"]
 
 
 def test_resource_conflict_between_jobs(tmp_path):

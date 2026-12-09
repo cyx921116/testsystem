@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS mes_products (
     code TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     spec TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'local' CHECK(source IN ('mes', 'local')),
     enabled INTEGER NOT NULL DEFAULT 1,
     raw_json TEXT NOT NULL DEFAULT '{}',
@@ -89,6 +90,7 @@ CREATE TABLE IF NOT EXISTS mes_stations (
     name TEXT NOT NULL,
     line TEXT NOT NULL DEFAULT '',
     station_type TEXT NOT NULL DEFAULT '',
+    product_model TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'local' CHECK(source IN ('mes', 'local')),
     enabled INTEGER NOT NULL DEFAULT 1,
     raw_json TEXT NOT NULL DEFAULT '{}',
@@ -269,6 +271,10 @@ CREATE TABLE IF NOT EXISTS flash_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     profile TEXT NOT NULL,
     backend TEXT NOT NULL,
+    -- 1 = 烧录台行内手动任务（backend + config 直接下发）；0 = 按命名通道提交
+    manual INTEGER NOT NULL DEFAULT 0,
+    -- 手动任务的完整连接参数（含当次选择的串口）；按通道提交的任务为空
+    config_json TEXT NOT NULL DEFAULT '{}',
     firmware_name TEXT NOT NULL,
     firmware_version TEXT NOT NULL DEFAULT '',
     firmware_sha256 TEXT NOT NULL DEFAULT '',
@@ -615,6 +621,19 @@ class Database:
             }
             if "debug" not in run_columns:
                 connection.execute("ALTER TABLE test_runs ADD COLUMN debug INTEGER NOT NULL DEFAULT 0")
+            # flash_jobs 为烧录台“串口只在提交时选”补 config_json 列：手动任务的连接参数
+            # 随任务保存，通道配置本身不再绑定串口（老任务该列为空，仍按通道名解析）
+            job_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(flash_jobs)").fetchall()
+            }
+            if "config_json" not in job_columns:
+                connection.execute(
+                    "ALTER TABLE flash_jobs ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if "manual" not in job_columns:
+                connection.execute(
+                    "ALTER TABLE flash_jobs ADD COLUMN manual INTEGER NOT NULL DEFAULT 0"
+                )
             # aging_channels 为“每个通道独立选流程”补列（老库的通道都跟随任务流程，补默认空值即可）
             channel_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(aging_channels)").fetchall()
@@ -633,6 +652,25 @@ class Database:
                 columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
                 if "sync_mode" not in columns:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN sync_mode TEXT NOT NULL DEFAULT ''")
+            # mes_products 补 description：产品是全系统主索引实体（code 即产品型号），说明随实体存放
+            product_columns = {row["name"] for row in connection.execute("PRAGMA table_info(mes_products)").fetchall()}
+            if "description" not in product_columns:
+                connection.execute("ALTER TABLE mes_products ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+            # mes_stations 补 product_model：工站按产品索引（建工站时从已建产品下拉选择，空 = 通用工站）
+            station_columns = {row["name"] for row in connection.execute("PRAGMA table_info(mes_stations)").fetchall()}
+            if "product_model" not in station_columns:
+                connection.execute("ALTER TABLE mes_stations ADD COLUMN product_model TEXT NOT NULL DEFAULT ''")
+            # 烧录任务与追溯记录补 product_model：烧录台行选的产品随任务/记录留痕
+            # （老数据留空 = 通用/未知，不做固件名反查回填）
+            for table in ("flash_jobs", "flash_records"):
+                columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+                if "product_model" not in columns:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN product_model TEXT NOT NULL DEFAULT ''")
+            # 产品主索引查询索引：流程/烧录任务/追溯记录/测试运行按产品筛选走索引
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_scripts_product ON scripts(product_model)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_flash_jobs_product ON flash_jobs(product_model)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_flash_records_product ON flash_records(product_model)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_test_runs_product ON test_runs(product_model)")
             # users 为工程师角色与功能分配重建（角色 CHECK 扩展 engineer + 补 features 列）
             user_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()

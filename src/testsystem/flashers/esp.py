@@ -28,16 +28,66 @@ from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
 from ..utils import utc_now
 
 
+#: 这些错误来自 USB 串口/驱动层面的偶发断链：整包重烧一次通常能恢复。
+#: （esptool 丢包后内部重试会撞上已结束的 slip_reader 生成器，表现为空 StopIteration）
+_TRANSIENT_ERROR_MARKERS = (
+    "StopIteration",
+    "通讯中断",
+    "丢包",
+    "Cannot configure port",
+    "设备不识别此命令",
+    "设备没有发挥作用",
+    "could not open port",
+    "拒绝访问",
+    "SerialException",
+    "No serial data received",
+    "Serial data stream stopped",
+    "Packet content transfer stopped",
+    "Invalid head of packet",
+    "Timed out",
+    "Failed to connect",
+    "The chip stopped responding",
+)
+
+#: 端口打不开/刚枚举完还没就绪的 Windows 错误：等一会儿重试通常能恢复
+#: （ERROR_BAD_COMMAND 22 设备不识别此命令、ERROR_GEN_FAILURE 31 设备没有发挥作用）
+_PORT_OPEN_ERROR_MARKERS = (
+    "cannot configure port",
+    "could not open port",
+    "permissionerror",
+    "拒绝访问",
+    "系统找不到指定的文件",
+    "filenotfounderror",
+    "设备不识别此命令",
+    "设备没有发挥作用",
+    "device attached to the system is not functioning",
+)
+
+
+def _is_transient_error(exc: FlashError) -> bool:
+    """是否 USB 串口偶发错误（值得整包重试）；固件/容量/校验错误不会重试。"""
+    text = f"{exc} {exc.details.get('error', '')} {exc.details.get('log_tail', '')}".lower()
+    return any(marker.lower() in text for marker in _TRANSIENT_ERROR_MARKERS)
+
+
+def _is_port_open_error(text: str) -> bool:
+    """异常文本是否属于“串口打不开”（值得等设备恢复后再试）。"""
+    lowered = text.lower()
+    return any(marker.lower() in lowered for marker in _PORT_OPEN_ERROR_MARKERS)
+
+
 class EsptoolFlasher(BaseFlasher):
     """乐鑫 ESP32 系列串口烧录：esptool 库连接、擦除、压缩写入、MD5 回读校验、硬复位。
 
     config 字段：port、baudrate（默认 921600）、base_address（默认 "0x0"，单文件
     整包烧 0x0；只烧应用镜像填 0x10000）、no_stub（默认 false）、connect_mode
-    （默认 default_reset）、erase_guard（默认 true：检测到 Flash 加密/安全启动
-    时拒绝擦除，防止把量产加密芯片刷成砖）。
+    （默认 default_reset）、retries（默认 1：USB 串口偶发断链时整包重烧次数）、
+    erase_guard（默认 true：检测到 Flash 加密/安全启动时拒绝擦除，防止把量产
+    加密芯片刷成砖）。
     """
 
     name = "esptool"
+    serial_port_key = "port"
 
     def probe(self) -> dict[str, Any]:
         """检查 esptool 已安装且串口号已配置。"""
@@ -51,25 +101,115 @@ class EsptoolFlasher(BaseFlasher):
         """烧录期间独占该串口（与生产测试、手动控制互斥）。"""
         return [serial_resource_key(self.config.get("port"))]
 
-    def flash(self, request: dict[str, Any], on_progress: ProgressCallback | None = None) -> dict[str, Any]:
-        """esptool 烧录主流程，镜像 esptool CLI write_flash 的 ROM/默认路径。
+    #: 写 Flash 时单块读超时（秒）。esptool 默认 3 秒：跳过整片擦除后 stub 边写边按
+    #: 扇区擦除，个别区域（曾被反复写过的 12MB+ 段实测）单次擦除能停 17~30 秒以上，
+    #: 3 秒必然误判断链。给足 60 秒；真死机由外层卡死看门狗（默认 180 秒）兜底。
+    #: 并在块循环前把端口超时一次设好，避免每块都触发 Windows 上偶发失败的 SetCommState。
+    BLOCK_TIMEOUT_S = 60.0
 
-        esptool 内部会 print 进度/日志：这里重定向到内存缓冲，出错时截尾附进
-        错误消息，正常时截尾放进 details（页面上可见芯片型号等关键信息）。
-        """
+    #: 连接阶段等设备就绪：刚重启/刚枚举完/上一进程刚释放串口时，Windows 会短暂报
+    #: “设备没有发挥作用”（ERROR_GEN_FAILURE 31）或“设备不识别此命令”（22）。
+    #: 共 4 次尝试，间隔 2/4/6 秒；整包重试开启时还会再来一轮。
+    CONNECT_ATTEMPTS = 4
+    CONNECT_RETRY_DELAYS = (2.0, 4.0, 6.0)
+
+    def flash(self, request: dict[str, Any], on_progress: ProgressCallback | None = None) -> dict[str, Any]:
+        """校验固件后执行烧录；USB 串口偶发断链时按 retries 配置整包重烧。"""
         request = validate_flash_request(request)
         firmware = find_firmware(request["firmware"])
-        options = request["options"]
-        started = time.monotonic()
         data = Path(firmware["path"]).read_bytes()
         if not data:
             raise FlashError(f"固件文件为空：{firmware['name']}")
+        started = time.monotonic()
+        attempts = self._attempts()
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._flash_once(request, firmware, data, started, on_progress)
+            except FlashError as exc:
+                transient = _is_transient_error(exc)
+                if attempt >= attempts or not transient:
+                    if transient and attempts > 1:
+                        raise FlashError(
+                            f"{exc}（已自动重试 {attempt - 1} 次仍失败；"
+                            "USB 原生串口反复掉线多为供电不足或线缆问题：换直连 USB 口/短粗线缆，或改用 UART 烧录）",
+                            details=exc.details,
+                        ) from exc
+                    raise
+                BaseFlasher._tick(on_progress, 0, f"通讯中断，第 {attempt + 1}/{attempts} 次重试")
+                time.sleep(1.0)
+        raise FlashError("esptool 烧录失败")  # 循环必然 return/raise，兜底
+
+    def _attempts(self) -> int:
+        """总尝试次数 = 1 + retries（配置夹在 0~5，默认 1 次重试）。"""
+        try:
+            retries = int(self.config.get("retries", 1))
+        except (TypeError, ValueError):
+            retries = 1
+        return 1 + max(0, min(retries, 5))
+
+    def _connect(self, detect_chip: Any, tick: Any) -> Any:
+        """连接芯片；串口暂时打不开（设备重枚举/驱动没就绪）时等一会儿再试。
+
+        detect_chip 在打开串口阶段抛的 SerialException 没有日志可看，单独在这里
+        按“端口打不开”识别并重试；其他连接失败（如芯片不在下载模式）原样抛出。
+        """
+        port = str(self.config.get("port"))
+        baud = int(self.config.get("baudrate", 921600))
+        connect_mode = str(self.config.get("connect_mode", "default_reset"))
+        for attempt in range(1, self.CONNECT_ATTEMPTS + 1):
+            try:
+                return detect_chip(port, baud=baud, connect_mode=connect_mode)
+            except Exception as exc:
+                text = str(exc).strip() or type(exc).__name__
+                if not _is_port_open_error(text):
+                    raise
+                if attempt >= self.CONNECT_ATTEMPTS:
+                    raise FlashError(
+                        f"串口 {port} 打不开：{text}"
+                        "（已等待设备重新枚举仍失败：确认串口没被其他程序占用、"
+                        "供电充足（USB 口/线缆），或改用 UART 烧录）",
+                        details={"error": text},
+                    ) from exc
+                delay = self.CONNECT_RETRY_DELAYS[min(attempt - 1, len(self.CONNECT_RETRY_DELAYS) - 1)]
+                tick(5, f"串口 {port} 暂时不可用，等待设备恢复（{attempt + 1}/{self.CONNECT_ATTEMPTS}）")
+                self._wait_port_back(port, delay)
+        raise FlashError(f"串口 {port} 打不开")  # 循环必然 return/raise，兜底
+
+    def _wait_port_back(self, port: str, timeout_s: float) -> None:
+        """等串口重新出现在系统里（USB 掉线/重枚举最长 timeout_s 秒）再重试。
+
+        掉线后马上重连只会再吃一个 FileNotFoundError；设备重新枚举通常要几秒。
+        """
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self._port_exists(port):
+                time.sleep(0.5)  # 出现在设备列表里不等于驱动已就绪，再给半秒
+                return
+            time.sleep(0.5)
+
+    def _port_exists(self, port: str) -> bool:
+        """串口当前是否出现在本机设备列表里（枚举失败时不阻塞，按原节奏重试）。"""
+        try:
+            from serial.tools import list_ports
+        except ImportError:
+            return True
+        return any(item.device == port for item in list_ports.comports())
+
+    def _flash_once(
+        self,
+        request: dict[str, Any],
+        firmware: dict[str, Any],
+        data: bytes,
+        started: float,
+        on_progress: ProgressCallback | None,
+    ) -> dict[str, Any]:
+        """一次完整烧录：连接→擦除→写入→校验→复位（失败由 flash() 决定是否重试）。"""
+        options = request["options"]
         try:
             base_address = int(str(self.config.get("base_address", "0x0")), 0)
         except ValueError as exc:
             raise FlashError(f"base_address 不是合法数字：{self.config.get('base_address')}") from exc
         no_stub = bool(self.config.get("no_stub"))
-        connect_mode = str(self.config.get("connect_mode", "default_reset"))
         log = io.StringIO()
         esp = None
         try:
@@ -85,23 +225,16 @@ class EsptoolFlasher(BaseFlasher):
         try:
             with contextlib.redirect_stdout(log):
                 tick(5, "连接芯片")
-                esp = detect_chip(str(self.config.get("port")), baud=int(self.config.get("baudrate", 921600)), connect_mode=connect_mode)
+                esp = self._connect(detect_chip, tick)
                 details: dict[str, Any] = {"chip": esp.CHIP_NAME, "stub": not no_stub}
                 if not no_stub:
                     esp = esp.run_stub()
                 tick(10, f"已连接 {esp.CHIP_NAME}")
-                if options["erase"]:
-                    self._guarded_erase(esp)
-                    tick(15, "擦除 Flash")
-                    esp.erase_flash()
-                    tick(20, "擦除完成")
                 address = base_address
                 # esptool 写入前补齐 4 字节对齐（_update_image_flash_params 只在烧
                 # bootloader 偏移时改镜像头；merge 整包的头部参数已定好，这里不动镜像）
                 if len(data) % 4:
                     data += b"\xFF" * (4 - len(data) % 4)
-                compress = not no_stub
-                image = zlib.compress(data, 9) if compress else data
                 flash_end = None
                 if not esp.secure_download_mode:
                     with contextlib.suppress(Exception):
@@ -113,32 +246,79 @@ class EsptoolFlasher(BaseFlasher):
                         f"固件超出芯片容量：0x{address:X}+{len(data)} 字节 > {flash_end // 1024 // 1024}MB"
                         "（确认 merge-bin 的目标容量与芯片一致）"
                     )
+                if options["erase"]:
+                    self._guarded_erase(esp)
+                    if flash_end is not None and address + len(data) >= flash_end:
+                        # 镜像已覆盖整片：跳过整片擦除。esptool 的写入命令本身就按扇区
+                        # 擦掉镜像覆盖的区域（flash_begin/flash_defl_begin "performs an
+                        # erase"，CLI 默认也不做整片擦除）；16MB 整片擦除是一个几十秒的
+                        # 高电流窗口，实测会把 USB-Serial/JTAG 直接拉掉线（设备从系统
+                        # 消失，端口打不开 FileNotFoundError）
+                        tick(15, "镜像覆盖整片：跳过整片擦除，写入时按扇区擦")
+                    else:
+                        tick(15, "整片擦除中（最长 120 秒，取决于芯片容量）")
+                        esp.erase_flash()
+                        tick(20, "擦除完成")
+                compress = not no_stub
+                image = zlib.compress(data, 9) if compress else data
                 tick(25, f"写入固件 {firmware['name']}")
                 if compress:
                     blocks = esp.flash_defl_begin(len(data), len(image), address)
-                    seq, timeout = 0, None
-                    while len(image) > 0:
-                        block = image[0:esp.FLASH_WRITE_SIZE]
-                        esp.flash_defl_block(block, seq, timeout=timeout)
-                        seq += 1
-                        image = image[esp.FLASH_WRITE_SIZE:]
-                        tick(25 + int(seq / blocks * 60), f"写入 {seq}/{blocks} 块")
-                    esp.flash_defl_finish(reboot=False)
-                else:
-                    blocks = esp.flash_begin(len(data), address)
+                    timeout = self._prepare_write_timeout(esp)
                     seq = 0
                     while len(image) > 0:
                         block = image[0:esp.FLASH_WRITE_SIZE]
-                        esp.flash_block(block + b"\xFF" * (esp.FLASH_WRITE_SIZE - len(block)), seq)
+                        # timeout 必须是数字：esptool 4.x 的 command() 会 min(timeout, MAX_TIMEOUT)，
+                        # 传 None 直接 TypeError（'<' not supported between 'int' and 'NoneType'）。
+                        # 端口超时已在上一步设成同值，逐块写入不会再次重配置串口。
+                        esp.flash_defl_block(block, seq, timeout=timeout)
                         seq += 1
                         image = image[esp.FLASH_WRITE_SIZE:]
-                        tick(25 + int(seq / blocks * 60), f"写入 {seq}/{blocks} 块")
+                        # 声明单块预期时长：stub 边写边擦，个别扇区能停 30 秒以上，不是断链
+                        tick(25 + int(seq / blocks * 60), f"写入 {seq}/{blocks} 块（单块含扇区擦除，最长 {int(timeout)} 秒）")
+                    # 结束命令也按写块超时等待：16MB 压缩数据写完后 stub 可能还要收尾，
+                    # 默认 3 秒会在数据已写完时误判断链（表现为空的串口读超时）。
+                    # 先把阶段播报出去：这段时间进度条不动是正常的，不是设备没响应
+                    tick(86, f"写入 {seq}/{blocks} 块完成，等待结束确认（最长 {int(timeout)} 秒）")
+                    try:
+                        esp.flash_defl_finish(reboot=False, timeout=timeout)
+                    except Exception as exc:
+                        # 数据块已经全部 ACK，丢的只是“退出压缩模式”这条命令的响应：
+                        # 不能直接判失败——重连后回读 MD5，内容完整就继续完成复位
+                        if not options["verify"]:
+                            raise
+                        details["finish_error"] = f"{type(exc).__name__}: {exc}"
+                        tick(85, "结束命令无响应，重连回读校验")
+                        try:
+                            esp._port.close()
+                        except Exception:
+                            pass
+                        esp = self._connect(detect_chip, tick)
+                        if not no_stub:
+                            esp = esp.run_stub()
+                else:
+                    blocks = esp.flash_begin(len(data), address)
+                    timeout = self._prepare_write_timeout(esp)
+                    seq = 0
+                    while len(image) > 0:
+                        block = image[0:esp.FLASH_WRITE_SIZE]
+                        esp.flash_block(block + b"\xFF" * (esp.FLASH_WRITE_SIZE - len(block)), seq, timeout=timeout)
+                        seq += 1
+                        image = image[esp.FLASH_WRITE_SIZE:]
+                        tick(25 + int(seq / blocks * 60), f"写入 {seq}/{blocks} 块（单块含扇区擦除，最长 {int(timeout)} 秒）")
                     if esp.IS_STUB:
                         esp.flash_finish(reboot=False)
                 message = f"esptool 烧录完成：{firmware['name']} v{firmware['version']}"
+                if "finish_error" in details:
+                    message += "（结束响应丢失，已回读校验通过）"
                 details["verified"] = False
                 if options["verify"]:
-                    tick(88, "MD5 回读校验")
+                    # esptool 的 MD5 超时按 8 秒/MB 计：播报预期时长，进度条停住是正常的
+                    md5_s = max(3, int(8 * len(data) / 1e6))
+                    size_mb = len(data) / 1e6
+                    size_text = f"{size_mb:.0f}MB" if size_mb >= 1 else f"{max(1, len(data) // 1024)}KB"
+                    tick(88, f"MD5 回读校验中（{size_text} 约 {md5_s} 秒，最长 {md5_s + 15} 秒）")
+                    self._prepare_md5_timeout(esp, len(data))
                     digest = esp.flash_md5sum(address, len(data))
                     if digest != hashlib.md5(data).hexdigest():
                         raise FlashError("MD5 回读校验失败：Flash 内容与固件不一致")
@@ -152,7 +332,7 @@ class EsptoolFlasher(BaseFlasher):
                 log_tail = log.getvalue().strip()[-500:]
                 if log_tail:
                     details["log_tail"] = log_tail
-                    details["log_file"] = save_flash_log(log.getvalue(), firmware["name"])
+                    details["log_file"] = save_flash_log(log.getvalue(), firmware["name"], self.name)
                 return {
                     "ok": True,
                     "backend": self.name,
@@ -166,18 +346,24 @@ class EsptoolFlasher(BaseFlasher):
             raise
         except FatalError as exc:
             raw = log.getvalue().strip()
-            detail = summarize_tool_error(f"{exc}\n{raw}") or "未知错误"
-            failure_details = {"log_tail": raw[-2000:]}
+            error_text = str(exc).strip() or type(exc).__name__
+            detail = summarize_tool_error(f"{error_text}\n{raw}") or "未知错误"
+            failure_details = {"log_tail": raw[-2000:], "error": error_text}
             if raw:
-                failure_details["log_file"] = save_flash_log(raw, firmware["name"])
-            raise FlashError(f"esptool 烧录失败：{detail}", details=failure_details) from exc
+                failure_details["log_file"] = save_flash_log(raw, firmware["name"], self.name)
+            raise FlashError(f"esptool 烧录失败（{type(exc).__name__}）：{detail}", details=failure_details) from exc
         except Exception as exc:
             raw = log.getvalue().strip()
-            detail = summarize_tool_error(str(exc)) or type(exc).__name__
-            failure_details = {"log_tail": raw[-2000:]}
+            if isinstance(exc, StopIteration):
+                error_text = "StopIteration"
+                detail = "与芯片的串口通讯中断（丢包后 esptool 内部重试无法恢复）"
+            else:
+                error_text = str(exc).strip() or type(exc).__name__
+                detail = summarize_tool_error(f"{error_text}\n{raw}") or type(exc).__name__
+            failure_details = {"log_tail": raw[-2000:], "error": error_text}
             if raw:
-                failure_details["log_file"] = save_flash_log(raw, firmware["name"])
-            raise FlashError(f"esptool 烧录失败：{detail}", details=failure_details) from exc
+                failure_details["log_file"] = save_flash_log(raw, firmware["name"], self.name)
+            raise FlashError(f"esptool 烧录失败（{type(exc).__name__}）：{detail}", details=failure_details) from exc
         finally:
             if esp is not None:
                 try:
@@ -185,6 +371,30 @@ class EsptoolFlasher(BaseFlasher):
                 except Exception:
                     pass
             self.connected = False
+
+    def _prepare_write_timeout(self, esp: Any) -> float:
+        """把写阶段的端口读超时一次设好，块循环里不再反复 SetCommState。
+
+        esptool 的 ``command()`` 只在 timeout 与端口当前值不同时才改端口；
+        先把 pyserial 的超时设成块超时，后面每块传同一个数字就不会再触发
+        Windows 上偶发失败的串口重配置。设置失败直接抛出，交给外层整包重试。
+        """
+        port = getattr(esp, "_port", None)
+        if port is None:  # 极端情况（测试替身）：退回 esptool 默认 3 秒
+            return 3.0
+        port.timeout = self.BLOCK_TIMEOUT_S
+        return self.BLOCK_TIMEOUT_S
+
+    def _prepare_md5_timeout(self, esp: Any, size: int) -> None:
+        """把端口超时对齐 esptool 即将使用的 MD5 超时，少一次 SetCommState。"""
+        port = getattr(esp, "_port", None)
+        if port is None:
+            return
+        try:
+            from esptool.loader import MAX_TIMEOUT, MD5_TIMEOUT_PER_MB, timeout_per_mb
+        except ImportError:  # 测试替身没有 esptool.loader
+            return
+        port.timeout = min(timeout_per_mb(MD5_TIMEOUT_PER_MB, size), MAX_TIMEOUT)
 
     def _guarded_erase(self, esp: Any) -> None:
         """擦除保护：检测到 Flash 加密或安全启动时拒绝（防止量产加密芯片被刷砖）。"""

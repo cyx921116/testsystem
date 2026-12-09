@@ -53,11 +53,16 @@ _NOISE_LINE_PATTERNS = (
     re.compile(r'^\s*File "[^"]+", line \d+'),
     re.compile(r"^https?://\S+$"),
 )
-#: 看起来像错误的关键词（中英文）
+#: 看起来像错误的关键词（中英文）；USB 串口断链类消息本身不带 error/failed，
+#: 也要能命中，否则会被工具最后的进度行（如 “Compressed …”）盖掉
 _ERROR_HINTS = (
     "error", "fatal", "exception", "failed", "failure", "unable",
     "timeout", "timed out", "denied", "refused", "no ack", "not found",
+    "serial data stream stopped", "no serial data received",
+    "packet content transfer stopped", "invalid head of packet",
+    "stopped responding", "cannot configure port",
     "失败", "错误", "异常", "超时", "无法", "未找到", "不一致", "不匹配",
+    "设备没有发挥作用", "设备不识别此命令",
 )
 
 
@@ -260,21 +265,30 @@ def save_firmware_index(index: list[dict[str, Any]]) -> None:
     os.replace(temp_path, target)
 
 
+#: 固件按整机部件分类（产品主索引下的二级索引）：登记、固件仓展示、烧录台/流程选固件都用这一份口径
+FIRMWARE_COMPONENTS = ("运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块")
+
+
 def register_firmware(
     source: str | Path,
     version: str,
     product_model: str = "",
     description: str = "",
+    component: str = "",
 ) -> dict[str, Any]:
     """把固件文件复制进固件仓并登记到清单，返回清单条目。同名固件重新登记会覆盖旧条目。
 
     文件名与清单文件 firmware.json 相同（不区分大小写）的固件会被拒绝，防止覆盖清单。
+    component 为固件所属部件（FIRMWARE_COMPONENTS 之一），按产品+部件二级索引；留空 = 通用。
     """
     source_path = Path(source)
     if not source_path.is_file():
         raise FlashError(f"固件文件不存在：{source_path}")
     if not str(version).strip():
         raise FlashError("固件版本不能为空")
+    component = str(component or "").strip()
+    if component and component not in FIRMWARE_COMPONENTS:
+        raise FlashError(f"固件部件应为 {' / '.join(FIRMWARE_COMPONENTS)} 之一，收到：{component}")
     if source_path.name.lower() == INDEX_FILE:
         raise FlashError(f"固件文件名不能为 {INDEX_FILE}（与固件清单文件冲突）")
     with _INDEX_LOCK:
@@ -288,6 +302,7 @@ def register_firmware(
             "name": source_path.name,
             "version": str(version),
             "product_model": product_model,
+            "component": component,
             "description": description,
             "size": target_path.stat().st_size,
             "sha256": sha256_file(target_path),
@@ -392,6 +407,7 @@ def build_flash_record(
         "sn": request.get("sn", ""),
         "station": context.get("station", ""),
         "operator": context.get("operator", ""),
+        "product_model": str(result.get("product_model") or context.get("product_model") or ""),
         "firmware": result.get("firmware", {}),
         "backend": result.get("backend", ""),
         "ok": bool(result.get("ok")),
@@ -412,9 +428,10 @@ def next_auto_sn(db: Any) -> str:
     return f"AUTO-{int(sequence):06d}"
 
 
-def save_flash_log(text: str, label: str) -> str:
+def save_flash_log(text: str, label: str, backend: str = "") -> str:
     """把厂商工具的完整输出写到数据目录 logs/flash/，返回相对数据目录的路径。
 
+    文件名带烧录方式（backend）：每种烧录方式各自一份日志，按文件名即可归组。
     flash_records 的 details_json 里存这个路径，烧录记录页按 SN 查到记录后可直接下载
     完整日志；数据库里仍保留 log_tail 摘要（页面列表/详情不必读大文件）。
     """
@@ -422,7 +439,8 @@ def save_flash_log(text: str, label: str) -> str:
     directory.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe = re.sub(r"[^0-9A-Za-z_.-]+", "_", Path(str(label)).stem)[:60] or "flash"
-    name = f"{stamp}-{safe}-{new_id('log')}.log"
+    prefix = re.sub(r"[^0-9A-Za-z_.-]+", "_", str(backend))[:40] or "flash"
+    name = f"{stamp}-{prefix}-{safe}-{new_id('log')}.log"
     (directory / name).write_text(str(text or ""), encoding="utf-8", errors="replace")
     return f"logs/flash/{name}"
 
@@ -435,15 +453,16 @@ def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
     firmware = record.get("firmware") or {}
     sn = str(record.get("sn") or "").strip() or next_auto_sn(db)
     db.execute(
-        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, firmware_name, firmware_version, "
-        "firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, product_model, firmware_name, "
+        "firmware_version, firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             record.get("run_id") or None,
             record.get("item", ""),
             sn,
             record.get("station", ""),
             record.get("operator", ""),
+            str(record.get("product_model") or ""),
             firmware.get("name", ""),
             firmware.get("version", ""),
             firmware.get("sha256", ""),
@@ -461,6 +480,8 @@ class BaseFlasher:
     """烧录后端统一接口。config 为该后端的连接参数，结构与协议配置一致为普通 dict。"""
 
     name = "base"
+    #: 运行时串口写进 config 用的字段名（通道配置不保存串口）；非串口后端为 None
+    serial_port_key: str | None = None
 
     def __init__(self, config: dict[str, Any] | None = None):
         """保存后端配置；connected 标记烧录器连接状态。"""
@@ -672,7 +693,7 @@ class ExternalToolFlasher(BaseFlasher):
             raise FlashError(f"外部烧录工具启动失败：{exc}") from exc
         output = (completed.stdout or "") + (completed.stderr or "")
         success_text = str(self.config.get("success_text", ""))
-        log_file = save_flash_log(output, firmware["name"]) if output.strip() else ""
+        log_file = save_flash_log(output, firmware["name"], self.name) if output.strip() else ""
         if completed.returncode != 0 or (success_text and success_text not in output):
             # 消息只放一行（历史表格不被厂商工具的整段输出撑爆），完整尾部进 details
             last_line = ""
@@ -717,6 +738,7 @@ LAZY_FLASHERS: dict[str, tuple[str, str]] = {
     "pyocd": ("testsystem.flashers.pyocd", "PyOCDFlasher"),
     "forge_writer": ("testsystem.flashers.forge_writer", "ForgeWriterFlasher"),
     "flashmagic": ("testsystem.flashers.flashmagic", "FlashMagicFlasher"),
+    "cc2530": ("testsystem.flashers.cc2530", "CC2530Flasher"),
 }
 
 FLASHER_CLASSES: dict[str, type[BaseFlasher]] = {
@@ -726,7 +748,7 @@ FLASHER_CLASSES: dict[str, type[BaseFlasher]] = {
 }
 
 #: 全部后端名（目录顺序即前端下拉顺序）
-FLASHER_NAME_ORDER = ("simulator", "esptool", "pyocd", "forge_writer", "flashmagic", "jlink", "external_tool")
+FLASHER_NAME_ORDER = ("simulator", "esptool", "pyocd", "forge_writer", "flashmagic", "cc2530", "jlink", "external_tool")
 
 # 后端 → 依赖的驱动模块（None 表示无外部依赖），用于目录中的“驱动可用”标记
 DRIVER_MODULES = {
@@ -735,6 +757,7 @@ DRIVER_MODULES = {
     "pyocd": "pyocd",
     "forge_writer": None,
     "flashmagic": None,
+    "cc2530": None,
     "jlink": "pylink",
     "external_tool": None,
 }
@@ -759,6 +782,31 @@ def create_flasher(name: str, config: dict[str, Any] | None = None) -> BaseFlash
     if not has_flasher(name):
         raise FlashError(f"不支持的烧录后端：{name}")
     return _flasher_class(name)(config)
+
+
+def serial_port_key(backend: str) -> str | None:
+    """该后端的串口参数字段名；不是串口后端（或未知后端）返回 None。"""
+    if not has_flasher(backend):
+        return None
+    return getattr(_flasher_class(backend), "serial_port_key", None)
+
+
+def with_serial_port(
+    backend: str, config: dict[str, Any] | None, serial_port: Any
+) -> dict[str, Any]:
+    """把运行时选定的串口合并进通道配置（通道本身不保存串口）。
+
+    串口类后端用各自的字段名（Flash Magic: ``serialport``、esptool: ``port``）；
+    SWD/仿真等非串口后端忽略。返回新 dict，不修改调用方传入的配置。
+    """
+    merged = dict(config or {})
+    port = str(serial_port or "").strip()
+    if not port:
+        return merged
+    key = serial_port_key(backend)
+    if key:
+        merged[key] = port
+    return merged
 
 
 # ---------- 烧录通道（profiles） ----------

@@ -7,7 +7,7 @@
 - 固件文件统一入仓管理，带版本和 SHA-256 校验和，防止烧错文件；
 - 烧录后端与具体烧录器解耦，同一套流程可换串口 ISP、SWD 调试器、外部 CLI 工具或仿真器；
 - 烧录结果生成可追溯记录，写入数据库并随报告追溯；
-- **烧录通道（profiles）**：一条通道 = 名字 + 后端 + 连接参数（串口/探针/器件名/基地址），多工位并行烧录时每个工位一条通道；
+- **烧录通道（profiles）**：一条通道 = 名字 + 后端 + 器件/工具参数（不含串口——串口在烧录台每行或流程烧录动作里按当次连接的板子选择），多工位并行烧录时每个工位一条通道；
 - **烧录台**：独立页面，按通道批量提交、并行执行、逐任务进度，供“摆好板子就点烧录”的手动场景。
 
 当前已接入主系统：流程脚本通过 `flash` 动作烧录已登记固件（可按通道名选择烧录器），烧录器连接由执行器按通道配置管理，结果写入 `flash_records` 表并随运行和报告追溯；前端提供固件管理页（固件仓 + 烧录通道）、烧录台页和烧录动作字段。J-Link 后端的安全解锁和量产校验仍是 TODO，量产前必须按芯片封装。
@@ -28,6 +28,7 @@ flasher.py
 │   ├── PyOCDFlasher      (flashers/pyocd.py)      SWD 调试器（pyOCD）
 │   ├── ForgeWriterFlasher (flashers/forge_writer.py) 峰岹 FTMCU ForgeWriter（FU68xx）
 │   ├── FlashMagicFlasher (flashers/flashmagic.py) Flash Magic 命令行（NXP LPC 系列）
+│   ├── CC2530Flasher     (flashers/cc2530.py)    TI SmartRF Flash Programmer（CC Debugger）
 │   ├── JLinkFlasher               J-Link 烧录骨架（待按芯片封装）
 │   └── ExternalToolFlasher        调用外部 CLI 烧录工具
 ├── 通道 resolve_flasher_profile()/normalize_flasher_profiles()
@@ -185,7 +186,7 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 固件登记时地址范围写进清单（`start_address`/`end_address`，老条目在列表时自动补算），
 固件烧录页的「类型 / 地址」列与烧录台的任务行都会直接显示，不需要用户自己猜哪个文件是 bootloader。
 
-**通道只配一次，烧录时选固件即可**：通道里只填串口/波特率/器件名（串口是下拉枚举），不再配置“哪个是引导程序”。
+**通道只配一次，烧录时选固件即可**：通道里只填波特率/器件名等参数（串口在烧录台每行或流程动作的「串口」字段按当次连接选择），不再配置“哪个是引导程序”。
 烧录台/流程任务选**引导程序固件**就只烧引导程序、选**应用固件**就只烧应用——后端按 Intel HEX 地址自动识别角色，
 消息里写明「引导程序 · 按扇区擦除」或「应用程序 · 按扇区擦除」。
 **默认按固件覆盖的扇区擦（`--eraseneeded`）**：烧应用不会擦掉前 16KB 的引导程序，烧引导程序也不会擦掉应用，
@@ -224,7 +225,8 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 
 工具返回码非 0 或超时抛出 `FlashError`，错误信息带输出尾部，便于排查。Windows 下按非 POSIX 规则拆分命令以兼容反斜杠路径。
 
-**CC2530（CC Debugger）配方**：CC2530 走 CC Debugger 硬件 + TI 工具，工位上装一次工具，通道里选 external_tool 后端填命令模板：
+**CC2530（CC Debugger）配方**：CC2530 已内置专用后端 `cc2530`（推荐，见 5.10，工具随发布包分发、无需安装）。
+下面是 `external_tool` 的通用配方，适合使用其它版本 TI 工具或需要特殊参数的场景：
 
 - **SmartRF Flash Programmer v1**（CC2530 社区最常用，`srfprog.exe`）：
   `"<SFP1 安装目录>\srfprog.exe" -c CC2530 -o flash -f ${firmware} -v`
@@ -275,6 +277,35 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 - `create_flasher(name, config)`：按名称创建后端，未知名称抛 `FlashError`；
 - `flasher_catalog()`：列出后端名称、说明和驱动可用状态（`pylink` 未安装时 `jlink` 标记为不可用，`esptool`/`pyocd` 未安装时同理），风格与 `protocol_catalog()` 一致；固件烧录页的后端下拉和「测试连接」用的就是它（`GET /api/flashers`、`POST /api/flasher/test`）。
 
+### 5.10 `CC2530Flasher`（TI SmartRF Flash Programmer，CC Debugger）
+
+CC2530 等 TI CC 系列走专用后端 `cc2530`：调用 SmartRF Flash Programmer 自带的
+`SmartRFProgConsole.exe`，通过 CC Debugger **自动识别芯片**，不需要选型号、也不需要串口：
+
+```text
+SmartRFProgConsole.exe S EPV F="<固件.hex>"
+（S=USB 调试器烧 SoC；EPV=擦除+烧录+校验）
+```
+
+工具**安装目录原样随 Windows 发布包分发**在 `vendor/cc_tool/smartrf_flash_programmer/`
+（含 `bin/SmartRFProgConsole.exe` 与 DLL、原始安装器）。通道 `tool_path` 留空即用自带工具，
+也可以填本机安装目录（如 `D:\Program Files (x86)\Texas Instruments\SmartRF Tools\Flash Programmer\bin`）
+或 exe 完整路径。
+
+| 配置 | 含义 |
+| --- | --- |
+| `action` | 烧录动作：auto（默认，按请求的擦除/校验自动选 EPV/EP/PV/P）、EPV、EP、PV、P、V、CE |
+| `board_id` | 多块 EB 时填板号（`S(n)`）；留空任选一块 |
+| `tool_path` | 可选：安装目录或 `SmartRFProgConsole.exe`；留空用自带 |
+| `timeout_ms` | 超时，默认 120000 |
+| `extra_args` | 追加命令行参数（可选） |
+
+- 固件必须是 **Intel HEX（`.hex` / `.hem`）**；`.bin` 会报“只支持 Intel HEX”，请先转换再登记；
+- 返回码 0 判成功；`Could not locate any EBs` 翻译成“未检测到 CC Debugger”，其余失败带工具输出尾部并写完整日志（`details.log_file`）；
+- CC Debugger 是 USB 独占设备：`resource_keys()` 返回 `cc2530:local`，一台电脑同时只跑一个 CC2530 烧录；
+- 烧录台/流程的后端下拉选 **CC2530（SmartRF）**；通道不保存串口；烧录台行内可直接选它。
+- 原来的 `external_tool + srfprog` 配方仍保留给非 CC2530 的 TI 工具/特殊参数场景。
+
 ## 6. 烧录通道（profiles）
 
 一条通道 = 名字 + 后端 + 该后端的连接参数。settings 表 `flasher_profiles` 键存：
@@ -284,24 +315,26 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
   "default": "工位1-STM32",
   "profiles": [
     {"name": "工位1-STM32", "backend": "pyocd", "config": {"target": "stm32f103rc", "base_address": "0x08000000"}},
-    {"name": "工位2-ESP32", "backend": "esptool", "config": {"port": "COM8", "base_address": "0x0"}},
+    {"name": "工位2-ESP32", "backend": "esptool", "config": {"base_address": "0x0"}},
     {"name": "A1S主板-LPC1768", "backend": "flashmagic",
-     "config": {"serialport": "COM3", "baudrate": 57600, "device": "LPC1768"}}
+     "config": {"baudrate": 57600, "device": "LPC1768"}}
   ]
 }
 ```
 
+- **通道不保存串口**：串口是运行时绑定。烧录台在每行选择串口；流程 `flash` 动作用可选字段 `serialport` 指定本机串口（如 COM5；不能用 `${变量}`，开始测试前就要确定占用哪个串口）。执行器把串口合并进通道配置后创建烧录器，串口类后端的 `resource_keys()` 按**合并后的串口**做互斥与占用预检；
+- 兼容旧配置：通道 config 里若已有 `serialport`/`port` 而动作没写 `serialport`，仍按通道里的串口执行；新通道不再需要（也不再显示）串口字段；
 - 流程 `flash` 动作的 `flasher` 字段按名字选通道，不填走 `default` 通道；通道在运行时才解析，编译期只校验字段形态；
-- 执行器在同一运行内按通道名缓存烧录器实例，并行分支各自持有独立实例（不共用串口句柄）；
-- 串口类后端经 `resource_keys()` 声明占用的串口，开始测试前与通讯项一起做占用预检（409 提示谁占着）；
+- 执行器在同一运行内按“通道名 + 运行时串口”缓存烧录器实例，并行分支各自持有独立实例（互不共用串口句柄）；
 - 老库迁移：没有 `flasher_profiles` 键时由旧的全局 `flasher` 键生成名为 `default` 的通道（服务启动时自动补，不需要手工迁移）；旧 `PUT /api/flasher/config` 接口保留并同步默认通道；
-- 通道管理在**烧录台**页底部的「高级：命名通道（测试流程里的“固件烧录”动作用）」里：新增/编辑/删除、设默认、测试连接，串口下拉来自 `GET /api/serial-ports`。烧录台提交行直接选“烧录方式 + 串口”时会按同名规则自动维护一条 `烧录台-<后端>-<参数>` 通道，不需要先去固件烧录页配置。
+- 通道管理在**固件烧录**页（工程配置组）的「烧录通道（烧录方式预设）」卡片里：新增/编辑/删除、设默认、测试连接；表单只维护烧录方式与器件参数（工具路径/波特率/校验开关等），**不配置串口**。测试流程的“固件烧录”动作按通道名引用，并在动作的「串口」字段指定本机串口。
+- 烧录台直接烧录不经过命名通道：每行选“烧录方式 + 串口 + 固件”，需要调波特率/器件/工具路径时点该行「参数」；提交时把这一行的完整配置（含串口）随任务下发，任务历史里的“方式”显示为 `烧录台-<后端>-<串口>`，不会新增/改写通道配置。串口互斥按本行实际串口计算。
 
 ## 7. 烧录台（手动批量烧录）
 
 烧录台（`/flash` 页面）面向“摆好板子就点烧录”的工位场景：
 
-- 一次提交多行：每行直接选**烧录方式（后端）+ 串口**（峰岹填芯片索引、SWD 填目标器件、J-Link 填器件名）+ 固件 + 可选 SN/槽位；前端按行自动维护 `烧录台-<后端>-<参数>` 命名通道再提交，固定布局不用先去配通道；`POST /api/flash-jobs` 批量提交前校验通道存在、固件已登记、串口没被占、同一批里没有两行挤同一通道；
+- 一次提交多行：每行直接选**烧录方式（后端）+ 串口**（峰岹填芯片索引、SWD 填目标器件、J-Link 填器件名）+ 固件 + 可选 SN/槽位；每行右侧「参数」可调本行的波特率/器件名/工具路径/校验开关（参数随行记住，提交时随任务下发），固定布局不用先去配通道；`POST /api/flash-jobs` 的每一行提交 `{backend, config, firmware, sn, target}`，串口在 config 里随任务保存（`flash_jobs.config_json`），批量提交前校验固件已登记、串口没被占、同一批里没有两行挤同一串口；
 - 每条任务独立线程执行，并行上限 = 系统设置 `flash_job_parallel`（默认 4，1–16）；同一通道同时只跑一个任务，不同通道（不同串口/探针）并行；
 - 任务状态机 `QUEUED → RUNNING → OK/FAIL/CANCELLED`，进度（百分比 + 阶段消息）节流写库，前端 700ms 轮询；
 - **取消只对排队中的任务有效**：串口烧录写到一半被打断会把芯片刷成半砖，RUNNING 的任务不支持中断；
@@ -319,11 +352,11 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 固件烧录已按以下方式接入主系统：
 
 1. **编译器**：`compiler.py` 的 `ACTION_TYPES` 包含 `flash`，`_validate_action()` 校验固件名称非空且已登记（含 `${变量}` 的固件名留到运行时解析）、`flasher` 通道名（可选）为非空文本、`options` 中擦除/校验/复位为布尔值、超时为正数；v2 控制流经 `control_compiler.py` 复用同一校验。
-2. **执行器**：`executor.py` 的 `_execute_actions()` 增加 `flash` 分支，按动作指定的通道（settings 表 `flasher_profiles` 键）经 `resolve_flasher_profile()` + `create_flasher()` 创建烧录器并在运行内缓存复用；烧录进度通过 `on_progress` 回调实时写入测试项消息，前端轮询即可看到“烧录 40%：写入固件”；`FlashError` 转换为 `StepFailure`，按步骤失败处理（重试/`on_fail`）；并行分支使用独立烧录器实例，运行结束统一关闭。
-3. **开始测试预检**：`app.py` 的 `_flow_resource_conflict()` 除通讯项外也解析流程 flash 动作引用的通道（含默认通道）的资源键，串口被老化通道/别的测试/手动控制占着时 409 直接说明是谁，不白跑一次失败的测试。
+2. **执行器**：`executor.py` 的 `_execute_actions()` 增加 `flash` 分支，按动作指定的通道（settings 表 `flasher_profiles` 键）经 `resolve_flasher_profile()` + `create_flasher()` 创建烧录器并在运行内缓存复用；通道不绑定串口，动作的 `serialport`（本机实际串口）在运行时合并进配置，缓存键为“通道 + 串口”；烧录进度通过 `on_progress` 回调实时写入测试项消息，前端轮询即可看到“烧录 40%：写入固件”；`FlashError` 转换为 `StepFailure`，按步骤失败处理（重试/`on_fail`）；并行分支使用独立烧录器实例，运行结束统一关闭。
+3. **开始测试预检**：`app.py` 的 `_flow_resource_conflict()` 除通讯项外也解析流程 flash 动作引用的通道（含默认通道）+ 动作指定的串口；串口被老化通道/别的测试/手动控制占着时 409 直接说明是谁；串口类通道既没配串口、动作也没指定时同样在开始前报错，不白跑一次失败的测试。
 4. **数据库**：`flash_records` 表保存每次烧录的 `build_flash_record()` 结果（运行、测试项路径、SN、固件名称/版本/校验和、后端、结果、耗时、时间），`/api/test-runs/{id}` 与正式报告 JSON 均携带记录；`flash_jobs` 表保存烧录台任务本体。
-5. **前端**：脚本编辑器（列表与 Vue Flow 图形画布）提供“固件烧录”动作字段（固件仓下拉候选 + 烧录通道下拉）；“固件烧录”管理页只负责固件登记（工作站路径或打开文件夹选择文件上传）、清单与 SHA-256 校验；烧录台页行内直接选烧录方式/串口批量提交（高级里维护命名通道），并提供实时进度卡片、历史与烧录记录；生产测试页经测试项消息展示烧录进度；报告详情展示烧录记录。
-6. **API**：`/api/firmware`（清单/按路径登记/校验）、`/api/firmware/upload`（浏览器文件上传登记）、`/api/flashers`（后端目录）、`/api/flasher/profiles`（通道配置）、`/api/flasher/config`（默认通道视图，兼容旧接口）、`/api/flasher/test`（连接测试）、`/api/serial-ports`（串口枚举）、`/api/flash-jobs`（烧录台任务），都需要“固件烧录”功能权限（管理员和默认配置下的工程师；串口枚举另对通讯配置/手动控制开放）。字段与错误码见[接口参考](API.md)。
+5. **前端**：脚本编辑器（列表与 Vue Flow 图形画布）提供“固件烧录”动作字段（固件仓下拉候选 + 烧录通道下拉 + 可选运行时串口）；“固件烧录”管理页负责固件登记（工作站路径或打开文件夹选择文件上传）、清单与 SHA-256 校验，以及「烧录通道（烧录方式预设）」的增删改、设默认与测试连接（通道不含串口）；烧录台页行内直接选烧录方式/串口批量提交（每行「参数」调本行连接参数），并提供实时进度卡片、历史与烧录记录；生产测试页经测试项消息展示烧录进度；报告详情展示烧录记录。
+6. **API**：`/api/firmware`（清单/按路径登记/校验）、`/api/firmware/upload`（浏览器文件上传登记）、`/api/flashers`（后端目录）、`/api/flasher/profiles`（通道配置）、`/api/flasher/config`（默认通道视图，兼容旧接口）、`/api/flasher/test`（连接测试）、`/api/serial-ports`（串口枚举）、`/api/flash-jobs`（烧录台任务：每行可传 `profile` 或 `backend` + `config`，后者用于行内手动烧录并把串口随任务保存），都需要“固件烧录”功能权限（管理员和默认配置下的工程师；串口枚举另对通讯配置/手动控制开放）。字段与错误码见[接口参考](API.md)。
 7. **MES**：如需上报烧录事件，复用现有 MES 报文映射，`${report.flash_records}` 等字段可进入映射上下文。
 8. **打包**：`esptool`、`pyocd` 进入 hardware 可选依赖；PyInstaller spec 按 `esptool.targets`、`pyocd.probe`、`pyocd.target.builtin` 子模块收齐运行时动态加载的芯片/探针实现；峰岹 ForgeWriter 工具整目录放在仓库 `vendor/forge_writer/`，构建脚本把它拷进 Windows 发布包的 `testsystem/vendor/forge_writer/`（烧录通道 tool_path 留空即用自带的，Linux 包不带该工具）。
 
@@ -335,12 +368,13 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 | ESP32-S3 等 | esptool 库 | ✔ 已打进程序（hardware 依赖 + PyInstaller 收齐 targets） | 无；USB 转串口线（DTR/RTS 自动下载电路，或手动进 boot） |
 | STM32 / LPC1768（SWD） | pyOCD 库 | ✔ 已打进程序；**ST-Link 驱动安装器随包**（`vendor/st_link/`，ST-LINK Utility 4.6.0 安装器含 USB 驱动） | CMSIS-DAP/DAPLink 一般免驱（HID）；ST-Link 工位双击 `vendor/st_link/` 里的 setup 装一次；目标型号不在 pyOCD 内置列表时另下载厂商 CMSIS .pack 配到通道 `pack` 参数 |
 | J-Link（后端 jlink） | pylink-square（已打包）+ SEGGER 软件 | ✔ **安装器随包**（`vendor/jlink/JLink_Windows_*.exe`） | 工位双击安装器装一次（默认选项即可，含 J-Link USB 驱动）；pylink 自动找到安装目录里的 DLL。量产校验/解锁尚未封装（见 §5.6 TODO），SWD 烧录优先用 pyocd |
-| CC2530（external_tool 配方） | TI SmartRF Flash Programmer 1.12.8 | ✔ **安装包随包**（`vendor/cc_tool/Flash-programmer-1.12.8.zip`） | 解压后双击 Setup 安装一次（含 CC Debugger USB 驱动），通道命令模板指向安装目录。开源 cc-tool 没有官方 Windows 预编译构建（原项目只支持 Linux/macOS），所以选 TI 工具；TI 许可限公司内部部署使用、不得对外再分发 |
+| CC2530（cc2530 专用后端） | TI SmartRF Flash Programmer（v1.13.10，项目自带） | ✔ **工具目录随包**（`vendor/cc_tool/smartrf_flash_programmer/`，含 `bin/SmartRFProgConsole.exe` 与 DLL） | 烧录不用安装、通道 `tool_path` 留空即用自带工具；CC Debugger 的 USB 驱动首次部署时跑一次同目录的 `Setup_SmartRF_Flash_Programmer*.exe`（也可保留已装的 TI 目录，`tool_path` 指向它）。TI 许可限公司内部部署使用、不得对外再分发 |
 | 峰岹 FU68xx（ForgeWriter） | `FTMcuForgeWriter.exe` | ✔ 工具整目录随 Windows 发布包（`vendor/forge_writer/`） | 工位要启用 **.NET Framework 3.5+**（Win10/11：控制面板 → 程序 → 启用或关闭 Windows 功能）；MCU USB Debug Adapter 免驱（USB 大容量存储类） |
 
 共同前提：hardware 可选依赖（pyserial 等）已在发布包里，源码运行时 `uv sync --extra hardware` 装齐。
-J-Link / TI 安装器的源文件在仓库 `vendor/jlink/`、`vendor/cc_tool/`（各目录 README 是部署说明），
-打包缺失时构建只告警不拦截；峰岹 ForgeWriter 是运行时默认路径的来源，缺失会拦构建。
+J-Link / ST-Link 安装器的源文件在仓库 `vendor/jlink/`、`vendor/st_link/`（各目录 README 是部署说明），
+打包缺失时构建只告警不拦截；峰岹 ForgeWriter、Flash Magic、TI SmartRF 是烧录后端自带工具的来源，
+缺失会拦构建（发布包必须带）。
 
 ## 10. 芯片最小验证清单（实机联调）
 
@@ -349,7 +383,7 @@ J-Link / TI 安装器的源文件在仓库 `vendor/jlink/`、`vendor/cc_tool/`�
 1. **STM32（SWD/pyOCD）**：ST-Link 接好 → 通道填 target → 烧录台烧一版固件 → 后端自行回读校验通过 → 复位后应用正常运行 → 再烧一次验证重复烧录（要串口 bootloader 时走 external_tool 配 STM32_Programmer_CLI，配方见 §5.7）；
 2. **LPC1768（flashmagic）**：按住 ISP 键复位（或接线支持时 `--hardwareispentry` 自动进）→ 烧录台用 flashmagic 通道烧 bench_serfix_0x0.hex → `File verified` → 复位后应用运行；
 3. **ESP32-S3**：`idf.py merge-bin` 出整包 → 烧 0x0 → MD5 校验通过 → `hard_reset` 后应用起来；换 921600/460800 波特率各试一次确认下载电路稳定；
-4. **CC2530**：装 `vendor/cc_tool/` 里的 TI Flash Programmer（解压双击 Setup，含驱动）→ CC Debugger 接好（良态灯亮）→ external_tool 命令模板指向安装目录的烧录程序 → 烧录台提交 → 工具输出进 `details.log_tail`（返回码与输出尾部都有留痕）；
+4. **CC2530（cc2530 后端）**：首次部署跑一次 `vendor/cc_tool/Setup_SmartRF_Flash_Programmer*.exe` 装 CC Debugger 驱动 → CC Debugger 接好（良态灯亮）→ 通道选 CC2530（SmartRF），工具路径留空用项目自带的 `vendor/cc_tool/smartrf_flash_programmer/` → 烧录台提交 HEX 固件 → 工具输出进 `details.log_tail`（返回码与输出尾部都有留痕）；
 5. **峰岹 FU6861L（ForgeWriter）**：MCU USB Debug Adapter 插好（PWR 灯亮）→ 通道 tool_path 留空（用自带工具）+ chip_index → 测试连接 → 烧录台烧 16KB 整片 bin → 校验通过 → 失败时先看错误里的 Result.log 尾部与返回值含义（§5.8）；
 6. **SWD（pyOCD）**：`pyocd list` 确认探针 → 通道填 target → 烧 + 回读校验 + 复位。
 

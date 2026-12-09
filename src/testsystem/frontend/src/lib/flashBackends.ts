@@ -10,6 +10,7 @@ export const backendLabels: Record<string, string> = {
   pyocd: "SWD（pyOCD）",
   forge_writer: "峰岹 ForgeWriter",
   flashmagic: "Flash Magic（LPC 系列）",
+  cc2530: "CC2530（SmartRF）",
   jlink: "SEGGER J-Link",
   external_tool: "外部命令行工具",
 };
@@ -47,6 +48,23 @@ export const BACKEND_FIELDS: Record<string, BackendField[]> = {
       help: "默认只擦固件覆盖的扇区：烧应用保留引导程序、烧引导程序保留应用，两者可以分别选、分别烧。勾选后整片擦除（两半都清空，之后要按顺序分别烧）" },
     { key: "timeout_ms", label: "超时 ms（整片擦除+烧录+校验）", type: "number", default: 300000, advanced: true },
   ],
+  cc2530: [
+    { key: "action", label: "烧录动作", type: "select", default: "auto", options: [
+      { value: "auto", label: "auto · 按擦除/校验选项自动选" },
+      { value: "EPV", label: "EPV · 擦除 + 烧录 + 校验" },
+      { value: "EP", label: "EP · 擦除 + 烧录" },
+      { value: "PV", label: "PV · 追加烧录 + 校验" },
+      { value: "P", label: "P · 只烧录" },
+      { value: "V", label: "V · 只校验" },
+      { value: "CE", label: "CE · 整片擦除" },
+    ], help: "SmartRF Flash Programmer 的动作；默认 auto 与流程/烧录台的擦除、校验选项一致" },
+    { key: "board_id", label: "EB 板号（可选）", type: "number", advanced: true,
+      help: "同时接多块 EB 时填板号（S(n)）；留空由工具任选一块" },
+    { key: "tool_path", label: "SmartRF 安装目录 / exe（可选）", type: "text", advanced: true,
+      placeholder: "留空 = 项目自带的 vendor/cc_tool/smartrf_flash_programmer" },
+    { key: "timeout_ms", label: "超时 ms", type: "number", default: 120000, advanced: true },
+    { key: "extra_args", label: "追加命令行参数（可选）", type: "text", advanced: true },
+  ],
   esptool: [
     { key: "port", label: "串口号", type: "text", default: "", required: true, serialPort: true },
     { key: "baudrate", label: "波特率", type: "number", default: 921600 },
@@ -56,6 +74,8 @@ export const BACKEND_FIELDS: Record<string, BackendField[]> = {
     ] },
     { key: "no_stub", label: "不走 stub（慢速兼容模式）", type: "checkbox", default: false },
     { key: "erase_guard", label: "Flash 加密/安全启动时拒绝擦除", type: "checkbox", default: true },
+    { key: "retries", label: "通讯失败自动重试次数", type: "number", default: 1, advanced: true,
+      help: "USB-Serial/JTAG 原生 USB 偶发掉包/超时时整包重烧；0 = 不重试（最多 5 次）" },
   ],
   pyocd: [
     { key: "target", label: "目标器件", type: "text", default: "", required: true, placeholder: "如 stm32f103rc / lpc1768" },
@@ -99,6 +119,7 @@ export interface PrimaryField {
 
 export const PRIMARY_FIELDS: Record<string, PrimaryField> = {
   flashmagic: { key: "serialport", label: "串口", kind: "serialPort" },
+  cc2530: { key: "", label: "", kind: "text" },
   esptool: { key: "port", label: "串口", kind: "serialPort" },
   pyocd: { key: "target", label: "目标器件", kind: "text", placeholder: "stm32f103rc / lpc1768" },
   forge_writer: { key: "chip_index", label: "芯片索引", kind: "number", placeholder: "7" },

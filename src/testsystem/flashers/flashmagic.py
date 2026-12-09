@@ -285,6 +285,7 @@ class FlashMagicFlasher(BaseFlasher):
     """
 
     name = "flashmagic"
+    serial_port_key = "serialport"
 
     #: 自带工具相对 vendor_dir 的位置
     BUNDLED_TOOL = "fm.exe"
@@ -486,7 +487,7 @@ class FlashMagicFlasher(BaseFlasher):
                                    "app_base": f"0x{app_base:X}"}
         if output.strip():
             # 完整日志落盘（失败也存）：烧录记录按 SN 可追溯、可下载
-            details["log_file"] = save_flash_log(output, firmware["name"])
+            details["log_file"] = save_flash_log(output, firmware["name"], self.name)
         if not full_erase and options.get("erase"):
             details["erase_note"] = ("LPC 单文件烧录固定按扇区擦（--eraseneeded）：烧应用保留引导程序、"
                                      "烧引导程序保留应用；要整片擦请在通道里勾选「整片擦除」")

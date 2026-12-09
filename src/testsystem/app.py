@@ -69,6 +69,8 @@ from .flasher import (
     normalize_flasher_profiles,
     register_firmware,
     resolve_flasher_profile,
+    serial_port_key,
+    with_serial_port,
 )
 from .flow_table import FlowTableError, import_table, template_workbook
 from .maintenance import Maintenance
@@ -326,10 +328,11 @@ class SettingsPayload(BaseModel):
 
 
 class FirmwareRegisterPayload(BaseModel):
-    """固件登记请求体：固件来源路径、版本号、适用产品型号与描述。"""
+    """固件登记请求体：固件来源路径、版本号、适用产品型号、部件与描述。"""
     source: str = Field(min_length=1, max_length=500)
     version: str = Field(min_length=1, max_length=64)
     product_model: str = Field(default="", max_length=64)
+    component: str = Field(default="", max_length=64)
     description: str = Field(default="", max_length=500)
 
 
@@ -353,11 +356,18 @@ class FlasherProfilesPayload(BaseModel):
 
 
 class FlashJobItemPayload(BaseModel):
-    """一条烧录台任务：通道 + 固件（名称或 ID）+ 可选 SN / 目标槽位。"""
-    profile: str = Field(min_length=1, max_length=40)
+    """一条烧录台任务：烧录方式（backend + 本行参数）或命名通道 + 固件 + 可选 SN/槽位。
+
+    烧录台行内直接选“烧录方式 + 串口”时走 backend/config，串口随任务下发，
+    不写进烧录通道配置；按命名通道提交（流程/接口）时仍可只传 profile。
+    """
+    profile: str = Field(default="", max_length=40)
+    backend: str = Field(default="", max_length=32)
+    config: dict[str, Any] = Field(default_factory=dict)
     firmware: str = Field(min_length=1, max_length=255)
     sn: str = Field(default="", max_length=64)
     target: str = Field(default="", max_length=64)
+    product_model: str = Field(default="", max_length=64)
 
 
 class FlashJobsPayload(BaseModel):
@@ -372,12 +382,14 @@ class MasterSyncPayload(BaseModel):
 
 
 class MasterItemPayload(BaseModel):
-    """MES 主数据条目请求体：产品/工位的编码、名称与规格。"""
+    """MES 主数据条目请求体：产品/工位的编码、名称、规格与说明。"""
     code: str = Field(default="", max_length=64)
     name: str = Field(default="", max_length=200)
     spec: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=500)
     line: str = Field(default="", max_length=200)
     station_type: str = Field(default="", max_length=200)
+    product_model: str = Field(default="", max_length=64)
     enabled: bool | None = None
 
 
@@ -568,31 +580,30 @@ def _flow_comm_names(definition: dict[str, Any]) -> list[str]:
     return names
 
 
-def _flow_flasher_names(definition: dict[str, Any]) -> list[str]:
-    """流程里 flash 动作要用的烧录通道名（未指定走默认通道，记作空串），去重保序。"""
-    names: list[str] = []
-    uses_default = False
+def _flow_flasher_specs(definition: dict[str, Any]) -> list[tuple[str, str]]:
+    """流程里 flash 动作要用的（通道名, 运行时串口）：未指定通道走默认通道（空串），
+    串口为空表示用通道里保存的串口（旧配置）。按组合去重保序。"""
+    specs: list[tuple[str, str]] = []
     for node in iter_test_nodes(definition):
         for action in node.get("actions") or []:
             if action.get("type") == "flash":
                 name = str(action.get("flasher") or "").strip()
-                if name:
-                    if name not in names:
-                        names.append(name)
-                else:
-                    uses_default = True
-    if uses_default:
-        names.append("")
-    return names
+                port = str(action.get("serialport") or "").strip()
+                pair = (name, port)
+                if pair not in specs:
+                    specs.append(pair)
+    return specs
 
 
-def _flasher_profile_keys(profiles: Any, names: list[str]) -> list[str | None]:
-    """按通道名取资源标识；通道不存在时跳过（运行时 executor 会给出可读错误）。"""
+def _flasher_profile_keys(profiles: Any, specs: list[tuple[str, str]]) -> list[str | None]:
+    """按（通道名, 运行时串口）取资源标识；通道不存在时跳过（运行时 executor 会给可读错误）。"""
     keys: list[str | None] = []
-    for name in names:
+    for name, port in specs:
         try:
             backend, config, _ = resolve_flasher_profile(profiles, name)
-            keys.extend(create_flasher(backend, config).resource_keys())
+            keys.extend(
+                create_flasher(backend, with_serial_port(backend, config, port)).resource_keys()
+            )
         except FlashError:
             continue
     return keys
@@ -605,7 +616,7 @@ def _flow_resource_keys(definition: dict[str, Any]) -> list[str | None]:
         row = database.one("SELECT protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
         if row is not None:
             keys.append(resource_key(row["protocol"] or name, json.loads(row["config_json"])))
-    keys.extend(_flasher_profile_keys(database.setting("flasher_profiles", None), _flow_flasher_names(definition)))
+    keys.extend(_flasher_profile_keys(database.setting("flasher_profiles", None), _flow_flasher_specs(definition)))
     return keys
 
 
@@ -630,12 +641,19 @@ def _flow_resource_conflict(definition: dict[str, Any]) -> str:
         if holder:
             return f"{resource_label(key)}（通讯项「{row['label'] or name}」）正被 {holder} 占用，请等它结束或停止后再测"
     profiles = database.setting("flasher_profiles", None)
-    for name in _flow_flasher_names(definition):
+    for name, port in _flow_flasher_specs(definition):
         if profiles is None:
             break
         try:
             _backend, _config, resolved_name = resolve_flasher_profile(profiles, name)
-            keys = _flasher_profile_keys(profiles, [name])
+            effective = with_serial_port(_backend, _config, port)
+            port_key = serial_port_key(_backend)
+            if port_key and not str(effective.get(port_key) or "").strip():
+                return (
+                    f"烧录通道「{resolved_name}」没有串口：流程的 flash 动作请在「串口」字段指定本机串口"
+                    "（如 COM5）"
+                )
+            keys = _flasher_profile_keys(profiles, [(name, port)])
         except FlashError:
             continue
         for key in keys:
@@ -1580,7 +1598,7 @@ def list_firmware() -> list[dict[str, Any]]:
 def register_firmware_api(payload: FirmwareRegisterPayload) -> dict[str, Any]:
     """按工作站本地路径登记固件入仓（复制进固件仓并记录校验和）。"""
     try:
-        return register_firmware(payload.source, payload.version, payload.product_model, payload.description)
+        return register_firmware(payload.source, payload.version, payload.product_model, payload.description, payload.component)
     except FlashError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -1594,6 +1612,7 @@ async def upload_firmware_api(
     name: str = Query(min_length=1, max_length=255),
     version: str = Query(min_length=1, max_length=64),
     product_model: str = Query(default="", max_length=64),
+    component: str = Query(default="", max_length=64),
     description: str = Query(default="", max_length=500),
 ) -> dict[str, Any]:
     """浏览器文件选择上传：请求体为固件原始字节，元信息走查询参数。
@@ -1616,7 +1635,7 @@ async def upload_firmware_api(
             staged = Path(staging) / filename
             staged.write_bytes(data)
             try:
-                return register_firmware(staged, version, product_model, description)
+                return register_firmware(staged, version, product_model, description, component)
             except FlashError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
@@ -1811,13 +1830,19 @@ def clear_flash_job_history() -> dict[str, Any]:
     return {"ok": True, "cleared": count, "message": f"已清除 {count} 条历史任务（烧录追溯记录保留）"}
 
 
-def _flash_record_filters(sn: str, ok: str, date_from: str, date_to: str) -> tuple[list[str], list[Any]]:
-    """烧录记录列表/导出共用的筛选条件（SN 模糊、结果、本地日期范围）。"""
+def _flash_record_filters(sn: str, ok: str, product: str, date_from: str, date_to: str) -> tuple[list[str], list[Any]]:
+    """烧录记录列表/导出共用的筛选条件（SN 模糊、产品、结果、本地日期范围）。"""
     conditions: list[str] = []
     params: list[Any] = []
     if sn.strip():
         conditions.append("sn LIKE ?")
         params.append(f"%{sn.strip()}%")
+    if product.strip():
+        if product == "-":  # "-" = 通用（未指定产品，老数据/未选产品的记录）
+            conditions.append("product_model = ''")
+        else:
+            conditions.append("product_model = ?")
+            params.append(product.strip())
     if ok not in ("", None):
         if ok not in ("0", "1"):
             raise HTTPException(422, "结果筛选值应为 1（成功）或 0（失败）")
@@ -1847,6 +1872,7 @@ def _flash_record_item(row: sqlite3.Row) -> dict[str, Any]:
         "sn": row["sn"],
         "station": row["station"],
         "operator": row["operator"],
+        "product_model": row["product_model"],
         "firmware_name": row["firmware_name"],
         "firmware_version": row["firmware_version"],
         "firmware_sha256": row["firmware_sha256"],
@@ -1864,13 +1890,14 @@ def _flash_record_item(row: sqlite3.Row) -> dict[str, Any]:
 def list_flash_records(
     sn: str = "",
     ok: str = "",
+    product: str = "",
     date_from: str = "",
     date_to: str = "",
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    """烧录追溯记录（flash_records）：按 SN / 结果 / 完成日期筛选，最新的在前。"""
-    conditions, params = _flash_record_filters(sn, ok, date_from, date_to)
+    """烧录追溯记录（flash_records）：按 SN / 产品 / 结果 / 完成日期筛选，最新的在前。"""
+    conditions, params = _flash_record_filters(sn, ok, product, date_from, date_to)
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     total = database.one(f"SELECT COUNT(*) AS count FROM flash_records {where}", tuple(params))["count"]
     rows = database.all(
@@ -1881,22 +1908,22 @@ def list_flash_records(
 
 
 @app.get("/api/flash-records/export.csv")
-def export_flash_records(sn: str = "", ok: str = "", date_from: str = "", date_to: str = "") -> PlainTextResponse:
+def export_flash_records(sn: str = "", ok: str = "", product: str = "", date_from: str = "", date_to: str = "") -> PlainTextResponse:
     """导出烧录记录为 CSV（当前筛选条件全部记录，带 BOM，Excel 可直接打开）。"""
-    conditions, params = _flash_record_filters(sn, ok, date_from, date_to)
+    conditions, params = _flash_record_filters(sn, ok, product, date_from, date_to)
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     rows = database.iter_rows(f"SELECT * FROM flash_records {where} ORDER BY id DESC", tuple(params))
     buffer = io.StringIO()
     buffer.write("﻿")
     writer = csv.writer(buffer, lineterminator="\r\n")
     writer.writerow([
-        "记录号", "SN", "烧录结果", "固件", "版本", "SHA-256", "通道/后端", "工站", "操作员",
+        "记录号", "SN", "产品", "烧录结果", "固件", "版本", "SHA-256", "通道/后端", "工站", "操作员",
         "耗时(ms)", "完成时间", "日志文件", "消息",
     ])
     for row in rows:
         details = json.loads(row["details_json"] or "{}")
         writer.writerow([
-            row["id"], row["sn"], "成功" if row["ok"] else "失败",
+            row["id"], row["sn"], row["product_model"] or "通用", "成功" if row["ok"] else "失败",
             row["firmware_name"], row["firmware_version"], row["firmware_sha256"],
             row["backend"], row["station"], row["operator"], row["duration_ms"],
             local_time_text(row["finished_at"]), details.get("log_file", ""), row["message"],

@@ -120,9 +120,17 @@ async function previewMes() {
 
 // ---------- 主数据 ----------
 
+/** 已建立的产品（主数据）：工站添加/编辑时从下拉选择所属产品 */
+const masterProductOptions = computed(() =>
+  data.master.products
+    .filter((item) => item.enabled)
+    .map((item) => ({ code: item.code, name: item.name }))
+    .sort((a, b) => a.code.localeCompare(b.code)),
+);
+
 const entityMeta = {
-  products: { label: "产品", fields: [["code", "编号"], ["name", "名称"], ["spec", "规格（可选）"]] as [string, string][] },
-  stations: { label: "工站", fields: [["code", "编号"], ["name", "名称"], ["line", "产线（可选）"], ["station_type", "类型（可选）"]] as [string, string][] },
+  products: { label: "产品", fields: [["code", "编号（产品型号）"], ["name", "名称"], ["spec", "规格（可选）"], ["description", "说明（可选）"]] as [string, string][] },
+  stations: { label: "工站", fields: [["code", "编号"], ["name", "名称"], ["product_model", "所属产品（下拉选择）"], ["line", "产线（可选）"], ["station_type", "类型（可选）"]] as [string, string][] },
 } as const;
 
 type Entity = keyof typeof entityMeta;
@@ -265,15 +273,17 @@ onMounted(() => {
           <div class="table-wrap master-table-wrap">
             <table class="data-table">
               <thead>
-                <tr v-if="entity === 'products'"><th>编号</th><th>名称</th><th>规格</th><th>来源</th><th>状态</th><th>操作</th></tr>
-                <tr v-else><th>编号</th><th>名称</th><th>产线</th><th>类型</th><th>来源</th><th>状态</th><th>操作</th></tr>
+                <tr v-if="entity === 'products'"><th>编号（型号）</th><th>名称</th><th>规格</th><th>说明</th><th>来源</th><th>状态</th><th>操作</th></tr>
+                <tr v-else><th>编号</th><th>名称</th><th>所属产品</th><th>产线</th><th>类型</th><th>来源</th><th>状态</th><th>操作</th></tr>
               </thead>
               <tbody>
                 <tr v-for="item in filteredItems(entity)" :key="item.code">
                   <td><span class="sn-primary">{{ item.code }}</span></td>
                   <td>{{ item.name }}</td>
                   <td v-if="entity === 'products'">{{ item.spec || "—" }}</td>
+                  <td v-if="entity === 'products'"><span class="sn-secondary">{{ item.description || "—" }}</span></td>
                   <template v-else>
+                    <td>{{ item.product_model || "通用" }}</td>
                     <td>{{ item.line || "—" }}</td>
                     <td>{{ item.station_type || "—" }}</td>
                   </template>
@@ -288,20 +298,29 @@ onMounted(() => {
                   </td>
                 </tr>
                 <tr v-if="!filteredItems(entity).length">
-                  <td :colspan="entity === 'products' ? 6 : 7" class="empty-row">暂无数据，点击右上角“同步”从 MES 拉取，或在下方添加本地数据</td>
+                  <td :colspan="entity === 'products' ? 7 : 8" class="empty-row">暂无数据，点击右上角“同步”从 MES 拉取，或在下方添加本地数据</td>
                 </tr>
               </tbody>
             </table>
           </div>
           <form class="master-form" @submit.prevent="submitMasterForm(entity)">
-            <input
-              v-for="[field, label] in entityMeta[entity].fields"
-              :key="field"
-              v-model="masterForms[entity].values[field]"
-              :placeholder="label"
-              :disabled="field === 'code' && !!masterForms[entity].editCode"
-              :required="field === 'code' || field === 'name'"
-            >
+            <template v-for="[field, label] in entityMeta[entity].fields" :key="entity + field">
+              <select
+                v-if="entity === 'stations' && field === 'product_model'"
+                v-model="masterForms[entity].values[field]"
+                :aria-label="label"
+              >
+                <option value="">通用（不绑定产品）</option>
+                <option v-for="model in masterProductOptions" :key="model.code" :value="model.code">{{ model.code }} · {{ model.name }}</option>
+              </select>
+              <input
+                v-else
+                v-model="masterForms[entity].values[field]"
+                :placeholder="label"
+                :disabled="field === 'code' && !!masterForms[entity].editCode"
+                :required="field === 'code' || field === 'name'"
+              >
+            </template>
             <button class="btn btn-small btn-secondary" type="submit">{{ masterForms[entity].editCode ? `保存${entityMeta[entity].label}` : `添加本地${entityMeta[entity].label}` }}</button>
             <button v-if="masterForms[entity].editCode" class="btn btn-small btn-ghost" type="button" @click="resetMasterForm(entity)">取消编辑</button>
           </form>
@@ -397,8 +416,14 @@ onMounted(() => {
 
 /* 本地数据维护表单：跟随表格底部 */
 .master-form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.master-form input { flex: 1; min-width: 100px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--input-bg); color: var(--text); font-size: 12.5px; }
-.master-form input:disabled { background: var(--surface-3); color: var(--text-3); }
+/* input 与 select（工站「所属产品」下拉）统一深色主题样式 */
+.master-form input, .master-form select {
+  flex: 1; min-width: 100px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 7px;
+  background: var(--input-bg); color: var(--text); font-size: 12.5px;
+}
+.master-form select { padding-right: 26px; }
+.master-form select option { background: var(--surface-2); color: var(--text); }
+.master-form input:disabled, .master-form select:disabled { background: var(--surface-3); color: var(--text-3); }
 .master-hint { padding: 0 18px 14px; color: var(--text-3); font-size: 11.5px; }
 
 /* 下区双栏：左接口配置，右两张卡纵向堆叠 */

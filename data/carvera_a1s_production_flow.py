@@ -8,6 +8,7 @@ CTQ 21 项）编写的步骤式（v1）流程：
   input 记录实测值并按用例判定标准 assert（0=不合格，1=合格；数值项带录入范围护栏）；
 - 加工验证项（4 轴空走 / PCB / 激光）直接 play SD 卡上已有的测试文件
   /sd/gcodes/{demo,4th-test,pcb-test,laser-test}.nc，长加工拆成多步监控（单步 ≤5min）。
+  这些文件由 data/carvera_a1s_nc_files.py 生成到 data/nc/，拷到 SD 卡 gcodes/ 目录后流程即可用。
 
 CTQ 项失败 on_fail=stop（整机隔离返修）；非 CTQ 项 on_fail=continue（记录后由工艺判定）。
 
