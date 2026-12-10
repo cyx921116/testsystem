@@ -12,8 +12,9 @@ from testsystem.database import Database
 
 
 def fake_ports(monkeypatch: pytest.MonkeyPatch, ports: list[dict[str, str]]) -> None:
-    """把 list_serial_ports 换成固定列表（不依赖本机真实串口/pyserial）。"""
+    """把串口枚举换成固定列表（不依赖本机真实串口/pyserial），USB 探测默认没有。"""
     monkeypatch.setattr(serial_ports, "list_serial_ports", lambda: list(ports))
+    monkeypatch.setattr(serial_ports, "makera_usb_devices", lambda: [])
 
 
 def test_detects_makera_by_description_or_hwid(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,3 +140,17 @@ def test_manual_connect_resolves_empty_port_to_detected(isolated_api: Database, 
     with pytest.raises(app_module.HTTPException) as excinfo:
         app_module._manual_connect_config(payload)
     assert excinfo.value.status_code == 422 and "未检测到 MakeraZ1" in excinfo.value.detail
+
+
+def test_usb_device_without_serial_explains_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    """设备管理器里能看到 MakeraZ1 (USB)、但它不是串口（WinUSB/厂商自定义）时，提示要说清原因。"""
+    fake_ports(monkeypatch, [])
+    monkeypatch.setattr(serial_ports, "makera_usb_devices", lambda: [
+        {"name": "MakeraZ1 (USB)", "device_id": "USB\VID_303A&PID_4002\123456", "service": "WinUSB"},
+    ])
+    message = serial_ports.describe_serial_error()
+    assert "MakeraZ1 (USB)" in message and "不是 CDC 串口" in message
+    snapshot = serial_ports.detection_snapshot()
+    assert snapshot["makera"] is None
+    assert snapshot["usb_devices"][0]["service"] == "WinUSB"
+    assert snapshot["auto_port"] is None

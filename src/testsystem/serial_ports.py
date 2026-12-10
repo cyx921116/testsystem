@@ -10,7 +10,10 @@ Makera / Carvera 找到它对应的 COM 口（设备管理器里显示为 Makera
 """
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
 from typing import Any
 
 #: 串口描述/硬件 ID 里出现这些词就认为是 Carvera/Makera 设备
@@ -83,7 +86,12 @@ def resolve_carvera_port(configured: Any) -> tuple[str | None, str]:
 
 
 def detection_snapshot() -> dict[str, Any]:
-    """给接口/页面用的识别快照：串口列表 + 识别结果 + 配置留空时的最终选择。"""
+    """给接口/页面用的识别快照：串口列表 + 识别结果 + 配置留空时的最终选择。
+
+    ``usb_devices`` 是 Windows 上名字含 Makera 的 **非串口** USB 设备（如整机的
+    MakeraZ1 (USB)：VID_303A&PID_4002、WinUSB、厂商自定义接口）。它不在 COM 列表里，
+    串口自动识别不可能命中——页面据此提示“设备在，但不是串口”，而不是笼统说没识别到。
+    """
     ports = list_serial_ports()
     matched = makera_ports()
     auto_port, reason = resolve_carvera_port("")
@@ -92,11 +100,58 @@ def detection_snapshot() -> dict[str, Any]:
         "makera": matched[0]["device"] if matched else None,
         "auto_port": auto_port,
         "auto_reason": reason,
+        "usb_devices": makera_usb_devices(),
     }
 
 
+def makera_usb_devices() -> list[dict[str, str]]:
+    """Windows：列出名字含 Makera 的 USB 设备（用于解释“为什么没有串口”）。
+
+    只读查询（WMI），失败/超时/非 Windows 返回空列表；不会枚举/打开任何设备。
+    """
+    if os.name != "nt":
+        return []
+    script = (
+        "Get-CimInstance Win32_PnPEntity | Where-Object { $_.Name -like '*Makera*' } | "
+        "Select-Object Name, DeviceID, Service | ConvertTo-Json -Compress"
+    )
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    text = (completed.stdout or "").strip()
+    if not text:
+        return []
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return []
+    items = payload if isinstance(payload, list) else [payload]
+    return [
+        {
+            "name": str(item.get("Name") or "").strip(),
+            "device_id": str(item.get("DeviceID") or "").strip(),
+            "service": str(item.get("Service") or "").strip(),
+        }
+        for item in items
+        if isinstance(item, dict) and str(item.get("Name") or "").strip()
+    ]
+
+
 def describe_serial_error() -> str:
-    """“找不到串口”时的完整提示：列出本机串口，方便现场判断插错口/没装驱动。"""
+    """“找不到串口”时的完整提示：优先指出“设备在、但它不是串口”，再列本机串口。"""
+    usb_devices = makera_usb_devices()
+    if usb_devices:
+        names = "、".join(f"{item['name']}（{item['device_id']}）" for item in usb_devices)
+        return (
+            f"检测到 {names}，但系统没有为它创建串口（WinUSB/厂商自定义接口，不是 CDC 串口）："
+            "请改用 WiFi 连接，或在设备管理器的「端口 (COM 和 LPT)」下确认是否有对应的 COM 口"
+        )
     ports = list_serial_ports()
     if not ports:
         return (

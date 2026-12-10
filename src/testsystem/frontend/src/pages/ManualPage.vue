@@ -33,6 +33,8 @@ const portsMessage = ref("");
 const selectedPort = ref("");
 /** 自动识别到的 MakeraZ1 串口（为空表示没识别到）：下拉默认选「自动识别」，连接时后端也会再识别一次 */
 const detectedPort = ref("");
+/** 名字含 Makera 的 USB 设备（不是串口，如整机的 MakeraZ1 (USB)/WinUSB）：用于解释“为什么没有串口” */
+const usbDevices = ref<{ name: string; device_id: string; service: string }[]>([]);
 const baudrate = ref(115200);
 const wifiHost = ref("");
 const wifiPort = ref(2222);
@@ -154,9 +156,10 @@ async function loadSavedDefaults() {
 async function loadPorts() {
   portsLoading.value = true;
   try {
-    const data = await api<{ driver_available: boolean; ports: CarveraSerialPort[]; message?: string; makera?: string | null }>(`${CONNECT_API}/ports`);
+    const data = await api<{ driver_available: boolean; ports: CarveraSerialPort[]; message?: string; makera?: string | null; usb_devices?: { name: string; device_id: string; service: string }[] }>(`${CONNECT_API}/ports`);
     ports.value = data.ports;
     detectedPort.value = data.makera || "";
+    usbDevices.value = data.usb_devices || [];
     portsMessage.value = data.driver_available ? "" : (data.message || "缺少串口驱动，无法列出串口");
     if (detectedPort.value) {
       // 识别到 MakeraZ1：无论记忆里存的是哪个口，都切回「自动识别」——设备换 USB 口、COM 号变了也能直接连
@@ -624,9 +627,12 @@ onUnmounted(() => {
                   </span>
                 </label>
                 <p v-if="transport === 'serial'" class="manual-connect-hint">
-                  {{ detectedPort
-                    ? `已识别 MakeraZ1：${detectedPort}（选「自动识别」即可，换 USB 口也不用改）`
-                    : "未识别到 MakeraZ1：请确认 USB 已插好，或在下拉里手动选择串口" }}
+                  <template v-if="detectedPort">已识别 MakeraZ1：{{ detectedPort }}（选「自动识别」即可，换 USB 口也不用改）</template>
+                  <template v-else-if="usbDevices.length">
+                    检测到 {{ usbDevices.map((item) => item.name).join("、") }}，但它不是串口（WinUSB/厂商自定义）——
+                    请在设备管理器「端口 (COM 和 LPT)」下确认是否有 COM 口，或改用 WiFi 连接
+                  </template>
+                  <template v-else>未识别到 MakeraZ1：请确认 USB 已插好，或在下拉里手动选择串口</template>
                 </p>
                 <label>波特率
                   <select v-model.number="baudrate" :disabled="connecting">

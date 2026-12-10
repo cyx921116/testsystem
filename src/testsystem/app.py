@@ -1482,6 +1482,8 @@ def manual_carvera_ports() -> dict[str, Any]:
         "makera": snapshot["makera"],
         "auto_port": snapshot["auto_port"],
         "auto_reason": snapshot["auto_reason"],
+        # 名字含 Makera 的 USB 设备（不是串口）：页面据此提示“设备在、但没暴露 COM 口”
+        "usb_devices": snapshot["usb_devices"],
     }
 
 

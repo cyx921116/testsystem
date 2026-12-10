@@ -23,7 +23,11 @@ const protocolJson = ref("");
 const testResult = reactive<{ kind: "" | "success" | "error"; text: string }>({ kind: "", text: "" });
 const saving = ref(false);
 /** 本机自动识别到的 MakeraZ1 串口（通讯配置页只用于提示；实际连接时后端会再识别一次） */
-const detectedSerial = ref<{ makera: string | null; auto_port: string | null } | null>(null);
+const detectedSerial = ref<{
+  makera: string | null;
+  auto_port: string | null;
+  usb_devices: { name: string; device_id: string; service: string }[];
+} | null>(null);
 const route = useRoute();
 const router = useRouter();
 
@@ -319,8 +323,16 @@ async function clearCommLog() {
 /** 读一次本机串口识别结果：Carvera 的「串口号」旁提示“已识别 MakeraZ1：COMx”。 */
 async function loadSerialDetection() {
   try {
-    const data = await api<{ makera?: string | null; auto_port?: string | null }>("/api/manual/carvera/ports");
-    detectedSerial.value = { makera: data.makera || null, auto_port: data.auto_port || null };
+    const data = await api<{
+      makera?: string | null;
+      auto_port?: string | null;
+      usb_devices?: { name: string; device_id: string; service: string }[];
+    }>("/api/manual/carvera/ports");
+    detectedSerial.value = {
+      makera: data.makera || null,
+      auto_port: data.auto_port || null,
+      usb_devices: data.usb_devices || [],
+    };
   } catch {
     detectedSerial.value = null;  // 枚举失败（没装 pyserial 等）：不提示，不影响配置
   }
@@ -431,11 +443,14 @@ onUnmounted(() => window.clearInterval(commTimer));
                   <small
                     v-if="protocol?.protocol === 'carvera' && field.key === 'port' && fieldVisible(field) && detectedSerial"
                     class="serial-detected"
-                    :class="{ ok: detectedSerial.makera }"
+                    :class="{ ok: detectedSerial.makera, warn: !detectedSerial.makera && detectedSerial.usb_devices.length }"
                   >
-                    {{ detectedSerial.makera
-                      ? `已识别 MakeraZ1：${detectedSerial.makera}（串口号留空即用它，换 USB 口也不用改）`
-                      : "未识别到 MakeraZ1：请确认设备已插好，或填写实际串口号" }}
+                    <template v-if="detectedSerial.makera">已识别 MakeraZ1：{{ detectedSerial.makera }}（串口号留空即用它，换 USB 口也不用改）</template>
+                    <template v-else-if="detectedSerial.usb_devices.length">
+                      检测到 {{ detectedSerial.usb_devices.map((item) => item.name).join("、") }}，但它不是串口（WinUSB/厂商自定义）——
+                      系统不能用串口连接：请在设备管理器「端口 (COM 和 LPT)」下确认是否有 COM 口，或改用 WiFi 连接
+                    </template>
+                    <template v-else>未识别到 MakeraZ1：请确认设备已插好，或填写实际串口号</template>
                   </small>
                 </div>
               </template>
@@ -535,6 +550,8 @@ onUnmounted(() => window.clearInterval(commTimer));
 /* 串口号旁的自动识别结果：识别到用绿色，没识别到用次要色提醒 */
 .serial-detected { color: var(--text-3); }
 .serial-detected.ok { color: var(--pass); }
+/* 检测到 Makera 的 USB 设备但它不是串口：用警示色，避免被当成“没插好” */
+.serial-detected.warn { color: var(--warning); }
 .config-section { margin-top: 14px; }
 .config-section-title h3 { font-size: 13px; }
 .config-section-title p { color: var(--text-3); font-size: 11.5px; margin: 2px 0 10px; }
