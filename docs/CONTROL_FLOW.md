@@ -361,9 +361,10 @@ Node.js 只用于开发构建，正常运行不需要 Node.js。
 
 ```text
 src/testsystem/frontend/src/flow/
-├── OutlineEditor.vue    大纲树编辑器：行扁平化、折叠/展开、拖拽排序与移入容器、子任务管理
+├── OutlineEditor.vue    大纲树编辑器：行扁平化、折叠/展开、行间插入线、拖拽排序与移入容器、快捷键、搜索、子任务管理
+├── OutlineActionList.vue 大纲内动作列表：单实例 ActionFields、任意位置插入/复制/删除动作
 ├── JsonFlowEditor.vue   JSON 编辑模式（CodeMirror 6，防抖实时解析写回草稿）
-├── Inspector.vue        右侧详情面板（五类节点属性表单）
+├── Inspector.vue        右侧详情面板（五类节点属性表单；动作折叠/插入/复制）
 ├── ActionFields.vue     十类动作参数表单（含 Modbus/J-Link/Carvera 具名参数、动作级数据转换、CAN ID）
 ├── CodecFields.vue      十进制转换设置（数值类型 / 字节序 / 缩放，响应方向含偏移与字节数）
 ├── FrameFieldsEditor.vue 结构化帧字段表编辑 + 十六进制实时预览
@@ -372,8 +373,9 @@ src/testsystem/frontend/src/flow/
 ├── AssertionFields.vue  条件/断言字段组
 ├── JsonField.vue        JSON 编辑框（保留非法输入态）
 ├── DecimalListInput.vue 十进制列表输入
-├── TypeAdder.vue        类型选择 + 添加按钮（动作/嵌套节点追加器）
-├── model.ts             AST 创建、规范化、路径读写、插入、删除、重排、移动
+├── TypeAdder.vue        类型浮层菜单（Teleport + fixed；节点/动作类型一次点击添加）
+├── typeMenu.ts          TypeAdder 共享的“同一时刻只开一个菜单”状态
+├── model.ts             AST 创建、规范化、路径读写、插入、删除、重排、移动、递归复制、搜索条目
 ├── preview.ts           展开定义中的全部测试节点（执行台预览/计数）
 └── types.ts             v2 类型、节点/动作/操作符标签
 ```
@@ -390,8 +392,10 @@ src/testsystem/static/
 
 ### 6.4 编辑器组件职责
 
-- `OutlineEditor.vue`：维护当前子任务、选中路径和折叠状态；按折叠状态把递归树摊平成可见行数组（纯遍历零拷贝），行的增删移动都是 `model.ts` 的不可变路径更新，经 `change` 事件把完整草稿回写父页面。行内 ↑↓ 同层移动、复制（测试项）、删除；HTML5 拖拽排序，拖到组头（TRUE/FALSE/分支/循环体）追加进组、拖到容器行进第一个子组、拖到叶子行插到其后。
-- `Inspector.vue`：编辑五类节点及失败策略；条件分支、循环体、并行分支内经 `TypeAdder` 添加任意控制节点；子任务调用节点可跳转到被引用子任务。
+- `OutlineEditor.vue`：维护当前子任务、选中路径和折叠状态；按折叠状态把递归树摊平成可见行数组（纯遍历零拷贝），行的增删移动都是 `model.ts` 的不可变路径更新，经 `change` 事件把完整草稿回写父页面。每个序列边界都有细插入线（`＋` 直接插测试项、`▾` 选节点类型，也是精确拖放目标）；行内 ↑↓ 同层移动、`⧉` 递归复制、删除；双击名称 / `F2` 就地重命名；键盘 `Enter` 下方插入、`Ctrl+Enter` 插入容器首个子组、`Ctrl+D` 复制、`Delete` 删除、`Alt+↑/↓` 移动、`↑/↓` 切换选中、`Esc` 取消；工具行搜索按名称 / 动作 / 条件定位。HTML5 拖拽排序，拖到组头（TRUE/FALSE/分支/循环体）追加进组、拖到容器行进第一个子组、拖到叶子行插到其后、拖到插入线落到该位置。
+- `OutlineActionList.vue`：测试项展开后的动作列表；默认一行摘要，点开就地渲染一个 `ActionFields`（单实例），动作之间/末尾有插入线，支持复制、删除、上下移。
+- `Inspector.vue`：编辑五类节点及失败策略；条件分支、循环体、并行分支内经 `TypeAdder` 添加任意控制节点；子任务调用节点可跳转到被引用子任务。执行动作默认全部收起、点标题展开一个，可在任意位置插入和复制动作。
+- `TypeAdder.vue` / `typeMenu.ts`：一次点击的类型浮层菜单（Teleport 到 body、fixed 定位、底部自动上翻、点外部/Esc/滚动关闭，同一时刻只开一个）。
 - `ActionFields.vue`：编辑十类测试动作；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link/Carvera 常用参数使用具名表单。
 - `AssertionFields.vue`：编辑条件和断言，区间上下限与比较值使用十进制输入。
 - `JsonField.vue`：编辑操作参数和子流程输入，保留临时非法 JSON 的输入状态。
@@ -402,15 +406,18 @@ src/testsystem/static/
 
 - `createNode`：创建五类节点的合法默认结构。
 - `createAction`：创建十类动作。
+- `duplicateFlowNode`：递归深拷贝节点并重生成节点/分支 ID（复制容器时内部不共享 ID）。
 - `emptyDefinition` / `normalizeDefinition`：创建和规范化 v2。
 - `getAt` / `setAt`：按路径读取和不可变更新嵌套对象。
 - `updateNode`：更新指定节点。
 - `insertNode` / `removeNode`：插入和删除节点。
+- `insertActionAt`：在任意节点（含控制节点内部）的动作序列指定位置插入动作；`insertAction` 是顶层步骤的便捷包装。
 - `reorderSequence`：按节点原下标重排序列。
-- `moveNode`：把节点移动到目标序列的指定位置（大纲拖拽排序/移入容器），带“不能移进自己子树”校验与同序列下标修正。
+- `moveNode`：把节点移动到目标序列的指定位置（大纲拖拽排序/移入容器/插入线落点），带“不能移进自己子树”校验与同序列下标修正。
+- `collectNodeEntries`：递归收集当前流程的节点路径与所在位置（大纲搜索跳转用）。
 - `currentStepsPath`：计算主流程或当前子任务的 steps 路径。
 - `findSubflowReferences`：递归查找主流程、条件、并行、循环和其他子任务中的引用，防止误删。
-- `pathKey` / `pathId`：生成选择键与行 key。
+- `pathKey` / `pathId`：生成选择键与行 key/ DOM id。
 
 ### 6.6 与页面同步
 

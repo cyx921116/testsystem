@@ -4,6 +4,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatDuration } from "../lib/format";
 import type { DebugState, RunItem, TestRun } from "../lib/types";
+import { collectDebugTestNodes } from "../flow/model";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 import AppModal from "../components/AppModal.vue";
@@ -11,7 +12,9 @@ import InteractionModal from "../components/InteractionModal.vue";
 import CameraLiveModal from "../components/CameraLiveModal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 
-/** 流程单步调试：断点勾选 → 开始（不生成报告、不计复测次数）→ 单步/继续/中止。 */
+/** 流程单步调试：断点勾选 → 开始（不生成报告、不计复测次数）→ 单步/继续/中止。
+ *  v1 步骤式与 v2 控制流都支持：v2 的断点按测试节点 ID 匹配，嵌套在条件/循环/分支/子任务里的
+ *  测试项同样会在执行前暂停；暂停位置（paused_at）是节点 ID，运行明细里则用 node_id 对应。 */
 const props = defineProps<{ open: boolean; draftId: number | null; draft: any }>();
 const emit = defineEmits<{ close: [] }>();
 
@@ -24,6 +27,9 @@ const expanded = ref<Set<string>>(new Set());
 let timer = 0;
 // 会话序号：关闭弹窗/重新开始后，迟到的 stop 响应与轮询响应不再写回 run
 let sessionSeq = 0;
+
+/** 断点候选：v1 是全部步骤；v2 递归展开控制节点里的测试项（带层级说明）。 */
+const testNodes = computed(() => collectDebugTestNodes(props.draft));
 
 const inSession = computed(() => !!run.value);
 /** 打开弹窗时正在查找有没有未结束的调试运行：查完之前不许开始新的（否则会在它后面排队，界面却一直显示“运行中”） */
@@ -81,14 +87,44 @@ watch(() => props.open, async (open) => {
 const debug = computed<DebugState>(() => run.value?.debug ?? { paused: false });
 const paused = computed(() => run.value?.status === "RUNNING" && debug.value.paused);
 
+/** 运行明细对应的节点键：v1 的 item_id 就是节点 ID，v2 的 item_id 是执行路径（循环/子流程里唯一），node_id 才是节点 ID。 */
+function itemNodeKey(item: RunItem): string {
+  return item.node_id || item.item_id || "";
+}
+
+function isBreakpoint(item: RunItem): boolean {
+  return !!debug.value.breakpoints?.includes(itemNodeKey(item));
+}
+
+/** 暂停中的那一项：v1 在开始前就登记为 PENDING；v2 在执行时才登记，暂停时还没有这一行。 */
+function isPausedItem(item: RunItem): boolean {
+  const at = debug.value.paused_at;
+  if (!at || (item.status !== "PENDING" && item.status !== "RUNNING")) return false;
+  return item.item_id === at || item.node_id === at;
+}
+
+const pausedItem = computed<RunItem | null>(() => (run.value?.items || []).find(isPausedItem) || null);
+
+/** 暂停位置的名字：优先取运行明细，还没登记（v2 起步即暂停/循环下一轮）时回查流程定义。 */
+const pausedName = computed(() => {
+  const at = debug.value.paused_at;
+  if (!at) return "";
+  if (pausedItem.value) return pausedItem.value.name;
+  const node = testNodes.value.find((item) => item.id === at);
+  if (!node) return at;
+  // 循环里暂停时把当前迭代次数带上，和运行明细里“（第 N 次）”的命名对齐
+  const iteration = debug.value.variables?.iteration;
+  const suffix = iteration === undefined || iteration === null ? "" : ` · 第 ${iteration} 次`;
+  return `${node.name}（${node.scope}${suffix}）`;
+});
+
 const banner = computed(() => {
   if (!run.value) return { text: "—", className: "" };
   if (run.value.status !== "RUNNING") {
     return { text: `调试结束：${run.value.status}${run.value.error ? `（${run.value.error}）` : ""} · 调试运行不生成报告`, className: run.value.status === "PASS" ? "pass" : "fail" };
   }
   if (paused.value) {
-    const step = run.value.items.find((item) => item.item_id === debug.value.paused_at);
-    return { text: `已暂停：${step ? step.name : debug.value.paused_at}（${debug.value.mode === "step" ? "单步模式" : "断点"}）`, className: "paused" };
+    return { text: `已暂停：${pausedName.value}（${debug.value.mode === "step" ? "单步模式" : "断点"}）`, className: "paused" };
   }
   return { text: "运行中…", className: "" };
 });
@@ -96,8 +132,7 @@ const banner = computed(() => {
 /** 变量快照的含义随调试阶段变化：暂停时是该测试项执行前的值，执行后立即刷新为执行后的值。 */
 const variablesTitle = computed(() => {
   if (paused.value) {
-    const step = run.value?.items.find((item) => item.item_id === debug.value.paused_at);
-    return `变量快照（即将执行「${step ? step.name : debug.value.paused_at}」· 以下是执行前的值）`;
+    return `变量快照（即将执行「${pausedName.value}」· 以下是执行前的值）`;
   }
   if (run.value?.status === "RUNNING") return "变量快照（最近一个测试项执行后）";
   return "变量快照（最后一个测试项执行后）";
@@ -235,17 +270,22 @@ onUnmounted(() => {
     </div>
 
     <div v-if="!inSession" class="debug-setup">
-      <p class="debug-tip">调试以当前<b>已保存</b>的流程版本运行：不生成报告、不计复测次数。勾选断点测试项；开始后流程先停在第一个测试项前，用「单步 / 继续 / 中止」控制执行。</p>
+      <p class="debug-tip">调试以当前<b>已保存</b>的流程版本运行：不生成报告、不计复测次数。勾选断点测试项；开始后流程先停在第一个测试项前，用「单步 / 继续 / 中止」控制执行。v2 控制流里嵌套在条件/循环/分支中的测试项同样可以设断点。</p>
       <p class="debug-tip">想看某个变量的值：在测试项里加一个「打印变量」动作，填 ${变量名}，放在断言<b>之前</b>。执行时结果会显示在“打印输出”里；全部变量在“变量快照”里查看。</p>
       <div class="field"><label for="debug-sn">调试 SN</label><input id="debug-sn" v-model="sn" placeholder="DEBUG-001" maxlength="128"></div>
       <div class="debug-breakpoints">
         <label>断点测试项（在执行到该项前暂停）</label>
         <div class="debug-breakpoint-list">
-          <label v-for="step in draft?.steps || []" :key="step.id" class="debug-breakpoint-item">
-            <input v-model="breakpoints" type="checkbox" :value="step.id">
-            <span class="debug-bp-dot" />{{ step.name }}<small>{{ step.id }}</small>
+          <label
+            v-for="node in testNodes"
+            :key="node.id"
+            class="debug-breakpoint-item"
+            :style="{ paddingLeft: `${8 + node.depth * 14}px` }"
+          >
+            <input v-model="breakpoints" type="checkbox" :value="node.id">
+            <span class="debug-bp-dot" />{{ node.name }}<small>{{ node.scope }} · {{ node.id }}</small>
           </label>
-          <p v-if="!(draft?.steps || []).length" class="empty-row">流程中没有测试项</p>
+          <p v-if="!testNodes.length" class="empty-row">流程中没有测试项</p>
         </div>
       </div>
       <div class="form-actions">
@@ -257,8 +297,8 @@ onUnmounted(() => {
     <div v-else class="debug-session">
       <div class="debug-banner" :class="banner.className">{{ banner.text }}</div>
       <ol class="debug-steps">
-        <li v-for="item in run?.items || []" :key="item.item_id" :class="{ paused: item.item_id === debug.paused_at && paused }">
-          <span class="debug-bp-dot" :class="{ on: debug.breakpoints?.includes(item.item_id || '') }" />
+        <li v-for="item in run?.items || []" :key="item.item_id" :class="{ paused: paused && isPausedItem(item) }">
+          <span class="debug-bp-dot" :class="{ on: isBreakpoint(item) }" />
           <div class="debug-step-body">
             <div class="debug-step-head">
               <span class="debug-step-name">{{ item.name }}</span>
@@ -286,6 +326,17 @@ onUnmounted(() => {
               <summary class="text-button">完整数据（实际值 / 期望值 / 断言）</summary>
               <pre class="code-view">{{ itemDetail(item) }}</pre>
             </details>
+          </div>
+        </li>
+        <!-- v2 控制流在执行测试项时才登记明细：起步即暂停/循环下一轮时列表里还没有这一行，补一行“即将执行” -->
+        <li v-if="paused && !pausedItem" class="paused debug-step-pending">
+          <span class="debug-bp-dot on" />
+          <div class="debug-step-body">
+            <div class="debug-step-head">
+              <span class="debug-step-name">{{ pausedName }}</span>
+              <StatusBadge status="PENDING" />
+            </div>
+            <p class="debug-step-message">即将执行（暂停在{{ debug.mode === "step" ? "单步" : "断点" }}）</p>
           </div>
         </li>
       </ol>

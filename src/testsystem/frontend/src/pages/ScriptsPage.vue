@@ -13,6 +13,7 @@ import DebugModal from "../components/DebugModal.vue";
 import ScriptImportModal from "../components/ScriptImportModal.vue";
 import { loadCommItems } from "../stores/commItems";
 import { confirmDialog } from "../stores/confirm";
+import { modalStack } from "../stores/modals";
 import { data, loadFlasherProfiles, loadFirmware, loadMasterData, loadScripts } from "../stores/data";
 import { toast } from "../stores/toast";
 
@@ -46,9 +47,12 @@ const importOpen = ref(false);
 // 保存防串写等需要精确对比的场景仍在那一刻单独 stringify。
 const draftRevision = ref(0);
 const savedRevision = ref(0);
+/** 已保存草稿的引用：撤销/重做回到这个引用时内容与已保存版本一致，不应再显示“未保存”。 */
+let savedSnapshot: any = null;
 /** JSON 编辑器里有还没解析回草稿的输入（防抖窗口内或 JSON 非法）：也算未保存，离开前要拦。 */
 const jsonDirty = ref(false);
-const isDirty = computed(() => !!draft.value && (draftRevision.value !== savedRevision.value || jsonDirty.value));
+const isDirty = computed(() => !!draft.value
+  && ((draft.value !== savedSnapshot && draftRevision.value !== savedRevision.value) || jsonDirty.value));
 
 watch(draft, () => {
   draftRevision.value += 1;
@@ -57,7 +61,90 @@ watch(draft, () => {
 /** 保存/打开/新建成功后调用：当前修订视为已保存基线。 */
 function markSaved() {
   savedRevision.value = draftRevision.value;
+  savedSnapshot = draft.value;
   jsonDirty.value = false;
+}
+
+// ---------- 撤销 / 重做（草稿级历史） ----------
+// 历史保存的是草稿引用：编辑器全部走不可变更新（setAt/updateNode 逐层浅拷贝），
+// 旧引用不会被后续编辑改掉，存引用比每次 JSON 深拷贝便宜得多。
+// 连续输入按 400ms 合并为一步，避免一个字符一条撤销记录。
+const HISTORY_LIMIT = 100;
+const undoStack = ref<any[]>([]);
+const redoStack = ref<any[]>([]);
+/** 当前输入“爆发”开始前的草稿：合并窗口结束后才压入撤销栈。 */
+const pendingHistory = ref<any>(null);
+let historyTimer: ReturnType<typeof setTimeout> | null = null;
+/** 静默替换草稿（打开/保存/撤销本身）不应再生成历史记录。 */
+let applyingHistory = false;
+
+function clearHistory() {
+  undoStack.value = [];
+  redoStack.value = [];
+  pendingHistory.value = null;
+  if (historyTimer) {
+    clearTimeout(historyTimer);
+    historyTimer = null;
+  }
+}
+
+function pushHistory(snapshot: any) {
+  if (snapshot === undefined || snapshot === null) return;
+  const next = [...undoStack.value, snapshot];
+  undoStack.value = next.length > HISTORY_LIMIT ? next.slice(next.length - HISTORY_LIMIT) : next;
+}
+
+function flushHistory() {
+  if (historyTimer) {
+    clearTimeout(historyTimer);
+    historyTimer = null;
+  }
+  if (pendingHistory.value !== null) {
+    pushHistory(pendingHistory.value);
+    pendingHistory.value = null;
+  }
+}
+
+/** 打开流程 / 保存回写 / 撤销重做时替换草稿：不产生新的撤销记录。 */
+function replaceDraftSilently(next: any) {
+  applyingHistory = true;
+  draft.value = next;
+  applyingHistory = false;
+}
+
+watch(draft, (_next, previous) => {
+  if (applyingHistory) return;
+  redoStack.value = [];
+  if (pendingHistory.value === null) pendingHistory.value = previous ?? null;
+  if (historyTimer) clearTimeout(historyTimer);
+  historyTimer = setTimeout(() => {
+    historyTimer = null;
+    flushHistory();
+  }, 400);
+}, { flush: "sync" });
+
+const canUndo = computed(() => !!draft.value && mode.value !== "json" && !jsonDirty.value
+  && (undoStack.value.length > 0 || pendingHistory.value !== null));
+const canRedo = computed(() => !!draft.value && mode.value !== "json" && !jsonDirty.value && redoStack.value.length > 0);
+
+function undoDraft() {
+  if (!canUndo.value) return;
+  flushHistory();
+  const previous = undoStack.value[undoStack.value.length - 1];
+  if (previous === undefined) return;
+  undoStack.value = undoStack.value.slice(0, -1);
+  redoStack.value = [...redoStack.value, draft.value];
+  replaceDraftSilently(previous);
+}
+
+function redoDraft() {
+  if (!canRedo.value) return;
+  flushHistory();
+  const next = redoStack.value[redoStack.value.length - 1];
+  if (next === undefined) return;
+  redoStack.value = redoStack.value.slice(0, -1);
+  pushHistory(draft.value);
+  replaceDraftSilently(next);
 }
 
 /** 有未保存更改时先确认；返回是否可以继续切换/新建/离开本页。 */
@@ -81,20 +168,22 @@ function onBeforeUnload(event: BeforeUnloadEvent) {
   event.returnValue = "";
 }
 
-/** 步骤式（v1）流程：直接编辑测试项保持 v1（可单步调试），引入控制节点才升级 v2。 */
+/** 步骤式（v1）流程：直接编辑测试项保持 v1，引入控制节点才升级 v2。 */
 const isV1 = computed(() => !!draft.value && Number(draft.value.schema_version || 1) === 1);
 
-// 默认编辑方式跟随流程格式：步骤式用步骤列表，控制流用大纲树；用户手动切的模式在同一格式内保持。
+// 默认编辑方式跟随流程格式：步骤式用步骤列表，控制流用大纲树。
+// 列表模式对 v2 也开放（顶层节点可编辑，控制节点引导去大纲），所以只决定“默认”打开哪个，
+// 用户手动选过模式（列表/大纲/JSON）之后，切到另一条流程时不再强行拉回默认。
 // 不能只 watch(isV1)：刷新后先加载 v2 流程时 isV1 一直是 false，watch 不触发，mode 会停在初始的列表。
-const outlinePicked = ref(false);
+const modePicked = ref(false);
 watch(draftId, () => {
-  if (!draft.value) return;
-  if (isV1.value && !outlinePicked.value) mode.value = "list";
-  // 只在“列表”不适合 v2 时切走；用户正在 JSON 里看 v2 流程时不要把他踢回大纲
-  else if (!isV1.value && mode.value === "list") mode.value = "outline";
+  if (!draft.value || modePicked.value) return;
+  mode.value = isV1.value ? "list" : "outline";
 });
 watch(isV1, (v1) => {
-  if (v1 && mode.value === "outline" && !outlinePicked.value) mode.value = "list";
+  // v1 引入控制节点升级成 v2（或 JSON 里改回 v1）时跟随格式切换默认模式；用户选过就尊重用户
+  if (modePicked.value) return;
+  if (v1 && mode.value === "outline") mode.value = "list";
   if (!v1 && mode.value === "list") mode.value = "outline";
 });
 /** 用户主动选过模式（大纲/JSON/列表）：切到另一条流程时不再强行拉回默认。 */
@@ -110,7 +199,7 @@ async function pickMode(next: "list" | "outline" | "json") {
     if (!ok) return;
     jsonDirty.value = false;
   }
-  outlinePicked.value = next !== "list";
+  modePicked.value = true;
   mode.value = next;
 }
 
@@ -234,6 +323,7 @@ async function openScript(scriptId: number) {
   draft.value = clone(script.definition);
   draftKey.value += 1;
   validation.value = null;
+  clearHistory();
   markSaved();
 }
 
@@ -257,6 +347,7 @@ async function createNewScript(productCode = "") {
   draft.value = newScriptDraft(productCode);
   draftKey.value += 1;
   validation.value = null;
+  clearHistory();
   markSaved();
 }
 
@@ -265,10 +356,12 @@ async function duplicateScript(script: ScriptInfo) {
   if (!(await confirmDiscard())) return;
   draftId.value = null;
   draftVersion.value = null;
-  draft.value = clone(script.definition);
-  draft.value.name = `${script.name}（副本）`;
+  const copy = clone(script.definition);
+  copy.name = `${script.name}（副本）`;
+  draft.value = copy;
   draftKey.value += 1;
   validation.value = null;
+  clearHistory();
   savedRevision.value = -1; // 副本尚未落库，立即视为未保存更改
   toast("已复制为新草稿，保存后生效", "success");
 }
@@ -310,10 +403,12 @@ async function deleteScript(script: ScriptInfo) {
       draftId.value = null;
       draftVersion.value = 0;
       draft.value = null;
+      clearHistory();
       if (data.scripts.length) openScript(data.scripts[0].id);
       else {
         draft.value = newScriptDraft();
         draftKey.value += 1;
+        clearHistory();
         markSaved();
       }
     }
@@ -325,14 +420,17 @@ async function deleteScript(script: ScriptInfo) {
 // ---------- 元信息字段 ----------
 
 function onMetaInput(key: string, event: Event) {
+  if (!draft.value) return;
   const value = (event.target as HTMLInputElement).value;
+  // 不可变替换：撤销历史保存的是草稿引用，原地改字段会把历史里的旧状态一起改掉
+  const next = { ...draft.value };
   if (key === "max_retests") {
-    if (value === "") delete draft.value.max_retests;
-    else draft.value.max_retests = Number(value);
+    if (value === "") delete next.max_retests;
+    else next.max_retests = Number(value);
   } else {
-    draft.value[key] = value;
+    next[key] = value;
   }
-  draftRevision.value += 1; // 原地修改不替换 draft 引用，手动递增修订号
+  draft.value = next;
 }
 
 /** 主数据下拉选项：启用行 + 当前值兜底（已停用/不在主数据时保留并标注）。 */
@@ -397,7 +495,7 @@ async function saveScript() {
     draftVersion.value = saved.version;
     if (JSON.stringify(draft.value) === submitted) {
       // 保存往返期间草稿没有被继续编辑：用服务端规范化结果覆盖并清除脏标记
-      draft.value = clone(saved.definition);
+      replaceDraftSilently(clone(saved.definition));
       markSaved();
       toast(`流程已保存为 v${saved.version}`, "success");
     } else {
@@ -455,6 +553,7 @@ async function onImported(script: ScriptInfo) {
   draft.value = clone(script.definition);
   draftVersion.value = script.version;
   validation.value = null;
+  clearHistory();
   markSaved();
 }
 
@@ -475,6 +574,7 @@ async function onScriptsChanged() {
   draft.value = clone(current.definition);
   draftVersion.value = current.version;
   validation.value = null;
+  clearHistory();
   markSaved();
 }
 
@@ -483,7 +583,6 @@ async function onScriptsChanged() {
 function openDebug() {
   if (!draft.value) return toast("请先从流程库打开一个流程", "error");
   if (!draftId.value) return toast("请先保存流程，再开始调试", "error");
-  if (Number(draft.value.schema_version || 1) !== 1) return toast("单步调试暂仅支持步骤式（v1）流程", "error");
   debugOpen.value = true;
 }
 
@@ -549,6 +648,7 @@ onMounted(async () => {
   if (!draft.value) {
     draft.value = newScriptDraft();
     draftKey.value += 1;
+    clearHistory();
     markSaved();
   }
   expandDraftGroup();
@@ -558,11 +658,26 @@ onUnmounted(() => {
   window.removeEventListener("beforeunload", onBeforeUnload);
 });
 
-/** Ctrl/Cmd+S 快捷保存（编辑器内任意焦点生效）。 */
+/** Ctrl/Cmd+S 保存、Ctrl/Cmd+Z 撤销、Ctrl/Cmd+Shift+Z / Ctrl+Y 重做（编辑器内任意焦点生效）。 */
 function onSaveShortcut(event: KeyboardEvent) {
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+  if (!(event.ctrlKey || event.metaKey) || modalStack.length > 0) return;
+  const key = event.key.toLowerCase();
+  if (key === "s") {
     event.preventDefault();
     if (draft.value) saveScript();
+    return;
+  }
+  // JSON 模式交给 CodeMirror 自己的撤销历史；输入框里保留原生文本撤销
+  if (mode.value === "json") return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+  if (key === "z") {
+    event.preventDefault();
+    if (event.shiftKey) redoDraft();
+    else undoDraft();
+  } else if (key === "y") {
+    event.preventDefault();
+    redoDraft();
   }
 }
 </script>
@@ -661,13 +776,17 @@ function onSaveShortcut(event: KeyboardEvent) {
             <div class="editor-head-row">
               <input class="editor-title" :value="draft.name || ''" placeholder="流程名称" spellcheck="false" @input="onMetaInput('name', $event)">
               <div class="head-actions">
+                <div class="history-actions">
+                  <button class="btn btn-ghost btn-small" type="button" title="撤销（Ctrl+Z）" aria-label="撤销" :disabled="!canUndo" @click="undoDraft">↶</button>
+                  <button class="btn btn-ghost btn-small" type="button" title="重做（Ctrl+Shift+Z / Ctrl+Y）" aria-label="重做" :disabled="!canRedo" @click="redoDraft">↷</button>
+                </div>
                 <div class="mode-switch">
-                  <button :class="{ active: mode === 'list' }" :disabled="!isV1" title="步骤列表：仅步骤式（v1）流程可用" @click="pickMode('list')">列表</button>
+                  <button :class="{ active: mode === 'list' }" title="步骤列表：v1 逐条编辑测试项；v2 列出顶层节点，控制节点请到大纲编辑" @click="pickMode('list')">列表</button>
                   <button :class="{ active: mode === 'outline' }" @click="pickMode('outline')">大纲</button>
                   <button :class="{ active: mode === 'json' }" @click="pickMode('json')">JSON</button>
                 </div>
                 <button class="btn btn-ghost btn-small" type="button" @click="validateScript()">编译校验</button>
-                <button class="btn btn-ghost btn-small" type="button" title="仅支持 v1 步骤式流程" @click="openDebug">单步调试</button>
+                <button class="btn btn-ghost btn-small" type="button" title="对已保存版本单步调试（v1/v2 均支持）" @click="openDebug">单步调试</button>
                 <button class="btn btn-primary btn-small" type="button" title="Ctrl+S" :class="{ 'btn-attention': isDirty }" :disabled="saving" @click="saveScript">
                   保存新版本<kbd>Ctrl S</kbd>
                 </button>
@@ -712,8 +831,8 @@ function onSaveShortcut(event: KeyboardEvent) {
           </div>
 
           <div class="editor-body">
-            <!-- 兜底：mode 残留在 list 但流程已不是 v1 时回退到大纲（列表只对步骤式有意义） -->
-            <StepListEditor v-if="mode === 'list' && isV1" :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" />
+            <!-- 列表模式：v1 逐条编辑；v2 列出顶层节点（测试项可编辑，控制节点引导去大纲） -->
+            <StepListEditor v-if="mode === 'list'" :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" @open-outline="pickMode('outline')" />
             <JsonFlowEditor v-else-if="mode === 'json'" :key="draftId ?? 'new'" :draft="draft" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
             <OutlineEditor v-else :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" />
           </div>
@@ -849,6 +968,10 @@ function onSaveShortcut(event: KeyboardEvent) {
 .editor-title:hover { border-color: var(--border); background: var(--surface-2); }
 .editor-title:focus { border-color: var(--primary); background: var(--input-bg); outline: none; }
 .head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+/* 撤销 / 重做：两个紧凑图标按钮，紧挨模式切换 */
+.history-actions { display: flex; gap: 1px; }
+.history-actions .btn { padding: 4px 8px; font-size: 13px; line-height: 1; }
+.history-actions .btn:disabled { opacity: .3; pointer-events: none; }
 .head-actions .btn kbd { margin-left: 6px; opacity: .75; font-size: 9.5px; }
 .head-actions .btn-primary { margin-left: 4px; }
 /* 有未保存更改时保存按钮带一圈琥珀色描边 */

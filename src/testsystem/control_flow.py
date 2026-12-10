@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from typing import Any, TYPE_CHECKING
 
-from .executor import RunAborted, StepFailure, _assert, _text
+from .executor import DebugAborted, RunAborted, StepFailure, _assert, _safe_snapshot, _text
 from .protocols import BaseProtocol, ProtocolError
 from .utils import json_dumps, render_template, resolve_value, utc_now
 
@@ -123,6 +123,12 @@ class ControlFlowRunner:
         路径（path）作为 item_id 保证循环/子流程中同一节点每次出现都有独立记录；
         循环内的迭代次数会拼进显示名（“第 N 次”）。
         """
+        # 单步调试检查点：调试运行时在测试项真正开始前暂停（断点按节点 ID 匹配，
+        # 循环/子流程里同一个节点每次执行都会命中）。测试项在执行时才登记，
+        # 所以起步即暂停时运行详情里还没有这一项，调试弹窗用 paused_at 反查流程定义显示下一步。
+        session = self.service.debug_sessions.get(self.run["id"])
+        if session is not None:
+            self.service._debug_checkpoint(session, self.run["id"], step, context)
         sequence = self._next_sequence()
         iteration = context.get("iteration")
         item_name = step["name"] if iteration is None else f"{step['name']}（第 {iteration} 次）"
@@ -200,6 +206,10 @@ class ControlFlowRunner:
                 path,
             ),
         )
+        if session is not None:
+            # 调试：测试项执行后刷新变量快照并累计打印输出，和 v1 执行器同一套展示语义
+            session.variables = _safe_snapshot(context)
+            session.prints.extend({**entry, "step": step["name"]} for entry in item_prints)
         return final_status == "PASS"
 
     def _evaluate(
@@ -313,8 +323,8 @@ class ControlFlowRunner:
                 branch = futures[future]
                 try:
                     results.append(future.result())
-                except RunAborted:
-                    # 操作员终止：不折算成单个分支的失败，直接中断整个运行
+                except (RunAborted, DebugAborted):
+                    # 操作员终止/调试中止：不折算成单个分支的失败，直接中断整个运行
                     raise
                 except Exception as exc:
                     results.append({"id": branch["id"], "success": False, "error": str(exc), "context": {}})

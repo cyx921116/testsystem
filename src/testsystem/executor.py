@@ -91,6 +91,9 @@ class _DebugSession:
     暂停时保存变量快照供前端展示，命令由 API 线程写入后 event 唤醒执行线程。
     变量快照在每个测试项执行后也会刷新（断言失败时才能看到执行后的值）；
     prints 累计“打印变量”动作的输出，随调试状态返回给弹窗。
+
+    v2 控制流的并行分支会在线程里各自走到检查点：pause_gate 串行化暂停，
+    同一时刻只让一个测试项停在暂停点上（否则多条分支同时等待同一个命令事件会互相卡死）。
     """
 
     def __init__(self, breakpoints: list[str]):
@@ -102,6 +105,9 @@ class _DebugSession:
         self.paused_at: str | None = None
         self.variables: dict[str, Any] = {}
         self.prints: list[dict[str, Any]] = []
+        # 调试被中止后置位：排在 pause_gate 后面的分支检查点看到它就直接退出，不再停住等命令
+        self.aborted = False
+        self.pause_gate = threading.Lock()
 
 
 def _safe_snapshot(context: dict[str, Any]) -> dict[str, Any]:
@@ -419,7 +425,7 @@ class TestExecutor:
         # MES 自动上传用独立线程池：上传慢（超时最长 120 秒）时不能占住执行线程，
         # 否则下一台产品已创建运行却一直 PENDING，产线节拍被 MES 网络质量拖慢
         self.upload_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mes-upload")
-        # 进行中的调试会话（run_id → 会话）；仅 v1 步骤式流程支持
+        # 进行中的调试会话（run_id → 会话）；v1 步骤式与 v2 控制流都支持
         self.debug_sessions: dict[str, _DebugSession] = {}
         # 已结束的调试运行的最终状态（run_id → 状态字典），调试结束后弹窗仍可查看变量与打印输出
         self.debug_history: dict[str, dict[str, Any]] = {}
@@ -530,24 +536,39 @@ class TestExecutor:
                 del self.debug_history[next(iter(self.debug_history))]
 
     def _debug_checkpoint(self, session: _DebugSession, run_id: str, step: dict[str, Any], context: dict[str, Any]) -> None:
-        """测试项执行前的调试检查点：命中断点或单步模式时暂停，等待调试命令。"""
+        """测试项执行前的调试检查点：命中断点或单步模式时暂停，等待调试命令。
+
+        v1 在主线程顺序执行；v2 的并行分支会在各自线程里调用这里，所以暂停阶段用
+        session.pause_gate 串行化：同一时刻只有一个测试项等在暂停点上。后来的分支在门内
+        重新判断模式/断点——上一条命令是“继续”时直接放行，不会被已经过去的暂停点二次卡住。
+        """
         if session.mode != "step" and step["id"] not in session.breakpoints:
             return
-        session.paused_at = step["id"]
-        session.variables = _safe_snapshot(context)
-        self.db.execute("UPDATE test_runs SET current_item = ? WHERE id = ?", (step["id"], run_id))
-        session.event.wait()
-        # 取命令、清事件、解除暂停三步在锁内一次做完（与 debug_command 同一把锁）。
-        # 接口线程是看到“暂停中”才受理命令并置起事件的：这三步要是不加锁，一条命令可能在执行线程
-        # 读完旧命令之后、清事件之前被受理，它置起的事件随即被清掉——接口返回“已受理”，命令却永远不被执行，
-        # 运行就停在下一个测试项再也不动。
-        with self._debug_lock:
-            session.paused_at = None
-            command, session.command = session.command, None
-            session.event.clear()
-        if command == "stop":
-            raise DebugAborted("调试已手动中止")
-        session.mode = "step" if command == "step" else "continue"
+        with session.pause_gate:
+            if session.aborted:
+                raise DebugAborted("调试已手动中止")
+            # 等门期间上一条命令可能已经把模式切到继续、或断点已不再命中：重新判断
+            if session.mode != "step" and step["id"] not in session.breakpoints:
+                return
+            session.paused_at = step["id"]
+            session.variables = _safe_snapshot(context)
+            self.db.execute("UPDATE test_runs SET current_item = ? WHERE id = ?", (step["id"], run_id))
+            session.event.wait()
+            # 取命令、清事件、解除暂停三步在锁内一次做完（与 debug_command 同一把锁）。
+            # 接口线程是看到“暂停中”才受理命令并置起事件的：这三步要是不加锁，一条命令可能在执行线程
+            # 读完旧命令之后、清事件之前被受理，它置起的事件随即被清掉——接口返回“已受理”，命令却永远不被执行，
+            # 运行就停在下一个测试项再也不动。
+            with self._debug_lock:
+                session.paused_at = None
+                command, session.command = session.command, None
+                session.event.clear()
+            if command == "stop":
+                session.aborted = True
+                # v2 并行分支可能正停在人工确认/输入弹窗上：调试中止时一并终止，
+                # 否则执行线程收尾要等它，运行会一直挂到交互超时。
+                self._abort_interactions(run_id)
+                raise DebugAborted("调试已手动中止")
+            session.mode = "step" if command == "step" else "continue"
 
     # ---- 人工交互（confirm/input 动作）：运行暂停，等员工在页面上确认或输入 ----
 
@@ -1343,9 +1364,11 @@ class TestExecutor:
             passed = sum(item["status"] == "PASS" for item in items)
             failed = len(items) - passed
             status = "PASS" if failed == 0 and items and not run["error"] else "FAIL"
-            if not items and not run["error"]:
+            if not items and not run["error"] and not run["debug"]:
                 # 合法的“按条件全部跳过”路径也判 FAIL：但要让人看得出“什么都没执行”，
-                # 而不是对着一列空明细和一份失败报告猜原因
+                # 而不是对着一列空明细和一份失败报告猜原因。
+                # 调试运行除外：v2 的测试项在执行时才登记，起步即暂停就中止时本来就没有测试项，
+                # 这不是流程配置问题，不该盖一条误导性的错误信息。
                 connection.execute(
                     "UPDATE test_runs SET error = ? WHERE id = ?",
                     ("没有执行任何测试项（流程条件未满足或流程为空），请检查流程配置", run_id),

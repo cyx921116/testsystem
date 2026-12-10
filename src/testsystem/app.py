@@ -2290,14 +2290,13 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     definition = json.loads(script["definition_json"])
     debug_breakpoints: list[str] | None = None
     if payload.debug is not None:
-        # 单步调试：需流程编排功能、仅 v1 步骤式流程；调试运行不生成报告、不计复测次数
+        # 单步调试：需流程编排功能。v1 步骤式与 v2 控制流都支持（v2 在测试节点执行前暂停）；
+        # 调试运行不生成报告、不计复测次数
         if "scripts" not in request.state.user["features"]:
             raise HTTPException(403, "单步调试需要流程编排功能权限")
-        if definition.get("schema_version", 1) != 1:
-            raise HTTPException(422, "单步调试暂仅支持步骤式（v1）流程")
         raw_breakpoints = payload.debug.get("breakpoints", [])
         if not isinstance(raw_breakpoints, list):
-            raise HTTPException(422, "debug.breakpoints 必须是步骤 ID 列表")
+            raise HTTPException(422, "debug.breakpoints 必须是节点 ID 列表")
         debug_breakpoints = [str(item) for item in raw_breakpoints]
     elif request.state.user["role"] != "admin" and "production" not in request.state.user["features"]:
         # “流程编排”权限不含正式测试：只分配了流程编排的账号不能消耗 SN、生成正式报告、占工位

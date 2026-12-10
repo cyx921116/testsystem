@@ -1,25 +1,61 @@
 <script setup lang="ts">
 /**
- * 步骤列表编辑模式（v1 步骤式流程）：以卡片列表逐条编辑测试项与动作。
+ * 步骤列表编辑模式：以卡片列表逐条编辑测试项与动作。
+ * v1 步骤式流程全部步骤都是测试项；v2 控制流也允许用列表看顶层节点：
+ * 测试项照常展开编辑，控制节点（条件/并行/循环/子任务）只显示摘要并引导到大纲编辑。
  * 每行默认只显示摘要（序号 / 名称 / 协议 / 动作数），点开就地编辑字段与动作——
  * 长流程先看全貌，需要时再展开；「展开全部 / 收起全部」一次控制。
- * 与大纲、JSON 共享同一份草稿，所有编辑为不可变更新，保持 v1（可单步调试）。
+ * 与大纲、JSON 共享同一份草稿，所有编辑为不可变更新；v1 流程的编辑保持 v1（可单步调试）。
  */
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { protocolLabel, protocolLabels, protocolTypes } from "../lib/constants";
-import { actionLabels } from "./types";
-import type { Action, FlowNode } from "./types";
-import { createAction, createNode, insertAction, insertNode, moveStep, removeAction, removeStep, updateNode } from "./model";
+import { actionLabels, nodeLabels } from "./types";
+import type { Action, FlowNode, NodeType } from "./types";
+import { clone, createAction, createNode, duplicateFlowNode, insertActionAt, insertNode, moveStep, removeAction, removeStep, updateNode } from "./model";
 import ActionFields from "./ActionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
 import TypeAdder from "./TypeAdder.vue";
 import { actionTitle, actionSummary } from "./actionText";
 
 const props = defineProps<{ draft: any; flowKey?: number | null }>();
-const emit = defineEmits<{ change: [draft: any] }>();
+const emit = defineEmits<{ change: [draft: any]; openOutline: [] }>();
 
 const steps = computed<any[]>(() => props.draft?.steps || []);
 const protocolOptions = protocolTypes;
+const isV1 = computed(() => Number(props.draft?.schema_version || 1) === 1);
+
+/** 节点类型：v1 步骤没有 type 字段，按测试项处理。 */
+function nodeTypeOf(step: any): NodeType {
+  return (step?.type || "test") as NodeType;
+}
+
+function isTestNode(step: any): boolean {
+  return nodeTypeOf(step) === "test";
+}
+
+/** 控制节点的一行摘要（测试项详情在大纲/Inspector 里编辑，这里只提示结构）。 */
+function controlSummary(step: any): string {
+  switch (nodeTypeOf(step)) {
+    case "condition":
+      return `TRUE ${(step.then || []).length} · FALSE ${(step.else || []).length}`;
+    case "parallel":
+      return `${(step.branches || []).length} 路并行`;
+    case "loop":
+      return step.mode === "count" ? `固定 ${step.count} 次` : `WHILE · 上限 ${step.max_iterations}`;
+    case "subflow":
+      return `调用 ${step.subflow || "?"}`;
+    default:
+      return "";
+  }
+}
+
+/** 可以展开编辑的测试项下标：控制节点没有卡片表单，展开全部时跳过。 */
+const expandableIndexes = computed(() =>
+  steps.value.reduce<number[]>((indexes, step, index) => {
+    if (isTestNode(step)) indexes.push(index);
+    return indexes;
+  }, []),
+);
 
 /** 展开了编辑表单的步骤序号：默认全部收起，列表先给人全貌；换流程时复位。 */
 const expanded = ref<Set<number>>(new Set());
@@ -51,7 +87,12 @@ function toggle(index: number) {
   expanded.value = next;
 }
 
-const canExpand = computed(() => steps.value.length > 0);
+const canExpand = computed(() => expandableIndexes.value.length > 0);
+
+/** 控制节点没有列表内表单：点击行直接切到大纲继续编辑。 */
+function openOutline() {
+  emit("openOutline");
+}
 
 /**
  * 展开全部：一次创建 63 张卡片（500+ 输入框）会有一帧 200ms 左右的长任务，
@@ -67,15 +108,15 @@ function stopExpand() {
 
 function expandAll() {
   stopExpand();
-  const total = steps.value.length;
+  const targets = expandableIndexes.value;
   const next = new Set(expanded.value);
-  let index = 0;
+  let cursor = 0;
   const grow = () => {
     expandFrame = 0;
-    const end = Math.min(index + 4, total);
-    for (; index < end; index += 1) next.add(index);
+    const end = Math.min(cursor + 4, targets.length);
+    for (; cursor < end; cursor += 1) next.add(targets[cursor]);
     expanded.value = new Set(next);
-    if (index < total) expandFrame = requestAnimationFrame(grow);
+    if (cursor < targets.length) expandFrame = requestAnimationFrame(grow);
   };
   grow();
 }
@@ -120,8 +161,22 @@ function updateAction(si: number, ai: number, updated: Action) {
 function addAction(si: number, type: string) {
   const protocol = props.draft.steps?.[si]?.protocol;
   const index = (props.draft.steps?.[si]?.actions || []).length;
-  emit("change", insertAction(props.draft, si, createAction(type, protocol)));
-  activeAction.value = { step: si, action: index };
+  addActionAt(si, index, type, protocol);
+}
+
+/** 在动作序列的指定位置插入动作（动作之间的插入线用）。 */
+function addActionAt(si: number, ai: number, type: string, protocol?: string) {
+  const currentProtocol = protocol ?? props.draft.steps?.[si]?.protocol;
+  emit("change", insertActionAt(props.draft, ["steps", si], createAction(type, currentProtocol), ai));
+  activeAction.value = { step: si, action: ai };
+}
+
+/** 复制动作到原动作下方，并直接展开副本。 */
+function duplicateActionAt(si: number, ai: number) {
+  const action = props.draft.steps?.[si]?.actions?.[ai];
+  if (!action) return;
+  emit("change", insertActionAt(props.draft, ["steps", si], clone(action), ai + 1));
+  activeAction.value = { step: si, action: ai + 1 };
 }
 
 function removeActionAt(si: number, ai: number) {
@@ -146,6 +201,22 @@ function removeStepAt(si: number) {
   activeAction.value = null;
 }
 
+/** 在指定位置插入一个测试项并展开它（步骤卡片之间的插入线用）。 */
+function insertStepAt(index: number) {
+  emit("change", insertNode(props.draft, ["steps"], index, createNode("test")));
+  expanded.value = new Set([index]);
+  activeAction.value = null;
+}
+
+/** 复制节点（容器节点连分支一起递归复制），插到原节点下方并展开。 */
+function duplicateStep(si: number) {
+  const step = steps.value[si];
+  if (!step) return;
+  emit("change", insertNode(props.draft, ["steps"], si + 1, duplicateFlowNode(step)));
+  expanded.value = new Set([si + 1]);
+  activeAction.value = null;
+}
+
 onBeforeUnmount(stopExpand);
 
 /** 在末尾添加一个测试项并直接展开它。 */
@@ -166,35 +237,44 @@ function actionsOf(step: any): any[] {
       <button type="button" class="step-add" @click="addStep">＋ 添加测试项</button>
       <button type="button" class="step-link" :disabled="!canExpand" @click="expandAll">展开全部</button>
       <button type="button" class="step-link" :disabled="!expanded.size" @click="collapseAll">收起全部</button>
-      <span class="steps-hint">步骤式流程按顺序执行；点一行展开字段与动作</span>
+      <span class="steps-hint">{{ isV1 ? "步骤式流程按顺序执行；点一行展开字段与动作" : "v2 控制流：这里列出顶层节点；控制节点请到大纲编辑" }}</span>
     </div>
 
     <div class="steps-list">
-      <section
-        v-for="(step, si) in steps"
-        :key="si"
-        v-memo="[step, expanded.has(si), editingActionOf(si), si, steps.length]"
-        class="step-item"
-        :class="{ open: expanded.has(si) }"
-      >
-        <div class="step-summary" @click="toggle(si)">
+      <template v-for="(step, si) in steps" :key="`step-${si}`">
+        <!-- 步骤间插入线：点击在该位置插入测试项 -->
+        <div v-if="si === 0" class="step-insert">
+          <button type="button" title="在此插入测试项" @click="insertStepAt(0)">＋</button>
+          <span class="step-insert-line" />
+        </div>
+        <section
+          v-memo="[step, expanded.has(si), editingActionOf(si), si, steps.length]"
+          class="step-item"
+          :class="{ open: expanded.has(si) && isTestNode(step), control: !isTestNode(step) }"
+        >
+        <div class="step-summary" @click="isTestNode(step) ? toggle(si) : openOutline()">
           <button
+            v-if="isTestNode(step)"
             type="button"
             class="step-caret"
             :title="expanded.has(si) ? '收起' : '展开编辑'"
             @click.stop="toggle(si)"
           >{{ expanded.has(si) ? "▾" : "▸" }}</button>
+          <span v-else class="step-caret step-caret-leaf" title="控制节点在大纲模式编辑">◆</span>
           <span class="step-number">{{ si + 1 }}</span>
           <strong>{{ step.name || "（未命名）" }}</strong>
-          <span class="step-meta" :title="protocolLabel(step.protocol)">{{ actionsOf(step).length }} 动作</span>
+          <span v-if="!isTestNode(step)" class="step-type-chip">{{ nodeLabels[nodeTypeOf(step)] }}</span>
+          <span v-if="isTestNode(step)" class="step-meta" :title="protocolLabel(step.protocol)">{{ actionsOf(step).length }} 动作</span>
+          <span v-else class="step-meta control-summary">{{ controlSummary(step) }} · 在大纲编辑</span>
           <div class="step-order" @click.stop>
             <button type="button" title="上移" :disabled="si === 0" @click="move(si, -1)">↑</button>
             <button type="button" title="下移" :disabled="si === steps.length - 1" @click="move(si, 1)">↓</button>
-            <button type="button" class="danger" title="删除测试项" @click="removeStepAt(si)">×</button>
+            <button type="button" title="复制节点（含分支内容）" @click="duplicateStep(si)">⧉</button>
+            <button type="button" class="danger" title="删除节点" @click="removeStepAt(si)">×</button>
           </div>
         </div>
 
-        <div v-if="expanded.has(si)" class="step-body">
+        <div v-if="isTestNode(step) && expanded.has(si)" class="step-body">
           <div class="step-fields">
             <div class="field"><label>步骤 ID</label><input :value="step.id" @input="updateStepField(si, 'id', inputValue($event))"></div>
             <div class="field"><label>测试项名称</label><input :value="step.name" @input="updateStepField(si, 'name', inputValue($event))"></div>
@@ -218,21 +298,32 @@ function actionsOf(step: any): any[] {
           </div>
           <div class="actions-label"><strong>逻辑动作（依次执行）</strong></div>
           <div class="action-list">
-            <div v-for="(action, ai) in actionsOf(step)" :key="ai" class="action-row" :class="{ editing: isEditing(si, ai) }">
-              <div class="action-summary-row" :title="isEditing(si, ai) ? '收起编辑' : '点击编辑这个动作'" @click="activateAction(si, ai)">
-                <span class="action-index">{{ ai + 1 }}</span>
-                <span class="action-type">{{ actionTitle(action) }}</span>
-                <span class="action-text">{{ actionSummary(action) }}</span>
-                <button type="button" class="action-delete" title="删除动作" @click.stop="removeActionAt(si, ai)">×</button>
+            <template v-for="(action, ai) in actionsOf(step)" :key="ai">
+              <div class="action-insert">
+                <TypeAdder :options="actionLabels" label="＋" compact title="在此插入动作" @add="(type) => addActionAt(si, ai, type)" />
               </div>
-              <div v-if="isEditing(si, ai)" class="action-editor">
-                <ActionFields :action="action" :protocol="step.protocol" @change="(updated) => updateAction(si, ai, updated)" />
+              <div class="action-row" :class="{ editing: isEditing(si, ai) }">
+                <div class="action-summary-row" :title="isEditing(si, ai) ? '收起编辑' : '点击编辑这个动作'" @click="activateAction(si, ai)">
+                  <span class="action-index">{{ ai + 1 }}</span>
+                  <span class="action-type">{{ actionTitle(action) }}</span>
+                  <span class="action-text">{{ actionSummary(action) }}</span>
+                  <button type="button" class="action-duplicate" title="复制动作" @click.stop="duplicateActionAt(si, ai)">⧉</button>
+                  <button type="button" class="action-delete" title="删除动作" @click.stop="removeActionAt(si, ai)">×</button>
+                </div>
+                <div v-if="isEditing(si, ai)" class="action-editor">
+                  <ActionFields :action="action" :protocol="step.protocol" @change="(updated) => updateAction(si, ai, updated)" />
+                </div>
               </div>
-            </div>
-            <TypeAdder :options="actionLabels" label="+ 添加动作" @add="(type) => addAction(si, type)" />
+            </template>
+            <TypeAdder :options="actionLabels" label="＋ 添加动作" @add="(type) => addAction(si, type)" />
           </div>
         </div>
-      </section>
+        </section>
+        <div class="step-insert">
+          <button type="button" title="在此插入测试项" @click="insertStepAt(si + 1)">＋</button>
+          <span class="step-insert-line" />
+        </div>
+      </template>
 
       <div v-if="!steps.length" class="steps-empty">尚无测试项，点上方「＋ 添加测试项」开始。</div>
     </div>
@@ -251,6 +342,15 @@ function actionsOf(step: any): any[] {
 .steps-hint { margin-left: auto; color: var(--text-3); font-size: 11px; }
 
 .steps-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 10px 24px; }
+/* 步骤卡片之间的插入线：3px 细条，＋ 浮在边界上，悬停相邻卡片时出现 */
+.step-insert { position: relative; z-index: 2; height: 3px; }
+.step-insert > button { position: absolute; left: 24px; top: -5px; opacity: 0; pointer-events: none; flex: none; display: grid; place-items: center; width: 14px; height: 14px; padding: 0; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); color: var(--text-3); font-size: 10px; line-height: 1; }
+.step-insert-line { position: absolute; left: 44px; right: 6px; top: 1px; height: 1px; background: var(--border); opacity: .3; }
+.step-item:hover + .step-insert > button,
+.step-insert:hover > button { opacity: 1; pointer-events: auto; }
+.step-item:hover + .step-insert .step-insert-line,
+.step-insert:hover .step-insert-line { background: var(--primary); opacity: 1; }
+.step-insert button:hover { border-color: var(--primary); color: var(--primary-strong); background: var(--primary-soft); }
 .step-item {
   border-radius: 6px;
   /* 屏幕外的卡片跳过渲染与布局：63 张卡片展开后滚动和输入都不再为看不见的内容付代价 */
@@ -264,6 +364,11 @@ function actionsOf(step: any): any[] {
 .step-item.open .step-summary:hover { background: transparent; }
 .step-caret { flex: none; width: 18px; padding: 0; border: none; background: none; color: var(--text-3); font-size: 10px; }
 .step-caret:hover { color: var(--text); }
+/* 控制节点（v2）：没有展开表单，用小菱形提示“这行要去大纲编辑” */
+.step-caret-leaf { color: var(--text-3); text-align: center; cursor: pointer; }
+.step-type-chip { flex: none; padding: 1px 6px; border-radius: 4px; background: var(--surface-3); color: var(--text-2); font-size: 10px; font-weight: 600; }
+.control-summary { color: var(--link); }
+.step-item.control .step-number { border-style: dashed; }
 .step-number {
   flex: none;
   display: grid;
@@ -300,6 +405,13 @@ function actionsOf(step: any): any[] {
 .actions-label strong { color: var(--text-2); font-size: 11.5px; }
 /* 动作：默认一行摘要（点击展开编辑表单），同一时刻只渲染一个编辑表单 */
 .action-list { display: flex; flex-direction: column; gap: 2px; }
+/* 动作插入线：3px 细条，＋ 浮在边界上，悬停相邻动作时出现 */
+.action-insert { position: relative; z-index: 2; height: 3px; }
+.action-insert > .type-adder { position: absolute; left: 26px; top: -4px; opacity: 0; pointer-events: none; }
+.action-insert::before { content: ""; position: absolute; left: 44px; right: 12px; top: 1px; height: 1px; background: var(--border); opacity: .3; }
+.action-row:hover + .action-insert > .type-adder,
+.action-insert:hover > .type-adder { opacity: 1; pointer-events: auto; }
+.action-insert:hover::before { background: var(--primary); opacity: 1; }
 .action-row { border-radius: 6px; }
 .action-row.editing { margin-bottom: 4px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); }
 .action-summary-row { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; cursor: pointer; }
@@ -311,6 +423,9 @@ function actionsOf(step: any): any[] {
 .action-delete { flex: none; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px; background: transparent; color: var(--text-3); font-size: 11px; visibility: hidden; }
 .action-summary-row:hover .action-delete { visibility: visible; }
 .action-delete:hover { color: var(--fail); background: var(--fail-soft); }
+.action-duplicate { flex: none; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px; background: transparent; color: var(--text-3); font-size: 11px; visibility: hidden; }
+.action-summary-row:hover .action-duplicate { visibility: visible; }
+.action-duplicate:hover { color: var(--primary-strong); background: var(--primary-soft); }
 .action-editor { padding: 4px 10px 10px; }
 .steps-empty { padding: 48px 16px; color: var(--text-3); text-align: center; font-size: 12px; }
 @media (max-width: 1100px) { .step-fields { grid-template-columns: repeat(2, 1fr); } }

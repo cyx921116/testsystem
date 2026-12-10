@@ -70,6 +70,32 @@ export function createNode(type: NodeType): FlowNode {
   return { ...base, name: "调用子流程", subflow: "self_check", inputs: {} };
 }
 
+/** 递归克隆节点并重生成节点 / 分支 ID：复制带分支的容器时，副本内部不能和原节点共用 ID。 */
+function cloneNodeWithNewIds(node: FlowNode): FlowNode {
+  const copy = clone(node);
+  copy.id = createId(copy.type || "test");
+  if (copy.type === "condition") {
+    copy.then = (copy.then || []).map(cloneNodeWithNewIds);
+    copy.else = (copy.else || []).map(cloneNodeWithNewIds);
+  } else if (copy.type === "parallel") {
+    copy.branches = (copy.branches || []).map((branch) => ({
+      ...branch,
+      id: createId("branch"),
+      steps: (branch.steps || []).map(cloneNodeWithNewIds),
+    }));
+  } else if (copy.type === "loop") {
+    copy.steps = (copy.steps || []).map(cloneNodeWithNewIds);
+  }
+  return copy;
+}
+
+/** 复制节点：递归重生成内部 ID，只给顶层节点名称加「副本」。 */
+export function duplicateFlowNode(node: FlowNode): FlowNode {
+  const copy = cloneNodeWithNewIds(node);
+  copy.name = `${node.name || "未命名"} 副本`;
+  return copy;
+}
+
 /** 空白 v2 控制流流程（新建流程时的初始定义）。 */
 export function emptyDefinition(): FlowDefinition {
   return {
@@ -164,13 +190,18 @@ export function removeStep(definition: FlowDefinition, index: number): FlowDefin
   return { ...definition, steps } as FlowDefinition;
 }
 
-/** 在指定测试项的动作序列中插入动作（缺省追加）。 */
-export function insertAction(definition: FlowDefinition, stepIndex: number, action: Action, actionIndex?: number): FlowDefinition {
-  return updateNode(definition, ["steps", stepIndex], (node) => {
+/** 在任意节点（测试项）的动作序列中插入动作（缺省追加）。 */
+export function insertActionAt(definition: FlowDefinition, nodePath: Path, action: Action, actionIndex?: number): FlowDefinition {
+  return updateNode(definition, nodePath, (node) => {
     const actions = [...(node.actions || [])];
     actions.splice(actionIndex ?? actions.length, 0, clone(action));
     return { ...node, actions };
   });
+}
+
+/** 在顶层步骤的动作序列中插入动作（v1 步骤列表的便捷包装）。 */
+export function insertAction(definition: FlowDefinition, stepIndex: number, action: Action, actionIndex?: number): FlowDefinition {
+  return insertActionAt(definition, ["steps", stepIndex], action, actionIndex);
 }
 
 /** 删除指定测试项中的动作。 */
@@ -195,6 +226,88 @@ export function pathId(path: Path): string {
 /** 当前编辑的流程（主流程或某个子流程）的 steps 路径。 */
 export function currentStepsPath(currentFlow: string): Path {
   return currentFlow === "main" ? ["steps"] : ["subflows", currentFlow, "steps"];
+}
+
+/** 单步调试断点的候选测试节点：v1 为顶层步骤，v2 递归展开条件/并行/循环与子任务。 */
+export interface DebugTestNode {
+  id: string;
+  name: string;
+  /** 所在位置（主流程 / TRUE / 分支名 / 循环体 / 子任务名），用于在断点列表里区分同名测试项 */
+  scope: string;
+  depth: number;
+}
+
+export function collectDebugTestNodes(definition: any): DebugTestNode[] {
+  if (!definition) return [];
+  const result: DebugTestNode[] = [];
+  if (Number(definition.schema_version || 1) === 1) {
+    (definition.steps || []).forEach((step: any, index: number) => {
+      if (!step?.id) return;
+      result.push({ id: String(step.id), name: step.name || `第 ${index + 1} 项`, scope: "步骤列表", depth: 0 });
+    });
+    return result;
+  }
+  function walk(steps: any[], scope: string, depth: number) {
+    (steps || []).forEach((node: any) => {
+      if (!node) return;
+      const type = node.type || "test";
+      if (type === "test") {
+        if (node.id) result.push({ id: String(node.id), name: node.name || "（未命名）", scope, depth });
+        return;
+      }
+      if (type === "condition") {
+        walk(node.then, `${scope} · TRUE`, depth + 1);
+        walk(node.else, `${scope} · FALSE`, depth + 1);
+      } else if (type === "parallel") {
+        (node.branches || []).forEach((branch: any, index: number) => {
+          walk(branch?.steps, `${scope} · ${branch?.name || `分支 ${index + 1}`}`, depth + 1);
+        });
+      } else if (type === "loop") {
+        walk(node.steps, `${scope} · 循环体`, depth + 1);
+      }
+    });
+  }
+  walk(definition.steps, "主流程", 0);
+  Object.entries(definition.subflows || {}).forEach(([id, subflow]: [string, any]) => {
+    walk(subflow?.steps, `子任务「${subflow?.name || id}」`, 0);
+  });
+  return result;
+}
+
+/** 大纲搜索用的节点条目：路径 + 节点 + 所在位置（主流程 / TRUE / 分支 / 循环体）。 */
+export interface NodeEntry {
+  path: Path;
+  node: FlowNode;
+  scope: string;
+}
+
+/** 收集一条序列（主流程或当前子任务）下的全部节点，含容器内部；路径可直接用于选中。 */
+export function collectNodeEntries(definition: any, stepsPath: Path, scope = "主流程"): NodeEntry[] {
+  const result: NodeEntry[] = [];
+  function walk(steps: FlowNode[] | undefined, path: Path, label: string) {
+    (steps || []).forEach((node, index) => {
+      if (!node) return;
+      const nodePath = [...path, index];
+      result.push({ path: nodePath, node, scope: label });
+      const type = (node.type || "test") as NodeType;
+      if (type === "condition") {
+        walk(node.then, [...nodePath, "then"], `${label} · TRUE`);
+        walk(node.else, [...nodePath, "else"], `${label} · FALSE`);
+      } else if (type === "parallel") {
+        (node.branches || []).forEach((branch, branchIndex) => {
+          walk(branch?.steps, [...nodePath, "branches", branchIndex, "steps"], `${label} · ${branch?.name || `分支 ${branchIndex + 1}`}`);
+        });
+      } else if (type === "loop") {
+        walk(node.steps, [...nodePath, "steps"], `${label} · 循环体`);
+      }
+    });
+  }
+  try {
+    walk(getAt<FlowNode[]>(definition, stepsPath), stepsPath, scope);
+  } catch {
+    // 结构异常（JSON 手改坏了）时返回空列表，搜索框不崩
+  }
+  return result;
 }
 
 /** 查找对某个子流程的全部引用位置（删除子流程前提示影响面）。 */
