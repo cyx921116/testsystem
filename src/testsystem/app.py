@@ -1364,6 +1364,8 @@ def _connection_label(config: dict[str, Any]) -> str:
     transport = config.get("transport")
     if transport == "serial":
         return f"串口 {config.get('port')} @ {config.get('baudrate')}"
+    if transport == "usb":
+        return "USB MakeraZ1"
     if transport == "tcp":
         return f"WiFi {config.get('host')}:{config.get('tcp_port')}"
     return "内置仿真"
@@ -1382,8 +1384,8 @@ class ManualConnectPayload(BaseModel):
 
 def _manual_connect_config(payload: ManualConnectPayload) -> dict[str, Any]:
     """校验连接参数并生成 Carvera 协议配置；参数不合法按 422 报错。"""
-    if payload.transport not in {"serial", "tcp", "simulator"}:
-        raise HTTPException(422, "连接方式仅支持串口或 WiFi")
+    if payload.transport not in {"serial", "usb", "tcp", "simulator"}:
+        raise HTTPException(422, "连接方式仅支持串口、USB（MakeraZ1）或 WiFi")
     timeout_ms = min(10000, max(200, payload.timeout_ms))
     if payload.transport == "serial":
         port, reason = resolve_carvera_port(payload.port)
@@ -1394,6 +1396,9 @@ def _manual_connect_config(payload: ManualConnectPayload) -> dict[str, Any]:
             raise HTTPException(422, "波特率超出范围（1200~4000000）")
         return {"transport": "serial", "port": port, "baudrate": payload.baudrate,
                 "timeout_ms": timeout_ms, "crc16_variant": "xmodem", "port_source": reason}
+    if payload.transport == "usb":
+        # 整机的 WinUSB 接口：VID/PID 默认 MakeraZ1，插上即可连，不需要 COM 口
+        return {"transport": "usb", "timeout_ms": timeout_ms, "crc16_variant": "xmodem"}
     if payload.transport == "tcp":
         host = payload.host.strip()
         if not host:

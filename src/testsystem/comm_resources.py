@@ -65,6 +65,13 @@ def resource_key(protocol: str, config: dict[str, Any]) -> str | None:
             # 否则两个流程都写“自动”时不会互斥、同时抢同一个物理串口
             port, _ = resolve_carvera_port(config.get("port"))
             return _serial_key(port)
+        if transport == "usb":
+            # WinUSB 设备同样独占：键里带 VID/PID（默认 303A:4002）
+            def part(value: Any, default: str) -> str:
+                text = str(value or "").strip().lower()
+                text = text[2:] if text.startswith("0x") else text
+                return text or default
+            return f"usb:{part(config.get('usb_vid'), '303a')}:{part(config.get('usb_pid'), '4002')}"
         if transport == "tcp":
             return _tcp_key(config.get("host"), config.get("tcp_port"))
         return None

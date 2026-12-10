@@ -419,7 +419,7 @@ export interface CarveraDiscoveredDevice {
 /** 手动控制连接状态（GET /api/manual/carvera/connection）；未连接时只有 connected=false。 */
 export interface CarveraConnection {
   connected: boolean;
-  transport?: "serial" | "tcp" | "simulator";
+  transport?: "serial" | "usb" | "tcp" | "simulator";
   port?: string;
   baudrate?: number;
   host?: string;

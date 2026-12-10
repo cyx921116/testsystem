@@ -117,13 +117,22 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     },
     "carvera": {
         "label": "Carvera/Makera 设备",
-        "description": "Carvera/Makera Z1 雕刻机通讯规约（0x8668 帧），支持内置仿真、USB 串口与 WiFi TCP；设备地址与端口可从 UDP 3333 广播发现。",
+        "description": "Carvera/Makera Z1 雕刻机通讯规约（0x8668 帧），支持内置仿真、串口（USB 串口 / COM 口）、USB 直连（MakeraZ1 WinUSB）与 WiFi TCP；设备地址与端口可从 UDP 3333 广播发现。",
         "fields": [
             field("transport", "连接方式", "select", "simulator", options=[
                 {"value": "simulator", "label": "内置仿真（无硬件演示）"},
-                {"value": "serial", "label": "USB 串口"},
+                {"value": "serial", "label": "串口（USB 串口 / COM 口）"},
+                {"value": "usb", "label": "USB 直连（MakeraZ1，无需 COM 口）"},
                 {"value": "tcp", "label": "WiFi TCP"},
-            ]),
+            ], help="串口、USB、WiFi 三种连接方式的参数各自保留，来回切换不用重填。"
+                     "整机（MakeraZ1 (USB)）用「USB 直连」：设备在 WinUSB 上跑同样的 0x8668 帧，不需要 COM 口；"
+                     "裸主板经 FTDI/CH340 转接的用「串口」。"),
+            field("usb_vid", "USB VID（可选）", default="", placeholder="303A",
+                  help="留空 = MakeraZ1 默认 VID 303A（十进制也可）。",
+                  depends_on={"key": "transport", "value": "usb"}),
+            field("usb_pid", "USB PID（可选）", default="", placeholder="4002",
+                  help="留空 = MakeraZ1 默认 PID 4002。",
+                  depends_on={"key": "transport", "value": "usb"}),
             field("port", "串口号", default="", placeholder="留空 = 自动识别 MakeraZ1（也可填 COM5）",
                   help="插上设备后自动按 MakeraZ1 找串口（设备换 USB 口、COM 号变了也不用改）；"
                        "识别不到时才用这里填的口（兼容没有标识的转接板）。",

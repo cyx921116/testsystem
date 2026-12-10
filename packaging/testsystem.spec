@@ -42,6 +42,8 @@ hiddenimports = [
     "serial", "can", "pymodbus", "bleak", "paho.mqtt.client", "pylink",
     # 烧录后端：esptool / pyOCD 在烧录动作里才 import，顶层名要先收进来
     "esptool", "pyocd",
+    # 整机 MakeraZ1 (USB)：pyusb + libusb_package（DLL 走下面的 collect_data_files）
+    "usb", "usb.core", "usb.util", "usb.backend.libusb1", "libusb_package",
     # 烧录后端子包：flasher.py 的 LAZY_FLASHERS 注册表按字符串名字导入，
     # PyInstaller 静态分析看不到，缺了的话打包版 /api/flashers 直接 500
     "testsystem.flashers.esp", "testsystem.flashers.pyocd",
@@ -66,6 +68,8 @@ a = Analysis(
         # 这两个包里的 DLL / 固件等不是 Python 扩展，静态分析发现不了，按数据文件收
         *collect_data_files("can", include_py_files=False),
         *collect_data_files("pylink", include_py_files=False),
+        # libusb-1.0.dll：整机 USB（MakeraZ1）用的 libusb 后端，不能依赖系统安装
+        *collect_data_files("libusb_package", include_py_files=False),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],

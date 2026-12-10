@@ -13,6 +13,9 @@ dependencies = [
 [project.optional-dependencies]
 hardware = [
     "pyserial>=3.5,<4",
+    # 整机 MakeraZ1 (USB)：WinUSB 设备 + 随包附带的 libusb DLL，不需要用户装驱动
+    "pyusb>=1.2,<2",
+    "libusb-package>=1.0.26,<2",
     "python-can>=4.4,<5",
     "pymodbus>=3.7,<4",
     "bleak>=0.22,<2",

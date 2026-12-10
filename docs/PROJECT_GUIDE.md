@@ -273,6 +273,7 @@ if __name__ == "__main__":
 | 包 | 对应能力 |
 | --- | --- |
 | `pyserial` | 串口 |
+| `pyusb` + `libusb-package` | Carvera/MakeraZ1 整机 USB 直连（WinUSB，`libusb_package` 自带 libusb-1.0.dll） |
 | `python-can` | CAN 接口 |
 | `pymodbus` | Modbus TCP/RTU |
 | `bleak` | 跨平台 BLE GATT |
@@ -952,8 +953,9 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 
 Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报文类型 + 数据 + CRC16 + `0x55AA` 帧尾，帧编解码与设备仿真在 `carvera.py`。
 
-- `connect()`：按 `transport` 选择内置仿真（`CarveraDeviceSim`，无依赖）/ USB 串口 / WiFi TCP（默认 2222 端口，设备经 UDP 3333 广播地址）。
-- **串口号自动识别**（`serial_ports.py`）：Carvera 串口的 `port` 可以留空——按串口描述/硬件 ID 里是否含 `Makera`/`Carvera` 找到设备对应的 COM 口（设备管理器里的 MakeraZ1）；识别到就优先用它（设备换 USB 口、COM 号变了也不用改配置），识别不到才用配置里显式的口；配置留空且没识别到时，`describe_serial_error()` 会带上本机串口列表。`_CarveraSerialIO._open()` 每次（重）连都重新识别，掉线重连能跟上 USB 重枚举；`comm_resources.resource_key()` 也按解析后的实际串口登记，两个“自动”通讯项仍互斥。
+- `connect()`：按 `transport` 选择内置仿真（`CarveraDeviceSim`，无依赖）/ **USB 直连（`_CarveraUsbIO`）** / USB 串口 / WiFi TCP（默认 2222 端口，设备经 UDP 3333 广播地址）。
+- **USB 直连（整机 MakeraZ1，`transport: "usb"`）**：整机的 MakeraZ1 (USB) 是 ESP32 TinyUSB 的厂商自定义接口（VID 303A / PID 4002、WinUSB、Class_FF），Windows 不会为它建 COM 口——所以串口自动识别不可能命中。该接口的 bulk 端点（接口 0，OUT `0x01` / IN `0x81`，64 字节包）上跑的就是同一套 0x8668 帧（现场联机实测：发 `?` 收到 0x81 状态帧）。`_CarveraUsbIO` 用 pyusb + `libusb_package` 自带的 libusb-1.0.dll 打开设备、`set_configuration`、`claim_interface`，写失败（设备重枚举/超时）自动重连重发；`usb_vid`/`usb_pid` 配置可覆盖默认值。设备被官方上位机（Makera Studio）占用时 `claim_interface` 报 Resource busy，驱动转成「被其他程序占用」。文件传输帧长按 USB 通道取 128（与串口一致）。资源键为 `usb:VID:PID`。
+- **串口号自动识别**（`serial_ports.py`）：Carvera 串口的 `port` 可以留空——按串口描述/硬件 ID 里是否含 `Makera`/`Carvera` 找到设备对应的 COM 口（设备管理器里的 MakeraZ1）；识别到就优先用它（设备换 USB 口、COM 号变了也不用改配置），识别不到才用配置里显式的口；配置留空且没识别到时，`describe_serial_error()` 会带上本机串口列表。`_CarveraSerialIO._open()` 每次（重）连都重新识别，掉线重连能跟上 USB 重枚举；`comm_resources.resource_key()` 也按解析后的实际串口登记，两个“自动”通讯项仍互斥。`makera_usb_devices()` 用只读 WMI 查询列出名字含 Makera 的 USB 设备，供页面区分“设备在、但它不是串口”（提示改用 USB 直连）。
 - `request()`：`?`/`diagnose` 返回解析后的状态/诊断字典；G/M 代码行等到固件分发器补充的终帧（通常为 `ok`）才返回；
   `version`、`time` 等返回 0x90 信息文本；`ls`/`mkdir`/`rm`/`mv`/`wlan` 为收集模式，把 0x83 信息帧按行拆开、
   聚合到 0x84 结束。设备以 `error`/`ALARM` 开头的应答、0x85 错误帧、0x91 告警帧一律按 `ProtocolError` 抛出。
@@ -1384,11 +1386,11 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| POST | `/api/manual/carvera/connect` | 连接设备，body 三选一：`{"transport": "serial", "port", "baudrate"}` / `{"transport": "tcp", "host", "tcp_port"}` / `{"transport": "simulator"}`。校验参数（422）→ 释放已有会话 → 建连并查询一次状态；失败返回 422 `连接失败：…` 且不留会话（串口随即释放）。成功返回 `message`（含当前状态）、`connection` 快照与首屏 `status` |
-| POST | `/api/manual/carvera/disconnect` | 断开并释放串口/TCP：调用协议的 `release()`，之后任何调用（含在途请求）都不会自动重连；没有连接时返回「当前没有连接」 |
+| POST | `/api/manual/carvera/connect` | 连接设备，body 四选一：`{"transport": "serial", "port", "baudrate"}` / `{"transport": "usb"}` / `{"transport": "tcp", "host", "tcp_port"}` / `{"transport": "simulator"}`。校验参数（422）→ 释放已有会话 → 建连并查询一次状态；失败返回 422 `连接失败：…` 且不留会话（串口/USB 随即释放）。成功返回 `message`（含当前状态）、`connection` 快照与首屏 `status`。`transport: "usb"` 走整机 MakeraZ1 的 WinUSB bulk（VID 303A / PID 4002），`port` 可留空表示自动识别串口 |
+| POST | `/api/manual/carvera/disconnect` | 断开并释放串口/USB/TCP：调用协议的 `release()`，之后任何调用（含在途请求）都不会自动重连；没有连接时返回「当前没有连接」 |
 | GET | `/api/manual/carvera/connection` | 当前连接快照：未连接为 `{"connected": false}`，否则含 `transport` 与 `port/baudrate` 或 `host/tcp_port`、`connected_at`。页面进入时据此恢复显示，不会触发建连 |
 | POST | `/api/manual/carvera/execute` | 对当前会话执行任意设备操作（body `{"operation", "params"}`）；未连接返回 409「设备未连接…」，不会用保存的配置自动建连。会话内仿真状态在指令间保持 |
-| GET | `/api/manual/carvera/ports` | 枚举工作站串口：`{"driver_available", "ports": [{"device", "description", "hwid"}]}`（按端口名自然排序） |
+| GET | `/api/manual/carvera/ports` | 枚举工作站串口：`{"driver_available", "ports": [{"device", "description", "hwid"}], "makera", "auto_port", "auto_reason", "usb_devices"}`（按端口名自然排序）；`usb_devices` 为名字含 Makera 的 USB 设备（整机 WinUSB 无 COM 口，页面据此提示改 USB 直连） |
 | GET | `/api/manual/carvera/discover?timeout_ms=` | UDP 3333 广播发现设备（默认 3000 ms）：`{"devices": [{"name", "ip", "port", "busy"}]}`；网卡不可用返回 422 |
 | GET | `/api/manual/carvera/comm-log?limit=` | 通讯调试日志（`carvera.COMM_LOG` 内存环形缓冲 500 条）：TX/RX 帧（含 hex）、连接事件、丢帧计数、UDP 发现与传输进度 |
 | DELETE | `/api/manual/carvera/comm-log` | 清空通讯调试日志 |
@@ -1439,7 +1441,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 串口在 Windows 上是独占打开的，TCP 设备通常也只接受一个客户端，CAN 适配器、蓝牙、J-Link 同理。生产测试、单步调试、手动控制和老化通道都会去连产品 / 治具，以前各开各的，撞上了操作工只能看到一句系统报错（`PermissionError(13)` 之类），不知道是谁占着。现在由 `comm_resources.py` 统一管理：
 
-- `resource_key(protocol, config)`：把通讯项配置归一成资源标识——`serial:COM5`、`tcp:192.168.1.100:5025`、`can:usb0:0`、`ble:AA:BB:CC:DD:EE:FF`、`mqtt:host:1883/client_id`、`jlink:local`，Carvera 按传输方式落到串口或 TCP。不同名字的通讯项只要指向同一个串口 / 设备，就是同一个资源；`COM5` 与 `com5`、`\\.\COM10` 视为同一个口。内置仿真器不占资源；TCP / WiFi / Modbus TCP 通讯项勾选**允许多个连接共用**（`allow_shared`，用于模拟器、网关）后也不算独占。
+- `resource_key(protocol, config)`：把通讯项配置归一成资源标识——`serial:COM5`、`tcp:192.168.1.100:5025`、`usb:303a:4002`、`can:usb0:0`、`ble:AA:BB:CC:DD:EE:FF`、`mqtt:host:1883/client_id`、`jlink:local`，Carvera 按传输方式落到串口、USB 或 TCP。不同名字的通讯项只要指向同一个串口 / 设备，就是同一个资源；`COM5` 与 `com5`、`\\.\COM10` 视为同一个口。内置仿真器不占资源；TCP / WiFi / Modbus TCP 通讯项勾选**允许多个连接共用**（`allow_shared`，用于模拟器、网关）后也不算独占。
 - `ResourceRegistry`（模块级实例 `RESOURCES`）：服务进程内的占用登记。`bind(owner, label, keys)` 为占用者一次性占住一组资源——其中任何一个已被别人占用就一个都不占，并返回那个占用者的说明（接口据此拼 409 提示）；`release(owner)` 在运行结束或手动控制断开时释放。
 - 老化通道在子进程里，没法共用这份登记：`AgingManager.occupied_resources()` 按运行中 / 启动中 / 待启动通道的流程快照和通讯项映射另外统计，两边在启动前互相检查。
 

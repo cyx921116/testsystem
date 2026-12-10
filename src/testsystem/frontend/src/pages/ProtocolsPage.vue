@@ -448,7 +448,7 @@ onUnmounted(() => window.clearInterval(commTimer));
                     <template v-if="detectedSerial.makera">已识别 MakeraZ1：{{ detectedSerial.makera }}（串口号留空即用它，换 USB 口也不用改）</template>
                     <template v-else-if="detectedSerial.usb_devices.length">
                       检测到 {{ detectedSerial.usb_devices.map((item) => item.name).join("、") }}，但它不是串口（WinUSB/厂商自定义）——
-                      系统不能用串口连接：请在设备管理器「端口 (COM 和 LPT)」下确认是否有 COM 口，或改用 WiFi 连接
+                      系统不能用串口连接：整机请把连接方式改成「USB 直连」，或在设备管理器「端口 (COM 和 LPT)」下确认是否有 COM 口
                     </template>
                     <template v-else>未识别到 MakeraZ1：请确认设备已插好，或填写实际串口号</template>
                   </small>
