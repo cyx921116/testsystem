@@ -17,6 +17,8 @@ import threading
 from collections.abc import Iterable
 from typing import Any
 
+from .serial_ports import resolve_carvera_port
+
 #: 通讯项配置里指向同一类资源的键
 RESOURCE_LABELS: dict[str, str] = {
     "serial": "串口", "tcp": "TCP 设备", "can": "CAN 通道", "ble": "蓝牙设备", "mqtt": "MQTT 连接", "jlink": "J-Link",
@@ -59,7 +61,10 @@ def resource_key(protocol: str, config: dict[str, Any]) -> str | None:
     if protocol == "carvera":
         transport = str(config.get("transport") or "simulator").lower()
         if transport == "serial":
-            return _serial_key(config.get("port"))
+            # 串口号可以留空自动识别 MakeraZ1：资源键要落到实际会打开的那个口，
+            # 否则两个流程都写“自动”时不会互斥、同时抢同一个物理串口
+            port, _ = resolve_carvera_port(config.get("port"))
+            return _serial_key(port)
         if transport == "tcp":
             return _tcp_key(config.get("host"), config.get("tcp_port"))
         return None

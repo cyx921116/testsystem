@@ -57,6 +57,7 @@ from .config import static_dir
 from .data_codec import DataCodecError, build_frame, validate_codec_config
 from .database import DEFAULT_FLASHER_CONFIG, DEFAULT_MES_CONFIG, DEFAULT_SETTINGS, Database
 from .executor import TestExecutor
+from .serial_ports import describe_serial_error, detection_snapshot, resolve_carvera_port
 from .flash_jobs import FlashJobManager
 from .flasher import (
     FlashError,
@@ -179,6 +180,8 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("POST", "/api/reports", frozenset({"mes"})),  # 报告重传 MES 属 MES 操作
     ("*", "/api/reports", frozenset({"production", "reports"})),
     ("*", "/api/manual/carvera/comm-log", frozenset({"manual", "protocols"})),
+    # 串口列表（只枚举、不连接）：通讯配置/流程编排页用它显示“识别到 MakeraZ1”与端口下拉
+    ("GET", "/api/manual/carvera/ports", frozenset({"manual", "protocols", "scripts"})),
     ("*", "/api/manual", frozenset({"manual"})),
     ("*", "/api/protocols/carvera/files", frozenset({"manual", "scripts", "protocols"})),
     ("*", "/api/protocols", frozenset({"protocols"})),
@@ -1383,13 +1386,14 @@ def _manual_connect_config(payload: ManualConnectPayload) -> dict[str, Any]:
         raise HTTPException(422, "连接方式仅支持串口或 WiFi")
     timeout_ms = min(10000, max(200, payload.timeout_ms))
     if payload.transport == "serial":
-        port = payload.port.strip()
+        port, reason = resolve_carvera_port(payload.port)
         if not port:
-            raise HTTPException(422, "请选择串口")
+            # 没选串口、也没识别到 MakeraZ1：给出本机串口列表，现场好判断插错口/没装驱动
+            raise HTTPException(422, describe_serial_error())
         if not 1200 <= payload.baudrate <= 4_000_000:
             raise HTTPException(422, "波特率超出范围（1200~4000000）")
         return {"transport": "serial", "port": port, "baudrate": payload.baudrate,
-                "timeout_ms": timeout_ms, "crc16_variant": "xmodem"}
+                "timeout_ms": timeout_ms, "crc16_variant": "xmodem", "port_source": reason}
     if payload.transport == "tcp":
         host = payload.host.strip()
         if not host:
@@ -1464,20 +1468,20 @@ def manual_carvera_connection() -> dict[str, Any]:
 
 @app.get("/api/manual/carvera/ports")
 def manual_carvera_ports() -> dict[str, Any]:
-    """列出本机的串口（手动控制页的串口下拉；需要 pyserial）。"""
-
-    def port_order(item: Any) -> tuple[str, int]:
-        match = re.match(r"^([^0-9]*)(\d+)$", item.device)
-        return (match[1], int(match[2])) if match else (item.device, 0)
-
+    """列出本机的串口与 MakeraZ1 自动识别结果（手动控制/通讯配置页的串口下拉用；需要 pyserial）。"""
     try:
-        from serial.tools import list_ports
+        import serial.tools.list_ports  # noqa: F401  （只为判断驱动是否可用）
     except ImportError:
         return {"driver_available": False, "ports": [], "message": "缺少 pyserial，无法列出串口：请执行 uv sync --extra hardware"}
-    ports = sorted(list_ports.comports(), key=port_order)
+    # 串口列表与识别结果用同一个来源，避免“识别到 COM6、列表里却没有”的不一致
+    snapshot = detection_snapshot()
     return {
         "driver_available": True,
-        "ports": [{"device": item.device, "description": item.description or "", "hwid": item.hwid or ""} for item in ports],
+        "ports": snapshot["ports"],
+        # 自动识别结果：页面据此默认选中 MakeraZ1、提示“留空也能连”
+        "makera": snapshot["makera"],
+        "auto_port": snapshot["auto_port"],
+        "auto_reason": snapshot["auto_reason"],
     }
 
 

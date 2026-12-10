@@ -953,6 +953,7 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报文类型 + 数据 + CRC16 + `0x55AA` 帧尾，帧编解码与设备仿真在 `carvera.py`。
 
 - `connect()`：按 `transport` 选择内置仿真（`CarveraDeviceSim`，无依赖）/ USB 串口 / WiFi TCP（默认 2222 端口，设备经 UDP 3333 广播地址）。
+- **串口号自动识别**（`serial_ports.py`）：Carvera 串口的 `port` 可以留空——按串口描述/硬件 ID 里是否含 `Makera`/`Carvera` 找到设备对应的 COM 口（设备管理器里的 MakeraZ1）；识别到就优先用它（设备换 USB 口、COM 号变了也不用改配置），识别不到才用配置里显式的口；配置留空且没识别到时，`describe_serial_error()` 会带上本机串口列表。`_CarveraSerialIO._open()` 每次（重）连都重新识别，掉线重连能跟上 USB 重枚举；`comm_resources.resource_key()` 也按解析后的实际串口登记，两个“自动”通讯项仍互斥。
 - `request()`：`?`/`diagnose` 返回解析后的状态/诊断字典；G/M 代码行等到固件分发器补充的终帧（通常为 `ok`）才返回；
   `version`、`time` 等返回 0x90 信息文本；`ls`/`mkdir`/`rm`/`mv`/`wlan` 为收集模式，把 0x83 信息帧按行拆开、
   聚合到 0x84 结束。设备以 `error`/`ALARM` 开头的应答、0x85 错误帧、0x91 告警帧一律按 `ProtocolError` 抛出。

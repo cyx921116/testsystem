@@ -22,6 +22,8 @@ const formValues = reactive<Record<string, any>>({});
 const protocolJson = ref("");
 const testResult = reactive<{ kind: "" | "success" | "error"; text: string }>({ kind: "", text: "" });
 const saving = ref(false);
+/** 本机自动识别到的 MakeraZ1 串口（通讯配置页只用于提示；实际连接时后端会再识别一次） */
+const detectedSerial = ref<{ makera: string | null; auto_port: string | null } | null>(null);
 const route = useRoute();
 const router = useRouter();
 
@@ -314,8 +316,19 @@ async function clearCommLog() {
   }
 }
 
+/** 读一次本机串口识别结果：Carvera 的「串口号」旁提示“已识别 MakeraZ1：COMx”。 */
+async function loadSerialDetection() {
+  try {
+    const data = await api<{ makera?: string | null; auto_port?: string | null }>("/api/manual/carvera/ports");
+    detectedSerial.value = { makera: data.makera || null, auto_port: data.auto_port || null };
+  } catch {
+    detectedSerial.value = null;  // 枚举失败（没装 pyserial 等）：不提示，不影响配置
+  }
+}
+
 onMounted(() => {
   loadProtocols();
+  loadSerialDetection();
   loadCommLog();
   commTimer = window.setInterval(() => { if (!commCollapsed.value) loadCommLog(); }, 2000);
 });
@@ -415,6 +428,15 @@ onUnmounted(() => window.clearInterval(commTimer));
                     :placeholder="field.placeholder || ''"
                   >
                   <small v-if="field.help">{{ field.help }}</small>
+                  <small
+                    v-if="protocol?.protocol === 'carvera' && field.key === 'port' && fieldVisible(field) && detectedSerial"
+                    class="serial-detected"
+                    :class="{ ok: detectedSerial.makera }"
+                  >
+                    {{ detectedSerial.makera
+                      ? `已识别 MakeraZ1：${detectedSerial.makera}（串口号留空即用它，换 USB 口也不用改）`
+                      : "未识别到 MakeraZ1：请确认设备已插好，或填写实际串口号" }}
+                  </small>
                 </div>
               </template>
             </div>
@@ -510,6 +532,9 @@ onUnmounted(() => window.clearInterval(commTimer));
 /* 配置编辑区：描述文字 + 双列字段栅格 */
 .protocol-description { padding: 12px 18px 0; color: var(--text-2); font-size: 12.5px; }
 .protocol-form { padding: 6px 18px 0; }
+/* 串口号旁的自动识别结果：识别到用绿色，没识别到用次要色提醒 */
+.serial-detected { color: var(--text-3); }
+.serial-detected.ok { color: var(--pass); }
 .config-section { margin-top: 14px; }
 .config-section-title h3 { font-size: 13px; }
 .config-section-title p { color: var(--text-3); font-size: 11.5px; margin: 2px 0 10px; }

@@ -122,10 +122,10 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| POST | `/api/manual/carvera/connect` | 手动控制 | `{transport: serial\|tcp\|simulator, port?, baudrate?(默认 115200), host?, tcp_port?(默认 2222), timeout_ms?(默认 2000)}` → `{ok, message, connection, status}`。已有连接先释放，再建连并查一次状态 | 409 `无法连接：…正被…占用`；422 `连接失败：…` / 参数不合法 |
+| POST | `/api/manual/carvera/connect` | 手动控制 | `{transport: serial\|tcp\|simulator, port?, baudrate?(默认 115200), host?, tcp_port?(默认 2222), timeout_ms?(默认 2000)}` → `{ok, message, connection, status}`。已有连接先释放，再建连并查一次状态。**串口的 `port` 可以留空**：自动识别 MakeraZ1（识别结果写进连接配置的 `port`） | 409 `无法连接：…正被…占用`；422 `连接失败：…` / 参数不合法 / 未识别到 MakeraZ1 且没有配置串口 |
 | POST | `/api/manual/carvera/disconnect` | 手动控制 | → `{message, connection: {connected: false}}` | — |
 | GET | `/api/manual/carvera/connection` | 手动控制 | → `{connected: false}`，或 `{connected, transport, port, baudrate, host, tcp_port, connected_at}`。只读，不会触发连接 | — |
-| GET | `/api/manual/carvera/ports` | 手动控制 | → `{driver_available, ports: [{device, description, hwid}]}` | — |
+| GET | `/api/manual/carvera/ports` | 手动控制、通讯配置、流程编排 | → `{driver_available, ports: [{device, description, hwid}], makera, auto_port, auto_reason}`。`makera` 是按描述/硬件 ID 识别到的 MakeraZ1 串口（没有为 `null`）；`auto_port`/`auto_reason` 是“串口号留空时”最终会用的口与原因。只枚举不连接 | — |
 | GET | `/api/manual/carvera/discover` | 手动控制 | `?timeout_ms=`（默认 3000）→ `{devices: [{name, ip, port, busy}]}`（UDP 3333 广播发现） | 422 `UDP 发现设备失败：…` |
 | POST | `/api/manual/carvera/execute` | 手动控制 | `{operation, params?: {}}` → `{ok, operation, result}`。只在已连接的会话上执行，不会自动建连 | 409 `设备未连接…`；422 操作名 / 参数不合法、设备返回错误 |
 | GET | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | `?limit=`（默认 200）→ `{entries: [{time, direction, summary, detail}], total}`。内存里的最近 500 条 | — |

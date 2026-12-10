@@ -71,6 +71,7 @@ from .carvera import (
 from .data_codec import CODEC_OVERRIDE_KEYS, decode_payload, encode_payload
 from .flasher import jlink_interface
 from .protocol_definitions import PROTOCOL_DEFINITIONS
+from .serial_ports import describe_serial_error, resolve_carvera_port
 
 
 class ProtocolError(RuntimeError):
@@ -1867,6 +1868,8 @@ class _CarveraSimIO:
 class _CarveraSerialIO:
     """USB 串口传输（pyserial，可选依赖）；句柄被系统重置（USB 重新枚举等）后自动重连。
 
+    串口号支持“自动识别 MakeraZ1”：识别到设备（或配置留空）时用识别到的口——
+    设备换 USB 口、COM 号变了也不用改配置；识别不到才用配置里显式填的口。
     close() 之后不再自动重连：断开连接必须让出串口，不能被在途请求的重连重新占住。
     """
 
@@ -1882,20 +1885,28 @@ class _CarveraSerialIO:
         self._serial_module = serial
         self._config = config
         self._released = False
+        #: 实际打开的串口（自动识别时可能与配置里的不同；连接状态与日志用它）
+        self.port = ""
         self._serial = self._open()
 
     def _open(self) -> Any:
-        """按配置打开串口；失败抛 ProtocolError（被占用时附处理提示）。"""
+        """解析串口并打开（识别 MakeraZ1 优先）；识别不到且没配置串口时给出带串口列表的错误。"""
+        port, reason = resolve_carvera_port(self._config.get("port"))
+        if not port:
+            raise ProtocolError(describe_serial_error())
         try:
-            return self._serial_module.Serial(
-                port=self._config["port"],
+            handle = self._serial_module.Serial(
+                port=port,
                 baudrate=int(self._config.get("baudrate", 115200)),
                 # 非阻塞打开：读超时由 _read_serial 轮询实现（见该函数说明）
                 timeout=0,
                 write_timeout=float(self._config.get("timeout_ms", 2000)) / 1000,
             )
         except Exception as exc:
-            raise ProtocolError(serial_open_error(exc, self._config)) from exc
+            raise ProtocolError(serial_open_error(exc, {**self._config, "port": port})) from exc
+        self.port = port
+        log_comm("EVT", f"串口 {reason}")
+        return handle
 
     def _check_released(self) -> None:
         """连接已释放：不再读写，更不能自动重连把串口重新占住。"""
@@ -1909,20 +1920,21 @@ class _CarveraSerialIO:
             self._serial.close()
         except Exception:
             pass
-        port = self._config.get("port", "")
-        log_comm("ERR", f"串口 {port} 通讯中断（{cause}），尝试自动重连…")
+        previous = self.port
+        log_comm("ERR", f"串口 {previous} 通讯中断（{cause}），尝试自动重连…")
         last_error: Exception | None = None
         for delay in self.RECONNECT_DELAYS:
             time.sleep(delay)
             self._check_released()
             try:
+                # 每次重连都重新识别 MakeraZ1：USB 重新枚举后 COM 号可能已经变了
                 self._serial = self._open()
                 self._serial.reset_input_buffer()
-                log_comm("EVT", f"串口 {port} 已自动重连")
+                log_comm("EVT", f"串口 {self.port} 已自动重连" + (f"（原 {previous}）" if self.port != previous else ""))
                 return
             except ProtocolError as exc:
                 last_error = exc
-        log_comm("ERR", f"串口 {port} 自动重连失败：{last_error}")
+        log_comm("ERR", f"串口 {previous} 自动重连失败：{last_error}")
         raise ProtocolError(f"串口连接中断且自动重连失败：{last_error}")
 
     def write(self, data: bytes) -> None:

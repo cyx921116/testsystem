@@ -31,6 +31,8 @@ const ports = ref<CarveraSerialPort[]>([]);
 const portsLoading = ref(false);
 const portsMessage = ref("");
 const selectedPort = ref("");
+/** 自动识别到的 MakeraZ1 串口（为空表示没识别到）：下拉默认选「自动识别」，连接时后端也会再识别一次 */
+const detectedPort = ref("");
 const baudrate = ref(115200);
 const wifiHost = ref("");
 const wifiPort = ref(2222);
@@ -44,8 +46,9 @@ const connError = ref("");
 const connected = computed(() => connection.value.connected);
 /** 记住的串口这次没检测到（设备没插/换了口）：下拉里保留它并标注，不悄悄改选别的口 */
 const portMissing = computed(() => Boolean(selectedPort.value) && !ports.value.some((item) => item.device === selectedPort.value));
+// 串口留空 = 自动识别 MakeraZ1（后端解析；识别不到会给出带串口列表的报错），所以不再要求必须选具体口
 const canConnect = computed(() => !connecting.value
-  && (transport.value === "serial" ? Boolean(selectedPort.value) : Boolean(wifiHost.value.trim())));
+  && (transport.value === "serial" ? true : Boolean(wifiHost.value.trim())));
 
 const connectionLabel = computed(() => {
   const state = connection.value;
@@ -151,11 +154,19 @@ async function loadSavedDefaults() {
 async function loadPorts() {
   portsLoading.value = true;
   try {
-    const data = await api<{ driver_available: boolean; ports: CarveraSerialPort[]; message?: string }>(`${CONNECT_API}/ports`);
+    const data = await api<{ driver_available: boolean; ports: CarveraSerialPort[]; message?: string; makera?: string | null }>(`${CONNECT_API}/ports`);
     ports.value = data.ports;
+    detectedPort.value = data.makera || "";
     portsMessage.value = data.driver_available ? "" : (data.message || "缺少串口驱动，无法列出串口");
-    // 只有一个串口时直接选上；多个串口让用户自己选（不悄悄挑第一个）
-    if (!selectedPort.value && data.ports.length === 1) selectedPort.value = data.ports[0].device;
+    if (detectedPort.value) {
+      // 识别到 MakeraZ1：无论记忆里存的是哪个口，都切回「自动识别」——设备换 USB 口、COM 号变了也能直接连
+      if (selectedPort.value && selectedPort.value.toUpperCase() !== detectedPort.value.toUpperCase()) {
+        selectedPort.value = "";
+      }
+    } else if (!selectedPort.value && data.ports.length === 1) {
+      // 没识别到设备、又没记忆选择时，只有一个串口就选它
+      selectedPort.value = data.ports[0].device;
+    }
   } catch (error) {
     ports.value = [];
     portsMessage.value = (error as Error).message;
@@ -199,7 +210,8 @@ async function restoreConnection() {
     connection.value = state;
     if (state.transport === "serial") {
       transport.value = "serial";
-      selectedPort.value = state.port || selectedPort.value;
+      // 用户选的是「自动识别」（空）就保持自动；显式选了具体口时同步成实际连上的那个
+      if (selectedPort.value) selectedPort.value = state.port || selectedPort.value;
       baudrate.value = state.baudrate ?? baudrate.value;
     } else if (state.transport === "tcp") {
       transport.value = "tcp";
@@ -604,13 +616,18 @@ onUnmounted(() => {
                 <label>串口
                   <span class="manual-port-pick">
                     <select v-model="selectedPort" :disabled="connecting">
-                      <option v-if="!ports.length && !portMissing" value="">{{ portsLoading ? "正在读取…" : "未发现串口" }}</option>
+                      <option value="">自动识别 MakeraZ1{{ detectedPort ? `（${detectedPort}）` : "" }}</option>
                       <option v-if="portMissing" :value="selectedPort">{{ selectedPort }}（本次未检测到）</option>
-                      <option v-for="item in ports" :key="item.device" :value="item.device">{{ portLabel(item) }}</option>
+                      <option v-for="item in ports" :key="item.device" :value="item.device">{{ portLabel(item) }}{{ item.device === detectedPort ? "（MakeraZ1）" : "" }}</option>
                     </select>
                     <button type="button" class="btn btn-small btn-secondary" :disabled="portsLoading || connecting" @click="loadPorts">刷新</button>
                   </span>
                 </label>
+                <p v-if="transport === 'serial'" class="manual-connect-hint">
+                  {{ detectedPort
+                    ? `已识别 MakeraZ1：${detectedPort}（选「自动识别」即可，换 USB 口也不用改）`
+                    : "未识别到 MakeraZ1：请确认 USB 已插好，或在下拉里手动选择串口" }}
+                </p>
                 <label>波特率
                   <select v-model.number="baudrate" :disabled="connecting">
                     <option v-for="rate in baudrates" :key="rate" :value="rate">{{ rate }}</option>

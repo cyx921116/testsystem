@@ -124,7 +124,9 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
                 {"value": "serial", "label": "USB 串口"},
                 {"value": "tcp", "label": "WiFi TCP"},
             ]),
-            field("port", "串口号", default="COM3", placeholder="COM3 或 /dev/ttyUSB0",
+            field("port", "串口号", default="", placeholder="留空 = 自动识别 MakeraZ1（也可填 COM5）",
+                  help="插上设备后自动按 MakeraZ1 找串口（设备换 USB 口、COM 号变了也不用改）；"
+                       "识别不到时才用这里填的口（兼容没有标识的转接板）。",
                   depends_on={"key": "transport", "value": "serial"}),
             field("baudrate", "波特率", "number", 115200,
                   depends_on={"key": "transport", "value": "serial"}),
