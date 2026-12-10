@@ -151,6 +151,17 @@ function onProtocolChange(event: Event) {
     </label>
 
     <template v-if="node.type === 'test'">
+      <label class="pilot-checkbox pilot-disabled-toggle">
+        <input
+          type="checkbox"
+          :checked="node.disabled === true"
+          @change="update({ disabled: ($event.target as HTMLInputElement).checked })"
+        >
+        屏蔽此项测试（执行时跳过，不计入判定）
+      </label>
+      <p class="pilot-inspector-note pilot-disabled-note">
+        屏蔽后动作不执行、不占用通讯/烧录资源，报告里显示 SKIP；取消勾选即恢复。
+      </p>
       <label class="pilot-field">
         <span>通讯协议</span>
         <select :value="node.protocol" @change="onProtocolChange">
@@ -338,6 +349,10 @@ function onProtocolChange(event: Event) {
 .pilot-control-branch span { color: var(--text-3); font-size: 10.5px; }
 .pilot-checkbox { display: flex; align-items: center; gap: 7px; margin: 12px 0; color: var(--text-2); font-size: 12px; }
 .pilot-checkbox input { width: 15px; height: 15px; accent-color: var(--primary); }
+/* 屏蔽开关：虚线框强调“这是流程级开关”，勾选后该项执行时跳过 */
+.pilot-disabled-toggle { margin: 2px 0 7px; padding: 8px 9px; border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--surface-3); cursor: pointer; }
+.pilot-disabled-toggle input { accent-color: var(--warning); }
+.pilot-disabled-note { margin-bottom: 10px; }
 .pilot-inspector-note { padding: 9px; color: var(--text-2); background: var(--surface-3); border-radius: 6px; font-size: 10.5px; line-height: 1.6; overflow-wrap: anywhere; }
 .pilot-inspector-note code { font-size: 10px; }
 .local-pick-wrap { display: flex; gap: 6px; }

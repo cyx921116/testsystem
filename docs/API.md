@@ -191,11 +191,11 @@
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
 | POST | `/api/test-runs/scan` | 生产测试（正式测试的预检；“流程编排”权限不能借它跑正式测试） | `{sn(≤128), script_id, station?}` → `{sn, product_model, can_start, report, active_run_id, attempt, max_attempts, message}`。`station` 是执行台选的工站，不传用终端工位。不写运行记录。**合格与复测按「SN + 流程」判定**：`report` 只带本流程最近一份报告（给“查看已有报告”用），`attempt` / `max_attempts` 也只数本流程；MES 配置关掉 `repeat_test_guard` 时这两条不拦截，`max_attempts` 返回 0（表示不限） | 404 流程不存在或已停用；422 `SN 格式不符合规则：…`；500 SN 规则本身配置错了。SN 已绑定别的产品型号时 `can_start: false`，`message` 说明已绑型号（绑定只在首次扫码建立，不会被改写） |
-| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {breakpoints: [节点ID]}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 在本流程已测试合格…` / `该 SN 在本流程复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
+| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {mode?: "breakpoint"\|"only"\|"from", breakpoints?: [节点ID], target?: 节点ID}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。`debug.mode` 省略时是 `breakpoint`（从头执行、按断点暂停）；`only` 只执行 `target` 一个测试项；`from` 跳过 `target` 之前的测试项、从它开始执行到结束（`only`/`from` 必须带 `target`，且目标必须在流程里）。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）；422 `debug.mode 只能是 breakpoint / only / from` / `只执行/从选中步骤执行时必须指定 debug.target（测试节点 ID）` / `调试目标测试项 X 不在流程里`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 在本流程已测试合格…` / `该 SN 在本流程复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
 | GET | `/api/test-runs/active` | 生产测试或流程编排 | → `运行详情[]`（**列表**，全部工位的活动正式运行，按开始时间倒序）。多工位并行时一台电脑只取自己工位的那条，**调试运行不在内** | — |
 | GET | `/api/test-runs/debug-active` | 流程编排 | → 未结束的调试运行详情，或 `null`。流程编排页刷新后找回调试窗口用 | 401 / 403 |
 | GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次 | 404 运行不存在 |
-| POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"stop"}` → `运行详情`。只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行。例外：运行正停在人工确认 / 人工输入弹窗上（不在断点上）时，`stop` 同样受理，按“操作员终止测试”收尾 | 403；409 `该运行当前未处于调试暂停状态`（没暂停、已结束、上一条还没被执行） |
+| POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"stop"}` → `运行详情`。只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行。例外：运行正停在人工确认 / 人工输入弹窗上（不在断点上）时，`stop` 同样受理；`only`/`from` 直接执行模式没有暂停点，`stop` 随时受理（当前测试项跑完后退出）。均按“操作员终止测试”收尾 | 403；409 `该运行当前未处于调试暂停状态`（没暂停、已结束、上一条还没被执行；直接执行模式除 stop 外） |
 | POST | `/api/test-runs/{run_id}/interaction` | 生产测试或流程编排（弹窗等谁，谁就能确认；产线操作工不需要流程编排权限） | `{interaction_id, action: "confirm"\|"input"\|"abort", value?}` → `运行详情`。受理员工在人工确认 / 人工输入弹窗上的操作：`confirm` 确认继续；`input` 提交数值（`value` 必须是 JSON 数字，整数保持整数；按流程里配置的最小 / 最大值校验）；`abort` 终止整次测试。**返回 200 的操作一定会被执行**（与调试命令同一套防丢规则）；并行分支里一处 `abort`，这次运行其余的弹窗一并终止 | 404 运行不存在；409 `该交互不存在或已被处理`（交互 ID 不属于这次运行、已被处理、已超时、上一条还没被执行）/ `该交互已受理，请等待执行`；422 `请输入数字` / `输入值不能小于 X` / `输入值不能大于 X` / `操作类型与弹窗不符`（弹窗继续等，改了重提） |
 
 **运行详情**：
@@ -212,7 +212,7 @@
   debug_run,             // 是否调试运行
   debug,                 // 调试状态，见下；非调试运行为 null
   interactions,          // 待处理的人工交互弹窗，见下；没有待处理的为 []
-  items: [{item_id, node_id, path, iteration, name, sequence, status, expected, actual,
+  items: [{item_id, node_id, path, iteration, name, sequence, status, skipped, expected, actual,
            assertions: [{actual, operator, expected, pass, message}],
            attempts, duration_ms,   // duration_ms 不含等员工确认 / 输入的时间
            message,
@@ -223,7 +223,9 @@
 }
 ```
 
-**调试状态** `{paused, paused_at, mode: "step"|"continue", breakpoints: [步骤ID], variables, prints: [{label, value, attempt, step}], finished}`。`variables` 暂停时是即将执行的那个测试项**执行前**的变量，执行完立刻刷新为执行后的值；调试结束后仍返回最终状态（`finished: true`）。
+**测试项状态**：`PENDING` / `RUNNING` / `PASS` / `FAIL` / `SKIP`。`SKIP` 表示流程里把该项设为 `disabled: true`：没有执行、不计入合格判定（`skipped: true`，`attempts=0`、`duration_ms=0`，`message` 为「已屏蔽（流程设置）」）。
+
+**调试状态** `{paused, paused_at, mode: "step"|"continue", start_mode: "breakpoint"|"only"|"from", target, target_done, breakpoints: [步骤ID], variables, prints: [{label, value, attempt, step}], finished}`。`start_mode` 是执行范围（`breakpoint` 断点单步 / `only` 只执行选中步骤 / `from` 从选中步骤开始）；`target` 是 `only`/`from` 的目标测试节点 ID，`target_done` 表示目标是否真的执行到（`from` 可能被前置条件跳过，此时运行 `error` 会说明）。`variables` 暂停时是即将执行的那个测试项**执行前**的变量，执行完立刻刷新为执行后的值；调试结束后仍返回最终状态（`finished: true`）。`only`/`from` 不暂停，没有单步/继续命令；被跳过的 v1 测试项保持 `PENDING`，`message` 为「未执行（调试：…）」。
 
 **人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作）`interactions: [{id, run_id, kind: "confirm"|"input", message, item_path, unit, min, max, timeout_ms, created_at}]`。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面的项为 `操作员终止测试，本项未执行`。含这两个动作的流程不能用于老化（无人值守，通道会一直等）。
 
@@ -244,9 +246,9 @@
 | DELETE | `/api/reports/{report_id}/purge` | 管理员 | → `{message}`。连同逐项结果一起删除，**不可恢复** | 404；409 `只能彻底删除回收站里的报告` |
 | POST | `/api/reports/empty-trash` | 管理员 | → `{message, count}`（删除份数） | — |
 
-**报告列表项** `{id, report_no, run_id, sn, product_model, station, operator, script_name, script_version, status, summary: {total, passed, failed}, started_at, finished_at, duration_ms, mes_status, mes_uploaded}`。
+**报告列表项** `{id, report_no, run_id, sn, product_model, station, operator, script_name, script_version, status, summary: {total, passed, failed, skipped?}, started_at, finished_at, duration_ms, mes_status, mes_uploaded}`。`total` 只统计参与判定的项（`passed + failed`），流程里屏蔽的测试项单独计入 `skipped`，不影响 `status`。
 
-**报告** `{schema_version, id, report_no, sn, run_id, product_model, station, operator, script: {id, name, version, definition…}, status, started_at, finished_at, duration_ms, summary, items: [测试项结果，同运行详情], controls, flash_records, mes_status, mes_uploaded…}`。每次测试各一份报告；复测时旧报告全部保留。
+**报告** `{schema_version, id, report_no, sn, run_id, product_model, station, operator, script: {id, name, version, definition…}, status, started_at, finished_at, duration_ms, summary, items: [测试项结果，同运行详情], controls, flash_records, mes_status, mes_uploaded…}`。屏蔽项在 `items` 里 `status: "SKIP"`、`skipped: true`、`message: "已屏蔽（流程设置）"`。每次测试各一份报告；复测时旧报告全部保留。
 
 ## 11. 老化测试 `/api/aging`
 
@@ -451,9 +453,10 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 
 | 接口 | 变化 |
 | --- | --- |
-| `POST /api/scripts`、`PUT /api/scripts/{id}` | **不再**因「同产品同工站已有启用流程」返回 409；`station_code` 只校验主数据存在且启用 |
+| `POST /api/scripts`、`PUT /api/scripts/{id}` | 测试项（v1 步骤 / v2 `test` 节点）新增可选 `disabled`（布尔，true = 屏蔽该项：执行时跳过、不参与判定；编译时把 false 规范化掉，非布尔 422）；**不再**因「同产品同工站已有启用流程」返回 409；`station_code` 只校验主数据存在且启用 |
+| `GET /api/test-runs/{id}`、报告接口 | 测试项新增 `skipped`；屏蔽项 `status` 为 `SKIP`。报告 `summary` 新增 `skipped`，`total` 改为只统计参与判定的项（`passed + failed`）；筛选字段不变 |
 | `POST /api/test-runs/scan` | 合格与复测判定按「SN + 流程」：`report` 只带本流程最近一份报告，`attempt` / `max_attempts` 只数本流程；MES 配置关闭 `repeat_test_guard` 时返回 `max_attempts: 0`（不限），`message` 说明限制已关闭 |
-| `POST /api/test-runs` | 事务内复检同样按「SN + 流程」；关闭 `repeat_test_guard` 时跳过「已合格」与次数上限（其余工位/资源/并行限制不变） |
+| `POST /api/test-runs` | 事务内复检同样按「SN + 流程」；关闭 `repeat_test_guard` 时跳过「已合格」与次数上限（其余工位/资源/并行限制不变）。`debug` 新增 `mode` / `target`：`only` 只执行选中测试项、`from` 从选中测试项开始往后执行；省略 `mode` 仍是原来的断点单步。调试状态新增 `start_mode` / `target` / `target_done` |
 | `GET / PUT /api/mes/config` | 新增 `repeat_test_guard: {enabled}`（默认 `{enabled: true}`）；`enabled` 非布尔 422 |
 | `GET /api/reports`、`GET /api/reports/export.csv` 等 | 报告新增 `script_id`（所属流程）；筛选与分页字段不变 |
 

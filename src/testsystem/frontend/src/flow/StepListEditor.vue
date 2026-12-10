@@ -250,7 +250,7 @@ function actionsOf(step: any): any[] {
         <section
           v-memo="[step, expanded.has(si), editingActionOf(si), si, steps.length]"
           class="step-item"
-          :class="{ open: expanded.has(si) && isTestNode(step), control: !isTestNode(step) }"
+          :class="{ open: expanded.has(si) && isTestNode(step), control: !isTestNode(step), 'disabled-node': isTestNode(step) && step.disabled }"
         >
         <div class="step-summary" @click="isTestNode(step) ? toggle(si) : openOutline()">
           <button
@@ -263,6 +263,7 @@ function actionsOf(step: any): any[] {
           <span v-else class="step-caret step-caret-leaf" title="控制节点在大纲模式编辑">◆</span>
           <span class="step-number">{{ si + 1 }}</span>
           <strong>{{ step.name || "（未命名）" }}</strong>
+          <span v-if="isTestNode(step) && step.disabled" class="step-disabled-chip" title="执行时跳过此项；展开后可取消屏蔽">已屏蔽</span>
           <span v-if="!isTestNode(step)" class="step-type-chip">{{ nodeLabels[nodeTypeOf(step)] }}</span>
           <span v-if="isTestNode(step)" class="step-meta" :title="protocolLabel(step.protocol)">{{ actionsOf(step).length }} 动作</span>
           <span v-else class="step-meta control-summary">{{ controlSummary(step) }} · 在大纲编辑</span>
@@ -293,6 +294,14 @@ function actionsOf(step: any): any[] {
               </select>
             </div>
           </div>
+          <label class="step-disabled-row">
+            <input
+              type="checkbox"
+              :checked="step.disabled === true"
+              @change="updateStepField(si, 'disabled', ($event.target as HTMLInputElement).checked)"
+            >
+            屏蔽此项测试（执行时跳过、不占用通讯/烧录资源，报告显示 SKIP）
+          </label>
           <div class="step-comm">
             <CommItemPicker :protocol="step.protocol" :comm="step.comm" @change="(comm) => updateStepField(si, 'comm', comm)" />
           </div>
@@ -367,6 +376,11 @@ function actionsOf(step: any): any[] {
 /* 控制节点（v2）：没有展开表单，用小菱形提示“这行要去大纲编辑” */
 .step-caret-leaf { color: var(--text-3); text-align: center; cursor: pointer; }
 .step-type-chip { flex: none; padding: 1px 6px; border-radius: 4px; background: var(--surface-3); color: var(--text-2); font-size: 10px; font-weight: 600; }
+/* 已屏蔽：执行时跳过，摘要行用胶囊标出，名称淡化 */
+.step-disabled-chip { flex: none; padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
+.step-item.disabled-node .step-summary > strong { color: var(--text-3); }
+.step-disabled-row { display: flex; align-items: center; gap: 7px; margin: 2px 0 8px; padding: 7px 9px; border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text-2); font-size: 11.5px; cursor: pointer; }
+.step-disabled-row input { width: 15px; height: 15px; accent-color: var(--warning); }
 .control-summary { color: var(--link); }
 .step-item.control .step-number { border-style: dashed; }
 .step-number {

@@ -393,6 +393,8 @@ svg { flex: none; }
 .badge-fail, .badge-failed, .badge-error { background: var(--fail-soft); color: var(--fail); }
 .badge-running, .badge-uploading { background: var(--running-soft); color: var(--running); }
 .badge-pending, .badge-idle { background: var(--pending-soft); color: var(--pending); }
+/* 屏蔽项：流程里主动跳过，不是失败也不是待测 */
+.badge-skip { background: var(--warning-soft); color: var(--warning); }
 .badge-warning { background: var(--warning-soft); color: var(--warning); }
 .badge-stopped, .badge-interrupted { background: var(--warning-soft); color: var(--warning); }
 

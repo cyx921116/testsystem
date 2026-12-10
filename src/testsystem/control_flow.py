@@ -48,7 +48,11 @@ class ControlFlowRunner:
         self.sequence_lock = threading.Lock()
 
     def execute(self) -> None:
-        """执行入口：构造初始上下文（流程变量 + 内置变量），从主流程根节点开始。"""
+        """执行入口：构造初始上下文（流程变量 + 内置变量），从主流程根节点开始。
+
+        单步调试的 only/from 执行范围在这里分流：only 直接定位目标测试项执行，
+        from 先按流程顺序算出目标之前的测试项并跳过，再从目标开始正常执行。
+        """
         context: dict[str, Any] = {
             **self.script.get("variables", {}),
             "sn": self.run["sn"],
@@ -59,7 +63,124 @@ class ControlFlowRunner:
             "branches": {},
             "subflows": {},
         }
+        session = self.service.debug_sessions.get(self.run["id"])
+        if session is not None and session.start_mode == "only":
+            self._execute_only_target(session, context)
+            return
+        if session is not None and session.start_mode == "from":
+            session.skip_ids, found = self._test_ids_before(session.target or "")
+            if not found:
+                raise RuntimeError(f"调试目标测试项 {session.target} 不在流程的执行路径里")
         self._sequence(self.script["steps"], context, self.protocols, self.flashers, "root", 0)
+
+    def _execute_only_target(self, session: Any, context: dict[str, Any]) -> None:
+        """只执行选中的测试项：直接定位节点执行，不跑外层条件/循环/并行节点。
+
+        外层控制节点不执行意味着循环次数等变量不会注入；需要前置变量的测试项会失败，
+        这正是单步调试要暴露的信息。目标在子流程里时按调用节点注入 inputs。
+        """
+        found = self._find_test(self.script.get("steps", []), session.target or "", context, "root", set(), 0)
+        if found is None:
+            raise RuntimeError(f"调试目标测试项 {session.target} 不在流程的执行路径里（可能位于未被调用的子流程）")
+        node, path, node_context = found
+        self._execute_test(node, path, node_context, self.protocols, self.flashers)
+        session.target_done = True
+
+    def _find_test(
+        self,
+        steps: list[dict[str, Any]],
+        target: str,
+        context: dict[str, Any],
+        path: str,
+        visiting: set[str],
+        depth: int,
+    ) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
+        """按执行顺序定位目标测试节点，返回（节点, 路径, 上下文）。
+
+        条件两个分支都找（调试是显式选择，不按条件真假过滤），循环按第一次迭代的变量给出，
+        并行分支各自用深拷贝上下文，子流程按调用节点的 inputs 注入实参。
+        """
+        for node in steps or []:
+            node_path = f"{path}/{node.get('id', '?')}"
+            node_type = node.get("type", "test")
+            if node_type == "test":
+                if node.get("id") == target:
+                    return node, node_path, context
+            elif node_type == "condition":
+                found = self._find_test(node.get("then") or [], target, context, f"{node_path}.then", visiting, depth)
+                if found is not None:
+                    return found
+                found = self._find_test(node.get("else") or [], target, context, f"{node_path}.else", visiting, depth)
+                if found is not None:
+                    return found
+            elif node_type == "parallel":
+                for branch in node.get("branches") or []:
+                    branch_context = deepcopy(context)
+                    found = self._find_test(
+                        branch.get("steps") or [], target, branch_context,
+                        f"{node_path}.{branch.get('id', '?')}", visiting, depth,
+                    )
+                    if found is not None:
+                        return found
+            elif node_type == "loop":
+                loop_context = {**context, "iteration": 1, "iteration0": 0}
+                found = self._find_test(node.get("steps") or [], target, loop_context, f"{node_path}[1]", visiting, depth)
+                if found is not None:
+                    return found
+            elif node_type == "subflow" and depth < 6:
+                name = node.get("subflow")
+                definition = (self.script.get("subflows") or {}).get(name)
+                if definition is not None and name not in visiting:
+                    child_context = deepcopy(context)
+                    child_context.update(render_template(node.get("inputs", {}), context))
+                    found = self._find_test(
+                        definition.get("steps") or [], target, child_context,
+                        f"{node_path}<{name}>", visiting | {name}, depth + 1,
+                    )
+                    if found is not None:
+                        return found
+        return None
+
+    def _test_ids_before(self, target: str) -> tuple[set[str], bool]:
+        """按流程执行顺序收集目标之前的测试节点 ID（用于 from 模式跳过）。
+
+        并行按分支顺序、循环只展开一次、子流程按调用位置展开（同一子流程只进一次防环）；
+        返回值第二项表示目标是否真的在可执行路径上。
+        """
+        skipped: set[str] = set()
+        found = False
+
+        def walk(steps: list[dict[str, Any]] | None, visiting: set[str], depth: int) -> None:
+            nonlocal found
+            for node in steps or []:
+                if found:
+                    return
+                node_type = node.get("type", "test")
+                if node_type == "test":
+                    if node.get("id") == target:
+                        found = True
+                        return
+                    if node.get("id"):
+                        skipped.add(str(node["id"]))
+                elif node_type == "condition":
+                    walk(node.get("then"), visiting, depth)
+                    if not found:
+                        walk(node.get("else"), visiting, depth)
+                elif node_type == "parallel":
+                    for branch in node.get("branches") or []:
+                        walk(branch.get("steps"), visiting, depth)
+                        if found:
+                            return
+                elif node_type == "loop":
+                    walk(node.get("steps"), visiting, depth)
+                elif node_type == "subflow" and depth < 6:
+                    name = node.get("subflow")
+                    definition = (self.script.get("subflows") or {}).get(name)
+                    if definition is not None and name not in visiting:
+                        walk(definition.get("steps"), visiting | {name}, depth + 1)
+
+        walk(self.script.get("steps"), set(), 0)
+        return skipped, found
 
     def _next_sequence(self) -> int:
         """线程安全的测试项序号（报告中的执行顺序）。"""
@@ -123,11 +244,34 @@ class ControlFlowRunner:
         路径（path）作为 item_id 保证循环/子流程中同一节点每次出现都有独立记录；
         循环内的迭代次数会拼进显示名（“第 N 次”）。
         """
-        # 单步调试检查点：调试运行时在测试项真正开始前暂停（断点按节点 ID 匹配，
-        # 循环/子流程里同一个节点每次执行都会命中）。测试项在执行时才登记，
-        # 所以起步即暂停时运行详情里还没有这一项，调试弹窗用 paused_at 反查流程定义显示下一步。
+        # 单步调试：断点模式在测试项真正开始前暂停（断点按节点 ID 匹配，循环/子流程里同一个
+        # 节点每次执行都会命中）；only/from 直接按执行范围跳过目标之前、或目标以外的测试项。
+        # 测试项在执行时才登记，所以起步即暂停时运行详情里还没有这一项，
+        # 调试弹窗用 paused_at 反查流程定义显示下一步。
         session = self.service.debug_sessions.get(self.run["id"])
         if session is not None:
+            if session.aborted:
+                # 直接执行模式下点了「中止」：在测试项边界退出（当前动作会先跑完）
+                raise DebugAborted("调试已手动中止")
+            if session.start_mode == "from" and session.should_skip(step["id"]):
+                return True
+        if step.get("disabled"):
+            # 流程里屏蔽的测试项：不执行动作、不暂停，也不参与成败判定；
+            # 仍然登记一行（skipped=1）让报告能看出“这一项被屏蔽了”。
+            iteration = context.get("iteration")
+            item_name = step["name"] if iteration is None else f"{step['name']}（第 {iteration} 次）"
+            self.service._register_skipped(
+                self.run["id"], path, step["id"], path, item_name, self._next_sequence(), iteration,
+            )
+            if session is not None and step["id"] == session.target:
+                session.target_done = True
+                if session.start_mode == "only":
+                    self.db.execute(
+                        "UPDATE test_runs SET error = ? WHERE id = ?",
+                        ("调试目标测试项已屏蔽，未执行（在流程编排里取消屏蔽后再调试）", self.run["id"]),
+                    )
+            return True
+        if session is not None and session.start_mode == "breakpoint":
             self.service._debug_checkpoint(session, self.run["id"], step, context)
         sequence = self._next_sequence()
         iteration = context.get("iteration")

@@ -444,7 +444,8 @@ ON test_runs(station) WHERE status = 'RUNNING';
 
 - `run_id + item_id` 唯一，防止同一运行插入重复步骤。
 - `sequence`：页面和报告中的执行顺序。
-- `status`：`PENDING`、`RUNNING`、`PASS`、`FAIL`，默认 `PENDING`。
+- `status`：`PENDING`、`RUNNING`、`PASS`、`FAIL`，默认 `PENDING`。屏蔽项在库里保持 `PENDING` 且 `skipped=1`，报告/运行详情里映射为 `SKIP`。
+- `skipped`：流程里把该测试项设为 `disabled: true` 时为 1——没有执行，不计入报告 `passed/failed`（老库启动时自动补列，默认 0）。
 - `expected`、`actual`：期望和实测值的文本形式。
 - `message`：通过、失败、重试或未执行原因。
 - `attempts`：实际执行次数，包含第一次，不只是额外重试次数。
@@ -1100,15 +1101,15 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 ### `DebugAborted` / `_DebugSession`
 
-单步调试支持 v1 步骤式与 v2 控制流：`_DebugSession` 保存断点集合、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；起步 `mode=step`（第一个测试项前即暂停）。v2 的测试项在执行时才登记，检查点在 `ControlFlowRunner._execute_test` 里、登记之前；断点按测试节点 ID 匹配，循环/子流程里同一节点每次执行都会命中。并行分支会在各自线程走到检查点，`pause_gate` 串行化暂停（同一时刻只有一个测试项等在暂停点上），中止后 `aborted` 让排在后面的分支直接退出。`DebugAborted` 在调试中止时抛出，按执行异常收尾（调试运行不生成报告）。
+单步调试支持 v1 步骤式与 v2 控制流：`_DebugSession` 保存断点集合、执行范围（`start_mode`：`breakpoint` 断点单步 / `only` 只执行 target / `from` 从 target 开始）、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；断点模式起步 `mode=step`（第一个测试项前即暂停），`only`/`from` 不暂停。v2 的测试项在执行时才登记，检查点在 `ControlFlowRunner._execute_test` 里、登记之前；断点/目标按测试节点 ID 匹配，循环/子流程里同一节点每次执行都会命中。`from` 在开始执行时按流程顺序静态收集 target 之前的测试节点 ID（`skip_ids`，并行按分支顺序、循环展开一次、子流程按调用位置展开），`_execute_test` 里跳过；第一次执行到 target 时清空跳过集合。`only` 由 `ControlFlowRunner._execute_only_target()` 直接定位节点执行，不跑外层条件/循环，因此目标在条件不成立的分支里也会执行。并行分支会在各自线程走到检查点，`pause_gate` 串行化暂停（同一时刻只有一个测试项等在暂停点上），中止后 `aborted` 让排在后面的分支直接退出。`DebugAborted` 在调试中止时抛出，按执行异常收尾（调试运行不生成报告）。
 
 变量快照有两个更新点：暂停时写入该测试项**执行前**的变量；每个测试项执行完（无论成败）再刷新为**执行后**的变量，并把该项的打印输出（带测试项名）追加到 `prints`。因此断言失败、运行就此结束时，弹窗里看到的是执行后的值而不是空对象。
 
-### `start_debug(run_id, breakpoints)` / `debug_command(run_id, command)` / `debug_state(run_id)`
+### `start_debug(run_id, breakpoints, start_mode, target)` / `debug_command(run_id, command)` / `debug_state(run_id)`
 
-- `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话。
-- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。只在**暂停中、且上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。
-- `debug_state()`：运行详情附带暂停位置、模式、断点、变量快照与打印输出 `prints`，以及 `finished`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
+- `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话；`start_mode` / `target` 指定执行范围（默认 `breakpoint`，`only` 只执行 target、`from` 从 target 往后执行）。
+- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。只在**暂停中、且上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。`only`/`from` 直接执行模式没有暂停点，`stop` 直接置 `aborted`（当前测试项跑完后抛 `DebugAborted` 退出），并唤醒可能正等员工操作的人工交互。
+- `debug_state()`：运行详情附带暂停位置、模式、执行范围（`start_mode`/`target`/`target_done`）、断点、变量快照与打印输出 `prints`，以及 `finished`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
 
 ### `_debug_checkpoint(session, run_id, step, context)`
 
@@ -1176,7 +1177,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 1. 读取运行和脚本快照。
 2. 建立上下文：`sn`、`station`、`operator`、`run_id`、`product_model` 和脚本变量。
-3. 按顺序遍历步骤。
+3. 按顺序遍历步骤；屏蔽（`disabled: true`）的步骤登记 SKIP 后直接跳过（不执行动作、不暂停、不占硬件），即使前序失败也不改成 FAIL。
 4. 更新运行 `current_item` 和测试项 `RUNNING`；调试运行的会话在此进入 `_debug_checkpoint()` 暂停等待。
 5. 根据 `retries` 计算最大尝试次数。
 6. 每次尝试调用 `_execute_actions()`，成功则停止重试。
@@ -1190,9 +1191,9 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 1. 检查该运行是否已有报告，防止线程重复定稿。
 2. 读取运行和全部测试项。
-3. 把仍为 PENDING/RUNNING 的项按 FAIL 处理。
-4. 统计总数、通过数和失败数。
-5. 只有项目非空且全部 PASS，报告才是 PASS。
+3. 屏蔽项（`skipped=1`）记为 SKIP，不按 FAIL；其余仍为 PENDING/RUNNING 的项按 FAIL 处理。
+4. 统计通过数、失败数与屏蔽数；`summary.total = passed + failed`（屏蔽项单列 `skipped`）。
+5. 至少执行过一个测试项且执行过的全部 PASS，报告才是 PASS；全部屏蔽时运行判 FAIL 并写明确错误。
 6. 调试运行（`debug=1`）到此为止：只更新运行状态与产品最后测试时间，返回空 ID——不生成报告、不进入 MES 上传与复测统计。
 7. 创建报告 ID 和 `RPT-日期-随机码` 报告编号。
 8. 构造完整标准报告 JSON，包括脚本、工位、操作员、明细和统计。
@@ -1257,7 +1258,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 - `ScriptPayload`：接收 `definition` 脚本对象。
 - `SNPayload`：接收 `sn` 和 `script_id`，限制 SN 长度。
-- `StartPayload`：在 SNPayload 上增加可选 `operator`（仅为兼容保留，实际取登录用户名）和 `debug`（单步调试：`{"breakpoints": [步骤ID, ...]}`）。
+- `StartPayload`：在 SNPayload 上增加可选 `operator`（仅为兼容保留，实际取登录用户名）和 `debug`（单步调试：`{"mode": "breakpoint"|"only"|"from", "breakpoints": [步骤ID, ...], "target": 步骤ID}`；`mode` 省略为 `breakpoint`，`only`/`from` 必须带 `target`）。
 - `ConfigPayload`：通用配置对象。
 - `SettingsPayload`：系统设置的 11 个可选字段——工位 `station_id`、操作员 `operator`、SN 正则 `sn_pattern`、自动上传 `auto_upload`、复测上限 `max_retests`（0~20）、扫码即测 `auto_start`、老化通过轮次保留天数 `aging_keep_days`、自动备份 `auto_backup` / `backup_interval_hours`（1~720）/ `backup_keep`（1~100）、操作日志保留天数 `audit_keep_days`。
 
@@ -1378,9 +1379,9 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 `GET /api/test-runs/{run_id}`：返回当前状态和逐项明细（每项含 `prints` 打印输出），供前端轮询；调试运行附带 `debug_run` 标记与 `debug` 状态（暂停位置、模式、断点、变量快照、打印输出 `prints`、是否已结束 `finished`；调试结束后仍返回最终状态）。
 
-`POST /api/test-runs/{run_id}/debug`：单步调试控制，body `{"command": "continue"|"step"|"stop"}`；需要有“流程编排”功能（管理员和默认配置下的工程师）。只在调试暂停中、且没有待执行的命令时受理并返回运行详情，否则 409 `该运行当前未处于调试暂停状态`——所以**接口返回 200 的命令一定会被执行**。
+`POST /api/test-runs/{run_id}/debug`：单步调试控制，body `{"command": "continue"|"step"|"stop"}`；需要有“流程编排”功能（管理员和默认配置下的工程师）。断点模式下只在调试暂停中、且没有待执行的命令时受理并返回运行详情，否则 409 `该运行当前未处于调试暂停状态`——所以**接口返回 200 的命令一定会被执行**。例外：运行停在人工确认/输入弹窗、或处于 `only`/`from` 直接执行模式时，`stop` 同样受理（直接模式下当前测试项跑完后退出）。
 
-`POST /api/test-runs` 的 `debug` 字段（需要有“流程编排”功能；v1/v2 都支持）：`{"breakpoints": [节点ID]}` 创建调试运行——跳过合格/复测次数复检（工位占用限制仍生效），运行写入 `debug=1`，执行器起步即暂停在第一个测试项前；调试运行不生成报告、不计复测次数。
+`POST /api/test-runs` 的 `debug` 字段（需要有“流程编排”功能；v1/v2 都支持）：`{"mode": "breakpoint"|"only"|"from", "breakpoints": [节点ID], "target": 节点ID}` 创建调试运行——跳过合格/复测次数复检（工位占用限制仍生效），运行写入 `debug=1`；调试运行不生成报告、不计复测次数。`mode=breakpoint`（默认）从头执行、起步即暂停在第一个测试项前；`only` 只执行 `target` 一个测试项（v2 直接定位节点执行，不跑外层条件/循环）；`from` 跳过 `target` 之前的测试项、从它开始正常执行到结束（`target` 被前置条件跳过时运行报错说明）。`only`/`from` 必须带存在于流程里的 `target`，服务端在创建运行前校验（422）。
 
 ### 手动控制与设备文件 API（需“手动控制”功能，功能键 `manual`）
 
@@ -1515,7 +1516,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 模块级函数：
 
-- `extract_steps(definition)`：从流程定义取出要循环执行的测试项（深拷贝，只留执行需要的字段）。v1 直接取 `steps`；v2 要求主流程全是 `test` 节点，遇到控制节点抛 `AgingError` 并指出是哪个节点；含 `flash` 动作、没有测试项同样拒绝。
+- `extract_steps(definition)`：从流程定义取出要循环执行的测试项（深拷贝，只留执行需要的字段）。v1 直接取 `steps`；v2 要求主流程全是 `test` 节点，遇到控制节点抛 `AgingError` 并指出是哪个节点；含 `flash` 动作、没有测试项同样拒绝。屏蔽（`disabled: true`）的测试项直接跳过、不参与校验与执行——被屏蔽项里的烧录/人工动作不再拦住老化任务；全部屏蔽时抛 `AgingError`。
 - `referenced_comms(steps)`：流程用到的通讯项 → 协议类型（测试项没写 `comm` 时就是该协议的内置项）。
 - `watchdog_seconds(steps, interval_s)`：看门狗阈值 = max(60 秒, 2 ×（Σ 每项超时 ×（重试 + 1）+ 循环间隔）+ 30)。
 
@@ -1799,6 +1800,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | `timeout_ms` | 否 | 步骤超时，默认 5000 |
 | `retries` | 否 | 失败后额外重试次数，默认 0 |
 | `on_fail` | 否 | `stop` 停止后续或 `continue` 继续 |
+| `disabled` | 否 | `true` 表示屏蔽这一项：执行时跳过、不占用通讯/烧录资源、不参与合格判定（报告里记 SKIP）。编译器只接受布尔值，false 会被去掉；v2 `test` 节点同名字段语义一致 |
 | `actions` | 是 | 顺序执行的动作数组 |
 
 ## 9.3 动作字段

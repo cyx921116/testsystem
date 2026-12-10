@@ -34,6 +34,8 @@ export interface FlowNode {
   comm?: string;
   timeout_ms?: number;
   retries?: number;
+  /** 屏蔽：执行时跳过这个测试项（不跑动作、不计入判定），报告里显示 SKIP。 */
+  disabled?: boolean;
   actions?: Action[];
   // condition 节点
   condition?: Assertion;

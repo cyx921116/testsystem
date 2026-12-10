@@ -103,7 +103,7 @@ export interface ReportSummary {
   started_at?: string;
   finished_at: string;
   duration_ms: number;
-  summary: { passed: number; failed: number; total: number };
+  summary: { passed: number; failed: number; total: number; skipped?: number };
   /** 回收站：进了回收站的报告带删除时间与删除人 */
   deleted_at?: string | null;
   deleted_by?: string | null;
@@ -148,12 +148,20 @@ export interface RunItem {
   prints?: RunPrint[];
   path?: string;
   iteration?: number;
+  /** 流程里屏蔽的测试项：没有执行，status 为 SKIP。 */
+  skipped?: boolean;
 }
 
 export interface DebugState {
   paused: boolean;
   paused_at?: string;
   mode?: string;
+  /** 执行范围：breakpoint 断点单步（默认）/ only 只执行选中步骤 / from 从选中步骤开始往后跑 */
+  start_mode?: "breakpoint" | "only" | "from";
+  /** only/from 的目标测试节点 ID */
+  target?: string | null;
+  /** 目标是否已执行（only/from 用来判断是否真的走到了） */
+  target_done?: boolean;
   breakpoints?: string[];
   /** 最近一次变量快照：暂停时为该测试项执行前的变量，测试项执行后刷新为执行后的值 */
   variables?: Record<string, unknown>;

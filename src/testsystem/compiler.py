@@ -77,6 +77,22 @@ class ScriptValidationError(ValueError):
         self.errors = errors
 
 
+def _normalize_disabled(node: dict[str, Any], path: str, errors: list[str]) -> None:
+    """校验并规范化测试项的屏蔽标记 ``disabled``（true = 执行时跳过该项）。
+
+    只允许布尔值：缺省或 false 直接去掉这个键，编译后的定义就是执行依据，
+    执行端只认 ``disabled is True``，不必处理 0/""/"false" 这类含糊写法。
+    """
+    value = node.get("disabled")
+    if value is None or value is False:
+        node.pop("disabled", None)
+        return
+    if not isinstance(value, bool):
+        errors.append(f"{path}.disabled 必须是布尔值（true 表示屏蔽该项测试）")
+        return
+    node["disabled"] = True
+
+
 def _normalize_max_retests(script: dict[str, Any], errors: list[str]) -> None:
     """校验并规范化流程级失败复测次数（max_retests 字段）。
 
@@ -551,6 +567,7 @@ def compile_script(source: dict[str, Any], comm_items: dict[str, str] | None = N
         _integer(step.get("retries", 0), f"{path}.retries", errors, 0, 10)
         if step.get("on_fail", "stop") not in {"stop", "continue"}:
             errors.append(f"{path}.on_fail 仅支持 stop 或 continue")
+        _normalize_disabled(step, path, errors)
         actions = step.get("actions")
         if not isinstance(actions, list) or not actions:
             errors.append(f"{path}.actions 至少需要一个动作")

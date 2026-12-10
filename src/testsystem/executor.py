@@ -85,29 +85,57 @@ class _Interaction:
 
 
 class _DebugSession:
-    """一次调试运行的暂停状态：断点集合、单步/继续模式与命令事件。
+    """一次调试运行的执行范围与暂停状态。
 
-    mode 初始为 step（起步即暂停，从第一个测试项开始单步）；
+    执行范围 start_mode：
+    - breakpoint（默认）：从流程开头执行，命中断点/起步暂停，由“单步 / 继续”控制；
+    - only：只执行 target 这一个测试项，前后测试项都跳过；
+    - from：跳过 target 之前的测试项，从 target 开始往后正常执行。
+
+    mode 为断点模式的动态状态（初始 step 起步即暂停，命令可切到 continue）；
     暂停时保存变量快照供前端展示，命令由 API 线程写入后 event 唤醒执行线程。
     变量快照在每个测试项执行后也会刷新（断言失败时才能看到执行后的值）；
     prints 累计“打印变量”动作的输出，随调试状态返回给弹窗。
 
     v2 控制流的并行分支会在线程里各自走到检查点：pause_gate 串行化暂停，
     同一时刻只让一个测试项停在暂停点上（否则多条分支同时等待同一个命令事件会互相卡死）。
+    only/from 不暂停，但并行分支仍可能并发查 skip_ids，所以 skip 判定要加锁。
     """
 
-    def __init__(self, breakpoints: list[str]):
-        """保存断点集合；初始为单步模式（起步即暂停）。"""
+    def __init__(self, breakpoints: list[str], start_mode: str = "breakpoint", target: str | None = None):
+        """保存断点集合与执行范围；断点模式下初始为单步（起步即暂停）。"""
         self.breakpoints = set(breakpoints)
+        self.start_mode = start_mode
+        self.target = target
         self.mode = "step"
         self.event = threading.Event()
         self.command: str | None = None
         self.paused_at: str | None = None
         self.variables: dict[str, Any] = {}
         self.prints: list[dict[str, Any]] = []
+        # 目标测试项是否已经执行到：only 记录目标已执行，from 用来判断目标是否真的走到
+        self.target_done = False
+        # from 模式要跳过的测试节点 ID（目标之前的节点，按流程执行顺序静态算出）
+        self.skip_ids: set[str] = set()
+        self.target_lock = threading.Lock()
         # 调试被中止后置位：排在 pause_gate 后面的分支检查点看到它就直接退出，不再停住等命令
         self.aborted = False
         self.pause_gate = threading.Lock()
+
+    def should_skip(self, node_id: str) -> bool:
+        """from 模式下该测试节点是否在目标之前（跳过）；到达目标时清空跳过集合。
+
+        并行分支可能同时调用（子流程被多个分支调用时同一节点会重复执行），用 target_lock 串行化：
+        目标第一次执行后，后续重复执行（循环下一轮 / 子流程再次调用）不再跳过它前面的节点。
+        """
+        if self.start_mode != "from":
+            return False
+        with self.target_lock:
+            if node_id == self.target:
+                self.target_done = True
+                self.skip_ids = set()
+                return False
+            return node_id in self.skip_ids
 
 
 def _safe_snapshot(context: dict[str, Any]) -> dict[str, Any]:
@@ -461,18 +489,28 @@ class TestExecutor:
             with self._threads_lock:
                 self._run_threads.pop(run_id, None)
 
-    def start_debug(self, run_id: str, breakpoints: list[str]) -> None:
-        """为运行注册调试会话（须在 submit 前调用，保证执行线程起步即见会话）。"""
+    def start_debug(
+        self, run_id: str, breakpoints: list[str], start_mode: str = "breakpoint", target: str | None = None
+    ) -> None:
+        """为运行注册调试会话（须在 submit 前调用，保证执行线程起步即见会话）。
+
+        start_mode/target 指定直接执行范围：only 只执行 target，from 从 target 往后执行；
+        默认 breakpoint 保持原有的断点单步行为。
+        """
         with self._debug_lock:
-            self.debug_sessions[run_id] = _DebugSession(breakpoints)
+            self.debug_sessions[run_id] = _DebugSession(breakpoints, start_mode, target)
 
     def debug_command(self, run_id: str, command: str) -> bool:
-        """下发调试命令（continue/step/stop）；仅在暂停中接受，返回是否已受理。
+        """下发调试命令（continue/step/stop）；仅在暂停中或直接执行模式的中止请求受理。
 
         受理与执行线程取命令共用 _debug_lock：交接进行中（执行线程已经醒来、还没解除暂停）不受理，
         这时受理的命令会被随后的清事件弄丢。上一条命令还没被执行线程取走时同样不受理：
         会话里只放得下一条命令，这时受理等于让后到的把先到的覆盖掉，接口说“已受理”的那条不会被执行。
+
+        only/from 直接执行模式没有暂停点：stop 不再等暂停，直接置 aborted，由执行线程在下一个
+        测试项边界抛 DebugAborted 退出（当前正在执行的动作会先跑完）。
         """
+        direct_stop = False
         with self._debug_lock:
             session = self.debug_sessions.get(run_id)
             if session is None:
@@ -483,6 +521,12 @@ class TestExecutor:
                 session.command = command
                 session.event.set()
                 return True
+            if command == "stop" and session.start_mode in {"only", "from"} and not session.aborted:
+                session.aborted = True
+                direct_stop = True
+        if direct_stop:
+            self._abort_interactions(run_id)
+            return True
         # 不在断点上：流程可能正停在人工确认/输入弹窗里等员工——中止对它同样生效（按终止唤醒弹窗），
         # 否则关掉调试窗口后这次运行既中止不了、又占着工位
         if command == "stop" and self._interaction_waiting(run_id):
@@ -512,6 +556,9 @@ class TestExecutor:
                 "paused": session.paused_at is not None,
                 "paused_at": session.paused_at,
                 "mode": session.mode,
+                "start_mode": session.start_mode,
+                "target": session.target,
+                "target_done": session.target_done,
                 "breakpoints": sorted(session.breakpoints),
                 # 暂停时为该测试项执行前的变量；测试项执行后立即刷新为执行后的值
                 "variables": dict(session.variables),
@@ -525,6 +572,9 @@ class TestExecutor:
             "paused": False,
             "paused_at": None,
             "mode": session.mode,
+            "start_mode": session.start_mode,
+            "target": session.target,
+            "target_done": session.target_done,
             "breakpoints": sorted(session.breakpoints),
             "variables": dict(session.variables),
             "prints": [dict(entry) for entry in session.prints],
@@ -1148,12 +1198,12 @@ class TestExecutor:
             now = utc_now()
             self.db.execute(
                 "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
-                "WHERE run_id = ? AND status = 'RUNNING'",
+                "WHERE run_id = ? AND status = 'RUNNING' AND skipped = 0",
                 ("操作员终止测试（人工确认/输入弹窗）", now, run_id),
             )
             self.db.execute(
                 "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
-                "WHERE run_id = ? AND status = 'PENDING'",
+                "WHERE run_id = ? AND status = 'PENDING' AND skipped = 0",
                 ("操作员终止测试，本项未执行", now, run_id),
             )
             # v2 控制流：终止时还开着的控制节点（并行/循环/子任务）记为中断
@@ -1169,7 +1219,7 @@ class TestExecutor:
             now = utc_now()
             self.db.execute(
                 "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
-                "WHERE run_id = ? AND status IN ('PENDING', 'RUNNING')",
+                "WHERE run_id = ? AND status IN ('PENDING', 'RUNNING') AND skipped = 0",
                 (f"测试执行异常：{exc}", now, run_id),
             )
             self.db.execute(
@@ -1232,6 +1282,13 @@ class TestExecutor:
             from .control_flow import ControlFlowRunner
 
             ControlFlowRunner(self, run, script, protocols, flashers).execute()
+            session = self.debug_sessions.get(run_id)
+            if session is not None and session.start_mode in {"only", "from"} and not session.target_done:
+                # 目标藏在未走到的条件分支/未被调用的子流程里：让人知道这次什么都没测
+                self.db.execute(
+                    "UPDATE test_runs SET error = ? WHERE id = ?",
+                    ("调试目标测试项没有执行（前置条件未满足或目标位于未走到的分支）", run_id),
+                )
             return
         context: dict[str, Any] = {
             **script.get("variables", {}),
@@ -1241,8 +1298,42 @@ class TestExecutor:
             "run_id": run_id,
             "product_model": run["product_model"],
         }
+        session = self.debug_sessions.get(run_id)
+        debug_mode = session.start_mode if session is not None else None
+        target_index: int | None = None
+        if session is not None and debug_mode in {"only", "from"}:
+            target_index = next(
+                (index for index, step in enumerate(script["steps"]) if step["id"] == session.target), None
+            )
+            if target_index is None:
+                raise RuntimeError(f"调试目标测试项 {session.target} 不在流程里")
+        only_done = False
         stop_remaining = False
         for index, step in enumerate(script["steps"]):
+            if session is not None and session.aborted:
+                # 直接执行模式下点了「中止」：在测试项边界退出（当前动作会先跑完）
+                raise DebugAborted("调试已手动中止")
+            if session is not None and debug_mode == "only" and (only_done or step["id"] != session.target):
+                self._mark_debug_skipped(run_id, step, "未执行（调试：只执行选中的测试项）")
+                continue
+            if session is not None and debug_mode == "from" and target_index is not None and index < target_index:
+                self._mark_debug_skipped(run_id, step, "未执行（调试：从选中的步骤开始执行）")
+                continue
+            if step.get("disabled"):
+                # 流程里屏蔽的测试项：不执行任何动作，也不因前序失败被标成失败，报告里显示 SKIP；
+                # 调试的 only/from 选中了它时明确告诉人“这一项被屏蔽了”（与 v2 控制流同样的判定顺序）
+                self._register_skipped(
+                    run_id, step["id"], step["id"], step["id"], step["name"], index,
+                )
+                if session is not None and step["id"] == session.target:
+                    session.target_done = True
+                    if debug_mode == "only":
+                        only_done = True
+                        self.db.execute(
+                            "UPDATE test_runs SET error = ? WHERE id = ?",
+                            ("调试目标测试项已屏蔽，未执行（在流程编排里取消屏蔽后再调试）", run_id),
+                        )
+                continue
             if stop_remaining:
                 # on_fail=stop 的失败项之后的所有步骤标记为未执行
                 self.db.execute(
@@ -1255,8 +1346,7 @@ class TestExecutor:
                 "UPDATE test_runs SET current_item = ? WHERE id = ?",
                 (step["id"], run_id),
             )
-            session = self.debug_sessions.get(run_id)
-            if session is not None:
+            if session is not None and debug_mode == "breakpoint":
                 # 调试检查点：命中断点或单步模式时在此暂停，等待继续/单步/中止命令
                 self._debug_checkpoint(session, run_id, step, context)
             # 计时从调试暂停结束、测试项真正开始执行算起：暂停等待的时间不计入耗时
@@ -1321,8 +1411,45 @@ class TestExecutor:
                 # 弹窗里看到的是执行后的变量，而不是执行前的旧快照或空对象
                 session.variables = _safe_snapshot(context)
                 session.prints.extend({**entry, "step": step["name"]} for entry in item_prints)
+            if session is not None and debug_mode == "only":
+                # 只执行选中这一项：目标跑完（无论成败）就不再执行后面的步骤
+                session.target_done = True
+                only_done = True
+            elif session is not None and debug_mode == "from" and step["id"] == session.target:
+                session.target_done = True
             if final_status == "FAIL" and step["on_fail"] == "stop":
                 stop_remaining = True
+
+    def _register_skipped(
+        self,
+        run_id: str,
+        item_id: str,
+        node_id: str,
+        path: str,
+        name: str,
+        sequence: int,
+        iteration: Any = None,
+    ) -> None:
+        """登记流程里屏蔽（disabled）的测试项：状态保持 PENDING、skipped=1，报告里映射为 SKIP。
+
+        v1 的运行在开始时就预建了 PENDING 行，这里用 UPSERT 覆盖；v2 的测试项执行时才登记，
+        屏蔽项也在这里补一行，报告里才能看到“这一项被屏蔽了”而不是凭空消失。
+        """
+        self.db.execute(
+            "INSERT INTO test_items(run_id, item_id, node_id, path, iteration, item_name, sequence, "
+            "status, message, skipped, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, 1, ?) "
+            "ON CONFLICT(run_id, item_id) DO UPDATE SET node_id = excluded.node_id, path = excluded.path, "
+            "iteration = excluded.iteration, item_name = excluded.item_name, sequence = excluded.sequence, "
+            "status = 'PENDING', message = excluded.message, skipped = 1, finished_at = excluded.finished_at",
+            (run_id, item_id, node_id, path, iteration, name, sequence, "已屏蔽（流程设置）", utc_now()),
+        )
+
+    def _mark_debug_skipped(self, run_id: str, step: dict[str, Any], message: str) -> None:
+        """调试 only/from 模式标记不执行的测试项：保留 PENDING（库里只允许这几种状态），用 message 说明原因。"""
+        self.db.execute(
+            "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
+            (message, run_id, step["id"]),
+        )
 
     def _finalize(self, run_id: str) -> str:
         """收尾：汇总测试项/控制流/烧录记录生成唯一正式报告，返回报告 ID。
@@ -1341,6 +1468,7 @@ class TestExecutor:
             finished_at = utc_now()
             items = []
             for row in rows:
+                skipped = bool(row["skipped"])
                 items.append({
                     "item_id": row["item_id"],
                     "node_id": row["node_id"] or row["item_id"],
@@ -1348,8 +1476,11 @@ class TestExecutor:
                     "iteration": row["iteration"],
                     "name": row["item_name"],
                     "sequence": row["sequence"],
-                    # 收尾时仍处于 PENDING/RUNNING 的项按失败计入（异常中断场景）
-                    "status": "FAIL" if row["status"] in {"PENDING", "RUNNING"} else row["status"],
+                    # 流程里屏蔽的项统一显示 SKIP；收尾时仍处于 PENDING/RUNNING 的项按失败计入（异常中断场景）
+                    "status": "SKIP" if skipped else (
+                        "FAIL" if row["status"] in {"PENDING", "RUNNING"} else row["status"]
+                    ),
+                    "skipped": skipped,
                     "expected": row["expected"],
                     "actual": row["actual"],
                     "message": row["message"],
@@ -1362,22 +1493,48 @@ class TestExecutor:
                     "duration_ms": row["duration_ms"],
                 })
             passed = sum(item["status"] == "PASS" for item in items)
-            failed = len(items) - passed
-            status = "PASS" if failed == 0 and items and not run["error"] else "FAIL"
-            if not items and not run["error"] and not run["debug"]:
+            failed = sum(item["status"] == "FAIL" for item in items)
+            skipped_count = sum(item["status"] == "SKIP" for item in items)
+            # 屏蔽项不参与判定：至少执行过一个测试项、且执行过的全部通过，整体才算 PASS
+            status = "PASS" if failed == 0 and passed + failed > 0 and not run["error"] else "FAIL"
+            if run["debug"]:
+                # 调试 only/from 模式下被跳过的项保持 PENDING（库里只有 PENDING/RUNNING/PASS/FAIL 四种状态），
+                # 不能算失败：整体状态只看真正执行过的项。调试中止/异常带 error 时仍判 FAIL（与原有行为一致）。
+                executed = [
+                    row["status"] for row in rows
+                    if not row["skipped"] and row["status"] in {"PASS", "FAIL"}
+                ]
+                status = (
+                    "PASS"
+                    if executed and all(item == "PASS" for item in executed) and not run["error"]
+                    else "FAIL"
+                )
+            if passed + failed == 0 and not run["error"] and not run["debug"]:
                 # 合法的“按条件全部跳过”路径也判 FAIL：但要让人看得出“什么都没执行”，
                 # 而不是对着一列空明细和一份失败报告猜原因。
+                # 全部测试项都被屏蔽是另一种情况，提示要人回流程编排里处理。
                 # 调试运行除外：v2 的测试项在执行时才登记，起步即暂停就中止时本来就没有测试项，
                 # 这不是流程配置问题，不该盖一条误导性的错误信息。
+                message = (
+                    "没有执行任何测试项（全部测试项都已屏蔽），请检查流程配置"
+                    if skipped_count
+                    else "没有执行任何测试项（流程条件未满足或流程为空），请检查流程配置"
+                )
                 connection.execute(
-                    "UPDATE test_runs SET error = ? WHERE id = ?",
-                    ("没有执行任何测试项（流程条件未满足或流程为空），请检查流程配置", run_id),
+                    "UPDATE test_runs SET error = ? WHERE id = ?", (message, run_id)
                 )
             duration_ms = _elapsed_ms(run["started_at"])
             report_id = new_id("report")
             # 报告编号里的日期用本地日期：凌晨测试的报告编号不该是前一天
             report_no = f"RPT-{datetime.now().astimezone():%Y%m%d}-{uuid.uuid4().hex[:8].upper()}"
-            summary = {"total": len(items), "passed": passed, "failed": failed}
+            # total 只统计真正参与判定的项（passed + failed），屏蔽项单独计数：
+            # 老页面/统计里的“通过 x/y”含义不变，报告页再补充显示“屏蔽 N 项”
+            summary = {
+                "total": passed + failed,
+                "passed": passed,
+                "failed": failed,
+                "skipped": skipped_count,
+            }
             controls = connection.execute(
                 "SELECT * FROM control_events WHERE run_id = ? ORDER BY id", (run_id,)
             ).fetchall()

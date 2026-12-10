@@ -152,21 +152,23 @@ function onFlowChange() {
 const running = computed(() => run.value?.status === "RUNNING");
 const pickersDisabled = computed(() => running.value || starting.value);
 
-/** 未运行时的测试项预览（PENDING）；运行中显示运行明细。 */
+/** 未运行时的测试项预览（PENDING；流程里屏蔽的项显示 SKIP）；运行中显示运行明细。 */
 const tableItems = computed<RunItem[]>(() => {
   if (run.value) return run.value.items;
   const script = currentScript.value;
   if (!script) return [];
   return previewTestNodes(script.definition).map((step) => ({
     name: step.name,
-    status: "PENDING",
+    status: step.disabled ? "SKIP" : "PENDING",
+    message: step.disabled ? "已屏蔽（流程设置）" : undefined,
     expected: step.actions?.find((action) => action.type === "assert")?.expected,
   }));
 });
 
 const progress = computed(() => {
   if (!run.value) return 0;
-  const completed = run.value.items.filter((item) => ["PASS", "FAIL"].includes(item.status)).length;
+  // SKIP 也是“这一项已经处理完”（屏蔽项不执行），进度条不能停在半截
+  const completed = run.value.items.filter((item) => ["PASS", "FAIL", "SKIP"].includes(item.status)).length;
   return run.value.items.length ? (completed / run.value.items.length) * 100 : 0;
 });
 
@@ -575,7 +577,7 @@ onUnmounted(() => {
               <td class="num">{{ String(index + 1).padStart(2, "0") }}</td>
               <td>
                 {{ item.name }}
-                <span v-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message">{{ item.message }}</span>
+                <span v-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message" :class="{ 'skip-message': item.status === 'SKIP' }">{{ item.message }}</span>
                 <details v-if="item.prints?.length" class="item-prints">
                   <summary class="text-button">打印（{{ item.prints.length }} 条）</summary>
                   <pre>{{ item.prints.map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
@@ -583,7 +585,7 @@ onUnmounted(() => {
               </td>
               <td class="mono" :title="displayValue(item.actual)">{{ displayValue(item.actual) }}</td>
               <td>{{ displayValue(item.expected) }}</td>
-              <td class="num">{{ item.status === "PENDING" ? "—" : formatDuration(item.duration_ms) }}</td>
+              <td class="num">{{ ["PENDING", "SKIP"].includes(item.status) ? "—" : formatDuration(item.duration_ms) }}</td>
               <td><StatusBadge :status="item.status" /></td>
             </tr>
             <tr v-if="!tableItems.length"><td colspan="6" class="empty-row">请选择测试流程</td></tr>
@@ -745,10 +747,12 @@ onUnmounted(() => {
 .test-table td { font-size: 13px; }
 .test-table td:nth-child(3) { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-message { display: block; margin-top: 2px; color: var(--fail); font-size: 12px; }
+.item-message.skip-message { color: var(--warning); }
 /* “打印变量”动作的输出：默认收起，点开看每条“显示名 = 值” */
 .item-prints pre { max-height: 160px; overflow: auto; margin: 6px 0 2px; padding: 6px 8px; background: var(--surface-3); border-radius: 6px; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
 /* 测试项行底色：结果语义色的淡淡一层 */
 .row-pass { background: color-mix(in srgb, var(--pass) 7%, transparent); }
+.row-skip { background: color-mix(in srgb, var(--warning) 6%, transparent); }
 .row-fail { background: color-mix(in srgb, var(--fail) 8%, transparent); }
 .row-running { background: color-mix(in srgb, var(--running) 10%, transparent); }
 

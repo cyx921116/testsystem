@@ -64,7 +64,7 @@ function summaryFields(r: ReportDetail): [string, string][] {
     ["开始时间", formatTime(r.started_at)],
     ["完成时间", formatTime(r.finished_at)],
     ["总耗时", formatDuration(r.duration_ms)],
-    ["结果统计", `${r.summary.passed} PASS / ${r.summary.failed} FAIL`],
+    ["结果统计", `${r.summary.passed} PASS / ${r.summary.failed} FAIL${r.summary.skipped ? ` / ${r.summary.skipped} SKIP` : ""}`],
   ];
 }
 
@@ -169,7 +169,7 @@ function printReport() {
       <div class="report-verdict">
         <StatusBadge :status="report.status" />
         <strong :class="report.status === 'PASS' ? 'pass' : 'fail'">{{ report.status === "PASS" ? "合格" : "不合格" }}</strong>
-        <span>共 {{ report.summary.total }} 项：{{ report.summary.passed }} 项通过，{{ report.summary.failed }} 项失败</span>
+        <span>共 {{ report.summary.total }} 项参与判定：{{ report.summary.passed }} 项通过，{{ report.summary.failed }} 项失败<template v-if="report.summary.skipped">；另有 {{ report.summary.skipped }} 项已屏蔽（不参与判定）</template></span>
       </div>
 
       <div class="report-summary">
@@ -199,7 +199,7 @@ function printReport() {
                 <span class="sn-secondary">期望 {{ displayValue(item.expected) }}</span>
               </td>
               <td>{{ item.attempts || 0 }}</td>
-              <td>{{ formatDuration(item.duration_ms) }}</td>
+              <td>{{ item.status === "SKIP" ? "—" : formatDuration(item.duration_ms) }}</td>
               <td><StatusBadge :status="item.status" /></td>
             </tr>
           </tbody>

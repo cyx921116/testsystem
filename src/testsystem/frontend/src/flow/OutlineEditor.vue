@@ -886,7 +886,7 @@ function onInspectorDuplicate() {
             <div
               :id="pathId(row.path)"
               class="outline-row step-row"
-              :class="{ selected: row.key === selectedKey, droppable: dropKey === row.key }"
+              :class="{ selected: row.key === selectedKey, droppable: dropKey === row.key, 'disabled-node': row.node.disabled }"
               :style="{ paddingLeft: `${10 + row.depth * 20}px` }"
               draggable="true"
               @pointerdown="onRowPointerDown"
@@ -918,6 +918,7 @@ function onInspectorDuplicate() {
                 @blur="commitRename"
               >
               <strong v-else class="outline-name" title="双击重命名" @dblclick.stop="beginRename(row)">{{ row.node.name || "（未命名）" }}</strong>
+              <span v-if="row.node.disabled" class="outline-disabled-chip" title="执行时跳过此项；在右侧详情取消屏蔽">已屏蔽</span>
               <span class="outline-summary">{{ summaryOf(row.node, "test") }}</span>
               <span class="outline-row-actions" @click.stop>
                 <button type="button" title="上移" :disabled="isFirstSibling(row)" @click.stop="moveSibling(row, -1)">↑</button>
@@ -941,7 +942,7 @@ function onInspectorDuplicate() {
             <div
               :id="pathId(row.path)"
               class="outline-row"
-              :class="[`outline-${row.type}`, { selected: row.key === selectedKey, droppable: dropKey === row.key }]"
+              :class="[`outline-${row.type}`, { selected: row.key === selectedKey, droppable: dropKey === row.key, 'disabled-node': row.node.disabled }]"
               :style="{ paddingLeft: `${10 + row.depth * 20}px` }"
               draggable="true"
               @pointerdown="onRowPointerDown"
@@ -983,6 +984,7 @@ function onInspectorDuplicate() {
                 @blur="commitRename"
               >
               <strong v-else class="outline-name" title="双击重命名" @dblclick.stop="beginRename(row)">{{ row.node.name || "（未命名）" }}</strong>
+              <span v-if="row.node.disabled" class="outline-disabled-chip" title="执行时跳过此项；在右侧详情取消屏蔽">已屏蔽</span>
               <span class="outline-summary">{{ summaryOf(row.node, row.type) }}</span>
               <span class="outline-row-actions" @click.stop>
                 <button type="button" title="上移" :disabled="isFirstSibling(row)" @click.stop="moveSibling(row, -1)">↑</button>
@@ -1161,6 +1163,9 @@ function onInspectorDuplicate() {
 /* 控制节点的文字标签（测试项不显示，避免满屏重复） */
 .outline-type-chip { flex: none; padding: 1px 5px; border-radius: 4px; background: var(--surface-3); color: var(--text-2); font-size: 10px; font-weight: 600; }
 .outline-name { flex: 0 1 auto; overflow: hidden; color: var(--text); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+/* 已屏蔽：执行时跳过，行内用胶囊标出来，名称淡化避免和正常项混淆 */
+.outline-disabled-chip { flex: none; padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
+.outline-row.disabled-node .outline-name { color: var(--text-3); }
 .outline-summary { flex: 1 1 auto; overflow: hidden; color: var(--text-3); font-size: 10.5px; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 /* hover / 选中时行尾长出一排操作按钮：给摘要让出位置，避免把摘要挤成半截 */
 .outline-row:hover .outline-summary, .outline-row.selected .outline-summary { padding-right: 86px; }

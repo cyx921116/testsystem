@@ -282,7 +282,9 @@ class StartPayload(SNPayload):
     """开始测试请求体；operator 字段仅为兼容保留，实际取登录用户名（防伪造）。"""
 
     operator: str | None = Field(default=None, max_length=64)
-    # 管理员单步调试：{"breakpoints": [步骤ID, ...]}；调试运行不生成报告、不计复测次数
+    # 单步调试：{"mode": "breakpoint"|"only"|"from", "breakpoints": [步骤ID], "target": 步骤ID}
+    # breakpoint 从头执行按断点暂停；only 只执行 target；from 从 target 开始往后执行。
+    # 调试运行不生成报告、不计复测次数
     debug: dict[str, Any] | None = None
 
 
@@ -531,6 +533,48 @@ def _get_script(script_id: int, enabled_only: bool = True) -> sqlite3.Row:
     return row
 
 
+def _debug_target_exists(definition: dict[str, Any], target: str) -> bool:
+    """调试目标节点是否存在于流程定义里（v1 顶层步骤；v2 递归到条件/并行/循环与全部子流程）。
+
+    这里按“流程里有没有这个节点”判断，不按调用关系：目标在被调用到的子流程里时执行器能定位到；
+    在没被调用的子流程里会由执行器给出运行错误（好过在选步骤时因为调用顺序误报 422）。
+    """
+    if int(definition.get("schema_version") or 1) == 1:
+        return any(str(step.get("id")) == target for step in definition.get("steps", []))
+
+    found = False
+
+    def walk(steps: list[dict[str, Any]] | None) -> None:
+        """递归扫描一段节点序列里的测试节点。"""
+        nonlocal found
+        for node in steps or []:
+            if found:
+                return
+            node_type = node.get("type", "test")
+            if node_type == "test":
+                if str(node.get("id")) == target:
+                    found = True
+                    return
+            elif node_type == "condition":
+                walk(node.get("then"))
+                if not found:
+                    walk(node.get("else"))
+            elif node_type == "parallel":
+                for branch in node.get("branches") or []:
+                    walk(branch.get("steps"))
+                    if found:
+                        return
+            elif node_type == "loop":
+                walk(node.get("steps"))
+
+    walk(definition.get("steps", []))
+    for subflow in (definition.get("subflows") or {}).values():
+        if found:
+            break
+        walk(subflow.get("steps"))
+    return found
+
+
 def _validate_sn(sn: str) -> str:
     """按工位策略的 SN 正则做完整匹配校验；不合法返回 422，正则配置失效返回 500。"""
     sn = sn.strip()
@@ -590,9 +634,14 @@ def _repeat_test_guard() -> bool:
 
 
 def _flow_comm_names(definition: dict[str, Any]) -> list[str]:
-    """流程里各测试项引用的通讯项名字（没指定 comm 的就是该协议的内置项），去重并保持出现顺序。"""
+    """流程里各测试项引用的通讯项名字（没指定 comm 的就是该协议的内置项），去重并保持出现顺序。
+
+    屏蔽（disabled）的测试项不会执行，不占用通讯资源，也不该因为它们引用的硬件忙而拦住整次运行。
+    """
     names: list[str] = []
     for node in iter_test_nodes(definition):
+        if node.get("disabled"):
+            continue
         name = str(node.get("comm") or node.get("protocol") or "")
         if name and name not in names:
             names.append(name)
@@ -601,9 +650,11 @@ def _flow_comm_names(definition: dict[str, Any]) -> list[str]:
 
 def _flow_flasher_specs(definition: dict[str, Any]) -> list[tuple[str, str]]:
     """流程里 flash 动作要用的（通道名, 运行时串口）：未指定通道走默认通道（空串），
-    串口为空表示用通道里保存的串口（旧配置）。按组合去重保序。"""
+    串口为空表示用通道里保存的串口（旧配置）。按组合去重保序；屏蔽的测试项不占用烧录通道。"""
     specs: list[tuple[str, str]] = []
     for node in iter_test_nodes(definition):
+        if node.get("disabled"):
+            continue
         for action in node.get("actions") or []:
             if action.get("type") == "flash":
                 name = str(action.get("flasher") or "").strip()
@@ -722,7 +773,9 @@ def _run(run_id: str) -> dict[str, Any]:
                 "iteration": item["iteration"],
                 "name": item["item_name"],
                 "sequence": item["sequence"],
-                "status": item["status"],
+                # 屏蔽项（skipped=1）对前端统一显示 SKIP，方便执行台/报告直接展示
+                "status": "SKIP" if item["skipped"] else item["status"],
+                "skipped": bool(item["skipped"]),
                 "expected": item["expected"],
                 "actual": item["actual"],
                 "message": item["message"],
@@ -2289,11 +2342,23 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     operator = request.state.user["username"]
     definition = json.loads(script["definition_json"])
     debug_breakpoints: list[str] | None = None
+    debug_mode = "breakpoint"
+    debug_target: str | None = None
     if payload.debug is not None:
-        # 单步调试：需流程编排功能。v1 步骤式与 v2 控制流都支持（v2 在测试节点执行前暂停）；
-        # 调试运行不生成报告、不计复测次数
+        # 单步调试：需流程编排功能。v1 步骤式与 v2 控制流都支持；调试运行不生成报告、不计复测次数。
+        # 执行范围：breakpoint 从头开始按断点暂停；only 只执行 target；from 从 target 开始往后跑。
         if "scripts" not in request.state.user["features"]:
             raise HTTPException(403, "单步调试需要流程编排功能权限")
+        debug_mode = str(payload.debug.get("mode") or "breakpoint")
+        if debug_mode not in {"breakpoint", "only", "from"}:
+            raise HTTPException(422, "debug.mode 只能是 breakpoint / only / from")
+        if debug_mode in {"only", "from"}:
+            raw_target = payload.debug.get("target")
+            if not isinstance(raw_target, str) or not raw_target.strip():
+                raise HTTPException(422, "只执行/从选中步骤执行时必须指定 debug.target（测试节点 ID）")
+            debug_target = raw_target.strip()
+            if not _debug_target_exists(definition, debug_target):
+                raise HTTPException(422, f"调试目标测试项 {debug_target} 不在流程里")
         raw_breakpoints = payload.debug.get("breakpoints", [])
         if not isinstance(raw_breakpoints, list):
             raise HTTPException(422, "debug.breakpoints 必须是节点 ID 列表")
@@ -2413,10 +2478,18 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
             )
             if definition.get("schema_version", 1) == 1:
                 for sequence, step in enumerate(definition["steps"]):
+                    # 屏蔽项在创建时就标 skipped=1：执行器跳过它之前如果运行异常中断，
+                    # 收尾阶段不会把它当成“未执行/失败”（报告里始终是 SKIP）
+                    disabled = bool(step.get("disabled"))
                     connection.execute(
-                        "INSERT INTO test_items(run_id, item_id, node_id, path, item_name, sequence, status) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 'PENDING')",
-                        (run_id, step["id"], step["id"], step["id"], step["name"], sequence),
+                        "INSERT INTO test_items(run_id, item_id, node_id, path, item_name, sequence, "
+                        "status, skipped, message, finished_at) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)",
+                        (
+                            run_id, step["id"], step["id"], step["id"], step["name"], sequence,
+                            1 if disabled else 0,
+                            "已屏蔽（流程设置）" if disabled else None,
+                            utc_now() if disabled else None,
+                        ),
                     )
     except sqlite3.IntegrityError as exc:
         RESOURCES.release(owner)
@@ -2425,8 +2498,8 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
         RESOURCES.release(owner)
         raise
     if debug_breakpoints is not None:
-        # 先注册调试会话再提交执行，保证执行线程起步即进入暂停
-        executor.start_debug(run_id, debug_breakpoints)
+        # 先注册调试会话再提交执行：断点模式起步即暂停；only/from 直接按执行范围执行
+        executor.start_debug(run_id, debug_breakpoints, debug_mode, debug_target)
     executor.submit(run_id)
     return _run(run_id)
 

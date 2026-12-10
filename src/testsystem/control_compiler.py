@@ -20,6 +20,7 @@ from .compiler import (
     STATION_CODE_PATTERN,
     SUPPORTED_PROTOCOLS,
     ScriptValidationError,
+    _normalize_disabled,
     _normalize_max_retests,
     _integer,
     _number,
@@ -100,6 +101,7 @@ def _sequence(
             _validate_comm(node, node_path, errors, comm_items)
             _number(node.get("timeout_ms", 5000), f"{node_path}.timeout_ms", errors, 1, 300000)
             _integer(node.get("retries", 0), f"{node_path}.retries", errors, 0, 10)
+            _normalize_disabled(node, node_path, errors)
             actions = node.get("actions")
             if not isinstance(actions, list) or not actions:
                 errors.append(f"{node_path}.actions 至少需要一个动作")

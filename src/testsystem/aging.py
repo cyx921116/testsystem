@@ -157,6 +157,9 @@ def extract_steps(definition: dict[str, Any]) -> list[dict[str, Any]]:
                 f"老化只支持按顺序执行的流程：「{title}」是控制节点（条件/循环/并行/子任务），"
                 "请在流程编排里另存一个只含测试项的流程"
             )
+        if node.get("disabled"):
+            # 流程里屏蔽的测试项不执行：老化也不校验它的动作类型、不占用通讯资源
+            continue
         actions = [action for action in node.get("actions") or [] if isinstance(action, dict)]
         if any(action.get("type") == "flash" for action in actions):
             raise AgingError(f"老化流程不支持固件烧录动作：「{title}」")
@@ -168,6 +171,8 @@ def extract_steps(definition: dict[str, Any]) -> list[dict[str, Any]]:
         step["retries"] = int(step["retries"] or 0)
         step["on_fail"] = step["on_fail"] or "stop"
         collected.append(step)
+    if not collected:
+        raise AgingError("流程里的测试项都已屏蔽，没有可执行的老化测试项")
     return collected
 
 

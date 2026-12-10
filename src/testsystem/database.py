@@ -175,6 +175,8 @@ CREATE TABLE IF NOT EXISTS test_items (
     started_at TEXT,
     finished_at TEXT,
     duration_ms INTEGER NOT NULL DEFAULT 0,
+    -- 流程里把该测试项设为屏蔽（disabled）时置 1：没有执行，也不计入报告的通过/失败
+    skipped INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(run_id) REFERENCES test_runs(id) ON DELETE CASCADE,
     UNIQUE(run_id, item_id)
 );
@@ -589,7 +591,8 @@ class Database:
                 finally:
                     connection.execute("PRAGMA foreign_keys = ON")
             # test_items 为控制流版本补 node_id/path/iteration 列，并用 item_id 回填历史数据；
-            # 后续新增列（打印变量动作的输出 prints_json）同样按需补齐
+            # 后续新增列（打印变量动作的输出 prints_json）同样按需补齐；
+            # skipped 为“流程里屏蔽的测试项”标记（老库补默认 0，历史数据行为不变）
             item_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(test_items)").fetchall()
             }
@@ -598,6 +601,7 @@ class Database:
                 "path": "TEXT",
                 "iteration": "INTEGER",
                 "prints_json": "TEXT NOT NULL DEFAULT '[]'",
+                "skipped": "INTEGER NOT NULL DEFAULT 0",
             }.items():
                 if name not in item_columns:
                     connection.execute(f"ALTER TABLE test_items ADD COLUMN {name} {definition}")
@@ -882,7 +886,7 @@ class Database:
             for run in running:
                 connection.execute(
                     "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
-                    "WHERE run_id = ? AND status IN ('PENDING', 'RUNNING')",
+                    "WHERE run_id = ? AND status IN ('PENDING', 'RUNNING') AND skipped = 0",
                     ("服务重启导致测试中断，可重新扫码测试", now, run["id"]),
                 )
                 connection.execute(
