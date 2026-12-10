@@ -74,16 +74,18 @@ git push origin main
 git push origin v0.3.1
 # 5. 打开 GitHub → Actions，等 package + release 两个 job 变绿（约 10~20 分钟）
 # 6. GitHub → Releases 页面：新 Release 下挂着 Windows zip 和 Linux tar.gz 两个包
-# 7. 发布包要带现网数据时：下载两个基础包，把现网数据目录注进去再传回 Release
-#    （注入 = 包内 testsystem/data/ 整目录替换为 src/data 的一致性快照：数据库 + 固件仓 + 备份 + 日志，
-#     正是打包版主程序启动时默认的数据目录；服务开着也能取，WAL/pid 运行期文件不会进包）
-python packaging/build.py --inject-data testsystem-0.3.1-windows-x64.zip
-python packaging/build.py --inject-data testsystem-0.3.1-linux-x64.tar.gz
-#    注入默认脱敏：users 表（密码哈希）与会话签名密钥不进包，解压首启自动重建默认账号
-#    （admin/admin123、operator/operator123，可用 TESTSYSTEM_ADMIN_PASSWORD / TESTSYSTEM_OPERATOR_PASSWORD
-#     环境变量覆盖初始密码），部署机器上再建正式账号改密；确实要连账号一起分发时加 --keep-credentials。
-#    然后在 Releases 页面把注入后的两个包重新上传（同名资产会提示覆盖）。
-#    注意：包里仍有 MES 上报配置、操作日志等现网业务数据，Release 必须保持仓库私有。
+# 7. 给发布包补注产线数据（每次发版都必须做）
+#    CI runner 拿不到仓库外的 src/data（gitignore 挡着），所以 CI 出的只是基础包；
+#    用一条命令下载两个平台的基础包、注进 src/data、替换 Release 上的同名资产并核对 digest：
+python packaging/inject_release.py --tag v0.3.1
+#    - 注入 = 包内 testsystem/data/ 整目录替换为 src/data 的一致性快照（数据库 + 固件仓 + 备份 + 日志），
+#      正是打包版主程序启动时默认的数据目录；服务开着也能取，WAL/pid 运行期文件不会进包
+#    - 默认脱敏：users 表（密码哈希）与会话签名密钥不进包，解压首启自动重建默认账号
+#      （admin/admin123、operator/operator123，可用 TESTSYSTEM_ADMIN_PASSWORD / TESTSYSTEM_OPERATOR_PASSWORD
+#      环境变量覆盖初始密码），部署机器上再建正式账号改密；确实要连账号一起分发时加 --keep-credentials
+#    - 只处理单个平台：--only windows / --only linux；网络不稳时下载自动断点续传、上传自动重试，
+#      注入过的包在临时目录留 .injected 标记，重跑不会重复注入
+#    - 注意：包里仍有 MES 上报配置、操作日志等现网业务数据，Release 必须保持仓库私有
 ```
 
 升级产线机器：下载对应平台的包，按[部署手册的升级步骤](DEPLOY.md)操作（先备份数据目录，再换程序目录）。
