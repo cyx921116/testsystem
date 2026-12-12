@@ -78,11 +78,19 @@ class World:
         assert saved.status_code == 200, saved.text
         return token
 
-    def add_terminal(self, station: str) -> dict[str, str]:
-        """在 Hub 上登记一台终端，返回它的 Bearer 请求头。"""
+    def add_terminal(self, station: str, device_id: str = "") -> dict[str, str]:
+        """在 Hub 上登记一台终端，返回它的 Bearer 请求头。
+
+        给了 ``device_id`` 就先握手：正式的终端上传数据前一定握过手，设备 ID 绑在 token 上——
+        服务器靠它认“这份报告是不是这台终端自己传的”。
+        """
         response = self.hub.post("/api/hub/devices", json={"station_code": station})
         assert response.status_code == 201, response.text
-        return {"Authorization": f"Bearer {response.json()['token']}"}
+        headers = {"Authorization": f"Bearer {response.json()['token']}"}
+        if device_id:
+            handshake = self.hub.post("/api/v1/handshake", headers=headers, json={"device_id": device_id})
+            assert handshake.status_code == 200, handshake.text
+        return headers
 
     def flush(self, limit: int = 200) -> None:
         """手动驱动上报线程的循环体，直到队列清空。"""
@@ -345,7 +353,8 @@ def test_account_kinds_cannot_cross_use_master_apis(world):
 
 def test_hub_relays_master_and_test_data_to_cloud(world):
     world.connect()
-    terminal = world.add_terminal("ST-A")
+    # 这台终端登记在 ST-A，同时也给 ST-B 工位传数据（一台终端可以服务多个工位）
+    terminal = world.add_terminal("ST-A", device_id="dev_terminal_a_01")
     seed_master(world.hub, terminal)
     push_master(world.hub, terminal, "station", "ST-B", {"code": "ST-B", "name": "B 工站", "enabled": True})
     ingest_run(world.hub, terminal, "RPT-0001")

@@ -19,6 +19,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,14 @@ from . import outbox
 from .client import HubClient, HubResponseError, HubUnreachable
 
 OUTBOX_DIR = "sync-outbox"
+#: 能直接当文件名用的运行包 id：字母、数字、下划线、连字符，最长 100（终端生成的 ``run_<uuid>``、
+#: 历史数据里的 ``run_xxx`` 都在范围内）。运行包按 ``<run_id>.json.gz`` 落到 sync-outbox/ 下，
+#: 所以不能含点、斜杠、冒号这类会改变路径的字符
+RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+#: Windows 的保留设备名：拿它当文件名时数据进了设备、或者直接报错，文件根本建不出来
+_RESERVED_FILE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{digit}" for digit in range(1, 10)), *(f"LPT{digit}" for digit in range(1, 10))}
+)
 INGEST_KINDS = ("run", "report.state", "flash.batch", "aging.batch", "scan.batch")
 #: 批次 kind → 服务器 /api/v1/ingest/ 下的路径（终端 → Hub 与 厂内 Hub → 云端 共用这一段发送代码）
 BATCH_PATHS = {
@@ -493,8 +502,32 @@ def build_run_bundle(
     }
 
 
+def valid_run_id(run_id: Any) -> bool:
+    """运行包 id 能不能安全地用作发件箱里的文件名（见 ``RUN_ID_PATTERN``）。
+
+    Hub 上 ``run.id`` 来自设备提交的数据，会原样拼成 ``sync-outbox/<run_id>.json.gz``：带 ``..`` 或分隔符的话，
+    一次上行就能覆盖、删除数据目录里的别的文件（报告制品等）。
+    """
+    text = str(run_id or "")
+    return RUN_ID_PATTERN.fullmatch(text) is not None and text.upper() not in _RESERVED_FILE_NAMES
+
+
+def _bundle_file(data_dir: str | Path, relative: str) -> Path:
+    """发件箱里的 bundle 文件：相对路径必须正好落在 ``sync-outbox/`` 这一层，不能借 ``..`` 指到别处。"""
+    base = Path(data_dir).resolve()
+    path = (base / relative).resolve()
+    if path.parent != (base / OUTBOX_DIR).resolve():
+        raise ValueError("bundle 路径越界")
+    return path
+
+
 def write_bundle(data_dir: str | Path, run_id: str, bundle: dict[str, Any]) -> str:
-    """把 bundle 写成 gzip 文件，返回相对数据目录的路径（outbox.payload_path）。"""
+    """把 bundle 写成 gzip 文件，返回相对数据目录的路径（outbox.payload_path）。
+
+    ``run_id`` 不能当文件名用时抛 ValueError、什么都不写：目标文件和临时文件都是按它拼出来的。
+    """
+    if not valid_run_id(run_id):
+        raise ValueError(f"运行包 id 不能用作文件名：{run_id!r}")
     root = Path(data_dir) / OUTBOX_DIR
     root.mkdir(parents=True, exist_ok=True)
     target = root / f"{run_id}.json.gz"
@@ -506,21 +539,14 @@ def write_bundle(data_dir: str | Path, run_id: str, bundle: dict[str, Any]) -> s
 
 def read_bundle(data_dir: str | Path, relative: str) -> dict[str, Any]:
     """读取并解压 outbox 里的 bundle。"""
-    path = (Path(data_dir) / relative).resolve()
-    root = Path(data_dir).resolve()
-    if root not in path.parents:
-        raise ValueError("bundle 路径越界")
-    return json.loads(gzip.decompress(path.read_bytes()).decode("utf-8"))
+    return json.loads(gzip.decompress(_bundle_file(data_dir, relative).read_bytes()).decode("utf-8"))
 
 
 def drop_bundle(data_dir: str | Path, relative: str) -> None:
-    """确认/丢弃后删除 bundle 文件（不存在不报错）。"""
+    """确认/丢弃后删除 bundle 文件（不存在不报错；不在 sync-outbox/ 里的路径一律不删）。"""
     try:
-        path = (Path(data_dir) / relative).resolve()
-        root = Path(data_dir).resolve()
-        if root in path.parents:
-            path.unlink(missing_ok=True)
-    except OSError:
+        _bundle_file(data_dir, relative).unlink(missing_ok=True)
+    except (OSError, ValueError):
         pass
 
 
@@ -531,14 +557,19 @@ def enqueue_report_state(
     run_id: str = "",
     *,
     extra: dict[str, Any] | None = None,
+    username: str = "",
 ) -> None:
     """报告状态事件（回收站/恢复/彻底删除/MES 上传结果 ``mes``），与报告行更新同事务。
 
     带 run_id 时依赖对应的运行包：运行包还没送达前，状态事件不会先发出去，
     避免“报告还没上传就被删除/恢复”导致 Hub 状态不一致。``extra`` 是事件附带的字段
     （MES 状态与上传留痕）：带 extra 的事件按 ``seq`` 排序，服务器据此丢弃晚到的旧状态。
+    ``username`` 是做这个操作的人：随事件报给服务器，服务器把它记在报告的 ``deleted_by`` 上。
     """
-    payload = {"report_no": report_no, "action": action, "at": utc_now(), **(extra or {})}
+    payload = {"report_no": report_no, "action": action, "at": utc_now()}
+    if username:
+        payload["username"] = str(username)[:64]
+    payload.update(extra or {})
     if extra is not None:
         _enqueue_stamped(
             connection, "report.state", f"{report_no}:{action}", payload, depends_on=run_id or None

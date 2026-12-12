@@ -630,7 +630,9 @@ def report_world(hub, count: int = 3) -> Any:
     for index in range(count):
         report_no, sn = f"RPT-{chr(ord('A') + index)}", f"SN-{chr(ord('A') + index)}"
         seed_report(hub.db, report_no, sn, finished_at=ago(minutes=10 - index))
-        storage.save_report(report_no, {"report_no": report_no, "sn": sn, "operator": "tester", "items": []})
+        relative, _sha, _size = storage.save_report(report_no, {"report_no": report_no, "sn": sn, "operator": "tester", "items": []})
+        # 读报告文件按库里存的 artifact_path 走：种数据时把真实路径写回报告行
+        hub.db.execute("UPDATE reports SET artifact_path = ? WHERE report_no = ?", (relative, report_no))
         numbers.append(report_no)
     return storage, numbers
 
@@ -715,7 +717,7 @@ def test_report_file_missing_is_gone_not_server_error(hub):
     详情与下载返回 410 并说明原因，不是 500；报告列表里仍能看到这份记录。"""
     client = hub.client
     storage, _numbers = report_world(hub, count=2)
-    storage.discard_report("RPT-A")
+    storage.discard_report(storage.relative_path("RPT-A"))
 
     detail = client.get("/api/reports/RPT-A")
     assert detail.status_code == 410 and "RPT-A" in detail.json()["detail"]

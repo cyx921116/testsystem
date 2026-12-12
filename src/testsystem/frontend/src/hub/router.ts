@@ -58,6 +58,7 @@ export const navItems: readonly NavItem[] = [
   { path: "/sites", name: "sites", title: "站点管理", subtitle: "登记各厂的 Hub，生成站点接入凭证", icon: "cloud", feature: "", adminOnly: true, cloudOnly: true, group: "system" },
   { path: "/uplink", name: "uplink", title: "云端上报", subtitle: "把本厂的数据上报到云端汇总服务，查看队列与失败", icon: "cloud-up", feature: "", adminOnly: true, hubOnly: true, group: "system" },
   { path: "/users", name: "users", title: "账号权限", subtitle: "管理登录账号、角色与功能分配", icon: "users", feature: "", adminOnly: true, group: "system" },
+  { path: "/update", name: "update", title: "系统更新", subtitle: "上传或从 GitHub 拉取更新包发布给终端，查看各终端版本，本机自更新", icon: "download", feature: "", adminOnly: true, group: "system" },
   { path: "/system", name: "system", title: "系统概览", subtitle: "数据量、存储占用、版本与看板设置", icon: "server", feature: "", adminOnly: true, group: "system" },
 ];
 
@@ -78,6 +79,7 @@ const pages: Record<string, () => Promise<{ default: Component }>> = {
   sites: () => import("./pages/SitesPage.vue"),
   uplink: () => import("./pages/UplinkPage.vue"),
   users: () => import("../pages/UsersPage.vue"),
+  update: () => import("./pages/UpdatePage.vue"),
   system: () => import("./pages/SystemPage.vue"),
 };
 

@@ -168,10 +168,12 @@ Testsystem/
         ├── flasher.py         固件烧录框架：固件仓、烧录后端与记录
         ├── flow_table.py      Excel 表格导入：列定义与别名、xlsx 读取、表格 → v1 流程、模板生成
         ├── maintenance.py     后台维护：清理过期轮次记录/操作日志、按设置自动备份
+        ├── updater.py         在线更新：版本/包名解析、检查下载、安全解包、安装（更新脚本换目录、失败回滚）、终端侧检查线程
+        ├── server_runtime.py  运行中的 uvicorn server 句柄：更新安装完请求优雅停机
         ├── mes.py             MES 报文构造、HTTP 上传、上传日志
         ├── mes_master.py      MES 主数据同步（产品/工站）与本地维护
-        ├── hub/               主数据服务端：设备 token、主数据分发、数据上行、报告制品、管理页
-        ├── hubsync/           终端同步：outbox、五个后台线程、自助接入与查找服务端、主数据推送 / 长轮询拉取、固件下载登记、运行包打包、心跳
+        ├── hub/               主数据服务端：设备 token、主数据分发、数据上行、报告制品、管理页、更新包仓库与分发（update.py）
+        ├── hubsync/           终端同步：outbox、五个后台线程、自助接入与查找服务端、主数据推送 / 长轮询拉取、固件下载登记、更新包下载（client.py）、运行包打包、心跳
         ├── protocols.py       各通讯协议适配器
         ├── protocol_definitions.py 协议字段元数据和默认连接参数
         ├── utils.py           时间、ID、JSON、模板变量、附件下载头工具
@@ -644,8 +646,8 @@ registers.0
 
 - `SUPPORTED_PROTOCOLS`：后端允许执行的协议名。
 - `ACTION_TYPES`：允许的动作类型（`request`、`send`、`receive`、`execute`、`read_signals`、`set`、`extract`、`assert`、`sleep`、`flash`、`print`、`confirm`、`input`、`camera_view`）。
-- `EXTRACT_VALUE_TYPES`：「文本提数」存入变量的方式（`auto` / `number` / `text`）；`_validate_extract()` 校验`source` / `pattern` / `variable` 必填、正则合法、捕获组在范围内，并用 `utils.regex_backtracking_risk()` 拦下灾难性回溯的写法。
-- `ASSERT_OPERATORS`：允许的断言操作符。
+- `EXTRACT_VALUE_TYPES`：「文本提数」存入变量的方式（`auto` / `number` / `text`）；`_validate_extract()` 校验`source` / `pattern` / `variable` 必填、正则合法、捕获组在范围内，并用 `utils.regex_backtracking_risk()` 拦下回溯量会失控的写法（判法见 [控制流说明](CONTROL_FLOW.md) 的「正则回溯检查」）。
+- `ASSERT_OPERATORS`：允许的断言操作符。`regex` 的期望值同样要合法且没有回溯失控的写法（保存时拦下；执行时 `_regex_search()` 先看实际值长度和这个正则的安全长度，升级前存的流程里回溯量会失控的正则不去匹配）。
 - `ID_PATTERN`：步骤 ID 规则，字母开头，最长 40 位。
 - `VARIABLE_PATTERN`：变量名规则。
 - `DEFAULT_SCRIPT`：首次启动创建的仿真演示流程。
@@ -1113,7 +1115,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | --- | --- |
 | `equals` / `not_equals` | 等于 / 不等于 |
 | `contains` / `not_contains` | 字符串包含或容器包含 / 相反 |
-| `regex` | Python 正则搜索 |
+| `regex` | Python 正则搜索。回溯量会失控的写法不去匹配（抛 `ValueError`，按“断言数据无法比较”失败）：指数级的一律不匹配，回溯量偏大的只在这个正则的安全长度以内匹配（`utils.regex_safe_length`）；实际值超过 `REGEX_ASSERT_MAX_CHARS`（5000）个字符同样按失败处理——正则匹配期间占着 GIL，卡住的是整个服务 |
 | `gt` / `gte` / `lt` / `lte` | 转浮点数后比较大小 |
 | `between` | `下限 <= 实际值 <= 上限`，闭区间 |
 | `truthy` | 真值判断 |
@@ -2237,7 +2239,8 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 - 启动器（`tests/test_server_startup.py`）：端口空闲直接启动；端口上还有能应答健康检查的本系统实例时不结束它；占用者是不相干的 python 进程时不结束、报错退出；确认是残留（PID 文件记录 / 命令行带本项目入口）才结束并释放；PID 文件在启动时写入、正常退出和 Ctrl+C 时删除；`--restore` 走恢复而不是启动服务。
 - 备份与维护（`tests/test_resource_conflicts.py`）：备份创建（服务运行中）/ 列表 / 下载 / 删除 / 自动备份轮换（手动备份不受影响）/ 恢复（旧数据挪到 restore-previous、服务未停止时拒绝、损坏的备份不动原数据）；后台维护清理过期轮次记录（只清“通过”的）与操作日志并按需自动备份；旧库启动时给 `reports` 补回收站两列。
 - 登录提示（`tests/test_auth_and_permissions.py`）：`login-hints` 只对仍用初始密码且未停用的默认账号返回，改密 / 停用后消失。
-- 文本提数动作（`tests/test_extract_action.py`）：编译校验（必填、正则合法性、灾难性回溯、捕获组范围）、类型转换与捕获组选择、没匹配到时的 default / 失败、正式运行与报告、v2 循环节点、老化任务的监控变量候选与逐轮记录（记的是数值）。
+- 文本提数动作（`tests/test_extract_action.py`）：编译校验（必填、正则合法性、回溯量会失控的写法、捕获组范围）、类型转换与捕获组选择、没匹配到时的 default / 失败、正式运行与报告、v2 循环节点、老化任务的监控变量候选与逐轮记录（记的是数值）。
+- 正式测试报告（2026-12-12）确认的 7 个缺陷的回归用例（`tests/test_bug_report_2026_12_12.py`，在修复前的代码上全部失败）：Hub 设备 token 只能改本工站和自己上传的报告、`purge` 只对回收站里的报告生效、越权的尝试进操作日志；`run.id` 带路径时 422，发件箱文件的写入 / 读取 / 删除限定在 `sync-outbox/` 这一层；报告号清洗后重名时各用各的文件，升级前共用一个文件的两份报告删一份不带走另一份的文件；SN 的型号绑定只认第一次；回溯量会失控的断言正则保存被拒、升级前存下来的在执行时按失败处理（会卡死的写法连同最坏的输入放到子进程里限时跑）；排队中被取消的烧录任务不会烧（含取消恰好撞上开跑的竞态）；回收站里的报告只有管理员能下载、报告文件缺失返回 410。回溯估算本身另有一张行为对照表和一份耗时校准（`data/zcode_regex_behaviour.py`、`data/zcode_regex_calibrate.py`），BUG-05 的复现步骤可以对着真实服务进程复测（`data/zcode_regex_repro.py`）。
 - 流程导入导出与 Excel 表格（`tests/test_flow_transfer.py`）：模板自解析与往返、表头别名 / 顺序 / 多余列、「流程信息」与工作表选择、合并单元格与协议沿用、动作推断、延时行超时放宽、期望值类型规则、行错误与编译错误回映射到行列、重复步骤 ID、行数上限、坏文件与超限的 422、模板下载的附件文件名（RFC 5987）、权限（操作工不能导入表格但能下载模板）、通讯项按名字或显示名识别、导入 → 新建 → 仿真器跑通 PASS 且报告里有打印输出。浏览器实测：下载单个流程、导出全部、Excel 模板导入、JSON 导入并替换成 v2、全部流程文件逐条结果、错误行展示、非法 JSON 的提示。
 - 运行配置与自检（`tests/test_config.py`）：命令行 > 环境变量 > 配置文件 > 默认值、配置文件发现顺序（环境变量 / 程序目录）、TOML 解析与错误提示、未知键忽略、相对数据目录、打包版默认数据目录（`sys.frozen` / `sys._MEIPASS`）、`--check` 通过 / 失败的退出码、`main()` 把日志写进文件并把 `log_config=None` 交给 uvicorn、启动报配置错误时不启动、端口占用处理的 POSIX（lsof）分支解析。
 - Windows 发布包（PyInstaller 目录式，`packaging/`）：在构建出的 zip 解压后实测——`testsystem.exe --check`（配置文件发现、前端页面文件、全部硬件驱动库可导入）、用 `testsystem.conf` 指定端口启动、首页与静态资源、Excel 模板下载 → 导入 → 新建流程 → 仿真器 PASS、JSON 流程校验 / 新建 / 替换成 v2 / 重复绑定 409、2 通道老化各跑 3 轮 PASS（每个通道一个子进程）、`--restore`、`启动.bat --check`。同时修掉了打包脚本里的三个问题：spec 用 `pkgutil.walk_packages` 枚举 python-can 接口会触发 ETAS 驱动 DLL 加载失败、`collect_data_files` 未导入、uvicorn 的隐藏导入列表与当前版本不符；以及 `.bat` 用 UTF-8 + `chcp 65001` 时 cmd 会把半行当成命令执行（对照实验可复现，改为打包时转 GBK）。
@@ -2250,7 +2253,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 
 尚未在真实串口、CAN、Modbus、BLE、MQTT、J-Link 硬件上联调。协议适配代码已提供，但现场仍需验证具体设备驱动、电气连接、产品协议和超时。固件烧录框架同样未在真实烧录器上联调，J-Link 后端的安全解锁和量产校验仍是 TODO，详见 [固件烧录框架开发说明](FIRMWARE_FLASH.md)。
 
-自动化测试位于 `tests/`，覆盖控制流编译、十进制编解码、通讯项与动作级数据转换、协议旧配置迁移、未登录拦截、三种角色与按功能授权、用户管理、密码会话失效、单步调试与调试会话找回、老化测试、回收站、资源占用、备份恢复、流程导入导出与 Excel 表格、运行配置与自检、发布包脚本，以及接口文档与代码的一致性，另有操作工完整仿真测试。运行 `uv run pytest`；前端运行 `npm run typecheck` 和 `npm run build`。尚未验证的：报告打印的实际纸面效果（打印样式已写，自动化里没法触发系统打印对话框，需人工打一份确认）、真实硬件（见上）、现场 MES，以及 Linux 发布包在真实 Linux 上的构建与运行。
+自动化测试位于 `tests/`，覆盖控制流编译、十进制编解码、通讯项与动作级数据转换、协议旧配置迁移、未登录拦截、三种角色与按功能授权、用户管理、密码会话失效、单步调试与调试会话找回、老化测试、回收站、资源占用、备份恢复、流程导入导出与 Excel 表格、运行配置与自检、发布包脚本、正式测试报告缺陷的回归，以及接口文档与代码的一致性，另有操作工完整仿真测试。运行 `uv run pytest`；前端运行 `npm run typecheck` 和 `npm run build`。尚未验证的：报告打印的实际纸面效果（打印样式已写，自动化里没法触发系统打印对话框，需人工打一份确认）、真实硬件（见上）、现场 MES，以及 Linux 发布包在真实 Linux 上的构建与运行。
 
 ## 15. 常见问题排查
 

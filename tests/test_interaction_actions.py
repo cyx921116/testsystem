@@ -369,7 +369,7 @@ def test_abort_marks_run_failed(admin: TestClient) -> None:
 
 
 def test_response_must_match_popup_and_run(admin: TestClient) -> None:
-    """操作类型与弹窗不符 422；交互不属于这次运行或不存在 409；被拒的响应不影响弹窗继续等。"""
+    """操作类型与弹窗不符 422；运行不存在 404；交互不存在 409；被拒的响应不影响弹窗继续等。"""
     script_id = create_script(admin, v1_script([
         step("light", "指示灯确认", [{"type": "confirm", "message": "请确认"}]),
     ]))
@@ -377,7 +377,8 @@ def test_response_must_match_popup_and_run(admin: TestClient) -> None:
     popup = wait_for_interaction(admin, run["id"])["interactions"][0]
     mismatch = respond(admin, run["id"], popup, "input", 3)
     assert mismatch.status_code == 422 and "不符" in mismatch.json()["detail"]
-    assert respond(admin, "SN-OTHER-RUN", popup, "confirm").status_code == 409
+    # 运行不存在按 404（与 API.md 一致）；运行在、交互不属于它 / 不存在才是 409
+    assert respond(admin, "SN-OTHER-RUN", popup, "confirm").status_code == 404
     assert respond(admin, run["id"], {"id": "no-such-interaction"}, "confirm").status_code == 409
     assert [item["id"] for item in get_run(admin, run["id"])["interactions"]] == [popup["id"]]
     assert respond(admin, run["id"], popup, "confirm").status_code == 200

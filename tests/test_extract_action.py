@@ -20,7 +20,7 @@ from testsystem.compiler import ScriptValidationError, compile_script
 from testsystem.database import Database
 from testsystem.executor import EXTRACT_TEXT_MAX_CHARS, StepFailure, _extract_value, _text_number
 from testsystem.protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
-from testsystem.utils import regex_backtracking_risk
+from testsystem.utils import REGEX_MAX_TEXT_CHARS, regex_backtracking_risk, regex_safe_length
 
 
 def login(client: TestClient, username: str, password: str) -> None:
@@ -135,13 +135,126 @@ def test_backtracking_risk_heuristic() -> None:
     assert regex_backtracking_risk(r"(-?\d+(?:\.\d+)?)") == ""
     assert regex_backtracking_risk(r'"voltage"\s*:\s*([0-9.]+)') == ""
     assert regex_backtracking_risk(r"^(SN-)+\d+$") == ""  # 重复的是固定的三个字符
-    assert regex_backtracking_risk(r"(\w+)\d+$") == ""  # 重复没有嵌套
+    assert regex_backtracking_risk(r"^(\w+)\d+$") == ""  # 重复没有嵌套，而且锚定了：只有一个起始位置
     assert regex_backtracking_risk(r"(?:\.(\d+))?V") == ""  # 可选的“0 或 1 次”至多让搜索量翻倍
     assert regex_backtracking_risk(r"(a+)+") == "有嵌套的可变长度重复"
     assert regex_backtracking_risk(r"(\d+\.?)+V") == "有嵌套的可变长度重复"
     assert regex_backtracking_risk(r"(ab*)+C") == "有嵌套的可变长度重复"
     assert regex_backtracking_risk(r"(a+){0,3}$") == "有嵌套的可变长度重复"  # 有上限但不止 1 次，照样会爆
     assert regex_backtracking_risk("(") == ""
+
+
+ADJACENT = "有相邻的可变长度重复能匹配同样的字符"
+AMBIGUOUS_BRANCH = "重复的内容里有多个分支能匹配同样的字符"
+
+
+def test_backtracking_risk_adjacent_repeats() -> None:
+    """不嵌套、但相邻且能匹配同样字符的可变长度片段同样会把回溯量拖垮（``a*a*b`` 在 5000 个 a 上实测 19 秒）。
+    按回溯量估算：相乘之后超过预算才报，所以锚定的、首字符不重叠的写法照常通过。"""
+    # 并列的可变长度重复：不锚定时每个位置都可能白试一遍；中间夹着能匹配同样字符的固定字符（a*aa*b）链条也不断
+    for pattern in (r"a*a*b", r".*\d+x", r"\d+\s*\d+x", r"a*aa*b", r"(\w+)\d+$", r"^a*a*a*b", r"SN\d+.*\d+x"):
+        assert regex_backtracking_risk(pattern) == ADJACENT, pattern
+    # 一串可选片段：``a?a?…a?b`` 作用在 ``"a"*k`` 上要试 2^k 种分配（与文本长度无关）
+    assert regex_backtracking_risk("a?" * 12 + "b") == ""
+    assert regex_backtracking_risk("a?" * 13 + "b") == ADJACENT
+    assert regex_backtracking_risk("(a?){5}") == ""
+    assert regex_backtracking_risk(r"(a?){20}b") == ADJACENT  # 固定次数的重复包着可选片段，就是一串可选片段
+    assert regex_backtracking_risk(r"(a?){20}") == ""  # 整个正则能匹配空串：第一个位置就成功，不用往后试
+    assert regex_backtracking_risk(r"(?:a|){20}b") == ADJACENT  # 固定次数的重复里带空分支，也是一串可选片段
+    assert regex_backtracking_risk("(a?)*") == "有嵌套的可变长度重复"  # 次数不定的嵌套写法按嵌套报，说法更准确
+    # 可选片段之间隔着必须匹配的字符，没法互相争字符：个数再多也不报
+    assert regex_backtracking_risk(r"(?:\d\d?a?){9}") == ""
+    # 锚定、或者前面有必须匹配的字符时，回溯量有限
+    for pattern in (r"^\d+\s*\d+$", r"^a*a*b", r"SN\d+.*x", r"\d+\s+\d+x", r"\d?\d?:", r"^\s*(\d*)\s*$"):
+        assert regex_backtracking_risk(pattern) == "", pattern
+    for pattern in (
+        r"^V?\d+(\.\d+)?$",
+        r"(\d{1,3}\.){3}\d{1,3}(:\d+)?",
+        r"^(?:\w{3}\s+)?\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*(?:AM|PM)?$",
+        r"^(?:https?://)?[\w.-]+(?::\d+)?(?:/[^?#]*)?(?:\?[^#]*)?(?:#.*)?$",
+    ):
+        assert regex_backtracking_risk(pattern) == "", pattern
+    # 看着很正常的 URL 正则也会卡：三个可选组里的 ``\S*`` 都能匹配 ? 和 #，实测 803 个字符 0.4 秒、按三次方涨，
+    # 5000 个字符要 100 秒左右。让相邻的片段能匹配的字符不重叠（上面那条）就没事
+    assert regex_backtracking_risk(r"^(?:https?://)?[\w.-]+(?::\d+)?(?:/\S*)?(?:\?\S*)?(?:#\S*)?$") == ADJACENT
+
+
+def test_backtracking_risk_alternation_inside_repeat() -> None:
+    """重复的内容里几个分支能匹配同样的字符：``(?:aa|a.)*b`` 在 50 个 a 上实测 4.3 秒，每多 3 个字符翻一倍。"""
+    for pattern in (r"(?:aa|a.)*b", r"(?:a.|ab)*c"):
+        assert regex_backtracking_risk(pattern) == AMBIGUOUS_BRANCH, pattern
+    # 重复次数有上限时按倍数算进回溯量；分支从第二个字符起就分叉（in|is|it）的，引擎只试得成一支，不报
+    assert regex_backtracking_risk(r"(?:aa|a.){20}b") == ADJACENT
+    assert regex_backtracking_risk(r"(?:aa|a.){3}b") == ""
+    for pattern in (r"(?:in|is|it)+", r"(?:foo|bar|baz)+", r"(?:ab|cd)*x"):
+        assert regex_backtracking_risk(pattern) == "", pattern
+
+
+def test_regex_safe_length() -> None:
+    """每个正则有自己能安全匹配的文本长度：回溯量偏大的写法给出一个更小的长度，指数级的给 0。"""
+    assert regex_safe_length(r"^V?\d+") == REGEX_MAX_TEXT_CHARS
+    assert regex_safe_length(r"V([\d.]+)") == REGEX_MAX_TEXT_CHARS
+    assert regex_safe_length(r"(a+)+") == 0
+    assert regex_safe_length("(") == REGEX_MAX_TEXT_CHARS  # 写错的正则交给编译报错
+    # 2 个没有上限的片段 + 起始位置数 = 3 次方：309 个字符时刚好不超预算
+    assert regex_safe_length(r"a*a*b") == 309
+    # 只有次数有上限的可选片段：2^13 × 起始位置数
+    assert regex_safe_length("a?" * 13 + "b") == 3661
+    assert regex_safe_length(r"(a?){20}b") == 27
+    # 整串匹配只有一个起始位置：同样的写法能匹配更长的文本
+    assert regex_safe_length(r"\w+\d+$", full=True) == REGEX_MAX_TEXT_CHARS
+    # 和 regex_backtracking_risk 对得上：安全长度到顶的写法不报，没到顶的都报
+    for pattern in (r"a*a*b", "a?" * 13 + "b", r"(a?){20}b", r"^a*a*a*b", r"\s*(\d*)\s*-\s*(\d*)\s*$"):
+        limit = regex_safe_length(pattern)
+        assert ADJACENT in regex_backtracking_risk(pattern) and 0 < limit < REGEX_MAX_TEXT_CHARS, pattern
+
+
+def test_backtracking_risk_other_constructs() -> None:
+    """反向引用、环视、忽略大小写、位置断言、能匹配空串的正则。"""
+    # 反向引用的长度跟着它引用的分组走：和分组直接挨着时，分组每让出一个字符它都要重新比一遍
+    assert regex_backtracking_risk(r"(a*)\1x") == ADJACENT
+    assert regex_backtracking_risk(r"(\w+)\s*\1") == ADJACENT
+    # 分组和反向引用之间有必须匹配的字符，或者有 \b 把分组的结尾限制住：不报
+    assert regex_backtracking_risk(r"(a+)b\1x") == ""
+    assert regex_backtracking_risk(r"\b(\w+)\b\s*\1\b") == ""
+    # 环视里面也要自己匹配一遍：里面的嵌套重复照样是指数级的
+    assert regex_backtracking_risk(r"(?=(a+)+$)a") == "有嵌套的可变长度重复"
+    assert regex_backtracking_risk(r"(?!(a+)+$)b") == "有嵌套的可变长度重复"
+    assert regex_backtracking_risk(r"(?!(?:ab|a.)*c)x") == AMBIGUOUS_BRANCH
+    # 忽略大小写时 [a-z] 和 [A-Z] 是同一批字符
+    assert regex_backtracking_risk(r"(?i)[a-z]+\s*[A-Z]+x") == ADJACENT
+    assert regex_backtracking_risk(r"(?i:a*)[A-Z]*x") == ADJACENT
+    # 整个正则能匹配空串的，搜索在第一个位置就成功，不用乘起始位置数
+    assert regex_backtracking_risk("a*a*") == ""
+    assert regex_backtracking_risk(r"(a*)\1") == ""
+
+
+def test_backtracking_risk_check_itself_is_bounded() -> None:
+    """检查器自己不能被卡住：挨着的片段太多时两两比较是平方级的，超过上限按“写法太复杂”拦下。"""
+    pattern = "(?:" * 14 + "a?" + "){2}" * 14  # 展开不完的固定次数重复
+    start = time.perf_counter()
+    assert "写法太复杂" in regex_backtracking_risk(pattern)
+    assert regex_safe_length(pattern) == 0
+    assert time.perf_counter() - start < 2
+    # 很长的字面量不受影响
+    assert regex_backtracking_risk("x" * 3000 + r"(\d+)") == ""
+
+
+def test_extract_runtime_guard_for_regexes_saved_before_the_check() -> None:
+    """升级前存下的提数正则回溯量会失控（保存时的检查以前看不出这类写法）：不去匹配，按测试项失败处理。
+
+    输入取得很短（旧代码上一瞬间就跑完、报的是“没有匹配”），这样这条用例在旧代码上是干脆的失败而不是把测试进程拖死。
+    """
+    context = {"reply": "V3.85"}
+    with pytest.raises(StepFailure, match="重复的内容里有多个分支能匹配同样的字符"):
+        _extract_value(extract_action(source="a" * 12, pattern=r"(?:aa|a.)*b"), context, [])
+    # 回溯量偏大但不是指数级的：安全长度以内照常提数，超了才拒绝
+    limit = regex_safe_length(r".*?(\d+)")
+    assert _extract_value(extract_action(source="a" * (limit - 4) + "1234", pattern=r".*?(\d+)"), context, []) == 1234
+    with pytest.raises(StepFailure, match=f"安全长度 {limit} "):
+        _extract_value(extract_action(source="a" * limit + "1234", pattern=r".*?(\d+)"), context, [])
+    # 没有回溯风险的写法不限制文本长度
+    assert _extract_value(extract_action(source="x" * 9000 + " V3.85"), context, []) == 3.85
 
 
 # ---------- 取值规则（直接调执行器的实现） ----------

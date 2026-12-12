@@ -55,6 +55,7 @@ from .relay import create_relay_router
 from .repairs import create_repairs_router
 from .stats import create_stats_router
 from .storage import ArtifactStorage
+from .update import create_update_console_router, create_update_device_router
 from .uplink import UplinkManager
 
 logger = logging.getLogger("testsystem")
@@ -168,6 +169,7 @@ def create_app(
     role: str = "hub",
     sites_dir: Any = None,
     firmware_root: Any = None,
+    update_root: Any = None,
     uplink_autostart: bool = True,
     discovery_port: int | None = None,
 ) -> FastAPI:
@@ -176,6 +178,7 @@ def create_app(
     ``role`` 是 ``hub``（厂内主数据服务端）或 ``cloud``（云端汇总服务）；
     ``sites_dir`` 是云端各站点数据目录的根（默认数据目录下的 sites/）；
     ``firmware_root`` 是固件仓库目录（默认数据目录下的 firmware/，测试传临时目录）；
+    ``update_root`` 是在线更新包仓库目录（默认数据目录下的 updates/，测试传临时目录）；
     ``uplink_autostart=False`` 时不启动上报线程（测试里手动驱动 ``run_once``）；
     ``discovery_port`` 是终端自动发现用的 UDP 端口，缺省取 ``[hub] discovery_port``（再缺省与网页端口同号），
     传 0 表示不提供自动发现（单元测试用它，免得在真实的 UDP 端口上监听）。
@@ -186,7 +189,7 @@ def create_app(
     # 没有单独传账号服务时用主服务端的功能目录（流程编排 / 固件管理 / 报告与维修），不是终端那套
     auth = auth_service or AuthService(db, features=FEATURES, role_defaults=ROLE_DEFAULTS)
     artifacts = storage or ArtifactStorage(artifacts_dir())
-    ctx = HubContext(db, artifacts, role=role, sites_dir=sites_dir, firmware_root=firmware_root)
+    ctx = HubContext(db, artifacts, role=role, sites_dir=sites_dir, firmware_root=firmware_root, update_root=update_root)
     if role == "hub":
         ctx.uplink = UplinkManager(db, db.path.parent, artifacts)
         ctx.journal = ctx.uplink.journal
@@ -207,6 +210,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         """启动时建表、初始化账号、做例行清理（与上报线程）；退出时停线程。"""
+        # 在线更新的启动对账：上次安装切到目标版本记成功，中途断掉的记失败（终端与 hub/cloud 同一套）
+        from ..updater import settle_pending_update
+
+        settle_pending_update()
         if role == "cloud":
             # 公网服务只留 admin 默认账号（operator 默认账号带公开的初始密码，没有留着的理由）
             db.initialize(accounts=("admin",))
@@ -290,8 +297,11 @@ def create_app(
         # 固件只在厂内 Hub 上保存与分发：设备侧下载 + 控制台的上传 / 校验 / 删除
         hub.include_router(create_firmware_router(ctx))
         hub.include_router(create_firmware_console_router(ctx))
+        # 在线更新：设备侧的清单与文件下载（终端来拉），控制台的上传 / GitHub 拉取 / 自安装
+        hub.include_router(create_update_device_router(ctx))
         # 终端自助接入的设置与接入码（接入方式、自动发现开关、通用 / 专属接入码）
         hub.include_router(create_enrollment_router(ctx))
+    hub.include_router(create_update_console_router(ctx))
 
     # 控制台：Vue 构建产物里的 hub.html（与终端页面同一次构建）。产物缺失时首页回退到随包的轻量管理页，
     # 它始终保留在 /legacy（样式与脚本挂在 /legacy-static）

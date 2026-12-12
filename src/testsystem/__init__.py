@@ -535,6 +535,8 @@ def main(argv: list[str] | None = None) -> None:
 
     import uvicorn
 
+    from . import server_runtime
+
     # 先登记配置再导入应用：数据库、固件仓在导入时就要确定数据目录（含命令行 --data-dir 的覆盖）
     config.set_active_settings(settings)
     log_file = None
@@ -565,7 +567,7 @@ def main(argv: list[str] | None = None) -> None:
             tls_options = {"ssl_certfile": str(settings.ssl_certfile), "ssl_keyfile": str(settings.ssl_keyfile)}
         try:
             # log_config=None：uvicorn 不再自建日志处理器，访问日志和错误日志跟着进同一个文件
-            uvicorn.run(
+            server_config = uvicorn.Config(
                 app,
                 host=settings.host,
                 port=settings.port,
@@ -573,6 +575,11 @@ def main(argv: list[str] | None = None) -> None:
                 log_config=None,
                 **tls_options,
             )
+            server = uvicorn.Server(server_config)
+            # 登记运行中的 server：在线更新安装完要先回响应、再由 server_runtime.request_shutdown()
+            # 优雅停机，进程退出后外部更新脚本接管换目录与重启
+            server_runtime.set_server(server)
+            server.run()
         finally:
             _remove_pid_file()
     finally:

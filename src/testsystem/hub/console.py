@@ -39,6 +39,7 @@ from .live import OFFLINE_AFTER_S
 from .master import _comm_items as flow_comm_items
 from .master import _validate_flow, entity_payload, flow_step_count
 from .stats_common import flow_names, note_data_changed
+from .storage import discard_artifact
 
 #: 内置通讯项的显示名（名字就是协议类型，与终端一致），给流程编辑器的下拉用
 _BUILTIN_LABELS = {
@@ -890,10 +891,13 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         return {"total": total, "items": [report_item(row, code, names) for code, row in page]}
 
     def locate_report(report_no: str, request: Request, site: str) -> tuple[str, Any, Any, Any]:
-        """按报告号找报告：云端不指定站点时在各站点里找，只有一个站点有就返回它。回收站里的只有管理员能看。"""
+        """按报告号找报告：云端不指定站点时在各站点里找，只有一个站点有就返回它。回收站里的只有管理员能看。
+
+        行里带 ``artifact_path``：读报告文件按库里存的路径走，不按报告号重新拼。
+        """
         matches = []
         for code, db, storage in ctx.targets(site):
-            row = db.one(f"SELECT {_REPORT_COLUMNS} FROM reports WHERE report_no = ?", (report_no,))
+            row = db.one(f"SELECT {_REPORT_COLUMNS}, artifact_path FROM reports WHERE report_no = ?", (report_no,))
             if row is not None:
                 matches.append((code, db, storage, row))
         if not matches:
@@ -905,13 +909,19 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             raise HTTPException(404, "报告不存在")
         return code, db, storage, row
 
-    def journal_state(connection: Any, report_no: str, action: str, run_id: str) -> None:
-        """报告状态变化记进上行日志，云端跟着变（等对应的运行包先送达）。云端没有上行日志，不记。"""
+    def journal_state(
+        connection: Any, request: Request, report_no: str, action: str, run_id: str
+    ) -> None:
+        """报告状态变化记进上行日志，云端跟着变（等对应的运行包先送达）。云端没有上行日志，不记。
+
+        带上操作人：云端的回收站里同样能看到这份报告是谁删的。
+        """
         journal = ctx.journal
         if journal is not None and journal.active:
             journal.record(
                 connection, "report.state", f"{report_no}:{action}",
-                {"report_no": report_no, "action": action, "at": utc_now()}, depends_on=run_id or None,
+                {"report_no": report_no, "action": action, "at": utc_now(), "username": _username(request)},
+                depends_on=run_id or None,
             )
 
     @router.get("/reports/{report_no}")
@@ -922,7 +932,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         """
         code, _db, storage, row = locate_report(report_no, request, site)
         try:
-            report = json.loads(storage.read_report(report_no))
+            report = json.loads(storage.read_report(row["artifact_path"]))
         except FileNotFoundError as exc:
             raise HTTPException(410, f"报告 {report_no} 的文件已经不在服务器上（记录还在，文件可能在清理磁盘或迁移时丢失）") from exc
         except (OSError, EOFError, ValueError) as exc:
@@ -932,9 +942,9 @@ def create_console_router(ctx: HubContext) -> APIRouter:
     @router.get("/reports/{report_no}/download")
     def download_report(report_no: str, request: Request, site: str = Query(default="", max_length=64)) -> Response:
         """下载报告 JSON 文件（文件名即报告编号）。"""
-        _code, _db, storage, _row = locate_report(report_no, request, site)
+        _code, _db, storage, row = locate_report(report_no, request, site)
         try:
-            content = storage.read_report(report_no)
+            content = storage.read_report(row["artifact_path"])
         except FileNotFoundError as exc:
             raise HTTPException(410, f"报告 {report_no} 的文件已经不在服务器上") from exc
         except (OSError, EOFError) as exc:
@@ -960,7 +970,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             connection.execute(
                 "UPDATE reports SET deleted_at = ?, deleted_by = ? WHERE report_no = ?", (now, _username(request), report_no)
             )
-            journal_state(connection, report_no, "delete", str(row["run_id"] or ""))
+            journal_state(connection, request, report_no, "delete", str(row["run_id"] or ""))
         fresh = db.one(f"SELECT {_REPORT_COLUMNS} FROM reports WHERE report_no = ?", (report_no,))
         # 删除后这份报告不再计入统计：看板与统计页的缓存立即失效（恢复 / 彻底删除同理）
         note_data_changed()
@@ -977,7 +987,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             connection.execute(
                 "UPDATE reports SET deleted_at = NULL, deleted_by = NULL WHERE report_no = ?", (report_no,)
             )
-            journal_state(connection, report_no, "restore", str(row["run_id"] or ""))
+            journal_state(connection, request, report_no, "restore", str(row["run_id"] or ""))
         fresh = db.one(f"SELECT {_REPORT_COLUMNS} FROM reports WHERE report_no = ?", (report_no,))
         note_data_changed()
         return {"message": f"报告 {report_no} 已恢复", "report": report_item(fresh, code, {})}
@@ -994,8 +1004,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             raise HTTPException(409, "只能彻底删除回收站里的报告")
         with db.transaction() as connection:
             connection.execute("DELETE FROM reports WHERE report_no = ?", (report_no,))
-            journal_state(connection, report_no, "purge", str(row["run_id"] or ""))
-        storage.discard_report(report_no)
+            journal_state(connection, request, report_no, "purge", str(row["run_id"] or ""))
+        discard_artifact(db, storage, str(row["artifact_path"] or ""))
         note_data_changed()
         return {"ok": True, "report_no": report_no, "message": f"报告 {report_no} 已彻底删除"}
 
@@ -1005,15 +1015,15 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         require_writable(ctx)
         count = 0
         for code, db, storage in ctx.targets(site):
-            rows = db.all("SELECT report_no, run_id FROM reports WHERE deleted_at IS NOT NULL")
+            rows = db.all("SELECT report_no, run_id, artifact_path FROM reports WHERE deleted_at IS NOT NULL")
             if not rows:
                 continue
             with db.transaction() as connection:
                 for row in rows:
                     connection.execute("DELETE FROM reports WHERE report_no = ?", (row["report_no"],))
-                    journal_state(connection, str(row["report_no"]), "purge", str(row["run_id"] or ""))
+                    journal_state(connection, request, str(row["report_no"]), "purge", str(row["run_id"] or ""))
             for row in rows:
-                storage.discard_report(str(row["report_no"]))
+                discard_artifact(db, storage, str(row["artifact_path"] or ""))
             count += len(rows)
         if count:
             note_data_changed()

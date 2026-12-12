@@ -414,11 +414,18 @@ _RANGE_SEPARATORS = re.compile(r"[~～〜,，;；]")
 
 
 def _range(text: str, fail: Any) -> list[int | float] | None:
-    """“3.6~4.2”“[3.6, 4.2]”→ [下限, 上限]；写法不对时记一条错误并返回 None。"""
+    """“3.6~4.2”“[3.6, 4.2]”→ [下限, 上限]；写法不对时记一条错误并返回 None。
+
+    下限大于上限也在这里拦下（与编译器的 between 校验一致）：颠倒的区间执行时恒判失败。
+    """
     parts = [part.strip() for part in _RANGE_SEPARATORS.split(_machine_text(text).strip().strip("[]"))]
     numbers = [_number(part) for part in parts]
     if len(parts) == 2 and all(number is not None for number in numbers):
-        return [number for number in numbers if number is not None]
+        low, high = numbers
+        if low > high:
+            fail("期望值", f"区间下限不能大于上限（现在是「{text}」）")
+            return None
+        return [low, high]
     fail("期望值", f"数值区间要写成“下限~上限”，如 3.6~4.2（现在是「{text}」）")
     return None
 

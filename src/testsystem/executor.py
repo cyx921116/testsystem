@@ -35,7 +35,17 @@ from .flasher import (
 )
 from .protocols import BaseProtocol, ProtocolError, create_protocol, discover_carvera_devices
 from .signals import SignalError, read_signals
-from .utils import json_dumps, log_exception, new_id, render_template, resolve_path, resolve_value, utc_now
+from .utils import (
+    REGEX_MAX_TEXT_CHARS,
+    json_dumps,
+    log_exception,
+    new_id,
+    regex_within_limit,
+    render_template,
+    resolve_path,
+    resolve_value,
+    utc_now,
+)
 
 
 class StepFailure(RuntimeError):
@@ -271,9 +281,11 @@ def _extract_value(action: dict[str, Any], context: dict[str, Any], assertions: 
 
     pattern = str(action["pattern"])
     try:
-        match = re.search(pattern, text)
+        match = regex_within_limit(pattern, text)
     except re.error as exc:  # 正则在保存流程时校验过；走到这里说明流程数据被绕过校验改过
         raise fail(f"正则无效：{exc}", text, pattern) from exc
+    except ValueError as exc:  # 升级前存下的正则回溯量会失控：不去匹配，当场失败
+        raise fail(str(exc), text, pattern) from exc
     if match is None:
         if "default" in action:
             return render_template(action["default"], context)
@@ -389,6 +401,26 @@ def _elapsed_ms(started_at: str) -> int:
 _FLOAT_EQUALITY_RTOL = 1e-9
 _FLOAT_EQUALITY_ATOL = 1e-12
 
+#: 正则断言最多检查多少个字符（就是回溯检查假定的文本长度）：回溯量按最坏情况估算过的写法，在这个长度内
+#: 最坏也只卡不到 1 秒；再长就不比，按断言失败处理。回溯量偏大的写法另有更小的安全长度，见 ``regex_safe_length``
+REGEX_ASSERT_MAX_CHARS = REGEX_MAX_TEXT_CHARS
+
+
+def _regex_search(pattern: str, text: str) -> re.Match[str] | None:
+    """断言用的正则搜索：实际值太长的不比；其余的按这个正则自己的安全长度匹配（见 ``regex_within_limit``）。
+
+    保存流程时已经拦过一次（``compiler``）；匹配前再看一眼，是为了升级前存下来、没经过那项检查的流程——
+    ``(a+)+$`` 这种写法一执行起来，匹配期间 GIL 被占着，连健康检查都不响应，只能强杀进程。
+    指数级的写法一律不匹配；回溯量偏大但不是指数级的（``.*\\d+x`` 这类）在它的安全长度以内照常匹配，
+    升级前的流程在短文本上不受影响。
+    """
+    if len(text) > REGEX_ASSERT_MAX_CHARS:
+        raise ValueError(
+            f"实际值有 {len(text)} 个字符，超过正则断言的上限 {REGEX_ASSERT_MAX_CHARS} 个；"
+            "请先用「文本提数」取出要检查的片段再断言"
+        )
+    return regex_within_limit(pattern, text)
+
 
 def _numbers_equal(left: Any, right: Any) -> bool:
     """两个数值按近似相等比较（相对 + 绝对容差）；任一侧不是数值时按原样比较。"""
@@ -416,7 +448,9 @@ def _assert(actual: Any, operator: str, expected: Any) -> bool:
     if operator == "not_contains":
         return actual is None or expected not in actual
     if operator == "regex":
-        return actual is not None and re.search(str(expected), str(actual)) is not None
+        if actual is None:
+            return False
+        return _regex_search(str(expected), str(actual)) is not None
     if operator in {"gt", "gte", "lt", "lte", "between"}:
         number = float(actual)
         if operator == "between":

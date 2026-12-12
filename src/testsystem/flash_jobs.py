@@ -291,14 +291,20 @@ class FlashJobManager:
             )
         now = utc_now()
         with self._db.transaction() as connection:
-            connection.execute(
+            # 只改还在排队的行：读出来之后任务刚好轮到执行（已被改成 RUNNING）时一条都改不到
+            changed = connection.execute(
                 "UPDATE flash_jobs SET status = 'CANCELLED', message = '排队中被取消', finished_at = ?, updated_at = ? "
                 "WHERE id = ? AND status = 'QUEUED'",
                 (now, now, job_id),
-            )
-            self._sync(connection, job_id)
+            ).rowcount
+            if changed:
+                self._sync(connection, job_id)
         updated = self.get(job_id)
         assert updated is not None
+        if not changed:
+            raise FlashError(
+                f"任务 #{job_id} 已在执行（{updated['status']}），不支持中途取消——串口烧录中断会把芯片刷成半砖"
+            )
         return updated
 
     def delete_finished(self, job_id: int) -> dict[str, Any]:
@@ -337,9 +343,15 @@ class FlashJobManager:
         backend, config, _ = resolve_flasher_profile(profiles, job["profile"])
         return backend, config
 
-    def _wait_slot(self) -> None:
-        """排队等并行槽位：按设置 ``flash_job_parallel`` 轮询（0.3s 一查，改配置即时生效）。"""
+    def _wait_slot(self, job_id: int) -> None:
+        """排队等并行槽位：按设置 ``flash_job_parallel`` 轮询（0.3s 一查，改配置即时生效）。
+
+        排队期间任务被取消就不再等了：等到槽位也只是白占一个名额，调用方拿到异常后直接收尾。
+        """
         while not self._stopping:
+            current = self.get(job_id)
+            if current is None or current["status"] != "QUEUED":
+                raise FlashError(f"任务 #{job_id} 在排队期间已被取消")
             limit = max(1, int(self._db.setting("flash_job_parallel", 4)))
             with self._lock:
                 if self._active < limit:
@@ -379,7 +391,7 @@ class FlashJobManager:
             if job is None or job["status"] == "CANCELLED":
                 return
             try:
-                self._wait_slot()
+                self._wait_slot(job_id)
             except FlashError as exc:
                 self._finish(job_id, "CANCELLED", str(exc), {})
                 return
@@ -398,6 +410,10 @@ class FlashJobManager:
                 self._threads.pop(job_id, None)
 
     def _run_job(self, job_id: int, job: dict[str, Any]) -> None:
+        # 拿到槽位时任务可能已经被取消（取消落在最后一次排队检查之后）：不再往下走
+        current = self.get(job_id)
+        if current is None or current["status"] != "QUEUED":
+            return
         try:
             backend, config = self._job_backend_config(job)
         except FlashError as exc:
@@ -425,12 +441,15 @@ class FlashJobManager:
             flasher = create_flasher(backend, config)
             started_at = utc_now()
             with self._db.transaction() as connection:
-                # 开始时间记在任务行的 details 里：排队等了多久 = 开始 − 提交，收尾时原样带上
-                connection.execute(
+                # 开始时间记在任务行的 details 里：排队等了多久 = 开始 − 提交，收尾时原样带上。
+                # 只把还在排队的行改成执行中：上面检查之后任务刚好被取消的话这里一行都改不到，那就不能开烧
+                claimed = connection.execute(
                     "UPDATE flash_jobs SET status = 'RUNNING', progress = 0, message = '开始烧录', backend = ?, "
                     "details_json = ?, updated_at = ? WHERE id = ? AND status = 'QUEUED'",
                     (backend, json_dumps({"started_at": started_at}), started_at, job_id),
-                )
+                ).rowcount
+                if not claimed:
+                    return
                 self._sync(connection, job_id)
             request = {
                 "firmware": job["firmware_name"],

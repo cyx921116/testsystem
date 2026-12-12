@@ -24,9 +24,36 @@ NETSTAT_SAMPLE = """
   TCP    127.0.0.1:8000         0.0.0.0:0              LISTENING       5678
   TCP    127.0.0.1:8000         127.0.0.1:51000        TIME_WAIT       0
   TCP    127.0.0.1:8001         0.0.0.0:0              LISTENING       9999
-  TCP    [::]:8000              [::]:0                 LISTENING       5678
+  TCP    [::]:8000              [::]:0                  LISTENING       5678
   UDP    0.0.0.0:500            *:*                                    4321
 """
+
+
+def fake_server_run(monkeypatch, seen: dict, *, fail: str = "", interrupt: bool = False) -> None:
+    """把 ``uvicorn.Server.run`` 换掉，不真起服务。
+
+    main() 现在用 ``uvicorn.Server(config).run()`` 启动（在线更新安装时要拿到 server 句柄做
+    优雅停机），以前 mock ``uvicorn.run`` 的写法拦不住它——真实的服务器会在测试里一直跑。
+    这里记录 config 里的关键项（等价于以前 ``uvicorn.run`` 收到的 kwargs）与运行中的 PID 文件。
+    """
+
+    def run(self, *args, **kwargs):
+        if fail:
+            pytest.fail(fail)
+        if interrupt:
+            raise KeyboardInterrupt
+        seen["app"] = self.config.app
+        seen["pid"] = testsystem._read_pid_file()
+        seen["kwargs"] = {
+            "host": self.config.host,
+            "port": self.config.port,
+            "timeout_graceful_shutdown": self.config.timeout_graceful_shutdown,
+            "log_config": self.config.log_config,
+            "ssl_certfile": getattr(self.config, "ssl_certfile", None),
+            "ssl_keyfile": getattr(self.config, "ssl_keyfile", None),
+        }
+
+    monkeypatch.setattr("uvicorn.Server.run", run, raising=True)
 
 
 def free_port() -> int:
@@ -74,12 +101,7 @@ def test_main_writes_then_removes_pid_file(tmp_path, monkeypatch):
     monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("TESTSYSTEM_PORT", str(free_port()))
     seen: dict = {}
-
-    def fake_run(*args, **kwargs):
-        seen["pid"] = testsystem._read_pid_file()
-        seen["kwargs"] = kwargs
-
-    monkeypatch.setattr("uvicorn.run", fake_run)
+    fake_server_run(monkeypatch, seen)
     testsystem.main()
     assert seen["pid"] == testsystem.os.getpid()
     assert seen["kwargs"]["timeout_graceful_shutdown"] == 3
@@ -91,12 +113,7 @@ def test_main_hub_mode_uses_hub_app(tmp_path, monkeypatch):
     monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("TESTSYSTEM_PORT", str(free_port()))
     seen: dict = {}
-
-    def fake_run(app, **kwargs):
-        seen["app"] = app
-        seen["kwargs"] = kwargs
-
-    monkeypatch.setattr("uvicorn.run", fake_run)
+    fake_server_run(monkeypatch, seen)
     testsystem.main(["--hub"])
     assert seen["app"].title == "Pilot 主数据服务端"
     assert testsystem._read_pid_file() is None
@@ -105,11 +122,7 @@ def test_main_hub_mode_uses_hub_app(tmp_path, monkeypatch):
 def test_main_removes_pid_file_on_keyboard_interrupt(tmp_path, monkeypatch):
     monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("TESTSYSTEM_PORT", str(free_port()))
-
-    def fake_run(*args, **kwargs):
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr("uvicorn.run", fake_run)
+    fake_server_run(monkeypatch, {}, interrupt=True)
     with pytest.raises(KeyboardInterrupt):
         testsystem.main()
     assert testsystem._read_pid_file() is None
@@ -253,7 +266,7 @@ def test_main_restore_runs_restore_instead_of_server(tmp_path, monkeypatch, caps
     # 恢复前改一下库里的工位号，恢复后应该回到备份时的值
     database.save_setting("station_id", "STATION-CHANGED")
     archive = data_dir / "backups" / backup["name"]
-    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: pytest.fail("--restore 时不应启动服务"))
+    fake_server_run(monkeypatch, {}, fail="--restore 时不应启动服务")
     monkeypatch.setattr(testsystem.sys, "argv", ["testsystem", "--restore", str(archive), "--data-dir", str(data_dir)])
 
     testsystem.main()
@@ -284,22 +297,17 @@ def test_main_cloud_mode_uses_cloud_app(tmp_path, monkeypatch):
     monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("TESTSYSTEM_PORT", str(free_port()))
     seen: dict = {}
-
-    def fake_run(app, **kwargs):
-        seen["app"] = app
-        seen["kwargs"] = kwargs
-
-    monkeypatch.setattr("uvicorn.run", fake_run)
+    fake_server_run(monkeypatch, seen)
     testsystem.main(["--cloud"])
     assert seen["app"].title == "Pilot 云端汇总服务"
-    assert "ssl_certfile" not in seen["kwargs"], "没配证书就是纯 HTTP"
+    assert seen["kwargs"]["ssl_certfile"] is None, "没配证书就是纯 HTTP"
     assert testsystem._read_pid_file() is None
 
 
 def test_main_rejects_hub_and_cloud_together(tmp_path, monkeypatch):
     """一个进程只能是一种角色。"""
     monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
-    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: pytest.fail("不应启动服务"))
+    fake_server_run(monkeypatch, {}, fail="不应启动服务")
     with pytest.raises(SystemExit, match="不能同时使用"):
         testsystem.main(["--hub", "--cloud"])
 
@@ -312,11 +320,7 @@ def test_main_passes_tls_files_to_uvicorn(tmp_path, monkeypatch):
     conf.write_text('[server]\nssl_certfile = "certs/fullchain.pem"\nssl_keyfile = "certs/privkey.pem"', encoding="utf-8")
     monkeypatch.setenv("TESTSYSTEM_CONFIG", str(conf))
     seen: dict = {}
-
-    def fake_run(app, **kwargs):
-        seen["kwargs"] = kwargs
-
-    monkeypatch.setattr("uvicorn.run", fake_run)
+    fake_server_run(monkeypatch, seen)
     monkeypatch.setattr(testsystem, "_release_stale_server", lambda *args, **kwargs: seen.update(release_args=args, release_kwargs=kwargs))
     testsystem.main()
     assert seen["kwargs"]["ssl_certfile"] == str(tmp_path / "certs" / "fullchain.pem")

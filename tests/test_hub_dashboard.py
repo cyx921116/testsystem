@@ -341,6 +341,11 @@ def test_recycle_bin_and_repairs_refresh_cached_dashboard(hub):
     assert client.post("/api/reports/RPT-01/restore").status_code == 200
     assert get(client, range="24h")["kpis"]["tests"] == 1
 
+    # 不良代码要先在字典里（登记接口按字典校验）
+    db.execute(
+        "INSERT OR REPLACE INTO repair_codes(code, name, category, sort, updated_at) VALUES ('E01', '按键不良', '', 1, ?)",
+        (ago(minutes=0),),
+    )
     repair = client.post("/api/repairs", json={"sn": "SN-001", "report_no": "RPT-01", "defect_code": "E01",
                                                 "result": "FIXED", "minutes": 20})
     assert repair.status_code == 201, repair.text

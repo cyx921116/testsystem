@@ -1,10 +1,15 @@
 """Hub 数据上行接口：运行包、报告状态、烧录、老化、扫码与审计。
 
-- 运行包以 (station_code, run_id) 幂等；报告号已存在且内容哈希不同则拒绝（报告不可改）；
+- 运行包以报告号幂等：报告号已存在且内容哈希相同按 duplicate 返回，不同则拒绝（报告不可改）。
+  run.id 是全局唯一维度（终端 ``run_<uuid>`` 天然不撞），被别的工站占用或已对应别的报告号时按 409
+  拒收（detail 带 ``code``：run_station_conflict / run_report_conflict）——终端发件箱把 400/409/422
+  记进 sync_errors 后确认，不会像 500 那样无限重试；
   单步调试的运行包不带报告（``run.debug`` 为真），只落运行、测试项与控制事件；
 - 报告 JSON 存 artifacts/，数据库只存索引、摘要与校验值；
 - 所有批量接口按自然键 upsert，重复上传不会产生重复行；
-- 设备 token 认证终端实例；数据里的工站按主数据校验（一台服务器可服务多个工位）。
+- 设备 token 认证终端实例；数据里的工站按主数据校验（一台服务器可服务多个工位）；
+- 报告状态（回收站 / 恢复 / 彻底删除 / MES 结果）只能改本终端的报告，见 ``_report_managed_by``；
+- 载荷里的批量数组与整数字段都做类型校验：类型不对按 422 拒收（错误信息带字段名），不让异常冒成 500。
 
 状态类数据（老化任务 / 通道快照、烧录台任务、MES 上传结果）在顶层带一个递增的 ``seq``（终端发件箱行号）：
 终端某次发送失败后重试时，旧快照可能晚于新快照到达，这里按 seq 丢弃比已存的旧的快照，
@@ -19,18 +24,24 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import sqlite3
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from ..hubsync import ingest as edge_ingest
 from ..utils import json_dumps, sha256_json, utc_now
+from . import audit as audit_log
 from .context import HubContext
 from .devices import SITE_WIDE, device_dependency
 from .stats_common import note_data_changed
+from .storage import discard_artifact
 
 logger = logging.getLogger("testsystem")
+
+#: 报告状态事件在拒绝日志里的说法
+_STATE_VERBS = {"delete": "移入回收站", "restore": "恢复", "purge": "彻底删除", "mes": "改写 MES 结果"}
 
 
 def _fresh_statistics(handler):
@@ -70,6 +81,80 @@ def _check_station(db: Any, station: str, device: Any) -> None:
         raise HTTPException(409, detail={"message": f"工站 {station} 不在主数据中，请先同步工站", "code": "station_missing"})
 
 
+def _run_conflict(fetch: Any, run_id: str, station: str, report_no: str) -> HTTPException | None:
+    """run.id 复用检查：已被别的工站占用、或已对应别的报告号，都按 409 拒收。
+
+    run.id 在库里的唯一维度是全局的（test_runs.id 主键 / reports.run_id 唯一），终端生成的
+    ``run_<uuid>`` 天然不会撞；同一 run_id 出现在两个工站说明有一侧的数据是复制或拼出来的，
+    运行明细（test_items / control_events 都按 run_id 键）没法按工站分身留档，只能保先到的，
+    后到的按冲突拒收。快路径与事务里共用这一段——事务里那次才是权威结论。
+    """
+    row = fetch("SELECT station_code FROM test_runs WHERE id = ?", (run_id,))
+    if row is not None and str(row["station_code"] or "") != station:
+        return HTTPException(
+            409,
+            detail={
+                "message": f"运行 {run_id} 已由工站 {row['station_code']} 上传，同一个 run.id 不能再按工站 {station} 上传",
+                "code": "run_station_conflict",
+            },
+        )
+    if report_no:
+        row = fetch("SELECT report_no FROM reports WHERE run_id = ? AND report_no <> ?", (run_id, report_no))
+        if row is not None:
+            return HTTPException(
+                409,
+                detail={
+                    "message": f"运行 {run_id} 已对应报告 {row['report_no']}，一个运行只有一份报告",
+                    "code": "run_report_conflict",
+                },
+            )
+    return None
+
+
+def _field_object(payload: dict[str, Any], key: str) -> dict[str, Any]:
+    """载荷里的对象字段（run / report / job）：必须是对象，缺省当空对象；类型不对按 422 拒收。"""
+    value = payload.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise HTTPException(422, f"{key} 必须是对象")
+    return value
+
+
+def _field_list(payload: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """载荷里的批量数组字段：必须是对象数组，缺省当空数组；类型不对按 422 拒收，不让 TypeError 冒成 500。"""
+    value = payload.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise HTTPException(422, f"{key} 必须是对象数组")
+    return value
+
+
+def _field_int(value: Any, field: str, default: int = 0) -> int:
+    """载荷里的整数字段：终端只发数字；发来别的类型按 422 拒收（带字段名），不让 ValueError 冒成 500。"""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise HTTPException(422, f"{field} 必须是整数")
+    try:
+        return int(value)
+    except ValueError:
+        raise HTTPException(422, f"{field} 必须是整数（收到：{value!r}）") from None
+
+
+def _field_float(value: Any, field: str, default: float = 0.0) -> float:
+    """载荷里的数值字段（通道累计耗时这类小数）；类型不对按 422 拒收。"""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise HTTPException(422, f"{field} 必须是数值")
+    try:
+        return float(value)
+    except ValueError:
+        raise HTTPException(422, f"{field} 必须是数值（收到：{value!r}）") from None
+
+
 def _batch_key(station: str, payload: dict[str, Any], kind: str) -> str:
     """批量数据在发件箱里的实体键。
 
@@ -78,6 +163,60 @@ def _batch_key(station: str, payload: dict[str, Any], kind: str) -> str:
     """
     batch_id = str(payload.get("batch_id") or "").strip()
     return f"{station}:{batch_id}" if batch_id else f"{station}:{kind}:{uuid4().hex}"
+
+
+def _report_managed_by(db: Any, row: Any, device: Any) -> bool:
+    """这台设备能不能改这份报告的状态。
+
+    站点接入账号（工站编号 ``*``）收到的数据是厂内 Hub 转发的，归属在厂内已经校验过。
+    普通终端 token 能动两类报告：本工站的（token 按工站签发，一个工站只有一台登记的终端），
+    以及这台终端自己传上来的——一台终端可以服务多个工位（各浏览器选不同工站），它替别的工站传的报告也归它管。
+    “自己传的”按运行包落库时记的设备 ID 认；没握手绑定设备 ID 的 token 认不出来，只能动本工站的。
+    """
+    if device["station_code"] == SITE_WIDE:
+        return True
+    if row["station_code"] == device["station_code"]:
+        return True
+    device_id = str(device["device_id"] or "")
+    if not device_id:
+        return False
+    uploader = db.one("SELECT device_id FROM test_runs WHERE id = ?", (row["run_id"],))
+    return uploader is not None and str(uploader["device_id"] or "") == device_id
+
+
+def _event_actor(payload: dict[str, Any], device: Any) -> str:
+    """移入回收站时留在报告上的操作人：事件带的 ``username``（终端上点删除的人）；没带就记上报方。"""
+    username = str(payload.get("username") or "").strip()[:64]
+    if username:
+        return username
+    if device["station_code"] == SITE_WIDE:
+        return f"站点 {device['name'] or device['site_code']}"
+    return f"终端 {device['name'] or device['station_code']}"
+
+
+def _note_denied_report_state(
+    ctx: HubContext, request: Request, device: Any, row: Any, report_no: str, action: str
+) -> None:
+    """终端想改不归它管的报告：记服务器日志与操作日志，报告本身不动。
+
+    这里不回错误码：终端的发件箱把 403 当成凭据问题无限重试，这条事件会一直挂在队列里。按“已忽略”回，
+    发送方确认完就不再重发，痕迹留在服务端。
+    """
+    ip = str(request.client[0]) if request.client else ""
+    logger.warning(
+        "终端 %s（工站 %s，%s）试图%s报告 %s（工站 %s）：不是它的报告，已忽略",
+        device["name"] or device["station_code"], device["station_code"], ip,
+        _STATE_VERBS.get(action, "修改"), report_no, row["station_code"],
+    )
+    audit_log.write(
+        ctx.identity,
+        action=audit_log.DENIED_DEVICE_ACTION,
+        username=f"终端 {device['name'] or device['station_code']}",
+        role="终端",
+        ip=ip,
+        target=report_no,
+        detail={"device_station": device["station_code"], "report_station": row["station_code"], "event": action},
+    )
 
 
 def create_ingest_router(ctx: HubContext) -> APIRouter:
@@ -93,11 +232,16 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
 
         正式测试（``run.debug`` 为假）必须带报告；单步调试不产生报告，只落运行、测试项与控制事件，
         也不写入 SN 谱系（调试不是正式测试，不该改动产品的追溯信息）。
+        判重与 run.id 冲突检查都在写事务里做（权威结论）：重复上行按 duplicate 幂等返回；
+        run.id 被别的工站占用、或已对应别的报告号时按 409 拒收（detail 带 code）。
         """
         db = ctx.data_for(device["site_code"])
         storage = ctx.storage_for(device["site_code"])
-        run = payload.get("run") or {}
-        report = payload.get("report") or {}
+        run = _field_object(payload, "run")
+        report = _field_object(payload, "report")
+        items = _field_list(payload, "items")
+        controls = _field_list(payload, "controls")
+        flash_records = _field_list(payload, "flash_records")
         run_id = str(run.get("id") or "").strip()
         station = str(run.get("station") or device["station_code"]).strip()
         debug = bool(run.get("debug"))
@@ -105,14 +249,26 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         report_json = report.get("report_json")
         if not run_id:
             raise HTTPException(422, "运行包缺少 run.id")
+        if not edge_ingest.valid_run_id(run_id):
+            # run.id 会被拼成上报文件名（sync-outbox/<run_id>.json.gz）：带路径分隔符或 .. 就能覆盖别的文件
+            raise HTTPException(422, "运行包 run.id 不合法：只能包含字母、数字、下划线、连字符，最长 100 位")
         if not debug and (not report_no or not isinstance(report_json, dict)):
             raise HTTPException(422, "运行包缺少 report.report_no / report.report_json")
+        # 整数字段先在这里统一换算：类型不对在落任何文件之前就按 422 拒收
+        flow_version = _field_int(run.get("flow_version"), "run.flow_version")
+        duration_ms = _field_int(run.get("duration_ms"), "run.duration_ms")
+        clock_skew_ms = _field_int(run.get("clock_skew_ms"), "run.clock_skew_ms")
+        report_duration_ms = _field_int(report.get("duration_ms") or run.get("duration_ms") or 0, "report.duration_ms")
+        mes_attempts = _field_int(report.get("mes_attempts"), "report.mes_attempts")
         _check_station(db, station, device)
 
         artifact_path = artifact_sha = ""
         artifact_bytes = 0
         if debug:
-            if db.one("SELECT 1 FROM test_runs WHERE id = ?", (run_id,)) is not None:
+            # 快路径判重（不拿写锁）：重复的调试运行绝大多数在这里就返回，省一次写锁；
+            # 只认同工站的重复——run.id 已被别的工站占用时落到下面的冲突检查去拒收
+            row = db.one("SELECT station_code FROM test_runs WHERE id = ?", (run_id,))
+            if row is not None and str(row["station_code"] or "") == station:
                 _touch_batch(db, station, payload, "run", 1)
                 return {"ok": True, "duplicate": True, "run_id": run_id, "report_no": ""}
         else:
@@ -123,20 +279,16 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
             if existing is not None:
                 _touch_batch(db, station, payload, "run", 1)
                 return {"ok": True, "duplicate": True, "run_id": run_id, "report_no": report_no}
-            artifact_path, artifact_sha, artifact_bytes = storage.save_report(report_no, report_json)
+        # run.id 冲突的快路径：同样只是省写锁，权威结论在事务里
+        conflict = _run_conflict(db.one, run_id, station, report_no)
+        if conflict is not None:
+            raise conflict
 
         # 上报云端用原样载荷，只补上原始终端的设备 ID（test_runs.device_id 存的也是它）
         origin = payload.get("device") if isinstance(payload.get("device"), dict) else {}
         origin_device = origin.get("device_id") or device["device_id"] or ""
         relayed = {**payload, "device": {**origin, "device_id": origin_device, "station": station}}
         relative: str | None = None
-        if journal is not None and journal.active:
-            try:
-                # 写文件放在事务之外，不占数据库写锁
-                relative = journal.prepare_run(run_id, relayed)
-            except OSError:
-                # 磁盘满等：报告必须照常入库。这份报告没有云端确认标记，之后可以「上传历史报告」补上
-                logger.exception("运行包 %s 写上报文件失败，本次不入上报队列", run_id)
 
         now = utc_now()
         snapshot = run.get("script_snapshot") if isinstance(run.get("script_snapshot"), dict) else {}
@@ -144,6 +296,36 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
         try:
             with db.transaction() as connection:
+                # 权威判重（BEGIN IMMEDIATE 已拿写锁，判重与写入对并发串行）：两台终端并发首传同一份
+                # 新报告时，后到的事务在这里看到先到的提交，按幂等返回，不再撞唯一约束冒 500
+                if not debug:
+                    stored = connection.execute(
+                        "SELECT artifact_sha256 FROM reports WHERE report_no = ?", (report_no,)
+                    ).fetchone()
+                    if stored is not None and stored["artifact_sha256"] != artifact_sha:
+                        raise HTTPException(409, f"报告 {report_no} 已存在且内容不同（报告不可修改）")
+                    if stored is not None:
+                        _touch_batch(db, station, payload, "run", 1)
+                        return {"ok": True, "duplicate": True, "run_id": run_id, "report_no": report_no}
+                conflict = _run_conflict(
+                    lambda sql, params: connection.execute(sql, params).fetchone(), run_id, station, report_no
+                )
+                if conflict is not None:
+                    raise conflict
+                if debug and connection.execute("SELECT 1 FROM test_runs WHERE id = ?", (run_id,)).fetchone() is not None:
+                    # 调试运行的重复（同工站才会走到这里——别的工站已在上面被冲突检查拒掉）
+                    _touch_batch(db, station, payload, "run", 1)
+                    return {"ok": True, "duplicate": True, "run_id": run_id, "report_no": ""}
+                if not debug:
+                    # 判重全部通过才写报告制品：并发下先判重再落盘，不会覆盖已入库报告的文件
+                    artifact_path, artifact_sha, artifact_bytes = storage.save_report(report_no, report_json)
+                if journal is not None and journal.active:
+                    try:
+                        # 上报包以 run.id 为文件名，写在判重之后（同一个事务里）才不会被并发覆盖
+                        relative = journal.prepare_run(run_id, relayed)
+                    except OSError:
+                        # 磁盘满等：报告必须照常入库。这份报告没有云端确认标记，之后可以「上传历史报告」补上
+                        logger.exception("运行包 %s 写上报文件失败，本次不入上报队列", run_id)
                 connection.execute(
                     "INSERT OR REPLACE INTO test_runs(id, station_code, device_id, sn, product_model, flow_uid, "
                     "flow_version, flow_hash, flow_snapshot_hash, operator, status, error, debug, started_at, "
@@ -156,7 +338,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                         str(run.get("sn") or ""),
                         str(run.get("product_model") or ""),
                         str(run.get("flow_uid") or ""),
-                        int(run.get("flow_version") or 0),
+                        flow_version,
                         str(run.get("flow_hash") or ""),
                         snapshot_hash,
                         str(run.get("operator") or ""),
@@ -165,16 +347,16 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                         1 if run.get("debug") else 0,
                         str(run.get("started_at") or now),
                         run.get("finished_at"),
-                        int(run.get("duration_ms") or 0),
-                        int(run.get("clock_skew_ms") or 0),
+                        duration_ms,
+                        clock_skew_ms,
                         now,
                     ),
                 )
-                for item in payload.get("items") or []:
+                for item in items:
                     _upsert_item(connection, run_id, item)
-                for control in payload.get("controls") or []:
+                for control in controls:
                     _upsert_control(connection, run_id, control)
-                for record in payload.get("flash_records") or []:
+                for record in flash_records:
                     _upsert_flash(connection, station, record, now)
                 if not debug:
                     connection.execute(
@@ -189,7 +371,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                             str(report_json.get("sn") or run.get("sn") or ""),
                             str(report_json.get("product_model") or run.get("product_model") or ""),
                             str(run.get("flow_uid") or ""),
-                            int(run.get("flow_version") or 0),
+                            flow_version,
                             str(report.get("status") or run.get("status") or ""),
                             json_dumps(summary),
                             artifact_path,
@@ -197,9 +379,9 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                             artifact_bytes,
                             str(report.get("started_at") or run.get("started_at") or now),
                             str(report.get("finished_at") or run.get("finished_at") or now),
-                            int(report.get("duration_ms") or run.get("duration_ms") or 0),
+                            report_duration_ms,
                             str(report.get("mes_status") or ""),
-                            int(report.get("mes_attempts") or 0),
+                            mes_attempts,
                             report.get("uploaded_at") or None,
                             now,
                         ),
@@ -221,6 +403,21 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     # 运行包与这份报告在同一个事务里入队：要么都成，要么都不成立
                     journal.record_run(connection, run_id, relative)
                     relative = None
+        except sqlite3.IntegrityError as exc:
+            # 兜底：极端竞态下撞 reports 的唯一约束（常规并发已被上面写锁内的判重挡住）——
+            # 重读按幂等/冲突返回，终端发件箱把 409 记进 sync_errors 后确认，不像 500 那样无限重试
+            if relative is not None:
+                edge_ingest.drop_bundle(journal.data_dir, relative)
+            if artifact_path:
+                discard_artifact(db, storage, artifact_path)
+            stored = db.one("SELECT artifact_sha256 FROM reports WHERE report_no = ?", (report_no,))
+            if stored is not None and stored["artifact_sha256"] == artifact_sha:
+                _touch_batch(db, station, payload, "run", 1)
+                return {"ok": True, "duplicate": True, "run_id": run_id, "report_no": report_no}
+            conflict = _run_conflict(db.one, run_id, station, report_no)
+            if conflict is None:
+                conflict = HTTPException(409, f"运行包 {run_id} 与已有数据冲突：{exc}")
+            raise conflict from exc
         except BaseException:
             if relative is not None:
                 edge_ingest.drop_bundle(journal.data_dir, relative)
@@ -230,11 +427,16 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/report-state")
     @_fresh_statistics
-    def report_state(payload: dict[str, Any] = Body(...), device: Any = Depends(require_device)) -> dict[str, Any]:
+    def report_state(
+        request: Request, payload: dict[str, Any] = Body(...), device: Any = Depends(require_device)
+    ) -> dict[str, Any]:
         """报告状态事件：移入回收站 / 恢复 / 彻底删除，以及 MES 上传结果（``action=mes``）。
 
         运行包是在报告落库那一刻入队的，那时 MES 还没上传；之后每次上传的结果由 ``mes`` 事件补上
         （最新状态、尝试次数、每次上传的留痕）。事件依赖对应的运行包，一定排在运行包之后到达。
+
+        三种情况什么都不改、按 ``ignored`` 返回：报告还没到；报告不归这台设备管（见 ``_report_managed_by``）；
+        彻底删除的报告不在回收站里（移入回收站是第一步确认，不能凭一条事件直接销毁一份有效报告）。
         """
         db = ctx.data_for(device["site_code"])
         storage = ctx.storage_for(device["site_code"])
@@ -242,19 +444,32 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         action = str(payload.get("action") or "").strip()
         if not report_no or action not in {"delete", "restore", "purge", "mes"}:
             raise HTTPException(422, "缺少 report_no 或 action 非法")
-        row = db.one("SELECT run_id, station_code FROM reports WHERE report_no = ?", (report_no,))
+        row = db.one(
+            "SELECT run_id, station_code, artifact_path, deleted_at FROM reports WHERE report_no = ?", (report_no,)
+        )
         if row is None:
+            return {"ok": True, "ignored": True}
+        if not _report_managed_by(db, row, device):
+            _note_denied_report_state(ctx, request, device, row, report_no, action)
+            return {"ok": True, "ignored": True}
+        if action == "purge" and not row["deleted_at"]:
             return {"ok": True, "ignored": True}
         run_id = str(row["run_id"] or "")
         event = {"report_no": report_no, "action": action, "at": str(payload.get("at") or utc_now())}
+        if payload.get("username"):
+            # 转发给云端时带上操作人，云端的回收站里同样能看到是谁删的
+            event["username"] = str(payload["username"])[:64]
         with db.transaction() as connection:
             if action == "mes":
                 _apply_mes_state(connection, row["station_code"], report_no, payload)
                 event = {**event, "mes": payload.get("mes"), "logs": payload.get("logs")}
             elif action == "delete":
-                connection.execute("UPDATE reports SET deleted_at = ? WHERE report_no = ?", (utc_now(), report_no))
+                connection.execute(
+                    "UPDATE reports SET deleted_at = ?, deleted_by = ? WHERE report_no = ?",
+                    (utc_now(), _event_actor(payload, device), report_no),
+                )
             elif action == "restore":
-                connection.execute("UPDATE reports SET deleted_at = NULL WHERE report_no = ?", (report_no,))
+                connection.execute("UPDATE reports SET deleted_at = NULL, deleted_by = NULL WHERE report_no = ?", (report_no,))
             else:
                 connection.execute("DELETE FROM reports WHERE report_no = ?", (report_no,))
             if journal is not None and journal.active:
@@ -263,7 +478,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     connection, "report.state", f"{report_no}:{action}", event, depends_on=run_id or None
                 )
         if action == "purge":
-            storage.discard_report(report_no)
+            discard_artifact(db, storage, str(row["artifact_path"] or ""))
         return {"ok": True}
 
     @router.post("/flash")
@@ -273,14 +488,17 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         db = ctx.data_for(device["site_code"])
         station = str(payload.get("station") or device["station_code"])
         _check_station(db, station, device)
-        records = payload.get("records") or []
+        records = _field_list(payload, "records")
         job = payload.get("job")
+        if job is not None and not isinstance(job, dict):
+            raise HTTPException(422, "job 必须是对象")
+        seq = _field_int(payload.get("seq"), "seq")
         now = utc_now()
         with db.transaction() as connection:
             for record in records:
                 _upsert_flash(connection, station, record, now)
             if isinstance(job, dict) and str(job.get("id") or ""):
-                _upsert_flash_job(connection, station, job, now, payload.get("seq"))
+                _upsert_flash_job(connection, station, job, now, seq)
             if journal is not None and journal.active and (records or job):
                 journal.record(connection, "flash.batch", _batch_key(station, payload, "flash"), payload)
         _touch_batch(db, station, payload, "flash", len(records) + (1 if job else 0))
@@ -301,9 +519,11 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         station = str(payload.get("station") or device["station_code"])
         _check_station(db, station, device)
         now = utc_now()
-        job = payload.get("job") if isinstance(payload.get("job"), dict) else {}
-        channels = [item for item in (payload.get("channels") or []) if isinstance(item, dict)]
-        cycles = [item for item in (payload.get("cycles") or []) if isinstance(item, dict)]
+        job = _field_object(payload, "job")
+        channels = _field_list(payload, "channels")
+        cycles = _field_list(payload, "cycles")
+        # seq 在整份数据的顶层：同一个批次里的任务 / 通道快照是同一时刻拍的，共用一个新旧号
+        seq = _field_int(payload.get("seq"), "seq")
         job_id = str(job.get("id") or "")
         if not job_id:
             for item in (*channels, *cycles):
@@ -312,8 +532,6 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     break
         if not job_id:
             raise HTTPException(422, "缺少老化任务 id")
-        # seq 在整份数据的顶层：同一个批次里的任务 / 通道快照是同一时刻拍的，共用一个新旧号
-        seq = payload.get("seq")
         dropped = 0
         relay = bool(job or channels or cycles)
         with db.transaction() as connection:
@@ -344,7 +562,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     dropped += _upsert_aging_channel(connection, station, job_id, channel, now, seq)
                 if payload.get("complete"):
                     # 完整快照：终端删掉的通道（只能删从未启动过的）在这里跟着删
-                    numbers = [int(item.get("channel_no") or 0) for item in channels]
+                    numbers = [_field_int(item.get("channel_no"), "channels[].channel_no") for item in channels]
                     placeholders = ",".join("?" for _ in numbers) if numbers else "NULL"
                     connection.execute(
                         "DELETE FROM aging_channels WHERE station_code = ? AND job_id = ? "
@@ -367,11 +585,11 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         db = ctx.data_for(device["site_code"])
         station = str(payload.get("station") or device["station_code"])
         _check_station(db, station, device)
-        events = [item for item in (payload.get("events") or []) if isinstance(item, dict)]
+        events = _field_list(payload, "events")
         now = utc_now()
         with db.transaction() as connection:
             for event in events:
-                local_id = int(event.get("id") or event.get("local_id") or 0)
+                local_id = _field_int(event.get("id"), "events[].id") or _field_int(event.get("local_id"), "events[].local_id")
                 if local_id <= 0:
                     continue
                 created_at = str(event.get("created_at") or now)
@@ -416,7 +634,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         db = ctx.data_for(device["site_code"])
         station = str(payload.get("station") or device["station_code"])
         _check_station(db, station, device)
-        records = payload.get("records") or []
+        records = _field_list(payload, "records")
         now = utc_now()
         with db.transaction() as connection:
             for record in records:
@@ -426,7 +644,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         station,
-                        int(record.get("id") or record.get("local_id") or 0),
+                        _field_int(record.get("id"), "records[].id") or _field_int(record.get("local_id"), "records[].local_id"),
                         str(record.get("created_at") or now),
                         str(record.get("username") or ""),
                         str(record.get("role") or ""),
@@ -434,7 +652,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                         str(record.get("target") or ""),
                         json_dumps(record.get("detail") or {}),
                         str(record.get("ip") or ""),
-                        int(record.get("status_code") or 0),
+                        _field_int(record.get("status_code"), "records[].status_code"),
                         1 if record.get("success", True) else 0,
                         now,
                     ),
@@ -459,17 +677,17 @@ def _upsert_item(connection: Any, run_id: str, item: dict[str, Any]) -> None:
             item.get("path"),
             item.get("iteration"),
             str(item.get("item_name") or ""),
-            int(item.get("sequence") or 0),
+            _field_int(item.get("sequence"), "items[].sequence"),
             str(item.get("status") or ""),
             item.get("expected"),
             item.get("actual"),
             item.get("message"),
-            int(item.get("attempts") or 0),
+            _field_int(item.get("attempts"), "items[].attempts"),
             _text_json(item.get("details_json"), "[]"),
             _text_json(item.get("prints_json"), "[]"),
             item.get("started_at"),
             item.get("finished_at"),
-            int(item.get("duration_ms") or 0),
+            _field_int(item.get("duration_ms"), "items[].duration_ms"),
             1 if item.get("skipped") else 0,
         ),
     )
@@ -500,7 +718,7 @@ def _upsert_flash(connection: Any, station: str, record: dict[str, Any], now: st
         "finished_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             station,
-            int(record.get("local_id") or record.get("id") or 0),
+            _field_int(record.get("local_id"), "records[].local_id") or _field_int(record.get("id"), "records[].id"),
             record.get("run_id"),
             record.get("item_path"),
             str(record.get("sn") or ""),
@@ -512,7 +730,7 @@ def _upsert_flash(connection: Any, station: str, record: dict[str, Any], now: st
             str(record.get("backend") or ""),
             1 if record.get("ok") else 0,
             str(record.get("message") or ""),
-            int(record.get("duration_ms") or 0),
+            _field_int(record.get("duration_ms"), "records[].duration_ms"),
             _text_json(record.get("details_json"), "{}"),
             str(record.get("finished_at") or now),
             now,
@@ -532,24 +750,28 @@ def _is_stale(incoming: Any, stored: Any) -> bool:
 def _apply_mes_state(connection: Any, station: str, report_no: str, payload: dict[str, Any]) -> None:
     """MES 上传结果：更新报告行的最新状态，并把每次上传的留痕补齐（按尝试次数幂等）。"""
     mes = payload.get("mes") if isinstance(payload.get("mes"), dict) else {}
+    attempts = _field_int(mes.get("attempts"), "mes.attempts")
+    seq = _field_int(payload.get("seq"), "seq")
+    logs = _field_list(payload, "logs")
     now = utc_now()
     previous = connection.execute("SELECT mes_seq FROM reports WHERE report_no = ?", (report_no,)).fetchone()
-    if previous is not None and _is_stale(payload.get("seq"), previous["mes_seq"]):
+    if previous is not None and _is_stale(seq, previous["mes_seq"]):
         return
     connection.execute(
         "UPDATE reports SET mes_status = ?, mes_attempts = ?, uploaded_at = ?, mes_response = ?, mes_seq = ? "
         "WHERE report_no = ?",
         (
             str(mes.get("status") or "")[:16],
-            int(mes.get("attempts") or 0),
+            attempts,
             mes.get("uploaded_at") or None,
             str(mes.get("response") or "")[:8000] or None,
-            int(payload.get("seq") or 0),
+            seq,
             report_no,
         ),
     )
-    for log in payload.get("logs") or []:
-        if not isinstance(log, dict) or int(log.get("attempt") or 0) <= 0:
+    for log in logs:
+        attempt = _field_int(log.get("attempt"), "logs[].attempt")
+        if attempt <= 0:
             continue
         connection.execute(
             "INSERT OR REPLACE INTO mes_upload_logs(station_code, report_no, attempt, success, response, "
@@ -557,7 +779,7 @@ def _apply_mes_state(connection: Any, station: str, report_no: str, payload: dic
             (
                 station,
                 report_no,
-                int(log.get("attempt")),
+                attempt,
                 1 if log.get("success") else 0,
                 str(log.get("response") or "")[:8000],
                 str(log.get("created_at") or now),
@@ -566,9 +788,9 @@ def _apply_mes_state(connection: Any, station: str, report_no: str, payload: dic
         )
 
 
-def _upsert_flash_job(connection: Any, station: str, job: dict[str, Any], now: str, seq: Any = 0) -> None:
+def _upsert_flash_job(connection: Any, station: str, job: dict[str, Any], now: str, seq: int = 0) -> None:
     """烧录台任务快照（按终端的任务 id 幂等）；``seq`` 比已存的旧就丢弃。"""
-    local_id = int(job.get("id") or 0)
+    local_id = _field_int(job.get("id"), "job.id")
     if local_id <= 0:
         return
     previous = connection.execute(
@@ -596,20 +818,20 @@ def _upsert_flash_job(connection: Any, station: str, job: dict[str, Any], now: s
             str(job.get("product_model") or "")[:64],
             str(job.get("operator") or "")[:64],
             str(job.get("status") or "")[:16],
-            int(job.get("progress") or 0),
+            _field_int(job.get("progress"), "job.progress"),
             str(job.get("message") or "")[:500],
-            int(job.get("duration_ms") or 0),
+            _field_int(job.get("duration_ms"), "job.duration_ms"),
             json_dumps(details),
             str(job.get("created_at") or now),
             job.get("started_at"),
             job.get("finished_at"),
             now,
-            int(seq or 0),
+            seq,
         ),
     )
 
 
-def _upsert_aging_job(connection: Any, station: str, job: dict[str, Any], now: str, seq: Any = 0) -> int:
+def _upsert_aging_job(connection: Any, station: str, job: dict[str, Any], now: str, seq: int = 0) -> int:
     """老化任务快照；返回 1 表示这是晚到的旧快照（``seq`` 比已存的旧）、已丢弃。"""
     job_id = str(job.get("id") or "")
     if not job_id:
@@ -629,27 +851,27 @@ def _upsert_aging_job(connection: Any, station: str, job: dict[str, Any], now: s
             str(job.get("name") or "")[:64],
             str(job.get("product_model") or "")[:64],
             str(job.get("script_name") or "")[:200],
-            int(job.get("script_version") or 0),
+            _field_int(job.get("script_version"), "job.script_version"),
             str(job.get("operator") or "")[:64],
             json_dumps(job.get("config") or {}),
             str(job.get("created_at") or now),
             None,
             now,
-            int(seq or 0),
+            seq,
         ),
     )
     return 0
 
 
 def _upsert_aging_channel(
-    connection: Any, station: str, job_id: str, channel: dict[str, Any], now: str, seq: Any = 0
+    connection: Any, station: str, job_id: str, channel: dict[str, Any], now: str, seq: int = 0
 ) -> int:
     """老化通道快照；返回 1 表示这是晚到的旧快照（``seq`` 比已存的旧）、已丢弃。
 
     通道换绑了 SN（清空后上了新的一台）：上一台的最终结果先归档进 ``aging_segments``，
     老化良率按“台”统计靠的是归档行——通道行只保留当前这一台。
     """
-    number = int(channel.get("channel_no") or 0)
+    number = _field_int(channel.get("channel_no"), "channels[].channel_no")
     if number <= 0:
         return 0
     owner = str(channel.get("job_id") or job_id)
@@ -700,14 +922,14 @@ def _upsert_aging_channel(
             number,
             sn,
             str(channel.get("status") or "")[:16],
-            int(channel.get("cycle_count") or 0),
-            int(channel.get("pass_count") or 0),
-            int(channel.get("fail_count") or 0),
+            _field_int(channel.get("cycle_count"), "channels[].cycle_count"),
+            _field_int(channel.get("pass_count"), "channels[].pass_count"),
+            _field_int(channel.get("fail_count"), "channels[].fail_count"),
             channel.get("first_fail_at"),
             channel.get("first_fail_cycle"),
             channel.get("last_cycle_at"),
             channel.get("last_message"),
-            float(channel.get("elapsed_s") or 0),
+            _field_float(channel.get("elapsed_s"), "channels[].elapsed_s"),
             channel.get("script_name"),
             channel.get("script_version"),
             channel.get("started_at"),
@@ -715,7 +937,7 @@ def _upsert_aging_channel(
             json_dumps(channel.get("stats") or {}),
             json_dumps(channel.get("values") or {}),
             now,
-            int(seq or 0),
+            seq,
             *full,
         ),
     )
@@ -729,14 +951,14 @@ def _upsert_aging_cycle(connection: Any, station: str, job_id: str, cycle: dict[
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             station,
-            int(cycle.get("id") or cycle.get("local_id") or 0),
+            _field_int(cycle.get("id"), "cycles[].id") or _field_int(cycle.get("local_id"), "cycles[].local_id"),
             str(cycle.get("job_id") or job_id),
-            int(cycle.get("channel_no") or 0),
-            int(cycle.get("cycle_no") or 0),
+            _field_int(cycle.get("channel_no"), "cycles[].channel_no"),
+            _field_int(cycle.get("cycle_no"), "cycles[].cycle_no"),
             cycle.get("sn"),
             str(cycle.get("status") or "")[:16],
             str(cycle.get("started_at") or now),
-            int(cycle.get("duration_ms") or 0),
+            _field_int(cycle.get("duration_ms"), "cycles[].duration_ms"),
             cycle.get("message"),
             json_dumps(cycle.get("values") or {}),
             json_dumps(cycle.get("steps") or []) if cycle.get("steps") is not None else None,
@@ -762,11 +984,23 @@ def _refresh_aging_job(connection: Any, station: str, job_id: str) -> None:
 
 
 def _upsert_sn(connection: Any, sn: str, product_model: str, station: str, first_seen: str, last_seen: str) -> None:
+    """并入 SN 谱系。型号绑定只认第一次：之后同一个 SN 又报了别的型号，保留已绑定的型号，仅在还没绑定时写入。
+
+    与终端的规则一致（SN 绑定了别的产品型号就不让开测，绑定只在首次扫码时建立）。后到的数据可能只是晚到
+    （补传历史、扫码记录队列空了才补传），也可能是一次错误扫码，都不该改写已经建立的绑定。
+    """
     if not sn:
         return
+    bound = connection.execute("SELECT product_model FROM sn_registry WHERE sn = ?", (sn,)).fetchone()
+    if bound is not None and bound["product_model"] and product_model and bound["product_model"] != product_model:
+        logger.warning(
+            "SN %s 已绑定型号 %s，忽略后到的型号 %s（工站 %s）", sn, bound["product_model"], product_model, station
+        )
     connection.execute(
         "INSERT INTO sn_registry(sn, product_model, first_seen_at, last_seen_at, last_station_code) "
-        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(sn) DO UPDATE SET product_model = excluded.product_model, "
+        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(sn) DO UPDATE SET "
+        "product_model = CASE WHEN sn_registry.product_model = '' THEN excluded.product_model "
+        "ELSE sn_registry.product_model END, "
         "last_seen_at = MAX(sn_registry.last_seen_at, excluded.last_seen_at), "
         "last_station_code = excluded.last_station_code",
         (sn, product_model, first_seen, last_seen, station),

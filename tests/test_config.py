@@ -448,12 +448,19 @@ def test_main_uses_config_and_passes_it_to_uvicorn(clean, monkeypatch):
     monkeypatch.setenv("TESTSYSTEM_CONFIG", str(path))
     seen: dict = {}
 
-    def fake_run(*args, **kwargs):
-        seen.update(kwargs)
-        seen["pid_file"] = testsystem._read_pid_file()
+    def fake_run(self, *args, **kwargs):
+        # main() 用 uvicorn.Server(config).run() 启动（在线更新要拿 server 句柄优雅停机），
+        # 记录 config 上的等价项；不真起服务
+        seen.update(
+            host=self.config.host,
+            port=self.config.port,
+            log_config=self.config.log_config,
+            timeout_graceful_shutdown=self.config.timeout_graceful_shutdown,
+            pid_file=testsystem._read_pid_file(),
+        )
         logging.getLogger("testsystem").info("启动测试日志行")
 
-    monkeypatch.setattr("uvicorn.run", fake_run)
+    monkeypatch.setattr("uvicorn.Server.run", fake_run, raising=True)
     testsystem.main(["--port", str(cli_port)])
     assert seen["host"] == "0.0.0.0" and seen["port"] == cli_port and seen["log_config"] is None
     assert seen["timeout_graceful_shutdown"] == 3 and seen["pid_file"] == os.getpid()

@@ -557,9 +557,14 @@ class UplinkManager:
         )
         return [dict(row) for row in rows]
 
-    def dismiss_error(self, error_id: int) -> None:
-        """忽略一条失败记录（只是不在页面显示；对应的报告仍可用「上传历史报告」重新补传）。"""
-        self.db.execute("UPDATE sync_errors SET resolved_at = ? WHERE id = ?", (utc_now(), int(error_id)))
+    def dismiss_error(self, error_id: int) -> bool:
+        """忽略一条失败记录（只是不在页面显示；对应的报告仍可用「上传历史报告」重新补传）。
+
+        返回是否真的改到一行：记录不存在时是 False，接口据此回 404 而不是假装成功。
+        """
+        return (
+            self.db.execute("UPDATE sync_errors SET resolved_at = ? WHERE id = ?", (utc_now(), int(error_id))) > 0
+        )
 
 
 def rebuild_run_bundle(db: Any, storage: Any, run_id: str) -> dict[str, Any]:
@@ -586,7 +591,7 @@ def rebuild_run_bundle(db: Any, storage: Any, run_id: str) -> dict[str, Any]:
         )
         if snapshot_row is not None:
             snapshot = json.loads(snapshot_row["definition_json"] or "{}")
-    report_json = storage.load_json(storage.read_report(report["report_no"]))
+    report_json = storage.load_json(storage.read_report(report["artifact_path"]))
     return {
         "device": {"device_id": run["device_id"] or ""},
         "run": {

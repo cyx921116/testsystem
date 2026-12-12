@@ -255,6 +255,139 @@ def test_cancel_queued_only(env, monkeypatch):
     assert wait_finished(env, running["id"])["status"] == "OK"
 
 
+def blocking_flasher(calls: list[str], release):
+    """占着不放、直到测试放行的烧录器：把烧过的 SN 记进 calls。"""
+    import threading
+
+    class BlockingFlasher:
+        def flash(self, request, on_progress=None):
+            calls.append(request["sn"])
+            if on_progress:
+                on_progress(20, "等待测试放行")
+            release.wait(timeout=20)
+            return {"ok": True, "backend": "simulator", "firmware": {}, "message": "烧录完成",
+                    "details": {}, "duration_ms": 100, "finished_at": "2026-12-08T00:00:00Z"}
+
+        def close(self):
+            pass
+
+        def resource_keys(self):
+            return []
+
+    return lambda backend, config: BlockingFlasher()
+
+
+def wait_worker_exit(manager: FlashJobManager, job_id: int, timeout: float = 5.0) -> None:
+    """等某个任务的执行线程退出（线程退出时会把自己从登记表里摘掉）。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and job_id in manager._threads:
+        time.sleep(0.02)
+    assert job_id not in manager._threads, "任务的执行线程没有退出"
+
+
+def queued_behind_a_running_job(env, monkeypatch, calls: list[str], release) -> tuple[dict, dict]:
+    """并行上限 1：第一个任务占着唯一的槽位不放，第二个稳定在排队。返回（运行中的任务，排队中的任务）。"""
+    import testsystem.flash_jobs as flash_jobs_module
+
+    monkeypatch.setattr(flash_jobs_module, "create_flasher", blocking_flasher(calls, release))
+    env._db.save_setting("flasher_profiles", {
+        "default": "阻塞",
+        "profiles": [{"name": "阻塞", "backend": "simulator", "config": {}}],
+    })
+    env._db.save_setting("flash_job_parallel", 1)
+    item = {"profile": "阻塞", "firmware": "app_v9.9.9.bin", "target": ""}
+    running = env.submit([{**item, "sn": "SN-A"}], "STATION-1", "op")[0]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and env.get(running["id"])["status"] == "QUEUED":
+        time.sleep(0.02)
+    assert env.get(running["id"])["status"] == "RUNNING"
+    queued = env.submit([{**item, "sn": "SN-B"}], "STATION-1", "op")[0]
+    assert env.get(queued["id"])["status"] == "QUEUED"
+    return running, queued
+
+
+def test_cancelled_queued_job_is_never_flashed(env, monkeypatch):
+    """排队中被取消的任务不能被执行：以前只在开跑前看一眼状态，等到槽位后不管三七二十一就烧了——
+    操作员以为取消了，板子其实被烧了，还不留烧录记录。"""
+    import threading
+
+    calls: list[str] = []
+    release = threading.Event()
+    running, queued = queued_behind_a_running_job(env, monkeypatch, calls, release)
+    assert env.cancel(queued["id"])["status"] == "CANCELLED"
+
+    release.set()
+    assert wait_finished(env, running["id"])["status"] == "OK"
+    wait_worker_exit(env, queued["id"])
+    assert calls == ["SN-A"], "取消了的任务不能再烧"
+    assert env.get(queued["id"])["status"] == "CANCELLED"
+    assert env._db.one("SELECT id FROM flash_records WHERE sn = 'SN-B'") is None
+
+
+def test_cancelled_job_stops_waiting_for_a_slot(env, monkeypatch):
+    """排队中被取消的任务不再占着线程等槽位：前面的任务还在跑，它的执行线程就该退出。"""
+    import threading
+
+    calls: list[str] = []
+    release = threading.Event()
+    running, queued = queued_behind_a_running_job(env, monkeypatch, calls, release)
+    assert env.cancel(queued["id"])["status"] == "CANCELLED"
+
+    wait_worker_exit(env, queued["id"])  # SN-A 还占着唯一的槽位
+    assert env.get(running["id"])["status"] == "RUNNING"
+    release.set()
+    assert wait_finished(env, running["id"])["status"] == "OK"
+    assert calls == ["SN-A"]
+
+
+def test_cancel_landing_just_before_the_flash_is_honoured(env, monkeypatch):
+    """取消落在“拿到槽位、查过状态”之后、“改成执行中”之前：开烧前的那次原子抢占会落空，不能烧。"""
+    import threading
+
+    import testsystem.flash_jobs as flash_jobs_module
+
+    calls: list[str] = []
+    release = threading.Event()
+    release.set()
+    monkeypatch.setattr(flash_jobs_module, "create_flasher", blocking_flasher(calls, release))
+    resolve_config = env._job_backend_config
+
+    def cancel_right_after_the_status_check(job):
+        backend, config = resolve_config(job)
+        env.cancel(job["id"])  # 操作员恰好在这一刻点了取消
+        return backend, config
+
+    monkeypatch.setattr(env, "_job_backend_config", cancel_right_after_the_status_check)
+    job = env.submit([{"profile": "default", "firmware": "app_v9.9.9.bin", "sn": "SN-RACE", "target": ""}], "STATION-1", "op")[0]
+    assert wait_finished(env, job["id"])["status"] == "CANCELLED"
+    assert calls == [], "抢占落空的任务不能烧"
+    assert env._db.one("SELECT id FROM flash_records WHERE sn = 'SN-RACE'") is None
+
+
+def test_cancel_reports_failure_when_the_job_has_just_started(env, monkeypatch):
+    """读出来还在排队、改状态那一刻任务已经开跑：取消要如实报“已在执行”，不能报成取消成功。"""
+    from testsystem.utils import utc_now
+
+    now = utc_now()
+    with env._db.transaction() as connection:
+        job_id = int(connection.execute(
+            "INSERT INTO flash_jobs(profile, backend, firmware_name, sn, status, progress, message, details_json, "
+            "created_at, updated_at) VALUES ('default', 'simulator', 'app_v9.9.9.bin', 'SN-START', 'QUEUED', 0, '', '{}', ?, ?)",
+            (now, now),
+        ).lastrowid)
+    real_get = env.get
+
+    def get_then_start(target: int):
+        row = real_get(target)
+        env._db.execute("UPDATE flash_jobs SET status = 'RUNNING' WHERE id = ?", (target,))  # worker 恰好在此时开烧
+        return row
+
+    monkeypatch.setattr(env, "get", get_then_start)
+    with pytest.raises(FlashError, match="已在执行"):
+        env.cancel(job_id)
+    assert real_get(job_id)["status"] == "RUNNING"
+
+
 def test_recover_marks_interrupted(env):
     now = "2026-12-08T00:00:00+00:00"
     env._db.execute(

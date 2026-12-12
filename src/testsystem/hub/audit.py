@@ -52,6 +52,11 @@ ACTION_LABELS: dict[tuple[str, str], str] = {
     ("POST", "/api/firmware/upload"): "上传并释放固件",
     ("POST", "/api/firmware/{name}/verify"): "校验固件",
     ("DELETE", "/api/firmware/{name}"): "删除固件",
+    ("POST", "/api/update/upload"): "上传并发布更新包",
+    ("DELETE", "/api/update/{platform}"): "撤销更新包",
+    ("PUT", "/api/update/github/config"): "保存 GitHub 拉取配置",
+    ("POST", "/api/update/github/pull"): "从 GitHub 拉取更新包",
+    ("POST", "/api/update/install-self"): "安装本机系统更新",
     ("POST", "/api/repairs"): "登记维修",
     ("PUT", "/api/repairs/{repair_id}"): "修改维修登记",
     ("DELETE", "/api/repairs/{repair_id}"): "删除维修登记",
@@ -91,6 +96,8 @@ TARGET_KEYS = ("name", "report_no", "username", "label", "sn", "code", "station_
 #: 只进明细、不当操作对象的字段
 _DETAIL_KEYS = ("version", "uid", "id", "result", "enabled", "site_code")
 DENIED_ACTION = "越权访问（已拒绝）"
+#: 设备 token 上报的数据被拒绝（例如终端想改不是自己工站的报告）：记下是哪台终端、想改什么
+DENIED_DEVICE_ACTION = "终端越权上报（已拒绝）"
 
 
 def write(

@@ -268,6 +268,14 @@ def save_firmware_index(index: list[dict[str, Any]]) -> None:
 #: 固件按整机部件分类（产品主索引下的二级索引）：登记、固件仓展示、烧录台/流程选固件都用这一份口径
 FIRMWARE_COMPONENTS = ("运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块")
 
+#: Windows 文件名的非法字符（< > : " | ? * 与控制字符；/ \ 由调用方先按路径分隔符剥掉）。
+#: 冒号在 NTFS 上是交换数据流（``bb:bad.bin`` 会写出 0 字节宿主文件 ``bb``），必须整个拒掉
+ILLEGAL_FIRMWARE_NAME_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
+#: Windows 保留设备名：当成文件名建不出文件（``CON.bin`` 这种也算）
+WINDOWS_RESERVED_FILE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{digit}" for digit in range(1, 10)), *(f"LPT{digit}" for digit in range(1, 10))}
+)
+
 
 def register_firmware(
     source: str | Path,
@@ -278,7 +286,9 @@ def register_firmware(
 ) -> dict[str, Any]:
     """把固件文件复制进固件仓并登记到清单，返回清单条目。同名固件重新登记会覆盖旧条目。
 
-    文件名与清单文件 firmware.json 相同（不区分大小写）的固件会被拒绝，防止覆盖清单。
+    文件名与清单文件 firmware.json 相同（不区分大小写）的固件会被拒绝，防止覆盖清单；
+    Windows 起不出来的文件名（非法字符 / 结尾的点或空格 / 保留设备名）也会被拒绝——
+    否则要么写不进去当场 500，要么落盘的名字和登记的名字对不上，之后按名字找不到。
     component 为固件所属部件（FIRMWARE_COMPONENTS 之一），按产品+部件二级索引；留空 = 通用。
     """
     source_path = Path(source)
@@ -286,6 +296,13 @@ def register_firmware(
         raise FlashError(f"固件文件不存在：{source_path}")
     if not str(version).strip():
         raise FlashError("固件版本不能为空")
+    name = source_path.name
+    if ILLEGAL_FIRMWARE_NAME_CHARS.search(name):
+        raise FlashError(f'固件文件名含 Windows 不允许的字符（< > : " | ? * 或控制字符）：{name}')
+    if name != name.rstrip(" ."):
+        raise FlashError("固件文件名不能以点或空格结尾（Windows 落盘时会丢掉它们，之后按名字找不到文件）")
+    if name.split(".", 1)[0].upper() in WINDOWS_RESERVED_FILE_NAMES:
+        raise FlashError(f"固件文件名不能用 Windows 保留设备名（CON、NUL、COM1…）：{name}")
     component = str(component or "").strip()
     if component and component not in FIRMWARE_COMPONENTS:
         raise FlashError(f"固件部件应为 {' / '.join(FIRMWARE_COMPONENTS)} 之一，收到：{component}")
@@ -296,7 +313,15 @@ def register_firmware(
         directory.mkdir(parents=True, exist_ok=True)
         target_path = directory / source_path.name
         if not (target_path.exists() and sha256_file(target_path) == sha256_file(source_path)):
-            shutil.copy2(source_path, target_path)
+            # 先写临时文件再原子替换：复制中途失败（磁盘满、路径超长等）不留半截固件，
+            # 也不破坏仓里已有的同名文件；失败时清理临时文件并把 OSError 转成可读的 FlashError
+            temporary = target_path.with_name(f".{target_path.name}.{os.getpid()}.tmp")
+            try:
+                shutil.copy2(source_path, temporary)
+                os.replace(temporary, target_path)
+            except OSError as exc:
+                temporary.unlink(missing_ok=True)
+                raise FlashError(f"固件复制进固件仓失败：{exc}") from exc
         entry = {
             "id": new_id("fw"),
             "name": source_path.name,

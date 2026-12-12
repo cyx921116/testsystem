@@ -76,6 +76,8 @@ from .hubsync import master as hub_master
 from .hubsync.manager import SyncManager
 from .flasher import (
     FlashError,
+    ILLEGAL_FIRMWARE_NAME_CHARS,
+    WINDOWS_RESERVED_FILE_NAMES,
     create_flasher,
     delete_firmware,
     find_firmware,
@@ -95,6 +97,7 @@ from .mes_master import MESMasterConflictError, MESMasterData, MESMasterError, M
 from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS, describe_comm_config
 from .protocols import ProtocolError, create_protocol, discover_carvera_devices, protocol_type_info
 from .signals import SignalError, normalize_signals, read_signals, signal_catalog
+from .updater import UpdateError, UpdateManager, settle_pending_update
 from .utils import (
     attachment_headers,
     json_dumps,
@@ -104,6 +107,7 @@ from .utils import (
     log_exception,
     new_id,
     regex_backtracking_risk,
+    regex_within_limit,
     utc_now,
     utc_time_before_days,
 )
@@ -121,6 +125,8 @@ backups = BackupManager(lambda: database)
 maintenance = Maintenance(lambda: database, aging_manager, audit_log, backups)
 # 主数据/测试数据同步：后台线程按终端设置里的 hub 配置推送与拉取，未启用时只休眠
 sync_manager = SyncManager(lambda: database)
+# 在线更新：后台线程按周期向 hub 检查新版本并自动下载校验（安装由管理员在「系统更新」页一键触发）
+update_manager = UpdateManager(lambda: database)
 auth_service.audit_hook = audit_log.record
 # 运行结束（报告与 MES 上传都处理完）后释放它占住的串口/设备
 executor.on_finished = lambda run_id: RESOURCES.release(f"run:{run_id}")
@@ -141,12 +147,16 @@ async def lifespan(app: FastAPI):
     """应用生命周期：启动时初始化数据库（建表/迁移/默认数据）并收尾中断的运行；停止时收尾老化通道。"""
     database.initialize()
     apply_hub_provisioning()
+    # 在线更新对账：上次安装若已切到目标版本记成功，中途断掉的记失败
+    settle_pending_update()
     database.recover_interrupted_runs()
     flash_jobs.recover()
     aging_manager.start()
     maintenance.start()
     sync_manager.start()
+    update_manager.start()
     yield
+    update_manager.stop()
     sync_manager.stop()
     maintenance.stop()
     aging_manager.shutdown()
@@ -294,9 +304,9 @@ async def authenticate_request(request: Request, call_next: Any) -> Any:
 
 
 def _sn_pattern_risk(pattern: str) -> str:
-    """SN 规则里有没有会让扫码接口长时间卡住的写法（嵌套的可变长度重复，如 ``(a+)+$``）；返回空串表示没问题。"""
+    r"""SN 规则里有没有会让扫码接口长时间卡住的写法（嵌套的可变长度重复，如 ``(a+)+$``；相邻且能匹配同样字符的可变长度片段，如 ``a*a*b``、``.*\d+x``）；返回空串表示没问题。"""
     risk = regex_backtracking_risk(pattern)
-    return f"SN 规则里{risk}（例如 (a+)+），遇到不匹配的输入会长时间卡住，请简化写法" if risk else ""
+    return f"SN 规则里{risk}（例如 (a+)+、a*a*b、.*\\d+x），遇到不匹配的输入会长时间卡住，请简化写法" if risk else ""
 
 
 class ScriptPayload(BaseModel):
@@ -438,14 +448,15 @@ class StopRulePayload(BaseModel):
 
     variable: str
     operator: str = "gte"
-    value: float
+    # 严格数字：JSON true/false 会被 lax 模式强转成 1/0，混进阈值里停止条件就判不对了
+    value: StrictInt | StrictFloat
 
 
 class StopConditionsPayload(BaseModel):
     """按变量值停止：任一/全部规则满足且连续 cycles 轮，通道正常结束（rules 为空 = 不启用）。"""
 
     mode: str = "any"
-    cycles: int = Field(default=1, ge=1, le=10000)
+    cycles: StrictInt = Field(default=1, ge=1, le=10000)
     rules: list[StopRulePayload] = Field(default_factory=list, max_length=8)
 
 
@@ -453,21 +464,25 @@ class AgingConfigPayload(BaseModel):
     """老化参数：扫码模式、循环间隔、运行时长/循环次数（0 = 不限）、失败处理、监控变量、停止条件。"""
 
     scan_mode: bool = True
-    interval_s: float = Field(default=5, ge=1, le=3600)
-    duration_minutes: int = Field(default=0, ge=0, le=525600)
-    max_cycles: int = Field(default=0, ge=0, le=100_000_000)
+    interval_s: StrictInt | StrictFloat = Field(default=5, ge=1, le=3600)
+    duration_minutes: StrictInt = Field(default=0, ge=0, le=525600)
+    max_cycles: StrictInt = Field(default=0, ge=0, le=100_000_000)
     fail_policy: Literal["stop", "continue"] = "stop"
-    fail_limit: int = Field(default=0, ge=0, le=1_000_000)
+    fail_limit: StrictInt = Field(default=0, ge=0, le=1_000_000)
     metrics: list[str] = Field(default_factory=list, max_length=32)
     stop_conditions: StopConditionsPayload = Field(default_factory=StopConditionsPayload)
 
 
 class AgingJobPayload(BaseModel):
-    """新建老化任务：名称、要循环执行的流程、通道数与老化参数。"""
+    """新建老化任务：名称、要循环执行的流程、通道数与老化参数。
+
+    整数字段用严格类型：普通 int 会把 JSON true 按 lax 模式强转成 1，绕过
+    ``AgingManager.create_job`` 里的 bool 守卫（HTTP 路径上那道守卫永远轮不到执行）。
+    """
 
     name: str = Field(min_length=1, max_length=64)
-    script_id: int
-    channels: int = Field(default=4, ge=1, le=64)
+    script_id: StrictInt
+    channels: StrictInt = Field(default=4, ge=1, le=64)
     config: AgingConfigPayload = Field(default_factory=AgingConfigPayload)
 
 
@@ -481,7 +496,7 @@ class AgingJobPatchPayload(BaseModel):
 class AgingChannelsPayload(BaseModel):
     """给老化任务追加通道。"""
 
-    count: int = Field(default=1, ge=1, le=64)
+    count: StrictInt = Field(default=1, ge=1, le=64)
 
 
 class AgingCommPayload(BaseModel):
@@ -630,9 +645,11 @@ def _validate_sn(sn: str) -> str:
     sn = sn.strip()
     pattern = database.setting("sn_pattern", DEFAULT_SETTINGS["sn_pattern"])
     try:
-        matched = re.fullmatch(pattern, sn) is not None
+        matched = regex_within_limit(pattern, sn, full=True) is not None
     except re.error:
         raise HTTPException(500, "SN 校验规则配置无效")
+    except ValueError as exc:  # 升级前存下的 SN 规则回溯量会失控：不去匹配
+        raise HTTPException(500, f"SN 校验规则有回溯风险，请在系统设置里简化：{exc}") from exc
     if not matched:
         raise HTTPException(422, f"SN 格式不符合规则：{pattern}")
     return sn
@@ -1946,6 +1963,13 @@ async def upload_firmware_api(
     filename = Path(name.replace("\\", "/")).name
     if not filename or filename in {".", ".."}:
         raise HTTPException(422, "固件文件名不能为空")
+    if ILLEGAL_FIRMWARE_NAME_CHARS.search(filename):
+        raise HTTPException(422, "固件文件名含 Windows 不允许的字符（< > : \" | ? * 或控制字符），请先重命名再上传")
+    if filename != filename.rstrip(" ."):
+        # Windows 落盘时会丢掉结尾的点/空格：登记的名字和仓里的文件对不上，之后按名字找不到
+        raise HTTPException(422, "固件文件名不能以点或空格结尾，请先重命名再上传")
+    if filename.split(".", 1)[0].upper() in WINDOWS_RESERVED_FILE_NAMES:
+        raise HTTPException(422, "固件文件名不能用 Windows 保留设备名（CON、NUL、COM1…），请先重命名再上传")
     data = await request.body()
     if not data:
         raise HTTPException(422, "固件文件内容为空")
@@ -1956,7 +1980,13 @@ async def upload_firmware_api(
         """把上传内容写到临时目录并登记入仓（同步、耗时，在线程池里执行）。"""
         with tempfile.TemporaryDirectory() as staging:
             staged = Path(staging) / filename
-            staged.write_bytes(data)
+            # Windows 路径上限 260：文件名本身没超限，加上暂存目录也可能超
+            if len(str(staged)) >= 260:
+                raise HTTPException(422, f"固件文件名过长（{len(filename)} 字符）：加上暂存目录会超过 Windows 的路径上限，请缩短文件名")
+            try:
+                staged.write_bytes(data)
+            except OSError as exc:
+                raise HTTPException(422, f"固件暂存失败：{exc}") from exc
             try:
                 return register_firmware(staged, version, product_model, description, component)
             except FlashError as exc:
@@ -2287,6 +2317,10 @@ def get_settings() -> dict[str, Any]:
     return {key: database.setting(key, value) for key, value in DEFAULT_SETTINGS.items()}
 
 
+#: 这几项是工位策略的必填项：纯空白 strip 后会变成空串落库，SN 校验失效后所有扫码预检都被拦，生产直接阻断
+_REQUIRED_SETTING_LABELS = {"station_id": "终端工位", "operator": "默认操作员", "sn_pattern": "SN 校验规则"}
+
+
 @app.put("/api/settings")
 def save_settings(payload: SettingsPayload) -> dict[str, Any]:
     """保存系统设置（仅管理员）：只改请求里带上的项；SN 正则先做编译校验，并拦下会灾难性回溯的写法。"""
@@ -2300,7 +2334,12 @@ def save_settings(payload: SettingsPayload) -> dict[str, Any]:
         if risk:
             raise HTTPException(422, risk)
     for key, value in changes.items():
-        database.save_setting(key, value.strip() if isinstance(value, str) else value)
+        if isinstance(value, str):
+            value = value.strip()
+            # 先 strip 再复查非空（与 create_user 对 display_name 同一套）：min_length 拦不住纯空白
+            if not value and key in _REQUIRED_SETTING_LABELS:
+                raise HTTPException(422, f"{_REQUIRED_SETTING_LABELS[key]}不能为空")
+        database.save_setting(key, value)
     return get_settings()
 
 
@@ -2830,8 +2869,10 @@ def respond_interaction(run_id: str, payload: InteractionPayload) -> dict[str, A
     """受理员工在人工确认/输入弹窗上的操作：confirm 确认继续 / input 提交数值 / abort 终止测试。
 
     权限沿用 /api/test-runs 通配规则（生产测试或流程编排功能即可）：弹窗等谁，谁就该能确认。
-    交互不存在/已处理/命令尚未执行返回 409，输入值越界返回 422（前端拦截后可改了重提）。
+    运行不存在返回 404；交互不存在/已处理/命令尚未执行返回 409，输入值越界返回 422（前端拦截后可改了重提）。
     """
+    if database.one("SELECT 1 FROM test_runs WHERE id = ?", (run_id,)) is None:
+        raise HTTPException(404, "测试运行记录不存在")
     result, detail = executor.interaction_response(run_id, payload.interaction_id, payload.action, payload.value)
     if result in {"gone", "busy"}:
         raise HTTPException(409, detail)
@@ -3029,7 +3070,9 @@ def delete_report(report_id: str, request: Request) -> dict[str, Any]:
             "UPDATE reports SET deleted_at = ?, deleted_by = ? WHERE id = ?",
             (utc_now(), request.state.user["username"], report_id),
         )
-        hub_ingest.enqueue_report_state(connection, row["report_no"], "delete", row["run_id"])
+        hub_ingest.enqueue_report_state(
+            connection, row["report_no"], "delete", row["run_id"], username=request.state.user["username"]
+        )
     return {
         "message": f"报告 {row['report_no']} 已移入回收站",
         "report": _report_list_item(database.one("SELECT * FROM reports WHERE id = ?", (report_id,))),
@@ -3045,20 +3088,22 @@ def restore_report(report_id: str, request: Request) -> dict[str, Any]:
         raise HTTPException(409, "报告不在回收站里")
     with database.transaction() as connection:
         connection.execute("UPDATE reports SET deleted_at = NULL, deleted_by = NULL WHERE id = ?", (report_id,))
-        hub_ingest.enqueue_report_state(connection, row["report_no"], "restore", row["run_id"])
+        hub_ingest.enqueue_report_state(
+            connection, row["report_no"], "restore", row["run_id"], username=request.state.user["username"]
+        )
     return {
         "message": f"报告 {row['report_no']} 已恢复",
         "report": _report_list_item(database.one("SELECT * FROM reports WHERE id = ?", (report_id,))),
     }
 
 
-def _purge_report(connection: sqlite3.Connection, report_id: str) -> None:
+def _purge_report(connection: sqlite3.Connection, report_id: str, username: str) -> None:
     """彻底删除一份报告及其运行记录；产品记录在没有别的引用时一并删除。"""
     row = connection.execute("SELECT sn, run_id, report_no FROM reports WHERE id = ?", (report_id,)).fetchone()
     if row is None:
         return
     # 先告诉 Hub 删除，再取消还没发出的运行包，避免 Hub 上“删了又出现”
-    hub_ingest.enqueue_report_state(connection, row["report_no"], "purge", row["run_id"])
+    hub_ingest.enqueue_report_state(connection, row["report_no"], "purge", row["run_id"], username=username)
     hub_ingest.cancel_run(connection, config_data_dir(), row["run_id"])
     connection.execute("DELETE FROM reports WHERE id = ?", (report_id,))  # 上传日志随外键级联删除
     run_id = row["run_id"]
@@ -3085,7 +3130,7 @@ def purge_report(report_id: str, request: Request) -> dict[str, Any]:
     if not row["deleted_at"]:
         raise HTTPException(409, "只能彻底删除回收站里的报告")
     with database.transaction() as connection:
-        _purge_report(connection, report_id)
+        _purge_report(connection, report_id, request.state.user["username"])
     return {"message": f"报告 {row['report_no']} 已彻底删除"}
 
 
@@ -3093,10 +3138,11 @@ def purge_report(report_id: str, request: Request) -> dict[str, Any]:
 def empty_trash(request: Request) -> dict[str, Any]:
     """清空回收站（管理员）：彻底删除全部已删除的报告。"""
     _require_admin(request, "只有管理员可以清空回收站")
+    username = request.state.user["username"]
     with database.transaction() as connection:
         rows = connection.execute("SELECT id FROM reports WHERE deleted_at IS NOT NULL").fetchall()
         for row in rows:
-            _purge_report(connection, row["id"])
+            _purge_report(connection, row["id"], username)
     return {"message": f"已彻底删除 {len(rows)} 份报告", "count": len(rows)}
 
 
@@ -3260,7 +3306,10 @@ def export_aging_cycles(
     """导出轮次记录 CSV（每轮一行，监控变量各占一列；可按通道/SN/状态筛选）。
 
     记录可能有几十万行，按段流式输出，不把整个文件攒在内存里。
+    任务存在性要在流式输出之前校验好：StreamingResponse 一旦开始，生成器里的
+    AgingError 已无法改变状态码，客户端会拿到 200 加空内容。
     """
+    aging_manager.get_job(job_id)
     return StreamingResponse(
         aging_manager.iter_csv(job_id, channel_no=channel_no, sn=sn, status=status),
         media_type="text/csv; charset=utf-8",
@@ -3451,13 +3500,73 @@ def hub_backfill_master() -> dict[str, Any]:
     }
 
 
+# ---------- 在线更新 ----------
+
+
+class UpdateConfigPayload(BaseModel):
+    """在线更新设置请求体：自动检查开关（发现新版本自动下载，安装仍要管理员确认）。"""
+
+    auto_check: bool
+
+
+def _update_busy_reason() -> str | None:
+    """有任务在执行时不能装更新（重启会掐断它们）：说出第一个占用的东西，让管理员知道在等谁。"""
+    if database.one("SELECT 1 AS hit FROM test_runs WHERE status = 'RUNNING' LIMIT 1", ()) is not None:
+        return "有测试正在执行"
+    row = database.one("SELECT COUNT(*) AS n FROM flash_jobs WHERE status IN ('QUEUED', 'RUNNING')", ())
+    if row is not None and int(row["n"]):
+        return "烧录台有排队或执行中的任务"
+    occupied = aging_manager.occupied_resources()
+    if occupied:
+        holder = sorted(set(occupied.values()))[0]
+        return f"老化通道正在运行（{holder}）"
+    return None
+
+
+@app.get("/api/update/status")
+def update_status() -> dict[str, Any]:
+    """在线更新状态：当前版本与平台、可用版本、下载/暂存进度、最近一次安装结果（仅管理员）。"""
+    return update_manager.status()
+
+
+@app.post("/api/update/check")
+def update_check() -> dict[str, Any]:
+    """立即检查一次更新：同步询问主服务端有没有新版本；发现后后台自动下载并解包就绪。"""
+    try:
+        return update_manager.check_now()
+    except UpdateError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/update/install")
+def update_install() -> dict[str, Any]:
+    """安装已就绪的更新包并重启服务（仅管理员，打包版才支持）。
+
+    响应先返回，随后服务优雅停机，由更新脚本换目录（保留数据与配置）并拉起新版本；
+    新版本起不来时脚本会自动回滚到旧版本。页面在响应后轮询健康检查等它回来。
+    """
+    try:
+        return update_manager.install_now(busy_reason=_update_busy_reason())
+    except UpdateError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.put("/api/update/config")
+def update_config(payload: UpdateConfigPayload) -> dict[str, Any]:
+    """保存在线更新设置（仅管理员）：自动检查开关；关掉后仍可手动「检查更新」。"""
+    database.save_setting("update_auto_check", bool(payload.auto_check))
+    update_manager.wake()
+    return update_status()
+
+
 @app.post("/api/hub/backfill-data")
-def hub_backfill_data(payload: HubBackfillPayload) -> dict[str, Any]:
+def hub_backfill_data(payload: HubBackfillPayload, request: Request) -> dict[str, Any]:
     """补传历史测试数据：运行/报告、MES 上传结果、烧录台记录与任务、老化轮次与任务状态、审计日志与扫码记录。
 
     日期范围按本地日期（含首尾）；不填表示全部。报告与单步调试各一次最多处理 2000 次，
     返回 truncated 表示还有更多，缩小日期范围再补一次即可。
     """
+    username = str(request.state.user["username"])
     since_start = None
     until_end = None
     if payload.since.strip():
@@ -3491,7 +3600,7 @@ def hub_backfill_data(payload: HubBackfillPayload) -> dict[str, Any]:
     queued = 0
     skipped = 0
     debug_queued = 0
-    deleted_reports: list[tuple[str, str]] = []
+    deleted_reports: list[tuple[str, str, str]] = []
     with database.transaction() as connection:
         for row in rows:
             try:
@@ -3507,11 +3616,12 @@ def hub_backfill_data(payload: HubBackfillPayload) -> dict[str, Any]:
                 )
                 queued += 1
                 if row["deleted_at"]:
-                    deleted_reports.append((row["report_no"], row["run_id"]))
+                    # 谁把它移入回收站的，本地记录里有；老记录没留就记触发补传的这位管理员
+                    deleted_reports.append((row["report_no"], row["run_id"], row["deleted_by"] or username))
             except (ValueError, OSError):
                 skipped += 1
-        for report_no, run_id in deleted_reports:
-            hub_ingest.enqueue_report_state(connection, report_no, "delete", run_id)
+        for report_no, run_id, deleted_by in deleted_reports:
+            hub_ingest.enqueue_report_state(connection, report_no, "delete", run_id, username=deleted_by)
         # 烧录台手动任务（不关联运行）的烧录记录
         for row in connection.execute("SELECT * FROM flash_records WHERE run_id IS NULL ORDER BY id").fetchall():
             hub_ingest.enqueue_flash(

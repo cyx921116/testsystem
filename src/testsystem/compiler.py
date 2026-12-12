@@ -390,11 +390,21 @@ def _validate_action(
                 errors.append(f"{path}.expected 必须是 [下限, 上限]")
             elif any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in expected):
                 errors.append(f"{path}.expected 上下限必须是十进制数值")
+            elif expected[0] > expected[1]:
+                # 执行期按 下限 ≤ 实际值 ≤ 上限 判定：颠倒的区间恒为 False，保存时不拦运行就每一轮都失败
+                errors.append(f"{path}.expected 下限不能大于上限（现在是 {expected[0]} ~ {expected[1]}）")
         if operator == "regex":
+            expected_pattern = str(action.get("expected", ""))
             try:
-                re.compile(str(action.get("expected", "")))
+                re.compile(expected_pattern)
             except re.error as exc:
                 errors.append(f"{path}.expected 正则无效：{exc}")
+            else:
+                # 与“文本提数”同一道检查：回溯量会失控的写法（如 (a+)+、.*\d+x）在执行时握着 GIL 不放，
+                # 匹配期间整个终端服务的线程都停住，连健康检查都不响应
+                risk = regex_backtracking_risk(expected_pattern)
+                if risk:
+                    errors.append(f"{path}.expected {risk}（例如 (a+)+、a*a*b、.*\\d+x），遇到不匹配的文本会长时间卡住，请简化写法")
     elif action_type == "sleep":
         _number(action.get("duration_ms"), f"{path}.duration_ms", errors, 0, 60000)
     elif action_type == "confirm":
@@ -478,7 +488,7 @@ def _validate_extract(action: Any, path: str, errors: list[str]) -> None:
             _validate_extract_group(action.get("group"), regexp, path, errors)
             risk = regex_backtracking_risk(pattern)
             if risk:
-                errors.append(f"{path}.pattern {risk}（例如 (a+)+），遇到不匹配的文本会长时间卡住，请简化写法")
+                errors.append(f"{path}.pattern {risk}（例如 (a+)+、a*a*b、.*\\d+x），遇到不匹配的文本会长时间卡住，请简化写法")
     if not VARIABLE_PATTERN.fullmatch(str(action.get("variable", ""))):
         errors.append(f"{path}.variable 不是合法变量名")
     if action.get("value_type", "auto") not in EXTRACT_VALUE_TYPES:

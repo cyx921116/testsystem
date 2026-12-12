@@ -35,6 +35,8 @@ _WRITE_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("/api/protocols", frozenset({"scripts"})),
     ("/api/comm-items", frozenset({"scripts"})),
     ("/api/reports", frozenset()),
+    # 在线更新（上传 / GitHub 拉取 / 自安装）：动的是整套程序，只给管理员
+    ("/api/update", frozenset()),
 )
 
 

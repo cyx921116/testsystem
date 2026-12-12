@@ -168,8 +168,9 @@ def test_md5_mismatch_fails(firmware_repo, monkeypatch):
         flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
 
 
-def test_image_too_large_rejected(tmp_path, monkeypatch):
+def test_image_too_large_rejected(tmp_path, monkeypatch, firmware_repo):
     """镜像超出检测到的 Flash 容量：写入开始前直接拒绝。"""
+    # firmware_repo 只为把数据目录指到临时目录（登记固件会写仓库清单，不能写进仓库自己的 data/）
     esp = FakeEsp(b"")
     install_fake_esptool(monkeypatch, esp)
     big = tmp_path / "big5mb.bin"
@@ -270,8 +271,9 @@ def test_connect_port_error_exhausted_readable(firmware_repo, monkeypatch):
         flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
 
 
-def test_full_image_skips_chip_erase(tmp_path, monkeypatch):
+def test_full_image_skips_chip_erase(tmp_path, monkeypatch, firmware_repo):
     """镜像覆盖整片时不再先整片擦除：写入命令按扇区擦即可（整片擦会把 USB 拉掉线）。"""
+    # firmware_repo 只为把数据目录指到临时目录（登记固件会写仓库清单，不能写进仓库自己的 data/）
     big = tmp_path / "full4mb.bin"
     big.write_bytes(bytes((i * 7) % 256 for i in range(4 * 1024 * 1024)))
     register_firmware(big, version="1.0")

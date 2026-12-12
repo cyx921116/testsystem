@@ -13,6 +13,7 @@ import copy
 import hashlib
 import http.client
 import json
+import os
 import shutil
 import ssl
 import tempfile
@@ -35,6 +36,8 @@ _DOWNLOAD_CHUNK = 1024 * 1024
 _DOWNLOAD_TIMEOUT_S = 60.0
 #: 清单没登记大小时的下载上限（与 Hub 的单文件上限一致）
 MAX_FIRMWARE_BYTES = 512 * 1024 * 1024
+#: 更新包下载上限（与 Hub 侧上传上限一致：Windows 包带烧录工具，几百 MB 是常态）
+MAX_PACKAGE_BYTES = 2 * 1024 * 1024 * 1024
 
 
 class HubError(RuntimeError):
@@ -248,3 +251,60 @@ class HubClient:
             yield target
         finally:
             shutil.rmtree(folder, ignore_errors=True)
+
+    def latest_update(self, platform: str) -> dict[str, Any] | None:
+        """询问 Hub 当前发布给指定平台的更新包；没有发布过返回 None。
+
+        返回的清单含版本号、大小、sha256 与说明，与 ``download_update`` 配套使用。
+        """
+        data = self.request("GET", f"/api/v1/update/latest?platform={quote(platform, safe='')}")
+        package = (data or {}).get("package") if isinstance(data, dict) else None
+        return package if isinstance(package, dict) and package.get("version") else None
+
+    def download_update(self, package: dict[str, Any], target: Path) -> Path:
+        """把 Hub 上的更新包下载到 ``target``（先写 .part 临时文件，校验通过后改名）。
+
+        边收边算 sha256，收完与清单核对大小与校验和；不一致删掉临时文件抛 ``FirmwareChecksumError``。
+        """
+        expected_sha = str(package.get("sha256") or "").strip().lower()
+        expected_size = max(0, int(package.get("size") or 0))
+        url = urljoin(f"{self.base_url}/", f"/api/v1/update/download/{quote(str(package.get('id') or ''), safe='')}")
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/octet-stream",
+                "User-Agent": f"testsystem/{APP_VERSION}",
+                **({"Authorization": f"Bearer {self.token}"} if self.token else {}),
+            },
+            method="GET",
+        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_suffix(target.suffix + ".part")
+        digest = hashlib.sha256()
+        received = 0
+        try:
+            with self._open(request, max(self.timeout, _DOWNLOAD_TIMEOUT_S)) as response:
+                with open(partial, "wb") as handle:
+                    while True:
+                        chunk = response.read(_DOWNLOAD_CHUNK)
+                        if not chunk:
+                            break
+                        received += len(chunk)
+                        if received > MAX_PACKAGE_BYTES:
+                            raise FirmwareChecksumError(
+                                f"更新包下载超过 {MAX_PACKAGE_BYTES // (1024 * 1024)} MB 上限，已中止"
+                            )
+                        digest.update(chunk)
+                        handle.write(chunk)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        actual = digest.hexdigest()
+        if received != expected_size or actual != expected_sha:
+            partial.unlink(missing_ok=True)
+            raise FirmwareChecksumError(
+                f"更新包校验不一致：清单登记 {expected_size} 字节 / {expected_sha[:12]}…，"
+                f"实际收到 {received} 字节 / {actual[:12]}…"
+            )
+        os.replace(partial, target)
+        return target

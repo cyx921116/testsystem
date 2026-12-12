@@ -21,11 +21,14 @@ from testsystem.compiler import ScriptValidationError, compile_script
 from testsystem.database import Database
 from testsystem.protocols import create_protocol
 from testsystem.signals import (
+    SignalDef,
     SignalError,
+    extract_signal,
     normalize_signals,
     read_signals,
     signal_catalog,
 )
+from testsystem.utils import regex_safe_length
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +208,24 @@ def test_read_signals_errors_are_explicit() -> None:
         read_signals(protocol, "carvera", config, ["no_match"], 500)
     with pytest.raises(SignalError, match="不是数值"):
         read_signals(protocol, "carvera", config, ["not_number"], 500)
+
+
+def test_signal_regex_saved_before_the_backtracking_check_cannot_stall() -> None:
+    """升级前存下的点表正则回溯量会失控（保存时的检查以前看不出这类写法）：不去匹配，按信号读取失败处理。
+
+    输入取得很短（旧代码上一瞬间就跑完、报的是“没有匹配”），这样这条用例在旧代码上是干脆的失败而不是把测试进程拖死。
+    """
+
+    def legacy(pattern: str) -> SignalDef:
+        return SignalDef("legacy", "遗留信号", "自定义", {"kind": "request", "command": "AT+V?", "regex": pattern})
+
+    with pytest.raises(SignalError, match="重复的内容里有多个分支能匹配同样的字符"):
+        extract_signal(legacy(r"(?:aa|a.)*b"), "a" * 12)
+    # 回溯量偏大但不是指数级的：安全长度以内照常取值，超了才拒绝
+    limit = regex_safe_length(r".*?(\d+)")
+    assert extract_signal(legacy(r".*?(\d+)"), "a" * (limit - 4) + "1234") == 1234
+    with pytest.raises(SignalError, match=f"安全长度 {limit} "):
+        extract_signal(legacy(r".*?(\d+)"), "a" * limit + "1234")
 
 
 # ---------------------------------------------------------------------------

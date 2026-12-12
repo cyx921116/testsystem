@@ -11,8 +11,8 @@ from __future__ import annotations
 #: Hub 库结构版本：后续加列/加表时递增，并在 HubDatabase._migrate 里补迁移。
 #: v2：云端上报（站点、上报队列）；v3：控制台与全量数据——流程数字 id 与草稿、固件仓库、维修登记、
 #: 终端心跳活动时长、报告的 MES 结果 / 回收站信息、老化 / 烧录台 / 调试 / 扫码明细；
-#: v4：终端自助接入——接入码（enroll_codes）
-SCHEMA_VERSION = 4
+#: v4：终端自助接入——接入码（enroll_codes）；v5：在线更新包（update_packages）
+SCHEMA_VERSION = 5
 
 SCHEMA = r"""
 -- 认证与键值配置：复用终端的 AuthService（users 表结构与终端保持一致）
@@ -179,6 +179,21 @@ CREATE TABLE IF NOT EXISTS firmware (
 
 CREATE INDEX IF NOT EXISTS idx_hub_firmware_product ON firmware(product_model, deleted_at);
 
+-- 在线更新包：每个平台只留一份当前发布的包（重新上传即替换）。
+-- 文件本体按内容哈希存在数据目录 updates/<sha256>，这里只有清单；厂内 Hub 发给终端，
+-- hub / 云端自己也从这份清单里挑比自己新的包自更新。不走主数据变更流：更新包不用中继到云端
+CREATE TABLE IF NOT EXISTS update_packages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL UNIQUE,
+    version TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    published_by TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL
+);
+
 -- 维修登记：不良代码、故障现象、原因、措施、更换物料、维修人与结果。
 -- 作为主数据实体同步到各终端库，并随变更日志上报云端
 CREATE TABLE IF NOT EXISTS repairs (
@@ -342,7 +357,8 @@ CREATE TABLE IF NOT EXISTS control_events (
 
 -- 报告：完整 JSON 在 artifacts/ 下，这里只存索引、摘要与校验值。
 -- cloud_synced_at（厂内 Hub）：该运行包已被云端确认的时间；为空表示还没到云端（补传历史报告按它筛选）
--- deleted_by：在控制台上移入回收站时的操作人（终端上报的回收站事件没有这个信息，为空）
+-- deleted_by：把报告移入回收站的操作人——控制台上是登录的账号，终端上报的回收站事件带的是终端上
+--   点删除的人（老版本终端不带，记上报的终端）
 CREATE TABLE IF NOT EXISTS reports (
     report_no TEXT PRIMARY KEY,
     run_id TEXT NOT NULL UNIQUE,

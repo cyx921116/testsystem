@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 
 from hub_console_helpers import device_headers, handshake, login, make_device, make_hub
 from hub_stats_helpers import make_cloud
+from testsystem.hub.schema import SCHEMA_VERSION
 from testsystem.hub.database import HubDatabase
 from testsystem.hub.enrollment import RejectionMemory, describe, load_settings
 
@@ -565,7 +566,8 @@ def test_old_hub_database_gets_enroll_codes_table(tmp_path):
             "VALUES ('ST-OLD', 'default', '旧终端', 'x', '2026-01-01T00:00:00.000Z')"
         )
     database.initialize()
-    assert database.one("SELECT value FROM schema_meta WHERE key = 'schema_version'")["value"] == "4"
+    # 结构版本跟当前定义走（在线更新包发布时升到了 v5，别在测试里硬编码具体数字）
+    assert database.one("SELECT value FROM schema_meta WHERE key = 'schema_version'")["value"] == str(SCHEMA_VERSION)
     assert database.one("SELECT COUNT(*) AS count FROM enroll_codes")["count"] == 0
     assert database.one("SELECT COUNT(*) AS count FROM devices")["count"] == 1
     assert load_settings(database) == {"mode": "off", "discovery": False}

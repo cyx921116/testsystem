@@ -144,10 +144,12 @@ def test_flash_action_serial_port_overrides_channel(tmp_path):
     assert second.resource_keys() == ["serial:COM10"]
 
 
-def test_resource_conflict_between_jobs(tmp_path):
+def test_resource_conflict_between_jobs(tmp_path, monkeypatch):
     """同一串口：第一个任务占住后，提交第二个直接被拦。"""
     from testsystem.flash_jobs import FlashJobManager
 
+    # 登记固件会写固件仓清单：数据目录不指到临时目录的话，写进的是仓库自己的 data/
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
     database = Database(tmp_path / "conflict.db")
     database.initialize()
     profiles = {

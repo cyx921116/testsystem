@@ -61,6 +61,17 @@ class RepairCodesPayload(BaseModel):
     items: list[RepairCodePayload] = Field(default_factory=list, max_length=200)
 
 
+def _require_dictionary_code(db: Any, code: str) -> str:
+    """不良代码必须来自字典（登记页是下拉选择）：字典外/乱写的编码会让维修统计按故障码聚合出脏数据。
+
+    返回 strip 后的编码；留空表示不选不良代码，放行。
+    """
+    code = str(code or "").strip()
+    if code and db.one("SELECT 1 FROM repair_codes WHERE code = ?", (code,)) is None:
+        raise HTTPException(422, f"不良代码 {code} 不在字典里，请先在「不良代码」里维护，或清空该字段")
+    return code
+
+
 def _names(db: Any) -> dict[str, dict[str, str]]:
     """编号 / 代码 → 显示名（产品、工站、不良代码；流程名按需另查）。"""
     return {
@@ -196,6 +207,7 @@ def create_repairs_router(ctx: HubContext) -> APIRouter:
         data = payload.model_dump()
         if not str(data.get("sn") or "").strip():
             raise HTTPException(422, "SN 不能为空")
+        data["defect_code"] = _require_dictionary_code(db, data.get("defect_code"))
         report_no = str(data.get("report_no") or "").strip()
         if report_no:
             report = db.one(
@@ -219,6 +231,8 @@ def create_repairs_router(ctx: HubContext) -> APIRouter:
         changes = payload.model_dump(exclude_unset=True)
         if not str(changes.get("sn") or "").strip():
             changes.pop("sn", None)
+        if "defect_code" in changes:
+            changes["defect_code"] = _require_dictionary_code(db, changes["defect_code"])
         ctx.apply(
             db, "repair", str(int(row["id"])), "upsert", {**entity_payload("repair", row), **changes},
             int(row["revision"]), actor=_username(request),

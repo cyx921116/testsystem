@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .utils import regex_backtracking_risk, resolve_path
+from .utils import regex_backtracking_risk, regex_within_limit, resolve_path
 
 #: 信号键名：标准标识符（与流程变量同一套字符规则）
 SIGNAL_KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
@@ -242,7 +242,7 @@ def _normalize_source(source: Any, label: str) -> dict[str, Any]:
             raise SignalError(f"{label}的正则无效：{exc}") from exc
         risk = regex_backtracking_risk(pattern)
         if risk:
-            raise SignalError(f"{label}的正则{risk}（例如 (a+)+），遇到不匹配的文本会长时间卡住，请简化写法")
+            raise SignalError(f"{label}的正则{risk}（例如 (a+)+、a*a*b、.*\\d+x），遇到不匹配的文本会长时间卡住，请简化写法")
         group = source.get("group")
         if group in (None, ""):
             group = 1 if regexp.groups else 0
@@ -401,7 +401,10 @@ def extract_signal(signal: SignalDef, result: Any) -> Any:
             ) from None
     elif pattern:
         text = _display(result)
-        match = re.search(pattern, text)
+        try:
+            match = regex_within_limit(pattern, text)
+        except ValueError as exc:  # 升级前存下的正则回溯量会失控：不去匹配
+            raise SignalError(f"信号“{signal.label}”的{exc}") from exc
         if match is None:
             raise SignalError(f"信号“{signal.label}”的正则没有匹配到内容（响应：{_preview(result)}）")
         group = source.get("group")

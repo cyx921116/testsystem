@@ -31,7 +31,7 @@ from .aging_worker import MSG_CYCLE, MSG_CYCLE_START, MSG_STEP, STOP_OPERATOR_LA
 from .comm_resources import RESOURCES, resource_key, resource_label
 from .database import DEFAULT_SETTINGS, Database
 from .protocols import protocol_type_info
-from .utils import json_dumps, local_time_text, log_exception, new_id, utc_now, utc_time_before_days
+from .utils import json_dumps, local_time_text, log_exception, new_id, regex_within_limit, utc_now, utc_time_before_days
 
 #: 一个老化任务最多允许的通道数
 MAX_CHANNELS = 64
@@ -631,9 +631,11 @@ class AgingManager:
             raise AgingError("SN 不能为空")
         pattern = self.db.setting("sn_pattern", DEFAULT_SETTINGS["sn_pattern"])
         try:
-            matched = re.fullmatch(pattern, sn) is not None
+            matched = regex_within_limit(pattern, sn, full=True) is not None
         except re.error as exc:
             raise AgingError("SN 校验规则配置无效", 500) from exc
+        except ValueError as exc:  # 升级前存下的 SN 规则回溯量会失控：不去匹配
+            raise AgingError(f"SN 校验规则有回溯风险，请在系统设置里简化：{exc}", 500) from exc
         if not matched:
             raise AgingError(f"SN 格式不符合规则：{pattern}")
         return sn

@@ -21,6 +21,7 @@ from fastapi import HTTPException
 from .config import valid_site_code
 from .config import firmware_dir as default_firmware_dir
 from .config import sites_dir as default_sites_dir
+from .config import update_dir as default_update_dir
 from .database import HubDatabase
 from .firmware import FirmwareStore, firmware_resolver
 from .notify import ChangeNotifier
@@ -80,6 +81,7 @@ class HubContext:
         role: str = "hub",
         sites_dir: Path | None = None,
         firmware_root: Path | None = None,
+        update_root: Path | None = None,
     ):
         if role not in ("hub", "cloud"):
             raise ValueError(f"未知的运行角色：{role!r}（只能是 hub 或 cloud）")
@@ -99,6 +101,8 @@ class HubContext:
         self.discovery: Any = None
         # 固件仓库：只有厂内 Hub 会往里写；云端不保存固件文件
         self.firmware = FirmwareStore(firmware_root if firmware_root is not None else default_firmware_dir())
+        # 更新包仓库（在线更新）：厂内 Hub 发给终端，hub / 云端自己也从里面挑包自更新
+        self.updates = FirmwareStore(update_root if update_root is not None else default_update_dir())
 
     @property
     def cloud(self) -> bool:

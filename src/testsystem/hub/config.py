@@ -80,6 +80,11 @@ def firmware_dir() -> Path:
     return config.data_dir() / "firmware"
 
 
+def update_dir() -> Path:
+    """在线更新包仓库目录：数据目录下的 updates/（文件按内容哈希存放，清单在 update_packages 表里）。"""
+    return config.data_dir() / "updates"
+
+
 def hub_section(settings: config.Settings | None = None) -> dict[str, Any]:
     """配置文件里的 ``[hub]`` 段；读不了或格式不对时返回空字典，不阻塞启动。
 

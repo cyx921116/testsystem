@@ -260,10 +260,12 @@ def test_summarize_tool_error_keeps_serial_link_failure():
     )
 
 
-def test_register_firmware_records_hex_address_range(tmp_path):
+def test_register_firmware_records_hex_address_range(tmp_path, monkeypatch):
     """Intel HEX 登记时记录地址范围（LPC：引导程序 0x0 起、应用 0x4000 起），前端据此区分。"""
     from testsystem.flasher import firmware_address_range
 
+    # 登记固件会写固件仓清单：数据目录不指到临时目录的话，写进的是仓库自己的 data/
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
     app = tmp_path / "lpc1768_app.hex"
     app.write_text(":10400000104E0020AD080008AD080008AD08000800\n:00000001FF\n", encoding="ascii")
     entry = register_firmware(app, version="1.0.0")

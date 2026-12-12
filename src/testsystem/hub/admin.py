@@ -12,11 +12,11 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from ..hubsync.client import HubError
-from ..utils import _utc_text
+from ..utils import _utc_text, attachment_headers
 from ..version import APP_VERSION
 from . import devices as device_service
 from .config import site_code
@@ -334,28 +334,35 @@ def create_admin_router(ctx: Any) -> APIRouter:
         return {"total": total, "items": [_report_item(row, code) for code, row in merged[offset : offset + limit]]}
 
     @router.get("/reports/{report_no}/download")
-    def download_report(report_no: str, site: str = Query(default="", max_length=64)) -> Response:
+    def download_report(
+        report_no: str, request: Request, site: str = Query(default="", max_length=64)
+    ) -> Response:
         """下载完整报告 JSON（从 artifacts 解压后返回）。
 
         云端不指定站点时在各站点里找：只有一个站点有就返回它，多个站点都有同一个报告号
-        则要求带上 ``?site=``（列表里的下载链接都带）。
+        则要求带上 ``?site=``（列表里的下载链接都带）。回收站里的报告只有管理员能下载（与控制台一致），
+        其他用户当它不存在。报告文件按库里存的 ``artifact_path`` 读。
         """
-        matches: list[tuple[str, Any]] = []
+        admin = request.state.user["role"] == "admin"
+        matches: list[tuple[str, ArtifactStorage, str]] = []
         for code, database, storage in ctx.targets(site):
-            if database.one("SELECT report_no FROM reports WHERE report_no = ?", (report_no,)) is not None:
-                matches.append((code, storage))
+            row = database.one("SELECT artifact_path, deleted_at FROM reports WHERE report_no = ?", (report_no,))
+            if row is not None and (admin or not row["deleted_at"]):
+                matches.append((code, storage, str(row["artifact_path"] or "")))
         if not matches:
             raise HTTPException(404, "报告不存在")
         if len(matches) > 1:
             raise HTTPException(409, f"多个站点都有报告 {report_no}，请指定站点（?site=站点编号）")
         try:
-            content = matches[0][1].read_report(report_no)
+            content = matches[0][1].read_report(matches[0][2])
+        except FileNotFoundError as exc:
+            raise HTTPException(410, f"报告 {report_no} 的文件已经不在服务器上") from exc
         except (OSError, EOFError) as exc:
             raise HTTPException(500, f"报告文件读取失败：{exc}") from exc
         return Response(
             content=content,
             media_type="application/json",
-            headers={"Content-Disposition": f'attachment; filename="{report_no}.json"'},
+            headers=attachment_headers(f"{report_no}.json", "report.json"),
         )
 
     # ---------- 主数据 ----------
@@ -445,7 +452,8 @@ def create_admin_router(ctx: Any) -> APIRouter:
         @router.delete("/uplink/errors/{error_id}")
         def dismiss_uplink_error(error_id: int) -> dict[str, str]:
             """忽略一条上报失败记录。"""
-            _manager(ctx).dismiss_error(error_id)
+            if not _manager(ctx).dismiss_error(error_id):
+                raise HTTPException(404, "上报失败记录不存在（可能已被忽略或已清理）")
             return {"message": "已忽略"}
 
     return router
