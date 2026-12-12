@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .data_codec import (
     ACTION_RECEIVE_MODES,
@@ -22,6 +22,7 @@ from .data_codec import (
     validate_parse_spec,
 )
 
+from .signals import SIGNAL_KEY_PATTERN, SignalError, signal_catalog
 from .utils import regex_backtracking_risk
 
 # 支持的通讯协议（与 protocols.py 的驱动一一对应）
@@ -37,8 +38,8 @@ SUPPORTED_PROTOCOLS = {
     "jlink",
     "carvera",
 }
-# 动作类型：收发/执行设备操作/变量赋值/文本提数/断言/延时/固件烧录/打印变量/人工确认/人工输入/摄像头实时画面
-ACTION_TYPES = {"request", "send", "receive", "execute", "set", "extract", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view"}
+# 动作类型：收发/执行设备操作/读取设备信号/变量赋值/文本提数/断言/延时/固件烧录/打印变量/人工确认/人工输入/摄像头实时画面
+ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", "extract", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view"}
 # 人工交互（confirm/input）超时上限：1 小时（等员工操作的等待不该受测试项 timeout_ms 那种短时限约束）
 INTERACTION_TIMEOUT_MAX_MS = 3600000
 #: “文本提数”存入变量的方式：auto 能转成数字的转数值、其余保持文本；number 必须是数值；text 一律保持文本
@@ -75,6 +76,22 @@ class ScriptValidationError(ValueError):
         """保存逐条错误列表；整体消息用中文分号连接。"""
         super().__init__("；".join(errors))
         self.errors = errors
+
+
+def _normalize_disabled(node: dict[str, Any], path: str, errors: list[str]) -> None:
+    """校验并规范化测试项的屏蔽标记 ``disabled``（true = 执行时跳过该项）。
+
+    只允许布尔值：缺省或 false 直接去掉这个键，编译后的定义就是执行依据，
+    执行端只认 ``disabled is True``，不必处理 0/""/"false" 这类含糊写法。
+    """
+    value = node.get("disabled")
+    if value is None or value is False:
+        node.pop("disabled", None)
+        return
+    if not isinstance(value, bool):
+        errors.append(f"{path}.disabled 必须是布尔值（true 表示屏蔽该项测试）")
+        return
+    node["disabled"] = True
 
 
 def _normalize_max_retests(script: dict[str, Any], errors: list[str]) -> None:
@@ -276,10 +293,21 @@ def _validate_transfer(action: dict[str, Any], path: str, errors: list[str], pro
                 _can_id(action[key], f"{path}.{key}（{label}）", errors)
 
 
-def _validate_action(action: Any, path: str, errors: list[str], protocol: Any = None) -> None:
+def _validate_action(
+    action: Any,
+    path: str,
+    errors: list[str],
+    protocol: Any = None,
+    comm: Any = None,
+    comm_configs: dict[str, dict[str, Any]] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
+) -> None:
     """按动作类型逐项校验字段；path 为字段路径（如 steps[0].actions[1]），用于错误定位。
 
-    protocol 为所属测试项的通讯协议，用于校验 CAN ID 这类协议专属设置。
+    protocol 为所属测试项的通讯协议，用于校验 CAN ID 这类协议专属设置；
+    comm 为所选通讯项名字，comm_configs 为“通讯项名字 → 配置”，传入时
+    校验“读取设备信号”勾选的信号在该通讯项的目录（内置 + 自定义点表）里存在；
+    firmware_resolver 用来确认烧录动作引用的固件存在（见 FirmwareResolver，缺省查本机固件仓）。
     """
     if not isinstance(action, dict):
         errors.append(f"{path} 必须是对象")
@@ -314,6 +342,36 @@ def _validate_action(action: Any, path: str, errors: list[str], protocol: Any = 
             errors.append(f"{path}.operation 不能为空")
         if not isinstance(action.get("params", {}), dict):
             errors.append(f"{path}.params 必须是 JSON 对象")
+    elif action_type == "read_signals":
+        # 读取设备信号：勾选的信号键名写进动作，执行时按来源分组查询一次
+        keys = action.get("signals")
+        if not isinstance(keys, list) or not keys:
+            errors.append(f"{path}.signals 至少选择一个设备信号")
+        elif len(keys) > 64:
+            errors.append(f"{path}.signals 最多选择 64 个设备信号")
+        else:
+            cleaned: list[str] = []
+            for index, key in enumerate(keys):
+                if not isinstance(key, str) or not SIGNAL_KEY_PATTERN.fullmatch(key):
+                    errors.append(f"{path}.signals[{index}] 不是合法信号名")
+                elif key not in cleaned:
+                    cleaned.append(key)
+            action["signals"] = cleaned
+            if comm_configs is not None and cleaned and not errors and protocol:
+                name = str(comm or protocol)
+                try:
+                    available = {
+                        item["key"] for item in signal_catalog(str(protocol), comm_configs.get(name) or {})
+                    }
+                except SignalError as exc:
+                    errors.append(f"{path}.signals {exc}")
+                else:
+                    missing = [key for key in cleaned if key not in available]
+                    if missing:
+                        errors.append(
+                            f"{path}.signals 中的信号不存在：{'、'.join(missing)}"
+                            "（请在通讯配置页给该通讯项添加信号点表）"
+                        )
     elif action_type == "set":
         if not VARIABLE_PATTERN.fullmatch(str(action.get("variable", ""))):
             errors.append(f"{path}.variable 不是合法变量名")
@@ -370,11 +428,9 @@ def _validate_action(action: Any, path: str, errors: list[str], protocol: Any = 
         elif "${" not in firmware:
             # 固定固件名（非模板）在编译期就检查固件仓，尽早暴露配置错误；
             # 含 ${} 的留到执行时按变量解析后再校验
-            from .flasher import FlashError, find_firmware
-
             try:
-                find_firmware(firmware.strip())
-            except FlashError as exc:
+                (firmware_resolver or _default_firmware_resolver)(firmware.strip())
+            except Exception as exc:  # noqa: BLE001 - 固件仓给出的任何失败都等于“这份固件现在用不了”
                 errors.append(f"{path}.firmware {exc}")
         if "save_as" in action and not VARIABLE_PATTERN.fullmatch(str(action["save_as"])):
             errors.append(f"{path}.save_as 不是合法变量名")
@@ -492,20 +548,39 @@ def iter_test_nodes(definition: dict[str, Any]) -> Iterator[dict[str, Any]]:
             yield from walk(subflow.get("steps"))
 
 
-def compile_script(source: dict[str, Any], comm_items: dict[str, str] | None = None) -> dict[str, Any]:
+#: 固件解析函数：按名称或 ID 确认一份固件可用，查不到就抛异常（异常消息原样进校验错误）。
+#: 终端默认查本机固件仓（data/firmware）；Hub 没有终端磁盘上那个目录，校验流程时传它自己的固件仓库
+FirmwareResolver = Callable[[str], Any]
+
+
+def _default_firmware_resolver(name: str) -> Any:
+    """终端默认的固件解析：按名称或 ID 查本机固件仓并校验文件完整性。"""
+    from .flasher import find_firmware
+
+    return find_firmware(name)
+
+
+def compile_script(
+    source: dict[str, Any],
+    comm_items: dict[str, str] | None = None,
+    comm_configs: dict[str, dict[str, Any]] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
+) -> dict[str, Any]:
     """编译入口：校验并规范化流程定义，失败抛 ScriptValidationError（含全部错误）。
 
     v2 控制流流程分派给 control_compiler；v1 步骤式流程逐项校验步骤与动作，
     通过后补默认值（超时/重试/失败策略）并裁剪空白，返回可固化的定义。
     comm_items 为现有通讯项（名字 → 协议类型），传入时校验测试项引用的通讯项存在；
+    comm_configs 为通讯项配置（名字 → 配置），传入时校验“读取设备信号”勾选的信号存在。
     不传入（如初始化写入演示流程）则只检查名字格式。
+    firmware_resolver 为烧录动作的固件解析函数，不传时查本机固件仓。
     """
     if not isinstance(source, dict):
         raise ScriptValidationError(["脚本根节点必须是 JSON 对象"])
     if source.get("schema_version") == 2:
         from .control_compiler import compile_control_script
 
-        return compile_control_script(source, comm_items)
+        return compile_control_script(source, comm_items, comm_configs, firmware_resolver)
 
     script = deepcopy(source)
     errors: list[str] = []
@@ -551,6 +626,7 @@ def compile_script(source: dict[str, Any], comm_items: dict[str, str] | None = N
         _integer(step.get("retries", 0), f"{path}.retries", errors, 0, 10)
         if step.get("on_fail", "stop") not in {"stop", "continue"}:
             errors.append(f"{path}.on_fail 仅支持 stop 或 continue")
+        _normalize_disabled(step, path, errors)
         actions = step.get("actions")
         if not isinstance(actions, list) or not actions:
             errors.append(f"{path}.actions 至少需要一个动作")
@@ -558,7 +634,10 @@ def compile_script(source: dict[str, Any], comm_items: dict[str, str] | None = N
         if len(actions) > 50:
             errors.append(f"{path} 最多 50 个动作")
         for action_index, action in enumerate(actions):
-            _validate_action(action, f"{path}.actions[{action_index}]", errors, step.get("protocol"))
+            _validate_action(
+                action, f"{path}.actions[{action_index}]", errors,
+                step.get("protocol"), step.get("comm"), comm_configs, firmware_resolver,
+            )
 
     if errors:
         raise ScriptValidationError(errors)

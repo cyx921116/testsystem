@@ -1,4 +1,4 @@
-"""定期维护：清理过期的老化轮次记录与操作日志，按设置自动备份数据库。
+"""定期维护：清理过期的老化轮次记录、操作日志与扫码记录，按设置自动备份数据库。
 
 服务启动后在后台线程里先跑一次，之后每 6 小时跑一次；每一项互相独立，一项出错不影响其余，
 也不会影响服务本身（异常打到控制台）。系统设置页的“立即清理”按钮走的是同一个 ``run_once``。
@@ -9,10 +9,13 @@ import threading
 from typing import Any
 
 from .database import DEFAULT_SETTINGS
-from .utils import log_exception
+from .utils import log_exception, utc_time_before_days
 
 #: 两次维护之间的间隔（秒）
 INTERVAL_S = 6 * 3600
+
+#: 扫码预检记录在终端的保留天数：服务器上永久保留，终端只要留够断网期间补传的量
+SCAN_KEEP_DAYS = 90
 
 
 class Maintenance:
@@ -33,8 +36,8 @@ class Maintenance:
         return self._source() if callable(self._source) else self._source
 
     def run_once(self) -> dict[str, Any]:
-        """跑一轮维护：清理过期的老化轮次记录与操作日志，按需自动备份。返回各项的结果。"""
-        result: dict[str, Any] = {"cycles": 0, "logs": 0, "backup": None, "errors": []}
+        """跑一轮维护：清理过期的老化轮次记录、操作日志与扫码记录，按需自动备份。返回各项的结果。"""
+        result: dict[str, Any] = {"cycles": 0, "logs": 0, "scans": 0, "backup": None, "errors": []}
         with self._lock:  # 后台线程与“立即清理”按钮可能同时触发，排队执行
             try:
                 result["cycles"] = self.aging_manager.purge_cycles()
@@ -46,6 +49,14 @@ class Maintenance:
             except Exception:  # noqa: BLE001
                 log_exception()
                 result["errors"].append("操作日志清理失败")
+            # 扫码预检记录：服务器上永久保留，终端只留最近 SCAN_KEEP_DAYS 天（够断网期间补传就行）
+            try:
+                result["scans"] = self.db.execute(
+                    "DELETE FROM scan_events WHERE created_at < ?", (utc_time_before_days(SCAN_KEEP_DAYS),)
+                )
+            except Exception:  # noqa: BLE001
+                log_exception()
+                result["errors"].append("扫码记录清理失败")
             try:
                 if self.db.setting("auto_backup", DEFAULT_SETTINGS["auto_backup"]):
                     result["backup"] = self.backups.auto_backup_if_due(

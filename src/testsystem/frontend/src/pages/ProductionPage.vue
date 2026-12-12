@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { displayValue, formatDuration, formatTime, mesStatusText } from "../lib/format";
 import { playFail, playPass, playTick } from "../lib/sound";
+import { useScrollFollow } from "../lib/scrollFollow";
 import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "../lib/types";
 import { previewTestNodes } from "../flow/preview";
 import InteractionModal from "../components/InteractionModal.vue";
@@ -152,21 +153,34 @@ function onFlowChange() {
 const running = computed(() => run.value?.status === "RUNNING");
 const pickersDisabled = computed(() => running.value || starting.value);
 
-/** 未运行时的测试项预览（PENDING）；运行中显示运行明细。 */
+/** 当前流程的完整定义：列表接口只发摘要（大流程库时全量定义是几十 MB），选中哪个流程再取哪份定义。 */
+const currentDefinition = ref<any>(null);
+watch(() => currentScript.value?.id, async (scriptId) => {
+  currentDefinition.value = null;
+  if (scriptId == null) return;
+  try {
+    currentDefinition.value = (await api<ScriptInfo>(`/api/scripts/${scriptId}`)).definition ?? null;
+  } catch {
+    /* 预览暂时拿不到就先空着；开始测试走后端校验，不受影响 */
+  }
+}, { immediate: true });
+
+/** 未运行时的测试项预览（PENDING；流程里屏蔽的项显示 SKIP）；运行中显示运行明细。 */
 const tableItems = computed<RunItem[]>(() => {
   if (run.value) return run.value.items;
-  const script = currentScript.value;
-  if (!script) return [];
-  return previewTestNodes(script.definition).map((step) => ({
+  if (!currentDefinition.value) return [];
+  return previewTestNodes(currentDefinition.value).map((step) => ({
     name: step.name,
-    status: "PENDING",
+    status: step.disabled ? "SKIP" : "PENDING",
+    message: step.disabled ? "已屏蔽（流程设置）" : undefined,
     expected: step.actions?.find((action) => action.type === "assert")?.expected,
   }));
 });
 
 const progress = computed(() => {
   if (!run.value) return 0;
-  const completed = run.value.items.filter((item) => ["PASS", "FAIL"].includes(item.status)).length;
+  // SKIP 也是“这一项已经处理完”（屏蔽项不执行），进度条不能停在半截
+  const completed = run.value.items.filter((item) => ["PASS", "FAIL", "SKIP"].includes(item.status)).length;
   return run.value.items.length ? (completed / run.value.items.length) * 100 : 0;
 });
 
@@ -188,6 +202,66 @@ const currentItem = computed(() => run.value?.items.find((item) => item.status =
 /** 第一条自己失败的测试项（“前序测试失败，本项未执行”的不算）：横幅里直接告诉操作员坏在哪。 */
 const firstFailure = computed(() =>
   run.value?.items.find((item) => item.status === "FAIL" && !String(item.message || "").includes("未执行")) || null);
+
+// ---------- 光标跟随：明细表滚到正在执行的测试项 ----------
+
+const tableWrap = ref<HTMLElement | null>(null);
+/** 明细表可视高度上限（px），与样式表里的默认值一致；量出来之前先用它。 */
+const TABLE_MAX_HEIGHT = 460;
+const tableMaxHeight = ref(TABLE_MAX_HEIGHT);
+
+/**
+ * 光标所在的行：运行中指向正在执行的测试项（两项之间指向下一项 / 刚测完的那项），
+ * 测完不合格停在第一条自己失败的项上——直接看到坏在哪。
+ */
+const cursorIndex = computed(() => {
+  const items = run.value?.items;
+  if (!items?.length) return -1;
+  if (run.value?.status === "RUNNING") {
+    const running = items.findIndex((item) => item.status === "RUNNING");
+    if (running >= 0) return running;
+    // v1 开测时就把全部测试项预建为 PENDING：指向下一项；v2 执行到才登记：指向刚测完的那一项
+    const pending = items.findIndex((item) => item.status === "PENDING");
+    return pending >= 0 ? pending : items.length - 1;
+  }
+  return run.value?.status === "FAIL" && firstFailure.value ? items.indexOf(firstFailure.value) : -1;
+});
+
+function findCursorRow(): HTMLElement | null {
+  return tableWrap.value?.querySelectorAll<HTMLElement>("tbody tr")[cursorIndex.value] ?? null;
+}
+
+/** 吸顶表头的高度：表头底下那一行不算看得见。 */
+function stickyHeaderHeight(): number {
+  return tableWrap.value?.querySelector("thead")?.getBoundingClientRect().height ?? 0;
+}
+
+const { following, reveal, resume, reset, onWheel, onTouchMove, onPointerDown, onScroll } =
+  useScrollFollow(tableWrap, findCursorRow, stickyHeaderHeight);
+
+/**
+ * 明细表高度按屏幕算：底边留在屏幕内，光标跟随才不会滚出屏幕——
+ * 产线常见的 768 高屏幕上可视高度只有 650 左右，表格只分到几行（最矮 96px：表头加一行）；大屏仍是 460。
+ * 表格上方的内容变了（换流程、窗口缩放、横幅变高）要重算。
+ */
+function fitTable() {
+  const wrap = tableWrap.value;
+  if (!wrap) return;
+  const top = wrap.getBoundingClientRect().top + window.scrollY;
+  tableMaxHeight.value = Math.round(Math.min(TABLE_MAX_HEIGHT, Math.max(96, window.innerHeight - top - 16)));
+}
+
+/** 对准光标（跟随没暂停才会真的滚）。 */
+function revealCursor() {
+  fitTable();
+  reveal();
+}
+
+// 光标换行、换了一台产品（开始 / 恢复 / 清空）时对准：新的一台总是从头跟随，不沿用上一台留下的“已暂停跟随”
+watch([() => run.value?.id, cursorIndex], ([id], [previousId]) => {
+  if (id !== previousId) reset();
+  revealCursor();
+}, { flush: "post" });
 
 const runDuration = computed(() => {
   if (!run.value?.started_at) return "—";
@@ -413,6 +487,7 @@ function onKeydown(event: KeyboardEvent) {
 
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
+  window.addEventListener("resize", fitTable);
   // 先同步清空执行台再加载数据：避免加载期间操作员已扫码的 SN 被 resetConsole 覆盖
   stopPolling();
   // 工位策略先于默认选择就绪：终端默认工站以它为准，不能看哪个请求先回来
@@ -434,11 +509,15 @@ onMounted(async () => {
     const mine = activeList.find((item) => (item.station || "") === (selectedStation.value || ""));
     if (mine) await resumeRun(mine.id);
   } catch { /* 无活动运行或探测失败均可忽略 */ }
+  // 三级索引、流程提示都渲染完再量明细表的位置
+  await nextTick();
+  fitTable();
   focusSn();
 });
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
+  window.removeEventListener("resize", fitTable);
   stopPolling();
 });
 </script>
@@ -558,24 +637,36 @@ onUnmounted(() => {
         <button v-if="scanFeedback.reportId && resultState !== 'pass' && resultState !== 'fail'" class="text-button" type="button" @click="openReport(scanFeedback.reportId!)">查看已有报告</button>
       </p>
 
-      <!-- 测试项明细 -->
+      <!-- 测试项明细：光标跟着正在执行的测试项走，列表自动滚到它 -->
       <div class="table-head">
         <div>
           <h3>测试项目</h3>
           <span class="mono">{{ run ? `${run.id} · ${run.station} · ${run.operator}` : (scan ? `${scan.sn} · 已绑定当前流程` : "等待扫描产品") }}</span>
         </div>
-        <StatusBadge :status="overallBadge" />
+        <div class="table-head-side">
+          <!-- 手动滚动明细表会暂停跟随（不跟人抢滚动条），点这里回到光标所在行并恢复 -->
+          <button v-if="!following && cursorIndex >= 0" class="text-button" type="button" @click="resume">{{ running ? "回到当前项" : "定位到失败项" }}</button>
+          <StatusBadge :status="overallBadge" />
+        </div>
       </div>
       <div class="progress-track"><i :style="{ width: `${progress}%` }" :class="{ failed: run?.status === 'FAIL' }" /></div>
-      <div class="table-wrap test-table-wrap">
+      <div
+        ref="tableWrap"
+        class="table-wrap test-table-wrap"
+        :style="{ maxHeight: `${tableMaxHeight}px` }"
+        @scroll.passive="onScroll"
+        @wheel.passive="onWheel"
+        @touchmove.passive="onTouchMove"
+        @pointerdown="onPointerDown"
+      >
         <table class="data-table test-table">
           <thead><tr><th>#</th><th>测试项</th><th>实测值</th><th>判定条件</th><th>耗时</th><th>结果</th></tr></thead>
           <tbody>
-            <tr v-for="(item, index) in tableItems" :key="index" :class="`row-${(item.status || 'PENDING').toLowerCase()}`">
+            <tr v-for="(item, index) in tableItems" :key="index" :class="[`row-${(item.status || 'PENDING').toLowerCase()}`, { 'row-current': index === cursorIndex }]">
               <td class="num">{{ String(index + 1).padStart(2, "0") }}</td>
               <td>
                 {{ item.name }}
-                <span v-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message">{{ item.message }}</span>
+                <span v-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message" :class="{ 'skip-message': item.status === 'SKIP' }">{{ item.message }}</span>
                 <details v-if="item.prints?.length" class="item-prints">
                   <summary class="text-button">打印（{{ item.prints.length }} 条）</summary>
                   <pre>{{ item.prints.map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
@@ -583,7 +674,7 @@ onUnmounted(() => {
               </td>
               <td class="mono" :title="displayValue(item.actual)">{{ displayValue(item.actual) }}</td>
               <td>{{ displayValue(item.expected) }}</td>
-              <td class="num">{{ item.status === "PENDING" ? "—" : formatDuration(item.duration_ms) }}</td>
+              <td class="num">{{ ["PENDING", "SKIP"].includes(item.status) ? "—" : formatDuration(item.duration_ms) }}</td>
               <td><StatusBadge :status="item.status" /></td>
             </tr>
             <tr v-if="!tableItems.length"><td colspan="6" class="empty-row">请选择测试流程</td></tr>
@@ -738,19 +829,46 @@ onUnmounted(() => {
 .table-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px 8px; }
 .table-head h3 { font-size: 14px; font-weight: 600; }
 .table-head span { margin-left: 10px; color: var(--text-3); font-size: 12px; }
+/* 右侧：「回到当前项」+ 整体状态；徽标自己的左边距在这里由 gap 管 */
+.table-head-side { display: flex; align-items: center; gap: 10px; flex: none; }
+.table-head-side .badge { margin-left: 0; }
 .progress-track { height: 4px; margin: 0 18px 10px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
 .progress-track i { display: block; height: 100%; background: var(--primary); border-radius: 2px; transition: width .3s; }
 .progress-track i.failed { background: var(--fail); }
 .test-table-wrap { max-height: 460px; overflow-y: auto; }
+.test-table { border-collapse: separate; border-spacing: 0; }
 .test-table td { font-size: 13px; }
+/* 表头吸顶：列表跟着光标滚到后面几项时列名还在。吸顶要用 separate——collapse 模式下边框不跟着表头走 */
+.test-table thead th { position: sticky; top: 0; z-index: 1; }
 .test-table td:nth-child(3) { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-message { display: block; margin-top: 2px; color: var(--fail); font-size: 12px; }
+.item-message.skip-message { color: var(--warning); }
 /* “打印变量”动作的输出：默认收起，点开看每条“显示名 = 值” */
 .item-prints pre { max-height: 160px; overflow: auto; margin: 6px 0 2px; padding: 6px 8px; background: var(--surface-3); border-radius: 6px; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
 /* 测试项行底色：结果语义色的淡淡一层 */
 .row-pass { background: color-mix(in srgb, var(--pass) 7%, transparent); }
+.row-skip { background: color-mix(in srgb, var(--warning) 6%, transparent); }
 .row-fail { background: color-mix(in srgb, var(--fail) 8%, transparent); }
-.row-running { background: color-mix(in srgb, var(--running) 10%, transparent); }
+/* 正在执行的测试项（并行分支里可能同时有几行）：蓝色比别的结果色深一档，鼠标扫过也不被 hover 底色盖掉 */
+.test-table tbody tr.row-running { background: color-mix(in srgb, var(--running) 16%, transparent); }
+/* 光标：正在执行的测试项（两项之间是下一项）行首一个箭头、名字加粗 */
+.test-table td:first-child { position: relative; }
+.test-table tbody tr.row-current { background: color-mix(in srgb, var(--running) 16%, transparent); }
+.test-table tbody tr.row-current td:first-child::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  width: 7px;
+  height: 9px;
+  margin-top: -4.5px;
+  background: var(--running);
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
+}
+.test-table tbody tr.row-current td:nth-child(2) { font-weight: 600; }
+/* 测完不合格：光标停在第一条失败项上，箭头与底色换成红色 */
+.test-table tbody tr.row-current.row-fail { background: color-mix(in srgb, var(--fail) 12%, transparent); }
+.test-table tbody tr.row-current.row-fail td:first-child::before { background: var(--fail); }
 
 /* 底部两栏：最近报告 + 失败项排行 */
 .bottom-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }

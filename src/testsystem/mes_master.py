@@ -20,11 +20,20 @@ import urllib.request
 from typing import Any
 
 from .database import Database
+from .hubsync import master as hub_master
 from .utils import json_dumps, resolve_path, utc_now
 
 
 class MESMasterError(RuntimeError):
     """主数据配置或本地维护错误（参数、权限类）。"""
+
+
+def _enqueue(connection: sqlite3.Connection, entity: str, code: str) -> None:
+    """本地维护后把变更排进主数据 outbox（MES 同步的行不会走到这里）。"""
+    if entity == "products":
+        hub_master.enqueue_product(connection, code)
+    else:
+        hub_master.enqueue_station(connection, code)
 
 
 class MESMasterConflictError(MESMasterError):
@@ -326,6 +335,7 @@ class MESMasterData:
                     f"created_at, updated_at) VALUES ({placeholders}, 'local', 1, '{{}}', ?, ?)",
                     (code, *values, now, now),
                 )
+                _enqueue(connection, entity, code)
         except sqlite3.IntegrityError as exc:
             raise MESMasterConflictError(f"编号已存在：{code}") from exc
         return self.get_item(entity, code)
@@ -351,24 +361,33 @@ class MESMasterData:
         if not values[0]:
             raise MESMasterError("名称不能为空")
         enabled = data.get("enabled")
-        self.db.execute(
-            f"UPDATE mes_{entity} SET {', '.join(f'{field} = ?' for field in fields[1:])}, "
-            "enabled = ?, updated_at = ? WHERE code = ?",
-            (
-                *values,
-                current["enabled"] if not isinstance(enabled, bool) else (1 if enabled else 0),
-                now,
-                code,
-            ),
-        )
+        with self.db.transaction() as connection:
+            connection.execute(
+                f"UPDATE mes_{entity} SET {', '.join(f'{field} = ?' for field in fields[1:])}, "
+                "enabled = ?, updated_at = ? WHERE code = ?",
+                (
+                    *values,
+                    current["enabled"] if not isinstance(enabled, bool) else (1 if enabled else 0),
+                    now,
+                    code,
+                ),
+            )
+            _enqueue(connection, entity, code)
         return self.get_item(entity, code)
 
     def delete_item(self, entity: str, code: str) -> None:
         """删除本地行；MES 同步行禁止本地删除（可在 MES 端删除后同步，或本地停用）。"""
         self._require_entity(entity)
-        current = self.db.one(f"SELECT source FROM mes_{entity} WHERE code = ?", (code,))
+        current = self.db.one(f"SELECT * FROM mes_{entity} WHERE code = ?", (code,))
         if current is None:
             raise MESMasterMissingError(f"编号不存在：{code}")
         if current["source"] == "mes":
             raise MESMasterConflictError("该数据来自 MES 同步，不能本地删除；可在 MES 端删除后同步，或在本地停用")
-        self.db.execute(f"DELETE FROM mes_{entity} WHERE code = ? AND source = 'local'", (code,))
+        with self.db.transaction() as connection:
+            hub_master.enqueue_delete(
+                connection,
+                "product" if entity == "products" else "station",
+                code,
+                int(current["hub_revision"] or 0),
+            )
+            connection.execute(f"DELETE FROM mes_{entity} WHERE code = ? AND source = 'local'", (code,))

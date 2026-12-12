@@ -56,10 +56,13 @@ from .carvera import (
     CarveraDeviceSim,
     CarveraFrame,
     FrameParser,
+    frame_type_name,
     log_comm,
     pack_frame,
     parse_config_get,
     parse_diag,
+    parse_frame,
+    parse_hex_bytes,
     parse_kv_text,
     parse_list_entry,
     parse_model,
@@ -71,6 +74,7 @@ from .carvera import (
 from .data_codec import CODEC_OVERRIDE_KEYS, decode_payload, encode_payload
 from .flasher import jlink_interface
 from .protocol_definitions import PROTOCOL_DEFINITIONS
+from .serial_ports import describe_serial_error, resolve_carvera_port
 
 
 class ProtocolError(RuntimeError):
@@ -870,7 +874,8 @@ class CarveraProtocol(BaseProtocol):
     """Carvera/Makera 雕刻机（规约 V0.16）：0x8668 帧 + 文本指令。
 
     传输层由 config.transport 选择：simulator（内置设备仿真，无依赖）、
-    serial（USB 串口，需 pyserial）、tcp（WiFi，设备经 UDP 3333 广播自身地址与端口）。
+    serial（USB 串口，需 pyserial）、usb（整机 MakeraZ1 的 WinUSB bulk，需 pyusb + libusb_package）、
+    tcp（WiFi，设备经 UDP 3333 广播自身地址与端口）。
     - request("?") / request("diagnose") 返回解析后的状态/诊断字典；
       version、sn-get 等查询返回 0x90 响应文本；ls/wlan/mkdir/rm/mv 聚合
       0x83/0x84/0x85 多帧应答返回信息行列表；
@@ -993,6 +998,8 @@ class CarveraProtocol(BaseProtocol):
                 self._io: Any = _CarveraSimIO(self.config)
             elif transport == "serial":
                 self._io = _CarveraSerialIO(self.config)
+            elif transport == "usb":
+                self._io = _CarveraUsbIO(self.config)
             elif transport == "tcp":
                 self._io = _CarveraTcpIO(self.config)
             else:
@@ -1008,7 +1015,8 @@ class CarveraProtocol(BaseProtocol):
         self.connected = True
         endpoint = {
             "simulator": "内置仿真",
-            "serial": f"串口 {self.config.get('port', '')}@{self.config.get('baudrate', '')}",
+            "serial": f"串口 {getattr(self._io, 'port', '') or self.config.get('port', '')}@{self.config.get('baudrate', '')}",
+            "usb": f"USB MakeraZ1 {getattr(self._io, 'endpoint', '')}",
             "tcp": f"TCP {self.config.get('host', '')}:{self.config.get('tcp_port', '')}",
         }.get(transport, transport)
         log_comm("EVT", f"连接建立：{endpoint}，CRC16 变体={self._variant}")
@@ -1462,7 +1470,75 @@ class CarveraProtocol(BaseProtocol):
             if not command:
                 raise ProtocolError("raw 操作需要 command 参数")
             return self.request(command, timeout_ms=timeout)
+        if operation == "raw_frame":
+            return self._raw_frame(params, timeout)
         raise ProtocolError(f"不支持的 Carvera 操作：{operation}")
+
+    def _raw_frame(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
+        """按固件收包格式解析用户输入的完整帧并原样下发，收集应答帧。
+
+        与 raw（文本指令由驱动组帧）互补：这里输入的就是下位机接收的字节
+        （帧头 86 68 / 长度 / 报文类型 / 数据 / CRC16 / 帧尾 55 AA），
+        下发前按当前 CRC16 变体校验，避免把坏帧打进设备。
+        """
+        raw = parse_hex_bytes(str(params.get("frame", "")))
+        try:
+            frame = parse_frame(raw, self._variant)
+        except ValueError as exc:
+            raise ProtocolError(f"帧解析失败：{exc}") from exc
+        self._drain_stale_frames()
+        self._tx(raw, f"原始帧 0x{frame.type:02X} {frame_type_name(frame.type)}")
+        received = self._collect_raw_responses(timeout_ms)
+        return {
+            "sent": {
+                "type": frame.type,
+                "type_name": frame_type_name(frame.type),
+                "frame_hex": raw.hex(" ").upper(),
+                "payload_hex": frame.payload.hex(" ").upper(),
+                "payload_text": frame.text,
+            },
+            "received": [self._raw_frame_entry(item) for item in received],
+            "timeout_ms": timeout_ms,
+        }
+
+    @staticmethod
+    def _raw_frame_entry(frame: CarveraFrame) -> dict[str, Any]:
+        """应答帧的展示结构：类型名 + 文本 + HEX；状态/诊断帧附带解析后的字典。"""
+        entry: dict[str, Any] = {
+            "type": frame.type,
+            "type_name": frame_type_name(frame.type),
+            "payload_hex": frame.payload.hex(" ").upper(),
+            "text": frame.text,
+        }
+        if frame.type == PTYPE_STATUS_RES:
+            entry["parsed"] = parse_status(frame.text)
+        elif frame.type == PTYPE_DIAG_RES:
+            entry["parsed"] = parse_diag(frame.text)
+        return entry
+
+    def _collect_raw_responses(self, timeout_ms: int) -> list[CarveraFrame]:
+        """收集原始帧的应答：在时限内读取，收到数据后一直收到线上安静下来。
+
+        原始帧的应答类型不固定（0x81/0x82/0x90/0x84…），不能像指令那样等某个
+        终帧；以“线上安静 250ms”作为收口，超时前没有任何数据则返回空列表。
+        """
+        deadline = time.monotonic() + max(1, int(timeout_ms)) / 1000
+        frames: list[CarveraFrame] = []
+        last_rx = 0.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            data = self._io.read(min(remaining, 0.3))
+            if data:
+                parsed = self._parser.feed(data)
+                for frame in parsed:
+                    self._log_rx(frame)
+                frames.extend(parsed)
+                last_rx = time.monotonic()
+            elif frames and time.monotonic() - last_rx >= 0.25:
+                break
+        return frames
 
     @staticmethod
     def _required(params: dict[str, Any], key: str) -> str:
@@ -1607,7 +1683,8 @@ class CarveraProtocol(BaseProtocol):
             raise ProtocolError(f"file_frame_size 不能超过 {max_chunk} 字节（当前 {configured}）")
         if configured > 0:
             return configured
-        if self.config.get("transport", "simulator") == "serial":
+        # 串口与 USB（MakeraZ1 整机的 WinUSB 接口）都按 USB 通道的 128 字节；WiFi 用 8192
+        if self.config.get("transport", "simulator") in {"serial", "usb"}:
             return DEFAULT_FRAME_SIZE_USB
         return DEFAULT_FRAME_SIZE_WIFI
 
@@ -1867,6 +1944,8 @@ class _CarveraSimIO:
 class _CarveraSerialIO:
     """USB 串口传输（pyserial，可选依赖）；句柄被系统重置（USB 重新枚举等）后自动重连。
 
+    串口号支持“自动识别 MakeraZ1”：识别到设备（或配置留空）时用识别到的口——
+    设备换 USB 口、COM 号变了也不用改配置；识别不到才用配置里显式填的口。
     close() 之后不再自动重连：断开连接必须让出串口，不能被在途请求的重连重新占住。
     """
 
@@ -1882,20 +1961,28 @@ class _CarveraSerialIO:
         self._serial_module = serial
         self._config = config
         self._released = False
+        #: 实际打开的串口（自动识别时可能与配置里的不同；连接状态与日志用它）
+        self.port = ""
         self._serial = self._open()
 
     def _open(self) -> Any:
-        """按配置打开串口；失败抛 ProtocolError（被占用时附处理提示）。"""
+        """解析串口并打开（识别 MakeraZ1 优先）；识别不到且没配置串口时给出带串口列表的错误。"""
+        port, reason = resolve_carvera_port(self._config.get("port"))
+        if not port:
+            raise ProtocolError(describe_serial_error())
         try:
-            return self._serial_module.Serial(
-                port=self._config["port"],
+            handle = self._serial_module.Serial(
+                port=port,
                 baudrate=int(self._config.get("baudrate", 115200)),
                 # 非阻塞打开：读超时由 _read_serial 轮询实现（见该函数说明）
                 timeout=0,
                 write_timeout=float(self._config.get("timeout_ms", 2000)) / 1000,
             )
         except Exception as exc:
-            raise ProtocolError(serial_open_error(exc, self._config)) from exc
+            raise ProtocolError(serial_open_error(exc, {**self._config, "port": port})) from exc
+        self.port = port
+        log_comm("EVT", f"串口 {reason}")
+        return handle
 
     def _check_released(self) -> None:
         """连接已释放：不再读写，更不能自动重连把串口重新占住。"""
@@ -1909,20 +1996,21 @@ class _CarveraSerialIO:
             self._serial.close()
         except Exception:
             pass
-        port = self._config.get("port", "")
-        log_comm("ERR", f"串口 {port} 通讯中断（{cause}），尝试自动重连…")
+        previous = self.port
+        log_comm("ERR", f"串口 {previous} 通讯中断（{cause}），尝试自动重连…")
         last_error: Exception | None = None
         for delay in self.RECONNECT_DELAYS:
             time.sleep(delay)
             self._check_released()
             try:
+                # 每次重连都重新识别 MakeraZ1：USB 重新枚举后 COM 号可能已经变了
                 self._serial = self._open()
                 self._serial.reset_input_buffer()
-                log_comm("EVT", f"串口 {port} 已自动重连")
+                log_comm("EVT", f"串口 {self.port} 已自动重连" + (f"（原 {previous}）" if self.port != previous else ""))
                 return
             except ProtocolError as exc:
                 last_error = exc
-        log_comm("ERR", f"串口 {port} 自动重连失败：{last_error}")
+        log_comm("ERR", f"串口 {previous} 自动重连失败：{last_error}")
         raise ProtocolError(f"串口连接中断且自动重连失败：{last_error}")
 
     def write(self, data: bytes) -> None:
@@ -1952,6 +2040,189 @@ class _CarveraSerialIO:
             self._serial.close()
         except Exception:
             pass
+
+
+#: MakeraZ1 整机的 USB 接口（ESP32 TinyUSB，厂商自定义接口 + WinUSB 驱动）
+CARVERA_USB_VID = 0x303A
+CARVERA_USB_PID = 0x4002
+
+
+def _usb_id(value: Any, default: int) -> int:
+    """解析 USB VID/PID：支持 "0x303A"/"303A"/十进制；空或非法用默认值。"""
+    text = str(value or "").strip()
+    if not text:
+        return default
+    try:
+        return int(text, 0) if text.lower().startswith("0x") else int(text, 16)
+    except (TypeError, ValueError):
+        return default
+
+
+def _usb_backend() -> Any:
+    """pyusb 的 libusb 后端：优先 libusb_package 自带的 DLL（发布包不依赖系统安装 libusb）。"""
+    try:
+        import libusb_package
+        backend = libusb_package.get_libusb1_backend()
+        if backend is not None:
+            return backend
+    except Exception:
+        pass
+    try:
+        import usb.backend.libusb1
+
+        return usb.backend.libusb1.get_backend()
+    except Exception:
+        return None
+
+
+class _CarveraUsbIO:
+    """MakeraZ1 (USB) 传输：WinUSB 设备的 bulk OUT/IN 上直接跑 0x8668 帧。
+
+    整机的 USB 口是 ESP32（TinyUSB）暴露的厂商自定义接口（设备管理器显示 “MakeraZ1 (USB)”，
+    VID 303A / PID 4002，WinUSB 驱动）——它不是串口，不能按 COM 打开；bulk 端点
+    （OUT 0x01 / IN 0x81，64 字节包）上跑的就是与串口 / WiFi 相同的 0x8668 帧。
+    """
+
+    #: 掉线重连的退避等待（秒）
+    RECONNECT_DELAYS = (0.5, 1.0, 2.0)
+
+    def __init__(self, config: dict[str, Any]):
+        """打开 USB 设备；缺 pyusb/libsub、设备没插或被占用时抛 ProtocolError。"""
+        try:
+            import usb.core  # noqa: F401
+        except ImportError as exc:
+            raise ProtocolError("缺少 pyusb，请执行 uv sync --extra hardware") from exc
+        self._config = config
+        self._released = False
+        self._device: Any = None
+        self._interface: Any = None
+        self._ep_out: Any = None
+        self._ep_in: Any = None
+        self._open()
+
+    @property
+    def endpoint(self) -> str:
+        """给连接状态/日志显示的设备标识（VID:PID）。"""
+        vid = _usb_id(self._config.get("usb_vid"), CARVERA_USB_VID)
+        pid = _usb_id(self._config.get("usb_pid"), CARVERA_USB_PID)
+        return f"{vid:04X}:{pid:04X}"
+
+    def _open(self) -> None:
+        """找到设备、claim 接口、取 bulk 端点；失败抛 ProtocolError（占用/没插都说明原因）。"""
+        import usb.core
+        import usb.util
+
+        vid = _usb_id(self._config.get("usb_vid"), CARVERA_USB_VID)
+        pid = _usb_id(self._config.get("usb_pid"), CARVERA_USB_PID)
+        device = usb.core.find(idVendor=vid, idProduct=pid, backend=_usb_backend())
+        if device is None:
+            raise ProtocolError(
+                f"未检测到 MakeraZ1 USB 设备（{vid:04X}:{pid:04X}）：请确认 USB 线已插好"
+                "（设备管理器 → 通用串行总线设备 应出现 MakeraZ1 (USB)）"
+            )
+        try:
+            device.set_configuration()
+        except usb.core.USBError:
+            pass  # 已经配置过
+        try:
+            interface = device.get_active_configuration()[(0, 0)]
+        except (usb.core.USBError, KeyError) as exc:
+            raise ProtocolError(f"读取 MakeraZ1 USB 配置失败：{exc}") from exc
+        try:
+            usb.util.claim_interface(device, interface)
+        except usb.core.USBError as exc:
+            raise ProtocolError(
+                f"MakeraZ1 USB 设备被其他程序占用（可能开着 Makera Studio、厂商工具或另一个连接）：{exc}"
+            ) from exc
+        ep_out = usb.util.find_descriptor(
+            interface,
+            custom_match=lambda item: usb.util.endpoint_direction(item.bEndpointAddress) == usb.util.ENDPOINT_OUT,
+        )
+        ep_in = usb.util.find_descriptor(
+            interface,
+            custom_match=lambda item: usb.util.endpoint_direction(item.bEndpointAddress) == usb.util.ENDPOINT_IN,
+        )
+        if ep_out is None or ep_in is None:
+            raise ProtocolError("MakeraZ1 USB 设备没有可用的 bulk 端点（固件可能不是整机版本）")
+        self._device, self._interface, self._ep_out, self._ep_in = device, interface, ep_out, ep_in
+        log_comm(
+            "EVT",
+            f"USB 连接建立：MakeraZ1（{vid:04X}:{pid:04X}，"
+            f"bulk {int(ep_out.bEndpointAddress):#04x}/{int(ep_in.bEndpointAddress):#04x}）",
+        )
+
+    def _check_released(self) -> None:
+        """连接已释放：不再读写，更不能自动重连把设备重新占住。"""
+        if self._released:
+            raise ProtocolError(CarveraProtocol.RELEASED_MESSAGE)
+
+    def write(self, data: bytes) -> None:
+        """写入全部字节（libusb 按 64 字节包自动分段）；设备失效时重连后重发一次。"""
+        self._check_released()
+        timeout = int(self._config.get("timeout_ms", 2000))
+        try:
+            self._ep_out.write(data, timeout=timeout)
+        except OSError as exc:  # pyusb 的 USBError 是 OSError 子类
+            self._reconnect(exc)
+            self._ep_out.write(data, timeout=timeout)
+
+    def read(self, timeout_s: float) -> bytes:
+        """在 timeout_s 内读一批到达的字节（无数据返回 b""）；设备失效时重连后重试一次。"""
+        self._check_released()
+        import usb.core
+
+        packet = max(64, int(getattr(self._ep_in, "wMaxPacketSize", 64)))
+        size = packet * 64
+        wait_ms = max(1, int(timeout_s * 1000))
+        try:
+            return bytes(self._ep_in.read(size, timeout=wait_ms))
+        except usb.core.USBTimeoutError:
+            return b""
+        except OSError as exc:
+            self._reconnect(exc)
+            try:
+                return bytes(self._ep_in.read(size, timeout=wait_ms))
+            except usb.core.USBTimeoutError:
+                return b""
+
+    def _reconnect(self, cause: Exception) -> None:
+        """设备被拔/重置/重新枚举后：关闭旧句柄，按退避重新查找并 claim。"""
+        self._check_released()
+        self._close_device()
+        log_comm("ERR", f"MakeraZ1 USB 通讯中断（{cause}），尝试自动重连…")
+        last_error: Exception | None = None
+        for delay in self.RECONNECT_DELAYS:
+            time.sleep(delay)
+            self._check_released()
+            try:
+                self._open()
+                log_comm("EVT", "MakeraZ1 USB 已自动重连")
+                return
+            except ProtocolError as exc:
+                last_error = exc
+        log_comm("ERR", f"MakeraZ1 USB 自动重连失败：{last_error}")
+        raise ProtocolError(f"USB 连接中断且自动重连失败：{last_error}")
+
+    def _close_device(self) -> None:
+        """释放接口与设备句柄（忽略关闭期错误）。"""
+        try:
+            import usb.util
+
+            if self._device is not None and self._interface is not None:
+                usb.util.release_interface(self._device, self._interface)
+            if self._device is not None:
+                usb.util.dispose_resources(self._device)
+        except Exception:
+            pass
+        self._device = None
+        self._interface = None
+        self._ep_out = None
+        self._ep_in = None
+
+    def close(self) -> None:
+        """关闭设备并释放接口；之后的调用需要重新建连（由协议层决定）。"""
+        self._released = True
+        self._close_device()
 
 
 class _CarveraTcpIO:

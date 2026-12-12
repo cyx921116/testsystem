@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -75,6 +76,32 @@ def new_id(prefix: str) -> str:
 def json_dumps(value: Any) -> str:
     """紧凑 JSON 序列化：保留中文（ensure_ascii=False）、无空白、非标准类型兜底为字符串。"""
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def sha256_json(value: Any) -> str:
+    """对 JSON 值做内容哈希：用统一的紧凑序列化，终端与 Hub 算出的结果一致。"""
+    return hashlib.sha256(json_dumps(value).encode("utf-8")).hexdigest()
+
+
+def flow_content_hash(
+    name: Any, product_model: Any, station_code: Any, version: Any, enabled: Any, definition: Any
+) -> str:
+    """流程内容哈希：名称、产品、工站、版本与定义一起算（启用状态不算，``enabled`` 参数只为兼容保留）。
+
+    只算定义会把“改名/换工站”误判为内容未变，Hub 会把这些推送当成幂等请求忽略。
+    启用状态是元数据开关而不是内容：Hub 规定“内容变了版本号必须递增”，把启停算进内容的话，
+    停用 / 启用一个流程就得升版本，终端停用后推送还会因为“同一版本号对应不同内容”被 Hub 拒绝、
+    再被远端的启用状态覆盖回来。启停前后的哈希相同，是否真的有变化由调用方另外比较启用状态。
+    """
+    return sha256_json(
+        {
+            "name": str(name or ""),
+            "product_model": str(product_model or ""),
+            "station_code": str(station_code or ""),
+            "version": int(version or 0),
+            "definition": definition,
+        }
+    )
 
 
 def attachment_headers(filename: str, fallback: str = "download") -> dict[str, str]:

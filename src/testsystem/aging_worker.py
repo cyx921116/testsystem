@@ -169,6 +169,16 @@ class ChannelRunner(TestExecutor):
             protocol.set_context(context)
         return protocol
 
+    def _comm_config(self, name: str) -> tuple[str, dict[str, Any]]:
+        """通讯项配置也从快照取：老化通道不连数据库，读取设备信号要用到这里。
+
+        与 _protocol() 同源，保证通道里执行的通讯项配置与服务端启动时固化的一致。
+        """
+        item = self.comm_items.get(name)
+        if item is None:
+            raise ProtocolError(f"通讯项 {name} 不存在，请在老化通道里重新选择")
+        return str(item.get("protocol") or ""), dict(item.get("config") or {})
+
     def _flasher(self, cache: dict[str, Any]) -> Any:
         raise ProtocolError("老化通道不支持固件烧录动作")
 

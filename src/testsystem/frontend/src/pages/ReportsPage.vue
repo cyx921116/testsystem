@@ -352,7 +352,7 @@ watch(() => route.query, () => {
               </td>
               <td>
                 <StatusBadge :status="report.status" />
-                <span class="sn-secondary">{{ report.summary.passed }}/{{ report.summary.total }} 项通过</span>
+                <span class="sn-secondary">{{ report.summary.passed }}/{{ report.summary.total }} 项通过<template v-if="report.summary.skipped"> · 屏蔽 {{ report.summary.skipped }} 项</template></span>
               </td>
               <td v-if="view === 'active'">
                 <StatusBadge :status="report.mes_status" />

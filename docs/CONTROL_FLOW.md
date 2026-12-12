@@ -53,7 +53,9 @@ v2 使用递归结构，而不是允许用户任意画边。这样执行语义�
 }
 ```
 
-动作类型和断言操作符与 v1 完全一致（含 `flash` 固件烧录动作，见 [固件烧录框架开发说明](FIRMWARE_FLASH.md)；`print` 打印变量、`confirm` / `input` 人工确认 / 人工输入数值见下文）。`retries` 是失败后的额外重试次数，报告中的 `attempts` 包含第一次执行。
+动作类型和断言操作符与 v1 完全一致（含 `read_signals` 读取设备信号、`flash` 固件烧录动作，见 [固件烧录框架开发说明](FIRMWARE_FLASH.md)；`print` 打印变量、`confirm` / `input` 人工确认 / 人工输入数值见下文）。`retries` 是失败后的额外重试次数，报告中的 `attempts` 包含第一次执行。
+
+**屏蔽测试项**：`test` 节点可加 `"disabled": true`（页面上的「屏蔽此项测试」）表示临时跳过这一项：执行器不跑动作、不暂停、不打开它的通讯/烧录连接，也不参与成败判定；运行详情和报告里该项 `status` 为 `SKIP`、`skipped: true`，报告 `summary` 单列 `skipped`（`total` 只统计 `passed + failed`）。循环里每轮、并行分支/子流程里每次执行都按实际路径各记一条 SKIP。编译器只接受布尔值，`false` 会被去掉；全部 `test` 节点都屏蔽时运行判 FAIL（提示「没有执行任何测试项（全部测试项都已屏蔽）」），避免空跑合格。老化流程直接忽略屏蔽项。
 
 断言的 `actual`/`expected` 与条件节点的判断值都支持两种变量写法：`${voltage}` 模板，或裸路径 `voltage`、`flash_result.ok`——裸路径在能解析为上下文变量时按变量取值，解析不到时按字面量处理（例如期望值 `PASS`、`1.0.0` 不受影响）。
 
@@ -75,6 +77,22 @@ v2 使用递归结构，而不是允许用户任意画边。这样执行语义�
 | `default` | 否 | 没匹配到时存的值（可含 `${变量}`）；不填则没匹配到按测试项失败处理——实测值是原文（超过 200 字符只留开头），期望值是正则 |
 
 保存时校验正则合法、捕获组在范围内，并拦下 `(a+)+` 这类会灾难性回溯的写法（`utils.regex_backtracking_risk`，与 SN 规则同一套检查；`(?:\.\d+)?` 这种“出现 0 或 1 次”的可选组不算）。`extract` 存的变量会出现在老化任务「监控变量」的候选里。
+
+**读取设备信号 `read_signals`**：把设备对外可读的测点（机械坐标、工件坐标、主轴、探针电压、诊断限位等）一次读出来存进 `${signals.键名}`，不用手写 `save_as` 和点路径。信号目录来自协议内置（目前 Carvera 80 个）+ 通讯配置页为该通讯项定义的自定义点表：
+
+```json
+{"type": "read_signals", "signals": ["mpos_x", "mpos_y", "wpos_x", "spindle_rpm", "probe_voltage"]},
+{"type": "assert", "actual": "${signals.mpos_x}", "operator": "between", "expected": [-2, 2]}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `signals` | 是 | 信号键名数组（1~64 个，重复项自动去掉）；键名必须在该测试项的通讯项目录里存在（内置 + 自定义点表），保存流程时校验 |
+
+- 执行时按来源分组：同一个 `status` / `diagnose` 操作或同一条自定义指令在一次读取里只查一次；结果写进运行上下文的 `signals` 字典，后续测试项可以继续用（值为最近一次读取，重新读取覆盖）。
+- 自定义点表在「通讯配置 → 设备信号（点表）」维护：`request` 发一条指令（文本 / HEX）或 `execute` 一个设备操作，再按 `path`（点路径，列表下标用数字）或 `regex`（捕获组）取值；`type` 为 `auto` / `number` / `text`。点表随通讯项保存，流程里勾选即用。
+- 读取失败（信号不存在、路径/正则取不到、数值转换失败）按该测试项失败处理，错误里带信号中文名和设备响应预览。
+- 老化任务的「监控变量」候选会自动带上 `signals.<键名>`，可直接画曲线或做停止条件；流程编排页的「＋变量」下拉可以点选流程变量、已读取的设备信号和 `last_response`，不用手写变量名。
 
 **打印变量 `print`**：把变量当前的值记到该测试项，不改变任何判定；单步调试的“打印输出”、执行台的测试项和报告里都能查看：
 
@@ -361,9 +379,10 @@ Node.js 只用于开发构建，正常运行不需要 Node.js。
 
 ```text
 src/testsystem/frontend/src/flow/
-├── OutlineEditor.vue    大纲树编辑器：行扁平化、折叠/展开、拖拽排序与移入容器、子任务管理
+├── OutlineEditor.vue    大纲树编辑器：行扁平化、折叠/展开、行间插入线、拖拽排序与移入容器、快捷键、搜索、子任务管理
+├── OutlineActionList.vue 大纲内动作列表：单实例 ActionFields、任意位置插入/复制/删除动作
 ├── JsonFlowEditor.vue   JSON 编辑模式（CodeMirror 6，防抖实时解析写回草稿）
-├── Inspector.vue        右侧详情面板（五类节点属性表单）
+├── Inspector.vue        右侧详情面板（五类节点属性表单；动作折叠/插入/复制）
 ├── ActionFields.vue     十类动作参数表单（含 Modbus/J-Link/Carvera 具名参数、动作级数据转换、CAN ID）
 ├── CodecFields.vue      十进制转换设置（数值类型 / 字节序 / 缩放，响应方向含偏移与字节数）
 ├── FrameFieldsEditor.vue 结构化帧字段表编辑 + 十六进制实时预览
@@ -372,8 +391,9 @@ src/testsystem/frontend/src/flow/
 ├── AssertionFields.vue  条件/断言字段组
 ├── JsonField.vue        JSON 编辑框（保留非法输入态）
 ├── DecimalListInput.vue 十进制列表输入
-├── TypeAdder.vue        类型选择 + 添加按钮（动作/嵌套节点追加器）
-├── model.ts             AST 创建、规范化、路径读写、插入、删除、重排、移动
+├── TypeAdder.vue        类型浮层菜单（Teleport + fixed；节点/动作类型一次点击添加）
+├── typeMenu.ts          TypeAdder 共享的“同一时刻只开一个菜单”状态
+├── model.ts             AST 创建、规范化、路径读写、插入、删除、重排、移动、递归复制、搜索条目
 ├── preview.ts           展开定义中的全部测试节点（执行台预览/计数）
 └── types.ts             v2 类型、节点/动作/操作符标签
 ```
@@ -390,8 +410,10 @@ src/testsystem/static/
 
 ### 6.4 编辑器组件职责
 
-- `OutlineEditor.vue`：维护当前子任务、选中路径和折叠状态；按折叠状态把递归树摊平成可见行数组（纯遍历零拷贝），行的增删移动都是 `model.ts` 的不可变路径更新，经 `change` 事件把完整草稿回写父页面。行内 ↑↓ 同层移动、复制（测试项）、删除；HTML5 拖拽排序，拖到组头（TRUE/FALSE/分支/循环体）追加进组、拖到容器行进第一个子组、拖到叶子行插到其后。
-- `Inspector.vue`：编辑五类节点及失败策略；条件分支、循环体、并行分支内经 `TypeAdder` 添加任意控制节点；子任务调用节点可跳转到被引用子任务。
+- `OutlineEditor.vue`：维护当前子任务、选中路径和折叠状态；按折叠状态把递归树摊平成可见行数组（纯遍历零拷贝），行的增删移动都是 `model.ts` 的不可变路径更新，经 `change` 事件把完整草稿回写父页面。每个序列边界都有细插入线（`＋` 直接插测试项、`▾` 选节点类型，也是精确拖放目标）；行内 ↑↓ 同层移动、`⧉` 递归复制、删除；双击名称 / `F2` 就地重命名；键盘 `Enter` 下方插入、`Ctrl+Enter` 插入容器首个子组、`Ctrl+D` 复制、`Delete` 删除、`Alt+↑/↓` 移动、`↑/↓` 切换选中、`Esc` 取消；工具行搜索按名称 / 动作 / 条件定位。HTML5 拖拽排序，拖到组头（TRUE/FALSE/分支/循环体）追加进组、拖到容器行进第一个子组、拖到叶子行插到其后、拖到插入线落到该位置。
+- `OutlineActionList.vue`：测试项展开后的动作列表；默认一行摘要，点开就地渲染一个 `ActionFields`（单实例），动作之间/末尾有插入线，支持复制、删除、上下移。
+- `Inspector.vue`：编辑五类节点及失败策略；条件分支、循环体、并行分支内经 `TypeAdder` 添加任意控制节点；子任务调用节点可跳转到被引用子任务。执行动作默认全部收起、点标题展开一个，可在任意位置插入和复制动作。
+- `TypeAdder.vue` / `typeMenu.ts`：一次点击的类型浮层菜单（Teleport 到 body、fixed 定位、底部自动上翻、点外部/Esc/滚动关闭，同一时刻只开一个）。
 - `ActionFields.vue`：编辑十类测试动作；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link/Carvera 常用参数使用具名表单。
 - `AssertionFields.vue`：编辑条件和断言，区间上下限与比较值使用十进制输入。
 - `JsonField.vue`：编辑操作参数和子流程输入，保留临时非法 JSON 的输入状态。
@@ -402,15 +424,18 @@ src/testsystem/static/
 
 - `createNode`：创建五类节点的合法默认结构。
 - `createAction`：创建十类动作。
+- `duplicateFlowNode`：递归深拷贝节点并重生成节点/分支 ID（复制容器时内部不共享 ID）。
 - `emptyDefinition` / `normalizeDefinition`：创建和规范化 v2。
 - `getAt` / `setAt`：按路径读取和不可变更新嵌套对象。
 - `updateNode`：更新指定节点。
 - `insertNode` / `removeNode`：插入和删除节点。
+- `insertActionAt`：在任意节点（含控制节点内部）的动作序列指定位置插入动作；`insertAction` 是顶层步骤的便捷包装。
 - `reorderSequence`：按节点原下标重排序列。
-- `moveNode`：把节点移动到目标序列的指定位置（大纲拖拽排序/移入容器），带“不能移进自己子树”校验与同序列下标修正。
+- `moveNode`：把节点移动到目标序列的指定位置（大纲拖拽排序/移入容器/插入线落点），带“不能移进自己子树”校验与同序列下标修正。
+- `collectNodeEntries`：递归收集当前流程的节点路径与所在位置（大纲搜索跳转用）。
 - `currentStepsPath`：计算主流程或当前子任务的 steps 路径。
 - `findSubflowReferences`：递归查找主流程、条件、并行、循环和其他子任务中的引用，防止误删。
-- `pathKey` / `pathId`：生成选择键与行 key。
+- `pathKey` / `pathId`：生成选择键与行 key/ DOM id。
 
 ### 6.6 与页面同步
 

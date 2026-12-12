@@ -452,28 +452,36 @@ def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
     """
     firmware = record.get("firmware") or {}
     sn = str(record.get("sn") or "").strip() or next_auto_sn(db)
-    db.execute(
-        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, product_model, firmware_name, "
-        "firmware_version, firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            record.get("run_id") or None,
-            record.get("item", ""),
-            sn,
-            record.get("station", ""),
-            record.get("operator", ""),
-            str(record.get("product_model") or ""),
-            firmware.get("name", ""),
-            firmware.get("version", ""),
-            firmware.get("sha256", ""),
-            record.get("backend", ""),
-            int(record.get("ok", False)),
-            record.get("message", ""),
-            int(record.get("duration_ms", 0)),
-            json_dumps(record.get("details") or {}),
-            record.get("finished_at") or utc_now(),
-        ),
-    )
+    with db.transaction() as connection:
+        cursor = connection.execute(
+            "INSERT INTO flash_records(run_id, item_path, sn, station, operator, product_model, firmware_name, "
+            "firmware_version, firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                record.get("run_id") or None,
+                record.get("item", ""),
+                sn,
+                record.get("station", ""),
+                record.get("operator", ""),
+                str(record.get("product_model") or ""),
+                firmware.get("name", ""),
+                firmware.get("version", ""),
+                firmware.get("sha256", ""),
+                record.get("backend", ""),
+                int(record.get("ok", False)),
+                record.get("message", ""),
+                int(record.get("duration_ms", 0)),
+                json_dumps(record.get("details") or {}),
+                record.get("finished_at") or utc_now(),
+            ),
+        )
+        # 烧录台手动任务（不关联运行）的追溯记录单独上行；运行内的记录随运行包一起发
+        try:
+            from .hubsync import ingest as hub_ingest
+
+            hub_ingest.enqueue_flash(connection, {**record, "sn": sn}, int(cursor.lastrowid))
+        except Exception:  # noqa: BLE001 - 同步入队失败不能影响烧录记录落库
+            pass
 
 
 class BaseFlasher:

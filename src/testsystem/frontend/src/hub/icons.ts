@@ -1,0 +1,57 @@
+/** 控制台图标：name → SVG path（24×24，描边风格，stroke=currentColor）。与终端的 NavIcon 分开，互不影响。 */
+export const ICONS: Record<string, string> = {
+  // 数据
+  dashboard: "M3 3h8v6H3zM13 3h8v10h-8zM3 13h8v8H3zM13 17h8v4h-8z",
+  trend: "M3 3v18h18M7 14l4-5 3 3 5-7",
+  gauge: "M12 15l4.5-6.5M4.9 18a8.5 8.5 0 1 1 14.2 0",
+  "trend-items": "M4 6h16M4 12h10M4 18h13",
+  "station-stats": "M3 20h18M6 20V10M12 20V4M18 20v-8",
+  audit: "M6 3h12v18H6zM9 7h6M9 11h6M9 15h4",
+  search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l5 5",
+  bolt: "M13 2 4 14h6l-1 8 9-12h-6l1-8z",
+  clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3 2",
+  // 工程
+  flow: "M4 5h6v4H4zM14 15h6v4h-6zM7 9v4a1 1 0 0 0 1 1h6M10 7h4a1 1 0 0 1 1 1v3",
+  box: "M12 3 3 7.5v9L12 21l9-4.5v-9zM3 7.5l9 4.5 9-4.5M12 12v9",
+  factory: "M3 21h18M5 21V8l6-4v17M11 21V11l8-3v13M8 9h.01M8 13h.01M8 17h.01",
+  chip: "M7 7h10v10H7zM10 10h4v4h-4zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3",
+  wrench: "M14.5 6.5a4 4 0 0 0-5.3 5.3L3 18l3 3 6.2-6.2a4 4 0 0 0 5.3-5.3l-2.6 2.6-2.1-2.1 2.7-2.5z",
+  "file-text": "M6 3h9l4 4v14H6zM15 3v5h4M9 12h6M9 16h6",
+  // 系统
+  terminal: "M4 4h16v12H4zM8 20h8M12 16v4M7 8l3 2.5L7 13M12 13h5",
+  server: "M4 4h16v6H4zM4 14h16v6H4zM7.5 7h.01M7.5 17h.01",
+  cloud: "M7 18a4 4 0 0 1-.6-7.95A6 6 0 0 1 18 9a4.5 4.5 0 0 1-.5 9H7z",
+  "cloud-up": "M7 15a4 4 0 0 1-.6-7.95A6 6 0 0 1 18 6a4.5 4.5 0 0 1-.5 9M12 20v-8M9 15l3-3 3 3",
+  users: "M16 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8M19 8v6M16 11h6",
+  settings: "M4 7h10M18 7h2M4 12h3M11 12h9M4 17h10M18 17h2M14 4.5v5M7 9.5v5M14 14.5v5",
+  // 操作
+  "log-out": "M10 4H5v16h5M14 8l4 4-4 4M18 12H9",
+  key: "M15 8a4 4 0 1 0-3.6 3.97L4 19.4V21h2.5l1-2h2v-2h2l1.4-1.4A4 4 0 0 0 15 8zM16 8h.01",
+  copy: "M9 9h11v11H9zM5 15H4V4h11v1",
+  check: "M5 12l5 5 9-10",
+  "check-circle": "M9 12l2 2 4-4M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z",
+  close: "M6 6l12 12M18 6 6 18",
+  refresh: "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7",
+  upload: "M12 15V4m0 0 4 4m-4-4-4 4M4 17v3h16v-3",
+  download: "M12 3v11m0 0 4-4m-4 4-4-4M4 17v3h16v-3",
+  trash: "M4 6h16M9 6V4h6v2M6 6l1 14h10l1-14M10 10v7M14 10v7",
+  plus: "M12 5v14M5 12h14",
+  edit: "M4 20h4L18.5 9.5l-4-4L4 16v4zM13 7l4 4",
+  expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
+  shrink: "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5",
+  eye: "M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+  alert: "M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z",
+  info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 8h.01",
+  "chevron-down": "M6 9l6 6 6-6",
+  "arrow-right": "M5 12h14M13 6l6 6-6 6",
+  link: "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1",
+  "external": "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
+  pause: "M9 5v14M15 5v14",
+  play: "M7 5l12 7-12 7z",
+  layers: "M12 3 2 8l10 5 10-5-10-5zM2 13l10 5 10-5",
+  signal: "M4 18v-3M9 18v-6M14 18V9M19 18V5",
+  filter: "M3 5h18l-7 8v6l-4 2v-8z",
+};
+
+/** 图标名列表（给路由表做类型用）。 */
+export type IconName = keyof typeof ICONS;

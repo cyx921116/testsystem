@@ -60,6 +60,34 @@ PTYPE_LOAD_ERROR = 0x85  # 目录/WiFi 列表错误
 PTYPE_NORMAL_INFO = 0x90  # MDI 窗口显示的普通信息
 PTYPE_ALARM_INFO = 0x91  # 需要弹窗提醒的告警信息
 
+#: 报文类型 → 中文名（手动控制页“下发指令”的帧解析展示、通讯日志用）
+FRAME_TYPE_NAMES = {
+    PTYPE_FIRM_VER: "固件版本",
+    PTYPE_STATUS_RES: "状态响应",
+    PTYPE_DIAG_RES: "诊断响应",
+    PTYPE_LOAD_INFO: "信息行",
+    PTYPE_LOAD_FINISH: "收集结束",
+    PTYPE_LOAD_ERROR: "错误",
+    PTYPE_NORMAL_INFO: "普通信息",
+    PTYPE_ALARM_INFO: "告警",
+    PTYPE_CTRL_SINGLE: "单字节指令",
+    PTYPE_CTRL_MULTI: "多字节指令",
+    PTYPE_FILE_START: "传输开始",
+    PTYPE_FILE_MD5: "文件 MD5",
+    PTYPE_FILE_VIEW: "文件摘要",
+    PTYPE_FILE_DATA: "数据帧",
+    PTYPE_FILE_END: "传输结束",
+    PTYPE_FILE_CAN: "传输取消",
+    PTYPE_FILE_RETRY: "重传请求",
+    PTYPE_FILE_QUERY: "加工文件查询",
+}
+
+
+def frame_type_name(msg_type: int) -> str:
+    """报文类型的中文名；未登记的类型显示成 ``未知(0x..)``。"""
+    return FRAME_TYPE_NAMES.get(msg_type, f"未知(0x{msg_type:02X})")
+
+
 # 单字节指令（0xA1）：状态查询 ?、急停 0x18、Hold !、解除 Hold ~
 CMD_STATUS = "?"
 CMD_ESTOP = "\x18"
@@ -159,6 +187,43 @@ def pack_frame(msg_type: int, payload: bytes = b"", variant: str = "xmodem") -> 
 
 class FrameError(ValueError):
     """帧解析失败（CRC/帧尾校验不通过），FrameParser 内部吞掉并重新同步，不向外抛。"""
+
+
+def parse_hex_bytes(text: str) -> bytes:
+    """把用户粘贴的 HEX 文本转成字节：允许空格、逗号、换行与 0x 前缀。"""
+    if not isinstance(text, str) or not text.strip():
+        raise FrameError("请输入帧数据（十六进制）")
+    tokens = [token for token in re.split(r"[\s,;]+", text.strip()) if token]
+    cleaned = "".join(token[2:] if token.lower().startswith("0x") else token for token in tokens)
+    if not cleaned:
+        raise FrameError("请输入帧数据（十六进制）")
+    if len(cleaned) % 2:
+        raise FrameError("HEX 字符个数必须是偶数（每个字节两位）")
+    try:
+        return bytes.fromhex(cleaned)
+    except ValueError:
+        raise FrameError("包含非十六进制字符（只允许 0-9 / A-F）") from None
+
+
+def parse_frame(raw: bytes, variant: str = "xmodem") -> CarveraFrame:
+    """解析一帧完整报文并校验帧头/长度/帧尾/CRC16；不合法抛 FrameError（中文原因）。"""
+    if len(raw) < 7:
+        raise FrameError(f"帧太短：至少需要 7 字节，实际 {len(raw)} 字节")
+    if raw[:2] != FRAME_HEADER:
+        raise FrameError("帧头不正确：应以 86 68 开头")
+    length = int.from_bytes(raw[2:4], FRAME_BYTE_ORDER)
+    total = 2 + 2 + length + 2
+    if length < 3 or length > FrameParser.MAX_FRAME_LENGTH:
+        raise FrameError(f"长度字段不合法：{length}（至少 3，至多 {FrameParser.MAX_FRAME_LENGTH}）")
+    if len(raw) != total:
+        raise FrameError(f"帧长度不符：长度字段 {length} 表示共 {total} 字节，实际 {len(raw)} 字节")
+    if raw[-2:] != FRAME_TAIL:
+        raise FrameError("帧尾不正确：应以 55 AA 结尾")
+    expected = crc16(raw[2:total - 4], variant)
+    actual = int.from_bytes(raw[total - 4:total - 2], FRAME_BYTE_ORDER)
+    if expected != actual:
+        raise FrameError(f"CRC16 校验失败：按 {variant} 变体应为 {expected:04X}，帧里是 {actual:04X}")
+    return CarveraFrame(type=raw[4], payload=raw[5:total - 4])
 
 
 class FrameParser:

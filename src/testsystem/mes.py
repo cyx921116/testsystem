@@ -5,7 +5,9 @@
   （模板中可用 ${report_no}、${sn}、${report} 等占位符，见 utils.render_template）；
 - 幂等：报告编号写入幂等请求头（默认 Idempotency-Key），MES 端可据此去重；
 - 每次上传（无论成败）都写入 mes_upload_logs，报告行记录最新状态与响应摘要，
-  失败可在报告中心手动重试；上传全程用 urllib 实现，无第三方依赖。
+  失败可在报告中心手动重试；上传全程用 urllib 实现，无第三方依赖；
+- 上传结果随同一事务排进同步发件箱上报主数据服务端（``hubsync.ingest.enqueue_mes_state``），
+  服务器上据此统计 MES 上传成功率。
 """
 from __future__ import annotations
 
@@ -55,6 +57,17 @@ def build_payload(report: dict[str, Any], config: dict[str, Any]) -> Any:
     return render_template(mapping, context)
 
 
+def _sync_state(connection: Any, report_id: str) -> None:
+    """把这次上传的结果排进同步发件箱（主数据服务端）；入队失败不影响上传结果本身。"""
+    from .hubsync import ingest as hub_ingest
+    from .utils import log_exception
+
+    try:
+        hub_ingest.enqueue_mes_state(connection, report_id)
+    except Exception:  # noqa: BLE001 - 同步失败不能回滚上传结果
+        log_exception()
+
+
 class MESUploader:
     """上传器：状态机 PENDING → UPLOADING → SUCCESS/FAILED，每次尝试都留痕。"""
 
@@ -100,6 +113,7 @@ class MESUploader:
                     "VALUES (?, ?, ?, 0, ?, ?)",
                     (report_id, attempt, json_dumps(payload), response_text[:8000], utc_now()),
                 )
+                _sync_state(connection, report_id)
             raise error
 
         with self.db.transaction() as connection:
@@ -112,6 +126,7 @@ class MESUploader:
                 "VALUES (?, ?, ?, 1, ?, ?)",
                 (report_id, attempt, json_dumps(payload), response[:8000], utc_now()),
             )
+            _sync_state(connection, report_id)
         return {"status": "SUCCESS", "response": response, "attempt": attempt}
 
     def _send(self, payload: Any, report: dict[str, Any], config: dict[str, Any]) -> str:

@@ -157,6 +157,9 @@ def extract_steps(definition: dict[str, Any]) -> list[dict[str, Any]]:
                 f"老化只支持按顺序执行的流程：「{title}」是控制节点（条件/循环/并行/子任务），"
                 "请在流程编排里另存一个只含测试项的流程"
             )
+        if node.get("disabled"):
+            # 流程里屏蔽的测试项不执行：老化也不校验它的动作类型、不占用通讯资源
+            continue
         actions = [action for action in node.get("actions") or [] if isinstance(action, dict)]
         if any(action.get("type") == "flash" for action in actions):
             raise AgingError(f"老化流程不支持固件烧录动作：「{title}」")
@@ -168,6 +171,8 @@ def extract_steps(definition: dict[str, Any]) -> list[dict[str, Any]]:
         step["retries"] = int(step["retries"] or 0)
         step["on_fail"] = step["on_fail"] or "stop"
         collected.append(step)
+    if not collected:
+        raise AgingError("流程里的测试项都已屏蔽，没有可执行的老化测试项")
     return collected
 
 
@@ -258,11 +263,28 @@ class AgingManager:
 
     def recover(self) -> None:
         """服务重启把残留的 RUNNING 通道标为 INTERRUPTED（子进程在管道断开后会自行退出）。"""
-        self.db.execute(
-            "UPDATE aging_channels SET status = 'INTERRUPTED', pid = NULL, finished_at = ?, last_message = ? "
-            "WHERE status = 'RUNNING'",
-            (utc_now(), "服务重启导致通道中断，可重新启动继续老化"),
-        )
+        with self.db.transaction() as connection:
+            jobs = [
+                row["job_id"]
+                for row in connection.execute("SELECT DISTINCT job_id FROM aging_channels WHERE status = 'RUNNING'")
+            ]
+            connection.execute(
+                "UPDATE aging_channels SET status = 'INTERRUPTED', pid = NULL, finished_at = ?, last_message = ? "
+                "WHERE status = 'RUNNING'",
+                (utc_now(), "服务重启导致通道中断，可重新启动继续老化"),
+            )
+            self._sync_state(connection, jobs)
+
+    @staticmethod
+    def _sync_state(connection: sqlite3.Connection, job_ids: Any, *, deleted: bool = False) -> None:
+        """把任务与通道的最新状态排进上传队列（主数据服务端）；入队失败不影响老化记录本身。"""
+        from .hubsync import ingest as hub_ingest
+
+        try:
+            for job_id in dict.fromkeys(job_ids):
+                hub_ingest.enqueue_aging_state(connection, job_id, deleted=deleted)
+        except Exception:  # noqa: BLE001 - 同步失败不能回滚老化记录
+            log_exception()
 
     def ensure_started(self) -> None:
         """启动监视线程（幂等）。服务启动时调用；没走 lifespan 的场合（如测试）首次启动通道时也会调用。"""
@@ -467,7 +489,7 @@ class AgingManager:
         status = str(message.get("status") or "FAIL")
         now = utc_now()
         with self.db.transaction() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 "INSERT INTO aging_cycles(job_id, channel_no, cycle_no, sn, status, started_at, duration_ms, message, "
                 "values_json, steps_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -483,6 +505,13 @@ class AgingManager:
                 "WHERE job_id = ? AND channel_no = ?",
                 (now, json_dumps(message.get("steps") or []), message.get("elapsed_s") or 0, entry.job_id, entry.channel_no),
             )
+            # 主数据服务端：这一轮连同任务/通道快照入队；入队失败不影响老化记录本身
+            try:
+                from .hubsync import ingest as hub_ingest
+
+                hub_ingest.enqueue_aging(connection, entry.job_id, entry.channel_no, int(cursor.lastrowid))
+            except Exception:  # noqa: BLE001
+                pass
 
     def _apply_summary(self, connection: sqlite3.Connection, entry: _Running, message: dict[str, Any], status: str) -> None:
         """把子进程报回的累计（轮次、失败、首个失败时间、监控变量统计）写到通道行。"""
@@ -516,6 +545,7 @@ class AgingManager:
                     "WHERE job_id = ? AND channel_no = ?",
                     (status, message[:500], utc_now(), entry.job_id, entry.channel_no),
                 )
+                self._sync_state(connection, [entry.job_id])
         except Exception:  # noqa: BLE001 - 落库失败也要回收进程；原因打到控制台
             log_exception()
         try:
@@ -529,11 +559,14 @@ class AgingManager:
                 self._kill(entry)
 
     def _finish_row(self, job_id: str, channel_no: int, status: str, message: str) -> None:
-        self.db.execute(
-            "UPDATE aging_channels SET status = ?, last_message = ?, finished_at = ?, pid = NULL "
-            "WHERE job_id = ? AND channel_no = ? AND status = 'RUNNING'",
-            (status, message, utc_now(), job_id, channel_no),
-        )
+        with self.db.transaction() as connection:
+            changed = connection.execute(
+                "UPDATE aging_channels SET status = ?, last_message = ?, finished_at = ?, pid = NULL "
+                "WHERE job_id = ? AND channel_no = ? AND status = 'RUNNING'",
+                (status, message, utc_now(), job_id, channel_no),
+            ).rowcount
+            if changed:
+                self._sync_state(connection, [job_id])
 
     def _check(self, entry: _Running, now: float) -> None:
         """看门狗：进程没了 → 读完剩余消息后按异常退出；停止超时 → 强制结束；长时间无消息 → 判失联。"""
@@ -663,6 +696,13 @@ class AgingManager:
                 candidates.append(name)
         for step in steps:
             for action in step["actions"]:
+                if action.get("type") == "read_signals":
+                    # 设备信号存在运行上下文的 signals 字典里，监控变量用点路径引用
+                    for key in action.get("signals") or []:
+                        name = f"signals.{key}"
+                        if isinstance(key, str) and name not in candidates:
+                            candidates.append(name)
+                    continue
                 stores_variable = action.get("type") in {"set", "extract"}
                 name = action.get("variable") if stores_variable else action.get("save_as")
                 if isinstance(name, str) and name and name not in candidates:
@@ -786,9 +826,14 @@ class AgingManager:
     # ---------------------------------------------------------------- 任务维护（接口调用）
 
     def list_jobs(self) -> list[dict[str, Any]]:
-        """任务列表：每条带通道汇总计数；内存里运行中的通道也计入。"""
+        """任务列表：每条带通道汇总计数；内存里运行中的通道也计入。
+
+        不取 steps_json / variables_json（单份可达几十 KB，以前是拖出来再扔掉）：
+        列表页只显示任务与通道汇总，流程快照走单个任务的详情接口。老化页每 8 秒拉一次全量。
+        """
         rows = self.db.all(
-            "SELECT j.*, COUNT(c.channel_no) AS total, "
+            "SELECT j.id, j.name, j.product_model, j.script_id, j.script_version, j.script_name, j.config_json, "
+            "j.operator, j.created_at, COUNT(c.channel_no) AS total, "
             "COALESCE(SUM(c.status = 'RUNNING'), 0) AS running, COALESCE(SUM(c.status = 'IDLE'), 0) AS idle, "
             "COALESCE(SUM(c.status = 'PASS'), 0) AS pass, COALESCE(SUM(c.status IN ('FAIL', 'ERROR')), 0) AS fail, "
             "COALESCE(SUM(c.status IN ('STOPPED', 'INTERRUPTED')), 0) AS stopped, "
@@ -799,8 +844,6 @@ class AgingManager:
         jobs = []
         for row in rows:
             job = dict(row)
-            job.pop("steps_json", None)
-            job.pop("variables_json", None)
             job["config"] = json.loads(job.pop("config_json"))
             job["script"] = {"id": row["script_id"], "name": row["script_name"], "version": row["script_version"]}
             job["summary"] = {
@@ -842,6 +885,7 @@ class AgingManager:
                 "INSERT INTO aging_channels(job_id, channel_no) VALUES (?, ?)",
                 [(job_id, number) for number in range(1, channels + 1)],
             )
+            self._sync_state(connection, [job_id])
         return self.get_job(job_id)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
@@ -863,7 +907,9 @@ class AgingManager:
             params.append(json_dumps(self._clean_config(config)))
         if changes:
             params.append(job_id)
-            self.db.execute(f"UPDATE aging_jobs SET {', '.join(changes)} WHERE id = ?", tuple(params))
+            with self.db.transaction() as connection:
+                connection.execute(f"UPDATE aging_jobs SET {', '.join(changes)} WHERE id = ?", tuple(params))
+                self._sync_state(connection, [job_id])
         return self.get_job(job_id)
 
     def delete_job(self, job_id: str) -> None:
@@ -876,6 +922,8 @@ class AgingManager:
         if busy or self.db.one("SELECT 1 FROM aging_channels WHERE job_id = ? AND status = 'RUNNING' LIMIT 1", (job_id,)):
             raise AgingError("请先停止该任务的全部通道再删除", 409)
         with self.db.transaction() as connection:
+            # 先把“任务已删除”排进上传队列（要在删数据之前取快照），服务器跟着删并留墓碑
+            self._sync_state(connection, [job_id], deleted=True)
             connection.execute("DELETE FROM aging_cycles WHERE job_id = ?", (job_id,))
             connection.execute("DELETE FROM aging_jobs WHERE id = ?", (job_id,))
 
@@ -892,6 +940,7 @@ class AgingManager:
                 "INSERT INTO aging_channels(job_id, channel_no) VALUES (?, ?)",
                 [(job_id, number) for number in range(row["top"] + 1, row["top"] + count + 1)],
             )
+            self._sync_state(connection, [job_id])
         return self.get_job(job_id)
 
     def remove_channel(self, job_id: str, channel_no: int) -> dict[str, Any]:
@@ -900,11 +949,14 @@ class AgingManager:
         if row["status"] != "IDLE" or row["cycle_count"] or self.is_running(job_id, channel_no):
             raise AgingError("只能删除从未启动过的通道；已有记录的通道请用“清空”", 409)
         # 校验和删除之间通道可能被并发启动（扫码上通道抢了这个通道）：状态守卫兜底，删不动收 409
-        if not self.db.execute(
-            "DELETE FROM aging_channels WHERE job_id = ? AND channel_no = ? AND status = 'IDLE' AND cycle_count = 0",
-            (job_id, channel_no),
-        ):
-            raise AgingError("通道状态已变化（可能刚被扫码上通道），请刷新后重试", 409)
+        with self.db.transaction() as connection:
+            removed = connection.execute(
+                "DELETE FROM aging_channels WHERE job_id = ? AND channel_no = ? AND status = 'IDLE' AND cycle_count = 0",
+                (job_id, channel_no),
+            ).rowcount
+            if not removed:
+                raise AgingError("通道状态已变化（可能刚被扫码上通道），请刷新后重试", 409)
+            self._sync_state(connection, [job_id])
         return self.get_job(job_id)
 
     def set_comm(self, job_id: str, channel_no: int, mapping: dict[str, Any]) -> dict[str, Any]:
@@ -943,12 +995,14 @@ class AgingManager:
         channel = self._ensure_idle(job_id, channel_no)
         if script_id is None or script_id == 0:
             # 校验和写入之间通道可能被并发启动：状态守卫 + rowcount 兜底 409
-            if not self.db.execute(
-                "UPDATE aging_channels SET script_id = NULL, script_name = NULL, script_version = NULL, "
-                "flow_json = '', comm_json = '{}' WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
-                (job_id, channel["channel_no"]),
-            ):
-                raise AgingError("通道正在运行，请先停止", 409)
+            with self.db.transaction() as connection:
+                if not connection.execute(
+                    "UPDATE aging_channels SET script_id = NULL, script_name = NULL, script_version = NULL, "
+                    "flow_json = '', comm_json = '{}' WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
+                    (job_id, channel["channel_no"]),
+                ).rowcount:
+                    raise AgingError("通道正在运行，请先停止", 409)
+                self._sync_state(connection, [job_id])
             return self.get_job(job_id)
         script = self.db.one("SELECT * FROM scripts WHERE id = ?", (script_id,))
         if script is None or not script["enabled"]:
@@ -957,12 +1011,14 @@ class AgingManager:
         # 设置时就校验并固化快照：之后这个流程被改/停用/删除都不影响已设置的通道，启动时也不再依赖它
         steps = extract_steps(definition)
         flow = {"steps": steps, "variables": _variables_of(definition)}
-        if not self.db.execute(
-            "UPDATE aging_channels SET script_id = ?, script_name = ?, script_version = ?, flow_json = ?, "
-            "comm_json = '{}' WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
-            (script["id"], script["name"], script["version"], json_dumps(flow), job_id, channel["channel_no"]),
-        ):
-            raise AgingError("通道正在运行，请先停止", 409)
+        with self.db.transaction() as connection:
+            if not connection.execute(
+                "UPDATE aging_channels SET script_id = ?, script_name = ?, script_version = ?, flow_json = ?, "
+                "comm_json = '{}' WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
+                (script["id"], script["name"], script["version"], json_dumps(flow), job_id, channel["channel_no"]),
+            ).rowcount:
+                raise AgingError("通道正在运行，请先停止", 409)
+            self._sync_state(connection, [job_id])
         return self.get_job(job_id)
 
     def bind_sn(self, job_id: str, channel_no: int, sn: str) -> dict[str, Any]:
@@ -995,18 +1051,21 @@ class AgingManager:
                 "UPDATE aging_channels SET sn = ? WHERE job_id = ? AND channel_no = ?",
                 (sn, job_id, channel["channel_no"]),
             )
+            self._sync_state(connection, [job_id])
         return self.get_job(job_id)
 
     def reset_channel(self, job_id: str, channel_no: int) -> dict[str, Any]:
         """清空通道：解绑 SN、统计清零、回到未开始（已记录的轮次不删）。"""
         channel = self._ensure_idle(job_id, channel_no)
-        self.db.execute(
-            "UPDATE aging_channels SET sn = NULL WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
-            (job_id, channel["channel_no"]),
-        )
-        # 校验和写入之间通道可能被并发启动（扫码上通道等）：守卫让写入清不动，按 rowcount 补 409
-        if not self.db.execute(_RESET_SQL, (job_id, channel["channel_no"])):
-            raise AgingError("通道正在运行，请先停止", 409)
+        with self.db.transaction() as connection:
+            connection.execute(
+                "UPDATE aging_channels SET sn = NULL WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
+                (job_id, channel["channel_no"]),
+            )
+            # 校验和写入之间通道可能被并发启动（扫码上通道等）：守卫让写入清不动，按 rowcount 补 409
+            if not connection.execute(_RESET_SQL, (job_id, channel["channel_no"])).rowcount:
+                raise AgingError("通道正在运行，请先停止", 409)
+            self._sync_state(connection, [job_id])
         return self.get_job(job_id)
 
     # ---------------------------------------------------------------- 启动 / 停止
@@ -1067,6 +1126,7 @@ class AgingManager:
                     "last_message = '正在启动通道进程…' WHERE job_id = ? AND channel_no = ?",
                     (sn, utc_now(), job["id"], number),
                 )
+                self._sync_state(connection, [job["id"]])
             # 登记放在事务提交之后、仍在锁内：事务回滚时不会留下幽灵登记，并发的检查又能看到它
             self._pending.append((job["id"], number, spec))
 

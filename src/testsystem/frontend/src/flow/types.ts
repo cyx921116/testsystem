@@ -34,6 +34,8 @@ export interface FlowNode {
   comm?: string;
   timeout_ms?: number;
   retries?: number;
+  /** 屏蔽：执行时跳过这个测试项（不跑动作、不计入判定），报告里显示 SKIP。 */
+  disabled?: boolean;
   actions?: Action[];
   // condition 节点
   condition?: Assertion;
@@ -101,6 +103,7 @@ export const actionLabels: Record<string, string> = {
   send: "仅发送",
   receive: "等待接收",
   execute: "设备操作",
+  read_signals: "读取设备信号",
   set: "设置变量",
   extract: "文本提数",
   assert: "结果断言",

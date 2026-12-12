@@ -1,0 +1,250 @@
+"""终端 → Hub 的 HTTP 客户端（urllib，无额外依赖）。
+
+- 只允许 http/https；拒绝跟随 3xx（防止 POST 被改写成无请求体的 GET）；
+- 统一 JSON 编解码、Bearer token、超时与错误分类；
+- 409 由调用方按“冲突”处理，其余非 2xx 视为失败并带出服务端 detail，便于页面显示。
+
+同一个客户端被推送、拉取、数据上行、心跳几个线程共用（每次请求各建一条连接，不共享连接状态）。
+token 可以是空的：还没接入的终端用它调 ``enroll`` 自助登记（见 hubsync/manager.py）。
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import http.client
+import json
+import shutil
+import ssl
+import tempfile
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import quote, urljoin
+
+from ..utils import json_dumps
+from ..version import APP_VERSION
+
+#: 单次 JSON 响应的读取上限（上行包最大 64 MB）
+MAX_BODY_BYTES = 64 * 1024 * 1024
+#: 长轮询最长挂起秒数（与 Hub 的上限一致）
+MAX_WAIT_S = 60.0
+#: 固件下载：每次从网络读多少、套接字超时放宽到多少（大文件在慢网络上要传很久）
+_DOWNLOAD_CHUNK = 1024 * 1024
+_DOWNLOAD_TIMEOUT_S = 60.0
+#: 清单没登记大小时的下载上限（与 Hub 的单文件上限一致）
+MAX_FIRMWARE_BYTES = 512 * 1024 * 1024
+
+
+class HubError(RuntimeError):
+    """Hub 客户端错误基类。"""
+
+
+class HubUnreachable(HubError):
+    """网络不通、超时、DNS 失败等：可以重试。"""
+
+
+class HubResponseError(HubError):
+    """Hub 返回了非 2xx：保留状态码与响应体，409 由调用方处理。"""
+
+    def __init__(self, status: int, message: str, payload: Any = None):
+        super().__init__(message)
+        self.status = status
+        self.payload = payload
+
+
+class FirmwareChecksumError(HubError):
+    """下载到的固件与清单对不上（sha256 或大小不一致）：不能用，等下一次重试。"""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """拒绝跟随重定向：urllib 跟随 301/302 时会把 POST 变成无请求体 GET。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, D102 - 与标准库签名一致
+        return None
+
+
+def _normalize_base(url: str) -> str:
+    """校验并规范化 Hub 地址：只允许 http/https，去掉末尾斜杠。"""
+    value = str(url or "").strip().rstrip("/")
+    if not value:
+        raise HubError("Hub 地址为空")
+    if not (value.startswith("http://") or value.startswith("https://")):
+        raise HubError("Hub 地址必须以 http:// 或 https:// 开头")
+    return value
+
+
+class HubClient:
+    """一个终端对 Hub 的最小客户端：握手、主数据推拉、数据上行、心跳、固件下载。"""
+
+    def __init__(self, base_url: str, token: str, *, timeout: float = 15.0, verify_tls: bool = True):
+        self.base_url = _normalize_base(base_url)
+        self.token = str(token or "").strip()
+        self.timeout = max(3.0, float(timeout))
+        self.verify_tls = bool(verify_tls)
+        self._opener = urllib.request.build_opener(_NoRedirect)
+        if self.base_url.startswith("https://") and not self.verify_tls:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            self._opener = urllib.request.build_opener(
+                _NoRedirect, urllib.request.HTTPSHandler(context=context)
+            )
+
+    def _open(self, request: urllib.request.Request, timeout: float) -> Any:
+        """发请求并返回打开的响应；网络错误抛 HubUnreachable，非 2xx 抛 HubResponseError。"""
+        try:
+            return self._opener.open(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            text = exc.read(1024 * 1024).decode("utf-8", errors="replace")
+            try:
+                body = json.loads(text) if text else None
+            except json.JSONDecodeError:
+                body = text
+            # FastAPI 的错误统一包在 {"detail": ...} 里；把内层 detail 作为 payload 交给调用方
+            payload = body.get("detail") if isinstance(body, dict) and "detail" in body else body
+            if isinstance(payload, dict):
+                message = payload.get("message") or json_dumps(payload)
+            else:
+                message = str(payload or exc.reason)
+            raise HubResponseError(exc.code, message, payload) from exc
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            raise HubUnreachable(f"连接 Hub 失败：{exc}") from exc
+
+    def _send(self, method: str, path: str, payload: Any = None) -> tuple[int, Any]:
+        """发一次请求，返回（状态码、解析后的响应体）；网络错误抛 HubUnreachable。"""
+        url = urljoin(f"{self.base_url}/", path.lstrip("/"))
+        body = None
+        headers = {"Accept": "application/json", "User-Agent": f"testsystem/{APP_VERSION}"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if payload is not None:
+            body = json_dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        with self._open(request, self.timeout) as response:
+            raw = response.read(MAX_BODY_BYTES)
+            text = raw.decode("utf-8", errors="replace")
+            return response.status, (json.loads(text) if text else None)
+
+    def request(self, method: str, path: str, payload: Any = None) -> Any:
+        """发请求并返回 JSON；非 2xx 抛 HubResponseError。"""
+        status, data = self._send(method, path, payload)
+        if status < 200 or status >= 300:
+            raise HubResponseError(status, f"Hub 返回 HTTP {status}", data)
+        return data
+
+    def with_timeout(self, timeout: float) -> HubClient:
+        """同一个连接配置、换一个套接字超时的客户端（长轮询这种要在服务端挂很久的请求用）。"""
+        client = copy.copy(self)
+        client.timeout = float(timeout)
+        return client
+
+    def handshake(self, device_id: str, station_code: str) -> dict[str, Any]:
+        """握手：返回 Hub 版本、站点、当前主数据 revision。"""
+        return self.request(
+            "POST",
+            "/api/v1/handshake",
+            {"device_id": device_id, "app_version": APP_VERSION, "station_code": station_code},
+        )
+
+    def enroll(self, device_id: str, station_code: str, code: str = "", name: str = "") -> dict[str, Any]:
+        """终端自助接入：不需要 token，凭接入码（服务端是开放接入时不用码）登记，返回这台终端的设备 token。
+
+        被拒时抛 ``HubResponseError``：``payload`` 是服务端的 ``{message, code, …}``，其中 ``code``
+        例如 ``station_taken``（工站编号已被另一台终端占用）。
+        """
+        return self.request(
+            "POST",
+            "/api/v1/enroll",
+            {
+                "station_code": station_code,
+                "device_id": device_id,
+                "code": str(code or ""),
+                "app_version": APP_VERSION,
+                "name": str(name or "")[:120],
+            },
+        )
+
+    def push_master(self, body: dict[str, Any]) -> dict[str, Any]:
+        """推送一条主数据变更；409 由调用方捕获。"""
+        return self.request("POST", "/api/v1/master/push", body)
+
+    def push_uplink_master(self, body: dict[str, Any]) -> dict[str, Any]:
+        """厂内 Hub 把主数据变更日志上报给云端汇总服务（站点权威写入，不做冲突判定）。"""
+        return self.request("POST", "/api/v1/uplink/master", body)
+
+    def pull_changes(self, since: int, limit: int = 200, wait: float = 0.0) -> dict[str, Any]:
+        """拉取 since 之后的主数据变更。
+
+        ``wait`` > 0 时是长轮询：没有新变更就在服务端挂起这么多秒（最长 60），期间有变更立即返回。
+        请求超时相应放宽到“挂起时间 + 10 秒”，否则长轮询自己会先超时。
+        """
+        wait = max(0.0, min(float(wait), MAX_WAIT_S))
+        return self.with_timeout(max(self.timeout, wait + 10.0)).request(
+            "GET", f"/api/v1/master/changes?since={int(since)}&limit={int(limit)}&wait={wait:g}"
+        )
+
+    def send_status(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """心跳：上报在测运行、老化、队列长度与已拉取到的主数据版本；返回服务端当前的主数据版本。"""
+        return self.request("POST", "/api/v1/status", payload)
+
+    def send_run(self, bundle: dict[str, Any]) -> dict[str, Any]:
+        """上传一个运行包。"""
+        return self.request("POST", "/api/v1/ingest/run", bundle)
+
+    def send_batch(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """上传一批执行数据（flash / aging / audit）。"""
+        return self.request("POST", f"/api/v1/ingest/{kind}", payload)
+
+    @contextmanager
+    def download_firmware(self, name: str, sha256: str, size: int) -> Iterator[Path]:
+        """把 Hub 上的一份固件下载到临时目录，校验通过后交出文件路径；用完自动清理临时目录。
+
+        边收边算哈希写进临时文件，收完核对 sha256 与大小都和清单一致。临时文件就用固件名命名，
+        调用方可以直接交给 ``flasher.register_firmware``（它按源文件名登记）。
+
+        网络错误抛 HubUnreachable，服务端拒绝抛 HubResponseError，校验不过抛 FirmwareChecksumError；
+        三种情况都会先清掉临时目录。
+        """
+        expected_sha = str(sha256 or "").strip().lower()
+        expected_size = max(0, int(size or 0))
+        folder = Path(tempfile.mkdtemp(prefix="testsystem-firmware-"))
+        try:
+            target = folder / str(name)
+            url = urljoin(f"{self.base_url}/", f"/api/v1/firmware/{quote(str(name), safe='')}/download")
+            request = urllib.request.Request(
+                url,
+                headers={
+                    "Accept": "application/octet-stream",
+                    "User-Agent": f"testsystem/{APP_VERSION}",
+                    **({"Authorization": f"Bearer {self.token}"} if self.token else {}),
+                },
+                method="GET",
+            )
+            digest = hashlib.sha256()
+            received = 0
+            limit = expected_size if expected_size > 0 else MAX_FIRMWARE_BYTES
+            with self._open(request, max(self.timeout, _DOWNLOAD_TIMEOUT_S)) as response:
+                with open(target, "wb") as handle:
+                    while True:
+                        chunk = response.read(_DOWNLOAD_CHUNK)
+                        if not chunk:
+                            break
+                        received += len(chunk)
+                        if received > limit:
+                            raise FirmwareChecksumError(
+                                f"固件 {name} 下载到的内容比清单登记的大（已超过 {limit} 字节）"
+                            )
+                        digest.update(chunk)
+                        handle.write(chunk)
+            actual = digest.hexdigest()
+            if received != expected_size or actual != expected_sha:
+                raise FirmwareChecksumError(
+                    f"固件 {name} 校验不一致：清单登记 {expected_size} 字节 / {expected_sha[:12]}…，"
+                    f"实际收到 {received} 字节 / {actual[:12]}…"
+                )
+            yield target
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)

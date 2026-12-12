@@ -6,6 +6,8 @@ export interface User {
   role: string;
   features?: string[];
   enabled?: boolean;
+  /** 能否删除：只有已停用的非内置账号可删（账号页据此显示“删除”） */
+  deletable?: boolean;
   updated_at?: string;
   /** 仅在登录响应里出现：这个账号还在用初始密码（顶栏提醒尽快修改） */
   default_password?: boolean;
@@ -18,7 +20,27 @@ export interface ScriptInfo {
   station_code: string;
   version: number;
   enabled: boolean;
-  definition: any;
+  /** 顶层测试项/节点数：列表摘要就带（流程库显示“N 项”） */
+  step_count?: number;
+  /** 完整定义：列表摘要不带（大流程库时列表接口只发元数据），GET /api/scripts/{id} 详情才有 */
+  definition?: any;
+  /** 以下是主服务端控制台上的流程才带的：草稿 / 发布状态与下发进度（终端上没有这些字段） */
+  /** 发布过至少一次 */
+  published?: boolean;
+  /** 服务端上有待发布的草稿 */
+  has_draft?: boolean;
+  /** 草稿起草之后正式版本被更新过（发布时要先确认覆盖） */
+  draft_outdated?: boolean;
+  /** 已下发到几台终端 */
+  distribution?: { total: number; synced: number };
+  site?: string;
+  /** 主数据版本号：终端拉取到的版本不小于它就算已下发 */
+  revision?: number;
+  /** draft = 还没发布过；pending = 有待发布的草稿；synced = 与正式版本一致 */
+  sync_state?: string;
+  /** 正式版本最近一次更新的时间 */
+  updated_at?: string;
+  draft?: { definition: unknown; saved_by: string; saved_at: string; base_revision: number; step_count: number } | null;
 }
 
 export interface MasterItem {
@@ -103,7 +125,7 @@ export interface ReportSummary {
   started_at?: string;
   finished_at: string;
   duration_ms: number;
-  summary: { passed: number; failed: number; total: number };
+  summary: { passed: number; failed: number; total: number; skipped?: number };
   /** 回收站：进了回收站的报告带删除时间与删除人 */
   deleted_at?: string | null;
   deleted_by?: string | null;
@@ -148,12 +170,20 @@ export interface RunItem {
   prints?: RunPrint[];
   path?: string;
   iteration?: number;
+  /** 流程里屏蔽的测试项：没有执行，status 为 SKIP。 */
+  skipped?: boolean;
 }
 
 export interface DebugState {
   paused: boolean;
   paused_at?: string;
   mode?: string;
+  /** 执行范围：breakpoint 断点单步（默认）/ only 只执行选中步骤 / from 从选中步骤开始往后跑 */
+  start_mode?: "breakpoint" | "only" | "from";
+  /** only/from 的目标测试节点 ID */
+  target?: string | null;
+  /** 目标是否已执行（only/from 用来判断是否真的走到了） */
+  target_done?: boolean;
   breakpoints?: string[];
   /** 最近一次变量快照：暂停时为该测试项执行前的变量，测试项执行后刷新为执行后的值 */
   variables?: Record<string, unknown>;
@@ -252,6 +282,37 @@ export interface ProtocolInfo {
   fields: ProtocolField[];
   config: Record<string, any>;
   summary: CommSummary;
+}
+
+/** 设备信号的取值来源：内置信号用 execute + path；自定义点表可用 request 或 execute + path/regex。 */
+export interface SignalSource {
+  kind: "request" | "execute";
+  /** execute 的设备操作名（如 status、diagnose、read_holding_registers）。 */
+  operation?: string;
+  /** request 的指令内容。 */
+  command?: string;
+  /** request 的发送格式：text / hex。 */
+  encoding?: "text" | "hex";
+  /** execute 的操作参数。 */
+  params?: Record<string, unknown>;
+  /** 取值路径（点路径，列表下标用数字）。 */
+  path?: string;
+  /** 取值正则（与 path 二选一）。 */
+  regex?: string;
+  /** 正则捕获组（0 = 整个匹配）。 */
+  group?: number;
+}
+
+/** 设备信号（内置 Carvera 信号或通讯项的自定义点表）。 */
+export interface SignalInfo {
+  key: string;
+  label: string;
+  group: string;
+  unit: string;
+  type: "auto" | "number" | "text";
+  description: string;
+  builtin: boolean;
+  source: SignalSource;
 }
 
 /** 通讯项摘要条目（流程编辑器用）：不含原始配置，避免带出密码。 */
@@ -419,7 +480,7 @@ export interface CarveraDiscoveredDevice {
 /** 手动控制连接状态（GET /api/manual/carvera/connection）；未连接时只有 connected=false。 */
 export interface CarveraConnection {
   connected: boolean;
-  transport?: "serial" | "tcp" | "simulator";
+  transport?: "serial" | "usb" | "tcp" | "simulator";
   port?: string;
   baudrate?: number;
   host?: string;
@@ -669,4 +730,80 @@ export interface MaintenanceResult {
 export interface LoginHints {
   quick_fill: boolean;
   accounts: { username: string; password: string; role: string; display_name: string }[];
+}
+
+/** 数据同步配置（token 与接入码不在接口里返回，只给 has_token / has_enroll_code）。 */
+export interface HubSyncConfig {
+  enabled: boolean;
+  url: string;
+  station_code: string;
+  interval_seconds: number;
+  timeout_seconds: number;
+  verify_tls: boolean;
+  has_token: boolean;
+  /** 是否填了接入码：终端凭它在主服务端上自助登记，换回自己的 token */
+  has_enroll_code: boolean;
+  /** 自动查找主服务端：没有地址、或填的地址连不上 5 分钟后，在局域网里找 */
+  discovery: boolean;
+  discovery_port: number;
+  /** 由配置文件 testsystem.conf 的 [hub] 段（或环境变量）预置的项：页面上锁定 */
+  managed: string[];
+}
+
+/** 数据同步状态：连接、游标、队列、冲突与错误数量。 */
+export interface HubSyncStatus {
+  config: HubSyncConfig;
+  device_id: string;
+  station_code: string;
+  hub_version: string;
+  site_code: string;
+  /** 记住的主服务端标识（自动查找时只认它）；上一次自助接入的时间 */
+  hub_id?: string;
+  enrolled_at?: string;
+  /** 正在局域网里找主服务端 */
+  discovering?: boolean;
+  master_cursor: number;
+  /** 服务端当前的主数据版本：比 master_cursor 大说明还有变更没拉到 */
+  latest_revision?: number;
+  last_success_at: string;
+  last_error: string;
+  oldest_pending: string | null;
+  pending: Record<string, number>;
+  pending_total: number;
+  /** 还没落到本机固件仓的固件（下载 / 校验 / 重试中） */
+  firmware_pending?: HubFirmwarePending[];
+  conflicts: number;
+  errors: number;
+}
+
+/** 一份还没到位的固件：主服务端释放了，本机还在下载、校验或等烧录任务结束后重试。 */
+export interface HubFirmwarePending {
+  name: string;
+  op: string;
+  version: string;
+  revision: number;
+  attempts: number;
+  next_attempt_at: string | null;
+  last_error: string;
+  updated_at: string;
+}
+
+/** 主数据冲突：本地与远端载荷都保留，页面选择放弃或另存副本。 */
+export interface SyncConflict {
+  id: number;
+  entity: "flow" | "product" | "station";
+  key: string;
+  local: Record<string, unknown>;
+  remote: Record<string, unknown>;
+  created_at: string;
+}
+
+/** 同步失败（例如远端流程校验不通过）。 */
+export interface SyncError {
+  id: number;
+  entity: string;
+  entity_key: string;
+  revision: number;
+  message: string;
+  created_at: string;
 }

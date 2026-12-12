@@ -1,5 +1,6 @@
 <script setup lang="ts">
 /** 属性检查器：大纲编辑器右侧详情面板，编辑选中节点/动作的全部属性。 */
+import { computed, ref, watch } from "vue";
 import { protocolLabels, protocolTypes } from "../lib/constants";
 import { actionLabels, nodeLabels } from "./types";
 import type { FlowDefinition, FlowNode, NodeType, Path } from "./types";
@@ -9,6 +10,7 @@ import AssertionFields from "./AssertionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
 import JsonField from "./JsonField.vue";
 import TypeAdder from "./TypeAdder.vue";
+import { actionSummary, actionTitle } from "./actionText";
 
 /** 右侧节点检查器：按节点类型渲染属性表单（测试项动作列表、条件分支、并行分支、循环、子流程）。 */
 const props = defineProps<{
@@ -43,14 +45,52 @@ function mutate(updater: (next: FlowNode) => void) {
 }
 
 function moveAction(index: number, direction: -1 | 1) {
+  const target = index + direction;
   mutate((next) => {
     const actions = next.actions!;
-    [actions[index + direction], actions[index]] = [actions[index], actions[index + direction]];
+    [actions[index], actions[target]] = [actions[target], actions[index]];
   });
+  activeAction.value = target;
 }
 
 function removeActionAt(index: number) {
   mutate((next) => { next.actions!.splice(index, 1); });
+  if (activeAction.value !== null && activeAction.value >= index) {
+    activeAction.value = activeAction.value > 0 ? activeAction.value - 1 : null;
+  }
+}
+
+// ---------- 动作折叠 / 任意位置插入 / 复制 ----------
+// 一个测试项可能有几十个动作：默认全部收起，点标题才展开一个 ActionFields，
+// 既好找字段也不会一次挂载几百个表单。切换节点时也回到全收起状态。
+const activeAction = ref<number | null>(null);
+const actionCount = computed(() => (props.node.actions || []).length);
+
+watch(() => props.path.join("."), () => {
+  activeAction.value = null;
+});
+watch(actionCount, (count) => {
+  if (activeAction.value !== null && activeAction.value >= count) activeAction.value = null;
+});
+
+function toggleAction(index: number) {
+  activeAction.value = activeAction.value === index ? null : index;
+}
+
+function insertActionAt(index: number, type: string) {
+  const actions = [...(props.node.actions || [])];
+  actions.splice(index, 0, createAction(type, props.node.protocol));
+  update({ actions });
+  activeAction.value = index;
+}
+
+function duplicateAction(index: number) {
+  const actions = [...(props.node.actions || [])];
+  const source = actions[index];
+  if (!source) return;
+  actions.splice(index + 1, 0, clone(source));
+  update({ actions });
+  activeAction.value = index + 1;
 }
 
 function moveBranch(index: number, direction: -1 | 1) {
@@ -111,6 +151,17 @@ function onProtocolChange(event: Event) {
     </label>
 
     <template v-if="node.type === 'test'">
+      <label class="pilot-checkbox pilot-disabled-toggle">
+        <input
+          type="checkbox"
+          :checked="node.disabled === true"
+          @change="update({ disabled: ($event.target as HTMLInputElement).checked })"
+        >
+        屏蔽此项测试（执行时跳过，不计入判定）
+      </label>
+      <p class="pilot-inspector-note pilot-disabled-note">
+        屏蔽后动作不执行、不占用通讯/烧录资源，报告里显示 SKIP；取消勾选即恢复。
+      </p>
       <label class="pilot-field">
         <span>通讯协议</span>
         <select :value="node.protocol" @change="onProtocolChange">
@@ -123,19 +174,33 @@ function onProtocolChange(event: Event) {
         <label class="pilot-field"><span>重试</span><input type="number" :value="node.retries" @input="update({ retries: Number(inputValue($event)) })"></label>
       </div>
       <div class="pilot-inspector-section">
-        <div class="pilot-section-title"><strong>执行动作</strong><span>从上到下依次执行</span></div>
-        <div v-for="(action, index) in node.actions || []" :key="index" class="pilot-action-editor">
-          <div class="pilot-action-toolbar">
-            <span><i>{{ index + 1 }}</i>{{ actionLabels[action.type] }}</span>
-            <div>
-              <button type="button" title="上移动作" :disabled="index === 0" @click="moveAction(index, -1)">↑</button>
-              <button type="button" title="下移动作" :disabled="index === node.actions!.length - 1" @click="moveAction(index, 1)">↓</button>
-              <button type="button" title="删除动作" @click="removeActionAt(index)">×</button>
-            </div>
+        <div class="pilot-section-title"><strong>执行动作</strong><span>点标题展开字段 · 行间 ＋ 可插入</span></div>
+        <div v-if="!(node.actions || []).length" class="pilot-action-empty">还没有动作，点下方按钮添加。</div>
+        <template v-for="(action, index) in node.actions || []" :key="index">
+          <div class="pilot-action-insert">
+            <TypeAdder :options="actionLabels" label="＋" compact title="在此插入动作" @add="(type) => insertActionAt(index, type)" />
           </div>
-          <ActionFields :action="action" :protocol="node.protocol" @change="(updated) => mutate((next) => { next.actions![index] = updated; })" />
+          <div class="pilot-action-editor" :class="{ expanded: activeAction === index }">
+            <div class="pilot-action-toolbar" :title="activeAction === index ? '收起字段' : '展开字段'" @click="toggleAction(index)">
+              <span class="pilot-action-summary">
+                <i>{{ index + 1 }}</i>
+                <span class="pilot-action-caret">{{ activeAction === index ? "▾" : "▸" }}</span>
+                <strong>{{ actionTitle(action) }}</strong>
+                <small>{{ actionSummary(action) }}</small>
+              </span>
+              <div @click.stop>
+                <button type="button" title="上移动作" :disabled="index === 0" @click="moveAction(index, -1)">↑</button>
+                <button type="button" title="下移动作" :disabled="index === node.actions!.length - 1" @click="moveAction(index, 1)">↓</button>
+                <button type="button" title="复制动作" @click="duplicateAction(index)">⧉</button>
+                <button type="button" title="删除动作" @click="removeActionAt(index)">×</button>
+              </div>
+            </div>
+            <ActionFields v-if="activeAction === index" :action="action" :protocol="node.protocol" :comm="node.comm" @change="(updated) => mutate((next) => { next.actions![index] = updated; })" />
+          </div>
+        </template>
+        <div class="pilot-action-insert end">
+          <TypeAdder :options="actionLabels" label="＋ 添加动作" @add="(type) => insertActionAt((node.actions || []).length, type)" />
         </div>
-        <TypeAdder :options="actionLabels" label="+ 添加动作" @add="(type) => update({ actions: [...(node.actions || []), createAction(type, node.protocol)] })" />
         <p class="pilot-inspector-note">先采集数据，再添加断言。动作结果用变量连接，无需手工编写编码或执行代码。</p>
       </div>
     </template>
@@ -216,7 +281,7 @@ function onProtocolChange(event: Event) {
       <span>当前子任务显示名称</span>
       <input :value="definition.subflows?.[currentFlow]?.name" @input="onSubflowNameInput">
     </label>
-    <button v-if="node.type === 'test'" type="button" class="pilot-duplicate-button" @click="emit('duplicate')">复制此测试项</button>
+    <button type="button" class="pilot-duplicate-button" @click="emit('duplicate')">复制此节点（含分支内容）</button>
     <button type="button" class="pilot-delete-button" @click="emit('delete')">删除此节点</button>
   </div>
 </template>
@@ -235,6 +300,11 @@ function onProtocolChange(event: Event) {
 .pilot-field input:focus, .pilot-field select:focus, .pilot-field textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
 .pilot-field textarea { font-family: var(--mono); font-size: 12px; line-height: 1.5; }
 .pilot-field textarea.invalid, .pilot-field input.invalid { border-color: var(--fail); background: var(--fail-soft); }
+/* 变量下拉：输入框右侧浮一个「＋变量」，不占纵向空间；文本框留出按钮宽度 */
+.pilot-token-wrap { position: relative; display: block; }
+.pilot-token-wrap > input, .pilot-token-wrap > textarea { padding-right: 68px; }
+.pilot-token-wrap > .variable-picker-trigger { position: absolute; right: 4px; top: 4px; z-index: 1; }
+.pilot-token-wrap > textarea + .variable-picker-trigger { top: 4px; }
 .pilot-field-hint { display: block; margin-top: 4px; color: var(--text-3); font-size: 10.5px; font-weight: 400; line-height: 1.5; }
 .pilot-field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .pilot-inspector-section { padding-top: 12px; margin-top: 13px; border-top: 1px dashed var(--border); }
@@ -246,9 +316,23 @@ function onProtocolChange(event: Event) {
 .pilot-duplicate-button { width: 100%; margin-top: 12px; padding: 8px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface-2); font-size: 11.5px; }
 .pilot-duplicate-button:hover { background: var(--primary-soft); }
 .pilot-action-editor { margin-bottom: 9px; padding: 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2); }
-.pilot-action-toolbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; }
-.pilot-action-toolbar > span { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; }
-.pilot-action-toolbar > span i { display: grid; place-items: center; width: 19px; height: 19px; border-radius: 5px; color: var(--primary-strong); background: var(--primary-soft); font-size: 10.5px; font-style: normal; }
+.pilot-action-editor.expanded { background: var(--surface-2); }
+.pilot-action-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 9px; cursor: pointer; }
+.pilot-action-editor:not(.expanded) .pilot-action-toolbar { margin-bottom: 0; }
+.pilot-action-toolbar > span { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 12px; font-weight: 700; }
+.pilot-action-toolbar > span i { flex: none; display: grid; place-items: center; width: 19px; height: 19px; border-radius: 5px; color: var(--primary-strong); background: var(--primary-soft); font-size: 10.5px; font-style: normal; }
+.pilot-action-caret { flex: none; color: var(--text-3); font-size: 9px; }
+.pilot-action-summary strong { flex: none; font-size: 12px; }
+.pilot-action-summary small { min-width: 0; overflow: hidden; color: var(--text-3); font-size: 10.5px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+/* 动作之间的插入线：3px 细条，＋ 浮在边界上，悬停相邻卡片时出现 */
+.pilot-action-insert { position: relative; z-index: 2; height: 3px; }
+.pilot-action-insert.end { height: auto; padding: 6px 0 2px 14px; }
+.pilot-action-insert:not(.end) > .type-adder { position: absolute; left: 14px; top: -4px; opacity: 0; pointer-events: none; }
+.pilot-action-insert:not(.end)::before { content: ""; position: absolute; left: 32px; right: 2px; top: 1px; height: 1px; background: var(--border); opacity: .3; }
+.pilot-action-editor:hover + .pilot-action-insert > .type-adder,
+.pilot-action-insert:hover > .type-adder { opacity: 1; pointer-events: auto; }
+.pilot-action-insert:hover::before { background: var(--primary); opacity: 1; }
+.pilot-action-empty { padding: 6px 8px; color: var(--text-3); font-size: 11px; }
 .pilot-action-toolbar button { width: 23px; height: 23px; margin-left: 3px; padding: 0; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-3); color: var(--text-2); }
 .pilot-action-toolbar button:disabled { opacity: .3; }
 .pilot-section-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
@@ -270,6 +354,10 @@ function onProtocolChange(event: Event) {
 .pilot-control-branch span { color: var(--text-3); font-size: 10.5px; }
 .pilot-checkbox { display: flex; align-items: center; gap: 7px; margin: 12px 0; color: var(--text-2); font-size: 12px; }
 .pilot-checkbox input { width: 15px; height: 15px; accent-color: var(--primary); }
+/* 屏蔽开关：虚线框强调“这是流程级开关”，勾选后该项执行时跳过 */
+.pilot-disabled-toggle { margin: 2px 0 7px; padding: 8px 9px; border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--surface-3); cursor: pointer; }
+.pilot-disabled-toggle input { accent-color: var(--warning); }
+.pilot-disabled-note { margin-bottom: 10px; }
 .pilot-inspector-note { padding: 9px; color: var(--text-2); background: var(--surface-3); border-radius: 6px; font-size: 10.5px; line-height: 1.6; overflow-wrap: anywhere; }
 .pilot-inspector-note code { font-size: 10px; }
 .local-pick-wrap { display: flex; gap: 6px; }

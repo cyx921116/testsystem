@@ -130,7 +130,7 @@ def test_engineer_role_and_feature_assignment(isolated_api: Database) -> None:
     })
     assert created.status_code == 201, created.text
     assert set(created.json()["features"]) == {
-        "production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash",
+        "production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash", "sync",
     }
 
     engineer = TestClient(app_module.app)
@@ -278,6 +278,101 @@ def test_service_restart_invalidates_all_sessions(isolated_api: Database) -> Non
     # 重新登录后签发的新 Cookie 正常工作
     login(client, "admin", "admin123")
     assert client.get("/api/auth/me").status_code == 200
+
+
+def test_delete_account_rules_and_audit(isolated_api: Database) -> None:
+    """删除账号：只能删已停用的，内置默认账号只能停用，仅管理员可删；操作日志记“删除账号”。"""
+    admin = TestClient(app_module.app)
+    login(admin, "admin", "admin123")
+    for username, role in (("leaver", "engineer"), ("spare_admin", "admin")):
+        created = admin.post("/api/auth/users", json={
+            "username": username, "display_name": username, "role": role, "password": "account-pw-123",
+        })
+        assert created.status_code == 201, created.text
+        assert created.json()["deletable"] is False
+
+    # 启用中的账号不能删（包括自己），不存在的 404
+    assert admin.delete("/api/auth/users/leaver").json()["detail"] == "启用中的账号不能删除，请先停用"
+    assert admin.delete("/api/auth/users/admin").status_code == 422
+    assert admin.delete("/api/auth/users/nobody").status_code == 404
+
+    assert admin.put("/api/auth/users/leaver/enabled", json={"enabled": False}).json()["deletable"] is True
+    # 非管理员不能删
+    operator = TestClient(app_module.app)
+    login(operator, "operator", "operator123")
+    assert operator.delete("/api/auth/users/leaver").status_code == 403
+
+    deleted = admin.delete("/api/auth/users/leaver")
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json() == {"message": "账号已删除", "username": "leaver"}
+    assert [user["username"] for user in admin.get("/api/auth/users").json() if user["username"] == "leaver"] == []
+    assert isolated_api.one("SELECT COUNT(*) AS count FROM users WHERE username = 'leaver'")["count"] == 0
+    # 删除后登不上，重复删除 404
+    assert TestClient(app_module.app).post(
+        "/api/auth/login", json={"username": "leaver", "password": "account-pw-123"},
+    ).status_code == 401
+    assert admin.delete("/api/auth/users/leaver").status_code == 404
+
+    # 删掉一个已停用的管理员不影响“至少保留一个可用管理员”
+    assert admin.put("/api/auth/users/spare_admin/enabled", json={"enabled": False}).status_code == 200
+    assert admin.delete("/api/auth/users/spare_admin").status_code == 200
+    assert admin.get("/api/auth/me").status_code == 200
+    enabled_admins = isolated_api.one("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND enabled = 1")["count"]
+    assert enabled_admins == 1
+
+    # 内置默认账号即使停用也不能删：缺失时下次启动会按初始密码重建
+    disabled_default = admin.put("/api/auth/users/operator/enabled", json={"enabled": False})
+    assert disabled_default.status_code == 200
+    assert disabled_default.json()["deletable"] is False
+    refused = admin.delete("/api/auth/users/operator")
+    assert refused.status_code == 422
+    assert refused.json()["detail"] == "内置默认账号不能删除，只能停用"
+
+    logs = admin.get("/api/audit-logs?limit=200").json()["items"]
+    assert [item["target"] for item in logs if item["action"] == "删除账号" and item["success"]] == ["spare_admin", "leaver"]
+    # 认证路由是 include_router 挂进来的：操作名要按路由模板解析，不能落成原始路径
+    assert {item["action"] for item in logs if item["target"] == "leaver"} >= {"创建账号", "启用/停用账号", "删除账号"}
+
+
+def test_recreated_account_does_not_revive_old_cookie(isolated_api: Database) -> None:
+    """停用 → 删除 → 同名重建：停用前签发的旧 Cookie 不能借着新账号重新生效。
+
+    新账号的会话版本号接着被删账号往下数；从 1 重新开始的话，旧 Cookie 里的版本号恰好对得上。
+    """
+    admin = TestClient(app_module.app)
+    login(admin, "admin", "admin123")
+    created = admin.post("/api/auth/users", json={
+        "username": "leaver", "display_name": "离职员工", "role": "engineer", "password": "leaver12345",
+    })
+    assert created.status_code == 201, created.text
+
+    leaver = TestClient(app_module.app)
+    login(leaver, "leaver", "leaver12345")
+    stale = TestClient(app_module.app)
+    stale.cookies.set("pilot_session", leaver.cookies.get("pilot_session"))
+    assert stale.get("/api/auth/me").status_code == 200
+
+    assert admin.put("/api/auth/users/leaver/enabled", json={"enabled": False}).status_code == 200
+    assert stale.get("/api/auth/me").status_code == 401
+    assert admin.delete("/api/auth/users/leaver").status_code == 200
+    rebuilt = admin.post("/api/auth/users", json={
+        "username": "leaver", "display_name": "新员工", "role": "operator", "password": "newpass12345",
+    })
+    assert rebuilt.status_code == 201, rebuilt.text
+
+    assert stale.get("/api/auth/me").status_code == 401
+    newcomer = TestClient(app_module.app)
+    login(newcomer, "leaver", "newpass12345")
+    assert newcomer.get("/api/auth/me").json()["user"]["display_name"] == "新员工"
+    # 重建记录用掉即清；新账号的版本号比被删账号用过的大，从没用过的用户名仍从版本 1 开始
+    version = isolated_api.one("SELECT session_version FROM users WHERE username = 'leaver'")["session_version"]
+    assert version == 3
+    assert isolated_api.setting("auth_deleted_sessions") == {}
+    other = admin.post("/api/auth/users", json={
+        "username": "fresh", "display_name": "新账号", "role": "operator", "password": "freshpass123",
+    })
+    assert other.status_code == 201, other.text
+    assert isolated_api.one("SELECT session_version FROM users WHERE username = 'fresh'")["session_version"] == 1
 
 
 def test_login_hints_only_while_default_password(isolated_api: Database) -> None:

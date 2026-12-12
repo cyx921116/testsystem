@@ -6,31 +6,39 @@
  * 每次编辑只做一遍 O(n) 行扁平化遍历（无整树拷贝、无自动布局），大流程下每键流畅。
  * v1（步骤式）草稿可直接编辑且保持 v1——只有引入控制节点时才升级为 v2。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import Inspector from "./Inspector.vue";
+import OutlineActionList from "./OutlineActionList.vue";
+import TypeAdder from "./TypeAdder.vue";
 import { protocolLabel } from "../lib/constants";
 import { commItems } from "../stores/commItems";
 import { confirmDialog } from "../stores/confirm";
+import { modalStack } from "../stores/modals";
 import { toast } from "../stores/toast";
 import {
   clone,
+  collectNodeEntries,
   createId,
   createNode,
   currentStepsPath,
+  duplicateFlowNode,
   findSubflowReferences,
   getAt,
   insertNode,
   moveNode,
   normalizeDefinition,
+  pathId,
   pathKey,
   removeNode,
   reorderSequence,
   updateNode,
 } from "./model";
+import type { NodeEntry } from "./model";
 import type { FlowDefinition, FlowNode as AstNode, NodeType, Path } from "./types";
 import { nodeLabels } from "./types";
 import { actionSummary, actionTitle } from "./actionText";
 import { outlineCollapsed as collapsed, outlineExpandedSteps as expandedSteps } from "./outlineState";
+import { openTypeMenu } from "./typeMenu";
 
 const props = defineProps<{ draft: any; flowKey?: number | null }>();
 const emit = defineEmits<{ change: [draft: any] }>();
@@ -43,6 +51,8 @@ const isV1 = computed(() => Number(props.draft?.schema_version || 1) === 1);
 
 // ---------- 添加节点菜单（一个「＋ 添加节点」下拉，替代「类型下拉 + 按钮」两个控件） ----------
 const addMenuOpen = ref(false);
+/** 键盘快捷键帮助浮层（工具行里的「⌨」按钮）。 */
+const shortcutsOpen = ref(false);
 const addMenuHints: Record<NodeType, string> = {
   test: "一次请求/动作 + 判定",
   condition: "TRUE / FALSE 两个分支",
@@ -51,14 +61,23 @@ const addMenuHints: Record<NodeType, string> = {
   subflow: "复用另一段流程",
 };
 
-function closeAddMenu() {
+function closeToolbarMenus() {
   addMenuOpen.value = false;
+  shortcutsOpen.value = false;
 }
-onMounted(() => document.addEventListener("click", closeAddMenu));
-onBeforeUnmount(() => document.removeEventListener("click", closeAddMenu));
+onMounted(() => {
+  document.addEventListener("click", closeToolbarMenus);
+  document.addEventListener("keydown", onKeydown);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener("click", closeToolbarMenus);
+  document.removeEventListener("keydown", onKeydown);
+});
 
 // ---------- 当前编辑的流程（主流程或某个子任务） ----------
 const currentFlow = ref("main");
+// 变量下拉据此收集当前子任务里的流程变量与已读取信号（主流程/子任务作用域不同）
+provide("flowScope", currentFlow);
 const subflowError = ref("");
 
 const rootStepsPath = computed<Path>(() => currentStepsPath(currentFlow.value));
@@ -84,6 +103,9 @@ watch(() => props.flowKey, () => {
   expandedSteps.value = new Set();
   selectedPath.value = null;
   subflowError.value = "";
+  searchQuery.value = "";
+  renamingPath.value = null;
+  closeToolbarMenus();
 });
 
 /** 结构性操作（删除/移动/复制/拖放）后选中与折叠状态的下标都失效：
@@ -132,7 +154,18 @@ interface OutlineGroupRow {
   tone: ChildGroup["tone"];
 }
 
-type OutlineRow = OutlineNodeRow | OutlineGroupRow;
+/** 行间插入线：任意序列边界都能插入节点（含空序列与组内）。 */
+interface OutlineInsertRow {
+  kind: "insert";
+  key: string;
+  /** 插入目标序列的路径 */
+  sequencePath: Path;
+  /** 插入到该序列的下标 */
+  index: number;
+  depth: number;
+}
+
+type OutlineRow = OutlineNodeRow | OutlineGroupRow | OutlineInsertRow;
 
 /** 容器节点的子组：条件的 TRUE/FALSE、并行的各分支、循环体。 */
 function childGroups(node: AstNode, path: Path): ChildGroup[] {
@@ -158,13 +191,12 @@ function childGroups(node: AstNode, path: Path): ChildGroup[] {
 }
 
 function toggleCollapse(row: OutlineRow) {
+  if (row.kind !== "node") return;
   const next = new Set(collapsed.value);
   if (next.has(row.key)) next.delete(row.key);
   else next.add(row.key);
   collapsed.value = next;
 }
-
-const hasContainers = computed(() => visibleRows.value.some((row) => row.kind === "node" && row.expandable));
 
 // ---------- v1 步骤列表：动作明细就地展开（步骤式流程没有容器，展开/收起作用在这里） ----------
 
@@ -173,6 +205,7 @@ function hasActions(node: AstNode): boolean {
 }
 
 function toggleStepActions(row: OutlineRow) {
+  if (row.kind !== "node") return;
   const next = new Set(expandedSteps.value);
   if (next.has(row.key)) next.delete(row.key);
   else next.add(row.key);
@@ -181,19 +214,26 @@ function toggleStepActions(row: OutlineRow) {
 
 /** 一条动作的一行摘要（步骤列表展开后每行显示：类型 + 关键参数）。 */
 
-/** 展开/收起对有内容可折叠的流程才有意义：v1 看步骤的动作明细，v2 看容器节点。 */
-const canFold = computed(() => (isV1.value
-  ? (visibleRows.value as OutlineNodeRow[]).some((row) => row.kind === "node" && hasActions(row.node))
-  : hasContainers.value));
+/** 展开/收起对有内容可折叠的流程才有意义：v1 看步骤的动作明细，v2 看容器节点与测试项动作。 */
+const canFold = computed(() => (visibleRows.value as OutlineNodeRow[]).some((row) => {
+  if (row.kind !== "node") return false;
+  if (isV1.value) return hasActions(row.node);
+  return row.expandable || (row.type === "test" && hasActions(row.node));
+}));
 
 function expandAll() {
+  const rows = visibleRows.value as OutlineNodeRow[];
   if (isV1.value) {
-    expandedSteps.value = new Set((visibleRows.value as OutlineNodeRow[])
+    expandedSteps.value = new Set(rows
       .filter((row) => row.kind === "node" && hasActions(row.node))
       .map((row) => row.key));
     return;
   }
   collapsed.value = new Set();
+  // v2 的测试项也能展开动作明细：一次把容器与测试项都展开
+  expandedSteps.value = new Set(rows
+    .filter((row) => row.kind === "node" && row.type === "test" && hasActions(row.node))
+    .map((row) => row.key));
 }
 
 function collapseAll() {
@@ -201,6 +241,7 @@ function collapseAll() {
     expandedSteps.value = new Set();
     return;
   }
+  expandedSteps.value = new Set();
   const next = new Set<string>();
   function collect(sequence: AstNode[], sequencePath: Path) {
     (sequence || []).forEach((node, index) => {
@@ -215,30 +256,38 @@ function collapseAll() {
 
 const visibleRows = computed<OutlineRow[]>(() => {
   const rows: OutlineRow[] = [];
+  function insertRow(sequencePath: Path, index: number, depth: number): OutlineInsertRow {
+    return { kind: "insert", key: `insert:${pathKey(sequencePath)}:${index}`, sequencePath, index, depth };
+  }
   function walk(sequence: AstNode[], sequencePath: Path, depth: number, groupLabel?: string, groupTone?: ChildGroup["tone"]) {
-    (sequence || []).forEach((node, index) => {
+    const list = sequence || [];
+    // 序列最前面（含空序列）也有一个插入点：可以在第一项之前插入
+    rows.push(insertRow(sequencePath, 0, depth));
+    list.forEach((node, index) => {
       const path = [...sequencePath, index];
       const type = (node.type || "test") as NodeType;
       const key = pathKey(path);
       const groups = childGroups(node, path);
       const expanded = groups.length > 0 && !collapsed.value.has(key);
       rows.push({ kind: "node", key, path, node, type, depth, expandable: groups.length > 0, expanded, groupLabel, groupTone });
-      if (!expanded) return;
-      for (const group of groups) {
-        rows.push({
-          kind: "group",
-          key: `${key}>${pathKey(group.stepsPath)}`,
-          path,
-          stepsPath: group.stepsPath,
-          type: "group",
-          depth: depth + 1,
-          label: group.label,
-          count: (group.steps || []).length,
-          tone: group.tone,
-        });
-        walk(group.steps, group.stepsPath, depth + 1);
+      if (expanded) {
+        for (const group of groups) {
+          rows.push({
+            kind: "group",
+            key: `${key}>${pathKey(group.stepsPath)}`,
+            path,
+            stepsPath: group.stepsPath,
+            type: "group",
+            depth: depth + 1,
+            label: group.label,
+            count: (group.steps || []).length,
+            tone: group.tone,
+          });
+          walk(group.steps, group.stepsPath, depth + 1);
+        }
       }
-
+      // 每一项后面都是一个插入点：插到这项之后（容器展开时在它最后一个子组之后）
+      rows.push(insertRow(sequencePath, index + 1, depth));
     });
   }
   // 步骤/子任务结构异常（JSON 手改坏了）时不要整页崩：按空序列处理，用户仍能切回 JSON 修
@@ -252,6 +301,9 @@ const visibleRows = computed<OutlineRow[]>(() => {
   walk(root, rootStepsPath.value, 0);
   return rows;
 });
+
+/** 当前流程是否已有节点（空流程只剩插入线，空状态提示按它显示）。 */
+const hasNodes = computed(() => visibleRows.value.some((row) => row.kind === "node"));
 
 // ---------- 摘要与操作 ----------
 
@@ -272,10 +324,12 @@ function summaryOf(node: AstNode, type: NodeType): string {
 }
 
 function isFirstSibling(row: OutlineRow): boolean {
+  if (row.kind !== "node") return true;
   return Number(row.path[row.path.length - 1]) === 0;
 }
 
 function isLastSibling(row: OutlineRow): boolean {
+  if (row.kind !== "node") return true;
   try {
     const sequence = getAt<AstNode[]>(props.draft, row.path.slice(0, -1));
     return Number(row.path[row.path.length - 1]) === sequence.length - 1;
@@ -285,6 +339,7 @@ function isLastSibling(row: OutlineRow): boolean {
 }
 
 function moveSibling(row: OutlineRow, direction: -1 | 1) {
+  if (row.kind !== "node") return;
   const sequencePath = row.path.slice(0, -1);
   const index = Number(row.path[row.path.length - 1]);
   const sequence = getAt<AstNode[]>(props.draft, sequencePath);
@@ -294,33 +349,53 @@ function moveSibling(row: OutlineRow, direction: -1 | 1) {
   [order[index], order[target]] = [order[target], order[index]];
   emitChange(reorderSequence(props.draft, sequencePath, order));
   resetSelectionAfterRestructure();
+  // 移动后选中跟着节点走：连续按 Alt+↑/↓ 可以一路移动，不用重新点选
+  selectedPath.value = [...sequencePath, target];
 }
 
 function removeAt(path: Path) {
+  const sequencePath = path.slice(0, -1);
+  const index = Number(path[path.length - 1]);
+  let remaining = 0;
+  let nextIndex = 0;
+  try {
+    const sequence = getAt<AstNode[]>(props.draft, sequencePath);
+    remaining = Math.max(0, sequence.length - 1);
+    nextIndex = index < sequence.length - 1 ? index : Math.max(0, index - 1);
+  } catch {
+    remaining = 0;
+  }
   emitChange(removeNode(props.draft, path));
   resetSelectionAfterRestructure();
+  // 删除后选中原位置的下一个节点（删的是最后一个就选前一个）：可以连续按 Delete 清理
+  if (remaining > 0) selectedPath.value = [...sequencePath, Math.min(nextIndex, remaining - 1)];
 }
 
-/** 复制测试项（新 ID + “副本”名称），插到原节点之后。 */
+/** 复制节点（递归重生成内部 ID），插到原节点之后；容器节点也能整体复制。 */
 function duplicateAt(path: Path) {
   const original = getAt<AstNode>(props.draft, path);
-  if ((original.type || "test") !== "test") return;
   const sequencePath = path.slice(0, -1);
   const index = Number(path[path.length - 1]) + 1;
-  const copy = { ...clone(original), id: createId("test"), name: `${original.name} 副本` } as AstNode;
+  const copy = duplicateFlowNode(original);
   emitChange(insertNode(props.draft, sequencePath, index, copy));
   // 插入点后面的容器下标都变了：折叠状态先清掉，选中落到副本上
   resetSelectionAfterRestructure();
   selectedPath.value = [...sequencePath, index];
 }
 
-/** 添加节点：v1 草稿引入控制节点时升级为 v2；首个子流程节点自动补一个示例子任务。 */
-function addNodeAt(type: NodeType, sequencePath: Path, index?: number) {
+/** 添加节点：v1 草稿引入控制节点时升级为 v2；首个子流程节点自动补一个示例子任务。
+ *  index 省略时追加到序列末尾；autoRename 用于行间插入 / 键盘插入后直接改名。 */
+function addNodeAt(type: NodeType, sequencePath: Path, index?: number, autoRename = false) {
   let base: FlowDefinition = props.draft;
   if (type !== "test" && Number(base.schema_version || 1) === 1) {
     base = normalizeDefinition(base);
   }
-  const sequence = getAt<AstNode[]>(base, sequencePath);
+  let sequence: AstNode[] = [];
+  try {
+    sequence = getAt<AstNode[]>(base, sequencePath);
+  } catch {
+    sequence = [];
+  }
   const target = index ?? sequence.length;
   let node = createNode(type);
   if (type === "subflow" && !Object.keys(base.subflows || {}).length) {
@@ -331,6 +406,197 @@ function addNodeAt(type: NodeType, sequencePath: Path, index?: number) {
   // 插入点后面的容器下标都变了：折叠状态清掉，选中落到新节点
   resetSelectionAfterRestructure();
   selectedPath.value = [...sequencePath, target];
+  if (autoRename && type === "test") {
+    nextTick(() => beginRenameAt([...sequencePath, target], node.name));
+  }
+}
+
+// ---------- 就地重命名 ----------
+
+const renamingPath = ref<Path | null>(null);
+const renameDraft = ref("");
+
+function beginRenameAt(path: Path, name: string) {
+  renamingPath.value = [...path];
+  renameDraft.value = name || "";
+  nextTick(() => {
+    const input = document.getElementById("outline-rename") as HTMLInputElement | null;
+    input?.focus();
+    input?.select();
+  });
+}
+
+function beginRename(row: OutlineRow) {
+  if (row.kind !== "node") return;
+  beginRenameAt(row.path, row.node.name || "");
+}
+
+function commitRename() {
+  const path = renamingPath.value;
+  if (!path) return;
+  const name = renameDraft.value.trim();
+  renamingPath.value = null;
+  if (!name) return;
+  emitChange(updateNode(props.draft, path, (node) => ({ ...node, name })));
+}
+
+function cancelRename() {
+  renamingPath.value = null;
+}
+
+// ---------- 搜索跳转：长流程里按名称 / 动作内容定位节点 ----------
+
+const searchQuery = ref("");
+
+function searchTextOf(node: AstNode): string {
+  const type = (node.type || "test") as NodeType;
+  const condition = node.condition;
+  const parts = [
+    node.name || "",
+    nodeLabels[type] || "",
+    type === "subflow" ? String(node.subflow || "") : "",
+    condition ? [condition.actual, condition.operator, condition.expected].map((value) => value === undefined ? "" : String(value)).join(" ") : "",
+    ...(node.actions || []).map((action) => `${actionTitle(action)} ${actionSummary(action)}`),
+  ];
+  return parts.join(" ").toLowerCase();
+}
+
+const searchMatches = computed<NodeEntry[]>(() => {
+  const query = searchQuery.value.trim().toLowerCase();
+  if (!query) return [];
+  return collectNodeEntries(
+    props.draft,
+    rootStepsPath.value,
+    currentFlow.value === "main" ? "主流程" : "子任务",
+  ).filter((entry) => searchTextOf(entry.node).includes(query));
+});
+
+const searchPreview = computed(() => searchMatches.value.slice(0, 12));
+
+/** 搜索结果的第二行：名称命中显示位置，动作命中显示那条动作。 */
+function searchHint(entry: NodeEntry): string {
+  const query = searchQuery.value.trim().toLowerCase();
+  if ((entry.node.name || "").toLowerCase().includes(query)) return entry.scope;
+  const action = (entry.node.actions || []).find((item) => `${actionTitle(item)} ${actionSummary(item)}`.toLowerCase().includes(query));
+  if (action) return `动作：${actionTitle(action)} · ${actionSummary(action)}`;
+  if (entry.node.type === "condition") return "条件判断";
+  if (entry.node.type === "subflow") return `子任务：${entry.node.subflow || "?"}`;
+  return entry.scope;
+}
+
+function jumpTo(entry?: NodeEntry) {
+  if (!entry) return;
+  // 匹配点可能藏在折叠的容器里：先全部展开，再滚动到节点
+  collapsed.value = new Set();
+  if ((entry.node.actions || []).length) {
+    expandedSteps.value = new Set([...expandedSteps.value, pathKey(entry.path)]);
+  }
+  selectedPath.value = entry.path;
+  searchQuery.value = "";
+  nextTick(() => document.getElementById(pathId(entry.path))?.scrollIntoView({ block: "center" }));
+}
+
+function onSearchKeydown(event: KeyboardEvent) {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    jumpTo(searchPreview.value[0]);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    searchQuery.value = "";
+  }
+}
+
+// ---------- 选中行与键盘快捷键 ----------
+
+const selectedRow = computed<OutlineNodeRow | null>(() => {
+  if (!selectedPath.value) return null;
+  return (visibleRows.value as OutlineRow[])
+    .find((row): row is OutlineNodeRow => row.kind === "node" && row.key === selectedKey.value) || null;
+});
+
+function moveSelection(direction: -1 | 1) {
+  const rows = (visibleRows.value as OutlineRow[]).filter((row): row is OutlineNodeRow => row.kind === "node");
+  const index = rows.findIndex((row) => row.key === selectedKey.value);
+  const target = rows[index + direction];
+  if (!target) return;
+  selectedPath.value = target.path;
+  nextTick(() => document.getElementById(pathId(target.path))?.scrollIntoView({ block: "nearest" }));
+}
+
+function insertAfterSelected(type: NodeType) {
+  const row = selectedRow.value;
+  if (!row) return;
+  addNodeAt(type, row.path.slice(0, -1), Number(row.path[row.path.length - 1]) + 1, type === "test");
+}
+
+function insertIntoSelectedContainer(type: NodeType) {
+  const row = selectedRow.value;
+  if (!row) return;
+  const groups = childGroups(row.node, row.path);
+  if (!groups.length) {
+    insertAfterSelected(type);
+    return;
+  }
+  // Ctrl+Enter：插到容器的第一个子组（TRUE / 分支 A / 循环体）开头
+  addNodeAt(type, groups[0].stepsPath, 0, type === "test");
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null;
+  return !!element?.closest("input, textarea, select, [contenteditable='true']");
+}
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null;
+  return !!element?.closest("button, a");
+}
+
+function onKeydown(event: KeyboardEvent) {
+  // 弹窗 / 类型菜单 / 输入框里不接管按键：让弹窗、原生撤销和表单输入正常工作
+  if (modalStack.length > 0 || openTypeMenu.value !== null) return;
+  if (isEditableTarget(event.target) || isInteractiveTarget(event.target)) return;
+  if (event.key === "F2") {
+    const row = selectedRow.value;
+    if (!row) return;
+    event.preventDefault();
+    beginRename(row);
+    return;
+  }
+  if (event.key === "Escape") {
+    if (selectedPath.value) {
+      event.preventDefault();
+      selectedPath.value = null;
+    }
+    return;
+  }
+  if (!selectedRow.value) return;
+  const key = event.key;
+  if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === "d") {
+    event.preventDefault();
+    if (selectedPath.value) duplicateAt(selectedPath.value);
+    return;
+  }
+  if (key === "Delete" || key === "Backspace") {
+    if (event.repeat) return;
+    event.preventDefault();
+    if (selectedPath.value) removeAt(selectedPath.value);
+    return;
+  }
+  if (key === "Enter") {
+    event.preventDefault();
+    if (event.ctrlKey || event.metaKey) insertIntoSelectedContainer("test");
+    else if (!event.altKey && !event.shiftKey) insertAfterSelected("test");
+    return;
+  }
+  if (event.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
+    event.preventDefault();
+    if (selectedRow.value) moveSibling(selectedRow.value, key === "ArrowUp" ? -1 : 1);
+    return;
+  }
+  if (!event.ctrlKey && !event.metaKey && !event.altKey && (key === "ArrowUp" || key === "ArrowDown")) {
+    event.preventDefault();
+    moveSelection(key === "ArrowUp" ? -1 : 1);
+  }
 }
 
 // ---------- 拖拽：行拖起 → 落到组头（追加进组）/ 容器行（进第一个子组）/ 叶子行（其后） ----------
@@ -346,7 +612,7 @@ function onRowPointerDown(event: PointerEvent) {
 }
 
 function onRowDragStart(event: DragEvent, row: OutlineRow) {
-  if (pressedOnControl) {
+  if (pressedOnControl || row.kind !== "node") {
     event.preventDefault();
     return;
   }
@@ -355,8 +621,11 @@ function onRowDragStart(event: DragEvent, row: OutlineRow) {
   if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
 }
 
-/** 行的 drop 语义：组头 → 追加进组；容器节点 → 进第一个子组；叶子 → 插到它后面。 */
+/** 行的 drop 语义：插入线 → 该位置；组头 → 追加进组；容器节点 → 进第一个子组；叶子 → 插到它后面。 */
 function dropTargetOf(row: OutlineRow): { sequencePath: Path; index: number } | null {
+  if (row.kind === "insert") {
+    return { sequencePath: row.sequencePath, index: row.index };
+  }
   if (row.kind === "group") {
     return { sequencePath: row.stepsPath, index: row.count };
   }
@@ -492,6 +761,7 @@ function onInspectorDuplicate() {
               @click="addMenuOpen = !addMenuOpen"
             >＋ 添加节点 <span class="outline-add-caret">▾</span></button>
             <div v-if="addMenuOpen" class="outline-add-menu">
+              <div class="outline-add-hint">追加到当前流程末尾；行间 ＋ 可插入任意位置</div>
               <button
                 v-for="(label, type) in nodeLabels"
                 :key="type"
@@ -509,6 +779,54 @@ function onInspectorDuplicate() {
           </div>
           <button type="button" class="outline-link" :disabled="!canFold" @click="expandAll">展开全部</button>
           <button type="button" class="outline-link" :disabled="!canFold" @click="collapseAll">收起全部</button>
+          <!-- 搜索跳转：长流程按名称 / 动作内容定位节点 -->
+          <div class="outline-search-wrap">
+            <input
+              v-model="searchQuery"
+              class="outline-search"
+              placeholder="搜索节点 / 动作…"
+              spellcheck="false"
+              @keydown="onSearchKeydown"
+            >
+            <button v-if="searchQuery" type="button" class="outline-search-clear" title="清空搜索" @click="searchQuery = ''">×</button>
+            <div v-if="searchQuery" class="outline-search-menu">
+              <button
+                v-for="entry in searchPreview"
+                :key="entry.path.join('.')"
+                type="button"
+                class="outline-search-item"
+                @click="jumpTo(entry)"
+              >
+                <span class="outline-dot" :class="`dot-${(entry.node.type || 'test')}`" />
+                <span class="outline-search-text">
+                  <strong>{{ entry.node.name || "（未命名）" }}</strong>
+                  <small>{{ searchHint(entry) }}</small>
+                </span>
+              </button>
+              <div v-if="!searchMatches.length" class="outline-search-empty">没有匹配的节点或动作</div>
+              <div v-else-if="searchMatches.length > searchPreview.length" class="outline-search-more">
+                还有 {{ searchMatches.length - searchPreview.length }} 项，继续输入缩小范围
+              </div>
+            </div>
+          </div>
+          <div class="outline-help" @click.stop>
+            <button type="button" class="outline-link" :class="{ active: shortcutsOpen }" title="键盘快捷键" @click="shortcutsOpen = !shortcutsOpen">⌨ 快捷键</button>
+            <div v-if="shortcutsOpen" class="outline-help-menu">
+              <strong>键盘快捷键</strong>
+              <dl>
+                <div><dt>Enter</dt><dd>在选中节点下方插入测试项</dd></div>
+                <div><dt>Ctrl + Enter</dt><dd>插入到选中容器的第一个子组</dd></div>
+                <div><dt>Ctrl + D</dt><dd>复制选中节点</dd></div>
+                <div><dt>Delete</dt><dd>删除选中节点</dd></div>
+                <div><dt>Alt + ↑ / ↓</dt><dd>同层上移 / 下移</dd></div>
+                <div><dt>↑ / ↓</dt><dd>切换选中节点</dd></div>
+                <div><dt>F2</dt><dd>重命名选中节点</dd></div>
+                <div><dt>Ctrl + Z</dt><dd>撤销</dd></div>
+                <div><dt>Ctrl + Shift + Z</dt><dd>重做</dd></div>
+                <div><dt>Esc</dt><dd>取消选择</dd></div>
+              </dl>
+            </div>
+          </div>
         </div>
         <div v-if="!isV1" class="outline-subflows">
           <span class="outline-subflows-label">子任务</span>
@@ -527,9 +845,34 @@ function onInspectorDuplicate() {
 
       <div class="outline-rows" @dragover.prevent @drop="onContainerDrop">
         <template v-for="row in visibleRows" :key="row.key">
+          <!-- 行间插入线：任意序列边界都能插入；＋ 直接插测试项，▾ 选节点类型；也可把拖拽的行放到这里 -->
+          <div
+            v-if="row.kind === 'insert'"
+            class="outline-insert"
+            :class="{ droppable: dropKey === row.key }"
+            :style="{ '--indent': `${10 + row.depth * 20}px` }"
+            @dragover.stop.prevent="dropKey = row.key"
+            @dragend="dropKey = ''; draggingPath = null"
+            @drop.stop="onDropAt(row)"
+          >
+            <button
+              type="button"
+              class="outline-insert-btn"
+              title="在此插入测试项（选中节点后按 Enter 也可以）"
+              @click.stop="addNodeAt('test', row.sequencePath, row.index, true)"
+            >＋</button>
+            <TypeAdder
+              :options="nodeLabels"
+              label="▾"
+              compact
+              title="选择要插入的节点类型"
+              @add="(type) => addNodeAt(type as NodeType, row.sequencePath, row.index, type === 'test')"
+            />
+            <span class="outline-insert-line" />
+          </div>
           <!-- 组头行：条件的 TRUE/FALSE、并行分支、循环体（drop 目标，不可选中） -->
           <div
-            v-if="row.kind === 'group'"
+            v-else-if="row.kind === 'group'"
             class="outline-group"
             :class="[`outline-group-${row.tone}`, { droppable: dropKey === row.key }]"
             :style="{ paddingLeft: `${10 + (row.depth - 1) * 20}px` }"
@@ -543,8 +886,9 @@ function onInspectorDuplicate() {
           <!-- v1 步骤列表：序号 + 名称 + 摘要，点箭头就地展开这条步骤的动作明细 -->
           <template v-else-if="isV1">
             <div
+              :id="pathId(row.path)"
               class="outline-row step-row"
-              :class="{ selected: row.key === selectedKey, droppable: dropKey === row.key }"
+              :class="{ selected: row.key === selectedKey, droppable: dropKey === row.key, 'disabled-node': row.node.disabled }"
               :style="{ paddingLeft: `${10 + row.depth * 20}px` }"
               draggable="true"
               @pointerdown="onRowPointerDown"
@@ -563,66 +907,110 @@ function onInspectorDuplicate() {
               >{{ expandedSteps.has(row.key) ? "▾" : "▸" }}</button>
               <span v-else class="outline-toggle outline-toggle-leaf"></span>
               <span class="step-index">{{ String(Number(row.path[row.path.length - 1]) + 1).padStart(2, "0") }}</span>
-              <strong class="outline-name">{{ row.node.name || "（未命名）" }}</strong>
+              <input
+                v-if="renamingPath && pathKey(renamingPath) === row.key"
+                id="outline-rename"
+                v-model="renameDraft"
+                class="outline-rename-input"
+                spellcheck="false"
+                @click.stop
+                @dblclick.stop
+                @keydown.enter.prevent.stop="commitRename"
+                @keydown.esc.prevent.stop="cancelRename"
+                @blur="commitRename"
+              >
+              <strong v-else class="outline-name" title="双击重命名" @dblclick.stop="beginRename(row)">{{ row.node.name || "（未命名）" }}</strong>
+              <span v-if="row.node.disabled" class="outline-disabled-chip" title="执行时跳过此项；在右侧详情取消屏蔽">已屏蔽</span>
               <span class="outline-summary">{{ summaryOf(row.node, "test") }}</span>
               <span class="outline-row-actions" @click.stop>
                 <button type="button" title="上移" :disabled="isFirstSibling(row)" @click.stop="moveSibling(row, -1)">↑</button>
                 <button type="button" title="下移" :disabled="isLastSibling(row)" @click.stop="moveSibling(row, 1)">↓</button>
-                <button type="button" title="复制测试项" @click.stop="duplicateAt(row.path)">⧉</button>
-                <button type="button" class="danger" title="删除测试项" @click.stop="removeAt(row.path)">×</button>
+                <button type="button" title="复制节点（含分支内容）" @click.stop="duplicateAt(row.path)">⧉</button>
+                <button type="button" class="danger" title="删除节点" @click.stop="removeAt(row.path)">×</button>
               </span>
             </div>
             <div v-if="expandedSteps.has(row.key)" class="step-actions">
-              <div
-                v-for="(action, actionIndex) in row.node.actions"
-                :key="actionIndex"
-                class="step-action"
-                @click="selectedPath = row.path"
-              >
-                <span class="step-action-index">{{ actionIndex + 1 }}</span>
-                <span class="step-action-type">{{ actionTitle(action) }}</span>
-                <span class="step-action-text">{{ actionSummary(action) }}</span>
-              </div>
-              <div v-if="!hasActions(row.node)" class="step-action-empty">这条步骤没有动作</div>
+              <OutlineActionList
+                :definition="draft"
+                :node="row.node"
+                :node-path="row.path"
+                @change="emitChange"
+                @select="selectedPath = row.path"
+              />
             </div>
           </template>
-          <!-- v2 节点行 -->
-          <div
-            v-else
-            class="outline-row"
-            :class="[`outline-${row.type}`, { selected: row.key === selectedKey, droppable: dropKey === row.key }]"
-            :style="{ paddingLeft: `${10 + row.depth * 20}px` }"
-            draggable="true"
-            @pointerdown="onRowPointerDown"
-            @dragstart="onRowDragStart($event, row)"
-            @dragover.stop.prevent="dropKey = row.key"
-            @dragend="dropKey = ''; draggingPath = null"
-            @drop.stop="onDropAt(row)"
-            @click="selectedPath = row.path"
-          >
-            <button
-              v-if="row.expandable"
-              type="button"
-              class="outline-toggle"
-              :title="row.expanded ? '折叠' : '展开'"
-              @click.stop="toggleCollapse(row)"
-            >{{ row.expanded ? "▾" : "▸" }}</button>
-            <span v-else class="outline-toggle outline-toggle-leaf"></span>
-            <span v-if="row.groupLabel" class="outline-group-chip" :class="`outline-group-${row.groupTone}`">{{ row.groupLabel }}</span>
-            <!-- 类型用色点表示（测试项满屏都是，不再逐行重复文字）；控制节点少见，保留文字标签 -->
-            <span class="outline-dot" :class="`dot-${row.type}`" :title="nodeLabels[row.type]" />
-            <span v-if="row.type !== 'test'" class="outline-type-chip">{{ nodeLabels[row.type] }}</span>
-            <strong class="outline-name">{{ row.node.name || "（未命名）" }}</strong>
-            <span class="outline-summary">{{ summaryOf(row.node, row.type) }}</span>
-            <span class="outline-row-actions" @click.stop>
-              <button type="button" title="上移" :disabled="isFirstSibling(row)" @click.stop="moveSibling(row, -1)">↑</button>
-              <button type="button" title="下移" :disabled="isLastSibling(row)" @click.stop="moveSibling(row, 1)">↓</button>
-              <button v-if="row.type === 'test'" type="button" title="复制测试项" @click.stop="duplicateAt(row.path)">⧉</button>
-              <button type="button" class="danger" title="删除节点" @click.stop="removeAt(row.path)">×</button>
-            </span>
-          </div>
+          <!-- v2 节点行（测试项可展开动作明细，容器节点可折叠子组） -->
+          <template v-else>
+            <div
+              :id="pathId(row.path)"
+              class="outline-row"
+              :class="[`outline-${row.type}`, { selected: row.key === selectedKey, droppable: dropKey === row.key, 'disabled-node': row.node.disabled }]"
+              :style="{ paddingLeft: `${10 + row.depth * 20}px` }"
+              draggable="true"
+              @pointerdown="onRowPointerDown"
+              @dragstart="onRowDragStart($event, row)"
+              @dragover.stop.prevent="dropKey = row.key"
+              @dragend="dropKey = ''; draggingPath = null"
+              @drop.stop="onDropAt(row)"
+              @click="selectedPath = row.path"
+            >
+              <button
+                v-if="row.expandable"
+                type="button"
+                class="outline-toggle"
+                :title="row.expanded ? '折叠' : '展开'"
+                @click.stop="toggleCollapse(row)"
+              >{{ row.expanded ? "▾" : "▸" }}</button>
+              <button
+                v-else-if="row.type === 'test' && hasActions(row.node)"
+                type="button"
+                class="outline-toggle"
+                :title="expandedSteps.has(row.key) ? '收起动作明细' : '展开动作明细'"
+                @click.stop="toggleStepActions(row)"
+              >{{ expandedSteps.has(row.key) ? "▾" : "▸" }}</button>
+              <span v-else class="outline-toggle outline-toggle-leaf"></span>
+              <span v-if="row.groupLabel" class="outline-group-chip" :class="`outline-group-${row.groupTone}`">{{ row.groupLabel }}</span>
+              <!-- 类型用色点表示（测试项满屏都是，不再逐行重复文字）；控制节点少见，保留文字标签 -->
+              <span class="outline-dot" :class="`dot-${row.type}`" :title="nodeLabels[row.type]" />
+              <span v-if="row.type !== 'test'" class="outline-type-chip">{{ nodeLabels[row.type] }}</span>
+              <input
+                v-if="renamingPath && pathKey(renamingPath) === row.key"
+                id="outline-rename"
+                v-model="renameDraft"
+                class="outline-rename-input"
+                spellcheck="false"
+                @click.stop
+                @dblclick.stop
+                @keydown.enter.prevent.stop="commitRename"
+                @keydown.esc.prevent.stop="cancelRename"
+                @blur="commitRename"
+              >
+              <strong v-else class="outline-name" title="双击重命名" @dblclick.stop="beginRename(row)">{{ row.node.name || "（未命名）" }}</strong>
+              <span v-if="row.node.disabled" class="outline-disabled-chip" title="执行时跳过此项；在右侧详情取消屏蔽">已屏蔽</span>
+              <span class="outline-summary">{{ summaryOf(row.node, row.type) }}</span>
+              <span class="outline-row-actions" @click.stop>
+                <button type="button" title="上移" :disabled="isFirstSibling(row)" @click.stop="moveSibling(row, -1)">↑</button>
+                <button type="button" title="下移" :disabled="isLastSibling(row)" @click.stop="moveSibling(row, 1)">↓</button>
+                <button type="button" title="复制节点（含分支内容）" @click.stop="duplicateAt(row.path)">⧉</button>
+                <button type="button" class="danger" title="删除节点" @click.stop="removeAt(row.path)">×</button>
+              </span>
+            </div>
+            <div
+              v-if="row.type === 'test' && expandedSteps.has(row.key)"
+              class="step-actions"
+              :style="{ marginLeft: `${44 + row.depth * 20}px` }"
+            >
+              <OutlineActionList
+                :definition="draft"
+                :node="row.node"
+                :node-path="row.path"
+                @change="emitChange"
+                @select="selectedPath = row.path"
+              />
+            </div>
+          </template>
         </template>
-        <div v-if="!visibleRows.length" class="outline-empty">尚无节点，点击上方「＋ 添加节点」开始编排。</div>
+        <div v-if="!hasNodes" class="outline-empty">尚无节点：点击行间「＋」或上方「＋ 添加节点」开始编排。</div>
       </div>
     </div>
 
@@ -642,7 +1030,7 @@ function onInspectorDuplicate() {
       />
       <div v-else class="outline-detail-empty">
         <strong>选择一个节点</strong>
-        <p>点击左侧任意节点编辑属性与动作；拖拽行可排序，拖到组头或容器行上可移入其内部。</p>
+        <p>点击左侧任意节点编辑属性；展开测试项可点动作就地编辑。行间 ＋ 可插入到任意位置，双击名称改名。</p>
       </div>
     </aside>
   </div>
@@ -659,7 +1047,7 @@ function onInspectorDuplicate() {
 }
 .outline-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); }
 .outline-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
-.outline-toolbar-left { display: flex; align-items: center; gap: 4px; }
+.outline-toolbar-left { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
 .outline-tool { padding: 5px 10px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface); font-size: 11.5px; }
 .outline-tool:hover, .outline-tool.open { background: var(--primary-soft); border-color: var(--primary); }
 .outline-tool:disabled { opacity: .4; pointer-events: none; }
@@ -672,6 +1060,62 @@ function onInspectorDuplicate() {
 .outline-add-item .outline-dot { margin-top: 5px; }
 .outline-add-text strong { display: block; font-size: 12px; font-weight: 600; }
 .outline-add-text small { display: block; margin-top: 1px; color: var(--text-3); font-size: 10.5px; }
+.outline-add-hint { padding: 5px 9px 6px; margin-bottom: 2px; border-bottom: 1px solid var(--border); color: var(--text-3); font-size: 10.5px; }
+/* 搜索跳转：输入框 + 结果浮层（长流程按名称 / 动作内容定位） */
+.outline-search-wrap { position: relative; }
+.outline-search {
+  width: 150px;
+  padding: 4px 22px 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 11.5px;
+}
+.outline-search:focus { width: 190px; border-color: var(--primary); outline: none; }
+.outline-search-clear { position: absolute; top: 50%; right: 5px; transform: translateY(-50%); width: 16px; height: 16px; padding: 0; border: none; border-radius: 50%; background: var(--surface-3); color: var(--text-3); font-size: 11px; line-height: 16px; }
+.outline-search-clear:hover { color: var(--fail); }
+.outline-search-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  z-index: 26;
+  width: 286px;
+  max-height: 330px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.outline-search-item { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 6px 8px; border-radius: 6px; text-align: left; }
+.outline-search-item:hover { background: var(--surface-2); }
+.outline-search-item .outline-dot { margin-top: 5px; }
+.outline-search-text { min-width: 0; }
+.outline-search-text strong { display: block; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.outline-search-text small { display: block; margin-top: 1px; overflow: hidden; color: var(--text-3); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+.outline-search-empty, .outline-search-more { padding: 7px 9px; color: var(--text-3); font-size: 10.5px; }
+/* 快捷键帮助：工具行里的一个小浮层 */
+.outline-help { position: relative; }
+.outline-link.active { color: var(--primary-strong); border-color: var(--primary); background: var(--primary-soft); }
+.outline-help-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  z-index: 26;
+  width: 286px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.outline-help-menu > strong { display: block; margin-bottom: 7px; font-size: 12px; }
+.outline-help-menu dl { display: grid; gap: 4px; margin: 0; }
+.outline-help-menu dl > div { display: flex; align-items: baseline; gap: 8px; }
+.outline-help-menu dt { flex: 0 0 96px; color: var(--text); font-family: var(--mono); font-size: 10.5px; }
+.outline-help-menu dd { margin: 0; color: var(--text-3); font-size: 10.5px; }
 /* 工具行里的轻量按钮（展开/收起、新建/删除子任务）：有边框才看得出可点 */
 .outline-link { padding: 4px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text-2); font-size: 11.5px; }
 .outline-link:hover { color: var(--primary-strong); border-color: var(--primary); background: var(--primary-soft); }
@@ -721,6 +1165,9 @@ function onInspectorDuplicate() {
 /* 控制节点的文字标签（测试项不显示，避免满屏重复） */
 .outline-type-chip { flex: none; padding: 1px 5px; border-radius: 4px; background: var(--surface-3); color: var(--text-2); font-size: 10px; font-weight: 600; }
 .outline-name { flex: 0 1 auto; overflow: hidden; color: var(--text); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+/* 已屏蔽：执行时跳过，行内用胶囊标出来，名称淡化避免和正常项混淆 */
+.outline-disabled-chip { flex: none; padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
+.outline-row.disabled-node .outline-name { color: var(--text-3); }
 .outline-summary { flex: 1 1 auto; overflow: hidden; color: var(--text-3); font-size: 10.5px; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 /* hover / 选中时行尾长出一排操作按钮：给摘要让出位置，避免把摘要挤成半截 */
 .outline-row:hover .outline-summary, .outline-row.selected .outline-summary { padding-right: 86px; }
@@ -750,12 +1197,30 @@ function onInspectorDuplicate() {
 .step-row .outline-name { flex: 1 1 auto; }
 .step-row .outline-summary { flex: 0 1 auto; max-width: 46%; }
 .step-actions { margin: 1px 0 4px 44px; padding: 4px 0 4px 10px; border-left: 1px solid var(--border); }
-.step-action { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 5px; color: var(--text-2); font-size: 11px; cursor: pointer; }
-.step-action:hover { background: var(--surface-2); color: var(--text); }
-.step-action-index { flex: none; width: 16px; color: var(--text-3); font-family: var(--mono); font-size: 10px; text-align: right; }
-.step-action-type { flex: none; min-width: 92px; color: var(--text-2); }
-.step-action-text { flex: 1 1 auto; overflow: hidden; color: var(--text-3); font-family: var(--mono); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
-.step-action-empty { padding: 4px 8px; color: var(--text-3); font-size: 11px; }
+/* 行间插入线：只占 4px 的细条，＋ / ▾ 浮在边界上，hover 时才出现；不会把长流程撑高 */
+.outline-insert { position: relative; z-index: 2; height: 4px; border-radius: 4px; }
+.outline-insert.droppable { background: var(--primary-soft); box-shadow: inset 0 0 0 1px var(--primary); }
+.outline-insert > .outline-insert-btn,
+.outline-insert > .type-adder { position: absolute; top: -5px; opacity: 0; }
+.outline-insert > .outline-insert-btn { left: var(--indent); pointer-events: none; }
+.outline-insert > .type-adder { left: calc(var(--indent) + 17px); pointer-events: none; }
+.outline-insert > .outline-insert-line { position: absolute; top: 2px; left: calc(var(--indent) + 36px); right: 8px; height: 1px; background: var(--border); opacity: .35; }
+.outline-insert:hover > .outline-insert-btn,
+.outline-insert:hover > .type-adder,
+.outline-row:hover + .outline-insert > .outline-insert-btn,
+.outline-row:hover + .outline-insert > .type-adder,
+.outline-group:hover + .outline-insert > .outline-insert-btn,
+.outline-group:hover + .outline-insert > .type-adder,
+.outline-insert.droppable > .outline-insert-btn,
+.outline-insert.droppable > .type-adder { opacity: 1; pointer-events: auto; }
+.outline-insert:hover > .outline-insert-line,
+.outline-row:hover + .outline-insert > .outline-insert-line,
+.outline-group:hover + .outline-insert > .outline-insert-line,
+.outline-insert.droppable > .outline-insert-line { background: var(--primary); opacity: 1; }
+.outline-insert-btn { display: grid; place-items: center; width: 14px; height: 14px; padding: 0; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); color: var(--text-3); font-size: 10px; line-height: 1; }
+.outline-insert-btn:hover { border-color: var(--primary); color: var(--primary-strong); background: var(--primary-soft); }
+/* 双击名称就地改名：占住名称的位置，Enter 提交 / Esc 取消 */
+.outline-rename-input { flex: 1 1 auto; min-width: 90px; max-width: 340px; padding: 2px 6px; border: 1px solid var(--primary); border-radius: 5px; background: var(--input-bg); color: var(--text); font-size: 12.5px; font-weight: 700; outline: none; }
 .outline-empty { padding: 48px 16px; color: var(--text-3); text-align: center; font-size: 12px; }
 
 .outline-detail { min-width: 0; padding: 14px; overflow-y: auto; background: var(--surface); }

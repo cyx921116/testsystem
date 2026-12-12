@@ -62,7 +62,7 @@ SQLite 随 Python 自带，无需额外数据库服务，适合单机工作站�
 - 显式事务：扫码、创建运行、生成报告等关键操作要么全部成功，要么全部回滚。
 - 显式关闭连接：避免 Windows 上 SQLite 文件被后台连接长期占用。
 
-如果以后需要多工位集中管理（中心云 + 边缘执行机分机部署）或更高并发查询，建议把数据访问层迁移到 PostgreSQL，并把执行器留在各工位边缘服务中。
+需要跨工位汇总主数据与报告时，可启用主数据服务端（Hub，见 2.4）：终端仍用 SQLite 自治执行，通过 HTTP 把流程/工站/产品与测试数据同步到 Hub；更高并发或云上多实例时再按[数据架构](DATA_ARCHITECTURE.md)迁移到 PostgreSQL。
 
 ### 2.2 前端架构（Vue 3 单页应用）
 
@@ -90,6 +90,18 @@ FastAPI 进程                                每个通道一个子进程
 
 除主链路外还有四个横向支撑模块（见 7.14）：`audit.py`（操作日志）、`backup.py`（备份与恢复）、`maintenance.py`（后台清理与自动备份）、`comm_resources.py`（通讯资源占用登记——生产测试、单步调试、手动控制和老化通道在启动前互相检查“谁占着串口 / 设备”）。
 
+### 2.4 主数据服务端（Hub）
+
+`testsystem --hub` 用同一个可执行文件启动独立的 FastAPI 应用（默认 8100 端口、`hub-data/` 数据目录、`testsystem-hub.conf`），不导入执行器与硬件驱动，可单独部署在厂内一台电脑或云服务器：
+
+- **终端侧**（`src/testsystem/hubsync/`）：`outbox.py` 把主数据/运行包与业务写入同事务入队；`manager.py` 五个后台线程——主数据推送（严格顺序）、长轮询拉取（顺带处理排队的固件下载）、测试数据上行、状态心跳、在局域网里查找主服务端（`discovery.py` 负责探测）；没有 token 时由 `manager.py` 凭配置里的接入码自助登记（`hub_settings.py` 存配置）；`master.py` 负责推送、拉取、冲突与副本；`firmware.py` 应用固件变更（下载 → 校验 SHA-256 → 登记，引用了还没到位的固件的流程变更先挂到 `sync_waiting`）；`ingest.py` 打包运行、烧录、老化、扫码、审计与 MES 结果；`status.py` 整理心跳负载。
+- **Hub 侧**（`src/testsystem/hub/`）：`app.py` 应用与鉴权中间件（看数据不需要授权，改数据按功能裁决，规则在 `features.py`）；`devices.py` 设备 token 与握手；`enrollment.py` 终端自助接入（接入方式、通用 / 专属接入码、`POST /api/v1/enroll`）；`discovery.py` 终端自动发现的 UDP 应答；`master.py` 主数据的唯一写入入口 `apply_change`（校验复用 `compile_script`、并发基线、变更日志），`notify.py` 提交后唤醒长轮询中的终端；`ingest.py` 运行包/报告状态/烧录/老化/扫码/审计落库；`storage.py` 报告 JSON 制品；`console.py` 控制台写接口（流程草稿 → 发布、产品工站、通讯项目录、报告回收站）；`firmware.py` 固件仓库与分发；`repairs.py` 维修登记；`live.py` 终端心跳与实时状态；`dashboard.py` / `dashboard_parts.py` / `stats*.py` 看板与六个统计页（逐站点算原始计数、合并后再算比率）；`audit.py` 控制台操作日志。`static/` 是无需二次构建的旧版轻量管理页（保留在 `/legacy`）；控制台本身是前端构建产物 `static/hub.html`。
+- **数据流**：流程/产品/工站/固件/维修在任一终端或控制台修改后先到 Hub，再分发到所有终端（长轮询，约 1 秒）；测试产生的全部数据单向汇总。冲突按“服务端为准 + 本地另存副本”处理，不静默覆盖。
+- 终端「数据同步」页配置地址/token、查看队列与冲突；控制台（前端源码 `frontend/src/hub/`，第二个 Vite 入口 `hub.html`）做生产看板、统计、流程发布与下发进度、固件、维修、终端与账号管理，用法见 [HUB_CONSOLE.md](HUB_CONSOLE.md)。
+- **云端汇总服务**：同一个应用以 `testsystem --cloud` 启动（默认 8200 端口、`cloud-data/`、`testsystem-cloud.conf`），接收各厂 Hub 的主动上报，供异地远程查看。`context.py` 按角色路由数据源（Hub：一个库；云端：账号库 + 每个站点一个库）；`devices.py` 里的站点接入账号（`station_code = "*"`，不绑定工站）；`relay.py` 接收 Hub 转发来的主数据变更；`uplink.py` 是 Hub 侧的上报线程——主数据按变更日志游标转发，测试数据复用 `sync_outbox` 表做上行日志，并支持补传启用前的历史报告。方案与安全要求见 [CLOUD_HUB.md](CLOUD_HUB.md)。
+
+协议、表结构、冲突规则与上云扩展设计见 [HUB_ARCHITECTURE.md](HUB_ARCHITECTURE.md)，部署（含 Docker）与备份见 [HUB_DEPLOY.md](HUB_DEPLOY.md)。
+
 ## 3. 目录和文件职责
 
 ```text
@@ -112,6 +124,11 @@ Testsystem/
 │   ├── BEGINNER_GUIDE.md      新手开发指南（基础 Python、无前端经验的动手改造教程）
 │   ├── PROJECT_GUIDE.md       本详细开发说明
 │   ├── CONTROL_FLOW.md        v2 控制流、执行语义和前端大纲编辑器
+│   ├── HUB_CONSOLE.md        主数据服务端控制台使用手册：看板、统计、流程发布、固件、维修、终端与账号
+│   ├── HUB_ARCHITECTURE.md   主数据服务端（Hub）协议、表结构、上云扩展设计
+│   ├── HUB_DEPLOY.md         主数据服务端部署（Windows / Linux / Docker）、网络做法、备份与排障
+│   ├── CLOUD_HUB.md          可选的两级部署：云端汇总服务（异地只读查看与多厂汇总）
+│   ├── DATA_ARCHITECTURE.md  中心化存储的长期演进方案（PostgreSQL/对象存储）
 │   ├── FIRMWARE_FLASH.md      固件烧录框架、固件仓与后端接入路线
 │   ├── CODE_REVIEW.md         代码审阅记录与修复结论
 │   └── GIT_GITHUB.md          Git、GitHub 登录与上传指南
@@ -119,8 +136,11 @@ Testsystem/
 │   ├── build.py               一条命令出包：PyInstaller 目录式打包 + 部署脚本 → dist/ 下的 zip / tar.gz
 │   ├── testsystem.spec        PyInstaller 说明：入口、前端产物、按磁盘扫描出的隐藏导入
 │   ├── entry.py               打包入口（调用 testsystem.main）
-│   ├── testsystem.conf.example 运行配置示例（随包放在程序旁边）
-│   ├── windows/               启动.bat、安装 / 取消开机自启.bat（仓库里是 UTF-8，打包时转成 GBK + CRLF）
+│   ├── testsystem.conf.example 终端运行配置示例（随包放在程序旁边）
+│   ├── testsystem-hub.conf.example 主数据服务端配置示例（随包放在程序旁边）
+│   ├── testsystem-cloud.conf.example 云端汇总服务配置示例（随包放在程序旁边）
+│   ├── docker/               主数据服务端 / 云端的容器镜像：Dockerfile、两份 compose、健康检查脚本
+│   ├── windows/               启动.bat、启动主服务端.bat、启动云端服务.bat、安装 / 取消开机自启.bat（仓库里是 UTF-8，打包时转成 GBK + CRLF）
 │   └── linux/                 install.sh、uninstall.sh、testsystem.service（systemd）
 ├── tests/                    自动化测试（pytest，`uv run pytest`）
 ├── tools/
@@ -150,10 +170,12 @@ Testsystem/
         ├── maintenance.py     后台维护：清理过期轮次记录/操作日志、按设置自动备份
         ├── mes.py             MES 报文构造、HTTP 上传、上传日志
         ├── mes_master.py      MES 主数据同步（产品/工站）与本地维护
+        ├── hub/               主数据服务端：设备 token、主数据分发、数据上行、报告制品、管理页
+        ├── hubsync/           终端同步：outbox、五个后台线程、自助接入与查找服务端、主数据推送 / 长轮询拉取、固件下载登记、运行包打包、心跳
         ├── protocols.py       各通讯协议适配器
         ├── protocol_definitions.py 协议字段元数据和默认连接参数
         ├── utils.py           时间、ID、JSON、模板变量、附件下载头工具
-        ├── frontend/          Vue 3 单页应用源码
+        ├── frontend/          Vue 3 单页应用源码（两个入口：终端 index.html、控制台 hub.html）
         │   ├── index.html     Vite 入口页
         │   └── src/
         │       ├── main.ts        应用入口
@@ -162,11 +184,13 @@ Testsystem/
         │       ├── styles/        全局设计系统（曜石灰 + 琥珀金，令牌驱动）
         │       ├── lib/           API 封装、类型、格式化、常量与提示音
         │       ├── stores/        会话、数据缓存、弹窗、确认框与 Toast 状态
-        │       ├── pages/         十二个页面（生产/老化/报告/编排/通讯/手动/固件/MES/设置/账号/登录/未分配功能）
+        │       ├── pages/         页面（生产/老化/报告/编排/通讯/手动/固件/MES/数据同步/设置/账号/登录/未分配功能）
         │       ├── flow/          流程大纲树编辑器、JSON 编辑器与节点属性面板
+        │       ├── hub/           主数据服务端控制台：看板与统计页、流程发布条、固件 / 维修 / 终端 / 站点等管理页
         │       └── components/    弹窗、状态徽标、图标等共享组件
         └── static/
-            ├── index.html     构建产物入口
+            ├── index.html     构建产物入口（终端界面）
+            ├── hub.html       构建产物入口（主数据服务端 / 云端控制台）
             └── assets/        构建产物 JS/CSS（随 wheel 发布）
 ```
 
@@ -273,6 +297,7 @@ if __name__ == "__main__":
 | 包 | 对应能力 |
 | --- | --- |
 | `pyserial` | 串口 |
+| `pyusb` + `libusb-package` | Carvera/MakeraZ1 整机 USB 直连（WinUSB，`libusb_package` 自带 libusb-1.0.dll） |
 | `python-can` | CAN 接口 |
 | `pymodbus` | Modbus TCP/RTU |
 | `bleak` | 跨平台 BLE GATT |
@@ -443,7 +468,8 @@ ON test_runs(station) WHERE status = 'RUNNING';
 
 - `run_id + item_id` 唯一，防止同一运行插入重复步骤。
 - `sequence`：页面和报告中的执行顺序。
-- `status`：`PENDING`、`RUNNING`、`PASS`、`FAIL`，默认 `PENDING`。
+- `status`：`PENDING`、`RUNNING`、`PASS`、`FAIL`，默认 `PENDING`。屏蔽项在库里保持 `PENDING` 且 `skipped=1`，报告/运行详情里映射为 `SKIP`。
+- `skipped`：流程里把该测试项设为 `disabled: true` 时为 1——没有执行，不计入报告 `passed/failed`（老库启动时自动补列，默认 0）。
 - `expected`、`actual`：期望和实测值的文本形式。
 - `message`：通过、失败、重试或未执行原因。
 - `attempts`：实际执行次数，包含第一次，不只是额外重试次数。
@@ -617,7 +643,7 @@ registers.0
 ### 常量集合
 
 - `SUPPORTED_PROTOCOLS`：后端允许执行的协议名。
-- `ACTION_TYPES`：允许的动作类型（`request`、`send`、`receive`、`execute`、`set`、`extract`、`assert`、`sleep`、`flash`、`print`）。
+- `ACTION_TYPES`：允许的动作类型（`request`、`send`、`receive`、`execute`、`read_signals`、`set`、`extract`、`assert`、`sleep`、`flash`、`print`、`confirm`、`input`、`camera_view`）。
 - `EXTRACT_VALUE_TYPES`：「文本提数」存入变量的方式（`auto` / `number` / `text`）；`_validate_extract()` 校验`source` / `pattern` / `variable` 必填、正则合法、捕获组在范围内，并用 `utils.regex_backtracking_risk()` 拦下灾难性回溯的写法。
 - `ASSERT_OPERATORS`：允许的断言操作符。
 - `ID_PATTERN`：步骤 ID 规则，字母开头，最长 40 位。
@@ -634,9 +660,9 @@ registers.0
 
 内部工具，检查数字范围并拒绝布尔值。用于超时、重试、接收长度等字段。
 
-### `_validate_action(action, path, errors, protocol=None)`
+### `_validate_action(action, path, errors, protocol=None, comm=None, comm_configs=None)`
 
-根据动作类型检查必填字段、编码、变量名、参数对象、正则表达式和区间格式。`protocol` 为所属测试项的协议类型，用于校验 CAN ID 这类协议专属设置。`path` 类似：
+根据动作类型检查必填字段、编码、变量名、参数对象、正则表达式和区间格式。`protocol` 为所属测试项的协议类型，用于校验 CAN ID 这类协议专属设置；`comm` / `comm_configs` 为所选通讯项名字与配置（名字 → 配置），传入时校验 `read_signals` 勾选的信号在该通讯项目录（内置 + 自定义点表）里存在。`path` 类似：
 
 ```text
 steps[2].actions[1].expected
@@ -646,11 +672,13 @@ steps[2].actions[1].expected
 
 `request` / `send` / `receive` 动作另外经过 `_validate_transfer()`：校验 `send_mode` / `receive_mode` 的取值（`send` 动作不能带响应解析、`receive` 动作不能带下发格式）、`codec` 覆盖项（按“十进制”复用 `validate_codec_config`，并拒绝未知键）、`frame`（`validate_frame_spec`，固定值会试算一次，提前暴露超范围 / 非整数）、`parse`（`validate_parse_spec`）、CAN ID（十进制或 `0x` 十六进制，≤ 0x1FFFFFFF）。选“结构化帧”时 `data` 可以不填；选 JSON 时 `data` 允许对象 / 数组。
 
+`read_signals` 的 `signals` 是 1~64 个信号键名（重复项编译期去掉）。`signals.py` 是信号目录的唯一来源：`BUILTIN_SIGNALS["carvera"]` 内置 80 个信号（status/diagnose 的字段，坐标按轴拆开）；通讯项配置里的 `signals` 数组是自定义点表（request 指令 / execute 操作 + path 或 regex 取值）。`signal_catalog()` 给 API 和编译器用，`read_signals()` 给执行器用：按来源分组（同一 status/diagnose/指令只查一次）、path/regex 提取、`auto/number/text` 转换，任一信号取不到值抛 `SignalError`（带中文名与响应预览）。保存通讯配置时 `normalize_signals()` 校验键名唯一且不与内置重名、正则合法无灾难性回溯、path 与 regex 只能选一个。
+
 ### `_validate_comm(step, path, errors, comm_items)` 与 `iter_test_nodes(definition)`
 
 `comm` 是测试项引用的通讯项名字：必须符合 `ID_PATTERN`；保存流程时（传入 `comm_items`：名字 → 协议类型）还必须存在且类型与 `protocol` 一致。不填表示用内置通讯项。`iter_test_nodes()` 遍历流程里的全部测试节点（v1 为各步骤，v2 含嵌套的分支、循环体和子流程），删除通讯项前用它检查是否被启用中的流程引用。
 
-### `compile_script(source, comm_items=None)`
+### `compile_script(source, comm_items=None, comm_configs=None)`
 
 脚本唯一入口，主要步骤：
 
@@ -952,7 +980,9 @@ WiFi 复用该类，只额外保存 SSID 等追溯信息。它不负责修改 Wi
 
 Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报文类型 + 数据 + CRC16 + `0x55AA` 帧尾，帧编解码与设备仿真在 `carvera.py`。
 
-- `connect()`：按 `transport` 选择内置仿真（`CarveraDeviceSim`，无依赖）/ USB 串口 / WiFi TCP（默认 2222 端口，设备经 UDP 3333 广播地址）。
+- `connect()`：按 `transport` 选择内置仿真（`CarveraDeviceSim`，无依赖）/ **USB 直连（`_CarveraUsbIO`）** / USB 串口 / WiFi TCP（默认 2222 端口，设备经 UDP 3333 广播地址）。
+- **USB 直连（整机 MakeraZ1，`transport: "usb"`）**：整机的 MakeraZ1 (USB) 是 ESP32 TinyUSB 的厂商自定义接口（VID 303A / PID 4002、WinUSB、Class_FF），Windows 不会为它建 COM 口——所以串口自动识别不可能命中。该接口的 bulk 端点（接口 0，OUT `0x01` / IN `0x81`，64 字节包）上跑的就是同一套 0x8668 帧（现场联机实测：发 `?` 收到 0x81 状态帧）。`_CarveraUsbIO` 用 pyusb + `libusb_package` 自带的 libusb-1.0.dll 打开设备、`set_configuration`、`claim_interface`，写失败（设备重枚举/超时）自动重连重发；`usb_vid`/`usb_pid` 配置可覆盖默认值。设备被官方上位机（Makera Studio）占用时 `claim_interface` 报 Resource busy，驱动转成「被其他程序占用」。文件传输帧长按 USB 通道取 128（与串口一致）。资源键为 `usb:VID:PID`。
+- **串口号自动识别**（`serial_ports.py`）：Carvera 串口的 `port` 可以留空——按串口描述/硬件 ID 里是否含 `Makera`/`Carvera` 找到设备对应的 COM 口（设备管理器里的 MakeraZ1）；识别到就优先用它（设备换 USB 口、COM 号变了也不用改配置），识别不到才用配置里显式的口；配置留空且没识别到时，`describe_serial_error()` 会带上本机串口列表。`_CarveraSerialIO._open()` 每次（重）连都重新识别，掉线重连能跟上 USB 重枚举；`comm_resources.resource_key()` 也按解析后的实际串口登记，两个“自动”通讯项仍互斥。`makera_usb_devices()` 用只读 WMI 查询列出名字含 Makera 的 USB 设备，供页面区分“设备在、但它不是串口”（提示改用 USB 直连）。
 - `request()`：`?`/`diagnose` 返回解析后的状态/诊断字典；G/M 代码行等到固件分发器补充的终帧（通常为 `ok`）才返回；
   `version`、`time` 等返回 0x90 信息文本；`ls`/`mkdir`/`rm`/`mv`/`wlan` 为收集模式，把 0x83 信息帧按行拆开、
   聚合到 0x84 结束。设备以 `error`/`ALARM` 开头的应答、0x85 错误帧、0x91 告警帧一律按 `ProtocolError` 抛出。
@@ -1097,15 +1127,15 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 ### `DebugAborted` / `_DebugSession`
 
-单步调试支持（仅 v1 步骤式流程）：`_DebugSession` 保存断点集合、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；起步 `mode=step`（第一个测试项前即暂停）。`DebugAborted` 在调试中止时抛出，按执行异常收尾（调试运行不生成报告）。
+单步调试支持 v1 步骤式与 v2 控制流：`_DebugSession` 保存断点集合、执行范围（`start_mode`：`breakpoint` 断点单步 / `only` 只执行 target / `from` 从 target 开始）、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；断点模式起步 `mode=step`（第一个测试项前即暂停），`only`/`from` 不暂停。v2 的测试项在执行时才登记，检查点在 `ControlFlowRunner._execute_test` 里、登记之前；断点/目标按测试节点 ID 匹配，循环/子流程里同一节点每次执行都会命中。`from` 在开始执行时按流程顺序静态收集 target 之前的测试节点 ID（`skip_ids`，并行按分支顺序、循环展开一次、子流程按调用位置展开），`_execute_test` 里跳过；第一次执行到 target 时清空跳过集合。`only` 由 `ControlFlowRunner._execute_only_target()` 直接定位节点执行，不跑外层条件/循环，因此目标在条件不成立的分支里也会执行。并行分支会在各自线程走到检查点，`pause_gate` 串行化暂停（同一时刻只有一个测试项等在暂停点上），中止后 `aborted` 让排在后面的分支直接退出。`DebugAborted` 在调试中止时抛出，按执行异常收尾（调试运行不生成报告）。
 
 变量快照有两个更新点：暂停时写入该测试项**执行前**的变量；每个测试项执行完（无论成败）再刷新为**执行后**的变量，并把该项的打印输出（带测试项名）追加到 `prints`。因此断言失败、运行就此结束时，弹窗里看到的是执行后的值而不是空对象。
 
-### `start_debug(run_id, breakpoints)` / `debug_command(run_id, command)` / `debug_state(run_id)`
+### `start_debug(run_id, breakpoints, start_mode, target)` / `debug_command(run_id, command)` / `debug_state(run_id)`
 
-- `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话。
-- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。只在**暂停中、且上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。
-- `debug_state()`：运行详情附带暂停位置、模式、断点、变量快照与打印输出 `prints`，以及 `finished`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
+- `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话；`start_mode` / `target` 指定执行范围（默认 `breakpoint`，`only` 只执行 target、`from` 从 target 往后执行）。
+- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。只在**暂停中、且上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。`only`/`from` 直接执行模式没有暂停点，`stop` 直接置 `aborted`（当前测试项跑完后抛 `DebugAborted` 退出），并唤醒可能正等员工操作的人工交互。
+- `debug_state()`：运行详情附带暂停位置、模式、执行范围（`start_mode`/`target`/`target_done`）、断点、变量快照与打印输出 `prints`，以及 `finished`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
 
 ### `_debug_checkpoint(session, run_id, step, context)`
 
@@ -1137,16 +1167,17 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 3. `set`：模板渲染后写入上下文变量；`extract`（文本提数）：`_extract_value()` 在 `source` 文本里按正则取一个捕获组，按 `value_type` 转成数值或文本后写入 `variable` 变量——没匹配到时填了 `default` 就存 `default`，否则抛 `StepFailure`（实测值为原文、期望值为正则）。取到的数是数值，所以能直接做数值断言、进老化的监控曲线。
 4. `print`：打印变量。`value` 按断言同一套规则取值（`${}` 模板 / 裸变量路径，对象整体转 JSON），`label` 为可选显示名（缺省用表达式原文）；结果 `{label, value, attempt}` 追加到调用方传入的 `prints` 列表。动作一执行就写入，所以后面的断言失败时之前打印的内容仍保留。`${}` 里是不存在的变量时明确标注“未定义的变量”；单条文本超过 `PRINT_MAX_CHARS`（4000）截断并注明原长度。不改变任何判定。
 5. `flash`：按工位烧录配置创建/复用烧录器，执行固件烧录；进度经 `on_progress` 写入测试项消息，结果（无论成败）写入 `flash_records`，失败抛 `StepFailure` 按步骤失败处理；`save_as` 保存结果供后续断言。
-6. 获取该步骤指定的通讯项（`_protocol()`）。
-7. `request`：发送并接收，保存到 `last_response` 和可选变量。
-8. `send`：只发送。
-9. `receive`：接收并保存变量。
-10. `execute`：执行 Modbus/J-Link 等特定操作。
-11. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸路径），执行断言并记录明细。
+6. `read_signals`：读取设备信号。取本测试项的通讯项与配置，调 `signals.read_signals()`（按来源分组只查一次），结果合并进 `context["signals"]`，`last_response` 记本次值，实测值显示本次读取的字典；任一信号不存在/取不到值转 `StepFailure`（带信号中文名与响应预览）。同一来源的查询受测试项剩余时限约束。
+7. 获取该步骤指定的通讯项（`_protocol()`）。
+8. `request`：发送并接收，保存到 `last_response` 和可选变量。
+9. `send`：只发送。
+10. `receive`：接收并保存变量。
+11. `execute`：执行 Modbus/J-Link 等特定操作。
+12. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸路径），执行断言并记录明细。
 
 **人工交互动作 `confirm` / `input` / `camera_view`**（在取通讯项之前执行，不需要硬件）：`_wait_interaction()` 登记一个 `_Interaction`（`id` / 提示文字 / 单位 / 范围 / 超时）到 `TestExecutor.interactions`，执行线程停在 `event.wait(0.5)` 的循环里等 `interaction_response()` 受理员工的操作。受理与取命令共用 `_interaction_lock`，规则与 `debug_command()` 一致：**返回 200 的操作一定会被执行**（命令没被取走前不受理下一条；取走后标 `closed`，迟到的响应按 409 拒绝）。三种出口：`confirm` / `input` / `camera_view` 成功（`input` 把数值写入 `variable` 并作为实测值，配了 `send_data` 就按 `send` 的规则经本测试项的通讯项下发；`confirm` / `camera_view` 不改变任何值）、超时抛 `StepFailure("人工确认/输入/画面查看超时（…）")`（走重试，每次重试重新登记一个弹窗）、`abort` 抛 `RunAborted`。等待毫秒数一方面从本次尝试的 `timeout_ms` 预算里扣除，一方面累加进调用方传入的 `timing["paused_ms"]`（v1 的 `_execute_run` 与 v2 的 `_execute_test` 用它从落库的 `duration_ms` 里扣掉）。每次确认 / 输入 / 画面确认记一条 `prints`。`camera_view`（摄像头实时画面）在登记前先经 `_camera_target()` 解析设备地址（动作 `host`（支持 `${变量}`）→ 通讯项 tcp 配置 → UDP 3333 广播发现），把 `{host, port, mode}` 并进交互描述带给前端弹窗直连设备拉流；仿真通讯项给 `mode=simulator`、解析不到 IP 给 `mode=unavailable`，都不报错（摄像头只是辅助判定，取不到也要弹窗让人工目视）。`RunAborted` 由 `_run_safely()` 单独捕获：正在执行的项记“操作员终止测试”、未执行的项记“本项未执行”、还开着的控制节点记 `INTERRUPTED`，运行带 `error = 操作员终止了测试` 判 FAIL。终止是整次运行粘性的（`aborted_runs`，运行收尾时清）：并行分支里一处终止，其余弹窗一并唤醒，还没走到弹窗的分支登记时直接按终止退出——否则主线程卡在等各分支结束，它登记的弹窗永远没有人来点。`shutdown()` 把等待中的交互全部按终止唤醒；调试的 `stop` 对停在弹窗上的调试运行同样生效。
 
-通讯动作（7~9）的数据转换由三个模块级函数组装，都只在动作带了 `send_mode` / `receive_mode` 时生效：
+通讯动作（8~10）的数据转换由三个模块级函数组装，都只在动作带了 `send_mode` / `receive_mode` 时生效：
 
 - `_send_plan(action, context) -> (data, encoding, options)`：`config`（默认）原样返回数据与旧版 `encoding`；`decimal` 返回 `send_format=decimal` + `codec.send_*`（并把旧版 `encoding` 置空，免得它盖掉十进制设置）；`frame` 调 `build_frame()` 得到 `bytes`（出错抛 `StepFailure("组帧失败：…")`）；`text` / `json` 把编码换成该格式。
 - `_receive_options(action) -> options`：`decimal` 带 `codec.receive_*`，`text` / `json` / `hex` 换 `receive_format`，`fields` 先取原始字节（`receive_format=raw`）。
@@ -1173,7 +1204,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 1. 读取运行和脚本快照。
 2. 建立上下文：`sn`、`station`、`operator`、`run_id`、`product_model` 和脚本变量。
-3. 按顺序遍历步骤。
+3. 按顺序遍历步骤；屏蔽（`disabled: true`）的步骤登记 SKIP 后直接跳过（不执行动作、不暂停、不占硬件），即使前序失败也不改成 FAIL。
 4. 更新运行 `current_item` 和测试项 `RUNNING`；调试运行的会话在此进入 `_debug_checkpoint()` 暂停等待。
 5. 根据 `retries` 计算最大尝试次数。
 6. 每次尝试调用 `_execute_actions()`，成功则停止重试。
@@ -1187,9 +1218,9 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 1. 检查该运行是否已有报告，防止线程重复定稿。
 2. 读取运行和全部测试项。
-3. 把仍为 PENDING/RUNNING 的项按 FAIL 处理。
-4. 统计总数、通过数和失败数。
-5. 只有项目非空且全部 PASS，报告才是 PASS。
+3. 屏蔽项（`skipped=1`）记为 SKIP，不按 FAIL；其余仍为 PENDING/RUNNING 的项按 FAIL 处理。
+4. 统计通过数、失败数与屏蔽数；`summary.total = passed + failed`（屏蔽项单列 `skipped`）。
+5. 至少执行过一个测试项且执行过的全部 PASS，报告才是 PASS；全部屏蔽时运行判 FAIL 并写明确错误。
 6. 调试运行（`debug=1`）到此为止：只更新运行状态与产品最后测试时间，返回空 ID——不生成报告、不进入 MES 上传与复测统计。
 7. 创建报告 ID 和 `RPT-日期-随机码` 报告编号。
 8. 构造完整标准报告 JSON，包括脚本、工位、操作员、明细和统计。
@@ -1254,7 +1285,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 - `ScriptPayload`：接收 `definition` 脚本对象。
 - `SNPayload`：接收 `sn` 和 `script_id`，限制 SN 长度。
-- `StartPayload`：在 SNPayload 上增加可选 `operator`（仅为兼容保留，实际取登录用户名）和 `debug`（单步调试：`{"breakpoints": [步骤ID, ...]}`）。
+- `StartPayload`：在 SNPayload 上增加可选 `operator`（仅为兼容保留，实际取登录用户名）和 `debug`（单步调试：`{"mode": "breakpoint"|"only"|"from", "breakpoints": [步骤ID, ...], "target": 步骤ID}`；`mode` 省略为 `breakpoint`，`only`/`from` 必须带 `target`）。
 - `ConfigPayload`：通用配置对象。
 - `SettingsPayload`：系统设置的 11 个可选字段——工位 `station_id`、操作员 `operator`、SN 正则 `sn_pattern`、自动上传 `auto_upload`、复测上限 `max_retests`（0~20）、扫码即测 `auto_start`、老化通过轮次保留天数 `aging_keep_days`、自动备份 `auto_backup` / `backup_interval_hours`（1~720）/ `backup_keep`（1~100）、操作日志保留天数 `audit_keep_days`。
 
@@ -1375,19 +1406,19 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 `GET /api/test-runs/{run_id}`：返回当前状态和逐项明细（每项含 `prints` 打印输出），供前端轮询；调试运行附带 `debug_run` 标记与 `debug` 状态（暂停位置、模式、断点、变量快照、打印输出 `prints`、是否已结束 `finished`；调试结束后仍返回最终状态）。
 
-`POST /api/test-runs/{run_id}/debug`：单步调试控制，body `{"command": "continue"|"step"|"stop"}`；需要有“流程编排”功能（管理员和默认配置下的工程师）。只在调试暂停中、且没有待执行的命令时受理并返回运行详情，否则 409 `该运行当前未处于调试暂停状态`——所以**接口返回 200 的命令一定会被执行**。
+`POST /api/test-runs/{run_id}/debug`：单步调试控制，body `{"command": "continue"|"step"|"stop"}`；需要有“流程编排”功能（管理员和默认配置下的工程师）。断点模式下只在调试暂停中、且没有待执行的命令时受理并返回运行详情，否则 409 `该运行当前未处于调试暂停状态`——所以**接口返回 200 的命令一定会被执行**。例外：运行停在人工确认/输入弹窗、或处于 `only`/`from` 直接执行模式时，`stop` 同样受理（直接模式下当前测试项跑完后退出）。
 
-`POST /api/test-runs` 的 `debug` 字段（需要有“流程编排”功能、仅 v1 步骤式流程，控制流流程返回 422）：`{"breakpoints": [步骤ID]}` 创建调试运行——跳过合格/复测次数复检（工位占用限制仍生效），运行写入 `debug=1`，执行器起步即暂停在第一个测试项前；调试运行不生成报告、不计复测次数。
+`POST /api/test-runs` 的 `debug` 字段（需要有“流程编排”功能；v1/v2 都支持）：`{"mode": "breakpoint"|"only"|"from", "breakpoints": [节点ID], "target": 节点ID}` 创建调试运行——跳过合格/复测次数复检（工位占用限制仍生效），运行写入 `debug=1`；调试运行不生成报告、不计复测次数。`mode=breakpoint`（默认）从头执行、起步即暂停在第一个测试项前；`only` 只执行 `target` 一个测试项（v2 直接定位节点执行，不跑外层条件/循环）；`from` 跳过 `target` 之前的测试项、从它开始正常执行到结束（`target` 被前置条件跳过时运行报错说明）。`only`/`from` 必须带存在于流程里的 `target`，服务端在创建运行前校验（422）。
 
 ### 手动控制与设备文件 API（需“手动控制”功能，功能键 `manual`）
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| POST | `/api/manual/carvera/connect` | 连接设备，body 三选一：`{"transport": "serial", "port", "baudrate"}` / `{"transport": "tcp", "host", "tcp_port"}` / `{"transport": "simulator"}`。校验参数（422）→ 释放已有会话 → 建连并查询一次状态；失败返回 422 `连接失败：…` 且不留会话（串口随即释放）。成功返回 `message`（含当前状态）、`connection` 快照与首屏 `status` |
-| POST | `/api/manual/carvera/disconnect` | 断开并释放串口/TCP：调用协议的 `release()`，之后任何调用（含在途请求）都不会自动重连；没有连接时返回「当前没有连接」 |
+| POST | `/api/manual/carvera/connect` | 连接设备，body 四选一：`{"transport": "serial", "port", "baudrate"}` / `{"transport": "usb"}` / `{"transport": "tcp", "host", "tcp_port"}` / `{"transport": "simulator"}`。校验参数（422）→ 释放已有会话 → 建连并查询一次状态；失败返回 422 `连接失败：…` 且不留会话（串口/USB 随即释放）。成功返回 `message`（含当前状态）、`connection` 快照与首屏 `status`。`transport: "usb"` 走整机 MakeraZ1 的 WinUSB bulk（VID 303A / PID 4002），`port` 可留空表示自动识别串口 |
+| POST | `/api/manual/carvera/disconnect` | 断开并释放串口/USB/TCP：调用协议的 `release()`，之后任何调用（含在途请求）都不会自动重连；没有连接时返回「当前没有连接」 |
 | GET | `/api/manual/carvera/connection` | 当前连接快照：未连接为 `{"connected": false}`，否则含 `transport` 与 `port/baudrate` 或 `host/tcp_port`、`connected_at`。页面进入时据此恢复显示，不会触发建连 |
 | POST | `/api/manual/carvera/execute` | 对当前会话执行任意设备操作（body `{"operation", "params"}`）；未连接返回 409「设备未连接…」，不会用保存的配置自动建连。会话内仿真状态在指令间保持 |
-| GET | `/api/manual/carvera/ports` | 枚举工作站串口：`{"driver_available", "ports": [{"device", "description", "hwid"}]}`（按端口名自然排序） |
+| GET | `/api/manual/carvera/ports` | 枚举工作站串口：`{"driver_available", "ports": [{"device", "description", "hwid"}], "makera", "auto_port", "auto_reason", "usb_devices"}`（按端口名自然排序）；`usb_devices` 为名字含 Makera 的 USB 设备（整机 WinUSB 无 COM 口，页面据此提示改 USB 直连） |
 | GET | `/api/manual/carvera/discover?timeout_ms=` | UDP 3333 广播发现设备（默认 3000 ms）：`{"devices": [{"name", "ip", "port", "busy"}]}`；网卡不可用返回 422 |
 | GET | `/api/manual/carvera/comm-log?limit=` | 通讯调试日志（`carvera.COMM_LOG` 内存环形缓冲 500 条）：TX/RX 帧（含 hex）、连接事件、丢帧计数、UDP 发现与传输进度 |
 | DELETE | `/api/manual/carvera/comm-log` | 清空通讯调试日志 |
@@ -1438,7 +1469,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 串口在 Windows 上是独占打开的，TCP 设备通常也只接受一个客户端，CAN 适配器、蓝牙、J-Link 同理。生产测试、单步调试、手动控制和老化通道都会去连产品 / 治具，以前各开各的，撞上了操作工只能看到一句系统报错（`PermissionError(13)` 之类），不知道是谁占着。现在由 `comm_resources.py` 统一管理：
 
-- `resource_key(protocol, config)`：把通讯项配置归一成资源标识——`serial:COM5`、`tcp:192.168.1.100:5025`、`can:usb0:0`、`ble:AA:BB:CC:DD:EE:FF`、`mqtt:host:1883/client_id`、`jlink:local`，Carvera 按传输方式落到串口或 TCP。不同名字的通讯项只要指向同一个串口 / 设备，就是同一个资源；`COM5` 与 `com5`、`\\.\COM10` 视为同一个口。内置仿真器不占资源；TCP / WiFi / Modbus TCP 通讯项勾选**允许多个连接共用**（`allow_shared`，用于模拟器、网关）后也不算独占。
+- `resource_key(protocol, config)`：把通讯项配置归一成资源标识——`serial:COM5`、`tcp:192.168.1.100:5025`、`usb:303a:4002`、`can:usb0:0`、`ble:AA:BB:CC:DD:EE:FF`、`mqtt:host:1883/client_id`、`jlink:local`，Carvera 按传输方式落到串口、USB 或 TCP。不同名字的通讯项只要指向同一个串口 / 设备，就是同一个资源；`COM5` 与 `com5`、`\\.\COM10` 视为同一个口。内置仿真器不占资源；TCP / WiFi / Modbus TCP 通讯项勾选**允许多个连接共用**（`allow_shared`，用于模拟器、网关）后也不算独占。
 - `ResourceRegistry`（模块级实例 `RESOURCES`）：服务进程内的占用登记。`bind(owner, label, keys)` 为占用者一次性占住一组资源——其中任何一个已被别人占用就一个都不占，并返回那个占用者的说明（接口据此拼 409 提示）；`release(owner)` 在运行结束或手动控制断开时释放。
 - 老化通道在子进程里，没法共用这份登记：`AgingManager.occupied_resources()` 按运行中 / 启动中 / 待启动通道的流程快照和通讯项映射另外统计，两边在启动前互相检查。
 
@@ -1512,7 +1543,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 模块级函数：
 
-- `extract_steps(definition)`：从流程定义取出要循环执行的测试项（深拷贝，只留执行需要的字段）。v1 直接取 `steps`；v2 要求主流程全是 `test` 节点，遇到控制节点抛 `AgingError` 并指出是哪个节点；含 `flash` 动作、没有测试项同样拒绝。
+- `extract_steps(definition)`：从流程定义取出要循环执行的测试项（深拷贝，只留执行需要的字段）。v1 直接取 `steps`；v2 要求主流程全是 `test` 节点，遇到控制节点抛 `AgingError` 并指出是哪个节点；含 `flash` 动作、没有测试项同样拒绝。屏蔽（`disabled: true`）的测试项直接跳过、不参与校验与执行——被屏蔽项里的烧录/人工动作不再拦住老化任务；全部屏蔽时抛 `AgingError`。
 - `referenced_comms(steps)`：流程用到的通讯项 → 协议类型（测试项没写 `comm` 时就是该协议的内置项）。
 - `watchdog_seconds(steps, interval_s)`：看门狗阈值 = max(60 秒, 2 ×（Σ 每项超时 ×（重试 + 1）+ 循环间隔）+ 30)。
 
@@ -1582,7 +1613,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 ### 配置文件：`config_file_path()` / `load_file_settings(path)`
 
 - 位置：环境变量 `TESTSYSTEM_CONFIG` 指定的文件（必须存在），否则程序所在目录下的 `testsystem.conf`，都没有返回 `None`。
-- 格式是 TOML，用标准库 `tomllib` 读，只认四段：`[server] host / port`、`[paths] data_dir`、`[security] secure_cookie`、`[log] level`。不认识的键**忽略**（旧版本程序也能读新版本的配置文件）；认得的键类型不对、端口越界、级别不认识则抛 `ConfigError`。相对的 `data_dir` 按配置文件所在目录算——整个部署目录挪到别处不用改配置。
+- 格式是 TOML，用标准库 `tomllib` 读，认这些段：`[server] host / port / ssl_certfile / ssl_keyfile`、`[paths] data_dir`、`[security] secure_cookie / login_hints`、`[log] level`，以及终端预置主服务端连接的 `[hub] url / enabled / enroll_code / discovery / discovery_port`（合并成 `Settings.hub`，启动时由 `app.apply_hub_provisioning()` 写进同步配置）。主数据服务端的 `[hub]` 段另由 `hub/config.py` 读。不认识的键**忽略**（旧版本程序也能读新版本的配置文件）；认得的键类型不对、端口越界、级别不认识则抛 `ConfigError`。相对的 `data_dir` 按配置文件所在目录算——整个部署目录挪到别处不用改配置。
 - `_load_toml()` 按（路径、修改时间、大小）缓存解析结果：`flasher.firmware_dir()` 这类运行中会反复调用的函数不必每次读文件，改了配置文件也会自动失效。
 
 ### 打包与源码的位置差异：`is_frozen()` / `program_dir()` / `default_data_dir()` / `static_dir()`
@@ -1677,7 +1708,10 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - `types.ts`：与后端响应结构对应的 TypeScript 接口。
 - `format.ts`：时间/时长/值格式化、JSON 输入解析、智能类型转换、角色与 MES 状态文案。
 - `constants.ts`：协议图标与中文名（`protocolSymbols`、`protocolLabels`）、使用通用编解码的协议集合（`codecProtocols`）、动作/断言文案、数据转换选项（数值类型、字节序、校验算法、下发 / 响应格式）、Carvera 设备操作与参数规格（`carveraOperations`、`carveraParamSpecs`）、手动控制指令分组（`manualOpGroups`）。
+- `stores/commSignals.ts`：通讯项信号目录缓存（`GET /api/comm-items/{name}/signals`，内置 + 自定义点表），流程编排与通讯配置共用；保存通讯配置后 `invalidateCommSignals()` 让下次重新拉取。
+- `flow/SignalSelector.vue`：「读取设备信号」动作的分组多选（搜索、整组全选/清空、目录里已不存在的键标红）；`flow/VariablePicker.vue`：「＋变量」下拉，分组列出流程变量 / 已读取的设备信号 / `last_response`，点选插入 `${...}`，挂在断言实际值/期望值、设置/打印/提数、人工弹窗提示等支持模板的字段上。
 - `sound.ts`：用 Web Audio 现场合成提示音，不依赖音频文件——`playPass()` 两声上行、`playFail()` 三声下行、`playAlarm()` 老化报警（三组高低双音）、`playTick()` 扫码确认音。`sound.enabled` 是全局开关（`localStorage` 键 `pilot.sound`，默认开）；浏览器要求音频上下文由用户手势解锁，所以第一次点击 / 按键时 `warmUpSound()` 预热。
+- `scrollFollow.ts`：光标跟随。`revealRow(container, row, insetTop)` 把滚动容器里的某一行滚进可见范围——只改容器自己的 `scrollTop`（不用 `scrollIntoView`，那会连页面一起滚），下方留出约两行看得出“接下来还有几项”，直接跳到位不做平滑动画（平滑滚动靠动画帧推进，窗口不在前台时会停在半路）。`useScrollFollow(container, findRow, insetTop)` 在此之上管跟随状态：把返回的 `onScroll / onWheel / onTouchMove / onPointerDown` 绑到容器上，操作员用滚轮 / 触摸 / 拖滚动条滚走了就暂停（`following` 为 false），滚回来能看见光标或调用 `resume()` 时恢复；`reveal()` 只在跟随中才滚。生产测试页的明细表和单步调试窗口的步骤列表共用。
 
 ## 8.5 生产测试页 `pages/ProductionPage.vue`
 
@@ -1686,33 +1720,35 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - 页头一行：标题说明 + 一行数字（今日 / 通过 / 不合格 / 一次通过率 / 累计，已删除的报告不计入）。
 - 执行台卡片（通栏）：产品 → 工站 → 流程三级下拉（候选规则：启用主数据在前、未绑定工站保留“不限工站”、主数据外型号附加标注）→ **结果横幅**（通栏大字“合格 PASS / 不合格 FAIL / 测试中 / 等待扫码 / 不能开始”，隔几米也看得出；不能开始时直接写原因，如“该 SN 在本流程已测试合格”“串口 COM5 正被老化任务「…」通道 3 占用”）→ 扫码行（SN 输入框 + 「开始测试 F2」大按钮 + 「清空」在同一排）→ 预检反馈一行（第几次测试、能否开始、「查看已有报告」）→ 测试项明细表（进度条 + 逐项实测值 / 判定条件 / 耗时 / 结果；有「打印变量」输出的项可展开）。
   一个工站可以绑定多个流程：`matches` 列出全部候选，多于一条时流程标签带「N 选 1」、下拉描边提示“扫码前确认选对了”；默认选中这台电脑在「产品 + 工站」下上次用的那条（`stores/data.ts` 的 `savedFlow` / `rememberFlow`，localStorage 键 `pilot.flow`，键是 `产品|工站`），没有记忆时取第一条，切换即记住。`initScripts()` 先等工位策略就绪再定默认选择——流程列表比主数据先返回时，`ensureSelection` 会先收敛出“第一个产品 + 不限工站”的临时值，不能把它当成已选流程保留，否则终端工站绑定的流程永远轮不到；初始化期间的工位变化不写工位记忆（`priming` 标志）。
+  **光标跟随**：`cursorIndex` 是光标所在的行——运行中是正在执行的测试项（两项之间指向下一项 / v2 刚登记的那一项），测完不合格停在第一条自己失败的项上。光标行加 `row-current`（行首 ▶、名字加粗），`watch([run.id, cursorIndex], …, { flush: "post" })` 换行时经 `lib/scrollFollow.ts` 把它滚进明细表的可视范围（表头吸顶，高度算作顶部遮挡）；换了一台运行先 `reset()`，不沿用上一台留下的“已暂停跟随”。明细表的可视高度由 `fitTable()` 按屏幕算（`clamp(96, 视口高 − 表格顶 − 16, 460)`），保证表格底边留在屏幕内——窗口缩放与每次光标换行时重算。操作员手动滚动明细表会暂停跟随，表头出现「回到当前项」（测完不合格时是「定位到失败项」）。
 - 底部两张卡：「最近测试报告」（最近 6 份，状态色点 + 合格 / 不合格，点击打开报告详情）和「失败项排行」（最近 7 天失败最多的测试项及涉及的产品；「查失败报告 →」跳到 `#/reports?status=FAIL`）。
 
 键盘与焦点：光标默认停在 SN 框，扫码枪回车即预检；测试结束、点「下一台」清空后焦点自动回到 SN 框（输入框重新可用后下一拍再聚焦）；F2 开始测试（有弹窗开着时不生效）；在 SN 框里 Enter 等同「绑定 SN」。开启“扫码即测”后预检通过直接开始。上一台测完直接扫下一个 SN——新 SN 预检通过时自动清掉上一台的结果。运行轮询 450ms 一次，失败退避 1500ms；页面加载时探测活动运行并恢复。
 
 ## 8.6 流程编排页与大纲编辑器
 
-`pages/ScriptsPage.vue`：页头一行标题与概况（「流程编排」+ 一句说明 + 流程总数 / 启用数），下面是一体式**工作台**——一块面板内左右分栏（左侧 272px 流程库 + 右侧编辑器，一条分隔线），不再是两张卡片并排。流程库按产品分组、可搜索筛选、分组折叠，hover 露出“+ 新建”；卡头有「新建 / 导入 / 导出全部」，「« 收起」把整栏折叠成窄把手给编辑器让宽度（状态记忆在 localStorage `pilot.scriptLibraryCollapsed`）；列表条目无边框（hover 高亮、选中淡金底 + 左侧竖条）。编辑器头栏**分两行**：第一行是流程名（大标题行内输入）与「列表 / 大纲 / JSON」切换 +「编译校验 / 单步调试 / 保存新版本」（前两个是轻量 ghost 按钮，主操作只有保存）；第二行是格式芯片（v1/v2）、版本芯片（脏时“● 未保存”）、分隔线与产品型号 / 工站 / 失败复测三个带小标题的字段。未保存更改用修订号计数跟踪（任何编辑递增 `draftRevision`，保存后 `markSaved()` 对齐；保存防串写等需要精确对比的场景单独 stringify），Ctrl/Cmd+S 快捷保存，保存前调用 `/api/scripts/validate` 编译校验，结果以头栏下的横幅展示。编辑区高度 `clamp(420px, calc(100vh - 340px), 780px)`，随窗口伸缩。
+`pages/ScriptsPage.vue`：页头一行标题与概况（「流程编排」+ 一句说明 + 流程总数 / 启用数），下面是一体式**工作台**——一块面板内左右分栏（左侧 272px 流程库 + 右侧编辑器，一条分隔线），不再是两张卡片并排。流程库按产品分组、可搜索筛选、分组折叠，hover 露出“+ 新建”；卡头有「新建 / 导入 / 导出全部」，「« 收起」把整栏折叠成窄把手给编辑器让宽度（状态记忆在 localStorage `pilot.scriptLibraryCollapsed`）；列表条目无边框（hover 高亮、选中淡金底 + 左侧竖条）。编辑器头栏**分两行**：第一行是流程名（大标题行内输入）与「列表 / 大纲 / JSON」切换 +「编译校验 / 单步调试 / 保存新版本」（前两个是轻量 ghost 按钮，主操作只有保存）；第二行是格式芯片（v1/v2）、版本芯片（脏时“● 未保存”）、分隔线与产品型号 / 工站 / 失败复测三个带小标题的字段。未保存更改用修订号计数与已保存草稿引用跟踪（任何编辑递增 `draftRevision`，保存后 `markSaved()` 对齐；撤销/重做回到已保存草稿时不会误报未保存；保存防串写等需要精确对比的场景单独 stringify），Ctrl/Cmd+S 快捷保存，保存前调用 `/api/scripts/validate` 编译校验，结果以头栏下的横幅展示。头栏还有 ↶ / ↷ 撤销重做（`Ctrl/Cmd+Z`、`Ctrl/Cmd+Shift+Z`、`Ctrl+Y`；JSON 模式交给 CodeMirror 自带历史，输入框里保留原生文本撤销）。编辑区高度 `clamp(420px, calc(100vh - 340px), 780px)`，随窗口伸缩。
 
 三种编辑模式共享同一份草稿（互斥挂载，任一时刻只渲染一个；默认跟随流程格式：步骤式进列表、控制流进大纲）：
 
-- **步骤列表**（`flow/StepListEditor.vue`，步骤式 v1 的默认模式）：每一步一张可折叠卡片——默认只显示摘要（圆形序号、名称、动作数），点开就地编辑字段、通讯项与动作；行内 ↑↓ / 删除，「展开全部 / 收起全部」一次控制。**长流程性能**：动作默认只渲染一行摘要（`flow/actionText.ts` 的 `actionSummary`），点开某个动作才创建 `ActionFields` 编辑表单（同一时刻只渲染一个）；「展开全部」按帧分批展开（每帧 4 步）；步骤卡片用 `v-memo`（只有变化的行重渲染）与 `content-visibility: auto`（屏幕外卡片跳过布局）。实测 63 步 / 664 动作：字段输入同步处理 0–0.7ms、滚动 16.5ms/帧无长任务、展开全部 ~190ms 逐步铺开。编辑走 `model.ts` 的 `moveStep` / `removeStep` / `insertAction` / `removeAction`（不可变更新，保持 v1）。
+- **步骤列表**（`flow/StepListEditor.vue`，步骤式 v1 的默认模式；v2 也可手动切过来）：每一步一张可折叠卡片——默认只显示摘要（圆形序号、名称、动作数），点开就地编辑字段、通讯项与动作；行内 ↑↓ / 删除，「展开全部 / 收起全部」一次控制。v2 控制流在列表里只列**顶层节点**：测试项照常展开编辑，条件/并行/循环/子任务显示类型与摘要、点击切到大纲继续编辑（结构编辑仍在树里做）。**长流程性能**：动作默认只渲染一行摘要（`flow/actionText.ts` 的 `actionSummary`），点开某个动作才创建 `ActionFields` 编辑表单（同一时刻只渲染一个）；「展开全部」按帧分批展开（每帧 4 步）；步骤卡片用 `v-memo`（只有变化的行重渲染）与 `content-visibility: auto`（屏幕外卡片跳过布局）。实测 63 步 / 664 动作：字段输入同步处理 0–0.7ms、滚动 16.5ms/帧无长任务、展开全部 ~190ms 逐步铺开。编辑走 `model.ts` 的 `moveStep` / `removeStep` / `insertActionAt` / `removeAction`（不可变更新，保持 v1）。步骤卡片之间和动作之间有细插入线（悬停相邻卡片时出现 `＋`）：点步骤插入线在该位置插入测试项，点动作插入线选择类型后在该位置插入动作；步骤行还有 `⧉` 复制节点（v2 容器连分支一起递归复制并重生成 ID），动作行有 `⧉` 复制动作。类型选择统一走 `TypeAdder` 的一次点击浮层菜单。
 - 大纲树（`flow/OutlineEditor.vue`）：递归流程树（test/condition/parallel/loop/subflow，`flow/types.ts`、`flow/model.ts` 提供类型与不可变路径更新）渲染为可折叠缩进大纲——按折叠状态把树摊平成可见行数组（纯遍历零拷贝）。行样式是**无边框列表**：行首一个小色点表示类型（测试项不再逐行重复“测试项”字样，控制节点另有文字标签），接着是名称，右侧是摘要（协议·通讯项·动作数 / 条件表达式与分支计数 / 并行路数 / 循环模式）；行内 ↑↓ / 复制 / 删除只在 hover 或选中时出现。工具行有「＋ 添加节点」下拉菜单（五种节点各带一句用途说明）、「展开全部 / 收起全部」与子任务管理（主流程/子任务切换、新建、删除带 `findSubflowReferences` 引用检查）。交互：点行选中 → 右侧详情面板（`flow/Inspector.vue`，条件/并行/循环/子任务的专用表单都在这里）；行内 ↑↓ 同层移动、复制（测试项）、删除；HTML5 拖拽排序，拖到组头（TRUE/FALSE/分支/循环体）追加进组、拖到容器行进第一个子组、拖到叶子行插到其后（`model.ts` 的 `moveNode` 带自包含校验，并修正“删除后目标路径下标前移”——只在目标序列与被删节点的父序列同级时才减）。条件的 TRUE/FALSE、并行分支、循环体渲染为组头行（文字 + 右侧淡线，不再是一整条深色块）。v1 草稿在大纲里呈现为编号步骤表，行首箭头展开该步骤的动作明细。
-- v1 步骤列表：步骤式流程在大纲里按**编号步骤表**呈现（圆形序号 01/02… + 名称 + 协议与动作数摘要），行首箭头就地展开这条步骤的**动作明细**（动作类型 + 关键参数，点击动作跳回该步骤的详情面板）；「展开全部 / 收起全部」一次控制所有步骤的动作明细——这是 v1 的可折叠部分（线性流程没有容器节点）。折叠 / 动作展开状态放在模块作用域的 `flow/outlineState.ts`，大纲与 JSON 互斥挂载再切回来不丢失，换流程（`flowKey` 变化）时复位。
+- **插入 / 动作就地编辑 / 键盘 / 搜索**：大纲的每个序列边界（根、TRUE/FALSE、各并行分支、循环体、子任务）都有 4px 细插入线，悬停相邻行时浮出 `＋`（直接插入测试项）和 `▾`（打开节点类型菜单）；插入线也是拖放目标，把行拖到插入线上可精确落到该位置。测试项行首箭头展开动作后，点动作行就在行下方展开 `ActionFields`（同一时刻只渲染一个表单），动作行有复制 / 删除 / 上下移，动作前和末尾有插入线，可在任意位置插入动作。`flow/Inspector.vue` 的动作区同样默认全部收起（点标题展开一个）、卡片之间有插入线、提供复制动作。键盘：`Enter` 在选中节点下方插入测试项（新节点直接进入就地改名），`Ctrl+Enter` 插入到选中容器的第一个子组，`Ctrl+D` 复制节点，`Delete` 删除并选中下一个，`Alt+↑/↓` 同层移动（移动后选中跟着节点走，可连续按），`↑/↓` 切换选中，`F2` / 双击名称就地重命名（Enter 提交 / Esc 取消），`Ctrl+Z` / `Ctrl+Shift+Z` 撤销重做，`Esc` 取消选择；输入框、弹窗（`modalStack`）或类型菜单打开时不接管按键。工具行搜索框按节点名称、动作内容、条件/子任务引用匹配，结果浮层点选后展开祖先后滚动定位（`Enter` 选第一条、`Esc` 清空）。`flow/TypeAdder.vue` 从“原生 select + 按钮”改为 Teleport 到 body 的 fixed 浮层菜单（一次点击添加、底部自动上翻、点外部/Esc/滚动关闭），节点类型与动作类型共用。
+- v1 步骤列表：步骤式流程在大纲里按**编号步骤表**呈现（圆形序号 01/02… + 名称 + 协议与动作数摘要），行首箭头就地展开这条步骤的**动作明细**（动作类型 + 关键参数；点动作行就地展开 `ActionFields` 编辑）；「展开全部 / 收起全部」一次控制所有步骤的动作明细——这是 v1 的可折叠部分（线性流程没有容器节点）。v2 大纲里的测试项行为一致（行首箭头展开动作明细），「展开全部 / 收起全部」同时作用于容器节点和测试项。折叠 / 动作展开状态放在模块作用域的 `flow/outlineState.ts`，大纲与 JSON 互斥挂载再切回来不丢失，换流程（`flowKey` 变化）时复位。
 - 高级 JSON（`flow/JsonFlowEditor.vue`）：CodeMirror 6（语法高亮 / 行号 / 折叠 + one-dark 主题）直接编辑同一份草稿；文档变更防抖 300 ms 实时解析——合法即整引用替换草稿（实时生效，无需“应用”按钮），非法显示错误与行号、不写回；外部替换草稿（打开流程/保存回写）在编辑器没有正在进行的输入时同步，不打断编辑；同步文档的那次变更不当作输入回写（不标脏），并清除待解析任务，避免刚打开的流程被标成“未保存”。
 - v1（步骤式）兼容：v1 草稿的常规编辑（字段 / 动作 / 排序 / 复制 / 删除）经不可变更新直接写回原始草稿、**保持 v1**（单步调试继续可用），只有添加控制节点时才 `normalizeDefinition()` 升级 v2。头栏下有一条单行提示说明这条规则，点「知道了」后不再显示（localStorage `pilot.v1NoticeDismissed`）；v1 步骤没有 `type` 字段，显示时合成 `test` 视图节点。
 - 测试项的通讯项（详情面板共用 `flow/CommItemPicker.vue`）：「通讯协议」下拉显示中文类型名；「通讯项」下拉列出该类型的内置项（“默认”）与自定义项，下方是所选通讯项的连接 / 下发 / 响应摘要，以及「修改通讯配置」（`router.push('/protocols?name=…')`；跳走前由 `ScriptsPage` 的 `onBeforeRouteLeave(() => confirmDiscard())` 做未保存确认）和「+ 新建通讯项」（打开全局弹窗，创建后自动选进当前测试项）。引用的通讯项已不在列表里（`commItems.loaded` 之后仍找不到）时标红提示；切换协议类型时把 `comm` 清回默认。大纲行的摘要与详情面板显示中文协议名与自定义通讯项显示名，动作摘要会标出“结构化帧 · N 个字段”“按字段拆分”。
 - 动作里的数据转换（仅 `codecProtocols` 里的协议显示）：`ActionFields.vue` 的「下发格式」「响应解析」下拉 + 三个子组件——`flow/CodecFields.vue`（数值类型 / 字节序 / 缩放，响应方向另有偏移与字节数，键名与通讯配置页一致，存在动作的 `codec` 里）、`flow/FrameFieldsEditor.vue`（结构化帧字段表：增删、上下移、按类型切换参数；防抖 300 ms 调 `/api/comm/frame-preview` 实时显示十六进制，`${变量}` 自动生成“示例值”输入框）、`flow/ParseFieldsEditor.vue`（帧头 / 校验算法与位置 / 字段表）。切回“沿用通讯配置”时清掉本方向的键，保持流程 JSON 干净；旧流程动作里的 `encoding` 字段以提示条展示并可一键清除。CAN 协议另显示「发送 ID」「响应 ID」。
 
-`flow/preview.ts` 把嵌套流程展开为扁平测试项列表，供执行台预览与计数。单步调试由 `components/DebugModal.vue` 实现：勾选断点创建调试运行，轮询渲染暂停横幅、测试项结果（完整信息、打印值、可展开的完整数据）、变量快照（标题说明当前是执行前还是执行后的值，调试结束后保留）与打印输出面板，支持继续/单步/中止。**调试会话找回**：弹窗每次打开都先查 `GET /api/test-runs/debug-active`，有未结束的调试运行就接着显示那个会话（提示“已找回暂停中的调试会话”），查完之前「开始调试」不可点——调试暂停多久由调试的人决定，期间一直占着工位，页面刷新或切走再回来后运行 ID 就没了，没有这一步就只剩重启服务一条路。`ScriptsPage` 进页面时也查一次：有未结束的调试运行就在页面顶部显示提示条（谁的调试、占着哪个工位），给出「继续调试」（直接打开调试窗口）和「中止」（确认后下发 `stop`，等运行结束再刷新）两个入口；调试窗口关闭后 `refreshActiveDebug()` 最多等 3 秒刷新提示条。注意单步调试只支持 v1——大纲里添加控制节点会把 v1 升级成 v2，之后调试入口会提示仅支持 v1。
+`flow/preview.ts` 把嵌套流程展开为扁平测试项列表，供执行台预览与计数。单步调试由 `components/DebugModal.vue` 实现：勾选断点创建调试运行，轮询渲染暂停横幅、测试项结果（完整信息、打印值、可展开的完整数据）、变量快照（标题说明当前是执行前还是执行后的值，调试结束后保留）与打印输出面板，支持继续/单步/中止。**调试会话找回**：弹窗每次打开都先查 `GET /api/test-runs/debug-active`，有未结束的调试运行就接着显示那个会话（提示“已找回暂停中的调试会话”），查完之前「开始调试」不可点——调试暂停多久由调试的人决定，期间一直占着工位，页面刷新或切走再回来后运行 ID 就没了，没有这一步就只剩重启服务一条路。`ScriptsPage` 进页面时也查一次：有未结束的调试运行就在页面顶部显示提示条（谁的调试、占着哪个工位），给出「继续调试」（直接打开调试窗口）和「中止」（确认后下发 `stop`，等运行结束再刷新）两个入口；调试窗口关闭后 `refreshActiveDebug()` 最多等 3 秒刷新提示条。调试对 v1/v2 都开放：断点候选由 `flow/model.ts` 的 `collectDebugTestNodes` 递归展开（v2 带 TRUE/FALSE、分支、循环体、子任务位置说明）；v2 起步即暂停时测试项还没登记，弹窗用 `paused_at`（节点 ID）回查定义补一行“即将执行”。
 
 **流程文件导入导出**（`components/ScriptImportModal.vue` + `ScriptsPage.vue` 工具栏）：流程库每个流程右侧的「下载」把定义原样存成 `流程名-v版本.json`（`downloadScript()`，`safeFileName()` 去掉文件名里的非法字符），「导出全部」把启用中的流程打成 `{"format": "testsystem-flows", "exported_at": …, "scripts": […]}`（`exportAllScripts()`）。两件事都只在前端做——流程库列表里已经有完整定义，后端不加导出接口。「导入流程」弹窗四种模式：`pick`（选来源，并提供 Excel 模板下载链接）→ `single`（流程文件：`loadJson()` 先 `POST /api/scripts/validate`，通过后显示格式 / 测试项数 / 引用的通讯项）→ `table`（Excel：`loadTable()` 把文件作为请求体 `POST /api/scripts/import-table`，显示逐行动作摘要和带行号列名的错误，多工作表时 `switchSheet()` 切换）→ `bundle`（「导出全部」的文件：`prepareBundle()` 逐条列出，每条单独选“新建 / 替换 / 跳过”，`importBundle()` 逐条调接口并把结果写在行里，弹窗不自动关）。**导入不经过新的落库接口**：单个流程和表格在共用表单里确认名称 / 型号 / 工站 / 复测次数后，`saveOne()` 走 `POST /api/scripts`（另存为新流程）或 `PUT /api/scripts/{id}`（替换并存为新版本），主数据校验与手动保存一致；成功后发出 `imported`（页面刷新流程库并打开它）或 `changed`（只刷新流程库）。**是否“同一条流程”按「产品型号 + 工站 + 流程名称」判断**（`findMatch()`）：三者都对上才算已有流程、默认选“替换”；只是型号 + 工站相同、名称不同的，按新流程导入——一个工站可以绑定多个流程。`defaultTarget()` 在每次载入文件时重算默认目标（`findMatch()` 命中就替换，否则新建——不能只靠 `watch`，型号和工站可能与上一个文件完全相同而不触发），型号 / 工站改动时 `watch` 再跟着重选。文件里的型号不在主数据（或已停用）时下拉保留它并标注，让用户看见而不是悄悄变成空。
 
 ## 8.7 手动控制与通讯配置页
 
-- `pages/ManualPage.vue`：左上「设备连接」卡（串口/WiFi 分段选择；串口下拉 + 波特率；设备 IP/TCP 端口 + UDP 扫描；连接/断开；内置仿真入口；上次的连接参数存 `localStorage`），其下设备状态卡（状态主显、进度条、坐标表、状态芯片、点动面板，sticky），右侧「摄像头实时画面」卡（`CameraLiveView` 常驻显示：打开/关闭画面；设备 IP 与连接表单共用、扫描结果同源；摄像头走设备 WiFi 通道，与串口/TCP 控制连接互不影响）、指令面板（`manualOpGroups` 分组页签 + 指令行内字段与执行结果回显）与执行日志。**显式连接**：未连接时所有控制置灰、不轮询；连接后开始 2 秒状态轮询。进入页面只调 `/connection` 恢复显示（不建连）；离开页面（路由切换或 `pagehide`）用 `sendBeacon` 调 `disconnect` 释放串口；执行中收到 409 即回到未连接。
+- `pages/ManualPage.vue`：左上「设备连接」卡（串口/WiFi 分段选择；串口下拉 + 波特率；设备 IP/TCP 端口 + UDP 扫描；连接/断开；内置仿真入口；上次的连接参数存 `localStorage`），其下设备状态卡（状态主显、进度条、坐标表、状态芯片、点动面板，sticky），右侧「摄像头实时画面」卡（`CameraLiveView` 常驻显示：打开/关闭画面；设备 IP 与连接表单共用、扫描结果同源；摄像头走设备 WiFi 通道，与串口/TCP 控制连接互不影响）、指令面板（`manualOpGroups` 分组页签 + 指令行内字段与执行结果回显）与执行日志。指令面板顶部还有「下发指令」：文本模式把 `?` / `M3 S1000` 等按固件收包格式自动组帧（0xA1 单字节 / 0xA2 多字节，XMODEM CRC16），HEX 模式粘贴完整帧按 0x8668 结构校验后原样下发（`execute("raw_frame")`）；输入后 300ms 防抖调 `POST /api/manual/carvera/frame` 预览实际字节/解析结果（只解析不需要连接），下发后解析应答帧并写入执行日志。**显式连接**：未连接时所有控制置灰、不轮询；连接后开始 2 秒状态轮询。进入页面只调 `/connection` 恢复显示（不建连）；离开页面（路由切换或 `pagehide`）用 `sendBeacon` 调 `disconnect` 释放串口；执行中收到 409 即回到未连接。
 - 后端会话：`app.py` 的 `_manual_session`（`_manual_lock` 保护）保存当前协议实例，`connect` 建连、`disconnect` 调 `protocol.release()`。`release()` 置 `_released` 标记并关闭串口/TCP，之后读写一律抛「连接已断开」，因此断开后在途请求、迟到的心跳都不会触发自动重连把串口重新占住。
-- `pages/ProtocolsPage.vue`：左侧通讯项导航**按协议类型分组**（组头：符号 + 类型名 + 驱动状态 + 「＋」新建；组内内置项在前、自定义项按创建顺序，`#/protocols?name=通讯项名字` 直达某一项、`?new=协议类型` 直接弹出新建，页面已打开时改地址参数同样生效），右侧按协议元数据动态生成字段表单 + 完整 JSON + 连接测试；自定义通讯项在标题处就地「改名」（不用 `window.prompt`——内嵌浏览器不支持）、底部「删除」（被启用中的流程引用时后端 409 并列出流程名）；页底 Carvera 通讯日志（可折叠、可下载 .log）。右侧表单有未保存的修改时标题旁出现「有未保存的修改」标记，切换通讯项或离开页面（`onBeforeRouteLeave`）都会先确认；「测试连接」用表单里的当前参数验证但**不保存**（通过后提示“配置尚未保存”）。TCP / WiFi / Modbus TCP 的连接参数里有「允许多个连接共用」开关（`allow_shared`），默认关——这些设备按独占资源登记（见 7.9 的“通讯资源占用”）。
+- `pages/ProtocolsPage.vue`：左侧通讯项导航**按协议类型分组**（组头：符号 + 类型名 + 驱动状态 + 「＋」新建；组内内置项在前、自定义项按创建顺序，`#/protocols?name=通讯项名字` 直达某一项、`?new=协议类型` 直接弹出新建，页面已打开时改地址参数同样生效），右侧按协议元数据动态生成字段表单 + 「设备信号（点表）」区（`components/SignalPointTable.vue`：内置信号只读可试读、自定义信号增删改并入 `config.signals`，试读调 `POST /api/protocols/{name}/signals/test` 用当前未保存配置临时连接）+ 完整 JSON + 连接测试；自定义通讯项在标题处就地「改名」（不用 `window.prompt`——内嵌浏览器不支持）、底部「删除」（被启用中的流程引用时后端 409 并列出流程名）；页底 Carvera 通讯日志（可折叠、可下载 .log）。右侧表单有未保存的修改时标题旁出现「有未保存的修改」标记，切换通讯项或离开页面（`onBeforeRouteLeave`）都会先确认；「测试连接」用表单里的当前参数验证但**不保存**（通过后提示“配置尚未保存”）。TCP / WiFi / Modbus TCP 的连接参数里有「允许多个连接共用」开关（`allow_shared`），默认关——这些设备按独占资源登记（见 7.9 的“通讯资源占用”）。
 
 ## 8.8 MES、固件、报告与账号页
 
@@ -1795,6 +1831,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | `timeout_ms` | 否 | 步骤超时，默认 5000 |
 | `retries` | 否 | 失败后额外重试次数，默认 0 |
 | `on_fail` | 否 | `stop` 停止后续或 `continue` 继续 |
+| `disabled` | 否 | `true` 表示屏蔽这一项：执行时跳过、不占用通讯/烧录资源、不参与合格判定（报告里记 SKIP）。编译器只接受布尔值，false 会被去掉；v2 `test` 节点同名字段语义一致 |
 | `actions` | 是 | 顺序执行的动作数组 |
 
 ## 9.3 动作字段

@@ -8,5 +8,5 @@ import { ref } from "vue";
 /** 折叠的容器节点（pathKey 集合，v2 大纲）。 */
 export const outlineCollapsed = ref<Set<string>>(new Set());
 
-/** 展开了动作明细的步骤（pathKey 集合，v1 步骤列表）。 */
+/** 展开了动作明细的步骤（pathKey 集合；v1 步骤列表与 v2 大纲里的测试项共用）。 */
 export const outlineExpandedSteps = ref<Set<string>>(new Set());

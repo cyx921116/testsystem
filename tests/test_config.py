@@ -216,6 +216,76 @@ def test_bad_runtime_values_are_reported(clean, monkeypatch):
         config.load_settings({"config": str(clean / "missing.conf")})
 
 
+def test_hub_section_provisions_sync_settings(clean, monkeypatch):
+    """[hub] 段预置“数据同步”的几项：只带写了的项，其余是 None（仍由页面管理）；清单里不打印接入码。"""
+    path = write_config(clean, '[hub]\nurl = "http://192.168.1.10:8100"\nenroll_code = "7KPT-9XRD-2MWF-QHBN"\n')
+    monkeypatch.setenv("TESTSYSTEM_CONFIG", str(path))
+    settings = config.load_settings()
+    assert settings.hub.items() == {"url": "http://192.168.1.10:8100", "enroll_code": "7KPT-9XRD-2MWF-QHBN"}
+    assert settings.hub.enabled is None and settings.hub.discovery is None and settings.hub.discovery_port is None
+    hub_line = next(line for line in config.describe(settings) if line.startswith("数据同步预置"))
+    assert "主服务端地址 http://192.168.1.10:8100" in hub_line and "接入码已预置" in hub_line
+    assert "7KPT" not in "\n".join(config.describe(settings)), "接入码是凭据，不打印"
+
+    # 没写 [hub] 段（或一项都没写）：不预置任何项，清单里也没有这一行
+    assert config.HubProvision().items() == {}
+    path.write_text("[server]\nport = 9001\n", encoding="utf-8")
+    future = time.time() + 5
+    os.utime(path, (future, future))
+    plain = config.load_settings()
+    assert plain.hub.items() == {} and plain.port == 9001
+    assert not any(line.startswith("数据同步预置") for line in config.describe(plain))
+
+
+def test_hub_provision_switches_and_env_beats_file(clean, monkeypatch):
+    """[hub] 段的开关类项只认 true / false；TESTSYSTEM_HUB_* 环境变量优先于配置文件，没覆盖的仍取配置文件。"""
+    path = write_config(
+        clean, '[hub]\nurl = "http://192.168.1.10:8100"\nenabled = false\ndiscovery = true\ndiscovery_port = 8200\n'
+    )
+    monkeypatch.setenv("TESTSYSTEM_CONFIG", str(path))
+    assert config.load_settings().hub.items() == {
+        "url": "http://192.168.1.10:8100", "enabled": False, "discovery": True, "discovery_port": 8200,
+    }
+    for name, value in (
+        ("TESTSYSTEM_HUB_URL", "https://hub.example.com"),
+        ("TESTSYSTEM_HUB_ENABLED", "1"),
+        ("TESTSYSTEM_HUB_DISCOVERY", "off"),
+        ("TESTSYSTEM_HUB_ENROLL_CODE", "  AAAA-BBBB-CCCC-DDDD "),
+        ("TESTSYSTEM_HUB_DISCOVERY_PORT", "8300"),
+    ):
+        monkeypatch.setenv(name, value)
+    assert config.load_settings().hub.items() == {
+        "url": "https://hub.example.com", "enabled": True, "discovery": False, "discovery_port": 8300,
+        "enroll_code": "AAAA-BBBB-CCCC-DDDD",
+    }
+    monkeypatch.delenv("TESTSYSTEM_HUB_URL")
+    assert config.load_settings().hub.url == "http://192.168.1.10:8100", "去掉环境变量就回到配置文件"
+
+
+@pytest.mark.parametrize(("text", "env", "fragment"), [
+    ('[hub]\nurl = ""\n', {}, "hub.url 应该是主服务端的地址"),
+    ("[hub]\nurl = 12\n", {}, "hub.url 应该是主服务端的地址"),
+    ('[hub]\nenroll_code = ""\n', {}, "hub.enroll_code 应该是接入码"),
+    ('[hub]\nenabled = "yes"\n', {}, "hub.enabled 只能是 true 或 false"),
+    ("[hub]\ndiscovery = 1\n", {}, "hub.discovery 只能是 true 或 false"),
+    ("[hub]\ndiscovery_port = 70000\n", {}, "hub.discovery_port 必须在 1~65535 之间"),
+    ("", {"TESTSYSTEM_HUB_URL": "192.168.1.10:8100"}, "主服务端地址必须以 http:// 或 https:// 开头"),
+    ("", {"TESTSYSTEM_HUB_ENABLED": "maybe"}, "TESTSYSTEM_HUB_ENABLED 只能是 true 或 false"),
+    ("", {"TESTSYSTEM_HUB_DISCOVERY": "maybe"}, "TESTSYSTEM_HUB_DISCOVERY 只能是 true 或 false"),
+    ("", {"TESTSYSTEM_HUB_DISCOVERY_PORT": "abc"}, "TESTSYSTEM_HUB_DISCOVERY_PORT 必须是 1~65535 的整数"),
+])
+def test_bad_hub_provision_values_name_the_key(clean, monkeypatch, text, env, fragment):
+    path = write_config(clean, text)
+    monkeypatch.setenv("TESTSYSTEM_CONFIG", str(path))
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(config.ConfigError) as info:
+        config.load_settings()
+    assert fragment in str(info.value), str(info.value)
+    if text:
+        assert str(path) in str(info.value)
+
+
 def test_parse_overrides():
     overrides, remaining = testsystem._parse_overrides(
         ["--port", "9000", "--host=0.0.0.0", "--check", "--log-level", "debug", "other"])
@@ -223,6 +293,58 @@ def test_parse_overrides():
     assert remaining == ["--check", "other"]
     with pytest.raises(config.ConfigError, match="--port 后面"):
         testsystem._parse_overrides(["--port"])
+
+
+# ---------- HTTPS 与各角色默认值 ----------
+
+
+def test_tls_files_are_resolved_and_turn_on_secure_cookie(clean, monkeypatch):
+    """[server] ssl_certfile / ssl_keyfile：相对路径按配置文件所在目录算；配了证书就是 HTTPS 部署，
+    会话 Cookie 默认带 Secure 标记（显式写 false 才不带）。"""
+    (clean / "certs").mkdir()
+    path = write_config(clean, '[server]\nssl_certfile = "certs/fullchain.pem"\nssl_keyfile = "certs/privkey.pem"')
+    monkeypatch.setenv("TESTSYSTEM_CONFIG", str(path))
+    settings = config.load_settings()
+    assert settings.tls
+    assert same(settings.ssl_certfile, clean / "certs" / "fullchain.pem")
+    assert same(settings.ssl_keyfile, clean / "certs" / "privkey.pem")
+    assert settings.secure_cookie is True
+    assert "监听地址：https://127.0.0.1:8000（仅本机可访问）" in config.describe(settings)
+
+    path.write_text(
+        '[server]\nssl_certfile = "certs/fullchain.pem"\nssl_keyfile = "certs/privkey.pem"\n[security]\nsecure_cookie = false',
+        encoding="utf-8",
+    )
+    future = time.time() + 5
+    os.utime(path, (future, future))
+    assert config.load_settings().secure_cookie is False
+
+
+def test_tls_files_must_come_as_a_pair(clean, monkeypatch):
+    path = write_config(clean, '[server]\nssl_certfile = "certs/fullchain.pem"')
+    monkeypatch.setenv("TESTSYSTEM_CONFIG", str(path))
+    with pytest.raises(config.ConfigError, match="必须同时填写"):
+        config.load_settings()
+    monkeypatch.delenv("TESTSYSTEM_CONFIG")
+    path.write_text("[server]\nport = 9001\n", encoding="utf-8")
+    future = time.time() + 5
+    os.utime(path, (future, future))
+    assert config.load_settings().tls is False, "不配证书的部署行为不变"
+
+
+def test_role_specific_defaults_for_login_hints_and_port(clean):
+    """云端对公网开放：默认端口 8200、初始账号提示默认关闭；终端与厂内 Hub 保持原样。"""
+    cloud = config.load_settings(
+        config_name=config.CLOUD_CONFIG_FILE_NAME,
+        default_port=config.CLOUD_DEFAULT_PORT,
+        default_data_dir_value=clean / "cloud-data",
+        default_login_hints=False,
+    )
+    assert (cloud.port, cloud.login_hints, cloud.secure_cookie) == (8200, False, False)
+    assert config.load_settings().login_hints is True
+    assert (config.HUB_DEFAULT_PORT, config.HUB_CONFIG_FILE_NAME) == (8100, "testsystem-hub.conf")
+    assert (config.CLOUD_DEFAULT_PORT, config.CLOUD_CONFIG_FILE_NAME, config.CLOUD_DATA_DIR_NAME) == (
+        8200, "testsystem-cloud.conf", "cloud-data")
 
 
 # ---------- 日志 ----------

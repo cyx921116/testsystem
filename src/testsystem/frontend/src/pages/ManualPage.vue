@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 手动控制页：选择串口或 WiFi 连接 Carvera，连接后才能下发点动、主轴、激光等指令；断开或离开页面即释放串口。 */
+/** 手动控制页：选择串口、USB（MakeraZ1 WinUSB）或 WiFi 连接 Carvera，连接后才能下发点动、主轴、激光等指令；断开或离开页面即释放连接。 */
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api, ApiError } from "../lib/api";
 import { carveraOperations, carveraParamSpecs, manualOpGroups } from "../lib/constants";
@@ -21,8 +21,8 @@ const baudrates = [9600, 19200, 38400, 57600, 115200, 230400, 250000, 500000, 10
 // ---------- 产品索引：连接前选产品，连接后徽标/摘要显示产品型号 ----------
 const selectedProduct = ref("");
 
-type Transport = "serial" | "tcp";
-const transports: [Transport, string][] = [["serial", "串口"], ["tcp", "WiFi"]];
+type Transport = "serial" | "usb" | "tcp";
+const transports: [Transport, string][] = [["serial", "串口"], ["usb", "USB"], ["tcp", "WiFi"]];
 
 // ---------- 设备连接 ----------
 
@@ -31,6 +31,10 @@ const ports = ref<CarveraSerialPort[]>([]);
 const portsLoading = ref(false);
 const portsMessage = ref("");
 const selectedPort = ref("");
+/** 自动识别到的 MakeraZ1 串口（为空表示没识别到）：下拉默认选「自动识别」，连接时后端也会再识别一次 */
+const detectedPort = ref("");
+/** 名字含 Makera 的 USB 设备（不是串口，如整机的 MakeraZ1 (USB)/WinUSB）：用于解释“为什么没有串口” */
+const usbDevices = ref<{ name: string; device_id: string; service: string }[]>([]);
 const baudrate = ref(115200);
 const wifiHost = ref("");
 const wifiPort = ref(2222);
@@ -44,13 +48,15 @@ const connError = ref("");
 const connected = computed(() => connection.value.connected);
 /** 记住的串口这次没检测到（设备没插/换了口）：下拉里保留它并标注，不悄悄改选别的口 */
 const portMissing = computed(() => Boolean(selectedPort.value) && !ports.value.some((item) => item.device === selectedPort.value));
+// 串口留空 = 自动识别 MakeraZ1（后端解析；识别不到会给出带串口列表的报错），所以不再要求必须选具体口
 const canConnect = computed(() => !connecting.value
-  && (transport.value === "serial" ? Boolean(selectedPort.value) : Boolean(wifiHost.value.trim())));
+  && (transport.value === "usb" ? true : transport.value === "serial" ? true : Boolean(wifiHost.value.trim())));
 
 const connectionLabel = computed(() => {
   const state = connection.value;
   if (!state.connected) return "";
   if (state.transport === "serial") return `串口 ${state.port} @ ${state.baudrate}`;
+  if (state.transport === "usb") return `USB MakeraZ1（${state.port ? state.port : "VID 303A:4002"}）`;
   if (state.transport === "tcp") return `WiFi ${state.host}:${state.tcp_port}`;
   return "内置仿真";
 });
@@ -99,8 +105,9 @@ function loadSettings(saved: Record<string, any>) {
   } catch {
     // 本地记录损坏时忽略，按保存的配置/默认值来
   }
-  const savedTransport = saved.transport === "tcp" ? "tcp" : "serial";
-  transport.value = stored.transport === "tcp" || (stored.transport !== "serial" && savedTransport === "tcp") ? "tcp" : "serial";
+  const known = ["serial", "usb", "tcp"] as const;
+  const savedTransport = known.find((item) => item === saved.transport) || "serial";
+  transport.value = known.find((item) => item === stored.transport) || savedTransport;
   selectedPort.value = String(stored.port ?? saved.port ?? "");
   baudrate.value = Number(stored.baudrate ?? saved.baudrate ?? 115200);
   wifiHost.value = String(stored.host ?? saved.host ?? "");
@@ -151,11 +158,20 @@ async function loadSavedDefaults() {
 async function loadPorts() {
   portsLoading.value = true;
   try {
-    const data = await api<{ driver_available: boolean; ports: CarveraSerialPort[]; message?: string }>(`${CONNECT_API}/ports`);
+    const data = await api<{ driver_available: boolean; ports: CarveraSerialPort[]; message?: string; makera?: string | null; usb_devices?: { name: string; device_id: string; service: string }[] }>(`${CONNECT_API}/ports`);
     ports.value = data.ports;
+    detectedPort.value = data.makera || "";
+    usbDevices.value = data.usb_devices || [];
     portsMessage.value = data.driver_available ? "" : (data.message || "缺少串口驱动，无法列出串口");
-    // 只有一个串口时直接选上；多个串口让用户自己选（不悄悄挑第一个）
-    if (!selectedPort.value && data.ports.length === 1) selectedPort.value = data.ports[0].device;
+    if (detectedPort.value) {
+      // 识别到 MakeraZ1：无论记忆里存的是哪个口，都切回「自动识别」——设备换 USB 口、COM 号变了也能直接连
+      if (selectedPort.value && selectedPort.value.toUpperCase() !== detectedPort.value.toUpperCase()) {
+        selectedPort.value = "";
+      }
+    } else if (!selectedPort.value && data.ports.length === 1) {
+      // 没识别到设备、又没记忆选择时，只有一个串口就选它
+      selectedPort.value = data.ports[0].device;
+    }
   } catch (error) {
     ports.value = [];
     portsMessage.value = (error as Error).message;
@@ -199,8 +215,11 @@ async function restoreConnection() {
     connection.value = state;
     if (state.transport === "serial") {
       transport.value = "serial";
-      selectedPort.value = state.port || selectedPort.value;
+      // 用户选的是「自动识别」（空）就保持自动；显式选了具体口时同步成实际连上的那个
+      if (selectedPort.value) selectedPort.value = state.port || selectedPort.value;
       baudrate.value = state.baudrate ?? baudrate.value;
+    } else if (state.transport === "usb") {
+      transport.value = "usb";
     } else if (state.transport === "tcp") {
       transport.value = "tcp";
       wifiHost.value = state.host || wifiHost.value;
@@ -216,12 +235,17 @@ async function connect() {
   if (!canConnect.value) return;
   // 目标在点击时定格：请求体、失败日志都用同一个标签
   const serial = transport.value === "serial";
-  const target = serial
-    ? `串口 ${selectedPort.value} @ ${baudrate.value}`
-    : `WiFi ${wifiHost.value.trim()}:${wifiPort.value}`;
-  const body = serial
-    ? { transport: "serial", port: selectedPort.value, baudrate: Number(baudrate.value) }
-    : { transport: "tcp", host: wifiHost.value.trim(), tcp_port: Number(wifiPort.value) };
+  const usb = transport.value === "usb";
+  const target = usb
+    ? "USB MakeraZ1"
+    : serial
+      ? `串口 ${selectedPort.value || "自动识别"} @ ${baudrate.value}`
+      : `WiFi ${wifiHost.value.trim()}:${wifiPort.value}`;
+  const body = usb
+    ? { transport: "usb" }
+    : serial
+      ? { transport: "serial", port: selectedPort.value, baudrate: Number(baudrate.value) }
+      : { transport: "tcp", host: wifiHost.value.trim(), tcp_port: Number(wifiPort.value) };
   connecting.value = true;
   connError.value = "";
   try {
@@ -290,7 +314,7 @@ async function disconnect() {
 }
 
 let released = false;
-/** 离开页面（切页、刷新、关标签）时断开并释放串口：去跑生产测试或用别的软件时，串口不会被手动页占着。 */
+/** 离开页面（切页、刷新、关标签）时断开并释放连接：去跑生产测试或用别的软件时，串口/USB 设备不会被手动页占着。 */
 function releaseOnLeave() {
   if (released || !(connected.value || connecting.value)) return;
   released = true;
@@ -428,7 +452,7 @@ function collectParams(op: string): Record<string, any> {
 /** 执行一条手动指令：结果回显在指令行下方并写入执行日志，toast 即时反馈，随后刷新状态面板。 */
 async function execute(op: string, params?: Record<string, any>) {
   if (!connected.value) {
-    toast("设备未连接：请先选择串口或 WiFi 并连接", "error");
+    toast("设备未连接：请先选择连接方式（串口 / USB / WiFi）并连接", "error");
     return;
   }
   const label = carveraOperations[op] || op;
@@ -453,6 +477,111 @@ async function execute(op: string, params?: Record<string, any>) {
     appendLog(`${label} ${formatParams(finalParams)}\n→ 失败：${message}`, "error");
     toast(`${label} 失败：${message}`, "error");
   }
+}
+
+// ---------- 下发指令：文本自动组帧 / HEX 原始帧 ----------
+
+type SendMode = "text" | "hex";
+const sendMode = ref<SendMode>("text");
+const sendText = ref("");
+const sendHex = ref("");
+const sendInput = computed(() => (sendMode.value === "text" ? sendText.value : sendHex.value));
+const sendBusy = ref(false);
+const sendResult = ref<{ kind: "pending" | "ok" | "error"; text: string } | null>(null);
+/** 帧预览：模式/输入变化后 300ms 调后端解析（只解析、不需要连接） */
+const sendPreview = reactive<{ kind: "" | "ok" | "error"; text: string; detail: any }>({ kind: "", text: "", detail: null });
+let sendPreviewTimer = 0;
+
+function clearSendPreview() {
+  sendPreview.kind = "";
+  sendPreview.text = "";
+  sendPreview.detail = null;
+}
+
+async function loadSendPreview() {
+  const data = sendInput.value.trim();
+  if (!data) {
+    clearSendPreview();
+    return;
+  }
+  try {
+    const info = await api<any>(`${CONNECT_API}/frame`, { method: "POST", body: { mode: sendMode.value, data } });
+    sendPreview.kind = "ok";
+    sendPreview.detail = info;
+    sendPreview.text = sendMode.value === "text"
+      ? `将下发 ${info.length} 字节：${info.type_name}，按固件收包格式组帧`
+      : `帧解析通过：${info.type_name}，负载 ${info.payload_text || info.payload_hex || "（空）"}`;
+  } catch (error) {
+    sendPreview.kind = "error";
+    sendPreview.detail = null;
+    sendPreview.text = (error as Error).message;
+  }
+}
+
+watch([sendMode, sendInput], () => {
+  clearTimeout(sendPreviewTimer);
+  sendPreviewTimer = window.setTimeout(loadSendPreview, 300);
+});
+
+/** raw_frame 的结构化应答 → 多行文本；文本指令的 ? 查询沿用状态摘要，其余用 formatResult。 */
+function formatSendResult(result: any): string {
+  if (result && typeof result === "object" && typeof result.state === "string") {
+    return formatStatusSummary(result);
+  }
+  if (result && typeof result === "object" && result.sent) {
+    const hex = (value: unknown) => `0x${Number(value).toString(16).toUpperCase().padStart(2, "0")}`;
+    const lines = [`已下发 ${hex(result.sent.type)} ${result.sent.type_name}（${result.sent.frame_hex}）`];
+    const received = Array.isArray(result.received) ? result.received : [];
+    if (!received.length) lines.push(`在 ${result.timeout_ms ?? "?"} ms 内没有收到应答`);
+    received.forEach((frame: any) => {
+      lines.push(`← ${hex(frame.type)} ${frame.type_name}：${frame.text || frame.payload_hex || "（空负载）"}`);
+    });
+    return lines.join("\n");
+  }
+  return formatResult(result);
+}
+
+async function sendCommand() {
+  const data = sendInput.value.trim();
+  if (!connected.value) {
+    toast("设备未连接：请先选择连接方式（串口 / USB / WiFi）并连接", "error");
+    return;
+  }
+  if (!data) {
+    toast("请先输入指令或帧数据", "error");
+    return;
+  }
+  sendBusy.value = true;
+  sendResult.value = { kind: "pending", text: "下发中…" };
+  const operation = sendMode.value === "text" ? "raw" : "raw_frame";
+  const params = sendMode.value === "text" ? { command: data } : { frame: data, timeout_ms: 2000 };
+  try {
+    const res = await api<{ result: any }>(`${CONNECT_API}/execute`, { method: "POST", body: { operation, params } });
+    const text = formatSendResult(res.result);
+    sendResult.value = { kind: "ok", text };
+    appendLog(`下发指令（${sendMode.value === "text" ? "文本" : "HEX 帧"}） ${data.length > 120 ? `${data.slice(0, 120)}…` : data}\n→ ${text}`, "ok");
+    if (sendMode.value === "text") refreshStatus();
+  } catch (error) {
+    if (isNotConnected(error)) {
+      sendResult.value = { kind: "error", text: "连接已断开" };
+      markDisconnected();
+      toast("连接已断开，指令未下发", "error");
+      return;
+    }
+    const message = (error as Error).message;
+    sendResult.value = { kind: "error", text: `失败：${message}` };
+    appendLog(`下发指令失败：${message}`, "error");
+    toast(`下发失败：${message}`, "error");
+  } finally {
+    sendBusy.value = false;
+  }
+}
+
+function clearSendInput() {
+  if (sendMode.value === "text") sendText.value = "";
+  else sendHex.value = "";
+  sendResult.value = null;
+  clearSendPreview();
 }
 
 function formatParams(params: Record<string, any>): string {
@@ -547,6 +676,7 @@ onMounted(async () => {
 });
 onUnmounted(() => {
   window.clearInterval(pollTimer);
+  window.clearTimeout(sendPreviewTimer);
   window.removeEventListener("pagehide", releaseOnLeave);
   releaseOnLeave();
 });
@@ -557,7 +687,7 @@ onUnmounted(() => {
     <div class="page-toolbar">
       <div>
         <h2>Carvera 手动控制</h2>
-        <p>选择串口或 WiFi 连接设备后才能下发指令；断开或离开本页即释放串口，连接期间其他软件（含生产测试）不能使用该串口。</p>
+        <p>选择串口、USB 或 WiFi 连接设备后才能下发指令；断开或离开本页即释放连接（串口或 USB 设备会被其他软件重新占用）。</p>
       </div>
       <div class="toolbar-actions">
         <span class="badge" :class="connBadge.className">{{ connBadge.text }}</span>
@@ -600,17 +730,31 @@ onUnmounted(() => {
                 >{{ label }}</button>
               </div>
 
-              <div v-if="transport === 'serial'" class="manual-connect-fields">
+              <div v-if="transport === 'usb'" class="manual-connect-fields">
+                <p class="manual-connect-hint">
+                  连接整机的 MakeraZ1 (USB) 接口（VID 303A / PID 4002，WinUSB）：插上 USB 即可，不需要 COM 口；
+                  设备管理器 → 通用串行总线设备 应出现 MakeraZ1 (USB)。
+                </p>
+              </div>
+              <div v-else-if="transport === 'serial'" class="manual-connect-fields">
                 <label>串口
                   <span class="manual-port-pick">
                     <select v-model="selectedPort" :disabled="connecting">
-                      <option v-if="!ports.length && !portMissing" value="">{{ portsLoading ? "正在读取…" : "未发现串口" }}</option>
+                      <option value="">自动识别 MakeraZ1{{ detectedPort ? `（${detectedPort}）` : "" }}</option>
                       <option v-if="portMissing" :value="selectedPort">{{ selectedPort }}（本次未检测到）</option>
-                      <option v-for="item in ports" :key="item.device" :value="item.device">{{ portLabel(item) }}</option>
+                      <option v-for="item in ports" :key="item.device" :value="item.device">{{ portLabel(item) }}{{ item.device === detectedPort ? "（MakeraZ1）" : "" }}</option>
                     </select>
                     <button type="button" class="btn btn-small btn-secondary" :disabled="portsLoading || connecting" @click="loadPorts">刷新</button>
                   </span>
                 </label>
+                <p v-if="transport === 'serial'" class="manual-connect-hint">
+                  <template v-if="detectedPort">已识别 MakeraZ1：{{ detectedPort }}（选「自动识别」即可，换 USB 口也不用改）</template>
+                  <template v-else-if="usbDevices.length">
+                    检测到 {{ usbDevices.map((item) => item.name).join("、") }}，但它不是串口（WinUSB/厂商自定义）——
+                    请切到上方的「USB」直连，或在设备管理器「端口 (COM 和 LPT)」下确认是否有 COM 口
+                  </template>
+                  <template v-else>未识别到 MakeraZ1：请确认 USB 已插好（整机可切到上方的「USB」直连），或在下拉里手动选择串口</template>
+                </p>
                 <label>波特率
                   <select v-model.number="baudrate" :disabled="connecting">
                     <option v-for="rate in baudrates" :key="rate" :value="rate">{{ rate }}</option>
@@ -618,7 +762,7 @@ onUnmounted(() => {
                 </label>
               </div>
 
-              <div v-else class="manual-connect-fields">
+              <div v-else-if="transport === 'tcp'" class="manual-connect-fields">
                 <label>设备 IP
                   <span class="manual-port-pick">
                     <input v-model="wifiHost" class="input" list="carvera-wifi-devices" placeholder="扫描选择或直接填写" spellcheck="false" :disabled="connecting">
@@ -645,7 +789,7 @@ onUnmounted(() => {
 
             <template v-else>
               <p class="manual-connect-summary"><strong>{{ connectionLabel }}<template v-if="displayModel"> · 产品 {{ displayModel }}</template></strong><small v-if="connection.connected_at"> · 连接于 {{ formatTime(connection.connected_at) }}</small></p>
-              <p class="manual-connect-hint">断开或离开本页后释放串口。</p>
+              <p class="manual-connect-hint">断开或离开本页后释放连接。</p>
               <div class="manual-connect-actions">
                 <button type="button" class="btn btn-secondary" @click="disconnect">断开</button>
               </div>
@@ -660,7 +804,7 @@ onUnmounted(() => {
           </div>
 
           <div class="manual-status">
-            <p v-if="!connected" class="empty-row manual-disconnected">设备未连接：请先在上方选择串口或 WiFi 并点击「连接」，连接后才能点动和下发指令。</p>
+            <p v-if="!connected" class="empty-row manual-disconnected">设备未连接：请先在上方选择连接方式（串口 / USB / WiFi）并点击「连接」，连接后才能点动和下发指令。</p>
             <p v-else-if="statusError" class="empty-row">{{ statusError }}</p>
             <template v-else-if="status">
               <div class="manual-state-hero" :class="stateClass">
@@ -742,6 +886,49 @@ onUnmounted(() => {
             <input v-model="filter" class="manual-filter input" placeholder="搜索指令：主轴 / spindle …" spellcheck="false">
           </div>
           <p v-if="!connected" class="manual-lock-note">未连接设备：指令不可执行，请先在左侧连接。</p>
+
+          <div class="manual-send">
+            <div class="manual-send-head">
+              <strong>下发指令</strong>
+              <small>按 Carvera 下位机收包格式解析：0x8668 + 长度 + 报文类型 + 数据 + CRC16 + 帧尾</small>
+            </div>
+            <div class="manual-send-tabs">
+              <button type="button" :class="{ active: sendMode === 'text' }" @click="sendMode = 'text'">文本指令</button>
+              <button type="button" :class="{ active: sendMode === 'hex' }" @click="sendMode = 'hex'">HEX 帧</button>
+              <button v-if="sendInput" type="button" class="manual-send-clear" @click="clearSendInput">清空</button>
+            </div>
+            <textarea
+              v-if="sendMode === 'text'"
+              v-model="sendText"
+              class="manual-send-input"
+              rows="2"
+              placeholder="输入指令：? / M3 S1000 / config-get sd —— 按固件收包格式自动组帧"
+              spellcheck="false"
+            />
+            <textarea
+              v-else
+              v-model="sendHex"
+              class="manual-send-input mono"
+              rows="3"
+              placeholder="粘贴完整帧 HEX，如：86 68 00 0B A2 4D 33 20 53 31 30 30 30 66 C0 55 AA"
+              spellcheck="false"
+            />
+            <div v-if="sendPreview.kind" class="manual-send-preview" :class="sendPreview.kind">
+              <strong>{{ sendPreview.text }}</strong>
+              <code v-if="sendPreview.detail" class="manual-send-frame">{{ sendPreview.detail.frame_hex }}</code>
+              <small v-if="sendMode === 'hex' && sendPreview.detail">
+                负载文本：{{ sendPreview.detail.payload_text || "（无）" }} · 负载 HEX：{{ sendPreview.detail.payload_hex || "（无）" }}
+              </small>
+            </div>
+            <div class="manual-send-actions">
+              <button class="btn btn-small btn-primary" :disabled="!connected || sendBusy || !sendInput.trim()" @click="sendCommand">
+                {{ sendBusy ? "下发中…" : "下发" }}
+              </button>
+              <small v-if="!connected">未连接：预览仍可用，下发需先连接设备</small>
+            </div>
+            <pre v-if="sendResult" class="manual-send-result" :class="sendResult.kind">{{ sendResult.text }}</pre>
+          </div>
+
           <div class="manual-tabs">
             <button
               v-for="group in manualOpGroups"
@@ -843,6 +1030,29 @@ onUnmounted(() => {
 
 /* 未连接：指令面板整体变暗，提示行说明原因 */
 .manual-lock-note { margin: 0; padding: 8px 18px; background: var(--pending-soft); color: var(--pending); font-size: 12px; }
+/* 下发指令：文本自动组帧 / HEX 帧解析（只解析不需要连接，下发需要已连接） */
+.manual-send { margin: 12px 18px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--input-bg); }
+.manual-send-head { display: flex; align-items: baseline; gap: 8px; }
+.manual-send-head strong { font-size: 12.5px; }
+.manual-send-head small { color: var(--text-3); font-size: 10.5px; }
+.manual-send-tabs { display: flex; gap: 4px; margin-top: 7px; }
+.manual-send-tabs button { padding: 4px 9px; border: 1px solid var(--border); border-radius: 5px; background: transparent; color: var(--text-3); font-size: 11px; cursor: pointer; }
+.manual-send-tabs button.active { color: var(--primary-strong); border-color: var(--primary); background: var(--primary-soft); }
+.manual-send-tabs .manual-send-clear { margin-left: auto; }
+.manual-send-tabs .manual-send-clear:hover { color: var(--fail); border-color: var(--fail); }
+.manual-send-input { width: 100%; margin-top: 7px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 12px; line-height: 1.5; resize: vertical; outline: none; }
+.manual-send-input:focus { border-color: var(--primary); }
+.manual-send-preview { margin-top: 6px; padding: 6px 8px; border-radius: 5px; font-size: 10.5px; line-height: 1.6; }
+.manual-send-preview.ok { color: var(--pass); background: var(--pass-soft); }
+.manual-send-preview.error { color: var(--fail); background: var(--fail-soft); }
+.manual-send-preview strong { display: block; font-weight: 600; }
+.manual-send-frame { display: block; margin-top: 3px; color: var(--text-2); font-size: 10px; word-break: break-all; }
+.manual-send-actions { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
+.manual-send-actions small { color: var(--text-3); font-size: 10px; }
+.manual-send-result { margin: 7px 0 0; padding: 6px 8px; border-radius: 5px; font: 10.5px/1.6 var(--mono); white-space: pre-wrap; word-break: break-all; }
+.manual-send-result.ok { color: var(--pass); background: var(--pass-soft); }
+.manual-send-result.error { color: var(--fail); background: var(--fail-soft); }
+.manual-send-result.pending { color: var(--running); background: var(--running-soft); }
 .manual-commands.locked { opacity: .6; }
 
 /* 设备状态主显区：大字状态 + 进度条 + 坐标表 + 状态芯片 */

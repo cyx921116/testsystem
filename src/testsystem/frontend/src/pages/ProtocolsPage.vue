@@ -11,7 +11,9 @@ import { downloadText, fileTimestamp, parseJsonField } from "../lib/format";
 import { protocolSymbols } from "../lib/constants";
 import type { CommLogEntry, ProtocolInfo } from "../lib/types";
 import NavIcon from "../components/NavIcon.vue";
+import SignalPointTable from "../components/SignalPointTable.vue";
 import { confirmDialog } from "../stores/confirm";
+import { invalidateCommSignals } from "../stores/commSignals";
 import { loadCommItems, openCommItemCreator } from "../stores/commItems";
 import { toast } from "../stores/toast";
 
@@ -19,9 +21,17 @@ import { toast } from "../stores/toast";
 const protocols = ref<ProtocolInfo[]>([]);
 const selectedName = ref("simulator");
 const formValues = reactive<Record<string, any>>({});
+/** 自定义信号点表：与动态字段一起并入 config.signals 保存（通讯配置页下方的「设备信号」区编辑）。 */
+const customSignals = ref<any[]>([]);
 const protocolJson = ref("");
 const testResult = reactive<{ kind: "" | "success" | "error"; text: string }>({ kind: "", text: "" });
 const saving = ref(false);
+/** 本机自动识别到的 MakeraZ1 串口（通讯配置页只用于提示；实际连接时后端会再识别一次） */
+const detectedSerial = ref<{
+  makera: string | null;
+  auto_port: string | null;
+  usb_devices: { name: string; device_id: string; service: string }[];
+} | null>(null);
 const route = useRoute();
 const router = useRouter();
 
@@ -66,6 +76,8 @@ function loadFormValues() {
     // json 类型字段在表单中以格式化文本编辑，保存时再解析（见 collectConfig）
     formValues[field.key] = field.type === "json" ? JSON.stringify(value || {}, null, 2) : value;
   });
+  const storedSignals = protocol.value?.config?.signals;
+  customSignals.value = Array.isArray(storedSignals) ? JSON.parse(JSON.stringify(storedSignals)) : [];
   protocolJson.value = JSON.stringify(protocol.value?.config || {}, null, 2);
   testResult.kind = "";
   testResult.text = "";
@@ -230,12 +242,17 @@ function collectConfig(): Record<string, any> {
     else if (field.type === "json") config[field.key] = parseJsonField(value || "{}", field.key);
     else config[field.key] = value;
   });
+  // 自定义信号点表以结构化编辑器为准（完整 JSON 里的 signals 被它覆盖）
+  if (customSignals.value.length) config.signals = JSON.parse(JSON.stringify(customSignals.value));
+  else delete config.signals;
   return config;
 }
 
 async function saveProtocol(showToast = true) {
   const config = collectConfig();
   await api(`/api/protocols/${selectedName.value}`, { method: "PUT", body: { config } });
+  // 点表可能变了：流程编排的「读取设备信号」下拉下次重新拉取目录
+  invalidateCommSignals(selectedName.value);
   savedFingerprint.value = JSON.stringify(config);
   if (protocol.value) protocol.value.config = config;
   protocolJson.value = JSON.stringify(config, null, 2);
@@ -314,8 +331,27 @@ async function clearCommLog() {
   }
 }
 
+/** 读一次本机串口识别结果：Carvera 的「串口号」旁提示“已识别 MakeraZ1：COMx”。 */
+async function loadSerialDetection() {
+  try {
+    const data = await api<{
+      makera?: string | null;
+      auto_port?: string | null;
+      usb_devices?: { name: string; device_id: string; service: string }[];
+    }>("/api/manual/carvera/ports");
+    detectedSerial.value = {
+      makera: data.makera || null,
+      auto_port: data.auto_port || null,
+      usb_devices: data.usb_devices || [],
+    };
+  } catch {
+    detectedSerial.value = null;  // 枚举失败（没装 pyserial 等）：不提示，不影响配置
+  }
+}
+
 onMounted(() => {
   loadProtocols();
+  loadSerialDetection();
   loadCommLog();
   commTimer = window.setInterval(() => { if (!commCollapsed.value) loadCommLog(); }, 2000);
 });
@@ -415,11 +451,31 @@ onUnmounted(() => window.clearInterval(commTimer));
                     :placeholder="field.placeholder || ''"
                   >
                   <small v-if="field.help">{{ field.help }}</small>
+                  <small
+                    v-if="protocol?.protocol === 'carvera' && field.key === 'port' && fieldVisible(field) && detectedSerial"
+                    class="serial-detected"
+                    :class="{ ok: detectedSerial.makera, warn: !detectedSerial.makera && detectedSerial.usb_devices.length }"
+                  >
+                    <template v-if="detectedSerial.makera">已识别 MakeraZ1：{{ detectedSerial.makera }}（串口号留空即用它，换 USB 口也不用改）</template>
+                    <template v-else-if="detectedSerial.usb_devices.length">
+                      检测到 {{ detectedSerial.usb_devices.map((item) => item.name).join("、") }}，但它不是串口（WinUSB/厂商自定义）——
+                      系统不能用串口连接：整机请把连接方式改成「USB 直连」，或在设备管理器「端口 (COM 和 LPT)」下确认是否有 COM 口
+                    </template>
+                    <template v-else>未识别到 MakeraZ1：请确认设备已插好，或填写实际串口号</template>
+                  </small>
                 </div>
               </template>
             </div>
           </section>
         </form>
+
+        <SignalPointTable
+          :name="selectedName"
+          :protocol="protocol.protocol"
+          :signals="customSignals"
+          :config-provider="collectConfig"
+          @update:signals="customSignals = $event"
+        />
 
         <details class="advanced-editor">
           <summary>完整 JSON 配置 <span>可填写驱动特定的扩展参数</span></summary>
@@ -510,6 +566,11 @@ onUnmounted(() => window.clearInterval(commTimer));
 /* 配置编辑区：描述文字 + 双列字段栅格 */
 .protocol-description { padding: 12px 18px 0; color: var(--text-2); font-size: 12.5px; }
 .protocol-form { padding: 6px 18px 0; }
+/* 串口号旁的自动识别结果：识别到用绿色，没识别到用次要色提醒 */
+.serial-detected { color: var(--text-3); }
+.serial-detected.ok { color: var(--pass); }
+/* 检测到 Makera 的 USB 设备但它不是串口：用警示色，避免被当成“没插好” */
+.serial-detected.warn { color: var(--warning); }
 .config-section { margin-top: 14px; }
 .config-section-title h3 { font-size: 13px; }
 .config-section-title p { color: var(--text-3); font-size: 11.5px; margin: 2px 0 10px; }

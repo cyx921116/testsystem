@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 账号权限页（管理员）：账号列表、新建账号、启停、重置密码，以及按账号的功能分配。 */
+/** 账号权限页（管理员）：账号列表、新建账号、启停、删除、重置密码，以及按账号的功能分配。 */
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatTime, roleText } from "../lib/format";
@@ -28,6 +28,20 @@ const filteredUsers = computed(() => {
   return users.value.filter((user) =>
     user.username.toLowerCase().includes(keyword) || (user.display_name || "").toLowerCase().includes(keyword));
 });
+
+/** 长列表先渲染前几页：几千个账号整表一次渲染要几秒，搜索时收窄、要看后面的点“显示更多”渐进展开。 */
+const PAGE_SIZE = 200;
+const visibleCount = ref(PAGE_SIZE);
+watch(search, () => { visibleCount.value = PAGE_SIZE; });
+const visibleUsers = computed(() => filteredUsers.value.slice(0, visibleCount.value));
+const hiddenCount = computed(() => Math.max(0, filteredUsers.value.length - visibleUsers.value.length));
+function showMoreUsers() { visibleCount.value += PAGE_SIZE; }
+
+/** 就地更新/移除一行：启停、分配功能、删除后不再整表重拉（几千个账号时全量刷新要 1~2 秒）。 */
+function replaceUser(updated: User) {
+  const index = users.value.findIndex((item) => item.username === updated.username);
+  if (index >= 0) users.value.splice(index, 1, updated);
+}
 
 async function loadUsers() {
   try {
@@ -73,7 +87,7 @@ async function createUser() {
   creating.value = true;
   const username = createForm.username.trim();
   try {
-    await api("/api/auth/users", {
+    const created = await api<User>("/api/auth/users", {
       method: "POST",
       body: {
         username,
@@ -85,7 +99,9 @@ async function createUser() {
     });
     createOpen.value = false;
     toast(`账号 ${username} 已创建`, "success");
-    await loadUsers();
+    users.value.push(created);
+    // 与后端列表的顺序（角色、用户名）保持一致，新行落在它该在的位置
+    users.value.sort((a, b) => a.role.localeCompare(b.role) || a.username.localeCompare(b.username));
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
@@ -93,7 +109,7 @@ async function createUser() {
   }
 }
 
-// ---------- 启停 / 重置密码 ----------
+// ---------- 启停 / 删除 / 重置密码 ----------
 
 /** 启用/停用账号：停用会让对方立即下线，先确认。 */
 async function toggleUser(user: User) {
@@ -107,11 +123,35 @@ async function toggleUser(user: User) {
     if (!ok) return;
   }
   try {
-    await api(`/api/auth/users/${encodeURIComponent(user.username)}/enabled`, { method: "PUT", body: { enabled: !user.enabled } });
+    const updated = await api<User>(`/api/auth/users/${encodeURIComponent(user.username)}/enabled`, { method: "PUT", body: { enabled: !user.enabled } });
     toast(`账号 ${user.username} 已${user.enabled ? "停用" : "启用"}`, "success");
-    await loadUsers();
+    replaceUser(updated);
   } catch (error) {
     toast((error as Error).message, "error");
+  }
+}
+
+/** 删除已停用的账号：不可恢复，先确认。启用中的账号要先停用才能删；历史报告和操作日志按用户名保留。 */
+const deleting = ref(false);
+
+async function deleteUser(user: User) {
+  const ok = await confirmDialog({
+    title: "删除账号",
+    message: `删除 ${user.display_name}（${user.username}）？删除后不可恢复；历史报告和操作日志仍按用户名保留。`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (!ok || deleting.value) return;
+  deleting.value = true;
+  try {
+    await api(`/api/auth/users/${encodeURIComponent(user.username)}`, { method: "DELETE" });
+    toast(`账号 ${user.username} 已删除`, "success");
+    const index = users.value.findIndex((item) => item.username === user.username);
+    if (index >= 0) users.value.splice(index, 1);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    deleting.value = false;
   }
 }
 
@@ -162,13 +202,13 @@ async function saveAssign() {
   if (!assignTarget.value || assignSaving.value) return;
   assignSaving.value = true;
   try {
-    await api(`/api/auth/users/${encodeURIComponent(assignTarget.value.username)}/features`, {
+    const updated = await api<User>(`/api/auth/users/${encodeURIComponent(assignTarget.value.username)}/features`, {
       method: "PUT",
       body: { features: assignFeatures.value },
     });
     toast(`已更新 ${assignTarget.value.display_name} 的功能分配`, "success");
     assignTarget.value = null;
-    await loadUsers();
+    replaceUser(updated);
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
@@ -212,7 +252,7 @@ onMounted(() => {
         <table class="data-table">
           <thead><tr><th>用户</th><th>角色</th><th>可用功能</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead>
           <tbody>
-            <tr v-for="user in filteredUsers" :key="user.username">
+            <tr v-for="user in visibleUsers" :key="user.username">
               <td>
                 <span class="sn-primary">{{ user.display_name || user.username }}<span v-if="user.username === session.user?.username" class="me-tag">当前登录</span></span>
                 <span class="sn-secondary">{{ user.username }}</span>
@@ -238,7 +278,19 @@ onMounted(() => {
                     :title="user.username === session.user?.username ? '不能停用当前登录的账号' : ''"
                     @click="toggleUser(user)"
                   >{{ user.enabled ? "停用" : "启用" }}</button>
+                  <button
+                    v-if="!user.enabled"
+                    class="text-button danger"
+                    :disabled="!user.deletable"
+                    :title="user.deletable ? '删除后不可恢复；历史报告和操作日志保留' : '内置账号只能停用，不能删除'"
+                    @click="deleteUser(user)"
+                  >删除</button>
                 </div>
+              </td>
+            </tr>
+            <tr v-if="hiddenCount > 0">
+              <td colspan="6" class="load-more-row">
+                <button class="btn btn-ghost btn-small" type="button" @click="showMoreUsers">显示更多（还有 {{ hiddenCount }} 个）</button>
               </td>
             </tr>
             <tr v-if="!filteredUsers.length"><td colspan="6" class="empty-row">{{ search ? "没有匹配的账号" : "暂无账号" }}</td></tr>
@@ -351,6 +403,7 @@ onMounted(() => {
 .role-note p { margin-top: 2px; color: var(--text-3); font-size: 12px; line-height: 1.55; }
 
 .user-search { width: 240px; height: 32px; padding: 0 10px; font-size: 12.5px; }
+.load-more-row { text-align: center; }
 /* 用户、时间、操作列不折行；空间不够时让“可用功能”的功能芯片换行 */
 .data-table td:nth-child(1), .data-table td:nth-child(5), .data-table td:nth-child(6) { white-space: nowrap; }
 .data-table .table-actions { flex-wrap: nowrap; }

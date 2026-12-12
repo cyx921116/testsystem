@@ -1,0 +1,52 @@
+# 两级部署示例：厂内主数据服务端（Hub）+ 云端汇总服务（Cloud）。
+#
+# 两个服务通常不在同一台机器上。放在一个文件里是为了先在一台机器上把整套流程演练一遍：
+#   docker compose -f docker-compose.two-tier.yml up -d --build
+# 正式部署时把 hub、cloud 两段分别放到各自的机器上（云端那台只留 cloud 段，做法见 docs/HUB_DEPLOY.md）。
+#
+# 打通两级：先在云端控制台的“站点管理”里新建站点，拿到接入 token；再到厂内 Hub 控制台的“云端上报”页
+# 填云端地址和 token。同一台机器演练时，Hub 容器里访问云端用 http://cloud:8200。
+# 云端不上来、地址填错，都不影响厂内 Hub 自己运行。
+
+services:
+  hub:
+    image: testsystem:latest
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    command: ["--hub"]
+    init: true
+    ports:
+      - "8100:8100"
+      - "8100:8100/udp"   # 终端自动发现（可选，说明见 docker-compose.yml）
+    environment:
+      TZ: Asia/Shanghai
+      TESTSYSTEM_HOST: 0.0.0.0
+      TESTSYSTEM_PORT: "8100"
+      TESTSYSTEM_DATA_DIR: /data
+      TESTSYSTEM_LOGIN_HINTS: "false"
+    volumes:
+      - testsystem-hub:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  cloud:
+    # 与厂内 Hub 同一个镜像（上面的 hub 段构建好），只是启动参数不同：--cloud 是云端汇总服务
+    image: testsystem:latest
+    command: ["--cloud"]
+    init: true
+    ports:
+      - "8200:8200"
+    environment:
+      TZ: Asia/Shanghai
+      TESTSYSTEM_HOST: 0.0.0.0
+      TESTSYSTEM_PORT: "8200"
+      TESTSYSTEM_DATA_DIR: /data
+    volumes:
+      - testsystem-cloud:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  testsystem-hub:
+  testsystem-cloud:

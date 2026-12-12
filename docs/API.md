@@ -47,6 +47,7 @@
 | `firmware` | 固件烧录 | — | ✔ |
 | `flash` | 烧录台 | — | ✔ |
 | `mes` | MES 集成 | — | — |
+| `sync` | 数据同步 | — | ✔ |
 
 下文每个接口的“权限”一列取这几种值：
 
@@ -76,23 +77,25 @@
 | PUT | `/api/auth/users/{username}/features` | 管理员 | `{features: 功能键[]}`（**整体覆盖**）→ `用户对象`。只对工程师和操作工有效 | 404 `用户不存在`；422 `未知功能：…` / `管理员拥有全部功能，无需分配` |
 | PUT | `/api/auth/users/{username}/enabled` | 管理员 | `{enabled: bool}` → `用户对象`。停用后对方立即下线 | 404；422 `不能停用当前登录账号` / `至少需要保留一个可用的管理员账号` |
 | PUT | `/api/auth/users/{username}/password` | 管理员 | `{password(8~128)}` → `{message}`。对方的所有会话随即失效 | 404；422 密码长度 |
+| DELETE | `/api/auth/users/{username}` | 管理员 | 无请求体 → `{message, username}`。只能删**已停用**的账号（启用中的先停用）；内置默认账号（admin / operator）只能停用、不能删。历史报告与操作日志按用户名保留；同名账号可以再建，被删账号的旧 Cookie 不会因此重新生效 | 404 `用户不存在`；422 `启用中的账号不能删除，请先停用` / `内置默认账号不能删除，只能停用` |
 
-**用户对象**：`{username, display_name, role, features: [功能键], enabled, created_at, updated_at}`，不含密码。
+**用户对象**：`{username, display_name, role, features: [功能键], enabled, deletable, created_at, updated_at}`，不含密码；`deletable` 表示这个账号现在能不能删（已停用且不是内置默认账号）。
 
 ## 3. 基础接口
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/health` | 公开 | → `{status: "ok", service: "testsystem", version, time, station}`。启动器用它判断端口上是不是本系统 | — |
+| GET | `/api/health` | 公开 | → `{status: "ok", service: "testsystem", version, time, station, master_revision}`。启动器用它判断端口上是不是本系统；`master_revision` 是本机主数据版本，主服务端下发了新的流程 / 产品 / 工站 / 固件时会变，页面据此自动刷新列表 | — |
 | GET | `/api/dashboard` | 登录即可 | → `{total, passed, failed, today, today_passed, today_failed, today_yield, yield, active_run_id, recent_reports: 报告列表项[], fail_ranking: [{name, count, products}], fail_ranking_days}`。只统计未删除的报告；`active_run_id` 不含调试运行 | 401 |
 
 ## 4. 流程 `/api/scripts`
 
-流程定义（v1 步骤式 / v2 控制流）的字段见[项目开发说明 §9](PROJECT_GUIDE.md) 和[控制流说明](CONTROL_FLOW.md)；Excel 表格格式见[用户使用手册 4.5](USER_MANUAL.md)。流程的下载、导出全部在前端完成（流程库列表里已有完整定义），**没有**导出接口。
+流程定义（v1 步骤式 / v2 控制流）的字段见[项目开发说明 §9](PROJECT_GUIDE.md) 和[控制流说明](CONTROL_FLOW.md)；Excel 表格格式见[用户使用手册 4.5](USER_MANUAL.md)。流程的下载、导出全部在前端完成（下载/复制按 id 取详情，导出全部走 `?include=definition`），**没有**导出接口。
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/scripts` | 登录即可 | → `流程对象[]`（启用的在前，按更新时间倒序）。执行台和流程库共用 | 401 |
+| GET | `/api/scripts` | 登录即可 | → `流程摘要对象[]`（启用的在前，按更新时间倒序）。执行台和流程库共用。**默认只发摘要不含 `definition`**（完整定义按需走 `GET /api/scripts/{id}`：几百个流程的全量定义是几十 MB，下拉和列表用不到）；`?include=definition` 返回带完整定义的全量（导出全部流程用） | 401；422 `include 仅支持 definition` |
+| GET | `/api/scripts/{script_id}` | 登录即可 | → `流程对象`（含完整 `definition`）。流程编辑器打开、执行台测试项预览按需取这一个；已停用的也能取（可编辑） | 404 `测试脚本不存在或已停用` |
 | POST | `/api/scripts` | 流程编排 | `{definition: 流程定义}` → 201 `流程对象`（版本 1）。先编译，再校验产品 / 工站绑定。**一个工站可以绑定多个流程**，不再限制同产品同工站只能有一个启用流程 | 422 编译失败 `{message, errors[]}`；422 产品 / 工站不在主数据或已停用 |
 | POST | `/api/scripts/validate` | 流程编排 | `{definition}` → `{valid: true, message, compiled}` 或 `{valid: false, errors: [逐条错误]}`。只校验不保存 | 401 / 403 |
 | PUT | `/api/scripts/{script_id}` | 流程编排 | `{definition}` → `流程对象`（版本号 +1，已停用的会重新启用）。历史报告仍引用各自的快照 | 404 `测试脚本不存在或已停用`；422 编译 / 绑定校验不通过 |
@@ -101,7 +104,9 @@
 | GET | `/api/scripts/import-table/template` | 登录即可 | → `.xlsx` 文件（示例行 + 「流程信息」+ 「说明」三张工作表） | — |
 | POST | `/api/scripts/import-table` | 流程编排 | 请求体 = `.xlsx` 原始字节（≤ 5 MB），可选 `?sheet=工作表名` → `{sheet, sheets: [], meta: {name, product_model, station_code, max_retests}, rows: [{row, name, summary}], comm_items: [{name, protocol, label, exists}], definition, valid, errors: [{row, column, message}], warnings: []}`。**只解析不保存**：确认后把 `definition` 交给新建 / 更新接口 | 422 空文件 / 超过 5 MB / 不是 xlsx / 找不到表头 / 工作表不存在 |
 
-**流程对象**：`{id, name, product_model, station_code, version, enabled, definition, created_at, updated_at}`。
+**流程摘要对象**：`{id, name, product_model, station_code, version, enabled, step_count, uid, sync_state, created_at, updated_at}`，不含 `definition`。
+
+**流程对象**：摘要字段 + `{definition}`（完整定义）。`step_count` 是顶层测试项 / 节点数（流程库显示“N 项”用），落库时算好；老数据由启动迁移回填。
 
 ## 5. 通讯配置
 
@@ -111,9 +116,11 @@
 | POST | `/api/protocols` | 通讯配置 | `{protocol: 协议类型, label: 显示名(≤40)}` → 201 `通讯项`。配置从该协议的默认值开始；名字自动生成（`serial_2`、`serial_3`…） | 409 `串口 Serial 下已有名为“…”的通讯项`；422 `不支持的协议类型：…` |
 | PATCH | `/api/protocols/{name}` | 通讯配置 | `{label}` → `通讯项` | 404 `通讯项不存在`；409 `内置通讯项不能改名`；422 `显示名不能为空` |
 | DELETE | `/api/protocols/{name}` | 通讯配置 | → `{message, name}` | 404；409 `内置通讯项不能删除`，或被启用中的流程 / 老化任务引用（`detail: {message, scripts: [流程名]}`） |
-| PUT | `/api/protocols/{name}` | 通讯配置 | `{config: 连接参数对象}` → `{message, name, config}`。先过编解码预检；密码字段带占位符表示不修改 | 404；422 编解码配置不合法 |
+| PUT | `/api/protocols/{name}` | 通讯配置 | `{config: 连接参数对象}` → `{message, name, config}`。先过编解码与信号点表预检（`config.signals` 会规范化后保存）；密码字段带占位符表示不修改 | 404；422 编解码配置 / 信号点表不合法 |
 | POST | `/api/protocols/{name}/test` | 通讯配置 | `{config}` → `{ok, message}`。用请求体里的参数**实际连接一次**，不保存 | 404；409 `无法测试连接：…正被…占用`；422 参数不合法 / 连接失败 |
+| POST | `/api/protocols/{name}/signals/test` | 通讯配置 | `{config: 连接参数对象（含 signals 点表）, keys: [信号键名](1~64)}` → `{ok, values: {键名: 值}}`。用请求体里的参数**临时连接试读**，不保存；同一来源只查询一次 | 404；409 `无法试读信号：…正被…占用`；422 配置 / 点表不合法、信号不存在或取不到值 |
 | GET | `/api/comm-items` | 流程编排或通讯配置 | → `[{name, label, protocol, protocol_label, builtin, driver_available, summary: {connection, send, receive}}]`。给流程编辑器用，不含原始配置（不会带出密码） | 401 / 403 |
+| GET | `/api/comm-items/{name}/signals` | 流程编排或通讯配置 | → `{name, protocol, items: [{key, label, group, unit, type, description, builtin, source: {kind, operation?, command?, path?, regex?, params?}}]}`。内置信号（目前 Carvera 有 80 个）+ 该通讯项的自定义点表；不含连接参数/密码 | 404 `通讯项不存在`；422 点表配置不合法 |
 | POST | `/api/comm/frame-preview` | 流程编排 | `{frame: 结构化帧定义, variables?: {名: 示例值}}` → `{hex, length, error}`。算不出时 `error` 是原因、`hex` 为空，**状态码仍是 200** | 401 / 403 |
 
 **通讯项**：`{name, protocol, protocol_label, label, builtin, description, fields: [{key, label, type, default, required, options, placeholder, group, help, depends_on}], driver_available, config, summary: {connection, send, receive}}`。`fields` 是表单字段定义，前端按它动态生成页面。
@@ -122,12 +129,13 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| POST | `/api/manual/carvera/connect` | 手动控制 | `{transport: serial\|tcp\|simulator, port?, baudrate?(默认 115200), host?, tcp_port?(默认 2222), timeout_ms?(默认 2000)}` → `{ok, message, connection, status}`。已有连接先释放，再建连并查一次状态 | 409 `无法连接：…正被…占用`；422 `连接失败：…` / 参数不合法 |
+| POST | `/api/manual/carvera/connect` | 手动控制 | `{transport: serial\|usb\|tcp\|simulator, port?, baudrate?(默认 115200), host?, tcp_port?(默认 2222), timeout_ms?(默认 2000)}` → `{ok, message, connection, status}`。已有连接先释放，再建连并查一次状态。**串口的 `port` 可以留空**：自动识别 MakeraZ1（识别结果写进连接配置的 `port`）。`transport: "usb"` 走整机 MakeraZ1 的 WinUSB bulk 接口（VID 303A / PID 4002），不需要 COM 口 | 409 `无法连接：…正被…占用`；422 `连接失败：…` / 参数不合法 / 未识别到 MakeraZ1 且没有配置串口 / 未检测到 USB 设备或设备被其他程序占用 |
 | POST | `/api/manual/carvera/disconnect` | 手动控制 | → `{message, connection: {connected: false}}` | — |
 | GET | `/api/manual/carvera/connection` | 手动控制 | → `{connected: false}`，或 `{connected, transport, port, baudrate, host, tcp_port, connected_at}`。只读，不会触发连接 | — |
-| GET | `/api/manual/carvera/ports` | 手动控制 | → `{driver_available, ports: [{device, description, hwid}]}` | — |
+| GET | `/api/manual/carvera/ports` | 手动控制、通讯配置、流程编排 | → `{driver_available, ports: [{device, description, hwid}], makera, auto_port, auto_reason, usb_devices: [{name, device_id, service}]}`。`makera` 是按描述/硬件 ID 识别到的 MakeraZ1 串口（没有为 `null`）；`auto_port`/`auto_reason` 是“串口号留空时”最终会用的口与原因；`usb_devices` 是 Windows 上名字含 Makera 的 USB 设备（整机 MakeraZ1 是 WinUSB、没有 COM 口，页面据此提示改用 USB 直连）。只枚举不连接 | — |
 | GET | `/api/manual/carvera/discover` | 手动控制 | `?timeout_ms=`（默认 3000）→ `{devices: [{name, ip, port, busy}]}`（UDP 3333 广播发现） | 422 `UDP 发现设备失败：…` |
-| POST | `/api/manual/carvera/execute` | 手动控制 | `{operation, params?: {}}` → `{ok, operation, result}`。只在已连接的会话上执行，不会自动建连 | 409 `设备未连接…`；422 操作名 / 参数不合法、设备返回错误 |
+| POST | `/api/manual/carvera/execute` | 手动控制 | `{operation, params?: {}}` → `{ok, operation, result}`。只在已连接的会话上执行，不会自动建连。`operation="raw"` 下发文本指令（`{command}`）；`operation="raw_frame"` 按固件收包格式校验后原样下发完整帧（`{frame: HEX 文本}`，返回 `{sent, received: [{type, type_name, text, payload_hex, parsed?}], timeout_ms}`） | 409 `设备未连接…`；422 操作名 / 参数不合法、设备返回错误、帧校验失败 |
+| POST | `/api/manual/carvera/frame` | 手动控制 | `{mode: text\|hex, data}` → `{ok, mode, frame_hex, length, type, type_name, payload_hex, payload_text}`。**只解析不下发、不需要连接**：`text` 按 0x8668 格式自动组帧（单字节指令 0xA1 / 多字节 0xA2，XMODEM CRC16）；`hex` 解析完整帧并校验帧头/长度/帧尾/CRC16 | 422 指令为空、HEX 不合法、CRC/帧尾校验失败 |
 | GET | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | `?limit=`（默认 200）→ `{entries: [{time, direction, summary, detail}], total}`。内存里的最近 500 条 | — |
 | DELETE | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | → `{message}` | — |
 | GET | `/api/protocols/carvera/files` | 手动控制、流程编排或通讯配置 | `?path=`（默认 `/sd/gcodes`）→ `{path, entries: [{name, raw, directory, size, date, path}]}` | 422 `设备路径必须以 /sd 开头` |
@@ -191,11 +199,11 @@
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
 | POST | `/api/test-runs/scan` | 生产测试（正式测试的预检；“流程编排”权限不能借它跑正式测试） | `{sn(≤128), script_id, station?}` → `{sn, product_model, can_start, report, active_run_id, attempt, max_attempts, message}`。`station` 是执行台选的工站，不传用终端工位。不写运行记录。**合格与复测按「SN + 流程」判定**：`report` 只带本流程最近一份报告（给“查看已有报告”用），`attempt` / `max_attempts` 也只数本流程；MES 配置关掉 `repeat_test_guard` 时这两条不拦截，`max_attempts` 返回 0（表示不限） | 404 流程不存在或已停用；422 `SN 格式不符合规则：…`；500 SN 规则本身配置错了。SN 已绑定别的产品型号时 `can_start: false`，`message` 说明已绑型号（绑定只在首次扫码建立，不会被改写） |
-| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {breakpoints: [步骤ID]}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）/ `单步调试暂仅支持步骤式（v1）流程`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 在本流程已测试合格…` / `该 SN 在本流程复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
+| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {mode?: "breakpoint"\|"only"\|"from", breakpoints?: [节点ID], target?: 节点ID}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。`debug.mode` 省略时是 `breakpoint`（从头执行、按断点暂停）；`only` 只执行 `target` 一个测试项；`from` 跳过 `target` 之前的测试项、从它开始执行到结束（`only`/`from` 必须带 `target`，且目标必须在流程里）。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）；422 `debug.mode 只能是 breakpoint / only / from` / `只执行/从选中步骤执行时必须指定 debug.target（测试节点 ID）` / `调试目标测试项 X 不在流程里`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 在本流程已测试合格…` / `该 SN 在本流程复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
 | GET | `/api/test-runs/active` | 生产测试或流程编排 | → `运行详情[]`（**列表**，全部工位的活动正式运行，按开始时间倒序）。多工位并行时一台电脑只取自己工位的那条，**调试运行不在内** | — |
 | GET | `/api/test-runs/debug-active` | 流程编排 | → 未结束的调试运行详情，或 `null`。流程编排页刷新后找回调试窗口用 | 401 / 403 |
 | GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次 | 404 运行不存在 |
-| POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"stop"}` → `运行详情`。只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行。例外：运行正停在人工确认 / 人工输入弹窗上（不在断点上）时，`stop` 同样受理，按“操作员终止测试”收尾 | 403；409 `该运行当前未处于调试暂停状态`（没暂停、已结束、上一条还没被执行） |
+| POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"stop"}` → `运行详情`。只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行。例外：运行正停在人工确认 / 人工输入弹窗上（不在断点上）时，`stop` 同样受理；`only`/`from` 直接执行模式没有暂停点，`stop` 随时受理（当前测试项跑完后退出）。均按“操作员终止测试”收尾 | 403；409 `该运行当前未处于调试暂停状态`（没暂停、已结束、上一条还没被执行；直接执行模式除 stop 外） |
 | POST | `/api/test-runs/{run_id}/interaction` | 生产测试或流程编排（弹窗等谁，谁就能确认；产线操作工不需要流程编排权限） | `{interaction_id, action: "confirm"\|"input"\|"abort", value?}` → `运行详情`。受理员工在人工确认 / 人工输入弹窗上的操作：`confirm` 确认继续；`input` 提交数值（`value` 必须是 JSON 数字，整数保持整数；按流程里配置的最小 / 最大值校验）；`abort` 终止整次测试。**返回 200 的操作一定会被执行**（与调试命令同一套防丢规则）；并行分支里一处 `abort`，这次运行其余的弹窗一并终止 | 404 运行不存在；409 `该交互不存在或已被处理`（交互 ID 不属于这次运行、已被处理、已超时、上一条还没被执行）/ `该交互已受理，请等待执行`；422 `请输入数字` / `输入值不能小于 X` / `输入值不能大于 X` / `操作类型与弹窗不符`（弹窗继续等，改了重提） |
 
 **运行详情**：
@@ -212,7 +220,7 @@
   debug_run,             // 是否调试运行
   debug,                 // 调试状态，见下；非调试运行为 null
   interactions,          // 待处理的人工交互弹窗，见下；没有待处理的为 []
-  items: [{item_id, node_id, path, iteration, name, sequence, status, expected, actual,
+  items: [{item_id, node_id, path, iteration, name, sequence, status, skipped, expected, actual,
            assertions: [{actual, operator, expected, pass, message}],
            attempts, duration_ms,   // duration_ms 不含等员工确认 / 输入的时间
            message,
@@ -223,7 +231,9 @@
 }
 ```
 
-**调试状态** `{paused, paused_at, mode: "step"|"continue", breakpoints: [步骤ID], variables, prints: [{label, value, attempt, step}], finished}`。`variables` 暂停时是即将执行的那个测试项**执行前**的变量，执行完立刻刷新为执行后的值；调试结束后仍返回最终状态（`finished: true`）。
+**测试项状态**：`PENDING` / `RUNNING` / `PASS` / `FAIL` / `SKIP`。`SKIP` 表示流程里把该项设为 `disabled: true`：没有执行、不计入合格判定（`skipped: true`，`attempts=0`、`duration_ms=0`，`message` 为「已屏蔽（流程设置）」）。
+
+**调试状态** `{paused, paused_at, mode: "step"|"continue", start_mode: "breakpoint"|"only"|"from", target, target_done, breakpoints: [步骤ID], variables, prints: [{label, value, attempt, step}], finished}`。`start_mode` 是执行范围（`breakpoint` 断点单步 / `only` 只执行选中步骤 / `from` 从选中步骤开始）；`target` 是 `only`/`from` 的目标测试节点 ID，`target_done` 表示目标是否真的执行到（`from` 可能被前置条件跳过，此时运行 `error` 会说明）。`variables` 暂停时是即将执行的那个测试项**执行前**的变量，执行完立刻刷新为执行后的值；调试结束后仍返回最终状态（`finished: true`）。`only`/`from` 不暂停，没有单步/继续命令；被跳过的 v1 测试项保持 `PENDING`，`message` 为「未执行（调试：…）」。
 
 **人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作）`interactions: [{id, run_id, kind: "confirm"|"input", message, item_path, unit, min, max, timeout_ms, created_at}]`。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面的项为 `操作员终止测试，本项未执行`。含这两个动作的流程不能用于老化（无人值守，通道会一直等）。
 
@@ -244,9 +254,9 @@
 | DELETE | `/api/reports/{report_id}/purge` | 管理员 | → `{message}`。连同逐项结果一起删除，**不可恢复** | 404；409 `只能彻底删除回收站里的报告` |
 | POST | `/api/reports/empty-trash` | 管理员 | → `{message, count}`（删除份数） | — |
 
-**报告列表项** `{id, report_no, run_id, sn, product_model, station, operator, script_name, script_version, status, summary: {total, passed, failed}, started_at, finished_at, duration_ms, mes_status, mes_uploaded}`。
+**报告列表项** `{id, report_no, run_id, sn, product_model, station, operator, script_name, script_version, status, summary: {total, passed, failed, skipped?}, started_at, finished_at, duration_ms, mes_status, mes_uploaded}`。`total` 只统计参与判定的项（`passed + failed`），流程里屏蔽的测试项单独计入 `skipped`，不影响 `status`。
 
-**报告** `{schema_version, id, report_no, sn, run_id, product_model, station, operator, script: {id, name, version, definition…}, status, started_at, finished_at, duration_ms, summary, items: [测试项结果，同运行详情], controls, flash_records, mes_status, mes_uploaded…}`。每次测试各一份报告；复测时旧报告全部保留。
+**报告** `{schema_version, id, report_no, sn, run_id, product_model, station, operator, script: {id, name, version, definition…}, status, started_at, finished_at, duration_ms, summary, items: [测试项结果，同运行详情], controls, flash_records, mes_status, mes_uploaded…}`。屏蔽项在 `items` 里 `status: "SKIP"`、`skipped: true`、`message: "已屏蔽（流程设置）"`。每次测试各一份报告；复测时旧报告全部保留。
 
 ## 11. 老化测试 `/api/aging`
 
@@ -304,6 +314,158 @@
 | GET | `/openapi.json` | 登录即可 | OpenAPI 清单。未登录 401 |
 
 静态资源在 `/static/assets/` 下（带哈希文件名，长期缓存），公开。
+
+## 13.1 主数据同步 `/api/hub`
+
+终端把流程、产品、工站推送到主数据服务端（Hub），把测试数据上传过去，并从那里接收下发的主数据与固件。
+同步配置保存在终端 settings 的 `hub` 键里；token 与接入码只写不读。终端第一次接入（或 token 失效后）凭接入码在主服务端上自助登记（`POST /api/v1/enroll`，见 13.2 节），不用人填 token；配置文件 `testsystem.conf` 的 `[hub]` 段与 `TESTSYSTEM_HUB_*` 环境变量可以预置这些项。
+
+- **主数据秒级下发**：终端开一条长轮询等着主服务端的变更通知（`GET /api/v1/master/changes?wait=25`），
+  发布后通常一秒左右就应用到本机；`/api/health` 里的 `master_revision` 随之变化，页面自动刷新流程 / 主数据 / 固件列表；
+- **心跳**：在测 / 调试 / 老化 / 烧录时每 3 秒、空闲时每 30 秒上报一次状态，主服务端的实时看板和工站效率靠它；
+- **固件**：主服务端释放固件后，终端自动下载、校验 SHA-256 并登记进本机固件仓（`status` 里的 `firmware_pending`
+  列出还没到位的）；
+- **自动补传**：断网期间的数据留在发件箱里，恢复后自动上传，不需要人工干预。
+
+Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话体系内，详见 [HUB_ARCHITECTURE.md](HUB_ARCHITECTURE.md)。
+
+> 本节列的是**终端**上的接口（请求发给终端）。主数据服务端（Hub）和云端汇总服务自己的接口见下面 13.2 节
+> （总览、终端、站点、云端上报、看板、统计等），其中不少路径与终端同名但含义不同。
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/hub/status` | 数据同步 | `{config, device_id, station_code, hub_version, site_code, hub_id, enrolled_at, discovering, master_cursor, latest_revision, last_success_at, last_error, pending, pending_total, firmware_pending, conflicts, errors, …}`：连接、游标、待上传数量、冲突与失败数量、还没到位的固件等。`config` 是 `{enabled, url, station_code, interval_seconds, timeout_seconds, verify_tls, discovery, discovery_port, has_token, has_enroll_code, managed}`——不含 token / 接入码明文，`managed` 是由配置文件预置（页面上锁定）的项；`discovering` 为真表示正在局域网里找主服务端；`hub_id` 是记住的主服务端标识 |
+| PUT | `/api/hub/config` | 管理员 | `{enabled?, url?, token?, enroll_code?, station_code?, interval_seconds?, timeout_seconds?, verify_tls?, discovery?, discovery_port?}` → `{config, message}`。保存连接配置，只改传了的项；`token` / `enroll_code` 传空字符串表示清除。`enroll_code` 是终端自助接入用的接入码：手里没有 token（或 token 失效）时终端凭它在主服务端上自己登记。改到由配置文件 `testsystem.conf` 的 `[hub]` 段（或 `TESTSYSTEM_HUB_*`）预置的项返回 409 |
+| POST | `/api/hub/test` | 数据同步 | 强制握手一次，返回 `{hub_version, station_code, site_code, device_id, latest_revision, server_time, hub_id, enrolled}`；手里没有可用的 token 时先自助接入，`enrolled` 表示这次是不是顺带登记的。没启用、没填地址时 502 |
+| POST | `/api/hub/sync-now` | 数据同步 | 唤醒后台同步线程立即执行一轮 |
+| POST | `/api/hub/backfill` | 数据同步 | 首次上传现有产品/工站/流程（MES 来源的产品/工站也会发给 Hub 供校验） |
+| POST | `/api/hub/backfill-data` | 数据同步 | 补传历史运行/报告、烧录与烧录台记录、老化轮次、扫码与审计日志；可选 `since`/`until` 本地日期 |
+| GET | `/api/hub/conflicts` | 数据同步 | 未处理的主数据冲突（本地与远端载荷） |
+| POST | `/api/hub/conflicts/{conflict_id}/resolve` | 数据同步 | `action=discard` 放弃本地改动；`action=fork` 另存为本地副本 |
+| GET | `/api/hub/errors` | 数据同步 | 未处理的同步失败（如远端流程校验不通过） |
+| POST | `/api/hub/errors/{error_id}/retry` | 数据同步 | 把失败重新排入上传队列 |
+
+## 13.2 主数据服务端与云端汇总服务的接口
+
+下面是 `testsystem --hub` / `testsystem --cloud` 自己的接口（请求发给服务端）。很多路径与终端**同名同形**（认证、流程库、
+产品 / 工站、固件、报告），服务端的控制台因此能直接复用终端的页面组件。同名接口不重复列，只说差别：
+
+| 同名接口 | 在服务端上的不同 |
+| --- | --- |
+| `POST /api/scripts`、`PUT /api/scripts/{script_id}` | 新建 / 保存的都是**草稿**：不升版本、不下发（发布走下面的 `publish`）；`PUT` 可带 `expected_draft_at`（打开时的草稿保存时间，别人在这期间保存过则 409） |
+| `GET /api/scripts/{script_id}` | 有草稿时 `definition` 是草稿的内容；`?view=published` 取正式版本（对比用） |
+| `POST /api/scripts/validate` | 多校验一项：烧录步骤引用的固件是否已在服务端释放 |
+| `GET` 类列表接口 | 云端角色支持 `?site=`（省略 = 全部站点合并）；下面的表格不再逐个写 |
+| 写接口（产品 / 工站 / 通讯项 / 固件 / 回收站） | 保存即下发到全部终端；在云端角色上一律 403 `云端汇总服务是只读的：请在厂内的主服务端上修改` |
+| `GET /api/health` | 多一个 `role`（`hub` / `cloud`），`service` 固定为 `hub` |
+| 权限 | 看数据不需要功能；改数据按服务端自己的功能目录裁决——`scripts` 流程编排、`firmware` 固件管理、`reports` 报告与维修（工程师默认三项全有，操作工只读），不是终端那套功能键 |
+
+**设备侧**（`/api/v1`，请求头 `Authorization: Bearer <设备 token>`，不走会话 Cookie；在云端用站点 token，数据写进所属站点库）：
+
+| 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
+| --- | --- | --- | --- | --- |
+| POST | `/api/v1/handshake` | 设备 token | `{device_id(8~64), app_version?, station_code?}` → `{hub_version, station_code, site_code, device_id, latest_revision, server_time, hub_id}`。把 token 绑定到这台终端；`hub_id` 是本服务端的固定标识（终端自动发现服务端时只认它） | 401 `缺少设备 token（Authorization: Bearer ...）` / token 无效或设备已停用；409 token 已绑定到另一台终端，或请求里的工站编号与 token 的不一致 |
+| POST | `/api/v1/enroll` | 接入码（或开放接入） | `{station_code(1~64), device_id(8~64), code?, app_version?, name?}（电脑名，终端在服务端上的显示名）}` → `{token, device, hub_version, hub_id, server_time, created}`。终端自助接入：不需要设备 token，凭接入码（服务端是开放接入时不用码）用自己的工站编号登记，换回这台终端的设备 token，之后照常用它。**`token` 只在这次响应里出现**；`hub_id` 与握手返回的一致。已停用的终端任何方式都不能接入；每次接入（成功或被拒）记一条操作日志「终端自助接入」（等管理员处理的被拒——被停用、编号被占用、还没开放自助接入——同一终端同一原因 10 分钟内只记第一条）。仅厂内服务端 | 403 `主服务端没有开放终端自助接入` / `主服务端要求接入码` / 接入码不正确、已失效、只能用于别的工站、已被另一台终端使用 / 终端已被管理员停用 / 云端汇总服务不接受终端接入；409 `detail.code = station_taken`：工站编号已被另一台终端占用（开放接入与通用接入码不顶替；专属接入码第一次被使用时可以），`detail` 另带 `station_code`、`last_seen_at`；422 工站编号为空或是 `*`；429 同一来源接入码连续错 8 次，锁定 10 分钟（被拒的 `detail` 都是 `{message, code, …}`） |
+| POST | `/api/v1/master/push` | 设备 token | `{entity: flow\|product\|station\|firmware\|repair, key, op: upsert\|delete, base_revision, payload}` → `{revision, entity, key, …}`。`base_revision` 与当前一致才接受并追加变更日志；内容相同视为已同步 | 409 版本冲突（`detail` 带远端实体）/ 仍被流程引用不能删；422 流程编译、产品工站绑定、固件未释放；403 云端的站点接入账号不能直接推送 |
+| GET | `/api/v1/master/changes` | 设备 token | `?since=&limit=(默认 200，≤500)&wait=(秒，≤60)` → `{latest, next_since, has_more, changes: [{revision, entity, key, op, payload}]}`（`payload` 是实体**当前**内容，删除为墓碑）。带 `wait` 且没有新变更时在服务端挂起，一有变更立即返回 | 401 |
+| GET | `/api/v1/firmware/{name}/download` | 设备 token | → 固件文件（流式），响应头 `X-Firmware-Sha256`、`X-Firmware-Size`。仅厂内服务端 | 404 `固件 … 没有发布到服务器`；410 仓库里的文件缺失 |
+| POST | `/api/v1/status` | 设备 token | 心跳：`{device_id, app_version?, master_cursor, run?: {run_id, sn, product_model, flow_uid, flow_name, started_at, elapsed_ms, total, done, passed, failed, skipped}, debug?: bool, aging?: {job_id, name, started_at, channels: [{channel_no, sn, status, cycle, cycles}]}, flash?: 烧录台任务数, pending?: 待上传数量}` → `{ok, server_time, latest_revision}`（终端发现比自己的新就立刻去拉） | 401；409 token 已绑定到另一台终端；403 云端的站点接入账号 |
+| POST | `/api/v1/ingest/run` | 设备 token | 运行包 `{station, run: {id, …}, items: [测试项], controls?: [控制事件], flash_records?: [烧录记录], report: {report_no, report_json}, debug?}` → `{ok, run_id, report_no}`。按 `(工站, run_id)` 幂等；单步调试没有报告，按 `debug` 放行 | 422 `运行包缺少 run.id` / `运行包缺少 report.report_no / report.report_json`；409 `报告 … 已存在且内容不同（报告不可修改）`；409 工站不在主数据（主数据不为空时） |
+| POST | `/api/v1/ingest/report-state` | 设备 token | `{report_no, action: delete\|restore\|purge\|mes, at?, mes?, logs?}` → `{ok}`。报告还没到时返回 `{ok, ignored: true}`（事件等对应的运行包先到） | 422 `缺少 report_no 或 action 非法` |
+| POST | `/api/v1/ingest/flash` | 设备 token | `{station, batch_id, seq?, records?: [烧录记录], jobs?: [烧录台任务]}` → `{ok, count}`。按批次幂等，状态快照按 `seq` 丢弃旧的 | 401 |
+| POST | `/api/v1/ingest/aging` | 设备 token | `{station, batch_id, seq?, job, channels: [通道快照], cycles?: [轮次], complete?, deleted?}` → `{ok, channels, cycles, dropped}` | 422 `缺少老化任务 id` |
+| POST | `/api/v1/ingest/scan` | 设备 token | `{station, batch_id, events: [扫码预检结果]}` → `{ok, count}` | 401 |
+| POST | `/api/v1/ingest/audit` | 设备 token | `{station, batch_id, records: [操作日志]}` → `{ok, count}` | 401 |
+| POST | `/api/v1/uplink/master` | 站点 token（仅云端） | `{since, latest, changes: [{revision, entity, key, op, payload}]}` → `{ok, applied, skipped, failed: […], applied_to, latest}`。只应用比云端已有的版本更新的变更 | 401 |
+
+**管理**（浏览器会话；查询登录即可，写操作仅管理员）：
+
+| 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/hub/overview` | 登录即可 | 厂内 → `{role, site_code, hub_version, devices, master, reports, runs, flash_records, aging_cycles, audit_logs}`；云端 → `{role, hub_version, sites, by_site, totals}`（`?site=` 指定时是该站点的明细） | 401 |
+| GET | `/api/hub/devices` | 登录即可 | → `[{station_code, name, device_id, app_version, enabled, last_seen_at, site_code, created_at}]`，不含 token。仅厂内服务端 | 401 |
+| POST | `/api/hub/devices` | 管理员 | `{station_code(≤64), name(≤120)}` → 201 `{device, token}`。手动登记一台终端（不靠接入码的方式）；**`token` 只在这次响应里出现** | 409 工站编号已登记 |
+| POST | `/api/hub/devices/{station_code}/token` | 管理员 | → `{device, token}`。重置 token：旧的立即失效，并解除设备绑定——这个工站编号空出来，能凭接入码（或开放接入）登记的终端一分钟内自动重新接入（通用接入码或开放接入哪台都行，专属接入码仍只认它原来那台）；也可以把新 token 手动填到终端 | 404 |
+| PUT | `/api/hub/devices/{station_code}/enabled` | 管理员 | `{enabled}` → 设备对象。停用后这台终端的请求一律被拒 | 404 |
+| GET | `/api/hub/enrollment` | 登录即可 | → `{mode, discovery, discovery_listening, discovery_port, discovery_error, discovery_local_only, discovery_url, updated_at, global_code, station_codes: [{id, station_code, note, enabled, expired, expires_at, uses, device_id, created_by, created_at, last_used_at}]}`。终端自助接入的全貌：`mode` 是接入方式（`off` 关闭 / `open` 开放接入 / `code` 接入码），`discovery` 是「允许终端自动发现本服务端」，`discovery_listening` 表示 UDP 应答是否真的在监听，`discovery_port` / `discovery_error` 是应答端口和没监听上的原因（开关开着却为 false：端口被占、被防火墙或杀毒软件拦了）；`discovery_local_only` 为 true 表示网页服务只监听本机地址，只有同一台电脑上的终端能发现并连上；`discovery_url` 是配置里写死的对外网址（`[hub] advertise_url`，Docker 部署用；没配是空串）；`global_code` 是当前通用接入码的信息（没有为 `null`），`station_codes` 是发出去的专属接入码（新的在前，含已作废、已过期的）。**不含接入码明文**。仅厂内服务端 | 401 |
+| PUT | `/api/hub/enrollment` | 管理员 | `{mode?, discovery?}` → 同上。改接入方式与自动发现开关，没传的项保留原值。`open`：能访问到服务端的终端装上程序就能登记（只适合可信的厂内网络）；`code`：要通用接入码或专属接入码。仅厂内服务端 | 401 / 403；422 `mode` 不合法 |
+| POST | `/api/hub/enrollment` | 管理员 | → 同上，另带 `enroll_code`。生成（或重新生成）通用接入码：全厂共用，任何工站编号都能用；接入方式切到 `code`。**明文只在这次响应里出现**，旧的通用接入码立即作废。仅厂内服务端 | 401 / 403 |
+| DELETE | `/api/hub/enrollment` | 管理员 | → 同上。关闭终端自助接入（方式改回 `off`）并作废通用接入码；已接入的终端不受影响，专属接入码留着。仅厂内服务端 | 401 / 403 |
+| POST | `/api/hub/enrollment/codes` | 管理员 | `{station_code(1~64), note?(≤120), days?(1~365，默认 30)}` → 201 `{item, enroll_code, mode: "code"}`。为一个工站编号生成专属接入码：一码只给一台终端（第一次被谁使用就归谁），到期没用失效；工站编号已被别的终端占用时，这个码**第一次被使用时允许顶替**（旧 token 立即失效）；用过的专属接入码只认它自己那台终端，不能再顶替。**明文只在这次响应里出现**；接入方式切到 `code`。仅厂内服务端 | 401 / 403；422 工站编号为空或是 `*` |
+| DELETE | `/api/hub/enrollment/codes/{code_id}` | 管理员 | → 接入码信息（`enabled: false`）。作废一个专属接入码，重复作废不出错。仅厂内服务端 | 401 / 403；404 接入码不存在 |
+| GET | `/api/hub/sites` | 管理员 | → `[{code, name, enabled, device_id, last_seen_at, online, …}]`（含在线状态，不含 token）。仅云端 | 401 / 403 |
+| POST | `/api/hub/sites` | 管理员 | `{code(字母 / 数字开头，字母数字下划线点横线，≤64), name(≤120)}` → 201 `{site, token}`（只显示一次）。仅云端 | 409 站点编号已存在；422 编号不合法 |
+| POST | `/api/hub/sites/{site_code}/token` | 管理员 | → `{site, token}`。重置站点 token | 404 |
+| PUT | `/api/hub/sites/{site_code}/enabled` | 管理员 | `{enabled}` → 站点对象。停用后该厂的上报被拒 | 404 |
+| PUT | `/api/hub/sites/{site_code}` | 管理员 | `{name(≤120)}` → 站点对象。改站点名称 | 404 |
+| GET | `/api/hub/reports` | 登录即可 | `?sn=&station=&status=&site=&limit=(≤200)&offset=` → `{total, items: [报告列表项]}`。精简版报告查询（旧版管理页用），完整筛选用 `/api/reports` | 401 |
+| GET | `/api/hub/reports/{report_no}/download` | 登录即可 | `?site=` → 报告 JSON 文件 | 404 报告不存在；410 报告文件缺失 |
+| GET | `/api/hub/master` | 登录即可 | `?site=` → `{products: […], stations: […], flows: [{…, version, revision, enabled}]}` | 401 |
+| GET | `/api/hub/batches` | 登录即可 | `?limit=(≤200)&site=` → `[最近收到的数据批次]`（排障用） | 401 |
+| GET | `/api/hub/uplink` | 管理员 | → `{config(不含 token), device_id, cloud_version, site_code, master_cursor, master_latest, pending, pending_total, reports_unsynced, oldest_pending, last_success_at, last_error, last_error_at, errors}`。仅厂内服务端 | 401 / 403 |
+| PUT | `/api/hub/uplink/config` | 管理员 | `{enabled?, url?(≤300), token?(≤200), interval_seconds?(5~600), timeout_seconds?(3~300), verify_tls?}` → 同状态接口。启用时地址与 token 必须齐全 | 422 |
+| POST | `/api/hub/uplink/test` | 管理员 | → 立即和云端握手的结果（云端版本、所属站点）；没启用也能测 | 连不上时返回失败信息 |
+| POST | `/api/hub/uplink/sync` | 管理员 | → 让上报线程立刻跑一轮，返回状态 | — |
+| POST | `/api/hub/uplink/backfill` | 管理员 | `{days?(0~3650), limit?(1~20000，默认 5000)}` → 加入队列的数量等。把还没有云端确认标记的历史报告加入上报队列，可重复执行 | — |
+| GET | `/api/hub/uplink/errors` | 管理员 | `?limit=(≤500)` → `[上报失败记录]` | 401 / 403 |
+| DELETE | `/api/hub/uplink/errors/{error_id}` | 管理员 | → 忽略一条上报失败记录 | 404 |
+
+**看板、实时与统计**（都是 `GET`、登录即可；`range` 取 `today` / `24h` / `7d` / `30d`，云端角色另有 `?site=`）：
+
+| 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/hub/dashboard` | 登录即可 | `?range=today&product=&station=&site=` → `{range, product, station, site, offset_minutes, generated_at, cache_age_s, data_revision, period, kpis, previous, trend, by_station, by_product, by_operator, by_flow, fail_ranking, repairs, latest, hourly, aborted, abnormal, debug, mes, scans, flash, aging}`。口径见 [HUB_ARCHITECTURE.md](HUB_ARCHITECTURE.md) 第 8 节；`data_revision` 是算这份看板时的统计数据代数（有测试数据落库才变），与 `/api/hub/live` 的一致说明已是最新 | 401；422 `range 只能是 today / 24h / 7d / 30d` |
+| GET | `/api/hub/dashboard/settings` | 登录即可 | → `{daily_target, aging_pass_keep_days}` | 401 |
+| PUT | `/api/hub/dashboard/settings` | 管理员 | `{daily_target?(0~10⁷), aging_pass_keep_days?(0~3650)}` → 同上。没传的项保留原值 | 401 / 403；422 |
+| GET | `/api/hub/live` | 登录即可 | → `{supported, server_time, offline_after_s, latest_revision, data_revision, terminals, summary, testing: [在测产品], aging: [老化概况]}`。云端 `supported: false`；`data_revision` 是统计数据代数，每有一批测试数据落库就变（心跳不算） | 401 |
+| GET | `/api/hub/stats/aging` | 登录即可 | `?range=&product=&station=&site=` → `{summary, by_job, by_product, by_station, first_fail, fail_reasons, trend}` | 401；422 |
+| GET | `/api/hub/stats/aging/metrics` | 登录即可 | `?station=&job=&channel=&points=(10~2000)&rows=(10~20000)&site=` → 一个老化任务（或其中一个通道）最近若干轮的监控变量：统计值、趋势序列与停机限值 | 401；422 |
+| GET | `/api/hub/stats/flash` | 登录即可 | 同筛选 → `{summary, by_firmware, by_backend, by_target, by_product, by_station, by_operator, by_status, reasons, job_reasons, active_jobs, trend}` | 401；422 |
+| GET | `/api/hub/stats/items` | 登录即可 | 同筛选，另有 `?item=`（测试项名；给了就出该测试项的明细与 SPC 序列，否则是全部测试项的排行）→ `{summary, items, trend}` | 401；422 |
+| GET | `/api/hub/stats/stations` | 登录即可 | 同筛选 → `{summary, stations: [{在线 / 有活 / 在测 / 调试 / 老化 / 烧录时长, 利用率, 节拍, 测试量, 良率}], distribution, activity_supported}` | 401；422 |
+| GET | `/api/hub/stats/audit` | 登录即可 | `?range=&username=&action=&q=&source=(all\|terminal\|console)&logins=(是否含登录事件)&limit=(≤500)` → `{summary, by_action, by_user, by_station, failures, events, actions, users, trend}` | 401；422 |
+| GET | `/api/hub/audit` | 登录即可 | `?username=&action=&limit=&offset=` → `{total, items: [控制台操作日志], actions: [可筛选的操作名]}` | 401 |
+| GET | `/api/hub/sn/{sn}` | 登录即可 | `?site=` → 这个 SN 的扫码、测试、烧录、老化、维修、调试时间线与各类明细。云端不指定站点时逐站点查找 | 404 |
+
+**流程编排**：
+
+| 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
+| --- | --- | --- | --- | --- |
+| POST | `/api/scripts/{script_id}/publish` | 流程编排 | `{rebase?: bool}` → `{message, flow, revision, changed}`。完整校验 → 内容变了版本 +1 并启用 → 写变更日志、唤醒终端的长轮询 → 清掉草稿。内容没变只清草稿 | 404；409 `没有待发布的修改` / `流程还没有内容：先保存草稿再发布` / 起草之后正式版本被别人更新过（对比后带 `rebase` 重试即覆盖）；422 校验不通过 |
+| POST | `/api/scripts/{script_id}/draft/discard` | 流程编排 | → `{ok, flow}`。放弃草稿，正式版本不受影响 | 404；409 没有待发布的草稿 |
+| POST | `/api/scripts/{script_id}/enable` | 流程编排 | → `{message, …}`。重新启用已停用的流程，不升版本；下发到各终端 | 404；409 `流程还没有发布，先发布再启用 / 停用` |
+| GET | `/api/scripts/{script_id}/distribution` | 登录即可 | `?site=` → 这份流程下发到各终端的进度：哪几台已经拿到、哪几台还没拉（离线 / 版本落后） | 404 |
+| POST | `/api/comm-items` | 流程编排 | `{name?(≤40，留空自动生成), protocol(≤32), label(≤40)}` → 201 `{message, …}`。只登记名字 / 协议类型 / 显示名，不含连接配置 | 422 `不支持的协议类型：…` / 名字不合法；409 是内置通讯项的名字 / `通讯项 … 已存在` |
+| PUT | `/api/comm-items/{name}` | 流程编排 | `{label(≤40)}` → `{message, name, label}`（只改显示名，引用它的流程不受影响） | 404 `通讯项 … 没有在目录里登记` |
+| DELETE | `/api/comm-items/{name}` | 流程编排 | → `{ok, name, label, message}`。从目录移除 | 404；409 `通讯项 … 仍被流程引用（…），请先改这些流程` |
+
+**维修登记**：
+
+| 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/repairs` | 登录即可 | `?sn=&product_model=&station=&result=&defect_code=&date_from=&date_to=&site=&limit=(≤200)&offset=` → `{total, items: [维修记录]}` | 401 |
+| POST | `/api/repairs` | 报告与维修 | `{sn?, product_model?, station_code?, flow_uid?, report_no?, defect_code?, phenomenon?, cause?, action?, parts?, operator?, result?: FIXED\|SCRAP\|PENDING}` → 201 维修记录。带 `report_no` 时产品 / 工站 / 流程按报告自动填 | 422 `SN 不能为空`；404 `报告 … 不存在` |
+| GET | `/api/repairs/{repair_id}` | 登录即可 | `?site=` → 维修记录 | 404 |
+| PUT | `/api/repairs/{repair_id}` | 报告与维修 | 同登记字段（只更新带上的；登记人与登记时间不变） → 维修记录 | 404 |
+| DELETE | `/api/repairs/{repair_id}` | 报告与维修 | → `{ok, …}`。各终端与云端同步删除 | 404 |
+| GET | `/api/repair-codes` | 登录即可 | `?site=` → `[{code, name, category, sort, in_use, updated_at}]` | 401 |
+| PUT | `/api/repair-codes` | 报告与维修 | `{items: [{code, name, category?, sort?}]}`（**全量**，最多 200 条） → 同上。不在列表里且没被维修记录用到的编码删除 | 422 编码不合法（大写字母开头，字母 / 数字 / 下划线，≤64） |
+
+**报告**（服务端按**报告号**操作；终端上是按报告 id）：
+
+| 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/reports/{report_no}` | 登录即可 | `?site=` → `{…列表字段, report: 完整报告 JSON}` | 404 |
+| GET | `/api/reports/{report_no}/download` | 登录即可 | `?site=` → 报告 JSON 文件（文件名即报告编号） | 404；410 报告文件缺失 |
+| DELETE | `/api/reports/{report_no}` | 管理员 | `?site=` → `{message, report}`。进回收站，可恢复 | 404；409 `报告已经在回收站里` |
+| POST | `/api/reports/{report_no}/restore` | 管理员 | `?site=` → `{message, report}`。从回收站恢复 | 404；409 `报告不在回收站里` |
+| DELETE | `/api/reports/{report_no}/purge` | 管理员 | `?site=` → `{ok, report_no, message}`。连同报告文件一起删除，不可恢复 | 404；409 `只能彻底删除回收站里的报告` |
+
+**页面**：`GET /` 是控制台入口 `hub.html`（构建产物缺失时回退到随包的轻量管理页）；`GET /legacy` 始终是旧版轻量管理页；
+`/static/` 提供控制台的脚本与样式（每次都向服务端确认一次，没有就 304）。控制台是单页应用（哈希路由）：`#/` 看板、
+`#/stats/*` 统计、`#/flows` 流程编排、`#/master` 产品与工站、`#/firmware` 固件仓库、`#/repairs` 维修登记、
+`#/reports` 测试报告、`#/terminals` 终端管理、`#/sites` 站点管理（云端）、`#/uplink` 云端上报、`#/users` 账号权限、
+`#/system` 系统概览。使用说明见 [HUB_CONSOLE.md](HUB_CONSOLE.md)。
 
 ## 14. 调用示例
 
@@ -451,9 +613,10 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 
 | 接口 | 变化 |
 | --- | --- |
-| `POST /api/scripts`、`PUT /api/scripts/{id}` | **不再**因「同产品同工站已有启用流程」返回 409；`station_code` 只校验主数据存在且启用 |
+| `POST /api/scripts`、`PUT /api/scripts/{id}` | 测试项（v1 步骤 / v2 `test` 节点）新增可选 `disabled`（布尔，true = 屏蔽该项：执行时跳过、不参与判定；编译时把 false 规范化掉，非布尔 422）；**不再**因「同产品同工站已有启用流程」返回 409；`station_code` 只校验主数据存在且启用 |
+| `GET /api/test-runs/{id}`、报告接口 | 测试项新增 `skipped`；屏蔽项 `status` 为 `SKIP`。报告 `summary` 新增 `skipped`，`total` 改为只统计参与判定的项（`passed + failed`）；筛选字段不变 |
 | `POST /api/test-runs/scan` | 合格与复测判定按「SN + 流程」：`report` 只带本流程最近一份报告，`attempt` / `max_attempts` 只数本流程；MES 配置关闭 `repeat_test_guard` 时返回 `max_attempts: 0`（不限），`message` 说明限制已关闭 |
-| `POST /api/test-runs` | 事务内复检同样按「SN + 流程」；关闭 `repeat_test_guard` 时跳过「已合格」与次数上限（其余工位/资源/并行限制不变） |
+| `POST /api/test-runs` | 事务内复检同样按「SN + 流程」；关闭 `repeat_test_guard` 时跳过「已合格」与次数上限（其余工位/资源/并行限制不变）。`debug` 新增 `mode` / `target`：`only` 只执行选中测试项、`from` 从选中测试项开始往后执行；省略 `mode` 仍是原来的断点单步。调试状态新增 `start_mode` / `target` / `target_done` |
 | `GET / PUT /api/mes/config` | 新增 `repeat_test_guard: {enabled}`（默认 `{enabled: true}`）；`enabled` 非布尔 422 |
 | `GET /api/reports`、`GET /api/reports/export.csv` 等 | 报告新增 `script_id`（所属流程）；筛选与分页字段不变 |
 
