@@ -17,6 +17,11 @@ from testsystem.hub.app import create_app
 from testsystem.hub.database import HubDatabase
 from testsystem.hub.storage import ArtifactStorage
 from testsystem.updater import platform_tag
+from testsystem.version import APP_VERSION
+
+#: 假包用的“比当前版本新”的版本号：这些用例断言的是「有更新可用」，跟随实际版本走，不要硬编码
+NEWER = ".".join([*APP_VERSION.split(".")[:-1], str(int(APP_VERSION.split(".")[-1]) + 1)])
+
 
 
 @pytest.fixture()
@@ -62,7 +67,7 @@ def hub(tmp_path):
         }
 
 
-def make_package(directory, version: str = "0.9.1", platform: str | None = None) -> Any:
+def make_package(directory, version: str = NEWER, platform: str | None = None) -> Any:
     """构造一个符合命名规则的假发布包（目录名与文件名一致），返回文件路径。"""
     platform = platform or platform_tag()
     root = f"testsystem-{version}-{platform}"
@@ -83,32 +88,34 @@ def test_upload_publish_and_device_fetch(hub):
     created = upload(hub["client"], archive, notes="首个在线更新包")
     assert created.status_code == 201, created.text
     entry = created.json()["package"]
-    assert entry["version"] == "0.9.1"
+    assert entry["version"] == NEWER
     assert entry["platform"] == platform_tag()
     assert entry["notes"] == "首个在线更新包"
     assert entry["published_by"] == "admin"
 
-    # 控制台总览里有这份包，并标记为本机可安装（版本比 0.9.0 新）
+    # 控制台总览里有这份包，并标记为本机可安装（版本比当前服务端版本新）
     overview = hub["client"].get("/api/update")
     assert overview.status_code == 200
     payload = overview.json()
-    assert payload["version"] == "0.9.0"
-    assert [p["version"] for p in payload["packages"]] == ["0.9.1"]
-    assert payload["installable"]["version"] == "0.9.1"
+    assert payload["version"] == APP_VERSION
+    assert [p["version"] for p in payload["packages"]] == [NEWER]
+    assert payload["installable"]["version"] == NEWER
 
     # 终端：拉清单 → 下载 → 内容与登记一致
     latest = hub["client"].get("/api/v1/update/latest", headers=hub["device_headers"], params={"platform": platform_tag()})
     assert latest.status_code == 200
     package = latest.json()["package"]
-    assert package["version"] == "0.9.1" and package["sha256"] == entry["sha256"]
+    assert package["version"] == NEWER and package["sha256"] == entry["sha256"]
     download = hub["client"].get(f"/api/v1/update/download/{entry['id']}", headers=hub["device_headers"])
     assert download.status_code == 200
     assert download.headers["X-Update-Sha256"] == entry["sha256"]
     assert hub["ctx"].updates.verify_file(entry["sha256"], entry["size"])
 
-    # 没发布过的平台：package 为 null（终端当作已是最新）
+    # 没发布过的平台：package 为 null（终端当作已是最新）。挑一个不是当前平台的标签——
+    # 这个用例在 Windows 和 Ubuntu 的 CI 上都会跑，当前平台是什么取决于跑在哪儿
+    other_platform = "linux-x64" if platform_tag() != "linux-x64" else "windows-x64"
     empty = hub["client"].get(
-        "/api/v1/update/latest", headers=hub["device_headers"], params={"platform": "linux-x64"}
+        "/api/v1/update/latest", headers=hub["device_headers"], params={"platform": other_platform}
     )
     assert empty.status_code == 200 and empty.json()["package"] is None
 

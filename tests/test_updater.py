@@ -22,6 +22,10 @@ import testsystem.updater as updater
 from testsystem.database import Database
 from testsystem.version import APP_VERSION
 
+#: 假包用的“比当前版本新”的版本号：这些用例断言的是「有更新可用」，跟随实际版本走，不要硬编码
+NEWER = ".".join([*APP_VERSION.split(".")[:-1], str(int(APP_VERSION.split(".")[-1]) + 1)])
+
+
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
@@ -33,7 +37,7 @@ def env(tmp_path, monkeypatch):
     return SimpleNamespace(tmp_path=tmp_path, database=database)
 
 
-def make_package(directory, version: str = "0.9.1", platform: str | None = None, *, suffix: str = "zip",
+def make_package(directory, version: str = NEWER, platform: str | None = None, *, suffix: str = "zip",
                  with_data: bool = False) -> Any:
     """构造一个符合命名规则的假发布包，返回文件路径。"""
     platform = platform or updater.platform_tag()
@@ -101,7 +105,7 @@ def test_stage_package_skips_data_and_conf(env):
     # 包里带的现网数据与配置一律丢弃：绝不能盖掉终端上真实的数据
     assert not (root / "testsystem" / "data").exists()
     assert not (root / "testsystem" / "testsystem.conf").exists()
-    assert staged["version"] == "0.9.1"
+    assert staged["version"] == NEWER
     assert staged["platform"] == updater.platform_tag()
 
 
@@ -144,7 +148,7 @@ class FakeClient:
         return target
 
 
-def _package_entry(version: str = "0.9.1") -> dict[str, Any]:
+def _package_entry(version: str = NEWER) -> dict[str, Any]:
     return {
         "id": 1,
         "version": version,
@@ -168,11 +172,11 @@ def test_update_manager_check_download_ready(env, monkeypatch):
     manager.start()
     try:
         summary = manager.check_now()
-        assert summary["available"]["version"] == "0.9.1"
+        assert summary["available"]["version"] == NEWER
         status = manager.status()
         assert status["phase"] == "ready"
-        assert status["available"]["version"] == "0.9.1"
-        assert status["staged"]["version"] == "0.9.1"
+        assert status["available"]["version"] == NEWER
+        assert status["staged"]["version"] == NEWER
         # 再查一次同一个包：不重复下载，保持就绪
         manager.check_now()
         assert fake.downloads == 1
@@ -259,7 +263,7 @@ def test_install_generates_script_and_requests_shutdown(env, monkeypatch):
     monkeypatch.setattr(updater.server_runtime, "request_shutdown", lambda: shutdowns.append(True) or True)
 
     result = updater.install_update(staged)
-    assert result["target_version"] == "0.9.1"
+    assert result["target_version"] == NEWER
     assert len(spawned) == 1
     assert shutdowns == [True]
     script_path = Path(spawned[0][0][-1])
@@ -280,7 +284,7 @@ def test_install_generates_script_and_requests_shutdown(env, monkeypatch):
         assert "systemctl restart testsystem" in text
     # pending.json 已写下目标版本（新版本启动对账用）
     pending = json.loads((updater.updates_dir() / "pending.json").read_text(encoding="utf-8"))
-    assert pending["target"] == "0.9.1"
+    assert pending["target"] == NEWER
 
 
 def test_settle_pending_update(env):
@@ -344,7 +348,7 @@ def test_update_check_finds_version(env, monkeypatch):
     client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
     summary = client.post("/api/update/check")
     assert summary.status_code == 200
-    assert summary.json()["available"]["version"] == "0.9.1"
+    assert summary.json()["available"]["version"] == NEWER
     status = client.get("/api/update/status").json()
     assert status["phase"] == "ready"
     assert status["available"]["notes"] == "修复若干问题"
