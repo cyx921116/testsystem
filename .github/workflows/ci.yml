@@ -104,10 +104,11 @@ jobs:
       - name: 打包发布包（PyInstaller 目录式打包 + 部署脚本）
         run: uv run --extra hardware --with pyinstaller python packaging/build.py
       # 产线数据（src/data，已入库）随包分发，替代以前发版后本地跑 inject_release.py 的手工步骤。
-      # 默认脱敏：账号（密码哈希）与会话签名密钥不进包，解压首启重建 admin/operator 默认账号
+      # 默认脱敏：账号（密码哈希）与会话签名密钥不进包，解压首启重建 admin/operator 默认账号。
+      # dist/ 里同时有压缩包和解包后的发布目录，glob 必须只取压缩包那一个文件
       - name: 注入产线数据（src/data → testsystem/data，默认脱敏）
         shell: bash
-        run: python packaging/build.py --inject-data dist/testsystem-*
+        run: python packaging/build.py --inject-data "$(ls dist/testsystem-*.zip dist/testsystem-*.tar.gz | head -1)"
       - name: 收集产物
         shell: bash
         run: |
