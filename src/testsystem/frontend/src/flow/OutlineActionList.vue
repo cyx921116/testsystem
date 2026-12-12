@@ -91,7 +91,7 @@ function toggle(index: number) {
           </span>
         </div>
         <div v-if="active === index" class="step-action-editor">
-          <ActionFields :action="action" :protocol="node.protocol" @change="(updated) => updateAt(index, updated)" />
+          <ActionFields :action="action" :protocol="node.protocol" :comm="node.comm" @change="(updated) => updateAt(index, updated)" />
         </div>
       </div>
     </template>

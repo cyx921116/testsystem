@@ -4,6 +4,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { formatDuration } from "../lib/format";
 import type { DebugState, RunItem, TestRun } from "../lib/types";
+import { revealRow } from "../lib/scrollFollow";
 import { collectDebugTestNodes } from "../flow/model";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
@@ -123,6 +124,25 @@ function isPausedItem(item: RunItem): boolean {
 }
 
 const pausedItem = computed<RunItem | null>(() => (run.value?.items || []).find(isPausedItem) || null);
+const stepsEl = ref<HTMLElement | null>(null);
+
+/**
+ * 光标所在的步骤：暂停时是停下的那一项（v2 在执行时才登记明细，起步即暂停 / 循环下一轮时列表里还没有这一行，
+ * 落在末尾补的“即将执行”行）；运行中是正在执行的那一项。
+ */
+const cursorIndex = computed(() => {
+  const items = run.value?.items;
+  if (!items) return -1;
+  const index = items.findIndex(paused.value ? isPausedItem : (item: RunItem) => item.status === "RUNNING");
+  return index >= 0 ? index : (paused.value ? items.length : -1);
+});
+
+// 光标换行时把它滚进视野：流程长（几十项）时，停在哪一步 / 跑到哪一步一眼能看到，不用每走一步手动滚一次列表
+watch([() => run.value?.id, cursorIndex], () => {
+  const list = stepsEl.value;
+  const row = list?.children[cursorIndex.value];
+  if (list && row instanceof HTMLElement) revealRow(list, row);
+}, { flush: "post" });
 
 /** 暂停位置的名字：优先取运行明细，还没登记（v2 起步即暂停/循环下一轮）时回查流程定义。 */
 const pausedName = computed(() => {
@@ -380,8 +400,13 @@ onUnmounted(() => {
 
     <div v-else class="debug-session">
       <div class="debug-banner" :class="banner.className">{{ banner.text }}</div>
-      <ol class="debug-steps">
-        <li v-for="item in run?.items || []" :key="item.item_id" :class="{ paused: paused && isPausedItem(item) }">
+      <!-- 步骤列表：光标跟着停下的 / 正在执行的步骤走，列表自动滚到它 -->
+      <ol ref="stepsEl" class="debug-steps">
+        <li
+          v-for="(item, index) in run?.items || []"
+          :key="item.item_id"
+          :class="{ paused: paused && isPausedItem(item), running: item.status === 'RUNNING', current: index === cursorIndex }"
+        >
           <span class="debug-bp-dot" :class="{ on: isBreakpoint(item) }" />
           <div class="debug-step-body">
             <div class="debug-step-head">
@@ -413,7 +438,7 @@ onUnmounted(() => {
           </div>
         </li>
         <!-- v2 控制流在执行测试项时才登记明细：起步即暂停/循环下一轮时列表里还没有这一行，补一行“即将执行” -->
-        <li v-if="paused && !pausedItem" class="paused debug-step-pending">
+        <li v-if="paused && !pausedItem" class="paused current debug-step-pending">
           <span class="debug-bp-dot on" />
           <div class="debug-step-body">
             <div class="debug-step-head">
@@ -491,9 +516,22 @@ onUnmounted(() => {
 
 /* 测试项列表：名称 + 状态 + 完整结果信息（长信息默认 3 行，可展开）+ 打印值 + 可展开的完整数据 */
 .debug-steps { margin: 0 0 12px; padding: 0; list-style: none; max-height: 300px; overflow-y: auto; }
-.debug-steps > li { display: flex; align-items: flex-start; gap: 9px; padding: 8px 9px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.debug-steps > li { display: flex; align-items: flex-start; gap: 9px; padding: 8px 9px; border-bottom: 1px solid var(--border); font-size: 13px; position: relative; }
 .debug-steps > li.paused { background: var(--warning-soft); }
+.debug-steps > li.running { background: var(--running-soft); }
 .debug-steps > li > .debug-bp-dot { margin-top: 6px; }
+/* 光标：停下的 / 正在执行的步骤行首一个箭头（暂停琥珀色、执行中蓝色），与行首的断点圆点同高 */
+.debug-steps > li.current::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 14px;
+  width: 5px;
+  height: 8px;
+  background: var(--running);
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
+}
+.debug-steps > li.current.paused::before { background: var(--warning); }
 .debug-step-body { flex: 1; min-width: 0; }
 .debug-step-head { display: flex; align-items: center; gap: 9px; }
 .debug-step-head small { margin-left: auto; color: var(--text-3); font-size: 11px; }

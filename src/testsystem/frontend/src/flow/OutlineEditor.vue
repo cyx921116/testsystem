@@ -6,7 +6,7 @@
  * 每次编辑只做一遍 O(n) 行扁平化遍历（无整树拷贝、无自动布局），大流程下每键流畅。
  * v1（步骤式）草稿可直接编辑且保持 v1——只有引入控制节点时才升级为 v2。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import Inspector from "./Inspector.vue";
 import OutlineActionList from "./OutlineActionList.vue";
 import TypeAdder from "./TypeAdder.vue";
@@ -76,6 +76,8 @@ onBeforeUnmount(() => {
 
 // ---------- 当前编辑的流程（主流程或某个子任务） ----------
 const currentFlow = ref("main");
+// 变量下拉据此收集当前子任务里的流程变量与已读取信号（主流程/子任务作用域不同）
+provide("flowScope", currentFlow);
 const subflowError = ref("");
 
 const rootStepsPath = computed<Path>(() => currentStepsPath(currentFlow.value));

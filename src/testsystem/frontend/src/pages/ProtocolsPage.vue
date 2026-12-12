@@ -11,7 +11,9 @@ import { downloadText, fileTimestamp, parseJsonField } from "../lib/format";
 import { protocolSymbols } from "../lib/constants";
 import type { CommLogEntry, ProtocolInfo } from "../lib/types";
 import NavIcon from "../components/NavIcon.vue";
+import SignalPointTable from "../components/SignalPointTable.vue";
 import { confirmDialog } from "../stores/confirm";
+import { invalidateCommSignals } from "../stores/commSignals";
 import { loadCommItems, openCommItemCreator } from "../stores/commItems";
 import { toast } from "../stores/toast";
 
@@ -19,6 +21,8 @@ import { toast } from "../stores/toast";
 const protocols = ref<ProtocolInfo[]>([]);
 const selectedName = ref("simulator");
 const formValues = reactive<Record<string, any>>({});
+/** 自定义信号点表：与动态字段一起并入 config.signals 保存（通讯配置页下方的「设备信号」区编辑）。 */
+const customSignals = ref<any[]>([]);
 const protocolJson = ref("");
 const testResult = reactive<{ kind: "" | "success" | "error"; text: string }>({ kind: "", text: "" });
 const saving = ref(false);
@@ -72,6 +76,8 @@ function loadFormValues() {
     // json 类型字段在表单中以格式化文本编辑，保存时再解析（见 collectConfig）
     formValues[field.key] = field.type === "json" ? JSON.stringify(value || {}, null, 2) : value;
   });
+  const storedSignals = protocol.value?.config?.signals;
+  customSignals.value = Array.isArray(storedSignals) ? JSON.parse(JSON.stringify(storedSignals)) : [];
   protocolJson.value = JSON.stringify(protocol.value?.config || {}, null, 2);
   testResult.kind = "";
   testResult.text = "";
@@ -236,12 +242,17 @@ function collectConfig(): Record<string, any> {
     else if (field.type === "json") config[field.key] = parseJsonField(value || "{}", field.key);
     else config[field.key] = value;
   });
+  // 自定义信号点表以结构化编辑器为准（完整 JSON 里的 signals 被它覆盖）
+  if (customSignals.value.length) config.signals = JSON.parse(JSON.stringify(customSignals.value));
+  else delete config.signals;
   return config;
 }
 
 async function saveProtocol(showToast = true) {
   const config = collectConfig();
   await api(`/api/protocols/${selectedName.value}`, { method: "PUT", body: { config } });
+  // 点表可能变了：流程编排的「读取设备信号」下拉下次重新拉取目录
+  invalidateCommSignals(selectedName.value);
   savedFingerprint.value = JSON.stringify(config);
   if (protocol.value) protocol.value.config = config;
   protocolJson.value = JSON.stringify(config, null, 2);
@@ -457,6 +468,14 @@ onUnmounted(() => window.clearInterval(commTimer));
             </div>
           </section>
         </form>
+
+        <SignalPointTable
+          :name="selectedName"
+          :protocol="protocol.protocol"
+          :signals="customSignals"
+          :config-provider="collectConfig"
+          @update:signals="customSignals = $event"
+        />
 
         <details class="advanced-editor">
           <summary>完整 JSON 配置 <span>可填写驱动特定的扩展参数</span></summary>

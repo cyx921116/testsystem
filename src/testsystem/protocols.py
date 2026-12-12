@@ -56,10 +56,13 @@ from .carvera import (
     CarveraDeviceSim,
     CarveraFrame,
     FrameParser,
+    frame_type_name,
     log_comm,
     pack_frame,
     parse_config_get,
     parse_diag,
+    parse_frame,
+    parse_hex_bytes,
     parse_kv_text,
     parse_list_entry,
     parse_model,
@@ -1467,7 +1470,75 @@ class CarveraProtocol(BaseProtocol):
             if not command:
                 raise ProtocolError("raw 操作需要 command 参数")
             return self.request(command, timeout_ms=timeout)
+        if operation == "raw_frame":
+            return self._raw_frame(params, timeout)
         raise ProtocolError(f"不支持的 Carvera 操作：{operation}")
+
+    def _raw_frame(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
+        """按固件收包格式解析用户输入的完整帧并原样下发，收集应答帧。
+
+        与 raw（文本指令由驱动组帧）互补：这里输入的就是下位机接收的字节
+        （帧头 86 68 / 长度 / 报文类型 / 数据 / CRC16 / 帧尾 55 AA），
+        下发前按当前 CRC16 变体校验，避免把坏帧打进设备。
+        """
+        raw = parse_hex_bytes(str(params.get("frame", "")))
+        try:
+            frame = parse_frame(raw, self._variant)
+        except ValueError as exc:
+            raise ProtocolError(f"帧解析失败：{exc}") from exc
+        self._drain_stale_frames()
+        self._tx(raw, f"原始帧 0x{frame.type:02X} {frame_type_name(frame.type)}")
+        received = self._collect_raw_responses(timeout_ms)
+        return {
+            "sent": {
+                "type": frame.type,
+                "type_name": frame_type_name(frame.type),
+                "frame_hex": raw.hex(" ").upper(),
+                "payload_hex": frame.payload.hex(" ").upper(),
+                "payload_text": frame.text,
+            },
+            "received": [self._raw_frame_entry(item) for item in received],
+            "timeout_ms": timeout_ms,
+        }
+
+    @staticmethod
+    def _raw_frame_entry(frame: CarveraFrame) -> dict[str, Any]:
+        """应答帧的展示结构：类型名 + 文本 + HEX；状态/诊断帧附带解析后的字典。"""
+        entry: dict[str, Any] = {
+            "type": frame.type,
+            "type_name": frame_type_name(frame.type),
+            "payload_hex": frame.payload.hex(" ").upper(),
+            "text": frame.text,
+        }
+        if frame.type == PTYPE_STATUS_RES:
+            entry["parsed"] = parse_status(frame.text)
+        elif frame.type == PTYPE_DIAG_RES:
+            entry["parsed"] = parse_diag(frame.text)
+        return entry
+
+    def _collect_raw_responses(self, timeout_ms: int) -> list[CarveraFrame]:
+        """收集原始帧的应答：在时限内读取，收到数据后一直收到线上安静下来。
+
+        原始帧的应答类型不固定（0x81/0x82/0x90/0x84…），不能像指令那样等某个
+        终帧；以“线上安静 250ms”作为收口，超时前没有任何数据则返回空列表。
+        """
+        deadline = time.monotonic() + max(1, int(timeout_ms)) / 1000
+        frames: list[CarveraFrame] = []
+        last_rx = 0.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            data = self._io.read(min(remaining, 0.3))
+            if data:
+                parsed = self._parser.feed(data)
+                for frame in parsed:
+                    self._log_rx(frame)
+                frames.extend(parsed)
+                last_rx = time.monotonic()
+            elif frames and time.monotonic() - last_rx >= 0.25:
+                break
+        return frames
 
     @staticmethod
     def _required(params: dict[str, Any], key: str) -> str:

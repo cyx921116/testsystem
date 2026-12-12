@@ -27,6 +27,8 @@ export function createAction(type: string, protocol?: string): Action {
     send: { type, data: "AT+START\r\n" },
     receive: { type, save_as: "response", timeout_ms: 1000, size: 4096 },
     execute: { type, operation: "read_holding_registers", params: { address: 0, count: 1 }, save_as: "result" },
+    // 读取设备信号：先空着，编辑器里按通讯项的目录勾选；执行时写入 ${signals.键名}
+    read_signals: { type, signals: [] },
     set: { type, variable: "expected_value", value: "PASS" },
     // 文本提数：从最近一次应答里取第一个数字（圆括号里的内容）存进变量
     extract: { type, source: "${last_response}", pattern: "([\\d.]+)", variable: "value" },

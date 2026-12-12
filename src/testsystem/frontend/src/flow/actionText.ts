@@ -17,6 +17,10 @@ export function actionSummary(action: Record<string, any>): string {
       return [text(action.comm), text(action.data ?? action.command)].filter(Boolean).join(" · ");
     case "execute":
       return text(action.operation);
+    case "read_signals": {
+      const keys = Array.isArray(action.signals) ? action.signals : [];
+      return keys.length ? `读取 ${keys.length} 个信号` : "未选择信号";
+    }
     case "set":
       return [text(action.variable), "=", text(action.value)].filter(Boolean).join(" ");
     case "extract":

@@ -320,7 +320,7 @@ function actionsOf(step: any): any[] {
                   <button type="button" class="action-delete" title="删除动作" @click.stop="removeActionAt(si, ai)">×</button>
                 </div>
                 <div v-if="isEditing(si, ai)" class="action-editor">
-                  <ActionFields :action="action" :protocol="step.protocol" @change="(updated) => updateAction(si, ai, updated)" />
+                  <ActionFields :action="action" :protocol="step.protocol" :comm="step.comm" @change="(updated) => updateAction(si, ai, updated)" />
                 </div>
               </div>
             </template>

@@ -479,6 +479,111 @@ async function execute(op: string, params?: Record<string, any>) {
   }
 }
 
+// ---------- 下发指令：文本自动组帧 / HEX 原始帧 ----------
+
+type SendMode = "text" | "hex";
+const sendMode = ref<SendMode>("text");
+const sendText = ref("");
+const sendHex = ref("");
+const sendInput = computed(() => (sendMode.value === "text" ? sendText.value : sendHex.value));
+const sendBusy = ref(false);
+const sendResult = ref<{ kind: "pending" | "ok" | "error"; text: string } | null>(null);
+/** 帧预览：模式/输入变化后 300ms 调后端解析（只解析、不需要连接） */
+const sendPreview = reactive<{ kind: "" | "ok" | "error"; text: string; detail: any }>({ kind: "", text: "", detail: null });
+let sendPreviewTimer = 0;
+
+function clearSendPreview() {
+  sendPreview.kind = "";
+  sendPreview.text = "";
+  sendPreview.detail = null;
+}
+
+async function loadSendPreview() {
+  const data = sendInput.value.trim();
+  if (!data) {
+    clearSendPreview();
+    return;
+  }
+  try {
+    const info = await api<any>(`${CONNECT_API}/frame`, { method: "POST", body: { mode: sendMode.value, data } });
+    sendPreview.kind = "ok";
+    sendPreview.detail = info;
+    sendPreview.text = sendMode.value === "text"
+      ? `将下发 ${info.length} 字节：${info.type_name}，按固件收包格式组帧`
+      : `帧解析通过：${info.type_name}，负载 ${info.payload_text || info.payload_hex || "（空）"}`;
+  } catch (error) {
+    sendPreview.kind = "error";
+    sendPreview.detail = null;
+    sendPreview.text = (error as Error).message;
+  }
+}
+
+watch([sendMode, sendInput], () => {
+  clearTimeout(sendPreviewTimer);
+  sendPreviewTimer = window.setTimeout(loadSendPreview, 300);
+});
+
+/** raw_frame 的结构化应答 → 多行文本；文本指令的 ? 查询沿用状态摘要，其余用 formatResult。 */
+function formatSendResult(result: any): string {
+  if (result && typeof result === "object" && typeof result.state === "string") {
+    return formatStatusSummary(result);
+  }
+  if (result && typeof result === "object" && result.sent) {
+    const hex = (value: unknown) => `0x${Number(value).toString(16).toUpperCase().padStart(2, "0")}`;
+    const lines = [`已下发 ${hex(result.sent.type)} ${result.sent.type_name}（${result.sent.frame_hex}）`];
+    const received = Array.isArray(result.received) ? result.received : [];
+    if (!received.length) lines.push(`在 ${result.timeout_ms ?? "?"} ms 内没有收到应答`);
+    received.forEach((frame: any) => {
+      lines.push(`← ${hex(frame.type)} ${frame.type_name}：${frame.text || frame.payload_hex || "（空负载）"}`);
+    });
+    return lines.join("\n");
+  }
+  return formatResult(result);
+}
+
+async function sendCommand() {
+  const data = sendInput.value.trim();
+  if (!connected.value) {
+    toast("设备未连接：请先选择连接方式（串口 / USB / WiFi）并连接", "error");
+    return;
+  }
+  if (!data) {
+    toast("请先输入指令或帧数据", "error");
+    return;
+  }
+  sendBusy.value = true;
+  sendResult.value = { kind: "pending", text: "下发中…" };
+  const operation = sendMode.value === "text" ? "raw" : "raw_frame";
+  const params = sendMode.value === "text" ? { command: data } : { frame: data, timeout_ms: 2000 };
+  try {
+    const res = await api<{ result: any }>(`${CONNECT_API}/execute`, { method: "POST", body: { operation, params } });
+    const text = formatSendResult(res.result);
+    sendResult.value = { kind: "ok", text };
+    appendLog(`下发指令（${sendMode.value === "text" ? "文本" : "HEX 帧"}） ${data.length > 120 ? `${data.slice(0, 120)}…` : data}\n→ ${text}`, "ok");
+    if (sendMode.value === "text") refreshStatus();
+  } catch (error) {
+    if (isNotConnected(error)) {
+      sendResult.value = { kind: "error", text: "连接已断开" };
+      markDisconnected();
+      toast("连接已断开，指令未下发", "error");
+      return;
+    }
+    const message = (error as Error).message;
+    sendResult.value = { kind: "error", text: `失败：${message}` };
+    appendLog(`下发指令失败：${message}`, "error");
+    toast(`下发失败：${message}`, "error");
+  } finally {
+    sendBusy.value = false;
+  }
+}
+
+function clearSendInput() {
+  if (sendMode.value === "text") sendText.value = "";
+  else sendHex.value = "";
+  sendResult.value = null;
+  clearSendPreview();
+}
+
 function formatParams(params: Record<string, any>): string {
   const text = JSON.stringify(params || {});
   return text === "{}" ? "" : text;
@@ -571,6 +676,7 @@ onMounted(async () => {
 });
 onUnmounted(() => {
   window.clearInterval(pollTimer);
+  window.clearTimeout(sendPreviewTimer);
   window.removeEventListener("pagehide", releaseOnLeave);
   releaseOnLeave();
 });
@@ -780,6 +886,49 @@ onUnmounted(() => {
             <input v-model="filter" class="manual-filter input" placeholder="搜索指令：主轴 / spindle …" spellcheck="false">
           </div>
           <p v-if="!connected" class="manual-lock-note">未连接设备：指令不可执行，请先在左侧连接。</p>
+
+          <div class="manual-send">
+            <div class="manual-send-head">
+              <strong>下发指令</strong>
+              <small>按 Carvera 下位机收包格式解析：0x8668 + 长度 + 报文类型 + 数据 + CRC16 + 帧尾</small>
+            </div>
+            <div class="manual-send-tabs">
+              <button type="button" :class="{ active: sendMode === 'text' }" @click="sendMode = 'text'">文本指令</button>
+              <button type="button" :class="{ active: sendMode === 'hex' }" @click="sendMode = 'hex'">HEX 帧</button>
+              <button v-if="sendInput" type="button" class="manual-send-clear" @click="clearSendInput">清空</button>
+            </div>
+            <textarea
+              v-if="sendMode === 'text'"
+              v-model="sendText"
+              class="manual-send-input"
+              rows="2"
+              placeholder="输入指令：? / M3 S1000 / config-get sd —— 按固件收包格式自动组帧"
+              spellcheck="false"
+            />
+            <textarea
+              v-else
+              v-model="sendHex"
+              class="manual-send-input mono"
+              rows="3"
+              placeholder="粘贴完整帧 HEX，如：86 68 00 0B A2 4D 33 20 53 31 30 30 30 66 C0 55 AA"
+              spellcheck="false"
+            />
+            <div v-if="sendPreview.kind" class="manual-send-preview" :class="sendPreview.kind">
+              <strong>{{ sendPreview.text }}</strong>
+              <code v-if="sendPreview.detail" class="manual-send-frame">{{ sendPreview.detail.frame_hex }}</code>
+              <small v-if="sendMode === 'hex' && sendPreview.detail">
+                负载文本：{{ sendPreview.detail.payload_text || "（无）" }} · 负载 HEX：{{ sendPreview.detail.payload_hex || "（无）" }}
+              </small>
+            </div>
+            <div class="manual-send-actions">
+              <button class="btn btn-small btn-primary" :disabled="!connected || sendBusy || !sendInput.trim()" @click="sendCommand">
+                {{ sendBusy ? "下发中…" : "下发" }}
+              </button>
+              <small v-if="!connected">未连接：预览仍可用，下发需先连接设备</small>
+            </div>
+            <pre v-if="sendResult" class="manual-send-result" :class="sendResult.kind">{{ sendResult.text }}</pre>
+          </div>
+
           <div class="manual-tabs">
             <button
               v-for="group in manualOpGroups"
@@ -881,6 +1030,29 @@ onUnmounted(() => {
 
 /* 未连接：指令面板整体变暗，提示行说明原因 */
 .manual-lock-note { margin: 0; padding: 8px 18px; background: var(--pending-soft); color: var(--pending); font-size: 12px; }
+/* 下发指令：文本自动组帧 / HEX 帧解析（只解析不需要连接，下发需要已连接） */
+.manual-send { margin: 12px 18px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--input-bg); }
+.manual-send-head { display: flex; align-items: baseline; gap: 8px; }
+.manual-send-head strong { font-size: 12.5px; }
+.manual-send-head small { color: var(--text-3); font-size: 10.5px; }
+.manual-send-tabs { display: flex; gap: 4px; margin-top: 7px; }
+.manual-send-tabs button { padding: 4px 9px; border: 1px solid var(--border); border-radius: 5px; background: transparent; color: var(--text-3); font-size: 11px; cursor: pointer; }
+.manual-send-tabs button.active { color: var(--primary-strong); border-color: var(--primary); background: var(--primary-soft); }
+.manual-send-tabs .manual-send-clear { margin-left: auto; }
+.manual-send-tabs .manual-send-clear:hover { color: var(--fail); border-color: var(--fail); }
+.manual-send-input { width: 100%; margin-top: 7px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 12px; line-height: 1.5; resize: vertical; outline: none; }
+.manual-send-input:focus { border-color: var(--primary); }
+.manual-send-preview { margin-top: 6px; padding: 6px 8px; border-radius: 5px; font-size: 10.5px; line-height: 1.6; }
+.manual-send-preview.ok { color: var(--pass); background: var(--pass-soft); }
+.manual-send-preview.error { color: var(--fail); background: var(--fail-soft); }
+.manual-send-preview strong { display: block; font-weight: 600; }
+.manual-send-frame { display: block; margin-top: 3px; color: var(--text-2); font-size: 10px; word-break: break-all; }
+.manual-send-actions { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
+.manual-send-actions small { color: var(--text-3); font-size: 10px; }
+.manual-send-result { margin: 7px 0 0; padding: 6px 8px; border-radius: 5px; font: 10.5px/1.6 var(--mono); white-space: pre-wrap; word-break: break-all; }
+.manual-send-result.ok { color: var(--pass); background: var(--pass-soft); }
+.manual-send-result.error { color: var(--fail); background: var(--fail-soft); }
+.manual-send-result.pending { color: var(--running); background: var(--running-soft); }
 .manual-commands.locked { opacity: .6; }
 
 /* 设备状态主显区：大字状态 + 进度条 + 坐标表 + 状态芯片 */

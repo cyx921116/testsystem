@@ -3,9 +3,10 @@
 import { computed } from "vue";
 import { operatorLabels } from "./types";
 import type { Assertion } from "./types";
+import VariablePicker from "./VariablePicker.vue";
 
 /** 断言/条件编辑字段组：按操作符切换期望值输入形态（区间双输入、数值、文本）。 */
-const props = defineProps<{ value: Assertion }>();
+const props = defineProps<{ value: Assertion; protocol?: string; comm?: string }>();
 const emit = defineEmits<{ change: [value: Assertion] }>();
 
 const assertion = computed<Assertion>(() => props.value || { actual: "${response}", operator: "equals", expected: "PASS" });
@@ -48,8 +49,11 @@ function onExpectedChange(event: Event) {
   <div class="pilot-assertion-fields">
     <label class="pilot-field">
       <span>实际值 / 变量</span>
-      <input :value="String(assertion.actual ?? '')" @input="update({ actual: ($event.target as HTMLInputElement).value })">
-      <small class="pilot-field-hint">直接填变量路径（response、flash_result.ok），也支持 ${response} 模板写法</small>
+      <span class="pilot-token-wrap">
+        <input :value="String(assertion.actual ?? '')" @input="update({ actual: ($event.target as HTMLInputElement).value })">
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ actual: token })" />
+      </span>
+      <small class="pilot-field-hint">直接填变量路径（response、flash_result.ok），也支持 ${response} 模板写法；点「＋变量」可从流程变量和设备信号里选</small>
     </label>
     <label class="pilot-field">
       <span>判断方式</span>
@@ -63,7 +67,10 @@ function onExpectedChange(event: Event) {
     </div>
     <label v-if="!['truthy', 'exists', 'between'].includes(assertion.operator)" class="pilot-field">
       <span>{{ numeric ? "十进制期望值" : "期望值 / 变量" }}</span>
-      <input :type="numeric ? 'number' : 'text'" :step="numeric ? 'any' : undefined" :value="String(assertion.expected ?? '')" @input="onExpectedChange">
+      <span class="pilot-token-wrap">
+        <input :type="numeric ? 'number' : 'text'" :step="numeric ? 'any' : undefined" :value="String(assertion.expected ?? '')" @input="onExpectedChange">
+        <VariablePicker v-if="!numeric" :protocol="protocol" :comm="comm" @pick="(token: string) => update({ expected: token })" />
+      </span>
     </label>
   </div>
 </template>

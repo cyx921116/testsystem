@@ -195,7 +195,7 @@ function onProtocolChange(event: Event) {
                 <button type="button" title="删除动作" @click="removeActionAt(index)">×</button>
               </div>
             </div>
-            <ActionFields v-if="activeAction === index" :action="action" :protocol="node.protocol" @change="(updated) => mutate((next) => { next.actions![index] = updated; })" />
+            <ActionFields v-if="activeAction === index" :action="action" :protocol="node.protocol" :comm="node.comm" @change="(updated) => mutate((next) => { next.actions![index] = updated; })" />
           </div>
         </template>
         <div class="pilot-action-insert end">
@@ -300,6 +300,11 @@ function onProtocolChange(event: Event) {
 .pilot-field input:focus, .pilot-field select:focus, .pilot-field textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
 .pilot-field textarea { font-family: var(--mono); font-size: 12px; line-height: 1.5; }
 .pilot-field textarea.invalid, .pilot-field input.invalid { border-color: var(--fail); background: var(--fail-soft); }
+/* 变量下拉：输入框右侧浮一个「＋变量」，不占纵向空间；文本框留出按钮宽度 */
+.pilot-token-wrap { position: relative; display: block; }
+.pilot-token-wrap > input, .pilot-token-wrap > textarea { padding-right: 68px; }
+.pilot-token-wrap > .variable-picker-trigger { position: absolute; right: 4px; top: 4px; z-index: 1; }
+.pilot-token-wrap > textarea + .variable-picker-trigger { top: 4px; }
 .pilot-field-hint { display: block; margin-top: 4px; color: var(--text-3); font-size: 10.5px; font-weight: 400; line-height: 1.5; }
 .pilot-field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .pilot-inspector-section { padding-top: 12px; margin-top: 13px; border-top: 1px dashed var(--border); }

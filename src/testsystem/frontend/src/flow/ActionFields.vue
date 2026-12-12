@@ -18,13 +18,26 @@ import CodecFields from "./CodecFields.vue";
 import FrameFieldsEditor from "./FrameFieldsEditor.vue";
 import JsonField from "./JsonField.vue";
 import ParseFieldsEditor from "./ParseFieldsEditor.vue";
+import SignalSelector from "./SignalSelector.vue";
+import VariablePicker from "./VariablePicker.vue";
 import { createAction } from "./model";
 import type { Action, Assertion } from "./types";
 import { actionLabels } from "./types";
 
 /** 动作参数编辑表单：按动作类型渲染对应字段；Modbus/J-Link/Carvera 的 execute 提供结构化参数。 */
-const props = defineProps<{ action: Action; protocol?: string }>();
+const props = defineProps<{ action: Action; protocol?: string; comm?: string }>();
 const emit = defineEmits<{ change: [action: Action] }>();
+
+/** 变量下拉插入的文本：直接拼在字段现有内容后面（字段一般是空或 `${x}` 之类的小片段）。 */
+function tokenValue(current: unknown, token: string): string {
+  return `${current ?? ""}${token}`;
+}
+
+/** “读取设备信号”动作已选的键名（脏数据时退回空数组）。 */
+const selectedSignals = computed<string[]>(() => {
+  const value = props.action.signals;
+  return Array.isArray(value) ? value.filter((key): key is string => typeof key === "string") : [];
+});
 
 const firmware = computed(() => data.firmware);
 /** 烧录通道候选：固件烧录页维护；未加载/未配置时空列表，下拉里只剩"默认通道"。 */
@@ -288,7 +301,10 @@ function openPicker(spec: CarveraParamSpec) {
     </template>
     <label v-if="sendMode !== 'frame'" class="pilot-field">
       <span>{{ dataLabel }}</span>
-      <textarea rows="2" inputmode="decimal" :value="dataText" @input="setData" />
+      <span class="pilot-token-wrap">
+        <textarea rows="2" inputmode="decimal" :value="dataText" @input="setData" />
+        <VariablePicker v-if="sendMode !== 'json'" :protocol="protocol" :comm="comm" @pick="(token: string) => update({ data: tokenValue(dataText, token) })" />
+      </span>
       <small class="pilot-field-hint">{{ dataHint }}</small>
     </label>
     <CodecFields v-if="codecCapable && sendMode === 'decimal'" :model-value="codec" direction="send" @update:model-value="setCodec" />
@@ -425,15 +441,37 @@ function openPicker(spec: CarveraParamSpec) {
     <label class="pilot-field"><span>结果保存为</span><input :value="String(action.save_as ?? '')" @input="update({ save_as: inputValue($event) })"></label>
   </template>
 
+  <template v-if="action.type === 'read_signals'">
+    <SignalSelector
+      :comm="String(comm || protocol || '')"
+      :protocol="protocol"
+      :value="selectedSignals"
+      @change="(keys: string[]) => update({ signals: keys })"
+    />
+    <small class="pilot-field-hint">
+      执行到这里时按来源查询设备（status / diagnose / 自定义指令，同一来源只查一次），值写入 ${signals.键名}。
+      后面的断言、条件、设置变量都可以从「＋变量」下拉里直接选择；机械坐标/工件坐标每个轴是一个信号。
+    </small>
+  </template>
+
   <template v-if="action.type === 'set'">
     <label class="pilot-field"><span>变量名</span><input :value="String(action.variable ?? '')" @input="update({ variable: inputValue($event) })"></label>
-    <label class="pilot-field"><span>十进制数值 / 文本 / 变量</span><input :value="String(action.value ?? '')" @input="update({ value: decimalOrText(inputValue($event)) })"></label>
+    <label class="pilot-field">
+      <span>十进制数值 / 文本 / 变量</span>
+      <span class="pilot-token-wrap">
+        <input :value="String(action.value ?? '')" @input="update({ value: decimalOrText(inputValue($event)) })">
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ value: token })" />
+      </span>
+    </label>
   </template>
 
   <template v-if="action.type === 'print'">
     <label class="pilot-field">
       <span>变量 / 表达式</span>
-      <input :value="String(action.value ?? '')" @input="update({ value: inputValue($event) })">
+      <span class="pilot-token-wrap">
+        <input :value="String(action.value ?? '')" @input="update({ value: inputValue($event) })">
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ value: token })" />
+      </span>
       <small class="pilot-field-hint">填 ${变量名}（如 ${version}、${last_response.state}）或变量路径（version）；也可以写“状态=${state}”这样的混排文本。变量不存在时会明确提示“未定义的变量”。</small>
       <small class="pilot-field-hint">打印不影响判定，结果随测试项保存：单步调试弹窗的“打印输出”和报告里都能看到。想看断言时的值，把打印放在断言<b>之前</b>——断言失败会中断后面的动作。</small>
     </label>
@@ -446,7 +484,10 @@ function openPicker(spec: CarveraParamSpec) {
   <template v-if="action.type === 'extract'">
     <label class="pilot-field">
       <span>要查找的文本</span>
-      <input :value="String(action.source ?? '')" spellcheck="false" autocomplete="off" @input="update({ source: inputValue($event) })">
+      <span class="pilot-token-wrap">
+        <input :value="String(action.source ?? '')" spellcheck="false" autocomplete="off" @input="update({ source: inputValue($event) })">
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ source: token })" />
+      </span>
       <small class="pilot-field-hint">填 ${变量名}（如 ${response}，即上一个动作“响应保存为”的变量）或混排文本；在这个文本里查找下面的正则。</small>
     </label>
     <div class="pilot-field-grid">
@@ -484,7 +525,7 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
   </template>
 
-  <AssertionFields v-if="action.type === 'assert'" :value="assertion" @change="(value) => emit('change', { ...value, type: 'assert' })" />
+  <AssertionFields v-if="action.type === 'assert'" :value="assertion" :protocol="protocol" :comm="comm" @change="(value) => emit('change', { ...value, type: 'assert' })" />
 
   <label v-if="action.type === 'sleep'" class="pilot-field">
     <span>延时 ms</span>
@@ -494,7 +535,10 @@ function openPicker(spec: CarveraParamSpec) {
   <template v-if="action.type === 'confirm'">
     <label class="pilot-field">
       <span>弹窗提示文字</span>
-      <textarea rows="2" :value="String(action.message ?? '')" placeholder="如：红灯已亮、蜂鸣器已响，请目视确认后点击继续" @input="update({ message: inputValue($event) })" />
+      <span class="pilot-token-wrap">
+        <textarea rows="2" :value="String(action.message ?? '')" placeholder="如：红灯已亮、蜂鸣器已响，请目视确认后点击继续" @input="update({ message: inputValue($event) })" />
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ message: tokenValue(action.message, token) })" />
+      </span>
       <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工点「确认继续」才执行后面的动作；弹窗里也可以直接终止测试。文字里可以写 ${变量名}，弹窗显示当时的值（如“电压 ${voltage} V，请对照仪表确认”）。</small>
     </label>
     <label class="pilot-field">
@@ -507,7 +551,10 @@ function openPicker(spec: CarveraParamSpec) {
   <template v-if="action.type === 'input'">
     <label class="pilot-field">
       <span>弹窗提示文字</span>
-      <textarea rows="2" :value="String(action.message ?? '')" placeholder="如：请输入外部仪表读到的电压值" @input="update({ message: inputValue($event) })" />
+      <span class="pilot-token-wrap">
+        <textarea rows="2" :value="String(action.message ?? '')" placeholder="如：请输入外部仪表读到的电压值" @input="update({ message: inputValue($event) })" />
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ message: tokenValue(action.message, token) })" />
+      </span>
       <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工填数提交后才继续；文字里可以写 ${变量名} 显示当时的值。</small>
     </label>
     <div class="pilot-field-grid">
@@ -534,7 +581,10 @@ function openPicker(spec: CarveraParamSpec) {
     </div>
     <label class="pilot-field">
       <span>下发给下位机（可选）</span>
-      <textarea rows="2" :value="String(action.send_data ?? '')" placeholder="如 AT+CAL=${manual_value}；留空 = 只存变量不下发" @input="setInputSendData($event)" />
+      <span class="pilot-token-wrap">
+        <textarea rows="2" :value="String(action.send_data ?? '')" placeholder="如 AT+CAL=${manual_value}；留空 = 只存变量不下发" @input="setInputSendData($event)" />
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ send_data: tokenValue(action.send_data, token) })" />
+      </span>
       <small class="pilot-field-hint">员工提交后把这条命令按本测试项的通讯项下发，${} 替换成输入的数值（也可引用其他变量）。需要十进制打包等复杂下发时，改用后面的「仅发送」动作。</small>
     </label>
     <label class="pilot-field">
@@ -547,12 +597,18 @@ function openPicker(spec: CarveraParamSpec) {
   <template v-if="action.type === 'camera_view'">
     <label class="pilot-field">
       <span>弹窗提示文字</span>
-      <textarea rows="2" :value="String(action.message ?? '')" placeholder="如：请观察摄像头实时画面：四角无虚焦、无污点后点确认" @input="update({ message: inputValue($event) })" />
+      <span class="pilot-token-wrap">
+        <textarea rows="2" :value="String(action.message ?? '')" placeholder="如：请观察摄像头实时画面：四角无虚焦、无污点后点确认" @input="update({ message: inputValue($event) })" />
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ message: tokenValue(action.message, token) })" />
+      </span>
       <small class="pilot-field-hint">运行到这一步时执行台弹窗显示设备摄像头实时画面并暂停，员工看完点「确认」才执行后面的动作；弹窗里也可以直接终止测试。文字里可以写 ${变量名} 显示当时的值。</small>
     </label>
     <label class="pilot-field">
       <span>设备 IP（可选）</span>
-      <input :value="String(action.host ?? '')" placeholder="留空 = 自动发现（通讯项 WiFi 地址 → 局域网广播）" spellcheck="false" autocomplete="off" @input="update({ host: inputValue($event) })">
+      <span class="pilot-token-wrap">
+        <input :value="String(action.host ?? '')" placeholder="留空 = 自动发现（通讯项 WiFi 地址 → 局域网广播）" spellcheck="false" autocomplete="off" @input="update({ host: inputValue($event) })">
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ host: tokenValue(action.host, token) })" />
+      </span>
       <small class="pilot-field-hint">摄像头画面走设备的 WiFi 通道（ws://IP:82/ws_video），与本测试项的串口/仿真通讯互不影响。通讯项是内置仿真或取不到 IP 时，弹窗显示占位画面/提示，不会卡住流程。</small>
     </label>
     <label class="pilot-field">
@@ -565,12 +621,15 @@ function openPicker(spec: CarveraParamSpec) {
   <template v-if="action.type === 'flash'">
     <label class="pilot-field">
       <span>固件</span>
-      <input
-        list="pilot-firmware-options"
-        :placeholder="firmware.length ? '选择或输入固件名称' : '固件仓为空，请先在“固件烧录”页面登记'"
-        :value="String(action.firmware ?? '')"
-        @input="update({ firmware: inputValue($event) })"
-      >
+      <span class="pilot-token-wrap">
+        <input
+          list="pilot-firmware-options"
+          :placeholder="firmware.length ? '选择或输入固件名称' : '固件仓为空，请先在“固件烧录”页面登记'"
+          :value="String(action.firmware ?? '')"
+          @input="update({ firmware: inputValue($event) })"
+        >
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ firmware: token })" />
+      </span>
       <datalist id="pilot-firmware-options">
         <option v-for="item in firmware" :key="item.name" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }}</option>
       </datalist>

@@ -103,6 +103,7 @@ export const actionLabels: Record<string, string> = {
   send: "仅发送",
   receive: "等待接收",
   execute: "设备操作",
+  read_signals: "读取设备信号",
   set: "设置变量",
   extract: "文本提数",
   assert: "结果断言",
