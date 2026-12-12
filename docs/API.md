@@ -630,6 +630,43 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 
 **没有新增数据表**，`aging_channels` 补了 `script_id` / `script_name` / `script_version` / `flow_json` 四列（服务启动时自动补，不需要手工迁移）。
 
+## 23. 0.10.0 的改动（相对提交 `d9ef77c`）
+
+0.10.0 相对 0.9.0（合并提交 `d9ef77c`，2026-12-10）的主要变化：主数据服务端（Hub）与云端汇总整套落地（接口见第 13.1 / 13.2 节）、系统在线更新（服务端与终端，12.1 节与设备接口）、设备信号点表、账号删除，以及两轮黑盒测试报告 21 个缺陷的修复——其中 `/api/v1/ingest/run` 的冲突行为有契约级变化，见下表。来历与升级注意事项见[变更记录](CHANGELOG.md)。
+
+**新增接口**（字段与错误码以对应章节为准，这里只列分组）
+
+| 模块 | 接口 |
+| --- | --- |
+| 主数据服务端与云端 | `/api/hub/…` 与 `/api/v1/…` 整组（主数据同步、终端登记 / 自助接入、心跳、测试数据上行、看板与统计），见第 13.1 / 13.2 节 |
+| 在线更新（服务端 / 云端） | `GET /api/update`、`POST /api/update/upload`、`DELETE /api/update/{platform}`、`GET/PUT /api/update/github/config`、`POST /api/update/github/pull`、`POST /api/update/install-self`（12.1 节） |
+| 在线更新（终端与设备） | 终端本机 `GET /api/update/status`、`POST /api/update/check`、`POST /api/update/install`、`PUT /api/update/config`；设备 token `GET /api/v1/update/latest`、`GET /api/v1/update/download/{package_id}` |
+| 设备信号（点表） | `GET /api/comm-items/{name}/signals`、`POST /api/protocols/{name}/signals/test`（内置信号目录只读展示，自定义信号增删改与试读） |
+| 手动控制 | `POST /api/manual/carvera/frame`（文本 / HEX 指令按固件收包格式组帧下发并回显应答） |
+| 账号 | `DELETE /api/auth/users/{username}`（已停用的账号可删；内置 admin / operator 只能停用） |
+
+**有变化的接口**
+
+| 接口 | 变化 |
+| --- | --- |
+| `POST /api/v1/ingest/run` | 判重与 `run.id` 冲突检查移进写事务：并发首传同一份新报告不再撞唯一约束冒 500，后到的按 `{ok, duplicate: true}` 幂等返回；`run.id` 被别的工站占用回 409 `run_station_conflict`、已对应别的报告号回 409 `run_report_conflict`（终端发件箱把 400/409/422 记进同步错误后确认，不再无限重试）。批量数组与整数字段类型不对一律 422 并带字段名 |
+| `POST /api/v1/ingest/report-state` | 终端只能改本工站的报告和自己传上来的报告，越权按 `{ok, ignored: true}` 返回并记操作日志「终端越权上报（已拒绝）」；事件带 `username` 记入 `deleted_by`；`purge` 只对回收站里的报告生效 |
+| `POST /api/v1/ingest/*` | 批量数组必须是对象数组、整数字段必须是数字，类型不对 422（不再 500），终端同步队列不再反复重试坏数据 |
+| `GET /api/scripts` | 默认不再带 `definition`（改发摘要与 `step_count`）；按需取 `GET /api/scripts/{script_id}`，导出全部用 `?include=definition` |
+| `GET /api/dashboard` | 新增 `failed`、`today_failed`、`today_yield`、`fail_ranking`、`fail_ranking_days`；只统计未删除的报告；`active_run_id` 不含调试运行 |
+| `GET /api/reports/{id}/download`、`GET /api/hub/reports/{report_no}/download` | 回收站里的报告仅管理员可下载；库里有记录但文件缺失返回 410（原 500） |
+| `GET /api/aging/jobs/{id}/cycles/export.csv` | 任务不存在返回 404（存在性校验提前到响应头写出之前） |
+| `POST /api/test-runs/{run_id}/interaction` | 对不存在的运行返回 404（原 409，分不出「运行不存在」与「交互已处理」） |
+| `POST /api/repairs`、`PUT /api/repairs/{id}` | `defect_code` 必须在不良代码字典里（留空放行） |
+| 系统设置 | 工位 / 默认操作员 / SN 规则不接受纯空白（strip 后为空 422） |
+| `GET /api/hub/reports`（Hub 控制台） | 回收站口径：`deleted=true/false` 精确筛选；彻底删除从库里消失 |
+
+**数据与迁移**
+
+- Hub 库结构 v3→v5（启动自动迁移）：v3 流程数字 id 与草稿、固件仓库、维修登记、终端心跳活动时长、报告的 MES 结果与回收站信息、老化 / 烧录台 / 调试 / 扫码明细；v4 终端自助接入码；v5 在线更新包 `update_packages`。
+- 终端库：`reports` 新增 `fail_names_json` 与覆盖索引 `idx_reports_deleted_finished`（启动自动补，老报告看板按需回填）。
+- 仓库新增 `src/data`（产线流程库、加工文件与固件仓）；CI 发版包自动注入这份数据（默认脱敏：账号与会话密钥不进包，首启重建 `admin / operator` 默认账号）。
+
 ## 22. 0.9.0 的改动（相对提交 `d728379`）
 
 0.9.0 相对 0.8.0（合并提交 `d728379`，2026-12-09）的主要变化：一个工站可以绑定多个流程、合格与复测按「SN + 流程」判定并可由 MES 配置整体关闭、MES 集成页与工站筛选、流程编排页重构（纯前端，接口不变）。来历与升级注意事项见[变更记录](CHANGELOG.md)。
