@@ -2,6 +2,7 @@
 
 PyInstaller 那一步要装 PyInstaller、跑几分钟，不在这里测；这里用假的程序目录把「组装 + 压缩」对 Windows 和 Linux
 两个平台都走一遍——Linux 包没法在 Windows 上真实构建，压缩包里的权限和换行符靠这些测试保证。
+容器镜像（packaging/docker/）的检查在 tests/test_docker_image.py。
 """
 from __future__ import annotations
 
@@ -18,7 +19,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 LINUX_SCRIPTS = ("install.sh", "uninstall.sh", "testsystem.service")
-WINDOWS_SCRIPTS = ("启动.bat", "安装开机自启.bat", "取消开机自启.bat")
+WINDOWS_SCRIPTS = ("启动.bat", "启动主服务端.bat", "启动云端服务.bat", "安装开机自启.bat", "取消开机自启.bat")
+#: 发布包根目录附带的说明文档（build.py 缺一份就报错）
+BUNDLED_DOCS = ("DEPLOY.md", "HUB_DEPLOY.md", "CLOUD_HUB.md", "HUB_CONSOLE.md")
 
 
 @pytest.fixture(scope="module")
@@ -122,16 +125,21 @@ def test_frontend_check(build: ModuleType, tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(SystemExit, match="找不到前端构建产物"):
         build.check_frontend(False)
 
-    index = static / "index.html"
+    index, console = static / "index.html", static / "hub.html"
     page, edited = source / "App.vue", source / "Page.vue"
     index.write_text("<html></html>", encoding="utf-8")
     page.write_text("<template>1</template>", encoding="utf-8")
+    # 只构建了终端界面、缺控制台入口（hub.html）：--hub / --cloud 打开首页会是空的
+    with pytest.raises(SystemExit, match="hub.html"):
+        build.check_frontend(False)
+    console.write_text("<html></html>", encoding="utf-8")
     # 刚构建完时两者时间几乎相同：源码略新不算“忘了构建”
     build.check_frontend(False)
 
     stale = time.time() - build.STALE_TOLERANCE_SECONDS - 5 * 60
     edited.write_text("<template>2</template>", encoding="utf-8")
-    os.utime(index, (stale, stale))
+    # 两个入口里只忘了重新构建控制台：以旧的那个为准
+    os.utime(console, (stale, stale))
     with pytest.raises(SystemExit, match="前端源码比构建产物新"):
         build.check_frontend(False)
     build.check_frontend(True)
@@ -163,6 +171,26 @@ def test_windows_scripts_are_gbk_with_crlf(build: ModuleType, tmp_path: Path) ->
     assert "关闭本窗口即停止服务" in (tmp_path / "启动.bat").read_bytes().decode("gbk")
 
 
+def test_role_launchers_pass_their_flag() -> None:
+    """三种角色共用一个 exe：启动脚本之间的区别只有启动参数。"""
+    packaging = ROOT / "packaging" / "windows"
+    assert b"--hub" in (packaging / "启动主服务端.bat").read_bytes()
+    assert b"--cloud" in (packaging / "启动云端服务.bat").read_bytes()
+    terminal = (packaging / "启动.bat").read_text(encoding="utf-8")
+    assert "--hub" not in terminal and "--cloud" not in terminal
+
+
+def test_spec_collects_hub_modules_automatically() -> None:
+    """--hub / --cloud 的应用在启动器函数里才导入，PyInstaller 静态分析看不到。
+    spec 按磁盘文件自动收集 hub 与 hubsync 下的全部子模块，新增模块不用再改 spec。"""
+    spec = (ROOT / "packaging" / "testsystem.spec").read_text(encoding="utf-8")
+    assert '"testsystem.hub", "testsystem.hubsync"' in spec, "两个包本身要列进 hiddenimports"
+    assert 'for _package in ("testsystem.hub", "testsystem.hubsync")' in spec and "submodule_names(_package)" in spec
+    assert "testsystem/hub/static" in spec, "管理页是静态文件，要作为数据文件收进包"
+    # 控制台（看板 / 流程编排）是 hub.html 入口：只构建了终端界面时打包直接报错，不然 --hub 打开首页是空的
+    assert '"index.html", "hub.html"' in spec
+
+
 def test_copy_text_rejects_characters_outside_gbk(build: ModuleType, tmp_path: Path) -> None:
     source = tmp_path / "源.bat"
     source.write_text("echo \U0001f680 火箭\n", encoding="utf-8")
@@ -183,7 +211,10 @@ def test_assemble_linux_release(build: ModuleType, workspace: Path) -> None:
         assert payload.startswith(b"#!/usr/bin/env bash") or name.endswith(".service")
     conf = (release / "testsystem" / "testsystem.conf.example").read_bytes()
     assert b"\r" not in conf and b"data_dir" in conf
-    assert (release / "DEPLOY.md").is_file()
+    assert (release / "testsystem" / "testsystem-hub.conf.example").is_file()
+    assert (release / "testsystem" / "testsystem-cloud.conf.example").is_file()
+    for name in BUNDLED_DOCS:
+        assert (release / name).is_file(), f"发布包里要附带 {name}"
     assert (release / "testsystem" / "testsystem").is_file()
     assert not list(release.glob("*.bat")), "Linux 包里不该有 Windows 脚本"
     assert not (release / "testsystem" / "vendor").exists(), "Linux 包不带峰岹烧录工具（仅 Windows 可跑）"
@@ -218,6 +249,10 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
             payload.decode("utf-8")
     assert (release / "testsystem" / "testsystem.exe").is_file()
     assert (release / "testsystem" / "testsystem.conf.example").is_file()
+    assert (release / "testsystem" / "testsystem-hub.conf.example").is_file()
+    assert (release / "testsystem" / "testsystem-cloud.conf.example").is_file()
+    for name in BUNDLED_DOCS:
+        assert (release / name).is_file(), f"发布包里要附带 {name}"
     assert not any((release / name).exists() for name in LINUX_SCRIPTS), "Windows 包里不该有 Linux 脚本"
 
     # 外部烧录工具安装器（J-Link / TI Flash Programmer / ST-Link 驱动）随包分发
@@ -232,6 +267,7 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
     with zipfile.ZipFile(target) as bundle:
         names = bundle.namelist()
     assert "testsystem-9.9.9-windows-x64/启动.bat" in names
+    assert "testsystem-9.9.9-windows-x64/启动云端服务.bat" in names
     assert "testsystem-9.9.9-windows-x64/testsystem/testsystem.exe" in names
     assert "testsystem-9.9.9-windows-x64/testsystem/vendor/jlink/JLink_Windows_V9999_x86_64.exe" in names
     assert "testsystem-9.9.9-windows-x64/testsystem/vendor/st_link/STM32_ST-LINK_Utility_v4.6.0_setup.exe" in names
@@ -291,6 +327,21 @@ def test_assemble_needs_pyinstaller_output_and_deploy_doc(build: ModuleType, wor
     (workspace / "testsystem" / "testsystem.exe").unlink()
     with pytest.raises(SystemExit, match="PyInstaller 没有产出"):
         build.assemble("9.9.9", "windows-x64")
+
+
+def test_assemble_needs_every_bundled_doc(build: ModuleType, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """随包的说明少一份（比如新写了 HUB_CONSOLE.md 却没建文件）就拦下，不让缺说明的包流出去。"""
+    fake_program(workspace, "windows-x64")
+    docs = workspace.parent / "docs"
+    docs.mkdir()
+    for name in BUNDLED_DOCS[:-1]:
+        (docs / name).write_text("# 说明\n", encoding="utf-8")
+    monkeypatch.setattr(build, "ROOT", workspace.parent)
+    with pytest.raises(SystemExit, match=f"docs/{BUNDLED_DOCS[-1]}"):
+        build.assemble("9.9.9", "windows-x64")
+    (docs / BUNDLED_DOCS[-1]).write_text("# 控制台\n", encoding="utf-8")
+    release = build.assemble("9.9.9", "windows-x64")
+    assert (release / BUNDLED_DOCS[-1]).read_text(encoding="utf-8") == "# 控制台\n"
 
 
 def test_size_text(build: ModuleType, tmp_path: Path) -> None:

@@ -850,9 +850,13 @@ def test_old_reports_table_gets_recycle_bin_columns(tmp_path) -> None:
     database = Database(tmp_path / "old-reports.db")
     database.initialize()
     with database.session() as connection:
+        # 看板统计的覆盖索引建在 deleted_at 上：老库没有这一列，自然也不会有这个索引，先删掉才能删列
+        connection.execute("DROP INDEX idx_reports_deleted_finished")
         connection.execute("ALTER TABLE reports DROP COLUMN deleted_at")
         connection.execute("ALTER TABLE reports DROP COLUMN deleted_by")
     database.initialize()
     with database.session() as connection:
         names = {row["name"] for row in connection.execute("PRAGMA table_info(reports)")}
+        indexes = {row["name"] for row in connection.execute("PRAGMA index_list(reports)")}
     assert {"deleted_at", "deleted_by"} <= names
+    assert "idx_reports_deleted_finished" in indexes

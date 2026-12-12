@@ -37,7 +37,7 @@ from .flasher import (
     summarize_tool_error,
     validate_flash_request,
 )
-from .utils import json_dumps, utc_now
+from .utils import json_dumps, log_exception, utc_now
 
 #: 进度落库的节流间隔（秒）：串口 ISP 逐块上报很密，全落库会把 SQLite 写爆
 _PROGRESS_MIN_INTERVAL = 0.3
@@ -80,6 +80,18 @@ class FlashJobManager:
         #: 每个任务最近一次进度回调的时间（monotonic）：卡死看门狗据此判定
         self._last_progress: dict[int, float] = {}
 
+    # ---------- 上传（主数据服务端）----------
+
+    @staticmethod
+    def _sync(connection: Any, job_id: int) -> None:
+        """把任务行当前的完整状态排进上传队列；入队失败不影响任务本身。"""
+        from .hubsync import ingest as hub_ingest
+
+        try:
+            hub_ingest.enqueue_flash_job(connection, job_id)
+        except Exception:  # noqa: BLE001 - 同步失败不能回滚任务状态
+            log_exception()
+
     # ---------- 查询 ----------
 
     def _row_to_job(self, row: Any) -> dict[str, Any]:
@@ -114,11 +126,20 @@ class FlashJobManager:
     def recover(self) -> None:
         """服务启动时收尾上次中断的任务：排队/执行中都标记失败（进程没了，串口状态未知）。"""
         now = utc_now()
-        self._db.execute(
-            "UPDATE flash_jobs SET status = 'FAIL', message = '服务重启，任务中断', "
-            "finished_at = ?, updated_at = ? WHERE status IN ('QUEUED', 'RUNNING')",
-            (now, now),
-        )
+        with self._db.transaction() as connection:
+            interrupted = [
+                int(row["id"])
+                for row in connection.execute(
+                    "SELECT id FROM flash_jobs WHERE status IN ('QUEUED', 'RUNNING')"
+                ).fetchall()
+            ]
+            connection.execute(
+                "UPDATE flash_jobs SET status = 'FAIL', message = '服务重启，任务中断', "
+                "finished_at = ?, updated_at = ? WHERE status IN ('QUEUED', 'RUNNING')",
+                (now, now),
+            )
+            for job_id in interrupted:
+                self._sync(connection, job_id)
 
     def shutdown(self, wait: bool = True) -> None:
         """停止服务：不再从队列取新任务，等正在执行的任务跑完（串口不能说断就断）。"""
@@ -225,28 +246,30 @@ class FlashJobManager:
                 # 没填 SN：按实际提交顺序自动编号，任务与烧录记录用同一个编号
                 item["sn"] = next_auto_sn(self._db)
                 item["request"]["sn"] = item["sn"]
-            job_id = self._db.insert(
-                "INSERT INTO flash_jobs(profile, backend, manual, config_json, firmware_name, "
-                "firmware_version, firmware_sha256, sn, target, product_model, station, operator, "
-                "status, progress, message, details_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
-                (
-                    item["profile"],
-                    item["backend"],
-                    1 if item["manual"] else 0,
-                    json_dumps(item["config"]) if item["manual"] else "{}",
-                    firmware["name"],
-                    firmware.get("version", ""),
-                    firmware.get("sha256", ""),
-                    item["sn"],
-                    item["target"],
-                    item["product_model"],
-                    station,
-                    operator,
-                    now,
-                    now,
-                ),
-            )
+            with self._db.transaction() as connection:
+                job_id = int(connection.execute(
+                    "INSERT INTO flash_jobs(profile, backend, manual, config_json, firmware_name, "
+                    "firmware_version, firmware_sha256, sn, target, product_model, station, operator, "
+                    "status, progress, message, details_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
+                    (
+                        item["profile"],
+                        item["backend"],
+                        1 if item["manual"] else 0,
+                        json_dumps(item["config"]) if item["manual"] else "{}",
+                        firmware["name"],
+                        firmware.get("version", ""),
+                        firmware.get("sha256", ""),
+                        item["sn"],
+                        item["target"],
+                        item["product_model"],
+                        station,
+                        operator,
+                        now,
+                        now,
+                    ),
+                ).lastrowid)
+                self._sync(connection, job_id)
             job = self.get(job_id)
             if job is None:  # pragma: no cover - 刚插入就查不到只有库损坏才会发生
                 raise FlashError(f"任务 #{job_id} 写入后查询失败")
@@ -267,11 +290,13 @@ class FlashJobManager:
                 f"任务 #{job_id} 已在执行（{job['status']}），不支持中途取消——串口烧录中断会把芯片刷成半砖"
             )
         now = utc_now()
-        self._db.execute(
-            "UPDATE flash_jobs SET status = 'CANCELLED', message = '排队中被取消', finished_at = ?, updated_at = ? "
-            "WHERE id = ? AND status = 'QUEUED'",
-            (now, now, job_id),
-        )
+        with self._db.transaction() as connection:
+            connection.execute(
+                "UPDATE flash_jobs SET status = 'CANCELLED', message = '排队中被取消', finished_at = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'QUEUED'",
+                (now, now, job_id),
+            )
+            self._sync(connection, job_id)
         updated = self.get(job_id)
         assert updated is not None
         return updated
@@ -398,11 +423,15 @@ class FlashJobManager:
         started = time.monotonic()
         try:
             flasher = create_flasher(backend, config)
-            self._db.execute(
-                "UPDATE flash_jobs SET status = 'RUNNING', progress = 0, message = '开始烧录', backend = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'QUEUED'",
-                (backend, utc_now(), job_id),
-            )
+            started_at = utc_now()
+            with self._db.transaction() as connection:
+                # 开始时间记在任务行的 details 里：排队等了多久 = 开始 − 提交，收尾时原样带上
+                connection.execute(
+                    "UPDATE flash_jobs SET status = 'RUNNING', progress = 0, message = '开始烧录', backend = ?, "
+                    "details_json = ?, updated_at = ? WHERE id = ? AND status = 'QUEUED'",
+                    (backend, json_dumps({"started_at": started_at}), started_at, job_id),
+                )
+                self._sync(connection, job_id)
             request = {
                 "firmware": job["firmware_name"],
                 "sn": job["sn"],
@@ -608,15 +637,21 @@ class FlashJobManager:
     ) -> None:
         """收尾一个任务：更新状态与消息；details 与耗时存档（页面与追溯可见）。"""
         now = utc_now()
-        payload = dict(details)
+        current = self.get(job_id)
+        started_at = (current.get("details") or {}).get("started_at") if current is not None else None
+        # 开始执行时记下的开始时间带进存档（排队中被收尾的任务没有）
+        payload = {**({"started_at": started_at} if started_at else {}), **details}
         if duration_ms is not None:
             payload["duration_ms"] = duration_ms
         progress = 100 if status == "OK" else self._progress_of(job_id)
-        self._db.execute(
-            "UPDATE flash_jobs SET status = ?, progress = ?, message = ?, details_json = ?, finished_at = ?, updated_at = ? "
-            "WHERE id = ? AND status IN ('QUEUED', 'RUNNING')",
-            (status, progress, message[:500], json_dumps(payload), now, now, job_id),
-        )
+        with self._db.transaction() as connection:
+            changed = connection.execute(
+                "UPDATE flash_jobs SET status = ?, progress = ?, message = ?, details_json = ?, finished_at = ?, "
+                "updated_at = ? WHERE id = ? AND status IN ('QUEUED', 'RUNNING')",
+                (status, progress, message[:500], json_dumps(payload), now, now, job_id),
+            ).rowcount
+            if changed:
+                self._sync(connection, job_id)
 
     def _progress_of(self, job_id: int) -> int:
         row = self._db.one("SELECT progress FROM flash_jobs WHERE id = ?", (job_id,))

@@ -90,7 +90,7 @@ export async function loadScripts() {
   data.scripts = await api<ScriptInfo[]>("/api/scripts");
 }
 
-export async function loadMasterData() {
+export async function loadMasterData(silent = false) {
   try {
     const [products, stations] = await Promise.all([
       api<{ items: MasterItem[]; last_sync: string | null; mode?: string; simulator_enabled?: boolean }>("/api/mes/products"),
@@ -103,7 +103,8 @@ export async function loadMasterData() {
     data.master.mode = products.mode || "simulator";
     data.master.simulatorEnabled = products.simulator_enabled !== false;
   } catch (error) {
-    toast((error as Error).message, "error");
+    // 后台刷新（主服务端下发了新数据）失败不出声：下一次刷新会再试
+    if (!silent) toast((error as Error).message, "error");
   }
 }
 
@@ -113,11 +114,11 @@ export async function loadStationSettings(): Promise<StationSettings> {
   return settings;
 }
 
-export async function loadFirmware() {
+export async function loadFirmware(silent = false) {
   try {
     data.firmware = await api<FirmwareItem[]>("/api/firmware");
   } catch (error) {
-    toast((error as Error).message, "error");
+    if (!silent) toast((error as Error).message, "error");
   }
 }
 

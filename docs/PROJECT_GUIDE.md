@@ -62,7 +62,7 @@ SQLite 随 Python 自带，无需额外数据库服务，适合单机工作站�
 - 显式事务：扫码、创建运行、生成报告等关键操作要么全部成功，要么全部回滚。
 - 显式关闭连接：避免 Windows 上 SQLite 文件被后台连接长期占用。
 
-如果以后需要多工位集中管理（中心云 + 边缘执行机分机部署）或更高并发查询，建议把数据访问层迁移到 PostgreSQL，并把执行器留在各工位边缘服务中。
+需要跨工位汇总主数据与报告时，可启用主数据服务端（Hub，见 2.4）：终端仍用 SQLite 自治执行，通过 HTTP 把流程/工站/产品与测试数据同步到 Hub；更高并发或云上多实例时再按[数据架构](DATA_ARCHITECTURE.md)迁移到 PostgreSQL。
 
 ### 2.2 前端架构（Vue 3 单页应用）
 
@@ -90,6 +90,18 @@ FastAPI 进程                                每个通道一个子进程
 
 除主链路外还有四个横向支撑模块（见 7.14）：`audit.py`（操作日志）、`backup.py`（备份与恢复）、`maintenance.py`（后台清理与自动备份）、`comm_resources.py`（通讯资源占用登记——生产测试、单步调试、手动控制和老化通道在启动前互相检查“谁占着串口 / 设备”）。
 
+### 2.4 主数据服务端（Hub）
+
+`testsystem --hub` 用同一个可执行文件启动独立的 FastAPI 应用（默认 8100 端口、`hub-data/` 数据目录、`testsystem-hub.conf`），不导入执行器与硬件驱动，可单独部署在厂内一台电脑或云服务器：
+
+- **终端侧**（`src/testsystem/hubsync/`）：`outbox.py` 把主数据/运行包与业务写入同事务入队；`manager.py` 五个后台线程——主数据推送（严格顺序）、长轮询拉取（顺带处理排队的固件下载）、测试数据上行、状态心跳、在局域网里查找主服务端（`discovery.py` 负责探测）；没有 token 时由 `manager.py` 凭配置里的接入码自助登记（`hub_settings.py` 存配置）；`master.py` 负责推送、拉取、冲突与副本；`firmware.py` 应用固件变更（下载 → 校验 SHA-256 → 登记，引用了还没到位的固件的流程变更先挂到 `sync_waiting`）；`ingest.py` 打包运行、烧录、老化、扫码、审计与 MES 结果；`status.py` 整理心跳负载。
+- **Hub 侧**（`src/testsystem/hub/`）：`app.py` 应用与鉴权中间件（看数据不需要授权，改数据按功能裁决，规则在 `features.py`）；`devices.py` 设备 token 与握手；`enrollment.py` 终端自助接入（接入方式、通用 / 专属接入码、`POST /api/v1/enroll`）；`discovery.py` 终端自动发现的 UDP 应答；`master.py` 主数据的唯一写入入口 `apply_change`（校验复用 `compile_script`、并发基线、变更日志），`notify.py` 提交后唤醒长轮询中的终端；`ingest.py` 运行包/报告状态/烧录/老化/扫码/审计落库；`storage.py` 报告 JSON 制品；`console.py` 控制台写接口（流程草稿 → 发布、产品工站、通讯项目录、报告回收站）；`firmware.py` 固件仓库与分发；`repairs.py` 维修登记；`live.py` 终端心跳与实时状态；`dashboard.py` / `dashboard_parts.py` / `stats*.py` 看板与六个统计页（逐站点算原始计数、合并后再算比率）；`audit.py` 控制台操作日志。`static/` 是无需二次构建的旧版轻量管理页（保留在 `/legacy`）；控制台本身是前端构建产物 `static/hub.html`。
+- **数据流**：流程/产品/工站/固件/维修在任一终端或控制台修改后先到 Hub，再分发到所有终端（长轮询，约 1 秒）；测试产生的全部数据单向汇总。冲突按“服务端为准 + 本地另存副本”处理，不静默覆盖。
+- 终端「数据同步」页配置地址/token、查看队列与冲突；控制台（前端源码 `frontend/src/hub/`，第二个 Vite 入口 `hub.html`）做生产看板、统计、流程发布与下发进度、固件、维修、终端与账号管理，用法见 [HUB_CONSOLE.md](HUB_CONSOLE.md)。
+- **云端汇总服务**：同一个应用以 `testsystem --cloud` 启动（默认 8200 端口、`cloud-data/`、`testsystem-cloud.conf`），接收各厂 Hub 的主动上报，供异地远程查看。`context.py` 按角色路由数据源（Hub：一个库；云端：账号库 + 每个站点一个库）；`devices.py` 里的站点接入账号（`station_code = "*"`，不绑定工站）；`relay.py` 接收 Hub 转发来的主数据变更；`uplink.py` 是 Hub 侧的上报线程——主数据按变更日志游标转发，测试数据复用 `sync_outbox` 表做上行日志，并支持补传启用前的历史报告。方案与安全要求见 [CLOUD_HUB.md](CLOUD_HUB.md)。
+
+协议、表结构、冲突规则与上云扩展设计见 [HUB_ARCHITECTURE.md](HUB_ARCHITECTURE.md)，部署（含 Docker）与备份见 [HUB_DEPLOY.md](HUB_DEPLOY.md)。
+
 ## 3. 目录和文件职责
 
 ```text
@@ -112,6 +124,11 @@ Testsystem/
 │   ├── BEGINNER_GUIDE.md      新手开发指南（基础 Python、无前端经验的动手改造教程）
 │   ├── PROJECT_GUIDE.md       本详细开发说明
 │   ├── CONTROL_FLOW.md        v2 控制流、执行语义和前端大纲编辑器
+│   ├── HUB_CONSOLE.md        主数据服务端控制台使用手册：看板、统计、流程发布、固件、维修、终端与账号
+│   ├── HUB_ARCHITECTURE.md   主数据服务端（Hub）协议、表结构、上云扩展设计
+│   ├── HUB_DEPLOY.md         主数据服务端部署（Windows / Linux / Docker）、网络做法、备份与排障
+│   ├── CLOUD_HUB.md          可选的两级部署：云端汇总服务（异地只读查看与多厂汇总）
+│   ├── DATA_ARCHITECTURE.md  中心化存储的长期演进方案（PostgreSQL/对象存储）
 │   ├── FIRMWARE_FLASH.md      固件烧录框架、固件仓与后端接入路线
 │   ├── CODE_REVIEW.md         代码审阅记录与修复结论
 │   └── GIT_GITHUB.md          Git、GitHub 登录与上传指南
@@ -119,8 +136,11 @@ Testsystem/
 │   ├── build.py               一条命令出包：PyInstaller 目录式打包 + 部署脚本 → dist/ 下的 zip / tar.gz
 │   ├── testsystem.spec        PyInstaller 说明：入口、前端产物、按磁盘扫描出的隐藏导入
 │   ├── entry.py               打包入口（调用 testsystem.main）
-│   ├── testsystem.conf.example 运行配置示例（随包放在程序旁边）
-│   ├── windows/               启动.bat、安装 / 取消开机自启.bat（仓库里是 UTF-8，打包时转成 GBK + CRLF）
+│   ├── testsystem.conf.example 终端运行配置示例（随包放在程序旁边）
+│   ├── testsystem-hub.conf.example 主数据服务端配置示例（随包放在程序旁边）
+│   ├── testsystem-cloud.conf.example 云端汇总服务配置示例（随包放在程序旁边）
+│   ├── docker/               主数据服务端 / 云端的容器镜像：Dockerfile、两份 compose、健康检查脚本
+│   ├── windows/               启动.bat、启动主服务端.bat、启动云端服务.bat、安装 / 取消开机自启.bat（仓库里是 UTF-8，打包时转成 GBK + CRLF）
 │   └── linux/                 install.sh、uninstall.sh、testsystem.service（systemd）
 ├── tests/                    自动化测试（pytest，`uv run pytest`）
 ├── tools/
@@ -150,10 +170,12 @@ Testsystem/
         ├── maintenance.py     后台维护：清理过期轮次记录/操作日志、按设置自动备份
         ├── mes.py             MES 报文构造、HTTP 上传、上传日志
         ├── mes_master.py      MES 主数据同步（产品/工站）与本地维护
+        ├── hub/               主数据服务端：设备 token、主数据分发、数据上行、报告制品、管理页
+        ├── hubsync/           终端同步：outbox、五个后台线程、自助接入与查找服务端、主数据推送 / 长轮询拉取、固件下载登记、运行包打包、心跳
         ├── protocols.py       各通讯协议适配器
         ├── protocol_definitions.py 协议字段元数据和默认连接参数
         ├── utils.py           时间、ID、JSON、模板变量、附件下载头工具
-        ├── frontend/          Vue 3 单页应用源码
+        ├── frontend/          Vue 3 单页应用源码（两个入口：终端 index.html、控制台 hub.html）
         │   ├── index.html     Vite 入口页
         │   └── src/
         │       ├── main.ts        应用入口
@@ -162,11 +184,13 @@ Testsystem/
         │       ├── styles/        全局设计系统（曜石灰 + 琥珀金，令牌驱动）
         │       ├── lib/           API 封装、类型、格式化、常量与提示音
         │       ├── stores/        会话、数据缓存、弹窗、确认框与 Toast 状态
-        │       ├── pages/         十二个页面（生产/老化/报告/编排/通讯/手动/固件/MES/设置/账号/登录/未分配功能）
+        │       ├── pages/         页面（生产/老化/报告/编排/通讯/手动/固件/MES/数据同步/设置/账号/登录/未分配功能）
         │       ├── flow/          流程大纲树编辑器、JSON 编辑器与节点属性面板
+        │       ├── hub/           主数据服务端控制台：看板与统计页、流程发布条、固件 / 维修 / 终端 / 站点等管理页
         │       └── components/    弹窗、状态徽标、图标等共享组件
         └── static/
-            ├── index.html     构建产物入口
+            ├── index.html     构建产物入口（终端界面）
+            ├── hub.html       构建产物入口（主数据服务端 / 云端控制台）
             └── assets/        构建产物 JS/CSS（随 wheel 发布）
 ```
 
@@ -619,7 +643,7 @@ registers.0
 ### 常量集合
 
 - `SUPPORTED_PROTOCOLS`：后端允许执行的协议名。
-- `ACTION_TYPES`：允许的动作类型（`request`、`send`、`receive`、`execute`、`set`、`extract`、`assert`、`sleep`、`flash`、`print`）。
+- `ACTION_TYPES`：允许的动作类型（`request`、`send`、`receive`、`execute`、`read_signals`、`set`、`extract`、`assert`、`sleep`、`flash`、`print`、`confirm`、`input`、`camera_view`）。
 - `EXTRACT_VALUE_TYPES`：「文本提数」存入变量的方式（`auto` / `number` / `text`）；`_validate_extract()` 校验`source` / `pattern` / `variable` 必填、正则合法、捕获组在范围内，并用 `utils.regex_backtracking_risk()` 拦下灾难性回溯的写法。
 - `ASSERT_OPERATORS`：允许的断言操作符。
 - `ID_PATTERN`：步骤 ID 规则，字母开头，最长 40 位。
@@ -636,9 +660,9 @@ registers.0
 
 内部工具，检查数字范围并拒绝布尔值。用于超时、重试、接收长度等字段。
 
-### `_validate_action(action, path, errors, protocol=None)`
+### `_validate_action(action, path, errors, protocol=None, comm=None, comm_configs=None)`
 
-根据动作类型检查必填字段、编码、变量名、参数对象、正则表达式和区间格式。`protocol` 为所属测试项的协议类型，用于校验 CAN ID 这类协议专属设置。`path` 类似：
+根据动作类型检查必填字段、编码、变量名、参数对象、正则表达式和区间格式。`protocol` 为所属测试项的协议类型，用于校验 CAN ID 这类协议专属设置；`comm` / `comm_configs` 为所选通讯项名字与配置（名字 → 配置），传入时校验 `read_signals` 勾选的信号在该通讯项目录（内置 + 自定义点表）里存在。`path` 类似：
 
 ```text
 steps[2].actions[1].expected
@@ -648,11 +672,13 @@ steps[2].actions[1].expected
 
 `request` / `send` / `receive` 动作另外经过 `_validate_transfer()`：校验 `send_mode` / `receive_mode` 的取值（`send` 动作不能带响应解析、`receive` 动作不能带下发格式）、`codec` 覆盖项（按“十进制”复用 `validate_codec_config`，并拒绝未知键）、`frame`（`validate_frame_spec`，固定值会试算一次，提前暴露超范围 / 非整数）、`parse`（`validate_parse_spec`）、CAN ID（十进制或 `0x` 十六进制，≤ 0x1FFFFFFF）。选“结构化帧”时 `data` 可以不填；选 JSON 时 `data` 允许对象 / 数组。
 
+`read_signals` 的 `signals` 是 1~64 个信号键名（重复项编译期去掉）。`signals.py` 是信号目录的唯一来源：`BUILTIN_SIGNALS["carvera"]` 内置 80 个信号（status/diagnose 的字段，坐标按轴拆开）；通讯项配置里的 `signals` 数组是自定义点表（request 指令 / execute 操作 + path 或 regex 取值）。`signal_catalog()` 给 API 和编译器用，`read_signals()` 给执行器用：按来源分组（同一 status/diagnose/指令只查一次）、path/regex 提取、`auto/number/text` 转换，任一信号取不到值抛 `SignalError`（带中文名与响应预览）。保存通讯配置时 `normalize_signals()` 校验键名唯一且不与内置重名、正则合法无灾难性回溯、path 与 regex 只能选一个。
+
 ### `_validate_comm(step, path, errors, comm_items)` 与 `iter_test_nodes(definition)`
 
 `comm` 是测试项引用的通讯项名字：必须符合 `ID_PATTERN`；保存流程时（传入 `comm_items`：名字 → 协议类型）还必须存在且类型与 `protocol` 一致。不填表示用内置通讯项。`iter_test_nodes()` 遍历流程里的全部测试节点（v1 为各步骤，v2 含嵌套的分支、循环体和子流程），删除通讯项前用它检查是否被启用中的流程引用。
 
-### `compile_script(source, comm_items=None)`
+### `compile_script(source, comm_items=None, comm_configs=None)`
 
 脚本唯一入口，主要步骤：
 
@@ -1141,16 +1167,17 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 3. `set`：模板渲染后写入上下文变量；`extract`（文本提数）：`_extract_value()` 在 `source` 文本里按正则取一个捕获组，按 `value_type` 转成数值或文本后写入 `variable` 变量——没匹配到时填了 `default` 就存 `default`，否则抛 `StepFailure`（实测值为原文、期望值为正则）。取到的数是数值，所以能直接做数值断言、进老化的监控曲线。
 4. `print`：打印变量。`value` 按断言同一套规则取值（`${}` 模板 / 裸变量路径，对象整体转 JSON），`label` 为可选显示名（缺省用表达式原文）；结果 `{label, value, attempt}` 追加到调用方传入的 `prints` 列表。动作一执行就写入，所以后面的断言失败时之前打印的内容仍保留。`${}` 里是不存在的变量时明确标注“未定义的变量”；单条文本超过 `PRINT_MAX_CHARS`（4000）截断并注明原长度。不改变任何判定。
 5. `flash`：按工位烧录配置创建/复用烧录器，执行固件烧录；进度经 `on_progress` 写入测试项消息，结果（无论成败）写入 `flash_records`，失败抛 `StepFailure` 按步骤失败处理；`save_as` 保存结果供后续断言。
-6. 获取该步骤指定的通讯项（`_protocol()`）。
-7. `request`：发送并接收，保存到 `last_response` 和可选变量。
-8. `send`：只发送。
-9. `receive`：接收并保存变量。
-10. `execute`：执行 Modbus/J-Link 等特定操作。
-11. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸路径），执行断言并记录明细。
+6. `read_signals`：读取设备信号。取本测试项的通讯项与配置，调 `signals.read_signals()`（按来源分组只查一次），结果合并进 `context["signals"]`，`last_response` 记本次值，实测值显示本次读取的字典；任一信号不存在/取不到值转 `StepFailure`（带信号中文名与响应预览）。同一来源的查询受测试项剩余时限约束。
+7. 获取该步骤指定的通讯项（`_protocol()`）。
+8. `request`：发送并接收，保存到 `last_response` 和可选变量。
+9. `send`：只发送。
+10. `receive`：接收并保存变量。
+11. `execute`：执行 Modbus/J-Link 等特定操作。
+12. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸路径），执行断言并记录明细。
 
 **人工交互动作 `confirm` / `input` / `camera_view`**（在取通讯项之前执行，不需要硬件）：`_wait_interaction()` 登记一个 `_Interaction`（`id` / 提示文字 / 单位 / 范围 / 超时）到 `TestExecutor.interactions`，执行线程停在 `event.wait(0.5)` 的循环里等 `interaction_response()` 受理员工的操作。受理与取命令共用 `_interaction_lock`，规则与 `debug_command()` 一致：**返回 200 的操作一定会被执行**（命令没被取走前不受理下一条；取走后标 `closed`，迟到的响应按 409 拒绝）。三种出口：`confirm` / `input` / `camera_view` 成功（`input` 把数值写入 `variable` 并作为实测值，配了 `send_data` 就按 `send` 的规则经本测试项的通讯项下发；`confirm` / `camera_view` 不改变任何值）、超时抛 `StepFailure("人工确认/输入/画面查看超时（…）")`（走重试，每次重试重新登记一个弹窗）、`abort` 抛 `RunAborted`。等待毫秒数一方面从本次尝试的 `timeout_ms` 预算里扣除，一方面累加进调用方传入的 `timing["paused_ms"]`（v1 的 `_execute_run` 与 v2 的 `_execute_test` 用它从落库的 `duration_ms` 里扣掉）。每次确认 / 输入 / 画面确认记一条 `prints`。`camera_view`（摄像头实时画面）在登记前先经 `_camera_target()` 解析设备地址（动作 `host`（支持 `${变量}`）→ 通讯项 tcp 配置 → UDP 3333 广播发现），把 `{host, port, mode}` 并进交互描述带给前端弹窗直连设备拉流；仿真通讯项给 `mode=simulator`、解析不到 IP 给 `mode=unavailable`，都不报错（摄像头只是辅助判定，取不到也要弹窗让人工目视）。`RunAborted` 由 `_run_safely()` 单独捕获：正在执行的项记“操作员终止测试”、未执行的项记“本项未执行”、还开着的控制节点记 `INTERRUPTED`，运行带 `error = 操作员终止了测试` 判 FAIL。终止是整次运行粘性的（`aborted_runs`，运行收尾时清）：并行分支里一处终止，其余弹窗一并唤醒，还没走到弹窗的分支登记时直接按终止退出——否则主线程卡在等各分支结束，它登记的弹窗永远没有人来点。`shutdown()` 把等待中的交互全部按终止唤醒；调试的 `stop` 对停在弹窗上的调试运行同样生效。
 
-通讯动作（7~9）的数据转换由三个模块级函数组装，都只在动作带了 `send_mode` / `receive_mode` 时生效：
+通讯动作（8~10）的数据转换由三个模块级函数组装，都只在动作带了 `send_mode` / `receive_mode` 时生效：
 
 - `_send_plan(action, context) -> (data, encoding, options)`：`config`（默认）原样返回数据与旧版 `encoding`；`decimal` 返回 `send_format=decimal` + `codec.send_*`（并把旧版 `encoding` 置空，免得它盖掉十进制设置）；`frame` 调 `build_frame()` 得到 `bytes`（出错抛 `StepFailure("组帧失败：…")`）；`text` / `json` 把编码换成该格式。
 - `_receive_options(action) -> options`：`decimal` 带 `codec.receive_*`，`text` / `json` / `hex` 换 `receive_format`，`fields` 先取原始字节（`receive_format=raw`）。
@@ -1586,7 +1613,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 ### 配置文件：`config_file_path()` / `load_file_settings(path)`
 
 - 位置：环境变量 `TESTSYSTEM_CONFIG` 指定的文件（必须存在），否则程序所在目录下的 `testsystem.conf`，都没有返回 `None`。
-- 格式是 TOML，用标准库 `tomllib` 读，只认四段：`[server] host / port`、`[paths] data_dir`、`[security] secure_cookie`、`[log] level`。不认识的键**忽略**（旧版本程序也能读新版本的配置文件）；认得的键类型不对、端口越界、级别不认识则抛 `ConfigError`。相对的 `data_dir` 按配置文件所在目录算——整个部署目录挪到别处不用改配置。
+- 格式是 TOML，用标准库 `tomllib` 读，认这些段：`[server] host / port / ssl_certfile / ssl_keyfile`、`[paths] data_dir`、`[security] secure_cookie / login_hints`、`[log] level`，以及终端预置主服务端连接的 `[hub] url / enabled / enroll_code / discovery / discovery_port`（合并成 `Settings.hub`，启动时由 `app.apply_hub_provisioning()` 写进同步配置）。主数据服务端的 `[hub]` 段另由 `hub/config.py` 读。不认识的键**忽略**（旧版本程序也能读新版本的配置文件）；认得的键类型不对、端口越界、级别不认识则抛 `ConfigError`。相对的 `data_dir` 按配置文件所在目录算——整个部署目录挪到别处不用改配置。
 - `_load_toml()` 按（路径、修改时间、大小）缓存解析结果：`flasher.firmware_dir()` 这类运行中会反复调用的函数不必每次读文件，改了配置文件也会自动失效。
 
 ### 打包与源码的位置差异：`is_frozen()` / `program_dir()` / `default_data_dir()` / `static_dir()`
@@ -1681,7 +1708,10 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - `types.ts`：与后端响应结构对应的 TypeScript 接口。
 - `format.ts`：时间/时长/值格式化、JSON 输入解析、智能类型转换、角色与 MES 状态文案。
 - `constants.ts`：协议图标与中文名（`protocolSymbols`、`protocolLabels`）、使用通用编解码的协议集合（`codecProtocols`）、动作/断言文案、数据转换选项（数值类型、字节序、校验算法、下发 / 响应格式）、Carvera 设备操作与参数规格（`carveraOperations`、`carveraParamSpecs`）、手动控制指令分组（`manualOpGroups`）。
+- `stores/commSignals.ts`：通讯项信号目录缓存（`GET /api/comm-items/{name}/signals`，内置 + 自定义点表），流程编排与通讯配置共用；保存通讯配置后 `invalidateCommSignals()` 让下次重新拉取。
+- `flow/SignalSelector.vue`：「读取设备信号」动作的分组多选（搜索、整组全选/清空、目录里已不存在的键标红）；`flow/VariablePicker.vue`：「＋变量」下拉，分组列出流程变量 / 已读取的设备信号 / `last_response`，点选插入 `${...}`，挂在断言实际值/期望值、设置/打印/提数、人工弹窗提示等支持模板的字段上。
 - `sound.ts`：用 Web Audio 现场合成提示音，不依赖音频文件——`playPass()` 两声上行、`playFail()` 三声下行、`playAlarm()` 老化报警（三组高低双音）、`playTick()` 扫码确认音。`sound.enabled` 是全局开关（`localStorage` 键 `pilot.sound`，默认开）；浏览器要求音频上下文由用户手势解锁，所以第一次点击 / 按键时 `warmUpSound()` 预热。
+- `scrollFollow.ts`：光标跟随。`revealRow(container, row, insetTop)` 把滚动容器里的某一行滚进可见范围——只改容器自己的 `scrollTop`（不用 `scrollIntoView`，那会连页面一起滚），下方留出约两行看得出“接下来还有几项”，直接跳到位不做平滑动画（平滑滚动靠动画帧推进，窗口不在前台时会停在半路）。`useScrollFollow(container, findRow, insetTop)` 在此之上管跟随状态：把返回的 `onScroll / onWheel / onTouchMove / onPointerDown` 绑到容器上，操作员用滚轮 / 触摸 / 拖滚动条滚走了就暂停（`following` 为 false），滚回来能看见光标或调用 `resume()` 时恢复；`reveal()` 只在跟随中才滚。生产测试页的明细表和单步调试窗口的步骤列表共用。
 
 ## 8.5 生产测试页 `pages/ProductionPage.vue`
 
@@ -1690,6 +1720,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - 页头一行：标题说明 + 一行数字（今日 / 通过 / 不合格 / 一次通过率 / 累计，已删除的报告不计入）。
 - 执行台卡片（通栏）：产品 → 工站 → 流程三级下拉（候选规则：启用主数据在前、未绑定工站保留“不限工站”、主数据外型号附加标注）→ **结果横幅**（通栏大字“合格 PASS / 不合格 FAIL / 测试中 / 等待扫码 / 不能开始”，隔几米也看得出；不能开始时直接写原因，如“该 SN 在本流程已测试合格”“串口 COM5 正被老化任务「…」通道 3 占用”）→ 扫码行（SN 输入框 + 「开始测试 F2」大按钮 + 「清空」在同一排）→ 预检反馈一行（第几次测试、能否开始、「查看已有报告」）→ 测试项明细表（进度条 + 逐项实测值 / 判定条件 / 耗时 / 结果；有「打印变量」输出的项可展开）。
   一个工站可以绑定多个流程：`matches` 列出全部候选，多于一条时流程标签带「N 选 1」、下拉描边提示“扫码前确认选对了”；默认选中这台电脑在「产品 + 工站」下上次用的那条（`stores/data.ts` 的 `savedFlow` / `rememberFlow`，localStorage 键 `pilot.flow`，键是 `产品|工站`），没有记忆时取第一条，切换即记住。`initScripts()` 先等工位策略就绪再定默认选择——流程列表比主数据先返回时，`ensureSelection` 会先收敛出“第一个产品 + 不限工站”的临时值，不能把它当成已选流程保留，否则终端工站绑定的流程永远轮不到；初始化期间的工位变化不写工位记忆（`priming` 标志）。
+  **光标跟随**：`cursorIndex` 是光标所在的行——运行中是正在执行的测试项（两项之间指向下一项 / v2 刚登记的那一项），测完不合格停在第一条自己失败的项上。光标行加 `row-current`（行首 ▶、名字加粗），`watch([run.id, cursorIndex], …, { flush: "post" })` 换行时经 `lib/scrollFollow.ts` 把它滚进明细表的可视范围（表头吸顶，高度算作顶部遮挡）；换了一台运行先 `reset()`，不沿用上一台留下的“已暂停跟随”。明细表的可视高度由 `fitTable()` 按屏幕算（`clamp(96, 视口高 − 表格顶 − 16, 460)`），保证表格底边留在屏幕内——窗口缩放与每次光标换行时重算。操作员手动滚动明细表会暂停跟随，表头出现「回到当前项」（测完不合格时是「定位到失败项」）。
 - 底部两张卡：「最近测试报告」（最近 6 份，状态色点 + 合格 / 不合格，点击打开报告详情）和「失败项排行」（最近 7 天失败最多的测试项及涉及的产品；「查失败报告 →」跳到 `#/reports?status=FAIL`）。
 
 键盘与焦点：光标默认停在 SN 框，扫码枪回车即预检；测试结束、点「下一台」清空后焦点自动回到 SN 框（输入框重新可用后下一拍再聚焦）；F2 开始测试（有弹窗开着时不生效）；在 SN 框里 Enter 等同「绑定 SN」。开启“扫码即测”后预检通过直接开始。上一台测完直接扫下一个 SN——新 SN 预检通过时自动清掉上一台的结果。运行轮询 450ms 一次，失败退避 1500ms；页面加载时探测活动运行并恢复。
@@ -1715,9 +1746,9 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 ## 8.7 手动控制与通讯配置页
 
-- `pages/ManualPage.vue`：左上「设备连接」卡（串口/WiFi 分段选择；串口下拉 + 波特率；设备 IP/TCP 端口 + UDP 扫描；连接/断开；内置仿真入口；上次的连接参数存 `localStorage`），其下设备状态卡（状态主显、进度条、坐标表、状态芯片、点动面板，sticky），右侧「摄像头实时画面」卡（`CameraLiveView` 常驻显示：打开/关闭画面；设备 IP 与连接表单共用、扫描结果同源；摄像头走设备 WiFi 通道，与串口/TCP 控制连接互不影响）、指令面板（`manualOpGroups` 分组页签 + 指令行内字段与执行结果回显）与执行日志。**显式连接**：未连接时所有控制置灰、不轮询；连接后开始 2 秒状态轮询。进入页面只调 `/connection` 恢复显示（不建连）；离开页面（路由切换或 `pagehide`）用 `sendBeacon` 调 `disconnect` 释放串口；执行中收到 409 即回到未连接。
+- `pages/ManualPage.vue`：左上「设备连接」卡（串口/WiFi 分段选择；串口下拉 + 波特率；设备 IP/TCP 端口 + UDP 扫描；连接/断开；内置仿真入口；上次的连接参数存 `localStorage`），其下设备状态卡（状态主显、进度条、坐标表、状态芯片、点动面板，sticky），右侧「摄像头实时画面」卡（`CameraLiveView` 常驻显示：打开/关闭画面；设备 IP 与连接表单共用、扫描结果同源；摄像头走设备 WiFi 通道，与串口/TCP 控制连接互不影响）、指令面板（`manualOpGroups` 分组页签 + 指令行内字段与执行结果回显）与执行日志。指令面板顶部还有「下发指令」：文本模式把 `?` / `M3 S1000` 等按固件收包格式自动组帧（0xA1 单字节 / 0xA2 多字节，XMODEM CRC16），HEX 模式粘贴完整帧按 0x8668 结构校验后原样下发（`execute("raw_frame")`）；输入后 300ms 防抖调 `POST /api/manual/carvera/frame` 预览实际字节/解析结果（只解析不需要连接），下发后解析应答帧并写入执行日志。**显式连接**：未连接时所有控制置灰、不轮询；连接后开始 2 秒状态轮询。进入页面只调 `/connection` 恢复显示（不建连）；离开页面（路由切换或 `pagehide`）用 `sendBeacon` 调 `disconnect` 释放串口；执行中收到 409 即回到未连接。
 - 后端会话：`app.py` 的 `_manual_session`（`_manual_lock` 保护）保存当前协议实例，`connect` 建连、`disconnect` 调 `protocol.release()`。`release()` 置 `_released` 标记并关闭串口/TCP，之后读写一律抛「连接已断开」，因此断开后在途请求、迟到的心跳都不会触发自动重连把串口重新占住。
-- `pages/ProtocolsPage.vue`：左侧通讯项导航**按协议类型分组**（组头：符号 + 类型名 + 驱动状态 + 「＋」新建；组内内置项在前、自定义项按创建顺序，`#/protocols?name=通讯项名字` 直达某一项、`?new=协议类型` 直接弹出新建，页面已打开时改地址参数同样生效），右侧按协议元数据动态生成字段表单 + 完整 JSON + 连接测试；自定义通讯项在标题处就地「改名」（不用 `window.prompt`——内嵌浏览器不支持）、底部「删除」（被启用中的流程引用时后端 409 并列出流程名）；页底 Carvera 通讯日志（可折叠、可下载 .log）。右侧表单有未保存的修改时标题旁出现「有未保存的修改」标记，切换通讯项或离开页面（`onBeforeRouteLeave`）都会先确认；「测试连接」用表单里的当前参数验证但**不保存**（通过后提示“配置尚未保存”）。TCP / WiFi / Modbus TCP 的连接参数里有「允许多个连接共用」开关（`allow_shared`），默认关——这些设备按独占资源登记（见 7.9 的“通讯资源占用”）。
+- `pages/ProtocolsPage.vue`：左侧通讯项导航**按协议类型分组**（组头：符号 + 类型名 + 驱动状态 + 「＋」新建；组内内置项在前、自定义项按创建顺序，`#/protocols?name=通讯项名字` 直达某一项、`?new=协议类型` 直接弹出新建，页面已打开时改地址参数同样生效），右侧按协议元数据动态生成字段表单 + 「设备信号（点表）」区（`components/SignalPointTable.vue`：内置信号只读可试读、自定义信号增删改并入 `config.signals`，试读调 `POST /api/protocols/{name}/signals/test` 用当前未保存配置临时连接）+ 完整 JSON + 连接测试；自定义通讯项在标题处就地「改名」（不用 `window.prompt`——内嵌浏览器不支持）、底部「删除」（被启用中的流程引用时后端 409 并列出流程名）；页底 Carvera 通讯日志（可折叠、可下载 .log）。右侧表单有未保存的修改时标题旁出现「有未保存的修改」标记，切换通讯项或离开页面（`onBeforeRouteLeave`）都会先确认；「测试连接」用表单里的当前参数验证但**不保存**（通过后提示“配置尚未保存”）。TCP / WiFi / Modbus TCP 的连接参数里有「允许多个连接共用」开关（`allow_shared`），默认关——这些设备按独占资源登记（见 7.9 的“通讯资源占用”）。
 
 ## 8.8 MES、固件、报告与账号页
 

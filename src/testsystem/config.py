@@ -1,10 +1,13 @@
-"""运行配置：配置文件（testsystem.conf，TOML）、环境变量、命令行参数，按“命令行 > 环境变量 > 配置文件 > 默认值”合并。
+"""运行配置：配置文件（testsystem.conf，TOML）、环境变量、命令行参数，按“命令行 > 环境变量 > 配置文件 > 默认”合并。
 
 源码运行时通常没有配置文件，行为和以前一样（TESTSYSTEM_* 环境变量仍然有效）；部署包里附带 testsystem.conf，
 把监听地址、端口、数据目录、日志级别写在那里，改完重启服务即可。
 
 数据目录的解析也收敛在这里：数据库、固件仓、PID 文件、日志都通过 data_dir() 取（环境变量 > 配置文件 > 默认值）。
 打包版默认用程序所在目录下的 data/，不再跟着启动时的工作目录走；源码运行仍是 <工作目录>/data。
+
+终端的 ``[hub]`` 段（和 ``TESTSYSTEM_HUB_*`` 环境变量）预置“数据同步”的几项：主服务端地址、接入码、是否自动查找
+主服务端。写了的项每次启动以它为准（页面上锁定），接入包里带上配置文件，终端装好就能连上主服务端。
 """
 from __future__ import annotations
 
@@ -13,7 +16,7 @@ import os
 import sys
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -21,15 +24,29 @@ from typing import Any
 from .version import APP_VERSION
 
 CONFIG_FILE_NAME = "testsystem.conf"
+HUB_CONFIG_FILE_NAME = "testsystem-hub.conf"
 ENV_CONFIG = "TESTSYSTEM_CONFIG"
 ENV_DATA_DIR = "TESTSYSTEM_DATA_DIR"
 ENV_HOST = "TESTSYSTEM_HOST"
 ENV_PORT = "TESTSYSTEM_PORT"
 ENV_SECURE_COOKIE = "TESTSYSTEM_SECURE_COOKIE"
 ENV_LOGIN_HINTS = "TESTSYSTEM_LOGIN_HINTS"
+#: 终端预置“数据同步”配置的环境变量（优先于配置文件的 [hub] 段）
+ENV_HUB_ENABLED = "TESTSYSTEM_HUB_ENABLED"
+ENV_HUB_URL = "TESTSYSTEM_HUB_URL"
+ENV_HUB_ENROLL_CODE = "TESTSYSTEM_HUB_ENROLL_CODE"
+ENV_HUB_DISCOVERY = "TESTSYSTEM_HUB_DISCOVERY"
+ENV_HUB_DISCOVERY_PORT = "TESTSYSTEM_HUB_DISCOVERY_PORT"
 LOG_LEVELS = ("debug", "info", "warning", "error")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
+#: 主数据服务端（Hub）的默认端口与数据目录：与终端同机运行时不抢 8000 端口和 data/ 目录
+HUB_DEFAULT_PORT = 8100
+HUB_DATA_DIR_NAME = "hub-data"
+#: 云端汇总服务（Cloud）的默认端口与数据目录：与厂内 Hub 同机运行时互不冲突
+CLOUD_DEFAULT_PORT = 8200
+CLOUD_DATA_DIR_NAME = "cloud-data"
+CLOUD_CONFIG_FILE_NAME = "testsystem-cloud.conf"
 DEFAULT_LOG_LEVEL = "info"
 LOG_DIR_NAME = "logs"
 LOG_FILE_NAME = "testsystem.log"
@@ -39,6 +56,24 @@ LOG_BACKUP_COUNT = 5
 
 class ConfigError(ValueError):
     """配置文件或参数写错了：消息里带文件路径和键名，启动器打印后退出。"""
+
+
+@dataclass(frozen=True)
+class HubProvision:
+    """配置文件 ``[hub]`` 段 / ``TESTSYSTEM_HUB_*`` 环境变量里预置的终端同步项。
+
+    只含写了的项，没写的是 None（仍由「数据同步」页管理）。启动时交给 ``hubsync.hub_settings.apply_provisioning``。
+    """
+
+    url: str | None = None
+    enabled: bool | None = None
+    enroll_code: str | None = None
+    discovery: bool | None = None
+    discovery_port: int | None = None
+
+    def items(self) -> dict[str, Any]:
+        """写了的项（键与同步配置的键同名）。"""
+        return {key: value for key, value in asdict(self).items() if value is not None}
 
 
 @dataclass(frozen=True)
@@ -52,11 +87,21 @@ class Settings:
     login_hints: bool
     log_level: str
     config_path: Path | None
+    #: HTTPS 证书与私钥（[server] ssl_certfile / ssl_keyfile）；都没配就是纯 HTTP
+    ssl_certfile: Path | None = None
+    ssl_keyfile: Path | None = None
+    #: 终端预置的“数据同步”项（[hub] 段 / TESTSYSTEM_HUB_*）；一项都没写时各项为 None
+    hub: HubProvision = HubProvision()
 
     @property
     def log_dir(self) -> Path:
         """日志文件所在目录（数据目录下的 logs/）。"""
         return self.data_dir / LOG_DIR_NAME
+
+    @property
+    def tls(self) -> bool:
+        """是否以 HTTPS 监听（配置了证书与私钥）。"""
+        return self.ssl_certfile is not None and self.ssl_keyfile is not None
 
 
 @dataclass(frozen=True)
@@ -70,6 +115,14 @@ class FileSettings:
     secure_cookie: bool | None = None
     login_hints: bool | None = None
     log_level: str | None = None
+    ssl_certfile: Path | None = None
+    ssl_keyfile: Path | None = None
+    #: [hub] 段里预置的终端同步项
+    hub_url: str | None = None
+    hub_enabled: bool | None = None
+    hub_enroll_code: str | None = None
+    hub_discovery: bool | None = None
+    hub_discovery_port: int | None = None
 
 
 def _environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -110,15 +163,18 @@ def vendor_dir(name: str) -> Path:
     return Path(__file__).resolve().parents[2] / "vendor" / name
 
 
-def config_file_path(environ: Mapping[str, str] | None = None) -> Path | None:
-    """配置文件的位置：TESTSYSTEM_CONFIG 指定的文件（必须存在）；否则程序所在目录下的 testsystem.conf；都没有返回 None。"""
+def config_file_path(environ: Mapping[str, str] | None = None, name: str = CONFIG_FILE_NAME) -> Path | None:
+    """配置文件的位置：TESTSYSTEM_CONFIG 指定的文件（必须存在）；否则程序所在目录下的 ``name``；都没有返回 None。
+
+    ``name`` 供主数据服务端使用（testsystem-hub.conf），终端保持默认的 testsystem.conf。
+    """
     environ = _environ(environ)
     if environ.get(ENV_CONFIG):
         path = Path(environ[ENV_CONFIG])
         if not path.is_file():
             raise ConfigError(f"{ENV_CONFIG} 指向的配置文件不存在：{path}")
         return path
-    path = program_dir() / CONFIG_FILE_NAME
+    path = program_dir() / name
     return path if path.is_file() else None
 
 
@@ -184,11 +240,8 @@ def load_file_settings(path: Path | None) -> FileSettings:
     port = None if server.get("port") is None else _port(server["port"], f"配置文件 {path}：server.port")
     data_dir = paths.get("data_dir")
     if data_dir is not None:
-        if not isinstance(data_dir, str) or not data_dir.strip():
-            raise ConfigError(f"配置文件 {path}：paths.data_dir 应该是目录路径")
-        # 相对路径按配置文件所在目录算：整个部署目录挪到别处也不用改配置
-        resolved = Path(data_dir.strip())
-        data_dir = resolved if resolved.is_absolute() else (path.parent / resolved).resolve()
+        data_dir = _resolve_path(data_dir, path, "paths.data_dir")
+    ssl_certfile, ssl_keyfile = _ssl_pair(server.get("ssl_certfile"), server.get("ssl_keyfile"), path)
     secure_cookie = security.get("secure_cookie")
     if secure_cookie is not None and not isinstance(secure_cookie, bool):
         raise ConfigError(f"配置文件 {path}：security.secure_cookie 只能是 true 或 false")
@@ -198,6 +251,13 @@ def load_file_settings(path: Path | None) -> FileSettings:
     log_level = log.get("level")
     if log_level is not None and log_level not in LOG_LEVELS:
         raise ConfigError(f"配置文件 {path}：log.level 只能是 {' / '.join(LOG_LEVELS)}，现在是 {log_level!r}")
+    hub = _section(document, "hub", path)
+    hub_url = hub.get("url")
+    if hub_url is not None and (not isinstance(hub_url, str) or not hub_url.strip()):
+        raise ConfigError(f"配置文件 {path}：hub.url 应该是主服务端的地址（如 \"http://192.168.1.10:8100\"）")
+    hub_enroll_code = hub.get("enroll_code")
+    if hub_enroll_code is not None and (not isinstance(hub_enroll_code, str) or not hub_enroll_code.strip()):
+        raise ConfigError(f"配置文件 {path}：hub.enroll_code 应该是接入码（向主服务端管理员索取）")
     return FileSettings(
         path=path,
         host=host.strip() if host else None,
@@ -206,7 +266,39 @@ def load_file_settings(path: Path | None) -> FileSettings:
         secure_cookie=secure_cookie,
         login_hints=login_hints,
         log_level=log_level,
+        ssl_certfile=ssl_certfile,
+        ssl_keyfile=ssl_keyfile,
+        hub_url=hub_url.strip() if hub_url else None,
+        hub_enabled=_optional_bool(hub.get("enabled"), path, "hub.enabled"),
+        hub_enroll_code=hub_enroll_code.strip() if hub_enroll_code else None,
+        hub_discovery=_optional_bool(hub.get("discovery"), path, "hub.discovery"),
+        hub_discovery_port=None if hub.get("discovery_port") is None
+        else _port(hub["discovery_port"], f"配置文件 {path}：hub.discovery_port"),
     )
+
+
+def _optional_bool(value: Any, path: Path, key: str) -> bool | None:
+    """配置文件里的布尔项：没写是 None，写了只能是 true / false。"""
+    if value is None or isinstance(value, bool):
+        return value
+    raise ConfigError(f"配置文件 {path}：{key} 只能是 true 或 false")
+
+
+def _resolve_path(value: Any, path: Path, key: str) -> Path:
+    """配置里的文件/目录路径：必须是非空文本；相对路径按配置文件所在目录算（整个部署目录挪走也不用改）。"""
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"配置文件 {path}：{key} 应该是路径")
+    resolved = Path(value.strip())
+    return resolved if resolved.is_absolute() else (path.parent / resolved).resolve()
+
+
+def _ssl_pair(certfile: Any, keyfile: Any, path: Path) -> tuple[Path | None, Path | None]:
+    """[server] ssl_certfile / ssl_keyfile：要配就两个一起配，返回解析后的（证书, 私钥）。"""
+    if certfile is None and keyfile is None:
+        return None, None
+    if certfile is None or keyfile is None:
+        raise ConfigError(f"配置文件 {path}：server.ssl_certfile 与 server.ssl_keyfile 必须同时填写")
+    return _resolve_path(certfile, path, "server.ssl_certfile"), _resolve_path(keyfile, path, "server.ssl_keyfile")
 
 
 # ---------- 合并优先级 ----------
@@ -219,6 +311,11 @@ def set_active_settings(settings: Settings) -> None:
     """登记本次启动生效的配置（服务退出时用 reset_active_settings() 清掉）。"""
     global _ACTIVE
     _ACTIVE = settings
+
+
+def active_settings() -> Settings | None:
+    """本次启动生效的配置；尚未登记（例如测试直接导入模块）时返回 None。"""
+    return _ACTIVE
 
 
 def reset_active_settings() -> None:
@@ -262,30 +359,78 @@ def login_hints_enabled(environ: Mapping[str, str] | None = None) -> bool:
     return True if file_value is None else file_value
 
 
-def load_settings(overrides: Mapping[str, Any] | None = None, environ: Mapping[str, str] | None = None) -> Settings:
+def _env_switch(value: str | None, name: str) -> bool | None:
+    """布尔型环境变量：没设是 None；设了只认 true / false（大小写不限，1 / 0 / yes / no 也行）。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} 只能是 true 或 false，现在是 {value!r}")
+
+
+def _hub_provision(environ: Mapping[str, str], file_settings: FileSettings) -> HubProvision:
+    """终端预置的同步项：环境变量 > 配置文件 [hub] 段；两处都没写的项是 None。"""
+    url = str(environ.get(ENV_HUB_URL, "") or "").strip() or file_settings.hub_url
+    if url is not None and not (url.startswith("http://") or url.startswith("https://")):
+        raise ConfigError(f"主服务端地址必须以 http:// 或 https:// 开头，现在是 {url!r}")
+    enabled = _env_switch(environ.get(ENV_HUB_ENABLED), ENV_HUB_ENABLED)
+    discovery = _env_switch(environ.get(ENV_HUB_DISCOVERY), ENV_HUB_DISCOVERY)
+    port_text = str(environ.get(ENV_HUB_DISCOVERY_PORT, "") or "").strip()
+    return HubProvision(
+        url=url,
+        enabled=file_settings.hub_enabled if enabled is None else enabled,
+        enroll_code=str(environ.get(ENV_HUB_ENROLL_CODE, "") or "").strip() or file_settings.hub_enroll_code,
+        discovery=file_settings.hub_discovery if discovery is None else discovery,
+        discovery_port=_port(port_text, ENV_HUB_DISCOVERY_PORT) if port_text else file_settings.hub_discovery_port,
+    )
+
+
+def load_settings(
+    overrides: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+    *,
+    config_name: str = CONFIG_FILE_NAME,
+    default_port: int = DEFAULT_PORT,
+    default_data_dir_value: Path | None = None,
+    default_login_hints: bool = True,
+) -> Settings:
     """按“命令行 > 环境变量 > 配置文件 > 默认值”合并出本次启动的配置。
 
     overrides 为命令行参数（config / host / port / data_dir / log_level，没传的键不参与）。
+    ``config_name`` / ``default_port`` / ``default_data_dir_value`` / ``default_login_hints`` 供
+    主数据服务端与云端汇总服务复用：Hub 用 testsystem-hub.conf、8100、hub-data/；
+    云端用 testsystem-cloud.conf、8200、cloud-data/，并且初始账号提示默认关闭（对公网开放）。
+    终端不传这些参数时行为不变。
     """
     overrides = overrides or {}
     environ = _environ(environ)
-    config_path = Path(overrides["config"]) if overrides.get("config") else config_file_path(environ)
+    config_path = Path(overrides["config"]) if overrides.get("config") else config_file_path(environ, config_name)
     if config_path is not None and not config_path.is_file():
         raise ConfigError(f"配置文件不存在：{config_path}")
     file_settings = load_file_settings(config_path)
 
     host = overrides.get("host") or environ.get(ENV_HOST) or file_settings.host or DEFAULT_HOST
     port_value = overrides["port"] if overrides.get("port") is not None else environ.get(ENV_PORT)
-    port = _port(port_value, f"端口（命令行或 {ENV_PORT}）") if port_value not in (None, "") else (file_settings.port or DEFAULT_PORT)
+    port = _port(port_value, f"端口（命令行或 {ENV_PORT}）") if port_value not in (None, "") else (file_settings.port or default_port)
     data_dir_value = overrides.get("data_dir") or environ.get(ENV_DATA_DIR)
-    data_dir_path = Path(str(data_dir_value)) if data_dir_value else (file_settings.data_dir or default_data_dir())
+    fallback_dir = default_data_dir_value if default_data_dir_value is not None else default_data_dir()
+    data_dir_path = Path(str(data_dir_value)) if data_dir_value else (file_settings.data_dir or fallback_dir)
     cookie_value = environ.get(ENV_SECURE_COOKIE)
-    secure = (cookie_value.strip().lower() == "true") if cookie_value else bool(file_settings.secure_cookie)
+    if cookie_value:
+        secure = cookie_value.strip().lower() == "true"
+    elif file_settings.secure_cookie is not None:
+        secure = bool(file_settings.secure_cookie)
+    else:
+        # 配了证书就是 HTTPS 部署，会话 Cookie 默认带 Secure 标记；纯 HTTP 部署默认不带
+        secure = file_settings.ssl_certfile is not None
     hints_value = environ.get(ENV_LOGIN_HINTS)
     if hints_value is not None and hints_value.strip():
         login_hints = hints_value.strip().lower() != "false"
     else:
-        login_hints = True if file_settings.login_hints is None else file_settings.login_hints
+        login_hints = default_login_hints if file_settings.login_hints is None else file_settings.login_hints
     log_level = str(overrides.get("log_level") or file_settings.log_level or DEFAULT_LOG_LEVEL).strip().lower()
     if log_level not in LOG_LEVELS:
         raise ConfigError(f"日志级别只能是 {' / '.join(LOG_LEVELS)}，现在是 {log_level!r}")
@@ -297,21 +442,44 @@ def load_settings(overrides: Mapping[str, Any] | None = None, environ: Mapping[s
         login_hints=login_hints,
         log_level=log_level,
         config_path=config_path,
+        ssl_certfile=file_settings.ssl_certfile,
+        ssl_keyfile=file_settings.ssl_keyfile,
+        hub=_hub_provision(environ, file_settings),
     )
 
 
 def describe(settings: Settings) -> list[str]:
     """生效配置的可读清单（自检打印和启动日志用）。"""
     scope = "局域网可访问" if settings.host in {"0.0.0.0", "::"} else "仅本机可访问"
-    return [
+    lines = [
         f"程序版本 {APP_VERSION}（{'打包版' if is_frozen() else '源码运行'}）",
         f"配置文件：{settings.config_path or '未使用（取默认值和环境变量）'}",
-        f"监听地址：http://{settings.host}:{settings.port}（{scope}）",
+        f"监听地址：{'https' if settings.tls else 'http'}://{settings.host}:{settings.port}（{scope}）",
         f"数据目录：{settings.data_dir}",
         f"日志文件：{settings.log_dir / LOG_FILE_NAME}（级别 {settings.log_level}）",
+    ]
+    if settings.tls:
+        lines.append(f"HTTPS 证书：{settings.ssl_certfile}")
+    lines += [
         f"HTTPS 安全 Cookie：{'开' if settings.secure_cookie else '关'}",
         f"登录页初始账号提示：{'开' if settings.login_hints else '关'}",
     ]
+    hub = settings.hub.items()
+    if hub:
+        # 接入码是凭据，不打印，只说明有没有预置
+        parts = []
+        if "enabled" in hub:
+            parts.append(f"同步{'启用' if hub['enabled'] else '关闭'}")
+        if hub.get("url"):
+            parts.append(f"主服务端地址 {hub['url']}")
+        if "enroll_code" in hub:
+            parts.append("接入码已预置")
+        if "discovery" in hub:
+            parts.append(f"自动查找主服务端{'开' if hub['discovery'] else '关'}")
+        if "discovery_port" in hub:
+            parts.append(f"查找端口 {hub['discovery_port']}")
+        lines.append("数据同步预置（配置文件 [hub] 段 / 环境变量）：" + "，".join(parts))
+    return lines
 
 
 # ---------- 日志 ----------

@@ -10,7 +10,7 @@ import type { MasterItem } from "./lib/types";
 import { roleText } from "./lib/format";
 import { playTick, setSoundEnabled, sound, warmUpSound } from "./lib/sound";
 import { navGroups, navItems } from "./router";
-import { data } from "./stores/data";
+import { data, loadFirmware, loadMasterData, loadScripts } from "./stores/data";
 import { modals } from "./stores/modals";
 import { hasFeature, logout, session } from "./stores/session";
 import CarveraDatalist from "./components/CarveraDatalist.vue";
@@ -30,15 +30,48 @@ const version = ref("");
 const collapsed = ref(localStorage.getItem("pilot.sidebar") === "collapsed");
 let clock = 0;
 let healthPoll = 0;
+/** 上一次健康检查带回的主数据版本：变了说明主服务端下发了新的流程 / 产品 / 工站 / 固件 */
+let masterRevision: number | null = null;
+let masterRefreshBusy = false;
+
+/**
+ * 主服务端下发了新的主数据：静默刷新共享缓存（流程列表、产品 / 工站、固件仓）。
+ * 各页面的下拉与列表读的就是这份缓存，刷新完自动跟着变；流程编排页正在编辑的内容是它自己的副本，不会被覆盖。
+ * 返回是否全部刷新成功（没成功的话下一次健康检查会再试）。
+ */
+async function refreshMasterData(): Promise<boolean> {
+  if (masterRefreshBusy) return false;
+  masterRefreshBusy = true;
+  try {
+    await Promise.all([
+      loadScripts(),
+      loadMasterData(true),
+      hasFeature("firmware") || hasFeature("flash") ? loadFirmware(true) : Promise.resolve(),
+    ]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    masterRefreshBusy = false;
+  }
+}
 
 async function checkHealth() {
   try {
-    const health = await api<{ station: string; version?: string }>("/api/health");
+    const health = await api<{ station: string; version?: string; master_revision?: number }>("/api/health");
     version.value = health.version || "";
     if (!data.settings) {
       data.settings = { station_id: health.station, operator: "", sn_pattern: "", max_retests: 3, auto_upload: false };
     }
     serverOk.value = true;
+    const revision = Number(health.master_revision ?? 0);
+    if (revision === masterRevision) return;
+    // 第一次只记下版本；之后每次变化（别的电脑或主服务端控制台上改了流程、产品、工站、固件）刷新一次
+    if (masterRevision === null || !session.user) {
+      masterRevision = revision;
+    } else if (await refreshMasterData()) {
+      masterRevision = revision;
+    }
   } catch {
     serverOk.value = false;
   }
@@ -61,9 +94,10 @@ function toggleSound() {
 
 onMounted(async () => {
   clock = window.setInterval(() => { now.value = new Date().toLocaleString("zh-CN", { hour12: false }); }, 1000);
-  // 任何接口请求都会刷新连通状态；周期健康检查让指示器在服务恢复后自动转绿
+  // 任何接口请求都会刷新连通状态；周期健康检查让指示器在服务恢复后自动转绿，
+  // 同时带回主数据版本——主服务端下发后最多 5 秒，页面上的流程 / 产品 / 工站 / 固件列表就跟着更新
   setConnectivityHandler((online) => { serverOk.value = online; });
-  healthPoll = window.setInterval(checkHealth, 15000);
+  healthPoll = window.setInterval(checkHealth, 5000);
   await checkHealth();
   // 浏览器只允许在用户交互之后出声：第一次点击/按键时把音频上下文预热好
   window.addEventListener("pointerdown", warmUpSound, { once: true });

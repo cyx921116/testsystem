@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 import testsystem
+from testsystem import config as testsystem_config
 from testsystem import database as testsystem_database
 from testsystem.backup import BackupManager
 
@@ -79,6 +83,22 @@ def test_main_writes_then_removes_pid_file(tmp_path, monkeypatch):
     testsystem.main()
     assert seen["pid"] == testsystem.os.getpid()
     assert seen["kwargs"]["timeout_graceful_shutdown"] == 3
+    assert testsystem._read_pid_file() is None
+
+
+def test_main_hub_mode_uses_hub_app(tmp_path, monkeypatch):
+    """--hub 启动主数据服务端：加载 Hub 应用而不是测试终端，PID 文件同样清理。"""
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TESTSYSTEM_PORT", str(free_port()))
+    seen: dict = {}
+
+    def fake_run(app, **kwargs):
+        seen["app"] = app
+        seen["kwargs"] = kwargs
+
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    testsystem.main(["--hub"])
+    assert seen["app"].title == "Pilot 主数据服务端"
     assert testsystem._read_pid_file() is None
 
 
@@ -153,7 +173,7 @@ def test_is_our_process_frozen_uses_executable_name(monkeypatch):
 def test_release_stale_server_leaves_healthy_running_instance_alone(monkeypatch, capsys):
     """上一次启动的服务还活着（能应答健康检查）：不重复启动，更不能把它结束掉。"""
     monkeypatch.setattr(testsystem, "_port_available", lambda host, port: False)
-    monkeypatch.setattr(testsystem, "_probe_running_service", lambda host, port: True)
+    monkeypatch.setattr(testsystem, "_probe_running_service", lambda *args, **kwargs: True)
     terminated: list[int] = []
     monkeypatch.setattr(testsystem, "_terminate", lambda pid: terminated.append(pid) or True)
     with pytest.raises(SystemExit) as excinfo:
@@ -242,3 +262,124 @@ def test_main_restore_runs_restore_instead_of_server(tmp_path, monkeypatch, caps
     assert restored.setting("station_id") == "STATION-01"
     assert list((data_dir / "restore-previous").glob("*/testsystem.db")), "恢复前的数据应挪到 restore-previous/"
     assert "已从" in capsys.readouterr().out
+
+
+def test_hub_check_uses_given_data_dir(tmp_path, capsys):
+    """--hub --check 自检要按命令行数据目录定位 hub.db（而不是默认 data/）。"""
+    from testsystem.hub import check_main
+
+    settings = testsystem_config.load_settings(
+        {"data_dir": str(tmp_path), "port": str(free_port())},
+        config_name=testsystem_config.HUB_CONFIG_FILE_NAME,
+        default_port=testsystem_config.HUB_DEFAULT_PORT,
+        default_data_dir_value=tmp_path / "hub-data",
+    )
+    assert check_main(settings) == 0
+    output = capsys.readouterr().out
+    assert str(tmp_path / "hub.db") in output
+
+
+def test_main_cloud_mode_uses_cloud_app(tmp_path, monkeypatch):
+    """--cloud 启动云端汇总服务：加载云端应用（不是终端、也不是厂内 Hub），PID 文件同样清理。"""
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TESTSYSTEM_PORT", str(free_port()))
+    seen: dict = {}
+
+    def fake_run(app, **kwargs):
+        seen["app"] = app
+        seen["kwargs"] = kwargs
+
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    testsystem.main(["--cloud"])
+    assert seen["app"].title == "Pilot 云端汇总服务"
+    assert "ssl_certfile" not in seen["kwargs"], "没配证书就是纯 HTTP"
+    assert testsystem._read_pid_file() is None
+
+
+def test_main_rejects_hub_and_cloud_together(tmp_path, monkeypatch):
+    """一个进程只能是一种角色。"""
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("uvicorn.run", lambda *args, **kwargs: pytest.fail("不应启动服务"))
+    with pytest.raises(SystemExit, match="不能同时使用"):
+        testsystem.main(["--hub", "--cloud"])
+
+
+def test_main_passes_tls_files_to_uvicorn(tmp_path, monkeypatch):
+    """配置了证书与私钥：以 HTTPS 监听（uvicorn 直接加载证书），健康检查也改走 HTTPS。"""
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TESTSYSTEM_PORT", str(free_port()))
+    conf = tmp_path / "testsystem.conf"
+    conf.write_text('[server]\nssl_certfile = "certs/fullchain.pem"\nssl_keyfile = "certs/privkey.pem"', encoding="utf-8")
+    monkeypatch.setenv("TESTSYSTEM_CONFIG", str(conf))
+    seen: dict = {}
+
+    def fake_run(app, **kwargs):
+        seen["kwargs"] = kwargs
+
+    monkeypatch.setattr("uvicorn.run", fake_run)
+    monkeypatch.setattr(testsystem, "_release_stale_server", lambda *args, **kwargs: seen.update(release_args=args, release_kwargs=kwargs))
+    testsystem.main()
+    assert seen["kwargs"]["ssl_certfile"] == str(tmp_path / "certs" / "fullchain.pem")
+    assert seen["kwargs"]["ssl_keyfile"] == str(tmp_path / "certs" / "privkey.pem")
+    assert seen["release_kwargs"]["tls"] is True
+
+
+def _serve_health(port: int, service: str) -> ThreadingHTTPServer:
+    """起一个只会应答 /api/health 的本地 HTTP 服务（模拟正在运行的 Hub）。"""
+    body = json.dumps({"status": "ok", "service": service, "role": "hub"}).encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_release_stale_server_leaves_running_hub_alone(monkeypatch, capsys):
+    """已在正常运行的 Hub 再启动一次：必须识别成“服务已在运行”并退出，绝不能当成残留进程结束掉。
+
+    以前健康检查只认终端的 service=testsystem，而 Hub 报的是 hub——第二次启动会把正在跑的 Hub
+    当成“上次异常退出的进程”结束掉，正在进行的同步随之中断。
+    """
+    server = _serve_health(free_port(), "hub")
+    port = server.server_address[1]
+    try:
+        monkeypatch.setattr(testsystem, "_port_available", lambda host, port: False)
+        terminated: list[int] = []
+        monkeypatch.setattr(testsystem, "_terminate", lambda pid: terminated.append(pid) or True)
+        with pytest.raises(SystemExit) as excinfo:
+            testsystem._release_stale_server("127.0.0.1", port, services=("hub",))
+        assert excinfo.value.code == 0
+        assert terminated == []
+        assert "已经在运行" in capsys.readouterr().out
+        # 终端自己的端口探测不认 Hub：终端端口上应答的是 Hub，对终端来说就是别的程序占着
+        assert not testsystem._probe_running_service("127.0.0.1", port)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cloud_check_reports_plain_http_as_a_hint(tmp_path, capsys):
+    """--cloud --check：按角色打印站点目录；没配 HTTPS 只提示（能启动），不算失败。"""
+    from testsystem.hub import check_main
+
+    settings = testsystem_config.load_settings(
+        {"data_dir": str(tmp_path), "port": str(free_port())},
+        config_name=testsystem_config.CLOUD_CONFIG_FILE_NAME,
+        default_port=testsystem_config.CLOUD_DEFAULT_PORT,
+        default_data_dir_value=tmp_path / "cloud-data",
+        default_login_hints=False,
+    )
+    assert check_main(settings, "cloud") == 0
+    output = capsys.readouterr().out
+    assert "云端汇总服务" in output and str(tmp_path / "sites") in output
+    assert "[提示] 没有配置 HTTPS" in output

@@ -8,6 +8,8 @@ const icons: Record<string, string> = {
   manual: "M12 2v4m0 12v4M2 12h4m12 0h4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
   firmware: "M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M7 5h10v14H7zM10 9h4v6h-4z",
   mes: "M12 3v12m0 0 4-4m-4 4-4-4M5 15v5h14v-5",
+  /* 主数据同步：两端箭头表示终端 ↔ 主服务端 */
+  sync: "M4 9a8 8 0 0 1 14-3M20 4v4h-4M20 15a8 8 0 0 1-14 3M4 20v-4h4",
   reports: "M6 3h9l4 4v14H6zM15 3v5h4M9 12h6M9 16h6",
   users: "M16 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8M19 8v6M16 11h6",
   scan: "M3 7V3h4m10 0h4v4M3 17v4h4m10 0h4v-4M7 8v8m3-8v8m4-8v8m3-8v8",

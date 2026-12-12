@@ -1,0 +1,38 @@
+# Pilot 云端汇总服务（Cloud）运行配置（示例）。
+#
+# 云端汇总服务接收各厂 Hub 主动上报的数据，供异地（如深圳、北京）用浏览器查看；对公网开放，
+# 部署前请读完 docs/CLOUD_HUB.md 的「安全模型」与「部署步骤」。
+#
+# 用法：复制一份，改名为 testsystem-cloud.conf，放在程序（testsystem / testsystem.exe）同一个目录；
+# 然后用 `testsystem --cloud` 启动。改完重启服务生效。
+# 优先级：命令行 > 环境变量（TESTSYSTEM_HOST / TESTSYSTEM_PORT / TESTSYSTEM_DATA_DIR …）> 本文件 > 默认值。
+
+[server]
+# 0.0.0.0 = 公网/办公网可以访问（前面通常还有云安全组和反向代理）
+host = "0.0.0.0"
+port = 8200
+
+# 程序自带 HTTPS：有证书但不想装反向代理（Caddy/Nginx）时，把下面两行取消注释。
+# 两项必须同时填写；相对路径按本配置文件所在目录算。启动后监听地址变成 https://主机:端口。
+# ssl_certfile = "/etc/ssl/pilot/fullchain.pem"
+# ssl_keyfile = "/etc/ssl/pilot/privkey.pem"
+
+[paths]
+# 中心库（账号、站点接入账号）在 <data_dir>/hub.db，每个站点的数据在 <data_dir>/sites/<站点编号>/。
+# 相对路径按本配置文件所在目录算；云服务器建议用数据盘上的绝对路径，如 "/var/lib/testsystem-cloud"。
+data_dir = "cloud-data"
+
+[security]
+# HTTPS 访问时必须为 true（配了证书时默认就是 true）：管理员会话 Cookie 才会带 Secure 标记
+secure_cookie = true
+# 对公网开放必须关闭：否则登录页会把 admin 的初始密码告诉任何人
+login_hints = false
+
+[log]
+# debug / info / warning / error；日志在 <数据目录>/logs/testsystem.log
+level = "info"
+
+[hub]
+# 看板统计用的时区偏移（分钟）：各站点上报来的数据按它算“今日 / 近 7 天”。480 = 东八区。
+# 各厂都在国内时保持默认即可
+utc_offset_minutes = 480

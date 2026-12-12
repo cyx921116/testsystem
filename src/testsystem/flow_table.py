@@ -17,7 +17,7 @@ import zipfile
 from dataclasses import dataclass
 from typing import Any
 
-from .compiler import VARIABLE_PATTERN, ScriptValidationError, compile_script
+from .compiler import VARIABLE_PATTERN, FirmwareResolver, ScriptValidationError, compile_script
 from .protocol_definitions import PROTOCOL_DEFINITIONS
 
 #: 单个流程的测试项上限（与 compiler.compile_script 对 v1 流程的上限一致）
@@ -514,11 +514,13 @@ def build_definition(
     tables: WorkbookTables,
     comm_items: dict[str, str] | None = None,
     comm_labels: dict[str, str] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
 ) -> BuildResult:
     """流程表格 → v1 流程定义，并做编译校验。行错误一次性收集；有任何错误时不返回定义。
 
     comm_items 为“通讯项名字 → 协议类型”，comm_labels 为“通讯项显示名 → 名字”（都来自通讯配置）；
-    不传 comm_items 时不检查通讯项是否存在（与 compile_script 的约定一致）。
+    不传 comm_items 时不检查通讯项是否存在（与 compile_script 的约定一致）；
+    firmware_resolver 用于确认“固件烧录”动作引用的固件存在（不传时查本机固件仓，Hub 传它自己的固件仓库）。
     """
     known_comms = comm_items or {}
     labels = {_keyword(label): name for label, name in (comm_labels or {}).items()}
@@ -807,7 +809,7 @@ def build_definition(
         # 流程名称、产品型号在导入弹窗里还要确认：这里先用占位值编译，只校验表格内容
         probe = dict(definition, name=definition["name"] or "表格导入", product_model=definition["product_model"] or "表格导入")
         try:
-            compiled = compile_script(probe, comm_items)
+            compiled = compile_script(probe, comm_items, None, firmware_resolver)
         except ScriptValidationError as exc:
             errors.extend(_map_compile_errors(exc.errors, step_rows, action_columns))
         else:
@@ -829,10 +831,11 @@ def import_table(
     *,
     comm_items: dict[str, str] | None = None,
     comm_labels: dict[str, str] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
 ) -> dict[str, Any]:
     """读表 + 转流程 + 编译校验，得到接口直接返回的结果（不落库）。"""
     tables = read_workbook(data, sheet)
-    result = build_definition(tables, comm_items, comm_labels)
+    result = build_definition(tables, comm_items, comm_labels, firmware_resolver)
     return {
         "sheet": tables.table.name,
         # 可切换的工作表：「流程信息」「说明」是辅助表，列出来只会让人选到“没找到表头”

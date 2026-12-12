@@ -12,7 +12,7 @@
 
 两种安装包都由 `packaging/build.py` 生成，里面带着程序运行需要的全部东西（Python、依赖库、前端页面），目标机器不用装 Python。**硬件厂商驱动不在包里**：用 CAN 适配器要先装 PCAN 等厂商驱动，用 J-Link 要先装 SEGGER J-Link Software。
 
-> 服务器和工位机怎么分工：目前是“一台机器跑整套系统”——浏览器访问哪台机器，串口等硬件就接在哪台机器上。“中心服务器统一管流程和报告、各工位机本地跑测试并上报结果”的架构还没有做，见第八节。
+> 服务器和工位机怎么分工：目前是“一台机器跑整套系统”——浏览器访问哪台机器，串口等硬件就接在哪台机器上。“中心服务器统一管流程和报告、各工位机本地跑测试并上报结果”的架构已经可选支持（主数据服务端，见第八节）。
 
 ## 二、构建部署包
 
@@ -154,6 +154,10 @@ login_hints = true         # 跨网段 / 非可信网络部署时改 false（登
 
 [log]
 level = "info"             # debug / info / warning / error
+
+[hub]                     # 接入主服务端的预置（可选）：写了的项「数据同步」页上是锁定的
+# url = "http://192.168.1.10:8100"      # 主服务端地址；不写则终端在局域网里自动查找
+# enroll_code = "…"                     # 接入码，向主服务端管理员索取
 ```
 
 | 配置项 | 环境变量 | 命令行 | 默认值 | 说明 |
@@ -164,6 +168,11 @@ level = "info"             # debug / info / warning / error
 | `security.secure_cookie` | `TESTSYSTEM_SECURE_COOKIE` | — | `false` | 会话 Cookie 加 Secure 标记 |
 | `security.login_hints` | `TESTSYSTEM_LOGIN_HINTS` | — | `true` | 登录页“初始账号”快捷提示；跨网段部署建议关（提示接口免登录、含初始密码明文） |
 | `log.level` | — | `--log-level` | `info` | 日志级别 |
+| `hub.url` | `TESTSYSTEM_HUB_URL` | — | 空 | 预置主服务端地址（写了就启用同步）；不写时终端在局域网里自动查找 |
+| `hub.enroll_code` | `TESTSYSTEM_HUB_ENROLL_CODE` | — | 空 | 预置接入码（终端自助接入用，向主服务端管理员索取） |
+| `hub.enabled` | `TESTSYSTEM_HUB_ENABLED` | — | 写了地址就是启用 | 这台电脑不需要同步时写 `false` |
+| `hub.discovery` | `TESTSYSTEM_HUB_DISCOVERY` | — | `true` | 自动查找主服务端（只在同一网段内有效） |
+| `hub.discovery_port` | `TESTSYSTEM_HUB_DISCOVERY_PORT` | — | `8100` | 查找用的 UDP 端口（与主服务端的网页端口同号） |
 | — | `TESTSYSTEM_CONFIG` | `--config` | — | 指定配置文件 |
 | — | `TESTSYSTEM_ADMIN_PASSWORD` | — | `admin123` | 首次建库时的管理员密码 |
 | — | `TESTSYSTEM_OPERATOR_PASSWORD` | — | `operator123` | 首次建库时的操作工密码 |
@@ -179,6 +188,9 @@ testsystem\testsystem.exe                              启动服务
 testsystem\testsystem.exe --check                      自检：配置、页面文件、数据目录、数据库、依赖、端口
 testsystem\testsystem.exe --port 9000                  临时换个端口启动
 testsystem\testsystem.exe --restore 备份.zip            用备份恢复数据（服务要先停止）
+testsystem\testsystem.exe --hub                        启动主数据服务端（默认 8100 端口、hub-data/，见第八节）
+testsystem\testsystem.exe --cloud                      启动云端汇总服务（默认 8200 端口，见 HUB_DEPLOY.md）
+testsystem\testsystem.exe --hub --check                不启动服务，只对主数据服务端做一遍自检
 ```
 
 改了配置文件要重启服务才生效。
@@ -212,8 +224,14 @@ location / {
 - **只搬流程**：“流程编排”里每个流程可以「下载」成 JSON 文件，「导出全部」得到全部启用中的流程；在另一台机器上「导入流程」。也可以按模板填 Excel 表格再导入。通讯项（串口号等）是每台机器自己的配置，需要在那台机器的“通讯配置”页单独设置。
 - **换机器**：新机器按本手册装好后恢复备份，或者只导入流程文件后重新配置通讯项。
 
-## 八、以后的架构：中心服务器 + 多工位机（尚未实现）
+## 八、主数据服务端（Hub，可选）
 
-一台服务器的**多工位并行**已经实现：各工位电脑用浏览器访问同一台服务器，各自选工位同时测试（见第六节的说明）。还没有做的是“中心服务器统一管理流程、报告和 MES 对接、各工位机本地执行测试并上报结果”的**分机部署**架构——硬件必须接在执行测试的那台机器上，所以服务器放到云端时工厂里的机器够不着串口，这部分需要单独设计（哪些数据下行 / 上行、离线时怎么缓存、冲突怎么处理）。目前已就绪的基础：配置和数据目录可以完全放在程序之外（服务器部署不依赖程序目录）；流程可以用文件在服务器和工位机之间迁移。
+要在多台测试终端之间共享流程、产品、工站，汇总测试数据并远程管理，在一台常开的电脑 / 服务器 / NAS 上启动主数据服务端（同一个程序，换一个启动参数）：
 
-> 数据中心化（数据库放中心服务器、工位机本地执行）的方案拆解、分两步走的预留计划与决策点，见[路线图](ROADMAP.md)第二节；更远期的云端中心 + 边缘执行也在同文件第三节。
+- Windows：发布包根目录的 `启动主服务端.bat`，或命令行 `testsystem --hub`（默认 8100 端口、`hub-data/` 数据目录）；NAS / Linux / 云主机也可以用 Docker（源码包的 `packaging/docker/`）；
+- 浏览器打开 `http://<服务端 IP>:8100` 就是它的控制台：生产看板、各统计页、流程编排（发布后几秒内下发到全部终端）、产品与工站、固件仓库、维修登记、终端与账号管理；
+- 终端在「数据同步」页填接入码就能自己接入（服务端是「开放接入 + 自动发现」时什么都不用填；见 HUB 部署手册 2.4 节），再点一次「首次上传现有主数据」；
+- 终端仍保留本地 SQLite，断网可继续测试，恢复后自动补传；主数据的冲突按“服务端为准 + 本地另存副本”处理。
+
+发布包里必须同时带两套前端构建产物（`index.html` 是终端界面，`hub.html` 是控制台），缺任何一个打包都会报错。
+硬件仍接在执行测试的终端上，服务端不控制硬件。详细部署、让异地同事访问到的网络做法、备份与排障见 [HUB 部署手册](HUB_DEPLOY.md)，页面用法见[控制台使用手册](HUB_CONSOLE.md)，协议与数据模型见 [HUB 架构](HUB_ARCHITECTURE.md)。更长期的中心 PostgreSQL / 对象存储方案见[数据架构](DATA_ARCHITECTURE.md)。

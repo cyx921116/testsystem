@@ -1,0 +1,51 @@
+# 厂内主数据服务端（Hub）的 Docker 部署：NAS / Linux 服务器 / 云主机通用。
+#
+# 第一次（先在仓库根目录把前端构建好，再到本目录执行）：
+#   docker compose up -d --build
+# 然后浏览器打开 http://<这台机器的地址>:8100 。升级：换上新代码后重新执行上面的命令，数据保留。
+#
+# 数据都在 testsystem-hub 卷里（数据库、报告文件、固件、日志）；删除这个卷 = 删除全部数据。
+# 备份 / 迁移：停掉容器，把整个数据目录拷出来（docker cp <容器名>:/data ./hub-data，容器名用 docker ps 查），
+# 恢复时拷回挂载的目录再启动。
+
+services:
+  hub:
+    image: testsystem:latest
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    # 同一个镜像两种角色：--hub 是厂内主数据服务端
+    command: ["--hub"]
+    init: true
+    ports:
+      # 宿主机端口:容器端口。8100 被占用时只改冒号左边的数字
+      - "8100:8100"
+      # 终端自动发现（控制台「终端管理」里打开“允许终端自动发现本服务端”时用）：终端在局域网里发 UDP 探测找服务端。
+      # 不用自动发现可以删掉这一行；端口与上面的网页端口同号，改了网页端口这里也要跟着改
+      # 注意：桥接网络里容器看到的是 172.17.x.x，终端访问不到——用自动发现时还要在挂载的 testsystem-hub.conf 里写
+      # [hub] advertise_url = "http://<宿主机的局域网 IP>:8100"
+      - "8100:8100/udp"
+    environment:
+      # 日志时间戳用的时区。看板的“今日 / 近 7 天”不看它，由配置文件的 [hub] utc_offset_minutes 决定
+      TZ: Asia/Shanghai
+      TESTSYSTEM_HOST: 0.0.0.0
+      TESTSYSTEM_PORT: "8100"
+      TESTSYSTEM_DATA_DIR: /data
+      # 登录页不再显示“仍在用初始密码的默认账号”的快捷入口（对异地同事开放时建议关掉）
+      TESTSYSTEM_LOGIN_HINTS: "false"
+      # 站点编号、统计用的时区偏移、登录失败限流、自带 HTTPS 证书这些只在配置文件里有。
+      # 要改的话：把 ../../packaging/testsystem-hub.conf.example 复制成本目录的 testsystem-hub.conf，
+      # 改好后取消下面 volumes 里那一行的注释，并在这里加一行：
+      # TESTSYSTEM_CONFIG: /etc/testsystem/testsystem-hub.conf
+    volumes:
+      - testsystem-hub:/data
+      # - ./testsystem-hub.conf:/etc/testsystem/testsystem-hub.conf:ro
+      # 想把数据放在宿主机的某个目录（NAS 上比较直观）：把上面 testsystem-hub:/data 那一行换成
+      #   - /volume1/docker/testsystem-hub:/data
+      # 并给本服务加一行 user: "<目录属主的数字 UID>:<数字 GID>"——容器默认以 UID 10001 运行，
+      # 对别人名下的目录没有写权限，启动会失败
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  testsystem-hub:

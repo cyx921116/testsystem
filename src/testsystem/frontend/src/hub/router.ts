@@ -1,0 +1,129 @@
+/**
+ * 控制台的路由与导航：navItems 同时驱动侧边栏和 hash 路由。
+ *
+ * 导航分三组：「数据」看谁都能看；「工程」（流程、主数据、固件、维修）按功能授权；
+ * 「系统」（终端、站点、上报、账号、概览）仅管理员。厂内主服务端与云端角色各有专有的页面。
+ */
+import { createRouter, createWebHashHistory } from "vue-router";
+import type { Component } from "vue";
+import { hasFeature, probeSession, session } from "../stores/session";
+import { hubConsole } from "./stores/console";
+
+declare module "vue-router" {
+  interface RouteMeta {
+    /** 只在厂内主服务端上有（云端没有固件、终端、上报） */
+    hubOnly?: boolean;
+    /** 只在云端角色上有（站点管理） */
+    cloudOnly?: boolean;
+  }
+}
+
+export const navGroups = [
+  { key: "data", label: "数据" },
+  { key: "engineer", label: "工程" },
+  { key: "system", label: "系统" },
+] as const;
+export type NavGroupKey = (typeof navGroups)[number]["key"];
+
+export interface NavItem {
+  path: string;
+  name: string;
+  title: string;
+  subtitle: string;
+  icon: string;
+  /** 所需功能键（空串 = 所有登录用户） */
+  feature: string;
+  adminOnly: boolean;
+  /** 只在厂内主服务端上有（云端没有固件、终端、上报） */
+  hubOnly?: boolean;
+  /** 只在云端角色上有（站点管理） */
+  cloudOnly?: boolean;
+  group: NavGroupKey;
+}
+
+export const navItems: readonly NavItem[] = [
+  { path: "/", name: "dashboard", title: "生产看板", subtitle: "良率、一次通过率、产能、维修与工站实时状态", icon: "dashboard", feature: "", adminOnly: false, group: "data" },
+  { path: "/stats/aging", name: "aging", title: "老化统计", subtitle: "老化台数、轮次通过率、失败原因与监控变量", icon: "clock", feature: "", adminOnly: false, group: "data" },
+  { path: "/stats/flash", name: "flash", title: "烧录统计", subtitle: "烧录记录与烧录台任务的成功率、耗时与失败原因", icon: "bolt", feature: "", adminOnly: false, group: "data" },
+  { path: "/stats/items", name: "items", title: "测试项分析", subtitle: "每个测试项的通过率、耗时、重试率与 SPC 能力", icon: "trend-items", feature: "", adminOnly: false, group: "data" },
+  { path: "/stats/stations", name: "stations", title: "工站效率", subtitle: "在线、利用率、各状态时长、测试量与节拍", icon: "station-stats", feature: "", adminOnly: false, group: "data" },
+  { path: "/stats/audit", name: "audit", title: "操作日志", subtitle: "终端与控制台上的操作：谁、在哪台、做了什么", icon: "audit", feature: "", adminOnly: false, group: "data" },
+  { path: "/trace", name: "trace", title: "SN 追溯", subtitle: "一颗 SN 的扫码、测试、烧录、老化、维修全过程", icon: "search", feature: "", adminOnly: false, group: "data" },
+  { path: "/flows", name: "flows", title: "流程编排", subtitle: "编辑测试流程，发布后几秒内下发到全部终端", icon: "flow", feature: "scripts", adminOnly: false, group: "engineer" },
+  { path: "/master", name: "master", title: "产品与工站", subtitle: "维护产品型号与工站主数据，保存即下发", icon: "factory", feature: "scripts", adminOnly: false, group: "engineer" },
+  { path: "/firmware", name: "firmware", title: "固件仓库", subtitle: "上传固件并释放到全部终端，查看校验和与引用", icon: "chip", feature: "firmware", adminOnly: false, hubOnly: true, group: "engineer" },
+  { path: "/repairs", name: "repairs", title: "维修登记", subtitle: "登记不良、原因、措施与维修结果，维护不良代码", icon: "wrench", feature: "reports", adminOnly: false, group: "engineer" },
+  { path: "/reports", name: "reports", title: "测试报告", subtitle: "全部终端上传的测试报告：筛选、详情、回收站", icon: "file-text", feature: "", adminOnly: false, group: "engineer" },
+  { path: "/terminals", name: "terminals", title: "终端管理", subtitle: "设置终端怎么接入（接入码 / 开放接入 / 自动发现）、发接入码、启用或停用", icon: "terminal", feature: "", adminOnly: true, hubOnly: true, group: "system" },
+  { path: "/sites", name: "sites", title: "站点管理", subtitle: "登记各厂的 Hub，生成站点接入凭证", icon: "cloud", feature: "", adminOnly: true, cloudOnly: true, group: "system" },
+  { path: "/uplink", name: "uplink", title: "云端上报", subtitle: "把本厂的数据上报到云端汇总服务，查看队列与失败", icon: "cloud-up", feature: "", adminOnly: true, hubOnly: true, group: "system" },
+  { path: "/users", name: "users", title: "账号权限", subtitle: "管理登录账号、角色与功能分配", icon: "users", feature: "", adminOnly: true, group: "system" },
+  { path: "/system", name: "system", title: "系统概览", subtitle: "数据量、存储占用、版本与看板设置", icon: "server", feature: "", adminOnly: true, group: "system" },
+];
+
+const pages: Record<string, () => Promise<{ default: Component }>> = {
+  dashboard: () => import("./pages/DashboardPage.vue"),
+  aging: () => import("./pages/AgingStatsPage.vue"),
+  flash: () => import("./pages/FlashStatsPage.vue"),
+  items: () => import("./pages/ItemStatsPage.vue"),
+  stations: () => import("./pages/StationStatsPage.vue"),
+  audit: () => import("./pages/AuditStatsPage.vue"),
+  trace: () => import("./pages/TracePage.vue"),
+  flows: () => import("./pages/FlowsPage.vue"),
+  master: () => import("./pages/MasterDataPage.vue"),
+  firmware: () => import("./pages/FirmwarePage.vue"),
+  repairs: () => import("./pages/RepairsPage.vue"),
+  reports: () => import("./pages/ReportsPage.vue"),
+  terminals: () => import("./pages/DevicesPage.vue"),
+  sites: () => import("./pages/SitesPage.vue"),
+  uplink: () => import("./pages/UplinkPage.vue"),
+  users: () => import("../pages/UsersPage.vue"),
+  system: () => import("./pages/SystemPage.vue"),
+};
+
+export const router = createRouter({
+  history: createWebHashHistory(),
+  routes: [
+    { path: "/login", component: () => import("./pages/LoginPage.vue"), meta: { public: true, title: "登录" } },
+    ...navItems.map((item) => ({
+      path: item.path,
+      name: item.name,
+      component: pages[item.name],
+      meta: { title: item.title, subtitle: item.subtitle, feature: item.feature, adminOnly: item.adminOnly, hubOnly: item.hubOnly, cloudOnly: item.cloudOnly },
+    })),
+    { path: "/no-access", component: () => import("../pages/NoAccessPage.vue"), meta: { noAccess: true, title: "未分配功能" } },
+    { path: "/:pathMatch(.*)*", redirect: "/" },
+  ],
+  scrollBehavior: () => ({ top: 0 }),
+});
+
+router.beforeEach(async (to) => {
+  if (!session.probed) await probeSession();
+  if (to.meta.public) return session.user ? landingPath(String(to.query.redirect || "/")) : true;
+  if (!session.user) return "/login";
+  if (to.meta.noAccess) return true;
+  if (to.meta.adminOnly && session.user.role !== "admin") return firstAllowedPath();
+  if ((to.meta.hubOnly && hubConsole.cloud) || (to.meta.cloudOnly && !hubConsole.cloud)) return firstAllowedPath();
+  if (to.meta.feature && !hasFeature(to.meta.feature)) return firstAllowedPath();
+  return true;
+});
+
+/** 当前用户能不能看到某个导航页。 */
+export function canOpen(item: NavItem): boolean {
+  if (item.adminOnly && session.user?.role !== "admin") return false;
+  if ((item.hubOnly && hubConsole.cloud) || (item.cloudOnly && !hubConsole.cloud)) return false;
+  return !item.feature || hasFeature(item.feature);
+}
+
+/** 无权限访问时的回退落点：当前用户可见的第一个导航页；一个页面都看不到时落到提示页。 */
+export function firstAllowedPath(): string {
+  const first = navItems.find(canOpen);
+  return first ? first.path : "/no-access";
+}
+
+/** 首次进入时的落点：上次的地址还可见就回那里，否则落到看板。 */
+export function landingPath(from: string): string {
+  const target = router.resolve(from);
+  const item = navItems.find((entry) => entry.path === target.path);
+  return item && canOpen(item) ? from : firstAllowedPath();
+}

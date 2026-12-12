@@ -19,6 +19,7 @@ from .compiler import (
     ID_PATTERN,
     STATION_CODE_PATTERN,
     SUPPORTED_PROTOCOLS,
+    FirmwareResolver,
     ScriptValidationError,
     _normalize_disabled,
     _normalize_max_retests,
@@ -68,11 +69,15 @@ def _sequence(
     depth: int,
     counter: list[int],
     comm_items: dict[str, str] | None = None,
+    comm_configs: dict[str, dict[str, Any]] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
 ) -> None:
     """递归校验一段节点序列（主流程、分支、循环体、子流程体共用）。
 
     depth 限制嵌套层级（≤6），counter 统计节点总数（≤500），防止失控的深层嵌套拖垮执行器。
-    comm_items 为现有通讯项（名字 → 协议类型），用于校验测试节点引用的通讯项。
+    comm_items 为现有通讯项（名字 → 协议类型），用于校验测试节点引用的通讯项；
+    comm_configs 为通讯项配置（名字 → 配置字典），用于校验“读取设备信号”勾选的信号存在；
+    firmware_resolver 用于确认烧录动作引用的固件存在（不传时查本机固件仓）。
     """
     if not isinstance(steps, list):
         errors.append(f"{path} 必须是节点数组")
@@ -109,7 +114,10 @@ def _sequence(
             if len(actions) > 50:
                 errors.append(f"{node_path} 最多 50 个动作")
             for action_index, action in enumerate(actions):
-                _validate_action(action, f"{node_path}.actions[{action_index}]", errors, node.get("protocol"))
+                _validate_action(
+                    action, f"{node_path}.actions[{action_index}]", errors,
+                    node.get("protocol"), node.get("comm"), comm_configs, firmware_resolver,
+                )
             node.setdefault("timeout_ms", 5000)
             node.setdefault("retries", 0)
             if node.get("comm") == "":
@@ -120,8 +128,8 @@ def _sequence(
             else_steps = node.get("else", [])
             if not then_steps and not else_steps:
                 errors.append(f"{node_path} 的 then 和 else 不能同时为空")
-            _sequence(then_steps, f"{node_path}.then", errors, ids, depth + 1, counter, comm_items)
-            _sequence(else_steps, f"{node_path}.else", errors, ids, depth + 1, counter, comm_items)
+            _sequence(then_steps, f"{node_path}.then", errors, ids, depth + 1, counter, comm_items, comm_configs, firmware_resolver)
+            _sequence(else_steps, f"{node_path}.else", errors, ids, depth + 1, counter, comm_items, comm_configs, firmware_resolver)
             node.setdefault("then", [])
             node.setdefault("else", [])
         elif node_type == "parallel":
@@ -135,7 +143,7 @@ def _sequence(
                     errors.append(f"{branch_path} 必须是对象")
                     continue
                 _register_id(branch, branch_path, errors, ids)
-                _sequence(branch.get("steps"), f"{branch_path}.steps", errors, ids, depth + 1, counter, comm_items)
+                _sequence(branch.get("steps"), f"{branch_path}.steps", errors, ids, depth + 1, counter, comm_items, comm_configs, firmware_resolver)
             _integer(node.get("max_workers", len(branches)), f"{node_path}.max_workers", errors, 1, 8)
             node.setdefault("max_workers", len(branches))
         elif node_type == "loop":
@@ -150,7 +158,7 @@ def _sequence(
             _integer(node.get("max_iterations", 20), f"{node_path}.max_iterations", errors, 1, 100)
             if not isinstance(node.get("break_on_fail", True), bool):
                 errors.append(f"{node_path}.break_on_fail 必须是布尔值")
-            _sequence(node.get("steps"), f"{node_path}.steps", errors, ids, depth + 1, counter, comm_items)
+            _sequence(node.get("steps"), f"{node_path}.steps", errors, ids, depth + 1, counter, comm_items, comm_configs, firmware_resolver)
             node.setdefault("mode", mode)  # 执行器直接读 node["mode"]，缺省值在编译期补齐
             node.setdefault("count", 1)
             node.setdefault("max_iterations", 20)
@@ -280,10 +288,17 @@ def _contains_test(steps: Any) -> bool:
     return False
 
 
-def compile_control_script(source: dict[str, Any], comm_items: dict[str, str] | None = None) -> dict[str, Any]:
+def compile_control_script(
+    source: dict[str, Any],
+    comm_items: dict[str, str] | None = None,
+    comm_configs: dict[str, dict[str, Any]] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
+) -> dict[str, Any]:
     """编译 v2 控制流流程：校验元信息、递归校验节点、检查子流程调用、确认含测试节点。
 
-    comm_items 为现有通讯项（名字 → 协议类型），传入时校验测试节点引用的通讯项存在。
+    comm_items 为现有通讯项（名字 → 协议类型），传入时校验测试节点引用的通讯项存在；
+    comm_configs 为通讯项配置（名字 → 配置字典），传入时校验“读取设备信号”勾选的信号存在；
+    firmware_resolver 用于确认烧录动作引用的固件存在（不传时查本机固件仓）。
     """
     script = deepcopy(source)
     errors: list[str] = []
@@ -306,7 +321,7 @@ def compile_control_script(source: dict[str, Any], comm_items: dict[str, str] | 
         subflows = {}
     ids: set[str] = set()
     counter = [0]
-    _sequence(steps, "steps", errors, ids, 0, counter, comm_items)
+    _sequence(steps, "steps", errors, ids, 0, counter, comm_items, comm_configs, firmware_resolver)
     for name, definition in subflows.items():
         if not ID_PATTERN.fullmatch(name):
             errors.append(f"子流程 ID 不合法：{name}")
@@ -315,7 +330,7 @@ def compile_control_script(source: dict[str, Any], comm_items: dict[str, str] | 
             continue
         if not str(definition.get("name", "")).strip():
             errors.append(f"subflows.{name}.name 不能为空")
-        _sequence(definition.get("steps"), f"subflows.{name}.steps", errors, ids, 0, counter, comm_items)
+        _sequence(definition.get("steps"), f"subflows.{name}.steps", errors, ids, 0, counter, comm_items, comm_configs, firmware_resolver)
     _check_subflow_calls(steps, subflows, errors)
     has_test = _contains_test(steps) or any(
         isinstance(definition, dict) and _contains_test(definition.get("steps"))

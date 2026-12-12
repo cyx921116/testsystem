@@ -47,7 +47,7 @@ STATIC = ROOT / "src" / "testsystem" / "static"
 FRONTEND_SRC = ROOT / "src" / "testsystem" / "frontend" / "src"
 #: 前端源码比构建产物新出这么多秒才认定“忘了重新构建”（刚 git checkout 完时两者时间几乎相同，不算）
 STALE_TOLERANCE_SECONDS = 60
-WINDOWS_SCRIPTS = ("启动.bat", "安装开机自启.bat", "取消开机自启.bat")
+WINDOWS_SCRIPTS = ("启动.bat", "启动主服务端.bat", "启动云端服务.bat", "安装开机自启.bat", "取消开机自启.bat")
 LINUX_FILES = ("install.sh", "uninstall.sh", "testsystem.service")
 
 
@@ -78,13 +78,19 @@ def newest_mtime(directory: Path) -> float:
     return max((path.stat().st_mtime for path in directory.rglob("*") if path.is_file()), default=0.0)
 
 
+#: 前端的两套构建产物（同一次 npm run build 产出）：index.html 是终端界面，hub.html 是主数据服务端 / 云端的控制台
+FRONTEND_ENTRIES = ("index.html", "hub.html")
+
+
 def check_frontend(allow_stale: bool) -> None:
-    index = STATIC / "index.html"
-    if not index.is_file():
+    missing = [name for name in FRONTEND_ENTRIES if not (STATIC / name).is_file()]
+    if missing:
         raise SystemExit(
-            f"找不到前端构建产物 {index}：请先构建前端（在仓库根目录执行 npm run build），再打包。"
+            f"找不到前端构建产物（{STATIC} 下缺 {'、'.join(missing)}）：请先构建前端（在仓库根目录执行 npm run build），再打包。"
         )
-    stale = newest_mtime(FRONTEND_SRC) - index.stat().st_mtime
+    # 以旧的那个为准：任何一个忘了重新构建，打进包里的都会是旧页面
+    built = min((STATIC / name).stat().st_mtime for name in FRONTEND_ENTRIES)
+    stale = newest_mtime(FRONTEND_SRC) - built
     if stale > STALE_TOLERANCE_SECONDS and not allow_stale:
         raise SystemExit(
             f"前端源码比构建产物新 {int(stale)} 秒：打进包里的会是旧页面。\n"
@@ -386,17 +392,22 @@ def assemble(version: str, tag: str) -> Path:
     built_executable = program / ("testsystem.exe" if tag.startswith("windows") else "testsystem")
     if not built_executable.is_file():
         raise SystemExit(f"找不到 {built_executable}：PyInstaller 没有产出程序目录，请看上面的打包输出")
-    if not (ROOT / "docs" / "DEPLOY.md").is_file():
-        raise SystemExit("找不到 docs/DEPLOY.md：发布包里要附带部署说明")
+    # 随包附带的说明：终端部署步骤（DEPLOY）、主数据服务端的部署与操作（HUB_DEPLOY、HUB_CONSOLE）、云端汇总（CLOUD_HUB）
+    bundled_docs = ("DEPLOY.md", "HUB_DEPLOY.md", "CLOUD_HUB.md", "HUB_CONSOLE.md")
+    for name in bundled_docs:
+        if not (ROOT / "docs" / name).is_file():
+            raise SystemExit(f"找不到 docs/{name}：发布包里要附带部署说明")
 
     release = DIST / f"testsystem-{version}-{tag}"
     if release.exists():
         # 上次包里的 vendor 工具可能带只读属性（厂商文件原样拷贝）：遇到删不动的先清只读位再删
         _rmtree_force(release)
     shutil.copytree(program, release / "testsystem")
-    # 配置示例放在程序旁边：改名为 testsystem.conf 就会生效
-    copy_text(PACKAGING / "testsystem.conf.example", release / "testsystem" / "testsystem.conf.example", "\n")
-    shutil.copy2(ROOT / "docs" / "DEPLOY.md", release / "DEPLOY.md")
+    # 配置示例放在程序旁边：改名为 testsystem.conf / testsystem-hub.conf / testsystem-cloud.conf 就会生效
+    for name in ("testsystem.conf.example", "testsystem-hub.conf.example", "testsystem-cloud.conf.example"):
+        copy_text(PACKAGING / name, release / "testsystem" / name, "\n")
+    for name in bundled_docs:
+        shutil.copy2(ROOT / "docs" / name, release / name)
     copy_vendor_tool(release, tag)
     copy_vendor_installers(release, tag)
     if tag.startswith("windows"):

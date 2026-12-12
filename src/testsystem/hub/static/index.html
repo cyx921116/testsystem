@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pilot 主数据服务端</title>
+  <link rel="stylesheet" href="/legacy-static/style.css" />
+</head>
+<body>
+  <div id="login-view" class="login-view" hidden>
+    <form id="login-form" class="login-card">
+      <h1 id="login-title">Pilot 主数据服务端</h1>
+      <p id="login-subtitle" class="muted">测试数据汇聚 · 流程/工站/产品分发</p>
+      <label>用户名<input id="login-username" name="username" autocomplete="username" required /></label>
+      <label>密码<input id="login-password" name="password" type="password" autocomplete="current-password" required /></label>
+      <button class="primary" type="submit">登录</button>
+      <div id="login-hint" class="muted small"></div>
+      <div id="login-error" class="error" hidden></div>
+    </form>
+  </div>
+
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <strong id="brand">Pilot 主数据服务端</strong>
+        <span id="site-chip" class="chip"></span>
+        <select id="site-select" class="site-select" hidden aria-label="选择站点"></select>
+      </div>
+      <nav id="tabs" class="tabs">
+        <button data-tab="overview" class="active">总览</button>
+        <button data-tab="devices" data-role="hub">设备</button>
+        <button data-tab="sites" data-role="cloud">站点</button>
+        <button data-tab="reports">报告</button>
+        <button data-tab="master">主数据</button>
+        <button data-tab="uplink" data-role="hub">云端上报</button>
+      </nav>
+      <div class="userbox">
+        <span id="user-name" class="muted"></span>
+        <button id="logout" class="link">退出</button>
+      </div>
+    </header>
+
+    <div id="insecure-notice" class="notice danger" hidden>
+      当前是通过 <strong>纯 HTTP</strong> 访问云端：账号密码会明文经公网传输。请尽快配置 HTTPS
+      （反向代理，或在 testsystem-cloud.conf 的 [server] 里填写 ssl_certfile / ssl_keyfile）。
+    </div>
+
+    <main>
+      <section id="tab-overview" class="tab-panel">
+        <div id="overview-cards" class="cards"></div>
+        <div class="card">
+          <div class="card-header">最近上行批次</div>
+          <div class="card-body"><div id="batches" class="table-wrap"></div></div>
+        </div>
+      </section>
+
+      <section id="tab-devices" class="tab-panel" hidden>
+        <div class="card admin-only">
+          <div class="card-header">注册新设备</div>
+          <div class="card-body">
+            <form id="device-form" class="inline-form">
+              <label>工站编号<input id="device-station" required placeholder="如 STATION-01" /></label>
+              <label>显示名<input id="device-name" placeholder="如 1 号功能测试工站" /></label>
+              <button class="primary" type="submit">创建并生成 token</button>
+            </form>
+            <div id="device-token" class="token-box" hidden>
+              <div class="notice warning">token 只显示这一次，请立即复制到终端的「数据同步」页面。</div>
+              <code id="device-token-value"></code>
+              <button id="copy-token" class="link">复制</button>
+            </div>
+            <div id="device-error" class="error" hidden></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">设备列表</div>
+          <div class="card-body"><div id="devices-table" class="table-wrap"></div></div>
+        </div>
+      </section>
+
+      <section id="tab-sites" class="tab-panel" hidden>
+        <div class="card admin-only">
+          <div class="card-header">新增站点（工厂）</div>
+          <div class="card-body">
+            <p class="muted small">
+              一个站点对应一台厂内 Hub。创建后把 token 填到该厂 Hub 管理页的「云端上报」里；
+              厂内只需要能出站访问本服务，不需要开放任何端口。
+            </p>
+            <form id="site-form" class="inline-form">
+              <label>站点编号<input id="site-code" required maxlength="64" placeholder="如 huaibei（字母、数字、- _ .，创建后不能改）" /></label>
+              <label>显示名<input id="site-name" maxlength="120" placeholder="如 淮北工厂" /></label>
+              <button class="primary" type="submit">创建并生成 token</button>
+            </form>
+            <div id="site-token" class="token-box" hidden>
+              <div class="notice warning">站点 token 只显示这一次，请立即复制到该厂 Hub 的「云端上报」页面。</div>
+              <code id="site-token-value"></code>
+              <button id="copy-site-token" class="link">复制</button>
+            </div>
+            <div id="site-error" class="error" hidden></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">站点列表</div>
+          <div class="card-body"><div id="sites-table" class="table-wrap"></div></div>
+        </div>
+      </section>
+
+      <section id="tab-reports" class="tab-panel" hidden>
+        <div class="card">
+          <div class="card-header">报告查询</div>
+          <div class="card-body">
+            <form id="report-filter" class="inline-form">
+              <label>SN<input id="filter-sn" placeholder="模糊匹配" /></label>
+              <label>工站<input id="filter-station" placeholder="精确匹配" /></label>
+              <label>结果
+                <select id="filter-status">
+                  <option value="">全部</option>
+                  <option value="PASS">PASS</option>
+                  <option value="FAIL">FAIL</option>
+                </select>
+              </label>
+              <button class="primary" type="submit">查询</button>
+            </form>
+            <div id="reports-table" class="table-wrap"></div>
+            <div class="pager">
+              <button id="reports-prev" class="link">上一页</button>
+              <span id="reports-page" class="muted"></span>
+              <button id="reports-next" class="link">下一页</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-master" class="tab-panel" hidden>
+        <div class="card">
+          <div class="card-header">产品</div>
+          <div class="card-body"><div id="master-products" class="table-wrap"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-header">工站</div>
+          <div class="card-body"><div id="master-stations" class="table-wrap"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-header">流程</div>
+          <div class="card-body"><div id="master-flows" class="table-wrap"></div></div>
+        </div>
+      </section>
+
+      <section id="tab-uplink" class="tab-panel" hidden>
+        <div class="card admin-only">
+          <div class="card-header">云端上报配置</div>
+          <div class="card-body">
+            <p class="muted small">
+              启用后，终端上传到本 Hub 的测试数据与主数据会由 Hub 主动上报到云端汇总服务，供异地查看。
+              云端不可用时数据留在本机队列里，恢复后自动补传，不影响厂内测试。
+            </p>
+            <form id="uplink-form" class="inline-form">
+              <label>云端地址<input id="uplink-url" placeholder="https://cloud.example.com" style="min-width: 280px" /></label>
+              <label>站点 token<input id="uplink-token" type="password" autocomplete="new-password" placeholder="云端「站点」页生成" style="min-width: 260px" /></label>
+              <label>上报间隔（秒）<input id="uplink-interval" type="number" min="5" max="600" /></label>
+              <label class="checkbox"><input id="uplink-verify" type="checkbox" /> 校验 HTTPS 证书</label>
+              <label class="checkbox"><input id="uplink-enabled" type="checkbox" /> 启用云端上报</label>
+              <button class="primary" type="submit">保存</button>
+              <button id="uplink-test" class="link" type="button">测试连接</button>
+            </form>
+            <div id="uplink-error" class="error" hidden></div>
+          </div>
+        </div>
+        <div id="uplink-cards" class="cards"></div>
+        <div class="card">
+          <div class="card-header">
+            队列与补传
+            <span class="actions">
+              <button id="uplink-sync" class="link">立即上报</button>
+              <button id="uplink-backfill" class="link admin-only">上传历史报告</button>
+              <button id="uplink-refresh" class="link">刷新</button>
+            </span>
+          </div>
+          <div class="card-body">
+            <div id="uplink-pending" class="table-wrap"></div>
+            <div id="uplink-message" class="muted small"></div>
+          </div>
+        </div>
+        <div class="card admin-only">
+          <div class="card-header">上报失败</div>
+          <div class="card-body"><div id="uplink-errors" class="table-wrap"></div></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/legacy-static/app.js"></script>
+</body>
+</html>

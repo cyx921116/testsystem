@@ -1,0 +1,49 @@
+# Pilot 主数据服务端（Hub）运行配置（示例）。
+#
+# 用法：复制一份，改名为 testsystem-hub.conf，放在程序（testsystem / testsystem.exe）同一个目录；
+# 然后用 `testsystem --hub` 启动。改完重启服务生效。
+# 优先级：命令行 > 环境变量（TESTSYSTEM_HOST / TESTSYSTEM_PORT / TESTSYSTEM_DATA_DIR …）> 本文件 > 默认值。
+
+[server]
+# 0.0.0.0 = 局域网里的测试终端和异地同事都能访问；只想本机访问时用 127.0.0.1
+host = "0.0.0.0"
+port = 8100
+
+# 程序自带 HTTPS：服务器放在别的机房 / 云主机、要经公网访问，又不想在前面装反向代理（Caddy / Nginx）时，
+# 把下面两行取消注释。两项必须同时填写；相对路径按本配置文件所在目录算。启动后监听地址变成 https://主机:端口。
+# ssl_certfile = "/etc/ssl/pilot/fullchain.pem"
+# ssl_keyfile = "/etc/ssl/pilot/privkey.pem"
+
+[paths]
+# Hub 数据库、报告制品、日志都在这里。相对路径按本配置文件所在目录算。
+# 云服务器建议改成绝对路径，如 "/var/lib/testsystem-hub"。
+data_dir = "hub-data"
+
+[security]
+# 通过 HTTPS 访问时为 true（配了上面的 ssl_certfile 时不用写，默认就是 true）：会话 Cookie 才会带 Secure 标记。
+# 前面有反向代理终结 HTTPS 时，这里要显式写 true
+secure_cookie = false
+# 异地同事要经公网 / 跨网段访问：关闭登录页的初始账号提示。主数据服务端缺省是“开”的（产线内网的便利设计），
+# 所以这里必须显式写 false
+login_hints = false
+
+[log]
+# debug / info / warning / error；日志在 <数据目录>/logs/testsystem.log
+level = "info"
+
+[hub]
+# 厂区 / 站点标识：在这台服务器上登记的测试终端都归属这个站点（终端列表里会显示）。
+# 字母 / 数字开头，只能用字母、数字、下划线、点、横线，最长 64 个字符；单机运行保持 default 即可。
+# （两级部署时数据归到云端的哪个站点，由“云端上报”页填的站点接入 token 决定，与这里无关）
+site_code = "default"
+# 看板统计用的时区偏移（分钟）：服务器放在哪个时区，“今日 / 近 7 天”都按它算。480 = 东八区
+utc_offset_minutes = 480
+# 登录失败限流（缺省 true）：同一个账号连续输错口令会被暂时挡住，防有人在公网上猜密码。
+# 纯内网、担心误锁账号时改 false
+login_throttle = true
+# 终端自动发现用的 UDP 端口（缺省与网页端口同号）：控制台「终端管理」里打开“允许终端自动发现本服务端”后，
+# 服务端在这个 UDP 端口应答终端的探测，防火墙要放行它。写 0 表示本部署不提供自动发现
+# discovery_port = 8100
+# 自动发现的应答里对外公布的本服务端网址。用 Docker（桥接网络）跑的时候要填宿主机的局域网地址——容器里看到的
+# 172.17.x.x 终端访问不到；直接跑在电脑上不用填，按探测的来源自动选本机地址
+# advertise_url = "http://192.168.1.10:8100"

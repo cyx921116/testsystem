@@ -15,6 +15,7 @@ import ManualPage from "./pages/ManualPage.vue";
 import FirmwarePage from "./pages/FirmwarePage.vue";
 import FlashPage from "./pages/FlashPage.vue";
 import MesPage from "./pages/MesPage.vue";
+import SyncPage from "./pages/SyncPage.vue";
 import NoAccessPage from "./pages/NoAccessPage.vue";
 import ReportsPage from "./pages/ReportsPage.vue";
 import AgingPage from "./pages/AgingPage.vue";
@@ -52,6 +53,7 @@ export const navItems = [
   { path: "/manual", name: "manual", title: "手动控制", subtitle: "Carvera 设备指令面板：状态监控与全部规约指令", icon: "manual", feature: "manual", adminOnly: false, group: "setup" },
   { path: "/firmware", name: "firmware", title: "固件烧录", subtitle: "登记固件入仓，配置烧录通道（烧录方式/器件参数）并验证连接", icon: "firmware", feature: "firmware", adminOnly: false, group: "setup" },
   { path: "/mes", name: "mes", title: "MES 集成", subtitle: "配置报告报文与接口，维护产品/工站主数据", icon: "mes", feature: "mes", adminOnly: false, group: "system" },
+  { path: "/sync", name: "sync", title: "数据同步", subtitle: "主数据汇聚与终端分发：连接主服务端，查看队列、冲突与失败", icon: "sync", feature: "sync", adminOnly: false, group: "system" },
   { path: "/settings", name: "settings", title: "系统设置", subtitle: "工位策略、数据备份与操作日志", icon: "settings", feature: "", adminOnly: true, group: "system" },
   { path: "/users", name: "users", title: "账号权限", subtitle: "管理登录账号、角色与功能分配", icon: "users", feature: "", adminOnly: true, group: "system" },
 ] as const;
@@ -64,6 +66,7 @@ const pageComponents = {
   manual: ManualPage,
   firmware: FirmwarePage,
   mes: MesPage,
+  sync: SyncPage,
   reports: ReportsPage,
   aging: AgingPage,
   users: UsersPage,

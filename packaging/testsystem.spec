@@ -9,14 +9,16 @@
 PyInstaller 不能交叉打包：Windows 包要在 Windows 上构建，Linux 包要在 Linux 上构建。
 """
 import importlib.util
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files
 
 ROOT = Path(SPECPATH).resolve().parent
 STATIC = ROOT / "src" / "testsystem" / "static"
-if not (STATIC / "index.html").is_file():
-    raise SystemExit(f"找不到前端构建产物 {STATIC / 'index.html'}：请先构建前端（npm run build）")
+# 两套前端构建产物都要有：index.html 是终端界面，hub.html 是主数据服务端 / 云端汇总服务的控制台
+if any(not (STATIC / _name).is_file() for _name in ("index.html", "hub.html")):
+    raise SystemExit(f"找不到前端构建产物（{STATIC} 下要有 index.html 和 hub.html）：请先构建前端（npm run build）")
 
 
 def submodule_names(package: str) -> list[str]:
@@ -49,7 +51,15 @@ hiddenimports = [
     "testsystem.flashers.esp", "testsystem.flashers.pyocd",
     "testsystem.flashers.forge_writer", "testsystem.flashers.flashmagic",
     "testsystem.flashers.cc2530",
+    # 主数据服务端 / 云端汇总服务与终端同步：--hub、--cloud 的应用在启动器函数里才导入，
+    # 静态分析看不到。两个包本身列在这里，包里的每个子模块在下面按磁盘文件自动收集
+    "testsystem.hub", "testsystem.hubsync",
 ]
+# 构建环境里 testsystem 不一定装进了解释器（比如直接用系统 Python 跑 PyInstaller）：按源码目录找包
+sys.path.insert(0, str(ROOT / "src"))
+for _package in ("testsystem.hub", "testsystem.hubsync"):
+    # 新增模块自动带上，不用再改这个文件
+    hiddenimports += submodule_names(_package)
 # 下面这些包在运行时按名字动态加载子模块（uvicorn 按 "auto" 这类配置名选实现，
 # python-can 和 bleak 选各厂商后端，esptool/pyocd 按芯片型号与探针类型挑子模块）：
 # 构建机器上有什么就收什么（Windows 上没有 bluez，Linux 上没有 winrt）
@@ -65,6 +75,8 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(STATIC), "testsystem/static"),
+        # 主数据服务端的管理页（testsystem --hub）：纯静态文件，不需要二次构建
+        (str(ROOT / "src" / "testsystem" / "hub" / "static"), "testsystem/hub/static"),
         # 这两个包里的 DLL / 固件等不是 Python 扩展，静态分析发现不了，按数据文件收
         *collect_data_files("can", include_py_files=False),
         *collect_data_files("pylink", include_py_files=False),

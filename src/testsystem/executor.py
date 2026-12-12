@@ -34,6 +34,7 @@ from .flasher import (
     with_serial_port,
 )
 from .protocols import BaseProtocol, ProtocolError, create_protocol, discover_carvera_devices
+from .signals import SignalError, read_signals
 from .utils import json_dumps, log_exception, new_id, render_template, resolve_path, resolve_value, utc_now
 
 
@@ -1081,6 +1082,31 @@ class TestExecutor:
                 # 文本提数：从应答文本里按正则取出数值（或文本）存进变量；取不到按测试项失败处理（或存 default）
                 context[action["variable"]] = _extract_value(action, context, assertions)
                 continue
+            if action_type == "read_signals":
+                # 读取设备信号：按来源分组查询一次（status/diagnose/自定义指令），结果并入 signals 命名空间
+                comm_name = str(step.get("comm") or step["protocol"])
+                protocol = self._protocol(comm_name, protocols, context)
+                protocol_type, comm_config = self._comm_config(comm_name)
+                try:
+                    values = read_signals(
+                        protocol, protocol_type, comm_config, action["signals"],
+                        max(1, int(remaining_ms)),
+                    )
+                except SignalError as exc:
+                    raise StepFailure(
+                        f"读取设备信号失败：{exc}",
+                        actual=last_value,
+                        expected=last_expected,
+                        assertions=assertions,
+                    ) from exc
+                signals = context.get("signals")
+                if not isinstance(signals, dict):
+                    signals = {}
+                    context["signals"] = signals
+                signals.update(values)
+                last_value = dict(values)
+                context["last_response"] = last_value
+                continue
             if action_type == "flash":
                 result = self._execute_flash(
                     action, step, context, flashers if flashers is not None else {}, on_progress, item_path,
@@ -1457,6 +1483,18 @@ class TestExecutor:
         整体结果判定：全部测试项通过且无执行错误、无失败/中断的控制节点才是 PASS；
         每次运行（含复测）各生成一份报告永久留档，失败报告不再删除。
         """
+        report_id = self._finalize_report(run_id)
+        # 事务提交之后再叫醒上传线程（提交前叫醒会扑空）：测试一结束运行包就发出去，主服务端的
+        # 看板随即统计到，不用等上传线程下一轮巡检（最长 10 秒）。没启用同步时这一步什么也不做。
+        try:
+            from .hubsync.ingest import wake_sync
+
+            wake_sync()
+        except Exception:  # noqa: BLE001 - 同步失败不能影响报告
+            log_exception()
+        return report_id
+
+    def _finalize_report(self, run_id: str) -> str:
         with self.db.transaction() as connection:
             existing = connection.execute("SELECT id FROM reports WHERE run_id = ?", (run_id,)).fetchone()
             if existing:
@@ -1535,6 +1573,13 @@ class TestExecutor:
                 "failed": failed,
                 "skipped": skipped_count,
             }
+            # 失败测试项的名字（与 report_json 里的条目一一对应）：看板的失败项排行只读这个
+            # 小字段，不用每次进生产页都把整份十几 KB 的报告 JSON 拖出来逐份解析
+            fail_names = [
+                item["name"]
+                for item in items
+                if item["status"] == "FAIL" and "未执行" not in str(item.get("message") or "")
+            ]
             controls = connection.execute(
                 "SELECT * FROM control_events WHERE run_id = ? ORDER BY id", (run_id,)
             ).fetchall()
@@ -1550,6 +1595,14 @@ class TestExecutor:
                     "UPDATE test_runs SET status = ?, current_item = NULL, finished_at = ? WHERE id = ?",
                     (status, finished_at, run_id),
                 )
+                # 主数据服务端：调试运行不带报告，但运行、测试项与控制事件照样上传（统计调试次数与耗时）；
+                # 同样不写 SN 谱系，和这里“不更新产品最近测试时间”是同一条规矩
+                try:
+                    from .hubsync import ingest as hub_ingest
+
+                    hub_ingest.enqueue_run(connection, self.db.path.parent, run_id)
+                except Exception:  # noqa: BLE001 - 同步失败不能回滚运行
+                    log_exception()
                 return ""
             report = {
                 "schema_version": "1.0",
@@ -1615,8 +1668,8 @@ class TestExecutor:
             # 并各自等待上传 MES，保证失败追溯数据完整。script_id 让合格 / 复测能按「SN + 流程」判定。
             connection.execute(
                 "INSERT INTO reports(id, report_no, sn, run_id, product_model, station, operator, script_name, "
-                "script_version, script_id, status, summary_json, report_json, started_at, finished_at, duration_ms) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "script_version, script_id, status, summary_json, fail_names_json, report_json, started_at, finished_at, duration_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     report_id,
                     report_no,
@@ -1630,10 +1683,28 @@ class TestExecutor:
                     run["script_id"],
                     status,
                     json_dumps(summary),
+                    json_dumps(fail_names),
                     json_dumps(report),
                     run["started_at"],
                     finished_at,
                     duration_ms,
                 ),
             )
+            # 主数据服务端：报告落库的同一事务里把运行包排进 outbox。
+            # 打包/磁盘异常不能影响报告本身，因此单独兜底；未入队的运行可以用“补传历史”补上。
+            try:
+                from .hubsync import ingest as hub_ingest
+
+                hub_ingest.enqueue_run(
+                    connection,
+                    self.db.path.parent,
+                    run_id,
+                    report_no=report_no,
+                    report_status=status,
+                    summary=summary,
+                    report_json=report,
+                    mes_status="PENDING",
+                )
+            except Exception:  # noqa: BLE001 - 同步失败不能回滚报告
+                log_exception()
             return report_id

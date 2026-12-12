@@ -6,6 +6,7 @@ __pycache__/
 node_modules/
 .edge-debug/
 .ui-debug-data/
+hub-data/
 .idea/
 .vscode/
 data/

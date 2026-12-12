@@ -1,0 +1,41 @@
+# 镜像构建的排除清单。构建上下文是仓库根目录（docker build -f packaging/docker/Dockerfile .），
+# 所以路径都从仓库根目录写起。Docker 规定：与 Dockerfile 同目录、名为“<Dockerfile 名>.dockerignore”的
+# 文件优先于仓库根目录的 .dockerignore（需要 BuildKit，Docker 23 以上默认就是）。
+#
+# 注意：不能排除 src/testsystem/static —— 前端构建产物（index.html / hub.html）要随程序进镜像。
+# 本文件必须保持 LF 换行：行尾多了 \r 会让匹配规则失效。
+
+.git
+.github
+.idea
+.zcode
+.awb
+.venv
+.pytest_cache
+.ruff_cache
+.edge-debug
+**/__pycache__
+**/*.pyc
+**/*.pyo
+
+# 前端源码与依赖：镜像里只需要构建产物
+node_modules
+src/testsystem/frontend
+
+# 本地数据、构建产物、工具、厂商烧录工具（主数据服务端 / 云端用不到）
+build
+dist
+data
+hub-data
+cloud-data
+vendor
+tests
+tools
+
+# 不带斜杠的模式只匹配仓库根目录下那一层，所以要匹配任意深度得写 **/
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.log
+**/.env
+**/.env.*

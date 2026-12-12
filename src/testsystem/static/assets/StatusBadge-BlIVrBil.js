@@ -1,0 +1,1 @@
+import{ft as e,k as t,l as n,p as r,ut as i,y as a}from"./api-DV2HWgaV.js";var o=a({__name:`StatusBadge`,props:{status:{}},setup(a){let o=a,s=n(()=>o.status||`PENDING`);return(n,a)=>(t(),r(`span`,{class:i([`badge`,`badge-${s.value.toLowerCase()}`])},e(s.value),3))}});export{o as t};

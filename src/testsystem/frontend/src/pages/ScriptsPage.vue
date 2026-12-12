@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /** 流程编排页：测试流程的创建与编辑（大纲树/JSON 双模式）、编译校验与版本发布。 */
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, provide, ref, watch } from "vue";
 import { onBeforeRouteLeave } from "vue-router";
-import { api } from "../lib/api";
+import { ApiError, api } from "../lib/api";
 import { clone, downloadText, fileTimestamp } from "../lib/format";
 import type { MasterItem, ScriptInfo, TestRun } from "../lib/types";
 import { createNode } from "../flow/model";
@@ -15,6 +15,7 @@ import { loadCommItems } from "../stores/commItems";
 import { confirmDialog } from "../stores/confirm";
 import { modalStack } from "../stores/modals";
 import { data, loadFlasherProfiles, loadFirmware, loadMasterData, loadScripts } from "../stores/data";
+import { hubMode } from "../stores/hubMode";
 import { toast } from "../stores/toast";
 
 /**
@@ -23,8 +24,12 @@ import { toast } from "../stores/toast";
  */
 
 const draft = ref<any>(null);
+// 变量下拉（VariablePicker）从草稿收集流程变量与已读取信号；子组件通过 inject 读取
+provide("flowDefinition", draft);
 const draftId = ref<number | null>(null);
 const draftVersion = ref<number | null>(null);
+/** 服务端上这份草稿的保存时间：保存时带回去，别人在这期间存过就被拒（主服务端上多人可能同时改同一份流程） */
+const draftSavedAt = ref("");
 /** 编辑器实例标识：每次打开/新建/复制/导入草稿递增。新建草稿的 draftId 是 null，光靠 draftId 区分不开，大纲/列表的折叠与展开状态要按它复位。 */
 const draftKey = ref(0);
 /** 流程库概况（页头右侧）：总条数与启用条数 */
@@ -310,17 +315,42 @@ function expandDraftGroup() {
 
 watch(draftId, expandDraftGroup);
 
+// ---------- 主服务端控制台（Hub 模式）----------
+// 这套页面在主服务端上行为略有不同：保存 = 存草稿（不升版本、不下发），发布由外层的发布条做；
+// 没有单步调试。当前打开哪个流程、有没有未保存的修改交给外层，外层发布 / 放弃草稿后让这里重新取一遍。
+/** 云端汇总是只读的：不能新建 / 保存 / 启停 / 删除，只能看 */
+const readonly = computed(() => hubMode.enabled && hubMode.cloud);
+
+watch([draftId, isDirty], ([id, dirty]) => {
+  hubMode.flowId = id;
+  hubMode.flowDirty = dirty;
+}, { flush: "sync" });
+watch(() => hubMode.flowReload, () => {
+  if (hubMode.flowId !== null) void openScript(hubMode.flowId, true);
+});
+
 // ---------- 草稿打开/新建/复制/启停 ----------
 
-async function openScript(scriptId: number) {
-  if (scriptId === draftId.value) return;
+/** ``force``：外层（发布 / 放弃草稿后）要求重新取当前流程，哪怕编辑器里打开的就是它。
+ *  ``skipConfirm``：调用方已经确认过要丢弃当前修改（比如“别人刚保存过，重新打开”）。 */
+async function openScript(scriptId: number, force = false, skipConfirm = false) {
+  if (scriptId === draftId.value && !force) return;
   if (saving.value) { toast("正在保存流程，请等保存完成后再切换", "error"); return; }
-  if (!(await confirmDiscard())) return;
-  const script = data.scripts.find((item) => item.id === scriptId);
-  if (!script) return;
-  draftId.value = script.id;
-  draftVersion.value = script.version;
-  draft.value = clone(script.definition);
+  if (!skipConfirm && !(await confirmDiscard())) return;
+  const summary = data.scripts.find((item) => item.id === scriptId);
+  if (!summary) return;
+  // 列表接口只发摘要（大流程库时全量定义是几十 MB 的传输）：打开哪个流程再取哪份定义
+  let full: ScriptInfo;
+  try {
+    full = await api<ScriptInfo>(`/api/scripts/${scriptId}`);
+  } catch (error) {
+    toast((error as Error).message, "error");
+    return;
+  }
+  draftId.value = full.id;
+  draftVersion.value = full.version;
+  draftSavedAt.value = full.draft?.saved_at ?? "";
+  draft.value = clone(full.definition);
   draftKey.value += 1;
   validation.value = null;
   clearHistory();
@@ -340,10 +370,12 @@ function newScriptDraft(productCode = ""): any {
 }
 
 async function createNewScript(productCode = "") {
+  if (readonly.value) return;
   if (saving.value) { toast("正在保存流程，请等保存完成后再新建", "error"); return; }
   if (!(await confirmDiscard())) return;
   draftId.value = null;
   draftVersion.value = null;
+  draftSavedAt.value = "";
   draft.value = newScriptDraft(productCode);
   draftKey.value += 1;
   validation.value = null;
@@ -353,10 +385,19 @@ async function createNewScript(productCode = "") {
 
 /** 复制流程为新草稿（未保存状态，保存后成为独立流程）。 */
 async function duplicateScript(script: ScriptInfo) {
+  if (readonly.value) return;
   if (!(await confirmDiscard())) return;
+  let full: ScriptInfo;
+  try {
+    full = await api<ScriptInfo>(`/api/scripts/${script.id}`);
+  } catch (error) {
+    toast((error as Error).message, "error");
+    return;
+  }
   draftId.value = null;
   draftVersion.value = null;
-  const copy = clone(script.definition);
+  draftSavedAt.value = "";
+  const copy = clone(full.definition);
   copy.name = `${script.name}（副本）`;
   draft.value = copy;
   draftKey.value += 1;
@@ -366,14 +407,20 @@ async function duplicateScript(script: ScriptInfo) {
   toast("已复制为新草稿，保存后生效", "success");
 }
 
-/** 停用/重新启用流程：停用后执行台不再索引；启用走保存通道（版本 +1）。 */
+/** 停用/重新启用流程：停用后执行台不再索引；启用走保存通道（版本 +1）。
+ *  主服务端上启用直接作用于正式版本（不升版本），和停用一样立即下发到各终端。 */
 async function toggleScriptEnabled(script: ScriptInfo) {
   try {
     if (script.enabled) {
       await api(`/api/scripts/${script.id}/disable`, { method: "POST" });
       toast(`流程「${script.name}」已停用，历史报告保留快照`, "success");
+    } else if (hubMode.enabled) {
+      await api(`/api/scripts/${script.id}/enable`, { method: "POST" });
+      toast(`流程「${script.name}」已重新启用，正在下发到各终端`, "success");
     } else {
-      const saved = await api<ScriptInfo>(`/api/scripts/${script.id}`, { method: "PUT", body: { definition: script.definition } });
+      // 重新启用走保存通道，需要完整定义：列表里只有摘要，先取这一个的详情
+      const full = await api<ScriptInfo>(`/api/scripts/${script.id}`);
+      const saved = await api<ScriptInfo>(`/api/scripts/${script.id}`, { method: "PUT", body: { definition: full.definition } });
       if (draftId.value === script.id) draftVersion.value = saved.version;
       toast(`流程「${script.name}」已重新启用（v${saved.version}）`, "success");
     }
@@ -385,6 +432,7 @@ async function toggleScriptEnabled(script: ScriptInfo) {
 
 /** 删除流程：从流程库移除（历史运行与报告保留快照）；正被进行中的老化任务引用时后端拒绝。 */
 async function deleteScript(script: ScriptInfo) {
+  if (readonly.value) return;
   const ok = await confirmDialog({
     title: "删除测试流程？",
     message: `流程「${script.name}」将从流程库移除。历史运行与报告保留脚本快照，不受影响；`
@@ -402,6 +450,7 @@ async function deleteScript(script: ScriptInfo) {
       // 删掉的是当前打开的流程：编辑器切走，避免对着已删除的草稿保存
       draftId.value = null;
       draftVersion.value = 0;
+      draftSavedAt.value = "";
       draft.value = null;
       clearHistory();
       if (data.scripts.length) openScript(data.scripts[0].id);
@@ -448,7 +497,8 @@ function masterOptions(items: MasterItem[], currentValue: string, placeholder: s
 const productOptions = computed(() => masterOptions(
   data.master.products,
   draft.value?.product_model || "",
-  data.master.products.some((item) => item.enabled) ? "请选择产品" : "暂无产品，请先在 MES 页同步或添加",
+  data.master.products.some((item) => item.enabled) ? "请选择产品"
+    : hubMode.enabled ? "暂无产品，请先在「产品与工站」页添加" : "暂无产品，请先在 MES 页同步或添加",
 ));
 const stationOptions = computed(() => masterOptions(data.master.stations, draft.value?.station_code || "", "不限工站"));
 
@@ -472,10 +522,12 @@ async function validateScript(showSuccess = true, target?: unknown): Promise<boo
 
 /** 保存流程：先编译校验，再按 draftId 决定新建/更新；保存后刷新版本与列表。 */
 async function saveScript() {
-  if (saving.value) return;
+  if (readonly.value || saving.value) return;
   // JSON 里还有无法解析/尚未生效的内容：此刻的草稿是旧内容，保存等于把旧版本当新版本提交
   if (jsonDirty.value) { toast("JSON 里还有无法解析的内容，请先修正（或切回大纲编辑）再保存", "error"); return; }
   saving.value = true;
+  /** 保存被拒且用户选择「重新打开」时：等保存状态复位后重新取这份流程 */
+  let reopenId: number | null = null;
   try {
     // 目标与内容在进入时就固定：校验/请求往返期间切换流程不会把 A 的内容写进 B
     const targetId = draftId.value;
@@ -483,31 +535,63 @@ async function saveScript() {
     if (!await validateScript(false, JSON.parse(submitted))) { toast("请先修正脚本校验错误", "error"); return; }
     const saved = await api<ScriptInfo>(targetId ? `/api/scripts/${targetId}` : "/api/scripts", {
       method: targetId ? "PUT" : "POST",
-      body: { definition: JSON.parse(submitted) },
+      body: {
+        definition: JSON.parse(submitted),
+        // 主服务端上带着打开时的草稿保存时间：别人在这期间存过同一份草稿时服务端拒绝，不悄悄盖掉对方的修改
+        expected_draft_at: hubMode.enabled && draftSavedAt.value ? draftSavedAt.value : undefined,
+      },
     });
     if (draftId.value !== targetId) {
       // 保存往返期间用户已切到别的流程：目标流程保存成功，但不打扰当前正在编辑的草稿
-      toast(`「${saved.name}」已保存为 v${saved.version}（保存期间切换了流程，当前编辑未受影响）`, "success");
+      toast(hubMode.enabled
+        ? `「${saved.name}」的草稿已保存（保存期间切换了流程，当前编辑未受影响）`
+        : `「${saved.name}」已保存为 v${saved.version}（保存期间切换了流程，当前编辑未受影响）`, "success");
       await loadScripts();
       return;
     }
     draftId.value = saved.id;
     draftVersion.value = saved.version;
+    draftSavedAt.value = saved.draft?.saved_at ?? "";
     if (JSON.stringify(draft.value) === submitted) {
       // 保存往返期间草稿没有被继续编辑：用服务端规范化结果覆盖并清除脏标记
       replaceDraftSilently(clone(saved.definition));
       markSaved();
-      toast(`流程已保存为 v${saved.version}`, "success");
+      toast(hubMode.enabled ? "草稿已保存：还没发布，终端看不到" : `流程已保存为 v${saved.version}`, "success");
     } else {
       // 保存期间大纲/JSON 仍有新编辑：保留当前草稿（仍为未保存状态），不被服务端结果覆盖
-      toast(`已保存提交时的内容（v${saved.version}）；保存期间的新编辑尚未保存，请再次保存`, "error");
+      toast(hubMode.enabled
+        ? "已保存提交时的草稿；保存期间的新编辑尚未保存，请再次保存"
+        : `已保存提交时的内容（v${saved.version}）；保存期间的新编辑尚未保存，请再次保存`, "error");
     }
     await loadScripts();
   } catch (error) {
-    toast((error as Error).message, "error");
+    // 主服务端上：这份草稿在你打开之后被别人保存过（服务端 409 并带回对方的草稿）
+    const takenOver = hubMode.enabled && error instanceof ApiError && error.status === 409
+      && typeof error.detail === "object" && error.detail !== null && "draft" in error.detail;
+    if (takenOver && await confirmDraftTakenOver()) reopenId = draftId.value;
+    else toast((error as Error).message, "error");
   } finally {
     saving.value = false;
   }
+  if (reopenId !== null) void openScript(reopenId, true, true);
+}
+
+/**
+ * 保存被拒（草稿被别人保存过）：确认要不要重新打开、载入对方的草稿。
+ * 留在编辑器时清掉记着的草稿时间：下次保存以这次的为准，覆盖对方的草稿。
+ */
+async function confirmDraftTakenOver(): Promise<boolean> {
+  const reopen = await confirmDialog({
+    title: "草稿刚被别人保存过",
+    message: "这份流程的草稿在你打开之后被别人保存过，对方的修改已经在服务端上。\n\n"
+      + "「重新打开」会丢掉你当前未保存的修改，载入对方保存的草稿；\n"
+      + "「继续编辑」留在本页，下次保存会以你的修改为准（覆盖对方的草稿）。",
+    confirmLabel: "重新打开",
+    cancelLabel: "继续编辑",
+    danger: true,
+  });
+  if (!reopen) draftSavedAt.value = "";
+  return reopen;
 }
 
 // ---------- 下载 / 导出 / 导入 ----------
@@ -518,14 +602,27 @@ function safeFileName(name: string) {
 }
 
 /** 下载单个流程：文件内容就是流程定义 JSON（与 JSON 模式里看到的完全一致），可以用「导入流程」原样导回。 */
-function downloadScript(script: ScriptInfo) {
-  downloadText(`${safeFileName(script.name)}-v${script.version}.json`, JSON.stringify(script.definition, null, 2));
+async function downloadScript(script: ScriptInfo) {
+  try {
+    const full = await api<ScriptInfo>(`/api/scripts/${script.id}`);
+    downloadText(`${safeFileName(script.name)}-v${full.version}.json`, JSON.stringify(full.definition, null, 2));
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
 }
 
 /** 导出流程库里全部启用中的流程（一个文件多个流程），用于整体备份或搬到另一台机器。 */
-function exportAllScripts() {
-  const scripts = data.scripts.filter((script) => script.enabled);
-  if (!scripts.length) { toast("流程库里没有启用中的流程", "error"); return; }
+async function exportAllScripts() {
+  const count = data.scripts.filter((script) => script.enabled).length;
+  if (!count) { toast("流程库里没有启用中的流程", "error"); return; }
+  let scripts: ScriptInfo[];
+  try {
+    // 完整定义按需取：列表接口只发摘要，导出是显式的重操作，用 include=definition 一次拿全
+    scripts = (await api<ScriptInfo[]>("/api/scripts?include=definition")).filter((script) => script.enabled);
+  } catch (error) {
+    toast((error as Error).message, "error");
+    return;
+  }
   const bundle = {
     format: "testsystem-flows",
     exported_at: new Date().toISOString(),
@@ -552,6 +649,7 @@ async function onImported(script: ScriptInfo) {
   if (!(await confirmDiscard())) return;
   draft.value = clone(script.definition);
   draftVersion.value = script.version;
+  draftSavedAt.value = script.draft?.saved_at ?? "";
   validation.value = null;
   clearHistory();
   markSaved();
@@ -571,8 +669,16 @@ async function onScriptsChanged() {
     toast("编辑器里打开的流程已被导入的新版本替换；当前草稿有未保存的修改，再保存会覆盖新版本", "error");
     return;
   }
-  draft.value = clone(current.definition);
+  let full: ScriptInfo;
+  try {
+    full = await api<ScriptInfo>(`/api/scripts/${current.id}`);
+  } catch (error) {
+    toast((error as Error).message, "error");
+    return;
+  }
+  draft.value = clone(full.definition);
   draftVersion.value = current.version;
+  draftSavedAt.value = full.draft?.saved_at ?? "";
   validation.value = null;
   clearHistory();
   markSaved();
@@ -639,10 +745,15 @@ async function stopActiveDebug() {
 onMounted(async () => {
   window.addEventListener("keydown", onSaveShortcut);
   window.addEventListener("beforeunload", onBeforeUnload);
+  document.addEventListener("keydown", guardReadOnlyDocumentKey, true);
   await Promise.all([
-    loadMasterData(), loadFirmware(), loadFlasherProfiles(), loadScripts().catch((error) => toast((error as Error).message, "error")),
+    loadMasterData(),
+    // 云端汇总服务不保存固件（没有这个接口）；主服务端控制台上没有单步调试
+    hubMode.cloud ? Promise.resolve() : loadFirmware(),
+    loadFlasherProfiles(),
+    loadScripts().catch((error) => toast((error as Error).message, "error")),
     loadCommItems(),
-    loadActiveDebug(),
+    hubMode.enabled ? Promise.resolve() : loadActiveDebug(),
   ]);
   if (!draft.value && data.scripts.length) openScript(data.scripts[0].id);
   if (!draft.value) {
@@ -656,11 +767,81 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener("keydown", onSaveShortcut);
   window.removeEventListener("beforeunload", onBeforeUnload);
+  document.removeEventListener("keydown", guardReadOnlyDocumentKey, true);
+  // 控制台的发布条跟着这个实例走：实例没了就不再指向任何流程
+  hubMode.flowId = null;
+  hubMode.flowDirty = false;
 });
+
+// ---------- 只读（云端汇总服务只能看）----------
+// 不能用 inert：它连滚轮一起禁掉，长流程就看不完了。这里只拦“会改内容”的操作，展开 / 收起 / 选中 / 搜索 / 滚轮照常。
+
+/** 只读时也要能用的按钮和输入框：展开箭头、“展开全部 / 收起全部”、快捷键说明、大纲的搜索与子任务切换 */
+const READONLY_USABLE = ".step-caret, .step-link, .outline-toggle, .outline-toolbar .outline-link:not(.danger), .outline-subflows select, .outline-search-wrap, .outline-search-menu";
+/** 只读可用的区域里照样要拦的：上移 / 下移 / 复制 / 删除 / 新建子任务 */
+const READONLY_MUTATING = ".step-order, .outline-row-actions, .action-duplicate, .action-delete, .outline-subflows button";
+/** 会改内容的控件 */
+const READONLY_CONTROL = "button, input, select, textarea, label, [contenteditable], [role='button'], [role='menuitem'], [role='option'], [role='combobox'], [role='textbox'], a[href]";
+
+/** 这次操作落在会改内容的控件上吗（只读时才有意义） */
+function hitsReadOnlyControl(target: EventTarget | null): boolean {
+  const element = target as Element | null;
+  if (!element?.closest) return false;
+  if (element.closest(READONLY_MUTATING)) return true;
+  if (element.closest(READONLY_USABLE)) return false;
+  return Boolean(element.closest(READONLY_CONTROL));
+}
+
+function guardReadOnlyControl(event: Event) {
+  if (readonly.value && hitsReadOnlyControl(event.target)) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}
+
+/** 拖拽、双击重命名、粘贴、内容变化：只读时一律拦下 */
+function guardReadOnlyAlways(event: Event) {
+  if (!readonly.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+/** 编辑区里的按键：只读时只放行翻看用的方向键 / 翻页 / Esc，和大纲搜索框里的输入 */
+function guardReadOnlyKey(event: KeyboardEvent) {
+  if (!readonly.value) return;
+  const element = event.target as Element | null;
+  if (element?.closest?.(".outline-search-wrap")) return;
+  if (/^(ArrowUp|ArrowDown|ArrowLeft|ArrowRight|PageUp|PageDown|Home|End|Escape)$/.test(event.key)) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+/** 只读时焦点不进编辑区（用 Tab 键绕进来也改不了）：搜索框除外 */
+function guardReadOnlyFocus(event: FocusEvent) {
+  if (!readonly.value) return;
+  const element = event.target as HTMLElement | null;
+  if (element?.closest?.(".outline-search-wrap")) return;
+  element?.blur?.();
+}
+
+/** 大纲编辑器在 document 上监听按键：选中节点后 Delete / Enter / Ctrl+D 会直接改草稿。只读时在捕获阶段先拦下。 */
+function guardReadOnlyDocumentKey(event: KeyboardEvent) {
+  if (!readonly.value) return;
+  const target = event.target as HTMLElement | null;
+  // 焦点在按钮 / 输入框上时它本来就不接管
+  if (target?.closest?.("button, a, input, textarea, select, [contenteditable], [role='button'], [role='menuitem']")) return;
+  const key = event.key;
+  const mutating = key === "Delete" || key === "Backspace" || key === "Enter" || key === "F2"
+    || ((event.ctrlKey || event.metaKey) && /^(d|z|y|v)$/i.test(key))
+    || (event.altKey && (key === "ArrowUp" || key === "ArrowDown"));
+  if (!mutating) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
 
 /** Ctrl/Cmd+S 保存、Ctrl/Cmd+Z 撤销、Ctrl/Cmd+Shift+Z / Ctrl+Y 重做（编辑器内任意焦点生效）。 */
 function onSaveShortcut(event: KeyboardEvent) {
-  if (!(event.ctrlKey || event.metaKey) || modalStack.length > 0) return;
+  if (readonly.value || !(event.ctrlKey || event.metaKey) || modalStack.length > 0) return;
   const key = event.key.toLowerCase();
   if (key === "s") {
     event.preventDefault();
@@ -684,8 +865,8 @@ function onSaveShortcut(event: KeyboardEvent) {
 
 <template>
   <div>
-    <!-- 页头：与站内其他页面一致（标题 + 一句说明 + 右侧概况） -->
-    <div class="page-toolbar">
+    <!-- 页头：与站内其他页面一致（标题 + 一句说明 + 右侧概况）；主服务端控制台的顶栏已经有标题，页头由发布条代替 -->
+    <div v-if="!hubMode.enabled" class="page-toolbar">
       <div>
         <h2>流程编排</h2>
         <p>按产品管理测试流程：大纲树编辑步骤与分支，JSON 直接改定义。</p>
@@ -709,8 +890,8 @@ function onSaveShortcut(event: KeyboardEvent) {
           <span class="count-badge">{{ data.scripts.length }}</span>
         </div>
         <div class="library-tools">
-          <button class="btn btn-ghost btn-small library-create" type="button" @click="createNewScript()">＋ 新建流程</button>
-          <button class="btn btn-ghost btn-small" type="button" title="从流程文件（.json）或 Excel 表格（.xlsx）导入" @click="importOpen = true">导入</button>
+          <button v-if="!readonly" class="btn btn-ghost btn-small library-create" type="button" @click="createNewScript()">＋ 新建流程</button>
+          <button v-if="!readonly" class="btn btn-ghost btn-small" type="button" title="从流程文件（.json）或 Excel 表格（.xlsx）导入" @click="importOpen = true">导入</button>
           <button class="btn btn-ghost btn-small" type="button" title="把流程库里全部启用中的流程导出成一个文件" @click="exportAllScripts">导出全部</button>
           <button class="btn btn-ghost btn-small library-collapse" type="button" title="收起流程库，给编辑器让出宽度" @click="toggleLibrary">« 收起</button>
         </div>
@@ -732,7 +913,7 @@ function onSaveShortcut(event: KeyboardEvent) {
               <span class="script-group-code">{{ group.code || "未关联产品" }}</span>
               <small v-if="group.name">{{ group.name }}</small>
               <span class="count-badge">{{ group.scripts.length }}</span>
-              <span class="script-group-add" title="为该产品新建流程" @click.stop="createNewScript(group.code)">+ 新建</span>
+              <span v-if="!readonly" class="script-group-add" title="为该产品新建流程" @click.stop="createNewScript(group.code)">+ 新建</span>
             </button>
             <div v-show="isExpanded(group)" class="script-group-items">
               <div
@@ -744,16 +925,26 @@ function onSaveShortcut(event: KeyboardEvent) {
               >
                 <div class="script-item-main">
                   <strong>{{ script.name }}</strong>
-                  <span>{{ script.station_code || "不限工站" }} · {{ script.definition.steps.length }} 项 · 版本 {{ script.version }}{{ script.enabled ? "" : " · 已停用" }}</span>
+                  <span>
+                    {{ script.station_code || "不限工站" }} · {{ script.step_count ?? "…" }} 项 ·
+                    <template v-if="hubMode.enabled && script.published === false">未发布</template>
+                    <template v-else>版本 {{ script.version }}</template>
+                    <template v-if="hubMode.enabled && script.has_draft"> · 有草稿</template>
+                    <template v-if="hubMode.enabled && script.draft_outdated"> · 正式版本已更新</template>
+                    <template v-if="hubMode.enabled && script.distribution?.total"> · 已下发 {{ script.distribution.synced }}/{{ script.distribution.total }}</template>
+                    <template v-if="!script.enabled && !(hubMode.enabled && script.published === false)"> · 已停用</template>
+                  </span>
                 </div>
                 <div class="script-item-actions">
                   <button title="下载流程文件（JSON），可用「导入流程」原样导回" @click.stop="downloadScript(script)">下载</button>
                   <button title="复制为新流程草稿" @click.stop="duplicateScript(script)">复制</button>
-                  <button
-                    :title="script.enabled ? '停用后执行台不再索引，历史报告保留' : '重新启用（保存通道，版本 +1）'"
-                    @click.stop="toggleScriptEnabled(script)"
-                  >{{ script.enabled ? "停用" : "启用" }}</button>
-                  <button title="从流程库删除（历史报告保留快照；正被进行中的老化任务引用时会拒绝）" class="script-delete" @click.stop="deleteScript(script)">删除</button>
+                  <template v-if="!readonly">
+                    <button
+                      :title="script.enabled ? '停用后执行台不再索引，历史报告保留' : hubMode.enabled ? '重新启用正式版本（不升版本），立即下发到各终端' : '重新启用（保存通道，版本 +1）'"
+                      @click.stop="toggleScriptEnabled(script)"
+                    >{{ script.enabled ? "停用" : "启用" }}</button>
+                    <button title="从流程库删除（历史报告保留快照；正被进行中的老化任务引用时会拒绝）" class="script-delete" @click.stop="deleteScript(script)">删除</button>
+                  </template>
                 </div>
               </div>
               <div v-if="!group.scripts.length" class="script-group-empty">该产品暂无流程</div>
@@ -776,7 +967,7 @@ function onSaveShortcut(event: KeyboardEvent) {
             <div class="editor-head-row">
               <input class="editor-title" :value="draft.name || ''" placeholder="流程名称" spellcheck="false" @input="onMetaInput('name', $event)">
               <div class="head-actions">
-                <div class="history-actions">
+                <div v-if="!readonly" class="history-actions">
                   <button class="btn btn-ghost btn-small" type="button" title="撤销（Ctrl+Z）" aria-label="撤销" :disabled="!canUndo" @click="undoDraft">↶</button>
                   <button class="btn btn-ghost btn-small" type="button" title="重做（Ctrl+Shift+Z / Ctrl+Y）" aria-label="重做" :disabled="!canRedo" @click="redoDraft">↷</button>
                 </div>
@@ -786,16 +977,16 @@ function onSaveShortcut(event: KeyboardEvent) {
                   <button :class="{ active: mode === 'json' }" @click="pickMode('json')">JSON</button>
                 </div>
                 <button class="btn btn-ghost btn-small" type="button" @click="validateScript()">编译校验</button>
-                <button class="btn btn-ghost btn-small" type="button" title="对已保存版本单步调试（v1/v2 均支持）" @click="openDebug">单步调试</button>
-                <button class="btn btn-primary btn-small" type="button" title="Ctrl+S" :class="{ 'btn-attention': isDirty }" :disabled="saving" @click="saveScript">
-                  保存新版本<kbd>Ctrl S</kbd>
+                <button v-if="!hubMode.enabled" class="btn btn-ghost btn-small" type="button" title="对已保存版本单步调试（v1/v2 均支持）" @click="openDebug">单步调试</button>
+                <button v-if="!readonly" class="btn btn-primary btn-small" type="button" :title="hubMode.enabled ? 'Ctrl+S：只存草稿，不升版本、不下发；发布用上方的「发布并下发」' : 'Ctrl+S'" :class="{ 'btn-attention': isDirty }" :disabled="saving" @click="saveScript">
+                  {{ hubMode.enabled ? "保存草稿" : "保存新版本" }}<kbd>Ctrl S</kbd>
                 </button>
               </div>
             </div>
-            <div class="editor-meta-row">
+            <div class="editor-meta-row" :inert="readonly">
               <span class="schema-chip" :class="isV1 ? 'v1' : 'v2'" :title="isV1 ? '步骤式：可直接单步调试' : '控制流：条件/并行/循环/子流程'">{{ isV1 ? "v1 步骤式" : "v2 控制流" }}</span>
               <span class="version-chip" :class="{ dirty: isDirty }" :title="isDirty ? '有未保存的修改，Ctrl+S 保存' : '与已保存版本一致'">
-                {{ draftVersion ? `版本 ${draftVersion}` : "未保存" }}<em v-if="isDirty">● 未保存</em>
+                {{ draftVersion ? `版本 ${draftVersion}` : hubMode.enabled ? "未发布" : "未保存" }}<em v-if="isDirty">● {{ hubMode.enabled ? "未保存的草稿" : "未保存" }}</em>
               </span>
               <span class="meta-sep" />
               <label class="meta-field">
@@ -817,7 +1008,7 @@ function onSaveShortcut(event: KeyboardEvent) {
             </div>
           </header>
 
-          <div v-if="isV1 && !v1NoticeDismissed" class="notice upgrade-notice">
+          <div v-if="isV1 && !v1NoticeDismissed && !readonly" class="notice upgrade-notice">
             <span>步骤式（v1）：编辑测试项保持 v1、可单步调试；添加条件/并行/循环等控制节点会升级为 v2。</span>
             <button class="btn btn-ghost btn-small" type="button" @click="dismissV1Notice">知道了</button>
           </div>
@@ -830,7 +1021,12 @@ function onSaveShortcut(event: KeyboardEvent) {
             </div>
           </div>
 
-          <div class="editor-body">
+          <div
+            class="editor-body" :class="{ 'is-readonly': readonly }"
+            @pointerdown.capture="guardReadOnlyControl" @click.capture="guardReadOnlyControl" @keydown.capture="guardReadOnlyKey"
+            @focusin.capture="guardReadOnlyFocus" @input.capture="guardReadOnlyAlways" @change.capture="guardReadOnlyAlways"
+            @dragstart.capture="guardReadOnlyAlways" @drop.capture="guardReadOnlyAlways" @dblclick.capture="guardReadOnlyAlways"
+          >
             <!-- 列表模式：v1 逐条编辑；v2 列出顶层节点（测试项可编辑，控制节点引导去大纲） -->
             <StepListEditor v-if="mode === 'list'" :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" @open-outline="pickMode('outline')" />
             <JsonFlowEditor v-else-if="mode === 'json'" :key="draftId ?? 'new'" :draft="draft" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
@@ -841,7 +1037,7 @@ function onSaveShortcut(event: KeyboardEvent) {
       </article>
     </div>
 
-    <DebugModal :open="debugOpen" :draft-id="draftId" :draft="draft" @close="debugOpen = false; refreshActiveDebug()" />
+    <DebugModal v-if="!hubMode.enabled" :open="debugOpen" :draft-id="draftId" :draft="draft" @close="debugOpen = false; refreshActiveDebug()" />
     <ScriptImportModal :open="importOpen" @close="importOpen = false" @imported="onImported" @changed="onScriptsChanged" />
   </div>
 </template>
@@ -1014,6 +1210,28 @@ function onSaveShortcut(event: KeyboardEvent) {
 
 /* 编辑器主体：大纲树 / 步骤列表 / JSON，内部滚动（随窗口高度伸缩；页头与头栏占掉的部分已扣除） */
 .editor-body { height: clamp(420px, calc(100vh - 340px), 780px); margin: 0; border-top: 1px solid var(--border); overflow: hidden; background: var(--surface); }
+/* 只读（云端）：会改内容的控件压暗（它们点不动），添加 / 插入 / 移动 / 删除这类入口直接收起来 */
+.editor-body.is-readonly :deep(button),
+.editor-body.is-readonly :deep(input),
+.editor-body.is-readonly :deep(select),
+.editor-body.is-readonly :deep(textarea) { opacity: .5; }
+.editor-body.is-readonly :deep(.step-caret),
+.editor-body.is-readonly :deep(.step-link),
+.editor-body.is-readonly :deep(.outline-toggle),
+.editor-body.is-readonly :deep(.outline-link),
+.editor-body.is-readonly :deep(.outline-search-wrap),
+.editor-body.is-readonly :deep(.outline-search-wrap *),
+.editor-body.is-readonly :deep(.outline-subflows select) { opacity: 1; }
+.editor-body.is-readonly :deep(.step-add),
+.editor-body.is-readonly :deep(.step-insert),
+.editor-body.is-readonly :deep(.action-insert),
+.editor-body.is-readonly :deep(.type-adder),
+.editor-body.is-readonly :deep(.outline-add),
+.editor-body.is-readonly :deep(.step-order),
+.editor-body.is-readonly :deep(.action-duplicate),
+.editor-body.is-readonly :deep(.action-delete),
+.editor-body.is-readonly :deep(.outline-insert),
+.editor-body.is-readonly :deep(.outline-row-actions) { display: none; }
 
 /* 窄屏：单栏堆叠 */
 @media (max-width: 1100px) {

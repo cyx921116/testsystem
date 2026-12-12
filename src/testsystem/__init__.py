@@ -5,9 +5,14 @@
 分辨“上次的服务还活着”与“残留进程”——前者不重复启动，后者确认是本系统的进程后结束它；
 无法确认归属时给出明确的手动处理提示并退出，不会误杀其他程序。
 
-命令行：``testsystem``（启动服务）；``--restore <备份文件>``（恢复数据，服务须已停止）；
+命令行：``testsystem``（启动测试终端）；``testsystem --hub``（启动主数据服务端，默认 8100 端口、
+hub-data/ 数据目录、testsystem-hub.conf 配置）；``testsystem --cloud``（启动云端汇总服务，默认 8200 端口、
+cloud-data/ 数据目录、testsystem-cloud.conf 配置）；``--restore <备份文件>``（恢复数据，服务须已停止）；
 ``--check``（自检后退出，不启动服务）；``--config <文件>``、``--host``、``--port``、``--data-dir``、
 ``--log-level`` 临时覆盖配置（优先级见 config.py）。
+
+三种角色是同一个程序、同一套启动流程，差别只在配置文件名、默认端口、默认数据目录、PID 文件名和
+健康检查里报的服务名（见 ``_ROLE_MODES``）。
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ import multiprocessing
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -29,6 +35,37 @@ from . import config
 _PID_FILE_NAME = "testsystem.pid"
 _STILL_ACTIVE = 259  # Windows GetExitCodeProcess 的“仍在运行”退出码
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+#: 三种运行角色的差异项：配置文件名、默认端口、默认数据目录名、PID 文件名、健康检查里的服务名
+_ROLE_MODES = {
+    "terminal": {
+        "flag": None,
+        "config": config.CONFIG_FILE_NAME,
+        "port": config.DEFAULT_PORT,
+        "data_dir": "data",
+        "pid": "testsystem.pid",
+        "service": "testsystem",
+        "label": "测试终端",
+    },
+    "hub": {
+        "flag": "--hub",
+        "config": config.HUB_CONFIG_FILE_NAME,
+        "port": config.HUB_DEFAULT_PORT,
+        "data_dir": config.HUB_DATA_DIR_NAME,
+        "pid": "testsystem-hub.pid",
+        "service": "hub",
+        "label": "主数据服务端（Hub）",
+    },
+    "cloud": {
+        "flag": "--cloud",
+        "config": config.CLOUD_CONFIG_FILE_NAME,
+        "port": config.CLOUD_DEFAULT_PORT,
+        "data_dir": config.CLOUD_DATA_DIR_NAME,
+        "pid": "testsystem-cloud.pid",
+        "service": "hub",
+        "label": "云端汇总服务（Cloud）",
+    },
+}
 
 
 def _data_dir() -> Path:
@@ -194,13 +231,21 @@ def _probe_host(host: str) -> str:
     return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
-def _probe_running_service(host: str, port: int) -> bool:
-    """端口上是否有一个正常应答健康检查的本系统服务（说明上次的服务还活着，不是残留进程）。"""
-    url = f"http://{_probe_host(host)}:{port}/api/health"
+def _probe_running_service(
+    host: str, port: int, services: tuple[str, ...] = ("testsystem",), tls: bool = False
+) -> bool:
+    """端口上是否有一个正常应答健康检查的本系统服务（说明上次的服务还活着，不是残留进程）。
+
+    ``services`` 是健康检查里允许出现的服务名：终端报 ``testsystem``，Hub 与云端都报 ``hub``
+    （它们本来就是同一个应用，只是角色不同）。``tls`` 为真时改用 HTTPS 探测——自签证书也要能
+    认出来，所以这里不校验证书。
+    """
+    url = f"{'https' if tls else 'http'}://{_probe_host(host)}:{port}/api/health"
     try:
-        with urllib.request.urlopen(url, timeout=3) as response:
+        context = ssl._create_unverified_context() if tls else None  # noqa: SLF001 - 只认“是不是我们的服务”
+        with urllib.request.urlopen(url, timeout=3, context=context) as response:
             payload = json.loads(response.read(4096))
-            return response.status == 200 and payload.get("service") == "testsystem" and payload.get("status") == "ok"
+            return response.status == 200 and payload.get("service") in services and payload.get("status") == "ok"
     except (OSError, ValueError):
         return False
 
@@ -243,7 +288,9 @@ def _is_our_process(pid: int) -> bool:
     return any(marker in command for marker in _SOURCE_MARKERS)
 
 
-def _release_stale_server(host: str, port: int) -> None:
+def _release_stale_server(
+    host: str, port: int, services: tuple[str, ...] = ("testsystem",), tls: bool = False
+) -> None:
     """启动前端口被占用时的处理，分三种情况：
 
     1. 占用者能正常应答本系统的健康检查——上一次启动的服务还在运行：不重复启动，提示后退出
@@ -251,11 +298,14 @@ def _release_stale_server(host: str, port: int) -> None:
     2. 占用者能确认是本系统的残留进程（PID 文件记录的，或命令行/文件名对得上）但不响应——
        上次异常退出留下的，结束它并释放端口；
     3. 无法确认归属（其他程序，或结束后端口仍不释放）——不结束任何进程，打印手动处理的命令后退出。
+
+    ``services`` / ``tls`` 决定怎么认“还在运行的服务”：每种角色只认自己那个服务名——Hub 的端口上
+    如果应答的是终端的健康检查，对 Hub 来说就是“别的程序占着端口”，不能当成自己。
     """
     if _port_available(host, port):
         return
-    if _probe_running_service(host, port):
-        url = f"http://{_probe_host(host)}:{port}"
+    if _probe_running_service(host, port, services=services, tls=tls):
+        url = f"{'https' if tls else 'http'}://{_probe_host(host)}:{port}"
         print(
             f"服务已经在运行，无需重复启动。请直接在浏览器打开：{url}\n"
             "如需重启，请先关闭原来的服务窗口（或在任务管理器里结束它）再启动。",
@@ -332,6 +382,18 @@ def _parse_overrides(arguments: list[str]) -> tuple[dict[str, str], list[str]]:
         overrides[_OVERRIDE_KEYS[name]] = value
         index += 1
     return overrides, remaining
+
+
+def _role_from_arguments(arguments: list[str]) -> tuple[str, dict[str, object]]:
+    """按 --hub / --cloud 决定运行角色；两个都带是配置错误。"""
+    flags = [flag for flag in ("--hub", "--cloud") if flag in arguments]
+    if len(flags) > 1:
+        raise SystemExit("--hub 与 --cloud 不能同时使用：一个进程只能是其中一种角色")
+    wanted = flags[0] if flags else None
+    for name, mode in _ROLE_MODES.items():
+        if mode["flag"] == wanted:
+            return name, mode
+    raise SystemExit(f"未知的运行参数：{wanted}")  # pragma: no cover - 上面只认表格里的标记
 
 
 #: 自检时顺带确认能否导入的可选驱动：缺了只提示，不影响使用别的硬件
@@ -417,7 +479,7 @@ def check_main(settings: config.Settings) -> int:
             note(f"{label}驱动可用")
     if _port_available(settings.host, settings.port):
         ok(f"端口 {settings.port} 空闲，可以启动服务")
-    elif _probe_running_service(settings.host, settings.port):
+    elif _probe_running_service(settings.host, settings.port, tls=settings.tls):
         note(f"端口 {settings.port} 上是本系统正在运行的服务")
     else:
         fail(f"端口 {settings.port} 已被其他程序占用，启动服务会失败")
@@ -429,24 +491,47 @@ def check_main(settings: config.Settings) -> int:
 def main(argv: list[str] | None = None) -> None:
     """服务入口：读配置 → 释放残留端口占用 → 记录 PID → 启动 uvicorn → 退出时清理 PID 文件。
 
-    监听地址、端口、数据目录、日志级别由“命令行 > 环境变量 > testsystem.conf > 默认值”决定（见 config.py）。
+    监听地址、端口、数据目录、日志级别由“命令行 > 环境变量 > 配置文件 > 默认值”决定（见 config.py）。
     带 ``--restore <备份文件>`` 时不启动服务，而是用备份恢复数据（服务须已停止）；
-    带 ``--check`` 时做自检后退出，不启动服务。
+    带 ``--check`` 时做自检后退出，不启动服务；带 ``--hub`` / ``--cloud`` 时以主数据服务端 /
+    云端汇总服务的角色启动（各自的配置文件、数据目录、默认端口）。
     """
     # 打包成可执行程序后，老化通道的子进程会带着 --multiprocessing-fork 参数重新启动本程序，
     # 必须先交给 freeze_support 处理，否则每个子进程都会再启动一个服务；源码运行时这一行什么都不做
     multiprocessing.freeze_support()
     arguments = list(sys.argv[1:] if argv is None else argv)
+    role, mode = _role_from_arguments(arguments)
+    arguments = [argument for argument in arguments if argument not in ("--hub", "--cloud")]
+    # 各角色即使误用同一个数据目录，也不会互相覆盖 PID 文件；
+    # 每次启动都按角色重设，避免同一进程里先后以不同角色启动时沿用上一次的名字
+    global _PID_FILE_NAME
+    _PID_FILE_NAME = str(mode["pid"])
     if "--restore" in arguments:
+        if role != "terminal":
+            raise SystemExit(f"{mode['label']}不支持 --restore：请在终端上恢复数据")
         restore_main(arguments)
         return
     try:
         overrides, arguments = _parse_overrides(arguments)
-        settings = config.load_settings(overrides)
+        if role == "terminal":
+            settings = config.load_settings(overrides)
+        else:
+            settings = config.load_settings(
+                overrides,
+                config_name=str(mode["config"]),
+                default_port=int(mode["port"]),  # type: ignore[arg-type]
+                default_data_dir_value=config.program_dir() / str(mode["data_dir"]),
+                # 云端对公网开放：登录页的初始账号提示默认关闭（配置文件里显式写 true 才开）
+                default_login_hints=role != "cloud",
+            )
     except config.ConfigError as exc:
         raise SystemExit(f"配置错误：{exc}") from exc
     if "--check" in arguments:
-        raise SystemExit(check_main(settings))
+        if role == "terminal":
+            raise SystemExit(check_main(settings))
+        from .hub import check_main as hub_check_main
+
+        raise SystemExit(hub_check_main(settings, role))
 
     import uvicorn
 
@@ -455,18 +540,39 @@ def main(argv: list[str] | None = None) -> None:
     log_file = None
     try:
         log_file = config.configure_logging(settings)
-        from .app import app
+        if role == "cloud":
+            from .hub.app import cloud_app as app
+        elif role == "hub":
+            from .hub.app import app
+        else:
+            from .app import app
 
         logger = logging.getLogger("testsystem")
+        logger.info("运行模式：%s", mode["label"])
         for line in config.describe(settings):
             logger.info(line)
         if log_file is None:
             logger.warning("日志文件不可用，本次运行只输出到控制台")
-        _release_stale_server(settings.host, settings.port)
+        if role == "cloud":
+            from .hub import cloud_security_warnings
+
+            for warning in cloud_security_warnings(settings):
+                logger.warning("云端安全提醒：%s", warning)
+        _release_stale_server(settings.host, settings.port, services=(str(mode["service"]),), tls=settings.tls)
         _write_pid_file()
+        tls_options: dict[str, str] = {}
+        if settings.tls:
+            tls_options = {"ssl_certfile": str(settings.ssl_certfile), "ssl_keyfile": str(settings.ssl_keyfile)}
         try:
             # log_config=None：uvicorn 不再自建日志处理器，访问日志和错误日志跟着进同一个文件
-            uvicorn.run(app, host=settings.host, port=settings.port, timeout_graceful_shutdown=3, log_config=None)
+            uvicorn.run(
+                app,
+                host=settings.host,
+                port=settings.port,
+                timeout_graceful_shutdown=3,
+                log_config=None,
+                **tls_options,
+            )
         finally:
             _remove_pid_file()
     finally:

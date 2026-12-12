@@ -21,7 +21,7 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -50,13 +50,14 @@ FEATURES: dict[str, str] = {
     "mes": "MES 集成",
     "reports": "报告中心",
     "aging": "老化测试",
+    "sync": "数据同步",
 }
 
 #: 各角色的默认功能（users.features 为 NULL 时生效）：操作工保持最小生产闭环
 #: （生产测试与老化测试都是产线执行类功能），工程师默认开放技术调试类功能（不含 MES 集成与账号管理）
 ROLE_DEFAULT_FEATURES: dict[str, list[str]] = {
     "operator": ["production", "reports", "aging"],
-    "engineer": ["production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash"],
+    "engineer": ["production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash", "sync"],
 }
 
 #: 默认账号：(用户名, 显示名, 角色, 初始密码环境变量名, 初始密码)。初始化时写入；
@@ -66,6 +67,11 @@ DEFAULT_ACCOUNTS: tuple[tuple[str, str, str, str, str], ...] = (
     ("admin", "系统管理员", "admin", "TESTSYSTEM_ADMIN_PASSWORD", "admin123"),
     ("operator", "生产操作工", "operator", "TESTSYSTEM_OPERATOR_PASSWORD", "operator123"),
 )
+#: 内置默认账号的用户名：只能停用不能删除（删了也会在下次启动时按初始密码重建，见 initialize）
+DEFAULT_USERNAMES: frozenset[str] = frozenset(username for username, *_ in DEFAULT_ACCOUNTS)
+#: settings 表里的键：已删除账号用过的最后一个会话版本号，{用户名: 版本号}。
+#: 同名账号重建时版本号接着往下数，被删账号的旧 Cookie 不会因此重新生效（见 delete_user）
+DELETED_SESSIONS_KEY = "auth_deleted_sessions"
 LOGIN_HINTS_TTL_S = 30.0  # 登录页提示的缓存时长：免登录接口，别让人刷着算口令哈希
 
 
@@ -102,11 +108,29 @@ def _validate_password(password: str) -> None:
 class AuthService:
     """账号与会话服务：初始化默认账号、登录校验、令牌签发/校验、账号管理。"""
 
-    def __init__(self, database: Database):
-        """绑定数据库实例；audit_hook 由 app.py 接到操作日志（记录登录成功/失败），没接时不记录。"""
+    def __init__(
+        self,
+        database: Database,
+        *,
+        features: Mapping[str, str] | None = None,
+        role_defaults: Mapping[str, Sequence[str]] | None = None,
+    ):
+        """绑定数据库实例；audit_hook 由 app.py 接到操作日志（记录登录成功/失败），没接时不记录。
+
+        ``features`` / ``role_defaults`` 是这个服务可分配的功能目录与各角色默认功能：
+        终端用模块级的 FEATURES / ROLE_DEFAULT_FEATURES；Hub / 云端没有产线执行类功能
+        （生产测试、老化、手动控制…），由 hub.features 传入自己的目录。
+        """
         self.db = database
         self.audit_hook: Callable[..., None] | None = None
+        # 登录前置检查（参数：IP、用户名），抛 HTTPException 即拒绝本次登录：
+        # 对公网开放的服务（云端汇总服务）用它做失败次数限流；终端与厂内 Hub 不设置
+        self.login_guard: Callable[[str, str], None] | None = None
         self._login_hints: tuple[float, list[dict[str, Any]]] | None = None  # (过期时刻, 提示列表)
+        self.features: dict[str, str] = dict(FEATURES if features is None else features)
+        self.role_defaults: dict[str, list[str]] = {
+            role: list(keys) for role, keys in (ROLE_DEFAULT_FEATURES if role_defaults is None else role_defaults).items()
+        }
 
     def record_login(self, username: str, success: bool, ip: str = "", role: str = "") -> None:
         """把一次登录尝试记进操作日志（不含密码）。"""
@@ -116,11 +140,17 @@ class AuthService:
                 detail={"ip": ip}, status_code=200 if success else 401, success=success,
             )
 
-    def initialize(self) -> None:
-        """写入默认账号（admin/operator，可用环境变量覆盖初始密码），并轮换会话签名密钥。"""
+    def initialize(self, only: Sequence[str] | None = None) -> None:
+        """写入默认账号（admin/operator，可用环境变量覆盖初始密码），并轮换会话签名密钥。
+
+        ``only`` 限定要创建的默认账号（用户名）；云端汇总服务只建 admin，不给公网留
+        一个带公开初始密码的 operator 账号。不传时与以前一样全部创建。
+        """
         now = utc_now()
         with self.db.transaction() as connection:
             for username, display_name, role, env_name, fallback in DEFAULT_ACCOUNTS:
+                if only is not None and username not in only:
+                    continue
                 password = os.getenv(env_name, fallback)
                 salt = secrets.token_hex(16)
                 connection.execute(
@@ -145,20 +175,23 @@ class AuthService:
         """输出给前端的用户信息（剔除口令哈希、盐、会话版本等敏感字段）。
 
         features 为生效功能列表：admin 恒为全部功能；其余角色取 users.features
-        （JSON 数组），未分配（NULL）时回退到角色默认功能。
+        （JSON 数组），未分配（NULL）时回退到角色默认功能。不在本服务功能目录里的键
+        （例如终端上分配的“生产测试”，拿到 Hub 上没有对应功能）直接忽略。
         """
         if row["role"] == "admin":
-            features = list(FEATURES)
+            features = list(self.features)
         elif row["features"]:
-            features = [key for key in json.loads(row["features"]) if key in FEATURES]
+            features = [key for key in json.loads(row["features"]) if key in self.features]
         else:
-            features = list(ROLE_DEFAULT_FEATURES.get(row["role"], []))
+            features = list(self.role_defaults.get(row["role"], []))
         return {
             "username": row["username"],
             "display_name": row["display_name"],
             "role": row["role"],
             "features": features,
             "enabled": bool(row["enabled"]),
+            # 能否删除：只有已停用的非内置账号可删（规则见 delete_user），账号页据此显示“删除”
+            "deletable": not row["enabled"] and row["username"] not in DEFAULT_USERNAMES,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -237,13 +270,28 @@ class AuthService:
         """账号列表（管理员按角色+用户名排序）。"""
         return [self._public_user(row) for row in self.db.all("SELECT * FROM users ORDER BY role, username")]
 
-    @staticmethod
-    def _validate_features(features: list[str]) -> list[str]:
+    def _validate_features(self, features: list[str]) -> list[str]:
         """校验功能分配列表：键必须在功能目录内；去重并保持目录顺序。"""
-        unknown = [key for key in features if key not in FEATURES]
+        unknown = [key for key in features if key not in self.features]
         if unknown:
             raise HTTPException(422, f"未知功能：{'、'.join(unknown)}")
-        return [key for key in FEATURES if key in features]
+        return [key for key in self.features if key in features]
+
+    @staticmethod
+    def _deleted_sessions(connection: Any) -> dict[str, int]:
+        """读取已删除账号的会话版本号记录（与调用方同一个连接、同一个事务）。"""
+        row = connection.execute("SELECT value_json FROM settings WHERE key = ?", (DELETED_SESSIONS_KEY,)).fetchone()
+        stored = json.loads(row["value_json"]) if row else {}
+        return dict(stored) if isinstance(stored, dict) else {}
+
+    @staticmethod
+    def _save_deleted_sessions(connection: Any, sessions: dict[str, int]) -> None:
+        """写回已删除账号的会话版本号记录。"""
+        connection.execute(
+            "INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            (DELETED_SESSIONS_KEY, json_dumps(sessions), utc_now()),
+        )
 
     def create_user(
         self,
@@ -270,12 +318,23 @@ class AuthService:
             raise HTTPException(409, "用户名已存在")
         stored_features = None if features is None or role == "admin" else json_dumps(self._validate_features(features))
         salt = secrets.token_hex(16)
+        password_hash = _password_hash(password, salt)  # 口令哈希较慢，算完再开写事务，别占着写锁
         now = utc_now()
-        self.db.execute(
-            "INSERT INTO users(username, display_name, role, features, password_salt, password_hash, enabled, "
-            "session_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)",
-            (username, display_name, role, stored_features, salt, _password_hash(password, salt), now, now),
-        )
+        with self.db.transaction() as connection:
+            # 这个用户名删过账号：新账号的会话版本号接着被删账号往下数（见 delete_user），
+            # 否则旧 Cookie 里的版本号恰好对得上，会借着重建的账号重新生效
+            deleted = self._deleted_sessions(connection)
+            previous = deleted.pop(username, None)
+            if previous is not None:
+                self._save_deleted_sessions(connection, deleted)
+            connection.execute(
+                "INSERT INTO users(username, display_name, role, features, password_salt, password_hash, enabled, "
+                "session_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                (
+                    username, display_name, role, stored_features, salt, password_hash,
+                    1 if previous is None else previous + 1, now, now,
+                ),
+            )
         row = self.db.one("SELECT * FROM users WHERE username = ?", (username,))
         return self._public_user(row)
 
@@ -317,6 +376,26 @@ class AuthService:
             )
         self._login_hints = None
         return self._public_user(self.db.one("SELECT * FROM users WHERE username = ?", (username,)))
+
+    def delete_user(self, username: str) -> None:
+        """删除账号：只能删已停用的（启用中的要先停用），内置默认账号只能停用、不能删。
+
+        默认账号缺失时每次启动都会按初始密码重建（见 initialize），删了也白删，还多出一个
+        带公开密码的账号。历史报告、运行记录与操作日志按用户名保存，不随账号删除；同名账号
+        可以再建，这里记下被删账号用过的会话版本号，重建时接着往下数，旧 Cookie 不会因此重新生效。
+        """
+        with self.db.transaction() as connection:
+            row = connection.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "用户不存在")
+            if row["enabled"]:
+                raise HTTPException(422, "启用中的账号不能删除，请先停用")
+            if username in DEFAULT_USERNAMES:
+                raise HTTPException(422, "内置默认账号不能删除，只能停用")
+            connection.execute("DELETE FROM users WHERE username = ?", (username,))
+            deleted = self._deleted_sessions(connection)
+            deleted[username] = max(int(row["session_version"]), deleted.get(username, 0))
+            self._save_deleted_sessions(connection, deleted)
 
     def reset_password(self, username: str, new_password: str) -> None:
         """管理员重置他人密码：无需旧密码，重置后该用户所有会话失效。"""
@@ -408,6 +487,8 @@ def create_auth_router(service: AuthService) -> APIRouter:
     def login(payload: LoginPayload, request: Request, response: Response) -> dict[str, Any]:
         """登录：校验口令后签发会话 Cookie；失败统一返回 401，不区分用户不存在或密码错误。"""
         ip = request.client[0] if request.client else ""
+        if service.login_guard is not None:
+            service.login_guard(ip, payload.username.strip())
         user = service.authenticate(payload.username, payload.password)
         if user is None:
             service.record_login(payload.username.strip(), False, ip)
@@ -452,8 +533,8 @@ def create_auth_router(service: AuthService) -> APIRouter:
     def features() -> dict[str, Any]:
         """可分配功能目录与各角色默认功能（账号权限页的功能勾选项数据源）。"""
         return {
-            "features": [{"key": key, "label": label} for key, label in FEATURES.items()],
-            "role_defaults": ROLE_DEFAULT_FEATURES,
+            "features": [{"key": key, "label": label} for key, label in service.features.items()],
+            "role_defaults": service.role_defaults,
         }
 
     @router.post("/users", status_code=201)
@@ -476,5 +557,11 @@ def create_auth_router(service: AuthService) -> APIRouter:
         """重置指定账号密码（管理员）；会话版本递增使该用户旧会话立即失效。"""
         service.reset_password(username, payload.password)
         return {"message": "密码已重置，该用户需要重新登录"}
+
+    @router.delete("/users/{username}")
+    def delete_user(username: str) -> dict[str, Any]:
+        """删除已停用的账号（管理员）：启用中的要先停用，内置默认账号只能停用。"""
+        service.delete_user(username)
+        return {"message": "账号已删除", "username": username}
 
     return router

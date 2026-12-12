@@ -14,6 +14,10 @@
 *.example text eol=lf
 *.spec text eol=lf
 *.bat text eol=crlf
+# 容器镜像的文件在 Linux 上构建：CRLF 会让 Dockerfile 指令和排除规则匹配出错
+Dockerfile text eol=lf
+Dockerfile.dockerignore text eol=lf
+docker-compose*.yml text eol=lf
 *.png binary
 *.jpg binary
 *.jpeg binary

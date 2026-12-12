@@ -18,7 +18,7 @@ from typing import Any, Iterator
 from . import config
 from .compiler import DEFAULT_SCRIPT, compile_script
 from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
-from .utils import json_dumps, utc_now
+from .utils import json_dumps, new_id, utc_now
 
 
 def merge_protocol_config(defaults: dict[str, Any], stored: dict[str, Any]) -> dict[str, Any]:
@@ -49,6 +49,7 @@ def merge_protocol_config(defaults: dict[str, Any], stored: dict[str, Any]) -> d
 #   aging_jobs      老化任务（流程快照 + 老化参数：循环间隔、时长、失败处理等）
 #   aging_channels  老化任务的通道（SN、流程选择快照、通讯项映射、状态、轮次统计、监控变量统计）
 #   aging_cycles    老化逐轮记录（每通道每轮一条：状态、耗时、监控变量数值；失败轮次含测试项明细）
+#   scan_events     扫码预检记录（每次扫码的放行 / 拦截结果与原因；批量上传主数据服务端，终端只留最近 90 天）
 #   audit_logs      操作日志（谁在什么时候做了什么：登录、配置变更、启停老化、删除报告…）
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS products (
@@ -66,9 +67,17 @@ CREATE TABLE IF NOT EXISTS scripts (
     version INTEGER NOT NULL DEFAULT 1,
     enabled INTEGER NOT NULL DEFAULT 1,
     definition_json TEXT NOT NULL,
+    -- 顶层测试项/节点数：流程列表接口只发摘要（不带 definition_json），流程库显示“N 项”用它
+    step_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    deleted_at TEXT
+    deleted_at TEXT,
+    -- 主数据同步：uid 是跨终端稳定标识；hub_revision 是最后一次从 Hub 应用的 revision；
+    -- sync_state 为 local（从未同步）/pending（有改动待推送）/synced/conflict
+    uid TEXT,
+    hub_revision INTEGER NOT NULL DEFAULT 0,
+    sync_state TEXT NOT NULL DEFAULT 'local',
+    content_hash TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS mes_products (
@@ -82,7 +91,11 @@ CREATE TABLE IF NOT EXISTS mes_products (
     sync_mode TEXT NOT NULL DEFAULT '',
     synced_at TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    -- 主数据同步：从 Hub 应用的行保持 source='local'（可继续编辑）、sync_mode='hub'；
+    -- hub_revision 是并发基线，sync_state 含义同 scripts
+    hub_revision INTEGER NOT NULL DEFAULT 0,
+    sync_state TEXT NOT NULL DEFAULT 'local'
 );
 
 CREATE TABLE IF NOT EXISTS mes_stations (
@@ -97,7 +110,9 @@ CREATE TABLE IF NOT EXISTS mes_stations (
     sync_mode TEXT NOT NULL DEFAULT '',
     synced_at TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    hub_revision INTEGER NOT NULL DEFAULT 0,
+    sync_state TEXT NOT NULL DEFAULT 'local'
 );
 
 -- 通讯项：内置项的名字就是协议类型（serial、can…）；自定义通讯项（如 serial_2）由 protocol
@@ -214,6 +229,9 @@ CREATE TABLE IF NOT EXISTS reports (
     script_id INTEGER,
     status TEXT NOT NULL CHECK(status IN ('PASS', 'FAIL')),
     summary_json TEXT NOT NULL,
+    -- 失败测试项的名字（JSON 数组，同名重复出现按原样保留）：看板的失败项排行只读这个小字段，
+    -- 不用把每份十几 KB 的 report_json 拖出来逐份解析（看板每次进生产页都要调）
+    fail_names_json TEXT NOT NULL DEFAULT '',
     report_json TEXT NOT NULL,
     started_at TEXT NOT NULL,
     finished_at TEXT NOT NULL,
@@ -233,7 +251,8 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE INDEX IF NOT EXISTS idx_reports_finished ON reports(finished_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reports_mes ON reports(mes_status);
 CREATE INDEX IF NOT EXISTS idx_reports_sn ON reports(sn);
--- idx_reports_sn_script（sn, script_id）在 initialize() 的补列迁移之后创建：老库的 reports 起初没有 script_id 列
+-- idx_reports_sn_script（sn, script_id）与 idx_reports_deleted_finished（看板统计用）在 initialize()
+-- 的补列迁移之后创建：老库的 reports 起初没有 script_id / deleted_at 列
 
 CREATE TABLE IF NOT EXISTS mes_upload_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -361,6 +380,27 @@ CREATE INDEX IF NOT EXISTS idx_aging_cycles_ch ON aging_cycles(job_id, channel_n
 CREATE INDEX IF NOT EXISTS idx_aging_cycles_sn ON aging_cycles(sn, id);
 
 -- 操作日志：登录、配置变更、流程/通讯项维护、老化启停、报告删除等关键操作留痕（只增不改）
+-- 扫码预检留痕：主数据服务端据此统计拦截率与拦截原因分布。只增不改，按 id 游标批量上传，
+-- 上传之后仍在终端保留一段时间（maintenance 按 SCAN_KEEP_DAYS 清理）
+CREATE TABLE IF NOT EXISTS scan_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sn TEXT NOT NULL,
+    product_model TEXT NOT NULL DEFAULT '',
+    -- 流程的稳定标识与名称：流程之后被改名 / 删除也不影响历史记录归到哪个流程
+    flow_uid TEXT NOT NULL DEFAULT '',
+    script_name TEXT NOT NULL DEFAULT '',
+    station TEXT NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    can_start INTEGER NOT NULL,
+    -- 拦截原因：ok / binding（SN 已绑定别的型号）/ passed（已合格）/ max_attempts（复测次数用完）/
+    -- busy（工位在测）/ debug_busy（工位被单步调试占用）/ sn_busy（SN 在别的工位测试）/
+    -- resource（串口等被老化、手动控制占用）/ parallel（达到并行上限）
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_scan_events_time ON scan_events(created_at);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,
@@ -375,6 +415,132 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(created_at DESC);
+
+-- 设备身份：首次启用主数据同步时生成，之后不变（Hub 侧按 token 绑定它，防止 token 被复制到多台机器）
+CREATE TABLE IF NOT EXISTS device_profile (
+    device_id TEXT PRIMARY KEY,
+    station_code TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+-- 同步发件箱：所有需要上行的数据先与业务写入同事务入队，后台线程负责推送与重试
+--   kind：master.flow / master.product / master.station / run / report.state / aging.cycle
+--   主数据小载荷放 payload_json；运行包等大载荷写文件后用 payload_path 引用
+--   claimed_at：已被发送线程领取但尚未确认；部分唯一索引只约束未领取的待发行，
+--   这样发送期间的新改动可以再排一行，不会被误确认
+CREATE TABLE IF NOT EXISTS sync_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    entity_key TEXT NOT NULL,
+    op TEXT NOT NULL DEFAULT 'upsert',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    payload_path TEXT,
+    -- 依赖的另一条待发记录（目前用于报告状态：必须等对应的运行包先送达）
+    depends_on TEXT,
+    base_revision INTEGER NOT NULL DEFAULT 0,
+    edit_seq INTEGER NOT NULL DEFAULT 1,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    claimed_at TEXT,
+    acked_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_outbox_pending
+ON sync_outbox(kind, entity_key) WHERE acked_at IS NULL AND claimed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_due
+ON sync_outbox(acked_at, next_attempt_at, id);
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_acked
+ON sync_outbox(acked_at) WHERE acked_at IS NOT NULL;
+
+-- 同步状态：master_cursor（已应用的主数据 revision）、last_success_at、last_error、
+-- audit_cursor（审计日志补传游标）等，键值均为 JSON
+CREATE TABLE IF NOT EXISTS sync_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);
+
+-- 冲突：推送/拉取发现本地待发改动与 Hub 版本不一致时保存双方载荷，页面人工处理
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity TEXT NOT NULL,
+    entity_key TEXT NOT NULL,
+    local_json TEXT NOT NULL DEFAULT '{}',
+    remote_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    resolution TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_open ON sync_conflicts(resolved_at, id);
+
+-- 应用远端变更失败（例如流程引用的通讯项无法自动创建）：保留原始载荷供页面重试
+CREATE TABLE IF NOT EXISTS sync_errors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity TEXT NOT NULL,
+    entity_key TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_errors_open ON sync_errors(resolved_at, id);
+
+-- 主服务端下发、还没落到本机固件仓的固件变更（一条固件最多一行）：下载 / 校验 / 登记失败时留在这里按退避重试，
+-- 不阻塞后面的主数据变更
+CREATE TABLE IF NOT EXISTS sync_firmware (
+    name TEXT PRIMARY KEY,
+    op TEXT NOT NULL DEFAULT 'upsert',
+    revision INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- 等固件到位的流程变更：引用了还在下载 / 重试的固件（needs_json），先记在这里，固件到位后再应用——
+-- 流程不会因为固件还没下完而被停用，也不会拿着旧固件去跑新流程。同一个流程只留最新的一条
+CREATE TABLE IF NOT EXISTS sync_waiting (
+    entity TEXT NOT NULL,
+    entity_key TEXT NOT NULL,
+    op TEXT NOT NULL DEFAULT 'upsert',
+    revision INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    needs_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (entity, entity_key)
+);
+
+-- 维修登记（主服务端上登记，随主数据变更下发，本机只读）
+CREATE TABLE IF NOT EXISTS repair_records (
+    id INTEGER PRIMARY KEY,
+    sn TEXT NOT NULL,
+    product_model TEXT NOT NULL DEFAULT '',
+    station_code TEXT NOT NULL DEFAULT '',
+    flow_uid TEXT NOT NULL DEFAULT '',
+    report_no TEXT NOT NULL DEFAULT '',
+    defect_code TEXT NOT NULL DEFAULT '',
+    phenomenon TEXT NOT NULL DEFAULT '',
+    cause TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    parts TEXT NOT NULL DEFAULT '',
+    operator TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT '',
+    minutes INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_repair_records_sn ON repair_records(sn);
 """
 
 # MES 默认配置：报告上传（endpoint/映射模板）+ 主数据同步（master_data 段）。
@@ -470,6 +636,9 @@ CREATE TABLE reports_rebuilt (
     script_version INTEGER NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('PASS', 'FAIL')),
     summary_json TEXT NOT NULL,
+    -- 失败测试项的名字（JSON 数组，同名重复出现按原样保留）：看板的失败项排行只读这个小字段，
+    -- 不用把每份十几 KB 的 report_json 拖出来逐份解析（看板每次进生产页都要调）
+    fail_names_json TEXT NOT NULL DEFAULT '',
     report_json TEXT NOT NULL,
     started_at TEXT NOT NULL,
     finished_at TEXT NOT NULL,
@@ -483,7 +652,7 @@ CREATE TABLE reports_rebuilt (
 );
 INSERT INTO reports_rebuilt
     SELECT id, report_no, sn, run_id, product_model, station, operator, script_name, script_version,
-           status, summary_json, report_json, started_at, finished_at, duration_ms,
+           status, summary_json, '', report_json, started_at, finished_at, duration_ms,
            mes_status, mes_attempts, mes_response, uploaded_at
     FROM reports;
 DROP TABLE reports;
@@ -617,6 +786,9 @@ class Database:
             for name in ("deleted_at", "deleted_by"):
                 if name not in report_columns:
                     connection.execute(f"ALTER TABLE reports ADD COLUMN {name} TEXT")
+            # 失败项排行用的小字段：老库报告没有它，排行按需解析 report_json 后回填（见 app._fail_ranking）
+            if "fail_names_json" not in report_columns:
+                connection.execute("ALTER TABLE reports ADD COLUMN fail_names_json TEXT NOT NULL DEFAULT ''")
             # reports 补 script_id：合格 / 复测按「SN + 流程」判定，报告要能稳定归到流程上。
             # 老数据从 test_runs.script_id 回填（同一次运行写入的就是它；快照里没有流程 ID 的老报告留空，
             # 不计入任何流程）。回填每次启动都做：列存在但仍有 NULL（升级后跑过旧版本、异常中断等）也能补上；
@@ -631,6 +803,13 @@ class Database:
                 ")"
             )
             connection.execute("CREATE INDEX IF NOT EXISTS idx_reports_sn_script ON reports(sn, script_id)")
+            # 看板统计专用覆盖索引：累计/今日的 COUNT/SUM（deleted_at IS NULL [AND finished_at BETWEEN]）
+            # 与失败项排行（deleted_at IS NULL AND status='FAIL' AND finished_at>=?）都走它，不扫全表。
+            # 三列的顺序是验证过的：两列版 (deleted_at, status) 会被规划器拿去跑今日统计（要回表读
+            # finished_at），反而更慢。放在补列之后：老库的 reports 起初没有 deleted_at 列
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_reports_deleted_finished ON reports(deleted_at, finished_at, status)"
+            )
             # scripts 为工站绑定补 station_code 列；删除功能补 deleted_at 列（删除即隐藏，
             # 历史运行/报告引用的脚本 id 仍指向这一行，快照保证可复现）
             script_columns = {
@@ -640,6 +819,30 @@ class Database:
                 connection.execute("ALTER TABLE scripts ADD COLUMN station_code TEXT NOT NULL DEFAULT ''")
             if "deleted_at" not in script_columns:
                 connection.execute("ALTER TABLE scripts ADD COLUMN deleted_at TEXT")
+            # 主数据同步：uid 是跨终端稳定标识；hub_revision 是最后一次应用的 Hub revision；
+            # sync_state 为 local/pending/synced/conflict；content_hash 用于推送时的内容一致性判断
+            for name, definition in {
+                "uid": "TEXT",
+                "hub_revision": "INTEGER NOT NULL DEFAULT 0",
+                "sync_state": "TEXT NOT NULL DEFAULT 'local'",
+                "content_hash": "TEXT NOT NULL DEFAULT ''",
+                # 列表接口的摘要字段：顶层测试项/节点数（流程库显示“N 项”）
+                "step_count": "INTEGER NOT NULL DEFAULT 0",
+            }.items():
+                if name not in script_columns:
+                    connection.execute(f"ALTER TABLE scripts ADD COLUMN {name} {definition}")
+            # 老流程补 uid（逐行生成，避免随机碰撞导致唯一索引建不出来）
+            for row in connection.execute("SELECT id FROM scripts WHERE uid IS NULL OR uid = ''").fetchall():
+                connection.execute("UPDATE scripts SET uid = ? WHERE id = ?", (new_id("flow"), row["id"]))
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_scripts_uid ON scripts(uid) WHERE uid IS NOT NULL"
+            )
+            # sync_outbox 补 depends_on：报告状态要等对应的运行包先发出去
+            outbox_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(sync_outbox)").fetchall()
+            }
+            if outbox_columns and "depends_on" not in outbox_columns:
+                connection.execute("ALTER TABLE sync_outbox ADD COLUMN depends_on TEXT")
             # test_runs 为单步调试补 debug 列（调试运行不生成报告、不计入复测次数）
             run_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(test_runs)").fetchall()
@@ -673,10 +876,15 @@ class Database:
                     connection.execute(f"ALTER TABLE aging_channels ADD COLUMN {name} {definition}")
             # mes_products / mes_stations 补 sync_mode 列：记录每行来自哪种主数据模式（simulator/http），
             # 关闭模拟数据时按它清掉模拟器同步的行（老数据空值按“当前模式”兜底，见 MESMasterData）
+            # 以及主数据同步的 hub_revision / sync_state（从 Hub 应用的行 sync_mode='hub'、source 仍为 local）
             for table in ("mes_products", "mes_stations"):
                 columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
                 if "sync_mode" not in columns:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN sync_mode TEXT NOT NULL DEFAULT ''")
+                if "hub_revision" not in columns:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN hub_revision INTEGER NOT NULL DEFAULT 0")
+                if "sync_state" not in columns:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN sync_state TEXT NOT NULL DEFAULT 'local'")
             # mes_products 补 description：产品是全系统主索引实体（code 即产品型号），说明随实体存放
             product_columns = {row["name"] for row in connection.execute("PRAGMA table_info(mes_products)").fetchall()}
             if "description" not in product_columns:
@@ -794,9 +1002,29 @@ class Database:
             if connection.execute("SELECT COUNT(*) FROM scripts").fetchone()[0] == 0:
                 definition = compile_script(DEFAULT_SCRIPT)
                 connection.execute(
-                    "INSERT INTO scripts(name, product_model, definition_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (definition["name"], definition["product_model"], json_dumps(definition), now, now),
+                    "INSERT INTO scripts(uid, name, product_model, definition_json, step_count, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        new_id("flow"), definition["name"], definition["product_model"], json_dumps(definition),
+                        len(definition.get("steps") or []), now, now,
+                    ),
                 )
+            # 流程补 step_count（顶层测试项/节点数）：只处理还是 0 的行——列刚补上的老库、
+            # 以及绕过接口直接写库的流程（脚本注入等）；解析失败的行留 0，下次启动再试
+            stale_rows = connection.execute(
+                "SELECT id, definition_json FROM scripts WHERE step_count = 0"
+            ).fetchall()
+            backfill = []
+            for row in stale_rows:
+                try:
+                    parsed = json.loads(row["definition_json"])
+                except ValueError:
+                    continue
+                count = len(parsed.get("steps") or []) if isinstance(parsed, dict) else 0
+                if count:
+                    backfill.append((count, row["id"]))
+            if backfill:
+                connection.executemany("UPDATE scripts SET step_count = ? WHERE id = ?", backfill)
         from .auth import AuthService
 
         # 初始化账号体系（默认 admin/operator 账号与登录密钥）；局部导入避免循环依赖

@@ -75,6 +75,7 @@ ACTION_LABELS: dict[tuple[str, str], str] = {
     ("PUT", "/api/auth/users/{username}/features"): "分配功能权限",
     ("PUT", "/api/auth/users/{username}/enabled"): "启用/停用账号",
     ("PUT", "/api/auth/users/{username}/password"): "重置密码",
+    ("DELETE", "/api/auth/users/{username}"): "删除账号",
     ("POST", "/api/auth/password"): "修改密码",
     ("POST", "/api/backup"): "创建备份",
     ("DELETE", "/api/backup/{name}"): "删除备份",
@@ -107,6 +108,11 @@ class AuditLog:
 
     def template_of(self, scope: dict[str, Any]) -> str:
         """请求对应的路由模板；找不到（404 等）时退回原始路径。"""
+        # 匹配到的路由对象最准：include_router 挂进来的路由（/api/auth/*）在 attach 时还没展开、
+        # 不在登记表里，只查登记表会把“启用/停用账号”“重置密码”这类操作记成原始路径
+        route_path = getattr(scope.get("route"), "path", "")
+        if route_path:
+            return route_path
         endpoint = scope.get("endpoint")
         template = self._templates.get(id(endpoint))
         if template:
