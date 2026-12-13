@@ -169,16 +169,40 @@ def _text(value: Any) -> str:
     return str(value)
 
 
-def _sleep(seconds: float, cancel: Callable[[], bool] | None = None) -> None:
-    """可中断的延时：分段睡，每段之间检查取消（老化通道停止时不必等 sleep 睡完）。"""
+def _sleep(
+    seconds: float,
+    cancel: Callable[[], bool] | None = None,
+    abort: Callable[[], None] | None = None,
+) -> None:
+    """可中断的延时：分段睡，每段之间检查取消（老化通道停止时不必等 sleep 睡完）。
+
+    abort（可选）为调试中止检查：命中时自己抛 DebugAborted（单步调试「中止」
+    要立即打断长 sleep，而不是等睡完到测试项边界才停）。
+    """
     deadline = time.monotonic() + seconds
     while True:
+        if abort is not None:
+            abort()
         if cancel is not None and cancel():
             raise RunCancelled("执行已被停止")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
         time.sleep(min(0.2, remaining))
+
+
+def _debug_abort_guard(session: _DebugSession) -> Callable[[], None]:
+    """调试中止检查回调：命中 session.aborted 就抛 DebugAborted。
+
+    传给 _execute_actions / _sleep，让「中止」在动作边界与 sleep 分段之间生效，
+    而不是非要等当前测试项整个跑完（2 分钟的观测项里点中止要立刻停）。
+    """
+
+    def check() -> None:
+        if session.aborted:
+            raise DebugAborted("调试已手动中止")
+
+    return check
 
 
 #: 单条打印文本的保存上限：超长响应只保留开头，避免整段数据写进数据库和调试面板
@@ -542,8 +566,9 @@ class TestExecutor:
         这时受理的命令会被随后的清事件弄丢。上一条命令还没被执行线程取走时同样不受理：
         会话里只放得下一条命令，这时受理等于让后到的把先到的覆盖掉，接口说“已受理”的那条不会被执行。
 
-        only/from 直接执行模式没有暂停点：stop 不再等暂停，直接置 aborted，由执行线程在下一个
-        测试项边界抛 DebugAborted 退出（当前正在执行的动作会先跑完）。
+        运行中（不在暂停点）的 stop 随时受理：直接置 aborted，执行线程在动作边界与 sleep 分段之间
+        抛 DebugAborted 立即退出（当前这一步设备通讯阻塞时等它返回/超时后退出）。
+        暂停中的 stop 走检查点路径（上面 paused 分支），同样会中止。
         """
         direct_stop = False
         with self._debug_lock:
@@ -556,26 +581,13 @@ class TestExecutor:
                 session.command = command
                 session.event.set()
                 return True
-            if command == "stop" and session.start_mode in {"only", "from"} and not session.aborted:
+            if command == "stop" and not session.aborted:
                 session.aborted = True
                 direct_stop = True
         if direct_stop:
             self._abort_interactions(run_id)
             return True
-        # 不在断点上：流程可能正停在人工确认/输入弹窗里等员工——中止对它同样生效（按终止唤醒弹窗），
-        # 否则关掉调试窗口后这次运行既中止不了、又占着工位
-        if command == "stop" and self._interaction_waiting(run_id):
-            self._abort_interactions(run_id)
-            return True
         return False
-
-    def _interaction_waiting(self, run_id: str) -> bool:
-        """某次运行是否有员工还没处理的人工交互弹窗。"""
-        with self._interaction_lock:
-            return any(
-                not interaction.closed and interaction.request["run_id"] == run_id
-                for interaction in self.interactions.values()
-            )
 
     def debug_state(self, run_id: str) -> dict[str, Any] | None:
         """调试状态（暂停位置/模式/断点/最近一次变量快照/打印输出）；非调试运行返回 None。
@@ -1030,6 +1042,7 @@ class TestExecutor:
         attempt: int = 1,
         cancel: Callable[[], bool] | None = None,
         timing: dict[str, int] | None = None,
+        abort: Callable[[], None] | None = None,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         """顺序执行一个测试项的全部动作，返回（最后值, 期望值, 断言明细）。
 
@@ -1039,6 +1052,8 @@ class TestExecutor:
         就写入列表，所以后面的断言失败时，之前打印的内容仍然保留。
         cancel（可选）返回 True 时在每个动作前和 sleep 的分段之间抛 RunCancelled：
         老化通道靠它及时响应停止命令；生产测试不传，行为不变。
+        abort（可选）为调试中止检查（自己抛 DebugAborted），检查点与 cancel 相同：
+        单步调试「中止」靠它立即打断长 sleep/多动作测试项，不用等测试项跑完。
         timing（可选）为调用方提供的计时字典：confirm/input 动作等员工操作的耗时
         累计进 timing["paused_ms"]，不计入测试项 timeout_ms 预算（员工操作不该判设备超时）。
         """
@@ -1050,6 +1065,8 @@ class TestExecutor:
         paused_ms = 0
         output = prints if prints is not None else []
         for action in step["actions"]:
+            if abort is not None:
+                abort()
             if cancel is not None and cancel():
                 raise RunCancelled("执行已被停止")
             elapsed_ms = (time.monotonic() - started) * 1000 - paused_ms
@@ -1066,14 +1083,14 @@ class TestExecutor:
                 duration_ms = int(action["duration_ms"])
                 if duration_ms > remaining_ms:
                     # sleep 不得超出测试项时限：睡到时限即按超时失败
-                    _sleep(remaining_ms / 1000, cancel)
+                    _sleep(remaining_ms / 1000, cancel, abort)
                     raise StepFailure(
                         f"测试项超过 {step['timeout_ms']} ms 超时限制（sleep {duration_ms} ms）",
                         actual=last_value,
                         expected=last_expected,
                         assertions=assertions,
                     )
-                _sleep(duration_ms / 1000, cancel)
+                _sleep(duration_ms / 1000, cancel, abort)
                 continue
             if action_type in {"confirm", "input", "camera_view"}:
                 # 人工交互：登记弹窗 → 阻塞等员工确认/输入/看画面确认。等待时长不占测试项时限（从预算里扣除），
@@ -1275,6 +1292,28 @@ class TestExecutor:
                 "UPDATE test_runs SET error = ? WHERE id = ?",
                 ("操作员终止了测试", run_id),
             )
+        except DebugAborted:
+            # 单步调试被手动中止（测试项边界或动作中途）：正在执行的项按中止落库，
+            # 后面没轮到的项注明未执行；调试运行不生成报告、不计复测，整体不用报告状态
+            now = utc_now()
+            self.db.execute(
+                "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
+                "WHERE run_id = ? AND status = 'RUNNING' AND skipped = 0",
+                ("调试已手动中止（当前测试项被立即停止）", now, run_id),
+            )
+            self.db.execute(
+                "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
+                "WHERE run_id = ? AND status = 'PENDING' AND skipped = 0",
+                ("调试中止，本项未执行", now, run_id),
+            )
+            self.db.execute(
+                "UPDATE control_events SET status = 'INTERRUPTED', finished_at = ? WHERE run_id = ? AND status = 'RUNNING'",
+                (now, run_id),
+            )
+            self.db.execute(
+                "UPDATE test_runs SET error = ? WHERE id = ?",
+                ("调试已手动中止", run_id),
+            )
         except Exception as exc:
             now = utc_now()
             self.db.execute(
@@ -1369,9 +1408,12 @@ class TestExecutor:
                 raise RuntimeError(f"调试目标测试项 {session.target} 不在流程里")
         only_done = False
         stop_remaining = False
+        # 调试中止检查：传进动作执行里，让「中止」在动作边界与 sleep 分段之间立即生效
+        abort_guard = _debug_abort_guard(session) if session is not None else None
         for index, step in enumerate(script["steps"]):
             if session is not None and session.aborted:
-                # 直接执行模式下点了「中止」：在测试项边界退出（当前动作会先跑完）
+                # 中止后的兜底检查：动作中途由 abort 守卫（_execute_actions/_sleep）抛 DebugAborted，
+                # 这里兜住「上一项刚结束、下一项还没开始」的边界，直接退出
                 raise DebugAborted("调试已手动中止")
             if session is not None and debug_mode == "only" and (only_done or step["id"] != session.target):
                 self._mark_debug_skipped(run_id, step, "未执行（调试：只执行选中的测试项）")
@@ -1432,7 +1474,7 @@ class TestExecutor:
                 try:
                     actual, expected, assertions = self._execute_actions(
                         step, context, protocols, flashers, self._flash_progress(run_id, step["id"]), step["id"],
-                        prints=item_prints, attempt=attempt, timing=timing,
+                        prints=item_prints, attempt=attempt, timing=timing, abort=abort_guard,
                     )
                     final_status = "PASS"
                     final_message = "测试通过"

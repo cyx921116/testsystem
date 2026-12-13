@@ -631,9 +631,10 @@ function openPicker(spec: CarveraParamSpec) {
         <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ firmware: token })" />
       </span>
       <datalist id="pilot-firmware-options">
-        <option v-for="item in firmware" :key="item.name" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }}</option>
+        <option v-for="item in firmware" :key="item.id" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 当前版本</option>
+        <option v-for="item in firmware.filter((entry) => !entry.active)" :key="item.id" :value="`${item.name}@${item.version}`">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 钉住此历史版本</option>
       </datalist>
-      <small class="pilot-field-hint">候选来自“固件烧录”页面登记的固件仓；也可填 ${变量} 在运行时解析。</small>
+      <small class="pilot-field-hint">裸固件名 = 一直烧当前版本（登记新版本自动跟上）；要锁死某版就选「钉住此历史版本」（存成 名称@版本）。候选来自“固件烧录”页的固件仓；也可填 ${变量} 在运行时解析。</small>
     </label>
     <label class="pilot-field">
       <span>烧录通道（可选）</span>
