@@ -13,6 +13,7 @@ import type { HubSyncStatus, SyncConflict, SyncError } from "../lib/types";
 import { session } from "../stores/session";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
+import PasswordInput from "../components/PasswordInput.vue";
 
 const status = ref<HubSyncStatus | null>(null);
 const conflicts = ref<SyncConflict[]>([]);
@@ -437,15 +438,17 @@ onBeforeUnmount(() => {
             <div class="field">
               <label for="hub-enabled">启用同步</label>
               <label class="toggle-row" for="hub-enabled">
-                <input id="hub-enabled" v-model="form.enabled" type="checkbox" :disabled="!isAdmin || managedKeys.has('enabled')" />
                 <span>{{ form.enabled ? "已启用" : "未启用" }}</span>
+                <input id="hub-enabled" v-model="form.enabled" type="checkbox" :disabled="!isAdmin || managedKeys.has('enabled')" />
+                <i />
               </label>
             </div>
             <div class="field">
               <label for="hub-discovery">自动查找主服务端</label>
               <label class="toggle-row" for="hub-discovery">
-                <input id="hub-discovery" v-model="form.discovery" type="checkbox" :disabled="!isAdmin || managedKeys.has('discovery')" />
                 <span>{{ form.discovery ? "已开启" : "已关闭" }}</span>
+                <input id="hub-discovery" v-model="form.discovery" type="checkbox" :disabled="!isAdmin || managedKeys.has('discovery')" />
+                <i />
               </label>
               <small>没填地址、或填的地址连不上 5 分钟后，在局域网里找，找到后自动填上地址<template v-if="managedKeys.has('discovery_port')">；查找端口由配置文件管理</template></small>
             </div>
@@ -462,10 +465,9 @@ onBeforeUnmount(() => {
             </div>
             <div class="field">
               <label for="hub-enroll-code">接入码</label>
-              <input
+              <PasswordInput
                 id="hub-enroll-code"
                 v-model="form.enroll_code"
-                type="password"
                 autocomplete="off"
                 maxlength="200"
                 :placeholder="status?.config.has_enroll_code ? '已设置，留空表示不修改' : '向主服务端管理员索取；开放接入时不用填'"
@@ -488,8 +490,9 @@ onBeforeUnmount(() => {
             </div>
             <div class="field">
               <label class="toggle-row" for="hub-tls">
-                <input id="hub-tls" v-model="form.verify_tls" type="checkbox" :disabled="!isAdmin" />
                 <span>校验 HTTPS 证书</span>
+                <input id="hub-tls" v-model="form.verify_tls" type="checkbox" :disabled="!isAdmin" />
+                <i />
               </label>
             </div>
             <div class="field">
@@ -506,10 +509,9 @@ onBeforeUnmount(() => {
             <div class="config-grid">
               <div class="field span-2">
                 <label for="hub-token">设备 token</label>
-                <input
+                <PasswordInput
                   id="hub-token"
                   v-model="form.token"
-                  type="password"
                   autocomplete="off"
                   :placeholder="status?.config.has_token ? '已设置，留空表示不修改' : '粘贴主服务端「终端管理」里生成的 token'"
                   :disabled="!isAdmin"
