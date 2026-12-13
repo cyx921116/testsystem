@@ -1,0 +1,440 @@
+/**
+ * Carvera 连接共享仓库（模块级单例）：手动控制页与设备诊断页共用。
+ *
+ * 后端的 Carvera 手动会话（/api/manual/carvera/*）同一时间只有一个，两个页面共享
+ * 同一个连接与 2 秒状态/诊断轮询：在「手动控制 ↔ 设备诊断」之间切换不断开，
+ * 离开这两个页面（路由离开守卫）或刷新/关闭标签页（pagehide beacon）才释放连接，
+ * 串口/USB 设备不会被页面占着没人管。
+ */
+import { computed, ref, watch } from "vue";
+import { api, ApiError } from "../lib/api";
+import type { CarveraConnection, CarveraDiscoveredDevice, CarveraSerialPort, ProtocolInfo } from "../lib/types";
+import { router } from "../router";
+
+const CONNECT_API = "/api/manual/carvera";
+/** 上次使用的连接参数记在本机浏览器里，下次进页面直接带出 */
+const SETTINGS_KEY = "pilot.manual.carvera.connection";
+export const baudrates = [9600, 19200, 38400, 57600, 115200, 230400, 250000, 500000, 1000000];
+
+export type CarveraTransport = "serial" | "usb" | "tcp";
+export const transports: [CarveraTransport, string][] = [["serial", "串口"], ["usb", "USB"], ["tcp", "WiFi"]];
+
+// ---------- 连接表单 ----------
+export const selectedProduct = ref("");
+export const transport = ref<CarveraTransport>("serial");
+export const ports = ref<CarveraSerialPort[]>([]);
+export const portsLoading = ref(false);
+export const portsMessage = ref("");
+export const selectedPort = ref("");
+/** 自动识别到的 MakeraZ1 串口（为空表示没识别到）：下拉默认选「自动识别」，连接时后端也会再识别一次 */
+export const detectedPort = ref("");
+/** 名字含 Makera 的 USB 设备（不是串口，如整机的 MakeraZ1 (USB)/WinUSB）：用于解释“为什么没有串口” */
+export const usbDevices = ref<{ name: string; device_id: string; service: string }[]>([]);
+export const baudrate = ref(115200);
+export const wifiHost = ref("");
+export const wifiPort = ref(2222);
+export const devices = ref<CarveraDiscoveredDevice[]>([]);
+export const scanning = ref(false);
+export const scanMessage = ref("");
+export const connection = ref<CarveraConnection>({ connected: false });
+export const connecting = ref(false);
+export const connError = ref("");
+
+// ---------- 设备状态与诊断（连接后每 2 秒轮询） ----------
+export const status = ref<any>(null);
+export const statusError = ref("");
+export const updatedAt = ref("");
+export const diag = ref<any>(null);
+export const diagError = ref("");
+export const diagUpdatedAt = ref("");
+
+export const connected = computed(() => connection.value.connected);
+/** 记住的串口这次没检测到（设备没插/换了口）：下拉里保留它并标注，不悄悄改选别的口 */
+export const portMissing = computed(() => Boolean(selectedPort.value) && !ports.value.some((item) => item.device === selectedPort.value));
+/** 串口留空 = 自动识别 MakeraZ1（后端解析；识别不到会给出带串口列表的报错），所以不再要求必须选具体口 */
+export const canConnect = computed(() => !connecting.value
+  && (transport.value === "usb" ? true : transport.value === "serial" ? true : Boolean(wifiHost.value.trim())));
+
+export const connectionLabel = computed(() => {
+  const state = connection.value;
+  if (!state.connected) return "";
+  if (state.transport === "serial") return `串口 ${state.port} @ ${state.baudrate}`;
+  if (state.transport === "usb") return `USB MakeraZ1（${state.port ? state.port : "VID 303A:4002"}）`;
+  if (state.transport === "tcp") return `WiFi ${state.host}:${state.tcp_port}`;
+  return "内置仿真";
+});
+
+/** 连接后展示的产品型号：优先设备自报（状态轮询的 model），否则用连接前选的产品 */
+export const displayModel = computed(() => {
+  const fromDevice = String(status.value?.model ?? "").trim();
+  if (fromDevice) return fromDevice;
+  return selectedProduct.value.trim();
+});
+
+/** 顶部状态徽标：连接中 / 未连接 / 已连接 / 通讯异常（已连接但最近一次查询失败）。 */
+export const connBadge = computed(() => {
+  if (connecting.value) return { text: "连接中…", className: "badge-running" };
+  if (!connected.value) return { text: "未连接", className: "badge-idle" };
+  if (statusError.value) return { text: "通讯异常", className: "badge-fail" };
+  const model = displayModel.value;
+  return { text: model ? `已连接 · ${model}` : "已连接", className: "badge-pass" };
+});
+
+/** 产品型号选项（统一来源：MES 主数据 + 固件仓 + 流程）；MES 数据进页面时拉一次 */
+export const productOptions = ref<string[]>([]);
+
+export function isNotConnected(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409;
+}
+
+// 从扫描结果里选中某台设备时，TCP 端口跟着带上（端口由设备广播，不一定都是 2222）
+watch(wifiHost, (host) => {
+  const device = devices.value.find((item) => item.ip === host.trim());
+  if (device) wifiPort.value = device.port;
+});
+
+export function portLabel(item: CarveraSerialPort): string {
+  // Windows 的描述常以 “(COM5)” 结尾，和端口名重复，去掉
+  const description = item.description.replace(/\s*\([^)]*COM\d+[^)]*\)\s*$/i, "").trim();
+  return description ? `${item.device} · ${description}` : item.device;
+}
+
+/** 后端回“未连接”（连接被断开或被别的页面替换）：页面回到未连接状态，不再轮询。 */
+export function markDisconnected() {
+  connection.value = { connected: false };
+  status.value = null;
+  statusError.value = "";
+  updatedAt.value = "";
+  diag.value = null;
+  diagError.value = "";
+  diagUpdatedAt.value = "";
+}
+
+/** 连接参数初值：本机记住的上次参数 → 通讯配置页保存的 Carvera 配置 → 默认值。 */
+function loadSettings(saved: Record<string, any>) {
+  let stored: Record<string, any> = {};
+  try {
+    stored = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}") || {};
+  } catch {
+    // 本地记录损坏时忽略，按保存的配置/默认值来
+  }
+  const known: CarveraTransport[] = ["serial", "usb", "tcp"];
+  const savedTransport = known.find((item) => item === saved.transport) || "serial";
+  transport.value = known.find((item) => item === stored.transport) || savedTransport;
+  selectedPort.value = String(stored.port ?? saved.port ?? "");
+  baudrate.value = Number(stored.baudrate ?? saved.baudrate ?? 115200);
+  wifiHost.value = String(stored.host ?? saved.host ?? "");
+  wifiPort.value = Number(stored.tcpPort ?? saved.tcp_port ?? 2222);
+  selectedProduct.value = String(stored.product ?? "");
+}
+
+export function saveSettings() {
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+    transport: transport.value, port: selectedPort.value, baudrate: baudrate.value,
+    host: wifiHost.value, tcpPort: wifiPort.value, product: selectedProduct.value,
+  }));
+}
+
+async function loadSavedDefaults() {
+  try {
+    const protocols = await api<ProtocolInfo[]>("/api/protocols");
+    loadSettings(protocols.find((item) => item.name === "carvera")?.config || {});
+  } catch {
+    loadSettings({});
+  }
+  // 产品索引选项：MES 主数据 + 固件仓 + 流程（任一来源拉不到就跳过，产品下拉仍可用已记住的值）
+  try {
+    const [master, firmware, scriptList] = await Promise.all([
+      api<{ items: { code: string }[] }>("/api/mes/products"),
+      api<{ product_model?: string }[]>("/api/firmware").catch(() => []),
+      api<{ product_model: string }[]>("/api/scripts").catch(() => []),
+    ]);
+    const models = new Set<string>();
+    for (const item of master.items || []) {
+      const code = (item.code || "").trim();
+      if (code) models.add(code);
+    }
+    for (const item of firmware as { product_model?: string }[]) {
+      const model = (item.product_model || "").trim();
+      if (model) models.add(model);
+    }
+    for (const item of scriptList as { product_model: string }[]) {
+      const model = (item.product_model || "").trim();
+      if (model) models.add(model);
+    }
+    productOptions.value = [...models].sort((a, b) => a.localeCompare(b));
+  } catch {
+    /* 主数据不可用时静默：产品下拉保留本机记住的上次选择 */
+  }
+}
+
+export async function loadPorts() {
+  portsLoading.value = true;
+  try {
+    const data = await api<{ driver_available: boolean; ports: CarveraSerialPort[]; message?: string; makera?: string | null; usb_devices?: { name: string; device_id: string; service: string }[] }>(`${CONNECT_API}/ports`);
+    ports.value = data.ports;
+    detectedPort.value = data.makera || "";
+    usbDevices.value = data.usb_devices || [];
+    portsMessage.value = data.driver_available ? "" : (data.message || "缺少串口驱动，无法列出串口");
+    if (detectedPort.value) {
+      // 识别到 MakeraZ1：无论记忆里存的是哪个口，都切回「自动识别」——设备换 USB 口、COM 号变了也能直接连
+      if (selectedPort.value && selectedPort.value.toUpperCase() !== detectedPort.value.toUpperCase()) {
+        selectedPort.value = "";
+      }
+    } else if (!selectedPort.value && data.ports.length === 1) {
+      // 没识别到设备、又没记忆选择时，只有一个串口就选它
+      selectedPort.value = data.ports[0].device;
+    }
+  } catch (error) {
+    ports.value = [];
+    portsMessage.value = (error as Error).message;
+  } finally {
+    portsLoading.value = false;
+  }
+}
+
+/** UDP 发现局域网内的设备（设备每秒向 3333 端口广播），结果作为 IP 输入框的候选项。 */
+export async function scanDevices() {
+  if (scanning.value) return;
+  scanning.value = true;
+  scanMessage.value = "正在扫描局域网设备（约 3 秒）…";
+  try {
+    const data = await api<{ devices: CarveraDiscoveredDevice[] }>(`${CONNECT_API}/discover?timeout_ms=3000`);
+    devices.value = data.devices;
+    if (!data.devices.length) {
+      scanMessage.value = "未发现设备：确认电脑与设备在同一网络，或直接填写设备 IP";
+    } else {
+      scanMessage.value = `发现 ${data.devices.length} 台设备，在“设备 IP”下拉中选择`;
+      if (!wifiHost.value.trim()) wifiHost.value = data.devices[0].ip;
+    }
+  } catch (error) {
+    scanMessage.value = (error as Error).message;
+  } finally {
+    scanning.value = false;
+  }
+}
+
+/** 进页面先问后端当前连接状态：刷新页面或换了标签页后能接着显示已连接的会话（并提供断开）。 */
+async function restoreConnection() {
+  try {
+    const state = await api<CarveraConnection>(`${CONNECT_API}/connection`);
+    if (!state.connected) return;
+    connection.value = state;
+    if (state.transport === "serial") {
+      transport.value = "serial";
+      // 用户选的是「自动识别」（空）就保持自动；显式选了具体口时同步成实际连上的那个
+      if (selectedPort.value) selectedPort.value = state.port || selectedPort.value;
+      baudrate.value = state.baudrate ?? baudrate.value;
+    } else if (state.transport === "usb") {
+      transport.value = "usb";
+    } else if (state.transport === "tcp") {
+      transport.value = "tcp";
+      wifiHost.value = state.host || wifiHost.value;
+      wifiPort.value = state.tcp_port ?? wifiPort.value;
+    }
+    await refreshStatus();
+    refreshDiag();
+  } catch (error) {
+    console.warn("恢复 Carvera 连接状态失败", error);
+  }
+}
+
+export async function connect(): Promise<boolean> {
+  if (!canConnect.value) return false;
+  const serial = transport.value === "serial";
+  const usb = transport.value === "usb";
+  const body = usb
+    ? { transport: "usb" }
+    : serial
+      ? { transport: "serial", port: selectedPort.value, baudrate: Number(baudrate.value) }
+      : { transport: "tcp", host: wifiHost.value.trim(), tcp_port: Number(wifiPort.value) };
+  connecting.value = true;
+  connError.value = "";
+  released = false;
+  try {
+    const data = await api<{ message: string; connection: CarveraConnection; status?: any }>(`${CONNECT_API}/connect`, { method: "POST", body });
+    connection.value = data.connection;
+    saveSettings();
+    if (released) {
+      // 连接还没返回页面就被离开了：立刻断开，别让串口占着没人管
+      void api(`${CONNECT_API}/disconnect`, { method: "POST" }).catch(() => undefined);
+      return false;
+    }
+    if (data.status) {
+      status.value = data.status;
+      statusError.value = "";
+      updatedAt.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+    }
+    refreshDiag();
+    return true;
+  } catch (error) {
+    const message = (error as Error).message;
+    connError.value = message.startsWith("连接失败：") ? message : `连接失败：${message}`;
+    connection.value = { connected: false };
+    return false;
+  } finally {
+    connecting.value = false;
+  }
+}
+
+/** 没有设备时用内置仿真演示页面（不占串口，状态是虚拟的）。 */
+export async function connectSimulator(): Promise<boolean> {
+  if (connecting.value) return false;
+  connecting.value = true;
+  connError.value = "";
+  released = false;
+  try {
+    const data = await api<{ message: string; connection: CarveraConnection; status?: any }>(`${CONNECT_API}/connect`, {
+      method: "POST", body: { transport: "simulator" },
+    });
+    connection.value = data.connection;
+    if (data.status) {
+      status.value = data.status;
+      statusError.value = "";
+      updatedAt.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+    }
+    refreshDiag();
+    return true;
+  } catch (error) {
+    const message = (error as Error).message;
+    connError.value = message.startsWith("连接失败：") ? message : `连接失败：${message}`;
+    connection.value = { connected: false };
+    return false;
+  } finally {
+    connecting.value = false;
+  }
+}
+
+export async function disconnect() {
+  try {
+    const data = await api<{ message: string; connection: CarveraConnection }>(`${CONNECT_API}/disconnect`, { method: "POST" });
+    connection.value = data.connection;
+  } catch (error) {
+    markDisconnected();
+    throw error;
+  }
+  status.value = null;
+  statusError.value = "";
+  updatedAt.value = "";
+  diag.value = null;
+  diagError.value = "";
+  diagUpdatedAt.value = "";
+}
+
+/** 离开两个页面或关闭标签页时释放连接（sendBeacon 保证页面卸载后请求仍会发出）。 */
+let released = false;
+export function release() {
+  if (released || !(connected.value || connecting.value)) return;
+  released = true;
+  const url = `${CONNECT_API}/disconnect`;
+  if (typeof navigator.sendBeacon !== "function" || !navigator.sendBeacon(url)) {
+    void fetch(url, { method: "POST", keepalive: true }).catch(() => undefined);
+  }
+}
+
+// ---------- 轮询：状态 + 诊断共用一个 2 秒定时器；未连接时各函数直接返回 ----------
+
+let pollTimer = 0;
+let statusPending = false;
+let diagPending = false;
+
+function beginUpdate(refValue: { value: string }) {
+  refValue.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+}
+
+/** 查询并渲染机器状态；上一次请求未返回时跳过本轮，避免慢连接下请求堆积。 */
+export async function refreshStatus() {
+  if (!connected.value || statusPending) return;
+  statusPending = true;
+  try {
+    const data = await api<{ result: any }>(`${CONNECT_API}/execute`, { method: "POST", body: { operation: "status", params: {} } });
+    status.value = data.result ?? null;
+    statusError.value = "";
+    beginUpdate(updatedAt);
+  } catch (error) {
+    if (isNotConnected(error)) {
+      markDisconnected();
+      return;
+    }
+    statusError.value = (error as Error).message;
+  } finally {
+    statusPending = false;
+  }
+}
+
+/** 查询并渲染诊断数据；与状态同节奏轮询。 */
+export async function refreshDiag() {
+  if (!connected.value || diagPending) return;
+  diagPending = true;
+  try {
+    const data = await api<{ result: any }>(`${CONNECT_API}/execute`, { method: "POST", body: { operation: "diagnose", params: {} } });
+    diag.value = data.result ?? null;
+    diagError.value = "";
+    beginUpdate(diagUpdatedAt);
+  } catch (error) {
+    if (isNotConnected(error)) {
+      markDisconnected();
+      return;
+    }
+    diagError.value = (error as Error).message;
+  } finally {
+    diagPending = false;
+  }
+}
+
+/** 页面级手动刷新：状态与诊断一起拉。 */
+export function refreshAll() {
+  refreshStatus();
+  refreshDiag();
+}
+
+/**
+ * 在共享会话上执行一条设备操作（不带页面级的日志/结果回显，由调用方自行处理）：
+ * 返回是否成功与结果/错误信息；连接被断开（409）时顺带把页面置回未连接。
+ */
+export async function executeOp(op: string, params: Record<string, any>): Promise<{ ok: boolean; result?: any; message?: string }> {
+  if (!connected.value) return { ok: false, message: "设备未连接：请先连接设备" };
+  try {
+    const data = await api<{ result: any }>(`${CONNECT_API}/execute`, { method: "POST", body: { operation: op, params } });
+    refreshStatus();
+    refreshDiag();
+    return { ok: true, result: data.result };
+  } catch (error) {
+    if (isNotConnected(error)) {
+      markDisconnected();
+      return { ok: false, message: "连接已断开，指令未执行" };
+    }
+    return { ok: false, message: (error as Error).message };
+  }
+}
+
+// ---------- 生命周期：进页面引导（幂等）+ 离开释放 ----------
+
+let bootstrapped = false;
+
+/**
+ * 进任一共享页面时调用（幂等）：拉默认配置/串口列表、恢复已有连接并启动轮询。
+ * 连接参数记忆、扫描结果在两个页面间共享，来回切换不用重填。
+ */
+export async function bootstrap() {
+  ensurePolling();
+  if (bootstrapped) return;
+  bootstrapped = true;
+  if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", release);
+  }
+  // 从手动控制/设备诊断离开到其他页面时释放连接；两页互切不断开（路由记录没有 name，按 path 判断）
+  router.afterEach((to, from) => {
+    const shared = new Set(["/manual", "/diagnostics"]);
+    if (shared.has(from.path) && !shared.has(to.path)) release();
+  });
+  await Promise.all([loadSavedDefaults(), loadPorts(), restoreConnection()]);
+}
+
+function ensurePolling() {
+  if (pollTimer) return;
+  pollTimer = window.setInterval(() => {
+    refreshStatus();
+    refreshDiag();
+  }, 2000);
+}

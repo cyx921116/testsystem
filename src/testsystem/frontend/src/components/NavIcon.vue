@@ -6,6 +6,8 @@ const icons: Record<string, string> = {
   scripts: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
   protocols: "M8 12h8M12 8v8M5 3H3v4m16-4h2v4M5 21H3v-4m16 4h2v-4M7 7h10v10H7z",
   manual: "M12 2v4m0 12v4M2 12h4m12 0h4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
+  /* 设备诊断：心电脉冲 */
+  diagnostics: "M3 12h4l2-6 4 12 2-6h6",
   firmware: "M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M7 5h10v14H7zM10 9h4v6h-4z",
   mes: "M12 3v12m0 0 4-4m-4 4-4-4M5 15v5h14v-5",
   /* 主数据同步：两端箭头表示终端 ↔ 主服务端 */

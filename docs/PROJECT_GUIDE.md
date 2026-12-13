@@ -66,7 +66,7 @@ SQLite 随 Python 自带，无需额外数据库服务，适合单机工作站�
 
 ### 2.2 前端架构（Vue 3 单页应用）
 
-全部页面（登录、生产测试、老化测试、报告中心、流程编排、通讯配置、手动控制、固件烧录、MES 集成、系统设置、账号权限、未分配功能）统一为 Vue 3 + TypeScript 单页应用，源码位于 `src/testsystem/frontend/src/`。hash 路由（`router.ts`）驱动页面切换；侧边栏导航按“生产执行 / 工程配置 / 系统”三组排列，并按角色和功能授权过滤，可收起成图标栏给执行台让出宽度；一个功能都没分配的账号落到“未分配功能”页。流程编排页用可折叠大纲树编辑流程，支持条件、并行、循环和子流程。
+全部页面（登录、生产测试、老化测试、报告中心、流程编排、通讯配置、手动控制、设备诊断、固件烧录、MES 集成、系统设置、账号权限、未分配功能）统一为 Vue 3 + TypeScript 单页应用，源码位于 `src/testsystem/frontend/src/`。hash 路由（`router.ts`）驱动页面切换；侧边栏导航按“生产执行 / 工程配置 / 系统”三组排列，并按角色和功能授权过滤，可收起成图标栏给执行台让出宽度；一个功能都没分配的账号落到“未分配功能”页。流程编排页用可折叠大纲树编辑流程，支持条件、并行、循环和子流程。手动控制与设备诊断两页共享 Carvera 连接仓库（`stores/carveraConnection.ts`：连接表单、2 秒状态/诊断轮询、离开两页自动释放），互切不断开。
 
 视觉采用曜石灰 + 琥珀金深色设计系统（`styles/main.css`，v4）：中性曜石灰分层表面做底，保留琥珀金主色与暖橙辅色，背景只留左上角一束很淡的暖光；相对 v3 **做减法**——金色只留给主按钮和当前所在的导航项，链接、眉题、开关改用中性色，次要文字对比度提到 4.6:1 以上，字号 / 圆角 / 间距收敛成少数几档，数字统一等宽对齐，去掉网格纹理与大部分辉光，补齐键盘焦点环（`:focus-visible`）和减少动效（`prefers-reduced-motion`）；全部颜色由 `:root` CSS 令牌驱动，页面内通过 `var()`/`color-mix()` 引用，换肤只需改令牌一处；页面卡片遵循统一的栅格布局（指标卡带 + 主内容双栏 + 窄屏单栏堆叠）。
 
@@ -186,7 +186,7 @@ Testsystem/
         │       ├── styles/        全局设计系统（曜石灰 + 琥珀金，令牌驱动）
         │       ├── lib/           API 封装、类型、格式化、常量与提示音
         │       ├── stores/        会话、数据缓存、弹窗、确认框与 Toast 状态
-        │       ├── pages/         页面（生产/老化/报告/编排/通讯/手动/固件/MES/数据同步/设置/账号/登录/未分配功能）
+        │       ├── pages/         页面（生产/老化/报告/编排/通讯/手动/设备诊断/固件/MES/数据同步/设置/账号/登录/未分配功能）
         │       ├── flow/          流程大纲树编辑器、JSON 编辑器与节点属性面板
         │       ├── hub/           主数据服务端控制台：看板与统计页、流程发布条、固件 / 维修 / 终端 / 站点等管理页
         │       └── components/    弹窗、状态徽标、图标等共享组件
@@ -1129,14 +1129,14 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 ### `DebugAborted` / `_DebugSession`
 
-单步调试支持 v1 步骤式与 v2 控制流：`_DebugSession` 保存断点集合、执行范围（`start_mode`：`breakpoint` 断点单步 / `only` 只执行 target / `from` 从 target 开始）、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；断点模式起步 `mode=step`（第一个测试项前即暂停），`only`/`from` 不暂停。v2 的测试项在执行时才登记，检查点在 `ControlFlowRunner._execute_test` 里、登记之前；断点/目标按测试节点 ID 匹配，循环/子流程里同一节点每次执行都会命中。`from` 在开始执行时按流程顺序静态收集 target 之前的测试节点 ID（`skip_ids`，并行按分支顺序、循环展开一次、子流程按调用位置展开），`_execute_test` 里跳过；第一次执行到 target 时清空跳过集合。`only` 由 `ControlFlowRunner._execute_only_target()` 直接定位节点执行，不跑外层条件/循环，因此目标在条件不成立的分支里也会执行。并行分支会在各自线程走到检查点，`pause_gate` 串行化暂停（同一时刻只有一个测试项等在暂停点上），中止后 `aborted` 让排在后面的分支直接退出。`DebugAborted` 在调试中止时抛出，按执行异常收尾（调试运行不生成报告）。
+单步调试支持 v1 步骤式与 v2 控制流：`_DebugSession` 保存断点集合、执行范围（`start_mode`：`breakpoint` 断点单步 / `only` 只执行 target / `from` 从 target 开始）、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；断点模式起步 `mode=step`（第一个测试项前即暂停），`only`/`from` 不暂停。v2 的测试项在执行时才登记，检查点在 `ControlFlowRunner._execute_test` 里、登记之前；断点/目标按测试节点 ID 匹配，循环/子流程里同一节点每次执行都会命中。`from` 在开始执行时按流程顺序静态收集 target 之前的测试节点 ID（`skip_ids`，并行按分支顺序、循环展开一次、子流程按调用位置展开），`_execute_test` 里跳过；第一次执行到 target 时清空跳过集合。`only` 由 `ControlFlowRunner._execute_only_target()` 直接定位节点执行，不跑外层条件/循环，因此目标在条件不成立的分支里也会执行。并行分支会在各自线程走到检查点，`pause_gate` 串行化暂停（同一时刻只有一个测试项等在暂停点上），中止后 `aborted` 让排在后面的分支直接退出。`DebugAborted` 在调试中止时抛出，按 `_run_safely` 的 `DebugAborted` 分支收尾（正在执行的测试项记「调试已手动中止」，调试运行不生成报告）。
 
 变量快照有两个更新点：暂停时写入该测试项**执行前**的变量；每个测试项执行完（无论成败）再刷新为**执行后**的变量，并把该项的打印输出（带测试项名）追加到 `prints`。因此断言失败、运行就此结束时，弹窗里看到的是执行后的值而不是空对象。
 
 ### `start_debug(run_id, breakpoints, start_mode, target)` / `debug_command(run_id, command)` / `debug_state(run_id)`
 
 - `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话；`start_mode` / `target` 指定执行范围（默认 `breakpoint`，`only` 只执行 target、`from` 从 target 往后执行）。
-- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。只在**暂停中、且上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。`only`/`from` 直接执行模式没有暂停点，`stop` 直接置 `aborted`（当前测试项跑完后抛 `DebugAborted` 退出），并唤醒可能正等员工操作的人工交互。
+- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。暂停中的命令（含 `stop`）只在**上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。运行中（不在暂停点）的 `stop` 随时受理：直接置 `aborted`，执行线程在**动作边界与 sleep 分段之间**抛 `DebugAborted` 立即退出——中止不再等当前测试项跑完（2 分钟观测项里点中止马上停），只有正在阻塞的单步设备通讯要等它返回/超时后才退出；并唤醒可能正等员工操作的人工交互。中止检查经 `_debug_abort_guard()` 传入 `_execute_actions`/`_sleep`（v1 与 v2 控制流同一条通道，与老化通道的 `cancel` 参数并存）。被中止时正在执行的测试项按 FAIL 落库（message「调试已手动中止」），没轮到的项注明未执行（`_run_safely` 的 `DebugAborted` 分支）。
 - `debug_state()`：运行详情附带暂停位置、模式、执行范围（`start_mode`/`target`/`target_done`）、断点、变量快照与打印输出 `prints`，以及 `finished`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
 
 ### `_debug_checkpoint(session, run_id, step, context)`
