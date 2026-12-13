@@ -100,6 +100,28 @@ def firmware_dir() -> Path:
     return config_data_dir() / "firmware"
 
 
+#: 新登记固件的内容寻址存储子目录：文件按 SHA-256 命名，同内容只存一份；
+#: 老版本登记的文件仍在固件仓根目录按原文件名放（条目没有 stored_name 就走老路径）
+FIRMWARE_BLOBS_SUBDIR = "blobs"
+
+
+def firmware_blob_dir() -> Path:
+    """固件 blob 目录：<数据目录>/firmware/blobs，内容寻址（文件名 = SHA-256）。"""
+    return firmware_dir() / FIRMWARE_BLOBS_SUBDIR
+
+
+def firmware_storage_path(entry: dict[str, Any]) -> Path:
+    """固件条目对应文件的落盘路径。
+
+    新登记的条目 stored_name 是内容哈希（≠ 文件名），文件在 blobs/ 下按哈希存；
+    版本化之前的老条目（以及读取老清单时补的 stored_name = 文件名）沿用固件仓根目录原文件名。
+    """
+    stored = entry.get("stored_name")
+    if stored and str(stored) != str(entry.get("name", "")):
+        return firmware_blob_dir() / str(stored)
+    return firmware_dir() / str(entry.get("name", ""))
+
+
 def sha256_file(path: str | Path) -> str:
     """分块计算文件 SHA-256（1MB 一块，固件文件可能很大）。"""
     digest = hashlib.sha256()
@@ -227,7 +249,12 @@ def firmware_block_count(path: str | Path, block_size: int = 0x200) -> int:
 
 
 def load_firmware_index() -> list[dict[str, Any]]:
-    """读取固件仓清单（firmware.json）；文件不存在视为空仓，格式错误抛 FlashError。"""
+    """读取固件仓清单（firmware.json）；文件不存在视为空仓，格式错误抛 FlashError。
+
+    版本管理之前的旧条目（没有 stored_name / active 标志）在这里补齐内存视图：
+    stored_name 沿用原文件名，每个固件名把登记最新的一条标成当前版本——只补内存里的
+    返回结果，下次登记/删除重写清单时自然落盘。
+    """
     index_path = firmware_dir() / INDEX_FILE
     if not index_path.exists():
         return []
@@ -244,12 +271,20 @@ def load_firmware_index() -> list[dict[str, Any]]:
             raise FlashError(f"固件清单格式错误：第 {position + 1} 项不是对象，请修复或删除 firmware.json")
         if not isinstance(entry.get("name"), str) or not entry["name"]:
             raise FlashError(f"固件清单格式错误：第 {position + 1} 项缺少固件名称，请修复或删除 firmware.json")
-    # 升级前登记的老条目没有地址范围：按仓里的文件补算一次（只补内存里的返回结果，
-    # 下次登记/删除重写清单时自然落盘），前端据此区分引导程序与应用程序
-    directory = firmware_dir()
+    # 旧条目补 stored_name / active：每个固件名保证恰有一条当前版本（标志被手工删掉时
+    # 取登记最新的一条），否则 find_firmware 按「当前版本」解析会没有着落
+    versions_by_name: dict[str, list[dict[str, Any]]] = {}
+    for entry in data:
+        entry.setdefault("stored_name", str(entry["name"]))
+        versions_by_name.setdefault(str(entry["name"]), []).append(entry)
+    for versions in versions_by_name.values():
+        if not any(entry.get("active") for entry in versions):
+            newest = max(versions, key=lambda item: str(item.get("registered_at") or ""))
+            newest["active"] = True
+    # 升级前登记的老条目没有地址范围：按仓里的文件补算一次，前端据此区分引导程序与应用程序
     for entry in data:
         if entry.get("start_address") is None:
-            extent = firmware_address_range(directory / str(entry["name"]))
+            extent = firmware_address_range(firmware_storage_path(entry))
             if extent is not None:
                 entry["start_address"], entry["end_address"] = extent
     return data
@@ -283,8 +318,16 @@ def register_firmware(
     product_model: str = "",
     description: str = "",
     component: str = "",
+    set_active: bool = True,
 ) -> dict[str, Any]:
-    """把固件文件复制进固件仓并登记到清单，返回清单条目。同名固件重新登记会覆盖旧条目。
+    """把固件文件复制进固件仓并登记为一个版本，返回清单条目。
+
+    固件以文件名为身份做版本管理：同名但内容（SHA-256）不同 = 新增一个版本条目，
+    旧版本条目与文件原样保留；同名同内容 = 只更新那条登记的版本/产品/部件/描述，
+    不另增历史。文件按内容寻址存进 firmware/blobs/<SHA-256><原扩展名>（保留扩展名，
+    烧录后端靠它判断固件格式），同内容同扩展名的固件共享同一份 blob。
+    set_active=True（默认）把这条登记设为该固件名的当前版本——
+    流程与烧录台里没钉版本的引用烧的就是当前版本；False 只入库不动当前指针。
 
     文件名与清单文件 firmware.json 相同（不区分大小写）的固件会被拒绝，防止覆盖清单；
     Windows 起不出来的文件名（非法字符 / 结尾的点或空格 / 保留设备名）也会被拒绝——
@@ -306,80 +349,201 @@ def register_firmware(
     component = str(component or "").strip()
     if component and component not in FIRMWARE_COMPONENTS:
         raise FlashError(f"固件部件应为 {' / '.join(FIRMWARE_COMPONENTS)} 之一，收到：{component}")
-    if source_path.name.lower() == INDEX_FILE:
+    if name.lower() == INDEX_FILE:
         raise FlashError(f"固件文件名不能为 {INDEX_FILE}（与固件清单文件冲突）")
     with _INDEX_LOCK:
         directory = firmware_dir()
         directory.mkdir(parents=True, exist_ok=True)
-        target_path = directory / source_path.name
-        if not (target_path.exists() and sha256_file(target_path) == sha256_file(source_path)):
+        content_sha = sha256_file(source_path)
+        # blob 保留原始扩展名（<sha256><后缀>）：烧录后端按扩展名判断固件格式（.hex 走 Intel HEX、
+        # .bin 走基地址烧录），内容寻址的去重键仍然是完整 stored_name；同内容同扩展名只存一份
+        stored_name = f"{content_sha}{source_path.suffix.lower()}"
+        blob_path = firmware_blob_dir() / stored_name
+        if not blob_path.exists():
             # 先写临时文件再原子替换：复制中途失败（磁盘满、路径超长等）不留半截固件，
-            # 也不破坏仓里已有的同名文件；失败时清理临时文件并把 OSError 转成可读的 FlashError
-            temporary = target_path.with_name(f".{target_path.name}.{os.getpid()}.tmp")
+            # 失败时清理临时文件并把 OSError 转成可读的 FlashError；同内容重复登记直接复用 blob
+            blob_dir = firmware_blob_dir()
+            blob_dir.mkdir(parents=True, exist_ok=True)
+            temporary = blob_dir / f".{stored_name}.{os.getpid()}.tmp"
             try:
                 shutil.copy2(source_path, temporary)
-                os.replace(temporary, target_path)
+                os.replace(temporary, blob_path)
             except OSError as exc:
                 temporary.unlink(missing_ok=True)
                 raise FlashError(f"固件复制进固件仓失败：{exc}") from exc
         entry = {
             "id": new_id("fw"),
-            "name": source_path.name,
+            "name": name,
             "version": str(version),
             "product_model": product_model,
             "component": component,
             "description": description,
-            "size": target_path.stat().st_size,
-            "sha256": sha256_file(target_path),
+            "size": blob_path.stat().st_size,
+            "sha256": content_sha,
+            "stored_name": stored_name,
+            "active": False,
             "registered_at": utc_now(),
         }
-        extent = firmware_address_range(target_path)
+        extent = firmware_address_range(source_path)
         if extent is not None:
             # Intel HEX 的地址范围：引导程序从 0x0 开始，应用从链接基址开始（LPC1768 是 0x4000）
             entry["start_address"], entry["end_address"] = extent
-        index = [item for item in load_firmware_index() if item.get("name") != entry["name"]]
+        index = load_firmware_index()
+        relabel = next(
+            (item for item in index if item.get("name") == name and item.get("sha256") == content_sha), None
+        )
+        if relabel is not None:
+            # 同名同内容重复登记：视为改登记信息（比如补版本号/部件），不另增一条历史
+            for key in ("version", "product_model", "component", "description", "registered_at"):
+                relabel[key] = entry[key]
+            if set_active:
+                _mark_active(index, relabel)
+            save_firmware_index(index)
+            return relabel
+        siblings = [item for item in index if item.get("name") == name]
+        if set_active:
+            for item in siblings:
+                item["active"] = False
+            entry["active"] = True
+        elif siblings and not any(item.get("active") for item in siblings):
+            # 不抢当前指针时这个固件名恰好没有当前版本（标志被手工删过）：既有最新一版继续生效
+            newest = max(siblings, key=lambda item: str(item.get("registered_at") or ""))
+            newest["active"] = True
+        elif not siblings:
+            entry["active"] = True  # 该固件名的第一个版本只能是当前版本
         index.append(entry)
         save_firmware_index(index)
         return entry
 
 
+def _mark_active(index: list[dict[str, Any]], entry: dict[str, Any]) -> None:
+    """把 entry 设为其固件名的当前版本（同名的其余条目全部让位）。"""
+    for item in index:
+        if item.get("name") == entry.get("name"):
+            item["active"] = item is entry
+    entry["active"] = True
+
+
 def validate_firmware(entry: dict[str, Any]) -> dict[str, Any]:
     """确认固件文件存在且 SHA-256 与登记一致，返回附带实际路径的清单条目。"""
-    path = firmware_dir() / str(entry.get("name", ""))
+    path = firmware_storage_path(entry)
     if not path.is_file():
-        raise FlashError(f"固件文件丢失：{path.name}")
+        raise FlashError(f"固件文件丢失：{entry.get('name', '')}")
     if sha256_file(path) != entry.get("sha256"):
-        raise FlashError(f"固件校验和不匹配：{path.name}")
+        raise FlashError(f"固件校验和不匹配：{entry.get('name', '')}")
     return {**entry, "path": str(path)}
 
 
+def _current_entry(index: list[dict[str, Any]], name: str) -> dict[str, Any]:
+    """某固件名的当前版本：active 标志优先，缺失（老清单）时取登记最新的一条。"""
+    versions = [item for item in index if item.get("name") == name]
+    active = next((item for item in versions if item.get("active")), None)
+    if active is not None:
+        return active
+    return max(versions, key=lambda item: str(item.get("registered_at") or ""))
+
+
 def find_firmware(name_or_id: str) -> dict[str, Any]:
-    """按名称或 ID 查找固件并校验文件完整性。"""
-    for item in load_firmware_index():
-        if item.get("name") == name_or_id or item.get("id") == name_or_id:
-            return validate_firmware(item)
+    """按名称（当前版本）、ID（精确版本）或 名称@版本（钉住版本）查找固件并校验文件完整性。
+
+    三种写法的解析优先级：精确文件名 > ID > 名称@版本，文件名本身含 @ 不受影响（精确名先命中）。
+    """
+    needle = str(name_or_id).strip()
+    index = load_firmware_index()
+    if any(item.get("name") == needle for item in index):
+        return validate_firmware(_current_entry(index, needle))
+    exact = next((item for item in index if item.get("id") == needle), None)
+    if exact is not None:
+        return validate_firmware(exact)
+    if "@" in needle:
+        name, _, version = needle.rpartition("@")
+        if name:
+            matches = [
+                item for item in index if item.get("name") == name and str(item.get("version") or "") == version
+            ]
+            if matches:
+                # 同名同版本号登记过多份内容（试产期版本号复用）时取登记最新的一份
+                newest = max(matches, key=lambda item: str(item.get("registered_at") or ""))
+                return validate_firmware(newest)
     raise FlashError(f"固件未登记：{name_or_id}")
 
 
-def delete_firmware(name_or_id: str) -> dict[str, Any]:
-    """删除固件：从清单移除条目并删除仓里的文件，返回被删的条目；未登记抛 FlashError。
-
-    历史烧录记录（flash_records）保存的是名称/版本/校验和的快照，不受删除影响。
-    """
+def activate_firmware(entry_id: str) -> dict[str, Any]:
+    """把指定条目（按 ID）设为其固件名的当前版本并返回；ID 未登记抛 FlashError。"""
     with _INDEX_LOCK:
         index = load_firmware_index()
-        entry = next((item for item in index if item.get("name") == name_or_id or item.get("id") == name_or_id), None)
+        entry = next((item for item in index if item.get("id") == entry_id), None)
         if entry is None:
+            raise FlashError(f"固件未登记：{entry_id}")
+        if not entry.get("active"):
+            _mark_active(index, entry)
+            save_firmware_index(index)
+        return entry
+
+
+def _match_delete_targets(index: list[dict[str, Any]], name_or_id: str) -> list[dict[str, Any]]:
+    """把 名称 / ID / 名称@版本 解析成删除目标条目（裸名称 = 该固件名的全部版本）。"""
+    needle = str(name_or_id).strip()
+    exact = next((item for item in index if item.get("id") == needle), None)
+    if exact is not None:
+        return [exact]
+    if "@" in needle:
+        name, _, version = needle.rpartition("@")
+        if name:
+            matches = [
+                item for item in index if item.get("name") == name and str(item.get("version") or "") == version
+            ]
+            if matches:
+                return [max(matches, key=lambda item: str(item.get("registered_at") or ""))]
+    return [item for item in index if item.get("name") == needle]
+
+
+def resolve_firmware_targets(name_or_id: str) -> list[dict[str, Any]]:
+    """删除前的引用检查用：与 delete_firmware 同一套目标解析规则，未登记抛 FlashError。"""
+    with _INDEX_LOCK:
+        return _match_delete_targets(load_firmware_index(), name_or_id)
+
+
+def delete_firmware(name_or_id: str) -> list[dict[str, Any]]:
+    """删除固件条目并清掉不再被引用的仓内文件，返回被删的条目列表；未登记抛 FlashError。
+
+    按 ID 或 名称@版本 删单个版本；按裸文件名删该固件名的全部版本（Hub 下发删除就是这种）。
+    删掉的是当前版本且还剩其他版本时，当前版本指针自动移到剩余登记最新的一版——接口层
+    会把这一点提示给操作者。历史烧录记录（flash_records）保存的是名称/版本/校验和的
+    快照，不受删除影响。
+    """
+    removed: list[dict[str, Any]] = []
+    with _INDEX_LOCK:
+        index = load_firmware_index()
+        targets = _match_delete_targets(index, name_or_id)
+        if not targets:
             raise FlashError(f"固件未登记：{name_or_id}")
-        index.remove(entry)
+        for entry in targets:
+            index.remove(entry)
+            removed.append(entry)
+        names = {str(entry.get("name")) for entry in removed}
+        for name in names:
+            remaining = [item for item in index if item.get("name") == name]
+            if remaining and not any(item.get("active") for item in remaining):
+                newest = max(remaining, key=lambda item: str(item.get("registered_at") or ""))
+                newest["active"] = True
         save_firmware_index(index)
-    path = firmware_dir() / str(entry.get("name", ""))
+    for entry in removed:
+        _discard_firmware_file(index, entry)
+    return removed
+
+
+def _discard_firmware_file(index: list[dict[str, Any]], entry: dict[str, Any]) -> None:
+    """条目删干净后回收仓内文件：还有别的条目共用这份内容（blob 去重）就保留。"""
+    stored_name = str(entry.get("stored_name") or "")
+    if not stored_name or any(item.get("stored_name") == stored_name for item in index):
+        return
+    path = firmware_storage_path(entry)
     try:
         if path.is_file():
             path.unlink()
     except OSError as exc:
         raise FlashError(f"固件已从清单移除，但文件删除失败（可手动删）：{path}：{exc}") from exc
-    return entry
 
 
 def default_flash_options() -> dict[str, Any]:
@@ -424,8 +588,25 @@ def build_flash_record(
     result: dict[str, Any],
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """生成可追溯的烧录记录（哪个 SN 烧了什么固件、结果如何），供后续持久化。"""
+    """生成可追溯的烧录记录（哪个 SN 烧了什么固件、结果如何），供后续持久化。
+
+    result 里没带固件身份（失败收尾路径）时，尽力按请求里的固件引用（名称 / ID /
+    名称@版本）解析补齐；解析不出（固件被删、文件丢失）至少把引用本身记下来，
+    失败记录也能按固件分组与追溯。
+    """
     context = context or {}
+    firmware = dict(result.get("firmware") or {})
+    if not firmware.get("name"):
+        reference = str(request.get("firmware") or "").strip()
+        if reference:
+            try:
+                resolved = find_firmware(reference)
+            except FlashError:
+                firmware["name"] = reference
+            else:
+                firmware.setdefault("name", resolved.get("name", reference))
+                firmware.setdefault("version", resolved.get("version", ""))
+                firmware.setdefault("sha256", resolved.get("sha256", ""))
     return {
         "run_id": context.get("run_id", ""),
         "item": context.get("item", ""),
@@ -433,7 +614,7 @@ def build_flash_record(
         "station": context.get("station", ""),
         "operator": context.get("operator", ""),
         "product_model": str(result.get("product_model") or context.get("product_model") or ""),
-        "firmware": result.get("firmware", {}),
+        "firmware": firmware,
         "backend": result.get("backend", ""),
         "ok": bool(result.get("ok")),
         "message": result.get("message", ""),

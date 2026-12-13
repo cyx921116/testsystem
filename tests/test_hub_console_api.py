@@ -512,8 +512,9 @@ def test_firmware_upload_verify_and_delete(hub):
     boot_a = upload_firmware(client, "boot_a.bin", "2.0", boot_bytes).json()["firmware"]["sha256"]
     assert upload_firmware(client, "boot_b.bin", "2.0", boot_bytes).json()["firmware"]["sha256"] == boot_a
     assert client.delete("/api/firmware/boot_a.bin").status_code == 200
-    assert ctx.firmware.has(boot_a) and [row["name"] for row in client.get("/api/firmware").json()] == [
-        "boot_b.bin", "main.bin"]
+    # main.bin 是同名两个版本（版本历史）：按去重后的固件名比对
+    assert ctx.firmware.has(boot_a) and {row["name"] for row in client.get("/api/firmware").json()} == {
+        "boot_b.bin", "main.bin"}
     # main.bin 换版本后，旧文件已经没有名字引用了：由清理任务删除（默认只清一个小时以前的）
     assert ctx.firmware.has(sha) and ctx.firmware.sweep_orphans(db.all) == 0
     assert ctx.firmware.sweep({new_sha, boot_a}, min_age_s=0) == 1 and not ctx.firmware.has(sha)

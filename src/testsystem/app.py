@@ -78,6 +78,7 @@ from .flasher import (
     FlashError,
     ILLEGAL_FIRMWARE_NAME_CHARS,
     WINDOWS_RESERVED_FILE_NAMES,
+    activate_firmware,
     create_flasher,
     delete_flash_record,
     delete_firmware,
@@ -89,6 +90,7 @@ from .flasher import (
     purge_flash_records,
     register_firmware,
     resolve_flasher_profile,
+    resolve_firmware_targets,
     serial_port_key,
     with_serial_port,
 )
@@ -380,12 +382,16 @@ class SettingsPayload(BaseModel):
 
 
 class FirmwareRegisterPayload(BaseModel):
-    """固件登记请求体：固件来源路径、版本号、适用产品型号、部件与描述。"""
+    """固件登记请求体：固件来源路径、版本号、适用产品型号、部件与描述。
+
+    同名固件登记为版本历史里的一条；set_active=False 只入库不改「当前版本」指针。
+    """
     source: str = Field(min_length=1, max_length=500)
     version: str = Field(min_length=1, max_length=64)
     product_model: str = Field(default="", max_length=64)
     component: str = Field(default="", max_length=64)
     description: str = Field(default="", max_length=500)
+    set_active: bool = True
 
 
 class FlasherConfigPayload(BaseModel):
@@ -1938,9 +1944,16 @@ def list_firmware() -> list[dict[str, Any]]:
 
 @app.post("/api/firmware", status_code=201)
 def register_firmware_api(payload: FirmwareRegisterPayload) -> dict[str, Any]:
-    """按工作站本地路径登记固件入仓（复制进固件仓并记录校验和）。"""
+    """按工作站本地路径登记固件入仓（同名固件登记为版本历史里的一条）。"""
     try:
-        return register_firmware(payload.source, payload.version, payload.product_model, payload.description, payload.component)
+        return register_firmware(
+            payload.source,
+            payload.version,
+            payload.product_model,
+            payload.description,
+            payload.component,
+            payload.set_active,
+        )
     except FlashError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -1956,6 +1969,7 @@ async def upload_firmware_api(
     product_model: str = Query(default="", max_length=64),
     component: str = Query(default="", max_length=64),
     description: str = Query(default="", max_length=500),
+    set_active: bool = Query(default=True),
 ) -> dict[str, Any]:
     """浏览器文件选择上传：请求体为固件原始字节，元信息走查询参数。
 
@@ -1990,7 +2004,7 @@ async def upload_firmware_api(
             except OSError as exc:
                 raise HTTPException(422, f"固件暂存失败：{exc}") from exc
             try:
-                return register_firmware(staged, version, product_model, description, component)
+                return register_firmware(staged, version, product_model, description, component, set_active)
             except FlashError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
@@ -1999,48 +2013,147 @@ async def upload_firmware_api(
 
 @app.post("/api/firmware/{name}/verify")
 def verify_firmware(name: str) -> dict[str, Any]:
-    """校验固件：文件存在且 SHA-256 与登记一致（防烧入被替换的文件）。"""
+    """校验固件版本：文件存在且 SHA-256 与登记一致（防烧入被替换的文件）。
+
+    参数可以是固件名（校验当前版本）、条目 ID 或 名称@版本（校验钉住的版本）。
+    """
     try:
         entry = find_firmware(name)
     except FlashError as exc:
         raise HTTPException(422, str(exc)) from exc
-    return {"ok": True, "message": f"固件 {entry['name']} 校验通过，SHA-256 与登记一致", "firmware": entry}
+    return {
+        "ok": True,
+        "message": f"固件 {entry['name']}（v{entry.get('version', '?')}）校验通过，SHA-256 与登记一致",
+        "firmware": entry,
+    }
 
 
-def _firmware_referencing_scripts(name: str) -> list[dict[str, str]]:
-    """启用的流程里有哪些 flash 动作按名字引用了这个固件（含 ${变量} 模板的按文本匹配）。"""
+@app.post("/api/firmware/{entry_id}/activate")
+def activate_firmware_api(entry_id: str) -> dict[str, Any]:
+    """把指定固件版本（按条目 ID）设为其固件名的当前版本。
+
+    流程与烧录台里没钉版本的引用（裸固件名）从此改烧这一版——回滚就用这个。
+    """
+    try:
+        entry = activate_firmware(entry_id)
+    except FlashError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {
+        "ok": True,
+        "message": f"固件 {entry['name']} 的当前版本已切到 v{entry.get('version', '?')}",
+        "firmware": entry,
+    }
+
+
+def _firmware_referencing_scripts(
+    targets: list[dict[str, Any]], whole_names: set[str]
+) -> list[dict[str, str]]:
+    """启用的流程里有哪些 flash 动作引用了将被删除的固件版本。
+
+    引用口径与 find_firmware 一致：裸固件名跟「当前版本」，名称@版本钉死具体版本。
+    钉住被删版本的引用一律算数；裸固件名引用只在删当前版本或删整个固件名时算数
+    （删非当前的历史版本不影响任何流程）。${变量} 模板引用按文本匹配兜底。
+    """
+    target_names = {str(entry.get("name")) for entry in targets}
+    active_names = {str(entry.get("name")) for entry in targets if entry.get("active")}
+    blocked_names = target_names & (whole_names | active_names)
+    pinned_versions = {(str(entry.get("name")), str(entry.get("version") or "")) for entry in targets}
     referencing: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for row in database.all("SELECT id, name, definition_json FROM scripts WHERE enabled = 1"):
         try:
             definition = json.loads(row["definition_json"])
         except (TypeError, json.JSONDecodeError):
             continue
-        referenced = any(
-            str(action.get("firmware") or "").strip() == name
-            for node in iter_test_nodes(definition)
-            for action in node.get("actions") or []
-            if action.get("type") == "flash"
-        )
-        if referenced:
+        hit = False
+        for node in iter_test_nodes(definition):
+            for action in node.get("actions") or []:
+                if not isinstance(action, dict) or action.get("type") != "flash":
+                    continue
+                ref = str(action.get("firmware") or "").strip()
+                if not ref:
+                    continue
+                if ref in blocked_names:
+                    hit = True
+                    break
+                if "@" in ref:
+                    name, _, version = ref.rpartition("@")
+                    if name and (name, version) in pinned_versions:
+                        hit = True
+                        break
+            if hit:
+                break
+        if hit and (str(row["id"]), str(row["name"])) not in seen:
+            seen.add((str(row["id"]), str(row["name"])))
             referencing.append({"id": row["id"], "name": row["name"]})
     return referencing
 
 
+def _firmware_busy_jobs(targets: list[dict[str, Any]], whole_names: set[str]) -> int:
+    """排队/执行中的烧录任务有多少条用着将被删除的固件（钉住 ID 的精确算，按名的看会不会换内容）。"""
+    blocked_names = {str(entry.get("name")) for entry in targets if entry.get("active")} | whole_names
+    target_ids = [str(entry.get("id")) for entry in targets]
+    count = 0
+    for entry_id in target_ids:
+        count += int(
+            database.one(
+                "SELECT COUNT(*) AS n FROM flash_jobs WHERE status IN ('QUEUED', 'RUNNING') AND firmware_id = ?",
+                (entry_id,),
+            )["n"]
+        )
+    for name in blocked_names:
+        count += int(
+            database.one(
+                "SELECT COUNT(*) AS n FROM flash_jobs WHERE status IN ('QUEUED', 'RUNNING') AND firmware_name = ?",
+                (name,),
+            )["n"]
+        )
+    return count
+
+
 @app.delete("/api/firmware/{name}")
 def delete_firmware_api(name: str) -> dict[str, Any]:
-    """删除固件：清单条目与仓里文件一并移除；被启用中的流程按名引用时拒绝（409）。
+    """删除固件版本：按 ID 或 名称@版本 删单个版本，按裸固件名删该固件名的全部版本。
 
-    历史烧录记录保存的是名称/版本/校验和快照，删除不影响追溯。
+    被启用中的流程钉住被删版本、或按名引用当前版本/整固件时拒绝（409）；排队/执行中
+    的烧录任务占用时同样拒绝。删掉当前版本且还剩其他版本时，当前版本自动移到剩余
+    登记最新的一版（返回消息里说明）。历史烧录记录保存快照，删除不影响追溯。
     """
-    referencing = _firmware_referencing_scripts(name)
-    if referencing:
-        names = "、".join(item["name"] for item in referencing)
-        raise HTTPException(409, f"固件 {name} 正被流程引用（{names}），请先修改或停用这些流程再删除")
     try:
-        entry = delete_firmware(name)
+        targets = resolve_firmware_targets(name)
     except FlashError as exc:
         raise HTTPException(404, str(exc)) from exc
-    return {"ok": True, "message": f"固件 {entry['name']}（v{entry.get('version', '?')}）已从固件仓删除", "firmware": entry}
+    # 裸固件名删除（目标条目的名字都等于参数本身）= 整个固件名的全部版本一起删
+    needle = name.strip()
+    whole_names = {str(entry.get("name")) for entry in targets if str(entry.get("name")) == needle}
+    referencing = _firmware_referencing_scripts(targets, whole_names)
+    if referencing:
+        flow_names = "、".join(item["name"] for item in referencing)
+        raise HTTPException(409, f"固件 {needle} 正被流程引用（{flow_names}），请先修改或停用这些流程再删除")
+    busy_jobs = _firmware_busy_jobs(targets, whole_names)
+    if busy_jobs:
+        raise HTTPException(409, f"固件 {needle} 有 {busy_jobs} 条排队/执行中的烧录任务正在使用，请等任务结束或取消后再删除")
+    active_before = {str(entry.get("name")): entry.get("id") for entry in targets if entry.get("active")}
+    try:
+        removed = delete_firmware(name)
+    except FlashError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if len(removed) == 1:
+        summary = f"固件 {removed[0]['name']}（v{removed[0].get('version', '?')}）"
+    else:
+        versions = "、".join(f"v{entry.get('version', '?')}" for entry in removed)
+        summary = f"固件 {removed[0]['name']} 的 {len(removed)} 个版本（{versions}）"
+    moved: list[str] = []
+    index_after = load_firmware_index()
+    for firmware_name, old_id in active_before.items():
+        remaining = [item for item in index_after if item.get("name") == firmware_name]
+        current = next((item for item in remaining if item.get("active")), None)
+        if current is not None and current.get("id") != old_id:
+            moved.append(f"{firmware_name} 的当前版本已自动切到 v{current.get('version', '?')}")
+    message = f"{summary}已从固件仓删除"
+    if moved:
+        message += "；" + "；".join(moved)
+    return {"ok": True, "message": message, "firmware": removed[-1], "removed": removed}
 
 
 @app.get("/api/flashers")
@@ -2877,11 +2990,13 @@ def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Reques
     """单步调试控制：continue 继续到下一断点 / step 执行下一测试项 / stop 中止调试。
 
     需要流程编排功能：只有生产测试权限的操作工不能控制别人正在进行的调试会话。
+    continue/step 只在暂停中受理；stop 运行中随时受理（立即生效，不等当前测试项跑完）。
+    不受理的场景：不是调试运行、运行已结束、已中止过或命令交接中。
     """
     if "scripts" not in request.state.user["features"]:
         raise HTTPException(403, "单步调试需要流程编排功能权限")
     if not executor.debug_command(run_id, payload.command):
-        raise HTTPException(409, "该运行当前未处于调试暂停状态")
+        raise HTTPException(409, "该调试运行当前不受理命令（已结束、已中止或命令交接中）")
     return _run(run_id)
 
 

@@ -233,3 +233,119 @@ def test_firmware_is_never_relayed_to_cloud(tmp_path):
     items, cursor, latest = pending_relay(hub_db, cursor)
     assert [item["entity"] for item in items] == ["repair"]
     assert cursor == latest == result["revision"]
+
+
+# ---------- 版本管理 ----------
+
+
+def test_firmware_version_history_and_rollback_on_hub(tmp_path):
+    """同名固件重新发布 = 新增版本行并设为当前：旧版本行与文件保留，变更流载荷指向当前版本；
+    控制台把历史版本设回当前（回滚）后，变更日志更新、终端下载的内容跟着切回去。"""
+    db, app = make_hub(tmp_path)
+    ctx = app.state.context
+    with TestClient(app) as client:
+        login(client)
+        headers = device_headers(make_device(client, "ST-A"))
+        old = release_firmware(app, db, "app_v1.hex", content=b"OLD-CONTENT", version="1.0.0")
+        new = release_firmware(app, db, "app_v1.hex", content=b"NEW-CONTENT", version="2.0.0")
+
+        rows = {row["version"]: int(row["active"]) for row in db.all("SELECT * FROM firmware WHERE name = 'app_v1.hex'")}
+        assert rows == {"1.0.0": 0, "2.0.0": 1}
+        assert ctx.firmware.has(old["sha256"]), "旧版本的文件保留（版本历史随时可回滚）"
+
+        # 变更流的固件载荷 = 当前版本：终端重新下载的是新版
+        firmware_payload = next(
+            item for item in load_changes(db, old["revision"], 10)["changes"] if item["entity"] == "firmware"
+        )["payload"]
+        assert firmware_payload["sha256"] == new["sha256"] and firmware_payload["active"] is True
+        assert client.get("/api/v1/firmware/app_v1.hex/download", headers=headers).content == b"NEW-CONTENT"
+
+        # 回滚：把 1.0.0 设回当前版本 → 新变更日志 + 下载内容切回旧版
+        old_id = db.one("SELECT id FROM firmware WHERE name = 'app_v1.hex' AND version = '1.0.0'")["id"]
+        activated = client.post(f"/api/firmware/{old_id}/activate")
+        assert activated.status_code == 200, activated.text
+        rows = {row["version"]: int(row["active"]) for row in db.all("SELECT * FROM firmware WHERE name = 'app_v1.hex'")}
+        assert rows == {"1.0.0": 1, "2.0.0": 0}
+        rollback = load_changes(db, new["revision"], 10)["changes"][-1]
+        assert (rollback["entity"], rollback["key"], rollback["op"]) == ("firmware", "app_v1.hex", "upsert")
+        assert rollback["payload"]["sha256"] == old["sha256"]
+        assert client.get("/api/v1/firmware/app_v1.hex/download", headers=headers).content == b"OLD-CONTENT"
+
+        # 重复激活已是当前版本的行：幂等，不产生新变更
+        revision_before = db.one("SELECT COALESCE(MAX(revision), 0) AS r FROM changes")["r"]
+        assert client.post(f"/api/firmware/{old_id}/activate").status_code == 200
+        assert db.one("SELECT COALESCE(MAX(revision), 0) AS r FROM changes")["r"] == revision_before
+
+
+def test_hub_firmware_single_version_delete_and_guards(tmp_path):
+    """按 ID 删单个历史版本：只删这一版、文件无引用才回收、不下发变更；当前版本不能单独删；
+    被流程用 名称@版本 钉住的版本删不得，删整个固件名时钉住的引用同样拦截。"""
+    db, app = make_hub(tmp_path)
+    ctx = app.state.context
+    with TestClient(app) as client:
+        login(client)
+        headers = device_headers(make_device(client, "ST-A"))
+        old = release_firmware(app, db, "app_v1.hex", content=b"OLD", version="1.0.0")
+        new = release_firmware(app, db, "app_v1.hex", content=b"NEW", version="2.0.0")
+        old_id = db.one("SELECT id FROM firmware WHERE name = 'app_v1.hex' AND version = '1.0.0'")["id"]
+        current_id = db.one("SELECT id FROM firmware WHERE name = 'app_v1.hex' AND version = '2.0.0'")["id"]
+
+        # 当前版本不能单独删：先激活其他版本，或按固件名删整个固件
+        blocked_current = client.delete(f"/api/firmware/{current_id}")
+        assert blocked_current.status_code == 409 and "当前版本" in blocked_current.json()["detail"]
+
+        # 流程钉住 1.0.0：单删旧版被拦；删整个固件名也被拦（钉住的引用会一起被带走）
+        flow = flow_payload(firmware="app_v1.hex@1.0.0")
+        pushed = client.post(
+            "/api/v1/master/push", headers=headers, json={"entity": "flow", "key": flow["uid"], "payload": flow}
+        )
+        assert pushed.status_code == 200, pushed.text
+        blocked_pin = client.delete(f"/api/firmware/{old_id}")
+        assert blocked_pin.status_code == 409 and "钉住" in blocked_pin.json()["detail"]
+        blocked_whole = client.delete("/api/firmware/app_v1.hex")
+        assert blocked_whole.status_code == 409
+
+        # 流程删掉后旧版可以单删：行没了、旧文件回收、当前版本不受影响、变更流不动（不下发终端）
+        client.post(
+            "/api/v1/master/push",
+            headers=headers,
+            json={"entity": "flow", "key": flow["uid"], "op": "delete", "base_revision": pushed.json()["revision"]},
+        )
+        revision_before = db.one("SELECT COALESCE(MAX(revision), 0) AS r FROM changes")["r"]
+        removed = client.delete(f"/api/firmware/{old_id}")
+        assert removed.status_code == 200, removed.text
+        assert db.one("SELECT COUNT(*) AS n FROM firmware WHERE name = 'app_v1.hex'")["n"] == 1
+        assert not ctx.firmware.has(old["sha256"]), "旧版文件没有别的引用了，回收"
+        assert ctx.firmware.has(new["sha256"])
+        assert db.one("SELECT COALESCE(MAX(revision), 0) AS r FROM changes")["r"] == revision_before
+
+        # 按固件名删 = 整个固件名的全部版本一起删（下发墓碑，终端同步移除）
+        assert client.delete("/api/firmware/app_v1.hex").status_code == 200
+        assert db.one("SELECT COUNT(*) AS n FROM firmware WHERE name = 'app_v1.hex' AND deleted_at IS NULL")["n"] == 0
+        assert not ctx.firmware.has(new["sha256"])
+        assert client.get("/api/v1/firmware/app_v1.hex/download", headers=headers).status_code == 404
+
+
+def test_hub_firmware_name_at_version_reference_compiles(tmp_path):
+    """流程烧录步骤的 名称@版本 引用：钉住的版本已发布时编译通过，没发布时按名字部分报未登记。"""
+    db, app = make_hub(tmp_path)
+    with TestClient(app) as client:
+        login(client)
+        headers = device_headers(make_device(client, "ST-A"))
+        flow = flow_payload(firmware="app_v1.hex@2.0.0")
+        rejected = client.post(
+            "/api/v1/master/push", headers=headers, json={"entity": "flow", "key": flow["uid"], "payload": flow}
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert any("固件未登记：app_v1.hex@2.0.0" in error for error in rejected.json()["detail"]["errors"])
+
+        release_firmware(app, db, "app_v1.hex", content=b"ONE", version="1.0.0")
+        still = client.post(
+            "/api/v1/master/push", headers=headers, json={"entity": "flow", "key": flow["uid"], "payload": flow}
+        )
+        assert still.status_code == 422, "钉住的 2.0.0 还没发布"
+        release_firmware(app, db, "app_v1.hex", content=b"TWO", version="2.0.0")
+        accepted = client.post(
+            "/api/v1/master/push", headers=headers, json={"entity": "flow", "key": flow["uid"], "payload": flow}
+        )
+        assert accepted.status_code == 200, accepted.text

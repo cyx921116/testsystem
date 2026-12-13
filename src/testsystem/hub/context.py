@@ -168,3 +168,9 @@ class HubContext:
             store=self.firmware,
             notifier=self.notifier,
         )
+
+    def apply_activate_firmware(self, db: HubDatabase, entry_id: str, *, actor: str = "") -> dict[str, Any]:
+        """把固件的一个历史版本设回当前版本（``master.activate_firmware_version``），带长轮询通知。"""
+        from .master import activate_firmware_version  # 延迟导入：master 为了类型标注导入本模块
+
+        return activate_firmware_version(db, entry_id, actor=actor, notifier=self.notifier)

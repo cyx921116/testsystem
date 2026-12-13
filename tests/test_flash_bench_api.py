@@ -243,6 +243,81 @@ def test_delete_firmware_blocked_when_referenced(bench_env):
     assert ok.status_code == 200 and ok.json()["ok"] is True
 
 
+def test_firmware_version_history_api(bench_env):
+    """同名固件改版重传 = 版本历史新增一条（active 跟着新版走）：
+    裸名校验当前版本、名称@版本 校验钉住的旧版、激活路由回滚、删当前版本自动移指针。"""
+    from testsystem.config import data_dir
+
+    client = TestClient(app_module.app)
+    login(client)
+    old = client.get("/api/firmware").json()[0]
+    assert old["active"] is True
+
+    source = data_dir().parent / "bench_v1.0.0.bin"
+    source.write_bytes(b"\x55\x66\x77\x88" * 32)
+    newer = client.post("/api/firmware", json={"source": str(source), "version": "2.0.0", "set_active": True})
+    assert newer.status_code == 201, newer.text
+    listing = client.get("/api/firmware").json()
+    assert len(listing) == 2
+    assert {item["version"]: item["active"] for item in listing} == {"1.0.0": False, "2.0.0": True}
+
+    # 裸名称 = 当前版本（2.0.0）；名称@版本 钉住旧版校验
+    assert client.post("/api/firmware/bench_v1.0.0.bin/verify").json()["firmware"]["id"] == newer.json()["id"]
+    pinned = client.post("/api/firmware/bench_v1.0.0.bin@1.0.0/verify")
+    assert pinned.status_code == 200 and pinned.json()["firmware"]["id"] == old["id"]
+
+    # 激活路由回滚到旧版：裸名称解析跟着切回去
+    activated = client.post(f"/api/firmware/{old['id']}/activate")
+    assert activated.status_code == 200, activated.text
+    assert client.post("/api/firmware/bench_v1.0.0.bin/verify").json()["firmware"]["id"] == old["id"]
+
+    # 当前版本已是 1.0.0（上一步回滚过）：按 ID 删掉历史版本 2.0.0，当前版本不受影响
+    removed = client.delete(f"/api/firmware/{newer.json()['id']}")
+    assert removed.status_code == 200, removed.text
+    assert {item["version"] for item in client.get("/api/firmware").json()} == {"1.0.0"}
+    assert client.post("/api/firmware/bench_v1.0.0.bin/verify").json()["firmware"]["id"] == old["id"]
+
+
+def test_delete_firmware_guard_pinned_and_busy(bench_env):
+    """流程用 名称@版本 钉住的版本删不得（单删与删整名都拦）；排队/执行中任务占用的版本也删不得。"""
+    client = TestClient(app_module.app)
+    login(client)
+    entry = client.get("/api/firmware").json()[0]
+    definition = {
+        "schema_version": 1,
+        "name": "钉版本的流程",
+        "product_model": "DEMO",
+        "variables": {},
+        "steps": [{
+            "id": "s1", "name": "烧录", "protocol": "simulator", "timeout_ms": 30000,
+            "retries": 0, "on_fail": "stop",
+            "actions": [{"type": "flash", "firmware": "bench_v1.0.0.bin@1.0.0", "options": {}}],
+        }],
+    }
+    saved = client.post("/api/scripts", json={"definition": definition})
+    assert saved.status_code == 201, saved.text
+
+    blocked = client.delete(f"/api/firmware/{entry['id']}")
+    assert blocked.status_code == 409
+    assert "钉版本的流程" in blocked.json()["detail"]
+    blocked_whole = client.delete("/api/firmware/bench_v1.0.0.bin")
+    assert blocked_whole.status_code == 409
+    assert client.delete(f"/api/scripts/{saved.json()['id']}").status_code == 200
+
+    # 排队任务占用（钉住这个版本的 ID）：单删与删整名都拦
+    bench_env.execute(
+        "INSERT INTO flash_jobs(profile, backend, manual, config_json, firmware_name, firmware_id, sn, status, "
+        "progress, message, details_json, created_at, updated_at) "
+        "VALUES ('p', 'simulator', 1, '{}', ?, ?, 'SN-Q', 'QUEUED', 0, '', '{}', "
+        "'2026-12-13T00:00:00+00:00', '2026-12-13T00:00:00+00:00')",
+        (entry["name"], entry["id"]),
+    )
+    busy = client.delete(f"/api/firmware/{entry['id']}")
+    assert busy.status_code == 409 and "排队/执行中" in busy.json()["detail"]
+    busy_whole = client.delete("/api/firmware/bench_v1.0.0.bin")
+    assert busy_whole.status_code == 409 and "排队/执行中" in busy_whole.json()["detail"]
+
+
 def wait_job(client: TestClient, job_id: int, timeout: float = 15.0) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

@@ -363,8 +363,13 @@ function firmwareRole(item: FirmwareItem): "" | "引导程序" | "应用程序" 
   return "";
 }
 
+/** 行内固件选择的定位：值是条目 ID（提交即钉住这一版）；旧记忆里存的固件名也认（按名跟当前版本）。 */
+function firmwareByIdOrRef(ref: string): FirmwareItem | undefined {
+  return data.firmware.find((entry) => entry.id === ref || entry.name === ref);
+}
+
 function firmwareRoleByName(name: string): string {
-  const item = data.firmware.find((entry) => entry.name === name);
+  const item = firmwareByIdOrRef(name);
   return item ? firmwareRole(item) : "";
 }
 
@@ -372,7 +377,8 @@ function firmwareOptionLabel(item: FirmwareItem, withComponent = false): string 
   const role = firmwareRole(item);
   const component = (item.component || "").trim();
   const prefix = withComponent && component ? `[${component}] ` : "";
-  return `${prefix}v${item.version} · ${item.name}${role ? `（${role}）` : ""}`;
+  const marker = item.active ? "" : "（历史）";
+  return `${prefix}v${item.version} · ${item.name}${role ? `（${role}）` : ""}${marker}`;
 }
 
 /** 固件仓里登记过的产品型号（去重排序）：烧录台行内产品索引下拉的选项。 */
@@ -383,15 +389,23 @@ interface FirmwareGroup {
   items: FirmwareItem[];
 }
 
-/** 行内固件下拉按产品分组：选了产品只显示该产品 + 通用（未指定产品）的固件；"" 显示全部。 */
+/** 行内固件下拉按产品分组：选了产品只显示该产品 + 通用（未指定产品）的固件；"" 显示全部。
+ *  每个固件名的当前版本排在该组最前（默认选它），历史版本跟在后面（label 带「历史」）。 */
 function rowFirmwareGroups(row: JobRow): FirmwareGroup[] {
   const wanted = row.product.trim();
-  const list = wanted
+  const list = (wanted
     ? data.firmware.filter((item) => {
         const model = (item.product_model || "").trim();
         return !model || model === wanted;
       })
-    : data.firmware;
+    : data.firmware
+  )
+    .slice()
+    .sort((a, b) => {
+      if (a.name !== b.name) return a.name.localeCompare(b.name);
+      if (!!a.active !== !!b.active) return a.active ? -1 : 1;
+      return String(b.registered_at || "").localeCompare(String(a.registered_at || ""));
+    });
   // 分组口径：选了产品 → 按部件分组（运控/主控/…，部件即产品下的二级索引）；
   // 全部产品 → 按产品分组（选项文本带部件，见 firmwareOptionLabel）
   const byComponent = Boolean(wanted);
@@ -423,7 +437,7 @@ function rowFirmwareGroups(row: JobRow): FirmwareGroup[] {
 function onRowProductChange(row: JobRow) {
   const wanted = row.product.trim();
   if (!row.firmware) return;
-  const match = data.firmware.find((item) => item.name === row.firmware);
+  const match = firmwareByIdOrRef(row.firmware);
   const model = (match?.product_model || "").trim();
   if (wanted && model && model !== wanted) {
     row.firmware = "";
@@ -769,7 +783,7 @@ function toolOutput(job: FlashJob): string {
               <span v-else class="row-param placeholder"></span>
               <select v-model="row.firmware" class="row-firmware" :aria-label="`第 ${index + 1} 行固件`">
                 <option value="" disabled>选择固件</option>
-                <option v-if="row.firmware && !data.firmware.some((item) => item.name === row.firmware)" :value="row.firmware">
+                <option v-if="row.firmware && !data.firmware.some((item) => item.id === row.firmware || item.name === row.firmware)" :value="row.firmware">
                   {{ row.firmware }}（当前未登记）
                 </option>
                 <optgroup
@@ -777,7 +791,8 @@ function toolOutput(job: FlashJob): string {
                   :key="group.label"
                   :label="`${group.label}（${group.items.length}）`"
                 >
-                  <option v-for="item in group.items" :key="item.name" :value="item.name">{{ firmwareOptionLabel(item, !row.product) }}</option>
+                  <!-- 选项值 = 条目 ID：提交即钉住这一版，登记新版本/切换当前版本不影响已提交任务 -->
+                  <option v-for="item in group.items" :key="item.id" :value="item.id">{{ firmwareOptionLabel(item, !row.product) }}</option>
                 </optgroup>
               </select>
               <input v-model="row.sn" class="row-sn" placeholder="SN（可选）" :aria-label="`第 ${index + 1} 行 SN`">

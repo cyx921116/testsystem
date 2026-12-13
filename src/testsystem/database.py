@@ -301,6 +301,8 @@ CREATE TABLE IF NOT EXISTS flash_jobs (
     -- 手动任务的完整连接参数（含当次选择的串口）；按通道提交的任务为空
     config_json TEXT NOT NULL DEFAULT '{}',
     firmware_name TEXT NOT NULL,
+    -- 提交时钉住的固件版本条目 ID（老任务为空，执行时按名称回退解析）
+    firmware_id TEXT NOT NULL DEFAULT '',
     firmware_version TEXT NOT NULL DEFAULT '',
     firmware_sha256 TEXT NOT NULL DEFAULT '',
     sn TEXT NOT NULL DEFAULT '',
@@ -901,6 +903,11 @@ class Database:
                 columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
                 if "product_model" not in columns:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN product_model TEXT NOT NULL DEFAULT ''")
+            # 烧录任务补 firmware_id：固件仓版本化后提交时钉住具体版本条目，
+            # 登记新版本/切换当前版本不再影响已提交任务的执行内容（老任务留空按名称回退）
+            job_columns = {row["name"] for row in connection.execute("PRAGMA table_info(flash_jobs)").fetchall()}
+            if "firmware_id" not in job_columns:
+                connection.execute("ALTER TABLE flash_jobs ADD COLUMN firmware_id TEXT NOT NULL DEFAULT ''")
             # 产品主索引查询索引：流程/烧录任务/追溯记录/测试运行按产品筛选走索引
             connection.execute("CREATE INDEX IF NOT EXISTS idx_scripts_product ON scripts(product_model)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_flash_jobs_product ON flash_jobs(product_model)")
