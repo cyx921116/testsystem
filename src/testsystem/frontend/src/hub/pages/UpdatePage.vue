@@ -14,6 +14,7 @@ import { clip, fmtBytes, fmtTime } from "../format";
 import { usePolling } from "../composables/usePolling";
 import { hubConsole } from "../stores/console";
 import Panel from "../components/Panel.vue";
+import PasswordInput from "../../components/PasswordInput.vue";
 
 interface UpdatePackage {
   id: number;
@@ -345,7 +346,7 @@ async function installSelf() {
             </label>
             <label class="field">
               <span>访问 token（私仓下载用{{ data.github.has_token ? "；已配置，留空保持不变" : "" }}）</span>
-              <input v-model="github.token" type="password" placeholder="留空保持不变" @input="markDirty" />
+              <PasswordInput v-model="github.token" placeholder="留空保持不变" @input="markDirty" />
             </label>
             <label class="field">
               <span>代理（可选，http://…）</span>

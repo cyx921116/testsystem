@@ -6,6 +6,7 @@ import { formatTime, roleText } from "../lib/format";
 import type { User } from "../lib/types";
 import NavIcon from "../components/NavIcon.vue";
 import AppModal from "../components/AppModal.vue";
+import PasswordInput from "../components/PasswordInput.vue";
 import { confirmDialog } from "../stores/confirm";
 import { session } from "../stores/session";
 import { toast } from "../stores/toast";
@@ -320,7 +321,7 @@ onMounted(() => {
         </div>
         <div class="field">
           <label for="new-password">初始密码</label>
-          <input id="new-password" v-model="createForm.password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="至少 8 位" required>
+          <PasswordInput id="new-password" v-model="createForm.password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="至少 8 位" required />
         </div>
         <div v-if="createForm.role !== 'admin'" class="field span-2">
           <label>可用功能（已按角色默认勾选，可调整）</label>
@@ -343,11 +344,11 @@ onMounted(() => {
         <p class="form-tip">重置后对方需要用新密码重新登录。</p>
         <div class="field">
           <label for="reset-password">新密码</label>
-          <input id="reset-password" v-model="resetForm.password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="8~128 位" required>
+          <PasswordInput id="reset-password" v-model="resetForm.password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="8~128 位" required />
         </div>
         <div class="field">
           <label for="reset-password-confirm">确认新密码</label>
-          <input id="reset-password-confirm" v-model="resetForm.confirm" type="password" autocomplete="new-password" minlength="8" required>
+          <PasswordInput id="reset-password-confirm" v-model="resetForm.confirm" autocomplete="new-password" minlength="8" required />
         </div>
       </form>
       <template #footer>

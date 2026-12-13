@@ -6,6 +6,7 @@ import { markPasswordChanged } from "../stores/session";
 import { modals } from "../stores/modals";
 import { toast } from "../stores/toast";
 import AppModal from "./AppModal.vue";
+import PasswordInput from "./PasswordInput.vue";
 
 /** 修改自己的密码（需验证当前密码，两次输入需一致）。 */
 const form = reactive({ current: "", next: "", confirm: "" });
@@ -41,15 +42,15 @@ async function submit() {
     <form id="password-form" class="password-form" @submit.prevent="submit">
       <div class="field">
         <label for="current-password">当前密码</label>
-        <input id="current-password" v-model="form.current" type="password" autocomplete="current-password" required>
+        <PasswordInput id="current-password" v-model="form.current" autocomplete="current-password" required />
       </div>
       <div class="field">
         <label for="new-own-password">新密码</label>
-        <input id="new-own-password" v-model="form.next" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="8~128 位" required>
+        <PasswordInput id="new-own-password" v-model="form.next" autocomplete="new-password" minlength="8" maxlength="128" placeholder="8~128 位" required />
       </div>
       <div class="field">
         <label for="confirm-own-password">确认新密码</label>
-        <input id="confirm-own-password" v-model="form.confirm" type="password" autocomplete="new-password" minlength="8" required>
+        <PasswordInput id="confirm-own-password" v-model="form.confirm" autocomplete="new-password" minlength="8" required />
       </div>
     </form>
     <template #footer>

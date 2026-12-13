@@ -9,6 +9,7 @@ import { useRouter } from "vue-router";
 import { api } from "../lib/api";
 import type { LoginHints } from "../lib/types";
 import { login, session } from "../stores/session";
+import PasswordInput from "../components/PasswordInput.vue";
 
 type HintAccount = LoginHints["accounts"][number];
 
@@ -82,7 +83,7 @@ async function submit() {
         </div>
         <div class="field">
           <label for="login-password">密码</label>
-          <input id="login-password" v-model="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
+          <PasswordInput id="login-password" v-model="password" autocomplete="current-password" placeholder="请输入密码" required />
         </div>
         <p class="login-error" role="alert">{{ error }}</p>
         <button class="btn btn-primary btn-large btn-block" type="submit" :disabled="submitting">{{ submitting ? "登录中…" : "登录工作站" }}</button>

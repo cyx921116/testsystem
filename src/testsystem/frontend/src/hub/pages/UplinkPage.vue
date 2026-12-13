@@ -15,6 +15,7 @@ import Icon from "../Icon.vue";
 import KpiCard from "../components/KpiCard.vue";
 import Panel from "../components/Panel.vue";
 import Stamp from "../components/Stamp.vue";
+import PasswordInput from "../../components/PasswordInput.vue";
 
 const ENTITY_LABEL: Record<string, string> = {
   flow: "流程", product: "产品", station: "工站", firmware: "固件", repair: "维修登记", run: "测试运行", "report.state": "报告状态",
@@ -193,7 +194,7 @@ const needsBackfill = computed(() => !!data.value?.config.enabled && Number(data
           </label>
           <label class="field wide">
             <span>站点 token</span>
-            <input v-model="form.token" class="input" type="password" autocomplete="new-password" maxlength="200" :placeholder="data?.config.has_token ? '已保存（留空表示不改）' : '在云端控制台的「站点管理」里生成'" />
+            <PasswordInput v-model="form.token" class="input" autocomplete="new-password" maxlength="200" :placeholder="data?.config.has_token ? '已保存（留空表示不改）' : '在云端控制台的「站点管理」里生成'" />
           </label>
           <label class="field">
             <span>上报间隔（秒）</span>

@@ -8,6 +8,7 @@ import { useRoute, useRouter } from "vue-router";
 import { login } from "../../stores/session";
 import { hubConsole } from "../stores/console";
 import { landingPath } from "../router";
+import PasswordInput from "../../components/PasswordInput.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -76,7 +77,7 @@ onMounted(() => firstField.value?.focus());
       </label>
       <label class="field">
         <span>密码</span>
-        <input v-model="password" class="input" name="password" type="password" autocomplete="current-password" />
+        <PasswordInput v-model="password" class="input" name="password" autocomplete="current-password" />
       </label>
       <div v-if="error" class="notice danger" role="alert">{{ error }}</div>
       <button class="btn btn-primary login-submit" type="submit" :disabled="busy">{{ busy ? "正在登录…" : "登录" }}</button>

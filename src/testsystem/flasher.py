@@ -509,6 +509,65 @@ def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
             pass
 
 
+def _record_log_paths(details_json: str) -> list[Path]:
+    """从记录的 details_json 里取日志文件路径；只认数据目录 logs/ 下的文件。
+
+    details_json 是历史数据，不能当成任意路径删文件——校验规则与日志下载接口
+    （app.py 的 download_flash_log）一致：resolve 后必须还在数据目录的 logs/ 里。
+    """
+    try:
+        details = json.loads(details_json or "{}")
+    except (TypeError, ValueError):
+        return []
+    relative = str(details.get("log_file") or "").strip()
+    if not relative:
+        return []
+    data_root = config_data_dir().resolve()
+    logs_root = (data_root / "logs").resolve()
+    path = (data_root / relative).resolve()
+    if not str(path).startswith(str(logs_root)):
+        return []
+    return [path]
+
+
+def _unlink_record_logs(paths: list[Path]) -> None:
+    """删掉记录引用的日志文件（best-effort：文件没了或被占用都不影响记录删除）。"""
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def delete_flash_record(db: Any, record_id: int) -> dict[str, Any]:
+    """删除一条烧录记录（烧录台追溯页的单条删除），返回被删的行。
+
+    只删终端本地：已同步到主服务端（Hub）的副本保留，与烧录台历史删除同一口径。
+    记录引用的工具日志文件一并清理（只认数据目录 logs/ 下的文件）。
+    """
+    with db.transaction() as connection:
+        row = connection.execute("SELECT * FROM flash_records WHERE id = ?", (record_id,)).fetchone()
+        if row is None:
+            raise FlashError(f"烧录记录 #{record_id} 不存在")
+        connection.execute("DELETE FROM flash_records WHERE id = ?", (record_id,))
+    _unlink_record_logs(_record_log_paths(row["details_json"]))
+    return dict(row)
+
+
+def purge_flash_records(db: Any, conditions: list[str], params: list[Any]) -> int:
+    """按筛选条件批量删除烧录记录（烧录台追溯页的「清空筛选结果」），返回删除数。
+
+    conditions/params 由 app 层的 _flash_record_filters() 拼出（与列表/导出同一套筛选）；
+    conditions 为空表示不限条件、删除全部。日志文件清理规则同 delete_flash_record。
+    """
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    with db.transaction() as connection:
+        rows = connection.execute(f"SELECT details_json FROM flash_records {where}", tuple(params)).fetchall()
+        count = connection.execute(f"DELETE FROM flash_records {where}", tuple(params)).rowcount
+    _unlink_record_logs([path for row in rows for path in _record_log_paths(row["details_json"])])
+    return int(count)
+
+
 class BaseFlasher:
     """烧录后端统一接口。config 为该后端的连接参数，结构与协议配置一致为普通 dict。"""
 

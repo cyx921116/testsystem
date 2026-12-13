@@ -643,6 +643,46 @@ async function removeHistoryRow(job: FlashJob) {
   }
 }
 
+/** 删除单条烧录记录（只删终端本地；已同步到主服务端的副本保留）。 */
+async function removeRecord(record: FlashRecordItem) {
+  const ok = await confirmDialog({
+    title: "删除这条烧录记录？",
+    message: `记录 #${record.id}（${record.sn}）将从本机删除，已同步到主服务端的副本不会被删除。`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const result = await api<{ message: string }>(`/api/flash-records/${record.id}`, { method: "DELETE" });
+    toast(result.message || `记录 #${record.id} 已删除`, "success");
+    await loadRecords();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+/** 清空当前筛选条件下的全部烧录记录（含未显示在页内的旧记录；只删终端本地）。 */
+async function clearFilteredRecords() {
+  const ok = await confirmDialog({
+    title: "清空筛选结果？",
+    message: `将删除当前筛选条件下的全部 ${recordTotal.value} 条烧录记录（不止页面显示的 ${records.value.length} 条），已同步到主服务端的副本不会被删除。`,
+    confirmLabel: "全部删除",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const query = recordSearchParams();
+    const result = await api<{ cleared: number; message: string }>(
+      `/api/flash-records${query ? `?${query}` : ""}`,
+      { method: "DELETE" },
+    );
+    toast(result.message || `已删除 ${result.cleared} 条烧录记录`, "success");
+    await loadRecords();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
 function badgeStatus(job: FlashJob): string {
   if (job.status === "OK") return "PASS";
   if (job.status === "FAIL") return "FAIL";
@@ -852,6 +892,13 @@ function toolOutput(job: FlashJob): string {
         <div class="records-actions">
           <a class="btn btn-small btn-secondary" :href="exportUrl">导出 CSV</a>
           <button class="btn btn-small btn-ghost" type="button" :disabled="!records.length" @click="printRecords">打印</button>
+          <button
+            class="btn btn-small btn-ghost"
+            type="button"
+            title="删除当前筛选条件下的全部记录（含未显示在页内的旧记录）"
+            :disabled="!recordTotal || recordsLoading"
+            @click="clearFilteredRecords"
+          >清空筛选结果</button>
         </div>
       </div>
       <div class="card-body records-filters">
@@ -895,9 +942,15 @@ function toolOutput(job: FlashJob): string {
               <td>
                 <a v-if="record.has_log" class="btn btn-small btn-ghost" :href="`/api/flash-records/${record.id}/log`">下载日志</a>
                 <span v-else class="sn-secondary">—</span>
+                <button
+                  class="btn btn-small btn-ghost history-delete"
+                  type="button"
+                  title="删除这条记录（已同步到主服务端的副本保留）"
+                  @click="removeRecord(record)"
+                >删除</button>
               </td>
             </tr>
-            <tr v-if="!records.length"><td colspan="8" class="empty-row">没有符合条件的烧录记录</td></tr>
+            <tr v-if="!records.length"><td colspan="9" class="empty-row">没有符合条件的烧录记录</td></tr>
           </tbody>
         </table>
       </div>

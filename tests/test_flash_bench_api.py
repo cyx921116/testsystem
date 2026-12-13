@@ -368,3 +368,80 @@ def test_auto_sn_and_flash_records_api(bench_env, tmp_path):
     assert exported.text.startswith("\ufeff")
     assert "记录号,SN,产品,烧录结果" in exported.text
     assert "AUTO-000001" in exported.text and "AUTO-000002" in exported.text
+
+
+def test_delete_flash_record(bench_env):
+    """烧录记录单条删除：记录行没了、引用的工具日志一起清理；再删 404、日志下载 404。"""
+    import os
+
+    client = TestClient(app_module.app)
+    login(client)
+    data_root = Path(os.environ["TESTSYSTEM_DATA_DIR"])
+    log_dir = data_root / "logs" / "flash"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "doomed.log").write_text("RESULT: File verified", encoding="utf-8")
+    bench_env.execute(
+        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, firmware_name, firmware_version, "
+        "firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+        "VALUES (NULL, '', 'SN-DEL', '', '', 'fw.bin', '1.0.0', '', 'flashmagic', 1, 'ok', 12, ?, ?)",
+        ('{"log_file": "logs/flash/doomed.log"}', "2026-12-08T00:00:00Z"),
+    )
+    record_id = bench_env.one("SELECT id FROM flash_records WHERE sn = 'SN-DEL'")["id"]
+
+    removed = client.delete(f"/api/flash-records/{record_id}")
+    assert removed.status_code == 200, removed.text
+    body = removed.json()
+    assert body["ok"] is True
+    assert body["record"]["sn"] == "SN-DEL"
+    assert not (log_dir / "doomed.log").exists()
+    assert bench_env.one("SELECT COUNT(*) AS c FROM flash_records WHERE sn = 'SN-DEL'")["c"] == 0
+    assert client.get(f"/api/flash-records/{record_id}/log").status_code == 404
+
+    again = client.delete(f"/api/flash-records/{record_id}")
+    assert again.status_code == 404, again.text
+
+
+def test_purge_flash_records_by_filter(bench_env):
+    """清空筛选结果：只删命中的行、坏筛选 422、不带筛选删光；flash_jobs 历史行不受影响。"""
+    bench_env.save_setting("flasher_profiles", {
+        "default": "default",
+        "profiles": [{"name": "default", "backend": "simulator", "config": {"step_delay_ms": 5}}],
+    })
+    client = TestClient(app_module.app)
+    login(client)
+
+    def insert(sn: str, product: str, ok: int) -> None:
+        bench_env.execute(
+            "INSERT INTO flash_records(run_id, item_path, sn, station, operator, product_model, firmware_name, "
+            "firmware_version, firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+            "VALUES (NULL, '', ?, '', '', ?, 'fw.bin', '1.0.0', '', 'simulator', ?, '', 0, '', ?)",
+            (sn, product, ok, "2026-12-08T00:00:00Z"),
+        )
+
+    insert("SN-P1", "A1S", 1)
+    insert("SN-P2", "A1S", 0)
+    insert("SN-P3", "M4", 1)
+    submitted = client.post("/api/flash-jobs", json={
+        "items": [{"profile": "default", "firmware": "bench_v1.0.0.bin", "sn": "SN-JOB"}],
+    })
+    assert submitted.status_code == 201, submitted.text
+    _wait_no_active(client)
+
+    # 按产品筛：只删命中的（含跨页旧记录），其余（含烧录台任务刚写的记录）保留
+    purged = client.delete("/api/flash-records?product=M4")
+    assert purged.status_code == 200, purged.text
+    assert purged.json()["cleared"] == 1
+    assert purged.json()["ok"] is True
+    assert bench_env.one("SELECT COUNT(*) AS c FROM flash_records WHERE sn = 'SN-P3'")["c"] == 0
+    assert bench_env.one("SELECT COUNT(*) AS c FROM flash_records WHERE sn IN ('SN-P1','SN-P2','SN-JOB')")["c"] == 3
+
+    bad = client.delete("/api/flash-records?ok=2")
+    assert bad.status_code == 422, bad.text
+
+    # 不带筛选 = 删光全部记录；flash_jobs 历史行不受影响（两表无关联）
+    everything = client.delete("/api/flash-records")
+    assert everything.status_code == 200, everything.text
+    assert everything.json()["cleared"] == 3
+    assert bench_env.one("SELECT COUNT(*) AS c FROM flash_records")["c"] == 0
+    history = client.get("/api/flash-jobs").json()
+    assert any(job["sn"] == "SN-JOB" for job in history)

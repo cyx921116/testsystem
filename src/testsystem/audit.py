@@ -38,6 +38,8 @@ ACTION_LABELS: dict[tuple[str, str], str] = {
     ("PUT", "/api/flasher/config"): "保存烧录配置",
     ("PUT", "/api/flasher/profiles"): "保存烧录通道",
     ("POST", "/api/flasher/test"): "测试烧录后端",
+    ("DELETE", "/api/flash-records/{record_id}"): "删除烧录记录",
+    ("DELETE", "/api/flash-records"): "清空烧录记录",
     ("PUT", "/api/settings"): "保存系统设置",
     ("PUT", "/api/mes/config"): "保存 MES 配置",
     ("POST", "/api/mes/sync"): "同步 MES 主数据",

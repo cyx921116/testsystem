@@ -79,12 +79,14 @@ from .flasher import (
     ILLEGAL_FIRMWARE_NAME_CHARS,
     WINDOWS_RESERVED_FILE_NAMES,
     create_flasher,
+    delete_flash_record,
     delete_firmware,
     find_firmware,
     flasher_catalog,
     has_flasher,
     load_firmware_index,
     normalize_flasher_profiles,
+    purge_flash_records,
     register_firmware,
     resolve_flasher_profile,
     serial_port_key,
@@ -2309,6 +2311,35 @@ def download_flash_log(record_id: int) -> FileResponse:
         raise HTTPException(404, "日志文件已不存在（可能被清理）")
     filename = f"{row['sn'] or 'record'}-{row['firmware_name'] or 'flash'}-{record_id}.log"
     return FileResponse(path, filename=filename, media_type="text/plain; charset=utf-8")
+
+
+@app.delete("/api/flash-records/{record_id}")
+def delete_flash_record_by_id(record_id: int) -> dict[str, Any]:
+    """删除一条烧录记录（烧录台追溯页单条删除）；只删终端本地，已同步到 Hub 的副本保留。"""
+    try:
+        row = delete_flash_record(database, record_id)
+    except FlashError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    item = _flash_record_item(row)
+    return {"ok": True, "message": f"烧录记录 #{record_id}（{item['sn']}）已删除", "record": item}
+
+
+@app.delete("/api/flash-records")
+def purge_flash_records_by_filter(
+    sn: str = "",
+    ok: str = "",
+    product: str = "",
+    date_from: str = "",
+    date_to: str = "",
+) -> dict[str, Any]:
+    """按筛选条件批量删除烧录记录（烧录台追溯页「清空筛选结果」）；不带筛选参数 = 删除全部。
+
+    只删终端本地，已同步到 Hub 的副本保留。
+    """
+    conditions, params = _flash_record_filters(sn, ok, product, date_from, date_to)
+    count = purge_flash_records(database, conditions, params)
+    scope = "当前筛选条件下的" if conditions else "全部"
+    return {"ok": True, "cleared": count, "message": f"已删除{scope} {count} 条烧录记录（已同步到主服务端的副本保留）"}
 
 
 @app.get("/api/settings")

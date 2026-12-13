@@ -166,6 +166,8 @@
 | GET | `/api/flash-records` | 烧录台 / 报告中心 / 固件烧录 | 查询参数 `sn`（模糊）、`product`（产品型号精确；`-` = 通用/未指定）、`ok`（`1`/`0`）、`date_from`/`date_to`（本地日期）、`limit`（≤200）、`offset` → `{total, items}`；item 含 SN/产品/固件/版本/SHA-256/后端/结果/耗时/完成时间/`has_log`（自动编号的 SN 形如 `AUTO-000001`） | 422 日期或结果筛选值无效 |
 | GET | `/api/flash-records/export.csv` | 同上 | 同筛选条件 → CSV（带 BOM，Excel 可直接打开） | 422 |
 | GET | `/api/flash-records/{record_id}/log` | 同上 | → 该条记录的厂商工具完整日志（text/plain 下载）；升级前的老记录没有日志文件 | 404 记录不存在 / 没有日志 / 日志文件已被清理 |
+| DELETE | `/api/flash-records/{record_id}` | 同上 | → `{ok, message, record}`。删除一条烧录记录（烧录台追溯页单条删除）；只删终端本地，已同步到主服务端（Hub）的副本保留；记录引用的工具日志文件一并清理 | 404 记录不存在 |
+| DELETE | `/api/flash-records` | 同上 | 查询参数同 `GET` 的筛选部分（`sn`/`product`/`ok`/`date_from`/`date_to`）→ `{ok, cleared, message}`。按筛选条件批量删除，**不带筛选参数 = 删除全部**（页面有二次确认）；只删终端本地，Hub 副本保留 | 422 日期或结果筛选值无效 |
 
 **固件**：`{id, name, version, product_model, description, size, sha256, registered_at}`（校验接口的返回里另带 `path`）。
 
