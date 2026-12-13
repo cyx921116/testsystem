@@ -3,7 +3,7 @@
  *  （stores/carveraConnection），在两页之间切换不断开，离开两页或关闭标签页才释放连接。 */
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
-import { carveraOperations, carveraParamSpecs, manualOpGroups } from "../lib/constants";
+import { carveraOperations, carveraParamSpecs, haltReasonText, manualOpGroups } from "../lib/constants";
 import type { CarveraParamSpec } from "../lib/constants";
 import { downloadText, fileTimestamp, formatTime, formatUptime } from "../lib/format";
 import { loadCarveraFileOptions } from "../stores/carveraFiles";
@@ -301,7 +301,7 @@ function formatStatusSummary(status: any): string {
   if (status.feed) parts.push(`进给倍率 ${status.feed.override ?? 100}%`);
   if (status.laser) parts.push(`激光 ${status.laser.mode ? (status.laser.on ? "输出中" : "模式开") : "关"}`);
   if (status.probe_voltage !== undefined) parts.push(`探针 ${status.probe_voltage} V`);
-  if (status.halt_reason) parts.push(`停机原因 ${status.halt_reason}`);
+  if (status.halt_reason) parts.push(`停机原因 ${haltReasonText(status.halt_reason)}`);
   return parts.join(" ｜ ");
 }
 

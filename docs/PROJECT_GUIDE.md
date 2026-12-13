@@ -1019,7 +1019,10 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `config-get sd k` | 应答 `sd: k is set to v` / `is not in config`；无 SD 卡时不应答 | 解析句子格式；超时提示检查 SD 卡 |
 | `config-set sd k v` | 应答 `sd: k has been set to v`，失败另有说明文字 | 成功归一为 `ok`，失败抛错 |
 | `play` / `abort` / `reset` | 回固件原文（`Playing …` / `Aborted playing or paused file.` / `Rebooting machine in 3 seconds...`），不是 `ok` | 原样返回；断言请按原文写 |
-| `play` 不应答的情形 | 未回零、处于 HALT 状态（此时所有加工指令都被忽略） | 超时信息里附带原因 |
+| `play` 不应答的情形 | 未回零（此时固件打印 `ERROR:Machine has not been homed…` 并把机器置为 HALT）、处于 HALT 状态 | 超时信息里附带原因；play/config_and_run/download_file/upload_file 执行前先查状态，Alarm 时直接报「设备处于 Alarm 状态（停机原因）」并附解锁/回零指引 |
+| HALT 时 Player 指令被静默丢弃 | `Player::on_console_line_received` 开头 `if is_halted(): return`——HALT 状态下 play/download/upload/abort 等全部**无应答**（连 0xB5 取消帧都不回） | play/config_and_run/download_file/upload_file 先做 HALT 预检（一次约 20ms 的状态查询），把真实原因报出来而不是等超时；状态帧 `H:` 停机原因代码已按固件 `Kernel.h` 枚举译成中文（前后端同一张表） |
+| **新一代固件 play 成功时不应答**（A1S v0.0.13 / MakeraZ1 1.1.4 起的架构：ESP32 接管 SD，`download`/`upload`/`ls` 的 LPC1768 处理函数被清空成空函数，play 由 ESP32 打开文件后经 0xF1~0xF3 帧把 G 代码喂给 LPC1768） | 1.0.9 会回 `Playing <路径>`；新一代固件整个镜像里**没有 `Playing %s` 应答字符串**（反推自 A1S v0.0.13 固件包，2026-12-14），成功时一句不回；失败回错误帧（`Error:open file failed[P0]` 文件打不开、`ERROR:Machine has not been homed…` 未回零、`Currently printing…` 正在加工） | `play`/`config_and_run` 先等 1 秒收应答（错误帧/`Playing` 都在这个窗口内出现），静默则轮询状态确认：state→Run/Hold/… 报「加工已开始」，Alarm 报停机原因，一直 Idle 报「未开始加工（核对文件路径与回零）」——不再把"成功但不应答"误报成超时 |
+| 新一代固件的文件传输/目录（ESP32 实现） | 握手仍是 0xB1(MD5)↔0xB2(摘要)+0xB3 序号帧（字符串反推），MD5 旁路文件 `.md5`、压缩缓存 `.lz` 布局不变；**SD 路径做了机型 chroot**：ESP32 的 `/sd` 就是卡上 `<机型>/` 文件夹（TF 卡 `A1S/gcodes/.md5/…`、`A1S/.VCal/…` ↔ 固件字符串 `/sd/gcodes/.md5/%s`、`/sd/.VCal/…`），所以驱动仍用 `/sd/gcodes/…` 即可；忙的文案变成 `machine or file transfer busy`、`Other client is currently uploading/downloading files…`（传输槽是独占的，上次传输卡死会一直占着，需重启机器恢复） | 握手代码不变；HALT 预检 + 0xB5 原因透传已覆盖忙碌/占用的报错显示 |
 | 文件传输 | `download`/`upload` 后设备不发 0xB0：先 0xB1（MD5）↔ 0xB2（摘要）握手，数据帧序号从 1 开始，下载帧长由设备决定（串口 128 / WiFi 8192）；传输出错后设备盲等 1 秒 | 按该握手实现；上位机出错时发 0xB5 取消帧并等待 1 秒再放下一条指令 |
 | UDP 发现广播 | 4 个字段（名称,IP,TCP端口,busy），没有运行状态 | 4/5 字段都接受 |
 | WiFi TCP | 客户端 10 秒无通讯即被设备断开 | 空闲超过 8 秒后的下一次发送先重连；发送失败重连一次 |

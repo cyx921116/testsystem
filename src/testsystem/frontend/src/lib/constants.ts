@@ -85,6 +85,22 @@ export const operatorLabels: Record<string, string> = {
   between: "数值区间", truthy: "为真", exists: "存在且非空",
 };
 
+/** 状态帧 H: 停机原因代码 → 中文说明（固件 Kernel.h 的 HALT_REASON 枚举，与 protocols.py 同表）。 */
+export const carveraHaltReasons: Record<number, string> = {
+  1: "手动急停", 2: "回零失败", 3: "探测失败", 4: "标定失败",
+  5: "换刀回零失败", 6: "刀号无效", 7: "无刀具", 8: "主轴上已有刀具",
+  9: "主轴过热", 10: "软限位", 11: "舱盖打开", 12: "探针无效",
+  13: "急停触发", 14: "电源过热", 15: "未回零",
+  21: "硬限位", 22: "X 轴电机错误", 23: "Y 轴电机错误", 24: "Z 轴电机错误",
+  25: "主轴堵转", 26: "SD 卡错误", 41: "主轴报警（需断电重启）",
+};
+
+export function haltReasonText(reason: unknown): string {
+  const code = Number(reason);
+  if (!Number.isFinite(code)) return String(reason ?? "");
+  return carveraHaltReasons[code] ? `${carveraHaltReasons[code]}（${code}）` : `代码 ${code}`;
+}
+
 /** Carvera/Makera 设备操作（与 protocols.py 的 execute 分支一一对应）。 */
 export const carveraOperations: Record<string, string> = {
   status: "查询机器状态",
