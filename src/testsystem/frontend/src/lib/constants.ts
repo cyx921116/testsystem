@@ -69,13 +69,14 @@ export const actionLabels: Record<string, string> = {
   read_signals: "读取设备信号", set: "设置变量", extract: "文本提数", assert: "结果断言",
   sleep: "延时等待", flash: "固件烧录", print: "打印变量",
   confirm: "人工确认（弹窗）", input: "人工输入数值（弹窗）", camera_view: "摄像头实时画面（弹窗）",
+  ble_provision: "蓝牙配网",
 };
 
 /** 动作类型 → 节点角标缩写。 */
 export const actionSymbols: Record<string, string> = {
   request: "REQ", send: "TX", receive: "RX", execute: "EXE", read_signals: "SIG",
   set: "SET", extract: "RE", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
-  confirm: "ACK", input: "IN", camera_view: "CAM",
+  confirm: "ACK", input: "IN", camera_view: "CAM", ble_provision: "BLE",
 };
 
 /** 断言操作符 → 中文名。 */

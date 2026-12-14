@@ -1,0 +1,620 @@
+"""蓝牙配网（BluFi，规约第 4 章）：协议层 + 假设备端到端 + 流程动作接入。
+
+覆盖：
+- 帧层：CRC16（与 pyBluFi/固件同算法的基准向量）、编解码回环、校验拦截、分片规则；
+- 安全协商：共享密钥 → 盐值异或 → MD5 派生 AES-128 密钥（规约 4.3.1 固定盐值）；
+- WiFi 列表解析与扫描过滤（规约 4.4.2：MK_/MAKERA_Z1_ 前缀、UUID、MAC/RSSI 条件）；
+- 端到端：FakeBlufiDevice 完整模拟 ESP32 配网端（DH 密钥交换、AES 加解密、连接状态机），
+  ``provision_wifi`` 成功 / 设备报错（如未找到 AP）/ 协商超时 / NO_IP 中间态；
+- 流程接入：ble_provision 动作的编译校验与执行器分发（结果落变量、失败转 StepFailure）。
+
+真机蓝牙交互不在单测范围（CI 无适配器）：bleak 链路单独真机联调，这里用假链路注入。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import struct
+import time
+
+import pytest
+
+from testsystem import executor as executor_module
+from testsystem.blufi import (
+    CTRL_CONNECT_WIFI,
+    CTRL_GET_WIFI_LIST,
+    CTRL_GET_WIFI_STATUS,
+    CTRL_SET_OP_MODE,
+    CTRL_SET_SEC_MODE,
+    DATA_NEG,
+    DATA_STA_WIFI_PASSWORD,
+    DATA_STA_WIFI_SSID,
+    DATA_WIFI_CONNECTION_STATE,
+    DATA_WIFI_LIST,
+    DEVICE_NAME_PREFIXES,
+    OP_MODE_STA,
+    PKG_CTRL,
+    PKG_DATA,
+    SECURITY_SALT,
+    STA_CONN_CONNECTING,
+    STA_CONN_NO_IP,
+    STA_CONN_SUCCESS,
+    BluFiError,
+    blufi_crc16,
+    derive_aes_key,
+    encode_frame,
+    encode_fragments,
+    error_text,
+    filter_scan_results,
+    parse_frame,
+    parse_wifi_list,
+    provision_wifi,
+    split_fragments,
+)
+from testsystem.compiler import ScriptValidationError, compile_script
+from testsystem.database import Database
+
+# ---------------------------------------------------------------------------
+# 帧层：CRC16 / 编解码 / 分片
+# ---------------------------------------------------------------------------
+
+
+def test_blufi_crc16_matches_reference() -> None:
+    """CRC16 基准向量：与 pyBluFi（BlufiCRC.calcCRC(0, data)，即固件用的算法）逐位一致。"""
+    assert blufi_crc16(b"123456789") == 0xD64E
+    assert blufi_crc16(b"") == 0x0000
+    # 校验范围 = [Seq, DataLen] + 明文数据：seq=7、len=13、数据 "MAKERA_Z1"
+    assert blufi_crc16(bytes([7, 13]) + b"MAKERA_Z1") == 0x792D
+
+
+def test_frame_roundtrip_plain_and_secured() -> None:
+    """组帧→解析回环：明文帧与「加密+校验」帧都还原出原数据；Type 打包 = (子类型<<2)|包类型。"""
+    key = derive_aes_key(b"\xA5" * 32)
+    plain = encode_frame(PKG_DATA, DATA_STA_WIFI_SSID, 1, "HotSpot-5G".encode())
+    parsed = parse_frame(plain)
+    assert parsed["pkg_type"] == PKG_DATA and parsed["subtype"] == DATA_STA_WIFI_SSID
+    assert parsed["payload"] == b"HotSpot-5G" and not parsed["frag"]
+
+    secured = encode_frame(PKG_DATA, DATA_STA_WIFI_PASSWORD, 2, b"p@ss w0rd", encrypted=True, checksum=True, aes_key=key)
+    assert parse_frame(secured, key)["payload"] == b"p@ss w0rd"
+    assert parse_frame(secured, key)["seq"] == 2
+    # 没有协商密钥时解不出明文，校验必然失败：不允许把密文当明文悄悄放行
+    with pytest.raises(BluFiError):
+        parse_frame(secured)
+
+
+def test_frame_checksum_corruption_detected() -> None:
+    """校验位被破坏必须报错，且报错信息带两侧 CRC 值。"""
+    key = derive_aes_key(b"\x01" * 32)
+    frame = bytearray(encode_frame(PKG_CTRL, CTRL_SET_SEC_MODE, 3, b"\x03", checksum=True))
+    frame[-1] ^= 0xFF
+    with pytest.raises(BluFiError) as exc:
+        parse_frame(bytes(frame), key)
+    assert "CRC16 校验失败" in str(exc.value)
+
+
+def test_split_fragments_rules() -> None:
+    """分片规则：单片负载不分片；超长切多片且尾片只剩 1~2 字节时并入前一片。"""
+    # 空负载与短负载：单帧
+    assert split_fragments(b"", mtu=23, checksum=True) == [b""]
+    assert len(split_fragments(b"abc", mtu=23, checksum=True)) == 1
+    # MTU 23、带校验：每片上限 = 23-4(帧头)-2(总长前缀)-2(校验) = 15
+    chunks = split_fragments(bytes(range(31)), mtu=23, checksum=True)
+    assert [len(chunk) for chunk in chunks] == [15, 16]  # 尾片只剩 1 字节时并入前一片
+    chunks = split_fragments(bytes(range(30)), mtu=23, checksum=True)
+    assert [len(chunk) for chunk in chunks] == [15, 15]
+
+
+def test_encode_fragments_prefix_only_when_fragmented() -> None:
+    """首片带 2 字节总长前缀（仅真正分片时）；空负载与单片不带前缀；末片无分片标志。"""
+    key = derive_aes_key(b"\x02" * 32)
+    # 单片（加密+校验）：没有前缀，末帧无 frag
+    frames = encode_fragments(PKG_DATA, DATA_STA_WIFI_SSID, b"ssid", seq=iter([1]).__next__, checksum=True, aes_key=key)
+    assert len(frames) == 1
+    parsed = parse_frame(frames[0], key)
+    assert parsed["payload"] == b"ssid" and not parsed["frag"]
+
+    # 分片：首片以总长（小端 2 字节）开头且带 frag 标志，末片不带标志
+    payload = bytes(range(40))
+    seqs = iter(range(10))
+    frames = encode_fragments(PKG_DATA, DATA_NEG, payload, seq=lambda: next(seqs), checksum=True)
+    assert len(frames) > 1
+    first = parse_frame(frames[0])
+    assert first["frag"] is True
+    assert first["payload"][:2] == struct.pack("<H", len(payload))
+    assert first["payload"][2:] == payload[: len(first["payload"]) - 2]
+    last = parse_frame(frames[-1])
+    assert last["frag"] is False and last["payload"] == payload[-len(last["payload"]):]
+
+    # 空负载：单帧无数据无前缀（GET_WIFI_STATUS 这类无数据指令）
+    frames = encode_fragments(PKG_CTRL, CTRL_GET_WIFI_STATUS, b"", seq=lambda: 5, encrypted=True, checksum=True, aes_key=key)
+    assert len(frames) == 1 and parse_frame(frames[0], key)["payload"] == b""
+
+
+def test_derive_aes_key_uses_salt_xor_md5() -> None:
+    """密钥派生：共享密钥逐字节异或固定盐值（模 32 循环）后 MD5（规约 4.3.1）。"""
+    assert len(SECURITY_SALT) == 32 and SECURITY_SALT[:18] == b"Z1_BLUFI_SALT_2025"
+    shared = bytes(range(64))  # 64 字节 > 盐值 32：验证模 32 循环
+    expected = hashlib.md5(bytes(b ^ SECURITY_SALT[i % 32] for i, b in enumerate(shared))).digest()
+    assert derive_aes_key(shared) == expected
+    assert len(derive_aes_key(b"\x00")) == 16  # 输出固定 16 字节（AES-128）
+
+
+def test_error_text_translations() -> None:
+    """错误码中文翻译（规约 4.2.3 错误码表）：常见原因码都在表里。"""
+    assert "未找到 AP" in error_text(201)
+    assert "四次握手超时" in error_text(15)
+    assert "安全模块未初始化" in error_text(4)
+    assert "未知错误码" in error_text(99)
+
+
+# ---------------------------------------------------------------------------
+# 扫描过滤与 WiFi 列表解析
+# ---------------------------------------------------------------------------
+
+
+def test_filter_scan_results() -> None:
+    """规约 4.4.2 过滤：新前缀 MK_、旧前缀 MAKERA_Z1_、UUID 命中、RSSI/MAC/精确名条件。"""
+    results = [
+        {"name": "MK_A1S01", "address": "AA:BB:CC:DD:EE:01", "rssi": -40, "service_uuids": []},
+        {"name": "MAKERA_Z1_OLD", "address": "AA:BB:CC:DD:EE:02", "rssi": -60, "service_uuids": []},
+        {"name": "JBL_CLIP5", "address": "AA:BB:CC:DD:EE:03", "rssi": -30, "service_uuids": []},
+        {"name": None, "address": "AA:BB:CC:DD:EE:04", "rssi": -50,
+         "service_uuids": ["0000ffff-0000-1000-8000-00805f9b34fb"]},
+        {"name": "MK_FAR", "address": "AA:BB:CC:DD:EE:05", "rssi": -95, "service_uuids": []},
+    ]
+    matched = filter_scan_results(results)
+    addresses = [item["address"] for item in matched]
+    assert "AA:BB:CC:DD:EE:01" in addresses and "AA:BB:CC:DD:EE:02" in addresses
+    assert "AA:BB:CC:DD:EE:04" in addresses  # 只广播 UUID 没有名字的也命中
+    assert "AA:BB:CC:DD:EE:03" not in addresses  # 普通蓝牙音箱不命中
+    assert "AA:BB:CC:DD:EE:05" in addresses  # -95 高于默认下限 -100，命中
+
+    # 显式收紧 RSSI：-50（含）以上留下（EE:01 -40、EE:04 -50）
+    assert [item["address"] for item in filter_scan_results(results, min_rssi=-50)] == ["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:04"]
+    by_mac = filter_scan_results(results, mac="aa:bb:cc:dd:ee:02")
+    assert [item["address"] for item in by_mac] == ["AA:BB:CC:DD:EE:02"]
+    by_name = filter_scan_results(results, name_exact="MK_A1S01")
+    assert [item["address"] for item in by_name] == ["AA:BB:CC:DD:EE:01"]
+    assert all(item["matched_by"] == "name_prefix" for item in matched if item["name"])
+    assert DEVICE_NAME_PREFIXES == ("MAKERA_Z1_", "MK_")
+
+
+def test_parse_wifi_list() -> None:
+    """WiFi 列表格式（规约 4.5 步骤 3）：[SSID长度(含RSSI字节), RSSI(有符号), SSID数据, …]。"""
+    data = bytes([len("Office") + 1, 0xC4]) + b"Office"  # RSSI -60
+    workshop = "生产车间-5G".encode()
+    data += bytes([len(workshop) + 1, 0x50]) + workshop  # 长度字节按 UTF-8 字节数 + 1
+    data += bytes([0])  # 长度 0 的脏尾（解析应停住不崩）
+    entries = parse_wifi_list(data)
+    assert [{"ssid": e["ssid"], "rssi": e["rssi"]} for e in entries] == [
+        {"ssid": "Office", "rssi": -60},
+        {"ssid": "生产车间-5G", "rssi": 0x50},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 假设备端到端：FakeBlufiDevice + FakeGattLink（模拟 ESP32 配网端）
+# ---------------------------------------------------------------------------
+
+
+class FakeBlufiDevice:
+    """按规约实现一个会话级的 ESP32 配网端：DH 协商、AES 加解密、连接状态机。
+
+    status_sequence 按每次状态轮询弹出（None 表示停在当前值）；connect_error 在
+    触发连接时回 ERROR 报文（如 201 未找到 AP）；silent=True 不回任何帧（超时用例）。
+    """
+
+    def __init__(
+        self,
+        *,
+        connect_error: int | None = None,
+        status_sequence: list[int] | None = None,
+        silent: bool = False,
+        unplugged: bool = False,
+    ) -> None:
+        self.ssid: str | None = None
+        self.password: str | None = None
+        self.op_mode: int | None = None
+        self.sta_conn = STA_CONN_CONNECTING
+        self.secured = False
+        self.connect_error = connect_error
+        self.status_sequence = status_sequence or []
+        self.silent = silent
+        self.unplugged = unplugged
+        self.closed = False
+        self._associated = False
+        self._aes_key: bytes | None = None
+        self._rx_buffer = bytearray()
+        self._rx_fragmenting = False
+        self._seq = 0
+        self._notify: callable | None = None  # type: ignore[valid-type]
+
+    # --- 传输侧 ---
+    def attach(self, notify) -> None:
+        """记录通知回调（FakeGattLink 连接时注入）。"""
+        self._notify = notify
+
+    def _next_seq(self) -> int:
+        self._seq = (self._seq + 1) & 0xFF
+        return self._seq
+
+    def _send(self, pkg_type: int, subtype: int, payload: bytes = b"", *, encrypted: bool = False, checksum: bool = False) -> None:
+        """像真设备一样把应答拆成 ≤20 字节的 BLE 通知帧逐帧发出。"""
+        frames = encode_fragments(
+            pkg_type, subtype, payload, seq=self._next_seq,
+            encrypted=encrypted, checksum=checksum, mtu=20, aes_key=self._aes_key,
+        )
+        for frame in frames:
+            assert self._notify is not None
+            self._notify(frame)
+
+    # --- 协议侧 ---
+    def on_write(self, data: bytes) -> None:
+        """收到主机一帧：解析（已加密的先解密）、分片重组、按子类型处理。"""
+        if self.silent:
+            return
+        frame = parse_frame(data, self._aes_key)
+        payload = bytes(frame["payload"])
+        if frame["frag"]:
+            # 与会话侧同一规则：只有首片带 2 字节总长前缀
+            if not self._rx_fragmenting:
+                self._rx_fragmenting = True
+                self._rx_buffer.extend(payload[2:])
+            else:
+                self._rx_buffer.extend(payload)
+            return
+        self._rx_buffer.extend(payload)
+        body = bytes(self._rx_buffer)
+        self._rx_buffer.clear()
+        self._rx_fragmenting = False
+        self._dispatch(frame["pkg_type"], frame["subtype"], body)
+
+    def _dispatch(self, pkg_type: int, subtype: int, data: bytes) -> None:
+        if pkg_type == PKG_DATA and subtype == DATA_NEG:
+            if data and data[0] == 0x00:
+                return  # 总长度报文：记录用不到，等密钥数据
+            self._handle_dh_key_data(data[1:])
+        elif pkg_type == PKG_CTRL and subtype == CTRL_SET_SEC_MODE:
+            if data and data[0] & 0x03 == 0x03:  # 数据校验 + 数据加密
+                self.secured = True
+            self._send(PKG_CTRL, 0x00, bytes([data[0]]))  # ACK
+        elif pkg_type == PKG_CTRL and subtype == CTRL_SET_OP_MODE:
+            self.op_mode = data[0] if data else None
+            self._send(PKG_CTRL, 0x00, bytes([data[0] if data else 0]))
+        elif pkg_type == PKG_DATA and subtype == DATA_STA_WIFI_SSID:
+            self.ssid = data.decode("utf-8")
+        elif pkg_type == PKG_DATA and subtype == DATA_STA_WIFI_PASSWORD:
+            self.password = data.decode("utf-8")
+        elif pkg_type == PKG_CTRL and subtype == CTRL_CONNECT_WIFI:
+            if self.connect_error is not None:
+                self.sta_conn = 0x01
+                self._send(PKG_DATA, 0x12, bytes([self.connect_error]), encrypted=True, checksum=True)
+            else:
+                self.sta_conn = STA_CONN_CONNECTING
+                self._associated = False  # 首次轮询时"关联完成"变 SUCCESS，模拟真实时序
+        elif pkg_type == PKG_CTRL and subtype == CTRL_GET_WIFI_STATUS:
+            if self.status_sequence:
+                self.sta_conn = self.status_sequence.pop(0)
+            elif self.sta_conn == STA_CONN_CONNECTING and not self._associated:
+                self.sta_conn = STA_CONN_SUCCESS  # 模拟设备侧关联完成
+            self._send(PKG_DATA, DATA_WIFI_CONNECTION_STATE, bytes([self.op_mode or 0, self.sta_conn, 0]), encrypted=True, checksum=True)
+        elif pkg_type == PKG_CTRL and subtype == CTRL_GET_WIFI_LIST:
+            payload = bytes([len("Office") + 1, 0xC4]) + b"Office"
+            self._send(PKG_DATA, DATA_WIFI_LIST, payload, encrypted=True, checksum=True)
+        elif pkg_type == PKG_CTRL and subtype == 0x08:  # CLOSE_CONNECTION
+            self.closed = True
+
+    def _handle_dh_key_data(self, data: bytes) -> None:
+        """解析主机的 [P_len(2B) P | G_len(2B) G | Y_len(2B) Y]，算共享密钥并回设备公钥。"""
+        from cryptography.hazmat.primitives.asymmetric import dh
+
+        index = 0
+        p_len = int.from_bytes(data[index : index + 2], "big"); index += 2
+        p = int.from_bytes(data[index : index + p_len], "big"); index += p_len
+        g_len = int.from_bytes(data[index : index + 2], "big"); index += 2
+        g = int.from_bytes(data[index : index + g_len], "big"); index += g_len
+        y_len = int.from_bytes(data[index : index + 2], "big"); index += 2
+        y_host = int.from_bytes(data[index : index + y_len], "big")
+
+        numbers = dh.DHParameterNumbers(p, g)
+        parameters = numbers.parameters()
+        private_key = parameters.generate_private_key()
+        shared = private_key.exchange(dh.DHPublicNumbers(y_host, numbers).public_key())
+        self._aes_key = derive_aes_key(shared)
+        y_device = private_key.public_key().public_numbers().y
+        self._send(PKG_DATA, DATA_NEG, y_device.to_bytes(max(1, (y_device.bit_length() + 7) // 8), "big"))
+
+
+class FakeGattLink:
+    """bleak 链路的替身：connect/start_notify/write/close 同签名，直连假设备。"""
+
+    def __init__(self, device: FakeBlufiDevice) -> None:
+        self.device = device
+        self.address = ""
+        self.mtu = 23
+        self._notify = None
+
+    async def connect(self, address: str, timeout_s: float = 10.0) -> dict:
+        if self.device.unplugged:
+            raise BluFiError(f"BLE 设备 {address} 连接失败")
+        self.address = address
+        self._notify = self.device._send and (lambda frame: self._on_notify(frame))
+        self._notify_raw = None
+        return {"address": address, "mtu": self.mtu}
+
+    async def start_notify(self, callback) -> None:
+        # 设备的应答经这里推进会话；call_soon 避免在 write 调用栈里同步回调
+        loop = asyncio.get_running_loop()
+        self._notify_raw = callback
+        self.device.attach(lambda frame: loop.call_soon(callback, frame))
+
+    async def write(self, data: bytes) -> None:
+        await asyncio.sleep(0)
+        self.device.on_write(bytes(data))
+
+    async def close(self) -> None:
+        self.address = ""
+
+
+def run_provision(device: FakeBlufiDevice, **overrides) -> dict:
+    """用假链路跑一遍 provision_wifi（512 位 DH 加速测试；设备 MAC 固定跳过扫描）。"""
+    defaults = {
+        "device_address": "AA:BB:CC:DD:EE:FF",
+        "key_size": 512,
+        "connect_timeout_s": 5,
+        "negotiate_timeout_s": 5,
+        "status_timeout_s": 10,
+    }
+    defaults.update(overrides)
+    return provision_wifi("TestWiFi-5G", "p@ss1234", link_factory=lambda: FakeGattLink(device), **defaults)
+
+
+def test_provision_wifi_success_end_to_end() -> None:
+    """端到端成功：协商→下发（密文到设备）→触发连接→轮询到 SUCCESS；设备侧密钥/数据一致。"""
+    device = FakeBlufiDevice()
+    result = run_provision(device)
+    assert result["ok"] is True, result["message"]
+    assert result["negotiated"] is True
+    assert result["sta_conn"] == STA_CONN_SUCCESS
+    assert "连接成功并获取 IP" in result["message"]
+    assert result["device"]["address"] == "AA:BB:CC:DD:EE:FF"
+    assert result["elapsed_ms"] >= 0
+    # 设备侧收到的就是明文 SSID/密码（会话加密传输，设备用协商密钥解开）
+    assert device.ssid == "TestWiFi-5G" and device.password == "p@ss1234"
+    assert device.op_mode == OP_MODE_STA and device.secured is True
+    assert device.closed is True  # 会话收尾发了 CLOSE_CONNECTION
+
+
+def test_provision_wifi_no_ap_found() -> None:
+    """设备回 ERROR(201)：结果 ok=False，错误码与中文原因透出。"""
+    device = FakeBlufiDevice(connect_error=201)
+    result = run_provision(device)
+    assert result["ok"] is False
+    assert result["error_code"] == 201
+    assert "未找到 AP" in result["message"]
+
+
+def test_provision_wifi_negotiate_timeout() -> None:
+    """设备装聋（不回任何帧）：协商按 negotiate_timeout 超时失败，消息提示检查配网模式。"""
+    device = FakeBlufiDevice(silent=True)
+    result = run_provision(device, negotiate_timeout_s=0.5)
+    assert result["ok"] is False
+    assert "安全协商超时" in result["message"]
+    assert result["negotiated"] is False
+
+
+def test_provision_wifi_intermediate_states_then_success() -> None:
+    """中间态轮询：CONNECTING → NO_IP → SUCCESS 依次经过，最终成功。"""
+    device = FakeBlufiDevice(status_sequence=[STA_CONN_CONNECTING, STA_CONN_NO_IP, STA_CONN_SUCCESS])
+    result = run_provision(device, status_timeout_s=15)
+    assert result["ok"] is True
+    assert result["sta_conn"] == STA_CONN_SUCCESS
+    assert result["op_mode"] == OP_MODE_STA
+
+
+def test_provision_wifi_with_list_option() -> None:
+    """wifi_list=True：结果附带设备扫描到的热点列表（获取失败也不拦配网）。"""
+    device = FakeBlufiDevice()
+    result = run_provision(device, wifi_list=True)
+    assert result["ok"] is True
+    assert result["wifi_list"] == [{"ssid": "Office", "rssi": -60}]
+
+
+def test_provision_wifi_device_unplugged() -> None:
+    """连接失败（设备不在）：直接失败并带中文原因。"""
+    device = FakeBlufiDevice(unplugged=True)
+    result = run_provision(device)
+    assert result["ok"] is False
+    assert "连接失败" in result["message"]
+
+
+def test_provision_wifi_rejects_bad_ssid() -> None:
+    """SSID 超长（>32 字节）：发送前就被本地校验拦下，不触设备。"""
+    device = FakeBlufiDevice()
+    result = provision_wifi(
+        "S" * 33, "", device_address="AA:BB:CC:DD:EE:FF", key_size=512,
+        link_factory=lambda: FakeGattLink(device), negotiate_timeout_s=5, status_timeout_s=5,
+    )
+    assert result["ok"] is False and "SSID 超长" in result["message"]
+    assert device.ssid is None
+
+
+def test_provision_wifi_auto_scan_picks_strongest(monkeypatch) -> None:
+    """未指定设备时自动扫描取信号最强的 Makera 设备（不能在事件循环里再嵌套 asyncio.run）。"""
+    from testsystem import blufi as blufi_module
+
+    device = FakeBlufiDevice()
+
+    async def fake_scan(**kwargs):
+        return [
+            {"name": "MK_WEAK", "address": "AA:BB:CC:DD:EE:0A", "rssi": -80, "matched_by": "name_prefix"},
+            {"name": "MK_STRONG", "address": "AA:BB:CC:DD:EE:0B", "rssi": -35, "matched_by": "name_prefix"},
+        ]
+
+    monkeypatch.setattr(blufi_module, "scan_devices_async", fake_scan)
+    result = provision_wifi(
+        "TestWiFi-5G", "p@ss1234", key_size=512,
+        link_factory=lambda: FakeGattLink(device),
+        negotiate_timeout_s=5, connect_timeout_s=5, status_timeout_s=10,
+    )
+    assert result["ok"] is True, result["message"]
+    # 连的是信号最强的那台，且广播名进了结果
+    assert result["device"]["address"] == "AA:BB:CC:DD:EE:0B"
+    assert result["device"]["name"] == "MK_STRONG"
+    assert result["device"]["rssi"] == -35
+
+
+def test_provision_wifi_scan_no_device(monkeypatch) -> None:
+    """扫描不到 Makera 设备：失败并提示检查配网模式，不建立任何连接。"""
+    from testsystem import blufi as blufi_module
+
+    device = FakeBlufiDevice()
+
+    async def fake_scan(**kwargs):
+        return []
+
+    monkeypatch.setattr(blufi_module, "scan_devices_async", fake_scan)
+    result = provision_wifi(
+        "TestWiFi-5G", "", key_size=512,
+        link_factory=lambda: FakeGattLink(device),
+        scan_timeout_s=0.5,
+    )
+    assert result["ok"] is False
+    assert "未发现 Makera 配网设备" in result["message"]
+    assert device.closed is False  # 没连过设备
+
+
+# ---------------------------------------------------------------------------
+# 流程接入：编译校验 + 执行器分发
+# ---------------------------------------------------------------------------
+
+
+def v1_script(actions: list[dict], *, timeout_ms: int = 30000) -> dict:
+    """单个测试项的 v1 流程（ble_provision 不依赖通讯项，协议用内置 simulator 占位）。"""
+    return {
+        "schema_version": 1,
+        "name": "蓝牙配网测试流程",
+        "product_model": "DBG-BLUFI",
+        "variables": {},
+        "steps": [{
+            "id": "net", "name": "给设备配网", "protocol": "simulator", "timeout_ms": timeout_ms,
+            "retries": 0, "on_fail": "stop", "actions": actions,
+        }],
+    }
+
+
+def provision_action(**overrides) -> dict:
+    """一条合法的蓝牙配网动作；覆盖值传 None 表示删除该字段。"""
+    action = {
+        "type": "ble_provision",
+        "ssid": "${wifi_ssid}",
+        "password": "${wifi_pwd}",
+        "device_name": "",
+        "device_address": "",
+        "save_as": "ble_result",
+        "options": {"wifi_list": False, "status_timeout_ms": 20000},
+    }
+    for key, value in overrides.items():
+        if value is None:
+            action.pop(key, None)
+        else:
+            action[key] = value
+    return {key: value for key, value in action.items() if value != "" or key in {"ssid", "device_name", "device_address"}}
+
+
+def test_compile_ble_provision_action() -> None:
+    """合法动作编译通过，字段原样保留。"""
+    script = compile_script(v1_script([provision_action()]))
+    action = script["steps"][0]["actions"][0]
+    assert action["type"] == "ble_provision"
+    assert action["ssid"] == "${wifi_ssid}" and action["save_as"] == "ble_result"
+    assert action["options"]["status_timeout_ms"] == 20000
+
+
+@pytest.mark.parametrize(
+    "mutate, expect",
+    [
+        ({"ssid": ""}, "ssid 不能为空"),
+        ({"ssid": None}, "ssid 不能为空"),
+        ({"ssid": "OK", "save_as": "1bad"}, "save_as 不是合法变量名"),
+        ({"ssid": "OK", "device_address": 123}, "device_address 必须是文本"),
+        ({"ssid": "OK", "options": []}, "options 必须是 JSON 对象"),
+        ({"ssid": "OK", "options": {"wifi_list": "yes"}}, "wifi_list 必须是布尔值"),
+        ({"ssid": "OK", "options": {"scan_timeout_ms": 0}}, "scan_timeout_ms"),
+    ],
+)
+def test_compile_ble_provision_rejects_bad_fields(mutate: dict, expect: str) -> None:
+    """非法字段给出可定位的中文错误。"""
+    with pytest.raises(ScriptValidationError) as exc:
+        compile_script(v1_script([provision_action(**mutate)]))
+    assert any(expect in error for error in exc.value.errors), exc.value.errors
+
+
+def test_executor_runs_ble_provision(tmp_path, monkeypatch) -> None:
+    """执行器分发：渲染模板 → 调 provision_wifi → 结果进 last_response 与 save_as 变量。"""
+    database = Database(tmp_path / "blufi-executor.db")
+    database.initialize()
+    ex = executor_module.TestExecutor(database)
+    seen: dict = {}
+
+    def fake_provision(ssid, password, **kwargs):
+        seen.update({"ssid": ssid, "password": password, **kwargs})
+        seen["progress_callable"] = kwargs.get("on_progress")
+        return {"ok": True, "message": "配网成功", "sta_conn": 0, "sta_conn_text": "连接成功并获取 IP"}
+
+    monkeypatch.setattr(executor_module, "provision_wifi", fake_provision)
+    step = {"id": "net", "timeout_ms": 30000, "actions": [provision_action()]}
+    context = {"run_id": "r1", "wifi_ssid": "HotSpot-5G", "wifi_pwd": "12345678"}
+    last_value, _, _ = ex._execute_actions(step, context, {})
+    assert last_value == "配网成功"
+    assert context["last_response"]["ok"] is True
+    assert context["ble_result"]["sta_conn"] == 0
+    # 模板已渲染、分阶段超时按默认值传入、进度回调就位
+    assert seen["ssid"] == "HotSpot-5G" and seen["password"] == "12345678"
+    assert seen["device_name"] == "" and seen["wifi_list"] is False
+    assert seen["scan_timeout_s"] == 10.0 and seen["status_timeout_s"] == 20.0
+    assert callable(seen["progress_callable"])
+
+
+def test_executor_provision_failure_becomes_step_failure(tmp_path, monkeypatch) -> None:
+    """配网失败（BluFiError）转 StepFailure，消息带中文原因。"""
+    from testsystem.executor import StepFailure
+
+    database = Database(tmp_path / "blufi-executor-fail.db")
+    database.initialize()
+    ex = executor_module.TestExecutor(database)
+
+    def fake_provision(ssid, password, **kwargs):
+        raise BluFiError("配网失败：未找到 AP（WIFI_REASON_NO_AP_FOUND，错误码 201）", 201)
+
+    monkeypatch.setattr(executor_module, "provision_wifi", fake_provision)
+    step = {"id": "net", "timeout_ms": 30000, "actions": [provision_action(ssid="Fixed-SSID")]}
+    with pytest.raises(StepFailure) as exc:
+        ex._execute_actions(step, {"run_id": "r1"}, {})
+    assert "蓝牙配网失败" in str(exc.value) and "未找到 AP" in str(exc.value)
+    assert exc.value.actual == {"ssid": "Fixed-SSID"}
+
+
+def test_executor_provision_hard_timeout(tmp_path, monkeypatch) -> None:
+    """BLE 卡死：总超时（各阶段之和，封顶测试项剩余时限）到点即判失败，不等卡住的适配器。"""
+    import time as time_module
+
+    database = Database(tmp_path / "blufi-executor-hang.db")
+    database.initialize()
+    ex = executor_module.TestExecutor(database)
+
+    def hanging_provision(ssid, password, **kwargs):
+        time_module.sleep(5)
+        return {"ok": True, "message": "不该到达"}
+
+    monkeypatch.setattr(executor_module, "provision_wifi", hanging_provision)
+    action = provision_action(options={"scan_timeout_ms": 1000, "connect_timeout_ms": 1000,
+                                       "negotiate_timeout_ms": 1000, "status_timeout_ms": 1000})
+    step = {"id": "net", "timeout_ms": 60000, "actions": [action]}
+    started = time.monotonic()
+    with pytest.raises(Exception) as exc:
+        ex._execute_ble_provision(action, step, {"run_id": "r1"}, budget_ms=60000)
+    assert "蓝牙配网失败" in str(exc.value)
+    elapsed = time.monotonic() - started
+    assert 4 <= elapsed < 5  # 4 秒总预算（4×1s）到点即返回，不等 5 秒的假任务跑完

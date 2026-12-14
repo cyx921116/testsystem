@@ -113,6 +113,7 @@ export const actionLabels: Record<string, string> = {
   confirm: "人工确认（弹窗）",
   input: "人工输入数值（弹窗）",
   camera_view: "摄像头实时画面（弹窗）",
+  ble_provision: "蓝牙配网",
 };
 
 /** 断言操作符 → 中文名。 */

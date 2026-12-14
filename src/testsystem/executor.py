@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
+from .blufi import BluFiError, provision_wifi
 from .data_codec import CODEC_OVERRIDE_KEYS, DataCodecError, build_frame, parse_frame
 from .database import DEFAULT_FLASHER_CONFIG, Database
 from .flasher import (
@@ -1030,6 +1031,123 @@ class TestExecutor:
             raise error_box["error"]
         return result_box["result"]
 
+    def _provision_progress(self, run_id: str, item_id: str) -> Any:
+        """生成蓝牙配网进度回调：把阶段消息写到测试项 message，前端轮询可见。"""
+        def report(message: str) -> None:
+            """把配网阶段消息写入测试项 message 字段，前端轮询可见。"""
+            self.db.execute(
+                "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
+                (f"蓝牙配网：{message}", run_id, item_id),
+            )
+
+        return report
+
+    def _execute_ble_provision(
+        self,
+        action: dict[str, Any],
+        step: dict[str, Any],
+        context: dict[str, Any],
+        budget_ms: int,
+    ) -> dict[str, Any]:
+        """执行蓝牙配网动作：渲染模板参数 → 调 blufi.provision_wifi；失败转为 StepFailure。
+
+        budget_ms 为测试项剩余时限：各阶段超时上限与总超时都不越过它，
+        避免 BLE 卡住时测试项拖过 timeout_ms 仍判 PASS。
+        """
+        options = render_template(action.get("options", {}), context)
+        if not isinstance(options, dict):
+            options = {}
+        stages: dict[str, int] = {}
+        total = 0
+        for key, default in (
+            ("scan_timeout_ms", 10000),
+            ("connect_timeout_ms", 10000),
+            ("negotiate_timeout_ms", 10000),
+            ("status_timeout_ms", 45000),
+        ):
+            try:
+                value = int(options.get(key, default))
+            except (TypeError, ValueError):
+                value = int(default)
+            stages[key] = value
+            total += value
+        total_ms = min(total, budget_ms)
+
+        def template(field: str) -> str:
+            """渲染动作里的文本字段（缺失按空串）。"""
+            raw = action.get(field)
+            return str(render_template(raw, context)).strip() if isinstance(raw, str) else ""
+
+        def render_text(field: str) -> str:
+            """渲染可选文本字段：非字符串（如 JSON null）按空串处理；不 strip，密码/SSID 可能含空格。"""
+            raw = action.get(field)
+            return str(render_template(raw, context)) if isinstance(raw, str) else ""
+
+        request = {
+            "ssid": render_text("ssid"),
+            "password": render_text("password"),
+            "device_name": template("device_name"),
+            "device_address": template("device_address"),
+            "scan_timeout_s": stages["scan_timeout_ms"] / 1000,
+            "connect_timeout_s": stages["connect_timeout_ms"] / 1000,
+            "negotiate_timeout_s": stages["negotiate_timeout_ms"] / 1000,
+            "status_timeout_s": max(1.0, min(stages["status_timeout_ms"], total_ms) / 1000),
+            "wifi_list": bool(options.get("wifi_list", False)),
+        }
+        progress = self._provision_progress(str(context.get("run_id", "")), str(step.get("id", "")))
+        try:
+            return self._run_provision_with_timeout(request, progress, total_ms)
+        except BluFiError as exc:
+            raise StepFailure(f"蓝牙配网失败：{exc}", actual={"ssid": request["ssid"]}) from exc
+        except TimeoutError as exc:
+            raise StepFailure(
+                f"蓝牙配网失败：{total_ms} ms 内没有完成（蓝牙适配器/设备可能无响应），确认后重试",
+                actual={"ssid": request["ssid"]},
+            ) from exc
+
+    def _run_provision_with_timeout(
+        self, request: dict[str, Any], on_progress: Any, timeout_ms: int
+    ) -> dict[str, Any]:
+        """在子线程里跑配网并强制超时：BLE 链路卡住时测试流程不会永远挂着。
+
+        超时后线程只能等它自己退出（asyncio/bleak 内部有各自超时兜底），
+        这里先判失败让流程继续，不再等卡住的蓝牙适配器。
+        """
+        result_box: dict[str, Any] = {}
+        error_box: dict[str, BaseException] = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                result_box["result"] = provision_wifi(
+                    request["ssid"],
+                    request["password"],
+                    device_name=request["device_name"],
+                    device_address=request["device_address"],
+                    scan_timeout_s=request["scan_timeout_s"],
+                    connect_timeout_s=request["connect_timeout_s"],
+                    negotiate_timeout_s=request["negotiate_timeout_s"],
+                    status_timeout_s=request["status_timeout_s"],
+                    wifi_list=request["wifi_list"],
+                    on_progress=on_progress,
+                )
+            except BaseException as exc:  # noqa: BLE001 - 带回主线程统一处理
+                error_box["error"] = exc
+            finally:
+                done.set()
+
+        threading.Thread(target=run, name="flow-ble-provision", daemon=True).start()
+        if not done.wait(timeout=max(1, int(timeout_ms)) / 1000):
+            raise TimeoutError(
+                f"蓝牙配网超时（卡死）：{int(timeout_ms)} ms 内没有完成"
+            )
+        if "error" in error_box:
+            raise error_box["error"]
+        result = result_box["result"]
+        if not result.get("ok"):
+            raise BluFiError(str(result.get("message") or "配网失败"))
+        return result
+
     def _execute_actions(
         self,
         step: dict[str, Any],
@@ -1162,6 +1280,16 @@ class TestExecutor:
                 result = self._execute_flash(
                     action, step, context, flashers if flashers is not None else {}, on_progress, item_path,
                     max(1, int(remaining_ms)),
+                )
+                last_value = result["message"]
+                context["last_response"] = result
+                if action.get("save_as"):
+                    context[action["save_as"]] = result
+                continue
+            if action_type == "ble_provision":
+                # 蓝牙配网：与烧录同类（自带链路的设备侧动作），不占用本测试项的通讯项
+                result = self._execute_ble_provision(
+                    action, step, context, max(1, int(remaining_ms)),
                 )
                 last_value = result["message"]
                 context["last_response"] = result

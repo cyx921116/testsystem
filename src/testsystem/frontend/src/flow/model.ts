@@ -35,6 +35,11 @@ export function createAction(type: string, protocol?: string): Action {
     assert: { type, actual: "${response}", operator: "equals", expected: "PASS" },
     sleep: { type, duration_ms: 500 },
     flash: { type, firmware: "", target: "", save_as: "flash_result", options: { erase: true, verify: true, reset: true, timeout_ms: 60000 } },
+    // 蓝牙配网：ssid 支持 ${变量}；设备留空自动扫描取信号最强的 Makera 设备，结果可断言 ${变量.ok}
+    ble_provision: {
+      type, ssid: "", password: "", device_name: "", device_address: "", save_as: "ble_result",
+      options: { scan_timeout_ms: 10000, connect_timeout_ms: 10000, negotiate_timeout_ms: 10000, status_timeout_ms: 45000, wifi_list: false },
+    },
     print: { type, value: "${last_response}", label: "" },
     // 人工确认：默认不设超时（一直等员工点确认）；timeout_ms 留空即不限制
     confirm: { type, message: "" },
