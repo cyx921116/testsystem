@@ -29,7 +29,10 @@ ERROR_AFTER_ATTEMPTS = 3
 
 
 def dependencies(definition: Any, staged: set[str]) -> list[str]:
-    """流程里写死引用的固件名中，还没到位的那几个（``${变量}`` 写法要到运行时才知道，不管）。"""
+    """流程里写死引用的固件名中，还没到位的那几个（``${变量}`` 写法要到运行时才知道，不管）。
+
+    名称@版本 的钉住写法按名字部分比对（同步队列按固件名走）。
+    """
     from ..compiler import iter_test_nodes
 
     names: list[str] = []
@@ -43,8 +46,9 @@ def dependencies(definition: Any, staged: set[str]) -> list[str]:
             if not isinstance(name, str) or "${" in name:
                 continue
             name = name.strip()
-            if name in staged and name not in names:
-                names.append(name)
+            base = name.rpartition("@")[0] if "@" in name else name
+            if base in staged and base not in names:
+                names.append(base)
     return names
 
 
@@ -146,14 +150,13 @@ def _next_attempt(attempts: int, now: datetime) -> str:
 
 
 def _in_use(db: Any, name: str) -> bool:
-    """烧录台有排队 / 执行中的任务用着这份固件：这时不能换文件，等任务结束。"""
-    return (
-        db.one(
-            "SELECT 1 AS hit FROM flash_jobs WHERE firmware_name = ? AND status IN ('QUEUED', 'RUNNING') LIMIT 1",
-            (name,),
-        )
-        is not None
-    )
+    """烧录台有排队 / 执行中的任务用着这份固件（按名，或钉住了这个名字的任一版本）：
+    这时不能换文件，等任务结束。"""
+    version_ids = {str(item.get("id")) for item in load_firmware_index() if item.get("name") == name}
+    for row in db.all("SELECT firmware_name, firmware_id FROM flash_jobs WHERE status IN ('QUEUED', 'RUNNING')"):
+        if str(row["firmware_name"]) == name or str(row["firmware_id"] or "") in version_ids:
+            return True
+    return False
 
 
 def _install(client: HubClient, name: str, payload: dict[str, Any]) -> None:

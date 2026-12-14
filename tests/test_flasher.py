@@ -6,14 +6,19 @@ import pytest
 
 from testsystem.flasher import (
     FlashError,
-    summarize_tool_error,
-    SimulatorFlasher,
-    create_flasher,
+    activate_firmware,
+    delete_firmware,
     find_firmware,
+    firmware_blob_dir,
+    firmware_dir,
+    firmware_storage_path,
     flasher_catalog,
     load_firmware_index,
     register_firmware,
     sha256_file,
+    summarize_tool_error,
+    SimulatorFlasher,
+    create_flasher,
     validate_flash_request,
 )
 
@@ -26,12 +31,20 @@ def firmware_repo(tmp_path, monkeypatch):
     return source
 
 
+def _second_build(tmp_path):
+    """同名字不同内容的固件文件（模拟改版重传）。"""
+    source = tmp_path / "app.bin"
+    source.write_bytes(b"\x05\x06\x07\x08" * 64)
+    return source
+
+
 def test_register_and_find_firmware(firmware_repo):
     entry = register_firmware(firmware_repo, version="1.2.0", product_model="DEMO-100")
     assert entry["name"] == "app.bin"
     assert entry["version"] == "1.2.0"
     assert entry["size"] == 256
     assert entry["sha256"] == sha256_file(firmware_repo)
+    assert entry["active"] is True
     assert len(load_firmware_index()) == 1
 
     by_name = find_firmware("app.bin")
@@ -40,15 +53,71 @@ def test_register_and_find_firmware(firmware_repo):
     assert by_name["path"]
 
 
-def test_delete_firmware_removes_entry_and_file(firmware_repo):
-    from testsystem.flasher import delete_firmware
-    from testsystem.flasher import firmware_dir
+def test_register_same_name_new_content_adds_version(firmware_repo, tmp_path):
+    """同名固件改版重传 = 新增版本条目：旧版本条目与文件原样保留，新版本成为当前版本。"""
+    old = register_firmware(firmware_repo, version="1.0.0")
+    new = register_firmware(_second_build(tmp_path), version="1.1.0")
+    index = load_firmware_index()
+    assert len(index) == 2
+    assert old["id"] != new["id"]
+    assert {item["id"] for item in index} == {old["id"], new["id"]}
+    # 当前版本指针切到新版本，旧版本原样保留（active=False，内容不变）
+    old_after = next(item for item in index if item["id"] == old["id"])
+    new_after = next(item for item in index if item["id"] == new["id"])
+    assert old_after["active"] is False and old_after["sha256"] == old["sha256"]
+    assert new_after["active"] is True
+    # 裸名称解析到当前版本，旧文件还在仓里（内容寻址 blob 保留原扩展名）
+    assert find_firmware("app.bin")["id"] == new["id"]
+    assert firmware_blob_dir().joinpath(f"{old['sha256']}.bin").is_file()
+    assert find_firmware("app.bin@1.0.0")["id"] == old["id"]
+    assert find_firmware(old["id"])["id"] == old["id"]
 
+
+def test_register_same_name_same_content_relables(firmware_repo):
+    """同名同内容重复登记：只改那条登记的版本/描述，不另增历史条目。"""
+    first = register_firmware(firmware_repo, version="1.0.0", description="")
+    again = register_firmware(firmware_repo, version="1.0.1", description="补登记")
+    index = load_firmware_index()
+    assert len(index) == 1
+    assert index[0]["id"] == first["id"]
+    assert index[0]["version"] == "1.0.1"
+    assert index[0]["description"] == "补登记"
+    assert again["id"] == first["id"]
+
+
+def test_register_set_active_false_keeps_current(firmware_repo, tmp_path):
+    """set_active=False 只入库不动当前指针；设为当前版本的仍是旧版。"""
+    old = register_firmware(firmware_repo, version="1.0.0")
+    newer = register_firmware(_second_build(tmp_path), version="2.0.0", set_active=False)
+    assert find_firmware("app.bin")["id"] == old["id"]
+    assert next(item for item in load_firmware_index() if item["id"] == newer["id"])["active"] is False
+    # 手动激活切到新版，再切回旧版（回滚）
+    assert activate_firmware(newer["id"])["id"] == newer["id"]
+    assert find_firmware("app.bin")["id"] == newer["id"]
+    assert activate_firmware(old["id"])["id"] == old["id"]
+    assert find_firmware("app.bin")["id"] == old["id"]
+
+
+def test_register_different_name_same_content_shares_blob(firmware_repo, tmp_path):
+    """不同名字的同内容固件共享同一份 blob；按名字删除只删自己的条目，blob 留给另一个名字。"""
+    other = tmp_path / "other.bin"
+    other.write_bytes(firmware_repo.read_bytes())
+    first = register_firmware(firmware_repo, version="1.0.0")
+    second = register_firmware(other, version="1.0.0")
+    assert first["sha256"] == second["sha256"]
+    assert first["stored_name"] == second["stored_name"], "同内容同扩展名共享一份 blob"
+    assert firmware_blob_dir().joinpath(first["stored_name"]).is_file()
+    delete_firmware("other.bin")
+    assert firmware_blob_dir().joinpath(first["stored_name"]).is_file()
+    assert find_firmware("app.bin")["id"] == first["id"]
+
+
+def test_delete_firmware_removes_entry_and_file(firmware_repo):
     entry = register_firmware(firmware_repo, version="1.0.0")
     deleted = delete_firmware("app.bin")
-    assert deleted["id"] == entry["id"]
+    assert [item["id"] for item in deleted] == [entry["id"]]
     assert load_firmware_index() == []
-    assert not (firmware_dir() / "app.bin").exists()
+    assert not firmware_storage_path(entry).exists()
     with pytest.raises(FlashError, match="固件未登记"):
         find_firmware("app.bin")
     # 同名固件可以重新登记（拿到新条目）
@@ -57,26 +126,42 @@ def test_delete_firmware_removes_entry_and_file(firmware_repo):
 
 
 def test_delete_firmware_by_id_and_missing(firmware_repo):
-    from testsystem.flasher import delete_firmware
-
     entry = register_firmware(firmware_repo, version="1.0.0")
     deleted = delete_firmware(entry["id"])
-    assert deleted["name"] == "app.bin"
+    assert deleted[0]["name"] == "app.bin"
     with pytest.raises(FlashError, match="固件未登记"):
         delete_firmware("app.bin")
 
 
-def test_register_same_name_replaces_index_entry(firmware_repo):
-    register_firmware(firmware_repo, version="1.0.0")
-    register_firmware(firmware_repo, version="1.1.0")
+def test_delete_single_version_promotes_newest_remaining(firmware_repo, tmp_path):
+    """按 ID 删当前版本时自动把当前指针移到剩余最新的一版；按裸名称删 = 全部版本。"""
+    old = register_firmware(firmware_repo, version="1.0.0")
+    newer = register_firmware(_second_build(tmp_path), version="1.1.0")
+    removed = delete_firmware(newer["id"])
+    assert [item["id"] for item in removed] == [newer["id"]]
     index = load_firmware_index()
-    assert len(index) == 1
-    assert index[0]["version"] == "1.1.0"
+    assert [item["id"] for item in index] == [old["id"]]
+    assert index[0]["active"] is True
+    assert find_firmware("app.bin")["id"] == old["id"]
+    # 裸名称删除一次带走所有版本
+    register_firmware(_second_build(tmp_path), version="1.2.0")
+    removed_all = delete_firmware("app.bin")
+    assert len(removed_all) == 2
+    assert load_firmware_index() == []
+
+
+def test_delete_firmware_by_name_and_version_pin(firmware_repo, tmp_path):
+    """名称@版本 钉住删除单个版本；同名同版本号多份内容时取登记最新的一份。"""
+    old = register_firmware(firmware_repo, version="1.0.0")
+    newer = register_firmware(_second_build(tmp_path), version="1.1.0")
+    removed = delete_firmware("app.bin@1.1.0")
+    assert [item["id"] for item in removed] == [newer["id"]]
+    assert find_firmware("app.bin")["id"] == old["id"]
 
 
 def test_find_firmware_rejects_tampered_file(firmware_repo):
-    register_firmware(firmware_repo, version="1.0.0")
-    tampered = firmware_repo.with_name("firmware") / "app.bin"
+    entry = register_firmware(firmware_repo, version="1.0.0")
+    tampered = firmware_storage_path(entry)
     tampered.write_bytes(b"broken")
     with pytest.raises(FlashError, match="校验和不匹配"):
         find_firmware("app.bin")
@@ -103,6 +188,28 @@ def test_validate_flash_request_merges_defaults(firmware_repo):
     assert request["variables"] == {}
     explicit = validate_flash_request({"firmware": "app.bin", "options": {"timeout_ms": 1500}})
     assert explicit["options"]["timeout_ms"] == 1500
+
+
+def test_build_flash_record_fills_firmware_identity_on_failure(firmware_repo):
+    """BUG-22 同类：失败收尾没带固件身份时，按请求里的固件引用补齐（executor 失败路径走这里）；
+    引用解析不出（固件被删/文件丢失）至少把引用本身记下来，失败记录不丢身份。"""
+    from testsystem.flasher import build_flash_record
+
+    register_firmware(firmware_repo, version="1.0.0")
+    failed = build_flash_record({"firmware": "app.bin", "sn": "SN-1"}, {"ok": False, "firmware": {}}, {})
+    assert failed["firmware"]["name"] == "app.bin"
+    assert failed["firmware"]["version"] == "1.0.0"
+    assert failed["firmware"]["sha256"] == sha256_file(firmware_repo)
+    # 固件已不在仓里：引用本身落进记录，不再留空
+    missing = build_flash_record({"firmware": "gone.bin", "sn": "SN-2"}, {"ok": False, "firmware": {}}, {})
+    assert missing["firmware"]["name"] == "gone.bin"
+    # 成功路径后端已回填身份时不重复解析、不覆盖
+    filled = build_flash_record(
+        {"firmware": "app.bin"},
+        {"ok": True, "firmware": {"name": "app.bin", "version": "9.9.9", "sha256": "a" * 64}},
+        {},
+    )
+    assert filled["firmware"] == {"name": "app.bin", "version": "9.9.9", "sha256": "a" * 64}
 
 
 def test_validate_flash_request_rejects_bad_input(firmware_repo):
@@ -300,3 +407,34 @@ def test_load_firmware_index_backfills_address_range(tmp_path, monkeypatch, firm
     reloaded = load_firmware_index()
     old = next(item for item in reloaded if item["name"] == "fw.hex")
     assert (old["start_address"], old["end_address"]) == (0x4000, 0x4010)
+
+
+def test_load_firmware_index_backfills_version_fields(tmp_path, monkeypatch):
+    """版本化之前的老固件仓（文件按原文件名放在固件仓根目录，清单条目没有 stored_name / active）：
+    读取时补齐内存视图——stored_name 沿用原文件名，恰有一条当前版本；老位置文件能通过校验。"""
+    import json as _json
+
+    from testsystem.flasher import save_firmware_index, sha256_file
+
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
+    firmware_dir().mkdir(parents=True, exist_ok=True)
+    legacy_file = firmware_dir() / "app.bin"
+    legacy_file.write_bytes(b"\x01\x02\x03\x04" * 64)
+    legacy_entry = {
+        "id": "fw_old",
+        "name": "app.bin",
+        "version": "1.0.0",
+        "size": legacy_file.stat().st_size,
+        "sha256": sha256_file(legacy_file),
+        "registered_at": "2026-01-01T00:00:00+00:00",
+    }
+    save_firmware_index([legacy_entry])
+    reloaded = load_firmware_index()
+    assert reloaded[0]["stored_name"] == "app.bin"
+    assert reloaded[0]["active"] is True
+    # 老条目文件在固件仓根目录，按名字能找到并校验通过
+    found = find_firmware("app.bin")
+    assert found["id"] == "fw_old"
+    # 清单文件本身没有被读取过程改写（下次登记/删除才落盘）
+    on_disk = _json.loads((firmware_dir() / "firmware.json").read_text(encoding="utf-8"))
+    assert "stored_name" not in on_disk[0]

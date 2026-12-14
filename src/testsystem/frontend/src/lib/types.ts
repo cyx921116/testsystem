@@ -349,8 +349,13 @@ export interface ParseSpec {
 }
 
 export interface FirmwareItem {
+  /** 条目 ID：提交烧录任务 / 校验 / 激活用它精确定位到某一个版本 */
+  id: string;
+  /** 固件名（= 文件名）：同名条目构成这个固件的版本历史 */
   name: string;
   version: string;
+  /** 是否当前版本（同名固件恰有一条 active；流程和烧录台里没钉版本的引用烧它） */
+  active?: boolean;
   product_model?: string;
   /** 固件所属整机部件（运控/主控/主轴电机/打刀电机/3D探针无线通讯模块），空 = 通用 */
   component?: string;

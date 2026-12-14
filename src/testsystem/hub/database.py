@@ -150,6 +150,40 @@ class HubDatabase(Database):
         )
         #   aging_cycles：这一轮实际跑的流程（通道另选了流程时与任务流程不同）
         _add_columns(connection, "aging_cycles", {"script_name": "TEXT", "script_version": "INTEGER"})
+        # v6：固件仓版本化。老表 name 是主键（同名只能一行，重新上传即覆盖），版本化要同名多行
+        # 并存，主键约束去不掉只能整表重建；存量行（每个名字一行）按当前版本迁入，active=1。
+        # 下面的建表语句与 schema.py 里 firmware 的定义保持一致
+        firmware_columns = _columns(connection, "firmware")
+        if firmware_columns and "id" not in firmware_columns:
+            connection.execute("DROP INDEX IF EXISTS idx_hub_firmware_product")
+            connection.execute("ALTER TABLE firmware RENAME TO firmware_legacy")
+            connection.execute(
+                "CREATE TABLE firmware ("
+                "id TEXT PRIMARY KEY,"
+                "name TEXT NOT NULL,"
+                "active INTEGER NOT NULL DEFAULT 1,"
+                "version TEXT NOT NULL DEFAULT '',"
+                "product_model TEXT NOT NULL DEFAULT '',"
+                "component TEXT NOT NULL DEFAULT '',"
+                "description TEXT NOT NULL DEFAULT '',"
+                "size INTEGER NOT NULL DEFAULT 0,"
+                "sha256 TEXT NOT NULL,"
+                "released_by TEXT NOT NULL DEFAULT '',"
+                "revision INTEGER NOT NULL DEFAULT 0,"
+                "created_at TEXT NOT NULL,"
+                "updated_at TEXT NOT NULL,"
+                "deleted_at TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO firmware(id, name, active, version, product_model, component, description, size, "
+                "sha256, released_by, revision, created_at, updated_at, deleted_at) "
+                "SELECT 'fw_' || lower(hex(randomblob(16))), name, 1, version, product_model, component, "
+                "description, size, sha256, released_by, revision, created_at, updated_at, deleted_at "
+                "FROM firmware_legacy"
+            )
+            connection.execute("DROP TABLE firmware_legacy")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_hub_firmware_name ON firmware(name)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_hub_firmware_product ON firmware(product_model, deleted_at)")
 
     def prune_tombstones(self, days: int = TOMBSTONE_KEEP_DAYS) -> int:
         """清掉过了保留期的老化任务墓碑（任务连同通道、台档案、轮次一起删），返回删除的任务数。

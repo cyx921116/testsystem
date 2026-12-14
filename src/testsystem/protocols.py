@@ -923,7 +923,19 @@ class CarveraProtocol(BaseProtocol):
         "abort": "HALT 状态下固件忽略 abort/suspend/resume/play 等加工指令",
         "suspend": "HALT 状态下固件忽略 abort/suspend/resume/play 等加工指令",
         "resume": "HALT 状态下固件忽略 abort/suspend/resume/play 等加工指令",
+        "download": "HALT 状态下固件忽略 download/upload；设备忙或文件不存在时回 0xB5 取消帧",
+        "upload": "HALT 状态下固件忽略 download/upload；设备忙或建不了文件时回 0xB5 取消帧",
         "config-get": "设备没有 SD 卡（或卡上没有 config.txt）时不应答 config-get sd",
+    }
+
+    #: 状态帧 H: 停机原因代码 → 中文说明（固件 Kernel.h 的 HALT_REASON 枚举）
+    HALT_REASON_LABELS = {
+        1: "手动急停", 2: "回零失败", 3: "探测失败", 4: "标定失败",
+        5: "换刀回零失败", 6: "刀号无效", 7: "无刀具", 8: "主轴上已有刀具",
+        9: "主轴过热", 10: "软限位", 11: "舱盖打开", 12: "探针无效",
+        13: "急停触发", 14: "电源过热", 15: "未回零",
+        21: "硬限位", 22: "X 轴电机错误", 23: "Y 轴电机错误", 24: "Z 轴电机错误",
+        25: "主轴堵转", 26: "SD 卡错误", 41: "主轴报警（需断电重启）",
     }
 
     #: 设备在结束帧/取消帧之后还可能紧跟打印原因（mv/mkdir 的回显、取消传输的原因），再收这么久
@@ -1242,6 +1254,89 @@ class CarveraProtocol(BaseProtocol):
             raise ProtocolError(f"设备拒绝执行：{refusal}")
         return result
 
+    def _require_not_halted(self, timeout_ms: int, action: str, hint: str = "") -> None:
+        """执行交给 Player 模块的指令（play/download/upload…）前确认设备不在 HALT（Alarm）状态。
+
+        固件 Player::on_console_line_received 开头就是 ``if is_halted(): return``——HALT 状态下
+        这些指令被**静默丢弃**（连 0xB5 取消帧都不会回），上位机只能干等出超时，看起来像通讯故障。
+        这里先花一次状态查询（约 20ms）把真实原因直接报出来，页面据此引导用户先解锁/回零。
+        预检的状态查询最多等 5 秒：健康链路上 ? 应答只要几十毫秒，传输出于其它原因失败时
+        不应让这次预检把配置里很长的传输超时（如 800s）原样用在等待上。
+        """
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=min(timeout_ms, 5000))
+        except ProtocolError as exc:
+            text = str(exc)
+            if text.startswith(self.TIMEOUT_MESSAGE):
+                extra = f"；{hint}" if hint else ""
+                raise ProtocolError(f"{text}（下发{action}前的状态查询未应答{extra}）") from None
+            raise
+        if str(status.get("state", "")).strip().lower() != "alarm":
+            return
+        reason = status.get("halt_reason")
+        label = self.HALT_REASON_LABELS.get(reason) if isinstance(reason, int) else None
+        detail = f"（{label}，代码 {reason}）" if label else (f"（原因代码 {reason}）" if reason is not None else "")
+        raise ProtocolError(
+            f"设备处于 Alarm 状态{detail}：固件此时会忽略{action}，请先执行解锁 $X 排除告警"
+            "（未回零时再执行回零 $H）后重试"
+        )
+
+    #: play 应答首等窗口：老固件（1.0.9）会很快回 “Playing …”；新固件（A1S v0.0.13 起）成功时不应答
+    PLAY_REPLY_WINDOW_S = 1.0
+
+    #: play 静默后轮询状态确认加工是否开始的总时长
+    PLAY_VERIFY_WINDOW_S = 6.0
+
+    def _play_request(self, path: str, timeout_ms: int) -> Any:
+        """下发 ``play <path>`` 并按两代固件的差异确认结果。
+
+        反推自固件包（2026-12-14，只读字符串/源码核对）：
+
+        - 1.0.9（旧台架）：Player::play_command 打开文件后回 “Playing <路径>\\r\\n”；
+        - A1S v0.0.13 / MakeraZ1 1.1.4（新一代，ESP32 接管 SD）：ESP32 处理 play、把 G 代码
+          以 0xF1~0xF3 帧喂给 LPC1768，**成功时对主机一句都不回**；失败时回错误帧
+          （“Error:open file failed[P0]”/“ERROR:Machine has not been homed…”/“Currently printing…”）。
+
+        所以不能只等应答：先等一个短窗口收错误/Playing；静默说明走了新一代路径，
+        再轮询状态确认加工真的开始了（state→Run/Hold/SUSPEND…），避免把“成功但不应答”
+        误报成超时、也避免把“没执行”误报成成功。
+        """
+        try:
+            result = self.request(f"play {path}", timeout_ms=max(timeout_ms, int(self.PLAY_REPLY_WINDOW_S * 1000)))
+        except ProtocolError as exc:
+            if str(exc).startswith(self.TIMEOUT_MESSAGE):
+                result = None  # 新一代固件成功时静默
+            else:
+                raise
+        if result is not None:
+            refusal = self._refusal(result)
+            if refusal:
+                raise ProtocolError(f"设备拒绝执行：{refusal}")
+            return result
+        deadline = time.monotonic() + self.PLAY_VERIFY_WINDOW_S
+        last_state = ""
+        while time.monotonic() < deadline:
+            try:
+                status = self.request(CMD_STATUS, timeout_ms=1000)
+            except ProtocolError:
+                status = {}
+            state = str(status.get("state", "")).strip()
+            last_state = state or last_state
+            if state.upper() in {"RUN", "HOLD", "SUSPEND", "WAIT", "TOOL", "HOME"}:
+                return f"加工已开始（当前状态 {state}；新一代固件 play 成功时无应答）"
+            if state.upper() == "ALARM":
+                reason = status.get("halt_reason")
+                label = self.HALT_REASON_LABELS.get(reason) if isinstance(reason, int) else None
+                detail = f"（{label}，代码 {reason}）" if label else (f"（代码 {reason}）" if reason is not None else "")
+                raise ProtocolError(
+                    f"play 后设备进入 Alarm 状态{detail}：文件未执行，请先解锁 $X（未回零时再 $H）后重试"
+                )
+            time.sleep(0.3)
+        raise ProtocolError(
+            "设备未开始加工：新一代固件 play 成功时无应答，而状态一直保持 "
+            f"{last_state or 'Idle'}——请确认文件在设备 SD 上（可先「列出文件目录」核对路径）与机器已回零"
+        )
+
     def _execute(self, operation: str, params: dict[str, Any]) -> Any:
         """execute 的无锁实现：把结构化操作映射为规约指令并校验参数范围。"""
         self.connect()
@@ -1265,8 +1360,9 @@ class CarveraProtocol(BaseProtocol):
             path = str(params.get("path", "")).strip()
             if not path:
                 raise ProtocolError("play 操作需要 path 参数（设备上的 G 代码绝对路径）")
+            self._require_not_halted(timeout, "加工（play）", self.SILENT_HINTS["play"])
             self._upload_local_if_given(params, path, timeout)
-            return self._checked_request(f"play {path}", timeout)
+            return self._play_request(path, timeout)
         if operation in {"abort", "suspend", "resume"}:
             return self._checked_request(operation, timeout)
         if operation == "estop":
@@ -1416,6 +1512,7 @@ class CarveraProtocol(BaseProtocol):
             raise ProtocolError("target 仅支持 clearance/work_origin/anchor1/anchor2/path_origin")
         if operation == "config_and_run":  # buffer … + play（Config and Run，规约 2.4-24、3.5）
             path = self._required(params, "path")
+            self._require_not_halted(timeout, "加工（config_and_run）", self.SILENT_HINTS["play"])
             self._upload_local_if_given(params, path, timeout)
             if params.get("leveling"):
                 buffer = self._leveling_command(params, buffered=True)
@@ -1428,7 +1525,7 @@ class CarveraProtocol(BaseProtocol):
             else:
                 buffer = f"buffer M495 X{self._num(params, 'x')}Y{self._num(params, 'y')}P1"
             self.request(buffer, timeout_ms=timeout)
-            return self.request(f"play {path}", timeout_ms=timeout)
+            return self._play_request(path, timeout)
         if operation == "query_time":  # time（不带参数查询机器当前时间，规约 2.4-29）
             text = str(self.request("time", timeout_ms=timeout))
             pair = parse_kv_text(text)
@@ -1460,8 +1557,10 @@ class CarveraProtocol(BaseProtocol):
                     ) from None
                 raise
         if operation == "download_file":
+            self._require_not_halted(timeout, "文件下载（download）", self.SILENT_HINTS["download"])
             return self._download_file(params, timeout)
         if operation == "upload_file":
+            self._require_not_halted(timeout, "文件上传（upload）", self.SILENT_HINTS["upload"])
             return self._upload_file(params, timeout)
         if operation == "discover":
             return self._discover(params)

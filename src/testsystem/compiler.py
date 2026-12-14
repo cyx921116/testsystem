@@ -39,7 +39,7 @@ SUPPORTED_PROTOCOLS = {
     "carvera",
 }
 # 动作类型：收发/执行设备操作/读取设备信号/变量赋值/文本提数/断言/延时/固件烧录/打印变量/人工确认/人工输入/摄像头实时画面
-ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", "extract", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view"}
+ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", "extract", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view", "ble_provision"}
 # 人工交互（confirm/input）超时上限：1 小时（等员工操作的等待不该受测试项 timeout_ms 那种短时限约束）
 INTERACTION_TIMEOUT_MAX_MS = 3600000
 #: “文本提数”存入变量的方式：auto 能转成数字的转数值、其余保持文本；number 必须是数值；text 一律保持文本
@@ -423,6 +423,25 @@ def _validate_action(
             errors.append(f"{path}.host 必须是文本（设备 IP，留空则自动发现）")
         elif "${" not in host and not _HOST_PATTERN.fullmatch(host.strip()):
             errors.append(f"{path}.host 不是合法的 IP 或主机名")
+    elif action_type == "ble_provision":
+        # 蓝牙配网（规约第 4 章）：给设备配 WiFi。ssid 必填（支持 ${变量}），密码可空（开放网络）；
+        # device_name/device_address 留空则自动扫描取信号最强的 Makera 设备（前缀 MK_/MAKERA_Z1_）
+        if "ssid" not in action or not str(action.get("ssid", "")).strip():
+            errors.append(f"{path}.ssid 不能为空（WiFi 名称，支持 ${{变量}}）")
+        for field in ("ssid", "password", "device_name", "device_address"):
+            if field in action and not isinstance(action[field], str):
+                errors.append(f"{path}.{field} 必须是文本")
+        if "save_as" in action and not VARIABLE_PATTERN.fullmatch(str(action["save_as"])):
+            errors.append(f"{path}.save_as 不是合法变量名")
+        options = action.get("options", {})
+        if not isinstance(options, dict):
+            errors.append(f"{path}.options 必须是 JSON 对象")
+        else:
+            for key in ("scan_timeout_ms", "connect_timeout_ms", "negotiate_timeout_ms", "status_timeout_ms"):
+                if key in options:
+                    _number(options[key], f"{path}.options.{key}", errors, 1000, 300000)
+            if "wifi_list" in options and not isinstance(options["wifi_list"], bool):
+                errors.append(f"{path}.options.wifi_list 必须是布尔值（是否顺带返回扫描到的热点列表）")
     elif action_type == "print":
         # 打印变量：value 填 ${变量名} 或变量路径（也可是固定值）；label 为可选的显示名
         if action.get("value") is None or action.get("value") == "":

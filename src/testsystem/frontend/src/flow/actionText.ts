@@ -31,6 +31,11 @@ export function actionSummary(action: Record<string, any>): string {
       return `${text(action.duration_ms ?? action.ms ?? action.timeout_ms)} ms`;
     case "flash":
       return text(action.firmware);
+    case "ble_provision":
+      // 蓝牙配网：SSID + 设备定位方式（填了 MAC/名称显示之，留空显示自动扫描）
+      return [text(action.ssid), text(action.device_address || action.device_name) || "自动扫描设备"]
+        .filter(Boolean)
+        .join(" · ");
     case "print":
       return text(action.value);
     case "confirm":

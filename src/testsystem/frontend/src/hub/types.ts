@@ -723,7 +723,12 @@ export interface HubStation {
 }
 
 export interface HubFirmware {
+  /** 版本行 ID：校验 / 激活 / 单版本删除按它精确定位 */
+  id: string;
+  /** 固件名（= 文件名）：同名多行 = 版本历史 */
   name: string;
+  /** 是否当前版本（同名恰一行 active；终端下载的就是它） */
+  active: boolean;
   version: string;
   product_model: string;
   component: string;

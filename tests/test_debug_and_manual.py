@@ -477,10 +477,41 @@ def test_debug_run_from_selected_step_v2(admin: TestClient) -> None:
     assert run["debug"]["target_done"] is True
 
 
+def test_debug_stop_interrupts_running_item_v2(admin: TestClient) -> None:
+    """v2 控制流调试中止同样立即打断执行中的长 sleep（与 v1 同一套 abort 通道）。"""
+    definition = control_script()
+    definition["steps"][0]["actions"].insert(0, {"type": "sleep", "duration_ms": 1500})
+    script_id = create_script(admin, definition)
+    started = admin.post("/api/test-runs", json={
+        "sn": "DBG-V2-STOP-1", "script_id": script_id, "debug": {"mode": "only", "target": "v2_step1"},
+    })
+    assert started.status_code == 201, started.text
+    run = started.json()
+    time.sleep(0.2)
+    stopped_at = time.monotonic()
+    stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
+    assert stopped.status_code == 200, stopped.text
+    deadline = stopped_at + 1.2
+    while time.monotonic() < deadline:
+        run = admin.get(f"/api/test-runs/{run['id']}").json()
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+    assert run["status"] == "FAIL"
+    assert "调试已手动中止" in (run["error"] or "")
+    item = next(item for item in run["items"] if item["node_id"] == "v2_step1")
+    assert item["status"] == "FAIL"
+    assert "调试已手动中止" in (item["message"] or "")
+
+
 def test_debug_run_stop_direct_mode(admin: TestClient) -> None:
-    """直接执行模式没有暂停点，stop 随时受理：当前测试项跑完后退出，运行判 FAIL。"""
+    """直接执行模式没有暂停点，stop 随时受理并立即生效：打断执行中的长 sleep，运行判 FAIL。
+
+    中止不再等当前测试项跑完：正在执行的项按「调试已手动中止」落库（立即中止，
+    2 分钟观测项里点中止要马上停下来，而不是干等观测结束）。
+    """
     definition = step_script()
-    # 让第一步慢一点，保证 stop 到达时它还在执行
+    # 让第一步慢一点，保证 stop 到达时它还在 sleep 里（自然结束要走满 1.5s）
     definition["steps"][0]["actions"].insert(0, {"type": "sleep", "duration_ms": 1500})
     script_id = create_script(admin, definition)
     started = admin.post("/api/test-runs", json={
@@ -489,13 +520,52 @@ def test_debug_run_stop_direct_mode(admin: TestClient) -> None:
     assert started.status_code == 201, started.text
     run = started.json()
     time.sleep(0.2)
+    stopped_at = time.monotonic()
     stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
     assert stopped.status_code == 200, stopped.text
-    run = wait_run_finished(admin, run["id"])
+    # 立即生效：sleep 每 0.2s 一段，中止后远在 1.5s 自然结束前就该退出（留 1.2s 预算给收尾落库）
+    deadline = stopped_at + 1.2
+    while time.monotonic() < deadline:
+        run = admin.get(f"/api/test-runs/{run['id']}").json()
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
     assert run["status"] == "FAIL"
     assert "调试已手动中止" in (run["error"] or "")
-    # 目标测试项已经跑完（PASS），后续测试项按中止处理
-    assert next(item for item in run["items"] if item["node_id"] == "step1")["status"] == "PASS"
+    assert run["report_id"] is None
+    # 正在执行的测试项不再标 PASS：按中止落库，message 说明是被手动停止的
+    item = next(item for item in run["items"] if item["node_id"] == "step1")
+    assert item["status"] == "FAIL"
+    assert "调试已手动中止" in (item["message"] or "")
+
+
+def test_debug_stop_while_running_breakpoint_mode(admin: TestClient) -> None:
+    """断点模式点「继续」后运行中也能中止：以前这时 stop 回 409，现在受理并立即打断。"""
+    definition = step_script()
+    definition["steps"][0]["actions"].insert(0, {"type": "sleep", "duration_ms": 1500})
+    script_id = create_script(admin, definition)
+    started = admin.post("/api/test-runs", json={
+        "sn": "DBG-RUN-STOP-1", "script_id": script_id, "debug": {"breakpoints": ["step2"]},
+    })
+    assert started.status_code == 201, started.text
+    run = wait_debug_paused_at(admin, started.json()["id"], "step1")
+    continued = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "continue"})
+    assert continued.status_code == 200, continued.text
+    time.sleep(0.2)  # step1 已进入长 sleep
+    stopped_at = time.monotonic()
+    stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
+    assert stopped.status_code == 200, stopped.text
+    deadline = stopped_at + 1.2
+    while time.monotonic() < deadline:
+        run = admin.get(f"/api/test-runs/{run['id']}").json()
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+    assert run["status"] == "FAIL"
+    assert "调试已手动中止" in (run["error"] or "")
+    item = next(item for item in run["items"] if item["node_id"] == "step1")
+    assert item["status"] == "FAIL"
+    assert "调试已手动中止" in (item["message"] or "")
 
 
 def test_debug_run_validates_execution_scope(admin: TestClient) -> None:

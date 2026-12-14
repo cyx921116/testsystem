@@ -492,6 +492,13 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         job = payload.get("job")
         if job is not None and not isinstance(job, dict):
             raise HTTPException(422, "job 必须是对象")
+        # jobs（复数数组，兼容 API.md 的历史口径）：逐个处理，非法元素 422 拒收而不是
+        # 静默丢弃（BUG-23：原来只读 job 单对象，按文档发 jobs 的第三方会无声丢数据）
+        jobs = payload.get("jobs")
+        if jobs is not None and not isinstance(jobs, list):
+            raise HTTPException(422, "jobs 必须是数组")
+        if jobs is not None and not all(isinstance(item, dict) for item in jobs):
+            raise HTTPException(422, "jobs 的元素必须是对象")
         seq = _field_int(payload.get("seq"), "seq")
         now = utc_now()
         with db.transaction() as connection:
@@ -499,10 +506,12 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                 _upsert_flash(connection, station, record, now)
             if isinstance(job, dict) and str(job.get("id") or ""):
                 _upsert_flash_job(connection, station, job, now, seq)
-            if journal is not None and journal.active and (records or job):
+            for item in jobs or []:
+                _upsert_flash_job(connection, station, item, now, seq)
+            if journal is not None and journal.active and (records or job or jobs):
                 journal.record(connection, "flash.batch", _batch_key(station, payload, "flash"), payload)
-        _touch_batch(db, station, payload, "flash", len(records) + (1 if job else 0))
-        return {"ok": True, "count": len(records)}
+        _touch_batch(db, station, payload, "flash", len(records) + (1 if job else 0) + len(jobs or []))
+        return {"ok": True, "count": len(records) + len(jobs or [])}
 
     @router.post("/aging")
     @_fresh_statistics

@@ -149,6 +149,27 @@ v2 使用递归结构，而不是允许用户任意画边。这样执行语义�
 - **单步调试**：调试运行里同样弹窗（叠在调试窗口上面）；此时关闭调试窗口下发的 `stop` 也能中止它。
 - **老化测试不支持**这三种动作（无人值守，通道会一直等）：`aging.extract_steps` 直接拒绝，提示另存一个不含它们的流程。
 
+**蓝牙配网 `ble_provision`**：给带蓝牙的设备配 WiFi（走 [Carvera-Controller 通讯规约设计](../README.md)第 4 章的 BluFi 配网：BLE 扫描过滤 → GATT 连接 → DH 安全协商（共享密钥异或固定盐值后 MD5 派生 AES-128 密钥）→ 加密下发 SSID/密码 → 设置 STA 模式并触发连接 → 轮询连接状态）。与烧录动作同类（自带链路、不占测试项的通讯项），全自动无弹窗：
+
+```json
+{"type": "ble_provision", "ssid": "${wifi_ssid}", "password": "${wifi_pwd}",
+ "device_name": "", "device_address": "", "save_as": "ble_result",
+ "options": {"wifi_list": false, "scan_timeout_ms": 10000, "connect_timeout_ms": 10000,
+             "negotiate_timeout_ms": 10000, "status_timeout_ms": 45000}},
+{"type": "assert", "actual": "${ble_result.ok}", "operator": "equals", "expected": true}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `ssid` | 是 | 要配的热点名，支持 `${变量}`；UTF-8 超 32 字节保存后运行时报错。与密码一样经协商密钥加密后才进 BLE 空口 |
+| `password` | 否 | 热点密码（开放网络留空）。密码错误报「四次握手超时 / 握手超时」，SSID 不存在报「未找到 AP」，均为失败 |
+| `device_name` / `device_address` | 否 | 按蓝牙名（精确）或 MAC 定位设备；都留空时自动扫描、取信号最强的 Makera 设备（蓝牙名前缀 `MK_` 或 `MAKERA_Z1_`，两种旧新前缀都认）。填 MAC 跳过扫描直连 |
+| `save_as` | 否 | 配网结果对象存进变量：`ok`、`message`、`sta_conn`（0 成功获取 IP / 1 失败 / 2 连接中 / 3 无 IP）、`sta_conn_text`、`op_mode`、`negotiated`、`device`（name/address/rssi）、`wifi_list`（开启 `options.wifi_list` 时）、`elapsed_ms` |
+| `options.wifi_list` | 否 | 顺带让设备扫一遍热点列表放进结果（获取失败不拦配网） |
+| `options.*_timeout_ms` | 否 | 扫描 / 蓝牙连接 / 安全协商 / 等待连上 WiFi 四个阶段的超时（毫秒）；总耗时封顶在测试项 `timeout_ms` 内，BLE 卡死按总预算强制判失败 |
+
+工作站的蓝牙适配器要求与 bleak（Windows 走 WinRT）一致；执行进度写入测试项 `message`（`蓝牙配网：…`），前端轮询可见。固件错误码（规约 4.2.3）翻译成中文进失败消息，如 `WIFI_REASON_NO_AP_FOUND` → `未找到 AP（SSID 错误/信号弱/AP 关闭等）`。
+
 **通讯项 `comm`（可选）**：`protocol` 是协议类型，`comm` 是这个测试项实际使用的通讯项名字（通讯配置页里的某一项）。不填或为空表示用该协议的内置通讯项（名字即协议类型，如 `serial`）；填了自定义通讯项（如 `serial_2`）则连接参数取它的配置，驱动仍按 `protocol` 类型创建。保存时校验：通讯项必须存在，且类型与 `protocol` 一致。
 
 **动作里的数据转换（可选）**：`request` / `send` / `receive` 动作可以单独设置怎么转，不设置就沿用通讯项的配置（串口、CAN、TCP、WiFi、蓝牙、MQTT 使用通用编解码；仿真器只按文本应答，Modbus / J-Link / Carvera 走各自的设备操作）。

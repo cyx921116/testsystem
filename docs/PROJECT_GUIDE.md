@@ -66,7 +66,7 @@ SQLite 随 Python 自带，无需额外数据库服务，适合单机工作站�
 
 ### 2.2 前端架构（Vue 3 单页应用）
 
-全部页面（登录、生产测试、老化测试、报告中心、流程编排、通讯配置、手动控制、固件烧录、MES 集成、系统设置、账号权限、未分配功能）统一为 Vue 3 + TypeScript 单页应用，源码位于 `src/testsystem/frontend/src/`。hash 路由（`router.ts`）驱动页面切换；侧边栏导航按“生产执行 / 工程配置 / 系统”三组排列，并按角色和功能授权过滤，可收起成图标栏给执行台让出宽度；一个功能都没分配的账号落到“未分配功能”页。流程编排页用可折叠大纲树编辑流程，支持条件、并行、循环和子流程。
+全部页面（登录、生产测试、老化测试、报告中心、流程编排、通讯配置、手动控制、设备诊断、固件烧录、MES 集成、系统设置、账号权限、未分配功能）统一为 Vue 3 + TypeScript 单页应用，源码位于 `src/testsystem/frontend/src/`。hash 路由（`router.ts`）驱动页面切换；侧边栏导航按“生产执行 / 工程配置 / 系统”三组排列，并按角色和功能授权过滤，可收起成图标栏给执行台让出宽度；一个功能都没分配的账号落到“未分配功能”页。流程编排页用可折叠大纲树编辑流程，支持条件、并行、循环和子流程。手动控制与设备诊断两页共享 Carvera 连接仓库（`stores/carveraConnection.ts`：连接表单、2 秒状态/诊断轮询、离开两页自动释放），互切不断开。
 
 视觉采用曜石灰 + 琥珀金深色设计系统（`styles/main.css`，v4）：中性曜石灰分层表面做底，保留琥珀金主色与暖橙辅色，背景只留左上角一束很淡的暖光；相对 v3 **做减法**——金色只留给主按钮和当前所在的导航项，链接、眉题、开关改用中性色，次要文字对比度提到 4.6:1 以上，字号 / 圆角 / 间距收敛成少数几档，数字统一等宽对齐，去掉网格纹理与大部分辉光，补齐键盘焦点环（`:focus-visible`）和减少动效（`prefers-reduced-motion`）；全部颜色由 `:root` CSS 令牌驱动，页面内通过 `var()`/`color-mix()` 引用，换肤只需改令牌一处；页面卡片遵循统一的栅格布局（指标卡带 + 主内容双栏 + 窄屏单栏堆叠）。
 
@@ -186,7 +186,7 @@ Testsystem/
         │       ├── styles/        全局设计系统（曜石灰 + 琥珀金，令牌驱动）
         │       ├── lib/           API 封装、类型、格式化、常量与提示音
         │       ├── stores/        会话、数据缓存、弹窗、确认框与 Toast 状态
-        │       ├── pages/         页面（生产/老化/报告/编排/通讯/手动/固件/MES/数据同步/设置/账号/登录/未分配功能）
+        │       ├── pages/         页面（生产/老化/报告/编排/通讯/手动/设备诊断/固件/MES/数据同步/设置/账号/登录/未分配功能）
         │       ├── flow/          流程大纲树编辑器、JSON 编辑器与节点属性面板
         │       ├── hub/           主数据服务端控制台：看板与统计页、流程发布条、固件 / 维修 / 终端 / 站点等管理页
         │       └── components/    弹窗、状态徽标、图标等共享组件
@@ -1019,7 +1019,10 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `config-get sd k` | 应答 `sd: k is set to v` / `is not in config`；无 SD 卡时不应答 | 解析句子格式；超时提示检查 SD 卡 |
 | `config-set sd k v` | 应答 `sd: k has been set to v`，失败另有说明文字 | 成功归一为 `ok`，失败抛错 |
 | `play` / `abort` / `reset` | 回固件原文（`Playing …` / `Aborted playing or paused file.` / `Rebooting machine in 3 seconds...`），不是 `ok` | 原样返回；断言请按原文写 |
-| `play` 不应答的情形 | 未回零、处于 HALT 状态（此时所有加工指令都被忽略） | 超时信息里附带原因 |
+| `play` 不应答的情形 | 未回零（此时固件打印 `ERROR:Machine has not been homed…` 并把机器置为 HALT）、处于 HALT 状态 | 超时信息里附带原因；play/config_and_run/download_file/upload_file 执行前先查状态，Alarm 时直接报「设备处于 Alarm 状态（停机原因）」并附解锁/回零指引 |
+| HALT 时 Player 指令被静默丢弃 | `Player::on_console_line_received` 开头 `if is_halted(): return`——HALT 状态下 play/download/upload/abort 等全部**无应答**（连 0xB5 取消帧都不回） | play/config_and_run/download_file/upload_file 先做 HALT 预检（一次约 20ms 的状态查询），把真实原因报出来而不是等超时；状态帧 `H:` 停机原因代码已按固件 `Kernel.h` 枚举译成中文（前后端同一张表） |
+| **新一代固件 play 成功时不应答**（A1S v0.0.13 / MakeraZ1 1.1.4 起的架构：ESP32 接管 SD，`download`/`upload`/`ls` 的 LPC1768 处理函数被清空成空函数，play 由 ESP32 打开文件后经 0xF1~0xF3 帧把 G 代码喂给 LPC1768） | 1.0.9 会回 `Playing <路径>`；新一代固件整个镜像里**没有 `Playing %s` 应答字符串**（反推自 A1S v0.0.13 固件包，2026-12-14），成功时一句不回；失败回错误帧（`Error:open file failed[P0]` 文件打不开、`ERROR:Machine has not been homed…` 未回零、`Currently printing…` 正在加工） | `play`/`config_and_run` 先等 1 秒收应答（错误帧/`Playing` 都在这个窗口内出现），静默则轮询状态确认：state→Run/Hold/… 报「加工已开始」，Alarm 报停机原因，一直 Idle 报「未开始加工（核对文件路径与回零）」——不再把"成功但不应答"误报成超时 |
+| 新一代固件的文件传输/目录（ESP32 实现） | 握手仍是 0xB1(MD5)↔0xB2(摘要)+0xB3 序号帧（字符串反推），MD5 旁路文件 `.md5`、压缩缓存 `.lz` 布局不变；**SD 路径做了机型 chroot**：ESP32 的 `/sd` 就是卡上 `<机型>/` 文件夹（TF 卡 `A1S/gcodes/.md5/…`、`A1S/.VCal/…` ↔ 固件字符串 `/sd/gcodes/.md5/%s`、`/sd/.VCal/…`），所以驱动仍用 `/sd/gcodes/…` 即可；忙的文案变成 `machine or file transfer busy`、`Other client is currently uploading/downloading files…`（传输槽是独占的，上次传输卡死会一直占着，需重启机器恢复） | 握手代码不变；HALT 预检 + 0xB5 原因透传已覆盖忙碌/占用的报错显示 |
 | 文件传输 | `download`/`upload` 后设备不发 0xB0：先 0xB1（MD5）↔ 0xB2（摘要）握手，数据帧序号从 1 开始，下载帧长由设备决定（串口 128 / WiFi 8192）；传输出错后设备盲等 1 秒 | 按该握手实现；上位机出错时发 0xB5 取消帧并等待 1 秒再放下一条指令 |
 | UDP 发现广播 | 4 个字段（名称,IP,TCP端口,busy），没有运行状态 | 4/5 字段都接受 |
 | WiFi TCP | 客户端 10 秒无通讯即被设备断开 | 空闲超过 8 秒后的下一次发送先重连；发送失败重连一次 |
@@ -1129,14 +1132,14 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 ### `DebugAborted` / `_DebugSession`
 
-单步调试支持 v1 步骤式与 v2 控制流：`_DebugSession` 保存断点集合、执行范围（`start_mode`：`breakpoint` 断点单步 / `only` 只执行 target / `from` 从 target 开始）、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；断点模式起步 `mode=step`（第一个测试项前即暂停），`only`/`from` 不暂停。v2 的测试项在执行时才登记，检查点在 `ControlFlowRunner._execute_test` 里、登记之前；断点/目标按测试节点 ID 匹配，循环/子流程里同一节点每次执行都会命中。`from` 在开始执行时按流程顺序静态收集 target 之前的测试节点 ID（`skip_ids`，并行按分支顺序、循环展开一次、子流程按调用位置展开），`_execute_test` 里跳过；第一次执行到 target 时清空跳过集合。`only` 由 `ControlFlowRunner._execute_only_target()` 直接定位节点执行，不跑外层条件/循环，因此目标在条件不成立的分支里也会执行。并行分支会在各自线程走到检查点，`pause_gate` 串行化暂停（同一时刻只有一个测试项等在暂停点上），中止后 `aborted` 让排在后面的分支直接退出。`DebugAborted` 在调试中止时抛出，按执行异常收尾（调试运行不生成报告）。
+单步调试支持 v1 步骤式与 v2 控制流：`_DebugSession` 保存断点集合、执行范围（`start_mode`：`breakpoint` 断点单步 / `only` 只执行 target / `from` 从 target 开始）、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；断点模式起步 `mode=step`（第一个测试项前即暂停），`only`/`from` 不暂停。v2 的测试项在执行时才登记，检查点在 `ControlFlowRunner._execute_test` 里、登记之前；断点/目标按测试节点 ID 匹配，循环/子流程里同一节点每次执行都会命中。`from` 在开始执行时按流程顺序静态收集 target 之前的测试节点 ID（`skip_ids`，并行按分支顺序、循环展开一次、子流程按调用位置展开），`_execute_test` 里跳过；第一次执行到 target 时清空跳过集合。`only` 由 `ControlFlowRunner._execute_only_target()` 直接定位节点执行，不跑外层条件/循环，因此目标在条件不成立的分支里也会执行。并行分支会在各自线程走到检查点，`pause_gate` 串行化暂停（同一时刻只有一个测试项等在暂停点上），中止后 `aborted` 让排在后面的分支直接退出。`DebugAborted` 在调试中止时抛出，按 `_run_safely` 的 `DebugAborted` 分支收尾（正在执行的测试项记「调试已手动中止」，调试运行不生成报告）。
 
 变量快照有两个更新点：暂停时写入该测试项**执行前**的变量；每个测试项执行完（无论成败）再刷新为**执行后**的变量，并把该项的打印输出（带测试项名）追加到 `prints`。因此断言失败、运行就此结束时，弹窗里看到的是执行后的值而不是空对象。
 
 ### `start_debug(run_id, breakpoints, start_mode, target)` / `debug_command(run_id, command)` / `debug_state(run_id)`
 
 - `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话；`start_mode` / `target` 指定执行范围（默认 `breakpoint`，`only` 只执行 target、`from` 从 target 往后执行）。
-- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。只在**暂停中、且上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。`only`/`from` 直接执行模式没有暂停点，`stop` 直接置 `aborted`（当前测试项跑完后抛 `DebugAborted` 退出），并唤醒可能正等员工操作的人工交互。
+- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。暂停中的命令（含 `stop`）只在**上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。运行中（不在暂停点）的 `stop` 随时受理：直接置 `aborted`，执行线程在**动作边界与 sleep 分段之间**抛 `DebugAborted` 立即退出——中止不再等当前测试项跑完（2 分钟观测项里点中止马上停），只有正在阻塞的单步设备通讯要等它返回/超时后才退出；并唤醒可能正等员工操作的人工交互。中止检查经 `_debug_abort_guard()` 传入 `_execute_actions`/`_sleep`（v1 与 v2 控制流同一条通道，与老化通道的 `cancel` 参数并存）。被中止时正在执行的测试项按 FAIL 落库（message「调试已手动中止」），没轮到的项注明未执行（`_run_safely` 的 `DebugAborted` 分支）。
 - `debug_state()`：运行详情附带暂停位置、模式、执行范围（`start_mode`/`target`/`target_done`）、断点、变量快照与打印输出 `prints`，以及 `finished`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
 
 ### `_debug_checkpoint(session, run_id, step, context)`

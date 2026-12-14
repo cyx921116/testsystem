@@ -51,6 +51,43 @@ def test_submit_runs_and_records(env):
     assert record["ok"] == 1
     assert record["run_id"] is None
     assert record["item_path"] == f"flash-job:{jobs[0]['id']}"
+    # 提交即钉住固件版本 ID：排队/执行期间登记新版本不偷换这一单要烧的内容
+    job_row = env._db.one("SELECT * FROM flash_jobs WHERE sn = 'SN-A'")
+    assert job_row["firmware_id"]
+    assert job_row["firmware_sha256"] == record["firmware_sha256"]
+
+
+def test_job_execution_resolves_pinned_version(env):
+    """执行按提交时钉住的固件 ID 解析：当前版本已切到新版，跑的还是提交时那版。"""
+    from pathlib import Path as _Path
+
+    from testsystem.config import data_dir
+    from testsystem.flasher import load_firmware_index, register_firmware
+
+    # 同名固件登记新版本并成为当前版本
+    source = _Path(data_dir()) / "app_v9.9.9.bin"
+    source.write_bytes(b"\x99" * 256)
+    register_firmware(source, version="10.0.0")
+    index = {item["version"]: item for item in load_firmware_index()}
+    old = index["9.9.9"]
+    assert index["10.0.0"]["active"] is True
+
+    # 手工造一条排队任务：钉住 9.9.9 的 ID（等于“提交发生在切版本之前”的快照）
+    env._db.execute(
+        "INSERT INTO flash_jobs(profile, backend, manual, config_json, firmware_name, firmware_id, "
+        "firmware_version, firmware_sha256, sn, status, progress, message, details_json, created_at, updated_at) "
+        "VALUES ('烧录台-simulator', 'simulator', 1, '{\"step_delay_ms\": 0}', 'app_v9.9.9.bin', ?, '9.9.9', ?, "
+        "'SN-PIN', 'QUEUED', 0, '', '{}', '2026-12-13T00:00:00+00:00', '2026-12-13T00:00:00+00:00')",
+        (old["id"], old["sha256"]),
+    )
+    job_row = env._db.one("SELECT * FROM flash_jobs WHERE sn = 'SN-PIN'")
+    env._worker(int(job_row["id"]))
+
+    finished = env.get(int(job_row["id"]))
+    assert finished["status"] == "OK", finished["message"]
+    record = env._db.one("SELECT * FROM flash_records WHERE sn = 'SN-PIN'")
+    assert record["firmware_version"] == "9.9.9"
+    assert record["firmware_sha256"] == old["sha256"]
 
 
 def test_stage_log_saved_for_success_and_failure(env):
@@ -85,6 +122,22 @@ def test_stage_log_saved_for_success_and_failure(env):
     record2 = env._db.one("SELECT * FROM flash_records WHERE sn = 'SN-LOG2'")
     assert _json.loads(record2["details_json"]).get("log_file") == log2
     assert os.path.exists(data_dir() / log2)
+
+
+def test_failed_records_keep_firmware_identity(env):
+    """BUG-22：失败烧录记录同样带固件身份（任务行快照回填）——否则失败记录无法按固件
+    分组追溯，Hub 的 by_firmware 统计少计失败、失败率被低估。"""
+    jobs = env.submit([{
+        "backend": "simulator", "config": {"step_delay_ms": 0, "fail_at_stage": "写入固件"},
+        "firmware": "app_v9.9.9.bin", "sn": "SN-BUG22", "target": "",
+    }], "STATION-1", "op")
+    job = wait_finished(env, jobs[0]["id"])
+    assert job["status"] == "FAIL"
+    record = env._db.one("SELECT * FROM flash_records WHERE sn = 'SN-BUG22'")
+    assert record is not None and record["ok"] == 0
+    assert record["firmware_name"] == "app_v9.9.9.bin"
+    assert record["firmware_version"] == "9.9.9"
+    assert record["firmware_sha256"]
 
 
 def test_manual_backend_config_does_not_touch_channels(env):

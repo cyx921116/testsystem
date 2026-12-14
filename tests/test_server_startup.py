@@ -128,6 +128,73 @@ def test_main_removes_pid_file_on_keyboard_interrupt(tmp_path, monkeypatch):
     assert testsystem._read_pid_file() is None
 
 
+class _FakeServer:
+    """带可翻转 started 标记的假 uvicorn.Server：直接驱动 _open_browser_when_ready 的等待循环。"""
+
+    def __init__(self, started: bool = True):
+        self.started = started
+
+
+def _wait_browser(opened: list, timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not opened and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+def test_open_browser_when_ready_opens_console_url(monkeypatch):
+    """服务就绪（server.started=True）后用默认浏览器打开控制台首页；
+    监听 0.0.0.0 时本机访问用 127.0.0.1，TLS 时用 https。"""
+    import types
+
+    opened: list = []
+    monkeypatch.setattr(testsystem.webbrowser, "open", lambda url, new=0: opened.append(url) or True)
+    settings = types.SimpleNamespace(host="0.0.0.0", port=8000, tls=False)
+    testsystem._open_browser_when_ready(_FakeServer(started=True), settings)
+    _wait_browser(opened)
+    assert opened == ["http://127.0.0.1:8000/"]
+
+    settings = types.SimpleNamespace(host="192.168.1.10", port=8443, tls=True)
+    testsystem._open_browser_when_ready(_FakeServer(started=True), settings)
+    _wait_browser(opened)
+    assert opened[-1] == "https://192.168.1.10:8443/"
+
+
+def test_open_browser_when_ready_gives_up_if_server_never_starts(monkeypatch):
+    """启动失败（started 一直 False）时不会打开任何页面（守护线程等满 30 秒后自行退出）。"""
+    import types
+
+    opened: list = []
+    monkeypatch.setattr(testsystem.webbrowser, "open", lambda url, new=0: opened.append(url) or True)
+    settings = types.SimpleNamespace(host="127.0.0.1", port=8000, tls=False)
+    testsystem._open_browser_when_ready(_FakeServer(started=False), settings)
+    assert not opened  # 立即断言：started=False 时不可能触发打开
+
+
+def test_main_browser_flag_wiring(tmp_path, monkeypatch):
+    """终端角色默认挂浏览器线程；--no-browser 或 TESTSYSTEM_NO_BROWSER=1 时不挂；--hub 不挂。"""
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TESTSYSTEM_PORT", str(free_port()))
+    seen: dict = {}
+    fake_server_run(monkeypatch, seen)
+    calls: list = []
+    monkeypatch.setattr(testsystem, "_open_browser_when_ready", lambda server, settings: calls.append(server))
+    monkeypatch.delenv("TESTSYSTEM_NO_BROWSER", raising=False)
+
+    testsystem.main()
+    assert len(calls) == 1  # 终端角色默认打开
+
+    testsystem.main(["--no-browser"])
+    assert len(calls) == 1  # 参数关闭后不再挂
+
+    monkeypatch.setenv("TESTSYSTEM_NO_BROWSER", "1")
+    testsystem.main()
+    assert len(calls) == 1  # 环境变量同样关闭
+
+    monkeypatch.delenv("TESTSYSTEM_NO_BROWSER", raising=False)
+    testsystem.main(["--hub"])
+    assert len(calls) == 1  # hub/cloud 是服务器端服务，不替管理员弹浏览器
+
+
 def _spawn_listener(port: int, *markers: str) -> subprocess.Popen:
     """起一个只占着端口不应答的子进程；markers 会出现在它的命令行里（模拟服务进程的启动参数）。"""
     return subprocess.Popen(

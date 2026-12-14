@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
  * 固件仓库：上传固件并释放到全部终端（上传即下发，各终端几秒内下载并校验 SHA-256），
- * 查看版本、大小、校验和与被哪些流程引用，校验文件完整性，删除。
- * 同名固件重新上传 = 换一个版本：内容变了会产生新的主数据版本，各终端随之重新下载。
+ * 查看版本历史、大小、校验和与被哪些流程引用，校验文件完整性，删除版本或整个固件。
+ * 同名固件重新上传 = 登记一个新版本并设为当前：旧版本的行与文件保留在历史里，随时可回滚。
  */
 import { computed, reactive, ref } from "vue";
 import { api } from "../../lib/api";
@@ -40,16 +40,28 @@ void loadOptions(true);
 
 const visible = computed(() => {
   const text = keyword.value.trim().toLowerCase();
-  return text ? list.value.filter((item) => [item.name, item.version, item.product_model, item.component, ...item.used_by].some((value) => value.toLowerCase().includes(text))) : list.value;
+  const filtered = text ? list.value.filter((item) => [item.name, item.version, item.product_model, item.component, ...item.used_by].some((value) => value.toLowerCase().includes(text))) : list.value;
+  // 排序：同名聚在一起，当前版本排最前，历史版本按更新时间倒序跟上
+  return [...filtered].sort((a, b) => {
+    if (a.name !== b.name) return a.name.localeCompare(b.name);
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
+  });
 });
 const broken = computed(() => list.value.filter((item) => !item.file_ok).length);
+/** 同名固件的版本数（组头提示用） */
+const versionCounts = computed<Map<string, number>>(() => {
+  const counts = new Map<string, number>();
+  for (const item of list.value) counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
+  return counts;
+});
 
 // ---------- 上传 ----------
 
-const form = reactive({ file: null as File | null, version: "", product_model: "", component: "", description: "" });
+const form = reactive({ file: null as File | null, version: "", product_model: "", component: "", description: "", set_active: true });
 const uploading = reactive({ active: false, percent: 0, name: "" });
 const fileField = ref<HTMLInputElement | null>(null);
-const existing = computed(() => (form.file ? list.value.find((item) => item.name === form.file?.name) : undefined));
+const existing = computed(() => (form.file ? list.value.find((item) => item.name === form.file?.name && item.active) : undefined));
 
 function pick(event: Event) {
   form.file = (event.target as HTMLInputElement).files?.[0] ?? null;
@@ -59,6 +71,7 @@ function reset() {
   form.file = null;
   form.version = "";
   form.description = "";
+  form.set_active = true;
   if (fileField.value) fileField.value.value = "";
 }
 
@@ -68,6 +81,7 @@ function uploadFirmware(
 ): Promise<{ message: string }> {
   const query = new URLSearchParams({
     name: file.name, version: meta.version.trim(), product_model: meta.product_model, component: meta.component, description: meta.description.trim(),
+    set_active: meta.set_active ? "true" : "false",
   });
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
@@ -124,11 +138,11 @@ async function upload() {
   }
 }
 
-// ---------- 校验 / 删除 ----------
+// ---------- 校验 / 激活 / 删除 ----------
 
 async function verify(item: HubFirmware) {
   try {
-    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.name)}/verify`, { method: "POST" });
+    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.id)}/verify`, { method: "POST" });
     toast(result.message, "success");
   } catch (failure) {
     toast((failure as Error).message, "error");
@@ -136,16 +150,33 @@ async function verify(item: HubFirmware) {
   await load();
 }
 
+/** 把一个历史版本设回当前版本（回滚）：进变更日志，各终端随之把这一版重新下载为当前版本。 */
+async function activate(item: HubFirmware) {
+  try {
+    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.id)}/activate`, { method: "POST" });
+    toast(result.message, "success");
+    await load();
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  }
+}
+
+/** 删除：当前版本行 = 删整个固件（全部版本一起，下发墓碑各终端同步移除）；
+ *  历史版本行 = 只删这一版（本地清理，当前版本与终端不受影响）。 */
 async function remove(item: HubFirmware) {
+  const whole = item.active;
   const ok = await confirmDialog({
-    title: "删除固件",
-    message: `确定删除固件「${item.name}」（v${item.version}）吗？\n各终端会同步移除；被未删除的流程引用时会拒绝删除。历史烧录记录保存的是名称 / 版本 / 校验和快照，不受影响。`,
+    title: whole ? "删除整个固件？" : "删除这个历史版本？",
+    message: whole
+      ? `确定删除固件「${item.name}」的全部 ${versionCounts.value.get(item.name) ?? 1} 个版本吗？\n各终端会同步移除；被未删除的流程引用时会拒绝删除。历史烧录记录保存的是名称 / 版本 / 校验和快照，不受影响。`
+      : `确定删除「${item.name}」的历史版本 v${item.version} 吗？\n只删除这一版（当前版本 v${list.value.find((entry) => entry.name === item.name && entry.active)?.version ?? "?"} 不变，终端不受影响）；被流程用 名称@版本 钉住时会拒绝删除。`,
     confirmLabel: "删除",
     danger: true,
   });
   if (!ok) return;
+  const target = encodeURIComponent(whole ? item.name : item.id);
   try {
-    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.name)}`, { method: "DELETE" });
+    const result = await api<{ message: string }>(`/api/firmware/${target}`, { method: "DELETE" });
     toast(result.message, "success");
     await load();
   } catch (failure) {
@@ -187,7 +218,7 @@ async function copySha(item: HubFirmware) {
               <span class="file-name" :class="{ empty: !form.file }">{{ form.file ? `${form.file.name} · ${fmtBytes(form.file.size)}` : "还没有选择文件" }}</span>
               <input ref="fileField" class="file-native" type="file" aria-label="固件文件" @change="pick" />
             </div>
-            <small v-if="existing" class="warn-note">同名固件已在仓库里（v{{ existing.version }}）：这次上传会换成下面填的版本，各终端重新下载</small>
+            <small v-if="existing" class="warn-note">同名固件已在仓库里（当前 v{{ existing.version }}）：这次上传会新增一个版本并设为当前，旧版本保留在历史里，各终端重新下载</small>
           </div>
           <label class="field">
             <span>版本</span>
@@ -211,6 +242,11 @@ async function copySha(item: HubFirmware) {
             <span>说明</span>
             <input v-model="form.description" class="input" maxlength="500" placeholder="改了什么" />
           </label>
+          <label class="field check-field">
+            <span>发布方式</span>
+            <span class="check-line"><input v-model="form.set_active" type="checkbox" /> 上传后设为当前版本（各终端下载这一版）</span>
+            <small>不勾 = 只存进仓库不动当前版本（暂不发布）；历史版本随时可「设为当前」回滚</small>
+          </label>
           <div class="release-action">
             <button class="btn btn-primary" type="submit" :disabled="!form.file || !form.version.trim() || uploading.active">
               <Icon name="upload" />{{ uploading.active ? `上传中 ${uploading.percent}%` : "上传并释放到全部终端" }}
@@ -231,9 +267,13 @@ async function copySha(item: HubFirmware) {
               <th>固件</th><th>版本</th><th>适用产品</th><th>部件</th><th class="num">大小</th><th>SHA-256</th><th>引用它的流程</th><th>文件</th><th>发布</th><th v-if="writable" class="num">操作</th>
             </tr></thead>
             <tbody>
-              <tr v-for="item in visible" :key="item.name">
-                <td><span class="cell-main">{{ item.name }}</span><span class="cell-sub" :title="item.description">{{ item.description || "—" }}</span></td>
-                <td class="mono">v{{ item.version }}</td>
+              <tr v-for="item in visible" :key="item.id">
+                <td>
+                  <span class="cell-main">{{ item.name }}</span>
+                  <span class="cell-sub" :title="item.description">{{ item.description || "—" }}</span>
+                  <span v-if="(versionCounts.get(item.name) ?? 0) > 1" class="cell-sub">{{ versionCounts.get(item.name) }} 个版本</span>
+                </td>
+                <td class="mono">v{{ item.version }}<span v-if="item.active" class="badge badge-pass badge-current">当前</span></td>
                 <td class="mono">{{ item.product_model || "通用" }}</td>
                 <td>{{ item.component || "通用" }}</td>
                 <td class="num">{{ fmtBytes(item.size) }}</td>
@@ -243,7 +283,8 @@ async function copySha(item: HubFirmware) {
                 <td><span class="cell-main">{{ item.released_by || "—" }}</span><span class="cell-sub mono">{{ fmtTime(item.updated_at) }}</span></td>
                 <td v-if="writable" class="num actions">
                   <button class="text-button" type="button" @click="verify(item)">校验</button>
-                  <button class="text-button danger" type="button" @click="remove(item)">删除</button>
+                  <button v-if="!item.active" class="text-button" type="button" @click="activate(item)">设为当前</button>
+                  <button class="text-button danger" type="button" @click="remove(item)">{{ item.active ? "删除固件" : "删除版本" }}</button>
                 </td>
               </tr>
             </tbody>
@@ -279,4 +320,10 @@ async function copySha(item: HubFirmware) {
 .release-progress .progress { display: block; width: 100%; height: 4px; }
 td.actions { white-space: nowrap; }
 .sha { font-size: 12px; }
+/* 当前版本徽标与上传表单的勾选项 */
+.badge-current { margin-left: 6px; font-size: 10.5px; }
+.check-field { flex: 1 1 260px; }
+.check-line { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.check-line input { width: 14px; height: 14px; }
+.check-field small { display: block; margin-top: 3px; color: var(--text-3); font-size: 11px; }
 </style>

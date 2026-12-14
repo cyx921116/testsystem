@@ -1,11 +1,13 @@
 """Hub 固件仓库：清单在数据库（firmware 表），文件按内容哈希存在数据目录的 firmware/<sha256>。
 
-流程里的烧录步骤按**文件名**引用固件（与终端一致），所以固件名就是文件名，也是这张表的主键。
+流程里的烧录步骤按**文件名**引用固件（与终端一致），所以固件名就是文件名；同名固件的
+多条行 = 它的版本历史（active 标出当前版本，同名恰有一条 live 的 active 行）。重新上传
+同一文件的新内容 = 新增一个版本并设为当前，旧版本的行和文件都保留。
 同一个文件用两个名字发布时只存一份文件（按内容去重），所以删文件前要先确认没有别的名字还指着它。
 
-控制台在 ``/api/firmware`` 上传、校验、删除（浏览器用户，要有固件管理功能）：上传即释放——文件收进仓库后
-经 ``apply_change`` 登记，进变更日志，终端的长轮询被唤醒后来拉清单、下载文件。
-终端通过 ``GET /api/v1/firmware/{name}/download`` 拉取文件，校验 sha256 与大小后登记进自己的
+控制台在 ``/api/firmware`` 上传、校验、删除、切当前版本（浏览器用户，要有固件管理功能）：上传即释放——
+文件收进仓库后经 ``apply_change`` 登记，进变更日志，终端的长轮询被唤醒后来拉清单、下载文件。
+终端通过 ``GET /api/v1/firmware/{name}/download`` 拉取**当前版本**的文件，校验 sha256 与大小后登记进自己的
 固件仓。流程校验时用 ``firmware_resolver`` 到这个仓库里确认烧录步骤引用的固件确实已经发布。
 """
 from __future__ import annotations
@@ -155,41 +157,67 @@ class FirmwareStore:
 
 
 def firmware_resolver(db: Any, store: FirmwareStore) -> Any:
-    """构造流程校验用的固件解析函数（``compiler.FirmwareResolver``）：按名称查 Hub 的固件仓库。"""
+    """构造流程校验用的固件解析函数（``compiler.FirmwareResolver``）。
 
-    def resolve(name: str) -> dict[str, Any]:
+    与终端 ``find_firmware`` 同一套口径：裸固件名 = 当前版本，条目 ID / 名称@版本 = 钉住的具体版本。
+    """
+
+    def resolve(name_or_id: str) -> dict[str, Any]:
+        needle = str(name_or_id).strip()
         row = db.one(
-            "SELECT name, version, sha256, size FROM firmware WHERE name = ? AND deleted_at IS NULL", (name,)
+            "SELECT name, version, sha256, size FROM firmware WHERE name = ? AND deleted_at IS NULL "
+            "ORDER BY active DESC, revision DESC LIMIT 1",
+            (needle,),
         )
         if row is None:
-            raise LookupError(f"固件未登记：{name}（请先在主服务端的「固件」页上传并释放）")
+            row = db.one(
+                "SELECT name, version, sha256, size FROM firmware WHERE id = ? AND deleted_at IS NULL", (needle,)
+            )
+        if row is None and "@" in needle:
+            name, _, version = needle.rpartition("@")
+            if name:
+                row = db.one(
+                    "SELECT name, version, sha256, size FROM firmware WHERE name = ? AND version = ? "
+                    "AND deleted_at IS NULL ORDER BY revision DESC LIMIT 1",
+                    (name, version),
+                )
+        if row is None:
+            raise LookupError(f"固件未登记：{needle}（请先在主服务端的「固件」页上传并释放）")
         if not store.has(row["sha256"]):
-            raise LookupError(f"固件文件丢失：{name}（请在主服务端的「固件」页重新上传）")
+            raise LookupError(f"固件文件丢失：{row['name']}（请在主服务端的「固件」页重新上传）")
         return dict(row)
 
     return resolve
 
 
-def _flash_uses(document: Any, name: str) -> bool:
-    """流程定义里是否有烧录步骤引用这份固件（只看固定固件名；``${变量}`` 写法的要到运行时才知道）。"""
+def _flash_refs(document: Any) -> list[str]:
+    """流程定义里烧录步骤引用的固件写法清单（裸名称 / 名称@版本；``${变量}`` 的到运行时才知道）。"""
     from ..compiler import iter_test_nodes
 
+    refs: list[str] = []
     if not isinstance(document, dict):
-        return False
+        return refs
     for node in iter_test_nodes(document):
         for action in node.get("actions") or []:
-            if (
-                isinstance(action, dict)
-                and action.get("type") == "flash"
-                and str(action.get("firmware") or "").strip() == name
-            ):
-                return True
-    return False
+            if isinstance(action, dict) and action.get("type") == "flash":
+                value = str(action.get("firmware") or "").strip()
+                if value:
+                    refs.append(value)
+    return refs
+
+
+def _ref_targets_firmware(ref: str, name: str) -> bool:
+    """一条固件引用是否指向这个固件名（裸名称跟当前版本；名称@版本钉住具体版本，名字部分相同）。"""
+    if "@" in ref:
+        base, _, _ = ref.rpartition("@")
+        return base == name
+    return ref == name
 
 
 def flows_using_firmware(query: Any, name: str) -> list[dict[str, Any]]:
-    """哪些未删除的流程里有烧录步骤引用这份固件（删除固件前用它拦一下）。
+    """哪些未删除的流程里有烧录步骤引用这个固件名（删整个固件前用它拦一下）。
 
+    裸名称与 名称@版本 两种写法都算——删整个固件名会把钉住的具体版本一并带走。
     ``query(sql, params)`` 返回行列表：传 ``db.all``，或者事务里的
     ``lambda sql, params: connection.execute(sql, params).fetchall()``。
     """
@@ -203,7 +231,23 @@ def flows_using_firmware(query: Any, name: str) -> list[dict[str, Any]]:
             document = json.loads(row["definition_json"] or "{}")
         except (TypeError, ValueError):
             continue
-        if _flash_uses(document, name):
+        if any(_ref_targets_firmware(ref, name) for ref in _flash_refs(document)):
+            used.append({"uid": row["uid"], "name": row["name"], "version": int(row["version"])})
+    return used
+
+
+def flows_pinning_firmware_version(db: Any, name: str, version: str) -> list[dict[str, Any]]:
+    """哪些未删除的流程用 名称@版本 钉住了这一版（单独删除这个版本前拦一下）。"""
+    pinned = f"{name}@{version}"
+    used: list[dict[str, Any]] = []
+    for row in db.all(
+        "SELECT uid, name, version, definition_json FROM flows WHERE deleted_at IS NULL ORDER BY name"
+    ):
+        try:
+            document = json.loads(row["definition_json"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if pinned in _flash_refs(document):
             used.append({"uid": row["uid"], "name": row["name"], "version": int(row["version"])})
     return used
 
@@ -218,7 +262,9 @@ def create_firmware_router(ctx: HubContext) -> APIRouter:
         """下载一份已发布的固件文件（流式返回）；响应头带 sha256 与大小，终端据此校验。"""
         db = ctx.data_for(device["site_code"])
         row = db.one(
-            "SELECT name, size, sha256 FROM firmware WHERE name = ? AND deleted_at IS NULL", (name,)
+            "SELECT name, size, sha256 FROM firmware WHERE name = ? AND deleted_at IS NULL "
+            "ORDER BY active DESC, revision DESC LIMIT 1",
+            (name,),
         )
         if row is None:
             raise HTTPException(404, f"固件 {name} 没有发布到服务器")
@@ -249,9 +295,11 @@ USED_BY_LIMIT = 20
 
 
 def _entry(row: Any) -> dict[str, Any]:
-    """固件行 → 控制台接口输出（与终端固件仓清单的条目同形，另带版本来源信息）。"""
+    """固件版本行 → 控制台接口输出（与终端固件仓清单的条目同形，另带版本来源信息）。"""
     return {
+        "id": row["id"],
         "name": row["name"],
+        "active": bool(row["active"]),
         "version": row["version"],
         "product_model": row["product_model"],
         "component": row["component"],
@@ -266,9 +314,8 @@ def _entry(row: Any) -> dict[str, Any]:
 
 
 def _firmware_usage(db: Any) -> dict[str, list[str]]:
-    """固件名 → 引用它的未删除流程（按烧录动作里的固定固件名；``${变量}`` 写法的要到运行时才知道）。"""
-    from ..compiler import iter_test_nodes
-
+    """固件名 → 引用它的未删除流程（按烧录动作里的固定固件名，名称@版本 记到名字部分；
+    ``${变量}`` 写法的要到运行时才知道）。"""
     used: dict[str, list[str]] = {}
     for flow in db.all("SELECT name, definition_json FROM flows WHERE deleted_at IS NULL ORDER BY name"):
         try:
@@ -277,10 +324,9 @@ def _firmware_usage(db: Any) -> dict[str, list[str]]:
             continue
         if not isinstance(document, dict):
             continue
-        for node in iter_test_nodes(document):
-            for action in node.get("actions") or []:
-                if isinstance(action, dict) and action.get("type") == "flash":
-                    used.setdefault(str(action.get("firmware") or "").strip(), []).append(str(flow["name"]))
+        for ref in _flash_refs(document):
+            base = ref.rpartition("@")[0] if "@" in ref else ref
+            used.setdefault(base, []).append(str(flow["name"]))
     return used
 
 
@@ -289,15 +335,44 @@ def create_firmware_console_router(ctx: HubContext) -> APIRouter:
     router = APIRouter(prefix="/api/firmware", tags=["Hub 固件管理"])
     store = ctx.firmware
 
-    def live_row(name: str) -> Any:
-        row = ctx.data_for("").one("SELECT * FROM firmware WHERE name = ? AND deleted_at IS NULL", (name,))
+    def resolve_firmware_rows(name_or_id: str) -> tuple[list[Any], str]:
+        """解析固件参数，返回（命中的版本行, 模式）。模式 ``name`` = 整个固件名（当前版本行代表），
+        ``version`` = 单个版本行。优先级与终端一致：精确固件名 > 条目 ID > 名称@版本。"""
+        needle = str(name_or_id).strip()
+        db = ctx.data_for("")
+        live = db.one(
+            "SELECT * FROM firmware WHERE name = ? AND deleted_at IS NULL ORDER BY active DESC, revision DESC LIMIT 1",
+            (needle,),
+        )
+        if live is not None:
+            return [live], "name"
+        exact = db.one("SELECT * FROM firmware WHERE id = ? AND deleted_at IS NULL", (needle,))
+        if exact is not None:
+            return [exact], "version"
+        if "@" in needle:
+            name, _, version = needle.rpartition("@")
+            if name:
+                row = db.one(
+                    "SELECT * FROM firmware WHERE name = ? AND version = ? AND deleted_at IS NULL "
+                    "ORDER BY revision DESC LIMIT 1",
+                    (name, version),
+                )
+                if row is not None:
+                    return [row], "version"
+        raise HTTPException(404, f"固件 {name_or_id} 没有发布到服务器")
+
+    def active_row(name: str) -> Any:
+        row = ctx.data_for("").one(
+            "SELECT * FROM firmware WHERE name = ? AND deleted_at IS NULL AND active = 1 LIMIT 1", (name,)
+        )
         if row is None:
             raise HTTPException(404, f"固件 {name} 没有发布到服务器")
         return row
 
     @router.get("")
     def list_firmware() -> list[dict[str, Any]]:
-        """固件清单（与终端的 /api/firmware 同形）：版本、适用产品、大小、sha256，另带被哪些流程引用、文件是否完好。"""
+        """固件版本清单（每个版本一行，active 标当前版本）：版本、适用产品、大小、sha256，
+        另带引用它的流程、文件是否完好。前端按固件名分组展示版本历史。"""
         db = ctx.data_for("")
         used = _firmware_usage(db)
         return [
@@ -306,7 +381,9 @@ def create_firmware_console_router(ctx: HubContext) -> APIRouter:
                 "used_by": sorted(set(used.get(str(row["name"]), ())))[:USED_BY_LIMIT],
                 "file_ok": store.has(row["sha256"]),
             }
-            for row in db.all("SELECT * FROM firmware WHERE deleted_at IS NULL ORDER BY updated_at DESC, name")
+            for row in db.all(
+                "SELECT * FROM firmware WHERE deleted_at IS NULL ORDER BY name, active DESC, updated_at DESC"
+            )
         ]
 
     @router.post("/upload", status_code=201)
@@ -317,11 +394,14 @@ def create_firmware_console_router(ctx: HubContext) -> APIRouter:
         product_model: str = Query(default="", max_length=64),
         component: str = Query(default="", max_length=64),
         description: str = Query(default="", max_length=500),
+        set_active: bool = Query(default=True),
     ) -> dict[str, Any]:
-        """上传并释放到全部终端：请求体是固件原始字节，元信息走查询参数（与终端的上传接口同形）。
+        """上传并（默认）释放到全部终端：请求体是固件原始字节，元信息走查询参数（与终端的上传接口同形）。
 
         文件边收边落到仓库目录下的临时文件（不把整个文件读进内存），收完再交给仓库算哈希、按内容归档，
-        最后经统一写入入口登记。同名固件重新上传 = 换一个版本：内容变了会产生新的主数据版本，各终端随之重新下载。
+        最后经统一写入入口登记。同名固件重新上传 = 登记一个新版本：内容变了会新增版本行并设为当前，
+        旧版本的行与文件保留，各终端随之重新下载；内容相同只改登记信息，不另增历史。
+        ``set_active=false`` 只把这一版存进仓库不动当前版本（暂不发布）。
         """
         filename = str(name).replace("\\", "/").rsplit("/", 1)[-1].strip()
         if not valid_firmware_name(filename):
@@ -330,7 +410,7 @@ def create_firmware_console_router(ctx: HubContext) -> APIRouter:
                 f"固件名 {filename!r} 不能用作文件名（不能以点开头或结尾，不能含 / \\ : * ? \" < > |，最长 120 位）",
             )
         db = ctx.data_for("")
-        current = db.one("SELECT revision FROM firmware WHERE name = ?", (filename,))
+        current = db.one("SELECT COALESCE(MAX(revision), 0) AS revision FROM firmware WHERE name = ?", (filename,))
         store.root.mkdir(parents=True, exist_ok=True)
         staging = store.root / f".staging-{os.getpid()}-{uuid.uuid4().hex}.tmp"
         size = 0
@@ -359,51 +439,117 @@ def create_firmware_console_router(ctx: HubContext) -> APIRouter:
                 "description": description.strip(),
                 "size": stored,
                 "sha256": sha256,
+                "set_active": set_active,
             },
-            int(current["revision"]) if current is not None else 0,
+            int(current["revision"]),
             actor=str(request.state.user.get("username") or ""),
         )
         # 这次没收进去的文件（登记没成功时留下的）下次再清，这里顺带扫一遍之前的
         await run_in_threadpool(store.sweep_orphans, db.all)
-        row = live_row(filename)
+        published = active_row(filename)
+        count = int(db.one("SELECT COUNT(*) AS n FROM firmware WHERE name = ? AND deleted_at IS NULL", (filename,))["n"])
+        if set_active:
+            message = f"固件 {filename}（v{published['version']}，第 {count} 个版本）已释放，正在下发到各终端"
+        else:
+            message = (
+                f"固件 {filename}（v{version.strip()}）已存入仓库（第 {count} 个版本），"
+                f"当前发布版本仍是 v{published['version']}"
+            )
+        uploaded = db.one("SELECT * FROM firmware WHERE sha256 = ? AND name = ? AND deleted_at IS NULL ORDER BY revision DESC LIMIT 1", (sha256, filename))
         return {
-            "message": f"固件 {filename}（v{row['version']}）已释放，正在下发到各终端",
-            "firmware": _entry(row),
+            "message": message,
+            "firmware": _entry(uploaded if uploaded is not None else published),
             "revision": int(result["revision"]),
             "size": stored,
         }
 
     @router.post("/{name}/verify")
     def verify_firmware(name: str) -> dict[str, Any]:
-        """校验固件：文件在仓库里，且 sha256 与大小和登记的一致（磁盘被清理过、文件被替换时会查出来）。"""
-        row = live_row(name)
+        """校验固件版本：文件在仓库里，且 sha256 与大小和登记的一致（磁盘被清理过、文件被替换时会查出来）。
+
+        参数可以是固件名（校验当前版本）、条目 ID 或 名称@版本（校验钉住的版本）。
+        """
+        row = resolve_firmware_rows(name)[0][0]
         try:
             store.open_path(row["sha256"])
         except FileNotFoundError as exc:
             raise HTTPException(409, str(exc)) from exc
         if not store.verify_file(row["sha256"], int(row["size"])):
-            raise HTTPException(409, f"固件 {name} 的文件与登记不一致（sha256 或大小不符），请重新上传")
-        return {"ok": True, "message": f"固件 {name} 校验通过，SHA-256 与登记一致", "firmware": _entry(row)}
+            raise HTTPException(409, f"固件 {row['name']}（v{row['version']}）的文件与登记不一致（sha256 或大小不符），请重新上传")
+        return {
+            "ok": True,
+            "message": f"固件 {row['name']}（v{row['version']}）校验通过，SHA-256 与登记一致",
+            "firmware": _entry(row),
+        }
+
+    @router.post("/{entry_id}/activate")
+    def activate_firmware(entry_id: str, request: Request) -> dict[str, Any]:
+        """把一个历史版本设回当前版本（回滚）：进变更日志，各终端随之把这一版重新下载为当前版本。"""
+        ctx.apply_activate_firmware(
+            ctx.data_for(""),
+            entry_id.strip(),
+            actor=str(request.state.user.get("username") or ""),
+        )
+        row = ctx.data_for("").one("SELECT * FROM firmware WHERE id = ?", (entry_id.strip(),))
+        if row is None:  # pragma: no cover - activate 成功后行必然存在
+            raise HTTPException(404, f"固件版本不存在：{entry_id}")
+        return {
+            "ok": True,
+            "message": f"固件 {row['name']} 的当前版本已切到 v{row['version']}，正在下发到各终端",
+            "firmware": _entry(row),
+        }
 
     @router.delete("/{name}")
     def delete_firmware(name: str, request: Request) -> dict[str, Any]:
-        """删除固件：被未删除的流程引用时拒绝（409）。历史烧录记录保存的是名称 / 版本 / 校验和快照，删除不影响追溯。"""
-        row = live_row(name)
-        entry = _entry(row)
-        result = ctx.apply(
-            ctx.data_for(""),
-            "firmware",
-            name,
-            "delete",
-            base_revision=int(row["revision"]),
-            actor=str(request.state.user.get("username") or ""),
-        )
+        """删除固件：按固件名删 = 整个固件名的全部版本一起删（下发墓碑，各终端同步移除）；
+        按条目 ID 或 名称@版本 删 = 只删这一个历史版本（仅本地清理，不下发终端）。
+
+        被未删除的流程引用时拒绝（409）；当前版本不能单独删除（先激活其他版本或按固件名删）。
+        历史烧录记录保存的是名称 / 版本 / 校验和快照，删除不影响追溯。
+        """
+        rows, mode = resolve_firmware_rows(name)
+        db = ctx.data_for("")
+        actor = str(request.state.user.get("username") or "")
+        if mode == "name":
+            name = str(rows[0]["name"])
+            count = int(db.one("SELECT COUNT(*) AS n FROM firmware WHERE name = ? AND deleted_at IS NULL", (name,))["n"])
+            base = db.one("SELECT COALESCE(MAX(revision), 0) AS revision FROM firmware WHERE name = ?", (name,))
+            result = ctx.apply(
+                db,
+                "firmware",
+                name,
+                "delete",
+                base_revision=int(base["revision"]),
+                actor=actor,
+            )
+            return {
+                "ok": True,
+                "name": name,
+                "message": f"固件 {name}（{count} 个版本）已删除，各终端会同步移除",
+                "firmware": _entry(rows[0]),
+                "revision": int(result["revision"]),
+            }
+        row = rows[0]
+        if int(row["active"] or 0):
+            raise HTTPException(
+                409,
+                f"固件 {row['name']}（v{row['version']}）是当前版本，不能单独删除：先激活其他版本，或按固件名删除整个固件",
+            )
+        pinned = flows_pinning_firmware_version(db, str(row["name"]), str(row["version"]))
+        if pinned:
+            names = "、".join(f"{item['name']}（v{item['version']}）" for item in pinned[:3])
+            more = "" if len(pinned) <= 3 else f" 等 {len(pinned)} 个流程"
+            raise HTTPException(409, f"固件 {row['name']}（v{row['version']}）被流程钉住引用，不能删除：{names}{more}")
+        with db.transaction() as connection:
+            connection.execute("DELETE FROM firmware WHERE id = ?", (row["id"],))
+        # 没有任何在用的固件还指向这份文件时才真删（同内容可能被别的名字/版本共用）
+        if db.one("SELECT 1 FROM firmware WHERE sha256 = ? AND deleted_at IS NULL LIMIT 1", (row["sha256"],)) is None:
+            store.discard(str(row["sha256"]))
         return {
             "ok": True,
-            "name": name,
-            "message": f"固件 {name}（v{entry['version']}）已删除，各终端会同步移除",
-            "firmware": entry,
-            "revision": int(result["revision"]),
+            "name": str(row["name"]),
+            "message": f"固件 {row['name']} 的历史版本 v{row['version']} 已删除（当前版本不变，终端不受影响）",
+            "firmware": _entry(row),
         }
 
     return router

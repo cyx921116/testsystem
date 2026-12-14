@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from ..compiler import FirmwareResolver, ScriptValidationError, compile_script, iter_test_nodes
-from ..utils import flow_content_hash, json_dumps, sha256_json, utc_now
+from ..utils import flow_content_hash, json_dumps, new_id, sha256_json, utc_now
 from .context import HubContext
 from .devices import SITE_WIDE, device_dependency
 from .firmware import FirmwareStore, flows_using_firmware, valid_firmware_name, valid_sha256
@@ -172,7 +172,10 @@ def db_has_products(db: Any) -> bool:
 
 
 def _validate_firmware(key: str, data: dict[str, Any], store: FirmwareStore | None = None) -> dict[str, Any]:
-    """校验一条固件登记：名称能当文件名用、版本 / 内容哈希 / 大小齐全，文件确实已经在仓库里。"""
+    """校验一条固件登记：名称能当文件名用、版本 / 内容哈希 / 大小齐全，文件确实已经在仓库里。
+
+    ``set_active=False`` 表示先上传入库但不切当前版本（同名固件已有更新的版本在发布时用）。
+    """
     if not valid_firmware_name(key):
         raise HTTPException(
             422, f"固件名 {key!r} 不能用作文件名（不能以点开头或结尾，不能含 / \\ : * ? \" < > |，最长 120 位）"
@@ -197,6 +200,7 @@ def _validate_firmware(key: str, data: dict[str, Any], store: FirmwareStore | No
         "description": _text(data.get("description"), 500),
         "size": size,
         "sha256": sha256,
+        "set_active": bool(data.get("set_active", True)),
     }
 
 
@@ -339,6 +343,36 @@ def _start_change(connection: Any, entity: str, key: str, op: str) -> int:
         (entity, key, op, utc_now()),
     )
     return int(cursor.lastrowid)
+
+
+def activate_firmware_version(
+    db: Any, entry_id: str, actor: str = "", *, notifier: Any = None
+) -> dict[str, Any]:
+    """把固件的一个历史版本设回当前版本（控制台回滚）。
+
+    换 active 行 + 记变更日志 + 唤醒终端：终端把这一版重新下载并登记为自己的当前版本。
+    版本已是当前版本时幂等返回，不产生新变更。entry_id 未登记（或已删）时 404。
+    """
+    with db.transaction() as connection:
+        row = connection.execute(
+            "SELECT * FROM firmware WHERE id = ? AND deleted_at IS NULL", (entry_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, f"固件版本不存在：{entry_id}")
+        revision = int(row["revision"])
+        if not int(row["active"] or 0):
+            revision = _start_change(connection, "firmware", str(row["name"]), "upsert")
+            connection.execute(
+                "UPDATE firmware SET active = 0 WHERE name = ? AND deleted_at IS NULL", (row["name"],)
+            )
+            connection.execute(
+                "UPDATE firmware SET active = 1, revision = ?, updated_at = ?, released_by = ? WHERE id = ?",
+                (revision, utc_now(), str(actor or ""), entry_id),
+            )
+        result = _accepted("firmware", str(row["name"]), revision, str(row["sha256"]))
+    if notifier is not None:
+        notifier.notify(revision)
+    return result
 
 
 def _write_conn(
@@ -508,16 +542,49 @@ def _upsert_flow(
 
 
 def _upsert_firmware(connection: Any, key: str, data: dict[str, Any], revision: int, actor: str = "") -> None:
+    """固件登记写入：同名固件按内容（sha256）分版本存行。
+
+    内容与当前版本不同 = 新增一个版本行并把它设为当前（同名旧的 live 行让位，文件保留）；
+    内容相同 = 只改当前行登记的元信息（版本号/产品/部件/描述），不另增历史。
+    ``set_active=False`` 时新行只入库不动当前指针——不过该固件名一个 live 行都没有时
+    （首次发布、整名删除后重发）新行仍然是当前版本。
+    """
     now = utc_now()
+    set_active = bool(data.get("set_active", True))
+    current = connection.execute(
+        "SELECT * FROM firmware WHERE name = ? AND deleted_at IS NULL AND active = 1 LIMIT 1", (key,)
+    ).fetchone()
+    if current is not None and str(current["sha256"]) == str(data["sha256"]):
+        connection.execute(
+            "UPDATE firmware SET version = ?, product_model = ?, component = ?, description = ?, size = ?, "
+            "released_by = ?, revision = ?, updated_at = ? WHERE id = ?",
+            (
+                data["version"],
+                data["product_model"],
+                data["component"],
+                data["description"],
+                data["size"],
+                str(actor or ""),
+                revision,
+                now,
+                current["id"],
+            ),
+        )
+        return
+    if current is not None and set_active:
+        connection.execute("UPDATE firmware SET active = 0 WHERE name = ? AND deleted_at IS NULL", (key,))
+        active = 1
+    elif current is None:
+        active = 1  # 没有当前版本的固件名（首次发布 / 墓碑后重发）：新行必须是当前版本
+    else:
+        active = 0
     connection.execute(
-        "INSERT INTO firmware(name, version, product_model, component, description, size, sha256, released_by, "
-        "revision, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) "
-        "ON CONFLICT(name) DO UPDATE SET version = excluded.version, product_model = excluded.product_model, "
-        "component = excluded.component, description = excluded.description, size = excluded.size, "
-        "sha256 = excluded.sha256, released_by = excluded.released_by, revision = excluded.revision, "
-        "updated_at = excluded.updated_at, deleted_at = NULL",
+        "INSERT INTO firmware(id, name, active, version, product_model, component, description, size, sha256, "
+        "released_by, revision, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
         (
+            new_id("fw"),
             key,
+            active,
             data["version"],
             data["product_model"],
             data["component"],
@@ -811,13 +878,32 @@ def _relay_upsert_conn(connection: Any, entity: str, key: str, payload: dict[str
 
 
 def _current_conn(connection: Any, entity: str, key: str) -> Any | None:
-    """事务内读取当前实体。"""
+    """事务内读取当前实体。
+
+    固件同名多版本并存：当前行 = live 的 active 行；整名删光后取登记最新的墓碑行
+    （删除幂等与并发基线都靠它）。
+    """
+    if entity == "firmware":
+        return connection.execute(
+            "SELECT * FROM firmware WHERE name = ? "
+            "ORDER BY (deleted_at IS NULL) DESC, active DESC, revision DESC, rowid DESC LIMIT 1",
+            (key,),
+        ).fetchone()
     table, column = _TABLES[entity]
     return connection.execute(f"SELECT * FROM {table} WHERE {column} = ?", (_key_value(entity, key),)).fetchone()
 
 
 def load_entity(db: Any, entity: str, key: str) -> Any | None:
-    """读取一个主数据实体的当前行（含已删除的墓碑行）；不存在返回 None。"""
+    """读取一个主数据实体的当前行（含已删除的墓碑行）；不存在返回 None。
+
+    固件取当前版本行（变更流的载荷就是它：终端只下载当前版本）。
+    """
+    if entity == "firmware":
+        return db.one(
+            "SELECT * FROM firmware WHERE name = ? "
+            "ORDER BY (deleted_at IS NULL) DESC, active DESC, revision DESC, rowid DESC LIMIT 1",
+            (key,),
+        )
     table, column = _TABLES[entity]
     return db.one(f"SELECT * FROM {table} WHERE {column} = ?", (_key_value(entity, key),))
 
@@ -854,9 +940,12 @@ def entity_payload(entity: str, row: Any) -> dict[str, Any]:
             "revision": int(row["revision"]),
         }
     if entity == "firmware":
-        # 只有清单，没有文件本体：终端看到后按 name 去下载，再按 sha256 / size 校验
+        # 只有清单，没有文件本体：终端看到后按 name 去下载，再按 sha256 / size 校验。
+        # id / active 标出这是哪个版本行、是不是当前版本（老终端会忽略这两个新字段）
         return {
+            "id": row["id"],
             "name": row["name"],
+            "active": bool(row["active"]),
             "version": row["version"],
             "product_model": row["product_model"],
             "component": row["component"],

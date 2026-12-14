@@ -11,8 +11,9 @@ from __future__ import annotations
 #: Hub 库结构版本：后续加列/加表时递增，并在 HubDatabase._migrate 里补迁移。
 #: v2：云端上报（站点、上报队列）；v3：控制台与全量数据——流程数字 id 与草稿、固件仓库、维修登记、
 #: 终端心跳活动时长、报告的 MES 结果 / 回收站信息、老化 / 烧录台 / 调试 / 扫码明细；
-#: v4：终端自助接入——接入码（enroll_codes）；v5：在线更新包（update_packages）
-SCHEMA_VERSION = 5
+#: v4：终端自助接入——接入码（enroll_codes）；v5：在线更新包（update_packages）；
+#: v6：固件仓版本化——firmware 表 name 主键改 id、加 active（同名固件多版本并存，见 _migrate）
+SCHEMA_VERSION = 6
 
 SCHEMA = r"""
 -- 认证与键值配置：复用终端的 AuthService（users 表结构与终端保持一致）
@@ -160,10 +161,13 @@ CREATE TABLE IF NOT EXISTS comm_items (
     deleted_at TEXT
 );
 
--- 固件仓库（只有厂内 Hub 有内容）：流程里的烧录步骤按文件名引用固件。
+-- 固件仓库（只有厂内 Hub 有内容）：流程里的烧录步骤按文件名引用固件，固件名就是文件名，
+-- 同一个名字的多条行 = 它的版本历史（active = 当前版本，同名恰有一条 live 的 active 行）。
 -- 文件本体按内容哈希存在 hub-data/firmware/<sha256>，这里只有清单；云端不保存固件
 CREATE TABLE IF NOT EXISTS firmware (
-    name TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
     version TEXT NOT NULL DEFAULT '',
     product_model TEXT NOT NULL DEFAULT '',
     component TEXT NOT NULL DEFAULT '',
@@ -177,6 +181,7 @@ CREATE TABLE IF NOT EXISTS firmware (
     deleted_at TEXT
 );
 
+CREATE INDEX IF NOT EXISTS idx_hub_firmware_name ON firmware(name);
 CREATE INDEX IF NOT EXISTS idx_hub_firmware_product ON firmware(product_model, deleted_at);
 
 -- 在线更新包：每个平台只留一份当前发布的包（重新上传即替换）。

@@ -56,8 +56,8 @@ const targetName = computed(() => {
 });
 
 /**
- * 后台中止一次调试运行：只在暂停中受理 stop，所以运行还在执行测试项时要等它暂停后重试，
- * 直到运行结束（最多约 6 秒，正常情况下起步即暂停）。
+ * 后台中止一次调试运行：stop 运行中随时受理（动作边界/sleep 分段间立即生效），
+ * 发送后轮询到运行结束为止（最多约 6 秒；正常一两轮内就结束）。
  */
 async function abortRun(runId: string) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -65,7 +65,7 @@ async function abortRun(runId: string) {
       const result = await api<TestRun>(`/api/test-runs/${runId}/debug`, { method: "POST", body: { command: "stop" } });
       if (result.status !== "RUNNING") return;
     } catch {
-      // 未暂停时后端回 409：等下一轮再试
+      // 运行已结束（调试会话被收尾）时后端回 409：轮询结果即可
     }
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
@@ -309,7 +309,7 @@ async function close() {
         danger: true,
       });
       if (!ok) return;
-      // stop 只在暂停中受理：运行还在执行测试项时由 abortRun 等它暂停后重试
+      // stop 运行中随时受理；中断里还有在途响应时由 abortRun 轮询到运行结束为止
       void abortRun(run.value.id);
     }
   }
@@ -467,12 +467,13 @@ onUnmounted(() => {
         <template v-if="!directMode">
           <button class="btn btn-primary" :disabled="!paused" @click="command('continue')">继续</button>
           <button class="btn btn-secondary" :disabled="!paused" @click="command('step')">单步</button>
-          <button class="btn btn-ghost" :disabled="!paused" @click="command('stop')">中止</button>
+          <!-- 中止运行中随时可点：后端在动作边界与 sleep 分段之间立即生效，不必等测试项跑完 -->
+          <button class="btn btn-ghost" :disabled="run?.status !== 'RUNNING'" @click="command('stop')">中止</button>
           <button v-if="run?.status !== 'RUNNING'" class="btn btn-ghost" @click="close">关闭</button>
         </template>
         <template v-else>
           <button v-if="run?.status === 'RUNNING'" class="btn btn-ghost" @click="command('stop')">中止</button>
-          <small v-if="run?.status === 'RUNNING'" class="debug-hint debug-direct-hint">直接执行模式：执行完自动结束；「中止」会在当前测试项结束后停止。</small>
+          <small v-if="run?.status === 'RUNNING'" class="debug-hint debug-direct-hint">直接执行模式：执行完自动结束；「中止」会立即停止当前测试项并结束调试。</small>
           <button v-else class="btn btn-ghost" @click="close">关闭</button>
         </template>
       </div>

@@ -193,9 +193,10 @@ def test_cc2530_external_tool_through_flash_bench(chip_env, tmp_path):
     jobs = manager.submit([{"profile": "工位-cc2530", "firmware": FW_NAME, "sn": "SN-CC", "target": ""}], "STATION-1", "op")
     job, _ = wait_finished(manager, jobs[0]["id"])
     assert job["status"] == "OK", job["message"]
-    assert marker.read_text(encoding="utf-8").endswith(FW_NAME)
     record = record_of(database, "SN-CC")
     assert record["ok"] == 1 and record["backend"] == "external_tool"
+    # ${firmware} 替换成仓里的实际文件（blobs/<sha256>.bin，固件仓版本化后的内容寻址路径）
+    assert marker.read_text(encoding="utf-8").endswith(f"{record['firmware_sha256']}.bin")
 
 
 def test_cc2530_smartrf_through_flash_bench(chip_env, monkeypatch):
@@ -219,9 +220,10 @@ def test_cc2530_smartrf_through_flash_bench(chip_env, monkeypatch):
     assert job["backend"] == "cc2530"
     assert job["details"]["action"] == "EPV"
     assert len(calls) == 1 and " S EPV " in calls[0]
-    assert 'F="' in calls[0] and "cc2530_v1.0.0.hex" in calls[0]
     record = record_of(database, "SN-CC-SRF")
     assert record["ok"] == 1 and record["backend"] == "cc2530"
+    # F= 指向仓里的 .hex 文件（blobs/<sha256>.hex，扩展名保留供 SmartRF 识别格式）
+    assert 'F="' in calls[0] and f"{record['firmware_sha256']}.hex" in calls[0]
 
 
 def test_chips_run_in_parallel_across_channels(chip_env, monkeypatch):

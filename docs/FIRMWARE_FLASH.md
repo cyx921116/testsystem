@@ -44,16 +44,18 @@ flash_jobs.py  FlashJobManager：烧录台批量任务（并行上限、排队�
 
 固件仓位于数据目录下的 `firmware/`（`flasher.firmware_dir()`；默认是程序目录下的 `data/firmware`，数据目录可以用配置文件 `paths.data_dir`、环境变量 `TESTSYSTEM_DATA_DIR` 或命令行 `--data-dir` 改到别处，见 `config.py`），与 SQLite 数据库共用同一个数据目录。两个部分：
 
-- 固件文件本体：二进制文件原样复制入仓；
-- `firmware.json` 清单：JSON 数组，每个固件一条记录。
+- 固件文件本体：新登记的固件按内容寻址存进 `firmware/blobs/<sha256><原扩展名>`（保留扩展名供烧录后端判断格式，同内容同扩展名只存一份）；版本化之前登记的老文件仍在固件仓根目录按原文件名放；
+- `firmware.json` 清单：JSON 数组，**同名固件的每个版本一条记录**（`active: true` 是当前版本，同名恰有一条）。
 
 清单条目字段：
 
 | 字段 | 含义 |
 | --- | --- |
-| `id` | `fw_` 前缀随机 ID，供 API 按 ID 引用 |
-| `name` | 文件名，生产脚本中按名称引用 |
+| `id` | `fw_` 前缀随机 ID，供 API 按 ID 精确引用某一个版本（烧录任务提交即钉住它） |
+| `name` | 文件名，同一固件名的多条记录构成版本历史 |
 | `version` | 固件版本，如 `1.2.0` |
+| `active` | 是否当前版本（流程和烧录台里没钉版本的引用烧它）；老条目读取时自动补齐 |
+| `stored_name` | 仓里的实际文件名（内容寻址 blob）；老条目沿用原文件名 |
 | `product_model` | 适用产品型号，可选 |
 | `description` | 说明，可选 |
 | `size` / `sha256` | 文件大小与 SHA-256 校验和 |
@@ -61,10 +63,11 @@ flash_jobs.py  FlashJobManager：烧录台批量任务（并行上限、排队�
 
 管理函数：
 
-- `register_firmware(source, version, product_model="", description="")`：复制文件入仓、计算校验和、写入清单。同名固件重新登记会**覆盖**旧条目和旧文件，因此产线建议文件名带版本号（如 `app_v1.2.0.bin`）。文件名为 `firmware.json`（不区分大小写）的固件会被拒绝，防止覆盖清单；清单写入采用临时文件 + 原子替换，并发登记由进程内互斥锁保护。
-- `find_firmware(name_or_id)`：按名称或 ID 查找，并校验文件存在且 SHA-256 与登记一致，防止文件被替换后烧入错误固件。
-- `delete_firmware(name_or_id)`：删除固件（清单条目 + 仓里文件一并移除）。`DELETE /api/firmware/{name}` 会先检查启用中的流程：flash 动作按名引用该固件时拒绝删除并列出流程名（防止产线烧录跑到一半“固件未登记”）；历史烧录记录存的是名称/版本/校验和快照，删除不影响追溯。
-- `load_firmware_index()` / `save_firmware_index()` / `validate_firmware()`：清单读写与单条校验。
+- `register_firmware(source, version, product_model="", description="", component="", set_active=True)`：复制文件入仓、计算校验和、写入清单。固件以文件名为身份做版本管理：**同名但内容不同 = 新增一个版本条目**（旧版本条目与文件原样保留），同名同内容 = 只更新那条登记的元信息不另增历史；`set_active=True`（默认）把这条登记设为该固件名的当前版本，`False` 只入库不动当前指针。文件名为 `firmware.json`（不区分大小写）的固件会被拒绝，防止覆盖清单；清单写入采用临时文件 + 原子替换，并发登记由进程内互斥锁保护。
+- `find_firmware(name_or_id)`：按名称（当前版本）、ID（精确版本）或 `名称@版本`（钉住版本）查找（解析优先级：精确文件名 > ID > 名称@版本，文件名含 @ 不受影响），并校验文件存在且 SHA-256 与登记一致，防止文件被替换后烧入错误固件。
+- `activate_firmware(entry_id)`：把一个历史版本设回当前版本（回滚）。
+- `delete_firmware(name_or_id)`：按 ID 或 `名称@版本` 删单个版本，按裸文件名删该固件名的全部版本；删掉当前版本且还剩其他版本时，当前版本自动移到剩余最新的一版。`DELETE /api/firmware/{name}` 会先检查启用中的流程：钉住被删版本的引用、按名引用当前版本/整固件的 flash 动作都会拒绝删除并列出流程名；排队/执行中的烧录任务占用的版本也删不得；历史烧录记录存的是名称/版本/校验和快照，删除不影响追溯。
+- `load_firmware_index()` / `save_firmware_index()` / `validate_firmware()`：清单读写与单条校验（老清单缺 `stored_name`/`active` 字段时读取自动补齐内存视图，下次写盘落定）。
 
 ## 4. 烧录请求与选项
 

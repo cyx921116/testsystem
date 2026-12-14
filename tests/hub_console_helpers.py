@@ -140,14 +140,19 @@ def release_firmware(
     actor: str = "admin",
     **meta: Any,
 ) -> dict[str, Any]:
-    """发布一份固件：文件收进仓库，再经统一写入入口登记并进变更日志（控制台“上传并释放”背后做的事）。"""
+    """发布一份固件：文件收进仓库，再经统一写入入口登记并进变更日志（控制台“上传并释放”背后做的事）。
+
+    并发基线取该固件名的最新 revision（与控制台上传路由一致）：同名固件重新发布 = 登记新版本。
+    """
     ctx = app.state.context
     sha256, size = ctx.firmware.save_stream(io.BytesIO(content))
+    current = db.one("SELECT COALESCE(MAX(revision), 0) AS revision FROM firmware WHERE name = ?", (name,))
     result = ctx.apply(
         db,
         "firmware",
         name,
         payload={"version": version, "size": size, "sha256": sha256, **meta},
+        base_revision=int(current["revision"]),
         actor=actor,
     )
     return {**result, "sha256": sha256, "size": size}

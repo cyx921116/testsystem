@@ -157,7 +157,9 @@ def test_firmware_and_flasher_api(flash_env) -> None:
     assert verified.status_code == 200
     assert verified.json()["ok"] is True
 
-    flash_env.with_name("data").joinpath("firmware", "app_v1.bin").write_bytes(b"tampered")
+    # 固件文件按内容哈希存 blobs/（保留扩展名）：篡改仓里的实际文件后校验要能查出来
+    stored_path = flash_env.with_name("data").joinpath("firmware", "blobs", f"{entry['sha256']}.bin")
+    stored_path.write_bytes(b"tampered")
     tampered = admin.post("/api/firmware/app_v1.bin/verify")
     assert tampered.status_code == 422
     assert "校验和不匹配" in tampered.text
@@ -200,8 +202,10 @@ def test_firmware_upload_api(flash_env) -> None:
     assert entry["size"] == len(payload)
     assert entry["sha256"]
 
-    stored = flash_env.with_name("data").joinpath("firmware", "upload_demo.bin")
+    # 上传内容按内容哈希归档进 blobs/（保留扩展名），清单条目里的 stored_name 指向它
+    stored = flash_env.with_name("data").joinpath("firmware", "blobs", f"{entry['sha256']}.bin")
     assert stored.read_bytes() == payload
+    assert entry["active"] is True
 
     traversal = admin.post(
         "/api/firmware/upload",

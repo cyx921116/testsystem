@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import time
 from collections import deque
@@ -105,15 +106,35 @@ MACHINE_STATES = ("Idle", "Run", "Sleep", "Pause", "Wait", "Tool", "Alarm", "Hom
 
 COMM_LOG: deque = deque(maxlen=500)
 
+#: 硬件交互日志（标准 logging）：testsystem 根记录器的子记录器，跟着 configure_logging 装的
+#: 控制台 + 轮转文件（<数据目录>/logs/testsystem.log）走，两处同时输出。
+HARDWARE_LOGGER = logging.getLogger("testsystem.hardware")
+
+#: 通讯日志方向 → 标准日志级别：EVT 事件（连接、指令操作、传输起止）INFO、ERR 错误 WARNING
+#: 默认 log.level=info 就能在控制台和日志文件里看到；TX/RX 帧级收发是 DEBUG——
+#: 状态轮询每 2 秒一问一答，按 INFO 放行会把控制台和日志刷满，要逐帧排障时把 log.level 配成 debug。
+_COMM_LOG_LEVELS = {
+    "TX": logging.DEBUG,
+    "RX": logging.DEBUG,
+    "EVT": logging.INFO,
+    "ERR": logging.WARNING,
+}
+
 
 def log_comm(direction: str, summary: str, detail: str = "") -> None:
-    """追加一条通讯调试日志（TX 发送 / RX 接收 / EVT 事件 / ERR 错误），供联机排障查看。"""
+    """追加一条通讯调试日志（TX 发送 / RX 接收 / EVT 事件 / ERR 错误），供联机排障查看。
+
+    同时写进标准日志记录器 ``testsystem.hardware``：由 config.configure_logging 装到根记录器上的
+    控制台与轮转文件处理器各输出一份——控制台直接可见，日志文件按标准格式落盘留存。
+    """
     COMM_LOG.append({
         "time": time.strftime("%H:%M:%S"),
         "direction": direction,
         "summary": summary,
         "detail": detail,
     })
+    message = f"{summary} | {detail}" if detail else summary
+    HARDWARE_LOGGER.log(_COMM_LOG_LEVELS.get(direction, logging.INFO), "%s", message)
 
 
 def _build_crc16_table(poly: int, reflected: bool) -> list[int]:

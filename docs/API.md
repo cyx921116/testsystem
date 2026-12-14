@@ -145,11 +145,12 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/firmware` | 固件烧录、烧录台 | → `固件[]`（Intel HEX 带 `start_address`/`end_address` 地址范围，用于区分引导程序/应用；.bin 无） | 409 `…请修复或移除固件仓目录下的 firmware.json 后重试`（清单损坏） |
-| POST | `/api/firmware` | 固件烧录 | `{source: 工作站本地路径(≤500), version(≤64), product_model?, description?}` → 201 `固件`。复制进固件仓并记录 SHA-256 | 422 文件不存在 / 同名同版本已存在等 |
-| POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`description` 可选 → 201 `固件` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 |
-| POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过 | 422 固件不存在 / 文件缺失 / 校验和不符 |
-| DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware}`。清单条目与仓里文件一并删除；按名称或 ID 均可 | 409 `固件 … 正被流程引用（…）`（启用中的流程 flash 动作按名引用）；404 `固件未登记：…` |
+| GET | `/api/firmware` | 固件烧录、烧录台 | → `固件[]`（**同名固件的全部版本各一条**，`active: true` 是当前版本；Intel HEX 带 `start_address`/`end_address` 地址范围，用于区分引导程序/应用；.bin 无）。固件以文件名为身份做版本管理：同名重新登记 = 新增版本条目，旧版本与文件保留 | 409 `…请修复或移除固件仓目录下的 firmware.json 后重试`（清单损坏） |
+| POST | `/api/firmware` | 固件烧录 | `{source: 工作站本地路径(≤500), version(≤64), product_model?, component?, description?, set_active?（默认 true）}` → 201 `固件`。复制进固件仓（内容寻址 `blobs/<sha256><扩展名>`，同内容同扩展名去重）并记录 SHA-256；同名同内容 = 只更新那条登记的元信息不另增历史；`set_active=false` 只入库不动当前版本 | 422 文件不存在 / 版本为空等 |
+| POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`component`、`description`、`set_active`（默认 true）可选 → 201 `固件` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 |
+| POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过。参数可以是固件名（校验**当前版本**）、条目 ID 或 `名称@版本`（校验钉住的版本） | 422 固件不存在 / 文件缺失 / 校验和不符 |
+| POST | `/api/firmware/{entry_id}/activate` | 固件烧录 | → `{ok, message, firmware}`。把一个历史版本设回当前版本（回滚）：流程与烧录台里没钉版本的引用从此烧这一版 | 404 `固件未登记：…` |
+| DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware, removed[]}`。按条目 ID 或 `名称@版本` 删**单个版本**；按裸固件名删该固件名的**全部版本**。删掉当前版本且还剩其他版本时，当前版本自动移到剩余最新的一版（消息里说明）。历史 flash_records 保存快照，删除不影响追溯 | 409 `固件 … 正被流程引用（…）`（钉住被删版本、或按名引用当前版本/整固件）/ `有 N 条排队/执行中的烧录任务正在使用`；404 `固件未登记：…` |
 | GET | `/api/flashers` | 固件烧录、烧录台 | → `[{name, description, driver_available}]`（simulator / esptool / pyocd / forge_writer / flashmagic / cc2530 / jlink / external_tool） | 401 / 403 |
 | GET | `/api/flasher/profiles` | 固件烧录、烧录台、流程编排 | → `{default: 通道名, profiles: [{name, backend, config}]}`（烧录通道：流程 flash 动作按名字选用；**通道不保存串口**，串口在烧录台每行或流程动作的 `serialport` 里运行时指定；旧配置里的 `serialport`/`port` 仍兼容） | 401 / 403 |
 | PUT | `/api/flasher/profiles` | 固件烧录、烧录台 | `{default, profiles: [{name(≤40), backend, config?}]}` → 同结构；整体保存，名字唯一、backend 必须在注册表内、default 必须在列表里；旧 `flasher` 键同步默认通道 | 422 `烧录通道配置…`（名字重复/后端不支持等） |
@@ -169,9 +170,9 @@
 | DELETE | `/api/flash-records/{record_id}` | 同上 | → `{ok, message, record}`。删除一条烧录记录（烧录台追溯页单条删除）；只删终端本地，已同步到主服务端（Hub）的副本保留；记录引用的工具日志文件一并清理 | 404 记录不存在 |
 | DELETE | `/api/flash-records` | 同上 | 查询参数同 `GET` 的筛选部分（`sn`/`product`/`ok`/`date_from`/`date_to`）→ `{ok, cleared, message}`。按筛选条件批量删除，**不带筛选参数 = 删除全部**（页面有二次确认）；只删终端本地，Hub 副本保留 | 422 日期或结果筛选值无效 |
 
-**固件**：`{id, name, version, product_model, description, size, sha256, registered_at}`（校验接口的返回里另带 `path`）。
+**固件**：`{id, name, version, active?, product_model, component?, description, size, sha256, stored_name?, registered_at, start_address?, end_address?}`（校验接口的返回里另带 `path`）。`id` 是版本条目标识：烧录任务提交即钉住 ID，登记新版本/切换当前版本不影响已提交任务。
 
-**烧录任务**：`{id, profile, backend, firmware_name, firmware_version, firmware_sha256, sn, target, station, operator, status(QUEUED/RUNNING/OK/FAIL/CANCELLED), progress(0–100), message, details, created_at, updated_at, finished_at}`。完成的任务（含失败）同步写一条 `flash_records`（`run_id` 为空、`item_path` 为 `flash-job:<id>`），报告中心按 SN 可追溯。
+**烧录任务**：`{id, profile, backend, firmware_name, firmware_id, firmware_version, firmware_sha256, sn, target, station, operator, status(QUEUED/RUNNING/OK/FAIL/CANCELLED), progress(0–100), message, details, created_at, updated_at, finished_at}`。提交时把选中的固件版本钉成 `firmware_id`：执行按 ID 解析（老任务为空按名称回退），排队期间登记新版本/切换当前版本不偷换这一单要烧的内容。完成的任务（含失败）同步写一条 `flash_records`（`run_id` 为空、`item_path` 为 `flash-job:<id>`），报告中心按 SN 可追溯。
 
 ## 8. 系统设置与 MES
 
@@ -392,7 +393,7 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 | POST | `/api/v1/status` | 设备 token | 心跳：`{device_id, app_version?, master_cursor, run?: {run_id, sn, product_model, flow_uid, flow_name, started_at, elapsed_ms, total, done, passed, failed, skipped}, debug?: bool, aging?: {job_id, name, started_at, channels: [{channel_no, sn, status, cycle, cycles}]}, flash?: 烧录台任务数, pending?: 待上传数量}` → `{ok, server_time, latest_revision}`（终端发现比自己的新就立刻去拉） | 401；409 token 已绑定到另一台终端；403 云端的站点接入账号 |
 | POST | `/api/v1/ingest/run` | 设备 token | 运行包 `{station, run: {id, …}, items: [测试项], controls?: [控制事件], flash_records?: [烧录记录], report: {report_no, report_json}, debug?}` → `{ok, run_id, report_no}`。按报告号幂等：重复上行（同报告号同内容）返回 `{ok, duplicate: true}`；判重与 `run.id` 冲突检查都在写事务里做，并发首传同一份新报告不会撞唯一约束。`run.id` 只能包含字母、数字、下划线、连字符（最长 100 位）：它会被当作上报文件名；它全局唯一，被**别的工站**占用或已对应**别的报告号**时按 409 拒收（`detail.code` 为 `run_station_conflict` / `run_report_conflict`，终端按冲突处理不再重试）。单步调试没有报告，按 `debug` 放行 | 422 `运行包缺少 run.id` / `运行包 run.id 不合法…` / `运行包缺少 report.report_no / report.report_json`；409 `报告 … 已存在且内容不同（报告不可修改）`；409 `run_station_conflict`（运行已由别的工站上传）/ `run_report_conflict`（运行已对应别的报告）；409 工站不在主数据（主数据不为空时） |
 | POST | `/api/v1/ingest/report-state` | 设备 token | `{report_no, action: delete\|restore\|purge\|mes, at?, username?, mes?, logs?}` → `{ok}`。`username` 是做这个操作的人，记在报告的 `deleted_by` 上。终端只能改**本工站的报告和自己传上来的报告**（一台终端服务多个工位时，它替别的工站传的也算；站点接入账号不受此限）。报告还没到、报告不归这台设备管、`purge` 的报告不在回收站时，都返回 `{ok, ignored: true}` 且不改任何数据；越权的尝试记进操作日志 | 422 `缺少 report_no 或 action 非法` |
-| POST | `/api/v1/ingest/flash` | 设备 token | `{station, batch_id, seq?, records?: [烧录记录], jobs?: [烧录台任务]}` → `{ok, count}`。按批次幂等，状态快照按 `seq` 丢弃旧的 | 401 |
+| POST | `/api/v1/ingest/flash` | 设备 token | `{station, batch_id, seq?, records?: [烧录记录], job?: {烧录台任务}, jobs?: [烧录台任务]}` → `{ok, count}`。按批次幂等，状态快照按 `seq` 丢弃旧的；`job` 是单个任务对象（终端上行用的口径），`jobs` 是任务数组（逐个处理，兼容历史文档口径）；`count` = records + jobs 处理条数 | 401；422 `records 必须是数组` / `job 必须是对象` / `jobs 必须是数组` / `jobs 的元素必须是对象` / `job.id 必须是整数` / `seq 必须是整数` |
 | POST | `/api/v1/ingest/aging` | 设备 token | `{station, batch_id, seq?, job, channels: [通道快照], cycles?: [轮次], complete?, deleted?}` → `{ok, channels, cycles, dropped}` | 422 `缺少老化任务 id` |
 | POST | `/api/v1/ingest/scan` | 设备 token | `{station, batch_id, events: [扫码预检结果]}` → `{ok, count}`。放行的扫码并入 SN 谱系；这个 SN 已经绑定过别的型号时不改写（型号绑定只认第一次，与终端一致） | 401 |
 | POST | `/api/v1/ingest/audit` | 设备 token | `{station, batch_id, records: [操作日志]}` → `{ok, count}` | 401 |
@@ -673,7 +674,7 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 | `GET /api/scripts` | 默认不再带 `definition`（改发摘要与 `step_count`）；按需取 `GET /api/scripts/{script_id}`，导出全部用 `?include=definition` |
 | `GET /api/dashboard` | 新增 `failed`、`today_failed`、`today_yield`、`fail_ranking`、`fail_ranking_days`；只统计未删除的报告；`active_run_id` 不含调试运行 |
 | `GET /api/reports/{id}/download`、`GET /api/hub/reports/{report_no}/download` | 回收站里的报告仅管理员可下载；库里有记录但文件缺失返回 410（原 500） |
-| `GET /api/aging/jobs/{id}/cycles/export.csv` | 任务不存在返回 404（存在性校验提前到响应头写出之前） |
+| `GET /api/aging/jobs/{job_id}/export` | 任务不存在返回 404（存在性校验提前到响应头写出之前） |
 | `POST /api/test-runs/{run_id}/interaction` | 对不存在的运行返回 404（原 409，分不出「运行不存在」与「交互已处理」） |
 | `POST /api/repairs`、`PUT /api/repairs/{id}` | `defect_code` 必须在不良代码字典里（留空放行） |
 | 系统设置 | 工位 / 默认操作员 / SN 规则不接受纯空白（strip 后为空 422） |

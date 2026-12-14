@@ -631,9 +631,10 @@ function openPicker(spec: CarveraParamSpec) {
         <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ firmware: token })" />
       </span>
       <datalist id="pilot-firmware-options">
-        <option v-for="item in firmware" :key="item.name" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }}</option>
+        <option v-for="item in firmware" :key="item.id" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 当前版本</option>
+        <option v-for="item in firmware.filter((entry) => !entry.active)" :key="item.id" :value="`${item.name}@${item.version}`">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 钉住此历史版本</option>
       </datalist>
-      <small class="pilot-field-hint">候选来自“固件烧录”页面登记的固件仓；也可填 ${变量} 在运行时解析。</small>
+      <small class="pilot-field-hint">裸固件名 = 一直烧当前版本（登记新版本自动跟上）；要锁死某版就选「钉住此历史版本」（存成 名称@版本）。候选来自“固件烧录”页的固件仓；也可填 ${变量} 在运行时解析。</small>
     </label>
     <label class="pilot-field">
       <span>烧录通道（可选）</span>
@@ -675,6 +676,70 @@ function openPicker(spec: CarveraParamSpec) {
         </select>
       </label>
     </div>
+  </template>
+
+  <template v-if="action.type === 'ble_provision'">
+    <label class="pilot-field">
+      <span>WiFi 名称（SSID）</span>
+      <span class="pilot-token-wrap">
+        <input :value="String(action.ssid ?? '')" placeholder="设备要连的热点名，支持 ${wifi_ssid} 变量" spellcheck="false" autocomplete="off" @input="update({ ssid: inputValue($event) })">
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ ssid: tokenValue(action.ssid, token) })" />
+      </span>
+      <small class="pilot-field-hint">按规约经蓝牙安全协商后加密下发到设备；最长 32 字节。</small>
+    </label>
+    <label class="pilot-field">
+      <span>WiFi 密码（可选）</span>
+      <span class="pilot-token-wrap">
+        <input :value="String(action.password ?? '')" placeholder="开放网络留空" spellcheck="false" autocomplete="off" @input="update({ password: inputValue($event) })">
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ password: tokenValue(action.password, token) })" />
+      </span>
+      <small class="pilot-field-hint">密码错误时报「四次握手超时/握手超时」，SSID 不存在时报「未找到 AP」，都按失败处理。</small>
+    </label>
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>设备名（可选）</span>
+        <input :value="String(action.device_name ?? '')" placeholder="如 MK_XXXX；留空 = 自动扫描" spellcheck="false" autocomplete="off" @input="update({ device_name: inputValue($event) })">
+      </label>
+      <label class="pilot-field">
+        <span>设备 MAC（可选）</span>
+        <input :value="String(action.device_address ?? '')" placeholder="如 AA:BB:CC:DD:EE:FF" spellcheck="false" autocomplete="off" @input="update({ device_address: inputValue($event) })">
+      </label>
+    </div>
+    <small class="pilot-field-hint">设备名/MAC 都留空时自动扫描并取信号最强的 Makera 设备（蓝牙名前缀 MK_ 或 MAKERA_Z1_）；填 MAC 时跳过扫描直接连接。配网结果保存到下面变量，可断言 ${变量.ok}、${变量.sta_conn_text}。</small>
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>结果保存为</span>
+        <input :value="String(action.save_as ?? '')" @input="update({ save_as: inputValue($event) })">
+        <small class="pilot-field-hint">保存配网结果，可断言 ${变量.ok} 判定是否配网成功</small>
+      </label>
+      <label class="pilot-field">
+        <span>附带 WiFi 列表</span>
+        <select
+          :value="String(((action.options || {}) as Record<string, unknown>).wifi_list ?? false)"
+          @change="update({ options: { ...((action.options || {}) as Record<string, unknown>), wifi_list: inputValue($event) === 'true' } })"
+        >
+          <option value="false">不获取</option><option value="true">顺带返回</option>
+        </select>
+        <small class="pilot-field-hint">开启后结果里有 ${变量.wifi_list}（设备扫到的热点），获取失败不拦配网。</small>
+      </label>
+    </div>
+    <div class="pilot-field-grid">
+      <label v-for="stage in [
+        ['scan_timeout_ms', '扫描超时 ms'],
+        ['connect_timeout_ms', '蓝牙连接超时 ms'],
+        ['negotiate_timeout_ms', '安全协商超时 ms'],
+        ['status_timeout_ms', '等待连上 WiFi ms'],
+      ]" :key="stage[0]" class="pilot-field">
+        <span>{{ stage[1] }}</span>
+        <input
+          type="number"
+          min="1000"
+          :value="Number(((action.options || {}) as Record<string, unknown>)[stage[0]] ?? ({ scan_timeout_ms: 10000, connect_timeout_ms: 10000, negotiate_timeout_ms: 10000, status_timeout_ms: 45000 } as Record<string, number>)[stage[0] as string])"
+          @input="update({ options: { ...((action.options || {}) as Record<string, unknown>), [stage[0]]: Number(inputValue($event)) } })"
+        >
+      </label>
+    </div>
+    <small class="pilot-field-hint">总耗时受测试项超时限制：各阶段超时之和超过测试项时限时，按测试项时限提前判失败。</small>
   </template>
 </template>
 

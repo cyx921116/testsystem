@@ -26,8 +26,10 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+import webbrowser
 from pathlib import Path
 
 from . import config
@@ -488,28 +490,69 @@ def check_main(settings: config.Settings) -> int:
     return 1 if problems else 0
 
 
+def _open_browser_when_ready(server: object, settings: config.Settings) -> None:
+    """起一个守护线程：等服务端启动完成后用系统默认浏览器打开控制台首页。
+
+    uvicorn 启动完（端口开始接收请求）才会把 ``server.started`` 置 True，等它而不是猜时间；
+    最多等 30 秒，超时（比如启动失败或测试里 mock 掉了 run）就悄悄退出。打开失败（无图形
+    会话、没有默认浏览器）只记日志不报错——不能因为浏览器影响服务本身。
+    """
+    logger = logging.getLogger("testsystem")
+
+    def open_when_ready() -> None:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if getattr(server, "started", False):
+                break
+            time.sleep(0.2)
+        if not getattr(server, "started", False):
+            return
+        # 监听 0.0.0.0/:: 时本机用 127.0.0.1 访问；否则按配置的地址（比如绑定了局域网 IP）
+        host = "127.0.0.1" if settings.host in {"0.0.0.0", "::"} else settings.host
+        scheme = "https" if settings.tls else "http"
+        url = f"{scheme}://{host}:{settings.port}/"
+        try:
+            if webbrowser.open(url, new=2):
+                logger.info("已打开浏览器：%s", url)
+            else:
+                logger.warning("没有可用的默认浏览器，请手动访问：%s", url)
+        except Exception as exc:  # webbrowser 在无桌面会话下可能抛各种异常，不影响服务
+            logger.warning("打开浏览器失败：%s，请手动访问：%s", exc, url)
+
+    threading.Thread(target=open_when_ready, name="browser-opener", daemon=True).start()
+
+
 def main(argv: list[str] | None = None) -> None:
     """服务入口：读配置 → 释放残留端口占用 → 记录 PID → 启动 uvicorn → 退出时清理 PID 文件。
 
     监听地址、端口、数据目录、日志级别由“命令行 > 环境变量 > 配置文件 > 默认值”决定（见 config.py）。
     带 ``--restore <备份文件>`` 时不启动服务，而是用备份恢复数据（服务须已停止）；
     带 ``--check`` 时做自检后退出，不启动服务；带 ``--hub`` / ``--cloud`` 时以主数据服务端 /
-    云端汇总服务的角色启动（各自的配置文件、数据目录、默认端口）。
+    云端汇总服务的角色启动（各自的配置文件、数据目录、默认端口）。终端角色默认在服务就绪后
+    自动用系统默认浏览器打开控制台首页（终端机点开即用），带 ``--no-browser`` 关闭该行为。
     """
     # 打包成可执行程序后，老化通道的子进程会带着 --multiprocessing-fork 参数重新启动本程序，
     # 必须先交给 freeze_support 处理，否则每个子进程都会再启动一个服务；源码运行时这一行什么都不做
     multiprocessing.freeze_support()
     arguments = list(sys.argv[1:] if argv is None else argv)
     role, mode = _role_from_arguments(arguments)
-    arguments = [argument for argument in arguments if argument not in ("--hub", "--cloud")]
+    # --no-browser / 环境变量 TESTSYSTEM_NO_BROWSER=1：启动后不自动打开浏览器（服务部署、自动化跑批场景）；
+    # 终端角色默认打开
+    open_browser = "--no-browser" not in arguments and os.environ.get("TESTSYSTEM_NO_BROWSER", "") != "1"
+    arguments = [argument for argument in arguments if argument not in ("--hub", "--cloud", "--no-browser")]
     # 各角色即使误用同一个数据目录，也不会互相覆盖 PID 文件；
-    # 每次启动都按角色重设，避免同一进程里先后以不同角色启动时沿用上一次的名字
+    # 每次启动都按角色重设，避免同一进程里先后以不同角色启动时沿用上一次的名字。
+    # 退出时还原上一次的名字：同一进程先后跑过 hub/terminal（测试、工具脚本）时，
+    # 角色切换不能把 PID 文件名漏给后面的调用，否则 _read_pid_file 会找错文件
     global _PID_FILE_NAME
+    previous_pid_name = _PID_FILE_NAME
     _PID_FILE_NAME = str(mode["pid"])
     if "--restore" in arguments:
         if role != "terminal":
+            _PID_FILE_NAME = previous_pid_name
             raise SystemExit(f"{mode['label']}不支持 --restore：请在终端上恢复数据")
         restore_main(arguments)
+        _PID_FILE_NAME = previous_pid_name
         return
     try:
         overrides, arguments = _parse_overrides(arguments)
@@ -579,10 +622,15 @@ def main(argv: list[str] | None = None) -> None:
             # 登记运行中的 server：在线更新安装完要先回响应、再由 server_runtime.request_shutdown()
             # 优雅停机，进程退出后外部更新脚本接管换目录与重启
             server_runtime.set_server(server)
+            # 终端角色默认在服务就绪后用系统默认浏览器打开控制台首页（--no-browser 关掉；
+            # hub/cloud 是部署在服务器上的服务，不替管理员弹浏览器）
+            if open_browser and role == "terminal":
+                _open_browser_when_ready(server, settings)
             server.run()
         finally:
             _remove_pid_file()
     finally:
+        _PID_FILE_NAME = previous_pid_name
         config.reset_logging()
         config.reset_active_settings()
 

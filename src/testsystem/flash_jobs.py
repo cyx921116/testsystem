@@ -61,6 +61,16 @@ def _manual_profile_label(backend: str, config: dict[str, Any]) -> str:
     return f"烧录台-{backend}-{safe}"[:40]
 
 
+def _job_firmware_snapshot(job: dict[str, Any]) -> dict[str, Any]:
+    """任务行里钉住的固件身份快照（提交时写入）：失败收尾回填进 flash_records，
+    失败记录同样可按固件/版本分组追溯（BUG-22：空身份会让失败率被低估、定位不到批次）。"""
+    return {
+        "name": str(job.get("firmware_name") or ""),
+        "version": str(job.get("firmware_version") or ""),
+        "sha256": str(job.get("firmware_sha256") or ""),
+    }
+
+
 class FlashJobManager:
     """烧录台任务：批量提交、并行执行、进度落库、排队取消、启动恢复。"""
 
@@ -210,7 +220,9 @@ class FlashJobManager:
                     "请到固件烧录页确认固件登记的产品型号，或选择对应产品的固件"
                 )
             request = validate_flash_request({
-                "firmware": firmware["name"],
+                # 固件 ID 精确钉住提交时选中的版本：执行时按 ID 解析，
+                # 登记新版本/切换当前版本不再偷换排队任务的烧录内容
+                "firmware": str(firmware.get("id") or firmware["name"]),
                 "sn": str(raw.get("sn") or "").strip(),
                 "target": str(raw.get("target") or "").strip(),
             })
@@ -249,15 +261,16 @@ class FlashJobManager:
             with self._db.transaction() as connection:
                 job_id = int(connection.execute(
                     "INSERT INTO flash_jobs(profile, backend, manual, config_json, firmware_name, "
-                    "firmware_version, firmware_sha256, sn, target, product_model, station, operator, "
+                    "firmware_id, firmware_version, firmware_sha256, sn, target, product_model, station, operator, "
                     "status, progress, message, details_json, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
                     (
                         item["profile"],
                         item["backend"],
                         1 if item["manual"] else 0,
                         json_dumps(item["config"]) if item["manual"] else "{}",
                         firmware["name"],
+                        firmware.get("id", ""),
                         firmware.get("version", ""),
                         firmware.get("sha256", ""),
                         item["sn"],
@@ -452,7 +465,9 @@ class FlashJobManager:
                     return
                 self._sync(connection, job_id)
             request = {
-                "firmware": job["firmware_name"],
+                # 优先按提交时钉住的固件 ID 解析（老任务没有 ID 按名称回退）：
+                # 排队期间登记了新版本也不偷换这一单要烧的内容
+                "firmware": str(job.get("firmware_id") or job["firmware_name"]),
                 "sn": job["sn"],
                 "target": job["target"],
                 "options": {},
@@ -596,7 +611,8 @@ class FlashJobManager:
         result = {
             "ok": False,
             "backend": job.get("backend", ""),
-            "firmware": {},
+            # 失败记录同样要能按固件追溯：任务行提交时就钉住了名称/版本/校验和，直接回填
+            "firmware": _job_firmware_snapshot(job),
             "product_model": job.get("product_model", ""),
             "message": message,
             "duration_ms": duration_ms,
@@ -631,7 +647,9 @@ class FlashJobManager:
         result = {
             "ok": False,
             "backend": job.get("backend", ""),
-            "firmware": {},
+            # 失败记录同样要能按固件追溯：任务行提交时就钉住了名称/版本/校验和，直接回填
+            # （BUG-22：原来这里硬编码空固件，失败记录丢失身份，Hub 按固件分组少计失败）
+            "firmware": _job_firmware_snapshot(job),
             "product_model": job.get("product_model", ""),
             "message": message,
             "duration_ms": duration_ms,

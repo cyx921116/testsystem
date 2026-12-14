@@ -6,6 +6,7 @@ G/M 代码等终帧 ok、error/ALARM 应答报错、目录项合帧与 0x01、�
 """
 from __future__ import annotations
 
+import logging
 import socket
 import threading
 import time
@@ -37,6 +38,28 @@ from testsystem.carvera import (
 from testsystem.protocols import CarveraProtocol, ProtocolError, create_protocol
 
 SIM_VERSION = "1.0.7.0.1.4"  # 内置仿真器默认上报的固件版本号
+
+
+def test_log_comm_writes_standard_logging(caplog) -> None:
+    """硬件交互日志走标准 logging（testsystem.hardware）：configure_logging 装的
+    控制台 + 轮转文件处理器各输出一份。级别分档：EVT=INFO、ERR=WARNING（默认 log.level=info
+    就能看见），TX/RX=DEBUG（状态轮询每 2 秒一问一答，帧级收发只在 debug 级别显示）。"""
+    from testsystem.carvera import log_comm
+
+    with caplog.at_level(logging.DEBUG, logger="testsystem.hardware"):
+        log_comm("EVT", "连接建立：串口 COM5@115200")
+        log_comm("ERR", "丢帧 ×2：CRC/帧尾校验失败")
+        log_comm("TX", "指令 play /sd/gcodes/demo.nc", "86 68 00 15")
+        log_comm("RX", "0x81 状态")
+    hardware = [record for record in caplog.records if record.name == "testsystem.hardware"]
+    info = [record for record in hardware if record.levelno == logging.INFO]
+    warning = [record for record in hardware if record.levelno == logging.WARNING]
+    debug = [record for record in hardware if record.levelno == logging.DEBUG]
+    assert any("连接建立：串口 COM5@115200" in record.getMessage() for record in info)
+    assert any("丢帧 ×2：CRC/帧尾校验失败" in record.getMessage() for record in warning)
+    play_tx = [record for record in debug if "play /sd/gcodes/demo.nc" in record.getMessage()]
+    assert play_tx and "86 68 00 15" in play_tx[0].getMessage()  # detail 与 summary 拼在一起
+    assert any("0x81 状态" in record.getMessage() for record in debug)
 
 
 @pytest.fixture()
@@ -167,12 +190,89 @@ def test_shell_error_response_raises_instead_of_returning_text() -> None:
 
 
 def test_silent_command_timeout_carries_hint() -> None:
-    """play / config-get sd 等在特定状态下固件不应答：超时信息要说明原因，而不是只说通讯超时。"""
+    """play / config-get sd 等在特定状态下固件不应答：超时信息要说明原因，而不是只说通讯超时。
+
+    play 先做 HALT 预检（状态查询）；连状态查询都无人应答（空脚本）时，
+    超时错误同样要带上 play 的静默场景提示。
+    """
     protocol, _ = _scripted([])
-    with pytest.raises(ProtocolError, match="超时（play 仅在已回零"):
+    with pytest.raises(ProtocolError, match="状态查询未应答；play 仅在已回零"):
         protocol.execute("play", {"path": "/sd/gcodes/x.nc", "timeout_ms": 200})
     with pytest.raises(ProtocolError, match="超时（设备没有 SD 卡"):
         protocol.execute("config_get", {"key": "uart.baud_rate", "timeout_ms": 200})
+    protocol.close()
+
+
+def test_play_preflight_rejects_halted_device() -> None:
+    """HALT（Alarm）状态下固件静默丢弃 play（Player::on_console_line_received 的 is_halted 短路）：
+    预检直接报 Alarm 与停机原因，不再下发 play、也不再让用户等出莫名其妙的超时。"""
+    protocol, io = _scripted([_frame(PTYPE_STATUS_RES, b"<Alarm|MPos:0,0,0|WPos:0,0,0|H:15>")])
+    with pytest.raises(ProtocolError, match="Alarm 状态（未回零，代码 15）.*忽略加工"):
+        protocol.execute("play", {"path": "/sd/gcodes/demo.nc", "timeout_ms": 300})
+    # 只发了状态查询：play 指令根本不该下发
+    assert [kind for kind, _ in _decode(io.sent)] == [PTYPE_CTRL_SINGLE]
+    protocol.close()
+
+
+def test_download_file_preflight_rejects_halted_device() -> None:
+    """HALT 状态下 download 同样被固件静默丢弃（不会回 0xB1/0xB5）：预检直接报出原因。"""
+    protocol, io = _scripted([_frame(PTYPE_STATUS_RES, b"<Alarm|MPos:0,0,0|H:13>")])
+    with pytest.raises(ProtocolError, match="Alarm 状态（急停触发，代码 13）.*忽略文件下载"):
+        protocol.execute("download_file", {"path": "/sd/gcodes/demo.nc", "local_path": "out/x.nc", "timeout_ms": 300})
+    assert [kind for kind, _ in _decode(io.sent)] == [PTYPE_CTRL_SINGLE]
+    protocol.close()
+
+
+def test_play_proceeds_after_preflight_when_device_idle() -> None:
+    """非 Alarm 状态：预查一次状态后照常下发 play（预检只多一次约 20ms 的状态查询）。"""
+    protocol, io = _scripted([
+        _frame(PTYPE_STATUS_RES, b"<Idle|MPos:0,0,0|WPos:0,0,0>"),
+        _frame(PTYPE_NORMAL_INFO, b"Playing /sd/gcodes/demo.nc\r\n"),
+    ])
+    assert protocol.execute("play", {"path": "/sd/gcodes/demo.nc", "timeout_ms": 300}) == "Playing /sd/gcodes/demo.nc"
+    assert [kind for kind, _ in _decode(io.sent)] == [PTYPE_CTRL_SINGLE, PTYPE_CTRL_MULTI]
+    protocol.close()
+
+
+def test_play_silent_success_confirmed_by_status_poll() -> None:
+    """新一代固件（A1S v0.0.13/Z1 1.1.4）play 成功时不应答：静默后轮询状态，
+    状态进入 Run 即视为加工已开始，而不是报超时（反推自固件包，2026-12-14）。"""
+    protocol, io = _scripted([
+        _frame(PTYPE_STATUS_RES, b"<Idle|MPos:0,0,0>"),   # HALT 预检
+        b"",                                              # play：静默
+        _frame(PTYPE_STATUS_RES, b"<Run|MPos:0,0,0>"),    # 状态轮询：已开始加工
+    ])
+    result = protocol.execute("play", {"path": "/sd/gcodes/demo.nc", "timeout_ms": 300})
+    assert "加工已开始" in str(result) and "Run" in str(result)
+    kinds = [kind for kind, _ in _decode(io.sent)]
+    assert kinds[0] == PTYPE_CTRL_SINGLE and kinds[1] == PTYPE_CTRL_MULTI  # 预检 + play
+    protocol.close()
+
+
+def test_play_silent_then_alarm_reports_halt_reason() -> None:
+    """play 静默后状态轮询发现 Alarm：按停机原因报错（未回零等），而不是超时。"""
+    protocol, _ = _scripted([
+        _frame(PTYPE_STATUS_RES, b"<Idle|MPos:0,0,0>"),
+        b"",
+        _frame(PTYPE_STATUS_RES, b"<Alarm|MPos:0,0,0|H:15>"),
+    ], repeat_last=True)
+    with pytest.raises(ProtocolError, match="play 后设备进入 Alarm 状态（未回零，代码 15）"):
+        protocol.execute("play", {"path": "/sd/gcodes/demo.nc", "timeout_ms": 300})
+    protocol.close()
+
+
+def test_play_silent_never_starts_reports_file_or_home_hint() -> None:
+    """play 静默且状态一直保持 Idle：报「未开始加工」并提示核对文件路径与回零。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 300})
+    protocol.connect()
+    protocol._io = _ScriptedIO([
+        _frame(PTYPE_STATUS_RES, b"<Idle|MPos:0,0,0>"),
+        b"",
+        _frame(PTYPE_STATUS_RES, b"<Idle|MPos:0,0,0>"),
+    ], repeat_last=True)
+    protocol.PLAY_VERIFY_WINDOW_S = 0.4  # 缩短轮询窗口，测试不必等 6 秒
+    with pytest.raises(ProtocolError, match="设备未开始加工.*核对路径.*回零"):
+        protocol.execute("play", {"path": "/sd/gcodes/ghost.nc", "timeout_ms": 300})
     protocol.close()
 
 
@@ -367,9 +467,11 @@ def test_download_handshake_sequence_numbers_start_at_one(device: CarveraProtoco
     sent = _record_writes(device)
     result = device.execute("download_file", {"path": "/sd/gcodes/demo.nc", "local_path": str(tmp_path / "d.nc")})
     frames = _decode(sent)
-    # download 指令 → 0xB2 索取摘要 → 0xB3(序号 1) → 0xB4
-    assert [kind for kind, _ in frames] == [PTYPE_CTRL_MULTI, PTYPE_FILE_VIEW, PTYPE_FILE_DATA, PTYPE_FILE_END]
-    assert frames[2][1] == (1).to_bytes(4, "big")
+    # HALT 预检（?）→ download 指令 → 0xB2 索取摘要 → 0xB3(序号 1) → 0xB4
+    assert [kind for kind, _ in frames] == [
+        PTYPE_CTRL_SINGLE, PTYPE_CTRL_MULTI, PTYPE_FILE_VIEW, PTYPE_FILE_DATA, PTYPE_FILE_END,
+    ]
+    assert frames[3][1] == (1).to_bytes(4, "big")
     assert result["frame_size"] == 8192 and result["frames"] == 1 and result["md5_ok"] is True
     assert (tmp_path / "d.nc").read_bytes() == b"G21\nG1 X10 F3000\n"
 
@@ -383,11 +485,13 @@ def test_upload_sends_md5_before_view_and_answers_one_based_requests(device: Car
     sent = _record_writes(device)
     uploaded = device.execute("upload_file", {"local_path": str(local), "path": "/sd/gcodes/u.nc"})
     frames = _decode(sent)
-    # upload 指令 → 0xB1(MD5) → 0xB2(摘要) → 0xB3(序号 1 + 数据)
-    assert [kind for kind, _ in frames] == [PTYPE_CTRL_MULTI, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA]
-    assert frames[1][1] == uploaded["md5"].encode()
-    assert frames[2][1] == (1).to_bytes(4, "big") + (8192).to_bytes(2, "big")
-    assert frames[3][1] == (1).to_bytes(4, "big") + payload
+    # HALT 预检（?）→ upload 指令 → 0xB1(MD5) → 0xB2(摘要) → 0xB3(序号 1 + 数据)
+    assert [kind for kind, _ in frames] == [
+        PTYPE_CTRL_SINGLE, PTYPE_CTRL_MULTI, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA,
+    ]
+    assert frames[2][1] == uploaded["md5"].encode()
+    assert frames[3][1] == (1).to_bytes(4, "big") + (8192).to_bytes(2, "big")
+    assert frames[4][1] == (1).to_bytes(4, "big") + payload
     assert uploaded["frames"] == 1 and uploaded["frame_size"] == 8192
 
 
@@ -410,6 +514,7 @@ def test_upload_answers_device_re_requests(tmp_path: Path) -> None:
     local = tmp_path / "u.nc"
     local.write_bytes(b"G21\n")
     protocol, io = _scripted([
+        _frame(PTYPE_STATUS_RES, b"<Idle|MPos:0,0,0>"),          # HALT 预检：设备空闲
         b"",                                                    # upload 指令：设备不应答
         _frame(PTYPE_FILE_VIEW, b"ok\r\n"),                      # 收到 0xB1 后：request File view
         _frame(PTYPE_FILE_MD5, b"ok\r\n"),                       # 设备没收到 MD5：重新索要
@@ -423,7 +528,8 @@ def test_upload_answers_device_re_requests(tmp_path: Path) -> None:
     assert uploaded["frames"] == 1
     frames = _decode(io.sent)
     assert [kind for kind, _ in frames] == [
-        PTYPE_CTRL_MULTI, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA, PTYPE_FILE_DATA,
+        PTYPE_CTRL_SINGLE, PTYPE_CTRL_MULTI, PTYPE_FILE_MD5, PTYPE_FILE_VIEW,
+        PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA, PTYPE_FILE_DATA,
     ]
     assert [payload for kind, payload in frames if kind == PTYPE_FILE_DATA] == [(1).to_bytes(4, "big") + b"G21\n"] * 2
     protocol.close()
@@ -484,6 +590,7 @@ def test_device_cancel_reports_reason(device: CarveraProtocol, tmp_path: Path) -
 def test_download_reports_stale_device_md5_without_failing(tmp_path: Path) -> None:
     """设备的 MD5 来自旁路文件，可能过期：对不上只记录（md5_ok=False），不判失败。"""
     protocol, _ = _scripted([
+        _frame(PTYPE_STATUS_RES, b"<Idle|MPos:0,0,0>"),          # HALT 预检：设备空闲
         _frame(PTYPE_FILE_MD5, b"0" * 32),
         _frame(PTYPE_FILE_VIEW, (1).to_bytes(4, "big") + (8192).to_bytes(2, "big")),
         _frame(PTYPE_FILE_DATA, (1).to_bytes(4, "big") + b"G21\n"),

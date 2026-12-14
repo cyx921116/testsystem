@@ -189,6 +189,50 @@ def test_bug06_flash_job_id_must_be_an_integer(hub):
     assert hub.db.one("SELECT status FROM flash_jobs WHERE station_code = 'ST-A' AND local_id = 3")["status"] == "RUNNING"
 
 
+def test_bug23_ingest_flash_accepts_jobs_array(hub):
+    """报告 BUG-23：按文档发 jobs 数组原来被静默丢弃（200 count=0）；现在逐个处理，
+    非法元素（非对象 / job.id 非法）422 带字段名，不再无声丢数据。"""
+    client = hub.client
+    headers = device(client)
+    # 非法元素：job.id 非法 → 422 带字段名（不再 200 count=0 静默丢弃）
+    response = client.post(
+        "/api/v1/ingest/flash", headers=headers,
+        json={"station": "ST-A", "batch_id": "flash-b23", "jobs": [{"id": "abc", "status": "DONE"}]},
+    )
+    assert response.status_code == 422 and "job.id" in response.json()["detail"]
+    assert hub.db.one("SELECT COUNT(*) AS n FROM flash_jobs WHERE station_code = 'ST-A'")["n"] == 0
+    # 结构不对：jobs 非数组 / 元素非对象 → 422
+    response = client.post(
+        "/api/v1/ingest/flash", headers=headers,
+        json={"station": "ST-A", "batch_id": "flash-b23b", "jobs": 5},
+    )
+    assert response.status_code == 422 and "jobs" in response.json()["detail"]
+    response = client.post(
+        "/api/v1/ingest/flash", headers=headers,
+        json={"station": "ST-A", "batch_id": "flash-b23c", "jobs": ["abc"]},
+    )
+    assert response.status_code == 422 and "jobs" in response.json()["detail"]
+    # 合法数组：逐个入库，count = records + jobs 处理条数
+    ok = client.post(
+        "/api/v1/ingest/flash", headers=headers,
+        json={"station": "ST-A", "batch_id": "flash-b23-ok", "records": [], "jobs": [
+            {"id": 7, "status": "OK"}, {"id": 8, "status": "FAIL"},
+        ]},
+    )
+    assert ok.status_code == 200 and ok.json()["count"] == 2
+    statuses = {row["local_id"]: row["status"] for row in hub.db.all(
+        "SELECT local_id, status FROM flash_jobs WHERE station_code = 'ST-A' AND local_id IN (7, 8)"
+    )}
+    assert statuses == {7: "OK", 8: "FAIL"}
+    # 终端现行口径（job 单对象）不受影响
+    single = client.post(
+        "/api/v1/ingest/flash", headers=headers,
+        json={"station": "ST-A", "batch_id": "flash-b23-single", "job": {"id": 9, "status": "RUNNING"}},
+    )
+    assert single.status_code == 200 and single.json()["count"] == 0
+    assert hub.db.one("SELECT status FROM flash_jobs WHERE station_code = 'ST-A' AND local_id = 9")["status"] == "RUNNING"
+
+
 def test_bug07_aging_channel_numbers_must_be_integers(hub):
     """报告 BUG-07：channels[0].channel_no="abc" 的 int() 强转原来直接 500；事务要整体回滚。"""
     client = hub.client

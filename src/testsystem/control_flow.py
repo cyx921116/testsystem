@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from typing import Any, TYPE_CHECKING
 
-from .executor import DebugAborted, RunAborted, StepFailure, _assert, _safe_snapshot, _text
+from .executor import DebugAborted, RunAborted, StepFailure, _assert, _debug_abort_guard, _safe_snapshot, _text
 from .protocols import BaseProtocol, ProtocolError
 from .utils import json_dumps, render_template, resolve_value, utc_now
 
@@ -251,7 +251,8 @@ class ControlFlowRunner:
         session = self.service.debug_sessions.get(self.run["id"])
         if session is not None:
             if session.aborted:
-                # 直接执行模式下点了「中止」：在测试项边界退出（当前动作会先跑完）
+                # 中止后的兜底检查：动作中途由 abort 守卫（_execute_actions/_sleep）抛 DebugAborted，
+                # 这里兜住测试项边界（v2 的检查点在 continue 模式下会提前返回，不查 aborted）
                 raise DebugAborted("调试已手动中止")
             if session.start_mode == "from" and session.should_skip(step["id"]):
                 return True
@@ -317,6 +318,8 @@ class ControlFlowRunner:
                     step, context, protocols, flashers,
                     self.service._flash_progress(self.run["id"], path), path,
                     prints=item_prints, attempt=attempt, timing=timing,
+                    # 调试中止检查：「中止」在动作边界与 sleep 分段之间立即生效（不等当前测试项跑完）
+                    abort=_debug_abort_guard(session) if session is not None else None,
                 )
                 final_status = "PASS"
                 final_message = "测试通过"
