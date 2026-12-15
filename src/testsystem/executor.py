@@ -1193,6 +1193,15 @@ class TestExecutor:
                 abort()
             if cancel is not None and cancel():
                 raise RunCancelled("执行已被停止")
+            if action.get("disabled") is True:
+                # 屏蔽的动作：不执行、不占通讯与超时预算；留一行输出让运行/调试面板看得到它被跳过。
+                # 中止/取消检查在上面先行——即使后面的动作全是屏蔽的，中止照样立即生效
+                output.append({
+                    "label": f"{action.get('type', '?')} 动作已屏蔽",
+                    "value": "跳过（流程编辑里屏蔽了这个动作）",
+                    "attempt": attempt,
+                })
+                continue
             elapsed_ms = (time.monotonic() - started) * 1000 - paused_ms
             remaining_ms = int(step["timeout_ms"]) - elapsed_ms
             if remaining_ms <= 0:

@@ -65,6 +65,33 @@ def test_main_flow_accepts_existing_subflow() -> None:
     assert compiled["steps"][0]["subflow"] == "main"
 
 
+# ---------- 动作级屏蔽 ----------
+
+
+def test_action_disabled_flag_normalized_and_validated() -> None:
+    """动作级屏蔽：disabled 布尔化保留进编译结果，非布尔值报错；屏蔽的动作仍校验字段合法性。
+
+    屏蔽是“暂时不执行”而不是“内容可以乱填”：取消屏蔽后动作要立即可用，所以
+    sleep 0ms 这类字段校验对屏蔽动作同样生效。
+    """
+    source = definition([base_test_node("t1")])
+    source["steps"][0]["actions"] = [
+        {"type": "sleep", "duration_ms": 0, "disabled": True},
+        {"type": "sleep", "duration_ms": 0, "disabled": "yes"},
+    ]
+    with pytest.raises(ScriptValidationError, match=r"actions\[1\]\.disabled 必须是布尔值"):
+        compile_script(source)
+
+    source["steps"][0]["actions"][1] = {"type": "sleep", "duration_ms": -1, "disabled": True}
+    with pytest.raises(ScriptValidationError, match=r"actions\[1\]"):
+        compile_script(source)
+
+    source["steps"][0]["actions"][1] = {"type": "sleep", "duration_ms": 0, "disabled": False}
+    compiled = compile_script(source)
+    assert compiled["steps"][0]["actions"][0]["disabled"] is True
+    assert "disabled" not in compiled["steps"][0]["actions"][1]  # false 归一化成“没有这个键”
+
+
 # ---------- 子流程调用层级（审阅 B2：深度检查不能依赖定义顺序） ----------
 
 

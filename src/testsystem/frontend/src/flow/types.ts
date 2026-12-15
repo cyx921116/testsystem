@@ -11,6 +11,8 @@ export type Path = Array<string | number>;
 /** 动作（request/send/receive/execute/set/extract/assert/sleep/flash/print），字段随类型而异。 */
 export interface Action {
   type: string;
+  /** 屏蔽：执行时跳过这个动作（不执行、不占通讯与超时预算），编辑器里淡化加“已屏蔽”胶囊 */
+  disabled?: boolean;
   [key: string]: unknown;
 }
 
