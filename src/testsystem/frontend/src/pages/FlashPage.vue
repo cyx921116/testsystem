@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
  * 烧录台：多工位并行手动烧录。
- * 一次提交多行（烧录通道 + 固件 + 可选 SN），每行一个任务独立执行；进行中的任务
- * 以卡片展示实时进度（后端逐块上报，页面 700ms 轮询），只能取消还在排队的任务。
- * 烧录完成的任务与流程烧录共用 flash_records 追溯，报告中心按 SN 可查。
+ * 每个工位一张卡片（连接 → 固件 → 身份三步），进度与结果直接显示在本工位卡片里：
+ * 提交时记住任务 ID，轮询（700ms）按 ID 绑定；成功后自动清 SN 并聚焦，支持扫码连续作业。
+ * 追溯记录（flash_records）在「烧录记录」页签，与流程烧录共用，报告中心按 SN 可查。
  */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
@@ -34,9 +34,16 @@ interface JobRow {
   config: Record<string, any>;
 }
 
+const tab = ref<"bench" | "records">("bench");
+const guideOpen = ref(false);
+
 const rows = reactive<JobRow[]>([emptyRow()]);
 /** 正在提交的行下标（各行互不影响：一行在提交，其他行照样能点烧录）。 */
 const submittingRows = ref<number[]>([]);
+/** 每个工位最近一次提交的任务 ID：卡片内进度/结果按它绑定（不持久化，刷新页面后任务进「其他进行中」）。 */
+const rowJobIds = ref<(number | null)[]>([null]);
+const lastStatusByJob = new Map<number, string>();
+const snRefs: (HTMLInputElement | null)[] = [];
 
 function isRowSubmitting(index: number): boolean {
   return submittingRows.value.includes(index);
@@ -113,6 +120,31 @@ function restoreRowsMemory(): JobRow[] | null {
 
 const activeJobs = ref<FlashJob[]>([]);
 const history = ref<FlashJob[]>([]);
+
+/** 本工位绑定的任务：进行中在 active 里，结束后在 history 里（结果横幅继续显示直到「收起」）。 */
+function boundJob(index: number): FlashJob | null {
+  const id = rowJobIds.value[index];
+  if (id == null) return null;
+  return activeJobs.value.find((job) => job.id === id) || history.value.find((job) => job.id === id) || null;
+}
+
+/** 没绑定到任何工位的进行中任务（如刷新页面后仍在跑的任务）：单独一块卡片展示，不丢进度。 */
+const unboundActive = computed(() => activeJobs.value.filter((job) => !rowJobIds.value.includes(job.id)));
+
+function dismissResult(index: number) {
+  rowJobIds.value[index] = null;
+}
+
+function focusSn(index: number) {
+  void nextTick(() => snRefs[index]?.focus());
+}
+
+/** SN 扫码枪回车 = 直接烧录（进行中/排队中不重复提交）。 */
+function onSnEnter(index: number) {
+  const job = boundJob(index);
+  if (job && (job.status === "RUNNING" || job.status === "QUEUED")) return;
+  void flashRow(index);
+}
 
 // ---------- 烧录记录（flash_records 追溯） ----------
 const records = ref<FlashRecordItem[]>([]);
@@ -326,7 +358,7 @@ function saveRowParams() {
   const primary = PRIMARY_FIELDS[row.backend];
   if (primary?.key) row.param = paramForm[primary.key] == null ? "" : String(paramForm[primary.key]);
   paramRowIndex.value = null;
-  toast("本行烧录参数已保存，提交时写入同名通道", "success");
+  toast("本工位烧录参数已保存，提交时随任务下发", "success");
 }
 
 async function testRowParams() {
@@ -351,6 +383,7 @@ async function testRowParams() {
 }
 
 const busyCount = computed(() => activeJobs.value.filter((job) => job.status === "RUNNING").length);
+const queuedCount = computed(() => activeJobs.value.length - busyCount.value);
 
 /** 固件角色（LPC 约定）：引导程序从 0x0 起且不超过 16KB，应用从 0x4000 起。 */
 function firmwareRole(item: FirmwareItem): "" | "引导程序" | "应用程序" | "整片镜像" {
@@ -512,6 +545,7 @@ onMounted(async () => {
   } else {
     rows.splice(0, rows.length, emptyRow());
   }
+  rowJobIds.value = rows.map(() => null);
   // 后端目录加载后兜底：记忆里的后端不存在（比如驱动没装/版本变化）就换成第一个可用后端
   const available = new Set(flasherList.value.map((item) => item.name));
   rows.forEach((row) => {
@@ -536,7 +570,8 @@ onUnmounted(() => {
   if (portTimer !== null) window.clearTimeout(portTimer);
 });
 
-/** 轮询：有任务在跑 700ms 一查，空闲时放缓到 5s（页面只是不活跃，历史仍会刷新）。 */
+/** 轮询：有任务在跑 700ms 一查，空闲时放缓到 5s。
+ *  顺带盯每个工位绑定任务的状态落点：成功清 SN 聚焦扫码、失败保留 SN 提示重试。 */
 async function refresh() {
   try {
     const [active, past] = await Promise.all([
@@ -545,6 +580,23 @@ async function refresh() {
     ]);
     activeJobs.value = active;
     history.value = past;
+    rows.forEach((row, index) => {
+      const jobId = rowJobIds.value[index];
+      if (jobId == null) return;
+      const job = active.find((item) => item.id === jobId) || past.find((item) => item.id === jobId);
+      if (!job) return;
+      const previous = lastStatusByJob.get(job.id);
+      if (job.status === "OK" && previous !== "OK") {
+        row.sn = "";
+        toast(`工位 ${index + 1} 烧录成功（${durationText(job.details?.duration_ms)}）—— SN 已清空，请扫码下一台`, "success");
+        focusSn(index);
+      } else if (job.status === "FAIL" && previous !== "FAIL") {
+        toast(`工位 ${index + 1} 烧录失败：${job.message || "详情见工位卡片"}`, "error");
+      } else if (job.status === "CANCELLED" && previous !== "CANCELLED") {
+        rowJobIds.value[index] = null;
+      }
+      lastStatusByJob.set(job.id, job.status);
+    });
     if (previousActive > 0 && active.length === 0) void loadRecords();
     previousActive = active.length;
   } catch (error) {
@@ -555,30 +607,36 @@ async function refresh() {
 
 function addRow() {
   rows.push(emptyRow());
+  rowJobIds.value.push(null);
 }
 
 function removeRow(index: number) {
   if (isRowSubmitting(index)) return;
   rows.splice(index, 1);
+  rowJobIds.value.splice(index, 1);
+  snRefs.splice(index, 1);
   // 下标整体前移：正在提交的标记跟着挪一位
   submittingRows.value = submittingRows.value
     .filter((item) => item !== index)
     .map((item) => (item > index ? item - 1 : item));
-  if (!rows.length) rows.push(emptyRow());
+  if (!rows.length) {
+    rows.push(emptyRow());
+    rowJobIds.value.push(null);
+  }
 }
 
 /** 校验单行并返回错误消息；通过返回空串。 */
 function rowValidationError(row: JobRow, index: number): string {
-  if (!row.backend) return `第 ${index + 1} 行没有选择烧录方式`;
+  if (!row.backend) return `工位 ${index + 1} 没有选择烧录方式`;
   const primary = primaryOf(row.backend);
-  if (primary.kind === "serialPort" && !row.param) return `第 ${index + 1} 行请选择烧录串口`;
+  if (primary.kind === "serialPort" && !row.param) return `工位 ${index + 1} 请选择烧录串口`;
   const requiredField = (BACKEND_FIELDS[row.backend] ?? []).find((field) => field.required && field.key === primary.key);
-  if (requiredField && !String(row.param ?? "").trim()) return `第 ${index + 1} 行请填写${primary.label}`;
-  if (!row.firmware) return `第 ${index + 1} 行没有选择固件`;
+  if (requiredField && !String(row.param ?? "").trim()) return `工位 ${index + 1} 请填写${primary.label}`;
+  if (!row.firmware) return `工位 ${index + 1} 没有选择固件`;
   return "";
 }
 
-/** 烧录单行：只提交这一行的任务，其他行不受影响（并行上限与串口互斥由后台把关）。 */
+/** 烧录单个工位：只提交这一行的任务，其他工位不受影响（并行上限与串口互斥由后台把关）。 */
 async function flashRow(index: number) {
   const row = rows[index];
   if (!row || isRowSubmitting(index)) return;
@@ -600,7 +658,11 @@ async function flashRow(index: number) {
     };
     const created = await api<FlashJob[]>("/api/flash-jobs", { method: "POST", body: { items: [item] } });
     const job = created[0];
-    toast(`第 ${index + 1} 行已提交（任务 #${job?.id ?? "?"}）`, "success");
+    if (job) {
+      rowJobIds.value[index] = job.id;
+      lastStatusByJob.set(job.id, job.status);
+    }
+    toast(`工位 ${index + 1} 已提交（任务 #${job?.id ?? "?"}）`, "success");
     // 保留行内选择（烧录方式/串口/固件/SN/槽位），重复烧同一工位不用重选
     saveRowsMemory();
     await refresh();
@@ -633,6 +695,7 @@ async function clearHistory() {
   try {
     const result = await api<{ cleared: number; message: string }>("/api/flash-jobs", { method: "DELETE" });
     toast(result.message || `已清除 ${result.cleared} 条历史任务`, "success");
+    rowJobIds.value = rowJobIds.value.map(() => null);
     await refresh();
   } catch (error) {
     toast((error as Error).message, "error");
@@ -725,183 +788,272 @@ function toolOutput(job: FlashJob): string {
     <div class="page-toolbar">
       <div>
         <h2>烧录台</h2>
-        <p>每行选烧录方式和串口（峰岹选芯片索引、SWD 填目标器件），按产品索引固件（行内选产品，固件下拉只出该产品与通用固件），点本行「烧录」单独提交；各行互不影响，同一串口一次只烧一台，不同串口/探针可并行。</p>
+        <p>每个工位一张卡片：选连接 → 选固件 → 扫 SN，点「烧录」；进度和结果直接显示在本工位卡片里。</p>
       </div>
       <div class="toolbar-actions">
-        <RouterLink v-if="hasFeature('firmware')" class="btn btn-small btn-secondary" to="/firmware?focus=channels">烧录通道配置</RouterLink>
-        <span class="count-badge">执行中 {{ busyCount }} / 排队 {{ activeJobs.length - busyCount }}</span>
+        <button class="btn btn-ghost" type="button" :aria-expanded="guideOpen" @click="guideOpen = !guideOpen">{{ guideOpen ? "收起指引" : "使用指引" }}</button>
+        <RouterLink v-if="hasFeature('firmware')" class="btn btn-secondary" to="/firmware?focus=channels">烧录通道配置</RouterLink>
       </div>
     </div>
 
-    <div class="flash-layout">
-      <!-- 提交区：占满整行，给多列任务行留出宽度 -->
-      <article class="card submit-card">
-          <div class="card-header">
-            <div><span class="eyebrow">SUBMIT</span><h2>提交烧录</h2></div>
-            <div class="submit-head-actions">
-              <button class="btn btn-small btn-ghost" type="button" @click="refreshSerialPorts">刷新串口（{{ serialPorts.length }}）</button>
-              <button class="btn btn-small btn-secondary" @click="addRow">＋ 加一行</button>
-            </div>
+    <article v-if="guideOpen" class="card guide-card">
+      <div class="card-body">
+        <ol class="guide-steps">
+          <li><strong>连接</strong>：选烧录方式与串口（峰岹选芯片索引、SWD 填目标器件）；波特率等点「参数」调整，可先「测试连接」。</li>
+          <li><strong>固件</strong>：先选产品索引，固件下拉只出该产品与通用固件；选引导程序只烧引导程序、选应用只烧应用，按扇区擦除互不清除。</li>
+          <li><strong>身份</strong>：扫码枪扫 SN（可留空自动编号），回车或点「烧录」。成功后 SN 自动清空并聚焦，直接扫下一台；失败保留 SN 便于重试。</li>
+        </ol>
+        <small class="guide-hint">同一串口一次只烧一台（重复提交自动排队），不同串口/探针可并行；每次烧录都写入追溯记录，报告中心按 SN 可查。测试流程要复用同一套参数，到「固件管理 → 烧录通道」维护通道。</small>
+      </div>
+    </article>
+
+    <div class="section-tabs" role="tablist">
+      <button role="tab" type="button" :aria-selected="tab === 'bench'" :class="{ active: tab === 'bench' }" @click="tab = 'bench'">
+        烧录工作台<span v-if="busyCount || queuedCount" class="count-badge">执行中 {{ busyCount }} · 排队 {{ queuedCount }}</span>
+      </button>
+      <button role="tab" type="button" :aria-selected="tab === 'records'" :class="{ active: tab === 'records' }" @click="tab = 'records'">
+        烧录记录<span class="count-badge">{{ recordTotal }}</span>
+      </button>
+    </div>
+
+    <template v-if="tab === 'bench'">
+      <div class="bench-toolbar">
+        <span class="port-chip"><span class="port-dot" />已检测 {{ serialPorts.length }} 个串口</span>
+        <button class="btn btn-small btn-ghost" type="button" @click="refreshSerialPorts">刷新串口</button>
+        <span class="spacer" />
+        <button class="btn btn-secondary" type="button" @click="addRow">＋ 添加工位</button>
+      </div>
+      <p v-if="!flasherList.length" class="empty-note error">没有可用的烧录后端（检查驱动是否安装）</p>
+
+      <!-- 工位卡片：三步分组 + 卡片内进度/结果 -->
+      <div class="stations">
+        <article
+          v-for="(row, index) in rows"
+          :key="index"
+          class="station"
+          :class="{
+            running: boundJob(index)?.status === 'RUNNING',
+            ok: boundJob(index)?.status === 'OK',
+            fail: boundJob(index)?.status === 'FAIL',
+          }"
+        >
+          <div class="station-head">
+            <b>工位 {{ index + 1 }}</b>
+            <span v-if="row.param" class="sn-secondary mono">{{ row.param }}</span>
+            <StatusBadge v-if="boundJob(index)?.status === 'RUNNING'" status="RUNNING" />
+            <StatusBadge v-if="boundJob(index)?.status === 'QUEUED'" status="QUEUED" />
+            <span class="spacer" />
+            <button class="link-btn" type="button" :aria-label="`工位 ${index + 1} 烧录参数`" @click="openRowParams(index)">参数</button>
+            <button class="link-btn muted" type="button" :disabled="rows.length <= 1 || isRowSubmitting(index)" @click="removeRow(index)">移除</button>
           </div>
-          <div class="card-body submit-body">
-            <div v-for="(row, index) in rows" :key="index" class="submit-row">
-              <span class="row-index">{{ index + 1 }}</span>
-              <select v-model="row.product" class="row-product" :aria-label="`第 ${index + 1} 行产品`" @change="onRowProductChange(row)">
-                <option value="">全部产品</option>
-                <option v-if="row.product && !productOptions.includes(row.product)" :value="row.product">
-                  {{ row.product }}（固件仓已无该产品）
-                </option>
-                <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
-              </select>
-              <select v-model="row.backend" class="row-backend" :aria-label="`第 ${index + 1} 行烧录方式`" @change="onRowBackendChange(row)">
-                <option v-for="item in flasherList" :key="item.name" :value="item.name">
-                  {{ backendLabels[item.name] || item.name }}{{ item.driver_available ? "" : "（驱动缺失）" }}
-                </option>
-              </select>
-              <select
-                v-if="primaryOf(row.backend).kind === 'serialPort'"
-                v-model="row.param"
-                class="row-port"
-                :aria-label="`第 ${index + 1} 行烧录串口`"
-              >
-                <option value="" disabled>选择串口</option>
-                <option v-if="row.param && !serialPorts.some((port) => port.device === row.param)" :value="row.param">
-                  {{ row.param }}（当前未检测到）
-                </option>
-                <option v-for="port in serialPorts" :key="port.device" :value="port.device">
-                  {{ port.device }}{{ port.description ? ` · ${port.description}` : "" }}
-                </option>
-              </select>
-              <input
-                v-else-if="primaryOf(row.backend).key"
-                v-model="row.param"
-                class="row-param"
-                :type="primaryOf(row.backend).kind === 'number' ? 'number' : 'text'"
-                :placeholder="primaryOf(row.backend).label"
-                :aria-label="`第 ${index + 1} 行${primaryOf(row.backend).label}`"
-              >
-              <span v-else class="row-param placeholder"></span>
-              <select v-model="row.firmware" class="row-firmware" :aria-label="`第 ${index + 1} 行固件`">
-                <option value="" disabled>选择固件</option>
-                <option v-if="row.firmware && !data.firmware.some((item) => item.id === row.firmware || item.name === row.firmware)" :value="row.firmware">
-                  {{ row.firmware }}（当前未登记）
-                </option>
-                <optgroup
-                  v-for="group in rowFirmwareGroups(row)"
-                  :key="group.label"
-                  :label="`${group.label}（${group.items.length}）`"
-                >
-                  <!-- 选项值 = 条目 ID：提交即钉住这一版，登记新版本/切换当前版本不影响已提交任务 -->
-                  <option v-for="item in group.items" :key="item.id" :value="item.id">{{ firmwareOptionLabel(item, !row.product) }}</option>
-                </optgroup>
-              </select>
-              <input v-model="row.sn" class="row-sn" placeholder="SN（可选）" :aria-label="`第 ${index + 1} 行 SN`">
-              <input v-model="row.target" class="row-target" placeholder="槽位（可选）" :aria-label="`第 ${index + 1} 行槽位`">
-              <button
-                class="btn btn-small btn-ghost row-params"
-                type="button"
-                title="调整本行连接参数：波特率、器件名、工具路径、校验开关等（提交时写入同名烧录通道）"
-                :aria-label="`第 ${index + 1} 行烧录参数`"
-                @click="openRowParams(index)"
-              >参数</button>
-              <button class="btn btn-small btn-ghost" type="button" :disabled="rows.length <= 1 || isRowSubmitting(index)" @click="removeRow(index)">删除</button>
-              <button
-                class="btn btn-small btn-primary row-flash"
-                type="button"
-                title="只烧录这一行；其他行互不影响（同串口一次只烧一台，不同串口可并行）"
-                :aria-label="`第 ${index + 1} 行开始烧录`"
-                :disabled="isRowSubmitting(index) || !flasherList.length || !data.firmware.length"
-                @click="flashRow(index)"
-              >
-                {{ isRowSubmitting(index) ? "提交中…" : "烧录" }}
-              </button>
-              <div v-if="row.firmware && roleHint(row.firmware)" class="row-boot">
-                {{ roleHint(row.firmware) }}
+
+          <div class="station-body">
+            <div class="step">
+              <span class="step-no">1</span>
+              <div class="step-c">
+                <div class="step-l">连接</div>
+                <div class="step-row">
+                  <select v-model="row.backend" :aria-label="`工位 ${index + 1} 烧录方式`" @change="onRowBackendChange(row)">
+                    <option v-for="item in flasherList" :key="item.name" :value="item.name">
+                      {{ backendLabels[item.name] || item.name }}{{ item.driver_available ? "" : "（驱动缺失）" }}
+                    </option>
+                  </select>
+                  <select
+                    v-if="primaryOf(row.backend).kind === 'serialPort'"
+                    v-model="row.param"
+                    :aria-label="`工位 ${index + 1} 烧录串口`"
+                  >
+                    <option value="" disabled>选择串口</option>
+                    <option v-if="row.param && !serialPorts.some((port) => port.device === row.param)" :value="row.param">
+                      {{ row.param }}（当前未检测到）
+                    </option>
+                    <option v-for="port in serialPorts" :key="port.device" :value="port.device">
+                      {{ port.device }}{{ port.description ? ` · ${port.description}` : "" }}
+                    </option>
+                  </select>
+                  <input
+                    v-else-if="primaryOf(row.backend).key"
+                    v-model="row.param"
+                    :type="primaryOf(row.backend).kind === 'number' ? 'number' : 'text'"
+                    :placeholder="primaryOf(row.backend).label"
+                    :aria-label="`工位 ${index + 1} ${primaryOf(row.backend).label}`"
+                  >
+                </div>
               </div>
             </div>
-            <p v-if="!flasherList.length" class="empty-note error">没有可用的烧录后端（检查驱动是否安装）</p>
+
+            <div class="step">
+              <span class="step-no">2</span>
+              <div class="step-c">
+                <div class="step-l">固件</div>
+                <div class="step-row">
+                  <select v-model="row.product" class="step-product" :aria-label="`工位 ${index + 1} 产品`" @change="onRowProductChange(row)">
+                    <option value="">全部产品</option>
+                    <option v-if="row.product && !productOptions.includes(row.product)" :value="row.product">
+                      {{ row.product }}（固件仓已无该产品）
+                    </option>
+                    <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
+                  </select>
+                  <select v-model="row.firmware" class="step-firmware" :aria-label="`工位 ${index + 1} 固件`">
+                    <option value="" disabled>选择固件</option>
+                    <option v-if="row.firmware && !data.firmware.some((item) => item.id === row.firmware || item.name === row.firmware)" :value="row.firmware">
+                      {{ row.firmware }}（当前未登记）
+                    </option>
+                    <optgroup
+                      v-for="group in rowFirmwareGroups(row)"
+                      :key="group.label"
+                      :label="`${group.label}（${group.items.length}）`"
+                    >
+                      <!-- 选项值 = 条目 ID：提交即钉住这一版，登记新版本/切换当前版本不影响已提交任务 -->
+                      <option v-for="item in group.items" :key="item.id" :value="item.id">{{ firmwareOptionLabel(item, !row.product) }}</option>
+                    </optgroup>
+                  </select>
+                </div>
+                <div v-if="row.firmware && roleHint(row.firmware)" class="role-hint">{{ roleHint(row.firmware) }}</div>
+              </div>
+            </div>
+
+            <div class="step">
+              <span class="step-no">3</span>
+              <div class="step-c">
+                <div class="step-l">产品身份（扫码枪扫入，可留空自动编号）</div>
+                <div class="step-row">
+                  <input
+                    :ref="(el) => { snRefs[index] = el as HTMLInputElement | null; }"
+                    v-model="row.sn"
+                    class="step-sn"
+                    placeholder="扫描或输入 SN"
+                    :aria-label="`工位 ${index + 1} SN`"
+                    @keyup.enter="onSnEnter(index)"
+                  >
+                  <input v-model="row.target" class="step-target" placeholder="槽位（可选）" :aria-label="`工位 ${index + 1} 槽位`">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="station-foot">
+            <span class="scan-hint">{{ boundJob(index)?.status === "OK" ? "✓ 扫下一台的 SN 即可连续作业" : "SN 回车 = 直接烧录" }}</span>
+            <span class="spacer" />
+            <button
+              class="btn btn-primary btn-flash"
+              type="button"
+              title="只烧录这个工位；其他工位互不影响（同串口一次只烧一台，不同串口可并行）"
+              :aria-label="`工位 ${index + 1} 开始烧录`"
+              :disabled="isRowSubmitting(index) || !flasherList.length || !data.firmware.length || boundJob(index)?.status === 'RUNNING' || boundJob(index)?.status === 'QUEUED'"
+              @click="flashRow(index)"
+            >
+              {{ isRowSubmitting(index) ? "提交中…" : boundJob(index)?.status === "RUNNING" ? "烧录中…" : boundJob(index)?.status === "QUEUED" ? "排队中…" : boundJob(index)?.status === "FAIL" ? "重新烧录" : "烧 录" }}
+            </button>
+          </div>
+
+          <!-- 排队中：同串口被占用，可取消 -->
+          <div v-if="boundJob(index)?.status === 'QUEUED'" class="job-strip">
+            <div class="job-strip-head">
+              <StatusBadge status="QUEUED" />
+              <span>{{ row.param || boundJob(index)?.profile }} 正被其他任务占用，排队等待空闲…</span>
+              <span class="spacer" />
+              <button class="btn btn-small btn-secondary" @click="cancel(boundJob(index)!)">取消排队</button>
+            </div>
+          </div>
+
+          <!-- 烧录中：实时进度 + 阶段消息 + 卡死预警 -->
+          <div v-else-if="boundJob(index)?.status === 'RUNNING'" class="job-strip">
+            <div class="job-strip-head">
+              <StatusBadge status="RUNNING" />
+              <span class="mono">{{ row.param }} · {{ boundJob(index)?.firmware_name }} v{{ boundJob(index)?.firmware_version || "?" }}</span>
+              <span class="spacer" />
+              <span class="sn-secondary">已 {{ elapsedText(boundJob(index)!) }}</span>
+            </div>
+            <div class="progress-track" role="progressbar" :aria-valuenow="boundJob(index)?.progress" aria-valuemin="0" aria-valuemax="100" :class="{ 'progress-stalled': staleSeconds(boundJob(index)!) >= staleExpected(boundJob(index)!) }">
+              <div class="progress-fill" :style="{ width: `${boundJob(index)?.progress || 0}%` }" />
+            </div>
+            <div class="job-phase">{{ boundJob(index)?.progress }}% · {{ boundJob(index)?.message || "…" }}</div>
+            <div v-if="staleSeconds(boundJob(index)!) >= staleExpected(boundJob(index)!)" class="job-stale">
+              <template v-if="staleExpected(boundJob(index)!) > 5">{{ staleSeconds(boundJob(index)!) }} 秒没有新进度：{{ boundJob(index)?.message }} —— 已超出该阶段预期时长，超过卡死阈值会自动判失败</template>
+              <template v-else>{{ staleSeconds(boundJob(index)!) }} 秒没有新进度：设备可能没响应，烧录器仍在等待（超过卡死阈值会自动判失败）</template>
+            </div>
+          </div>
+
+          <!-- 结果横幅：大字 PASS/FAIL 一眼判定 -->
+          <div v-else-if="boundJob(index)?.status === 'OK' || boundJob(index)?.status === 'FAIL'" class="job-result" :class="boundJob(index)?.status === 'OK' ? 'pass' : 'fail'">
+            <span class="verdict">{{ boundJob(index)?.status === "OK" ? "PASS" : "FAIL" }}</span>
+            <div class="result-meta">
+              {{ boundJob(index)?.message || statusText(boundJob(index)!.status) }}
+              <small>
+                耗时 {{ durationText(boundJob(index)?.details?.duration_ms) }}
+                {{ boundJob(index)?.status === "OK" ? " · SN 已清空，扫码下一台" : " · SN 已保留，排除问题后点「重新烧录」" }}
+              </small>
+            </div>
+            <button class="btn btn-small btn-secondary" @click="detailJob = boundJob(index)">详情</button>
+            <button class="btn btn-small btn-ghost" @click="dismissResult(index)">收起</button>
           </div>
         </article>
+      </div>
 
-        <!-- 进行中 -->
-        <article class="card">
-          <div class="card-header">
-            <div><span class="eyebrow">ACTIVE</span><h2>进行中</h2></div>
-            <span class="count-badge">{{ activeJobs.length }}</span>
-          </div>
-          <div class="card-body active-grid">
-            <div v-for="job in activeJobs" :key="job.id" class="job-card" :class="{ 'job-running': job.status === 'RUNNING' }">
-              <div class="job-head">
-                <span class="sn-primary">#{{ job.id }} {{ job.profile }}</span>
-                <StatusBadge :status="badgeStatus(job)" />
-              </div>
-              <div class="job-meta">{{ job.firmware_name }} v{{ job.firmware_version || "?" }}</div>
-              <div v-if="job.sn || job.target" class="job-meta">{{ [job.sn, job.target].filter(Boolean).join(" · ") }}</div>
-              <div class="progress-track" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100" :class="{ 'progress-stalled': staleSeconds(job) >= staleExpected(job) }">
-                <div class="progress-fill" :style="{ width: `${job.progress}%` }" />
-              </div>
-              <div class="job-timer">
-                <span>{{ job.status === "RUNNING" ? "烧录中" : job.status === "QUEUED" ? "排队中" : statusText(job.status) }}</span>
-                <span>已 {{ elapsedText(job) }}</span>
-              </div>
-              <div v-if="staleSeconds(job) >= staleExpected(job)" class="job-stale">
-                <template v-if="staleExpected(job) > 5">{{ staleSeconds(job) }} 秒没有新进度：{{ job.message }} —— 已超出该阶段预期时长，超过卡死阈值会自动判失败</template>
-                <template v-else>{{ staleSeconds(job) }} 秒没有新进度：设备可能没响应，烧录器仍在等待（超过卡死阈值会自动判失败）</template>
-              </div>
-              <div class="job-message" :title="job.message">{{ job.status === "QUEUED" ? "排队等待空闲通道…" : `${job.progress}% · ${job.message || "…"}` }}</div>
-              <button v-if="job.status === 'QUEUED'" class="btn btn-small btn-ghost" @click="cancel(job)">取消</button>
-            </div>
-            <p v-if="!activeJobs.length" class="empty-note">没有进行中的任务。提交后这里会显示每个工位的实时进度。</p>
-          </div>
-        </article>
-
-      <!-- 历史 -->
-      <article class="card">
+      <!-- 未绑定到工位的进行中任务（如刷新页面后仍在跑的任务） -->
+      <article v-if="unboundActive.length" class="card unbound-card">
         <div class="card-header">
-          <div><span class="eyebrow">HISTORY</span><h2>最近任务</h2></div>
-          <button
-            class="btn btn-small btn-ghost"
-            :disabled="!history.length"
-            title="移除全部已结束的任务行（烧录追溯保留）"
-            @click="clearHistory"
-          >清除历史</button>
+          <div><span class="eyebrow">ACTIVE</span><h2>其他进行中任务</h2></div>
+          <span class="count-badge">{{ unboundActive.length }}</span>
+        </div>
+        <div class="card-body active-grid">
+          <div v-for="job in unboundActive" :key="job.id" class="job-card" :class="{ 'job-running': job.status === 'RUNNING' }">
+            <div class="job-head">
+              <span class="sn-primary">#{{ job.id }} {{ job.profile }}</span>
+              <StatusBadge :status="badgeStatus(job)" />
+            </div>
+            <div class="job-meta">{{ job.firmware_name }} v{{ job.firmware_version || "?" }}</div>
+            <div v-if="job.sn || job.target" class="job-meta">{{ [job.sn, job.target].filter(Boolean).join(" · ") }}</div>
+            <div class="progress-track" role="progressbar" :aria-valuenow="job.progress" aria-valuemin="0" aria-valuemax="100" :class="{ 'progress-stalled': staleSeconds(job) >= staleExpected(job) }">
+              <div class="progress-fill" :style="{ width: `${job.progress}%` }" />
+            </div>
+            <div class="job-timer">
+              <span>{{ statusText(job.status) }}</span>
+              <span>已 {{ elapsedText(job) }}</span>
+            </div>
+            <div class="job-message" :title="job.message">{{ job.status === "QUEUED" ? "排队等待空闲通道…" : `${job.progress}% · ${job.message || "…"}` }}</div>
+            <button v-if="job.status === 'QUEUED'" class="btn btn-small btn-ghost" @click="cancel(job)">取消</button>
+          </div>
+        </div>
+      </article>
+
+      <!-- 最近任务：本工位提交的任务速览；完整追溯在「烧录记录」页签 -->
+      <article class="card recent-card">
+        <div class="card-header">
+          <div><span class="eyebrow">RECENT</span><h2>最近任务</h2></div>
+          <div class="recent-actions">
+            <button class="btn btn-small btn-ghost" :disabled="!history.length" title="移除全部已结束的任务行（烧录追溯保留）" @click="clearHistory">清除历史</button>
+            <button class="btn btn-small btn-secondary" type="button" @click="tab = 'records'">查看全部记录 →</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>#</th><th>固件 / 方式</th><th>SN</th><th>结果</th><th>完成时间</th><th></th></tr></thead>
+            <thead><tr><th>时间</th><th>SN</th><th>固件</th><th>结果</th><th>耗时</th><th></th></tr></thead>
             <tbody>
-              <tr v-for="job in history" :key="job.id">
-                <td>{{ job.id }}</td>
+              <tr v-for="job in history.slice(0, 8)" :key="job.id">
+                <td>{{ formatTime(job.finished_at || job.updated_at) }}</td>
+                <td><span class="mono">{{ job.sn || "—" }}</span></td>
                 <td>
                   <span class="sn-primary">{{ job.firmware_name }}</span>
-                  <span class="sn-secondary history-channel" :title="job.profile">{{ job.profile }} · v{{ job.firmware_version || "?" }}</span>
+                  <span class="sn-secondary">v{{ job.firmware_version || "?" }} · {{ job.profile }}</span>
                 </td>
-                <td>{{ job.sn || "—" }}</td>
-                <td class="result-cell">
-                  <div class="result-line">
-                    <StatusBadge :status="badgeStatus(job)" />
-                    <span class="result-text" :title="job.message || statusText(job.status)">{{ job.message || statusText(job.status) }}</span>
-                  </div>
-                  <button v-if="hasDetail(job)" class="btn btn-small btn-ghost result-detail" @click="detailJob = job">详情</button>
-                </td>
+                <td><StatusBadge :status="badgeStatus(job)" /></td>
+                <td>{{ job.details?.duration_ms != null ? durationText(job.details.duration_ms) : "—" }}</td>
                 <td>
-                  <span>{{ formatTime(job.finished_at || job.updated_at) }}</span>
-                  <span v-if="job.details?.duration_ms != null" class="sn-secondary">耗时 {{ durationText(job.details.duration_ms) }}</span>
+                  <button v-if="hasDetail(job)" class="btn btn-small btn-ghost" @click="detailJob = job">详情</button>
+                  <button class="btn btn-small btn-ghost history-delete" title="从历史移除（追溯保留）" @click="removeHistoryRow(job)">删除</button>
                 </td>
-                <td><button class="btn btn-small btn-ghost history-delete" title="从历史移除（追溯保留）" @click="removeHistoryRow(job)">删除</button></td>
               </tr>
               <tr v-if="!history.length"><td colspan="6" class="empty-row">还没有完成的烧录任务</td></tr>
             </tbody>
           </table>
         </div>
-        <div class="card-body history-note">
-          <small>烧录记录同时写入烧录追溯（flash_records）：报告中心按 SN 可查每次烧录的固件版本与校验和。</small>
-        </div>
       </article>
-    </div>
+    </template>
 
     <!-- 烧录记录（flash_records）：按 SN 追溯、导出 CSV、下载工具日志、打印 -->
-    <article class="card records-card">
+    <article v-if="tab === 'records'" class="card records-card">
       <div class="card-header">
         <div><span class="eyebrow">TRACEABILITY</span><h2>烧录记录</h2></div>
         <div class="records-actions">
@@ -969,20 +1121,23 @@ function toolOutput(job: FlashJob): string {
           </tbody>
         </table>
       </div>
+      <div class="card-body history-note">
+        <small>烧录记录与流程烧录共用追溯（flash_records）：报告中心按 SN 可查每次烧录的固件版本与校验和。</small>
+      </div>
     </article>
 
-    <!-- 行内烧录参数：波特率/器件名/工具路径/校验开关等，提交时写入同名通道 -->
+    <!-- 工位烧录参数：波特率/器件名/工具路径/校验开关等，随任务下发 -->
     <AppModal
       :open="paramRowIndex !== null"
-      :title="paramRow ? `第 ${paramRowNumber} 行 · ${backendLabels[paramRow.backend] || paramRow.backend}` : ''"
-      eyebrow="ROW PARAMETERS"
+      :title="paramRow ? `工位 ${paramRowNumber} · ${backendLabels[paramRow.backend] || paramRow.backend}` : ''"
+      eyebrow="STATION PARAMETERS"
       width="720px"
       @close="paramRowIndex = null"
     >
       <template v-if="paramRow">
         <p class="param-hint">
-          这些参数只作用于本行，提交时随烧录任务一起下发；串口也在这里（本行）选择，烧录通道配置不再绑定串口。
-          测试流程里要复用同一套参数，请到「固件烧录」页维护通道，并在流程的烧录动作里指定串口。
+          这些参数只作用于本工位，提交时随烧录任务一起下发；串口也在这里（本工位）选择，烧录通道配置不再绑定串口。
+          测试流程里要复用同一套参数，请到「固件管理」页维护通道，并在流程的烧录动作里指定串口。
         </p>
         <FlashBackendFields
           :fields="paramFields"
@@ -1065,97 +1220,150 @@ function toolOutput(job: FlashJob): string {
 </template>
 
 <style scoped>
-/* 提交卡占满整行（行内字段多，缩在左半栏会横向溢出压到历史卡）；
-   下面「进行中」和「最近任务」两栏，窄屏时自动堆叠 */
-/* 默认单栏堆叠（历史表需要整行宽度）；超宽屏才把「进行中」和「最近任务」并排 */
-.flash-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
-.flash-layout > * { min-width: 0; }
-.submit-card { grid-column: 1 / -1; }
-.submit-body { display: flex; flex-direction: column; gap: 10px; }
-.submit-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-2);
+.spacer { flex: 1; }
+.error { color: var(--fail); }
+
+/* ---------- 使用指引 ---------- */
+.guide-card { margin-bottom: 16px; }
+.guide-steps { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 13px; color: var(--text-2); }
+.guide-steps strong { color: var(--text); }
+.guide-hint { display: block; margin-top: 10px; color: var(--text-3); font-size: 12px; line-height: 1.6; }
+
+/* ---------- 工作台工具条 ---------- */
+.bench-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.port-chip {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 5px 12px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface); color: var(--text-2); font-size: 12.5px;
 }
-.submit-row select,
-.submit-row input {
-  height: 34px;
-  min-width: 0;
-  padding: 0 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
-  background: var(--input-bg);
-  color: var(--text);
-  font-size: 13px;
-  outline: none;
-  transition: border-color .12s, box-shadow .12s, background .12s;
+.port-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--pass); }
+.empty-note { margin: 0 0 12px; font-size: 13px; }
+
+/* ---------- 工位卡片 ---------- */
+.stations { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); gap: 14px; margin-bottom: 16px; }
+@media (max-width: 520px) { .stations { grid-template-columns: 1fr; } }
+.station {
+  display: flex; flex-direction: column;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  overflow: hidden; transition: border-color .2s;
 }
-.submit-row select { padding-right: 24px; }
-.submit-row select:hover, .submit-row input:hover { border-color: var(--text-4); }
-.submit-row select:focus, .submit-row input:focus { border-color: var(--primary); background: rgba(0, 0, 0, .42); box-shadow: var(--glow-primary); }
-/* 大屏上不把单个下拉/输入拉到整行那么宽（保留操作区留白），窄屏仍可收缩/换行 */
-.row-backend { flex: 1 1 150px; max-width: 250px; }
-.row-port, .row-param { flex: 1 1 130px; max-width: 220px; }
-.row-product { flex: 0 0 160px; max-width: 160px; font-weight: 600; }
-.row-firmware { flex: 1.4 1 200px; max-width: 400px; }
-.row-sn { flex: 1 1 130px; max-width: 260px; }
-.row-target { flex: 0.8 1 104px; max-width: 200px; }
-.submit-row .btn { flex: none; }
-.row-params { color: var(--link); }
-.submit-head-actions { display: flex; gap: 8px; align-items: center; }
-.row-param.placeholder { display: block; }
-.row-index { flex: 0 0 18px; color: var(--text-3); font-size: 12px; text-align: center; }
-.row-boot { flex-basis: 100%; padding-left: 26px; margin-top: -2px; color: var(--text-3); font-size: 11.5px; line-height: 1.5; }
-/* 行内烧录按钮：固定宽度避免「提交中…」把行挤动 */
-.row-flash { min-width: 72px; }
-.param-hint { margin: 0 0 14px; color: var(--text-2); font-size: 12.5px; line-height: 1.6; }
-.param-hint code { padding: 1px 5px; border-radius: 4px; background: var(--surface-3); font-family: var(--font-mono); font-size: 11.5px; }
-.param-result { margin: 12px 0 0; font-size: 12.5px; line-height: 1.6; }
+.station.running { border-color: rgba(88, 181, 232, .55); }
+.station.ok { border-color: rgba(63, 210, 127, .55); }
+.station.fail { border-color: rgba(244, 100, 106, .6); }
+.station-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--surface-2);
+}
+.station-head b { font-size: 14px; }
+.link-btn {
+  border: none; background: none; padding: 2px 4px; cursor: pointer;
+  color: var(--link); font-size: 12.5px; border-radius: 4px;
+}
+.link-btn:hover { text-decoration: underline; }
+.link-btn.muted { color: var(--text-3); }
+.link-btn:disabled { opacity: .4; cursor: not-allowed; text-decoration: none; }
+
+.station-body { padding: 12px 14px; display: grid; gap: 12px; }
+.step { display: flex; gap: 10px; }
+.step-no {
+  flex: none; width: 20px; height: 20px; margin-top: 1px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; background: var(--surface-3); color: var(--text-2);
+  font-size: 11.5px; font-weight: 600;
+}
+.step-c { flex: 1; min-width: 0; }
+.step-l { color: var(--text-3); font-size: 11.5px; margin-bottom: 5px; letter-spacing: .04em; }
+.step-row { display: flex; gap: 8px; }
+.step-row select, .step-row input {
+  flex: 1; min-width: 0; height: 34px; padding: 0 10px;
+  background: var(--input-bg); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: 7px; font-size: 13px;
+}
+.step-row select:focus, .step-row input:focus { outline: none; border-color: var(--primary-border); }
+.step-product { max-width: 150px; }
+.step-firmware { min-width: 0; }
+.step-sn { font-family: var(--font-mono); font-size: 15px !important; height: 40px !important; letter-spacing: .5px; }
+.step-sn::placeholder { font-family: inherit; letter-spacing: 0; color: var(--text-3); }
+.step-target { max-width: 110px; flex: none !important; width: 110px; }
+.role-hint { margin-top: 5px; color: var(--text-3); font-size: 11.5px; }
+
+.station-foot {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 14px; border-top: 1px solid var(--border);
+}
+.scan-hint { color: var(--text-3); font-size: 12px; }
+.btn-flash { height: 40px; padding: 0 26px; font-size: 15px; font-weight: 600; letter-spacing: 2px; }
+
+/* ---------- 卡片内任务条：排队 / 进度 / 结果 ---------- */
+.job-strip { padding: 10px 14px 12px; border-top: 1px solid var(--border); background: var(--surface-2); display: grid; gap: 7px; }
+.job-strip-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); }
+.job-strip-head .mono { font-size: 12px; }
+.job-phase { color: var(--text-2); font-size: 12px; }
+.job-stale { color: var(--warning); font-size: 12px; line-height: 1.5; }
+
+.progress-track { height: 5px; background: var(--surface-3); border-radius: 3px; overflow: hidden; }
+.progress-fill { height: 100%; background: var(--running); border-radius: 3px; transition: width .5s ease; }
+.progress-stalled .progress-fill { background: var(--warning); animation: flash-pulse 1.2s ease-in-out infinite; }
+@keyframes flash-pulse { 50% { opacity: .45; } }
+
+.job-result {
+  display: flex; align-items: center; gap: 12px;
+  padding: 12px 14px; border-top: 1px solid var(--border);
+}
+.job-result.pass { background: rgba(63, 210, 127, .08); }
+.job-result.fail { background: rgba(244, 100, 106, .08); }
+.verdict { font-size: 17px; font-weight: 700; letter-spacing: 1px; }
+.job-result.pass .verdict { color: var(--pass); }
+.job-result.fail .verdict { color: var(--fail); }
+.result-meta { flex: 1; min-width: 0; font-size: 12.5px; color: var(--text-2); }
+.result-meta small { display: block; margin-top: 2px; color: var(--text-3); font-size: 11.5px; }
+
+/* ---------- 未绑定工位的进行中任务 ---------- */
+.unbound-card { margin-bottom: 16px; }
+.active-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.job-card {
+  border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+  background: var(--surface-2); display: grid; gap: 7px;
+}
+.job-card.job-running { border-color: rgba(88, 181, 232, .45); }
+.job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.job-meta { color: var(--text-2); font-size: 12.5px; }
+.job-timer { display: flex; justify-content: space-between; color: var(--text-3); font-size: 12px; }
+.job-message {
+  color: var(--text-2); font-size: 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* ---------- 最近任务 / 烧录记录 ---------- */
+.recent-card, .records-card { margin-bottom: 16px; }
+.recent-actions, .records-actions { display: flex; align-items: center; gap: 8px; }
+.records-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.records-filters .input { width: auto; min-width: 130px; }
+.result-cell { max-width: 260px; }
+.result-text { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
+.history-note { padding-top: 10px; color: var(--text-3); }
+.history-delete { color: var(--text-3); }
+.history-delete:hover { color: var(--fail); }
+
+/* ---------- 参数弹窗 ---------- */
+.param-hint { color: var(--text-3); font-size: 12.5px; line-height: 1.6; margin-bottom: 14px; }
+.advanced-toggle { margin-top: 10px; }
+.param-result { margin-top: 12px; font-size: 13px; }
 .param-result.success { color: var(--pass); }
 .param-result.error { color: var(--fail); }
-.advanced-toggle { display: block; margin-top: 12px; padding-left: 0; }
-.active-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
-.job-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
-.job-running { border-color: var(--running, #2563eb); }
-.job-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.job-meta { color: var(--text-2); font-size: 12px; }
-.progress-track { height: 7px; border-radius: 999px; background: var(--track, rgba(127, 127, 127, 0.18)); overflow: hidden; }
-.progress-fill { height: 100%; border-radius: 999px; background: var(--running, #2563eb); transition: width 0.4s ease; }
-.job-timer { display: flex; justify-content: space-between; gap: 8px; color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-.job-stale { color: var(--warn, #b45309); font-size: 11px; line-height: 1.5; }
-.progress-stalled .progress-fill { animation: progress-pulse 1.2s ease-in-out infinite; }
-@keyframes progress-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-.job-message { color: var(--text-3); font-size: 11.5px; line-height: 1.5; min-height: 17px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
-.empty-note { margin: 4px 0; color: var(--text-3); font-size: 12.5px; }
-.history-note { padding-top: 8px; }
-.history-delete { color: var(--text-2); }
-.history-delete:hover { color: var(--fail); }
-/* 历史结果列：状态徽标 + 两行摘要（长文本换行会把整张表撑高撑宽），完整内容点「详情」 */
-.result-cell { max-width: 300px; }
-.result-line { display: flex; align-items: flex-start; gap: 8px; }
-.result-line .badge { flex: none; margin-top: 1px; }
-.result-line .result-text { flex: 1; min-width: 0; }
-.result-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; font-size: 12px; line-height: 1.45; }
-.history-channel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
-.result-detail { margin-top: 2px; padding-left: 0; }
-.detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 16px; margin-bottom: 8px; }
-.detail-label { display: block; color: var(--text-3); font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; margin-bottom: 2px; }
-.detail-heading { margin: 14px 0 6px; font-size: 13px; color: var(--text-2); }
-.detail-message { margin: 0; color: var(--text-1); word-break: break-word; line-height: 1.6; }
-.log-tail { margin: 0; padding: 10px 12px; background: rgba(127, 127, 127, 0.1); border: 1px solid var(--border); border-radius: 8px; font-family: var(--mono, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11.5px; line-height: 1.55; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
-.records-card { margin-top: 16px; }
-.records-actions { display: flex; gap: 8px; }
-.records-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-/* .input 默认 width:100%，筛选条里要按内容宽度排一行，超出再换行 */
-.records-filters input, .records-filters select { width: auto; min-width: 150px; }
-.print-meta { margin: 0 0 10px; color: var(--text-2); font-size: 12px; }
-/* 大屏：进行中与历史并排；历史列保证 780px（表格 6 列 + 结果摘要不挤成竖排） */
-@media (min-width: 1500px) {
-  .flash-layout { grid-template-columns: minmax(0, 1fr) minmax(780px, 1fr); }
+
+/* ---------- 详情弹窗 ---------- */
+.detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; font-size: 13px; }
+.detail-label { display: block; color: var(--text-3); font-size: 11.5px; margin-bottom: 2px; }
+.detail-heading { margin: 16px 0 6px; font-size: 13px; color: var(--text-2); }
+.detail-message { font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-all; }
+.log-tail {
+  margin: 0; padding: 10px 12px; max-height: 260px; overflow: auto;
+  background: var(--input-bg); border: 1px solid var(--border); border-radius: 8px;
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.55;
+  white-space: pre-wrap; word-break: break-all; color: var(--text-2);
 }
+
+/* ---------- 打印 ---------- */
+.print-meta { color: var(--text-2); font-size: 12.5px; margin-bottom: 12px; }
 </style>

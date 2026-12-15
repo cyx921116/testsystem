@@ -49,6 +49,25 @@ def _normalize_port(name: str) -> str:
     return name.replace("\\\\.\\", "").strip().upper()
 
 
+def _gui_running() -> bool:
+    """Flash Magic 图形界面是否在运行。
+
+    图形界面连上串口后命令行 fm.exe 一口都打不开（真机踩过：GUI 挂着 COM21，
+    烧录台全部任务秒败 Failed to open）——probe 阶段就提醒操作员先关掉它。
+    """
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq FlashMagic.exe", "/NH"],
+            # errors="replace"：中文 Windows 的 tasklist 输出 GBK，Python UTF-8 模式下
+            # text=True 解码会在读取线程里炸（还只留下难看的线程告警）；坏字节替换掉，
+            # 要找的 "FlashMagic.exe" 是 ASCII，照样能匹配
+            capture_output=True, text=True, errors="replace", timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False  # 查不了就不拦，让 fm.exe 自己报占用
+    return "FlashMagic.exe" in (result.stdout or "")
+
+
 def _port_exists(port: str) -> bool:
     """串口当前是否枚举得到。
 
@@ -102,6 +121,20 @@ def _classify_firmware(path: str | Path, app_base: int) -> tuple[str, tuple[int,
 
 #: fm.exe 的烧录/校验块大小（输出行按 0x200 递增）
 FLASH_BLOCK = 0x200
+
+#: fm.exe 输出里的“通讯抖动”类错误（小写匹配）：重新进 ISP 再来一次通常就好，值得自动重试
+_TRANSIENT_PATTERNS = ("unable to communicate", "transmit/receive", "autobaud", "synchronized")
+
+
+def _is_transient_failure(output: str) -> bool:
+    """通讯抖动类失败（写中途丢通讯/autobaud 失败）可自动重试。
+
+    串口被占用（Failed to open）不在此列：占用不会因为重试消失，白烧时间。
+    """
+    lowered = output.lower()
+    if "failed to open" in lowered:
+        return False
+    return any(pattern in lowered for pattern in _TRANSIENT_PATTERNS)
 
 
 def _line_event(line: str) -> tuple[str, int | None, str]:
@@ -192,7 +225,11 @@ def _failure_summary(output: str) -> tuple[str, str]:
 
     真机实测的失败输出形如 ``ERROR: Operation Failed.  Failed to autobaud - step 1. See http://...``，
     前面还跟着十几行驱动版本——直接塞进任务消息会把烧录台的历史表格撑爆。
+    写中途丢通讯时 fm.exe 先回显执行到哪一步（``ERROR: Executing '--program=...'``），
+    真正的原因行跟在后面（``ERROR: Unable to communicate. (transmit/receive)``）——
+    摘要跳过命令回显，取原因行，别让操作员对着一条回显排错。
     """
+    errors: list[str] = []
     for raw in output.splitlines():
         line = raw.strip()
         if not line.upper().startswith("ERROR:"):
@@ -200,13 +237,20 @@ def _failure_summary(output: str) -> tuple[str, str]:
         detail = line.split(":", 1)[1].strip()
         detail = re.sub(r"\s*See https?://\S+", "", detail)  # 网页链接不进消息
         detail = re.sub(r"\s+", " ", detail)
+        errors.append(detail)
+    candidates = [item for item in errors if not item.lower().startswith("executing '")] or errors
+    for detail in candidates:
         lowered = detail.lower()
+        if "failed to open" in lowered:
+            return detail, "串口打不开：多半被 Flash Magic 图形界面、串口助手或本系统另一实例占用"
         if "autobaud" in lowered:
             return detail, ("芯片没有应答（autobaud 失败）：确认板子已进入 ISP/bootloader"
                             "（按住 ISP 键复位），LPC1768 用 57600 波特率，并确认串口选对了")
-        if "failed to open" in lowered:
-            return detail, "串口打不开：多半被 Flash Magic 图形界面、串口助手或本系统另一实例占用"
-        return detail, ""
+        if "unable to communicate" in lowered or "transmit/receive" in lowered:
+            return detail, ("写中途与芯片失去通讯：多为线缆/供电/干扰等偶发问题，系统会自动重试"
+                            "（重新进 ISP）；反复出现请检查串口线质量、共地与板子供电")
+    if candidates:
+        return candidates[0][:160], ""
     for raw in reversed(output.splitlines()):
         line = raw.strip()
         if not line or line.startswith(_BANNER_PREFIXES) or _BANNER_VERSION_LINE.match(line):
@@ -280,7 +324,9 @@ class FlashMagicFlasher(BaseFlasher):
     config 字段：tool_path（fm.exe 完整路径；留空 = 程序自带的
     vendor/flash_magic/fm.exe）、device（器件名，默认 LPC1768）、serialport
     （串口号，必填）、baudrate（默认 57600——LPC1768 实测其他波特率 autobaud
-    不可靠）、timeout_ms（默认 300000，整片擦除+烧录+校验需要几分钟）、
+    不可靠）、timeout_ms（默认按固件大小估算：~500KB 应用固件整流程实测约 8
+    分钟，固定小值会把正常烧录砍成“超时”）、retries（通讯中断自动重试次数，
+    默认 2——真机写中途偶发丢通讯，重进 ISP 再来一遍通常就好）、
     extra_args（追加参数，可选）。
     """
 
@@ -307,7 +353,10 @@ class FlashMagicFlasher(BaseFlasher):
             return {"ok": False, "message": f"串口 {serialport} 不存在（当前可用：{listed}）——"
                     "检查 USB 线缆、板子电源与串口驱动"}
         prefix = "自带" if source == "bundled" else "已配置"
-        return {"ok": True, "message": f"{prefix}Flash Magic 工具：{tool}；串口 {serialport} 在位"}
+        message = f"{prefix}Flash Magic 工具：{tool}；串口 {serialport} 在位"
+        if _gui_running():
+            message += "（注意：Flash Magic 图形界面正在运行——它连着串口时命令行烧录打不开，请先关闭）"
+        return {"ok": True, "message": message}
 
     def resource_keys(self) -> list[str]:
         """烧录走串口：独占该串口（与生产测试、手动控制互斥）。"""
@@ -333,6 +382,25 @@ class FlashMagicFlasher(BaseFlasher):
                 raise FlashError(f"app_base_address 不是合法数字：{text}") from exc
         return DEFAULT_APP_BASE
 
+    def _default_timeout_ms(self, firmware_path: Path) -> int:
+        """按固件大小估算默认超时：擦除 + 烧录 + 校验全流程。
+
+        真机实测 ~500KB 应用固件整流程约 8 分钟；固定 300s 的默认值会在烧到
+        一半时被砍成“超时”。按烧录 + 校验各一遍、保守 1KB/s 估算，再加 4 分钟
+        基础开销（进 ISP/autobaud/扇区擦除），下限保留原来的 300s。
+        """
+        path = Path(firmware_path)
+        extent = firmware_address_range(path)
+        if extent is not None:
+            total_bytes = max(0, extent[1] - extent[0] + 1)
+        else:
+            # .bin 等没有地址信息：按文件大小估
+            try:
+                total_bytes = max(0, path.stat().st_size)
+            except OSError:
+                total_bytes = 0
+        return max(300_000, 240_000 + (total_bytes * 2 * 1000) // 1024)
+
     def _check_vector_table(self, tool: Path, timeout_s: float) -> str:
         """读回 0x0–0x8 的向量表做设备级校验；正常返回空串，异常返回原因。"""
         device = str(self.config.get("device") or "LPC1768").strip() or "LPC1768"
@@ -348,13 +416,18 @@ class FlashMagicFlasher(BaseFlasher):
         line = (f'"{tool}" --device "{device}" --serialport "{serialport}" --baudrate {baudrate} '
                 f'--hardwareispentry --read="0x0,0x3FF,{path}"')  # LPC ISP 读太小的区间会报传输错误，按 1KB 读
         try:
-            returncode, output, timed_out, _elapsed = _run_streaming(
-                line, timeout_s=timeout_s, cwd=str(tool.parent)
-            )
-            if timed_out or returncode != 0:
-                summary = summarize_tool_error(output) or "读回失败"
-                return f"读回 0x0 失败（{summary}）"
-            return _vector_table_problem(_hex_bytes(path, 0, 8), flash_size_kb)
+            reason = ""
+            # 读回也要重新进 ISP/autobaud，偶发通讯失败不代表板子坏了：自动再试一次
+            for attempt in (1, 2):
+                if attempt > 1:
+                    time.sleep(1.0)
+                returncode, output, timed_out, _elapsed = _run_streaming(
+                    line, timeout_s=timeout_s, cwd=str(tool.parent)
+                )
+                if not timed_out and returncode == 0:
+                    return _vector_table_problem(_hex_bytes(path, 0, 8), flash_size_kb)
+                reason = summarize_tool_error(output) or "读回失败"
+            return f"读回 0x0 失败（{reason}）"
         except OSError as exc:
             return f"读回 0x0 失败（{exc}）"
         finally:
@@ -419,8 +492,16 @@ class FlashMagicFlasher(BaseFlasher):
         # 通道里勾「整片擦除」才用 --erasedevice（会把两半都清掉，之后要按顺序分别烧）。
         full_erase = bool(self.config.get("full_erase"))
         line = self._command_line(main_path, erase=full_erase)
-        timeout_ms = int(options.get("timeout_ms") or self.config.get("timeout_ms", 300000))
+        # 超时：请求级 > 通道配置 > 按固件大小估算。固定 300s 的老默认值烧大应用
+        # 固件会在烧到一半被砍（“经常超时”的直接来源之一）。
+        size_timeout_ms = self._default_timeout_ms(Path(main_path))
+        requested_ms = int(options.get("timeout_ms") or self.config.get("timeout_ms") or 0)
+        # 上限保护：通道里把 timeout_ms 填成天文数字（例如被超时逼急了填 80000000）
+        # 会把“杀掉卡死 fm.exe”的兜底和任务的卡死看门狗一起弄失效，一个写死的工具
+        # 能占着串口过夜。有效超时最多放宽到估算值的 3 倍，且不少于 30 分钟。
+        timeout_ms = min(requested_ms or size_timeout_ms, max(size_timeout_ms * 3, 1_800_000))
         timeout_s = max(1, timeout_ms) / 1000
+        retries = max(0, int(self.config.get("retries", 2)))
         total_blocks = firmware_block_count(Path(main_path), FLASH_BLOCK)
         program_blocks: set[int] = set()
         verify_blocks: set[int] = set()
@@ -464,16 +545,39 @@ class FlashMagicFlasher(BaseFlasher):
                        f"Flash Magic：{state['label']} · 已 {int(elapsed)} 秒")
 
         self._tick(on_progress, 10, "启动 Flash Magic（擦除 → 烧录 → 校验）")
+        # 真机写中途偶发丢通讯（Unable to communicate / autobaud 失败）：重进 ISP
+        # 再来一遍通常就好。整段命令幂等（--eraseneeded 按内容擦，已擦的扇区不会
+        # 重复动），重试安全；超时不重试——工具/驱动挂死重试只会白等同样的时间。
+        outputs: list[str] = []
+        returncode = 1
+        timed_out = False
+        elapsed = 0.0
+        attempt = 0
         try:
-            returncode, output, timed_out, elapsed = _run_streaming(
-                line,
-                timeout_s=timeout_s,
-                cwd=str(tool.parent),  # fm.exe 从自己的目录加载器件定义
-                on_line=handle_line,
-                on_heartbeat=heartbeat,
-            )
+            while True:
+                attempt += 1
+                if attempt > 1:
+                    tick(None, f"通讯中断，自动重试（第 {attempt - 1}/{retries} 次）")
+                    time.sleep(2.0)
+                returncode, output, timed_out, elapsed = _run_streaming(
+                    line,
+                    timeout_s=timeout_s,
+                    cwd=str(tool.parent),  # fm.exe 从自己的目录加载器件定义
+                    on_line=handle_line,
+                    on_heartbeat=heartbeat,
+                )
+                outputs.append(output)
+                if timed_out:
+                    break
+                if returncode == 0 and SUCCESS_TOKEN in output:
+                    break
+                if attempt <= retries and _is_transient_failure(output):
+                    outputs.append(f"# —— 第 {attempt} 次尝试通讯中断，自动重试 ——")
+                    continue
+                break
         except OSError as exc:
             raise FlashError(f"Flash Magic 启动失败：{exc}") from exc
+        output = "\n".join(outputs)
         if timed_out:
             raise FlashError(f"Flash Magic 超时（{timeout_ms} ms）——擦整片 + 烧录 + 校验可能需要更长时间，"
                              "可在通道参数里调大 timeout_ms")
@@ -484,7 +588,12 @@ class FlashMagicFlasher(BaseFlasher):
                                    "verified": verified,
                                    "erase": "device" if full_erase else "needed",
                                    "main_role": main_role,
-                                   "app_base": f"0x{app_base:X}"}
+                                   "app_base": f"0x{app_base:X}",
+                                   "attempts": attempt,
+                                   "timeout_ms": timeout_ms}
+        if requested_ms and requested_ms != timeout_ms:
+            # 记下被上限收敛前的原值：排查“为什么 80000000 不生效”时一眼可见
+            details["timeout_requested_ms"] = requested_ms
         if output.strip():
             # 完整日志落盘（失败也存）：烧录记录按 SN 可追溯、可下载
             details["log_file"] = save_flash_log(output, firmware["name"], self.name)
@@ -496,7 +605,10 @@ class FlashMagicFlasher(BaseFlasher):
             details["log_tail"] = output_tail
         if returncode != 0 or not verified:
             detail, hint = _failure_summary(output)
-            message = f"Flash Magic 烧录失败（返回码 {returncode}）：{detail or '无输出'}"
+            title = f"Flash Magic 烧录失败（返回码 {returncode}"
+            if attempt > 1:
+                title += f"，已自动重试 {attempt - 1} 次仍失败"
+            message = title + f"）：{detail or '无输出'}"
             if hint:
                 message += f"；{hint}"
             failure_details = dict(details)

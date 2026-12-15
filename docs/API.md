@@ -146,8 +146,8 @@
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
 | GET | `/api/firmware` | 固件烧录、烧录台 | → `固件[]`（**同名固件的全部版本各一条**，`active: true` 是当前版本；Intel HEX 带 `start_address`/`end_address` 地址范围，用于区分引导程序/应用；.bin 无）。固件以文件名为身份做版本管理：同名重新登记 = 新增版本条目，旧版本与文件保留 | 409 `…请修复或移除固件仓目录下的 firmware.json 后重试`（清单损坏） |
-| POST | `/api/firmware` | 固件烧录 | `{source: 工作站本地路径(≤500), version(≤64), product_model?, component?, description?, set_active?（默认 true）}` → 201 `固件`。复制进固件仓（内容寻址 `blobs/<sha256><扩展名>`，同内容同扩展名去重）并记录 SHA-256；同名同内容 = 只更新那条登记的元信息不另增历史；`set_active=false` 只入库不动当前版本 | 422 文件不存在 / 版本为空等 |
-| POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`component`、`description`、`set_active`（默认 true）可选 → 201 `固件` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 |
+| POST | `/api/firmware` | 固件烧录 | `{source: 工作站本地路径(≤500), version(≤64), product_model?, component?, description?, set_active?（默认 true）}` → 201 `固件`。复制进固件仓（内容寻址 `blobs/<sha256><扩展名>`，同内容同扩展名去重）并记录 SHA-256；同名同内容 = 只更新那条登记的元信息不另增历史；**版本号唯一**：同名同版本号已被另一份内容占用时拒绝（改标签也不能占用）；`set_active=false` 只入库不动当前版本 | 422 文件不存在 / 版本为空 / `版本号已存在：…` 等 |
+| POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`component`、`description`、`set_active`（默认 true）可选 → 201 `固件`。版本号唯一约束同 `POST /api/firmware` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 / `版本号已存在：…` |
 | POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过。参数可以是固件名（校验**当前版本**）、条目 ID 或 `名称@版本`（校验钉住的版本） | 422 固件不存在 / 文件缺失 / 校验和不符 |
 | POST | `/api/firmware/{entry_id}/activate` | 固件烧录 | → `{ok, message, firmware}`。把一个历史版本设回当前版本（回滚）：流程与烧录台里没钉版本的引用从此烧这一版 | 404 `固件未登记：…` |
 | DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware, removed[]}`。按条目 ID 或 `名称@版本` 删**单个版本**；按裸固件名删该固件名的**全部版本**。删掉当前版本且还剩其他版本时，当前版本自动移到剩余最新的一版（消息里说明）。历史 flash_records 保存快照，删除不影响追溯 | 409 `固件 … 正被流程引用（…）`（钉住被删版本、或按名引用当前版本/整固件）/ `有 N 条排队/执行中的烧录任务正在使用`；404 `固件未登记：…` |

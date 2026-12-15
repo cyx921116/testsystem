@@ -324,7 +324,9 @@ def register_firmware(
 
     固件以文件名为身份做版本管理：同名但内容（SHA-256）不同 = 新增一个版本条目，
     旧版本条目与文件原样保留；同名同内容 = 只更新那条登记的版本/产品/部件/描述，
-    不另增历史。文件按内容寻址存进 firmware/blobs/<SHA-256><原扩展名>（保留扩展名，
+    不另增历史。**版本号唯一**：同名固件的同一版本号只能对应一份内容——
+    版本号已被另一份内容占用时拒绝登记（防止 名称@版本 引用随时间悄悄指向不同内容）。
+    文件按内容寻址存进 firmware/blobs/<SHA-256><原扩展名>（保留扩展名，
     烧录后端靠它判断固件格式），同内容同扩展名的固件共享同一份 blob。
     set_active=True（默认）把这条登记设为该固件名的当前版本——
     流程与烧录台里没钉版本的引用烧的就是当前版本；False 只入库不动当前指针。
@@ -355,6 +357,25 @@ def register_firmware(
         directory = firmware_dir()
         directory.mkdir(parents=True, exist_ok=True)
         content_sha = sha256_file(source_path)
+        index = load_firmware_index()
+        # 版本号唯一约束：同名同版本号已被另一份内容占用时拒绝（先于 blob 复制，拒绝不留孤儿文件）。
+        # 同名同内容的重复登记不受影响——那条登记改版本号时同样不能撞上别的版本。
+        version_text = str(version).strip()
+        clash = next(
+            (
+                item for item in index
+                if item.get("name") == name
+                and str(item.get("version") or "").strip() == version_text
+                and item.get("sha256") != content_sha
+            ),
+            None,
+        )
+        if clash is not None:
+            raise FlashError(
+                f"版本号已存在：{name} 的 v{version_text} 已登记过另一份内容"
+                f"（SHA-256 {str(clash.get('sha256') or '')[:12]}…）。"
+                "同一固件的版本号不能复用，请改用新版本号；确要替换内容请先删除该版本再登记"
+            )
         # blob 保留原始扩展名（<sha256><后缀>）：烧录后端按扩展名判断固件格式（.hex 走 Intel HEX、
         # .bin 走基地址烧录），内容寻址的去重键仍然是完整 stored_name；同内容同扩展名只存一份
         stored_name = f"{content_sha}{source_path.suffix.lower()}"
@@ -388,7 +409,6 @@ def register_firmware(
         if extent is not None:
             # Intel HEX 的地址范围：引导程序从 0x0 开始，应用从链接基址开始（LPC1768 是 0x4000）
             entry["start_address"], entry["end_address"] = extent
-        index = load_firmware_index()
         relabel = next(
             (item for item in index if item.get("name") == name and item.get("sha256") == content_sha), None
         )
@@ -462,7 +482,8 @@ def find_firmware(name_or_id: str) -> dict[str, Any]:
                 item for item in index if item.get("name") == name and str(item.get("version") or "") == version
             ]
             if matches:
-                # 同名同版本号登记过多份内容（试产期版本号复用）时取登记最新的一份
+                # 老数据可能同名同版本号登记过多份内容（唯一约束上线前的试产期复用）：取登记最新的一份；
+                # 新登记已不允许版本号复用，这里只为兼容历史清单
                 newest = max(matches, key=lambda item: str(item.get("registered_at") or ""))
                 return validate_firmware(newest)
     raise FlashError(f"固件未登记：{name_or_id}")

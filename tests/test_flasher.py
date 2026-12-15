@@ -85,6 +85,34 @@ def test_register_same_name_same_content_relables(firmware_repo):
     assert again["id"] == first["id"]
 
 
+def test_register_rejects_reused_version_with_different_content(firmware_repo, tmp_path):
+    """版本号唯一：同名同版本号已被另一份内容占用时拒绝登记，且不留下孤儿 blob。"""
+    first = register_firmware(firmware_repo, version="1.0.0")
+    with pytest.raises(FlashError, match="版本号已存在"):
+        register_firmware(_second_build(tmp_path), version="1.0.0")
+    index = load_firmware_index()
+    assert len(index) == 1 and index[0]["id"] == first["id"]
+    assert [path.name for path in firmware_blob_dir().iterdir()] == [first["stored_name"]]
+    # 换新版本号正常登记；同名同内容重复登记（不改版本号）仍然幂等
+    register_firmware(_second_build(tmp_path), version="1.0.1")
+    assert len(load_firmware_index()) == 2
+    firmware_repo.write_bytes(b"\x01\x02\x03\x04" * 64)
+    register_firmware(firmware_repo, version="1.0.0", description="补说明")
+    assert len(load_firmware_index()) == 2
+
+
+def test_relabel_cannot_take_occupied_version(firmware_repo, tmp_path):
+    """同名同内容改登记信息时，版本号也不能撞上另一份内容已占用的版本。"""
+    register_firmware(firmware_repo, version="1.0.0")
+    register_firmware(_second_build(tmp_path), version="1.1.0")
+    with pytest.raises(FlashError, match="版本号已存在"):
+        register_firmware(_second_build(tmp_path), version="1.0.0")
+    index = load_firmware_index()
+    assert len(index) == 2
+    assert next(item for item in index if item["version"] == "1.1.0")["sha256"] != \
+        next(item for item in index if item["version"] == "1.0.0")["sha256"]
+
+
 def test_register_set_active_false_keeps_current(firmware_repo, tmp_path):
     """set_active=False 只入库不动当前指针；设为当前版本的仍是旧版。"""
     old = register_firmware(firmware_repo, version="1.0.0")

@@ -145,9 +145,16 @@ def wait_debug_pause(admin: TestClient, run_id: str) -> dict:
 
 
 def wait_item_settled(admin: TestClient, run: dict, index: int = 0, expect: str = "PASS") -> dict:
-    """慢机上"已暂停"可能先于上一项的状态落库可见：等该测试项状态落定再返回。"""
+    """慢机上"已暂停"可能先于上一项的状态落库可见：等该测试项状态落定再返回。
+
+    v2 的明细在执行时才登记：暂停状态先可见时，明细里可能连这一项都还没有
+    （CI 慢 Windows 机实测 IndexError）——没到 index 同样继续轮询。
+    """
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and run["items"][index]["status"] != expect:
+    while time.monotonic() < deadline:
+        items = run["items"]
+        if len(items) > index and items[index]["status"] == expect:
+            return run
         time.sleep(0.05)
         run = admin.get(f"/api/test-runs/{run['id']}").json()
     return run

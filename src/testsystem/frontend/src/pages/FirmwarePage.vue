@@ -1,6 +1,6 @@
 <script setup lang="ts">
-/** 固件管理页：固件登记（同名固件按版本保留历史）、清单分组展示与校验，以及测试流程要用的烧录通道（串口/探针参数）。 */
-import { computed, nextTick, onMounted, reactive, ref } from "vue";
+/** 固件管理页：固件仓（一个固件一行，版本历史收进右侧抽屉）+ 烧录通道两个页签；登记走弹窗。 */
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
@@ -9,45 +9,76 @@ import { data, loadFirmware } from "../stores/data";
 import { unifiedProductOptions } from "../lib/products";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
+import { modalStack, openLocalFilePicker } from "../stores/modals";
+import AppModal from "../components/AppModal.vue";
+import Pager from "../components/Pager.vue";
 import FlashChannelsCard from "../components/FlashChannelsCard.vue";
 import { FIRMWARE_COMPONENTS } from "../lib/constants";
 
-const verifying = ref("");
-const activating = ref("");
-const registerForm = reactive({ source: "", version: "", model: "", component: "", description: "", setActive: true });
-const firmwareFile = ref<File | null>(null);
-const fileInput = ref<HTMLInputElement | null>(null);
-/** 清单的产品筛选："" = 全部，"(通用)" = 未指定产品型号的固件，其余为具体产品型号 */
-const productFilter = ref("");
+const route = useRoute();
 
-/** 产品型号选项：MES 主数据型号（已同步时）+ 固件仓里登记过的型号，去重排序。 */
+const tab = ref<"repo" | "channels">("repo");
+const guideOpen = ref(false);
+
+// ---------- 固件仓：一个固件一行 ----------
+
+const search = ref("");
+/** 产品筛选："" = 全部，"(通用)" = 未指定产品型号的固件，其余为具体产品型号（按当前版本的登记信息匹配）。 */
+const productFilter = ref("");
+const componentFilter = ref("");
+const page = ref(0);
+const pageSize = 20;
+
 const modelOptions = computed<string[]>(() => unifiedProductOptions({ firmware: data.firmware }));
 
-/** 固件按名称分组：同名条目 = 同一固件的版本历史（active 标当前版本）。
- *  组内当前版本排最前，其余按登记时间倒序；产品筛选作用在每个版本的登记型号上。 */
-const groupedFirmware = computed<{ name: string; items: FirmwareItem[] }[]>(() => {
-  const filter = productFilter.value;
-  const list = data.firmware.filter((item) => {
-    if (!filter) return true;
-    const model = (item.product_model || "").trim();
-    return filter === "(通用)" ? !model : model === filter;
-  });
+interface FirmwareRow { name: string; current: FirmwareItem; versions: FirmwareItem[] }
+
+/** 按名称分组：同名条目 = 版本历史；当前版本（active）排最前，其余按登记时间倒序。 */
+const firmwareRows = computed<FirmwareRow[]>(() => {
   const groups = new Map<string, FirmwareItem[]>();
-  for (const item of list) {
+  for (const item of data.firmware) {
     const bucket = groups.get(item.name);
     if (bucket) bucket.push(item);
     else groups.set(item.name, [item]);
   }
   return [...groups.entries()]
-    .map(([name, items]) => ({
-      name,
-      items: [...items].sort((a, b) => {
+    .map(([name, items]) => {
+      const versions = [...items].sort((a, b) => {
         if (!!a.active !== !!b.active) return a.active ? -1 : 1;
         return String(b.registered_at || "").localeCompare(String(a.registered_at || ""));
-      }),
-    }))
+      });
+      return { name, current: versions[0], versions };
+    })
     .sort((a, b) => a.name.localeCompare(b.name));
 });
+
+/** 搜索命中名称或任意版本的版本号/说明/SHA；产品与部件筛选作用在当前版本上（与行里展示的一致）。 */
+const filteredRows = computed<FirmwareRow[]>(() => {
+  const keyword = search.value.trim().toLowerCase();
+  return firmwareRows.value.filter((row) => {
+    if (keyword) {
+      const hit = row.name.toLowerCase().includes(keyword)
+        || row.versions.some((item) =>
+          String(item.version || "").toLowerCase().includes(keyword)
+          || String(item.description || "").toLowerCase().includes(keyword)
+          || String(item.sha256 || "").toLowerCase().includes(keyword));
+      if (!hit) return false;
+    }
+    const model = (row.current.product_model || "").trim();
+    if (productFilter.value && (productFilter.value === "(通用)" ? model : model !== productFilter.value)) return false;
+    const component = (row.current.component || "").trim();
+    if (componentFilter.value && (componentFilter.value === "(通用)" ? component : component !== componentFilter.value)) return false;
+    return true;
+  });
+});
+
+const pagedRows = computed(() => filteredRows.value.slice(page.value * pageSize, (page.value + 1) * pageSize));
+
+watch([search, productFilter, componentFilter], () => { page.value = 0; });
+
+function countByModel(model: string): number {
+  return firmwareRows.value.filter((row) => ((row.current.product_model || "").trim() || "(通用)") === model).length;
+}
 
 /** 固件角色（LPC 约定）：引导程序从 0x0 起且不超过 16KB，应用从 0x4000 起；.bin 无地址信息。 */
 function firmwareRole(item: FirmwareItem): "" | "引导程序" | "应用程序" | "整片镜像" {
@@ -65,44 +96,77 @@ function firmwareRange(item: FirmwareItem): string {
   return `0x${item.start_address.toString(16).toUpperCase()}–0x${item.end_address.toString(16).toUpperCase()}`;
 }
 
-// ---------- 固件登记 ----------
-
-function onFileChange(event: Event) {
-  firmwareFile.value = (event.target as HTMLInputElement).files?.[0] || null;
+function formatSize(size: number): string {
+  return `${(Number(size || 0) / 1024).toFixed(1)} KB`;
 }
 
-/** 登记固件：优先上传选择的文件，否则按工作站本地路径入仓。
- *  同名固件登记为版本历史里的一条；set_active 决定是否把当前版本切到这条登记。 */
-async function register() {
+async function copySha(sha: string) {
   try {
-    const meta = {
-      version: registerForm.version.trim(),
-      product_model: registerForm.model.trim(),
-      component: registerForm.component,
-      description: registerForm.description.trim(),
-    };
-    let entry: any;
-    if (firmwareFile.value) {
-      const query = new URLSearchParams({ name: firmwareFile.value.name, ...meta, set_active: registerForm.setActive ? "true" : "false" });
-      entry = await api(`/api/firmware/upload?${query}`, { method: "POST", body: firmwareFile.value });
-    } else {
-      const source = registerForm.source.trim();
-      if (!source) throw new Error("请填写固件文件路径，或打开文件夹选择固件文件");
-      entry = await api("/api/firmware", { method: "POST", body: { source, ...meta, set_active: registerForm.setActive } });
-    }
-    Object.assign(registerForm, { source: "", version: "", model: "", component: "", description: "", setActive: true });
-    firmwareFile.value = null;
-    if (fileInput.value) fileInput.value.value = "";
-    const role = firmwareRole(entry as FirmwareItem);
-    const model = ((entry as FirmwareItem).product_model || "").trim();
-    productFilter.value = model ? model : "(通用)";
-    const activeNote = entry.active ? "已设为当前版本" : "已入库（当前版本不变）";
-    toast(`固件 ${entry.name}（v${entry.version}，${activeNote}）登记成功${model ? `（${model}）` : ""}${role ? `，识别为${role}（${firmwareRange(entry as FirmwareItem)}）` : ""}`, "success");
-    await loadFirmware();
-  } catch (error) {
-    toast((error as Error).message, "error");
+    await navigator.clipboard.writeText(sha);
+  } catch {
+    // 剪贴板接口不可用（局域网 http 非安全上下文）：退回临时 textarea + execCommand
+    const field = document.createElement("textarea");
+    field.value = sha;
+    field.style.position = "fixed";
+    field.style.opacity = "0";
+    document.body.appendChild(field);
+    field.select();
+    document.execCommand("copy");
+    field.remove();
   }
+  toast("SHA-256 已复制", "success");
 }
+
+// ---------- 版本历史抽屉 ----------
+
+const drawerName = ref<string | null>(null);
+const compareOn = ref(false);
+
+const drawerVersions = computed<FirmwareItem[]>(() =>
+  drawerName.value ? firmwareRows.value.find((row) => row.name === drawerName.value)?.versions || [] : []);
+
+/** 对比取登记时间最近的两版（与是否当前无关）。 */
+const comparePair = computed<FirmwareItem[]>(() =>
+  [...drawerVersions.value]
+    .sort((a, b) => String(b.registered_at || "").localeCompare(String(a.registered_at || "")))
+    .slice(0, 2));
+
+function openDrawer(name: string) {
+  compareOn.value = false;
+  drawerName.value = name;
+}
+
+function closeDrawer() {
+  drawerName.value = null;
+}
+
+// 抽屉登记进全局弹窗栈：上面再开确认框/登记弹窗时 Escape 先关它们
+const drawerId = Symbol("firmware-drawer");
+function onDrawerKeydown(event: KeyboardEvent) {
+  if (event.key !== "Escape" || modalStack[modalStack.length - 1] !== drawerId) return;
+  event.preventDefault();
+  closeDrawer();
+}
+watch(drawerName, (name, previous) => {
+  if (name && !previous) {
+    modalStack.push(drawerId);
+    window.addEventListener("keydown", onDrawerKeydown);
+  } else if (!name && previous) {
+    const index = modalStack.indexOf(drawerId);
+    if (index >= 0) modalStack.splice(index, 1);
+    window.removeEventListener("keydown", onDrawerKeydown);
+  }
+});
+onUnmounted(() => {
+  const index = modalStack.indexOf(drawerId);
+  if (index >= 0) modalStack.splice(index, 1);
+  window.removeEventListener("keydown", onDrawerKeydown);
+});
+
+// ---------- 版本操作 ----------
+
+const verifying = ref("");
+const activating = ref("");
 
 /** 校验固件版本的 SHA-256 与登记一致（按条目 ID 定位，历史版本也能校验）。 */
 async function verify(item: FirmwareItem) {
@@ -131,8 +195,7 @@ async function activate(item: FirmwareItem) {
   }
 }
 
-/** 删除一个固件版本（清单条目 + 仓里文件）；按固件名删全部版本走后端的裸名称语义，这里按版本删。
- *  被启用中的流程钉住、或排队烧录任务占用时后端会拒绝并说明原因。 */
+/** 删除一个固件版本（清单条目 + 仓里文件）；被启用流程钉住或排队任务占用时后端会拒绝并说明原因。 */
 async function removeFirmware(item: FirmwareItem) {
   const ok = await confirmDialog({
     title: "删除固件版本？",
@@ -145,17 +208,118 @@ async function removeFirmware(item: FirmwareItem) {
     const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.id)}`, { method: "DELETE" });
     toast(result.message, "success");
     await loadFirmware();
+    if (drawerName.value && !data.firmware.some((entry) => entry.name === drawerName.value)) closeDrawer();
   } catch (error) {
     toast((error as Error).message, "error");
   }
 }
 
-const route = useRoute();
+// ---------- 登记固件（弹窗） ----------
+
+const registerOpen = ref(false);
+const registerMode = ref<"upload" | "path">("upload");
+const registerForm = reactive({ source: "", version: "", model: "", component: "", description: "", setActive: true });
+const firmwareFile = ref<File | null>(null);
+const fileInput = ref<HTMLInputElement | null>(null);
+const dragOver = ref(false);
+const registering = ref(false);
+const uploadProgress = ref<number | null>(null);
+
+function onFileChange(event: Event) {
+  firmwareFile.value = (event.target as HTMLInputElement).files?.[0] || null;
+}
+
+function onDrop(event: DragEvent) {
+  dragOver.value = false;
+  const file = event.dataTransfer?.files?.[0];
+  if (file) firmwareFile.value = file;
+}
+
+function clearFile() {
+  firmwareFile.value = null;
+  if (fileInput.value) fileInput.value.value = "";
+}
+
+function browseSource() {
+  openLocalFilePicker({ mode: "open", current: registerForm.source, onPick: (path) => { registerForm.source = path; } });
+}
+
+/** 文件上传走 XHR 以显示真实进度；错误消息提取与 api() 一致。 */
+function uploadFirmware(file: File, query: URLSearchParams): Promise<FirmwareItem> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/firmware/upload?${query}`);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) uploadProgress.value = Math.round((event.loaded / event.total) * 100);
+    };
+    xhr.onload = () => {
+      let payload: any = null;
+      try { payload = JSON.parse(xhr.responseText); } catch { payload = xhr.responseText; }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(payload as FirmwareItem);
+        return;
+      }
+      let message = payload?.detail || payload?.message || `请求失败（HTTP ${xhr.status}）`;
+      if (typeof message === "object") message = message.message || JSON.stringify(message);
+      reject(new Error(message));
+    };
+    xhr.onerror = () => reject(new Error("无法连接后端服务：服务可能已重启或停止，请刷新页面重试"));
+    xhr.send(file);
+  });
+}
+
+/** 登记固件：上传模式传选择的文件，路径模式按工作站本地路径入仓。
+ *  同名固件登记为版本历史里的一条；同名同版本号、不同内容会被后端拒绝（版本号唯一）。 */
+async function register() {
+  if (registering.value) return;
+  registering.value = true;
+  uploadProgress.value = null;
+  try {
+    const meta = {
+      version: registerForm.version.trim(),
+      product_model: registerForm.model.trim(),
+      component: registerForm.component,
+      description: registerForm.description.trim(),
+    };
+    let entry: FirmwareItem;
+    if (registerMode.value === "upload") {
+      if (!firmwareFile.value) throw new Error("请选择要上传的固件文件（拖入或点击选择）");
+      const query = new URLSearchParams({ name: firmwareFile.value.name, ...meta, set_active: registerForm.setActive ? "true" : "false" });
+      entry = await uploadFirmware(firmwareFile.value, query);
+    } else {
+      const source = registerForm.source.trim();
+      if (!source) throw new Error("请填写工作站本地的固件文件路径，或点「浏览」选择");
+      entry = await api<FirmwareItem>("/api/firmware", { method: "POST", body: { source, ...meta, set_active: registerForm.setActive } });
+    }
+    Object.assign(registerForm, { source: "", version: "", model: "", component: "", description: "", setActive: true });
+    clearFile();
+    registerOpen.value = false;
+    search.value = "";
+    productFilter.value = "";
+    componentFilter.value = "";
+    page.value = 0;
+    const activeNote = entry.active ? "已设为当前版本" : "已入库（当前版本不变）";
+    const role = firmwareRole(entry);
+    toast(`固件 ${entry.name}（v${entry.version}，${activeNote}）登记成功${role ? `，识别为${role}（${firmwareRange(entry)}）` : ""}`, "success");
+    await loadFirmware();
+    openDrawer(entry.name);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    registering.value = false;
+    uploadProgress.value = null;
+  }
+}
+
+function closeRegister() {
+  if (!registering.value) registerOpen.value = false;
+}
 
 onMounted(async () => {
   await loadFirmware();
-  // 从烧录台「烧录通道配置」跳过来时滚到通道卡片（?focus=channels）
+  // 从烧录台「烧录通道配置」跳过来时直接落在通道页签（?focus=channels）
   if (route.query.focus === "channels") {
+    tab.value = "channels";
     await nextTick();
     document.getElementById("flash-channels")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
@@ -166,126 +330,260 @@ onMounted(async () => {
   <div>
     <div class="page-toolbar">
       <div>
-        <h2>固件烧录管理</h2>
-        <p>① 登记固件（填适用产品型号，自动识别引导程序 / 应用与地址范围；同名固件重复登记会保留为版本历史，登记即设为当前版本，可随时回滚）→ ② 按需配置烧录通道（烧录方式、波特率、器件等，流程里按通道名引用；串口不写进通道）→ ③ 到「烧录台」按产品索引固件、选烧录方式和串口直接烧录，默认按扇区擦、互不清除。</p>
+        <h2>固件管理</h2>
+        <p>登记固件版本、维护「当前版本」指针，并配置流程引用的烧录通道；烧录操作在「烧录台」进行。</p>
+      </div>
+      <div class="toolbar-actions">
+        <button class="btn btn-ghost" type="button" :aria-expanded="guideOpen" @click="guideOpen = !guideOpen">{{ guideOpen ? "收起指引" : "使用指引" }}</button>
+        <button v-if="tab === 'repo'" class="btn btn-primary" type="button" @click="registerOpen = true">登记固件</button>
       </div>
     </div>
 
-    <div class="firmware-page">
-      <!-- 左列：固件仓清单（按固件名分组 = 版本历史，可按产品筛选索引） -->
-      <article class="card">
-        <div class="card-header">
-          <div><span class="eyebrow">FIRMWARE REPOSITORY</span><h2>固件仓清单</h2></div>
-          <div class="firmware-filter">
-            <select id="firmware-product-filter" v-model="productFilter" aria-label="按产品筛选固件">
-              <option value="">全部产品（{{ data.firmware.length }}）</option>
-              <option v-for="model in modelOptions" :key="model" :value="model">
-                {{ model }}（{{ data.firmware.filter((f) => (f.product_model || "").trim() === model).length }}）
-              </option>
-              <option value="(通用)">通用（未指定产品）（{{ data.firmware.filter((f) => !(f.product_model || "").trim()).length }}）</option>
-            </select>
+    <article v-if="guideOpen" class="card guide-card">
+      <div class="card-body">
+        <ol class="guide-steps">
+          <li><strong>登记固件</strong>：填适用产品型号，自动识别引导程序 / 应用与地址范围；同名固件重复登记会保留为版本历史，登记即设为当前版本，可随时回滚。同名同版本号、不同内容会被拒绝——版本号唯一，改版请换新版本号。</li>
+          <li><strong>配置烧录通道</strong>：烧录方式、波特率、器件等，流程里按通道名引用；串口不写进通道，烧录时现选。</li>
+          <li><strong>到「烧录台」烧录</strong>：按产品索引固件、选烧录方式和串口直接烧录，默认按扇区擦、互不清除。</li>
+        </ol>
+        <small class="guide-hint">流程和烧录台里没钉版本的引用烧「当前版本」，需要锁版本时用 名称@版本（在流程编辑器里填）。LPC1768：引导程序从 0x0 起（≤16KB），应用从 0x4000 起，登记 HEX 时自动识别；烧录台选引导程序就只烧引导程序、选应用就只烧应用，默认按扇区擦除、互不清除。</small>
+      </div>
+    </article>
+
+    <div class="section-tabs" role="tablist">
+      <button role="tab" type="button" :aria-selected="tab === 'repo'" :class="{ active: tab === 'repo' }" @click="tab = 'repo'">
+        固件仓<span class="count-badge">{{ firmwareRows.length }}</span>
+      </button>
+      <button role="tab" type="button" :aria-selected="tab === 'channels'" :class="{ active: tab === 'channels' }" @click="tab = 'channels'">烧录通道</button>
+    </div>
+
+    <!-- 固件仓：一个固件一行，版本历史在右侧抽屉 -->
+    <article v-if="tab === 'repo'" class="card">
+      <div class="card-header">
+        <div><span class="eyebrow">FIRMWARE REPOSITORY</span><h2>固件仓</h2></div>
+        <div class="repo-filters">
+          <input v-model="search" class="input repo-search" type="search" placeholder="搜索名称 / 版本 / 说明 / SHA" aria-label="搜索固件">
+          <select v-model="productFilter" aria-label="按产品筛选固件">
+            <option value="">全部产品</option>
+            <option v-for="model in modelOptions" :key="model" :value="model">{{ model }}（{{ countByModel(model) }}）</option>
+            <option value="(通用)">通用（未指定产品）（{{ countByModel("(通用)") }}）</option>
+          </select>
+          <select v-model="componentFilter" aria-label="按部件筛选固件">
+            <option value="">全部部件</option>
+            <option v-for="component in FIRMWARE_COMPONENTS" :key="component" :value="component">{{ component }}</option>
+            <option value="(通用)">通用（未指定部件）</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>固件</th><th>当前版本</th><th>产品 / 部件</th><th>类型 / 地址</th><th>大小</th><th>SHA-256</th><th>登记时间</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="row in pagedRows" :key="row.name">
+              <td>
+                <button class="name-link sn-primary" type="button" @click="openDrawer(row.name)">{{ row.name }}</button>
+                <span class="sn-secondary">{{ row.current.description || "" }}</span>
+              </td>
+              <td>
+                <span class="sn-primary">v{{ row.current.version }}<span class="badge-current">当前</span></span>
+                <span class="sn-secondary">{{ row.versions.length }} 个版本</span>
+              </td>
+              <td>
+                <span class="sn-primary">{{ row.current.product_model || "通用" }}</span>
+                <span class="sn-secondary">{{ row.current.component || "—" }}</span>
+              </td>
+              <td>
+                <span v-if="firmwareRole(row.current)" class="sn-primary">{{ firmwareRole(row.current) }}</span>
+                <span class="sn-secondary mono">{{ firmwareRange(row.current) }}</span>
+              </td>
+              <td>{{ formatSize(row.current.size) }}</td>
+              <td><button class="sha-btn mono" type="button" :title="`点击复制完整 SHA-256：${row.current.sha256}`" @click="copySha(row.current.sha256)">{{ String(row.current.sha256 || "").slice(0, 12) }}…</button></td>
+              <td>{{ formatTime(row.current.registered_at) }}</td>
+              <td>
+                <button class="btn btn-small btn-secondary" :disabled="verifying === row.current.id" @click="verify(row.current)">校验</button>
+                <button class="btn btn-small btn-secondary" @click="openDrawer(row.name)">历史（{{ row.versions.length }}）</button>
+              </td>
+            </tr>
+            <tr v-if="!filteredRows.length"><td colspan="8" class="empty-row">{{ data.firmware.length ? "当前筛选下没有固件" : "固件仓为空，点右上角「登记固件」入仓第一份固件" }}</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-if="filteredRows.length" class="card-body">
+        <Pager :page="page" :page-size="pageSize" :total="filteredRows.length" @change="page = $event" />
+      </div>
+    </article>
+
+    <!-- 烧录通道：串口/探针参数，流程里的“固件烧录”动作按通道名引用 -->
+    <FlashChannelsCard v-if="tab === 'channels'" />
+
+    <!-- 版本历史抽屉 -->
+    <Teleport to="body">
+      <div v-if="drawerName" class="drawer-backdrop" @click.self="closeDrawer">
+        <aside class="drawer" role="dialog" aria-modal="true" :aria-label="`${drawerName} 版本历史`">
+          <div class="drawer-header">
+            <div>
+              <span class="eyebrow">VERSION HISTORY</span>
+              <h3>{{ drawerName }}</h3>
+              <span class="sn-secondary">{{ drawerVersions[0]?.product_model || "通用" }} · {{ drawerVersions[0]?.component || "部件未指定" }} · {{ drawerVersions.length }} 个版本</span>
+            </div>
+            <button class="modal-close" type="button" aria-label="关闭" @click="closeDrawer">×</button>
+          </div>
+          <div class="drawer-body">
+            <small class="drawer-note">流程与烧录台里没钉版本的引用烧「当前版本」；「设为当前」即刻生效，需要锁版本请在流程里用 名称@版本。</small>
+            <button v-if="drawerVersions.length >= 2" class="btn btn-small btn-ghost" type="button" @click="compareOn = !compareOn">{{ compareOn ? "收起对比" : "对比最近两版" }}</button>
+            <table v-if="compareOn && comparePair.length === 2" class="data-table compare-table">
+              <thead><tr><th></th><th>v{{ comparePair[0].version }}</th><th>v{{ comparePair[1].version }}</th></tr></thead>
+              <tbody>
+                <tr><td>大小</td><td>{{ formatSize(comparePair[0].size) }}</td><td>{{ formatSize(comparePair[1].size) }}</td></tr>
+                <tr><td>SHA-256</td><td class="mono">{{ String(comparePair[0].sha256 || "").slice(0, 12) }}…</td><td class="mono">{{ String(comparePair[1].sha256 || "").slice(0, 12) }}…</td></tr>
+                <tr><td>登记时间</td><td>{{ formatTime(comparePair[0].registered_at) }}</td><td>{{ formatTime(comparePair[1].registered_at) }}</td></tr>
+                <tr><td>说明</td><td>{{ comparePair[0].description || "—" }}</td><td>{{ comparePair[1].description || "—" }}</td></tr>
+              </tbody>
+            </table>
+            <div v-for="item in drawerVersions" :key="item.id" class="version-card" :class="{ current: item.active }">
+              <div class="version-head">
+                <span class="sn-primary">v{{ item.version }}<span v-if="item.active" class="badge-current">当前</span></span>
+                <span class="sn-secondary">{{ formatTime(item.registered_at) }}</span>
+              </div>
+              <div v-if="item.description" class="version-desc">{{ item.description }}</div>
+              <div class="version-meta">
+                <span>{{ formatSize(item.size) }}</span>
+                <span v-if="firmwareRole(item)">{{ firmwareRole(item) }}</span>
+                <span class="mono">{{ firmwareRange(item) }}</span>
+                <button class="sha-btn mono" type="button" :title="`点击复制完整 SHA-256：${item.sha256}`" @click="copySha(item.sha256)">{{ String(item.sha256 || "").slice(0, 12) }}…</button>
+              </div>
+              <div class="version-actions">
+                <button v-if="!item.active" class="btn btn-small btn-secondary" :disabled="activating === item.id" @click="activate(item)">设为当前</button>
+                <button class="btn btn-small btn-secondary" :disabled="verifying === item.id" @click="verify(item)">校验</button>
+                <button class="btn btn-small btn-ghost danger-text" @click="removeFirmware(item)">删除</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </Teleport>
+
+    <!-- 登记固件弹窗 -->
+    <AppModal :open="registerOpen" title="登记固件" eyebrow="REGISTER" width="560px" :close-on-backdrop="!registering" @close="closeRegister">
+      <form id="firmware-register-form" class="register-form" @submit.prevent="register">
+        <div class="register-seg" role="tablist" aria-label="固件来源">
+          <button role="tab" type="button" :aria-selected="registerMode === 'upload'" :class="{ active: registerMode === 'upload' }" @click="registerMode = 'upload'">本机文件上传</button>
+          <button role="tab" type="button" :aria-selected="registerMode === 'path'" :class="{ active: registerMode === 'path' }" @click="registerMode = 'path'">工作站本地路径</button>
+        </div>
+
+        <div v-if="registerMode === 'upload'" class="field">
+          <input ref="fileInput" type="file" hidden @change="onFileChange">
+          <div
+            class="dropzone"
+            :class="{ over: dragOver, filled: !!firmwareFile }"
+            role="button"
+            tabindex="0"
+            @click="fileInput?.click()"
+            @keydown.enter.prevent="fileInput?.click()"
+            @dragover.prevent="dragOver = true"
+            @dragleave="dragOver = false"
+            @drop.prevent="onDrop"
+          >
+            <template v-if="firmwareFile">
+              <span class="sn-primary">{{ firmwareFile.name }}</span>
+              <span class="sn-secondary">{{ formatSize(firmwareFile.size) }} · 点击可重新选择</span>
+            </template>
+            <template v-else>
+              <span class="sn-primary">拖入固件文件，或点击选择</span>
+              <span class="sn-secondary">.hex / .bin，登记时上传入仓</span>
+            </template>
           </div>
         </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead><tr><th>固件</th><th>版本 / 型号</th><th>类型 / 地址</th><th>大小</th><th>SHA-256</th><th>登记时间</th><th>操作</th></tr></thead>
-            <tbody>
-              <template v-for="group in groupedFirmware" :key="group.name">
-                <tr v-if="groupedFirmware.length > 1" class="group-row">
-                  <td colspan="7"><span class="sn-primary">{{ group.name }}</span><span class="sn-secondary">{{ group.items.length }} 个版本 · 当前 v{{ group.items.find((item) => item.active)?.version || "—" }}</span></td>
-                </tr>
-                <tr v-for="item in group.items" :key="item.id">
-                  <td>
-                    <span class="sn-primary">{{ item.name }}</span>
-                    <span class="sn-secondary">{{ item.description || "" }}</span>
-                  </td>
-                  <td>
-                    <span class="sn-primary">v{{ item.version }}<span v-if="item.active" class="badge-current">当前</span></span>
-                    <span class="sn-secondary">{{ [item.product_model || "通用", item.component || ""].filter(Boolean).join(" · ") }}</span>
-                  </td>
-                  <td>
-                    <span v-if="firmwareRole(item)" class="sn-primary">{{ firmwareRole(item) }}</span>
-                    <span class="sn-secondary mono">{{ firmwareRange(item) }}</span>
-                  </td>
-                  <td>{{ (Number(item.size || 0) / 1024).toFixed(1) }} KB</td>
-                  <td><span class="sn-secondary mono" :title="item.sha256">{{ String(item.sha256 || "").slice(0, 16) }}…</span></td>
-                  <td>{{ formatTime(item.registered_at) }}</td>
-                  <td>
-                    <button class="btn btn-small btn-secondary" :disabled="verifying === item.id" @click="verify(item)">校验</button>
-                    <button v-if="!item.active" class="btn btn-small btn-secondary" :disabled="activating === item.id" @click="activate(item)">设为当前</button>
-                    <button class="btn btn-small btn-ghost" @click="removeFirmware(item)">删除</button>
-                  </td>
-                </tr>
-              </template>
-              <tr v-if="!groupedFirmware.length"><td colspan="7" class="empty-row">{{ data.firmware.length ? "当前筛选下没有固件" : "固件仓为空，请先登记固件" }}</td></tr>
-            </tbody>
-          </table>
+        <div v-else class="field">
+          <label for="firmware-source">固件文件路径（工作站本地）</label>
+          <div class="source-row">
+            <input id="firmware-source" v-model="registerForm.source" placeholder="D:\firmware\app_v1.2.0.bin">
+            <button class="btn btn-secondary" type="button" @click="browseSource">浏览…</button>
+          </div>
         </div>
-        <div class="card-body">
-          <small class="channel-hint">同名固件重复登记 = 版本历史里新增一条，旧版本与文件原样保留；流程和烧录台里没钉版本的引用烧「当前版本」，需要锁版本时用 名称@版本（在流程编辑器里填）。LPC1768：引导程序从 0x0 起（≤16KB），应用从 0x4000 起，登记 HEX 时自动识别；烧录台选引导程序就只烧引导程序、选应用就只烧应用，默认按扇区擦除、互不清除。</small>
+
+        <div class="field"><label for="firmware-version">固件版本</label><input id="firmware-version" v-model="registerForm.version" placeholder="1.2.0" required></div>
+        <div class="field">
+          <label for="firmware-model">适用产品</label>
+          <select id="firmware-model" v-model="registerForm.model">
+            <option value="">通用（未指定产品）</option>
+            <option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option>
+          </select>
+          <small>下拉来自「产品与工站主数据」里已建立的产品（新产品先到 MES 集成页添加）</small>
         </div>
-      </article>
-
-      <!-- 烧录通道：串口/探针参数，流程里的“固件烧录”动作按通道名引用 -->
-      <FlashChannelsCard />
-
-      <!-- 登记固件 -->
-      <div class="register-wrap">
-        <article class="card config-card">
-          <div class="card-header"><div><span class="eyebrow">REGISTER</span><h2>登记固件</h2></div></div>
-          <form class="config-grid card-body" @submit.prevent="register">
-            <div class="field">
-              <label for="firmware-source">固件文件路径（工作站本地）</label>
-              <input id="firmware-source" v-model="registerForm.source" placeholder="D:\firmware\app_v1.2.0.bin">
-            </div>
-            <div class="field">
-              <label>或从本机选择文件</label>
-              <input id="firmware-file" ref="fileInput" type="file" hidden @change="onFileChange">
-              <button type="button" class="btn btn-secondary" @click="fileInput?.click()">打开文件夹选择固件…</button>
-              <small>{{ firmwareFile ? `已选择：${firmwareFile.name}（${(firmwareFile.size / 1024).toFixed(1)} KB），登记时上传入仓` : "未选择文件；选择后将以上传方式入仓，优先于路径" }}</small>
-            </div>
-            <div class="field"><label for="firmware-version">固件版本</label><input id="firmware-version" v-model="registerForm.version" placeholder="1.2.0" required></div>
-            <div class="field">
-              <label for="firmware-model">适用产品（从已建立的产品下拉选择）</label>
-              <select id="firmware-model" v-model="registerForm.model">
-                <option value="">通用（未指定产品）</option>
-                <option v-for="model in modelOptions" :key="model" :value="model">{{ model }}</option>
-              </select>
-              <small>固件按产品索引：下拉来自「产品与工站主数据」里已建立的产品（新产品先到 MES 集成页添加）</small>
-            </div>
-            <div class="field">
-              <label for="firmware-component">固件部件</label>
-              <select id="firmware-component" v-model="registerForm.component">
-                <option value="">通用</option>
-                <option v-for="component in FIRMWARE_COMPONENTS" :key="component" :value="component">{{ component }}</option>
-              </select>
-              <small>固件按整机部件区分：运控 / 主控 / 主轴电机 / 打刀电机 / 3D探针无线通讯模块</small>
-            </div>
-            <div class="field"><label for="firmware-description">说明（可选）</label><input id="firmware-description" v-model="registerForm.description" placeholder="量产固件"></div>
-            <div class="field">
-              <label class="check-label"><input v-model="registerForm.setActive" type="checkbox"> 登记后设为当前版本</label>
-              <small>勾选 = 流程与烧录台里没钉版本的引用从此烧这一版（不勾则只入库，当前版本不变）；旧版本保留在版本历史里，随时可「设为当前」回滚</small>
-            </div>
-            <button class="btn btn-primary btn-block" type="submit">登记入仓</button>
-          </form>
-        </article>
-
-      </div>
-    </div>
+        <div class="field">
+          <label for="firmware-component">固件部件</label>
+          <select id="firmware-component" v-model="registerForm.component">
+            <option value="">通用</option>
+            <option v-for="component in FIRMWARE_COMPONENTS" :key="component" :value="component">{{ component }}</option>
+          </select>
+        </div>
+        <div class="field"><label for="firmware-description">说明（可选）</label><input id="firmware-description" v-model="registerForm.description" placeholder="量产固件"></div>
+        <div class="field">
+          <label class="check-label"><input v-model="registerForm.setActive" type="checkbox"> 登记后设为当前版本</label>
+          <small>勾选 = 流程与烧录台里没钉版本的引用从此烧这一版；旧版本保留在版本历史里，随时可回滚</small>
+        </div>
+        <small class="register-hint">同名固件重复登记 = 版本历史新增一条；同名同版本号、不同内容会被拒绝（版本号唯一），改版请换新版本号。</small>
+        <div v-if="uploadProgress !== null" class="upload-progress" role="progressbar" :aria-valuenow="uploadProgress" aria-valuemin="0" aria-valuemax="100">
+          <div class="upload-progress-bar" :style="{ width: `${uploadProgress}%` }"></div>
+          <span class="upload-progress-text">{{ uploadProgress }}%</span>
+        </div>
+      </form>
+      <template #footer>
+        <button class="btn btn-secondary" type="button" :disabled="registering" @click="closeRegister">取消</button>
+        <button class="btn btn-primary" type="submit" form="firmware-register-form" :disabled="registering">{{ registering ? "登记中…" : "登记入仓" }}</button>
+      </template>
+    </AppModal>
   </div>
 </template>
 
 <style scoped>
-/* 整页：固件清单全宽在上，登记表单在下面两列排 */
-.firmware-page { display: grid; gap: 16px; }
-.register-wrap { display: grid; gap: 16px; }
-.channel-hint { display: block; margin-top: 10px; color: var(--text-3); font-size: 11px; line-height: 1.6; }
-/* 清单按固件名分组（版本历史）：组头行高亮，卡片头部的产品筛选下拉与计数徽章并排 */
-.firmware-filter select { height: 30px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font-size: 12.5px; }
-tr.group-row td { padding: 8px 12px; background: var(--surface-2); border-top: 1px solid var(--border); }
-tr.group-row .sn-secondary { margin-left: 8px; }
-/* 当前版本徽标与登记表单的勾选项 */
-.badge-current { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: var(--accent-weak, rgba(47, 141, 109, 0.16)); color: var(--accent, #2f8d6d); font-size: 10.5px; line-height: 18px; vertical-align: 1px; }
+.toolbar-actions { display: flex; gap: 8px; align-items: center; }
+/* 使用指引：默认收起，长文案不再常驻页面 */
+.guide-card { margin-bottom: 14px; }
+.guide-steps { margin: 0; padding-left: 18px; display: grid; gap: 8px; color: var(--text-2); font-size: 12.5px; line-height: 1.7; }
+.guide-steps strong { color: var(--text); }
+.guide-hint { display: block; margin-top: 10px; color: var(--text-3); font-size: 11px; line-height: 1.6; }
+/* 固件仓筛选 */
+.repo-filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.repo-search { width: 220px; height: 30px; }
+.repo-filters select { height: 30px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font-size: 12.5px; }
+/* 名称可点开版本历史；SHA 点击复制 */
+.name-link { padding: 0; color: var(--text); font-weight: 600; text-align: left; cursor: pointer; }
+.name-link:hover { color: var(--primary-strong); }
+.sha-btn { padding: 0; color: var(--text-3); font-size: 11.5px; cursor: copy; }
+.sha-btn:hover { color: var(--text); }
+.badge-current { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: var(--primary-soft); color: var(--primary-strong); font-size: 10.5px; line-height: 18px; vertical-align: 1px; }
+/* 版本历史抽屉：右侧滑出，层级低于 AppModal（确认框/登记弹窗叠在上面） */
+.drawer-backdrop { position: fixed; inset: 0; z-index: 90; background: rgba(0, 0, 0, .5); display: flex; justify-content: flex-end; }
+.drawer { width: min(440px, 92vw); height: 100%; background: var(--surface); border-left: 1px solid var(--border-strong); display: flex; flex-direction: column; box-shadow: -12px 0 32px rgba(0, 0, 0, .35); }
+.drawer-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 16px 18px 12px; border-bottom: 1px solid var(--border); }
+.drawer-header h3 { margin: 2px 0 4px; font-size: 16px; word-break: break-all; }
+.drawer-body { flex: 1; overflow-y: auto; padding: 14px 18px 20px; display: grid; gap: 10px; align-content: start; }
+.drawer-note { color: var(--text-3); font-size: 11px; line-height: 1.6; }
+.compare-table { font-size: 12px; }
+.compare-table td:first-child { color: var(--text-3); white-space: nowrap; }
+.version-card { border: 1px solid var(--border); border-radius: 12px; padding: 12px; background: var(--surface-2); display: grid; gap: 8px; }
+.version-card.current { border-color: var(--primary-border); background: var(--primary-soft); }
+.version-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.version-desc { color: var(--text-2); font-size: 12px; }
+.version-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--text-3); font-size: 11.5px; }
+.version-actions { display: flex; gap: 6px; }
+.danger-text { color: var(--fail); }
+/* 登记弹窗 */
+.register-form { display: grid; gap: 12px; }
+.register-seg { display: inline-flex; align-self: start; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
+.register-seg button { padding: 6px 16px; border-radius: 7px; color: var(--text-2); font-size: 12.5px; font-weight: 600; transition: background .12s, color .12s; }
+.register-seg button.active { background: var(--surface); color: var(--primary-strong); box-shadow: 0 1px 4px rgba(0, 0, 0, .18); }
+.dropzone { display: grid; gap: 4px; justify-items: center; padding: 22px 14px; border: 1.5px dashed var(--border-strong); border-radius: 12px; background: var(--input-bg); cursor: pointer; text-align: center; transition: border-color .12s, background .12s; }
+.dropzone:hover, .dropzone.over { border-color: var(--primary-border); background: var(--primary-soft); }
+.dropzone.filled { border-style: solid; }
+.source-row { display: flex; gap: 8px; }
+.source-row input { flex: 1; }
 .check-label { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); }
 .check-label input { width: 14px; height: 14px; }
+.register-hint { color: var(--text-3); font-size: 11px; line-height: 1.6; }
+.upload-progress { position: relative; height: 18px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.upload-progress-bar { height: 100%; background: var(--primary); transition: width .15s; }
+.upload-progress-text { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 10.5px; color: var(--text); }
 </style>
