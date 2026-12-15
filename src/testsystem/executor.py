@@ -569,6 +569,8 @@ class TestExecutor:
 
         运行中（不在暂停点）的 stop 随时受理：直接置 aborted，执行线程在动作边界与 sleep 分段之间
         抛 DebugAborted 立即退出（当前这一步设备通讯阻塞时等它返回/超时后退出）。
+        已在停止中（用户反复点中止）时幂等受理返回 True——执行线程还卡在长设备通讯里不代表
+        中止没生效，报“不受理”会让用户以为点不动而干着急；前端据此显示“等待当前动作返回”。
         暂停中的 stop 走检查点路径（上面 paused 分支），同样会中止。
         """
         direct_stop = False
@@ -582,7 +584,9 @@ class TestExecutor:
                 session.command = command
                 session.event.set()
                 return True
-            if command == "stop" and not session.aborted:
+            if command == "stop":
+                if session.aborted:
+                    return True  # 已在停止中：幂等受理
                 session.aborted = True
                 direct_stop = True
         if direct_stop:
@@ -611,6 +615,8 @@ class TestExecutor:
                 # 暂停时为该测试项执行前的变量；测试项执行后立即刷新为执行后的值
                 "variables": dict(session.variables),
                 "prints": [dict(entry) for entry in session.prints],
+                # 已受理中止但执行线程还卡在设备通讯里：前端据此显示“等待当前动作返回”
+                "aborting": session.aborted,
                 "finished": False,
             }
 

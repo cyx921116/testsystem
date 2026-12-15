@@ -189,6 +189,8 @@ export interface DebugState {
   variables?: Record<string, unknown>;
   /** “打印变量”动作的累计输出 */
   prints?: RunPrint[];
+  /** 已受理中止但执行线程还在收尾（卡在设备通讯里时等它返回/超时后退出） */
+  aborting?: boolean;
   /** 调试运行已结束（快照与打印输出仍保留，可继续查看） */
   finished?: boolean;
 }

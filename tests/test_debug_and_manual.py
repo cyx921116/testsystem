@@ -546,6 +546,40 @@ def test_debug_run_stop_direct_mode(admin: TestClient) -> None:
     assert "调试已手动中止" in (item["message"] or "")
 
 
+def test_debug_stop_is_idempotent_while_stopping(admin: TestClient) -> None:
+    """停止中重复点「中止」幂等受理（200）而不是 409“不受理命令”，状态里带 aborting 标志。
+
+    第一次 stop 受理后执行线程还卡在长动作里（设备通讯阻塞时最长等一个通道超时）：
+    此时再点中止，此前会撞 409“不受理命令”，用户以为点不动而干着急——现在幂等
+    受理返回 True，前端据此显示“停止中…等待当前动作返回”。
+    """
+    definition = step_script()
+    definition["steps"][0]["actions"].insert(0, {"type": "sleep", "duration_ms": 1500})
+    script_id = create_script(admin, definition)
+    started = admin.post("/api/test-runs", json={
+        "sn": "DBG-DIRECT-STOP-2", "script_id": script_id, "debug": {"mode": "only", "target": "step1"},
+    })
+    assert started.status_code == 201, started.text
+    run = started.json()
+    time.sleep(0.2)
+    first = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
+    assert first.status_code == 200, first.text
+    # 第一次 stop 后执行线程大概率还在 sleep 分段里：立即重复 stop 必须幂等受理而不是 409
+    second = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
+    assert second.status_code == 200, second.text
+    still = admin.get(f"/api/test-runs/{run['id']}").json()
+    if still["status"] == "RUNNING":  # 极快收尾完成时历史快照没有 aborting 字段，不强求
+        assert still["debug"]["aborting"] is True
+    deadline = time.monotonic() + 1.2
+    while time.monotonic() < deadline:
+        run = admin.get(f"/api/test-runs/{run['id']}").json()
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+    assert run["status"] == "FAIL"
+    assert "调试已手动中止" in (run["error"] or "")
+
+
 def test_debug_stop_while_running_breakpoint_mode(admin: TestClient) -> None:
     """断点模式点「继续」后运行中也能中止：以前这时 stop 回 409，现在受理并立即打断。"""
     definition = step_script()
