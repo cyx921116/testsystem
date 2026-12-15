@@ -37,7 +37,7 @@ from testsystem.carvera import (
 )
 from testsystem.protocols import CarveraProtocol, ProtocolError, create_protocol
 
-SIM_VERSION = "1.0.7.0.1.4"  # 内置仿真器默认上报的固件版本号
+SIM_VERSION = "0.0.13.0.0.9"  # 内置仿真器默认上报的固件版本号（A1S 新一代）
 
 
 def test_log_comm_writes_standard_logging(caplog) -> None:
@@ -608,12 +608,12 @@ def test_download_reports_stale_device_md5_without_failing(tmp_path: Path) -> No
 
 def test_simulator_mirrors_firmware_replies(device: CarveraProtocol) -> None:
     # 设备拒绝执行的应答（文件不存在、状态不符）按错误抛出，不再当成功文本回显
-    with pytest.raises(ProtocolError, match="File not found"):
+    with pytest.raises(ProtocolError, match="open file failed"):
         device.execute("play", {"path": "/sd/gcodes/ghost.nc"})
     device.execute("play", {"path": "/sd/gcodes/demo.nc"})
     with pytest.raises(ProtocolError, match="Currently printing"):
         device.execute("play", {"path": "/sd/gcodes/demo.nc"})
-    assert device.execute("abort", {}) == "Aborted playing or paused file."
+    assert device.execute("abort", {}) == "Aborted playing or paused file."  # 线上原文行尾带空格，text API 去首尾空白
     with pytest.raises(ProtocolError, match="Not currently playing"):
         device.execute("abort", {})
     # HALT 状态下固件忽略 Player 指令
@@ -696,7 +696,7 @@ def test_tcp_reconnects_and_resends_after_connection_drop() -> None:
     try:
         assert protocol.execute("version", {}) == SIM_VERSION
         protocol._io._socket.close()  # 模拟设备端已断开
-        assert protocol.execute("model_info", {})["model"] == "Z1"
+        assert protocol.execute("model_info", {})["model"] == "A1S"
         assert server.connections == 2
     finally:
         protocol.close()

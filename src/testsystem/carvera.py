@@ -556,35 +556,55 @@ def parse_config_get(text: str) -> str | None:
 class CarveraDeviceSim:
     """Carvera/Makera 设备仿真器：接收下行帧并生成与固件一致的上行帧。
 
-    应答行为按 Carvera 固件 1.0.9（源码对照 + 联机实测）建模：
+    应答行为按 **Makera A1S 新一代固件 v0.0.13**（A1S 固件 bin 字符串 + Z1 1.1.4
+    源码对照 + 真机实测）建模，默认身份即 A1S：
+    - ``play`` **成功时不应答**（A1S 镜像里没有 ``Playing %s`` 字符串），错误才有帧：
+      未回零 ``ERROR:Machine has not been homed,Please home first!``（并置 HALT）、
+      文件不存在 ``Error:open file failed[P0]``、正在加工 ``Currently printing, abort print first``；
     - ``!``/``~``/``time <ts>``/未锁定时的 ``$X`` 不回任何帧，``!`` 之后状态为 Hold；
-    - ``play``/``abort``/``reset`` 等回固件原文（不是统一的 ok），HALT 状态下忽略 Player 指令；
+    - **HALT 状态机**：急停/未回零加工置 Alarm 与停机原因（状态帧 ``H:`` 字段），
+      Player 指令静默丢弃，G/M 代码回 ``!!``（M999 例外：清 HALT 并提示 HOME），
+      ``$X`` 解锁回 ``[Caution: Unlocked]``；
+    - ATC 夹爪（M490.0/.1/.2）按固件原文应答（``ATC clamped!``/``Already clamped!``/
+      ``ATC loosed!``/``check ATC motor beginning......``），维护夹爪三态；
     - ``ls`` 把多条目录项（\\r\\n 结尾）攒进同一个 0x83 帧，``rm``/``mv``/``mkdir`` 以
       0x84/0x85 结束而原因走 0x90；``wlan`` 只有带 ``-e`` 才回 0x84 结束帧；
+    - 传输槽独占：传输期间再来 ``download``/``upload`` 回 ``Other client is currently
+      uploading/downloading files. Please try again later.``；
     - 文件传输用 0xB1(MD5)↔0xB2(摘要) 握手，数据帧序号从 1 开始，下载帧长由设备决定。
-    规约 V0.16 里 1.0.9 固件未实现的指令（sn-get、sys-time、0xB7 查询等）按规约应答。
+    规约 V0.16 里旧固件未实现的指令（sn-get、sys-time、0xB7 查询等）按规约应答。
 
-    维护一台虚拟机器的状态机（Idle/Run/Pause/Hold/Alarm）、加工进度与虚拟
-    SD 卡文件系统，响应状态/诊断查询、目录管理（ls/mkdir/rm/mv）、WiFi 配网
-    （wlan）、当前加工文件查询（0xB7）与文件上传/下载（0xB1~0xB6），
-    并跟踪坐标/刀具/主轴/激光/辅助开关等可被 G 代码与 M 代码指令改写的状态，
-    用于无硬件验证帧编解码与测试流程。
+    维护一台虚拟机器的状态机（Idle/Run/Pause/Hold/Alarm）、回零标记、HALT 原因、
+    ATC 夹爪状态、加工进度与虚拟 SD 卡文件系统，响应状态/诊断查询、目录管理
+    （ls/mkdir/rm/mv）、WiFi 配网（wlan）、当前加工文件查询（0xB7）与文件上传/下载
+    （0xB1~0xB6），并跟踪坐标/刀具/主轴/激光/辅助开关等可被 G 代码与 M 代码指令
+    改写的状态，用于无硬件验证帧编解码与测试流程。
     配置项：sn、version、model、factory_code、probe_address、latency_ms、
+    homed（默认已回零；False 时 play/M 系列按固件拒绝）、
     files（虚拟文件 {路径: 文本内容}）、wifi_list（扫描结果文本）。
     """
 
     #: 文件取消帧负载：固件按 ``char buf[] = "ok\\r\\n"`` 的 sizeof 发送，带结尾 NUL
     CAN_PAYLOAD = b"ok\r\n\x00"
 
+    #: HALT（Alarm）下仍放行的指令：M999 清 HALT、$X 解锁（GcodeDispatch 白名单 + SimpleShell）
+    _HALT_ALLOWED = {"M999", "$X"}
+
     def __init__(self, config: dict[str, Any] | None = None):
         """按配置初始化虚拟机器状态、虚拟 SD 卡文件与 WiFi 扫描结果。"""
         config = config or {}
-        self.sn = str(config.get("sn", "Z1SIM0001"))
-        self.version = str(config.get("version", "1.0.7.0.1.4"))
-        self.model = str(config.get("model", "Z1"))
+        self.sn = str(config.get("sn", "A1SSIM0001"))
+        self.version = str(config.get("version", "0.0.13.0.0.9"))
+        self.model = str(config.get("model", "A1S"))
         self.factory_code = int(config.get("factory_code", 4))
         self.probe_address = int(config.get("probe_address", 1085))
         self.latency_ms = max(0, int(config.get("latency_ms", 0)))
+        #: 是否已回零（真实机器上电未回零：play 等加工指令会被固件拒绝并置 HALT）
+        self.homed = bool(config.get("homed", True))
+        #: HALT 原因代码（状态帧 H: 字段；0 = 未停机，13 急停 / 15 未回零，与 Kernel.H 一致）
+        self.halt_reason = 0
+        #: ATC 夹爪三态（固件 ATCHandler 的 UNHOMED/LOOSED/CLAMPED）
+        self.clamp_status = str(config.get("clamp_status", "LOOSED"))
         #: 设备端下载帧长的默认值（固件：串口 128 / WiFi 8192；仿真取 WiFi 值，上位机可在 0xB2 里指定）
         self.download_frame_size = DEFAULT_FRAME_SIZE_WIFI
         self.state = "Idle"
@@ -629,10 +649,14 @@ class CarveraDeviceSim:
         if self.latency_ms:
             time.sleep(self.latency_ms / 1000)
         if self._download is not None or self._upload is not None:
-            # 传输期间固件的普通指令解析不运行（? 也不应答），只有文件帧交给传输状态机
+            # 传输期间固件的普通指令解析不运行（? 也不应答），只有文件帧交给传输状态机；
+            # 此时再来 download/upload 按新代固件回传输槽占用文案
             if frame.type in {PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA,
                               PTYPE_FILE_END, PTYPE_FILE_CAN, PTYPE_FILE_RETRY}:
                 return self._handle_transfer(frame)
+            if frame.text.strip().partition(" ")[0] in {"download", "upload"}:
+                return self._text_response(
+                    "Other client is currently uploading/downloading files. Please try again later.\r\n")
             return []
         if frame.type == PTYPE_CTRL_SINGLE:
             return self._handle_single(frame.payload[:1])
@@ -654,8 +678,9 @@ class CarveraDeviceSim:
             return [CarveraFrame(PTYPE_STATUS_RES, self._status_text().encode())]
         if command == CMD_ESTOP.encode():
             self.state = "Alarm"
+            self.halt_reason = 13  # 急停触发（Kernel.h HALT_REASON）
             self.spindle_rpm = 0.0
-            return [CarveraFrame(PTYPE_NORMAL_INFO, b"ALARM: Abort during cycle\r\n")]
+            return [CarveraFrame(PTYPE_NORMAL_INFO, b"HALTED, M999 or $X to exit HALT state\r\n")]
         if command == CMD_HOLD.encode():
             if self.state in {"Idle", "Run"}:
                 self._hold_from = self.state
@@ -712,22 +737,28 @@ class CarveraDeviceSim:
         if head == "play":
             if self.state in {"Run", "Pause"}:
                 return "Currently printing, abort print first"
+            if not self.homed:
+                # 未回零：固件拒绝并置 HALT（A1S LPC 实测文案；HALT 原因 15 = 未回零）
+                self.state = "Alarm"
+                self.halt_reason = 15
+                return "ERROR:Machine has not been homed,Please home first!"
             if argument not in self.files:
-                return f"File not found: {argument}"
+                return "Error:open file failed[P0]"
             self.state = "Run"
             self.playing_file = argument
             self.spindle_rpm = 10000.0
             self.progress = {"line": 0, "percent": 0, "remaining_s": 600}
-            return [f"Playing {argument}", f"  File size {len(self.files[argument])}"]
+            return ""  # 新一代固件 play 成功时不应答（A1S 镜像里没有 Playing %s 字符串）
         if head == "progress":
             return ""  # 仿真不在加工中回显进度，与固件空闲时一致
         if head == "suspend":
-            if self.state == "Pause":
+            if self.state in {"Pause", "Wait"}:
                 return "Already suspended!"
             if self.state != "Run":
                 return "Can not suspend when not playing file!"
             self.state = "Pause"
-            return "Suspending , waiting for queue to empty..."
+            # 固件先回“排队等清空”，队列清完再回“已暂停”（仿真即时完成，两行一起回）
+            return ["Suspending , waiting for queue to empty...", "Suspended, resume to continue playing"]
         if head == "resume":
             if self.state != "Pause":
                 return "Not suspended"
@@ -739,7 +770,7 @@ class CarveraDeviceSim:
             self.state = "Idle"
             self.spindle_rpm = 0.0
             self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
-            return "Aborted playing or paused file."
+            return "Aborted playing or paused file. "  # 固件原文行尾带一个空格
         if head == "buffer":
             return f"Command buffered: {argument}"
         if head == "M220":
@@ -753,6 +784,16 @@ class CarveraDeviceSim:
     # 坐标设置/点动（G10、G91G0）、归零（$H）、解锁（$X）等 G 代码与 M 代码指令（规约 2.4）
     def _run_gcode(self, head: str, argument: str) -> str:
         """仿真 G 代码与 M 代码指令：改写坐标/刀具/主轴/激光/开关等状态并统一应答。"""
+        if self.state == "Alarm" and head not in self._HALT_ALLOWED:
+            # HALT 下固件只放行白名单（M999/$X）：其余 G/M 代码一律 “!!”（GcodeDispatch.cpp）
+            return "!!"
+        if head == "M999":  # 清 HALT：位置已不可信，提示重新回零（固件原文），随后归零标记失效
+            if self.state == "Alarm":
+                self.state = "Idle"
+                self.halt_reason = 0
+                self.homed = False
+                return ["WARNING: After HALT you should HOME as position is currently unknown", "ok"]
+            return "ok"
         match = re.fullmatch(r"G10L20P0([XYZA])(-?\d+(?:\.\d+)?)", head)
         if match:  # 菜单 X=0 / Set X 等：设置轴工作坐标
             self.wpos[match[1]] = float(match[2])
@@ -770,13 +811,16 @@ class CarveraDeviceSim:
         if head == "$X":  # Unlock：固件只在 HALT 状态下应答 $X，其余时候静默
             if self.state == "Alarm":
                 self.state = "Idle"
+                self.halt_reason = 0
                 return "[Caution: Unlocked]\nok"
             return ""
-        if head == "$H":  # 归零
+        if head == "$H":  # 归零：机械坐标清零并恢复“已回零”标记（HALT 清除走 M999/$X）
             self.mpos = dict.fromkeys(self.mpos, 0.0)
+            self.homed = True
             return "ok"
         if head == "reset":  # 重启 MCU：固件回显后约 3 秒复位，复位期间不应答
             self.state = "Idle"
+            self.halt_reason = 0
             self.spindle_rpm = 0.0
             self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
             return "Rebooting machine in 3 seconds..."
@@ -789,9 +833,30 @@ class CarveraDeviceSim:
             if key:
                 self.aux[key] = 1 if match[1] == "1" else 0
             return "ok"
-        match = re.fullmatch(r"M6T(-?\d+)", head) or re.fullmatch(r"M493\.2T(\d+)", head)
-        if match:  # 换刀（M6T-1 为卸刀）/指定当前刀具号
+        match = re.fullmatch(r"M6T(-?\d+)", head) or re.fullmatch(r"M493\.2T(-?\d+)", head)
+        if match:  # 换刀（M6T-1 为卸刀）/指定当前刀具号（M493.2T-1 = 先标记空刀）
             self.tool_number = int(match[1])
+            return "ok"
+        if head in {"M490.0", "M490.1", "M490.2"}:
+            # ATC 夹爪（固件 ATCHandler 真实文案）：UNHOMED 时先回零夹爪再动作
+            lines: list[str] = []
+            if head == "M490.2":
+                if self.clamp_status == "LOOSED":
+                    lines.append("Already loosed!")
+                else:
+                    self.clamp_status = "LOOSED"
+                    lines.append("ATC loosed!")
+            else:
+                if head == "M490.0" or self.clamp_status == "UNHOMED":
+                    lines += ["check ATC motor beginning......", "check ATC motor."]
+                if head == "M490.1" and self.clamp_status == "CLAMPED":
+                    lines.append("Already clamped!")
+                else:
+                    self.clamp_status = "CLAMPED"
+                    lines.append("ATC clamped!")
+            return [*lines, "ok"]
+        if head in {"M492.1", "M492.2", "M494.1", "M494.2", "M497.1", "M497.2", "M497.3"}:
+            # ATC/校准脚本的辅助序列（挪位检查、探针激光、状态标记）：仿真不改状态，统一 ok
             return "ok"
         if head in {"M321", "M323"}:  # 进入激光模式 / 激光测试模式
             self.laser["mode"] = 1
@@ -1123,7 +1188,7 @@ class CarveraDeviceSim:
             f"|T:{self.tool_number},{self.tlo:.3f}|W:4.13"
             f"|L:{laser['mode']},{laser['on']},{laser['test']},{laser['power']:.1f},{laser['override']:.1f}"
             f"|P:{progress['line']},{progress['percent']},{progress['remaining_s']}"
-            "|A:1|O:-1.351|H:0"
+            "|A:1|O:-1.351|" + f"H:{self.halt_reason}"
             f"|C:1,{self.factory_code},0,1"
             f"|E:0,{self.timelapse_auto},0,1234,5678>\n"
         )

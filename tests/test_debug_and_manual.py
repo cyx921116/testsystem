@@ -564,12 +564,17 @@ def test_debug_stop_is_idempotent_while_stopping(admin: TestClient) -> None:
     time.sleep(0.2)
     first = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
     assert first.status_code == 200, first.text
-    # 第一次 stop 后执行线程大概率还在 sleep 分段里：立即重复 stop 必须幂等受理而不是 409
+    # 直读执行器会话确认「停止中」标志已立起（不受运行收尾竞态影响）
+    session = app_module.executor.debug_sessions.get(run["id"])
+    if session is not None:  # 收尾极快时会话已清进历史，标志断言自然跳过
+        assert session.aborted is True
+    # 立即重复 stop：会话还在时必须幂等受理（200）；已收尾则 409「已结束」也是
+    # 中止生效的合法结果——要防的旧缺陷是「还在运行却 409 不受理」
     second = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
-    assert second.status_code == 200, second.text
-    still = admin.get(f"/api/test-runs/{run['id']}").json()
-    if still["status"] == "RUNNING":  # 极快收尾完成时历史快照没有 aborting 字段，不强求
-        assert still["debug"]["aborting"] is True
+    if second.status_code == 409:
+        assert "已结束" in second.text, f"运行未结束却拒绝 stop：{second.text}"
+    else:
+        assert second.status_code == 200, second.text
     deadline = time.monotonic() + 1.2
     while time.monotonic() < deadline:
         run = admin.get(f"/api/test-runs/{run['id']}").json()

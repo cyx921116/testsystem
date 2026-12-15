@@ -15,9 +15,11 @@ from fastapi.testclient import TestClient
 
 import testsystem.app as app_module
 from testsystem.carvera import (
+    PTYPE_CTRL_MULTI,
     PTYPE_NORMAL_INFO,
     PTYPE_STATUS_RES,
     CarveraDeviceSim,
+    CarveraFrame,
     FrameParser,
     crc16,
     pack_frame,
@@ -167,10 +169,10 @@ def test_request_collect_mode_aggregates_load_frames(device: CarveraProtocol) ->
 
 
 def test_execute_query_operations(device: CarveraProtocol) -> None:
-    assert device.execute("version", {}) == "1.0.7.0.1.4"
-    assert device.execute("sn", {}) == "Z1SIM0001"
+    assert device.execute("version", {}) == "0.0.13.0.0.9"  # A1S 新一代固件版本
+    assert device.execute("sn", {}) == "A1SSIM0001"
     model = device.execute("model_info", {})
-    assert model["model"] == "Z1" and model["probe_address"] == 1085
+    assert model["model"] == "A1S" and model["probe_address"] == 1085
     sys_time = device.execute("sys_time_info", {})
     assert set(sys_time) >= {"first_power_on", "total_power_on", "total_running"}
     with pytest.raises(ProtocolError, match="不支持的 Carvera 操作"):
@@ -237,13 +239,14 @@ def test_io_lock_serializes_concurrent_access(device: CarveraProtocol) -> None:
 
 
 def test_execute_play_and_playing_file(device: CarveraProtocol) -> None:
-    # play/abort 回固件原文（Player.cpp），不是统一的 ok
-    assert device.execute("play", {"path": "/sd/gcodes/demo.nc"}) == "Playing /sd/gcodes/demo.nc"
+    # 新一代固件 play 成功时不应答：驱动靠状态轮询确认加工已开始；abort 仍回固件原文
+    assert device.execute("play", {"path": "/sd/gcodes/demo.nc"}) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     playing = device.execute("playing_file", {})
     assert playing["path"] == "/sd/gcodes/demo.nc"
     assert len(playing["md5"]) == 32
     status = device.execute("status", {})
     assert status["state"] == "Run"
+    # 线上原文行尾带一个空格（固件原样）；帧 text API 去首尾空白，断言按 API 语义
     assert device.execute("abort", {}) == "Aborted playing or paused file."
 
 
@@ -406,6 +409,85 @@ def test_raw_frame_empty_reply_appends_busy_note(device: CarveraProtocol) -> Non
     assert "设备忙" in result["note"] and "Run" in result["note"]
 
 
+def test_escape_commands_pass_busy_guard_while_playing(device: CarveraProtocol) -> None:
+    """加工中 abort/estop/play 不被忙态拦截：固件内联应答它们，恰恰是最需要的中止手段。"""
+    device.execute("play", {"path": "/sd/gcodes/demo.nc"})  # A1S 静默成功，状态转 Run
+    assert device.execute("status", {})["state"] == "Run"
+    assert device.execute("abort", {}) == "Aborted playing or paused file."
+    device.execute("play", {"path": "/sd/gcodes/demo.nc"})
+    device.execute("estop", {})
+    assert device.execute("status", {})["state"] == "Alarm"
+
+
+# ---------- 仿真器 A1S 新一代固件语义（真实应答协议） ----------
+
+
+def test_sim_play_silence_and_homing_gate(device: CarveraProtocol) -> None:
+    """A1S 真实语义：未回零 play 被拒并置 HALT（文案与停机原因同固件）；$X 解锁恢复。"""
+    device.connect()
+    sim = device._io.device
+    sim.homed = False
+    with pytest.raises(ProtocolError, match="Machine has not been homed"):
+        device.execute("play", {"path": "/sd/gcodes/demo.nc"})
+    status = device.execute("status", {})
+    assert status["state"] == "Alarm" and status["halt_reason"] == 15  # 15 = 未回零
+    assert device.execute("unlock", {}) == "ok"
+    assert device.execute("status", {})["state"] == "Idle"
+    # 恢复回零标记后 play 走静默成功路径（回 “加工已开始…” 的状态轮询结论）
+    sim.homed = True
+    assert "加工已开始" in device.execute("play", {"path": "/sd/gcodes/demo.nc"})
+
+
+def test_sim_halt_blocks_gcode_with_bang_bang(device: CarveraProtocol) -> None:
+    """HALT 下 G 代码只回 !!、没有 ok 终帧：驱动超时并被分类为 Alarm 提示；M999 清 HALT。"""
+    device.execute("estop", {})
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    with pytest.raises(ProtocolError, match="!!"):
+        device.request("G91G0X10", timeout_ms=250)
+    assert device.request("M999", timeout_ms=300) == "ok"  # WARNING 行在前，ok 终帧归一返回
+    status = device.execute("status", {})
+    assert status["state"] == "Idle" and status["halt_reason"] == 0
+    assert device._io.device.homed is False  # HALT 后位置未知，固件要求重新回零
+    device.execute("home", {})
+    assert device._io.device.homed is True
+
+
+def test_sim_atc_clamp_state_machine(device: CarveraProtocol) -> None:
+    """M490.x 夹爪三态应答与固件原文一致（A1S ATCHandler）。"""
+    device.connect()
+    sim = device._io.device
+
+    def send(command: str) -> list[str]:
+        return [frame.text for frame in sim.handle(CarveraFrame(PTYPE_CTRL_MULTI, command.encode()))]
+
+    assert send("M490.1") == ["ATC clamped!", "ok"]
+    assert send("M490.1") == ["Already clamped!", "ok"]
+    assert send("M490.2") == ["ATC loosed!", "ok"]
+    assert send("M490.2") == ["Already loosed!", "ok"]
+    sim.clamp_status = "UNHOMED"
+    assert send("M490.1") == ["check ATC motor beginning......", "check ATC motor.", "ATC clamped!", "ok"]
+    assert send("M490.0") == ["check ATC motor beginning......", "check ATC motor.", "ATC clamped!", "ok"]
+
+
+def test_sim_transfer_slot_busy_text(device: CarveraProtocol) -> None:
+    """传输槽独占：传输进行中再来 download 回新代固件的占用文案（不再静默）。"""
+    device.connect()
+    sim = device._io.device
+    sim._upload = {"path": "/sd/gcodes/x.nc", "stage": "md5", "total": 0, "seq": 1, "data": bytearray()}
+    try:
+        text = device.request("download /sd/gcodes/demo.nc", timeout_ms=300)
+        assert "Other client is currently uploading/downloading files" in text
+    finally:
+        sim._upload = None
+
+
+def test_sim_estop_reports_halt_reason(device: CarveraProtocol) -> None:
+    """急停回新一代固件原文并置 HALT 原因 13（急停触发），状态帧 H: 字段带出。"""
+    assert device.execute("estop", {}) == "HALTED, M999 or $X to exit HALT state"
+    status = device.execute("status", {})
+    assert status["state"] == "Alarm" and status["halt_reason"] == 13
+
+
 # ---------- 协议驱动（TCP 假设备，验证真实字节流） ----------
 
 
@@ -448,7 +530,7 @@ def test_tcp_transport_end_to_end(tmp_path) -> None:
     try:
         status = protocol.execute("status", {})
         assert status["state"] == "Idle"
-        assert protocol.execute("version", {}) == "1.0.7.0.1.4"
+        assert protocol.execute("version", {}) == "0.0.13.0.0.9"
         local = tmp_path / "demo.nc"
         result = protocol.execute("download_file", {"path": "/sd/gcodes/demo.nc", "local_path": str(local)})
         assert result["size"] == 17
@@ -599,13 +681,13 @@ def test_execute_probe_margin_leveling_and_goto_operations(device: CarveraProtoc
 
 def test_execute_config_and_run_starts_play(device: CarveraProtocol) -> None:
     # config_and_run 的返回值就是 play 的应答（固件原文）
-    assert device.execute("config_and_run", {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}) == "Playing /sd/gcodes/demo.nc"
+    assert device.execute("config_and_run", {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     assert device.execute("status", {})["state"] == "Run"
     device.execute("abort", {})
     leveling = {"width": 55, "height": 33, "x_points": 5, "y_points": 5, "clearance": 2}
     assert device.execute("config_and_run", {
         "path": "/sd/gcodes/demo.nc", "x": -5, "y": -3, "leveling": True, **leveling,
-    }) == "Playing /sd/gcodes/demo.nc"
+    }) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     assert device.execute("status", {})["state"] == "Run"
     device.execute("abort", {})
     with pytest.raises(ProtocolError, match="path"):
@@ -616,7 +698,7 @@ def test_play_and_config_and_run_with_local_file(device: CarveraProtocol, tmp_pa
     """play/config_and_run 带 local_path：先把本地文件上传到设备目标路径再执行。"""
     local = tmp_path / "local.nc"
     local.write_bytes(b"G21\nG1 X1 F500\n")
-    assert device.execute("play", {"path": "/sd/gcodes/local.nc", "local_path": str(local)}) == "Playing /sd/gcodes/local.nc"
+    assert device.execute("play", {"path": "/sd/gcodes/local.nc", "local_path": str(local)}) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     assert device.execute("status", {})["state"] == "Run"
     assert device.execute("playing_file", {})["path"] == "/sd/gcodes/local.nc"
     device.execute("abort", {})
@@ -627,7 +709,7 @@ def test_play_and_config_and_run_with_local_file(device: CarveraProtocol, tmp_pa
     assert downloaded["md5_ok"] is True
     # config_and_run 同样先传后执行
     local.write_bytes(b"G21\nG0 X0 Y0\n")
-    assert device.execute("config_and_run", {"path": "/sd/gcodes/cr.nc", "local_path": str(local), "x": 0, "y": 0}) == "Playing /sd/gcodes/cr.nc"
+    assert device.execute("config_and_run", {"path": "/sd/gcodes/cr.nc", "local_path": str(local), "x": 0, "y": 0}) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     assert device.execute("status", {})["state"] == "Run"
     device.execute("abort", {})
     # 本地文件不存在时按上传失败报错，不执行加工

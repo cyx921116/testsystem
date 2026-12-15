@@ -926,6 +926,17 @@ class CarveraProtocol(BaseProtocol):
     #: 探测失败也别把长等待拖在超时路径上
     BUSY_PROBE_TIMEOUT_MS = 1500
 
+    #: 忙时也必须放行的指令：状态/诊断是探测手段本身；Player 族（play/abort/suspend/resume/
+    #: goto/buffer/progress/upload/download）与 estop 是“内联应答命令”——固件的串口分发
+    #: 在加工中照样运行，play 会回「Currently printing, abort print first」这类拒绝而不是
+    #: 无应答，abort/estop 恰恰是加工中最需要的中止手段；$X/reset 是解锁与重启的逃生通道。
+    #: 这些指令不参与“未应答拦截”，超时也不进未应答标记（否则一台正在加工的机器会把
+    #: 唯一能停它的命令拦在门外）
+    ALWAYS_ALLOWED = frozenset({
+        CMD_STATUS, "diagnose", CMD_ESTOP, "$X", "M999", "reset",
+        "play", "progress", "abort", "suspend", "resume", "goto", "buffer", "upload", "download",
+    })
+
     #: 固件在特定状态下不应答的指令首词 → 超时错误里附带的提示（避免误判为通讯故障）
     SILENT_HINTS = {
         "play": "play 仅在已回零、未处于 HALT 状态且文件存在时才有应答",
@@ -1112,13 +1123,14 @@ class CarveraProtocol(BaseProtocol):
         self.connect()
         self._drain_stale_frames()
         command = str(data).strip()
-        probe = command in {CMD_STATUS, "diagnose"}
+        # 白名单按首词匹配（ALWAYS_ALLOWED 放的是指令头，多词指令如 “play /sd/x.nc” 取首词判断）
+        head = command.partition(" ")[0]
+        probe = head in self.ALWAYS_ALLOWED
         if not probe:
             self._settle_unacked(command)
         msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
         deadline = time.monotonic() + timeout_ms / 1000
         self._tx(pack_frame(msg_type, command.encode(), self._variant), f"指令 {command}")
-        head = command.partition(" ")[0]
         try:
             if head in self.COLLECT_COMMANDS:
                 return self._collect_load(deadline)
@@ -1135,7 +1147,8 @@ class CarveraProtocol(BaseProtocol):
             if timed_out and hint:
                 raise ProtocolError(f"{exc}（{hint}）") from None
             if timed_out and not probe:
-                # 探测一次状态：设备忙（仍在执行）/Alarm（被忽略）/空闲未应答（可能不支持）分开说
+                # 探测一次状态：设备忙（仍在执行）/Alarm（被忽略）/空闲未应答（可能不支持）分开说。
+                # 逃生命令（abort/estop/$X/reset）超时不做忙闲分类——它们超时就是真的无响应
                 raise self._classify_timeout(exc) from None
             raise
 
