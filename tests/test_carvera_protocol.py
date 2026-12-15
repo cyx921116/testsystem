@@ -292,6 +292,120 @@ def test_protocol_catalog_includes_carvera() -> None:
     assert {"transport", "crc16_variant", "timeout_ms"} <= keys
 
 
+# ---------- 忙态识别：上一条未回 ok 时的下发拦截与超时分级 ----------
+
+
+class _RecordingIO(_ScriptedIO):
+    """记录写入帧的桩传输层：验证“忙时拦截”确实没有把新指令发到线上。"""
+
+    def __init__(self, pending: bytes = b"", replies: list[bytes] | None = None):
+        super().__init__(pending=pending, replies=replies)
+        self.writes: list[bytes] = []
+
+    def write(self, data: bytes) -> None:
+        self.writes.append(data)
+        super().write(data)
+
+
+def _status_frame(protocol: CarveraProtocol, state: str) -> bytes:
+    return pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("<Idle|", f"<{state}|").encode(), protocol._variant)
+
+
+def test_timeout_when_device_busy_reports_busy(device: CarveraProtocol) -> None:
+    """M490.1 这类动作指令超时但设备仍在执行（状态 Run）：报“设备忙”而不是裸超时。
+
+    固件串行处理指令、执行完才回 ok（M490.1 夹刀要等运动队列排空再走行程），
+    超时多数是“还在执行”而非通讯故障；状态帧由固件轮询应答，忙时仍能回答。
+    """
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._io = _ScriptedIO(replies=[b"", _status_frame(device, "Run")])
+    with pytest.raises(ProtocolError, match="设备忙.*状态 Run"):
+        device.request("M490.1", timeout_ms=150)
+    assert device._unacked_command == "M490.1"
+
+
+def test_timeout_when_idle_reports_unanswered(device: CarveraProtocol) -> None:
+    """超时且设备空闲：指令多半被静默丢弃或不受支持，如实说，别让用户等。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._io = _ScriptedIO(replies=[b"", _status_frame(device, "Idle")])
+    with pytest.raises(ProtocolError, match="空闲.*未应答"):
+        device.request("M9999", timeout_ms=150)
+
+
+def test_timeout_when_alarm_reports_halt(device: CarveraProtocol) -> None:
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._io = _ScriptedIO(replies=[b"", _status_frame(device, "Alarm")])
+    with pytest.raises(ProtocolError, match="Alarm/HALT.*解锁"):
+        device.request("M490.1", timeout_ms=150)
+
+
+def test_timeout_with_dead_status_keeps_plain_message(device: CarveraProtocol) -> None:
+    """状态也问不动：真无响应，维持“设备响应超时”，不编造忙闲结论。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 150
+    device.connect()
+    device._io = _ScriptedIO(replies=[b"", b""])
+    with pytest.raises(ProtocolError, match="设备响应超时") as raised:
+        device.request("M490.1", timeout_ms=150)
+    assert "设备忙" not in str(raised.value)
+
+
+def test_unacked_command_blocks_next_send_while_busy(device: CarveraProtocol) -> None:
+    """上一条未回 ok 且设备仍忙：新指令一个字节都不下发（发也得不到应答），明确报“设备忙”。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._unacked_command, device._unacked_since = "M490.1", time.monotonic() - 7
+    io = _RecordingIO(replies=[_status_frame(device, "Run")])
+    device._io = io
+    with pytest.raises(ProtocolError, match="设备忙.*M490.1.*未下发"):
+        device.request("G0X1", timeout_ms=150)
+    assert all(b"G0X1" not in frame for frame in io.writes)
+
+
+def test_unacked_command_cleared_when_alarm_then_asks_unlock(device: CarveraProtocol) -> None:
+    """设备 Alarm 说明上一条已被固件忽略：清掉标记并提示先解锁。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._unacked_command, device._unacked_since = "M490.1", time.monotonic() - 30
+    device._io = _ScriptedIO(replies=[_status_frame(device, "Alarm")])
+    with pytest.raises(ProtocolError, match="解锁"):
+        device.request("G0X1", timeout_ms=150)
+    assert device._unacked_command == ""
+
+
+def test_unacked_command_proceeds_when_idle(device: CarveraProtocol) -> None:
+    """空闲说明上一条已了结（ok 被滞留帧清理或本就无应答）：清标记，新指令照常下发。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._unacked_command, device._unacked_since = "M490.1", time.monotonic() - 30
+    ok_reply = pack_frame(PTYPE_NORMAL_INFO, b"ok", device._variant)
+    device._io = _ScriptedIO(replies=[_status_frame(device, "Idle"), ok_reply])
+    assert device.request("M490.1", timeout_ms=300) == "ok"
+    assert device._unacked_command == ""
+
+
+def test_probe_commands_never_mark_unacked(device: CarveraProtocol) -> None:
+    """? / diagnose 是探测手段本身：超时不进“未应答”标记，也不做忙闲分类。"""
+    device.connect()
+    device._io = _ScriptedIO(replies=[b""])
+    with pytest.raises(ProtocolError, match="设备响应超时"):
+        device.request("?", timeout_ms=150)
+    assert device._unacked_command == ""
+
+
+def test_raw_frame_empty_reply_appends_busy_note(device: CarveraProtocol) -> None:
+    """HEX 帧没有收到任何应答且设备忙：结果附状态判定，前端不再只显示“没有收到应答”。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    frame = pack_frame(0xA2, b"M490.1", device._variant)
+    device._io = _ScriptedIO(replies=[b"", _status_frame(device, "Run")])
+    result = device.execute("raw_frame", {"frame": frame.hex(" ").upper(), "timeout_ms": 150})
+    assert result["received"] == []
+    assert "设备忙" in result["note"] and "Run" in result["note"]
+
+
 # ---------- 协议驱动（TCP 假设备，验证真实字节流） ----------
 
 

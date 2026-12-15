@@ -917,6 +917,15 @@ class CarveraProtocol(BaseProtocol):
     #: 等待设备响应超时的错误文本
     TIMEOUT_MESSAGE = "Carvera 设备响应超时"
 
+    #: 固件按“上一条执行完才回 ok”串行处理指令（GcodeDispatch 内联执行 M 代码，M490.1 这类
+    #: 还要 wait_for_idle 等运动队列排空）——执行期间新指令躺在接收缓冲里得不到任何应答。
+    #: 这些状态说明设备还在执行上一条指令（? 状态帧由固件轮询应答，忙时通常仍能回答）
+    BUSY_STATES = frozenset({"RUN", "HOLD", "SUSPEND", "WAIT", "TOOL", "HOME"})
+
+    #: 判定设备是否仍在执行上一条指令：状态探测的超时（毫秒）。健康链路 ? 应答只要几十毫秒，
+    #: 探测失败也别把长等待拖在超时路径上
+    BUSY_PROBE_TIMEOUT_MS = 1500
+
     #: 固件在特定状态下不应答的指令首词 → 超时错误里附带的提示（避免误判为通讯故障）
     SILENT_HINTS = {
         "play": "play 仅在已回零、未处于 HALT 状态且文件存在时才有应答",
@@ -963,6 +972,10 @@ class CarveraProtocol(BaseProtocol):
         # 一问一答协议：状态轮询与指令执行并发时，响应帧会被并发的等待方互相吞掉
         # （查询指令拿到状态报文）。所有公开 I/O 入口必须经 _io_guard 整段互斥。
         self._io_lock = threading.RLock()
+        # 最近一条超时放弃等待的指令（固件执行完才回 ok，放弃等待 ≠ 设备执行完了）：
+        # 下次下发非探测指令前先查状态——仍忙就拒绝下发，别把新指令打进无应答的黑洞
+        self._unacked_command = ""
+        self._unacked_since = 0.0
 
     #: 无参数的固定指令操作（规约 2.3/2.4/2.7）：操作名 → 下行指令文本
     FIXED_COMMANDS = {
@@ -1024,6 +1037,7 @@ class CarveraProtocol(BaseProtocol):
         self._pending: list[CarveraFrame] = []
         self._dropped_seen = 0
         self._transfer_closed = False
+        self._unacked_command = ""  # 新连接上没有历史未应答指令
         self.connected = True
         endpoint = {
             "simulator": "内置仿真",
@@ -1098,6 +1112,9 @@ class CarveraProtocol(BaseProtocol):
         self.connect()
         self._drain_stale_frames()
         command = str(data).strip()
+        probe = command in {CMD_STATUS, "diagnose"}
+        if not probe:
+            self._settle_unacked(command)
         msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
         deadline = time.monotonic() + timeout_ms / 1000
         self._tx(pack_frame(msg_type, command.encode(), self._variant), f"指令 {command}")
@@ -1109,10 +1126,17 @@ class CarveraProtocol(BaseProtocol):
                 return self._request_gcode(deadline)
             return self._request_text(deadline, command)
         except ProtocolError as exc:
+            timed_out = str(exc).startswith(self.TIMEOUT_MESSAGE)
+            if timed_out and not probe:
+                # 没等到终帧：设备可能还在执行它（固件执行完才回 ok），记下来供下次下发前判定
+                self._unacked_command, self._unacked_since = command, time.monotonic()
             hint = self.SILENT_HINTS.get(head)
             # 固件在特定状态下对个别指令不应答：超时不是通讯故障，把原因带出来
-            if hint and str(exc).startswith(self.TIMEOUT_MESSAGE):
+            if timed_out and hint:
                 raise ProtocolError(f"{exc}（{hint}）") from None
+            if timed_out and not probe:
+                # 探测一次状态：设备忙（仍在执行）/Alarm（被忽略）/空闲未应答（可能不支持）分开说
+                raise self._classify_timeout(exc) from None
             raise
 
     def _request_text(self, deadline: float, command: str) -> Any:
@@ -1206,6 +1230,83 @@ class CarveraProtocol(BaseProtocol):
                 return
             if frame.type == PTYPE_NORMAL_INFO:
                 notes.append(frame.text)
+
+    def _classify_timeout(self, exc: ProtocolError) -> ProtocolError:
+        """指令超时后探测一次状态，把“还在执行”与“真不应答”分开（协议：执行完才回 ok）。
+
+        固件串行处理指令：上一条没执行完，后续指令只能躺在接收缓冲里等——超时多数不是
+        “设备死了”，而是“还在执行”（M490.1 夹刀、$H 回零这类动作要几秒到几分钟）。
+        状态帧由固件轮询应答、忙时通常仍能回答，用它给出可行动的结论；
+        状态也问不动才是真的无响应，维持原“设备响应超时”。
+        """
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=self.BUSY_PROBE_TIMEOUT_MS)
+        except ProtocolError:
+            return exc
+        state = str(status.get("state", "")).strip()
+        upper = state.upper()
+        if upper == "ALARM":
+            reason = status.get("halt_reason")
+            label = self.HALT_REASON_LABELS.get(reason) if isinstance(reason, int) else None
+            detail = f"（{label}，代码 {reason}）" if label else (f"（代码 {reason}）" if reason is not None else "")
+            return ProtocolError(
+                f"{exc}：设备处于 Alarm/HALT 状态{detail}——该指令被固件忽略，先 $X 解锁（未回零时再 $H）"
+            )
+        if upper in self.BUSY_STATES:
+            return ProtocolError(
+                f"{exc}：设备忙，仍在执行该指令（状态 {state}）——固件要等它执行完才回 ok，"
+                "可加大 timeout_ms 继续等待；期间下发的新指令也不会得到应答"
+            )
+        return ProtocolError(
+            f"{exc}：设备在线但空闲（状态 {state or '未知'}）、未应答该指令"
+            "——可能被当前固件静默丢弃或不支持，确认指令与设备状态后再试"
+        )
+
+    def _settle_unacked(self, command: str) -> None:
+        """上一条指令还没等到应答时按协议拦住新下发：固件执行完上一条之前不应答新指令。
+
+        超时放弃等待不代表设备执行完了——上一条已记成“未应答”；本次（非探测）下发前先查
+        状态：仍忙就拒绝（一个字节都不发，避免把新指令打进无应答的黑洞再误报超时）；
+        空闲则视为上一条已结束（它的 ok 已被滞留帧清理掉，或本就无应答），清掉标记照常下发；
+        Alarm 说明上一条已被固件忽略，同样清标记并提示先解锁。
+        """
+        if not self._unacked_command:
+            return
+        pending = self._unacked_command
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=self.BUSY_PROBE_TIMEOUT_MS)
+        except ProtocolError as exc:
+            raise ProtocolError(
+                f"设备无响应：上一条指令 {pending} 尚未回 ok，状态查询也无应答（{exc}）"
+                "——检查串口连接与设备供电，必要时重新连接"
+            ) from None
+        state = str(status.get("state", "")).strip().upper()
+        waited = max(1, int(time.monotonic() - self._unacked_since))
+        if state in self.BUSY_STATES:
+            log_comm("EVT", f"设备忙（状态 {state}），拦截新指令 {command} 不下发")
+            raise ProtocolError(
+                f"设备忙：上一条指令 {pending}（已发出 {waited} 秒）仍在执行（状态 {state}）"
+                f"——固件在它回 ok 之前不应答新指令，{command} 本次未下发；等执行完成后再试"
+            )
+        self._unacked_command = ""
+        if state == "ALARM":
+            raise ProtocolError(
+                f"设备处于 Alarm/HALT 状态：上一条指令 {pending} 已被固件忽略，"
+                "先 $X 解锁（未回零时再 $H）再下发"
+            )
+
+    def _busy_note(self) -> str:
+        """原始帧没有收到任何应答时，附一句状态判定（忙 / Alarm），帮操作员定性。"""
+        try:
+            state = str(self.request(CMD_STATUS, timeout_ms=self.BUSY_PROBE_TIMEOUT_MS).get("state", "")).strip()
+        except ProtocolError:
+            return ""
+        upper = state.upper()
+        if upper in self.BUSY_STATES:
+            return f"设备忙（状态 {state}）：固件在当前动作执行完之前不应答新帧，稍等再试"
+        if upper == "ALARM":
+            return "设备处于 Alarm/HALT 状态：多数指令被固件忽略，先 $X 解锁（未回零时再 $H）"
+        return ""
 
     def send(self, data: Any, encoding: str | None = None, options: dict[str, Any] | None = None) -> None:
         """仅发送不等响应（急停、G 代码流等场景）；options 仅为统一签名，不使用。"""
@@ -1586,9 +1687,10 @@ class CarveraProtocol(BaseProtocol):
         except ValueError as exc:
             raise ProtocolError(f"帧解析失败：{exc}") from exc
         self._drain_stale_frames()
+        self._settle_unacked(frame.text.strip() or "原始帧")
         self._tx(raw, f"原始帧 0x{frame.type:02X} {frame_type_name(frame.type)}")
         received = self._collect_raw_responses(timeout_ms)
-        return {
+        result = {
             "sent": {
                 "type": frame.type,
                 "type_name": frame_type_name(frame.type),
@@ -1599,6 +1701,10 @@ class CarveraProtocol(BaseProtocol):
             "received": [self._raw_frame_entry(item) for item in received],
             "timeout_ms": timeout_ms,
         }
+        note = "" if received else self._busy_note()
+        if note:
+            result["note"] = note
+        return result
 
     @staticmethod
     def _raw_frame_entry(frame: CarveraFrame) -> dict[str, Any]:
@@ -1987,6 +2093,7 @@ class CarveraProtocol(BaseProtocol):
         遇到串口失效时的自动重连）会把串口重新打开，端口实际上没有让出来。
         """
         self._released = True
+        self._unacked_command = ""
         try:
             self.close()
         except Exception:
