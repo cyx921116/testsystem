@@ -423,9 +423,10 @@ export async function bootstrap() {
   if (typeof window !== "undefined") {
     window.addEventListener("pagehide", release);
   }
-  // 从手动控制/设备诊断离开到其他页面时释放连接；两页互切不断开（路由记录没有 name，按 path 判断）
+  // 从设备操控离开到其他页面时释放连接（手动控制/设备诊断/机器配置已合并为一页的三个标签，
+  // 页内切换不走路由，连接自然保持；路由记录没有 name，按 path 判断）
   router.afterEach((to, from) => {
-    const shared = new Set(["/manual", "/diagnostics"]);
+    const shared = new Set(["/device"]);
     if (shared.has(from.path) && !shared.has(to.path)) release();
   });
   await Promise.all([loadSavedDefaults(), loadPorts(), restoreConnection()]);
