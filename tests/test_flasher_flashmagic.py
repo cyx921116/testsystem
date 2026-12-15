@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -91,6 +92,39 @@ class FakeStream:
             for elapsed in self.heartbeats:
                 on_heartbeat(elapsed)
         return self.returncode, self.output, self.timed_out, 0.25
+
+
+#: 真机写中途丢通讯的 fm.exe 输出：先回显执行到哪一步，再给原因行
+FM_COMM_LOSS = (
+    "STATUS: Connecting to LPC1768 on COM3 at 57600...\n"
+    "STATUS: Programming 0x00059400...\n"
+    "ERROR: Executing '--program=\"C:/fw/bench.hex\"'\n"
+    "ERROR: Unable to communicate. (transmit/receive)\n"
+)
+
+
+class RetryStream(FakeStream):
+    """按次序回放多次尝试的（返回码, 输出）：通讯中断自动重试用。
+
+    调用次数超出回放清单直接报错——防止重试逻辑失控时测试静默通过。
+    """
+
+    def __init__(self, attempts: list[tuple[int, str]]):
+        super().__init__()
+        self.attempts = list(attempts)
+
+    def __call__(self, command: str, timeout_s: float, cwd: str, on_line=None, on_heartbeat=None):
+        if "--read=" in command:
+            return super().__call__(command, timeout_s, cwd, on_line, on_heartbeat)
+        assert self.attempts, "fm.exe 调用次数超出回放清单"
+        returncode, output = self.attempts.pop(0)
+        self.calls.append(command)
+        self.cwds.append(cwd)
+        self.timeouts.append(timeout_s)
+        for line in output.splitlines(keepends=True):
+            if on_line:
+                on_line(line)
+        return returncode, output, False, 0.25
 
 
 def test_command_line_construction(fm_exe):
@@ -334,6 +368,55 @@ def test_timeout(firmware_repo, fm_exe, monkeypatch):
     with pytest.raises(FlashError, match="超时.*timeout_ms"):
         flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
     assert fake.timeouts == [1.0]  # timeout_ms 换算成秒传给流式执行器
+    assert len(fake.calls) == 1  # 超时不重试：工具/驱动挂死重试只会白等同样的时间
+
+
+def test_transient_comm_loss_retries_then_succeeds(firmware_repo, fm_exe, monkeypatch):
+    """写中途丢通讯（Unable to communicate）自动重试：第二次成功则任务照常成功。"""
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    fake = RetryStream([(1, FM_COMM_LOSS), (0, FM_OK)])
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    ticks: list[tuple[int, str]] = []
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}},
+                           on_progress=lambda percent, message: ticks.append((percent, message)))
+    assert result["ok"] is True
+    assert len(fake.calls) == 2
+    assert result["details"]["attempts"] == 2
+    labels = " ".join(message for _, message in ticks)
+    assert "自动重试" in labels
+
+
+def test_transient_comm_loss_exhausts_retries(firmware_repo, fm_exe, monkeypatch):
+    """重试次数用完仍丢通讯：失败消息带尝试次数，摘要取原因行而不是命令回显。"""
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    fake = RetryStream([(1, FM_COMM_LOSS), (1, FM_COMM_LOSS)])
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3", "retries": 1})
+    with pytest.raises(FlashError, match=r"已自动重试 1 次仍失败.*Unable to communicate"):
+        flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert len(fake.calls) == 2
+
+
+def test_timeout_clamped_to_sane_ceiling(firmware_repo, fm_exe, monkeypatch):
+    """通道把 timeout_ms 填成天文数字（如 80000000）也兜得住：有效超时收敛到上限内，
+    别让一个写死的 fm.exe 占着串口过夜（卡死兜底与看门狗不能一起失效）。"""
+    fake = FakeStream(timed_out=True)
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3",
+                                 "timeout_ms": 80_000_000})
+    with pytest.raises(FlashError, match="超时"):
+        flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert fake.timeouts == [1800.0]  # 小固件估算值取 300s 下限 → 上限 30 分钟
+
+
+def test_default_timeout_scales_with_firmware_size(firmware_repo, fm_exe, monkeypatch):
+    """默认超时按固件大小估算：小固件保底 300s，~500KB 应用按烧录+校验各一遍放大。"""
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    assert flasher._default_timeout_ms(firmware_repo) == 300_000  # 小固件走 300s 下限
+    monkeypatch.setattr(flashmagic, "firmware_address_range", lambda _path: (0x4000, 0x81000))
+    total_bytes = 0x81000 - 0x4000 + 1
+    assert flasher._default_timeout_ms(firmware_repo) == 240_000 + total_bytes * 2 * 1000 // 1024
 
 
 def test_os_error_wrapped(firmware_repo, fm_exe, monkeypatch):
@@ -406,13 +489,24 @@ def test_probe_reports_missing_port(fm_exe, monkeypatch):
     assert probe["ok"] is False and "COM3" in probe["message"] and "COM5" in probe["message"]
 
 
+def test_probe_warns_when_gui_running(fm_exe, monkeypatch):
+    """Flash Magic 图形界面挂着串口会让命令行烧录一口都打不开：probe 阶段就提醒先关掉。"""
+    monkeypatch.setattr(flashmagic, "_gui_running", lambda: True)
+    probe = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"}).probe()
+    assert probe["ok"] is True and "图形界面" in probe["message"] and "先关闭" in probe["message"]
+    monkeypatch.setattr(flashmagic, "_gui_running", lambda: False)
+    probe = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"}).probe()
+    assert "图形界面" not in probe["message"]
+
+
 def test_failed_to_open_hint(firmware_repo, fm_exe, monkeypatch):
-    """端口存在但打不开（被占用）：错误信息补一句“多半被其他程序占用”。"""
+    """端口存在但打不开（被占用）：错误信息补一句“多半被其他程序占用”；占用不重试。"""
     fake = FakeStream(returncode=1, output="ERROR: Unable to communicate. Failed to open COM3")
     monkeypatch.setattr(flashmagic, "_run_streaming", fake)
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
     with pytest.raises(FlashError, match="Failed to open COM3.*占用"):
         flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert len(fake.calls) == 1  # 占用不会因为重试消失，不白跑
 
 
 def test_failure_summary_skips_banner():
@@ -427,6 +521,14 @@ def test_failure_summary_skips_banner():
     )
     detail, hint = flashmagic._failure_summary(output)
     assert "autobaud" in detail and "http" not in detail
+
+
+def test_failure_summary_prefers_reason_over_command_echo():
+    """写中途丢通讯时先回显命令再给原因：摘要取原因行，别让操作员对着回显排错。"""
+    detail, hint = flashmagic._failure_summary(FM_COMM_LOSS)
+    assert "Unable to communicate" in detail
+    assert "Executing" not in detail
+    assert "失去通讯" in hint
     assert "ISP" in hint
     # 没有 ERROR 行时取最后一条有意义输出，不返回横幅
     detail, hint = flashmagic._failure_summary("FlashMagic\nARM7 UART Driver 5.06\nSTATUS: x\nboom happened")

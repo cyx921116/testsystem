@@ -17,10 +17,11 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import threading
 import time
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..comm_resources import serial_resource_key
 from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
@@ -76,6 +77,53 @@ def _is_port_open_error(text: str) -> bool:
     return any(marker.lower() in lowered for marker in _PORT_OPEN_ERROR_MARKERS)
 
 
+#: 乐鑫原生 USB 的 VID：USB-Serial/JTAG（下载模式）与固件里的 USB-CDC（运行模式）
+#: 是两个 USB 设备实例，Windows 各分一个端口号——芯片一切换模式端口就换
+#: （真机实测 COM18↔COM27↔COM28），操作员对着旧口提交只会白等一轮重试。
+#: 端口自动跟随只认这个 VID，避免误抓台架上别的串口设备（FTDI/CP210x/CH340）。
+ESP_NATIVE_USB_VID = 0x303A
+
+
+class _SilenceHeartbeat:
+    """烧录长阶段的心跳：静默超过间隔就按最后阶段名续播“已 N 秒”。
+
+    esptool 的整片擦除、单块扇区擦除、MD5 回读都是一次阻塞调用一停几十秒，
+    界面上只剩“N 秒没有新进度”的脉冲，看着像超时；后台线程用最后一次真实
+    进度的阶段名续播，进度数值不倒退。真实进度一旦更新就从零重新计时。
+    广播上限 150 秒：超过就闭嘴，把“真卡死”留给任务看门狗（默认 180 秒）兜底。
+    """
+
+    _MAX_BROADCAST_SECONDS = 150.0
+
+    def __init__(self, emit: Callable[[int, str], None], interval: float = 2.0):
+        self._emit = emit
+        self._interval = interval
+        self._percent = 0
+        self._label = ""
+        self._last_at = time.monotonic()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def update(self, percent: int, message: str) -> None:
+        """真实进度：记下阶段名并重置静默计时。"""
+        self._percent, self._label = percent, message
+        self._last_at = time.monotonic()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            silent = time.monotonic() - self._last_at
+            if silent < self._interval or silent > self._MAX_BROADCAST_SECONDS:
+                continue  # 刚有真实进度不插嘴；广播太久闭嘴，卡死交给看门狗
+            self._emit(self._percent, f"{self._label} · 已 {max(1, int(silent))} 秒")
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5.0)
+
+
 class EsptoolFlasher(BaseFlasher):
     """乐鑫 ESP32 系列串口烧录：esptool 库连接、擦除、压缩写入、MD5 回读校验、硬复位。
 
@@ -90,12 +138,20 @@ class EsptoolFlasher(BaseFlasher):
     serial_port_key = "port"
 
     def probe(self) -> dict[str, Any]:
-        """检查 esptool 已安装且串口号已配置。"""
+        """检查 esptool 已安装、串口号已配置且在位。"""
         if importlib.util.find_spec("esptool") is None:
             return {"ok": False, "message": "缺少 esptool，请执行 uv sync --extra hardware"}
-        if not str(self.config.get("port") or "").strip():
+        port = str(self.config.get("port") or "").strip()
+        if not port:
             return {"ok": False, "message": "未配置串口号（port）"}
-        return {"ok": True, "message": f"esptool 可用（串口 {self.config['port']} @ {self.config.get('baudrate', 921600)}）"}
+        if not self._port_exists(port):
+            candidates = self._esp_native_ports()
+            hint = ""
+            if len(candidates) == 1:
+                hint = (f"；检测到乐鑫原生串口 {candidates[0]}——ESP32-S3 在运行/下载模式间切换"
+                        "端口号会变，可在烧录台选它")
+            return {"ok": False, "message": f"串口 {port} 不存在（当前可用：{self._port_list_text() or '无'}）{hint}"}
+        return {"ok": True, "message": f"esptool 可用（串口 {port} @ {self.config.get('baudrate', 921600)}）"}
 
     def resource_keys(self) -> list[str]:
         """烧录期间独占该串口（与生产测试、手动控制互斥）。"""
@@ -147,18 +203,56 @@ class EsptoolFlasher(BaseFlasher):
             retries = 1
         return 1 + max(0, min(retries, 5))
 
-    def _connect(self, detect_chip: Any, tick: Any) -> Any:
-        """连接芯片；串口暂时打不开（设备重枚举/驱动没就绪）时等一会儿再试。
+    def _esp_native_ports(self) -> list[str]:
+        """当前系统里乐鑫原生 USB 串口（VID 303A）；枚举失败返回空。"""
+        try:
+            from serial.tools import list_ports
+        except ImportError:
+            return []
+        return [item.device for item in list_ports.comports() if item.vid == ESP_NATIVE_USB_VID]
 
-        detect_chip 在打开串口阶段抛的 SerialException 没有日志可看，单独在这里
-        按“端口打不开”识别并重试；其他连接失败（如芯片不在下载模式）原样抛出。
+    def _port_list_text(self) -> str:
+        """当前在位的全部串口名（错误消息里给操作员指路）；枚举失败返回空串。"""
+        try:
+            from serial.tools import list_ports
+        except ImportError:
+            return ""
+        return "、".join(item.device for item in list_ports.comports())
+
+    def _pick_port(self, configured: str) -> tuple[str, str]:
+        """选本次连接用的串口，返回（串口, 说明）。
+
+        配置口在位直接用；不在位且系统里恰好有一个乐鑫原生口时自动跟随——
+        ESP32-S3 在运行/下载模式间切换会换端口号，对着旧口提交只会白等。
+        候选不唯一就不猜（怕误烧到别的板子），交回可读错误让操作员自己选。
         """
-        port = str(self.config.get("port"))
+        if self._port_exists(configured):
+            return configured, ""
+        candidates = self._esp_native_ports()
+        if len(candidates) == 1 and candidates[0] != configured:
+            return candidates[0], f"配置的 {configured} 不在位，自动改用乐鑫串口 {candidates[0]}"
+        return configured, ""
+
+    def _connect(self, detect_chip: Any, tick: Any) -> tuple[Any, str]:
+        """连接芯片，返回（esp, 端口说明）；串口暂时打不开时等一会儿再试。
+
+        每轮重连前重新选口：设备掉线重枚举后可能换端口号（乐鑫原生 USB 尤其
+        如此）。detect_chip 在打开串口阶段抛的 SerialException 没有日志可看，
+        单独在这里按“端口打不开”识别并重试；其他连接失败（如芯片不在下载
+        模式）原样抛出。
+        """
+        configured = str(self.config.get("port"))
         baud = int(self.config.get("baudrate", 921600))
         connect_mode = str(self.config.get("connect_mode", "default_reset"))
+        note = ""
+        port = configured
         for attempt in range(1, self.CONNECT_ATTEMPTS + 1):
+            port, picked_note = self._pick_port(configured)
+            if picked_note and picked_note != note:
+                note = picked_note
+                tick(5, f"{note}（重连 {attempt}/{self.CONNECT_ATTEMPTS}）")
             try:
-                return detect_chip(port, baud=baud, connect_mode=connect_mode)
+                return detect_chip(port, baud=baud, connect_mode=connect_mode), note
             except Exception as exc:
                 text = str(exc).strip() or type(exc).__name__
                 if not _is_port_open_error(text):
@@ -166,19 +260,34 @@ class EsptoolFlasher(BaseFlasher):
                 if attempt >= self.CONNECT_ATTEMPTS:
                     raise FlashError(
                         f"串口 {port} 打不开：{text}"
-                        "（已等待设备重新枚举仍失败：确认串口没被其他程序占用、"
-                        "供电充足（USB 口/线缆），或改用 UART 烧录）",
+                        f"（已等待设备重新枚举仍失败；当前在位串口：{self._port_list_text() or '无'}）"
+                        "——ESP32-S3 原生 USB 在运行/下载模式下端口号会变，请在烧录台重新选择；"
+                        "确认供电充足（USB 口/线缆），或改用 UART 烧录",
                         details={"error": text},
                     ) from exc
                 delay = self.CONNECT_RETRY_DELAYS[min(attempt - 1, len(self.CONNECT_RETRY_DELAYS) - 1)]
                 tick(5, f"串口 {port} 暂时不可用，等待设备恢复（{attempt + 1}/{self.CONNECT_ATTEMPTS}）")
-                self._wait_port_back(port, delay)
+                self._settle_before_reconnect(port, delay)
         raise FlashError(f"串口 {port} 打不开")  # 循环必然 return/raise，兜底
 
+    def _settle_before_reconnect(self, port: str, delay_s: float) -> None:
+        """重连前先真睡满间隔：枚举得到串口 ≠ 驱动能打开。
+
+        Windows 的 ERROR_GEN_FAILURE(31)“设备没有发挥作用”/ERROR_BAD_COMMAND(22)
+        在驱动就绪前会持续几秒，而期间端口一直出现在设备列表里——只按“等设备
+        重新出现”等待会立刻返回，4 次重试一次不歇连环撞墙（真机实测 4 秒就报
+        “已等待设备重新枚举仍失败”）。策略：固定睡满 delay_s；若期间设备真掉线
+        （列表里没了），再等它重新枚举回来。
+        """
+        time.sleep(delay_s)
+        if not self._port_exists(port):
+            self._wait_port_back(port, delay_s)
+
     def _wait_port_back(self, port: str, timeout_s: float) -> None:
-        """等串口重新出现在系统里（USB 掉线/重枚举最长 timeout_s 秒）再重试。
+        """等串口重新出现在系统里（USB 掉线/重枚举最长 timeout_s 秒）再返回。
 
         掉线后马上重连只会再吃一个 FileNotFoundError；设备重新枚举通常要几秒。
+        只处理“设备消失”的场景：设备在位但打不开的等待由 _settle_before_reconnect 负责。
         """
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
@@ -219,14 +328,25 @@ class EsptoolFlasher(BaseFlasher):
         except ImportError as exc:
             raise FlashError("缺少 esptool，请执行 uv sync --extra hardware") from exc
 
-        def tick(percent: int, message: str) -> None:
+        def emit(percent: int, message: str) -> None:
             BaseFlasher._tick(on_progress, percent, message)
 
+        # 心跳：整片擦除/单块扇区擦除/MD5 一停几十秒，按最后阶段名续播“已 N 秒”，
+        # 别让界面只剩“N 秒没有新进度”的脉冲（看着像超时）
+        beat = _SilenceHeartbeat(emit)
+
+        def tick(percent: int, message: str) -> None:
+            beat.update(percent, message)
+            emit(percent, message)
+
+        beat.start()
         try:
             with contextlib.redirect_stdout(log):
                 tick(5, "连接芯片")
-                esp = self._connect(detect_chip, tick)
+                esp, port_note = self._connect(detect_chip, tick)
                 details: dict[str, Any] = {"chip": esp.CHIP_NAME, "stub": not no_stub}
+                if port_note:
+                    details["port_note"] = port_note
                 if not no_stub:
                     esp = esp.run_stub()
                 tick(10, f"已连接 {esp.CHIP_NAME}")
@@ -293,7 +413,7 @@ class EsptoolFlasher(BaseFlasher):
                             esp._port.close()
                         except Exception:
                             pass
-                        esp = self._connect(detect_chip, tick)
+                        esp, _port_note = self._connect(detect_chip, tick)
                         if not no_stub:
                             esp = esp.run_stub()
                 else:
@@ -311,6 +431,8 @@ class EsptoolFlasher(BaseFlasher):
                 message = f"esptool 烧录完成：{firmware['name']} v{firmware['version']}"
                 if "finish_error" in details:
                     message += "（结束响应丢失，已回读校验通过）"
+                if port_note:
+                    message += f"（{port_note}）"
                 details["verified"] = False
                 if options["verify"]:
                     # esptool 的 MD5 超时按 8 秒/MB 计：播报预期时长，进度条停住是正常的
@@ -365,6 +487,7 @@ class EsptoolFlasher(BaseFlasher):
                 failure_details["log_file"] = save_flash_log(raw, firmware["name"], self.name)
             raise FlashError(f"esptool 烧录失败（{type(exc).__name__}）：{detail}", details=failure_details) from exc
         finally:
+            beat.stop()
             if esp is not None:
                 try:
                     esp._port.close()

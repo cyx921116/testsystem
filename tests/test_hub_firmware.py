@@ -95,6 +95,41 @@ def test_firmware_registration_requires_file_and_complete_metadata(tmp_path):
     assert db.one("SELECT COUNT(*) AS n FROM changes")["n"] == 1
 
 
+def test_firmware_version_cannot_be_reused_for_different_content(tmp_path):
+    """版本号唯一：同名同版本号已被另一份内容占用时拒绝（409），事务回滚不留变更日志。"""
+    db, app = make_hub(tmp_path)
+    ctx = app.state.context
+    sha1, size1 = ctx.firmware.save_stream(io.BytesIO(FIRMWARE_BYTES))
+    sha2, size2 = ctx.firmware.save_stream(io.BytesIO(FIRMWARE_BYTES + b"\x00"))
+    first = ctx.apply(db, "firmware", "a.hex", payload={"version": "1.0", "size": size1, "sha256": sha1})
+    changes_before = db.one("SELECT COUNT(*) AS n FROM changes")["n"]
+
+    with pytest.raises(HTTPException) as clash:
+        ctx.apply(
+            db, "firmware", "a.hex",
+            payload={"version": "1.0", "size": size2, "sha256": sha2},
+            base_revision=int(first["revision"]),
+        )
+    assert clash.value.status_code == 409 and "版本号已存在" in str(clash.value.detail)
+    assert db.one("SELECT COUNT(*) AS n FROM changes")["n"] == changes_before
+    assert db.one("SELECT COUNT(*) AS n FROM firmware WHERE name = 'a.hex' AND deleted_at IS NULL")["n"] == 1
+
+    # 同内容改版本号不能撞上已占用的版本；换新版本号正常新增
+    second = ctx.apply(
+        db, "firmware", "a.hex",
+        payload={"version": "1.1", "size": size2, "sha256": sha2},
+        base_revision=int(first["revision"]),
+    )
+    with pytest.raises(HTTPException) as relabel:
+        ctx.apply(
+            db, "firmware", "a.hex",
+            payload={"version": "1.1", "size": size1, "sha256": sha1},
+            base_revision=int(second["revision"]),
+        )
+    assert relabel.value.status_code == 409
+    assert db.one("SELECT COUNT(*) AS n FROM firmware WHERE name = 'a.hex' AND deleted_at IS NULL")["n"] == 2
+
+
 # ---------- 流程校验与分发 ----------
 
 

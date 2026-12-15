@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import time
 import types
 from typing import Any
 
@@ -217,20 +218,28 @@ def test_retries_zero_disables_retry(firmware_repo, monkeypatch):
     assert len([call for call in esp.calls if call[0] == "detect"]) == 1
 
 
-def install_fake_time(monkeypatch) -> None:
-    """可手动推进的 time 替身：让连接重试的等待立即走完，测试不真睡觉。"""
+def install_fake_time(monkeypatch):
+    """可手动推进的 time 替身：让连接重试的等待立即走完，测试不真睡觉。
+
+    返回替身实例：``.now`` 是已推进到的时刻，``.sleeps`` 记录每次 sleep 的时长——
+    断言“重试前真的等了”用它。
+    """
 
     class _FakeTime:
         def __init__(self) -> None:
             self.now = 0.0
+            self.sleeps: list[float] = []
 
         def monotonic(self) -> float:
             return self.now
 
         def sleep(self, seconds: float) -> None:
+            self.sleeps.append(seconds)
             self.now += seconds
 
-    monkeypatch.setattr("testsystem.flashers.esp.time", _FakeTime())
+    fake = _FakeTime()
+    monkeypatch.setattr("testsystem.flashers.esp.time", fake)
+    return fake
 
 
 def test_connect_retries_transient_port_error(firmware_repo, monkeypatch):
@@ -271,6 +280,51 @@ def test_connect_port_error_exhausted_readable(firmware_repo, monkeypatch):
         flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
 
 
+#: 真机 2026-12-14 实测的失败输出：ERROR_GEN_FAILURE(31) 期间端口一直在列表里，
+#: 只是驱动还没就绪（连开三次全秒败，修复前重试一次没歇、4.2 秒就放弃）
+ERR_GEN_FAILURE = RuntimeError(
+    "Cannot configure port, something went wrong. Original message: "
+    "PermissionError(13, '连到系统上的设备没有发挥作用。', None, 31)"
+)
+
+
+def test_connect_error31_with_port_present_still_waits(firmware_repo, monkeypatch):
+    """端口在位但驱动没就绪（ERROR_GEN_FAILURE 31）：重试前也必须真睡满间隔。
+
+    修复前只按“等设备重新出现”等待——端口一直在列表里就秒回，4 次连接重试
+    一次不歇连环撞墙。现在固定真睡 2/4/6 秒再重试，驱动就绪后第二次就连上。
+    """
+    esp = FakeEsp(firmware_repo)
+    install_fake_esptool(monkeypatch, [ERR_GEN_FAILURE, esp])
+    fake_time = install_fake_time(monkeypatch)
+    flasher = EsptoolFlasher({"port": "COM5", "retries": 0})
+    monkeypatch.setattr(flasher, "_port_exists", lambda _port: True)  # 设备一直在位
+
+    result = flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
+
+    assert result["ok"] is True
+    assert fake_time.now >= 2.0  # 第一次重试前真等了 2 秒（修复前是 0）
+    assert fake_time.sleeps[0] == 2.0
+
+
+def test_flash_full_retry_recovers_after_connect_exhausted(firmware_repo, monkeypatch):
+    """连接等满一轮仍失败时，整包重试再来一轮：驱动在轮次间隔里恢复即成功。"""
+    esp = FakeEsp(firmware_repo)
+    install_fake_esptool(monkeypatch, [ERR_GEN_FAILURE, ERR_GEN_FAILURE,
+                                       ERR_GEN_FAILURE, ERR_GEN_FAILURE, esp])
+    fake_time = install_fake_time(monkeypatch)
+    flasher = EsptoolFlasher({"port": "COM5", "retries": 1})
+    monkeypatch.setattr(flasher, "_port_exists", lambda _port: True)
+
+    result = flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
+
+    assert result["ok"] is True
+    # 异常项不进 esp.calls：成功那次（第一轮 4 次失败连接 + 整包重试后的第 5 次）记录 1 条
+    detects = [call for call in esp.calls if call[0] == "detect"]
+    assert detects == [("detect", "COM5", 921600, "default_reset")]
+    assert fake_time.now >= 12.0  # 重试前真的在等驱动恢复（2+4+6 秒）
+
+
 def test_full_image_skips_chip_erase(tmp_path, monkeypatch, firmware_repo):
     """镜像覆盖整片时不再先整片擦除：写入命令按扇区擦即可（整片擦会把 USB 拉掉线）。"""
     # firmware_repo 只为把数据目录指到临时目录（登记固件会写仓库清单，不能写进仓库自己的 data/）
@@ -286,6 +340,75 @@ def test_full_image_skips_chip_erase(tmp_path, monkeypatch, firmware_repo):
     assert result["ok"] is True
     assert "erase_flash" not in esp.calls
     assert "defl_finish" in esp.calls
+
+
+def test_flash_auto_follows_esp_native_port(firmware_repo, monkeypatch):
+    """配置的串口不在位、系统里恰好一个乐鑫原生口：自动跟随新端口号完成烧录。
+
+    ESP32-S3 在运行/下载模式间切换会重枚举换端口号（真机 COM18↔COM27↔COM28），
+    操作员对着旧口提交不该白等一轮重试。
+    """
+    esp = FakeEsp(firmware_repo)
+    install_fake_esptool(monkeypatch, esp)
+    flasher = EsptoolFlasher({"port": "COM28", "retries": 0})
+
+    monkeypatch.setattr(flasher, "_port_exists", lambda port: port == "COM29")
+    monkeypatch.setattr(flasher, "_esp_native_ports", lambda: ["COM29"])
+
+    result = flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
+
+    assert result["ok"] is True
+    assert esp.calls[0] == ("detect", "COM29", 921600, "default_reset")  # 用跟随到的口连接
+    assert "自动改用" in result["message"] and "COM29" in result["message"]
+    assert result["details"]["port_note"].endswith("COM29")
+
+
+def test_port_missing_lists_available_ports(firmware_repo, monkeypatch):
+    """口不在位且没有唯一乐鑫口可跟随：报可读错误并列出当前在位串口。"""
+    err = RuntimeError(
+        "could not open port 'COM28': FileNotFoundError(2, '系统找不到指定的文件。', None, 2)"
+    )
+    install_fake_esptool(monkeypatch, [err, err, err, err])
+    install_fake_time(monkeypatch)
+    flasher = EsptoolFlasher({"port": "COM28", "retries": 0})
+    monkeypatch.setattr(flasher, "_port_exists", lambda _port: False)
+    monkeypatch.setattr(flasher, "_esp_native_ports", lambda: [])
+    monkeypatch.setattr(flasher, "_port_list_text", lambda: "COM21、COM23")
+
+    with pytest.raises(FlashError, match=r"串口 COM28 打不开.*当前在位串口：COM21、COM23"):
+        flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
+
+
+def test_probe_hints_esp_native_port_when_configured_missing(firmware_repo, monkeypatch):
+    """probe 阶段就告诉操作员：配置的口不在位，但检测到乐鑫原生口（换模式换号了）。"""
+    flasher = EsptoolFlasher({"port": "COM28"})
+    monkeypatch.setattr(flasher, "_port_exists", lambda port: port != "COM28")
+    monkeypatch.setattr(flasher, "_esp_native_ports", lambda: ["COM29"])
+    monkeypatch.setattr(flasher, "_port_list_text", lambda: "COM21、COM29")
+
+    probe = flasher.probe()
+
+    assert probe["ok"] is False
+    assert "COM28 不存在" in probe["message"] and "COM21、COM29" in probe["message"]
+    assert "乐鑫原生串口 COM29" in probe["message"]
+
+
+def test_silence_heartbeat_broadcasts_last_stage():
+    """长阻塞静默期：心跳按最后阶段名续播“已 N 秒”，进度数值不倒退。"""
+    from testsystem.flashers.esp import _SilenceHeartbeat
+
+    ticks: list[tuple[int, str]] = []
+    beat = _SilenceHeartbeat(lambda percent, message: ticks.append((percent, message)), interval=0.05)
+    beat.update(88, "MD5 回读校验中")
+    beat.start()
+    try:
+        time.sleep(0.4)
+    finally:
+        beat.stop()
+
+    assert ticks, "静默期没有任何播报"
+    assert all(percent == 88 for percent, _ in ticks)  # 进度数值不倒退
+    assert all("MD5 回读校验中" in message and "已" in message for _, message in ticks)
 
 
 def test_transient_detection_uses_original_error_text():

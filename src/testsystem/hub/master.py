@@ -546,10 +546,24 @@ def _upsert_firmware(connection: Any, key: str, data: dict[str, Any], revision: 
 
     内容与当前版本不同 = 新增一个版本行并把它设为当前（同名旧的 live 行让位，文件保留）；
     内容相同 = 只改当前行登记的元信息（版本号/产品/部件/描述），不另增历史。
+    版本号唯一：同名固件的同一版本号已被另一份内容占用时拒绝（409），
+    防止终端按 名称@版本 钉住的引用随时间悄悄指向不同内容。
     ``set_active=False`` 时新行只入库不动当前指针——不过该固件名一个 live 行都没有时
     （首次发布、整名删除后重发）新行仍然是当前版本。
     """
     now = utc_now()
+    version_text = str(data["version"]).strip()
+    clash = connection.execute(
+        "SELECT sha256 FROM firmware WHERE name = ? AND version = ? AND sha256 != ? AND deleted_at IS NULL LIMIT 1",
+        (key, version_text, str(data["sha256"])),
+    ).fetchone()
+    if clash is not None:
+        raise HTTPException(
+            409,
+            f"版本号已存在：{key} 的 v{version_text} 已登记过另一份内容"
+            f"（SHA-256 {str(clash['sha256'])[:12]}…）。"
+            "同一固件的版本号不能复用，请改用新版本号；确要替换内容请先删除该版本再上传",
+        )
     set_active = bool(data.get("set_active", True))
     current = connection.execute(
         "SELECT * FROM firmware WHERE name = ? AND deleted_at IS NULL AND active = 1 LIMIT 1", (key,)
