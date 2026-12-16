@@ -974,21 +974,82 @@ def test_confirm_popup_survives_diagnostics_read_failure(admin: TestClient, monk
 
 
 def test_retry_ask_popup_carries_carvera_diagnostics(admin: TestClient) -> None:
-    """失败后「是否重测」弹窗同样带设备诊断快照，操作员据此判断是否重测。"""
+    """失败后「是否重测」弹窗同样带设备诊断快照与测试项选的诊断参数。"""
     carvera_step = {
         **step("check", "失败重测试确认", [
             {"type": "assert", "actual": "A", "operator": "equals", "expected": "B"},
         ]),
         "protocol": "carvera",
         "retry_ask": True,
+        "diagnostic_params": ["monitor:estop"],
     }
     script_id = create_script(admin, v1_script([carvera_step]))
     run = start_run(admin, script_id, "SN-INTER-0018")
     popup = wait_for_interaction(admin, run["id"])["interactions"][0]
     assert popup["kind"] == "retry_ask"
+    assert popup["diagnostics_params"] == ["monitor:estop"]
     snapshot = popup["diagnostics"]
     assert snapshot["status"]["state"] == "Idle"
     assert snapshot["diag"]["estop"] == 0
     assert respond(admin, run["id"], popup, "skip").status_code == 200
     run = wait_run_finished(admin, run["id"])
     assert run["status"] == "FAIL"
+
+
+def test_confirm_popup_carries_selected_diagnostic_params(admin: TestClient) -> None:
+    """测试项编辑时选的 diagnostic_params 随交互下发，前端据此只显示/高亮选中的诊断参数。"""
+    carvera_step = {
+        **step("check", "按选中的诊断参数确认", [{"type": "confirm", "message": "请对照设备状态确认"}]),
+        "protocol": "carvera",
+        "diagnostic_params": ["monitor:estop", "info:rssi"],
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0019")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "confirm"
+    assert popup["diagnostics_params"] == ["monitor:estop", "info:rssi"]
+    # 快照仍下发完整 status/diag，前端按选中的 key 过滤显示
+    assert popup["diagnostics"]["diag"]["estop"] == 0
+    assert popup["diagnostics"]["diag"]["rssi"] == -37
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+def test_diagnostic_params_validation_and_dedupe(admin: TestClient) -> None:
+    """diagnostic_params 只接受 分组:key 形式；重复项去重；v1/v2 都校验。"""
+    def definition(params):
+        return v1_script([{
+            **step("check", "诊断参数校验", [{"type": "confirm", "message": "请确认"}]),
+            "protocol": "carvera",
+            "diagnostic_params": params,
+        }])
+
+    for bad in ("monitor:estop", ["estop"], ["monitor:estop", "bad key"], ["monitor:estop", 1]):
+        response = admin.post("/api/scripts", json={"definition": definition(bad)})
+        assert response.status_code == 422, (bad, response.text)
+        assert "diagnostic_params" in response.text
+
+    compiled = compile_script(definition(["monitor:estop", "info:rssi", "monitor:estop"]))
+    assert compiled["steps"][0]["diagnostic_params"] == ["monitor:estop", "info:rssi"]
+    # 空列表等价于不配置：编译时去掉该键（弹窗显示全部）
+    empty = compile_script(definition([]))
+    assert "diagnostic_params" not in empty["steps"][0]
+
+    v2 = {
+        "schema_version": 2,
+        "name": "控制流诊断参数",
+        "product_model": "INTERACT-100",
+        "variables": {},
+        "steps": [{
+            "id": "check", "name": "控制流确认", "type": "test", "on_fail": "stop",
+            "protocol": "carvera", "timeout_ms": 5000, "retries": 0,
+            "diagnostic_params": ["monitor:estop"],
+            "actions": [{"type": "confirm", "message": "请确认"}],
+        }],
+    }
+    compiled_v2 = compile_script(v2)
+    assert compiled_v2["steps"][0]["diagnostic_params"] == ["monitor:estop"]
+    with pytest.raises(ScriptValidationError) as excinfo:
+        compile_script({**v2, "steps": [{**v2["steps"][0], "diagnostic_params": ["nope"]}]})
+    assert "diagnostic_params" in str(excinfo.value)

@@ -27,6 +27,7 @@ from .compiler import (
     _number,
     _validate_action,
     _validate_comm,
+    _validate_diagnostic_params,
 )
 
 
@@ -114,6 +115,7 @@ def _sequence(
                 node["retry_ask"] = True
             else:
                 errors.append(f"{node_path}.retry_ask 必须是布尔值（true 表示失败后询问操作员是否重测）")
+            _validate_diagnostic_params(node, node_path, errors)
             actions = node.get("actions")
             if not isinstance(actions, list) or not actions:
                 errors.append(f"{node_path}.actions 至少需要一个动作")

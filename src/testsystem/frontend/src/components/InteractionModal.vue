@@ -168,7 +168,12 @@ async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_a
     </p>
     <!-- tabindex=-1：确认弹窗的焦点落在这里，键盘焦点不出弹窗，回车也不会误触确认 -->
     <p ref="messageEl" class="interaction-message" tabindex="-1">{{ interaction?.message }}</p>
-    <DeviceDiagnosticsPanel v-if="interaction?.diagnostics" :diagnostics="interaction.diagnostics" />
+    <DeviceDiagnosticsPanel
+      v-if="interaction?.diagnostics"
+      :key="interaction.id"
+      :diagnostics="interaction.diagnostics"
+      :params="interaction.diagnostics_params"
+    />
     <form v-if="isInput" class="interaction-input-row" @submit.prevent="submit('input')">
       <input
         ref="inputEl"

@@ -14,6 +14,7 @@ import type { Action, FlowNode, NodeType } from "./types";
 import { clone, createAction, createNode, duplicateFlowNode, insertActionAt, insertNode, moveStep, removeAction, removeStep, updateNode } from "./model";
 import ActionFields from "./ActionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
+import DiagnosticParamsPicker from "./DiagnosticParamsPicker.vue";
 import TypeAdder from "./TypeAdder.vue";
 import { actionTitle, actionSummary } from "./actionText";
 
@@ -323,6 +324,12 @@ function actionsOf(step: any): any[] {
           <div class="step-comm">
             <CommItemPicker :protocol="step.protocol" :comm="step.comm" @change="(comm) => updateStepField(si, 'comm', comm)" />
           </div>
+          <div v-if="step.protocol === 'carvera'" class="step-diagnostics">
+            <DiagnosticParamsPicker
+              :value="step.diagnostic_params || []"
+              @change="(value) => updateStepField(si, 'diagnostic_params', value)"
+            />
+          </div>
           <div class="actions-label"><strong>逻辑动作（依次执行）</strong></div>
           <div class="action-list">
             <template v-for="(action, ai) in actionsOf(step)" :key="ai">
@@ -434,6 +441,7 @@ function actionsOf(step: any): any[] {
 .step-fields input, .step-fields select { width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; }
 .step-fields input:focus, .step-fields select:focus { border-color: var(--primary); outline: none; }
 .step-comm { padding-bottom: 4px; }
+.step-diagnostics { padding-bottom: 6px; }
 .step-comm :deep(.comm-picker) { max-width: 520px; }
 .actions-label { padding: 4px 0 6px; }
 .actions-label strong { color: var(--text-2); font-size: 11.5px; }

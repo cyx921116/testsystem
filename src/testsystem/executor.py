@@ -813,6 +813,14 @@ class TestExecutor:
 
         return read
 
+    @staticmethod
+    def _diagnostic_param_keys(step: dict[str, Any]) -> list[str]:
+        """测试项里配置的人工弹窗诊断参数（空列表 = 弹窗显示全部诊断参数）。"""
+        value = step.get("diagnostic_params")
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, str) and item]
+
     def _apply_diagnostics(
         self,
         interaction: "_Interaction",
@@ -838,6 +846,7 @@ class TestExecutor:
         timing: dict[str, int] | None,
         extra: dict[str, Any] | None = None,
         diagnostics: Callable[[], dict[str, Any] | None] | None = None,
+        diagnostic_params: list[str] | None = None,
     ) -> tuple[Any, int]:
         """执行 confirm/input/camera_view 动作：登记交互 → 阻塞等员工操作 → 超时/终止/成功三分支。
 
@@ -871,6 +880,9 @@ class TestExecutor:
         }
         if extra:
             request.update(extra)
+        selected_params = [item for item in (diagnostic_params or []) if isinstance(item, str) and item]
+        if selected_params:
+            request["diagnostics_params"] = selected_params
         # 登记前先取一份初始诊断快照：弹窗第一次出现在前端就带着设备状态，不闪空白也不跳宽度
         initial_diagnostics = diagnostics() if diagnostics is not None else None
         if initial_diagnostics is not None:
@@ -959,6 +971,9 @@ class TestExecutor:
             "timeout_ms": None,
             "created_at": utc_now(),
         }
+        selected_params = self._diagnostic_param_keys(step)
+        if selected_params:
+            request["diagnostics_params"] = selected_params
         initial_diagnostics = diagnostics() if diagnostics is not None else None
         if initial_diagnostics is not None:
             request["diagnostics"] = initial_diagnostics
@@ -1392,6 +1407,7 @@ class TestExecutor:
                 value, waited_ms = self._wait_interaction(
                     action, context, item_path, output, attempt, cancel, timing, extra,
                     self._diagnostics_reader(step, protocols, context) if action_type != "camera_view" else None,
+                    diagnostic_params=self._diagnostic_param_keys(step),
                 )
                 paused_ms += waited_ms
                 if action_type == "input":

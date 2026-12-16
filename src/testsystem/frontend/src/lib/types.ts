@@ -240,6 +240,8 @@ export interface RunInteraction {
   port?: number;
   /** 人工确认 / 输入 / 重测询问弹窗期间：Carvera 设备诊断状态快照（等待时定时刷新，供人工判断状态） */
   diagnostics?: DiagnosticSnapshot | null;
+  /** 测试项编辑时选中的诊断参数 key 列表；没有配置时不带该字段（弹窗显示全部） */
+  diagnostics_params?: string[];
   created_at: string;
 }
 

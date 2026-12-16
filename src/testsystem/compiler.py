@@ -61,6 +61,9 @@ ASSERT_OPERATORS = {
 }
 # 步骤/节点 ID：字母开头，≤40 位
 ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
+# 人工弹窗设备诊断参数 key：分组前缀（control/monitor/info）+ 参数键
+DIAGNOSTIC_PARAM_PATTERN = re.compile(r"^(control|monitor|info):[a-z0-9_]+$")
+DIAGNOSTIC_PARAMS_MAX = 64
 # 变量名：标准标识符
 VARIABLE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # 工站编号：与 MES 主数据 code 同规则
@@ -175,6 +178,38 @@ def _number(value: Any, label: str, errors: list[str], minimum: int, maximum: in
     """数值范围校验（拒绝布尔），错误信息带字段路径。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not minimum <= value <= maximum:
         errors.append(f"{label} 必须是 {minimum}~{maximum} 之间的数字")
+
+
+def _validate_diagnostic_params(step: dict[str, Any], path: str, errors: list[str]) -> None:
+    """测试项的人工弹窗要显示的设备诊断参数（Carvera 的 status/diagnose 快照）。
+
+    ``diagnostic_params`` 为诊断参数 key 数组（如 ``monitor:estop``、``info:rssi``）；
+    不填或空数组表示弹窗显示全部诊断参数（老流程行为不变）。重复项自动去重。
+    """
+    value = step.get("diagnostic_params")
+    if value is None:
+        return
+    if not isinstance(value, list):
+        errors.append(f"{path}.diagnostic_params 必须是诊断参数 key 的字符串数组")
+        return
+    if not value:
+        step.pop("diagnostic_params", None)
+        return
+    if len(value) > DIAGNOSTIC_PARAMS_MAX:
+        errors.append(f"{path}.diagnostic_params 最多 {DIAGNOSTIC_PARAMS_MAX} 项")
+        return
+    before = len(errors)
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for index, key in enumerate(value):
+        if not isinstance(key, str) or not DIAGNOSTIC_PARAM_PATTERN.fullmatch(key):
+            errors.append(f"{path}.diagnostic_params[{index}] 不是合法的诊断参数 key（如 monitor:estop、info:rssi）")
+            continue
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(key)
+    if len(errors) == before:
+        step["diagnostic_params"] = cleaned
 
 
 def _validate_interaction_common(action: dict[str, Any], path: str, errors: list[str]) -> None:
@@ -665,6 +700,7 @@ def compile_script(
             step["retry_ask"] = True
         else:
             errors.append(f"{path}.retry_ask 必须是布尔值（true 表示失败后询问操作员是否重测）")
+        _validate_diagnostic_params(step, path, errors)
         actions = step.get("actions")
         if not isinstance(actions, list) or not actions:
             errors.append(f"{path}.actions 至少需要一个动作")

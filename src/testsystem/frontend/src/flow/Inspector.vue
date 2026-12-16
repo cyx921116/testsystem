@@ -8,6 +8,7 @@ import { clone, createAction, createId, createNode, setAt } from "./model";
 import ActionFields from "./ActionFields.vue";
 import AssertionFields from "./AssertionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
+import DiagnosticParamsPicker from "./DiagnosticParamsPicker.vue";
 import JsonField from "./JsonField.vue";
 import TypeAdder from "./TypeAdder.vue";
 import { actionSummary, actionTitle } from "./actionText";
@@ -169,6 +170,11 @@ function onProtocolChange(event: Event) {
         </select>
       </label>
       <CommItemPicker :protocol="node.protocol || ''" :comm="node.comm" @change="(comm) => update({ comm })" />
+      <DiagnosticParamsPicker
+        v-if="node.protocol === 'carvera'"
+        :value="node.diagnostic_params || []"
+        @change="(diagnostic_params) => update({ diagnostic_params })"
+      />
       <div class="pilot-field-grid">
         <label class="pilot-field"><span>超时 ms</span><input type="number" :value="node.timeout_ms" @input="update({ timeout_ms: Number(inputValue($event)) })"></label>
         <label class="pilot-field"><span>重试</span><input type="number" :value="node.retries" @input="update({ retries: Number(inputValue($event)) })"></label>
