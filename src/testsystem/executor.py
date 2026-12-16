@@ -713,6 +713,9 @@ class TestExecutor:
             elif action == "retry":
                 # 重新测试此测试项：当前尝试按失败收场，执行线程在动作边界抛 OperatorRetry 重跑整项
                 interaction.command = ("retry", None)
+            elif action == "skip":
+                # 重测询问弹窗的「不重测」：失败按原样收场，测试继续
+                interaction.command = ("skip", None)
             elif action == interaction.request["kind"]:
                 if action == "input":
                     # bool 是 int 的子类要显式排除；NaN 与两头范围比较都是 False，会绕过 min/max，必须显式拒绝
@@ -850,6 +853,54 @@ class TestExecutor:
             if timing is not None:
                 timing["paused_ms"] += waited_ms
         return outcome, waited_ms
+
+    def _ask_retry(
+        self,
+        run_id: str,
+        step: dict[str, Any],
+        failure_message: str,
+        abort: Callable[[], None] | None,
+        cancel: Callable[[], bool] | None,
+    ) -> bool:
+        """测试项失败后弹窗询问操作员是否重测（测试项勾了「失败后询问是否重测」时）。
+
+        返回 True = 重测（整项从第一个动作重跑）；False = 不重测（按失败收场走 on_fail）。
+        弹窗不设超时：操作员刚看完失败就在现场，何时决定由人掌握；「终止测试」随时可退出。
+        """
+        interaction_id = f"{run_id}-{uuid.uuid4().hex[:8]}"
+        request = {
+            "id": interaction_id,
+            "run_id": run_id,
+            "kind": "retry_ask",
+            "message": failure_message,
+            "item_path": str(step.get("id", "")),
+            "timeout_ms": None,
+            "created_at": utc_now(),
+        }
+        interaction = _Interaction(request)
+        with self._interaction_lock:
+            if run_id in self.aborted_runs:
+                raise RunAborted("操作员终止了测试")
+            self.interactions[interaction_id] = interaction
+        try:
+            while not interaction.event.wait(0.5):
+                # 分段等：与人工确认同一套中止/取消检查（调试中止、老化停止都能打断询问弹窗）
+                if abort is not None:
+                    abort()
+                if cancel is not None and cancel():
+                    raise RunCancelled("执行已被停止")
+            with self._interaction_lock:
+                command, interaction.command = interaction.command, None
+                interaction.closed = True
+            verb, _ = command if command is not None else ("abort", None)
+            if verb == "abort":
+                self._abort_interactions(run_id, except_id=interaction_id)
+                raise RunAborted("操作员终止了测试")
+            return verb == "ok"  # retry_ask（重测）= True；skip（不重测）= False
+        finally:
+            with self._interaction_lock:
+                interaction.closed = True
+                self.interactions.pop(interaction_id, None)
 
     def shutdown(self) -> None:
         """服务停止时等待所有运行线程结束；暂停中的调试会话与等待中的人工交互按终止唤醒。"""
@@ -1652,6 +1703,13 @@ class TestExecutor:
                         expected = exc.expected
                         assertions = exc.assertions
                     final_message = str(exc)
+                    if step.get("retry_ask"):
+                        # 失败后询问操作员是否重测（弹窗）：重测=整项从头重跑（次数不限，操作员
+                        # 就是重试控制器）；不重测=按失败收场走 on_fail。此模式不再自动重试——
+                        # 每次失败都问人，retries 预算不参与判定
+                        if self._ask_retry(run_id, step, final_message, abort_guard, None):
+                            continue  # 操作员选重测：attempt+1 整项重跑，次数进 attempts 落库
+                        break  # 操作员选不重测：按失败落库
                     if attempt < max_attempts:
                         self.db.execute(
                             "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",

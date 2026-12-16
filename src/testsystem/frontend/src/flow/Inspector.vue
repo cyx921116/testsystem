@@ -173,6 +173,17 @@ function onProtocolChange(event: Event) {
         <label class="pilot-field"><span>超时 ms</span><input type="number" :value="node.timeout_ms" @input="update({ timeout_ms: Number(inputValue($event)) })"></label>
         <label class="pilot-field"><span>重试</span><input type="number" :value="node.retries" @input="update({ retries: Number(inputValue($event)) })"></label>
       </div>
+      <label class="pilot-checkbox pilot-disabled-toggle">
+        <input
+          type="checkbox"
+          :checked="node.retry_ask === true"
+          @change="update({ retry_ask: ($event.target as HTMLInputElement).checked })"
+        >
+        失败后询问是否重测（弹窗让操作员决定）
+      </label>
+      <p class="pilot-inspector-note pilot-disabled-note">
+        断言/执行失败时弹窗询问操作员：重测=整项从第一个动作重跑（次数不限），不重测=按失败收场走「失败策略」；勾选后自动重试不再生效。老化流程不支持。
+      </p>
       <div class="pilot-inspector-section">
         <div class="pilot-section-title"><strong>执行动作</strong><span>点标题展开字段 · 行间 ＋ 可插入</span></div>
         <div v-if="!(node.actions || []).length" class="pilot-action-empty">还没有动作，点下方按钮添加。</div>

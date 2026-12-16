@@ -30,6 +30,8 @@ const interaction = computed<RunInteraction | null>(() => {
 const queuedCount = computed(() => Math.max(0, (props.run?.interactions || [])
   .filter((item) => item.kind !== "camera_view").length - 1));
 const isInput = computed(() => interaction.value?.kind === "input");
+/** 失败后询问是否重测（测试项勾了「失败后询问是否重测」时，断言/执行失败会弹这个） */
+const isRetryAsk = computed(() => interaction.value?.kind === "retry_ask");
 const itemName = computed(() => {
   const path = interaction.value?.item_path;
   return path ? props.run?.items.find((item) => item.path === path)?.name ?? "" : "";
@@ -90,7 +92,7 @@ const remainingText = computed(() => {
   return `剩余 ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}，超时未操作本测试项按失败处理`;
 });
 
-async function submit(action: "confirm" | "input" | "abort" | "retry") {
+async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_ask" | "skip") {
   const current = interaction.value;
   if (!current || submitting.value) return;
   let value: number | undefined;
@@ -155,8 +157,8 @@ async function submit(action: "confirm" | "input" | "abort" | "retry") {
 <template>
   <AppModal
     :open="!!interaction"
-    :title="isInput ? '请输入数值' : '请确认后继续'"
-    :eyebrow="isInput ? '人工输入数值' : '人工确认'"
+    :title="isRetryAsk ? '测试项失败，是否重测？' : isInput ? '请输入数值' : '请确认后继续'"
+    :eyebrow="isRetryAsk ? '失败处理' : isInput ? '人工输入数值' : '人工确认'"
     width="480px"
     mandatory
   >
@@ -189,15 +191,18 @@ async function submit(action: "confirm" | "input" | "abort" | "retry") {
 
     <template #footer>
       <div class="left">
-        <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting" @click="submit('retry')"
-          title="本次尝试按失败记录，从本测试项的第一个动作重新执行"
-        >重新测试此测试项</button>
+        <button v-if="isRetryAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('retry_ask')">
+          {{ submitting ? "请稍候…" : "重新测试此测试项" }}
+        </button>
+        <button v-if="isRetryAsk" class="btn btn-secondary" type="button" :disabled="submitting" @click="submit('skip')">
+          不重测，继续
+        </button>
         <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting" @click="submit('abort')">终止测试</button>
       </div>
       <button v-if="isInput" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('input')">
         {{ submitting ? "提交中…" : "提交数值" }}
       </button>
-      <button v-else class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
+      <button v-else-if="!isRetryAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
         {{ submitting ? "请稍候…" : "确认继续" }}
       </button>
     </template>

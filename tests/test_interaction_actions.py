@@ -402,6 +402,48 @@ def test_input_integer_is_sent_as_integer(admin: TestClient, monkeypatch) -> Non
 # ---------- 终止、误操作与服务停止 ----------
 
 
+# ---------- 失败后询问是否重测（测试项勾选 retry_ask） ----------
+
+
+def test_retry_ask_prompts_operator_after_failure(admin: TestClient) -> None:
+    """勾「失败后询问是否重测」：断言失败弹 retry_ask——重测=整项重跑（attempts 累计、
+    再次失败再次询问），不重测=按失败收场走失败策略；勾选后自动重试预算不再生效。"""
+    definition = v1_script([
+        {**step("check", "结果断言", [
+            {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+        ], retries=3), "on_fail": "continue", "retry_ask": True},
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-RETRY-ASK")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "retry_ask" and popup["item_path"] == "check"
+    assert "一定会挂" in popup["message"]  # 弹窗带失败原因
+    # 第一次：操作员选重测 → 整项重跑 → 再次失败 → 再次询问（重测痕迹在打印输出与收尾 attempts 里）
+    assert respond(admin, run["id"], popup, "retry_ask").status_code == 200
+    run = wait_for_interaction(admin, run["id"])
+    assert run["interactions"][0]["kind"] == "retry_ask"
+    assert "一定会挂" in run["interactions"][0]["message"]
+    # 第二次：不重测 → 按失败收场，on_fail=continue 后项照常执行
+    assert respond(admin, run["id"], run["interactions"][0], "skip").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    check = next(item for item in run["items"] if item["item_id"] == "check")
+    assert check["status"] == "FAIL" and check["attempts"] == 2 and "一定会挂" in (check["message"] or "")
+    assert run["items"][1]["status"] == "PASS"
+
+
+def test_retry_ask_not_allowed_in_aging(admin: TestClient) -> None:
+    """老化流程勾 retry_ask：无人值守没人点询问弹窗，校验直接拒绝。"""
+    definition = v1_script([
+        step("check", "结果断言", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    definition["steps"][0]["retry_ask"] = True
+    with pytest.raises(AgingError, match="失败后询问是否重测"):
+        extract_steps(definition)
+
+
 def test_abort_marks_run_failed(admin: TestClient) -> None:
     """弹窗上点“终止测试”：当前测试项记终止，后面的项注明未执行，整个运行判失败。"""
     script_id = create_script(admin, v1_script([

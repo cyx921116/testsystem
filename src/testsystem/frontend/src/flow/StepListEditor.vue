@@ -307,6 +307,14 @@ function actionsOf(step: any): any[] {
           <label class="step-disabled-row">
             <input
               type="checkbox"
+              :checked="step.retry_ask === true"
+              @change="updateStepField(si, 'retry_ask', ($event.target as HTMLInputElement).checked)"
+            >
+            失败后询问是否重测（断言/执行失败时弹窗让操作员决定：重测=整项从头重跑且次数不限，不重测=按失败收场；勾选后自动重试不再生效，老化流程不支持）
+          </label>
+          <label class="step-disabled-row">
+            <input
+              type="checkbox"
               :checked="step.disabled === true"
               @change="updateStepField(si, 'disabled', ($event.target as HTMLInputElement).checked)"
             >

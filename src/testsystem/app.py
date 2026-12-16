@@ -3005,7 +3005,7 @@ class InteractionPayload(BaseModel):
     retry 重新测试此测试项（当前尝试按失败收场并从头重跑）/ abort 终止测试。"""
 
     interaction_id: str = Field(min_length=1, max_length=128)
-    action: str = Field(pattern="^(confirm|input|camera_view|abort|retry)$")
+    action: str = Field(pattern="^(confirm|input|camera_view|abort|retry|skip|retry_ask)$")
     # input 时为员工输入的数值（整数保持整数：填 5 下发就是 5，不是 5.0）；confirm/abort 不带。
     # 严格类型：只认 JSON 数字，文本 "12.5" 这类不替员工猜着转换
     value: StrictInt | StrictFloat | None = None

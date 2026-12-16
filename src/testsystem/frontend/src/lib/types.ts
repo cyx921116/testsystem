@@ -222,7 +222,8 @@ export interface TestRun {
 export interface RunInteraction {
   id: string;
   run_id: string;
-  kind: "confirm" | "input" | "camera_view";
+  /** retry_ask：测试项勾了「失败后询问是否重测」，断言/执行失败后弹窗让操作员决定重测与否 */
+  kind: "confirm" | "input" | "camera_view" | "retry_ask";
   message: string;
   item_path: string;
   unit?: string;

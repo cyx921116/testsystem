@@ -658,6 +658,13 @@ def compile_script(
         if step.get("on_fail", "stop") not in {"stop", "continue"}:
             errors.append(f"{path}.on_fail 仅支持 stop 或 continue")
         _normalize_disabled(step, path, errors)
+        value = step.get("retry_ask")
+        if value is None or value is False:
+            step.pop("retry_ask", None)
+        elif value is True:
+            step["retry_ask"] = True
+        else:
+            errors.append(f"{path}.retry_ask 必须是布尔值（true 表示失败后询问操作员是否重测）")
         actions = step.get("actions")
         if not isinstance(actions, list) or not actions:
             errors.append(f"{path}.actions 至少需要一个动作")

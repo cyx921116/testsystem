@@ -166,6 +166,9 @@ def extract_steps(definition: dict[str, Any]) -> list[dict[str, Any]]:
         if any(action.get("type") in {"confirm", "input", "camera_view"} for action in actions):
             # 老化通道是无人值守循环跑的：人工确认/输入/摄像头画面弹窗没有人点，通道会一直卡在等待里
             raise AgingError(f"老化流程不支持人工确认/人工输入/摄像头画面动作：「{title}」")
+        if node.get("retry_ask"):
+            # 失败后弹窗询问是否重测同样需要人点：无人值守的老化流程直接拒绝
+            raise AgingError(f"老化流程不支持「失败后询问是否重测」：「{title}」")
         step = {key: copy.deepcopy(node.get(key)) for key in STEP_FIELDS}
         step["timeout_ms"] = int(step["timeout_ms"] or 5000)
         step["retries"] = int(step["retries"] or 0)

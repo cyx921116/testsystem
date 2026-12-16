@@ -38,6 +38,8 @@ export interface FlowNode {
   retries?: number;
   /** 屏蔽：执行时跳过这个测试项（不跑动作、不计入判定），报告里显示 SKIP。 */
   disabled?: boolean;
+  /** 失败后询问是否重测：断言/执行失败时弹窗让操作员决定重测与否（重测从本项第一个动作重跑） */
+  retry_ask?: boolean;
   actions?: Action[];
   // condition 节点
   condition?: Assertion;
