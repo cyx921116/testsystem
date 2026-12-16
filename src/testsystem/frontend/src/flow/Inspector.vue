@@ -318,6 +318,7 @@ function onProtocolChange(event: Event) {
 .pilot-token-wrap > textarea + .variable-picker-trigger { top: 4px; }
 .pilot-field-hint { display: block; margin-top: 4px; color: var(--text-3); font-size: 10.5px; font-weight: 400; line-height: 1.5; }
 .pilot-field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@media (max-width: 700px) { .pilot-field-grid { grid-template-columns: 1fr; } }
 .pilot-inspector-section { padding-top: 12px; margin-top: 13px; border-top: 1px dashed var(--border); }
 .pilot-inspector-section > strong { display: block; margin-bottom: 10px; font-size: 12px; }
 .pilot-secondary-button { display: inline-block; margin: 0 5px 7px 0; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface-2); font-size: 11.5px; }

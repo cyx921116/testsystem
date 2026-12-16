@@ -32,7 +32,8 @@ function toggle() {
   const rect = trigger.value?.getBoundingClientRect();
   if (!rect) return;
   const height = Math.min(MENU_MAX_HEIGHT, Object.keys(props.options).length * 30 + 10);
-  const left = Math.max(8, Math.min(rect.left, window.innerWidth - MENU_WIDTH - 8));
+  const width = Math.min(MENU_WIDTH, Math.max(160, window.innerWidth - 16));
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
   const below = rect.bottom + 6;
   const top = below + height > window.innerHeight - 8 ? Math.max(8, rect.top - height - 6) : below;
   position.value = { left, top };
@@ -151,7 +152,7 @@ onBeforeUnmount(() => {
 .type-adder-menu {
   position: fixed;
   z-index: 80;
-  width: 236px;
+  width: min(236px, calc(100vw - 16px));
   max-height: 340px;
   overflow-y: auto;
   padding: 4px;

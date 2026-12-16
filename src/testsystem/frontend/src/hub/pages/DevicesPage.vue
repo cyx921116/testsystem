@@ -459,16 +459,20 @@ function lastSeen(seconds: number | null | undefined, fallback: string | null): 
 .clipped { font-size: 12px; }
 td.actions { white-space: nowrap; }
 /* 自助接入面板：上面两栏（接入方式 + 自动发现 / 通用接入码），下面是专属接入码 */
-.enroll-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px 28px; }
+.enroll-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 16px 28px; }
 .enroll-block { display: flex; flex-direction: column; gap: 12px; min-width: 0; align-items: flex-start; }
 .enroll-block .seg { align-self: stretch; }
 .enroll-block .seg button { flex: 1; }
-.block-title { color: var(--text); font-size: 13.5px; font-weight: 600; }
-.block-title .cell-sub { display: inline; margin-left: 8px; }
+.block-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; color: var(--text); font-size: 13.5px; font-weight: 600; }
+.block-title .cell-sub { display: inline; margin-left: 0; white-space: normal; overflow: visible; }
 .block-text { margin: 0; color: var(--text-3); font-size: 12.5px; line-height: 1.7; }
 .enroll-block .toggle-row { align-self: stretch; }
 .code-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
 .enroll-codes { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
-.enroll-codes .form-grid { grid-template-columns: minmax(180px, 1.2fr) minmax(180px, 1.2fr) minmax(110px, .7fr) auto; }
+.enroll-codes .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); }
 .enroll-codes .form-actions { margin: 0; }
+@media (max-width: 720px) {
+  .enroll-codes .form-grid { grid-template-columns: 1fr; }
+  .enroll-codes .form-actions .btn { width: 100%; }
+}
 </style>

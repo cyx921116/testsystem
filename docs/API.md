@@ -158,6 +158,8 @@
 | PUT | `/api/flasher/config` | 固件烧录 | `{backend, config?: 参数对象}` → `{backend, config}`；同步成通道配置的默认通道（兼容旧接口） | 422 `不支持的烧录后端：…` |
 | POST | `/api/flasher/test` | 固件烧录 | `{backend, config?}` → `{ok, message}`。用请求体里的参数探测，不保存 | 422 `不支持的烧录后端：…` |
 | GET | `/api/serial-ports` | 固件烧录、烧录台、通讯配置、手动控制 | → `[{device, description, hwid}]`（本机串口枚举，不连接） | 409 缺 pyserial |
+| GET | `/api/flash-bench` | 烧录台 | → `{rows: [{backend, param, product, firmware, sn, target, config}], updated_at?}`。烧录台上次保存的工位与每行参数（程序重启/换浏览器后自动恢复；从未保存过时 `rows: []`） | 401 / 403 |
+| PUT | `/api/flash-bench` | 烧录台 | `{rows: [{backend, param, product, firmware, sn, target, config?}] (≤64)}` → 同结构 + `updated_at`。整体保存烧录台工作台状态（已选工位、连接/固件/SN/槽位与该行已保存的烧录参数）；单终端一份 | 422 `烧录台状态过大…`（超过 64KB） |
 | POST | `/api/flash-jobs` | 烧录台 | `{items: [{profile? 或 backend?+config?, firmware, sn?, target?, product_model?}] (1–32), station?}` → 201 `任务[]`。烧录台批量提交：行内手动烧录传 `backend` + 本行 `config`（串口随任务保存在 `flash_jobs.config_json`，不会写进通道），按命名通道提交只传 `profile`；`product_model` 为产品主索引（烧录台行选产品随任务/追溯记录留痕，固件登记的产品与所选不一致时拒绝，通用固件放行）；每条任务独立执行，并行上限 = 设置 `flash_job_parallel`；提交前校验通道/固件/串口占用 | 409 `烧录通道…不存在` / `固件未登记` / `未选择串口` / `串口 … 正被 … 占用` / `同一批里被选了两次`；422 `固件 … 登记的产品是 … 与所选产品 … 不一致` |
 | GET | `/api/flash-jobs/active` | 烧录台 | → `任务[]`（QUEUED/RUNNING，烧录台轮询进度） | 401 / 403 |
 | GET | `/api/flash-jobs` | 烧录台 | 查询参数 `limit`（默认 50，≤200）→ 最近结束的 `任务[]`（含失败与取消） | 401 / 403 |

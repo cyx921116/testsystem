@@ -575,6 +575,8 @@ onUnmounted(() => window.clearInterval(commTimer));
 .config-section-title h3 { font-size: 13px; }
 .config-section-title p { color: var(--text-3); font-size: 11.5px; margin: 2px 0 10px; }
 .config-section-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
+.config-section-fields > * { min-width: 0; }
+.protocol-description { overflow-wrap: anywhere; }
 .protocol-editor .advanced-editor { margin: 14px 18px 0; }
 .protocol-editor .form-actions { padding: 0 18px 18px; }
 .protocol-editor .form-actions span { font-size: 12.5px; }
@@ -583,7 +585,7 @@ onUnmounted(() => window.clearInterval(commTimer));
 
 /* 页底 Carvera 通讯日志：可折叠，等宽字体滚动区 */
 .manual-log-card.collapsed { opacity: .85; }
-.manual-log-actions { display: flex; gap: 14px; }
+.manual-log-actions { display: flex; flex-wrap: wrap; gap: 8px 14px; }
 .manual-log {
   margin: 0;
   padding: 14px 18px;
@@ -594,5 +596,12 @@ onUnmounted(() => window.clearInterval(commTimer));
   white-space: pre-wrap;
   word-break: break-all;
 }
-@media (max-width: 1000px) { .protocol-layout { grid-template-columns: 1fr; } .protocol-nav { flex-direction: row; flex-wrap: wrap; } }
+@media (max-width: 1000px) {
+  .protocol-layout { grid-template-columns: 1fr; }
+  .protocol-nav { flex-direction: row; flex-wrap: wrap; }
+  .protocol-group { flex: 1 1 220px; min-width: 0; }
+}
+@media (max-width: 760px) {
+  .config-section-fields { grid-template-columns: 1fr; }
+}
 </style>

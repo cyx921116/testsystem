@@ -363,4 +363,8 @@ async function submit() {
   .form-grid { grid-template-columns: 1fr; }
   .form-grid .span-2 { grid-column: span 1; }
 }
+@media (max-width: 520px) {
+  .stop-rule { grid-template-columns: 1fr 1fr; }
+  .stop-rule input[type="number"] { width: 100%; }
+}
 </style>

@@ -181,7 +181,7 @@ function bindSn() {
 .channel-sn input { flex: 1; min-width: 120px; }
 .channel-sn-empty { color: var(--text-3); font-size: 12px; }
 
-.channel-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.channel-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .channel-stats > div { display: grid; gap: 1px; padding: 7px 9px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--border); }
 .channel-stats strong { font-family: var(--mono); font-size: 15px; font-weight: 600; color: var(--text); }
 .channel-stats span { color: var(--text-3); font-size: 10.5px; }
@@ -213,7 +213,7 @@ function bindSn() {
 .channel-comm select { padding: 5px 8px; font-size: 12px; color: var(--text); }
 .channel-warn { margin: 0; color: var(--warning); font-size: 11.5px; line-height: 1.5; }
 
-.channel-actions { display: flex; align-items: center; gap: 12px; margin-top: auto; min-height: 28px; }
+.channel-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: auto; min-height: 28px; }
 .channel-actions .text-button { padding: 4px 2px; }
 .channel-actions .text-button.muted { color: var(--text-3); }
 .channel-hint { margin-left: auto; color: var(--text-3); font-size: 11.5px; }

@@ -488,7 +488,7 @@ onUnmounted(() => {
 .scan-feedback.bad { color: var(--fail); }
 .aging-scan.spaced { margin-bottom: 16px; }
 
-.add-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px dashed var(--border-strong); border-radius: 8px; font-size: 12.5px; color: var(--text-2); }
+.add-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px; border: 1px dashed var(--border-strong); border-radius: 8px; font-size: 12.5px; color: var(--text-2); }
 .add-row input { width: 64px; padding: 5px 8px; color: var(--text); }
 
 .board-foot { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-top: 6px; padding-top: 14px; border-top: 1px solid var(--border); }
@@ -501,9 +501,9 @@ onUnmounted(() => {
 .board-kpis .tone-fail { --tone: var(--fail); }
 .board-kpis .alert { border-color: color-mix(in srgb, var(--fail) 50%, transparent); background: var(--fail-soft); }
 .board-kpis .alert strong { color: var(--fail); }
-.board-bulk { display: flex; gap: 10px; }
+.board-bulk { display: flex; flex-wrap: wrap; gap: 10px; }
 
-.channel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.channel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 14px; }
 
 @media (max-width: 1100px) {
   .aging-layout { grid-template-columns: 1fr; }

@@ -190,4 +190,9 @@ function toggle(code: string) {
 .topology-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 9px 14px; border-top: 1px solid var(--border); color: var(--text-3); font-size: 11.5px; }
 .topology-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .topology-legend i { width: 7px; height: 7px; border-radius: 50%; background: var(--dot); }
+@media (max-width: 520px) {
+  .line { grid-template-columns: 1fr; }
+  .line-label { border-right: 0; border-bottom: 1px solid var(--border); }
+  .line-nodes { grid-template-columns: 1fr; }
+}
 </style>

@@ -1054,7 +1054,7 @@ function onInspectorDuplicate() {
 /* 添加节点：触发器 + 下拉菜单（各类型的用途一句话说明） */
 .outline-add { position: relative; }
 .outline-add-caret { margin-left: 3px; opacity: .6; font-size: 9px; }
-.outline-add-menu { position: absolute; top: calc(100% + 5px); left: 0; z-index: 20; width: 236px; padding: 4px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface); box-shadow: var(--shadow); }
+.outline-add-menu { position: absolute; top: calc(100% + 5px); left: 0; z-index: 20; width: min(236px, calc(100vw - 32px)); padding: 4px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface); box-shadow: var(--shadow); }
 .outline-add-item { display: flex; align-items: flex-start; gap: 9px; width: 100%; padding: 7px 9px; border-radius: 6px; text-align: left; }
 .outline-add-item:hover { background: var(--surface-2); }
 .outline-add-item .outline-dot { margin-top: 5px; }
@@ -1080,7 +1080,7 @@ function onInspectorDuplicate() {
   top: calc(100% + 5px);
   left: 0;
   z-index: 26;
-  width: 286px;
+  width: min(286px, calc(100vw - 32px));
   max-height: 330px;
   overflow-y: auto;
   padding: 4px;
@@ -1104,7 +1104,7 @@ function onInspectorDuplicate() {
   top: calc(100% + 5px);
   left: 0;
   z-index: 26;
-  width: 286px;
+  width: min(286px, calc(100vw - 32px));
   padding: 10px 12px;
   border: 1px solid var(--border-strong);
   border-radius: 9px;
@@ -1227,6 +1227,11 @@ function onInspectorDuplicate() {
 .outline-detail-empty { padding: 40px 12px; color: var(--text-3); text-align: center; }
 .outline-detail-empty strong { display: block; color: var(--text-2); font-size: 12.5px; }
 .outline-detail-empty p { margin-top: 10px; font-size: 11.5px; line-height: 1.7; }
+@media (max-width: 700px) {
+  .outline-search { width: 120px; }
+  .outline-search:focus { width: 100%; }
+  .outline-help-menu { left: auto; right: 0; }
+}
 @media (max-width: 1100px) {
   .outline-editor { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
   .outline-main { border-right: none; border-bottom: 1px solid var(--border); }

@@ -117,7 +117,7 @@ function infoText(info: DiagInfoDef): string {
 .diag-status-empty { margin: 0; color: var(--text-3); font-size: 11.5px; }
 .diag-status-group + .diag-status-group { margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--border); }
 .diag-status-title { display: block; margin-bottom: 5px; color: var(--text-3); font-size: 10.5px; letter-spacing: .04em; }
-.diag-status-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 5px 8px; }
+.diag-status-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr)); gap: 5px 8px; }
 .diag-status-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; padding: 4px 6px; border-radius: 5px; background: rgba(255, 255, 255, .025); font-size: 11.5px; }
 .diag-status-label { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .diag-status-value { display: inline-flex; align-items: center; gap: 5px; flex: none; }

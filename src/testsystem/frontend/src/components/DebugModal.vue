@@ -540,7 +540,7 @@ onUnmounted(() => {
 }
 .debug-steps > li.current.paused::before { background: var(--warning); }
 .debug-step-body { flex: 1; min-width: 0; }
-.debug-step-head { display: flex; align-items: center; gap: 9px; }
+.debug-step-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; }
 .debug-step-head small { margin-left: auto; color: var(--text-3); font-size: 11px; }
 .debug-step-name { flex: none; font-weight: 600; }
 .debug-step-message { margin: 4px 0 0; color: var(--text-3); font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; }

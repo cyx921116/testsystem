@@ -769,7 +769,7 @@ onUnmounted(() => {
 .banner-text { flex: 1; min-width: 0; }
 .banner-text strong { display: block; font-size: 16px; font-weight: 600; line-height: 1.3; }
 .banner-text strong small { margin-left: 8px; font-family: var(--mono); font-size: 14px; font-weight: 600; opacity: .85; }
-.banner-text span { display: block; margin-top: 2px; color: var(--text-2); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.banner-text span { display: block; margin-top: 2px; color: var(--text-2); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .banner-text .verdict { font-size: 32px; font-weight: 700; letter-spacing: 4px; line-height: 1.15; }
 .banner-text .verdict small { font-size: 16px; letter-spacing: 2px; }
 .banner-actions { display: flex; gap: 8px; flex: none; }
@@ -826,7 +826,8 @@ onUnmounted(() => {
 .scan-feedback .text-button { margin-left: 8px; }
 
 /* 测试项明细：序号 / 名称 / 实测值 / 判定条件 / 耗时 / 结果 */
-.table-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px 8px; }
+.test-table { min-width: 560px; }
+.table-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 14px 18px 8px; }
 .table-head h3 { font-size: 14px; font-weight: 600; }
 .table-head span { margin-left: 10px; color: var(--text-3); font-size: 12px; }
 /* 右侧：「回到当前项」+ 整体状态；徽标自己的左边距在这里由 gap 管 */
@@ -918,5 +919,12 @@ onUnmounted(() => {
 @media (max-width: 760px) {
   .pickers { grid-template-columns: 1fr; }
   .banner-text .verdict { font-size: 24px; letter-spacing: 2px; }
+  .result-banner { flex-wrap: wrap; }
+  .banner-actions { width: 100%; justify-content: flex-end; }
+}
+@media (max-width: 600px) {
+  .scan-row { flex-wrap: wrap; }
+  .sn-input { flex: 1 1 200px; }
+  .start-button { flex: 1 1 auto; }
 }
 </style>

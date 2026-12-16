@@ -147,7 +147,7 @@ const style = ref<Record<string, string>>({});
 function position() {
   const rect = trigger.value?.getBoundingClientRect();
   if (!rect) return;
-  const width = 340;
+  const width = Math.min(340, Math.max(200, window.innerWidth - 16));
   const height = 380;
   const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
   let top = rect.bottom + 6;

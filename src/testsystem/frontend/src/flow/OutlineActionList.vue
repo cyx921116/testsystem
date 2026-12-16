@@ -130,6 +130,7 @@ function toggleDisabled(index: number) {
 .step-action-row.editing .step-action:hover { background: transparent; }
 .step-action-index { flex: none; width: 16px; color: var(--text-3); font-family: var(--mono); font-size: 10px; text-align: right; }
 .step-action-type { flex: none; min-width: 92px; color: var(--text-2); }
+@media (max-width: 700px) { .step-action-type { min-width: 70px; } }
 .step-action-text { flex: 1 1 auto; overflow: hidden; color: var(--text-3); font-family: var(--mono); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
 /* 已屏蔽的动作：摘要淡化加删除线，胶囊与测试项级屏蔽同一套观感 */
 .step-action.masked .step-action-text { opacity: .55; text-decoration: line-through; }

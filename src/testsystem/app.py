@@ -251,6 +251,8 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("GET", "/api/flashers", frozenset({"firmware", "flash"})),
     ("*", "/api/flasher", frozenset({"firmware"})),
     ("*", "/api/flashers", frozenset({"firmware"})),
+    # 烧录台工作台状态（已选工位与每行已保存参数）：烧录台功能读写
+    ("*", "/api/flash-bench", frozenset({"flash"})),
     # 烧录台（手动批量烧录、多工位并行）：烧录台功能
     ("*", "/api/flash-jobs", frozenset({"flash"})),
     # 烧录记录（按 SN 追溯、导出 CSV、下载工具日志）：烧录台/报告中心/固件烧录均可查
@@ -432,6 +434,22 @@ class FlashJobsPayload(BaseModel):
     """烧录台批量提交：一次多行（每行一个工位/目标），并行上限由系统设置控制。"""
     items: list[FlashJobItemPayload] = Field(min_length=1, max_length=32)
     station: str = Field(default="", max_length=64)
+
+
+class FlashBenchRowPayload(BaseModel):
+    """烧录台一个工位的持久化状态（已选连接/固件/SN/槽位 + 该行已保存的烧录参数）。"""
+    backend: str = Field(default="", max_length=64)
+    param: str = Field(default="", max_length=500)
+    product: str = Field(default="", max_length=128)
+    firmware: str = Field(default="", max_length=500)
+    sn: str = Field(default="", max_length=128)
+    target: str = Field(default="", max_length=128)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class FlashBenchStatePayload(BaseModel):
+    """烧录台工作台状态整体保存：程序/浏览器重启后恢复上次的工位与参数。"""
+    rows: list[FlashBenchRowPayload] = Field(default_factory=list, max_length=64)
 
 
 class MasterSyncPayload(BaseModel):
@@ -2247,6 +2265,26 @@ def list_serial_ports() -> list[dict[str, Any]]:
         {"device": port.device, "description": port.description or "", "hwid": port.hwid or ""}
         for port in list_ports.comports()
     ]
+
+
+@app.get("/api/flash-bench")
+def get_flash_bench_state() -> dict[str, Any]:
+    """读取烧录台上次保存的工位与参数（程序重启/浏览器存储被清后仍可恢复）。"""
+    stored = database.setting("flash_bench_state", None)
+    if isinstance(stored, dict) and isinstance(stored.get("rows"), list):
+        return stored
+    return {"rows": []}
+
+
+@app.put("/api/flash-bench")
+def save_flash_bench_state(payload: FlashBenchStatePayload) -> dict[str, Any]:
+    """保存烧录台已选工位及每行已保存参数（单终端共享一份，随程序重启保留）。"""
+    rows = [entry.model_dump() for entry in payload.rows]
+    if len(json_dumps(rows).encode("utf-8")) > 64 * 1024:
+        raise HTTPException(422, "烧录台状态过大（每行参数合计不能超过 64KB）")
+    state = {"rows": rows, "updated_at": utc_now()}
+    database.save_setting("flash_bench_state", state)
+    return state
 
 
 @app.post("/api/flash-jobs", status_code=201)

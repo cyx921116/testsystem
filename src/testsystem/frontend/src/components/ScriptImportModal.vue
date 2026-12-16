@@ -514,7 +514,7 @@ function requestClose() {
 .import-file svg { width: 16px; height: 16px; flex: none; }
 .import-file span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .import-file-line .text-button { margin-left: auto; }
-.sheet-select { width: auto; max-width: 240px; }
+.sheet-select { width: auto; max-width: min(240px, 100%); }
 
 .import-note { display: grid; gap: 2px; font-size: 12.5px; }
 .import-issues {

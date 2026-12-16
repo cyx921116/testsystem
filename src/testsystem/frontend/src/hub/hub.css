@@ -219,8 +219,8 @@ html.hub-console .num { font-variant-numeric: tabular-nums; }
 .page-toolbar .eyebrow { color: var(--primary); opacity: .75; letter-spacing: .16em; }
 
 /* 筛选条：时间范围胶囊 + 产品 / 工站下拉 */
-.seg { display: inline-flex; padding: 3px; border: 1px solid var(--border); border-radius: 8px; background: rgba(2, 6, 16, .5); }
-.seg button { padding: 5px 13px; border-radius: 6px; color: var(--text-2); font-size: 12.5px; transition: background .12s, color .12s; }
+.seg { display: inline-flex; flex-wrap: wrap; padding: 3px; border: 1px solid var(--border); border-radius: 8px; background: rgba(2, 6, 16, .5); }
+.seg button { padding: 5px 13px; border-radius: 6px; color: var(--text-2); font-size: 12.5px; white-space: nowrap; transition: background .12s, color .12s; }
 .seg button:hover { color: var(--text); }
 .seg button.active { background: var(--primary-soft); color: var(--primary-strong); font-weight: 600; box-shadow: inset 0 0 0 1px var(--primary-border); }
 
@@ -287,13 +287,14 @@ html.hub-console .num { font-variant-numeric: tabular-nums; }
   container-type: inline-size;
 }
 .kpi::before { content: ""; position: absolute; inset: 0 auto auto 0; width: 100%; height: 2px; background: linear-gradient(90deg, var(--tone, var(--c-cyan)), transparent 70%); opacity: .75; }
-.kpi-label { display: flex; align-items: center; gap: 6px; color: var(--text-3); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.kpi-label i { width: 6px; height: 6px; border-radius: 50%; background: var(--tone, var(--c-cyan)); box-shadow: 0 0 6px var(--tone, var(--c-cyan)); flex: none; }
+/* 标签与说明都允许换行，窄卡片上也完整显示；数字本身仍按卡片宽度缩放、不折行 */
+.kpi-label { display: flex; align-items: flex-start; gap: 6px; color: var(--text-3); font-size: 12px; line-height: 1.35; }
+.kpi-label i { width: 6px; height: 6px; margin-top: 5px; border-radius: 50%; background: var(--tone, var(--c-cyan)); box-shadow: 0 0 6px var(--tone, var(--c-cyan)); flex: none; }
 /* 字号按文字长度和卡片宽度自适应（--text-em 是文字的估算宽度）：放得下用 30px，放不下就缩小，不折行 */
 .kpi-value { display: flex; align-items: baseline; gap: 4px; margin-top: 5px; color: var(--text); font-family: var(--font-mono); font-size: var(--kpi-size, 30px); font-size: min(var(--kpi-size, 30px), calc(100cqw / var(--text-em, 1))); white-space: nowrap; font-weight: 700; line-height: 1.1; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
 .kpi-value.blank { color: var(--text-4); }
 .kpi-unit { color: var(--text-3); font-family: var(--font-sans); font-size: 13px; font-weight: 500; }
-.kpi-sub { display: flex; align-items: center; gap: 8px; margin-top: 4px; color: var(--text-3); font-size: 11.5px; min-height: 16px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.kpi-sub { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; color: var(--text-3); font-size: 11.5px; line-height: 1.45; min-height: 16px; overflow-wrap: anywhere; }
 .kpi-delta { font-weight: 600; }
 .kpi-delta.up { color: var(--pass); }
 .kpi-delta.down { color: var(--fail); }
@@ -401,7 +402,20 @@ html.wall .panel .data-table { font-size: 13.5px; }
 @media (max-width: 900px) {
   .console-page { padding: 14px 12px 28px; }
   .topbar-clock, .console-topbar .subtle { display: none; }
-  .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+  .kpi-grid { grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); }
+}
+@media (max-width: 720px) {
+  .console-topbar { flex-wrap: wrap; height: auto; min-height: var(--topbar-h); padding: 6px 12px; gap: 4px 10px; }
+  .console-topbar h1 { font-size: 15px; }
+  .topbar-right { flex-wrap: wrap; justify-content: flex-end; gap: 4px 8px; }
+  .site-picker select { min-width: 110px; max-width: 46vw; }
+  .console-page { padding: 12px 10px 24px; }
+  .panel-head { padding: 8px 10px; }
+  .panel-body { padding: 10px; }
+  .kpi-grid { gap: 8px; margin-bottom: 10px; }
+  .kpi { padding: 11px 12px 10px; }
+  .kpi-grid + .grid, .grid + .grid, .chips-row + .grid { margin-top: 8px; }
+  .grid { gap: 8px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -429,8 +443,8 @@ html.wall .panel .data-table { font-size: 13.5px; }
 }
 
 /* ---------- 页头左侧的状态说明 ---------- */
-.stat-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; color: var(--text-3); font-size: 12.5px; }
-.panel-note { color: var(--text-3); font-size: 11.5px; white-space: nowrap; }
+.stat-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; color: var(--text-3); font-size: 12.5px; min-width: 0; }
+.panel-note { color: var(--text-3); font-size: 11.5px; white-space: normal; overflow-wrap: anywhere; }
 .panel-note .dot { margin-right: 5px; }
 .chips-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .filter-chip {
@@ -450,9 +464,9 @@ html.wall .panel .data-table { font-size: 13.5px; }
 .filter-chip svg { width: 12px; height: 12px; }
 
 /* 工具条里的下拉：矮一截，和胶囊按钮等高；不撑满整行（.input 默认 100% 宽），按内容宽，窄屏时才换行 */
-.toolbar-actions .input { flex: 0 1 auto; width: auto; min-width: 150px; max-width: 280px; height: 30px; padding-top: 0; padding-bottom: 0; font-size: 12.5px; }
-/* 筛选条（时间范围 + 两个下拉）嵌在页面工具条里：自己是一组，不跟着外层拉伸 */
-.toolbar-actions .toolbar-actions { flex: none; }
+.toolbar-actions .input { flex: 0 1 auto; width: auto; min-width: 110px; max-width: min(280px, 100%); height: 30px; padding-top: 0; padding-bottom: 0; font-size: 12.5px; }
+/* 筛选条（时间范围 + 两个下拉）嵌在页面工具条里：自己是一组，窄屏可以收缩换行，不把页面撑出横向滚动 */
+.toolbar-actions .toolbar-actions { flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .btn svg { width: 14px; height: 14px; }
 .panel .text-button { font-size: 12px; }
 
@@ -473,11 +487,11 @@ html.wall .panel .data-table { font-size: 13.5px; }
 .panel-empty { padding: 18px 14px; color: var(--text-3); font-size: 12.5px; text-align: center; }
 
 /* ---------- 两栏 / 三栏的均分小格 ---------- */
-.auto-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.auto-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 10px; }
 
 /* ---------- 表单区（管理页的新增 / 编辑） ---------- */
 /* align-content: start——面板被旁边的面板撑高时，表单不留空白把按钮挤到底部 */
-.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px 14px; align-items: end; align-content: start; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 12px 14px; align-items: end; align-content: start; }
 .form-grid .wide { grid-column: 1 / -1; }
 .form-actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 .form-grid .form-actions { margin-top: 0; }

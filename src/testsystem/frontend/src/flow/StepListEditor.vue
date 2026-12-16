@@ -362,7 +362,7 @@ function actionsOf(step: any): any[] {
 <style scoped>
 /* 步骤列表：工具条 + 可折叠的步骤行（展开后在该行内编辑字段与动作） */
 .steps-container { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.steps-toolbar { display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.steps-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
 .step-add { padding: 5px 10px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface); font-size: 11.5px; }
 .step-add:hover { border-color: var(--primary); background: var(--primary-soft); }
 .step-link { padding: 4px 9px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-2); background: var(--surface); font-size: 11.5px; }
@@ -466,4 +466,8 @@ function actionsOf(step: any): any[] {
 .action-editor { padding: 4px 10px 10px; }
 .steps-empty { padding: 48px 16px; color: var(--text-3); text-align: center; font-size: 12px; }
 @media (max-width: 1100px) { .step-fields { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 700px) {
+  .step-fields { grid-template-columns: 1fr; }
+  .action-type { min-width: 72px; }
+}
 </style>

@@ -54,8 +54,8 @@ onMounted(() => void bootstrap());
 
 <style scoped>
 .device-console { display: flex; flex-direction: column; gap: 10px; min-height: 0; height: 100%; }
-.console-tabs { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; width: fit-content; background: var(--surface); }
-.console-tab { padding: 7px 22px; border: none; background: transparent; color: var(--text-2); font-size: 12.5px; cursor: pointer; }
+.console-tabs { display: flex; flex-wrap: wrap; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; width: fit-content; max-width: 100%; background: var(--surface); }
+.console-tab { flex: 1 1 auto; padding: 7px 18px; border: none; background: transparent; color: var(--text-2); font-size: 12.5px; white-space: nowrap; cursor: pointer; }
 .console-tab + .console-tab { border-left: 1px solid var(--border); }
 .console-tab.active { background: var(--primary-soft); color: var(--primary-strong); font-weight: 700; }
 .console-pane { min-height: 0; }

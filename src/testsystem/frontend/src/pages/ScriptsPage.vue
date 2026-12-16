@@ -1044,7 +1044,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 
 <style scoped>
 /* 页头右侧概况 */
-.library-summary { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+.library-summary { color: var(--text-3); font-size: 12px; max-width: 100%; overflow-wrap: anywhere; }
 
 /* 工作台：一层面板里左右分栏（左侧流程库 + 右侧编辑器），用一条分隔线分开，
    不再“两张卡片并排” */
@@ -1190,7 +1190,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 .meta-sep { align-self: stretch; width: 1px; margin: 4px 2px; background: var(--border); }
 .meta-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .meta-field > span { color: var(--text-3); font-size: 10.5px; letter-spacing: .3px; }
-.meta-field select, .meta-field input { max-width: 220px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; }
+.meta-field select, .meta-field input { width: 100%; max-width: 220px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; }
 .meta-field select:focus, .meta-field input:focus { border-color: var(--primary); outline: none; }
 .meta-field-narrow input { width: 96px; }
 
@@ -1239,5 +1239,15 @@ function onSaveShortcut(event: KeyboardEvent) {
   .script-list-card { max-height: 320px; border-right: none; border-bottom: 1px solid var(--border); }
   .library-handle { display: none; }
   .editor-body { height: 520px; }
+}
+@media (max-width: 760px) {
+  .editor-head { padding: 10px 12px; }
+  .editor-meta-row { gap: 8px 10px; }
+  .meta-field { flex: 1 1 140px; }
+  .meta-field select, .meta-field input { max-width: none; }
+  .meta-sep { display: none; }
+  .validation-area { padding: 10px 12px 0; }
+  .upgrade-notice { margin: 8px 12px 0; }
+  .library-search { padding: 0 10px 8px; }
 }
 </style>
