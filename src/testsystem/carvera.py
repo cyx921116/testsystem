@@ -643,6 +643,27 @@ class CarveraDeviceSim:
         self._download: dict[str, Any] | None = None
         self._upload: dict[str, Any] | None = None
         self.md5_store: dict[str, str] = {}
+        # 延时上报帧（M471 配对结果行、ATC 脚本 Done ATC、$H 的 G28 行）：(到期 monotonic 秒, 帧)
+        self._scheduled: list[tuple[float, CarveraFrame]] = []
+        self.probe_pair_delay_s = max(0.0, float(config.get("probe_pair_delay_s", 2.0)))
+        #: ATC 脚本（M6/M491/M495）与 $H 的异步尾行延时：固件实机是几十秒到分钟级（脚本逐步执行），
+        #: 仿真给个很小的值，让协议层的“等待异步结果行”路径真被跑到
+        self.atc_script_delay_s = max(0.0, float(config.get("atc_script_delay_s", 0.05)))
+
+    def take_due_frames(self) -> list[CarveraFrame]:
+        """取出已到期的计划帧（配对结果、ATC 完成、G28 行等延时上报），传输层在 read 时轮询。"""
+        now = time.monotonic()
+        due = [frame for at, frame in self._scheduled if at <= now]
+        self._scheduled = [item for item in self._scheduled if item[0] > now]
+        return due
+
+    def _schedule_text(self, text: str, delay_s: float | None = None) -> None:
+        """把一行文本按延时排入计划帧队列（固件在 ok 之后异步推送的行）。"""
+        delay = self.atc_script_delay_s if delay_s is None else delay_s
+        self._scheduled.append((
+            time.monotonic() + delay,
+            CarveraFrame(PTYPE_NORMAL_INFO, (text + "\r\n").encode()),
+        ))
 
     def handle(self, frame: CarveraFrame) -> list[CarveraFrame]:
         """处理一帧下行报文，返回零或多帧上行响应（诊断查询走 0x82 独立帧）。"""
@@ -757,20 +778,25 @@ class CarveraDeviceSim:
             if self.state != "Run":
                 return "Can not suspend when not playing file!"
             self.state = "Pause"
-            # 固件先回“排队等清空”，队列清完再回“已暂停”（仿真即时完成，两行一起回）
-            return ["Suspending , waiting for queue to empty...", "Suspended, resume to continue playing"]
+            # 固件多帧应答：先“排队等清空”，再存位置，最后终行“已暂停”（1.0.9/1.1.4 一致）
+            return [
+                "Suspending , waiting for queue to empty...",
+                "now save current pos...",
+                "Suspended, resume to continue playing",
+            ]
         if head == "resume":
             if self.state != "Pause":
                 return "Not suspended"
             self.state = "Run"
-            return "Resuming playing..."
+            return ["Resuming playing...", "Restoring saved XYZ positions and state...", "Playing file resumed"]
         if head == "abort":
             if self.state not in {"Run", "Pause"}:
                 return "Not currently playing"
             self.state = "Idle"
             self.spindle_rpm = 0.0
             self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
-            return "Aborted playing or paused file. "  # 固件原文行尾带一个空格
+            # 固件内部先派发 M5（控制台多一帧 ok），再打印终止行（行尾带一个空格）
+            return ["ok", "Aborted playing or paused file. "]
         if head == "buffer":
             return f"Command buffered: {argument}"
         if head == "M220":
@@ -817,6 +843,8 @@ class CarveraDeviceSim:
         if head == "$H":  # 归零：机械坐标清零并恢复“已回零”标记（HALT 清除走 M999/$X）
             self.mpos = dict.fromkeys(self.mpos, 0.0)
             self.homed = True
+            # 固件回 ok 后由 ATCHandler::on_main_loop 异步补一行 G28 提示再去间隙位
+            self._schedule_text("G28 means goto clearance position on CARVERA")
             return "ok"
         if head == "reset":  # 重启 MCU：固件回显后约 3 秒复位，复位期间不应答
             self.state = "Idle"
@@ -833,10 +861,45 @@ class CarveraDeviceSim:
             if key:
                 self.aux[key] = 1 if match[1] == "1" else 0
             return "ok"
-        match = re.fullmatch(r"M6T(-?\d+)", head) or re.fullmatch(r"M493\.2T(-?\d+)", head)
-        if match:  # 换刀（M6T-1 为卸刀）/指定当前刀具号（M493.2T-1 = 先标记空刀）
+        match = re.fullmatch(r"M493\.2T(-?\d+)", head)
+        if match:  # 指定当前刀具号（M493.2T-1 = 先标记空刀）：同步生效
             self.tool_number = int(match[1])
             return "ok"
+        match = re.fullmatch(r"M6T(-?\d+)", head)
+        if match:  # 换刀（M6T-1 为卸刀）：固件入队 ATC 脚本后立即回 ok，结束再异步推 Done ATC
+            new_tool = int(match[1])
+            old_tool = self.tool_number
+            if new_tool == old_tool:
+                return "ok"  # 目标刀号就是当前刀号：固件什么都不排，不会再有 Done ATC
+            self.tool_number = new_tool
+            if old_tool < 0:
+                marker = f"Start picking new tool: T{new_tool}"
+            elif new_tool < 0:
+                marker = f"Start dropping current tool: T{old_tool}"
+            else:
+                marker = f"Start atc, old tool: T{old_tool}, new tool: T{new_tool}"
+            self._schedule_text("Done ATC")
+            return [marker, "ok"]
+        if head == "M491":
+            # Calibrate：入队 ATC 脚本后立即回 ok，结束再异步推 Done ATC
+            self._schedule_text("Done ATC")
+            return "ok"
+        if head == "M495" or head.startswith("M495."):
+            # 探针/调平/扫描（M495.3、M495 X…）：入队 ATC 脚本后回起始提示行 + ok，结束再异步推 Done ATC
+            self._schedule_text("Done ATC")
+            if head == "M495.3":
+                return "ok"
+            letters = set(re.findall(r"[A-Z]", argument))
+            lines: list[str] = []
+            if {"C", "D"} <= letters:
+                lines.append("Auto scan margin")
+            if "O" in letters:
+                lines.append("Auto z probe for 4 axis" if "F" not in letters else "Auto z probe, offset: 0.000, 0.000")
+            if {"A", "B", "I", "J", "H"} <= letters:
+                lines.append("Auto leveling, grid: 5 * 5 height: 2.00")
+            if "P" in letters:
+                lines.append("Goto path origin first")
+            return [*lines, "ok"] if lines else "ok"
         if head in {"M490.0", "M490.1", "M490.2"}:
             # ATC 夹爪（固件 ATCHandler 真实文案）：UNHOMED 时先回零夹爪再动作
             lines: list[str] = []
@@ -928,7 +991,16 @@ class CarveraDeviceSim:
             return "Settings restored complete."
         if head == "config-default":  # 当前配置设为 default
             return "Settings save as default complete."
-        # M370 清调平、M491 刀具校准、M471/M472 无线探针、M495/M496 探测与 Goto、buffer 预置指令：
+        if head == "M471":
+            # 无线探针配对（§4 配对流程）：主板给接收端发 'P' 后立即回提示行 + ok（进入约 30s
+            # 配对监听），配对结果行是之后主板主动推的异步行（成功 SUCCESS / 窗口超时 TIMEOUT）。
+            # 仿真在 probe_pair_delay_s 后推成功行——真实节奏取决于人按探针（真机实测约 15s）
+            self._scheduled.append((
+                time.monotonic() + self.probe_pair_delay_s,
+                CarveraFrame(PTYPE_NORMAL_INFO, b"WP PAIR SUCCESS!\r\n"),
+            ))
+            return ["Set WP into pairing mode...", "ok"]
+        # M370 清调平、M472 无线探针激光、M496 Goto、buffer 预置指令：
         # 仿真不改变状态，统一应答 ok
         return "ok"
 

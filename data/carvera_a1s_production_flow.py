@@ -874,12 +874,15 @@ FLOW = {
                     "type": "assert", "actual": "mi_wp.probe_address", "operator": "equals", "expected": "${wp_addr}",
                     "message": "M470 设置后 model 回读地址应与输入一致",
                 },
-                {"type": "execute", "operation": "probe_pair", "params": {}},
                 {
-                    "type": "input", "variable": "judge_wp_pair",
-                    "message": "M471 配对成功？（1=是，0=否）", "min": 0, "max": 1,
+                    "type": "confirm",
+                    "message": "点继续后下发 M471 进入配对监听（约 30 秒窗口），请立即长按无线探针约 10 秒（绿灯快闪）进入配对",
                 },
-                {"type": "assert", "actual": "judge_wp_pair", "operator": "equals", "expected": 1},
+                {"type": "execute", "operation": "probe_pair", "params": {}, "save_as": "wp_pair"},
+                {
+                    "type": "assert", "actual": "wp_pair", "operator": "contains", "expected": "SUCCESS",
+                    "message": "M471 配对应收到 WP PAIR SUCCESS!（收到 TIMEOUT! 说明窗口内未完成配对）",
+                },
                 {
                     "type": "input", "variable": "judge_wp_persist",
                     "message": "重启后配对保持？（1=是，0=否）", "min": 0, "max": 1,

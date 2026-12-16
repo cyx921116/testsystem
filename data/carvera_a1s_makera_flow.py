@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """把《MakeraA1S功能测试方案.xlsx》两条记录表写成测试系统流程（幂等：同名流程已存在则跳过）。
 
-依据 MakeraA1S功能测试方案.xlsx 的两个 sheet（功能测试区 26 项 / 疲劳与加工测试区 4 类 16 行）：
+依据 MakeraA1S功能测试方案.xlsx 的两个 sheet（功能测试区 22 项 / 疲劳与加工测试区 4 类）：
 - FUNCTIONAL_FLOW「Makera A1S 功能测试（功能测试区）」：上电归零/诊断信号/风扇/LED 稳定性/
   打刀拉刀/集尘/无线探针/旋转轴/主轴转速/跳动垂直度/重复定位/平行度/初始配置/锚点标定/
-  M376 直线度/平整度/电机异常/激光/吹气/WiFi/摄像头/蓝牙/出厂默认/收尾；
+  平整度/电机异常/激光/吹气/WiFi/摄像头/蓝牙/出厂默认/收尾；
 - FATIGUE_FLOW「Makera A1S 疲劳与加工测试（疲劳测试区）」：2h 疲劳 + 疲劳后晃量异响/WiFi 强度/
   PCB·激光·旋转轴加工/SN/配置备份/截止电压补录/标签贴片。
 
 设计约定（与方案的差异都写在这里）：
+- 本版方案较旧版删除了 CAN 接口（M942）与 X 轴直线度（M376）两项，流程已同步移除；
+  疲劳后主轴异响转速按本版改为 5000/15000/24000 转；
 - 需要人工观测/测量的记录项一律 confirm（操作指引）+ input 弹窗按提示录入：
   判定项填 1/0（1=合格）随后 assert；数值项带录入护栏（min/max）并按方案标准 assert
   （2 丝=0.02mm、1.5 丝=0.015mm、平行度 0.2mm、平整度 0.5mm、PCB 0.1mm、激光 0.4mm、
@@ -257,13 +259,6 @@ FUNCTIONAL_FLOW = {
             _raw("M871 S0"),
             *_j("judge_cabin_fan", "7.1 机舱风扇 S50/S100/S0 三档是否正常？（1=是，0=否）"),
         ], on_fail="continue"),
-        _step("mk1_can", "记录8.1 CAN 接口（M942）", [
-            _c("请将 CAN 测试工装插入机器 CAN 接口，点继续执行 M942"),
-            _raw("M942", save_as="can_resp", timeout_ms=30000),
-            _p("${can_resp}", "M942 测试回显"),
-            *_j("judge_can_ok", "8.1 CAN 接口工作是否正常？（1=是，0=否）"),
-            _c("测试完成，请拔下 CAN 工装"),
-        ], on_fail="continue"),
         # ==== 2、LED 灯条稳定性测试 ====
         _step("mk2_led_stability", "LED 灯条稳定性（check_led + 疲劳文件观测 2min）", [
             _raw("check_led", save_as="led_resp"),
@@ -316,9 +311,10 @@ FUNCTIONAL_FLOW = {
             _raw("get wp", save_as="wp_query"),
             _p("${wp_query}", "get wp 回读"),
             *_j("judge_wp_addr", "1 无线探针接收端地址设置是否成功（对照上方 get wp 回读）？（1=是，0=否）"),
-            _x("probe_pair"),
-            _c("M471 已下发：请长按无线探针进行配对，观察是否成功，点继续"),
-            *_j("judge_wp_pair", "2 无线探针配对是否正常？（1=是，0=否）"),
+            _c("点继续后下发 M471 进入配对监听（约 30 秒窗口），请立即长按无线探针约 10 秒（绿灯快闪）进入配对"),
+            _x("probe_pair", save_as="wp_pair"),
+            _a("wp_pair", "contains", "SUCCESS",
+               "M471 配对应收到 WP PAIR SUCCESS!（收到 TIMEOUT! 说明窗口内未完成配对）"),
             _c("请手动按压无线探针，诊断界面观察触发，点继续读取"),
             _x("diagnose", save_as="dg_wpt"),
             _p("${dg_wpt.probe.probe}", "无线探针触发读数"),
@@ -560,19 +556,6 @@ FUNCTIONAL_FLOW = {
             _p("${pr5.tool.tlo}", "第 5 次 Calibrate TLO"),
             *_m("meas_probe5_range", "有线探针精度：5 次 Calibrate 极差（mm，应 ≤2 丝）", 0, 1, 0, 0.02, unit="mm"),
         ], timeout_ms=300000, on_fail="stop"),
-        # ==== X 轴直线度校准与复检 ====
-        _step("mk4_x_straightness", "X 轴直线度校准（M376）与复检", [
-            _c("请清理台面：台面板左右两端放两个相同厚度量块（精度面朝上，靠 Y 向中心、避开螺丝"
-               "孔），量块上放大理石直尺；有线探针装主轴并移到大理石上方待测区域，点继续"),
-            _raw("M376", save_as="m376", timeout_ms=240000),
-            _p("${m376}", "M376 回显（应报 succeed 与 Total Points/Max deviation）"),
-            *_j("judge_m376_ok", "4 M376 是否执行成功报 succeed？（1=是，0=否）"),
-            *_rec("meas_m376_dev", "4 Max deviation 记录（mm）", 0, 2, unit="mm"),
-            _c("请将百分表装到 Z 轴托板上、表针靠在大理石上表面，检查 X 加工行程内跳动，点继续"),
-            *_m("meas_x_recheck", "5 复检百分表跳动（mm，应在 ±0.03 内）", 0, 1, 0, 0.03, unit="mm"),
-            *_j("judge_archive", "6 是否已把 M376 Total Points 行拷贝到 x_calidata.txt 并存档？"
-               "（1=是，0=否）"),
-        ], timeout_ms=300000, on_fail="stop"),
         # ==== 台面平整度测试 ====
         _step("mk4_flatness", "台面平整度（AutoLevel 5×5 ≤0.5mm）", [
             _c("请清理台面并确保无异物；原点将设在锚点 1 相对 0,0（流程自动设置），点继续"),
@@ -810,12 +793,12 @@ FATIGUE_FLOW = {
             *_j("judge_wobble_visible", "1 主轴是否无明显晃动量？（1=是，0=否）"),
             *_m("meas_wobble", "2 主轴晃动量（mm，应小于 2 丝）", 0, 0.5, 0, 0.02, unit="mm"),
         ], on_fail="continue"),
-        _step("ft4_spindle_noise", "疲劳后主轴异响（3000/7000/14000 转）", [
-            _x("spindle_on", save_as=None, rpm=3000),
+        _step("ft4_spindle_noise", "疲劳后主轴异响（5000/15000/24000 转）", [
+            _x("spindle_on", save_as=None, rpm=5000),
             _sleep(15000),
-            _x("spindle_on", save_as=None, rpm=7000),
+            _x("spindle_on", save_as=None, rpm=15000),
             _sleep(15000),
-            _raw("M3 S14000"),
+            _raw("M3 S24000"),
             _sleep(15000),
             _x("spindle_off"),
             *_j("judge_noise2", "1 三档转速下主轴是否无明显异响？（1=是，0=否）"),
