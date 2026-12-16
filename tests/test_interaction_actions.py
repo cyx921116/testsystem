@@ -897,3 +897,98 @@ def test_camera_view_popup_carries_device_target(admin: TestClient) -> None:
     assert respond(admin, run["id"], popup, "camera_view").status_code == 200
     run = wait_run_finished(admin, run["id"])
     assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+# ---------- 人工弹窗里的设备诊断状态 ----------
+
+
+def test_confirm_popup_carries_live_carvera_diagnostics(admin: TestClient) -> None:
+    """Carvera 通讯项上的人工弹窗带着设备诊断快照（status + diag），等待期间持续刷新。"""
+    carvera_step = {
+        **step("check", "设备状态确认", [{"type": "confirm", "message": "请对照设备诊断状态确认后继续"}]),
+        "protocol": "carvera",
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0015")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "confirm"
+    snapshot = popup["diagnostics"]
+    assert snapshot["status"]["state"] == "Idle"
+    assert snapshot["status"]["mpos"]
+    assert snapshot["diag"]["limits"]["cover"] == 1
+    assert snapshot["diag"]["rssi"] == -37
+    assert not snapshot.get("error")
+    assert snapshot["updated_at"]
+    # 弹窗不操作时执行线程每秒刷新一次快照（前端轮询运行详情即可看到最新状态）
+    first_updated = snapshot["updated_at"]
+    deadline = time.monotonic() + 4
+    refreshed = None
+    while time.monotonic() < deadline:
+        candidate = get_run(admin, run["id"])["interactions"][0].get("diagnostics")
+        if candidate and candidate.get("updated_at") != first_updated:
+            refreshed = candidate
+            break
+        time.sleep(0.1)
+    assert refreshed is not None, "等待弹窗期间设备诊断快照应定时刷新"
+    assert refreshed["status"]["state"] == "Idle"
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+def test_non_carvera_popup_has_no_diagnostics(admin: TestClient) -> None:
+    """非 Carvera 通讯项（内置仿真器）的人工弹窗不带设备诊断区。"""
+    script_id = create_script(admin, v1_script([
+        step("check", "普通确认", [{"type": "confirm", "message": "请确认"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0016")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert "diagnostics" not in popup
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+def test_confirm_popup_survives_diagnostics_read_failure(admin: TestClient, monkeypatch) -> None:
+    """设备诊断读取失败只写进快照的 error，不拦住弹窗、也不影响确认后继续测试。"""
+    from testsystem.protocols import CarveraProtocol, ProtocolError
+
+    def boom(self, *args, **kwargs):
+        raise ProtocolError("设备无响应")
+
+    monkeypatch.setattr(CarveraProtocol, "request", boom)
+    carvera_step = {
+        **step("check", "设备状态确认", [{"type": "confirm", "message": "请确认"}]),
+        "protocol": "carvera",
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0017")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    snapshot = popup["diagnostics"]
+    assert "设备无响应" in snapshot["error"]
+    assert "status" not in snapshot and "diag" not in snapshot
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+def test_retry_ask_popup_carries_carvera_diagnostics(admin: TestClient) -> None:
+    """失败后「是否重测」弹窗同样带设备诊断快照，操作员据此判断是否重测。"""
+    carvera_step = {
+        **step("check", "失败重测试确认", [
+            {"type": "assert", "actual": "A", "operator": "equals", "expected": "B"},
+        ]),
+        "protocol": "carvera",
+        "retry_ask": True,
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0018")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "retry_ask"
+    snapshot = popup["diagnostics"]
+    assert snapshot["status"]["state"] == "Idle"
+    assert snapshot["diag"]["estop"] == 0
+    assert respond(admin, run["id"], popup, "skip").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"

@@ -1,9 +1,13 @@
 <script setup lang="ts">
 /** 设备诊断页：连接 Carvera 后像官方上位机的设备诊断页一样直接开关主轴/风扇/照明等，
  *  并实时查看限位、急停、温度与信号强度。连接与轮询与手动控制页共享（见 carveraConnection）。 */
-import { onMounted, onUnmounted, reactive } from "vue";
+import { computed, onMounted, onUnmounted, reactive } from "vue";
 import { toast } from "../stores/toast";
 import { formatTime } from "../lib/format";
+import {
+  DIAG_CONTROLS, DIAG_INFOS, DIAG_MONITORS, diagMonitorState,
+} from "../lib/deviceDiagnostics";
+import type { DiagControlDef, DiagMonitorDef } from "../lib/deviceDiagnostics";
 import {
   baudrate, baudrates, bootstrap, canConnect, connect, connectSimulator, disconnect,
   connBadge, connError, connection, connectionLabel, connected, connecting, diag, diagError, diagUpdatedAt,
@@ -28,70 +32,22 @@ const pendingControl = reactive<Record<string, { value: boolean; at: number }>>(
 /** 滑条设定值：主轴默认 0（防止误启动），其余默认 100% */
 const setpoints = reactive<Record<string, number>>({ spindle: 0, spindle_fan: 100, laser: 100, ext_out: 100, vacuum: 100 });
 
-interface DiagControl {
-  key: string;
-  label: string;
-  /** 小字提示：对应规约指令 */
-  hint: string;
-  /** 开/关指令；带滑条时开启指令同时带设定值参数 */
-  onOp?: string;
-  offOp?: string;
-  /** 滑条范围（min 为规约下限：主轴风扇 20~100、激光功率 10~100）；无 max 表示纯开关 */
-  min?: number;
-  max?: number;
-  step?: number;
-  unit?: string;
-  /** 滑条值对应的指令参数名 */
-  param?: string;
-  /** 滑条拖动单独走的指令（激光功率 M325 与进入激光模式 M321 不同指令） */
-  sliderOp?: string;
-  /** 设备当前开关状态（诊断回读） */
-  state: () => boolean | null | undefined;
-  /** 中间实时数值（主轴当前转速、输出功率等） */
-  live?: () => number | null | undefined;
-}
-
-const diagControls: DiagControl[] = [
-  {
-    key: "spindle", label: "主轴", hint: "M3 S / M5", onOp: "spindle_on", offOp: "spindle_off",
-    min: 0, max: 14000, step: 100, unit: " rpm", param: "rpm",
-    state: () => diag.value?.spindle?.on, live: () => status.value?.spindle?.current,
-  },
-  {
-    key: "spindle_fan", label: "主轴风扇", hint: "M811 S / M812（20~100）", onOp: "spindle_fan_on", offOp: "spindle_fan_off",
-    min: 20, max: 100, step: 5, unit: "%", param: "percent",
-    state: () => diag.value?.fan?.on, live: () => diag.value?.fan?.power,
-  },
-  {
-    key: "laser", label: "激光", hint: "M321 / M322 · 功率 M325（10~100）", onOp: "laser_enter", offOp: "laser_exit", sliderOp: "set_laser_power",
-    min: 10, max: 100, step: 5, unit: "%", param: "percent",
-    state: () => diag.value?.laser?.on, live: () => diag.value?.laser?.power,
-  },
-  {
-    key: "ext_out", label: "扩展输出", hint: "M851 S / M852（0~100）", onOp: "ext_out_on", offOp: "ext_out_off",
-    min: 0, max: 100, step: 5, unit: "%", param: "percent",
-    state: () => diag.value?.misc?.ext_out, live: () => diag.value?.misc?.ext_out_level,
-  },
-  {
-    key: "vacuum", label: "sw_enclosureFan", hint: "M801 S / M802（集尘/电控箱风扇）", onOp: "vacuum_on", offOp: "vacuum_off",
-    min: 0, max: 100, step: 5, unit: "%", param: "percent",
-    state: () => diag.value?.vacuum?.on, live: () => diag.value?.vacuum?.power,
-  },
-  { key: "light", label: "照明灯", hint: "M821 / M822", onOp: "light_on", offOp: "light_off", state: () => diag.value?.misc?.light },
-  { key: "air", label: "sw_a1s_air", hint: "M7 / M9（吹气）", onOp: "air_blow_on", offOp: "air_blow_off", state: () => diag.value?.air },
-  { key: "probe_charge", label: "无线探针充电", hint: "M841 / M842", onOp: "wp_change_power_on", offOp: "wp_change_power_off", state: () => diag.value?.probe_charge },
-];
+/** 诊断变量与人工弹窗共用同一份定义（lib/deviceDiagnostics.ts）；这里把当前回读值传进去。 */
+const snapshot = computed(() => ({ status: status.value, diag: diag.value }));
+const diagControls = DIAG_CONTROLS;
+const diagMonitors = DIAG_MONITORS;
+const diagInfos = DIAG_INFOS;
 
 /** 开关的显示状态：设备回读 + 3 秒内的目标值覆盖（掩盖诊断回读滞后，避免开关弹回）。 */
-function controlOn(c: DiagControl): boolean {
-  const device = Boolean(c.state());
+function controlOn(c: DiagControlDef): boolean {
+  const device = Boolean(c.state(snapshot.value));
   const pending = pendingControl[c.key];
   if (pending && pending.value !== device && Date.now() - pending.at < 3000) return pending.value;
   return device;
 }
 
-function liveValue(c: DiagControl): string {
-  const value = c.live?.();
+function liveValue(c: DiagControlDef): string {
+  const value = c.live?.(snapshot.value);
   return value === undefined || value === null ? "—" : `${value}${c.unit || ""}`;
 }
 
@@ -99,13 +55,13 @@ function liveValue(c: DiagControl): string {
 function prunePendingControl() {
   for (const [key, pending] of Object.entries(pendingControl)) {
     const control = diagControls.find((item) => item.key === key);
-    const device = control ? Boolean(control.state()) : null;
+    const device = control ? Boolean(control.state(snapshot.value)) : null;
     if (Date.now() - pending.at >= 3000 || device === pending.value) delete pendingControl[key];
   }
 }
 
 /** 切换基本控制开关：开启时带滑条设定值（主轴为 0 时不下发，提示先设转速）。 */
-async function toggleControl(c: DiagControl) {
+async function toggleControl(c: DiagControlDef) {
   const target = !controlOn(c);
   const op = target ? c.onOp : c.offOp;
   if (!op) return;
@@ -127,7 +83,7 @@ async function toggleControl(c: DiagControl) {
 }
 
 /** 滑条拖动提交（@change）：开关打开时立即下发；关闭状态只记录设定值，开启后生效。 */
-async function onSliderCommit(c: DiagControl) {
+async function onSliderCommit(c: DiagControlDef) {
   if (c.max === undefined) return;
   const op = c.sliderOp || c.onOp;
   if (!op || !controlOn(c)) return;
@@ -138,33 +94,11 @@ async function onSliderCommit(c: DiagControl) {
 
 // ---------- 状态监测与设备信息 ----------
 
-interface DiagMonitor {
-  key: string;
-  label: string;
-  hint: string;
-  /** 触发时按告警色显示（急停） */
-  danger?: boolean;
-  value: () => number | null | undefined;
+function monitorState(m: DiagMonitorDef): "on" | "off" | "unknown" {
+  return diagMonitorState(m.value(snapshot.value));
 }
 
-const diagMonitors: DiagMonitor[] = [
-  { key: "x_plus", label: "X+ 限位", hint: "limits.x_plus", value: () => diag.value?.limits?.x_plus },
-  { key: "y_plus", label: "Y+ 限位", hint: "limits.y_plus", value: () => diag.value?.limits?.y_plus },
-  { key: "z_plus", label: "Z+ 限位", hint: "limits.z_plus", value: () => diag.value?.limits?.z_plus },
-  { key: "a_plus", label: "A+ 限位", hint: "limits.a_plus", value: () => diag.value?.limits?.a_plus },
-  { key: "probe", label: "探针", hint: "probe", value: () => diag.value?.probe?.probe },
-  { key: "calib", label: "校准", hint: "calib", value: () => diag.value?.probe?.calib },
-  { key: "estop", label: "急停", hint: "estop", danger: true, value: () => diag.value?.estop },
-  { key: "cover", label: "上盖开关", hint: "limits.cover", value: () => diag.value?.limits?.cover },
-];
-
-function monitorState(m: DiagMonitor): "on" | "off" | "unknown" {
-  const value = m.value();
-  if (value === undefined || value === null) return "unknown";
-  return Number(value) === 1 ? "on" : "off";
-}
-
-function monitorText(m: DiagMonitor): string {
+function monitorText(m: DiagMonitorDef): string {
   const state = monitorState(m);
   if (state === "unknown") return "—";
   if (state === "on") return m.danger ? "已触发" : "触发";
@@ -349,17 +283,9 @@ function onTransportChange(value: CarveraTransport) {
           <div><span class="eyebrow">DEVICE INFO</span><h2>设备信息</h2></div>
         </div>
         <div class="diag-grid diag-info-grid">
-          <div class="diag-info">
-            <span>主轴温度 <small>S.temp</small></span>
-            <strong>{{ infoText(status?.spindle?.temp, "℃") }}</strong>
-          </div>
-          <div class="diag-info">
-            <span>st_enclosure_temp <small>S.cabinet_temp</small></span>
-            <strong>{{ infoText(status?.spindle?.cabinet_temp, "℃") }}</strong>
-          </div>
-          <div class="diag-info">
-            <span>信号强度 <small>diagnose RSSI</small></span>
-            <strong>{{ infoText(diag?.rssi, " dBm") }}</strong>
+          <div v-for="info in diagInfos" :key="info.key" class="diag-info">
+            <span>{{ info.label }} <small>{{ info.hint }}</small></span>
+            <strong>{{ infoText(info.value(snapshot), info.unit) }}</strong>
           </div>
         </div>
       </article>

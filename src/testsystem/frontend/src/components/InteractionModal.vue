@@ -10,6 +10,7 @@
  */
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import AppModal from "./AppModal.vue";
+import DeviceDiagnosticsPanel from "./DeviceDiagnosticsPanel.vue";
 import { ApiError, api } from "../lib/api";
 import { playAttention } from "../lib/sound";
 import type { RunInteraction, TestRun } from "../lib/types";
@@ -159,7 +160,7 @@ async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_a
     :open="!!interaction"
     :title="isRetryAsk ? '测试项失败，是否重测？' : isInput ? '请输入数值' : '请确认后继续'"
     :eyebrow="isRetryAsk ? '失败处理' : isInput ? '人工输入数值' : '人工确认'"
-    width="480px"
+    :width="interaction?.diagnostics ? '640px' : '480px'"
     mandatory
   >
     <p v-if="itemName" class="interaction-item">
@@ -167,6 +168,7 @@ async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_a
     </p>
     <!-- tabindex=-1：确认弹窗的焦点落在这里，键盘焦点不出弹窗，回车也不会误触确认 -->
     <p ref="messageEl" class="interaction-message" tabindex="-1">{{ interaction?.message }}</p>
+    <DeviceDiagnosticsPanel v-if="interaction?.diagnostics" :diagnostics="interaction.diagnostics" />
     <form v-if="isInput" class="interaction-input-row" @submit.prevent="submit('input')">
       <input
         ref="inputEl"

@@ -238,7 +238,7 @@
 
 **调试状态** `{paused, paused_at, mode: "step"|"continue", start_mode: "breakpoint"|"only"|"from", target, target_done, breakpoints: [步骤ID], variables, prints: [{label, value, attempt, step}], finished}`。`start_mode` 是执行范围（`breakpoint` 断点单步 / `only` 只执行选中步骤 / `from` 从选中步骤开始）；`target` 是 `only`/`from` 的目标测试节点 ID，`target_done` 表示目标是否真的执行到（`from` 可能被前置条件跳过，此时运行 `error` 会说明）。`variables` 暂停时是即将执行的那个测试项**执行前**的变量，执行完立刻刷新为执行后的值；调试结束后仍返回最终状态（`finished: true`）。`only`/`from` 不暂停，没有单步/继续命令；被跳过的 v1 测试项保持 `PENDING`，`message` 为「未执行（调试：…）」。
 
-**人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作）`interactions: [{id, run_id, kind: "confirm"|"input", message, item_path, unit, min, max, timeout_ms, created_at}]`。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面的项为 `操作员终止测试，本项未执行`。含这两个动作的流程不能用于老化（无人值守，通道会一直等）。
+**人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作）`interactions: [{id, run_id, kind: "confirm"|"input"|"retry_ask", message, item_path, unit, min, max, timeout_ms, created_at, diagnostics?}]`。`diagnostics` 可选：当前测试项的通讯项是 Carvera 协议时带上设备诊断快照 `{status, diag, updated_at, error?}`（`status` 为 `?` 状态查询的解析结果、`diag` 为 `diagnose` 的解析结果，等待弹窗期间每秒刷新；`error` 是读取失败的说明，只用于弹窗提示，不拦截流程）；其它协议不带该字段。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面的项为 `操作员终止测试，本项未执行`。含这两个动作的流程不能用于老化（无人值守，通道会一直等）。
 
 **扫码预检的判定顺序**（`message` 按先命中的那条给出）：本流程已有合格报告 → 本流程复测次数用完 → 本工位有正式测试在跑（`active_run_id` 是它，执行台据此恢复）→ 本工位被暂停的单步调试占着（`active_run_id` 仍为 `null`，不交给执行台）→ 该 SN 正在其他工位测试中 → 流程要用的串口 / 设备被占用 → 全部工位 RUNNING 总数达到并行上限（`max_parallel_tests`）→ 上次失败允许复测 → 可以开始。前两条按「SN + 流程」判定，MES 配置关掉 `repeat_test_guard` 时整体跳过（任何 SN 可用任意流程反复测试）。
 
@@ -632,6 +632,33 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 | `POST /api/test-runs`（流程断言） | 断言「等于 / 不等于」在两侧都是数值时按近似相等比较（相对容差 1e-9、绝对容差 1e-12）；文本与数值仍严格区分，其余判定方式不变 |
 
 **没有新增数据表**，`aging_channels` 补了 `script_id` / `script_name` / `script_version` / `flow_json` 四列（服务启动时自动补，不需要手工迁移）。
+
+## 25. 0.12.0 的改动（相对提交 `87def15`）
+
+0.12.0 相对 0.11.0（tag 提交 `87def15`，2026-12-16）的主要变化：固件仓版本化（内容寻址 + 多版本 + 激活回滚）、设备操控三合一页（新「机器配置」标签）、人工弹窗带上设备诊断快照（`interactions[].diagnostics`）、测试项失败重测询问与人工弹窗重测、动作级屏蔽、蓝牙配网动作、Carvera 全指令异步结果行与忙态处理。字段与错误码以对应章节的表格为准。
+
+**新增接口**
+
+| 模块 | 接口 |
+| --- | --- |
+| 固件 | `POST /api/firmware/{entry_id}/activate`（把一个历史版本设回当前版本 / 回滚；流程与烧录台里没钉版本的引用从此烧这一版）。404 `固件未登记：…` |
+
+**有变化的接口**
+
+| 接口 | 变化 |
+| --- | --- |
+| `GET /api/firmware` | 同名固件的**全部版本**各一条，`active: true` 是当前版本；固件以文件名为身份做版本管理（同名重新登记 = 新增版本条目，旧版本与文件保留） |
+| `POST /api/firmware`、`POST /api/firmware/upload` | 新增 `component`、`set_active`（默认 true）；内容寻址存 `blobs/<sha256><扩展名>`；**同名同版本号唯一**：被另一份内容占用时拒绝登记（422 `版本号已存在：…`；Hub 409 回滚不留变更日志） |
+| `POST /api/firmware/{name}/verify` | 参数可为固件名（校验**当前版本**）、条目 ID 或 `名称@版本`（校验钉住的版本） |
+| `DELETE /api/firmware/{name}` | 按条目 ID 或 `名称@版本` 删**单个版本**；按裸固件名删该固件名的**全部版本**；删当前版本且还有剩余时当前版本自动移到剩余最新一版；返回多 `removed[]`；引用检查覆盖钉住被删版本与排队 / 执行中任务 |
+| `POST /api/v1/ingest/flash` | 新增 `job`（单个任务对象，终端上行口径；`jobs` 数组仍兼容并存）；非法元素 / 字段类型 422 并带字段名（修复 Hub 原先静默丢弃 `jobs` 数组） |
+| `GET /api/test-runs/{run_id}`（运行详情） | `interactions[]` 新增可选 `diagnostics`（当前测试项通讯项为 Carvera 协议时带 `{status, diag, updated_at, error?}`，弹窗等待期间每秒刷新；读取失败只用于弹窗提示、不拦截流程）；`interactions[].kind` 增加 `retry_ask`（测试项失败后的重测询问弹窗） |
+
+**流程与数据**
+
+- 流程动作新增 `"disabled": true`（动作级屏蔽：执行时跳过、不占测试项时限与通讯）；测试项新增 `"retry_ask": true`（失败弹窗询问是否重测，老化流程禁用）；新动作 `ble_provision`（蓝牙 BluFi 配网：SSID / 密码 / 设备名 / MAC 支持 `${变量}`，自带蓝牙链路不占通讯项）。
+- 数据迁移（启动自动，无需手工）：终端库 `flash_jobs` 补 `firmware_id` 列；Hub 库结构 v5→v6（`firmware` 表主键改为 `id`、加 `active`，同名多版本并存）；固件仓文件迁入内容寻址 `blobs/<sha256><扩展名>`，老 `firmware.json` 条目自动补 `stored_name` / `active`。
+- 设备操控页：`/manual`、`/diagnostics` 旧路径重定向到 `/device?tab=…`。
 
 ## 24. 0.11.0 的改动（相对提交 `3fafd90`）
 

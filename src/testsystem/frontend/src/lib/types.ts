@@ -1,5 +1,7 @@
 /** 后端 API 实体类型：与 app.py / auth.py / mes_master.py 的响应结构对应。 */
 
+import type { DiagnosticSnapshot } from "./deviceDiagnostics";
+
 export interface User {
   username: string;
   display_name: string;
@@ -236,6 +238,8 @@ export interface RunInteraction {
   /** camera_view 且 mode=device：设备 IP 与摄像头流端口（ws://host:port/ws_video） */
   host?: string;
   port?: number;
+  /** 人工确认 / 输入 / 重测询问弹窗期间：Carvera 设备诊断状态快照（等待时定时刷新，供人工判断状态） */
+  diagnostics?: DiagnosticSnapshot | null;
   created_at: string;
 }
 
