@@ -10,6 +10,7 @@
  */
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import AppModal from "./AppModal.vue";
+import DeviceDiagnosticsPanel from "./DeviceDiagnosticsPanel.vue";
 import { ApiError, api } from "../lib/api";
 import { playAttention } from "../lib/sound";
 import type { RunInteraction, TestRun } from "../lib/types";
@@ -30,6 +31,8 @@ const interaction = computed<RunInteraction | null>(() => {
 const queuedCount = computed(() => Math.max(0, (props.run?.interactions || [])
   .filter((item) => item.kind !== "camera_view").length - 1));
 const isInput = computed(() => interaction.value?.kind === "input");
+/** 失败后询问是否重测（测试项勾了「失败后询问是否重测」时，断言/执行失败会弹这个） */
+const isRetryAsk = computed(() => interaction.value?.kind === "retry_ask");
 const itemName = computed(() => {
   const path = interaction.value?.item_path;
   return path ? props.run?.items.find((item) => item.path === path)?.name ?? "" : "";
@@ -90,7 +93,7 @@ const remainingText = computed(() => {
   return `剩余 ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}，超时未操作本测试项按失败处理`;
 });
 
-async function submit(action: "confirm" | "input" | "abort") {
+async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_ask" | "skip") {
   const current = interaction.value;
   if (!current || submitting.value) return;
   let value: number | undefined;
@@ -125,6 +128,16 @@ async function submit(action: "confirm" | "input" | "abort") {
     // 确认框开着的那几秒里，这个弹窗可能已经被处理（超时、别处点了确认）：不再对它发终止
     if (!ok || interaction.value?.id !== current.id) return;
   }
+  if (action === "retry") {
+    // 重新测试此测试项：本次尝试按失败收场、整项从头重跑（弹窗会再次弹出），二次确认防手滑
+    const ok = await confirmDialog({
+      title: "重新测试此测试项",
+      message: "确定本项人工确认失败并重新测试吗？当前尝试按失败记录，测试将从本项的第一个动作重新开始。",
+      confirmLabel: "重新测试",
+      danger: true,
+    });
+    if (!ok || interaction.value?.id !== current.id) return;
+  }
   submitting.value = true;
   error.value = "";
   try {
@@ -145,9 +158,9 @@ async function submit(action: "confirm" | "input" | "abort") {
 <template>
   <AppModal
     :open="!!interaction"
-    :title="isInput ? '请输入数值' : '请确认后继续'"
-    :eyebrow="isInput ? '人工输入数值' : '人工确认'"
-    width="480px"
+    :title="isRetryAsk ? '测试项失败，是否重测？' : isInput ? '请输入数值' : '请确认后继续'"
+    :eyebrow="isRetryAsk ? '失败处理' : isInput ? '人工输入数值' : '人工确认'"
+    :width="interaction?.diagnostics ? '640px' : '480px'"
     mandatory
   >
     <p v-if="itemName" class="interaction-item">
@@ -155,6 +168,7 @@ async function submit(action: "confirm" | "input" | "abort") {
     </p>
     <!-- tabindex=-1：确认弹窗的焦点落在这里，键盘焦点不出弹窗，回车也不会误触确认 -->
     <p ref="messageEl" class="interaction-message" tabindex="-1">{{ interaction?.message }}</p>
+    <DeviceDiagnosticsPanel v-if="interaction?.diagnostics" :diagnostics="interaction.diagnostics" />
     <form v-if="isInput" class="interaction-input-row" @submit.prevent="submit('input')">
       <input
         ref="inputEl"
@@ -179,12 +193,18 @@ async function submit(action: "confirm" | "input" | "abort") {
 
     <template #footer>
       <div class="left">
+        <button v-if="isRetryAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('retry_ask')">
+          {{ submitting ? "请稍候…" : "重新测试此测试项" }}
+        </button>
+        <button v-if="isRetryAsk" class="btn btn-secondary" type="button" :disabled="submitting" @click="submit('skip')">
+          不重测，继续
+        </button>
         <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting" @click="submit('abort')">终止测试</button>
       </div>
       <button v-if="isInput" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('input')">
         {{ submitting ? "提交中…" : "提交数值" }}
       </button>
-      <button v-else class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
+      <button v-else-if="!isRetryAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
         {{ submitting ? "请稍候…" : "确认继续" }}
       </button>
     </template>

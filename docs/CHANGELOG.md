@@ -6,6 +6,50 @@
 
 ---
 
+## 0.12.0（2026-12-16）
+
+### 新增
+
+- **设备操控三合一页**：手动控制 / 设备诊断 / 机器配置合并为「设备操控」页三标签（`/device?tab=…`，`/manual` 与 `/diagnostics` 旧路径重定向，老书签不断链）；三标签共享同一设备连接，页内切换不断开、离开才释放。新增「机器配置」标签：读写设备 SD 卡 `config.txt`，键目录与官方控制器 `config_ca1.json` 同源（基础 11 键 + 高级 56 键 + 恢复），改过的键标「未应用」逐键 `config-set` 写回、失败键单独提示。
+- **固件仓版本化**：固件以文件名为身份做版本管理——内容寻址存 `blobs/<sha256><扩展名>`（同内容去重），同名重新登记 = 新增版本条目，`active` 为当前版本并可回滚（新接口 `POST /api/firmware/{entry_id}/activate`）；「名称@版本」钉住引用（校验 / 删除 / 烧录），烧录任务提交即钉住 `firmware_id`（排队期间换版本 / 切当前版本不偷换这一单）。固件页改版（一行一固件 + 版本历史抽屉）与烧录台改版（工位卡片绑定、扫码回车直烧）。
+- **固件版本号唯一**：同名固件同一版本号只能对应一份内容，被另一份内容占用时拒绝登记（本机 422、Hub 409 并回滚不留变更日志），防止「名称@版本」引用随时间悄悄指向不同内容；删除版本后可重用。
+- **测试项「失败后询问是否重测」**（`retry_ask`）：本项断言 / 执行失败时弹窗由操作员决定——「重新测试此测试项」整项从第一个动作重跑（次数不限、由人判断）或「不重测，继续」按失败收场；勾选后自动重试预算不再生效；老化流程禁止勾选。
+- **人工弹窗「重新测试此测试项」**：确认 / 输入 / 重测询问弹窗新增重测按钮（二次确认）——当前尝试按失败记录，测试项从第一个动作重新开始，attempts 递增、打印留「人工确认·重测」痕迹；重测后的弹窗超时仍按失败。
+- **人工弹窗实时显示设备诊断状态**：弹窗等待员工期间，通讯项为 Carvera 时用同一连接每秒查询 `?` 与 `diagnose`，快照 `{status, diag, updated_at, error?}` 随 `interactions[].diagnostics` 下发；弹窗用与「设备操控 → 设备诊断」同一套变量定义（`lib/deviceDiagnostics.ts`）实时显示基本控制 8 项、状态监测 8 项、设备信息 3 项；其它协议不显示；读取失败只在面板提示、不拦截流程。
+- **动作级屏蔽**：流程动作可加 `"disabled": true`——执行时跳过该动作（不执行、不占时限与通讯），运行 / 调试打印留「已屏蔽」；编辑器 v1 / v2 动作行加 ⊘ 切换。
+- **蓝牙配网（BluFi）流程动作 `ble_provision`**：按规约 V0.16 第 4 章实现完整 BluFi 协议栈（帧编解码、DH 安全协商、AES-128-CFB8、分片重组、设备错误码中文化）；SSID / 密码 / 设备名 / MAC 支持 `${变量}`，执行进度实时写测试项 message；不占通讯项。
+- **Carvera 全指令异步结果行处理**：M471 `probe_pair` 等 ok 之后的 `WP PAIR SUCCESS!/TIMEOUT!`；M6T / M491 / M495 等 ATC 脚本指令等 `Done ATC`（300s 上限，无脚本入队标记时不干等；`Kernel is halted!` / `Abort from ATC` 抛错）；`$H` / G28 收掉异步尾行 `G28 means goto clearance position on CARVERA`；abort / suspend / resume 的多帧应答等到终行返回；固件异步推送行（WP voltage / WP power / RF Received Data / Aborted by halt 等）在等文本应答时跳过并记日志；`?` / `diagnose` 只认 0x81 / 0x82 帧、跳过 0x90 文本帧。
+- **Carvera 忙态识别与下发拦截**：超时后探测一次 `?` 分级提示（设备仍在执行可加大 timeout_ms / Alarm 带停机原因 / 空闲未应答 / 真无响应）；超时放弃的上一条记为「未应答」，下次下发前查状态仍忙就拒绝下发（一个字节都不发）；逃生命令（`?`、`diagnose`、abort / suspend / resume / estop、M999、$X、reset、Player 族）不参与拦截。
+- **Carvera 新一代固件（A1S v0.0.13 / MakeraZ1 1.1.4）对齐**：play / config_and_run / download_file / upload_file 下发前先做 HALT 预检并报停机原因（中文译码 + `$X` / `$H` 指引）；新代固件 play 成功静默时轮询状态确认（不再误报超时）；内置仿真器按 A1S 真实语义重建（身份、HALT 状态机、ATC 夹爪三态、静默 play、传输槽独占、新代应答文案）；硬件交互日志并入标准日志。
+- **启动后自动打开控制台首页**（终端角色默认；`--no-browser` 或 `TESTSYSTEM_NO_BROWSER=1` 关闭，hub / cloud 不弹）。
+- **烧录可靠性改进**：ESP（esptool）配置口不在位自动跟随乐鑫原生 USB 串口、重连前真睡满间隔、长阶段静默心跳；Flash Magic 通讯抖动自动重试重进 ISP、默认超时按固件大小估算、检测 Flash Magic 图形界面占口并提醒。
+
+### 变化
+
+- 固件接口按版本化调整：`GET /api/firmware` 同名全版本各一条（`active: true` 为当前版本）；`POST /api/firmware`、`/api/firmware/upload` 新增 `component`、`set_active` 参数；`verify` 参数可为固件名（当前版本）、条目 ID 或 `名称@版本`；`DELETE /api/firmware/{name}` 按 ID 或 `名称@版本` 删单个版本、按裸名删全部版本，返回多 `removed[]`；新增 `POST /api/firmware/{entry_id}/activate`。
+- `POST /api/v1/ingest/flash` 新增 `job`（单个任务对象，终端上行口径；兼容 `jobs` 数组），非法元素 / 字段类型 422 带字段名（修复 Hub 原先把 `jobs` 数组静默丢弃）。
+- 运行详情 `interactions[]` 新增可选 `diagnostics` 字段。
+- 流程定义：动作字段 `disabled`、测试项 `retry_ask`、新动作 `ble_provision`；老流程无需迁移。
+- 设备操控页路由：`/manual`、`/diagnostics` 重定向到 `/device?tab=…`。
+- 固件仓启动自动迁移：老 `firmware.json` 条目补 `stored_name` / `active`，根目录散装 hex/bin 迁入内容寻址 `blobs/`；Hub 库结构 v6（`firmware` 表改 `id` 主键 + `active`，同名多版本并存）。
+- 终端库 `flash_jobs` 补 `firmware_id` 列（启动自动补）。
+
+### 修复
+
+- 单步调试「中止」立即生效（动作边界与 sleep 分段之间可中断）；停止中重复点「中止」幂等受理，弹窗明示等待当前动作返回；中止类用例等待预算 1.2s→5s（修 CI 慢机误报）。
+- 动作类型下拉、变量 / 信号弹层可用滚轮下翻（菜单内滚动不再触发关闭）。
+- 设备诊断页与手动控制页共享连接仓库（`stores/carveraConnection.ts`），互切不断开；手动控制页布局减拥挤。
+- Hub 固件同步 `_upsert_firmware` 事务内查重（冲突 409 回滚不留变更日志）；`ingest/flash` 的 `jobs` 数组不再被丢弃。
+- 若干调试 / 老 Windows 机器上的偶发失败修正（`wait_item_settled` 容忍暂停可见时明细尚未登记等）。
+
+### 升级注意
+
+- 升级前先备份 `data` 目录。打包版在线更新只换程序目录，**保留现网 `data/` 与 `testsystem.conf`**（更新包里的 `data/` 一律丢弃）。
+- 固件仓首次启动自动迁移到内容寻址结构：老 `firmware.json` 条目自动补 `stored_name` / `active`，散装固件文件移入 `blobs/`。流程里按名引用仍指向当前版本；要钉版本用 `名称@版本`。
+- 同名同版本号现在只能对应一份内容：已有同名同版本多份内容的老数据按登记时间取最新保留兼容；新登记撞已占用版本号会被拒绝（改版本号或先删旧版本）。
+- 新动作 / 字段（`ble_provision`、动作 `disabled`、测试项 `retry_ask`）老流程不受影响，按需在流程编辑器里添加并保存。
+- 接口逐条对照见[接口参考第 25 节](API.md#25-0120-的改动相对提交-87def15)。
+
 ## 0.11.0（2026-12-13）
 
 ### 新增

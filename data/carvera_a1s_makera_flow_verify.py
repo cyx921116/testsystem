@@ -101,7 +101,7 @@ INPUT_DEFAULTS = {
     "meas_mv_yp": 0.005, "meas_mv_zn": 0.005, "meas_mv_zp": 0.005,
     "meas_par_x": 0.1, "meas_par_y": 0.1,
     "meas_anchor_x": 120, "meas_anchor_y": 90, "meas_probe5_range": 0.01,
-    "meas_m376_dev": 0.02, "meas_x_recheck": 0.02, "meas_flat_dev": 0.2,
+    "meas_flat_dev": 0.2,
     "meas_focus": 38,
     "meas_wobble": 0.01, "meas_rssi": -55,
     "meas_block_len": 20.05, "meas_block_width": 12.05, "meas_block_depth": 1.03,

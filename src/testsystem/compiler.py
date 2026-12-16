@@ -79,7 +79,7 @@ class ScriptValidationError(ValueError):
 
 
 def _normalize_disabled(node: dict[str, Any], path: str, errors: list[str]) -> None:
-    """校验并规范化测试项的屏蔽标记 ``disabled``（true = 执行时跳过该项）。
+    """校验并规范化屏蔽标记 ``disabled``（true = 执行时跳过；用于测试项与动作两级）。
 
     只允许布尔值：缺省或 false 直接去掉这个键，编译后的定义就是执行依据，
     执行端只认 ``disabled is True``，不必处理 0/""/"false" 这类含糊写法。
@@ -89,7 +89,7 @@ def _normalize_disabled(node: dict[str, Any], path: str, errors: list[str]) -> N
         node.pop("disabled", None)
         return
     if not isinstance(value, bool):
-        errors.append(f"{path}.disabled 必须是布尔值（true 表示屏蔽该项测试）")
+        errors.append(f"{path}.disabled 必须是布尔值（true 表示屏蔽，执行时跳过）")
         return
     node["disabled"] = True
 
@@ -312,6 +312,8 @@ def _validate_action(
     if not isinstance(action, dict):
         errors.append(f"{path} 必须是对象")
         return
+    # 屏蔽的动作同样参与字段校验：屏蔽是“暂时不执行”，字段本身仍要合法，取消屏蔽后立即可用
+    _normalize_disabled(action, path, errors)
     action_type = action.get("type")
     if action_type not in ACTION_TYPES:
         errors.append(f"{path}.type 不支持：{action_type!r}")
@@ -656,6 +658,13 @@ def compile_script(
         if step.get("on_fail", "stop") not in {"stop", "continue"}:
             errors.append(f"{path}.on_fail 仅支持 stop 或 continue")
         _normalize_disabled(step, path, errors)
+        value = step.get("retry_ask")
+        if value is None or value is False:
+            step.pop("retry_ask", None)
+        elif value is True:
+            step["retry_ask"] = True
+        else:
+            errors.append(f"{path}.retry_ask 必须是布尔值（true 表示失败后询问操作员是否重测）")
         actions = step.get("actions")
         if not isinstance(actions, list) or not actions:
             errors.append(f"{path}.actions 至少需要一个动作")

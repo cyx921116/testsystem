@@ -229,6 +229,7 @@ function formatSendResult(result: any): string {
     received.forEach((frame: any) => {
       lines.push(`← ${hex(frame.type)} ${frame.type_name}：${frame.text || frame.payload_hex || "（空负载）"}`);
     });
+    if (result.note) lines.push(String(result.note));
     return lines.join("\n");
   }
   return formatResult(result);

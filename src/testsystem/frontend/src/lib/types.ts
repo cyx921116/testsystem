@@ -1,5 +1,7 @@
 /** 后端 API 实体类型：与 app.py / auth.py / mes_master.py 的响应结构对应。 */
 
+import type { DiagnosticSnapshot } from "./deviceDiagnostics";
+
 export interface User {
   username: string;
   display_name: string;
@@ -189,6 +191,8 @@ export interface DebugState {
   variables?: Record<string, unknown>;
   /** “打印变量”动作的累计输出 */
   prints?: RunPrint[];
+  /** 已受理中止但执行线程还在收尾（卡在设备通讯里时等它返回/超时后退出） */
+  aborting?: boolean;
   /** 调试运行已结束（快照与打印输出仍保留，可继续查看） */
   finished?: boolean;
 }
@@ -220,7 +224,8 @@ export interface TestRun {
 export interface RunInteraction {
   id: string;
   run_id: string;
-  kind: "confirm" | "input" | "camera_view";
+  /** retry_ask：测试项勾了「失败后询问是否重测」，断言/执行失败后弹窗让操作员决定重测与否 */
+  kind: "confirm" | "input" | "camera_view" | "retry_ask";
   message: string;
   item_path: string;
   unit?: string;
@@ -233,6 +238,8 @@ export interface RunInteraction {
   /** camera_view 且 mode=device：设备 IP 与摄像头流端口（ws://host:port/ws_video） */
   host?: string;
   port?: number;
+  /** 人工确认 / 输入 / 重测询问弹窗期间：Carvera 设备诊断状态快照（等待时定时刷新，供人工判断状态） */
+  diagnostics?: DiagnosticSnapshot | null;
   created_at: string;
 }
 

@@ -145,6 +145,63 @@ def respond(client: TestClient, run_id: str, interaction: dict, action: str, val
     )
 
 
+# ---------- 重新测试此测试项 ----------
+
+
+def test_retry_action_reruns_item_from_start(admin: TestClient) -> None:
+    """弹窗点「重新测试此测试项」：当前尝试按失败收场，整项从第一个动作重跑
+    （动作重发、弹窗重新弹出），重测不受自动重试预算限制，次数进 attempts 可追溯。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯与蜂鸣器", [
+            {"type": "send", "data": "AT+LED=RED,BUZZ=ON"},
+            {"type": "confirm", "message": "红灯已亮、蜂鸣器已响，请确认后继续"},
+        ]),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-RETRY")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["item_path"] == "light"
+    # 第一次：操作员判定失败，点「重新测试此测试项」
+    retried = respond(admin, run["id"], popup, "retry")
+    assert retried.status_code == 200, retried.text
+    # 整项从头重跑：send 重发后 confirm 重新弹窗（新交互 id，同一测试项，仍在 RUNNING）
+    rerun = wait_for_interaction(admin, run["id"])
+    assert len(rerun["interactions"]) == 1
+    new_popup = rerun["interactions"][0]
+    assert new_popup["id"] != popup["id"] and new_popup["kind"] == "confirm"
+    assert new_popup["item_path"] == "light"
+    light_running = next(item for item in rerun["items"] if item["item_id"] == "light")
+    assert light_running["status"] == "RUNNING"
+    # 第二次确认通过：重测成功整项 PASS，尝试次数与重测留痕可追溯
+    confirmed = respond(admin, run["id"], rerun["interactions"][0], "confirm")
+    assert confirmed.status_code == 200, confirmed.text
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS"
+    assert run["items"][1]["status"] == "PASS"
+    light = run["items"][0]
+    assert light["status"] == "PASS" and light["attempts"] == 2
+    labels = [entry["label"] for entry in light["prints"]]
+    assert labels == ["人工确认·重测", "人工确认"]
+
+
+def test_retry_then_timeout_fails_item(admin: TestClient) -> None:
+    """重测后的弹窗超时仍按失败落库：重测不改变超时与判定语义。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认", "timeout_ms": 300}]),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-RETRY-2")
+    run = wait_for_interaction(admin, run["id"])
+    assert respond(admin, run["id"], run["interactions"][0], "retry").status_code == 200
+    # 重测后的弹窗无人操作：超时判失败（retries=0，一次失败即落库）
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    light = run["items"][0]
+    assert light["status"] == "FAIL"
+    assert light["attempts"] == 2 and "超时" in (light["message"] or "")
+
+
 # ---------- 编译校验 ----------
 
 
@@ -343,6 +400,48 @@ def test_input_integer_is_sent_as_integer(admin: TestClient, monkeypatch) -> Non
 
 
 # ---------- 终止、误操作与服务停止 ----------
+
+
+# ---------- 失败后询问是否重测（测试项勾选 retry_ask） ----------
+
+
+def test_retry_ask_prompts_operator_after_failure(admin: TestClient) -> None:
+    """勾「失败后询问是否重测」：断言失败弹 retry_ask——重测=整项重跑（attempts 累计、
+    再次失败再次询问），不重测=按失败收场走失败策略；勾选后自动重试预算不再生效。"""
+    definition = v1_script([
+        {**step("check", "结果断言", [
+            {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+        ], retries=3), "on_fail": "continue", "retry_ask": True},
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-RETRY-ASK")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "retry_ask" and popup["item_path"] == "check"
+    assert "一定会挂" in popup["message"]  # 弹窗带失败原因
+    # 第一次：操作员选重测 → 整项重跑 → 再次失败 → 再次询问（重测痕迹在打印输出与收尾 attempts 里）
+    assert respond(admin, run["id"], popup, "retry_ask").status_code == 200
+    run = wait_for_interaction(admin, run["id"])
+    assert run["interactions"][0]["kind"] == "retry_ask"
+    assert "一定会挂" in run["interactions"][0]["message"]
+    # 第二次：不重测 → 按失败收场，on_fail=continue 后项照常执行
+    assert respond(admin, run["id"], run["interactions"][0], "skip").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    check = next(item for item in run["items"] if item["item_id"] == "check")
+    assert check["status"] == "FAIL" and check["attempts"] == 2 and "一定会挂" in (check["message"] or "")
+    assert run["items"][1]["status"] == "PASS"
+
+
+def test_retry_ask_not_allowed_in_aging(admin: TestClient) -> None:
+    """老化流程勾 retry_ask：无人值守没人点询问弹窗，校验直接拒绝。"""
+    definition = v1_script([
+        step("check", "结果断言", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    definition["steps"][0]["retry_ask"] = True
+    with pytest.raises(AgingError, match="失败后询问是否重测"):
+        extract_steps(definition)
 
 
 def test_abort_marks_run_failed(admin: TestClient) -> None:
@@ -798,3 +897,98 @@ def test_camera_view_popup_carries_device_target(admin: TestClient) -> None:
     assert respond(admin, run["id"], popup, "camera_view").status_code == 200
     run = wait_run_finished(admin, run["id"])
     assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+# ---------- 人工弹窗里的设备诊断状态 ----------
+
+
+def test_confirm_popup_carries_live_carvera_diagnostics(admin: TestClient) -> None:
+    """Carvera 通讯项上的人工弹窗带着设备诊断快照（status + diag），等待期间持续刷新。"""
+    carvera_step = {
+        **step("check", "设备状态确认", [{"type": "confirm", "message": "请对照设备诊断状态确认后继续"}]),
+        "protocol": "carvera",
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0015")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "confirm"
+    snapshot = popup["diagnostics"]
+    assert snapshot["status"]["state"] == "Idle"
+    assert snapshot["status"]["mpos"]
+    assert snapshot["diag"]["limits"]["cover"] == 1
+    assert snapshot["diag"]["rssi"] == -37
+    assert not snapshot.get("error")
+    assert snapshot["updated_at"]
+    # 弹窗不操作时执行线程每秒刷新一次快照（前端轮询运行详情即可看到最新状态）
+    first_updated = snapshot["updated_at"]
+    deadline = time.monotonic() + 4
+    refreshed = None
+    while time.monotonic() < deadline:
+        candidate = get_run(admin, run["id"])["interactions"][0].get("diagnostics")
+        if candidate and candidate.get("updated_at") != first_updated:
+            refreshed = candidate
+            break
+        time.sleep(0.1)
+    assert refreshed is not None, "等待弹窗期间设备诊断快照应定时刷新"
+    assert refreshed["status"]["state"] == "Idle"
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+def test_non_carvera_popup_has_no_diagnostics(admin: TestClient) -> None:
+    """非 Carvera 通讯项（内置仿真器）的人工弹窗不带设备诊断区。"""
+    script_id = create_script(admin, v1_script([
+        step("check", "普通确认", [{"type": "confirm", "message": "请确认"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0016")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert "diagnostics" not in popup
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+def test_confirm_popup_survives_diagnostics_read_failure(admin: TestClient, monkeypatch) -> None:
+    """设备诊断读取失败只写进快照的 error，不拦住弹窗、也不影响确认后继续测试。"""
+    from testsystem.protocols import CarveraProtocol, ProtocolError
+
+    def boom(self, *args, **kwargs):
+        raise ProtocolError("设备无响应")
+
+    monkeypatch.setattr(CarveraProtocol, "request", boom)
+    carvera_step = {
+        **step("check", "设备状态确认", [{"type": "confirm", "message": "请确认"}]),
+        "protocol": "carvera",
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0017")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    snapshot = popup["diagnostics"]
+    assert "设备无响应" in snapshot["error"]
+    assert "status" not in snapshot and "diag" not in snapshot
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+def test_retry_ask_popup_carries_carvera_diagnostics(admin: TestClient) -> None:
+    """失败后「是否重测」弹窗同样带设备诊断快照，操作员据此判断是否重测。"""
+    carvera_step = {
+        **step("check", "失败重测试确认", [
+            {"type": "assert", "actual": "A", "operator": "equals", "expected": "B"},
+        ]),
+        "protocol": "carvera",
+        "retry_ask": True,
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0018")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "retry_ask"
+    snapshot = popup["diagnostics"]
+    assert snapshot["status"]["state"] == "Idle"
+    assert snapshot["diag"]["estop"] == 0
+    assert respond(admin, run["id"], popup, "skip").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"

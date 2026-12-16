@@ -917,6 +917,26 @@ class CarveraProtocol(BaseProtocol):
     #: 等待设备响应超时的错误文本
     TIMEOUT_MESSAGE = "Carvera 设备响应超时"
 
+    #: 固件按“上一条执行完才回 ok”串行处理指令（GcodeDispatch 内联执行 M 代码，M490.1 这类
+    #: 还要 wait_for_idle 等运动队列排空）——执行期间新指令躺在接收缓冲里得不到任何应答。
+    #: 这些状态说明设备还在执行上一条指令（? 状态帧由固件轮询应答，忙时通常仍能回答）
+    BUSY_STATES = frozenset({"RUN", "HOLD", "SUSPEND", "WAIT", "TOOL", "HOME"})
+
+    #: 判定设备是否仍在执行上一条指令：状态探测的超时（毫秒）。健康链路 ? 应答只要几十毫秒，
+    #: 探测失败也别把长等待拖在超时路径上
+    BUSY_PROBE_TIMEOUT_MS = 1500
+
+    #: 忙时也必须放行的指令：状态/诊断是探测手段本身；Player 族（play/abort/suspend/resume/
+    #: goto/buffer/progress/upload/download）与 estop 是“内联应答命令”——固件的串口分发
+    #: 在加工中照样运行，play 会回「Currently printing, abort print first」这类拒绝而不是
+    #: 无应答，abort/estop 恰恰是加工中最需要的中止手段；$X/reset 是解锁与重启的逃生通道。
+    #: 这些指令不参与“未应答拦截”，超时也不进未应答标记（否则一台正在加工的机器会把
+    #: 唯一能停它的命令拦在门外）
+    ALWAYS_ALLOWED = frozenset({
+        CMD_STATUS, "diagnose", CMD_ESTOP, "$X", "M999", "reset",
+        "play", "progress", "abort", "suspend", "resume", "goto", "buffer", "upload", "download",
+    })
+
     #: 固件在特定状态下不应答的指令首词 → 超时错误里附带的提示（避免误判为通讯故障）
     SILENT_HINTS = {
         "play": "play 仅在已回零、未处于 HALT 状态且文件存在时才有应答",
@@ -963,6 +983,92 @@ class CarveraProtocol(BaseProtocol):
         # 一问一答协议：状态轮询与指令执行并发时，响应帧会被并发的等待方互相吞掉
         # （查询指令拿到状态报文）。所有公开 I/O 入口必须经 _io_guard 整段互斥。
         self._io_lock = threading.RLock()
+        # 最近一条超时放弃等待的指令（固件执行完才回 ok，放弃等待 ≠ 设备执行完了）：
+        # 下次下发非探测指令前先查状态——仍忙就拒绝下发，别把新指令打进无应答的黑洞
+        self._unacked_command = ""
+        self._unacked_since = 0.0
+
+    #: M471 配对结果行的等待上限：配对窗口约 30s（协议文档 pairDuration=30000000），留 5s 裕量
+    PAIR_RESULT_WAIT_S = 35.0
+
+    #: 固件主动推送的异步行（不是或不只是对当前指令的应答）：等待普通文本应答时遇到要跳过，
+    #: 否则会被当成当前指令的响应返回给流程。来源（固件 1.0.9 / MakeraZ1 1.1.4 / A1S v0.0.13 一致）：
+    #: - SerialConsole2（无线探针接收端）：WP voltage 充放电提示、WP power 电压/地址、RF Received Data；
+    #: - ATCHandler::on_main_loop：Done ATC / Abort from ATC / Kernel is halted! / G28 means…；
+    #: - Player：Aborted by halt / Suspend cleared / Job restarted / Done printing file / File size。
+    #: 这些行有自己的归属指令（probe_pair、ATC 类指令、home、abort/suspend/resume），
+    #: 其它指令等待应答时遇到一律跳过并记日志。
+    ASYNC_PUSH_PATTERNS = (
+        re.compile(r"^WP voltage: \["),
+        re.compile(r"^WP power: \["),
+        re.compile(r"^RF Received Data: "),
+        re.compile(r"^Done ATC\b"),
+        re.compile(r"^Abort from ATC\b"),
+        re.compile(r"^Kernel is halted!"),
+        re.compile(r"^G28 means goto clearance position on CARVERA\b"),
+        re.compile(r"^Aborted by halt\b"),
+        re.compile(r"^Suspend cleared\b"),
+        re.compile(r"^Job restarted: "),
+        re.compile(r"^Done printing file\b"),
+        re.compile(r"^File size \d+$"),
+    )
+
+    #: ATC 异步脚本指令（固件 ATCHandler 把步骤塞进 script_queue，由 on_main_loop 逐步执行）：
+    #: ok 只是“脚本已入队”的确认，完成信号是之后异步推送的 “Done ATC” 行。
+    #: M6Tn 换刀/卸刀、M491 Calibrate、M495 探针/调平/扫描（M495.3 等）
+    ATC_COMMAND_RE = re.compile(r"^(?:M6(?![0-9])|M491(?![0-9])|M495(?![0-9]))")
+
+    #: ATC 指令同步应答里表明“脚本已入队”的行（固件 ATCHandler::on_gcode_received 在 ok 前打印）；
+    #: 没有这些标记说明固件什么都没排（如 M6T 目标刀号就是当前刀号），不会再有 Done ATC。
+    ATC_START_MARKERS = (
+        "Start picking new tool:",
+        "Start dropping current tool:",
+        "Start atc, old tool:",
+        "Please change the tool to:",
+        "Change to probe tool first!",
+        "Auto scan margin",
+        "Auto z probe",
+        "Auto leveling",
+        "goto x and y clearance first",
+        "Goto path origin first",
+        "ATC already begun",
+    )
+
+    #: ATC 脚本完成行的等待上限（秒）：换刀/校准/探针/调平脚本经 on_main_loop 逐步执行，
+    #: 实机耗时几十秒到数分钟（M491 校准、M495 调平 5×5 等）
+    ATC_RESULT_WAIT_S = 300.0
+
+    #: ATC 脚本被中断（停机 / 被 abort 打断）时固件推的行 → 按设备错误抛出
+    ATC_ABORT_TEXT = re.compile(r"^(Kernel is halted!|Abort from ATC\b)")
+
+    #: $H / G28 的异步尾行：固件回 ok 后由 ATCHandler::on_main_loop 打印并执行去间隙位的移动
+    HOME_G28_LINE = re.compile(r"^G28 means goto clearance position on CARVERA\b")
+
+    #: $H / G28 后等该尾行的时限（秒）：固件回 ok 后的下一次主循环立即打印；
+    #: grbl 模式下 $H 发 G28.2 不触发该行，等不到放过（记日志）不当作失败
+    HOME_G28_WAIT_S = 10.0
+
+    #: Player 控制指令（abort/suspend/resume）的应答是多帧文本，结果在最后的终行；
+    #: 中途还有进度行与内部派发 M5 产生的 ok 帧（固件 1.0.9 / 1.1.4 一致）
+    PLAYER_RESULT_PATTERNS = {
+        "abort": re.compile(r"^Aborted playing or paused file\.?$"),
+        "suspend": re.compile(r"^Suspended, resume to continue playing$"),
+        "resume": re.compile(r"^Playing file resumed$"),
+    }
+
+    #: 同上：设备拒绝执行（未在加工/已暂停等）的应答行（与 REFUSAL_MARKERS 语义一致；原样返回，execute 操作由 _checked_request 按设备拒绝抛错）
+    PLAYER_REFUSAL_PATTERNS = {
+        "abort": re.compile(r"^Not currently playing$"),
+        "suspend": re.compile(r"^(Already suspended!|Can not suspend when not playing file!)$"),
+        "resume": re.compile(r"^Not suspended$"),
+    }
+
+    #: 同上：被 HALT 打断的应答行
+    PLAYER_ABORT_PATTERNS = {
+        "abort": re.compile(r"^Aborted by halt$"),
+        "suspend": re.compile(r"^Suspend aborted by halt$"),
+        "resume": re.compile(r"^Resume aborted by kill$"),
+    }
 
     #: 无参数的固定指令操作（规约 2.3/2.4/2.7）：操作名 → 下行指令文本
     FIXED_COMMANDS = {
@@ -976,7 +1082,7 @@ class CarveraProtocol(BaseProtocol):
         "laser_exit": "M322",
         "laser_test_enter": "M323",
         "laser_test_exit": "M324",
-        "probe_pair": "M471",
+        "probe_pair": "M471",  # 结果行等待见 _probe_pair：ok 只是进入监听，结果行延后主动推
         "probe_laser_on": "M472",
         "spindle_off": "M5",
         "spindle_fan_off": "M812",
@@ -1024,6 +1130,7 @@ class CarveraProtocol(BaseProtocol):
         self._pending: list[CarveraFrame] = []
         self._dropped_seen = 0
         self._transfer_closed = False
+        self._unacked_command = ""  # 新连接上没有历史未应答指令
         self.connected = True
         endpoint = {
             "simulator": "内置仿真",
@@ -1098,25 +1205,68 @@ class CarveraProtocol(BaseProtocol):
         self.connect()
         self._drain_stale_frames()
         command = str(data).strip()
+        # 白名单按首词匹配（ALWAYS_ALLOWED 放的是指令头，多词指令如 “play /sd/x.nc” 取首词判断）
+        head = command.partition(" ")[0]
+        probe = head in self.ALWAYS_ALLOWED
+        if not probe:
+            self._settle_unacked(command)
         msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
         deadline = time.monotonic() + timeout_ms / 1000
         self._tx(pack_frame(msg_type, command.encode(), self._variant), f"指令 {command}")
-        head = command.partition(" ")[0]
         try:
             if head in self.COLLECT_COMMANDS:
                 return self._collect_load(deadline)
             if command[:1] in self.GCODE_LINE_PREFIXES:
-                return self._request_gcode(deadline)
+                terminal, info = self._request_gcode(deadline)
+                if self._atc_queued(command, info):
+                    return self._wait_atc_done()
+                if re.match(r"^G28(?:\s|$)", command):
+                    self._wait_home_tail()
+                return terminal
+            if head in {"abort", "suspend", "resume"}:
+                return self._player_request(head, deadline)
+            if command == "$H":
+                result = self._request_text(deadline, command)
+                # 固件回 ok 后由 ATCHandler::on_main_loop 补一行 “G28 means goto clearance position…” 并去间隙位：
+                # 这行是 $H 的异步尾行，等它到达再返回，别留到下一次请求里污染应答
+                self._wait_home_tail()
+                return result
             return self._request_text(deadline, command)
         except ProtocolError as exc:
+            timed_out = str(exc).startswith(self.TIMEOUT_MESSAGE)
+            if timed_out and not probe:
+                # 没等到终帧：设备可能还在执行它（固件执行完才回 ok），记下来供下次下发前判定
+                self._unacked_command, self._unacked_since = command, time.monotonic()
             hint = self.SILENT_HINTS.get(head)
             # 固件在特定状态下对个别指令不应答：超时不是通讯故障，把原因带出来
-            if hint and str(exc).startswith(self.TIMEOUT_MESSAGE):
+            if timed_out and hint:
                 raise ProtocolError(f"{exc}（{hint}）") from None
+            if timed_out and not probe:
+                # 探测一次状态：设备忙（仍在执行）/Alarm（被忽略）/空闲未应答（可能不支持）分开说。
+                # 逃生命令（abort/estop/$X/reset）超时不做忙闲分类——它们超时就是真的无响应
+                raise self._classify_timeout(exc) from None
             raise
 
+    def _is_async_push(self, text: str) -> bool:
+        """文本帧是否全部由固件主动推送的异步行组成（见 ASYNC_PUSH_PATTERNS）。"""
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        return bool(lines) and all(
+            any(pattern.match(line) for pattern in self.ASYNC_PUSH_PATTERNS) for line in lines
+        )
+
+    def _expects_push_line(self, command: str, text: str) -> bool:
+        """当前指令是否本身就在等这类异步行（get wp 在旧固件上靠 Q 查询，应答就是 WP power 行）。"""
+        if command.startswith("get wp"):
+            return text.startswith(("WP power:", "WP voltage:"))
+        return False
+
     def _request_text(self, deadline: float, command: str) -> Any:
-        """普通文本指令：返回第一个 0x90 应答；? / diagnose 返回解析后的字典。"""
+        """普通文本指令：返回第一个 0x90 应答；? / diagnose 返回解析后的字典。
+
+        固件会主动推送异步 0x90 行（WP 电压/地址、Done ATC、G28 means… 等，见 ASYNC_PUSH_PATTERNS），
+        等待时跳过并记日志（get wp 在旧固件上的应答本身就是 WP 行，不跳）；?/diagnose 由专门
+        帧类型应答，任何 0x90 文本帧都跳过并继续等对应帧。
+        """
         while True:
             frame = self._wait_frame(deadline)
             if frame.type == PTYPE_STATUS_RES:
@@ -1132,18 +1282,27 @@ class CarveraProtocol(BaseProtocol):
             if frame.type == PTYPE_LOAD_ERROR:
                 raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
             if frame.type in {PTYPE_NORMAL_INFO, PTYPE_FIRM_VER}:
+                text = frame.text
+                if command in {CMD_STATUS, "diagnose"}:
+                    if text:
+                        log_comm("EVT", f"跳过异步/无关文本帧：{text[:80]}")
+                    continue
+                if text and self._is_async_push(text) and not self._expects_push_line(command, text):
+                    log_comm("EVT", f"跳过异步推送行：{text[:80]}")
+                    continue
                 # SimpleShell 的失败应答以 error: 开头（error:Unsupported command - xxx 等）
-                if re.match(r"^error\b", frame.text, re.IGNORECASE):
-                    raise ProtocolError(f"设备返回错误：{frame.text}")
-                return frame.text
+                if re.match(r"^error\b", text, re.IGNORECASE):
+                    raise ProtocolError(f"设备返回错误：{text}")
+                return text
             # 其余帧类型（文件传输等）与当前请求无关，丢弃继续等待
 
-    def _request_gcode(self, deadline: float) -> str:
+    def _request_gcode(self, deadline: float) -> tuple[str, list[str]]:
         """G/M 代码行：等到分发器补充的终帧（ok/error）再返回，而不是第一个信息帧。
 
         固件各模块可能先打印若干 0x90 信息帧（如 M6 的“Start atc, old tool: T3, new tool: T5”、
-        M220 的“Speed factor at 100.00 %”），最后由 GcodeDispatch 统一回一行 ok。返回终帧文本
-        （通常为 ok）；信息帧以 error/ALARM 开头说明执行失败，直接按设备错误抛出。
+        M220 的“Speed factor at 100.00 %”），最后由 GcodeDispatch 统一回一行 ok。返回 (终帧文本,
+        信息行列表)——终帧通常为 ok；信息帧以 error/ALARM 开头说明执行失败，直接按设备错误抛出。
+        信息行供调用方判断 ATC 脚本是否已入队（见 ATC_START_MARKERS）。
         """
         info: list[str] = []
         while True:
@@ -1166,8 +1325,134 @@ class CarveraProtocol(BaseProtocol):
                 raise ProtocolError(f"设备返回错误：{failure}")
             terminal = next((line for line in lines if self.TERMINAL_OK.match(line)), None)
             if terminal:
-                return terminal
+                return terminal, info
             info.extend(lines)
+
+    def _atc_queued(self, command: str, info: list[str]) -> bool:
+        """ATC 类指令是否真的把脚本排入了固件队列（决定要不要等 Done ATC）。"""
+        if not self.ATC_COMMAND_RE.match(command):
+            return False
+        if command.startswith(("M491", "M495.3")):
+            return True
+        return any(marker in line for line in info for marker in self.ATC_START_MARKERS)
+
+    def _wait_async_line(
+        self, deadline: float, matcher: re.Pattern[str], timeout_message: str,
+        abort_pattern: re.Pattern[str] | None = None,
+    ) -> str:
+        """等待固件异步推送的结果/终行（0x90 文本帧）：跳过状态/诊断帧与无关行，命中返回该行。
+
+        失败/中断行（FAILURE_TEXT，或 abort_pattern 命中的行如 Kernel is halted!）按设备错误抛出；
+        超时抛 ProtocolError(timeout_message + 期间输出的前几行)。
+        """
+        info: list[str] = []
+        while True:
+            try:
+                frame = self._wait_frame(deadline)
+            except ProtocolError as exc:
+                if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                    raise
+                seen = f"（期间设备输出：{' / '.join(info[:3])}）" if info else ""
+                raise ProtocolError(f"{timeout_message}{seen}") from None
+            if frame.type in {PTYPE_STATUS_RES, PTYPE_DIAG_RES}:
+                continue  # 主动上送的状态/诊断帧与等待无关
+            if frame.type == PTYPE_ALARM_INFO:
+                raise ProtocolError(f"设备告警：{frame.text}")
+            if frame.type == PTYPE_LOAD_ERROR:
+                raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
+            if frame.type != PTYPE_NORMAL_INFO:
+                continue
+            for line in (part.strip() for part in frame.text.splitlines() if part.strip()):
+                if matcher.search(line):
+                    return line
+                if abort_pattern is not None and abort_pattern.match(line):
+                    raise ProtocolError(f"设备返回错误：{line}")
+                if self.FAILURE_TEXT.match(line):
+                    raise ProtocolError(f"设备返回错误：{line}")
+                info.append(line)
+                if len(info) > 20:  # 只留最近若干行做诊断输出
+                    info.pop(0)
+
+    def _wait_atc_done(self) -> str:
+        """ATC 脚本（M6T/M491/M495…）入队后等固件异步推送 “Done ATC”，返回该行。
+
+        固件 ATCHandler::on_main_loop 逐步执行 script_queue：每一步把脚本行与它自己的 ok 打到
+        控制台，队列清空且回到间隙位后打 “Done ATC”。ok 只是入队确认，Done ATC 才是完成信号。
+        """
+        deadline = time.monotonic() + self.ATC_RESULT_WAIT_S
+        return self._wait_async_line(
+            deadline, re.compile(r"^Done ATC\b"),
+            f"等待 ATC 脚本完成超时：{self.ATC_RESULT_WAIT_S:.0f}s 内未收到 Done ATC 完成行",
+            abort_pattern=self.ATC_ABORT_TEXT,
+        )
+
+    def _wait_home_tail(self) -> None:
+        """消费 $H / G28 的异步尾行 “G28 means goto clearance position on CARVERA”。
+
+        带 deadline 等待；超时视为该固件不打印这行（如 grbl 模式 $H 发 G28.2），记日志不报错。
+        """
+        timeout_message = f"未收到 $H 间隙位提示行（G28 means…；{self.HOME_G28_WAIT_S:.0f}s 超时）"
+        try:
+            self._wait_async_line(
+                time.monotonic() + self.HOME_G28_WAIT_S, self.HOME_G28_LINE, timeout_message,
+            )
+        except ProtocolError as exc:
+            if not str(exc).startswith(timeout_message):
+                raise
+            log_comm("EVT", f"未收到 $H 异步尾行（已放过）：{exc}")
+
+    def _player_request(self, command: str, deadline: float) -> str:
+        """abort/suspend/resume：应答是多帧文本，结果在最后的终行（固件 1.0.9 / 1.1.4 一致）。
+
+        - abort：内部派发 M5 先产生一帧 ok，随后 “Aborted playing or paused file. ”；
+        - suspend：“Suspending , waiting for queue to empty...” … “Suspended, resume to continue playing”；
+        - resume：“Resuming playing...” … “Playing file resumed”。
+        指令已由 _request 发出；这里等到终行再返回（返回终行文本）。拒绝行（Not currently playing 等）
+        原样作为结果返回（execute 操作由 _checked_request 按设备拒绝抛错；raw 指令可自行忽略，
+        如加工可能已自然结束时的兜底 abort）；HALT 中断行（Aborted by halt 等）按错误抛出。
+        """
+        result_pattern = self.PLAYER_RESULT_PATTERNS[command]
+        refusal_pattern = self.PLAYER_REFUSAL_PATTERNS[command]
+        abort_pattern = self.PLAYER_ABORT_PATTERNS[command]
+        info: list[str] = []
+        while True:
+            try:
+                frame = self._wait_frame(deadline)
+            except ProtocolError as exc:
+                seen = f"（设备已输出：{' / '.join(info[:3])}）" if info else ""
+                raise ProtocolError(f"{exc}{seen}") from None
+            if frame.type in {PTYPE_STATUS_RES, PTYPE_DIAG_RES}:
+                continue
+            if frame.type == PTYPE_ALARM_INFO:
+                raise ProtocolError(f"设备告警：{frame.text}")
+            if frame.type == PTYPE_LOAD_ERROR:
+                raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
+            if frame.type != PTYPE_NORMAL_INFO:
+                continue
+            for line in (part.strip() for part in frame.text.splitlines() if part.strip()):
+                if result_pattern.match(line) or refusal_pattern.match(line):
+                    return line
+                if abort_pattern.match(line):
+                    raise ProtocolError(f"设备返回错误：{line}")
+                if self.FAILURE_TEXT.match(line):
+                    raise ProtocolError(f"设备返回错误：{line}")
+                info.append(line)
+
+    def _probe_pair(self, timeout_ms: int) -> str:
+        """M471 无线探针配对：等 ok 后继续收配对结果行（WP PAIR SUCCESS!/TIMEOUT!）并返回。
+
+        ok 只说明主板已给接收端发 'P'、进入约 30s 配对监听；真正的结果行是主板在配对结束
+        （探针完成配对或窗口超时）时主动推的异步 0x90，不属于本指令的应答。锁要跨
+        “下发 + 等结果”整段持有——结果行晚到时会被下一次下发前的滞留帧清理吞掉。
+        """
+        with self._io_guard():
+            self._request(self.FIXED_COMMANDS["probe_pair"], timeout_ms)
+            deadline = time.monotonic() + self.PAIR_RESULT_WAIT_S
+            return self._wait_async_line(
+                deadline, re.compile(r"WP\s+PAIR\s+(SUCCESS|TIMEOUT)", re.IGNORECASE),
+                f"{self.PAIR_RESULT_WAIT_S:.0f}s 内未收到配对结果行"
+                f"（WP PAIR SUCCESS!/TIMEOUT!，配对窗口约 30s）",
+            )
 
     def _collect_load(self, deadline: float) -> Any:
         """收集模式：聚合 0x83 信息行直到 0x84 结束；0x85 抛错并附带原因。
@@ -1206,6 +1491,83 @@ class CarveraProtocol(BaseProtocol):
                 return
             if frame.type == PTYPE_NORMAL_INFO:
                 notes.append(frame.text)
+
+    def _classify_timeout(self, exc: ProtocolError) -> ProtocolError:
+        """指令超时后探测一次状态，把“还在执行”与“真不应答”分开（协议：执行完才回 ok）。
+
+        固件串行处理指令：上一条没执行完，后续指令只能躺在接收缓冲里等——超时多数不是
+        “设备死了”，而是“还在执行”（M490.1 夹刀、$H 回零这类动作要几秒到几分钟）。
+        状态帧由固件轮询应答、忙时通常仍能回答，用它给出可行动的结论；
+        状态也问不动才是真的无响应，维持原“设备响应超时”。
+        """
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=self.BUSY_PROBE_TIMEOUT_MS)
+        except ProtocolError:
+            return exc
+        state = str(status.get("state", "")).strip()
+        upper = state.upper()
+        if upper == "ALARM":
+            reason = status.get("halt_reason")
+            label = self.HALT_REASON_LABELS.get(reason) if isinstance(reason, int) else None
+            detail = f"（{label}，代码 {reason}）" if label else (f"（代码 {reason}）" if reason is not None else "")
+            return ProtocolError(
+                f"{exc}：设备处于 Alarm/HALT 状态{detail}——该指令被固件忽略，先 $X 解锁（未回零时再 $H）"
+            )
+        if upper in self.BUSY_STATES:
+            return ProtocolError(
+                f"{exc}：设备忙，仍在执行该指令（状态 {state}）——固件要等它执行完才回 ok，"
+                "可加大 timeout_ms 继续等待；期间下发的新指令也不会得到应答"
+            )
+        return ProtocolError(
+            f"{exc}：设备在线但空闲（状态 {state or '未知'}）、未应答该指令"
+            "——可能被当前固件静默丢弃或不支持，确认指令与设备状态后再试"
+        )
+
+    def _settle_unacked(self, command: str) -> None:
+        """上一条指令还没等到应答时按协议拦住新下发：固件执行完上一条之前不应答新指令。
+
+        超时放弃等待不代表设备执行完了——上一条已记成“未应答”；本次（非探测）下发前先查
+        状态：仍忙就拒绝（一个字节都不发，避免把新指令打进无应答的黑洞再误报超时）；
+        空闲则视为上一条已结束（它的 ok 已被滞留帧清理掉，或本就无应答），清掉标记照常下发；
+        Alarm 说明上一条已被固件忽略，同样清标记并提示先解锁。
+        """
+        if not self._unacked_command:
+            return
+        pending = self._unacked_command
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=self.BUSY_PROBE_TIMEOUT_MS)
+        except ProtocolError as exc:
+            raise ProtocolError(
+                f"设备无响应：上一条指令 {pending} 尚未回 ok，状态查询也无应答（{exc}）"
+                "——检查串口连接与设备供电，必要时重新连接"
+            ) from None
+        state = str(status.get("state", "")).strip().upper()
+        waited = max(1, int(time.monotonic() - self._unacked_since))
+        if state in self.BUSY_STATES:
+            log_comm("EVT", f"设备忙（状态 {state}），拦截新指令 {command} 不下发")
+            raise ProtocolError(
+                f"设备忙：上一条指令 {pending}（已发出 {waited} 秒）仍在执行（状态 {state}）"
+                f"——固件在它回 ok 之前不应答新指令，{command} 本次未下发；等执行完成后再试"
+            )
+        self._unacked_command = ""
+        if state == "ALARM":
+            raise ProtocolError(
+                f"设备处于 Alarm/HALT 状态：上一条指令 {pending} 已被固件忽略，"
+                "先 $X 解锁（未回零时再 $H）再下发"
+            )
+
+    def _busy_note(self) -> str:
+        """原始帧没有收到任何应答时，附一句状态判定（忙 / Alarm），帮操作员定性。"""
+        try:
+            state = str(self.request(CMD_STATUS, timeout_ms=self.BUSY_PROBE_TIMEOUT_MS).get("state", "")).strip()
+        except ProtocolError:
+            return ""
+        upper = state.upper()
+        if upper in self.BUSY_STATES:
+            return f"设备忙（状态 {state}）：固件在当前动作执行完之前不应答新帧，稍等再试"
+        if upper == "ALARM":
+            return "设备处于 Alarm/HALT 状态：多数指令被固件忽略，先 $X 解锁（未回零时再 $H）"
+        return ""
 
     def send(self, data: Any, encoding: str | None = None, options: dict[str, Any] | None = None) -> None:
         """仅发送不等响应（急停、G 代码流等场景）；options 仅为统一签名，不使用。"""
@@ -1435,6 +1797,9 @@ class CarveraProtocol(BaseProtocol):
             if not re.search(r"complete|^ok\b", text, re.IGNORECASE):
                 raise ProtocolError(f"设备返回错误：{text}")
             return "ok"
+        if operation == "probe_pair":
+            # 覆盖 FIXED_COMMANDS 的直发路径：要跨 ok 继续等配对结果行，见 _probe_pair
+            return self._probe_pair(timeout)
         if operation in self.FIXED_COMMANDS:
             return self.request(self.FIXED_COMMANDS[operation], timeout_ms=timeout)
         if operation == "set_work_position":  # G10L20P0<axis><value>（菜单 X=0 / Set X，规约 2.4-8~16）
@@ -1586,9 +1951,10 @@ class CarveraProtocol(BaseProtocol):
         except ValueError as exc:
             raise ProtocolError(f"帧解析失败：{exc}") from exc
         self._drain_stale_frames()
+        self._settle_unacked(frame.text.strip() or "原始帧")
         self._tx(raw, f"原始帧 0x{frame.type:02X} {frame_type_name(frame.type)}")
         received = self._collect_raw_responses(timeout_ms)
-        return {
+        result = {
             "sent": {
                 "type": frame.type,
                 "type_name": frame_type_name(frame.type),
@@ -1599,6 +1965,10 @@ class CarveraProtocol(BaseProtocol):
             "received": [self._raw_frame_entry(item) for item in received],
             "timeout_ms": timeout_ms,
         }
+        note = "" if received else self._busy_note()
+        if note:
+            result["note"] = note
+        return result
 
     @staticmethod
     def _raw_frame_entry(frame: CarveraFrame) -> dict[str, Any]:
@@ -1987,6 +2357,7 @@ class CarveraProtocol(BaseProtocol):
         遇到串口失效时的自动重连）会把串口重新打开，端口实际上没有让出来。
         """
         self._released = True
+        self._unacked_command = ""
         try:
             self.close()
         except Exception:
@@ -2023,10 +2394,17 @@ class _CarveraSimIO:
                 self._outbox.extend(pack_frame(response.type, response.payload, self._variant))
 
     def read(self, timeout_s: float) -> bytes:
-        """在超时内等待并取出全部待读字节；超时返回空。"""
+        """在超时内等待并取出全部待读字节；超时返回空。
+
+        每轮先收一次仿真设备到期的计划帧（M471 的配对结果行是写入后才延时上报的）。
+        """
         self._check_released()
         deadline = time.monotonic() + timeout_s
         while not self._outbox:
+            for frame in self.device.take_due_frames():
+                self._outbox.extend(pack_frame(frame.type, frame.payload, self._variant))
+            if self._outbox:
+                break
             if time.monotonic() >= deadline:
                 return b""
             time.sleep(0.005)

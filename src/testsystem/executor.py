@@ -79,6 +79,11 @@ class RunAborted(RuntimeError):
     """操作员在人工确认/输入弹窗点了“终止测试”：整个运行按失败收尾。"""
 
 
+class OperatorRetry(RuntimeError):
+    """操作员在人工确认/输入弹窗点了“重新测试此测试项”：当前尝试按失败收场，
+    测试项从第一个动作重新执行（不受自动重试次数预算限制，由人判断何时成功）。"""
+
+
 class _Interaction:
     """一次人工交互（人工确认/人工输入）的待处理状态。
 
@@ -501,6 +506,10 @@ class TestExecutor:
     串口等硬件互斥由通讯资源登记（comm_resources）保证。
     """
 
+    #: 人工弹窗期间设备诊断状态（status + diagnose）的刷新间隔与单次查询超时
+    DIAG_POLL_INTERVAL_S = 1.0
+    DIAG_POLL_TIMEOUT_MS = 600
+
     def __init__(self, database: Database):
         """绑定数据库，初始化调试会话表与运行线程登记表。"""
         self.db = database
@@ -569,6 +578,8 @@ class TestExecutor:
 
         运行中（不在暂停点）的 stop 随时受理：直接置 aborted，执行线程在动作边界与 sleep 分段之间
         抛 DebugAborted 立即退出（当前这一步设备通讯阻塞时等它返回/超时后退出）。
+        已在停止中（用户反复点中止）时幂等受理返回 True——执行线程还卡在长设备通讯里不代表
+        中止没生效，报“不受理”会让用户以为点不动而干着急；前端据此显示“等待当前动作返回”。
         暂停中的 stop 走检查点路径（上面 paused 分支），同样会中止。
         """
         direct_stop = False
@@ -582,7 +593,9 @@ class TestExecutor:
                 session.command = command
                 session.event.set()
                 return True
-            if command == "stop" and not session.aborted:
+            if command == "stop":
+                if session.aborted:
+                    return True  # 已在停止中：幂等受理
                 session.aborted = True
                 direct_stop = True
         if direct_stop:
@@ -611,6 +624,8 @@ class TestExecutor:
                 # 暂停时为该测试项执行前的变量；测试项执行后立即刷新为执行后的值
                 "variables": dict(session.variables),
                 "prints": [dict(entry) for entry in session.prints],
+                # 已受理中止但执行线程还卡在设备通讯里：前端据此显示“等待当前动作返回”
+                "aborting": session.aborted,
                 "finished": False,
             }
 
@@ -699,6 +714,12 @@ class TestExecutor:
                 return "busy", "该交互已受理，请等待执行"
             if action == "abort":
                 interaction.command = ("abort", None)
+            elif action == "retry":
+                # 重新测试此测试项：当前尝试按失败收场，执行线程在动作边界抛 OperatorRetry 重跑整项
+                interaction.command = ("retry", None)
+            elif action == "skip":
+                # 重测询问弹窗的「不重测」：失败按原样收场，测试继续
+                interaction.command = ("skip", None)
             elif action == interaction.request["kind"]:
                 if action == "input":
                     # bool 是 int 的子类要显式排除；NaN 与两头范围比较都是 False，会绕过 min/max，必须显式拒绝
@@ -742,6 +763,70 @@ class TestExecutor:
                     interaction.event.set()
             self.aborted_runs.discard(run_id)
 
+    def _diagnostics_reader(
+        self,
+        step: dict[str, Any],
+        protocols: dict[str, BaseProtocol],
+        context: dict[str, Any],
+    ) -> Callable[[], dict[str, Any] | None] | None:
+        """人工弹窗期间读取设备诊断状态的回调（Carvera 的 status + diagnose 快照）。
+
+        只对 Carvera 通讯项启用；其它协议返回 None（弹窗不显示诊断区）。读取失败只记进
+        快照的 error，不影响弹窗与测试流程。刷新由执行线程在等员工的空档里做，走的是本次
+        运行缓存的协议连接（与流程动作同一连接），不额外占用设备。
+        """
+        comm_name = str(step.get("comm") or step.get("protocol") or "")
+        if not comm_name:
+            return None
+        protocol_type, _ = self._comm_config(comm_name)
+        if protocol_type != "carvera":
+            return None
+
+        #: 诊断读取连续失败后的退避：设备没连上时不让每次刷新都卡在连接超时上，也免得弹窗确认键等太久
+        backoff_s = 5.0
+        state: dict[str, Any] = {"snapshot": None, "retry_at": 0.0}
+
+        def read() -> dict[str, Any]:
+            now = time.monotonic()
+            if state["snapshot"] is not None and now < state["retry_at"]:
+                return state["snapshot"]
+            snapshot: dict[str, Any] = {"updated_at": utc_now()}
+            try:
+                protocol = self._protocol(comm_name, protocols, context)
+                if hasattr(protocol, "connected") and not protocol.connected:
+                    protocol.connect()  # 连接失败只试一次，不让 status/diagnose 各等一轮连接超时
+            except Exception as exc:  # noqa: BLE001 - 诊断只是提示信息，任何失败都不能拦住弹窗
+                snapshot["error"] = f"设备诊断连接失败：{exc}"
+                state.update(snapshot=snapshot, retry_at=now + backoff_s)
+                return snapshot
+            errors: list[str] = []
+            for key, command in (("status", "?"), ("diag", "diagnose")):
+                try:
+                    snapshot[key] = protocol.request(command, timeout_ms=self.DIAG_POLL_TIMEOUT_MS)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{command}：{exc}")
+            if errors:
+                snapshot["error"] = "；".join(errors)
+            state["snapshot"] = snapshot
+            state["retry_at"] = now + backoff_s if errors and set(snapshot) == {"updated_at", "error"} else 0.0
+            return snapshot
+
+        return read
+
+    def _apply_diagnostics(
+        self,
+        interaction: "_Interaction",
+        reader: Callable[[], dict[str, Any] | None] | None,
+    ) -> None:
+        """把最新一份设备诊断快照写进交互描述（前端轮询运行详情时顺带刷新弹窗里的状态）。"""
+        if reader is None:
+            return
+        snapshot = reader()
+        if snapshot is None:
+            return
+        with self._interaction_lock:
+            interaction.request["diagnostics"] = snapshot
+
     def _wait_interaction(
         self,
         action: dict[str, Any],
@@ -752,6 +837,7 @@ class TestExecutor:
         cancel: Callable[[], bool] | None,
         timing: dict[str, int] | None,
         extra: dict[str, Any] | None = None,
+        diagnostics: Callable[[], dict[str, Any] | None] | None = None,
     ) -> tuple[Any, int]:
         """执行 confirm/input/camera_view 动作：登记交互 → 阻塞等员工操作 → 超时/终止/成功三分支。
 
@@ -760,6 +846,8 @@ class TestExecutor:
         就把配置了几秒时限的测试项判超时了。动作产出：input 为员工输入的数值（显示在测试项
         “实际值”里）；confirm/camera_view 只是暂停，没有产出（None）。
         extra（可选）并入交互描述带给前端（camera_view 的 host/port/mode 等）。
+        diagnostics（可选）在弹窗等待期间定时读取设备诊断状态快照、更新到交互描述的
+        `diagnostics` 字段，供弹窗实时显示（人类判断状态用）。
         """
         run_id = str(context.get("run_id", ""))
         kind = action["type"]
@@ -783,6 +871,10 @@ class TestExecutor:
         }
         if extra:
             request.update(extra)
+        # 登记前先取一份初始诊断快照：弹窗第一次出现在前端就带着设备状态，不闪空白也不跳宽度
+        initial_diagnostics = diagnostics() if diagnostics is not None else None
+        if initial_diagnostics is not None:
+            request["diagnostics"] = initial_diagnostics
         interaction = _Interaction(request)
         with self._interaction_lock:
             if run_id in self.aborted_runs:
@@ -794,6 +886,7 @@ class TestExecutor:
         outcome: Any = None
         waited_ms = 0
         try:
+            next_diagnostics_at = wait_started + self.DIAG_POLL_INTERVAL_S
             while not interaction.event.wait(0.5):
                 # 分段等：老化通道停止时不必干等员工操作（生产运行不传 cancel，不会触发）
                 if cancel is not None and cancel():
@@ -802,6 +895,10 @@ class TestExecutor:
                     raise StepFailure(
                         f"人工{_KIND_VERBS.get(kind, kind)}超时（{int(timeout_ms)} ms 内无操作）"
                     )
+                # 弹窗开着时定时刷新设备诊断状态：操作员一边看状态一边判断，值跟着设备变
+                if diagnostics is not None and time.monotonic() >= next_diagnostics_at:
+                    self._apply_diagnostics(interaction, diagnostics)
+                    next_diagnostics_at = time.monotonic() + self.DIAG_POLL_INTERVAL_S
             with self._interaction_lock:
                 command, interaction.command = interaction.command, None
                 # 标记已收口：执行线程取走命令之后才到的响应一律按“已处理”拒绝
@@ -811,6 +908,12 @@ class TestExecutor:
                 # 一处终止全部终止：并行分支里的其他弹窗也被唤醒，运行不再卡在等待上
                 self._abort_interactions(run_id, except_id=interaction_id)
                 raise RunAborted("操作员终止了测试")
+            if verb == "retry":
+                # 重新测试此测试项：当前尝试按失败收场（打印留痕），整项从第一个动作重跑
+                if prints is not None:
+                    label = "人工确认" if kind == "confirm" else ("摄像头画面" if kind == "camera_view" else "人工输入")
+                    prints.append({"label": f"{label}·重测", "value": request["message"][:64], "attempt": attempt})
+                raise OperatorRetry("操作员要求重新测试此测试项")
             if kind in {"confirm", "camera_view"}:
                 if prints is not None:
                     label = "人工确认" if kind == "confirm" else "摄像头画面"
@@ -830,6 +933,63 @@ class TestExecutor:
             if timing is not None:
                 timing["paused_ms"] += waited_ms
         return outcome, waited_ms
+
+    def _ask_retry(
+        self,
+        run_id: str,
+        step: dict[str, Any],
+        failure_message: str,
+        abort: Callable[[], None] | None,
+        cancel: Callable[[], bool] | None,
+        diagnostics: Callable[[], dict[str, Any] | None] | None = None,
+    ) -> bool:
+        """测试项失败后弹窗询问操作员是否重测（测试项勾了「失败后询问是否重测」时）。
+
+        返回 True = 重测（整项从第一个动作重跑）；False = 不重测（按失败收场走 on_fail）。
+        弹窗不设超时：操作员刚看完失败就在现场，何时决定由人掌握；「终止测试」随时可退出。
+        diagnostics（可选）同 _wait_interaction：弹窗期间定时刷新设备诊断状态快照。
+        """
+        interaction_id = f"{run_id}-{uuid.uuid4().hex[:8]}"
+        request = {
+            "id": interaction_id,
+            "run_id": run_id,
+            "kind": "retry_ask",
+            "message": failure_message,
+            "item_path": str(step.get("id", "")),
+            "timeout_ms": None,
+            "created_at": utc_now(),
+        }
+        initial_diagnostics = diagnostics() if diagnostics is not None else None
+        if initial_diagnostics is not None:
+            request["diagnostics"] = initial_diagnostics
+        interaction = _Interaction(request)
+        with self._interaction_lock:
+            if run_id in self.aborted_runs:
+                raise RunAborted("操作员终止了测试")
+            self.interactions[interaction_id] = interaction
+        try:
+            next_diagnostics_at = time.monotonic() + self.DIAG_POLL_INTERVAL_S
+            while not interaction.event.wait(0.5):
+                # 分段等：与人工确认同一套中止/取消检查（调试中止、老化停止都能打断询问弹窗）
+                if abort is not None:
+                    abort()
+                if cancel is not None and cancel():
+                    raise RunCancelled("执行已被停止")
+                if diagnostics is not None and time.monotonic() >= next_diagnostics_at:
+                    self._apply_diagnostics(interaction, diagnostics)
+                    next_diagnostics_at = time.monotonic() + self.DIAG_POLL_INTERVAL_S
+            with self._interaction_lock:
+                command, interaction.command = interaction.command, None
+                interaction.closed = True
+            verb, _ = command if command is not None else ("abort", None)
+            if verb == "abort":
+                self._abort_interactions(run_id, except_id=interaction_id)
+                raise RunAborted("操作员终止了测试")
+            return verb == "ok"  # retry_ask（重测）= True；skip（不重测）= False
+        finally:
+            with self._interaction_lock:
+                interaction.closed = True
+                self.interactions.pop(interaction_id, None)
 
     def shutdown(self) -> None:
         """服务停止时等待所有运行线程结束；暂停中的调试会话与等待中的人工交互按终止唤醒。"""
@@ -1187,6 +1347,15 @@ class TestExecutor:
                 abort()
             if cancel is not None and cancel():
                 raise RunCancelled("执行已被停止")
+            if action.get("disabled") is True:
+                # 屏蔽的动作：不执行、不占通讯与超时预算；留一行输出让运行/调试面板看得到它被跳过。
+                # 中止/取消检查在上面先行——即使后面的动作全是屏蔽的，中止照样立即生效
+                output.append({
+                    "label": f"{action.get('type', '?')} 动作已屏蔽",
+                    "value": "跳过（流程编辑里屏蔽了这个动作）",
+                    "attempt": attempt,
+                })
+                continue
             elapsed_ms = (time.monotonic() - started) * 1000 - paused_ms
             remaining_ms = int(step["timeout_ms"]) - elapsed_ms
             if remaining_ms <= 0:
@@ -1222,6 +1391,7 @@ class TestExecutor:
                     paused_ms += int((time.monotonic() - camera_started) * 1000)
                 value, waited_ms = self._wait_interaction(
                     action, context, item_path, output, attempt, cancel, timing, extra,
+                    self._diagnostics_reader(step, protocols, context) if action_type != "camera_view" else None,
                 )
                 paused_ms += waited_ms
                 if action_type == "input":
@@ -1597,7 +1767,9 @@ class TestExecutor:
             timing = {"paused_ms": 0}
             max_attempts = int(step["retries"]) + 1
             attempts = 0
-            for attempt in range(1, max_attempts + 1):
+            attempt = 0
+            while True:
+                attempt += 1
                 attempts = attempt
                 try:
                     actual, expected, assertions = self._execute_actions(
@@ -1607,17 +1779,37 @@ class TestExecutor:
                     final_status = "PASS"
                     final_message = "测试通过"
                     break
+                except OperatorRetry:
+                    # 操作员在弹窗点了「重新测试此测试项」：当前尝试按失败收场，整项从头重跑。
+                    # 不占自动重试预算（由人判断何时成功），重测次数随 attempts 落库可追溯
+                    final_message = f"第 {attempt} 次人工确认失败，重新测试"
+                    self.db.execute(
+                        "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
+                        (final_message, run_id, step["id"]),
+                    )
                 except (StepFailure, ProtocolError, OSError, ValueError) as exc:
                     if isinstance(exc, StepFailure):
                         actual = exc.actual
                         expected = exc.expected
                         assertions = exc.assertions
                     final_message = str(exc)
+                    if step.get("retry_ask"):
+                        # 失败后询问操作员是否重测（弹窗）：重测=整项从头重跑（次数不限，操作员
+                        # 就是重试控制器）；不重测=按失败收场走 on_fail。此模式不再自动重试——
+                        # 每次失败都问人，retries 预算不参与判定
+                        if self._ask_retry(
+                            run_id, step, final_message, abort_guard, None,
+                            self._diagnostics_reader(step, protocols, context),
+                        ):
+                            continue  # 操作员选重测：attempt+1 整项重跑，次数进 attempts 落库
+                        break  # 操作员选不重测：按失败落库
                     if attempt < max_attempts:
                         self.db.execute(
                             "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
                             (f"第 {attempt} 次失败，正在重试", run_id, step["id"]),
                         )
+                    else:
+                        break  # 自动重试预算用完：按最后一次失败落库
             duration = round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"])
             self.db.execute(
                 "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "

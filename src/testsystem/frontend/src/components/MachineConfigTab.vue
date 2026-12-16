@@ -1,0 +1,271 @@
+<script setup lang="ts">
+/**
+ * 机器配置标签页：读写设备 SD 卡 config.txt（官方控制器同源的键目录）。
+ *
+ * - 取值：config-get sd <key>（逐键查询，设备互斥锁内串行执行，整页约 1~3 秒）；
+ * - 写入：改过的键统一「应用」，逐键 config-set sd <key> <value>，失败的键逐条提示；
+ * - 恢复页：恢复默认（RESTORE）/ 保存为默认（DEFAULT）走 config-restore / config-default，
+ *   与官方控制器一致要求输入大写确认词防误触。
+ * 需要先连接设备（与手动控制/设备诊断共享同一连接）。
+ */
+import { computed, reactive, ref, watch } from "vue";
+import { api } from "../lib/api";
+import { MACHINE_CONFIG_GROUPS, MACHINE_CONFIG_KEYS, type MachineConfigEntry } from "../lib/machineConfig";
+import { connected } from "../stores/carveraConnection";
+import { toast } from "../stores/toast";
+
+type Section = "basic" | "advanced" | "restore";
+const section = ref<Section>("basic");
+const loading = ref(false);
+const applying = ref(false);
+const values = reactive<Record<string, string>>({});
+const failed = reactive<Record<string, string>>({});
+const dirty = reactive<Record<string, boolean>>({});
+const failedKeys = computed(() => Object.keys(failed));
+const dirtyKeys = computed(() => Object.keys(dirty).filter((key) => dirty[key]));
+const sections = [
+  { key: "basic" as Section, label: "基础" },
+  { key: "advanced" as Section, label: "高级" },
+  { key: "restore" as Section, label: "恢复" },
+];
+
+async function execute<T>(operation: string, params: Record<string, unknown>): Promise<T> {
+  const result = await api<{ result: T }>("/api/manual/carvera/execute", {
+    method: "POST",
+    body: { operation, params },
+  });
+  return result.result;
+}
+
+/** 逐键读取当前值并记录原始值：失败的键记进 failed（值留空），不阻塞其他键。 */
+async function loadAllWithOriginals() {
+  loading.value = true;
+  Object.keys(failed).forEach((key) => delete failed[key]);
+  Object.keys(dirty).forEach((key) => delete dirty[key]);
+  await Promise.allSettled(MACHINE_CONFIG_KEYS.map(async (key) => { await loadOne(key); }));
+  loading.value = false;
+}
+
+/** 设备返回的当前值（dirty 判定的基准）。 */
+const originals = reactive<Record<string, string>>({});
+function originalOf(entry: MachineConfigEntry): string {
+  return originals[entry.key] ?? "";
+}
+
+async function loadOne(key: string) {
+  try {
+    originals[key] = String(await execute<string>("config_get", { key }));
+    values[key] = originals[key];
+    delete failed[key];
+  } catch (error) {
+    failed[key] = (error as Error).message;
+  }
+}
+
+// connected 首次转真时整页取值
+watch(connected, (value) => {
+  if (value) void loadAllWithOriginals();
+}, { immediate: true });
+
+function onEdit(entry: MachineConfigEntry, value: string) {
+  values[entry.key] = value;
+  dirty[entry.key] = value !== originalOf(entry);
+}
+
+/** 应用：逐键写回改过的键；失败的键保留 dirty 以便再次应用。 */
+async function apply() {
+  const targets = dirtyKeys.value;
+  if (!targets.length) return;
+  applying.value = true;
+  const failures: string[] = [];
+  for (const key of targets) {
+    try {
+      await execute("config_set", { key, value: values[key] ?? "" });
+      originals[key] = values[key] ?? "";
+      delete dirty[key];
+      delete failed[key];
+    } catch (error) {
+      failed[key] = (error as Error).message;
+      failures.push(`${key}：${(error as Error).message}`);
+    }
+  }
+  applying.value = false;
+  if (failures.length) toast(`部分参数写入失败：${failures.join("；")}`, "error");
+  else toast(`已写入 ${targets.length} 个参数`, "success");
+}
+
+// ---------- 恢复 ----------
+const restoreWord = ref("");
+const defaultWord = ref("");
+
+async function restoreDefaults() {
+  if (restoreWord.value !== "RESTORE") {
+    toast("请先输入大写 RESTORE 确认恢复默认", "error");
+    return;
+  }
+  try {
+    await execute("config_restore", {});
+    toast("已恢复默认设置", "success");
+    restoreWord.value = "";
+    await loadAllWithOriginals();
+  } catch (error) {
+    toast(`恢复失败：${(error as Error).message}`, "error");
+  }
+}
+
+async function saveAsDefault() {
+  if (defaultWord.value !== "DEFAULT") {
+    toast("请先输入大写 DEFAULT 确认保存为默认", "error");
+    return;
+  }
+  try {
+    await execute("config_default", {});
+    toast("已将当前设置保存为默认", "success");
+    defaultWord.value = "";
+  } catch (error) {
+    toast(`保存失败：${(error as Error).message}`, "error");
+  }
+}
+
+const groupsBySection = computed(() =>
+  MACHINE_CONFIG_GROUPS.filter((group) => group.section === section.value),
+);
+</script>
+
+<template>
+  <div class="machine-config">
+    <div class="config-toolbar">
+      <div class="section-tabs">
+        <button
+          v-for="item in sections"
+          :key="item.key"
+          type="button"
+          class="section-tab"
+          :class="{ active: section === item.key }"
+          @click="section = item.key"
+        >{{ item.label }}</button>
+      </div>
+      <div class="config-toolbar-right">
+        <span v-if="dirtyKeys.length" class="config-dirty">{{ dirtyKeys.length }} 个参数未应用</span>
+        <button
+          type="button"
+          class="btn btn-primary"
+          :disabled="!connected || applying || !dirtyKeys.length"
+          @click="apply"
+        >{{ applying ? "写入中…" : "应用" }}</button>
+        <button type="button" class="btn btn-secondary" :disabled="!connected || loading" @click="loadAllWithOriginals">
+          {{ loading ? "读取中…" : "重新读取" }}
+        </button>
+      </div>
+    </div>
+
+    <div v-if="!connected" class="config-empty">连接设备后可读取与修改机器配置（与手动控制共享同一连接）。</div>
+    <div v-else-if="loading" class="config-empty">正在读取 {{ MACHINE_CONFIG_KEYS.length }} 个参数…</div>
+
+    <template v-else>
+      <div v-if="section !== 'restore'" class="config-groups">
+        <div v-for="group in groupsBySection" :key="group.group" class="config-group">
+          <div class="config-group-title">{{ group.group }}</div>
+          <div v-for="entry in group.entries" :key="entry.key" class="config-entry" :class="{ failed: failed[entry.key], dirty: dirty[entry.key] }">
+            <div class="config-entry-info">
+              <div class="config-entry-title">
+                {{ entry.title }}
+                <span v-if="dirty[entry.key]" class="config-chip">未应用</span>
+                <em v-if="entry.default" class="config-default" :title="`出厂默认 ${entry.default}`">默认 {{ entry.default }}</em>
+              </div>
+              <small v-if="entry.desc" class="config-entry-desc">{{ entry.desc }}</small>
+              <small v-if="failed[entry.key]" class="config-entry-failed">读取失败：{{ failed[entry.key] }}</small>
+              <code v-if="failed[entry.key] === undefined" class="config-key">{{ entry.key }}</code>
+            </div>
+            <div class="config-entry-editor">
+              <label v-if="entry.type === 'bool'" class="config-switch">
+                <input
+                  type="checkbox"
+                  :checked="(values[entry.key] || '').toLowerCase() === 'true'"
+                  @change="onEdit(entry, ($event.target as HTMLInputElement).checked ? 'true' : 'false')"
+                >
+              </label>
+              <select
+                v-else-if="entry.type === 'options'"
+                :value="values[entry.key] || ''"
+                @change="onEdit(entry, ($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="option in entry.options" :key="option" :value="option">{{ option }}</option>
+              </select>
+              <input
+                v-else
+                :type="entry.type === 'numeric' ? 'text' : 'text'"
+                inputmode="decimal"
+                :value="values[entry.key] ?? ''"
+                spellcheck="false"
+                @input="onEdit(entry, ($event.target as HTMLInputElement).value)"
+              >
+            </div>
+          </div>
+        </div>
+        <div v-if="failedKeys.length" class="config-failed-note">{{ failedKeys.length }} 个键读取失败（上方红框列出），不影响其余参数读写。</div>
+      </div>
+
+      <div v-else class="config-restore">
+        <div class="config-entry">
+          <div class="config-entry-info">
+            <div class="config-entry-title">恢复默认设置</div>
+            <small class="config-entry-desc">输入大写字母 'RESTORE' 确认恢复（config.txt 全部参数回到出厂默认）</small>
+          </div>
+          <div class="config-restore-editor">
+            <input v-model="restoreWord" type="text" placeholder="RESTORE" spellcheck="false">
+            <button type="button" class="btn btn-danger" :disabled="!connected" @click="restoreDefaults">恢复默认设置</button>
+          </div>
+        </div>
+        <div class="config-entry">
+          <div class="config-entry-info">
+            <div class="config-entry-title">将当前设置保存为默认</div>
+            <small class="config-entry-desc">输入大写字母 'DEFAULT' 保存为默认（当前 config.txt 固化为开机默认）</small>
+          </div>
+          <div class="config-restore-editor">
+            <input v-model="defaultWord" type="text" placeholder="DEFAULT" spellcheck="false">
+            <button type="button" class="btn btn-secondary" :disabled="!connected" @click="saveAsDefault">保存为默认</button>
+          </div>
+        </div>
+      </div>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.machine-config { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.config-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.section-tabs { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; }
+.section-tab { padding: 6px 18px; border: none; background: var(--surface); color: var(--text-2); font-size: 12px; cursor: pointer; }
+.section-tab + .section-tab { border-left: 1px solid var(--border); }
+.section-tab.active { background: var(--primary-soft); color: var(--primary-strong); font-weight: 700; }
+.config-toolbar-right { display: flex; align-items: center; gap: 8px; }
+.config-dirty { color: var(--warning); font-size: 11.5px; }
+.config-empty { padding: 40px 16px; color: var(--text-3); text-align: center; font-size: 12.5px; }
+.config-groups { display: flex; flex-direction: column; gap: 14px; overflow-y: auto; min-height: 0; padding-bottom: 12px; }
+.config-group { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 10px 12px; }
+.config-group-title { font-weight: 700; color: var(--text); font-size: 12.5px; margin-bottom: 6px; }
+.config-entry { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 7px 4px; border-top: 1px solid var(--border); }
+.config-entry:first-of-type, .config-group-title + .config-entry { border-top: none; }
+.config-entry.dirty { background: var(--warning-soft); border-radius: 6px; }
+.config-entry.failed { background: var(--fail-soft); border-radius: 6px; }
+.config-entry-info { min-width: 0; }
+.config-entry-title { color: var(--text); font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.config-chip { padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
+.config-default { color: var(--text-3); font-size: 10px; font-style: normal; }
+.config-entry-desc { display: block; color: var(--text-3); font-size: 10.5px; }
+.config-entry-failed { display: block; color: var(--fail); font-size: 10.5px; }
+.config-key { display: block; color: var(--text-3); font-size: 9.5px; opacity: .7; }
+.config-entry-editor input, .config-entry-editor select { min-width: 190px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 11.5px; }
+.config-switch input { width: 17px; height: 17px; accent-color: var(--primary); }
+.config-restore { display: flex; flex-direction: column; gap: 12px; }
+.config-restore .config-entry { border: 1px dashed var(--border-strong); border-radius: 8px; padding: 12px; }
+.config-restore-editor { display: flex; align-items: center; gap: 8px; flex: none; }
+.config-restore-editor input { width: 130px; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 11.5px; }
+.btn { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--border-strong); cursor: pointer; font-size: 12px; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+.btn-secondary { background: var(--surface); color: var(--text); }
+.btn-danger { background: var(--fail); border-color: var(--fail); color: #fff; }
+.config-failed-note { color: var(--text-3); font-size: 11px; }
+</style>

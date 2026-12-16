@@ -69,6 +69,16 @@ function toggle(index: number) {
   emit("select");
   active.value = active.value === index ? null : index;
 }
+
+/** 屏蔽/恢复单个动作：屏蔽的动作执行时跳过（不执行、不占通讯与超时预算），行内胶囊标出。 */
+function toggleDisabled(index: number) {
+  const action = actions.value[index];
+  if (!action) return;
+  const next = clone(action);
+  if (next.disabled === true) delete next.disabled;
+  else next.disabled = true;
+  updateAt(index, next);
+}
 </script>
 
 <template>
@@ -79,11 +89,13 @@ function toggle(index: number) {
         <TypeAdder :options="actionLabels" label="＋" compact title="在此插入动作" @add="(type) => insertAt(index, type)" />
       </div>
       <div class="step-action-row" :class="{ editing: active === index }">
-        <div class="step-action" :title="active === index ? '收起动作字段' : '点击编辑这个动作'" @click="toggle(index)">
+        <div class="step-action" :class="{ masked: action.disabled === true }" :title="active === index ? '收起动作字段' : '点击编辑这个动作'" @click="toggle(index)">
           <span class="step-action-index">{{ index + 1 }}</span>
           <span class="step-action-type">{{ actionTitle(action) }}</span>
           <span class="step-action-text">{{ actionSummary(action) }}</span>
+          <span v-if="action.disabled === true" class="step-action-masked-chip" title="执行时跳过这个动作；点右侧 ⊘ 恢复">已屏蔽</span>
           <span class="step-action-tools" @click.stop>
+            <button type="button" :title="action.disabled === true ? '恢复执行这个动作' : '屏蔽这个动作（执行时跳过）'" @click="toggleDisabled(index)">⊘</button>
             <button type="button" title="上移动作" :disabled="index === 0" @click="move(index, -1)">↑</button>
             <button type="button" title="下移动作" :disabled="index === actions.length - 1" @click="move(index, 1)">↓</button>
             <button type="button" title="复制动作" @click="duplicateAt(index)">⧉</button>
@@ -119,6 +131,9 @@ function toggle(index: number) {
 .step-action-index { flex: none; width: 16px; color: var(--text-3); font-family: var(--mono); font-size: 10px; text-align: right; }
 .step-action-type { flex: none; min-width: 92px; color: var(--text-2); }
 .step-action-text { flex: 1 1 auto; overflow: hidden; color: var(--text-3); font-family: var(--mono); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+/* 已屏蔽的动作：摘要淡化加删除线，胶囊与测试项级屏蔽同一套观感 */
+.step-action.masked .step-action-text { opacity: .55; text-decoration: line-through; }
+.step-action-masked-chip { flex: none; padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
 /* 行尾操作按钮：hover 或展开时才出现 */
 .step-action-tools { display: none; flex: none; gap: 1px; }
 .step-action:hover .step-action-tools, .step-action-row.editing .step-action-tools { display: flex; }

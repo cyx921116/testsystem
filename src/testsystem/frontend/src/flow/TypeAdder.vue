@@ -55,23 +55,29 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === "Escape") close();
 }
 
+/** 菜单内滚动（max-height 列表）是用户想要的交互：不关闭；菜单外的滚轮/触摸才关闭浮层。 */
+function onGesture(event: Event) {
+  if (menu.value?.contains(event.target as Node)) return;
+  close();
+}
+
 function bindGlobal() {
   // capture 阶段：点到的按钮如果自己 stopPropagation（行内操作按钮很多这样写），也能关掉菜单
   document.addEventListener("click", onDocumentClick, true);
   document.addEventListener("keydown", onKeydown);
   window.addEventListener("resize", close);
   // 用 wheel / touchmove 而不是 scroll：Playwright 等自动化点击前的 scrollIntoView 也会触发 scroll，
-  // 会把刚打开的菜单立刻关掉；用户真正滚动滚轮时仍然关闭浮层。
-  window.addEventListener("wheel", close, { passive: true });
-  window.addEventListener("touchmove", close, { passive: true });
+  // 会把刚打开的菜单立刻关掉；wheel 事件会从菜单冒泡到 window——过滤掉菜单内的，否则滚轮一滚菜单就消失
+  window.addEventListener("wheel", onGesture, { passive: true });
+  window.addEventListener("touchmove", onGesture, { passive: true });
 }
 
 function unbindGlobal() {
   document.removeEventListener("click", onDocumentClick, true);
   document.removeEventListener("keydown", onKeydown);
   window.removeEventListener("resize", close);
-  window.removeEventListener("wheel", close);
-  window.removeEventListener("touchmove", close);
+  window.removeEventListener("wheel", onGesture);
+  window.removeEventListener("touchmove", onGesture);
 }
 
 watch(open, (value) => {

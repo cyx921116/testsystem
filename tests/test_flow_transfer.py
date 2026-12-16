@@ -494,3 +494,20 @@ def test_imported_table_runs_on_the_simulator(admin: TestClient) -> None:
     assert [item["name"] for item in run["items"]] == [item["name"] for item in payload["rows"]]
     printed = [entry for item in run["items"] for entry in item["prints"]]
     assert printed == [{"label": "电压=${voltage}", "value": "电压=12.0", "attempt": 1}]
+
+
+def test_disabled_action_is_skipped(admin: TestClient) -> None:
+    """屏蔽的动作：不执行（会挂的断言被跳过）、留“已屏蔽”痕迹，其余动作判定不受影响。"""
+    definition = {"name": "屏蔽动作流程", "product_model": "MASK-M1", "steps": [{
+        "id": "mask_two", "name": "两项", "protocol": "simulator", "timeout_ms": 5000, "on_fail": "stop",
+        "actions": [
+            {"type": "request", "data": "AT+SN?", "encoding": "text", "save_as": "device_sn"},
+            {"type": "assert", "actual": "${device_sn}", "operator": "equals", "expected": "MASK-1"},
+            # 若这个断言被执行必挂（SN 不是这个值）：它被跳过 → 整项 PASS，即屏蔽生效的直接证据
+            {"type": "assert", "actual": "${device_sn}", "operator": "equals", "expected": "不会是它", "disabled": True},
+        ],
+    }]}
+    run = wait_run_finished(admin, start_run(admin, definition, "MASK-1"))
+    assert run["status"] == "PASS"
+    printed = [entry for item in run["items"] for entry in item["prints"]]
+    assert any("已屏蔽" in entry["label"] for entry in printed)

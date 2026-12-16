@@ -11,8 +11,7 @@ import LoginPage from "./pages/LoginPage.vue";
 import ProductionPage from "./pages/ProductionPage.vue";
 import ScriptsPage from "./pages/ScriptsPage.vue";
 import ProtocolsPage from "./pages/ProtocolsPage.vue";
-import ManualPage from "./pages/ManualPage.vue";
-import DiagnosticsPage from "./pages/DiagnosticsPage.vue";
+import DeviceConsolePage from "./pages/DeviceConsolePage.vue";
 import FirmwarePage from "./pages/FirmwarePage.vue";
 import FlashPage from "./pages/FlashPage.vue";
 import MesPage from "./pages/MesPage.vue";
@@ -52,8 +51,7 @@ export const navItems = [
   { path: "/reports", name: "reports", title: "报告中心", subtitle: "按 SN 追溯测试数据与 MES 上传状态", icon: "reports", feature: "reports", adminOnly: false, group: "run" },
   { path: "/scripts", name: "scripts", title: "流程编排", subtitle: "低代码编辑测试逻辑，后端统一编译执行", icon: "scripts", feature: "scripts", adminOnly: false, group: "setup" },
   { path: "/protocols", name: "protocols", title: "通讯配置", subtitle: "管理串口、总线、网络与调试器连接，页底查看 Carvera 通讯日志", icon: "protocols", feature: "protocols", adminOnly: false, group: "setup" },
-  { path: "/manual", name: "manual", title: "手动控制", subtitle: "Carvera 设备指令面板：状态监控与全部规约指令", icon: "manual", feature: "manual", adminOnly: false, group: "setup" },
-  { path: "/diagnostics", name: "diagnostics", title: "设备诊断", subtitle: "Carvera 开关/滑条快捷控制，实时查看限位、急停、温度与信号", icon: "diagnostics", feature: "manual", adminOnly: false, group: "setup" },
+  { path: "/device", name: "device", title: "设备操控", subtitle: "手动控制、设备诊断与机器配置：同一连接三个标签页切换", icon: "manual", feature: "manual", adminOnly: false, group: "setup" },
   { path: "/firmware", name: "firmware", title: "固件烧录", subtitle: "登记固件入仓，配置烧录通道（烧录方式/器件参数）并验证连接", icon: "firmware", feature: "firmware", adminOnly: false, group: "setup" },
   { path: "/mes", name: "mes", title: "MES 集成", subtitle: "配置报告报文与接口，维护产品/工站主数据", icon: "mes", feature: "mes", adminOnly: false, group: "system" },
   { path: "/sync", name: "sync", title: "数据同步", subtitle: "主数据汇聚与终端分发：连接主服务端，查看队列、冲突与失败", icon: "sync", feature: "sync", adminOnly: false, group: "system" },
@@ -67,8 +65,7 @@ const pageComponents = {
   flash: FlashPage,
   scripts: ScriptsPage,
   protocols: ProtocolsPage,
-  manual: ManualPage,
-  diagnostics: DiagnosticsPage,
+  device: DeviceConsolePage,
   firmware: FirmwarePage,
   mes: MesPage,
   sync: SyncPage,
@@ -88,6 +85,9 @@ export const router = createRouter({
       component: pageComponents[item.name],
       meta: { title: item.title, subtitle: item.subtitle, feature: item.feature, adminOnly: item.adminOnly },
     })),
+    // 合并前的旧路径重定向到设备操控对应标签（老书签不断链）
+    { path: "/manual", redirect: { path: "/device", query: { tab: "manual" } } },
+    { path: "/diagnostics", redirect: { path: "/device", query: { tab: "diagnostics" } } },
     // 登录成功但没有任何可见功能的账号的落点（守卫不再在 / 与 /login 之间来回重定向）
     { path: "/no-access", component: NoAccessPage, meta: { noAccess: true, title: "未分配功能", subtitle: "请联系管理员为当前账号分配功能" } },
     { path: "/:pathMatch(.*)*", redirect: "/" },

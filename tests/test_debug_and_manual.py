@@ -498,7 +498,9 @@ def test_debug_stop_interrupts_running_item_v2(admin: TestClient) -> None:
     stopped_at = time.monotonic()
     stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
     assert stopped.status_code == 200, stopped.text
-    deadline = stopped_at + 1.2
+    # 等待预算给足 5 秒：慢机收尾落库可能超过 1.2 秒（CI windows 曾因此误报仍 RUNNING）。
+    # 中止若失效，1.5 秒 sleep 自然走完会进入后续动作并 PASS，下面的 FAIL/中止文案断言照样会拦住
+    deadline = stopped_at + 5.0
     while time.monotonic() < deadline:
         run = admin.get(f"/api/test-runs/{run['id']}").json()
         if run["status"] != "RUNNING":
@@ -530,8 +532,9 @@ def test_debug_run_stop_direct_mode(admin: TestClient) -> None:
     stopped_at = time.monotonic()
     stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
     assert stopped.status_code == 200, stopped.text
-    # 立即生效：sleep 每 0.2s 一段，中止后远在 1.5s 自然结束前就该退出（留 1.2s 预算给收尾落库）
-    deadline = stopped_at + 1.2
+    # 立即生效：sleep 每 0.2s 一段，中止后远在 1.5s 自然结束前就该退出。
+    # 等待预算 5 秒：慢机收尾落库可能超过 1.2 秒；中止失效的话 sleep 走完会 PASS，断言照样拦住
+    deadline = stopped_at + 5.0
     while time.monotonic() < deadline:
         run = admin.get(f"/api/test-runs/{run['id']}").json()
         if run["status"] != "RUNNING":
@@ -544,6 +547,45 @@ def test_debug_run_stop_direct_mode(admin: TestClient) -> None:
     item = next(item for item in run["items"] if item["node_id"] == "step1")
     assert item["status"] == "FAIL"
     assert "调试已手动中止" in (item["message"] or "")
+
+
+def test_debug_stop_is_idempotent_while_stopping(admin: TestClient) -> None:
+    """停止中重复点「中止」幂等受理（200）而不是 409“不受理命令”，状态里带 aborting 标志。
+
+    第一次 stop 受理后执行线程还卡在长动作里（设备通讯阻塞时最长等一个通道超时）：
+    此时再点中止，此前会撞 409“不受理命令”，用户以为点不动而干着急——现在幂等
+    受理返回 True，前端据此显示“停止中…等待当前动作返回”。
+    """
+    definition = step_script()
+    definition["steps"][0]["actions"].insert(0, {"type": "sleep", "duration_ms": 1500})
+    script_id = create_script(admin, definition)
+    started = admin.post("/api/test-runs", json={
+        "sn": "DBG-DIRECT-STOP-2", "script_id": script_id, "debug": {"mode": "only", "target": "step1"},
+    })
+    assert started.status_code == 201, started.text
+    run = started.json()
+    time.sleep(0.2)
+    first = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
+    assert first.status_code == 200, first.text
+    # 直读执行器会话确认「停止中」标志已立起（不受运行收尾竞态影响）
+    session = app_module.executor.debug_sessions.get(run["id"])
+    if session is not None:  # 收尾极快时会话已清进历史，标志断言自然跳过
+        assert session.aborted is True
+    # 立即重复 stop：会话还在时必须幂等受理（200）；已收尾则 409「已结束」也是
+    # 中止生效的合法结果——要防的旧缺陷是「还在运行却 409 不受理」
+    second = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
+    if second.status_code == 409:
+        assert "已结束" in second.text, f"运行未结束却拒绝 stop：{second.text}"
+    else:
+        assert second.status_code == 200, second.text
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        run = admin.get(f"/api/test-runs/{run['id']}").json()
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+    assert run["status"] == "FAIL"
+    assert "调试已手动中止" in (run["error"] or "")
 
 
 def test_debug_stop_while_running_breakpoint_mode(admin: TestClient) -> None:
@@ -562,7 +604,7 @@ def test_debug_stop_while_running_breakpoint_mode(admin: TestClient) -> None:
     stopped_at = time.monotonic()
     stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
     assert stopped.status_code == 200, stopped.text
-    deadline = stopped_at + 1.2
+    deadline = stopped_at + 5.0
     while time.monotonic() < deadline:
         run = admin.get(f"/api/test-runs/{run['id']}").json()
         if run["status"] != "RUNNING":

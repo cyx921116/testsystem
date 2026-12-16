@@ -106,6 +106,8 @@ watch(() => props.open, async (open) => {
 
 const debug = computed<DebugState>(() => run.value?.debug ?? { paused: false });
 const paused = computed(() => run.value?.status === "RUNNING" && debug.value.paused);
+/** 已受理中止但执行线程还在收尾：重复点「中止」是幂等的，界面显示“等待当前动作返回” */
+const aborting = computed(() => run.value?.status === "RUNNING" && !!debug.value.aborting);
 
 /** 运行明细对应的节点键：v1 的 item_id 就是节点 ID，v2 的 item_id 是执行路径（循环/子流程里唯一），node_id 才是节点 ID。 */
 function itemNodeKey(item: RunItem): string {
@@ -169,6 +171,9 @@ const banner = computed(() => {
   }
   if (paused.value) {
     return { text: `已暂停：${pausedName.value}（${debug.value.mode === "step" ? "单步模式" : "断点"}）`, className: "paused" };
+  }
+  if (aborting.value) {
+    return { text: `已受理中止：等待当前动作返回后立即结束${scope}（当前动作若在与设备通讯，受通道超时限制，通常几秒到几分钟）`, className: "paused" };
   }
   if (directMode.value) return { text: `运行中…${scope}`, className: "" };
   return { text: "运行中…", className: "" };
@@ -467,13 +472,14 @@ onUnmounted(() => {
         <template v-if="!directMode">
           <button class="btn btn-primary" :disabled="!paused" @click="command('continue')">继续</button>
           <button class="btn btn-secondary" :disabled="!paused" @click="command('step')">单步</button>
-          <!-- 中止运行中随时可点：后端在动作边界与 sleep 分段之间立即生效，不必等测试项跑完 -->
-          <button class="btn btn-ghost" :disabled="run?.status !== 'RUNNING'" @click="command('stop')">中止</button>
+          <!-- 中止运行中随时可点：后端在动作边界与 sleep 分段之间立即生效，不必等测试项跑完；
+               受理后按钮变“停止中…”（重复点击幂等，不会报错） -->
+          <button class="btn btn-ghost" :disabled="run?.status !== 'RUNNING'" @click="command('stop')">{{ aborting ? "停止中…" : "中止" }}</button>
           <button v-if="run?.status !== 'RUNNING'" class="btn btn-ghost" @click="close">关闭</button>
         </template>
         <template v-else>
-          <button v-if="run?.status === 'RUNNING'" class="btn btn-ghost" @click="command('stop')">中止</button>
-          <small v-if="run?.status === 'RUNNING'" class="debug-hint debug-direct-hint">直接执行模式：执行完自动结束；「中止」会立即停止当前测试项并结束调试。</small>
+          <button v-if="run?.status === 'RUNNING'" class="btn btn-ghost" @click="command('stop')">{{ aborting ? "停止中…" : "中止" }}</button>
+          <small v-if="run?.status === 'RUNNING'" class="debug-hint debug-direct-hint">直接执行模式：执行完自动结束。「中止」立即受理并打断长等待；若当前动作正与设备通讯，等该次通讯返回（受通道超时限制）后立即结束调试，重复点击不会报错。</small>
           <button v-else class="btn btn-ghost" @click="close">关闭</button>
         </template>
       </div>

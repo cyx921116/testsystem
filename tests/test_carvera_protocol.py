@@ -15,9 +15,11 @@ from fastapi.testclient import TestClient
 
 import testsystem.app as app_module
 from testsystem.carvera import (
+    PTYPE_CTRL_MULTI,
     PTYPE_NORMAL_INFO,
     PTYPE_STATUS_RES,
     CarveraDeviceSim,
+    CarveraFrame,
     FrameParser,
     crc16,
     pack_frame,
@@ -167,10 +169,10 @@ def test_request_collect_mode_aggregates_load_frames(device: CarveraProtocol) ->
 
 
 def test_execute_query_operations(device: CarveraProtocol) -> None:
-    assert device.execute("version", {}) == "1.0.7.0.1.4"
-    assert device.execute("sn", {}) == "Z1SIM0001"
+    assert device.execute("version", {}) == "0.0.13.0.0.9"  # A1S 新一代固件版本
+    assert device.execute("sn", {}) == "A1SSIM0001"
     model = device.execute("model_info", {})
-    assert model["model"] == "Z1" and model["probe_address"] == 1085
+    assert model["model"] == "A1S" and model["probe_address"] == 1085
     sys_time = device.execute("sys_time_info", {})
     assert set(sys_time) >= {"first_power_on", "total_power_on", "total_running"}
     with pytest.raises(ProtocolError, match="不支持的 Carvera 操作"):
@@ -237,13 +239,14 @@ def test_io_lock_serializes_concurrent_access(device: CarveraProtocol) -> None:
 
 
 def test_execute_play_and_playing_file(device: CarveraProtocol) -> None:
-    # play/abort 回固件原文（Player.cpp），不是统一的 ok
-    assert device.execute("play", {"path": "/sd/gcodes/demo.nc"}) == "Playing /sd/gcodes/demo.nc"
+    # 新一代固件 play 成功时不应答：驱动靠状态轮询确认加工已开始；abort 仍回固件原文
+    assert device.execute("play", {"path": "/sd/gcodes/demo.nc"}) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     playing = device.execute("playing_file", {})
     assert playing["path"] == "/sd/gcodes/demo.nc"
     assert len(playing["md5"]) == 32
     status = device.execute("status", {})
     assert status["state"] == "Run"
+    # 线上原文行尾带一个空格（固件原样）；帧 text API 去首尾空白，断言按 API 语义
     assert device.execute("abort", {}) == "Aborted playing or paused file."
 
 
@@ -292,6 +295,199 @@ def test_protocol_catalog_includes_carvera() -> None:
     assert {"transport", "crc16_variant", "timeout_ms"} <= keys
 
 
+# ---------- 忙态识别：上一条未回 ok 时的下发拦截与超时分级 ----------
+
+
+class _RecordingIO(_ScriptedIO):
+    """记录写入帧的桩传输层：验证“忙时拦截”确实没有把新指令发到线上。"""
+
+    def __init__(self, pending: bytes = b"", replies: list[bytes] | None = None):
+        super().__init__(pending=pending, replies=replies)
+        self.writes: list[bytes] = []
+
+    def write(self, data: bytes) -> None:
+        self.writes.append(data)
+        super().write(data)
+
+
+def _status_frame(protocol: CarveraProtocol, state: str) -> bytes:
+    return pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("<Idle|", f"<{state}|").encode(), protocol._variant)
+
+
+def test_timeout_when_device_busy_reports_busy(device: CarveraProtocol) -> None:
+    """M490.1 这类动作指令超时但设备仍在执行（状态 Run）：报“设备忙”而不是裸超时。
+
+    固件串行处理指令、执行完才回 ok（M490.1 夹刀要等运动队列排空再走行程），
+    超时多数是“还在执行”而非通讯故障；状态帧由固件轮询应答，忙时仍能回答。
+    """
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._io = _ScriptedIO(replies=[b"", _status_frame(device, "Run")])
+    with pytest.raises(ProtocolError, match="设备忙.*状态 Run"):
+        device.request("M490.1", timeout_ms=150)
+    assert device._unacked_command == "M490.1"
+
+
+def test_timeout_when_idle_reports_unanswered(device: CarveraProtocol) -> None:
+    """超时且设备空闲：指令多半被静默丢弃或不受支持，如实说，别让用户等。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._io = _ScriptedIO(replies=[b"", _status_frame(device, "Idle")])
+    with pytest.raises(ProtocolError, match="空闲.*未应答"):
+        device.request("M9999", timeout_ms=150)
+
+
+def test_timeout_when_alarm_reports_halt(device: CarveraProtocol) -> None:
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._io = _ScriptedIO(replies=[b"", _status_frame(device, "Alarm")])
+    with pytest.raises(ProtocolError, match="Alarm/HALT.*解锁"):
+        device.request("M490.1", timeout_ms=150)
+
+
+def test_timeout_with_dead_status_keeps_plain_message(device: CarveraProtocol) -> None:
+    """状态也问不动：真无响应，维持“设备响应超时”，不编造忙闲结论。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 150
+    device.connect()
+    device._io = _ScriptedIO(replies=[b"", b""])
+    with pytest.raises(ProtocolError, match="设备响应超时") as raised:
+        device.request("M490.1", timeout_ms=150)
+    assert "设备忙" not in str(raised.value)
+
+
+def test_unacked_command_blocks_next_send_while_busy(device: CarveraProtocol) -> None:
+    """上一条未回 ok 且设备仍忙：新指令一个字节都不下发（发也得不到应答），明确报“设备忙”。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._unacked_command, device._unacked_since = "M490.1", time.monotonic() - 7
+    io = _RecordingIO(replies=[_status_frame(device, "Run")])
+    device._io = io
+    with pytest.raises(ProtocolError, match="设备忙.*M490.1.*未下发"):
+        device.request("G0X1", timeout_ms=150)
+    assert all(b"G0X1" not in frame for frame in io.writes)
+
+
+def test_unacked_command_cleared_when_alarm_then_asks_unlock(device: CarveraProtocol) -> None:
+    """设备 Alarm 说明上一条已被固件忽略：清掉标记并提示先解锁。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._unacked_command, device._unacked_since = "M490.1", time.monotonic() - 30
+    device._io = _ScriptedIO(replies=[_status_frame(device, "Alarm")])
+    with pytest.raises(ProtocolError, match="解锁"):
+        device.request("G0X1", timeout_ms=150)
+    assert device._unacked_command == ""
+
+
+def test_unacked_command_proceeds_when_idle(device: CarveraProtocol) -> None:
+    """空闲说明上一条已了结（ok 被滞留帧清理或本就无应答）：清标记，新指令照常下发。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._unacked_command, device._unacked_since = "M490.1", time.monotonic() - 30
+    ok_reply = pack_frame(PTYPE_NORMAL_INFO, b"ok", device._variant)
+    device._io = _ScriptedIO(replies=[_status_frame(device, "Idle"), ok_reply])
+    assert device.request("M490.1", timeout_ms=300) == "ok"
+    assert device._unacked_command == ""
+
+
+def test_probe_commands_never_mark_unacked(device: CarveraProtocol) -> None:
+    """? / diagnose 是探测手段本身：超时不进“未应答”标记，也不做忙闲分类。"""
+    device.connect()
+    device._io = _ScriptedIO(replies=[b""])
+    with pytest.raises(ProtocolError, match="设备响应超时"):
+        device.request("?", timeout_ms=150)
+    assert device._unacked_command == ""
+
+
+def test_raw_frame_empty_reply_appends_busy_note(device: CarveraProtocol) -> None:
+    """HEX 帧没有收到任何应答且设备忙：结果附状态判定，前端不再只显示“没有收到应答”。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    frame = pack_frame(0xA2, b"M490.1", device._variant)
+    device._io = _ScriptedIO(replies=[b"", _status_frame(device, "Run")])
+    result = device.execute("raw_frame", {"frame": frame.hex(" ").upper(), "timeout_ms": 150})
+    assert result["received"] == []
+    assert "设备忙" in result["note"] and "Run" in result["note"]
+
+
+def test_escape_commands_pass_busy_guard_while_playing(device: CarveraProtocol) -> None:
+    """加工中 abort/estop/play 不被忙态拦截：固件内联应答它们，恰恰是最需要的中止手段。"""
+    device.execute("play", {"path": "/sd/gcodes/demo.nc"})  # A1S 静默成功，状态转 Run
+    assert device.execute("status", {})["state"] == "Run"
+    assert device.execute("abort", {}) == "Aborted playing or paused file."
+    device.execute("play", {"path": "/sd/gcodes/demo.nc"})
+    device.execute("estop", {})
+    assert device.execute("status", {})["state"] == "Alarm"
+
+
+# ---------- 仿真器 A1S 新一代固件语义（真实应答协议） ----------
+
+
+def test_sim_play_silence_and_homing_gate(device: CarveraProtocol) -> None:
+    """A1S 真实语义：未回零 play 被拒并置 HALT（文案与停机原因同固件）；$X 解锁恢复。"""
+    device.connect()
+    sim = device._io.device
+    sim.homed = False
+    with pytest.raises(ProtocolError, match="Machine has not been homed"):
+        device.execute("play", {"path": "/sd/gcodes/demo.nc"})
+    status = device.execute("status", {})
+    assert status["state"] == "Alarm" and status["halt_reason"] == 15  # 15 = 未回零
+    assert device.execute("unlock", {}) == "ok"
+    assert device.execute("status", {})["state"] == "Idle"
+    # 恢复回零标记后 play 走静默成功路径（回 “加工已开始…” 的状态轮询结论）
+    sim.homed = True
+    assert "加工已开始" in device.execute("play", {"path": "/sd/gcodes/demo.nc"})
+
+
+def test_sim_halt_blocks_gcode_with_bang_bang(device: CarveraProtocol) -> None:
+    """HALT 下 G 代码只回 !!、没有 ok 终帧：驱动超时并被分类为 Alarm 提示；M999 清 HALT。"""
+    device.execute("estop", {})
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    with pytest.raises(ProtocolError, match="!!"):
+        device.request("G91G0X10", timeout_ms=250)
+    assert device.request("M999", timeout_ms=300) == "ok"  # WARNING 行在前，ok 终帧归一返回
+    status = device.execute("status", {})
+    assert status["state"] == "Idle" and status["halt_reason"] == 0
+    assert device._io.device.homed is False  # HALT 后位置未知，固件要求重新回零
+    device.execute("home", {})
+    assert device._io.device.homed is True
+
+
+def test_sim_atc_clamp_state_machine(device: CarveraProtocol) -> None:
+    """M490.x 夹爪三态应答与固件原文一致（A1S ATCHandler）。"""
+    device.connect()
+    sim = device._io.device
+
+    def send(command: str) -> list[str]:
+        return [frame.text for frame in sim.handle(CarveraFrame(PTYPE_CTRL_MULTI, command.encode()))]
+
+    assert send("M490.1") == ["ATC clamped!", "ok"]
+    assert send("M490.1") == ["Already clamped!", "ok"]
+    assert send("M490.2") == ["ATC loosed!", "ok"]
+    assert send("M490.2") == ["Already loosed!", "ok"]
+    sim.clamp_status = "UNHOMED"
+    assert send("M490.1") == ["check ATC motor beginning......", "check ATC motor.", "ATC clamped!", "ok"]
+    assert send("M490.0") == ["check ATC motor beginning......", "check ATC motor.", "ATC clamped!", "ok"]
+
+
+def test_sim_transfer_slot_busy_text(device: CarveraProtocol) -> None:
+    """传输槽独占：传输进行中再来 download 回新代固件的占用文案（不再静默）。"""
+    device.connect()
+    sim = device._io.device
+    sim._upload = {"path": "/sd/gcodes/x.nc", "stage": "md5", "total": 0, "seq": 1, "data": bytearray()}
+    try:
+        text = device.request("download /sd/gcodes/demo.nc", timeout_ms=300)
+        assert "Other client is currently uploading/downloading files" in text
+    finally:
+        sim._upload = None
+
+
+def test_sim_estop_reports_halt_reason(device: CarveraProtocol) -> None:
+    """急停回新一代固件原文并置 HALT 原因 13（急停触发），状态帧 H: 字段带出。"""
+    assert device.execute("estop", {}) == "HALTED, M999 or $X to exit HALT state"
+    status = device.execute("status", {})
+    assert status["state"] == "Alarm" and status["halt_reason"] == 13
+
+
 # ---------- 协议驱动（TCP 假设备，验证真实字节流） ----------
 
 
@@ -334,7 +530,7 @@ def test_tcp_transport_end_to_end(tmp_path) -> None:
     try:
         status = protocol.execute("status", {})
         assert status["state"] == "Idle"
-        assert protocol.execute("version", {}) == "1.0.7.0.1.4"
+        assert protocol.execute("version", {}) == "0.0.13.0.0.9"
         local = tmp_path / "demo.nc"
         result = protocol.execute("download_file", {"path": "/sd/gcodes/demo.nc", "local_path": str(local)})
         assert result["size"] == 17
@@ -371,7 +567,7 @@ def test_execute_motion_and_origin_operations(device: CarveraProtocol) -> None:
     assert device.execute("set_work_origin", {"x": 10, "y": 20}) == "ok"  # G10L2P0X10Y20
     status = device.execute("status", {})
     assert status["wpos"][0] == 10 and status["wpos"][1] == 20
-    assert device.execute("probe_work_origin", {"probe_height": 15, "tool_diameter": 3.175}) == "ok"  # M495.3
+    assert device.execute("probe_work_origin", {"probe_height": 15, "tool_diameter": 3.175}) == "Done ATC"  # M495.3
     assert device.execute("home", {}) == "ok"  # $H 归零
     assert device.execute("status", {})["mpos"][:4] == [0.0, 0.0, 0.0, 0.0]
     with pytest.raises(ProtocolError, match="axis"):
@@ -383,12 +579,13 @@ def test_execute_motion_and_origin_operations(device: CarveraProtocol) -> None:
 
 
 def test_execute_tool_operations(device: CarveraProtocol) -> None:
-    assert device.execute("change_tool", {"tool": 3}) == "ok"  # M6T3
+    # M6T/M491 入队 ATC 脚本后立即回 ok，完成信号是异步推送的 Done ATC（驱动等到它再返回）
+    assert device.execute("change_tool", {"tool": 3}) == "Done ATC"  # M6T3
     assert device.execute("status", {})["tool"]["number"] == 3
-    assert device.execute("set_tool_number", {"tool": 5}) == "ok"  # M493.2T5
+    assert device.execute("set_tool_number", {"tool": 5}) == "ok"  # M493.2T5（同步生效）
     assert device.execute("status", {})["tool"]["number"] == 5
-    assert device.execute("calibrate_tool", {}) == "ok"  # M491
-    assert device.execute("drop_tool", {}) == "ok"  # M6T-1
+    assert device.execute("calibrate_tool", {}) == "Done ATC"  # M491
+    assert device.execute("drop_tool", {}) == "Done ATC"  # M6T-1
     assert device.execute("status", {})["tool"]["number"] == -1
     with pytest.raises(ProtocolError, match="tool"):
         device.execute("change_tool", {"tool": 1001})
@@ -469,13 +666,13 @@ def test_execute_aux_mode_and_timelapse_operations(device: CarveraProtocol) -> N
 
 def test_execute_probe_margin_leveling_and_goto_operations(device: CarveraProtocol) -> None:
     assert device.execute("clear_leveling", {}) == "ok"  # M370
-    assert device.execute("probe_pair", {}) == "ok"  # M471
+    assert device.execute("probe_pair", {}) == "WP PAIR SUCCESS!"  # M471：等 ok 后收延时的配对结果行
     assert device.execute("probe_laser_on", {}) == "ok"  # M472
-    assert device.execute("do_margin", {"x": -5, "y": -3}) == "ok"  # M495 X-5Y-3P1
-    assert device.execute("do_margin", {"x": -5, "y": -3, "scan_margin": True, "xmax": 50, "ymax": 30}) == "ok"
-    assert device.execute("do_zprobe", {"x": -5, "y": -3, "probe_x": 1.5, "probe_y": 2.5}) == "ok"
+    assert device.execute("do_margin", {"x": -5, "y": -3}) == "Done ATC"  # M495 X-5Y-3P1（ATC 脚本异步）
+    assert device.execute("do_margin", {"x": -5, "y": -3, "scan_margin": True, "xmax": 50, "ymax": 30}) == "Done ATC"
+    assert device.execute("do_zprobe", {"x": -5, "y": -3, "probe_x": 1.5, "probe_y": 2.5}) == "Done ATC"
     leveling = {"x": -5, "y": -3, "width": 55, "height": 33, "x_points": 5, "y_points": 5, "clearance": 2}
-    assert device.execute("do_leveling", leveling) == "ok"  # M495 …O0F0AaBbIiJjHh
+    assert device.execute("do_leveling", leveling) == "Done ATC"  # M495 …O0F0AaBbIiJjHh
     for target in ["clearance", "work_origin", "anchor1", "anchor2"]:
         assert device.execute("goto", {"target": target}) == "ok"  # M496.1~.4
     assert device.execute("goto", {"target": "path_origin", "x": -5, "y": -3}) == "ok"  # M496.5
@@ -483,15 +680,148 @@ def test_execute_probe_margin_leveling_and_goto_operations(device: CarveraProtoc
         device.execute("goto", {"target": "moon"})
 
 
+def test_probe_pair_waits_for_async_result_line() -> None:
+    """M471 的结果行是 ok 之后主板主动推的异步行：直发只等到 ok，probe_pair 要跨 ok 等到它。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 500})
+    try:
+        # 直发 M471 只等到终端 ok 就返回（提示行 + ok），结果行还在路上
+        assert protocol.request("M471", timeout_ms=500) == "ok"
+        # 结果行晚到（仿真 2s 后推）：对下一次直发是滞留帧，被丢弃而不是被当成应答
+        time.sleep(2.2)
+        assert protocol.request("?", timeout_ms=500)["state"] == "Idle"
+        # probe_pair 等 ok 后继续收帧，直到延时的结果行到达再返回
+        assert protocol.execute("probe_pair", {}) == "WP PAIR SUCCESS!"
+    finally:
+        protocol.close()
+
+
+def test_probe_pair_times_out_when_result_line_never_arrives(monkeypatch: pytest.MonkeyPatch) -> None:
+    """配对窗口内（约 30s）没等到结果行：超时抛错并说明原因。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 500, "probe_pair_delay_s": 10.0})
+    monkeypatch.setattr(CarveraProtocol, "PAIR_RESULT_WAIT_S", 0.5)
+    try:
+        with pytest.raises(ProtocolError, match="配对结果行"):
+            protocol.execute("probe_pair", {})
+    finally:
+        protocol.close()
+
+
+def test_atc_commands_wait_for_done_atc_line(device: CarveraProtocol) -> None:
+    """M6T/M491/M495 的 ok 只是脚本入队确认，完成信号是 ok 之后异步推送的 Done ATC。
+
+    换刀/校准/探测调平返回终行 Done ATC；目标刀号就是当前刀号时固件不排脚本、不回 Done ATC，
+    不能干等（直接返回 ok）。
+    """
+    assert device.execute("change_tool", {"tool": 2}) == "Done ATC"
+    assert device.execute("status", {})["tool"]["number"] == 2
+    assert device.execute("calibrate_tool", {}) == "Done ATC"
+    assert device.execute("do_leveling", {
+        "x": -5, "y": -3, "width": 55, "height": 33, "x_points": 5, "y_points": 5, "clearance": 2,
+    }) == "Done ATC"
+    assert device.execute("change_tool", {"tool": 2}) == "ok"  # 目标刀号 == 当前刀号：无脚本、无 Done ATC
+
+
+def test_atc_done_line_arriving_late_does_not_pollute_next_request() -> None:
+    """Done ATC 在 ok 之后才到（仿真延时）：协议等到它才返回，下一发 status 之前不会残留。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 500, "atc_script_delay_s": 0.2})
+    try:
+        assert protocol.execute("change_tool", {"tool": 4}) == "Done ATC"
+        assert protocol.execute("status", {})["tool"]["number"] == 4
+    finally:
+        protocol.close()
+
+
+def test_atc_result_timeout_and_interrupt_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ATC 脚本迟迟不回 Done ATC 或中途被停机中断：都要明确报错。"""
+    monkeypatch.setattr(CarveraProtocol, "ATC_RESULT_WAIT_S", 0.3)
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 300})
+    protocol.connect()
+    info = pack_frame(PTYPE_NORMAL_INFO, b"Start atc, old tool: T1, new tool: T2\r\n", protocol._variant)
+    ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", protocol._variant)
+    halted = pack_frame(PTYPE_NORMAL_INFO, b"Kernel is halted!....\r\n", protocol._variant)
+    try:
+        protocol._io = _ScriptedIO(replies=[info + ok])  # ok 之后没有 Done ATC
+        with pytest.raises(ProtocolError, match="未收到 Done ATC 完成行"):
+            protocol.execute("change_tool", {"tool": 2})
+        protocol._io = _ScriptedIO(replies=[info + ok + halted])  # 脚本中途进 HALT
+        with pytest.raises(ProtocolError, match="Kernel is halted"):
+            protocol.execute("change_tool", {"tool": 2})
+    finally:
+        protocol.close()
+
+
+def test_home_waits_for_g28_tail_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    """$H 回 ok 后固件异步补一行 G28 间隙位提示：等它并消费掉，不留给下一次请求。
+
+    该行没来（如 grbl 模式 $H 发 G28.2 不触发）时放过、不判失败。
+    """
+    monkeypatch.setattr(CarveraProtocol, "HOME_G28_WAIT_S", 0.3)
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 300})
+    protocol.connect()
+    ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", protocol._variant)
+    g28 = pack_frame(PTYPE_NORMAL_INFO, b"G28 means goto clearance position on CARVERA\r\n", protocol._variant)
+    try:
+        protocol._io = _ScriptedIO(replies=[ok + g28])
+        assert protocol.request("$H", timeout_ms=300) == "ok"  # 尾行已被消费
+        protocol._io = _ScriptedIO(replies=[ok])  # 没有尾行：超时放过
+        assert protocol.request("$H", timeout_ms=300) == "ok"
+    finally:
+        protocol.close()
+
+
+def test_suspend_resume_abort_wait_for_terminal_line(device: CarveraProtocol) -> None:
+    """abort/suspend/resume 是多帧应答：协议等到终行返回（跳过中途进度行与 abort 内部 M5 的 ok）。"""
+    device.execute("play", {"path": "/sd/gcodes/demo.nc"})
+    assert device.execute("suspend", {}) == "Suspended, resume to continue playing"
+    assert device.execute("resume", {}) == "Playing file resumed"
+    assert device.execute("abort", {}) == "Aborted playing or paused file."
+    # 未在加工：拒绝行原样作为结果（execute 操作由 _checked_request 按设备拒绝抛错）
+    assert device.request("abort") == "Not currently playing"
+    with pytest.raises(ProtocolError, match="设备拒绝执行：Not currently playing"):
+        device.execute("abort", {})
+
+
+def test_async_push_lines_are_skipped_when_waiting_for_text_reply(device: CarveraProtocol) -> None:
+    """固件主动推送的 WP 电压/地址、Done ATC 等 0x90 行不是当前指令的应答：等待文本回复时跳过。"""
+    device.connect()
+    frames = (
+        pack_frame(PTYPE_NORMAL_INFO, b"WP voltage: [3.60V], start charging\r\n", device._variant)
+        + pack_frame(PTYPE_NORMAL_INFO, b"WP power: [4.10v], addr: [1085]\r\n", device._variant)
+        + pack_frame(PTYPE_NORMAL_INFO, b"Done ATC\r\n", device._variant)
+        + pack_frame(PTYPE_NORMAL_INFO, b"version = 9.9.9", device._variant)
+    )
+    device._io = _ScriptedIO(replies=[frames])
+    assert device.request("version", timeout_ms=500) == "version = 9.9.9"
+
+
+def test_status_query_skips_text_frames_until_status_frame(device: CarveraProtocol) -> None:
+    """? 由 0x81 状态帧应答：之前的 0x90 文本帧（异步推送/别的指令残留）跳过，继续等状态帧。"""
+    device.connect()
+    frames = (
+        pack_frame(PTYPE_NORMAL_INFO, b"G28 means goto clearance position on CARVERA\r\n", device._variant)
+        + pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.encode(), device._variant)
+    )
+    device._io = _ScriptedIO(replies=[frames])
+    assert device.request("?", timeout_ms=500)["state"] == "Idle"
+
+
+def test_get_wp_accepts_wp_power_reply_from_old_firmware(device: CarveraProtocol) -> None:
+    """旧固件 get wp 靠 Q 查询、应答是异步的 WP power 行：get wp 自己不能把这行当推送跳过。"""
+    device.connect()
+    reply = pack_frame(PTYPE_NORMAL_INFO, b"WP power: [4.05v], addr: [1085]\r\n", device._variant)
+    device._io = _ScriptedIO(replies=[reply])
+    assert device.request("get wp", timeout_ms=500) == "WP power: [4.05v], addr: [1085]"
+
+
 def test_execute_config_and_run_starts_play(device: CarveraProtocol) -> None:
     # config_and_run 的返回值就是 play 的应答（固件原文）
-    assert device.execute("config_and_run", {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}) == "Playing /sd/gcodes/demo.nc"
+    assert device.execute("config_and_run", {"path": "/sd/gcodes/demo.nc", "x": -5, "y": -3}) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     assert device.execute("status", {})["state"] == "Run"
     device.execute("abort", {})
     leveling = {"width": 55, "height": 33, "x_points": 5, "y_points": 5, "clearance": 2}
     assert device.execute("config_and_run", {
         "path": "/sd/gcodes/demo.nc", "x": -5, "y": -3, "leveling": True, **leveling,
-    }) == "Playing /sd/gcodes/demo.nc"
+    }) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     assert device.execute("status", {})["state"] == "Run"
     device.execute("abort", {})
     with pytest.raises(ProtocolError, match="path"):
@@ -502,7 +832,7 @@ def test_play_and_config_and_run_with_local_file(device: CarveraProtocol, tmp_pa
     """play/config_and_run 带 local_path：先把本地文件上传到设备目标路径再执行。"""
     local = tmp_path / "local.nc"
     local.write_bytes(b"G21\nG1 X1 F500\n")
-    assert device.execute("play", {"path": "/sd/gcodes/local.nc", "local_path": str(local)}) == "Playing /sd/gcodes/local.nc"
+    assert device.execute("play", {"path": "/sd/gcodes/local.nc", "local_path": str(local)}) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     assert device.execute("status", {})["state"] == "Run"
     assert device.execute("playing_file", {})["path"] == "/sd/gcodes/local.nc"
     device.execute("abort", {})
@@ -513,7 +843,7 @@ def test_play_and_config_and_run_with_local_file(device: CarveraProtocol, tmp_pa
     assert downloaded["md5_ok"] is True
     # config_and_run 同样先传后执行
     local.write_bytes(b"G21\nG0 X0 Y0\n")
-    assert device.execute("config_and_run", {"path": "/sd/gcodes/cr.nc", "local_path": str(local), "x": 0, "y": 0}) == "Playing /sd/gcodes/cr.nc"
+    assert device.execute("config_and_run", {"path": "/sd/gcodes/cr.nc", "local_path": str(local), "x": 0, "y": 0}) == "加工已开始（当前状态 Run；新一代固件 play 成功时无应答）"
     assert device.execute("status", {})["state"] == "Run"
     device.execute("abort", {})
     # 本地文件不存在时按上传失败报错，不执行加工

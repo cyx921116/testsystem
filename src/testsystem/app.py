@@ -3001,10 +3001,11 @@ def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Reques
 
 
 class InteractionPayload(BaseModel):
-    """人工交互受理请求体：confirm 确认继续 / input 提交输入值 / camera_view 看完摄像头画面确认 / abort 终止测试。"""
+    """人工交互受理请求体：confirm 确认继续 / input 提交输入值 / camera_view 看完摄像头画面确认 /
+    retry 重新测试此测试项（当前尝试按失败收场并从头重跑）/ abort 终止测试。"""
 
     interaction_id: str = Field(min_length=1, max_length=128)
-    action: str = Field(pattern="^(confirm|input|camera_view|abort)$")
+    action: str = Field(pattern="^(confirm|input|camera_view|abort|retry|skip|retry_ask)$")
     # input 时为员工输入的数值（整数保持整数：填 5 下发就是 5，不是 5.0）；confirm/abort 不带。
     # 严格类型：只认 JSON 数字，文本 "12.5" 这类不替员工猜着转换
     value: StrictInt | StrictFloat | None = None
@@ -3012,7 +3013,7 @@ class InteractionPayload(BaseModel):
 
 @app.post("/api/test-runs/{run_id}/interaction")
 def respond_interaction(run_id: str, payload: InteractionPayload) -> dict[str, Any]:
-    """受理员工在人工确认/输入弹窗上的操作：confirm 确认继续 / input 提交数值 / abort 终止测试。
+    """受理员工在人工确认/输入弹窗上的操作：confirm 确认继续 / input 提交数值 / retry 重测此项 / abort 终止测试。
 
     权限沿用 /api/test-runs 通配规则（生产测试或流程编排功能即可）：弹窗等谁，谁就该能确认。
     运行不存在返回 404；交互不存在/已处理/命令尚未执行返回 409，输入值越界返回 422（前端拦截后可改了重提）。

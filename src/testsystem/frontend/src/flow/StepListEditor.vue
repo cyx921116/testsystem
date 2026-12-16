@@ -158,6 +158,16 @@ function updateAction(si: number, ai: number, updated: Action) {
   });
 }
 
+/** 屏蔽/恢复单个动作：屏蔽的动作执行时跳过（不执行、不占通讯与超时预算），行内胶囊标出。 */
+function toggleActionDisabled(si: number, ai: number) {
+  const action = props.draft.steps?.[si]?.actions?.[ai];
+  if (!action) return;
+  const next = clone(action);
+  if (next.disabled === true) delete next.disabled;
+  else next.disabled = true;
+  updateAction(si, ai, next);
+}
+
 function addAction(si: number, type: string) {
   const protocol = props.draft.steps?.[si]?.protocol;
   const index = (props.draft.steps?.[si]?.actions || []).length;
@@ -297,6 +307,14 @@ function actionsOf(step: any): any[] {
           <label class="step-disabled-row">
             <input
               type="checkbox"
+              :checked="step.retry_ask === true"
+              @change="updateStepField(si, 'retry_ask', ($event.target as HTMLInputElement).checked)"
+            >
+            失败后询问是否重测（断言/执行失败时弹窗让操作员决定：重测=整项从头重跑且次数不限，不重测=按失败收场；勾选后自动重试不再生效，老化流程不支持）
+          </label>
+          <label class="step-disabled-row">
+            <input
+              type="checkbox"
               :checked="step.disabled === true"
               @change="updateStepField(si, 'disabled', ($event.target as HTMLInputElement).checked)"
             >
@@ -312,10 +330,12 @@ function actionsOf(step: any): any[] {
                 <TypeAdder :options="actionLabels" label="＋" compact title="在此插入动作" @add="(type) => addActionAt(si, ai, type)" />
               </div>
               <div class="action-row" :class="{ editing: isEditing(si, ai) }">
-                <div class="action-summary-row" :title="isEditing(si, ai) ? '收起编辑' : '点击编辑这个动作'" @click="activateAction(si, ai)">
+                <div class="action-summary-row" :class="{ masked: action.disabled === true }" :title="isEditing(si, ai) ? '收起编辑' : '点击编辑这个动作'" @click="activateAction(si, ai)">
                   <span class="action-index">{{ ai + 1 }}</span>
                   <span class="action-type">{{ actionTitle(action) }}</span>
                   <span class="action-text">{{ actionSummary(action) }}</span>
+                  <span v-if="action.disabled === true" class="action-disabled-chip" title="执行时跳过这个动作；点右侧 ⊘ 恢复">已屏蔽</span>
+                  <button type="button" class="action-duplicate" :title="action.disabled === true ? '恢复执行这个动作' : '屏蔽这个动作（执行时跳过）'" @click.stop="toggleActionDisabled(si, ai)">⊘</button>
                   <button type="button" class="action-duplicate" title="复制动作" @click.stop="duplicateActionAt(si, ai)">⧉</button>
                   <button type="button" class="action-delete" title="删除动作" @click.stop="removeActionAt(si, ai)">×</button>
                 </div>
@@ -434,6 +454,9 @@ function actionsOf(step: any): any[] {
 .action-index { flex: none; width: 16px; color: var(--text-3); font-family: var(--mono); font-size: 10px; text-align: right; }
 .action-type { flex: none; min-width: 96px; color: var(--text-2); font-size: 11px; }
 .action-text { flex: 1 1 auto; overflow: hidden; color: var(--text-3); font-family: var(--mono); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+/* 已屏蔽的动作：摘要淡化加删除线，胶囊与测试项级屏蔽同一套观感 */
+.action-summary-row.masked .action-text { opacity: .55; text-decoration: line-through; }
+.action-disabled-chip { flex: none; padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
 .action-delete { flex: none; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px; background: transparent; color: var(--text-3); font-size: 11px; visibility: hidden; }
 .action-summary-row:hover .action-delete { visibility: visible; }
 .action-delete:hover { color: var(--fail); background: var(--fail-soft); }

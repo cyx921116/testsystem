@@ -162,6 +162,15 @@ function onOutside(event: MouseEvent) {
   close();
 }
 
+function onScroll(event: Event) {
+  // 菜单自身列表的滚动（overflow-y 容器）不算“锚点挪了”：滚轮往下翻结果时不关菜单。
+  // 捕获阶段的 scroll 监听连子元素的滚动一起收到，不过滤的话滚一下整个菜单就消失，
+  // 表现为“弹层没法用滚轮往下滚动”。
+  const menu = document.querySelector(".variable-picker-menu");
+  if (menu && event.target instanceof Node && menu.contains(event.target)) return;
+  close();
+}
+
 function onKey(event: KeyboardEvent) {
   if (event.key === "Escape") close();
 }
@@ -174,7 +183,7 @@ function show() {
   document.addEventListener("mousedown", onOutside, true);
   document.addEventListener("keydown", onKey);
   window.addEventListener("resize", close);
-  window.addEventListener("scroll", close, true);
+  window.addEventListener("scroll", onScroll, true);
 }
 
 function close() {
@@ -183,7 +192,7 @@ function close() {
   document.removeEventListener("mousedown", onOutside, true);
   document.removeEventListener("keydown", onKey);
   window.removeEventListener("resize", close);
-  window.removeEventListener("scroll", close, true);
+  window.removeEventListener("scroll", onScroll, true);
 }
 
 function toggle() {
@@ -275,7 +284,9 @@ onBeforeUnmount(() => {
   background: var(--input-bg); color: var(--text); font-size: 11.5px; outline: none;
 }
 .variable-picker-search:focus { border-color: var(--primary); }
-.variable-picker-body { flex: 1; overflow-y: auto; padding: 0 7px 7px; }
+/* min-height:0：flex 子项默认 min-height:auto，没有它列表撑开父容器被 overflow:hidden 裁掉，
+   自身反而不产生可滚动溢出——滚轮就推不动这个列表 */
+.variable-picker-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 7px 7px; }
 .variable-picker-group {
   display: flex; align-items: baseline; gap: 6px; padding: 8px 4px 4px;
   color: var(--text-3); font-size: 10px; font-weight: 700; letter-spacing: .4px;
