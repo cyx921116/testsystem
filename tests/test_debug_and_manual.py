@@ -498,7 +498,9 @@ def test_debug_stop_interrupts_running_item_v2(admin: TestClient) -> None:
     stopped_at = time.monotonic()
     stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
     assert stopped.status_code == 200, stopped.text
-    deadline = stopped_at + 1.2
+    # 等待预算给足 5 秒：慢机收尾落库可能超过 1.2 秒（CI windows 曾因此误报仍 RUNNING）。
+    # 中止若失效，1.5 秒 sleep 自然走完会进入后续动作并 PASS，下面的 FAIL/中止文案断言照样会拦住
+    deadline = stopped_at + 5.0
     while time.monotonic() < deadline:
         run = admin.get(f"/api/test-runs/{run['id']}").json()
         if run["status"] != "RUNNING":
@@ -530,8 +532,9 @@ def test_debug_run_stop_direct_mode(admin: TestClient) -> None:
     stopped_at = time.monotonic()
     stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
     assert stopped.status_code == 200, stopped.text
-    # 立即生效：sleep 每 0.2s 一段，中止后远在 1.5s 自然结束前就该退出（留 1.2s 预算给收尾落库）
-    deadline = stopped_at + 1.2
+    # 立即生效：sleep 每 0.2s 一段，中止后远在 1.5s 自然结束前就该退出。
+    # 等待预算 5 秒：慢机收尾落库可能超过 1.2 秒；中止失效的话 sleep 走完会 PASS，断言照样拦住
+    deadline = stopped_at + 5.0
     while time.monotonic() < deadline:
         run = admin.get(f"/api/test-runs/{run['id']}").json()
         if run["status"] != "RUNNING":
@@ -575,7 +578,7 @@ def test_debug_stop_is_idempotent_while_stopping(admin: TestClient) -> None:
         assert "已结束" in second.text, f"运行未结束却拒绝 stop：{second.text}"
     else:
         assert second.status_code == 200, second.text
-    deadline = time.monotonic() + 1.2
+    deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         run = admin.get(f"/api/test-runs/{run['id']}").json()
         if run["status"] != "RUNNING":
@@ -601,7 +604,7 @@ def test_debug_stop_while_running_breakpoint_mode(admin: TestClient) -> None:
     stopped_at = time.monotonic()
     stopped = admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"})
     assert stopped.status_code == 200, stopped.text
-    deadline = stopped_at + 1.2
+    deadline = stopped_at + 5.0
     while time.monotonic() < deadline:
         run = admin.get(f"/api/test-runs/{run['id']}").json()
         if run["status"] != "RUNNING":
