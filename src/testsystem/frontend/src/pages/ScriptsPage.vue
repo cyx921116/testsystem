@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /** 流程编排页：测试流程的创建与编辑（大纲树/JSON 双模式）、编译校验与版本发布。 */
-import { computed, onMounted, onUnmounted, provide, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, provide, ref, watch, watchEffect } from "vue";
 import { onBeforeRouteLeave } from "vue-router";
 import { ApiError, api } from "../lib/api";
 import { clone, downloadText, fileTimestamp } from "../lib/format";
 import type { MasterItem, ScriptInfo, TestRun } from "../lib/types";
-import { createNode } from "../flow/model";
+import { createNode, retryAskStats, setAllRetryAsk } from "../flow/model";
 import StepListEditor from "../flow/StepListEditor.vue";
 import OutlineEditor from "../flow/OutlineEditor.vue";
 import JsonFlowEditor from "../flow/JsonFlowEditor.vue";
@@ -468,6 +468,31 @@ async function deleteScript(script: ScriptInfo) {
 
 // ---------- 元信息字段 ----------
 
+// 全部测试项「失败后询问是否重测」全局一键勾选：勾=全部设 true，取消=全部清除；部分勾选显示半选状态
+const retryAskState = computed(() => (draft.value ? retryAskStats(draft.value) : { total: 0, enabled: 0 }));
+const allRetryAsk = computed(() => retryAskState.value.total > 0 && retryAskState.value.enabled === retryAskState.value.total);
+const partialRetryAsk = computed(() => retryAskState.value.enabled > 0 && retryAskState.value.enabled < retryAskState.value.total);
+const retryAllCheckbox = ref<HTMLInputElement | null>(null);
+watchEffect(() => {
+  if (retryAllCheckbox.value) retryAllCheckbox.value.indeterminate = partialRetryAsk.value;
+});
+function toggleAllRetryAsk(event: Event) {
+  if (!draft.value || readonly.value) return;
+  const input = event.target as HTMLInputElement;
+  if (mode.value === "json" && jsonDirty.value) {
+    input.checked = allRetryAsk.value;
+    toast("JSON 里还有无法解析的内容，请先修正或切回大纲编辑再全局勾选", "error");
+    return;
+  }
+  // 半选状态下点击统一勾选全部；已全选点击则全部取消
+  const enable = partialRetryAsk.value ? true : input.checked;
+  draft.value = setAllRetryAsk(draft.value, enable);
+  input.checked = enable;
+  toast(enable
+    ? `已为全部 ${retryAskState.value.total} 个测试项勾选「失败后询问是否重测」`
+    : "已取消全部测试项的「失败后询问是否重测」", "success");
+}
+
 function onMetaInput(key: string, event: Event) {
   if (!draft.value) return;
   const value = (event.target as HTMLInputElement).value;
@@ -479,17 +504,29 @@ function onMetaInput(key: string, event: Event) {
   } else {
     next[key] = value;
   }
+  if (key === "product_model") {
+    // 换产品时清掉归属于其他产品的工站绑定，避免下拉里残留别的产品的工站
+    const station = String(next.station_code || "");
+    const known = data.master.stations.find((item) => item.code === station);
+    if (station && known?.product_model && known.product_model !== value) next.station_code = "";
+  }
   draft.value = next;
 }
 
-/** 主数据下拉选项：启用行 + 当前值兜底（已停用/不在主数据时保留并标注）。 */
-function masterOptions(items: MasterItem[], currentValue: string, placeholder: string) {
+/** 主数据下拉选项：启用行 + 当前值兜底（已停用/不适用于当前产品/不在主数据时保留并标注）。 */
+function masterOptions(
+  items: MasterItem[],
+  currentValue: string,
+  placeholder: string,
+  allItems: MasterItem[] = items,
+) {
   const enabled = items.filter((item) => item.enabled);
   const options = [{ value: "", label: placeholder }];
   options.push(...enabled.map((item) => ({ value: item.code, label: `${item.code} · ${item.name}` })));
   if (currentValue && !enabled.some((item) => item.code === currentValue)) {
-    const known = items.find((item) => item.code === currentValue);
-    options.push({ value: currentValue, label: `${currentValue} · ${known ? "已停用" : "不在主数据"}` });
+    const known = allItems.find((item) => item.code === currentValue);
+    const reason = !known ? "不在主数据" : known.enabled ? "不适用于当前产品" : "已停用";
+    options.push({ value: currentValue, label: `${currentValue} · ${known ? `${known.name}（${reason}）` : reason}` });
   }
   return options;
 }
@@ -500,7 +537,12 @@ const productOptions = computed(() => masterOptions(
   data.master.products.some((item) => item.enabled) ? "请选择产品"
     : hubMode.enabled ? "暂无产品，请先在「产品与工站」页添加" : "暂无产品，请先在 MES 页同步或添加",
 ));
-const stationOptions = computed(() => masterOptions(data.master.stations, draft.value?.station_code || "", "不限工站"));
+// 工站候选只带出当前产品可用的主数据工站（通用工站 product_model 为空 + 归属当前产品的）
+const stationOptions = computed(() => {
+  const product = draft.value?.product_model || "";
+  const compatible = data.master.stations.filter((item) => !product || !item.product_model || item.product_model === product);
+  return masterOptions(compatible, draft.value?.station_code || "", "不限工站", data.master.stations);
+});
 
 // ---------- 校验 / 保存 ----------
 
@@ -1005,6 +1047,17 @@ function onSaveShortcut(event: KeyboardEvent) {
                 <span>失败复测</span>
                 <input type="number" min="0" max="20" step="1" placeholder="跟随工位策略" :value="draft.max_retests ?? ''" @input="onMetaInput('max_retests', $event)">
               </label>
+              <label class="meta-check" :title="`一键设置本流程全部测试项（含条件/并行/循环与子任务内测试项，共 ${retryAskState.total} 项）失败后是否弹窗询问操作员重测`">
+                <input
+                  ref="retryAllCheckbox"
+                  type="checkbox"
+                  :checked="allRetryAsk"
+                  :disabled="retryAskState.total === 0 || readonly"
+                  @change="toggleAllRetryAsk"
+                >
+                <span>全部项失败后询问复测</span>
+                <small v-if="retryAskState.total">{{ allRetryAsk ? retryAskState.total : partialRetryAsk ? `${retryAskState.enabled}/${retryAskState.total}` : "" }}</small>
+              </label>
             </div>
           </header>
 
@@ -1193,6 +1246,9 @@ function onSaveShortcut(event: KeyboardEvent) {
 .meta-field select, .meta-field input { width: 100%; max-width: 220px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; }
 .meta-field select:focus, .meta-field input:focus { border-color: var(--primary); outline: none; }
 .meta-field-narrow input { width: 96px; }
+.meta-check { display: inline-flex; align-items: center; gap: 5px; margin-bottom: 3px; color: var(--text-2); font-size: 11.5px; cursor: pointer; white-space: nowrap; }
+.meta-check input { width: 14px; height: 14px; margin: 0; accent-color: var(--primary); }
+.meta-check small { color: var(--text-3); font-size: 10.5px; font-variant-numeric: tabular-nums; }
 
 /* v1 提示条：一行说清规则，可关闭 */
 .upgrade-notice { display: flex; align-items: center; gap: 12px; margin: 10px 18px 0; padding: 7px 12px; font-size: 11.5px; line-height: 1.6; }

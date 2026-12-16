@@ -17,9 +17,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from typing import Any, TYPE_CHECKING
 
-from .executor import DebugAborted, RunAborted, StepFailure, _assert, _debug_abort_guard, _safe_snapshot, _text
+from .executor import (
+    DebugAborted,
+    OperatorRetry,
+    RunAborted,
+    StepFailure,
+    _assert,
+    _record_debug_state,
+    _text,
+)
 from .protocols import BaseProtocol, ProtocolError
-from .utils import json_dumps, render_template, resolve_value, utc_now
+from .utils import json_dumps, log_exception, render_template, resolve_value, utc_now
 
 if TYPE_CHECKING:
     from .executor import TestExecutor
@@ -249,11 +257,10 @@ class ControlFlowRunner:
         # 测试项在执行时才登记，所以起步即暂停时运行详情里还没有这一项，
         # 调试弹窗用 paused_at 反查流程定义显示下一步。
         session = self.service.debug_sessions.get(self.run["id"])
+        # 操作员终止（弹窗）与调试中止：动作边界、sleep 分段、测试项边界都立即生效
+        abort_guard = self.service._run_abort_guard(self.run["id"], session)
+        abort_guard()
         if session is not None:
-            if session.aborted:
-                # 中止后的兜底检查：动作中途由 abort 守卫（_execute_actions/_sleep）抛 DebugAborted，
-                # 这里兜住测试项边界（v2 的检查点在 continue 模式下会提前返回，不查 aborted）
-                raise DebugAborted("调试已手动中止")
             if session.start_mode == "from" and session.should_skip(step["id"]):
                 return True
         if step.get("disabled"):
@@ -310,31 +317,55 @@ class ControlFlowRunner:
         item_prints: list[dict[str, Any]] = []
         # 人工交互（confirm/input）等待耗时：动作执行累计，落库耗时里扣除
         timing = {"paused_ms": 0}
+        max_attempts = int(step["retries"]) + 1
         attempts = 0
-        for attempt in range(1, int(step["retries"]) + 2):
+        attempt = 0
+        while True:
+            attempt += 1
             attempts = attempt
+            # 每次尝试重新开始记录结果：上一次尝试的实测值/断言明细不能残留到本次失败里
+            actual, expected, assertions = None, None, []
             try:
                 actual, expected, assertions = self.service._execute_actions(
                     step, context, protocols, flashers,
                     self.service._flash_progress(self.run["id"], path), path,
                     prints=item_prints, attempt=attempt, timing=timing,
-                    # 调试中止检查：「中止」在动作边界与 sleep 分段之间立即生效（不等当前测试项跑完）
-                    abort=_debug_abort_guard(session) if session is not None else None,
+                    abort=abort_guard,
                 )
                 final_status = "PASS"
                 final_message = "测试通过"
                 break
+            except OperatorRetry:
+                # 操作员在弹窗点了「重新测试此测试项」：当前尝试按失败收场，整项从头重跑。
+                # 不占自动重试预算（由人判断何时成功），重测次数随 attempts 落库可追溯
+                final_message = f"第 {attempt} 次人工确认失败，重新测试"
+                self.db.execute(
+                    "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
+                    (final_message, self.run["id"], path),
+                )
             except (StepFailure, ProtocolError, OSError, ValueError) as exc:
                 if isinstance(exc, StepFailure):
                     actual = exc.actual
                     expected = exc.expected
                     assertions = exc.assertions
                 final_message = str(exc)
-                if attempt < int(step["retries"]) + 1:
+                if step.get("retry_ask"):
+                    # 失败后询问操作员是否重测：与 v1 执行器同语义——重测=整项从头重跑（次数不限），
+                    # 不重测=按失败收场；勾选后自动重试预算不再生效
+                    if self.service._ask_retry(
+                        self.run["id"], step, final_message, abort_guard, None,
+                        self.service._diagnostics_reader(step, protocols, context),
+                        item_path=path,
+                    ):
+                        continue
+                    break
+                if attempt < max_attempts:
                     self.db.execute(
                         "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
                         (f"第 {attempt} 次失败，正在重试", self.run["id"], path),
                     )
+                    continue
+                break
         duration = max(0, round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"]))
         self.db.execute(
             "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "
@@ -353,10 +384,8 @@ class ControlFlowRunner:
                 path,
             ),
         )
-        if session is not None:
-            # 调试：测试项执行后刷新变量快照并累计打印输出，和 v1 执行器同一套展示语义
-            session.variables = _safe_snapshot(context)
-            session.prints.extend({**entry, "step": step["name"]} for entry in item_prints)
+        # 调试：测试项执行后刷新变量快照并累计打印输出，和 v1 执行器同一套展示语义（线程安全）
+        _record_debug_state(session, context, step["name"], item_prints)
         return final_status == "PASS"
 
     def _evaluate(
@@ -464,17 +493,25 @@ class ControlFlowRunner:
 
         results: list[dict[str, Any]] = []
         workers = min(int(node["max_workers"]), len(node["branches"]))
+        interrupted: BaseException | None = None
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"parallel-{node['id']}") as pool:
             futures = {pool.submit(branch_run, branch): branch for branch in node["branches"]}
             for future in as_completed(futures):
                 branch = futures[future]
                 try:
                     results.append(future.result())
-                except (RunAborted, DebugAborted):
-                    # 操作员终止/调试中止：不折算成单个分支的失败，直接中断整个运行
-                    raise
+                except (RunAborted, DebugAborted) as exc:
+                    # 操作员终止/调试中止：不折算成单个分支的失败；取消没开始的分支，
+                    # 正在跑的分支靠共享终止标记在动作边界/sleep 分段里立即退出
+                    interrupted = exc
+                    for pending in futures:
+                        pending.cancel()
+                    break
                 except Exception as exc:
+                    log_exception()
                     results.append({"id": branch["id"], "success": False, "error": str(exc), "context": {}})
+        if interrupted is not None:
+            raise interrupted
         results.sort(key=lambda item: item["id"])
         context.setdefault("branches", {})
         for result in results:

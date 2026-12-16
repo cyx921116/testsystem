@@ -578,6 +578,118 @@ def test_execute_motion_and_origin_operations(device: CarveraProtocol) -> None:
         device.execute("set_work_origin", {"x": "abc", "y": 0})
 
 
+def test_execute_wait_for_polls_until_condition_and_times_out(device: CarveraProtocol) -> None:
+    """wait_for 轮询 status/diagnose 直到条件满足；期望值支持文本里的数字/区间；超时带最后值。"""
+    status = device.execute(
+        "wait_for",
+        {"source": "status", "path": "state", "operator": "equals", "expected": "Idle", "timeout_ms": 500, "poll_ms": 20},
+    )
+    assert status["state"] == "Idle"
+    diag = device.execute(
+        "wait_for",
+        {"source": "diagnose", "path": "misc.light", "operator": "equals", "expected": "1", "timeout_ms": 500, "poll_ms": 20},
+    )
+    assert diag["misc"]["light"] == 1
+    device.execute("spindle_on", {"rpm": 5000})
+    status = device.execute(
+        "wait_for",
+        {
+            "source": "status", "path": "spindle.current", "operator": "between",
+            "expected": "[4400, 6800]", "timeout_ms": 500, "poll_ms": 20,
+        },
+    )
+    assert status["spindle"]["current"] == 5000.0
+    with pytest.raises(ProtocolError, match="等待设备条件超时"):
+        device.execute(
+            "wait_for",
+            {"path": "state", "operator": "equals", "expected": "Run", "timeout_ms": 120, "poll_ms": 20},
+        )
+    with pytest.raises(ProtocolError, match="source"):
+        device.execute("wait_for", {"source": "bogus", "path": "state", "expected": "Idle"})
+    with pytest.raises(ProtocolError, match="path"):
+        device.execute("wait_for", {"source": "status", "expected": "Idle"})
+
+
+def test_wait_for_text_contains_keeps_numeric_expected_text(device: CarveraProtocol) -> None:
+    """文本字段的 contains 期望值 "1" 不能被强转成数字 1：`1 in "<Idle|...>"` 会 TypeError 误判超时。"""
+    from testsystem.protocols import _wait_match
+
+    assert _wait_match("<Idle|MPos:-1.0,2.0>", "contains", "1") is True
+    assert _wait_match("<Idle|MPos:-1.0,2.0>", "contains", "Idle") is True
+    assert _wait_match("1", "equals", "1") is True
+    assert _wait_match(1, "equals", "1") is True
+    assert _wait_match("1", "not_equals", "1") is False
+    assert _wait_match([1, 2], "contains", "1") is True
+    assert _wait_match([1, 2], "contains", "3") is False
+    status = device.execute(
+        "wait_for",
+        {"source": "status", "path": "raw", "operator": "contains", "expected": "1", "timeout_ms": 500, "poll_ms": 20},
+    )
+    assert "1" in status["raw"]
+
+
+def test_execute_action_timeout_capped_by_item_budget(tmp_path) -> None:
+    """流程 execute 动作的设备超时不能超过测试项剩余时限（通讯项默认 800s 会把 1.5s 的项拖穿）。"""
+    from testsystem.executor import TestExecutor
+
+    class FakeProtocol:
+        def __init__(self) -> None:
+            self.params: list[dict] = []
+
+        def execute(self, operation: str, params: dict) -> str:
+            self.params.append(params)
+            return "ok"
+
+    database = Database(tmp_path / "exec-budget.db")
+    database.initialize()
+    executor = TestExecutor(database)
+    try:
+        fake = FakeProtocol()
+        step = {
+            "id": "s", "name": "s", "protocol": "simulator", "timeout_ms": 1500,
+            "retries": 0, "on_fail": "stop",
+            "actions": [
+                {"type": "execute", "operation": "status", "params": {}},
+                {"type": "execute", "operation": "raw", "params": {"timeout_ms": 60000}},
+            ],
+        }
+        executor._execute_actions(step, {}, {"simulator": fake})
+        assert 0 < fake.params[0]["timeout_ms"] <= 1500
+        assert 0 < fake.params[1]["timeout_ms"] <= 1500
+        # 动作自己配了更短的超时就保留更短的值，不要被时限放大
+        fake.params.clear()
+        step["actions"] = [{"type": "execute", "operation": "status", "params": {"timeout_ms": 200}}]
+        executor._execute_actions(step, {}, {"simulator": fake})
+        assert fake.params[0]["timeout_ms"] == 200
+    finally:
+        executor.upload_pool.shutdown(wait=False)
+
+
+def test_execute_move_waits_for_relative_position(device: CarveraProtocol) -> None:
+    """move 先读初始机械坐标再发相对移动，等到状态 Idle 且坐标到达目标才返回。"""
+    status = device.execute(
+        "move",
+        {"axis": "X", "distance": 10, "feed": 300, "timeout_ms": 1000, "poll_ms": 20, "tolerance": 0.2},
+    )
+    assert status["mpos"][0] == pytest.approx(9.0)  # 初始 -1.0 + 10
+    status = device.execute("move", {"axis": "Z", "distance": -5, "timeout_ms": 1000, "poll_ms": 20})
+    assert status["mpos"][2] == pytest.approx(-6.0)  # G0（无进给）
+    with pytest.raises(ProtocolError, match="不能为 0"):
+        device.execute("move", {"axis": "X", "distance": 0})
+    with pytest.raises(ProtocolError, match="axis"):
+        device.execute("move", {"axis": "B", "distance": 1})
+    with pytest.raises(ProtocolError, match="feed"):
+        device.execute("move", {"axis": "X", "distance": 1, "feed": 0})
+
+
+def test_execute_wait_motion_returns_when_idle_and_stable(device: CarveraProtocol) -> None:
+    """wait_motion 等运动停止：先等 settle_ms 再要求相邻两次状态查询位置一致。"""
+    status = device.execute("wait_motion", {"timeout_ms": 500, "settle_ms": 10, "poll_ms": 20})
+    assert status["state"] == "Idle"
+    with pytest.raises(ProtocolError, match="timeout_ms"):
+        device.execute("wait_motion", {"timeout_ms": 0})
+
+
 def test_execute_tool_operations(device: CarveraProtocol) -> None:
     # M6T/M491 入队 ATC 脚本后立即回 ok，完成信号是异步推送的 Done ATC（驱动等到它再返回）
     assert device.execute("change_tool", {"tool": 3}) == "Done ATC"  # M6T3
@@ -641,6 +753,70 @@ def test_execute_spindle_and_aux_switch_operations(device: CarveraProtocol) -> N
     assert diag["misc"]["beep"] == 0 and diag["air"] == 0
     with pytest.raises(ProtocolError, match="20~100"):
         device.execute("spindle_fan_on", {"percent": 10})
+
+
+def test_spindle_speed_waits_for_stable_feedback_and_reports_time() -> None:
+    """spindle_speed 不取升速途中首次入区：要连续 samples 次在范围内且极差 ≤ tolerance，并返回耗时。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 500})
+    protocol.connect()
+    ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", protocol._variant)
+
+    def status_with_rpm(rpm: int) -> bytes:
+        text = STATUS_EXAMPLE.replace("|S:0.0,10000.0", f"|S:{rpm}.0,10000.0")
+        return pack_frame(PTYPE_STATUS_RES, text.encode(), protocol._variant)
+
+    try:
+        readings = [0, 12000, 22800, 23950, 24020, 24050, 23980]
+        replies = [status_with_rpm(0), ok] + [status_with_rpm(v) for v in readings[1:]]
+        protocol._io = _ScriptedIO(replies=replies)
+        result = protocol.execute(
+            "spindle_speed",
+            {"rpm": 24000, "expected": [22800, 26200], "tolerance": 150,
+             "samples": 3, "poll_ms": 20, "timeout_ms": 1000},
+        )
+        assert result["rpm"] == 24050.0
+        assert result["start_rpm"] == 0.0
+        assert result["values"] == [23950.0, 24020.0, 24050.0]
+        assert result["jitter"] == 100.0
+        assert result["first_ms"] is not None and result["stable_ms"] >= result["first_ms"]
+        assert result["stable_s"] == pytest.approx(result["stable_ms"] / 1000, abs=0.01)
+
+        # 转速在范围内持续抖动（极差超过 tolerance）不能算稳定，超时报最后读数与范围
+        flapping = [23000, 24000, 23000, 24000, 23000, 24000, 23000, 24000] * 6
+        replies = [status_with_rpm(0), ok] + [status_with_rpm(v) for v in flapping]
+        protocol._io = _ScriptedIO(replies=replies)
+        with pytest.raises(ProtocolError, match="等待主轴转速稳定超时"):
+            protocol.execute(
+                "spindle_speed",
+                {"rpm": 24000, "expected": [22800, 26200], "tolerance": 100,
+                 "samples": 3, "poll_ms": 20, "timeout_ms": 180},
+            )
+        with pytest.raises(ProtocolError, match="expected"):
+            protocol.execute("spindle_speed", {"rpm": 5000, "expected": "5000"})
+        with pytest.raises(ProtocolError, match="rpm"):
+            protocol.execute("spindle_speed", {"rpm": 40000})
+    finally:
+        protocol.close()
+
+
+def test_raw_include_info_returns_firmware_info_lines(device: CarveraProtocol) -> None:
+    """raw 的 include_info 选项把 G/M 代码终帧前的固件信息行一并返回（弹窗展示固件原文用）。"""
+    assert device.execute("raw", {"command": "M490.1", "timeout_ms": 500}) == "ok"
+    detailed = device.execute("raw", {"command": "M490.1", "timeout_ms": 500, "include_info": True})
+    assert detailed.splitlines()[0] in {"ATC clamped!", "Already clamped!"}
+    assert detailed.splitlines()[-1] == "ok"
+
+
+def test_raw_include_info_collects_atc_script_output(device: CarveraProtocol) -> None:
+    """ATC 脚本的异步输出（如 AutoLevel 的 Max deviation 行）也要进 include_info，流程可自动提取判定。"""
+    detailed = device.execute("raw", {
+        "command": "M495 X10Y10O0F0A380B280I5J5H5", "timeout_ms": 500, "include_info": True,
+    })
+    assert "Max deviation between highest and lowest:" in detailed
+    assert detailed.splitlines()[-1] == "Done ATC"
+    # M376 的 succeed/Max deviation 同样随 raw include_info 返回
+    m376 = device.execute("raw", {"command": "M376", "timeout_ms": 500, "include_info": True})
+    assert "M376 succeed" in m376 and "Max deviation between highest and lowest:" in m376
 
 
 def test_execute_aux_mode_and_timelapse_operations(device: CarveraProtocol) -> None:
@@ -811,6 +987,59 @@ def test_get_wp_accepts_wp_power_reply_from_old_firmware(device: CarveraProtocol
     reply = pack_frame(PTYPE_NORMAL_INFO, b"WP power: [4.05v], addr: [1085]\r\n", device._variant)
     device._io = _ScriptedIO(replies=[reply])
     assert device.request("get wp", timeout_ms=500) == "WP power: [4.05v], addr: [1085]"
+
+
+def test_get_wp_skips_ok_and_waits_for_address_line(device: CarveraProtocol) -> None:
+    """get wp 先收到 ok/无关行时不能把 ok 当回读结果：继续等到 Probe Addr:[%u] 应答行。"""
+    device.connect()
+    ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", device._variant)
+    addr = pack_frame(PTYPE_NORMAL_INFO, b"Probe Addr:[12353]\r\n", device._variant)
+    device._io = _ScriptedIO(replies=[ok + addr])
+    assert device.request("get wp", timeout_ms=500) == "Probe Addr:[12353]"
+
+
+def test_execute_probe_address_roundtrip_and_16bit_wrap() -> None:
+    """probe_address：M470 写入 + get wp 回读校验；A1S 固件按 16 位保存，>65535 取低 16 位并提示。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 500, "probe_signal_cycle_s": 0})
+    try:
+        normal = protocol.execute("probe_address", {"address": 22334, "timeout_ms": 500})
+        assert normal["requested"] == 22334 and normal["effective"] == 22334
+        assert normal["address"] == 22334 and normal["wrapped"] is False
+        wrapped = protocol.execute("probe_address", {"address": 77889, "timeout_ms": 500})
+        assert wrapped["requested"] == 77889 and wrapped["effective"] == 12353
+        assert wrapped["address"] == 12353 and wrapped["wrapped"] is True
+        assert "12353" in wrapped["summary"] and "Probe Addr:[12353]" in wrapped["response"]
+        read_only = protocol.execute("probe_address", {"timeout_ms": 500})
+        assert read_only["requested"] is None and read_only["address"] == 12353
+        assert protocol.execute("raw", {"command": "get wp", "timeout_ms": 500}) == "Probe Addr:[12353]"
+        with pytest.raises(ProtocolError, match="整数"):
+            protocol.execute("probe_address", {"address": "abc"})
+        with pytest.raises(ProtocolError, match="timeout_ms"):
+            protocol.execute("probe_address", {"timeout_ms": 0})
+    finally:
+        protocol.close()
+
+
+def test_sim_wireless_probe_signal_and_charge_diagnostics() -> None:
+    """仿真探针：触发信号（探针位）、充电开关 M841/M842（probe_charge）、状态 W 电压字段。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 500, "probe_signal_cycle_s": 0})
+    try:
+        protocol.connect()
+        device = protocol._io.device
+        assert protocol.execute("diagnose", {})["probe"]["probe"] == 0
+        device.probe_pressed = True
+        assert protocol.execute("diagnose", {})["probe"]["probe"] == 1
+        device.probe_pressed = False
+        assert protocol.execute("diagnose", {})["probe"]["probe"] == 0
+        assert protocol.execute("diagnose", {})["probe_charge"] == 0
+        protocol.execute("wp_change_power_on", {})
+        assert protocol.execute("diagnose", {})["probe_charge"] == 1
+        protocol.execute("wp_change_power_off", {})
+        assert protocol.execute("diagnose", {})["probe_charge"] == 0
+        assert protocol.execute("status", {})["probe_voltage"] == 4.13
+        assert protocol.execute("probe_laser_on", {}) == "ok"
+    finally:
+        protocol.close()
 
 
 def test_execute_config_and_run_starts_play(device: CarveraProtocol) -> None:

@@ -67,20 +67,29 @@ const productOptions = computed(() => {
   return options;
 });
 
-/** 工站候选：主数据启用工站 + “不限工站”（产品有未绑定工站的流程时）+ 流程绑定的主数据外工站。 */
+/** 工站候选：当前产品的主数据启用工站（含通用工站 product_model 为空）+ “不限工站”（产品有未绑定工站的流程时）+ 流程绑定的主数据外工站。 */
 const stationOptions = computed(() => {
-  const productScripts = selectedProduct.value
-    ? candidates.value.filter((script) => script.product_model === selectedProduct.value)
+  const product = selectedProduct.value;
+  const productScripts = product
+    ? candidates.value.filter((script) => script.product_model === product)
     : [];
-  const enabledStations = data.master.stations.filter((item) => item.enabled);
+  // 只带出当前产品的工站：工站归属了其他产品时不进入候选；空 product_model = 通用工站，所有产品可用
+  const enabledStations = product
+    ? data.master.stations.filter((item) => item.enabled && (!item.product_model || item.product_model === product))
+    : [];
   if (!enabledStations.length) {
-    return [...new Set(productScripts.map((script) => script.station_code || ""))];
+    // 没有可用主数据工站时退回流程绑定的工站，但同样排除明确归属其他产品的工站
+    const foreign = new Set(data.master.stations
+      .filter((item) => item.product_model && item.product_model !== product)
+      .map((item) => item.code));
+    return [...new Set(productScripts.map((script) => script.station_code || "").filter((code) => !code || !foreign.has(code)))];
   }
   const stations = enabledStations.map((item) => item.code);
   if (productScripts.some((script) => !(script.station_code || ""))) stations.unshift("");
   productScripts.forEach((script) => {
     const code = script.station_code || "";
-    if (code && !stations.includes(code)) stations.push(code);
+    const stationProduct = data.master.stations.find((item) => item.code === code)?.product_model || "";
+    if (code && (!stationProduct || stationProduct === product) && !stations.includes(code)) stations.push(code);
   });
   return stations;
 });

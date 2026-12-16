@@ -11,6 +11,7 @@ import Inspector from "./Inspector.vue";
 import OutlineActionList from "./OutlineActionList.vue";
 import TypeAdder from "./TypeAdder.vue";
 import { protocolLabel } from "../lib/constants";
+import { DIAG_CONTROLS, DIAG_INFOS, DIAG_MONITORS } from "../lib/deviceDiagnostics";
 import { commItems } from "../stores/commItems";
 import { confirmDialog } from "../stores/confirm";
 import { modalStack } from "../stores/modals";
@@ -26,9 +27,9 @@ import {
   getAt,
   insertNode,
   moveNode,
-  normalizeDefinition,
   pathId,
   pathKey,
+  prepareNodeForInsert,
   removeNode,
   reorderSequence,
   updateNode,
@@ -307,10 +308,19 @@ const hasNodes = computed(() => visibleRows.value.some((row) => row.kind === "no
 
 // ---------- 摘要与操作 ----------
 
+const DIAG_TOTAL = DIAG_CONTROLS.length + DIAG_MONITORS.length + DIAG_INFOS.length;
+
+/** 诊断弹窗配置摘要：选了整个诊断状态显示「整」个，否则显示勾选数量；没配不显示。 */
+function diagParamSummary(node: AstNode): string {
+  const count = Array.isArray(node.diagnostic_params) ? node.diagnostic_params.length : 0;
+  if (!count) return "";
+  return count >= DIAG_TOTAL ? "诊断弹窗：整个" : `诊断弹窗：${count} 项`;
+}
+
 function summaryOf(node: AstNode, type: NodeType): string {
   if (type === "test") {
     const comm = node.comm ? commItems.items.find((item) => item.name === node.comm)?.label || node.comm : "";
-    return [protocolLabel(node.protocol), comm, `${(node.actions || []).length} 动作`].filter(Boolean).join(" · ");
+    return [protocolLabel(node.protocol), comm, `${(node.actions || []).length} 动作`, diagParamSummary(node)].filter(Boolean).join(" · ");
   }
   if (type === "condition") {
     const condition = node.condition;
@@ -386,10 +396,8 @@ function duplicateAt(path: Path) {
 /** 添加节点：v1 草稿引入控制节点时升级为 v2；首个子流程节点自动补一个示例子任务。
  *  index 省略时追加到序列末尾；autoRename 用于行间插入 / 键盘插入后直接改名。 */
 function addNodeAt(type: NodeType, sequencePath: Path, index?: number, autoRename = false) {
-  let base: FlowDefinition = props.draft;
-  if (type !== "test" && Number(base.schema_version || 1) === 1) {
-    base = normalizeDefinition(base);
-  }
+  const prepared = prepareNodeForInsert(props.draft, type);
+  const base: FlowDefinition = prepared.base;
   let sequence: AstNode[] = [];
   try {
     sequence = getAt<AstNode[]>(base, sequencePath);
@@ -397,11 +405,7 @@ function addNodeAt(type: NodeType, sequencePath: Path, index?: number, autoRenam
     sequence = [];
   }
   const target = index ?? sequence.length;
-  let node = createNode(type);
-  if (type === "subflow" && !Object.keys(base.subflows || {}).length) {
-    base = { ...base, subflows: { ...(base.subflows || {}), self_check: { name: "产品自检子流程", steps: [createNode("test")] } } };
-    node = { ...node, subflow: "self_check" };
-  }
+  const node = prepared.node;
   emitChange(insertNode(base, sequencePath, target, node));
   // 插入点后面的容器下标都变了：折叠状态清掉，选中落到新节点
   resetSelectionAfterRestructure();

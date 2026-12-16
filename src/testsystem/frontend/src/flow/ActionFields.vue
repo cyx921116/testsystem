@@ -465,6 +465,24 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
   </template>
 
+  <template v-if="action.type === 'calc'">
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>保存为变量</span>
+        <input :value="String(action.variable ?? '')" placeholder="calc_result" spellcheck="false" autocomplete="off" @input="update({ variable: inputValue($event) })">
+        <small class="pilot-field-hint">计算结果是数值，后面的动作用 ${变量名} 引用。</small>
+      </label>
+      <label class="pilot-field">
+        <span>计算表达式</span>
+        <span class="pilot-token-wrap">
+          <input class="mono" :value="String(action.expression ?? '')" placeholder="abs(${a} - ${b})" spellcheck="false" autocomplete="off" @input="update({ expression: inputValue($event) })">
+          <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ expression: tokenValue(action.expression, token) })" />
+        </span>
+        <small class="pilot-field-hint">支持 + - * / // % **、括号和 abs / min / max / round / sqrt；变量写成 ${变量名}，例如极差用 max(${a}, ${b}) - min(${a}, ${b})。</small>
+      </label>
+    </div>
+  </template>
+
   <template v-if="action.type === 'print'">
     <label class="pilot-field">
       <span>变量 / 表达式</span>
@@ -592,6 +610,15 @@ function openPicker(spec: CarveraParamSpec) {
       <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
       <small class="pilot-field-hint">配置后员工超时未输入，本测试项按失败处理。</small>
     </label>
+    <label class="pilot-checkbox">
+      <input
+        type="checkbox"
+        :checked="action.optional_if_set === true"
+        @change="update({ optional_if_set: ($event.target as HTMLInputElement).checked ? true : undefined })"
+      >
+      变量已有值时跳过弹窗（自动取值优先）
+    </label>
+    <small class="pilot-field-hint">勾选后，如果前序动作（如文本提数）已经给这个变量赋了非空值就直接使用、不弹窗；变量为空或不存在时才让员工输入。</small>
   </template>
 
   <template v-if="action.type === 'camera_view'">

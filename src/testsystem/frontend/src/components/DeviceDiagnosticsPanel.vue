@@ -45,6 +45,16 @@ const matchedCount = computed(() => (
 const showAll = computed(() => configuredKeys.value.size === 0 || matchedCount.value === 0);
 const isConfiguredMode = computed(() => !showAll.value);
 
+const allParamKeys = [
+  ...DIAG_CONTROLS.map((item) => `control:${item.key}`),
+  ...DIAG_MONITORS.map((item) => `monitor:${item.key}`),
+  ...DIAG_INFOS.map((item) => `info:${item.key}`),
+];
+/** 测试项勾选了「整个设备诊断状态」（全部参数）时，完整且醒目地显示整个面板。 */
+const wholeConfigured = computed(() => (
+  isConfiguredMode.value && allParamKeys.every((key) => configuredKeys.value.has(key))
+));
+
 function isConfigured(group: "control" | "monitor" | "info", key: string): boolean {
   return isConfiguredMode.value && configuredKeys.value.has(`${group}:${key}`);
 }
@@ -142,17 +152,35 @@ const selected = computed<{ groupLabel: string; label: string; value: string; hi
 </script>
 
 <template>
-  <section class="diag-status" aria-label="设备诊断状态">
+  <section
+    class="diag-status"
+    :class="{ configured: isConfiguredMode, whole: wholeConfigured }"
+    aria-label="设备诊断状态"
+  >
     <div class="diag-status-head">
-      <strong>设备诊断状态</strong>
+      <div class="diag-status-head-left">
+        <strong>设备诊断状态</strong>
+        <span v-if="isConfiguredMode" class="diag-status-focus-tag">
+          {{ wholeConfigured ? "重点 · 整个诊断状态" : `重点参数 · ${matchedCount} 项` }}
+        </span>
+      </div>
       <span v-if="updatedText" class="diag-status-time">更新于 {{ updatedText }}</span>
     </div>
     <p v-if="diagnostics.error" class="diag-status-error">{{ diagnostics.error }}</p>
     <!-- 选中参数后的明确提示条：显示已选参数名称、当前值与提示（对应规约字段/指令） -->
-    <div class="diag-status-prompt" :class="{ active: selected }" role="status" aria-live="polite">
-      <template v-if="selected">
+    <div class="diag-status-prompt" :class="{ active: selected || wholeConfigured, whole: wholeConfigured }" role="status" aria-live="polite">
+      <template v-if="wholeConfigured">
         <div class="diag-status-prompt-head">
-          <span class="diag-status-prompt-tag">已选参数</span>
+          <span class="diag-status-prompt-tag">重点查看</span>
+          <strong class="diag-status-prompt-label">整个设备诊断状态</strong>
+          <span class="diag-status-prompt-group">基本控制 / 状态监测 / 设备信息</span>
+          <span class="diag-status-prompt-value">全部 {{ matchedCount }} 项</span>
+        </div>
+        <p class="diag-status-prompt-hint"><b>说明</b>流程已勾选整个设备诊断状态，下方完整、醒目显示全部诊断参数；点击任意参数可切换查看其提示。</p>
+      </template>
+      <template v-else-if="selected">
+        <div class="diag-status-prompt-head">
+          <span class="diag-status-prompt-tag">{{ isConfiguredMode ? "重点参数" : "已选参数" }}</span>
           <strong class="diag-status-prompt-label">{{ selected.label }}</strong>
           <span class="diag-status-prompt-group">{{ selected.groupLabel }}</span>
           <span class="diag-status-prompt-value">{{ selected.value }}</span>
@@ -236,8 +264,20 @@ const selected = computed<{ groupLabel: string; label: string; value: string; hi
 
 <style scoped>
 .diag-status { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--input-bg); }
+.diag-status.configured {
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+  background: color-mix(in srgb, var(--primary) 4%, var(--input-bg));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 18%, transparent);
+}
 .diag-status-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.diag-status-head-left { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; min-width: 0; }
 .diag-status-head strong { color: var(--text-2); font-size: 12.5px; }
+.diag-status.configured .diag-status-head strong { color: var(--primary-strong); }
+.diag-status-focus-tag {
+  padding: 1px 7px; border-radius: 999px;
+  background: var(--primary); color: var(--on-primary);
+  font-size: 10px; font-weight: 700; white-space: nowrap;
+}
 .diag-status-time { color: var(--text-3); font-size: 10.5px; font-variant-numeric: tabular-nums; }
 .diag-status-error { margin: 0 0 8px; color: var(--warning); font-size: 11.5px; line-height: 1.5; word-break: break-word; }
 .diag-status-empty { margin: 0; color: var(--text-3); font-size: 11.5px; }
@@ -249,6 +289,12 @@ const selected = computed<{ groupLabel: string; label: string; value: string; hi
   background: rgba(255, 255, 255, .025);
 }
 .diag-status-prompt.active { border-style: solid; border-color: var(--primary); background: var(--primary-soft); }
+.diag-status-prompt.active:not(.whole) {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent);
+}
+.diag-status-prompt.active .diag-status-prompt-value { font-size: 13px; font-weight: 700; }
+.diag-status-prompt.whole { border-width: 1.5px; }
+.diag-status-prompt.whole .diag-status-prompt-value { margin-left: auto; }
 .diag-status-prompt-empty { margin: 0; color: var(--text-3); font-size: 11px; line-height: 1.5; }
 .diag-status-prompt-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
 .diag-status-prompt-tag {
@@ -280,6 +326,21 @@ const selected = computed<{ groupLabel: string; label: string; value: string; hi
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent);
 }
 .diag-status-item.selected .diag-status-label { color: var(--primary-strong); font-weight: 700; }
+/* 流程里勾选的参数（或整个诊断状态）：比普通选中更醒目，执行弹窗里一眼看到重点 */
+.diag-status.configured .diag-status-item.selected {
+  border-color: var(--primary);
+  border-left: 3px solid var(--primary);
+  background: color-mix(in srgb, var(--primary) 17%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 26%, transparent);
+}
+.diag-status.configured .diag-status-item.selected .diag-status-label { font-size: 12.5px; }
+.diag-status.configured .diag-status-item.selected .diag-status-live,
+.diag-status.configured .diag-status-item.selected .diag-status-state { font-size: 12px; }
+.diag-status.configured .diag-status-item.selected .diag-status-hint {
+  padding-top: 3px; border-top: 1px dashed color-mix(in srgb, var(--primary) 32%, transparent);
+  color: var(--text);
+}
+.diag-status.configured .diag-status-item:not(.selected) { opacity: .72; }
 .diag-status-label { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .diag-status-value { display: inline-flex; align-items: center; gap: 5px; flex: none; }
 .diag-status-state { display: inline-flex; align-items: center; gap: 4px; color: var(--text-3); font-size: 11px; white-space: nowrap; }

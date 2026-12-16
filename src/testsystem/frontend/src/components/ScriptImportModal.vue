@@ -186,15 +186,34 @@ watch([() => form.value.product_model, () => form.value.station_code], () => {
 });
 
 const productOptions = computed(() => selectOptions(data.master.products, form.value.product_model, "请选择产品"));
-const stationOptions = computed(() => selectOptions(data.master.stations, form.value.station_code, "不限工站"));
+// 工站候选只带出当前产品可用的主数据工站（通用工站 product_model 为空 + 归属当前产品的）
+const stationOptions = computed(() => {
+  const product = form.value.product_model || "";
+  const compatible = data.master.stations.filter((item) => !product || !item.product_model || item.product_model === product);
+  return selectOptions(compatible, form.value.station_code, "不限工站", data.master.stations);
+});
 
-function selectOptions(items: MasterItem[], current: string, placeholder: string) {
+function onImportProductChange(event?: Event) {
+  const target = event?.target as HTMLSelectElement | null;
+  const product = target ? target.value : form.value.product_model || "";
+  const station = form.value.station_code || "";
+  const known = data.master.stations.find((item) => item.code === station);
+  if (station && known?.product_model && known.product_model !== product) form.value.station_code = "";
+}
+
+function selectOptions(
+  items: MasterItem[],
+  current: string,
+  placeholder: string,
+  allItems: MasterItem[] = items,
+) {
   const options = [{ value: "", label: placeholder }];
   options.push(...items.filter((item) => item.enabled).map((item) => ({ value: item.code, label: `${item.code} · ${item.name}` })));
-  // 文件里的型号/工站不在主数据（或已停用）：保留并标注，让用户看见而不是悄悄变成空
+  // 文件里的型号/工站不在主数据（或已停用/不属于当前产品）：保留并标注，让用户看见而不是悄悄变成空
   if (current && !options.some((option) => option.value === current)) {
-    const known = items.find((item) => item.code === current);
-    options.push({ value: current, label: `${current} · ${known ? "已停用" : "不在主数据"}` });
+    const known = allItems.find((item) => item.code === current);
+    const reason = !known ? "不在主数据" : known.enabled ? "不适用于当前产品" : "已停用";
+    options.push({ value: current, label: `${current} · ${known ? `${known.name}（${reason}）` : reason}` });
   }
   return options;
 }
@@ -437,7 +456,7 @@ function requestClose() {
         </div>
         <div class="field">
           <label for="import-product">产品型号</label>
-          <select id="import-product" v-model="form.product_model">
+          <select id="import-product" v-model="form.product_model" @change="onImportProductChange">
             <option v-for="option in productOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
           </select>
         </div>

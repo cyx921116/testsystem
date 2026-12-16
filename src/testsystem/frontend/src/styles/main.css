@@ -802,7 +802,9 @@ input::placeholder, textarea::placeholder { color: var(--text-4); }
 /* 打印：只保留标了 printable 的弹窗（报告详情），按普通文档流铺在纸上并换成浅色配色；
    深色主题靠 CSS 变量着色，所以在这里把变量整体翻成打印色即可 */
 @media print {
-  .sidebar, .topbar, .toast-container, .page-container, .modal-backdrop:not(.print-keep) { display: none !important; }
+  /* 整块工作台骨架都不打印：可打印弹窗通过 Teleport 挂在 body 下；
+     若只隐藏侧栏/页面，.app-shell 的 min-height: 100vh 仍会占满第一页，导致第一页空白 */
+  .app-shell, .sidebar, .topbar, .toast-container, .page-container, .modal-backdrop:not(.print-keep) { display: none !important; }
   .main-content { margin-left: 0; }
   body { background: #fff; color: #000; }
   .modal-backdrop.print-keep {

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -218,6 +219,118 @@ def resolve_value(value: Any, context: dict[str, Any]) -> Any:
             except KeyError:
                 pass
     return render_template(value, context)
+
+
+#: 计算表达式里允许的函数（只开放纯数学函数，不能访问内建 eval/属性/下标）
+CALC_FUNCTIONS: dict[str, Any] = {
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "round": round,
+    "sqrt": math.sqrt,
+}
+
+
+class CalcError(ValueError):
+    """计算表达式非法或无法求值：消息直接面向现场工程师。"""
+
+
+#: 计算表达式允许的最大整数位宽（约 1e308，超过后 float 已无法表示）与幂指数绝对值上限
+_CALC_MAX_BITS = 1024
+_CALC_MAX_EXPONENT = 1000
+
+
+def evaluate_calc(expression: str) -> int | float:
+    """安全求值“计算表达式”动作里的算式：只允许数字、四则运算/幂、括号与白名单数学函数。
+
+    变量在调用前已经由模板渲染成数字文本；这里不依赖 eval，按 AST 白名单逐节点计算。
+    结果必须是有限的 int/float（布尔不算），否则抛 CalcError。
+    每个中间结果都限制在可表示的有限范围内：幂指数过大直接拒绝（如 9**9**9 会卡死解释器），
+    大整数也不会在最后转 float 时抛原生 OverflowError。
+    """
+    if not isinstance(expression, str) or not expression.strip():
+        raise CalcError("表达式不能为空")
+    if len(expression) > 500:
+        raise CalcError("表达式不能超过 500 个字符")
+    text = expression.strip()
+    if "${" in text:
+        raise CalcError("表达式里还有未替换的变量占位符（请检查变量是否已定义）")
+    try:
+        tree = ast.parse(text, mode="eval")
+    except SyntaxError as exc:
+        raise CalcError(f"表达式语法错误：{exc.msg}") from None
+
+    def bounded(value: Any) -> int | float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise CalcError("计算结果不是有限的数值")
+        if isinstance(value, int):
+            if value.bit_length() > _CALC_MAX_BITS:
+                raise CalcError("计算结果超出可表示范围（绝对值不能超过约 1e308）")
+            return value
+        if not math.isfinite(value):
+            raise CalcError("计算结果不是有限的数值")
+        return value
+
+    binary_ops = {
+        ast.Add: lambda a, b: a + b,
+        ast.Sub: lambda a, b: a - b,
+        ast.Mult: lambda a, b: a * b,
+        ast.Div: lambda a, b: a / b,
+        ast.FloorDiv: lambda a, b: a // b,
+        ast.Mod: lambda a, b: a % b,
+    }
+
+    def visit(node: ast.AST) -> int | float:
+        if isinstance(node, ast.Expression):
+            return visit(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise CalcError("表达式里只能出现数字常量")
+            return bounded(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = visit(node.operand)
+            return bounded(value if isinstance(node.op, ast.UAdd) else -value)
+        if isinstance(node, ast.BinOp) and type(node.op) in binary_ops:
+            left, right = visit(node.left), visit(node.right)
+            return bounded(binary_ops[type(node.op)](left, right))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            left, right = visit(node.left), visit(node.right)
+            if isinstance(right, (int, float)) and abs(right) > _CALC_MAX_EXPONENT:
+                raise CalcError(f"幂指数绝对值不能超过 {_CALC_MAX_EXPONENT}")
+            if isinstance(left, int) and isinstance(right, int) and abs(left) > 1 and right > 1:
+                # 先按 log2 估算位宽，避免先算出超大整数再被拒绝（2**1000 约 1001 位，仍属允许范围）
+                if int(right * math.log2(abs(left))) + 1 > _CALC_MAX_BITS:
+                    raise CalcError("计算结果超出可表示范围（绝对值不能超过约 1e308）")
+            return bounded(left ** right)
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in CALC_FUNCTIONS:
+                raise CalcError("表达式只支持函数 abs、min、max、round、sqrt")
+            if node.keywords:
+                raise CalcError("表达式函数不支持关键字参数")
+            args = [visit(arg) for arg in node.args]
+            return bounded(CALC_FUNCTIONS[node.func.id](*args))
+        raise CalcError("表达式只支持数字、+ - * / // % **、括号与函数 abs/min/max/round/sqrt；变量请写成 ${变量名}")
+
+    try:
+        return bounded(visit(tree))
+    except CalcError:
+        raise
+    except (ZeroDivisionError, ValueError, OverflowError, TypeError) as exc:
+        raise CalcError(f"表达式计算失败：{exc}") from None
+
+
+def calc_expression_error(expression: Any) -> str | None:
+    """编译期校验计算表达式：把 ${变量} 占位符替换成 1 后做一次安全求值，返回错误说明或 None。"""
+    if not isinstance(expression, str) or not expression.strip():
+        return "不能为空（如 abs(${a} - ${b})）"
+    if len(expression) > 500:
+        return "不能超过 500 个字符"
+    sample = _TEMPLATE_PATTERN.sub("1", expression)
+    try:
+        evaluate_calc(sample)
+    except CalcError as exc:
+        return str(exc)
+    return None
 
 
 # 字符类别（\d、\w、\s 及其取反）里两两没有交集的组合：互为取反的三对，以及 \d 与 \s、\d 与 \W、\s 与 \w

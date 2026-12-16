@@ -30,6 +30,8 @@ export function createAction(type: string, protocol?: string): Action {
     // 读取设备信号：先空着，编辑器里按通讯项的目录勾选；执行时写入 ${signals.键名}
     read_signals: { type, signals: [] },
     set: { type, variable: "expected_value", value: "PASS" },
+    // 计算表达式：把变量代入纯数学算式（abs/min/max/round/sqrt 与 + - * /）算出结果存进变量
+    calc: { type, variable: "calc_result", expression: "abs(${a} - ${b})" },
     // 文本提数：从最近一次应答里取第一个数字（圆括号里的内容）存进变量
     extract: { type, source: "${last_response}", pattern: "([\\d.]+)", variable: "value" },
     assert: { type, actual: "${response}", operator: "equals", expected: "PASS" },
@@ -124,6 +126,20 @@ export function normalizeDefinition(input: FlowDefinition): FlowDefinition {
   next.subflows ||= {};
   next.steps = (next.steps || []).map((node) => ({ ...node, on_fail: node.on_fail || "stop", type: node.type || "test" }));
   return next;
+}
+
+/** 按节点类型准备插入：v1 流程引入控制节点时自动升级为 v2；首个 subflow 节点补一个示例子任务。 */
+export function prepareNodeForInsert(definition: any, type: NodeType): { base: any; node: FlowNode } {
+  let base: any = definition || emptyDefinition();
+  if (type !== "test" && Number(base.schema_version || 1) === 1) {
+    base = normalizeDefinition(base);
+  }
+  let node = createNode(type);
+  if (type === "subflow" && !Object.keys(base.subflows || {}).length) {
+    base = { ...base, subflows: { ...(base.subflows || {}), self_check: { name: "产品自检子流程", steps: [createNode("test")] } } };
+    node = { ...node, subflow: "self_check" };
+  }
+  return { base, node };
 }
 
 /** 按路径取值；路径中途遇到 null/undefined（节点已删除、分支不存在）时抛错，调用方可据此校验路径。 */
@@ -360,4 +376,47 @@ export function moveNode(definition: FlowDefinition, srcPath: Path, targetSequen
   const sameSequence = pathKey(srcPath.slice(0, -1)) === pathKey(targetSequencePath);
   const index = sameSequence && srcIndex < insertIndex ? insertIndex - 1 : insertIndex;
   return insertNode(removeNode(definition, srcPath), target, index, source);
+}
+
+/** 遍历流程定义中的全部测试节点（含条件/并行/循环内部与子任务定义里的测试项）。 */
+function forEachTestNode(definition: any, visit: (node: any) => void): void {
+  const walk = (steps: any[]) => {
+    (steps || []).forEach((node: any) => {
+      if (!node || typeof node !== "object") return;
+      const type = node.type || "test";
+      if (type === "test") {
+        visit(node);
+      } else if (type === "condition") {
+        walk(node.then);
+        walk(node.else);
+      } else if (type === "parallel") {
+        (node.branches || []).forEach((branch: any) => walk(branch?.steps));
+      } else if (type === "loop") {
+        walk(node.steps);
+      }
+    });
+  };
+  walk(definition?.steps);
+  Object.values(definition?.subflows || {}).forEach((subflow: any) => walk(subflow?.steps));
+}
+
+/** 统计流程里测试项总数与勾选「失败后询问是否重测」的数量（全局一键勾选的状态展示用）。 */
+export function retryAskStats(definition: any): { total: number; enabled: number } {
+  let total = 0;
+  let enabled = 0;
+  forEachTestNode(definition, (node) => {
+    total += 1;
+    if (node.retry_ask === true) enabled += 1;
+  });
+  return { total, enabled };
+}
+
+/** 全局设置全部测试项的「失败后询问是否重测」；返回新定义（不可变更新），保持 v1/v2 原格式。 */
+export function setAllRetryAsk(definition: any, enabled: boolean): any {
+  const next = clone(definition);
+  forEachTestNode(next, (node) => {
+    if (enabled) node.retry_ask = true;
+    else delete node.retry_ask;
+  });
+  return next;
 }

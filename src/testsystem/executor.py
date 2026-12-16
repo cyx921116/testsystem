@@ -38,6 +38,8 @@ from .protocols import BaseProtocol, ProtocolError, create_protocol, discover_ca
 from .signals import SignalError, read_signals
 from .utils import (
     REGEX_MAX_TEXT_CHARS,
+    CalcError,
+    evaluate_calc,
     json_dumps,
     log_exception,
     new_id,
@@ -130,6 +132,8 @@ class _DebugSession:
         self.paused_at: str | None = None
         self.variables: dict[str, Any] = {}
         self.prints: list[dict[str, Any]] = []
+        # 并行分支会同时更新变量快照/打印输出，接口线程也在读：这些字段用独立锁保护
+        self.state_lock = threading.Lock()
         # 目标测试项是否已经执行到：only 记录目标已执行，from 用来判断目标是否真的走到
         self.target_done = False
         # from 模式要跳过的测试节点 ID（目标之前的节点，按流程执行顺序静态算出）
@@ -164,6 +168,26 @@ def _safe_snapshot(context: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             snapshot[key] = str(value)
     return snapshot
+
+
+def _record_debug_state(
+    session: _DebugSession | None,
+    context: dict[str, Any],
+    step_name: str,
+    item_prints: list[dict[str, Any]],
+) -> None:
+    """测试项执行后刷新调试会话的变量快照与打印输出（并行分支线程安全）。
+
+    快照在锁外生成；写回与接口线程读取共用 session.state_lock，避免并行分支互相覆盖
+    或读到正在扩容的 prints 列表。
+    """
+    if session is None:
+        return
+    snapshot = _safe_snapshot(context)
+    entries = [{**entry, "step": step_name} for entry in item_prints]
+    with session.state_lock:
+        session.variables = snapshot
+        session.prints.extend(entries)
 
 
 def _text(value: Any) -> str:
@@ -340,6 +364,65 @@ def _extract_value(action: dict[str, Any], context: dict[str, Any], assertions: 
     if value_type == "text" or number is None:
         return picked
     return number
+
+
+#: calc 表达式里变量值的合法数字文本（允许正负号、小数与科学计数法，不允许嵌入运算符）
+_CALC_NUMBER_TEXT = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def _calc_value(action: dict[str, Any], context: dict[str, Any], assertions: list[dict[str, Any]]) -> Any:
+    """“计算表达式”动作：渲染 ${变量} 占位符后安全求值，返回数值结果（由调用方存进变量）。
+
+    变量值必须是数值（或纯数字文本）：字符串里的 "9**9**9"、"(1)-1" 之类若原样拼进算式会被当成
+    运算符执行，这里先逐项校验数值再渲染，既给出明确报错也堵住表达式注入。
+    """
+    expression = action.get("expression")
+    if not isinstance(expression, str) or not expression.strip():
+        raise StepFailure("计算表达式失败：表达式不能为空", assertions=assertions)
+    text = expression
+    if "${" in expression:
+        names = list(dict.fromkeys(name.strip() for name in _PLACEHOLDER.findall(expression)))
+        missing = [name for name in names if not _has_path(context, name)]
+        if missing:
+            raise StepFailure(f"计算表达式失败：未定义的变量 {'、'.join(missing)}", assertions=assertions)
+        replacements: dict[str, str] = {}
+        for name in names:
+            try:
+                value = resolve_path(context, name)
+            except KeyError:
+                raise StepFailure(f"计算表达式失败：未定义的变量 {name}", assertions=assertions) from None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                if not isinstance(value, str) or not _CALC_NUMBER_TEXT.fullmatch(value.strip()):
+                    raise StepFailure(
+                        f"计算表达式失败：变量 {name} 的值不是数值（{value!r}）", assertions=assertions,
+                    )
+                number_text = value.strip()
+                try:
+                    number: int | float = (
+                        float(number_text) if any(ch in number_text for ch in ".eE") else int(number_text)
+                    )
+                except (ValueError, OverflowError):
+                    raise StepFailure(
+                        f"计算表达式失败：变量 {name} 的值不是数值（{value!r}）", assertions=assertions,
+                    ) from None
+                if isinstance(number, float) and not math.isfinite(number):
+                    raise StepFailure(
+                        f"计算表达式失败：变量 {name} 的值不是有限数值（{value!r}）", assertions=assertions,
+                    )
+            else:
+                number = value
+                if isinstance(number, float) and not math.isfinite(number):
+                    raise StepFailure(
+                        f"计算表达式失败：变量 {name} 的值不是有限数值（{value!r}）", assertions=assertions,
+                    )
+            # 用解析后的规范数字文本替换占位符：避免 "007" 这种前导零文本直接进算式
+            # （Python 会把前导零数字字面量当语法错误），也彻底杜绝把运算符混进表达式。
+            replacements[name] = repr(number) if isinstance(number, float) else str(number)
+        text = _PLACEHOLDER.sub(lambda match: replacements[match.group(1).strip()], expression)
+    try:
+        return evaluate_calc(text)
+    except CalcError as exc:
+        raise StepFailure(f"计算表达式失败：{exc}", assertions=assertions) from None
 
 
 def _codec_overrides(action: dict[str, Any], direction: str, **leading: Any) -> dict[str, Any]:
@@ -613,6 +696,9 @@ class TestExecutor:
             session = self.debug_sessions.get(run_id)
             if session is None:
                 return self.debug_history.get(run_id)
+            with session.state_lock:
+                variables = dict(session.variables)
+                prints = [dict(entry) for entry in session.prints]
             return {
                 "paused": session.paused_at is not None,
                 "paused_at": session.paused_at,
@@ -622,8 +708,8 @@ class TestExecutor:
                 "target_done": session.target_done,
                 "breakpoints": sorted(session.breakpoints),
                 # 暂停时为该测试项执行前的变量；测试项执行后立即刷新为执行后的值
-                "variables": dict(session.variables),
-                "prints": [dict(entry) for entry in session.prints],
+                "variables": variables,
+                "prints": prints,
                 # 已受理中止但执行线程还卡在设备通讯里：前端据此显示“等待当前动作返回”
                 "aborting": session.aborted,
                 "finished": False,
@@ -631,6 +717,9 @@ class TestExecutor:
 
     def _remember_debug(self, run_id: str, session: _DebugSession) -> None:
         """缓存已结束的调试会话最终状态（最多 DEBUG_HISTORY_LIMIT 个运行，超出淘汰最早的）。"""
+        with session.state_lock:
+            variables = dict(session.variables)
+            prints = [dict(entry) for entry in session.prints]
         state = {
             "paused": False,
             "paused_at": None,
@@ -639,8 +728,8 @@ class TestExecutor:
             "target": session.target,
             "target_done": session.target_done,
             "breakpoints": sorted(session.breakpoints),
-            "variables": dict(session.variables),
-            "prints": [dict(entry) for entry in session.prints],
+            "variables": variables,
+            "prints": prints,
             "finished": True,
         }
         with self._debug_lock:
@@ -663,8 +752,10 @@ class TestExecutor:
             # 等门期间上一条命令可能已经把模式切到继续、或断点已不再命中：重新判断
             if session.mode != "step" and step["id"] not in session.breakpoints:
                 return
-            session.paused_at = step["id"]
-            session.variables = _safe_snapshot(context)
+            snapshot = _safe_snapshot(context)
+            with session.state_lock:
+                session.paused_at = step["id"]
+                session.variables = snapshot
             self.db.execute("UPDATE test_runs SET current_item = ? WHERE id = ?", (step["id"], run_id))
             session.event.wait()
             # 取命令、清事件、解除暂停三步在锁内一次做完（与 debug_command 同一把锁）。
@@ -682,6 +773,23 @@ class TestExecutor:
                 self._abort_interactions(run_id)
                 raise DebugAborted("调试已手动中止")
             session.mode = "step" if command == "step" else "continue"
+
+    def _run_abort_guard(self, run_id: str, session: _DebugSession | None = None) -> Callable[[], None]:
+        """组合中止检查：调试中止抛 DebugAborted，操作员终止（弹窗）抛 RunAborted。
+
+        传给 _execute_actions / _sleep / _ask_retry：单步调试「中止」与弹窗「终止测试」
+        都在动作边界和 sleep 分段之间立即生效；并行分支里一处终止/中止也会立刻打断
+        兄弟分支，不必等它们走到下一个弹窗或测试项边界。
+        """
+        def check() -> None:
+            if session is not None and session.aborted:
+                raise DebugAborted("调试已手动中止")
+            with self._interaction_lock:
+                aborted = run_id in self.aborted_runs
+            if aborted:
+                raise RunAborted("操作员终止了测试")
+
+        return check
 
     # ---- 人工交互（confirm/input 动作）：运行暂停，等员工在页面上确认或输入 ----
 
@@ -954,6 +1062,7 @@ class TestExecutor:
         abort: Callable[[], None] | None,
         cancel: Callable[[], bool] | None,
         diagnostics: Callable[[], dict[str, Any] | None] | None = None,
+        item_path: str | None = None,
     ) -> bool:
         """测试项失败后弹窗询问操作员是否重测（测试项勾了「失败后询问是否重测」时）。
 
@@ -967,7 +1076,7 @@ class TestExecutor:
             "run_id": run_id,
             "kind": "retry_ask",
             "message": failure_message,
-            "item_path": str(step.get("id", "")),
+            "item_path": str(item_path or step.get("id", "")),
             "timeout_ms": None,
             "created_at": utc_now(),
         }
@@ -1395,6 +1504,19 @@ class TestExecutor:
                 _sleep(duration_ms / 1000, cancel, abort)
                 continue
             if action_type in {"confirm", "input", "camera_view"}:
+                if action_type == "input" and action.get("optional_if_set") is True:
+                    # 可选人工输入：前序动作已经算出/读到变量值时直接用，不再弹窗（如 SN 自动提取失败才人工补录）
+                    variable = str(action.get("variable", ""))
+                    existing = context.get(variable)
+                    if existing is not None and existing != "":
+                        last_value = existing
+                        context["last_response"] = existing
+                        output.append({
+                            "label": f"{variable}（已有值，跳过弹窗）"[:64],
+                            "value": existing,
+                            "attempt": attempt,
+                        })
+                        continue
                 # 人工交互：登记弹窗 → 阻塞等员工确认/输入/看画面确认。等待时长不占测试项时限（从预算里扣除），
                 # 同时经 timing 累计给调用方，从落库的测试项耗时里扣除
                 extra: dict[str, Any] | None = None
@@ -1424,6 +1546,10 @@ class TestExecutor:
                 continue
             if action_type == "set":
                 context[action["variable"]] = render_template(action.get("value"), context)
+                continue
+            if action_type == "calc":
+                # 计算表达式：把 ${变量} 渲染成数值后按白名单算式求值，结果写进变量供断言/后续动作使用
+                context[action["variable"]] = _calc_value(action, context, assertions)
                 continue
             if action_type == "print":
                 # 打印变量：不改变任何判定，只把变量当前的值记到测试项和调试面板
@@ -1526,6 +1652,20 @@ class TestExecutor:
                 context[action["save_as"]] = last_value
             elif action_type == "execute":
                 params = render_template(action.get("params", {}), context)
+                if isinstance(params, dict):
+                    # 测试项剩余时限也是设备操作的上限：Carvera 操作没配 timeout_ms 时会用通讯项
+                    # 配置超时（现场可长达 13 分钟，如 M490/M495 等长动作），设备掉线/无响应时
+                    # 会把一个 15 秒的测试项拖穿；显式配了更短的超时则保留更短的。
+                    requested = params.get("timeout_ms")
+                    if requested in (None, ""):
+                        params = {**params, "timeout_ms": max(1, int(remaining_ms))}
+                    else:
+                        try:
+                            requested_ms = int(float(requested))
+                        except (TypeError, ValueError):
+                            requested_ms = None
+                        if requested_ms is not None and requested_ms > remaining_ms:
+                            params = {**params, "timeout_ms": max(1, int(remaining_ms))}
                 last_value = protocol.execute(str(action["operation"]), params)
                 context["last_response"] = last_value
                 if action.get("save_as"):
@@ -1722,13 +1862,10 @@ class TestExecutor:
                 raise RuntimeError(f"调试目标测试项 {session.target} 不在流程里")
         only_done = False
         stop_remaining = False
-        # 调试中止检查：传进动作执行里，让「中止」在动作边界与 sleep 分段之间立即生效
-        abort_guard = _debug_abort_guard(session) if session is not None else None
+        # 中止检查：操作员终止（弹窗点终止）与调试中止，在动作边界、sleep 分段和测试项边界立即生效
+        abort_guard = self._run_abort_guard(run_id, session)
         for index, step in enumerate(script["steps"]):
-            if session is not None and session.aborted:
-                # 中止后的兜底检查：动作中途由 abort 守卫（_execute_actions/_sleep）抛 DebugAborted，
-                # 这里兜住「上一项刚结束、下一项还没开始」的边界，直接退出
-                raise DebugAborted("调试已手动中止")
+            abort_guard()
             if session is not None and debug_mode == "only" and (only_done or step["id"] != session.target):
                 self._mark_debug_skipped(run_id, step, "未执行（调试：只执行选中的测试项）")
                 continue
@@ -1787,6 +1924,8 @@ class TestExecutor:
             while True:
                 attempt += 1
                 attempts = attempt
+                # 每次尝试重新开始记录结果：上一次尝试的实测值/断言明细不能残留到本次失败里
+                actual, expected, assertions = None, None, []
                 try:
                     actual, expected, assertions = self._execute_actions(
                         step, context, protocols, flashers, self._flash_progress(run_id, step["id"]), step["id"],
@@ -1847,8 +1986,7 @@ class TestExecutor:
             if session is not None:
                 # 调试：测试项执行后刷新变量快照并累计打印输出——断言失败、运行就此结束时
                 # 弹窗里看到的是执行后的变量，而不是执行前的旧快照或空对象
-                session.variables = _safe_snapshot(context)
-                session.prints.extend({**entry, "step": step["name"]} for entry in item_prints)
+                _record_debug_state(session, context, step["name"], item_prints)
             if session is not None and debug_mode == "only":
                 # 只执行选中这一项：目标跑完（无论成败）就不再执行后面的步骤
                 session.target_done = True

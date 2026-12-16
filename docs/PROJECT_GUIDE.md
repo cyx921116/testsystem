@@ -1028,7 +1028,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | WiFi TCP | 客户端 10 秒无通讯即被设备断开 | 空闲超过 8 秒后的下一次发送先重连；发送失败重连一次 |
 | `set_aux_mode` 的 extout | 规约写成 M331，但固件里 M331 是自动集尘、自动外部输出是 `M331.3` | 发 `M331.3`/`M332.3` |
 | **迟到/异步的结果行**（固件在 ok 之后才推的结果行，1.0.9 / 1.1.4 / A1S v0.0.13 一致） | M471 配对：ok 后等接收端回 `P` 行再打印 `WP PAIR SUCCESS!/TIMEOUT!`；M6T/M491/M495 等 ATC 脚本：ok 只是入队确认，`ATCHandler::on_main_loop` 逐步执行脚本（脚本行与各自 ok 打到控制台），结束时打印 `Done ATC`（中断 `Kernel is halted!` / `Abort from ATC`）；`$H`/G28：ok 后打印 `G28 means goto clearance position on CARVERA` 并去间隙位；abort 内部派发 M5 先出一帧 `ok` 再回终行，suspend/resume 先出进度行再出终行（`Suspended, resume to continue playing` / `Playing file resumed`，中断 `Aborted by halt` / `Suspend aborted by halt` / `Resume aborted by kill`） | 专项封装等异步终行：`probe_pair` 等 `WP PAIR…`（35s 窗口）；ATC 指令等 `Done ATC`（300s，`ATC_RESULT_WAIT_S`；无脚本入队标记时不干等）；`$H`/G28 收掉 G28 尾行（等不到放过）；abort/suspend/resume 等到终行返回；中断/ERROR 行按设备错误抛出 |
-| 异步推送的 0x90 文本行 | 2.4G 无线探针接收端随时可能推 `WP voltage: […], start/end charging`、`WP power: […], addr: […]`、`RF Received Data`；Player 推 `Aborted by halt` / `Suspend cleared` / `Job restarted` / `Done printing file`；新代 play 的 `File size N`；ATC 的 `Done ATC` / `G28 means…` / `Kernel is halted!` | 等普通文本应答时跳过并记日志（`ASYNC_PUSH_PATTERNS`）；旧固件 `get wp` 的应答本身就是 `WP power` 行，对它不跳；`?` / `diagnose` 只认 0x81/0x82 帧，0x90 文本帧一律跳过继续等对应帧 |
+| 异步推送的 0x90 文本行 | 2.4G 无线探针接收端随时可能推 `WP voltage: […], start/end charging`、`WP power: […], addr: […]`、`RF Received Data`；Player 推 `Aborted by halt` / `Suspend cleared` / `Job restarted` / `Done printing file`；新代 play 的 `File size N`；ATC 的 `Done ATC` / `G28 means…` / `Kernel is halted!` | 等普通文本应答时跳过并记日志（`ASYNC_PUSH_PATTERNS`）；`get wp` 专门等到带地址的应答行（跳过 ok/无关行，`Probe Addr:[%u]` 与旧固件 `WP power: […], addr: [%u]` 都认）；`?` / `diagnose` 只认 0x81/0x82 帧，0x90 文本帧一律跳过继续等对应帧 |
 
 固件 1.0.9 **没有实现**的规约指令（设备会回 `ok` 但不执行，或直接报不支持）：`sn-get`、`sys-time`、0xB7 加工文件查询
 （`playing_file`）、蜂鸣器 M861/M862（`beep_on/off`）、延时录像 M951/M952（`timelapse_on/off`）、自动吹气/清台面/
@@ -1051,7 +1051,10 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `play` / `suspend` / `resume` / `abort` | `path`（play；`local_path` 可选，先上传本地文件到设备再加工） | 加工控制，返回固件原文（如 `Playing …`） |
 | `estop` / `hold` / `resume_hold` | 无 | 急停 / Hold / 解除 Hold（`!` `~` 固件不应答，驱动用状态查询确认后返回 `ok`） |
 | `unlock` / `reset` / `home` | 无 | 解除锁定（$X，仅 HALT 状态有应答）/ 重启 MCU / 归零（$H） |
-| `jog` | `axis`、`distance` | 点动轴（G91G0） |
+| `jog` | `axis`、`distance` | 点动轴（G91G0，只等到 ok，不等到位） |
+| `move` | `axis`、`distance`、可选 `feed`（有则 G91G1 进给移动，无则 G91G0 快速移动）、`timeout_ms`、`poll_ms`、`tolerance` | 相对移动并等到位：先读初始机械坐标，再发移动指令等 ok，最后轮询状态到 Idle 且该轴到达目标（含报警/超时提示） |
+| `wait_for` | `source`（status/diagnose）、`path`（如 `state`、`spindle.current`、`probe.probe`）、`operator`（equals/not_equals/between/gt/gte/lt/lte/contains/truthy/exists）、`expected`、`timeout_ms`、`poll_ms` | 轮询状态/诊断直到字段满足条件，返回满足时的完整快照（用于诊断回读滞后的开关量、主轴升速等） |
+| `wait_motion` | `timeout_ms`、可选 `settle_ms`（默认 250）、`poll_ms`、`tolerance` | 等运动停止：先等运动开始，再轮询到状态 Idle 且相邻两次机械坐标一致（用于 home / goto 这类 ok 后才真正运动的指令） |
 | `set_work_position` | `axis`、`value` | 设置轴工作坐标（G10L20P0） |
 | `set_work_origin` | `x`、`y` | 设置工作原点（G10L2P0） |
 | `probe_work_origin` | `probe_height`、`tool_diameter` | XYZ 探测工作原点（M495.3） |
@@ -1060,9 +1063,11 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `laser_enter` / `laser_exit` / `laser_test_enter` / `laser_test_exit` | 无 | 激光模式与测试模式（M321~M324） |
 | `set_laser_power` | `percent`（10~100） | 激光输出比率（M325） |
 | `probe_pair` / `probe_laser_on` | 无 | 无线探针配对 / 探针激光输出（M471/M472） |
+| `probe_address` | `address`（可选，1~99999；留空仅回读）、`timeout_ms` | 无线探针地址设置并回读校验：发 M470 S… 后轮询 `get wp`，兼容新固件 `Probe Addr:[%u]` 与旧固件 `WP power: […], addr: [%u]`；固件按 16 位保存（A1S v0.0.13 LPC 反编译 uxth/ldrh），>65535 返回 `effective`（低 16 位）、`wrapped: true` 与说明文案，回读不符直接报错 |
 | `set_feed_override` / `set_spindle_override` | `percent`（50~200） | 进给/转速倍率（M220/M223） |
 | `set_aux_mode` | `feature`（vacuum/extout/blow/bed_clean/esd）、`enabled` | 自动功能开关（M331/M332 系列；extout 发 M331.3，blow/bed_clean/esd 固件 1.0.9 未实现） |
 | `spindle_on` / `spindle_off` | `rpm`（0~15000，spindle_on） | 主轴开关（M3/M5，激光模式下 M3 为激光输出） |
+| `spindle_speed` | `rpm`（0~30000）、`expected`（`[下限, 上限]`，留空按 ±5%）、`tolerance`（抖动容差，留空按目标 2%）、`samples`（默认 3）、`poll_ms`、`timeout_ms` | 发 M3 后轮询 `spindle.current` 直到连续 `samples` 次落在范围内且极差 ≤ tolerance（稳定后才判定，避免升速途中首次入区误判），返回稳定转速、抖动、首次入区耗时 `first_ms` 与稳定耗时 `stable_ms/stable_s` |
 | `spindle_fan_on` / `spindle_fan_off` | `percent`（20~100） | 主轴风扇（M811/M812） |
 | `vacuum_on` / `vacuum_off` | `percent`（0~100） | 内置集尘/电源风扇（M801/M802） |
 | `light_on` / `light_off` / `air_blow_on` / `air_blow_off` / `beep_on` / `beep_off` | 无 | 照明（M821/M822）/ 吹气（M7/M9）/ 蜂鸣器（M861/M862，固件 1.0.9 未实现） |
@@ -1081,7 +1086,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `playing_file` | 无 | 当前加工文件路径与 MD5（0xB7，固件 1.0.9 未实现） |
 | `download_file` / `upload_file` | `path`、`local_path` | 文件传输（0xB1~0xB6，MD5 握手、序号从 1 起，出错发取消帧） |
 | `discover` | `timeout_ms` 可选 | 监听 UDP 3333 广播发现设备 |
-| `raw` | `command` | 透传任意文本指令 |
+| `raw` | `command`、可选 `include_info`（G/M 代码把终帧前的信息行与 ok 一并返回）、`timeout_ms` | 透传任意文本指令 |
 
 ### 工厂和目录
 
@@ -1738,7 +1743,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 三种编辑模式共享同一份草稿（互斥挂载，任一时刻只渲染一个；默认跟随流程格式：步骤式进列表、控制流进大纲）：
 
-- **步骤列表**（`flow/StepListEditor.vue`，步骤式 v1 的默认模式；v2 也可手动切过来）：每一步一张可折叠卡片——默认只显示摘要（圆形序号、名称、动作数），点开就地编辑字段、通讯项与动作；行内 ↑↓ / 删除，「展开全部 / 收起全部」一次控制。v2 控制流在列表里只列**顶层节点**：测试项照常展开编辑，条件/并行/循环/子任务显示类型与摘要、点击切到大纲继续编辑（结构编辑仍在树里做）。**长流程性能**：动作默认只渲染一行摘要（`flow/actionText.ts` 的 `actionSummary`），点开某个动作才创建 `ActionFields` 编辑表单（同一时刻只渲染一个）；「展开全部」按帧分批展开（每帧 4 步）；步骤卡片用 `v-memo`（只有变化的行重渲染）与 `content-visibility: auto`（屏幕外卡片跳过布局）。实测 63 步 / 664 动作：字段输入同步处理 0–0.7ms、滚动 16.5ms/帧无长任务、展开全部 ~190ms 逐步铺开。编辑走 `model.ts` 的 `moveStep` / `removeStep` / `insertActionAt` / `removeAction`（不可变更新，保持 v1）。步骤卡片之间和动作之间有细插入线（悬停相邻卡片时出现 `＋`）：点步骤插入线在该位置插入测试项，点动作插入线选择类型后在该位置插入动作；步骤行还有 `⧉` 复制节点（v2 容器连分支一起递归复制并重生成 ID），动作行有 `⧉` 复制动作。类型选择统一走 `TypeAdder` 的一次点击浮层菜单。
+- **步骤列表**（`flow/StepListEditor.vue`，步骤式 v1 的默认模式；v2 也可手动切过来）：每一步一张可折叠卡片——默认只显示摘要（圆形序号、名称、动作数），点开就地编辑字段、通讯项与动作；行内 ↑↓ / 删除，「展开全部 / 收起全部」一次控制。v2 控制流在列表里只列**顶层节点**：测试项照常展开编辑，条件/并行/循环/子任务显示类型与摘要、点击切到大纲继续编辑（结构编辑仍在树里做）。列表工具行「＋ 添加节点」菜单（`TypeAdder` 五类节点）与每条步骤插入线的 `＋`（测试项）/ `▾`（任意节点类型）都能插入**并行执行**、条件、循环、子任务；`model.ts` 的 `prepareNodeForInsert` 统一处理“v1 引入控制节点自动升级 v2 / 首个 subflow 补示例子任务”，列表与大纲共用。**长流程性能**：动作默认只渲染一行摘要（`flow/actionText.ts` 的 `actionSummary`），点开某个动作才创建 `ActionFields` 编辑表单（同一时刻只渲染一个）；「展开全部」按帧分批展开（每帧 4 步）；步骤卡片用 `v-memo`（只有变化的行重渲染）与 `content-visibility: auto`（屏幕外卡片跳过布局）。实测 63 步 / 664 动作：字段输入同步处理 0–0.7ms、滚动 16.5ms/帧无长任务、展开全部 ~190ms 逐步铺开。编辑走 `model.ts` 的 `moveStep` / `removeStep` / `insertActionAt` / `removeAction`（不可变更新，保持 v1）。步骤卡片之间和动作之间有细插入线（悬停相邻卡片时出现 `＋` / `▾`）：插入线可选择节点/动作类型，在任意位置插入；步骤行还有 `⧉` 复制节点（v2 容器连分支一起递归复制并重生成 ID），动作行有 `⧉` 复制动作。类型选择统一走 `TypeAdder` 的一次点击浮层菜单。
 - 大纲树（`flow/OutlineEditor.vue`）：递归流程树（test/condition/parallel/loop/subflow，`flow/types.ts`、`flow/model.ts` 提供类型与不可变路径更新）渲染为可折叠缩进大纲——按折叠状态把树摊平成可见行数组（纯遍历零拷贝）。行样式是**无边框列表**：行首一个小色点表示类型（测试项不再逐行重复“测试项”字样，控制节点另有文字标签），接着是名称，右侧是摘要（协议·通讯项·动作数 / 条件表达式与分支计数 / 并行路数 / 循环模式）；行内 ↑↓ / 复制 / 删除只在 hover 或选中时出现。工具行有「＋ 添加节点」下拉菜单（五种节点各带一句用途说明）、「展开全部 / 收起全部」与子任务管理（主流程/子任务切换、新建、删除带 `findSubflowReferences` 引用检查）。交互：点行选中 → 右侧详情面板（`flow/Inspector.vue`，条件/并行/循环/子任务的专用表单都在这里）；行内 ↑↓ 同层移动、复制（测试项）、删除；HTML5 拖拽排序，拖到组头（TRUE/FALSE/分支/循环体）追加进组、拖到容器行进第一个子组、拖到叶子行插到其后（`model.ts` 的 `moveNode` 带自包含校验，并修正“删除后目标路径下标前移”——只在目标序列与被删节点的父序列同级时才减）。条件的 TRUE/FALSE、并行分支、循环体渲染为组头行（文字 + 右侧淡线，不再是一整条深色块）。v1 草稿在大纲里呈现为编号步骤表，行首箭头展开该步骤的动作明细。
 - **插入 / 动作就地编辑 / 键盘 / 搜索**：大纲的每个序列边界（根、TRUE/FALSE、各并行分支、循环体、子任务）都有 4px 细插入线，悬停相邻行时浮出 `＋`（直接插入测试项）和 `▾`（打开节点类型菜单）；插入线也是拖放目标，把行拖到插入线上可精确落到该位置。测试项行首箭头展开动作后，点动作行就在行下方展开 `ActionFields`（同一时刻只渲染一个表单），动作行有复制 / 删除 / 上下移，动作前和末尾有插入线，可在任意位置插入动作。`flow/Inspector.vue` 的动作区同样默认全部收起（点标题展开一个）、卡片之间有插入线、提供复制动作。键盘：`Enter` 在选中节点下方插入测试项（新节点直接进入就地改名），`Ctrl+Enter` 插入到选中容器的第一个子组，`Ctrl+D` 复制节点，`Delete` 删除并选中下一个，`Alt+↑/↓` 同层移动（移动后选中跟着节点走，可连续按），`↑/↓` 切换选中，`F2` / 双击名称就地重命名（Enter 提交 / Esc 取消），`Ctrl+Z` / `Ctrl+Shift+Z` 撤销重做，`Esc` 取消选择；输入框、弹窗（`modalStack`）或类型菜单打开时不接管按键。工具行搜索框按节点名称、动作内容、条件/子任务引用匹配，结果浮层点选后展开祖先后滚动定位（`Enter` 选第一条、`Esc` 清空）。`flow/TypeAdder.vue` 从“原生 select + 按钮”改为 Teleport 到 body 的 fixed 浮层菜单（一次点击添加、底部自动上翻、点外部/Esc/滚动关闭），节点类型与动作类型共用。
 - v1 步骤列表：步骤式流程在大纲里按**编号步骤表**呈现（圆形序号 01/02… + 名称 + 协议与动作数摘要），行首箭头就地展开这条步骤的**动作明细**（动作类型 + 关键参数；点动作行就地展开 `ActionFields` 编辑）；「展开全部 / 收起全部」一次控制所有步骤的动作明细——这是 v1 的可折叠部分（线性流程没有容器节点）。v2 大纲里的测试项行为一致（行首箭头展开动作明细），「展开全部 / 收起全部」同时作用于容器节点和测试项。折叠 / 动作展开状态放在模块作用域的 `flow/outlineState.ts`，大纲与 JSON 互斥挂载再切回来不丢失，换流程（`flowKey` 变化）时复位。

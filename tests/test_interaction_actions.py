@@ -18,7 +18,8 @@ from testsystem import executor as executor_module
 from testsystem.aging import AgingError, extract_steps
 from testsystem.compiler import ScriptValidationError, compile_script
 from testsystem.database import Database
-from testsystem.protocols import SimulatorProtocol
+from testsystem.executor import StepFailure
+from testsystem.protocols import ProtocolError, SimulatorProtocol
 
 
 def login(client: TestClient, username: str, password: str) -> None:
@@ -778,6 +779,171 @@ def test_parallel_branches_each_get_their_own_popup(admin: TestClient) -> None:
     assert respond(admin, run["id"], popups["input_b"], "input", 22).status_code == 200
     run = wait_run_finished(admin, run["id"])
     assert run["status"] == "PASS", [(item["name"], item["message"]) for item in run["items"]]
+
+
+def test_retry_attempt_does_not_leak_previous_failure_values(admin: TestClient, monkeypatch) -> None:
+    """自动重试：第一次断言失败的 actual/expected/assertions 不能残留到第二次协议失败的记录里。"""
+    definition = v1_script([
+        step("flaky", "重试项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}], retries=1),
+    ])
+    script_id = create_script(admin, definition)
+    calls = {"n": 0}
+
+    def fake_execute_actions(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise StepFailure(
+                "第一次断言失败", actual="A", expected="B",
+                assertions=[{"actual": "A", "operator": "equals", "expected": "B", "passed": False}],
+            )
+        raise ProtocolError("第二次通讯失败")
+
+    monkeypatch.setattr(app_module.executor, "_execute_actions", fake_execute_actions)
+    run = start_run(admin, script_id, "SN-INTER-STALE-1")
+    run = wait_run_finished(admin, run["id"])
+    item = run["items"][0]
+    assert run["status"] == "FAIL" and item["attempts"] == 2
+    assert item["actual"] == "" and item["expected"] == "" and item["assertions"] == []
+    assert "第二次通讯失败" in item["message"]
+
+
+def test_v2_retry_attempt_does_not_leak_previous_failure_values(admin: TestClient, monkeypatch) -> None:
+    definition = {
+        "schema_version": 2,
+        "name": "控制流重试失败详情",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [{**v2_test("flaky", "重试项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]), "retries": 1}],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    calls = {"n": 0}
+
+    def fake_execute_actions(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise StepFailure(
+                "第一次断言失败", actual="A", expected="B",
+                assertions=[{"actual": "A", "operator": "equals", "expected": "B", "passed": False}],
+            )
+        raise ProtocolError("第二次通讯失败")
+
+    monkeypatch.setattr(app_module.executor, "_execute_actions", fake_execute_actions)
+    run = start_run(admin, script_id, "SN-INTER-STALE-2")
+    run = wait_run_finished(admin, run["id"])
+    item = run["items"][0]
+    assert run["status"] == "FAIL" and item["attempts"] == 2
+    assert item["actual"] == "" and item["expected"] == "" and item["assertions"] == []
+    assert "第二次通讯失败" in item["message"]
+
+
+def test_v2_retry_ask_prompts_operator_after_failure(admin: TestClient) -> None:
+    """v2 控制流测试项同样支持「失败后询问是否重测」：重测不限次数、不重测走失败策略。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流失败重测",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [
+            {
+                **v2_test("check", "结果断言", [
+                    {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+                ]),
+                "on_fail": "continue",
+                "retry_ask": True,
+                "retries": 3,
+            },
+            v2_test("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-V2-RA")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "retry_ask" and popup["item_path"].endswith("check")
+    assert "一定会挂" in popup["message"]
+    # 第一次：重测 → 再次失败 → 再次询问
+    assert respond(admin, run["id"], popup, "retry_ask").status_code == 200
+    run = wait_for_next_interaction(admin, run["id"], popup["id"])
+    second = next(item for item in run["interactions"] if item["id"] != popup["id"])
+    assert second["kind"] == "retry_ask"
+    # 第二次：不重测 → 按失败收场，on_fail=continue 后续项照常执行
+    assert respond(admin, run["id"], second, "skip").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    check = next(item for item in run["items"] if item["node_id"] == "check")
+    assert check["status"] == "FAIL" and check["attempts"] == 2 and "一定会挂" in (check["message"] or "")
+    after = next(item for item in run["items"] if item["node_id"] == "after")
+    assert after["status"] == "PASS"
+
+
+def test_v2_operator_retry_reruns_item_from_start(admin: TestClient) -> None:
+    """v2 控制流里弹窗点「重新测试此测试项」：整项从头重跑并保留重测痕迹（此前会异常终止运行）。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流人工重测",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [
+            v2_test("light", "指示灯与蜂鸣器", [
+                {"type": "send", "data": "AT+LED=RED,BUZZ=ON"},
+                {"type": "confirm", "message": "红灯已亮、蜂鸣器已响，请确认后继续"},
+            ]),
+            v2_test("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-V2-RT")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["item_path"].endswith("/light")
+    assert respond(admin, run["id"], popup, "retry").status_code == 200
+    run = wait_for_next_interaction(admin, run["id"], popup["id"])
+    new_popup = next(item for item in run["interactions"] if item["id"] != popup["id"])
+    assert new_popup["kind"] == "confirm" and new_popup["item_path"].endswith("/light")
+    assert respond(admin, run["id"], new_popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", [(item["name"], item["message"]) for item in run["items"]]
+    light = next(item for item in run["items"] if item["node_id"] == "light")
+    assert light["attempts"] == 2
+    assert [entry["label"] for entry in light["prints"]] == ["人工确认·重测", "人工确认"]
+    assert next(item for item in run["items"] if item["node_id"] == "after")["status"] == "PASS"
+
+
+def test_parallel_abort_interrupts_sibling_long_sleep(admin: TestClient) -> None:
+    """并行分支一处终止：兄弟分支的长 sleep 不必睡完，在分段边界立即退出。"""
+    definition = {
+        "schema_version": 2,
+        "name": "并行终止打断兄弟分支",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [{
+            "type": "parallel", "id": "par", "name": "并行确认", "max_workers": 2, "on_fail": "stop",
+            "branches": [
+                {"id": "branch_fast", "name": "快分支", "steps": [v2_test("quick", "快分支确认", [
+                    {"type": "confirm", "message": "请确认 A"},
+                ])]},
+                {"id": "branch_sleep", "name": "长等待分支", "steps": [v2_test("slow", "长等待测试", [
+                    {"type": "sleep", "duration_ms": 30000},
+                    {"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"},
+                ])]},
+            ],
+        }],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-0103")
+    run = wait_for_interaction(admin, run["id"])
+    popup = next(item for item in run["interactions"] if item["item_path"].endswith("/quick"))
+    started = time.monotonic()
+    assert respond(admin, run["id"], popup, "abort").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert time.monotonic() - started < 5, "兄弟分支没有及时退出"
+    assert run["status"] == "FAIL" and run["error"] == "操作员终止了测试"
+    slow = next(item for item in run["items"] if item["node_id"] == "slow")
+    assert slow["status"] == "FAIL" and slow["message"] == "操作员终止测试（人工确认/输入弹窗）"
 
 
 # ---------- 摄像头实时画面 ----------

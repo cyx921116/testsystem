@@ -111,6 +111,7 @@ export const actionLabels: Record<string, string> = {
   execute: "设备操作",
   read_signals: "读取设备信号",
   set: "设置变量",
+  calc: "计算表达式",
   extract: "文本提数",
   assert: "结果断言",
   sleep: "延时等待",

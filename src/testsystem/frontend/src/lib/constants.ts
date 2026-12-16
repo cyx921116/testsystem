@@ -66,7 +66,7 @@ export const receiveModeLabels: Record<string, string> = {
 /** 动作类型 → 中文名。 */
 export const actionLabels: Record<string, string> = {
   request: "发送并等待响应", send: "仅发送", receive: "等待接收", execute: "设备操作",
-  read_signals: "读取设备信号", set: "设置变量", extract: "文本提数", assert: "结果断言",
+  read_signals: "读取设备信号", set: "设置变量", calc: "计算表达式", extract: "文本提数", assert: "结果断言",
   sleep: "延时等待", flash: "固件烧录", print: "打印变量",
   confirm: "人工确认（弹窗）", input: "人工输入数值（弹窗）", camera_view: "摄像头实时画面（弹窗）",
   ble_provision: "蓝牙配网",
@@ -75,7 +75,7 @@ export const actionLabels: Record<string, string> = {
 /** 动作类型 → 节点角标缩写。 */
 export const actionSymbols: Record<string, string> = {
   request: "REQ", send: "TX", receive: "RX", execute: "EXE", read_signals: "SIG",
-  set: "SET", extract: "RE", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
+  set: "SET", calc: "CALC", extract: "RE", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
   confirm: "ACK", input: "IN", camera_view: "CAM", ble_provision: "BLE",
 };
 
@@ -123,6 +123,9 @@ export const carveraOperations: Record<string, string> = {
   reset: "重启 MCU",
   home: "归零",
   jog: "点动轴",
+  move: "相对移动并等待到位",
+  wait_for: "等待设备条件（轮询）",
+  wait_motion: "等待运动停止",
   set_work_position: "设置轴工作坐标",
   set_work_origin: "设置工作原点",
   probe_work_origin: "XYZ 探测工作原点",
@@ -138,10 +141,12 @@ export const carveraOperations: Record<string, string> = {
   set_laser_power: "设置激光输出比率",
   probe_pair: "无线探针配对",
   probe_laser_on: "无线探针激光输出",
+  probe_address: "无线探针地址（M470 / get wp 回读校验）",
   set_feed_override: "设置进给倍率",
   set_spindle_override: "设置转速倍率",
   set_aux_mode: "自动功能开关（集尘/吹气/清理/静电）",
   spindle_on: "打开主轴",
+  spindle_speed: "设置主轴转速并等待稳定（固件反馈）",
   spindle_off: "关闭主轴",
   spindle_fan_on: "打开主轴风扇",
   spindle_fan_off: "关闭主轴风扇",
@@ -218,6 +223,41 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "local_path", label: "本地 G 代码（可选，选择后先上传到设备）", localPicker: "open" },
   ],
   jog: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "distance", label: "步长（带符号，非 0）", number: true }],
+  move: [
+    { key: "axis", label: "轴", options: carveraAxisOptions },
+    { key: "distance", label: "相对距离（带符号，非 0）", number: true },
+    { key: "feed", label: "进给 F（留空为 G0 快速移动）", number: true },
+    { key: "timeout_ms", label: "超时 ms（等待回 ok 并到位）", number: true },
+    { key: "poll_ms", label: "轮询间隔 ms（默认 100）", number: true },
+    { key: "tolerance", label: "到位容差（默认 0.2）", number: true },
+  ],
+  wait_for: [
+    { key: "source", label: "数据来源", options: [
+      { value: "status", label: "状态查询（?）" },
+      { value: "diagnose", label: "诊断查询（diagnose）" },
+    ] },
+    { key: "path", label: "字段路径（如 state、spindle.current、probe.probe）" },
+    { key: "operator", label: "比较方式", options: [
+      { value: "equals", label: "等于" }, { value: "not_equals", label: "不等于" },
+      { value: "contains", label: "包含" }, { value: "not_contains", label: "不包含" },
+      { value: "gt", label: "大于" }, { value: "gte", label: "大于等于" },
+      { value: "lt", label: "小于" }, { value: "lte", label: "小于等于" },
+      { value: "between", label: "数值区间" }, { value: "truthy", label: "为真" }, { value: "exists", label: "存在且非空" },
+    ] },
+    { key: "expected", label: "期望值（数字 / 文本；区间写 [下限, 上限]）" },
+    { key: "timeout_ms", label: "超时 ms", number: true },
+    { key: "poll_ms", label: "轮询间隔 ms（默认 100）", number: true },
+  ],
+  wait_motion: [
+    { key: "timeout_ms", label: "超时 ms", number: true },
+    { key: "settle_ms", label: "先等待运动开始 ms（默认 250）", number: true },
+    { key: "poll_ms", label: "轮询间隔 ms（默认 100）", number: true },
+    { key: "tolerance", label: "位置稳定容差（默认 0.01）", number: true },
+  ],
+  probe_address: [
+    { key: "address", label: "探针地址（1~99999，固件按 16 位截断；留空仅回读）", number: true },
+    { key: "timeout_ms", label: "超时 ms（默认 5000）", number: true },
+  ],
   set_work_position: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "value", label: "工作坐标值", number: true }],
   set_work_origin: [{ key: "x", label: "工作原点 X", number: true }, { key: "y", label: "工作原点 Y", number: true }],
   probe_work_origin: [{ key: "probe_height", label: "Probe Height", number: true }, { key: "tool_diameter", label: "Tool Diameter", number: true }],
@@ -236,6 +276,14 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   set_tool_number: [{ key: "tool", label: "刀具号（0~1000）", number: true }],
   set_laser_power: [{ key: "percent", label: "激光输出比率 %（10~100）", number: true }],
   spindle_on: [{ key: "rpm", label: "主轴转速（0~15000）", number: true }],
+  spindle_speed: [
+    { key: "rpm", label: "目标转速（0~30000）", number: true },
+    { key: "expected", label: "稳定后允许范围（留空按 ±5%；如 [22800, 26200]）" },
+    { key: "tolerance", label: "抖动容差（连续样本极差，留空按目标 2%）", number: true },
+    { key: "samples", label: "连续稳定样本数（默认 3）", number: true },
+    { key: "poll_ms", label: "轮询间隔 ms（默认 500）", number: true },
+    { key: "timeout_ms", label: "超时 ms（默认 60000）", number: true },
+  ],
   spindle_fan_on: [{ key: "percent", label: "风扇功率 %（20~100）", number: true }],
   vacuum_on: [{ key: "percent", label: "集尘功率 %（0~100）", number: true }],
   ext_out_on: [{ key: "percent", label: "外部输出功率 %（0~100）", number: true }],
@@ -278,7 +326,11 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径", localPicker: "save" }],
   upload_file: [{ key: "local_path", label: "本地文件路径", localPicker: "open" }, { key: "path", label: "设备保存路径" }],
   discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }],
-  raw: [{ key: "command", label: "原始指令文本" }],
+  raw: [
+    { key: "command", label: "原始指令文本" },
+    { key: "include_info", label: "返回固件信息行（G/M 代码提示行与终帧一并返回）", bool: true },
+    { key: "timeout_ms", label: "超时 ms（默认通讯项配置）", number: true },
+  ],
 };
 
 /** 手动控制页的指令分组（覆盖 carveraOperations 全部规约指令）。 */
