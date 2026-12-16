@@ -79,6 +79,11 @@ class RunAborted(RuntimeError):
     """操作员在人工确认/输入弹窗点了“终止测试”：整个运行按失败收尾。"""
 
 
+class OperatorRetry(RuntimeError):
+    """操作员在人工确认/输入弹窗点了“重新测试此测试项”：当前尝试按失败收场，
+    测试项从第一个动作重新执行（不受自动重试次数预算限制，由人判断何时成功）。"""
+
+
 class _Interaction:
     """一次人工交互（人工确认/人工输入）的待处理状态。
 
@@ -705,6 +710,9 @@ class TestExecutor:
                 return "busy", "该交互已受理，请等待执行"
             if action == "abort":
                 interaction.command = ("abort", None)
+            elif action == "retry":
+                # 重新测试此测试项：当前尝试按失败收场，执行线程在动作边界抛 OperatorRetry 重跑整项
+                interaction.command = ("retry", None)
             elif action == interaction.request["kind"]:
                 if action == "input":
                     # bool 是 int 的子类要显式排除；NaN 与两头范围比较都是 False，会绕过 min/max，必须显式拒绝
@@ -817,6 +825,12 @@ class TestExecutor:
                 # 一处终止全部终止：并行分支里的其他弹窗也被唤醒，运行不再卡在等待上
                 self._abort_interactions(run_id, except_id=interaction_id)
                 raise RunAborted("操作员终止了测试")
+            if verb == "retry":
+                # 重新测试此测试项：当前尝试按失败收场（打印留痕），整项从第一个动作重跑
+                if prints is not None:
+                    label = "人工确认" if kind == "confirm" else ("摄像头画面" if kind == "camera_view" else "人工输入")
+                    prints.append({"label": f"{label}·重测", "value": request["message"][:64], "attempt": attempt})
+                raise OperatorRetry("操作员要求重新测试此测试项")
             if kind in {"confirm", "camera_view"}:
                 if prints is not None:
                     label = "人工确认" if kind == "confirm" else "摄像头画面"
@@ -1612,7 +1626,9 @@ class TestExecutor:
             timing = {"paused_ms": 0}
             max_attempts = int(step["retries"]) + 1
             attempts = 0
-            for attempt in range(1, max_attempts + 1):
+            attempt = 0
+            while True:
+                attempt += 1
                 attempts = attempt
                 try:
                     actual, expected, assertions = self._execute_actions(
@@ -1622,6 +1638,14 @@ class TestExecutor:
                     final_status = "PASS"
                     final_message = "测试通过"
                     break
+                except OperatorRetry:
+                    # 操作员在弹窗点了「重新测试此测试项」：当前尝试按失败收场，整项从头重跑。
+                    # 不占自动重试预算（由人判断何时成功），重测次数随 attempts 落库可追溯
+                    final_message = f"第 {attempt} 次人工确认失败，重新测试"
+                    self.db.execute(
+                        "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
+                        (final_message, run_id, step["id"]),
+                    )
                 except (StepFailure, ProtocolError, OSError, ValueError) as exc:
                     if isinstance(exc, StepFailure):
                         actual = exc.actual
@@ -1633,6 +1657,8 @@ class TestExecutor:
                             "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
                             (f"第 {attempt} 次失败，正在重试", run_id, step["id"]),
                         )
+                    else:
+                        break  # 自动重试预算用完：按最后一次失败落库
             duration = round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"])
             self.db.execute(
                 "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "

@@ -90,7 +90,7 @@ const remainingText = computed(() => {
   return `剩余 ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}，超时未操作本测试项按失败处理`;
 });
 
-async function submit(action: "confirm" | "input" | "abort") {
+async function submit(action: "confirm" | "input" | "abort" | "retry") {
   const current = interaction.value;
   if (!current || submitting.value) return;
   let value: number | undefined;
@@ -123,6 +123,16 @@ async function submit(action: "confirm" | "input" | "abort") {
       danger: true,
     });
     // 确认框开着的那几秒里，这个弹窗可能已经被处理（超时、别处点了确认）：不再对它发终止
+    if (!ok || interaction.value?.id !== current.id) return;
+  }
+  if (action === "retry") {
+    // 重新测试此测试项：本次尝试按失败收场、整项从头重跑（弹窗会再次弹出），二次确认防手滑
+    const ok = await confirmDialog({
+      title: "重新测试此测试项",
+      message: "确定本项人工确认失败并重新测试吗？当前尝试按失败记录，测试将从本项的第一个动作重新开始。",
+      confirmLabel: "重新测试",
+      danger: true,
+    });
     if (!ok || interaction.value?.id !== current.id) return;
   }
   submitting.value = true;
@@ -179,6 +189,9 @@ async function submit(action: "confirm" | "input" | "abort") {
 
     <template #footer>
       <div class="left">
+        <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting" @click="submit('retry')"
+          title="本次尝试按失败记录，从本测试项的第一个动作重新执行"
+        >重新测试此测试项</button>
         <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting" @click="submit('abort')">终止测试</button>
       </div>
       <button v-if="isInput" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('input')">

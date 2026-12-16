@@ -145,6 +145,63 @@ def respond(client: TestClient, run_id: str, interaction: dict, action: str, val
     )
 
 
+# ---------- 重新测试此测试项 ----------
+
+
+def test_retry_action_reruns_item_from_start(admin: TestClient) -> None:
+    """弹窗点「重新测试此测试项」：当前尝试按失败收场，整项从第一个动作重跑
+    （动作重发、弹窗重新弹出），重测不受自动重试预算限制，次数进 attempts 可追溯。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯与蜂鸣器", [
+            {"type": "send", "data": "AT+LED=RED,BUZZ=ON"},
+            {"type": "confirm", "message": "红灯已亮、蜂鸣器已响，请确认后继续"},
+        ]),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-RETRY")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["item_path"] == "light"
+    # 第一次：操作员判定失败，点「重新测试此测试项」
+    retried = respond(admin, run["id"], popup, "retry")
+    assert retried.status_code == 200, retried.text
+    # 整项从头重跑：send 重发后 confirm 重新弹窗（新交互 id，同一测试项，仍在 RUNNING）
+    rerun = wait_for_interaction(admin, run["id"])
+    assert len(rerun["interactions"]) == 1
+    new_popup = rerun["interactions"][0]
+    assert new_popup["id"] != popup["id"] and new_popup["kind"] == "confirm"
+    assert new_popup["item_path"] == "light"
+    light_running = next(item for item in rerun["items"] if item["item_id"] == "light")
+    assert light_running["status"] == "RUNNING"
+    # 第二次确认通过：重测成功整项 PASS，尝试次数与重测留痕可追溯
+    confirmed = respond(admin, run["id"], rerun["interactions"][0], "confirm")
+    assert confirmed.status_code == 200, confirmed.text
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS"
+    assert run["items"][1]["status"] == "PASS"
+    light = run["items"][0]
+    assert light["status"] == "PASS" and light["attempts"] == 2
+    labels = [entry["label"] for entry in light["prints"]]
+    assert labels == ["人工确认·重测", "人工确认"]
+
+
+def test_retry_then_timeout_fails_item(admin: TestClient) -> None:
+    """重测后的弹窗超时仍按失败落库：重测不改变超时与判定语义。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认", "timeout_ms": 300}]),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-RETRY-2")
+    run = wait_for_interaction(admin, run["id"])
+    assert respond(admin, run["id"], run["interactions"][0], "retry").status_code == 200
+    # 重测后的弹窗无人操作：超时判失败（retries=0，一次失败即落库）
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    light = run["items"][0]
+    assert light["status"] == "FAIL"
+    assert light["attempts"] == 2 and "超时" in (light["message"] or "")
+
+
 # ---------- 编译校验 ----------
 
 
