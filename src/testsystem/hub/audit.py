@@ -26,7 +26,7 @@ AUDIT_KEEP_DAYS = 365
 #: 写请求里不经过中间件记录的路径：登录由登录接口自己记（带成功与失败）；退出登录不算操作
 SKIPPED_PATHS = frozenset({"/api/auth/login", "/api/auth/logout"})
 #: 不记的只读型 POST：编译校验、解析导入表格是编辑过程中反复点的，记进来只会把日志刷满
-SKIPPED_READONLY = frozenset({"/api/scripts/validate", "/api/scripts/import-table"})
+SKIPPED_READONLY = frozenset({"/api/scripts/validate", "/api/scripts/import-table", "/api/scripts/export-table"})
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 #: 最多缓存的响应体字节数：只为摘个名称，大响应（文件下载）不缓存
 RESPONSE_CAPTURE_LIMIT = 16 * 1024

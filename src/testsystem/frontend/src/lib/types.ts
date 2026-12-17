@@ -224,10 +224,13 @@ export interface TestRun {
 export interface RunInteraction {
   id: string;
   run_id: string;
-  /** retry_ask：测试项勾了「失败后询问是否重测」，断言/执行失败后弹窗让操作员决定重测与否 */
-  kind: "confirm" | "input" | "camera_view" | "retry_ask";
+  /** retry_ask：测试项勾了「失败后询问是否重测」，断言/执行失败后弹窗让操作员决定重测与否；
+   *  continue_ask：测试项 on_fail=stop 且生产执行台开启失败询问，失败后弹窗让操作员决定是否继续后续测试 */
+  kind: "confirm" | "input" | "camera_view" | "retry_ask" | "continue_ask";
   message: string;
   item_path: string;
+  /** 失败询问弹窗（retry_ask / continue_ask）才有：本测试项配置的失败策略，用于按钮文案 */
+  on_fail?: "stop" | "continue";
   unit?: string;
   min?: number | null;
   max?: number | null;
@@ -240,7 +243,7 @@ export interface RunInteraction {
   port?: number;
   /** 人工确认 / 输入 / 重测询问弹窗期间：Carvera 设备诊断状态快照（等待时定时刷新，供人工判断状态） */
   diagnostics?: DiagnosticSnapshot | null;
-  /** 测试项编辑时选中的诊断参数 key 列表；没有配置时不带该字段（弹窗显示全部） */
+  /** 测试项编辑时勾选的诊断参数 key 列表；未勾选时不带该字段且不下发 diagnostics（弹窗不显示诊断区） */
   diagnostics_params?: string[];
   created_at: string;
 }

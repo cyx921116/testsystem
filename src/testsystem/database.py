@@ -159,6 +159,7 @@ CREATE TABLE IF NOT EXISTS test_runs (
     current_item TEXT,
     error TEXT,
     debug INTEGER NOT NULL DEFAULT 0,
+    ask_on_fail INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     finished_at TEXT,
     FOREIGN KEY(sn) REFERENCES products(sn),
@@ -853,6 +854,11 @@ class Database:
             }
             if "debug" not in run_columns:
                 connection.execute("ALTER TABLE test_runs ADD COLUMN debug INTEGER NOT NULL DEFAULT 0")
+            # test_runs 补 ask_on_fail 列：生产执行台发起的运行在失败时弹窗询问是否继续后续测试
+            if "ask_on_fail" not in run_columns:
+                connection.execute(
+                    "ALTER TABLE test_runs ADD COLUMN ask_on_fail INTEGER NOT NULL DEFAULT 0"
+                )
             # flash_jobs 为烧录台“串口只在提交时选”补 config_json 列：手动任务的连接参数
             # 随任务保存，通道配置本身不再绑定串口（老任务该列为空，仍按通道名解析）
             job_columns = {

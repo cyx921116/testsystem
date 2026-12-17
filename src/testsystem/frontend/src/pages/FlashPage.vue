@@ -40,8 +40,11 @@ const guideOpen = ref(false);
 const rows = reactive<JobRow[]>([emptyRow()]);
 /** 正在提交的行下标（各行互不影响：一行在提交，其他行照样能点烧录）。 */
 const submittingRows = ref<number[]>([]);
-/** 每个工位最近一次提交的任务 ID：卡片内进度/结果按它绑定（不持久化，刷新页面后任务进「其他进行中」）。 */
+/** 每个工位绑定的任务 ID：卡片内进度/结果按它绑定，随工作台状态持久化；
+ *  切到别的页面再回来（或刷新页面）仍回到原工位卡片，不会掉到页面底部的「其他进行中任务」。 */
 const rowJobIds = ref<(number | null)[]>([null]);
+/** 切页/刷新后恢复绑定的任务：首次刷新时静默接管已完成的结果，不重复弹成功/失败提示。 */
+const restoredJobIds = new Set<number>();
 /** 工位卡片里的「烧录信息」（连接 / 固件）是否展开；默认收起，让底部进度条成为主角。 */
 const infoOpen = ref<boolean[]>([]);
 const lastStatusByJob = new Map<number, string>();
@@ -69,14 +72,52 @@ function setRowSubmitting(index: number, value: boolean): void {
 const BENCH_STATE_API = "/api/flash-bench";
 /** 浏览器本地缓存（离线兜底 / 首次迁移用），服务端不可用时仍能回填。 */
 const ROWS_MEMORY_KEY = "pilot.flash.rows";
+const JOBS_MEMORY_KEY = "pilot.flash.rowJobIds";
 let benchStateLoaded = false;
 let benchSaveTimer: number | null = null;
+
+interface BenchStateSnapshot {
+  rows: JobRow[];
+  rowJobIds: unknown;
+}
 
 function saveRowsMemory() {
   try {
     window.localStorage.setItem(ROWS_MEMORY_KEY, JSON.stringify(rows));
   } catch {
     /* 存不进去就算了 */
+  }
+}
+
+/** 工位绑定任务 ID 统一收成合法正整数或 null（服务端/旧缓存/异常数据都安全回退为空闲）。 */
+function normalizeJobIds(value: unknown, length: number): (number | null)[] {
+  const source = Array.isArray(value) ? value : [];
+  return Array.from({ length }, (_, index) => {
+    const id = source[index];
+    return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null;
+  });
+}
+
+function rowJobIdsPayload(): (number | null)[] {
+  return rowJobIds.value.map((id) => (
+    typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null
+  ));
+}
+
+function saveJobIdsMemory() {
+  try {
+    window.localStorage.setItem(JOBS_MEMORY_KEY, JSON.stringify(rowJobIdsPayload()));
+  } catch {
+    /* 存不进去就算了 */
+  }
+}
+
+function restoreJobIdsMemory(): unknown {
+  try {
+    const raw = window.localStorage.getItem(JOBS_MEMORY_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
   }
 }
 
@@ -93,17 +134,21 @@ function rowsPayload(): Record<string, any>[] {
   }));
 }
 
-function restoreRowsFromServer(state: unknown): JobRow[] | null {
-  const list = (state as { rows?: unknown } | null)?.rows;
+function restoreStateFromServer(state: unknown): BenchStateSnapshot | null {
+  const source = state as { rows?: unknown; row_job_ids?: unknown } | null;
+  const list = source?.rows;
   if (!Array.isArray(list) || !list.length) return null;
-  return list.map((row) => rowFromMemory(row));
+  return {
+    rows: list.map((row) => rowFromMemory(row)),
+    rowJobIds: source?.row_job_ids,
+  };
 }
 
 /** 读取服务端保存的烧录台状态；接口不可用（旧后端/离线）时返回 null 走本地缓存。 */
-async function loadRowsState(): Promise<JobRow[] | null> {
+async function loadRowsState(): Promise<BenchStateSnapshot | null> {
   try {
-    const state = await api<{ rows?: unknown[] }>(BENCH_STATE_API);
-    return restoreRowsFromServer(state);
+    const state = await api<{ rows?: unknown[]; row_job_ids?: unknown[] }>(BENCH_STATE_API);
+    return restoreStateFromServer(state);
   } catch {
     return null;
   }
@@ -115,7 +160,7 @@ async function persistRowsNow(keepalive = false): Promise<void> {
     benchSaveTimer = null;
   }
   if (!benchStateLoaded) return;
-  const body = { rows: rowsPayload() };
+  const body = { rows: rowsPayload(), row_job_ids: rowJobIdsPayload() };
   try {
     if (keepalive) {
       // 页面关闭/切走时用 keepalive，尽量不丢最后一次改动
@@ -144,7 +189,7 @@ function scheduleRowsPersist(): void {
 }
 
 function flushRowsOnHide(): void {
-  if (!benchStateLoaded || benchSaveTimer === null) return;
+  if (!benchStateLoaded) return;
   void persistRowsNow(true);
 }
 
@@ -175,13 +220,13 @@ function rowFromMemory(memory: any): JobRow {
   };
 }
 
-function restoreRowsMemory(): JobRow[] | null {
+function restoreMemoryState(): BenchStateSnapshot | null {
   try {
     const raw = window.localStorage.getItem(ROWS_MEMORY_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as any[];
     if (!Array.isArray(parsed) || !parsed.length) return null;
-    return parsed.map((row) => {
+    const rows = parsed.map((row) => {
       if (row.backend) return rowFromMemory(row);
       // 旧版记忆存的是通道名：按通道配置还原成“烧录方式 + 主参数”
       const profile = (data.flashProfiles?.profiles ?? []).find((entry) => entry.name === row.profile);
@@ -196,6 +241,7 @@ function restoreRowsMemory(): JobRow[] | null {
       }
       return rowFromMemory(row);
     });
+    return { rows, rowJobIds: restoreJobIdsMemory() };
   } catch {
     return null;
   }
@@ -687,15 +733,19 @@ onMounted(async () => {
   } catch (error) {
     toast((error as Error).message, "error");
   }
-  // 程序启动时优先恢复后端保存的上次状态（换浏览器/清缓存也不丢）；旧数据或服务端不可用时退回本地缓存
-  const serverRows = await loadRowsState();
-  const remembered = serverRows ?? restoreRowsMemory();
+  // 程序启动/切页返回时优先恢复后端保存的上次状态（换浏览器/清缓存也不丢）；旧数据或服务端不可用时退回本地缓存
+  const serverState = await loadRowsState();
+  const remembered = serverState ?? restoreMemoryState();
   if (remembered) {
-    rows.splice(0, rows.length, ...remembered);
+    rows.splice(0, rows.length, ...remembered.rows);
+    rowJobIds.value = normalizeJobIds(remembered.rowJobIds, remembered.rows.length);
   } else {
     rows.splice(0, rows.length, emptyRow());
+    rowJobIds.value = [null];
   }
-  rowJobIds.value = rows.map(() => null);
+  // 恢复出来的绑定任务交给首次刷新静默接管：进行中的继续在工位卡片显示进度，已完成的直接展示结果不重复弹提示
+  restoredJobIds.clear();
+  rowJobIds.value.forEach((id) => { if (id != null) restoredJobIds.add(id); });
   // 已配置好的工位默认收起连接/固件配置（把空间留给进度）；缺项的新工位保持展开，方便直接补全
   infoOpen.value = rows.map((row, index) => Boolean(rowValidationError(row, index)));
   // 后端目录加载后兜底：记忆里的后端不存在（比如驱动没装/版本变化）就换成第一个可用后端
@@ -714,6 +764,7 @@ onMounted(async () => {
   benchStateLoaded = true;
   // 首次加载（含从旧版本 localStorage 迁移、或后端兜底修正后的结果）回写一份，保证两端一致
   saveRowsMemory();
+  saveJobIdsMemory();
   void persistRowsNow();
   window.addEventListener("pagehide", flushRowsOnHide);
   await Promise.all([refresh(), loadRecords()]);
@@ -723,13 +774,18 @@ watch(rows, () => {
   saveRowsMemory();
   scheduleRowsPersist();
 }, { deep: true });
+watch(rowJobIds, () => {
+  saveJobIdsMemory();
+  scheduleRowsPersist();
+}, { deep: true });
 watch(recordQuery, saveRecordQuery, { deep: true });
 
 onUnmounted(() => {
   if (timer !== null) window.clearTimeout(timer);
   if (portTimer !== null) window.clearTimeout(portTimer);
   window.removeEventListener("pagehide", flushRowsOnHide);
-  if (benchSaveTimer !== null) void persistRowsNow(true);
+  // 切到其他页面时任务还在跑：把工位绑定的任务 ID 一起落库，回到烧录台还在原工位显示进度
+  if (benchStateLoaded) void persistRowsNow(true);
 });
 
 /** 轮询：有任务在跑 700ms 一查，空闲时放缓到 5s。
@@ -746,18 +802,28 @@ async function refresh() {
       const jobId = rowJobIds.value[index];
       if (jobId == null) return;
       const job = active.find((item) => item.id === jobId) || past.find((item) => item.id === jobId);
-      if (!job) return;
+      if (!job) {
+        // 绑定的任务已不在进行中/最近历史里（历史被清除或太久远）：解除绑定，让工位回到空闲
+        rowJobIds.value[index] = null;
+        lastStatusByJob.delete(jobId);
+        restoredJobIds.delete(jobId);
+        return;
+      }
       const previous = lastStatusByJob.get(job.id);
+      const restored = restoredJobIds.has(job.id);
       if (job.status === "OK" && previous !== "OK") {
         row.sn = "";
-        toast(`工位 ${index + 1} 烧录成功（${durationText(job.details?.duration_ms)}）—— SN 已清空，请扫码下一台`, "success");
-        focusSn(index);
+        if (!restored) {
+          toast(`工位 ${index + 1} 烧录成功（${durationText(job.details?.duration_ms)}）—— SN 已清空，请扫码下一台`, "success");
+          focusSn(index);
+        }
       } else if (job.status === "FAIL" && previous !== "FAIL") {
-        toast(`工位 ${index + 1} 烧录失败：${job.message || "详情见工位卡片"}`, "error");
+        if (!restored) toast(`工位 ${index + 1} 烧录失败：${job.message || "详情见工位卡片"}`, "error");
       } else if (job.status === "CANCELLED" && previous !== "CANCELLED") {
         rowJobIds.value[index] = null;
       }
       lastStatusByJob.set(job.id, job.status);
+      restoredJobIds.delete(job.id);
     });
     if (previousActive > 0 && active.length === 0) void loadRecords();
     previousActive = active.length;
@@ -830,6 +896,7 @@ async function flashRow(index: number) {
     if (job) {
       rowJobIds.value[index] = job.id;
       lastStatusByJob.set(job.id, job.status);
+      saveJobIdsMemory();
     }
     toast(`工位 ${index + 1} 已提交（任务 #${job?.id ?? "?"}）`, "success");
     // 保留行内选择（烧录方式/串口/固件/SN/槽位），重复烧同一工位不用重选

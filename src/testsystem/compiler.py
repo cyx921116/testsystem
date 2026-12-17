@@ -184,7 +184,7 @@ def _validate_diagnostic_params(step: dict[str, Any], path: str, errors: list[st
     """测试项的人工弹窗要显示的设备诊断参数（Carvera 的 status/diagnose 快照）。
 
     ``diagnostic_params`` 为诊断参数 key 数组（如 ``monitor:estop``、``info:rssi``）；
-    不填或空数组表示弹窗显示全部诊断参数（老流程行为不变）。重复项自动去重。
+    不填或空数组表示弹窗不显示设备诊断区、也不查询设备诊断；重复项自动去重。
     """
     value = step.get("diagnostic_params")
     if value is None:

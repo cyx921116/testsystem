@@ -340,7 +340,7 @@ function requestClose() {
     <!-- 第一步：选来源 -->
     <div v-if="mode === 'pick'" class="import-pick">
       <p class="import-hint">
-        流程文件来自流程库里的「下载」或「导出全部」，导入后与原流程完全一致；Excel 表格按模板一行一个测试项，导入后生成步骤式流程。
+        流程文件来自流程库里的「下载 JSON」或「导出全部」，导入后与原流程完全一致；Excel 表格按模板一行一个测试项（或使用流程编辑器里「导出 Excel」得到的表格），导入后生成步骤式（v1）流程。
       </p>
       <div class="import-sources">
         <button class="import-source" type="button" :disabled="busy" @click="pickFile('.json')">

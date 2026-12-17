@@ -826,8 +826,13 @@ class TestExecutor:
                 # 重新测试此测试项：当前尝试按失败收场，执行线程在动作边界抛 OperatorRetry 重跑整项
                 interaction.command = ("retry", None)
             elif action == "skip":
-                # 重测询问弹窗的「不重测」：失败按原样收场，测试继续
+                # 失败询问弹窗的「不重测 / 停止后续」：失败按原样收场，走测试项配置的 on_fail
                 interaction.command = ("skip", None)
+            elif action == "continue":
+                # 失败询问弹窗的「继续后续测试」：本项记失败，后续测试项照常执行（覆盖 on_fail=stop）
+                if interaction.request["kind"] not in {"retry_ask", "continue_ask"}:
+                    return "invalid", "操作类型与弹窗不符"
+                interaction.command = ("continue", None)
             elif action == interaction.request["kind"]:
                 if action == "input":
                     # bool 是 int 的子类要显式排除；NaN 与两头范围比较都是 False，会绕过 min/max，必须显式拒绝
@@ -879,10 +884,13 @@ class TestExecutor:
     ) -> Callable[[], dict[str, Any] | None] | None:
         """人工弹窗期间读取设备诊断状态的回调（Carvera 的 status + diagnose 快照）。
 
-        只对 Carvera 通讯项启用；其它协议返回 None（弹窗不显示诊断区）。读取失败只记进
-        快照的 error，不影响弹窗与测试流程。刷新由执行线程在等员工的空档里做，走的是本次
-        运行缓存的协议连接（与流程动作同一连接），不额外占用设备。
+        仅当测试项勾选了 `diagnostic_params` 且通讯项是 Carvera 时启用；没勾选则返回 None
+        （弹窗不显示设备诊断区，也不查询设备）。读取失败只记进快照的 error，不影响弹窗与
+        测试流程。刷新由执行线程在等员工的空档里做，走的是本次运行缓存的协议连接（与流程
+        动作同一连接），不额外占用设备。
         """
+        if not self._diagnostic_param_keys(step):
+            return None
         comm_name = str(step.get("comm") or step.get("protocol") or "")
         if not comm_name:
             return None
@@ -923,7 +931,7 @@ class TestExecutor:
 
     @staticmethod
     def _diagnostic_param_keys(step: dict[str, Any]) -> list[str]:
-        """测试项里配置的人工弹窗诊断参数（空列表 = 弹窗显示全部诊断参数）。"""
+        """测试项里勾选的人工弹窗诊断参数（空列表 = 弹窗不显示设备诊断、不查询设备）。"""
         value = step.get("diagnostic_params")
         if not isinstance(value, list):
             return []
@@ -1054,19 +1062,21 @@ class TestExecutor:
                 timing["paused_ms"] += waited_ms
         return outcome, waited_ms
 
-    def _ask_retry(
+    def _ask_failure_choice(
         self,
         run_id: str,
         step: dict[str, Any],
+        kind: str,
         failure_message: str,
         abort: Callable[[], None] | None,
         cancel: Callable[[], bool] | None,
         diagnostics: Callable[[], dict[str, Any] | None] | None = None,
         item_path: str | None = None,
-    ) -> bool:
-        """测试项失败后弹窗询问操作员是否重测（测试项勾了「失败后询问是否重测」时）。
+    ) -> str:
+        """测试项失败后弹窗询问操作员（kind=retry_ask 是否重测 / kind=continue_ask 是否继续后续测试）。
 
-        返回 True = 重测（整项从第一个动作重跑）；False = 不重测（按失败收场走 on_fail）。
+        返回 "retry"（仅 retry_ask：整项从第一个动作重跑）/ "continue"（本项记失败，后续测试项照常
+        执行，覆盖 on_fail=stop）/ "skip"（按失败收场走 on_fail）。
         弹窗不设超时：操作员刚看完失败就在现场，何时决定由人掌握；「终止测试」随时可退出。
         diagnostics（可选）同 _wait_interaction：弹窗期间定时刷新设备诊断状态快照。
         """
@@ -1074,9 +1084,10 @@ class TestExecutor:
         request = {
             "id": interaction_id,
             "run_id": run_id,
-            "kind": "retry_ask",
+            "kind": kind,
             "message": failure_message,
             "item_path": str(item_path or step.get("id", "")),
+            "on_fail": str(step.get("on_fail") or "stop"),
             "timeout_ms": None,
             "created_at": utc_now(),
         }
@@ -1109,11 +1120,48 @@ class TestExecutor:
             if verb == "abort":
                 self._abort_interactions(run_id, except_id=interaction_id)
                 raise RunAborted("操作员终止了测试")
-            return verb == "ok"  # retry_ask（重测）= True；skip（不重测）= False
+            if verb == "continue":
+                return "continue"
+            if verb == "ok":
+                return "retry"
+            return "skip"
         finally:
             with self._interaction_lock:
                 interaction.closed = True
                 self.interactions.pop(interaction_id, None)
+
+    def _ask_retry(
+        self,
+        run_id: str,
+        step: dict[str, Any],
+        failure_message: str,
+        abort: Callable[[], None] | None,
+        cancel: Callable[[], bool] | None,
+        diagnostics: Callable[[], dict[str, Any] | None] | None = None,
+        item_path: str | None = None,
+    ) -> str:
+        """失败后询问是否重测（测试项勾了 retry_ask 时）：返回 retry / continue / skip。"""
+        return self._ask_failure_choice(
+            run_id, step, "retry_ask", failure_message, abort, cancel, diagnostics, item_path,
+        )
+
+    def _ask_continue(
+        self,
+        run_id: str,
+        step: dict[str, Any],
+        failure_message: str,
+        abort: Callable[[], None] | None,
+        cancel: Callable[[], bool] | None,
+        diagnostics: Callable[[], dict[str, Any] | None] | None = None,
+        item_path: str | None = None,
+    ) -> bool:
+        """失败后询问是否继续后续测试（未勾 retry_ask、on_fail=stop 且生产台开启 ask_on_fail 时）。
+
+        返回 True = 继续后续测试（覆盖 on_fail=stop）；False = 按失败收场（停止后续）。
+        """
+        return self._ask_failure_choice(
+            run_id, step, "continue_ask", failure_message, abort, cancel, diagnostics, item_path,
+        ) == "continue"
 
     def shutdown(self) -> None:
         """服务停止时等待所有运行线程结束；暂停中的调试会话与等待中的人工交互按终止唤醒。"""
@@ -1851,6 +1899,7 @@ class TestExecutor:
             "run_id": run_id,
             "product_model": run["product_model"],
         }
+        ask_on_fail = bool(run["ask_on_fail"])
         session = self.debug_sessions.get(run_id)
         debug_mode = session.start_mode if session is not None else None
         target_index: int | None = None
@@ -1921,6 +1970,10 @@ class TestExecutor:
             max_attempts = int(step["retries"]) + 1
             attempts = 0
             attempt = 0
+            # 操作员在失败弹窗选了「继续后续测试」：覆盖本项的 on_fail=stop
+            force_continue = False
+            # 后面还有没屏蔽的测试项时才值得询问是否继续
+            has_remaining = any(not later.get("disabled") for later in script["steps"][index + 1:])
             while True:
                 attempt += 1
                 attempts = attempt
@@ -1950,20 +2003,30 @@ class TestExecutor:
                     final_message = str(exc)
                     if step.get("retry_ask"):
                         # 失败后询问操作员是否重测（弹窗）：重测=整项从头重跑（次数不限，操作员
-                        # 就是重试控制器）；不重测=按失败收场走 on_fail。此模式不再自动重试——
-                        # 每次失败都问人，retries 预算不参与判定
-                        if self._ask_retry(
+                        # 就是重试控制器）；继续后续测试=本项记失败、后续照测；不重测=按失败收场
+                        # 走 on_fail。此模式不再自动重试——每次失败都问人，retries 预算不参与判定
+                        choice = self._ask_retry(
                             run_id, step, final_message, abort_guard, None,
                             self._diagnostics_reader(step, protocols, context),
-                        ):
+                        )
+                        if choice == "retry":
                             continue  # 操作员选重测：attempt+1 整项重跑，次数进 attempts 落库
-                        break  # 操作员选不重测：按失败落库
+                        if choice == "continue":
+                            force_continue = True  # 操作员选继续后续测试：覆盖 on_fail=stop
+                        break  # 操作员选不重测/继续：按失败落库
                     if attempt < max_attempts:
                         self.db.execute(
                             "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
                             (f"第 {attempt} 次失败，正在重试", run_id, step["id"]),
                         )
                     else:
+                        # 自动重试预算用完仍失败：生产执行台发起且本项 on_fail=stop 时，弹窗问是否继续后续测试
+                        if ask_on_fail and step.get("on_fail", "stop") == "stop" and has_remaining:
+                            if self._ask_continue(
+                                run_id, step, final_message, abort_guard, None,
+                                self._diagnostics_reader(step, protocols, context),
+                            ):
+                                force_continue = True
                         break  # 自动重试预算用完：按最后一次失败落库
             duration = round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"])
             self.db.execute(
@@ -1993,7 +2056,7 @@ class TestExecutor:
                 only_done = True
             elif session is not None and debug_mode == "from" and step["id"] == session.target:
                 session.target_done = True
-            if final_status == "FAIL" and step["on_fail"] == "stop":
+            if final_status == "FAIL" and step["on_fail"] == "stop" and not force_continue:
                 stop_remaining = True
 
     def _register_skipped(

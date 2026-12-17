@@ -122,12 +122,12 @@ def test_serial_ports_endpoint(bench_env):
 
 
 def test_flash_bench_state_persists_selected_stations_and_saved_params(bench_env):
-    """烧录台工作台状态（已选工位 + 每行已保存参数）落库，程序重启后仍能还原。"""
+    """烧录台工作台状态（已选工位 + 每行已保存参数 + 工位绑定任务 ID）落库，程序重启后仍能还原。"""
     client = TestClient(app_module.app)
     login(client)
     initial = client.get("/api/flash-bench")
     assert initial.status_code == 200
-    assert initial.json()["rows"] == []
+    assert initial.json()["rows"] == [] and initial.json()["row_job_ids"] == []
 
     state = {
         "rows": [
@@ -149,24 +149,35 @@ def test_flash_bench_state_persists_selected_stations_and_saved_params(bench_env
                 "target": "",
                 "config": {"timeout_s": 600},
             },
-        ]
+        ],
+        # 工位 1 绑着进行中的任务 #17，工位 2 空闲：切页返回后进度仍回到原工位卡片
+        "row_job_ids": [17, None],
     }
     saved = client.put("/api/flash-bench", json=state)
     assert saved.status_code == 200, saved.text
     assert saved.json()["rows"] == state["rows"]
+    assert saved.json()["row_job_ids"] == [17, None]
     assert saved.json().get("updated_at")
 
     # 模拟程序重启：重新打开同一个数据库文件，保存的状态仍在；接口也原样返回
     restarted_db = Database(bench_env.path)
-    assert restarted_db.setting("flash_bench_state")["rows"] == state["rows"]
+    stored = restarted_db.setting("flash_bench_state")
+    assert stored["rows"] == state["rows"] and stored["row_job_ids"] == [17, None]
     again = client.get("/api/flash-bench")
     assert again.status_code == 200
-    assert again.json()["rows"] == state["rows"]
+    assert again.json()["rows"] == state["rows"] and again.json()["row_job_ids"] == [17, None]
 
-    # 也允许保存空工位列表
+    # 老版本保存的状态没有 row_job_ids：接口按空列表返回，不报错
+    bench_env.save_setting("flash_bench_state", {"rows": state["rows"]})
+    legacy = client.get("/api/flash-bench")
+    assert legacy.status_code == 200 and legacy.json()["row_job_ids"] == []
+    assert legacy.json()["rows"] == state["rows"]
+
+    # 也允许保存空工位列表（不传 row_job_ids 时默认为空）
     cleared = client.put("/api/flash-bench", json={"rows": []})
     assert cleared.status_code == 200
     assert client.get("/api/flash-bench").json()["rows"] == []
+    assert client.get("/api/flash-bench").json()["row_job_ids"] == []
 
 
 def test_flash_bench_state_requires_flash_feature(bench_env):

@@ -54,6 +54,10 @@ class ControlFlowRunner:
         self.sequence = 0
         # 并行分支会并发写测试项，序号发生器需要加锁保证唯一
         self.sequence_lock = threading.Lock()
+        # 操作员在失败弹窗选了「继续后续测试」的测试项路径：对应节点及外层控制节点失败时
+        # 不再按 on_fail=stop 中断（并行分支并发读写，用锁保护）
+        self.continue_overrides: set[str] = set()
+        self._override_lock = threading.Lock()
 
     def execute(self) -> None:
         """执行入口：构造初始上下文（流程变量 + 内置变量），从主流程根节点开始。
@@ -196,6 +200,26 @@ class ControlFlowRunner:
             self.sequence += 1
             return self.sequence
 
+    def _mark_continue(self, path: str) -> None:
+        """记录操作员在失败弹窗选择了「继续后续测试」的测试项路径。"""
+        with self._override_lock:
+            self.continue_overrides.add(path)
+
+    def _continue_after_failure(self, node_path: str) -> bool:
+        """该节点失败是否被操作员的「继续后续测试」覆盖（含其内部测试项/子节点被覆盖）。
+
+        失败弹窗挂在某个测试项上，但外层还有条件/循环/并行/子流程节点；路径前缀规则与
+        各类节点拼路径的格式对应（分支 ``.then``、并行 ``.分支``、循环 ``[n]``、子流程 ``<名称>``）。
+        """
+        with self._override_lock:
+            forced = list(self.continue_overrides)
+        for path in forced:
+            if path == node_path:
+                return True
+            if path.startswith(node_path) and len(path) > len(node_path) and path[len(node_path)] in "/.[<":
+                return True
+        return False
+
     def _sequence(
         self,
         steps: list[dict[str, Any]],
@@ -204,15 +228,22 @@ class ControlFlowRunner:
         flashers: dict[str, Any],
         path: str,
         call_depth: int,
+        more_after: bool = False,
     ) -> bool:
-        """顺序执行一段节点序列；任一节点失败且其策略为 stop 时中断，返回整体成败。"""
+        """顺序执行一段节点序列；任一节点失败且其策略为 stop 时中断，返回整体成败。
+
+        more_after 表示本序列之后（外层）还有节点：失败弹窗据此判断是否值得询问「继续后续测试」。
+        """
         success = True
-        for node in steps:
+        for index, node in enumerate(steps):
             node_path = f"{path}/{node['id']}"
-            node_success = self._execute_node(node, node_path, context, protocols, flashers, call_depth)
+            node_more = more_after or index < len(steps) - 1
+            node_success = self._execute_node(
+                node, node_path, context, protocols, flashers, call_depth, node_more,
+            )
             if not node_success:
                 success = False
-                if node["on_fail"] == "stop":
+                if node["on_fail"] == "stop" and not self._continue_after_failure(node_path):
                     break
         return success
 
@@ -224,19 +255,20 @@ class ControlFlowRunner:
         protocols: dict[str, BaseProtocol],
         flashers: dict[str, Any],
         call_depth: int,
+        more_after: bool = False,
     ) -> bool:
         """按节点类型分派执行；未知类型属于编译漏网，直接抛错让运行失败。"""
         node_type = node["type"]
         if node_type == "test":
-            return self._execute_test(node, path, context, protocols, flashers)
+            return self._execute_test(node, path, context, protocols, flashers, more_after)
         if node_type == "condition":
-            return self._execute_condition(node, path, context, protocols, flashers, call_depth)
+            return self._execute_condition(node, path, context, protocols, flashers, call_depth, more_after)
         if node_type == "parallel":
-            return self._execute_parallel(node, path, context, call_depth)
+            return self._execute_parallel(node, path, context, call_depth, more_after)
         if node_type == "loop":
-            return self._execute_loop(node, path, context, protocols, flashers, call_depth)
+            return self._execute_loop(node, path, context, protocols, flashers, call_depth, more_after)
         if node_type == "subflow":
-            return self._execute_subflow(node, path, context, protocols, flashers, call_depth)
+            return self._execute_subflow(node, path, context, protocols, flashers, call_depth, more_after)
         raise RuntimeError(f"未知控制流节点：{node_type}")
 
     def _execute_test(
@@ -246,6 +278,7 @@ class ControlFlowRunner:
         context: dict[str, Any],
         protocols: dict[str, BaseProtocol],
         flashers: dict[str, Any],
+        more_after: bool = False,
     ) -> bool:
         """执行测试项：登记 RUNNING 项 → 按重试次数执行动作序列 → 落库最终结果。
 
@@ -351,13 +384,16 @@ class ControlFlowRunner:
                 final_message = str(exc)
                 if step.get("retry_ask"):
                     # 失败后询问操作员是否重测：与 v1 执行器同语义——重测=整项从头重跑（次数不限），
-                    # 不重测=按失败收场；勾选后自动重试预算不再生效
-                    if self.service._ask_retry(
+                    # 继续后续测试=本项记失败、后续照测；不重测=按失败收场走 on_fail；勾选后自动重试不再生效
+                    choice = self.service._ask_retry(
                         self.run["id"], step, final_message, abort_guard, None,
                         self.service._diagnostics_reader(step, protocols, context),
                         item_path=path,
-                    ):
+                    )
+                    if choice == "retry":
                         continue
+                    if choice == "continue":
+                        self._mark_continue(path)
                     break
                 if attempt < max_attempts:
                     self.db.execute(
@@ -365,6 +401,14 @@ class ControlFlowRunner:
                         (f"第 {attempt} 次失败，正在重试", self.run["id"], path),
                     )
                     continue
+                # 自动重试预算用完仍失败：生产执行台发起且本项 on_fail=stop 时，弹窗问是否继续后续测试
+                if bool(self.run["ask_on_fail"]) and step.get("on_fail", "stop") == "stop" and more_after:
+                    if self.service._ask_continue(
+                        self.run["id"], step, final_message, abort_guard, None,
+                        self.service._diagnostics_reader(step, protocols, context),
+                        item_path=path,
+                    ):
+                        self._mark_continue(path)
                 break
         duration = max(0, round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"]))
         self.db.execute(
@@ -424,6 +468,7 @@ class ControlFlowRunner:
         protocols: dict[str, BaseProtocol],
         flashers: dict[str, Any],
         call_depth: int,
+        more_after: bool = False,
     ) -> bool:
         """条件节点：求值后执行 then/else 分支，控制事件记录走向与判定值。"""
         started_at = self._start_control(node, path)
@@ -434,7 +479,8 @@ class ControlFlowRunner:
             return False
         branch_name = "then" if matched else "else"
         branch_success = self._sequence(
-            node[branch_name], context, protocols, flashers, f"{path}.{branch_name}", call_depth
+            node[branch_name], context, protocols, flashers, f"{path}.{branch_name}", call_depth,
+            more_after=more_after,
         )
         self._finish_control(
             path,
@@ -456,6 +502,7 @@ class ControlFlowRunner:
         path: str,
         context: dict[str, Any],
         call_depth: int,
+        more_after: bool = False,
     ) -> bool:
         """并行节点：每个分支在独立线程中执行，使用独立的协议/烧录连接。
 
@@ -477,6 +524,7 @@ class ControlFlowRunner:
                     branch_flashers,
                     f"{path}.{branch['id']}",
                     call_depth,
+                    more_after=more_after,
                 )
                 return {"id": branch["id"], "success": success, "context": branch_context}
             finally:
@@ -539,6 +587,7 @@ class ControlFlowRunner:
         protocols: dict[str, BaseProtocol],
         flashers: dict[str, Any],
         call_depth: int,
+        more_after: bool = False,
     ) -> bool:
         """循环节点：count 固定次数或 while 条件循环（max_iterations 兜底防死循环）。
 
@@ -564,8 +613,10 @@ class ControlFlowRunner:
                 if not matched:
                     iterations.append({"iteration": iteration, "condition": False, "actual": actual, "expected": expected})
                     break
+            # while 循环可能还有下一轮；计数循环看是否还有剩余迭代：失败询问「继续后续测试」用
             iteration_success = self._sequence(
-                node["steps"], context, protocols, flashers, f"{path}[{iteration}]", call_depth
+                node["steps"], context, protocols, flashers, f"{path}[{iteration}]", call_depth,
+                more_after=more_after or node["mode"] == "while" or iteration < limit,
             )
             iterations.append({"iteration": iteration, "success": iteration_success})
             if not iteration_success:
@@ -597,6 +648,7 @@ class ControlFlowRunner:
         protocols: dict[str, BaseProtocol],
         flashers: dict[str, Any],
         call_depth: int,
+        more_after: bool = False,
     ) -> bool:
         """子流程节点：深拷贝上下文并注入 inputs 实参后执行子流程体。
 
@@ -615,7 +667,8 @@ class ControlFlowRunner:
         inputs = render_template(node.get("inputs", {}), context)
         child_context.update(inputs)
         success = self._sequence(
-            definition["steps"], child_context, protocols, flashers, f"{path}<{node['subflow']}>", call_depth + 1
+            definition["steps"], child_context, protocols, flashers, f"{path}<{node['subflow']}>", call_depth + 1,
+            more_after=more_after,
         )
         context.setdefault("subflows", {})[node["id"]] = child_context
         self._finish_control(

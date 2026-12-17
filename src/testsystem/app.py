@@ -94,7 +94,7 @@ from .flasher import (
     serial_port_key,
     with_serial_port,
 )
-from .flow_table import FlowTableError, import_table, template_workbook
+from .flow_table import FlowTableError, export_workbook, import_table, template_workbook
 from .maintenance import Maintenance
 from .mes import MESUploadError, MESUploadInProgress, MESUploader, build_payload
 from .mes_master import MESMasterConflictError, MESMasterData, MESMasterError, MESMasterMissingError, MESSyncError
@@ -337,6 +337,9 @@ class StartPayload(SNPayload):
     # breakpoint 从头执行按断点暂停；only 只执行 target；from 从 target 开始往后执行。
     # 调试运行不生成报告、不计复测次数
     debug: dict[str, Any] | None = None
+    # 生产执行台发起时打开：on_fail=stop 的测试项失败后弹窗询问操作员「继续后续测试 / 停止」；
+    # 未勾选失败后询问重测的测试项也适用（勾了重测的弹窗自带「继续后续测试」按钮）
+    ask_on_fail: bool = False
 
 
 class ConfigPayload(BaseModel):
@@ -448,8 +451,10 @@ class FlashBenchRowPayload(BaseModel):
 
 
 class FlashBenchStatePayload(BaseModel):
-    """烧录台工作台状态整体保存：程序/浏览器重启后恢复上次的工位与参数。"""
+    """烧录台工作台状态整体保存：程序/浏览器重启或切页返回后恢复上次的工位、参数与工位绑定的任务。"""
     rows: list[FlashBenchRowPayload] = Field(default_factory=list, max_length=64)
+    # 每个工位当前绑定的任务 ID（null = 空闲）：切到别的页面再回来仍把进度显示在对应工位卡片里
+    row_job_ids: list[int | None] = Field(default_factory=list, max_length=64)
 
 
 class MasterSyncPayload(BaseModel):
@@ -1182,6 +1187,51 @@ def download_import_template() -> Response:
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers=attachment_headers("测试流程导入模板.xlsx", "flow-table-template.xlsx"),
     )
+
+
+def _excel_download(data: bytes, filename: str, fallback: str) -> Response:
+    """返回 .xlsx 附件响应：中文文件名走 RFC 5987，同时带 ASCII 兜底文件名。"""
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=attachment_headers(filename, fallback),
+    )
+
+
+def _safe_download_stem(name: str, default: str = "flow") -> str:
+    """下载文件名主体：去掉 Windows / Linux 文件名里不能出现的字符。"""
+    stem = "".join("_" if character in '\\/:*?"<>|\r\n' else character for character in str(name)).strip()
+    return stem or default
+
+
+@app.get("/api/scripts/{script_id}/export-table")
+def export_flow_table_by_id(script_id: int) -> Response:
+    """把已保存的 v1 步骤式流程导出成 Excel（详细表格格式），可用于备份或线下编辑后再导入。"""
+    row = _get_script(script_id, enabled_only=False)
+    definition = json.loads(row["definition_json"])
+    try:
+        data = export_workbook(definition)
+    except FlowTableError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    stem = _safe_download_stem(definition.get("name") or row["name"], f"flow-{script_id}")
+    return _excel_download(data, f"{stem}-v{row['version']}.xlsx", f"flow-{script_id}-v{row['version']}.xlsx")
+
+
+@app.post("/api/scripts/export-table")
+def export_flow_table_draft(payload: ScriptPayload) -> Response:
+    """把当前编辑器里的 v1 步骤式流程（含未保存修改）导出成 Excel，不落库。"""
+    if int((payload.definition or {}).get("schema_version") or 1) != 1:
+        raise HTTPException(422, "只有步骤式（v1）流程支持导出 Excel；控制流（v2）请使用 JSON 导出")
+    try:
+        definition = compile_script(payload.definition, _comm_item_types(), _comm_item_configs())
+    except ScriptValidationError as exc:
+        raise HTTPException(422, {"message": "脚本校验失败，无法导出 Excel", "errors": exc.errors}) from exc
+    try:
+        data = export_workbook(definition)
+    except FlowTableError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    stem = _safe_download_stem(definition.get("name"), "flow")
+    return _excel_download(data, f"{stem}.xlsx", "flow-table.xlsx")
 
 
 @app.post("/api/scripts/import-table")
@@ -2269,20 +2319,24 @@ def list_serial_ports() -> list[dict[str, Any]]:
 
 @app.get("/api/flash-bench")
 def get_flash_bench_state() -> dict[str, Any]:
-    """读取烧录台上次保存的工位与参数（程序重启/浏览器存储被清后仍可恢复）。"""
+    """读取烧录台上次保存的工位、参数与工位绑定的任务 ID（程序重启/浏览器存储被清后仍可恢复）。"""
     stored = database.setting("flash_bench_state", None)
     if isinstance(stored, dict) and isinstance(stored.get("rows"), list):
-        return stored
-    return {"rows": []}
+        state = dict(stored)
+        if not isinstance(state.get("row_job_ids"), list):
+            state["row_job_ids"] = []  # 旧版状态没有这个字段：按没有绑定任务处理
+        return state
+    return {"rows": [], "row_job_ids": []}
 
 
 @app.put("/api/flash-bench")
 def save_flash_bench_state(payload: FlashBenchStatePayload) -> dict[str, Any]:
-    """保存烧录台已选工位及每行已保存参数（单终端共享一份，随程序重启保留）。"""
+    """保存烧录台已选工位、每行已保存参数与工位绑定任务（单终端共享一份，随程序重启保留）。"""
     rows = [entry.model_dump() for entry in payload.rows]
-    if len(json_dumps(rows).encode("utf-8")) > 64 * 1024:
+    row_job_ids = list(payload.row_job_ids)
+    if len(json_dumps({"rows": rows, "row_job_ids": row_job_ids}).encode("utf-8")) > 64 * 1024:
         raise HTTPException(422, "烧录台状态过大（每行参数合计不能超过 64KB）")
-    state = {"rows": rows, "updated_at": utc_now()}
+    state = {"rows": rows, "row_job_ids": row_job_ids, "updated_at": utc_now()}
     database.save_setting("flash_bench_state", state)
     return state
 
@@ -2944,7 +2998,8 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                 )
             connection.execute(
                 "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
-                "station, operator, status, debug, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?)",
+                "station, operator, status, debug, ask_on_fail, started_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?)",
                 (
                     run_id,
                     sn,
@@ -2955,6 +3010,7 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                     station,
                     operator,
                     1 if debug_run else 0,
+                    1 if (payload.ask_on_fail and not debug_run) else 0,
                     started_at,
                 ),
             )
@@ -3040,10 +3096,11 @@ def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Reques
 
 class InteractionPayload(BaseModel):
     """人工交互受理请求体：confirm 确认继续 / input 提交输入值 / camera_view 看完摄像头画面确认 /
-    retry 重新测试此测试项（当前尝试按失败收场并从头重跑）/ abort 终止测试。"""
+    retry 重新测试此测试项（当前尝试按失败收场并从头重跑）/ abort 终止测试 /
+    retry_ask 失败重测弹窗里选择重测 / skip 不重测按失败策略 / continue 本项失败后继续后续测试。"""
 
     interaction_id: str = Field(min_length=1, max_length=128)
-    action: str = Field(pattern="^(confirm|input|camera_view|abort|retry|skip|retry_ask)$")
+    action: str = Field(pattern="^(confirm|input|camera_view|abort|retry|skip|retry_ask|continue)$")
     # input 时为员工输入的数值（整数保持整数：填 5 下发就是 5，不是 5.0）；confirm/abort 不带。
     # 严格类型：只认 JSON 数字，文本 "12.5" 这类不替员工猜着转换
     value: StrictInt | StrictFloat | None = None
@@ -3051,7 +3108,8 @@ class InteractionPayload(BaseModel):
 
 @app.post("/api/test-runs/{run_id}/interaction")
 def respond_interaction(run_id: str, payload: InteractionPayload) -> dict[str, Any]:
-    """受理员工在人工确认/输入弹窗上的操作：confirm 确认继续 / input 提交数值 / retry 重测此项 / abort 终止测试。
+    """受理员工在人工确认/输入弹窗上的操作：confirm 确认继续 / input 提交数值 / retry 重测此项 /
+    skip 不重测按失败策略 / continue 失败后继续后续测试 / abort 终止测试。
 
     权限沿用 /api/test-runs 通配规则（生产测试或流程编排功能即可）：弹窗等谁，谁就该能确认。
     运行不存在返回 404；交互不存在/已处理/命令尚未执行返回 409，输入值越界返回 422（前端拦截后可改了重提）。

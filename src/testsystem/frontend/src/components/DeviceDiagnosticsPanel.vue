@@ -15,7 +15,7 @@ import type { DiagnosticSnapshot, DiagControlDef, DiagMonitorDef, DiagInfoDef } 
 
 const props = defineProps<{
   diagnostics: DiagnosticSnapshot;
-  /** 测试项编辑时选中的诊断参数 key（control:xxx / monitor:xxx / info:xxx）；空 = 显示全部 */
+  /** 测试项编辑时勾选的诊断参数 key（control:xxx / monitor:xxx / info:xxx）；空 = 不显示诊断区 */
   params?: string[] | null;
 }>();
 
@@ -41,9 +41,8 @@ const matchedCount = computed(() => (
   + DIAG_INFOS.filter((item) => configuredKeys.value.has(`info:${item.key}`)).length
 ));
 
-/** 没有配置任何参数（或配置的 key 全都不认识）时显示全部诊断参数，保持老流程行为。 */
-const showAll = computed(() => configuredKeys.value.size === 0 || matchedCount.value === 0);
-const isConfiguredMode = computed(() => !showAll.value);
+/** 只显示测试项里勾选且能识别的诊断参数；一个都没勾选（或全部不认识）时不显示诊断区。 */
+const isConfiguredMode = computed(() => matchedCount.value > 0);
 
 const allParamKeys = [
   ...DIAG_CONTROLS.map((item) => `control:${item.key}`),
@@ -63,15 +62,9 @@ function isHighlighted(group: "control" | "monitor" | "info", key: string): bool
   return isConfigured(group, key) || isSelected(group, key);
 }
 
-const controls = computed(() => (
-  showAll.value ? DIAG_CONTROLS : DIAG_CONTROLS.filter((item) => configuredKeys.value.has(`control:${item.key}`))
-));
-const monitors = computed(() => (
-  showAll.value ? DIAG_MONITORS : DIAG_MONITORS.filter((item) => configuredKeys.value.has(`monitor:${item.key}`))
-));
-const infos = computed(() => (
-  showAll.value ? DIAG_INFOS : DIAG_INFOS.filter((item) => configuredKeys.value.has(`info:${item.key}`))
-));
+const controls = computed(() => DIAG_CONTROLS.filter((item) => configuredKeys.value.has(`control:${item.key}`)));
+const monitors = computed(() => DIAG_MONITORS.filter((item) => configuredKeys.value.has(`monitor:${item.key}`)));
+const infos = computed(() => DIAG_INFOS.filter((item) => configuredKeys.value.has(`info:${item.key}`)));
 const visibleKeys = computed(() => [
   ...controls.value.map((item) => `control:${item.key}`),
   ...monitors.value.map((item) => `monitor:${item.key}`),
@@ -153,6 +146,7 @@ const selected = computed<{ groupLabel: string; label: string; value: string; hi
 
 <template>
   <section
+    v-if="isConfiguredMode"
     class="diag-status"
     :class="{ configured: isConfiguredMode, whole: wholeConfigured }"
     aria-label="设备诊断状态"
@@ -161,7 +155,7 @@ const selected = computed<{ groupLabel: string; label: string; value: string; hi
       <div class="diag-status-head-left">
         <strong>设备诊断状态</strong>
         <span v-if="isConfiguredMode" class="diag-status-focus-tag">
-          {{ wholeConfigured ? "重点 · 整个诊断状态" : `重点参数 · ${matchedCount} 项` }}
+          {{ wholeConfigured ? "已勾选 · 整个诊断状态" : `已勾选 · ${matchedCount} 项` }}
         </span>
       </div>
       <span v-if="updatedText" class="diag-status-time">更新于 {{ updatedText }}</span>
@@ -180,7 +174,7 @@ const selected = computed<{ groupLabel: string; label: string; value: string; hi
       </template>
       <template v-else-if="selected">
         <div class="diag-status-prompt-head">
-          <span class="diag-status-prompt-tag">{{ isConfiguredMode ? "重点参数" : "已选参数" }}</span>
+          <span class="diag-status-prompt-tag">已勾选参数</span>
           <strong class="diag-status-prompt-label">{{ selected.label }}</strong>
           <span class="diag-status-prompt-group">{{ selected.groupLabel }}</span>
           <span class="diag-status-prompt-value">{{ selected.value }}</span>

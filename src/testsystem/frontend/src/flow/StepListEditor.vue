@@ -264,9 +264,14 @@ function diagSummary(step: any): string {
         title="添加测试项、条件判断、并行执行、循环或子任务"
         @add="(type) => addNodeAt(steps.length, type as NodeType)"
       />
-      <button type="button" class="step-link" :disabled="!canExpand" @click="expandAll">展开全部</button>
-      <button type="button" class="step-link" :disabled="!expanded.size" @click="collapseAll">收起全部</button>
-      <span class="steps-hint">{{ isV1 ? "步骤式流程按顺序执行；点一行展开字段与动作；添加并行/条件/循环会升级为 v2 控制流" : "v2 控制流：这里编辑顶层测试项；并行/条件/循环的结构在「大纲」模式编辑" }}</span>
+      <span
+        class="steps-info"
+        :title="isV1 ? '步骤式流程按顺序执行；点击一行展开字段与动作；添加条件/并行/循环等控制节点会升级为 v2 控制流' : 'v2 控制流：这里编辑顶层测试项；并行/条件/循环的结构在「大纲」模式编辑'"
+      >ⓘ</span>
+      <div class="steps-toolbar-right">
+        <button type="button" class="step-link" :disabled="!canExpand" title="展开全部步骤" @click="expandAll">展开</button>
+        <button type="button" class="step-link" :disabled="!expanded.size" title="收起全部步骤" @click="collapseAll">收起</button>
+      </div>
     </div>
 
     <div class="steps-list">
@@ -301,7 +306,7 @@ function diagSummary(step: any): string {
           <strong>{{ step.name || "（未命名）" }}</strong>
           <span v-if="isTestNode(step) && step.disabled" class="step-disabled-chip" title="执行时跳过此项；展开后可取消屏蔽">已屏蔽</span>
           <span v-if="!isTestNode(step)" class="step-type-chip">{{ nodeLabels[nodeTypeOf(step)] }}</span>
-          <span v-if="isTestNode(step)" class="step-meta" :title="protocolLabel(step.protocol)">{{ actionsOf(step).length }} 动作</span>
+          <span v-if="isTestNode(step)" class="step-meta">{{ protocolLabel(step.protocol) }} · {{ actionsOf(step).length }} 动作</span>
           <span v-if="isTestNode(step) && step.protocol === 'carvera' && step.diagnostic_params?.length" class="step-diag-chip" title="人工弹窗只显示并醒目高亮所勾选的设备诊断参数">{{ diagSummary(step) }}</span>
           <span v-else-if="!isTestNode(step)" class="step-meta control-summary">{{ controlSummary(step) }} · 在大纲编辑</span>
           <div class="step-order" @click.stop>
@@ -331,21 +336,21 @@ function diagSummary(step: any): string {
               </select>
             </div>
           </div>
-          <label class="step-disabled-row">
+          <label class="step-disabled-row" title="断言/执行失败时弹窗让操作员决定：重测=整项从头重跑且次数不限，不重测=按失败收场；勾选后自动重试不再生效，老化流程不支持">
             <input
               type="checkbox"
               :checked="step.retry_ask === true"
               @change="updateStepField(si, 'retry_ask', ($event.target as HTMLInputElement).checked)"
             >
-            失败后询问是否重测（断言/执行失败时弹窗让操作员决定：重测=整项从头重跑且次数不限，不重测=按失败收场；勾选后自动重试不再生效，老化流程不支持）
+            失败后询问是否重测（弹窗由操作员决定是否重跑整项）
           </label>
-          <label class="step-disabled-row">
+          <label class="step-disabled-row" title="执行时跳过此项、不占用通讯/烧录资源，报告显示 SKIP">
             <input
               type="checkbox"
               :checked="step.disabled === true"
               @change="updateStepField(si, 'disabled', ($event.target as HTMLInputElement).checked)"
             >
-            屏蔽此项测试（执行时跳过、不占用通讯/烧录资源，报告显示 SKIP）
+            屏蔽此项（执行时跳过，报告显示 SKIP）
           </label>
           <div class="step-comm">
             <CommItemPicker :protocol="step.protocol" :comm="step.comm" @change="(comm) => updateStepField(si, 'comm', comm)" />
@@ -356,7 +361,7 @@ function diagSummary(step: any): string {
               @change="(value) => updateStepField(si, 'diagnostic_params', value)"
             />
           </div>
-          <div class="actions-label"><strong>逻辑动作（依次执行）</strong></div>
+          <div class="actions-label"><strong>执行动作（依次执行）</strong><span>{{ actionsOf(step).length }} 个</span></div>
           <div class="action-list">
             <template v-for="(action, ai) in actionsOf(step)" :key="ai">
               <div class="action-insert">
@@ -402,16 +407,18 @@ function diagSummary(step: any): string {
 <style scoped>
 /* 步骤列表：工具条 + 可折叠的步骤行（展开后在该行内编辑字段与动作） */
 .steps-container { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.steps-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.steps-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--surface); }
 .steps-toolbar :deep(.type-adder-trigger) { padding: 5px 10px; font-size: 11.5px; }
+.steps-info { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; color: var(--text-3); font-size: 11px; cursor: help; }
+.steps-info:hover { color: var(--text-2); background: var(--surface-3); }
+.steps-toolbar-right { display: flex; align-items: center; gap: 2px; margin-left: auto; }
 .step-add { padding: 5px 10px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface); font-size: 11.5px; }
 .step-add:hover { border-color: var(--primary); background: var(--primary-soft); }
-.step-link { padding: 4px 9px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-2); background: var(--surface); font-size: 11.5px; }
-.step-link:hover { color: var(--primary-strong); border-color: var(--primary); background: var(--primary-soft); }
+.step-link { padding: 4px 8px; border: 1px solid transparent; border-radius: 6px; color: var(--text-2); background: transparent; font-size: 11.5px; }
+.step-link:hover { color: var(--primary-strong); background: var(--primary-soft); }
 .step-link:disabled { opacity: .35; pointer-events: none; }
-.steps-hint { margin-left: auto; color: var(--text-3); font-size: 11px; }
 
-.steps-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 10px 24px; }
+.steps-list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 24px; }
 /* 步骤卡片之间的插入线：3px 细条，＋ 浮在边界上，悬停相邻卡片时出现 */
 .step-insert { position: relative; z-index: 2; height: 3px; }
 .step-insert > button { position: absolute; left: 24px; top: -5px; opacity: 0; pointer-events: none; flex: none; display: grid; place-items: center; width: 14px; height: 14px; padding: 0; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); color: var(--text-3); font-size: 10px; line-height: 1; }
@@ -443,8 +450,8 @@ function diagSummary(step: any): string {
 /* 已屏蔽：执行时跳过，摘要行用胶囊标出，名称淡化 */
 .step-disabled-chip { flex: none; padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
 .step-item.disabled-node .step-summary > strong { color: var(--text-3); }
-.step-disabled-row { display: flex; align-items: center; gap: 7px; margin: 2px 0 8px; padding: 7px 9px; border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text-2); font-size: 11.5px; cursor: pointer; }
-.step-disabled-row input { width: 15px; height: 15px; accent-color: var(--warning); }
+.step-disabled-row { display: flex; align-items: center; gap: 6px; margin: 0 0 5px; padding: 4px 2px; color: var(--text-2); font-size: 11px; line-height: 1.5; cursor: pointer; }
+.step-disabled-row input { width: 14px; height: 14px; margin: 0; flex: none; accent-color: var(--warning); }
 .control-summary { color: var(--link); }
 .step-item.control .step-number { border-style: dashed; }
 .step-number {
@@ -485,8 +492,9 @@ function diagSummary(step: any): string {
 .step-comm { padding-bottom: 4px; }
 .step-diagnostics { padding-bottom: 6px; }
 .step-comm :deep(.comm-picker) { max-width: 520px; }
-.actions-label { padding: 4px 0 6px; }
+.actions-label { display: flex; align-items: baseline; gap: 6px; padding: 8px 0 5px; }
 .actions-label strong { color: var(--text-2); font-size: 11.5px; }
+.actions-label span { color: var(--text-3); font-size: 10.5px; }
 /* 动作：默认一行摘要（点击展开编辑表单），同一时刻只渲染一个编辑表单 */
 .action-list { display: flex; flex-direction: column; gap: 2px; }
 /* 动作插入线：3px 细条，＋ 浮在边界上，悬停相邻动作时出现 */

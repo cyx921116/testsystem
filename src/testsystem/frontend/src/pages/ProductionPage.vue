@@ -404,7 +404,8 @@ async function startTest() {
     const token = pollToken;
     const created = await api<TestRun>("/api/test-runs", {
       method: "POST",
-      body: { sn: scan.value.sn, script_id: script.id, station: selectedStation.value || undefined },
+      // ask_on_fail：测试项失败且 on_fail=stop 时弹窗让操作员选择「继续后续测试 / 停止」
+      body: { sn: scan.value.sn, script_id: script.id, station: selectedStation.value || undefined, ask_on_fail: true },
     });
     if (token !== pollToken) return; // 请求期间执行台已被清空
     run.value = created;

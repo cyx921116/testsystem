@@ -12,7 +12,7 @@ import { clone, createAction, insertActionAt, updateNode } from "./model";
 import { actionLabels } from "./types";
 import type { Action, FlowDefinition, FlowNode, Path } from "./types";
 
-const props = defineProps<{ definition: FlowDefinition; node: FlowNode; nodePath: Path }>();
+const props = defineProps<{ definition: FlowDefinition; node: FlowNode; nodePath: Path; simple?: boolean }>();
 const emit = defineEmits<{ change: [definition: FlowDefinition]; select: [] }>();
 
 const actions = computed<Action[]>(() => props.node.actions || []);
@@ -103,7 +103,7 @@ function toggleDisabled(index: number) {
           </span>
         </div>
         <div v-if="active === index" class="step-action-editor">
-          <ActionFields :action="action" :protocol="node.protocol" :comm="node.comm" @change="(updated) => updateAt(index, updated)" />
+          <ActionFields :action="action" :protocol="node.protocol" :comm="node.comm" :simple="simple" @change="(updated) => updateAt(index, updated)" />
         </div>
       </div>
     </template>

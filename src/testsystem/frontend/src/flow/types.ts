@@ -40,7 +40,7 @@ export interface FlowNode {
   disabled?: boolean;
   /** 失败后询问是否重测：断言/执行失败时弹窗让操作员决定重测与否（重测从本项第一个动作重跑） */
   retry_ask?: boolean;
-  /** 人工弹窗显示的设备诊断参数 key（control:xxx / monitor:xxx / info:xxx）；不填 = 显示全部 */
+  /** 人工弹窗显示的设备诊断参数 key（control:xxx / monitor:xxx / info:xxx）；不填 = 弹窗不显示设备诊断 */
   diagnostic_params?: string[];
   actions?: Action[];
   // condition 节点

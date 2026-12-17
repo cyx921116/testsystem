@@ -4,7 +4,7 @@
  * 支持勾选「整个设备诊断状态」、勾选某个分组整体（基本控制 / 状态监测 / 设备信息），
  * 或只勾选单个参数；执行时人工弹窗只显示所选部分并醒目高亮。
  * 变量目录与「设备操控 → 设备诊断」页、人工弹窗共用 lib/deviceDiagnostics.ts，
- * 新增/改名诊断变量只需改那一份。不选 = 弹窗显示全部诊断参数（兼容老流程）。
+ * 新增/改名诊断变量只需改那一份。不勾选 = 弹窗不显示设备诊断区（也不查询设备）。
  */
 import { computed, ref, watchEffect } from "vue";
 import { DIAG_CONTROLS, DIAG_INFOS, DIAG_MONITORS } from "../lib/deviceDiagnostics";
@@ -117,13 +117,13 @@ function clear() {
     <summary>
       <span class="diag-param-title">人工弹窗显示哪些设备诊断参数</span>
       <span class="diag-param-count" :class="{ on: chosenCount > 0 }">
-        {{ allSelected ? "已选整个诊断状态" : chosenCount ? `已选 ${chosenCount} 项` : "未选 · 弹窗显示全部" }}
+        {{ allSelected ? "已选整个诊断状态" : chosenCount ? `已选 ${chosenCount} 项` : "未选 · 弹窗不显示诊断" }}
       </span>
     </summary>
     <div class="diag-param-body">
       <div class="diag-param-actions">
         <span class="diag-param-note">
-          仅 Carvera 通讯项生效。勾选后测试执行时，人工弹窗<b>只显示</b>所勾选的内容并醒目高亮；不勾选则显示全部诊断参数但不强调。
+          仅 Carvera 通讯项生效。勾选后测试执行时，人工弹窗<b>只显示</b>所勾选的内容并醒目高亮；<b>不勾选则弹窗不显示设备诊断区</b>（也不查询设备诊断）。
         </span>
         <span class="diag-param-spacer" />
         <button type="button" class="text-button" :disabled="!chosenCount" @click.prevent="clear">清空勾选</button>

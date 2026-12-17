@@ -1,1 +1,0 @@
-import{ft as e,k as t,l as n,mt as r,p as i,y as a}from"./api-UxmcnKsp.js";var o=a({__name:`StatusBadge`,props:{status:{}},setup(a){let o=a,s=n(()=>o.status||`PENDING`);return(n,a)=>(t(),i(`span`,{class:e([`badge`,`badge-${s.value.toLowerCase()}`])},r(s.value),3))}});export{o as t};

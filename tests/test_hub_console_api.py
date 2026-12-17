@@ -786,6 +786,36 @@ def test_import_table_template_and_parse(hub):
     assert client.post("/api/scripts/import-table", content=b"not a spreadsheet").status_code == 422
 
 
+def test_export_table_on_hub(hub):
+    """Hub 控制台也能导出 v1 流程 Excel：按已保存流程（有草稿导出草稿）与按编辑器草稿 POST，均可再导入。"""
+    from testsystem.flow_table import import_table
+
+    client = hub.client
+    document = definition()
+    flow = create_flow(client, document)
+    exported = client.get(f"/api/scripts/{flow['id']}/export-table")
+    assert exported.status_code == 200, exported.text
+    assert exported.headers["content-type"].startswith("application/vnd.openxmlformats")
+    assert "filename*=UTF-8''" in exported.headers["content-disposition"]
+    back = import_table(exported.content)
+    assert back["valid"] is True, back["errors"]
+    assert back["definition"]["name"] == document["name"]
+    assert len(back["definition"]["steps"]) == len(document["steps"])
+
+    # 编辑器草稿（含未保存修改）直接导出，不落库
+    draft = copy.deepcopy(document)
+    draft["steps"][0]["name"] = "改过的名字"
+    response = client.post("/api/scripts/export-table", json={"definition": draft})
+    assert response.status_code == 200, response.text
+    assert import_table(response.content)["definition"]["steps"][0]["name"] == "改过的名字"
+
+    v2 = {"schema_version": 2, "name": "控制流", "product_model": "PROD-1", "variables": {}, "subflows": {},
+          "steps": [{"id": "t1", "name": "测试项", "type": "test", "on_fail": "stop", "protocol": "simulator",
+                     "timeout_ms": 5000, "retries": 0, "actions": [{"type": "sleep", "duration_ms": 1}]}]}
+    assert client.post("/api/scripts/export-table", json={"definition": v2}).status_code == 422
+    assert client.get("/api/scripts/999999/export-table").status_code == 404
+
+
 # ---------- 云端：只读 ----------
 
 
@@ -818,6 +848,7 @@ def test_cloud_role_is_read_only(tmp_path):
 
         attempts = [
             ("post", "/api/scripts", {"json": {"definition": definition()}}),
+            ("post", "/api/scripts/export-table", {"json": {"definition": definition()}}),
             ("post", "/api/mes/products", {"json": {"code": "X-1", "name": "x"}}),
             ("put", "/api/mes/stations/ST-A", {"json": {"enabled": False}}),
             ("delete", "/api/mes/stations/ST-A", {}),
