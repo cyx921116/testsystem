@@ -17,7 +17,17 @@ from fastapi.testclient import TestClient
 
 import testsystem.app as app_module
 from testsystem.database import Database
-from testsystem.flow_table import COLUMNS, FlowTableError, build_definition, import_table, read_workbook, template_workbook
+from testsystem.compiler import compile_script
+from testsystem.flow_table import (
+    COLUMNS,
+    DETAIL_COLUMNS,
+    FlowTableError,
+    build_definition,
+    export_workbook,
+    import_table,
+    read_workbook,
+    template_workbook,
+)
 from testsystem.utils import attachment_headers
 
 INDEX = {column.key: position for position, column in enumerate(COLUMNS)}
@@ -511,3 +521,187 @@ def test_disabled_action_is_skipped(admin: TestClient) -> None:
     assert run["status"] == "PASS"
     printed = [entry for item in run["items"] for entry in item["prints"]]
     assert any("已屏蔽" in entry["label"] for entry in printed)
+
+
+# ---------- Excel 导出（详细格式）：导出 → 再导入 ----------
+
+DETAIL_INDEX = {column.key: position for position, column in enumerate(DETAIL_COLUMNS)}
+
+
+def detail_flow() -> dict:
+    """覆盖 v1 全部动作类型和扩展字段的流程定义（经编译规范化）。"""
+    raw = {
+        "schema_version": 1, "name": "导出完整流程", "product_model": "PM-1", "station_code": "ST-1",
+        "max_retests": 2, "variables": {"limit": 10, "flag": True},
+        "steps": [
+            {
+                "id": "all_actions", "name": "全部动作", "protocol": "simulator", "timeout_ms": 20000,
+                "retries": 2, "on_fail": "continue", "retry_ask": True,
+                "diagnostic_params": ["monitor:estop", "info:rssi"],
+                "actions": [
+                    {
+                        "type": "request", "data": "AT+V?\r\n", "encoding": "hex", "save_as": "resp",
+                        "send_mode": "decimal", "codec": {"send_type": "uint16"},
+                        "receive_mode": "fields", "parse": {"header": "AA55", "fields": [{"name": "v", "type": "uint8"}]},
+                        "can_id": "0x123",
+                    },
+                    {"type": "send", "data": {"a": 1}, "encoding": "json", "send_mode": "json"},
+                    {"type": "receive", "save_as": "rx", "timeout_ms": 2000, "size": 128},
+                    {"type": "execute", "operation": "status", "params": {"a": 1, "b": "x"}, "save_as": "st"},
+                    {"type": "read_signals", "signals": ["x_minus", "y_plus"]},
+                    {"type": "set", "variable": "count", "value": 3},
+                    {"type": "set", "variable": "label", "value": "true"},
+                    {"type": "set", "variable": "obj", "value": {"k": [1, True, None]}},
+                    {"type": "calc", "variable": "diff", "expression": "abs(${a} - ${b})"},
+                    {
+                        "type": "extract", "source": "${resp} raw", "pattern": r"V([\d.]+)",
+                        "variable": "volt", "group": 1, "value_type": "number",
+                    },
+                    {"type": "assert", "actual": "${volt}", "operator": "between", "expected": [3.6, 4.2], "message": "电压异常"},
+                    {"type": "assert", "actual": "${label}", "operator": "equals", "expected": "true"},
+                    {"type": "assert", "actual": "${count}", "operator": "gt", "expected": 2},
+                    {"type": "assert", "actual": "last_response", "operator": "truthy"},
+                    {"type": "sleep", "duration_ms": 250},
+                    {
+                        "type": "flash", "firmware": "${fw}", "save_as": "firmware_result", "flasher": "ch1",
+                        "serialport": "COM5", "target": "app",
+                        "options": {"erase": False, "verify": True, "reset": False, "timeout_ms": 120000},
+                        "variables": {"x": 1},
+                    },
+                    {"type": "print", "value": "${volt}", "label": "电压"},
+                    {"type": "confirm", "message": "请确认", "timeout_ms": 30000},
+                    {
+                        "type": "input", "message": "输入读数", "variable": "manual", "min": 0, "max": 100,
+                        "unit": "V", "send_data": "SET ${manual}", "optional_if_set": True, "timeout_ms": 60000,
+                    },
+                    {"type": "camera_view", "message": "看画面", "host": "192.168.1.5", "timeout_ms": 5000},
+                    {
+                        "type": "ble_provision", "ssid": "MyWiFi", "password": "secret",
+                        "device_name": "MK_1", "device_address": "AA:BB:CC:DD:EE:FF", "save_as": "ble",
+                        "options": {"scan_timeout_ms": 5000, "wifi_list": True},
+                    },
+                    {"type": "assert", "actual": "${resp}", "operator": "equals", "expected": "12", "disabled": True},
+                ],
+            },
+            {
+                "id": "typed_values", "name": "类型断言", "protocol": "simulator", "timeout_ms": 5000,
+                "retries": 0, "on_fail": "stop",
+                "actions": [
+                    {"type": "set", "variable": "s", "value": "007"},
+                    {"type": "assert", "actual": "${s}", "operator": "equals", "expected": "007"},
+                    {"type": "assert", "actual": "${s}", "operator": "equals", "expected": "OK"},
+                    {"type": "assert", "actual": "${s}", "operator": "equals", "expected": 12},
+                    {"type": "assert", "actual": "${s}", "operator": "equals", "expected": "json:raw"},
+                    {"type": "assert", "actual": "${s}", "operator": "equals", "expected": [1, "a"]},
+                    {"type": "assert", "actual": "${s}", "operator": "equals", "expected": True},
+                    {"type": "assert", "actual": "${s}", "operator": "equals", "expected": "${limit}"},
+                ],
+            },
+            {
+                "id": "disabled_step", "name": "屏蔽步骤", "protocol": "simulator", "timeout_ms": 5000,
+                "retries": 0, "on_fail": "stop", "disabled": True,
+                "actions": [{"type": "sleep", "duration_ms": 1}],
+            },
+        ],
+    }
+    return compile_script(raw, comm_items=None, firmware_resolver=lambda name: None)
+
+
+def edit_exported(data: bytes, edits: dict[tuple[str, int], Any]) -> bytes:
+    """把导出工作簿「测试流程」表的 (列 key, 行号) 改成新值，再保存成字节。"""
+    workbook = openpyxl.load_workbook(io.BytesIO(data))
+    sheet = workbook["测试流程"]
+    for (key, row), value in edits.items():
+        sheet.cell(row=row, column=DETAIL_INDEX[key] + 1, value=value)
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def test_export_workbook_roundtrip_template_and_layout() -> None:
+    """模板导入出的 v1 流程导出成详细表格：三张表齐全、表头与列定义一致，再导入得到同一份定义。"""
+    payload = import_table(template_workbook())
+    definition = payload["definition"]
+    data = export_workbook(definition)
+    workbook = openpyxl.load_workbook(io.BytesIO(data))
+    assert workbook.sheetnames == ["测试流程", "流程信息", "说明"]
+    assert [cell.value for cell in workbook["测试流程"][1]] == [column.title for column in DETAIL_COLUMNS]
+    assert workbook["流程信息"]["A1"].value == "流程名称"
+    back = import_table(data)
+    assert back["valid"] is True and back["errors"] == [] and back["warnings"] == []
+    assert back["definition"] == definition
+
+
+def test_export_workbook_roundtrip_all_actions_and_fields() -> None:
+    """全部动作类型、高级字段、屏蔽/询问重测/诊断参数/流程变量导出再导入都不丢。"""
+    definition = detail_flow()
+    data = export_workbook(definition)
+    back = import_table(data, comm_items=None)
+    assert back["valid"] is True, back["errors"]
+    assert back["definition"] == definition
+    assert [row["name"] for row in back["rows"]] == ["全部动作", "类型断言", "屏蔽步骤"]
+    assert len(back["rows"]) == 3  # 预览仍按测试项一行一个
+
+
+def test_export_workbook_rejects_v2_and_empty() -> None:
+    """控制流 v2 和不含测试项的定义不能导出 Excel。"""
+    with pytest.raises(FlowTableError, match="控制流"):
+        export_workbook({"schema_version": 2, "name": "x", "product_model": "p", "steps": []})
+    with pytest.raises(FlowTableError, match="没有测试项"):
+        export_workbook({"schema_version": 1, "name": "x", "product_model": "p", "steps": []})
+
+
+def test_detail_export_import_reports_row_and_column_errors() -> None:
+    """详细表格里改坏一行：错误带 Excel 行号与列名；编译错误也映射回对应行和列。"""
+    definition = detail_flow()
+    data = export_workbook(definition)
+    bad_action = edit_exported(data, {("action", 2): "飞起来"})
+    result = import_table(bad_action, comm_items=None)
+    assert result["valid"] is False and result["definition"] is None
+    assert result["errors"][0]["row"] == 2 and result["errors"][0]["column"] == "动作"
+    bad_timeout = edit_exported(data, {("timeout_ms", 2): 999999})
+    result = import_table(bad_timeout, comm_items=None)
+    assert result["valid"] is False
+    assert any(error["row"] == 2 and error["column"] == "超时(ms)" for error in result["errors"])
+    bad_first = edit_exported(data, {("protocol", 2): "不存在的协议"})
+    result = import_table(bad_first, comm_items=None)
+    assert result["errors"][0]["row"] == 2 and result["errors"][0]["column"] == "协议"
+
+
+def test_export_table_endpoints(admin: TestClient) -> None:
+    """导出接口：按已保存流程导出，或直接导出编辑器里的草稿；v2 / 校验失败 422；操作工不能 POST。"""
+    definition = dict(import_table(template_workbook())["definition"], name="导出接口测试", product_model="PM-1")
+    created = admin.post("/api/scripts", json={"definition": definition})
+    assert created.status_code == 201, created.text
+    script_id = created.json()["id"]
+    saved = admin.get(f"/api/scripts/{script_id}").json()["definition"]
+
+    response = admin.get(f"/api/scripts/{script_id}/export-table")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/vnd.openxmlformats-officedocument.spreadsheetml")
+    assert "filename*=UTF-8''" in response.headers["content-disposition"]
+    assert import_table(response.content, comm_items=None)["definition"] == saved
+
+    draft = admin.post("/api/scripts/export-table", json={"definition": definition})
+    assert draft.status_code == 200
+    assert import_table(draft.content, comm_items=None)["definition"] == saved
+
+    v2 = {
+        "schema_version": 2, "name": "控制流", "product_model": "PM-1", "variables": {}, "subflows": {},
+        "steps": [{"id": "t1", "name": "测试项", "type": "test", "on_fail": "stop", "protocol": "simulator",
+                   "timeout_ms": 5000, "retries": 0, "actions": [{"type": "sleep", "duration_ms": 1}]}],
+    }
+    v2_created = admin.post("/api/scripts", json={"definition": v2})
+    assert v2_created.status_code == 201, v2_created.text
+    v2_export = admin.get(f"/api/scripts/{v2_created.json()['id']}/export-table")
+    assert v2_export.status_code == 422 and "v1" in v2_export.json()["detail"]
+    assert admin.post("/api/scripts/export-table", json={"definition": v2}).status_code == 422
+
+    invalid = {"schema_version": 1, "name": "坏流程", "product_model": "PM-1", "steps": [{"id": "s1", "name": "x", "protocol": "simulator", "actions": []}]}
+    bad_export = admin.post("/api/scripts/export-table", json={"definition": invalid})
+    assert bad_export.status_code == 422 and "errors" in bad_export.json()["detail"]
+    assert admin.get("/api/scripts/999999/export-table").status_code == 404
+
+    operator = TestClient(app_module.app)
+    login(operator, "operator", "operator123")
+    assert operator.post("/api/scripts/export-table", json={"definition": definition}).status_code == 403

@@ -169,7 +169,7 @@ watch(() => session.user, (user) => { if (user) ensureStationsLoaded(); }, { imm
             :to="item.path"
             class="nav-item"
             :class="{ active: route.path === item.path }"
-            :title="collapsed ? item.title : ''"
+            :title="item.title"
           >
             <NavIcon :name="item.icon" />
             <span>{{ item.title }}</span>
@@ -179,7 +179,7 @@ watch(() => session.user, (user) => { if (user) ensureStationsLoaded(); }, { imm
       <!-- 用户会话：头像、姓名角色、修改密码与退出 -->
       <div class="user-session">
         <span class="user-avatar">{{ (session.user.display_name || session.user.username || "—").slice(0, 1).toUpperCase() }}</span>
-        <div>
+        <div class="user-session-info">
           <strong>{{ session.user.display_name }}</strong>
           <small>{{ roleText(session.user.role) }} · {{ session.user.username }}</small>
         </div>
@@ -195,7 +195,7 @@ watch(() => session.user, (user) => { if (user) ensureStationsLoaded(); }, { imm
       <header class="topbar">
         <div class="topbar-left">
           <button
-            class="icon-button"
+            class="icon-button sidebar-toggle"
             type="button"
             :title="collapsed ? '展开侧边栏' : '收起侧边栏'"
             :aria-label="collapsed ? '展开侧边栏' : '收起侧边栏'"

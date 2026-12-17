@@ -302,7 +302,7 @@ async function copySha(item: HubFirmware) {
 
 <style scoped>
 .stat-meta b { color: var(--text); font-weight: 600; }
-.search { width: 240px; }
+.search { width: 240px; max-width: 100%; }
 .release { display: flex; align-items: end; flex-wrap: wrap; gap: 12px 14px; }
 .release .field { flex: 0 1 150px; min-width: 130px; }
 .release .field.grow { flex: 1 1 200px; }

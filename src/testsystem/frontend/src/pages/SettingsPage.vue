@@ -568,4 +568,5 @@ onMounted(() => {
 .restore-help code { padding: 1px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-3); color: var(--text); font: 12px var(--font-mono); }
 
 .audit-filter { padding: 14px 18px; border-bottom: 1px solid var(--border); }
+@media (max-width: 720px) { .audit-filter { padding: 12px 14px; } }
 </style>

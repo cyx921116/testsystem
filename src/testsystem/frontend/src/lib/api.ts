@@ -54,7 +54,25 @@ interface ApiOptions {
   body?: unknown;
 }
 
-export async function api<T = unknown>(url: string, options: ApiOptions = {}): Promise<T> {
+/** 把失败响应的文本解析成可读的 ApiError（JSON / 编译错误列表 / 纯文本兜底）。 */
+function buildApiError(status: number, text: string, url: string): ApiError {
+  let payload: any = null;
+  if (text) {
+    try { payload = JSON.parse(text); } catch { payload = text; }
+  }
+  let message = payload?.detail || payload?.message || `请求失败（HTTP ${status}）`;
+  if (typeof message === "object") {
+    message = message.message || (Array.isArray(message) ? message.map((item: any) => item.msg).join("；") : JSON.stringify(message));
+    if (payload?.detail?.errors) message += `：${payload.detail.errors.join("；")}`;
+  }
+  const error = new ApiError(message);
+  error.status = status;
+  if (payload?.detail && typeof payload.detail === "object") error.detail = payload.detail;
+  if (status === 401 && !["/api/auth/login", "/api/auth/me"].includes(url)) onUnauthorized?.();
+  return error;
+}
+
+function requestInit(options: ApiOptions): RequestInit {
   const init: RequestInit = { method: options.method || "GET", headers: {} };
   if (options.body !== undefined) {
     if (options.body instanceof Blob) {
@@ -64,31 +82,35 @@ export async function api<T = unknown>(url: string, options: ApiOptions = {}): P
       init.body = JSON.stringify(options.body);
     }
   }
-  let response: Response;
+  return init;
+}
+
+async function fetchOrThrow(url: string, init: RequestInit): Promise<Response> {
   try {
-    response = await fetch(scoped(url), init);
+    const response = await fetch(scoped(url), init);
+    onConnectivity?.(true);
+    return response;
   } catch {
     // 网络层失败（服务重启/停止、连接被重置）：浏览器原文是 "Failed to fetch"，换成可读提示
     onConnectivity?.(false);
     throw new ApiError("无法连接后端服务：服务可能已重启或停止，请刷新页面重试");
   }
-  onConnectivity?.(true);
+}
+
+export async function api<T = unknown>(url: string, options: ApiOptions = {}): Promise<T> {
+  const response = await fetchOrThrow(url, requestInit(options));
   const text = await response.text();
+  if (!response.ok) throw buildApiError(response.status, text, url);
   let payload: any = null;
   if (text) {
     try { payload = JSON.parse(text); } catch { payload = text; }
   }
-  if (!response.ok) {
-    let message = payload?.detail || payload?.message || `请求失败（HTTP ${response.status}）`;
-    if (typeof message === "object") {
-      message = message.message || (Array.isArray(message) ? message.map((item: any) => item.msg).join("；") : JSON.stringify(message));
-      if (payload?.detail?.errors) message += `：${payload.detail.errors.join("；")}`;
-    }
-    const error = new ApiError(message);
-    error.status = response.status;
-    if (payload?.detail && typeof payload.detail === "object") error.detail = payload.detail;
-    if (response.status === 401 && !["/api/auth/login", "/api/auth/me"].includes(url)) onUnauthorized?.();
-    throw error;
-  }
   return payload as T;
+}
+
+/** 下载二进制响应（Excel 导出等）：错误处理与 api() 一致，成功返回 Blob。 */
+export async function apiBlob(url: string, options: ApiOptions = {}): Promise<Blob> {
+  const response = await fetchOrThrow(url, requestInit(options));
+  if (!response.ok) throw buildApiError(response.status, await response.text(), url);
+  return response.blob();
 }

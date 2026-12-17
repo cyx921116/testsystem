@@ -689,4 +689,8 @@ onMounted(() => {
 @media (max-width: 1100px) {
   .report-layout, .source-grid, .choice-grid, .rule-states { grid-template-columns: 1fr; }
 }
+@media (max-width: 700px) {
+  .field-row { grid-template-columns: 1fr; }
+  .master-meta { overflow-wrap: anywhere; }
+}
 </style>

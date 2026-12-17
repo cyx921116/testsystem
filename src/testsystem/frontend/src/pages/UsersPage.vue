@@ -403,7 +403,7 @@ onMounted(() => {
 .role-note strong { font-size: 13.5px; }
 .role-note p { margin-top: 2px; color: var(--text-3); font-size: 12px; line-height: 1.55; }
 
-.user-search { width: 240px; height: 32px; padding: 0 10px; font-size: 12.5px; }
+.user-search { width: 240px; max-width: 100%; height: 32px; padding: 0 10px; font-size: 12.5px; }
 .load-more-row { text-align: center; }
 /* 用户、时间、操作列不折行；空间不够时让“可用功能”的功能芯片换行 */
 .data-table td:nth-child(1), .data-table td:nth-child(5), .data-table td:nth-child(6) { white-space: nowrap; }
@@ -423,7 +423,6 @@ onMounted(() => {
   border-radius: var(--radius);
   background: var(--surface-2);
   font-size: 13px;
-  white-space: nowrap;
   cursor: pointer;
   transition: border-color .12s, background .12s;
 }
@@ -433,4 +432,5 @@ onMounted(() => {
 .form-tip { margin: 0 0 14px; color: var(--text-2); font-size: 12.5px; line-height: 1.6; }
 
 @media (max-width: 1000px) { .role-strip { grid-template-columns: 1fr; } .user-search { width: 180px; } }
+@media (max-width: 600px) { .feature-checks { grid-template-columns: 1fr; } }
 </style>

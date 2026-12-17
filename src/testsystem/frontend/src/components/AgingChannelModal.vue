@@ -324,8 +324,8 @@ section h3 { margin: 0 0 8px; font-size: 13.5px; }
 .stat-table { font-size: 12px; margin-top: 10px; max-width: 640px; }
 .stat-table td:first-child { color: var(--text-3); width: 90px; }
 .stat-table td { font-family: var(--mono); }
-.log-tools { display: flex; align-items: center; gap: 12px; }
-.segmented { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; }
+.log-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.segmented { display: inline-flex; flex-wrap: wrap; max-width: 100%; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; }
 .segmented button { padding: 5px 11px; background: transparent; color: var(--text-2); font-size: 12px; border: 0; cursor: pointer; }
 .segmented button.active { background: var(--primary-soft); color: var(--primary-strong); }
 .log-table tbody tr.expandable { cursor: pointer; }
@@ -333,4 +333,5 @@ section h3 { margin: 0 0 8px; font-size: 13.5px; }
 .inner-table { font-size: 12px; }
 .log-pager { margin-top: 10px; }
 @media (max-width: 860px) { .detail-facts { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 520px) { .detail-facts { grid-template-columns: 1fr; } }
 </style>

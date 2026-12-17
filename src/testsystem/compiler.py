@@ -23,7 +23,7 @@ from .data_codec import (
 )
 
 from .signals import SIGNAL_KEY_PATTERN, SignalError, signal_catalog
-from .utils import regex_backtracking_risk
+from .utils import calc_expression_error, regex_backtracking_risk
 
 # 支持的通讯协议（与 protocols.py 的驱动一一对应）
 SUPPORTED_PROTOCOLS = {
@@ -38,8 +38,8 @@ SUPPORTED_PROTOCOLS = {
     "jlink",
     "carvera",
 }
-# 动作类型：收发/执行设备操作/读取设备信号/变量赋值/文本提数/断言/延时/固件烧录/打印变量/人工确认/人工输入/摄像头实时画面
-ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", "extract", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view", "ble_provision"}
+# 动作类型：收发/执行设备操作/读取设备信号/变量赋值/计算表达式/文本提数/断言/延时/固件烧录/打印变量/人工确认/人工输入/摄像头实时画面
+ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", "calc", "extract", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view", "ble_provision"}
 # 人工交互（confirm/input）超时上限：1 小时（等员工操作的等待不该受测试项 timeout_ms 那种短时限约束）
 INTERACTION_TIMEOUT_MAX_MS = 3600000
 #: “文本提数”存入变量的方式：auto 能转成数字的转数值、其余保持文本；number 必须是数值；text 一律保持文本
@@ -61,6 +61,9 @@ ASSERT_OPERATORS = {
 }
 # 步骤/节点 ID：字母开头，≤40 位
 ID_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,39}$")
+# 人工弹窗设备诊断参数 key：分组前缀（control/monitor/info）+ 参数键
+DIAGNOSTIC_PARAM_PATTERN = re.compile(r"^(control|monitor|info):[a-z0-9_]+$")
+DIAGNOSTIC_PARAMS_MAX = 64
 # 变量名：标准标识符
 VARIABLE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # 工站编号：与 MES 主数据 code 同规则
@@ -177,6 +180,38 @@ def _number(value: Any, label: str, errors: list[str], minimum: int, maximum: in
         errors.append(f"{label} 必须是 {minimum}~{maximum} 之间的数字")
 
 
+def _validate_diagnostic_params(step: dict[str, Any], path: str, errors: list[str]) -> None:
+    """测试项的人工弹窗要显示的设备诊断参数（Carvera 的 status/diagnose 快照）。
+
+    ``diagnostic_params`` 为诊断参数 key 数组（如 ``monitor:estop``、``info:rssi``）；
+    不填或空数组表示弹窗不显示设备诊断区、也不查询设备诊断；重复项自动去重。
+    """
+    value = step.get("diagnostic_params")
+    if value is None:
+        return
+    if not isinstance(value, list):
+        errors.append(f"{path}.diagnostic_params 必须是诊断参数 key 的字符串数组")
+        return
+    if not value:
+        step.pop("diagnostic_params", None)
+        return
+    if len(value) > DIAGNOSTIC_PARAMS_MAX:
+        errors.append(f"{path}.diagnostic_params 最多 {DIAGNOSTIC_PARAMS_MAX} 项")
+        return
+    before = len(errors)
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for index, key in enumerate(value):
+        if not isinstance(key, str) or not DIAGNOSTIC_PARAM_PATTERN.fullmatch(key):
+            errors.append(f"{path}.diagnostic_params[{index}] 不是合法的诊断参数 key（如 monitor:estop、info:rssi）")
+            continue
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(key)
+    if len(errors) == before:
+        step["diagnostic_params"] = cleaned
+
+
 def _validate_interaction_common(action: dict[str, Any], path: str, errors: list[str]) -> None:
     """人工交互动作（confirm/input）的公共字段校验：提示文案必填，timeout_ms 可选（留空一直等）。"""
     message = action.get("message")
@@ -222,6 +257,11 @@ def _validate_input_action(action: dict[str, Any], path: str, errors: list[str])
         action.pop("send_data", None)  # 留空 = 只存变量不下发
     elif not isinstance(send_data, str):
         errors.append(f"{path}.send_data 必须是下发命令文本（支持 ${{变量}}）")
+    optional_if_set = action.get("optional_if_set")
+    if optional_if_set is None or optional_if_set is False:
+        action.pop("optional_if_set", None)  # 缺省/关闭 = 每次都弹窗（老流程行为不变）
+    elif not isinstance(optional_if_set, bool):
+        errors.append(f"{path}.optional_if_set 必须是布尔值（true 表示变量已有值时跳过弹窗）")
 
 
 def _integer(value: Any, label: str, errors: list[str], minimum: int, maximum: int) -> None:
@@ -377,6 +417,13 @@ def _validate_action(
     elif action_type == "set":
         if not VARIABLE_PATTERN.fullmatch(str(action.get("variable", ""))):
             errors.append(f"{path}.variable 不是合法变量名")
+    elif action_type == "calc":
+        if not VARIABLE_PATTERN.fullmatch(str(action.get("variable", ""))):
+            errors.append(f"{path}.variable 不是合法变量名")
+        expression = action.get("expression")
+        problem = calc_expression_error(expression)
+        if problem:
+            errors.append(f"{path}.expression {problem}")
     elif action_type == "assert":
         if "actual" not in action:
             errors.append(f"{path}.actual 不能为空")
@@ -665,6 +712,7 @@ def compile_script(
             step["retry_ask"] = True
         else:
             errors.append(f"{path}.retry_ask 必须是布尔值（true 表示失败后询问操作员是否重测）")
+        _validate_diagnostic_params(step, path, errors)
         actions = step.get("actions")
         if not isinstance(actions, list) or not actions:
             errors.append(f"{path}.actions 至少需要一个动作")

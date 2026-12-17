@@ -70,6 +70,11 @@ export function parseSmartValue(value: unknown): unknown {
 /** 下载文本内容为文件（通讯日志/执行日志/报告导出共用）。 */
 export function downloadText(filename: string, text: string) {
   const blob = new Blob([text || "（空）"], { type: "text/plain;charset=utf-8" });
+  downloadBlob(filename, blob);
+}
+
+/** 下载二进制内容为文件（Excel 导出等）。 */
+export function downloadBlob(filename: string, blob: Blob) {
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
   link.download = filename;

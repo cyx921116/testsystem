@@ -249,6 +249,20 @@ def test_play_silent_success_confirmed_by_status_poll() -> None:
     protocol.close()
 
 
+def test_play_silent_success_does_not_wait_full_timeout() -> None:
+    """通讯项 timeout_ms 很长时，play 静默成功也只能等短窗口就轮询状态，不能卡到整个超时（实测 800s）。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 60000})
+    try:
+        protocol.connect()
+        started = time.monotonic()
+        result = protocol.execute("play", {"path": "/sd/gcodes/demo.nc"})
+        elapsed = time.monotonic() - started
+        assert "加工已开始" in str(result)
+        assert elapsed < 5, f"play 静默成功等待了 {elapsed:.1f}s，应只等 PLAY_REPLY_WINDOW_S=1s"
+    finally:
+        protocol.close()
+
+
 def test_play_silent_then_alarm_reports_halt_reason() -> None:
     """play 静默后状态轮询发现 Alarm：按停机原因报错（未回零等），而不是超时。"""
     protocol, _ = _scripted([

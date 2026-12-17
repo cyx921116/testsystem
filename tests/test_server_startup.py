@@ -250,6 +250,88 @@ def test_is_our_process_frozen_uses_executable_name(monkeypatch):
     assert testsystem._is_our_process(4242) is False
 
 
+def test_process_role_recognizes_role_from_command_line(monkeypatch):
+    """三种角色共用同一个 exe：按命令行里的 --hub / --cloud 区分为不同角色。"""
+    cases = {
+        r'"D:\dist\testsystem\testsystem.exe"': "terminal",
+        r'"D:\dist\testsystem\testsystem.exe" --hub': "hub",
+        r'"D:\dist\testsystem\testsystem.exe" --cloud --port 8200': "cloud",
+        r'"C:\Python\python.exe" "D:\work\src\main.py" --hub': "hub",
+        r'"C:\Python\python.exe" -m uvicorn testsystem.app:app --port 8000': "terminal",
+        r'"D:\work\.venv\Scripts\testsystem-hub.exe" --port 8100': "hub",
+        r'"D:\work\.venv\Scripts\testsystem-cloud.exe"': "cloud",
+    }
+    for command, expected in cases.items():
+        monkeypatch.setattr(testsystem, "_process_command_line", lambda pid, command=command: command)
+        assert testsystem._process_role(4242) == expected, command
+
+
+def test_process_role_falls_back_to_image_name(monkeypatch):
+    """命令行取不到时看镜像名能不能分出 hub / cloud；普通 testsystem.exe 分不出角色返回 None。"""
+    monkeypatch.setattr(testsystem, "_process_command_line", lambda pid: "")
+    for image, expected in {
+        "testsystem-hub.exe": "hub",
+        "testsystem-cloud.exe": "cloud",
+        "testsystem.exe": None,
+    }.items():
+        monkeypatch.setattr(testsystem, "_process_image", lambda pid, image=image: image)
+        assert testsystem._process_role(4242) == expected
+
+
+def test_release_stale_server_refuses_to_kill_other_role_process(monkeypatch, capsys):
+    """Hub 误配到终端端口时，不能因为打包版同名 exe 就把正在跑的终端当残留进程结束掉。"""
+    monkeypatch.setattr(testsystem, "_port_available", lambda host, port: False)
+    monkeypatch.setattr(testsystem, "_probe_running_service", lambda *args, **kwargs: False)
+    monkeypatch.setattr(testsystem, "_read_pid_file", lambda: None)
+    monkeypatch.setattr(testsystem, "_listening_pids", lambda port: [4242])
+    monkeypatch.setattr(testsystem, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(testsystem, "_is_our_process", lambda pid: True)
+    monkeypatch.setattr(testsystem, "_process_role", lambda pid: "terminal")
+    terminated: list[int] = []
+    monkeypatch.setattr(testsystem, "_terminate", lambda pid: terminated.append(pid) or True)
+    with pytest.raises(SystemExit) as excinfo:
+        testsystem._release_stale_server("127.0.0.1", 8000, services=("hub",), role="hub")
+    assert excinfo.value.code == 1
+    assert terminated == []
+    output = capsys.readouterr().out
+    assert "测试终端" in output and "不会结束" in output
+
+
+def test_release_stale_server_kills_same_role_leftover(monkeypatch):
+    """同一角色的残留进程仍然照常清理（角色保护不能把正常的残留清理挡住）。"""
+    monkeypatch.setattr(testsystem, "_port_available", lambda host, port: False)
+    monkeypatch.setattr(testsystem, "_probe_running_service", lambda *args, **kwargs: False)
+    monkeypatch.setattr(testsystem, "_read_pid_file", lambda: None)
+    monkeypatch.setattr(testsystem, "_listening_pids", lambda port: [4242])
+    monkeypatch.setattr(testsystem, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(testsystem, "_is_our_process", lambda pid: True)
+    monkeypatch.setattr(testsystem, "_process_role", lambda pid: "hub")
+    terminated: list[int] = []
+    monkeypatch.setattr(testsystem, "_terminate", lambda pid: terminated.append(pid) or True)
+    monkeypatch.setattr(testsystem, "_wait_port_free", lambda host, port: True)
+    testsystem._release_stale_server("127.0.0.1", 8100, services=("hub",), role="hub")
+    assert terminated == [4242]
+
+
+def test_release_stale_server_does_not_guess_frozen_other_role(monkeypatch, capsys):
+    """打包版同名进程确认不了角色、又不是当前 PID 文件记录的那个：宁可提示也不结束。"""
+    monkeypatch.setattr(testsystem, "_port_available", lambda host, port: False)
+    monkeypatch.setattr(testsystem, "_probe_running_service", lambda *args, **kwargs: False)
+    monkeypatch.setattr(testsystem, "_read_pid_file", lambda: None)
+    monkeypatch.setattr(testsystem, "_listening_pids", lambda port: [4242])
+    monkeypatch.setattr(testsystem, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(testsystem, "_is_our_process", lambda pid: True)
+    monkeypatch.setattr(testsystem, "_process_role", lambda pid: None)
+    monkeypatch.setattr(testsystem.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(testsystem.sys, "executable", r"D:\dist\testsystem\testsystem.exe")
+    terminated: list[int] = []
+    monkeypatch.setattr(testsystem, "_terminate", lambda pid: terminated.append(pid) or True)
+    with pytest.raises(SystemExit):
+        testsystem._release_stale_server("127.0.0.1", 8100, services=("hub",), role="hub")
+    assert terminated == []
+    assert "无法确认它属于哪个角色" in capsys.readouterr().out
+
+
 def test_release_stale_server_leaves_healthy_running_instance_alone(monkeypatch, capsys):
     """上一次启动的服务还活着（能应答健康检查）：不重复启动，更不能把它结束掉。"""
     monkeypatch.setattr(testsystem, "_port_available", lambda host, port: False)

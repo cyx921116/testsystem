@@ -179,13 +179,16 @@ function limitsOf(metric: { limits: { operator: string; value: number }[] }): { 
 </template>
 
 <style scoped>
-.metric-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 12px; }
+.metric-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr)); gap: 12px; }
 .metric { min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 5px; background: rgba(11, 20, 38, .55); }
-.metric-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
-.metric-head h4 { overflow: hidden; color: var(--text); font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.metric-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 6px; }
+.metric-head h4 { color: var(--text); font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
 .metric-stats { flex: 1; grid-template-columns: auto auto auto auto auto auto; justify-content: end; gap: 2px 12px; font-size: 12px; }
 .metric-stats dd { text-align: right; }
 tr.row-selected td { background: var(--primary-soft); }
 .scroll-y-big { max-height: 520px; overflow-y: auto; }
 @media (max-width: 1280px) { .metric-list { grid-template-columns: 1fr; } }
+@media (max-width: 900px) {
+  .metric-stats { flex: 1 1 100%; grid-template-columns: repeat(3, auto minmax(0, 1fr)); justify-content: start; }
+}
 </style>

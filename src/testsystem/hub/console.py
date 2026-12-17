@@ -27,8 +27,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from ..compiler import ID_PATTERN, STATION_CODE_PATTERN
-from ..flow_table import FlowTableError, import_table, template_workbook
+from ..compiler import ID_PATTERN, STATION_CODE_PATTERN, ScriptValidationError, compile_script
+from ..flow_table import FlowTableError, export_workbook, import_table, template_workbook
 from ..protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
 from ..utils import _utc_text, attachment_headers, json_dumps, new_id, utc_now
 from .config import utc_offset_minutes
@@ -398,6 +398,44 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             )
         except FlowTableError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+    def _excel_response(definition: dict[str, Any], fallback: str) -> Response:
+        try:
+            data = export_workbook(definition)
+        except FlowTableError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        stem = "".join(
+            "_" if character in '\\/:*?"<>|\r\n' else character
+            for character in str(definition.get("name") or "flow")
+        ).strip() or "flow"
+        return Response(
+            content=data,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers=attachment_headers(f"{stem}.xlsx", fallback),
+        )
+
+    @router.get("/scripts/{script_id}/export-table")
+    def export_flow_table_by_id(
+        script_id: int, site: str = Query(default="", max_length=64)
+    ) -> Response:
+        """把流程导出成 v1 详细 Excel 表格（有草稿时导出草稿，否则导出正式版本）；只读也可用。"""
+        _code, db, row = _locate(ctx, script_id, site)
+        draft = db.one("SELECT * FROM flow_drafts WHERE uid = ?", (str(row["uid"]),))
+        definition = _loads(draft["definition_json"] if draft is not None else row["definition_json"])
+        return _excel_response(definition, f"flow-{script_id}.xlsx")
+
+    @router.post("/scripts/export-table")
+    def export_flow_table_draft(payload: ScriptPayload) -> Response:
+        """把编辑器当前草稿导出成 Excel（不落库）。"""
+        require_writable(ctx)
+        if int((payload.definition or {}).get("schema_version") or 1) != 1:
+            raise HTTPException(422, "只有步骤式（v1）流程支持导出 Excel；控制流（v2）请使用 JSON 导出")
+        db = ctx.data_for("")
+        try:
+            definition = compile_script(payload.definition, _comm_types(db), None, _resolver(ctx, db))
+        except ScriptValidationError as exc:
+            raise HTTPException(422, {"message": "脚本校验失败，无法导出 Excel", "errors": exc.errors}) from exc
+        return _excel_response(definition, "flow-table.xlsx")
 
     @router.get("/scripts/{script_id}")
     def get_script(

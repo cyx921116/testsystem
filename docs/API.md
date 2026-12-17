@@ -90,7 +90,7 @@
 
 ## 4. 流程 `/api/scripts`
 
-流程定义（v1 步骤式 / v2 控制流）的字段见[项目开发说明 §9](PROJECT_GUIDE.md) 和[控制流说明](CONTROL_FLOW.md)；Excel 表格格式见[用户使用手册 4.5](USER_MANUAL.md)。流程的下载、导出全部在前端完成（下载/复制按 id 取详情，导出全部走 `?include=definition`），**没有**导出接口。
+流程定义（v1 步骤式 / v2 控制流）的字段见[项目开发说明 §9](PROJECT_GUIDE.md) 和[控制流说明](CONTROL_FLOW.md)；Excel 表格格式见[用户使用手册 4.5](USER_MANUAL.md)。流程 JSON 的下载、导出全部在前端完成（下载/复制按 id 取详情，导出全部走 `?include=definition`）；步骤式（v1）流程另有 Excel 导出接口（详细表格格式，一行一个动作，可原样再导入）。
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
@@ -102,7 +102,9 @@
 | POST | `/api/scripts/{script_id}/disable` | 流程编排 | → `{message}`。停用（执行台不再索引），历史报告保留；可重新启用 | 404 `测试脚本不存在或已停用` |
 | DELETE | `/api/scripts/{script_id}` | 流程编排 | → `{ok, message}`。**删除**流程（从流程库移除，`deleted_at` 标记），历史运行与报告保留脚本快照不受影响 | 409 `流程 … 正被进行中的老化任务「…」引用，请先停止该老化任务再删除`；404 `测试脚本不存在或已停用` |
 | GET | `/api/scripts/import-table/template` | 登录即可 | → `.xlsx` 文件（示例行 + 「流程信息」+ 「说明」三张工作表） | — |
-| POST | `/api/scripts/import-table` | 流程编排 | 请求体 = `.xlsx` 原始字节（≤ 5 MB），可选 `?sheet=工作表名` → `{sheet, sheets: [], meta: {name, product_model, station_code, max_retests}, rows: [{row, name, summary}], comm_items: [{name, protocol, label, exists}], definition, valid, errors: [{row, column, message}], warnings: []}`。**只解析不保存**：确认后把 `definition` 交给新建 / 更新接口 | 422 空文件 / 超过 5 MB / 不是 xlsx / 找不到表头 / 工作表不存在 |
+| GET | `/api/scripts/{script_id}/export-table` | 登录即可 | → `.xlsx` 附件：把已保存的 v1 步骤式流程导出成详细表格（「测试流程」含测试项信息与逐行动作、「流程信息」+「说明」；可原样再导入）；停用的流程也能导出 | 404 `测试脚本不存在或已停用`；422 控制流（v2）流程不支持导出 Excel |
+| POST | `/api/scripts/export-table` | 流程编排 | `{definition}`（编辑器当前草稿，含未保存修改）→ `.xlsx` 附件；先编译校验再导出，不落库 | 422 编译失败 `{message, errors[]}`；422 控制流（v2）或空流程 |
+| POST | `/api/scripts/import-table` | 流程编排 | 请求体 = `.xlsx` 原始字节（≤ 5 MB），可选 `?sheet=工作表名` → `{sheet, sheets: [], meta: {name, product_model, station_code, max_retests, variables}, rows: [{row, name, summary}], comm_items: [{name, protocol, label, exists}], definition, valid, errors: [{row, column, message}], warnings: []}`。**只解析不保存**：确认后把 `definition` 交给新建 / 更新接口。支持导入模板的简易格式（一行一个测试项）与导出接口生成的详细格式（表头含「动作序号」列，一个测试项可占多行动作） | 422 空文件 / 超过 5 MB / 不是 xlsx / 找不到表头 / 工作表不存在 |
 
 **流程摘要对象**：`{id, name, product_model, station_code, version, enabled, step_count, uid, sync_state, created_at, updated_at}`，不含 `definition`。
 
@@ -158,6 +160,8 @@
 | PUT | `/api/flasher/config` | 固件烧录 | `{backend, config?: 参数对象}` → `{backend, config}`；同步成通道配置的默认通道（兼容旧接口） | 422 `不支持的烧录后端：…` |
 | POST | `/api/flasher/test` | 固件烧录 | `{backend, config?}` → `{ok, message}`。用请求体里的参数探测，不保存 | 422 `不支持的烧录后端：…` |
 | GET | `/api/serial-ports` | 固件烧录、烧录台、通讯配置、手动控制 | → `[{device, description, hwid}]`（本机串口枚举，不连接） | 409 缺 pyserial |
+| GET | `/api/flash-bench` | 烧录台 | → `{rows: [{backend, param, product, firmware, sn, target, config}], row_job_ids: [(int\|null)], updated_at?}`。烧录台上次保存的工位、每行参数与各工位绑定的任务 ID（程序重启/换浏览器/切页返回后自动恢复；从未保存过或旧版状态没有 `row_job_ids` 时为空数组） | 401 / 403 |
+| PUT | `/api/flash-bench` | 烧录台 | `{rows: [{backend, param, product, firmware, sn, target, config?}] (≤64), row_job_ids?: [(int\|null)] (≤64)}` → 同结构 + `updated_at`。整体保存烧录台工作台状态（已选工位、连接/固件/SN/槽位、该行已保存的烧录参数与工位当前绑定的任务）；单终端一份 | 422 `烧录台状态过大…`（超过 64KB） |
 | POST | `/api/flash-jobs` | 烧录台 | `{items: [{profile? 或 backend?+config?, firmware, sn?, target?, product_model?}] (1–32), station?}` → 201 `任务[]`。烧录台批量提交：行内手动烧录传 `backend` + 本行 `config`（串口随任务保存在 `flash_jobs.config_json`，不会写进通道），按命名通道提交只传 `profile`；`product_model` 为产品主索引（烧录台行选产品随任务/追溯记录留痕，固件登记的产品与所选不一致时拒绝，通用固件放行）；每条任务独立执行，并行上限 = 设置 `flash_job_parallel`；提交前校验通道/固件/串口占用 | 409 `烧录通道…不存在` / `固件未登记` / `未选择串口` / `串口 … 正被 … 占用` / `同一批里被选了两次`；422 `固件 … 登记的产品是 … 与所选产品 … 不一致` |
 | GET | `/api/flash-jobs/active` | 烧录台 | → `任务[]`（QUEUED/RUNNING，烧录台轮询进度） | 401 / 403 |
 | GET | `/api/flash-jobs` | 烧录台 | 查询参数 `limit`（默认 50，≤200）→ 最近结束的 `任务[]`（含失败与取消） | 401 / 403 |
@@ -202,12 +206,12 @@
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
 | POST | `/api/test-runs/scan` | 生产测试（正式测试的预检；“流程编排”权限不能借它跑正式测试） | `{sn(≤128), script_id, station?}` → `{sn, product_model, can_start, report, active_run_id, attempt, max_attempts, message}`。`station` 是执行台选的工站，不传用终端工位。不写运行记录。**合格与复测按「SN + 流程」判定**：`report` 只带本流程最近一份报告（给“查看已有报告”用），`attempt` / `max_attempts` 也只数本流程；MES 配置关掉 `repeat_test_guard` 时这两条不拦截，`max_attempts` 返回 0（表示不限） | 404 流程不存在或已停用；422 `SN 格式不符合规则：…`；500 SN 规则本身配置错了，或规则有回溯风险（只有升级前保存的规则才会走到这里，提示去系统设置里简化）。SN 已绑定别的产品型号时 `can_start: false`，`message` 说明已绑型号（绑定只在首次扫码建立，不会被改写） |
-| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {mode?: "breakpoint"\|"only"\|"from", breakpoints?: [节点ID], target?: 节点ID}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。`debug.mode` 省略时是 `breakpoint`（从头执行、按断点暂停）；`only` 只执行 `target` 一个测试项；`from` 跳过 `target` 之前的测试项、从它开始执行到结束（`only`/`from` 必须带 `target`，且目标必须在流程里）。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）；422 `debug.mode 只能是 breakpoint / only / from` / `只执行/从选中步骤执行时必须指定 debug.target（测试节点 ID）` / `调试目标测试项 X 不在流程里`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 在本流程已测试合格…` / `该 SN 在本流程复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
+| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), ask_on_fail?, debug?: {mode?: "breakpoint"\|"only"\|"from", breakpoints?: [节点ID], target?: 节点ID}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。`debug.mode` 省略时是 `breakpoint`（从头执行、按断点暂停）；`only` 只执行 `target` 一个测试项；`from` 跳过 `target` 之前的测试项、从它开始执行到结束（`only`/`from` 必须带 `target`，且目标必须在流程里）。`ask_on_fail: true`（生产执行台发起时默认带）：未勾 `retry_ask` 且 `on_fail=stop` 的测试项失败、后面还有测试项时弹 `continue_ask` 询问是否继续后续测试；调试运行忽略该字段。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）；422 `debug.mode 只能是 breakpoint / only / from` / `只执行/从选中步骤执行时必须指定 debug.target（测试节点 ID）` / `调试目标测试项 X 不在流程里`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 在本流程已测试合格…` / `该 SN 在本流程复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
 | GET | `/api/test-runs/active` | 生产测试或流程编排 | → `运行详情[]`（**列表**，全部工位的活动正式运行，按开始时间倒序）。多工位并行时一台电脑只取自己工位的那条，**调试运行不在内** | — |
 | GET | `/api/test-runs/debug-active` | 流程编排 | → 未结束的调试运行详情，或 `null`。流程编排页刷新后找回调试窗口用 | 401 / 403 |
 | GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次 | 404 运行不存在 |
 | POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"stop"}` → `运行详情`。只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行。例外：运行正停在人工确认 / 人工输入弹窗上（不在断点上）时，`stop` 同样受理；`only`/`from` 直接执行模式没有暂停点，`stop` 随时受理（当前测试项跑完后退出）。均按“操作员终止测试”收尾 | 403；409 `该运行当前未处于调试暂停状态`（没暂停、已结束、上一条还没被执行；直接执行模式除 stop 外） |
-| POST | `/api/test-runs/{run_id}/interaction` | 生产测试或流程编排（弹窗等谁，谁就能确认；产线操作工不需要流程编排权限） | `{interaction_id, action: "confirm"\|"input"\|"abort", value?}` → `运行详情`。受理员工在人工确认 / 人工输入弹窗上的操作：`confirm` 确认继续；`input` 提交数值（`value` 必须是 JSON 数字，整数保持整数；按流程里配置的最小 / 最大值校验）；`abort` 终止整次测试。**返回 200 的操作一定会被执行**（与调试命令同一套防丢规则）；并行分支里一处 `abort`，这次运行其余的弹窗一并终止 | 404 运行不存在；409 `该交互不存在或已被处理`（交互 ID 不属于这次运行、已被处理、已超时、上一条还没被执行）/ `该交互已受理，请等待执行`；422 `请输入数字` / `输入值不能小于 X` / `输入值不能大于 X` / `操作类型与弹窗不符`（弹窗继续等，改了重提） |
+| POST | `/api/test-runs/{run_id}/interaction` | 生产测试或流程编排（弹窗等谁，谁就能确认；产线操作工不需要流程编排权限） | `{interaction_id, action: "confirm"\|"input"\|"camera_view"\|"abort"\|"retry"\|"skip"\|"retry_ask"\|"continue", value?}` → `运行详情`。受理员工在人工确认 / 人工输入 / 失败询问弹窗上的操作：`confirm` / `camera_view` 确认继续；`input` 提交数值（`value` 必须是 JSON 数字，整数保持整数；按流程里配置的最小 / 最大值校验）；`retry` 重新测试此测试项；`retry_ask` / `skip` / `continue` 用于失败询问弹窗（重测 / 按失败策略 / 本项失败后继续后续测试）；`abort` 终止整次测试。**返回 200 的操作一定会被执行**（与调试命令同一套防丢规则）；并行分支里一处 `abort`，这次运行其余的弹窗一并终止 | 404 运行不存在；409 `该交互不存在或已被处理`（交互 ID 不属于这次运行、已被处理、已超时、上一条还没被执行）/ `该交互已受理，请等待执行`；422 `请输入数字` / `输入值不能小于 X` / `输入值不能大于 X` / `操作类型与弹窗不符`（弹窗继续等，改了重提） |
 
 **运行详情**：
 
@@ -238,7 +242,7 @@
 
 **调试状态** `{paused, paused_at, mode: "step"|"continue", start_mode: "breakpoint"|"only"|"from", target, target_done, breakpoints: [步骤ID], variables, prints: [{label, value, attempt, step}], finished}`。`start_mode` 是执行范围（`breakpoint` 断点单步 / `only` 只执行选中步骤 / `from` 从选中步骤开始）；`target` 是 `only`/`from` 的目标测试节点 ID，`target_done` 表示目标是否真的执行到（`from` 可能被前置条件跳过，此时运行 `error` 会说明）。`variables` 暂停时是即将执行的那个测试项**执行前**的变量，执行完立刻刷新为执行后的值；调试结束后仍返回最终状态（`finished: true`）。`only`/`from` 不暂停，没有单步/继续命令；被跳过的 v1 测试项保持 `PENDING`，`message` 为「未执行（调试：…）」。
 
-**人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作）`interactions: [{id, run_id, kind: "confirm"|"input"|"retry_ask", message, item_path, unit, min, max, timeout_ms, created_at, diagnostics?}]`。`diagnostics` 可选：当前测试项的通讯项是 Carvera 协议时带上设备诊断快照 `{status, diag, updated_at, error?}`（`status` 为 `?` 状态查询的解析结果、`diag` 为 `diagnose` 的解析结果，等待弹窗期间每秒刷新；`error` 是读取失败的说明，只用于弹窗提示，不拦截流程）；其它协议不带该字段。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面的项为 `操作员终止测试，本项未执行`。含这两个动作的流程不能用于老化（无人值守，通道会一直等）。
+**人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作，以及测试项失败询问弹窗）`interactions: [{id, run_id, kind: "confirm"|"input"|"camera_view"|"retry_ask"|"continue_ask", message, item_path, on_fail?, unit, min, max, timeout_ms, created_at, diagnostics?, diagnostics_params?}]`。`retry_ask` = 测试项勾了「失败后询问是否重测」；`continue_ask` = 运行带 `ask_on_fail: true`、测试项 `on_fail=stop` 且后面还有测试项，失败后询问是否继续后续测试；失败询问弹窗带 `on_fail: "stop"|"continue"` 供前端显示按钮文案。`diagnostics` 可选：仅当测试项勾选了 `diagnostic_params` 且当前测试项的通讯项是 Carvera 协议时带上设备诊断快照 `{status, diag, updated_at, error?}`（`status` 为 `?` 状态查询的解析结果、`diag` 为 `diagnose` 的解析结果，等待弹窗期间每秒刷新；`error` 是读取失败的说明，只用于弹窗提示，不拦截流程）；未勾选诊断参数或其它协议不带该字段（也不查询设备诊断）。`diagnostics_params` 可选：测试项编辑时勾选的诊断参数 key 列表（如 `["monitor:estop", "info:rssi"]`，对应 `control:`/`monitor:`/`info:` 分组；勾选整个设备诊断状态或整个分组时展开为该范围内的全部 key）；未配置时不带该字段，弹窗不显示设备诊断区。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。失败询问弹窗的 `continue` 动作让本项记 FAIL、后续测试项照常执行（覆盖本项 `on_fail=stop`，整体运行仍判 FAIL）；`skip` 按本项 `on_fail` 处理；`retry_ask` 整项从头重跑。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面的项为 `操作员终止测试，本项未执行`。含 `confirm` / `input` 动作或 `retry_ask` 的流程不能用于老化（无人值守，通道会一直等）。
 
 **扫码预检的判定顺序**（`message` 按先命中的那条给出）：本流程已有合格报告 → 本流程复测次数用完 → 本工位有正式测试在跑（`active_run_id` 是它，执行台据此恢复）→ 本工位被暂停的单步调试占着（`active_run_id` 仍为 `null`，不交给执行台）→ 该 SN 正在其他工位测试中 → 流程要用的串口 / 设备被占用 → 全部工位 RUNNING 总数达到并行上限（`max_parallel_tests`）→ 上次失败允许复测 → 可以开始。前两条按「SN + 流程」判定，MES 配置关掉 `repeat_test_guard` 时整体跳过（任何 SN 可用任意流程反复测试）。
 
@@ -550,6 +554,15 @@ if run["status"] == "FAIL":
 ```bash
 curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
   --data-binary @流程表格.xlsx "http://127.0.0.1:8000/api/scripts/import-table"
+```
+
+导出 v1 步骤式流程为 Excel（已保存流程或编辑器草稿）：
+
+```bash
+curl -s -b cookie.txt -o "流程.xlsx" "http://127.0.0.1:8000/api/scripts/12/export-table"
+curl -s -b cookie.txt -H "Content-Type: application/json" \
+  -d '{"definition": {"schema_version": 1, "name": "导出测试", "product_model": "PM-1", "steps": [...]}}' \
+  "http://127.0.0.1:8000/api/scripts/export-table"
 ```
 
 ## 15. 0.3.0 的改动（相对提交 `f9a15cb`）

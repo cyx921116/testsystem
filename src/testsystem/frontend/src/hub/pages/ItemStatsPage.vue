@@ -208,8 +208,8 @@ const seriesList = computed(() => detail.value?.series ?? []);
 .series-list { display: flex; flex-direction: column; gap: 14px; }
 .series { min-width: 0; }
 .series + .series { padding-top: 12px; border-top: 1px solid var(--border); }
-.series-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
-.series-head h4 { overflow: hidden; color: var(--text); font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.series-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 6px; }
+.series-head h4 { color: var(--text); font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
 .series-head h4 span { color: var(--text-3); font-weight: 400; }
 .series-stats { flex: 1; grid-template-columns: repeat(5, auto minmax(0, auto)); gap: 2px 10px; font-size: 12px; }
 .series-stats dd { text-align: right; }
@@ -217,4 +217,7 @@ const seriesList = computed(() => detail.value?.series ?? []);
 .spec { color: var(--text-2); font-size: 12px; white-space: nowrap; }
 .scroll-big { max-height: 560px; overflow-y: auto; }
 .notice .text-button { margin-left: 8px; }
+@media (max-width: 900px) {
+  .series-stats { flex: 1 1 100%; grid-template-columns: repeat(3, auto minmax(0, 1fr)); }
+}
 </style>

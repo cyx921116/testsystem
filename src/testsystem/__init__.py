@@ -290,19 +290,47 @@ def _is_our_process(pid: int) -> bool:
     return any(marker in command for marker in _SOURCE_MARKERS)
 
 
+def _process_role(pid: int) -> str | None:
+    """从进程命令行/镜像名判断它属于哪个角色；判断不了返回 None。
+
+    三种角色共用同一个打包 exe，光看文件名分不开；命令行里的 ``--hub`` / ``--cloud`` 才是角色标记。
+    """
+    command = _process_command_line(pid)
+    if command:
+        tokens = [token.strip('"') for token in command.lower().split()]
+        if any(token == "--cloud" or token.endswith(("testsystem-cloud", "testsystem-cloud.exe")) for token in tokens):
+            return "cloud"
+        if any(token == "--hub" or token.endswith(("testsystem-hub", "testsystem-hub.exe")) for token in tokens):
+            return "hub"
+        return "terminal"
+    image_name = Path(_process_image(pid)).name.lower()
+    if image_name.startswith("testsystem-cloud"):
+        return "cloud"
+    if image_name.startswith("testsystem-hub"):
+        return "hub"
+    return None
+
+
 def _release_stale_server(
-    host: str, port: int, services: tuple[str, ...] = ("testsystem",), tls: bool = False
+    host: str,
+    port: int,
+    services: tuple[str, ...] = ("testsystem",),
+    tls: bool = False,
+    role: str = "",
 ) -> None:
     """启动前端口被占用时的处理，分三种情况：
 
     1. 占用者能正常应答本系统的健康检查——上一次启动的服务还在运行：不重复启动，提示后退出
        （以前会把还在跑的那个直接结束掉，正在执行的测试和老化的通道会跟着中断）；
-    2. 占用者能确认是本系统的残留进程（PID 文件记录的，或命令行/文件名对得上）但不响应——
-       上次异常退出留下的，结束它并释放端口；
-    3. 无法确认归属（其他程序，或结束后端口仍不释放）——不结束任何进程，打印手动处理的命令后退出。
+    2. 占用者能确认是**当前角色**的残留进程（PID 文件记录的，或命令行/文件名对得上且不是另一角色）
+       但不响应——上次异常退出留下的，结束它并释放端口；
+    3. 无法确认归属（其他程序、其他角色，或结束后端口仍不释放）——不结束任何进程，打印手动处理的
+       命令后退出。
 
     ``services`` / ``tls`` 决定怎么认“还在运行的服务”：每种角色只认自己那个服务名——Hub 的端口上
-    如果应答的是终端的健康检查，对 Hub 来说就是“别的程序占着端口”，不能当成自己。
+    如果应答的是终端的健康检查，对 Hub 来说就是“别的角色占着端口”，不能当成自己。``role`` 用来
+    区分“另一个角色的进程”：打包版三种角色共用同名 exe，不能只看文件名就结束端口占用者，否则
+    Hub 误配到终端端口时会直接把正在跑的终端挤下去。
     """
     if _port_available(host, port):
         return
@@ -318,7 +346,25 @@ def _release_stale_server(
     for pid in _listening_pids(port):
         if pid == os.getpid() or not _pid_alive(pid):
             continue
-        if pid != recorded and not _is_our_process(pid):
+        is_recorded = pid == recorded
+        if not is_recorded and not _is_our_process(pid):
+            continue
+        occupant_role = _process_role(pid)
+        if role and occupant_role and occupant_role != role:
+            label = str(_ROLE_MODES[occupant_role]["label"])
+            print(
+                f"错误：端口 {port} 被{label}（PID {pid}）占用，不是当前角色的残留进程，不会结束它。\n"
+                f"请先关闭那个服务的窗口，或给当前角色换一个端口（例如 --port {port + 10}）后重试。",
+                flush=True,
+            )
+            raise SystemExit(1)
+        if role and not is_recorded and occupant_role is None and getattr(sys, "frozen", False):
+            # 打包版同名进程无法确认角色时宁可放弃自动清理，也不能误杀正在运行的另一个角色
+            print(
+                f"端口 {port} 被同为 {Path(sys.executable).name} 的进程（PID {pid}）占用，无法确认它属于哪个角色，"
+                "为免误伤不会自动结束。",
+                flush=True,
+            )
             continue
         print(f"检测到上次异常退出的服务进程仍占用端口 {port}（PID {pid}），正在结束该进程…", flush=True)
         if _terminate(pid) and _wait_port_free(host, port):
@@ -603,7 +649,7 @@ def main(argv: list[str] | None = None) -> None:
 
             for warning in cloud_security_warnings(settings):
                 logger.warning("云端安全提醒：%s", warning)
-        _release_stale_server(settings.host, settings.port, services=(str(mode["service"]),), tls=settings.tls)
+        _release_stale_server(settings.host, settings.port, services=(str(mode["service"]),), tls=settings.tls, role=role)
         _write_pid_file()
         tls_options: dict[str, str] = {}
         if settings.tls:

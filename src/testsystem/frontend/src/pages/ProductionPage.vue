@@ -67,20 +67,29 @@ const productOptions = computed(() => {
   return options;
 });
 
-/** 工站候选：主数据启用工站 + “不限工站”（产品有未绑定工站的流程时）+ 流程绑定的主数据外工站。 */
+/** 工站候选：当前产品的主数据启用工站（含通用工站 product_model 为空）+ “不限工站”（产品有未绑定工站的流程时）+ 流程绑定的主数据外工站。 */
 const stationOptions = computed(() => {
-  const productScripts = selectedProduct.value
-    ? candidates.value.filter((script) => script.product_model === selectedProduct.value)
+  const product = selectedProduct.value;
+  const productScripts = product
+    ? candidates.value.filter((script) => script.product_model === product)
     : [];
-  const enabledStations = data.master.stations.filter((item) => item.enabled);
+  // 只带出当前产品的工站：工站归属了其他产品时不进入候选；空 product_model = 通用工站，所有产品可用
+  const enabledStations = product
+    ? data.master.stations.filter((item) => item.enabled && (!item.product_model || item.product_model === product))
+    : [];
   if (!enabledStations.length) {
-    return [...new Set(productScripts.map((script) => script.station_code || ""))];
+    // 没有可用主数据工站时退回流程绑定的工站，但同样排除明确归属其他产品的工站
+    const foreign = new Set(data.master.stations
+      .filter((item) => item.product_model && item.product_model !== product)
+      .map((item) => item.code));
+    return [...new Set(productScripts.map((script) => script.station_code || "").filter((code) => !code || !foreign.has(code)))];
   }
   const stations = enabledStations.map((item) => item.code);
   if (productScripts.some((script) => !(script.station_code || ""))) stations.unshift("");
   productScripts.forEach((script) => {
     const code = script.station_code || "";
-    if (code && !stations.includes(code)) stations.push(code);
+    const stationProduct = data.master.stations.find((item) => item.code === code)?.product_model || "";
+    if (code && (!stationProduct || stationProduct === product) && !stations.includes(code)) stations.push(code);
   });
   return stations;
 });
@@ -395,7 +404,8 @@ async function startTest() {
     const token = pollToken;
     const created = await api<TestRun>("/api/test-runs", {
       method: "POST",
-      body: { sn: scan.value.sn, script_id: script.id, station: selectedStation.value || undefined },
+      // ask_on_fail：测试项失败且 on_fail=stop 时弹窗让操作员选择「继续后续测试 / 停止」
+      body: { sn: scan.value.sn, script_id: script.id, station: selectedStation.value || undefined, ask_on_fail: true },
     });
     if (token !== pollToken) return; // 请求期间执行台已被清空
     run.value = created;
@@ -769,7 +779,7 @@ onUnmounted(() => {
 .banner-text { flex: 1; min-width: 0; }
 .banner-text strong { display: block; font-size: 16px; font-weight: 600; line-height: 1.3; }
 .banner-text strong small { margin-left: 8px; font-family: var(--mono); font-size: 14px; font-weight: 600; opacity: .85; }
-.banner-text span { display: block; margin-top: 2px; color: var(--text-2); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.banner-text span { display: block; margin-top: 2px; color: var(--text-2); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .banner-text .verdict { font-size: 32px; font-weight: 700; letter-spacing: 4px; line-height: 1.15; }
 .banner-text .verdict small { font-size: 16px; letter-spacing: 2px; }
 .banner-actions { display: flex; gap: 8px; flex: none; }
@@ -826,7 +836,8 @@ onUnmounted(() => {
 .scan-feedback .text-button { margin-left: 8px; }
 
 /* 测试项明细：序号 / 名称 / 实测值 / 判定条件 / 耗时 / 结果 */
-.table-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px 8px; }
+.test-table { min-width: 560px; }
+.table-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 14px 18px 8px; }
 .table-head h3 { font-size: 14px; font-weight: 600; }
 .table-head span { margin-left: 10px; color: var(--text-3); font-size: 12px; }
 /* 右侧：「回到当前项」+ 整体状态；徽标自己的左边距在这里由 gap 管 */
@@ -918,5 +929,12 @@ onUnmounted(() => {
 @media (max-width: 760px) {
   .pickers { grid-template-columns: 1fr; }
   .banner-text .verdict { font-size: 24px; letter-spacing: 2px; }
+  .result-banner { flex-wrap: wrap; }
+  .banner-actions { width: 100%; justify-content: flex-end; }
+}
+@media (max-width: 600px) {
+  .scan-row { flex-wrap: wrap; }
+  .sn-input { flex: 1 1 200px; }
+  .start-button { flex: 1 1 auto; }
 }
 </style>

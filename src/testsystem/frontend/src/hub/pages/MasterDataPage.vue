@@ -309,7 +309,7 @@ async function remove(row: Row) {
 
 <style scoped>
 .stat-meta b { color: var(--text); font-weight: 600; }
-.search { width: 200px; }
+.search { width: 200px; max-width: 100%; }
 td.actions { white-space: nowrap; }
 .field-error { color: var(--fail); }
 .notice { margin-bottom: 12px; }

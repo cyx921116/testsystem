@@ -18,6 +18,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import math
 import re
 import select
 import socket
@@ -75,10 +76,113 @@ from .data_codec import CODEC_OVERRIDE_KEYS, decode_payload, encode_payload
 from .flasher import jlink_interface
 from .protocol_definitions import PROTOCOL_DEFINITIONS
 from .serial_ports import describe_serial_error, resolve_carvera_port
+from .utils import resolve_path
 
 
 class ProtocolError(RuntimeError):
     """协议连接/收发/操作失败（消息面向用户，可直接展示在测试项与提示中）。"""
+
+
+#: wait_for 支持的比较操作符（与流程断言操作符同一套命名）
+_WAIT_OPERATORS = frozenset({
+    "equals", "not_equals", "contains", "not_contains",
+    "gt", "gte", "lt", "lte", "between", "truthy", "exists",
+})
+
+#: get wp 地址回读行：新固件 Probe Addr:[%u]；旧固件异步推送行 WP power: [3.61v], addr: [%u]
+_PROBE_ADDRESS_RE = re.compile(r"(?:Probe\s+Addr|addr)\s*:\s*\[(\d+)\]", re.IGNORECASE)
+
+
+def _parse_probe_address(text: Any) -> int | None:
+    """从 get wp 应答文本里提取无线探针地址（兼容新旧固件两种行格式）。"""
+    match = _PROBE_ADDRESS_RE.search(str(text or ""))
+    return int(match.group(1)) if match else None
+
+
+def _coerce_wait_expected(value: Any) -> Any:
+    """把 UI/JSON 里可能以文本保存的期望值转成合适的类型（数字、[下限, 下限]、布尔）。"""
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return value
+    if text.startswith(("[", "{", '"')):
+        try:
+            return json.loads(text)
+        except (TypeError, ValueError):
+            return value
+    if "," in text:
+        parts = [part.strip() for part in text.split(",")]
+        if parts and all(re.fullmatch(r"-?\d+(?:\.\d+)?", part) for part in parts):
+            return [float(part) if "." in part else int(part) for part in parts]
+        return value
+    if re.fullmatch(r"-?\d+", text):
+        return int(text)
+    if re.fullmatch(r"-?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", text):
+        return float(text)
+    if text.lower() in {"true", "false"}:
+        return text.lower() == "true"
+    return value
+
+
+def _wait_match(actual: Any, operator: str, expected: Any) -> bool:
+    """判断设备当前值是否满足等待条件（数值近似相等、区间、文本包含等）。"""
+    if operator in {"equals", "not_equals"}:
+        # 数值字段允许期望值以 UI 文本保存（"1" 与 1 等价）；文本字段保留原文比较，
+        # 不要把文本 "1" 强制转成数字后再去和字符串比较（那样永远不相等）。
+        actual_number = isinstance(actual, (int, float)) and not isinstance(actual, bool)
+        if actual_number:
+            coerced = _coerce_wait_expected(expected)
+            if isinstance(coerced, (int, float)) and not isinstance(coerced, bool):
+                equal = math.isclose(float(actual), float(coerced), rel_tol=1e-9, abs_tol=1e-12)
+            else:
+                equal = actual == expected
+        elif isinstance(actual, bool):
+            equal = actual == _coerce_wait_expected(expected)
+        else:
+            equal = actual == expected
+        return equal if operator == "equals" else not equal
+    if operator in {"contains", "not_contains"}:
+        # contains/not_contains 是文本（或容器）包含判断：期望值保持用户输入原文，
+        # 不能把 "1" 先转成整数 1 再 `1 in "<Idle|...>"`（TypeError 被吞成 False）。
+        if isinstance(actual, str):
+            if expected is None:
+                found = False
+            elif isinstance(expected, str):
+                found = expected in actual
+            else:
+                found = str(expected) in actual
+        else:
+            raw_expected = expected
+            coerced = _coerce_wait_expected(expected)
+            try:
+                found = raw_expected in actual or coerced in actual
+            except TypeError:
+                found = False
+        return found if operator == "contains" else not found
+    if operator in {"gt", "gte", "lt", "lte", "between"}:
+        expected = _coerce_wait_expected(expected)
+        try:
+            number = float(actual)
+            if operator == "between":
+                return (
+                    isinstance(expected, (list, tuple)) and len(expected) == 2
+                    and float(expected[0]) <= number <= float(expected[1])
+                )
+            target = float(expected)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return {
+            "gt": number > target,
+            "gte": number >= target,
+            "lt": number < target,
+            "lte": number <= target,
+        }[operator]
+    if operator == "truthy":
+        return bool(actual)
+    if operator == "exists":
+        return actual is not None and actual != ""
+    return False
 
 
 #: 打开串口失败且错误文本含这些关键词时，提示串口可能被别的连接占用
@@ -1200,8 +1304,12 @@ class CarveraProtocol(BaseProtocol):
         with self._io_guard():
             return self._request(data, encoding, timeout_ms)
 
-    def _request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
-        """request 的无锁实现：发送指令帧并分派响应（状态/诊断/文本/G 代码/收集模式）。"""
+    def _request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000, include_info: bool = False) -> Any:
+        """request 的无锁实现：发送指令帧并分派响应（状态/诊断/文本/G 代码/收集模式）。
+
+        include_info=True 时 G/M 代码把分发器终帧之前的信息行一并返回（按行拼接），
+        供 raw 动作在弹窗/报告里展示固件原文（如 ATC loosed!、M376 结果行、M942 提示行）。
+        """
         self.connect()
         self._drain_stale_frames()
         command = str(data).strip()
@@ -1219,9 +1327,15 @@ class CarveraProtocol(BaseProtocol):
             if command[:1] in self.GCODE_LINE_PREFIXES:
                 terminal, info = self._request_gcode(deadline)
                 if self._atc_queued(command, info):
-                    return self._wait_atc_done()
-                if re.match(r"^G28(?:\s|$)", command):
+                    atc_info: list[str] = []
+                    terminal = self._wait_atc_done(atc_info)
+                    if include_info and atc_info:
+                        # ATC 脚本执行期间固件打印的进度/结果行（如调平 Max deviation）也并入原文
+                        info.extend(atc_info)
+                elif re.match(r"^G28(?:\s|$)", command):
                     self._wait_home_tail()
+                if include_info and info:
+                    return "\n".join([*info, str(terminal)])
                 return terminal
             if head in {"abort", "suspend", "resume"}:
                 return self._player_request(head, deadline)
@@ -1264,11 +1378,18 @@ class CarveraProtocol(BaseProtocol):
         """普通文本指令：返回第一个 0x90 应答；? / diagnose 返回解析后的字典。
 
         固件会主动推送异步 0x90 行（WP 电压/地址、Done ATC、G28 means… 等，见 ASYNC_PUSH_PATTERNS），
-        等待时跳过并记日志（get wp 在旧固件上的应答本身就是 WP 行，不跳）；?/diagnose 由专门
-        帧类型应答，任何 0x90 文本帧都跳过并继续等对应帧。
+        等待时跳过并记日志；?/diagnose 由专门帧类型应答，任何 0x90 文本帧都跳过并继续等对应帧。
+        get wp 特地等到带地址的应答行：新固件 Probe Addr:[%u]，旧固件 WP power: [...], addr: [%u]；
+        中间的 ok/提示行跳过（防止把 ok 当回读结果导致地址提取失败）。
         """
+        seen: list[str] = []
         while True:
-            frame = self._wait_frame(deadline)
+            try:
+                frame = self._wait_frame(deadline)
+            except ProtocolError as exc:
+                if command.startswith("get wp") and seen:
+                    raise ProtocolError(f"{exc}（设备已输出：{' / '.join(seen[-3:])}）") from None
+                raise
             if frame.type == PTYPE_STATUS_RES:
                 if command == CMD_STATUS:
                     return parse_status(frame.text)
@@ -1286,6 +1407,15 @@ class CarveraProtocol(BaseProtocol):
                 if command in {CMD_STATUS, "diagnose"}:
                     if text:
                         log_comm("EVT", f"跳过异步/无关文本帧：{text[:80]}")
+                    continue
+                if command.startswith("get wp"):
+                    if re.match(r"^error\b", text, re.IGNORECASE):
+                        raise ProtocolError(f"设备返回错误：{text}")
+                    if _parse_probe_address(text) is not None:
+                        return text.strip()
+                    if text.strip():
+                        seen.append(text.strip()[:60])
+                        log_comm("EVT", f"跳过 get wp 非地址行：{text[:80]}")
                     continue
                 if text and self._is_async_push(text) and not self._expects_push_line(command, text):
                     log_comm("EVT", f"跳过异步推送行：{text[:80]}")
@@ -1339,11 +1469,13 @@ class CarveraProtocol(BaseProtocol):
     def _wait_async_line(
         self, deadline: float, matcher: re.Pattern[str], timeout_message: str,
         abort_pattern: re.Pattern[str] | None = None,
+        info_out: list[str] | None = None,
     ) -> str:
         """等待固件异步推送的结果/终行（0x90 文本帧）：跳过状态/诊断帧与无关行，命中返回该行。
 
         失败/中断行（FAILURE_TEXT，或 abort_pattern 命中的行如 Kernel is halted!）按设备错误抛出；
         超时抛 ProtocolError(timeout_message + 期间输出的前几行)。
+        info_out 非空时把等待期间收到的无关行也按原顺序追加进去（ATC 脚本执行输出供 include_info 展示/解析）。
         """
         info: list[str] = []
         while True:
@@ -1372,18 +1504,24 @@ class CarveraProtocol(BaseProtocol):
                 info.append(line)
                 if len(info) > 20:  # 只留最近若干行做诊断输出
                     info.pop(0)
+                if info_out is not None:
+                    info_out.append(line)
+                    if len(info_out) > 200:
+                        info_out.pop(0)
 
-    def _wait_atc_done(self) -> str:
+    def _wait_atc_done(self, info_out: list[str] | None = None) -> str:
         """ATC 脚本（M6T/M491/M495…）入队后等固件异步推送 “Done ATC”，返回该行。
 
         固件 ATCHandler::on_main_loop 逐步执行 script_queue：每一步把脚本行与它自己的 ok 打到
         控制台，队列清空且回到间隙位后打 “Done ATC”。ok 只是入队确认，Done ATC 才是完成信号。
+        info_out 非空时收集脚本执行期间打印的所有行（如调平的 Max deviation）。
         """
         deadline = time.monotonic() + self.ATC_RESULT_WAIT_S
         return self._wait_async_line(
             deadline, re.compile(r"^Done ATC\b"),
             f"等待 ATC 脚本完成超时：{self.ATC_RESULT_WAIT_S:.0f}s 内未收到 Done ATC 完成行",
             abort_pattern=self.ATC_ABORT_TEXT,
+            info_out=info_out,
         )
 
     def _wait_home_tail(self) -> None:
@@ -1437,6 +1575,251 @@ class CarveraProtocol(BaseProtocol):
                 if self.FAILURE_TEXT.match(line):
                     raise ProtocolError(f"设备返回错误：{line}")
                 info.append(line)
+
+    def _spindle_speed(self, params: dict[str, Any]) -> dict[str, Any]:
+        """设置主轴转速，轮询固件反馈的 spindle.current 直到稳定，再判断转速区间。
+
+        固件转速上升需要时间且实际转速会抖动：不能拿“第一次进入区间”当达标（升速途中
+        必然穿过区间边缘）。这里连续取 ``samples`` 次状态读数，全部落在 ``expected``
+        范围内且极差 ≤ ``tolerance`` 才算稳定；同时记录首次进入范围的耗时 ``first_ms``
+        与稳定完成耗时 ``stable_ms``（从下发 M3 指令起按固件反馈计算，用于 0→24000 升速时间）。
+        """
+        raw_rpm = params.get("rpm")
+        if isinstance(raw_rpm, bool) or raw_rpm in (None, ""):
+            raise ProtocolError("spindle_speed 需要 rpm 参数")
+        try:
+            rpm_float = float(raw_rpm)
+            if not rpm_float.is_integer():
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            raise ProtocolError("spindle_speed 的 rpm 必须是整数") from None
+        rpm = int(rpm_float)
+        if not 0 <= rpm <= 30000:
+            raise ProtocolError("spindle_speed 的 rpm 范围为 0~30000")
+        raw_expected = params.get("expected")
+        if raw_expected in (None, ""):
+            low, high = (0.0, 50.0) if rpm == 0 else (rpm * 0.95, rpm * 1.05)
+        else:
+            expected = _coerce_wait_expected(raw_expected)
+            if (
+                not isinstance(expected, (list, tuple)) or len(expected) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in expected)
+            ):
+                raise ProtocolError("spindle_speed 的 expected 必须是 [下限, 上限]（留空按目标 ±5%）")
+            low, high = float(expected[0]), float(expected[1])
+            if low > high:
+                raise ProtocolError("spindle_speed 的 expected 下限不能大于上限")
+        try:
+            tolerance_value = params.get("tolerance")
+            if tolerance_value in (None, ""):
+                tolerance = max(50.0, rpm * 0.02)
+            else:
+                tolerance = abs(float(tolerance_value))
+            if tolerance <= 0:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            raise ProtocolError("spindle_speed 的 tolerance 必须大于 0") from None
+        try:
+            samples_value = params.get("samples")
+            samples = 3 if samples_value in (None, "") else int(samples_value)
+        except (TypeError, ValueError):
+            raise ProtocolError("spindle_speed 的 samples 必须是整数") from None
+        if not 1 <= samples <= 20:
+            raise ProtocolError("spindle_speed 的 samples 范围为 1~20")
+        poll_ms = params.get("poll_ms")
+        if poll_ms in (None, ""):
+            poll_ms = 500
+        try:
+            poll_s = max(20, min(5000, int(poll_ms))) / 1000
+        except (TypeError, ValueError):
+            raise ProtocolError("spindle_speed 的 poll_ms 必须是整数") from None
+        timeout_value = params.get("timeout_ms")
+        if timeout_value in (None, ""):
+            timeout_ms = 60000
+        else:
+            try:
+                timeout_ms = int(timeout_value)
+            except (TypeError, ValueError):
+                raise ProtocolError("spindle_speed 的 timeout_ms 必须是整数") from None
+        if timeout_ms <= 0:
+            raise ProtocolError("spindle_speed 的 timeout_ms 必须大于 0")
+
+        initial = self.request(CMD_STATUS, timeout_ms=min(timeout_ms, 5000))
+        initial_state = str(initial.get("state", "")).strip()
+        if initial_state.upper() == "ALARM":
+            raise ProtocolError(
+                f"设备处于 Alarm 状态{self._halt_detail(initial.get('halt_reason'))}，无法设置主轴转速"
+            )
+        start_rpm = initial.get("spindle", {}).get("current")
+        try:
+            start_rpm = float(start_rpm) if start_rpm is not None else None
+        except (TypeError, ValueError):
+            start_rpm = None
+        started_at = time.monotonic()
+        self.request(f"M3 S{rpm}", timeout_ms=timeout_ms)
+        deadline = started_at + timeout_ms / 1000
+        window: list[float] = []
+        recent: list[float] = []
+        first_ms: int | None = None
+        stable_ms: int | None = None
+        last_state = initial_state
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                status = self.request(CMD_STATUS, timeout_ms=max(1, min(int(remaining * 1000), 1000)))
+            except ProtocolError as exc:
+                last_error = str(exc)
+                wait_s = min(poll_s, max(0.0, deadline - time.monotonic()))
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            state = str(status.get("state", "")).strip()
+            last_state = state or last_state
+            if state.upper() == "ALARM":
+                raise ProtocolError(
+                    f"设置主轴 {rpm} 转过程中设备进入 Alarm 状态{self._halt_detail(status.get('halt_reason'))}"
+                )
+            current = status.get("spindle", {}).get("current")
+            if isinstance(current, bool) or not isinstance(current, (int, float)):
+                last_error = f"状态报文缺少主轴实际转速（S 字段）：{current!r}"
+                wait_s = min(poll_s, max(0.0, deadline - time.monotonic()))
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            current = float(current)
+            elapsed_ms = int((time.monotonic() - started_at) * 1000)
+            recent.append(current)
+            if len(recent) > 8:
+                recent.pop(0)
+            if low <= current <= high:
+                if first_ms is None:
+                    first_ms = elapsed_ms
+                window.append(current)
+                if len(window) > samples:
+                    window.pop(0)
+                if len(window) == samples and (max(window) - min(window)) <= tolerance:
+                    stable_ms = elapsed_ms
+                    break
+            else:
+                window.clear()  # 脱离目标范围：重新累计连续稳定样本
+            wait_s = min(poll_s, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                time.sleep(wait_s)
+        if stable_ms is None:
+            span = f"{max(window) - min(window):.1f}" if len(window) >= 2 else "未知"
+            detail = (
+                f"目标 {rpm} rpm，范围 {low:g}~{high:g}，稳定要求连续 {samples} 次极差 ≤{tolerance:g} rpm；"
+                f"最近读数 {[round(v, 1) for v in recent[-6:]]}（当前窗口极差 {span}），"
+                f"最后状态 {last_state or '未知'}"
+            )
+            if last_error:
+                detail += f"，最后错误 {last_error}"
+            raise ProtocolError(f"等待主轴转速稳定超时（{timeout_ms} ms）：{detail}")
+        final_rpm = window[-1]
+        jitter = max(window) - min(window) if len(window) >= 2 else 0.0
+        return {
+            "target": rpm,
+            "rpm": round(final_rpm, 1),
+            "start_rpm": None if start_rpm is None else round(start_rpm, 1),
+            "expected": [low, high],
+            "tolerance": tolerance,
+            "samples": samples,
+            "values": [round(value, 1) for value in window],
+            "jitter": round(jitter, 1),
+            "first_ms": first_ms,
+            "stable_ms": stable_ms,
+            "stable_s": round(stable_ms / 1000, 2),
+            "elapsed_ms": stable_ms,
+            "state": last_state,
+            "temp": status.get("spindle", {}).get("temp"),
+        }
+
+    def _probe_address(self, params: dict[str, Any]) -> dict[str, Any]:
+        """无线探针地址设置/回读（M470 S<addr> + get wp）：校验 16 位截断并可靠解析回读地址。
+
+        A1S v0.0.13 / 1.0.9 的 M470 都用 16 位地址写入（A1S 固件反编译见 uxth / ldrh），
+        5 位机器编号 >65535 时会按低 16 位生效；这里把请求值与固件实际地址分开返回，
+        并在回读不一致时重试（兼容新固件 Probe Addr:[%u] 与旧固件异步 WP power: [...], addr: [%u]）。
+        """
+        raw_timeout = params.get("timeout_ms")
+        if raw_timeout in (None, ""):
+            timeout_ms = 5000
+        else:
+            try:
+                timeout_ms = int(raw_timeout)
+            except (TypeError, ValueError):
+                raise ProtocolError("probe_address 的 timeout_ms 必须是整数毫秒") from None
+            if timeout_ms <= 0:
+                raise ProtocolError("probe_address 的 timeout_ms 必须大于 0")
+        raw_address = params.get("address")
+        requested: int | None = None
+        effective: int | None = None
+        if raw_address not in (None, ""):
+            if isinstance(raw_address, bool):
+                raise ProtocolError("probe_address 的 address 必须是整数")
+            try:
+                value = float(raw_address)
+                if not value.is_integer():
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                raise ProtocolError("probe_address 的 address 必须是整数") from None
+            requested = int(value)
+            if not 0 <= requested <= 0xFFFFFFFF:
+                raise ProtocolError("probe_address 的 address 必须在 0~4294967295 之间")
+            effective = requested & 0xFFFF
+            self.request(f"M470 S{requested}", timeout_ms=timeout_ms)
+        deadline = time.monotonic() + timeout_ms / 1000
+        actual: int | None = None
+        last_line = ""
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                line = str(self.request("get wp", timeout_ms=max(1, int(remaining * 1000))))
+            except ProtocolError as exc:
+                last_error = str(exc)
+                if deadline - time.monotonic() <= 0:
+                    break
+                time.sleep(0.15)
+                continue
+            last_line = line.strip()
+            parsed = _parse_probe_address(last_line)
+            if parsed is None:
+                last_error = f"get wp 应答里没有地址：{last_line!r}"
+                time.sleep(0.15)
+                continue
+            actual = parsed
+            if requested is None or actual == effective:
+                break
+            last_error = f"回读地址 {actual} 与期望 16 位地址 {effective} 不一致"
+            time.sleep(0.15)
+        if actual is None:
+            raise ProtocolError(f"探针地址回读失败：{last_error or '无应答'}")
+        if requested is not None and actual != effective:
+            raise ProtocolError(
+                f"探针地址校验失败：输入 {requested}（16 位地址应为 {effective}），"
+                f"get wp 回读 {actual}（{last_line}）"
+            )
+        wrapped = requested is not None and requested != effective
+        if requested is None:
+            summary = f"固件回读地址 {actual}"
+        elif wrapped:
+            summary = f"输入 {requested} 超出 16 位，固件按低 16 位地址 {actual} 写入（{requested} & 0xFFFF）"
+        else:
+            summary = f"输入地址 {requested}，固件回读 {actual}"
+        return {
+            "requested": requested,
+            "effective": actual if requested is None else effective,
+            "address": actual,
+            "wrapped": wrapped,
+            "response": last_line,
+            "summary": summary,
+        }
 
     def _probe_pair(self, timeout_ms: int) -> str:
         """M471 无线探针配对：等 ok 后继续收配对结果行（WP PAIR SUCCESS!/TIMEOUT!）并返回。
@@ -1664,7 +2047,10 @@ class CarveraProtocol(BaseProtocol):
         误报成超时、也避免把“没执行”误报成成功。
         """
         try:
-            result = self.request(f"play {path}", timeout_ms=max(timeout_ms, int(self.PLAY_REPLY_WINDOW_S * 1000)))
+            # 只等一个短窗口收错误/Playing：调用方 timeout_ms（通讯项默认可能长达十几分钟）
+            # 不能用作等待静默应答的时长，否则新一代固件静默成功时整条流程会被卡住十几分钟。
+            reply_window_ms = max(1, min(int(timeout_ms), int(self.PLAY_REPLY_WINDOW_S * 1000)))
+            result = self.request(f"play {path}", timeout_ms=reply_window_ms)
         except ProtocolError as exc:
             if str(exc).startswith(self.TIMEOUT_MESSAGE):
                 result = None  # 新一代固件成功时静默
@@ -1842,6 +2228,8 @@ class CarveraProtocol(BaseProtocol):
             if not 0 <= rpm <= 15000:
                 raise ProtocolError("主轴转速取值范围为 0~15000（规约 M3）")
             return self.request(f"M3 S{rpm}", timeout_ms=timeout)
+        if operation == "spindle_speed":
+            return self._spindle_speed(params)
         if operation == "spindle_fan_on":  # M811 S<n>（主轴风扇 20~100）
             percent = int(params.get("percent", 100))
             if not 20 <= percent <= 100:
@@ -1929,11 +2317,19 @@ class CarveraProtocol(BaseProtocol):
             return self._upload_file(params, timeout)
         if operation == "discover":
             return self._discover(params)
+        if operation == "probe_address":
+            return self._probe_address(params)
+        if operation == "wait_for":
+            return self._wait_for(params)
+        if operation == "wait_motion":
+            return self._wait_motion(params)
+        if operation == "move":
+            return self._move(params)
         if operation == "raw":
             command = str(params.get("command", "")).strip()
             if not command:
                 raise ProtocolError("raw 操作需要 command 参数")
-            return self.request(command, timeout_ms=timeout)
+            return self._request(command, timeout_ms=timeout, include_info=bool(params.get("include_info")))
         if operation == "raw_frame":
             return self._raw_frame(params, timeout)
         raise ProtocolError(f"不支持的 Carvera 操作：{operation}")
@@ -2050,6 +2446,233 @@ class CarveraProtocol(BaseProtocol):
         local_path = str(params.get("local_path", "")).strip()
         if local_path:
             self._upload_file({"local_path": local_path, "path": device_path}, timeout_ms)
+
+    def _halt_detail(self, reason: Any) -> str:
+        """状态帧 H: 停机原因码 → 带中文说明的括号文本（无原因返回空串）。"""
+        if not isinstance(reason, int) or isinstance(reason, bool):
+            return f"（代码 {reason}）" if reason not in (None, "") else ""
+        label = self.HALT_REASON_LABELS.get(reason)
+        return f"（{label}，代码 {reason}）" if label else f"（代码 {reason}）"
+
+    def _poll_timeout_ms(self, params: dict[str, Any]) -> int:
+        """读取等待操作的 timeout_ms（缺省用通讯项配置超时）并校验为正数。"""
+        value = params.get("timeout_ms")
+        if value in (None, ""):
+            value = self.config.get("timeout_ms", 2000)
+        try:
+            timeout_ms = int(value)
+        except (TypeError, ValueError):
+            raise ProtocolError("timeout_ms 必须是整数毫秒") from None
+        if timeout_ms <= 0:
+            raise ProtocolError("timeout_ms 必须大于 0")
+        return timeout_ms
+
+    def _poll_interval_s(self, params: dict[str, Any], minimum_ms: int = 20, maximum_ms: int = 5000) -> float:
+        """轮询间隔（毫秒参数 → 秒），限制在安全范围内。"""
+        value = params.get("poll_ms")
+        if value in (None, ""):
+            value = 100
+        try:
+            interval_ms = int(value)
+        except (TypeError, ValueError):
+            raise ProtocolError("poll_ms 必须是整数毫秒") from None
+        return max(minimum_ms, min(maximum_ms, interval_ms)) / 1000
+
+    def _wait_for(self, params: dict[str, Any]) -> dict[str, Any]:
+        """轮询 status / diagnose，直到指定字段满足条件；返回满足条件时的完整快照。
+
+        用于等固件异步变化/诊断回读滞后：诊断位在开关指令后约 0.2~0.5 秒才更新，
+        固定 sleep 要么白等要么不够；这里每次重新查询，条件成立立即返回，超时报最后值。
+        """
+        source = str(params.get("source", "status")).strip().lower()
+        if source not in {"status", "diagnose"}:
+            raise ProtocolError("wait_for 的 source 仅支持 status 或 diagnose")
+        path = str(params.get("path", "")).strip()
+        if not path:
+            raise ProtocolError("wait_for 需要 path 参数（如 state、spindle.current、probe.probe）")
+        operator = str(params.get("operator", "equals")).strip()
+        if operator not in _WAIT_OPERATORS:
+            raise ProtocolError(f"wait_for 不支持的操作符：{operator}")
+        if operator not in {"truthy", "exists"} and "expected" not in params:
+            raise ProtocolError("wait_for 需要 expected 参数")
+        expected = params.get("expected")
+        timeout_ms = self._poll_timeout_ms(params)
+        interval_s = self._poll_interval_s(params)
+        command = CMD_STATUS if source == "status" else "diagnose"
+        deadline = time.monotonic() + timeout_ms / 1000
+        last_value: Any = None
+        has_value = False
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                data = self.request(command, timeout_ms=max(1, min(int(remaining * 1000), 1500)))
+                actual = resolve_path(data, path)
+                last_value = actual
+                has_value = True
+                last_error = ""
+                if _wait_match(actual, operator, expected):
+                    return data
+            except ProtocolError as exc:
+                last_error = str(exc)
+            except (KeyError, IndexError, TypeError):
+                last_error = f"响应里没有路径 {path}"
+            wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                time.sleep(wait_s)
+        target = f"{source}.{path} {operator} {expected!r}" if operator not in {"truthy", "exists"} else f"{source}.{path} {operator}"
+        detail = f"最后值 {last_value!r}" if has_value else f"未读到该字段（{last_error or '无响应'}）"
+        if has_value and last_error:
+            detail += f"，{last_error}"
+        raise ProtocolError(f"等待设备条件超时（{timeout_ms} ms）：{target}；{detail}")
+
+    def _wait_motion(self, params: dict[str, Any]) -> dict[str, Any]:
+        """等待设备运动停止：先让固件开始执行，再轮询到状态 Idle 且机械坐标连续两次不变。
+
+        用于 home / goto 这类 ok 之后才真正运动的指令：固件回 ok 只代表已接受，
+        立即查状态可能还是 Idle（运动尚未开始）；先等 settle_ms 再要求相邻两次位置一致。
+        """
+        timeout_ms = self._poll_timeout_ms(params)
+        interval_s = self._poll_interval_s(params)
+        try:
+            settle_value = params.get("settle_ms")
+            settle_ms = 250 if settle_value in (None, "") else int(settle_value)
+            tolerance_value = params.get("tolerance")
+            tolerance = 0.01 if tolerance_value in (None, "") else abs(float(tolerance_value))
+        except (TypeError, ValueError):
+            raise ProtocolError("settle_ms / tolerance 必须是数字") from None
+        deadline = time.monotonic() + timeout_ms / 1000
+        if settle_ms > 0:
+            initial_wait = min(settle_ms / 1000, max(0.0, deadline - time.monotonic()))
+            if initial_wait > 0:
+                time.sleep(initial_wait)
+        last_state = ""
+        last_mpos: list[float] | None = None
+        prev_mpos: list[float] | None = None
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                status = self.request(CMD_STATUS, timeout_ms=max(1, min(int(remaining * 1000), 1000)))
+            except ProtocolError as exc:
+                last_error = str(exc)
+                prev_mpos = None
+                wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            state = str(status.get("state", "")).strip()
+            last_state = state or last_state
+            mpos = status.get("mpos")
+            if (
+                isinstance(mpos, list)
+                and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in mpos)
+            ):
+                last_mpos = [float(value) for value in mpos]
+            if state.upper() == "ALARM":
+                raise ProtocolError(f"等待运动停止时设备进入 Alarm 状态{self._halt_detail(status.get('halt_reason'))}")
+            if state.upper() == "IDLE" and last_mpos is not None:
+                if (
+                    prev_mpos is not None and len(prev_mpos) == len(last_mpos)
+                    and all(abs(a - b) <= tolerance for a, b in zip(last_mpos, prev_mpos))
+                ):
+                    return status
+                prev_mpos = list(last_mpos)
+            else:
+                prev_mpos = None
+            wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                time.sleep(wait_s)
+        detail = f"最后状态 {last_state or '未知'}，位置 {last_mpos if last_mpos is not None else '未知'}"
+        if last_error:
+            detail += f"，最后错误 {last_error}"
+        raise ProtocolError(f"等待运动停止超时（{timeout_ms} ms）：{detail}")
+
+    def _move(self, params: dict[str, Any]) -> dict[str, Any]:
+        """相对移动并等待到位：G91G1<轴><距离>F<进给>（无 feed 时 G91G0），轮询确认真正走到目标。
+
+        固件对 G0/G1 先回 ok 再入运动规划，ok 不代表到位；这里先读初始机械坐标，
+        再等待状态回 Idle 且该轴坐标到达 初始+距离（容差 tolerance），超时/报警都按错误抛出。
+        """
+        axis = self._axis(params)
+        distance_text = self._num(params, "distance")
+        distance = float(distance_text)
+        if distance == 0:
+            raise ProtocolError("move 的 distance 不能为 0")
+        feed = params.get("feed")
+        if feed not in (None, ""):
+            try:
+                feed_value = float(feed)
+            except (TypeError, ValueError):
+                raise ProtocolError("move 的 feed 必须是数字") from None
+            if feed_value <= 0:
+                raise ProtocolError("move 的 feed 必须大于 0")
+            command = f"G91G1{axis}{distance_text}F{feed_value:g}"
+        else:
+            command = f"G91G0{axis}{distance_text}"
+        timeout_ms = self._poll_timeout_ms(params)
+        interval_s = self._poll_interval_s(params)
+        try:
+            tolerance_value = params.get("tolerance")
+            tolerance = 0.2 if tolerance_value in (None, "") else abs(float(tolerance_value))
+        except (TypeError, ValueError):
+            raise ProtocolError("move 的 tolerance 必须是数字") from None
+        index = {"X": 0, "Y": 1, "Z": 2, "A": 3}[axis]
+        initial = self.request(CMD_STATUS, timeout_ms=min(timeout_ms, 5000))
+        mpos = initial.get("mpos")
+        if not isinstance(mpos, list) or len(mpos) <= index:
+            raise ProtocolError("状态报文缺少机械坐标 MPos，无法等待运动到位")
+        try:
+            start = float(mpos[index])
+        except (TypeError, ValueError):
+            raise ProtocolError(f"状态报文里的 {axis} 轴坐标不是数字：{mpos[index]!r}") from None
+        target = start + distance
+        deadline = time.monotonic() + timeout_ms / 1000
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        self.request(command, timeout_ms=remaining_ms)
+        last_state = ""
+        last_pos: float | None = None
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                status = self.request(CMD_STATUS, timeout_ms=max(1, min(int(remaining * 1000), 1000)))
+            except ProtocolError as exc:
+                last_error = str(exc)
+                wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            state = str(status.get("state", "")).strip()
+            last_state = state or last_state
+            mpos = status.get("mpos")
+            if isinstance(mpos, list) and len(mpos) > index:
+                try:
+                    last_pos = float(mpos[index])
+                except (TypeError, ValueError):
+                    pass
+            if state.upper() == "ALARM":
+                pos_text = f"{last_pos:.3f}" if last_pos is not None else "未知"
+                raise ProtocolError(
+                    f"{axis} 轴移动过程中设备进入 Alarm 状态{self._halt_detail(status.get('halt_reason'))}："
+                    f"目标 {target:.3f}，当前位置 {pos_text}"
+                )
+            if state.upper() == "IDLE" and last_pos is not None and abs(last_pos - target) <= tolerance:
+                return status
+            wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                time.sleep(wait_s)
+        pos_text = f"{last_pos:.3f}" if last_pos is not None else "未知"
+        detail = f"目标 {target:.3f}，最后状态 {last_state or '未知'}，位置 {pos_text}"
+        if last_error:
+            detail += f"，最后错误 {last_error}"
+        raise ProtocolError(f"等待 {axis} 轴移动到位超时（{timeout_ms} ms）：{detail}")
 
     def _wait_state(self, reached: Any, timeout_ms: int, message: str) -> str:
         """轮询状态查询直到条件满足（用于 ! / ~ 这类没有应答帧的指令），超时按设备错误抛出。"""

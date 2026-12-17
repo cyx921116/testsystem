@@ -82,7 +82,7 @@ const slices = computed(() => {
 </template>
 
 <style scoped>
-.donut { display: flex; align-items: center; gap: 18px; min-height: 0; }
+.donut { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px 18px; min-height: 0; }
 .donut-ring { position: relative; flex: none; }
 .donut-ring svg { display: block; width: 100%; height: 100%; }
 .donut-center {
@@ -97,7 +97,7 @@ const slices = computed(() => {
 }
 .donut-center strong { color: var(--text); font-family: var(--font-mono); font-size: 26px; font-weight: 700; line-height: 1.1; }
 .donut-center span { color: var(--text-3); font-size: 11.5px; }
-.donut-legend { flex: 1; min-width: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+.donut-legend { flex: 1 1 150px; min-width: 120px; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
 .donut-legend li { display: grid; grid-template-columns: 9px minmax(0, 1fr) auto auto; align-items: center; gap: 8px; border-radius: 4px; }
 .donut-legend li.clickable { cursor: pointer; }
 .donut-legend li.clickable:hover .name { color: var(--primary-strong); }

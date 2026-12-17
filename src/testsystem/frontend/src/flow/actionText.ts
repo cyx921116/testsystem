@@ -23,6 +23,8 @@ export function actionSummary(action: Record<string, any>): string {
     }
     case "set":
       return [text(action.variable), "=", text(action.value)].filter(Boolean).join(" ");
+    case "calc":
+      return [text(action.variable), "=", text(action.expression)].filter(Boolean).join(" ");
     case "extract":
       return `${text(action.source)} → ${text(action.variable)}`;
     case "assert":

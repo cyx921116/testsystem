@@ -314,14 +314,14 @@ async function installSelf() {
       <Panel title="本机版本与自更新" :loading="loading" :error="error" :busy="busy" class="span-2">
         <template #default>
           <div v-if="waiting" class="callout warn">{{ waitingNote }}</div>
-          <div v-if="data" class="kpi-row">
-            <div class="kpi">
-              <span class="kpi-label">当前版本</span>
+          <div v-if="data" class="version-row">
+            <div class="version-box">
+              <span class="version-label">当前版本</span>
               <strong>v{{ data.version }}</strong>
               <span class="muted">{{ data.platform }} · {{ data.frozen ? "打包版" : "源码 / 容器" }}</span>
             </div>
-            <div class="kpi">
-              <span class="kpi-label">本机可安装</span>
+            <div class="version-box">
+              <span class="version-label">本机可安装</span>
               <strong>{{ data.installable ? `v${data.installable.version}` : "无" }}</strong>
               <span v-if="data.installable" class="muted">{{ fmtBytes(data.installable.size) }}</span>
               <span v-else class="muted">没有比自己新的更新包</span>
@@ -401,7 +401,8 @@ async function installSelf() {
 
       <Panel title="已发布的更新包" :loading="loading" :error="error" :busy="busy" class="span-2">
         <template #default>
-          <table v-if="data?.packages?.length" class="table">
+          <div v-if="data?.packages?.length" class="table-wrap">
+          <table class="table">
             <thead>
               <tr>
                 <th>平台</th>
@@ -428,13 +429,15 @@ async function installSelf() {
               </tr>
             </tbody>
           </table>
+          </div>
           <p v-else class="muted">还没有发布过更新包。上传一个或从 GitHub 拉取，各终端就会开始自动下载。</p>
         </template>
       </Panel>
 
       <Panel v-if="!hubConsole.cloud" title="终端版本" :loading="loading" class="span-2">
         <template #default>
-          <table v-if="deviceRows.length" class="table">
+          <div v-if="deviceRows.length" class="table-wrap">
+          <table class="table">
             <thead>
               <tr>
                 <th>工站</th>
@@ -456,6 +459,7 @@ async function installSelf() {
               </tr>
             </tbody>
           </table>
+          </div>
           <p v-else class="muted">还没有终端接入。终端接入后这里显示每台的程序版本（windows 平台的已发布包作为对照）。</p>
         </template>
       </Panel>
@@ -477,22 +481,37 @@ async function installSelf() {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
 }
+/* 全局 .grid > * 在 <=860 会强制 span 12；这里本页是独立的两栏网格，显式覆盖避免隐式列把卡片挤扁 */
+.grid > * { min-width: 0; grid-column: auto; }
 .span-2 {
-  grid-column: span 2;
+  grid-column: 1 / -1;
 }
-.kpi-row {
+/* 本机版本两块信息：独立命名，避免和全局指标卡 .kpi（container-type）冲突被压成窄条 */
+.version-row {
   display: flex;
-  gap: 28px;
+  gap: 12px 20px;
   flex-wrap: wrap;
 }
-.kpi {
+.version-box {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: rgba(11, 20, 38, .55);
 }
-.kpi-label {
+.version-label {
   font-size: 12px;
   color: var(--text-3, #888);
+}
+.version-box strong {
+  font-size: 22px;
+  font-family: var(--font-mono);
+  line-height: 1.25;
+  overflow-wrap: anywhere;
 }
 .stack {
   display: flex;
@@ -503,9 +522,11 @@ async function installSelf() {
   display: flex;
   gap: 10px;
   align-items: flex-end;
+  flex-wrap: wrap;
 }
 .grow {
-  flex: 1;
+  flex: 1 1 180px;
+  min-width: 0;
 }
 .field {
   display: flex;
@@ -528,6 +549,7 @@ async function installSelf() {
 }
 .table {
   width: 100%;
+  min-width: 560px;
   border-collapse: collapse;
   font-size: 13px;
 }
@@ -592,5 +614,13 @@ button.primary:disabled {
 button.danger {
   color: var(--fail, #c0392b);
   border-color: var(--fail-soft, #f3c3bd);
+}
+@media (max-width: 1000px) {
+  .grid { grid-template-columns: 1fr; }
+  .grid > *, .span-2 { grid-column: auto; }
+}
+@media (max-width: 720px) {
+  .row > * { flex: 1 1 100%; min-width: 0; }
+  .actions .btn { flex: 1 1 auto; }
 }
 </style>
