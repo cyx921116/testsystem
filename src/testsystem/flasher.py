@@ -57,6 +57,7 @@ _NOISE_LINE_PATTERNS = (
 #: 也要能命中，否则会被工具最后的进度行（如 “Compressed …”）盖掉
 _ERROR_HINTS = (
     "error", "fatal", "exception", "failed", "failure", "unable",
+    "missing", "incomplete", "broken",
     "timeout", "timed out", "denied", "refused", "no ack", "not found",
     "serial data stream stopped", "no serial data received",
     "packet content transfer stopped", "invalid head of packet",
@@ -604,6 +605,36 @@ def validate_flash_request(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _positive_timeout_ms(value: Any) -> int:
+    """把配置/请求里的超时值收成正整数毫秒；空值、0、非数字一律按“未配置”。"""
+    if value is None or value == "" or isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+def resolve_flash_timeout_ms(
+    config: dict[str, Any] | None,
+    options: dict[str, Any] | None,
+    default_ms: int,
+) -> tuple[int, str]:
+    """烧录总超时的统一解析：请求级 options.timeout_ms > 通道/行配置 timeout_ms > 默认值。
+
+    明确填写的值原样生效（不做静默钳制或改写——保存什么就用什么）；只有没填时
+    才由各后端按固件大小/器件估算一个合适的默认值。返回 (毫秒, 来源)。
+    """
+    requested = _positive_timeout_ms((options or {}).get("timeout_ms"))
+    if requested:
+        return requested, "request"
+    configured = _positive_timeout_ms((config or {}).get("timeout_ms"))
+    if configured:
+        return configured, "config"
+    return max(1, int(default_ms)), "auto"
+
+
 def build_flash_record(
     request: dict[str, Any],
     result: dict[str, Any],
@@ -890,13 +921,22 @@ class JLinkFlasher(BaseFlasher):
         firmware = find_firmware(request["firmware"])
         options = request["options"]
         started = time.monotonic()
+        timeout_ms, timeout_source = resolve_flash_timeout_ms(self.config, options, 120000)
+        deadline = started + timeout_ms / 1000
+
+        def check_deadline(stage: str) -> None:
+            if time.monotonic() > deadline:
+                raise FlashError(f"J-Link 烧录超时（{timeout_ms} ms）：卡在“{stage}”")
+
         try:
             import pylink
         except ImportError as exc:
             raise FlashError("缺少 pylink-square，请执行 uv sync --extra hardware") from exc
         device = None
-        details: dict[str, Any] = {"chip": self.config.get("chip_name", "Cortex-M4"), "verified": False}
+        details: dict[str, Any] = {"chip": self.config.get("chip_name", "Cortex-M4"), "verified": False,
+                                   "timeout_ms": timeout_ms, "timeout_source": timeout_source}
         try:
+            check_deadline("连接")
             device = pylink.JLink()
             device.open(self.config.get("dll_path") or None)
             device.set_tif(jlink_interface(pylink, self.config.get("interface", "SWD")))
@@ -905,20 +945,25 @@ class JLinkFlasher(BaseFlasher):
             self._tick(on_progress, 5, "J-Link 已连接")
             # TODO: 安全解锁（RDP/TrustZone 回退等）按芯片封装。
             if options["erase"]:
+                check_deadline("擦除 Flash")
                 self._tick(on_progress, 15, "擦除 Flash")
                 device.erase_chip()
             base_address = int(str(self.config.get("base_address", "0x0")), 0)
+            check_deadline("下载固件")
             self._tick(on_progress, 30, f"下载固件 {firmware['name']}")
             device.flash_file(firmware["path"], base_address)
             message = f"J-Link 烧录完成：{firmware['name']} v{firmware['version']}"
             if options["verify"]:
+                check_deadline("校验 Flash")
                 self._tick(on_progress, 85, "校验 Flash")
                 # TODO: 量产校验按芯片封装（CRC 或回读比对），当前明确标记为未校验。
                 details["verify_note"] = "校验尚未按芯片封装，已跳过"
                 message += "（未校验：verify 尚未按芯片封装实现）"
             if options["reset"]:
+                check_deadline("复位运行")
                 self._tick(on_progress, 95, "复位运行")
                 device.reset()
+            check_deadline("收尾")
             return {
                 "ok": True,
                 "backend": self.name,
@@ -969,7 +1014,7 @@ class ExternalToolFlasher(BaseFlasher):
         }
         command = render_template(command_template, context)
         # 请求级 timeout_ms（流程动作里填写）优先，其次才是烧录后端配置
-        timeout_ms = int(request["options"].get("timeout_ms") or self.config.get("timeout_ms", 120000))
+        timeout_ms, timeout_source = resolve_flash_timeout_ms(self.config, request["options"], 120000)
         self._tick(on_progress, 10, "启动外部烧录工具")
         started = time.monotonic()
         try:
@@ -999,6 +1044,7 @@ class ExternalToolFlasher(BaseFlasher):
             if last_line:
                 message += f"：{last_line}"
             failure_details = {"returncode": completed.returncode,
+                               "timeout_ms": timeout_ms, "timeout_source": timeout_source,
                                "output_tail": output.strip()[-2000:]}
             if log_file:
                 failure_details["log_file"] = log_file
@@ -1009,7 +1055,8 @@ class ExternalToolFlasher(BaseFlasher):
             "firmware": firmware,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "message": "外部烧录工具执行成功",
-            "details": {"returncode": completed.returncode, "output_tail": output.strip()[-500:],
+            "details": {"returncode": completed.returncode, "timeout_ms": timeout_ms,
+                        "timeout_source": timeout_source, "output_tail": output.strip()[-500:],
                         **({"log_file": log_file} if log_file else {})},
             "finished_at": utc_now(),
         }

@@ -191,6 +191,14 @@ def test_spec_collects_hub_modules_automatically() -> None:
     assert '"index.html", "hub.html"' in spec
 
 
+
+def test_spec_collects_esptool_stub_and_pyocd_data() -> None:
+    """esptool 的 stub JSON 和 pyocd 的数据文件不是 .py，PyInstaller 不会自动收：
+    漏了 esptool 的 stub 会在打包版上识别出 ESP32-S3 后立刻报 stub data is missing。"""
+    spec = (ROOT / "packaging" / "testsystem.spec").read_text(encoding="utf-8")
+    assert 'collect_data_files("esptool"' in spec
+    assert 'collect_data_files("pyocd"' in spec
+
 def test_copy_text_rejects_characters_outside_gbk(build: ModuleType, tmp_path: Path) -> None:
     source = tmp_path / "源.bat"
     source.write_text("echo \U0001f680 火箭\n", encoding="utf-8")

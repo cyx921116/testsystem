@@ -398,16 +398,41 @@ def test_transient_comm_loss_exhausts_retries(firmware_repo, fm_exe, monkeypatch
     assert len(fake.calls) == 2
 
 
-def test_timeout_clamped_to_sane_ceiling(firmware_repo, fm_exe, monkeypatch):
-    """通道把 timeout_ms 填成天文数字（如 80000000）也兜得住：有效超时收敛到上限内，
-    别让一个写死的 fm.exe 占着串口过夜（卡死兜底与看门狗不能一起失效）。"""
-    fake = FakeStream(timed_out=True)
+def test_configured_timeout_honored_exactly(firmware_repo, fm_exe, monkeypatch):
+    """保存的 timeout_ms 原样生效，不做静默钳制：显式填 80000000 就等 80000 秒。"""
+    fake = FakeStream()
     monkeypatch.setattr(flashmagic, "_run_streaming", fake)
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3",
                                  "timeout_ms": 80_000_000})
-    with pytest.raises(FlashError, match="超时"):
-        flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
-    assert fake.timeouts == [1800.0]  # 小固件估算值取 300s 下限 → 上限 30 分钟
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert fake.timeouts == [80_000.0]
+    assert result["details"]["timeout_ms"] == 80_000_000
+    assert result["details"]["timeout_source"] == "config"
+
+
+def test_request_timeout_overrides_channel_config(firmware_repo, fm_exe, monkeypatch):
+    """请求级 options.timeout_ms 优先于通道配置，同样按原值生效。"""
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3", "timeout_ms": 500000})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "",
+                            "options": {"timeout_ms": 1234000}})
+    assert fake.timeouts == [1234.0]
+    assert result["details"]["timeout_ms"] == 1234000
+    assert result["details"]["timeout_source"] == "request"
+
+
+def test_default_timeout_used_when_not_configured(firmware_repo, fm_exe, monkeypatch):
+    """没配 timeout_ms（前端留空）时走按固件大小自动估算，不再被固定 300s 覆盖。"""
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    monkeypatch.setattr(flashmagic, "firmware_address_range", lambda _path: (0x4000, 0x81000))
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    expected_ms = 240_000 + (0x81000 - 0x4000 + 1) * 2 * 1000 // 1024
+    assert fake.timeouts == [expected_ms / 1000]
+    assert result["details"]["timeout_ms"] == expected_ms
+    assert result["details"]["timeout_source"] == "auto"
 
 
 def test_default_timeout_scales_with_firmware_size(firmware_repo, fm_exe, monkeypatch):

@@ -88,7 +88,9 @@ flash_jobs.py  FlashJobManager：烧录台批量任务（并行上限、排队�
 }
 ```
 
-`validate_flash_request()` 负责规范化：固件必须已登记，选项与 `default_flash_options()` 合并，超时必须是正数；未填写 `timeout_ms` 时由烧录后端配置决定（外部工具后端默认 120 s）。测试项 `timeout_ms` 仍是上限：烧录动作的实际超时取“动作超时”与“测试项剩余时限”的较小者。
+`validate_flash_request()` 负责规范化：固件必须已登记，选项与 `default_flash_options()` 合并，超时必须是正数；未填写 `timeout_ms` 时由烧录后端配置决定（外部工具后端默认 120 s，LPC / ESP32 按固件大小自动估算）。**超时统一解析规则**（`resolve_flash_timeout_ms()`）：请求级 `options.timeout_ms` > 通道/烧录台行配置的 `timeout_ms` > 后端默认/自动估算；**显式填写并保存的值原样生效，不做静默钳制或改写**（保存什么就用什么），详情里带 `timeout_ms` 与 `timeout_source`（`request`/`config`/`auto`）。
+
+测试项 `timeout_ms` 仍是上限（编译器允许 1 ~ 3600000 ms，即最多 1 小时）：流程烧录动作没填 `options.timeout_ms` 时，后端按通道配置/固件大小自动决定总超时，执行器只把测试项剩余时限作为最外层硬上限；动作填了 `timeout_ms` 时取“动作超时”与“测试项剩余时限”的较小者。烧录模板新建的测试项默认时限 30 分钟（LPC 应用固件实测 6~8 分钟）。
 
 在测试流程脚本中，一次烧录就是一个 `flash` 动作（v1 步骤与 v2 测试节点均可使用）：
 
@@ -143,6 +145,9 @@ esptool 4.x 库封装（锁 4.x，5.x 改了库 API）：`detect_chip` 自动识
 | `connect_mode` | `default_reset`（DTR/RTS 自动复位进下载模式）或 `no_reset`（手动进 boot） |
 | `no_stub` | 不走 stub 的慢速兼容模式 |
 | `erase_guard` | 检测到 Flash 加密/安全启动时拒绝擦除（默认开），防止把量产加密芯片刷成砖 |
+| `timeout_ms` | 连接+擦除+写入+校验+复位总超时；**留空自动按固件大小估算**：stub 模式 `max(3 分钟, 2 分钟 + 1 秒/32KB)`（16MB 整包实测约 2.5 分钟，自动约 10.5 分钟）；`no_stub` 慢速模式 `max(5 分钟, 3 分钟 + 1 秒/8KB)`；显式填写的值原样生效 |
+
+烧录过程在阶段边界和每个写入块前检查总超时，到点抛出「esptool 烧录超时」；单块读/写超时仍保持 60 秒余量。
 
 镜像头里的 flash 模式/频率/容量参数在 merge 时已定好，烧录侧不再改动——merge-bin 时请按产线硬件设置正确的 `--flash_mode/--flash_freq/--flash_size`。
 
@@ -158,6 +163,7 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 | `base_address` | `.bin` 固件的烧录基地址（默认 Flash 起始）；`.hex/.elf` 按文件内地址烧录，不支持该参数 |
 | `pack` | CMSIS Pack 路径（可选） |
 | `chip_erase` | `auto` / `sector` / `chip` |
+| `timeout_ms` | 连接+擦除+编程+回读校验+复位总超时，默认 180000；显式填写时原样生效 |
 
 注意：pyOCD 的编程器写完**不做回读校验**（其 FlashLoader 校验仍是 TODO），本后端在 `verify=True` 时自己按块 `read_memory_block8` 回读比对；`.hex/.elf` 固件按格式自带地址、无法简单回读，会明确标记未校验。多个 SWD 后端/流程同时用一台探针时经 `pyocd:<serial>` 资源标识互斥。
 
@@ -176,7 +182,7 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 | `device` | 器件名（--device 参数），默认 LPC1768 |
 | `full_erase` | 整片擦除（`--erasedevice`），默认关。**默认只擦固件覆盖的扇区**：烧应用保留引导程序、烧引导程序保留应用，两者可以分别选、分别烧 |
 | `app_base_address` | 应用固件的链接基址，默认 `0x4000`（LPC1768：前 16KB 给 bootloader）；只用于判断固件角色与消息文案 |
-| `timeout_ms` | 超时，默认 300000（整片擦除+烧录+校验需要几分钟） |
+| `timeout_ms` | 整片擦除+烧录+校验总超时；**留空自动按固件大小估算**：`max(5 分钟, 4 分钟 + 2 秒/KB)`（~500KB 应用固件实测 6~8 分钟，自动约 18 分钟；引导程序小固件走 5 分钟下限）；显式填写的值原样生效，不做钳制 |
 | `extra_args` | 追加的命令行参数（可选） |
 
 **为什么用 Flash Magic 而不是自研串口 ISP**：LPC 的 autobaud/握手/uuencode 校验和细节非常挑剔（自研实现在真机写入阶段无法通过校验），Flash Magic 打磨二十多年，是 NXP LPC 系列烧录的事实标准。本系统曾在真机联调中修出自研实现的同步三状态兼容与 Intel HEX 解析，最终仍决定切换到官方工具直调。
@@ -209,7 +215,7 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 
 ### 5.6 `JLinkFlasher`
 
-J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固件烧录页保存的烧录器参数，不是通讯配置：`dll_path`、`interface`、`chip_name`、`speed_khz`）→ 擦除 → `flash_file()` 下载（使用 SEGGER J-Link 自带设备算法，`base_address` 可配，默认 `0x0`）→ 复位。已明确的 TODO：
+J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固件烧录页保存的烧录器参数，不是通讯配置：`dll_path`、`interface`、`chip_name`、`speed_khz`、`timeout_ms`（默认 120000，阶段间检查总超时））→ 擦除 → `flash_file()` 下载（使用 SEGGER J-Link 自带设备算法，`base_address` 可配，默认 `0x0`）→ 复位。已明确的 TODO：
 
 - 安全解锁（RDP/TrustZone 回退）按芯片封装；
 - 量产校验（CRC 或回读比对）按芯片封装，当前 `verify=True` 时只记录 `verify_note` 说明未校验，**不会**静默声称已校验；烧录结果的 `message` 会带“未校验”标注，`details.verified` 为 `false`，流程可据此断言。
@@ -262,7 +268,7 @@ J-Link 烧录骨架，流程为：连接（参数读烧录后端配置——固�
 | --- | --- |
 | `tool_path` | **一般不用配置**：留空即自动加载程序自带的工具（Windows 发布包在程序目录 `vendor/forge_writer/`，源码运行在仓库 `vendor/forge_writer/`），通道表单里没有这个输入框；确要指定别的路径时，在通道的「完整 JSON 参数」里写 `{"tool_path": "..."}`，自带工具升级时整目录替换 |
 | `chip_index` | `-F` 型号索引：对照工具界面 Chip Type 下拉顺序（文档：F0=FU68XX、F1=FU6812、F2=FU6813，依次类推）；本台架 FU6861L 实测用 `7` |
-| `timeout_ms` | 单次工具调用超时，默认 120000 |
+| `timeout_ms` | **擦除+烧录+校验三次工具调用共用总预算**，默认 120000（不是单次调用）；显式填写的值原样生效 |
 | `extra_args` | 追加的命令行参数（可选） |
 
 按流程动作选项组合调用：`erase=true` 先跑 `-act0`（擦除），然后 `-act1` 烧录固件（`-open"<bin>"`），`verify=true` 再跑 `-act2` 校验（同一 bin）。`FTMcuForgeWriter_AU.exe` 只是管理员权限的授权启动器，命令行烧录不用它。
@@ -300,7 +306,7 @@ SmartRFProgConsole.exe S EPV F="<固件.hex>"
 | `action` | 烧录动作：auto（默认，按请求的擦除/校验自动选 EPV/EP/PV/P）、EPV、EP、PV、P、V、CE |
 | `board_id` | 多块 EB 时填板号（`S(n)`）；留空任选一块 |
 | `tool_path` | 可选：安装目录或 `SmartRFProgConsole.exe`；留空用自带 |
-| `timeout_ms` | 超时，默认 120000 |
+| `timeout_ms` | 单次 SmartRF 调用总超时，默认 60000（实际烧录约 1 秒）；显式填写的值原样生效 |
 | `extra_args` | 追加命令行参数（可选） |
 
 - 固件必须是 **Intel HEX（`.hex` / `.hem`）**；`.bin` 会报“只支持 Intel HEX”，请先转换再登记；
@@ -326,6 +332,7 @@ SmartRFProgConsole.exe S EPV F="<固件.hex>"
 ```
 
 - **通道不保存串口**：串口是运行时绑定。烧录台在每行选择串口；流程 `flash` 动作用可选字段 `serialport` 指定本机串口（如 COM5；不能用 `${变量}`，开始测试前就要确定占用哪个串口）。执行器把串口合并进通道配置后创建烧录器，串口类后端的 `resource_keys()` 按**合并后的串口**做互斥与占用预检；
+- **参数保存即生效**：通道编辑器里改表单字段或直接改「完整 JSON 参数」都会如实保存（表单没动过的字段保留 JSON 当前值，不会再用表单旧值覆盖）；清空数字字段（如超时）会删除该键、回到后端自动默认。烧录台行内「参数」弹窗保存的值随 `flash_bench_state` 持久化并原样随任务下发，后端不会在运行时改写已保存的超时值；
 - 兼容旧配置：通道 config 里若已有 `serialport`/`port` 而动作没写 `serialport`，仍按通道里的串口执行；新通道不再需要（也不再显示）串口字段；
 - 流程 `flash` 动作的 `flasher` 字段按名字选通道，不填走 `default` 通道；通道在运行时才解析，编译期只校验字段形态；
 - 执行器在同一运行内按“通道名 + 运行时串口”缓存烧录器实例，并行分支各自持有独立实例（互不共用串口句柄）；
@@ -339,12 +346,16 @@ SmartRFProgConsole.exe S EPV F="<固件.hex>"
 
 - 一次提交多行：每行直接选**烧录方式（后端）+ 串口**（峰岹填芯片索引、SWD 填目标器件、J-Link 填器件名）+ 固件 + 可选 SN/槽位；每行右侧「参数」可调本行的波特率/器件名/工具路径/校验开关（参数随行记住，提交时随任务下发），固定布局不用先去配通道；`POST /api/flash-jobs` 的每一行提交 `{backend, config, firmware, sn, target}`，串口在 config 里随任务保存（`flash_jobs.config_json`），批量提交前校验固件已登记、串口没被占、同一批里没有两行挤同一串口；
 - 每条任务独立线程执行，并行上限 = 系统设置 `flash_job_parallel`（默认 4，1–16）；同一通道同时只跑一个任务，不同通道（不同串口/探针）并行；
+- **一机多工位烧同一种固件**：每行选同一固件（同一固件 ID，内容寻址只读共享）+ 各自的连接参数，即可在同一台电脑上并行烧多块板；把系统设置 `flash_job_parallel` 调到不小于工位数（最多 16）。各后端的并行能力：
+  - **LPC（flashmagic）/ ESP32（esptool）**：不同串口即可真正并行（各自 `serial:COMx` 资源键，互不阻塞）；同一串口仍只允许一台。LPC 用多口 USB 转串口/FT4232H 拆出多个 COM，fm.exe 是多进程、各自用独立临时文件；ESP32 原生 USB-Serial/JTAG 在运行/下载模式间会换 COM 号，多块板时后端不会自动猜口（只有一个乐鑫 VID 口才自动跟随），建议每工位用 CH340/CP210x 固定串口或固定 USB 口拓扑。
+  - **SWD（pyocd）**：每个探针填唯一 `probe_serial`，资源键 `pyocd:<serial>` 各自互斥，可并行；不填序列号时所有 pyOCD 任务共用 `pyocd:default`，只能串行且可能选错探针。
+  - **CC2530（cc2530）/ 峰岹（forge_writer）/ J-Link（jlink）**：资源键分别是 `cc2530:local`、`forge_writer:local`、`jlink:local`，一台电脑同一时刻只跑一个该类任务（重复提交会因资源占用被拒，需等前一个结束）；CC2530 多块 EB 虽可填 `board_id` 但当前仍全局串行。需要并行时给这些后端各配一台电脑（外部工具 external_tool 无资源锁，命令里用不同串口即可并行）；
 - 任务状态机 `QUEUED → RUNNING → OK/FAIL/CANCELLED`，进度（百分比 + 阶段消息）节流写库，前端 700ms 轮询；
 - **切页 / 刷新不丢工位进度**：每个工位绑定的任务 ID 随工作台状态（服务端 `flash_bench_state.row_job_ids` + 浏览器 localStorage）保存；烧录中切到其他页面再回到烧录台，进度仍显示在原工位卡片上（不会掉到页面底部的「其他进行中任务」）；清除历史或任务太久远时刷新会自动解除失效绑定；
 - **取消只对排队中的任务有效**：串口烧录写到一半被打断会把芯片刷成半砖，RUNNING 的任务不支持中断；
 - **进度来源按后端能力**：FlashMagic 按已完成 512B 块数、esptool 按块、pyOCD 用官方 progress 回调——都是真实烧录进度；峰岹 ForgeWriter / J-Link / 外部工具本身不报细进度，只有阶段（擦除/烧录/校验）+ 每 2 秒心跳的“已 N 秒”，不会假装字节进度；
 - **卡死处理**：烧录在子线程执行，主线程每秒检查进度；超过 `flash_stall_timeout_s`（系统设置，默认 180s；通道 timeout 更长时自动按 timeout+30s）没有进度就判定卡死——先关烧录器/串口尝试中断，任务判 FAIL 并写一条失败追溯记录，串口要等卡住的线程真正退出后才释放，避免被下一个任务抢去。卡死判定后迟到的进度/成功结果不会再覆盖 FAIL；进度条 5 秒没有更新会变成脉冲动画并提示「N 秒没有新进度：设备可能没响应」，时间仍在走，不会看着像死机；
-- **流程里的烧录动作也有强制超时**：执行器把 `flasher.flash()` 放到子线程，超时（动作 `timeout_ms` 与测试项剩余时限取小）就尝试断开烧录器并判测试项失败——esptool / pyOCD 这类库调用卡住不会把整个测试运行拖死；峰岹 ForgeWriter 的 `timeout_ms` 是**整个流程总预算**（擦除+烧录+校验共用），每步还有 2 秒心跳；
+- **流程里的烧录动作也有强制超时**：执行器把 `flasher.flash()` 放到子线程，硬超时取测试项剩余时限（动作填了 `timeout_ms` 时再取两者较小值）就尝试断开烧录器并判测试项失败——esptool / pyOCD 这类库调用卡住不会把整个测试运行拖死；没有填动作超时时由后端按通道配置/固件大小估算（LPC / ESP32），峰岹 ForgeWriter 的 `timeout_ms` 是**整个流程总预算**（擦除+烧录+校验共用），每步还有 2 秒心跳；
 - 服务重启时把上次中断的任务标记失败（进程没了，串口状态未知，烧录结果必须人工确认）；
 - 完成的任务（含失败）同步写一条 `flash_records`（`run_id` 为空、`item_path` 为 `flash-job:<id>`），与流程烧录共用同一份 SN 追溯。
 - 行内提示固件角色：选引导程序显示「只烧引导程序（按扇区擦除，保留应用程序）」，选应用反之；
@@ -396,6 +407,6 @@ J-Link / ST-Link 安装器的源文件在仓库 `vendor/jlink/`、`vendor/st_lin
 1. 固件仓纳入数据目录权限控制和备份范围，防止固件被替换；`find_firmware()` 的 SHA-256 校验是入烧前的最后防线。
 2. 烧录是写操作：确认型号匹配（`product_model`）、供电稳定和断电恢复策略，避免把产品刷成砖。
 3. 解锁和整片擦除会清除设备数据（Flash Magic 的 `--erasedevice`、pyOCD `erase=True` 与外部 CLI 工具的整片擦同理），必须确认业务允许，并在烧录记录中保留原始状态。
-4. 外部工具后端务必配置 `timeout_ms`，防止厂商工具挂死阻塞工位；烧录的进度回调在执行器预算内跑，测试项超时会按超时判失败。
+4. 外部工具后端建议配置合适的 `timeout_ms`，防止厂商工具挂死阻塞工位；烧录的进度回调在执行器预算内跑，测试项超时会按超时判失败。所有后端都已带默认/自动超时，显式保存的超时值会原样生效——不要填得过大以免掩盖卡死。
 5. 烧录失败的产品不要直接重测同一 SN，先按第 8 节的记录定位是文件、连接还是目标芯片问题。
 6. 与测试流程一样，烧录脚本和固件版本应由管理员维护，操作工只执行。

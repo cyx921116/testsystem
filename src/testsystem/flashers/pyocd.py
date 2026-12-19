@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
-                       summarize_tool_error, validate_flash_request)
+                       resolve_flash_timeout_ms, summarize_tool_error, validate_flash_request)
 from ..utils import utc_now
 
 
@@ -28,7 +28,8 @@ class PyOCDFlasher(BaseFlasher):
     （探针序列号，多个探针时选一个）、frequency（SWD 频率 Hz，默认 4000000）、
     base_address（.bin 烧录基地址，默认空 = 目标 Flash 起始）、pack（CMSIS Pack
     路径，可选）、chip_erase（auto|sector|chip，默认 auto）、connect_mode（默认
-    halt：烧前停在复位向量，个别板子用 under_reset）。
+    halt：烧前停在复位向量，个别板子用 under_reset）、timeout_ms（总超时，
+    默认 180000；显式填写时按保存值原样生效）。
     """
 
     name = "pyocd"
@@ -52,6 +53,17 @@ class PyOCDFlasher(BaseFlasher):
         firmware = find_firmware(request["firmware"])
         options = request["options"]
         started = time.monotonic()
+        timeout_ms, timeout_source = resolve_flash_timeout_ms(self.config, options, 180000)
+        deadline = started + timeout_ms / 1000
+
+        def check_deadline(stage: str) -> None:
+            """总超时到点即终止（不依赖单步操作/外层看门狗）。"""
+            if time.monotonic() > deadline:
+                raise FlashError(
+                    f"pyOCD 烧录超时（{timeout_ms} ms）：卡在“{stage}”"
+                    "——检查探针/连接线，或在烧录参数里调大 timeout_ms"
+                )
+
         target = str(self.config.get("target") or "").strip()
         if not target:
             raise FlashError("未配置目标器件（target）")
@@ -87,6 +99,7 @@ class PyOCDFlasher(BaseFlasher):
             session_options["connect_mode"] = connect_mode
         session = None
         try:
+            check_deadline("连接调试探针")
             tick(5, "连接调试探针")
             session = ConnectHelper.session_with_chosen_probe(
                 blocking=False, return_first=True,
@@ -118,17 +131,21 @@ class PyOCDFlasher(BaseFlasher):
                     raise FlashError("base_address 仅对 .bin 固件生效；.hex/.elf 按文件内地址烧录")
                 if options["erase"]:
                     tick(12, "擦除/编程（pyOCD 按需擦除）")
+                check_deadline("写入固件")
                 programmer.program(str(firmware_path), **kwargs)
+                check_deadline("写入固件完成")
                 message = f"pyOCD 烧录完成：{firmware['name']} v{firmware['version']}"
-                details: dict[str, Any] = {"target": target, "verified": False}
+                details: dict[str, Any] = {"target": target, "verified": False,
+                                           "timeout_ms": timeout_ms, "timeout_source": timeout_source}
                 if options["verify"] and is_bin and base_address is not None:
                     tick(85, "回读校验")
-                    self._verify(session, base_address, data, on_progress)
+                    self._verify(session, base_address, data, on_progress, check_deadline)
                     details["verified"] = True
                 elif options["verify"]:
                     details["verify_note"] = ".hex/.elf 固件按文件内地址烧录，未做回读校验"
                     message += "（未校验）"
                 if options["reset"]:
+                    check_deadline("复位运行")
                     tick(97, "复位运行")
                     session.target.reset()
                 tick(100, "完成")
@@ -157,12 +174,15 @@ class PyOCDFlasher(BaseFlasher):
                     pass
             self.connected = False
 
-    def _verify(self, session: Any, address: int, data: bytes, on_progress: ProgressCallback | None) -> None:
+    def _verify(self, session: Any, address: int, data: bytes, on_progress: ProgressCallback | None,
+                check_deadline: Any = None) -> None:
         """按 1KB 块回读比对（pyOCD 编程器本身不带校验）；注：erase=True 时 smart_flash 关掉逐页比对。"""
         target = session.target
         chunk_size = 1024
         total = (len(data) + chunk_size - 1) // chunk_size
         for index in range(total):
+            if check_deadline is not None:
+                check_deadline("回读校验")
             chunk = data[index * chunk_size:(index + 1) * chunk_size]
             got = bytes(target.read_memory_block8(address + index * chunk_size, len(chunk)))
             if got != chunk:

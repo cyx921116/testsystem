@@ -27,8 +27,8 @@ from typing import Any, Callable
 from ..comm_resources import serial_resource_key
 from ..config import vendor_dir
 from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
-                       firmware_address_range, firmware_block_count, save_flash_log,
-                       summarize_tool_error, validate_flash_request)
+                       firmware_address_range, firmware_block_count, resolve_flash_timeout_ms,
+                       save_flash_log, summarize_tool_error, validate_flash_request)
 from ..utils import utc_now
 
 #: fm.exe 输出里的关键令牌 → 语义
@@ -324,10 +324,10 @@ class FlashMagicFlasher(BaseFlasher):
     config 字段：tool_path（fm.exe 完整路径；留空 = 程序自带的
     vendor/flash_magic/fm.exe）、device（器件名，默认 LPC1768）、serialport
     （串口号，必填）、baudrate（默认 57600——LPC1768 实测其他波特率 autobaud
-    不可靠）、timeout_ms（默认按固件大小估算：~500KB 应用固件整流程实测约 8
-    分钟，固定小值会把正常烧录砍成“超时”）、retries（通讯中断自动重试次数，
-    默认 2——真机写中途偶发丢通讯，重进 ISP 再来一遍通常就好）、
-    extra_args（追加参数，可选）。
+    不可靠）、timeout_ms（留空 = 按固件大小自动估算：≥5 分钟，约 4 分钟 +
+    2 秒/KB——~500KB 应用固件整流程实测 6~8 分钟；显式填写时按保存值原样生效，
+    不静默钳制）、retries（通讯中断自动重试次数，默认 2——真机写中途偶发丢通讯，
+    重进 ISP 再来一遍通常就好）、extra_args（追加参数，可选）。
     """
 
     name = "flashmagic"
@@ -492,14 +492,11 @@ class FlashMagicFlasher(BaseFlasher):
         # 通道里勾「整片擦除」才用 --erasedevice（会把两半都清掉，之后要按顺序分别烧）。
         full_erase = bool(self.config.get("full_erase"))
         line = self._command_line(main_path, erase=full_erase)
-        # 超时：请求级 > 通道配置 > 按固件大小估算。固定 300s 的老默认值烧大应用
-        # 固件会在烧到一半被砍（“经常超时”的直接来源之一）。
+        # 超时：请求级 > 通道/行配置 > 按固件大小估算。用户显式保存的值原样生效，
+        # 不做静默钳制（保存什么就用什么）；没填时按大小估算，避免固定小值把大应用
+        # 固件砍在烧到一半（~500KB 应用实测 6~8 分钟）。
         size_timeout_ms = self._default_timeout_ms(Path(main_path))
-        requested_ms = int(options.get("timeout_ms") or self.config.get("timeout_ms") or 0)
-        # 上限保护：通道里把 timeout_ms 填成天文数字（例如被超时逼急了填 80000000）
-        # 会把“杀掉卡死 fm.exe”的兜底和任务的卡死看门狗一起弄失效，一个写死的工具
-        # 能占着串口过夜。有效超时最多放宽到估算值的 3 倍，且不少于 30 分钟。
-        timeout_ms = min(requested_ms or size_timeout_ms, max(size_timeout_ms * 3, 1_800_000))
+        timeout_ms, timeout_source = resolve_flash_timeout_ms(self.config, options, size_timeout_ms)
         timeout_s = max(1, timeout_ms) / 1000
         retries = max(0, int(self.config.get("retries", 2)))
         total_blocks = firmware_block_count(Path(main_path), FLASH_BLOCK)
@@ -580,7 +577,7 @@ class FlashMagicFlasher(BaseFlasher):
         output = "\n".join(outputs)
         if timed_out:
             raise FlashError(f"Flash Magic 超时（{timeout_ms} ms）——擦整片 + 烧录 + 校验可能需要更长时间，"
-                             "可在通道参数里调大 timeout_ms")
+                             "可在通道参数里调大 timeout_ms（留空则按固件大小自动估算）")
 
         verified = SUCCESS_TOKEN in output
         details: dict[str, Any] = {"device": str(self.config.get("device") or "LPC1768"),
@@ -590,10 +587,10 @@ class FlashMagicFlasher(BaseFlasher):
                                    "main_role": main_role,
                                    "app_base": f"0x{app_base:X}",
                                    "attempts": attempt,
-                                   "timeout_ms": timeout_ms}
-        if requested_ms and requested_ms != timeout_ms:
-            # 记下被上限收敛前的原值：排查“为什么 80000000 不生效”时一眼可见
-            details["timeout_requested_ms"] = requested_ms
+                                   "timeout_ms": timeout_ms,
+                                   "timeout_source": timeout_source}
+        if timeout_source == "auto":
+            details["timeout_auto_ms"] = size_timeout_ms
         if output.strip():
             # 完整日志落盘（失败也存）：烧录记录按 SN 可追溯、可下载
             details["log_file"] = save_flash_log(output, firmware["name"], self.name)

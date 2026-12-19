@@ -82,6 +82,11 @@ a = Analysis(
         *collect_data_files("pylink", include_py_files=False),
         # libusb-1.0.dll：整机 USB（MakeraZ1）用的 libusb 后端，不能依赖系统安装
         *collect_data_files("libusb_package", include_py_files=False),
+        # esptool 的 stub JSON（targets/stub_flasher/*/*.json）：detect_chip 只需要 Python 代码，
+        # 但 run_stub 会从包目录读 JSON 上传到芯片 RAM——漏收会报 Flasher stub data is missing，
+        # 表现为刚识别出 ESP32-S3 就失败；pyocd 的调试序列/SVD 数据同理作为非 .py 数据收齐
+        *collect_data_files("esptool", include_py_files=False),
+        *collect_data_files("pyocd", include_py_files=False),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],

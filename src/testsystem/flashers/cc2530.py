@@ -23,6 +23,7 @@ from ..flasher import (
     FlashError,
     ProgressCallback,
     find_firmware,
+    resolve_flash_timeout_ms,
     save_flash_log,
     summarize_tool_error,
     validate_flash_request,
@@ -43,7 +44,8 @@ class CC2530Flasher(BaseFlasher):
     config 字段：tool_path（SmartRFProgConsole.exe 或它的 bin 安装目录；留空用自带的
     vendor/cc_tool/smartrf_flash_programmer/bin/SmartRFProgConsole.exe）、action
     （烧录动作，默认 auto：按请求的擦除/校验选项选 EPV/EP/PV/P）、board_id（多块
-    EB 时填板号，留空任意）、timeout_ms（默认 120000）、extra_args（追加参数，可选）。
+    EB 时填板号，留空任意）、timeout_ms（总超时，默认 60000；显式填写时按保存值
+    原样生效）、extra_args（追加参数，可选）。
     """
 
     name = "cc2530"
@@ -163,7 +165,8 @@ class CC2530Flasher(BaseFlasher):
         line = self._command_line(firmware_path, action)
         tool, _source = self._resolve_tool()
         assert tool is not None
-        timeout = max(1, int(self.config.get("timeout_ms") or 120000)) / 1000
+        timeout_ms, timeout_source = resolve_flash_timeout_ms(self.config, request["options"], 60000)
+        timeout = timeout_ms / 1000
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         started = time.monotonic()
         self._tick(on_progress, 5, "启动 SmartRF Flash Programmer")
@@ -195,9 +198,10 @@ class CC2530Flasher(BaseFlasher):
             output = raw.decode("utf-8", "replace")
             log_file = save_flash_log(f"{line}\n\n{output}", firmware["name"], self.name)
             raise FlashError(
-                f"SmartRF 烧录超时（{int(timeout * 1000)} ms）：检查 CC Debugger 是否掉线、"
+                f"SmartRF 烧录超时（{timeout_ms} ms）：检查 CC Debugger 是否掉线、"
                 "目标板是否上电，确认后重试",
-                details={"log_file": log_file, "log_tail": output[-2000:], "action": action},
+                details={"log_file": log_file, "log_tail": output[-2000:], "action": action,
+                         "timeout_ms": timeout_ms, "timeout_source": timeout_source},
             ) from exc
         except OSError as exc:
             raise FlashError(f"SmartRF 工具启动失败：{exc}") from exc
@@ -213,6 +217,8 @@ class CC2530Flasher(BaseFlasher):
             # SmartRF 的 V 动作由工具回读校验（EPV/PV/V 含校验，EP/P/CE 无）
             "verified": "V" in action.upper(),
             "returncode": code,
+            "timeout_ms": timeout_ms,
+            "timeout_source": timeout_source,
             "log_file": log_file,
             "log_tail": output[-2000:],
         }
