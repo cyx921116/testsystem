@@ -1,0 +1,160 @@
+// Pilot 生产测试系统 — 后端模块依赖图（当前架构，v0.12.0，2026-12-19）
+// 边 = 源码 import 关系（grep 验证）；分组 = 职责聚类（推断标注见 evidence）
+// 预览：Qoder Graphviz DOT 查看器，或 dot -Tsvg module-map.dot -o module-map.svg
+digraph testsystem_modules {
+    rankdir=TB;
+    graph [fontname="Microsoft YaHei", fontsize=12, compound=true, nodesep=0.35, ranksep=0.55];
+    node  [fontname="Microsoft YaHei", fontsize=11, shape=box, style="rounded,filled", fillcolor="#f5f0e6", color="#8a7a55"];
+    edge  [fontname="Microsoft YaHei", fontsize=9, color="#666666"];
+
+    subgraph cluster_api {
+        label="API 层（终端）"; style="rounded"; color="#b08d3e"; bgcolor="#fdf9ef";
+        app [label="app.py\nFastAPI 路由/中间件/静态页", fillcolor="#e8d9a8"];
+        auth [label="auth.py\n角色/会话/功能授权"];
+        audit [label="audit.py\n操作日志中间件"];
+    }
+
+    subgraph cluster_exec {
+        label="流程编译与执行"; style="rounded"; color="#b08d3e"; bgcolor="#fdf9ef";
+        compiler [label="compiler.py\nv1 校验 / v2 编译入口"];
+        control_compiler [label="control_compiler.py\n控制流递归校验"];
+        flow_table [label="flow_table.py\nExcel → 流程"];
+        executor [label="executor.py\n运行生命周期/报告"];
+        control_flow [label="control_flow.py\nv2 递归执行/并行/循环"];
+        data_codec [label="data_codec.py\n十进制↔二进制编解码"];
+        signals [label="signals.py\n信号读取"];
+        blufi [label="blufi.py\nESP 配网"];
+    }
+
+    subgraph cluster_proto {
+        label="通讯与硬件"; style="rounded"; color="#b08d3e"; bgcolor="#fdf9ef";
+        protocols [label="protocols.py\n9 种协议适配器 + 仿真器"];
+        protocol_definitions [label="protocol_definitions.py\n协议元数据"];
+        carvera [label="carvera.py\nCarvera/Makera 规约"];
+        serial_ports [label="serial_ports.py\n串口探测"];
+        comm_resources [label="comm_resources.py\n设备占用登记"];
+    }
+
+    subgraph cluster_aging {
+        label="老化测试（进程模型）"; style="rounded"; color="#b08d3e"; bgcolor="#fdf9ef";
+        aging [label="aging.py\nAgingManager（服务进程内）"];
+        aging_worker [label="aging_worker.py\n通道子进程（spawn，不连库）", shape=box3d];
+    }
+
+    subgraph cluster_flash {
+        label="固件烧录"; style="rounded"; color="#b08d3e"; bgcolor="#fdf9ef";
+        flasher [label="flasher.py\n固件仓/烧录框架"];
+        flash_jobs [label="flash_jobs.py\n烧录任务管理"];
+        flashers [label="flashers/*\nesp / pyocd / cc2530 /\nflashmagic / forge_writer"];
+    }
+
+    subgraph cluster_mes {
+        label="MES 集成"; style="rounded"; color="#b08d3e"; bgcolor="#fdf9ef";
+        mes [label="mes.py\n报告上传（urllib）"];
+        mes_master [label="mes_master.py\n产品/工站主数据"];
+    }
+
+    subgraph cluster_sync {
+        label="hubsync/ 终端同步"; style="rounded"; color="#4a7a9b"; bgcolor="#eef5fa";
+        sync_manager [label="manager.py\nSyncManager 五线程"];
+        sync_outbox [label="outbox.py\n同事务入队"];
+        sync_master [label="master.py\n推送/拉取/冲突副本"];
+        sync_ingest [label="ingest.py\n运行包打包上行"];
+        sync_client [label="client.py\nHubClient HTTP"];
+        sync_firmware [label="firmware.py\n固件下载登记"];
+        sync_discovery [label="discovery.py\n局域网发现"];
+        sync_settings [label="hub_settings.py\n接入配置"];
+        sync_status [label="status.py\n心跳负载"];
+    }
+
+    subgraph cluster_hub {
+        label="hub/ 主数据服务端（--hub / --cloud 共用）"; style="rounded"; color="#4a7a9b"; bgcolor="#eef5fa";
+        hub_app [label="app.py\n应用/鉴权中间件"];
+        hub_master [label="master.py\napply_change 唯一写入"];
+        hub_ingest [label="ingest.py\n上行落库"];
+        hub_context [label="context.py\nHub 单库 / 云端按站点"];
+        hub_database [label="database.py + schema.py", shape=cylinder];
+        hub_devices [label="devices.py / enrollment.py /\ndiscovery.py 接入与发现"];
+        hub_console [label="console.py / dashboard*.py /\nstats*.py 控制台与看板"];
+        hub_firmware [label="firmware.py / storage.py /\nupdate.py 固件/制品/更新包"];
+        hub_uplink [label="uplink.py\nHub→云端上报线程"];
+        hub_relay [label="relay.py\n云端接收转发"];
+        hub_notify [label="notify.py / live.py\n长轮询唤醒/心跳"];
+    }
+
+    subgraph cluster_support {
+        label="横向支撑"; style="rounded"; color="#777777"; bgcolor="#f4f4f4";
+        database [label="database.py\nSQLite 28+ 表/迁移/事务", shape=cylinder];
+        config [label="config.py\nTOML+环境变量+CLI"];
+        utils [label="utils.py\n模板/ID/JSON"];
+        backup [label="backup.py\n备份恢复"];
+        maintenance [label="maintenance.py\n清理/自动备份"];
+        updater [label="updater.py\n在线更新"];
+        server_runtime [label="server_runtime.py\n优雅停机"];
+        entry [label="__init__.py\n入口：--hub/--cloud/--check/--restore"];
+    }
+
+    // API 层
+    app -> auth; app -> audit; app -> compiler; app -> executor;
+    app -> aging; app -> flash_jobs; app -> flasher; app -> mes; app -> mes_master;
+    app -> flow_table; app -> protocols; app -> carvera; app -> serial_ports;
+    app -> comm_resources; app -> data_codec; app -> signals;
+    app -> sync_manager; app -> sync_master; app -> sync_ingest; app -> sync_settings;
+    app -> backup; app -> maintenance; app -> updater; app -> database; app -> config; app -> utils;
+    auth -> config; audit -> database;
+
+    // 编译与执行
+    compiler -> control_compiler [style=dashed, label="v2 委托"];
+    compiler -> data_codec; compiler -> signals; compiler -> utils;
+    executor -> protocols; executor -> data_codec; executor -> database;
+    executor -> flasher; executor -> signals; executor -> blufi; executor -> utils;
+    control_flow -> executor; control_flow -> protocols;
+
+    // 老化
+    aging -> aging_worker [label="spawn + 管道", color="#b05a3e", penwidth=1.6];
+    aging -> database; aging -> comm_resources; aging -> protocols;
+    aging_worker -> executor; aging_worker -> protocols;
+
+    // 烧录
+    flash_jobs -> flasher; flash_jobs -> comm_resources;
+    flasher -> flashers [style=dashed, label="后端调用"];
+    flasher -> config;
+
+    // MES
+    mes -> database; mes_master -> database; mes_master -> sync_master;
+
+    // 终端同步
+    sync_manager -> sync_master; sync_manager -> sync_ingest; sync_manager -> sync_status;
+    sync_manager -> sync_discovery; sync_manager -> sync_firmware; sync_manager -> sync_settings;
+    sync_manager -> sync_client;
+    sync_master -> sync_outbox; sync_master -> sync_client; sync_master -> sync_firmware;
+    sync_master -> compiler [label="复用校验"];
+    sync_ingest -> sync_outbox; sync_ingest -> sync_client;
+
+    // Hub
+    hub_app -> hub_master; hub_app -> hub_ingest; hub_app -> hub_console;
+    hub_app -> hub_devices; hub_app -> hub_firmware; hub_app -> hub_notify;
+    hub_app -> hub_context; hub_app -> auth [label="复用账号体系"];
+    hub_master -> compiler [label="复用校验"];
+    hub_master -> hub_context; hub_master -> hub_firmware;
+    hub_ingest -> sync_ingest [label="复用打包格式"];
+    hub_ingest -> hub_context;
+    hub_uplink -> sync_ingest; hub_uplink -> sync_outbox; hub_uplink -> sync_client; hub_uplink -> hub_master;
+    hub_relay -> hub_master; hub_relay -> hub_context;
+    hub_context -> hub_database;
+
+    // 支撑
+    maintenance -> database; maintenance -> utils;
+    updater -> config; updater -> server_runtime; updater -> utils;
+    entry -> app [style=dashed, label="终端角色"];
+    entry -> hub_app [style=dashed, label="--hub / --cloud"];
+
+    // 跨进程/跨服务运行时边（非 import）
+    sync_client -> hub_app [label="HTTP + token", color="#4a7a9b", penwidth=1.6, style=bold];
+    hub_uplink -> hub_app [label="HTTP（指向云端实例，跨进程）", color="#4a7a9b", penwidth=1.6, style=bold];
+    flasher -> sync_ingest [label="烧录结果入队", style=dashed];
+    mes -> MES [label="HTTP 上传", color="#999999"];
+    protocols -> HW [label="串口/TCP/CAN/USB…", color="#999999"];
+    MES [label="外部 MES 系统", shape=ellipse, fillcolor="#dddddd"];
+    HW [label="产品硬件 / 仿真器", shape=ellipse, fillcolor="#dddddd"];
+}
