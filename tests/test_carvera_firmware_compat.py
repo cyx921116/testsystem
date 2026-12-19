@@ -443,21 +443,23 @@ def test_config_operations_report_device_failures() -> None:
     protocol.close()
 
 
-def test_aux_mode_extout_uses_subcode_three(device: CarveraProtocol) -> None:
-    """规约把外部输出也写成 M331，但固件里 M331 是自动集尘、自动外部输出是 M331.3。"""
+def test_aux_mode_extout_uses_plain_m331_on_a1s(device: CarveraProtocol) -> None:
+    """A1S v0.0.13：M331/M332 无子码按机型区分，A1S/A1SATC 为外部输出模式（旧固件 .3 已取消）。"""
     sent = _record_writes(device)
     device.execute("set_aux_mode", {"feature": "extout", "enabled": True})
     device.execute("set_aux_mode", {"feature": "extout", "enabled": False})
-    assert [payload for _, payload in _decode(sent)][:2] == [b"M331.3", b"M332.3"]
+    assert [payload for _, payload in _decode(sent)][:2] == [b"M331", b"M332"]
     spindle = device.execute("status", {})["spindle"]
     assert spindle["auto_ext_out"] == 0 and spindle["dust_on"] == 0
 
 
-def test_aux_mode_vacuum_keeps_plain_command(device: CarveraProtocol) -> None:
+def test_aux_mode_vacuum_uses_plain_m331_and_a1s_maps_to_extendout(device: CarveraProtocol) -> None:
     sent = _record_writes(device)
     device.execute("set_aux_mode", {"feature": "vacuum", "enabled": True})
     assert _decode(sent)[0][1] == b"M331"
-    assert device.execute("status", {})["spindle"]["dust_on"] == 1
+    # 默认仿真机型 A1S（Machine_Model 6）的 M331 对应外部输出模式；model 1 才走集尘
+    spindle = device.execute("status", {})["spindle"]
+    assert spindle["auto_ext_out"] == 1 and spindle["dust_on"] == 0
 
 
 # ---------- 解析函数 ----------

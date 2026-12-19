@@ -125,6 +125,17 @@ function duplicateAction(index: number) {
   activeAction.value = index + 1;
 }
 
+/** 屏蔽/恢复单个动作：屏蔽的动作执行时跳过（不执行、不占通讯与超时预算），行内胶囊标出。
+ *  流程图编辑器（以及之前的大纲编辑器）的动作行都在这个面板里，⊘ 开关必须在这里。 */
+function toggleActionDisabled(index: number) {
+  mutate((next) => {
+    const action = next.actions![index];
+    if (!action) return;
+    if (action.disabled === true) delete action.disabled;
+    else action.disabled = true;
+  });
+}
+
 function moveBranch(index: number, direction: -1 | 1) {
   mutate((next) => {
     const branches = next.branches!;
@@ -229,15 +240,17 @@ function onProtocolChange(event: Event) {
           <div class="pilot-action-insert">
             <TypeAdder :options="actionLabels" label="＋" compact title="在此插入动作" @add="(type) => insertActionAt(index, type)" />
           </div>
-          <div class="pilot-action-editor" :class="{ expanded: activeAction === index }">
+          <div class="pilot-action-editor" :class="{ expanded: activeAction === index, masked: action.disabled === true }">
             <div class="pilot-action-toolbar" :title="activeAction === index ? '收起字段' : '展开字段'" @click="toggleAction(index)">
               <span class="pilot-action-summary">
                 <i>{{ index + 1 }}</i>
                 <span class="pilot-action-caret">{{ activeAction === index ? "▾" : "▸" }}</span>
                 <strong>{{ actionTitle(action) }}</strong>
                 <small>{{ actionSummary(action) }}</small>
+                <span v-if="action.disabled === true" class="pilot-action-masked-chip" title="执行时跳过这个动作；点右侧 ⊘ 恢复">已屏蔽</span>
               </span>
               <div @click.stop>
+                <button type="button" class="pilot-action-mask" :class="{ on: action.disabled === true }" :title="action.disabled === true ? '恢复执行这个动作' : '屏蔽这个动作（执行时跳过）'" @click="toggleActionDisabled(index)">⊘</button>
                 <button type="button" title="上移动作" :disabled="index === 0" @click="moveAction(index, -1)">↑</button>
                 <button type="button" title="下移动作" :disabled="index === node.actions!.length - 1" @click="moveAction(index, 1)">↓</button>
                 <button type="button" title="复制动作" @click="duplicateAction(index)">⧉</button>
@@ -375,6 +388,11 @@ function onProtocolChange(event: Event) {
 .pilot-action-caret { flex: none; color: var(--text-3); font-size: 9px; }
 .pilot-action-summary strong { flex: none; font-size: 12px; }
 .pilot-action-summary small { min-width: 0; overflow: hidden; color: var(--text-3); font-size: 10.5px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+/* 已屏蔽的动作：摘要划线淡化 + 胶囊；⊘ 保持高亮，一眼看得出再点一下就恢复 */
+.pilot-action-editor.masked .pilot-action-summary strong,
+.pilot-action-editor.masked .pilot-action-summary small { opacity: .55; text-decoration: line-through; }
+.pilot-action-masked-chip { flex: none; padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
+.pilot-action-toolbar button.pilot-action-mask.on { border-color: rgba(245, 192, 68, .5); color: var(--warning); background: var(--warning-soft); }
 /* 动作之间的插入线：3px 细条，＋ 浮在边界上，悬停相邻卡片时出现 */
 .pilot-action-insert { position: relative; z-index: 2; height: 3px; }
 .pilot-action-insert.end { height: auto; padding: 6px 0 2px 14px; }

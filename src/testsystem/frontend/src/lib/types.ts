@@ -179,18 +179,31 @@ export interface RunItem {
 export interface DebugState {
   paused: boolean;
   paused_at?: string;
+  /** 暂停在测试项的哪个动作前（动作在测试项里的序号，从 0 起）；null = 停在测试项边界（第 1 个动作之前） */
+  paused_action?: number | null;
   mode?: string;
+  /** 「单步」的粒度：item 按测试项（执行完整个测试项才停）/ action 按动作（每个动作前都停） */
+  step_unit?: "item" | "action";
   /** 执行范围：breakpoint 断点单步（默认）/ only 只执行选中步骤 / from 从选中步骤开始往后跑 */
   start_mode?: "breakpoint" | "only" | "from";
   /** only/from 的目标测试节点 ID */
   target?: string | null;
   /** 目标是否已执行（only/from 用来判断是否真的走到了） */
   target_done?: boolean;
+  /** 这次调试有没有暂停点：断点模式恒有；only/from 默认没有（执行完自动结束），逐动作暂停启动时才有 */
+  pausable?: boolean;
   breakpoints?: string[];
+  /** 动作断点（“节点ID#动作序号”）：「继续」运行到这些动作前暂停 */
+  action_breakpoints?: string[];
   /** 最近一次变量快照：暂停时为该测试项执行前的变量，测试项执行后刷新为执行后的值 */
   variables?: Record<string, unknown>;
   /** “打印变量”动作的累计输出 */
   prints?: RunPrint[];
+  /** 最近进入的测试项节点 ID 及其动作列表（取自调试运行的流程版本；没有流程编排权限时为空） */
+  actions_at?: string | null;
+  actions?: Record<string, any>[];
+  /** 暂停所在尝试里已执行动作的结果摘要（动作序号 → 文本） */
+  action_results?: Record<string, string>;
   /** 已受理中止但执行线程还在收尾（卡在设备通讯里时等它返回/超时后退出） */
   aborting?: boolean;
   /** 调试运行已结束（快照与打印输出仍保留，可继续查看） */
@@ -234,6 +247,9 @@ export interface RunInteraction {
   unit?: string;
   min?: number | null;
   max?: number | null;
+  /** input 才有：流程里显式配置的弹窗形式（yes_no=是/否按钮、number=数值输入框）；
+   *  null / 缺省 = 自动判断（范围 0~1、无单位、提示以问号结尾 → 是/否按钮），规则见 lib/inputMode */
+  input_mode?: "yes_no" | "number" | null;
   /** 可选超时 ms：配置后员工超时未操作，该测试项按失败处理 */
   timeout_ms?: number | null;
   /** camera_view 才有：画面来源（device=直连设备拉流；simulator=仿真占位画面；unavailable=取不到设备 IP） */

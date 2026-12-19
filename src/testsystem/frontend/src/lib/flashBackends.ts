@@ -46,7 +46,9 @@ export const BACKEND_FIELDS: Record<string, BackendField[]> = {
       help: "文件校验后再读回 0x0 的向量表：引导程序缺失/空片/复位向量异常会判失败，避免「显示成功但板子不启动」" },
     { key: "full_erase", label: "整片擦除（--erasedevice）", type: "checkbox", default: false, advanced: true,
       help: "默认只擦固件覆盖的扇区：烧应用保留引导程序、烧引导程序保留应用，两者可以分别选、分别烧。勾选后整片擦除（两半都清空，之后要按顺序分别烧）" },
-    { key: "timeout_ms", label: "超时 ms（整片擦除+烧录+校验）", type: "number", default: 300000, advanced: true },
+    { key: "timeout_ms", label: "超时 ms（留空自动）", type: "number", advanced: true,
+      placeholder: "留空 = 按固件大小自动估算（≥5 分钟，约 4 分钟 + 2 秒/KB）；填写后按保存值原样执行",
+      help: "整片擦除+烧录+校验总超时。~500KB 应用固件实测 6~8 分钟，留空自动估算约 18 分钟；填了就严格用填的值" },
   ],
   cc2530: [
     { key: "action", label: "烧录动作", type: "select", default: "auto", options: [
@@ -62,7 +64,9 @@ export const BACKEND_FIELDS: Record<string, BackendField[]> = {
       help: "同时接多块 EB 时填板号（S(n)）；留空由工具任选一块" },
     { key: "tool_path", label: "SmartRF 安装目录 / exe（可选）", type: "text", advanced: true,
       placeholder: "留空 = 项目自带的 vendor/cc_tool/smartrf_flash_programmer" },
-    { key: "timeout_ms", label: "超时 ms", type: "number", default: 120000, advanced: true },
+    { key: "timeout_ms", label: "超时 ms（留空自动）", type: "number", advanced: true,
+      placeholder: "留空 = 60 秒；填写后按保存值原样执行",
+      help: "单次 SmartRF 调用总超时；实际烧录约 1 秒，默认 60 秒足够工具启动与重试" },
     { key: "extra_args", label: "追加命令行参数（可选）", type: "text", advanced: true },
   ],
   esptool: [
@@ -76,6 +80,9 @@ export const BACKEND_FIELDS: Record<string, BackendField[]> = {
     { key: "erase_guard", label: "Flash 加密/安全启动时拒绝擦除", type: "checkbox", default: true },
     { key: "retries", label: "通讯失败自动重试次数", type: "number", default: 1, advanced: true,
       help: "USB-Serial/JTAG 原生 USB 偶发掉包/超时时整包重烧；0 = 不重试（最多 5 次）" },
+    { key: "timeout_ms", label: "总超时 ms（留空自动）", type: "number", advanced: true,
+      placeholder: "留空 = 按固件大小自动估算（≥3 分钟，16MB 约 10.5 分钟）",
+      help: "连接+擦除+写入+校验+复位总超时。留空自动按大小估算（16MB 整包实测约 2.5 分钟）；填写后按保存值原样执行" },
   ],
   pyocd: [
     { key: "target", label: "目标器件", type: "text", default: "", required: true, placeholder: "如 stm32f103rc / lpc1768" },
@@ -86,11 +93,14 @@ export const BACKEND_FIELDS: Record<string, BackendField[]> = {
     { key: "chip_erase", label: "擦除方式", type: "select", default: "auto", advanced: true, options: [
       { value: "auto", label: "auto · 自动选最快" }, { value: "sector", label: "sector · 按扇区" }, { value: "chip", label: "chip · 整片" },
     ] },
+    { key: "timeout_ms", label: "总超时 ms", type: "number", default: 180000, advanced: true,
+      help: "连接+擦除+编程+回读校验+复位总超时，默认 180 秒；填写后按保存值原样执行" },
   ],
   forge_writer: [
     { key: "chip_index", label: "芯片型号索引（-F）", type: "number", default: 7,
       help: "对照工具界面 Chip Type 下拉顺序（文档：F0=FU68XX、F1=FU6812、F2=FU6813…）；本台架 FU6861L 实测 7" },
-    { key: "timeout_ms", label: "单次调用超时 ms", type: "number", default: 120000, advanced: true },
+    { key: "timeout_ms", label: "烧录总超时 ms（擦除+烧录+校验）", type: "number", default: 120000, advanced: true,
+      help: "擦除+烧录+校验三次工具调用共用这一份总预算，默认 120 秒；填写后按保存值原样执行" },
     { key: "usb_vid", label: "烧录器 USB VID", type: "text", default: "1B3F", advanced: true,
       help: "USB Debug Adapter 的 VID（默认 1B3F）；烧录期间每秒检查，设备被拔掉/掉线立即判失败" },
     { key: "tool_stall_s", label: "工具无活动超时（秒，0=关）", type: "number", default: 60, advanced: true,
@@ -101,10 +111,13 @@ export const BACKEND_FIELDS: Record<string, BackendField[]> = {
     { key: "interface", label: "接口", type: "select", default: "SWD", options: [{ value: "SWD", label: "SWD" }, { value: "JTAG", label: "JTAG" }] },
     { key: "speed_khz", label: "速度 kHz", type: "number", default: 4000, advanced: true },
     { key: "base_address", label: "基地址", type: "text", default: "0x0", advanced: true },
+    { key: "timeout_ms", label: "总超时 ms", type: "number", default: 120000, advanced: true,
+      help: "连接+擦除+下载+校验+复位总超时，默认 120 秒；填写后按保存值原样执行" },
   ],
   external_tool: [
     { key: "command", label: "命令模板", type: "text", required: true, placeholder: "如 STM32_Programmer_CLI -c port=COM7 -w ${firmware} -v -rst", help: "支持 ${firmware} ${sn} ${target} 变量" },
-    { key: "timeout_ms", label: "超时 ms", type: "number", default: 120000, advanced: true },
+    { key: "timeout_ms", label: "超时 ms", type: "number", default: 120000, advanced: true,
+      help: "外部命令总超时，默认 120 秒；填写后按保存值原样执行" },
     { key: "success_text", label: "成功关键字（可选）", type: "text", advanced: true, help: "返回码 0 且输出包含该文本才算成功" },
   ],
 };

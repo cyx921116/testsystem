@@ -212,11 +212,15 @@ const currentItem = computed(() => run.value?.items.find((item) => item.status =
 const firstFailure = computed(() =>
   run.value?.items.find((item) => item.status === "FAIL" && !String(item.message || "").includes("未执行")) || null);
 
+function itemStateText(status: string): string {
+  return { PASS: "通过", FAIL: "失败", RUNNING: "执行中", PENDING: "待测", SKIP: "跳过" }[status] || status;
+}
+
 // ---------- 光标跟随：明细表滚到正在执行的测试项 ----------
 
 const tableWrap = ref<HTMLElement | null>(null);
-/** 明细表可视高度上限（px），与样式表里的默认值一致；量出来之前先用它。 */
-const TABLE_MAX_HEIGHT = 460;
+/** 明细表可视高度上限（px）；实际高度始终按当前视口剩余空间收缩。 */
+const TABLE_MAX_HEIGHT = 900;
 const tableMaxHeight = ref(TABLE_MAX_HEIGHT);
 
 /**
@@ -237,7 +241,8 @@ const cursorIndex = computed(() => {
 });
 
 function findCursorRow(): HTMLElement | null {
-  return tableWrap.value?.querySelectorAll<HTMLElement>("tbody tr")[cursorIndex.value] ?? null;
+  if (cursorIndex.value < 0) return null;
+  return tableWrap.value?.querySelector<HTMLElement>(`[data-test-item-index="${cursorIndex.value}"]`) ?? null;
 }
 
 /** 吸顶表头的高度：表头底下那一行不算看得见。 */
@@ -250,24 +255,24 @@ const { following, reveal, resume, reset, onWheel, onTouchMove, onPointerDown, o
 
 /**
  * 明细表高度按屏幕算：底边留在屏幕内，光标跟随才不会滚出屏幕——
- * 产线常见的 768 高屏幕上可视高度只有 650 左右，表格只分到几行（最矮 96px：表头加一行）；大屏仍是 460。
- * 表格上方的内容变了（换流程、窗口缩放、横幅变高）要重算。
+ * 产线常见的 768 高屏幕上按视口剩余空间分配（最矮 96px），运行中收起配置后自动把空间分给表格。
+ * 表格上方的内容变了（换流程、开始/结束测试、窗口缩放、横幅变高）要重算。
  */
 function fitTable() {
   const wrap = tableWrap.value;
   if (!wrap) return;
-  const top = wrap.getBoundingClientRect().top + window.scrollY;
+  const top = wrap.getBoundingClientRect().top;
   tableMaxHeight.value = Math.round(Math.min(TABLE_MAX_HEIGHT, Math.max(96, window.innerHeight - top - 16)));
 }
 
-/** 对准光标（跟随没暂停才会真的滚）。 */
+/** 对准光标（跟随没暂停才会真的滚）；先等新的表格高度渲染，再判断当前行是否可见。 */
 function revealCursor() {
   fitTable();
-  reveal();
+  void nextTick(reveal);
 }
 
-// 光标换行、换了一台产品（开始 / 恢复 / 清空）时对准：新的一台总是从头跟随，不沿用上一台留下的“已暂停跟随”
-watch([() => run.value?.id, cursorIndex], ([id], [previousId]) => {
+// 光标换行、开始/结束测试、换了一台产品时对准；新一台总是从头跟随，不沿用上一台的暂停状态
+watch([() => run.value?.id, cursorIndex, running], ([id], [previousId]) => {
   if (id !== previousId) reset();
   revealCursor();
 }, { flush: "post" });
@@ -549,9 +554,16 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <article class="card console">
+    <article class="card console" :class="{ testing: running }">
+      <!-- 运行中只保留一行任务摘要，把垂直空间留给测试项目 -->
+      <div v-if="running" class="run-context">
+        <span class="run-context-label">当前任务</span>
+        <strong>{{ selectedProduct }}</strong>
+        <span>{{ stationLabel(selectedStation) }}</span>
+        <span class="run-flow" :title="currentScript?.name">{{ currentScript?.name }} · v{{ currentScript?.version }}</span>
+      </div>
       <!-- 三级索引：产品型号 / 测试工站 / 测试流程 -->
-      <div class="pickers">
+      <div v-else class="pickers">
         <div class="field">
           <label for="production-product">产品型号</label>
           <select id="production-product" v-model="selectedProduct" :disabled="pickersDisabled" @change="onProductChange">
@@ -616,7 +628,7 @@ onUnmounted(() => {
       </div>
 
       <!-- 扫码 + 开始：同一排，光标始终在扫码框 -->
-      <form class="scan-row" @submit.prevent="scanSn">
+      <form v-if="!running" class="scan-row" @submit.prevent="scanSn">
         <label class="sr-only" for="sn-input">产品序列号（SN）</label>
         <span class="scan-icon" aria-hidden="true"><NavIcon name="scan" /></span>
         <input
@@ -642,18 +654,20 @@ onUnmounted(() => {
         <!-- 隐形的提交按钮：保证在 SN 框里按 Enter 一定触发扫码预检 -->
         <button type="submit" tabindex="-1" aria-hidden="true" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">绑定 SN</button>
       </form>
-      <p class="scan-feedback" :class="scanFeedback.kind">
+      <p v-if="!running && scanFeedback.message" class="scan-feedback" :class="scanFeedback.kind">
         {{ scanFeedback.message }}
         <button v-if="scanFeedback.reportId && resultState !== 'pass' && resultState !== 'fail'" class="text-button" type="button" @click="openReport(scanFeedback.reportId!)">查看已有报告</button>
       </p>
 
       <!-- 测试项明细：光标跟着正在执行的测试项走，列表自动滚到它 -->
       <div class="table-head">
-        <div>
+        <div :title="run?.id">
           <h3>测试项目</h3>
-          <span class="mono">{{ run ? `${run.id} · ${run.station} · ${run.operator}` : (scan ? `${scan.sn} · 已绑定当前流程` : "等待扫描产品") }}</span>
+          <span class="mono">{{ run ? `${run.sn} · ${run.station} · ${run.operator}` : (scan ? `${scan.sn} · 已绑定当前流程` : "等待扫描产品") }}</span>
         </div>
         <div class="table-head-side">
+          <span class="item-total">共 {{ tableItems.length }} 项</span>
+          <span v-if="running" class="follow-state" :class="{ paused: !following }"><i />{{ following ? "跟随当前项" : "跟随已暂停" }}</span>
           <!-- 手动滚动明细表会暂停跟随（不跟人抢滚动条），点这里回到光标所在行并恢复 -->
           <button v-if="!following && cursorIndex >= 0" class="text-button" type="button" @click="resume">{{ running ? "回到当前项" : "定位到失败项" }}</button>
           <StatusBadge :status="overallBadge" />
@@ -661,6 +675,33 @@ onUnmounted(() => {
       </div>
       <div class="progress-track"><i :style="{ width: `${progress}%` }" :class="{ failed: run?.status === 'FAIL' }" /></div>
       <div
+        v-if="running"
+        ref="tableWrap"
+        class="test-overview-wrap"
+        :style="{ maxHeight: `${tableMaxHeight}px` }"
+        @scroll.passive="onScroll"
+        @wheel.passive="onWheel"
+        @touchmove.passive="onTouchMove"
+        @pointerdown="onPointerDown"
+      >
+        <div class="test-overview">
+          <div
+            v-for="(item, index) in tableItems"
+            :key="index"
+            :data-test-item-index="index"
+            class="overview-item"
+            :class="[`row-${(item.status || 'PENDING').toLowerCase()}`, { 'row-current': index === cursorIndex }]"
+            :aria-current="index === cursorIndex ? 'step' : undefined"
+            :title="`${item.name} · ${itemStateText(item.status)}`"
+          >
+            <span class="overview-no">{{ String(index + 1).padStart(2, "0") }}</span>
+            <span class="overview-name">{{ item.name }}</span>
+            <span class="overview-status">{{ itemStateText(item.status) }}</span>
+          </div>
+        </div>
+      </div>
+      <div
+        v-else
         ref="tableWrap"
         class="table-wrap test-table-wrap"
         :style="{ maxHeight: `${tableMaxHeight}px` }"
@@ -672,7 +713,7 @@ onUnmounted(() => {
         <table class="data-table test-table">
           <thead><tr><th>#</th><th>测试项</th><th>实测值</th><th>判定条件</th><th>耗时</th><th>结果</th></tr></thead>
           <tbody>
-            <tr v-for="(item, index) in tableItems" :key="index" :class="[`row-${(item.status || 'PENDING').toLowerCase()}`, { 'row-current': index === cursorIndex }]">
+            <tr v-for="(item, index) in tableItems" :key="index" :data-test-item-index="index" :class="[`row-${(item.status || 'PENDING').toLowerCase()}`, { 'row-current': index === cursorIndex }]">
               <td class="num">{{ String(index + 1).padStart(2, "0") }}</td>
               <td>
                 {{ item.name }}
@@ -693,7 +734,9 @@ onUnmounted(() => {
       </div>
     </article>
 
-    <div class="bottom-grid">
+    <details class="bottom-details">
+      <summary><strong>测试辅助信息</strong><span>最近测试报告 · 失败项排行</span><small>点击展开 / 收起</small></summary>
+      <div class="bottom-grid">
       <!-- 最近测试报告：点击直接打开报告详情弹窗 -->
       <article class="card">
         <div class="card-header">
@@ -737,7 +780,8 @@ onUnmounted(() => {
         </ol>
         <p v-else class="recent-empty">这段时间没有失败记录</p>
       </article>
-    </div>
+      </div>
+    </details>
     <!-- 流程里的人工确认/人工输入动作：运行停在这类动作上时弹窗等员工操作（必须操作才继续） -->
     <InteractionModal :run="run" @done="refreshRun" />
     <!-- 流程里的摄像头实时画面动作：运行停在这类动作上时弹窗显示设备摄像头实时画面 -->
@@ -746,8 +790,45 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/* 顶部统计只保留一行小卡片，主要首屏空间留给测试流程明细 */
+.page-toolbar { align-items: center; margin-bottom: 12px; }
+.page-toolbar .stat-strip { gap: 8px; flex-wrap: nowrap; }
+.page-toolbar .stat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+  min-width: 82px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-3);
+  font-size: 11px;
+}
+.page-toolbar .stat b { font-size: 19px; line-height: 1.15; }
+
+.run-context { display: flex; align-items: center; gap: 12px; min-height: 38px; padding: 6px 14px; border-bottom: 1px solid var(--border); color: var(--text-3); font-size: 12px; }
+.run-context strong { color: var(--text); font-size: 12.5px; }
+.run-context-label { padding: 1px 7px; border-radius: 5px; background: var(--running-soft); color: var(--running); font-size: 10.5px; font-weight: 700; white-space: nowrap; }
+.run-flow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; color: var(--text-2); }
+.console.testing .result-banner { min-height: 40px; margin: 0; padding: 5px 14px; gap: 10px; border: 0; border-bottom: 1px solid color-mix(in srgb, var(--running) 40%, transparent); border-radius: 0; }
+.console.testing .banner-icon { width: 28px; height: 28px; border-radius: 7px; }
+.console.testing .banner-icon svg { width: 16px; height: 16px; }
+.console.testing .banner-text { display: flex; align-items: center; gap: 12px; }
+.console.testing .banner-text strong { flex: none; font-size: 13px; }
+.console.testing .banner-text strong small { font-size: 12px; }
+.console.testing .banner-text span { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.console.testing .table-head { padding: 8px 14px 5px; }
+.follow-state { display: inline-flex; align-items: center; gap: 5px; margin-left: 0 !important; color: var(--running) !important; font-size: 11px !important; white-space: nowrap; }
+.follow-state i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.follow-state.paused { color: var(--warning) !important; }
+
 /* 结果横幅 + 扫码排之间留白；三级索引一行排开 */
-.pickers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding: 16px 18px 0; }
+.pickers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 10px 14px; }
+.pickers .field { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
+.pickers .field > label { white-space: nowrap; }
+.pickers .field > small { display: none; }
 /* 一个工站绑定多个流程：标签带“N 选 1”计数、下拉带提示描边，扫码前确认选对了 */
 .flow-pick label { display: flex; align-items: center; gap: 8px; }
 .flow-count { padding: 1px 7px; border-radius: 999px; color: var(--warning); background: var(--warning-soft); font-size: 10.5px; font-weight: 700; }
@@ -758,9 +839,9 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 14px;
-  min-height: 76px;
-  margin: 14px 18px 0;
-  padding: 12px 16px;
+  min-height: 44px;
+  margin: 0 14px 8px;
+  padding: 6px 12px;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface-2);
@@ -768,19 +849,21 @@ onUnmounted(() => {
 .banner-icon {
   display: grid;
   place-items: center;
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   background: var(--surface-3);
   color: var(--text-3);
   flex: none;
 }
-.banner-icon svg { width: 24px; height: 24px; }
+.banner-icon svg { width: 18px; height: 18px; }
 .banner-text { flex: 1; min-width: 0; }
-.banner-text strong { display: block; font-size: 16px; font-weight: 600; line-height: 1.3; }
+.banner-text strong { display: block; font-size: 14px; font-weight: 600; line-height: 1.3; }
 .banner-text strong small { margin-left: 8px; font-family: var(--mono); font-size: 14px; font-weight: 600; opacity: .85; }
-.banner-text span { display: block; margin-top: 2px; color: var(--text-2); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-.banner-text .verdict { font-size: 32px; font-weight: 700; letter-spacing: 4px; line-height: 1.15; }
+.banner-text span { display: block; margin-top: 2px; color: var(--text-2); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.result-banner.idle .banner-text span { display: none; }
+.result-banner.pass, .result-banner.fail { min-height: 68px; }
+.banner-text .verdict { font-size: 28px; font-weight: 700; letter-spacing: 3px; line-height: 1.1; }
 .banner-text .verdict small { font-size: 16px; letter-spacing: 2px; }
 .banner-actions { display: flex; gap: 8px; flex: none; }
 
@@ -799,11 +882,11 @@ onUnmounted(() => {
 @keyframes pulse { 50% { opacity: .45; } }
 
 /* 扫码排：图标 + SN 输入框 + 开始（主操作）+ 清空 */
-.scan-row { display: flex; align-items: stretch; gap: 10px; padding: 14px 18px 0; }
+.scan-row { display: flex; align-items: stretch; gap: 8px; padding: 0 14px 8px; }
 .scan-icon {
   display: grid;
   place-items: center;
-  width: 46px;
+  width: 40px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--surface-2);
@@ -815,7 +898,7 @@ onUnmounted(() => {
 .sn-input {
   flex: 1;
   min-width: 0;
-  height: 46px;
+  height: 42px;
   padding: 0 14px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
@@ -828,25 +911,64 @@ onUnmounted(() => {
 }
 .sn-input:focus { border-color: var(--primary); box-shadow: var(--glow-primary); }
 .sn-input::placeholder { font: 400 14px var(--font-sans); letter-spacing: 0; }
-.start-button { height: 46px; padding: 0 20px; flex: none; }
+.start-button { height: 42px; padding: 0 18px; flex: none; }
 .scan-row .btn-ghost { flex: none; }
-.scan-feedback { min-height: 20px; margin: 8px 18px 0; font-size: 13px; color: var(--text-3); }
+.scan-feedback { min-height: 16px; margin: 5px 18px 0; font-size: 12.5px; color: var(--text-3); }
 .scan-feedback.success { color: var(--text-2); }
 .scan-feedback.error { color: var(--fail); }
 .scan-feedback .text-button { margin-left: 8px; }
 
+.item-total { flex: none; padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-2) !important; font-size: 10.5px !important; white-space: nowrap; }
+
+/* 运行中显示全部项目总览；当前项色块随执行位置移动并自动滚入视野 */
+.test-overview-wrap { overflow-y: auto; padding: 0 10px 8px; scroll-padding: 8px 0; }
+.test-overview { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(205px, 100%), 1fr)); gap: 4px; }
+.overview-item {
+  display: grid;
+  grid-template-columns: 25px minmax(0, 1fr) 38px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  transition: background .18s, border-color .18s, box-shadow .18s;
+}
+.overview-no { color: var(--text-3); font: 10.5px var(--font-mono); }
+.overview-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overview-status { color: var(--text-3); font-size: 10px; text-align: right; white-space: nowrap; }
+.overview-item.row-pass { background: color-mix(in srgb, var(--pass) 8%, var(--surface)); border-color: color-mix(in srgb, var(--pass) 20%, transparent); }
+.overview-item.row-pass .overview-status { color: var(--pass); }
+.overview-item.row-fail { background: var(--fail-soft); border-color: color-mix(in srgb, var(--fail) 38%, transparent); }
+.overview-item.row-fail .overview-status { color: var(--fail); }
+.overview-item.row-skip .overview-status { color: var(--warning); }
+.overview-item.row-running, .overview-item.row-current {
+  border-color: var(--running);
+  background: color-mix(in srgb, var(--running) 28%, var(--surface));
+  color: var(--text);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--running) 20%, transparent), 0 0 18px color-mix(in srgb, var(--running) 22%, transparent);
+  animation: overview-current 1.4s ease-in-out infinite;
+}
+.overview-item.row-current .overview-no, .overview-item.row-current .overview-name, .overview-item.row-current .overview-status { color: #bceaff; font-weight: 700; }
+@keyframes overview-current { 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--running) 22%, transparent), 0 0 24px color-mix(in srgb, var(--running) 32%, transparent); } }
+
 /* 测试项明细：序号 / 名称 / 实测值 / 判定条件 / 耗时 / 结果 */
 .test-table { min-width: 560px; }
-.table-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 14px 18px 8px; }
-.table-head h3 { font-size: 14px; font-weight: 600; }
-.table-head span { margin-left: 10px; color: var(--text-3); font-size: 12px; }
+.table-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 8px 14px 5px; }
+.table-head > div:first-child { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.table-head h3 { font-size: 14px; font-weight: 600; flex: none; }
+.table-head span { margin-left: 0; color: var(--text-3); font-size: 11.5px; }
 /* 右侧：「回到当前项」+ 整体状态；徽标自己的左边距在这里由 gap 管 */
 .table-head-side { display: flex; align-items: center; gap: 10px; flex: none; }
 .table-head-side .badge { margin-left: 0; }
-.progress-track { height: 4px; margin: 0 18px 10px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
+.progress-track { height: 4px; margin: 0 14px 6px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
 .progress-track i { display: block; height: 100%; background: var(--primary); border-radius: 2px; transition: width .3s; }
 .progress-track i.failed { background: var(--fail); }
-.test-table-wrap { max-height: 460px; overflow-y: auto; }
+.test-table-wrap { max-height: 900px; overflow-y: auto; }
 .test-table { border-collapse: separate; border-spacing: 0; }
 .test-table td { font-size: 13px; }
 /* 表头吸顶：列表跟着光标滚到后面几项时列名还在。吸顶要用 separate——collapse 模式下边框不跟着表头走 */
@@ -880,6 +1002,18 @@ onUnmounted(() => {
 /* 测完不合格：光标停在第一条失败项上，箭头与底色换成红色 */
 .test-table tbody tr.row-current.row-fail { background: color-mix(in srgb, var(--fail) 12%, transparent); }
 .test-table tbody tr.row-current.row-fail td:first-child::before { background: var(--fail); }
+
+/* 底部辅助信息默认折叠，需要查报告或失败统计时再展开 */
+.bottom-details { margin-top: 12px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+.bottom-details > summary { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 14px; cursor: pointer; color: var(--text-2); list-style: none; }
+.bottom-details > summary::-webkit-details-marker { display: none; }
+.bottom-details > summary::before { content: ""; width: 7px; height: 7px; border-right: 1.5px solid var(--text-3); border-bottom: 1.5px solid var(--text-3); transform: rotate(-45deg); transition: transform .12s; }
+.bottom-details[open] > summary::before { transform: rotate(45deg); }
+.bottom-details > summary strong { color: var(--text); font-size: 13px; }
+.bottom-details > summary span { color: var(--text-3); font-size: 12px; }
+.bottom-details > summary small { margin-left: auto; color: var(--text-3); font-size: 11px; }
+.bottom-details[open] > summary { border-bottom: 1px solid var(--border); }
+.bottom-details .bottom-grid { margin-top: 0; padding: 12px; }
 
 /* 底部两栏：最近报告 + 失败项排行 */
 .bottom-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }
@@ -933,8 +1067,16 @@ onUnmounted(() => {
   .banner-actions { width: 100%; justify-content: flex-end; }
 }
 @media (max-width: 600px) {
+  .page-toolbar .stat-strip { flex-wrap: wrap; }
+  .page-toolbar .stat { flex: 1 1 70px; min-width: 70px; }
+  .pickers .field { grid-template-columns: 76px minmax(0, 1fr); }
+  .scan-row { flex-wrap: nowrap; }
+  .scan-icon { display: none; }
+  .sn-input { flex: 1 1 120px; }
+  .start-button { flex: none; padding: 0 12px; }
+}
+@media (max-width: 400px) {
   .scan-row { flex-wrap: wrap; }
-  .sn-input { flex: 1 1 200px; }
-  .start-button { flex: 1 1 auto; }
+  .sn-input { flex: 1 1 100%; }
 }
 </style>

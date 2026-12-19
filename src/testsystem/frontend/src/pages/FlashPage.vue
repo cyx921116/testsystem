@@ -483,7 +483,14 @@ function collectParamConfig(): Record<string, any> {
 function saveRowParams() {
   const row = paramRow.value;
   if (!row) return;
-  row.config = collectParamConfig();
+  const config = collectParamConfig();
+  // 表单里没有对应字段的参数（手工写进 config 的后端扩展项，如 app_base_address / extra_args）原样保留，
+  // 不能在打开一次参数弹窗保存后悄悄丢掉
+  const fieldKeys = new Set((BACKEND_FIELDS[row.backend] ?? []).map((field) => field.key));
+  Object.entries(row.config || {}).forEach(([key, value]) => {
+    if (!fieldKeys.has(key)) config[key] = value;
+  });
+  row.config = config;
   const primary = PRIMARY_FIELDS[row.backend];
   if (primary?.key) row.param = paramForm[primary.key] == null ? "" : String(paramForm[primary.key]);
   paramRowIndex.value = null;
@@ -1530,12 +1537,30 @@ function toolOutput(job: FlashJob): string {
   background: var(--surface-2);
 }
 .summary-item {
+  position: relative;
   display: inline-block; max-width: 100%; min-width: 0;
-  padding: 3px 8px; border: 1px solid var(--border); border-radius: 6px;
+  padding: 4px 9px 4px 23px; border: 1px solid var(--border); border-radius: 7px;
   background: var(--surface); color: var(--text-2); font-size: 12px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle;
+  transition: color .18s, border-color .18s, background .18s, box-shadow .18s;
 }
+.summary-item::before { content: ""; position: absolute; left: 9px; top: 50%; width: 6px; height: 6px; margin-top: -3px; border-radius: 50%; background: var(--text-4); }
 .summary-key { margin-right: 6px; color: var(--text-3); font-size: 10.5px; font-weight: 600; }
+.station.running .summary-item {
+  border-color: color-mix(in srgb, var(--running) 72%, transparent);
+  background: color-mix(in srgb, var(--running) 14%, var(--surface));
+  color: #d9f5ff;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--running) 16%, transparent), 0 0 18px color-mix(in srgb, var(--running) 15%, transparent);
+  animation: station-config-pulse 1.6s ease-in-out infinite;
+}
+.station.running .summary-item::before { background: var(--running); box-shadow: 0 0 8px var(--running); }
+.station.running .summary-key { color: var(--running); }
+.station.running .station-info .step { padding: 10px; border: 1px solid color-mix(in srgb, var(--running) 55%, transparent); border-radius: 9px; background: var(--running-soft); box-shadow: 0 0 16px color-mix(in srgb, var(--running) 10%, transparent); }
+.station.ok .summary-item { border-color: color-mix(in srgb, var(--pass) 55%, transparent); background: var(--pass-soft); color: var(--pass); }
+.station.ok .summary-item::before { background: var(--pass); }
+.station.fail .summary-item { border-color: color-mix(in srgb, var(--fail) 55%, transparent); background: var(--fail-soft); color: var(--fail); }
+.station.fail .summary-item::before { background: var(--fail); }
+@keyframes station-config-pulse { 50% { border-color: var(--running); box-shadow: 0 0 0 2px color-mix(in srgb, var(--running) 15%, transparent), 0 0 24px color-mix(in srgb, var(--running) 24%, transparent); } }
 
 .station-body { padding: 12px 14px; display: grid; gap: 12px; }
 .station-info { display: grid; gap: 12px; }

@@ -333,9 +333,11 @@ class StartPayload(SNPayload):
     """开始测试请求体；operator 字段仅为兼容保留，实际取登录用户名（防伪造）。"""
 
     operator: str | None = Field(default=None, max_length=64)
-    # 单步调试：{"mode": "breakpoint"|"only"|"from", "breakpoints": [步骤ID], "target": 步骤ID}
+    # 单步调试：{"mode": "breakpoint"|"only"|"from", "breakpoints": [步骤ID], "target": 步骤ID,
+    # "step_unit": "item"|"action", "action_breakpoints": ["步骤ID#动作序号"]}
     # breakpoint 从头执行按断点暂停；only 只执行 target；from 从 target 开始往后执行。
-    # 调试运行不生成报告、不计复测次数
+    # step_unit 为「单步」的初始粒度（默认 item 按测试项；action 按动作，only/from 以此启动才有暂停点）；
+    # action_breakpoints 为动作断点（仅断点模式）。调试运行不生成报告、不计复测次数
     debug: dict[str, Any] | None = None
     # 生产执行台发起时打开：on_fail=stop 的测试项失败后弹窗询问操作员「继续后续测试 / 停止」；
     # 未勾选失败后询问重测的测试项也适用（勾了重测的弹窗自带「继续后续测试」按钮）
@@ -629,46 +631,76 @@ def _get_script(script_id: int, enabled_only: bool = True) -> sqlite3.Row:
     return row
 
 
-def _debug_target_exists(definition: dict[str, Any], target: str) -> bool:
-    """调试目标节点是否存在于流程定义里（v1 顶层步骤；v2 递归到条件/并行/循环与全部子流程）。
+def _debug_test_nodes(definition: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """流程里的全部测试节点（ID → 节点）：v1 顶层步骤；v2 递归到条件/并行/循环与全部子流程。
 
-    这里按“流程里有没有这个节点”判断，不按调用关系：目标在被调用到的子流程里时执行器能定位到；
+    按“流程里有没有这个节点”收集，不按调用关系：目标在被调用到的子流程里时执行器能定位到；
     在没被调用的子流程里会由执行器给出运行错误（好过在选步骤时因为调用顺序误报 422）。
     """
     if int(definition.get("schema_version") or 1) == 1:
-        return any(str(step.get("id")) == target for step in definition.get("steps", []))
-
-    found = False
+        return {
+            str(step["id"]): step
+            for step in definition.get("steps", [])
+            if isinstance(step, dict) and step.get("id")
+        }
+    found: dict[str, dict[str, Any]] = {}
 
     def walk(steps: list[dict[str, Any]] | None) -> None:
-        """递归扫描一段节点序列里的测试节点。"""
-        nonlocal found
+        """递归收集一段节点序列里的测试节点。"""
         for node in steps or []:
-            if found:
-                return
+            if not isinstance(node, dict):
+                continue
             node_type = node.get("type", "test")
             if node_type == "test":
-                if str(node.get("id")) == target:
-                    found = True
-                    return
+                if node.get("id"):
+                    found[str(node["id"])] = node
             elif node_type == "condition":
                 walk(node.get("then"))
-                if not found:
-                    walk(node.get("else"))
+                walk(node.get("else"))
             elif node_type == "parallel":
                 for branch in node.get("branches") or []:
-                    walk(branch.get("steps"))
-                    if found:
-                        return
+                    walk(branch.get("steps") if isinstance(branch, dict) else None)
             elif node_type == "loop":
                 walk(node.get("steps"))
 
     walk(definition.get("steps", []))
     for subflow in (definition.get("subflows") or {}).values():
-        if found:
-            break
-        walk(subflow.get("steps"))
+        walk(subflow.get("steps") if isinstance(subflow, dict) else None)
     return found
+
+
+def _debug_target_exists(definition: dict[str, Any], target: str) -> bool:
+    """调试目标节点是否存在于流程定义里（v1 顶层步骤；v2 递归到条件/并行/循环与全部子流程）。"""
+    return target in _debug_test_nodes(definition)
+
+
+#: 动作断点的写法：测试节点 ID + # + 动作序号（从 0 起，与流程里 actions 的下标一致）
+_ACTION_BREAKPOINT_PATTERN = re.compile(r"^(?P<node>[^#\s]+)#(?P<index>\d+)$")
+
+
+def _debug_action_breakpoints(definition: dict[str, Any], raw: Any) -> list[str]:
+    """校验并规范化调试的动作断点：每一项写成“节点ID#动作序号”，序号要在该测试项的动作范围内。
+
+    测试项按“流程里有没有这个节点”判断（规则与调试目标一致）；返回去重后的列表，不合法直接 422。
+    """
+    if not isinstance(raw, list):
+        raise HTTPException(422, "debug.action_breakpoints 必须是动作断点列表（写成 测试节点ID#动作序号）")
+    nodes = _debug_test_nodes(definition)
+    result: list[str] = []
+    for item in raw:
+        text = str(item).strip()
+        match = _ACTION_BREAKPOINT_PATTERN.fullmatch(text)
+        node = nodes.get(match.group("node")) if match else None
+        if node is None:
+            raise HTTPException(
+                422, f"动作断点 {text} 不合法：应写成 测试节点ID#动作序号，且测试项要在流程里"
+            )
+        total = len(node.get("actions") or [])
+        if int(match.group("index")) >= total:
+            raise HTTPException(422, f"动作断点 {text} 超出该测试项的动作数量（共 {total} 个，序号从 0 起）")
+        if text not in result:
+            result.append(text)
+    return result
 
 
 def _validate_sn(sn: str) -> str:
@@ -831,11 +863,13 @@ def _flow_resource_conflict(definition: dict[str, Any]) -> str:
     return ""
 
 
-def _run(run_id: str) -> dict[str, Any]:
+def _run(run_id: str, debug_actions: bool = False) -> dict[str, Any]:
     """组装运行详情：运行状态 + 逐项结果 + 控制流轨迹 + 烧录记录 + 关联报告，供前端轮询。
 
     执行中每 450ms 轮询一次，只取输出用得到的列——脚本快照（大流程可达几十 KB）不在其中，
     不让它跟着每一次轮询从库里拖出来。
+    debug_actions 为真时调试状态带上当前测试项的动作列表（流程定义内容）：只有流程编排权限的
+    调用方才传 True，单步调试面板据此逐动作显示。
     """
     row = database.one(
         "SELECT id, sn, product_model, script_id, script_version, station, operator, status, current_item, "
@@ -868,7 +902,7 @@ def _run(run_id: str) -> dict[str, Any]:
         "report_no": report["report_no"] if report else None,
         "mes_status": report["mes_status"] if report else None,
         "debug_run": bool(row["debug"]),
-        "debug": executor.debug_state(run_id),
+        "debug": executor.debug_state(run_id, include_actions=debug_actions),
         # 待处理的人工交互（confirm/input 动作弹窗）：前端轮询到非空列表就弹窗等员工操作
         "interactions": executor.interaction_states(run_id),
         "items": [
@@ -2880,6 +2914,8 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     debug_breakpoints: list[str] | None = None
     debug_mode = "breakpoint"
     debug_target: str | None = None
+    debug_step_unit = "item"
+    debug_action_breakpoints: list[str] = []
     if payload.debug is not None:
         # 单步调试：需流程编排功能。v1 步骤式与 v2 控制流都支持；调试运行不生成报告、不计复测次数。
         # 执行范围：breakpoint 从头开始按断点暂停；only 只执行 target；from 从 target 开始往后跑。
@@ -2899,6 +2935,14 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
         if not isinstance(raw_breakpoints, list):
             raise HTTPException(422, "debug.breakpoints 必须是节点 ID 列表")
         debug_breakpoints = [str(item) for item in raw_breakpoints]
+        # 单步粒度：item 按测试项（默认）；action 按动作——only/from 直接执行模式以此启动才有暂停点
+        debug_step_unit = str(payload.debug.get("step_unit") or "item")
+        if debug_step_unit not in {"item", "action"}:
+            raise HTTPException(422, "debug.step_unit 只能是 item（按测试项）/ action（按动作）")
+        raw_action_breakpoints = payload.debug.get("action_breakpoints", [])
+        if raw_action_breakpoints and debug_mode != "breakpoint":
+            raise HTTPException(422, "动作断点只在断点单步模式（debug.mode = breakpoint）下可用")
+        debug_action_breakpoints = _debug_action_breakpoints(definition, raw_action_breakpoints)
     elif request.state.user["role"] != "admin" and "production" not in request.state.user["features"]:
         # “流程编排”权限不含正式测试：只分配了流程编排的账号不能消耗 SN、生成正式报告、占工位
         raise HTTPException(403, "正式测试需要生产测试功能权限")
@@ -3036,10 +3080,14 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
         RESOURCES.release(owner)
         raise
     if debug_breakpoints is not None:
-        # 先注册调试会话再提交执行：断点模式起步即暂停；only/from 直接按执行范围执行
-        executor.start_debug(run_id, debug_breakpoints, debug_mode, debug_target)
+        # 先注册调试会话再提交执行：断点模式（以及按动作粒度启动的直接执行模式）起步即暂停；
+        # 其余 only/from 直接按执行范围执行
+        executor.start_debug(
+            run_id, debug_breakpoints, debug_mode, debug_target,
+            step_unit=debug_step_unit, action_breakpoints=debug_action_breakpoints,
+        )
     executor.submit(run_id)
-    return _run(run_id)
+    return _run(run_id, debug_actions=debug_run)
 
 
 @app.get("/api/test-runs/active")
@@ -3065,33 +3113,36 @@ def active_debug_run() -> dict[str, Any] | None:
     row = database.one(
         "SELECT id FROM test_runs WHERE status = 'RUNNING' AND debug = 1 ORDER BY started_at DESC LIMIT 1"
     )
-    return _run(row["id"]) if row else None
+    return _run(row["id"], debug_actions=True) if row else None
 
 
 @app.get("/api/test-runs/{run_id}")
-def get_run(run_id: str) -> dict[str, Any]:
-    """运行详情（状态 + 逐项结果 + 控制流 + 烧录记录），前端执行中每 450ms 轮询一次。"""
-    return _run(run_id)
+def get_run(run_id: str, request: Request) -> dict[str, Any]:
+    """运行详情（状态 + 逐项结果 + 控制流 + 烧录记录），前端执行中每 450ms 轮询一次。
+
+    调试运行的动作列表（流程定义内容）只带给有流程编排权限的调用方。
+    """
+    return _run(run_id, debug_actions="scripts" in request.state.user["features"])
 
 
 class DebugCommandPayload(BaseModel):
-    """单步调试指令请求体：continue 继续 / step 下一测试项 / stop 中止。"""
-    command: str = Field(pattern="^(continue|step|stop)$")
+    """单步调试指令请求体：continue 继续 / step 执行下一测试项 / step_action 执行下一动作 / stop 中止。"""
+    command: str = Field(pattern="^(continue|step|step_action|stop)$")
 
 
 @app.post("/api/test-runs/{run_id}/debug")
 def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Request) -> dict[str, Any]:
-    """单步调试控制：continue 继续到下一断点 / step 执行下一测试项 / stop 中止调试。
+    """单步调试控制：continue 继续到下一断点 / step 执行下一测试项 / step_action 执行下一动作 / stop 中止调试。
 
     需要流程编排功能：只有生产测试权限的操作工不能控制别人正在进行的调试会话。
-    continue/step 只在暂停中受理；stop 运行中随时受理（立即生效，不等当前测试项跑完）。
+    step / step_action 只在暂停中受理；stop 运行中随时受理（立即生效，不等当前测试项跑完）。
     不受理的场景：不是调试运行、运行已结束、已中止过或命令交接中。
     """
     if "scripts" not in request.state.user["features"]:
         raise HTTPException(403, "单步调试需要流程编排功能权限")
     if not executor.debug_command(run_id, payload.command):
         raise HTTPException(409, "该调试运行当前不受理命令（已结束、已中止或命令交接中）")
-    return _run(run_id)
+    return _run(run_id, debug_actions=True)
 
 
 class InteractionPayload(BaseModel):

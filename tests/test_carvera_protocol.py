@@ -120,6 +120,23 @@ def test_parse_diag_uses_documented_fields() -> None:
     assert diag["rssi"] == -37
 
 
+def test_parse_diag_accepts_a1s_v0013_extra_fields() -> None:
+    """A1S v0.0.13 诊断新增 M（机舱风扇）、D、MQL 字段；旧格式没有这些字段也不报错。"""
+    diag = parse_diag("{S:0,10000|G:1,0,0,0,0|M:1,70|D:0|MQL:1|I:0}")
+    assert diag["machinefan"] == {"on": 1, "power": 70}
+    assert diag["diag_d"] == 0
+    assert diag["mql"] == 1
+    assert parse_diag(DIAG_EXAMPLE).get("machinefan") is None
+
+
+def test_parse_status_accepts_tool_t3_and_t4_fields() -> None:
+    """状态 T 字段：A1S 手动换刀为 3 段（含下一把刀号）；A1ATSC 待确认时 4 段（含动作码）。"""
+    t3 = parse_status("<Idle|T:1,-15.180,2>")["tool"]
+    assert t3 == {"number": 1, "tlo": -15.18, "next_number": 2}
+    t4 = parse_status("<Idle|T:1,-15.180,8888,2>")["tool"]
+    assert t4 == {"number": 1, "tlo": -15.18, "next_number": 8888, "next_action": 2}
+
+
 def test_parse_query_responses() -> None:
     model = parse_model("model = C1, 1, 4, 1085,Idle")
     assert model == {"raw": "model = C1, 1, 4, 1085,Idle", "model": "C1", "type_code": 1,
@@ -367,6 +384,47 @@ def test_unacked_command_blocks_next_send_while_busy(device: CarveraProtocol) ->
     assert all(b"G0X1" not in frame for frame in io.writes)
 
 
+def test_unacked_home_in_home_state_explains_homing_in_progress(device: CarveraProtocol) -> None:
+    """归零进行中再次点归零：提示“正在归零，无需重复操作”，不再显示“设备忙/归零失败”。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._unacked_command, device._unacked_since = "$H", time.monotonic() - 9
+    io = _RecordingIO(replies=[_status_frame(device, "Home")])
+    device._io = io
+    with pytest.raises(ProtocolError, match="正在归零.*HOME.*\\$H.*无需重复操作"):
+        device.request("$H", timeout_ms=150)
+    assert all(b"$H" not in frame for frame in io.writes)
+
+
+def test_home_timeout_classified_as_homing_in_progress(device: CarveraProtocol) -> None:
+    """$H 超时后状态为 HOME：说明正在归零，而不是泛泛的设备忙。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._io = _ScriptedIO(replies=[b"", _status_frame(device, "Home")])
+    with pytest.raises(ProtocolError, match="正在归零.*HOME"):
+        device.request("$H", timeout_ms=150)
+
+
+def test_home_operation_uses_dedicated_long_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """设备操控页点归零不传 timeout：$H 必须用专门的长时间超时，不能被通讯项默认 2s 判超时。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 2000})
+    protocol.connect()
+    captured: dict[str, object] = {}
+
+    def fake_request(data, encoding=None, timeout_ms=1000, options=None):
+        captured["command"] = data
+        captured["timeout_ms"] = timeout_ms
+        return "ok"
+
+    monkeypatch.setattr(protocol, "request", fake_request)
+    assert protocol.execute("home", {}) == "ok"
+    assert captured["command"] == "$H"
+    assert captured["timeout_ms"] == protocol.HOME_TIMEOUT_MS
+    assert protocol.execute("home", {"timeout_ms": 5000}) == "ok"
+    assert captured["timeout_ms"] == 5000
+    protocol.close()
+
+
 def test_unacked_command_cleared_when_alarm_then_asks_unlock(device: CarveraProtocol) -> None:
     """设备 Alarm 说明上一条已被固件忽略：清掉标记并提示先解锁。"""
     device.BUSY_PROBE_TIMEOUT_MS = 200
@@ -578,6 +636,56 @@ def test_execute_motion_and_origin_operations(device: CarveraProtocol) -> None:
         device.execute("set_work_origin", {"x": "abc", "y": 0})
 
 
+def test_parse_diag_normalizes_light_state_and_pwm_value() -> None:
+    """diagnose G 首字段：1.0.9/Z1 回开关状态 1/0，A1S 1.0.7 回照明 PWM 亮度 100/0；统一归一成 1/0。"""
+    new_fw = parse_diag("{S:0,10000|L:0,0|V:0,0|F:0,0|G:1,0,0,0,0|P:0,0|A:0,1|I:0}")
+    assert new_fw["misc"]["light"] == 1 and "light_level" not in new_fw["misc"]
+    old_fw = parse_diag("{S:0,10000|L:0,0|V:0,0|F:0,0|G:100,0,0,0,0|P:0,0|A:1,0|I:0}")
+    assert old_fw["misc"]["light"] == 1
+    assert old_fw["misc"]["light_level"] == 100
+    off = parse_diag("{S:0,10000|G:0,0,0,0,0}")
+    assert off["misc"]["light"] == 0
+    assert off["misc"].get("light_level") is None
+
+
+def test_sim_a1s_v0013_machinefan_mql_and_laser_tool_rules(device: CarveraProtocol) -> None:
+    """A1S v0.0.13：M871/M872 机舱风扇回读、M331.5 MQL、M321 自动切 T8888 且激光模式禁止改刀。"""
+    device.connect()
+    diag = device.execute("diagnose", {})
+    assert diag["machinefan"] == {"on": 0, "power": 0}
+    assert diag["mql"] == 0
+    assert device.execute("machine_fan_on", {"percent": 70}) == "ok"
+    assert device.execute("diagnose", {})["machinefan"] == {"on": 1, "power": 70}
+    assert device.execute("machine_fan_off", {}) == "ok"
+    assert device.execute("diagnose", {})["machinefan"] == {"on": 0, "power": 0}
+    assert device.execute("set_aux_mode", {"feature": "mql", "enabled": True}) == "ok"
+    assert device.execute("diagnose", {})["mql"] == 1
+    assert device.execute("set_aux_mode", {"feature": "mql", "enabled": False}) == "ok"
+    assert device.execute("diagnose", {})["mql"] == 0
+
+    # 刀号是 T1 时进激光模式：laser_enter 先把刀号标记成 T8888 再发 M321，固件不会再自己发起换刀（立即 ok）
+    assert device.execute("laser_enter", {}) == "ok"
+    assert device.execute("status", {})["tool"]["number"] == 8888
+    assert device.execute("status", {})["laser"]["mode"] == 1
+    with pytest.raises(ProtocolError, match="T8888"):
+        device.execute("raw", {"command": "M493.2T1", "timeout_ms": 500})
+    assert device.execute("laser_exit", {}) == "ok"
+    assert device.execute("raw", {"command": "M493.2T-1", "timeout_ms": 500}) == "ok"
+    assert device.execute("status", {})["tool"]["number"] == -1
+
+
+def test_sim_a1s_v0013_m376_format_and_validation(device: CarveraProtocol) -> None:
+    """A1S v0.0.13 M376：只接受 I 5~31，成功行 succeed 后为中文逗号 + Max deviation。"""
+    result = device.execute("raw", {"command": "M376 I11", "timeout_ms": 500, "include_info": True})
+    assert "M376 succeed，Max deviation between highest and lowest:" in result
+    with pytest.raises(ProtocolError, match="M376 accepts only I"):
+        device.execute("raw", {"command": "M376 X5", "timeout_ms": 500})
+    device.connect()
+    device._io.device.homed = False
+    with pytest.raises(ProtocolError, match="homing|homed"):
+        device.execute("raw", {"command": "M376", "timeout_ms": 500})
+
+
 def test_execute_wait_for_polls_until_condition_and_times_out(device: CarveraProtocol) -> None:
     """wait_for 轮询 status/diagnose 直到条件满足；期望值支持文本里的数字/区间；超时带最后值。"""
     status = device.execute(
@@ -703,8 +811,20 @@ def test_execute_tool_operations(device: CarveraProtocol) -> None:
         device.execute("change_tool", {"tool": 1001})
 
 
+def test_set_tool_number_accepts_special_tools(device: CarveraProtocol) -> None:
+    """指定当前刀具号（M493.2）与换刀的刀号口径相同：8888 激光、9999 探针模式、-1 空刀都能指定，
+    普通刀号仍限 0~1000；没填或不是整数按越界报错（不抛裸异常）。"""
+    for tool in (8888, 9999, 0, -1):
+        assert device.execute("set_tool_number", {"tool": tool}) == "ok"  # M493.2T<n>
+        assert device.execute("status", {})["tool"]["number"] == tool
+    for bad in (1001, 7777, -2, "", None, "abc"):
+        with pytest.raises(ProtocolError, match="tool 取值范围"):
+            device.execute("set_tool_number", {"tool": bad})
+
+
 def test_execute_laser_operations(device: CarveraProtocol) -> None:
-    assert device.execute("laser_enter", {}) == "ok"  # M321
+    assert device.execute("set_tool_number", {"tool": 8888}) == "ok"  # 装好激光模块先标记 T8888
+    assert device.execute("laser_enter", {}) == "ok"  # M321：刀号已是 T8888，固件不再排换刀脚本
     assert device.execute("set_laser_power", {"percent": 60}) == "ok"  # M325 S60
     status = device.execute("status", {})
     assert status["laser"]["mode"] == 1
@@ -922,6 +1042,220 @@ def test_atc_result_timeout_and_interrupt_raise(monkeypatch: pytest.MonkeyPatch)
         protocol._io = _ScriptedIO(replies=[info + ok + halted])  # 脚本中途进 HALT
         with pytest.raises(ProtocolError, match="Kernel is halted"):
             protocol.execute("change_tool", {"tool": 2})
+    finally:
+        protocol.close()
+
+
+def test_raw_m321_waits_for_triggered_tool_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    """raw M321 在刀号不是 8888 时附带 M6T8888：固件排换刀脚本后回 ok，脚本结束才推 Done ATC。
+
+    驱动等到 Done ATC 才返回（否则后续指令全打在换刀过程里，真机上机器自己松刀等主按钮）。换刀脚本
+    头几步可能好几秒不出文本（真机实测 1~3s），所以安静时还要看状态：离开 Idle（Tool/Run）同样算
+    换刀已开始。刀号已是 8888 时 M6T 是空操作：既没有脚本行、状态也一直 Idle，观察窗口结束就返回。
+    """
+    monkeypatch.setattr(CarveraProtocol, "LASER_ATC_WATCH_S", 0.5)
+    monkeypatch.setattr(CarveraProtocol, "ATC_RESULT_WAIT_S", 0.3)
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 300})
+    protocol.connect()
+    info = pack_frame(PTYPE_NORMAL_INFO, b"turning laser mode on and change offset\r\n", protocol._variant)
+    ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", protocol._variant)
+    prompt = pack_frame(
+        PTYPE_NORMAL_INFO,
+        b"INFO: Please install manual tool T8888, then short-press main button to continue\r\n",
+        protocol._variant,
+    )
+    done = pack_frame(PTYPE_NORMAL_INFO, b"Done ATC\r\n", protocol._variant)
+    alarm = pack_frame(PTYPE_NORMAL_INFO, b"ALARM: Can not do ATC in laser mode!\r\n", protocol._variant)
+    idle = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.encode(), protocol._variant)
+    # 真机卡在等主按钮时的状态（A1SATC v0.0.13.0.0.10 实测）：Tool + 目标刀 8888
+    waiting = pack_frame(
+        PTYPE_STATUS_RES,
+        b"<Tool|MPos:-31.7300,-5.9550,-3.0000,0.0000,0.0000|WPos:268.2700,204.0450,31.1141,-40.0000,0.0000"
+        b"|F:0.0,3000.0,100.0|S:0.0,24000.0,100.0,1,18.1,19.8,1,1,0,1,15.5,0,0|T:-1,15.886,8888,1|W:3.81"
+        b"|L:1, 0, 0, 0.0,100.0|A:2|C:5,5,0,1|E:0,0,0,24,7613|OTA:0,0>\r\n",
+        protocol._variant,
+    )
+    halted = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("<Idle|", "<Alarm|").encode(), protocol._variant)
+    try:
+        protocol._io = _ScriptedIO(replies=[info + ok + prompt + done])  # 排了换刀脚本，脚本行立刻跟出来
+        assert protocol.request("M321", timeout_ms=300) == "Done ATC"
+        protocol._io = _ScriptedIO(replies=[info + ok, idle, idle, idle, idle])  # 刀号已是 8888：安静且一直 Idle
+        assert protocol.request("M321", timeout_ms=300) == "ok"
+        protocol._io = _ScriptedIO(replies=[info + ok, waiting + prompt + done])  # 头几步不出文本，但状态已是 Tool
+        assert protocol.request("M321", timeout_ms=300) == "Done ATC"
+        protocol._io = _ScriptedIO(replies=[info + ok + prompt])  # 换刀脚本迟迟不结束（没人按主按钮）
+        with pytest.raises(ProtocolError, match="未收到 Done ATC 完成行"):
+            protocol.request("M321", timeout_ms=300)
+        protocol._io = _ScriptedIO(replies=[info + ok + alarm])  # ATC 机型：激光模式禁止换刀
+        with pytest.raises(ProtocolError, match="Can not do ATC in laser mode"):
+            protocol.request("M321", timeout_ms=300)
+        protocol._io = _ScriptedIO(replies=[info + ok, halted])  # ok 后停机（如刀库机型刀号非法直接 HALT）
+        with pytest.raises(ProtocolError, match="进入 Alarm 状态"):
+            protocol.request("M321", timeout_ms=300)
+    finally:
+        protocol.close()
+
+
+def test_sim_laser_enter_marks_tool_8888_before_m321(device: CarveraProtocol, monkeypatch: pytest.MonkeyPatch) -> None:
+    """laser_enter 操作：刀号不是 T8888 时先发 M493.2T8888 再发 M321，固件不会再自己发起换刀——
+    不排换刀脚本、立即返回 ok（真机上那次换刀会松刀并等主按钮，测试结束后机器卡在 Tool 状态）。
+    raw M321 才是固件原行为：刀号不是 8888 时附带换刀（异步 Done ATC，刀号变 T8888）。"""
+    monkeypatch.setattr(CarveraProtocol, "LASER_ATC_WATCH_S", 0.5)
+    device.connect()
+    assert device.execute("set_tool_number", {"tool": 1}) == "ok"
+    assert device.execute("laser_enter", {}) == "ok"
+    status = device.execute("status", {})
+    assert status["laser"]["mode"] == 1
+    assert status["tool"]["number"] == 8888
+    assert device.execute("laser_exit", {}) == "ok"
+    device.execute("set_tool_number", {"tool": -1})
+    assert device.execute("laser_enter", {}) == "ok"  # 空刀同样先标记 T8888，不会触发固件换刀
+    assert device.execute("status", {})["tool"]["number"] == 8888
+    assert device.execute("laser_enter", {}) == "ok"  # 已在激光模式：M321 不动作
+    assert device.execute("status", {})["laser"]["mode"] == 1
+    # raw 带 include_info 能看到固件换刀提示原文（提示操作员去按主按钮）
+    device.execute("laser_exit", {})
+    device.execute("set_tool_number", {"tool": -1})
+    text = device.execute("raw", {"command": "M321", "timeout_ms": 2000, "include_info": True})
+    assert "Please install manual tool T8888" in text
+    assert text.splitlines()[-1] == "Done ATC"
+
+
+def test_laser_enter_sends_set_tool_number_before_m321(monkeypatch: pytest.MonkeyPatch) -> None:
+    """laser_enter 下发前先查一次状态（桩传输按脚本应答并记下发了什么）：
+
+    刀号不是 T8888 → 先发 M493.2T8888 再发 M321，之后不再观察换刀（不耗观察窗口）；
+    刀号已是 T8888 → 只发 M321；已在激光模式 → 不再下发；状态查不到（超时）→ 退回直发 M321 并照常观察。
+    下发后等 ? 回读跟上（真机状态串刷新滞后）才返回：M493.2 等刀号、M321 等激光模式位。
+    """
+    monkeypatch.setattr(CarveraProtocol, "LASER_ATC_WATCH_S", 5.0)
+    monkeypatch.setattr(CarveraProtocol, "LASER_PRECHECK_TIMEOUT_MS", 200)
+    monkeypatch.setattr(CarveraProtocol, "LASER_ATC_PROBE_MS", 100)
+    monkeypatch.setattr(CarveraProtocol, "READBACK_SETTLE_MS", 400)
+    monkeypatch.setattr(CarveraProtocol, "READBACK_PROBE_MS", 100)
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 300})
+    protocol.connect()
+
+    class _RecordingIO(_ScriptedIO):
+        def __init__(self, replies: list[bytes]):
+            super().__init__(replies=replies)
+            self.written: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
+            super().write(data)
+
+    ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", protocol._variant)
+    info = pack_frame(PTYPE_NORMAL_INFO, b"turning laser mode on and change offset\r\n", protocol._variant)
+    idle_tool1 = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.encode(), protocol._variant)
+    idle_8888 = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("|T:1,-15.180", "|T:8888,0.000").encode(), protocol._variant)
+    laser_on = pack_frame(
+        PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("|T:1,-15.180", "|T:8888,0.000").replace("|L:0, 0, 0", "|L:1, 0, 0").encode(),
+        protocol._variant,
+    )
+    try:
+        #            预查状态   标记刀号  刀号回读  M321     模式回读
+        io = _RecordingIO([idle_tool1, ok, idle_8888, info + ok, laser_on])
+        protocol._io = io
+        assert protocol.execute("laser_enter", {}) == "ok"
+        commands = b"|".join(io.written)
+        assert commands.index(b"M493.2T8888") < commands.index(b"M321")
+
+        io = _RecordingIO([idle_8888, info + ok, laser_on])
+        protocol._io = io
+        assert protocol.execute("laser_enter", {}) == "ok"
+        assert b"M493.2T8888" not in b"|".join(io.written)
+
+        io = _RecordingIO([laser_on])  # 已在激光模式：只查状态，不再下发 M321
+        protocol._io = io
+        assert protocol.execute("laser_enter", {}) == "ok"
+        assert b"M321" not in b"|".join(io.written)
+
+        # 回读一直是旧值（第一次读到 mode 0，之后没有应答）：等不到就明确报错，不让后面的断言读旧值
+        io = _RecordingIO([idle_tool1, ok, idle_8888, info + ok, idle_8888])
+        protocol._io = io
+        with pytest.raises(ProtocolError, match="laser_enter：固件已应答"):
+            protocol.execute("laser_enter", {})
+
+        monkeypatch.setattr(CarveraProtocol, "LASER_ATC_WATCH_S", 0.4)
+        #            预查没应答  M321     观察窗口里的状态查 ×2   模式回读
+        io = _RecordingIO([b"", info + ok, laser_on, laser_on, laser_on])  # 状态查询超时：退回直发 M321，照常观察换刀
+        protocol._io = io
+        assert protocol.execute("laser_enter", {}) == "ok"
+        assert b"M493.2T8888" not in b"|".join(io.written)
+    finally:
+        protocol.close()
+
+
+def test_raw_set_tool_number_waits_for_readback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """raw M493.2T-1 应答 ok 后等 ? 刀号回读变成 -1 再返回（真机回读滞后 20~140ms，偶发更长）：
+    流程里紧跟的「读状态 + 断言刀号」才读得到新值；迟迟不刷新则明确报错。"""
+    monkeypatch.setattr(CarveraProtocol, "READBACK_SETTLE_MS", 400)
+    monkeypatch.setattr(CarveraProtocol, "READBACK_PROBE_MS", 100)
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 300})
+    protocol.connect()
+    ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", protocol._variant)
+    tool_8888 = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("|T:1,-15.180", "|T:8888,0.000").encode(), protocol._variant)
+    tool_empty = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("|T:1,-15.180", "|T:-1,15.886").encode(), protocol._variant)
+    try:
+        protocol._io = _ScriptedIO(replies=[ok, tool_8888, tool_8888, tool_empty])  # 前两次回读还是旧值
+        assert protocol.request("M493.2T-1", timeout_ms=300) == "ok"
+        protocol._io = _ScriptedIO(replies=[ok, tool_8888, tool_8888])  # 一直不刷新
+        with pytest.raises(ProtocolError, match="M493.2T-1：固件已应答"):
+            protocol.request("M493.2T-1", timeout_ms=300)
+    finally:
+        protocol.close()
+
+
+def test_unlock_tolerates_status_readback_lag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """解锁后真机的 ? 回读还会报一小会儿 Alarm：这时再解锁，$X 不会有应答（固件只在 HALT 时应答）。
+
+    等一小会儿没等到就再读状态——已经不是 Alarm 就当解锁成功，别干等到通讯超时；
+    确实还锁着才把超时报出来。
+    """
+    monkeypatch.setattr(CarveraProtocol, "UNLOCK_REPLY_WAIT_MS", 200)
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 300})
+    protocol.connect()
+    alarm = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("<Idle|", "<Alarm|").encode(), protocol._variant)
+    idle = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.encode(), protocol._variant)
+    unlocked = pack_frame(PTYPE_NORMAL_INFO, b"[Caution: Unlocked]\nok\r\n", protocol._variant)
+    try:
+        protocol._io = _ScriptedIO(replies=[alarm, unlocked])
+        assert protocol.execute("unlock", {}) == "ok"
+        protocol._io = _ScriptedIO(replies=[alarm, idle, idle])  # $X 没应答，再看状态已是 Idle
+        assert protocol.execute("unlock", {}) == "ok"
+        protocol._io = _ScriptedIO(replies=[alarm, alarm])  # $X 没应答，状态仍是 Alarm：真没解开
+        with pytest.raises(ProtocolError, match="响应超时"):
+            protocol.execute("unlock", {})
+    finally:
+        protocol.close()
+
+
+def test_atc_done_waits_for_stable_readback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Done ATC 之后等 ? 回读稳定再返回：换刀脚本末尾的 M493.2 在真机上 ok 之后几十毫秒才反映到刀号 / TLO
+    （A1SATC 实测 20~111ms），紧跟的「读刀号 / 两次 TLO 求差」会读到换刀前的旧值。
+
+    隔一小会儿读两次一致才算稳定；状态读不到就放过，不让换刀指令本身报错。
+    """
+    monkeypatch.setattr(CarveraProtocol, "ATC_READBACK_GAP_S", 0.01)
+    monkeypatch.setattr(CarveraProtocol, "ATC_READBACK_PROBE_MS", 100)
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 300})
+    protocol.connect()
+    protocol.config["transport"] = "usb"  # 只有真机链路等回读：仿真器状态即时生效，直接放过
+    ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", protocol._variant)
+    done = pack_frame(PTYPE_NORMAL_INFO, b"Done ATC\r\n", protocol._variant)
+    stale = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("|T:1,-15.180", "|T:2,-12.500").encode(), protocol._variant)
+    fresh = pack_frame(PTYPE_STATUS_RES, STATUS_EXAMPLE.replace("|T:1,-15.180", "|T:2,-13.250").encode(), protocol._variant)
+    try:
+        # ok 与异步推来的 Done ATC 一起到；第一次读到换刀前的 TLO，之后才是新值：要读到两次一致才放行
+        protocol._io = _ScriptedIO(replies=[ok + done, stale, fresh, fresh, fresh])
+        assert protocol.execute("calibrate_tool", {}) == "Done ATC"
+        assert protocol.execute("status", {})["tool"]["tlo"] == -13.25
+        # 状态读不到：照常返回
+        protocol._io = _ScriptedIO(replies=[ok + done])
+        assert protocol.execute("calibrate_tool", {}) == "Done ATC"
+        protocol._io = _ScriptedIO(replies=[fresh])
+        assert protocol.execute("status", {})["tool"]["number"] == 2
     finally:
         protocol.close()
 

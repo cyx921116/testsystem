@@ -105,7 +105,8 @@ def _sequence(
             if node.get("protocol") not in SUPPORTED_PROTOCOLS:
                 errors.append(f"{node_path}.protocol 不受支持")
             _validate_comm(node, node_path, errors, comm_items)
-            _number(node.get("timeout_ms", 5000), f"{node_path}.timeout_ms", errors, 1, 300000)
+            # 测试项时限上限 1 小时（烧录等长动作需要超过 5 分钟）
+            _number(node.get("timeout_ms", 5000), f"{node_path}.timeout_ms", errors, 1, 3_600_000)
             _integer(node.get("retries", 0), f"{node_path}.retries", errors, 0, 10)
             _normalize_disabled(node, node_path, errors)
             value = node.get("retry_ask")

@@ -101,7 +101,11 @@ export function createTestFromTemplate(id: string, protocol?: string, comm?: str
   };
   if (comm) node.comm = comm;
 
-  if (id === "blank") {
+  if (id === "flash") {
+    // 烧录可能持续数分钟（LPC 应用固件实测 6~8 分钟）：测试项自身时限给足，烧录超时仍由后端/动作决定
+    node.timeout_ms = 1_800_000;
+    node.actions = clone([createAction("flash", proto)]);
+  } else if (id === "blank") {
     node.actions = [createAction("request", proto), createAction("assert", proto)];
   } else if (id === "request_assert") {
     node.actions = [
@@ -129,8 +133,6 @@ export function createTestFromTemplate(id: string, protocol?: string, comm?: str
     node.actions = [{ ...createAction("confirm", proto), message: "请确认后继续" }];
   } else if (id === "input") {
     node.actions = [{ ...createAction("input", proto), message: "请输入读数", variable: "manual_value" }];
-  } else if (id === "flash") {
-    node.actions = clone([createAction("flash", proto)]);
   } else if (id === "execute") {
     node.actions = clone([createAction("execute", proto)]);
   } else {

@@ -45,19 +45,19 @@ export type NavGroupKey = (typeof navGroups)[number]["key"];
 /** 主导航项：path 即 hash 路由；feature 为所需功能键（管理员全量可见），
  *  adminOnly 仅管理员可见（账号权限、系统设置），group 决定在侧边栏的哪个分组里。 */
 export const navItems = [
-  { path: "/", name: "production", title: "生产测试", subtitle: "扫描产品 SN，执行测试并生成报告", icon: "production", feature: "production", adminOnly: false, group: "run" },
-  { path: "/flash", name: "flash", title: "烧录台", subtitle: "按通道并行烧录固件：多工位同时进行，逐任务进度与追溯", icon: "bolt", feature: "flash", adminOnly: false, group: "run" },
-  { path: "/aging", name: "aging", title: "老化测试", subtitle: "多通道并行循环执行测试流程，逐通道监控与记录", icon: "aging", feature: "aging", adminOnly: false, group: "run" },
-  { path: "/reports", name: "reports", title: "报告中心", subtitle: "按 SN 追溯测试数据与 MES 上传状态", icon: "reports", feature: "reports", adminOnly: false, group: "run" },
-  { path: "/scripts", name: "scripts", title: "流程编排", subtitle: "低代码编辑测试逻辑，后端统一编译执行", icon: "scripts", feature: "scripts", adminOnly: false, group: "setup" },
-  { path: "/protocols", name: "protocols", title: "通讯配置", subtitle: "管理串口、总线、网络与调试器连接，页底查看 Carvera 通讯日志", icon: "protocols", feature: "protocols", adminOnly: false, group: "setup" },
-  { path: "/device", name: "device", title: "设备操控", subtitle: "手动控制、设备诊断与机器配置：同一连接三个标签页切换", icon: "manual", feature: "manual", adminOnly: false, group: "setup" },
-  { path: "/firmware", name: "firmware", title: "固件烧录", subtitle: "登记固件入仓，配置烧录通道（烧录方式/器件参数）并验证连接", icon: "firmware", feature: "firmware", adminOnly: false, group: "setup" },
-  { path: "/mes", name: "mes", title: "MES 集成", subtitle: "配置报告报文与接口，维护产品/工站主数据", icon: "mes", feature: "mes", adminOnly: false, group: "system" },
-  { path: "/sync", name: "sync", title: "数据同步", subtitle: "主数据汇聚与终端分发：连接主服务端，查看队列、冲突与失败", icon: "sync", feature: "sync", adminOnly: false, group: "system" },
-  { path: "/settings", name: "settings", title: "系统设置", subtitle: "工位策略、数据备份与操作日志", icon: "settings", feature: "", adminOnly: true, group: "system" },
-  { path: "/update", name: "update", title: "系统更新", subtitle: "检查并安装主服务端发布的新版本，自动下载校验、一键安装重启", icon: "download", feature: "", adminOnly: true, group: "system" },
-  { path: "/users", name: "users", title: "账号权限", subtitle: "管理登录账号、角色与功能分配", icon: "users", feature: "", adminOnly: true, group: "system" },
+  { path: "/", name: "production", title: "生产测试", subtitle: "扫描产品 SN，执行测试并生成报告", icon: "production", glyph: "▶", feature: "production", adminOnly: false, group: "run" },
+  { path: "/flash", name: "flash", title: "烧录台", subtitle: "按通道并行烧录固件：多工位同时进行，逐任务进度与追溯", icon: "bolt", glyph: "⚡", feature: "flash", adminOnly: false, group: "run" },
+  { path: "/aging", name: "aging", title: "老化测试", subtitle: "多通道并行循环执行测试流程，逐通道监控与记录", icon: "aging", glyph: "♨", feature: "aging", adminOnly: false, group: "run" },
+  { path: "/reports", name: "reports", title: "报告中心", subtitle: "按 SN 追溯测试数据与 MES 上传状态", icon: "reports", glyph: "▤", feature: "reports", adminOnly: false, group: "run" },
+  { path: "/scripts", name: "scripts", title: "流程编排", subtitle: "低代码编辑测试逻辑，后端统一编译执行", icon: "scripts", glyph: "⌘", feature: "scripts", adminOnly: false, group: "setup" },
+  { path: "/protocols", name: "protocols", title: "通讯配置", subtitle: "管理串口、总线、网络与调试器连接，页底查看 Carvera 通讯日志", icon: "protocols", glyph: "⇄", feature: "protocols", adminOnly: false, group: "setup" },
+  { path: "/device", name: "device", title: "设备操控", subtitle: "手动控制、设备诊断与机器配置：同一连接三个标签页切换", icon: "manual", glyph: "✛", feature: "manual", adminOnly: false, group: "setup" },
+  { path: "/firmware", name: "firmware", title: "固件烧录", subtitle: "登记固件入仓，配置烧录通道（烧录方式/器件参数）并验证连接", icon: "firmware", glyph: "▣", feature: "firmware", adminOnly: false, group: "setup" },
+  { path: "/mes", name: "mes", title: "MES 集成", subtitle: "配置报告报文与接口，维护产品/工站主数据", icon: "mes", glyph: "☁", feature: "mes", adminOnly: false, group: "system" },
+  { path: "/sync", name: "sync", title: "数据同步", subtitle: "主数据汇聚与终端分发：连接主服务端，查看队列、冲突与失败", icon: "sync", glyph: "⟳", feature: "sync", adminOnly: false, group: "system" },
+  { path: "/settings", name: "settings", title: "系统设置", subtitle: "工位策略、数据备份与操作日志", icon: "settings", glyph: "⚙", feature: "", adminOnly: true, group: "system" },
+  { path: "/update", name: "update", title: "系统更新", subtitle: "检查并安装主服务端发布的新版本，自动下载校验、一键安装重启", icon: "download", glyph: "↓", feature: "", adminOnly: true, group: "system" },
+  { path: "/users", name: "users", title: "账号权限", subtitle: "管理登录账号、角色与功能分配", icon: "users", glyph: "👤", feature: "", adminOnly: true, group: "system" },
 ] as const;
 
 const pageComponents = {

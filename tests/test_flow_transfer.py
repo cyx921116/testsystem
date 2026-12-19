@@ -406,7 +406,7 @@ def test_compile_errors_are_mapped_back_to_rows() -> None:
     result = build(sheet(
         row(name="通讯项不存在", protocol="serial", comm="serial_9", data="A", save_as="r", operator="等于", expected="1"),
         row(name="正则写错", data="B", save_as="r", pattern="V([0-9", extract_as="v", operator="等于", expected="1"),
-        row(name="超时越界", data="C", save_as="r", operator="等于", expected="1", timeout_ms="999999"),
+        row(name="超时越界", data="C", save_as="r", operator="等于", expected="1", timeout_ms="3600001"),
         row(name="延时越界", action="延时等待", delay="70000"),
         row(name="固件不存在", action="固件烧录", firmware="no-such-firmware"),
     ))
@@ -659,7 +659,7 @@ def test_detail_export_import_reports_row_and_column_errors() -> None:
     result = import_table(bad_action, comm_items=None)
     assert result["valid"] is False and result["definition"] is None
     assert result["errors"][0]["row"] == 2 and result["errors"][0]["column"] == "动作"
-    bad_timeout = edit_exported(data, {("timeout_ms", 2): 999999})
+    bad_timeout = edit_exported(data, {("timeout_ms", 2): 3600001})
     result = import_table(bad_timeout, comm_items=None)
     assert result["valid"] is False
     assert any(error["row"] == 2 and error["column"] == "超时(ms)" for error in result["errors"])

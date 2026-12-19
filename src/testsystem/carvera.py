@@ -364,8 +364,10 @@ def parse_status(text: str) -> dict[str, Any]:
             result["spindle"] = dict(zip(names, values))
         elif key == "T":
             tool = {"number": values[0], "tlo": values[1] if len(values) > 1 else None}
-            if len(values) > 2:  # 手动换刀机型第 3 个参数为下一把刀号
+            if len(values) > 2:  # 手动换刀/待换刀机型第 3 个参数为下一把（或待确认）刀号
                 tool["next_number"] = values[2]
+            if len(values) > 3:  # A1S v0.0.13 手动换刀待确认状态第 4 个参数为动作码
+                tool["next_action"] = values[3]
             result["tool"] = tool
         elif key == "W":
             result["probe_voltage"] = values[0]
@@ -418,7 +420,16 @@ def parse_diag(text: str) -> dict[str, Any]:
             result["fan"] = {"on": values[0], "power": values[1] if len(values) > 1 else None}
         elif key == "G":
             names = ["light", "beep", "ext_in", "ext_out", "ext_out_level"]
-            result["misc"] = dict(zip(names, values))
+            misc = dict(zip(names, values))
+            if values:
+                # 两台固件的 G 首字段语义不同：A1S 1.0.7 回的是照明 PWM 亮度（开=100/关=0），
+                # 1.0.9 / Z1 1.1.4 回的是开关状态（开=1/关=0）；统一归一成布尔状态 1/0，
+                # 原始亮度另存 misc.light_level 便于界面/排障区分。
+                raw_light = values[0]
+                misc["light"] = 1 if raw_light not in (0, None) else 0
+                if raw_light not in (0, 1, None):
+                    misc["light_level"] = raw_light
+            result["misc"] = misc
         elif key == "T":
             result["tool_sensor_pwr"] = values[0]
         elif key == "R":
@@ -434,6 +445,15 @@ def parse_diag(text: str) -> dict[str, Any]:
             result["atc"] = {"atc_limit": values[0], "tool_sensor": values[1] if len(values) > 1 else None}
         elif key == "I":
             result["estop"] = values[0]
+        elif key == "M":
+            # A1S v0.0.13 新增：机舱风扇开关状态 + 功率（PWM %）
+            result["machinefan"] = {"on": values[0], "power": values[1] if len(values) > 1 else None}
+        elif key == "D":
+            # A1S v0.0.13 新增字段（固件当前与 switch air 同源）；字段含义未在固件文档说明，原样保留
+            result["diag_d"] = values[0] if values else None
+        elif key == "MQL":
+            # A1S v0.0.13 新增：MQL 微量润滑模式状态（M331.5 / M332.5）
+            result["mql"] = values[0] if values else None
         elif key == "RSSI":
             result["rssi"] = values[0]
         else:
@@ -632,6 +652,9 @@ class CarveraDeviceSim:
         self.fan = 0
         self.vacuum = 0
         self.machinefan = 0
+        self.machinefan_power = 0
+        self.mql = 0
+        self.mql_prestart = 0
         self.light = 1
         self.beep = 0
         self.ext_out = 0
@@ -895,16 +918,35 @@ class CarveraDeviceSim:
             return "Rebooting machine in 3 seconds..."
         match = re.fullmatch(r"M33([12])(?:\.(\d))?", head)
         if match:
-            # M331/M332：自动集尘；M331.3/M332.3：自动外部输出（固件 SimpleShell.cpp）；
-            # .1/.2/.4 为规约里的自动吹气/清理台面/静电清除（Carvera 固件 1.0.9 未实现）
-            key = {"": "dust_on", "3": "auto_ext_out", "1": "auto_blow",
-                   "2": "auto_bed_clean", "4": "static_remove"}.get(match[2] or "")
-            if key:
-                self.aux[key] = 1 if match[1] == "1" else 0
+            # A1S v0.0.13：.0 按机型区分（model 1=集尘/vacuum，A1S/A1SATC=外部输出模式），
+            # .1 自动吹气、.2 台面清理、.4 静电清除、.5 MQL、.6 MQL 预启动（仅 A1S/A1SATC）；
+            # 旧固件的 .3 自动外部输出已取消。
+            enabled = 1 if match[1] == "1" else 0
+            sub = match[2] or ""
+            if sub == "":
+                key = "dust_on" if self._model_code() == 1 else "auto_ext_out"
+                self.aux[key] = enabled
+            elif sub == "1":
+                self.aux["auto_blow"] = enabled
+            elif sub == "2":
+                self.aux["auto_bed_clean"] = enabled
+            elif sub == "4":
+                self.aux["static_remove"] = enabled
+            elif sub == "5":
+                self.mql = enabled
+            elif sub == "6":
+                if self._model_code() not in (5, 6):
+                    return "error:MQL prestart unavailable"
+                self.mql_prestart = enabled
+            else:
+                return "error:Unsupported command"
             return "ok"
         match = re.fullmatch(r"M493\.2T(-?\d+)", head)
         if match:  # 指定当前刀具号（M493.2T-1 = 先标记空刀）：同步生效
-            self.tool_number = int(match[1])
+            tool = int(match[1])
+            if self.laser["mode"] and tool != 8888:
+                return "ERROR: Can not change away from T8888 in laser mode; send M322 first!"
+            self.tool_number = tool
             return "ok"
         match = re.fullmatch(r"M6T(-?\d+)", head)
         if match:  # 换刀（M6T-1 为卸刀）：固件入队 ATC 脚本后立即回 ok，结束再异步推 Done ATC
@@ -965,19 +1007,39 @@ class CarveraDeviceSim:
             # ATC/校准脚本的辅助序列（挪位检查、探针激光、状态标记）：仿真不改状态，统一 ok
             return "ok"
         if head == "M376":
-            # X 轴直线度校准：固件打印 succeed / 最大偏差 / 采样点后回 ok
+            # A1S v0.0.13：仅接受 I 5~31，要求三轴已回零；成功行 succeed 后用中文逗号接 Max deviation
+            arg = argument.strip().replace(" ", "")
+            if arg and (not re.fullmatch(r"I\d+", arg) or not 5 <= int(arg[1:]) <= 31):
+                return "error:M376 accepts only I (5-31)"
+            if not self.homed:
+                return "error:M376 requires all axes to be homed"
             return [
-                "M376 succeed",
-                "Max deviation between highest and lowest: 0.0120 mm",
+                "M376 succeed，Max deviation between highest and lowest: 0.0120 mm",
                 "M376 Total Points: 0,-290.000,0.10000",
                 "ok",
             ]
         if head == "M942":
             # CAN 接口测试（CANOpenManager M942）：开始/结束提示行 + ok
             return ["start Can testing......", "Can test finish......", "ok"]
-        if head in {"M321", "M323"}:  # 进入激光模式 / 激光测试模式
-            self.laser["mode"] = 1
-            self.laser["test"] = 1 if head == "M323" else 0
+        if head == "M321":  # 进入激光模式
+            if self.laser["mode"]:
+                return ""  # 固件已在激光模式时静默返回
+            self.laser.update(mode=1, test=0)
+            if self._model_code() == 1:
+                # v0.0.13：model 1 附带 M6T-1（同步生效）
+                self.tool_number = -1
+                return "ok"
+            # 固件在 M321 里附带下发 M6T8888：刀号已是 8888（流程先 M493.2T8888）时是空操作，M321 当即完成；
+            # 否则排一段换刀脚本（松刀 → 等操作员按主按钮 → 夹刀 → 对刀测长，实机约 80s），
+            # ok 只是受理，脚本异步执行、结束才推 Done ATC（与 M6T 一致，协议层等到它才返回）
+            if self.tool_number == 8888:
+                return ["turning laser mode on and change offset", "ok"]
+            self.tool_number = 8888
+            self._schedule_text("INFO: Please install manual tool T8888, then short-press main button to continue")
+            self._schedule_text("Done ATC", self.atc_script_delay_s + 0.02)
+            return ["turning laser mode on and change offset", "ok"]
+        if head == "M323":  # 激光测试模式
+            self.laser.update(mode=1, test=1)
             return "ok"
         if head == "M322":  # 退出激光模式
             self.laser.update(mode=0, on=0)
@@ -1010,10 +1072,13 @@ class CarveraDeviceSim:
             self.ext_out_level = int(argument.lstrip("S") or 0)
             return "ok"
         if head == "M871":  # 机舱风扇 PWM（0~100，S0 = 关）
-            self.machinefan = 1 if float(argument.lstrip("S") or 0) > 0 else 0
+            power = int(float(argument.lstrip("S") or 0))
+            self.machinefan = 1 if power > 0 else 0
+            self.machinefan_power = power if power > 0 else 0
             return "ok"
         if head == "M872":  # 机舱风扇关
             self.machinefan = 0
+            self.machinefan_power = 0
             return "ok"
         switch = {
             "M812": ("fan", 0), "M802": ("vacuum", 0), "M852": ("ext_out", 0),
@@ -1364,8 +1429,15 @@ class CarveraDeviceSim:
             f"|G:{self.light},{self.beep},0,{self.ext_out},{self.ext_out_level}"
             f"|T:{self.tool_sensor_pwr}|R:{self.air}|C:{1 if self.wp_change_pwr else 0}"
             f"|E:0,0,0,0,0,1,1,0|P:{1 if self._probe_triggered() else 0},0"
-            f"|A:0,0|I:{1 if self.state == 'Alarm' else 0}|RSSI:-37}}\n"
+            f"|A:0,0|I:{1 if self.state == 'Alarm' else 0}"
+            f"|M:{self.machinefan},{self.machinefan_power}|D:{self.air}|MQL:{self.mql}|RSSI:-37}}\n"
         )
+
+    def _model_code(self) -> int:
+        """机型名称 → 固件 Machine_Model 枚举（A1S=6 / A1SATC=5；其它按兼容映射）。"""
+        name = self.model.strip().upper()
+        return {"CA1": 1, "CARVERA": 1, "C1": 1, "Z1": 2, "Z1PRO": 3, "Z1_PRO": 3,
+                "A1SATC": 5, "A1S": 6}.get(name, 6)
 
     @staticmethod
     def _text_response(text: str) -> list[CarveraFrame]:

@@ -28,8 +28,11 @@ const now = ref(new Date().toLocaleString("zh-CN", { hour12: false }));
 const serverOk = ref(true);
 const version = ref("");
 const collapsed = ref(localStorage.getItem("pilot.sidebar") === "collapsed");
+/** 侧边栏角标：报告总数 / 烧录运行中任务数（流程数直接读共享缓存 data.scripts） */
+const navCounts = ref({ reports: 0, flashRunning: 0 });
 let clock = 0;
 let healthPoll = 0;
+let countsPoll = 0;
 /** 上一次健康检查带回的主数据版本：变了说明主服务端下发了新的流程 / 产品 / 工站 / 固件 */
 let masterRevision: number | null = null;
 let masterRefreshBusy = false;
@@ -82,6 +85,25 @@ async function onLogout() {
   router.push("/login");
 }
 
+/** 侧边栏角标：报告总数与烧录运行中任务数。复用现有只读接口，失败静默（角标退回 0/隐藏）。 */
+async function loadNavCounts() {
+  if (!session.user) return;
+  const [reports, flash] = await Promise.allSettled([
+    hasFeature("reports") ? api<{ total: number }>("/api/reports?limit=1") : Promise.resolve(null),
+    hasFeature("flash") ? api<{ status: string }[]>("/api/flash-jobs/active") : Promise.resolve(null),
+  ]);
+  if (reports.status === "fulfilled" && reports.value) navCounts.value.reports = reports.value.total || 0;
+  if (flash.status === "fulfilled" && flash.value) navCounts.value.flashRunning = flash.value.filter((job) => job.status === "RUNNING").length;
+}
+
+/** 导航角标：报告=总数、流程=库内流程数、烧录=运行中（>0 才显示，运行色）。 */
+function navBadge(name: string): number | null {
+  if (name === "reports") return navCounts.value.reports;
+  if (name === "scripts") return data.scripts.length;
+  if (name === "flash") return navCounts.value.flashRunning > 0 ? navCounts.value.flashRunning : null;
+  return null;
+}
+
 function toggleSidebar() {
   collapsed.value = !collapsed.value;
   localStorage.setItem("pilot.sidebar", collapsed.value ? "collapsed" : "expanded");
@@ -98,6 +120,7 @@ onMounted(async () => {
   // 同时带回主数据版本——主服务端下发后最多 5 秒，页面上的流程 / 产品 / 工站 / 固件列表就跟着更新
   setConnectivityHandler((online) => { serverOk.value = online; });
   healthPoll = window.setInterval(checkHealth, 5000);
+  countsPoll = window.setInterval(() => void loadNavCounts(), 10000);
   await checkHealth();
   // 浏览器只允许在用户交互之后出声：第一次点击/按键时把音频上下文预热好
   window.addEventListener("pointerdown", warmUpSound, { once: true });
@@ -106,6 +129,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.clearInterval(clock);
   window.clearInterval(healthPoll);
+  window.clearInterval(countsPoll);
   setConnectivityHandler(() => {});
   window.removeEventListener("pointerdown", warmUpSound);
   window.removeEventListener("keydown", warmUpSound);
@@ -136,7 +160,13 @@ async function ensureStationsLoaded() {
     /* 静默：顶栏标签不是关键数据 */
   }
 }
-watch(() => session.user, (user) => { if (user) ensureStationsLoaded(); }, { immediate: true });
+watch(() => session.user, (user) => {
+  if (user) {
+    ensureStationsLoaded();
+    if (hasFeature("scripts")) void loadScripts();
+    void loadNavCounts();
+  }
+}, { immediate: true });
 </script>
 
 <template>
@@ -154,9 +184,9 @@ watch(() => session.user, (user) => { if (user) ensureStationsLoaded(); }, { imm
   <!-- 工作台骨架：左侧固定导航栏 + 右侧工具条与页面内容 -->
   <div v-else-if="session.user" class="app-shell" :class="{ collapsed }">
     <aside class="sidebar">
-      <!-- 品牌标识：三段柱状 Logo + 系统名称 -->
+      <!-- 品牌标识：琥珀金 P 标 + 系统名称 -->
       <div class="brand" :title="collapsed ? 'PILOT · PRODUCTION TEST OS' : ''">
-        <div class="brand-mark"><span /><span /><span /></div>
+        <div class="brand-mark">P</div>
         <div><strong>PILOT</strong><small>PRODUCTION TEST OS</small></div>
       </div>
       <!-- 功能导航：按“生产执行 / 工程配置 / 系统”分组，按角色与功能授权过滤 -->
@@ -170,18 +200,21 @@ watch(() => session.user, (user) => { if (user) ensureStationsLoaded(); }, { imm
             class="nav-item"
             :class="{ active: route.path === item.path }"
             :title="item.title"
+            :aria-label="item.title"
+            :aria-current="route.path === item.path ? 'page' : undefined"
           >
-            <NavIcon :name="item.icon" />
-            <span>{{ item.title }}</span>
+            <span class="ic"><NavIcon :name="item.icon" /></span>
+            <span class="nav-title">{{ item.title }}</span>
+            <span v-if="navBadge(item.name) !== null" class="n" :class="{ run: item.name === 'flash' }">{{ navBadge(item.name) }}</span>
           </RouterLink>
         </div>
       </nav>
-      <!-- 用户会话：头像、姓名角色、修改密码与退出 -->
+      <!-- 用户会话：头像、姓名角色·工位、修改密码与退出 -->
       <div class="user-session">
         <span class="user-avatar">{{ (session.user.display_name || session.user.username || "—").slice(0, 1).toUpperCase() }}</span>
         <div class="user-session-info">
-          <strong>{{ session.user.display_name }}</strong>
-          <small>{{ roleText(session.user.role) }} · {{ session.user.username }}</small>
+          <strong>{{ session.user.display_name || session.user.username }}</strong>
+          <small>{{ roleText(session.user.role) }} · 工位 {{ stationCode }}</small>
         </div>
         <div class="user-session-actions">
           <button title="修改密码" @click="modals.passwordOpen = true">密码</button>
@@ -191,29 +224,32 @@ watch(() => session.user, (user) => { if (user) ensureStationsLoaded(); }, { imm
     </aside>
 
     <main class="main-content">
-      <!-- 顶栏工具条：折叠导航、工位状态、声音开关、实时时钟、角色 -->
+      <!-- 顶栏工具条：折叠导航、工位状态、初始密码提醒、声音开关、实时时钟、角色 -->
       <header class="topbar">
         <div class="topbar-left">
           <button
-            class="icon-button sidebar-toggle"
+            class="btn btn-ghost btn-small sidetoggle"
             type="button"
             :title="collapsed ? '展开侧边栏' : '收起侧边栏'"
             :aria-label="collapsed ? '展开侧边栏' : '收起侧边栏'"
             @click="toggleSidebar"
           >
-            <NavIcon name="sidebar" />
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" />
+              <rect x="1.5" y="2.5" width="4.5" height="11" rx="2" fill="currentColor" :opacity="collapsed ? '.25' : '.8'" />
+            </svg>
           </button>
           <span
             class="station-chip"
             :title="serverOk ? `后端服务已连接${version ? `（v${version}）` : ''}` : '后端服务连接失败：请检查服务是否在运行'"
           >
             <i :class="{ offline: !serverOk }" />
-            <span>工位</span>
-            <b>{{ stationCode }}</b><span v-if="stationName"> · {{ stationName }}</span>
-            <span>{{ serverOk ? "就绪" : "服务断开" }}</span>
+            <b>工位 {{ stationCode }}<span v-if="stationName" class="st-name"> · {{ stationName }}</span></b>
+            <em :class="{ offline: !serverOk }">{{ serverOk ? "就绪" : "服务断开" }}</em>
           </span>
         </div>
         <div class="topbar-right">
+          <span class="sp" />
           <button
             v-if="session.defaultPassword"
             class="warn-chip"
@@ -221,21 +257,18 @@ watch(() => session.user, (user) => { if (user) ensureStationsLoaded(); }, { imm
             title="当前账号仍在使用初始密码，建议立即修改"
             @click="modals.passwordOpen = true"
           >
-            <NavIcon name="alert" />
-            <span>仍在使用初始密码，点击修改</span>
+            ⚠ <span class="w-full">仍在使用初始密码，点击修改</span><span class="w-short">初始密码待修改</span>
           </button>
+          <span id="current-time" class="num">{{ now }}</span>
           <button
-            class="icon-button"
-            :class="{ active: sound.enabled }"
+            class="btn btn-small"
+            :class="sound.enabled ? 'btn-secondary' : 'btn-danger-ghost'"
             type="button"
             :title="sound.enabled ? '声音提示：开（点击关闭）' : '声音提示：关（点击开启）'"
             :aria-label="sound.enabled ? '关闭声音提示' : '开启声音提示'"
             @click="toggleSound"
-          >
-            <NavIcon :name="sound.enabled ? 'sound-on' : 'sound-off'" />
-          </button>
-          <span id="current-time">{{ now }}</span>
-          <span class="role-badge">{{ roleText(session.user.role) }}</span>
+          ><NavIcon :name="sound.enabled ? 'sound-on' : 'sound-off'" /></button>
+          <span class="role-badge" :class="session.user.role">{{ roleText(session.user.role) }}</span>
         </div>
       </header>
       <div class="page-container">

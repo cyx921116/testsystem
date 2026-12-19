@@ -44,6 +44,9 @@ ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", 
 INTERACTION_TIMEOUT_MAX_MS = 3600000
 #: “文本提数”存入变量的方式：auto 能转成数字的转数值、其余保持文本；number 必须是数值；text 一律保持文本
 EXTRACT_VALUE_TYPES = {"auto", "number", "text"}
+#: “人工输入数值”的弹窗形式：yes_no 是 / 否 两个按钮（是记 1、否记 0）；number 数值输入框。
+#: 不写（或写 auto）由前端按范围 / 单位 / 提示文字自动判断，见前端 lib/inputMode.ts
+INPUT_MODES = {"auto", "yes_no", "number"}
 # 断言操作符（assert 动作的判定方式）
 ASSERT_OPERATORS = {
     "equals",
@@ -226,6 +229,16 @@ def _validate_interaction_common(action: dict[str, Any], path: str, errors: list
         _number(action["timeout_ms"], f"{path}.timeout_ms", errors, 1, INTERACTION_TIMEOUT_MAX_MS)
 
 
+def _is_number(value: Any) -> bool:
+    """十进制数值（bool 是 int 的子类，不算）。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _bound_excludes_zero_or_one(low: Any, high: Any) -> bool:
+    """人工输入的范围是否把 0 或 1 挡在外面（没填的那一头不限制）。"""
+    return (_is_number(low) and low > 0) or (_is_number(high) and high < 1)
+
+
 def _validate_input_action(action: dict[str, Any], path: str, errors: list[str]) -> None:
     """人工输入数值（弹窗）：员工填一个数（可选范围校验）存进变量；send_data 配了就顺手下发。
 
@@ -252,6 +265,14 @@ def _validate_input_action(action: dict[str, Any], path: str, errors: list[str])
         and low > high
     ):
         errors.append(f"{path}.min 不能大于 max")
+    input_mode = action.get("input_mode")
+    if input_mode in (None, "", "auto"):
+        action.pop("input_mode", None)  # 缺省 / auto = 自动判断（老流程行为不变）
+    elif input_mode not in INPUT_MODES:
+        errors.append(f"{path}.input_mode 只能是 yes_no（是 / 否 按钮）或 number（数值输入框）")
+    elif input_mode == "yes_no" and _bound_excludes_zero_or_one(low, high):
+        # 是 / 否 按钮只会提交 1 和 0：配置的范围要把这两个值都放进来，否则点了按钮就被接口拒掉
+        errors.append(f"{path}.min / max 需包含 0 和 1（「是」记 1、「否」记 0）")
     send_data = action.get("send_data")
     if send_data is None or (isinstance(send_data, str) and not send_data.strip()):
         action.pop("send_data", None)  # 留空 = 只存变量不下发
@@ -535,7 +556,8 @@ def _validate_action(
                 if key in options and not isinstance(options[key], bool):
                     errors.append(f"{path}.options.{key} 必须是布尔值")
             if "timeout_ms" in options:
-                _number(options["timeout_ms"], f"{path}.options.timeout_ms", errors, 1, 600000)
+                # 烧录总超时上限 1 小时（LPC 大应用固件实测 6~8 分钟，10 分钟上限不够用）
+                _number(options["timeout_ms"], f"{path}.options.timeout_ms", errors, 1, 3_600_000)
         if "variables" in action and not isinstance(action["variables"], dict):
             errors.append(f"{path}.variables 必须是 JSON 对象")
 
@@ -700,7 +722,8 @@ def compile_script(
         if step.get("protocol") not in SUPPORTED_PROTOCOLS:
             errors.append(f"{path}.protocol 不受支持")
         _validate_comm(step, path, errors, comm_items)
-        _number(step.get("timeout_ms", 5000), f"{path}.timeout_ms", errors, 1, 300000)
+        # 测试项时限上限 1 小时：烧录（LPC 应用固件 6~8 分钟）等长动作需要超过 5 分钟
+        _number(step.get("timeout_ms", 5000), f"{path}.timeout_ms", errors, 1, 3_600_000)
         _integer(step.get("retries", 0), f"{path}.retries", errors, 0, 10)
         if step.get("on_fail", "stop") not in {"stop", "continue"}:
             errors.append(f"{path}.on_fail 仅支持 stop 或 continue")

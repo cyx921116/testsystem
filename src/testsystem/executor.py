@@ -112,24 +112,46 @@ class _DebugSession:
     - from：跳过 target 之前的测试项，从 target 开始往后正常执行。
 
     mode 为断点模式的动态状态（初始 step 起步即暂停，命令可切到 continue）；
+    step_unit 是「单步」的粒度：item 按测试项（执行完整个测试项才停，默认）、action 按动作
+    （每个动作执行前都停）——「单步（动作）」命令切到 action，「单步」切回 item；
+    pausable 表示这次调试有没有暂停点：断点模式恒有；only/from 直接执行模式默认没有
+    （执行完自动结束），以按动作粒度启动时才有（逐动作暂停）。
     暂停时保存变量快照供前端展示，命令由 API 线程写入后 event 唤醒执行线程。
     变量快照在每个测试项执行后也会刷新（断言失败时才能看到执行后的值）；
     prints 累计“打印变量”动作的输出，随调试状态返回给弹窗。
 
     v2 控制流的并行分支会在线程里各自走到检查点：pause_gate 串行化暂停，
     同一时刻只让一个测试项停在暂停点上（否则多条分支同时等待同一个命令事件会互相卡死）。
-    only/from 不暂停，但并行分支仍可能并发查 skip_ids，所以 skip 判定要加锁。
+    only/from 默认不暂停，但并行分支仍可能并发查 skip_ids，所以 skip 判定要加锁。
     """
 
-    def __init__(self, breakpoints: list[str], start_mode: str = "breakpoint", target: str | None = None):
-        """保存断点集合与执行范围；断点模式下初始为单步（起步即暂停）。"""
+    def __init__(
+        self,
+        breakpoints: list[str],
+        start_mode: str = "breakpoint",
+        target: str | None = None,
+        step_unit: str = "item",
+        action_breakpoints: list[str] | None = None,
+    ):
+        """保存断点集合、执行范围与单步粒度；断点模式下初始为单步（起步即暂停）。"""
         self.breakpoints = set(breakpoints)
         self.start_mode = start_mode
         self.target = target
         self.mode = "step"
+        self.step_unit = step_unit
+        # 动作断点（“节点ID#动作序号”，序号从 0 起）：「继续」运行到这些动作前暂停
+        self.action_breakpoints = set(action_breakpoints or [])
+        self.pausable = start_mode == "breakpoint" or step_unit == "action"
         self.event = threading.Event()
         self.command: str | None = None
         self.paused_at: str | None = None
+        # 暂停在测试项的哪个动作前：None 表示停在测试项边界（也就是第 1 个动作之前）
+        self.paused_action: int | None = None
+        # 最近进入的测试项及其动作列表（取自运行用的脚本快照）：调试面板按它列出动作、标出光标
+        self.actions_at: str | None = None
+        self.actions: list[dict[str, Any]] = []
+        # 暂停所在的那次尝试里，已执行动作的结果摘要（动作序号 → 文本）
+        self.action_results: dict[str, str] = {}
         self.variables: dict[str, Any] = {}
         self.prints: list[dict[str, Any]] = []
         # 并行分支会同时更新变量快照/打印输出，接口线程也在读：这些字段用独立锁保护
@@ -157,6 +179,69 @@ class _DebugSession:
                 self.skip_ids = set()
                 return False
             return node_id in self.skip_ids
+
+    def enter_item(self, step_id: str, actions: list[dict[str, Any]]) -> None:
+        """记录执行线程刚进入的测试项动作列表；暂停中不改（面板显示的必须是停着的那一项）。"""
+        with self.state_lock:
+            if self.paused_at is None:
+                self.actions_at = step_id
+                self.actions = list(actions)
+
+    def pause(
+        self,
+        step: dict[str, Any],
+        action_index: int | None,
+        snapshot: dict[str, Any],
+        results: dict[str, str] | None,
+    ) -> None:
+        """标记暂停位置：测试项边界（action_index 为 None）或某个动作之前，并保存变量快照。"""
+        with self.state_lock:
+            self.paused_at = step["id"]
+            self.paused_action = action_index
+            self.actions_at = step["id"]
+            self.actions = list(step["actions"])
+            self.variables = snapshot
+            # 已执行动作的结果只属于当前这次尝试：停在动作前带上本次尝试的，停在测试项边界则清空
+            self.action_results = dict(results) if action_index is not None and results is not None else {}
+
+
+def _action_key(step_id: str, index: int) -> str:
+    """动作断点的键：测试节点 ID + 动作序号（与前端断点列表、开始调试接口同一写法）。"""
+    return f"{step_id}#{index}"
+
+
+#: 调试面板里单个动作结果摘要的长度上限：够看出设备回了什么，又不把整段应答塞进轮询载荷
+DEBUG_RESULT_MAX_CHARS = 160
+
+
+def _action_result(action: dict[str, Any], context: dict[str, Any]) -> str:
+    """调试面板用：一个刚执行完的动作的结果摘要（文本）。
+
+    有产出变量的动作（结果保存为 / 设置 / 计算 / 提数 / 人工输入）取变量的值；设备收发与操作
+    取最近一次设备结果 last_response（烧录 / 蓝牙配网取结果里给人看的说明）；
+    没有数据的动作（下发 / 等待 / 断言 / 人工确认）说明做了什么。走到这里说明动作没有抛错。
+    """
+    kind = action.get("type")
+    if kind == "sleep":
+        return f"已等待 {action.get('duration_ms', action.get('ms', 0))} ms"
+    if kind == "send":
+        return "已下发"
+    if kind == "assert":
+        return "通过"
+    if kind in ("confirm", "camera_view"):
+        return "已确认"
+    if kind == "print":
+        return _resolve_print(action, context)
+    name = str(action.get("save_as") or action.get("variable") or "")
+    value = context.get(name) if name else None
+    if value is None:
+        value = context.get("last_response")
+    if isinstance(value, dict) and isinstance(value.get("message"), str):
+        value = value["message"]
+    text = _text(value)
+    if len(text) > DEBUG_RESULT_MAX_CHARS:
+        text = f"{text[:DEBUG_RESULT_MAX_CHARS]}…"
+    return text or "完成"
 
 
 def _safe_snapshot(context: dict[str, Any]) -> dict[str, Any]:
@@ -642,15 +727,25 @@ class TestExecutor:
                 self._run_threads.pop(run_id, None)
 
     def start_debug(
-        self, run_id: str, breakpoints: list[str], start_mode: str = "breakpoint", target: str | None = None
+        self,
+        run_id: str,
+        breakpoints: list[str],
+        start_mode: str = "breakpoint",
+        target: str | None = None,
+        step_unit: str = "item",
+        action_breakpoints: list[str] | None = None,
     ) -> None:
         """为运行注册调试会话（须在 submit 前调用，保证执行线程起步即见会话）。
 
         start_mode/target 指定直接执行范围：only 只执行 target，from 从 target 往后执行；
         默认 breakpoint 保持原有的断点单步行为。
+        step_unit 指定「单步」的初始粒度（item 按测试项 / action 按动作）；
+        action_breakpoints 为动作断点（“节点ID#动作序号”）。
         """
         with self._debug_lock:
-            self.debug_sessions[run_id] = _DebugSession(breakpoints, start_mode, target)
+            self.debug_sessions[run_id] = _DebugSession(
+                breakpoints, start_mode, target, step_unit, action_breakpoints,
+            )
 
     def debug_command(self, run_id: str, command: str) -> bool:
         """下发调试命令（continue/step/stop）；仅在暂停中或直接执行模式的中止请求受理。
@@ -686,11 +781,13 @@ class TestExecutor:
             return True
         return False
 
-    def debug_state(self, run_id: str) -> dict[str, Any] | None:
+    def debug_state(self, run_id: str, include_actions: bool = False) -> dict[str, Any] | None:
         """调试状态（暂停位置/模式/断点/最近一次变量快照/打印输出）；非调试运行返回 None。
 
         运行进行中取活动会话；运行结束后取保留的最终状态（finished=True），
         所以断言失败导致调试结束时，弹窗里仍能看到最后一个测试项执行后的变量。
+        include_actions 时带上最近进入的测试项的动作列表（流程定义内容，只给有流程编排权限的
+        调用方看）与已执行动作的结果摘要，调试面板据此逐动作显示。
         """
         with self._debug_lock:
             session = self.debug_sessions.get(run_id)
@@ -699,17 +796,29 @@ class TestExecutor:
             with session.state_lock:
                 variables = dict(session.variables)
                 prints = [dict(entry) for entry in session.prints]
+                actions = [dict(action) for action in session.actions] if include_actions else []
+                action_results = dict(session.action_results)
+                actions_at, paused_action = session.actions_at, session.paused_action
             return {
                 "paused": session.paused_at is not None,
                 "paused_at": session.paused_at,
+                "paused_action": paused_action,
                 "mode": session.mode,
+                "step_unit": session.step_unit,
                 "start_mode": session.start_mode,
                 "target": session.target,
                 "target_done": session.target_done,
+                "pausable": session.pausable,
                 "breakpoints": sorted(session.breakpoints),
+                "action_breakpoints": sorted(session.action_breakpoints),
                 # 暂停时为该测试项执行前的变量；测试项执行后立即刷新为执行后的值
                 "variables": variables,
                 "prints": prints,
+                # 最近进入的测试项及其动作列表（include_actions 为假时 actions 为空）
+                "actions_at": actions_at,
+                "actions": actions,
+                # 暂停所在尝试里已执行动作的结果摘要（动作序号 → 文本）
+                "action_results": action_results,
                 # 已受理中止但执行线程还卡在设备通讯里：前端据此显示“等待当前动作返回”
                 "aborting": session.aborted,
                 "finished": False,
@@ -723,13 +832,20 @@ class TestExecutor:
         state = {
             "paused": False,
             "paused_at": None,
+            "paused_action": None,
             "mode": session.mode,
+            "step_unit": session.step_unit,
             "start_mode": session.start_mode,
             "target": session.target,
             "target_done": session.target_done,
+            "pausable": session.pausable,
             "breakpoints": sorted(session.breakpoints),
+            "action_breakpoints": sorted(session.action_breakpoints),
             "variables": variables,
             "prints": prints,
+            "actions_at": None,
+            "actions": [],
+            "action_results": {},
             "finished": True,
         }
         with self._debug_lock:
@@ -737,33 +853,62 @@ class TestExecutor:
             while len(self.debug_history) > DEBUG_HISTORY_LIMIT:
                 del self.debug_history[next(iter(self.debug_history))]
 
-    def _debug_checkpoint(self, session: _DebugSession, run_id: str, step: dict[str, Any], context: dict[str, Any]) -> None:
-        """测试项执行前的调试检查点：命中断点或单步模式时暂停，等待调试命令。
+    def _debug_checkpoint(
+        self,
+        session: _DebugSession,
+        run_id: str,
+        step: dict[str, Any],
+        context: dict[str, Any],
+        action_index: int | None = None,
+        results: dict[str, str] | None = None,
+    ) -> tuple[bool, int]:
+        """调试检查点：测试项边界或某个动作执行前，命中断点或单步模式时暂停，等待调试命令。
+
+        action_index 为 None 是测试项边界（整个测试项开始前，断点按测试节点 ID 命中，单步模式恒停）；
+        为动作序号是该动作开始前（只由 _execute_actions 调用：单步粒度为「动作」时每个动作都停，
+        否则只在命中动作断点时停）。results 为这次尝试里已执行动作的结果摘要，随暂停带给面板。
+        返回（是否真的暂停过, 暂停等待的毫秒数）——等待时间由调用方从测试项超时预算里扣除。
 
         v1 在主线程顺序执行；v2 的并行分支会在各自线程里调用这里，所以暂停阶段用
         session.pause_gate 串行化：同一时刻只有一个测试项等在暂停点上。后来的分支在门内
         重新判断模式/断点——上一条命令是“继续”时直接放行，不会被已经过去的暂停点二次卡住。
         """
-        if session.mode != "step" and step["id"] not in session.breakpoints:
-            return
+        action_key = "" if action_index is None else _action_key(step["id"], action_index)
+
+        def should_pause() -> bool:
+            if action_index is None:
+                return session.mode == "step" or step["id"] in session.breakpoints
+            if action_key in session.action_breakpoints:
+                return True
+            return session.mode == "step" and session.step_unit == "action"
+
+        if not should_pause():
+            return False, 0
         with session.pause_gate:
-            if session.aborted:
-                raise DebugAborted("调试已手动中止")
             # 等门期间上一条命令可能已经把模式切到继续、或断点已不再命中：重新判断
-            if session.mode != "step" and step["id"] not in session.breakpoints:
-                return
+            if not should_pause():
+                return False, 0
+            if action_index is None:
+                self.db.execute("UPDATE test_runs SET current_item = ? WHERE id = ?", (step["id"], run_id))
             snapshot = _safe_snapshot(context)
-            with session.state_lock:
-                session.paused_at = step["id"]
-                session.variables = snapshot
-            self.db.execute("UPDATE test_runs SET current_item = ? WHERE id = ?", (step["id"], run_id))
+            # 中止检查与“标记暂停”必须在同一把锁里（与 debug_command 共用）：运行中点「中止」走的是
+            # 直接置 aborted 的路径，不置唤醒事件。要是在检查完 aborted 之后、标记暂停之前到达，
+            # 这里睡了过去、那边却以为还没暂停——运行就停在暂停点上再也等不到命令，工位一直被占着。
+            with self._debug_lock:
+                if session.aborted:
+                    raise DebugAborted("调试已手动中止")
+                session.pause(step, action_index, snapshot, results)
+            pause_started = time.monotonic()
             session.event.wait()
+            waited_ms = int((time.monotonic() - pause_started) * 1000)
             # 取命令、清事件、解除暂停三步在锁内一次做完（与 debug_command 同一把锁）。
             # 接口线程是看到“暂停中”才受理命令并置起事件的：这三步要是不加锁，一条命令可能在执行线程
             # 读完旧命令之后、清事件之前被受理，它置起的事件随即被清掉——接口返回“已受理”，命令却永远不被执行，
-            # 运行就停在下一个测试项再也不动。
-            with self._debug_lock:
+            # 运行就停在下一个测试项再也不动。暂停位置两个字段一并清（同时持有状态锁，与 debug_state
+            # 读时的加锁顺序一致），轮询不会读到“已不暂停、却还停在某个动作前”的半截状态。
+            with self._debug_lock, session.state_lock:
                 session.paused_at = None
+                session.paused_action = None
                 command, session.command = session.command, None
                 session.event.clear()
             if command == "stop":
@@ -772,7 +917,11 @@ class TestExecutor:
                 # 否则执行线程收尾要等它，运行会一直挂到交互超时。
                 self._abort_interactions(run_id)
                 raise DebugAborted("调试已手动中止")
-            session.mode = "step" if command == "step" else "continue"
+            session.mode = "step" if command in ("step", "step_action") else "continue"
+            if command in ("step", "step_action"):
+                # 「单步」按测试项停、「单步（动作）」按动作停：后点的那个决定接下来的粒度
+                session.step_unit = "action" if command == "step_action" else "item"
+            return True, waited_ms
 
     def _run_abort_guard(self, run_id: str, session: _DebugSession | None = None) -> Callable[[], None]:
         """组合中止检查：调试中止抛 DebugAborted，操作员终止（弹窗）抛 RunAborted。
@@ -994,6 +1143,9 @@ class TestExecutor:
             "timeout_ms": int(timeout_ms) if has_timeout else None,
             "created_at": utc_now(),
         }
+        if kind == "input":
+            # 弹窗形式原样带给前端（yes_no=是/否按钮、number=数值输入框）；没配置为 None，由前端按范围 / 单位 / 提示文字自动判断
+            request["input_mode"] = action.get("input_mode")
         if extra:
             request.update(extra)
         selected_params = [item for item in (diagnostic_params or []) if isinstance(item, str) and item]
@@ -1296,9 +1448,24 @@ class TestExecutor:
         serial_port = str(render_template(raw_port, context)).strip() if isinstance(raw_port, str) else ""
         flasher = self._flasher(flashers, profile, serial_port)
         options = render_template(action.get("options", {}), context)
+        wait_ms = int(budget_ms)
         if isinstance(options, dict):
-            requested = int(options.get("timeout_ms") or budget_ms)
-            options = {**options, "timeout_ms": max(1, min(requested, budget_ms))}
+            options = dict(options)
+            raw_timeout = options.get("timeout_ms")
+            requested = 0
+            if raw_timeout not in (None, ""):
+                try:
+                    requested = int(raw_timeout)
+                except (TypeError, ValueError):
+                    requested = 0
+            if requested > 0:
+                # 动作显式超时是上限：不超过测试项剩余时限
+                options["timeout_ms"] = max(1, min(requested, int(budget_ms)))
+                wait_ms = options["timeout_ms"]
+            else:
+                # 动作没填超时：由烧录后端按通道配置/固件大小自动估算；测试项剩余时限仍是最外层硬上限
+                options.pop("timeout_ms", None)
+                wait_ms = int(budget_ms)
         request = {
             "firmware": render_template(action["firmware"], context),
             "sn": str(context.get("sn", "")),
@@ -1313,10 +1480,7 @@ class TestExecutor:
             "operator": str(context.get("operator", "")),
         }
         try:
-            result = self._run_flash_with_timeout(
-                flasher, request, on_progress,
-                int(options.get("timeout_ms") or budget_ms) if isinstance(options, dict) else int(budget_ms),
-            )
+            result = self._run_flash_with_timeout(flasher, request, on_progress, wait_ms)
         except FlashError as exc:
             self._record_flash(request, {
                 "ok": False,
@@ -1493,6 +1657,7 @@ class TestExecutor:
         cancel: Callable[[], bool] | None = None,
         timing: dict[str, int] | None = None,
         abort: Callable[[], None] | None = None,
+        debug_skip_first: bool = False,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         """顺序执行一个测试项的全部动作，返回（最后值, 期望值, 断言明细）。
 
@@ -1506,6 +1671,8 @@ class TestExecutor:
         单步调试「中止」靠它立即打断长 sleep/多动作测试项，不用等测试项跑完。
         timing（可选）为调用方提供的计时字典：confirm/input 动作等员工操作的耗时
         累计进 timing["paused_ms"]，不计入测试项 timeout_ms 预算（员工操作不该判设备超时）。
+        单步调试按动作粒度时每个动作执行前在调试检查点暂停（暂停等待同样不计入时限与耗时）；
+        debug_skip_first 表示测试项边界刚暂停过——那次暂停就是“第 1 个动作之前”，不再重复停一次。
         """
         started = time.monotonic()
         last_value: Any = None
@@ -1514,7 +1681,17 @@ class TestExecutor:
         # 本次尝试里人工交互的等待累计：从测试项超时预算里扣除（员工操作不该判设备超时）
         paused_ms = 0
         output = prints if prints is not None else []
-        for action in step["actions"]:
+        # 调试会话：进入的测试项动作列表记到会话里（面板据此列出动作）；单步粒度为「动作」或带动作断点时，
+        # 每个动作执行前经过调试检查点
+        run_id = str(context.get("run_id", ""))
+        session = self.debug_sessions.get(run_id)
+        step_debug = session is not None and (session.step_unit == "action" or bool(session.action_breakpoints))
+        if session is not None:
+            session.enter_item(step["id"], step["actions"])
+        # 本次尝试里已执行动作的结果摘要（动作序号 → 文本），暂停时随调试状态带给面板
+        action_results: dict[str, str] = {}
+        skip_first = debug_skip_first
+        for index, action in enumerate(step["actions"]):
             if abort is not None:
                 abort()
             if cancel is not None and cancel():
@@ -1528,6 +1705,25 @@ class TestExecutor:
                     "attempt": attempt,
                 })
                 continue
+            if step_debug:
+                if skip_first:
+                    skip_first = False
+                else:
+                    # 暂停前先把上一个动作的结果记下来：面板上每个已执行动作旁边能看到它产出/收到了什么
+                    previous = next(
+                        (done for done in range(index - 1, -1, -1) if step["actions"][done].get("disabled") is not True),
+                        None,
+                    )
+                    if previous is not None and str(previous) not in action_results:
+                        action_results[str(previous)] = _action_result(step["actions"][previous], context)
+                    paused_here, waited_ms = self._debug_checkpoint(
+                        session, run_id, step, context, action_index=index, results=action_results,
+                    )
+                    if paused_here:
+                        # 调试暂停等多久都不占测试项时限，也不算进落库的耗时
+                        paused_ms += waited_ms
+                        if timing is not None:
+                            timing["paused_ms"] += waited_ms
             elapsed_ms = (time.monotonic() - started) * 1000 - paused_ms
             remaining_ms = int(step["timeout_ms"]) - elapsed_ms
             if remaining_ms <= 0:
@@ -1948,9 +2144,11 @@ class TestExecutor:
                 "UPDATE test_runs SET current_item = ? WHERE id = ?",
                 (step["id"], run_id),
             )
-            if session is not None and debug_mode == "breakpoint":
+            if session is not None and session.pausable:
                 # 调试检查点：命中断点或单步模式时在此暂停，等待继续/单步/中止命令
-                self._debug_checkpoint(session, run_id, step, context)
+                entered, _ = self._debug_checkpoint(session, run_id, step, context)
+            else:
+                entered = False
             # 计时从调试暂停结束、测试项真正开始执行算起：暂停等待的时间不计入耗时
             item_started = utc_now()
             monotonic_start = time.monotonic()
@@ -1983,6 +2181,7 @@ class TestExecutor:
                     actual, expected, assertions = self._execute_actions(
                         step, context, protocols, flashers, self._flash_progress(run_id, step["id"]), step["id"],
                         prints=item_prints, attempt=attempt, timing=timing, abort=abort_guard,
+                        debug_skip_first=entered and attempt == 1,
                     )
                     final_status = "PASS"
                     final_message = "测试通过"

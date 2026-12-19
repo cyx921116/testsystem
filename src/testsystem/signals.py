@@ -168,9 +168,14 @@ def _build_carvera_signals() -> tuple[SignalDef, ...]:
         _carvera_diag("diag_vacuum_power", "集尘功率", "诊断-主轴与辅助", "vacuum.power", "%"),
         _carvera_diag("diag_fan_on", "风扇开关", "诊断-主轴与辅助", "fan.on"),
         _carvera_diag("diag_fan_power", "风扇功率", "诊断-主轴与辅助", "fan.power", "%"),
+        _carvera_diag("diag_machinefan_on", "机舱风扇开关", "诊断-主轴与辅助", "machinefan.on"),
+        _carvera_diag("diag_machinefan_power", "机舱风扇功率", "诊断-主轴与辅助", "machinefan.power", "%"),
+        _carvera_diag("diag_mql", "MQL 微量润滑", "诊断-主轴与辅助", "mql"),
         _carvera_diag("diag_misc_light", "照明灯", "诊断-主轴与辅助", "misc.light"),
         _carvera_diag("diag_misc_beep", "蜂鸣器", "诊断-主轴与辅助", "misc.beep"),
-        _carvera_diag("diag_misc_ext_in", "外部输入", "诊断-主轴与辅助", "misc.ext_in"),
+        # diagnose 的 G 段第 3 位（固件 switch.extendin）：外接集尘器 / 吸尘器的反馈输入，取下滤芯等告警时触发。
+        # 与设备诊断页「状态监测」里的「扩展输入（集尘器）」是同一个信号
+        _carvera_diag("diag_misc_ext_in", "扩展输入（集尘器）", "诊断-主轴与辅助", "misc.ext_in"),
         _carvera_diag("diag_misc_ext_out", "外部输出", "诊断-主轴与辅助", "misc.ext_out"),
         _carvera_diag("diag_misc_ext_out_level", "外部输出电平", "诊断-主轴与辅助", "misc.ext_out_level"),
         _carvera_diag("diag_air", "吹气", "诊断-主轴与辅助", "air"),

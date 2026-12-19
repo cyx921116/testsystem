@@ -26,7 +26,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .carvera import (
     CMD_ESTOP,
@@ -1091,6 +1091,8 @@ class CarveraProtocol(BaseProtocol):
         # 下次下发非探测指令前先查状态——仍忙就拒绝下发，别把新指令打进无应答的黑洞
         self._unacked_command = ""
         self._unacked_since = 0.0
+        # laser_enter 操作已保证刀号是 T8888（见 _laser_enter）：这次 M321 不会再排换刀脚本，不必盯异步输出
+        self._laser_tool_ready = False
 
     #: M471 配对结果行的等待上限：配对窗口约 30s（协议文档 pairDuration=30000000），留 5s 裕量
     PAIR_RESULT_WAIT_S = 35.0
@@ -1145,12 +1147,57 @@ class CarveraProtocol(BaseProtocol):
     #: ATC 脚本被中断（停机 / 被 abort 打断）时固件推的行 → 按设备错误抛出
     ATC_ABORT_TEXT = re.compile(r"^(Kernel is halted!|Abort from ATC\b)")
 
+    #: ATC 脚本完成行
+    ATC_DONE_LINE = re.compile(r"^Done ATC\b")
+
+    #: M321 进激光模式：固件在刀号不是 8888 时顺带下发 M6T8888，排进一段换刀脚本（松刀 → 等主按钮 →
+    #: 夹刀 → 对刀测长），ok 只是受理；刀号已是 8888 时 M6T 是空操作，M321 当即完成。
+    #: laser_enter 操作会先把刀号标记成 T8888 再发 M321（见 _laser_enter）；下面的观察窗口只管 raw M321
+    LASER_ENTER_RE = re.compile(r"^M321(?![0-9])")
+
+    #: raw M321 的 ok 之后观察多久：换刀脚本由 on_main_loop 异步执行，脚本行 / 换刀提示行会跟出来，
+    #: 但实机上头几步（走位）可能好几秒不出文本，所以这段时间里既听文本行、也隔一会儿查一次状态
+    #: （离开 Idle = 换刀已经开始）；一直安静且 Idle 才算没排脚本
+    LASER_ATC_WATCH_S = 5.0
+    LASER_ATC_POLL_INTERVAL_S = 0.3
+    LASER_ATC_PROBE_MS = 800
+    LASER_ATC_ANY_LINE = re.compile(r".")
+    #: laser_enter 下发前读一次状态的超时：健康链路 ? 应答只要几十毫秒，查不到就退回直发 M321
+    LASER_PRECHECK_TIMEOUT_MS = 5000
+
+    #: 解锁时等 “[Caution: Unlocked] ok” 的上限：解锁是即时的，等不到多半是回读滞后（其实已经解锁）
+    UNLOCK_REPLY_WAIT_MS = 3000
+
+    #: 真机（A1SATC，固件 0.0.13.0.0.10，ESP32 + LPC 双 MCU）的回读滞后在固件侧：指令的 ok 回来之后，状态串 /
+    #: 诊断串要过一会儿才反映——M493.2 的刀号、M32x 的激光位、G10 L20 的工作坐标 20~140ms，照明 / 蜂鸣 / 风扇 /
+    #: 扩展输出 / 吹气 / 探针供电这类开关量 110~450ms（2026-12-19 逐条实测；? / diagnose 本身往返稳定 20ms）。
+    #: 流程里「发指令 → 立刻读状态 → 断言」因此时好时坏地读到旧值：这几条指令下发后等回读与期望一致再返回，
+    #: Done ATC 之后等回读稳定再放行（_settle_atc_readback），其余开关量由流程的 wait_for 轮询兜底
+    READBACK_SETTLE_MS = 3000
+    READBACK_POLL_S = 0.08
+    READBACK_PROBE_MS = 1000
+    #: Done ATC 之后隔多久再读一次状态、最多读到什么时候；探测用短超时，读不到就放过
+    ATC_READBACK_GAP_S = 0.2
+    ATC_READBACK_SETTLE_S = 3.0
+    ATC_READBACK_PROBE_MS = 300
+    SET_TOOL_RE = re.compile(r"^M493\.2T(-?\d+)(?:\s|$)")
+    #: 激光指令下发后期望马上能读到的状态位（操作名 → [(路径, 期望值)]）；laser_enter 的在 _laser_enter 里
+    LASER_READBACK = {
+        "laser_exit": (("laser.mode", 0), ("laser.test", 0)),
+        "laser_test_enter": (("laser.test", 1),),
+        "laser_test_exit": (("laser.test", 0),),
+    }
+
     #: $H / G28 的异步尾行：固件回 ok 后由 ATCHandler::on_main_loop 打印并执行去间隙位的移动
     HOME_G28_LINE = re.compile(r"^G28 means goto clearance position on CARVERA\b")
 
     #: $H / G28 后等该尾行的时限（秒）：固件回 ok 后的下一次主循环立即打印；
     #: grbl 模式下 $H 发 G28.2 不触发该行，等不到放过（记日志）不当作失败
     HOME_G28_WAIT_S = 10.0
+
+    #: $H 归零从下发到固件回 ok 的等待上限（毫秒）：三轴回零实测可达数十秒，
+    #: 不能用通讯项默认超时（常见 2s）判定失败并留下“未应答”标记
+    HOME_TIMEOUT_MS = 120000
 
     #: Player 控制指令（abort/suspend/resume）的应答是多帧文本，结果在最后的终行；
     #: 中途还有进度行与内部派发 M5 产生的 ok 帧（固件 1.0.9 / 1.1.4 一致）
@@ -1190,6 +1237,7 @@ class CarveraProtocol(BaseProtocol):
         "probe_laser_on": "M472",
         "spindle_off": "M5",
         "spindle_fan_off": "M812",
+        "machine_fan_off": "M872",
         "vacuum_off": "M802",
         "light_on": "M821",
         "light_off": "M822",
@@ -1332,8 +1380,19 @@ class CarveraProtocol(BaseProtocol):
                     if include_info and atc_info:
                         # ATC 脚本执行期间固件打印的进度/结果行（如调平 Max deviation）也并入原文
                         info.extend(atc_info)
+                elif self.LASER_ENTER_RE.match(command) and not self._laser_tool_ready:
+                    done = self._wait_laser_atc(info)
+                    if done is not None:
+                        terminal = done
                 elif re.match(r"^G28(?:\s|$)", command):
                     self._wait_home_tail()
+                set_tool = self.SET_TOOL_RE.match(command)
+                if set_tool:
+                    # 刀号已写进固件，等 ? 回读跟上（真机状态串刷新滞后）再返回，后面紧跟的读状态才是新值
+                    self._settle_readback(
+                        lambda: self._status_probe(self.READBACK_PROBE_MS),
+                        [("tool.number", int(set_tool.group(1)))], f"M493.2T{set_tool.group(1)}", timeout_ms,
+                    )
                 if include_info and info:
                     return "\n".join([*info, str(terminal)])
                 return terminal
@@ -1470,17 +1529,19 @@ class CarveraProtocol(BaseProtocol):
         self, deadline: float, matcher: re.Pattern[str], timeout_message: str,
         abort_pattern: re.Pattern[str] | None = None,
         info_out: list[str] | None = None,
+        quiet: bool = False,
     ) -> str:
         """等待固件异步推送的结果/终行（0x90 文本帧）：跳过状态/诊断帧与无关行，命中返回该行。
 
         失败/中断行（FAILURE_TEXT，或 abort_pattern 命中的行如 Kernel is halted!）按设备错误抛出；
         超时抛 ProtocolError(timeout_message + 期间输出的前几行)。
         info_out 非空时把等待期间收到的无关行也按原顺序追加进去（ATC 脚本执行输出供 include_info 展示/解析）。
+        quiet=True 时超时不写“等待设备响应超时”错误日志（超时本身是正常结果的探测窗口）。
         """
         info: list[str] = []
         while True:
             try:
-                frame = self._wait_frame(deadline)
+                frame = self._wait_frame(deadline, quiet=quiet)
             except ProtocolError as exc:
                 if not str(exc).startswith(self.TIMEOUT_MESSAGE):
                     raise
@@ -1515,14 +1576,194 @@ class CarveraProtocol(BaseProtocol):
         固件 ATCHandler::on_main_loop 逐步执行 script_queue：每一步把脚本行与它自己的 ok 打到
         控制台，队列清空且回到间隙位后打 “Done ATC”。ok 只是入队确认，Done ATC 才是完成信号。
         info_out 非空时收集脚本执行期间打印的所有行（如调平的 Max deviation）。
+        等到之后还要等一次回读稳定（_settle_atc_readback）：流程常在换刀/校准后立刻读刀号或 TLO。
         """
         deadline = time.monotonic() + self.ATC_RESULT_WAIT_S
-        return self._wait_async_line(
-            deadline, re.compile(r"^Done ATC\b"),
+        done = self._wait_async_line(
+            deadline, self.ATC_DONE_LINE,
             f"等待 ATC 脚本完成超时：{self.ATC_RESULT_WAIT_S:.0f}s 内未收到 Done ATC 完成行",
             abort_pattern=self.ATC_ABORT_TEXT,
             info_out=info_out,
         )
+        self._settle_atc_readback()
+        return done
+
+    def _laser_atc_started(self, first: str, info: list[str]) -> str:
+        """换刀脚本的首行到手后的收尾：失败/中断行直接报错，Done ATC 直接收工，否则等到 Done ATC。"""
+        info.append(first)
+        # 首行本身是失败/中断行时等不到 Done ATC 了（_wait_async_line 命中即返回，没走这两项检查）
+        if self.ATC_ABORT_TEXT.match(first) or self.FAILURE_TEXT.match(first):
+            raise ProtocolError(f"设备返回错误：{first}")
+        if self.ATC_DONE_LINE.match(first):
+            return first
+        return self._wait_atc_done(info)
+
+    def _status_probe(self, timeout_ms: int) -> dict[str, Any] | None:
+        """持锁期间查一次状态（? 属逃生命令，忙时也应答）；超时返回 None。"""
+        self._tx(pack_frame(PTYPE_CTRL_SINGLE, CMD_STATUS.encode(), self._variant), f"指令 {CMD_STATUS}")
+        try:
+            result = self._request_text(time.monotonic() + timeout_ms / 1000, CMD_STATUS)
+        except ProtocolError as exc:
+            if str(exc).startswith(self.TIMEOUT_MESSAGE):
+                return None
+            raise
+        return result if isinstance(result, dict) else None
+
+    def _settle_atc_readback(self) -> None:
+        """Done ATC 之后等 ? 回读稳定再放行后面的指令 / 读状态。
+
+        换刀脚本的末尾常是 M493.2 改刀号，而真机 ? 里的刀号 / TLO 要在 ok 之后几十到一百多毫秒才刷新
+        （2026-12-19 A1SATC 实测 20~111ms）：紧跟的 status 会读到换刀前的旧值，流程里「换刀后刀号应为 T2」
+        时好时坏，对刀回差这类比较两次 TLO 的项还会拿旧值算出偏小的极差。这里隔 ATC_READBACK_GAP_S 读两次，
+        状态与刀号 / TLO 两次一致才算稳定；读不到（老固件 / 链路忙）就放过，回读不让换刀指令本身报错。
+        内置仿真器的状态即时生效，不必等。
+        """
+        if self.config.get("transport", "simulator") == "simulator":
+            return
+        deadline = time.monotonic() + self.ATC_READBACK_SETTLE_S
+        previous = self._status_probe(self.ATC_READBACK_PROBE_MS)
+        while previous is not None:
+            time.sleep(self.ATC_READBACK_GAP_S)
+            current = self._status_probe(self.ATC_READBACK_PROBE_MS)
+            if current is None or self._readback_signature(current) == self._readback_signature(previous):
+                return
+            previous = current
+            if time.monotonic() >= deadline:
+                return
+
+    @staticmethod
+    def _readback_signature(status: dict[str, Any]) -> tuple[Any, Any]:
+        """回读稳定判定看的字段：机器状态与刀号 / TLO（换刀脚本只改这些）。"""
+        return status.get("state"), status.get("tool")
+
+    def _fixed_command(self, operation: str, timeout: int) -> Any:
+        """FIXED_COMMANDS 直发；激光模式 / 测试模式位在真机 ? 回读里有零点几秒滞后，等回读跟上再返回。"""
+        result = self.request(self.FIXED_COMMANDS[operation], timeout_ms=timeout)
+        expected = self.LASER_READBACK.get(operation)
+        if expected:
+            self._settle_readback(
+                lambda: self.request(CMD_STATUS, timeout_ms=min(timeout, self.READBACK_PROBE_MS)),
+                expected, operation, timeout,
+            )
+        return result
+
+    def _settle_readback(self, read: Callable[[], dict[str, Any] | None], expected: list[tuple[str, Any]],
+                         what: str, timeout_ms: int) -> None:
+        """等 ? 回读与期望一致（真机状态串刷新滞后）：全部满足即返回。
+
+        该固件的状态里没有这个字段时无从等待，直接放过。超时抛错并带上最后读到的值：指令已应答 ok
+        却迟迟读不到，多半是设备没执行——别让流程后面的断言去读旧值、报一条看不懂的失败。
+        """
+        limit_s = min(timeout_ms, self.READBACK_SETTLE_MS) / 1000
+        deadline = time.monotonic() + limit_s
+        last: dict[str, Any] = {}
+        while True:
+            try:
+                status = read()
+            except ProtocolError as exc:
+                if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                    raise
+                status = None
+            if status is not None:
+                pending = []
+                last = {}
+                for path, want in expected:
+                    try:
+                        actual = resolve_path(status, path)
+                    except (KeyError, IndexError, TypeError):
+                        continue
+                    last[path] = actual
+                    if actual != want:
+                        pending.append(path)
+                if not pending:
+                    return
+            if time.monotonic() >= deadline:
+                raise ProtocolError(
+                    f"{what}：固件已应答，但 {limit_s:.1f}s 内状态回读没变成期望值"
+                    f"（期望 {dict(expected)}，最后读到 {last or '无'}）"
+                )
+            time.sleep(self.READBACK_POLL_S)
+
+    def _wait_laser_atc(self, info: list[str]) -> str | None:
+        """M321 之后固件有没有顺带排换刀脚本：排了就等到 Done ATC（返回该行），没排返回 None。
+
+        刀号不是 8888 时固件在 M321 里附带下发 M6T8888，ATCHandler 把换刀脚本排进队列后立即回 ok，
+        脚本由 on_main_loop 异步执行、结束才推 Done ATC（手动换刀机型实测 80s 左右，要等操作员按主按钮）。
+        M6T8888 以 NullStream 派发，ATC_START_MARKERS 那些起始行收不到；而且实机上脚本头几步（走位）
+        可能好几秒不出文本（2026-12-19 真机：1~3s 后才见第一行）。所以在 LASER_ATC_WATCH_S 里分片盯：
+        ① 等到文本行（脚本行 / 换刀提示）→ 已入队，等脚本跑完，输出并入 info（raw 带 include_info 时能看到
+        “Please install manual tool T8888…”原文）；
+        ② 一片安静就查一次状态：离开 Idle（Tool/Run）→ 换刀已经开始，同样等到 Done ATC；Alarm → 报错。
+        全程安静且 Idle 才算没排（刀号本来就是 8888，M6T 是空操作）。首行是 ALARM/中断行按设备错误抛出。
+        """
+        deadline = time.monotonic() + self.LASER_ATC_WATCH_S
+        while True:
+            slice_deadline = min(deadline, time.monotonic() + self.LASER_ATC_POLL_INTERVAL_S)
+            try:
+                # quiet：安静是正常结果（刀号已是 8888），不记超时错误日志
+                return self._laser_atc_started(
+                    self._wait_async_line(slice_deadline, self.LASER_ATC_ANY_LINE, self.TIMEOUT_MESSAGE, quiet=True),
+                    info,
+                )
+            except ProtocolError as exc:
+                if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                    raise
+            status = self._status_probe(self.LASER_ATC_PROBE_MS)
+            if status is not None:
+                state = str(status.get("state", "")).strip().upper()
+                spindle = status.get("spindle") if isinstance(status.get("spindle"), dict) else {}
+                spindle_on = float(spindle.get("current") or 0) > 50  # 主轴真在转时 Run 不算换刀走位
+                if state == "ALARM":
+                    raise ProtocolError(f"进入激光模式后设备进入 Alarm 状态（停机原因代码 {status.get('halt_reason')}）")
+                if state in self.BUSY_STATES and not spindle_on:
+                    return self._wait_atc_done(info)  # 离开 Idle：换刀脚本已经在跑，等它结束
+            if time.monotonic() >= deadline:
+                return None
+
+    def _laser_enter(self, timeout: int) -> str:
+        """进激光模式（M321）：刀号不是 T8888 时先标记成 T8888，免得固件自己发起换刀。
+
+        固件 Laser.cpp 的 M321 在非激光模式下附带下发 M6T8888：刀号已是 8888 → 空操作，M321 当即完成；
+        否则 ATCHandler 排一段换刀脚本异步执行——手动换刀机型会松刀、走到换刀位等操作员按主按钮（状态
+        Tool，实测 80s 左右），期间后续指令全打在换刀过程里，测试终止后机器还一直卡在 Tool 状态。
+        产测流程里激光模块是人工装好的（装刀项 M490.2 → 人工 → M490.1 夹紧），不需要固件再换一次刀，
+        所以这里下发前先查一次状态：不在激光模式且刀号不是 8888 → 先发 M493.2T8888。已在激光模式 /
+        刀号已是 8888 时 M321 不会再排脚本，返回后不必再观察异步换刀（_laser_tool_ready 跳过
+        _wait_laser_atc）。状态查不到（超时）就退回直发 M321，照常观察换刀输出。
+        """
+        tool_ready = False
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=min(timeout, self.LASER_PRECHECK_TIMEOUT_MS))
+            laser = status.get("laser") if isinstance(status, dict) else None
+            tool = status.get("tool") if isinstance(status, dict) else None
+        except ProtocolError as exc:
+            if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                raise
+            laser = tool = None
+        if isinstance(laser, dict) and isinstance(tool, dict) and "mode" in laser and "number" in tool:
+            if laser.get("mode"):
+                # 已在激光模式：固件的 M321 进模式分支不会执行，不用再发（省一次往返，也不依赖它是否应答）
+                log_comm("EVT", f"laser_enter：设备已在激光模式，不重复下发 M321（当前刀号 T{tool.get('number')}）")
+                return "ok"
+            elif tool.get("number") == 8888:
+                tool_ready = True
+            else:
+                self.request("M493.2T8888", timeout_ms=timeout)
+                log_comm(
+                    "EVT",
+                    f"laser_enter：刀号 T{tool.get('number')} 先标记为 T8888 再进激光模式（否则固件会自己发起换刀）",
+                )
+                tool_ready = True
+        self._laser_tool_ready = tool_ready
+        try:
+            result = self.request(self.FIXED_COMMANDS["laser_enter"], timeout_ms=timeout)
+        finally:
+            self._laser_tool_ready = False
+        self._settle_readback(
+            lambda: self.request(CMD_STATUS, timeout_ms=min(timeout, self.READBACK_PROBE_MS)),
+            [("laser.mode", 1)], "laser_enter", timeout,
+        )
+        return result
 
     def _wait_home_tail(self) -> None:
         """消费 $H / G28 的异步尾行 “G28 means goto clearance position on CARVERA”。
@@ -1896,6 +2137,11 @@ class CarveraProtocol(BaseProtocol):
             return ProtocolError(
                 f"{exc}：设备处于 Alarm/HALT 状态{detail}——该指令被固件忽略，先 $X 解锁（未回零时再 $H）"
             )
+        if upper == "HOME":
+            return ProtocolError(
+                f"{exc}：设备正在归零（状态 HOME）——归零完成前固件不会应答新指令，"
+                "请等待归零完成后重试"
+            )
         if upper in self.BUSY_STATES:
             return ProtocolError(
                 f"{exc}：设备忙，仍在执行该指令（状态 {state}）——固件要等它执行完才回 ok，"
@@ -1926,6 +2172,12 @@ class CarveraProtocol(BaseProtocol):
             ) from None
         state = str(status.get("state", "")).strip().upper()
         waited = max(1, int(time.monotonic() - self._unacked_since))
+        if state == "HOME":
+            log_comm("EVT", f"设备正在归零（状态 HOME，{waited} 秒），拦截新指令 {command} 不下发")
+            raise ProtocolError(
+                f"设备正在归零（状态 HOME，上次 {pending} 已执行 {waited} 秒），"
+                f"{command} 本次未下发；请等待归零完成，无需重复操作"
+            )
         if state in self.BUSY_STATES:
             log_comm("EVT", f"设备忙（状态 {state}），拦截新指令 {command} 不下发")
             raise ProtocolError(
@@ -1946,6 +2198,8 @@ class CarveraProtocol(BaseProtocol):
         except ProtocolError:
             return ""
         upper = state.upper()
+        if upper == "HOME":
+            return "设备正在归零（状态 HOME）：归零完成前不应答新指令，请等待归零完成"
         if upper in self.BUSY_STATES:
             return f"设备忙（状态 {state}）：固件在当前动作执行完之前不应答新帧，稍等再试"
         if upper == "ALARM":
@@ -2186,8 +2440,15 @@ class CarveraProtocol(BaseProtocol):
         if operation == "probe_pair":
             # 覆盖 FIXED_COMMANDS 的直发路径：要跨 ok 继续等配对结果行，见 _probe_pair
             return self._probe_pair(timeout)
+        if operation == "laser_enter":
+            # 覆盖 FIXED_COMMANDS 的直发路径：先把刀号标记成 T8888，固件才不会在 M321 里自己发起换刀
+            return self._laser_enter(timeout)
+        if operation == "home":
+            # $H 会等三轴回零跑完才回 ok，不能用通讯项默认 2s 超时；显式 timeout_ms 才覆盖
+            home_timeout = timeout if params.get("timeout_ms") not in (None, "") else max(timeout, self.HOME_TIMEOUT_MS)
+            return self.request(self.FIXED_COMMANDS["home"], timeout_ms=home_timeout)
         if operation in self.FIXED_COMMANDS:
-            return self.request(self.FIXED_COMMANDS[operation], timeout_ms=timeout)
+            return self._fixed_command(operation, timeout)
         if operation == "set_work_position":  # G10L20P0<axis><value>（菜单 X=0 / Set X，规约 2.4-8~16）
             return self.request(f"G10L20P0{self._axis(params)}{self._num(params, 'value')}", timeout_ms=timeout)
         if operation == "set_work_origin":  # G10L2P0X<x>Y<y>（Set work origin，规约 2.4-23）
@@ -2199,25 +2460,29 @@ class CarveraProtocol(BaseProtocol):
             if float(self._num(params, "distance")) == 0:
                 raise ProtocolError("jog 的 distance 不能为 0")
             return self.request(f"G91G0{self._axis(params)}{self._num(params, 'distance')}", timeout_ms=timeout)
-        if operation == "set_aux_mode":  # M331/M332(.1/.2/.3/.4)（自动集尘/外部输出/吹气/清理平台/静电清除，规约 2.4-18）
+        if operation == "set_aux_mode":  # M331/M332（A1S v0.0.13 辅助模式）
             feature = str(params.get("feature", "extout")).strip()
-            # 规约把外部输出也写成 M331/M332，但固件里 M331 是自动集尘、自动外部输出是 M331.3
-            # （SimpleShell.cpp）；.1/.2/.4 为规约里的吹气/清台面/静电清除，Carvera 固件 1.0.9 未实现
-            suffix = {"vacuum": "", "extout": ".3", "blow": ".1", "bed_clean": ".2", "esd": ".4"}.get(feature)
+            # A1S v0.0.13：.0 按机型区分（model 1=集尘，A1S/A1SATC=外部输出模式）；.1 自动吹气、
+            # .2 台面清理、.4 静电清除、.5 MQL、.6 MQL 预启动（仅 model 5/6）；旧固件 .3 已取消。
+            suffix = {"vacuum": "", "extout": "", "blow": ".1", "bed_clean": ".2",
+                      "esd": ".4", "mql": ".5", "mql_prestart": ".6"}.get(feature)
             if suffix is None:
-                raise ProtocolError("feature 仅支持 vacuum/extout/blow/bed_clean/esd")
+                raise ProtocolError("feature 仅支持 vacuum/extout/blow/bed_clean/esd/mql/mql_prestart")
             enabled = bool(params.get("enabled", True))
             return self.request(f"M33{1 if enabled else 2}{suffix}", timeout_ms=timeout)
-        if operation == "change_tool":  # M6T<n>（T0 探针、T8888 激光、T9999 3D 探针、T-1 卸刀，规约 2.4-19）
-            tool = int(params.get("tool", -999))
+        if operation in {"change_tool", "set_tool_number"}:
+            # M6T<n> 换刀 / M493.2T<n> 指定当前刀具号（规约 2.4-19）。两个操作的刀号口径相同：
+            # T0 探针、T8888 激光、T9999 探针模式（固件据此打开有线探针激光）、T-1 卸刀 / 标记空刀；
+            # 固件对这两个指令的刀号不做范围限制，0~1000 只是规约里普通刀号的范围
+            raw = params.get("tool")
+            try:
+                tool = -999 if isinstance(raw, bool) else int(raw)
+            except (TypeError, ValueError):
+                tool = -999  # 没填或不是整数：按越界报错
             if tool not in {-1, 8888, 9999} and not 0 <= tool <= 1000:
-                raise ProtocolError("tool 取值范围为 0~1000，或 8888（激光）/9999（3D 探针）/-1（卸刀）")
-            return self.request(f"M6T{tool}", timeout_ms=timeout)
-        if operation == "set_tool_number":  # M493.2T<n>（指定当前刀具号）
-            tool = int(params.get("tool", -1))
-            if not 0 <= tool <= 1000:
-                raise ProtocolError("tool 取值范围为 0~1000")
-            return self.request(f"M493.2T{tool}", timeout_ms=timeout)
+                raise ProtocolError("tool 取值范围为 0~1000，或 8888（激光）/9999（探针模式）/-1（卸刀）")
+            command = f"M6T{tool}" if operation == "change_tool" else f"M493.2T{tool}"
+            return self.request(command, timeout_ms=timeout)
         if operation == "set_laser_power":  # M325 S<n>（激光输出比率 10~100，规约 2.4-20）
             percent = int(params.get("percent", 100))
             if not 10 <= percent <= 100:
@@ -2235,6 +2500,11 @@ class CarveraProtocol(BaseProtocol):
             if not 20 <= percent <= 100:
                 raise ProtocolError("主轴风扇取值范围为 20~100（规约 M811）")
             return self.request(f"M811 S{percent}", timeout_ms=timeout)
+        if operation == "machine_fan_on":  # M871 S<n>（机舱风扇 0~100）
+            percent = int(params.get("percent", 100))
+            if not 0 <= percent <= 100:
+                raise ProtocolError("机舱风扇功率取值范围为 0~100（M871）")
+            return self.request(f"M871 S{percent}", timeout_ms=timeout)
         if operation == "vacuum_on":  # M801 S<n>（内置集尘/电源风扇 0~100）
             percent = int(params.get("percent", 100))
             if not 0 <= percent <= 100:
@@ -2705,13 +2975,27 @@ class CarveraProtocol(BaseProtocol):
         """$X 解锁：固件只在 HALT（Alarm）状态下应答 “[Caution: Unlocked]\\nok”，其余时候静默。
 
         所以先查状态：已锁定就发 $X 等应答；未锁定时 $X 是空操作，只发不等。
+        真机的 ? 回读有滞后（A1SATC 实测 0.1~2.5s）：刚解锁完状态里还是 Alarm，这时再发 $X 不会有应答，
+        等一小会儿没等到就再读一次状态——已经不是 Alarm 就当解锁成功，别干等到通讯超时。
         """
         state = self.request(CMD_STATUS, timeout_ms=timeout_ms).get("state")
         if state != "Alarm":
             self.send("$X")
             return "ok"
-        text = str(self.request("$X", timeout_ms=timeout_ms))
-        return "ok" if any(self.TERMINAL_OK.match(line.strip()) for line in text.splitlines()) else text
+        with self._io_guard():
+            self._tx(pack_frame(PTYPE_CTRL_MULTI, b"$X", self._variant), "指令 $X")
+            try:
+                self._wait_async_line(
+                    time.monotonic() + min(timeout_ms, self.UNLOCK_REPLY_WAIT_MS) / 1000,
+                    self.TERMINAL_OK, self.TIMEOUT_MESSAGE, quiet=True,
+                )
+            except ProtocolError as exc:
+                if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                    raise
+                if self.request(CMD_STATUS, timeout_ms=timeout_ms).get("state") != "Alarm":
+                    return "ok"
+                raise
+            return "ok"
 
     def _expect_frame(
         self, accepted: set[int], deadline: float, notes: list[str] | None = None,

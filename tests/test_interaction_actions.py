@@ -224,6 +224,11 @@ def test_compile_rejects_invalid_interaction_actions() -> None:
         ([{"type": "input", "message": "填数", "variable": "v", "max": True}], "actions[0].max 必须是十进制数值"),
         ([{"type": "input", "message": "填数", "variable": "v", "unit": 3}], "actions[0].unit 必须是文本"),
         ([{"type": "input", "message": "填数", "variable": "v", "send_data": 5}], "actions[0].send_data 必须是下发命令文本"),
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "boolean"}], "actions[0].input_mode 只能是 yes_no（是 / 否 按钮）或 number（数值输入框）"),
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": True}], "actions[0].input_mode 只能是 yes_no（是 / 否 按钮）或 number（数值输入框）"),
+        # 是 / 否 按钮只会提交 0 和 1：范围把其中一个挡在外面时点了就被拒，保存时直接报错
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "yes_no", "min": 1, "max": 65535}], "actions[0].min / max 需包含 0 和 1"),
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "yes_no", "max": 0.5}], "actions[0].min / max 需包含 0 和 1"),
     ]
     for actions, fragment in bad_cases:
         with pytest.raises(ScriptValidationError) as excinfo:
@@ -235,16 +240,18 @@ def test_compile_normalizes_optional_fields() -> None:
     """可选字段留空即去掉：执行端只认“键存在”，空串混进去会被当成真的限制。"""
     compiled = compile_script(v1_script([step("s1", "测试项", [
         {"type": "confirm", "message": "  看红灯  ", "timeout_ms": ""},
-        {"type": "input", "message": "填数", "variable": "v", "min": "", "max": None, "send_data": "   "},
+        {"type": "input", "message": "填数", "variable": "v", "min": "", "max": None, "send_data": "   ", "input_mode": "auto"},
         {"type": "input", "message": "填数", "variable": "v", "min": 0, "max": 100, "unit": "V", "send_data": "AT+CAL=${v}", "timeout_ms": 30000},
+        {"type": "input", "message": "可见？", "variable": "j", "min": 0, "max": 1, "input_mode": "yes_no"},
     ])]))
-    first, second, third = compiled["steps"][0]["actions"]
+    first, second, third, fourth = compiled["steps"][0]["actions"]
     assert first == {"type": "confirm", "message": "看红灯"}
-    assert second == {"type": "input", "message": "填数", "variable": "v"}
+    assert second == {"type": "input", "message": "填数", "variable": "v"}  # input_mode=auto 等于没写
     assert third == {
         "type": "input", "message": "填数", "variable": "v", "min": 0, "max": 100,
         "unit": "V", "send_data": "AT+CAL=${v}", "timeout_ms": 30000,
     }
+    assert fourth == {"type": "input", "message": "可见？", "variable": "j", "min": 0, "max": 1, "input_mode": "yes_no"}
 
 
 # ---------- 人工确认 ----------
@@ -401,6 +408,63 @@ def test_input_integer_is_sent_as_integer(admin: TestClient, monkeypatch) -> Non
     assert run["status"] == "PASS", run["items"][0]
     assert sent == ["AT+OFFSET=5\r\n"]
     assert run["items"][0]["prints"][0]["value"] == 5
+
+
+def test_input_yes_no_buttons_submit_zero_or_one(admin: TestClient) -> None:
+    """是 / 否 按钮：弹窗描述带 input_mode=yes_no（前端据此显示两个按钮）；点「是」提交 1、点「否」提交 0，
+    与员工手输 1 / 0 完全等价——后面的断言照常判断，是=通过、否=失败。"""
+    script_id = create_script(admin, v1_script([
+        step("laser", "探针激光目视", [
+            {"type": "input", "message": "探针前端激光点可见？", "variable": "judge_laser", "min": 0, "max": 1,
+             "input_mode": "yes_no"},
+            {"type": "assert", "actual": "${judge_laser}", "operator": "equals", "expected": 1},
+        ]),
+    ]))
+    yes = start_run(admin, script_id, "SN-INTER-YES1")
+    popup = wait_for_interaction(admin, yes["id"])["interactions"][0]
+    assert popup["kind"] == "input" and popup["input_mode"] == "yes_no"
+    assert respond(admin, yes["id"], popup, "input", 1).status_code == 200
+    run = wait_run_finished(admin, yes["id"])
+    assert run["status"] == "PASS", run["items"][0]
+    assert run["items"][0]["prints"] == [{"label": "judge_laser", "value": 1, "attempt": 1}]
+
+    no = start_run(admin, script_id, "SN-INTER-NO1")
+    popup = wait_for_interaction(admin, no["id"])["interactions"][0]
+    assert respond(admin, no["id"], popup, "input", 0).status_code == 200
+    run = wait_run_finished(admin, no["id"])
+    assert run["status"] == "FAIL"
+    assert run["items"][0]["status"] == "FAIL" and run["items"][0]["prints"][0]["value"] == 0
+
+
+def test_input_popup_passes_input_mode_through(admin: TestClient) -> None:
+    """弹窗形式原样透传：显式 number 强制输入框；没配置时为 null（前端按范围 / 单位 / 提示文字自动判断）；
+    确认弹窗不带这个字段。"""
+    script_id = create_script(admin, v1_script([
+        step("forced", "强制数值输入", [
+            {"type": "input", "message": "读数是 0.37 吗？", "variable": "meas", "min": 0, "max": 1, "input_mode": "number"},
+            {"type": "set", "variable": "done", "value": 1},
+        ]),
+        step("auto", "自动判断", [
+            {"type": "input", "message": "探针前端激光点可见？", "variable": "judge", "min": 0, "max": 1},
+            {"type": "set", "variable": "done", "value": 1},
+        ]),
+        step("confirm_step", "人工确认", [
+            {"type": "confirm", "message": "请确认"},
+            {"type": "set", "variable": "done", "value": 1},
+        ]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-MODE")
+    forced = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert forced["input_mode"] == "number"
+    assert respond(admin, run["id"], forced, "input", 0.37).status_code == 200
+    auto = next_popup(admin, run["id"], forced["id"])
+    assert auto["input_mode"] is None
+    assert respond(admin, run["id"], auto, "input", 1).status_code == 200
+    confirm = next_popup(admin, run["id"], auto["id"])
+    assert confirm["kind"] == "confirm" and "input_mode" not in confirm
+    assert respond(admin, run["id"], confirm, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"]
 
 
 # ---------- 终止、误操作与服务停止 ----------

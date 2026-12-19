@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 手动控制页：连接 Carvera 后下发点动、规约指令并查看机器状态；连接与状态/诊断轮询和设备诊断页共享
  *  （stores/carveraConnection），在两页之间切换不断开，离开两页或关闭标签页才释放连接。 */
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
 import { carveraOperations, carveraParamSpecs, haltReasonText, manualOpGroups } from "../lib/constants";
 import type { CarveraParamSpec } from "../lib/constants";
@@ -10,20 +10,110 @@ import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
 import { toast } from "../stores/toast";
 import CameraLiveView from "../components/CameraLiveView.vue";
+const CncModel = defineAsyncComponent(() => import("../components/CncModel3D.vue"));
 import {
   baudrate, baudrates, bootstrap, canConnect, connect, connectSimulator, disconnect, connBadge, connError,
   connection, connectionLabel, connected, connecting, displayModel, executeOp, isNotConnected, loadPorts,
   markDisconnected, portLabel, portMissing, ports, portsLoading, portsMessage, refreshAll, refreshStatus,
   saveSettings, scanDevices, scanMessage, scanning, selectedPort, selectedProduct, productOptions,
-  status, statusError, updatedAt, transport, transports, usbDevices, detectedPort, wifiHost, wifiPort, devices,
+  status, transport, transports, usbDevices, detectedPort, wifiHost, wifiPort, devices,
 } from "../stores/carveraConnection";
 
 // ---------- 页面本地状态：状态展示、点动、指令面板、执行日志、摄像头 ----------
 
 const CONNECT_API = "/api/manual/carvera";
 
-const rawOpen = ref(false);
-const jogDistance = ref("10");
+const JOG_STEPS = [0.1, 1, 5, 10];
+const jogDistance = ref(5);
+
+// ---------- 点动：方向即按钮位置。方向基准可切换：工作台（默认，箭头=工作台实际移动）/ 刀具（箭头=刀具相对工件，ISO 841）。
+// 工作台移动机型上固件 +X/+Y 是刀具相对方向，与工作台实际移动相反，故工作台基准下 X/Y 下发符号取反；Z/A 不受影响。 ----------
+const jogBusy = ref<string | null>(null);
+async function jog(axis: string, sign: 1 | -1) {
+  jogBusy.value = `${axis}${sign > 0 ? "+" : "-"}`;
+  try {
+    await execute("jog", { axis, distance: jogDistance.value * sign });
+  } finally {
+    jogBusy.value = null;
+  }
+}
+const jogFrame = ref<"table" | "tool">(localStorage.getItem("pilot.jogFrame") === "tool" ? "tool" : "table");
+function setJogFrame(frame: "table" | "tool") {
+  jogFrame.value = frame;
+  localStorage.setItem("pilot.jogFrame", frame);
+}
+type JogPad = { axis: "X" | "Y"; sign: 1 | -1 };
+const xyK = computed<1 | -1>(() => (jogFrame.value === "table" ? -1 : 1));
+const padUp = computed<JogPad>(() => ({ axis: "Y", sign: xyK.value }));
+const padRight = computed<JogPad>(() => ({ axis: "X", sign: xyK.value }));
+const padDown = computed<JogPad>(() => ({ axis: "Y", sign: xyK.value === 1 ? -1 : 1 }));
+const padLeft = computed<JogPad>(() => ({ axis: "X", sign: xyK.value === 1 ? -1 : 1 }));
+function padKey(pad: JogPad): string {
+  return `${pad.axis}${pad.sign > 0 ? "+" : "-"}`;
+}
+function padLabel(pad: JogPad): string {
+  return `${pad.axis}${pad.sign > 0 ? "+" : "−"}`;
+}
+/** 按钮小字：描述该箭头方向上实际移动的部件（工作台基准=工作台，刀具基准=刀具） */
+function padEffect(dir: "后" | "前" | "左" | "右"): string {
+  const part = jogFrame.value === "table" ? "工作台" : "刀具";
+  if (dir === "后") return jogFrame.value === "table" ? "工作台向后" : "刀具远离操作者";
+  if (dir === "前") return jogFrame.value === "table" ? "工作台向前" : "刀具靠近操作者";
+  return `${part}向${dir}`;
+}
+const mposX = computed(() => Number(status.value?.mpos?.[0] ?? 0));
+const mposY = computed(() => Number(status.value?.mpos?.[1] ?? 0));
+const mposZ = computed(() => Number(status.value?.mpos?.[2] ?? 0));
+const mposA = computed(() => Number(status.value?.mpos?.[3] ?? 0));
+// 位置示意映射（仅用于俯视图/Z 条显示，不参与运动控制；行程按 A1S 标称值，超出贴边显示）
+// 俯视图原点在左下角 (8,64)：X+ 向右、Y+ 向上（远离操作者），与点动盘方向一致
+const JOG_VIEW = { x: 240, y: 180, z: 80 };
+function clamp01(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+const topDotX = computed(() => 8 + clamp01(mposX.value / JOG_VIEW.x) * 56);
+const topDotY = computed(() => 64 - clamp01(mposY.value / JOG_VIEW.y) * 56);
+const zBarY = computed(() => 4 + clamp01(-mposZ.value / JOG_VIEW.z) * 30);
+/** 统一 DRO 行：机械 + 工作双坐标、全轴（X/Y/Z/A/B），点动卡与状态卡共用同一行形式 */
+const AXIS_META = [
+  { axis: "X", color: "var(--fail)", note: "mm · 正向右" },
+  { axis: "Y", color: "var(--pass)", note: "mm · 正向后（远离操作者）" },
+  { axis: "Z", color: "var(--running)", note: "mm · 正向上（抬刀）" },
+  { axis: "A", color: "var(--accent)", note: "deg · 旋转轴" },
+  { axis: "B", color: "var(--warning)", note: "deg · 旋转轴 · 仅显示" },
+] as const;
+const axisRows = computed(() =>
+  AXIS_META.map((meta, index) => ({
+    ...meta,
+    mpos: Number(status.value?.mpos?.[index] ?? 0),
+    wpos: Number(status.value?.wpos?.[index] ?? 0),
+  })),
+);
+/** 连接方式行右侧说明：随分段选择切换 */
+const transportHint = computed(() => {
+  if (transport.value === "usb") return "USB 直连（VID 303A / PID 4002，WinUSB）：插上即可，不需要 COM 口";
+  if (transport.value === "serial") return "串口 COM 口：自动识别 MakeraZ1，也可手动指定";
+  return "WiFi / TCP：按设备 IP + 端口连接，扫描自动填充";
+});
+/** 运动与复位快捷指令：行卡徽标 glyph + 语义色 */
+const QUICK_META: Record<string, { glyph: string; color: string }> = {
+  home: { glyph: "⌂", color: "var(--primary)" },
+  unlock: { glyph: "⚿", color: "var(--warning)" },
+  hold: { glyph: "‖", color: "var(--warning)" },
+  resume_hold: { glyph: "▶", color: "var(--pass)" },
+  suspend: { glyph: "‖", color: "var(--warning)" },
+  resume: { glyph: "▶", color: "var(--pass)" },
+  abort: { glyph: "■", color: "var(--fail)" },
+};
+/** 指令分组徽标：与导航 glyph 同一套符号语言 */
+function groupGlyph(title: string): string {
+  if (title.includes("状态")) return "▤";
+  if (title.includes("加工")) return "▶";
+  if (title.includes("运动")) return "✛";
+  if (title.includes("主轴") || title.includes("激光")) return "⚡";
+  if (title.includes("文件")) return "▣";
+  return "⌘";
+}
 const activeTab = ref(manualOpGroups[0].title);
 const filter = ref("");
 const logCollapsed = ref(false);
@@ -32,9 +122,6 @@ const execLog = ref("");
 const cameraOpen = ref(false);
 const results = reactive<Record<string, { text: string; kind: string }>>({});
 const paramValues = reactive<Record<string, Record<string, any>>>({});
-
-const stateClass = computed(() => (status.value?.state === "Alarm" ? "fail" : status.value?.state === "Run" ? "run" : "idle"));
-const progress = computed(() => Math.max(0, Math.min(100, Number(status.value?.progress?.percent ?? 0))));
 
 function axisNumber(value: unknown): string {
   return Number(value ?? 0).toFixed(3);
@@ -166,9 +253,10 @@ async function execute(op: string, params?: Record<string, any>): Promise<boolea
   }
   const message = outcome.message || "未知错误";
   const disconnected = message.startsWith("连接已断开");
-  results[op] = { text: disconnected ? "连接已断开" : `失败：${message}`, kind: "error" };
-  appendLog(`${label} ${formatParams(finalParams)}\n→ ${disconnected ? "连接已断开，指令未执行" : `失败：${message}`}`, "error");
-  toast(disconnected ? message : `${label} 失败：${message}`, "error");
+  const busyHint = !disconnected && /^(设备正在归零|设备忙)/.test(message);
+  results[op] = { text: disconnected ? "连接已断开" : busyHint ? message : `失败：${message}`, kind: busyHint ? "pending" : "error" };
+  appendLog(`${label} ${formatParams(finalParams)}\n→ ${disconnected ? "连接已断开，指令未执行" : busyHint ? message : `失败：${message}`}`, "error");
+  toast(disconnected ? message : busyHint ? message : `${label} 失败：${message}`, disconnected || !busyHint ? "error" : "");
   return false;
 }
 
@@ -374,180 +462,286 @@ onUnmounted(() => {
 
 <template>
   <div>
-    <div class="page-toolbar">
-      <div>
-        <h2>Carvera 手动控制</h2>
-        <p>选择串口、USB 或 WiFi 连接设备后才能下发指令；连接与「设备诊断」页共享（互切不用重连），离开两页或断开即释放连接。</p>
-      </div>
-      <div class="toolbar-actions">
-        <span class="badge" :class="connBadge.className">{{ connBadge.text }}</span>
-        <button class="btn btn-ghost" :disabled="!connected" @click="refreshAll">刷新状态</button>
-        <button class="btn btn-danger manual-estop" :disabled="!connected" @click="execute('estop', {})">急停</button>
-      </div>
-    </div>
-
-    <div class="manual-layout">
-      <div class="manual-left">
-        <article class="card manual-connect-card">
+    <div class="manual-grid">
+      <article class="card span2 manual-connect-card">
           <div class="card-header">
             <div><span class="eyebrow">CONNECTION</span><h2>设备连接</h2></div>
             <span class="badge" :class="connBadge.className">{{ connBadge.text }}</span>
+            <span class="sp" />
+            <button class="btn btn-ghost btn-small" :disabled="!connected" @click="refreshAll">刷新状态</button>
+            <button class="btn btn-danger btn-small manual-estop" :disabled="!connected" @click="execute('estop', {})">急停</button>
           </div>
 
           <div class="manual-connect">
             <template v-if="!connected">
-              <label class="manual-product-field">产品
-                <select v-model="selectedProduct" :disabled="connecting" aria-label="连接的产品型号" @change="saveSettings">
-                  <option value="">未指定产品</option>
-                  <option v-if="selectedProduct && !productOptions.includes(selectedProduct)" :value="selectedProduct">
-                    {{ selectedProduct }}（不在产品主数据里）
-                  </option>
-                  <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
-                </select>
-                <small>按产品索引：选了产品，连接后页面会显示该产品型号</small>
-              </label>
-              <div class="manual-segment" role="tablist" aria-label="连接方式">
-                <button
-                  v-for="[value, label] in transports"
-                  :key="value"
-                  type="button"
-                  role="tab"
-                  class="manual-segment-item"
-                  :class="{ active: transport === value }"
-                  :aria-selected="transport === value"
-                  :disabled="connecting"
-                  @click="transport = value"
-                >{{ label }}</button>
-              </div>
-
-              <div v-if="transport === 'usb'" class="manual-connect-fields">
-                <p class="manual-connect-hint">
-                  连接整机的 MakeraZ1 (USB) 接口（VID 303A / PID 4002，WinUSB）：插上 USB 即可，不需要 COM 口；
-                  设备管理器 → 通用串行总线设备 应出现 MakeraZ1 (USB)。
-                </p>
-              </div>
-              <div v-else-if="transport === 'serial'" class="manual-connect-fields">
-                <label>串口
-                  <span class="manual-port-pick">
-                    <select v-model="selectedPort" :disabled="connecting">
-                      <option value="">自动识别 MakeraZ1{{ detectedPort ? `（${detectedPort}）` : "" }}</option>
-                      <option v-if="portMissing" :value="selectedPort">{{ selectedPort }}（本次未检测到）</option>
-                      <option v-for="item in ports" :key="item.device" :value="item.device">{{ portLabel(item) }}{{ item.device === detectedPort ? "（MakeraZ1）" : "" }}</option>
-                    </select>
-                    <button type="button" class="btn btn-small btn-secondary" :disabled="portsLoading || connecting" @click="loadPorts">刷新</button>
-                  </span>
-                </label>
-                <p v-if="transport === 'serial'" class="manual-connect-hint">
-                  <template v-if="detectedPort">已识别 MakeraZ1：{{ detectedPort }}（选「自动识别」即可，换 USB 口也不用改）</template>
-                  <template v-else-if="usbDevices.length">
-                    检测到 {{ usbDevices.map((item) => item.name).join("、") }}，但它不是串口（WinUSB/厂商自定义）——
-                    请切到上方的「USB」直连，或在设备管理器「端口 (COM 和 LPT)」下确认是否有 COM 口
-                  </template>
-                  <template v-else>未识别到 MakeraZ1：请确认 USB 已插好（整机可切到上方的「USB」直连），或在下拉里手动选择串口</template>
-                </p>
-                <label>波特率
-                  <select v-model.number="baudrate" :disabled="connecting">
-                    <option v-for="rate in baudrates" :key="rate" :value="rate">{{ rate }}</option>
+              <div class="dro-row">
+                <span class="dro-ax" style="color: var(--accent); border-color: var(--accent)">产</span>
+                <span class="dro-cell grow"><i>产品型号</i>
+                  <select v-model="selectedProduct" class="dro-ctl" :disabled="connecting" aria-label="连接的产品型号" @change="saveSettings">
+                    <option value="">未指定产品</option>
+                    <option v-if="selectedProduct && !productOptions.includes(selectedProduct)" :value="selectedProduct">
+                      {{ selectedProduct }}（不在产品主数据里）
+                    </option>
+                    <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
                   </select>
-                </label>
+                </span>
+                <span class="dro-sub">按产品索引：选了产品，连接后页面会显示该产品型号</span>
+              </div>
+              <div class="dro-row">
+                <span class="dro-ax" style="color: var(--primary); border-color: var(--primary)">接</span>
+                <span class="dro-cell grow"><i>连接方式</i>
+                  <span class="jog-seg" role="tablist" aria-label="连接方式">
+                    <button
+                      v-for="[value, label] in transports"
+                      :key="value"
+                      type="button"
+                      role="tab"
+                      :class="{ on: transport === value }"
+                      :aria-selected="transport === value"
+                      :disabled="connecting"
+                      @click="transport = value"
+                    >{{ label }}</button>
+                  </span>
+                </span>
+                <span class="dro-sub">{{ transportHint }}</span>
               </div>
 
-              <div v-else-if="transport === 'tcp'" class="manual-connect-fields">
-                <label>设备 IP
-                  <span class="manual-port-pick">
-                    <input v-model="wifiHost" class="input" list="carvera-wifi-devices" placeholder="扫描选择或直接填写" spellcheck="false" :disabled="connecting">
+              <template v-if="transport === 'serial'">
+                <div class="dro-row">
+                  <span class="dro-ax" style="color: var(--running); border-color: var(--running)">口</span>
+                  <span class="dro-cell grow"><i>串口</i>
+                    <span class="dro-pick">
+                      <select v-model="selectedPort" class="dro-ctl" :disabled="connecting">
+                        <option value="">自动识别 MakeraZ1{{ detectedPort ? `（${detectedPort}）` : "" }}</option>
+                        <option v-if="portMissing" :value="selectedPort">{{ selectedPort }}（本次未检测到）</option>
+                        <option v-for="item in ports" :key="item.device" :value="item.device">{{ portLabel(item) }}{{ item.device === detectedPort ? "（MakeraZ1）" : "" }}</option>
+                      </select>
+                      <button type="button" class="btn btn-small btn-secondary" :disabled="portsLoading || connecting" @click="loadPorts">刷新</button>
+                    </span>
+                  </span>
+                  <span class="dro-sub">
+                    <template v-if="detectedPort">已识别 MakeraZ1：{{ detectedPort }}（选「自动识别」即可，换 USB 口也不用改）</template>
+                    <template v-else-if="usbDevices.length">检测到 {{ usbDevices.map((item) => item.name).join("、") }}，但它不是串口（WinUSB/厂商自定义）——请切「USB」直连，或在设备管理器「端口 (COM 和 LPT)」下确认 COM 口</template>
+                    <template v-else>未识别到 MakeraZ1：确认 USB 已插好（可切「USB」直连），或手动选择串口</template>
+                  </span>
+                </div>
+                <div class="dro-row">
+                  <span class="dro-ax" style="color: var(--pass); border-color: var(--pass)">波</span>
+                  <span class="dro-cell grow"><i>波特率</i>
+                    <select v-model.number="baudrate" class="dro-ctl" :disabled="connecting">
+                      <option v-for="rate in baudrates" :key="rate" :value="rate">{{ rate }}</option>
+                    </select>
+                  </span>
+                  <span class="dro-sub">MakeraZ1 默认 115200</span>
+                </div>
+              </template>
+
+              <div v-else-if="transport === 'tcp'" class="dro-row">
+                <span class="dro-ax" style="color: var(--running); border-color: var(--running)">网</span>
+                <span class="dro-cell grow"><i>设备 IP / TCP 端口</i>
+                  <span class="dro-pick">
+                    <input v-model="wifiHost" class="dro-ctl" list="carvera-wifi-devices" placeholder="扫描选择或直接填写" spellcheck="false" :disabled="connecting">
+                    <input v-model.number="wifiPort" class="dro-ctl port" type="number" min="1" max="65535" :disabled="connecting" aria-label="TCP 端口">
                     <button type="button" class="btn btn-small btn-secondary" :disabled="scanning || connecting" @click="scanDevices">{{ scanning ? "扫描中…" : "扫描" }}</button>
                   </span>
-                </label>
-                <label>TCP 端口
-                  <input v-model.number="wifiPort" class="input" type="number" min="1" max="65535" :disabled="connecting">
-                </label>
+                </span>
+                <span class="dro-sub">WiFi 通道：扫描局域网内的 Makera 设备后自动填充 IP</span>
                 <datalist id="carvera-wifi-devices">
                   <option v-for="device in devices" :key="device.ip" :value="device.ip">{{ device.name }}{{ device.busy ? "（忙）" : "" }}</option>
                 </datalist>
               </div>
 
-              <p v-if="connError" class="manual-connect-error">{{ connError }}</p>
-              <p v-if="scanMessage" class="manual-connect-hint">{{ scanMessage }}</p>
-              <p v-if="portsMessage && transport === 'serial'" class="manual-connect-hint">{{ portsMessage }}</p>
+              <div v-if="connError" class="dro-row tint-fail">
+                <span class="dro-ax" style="color: var(--fail); border-color: var(--fail)">⚠</span>
+                <span class="dro-sub wide">{{ connError }}</span>
+              </div>
+              <div v-if="scanMessage" class="dro-row tint-run">
+                <span class="dro-ax" style="color: var(--running); border-color: var(--running)">⌁</span>
+                <span class="dro-sub wide">{{ scanMessage }}</span>
+              </div>
+              <div v-if="portsMessage && transport === 'serial'" class="dro-row tint-run">
+                <span class="dro-ax" style="color: var(--running); border-color: var(--running)">⌁</span>
+                <span class="dro-sub wide">{{ portsMessage }}</span>
+              </div>
 
-              <div class="manual-connect-actions">
-                <button type="button" class="btn btn-primary" :disabled="!canConnect" @click="onConnect">{{ connecting ? "连接中…" : "连接" }}</button>
-                <button type="button" class="text-button" :disabled="connecting" @click="onConnectSimulator">使用内置仿真（无需设备）</button>
+              <div class="dro-row">
+                <span class="dro-ax" style="color: var(--pass); border-color: var(--pass)">▶</span>
+                <span class="dro-sub">连接整机的 MakeraZ1 接口后下发指令；无设备时可用内置仿真验证流程</span>
+                <span class="dro-acts">
+                  <button type="button" class="btn btn-primary btn-small" :disabled="!canConnect" @click="onConnect">{{ connecting ? "连接中…" : "连接" }}</button>
+                  <button type="button" class="btn btn-secondary btn-small" :disabled="connecting" @click="onConnectSimulator">内置仿真</button>
+                </span>
               </div>
             </template>
 
             <template v-else>
-              <p class="manual-connect-summary"><strong>{{ connectionLabel }}<template v-if="displayModel"> · 产品 {{ displayModel }}</template></strong><small v-if="connection.connected_at"> · 连接于 {{ formatTime(connection.connected_at) }}</small></p>
-              <p class="manual-connect-hint">断开或离开本页后释放连接。</p>
-              <div class="manual-connect-actions">
-                <button type="button" class="btn btn-secondary" @click="onDisconnect">断开</button>
+              <div class="dro-row">
+                <span class="dro-ax" style="color: var(--pass); border-color: var(--pass)">✓</span>
+                <span class="dro-cell grow"><i>当前连接</i><b class="dro-val link-val">{{ connectionLabel }}<template v-if="displayModel"> · {{ displayModel }}</template></b></span>
+                <span class="dro-sub">{{ connection.connected_at ? `连接于 ${formatTime(connection.connected_at)} · 断开或离开本页后释放` : "断开或离开本页后释放连接" }}</span>
+                <span class="dro-acts">
+                  <button type="button" class="btn btn-secondary btn-small" @click="onDisconnect">断开</button>
+                </span>
               </div>
             </template>
           </div>
-        </article>
+      </article>
 
-        <article class="card manual-control-card">
+      <!-- 点动控制：右手定则说明 + XY 方向盘（中心俯视刀位）+ Z 升降柱 + 四轴 DRO -->
+      <article class="card span2 manual-jog-card">
+        <div class="card-header jog-head">
+          <div><span class="eyebrow">JOG</span><h2>点动控制 · 右手定则</h2></div>
+          <span class="jog-head-sub">{{ jogFrame === "table" ? "箭头 = 工作台实际移动方向" : "箭头 = 刀具相对工件方向" }}</span>
+          <span class="jog-head-sp" />
+          <div class="jog-seg" role="group" aria-label="点动方向基准">
+            <button type="button" :class="{ on: jogFrame === 'table' }" title="箭头按工作台实际移动标定（工作台移动机型）" @click="setJogFrame('table')">工作台</button>
+            <button type="button" :class="{ on: jogFrame === 'tool' }" title="箭头按刀具相对工件方向标定（ISO 841）" @click="setJogFrame('tool')">刀具</button>
+          </div>
+          <span class="jog-step-label">步距</span>
+          <div class="jog-seg" role="group" aria-label="点动步距">
+            <button
+              v-for="s in JOG_STEPS"
+              :key="s"
+              type="button"
+              :class="{ on: jogDistance === s }"
+              :disabled="!connected"
+              @click="jogDistance = s"
+            >{{ s }} mm</button>
+          </div>
+        </div>
+        <div class="jog-wrap">
+          <div class="jog-controls">
+          <div class="jog-rule">
+            <svg width="176" height="132" viewBox="0 0 176 132" aria-hidden="true">
+              <!-- 俯视 XY：从 Z+ 往下看，X+ 右、Y+ 上（远离操作者），Z+ 指出纸面 -->
+              <text x="14" y="24" fill="var(--text-2)" font-size="9" font-weight="700">俯视 XY</text>
+              <rect x="14" y="32" width="64" height="64" rx="4" fill="none" stroke="var(--border)" />
+              <line x1="46" y1="34" x2="46" y2="94" stroke="var(--border)" stroke-dasharray="2 3" />
+              <line x1="16" y1="64" x2="76" y2="64" stroke="var(--border)" stroke-dasharray="2 3" />
+              <line x1="14" y1="96" x2="68" y2="96" stroke="var(--fail)" stroke-width="1.6" />
+              <polygon points="76,96 67,92.5 67,99.5" fill="var(--fail)" />
+              <text x="58" y="90" fill="var(--fail)" font-size="8.5" font-weight="700">X+</text>
+              <line x1="14" y1="96" x2="14" y2="42" stroke="var(--pass)" stroke-width="1.6" />
+              <polygon points="14,34 10.5,43 17.5,43" fill="var(--pass)" />
+              <text x="18" y="42" fill="var(--pass)" font-size="8.5" font-weight="700">Y+</text>
+              <circle cx="14" cy="96" r="2.2" fill="var(--text-3)" />
+              <text x="46" y="106" fill="var(--text-4)" font-size="7" text-anchor="middle">操作者</text>
+              <!-- 正视 XZ：从操作者往机床看，X+ 右、Z+ 上，Y+ 指入纸面 -->
+              <text x="104" y="24" fill="var(--text-2)" font-size="9" font-weight="700">正视 XZ</text>
+              <rect x="104" y="32" width="64" height="64" rx="4" fill="none" stroke="var(--border)" />
+              <line x1="136" y1="34" x2="136" y2="94" stroke="var(--border)" stroke-dasharray="2 3" />
+              <line x1="106" y1="64" x2="166" y2="64" stroke="var(--border)" stroke-dasharray="2 3" />
+              <line x1="104" y1="96" x2="158" y2="96" stroke="var(--fail)" stroke-width="1.6" />
+              <polygon points="166,96 157,92.5 157,99.5" fill="var(--fail)" />
+              <text x="148" y="90" fill="var(--fail)" font-size="8.5" font-weight="700">X+</text>
+              <line x1="104" y1="96" x2="104" y2="42" stroke="var(--running)" stroke-width="1.6" />
+              <polygon points="104,34 100.5,43 107.5,43" fill="var(--running)" />
+              <text x="108" y="42" fill="var(--running)" font-size="8.5" font-weight="700">Z+</text>
+              <circle cx="104" cy="96" r="2.2" fill="var(--text-3)" />
+              <text x="136" y="106" fill="var(--text-4)" font-size="7" text-anchor="middle">操作者</text>
+              <!-- 垂直纸面轴的图例：⊙ 指出纸面 / ⊗ 指入纸面 -->
+              <circle cx="18" cy="118" r="4.5" fill="none" stroke="var(--running)" stroke-width="1.4" />
+              <circle cx="18" cy="118" r="1.6" fill="var(--running)" />
+              <text x="26" y="121" fill="var(--running)" font-size="7.5">Z+ 出纸面·抬刀</text>
+              <circle cx="100" cy="118" r="4.5" fill="none" stroke="var(--pass)" stroke-width="1.4" />
+              <line x1="97" y1="115" x2="103" y2="121" stroke="var(--pass)" stroke-width="1.2" />
+              <line x1="103" y1="115" x2="97" y2="121" stroke="var(--pass)" stroke-width="1.2" />
+              <text x="108" y="121" fill="var(--pass)" font-size="7.5">Y+ 入纸面·远离</text>
+            </svg>
+            <p class="jog-rule-text">右手直角坐标系（ISO 841）：拇指 X · 食指 Y · 中指 Z，两两垂直。<br>X+ 向右；Y+ 远离操作者（机床内侧＝「后」）；Z+ 抬刀离开工件。正向＝增大刀具与工件的距离。示意图与俯视图恒为刀具系。</p>
+          </div>
+
+          <div class="jog-pad">
+            <span />
+            <button type="button" class="jog-btn" :class="{ busy: jogBusy === padKey(padUp) }" :disabled="!connected || jogBusy !== null" :title="`${padLabel(padUp)} · ${padEffect('后')}`" @click="jog(padUp.axis, padUp.sign)">
+              <b style="color: var(--pass)">↑</b><span>{{ padLabel(padUp) }} 后</span><small>{{ padEffect("后") }}</small>
+            </button>
+            <span />
+            <button type="button" class="jog-btn" :class="{ busy: jogBusy === padKey(padLeft) }" :disabled="!connected || jogBusy !== null" :title="`${padLabel(padLeft)} · ${padEffect('左')}`" @click="jog(padLeft.axis, padLeft.sign)">
+              <b style="color: var(--fail)">←</b><span>{{ padLabel(padLeft) }} 左</span><small>{{ padEffect("左") }}</small>
+            </button>
+            <div class="jog-top" :title="`俯视 XY · 刀具相对工件位置 · 原点在左下，X+ 右、Y+ 上${jogFrame === 'table' ? '（与工作台移动反向）' : ''} · 亮点为当前刀位（按标称行程示意映射）`">
+              <svg width="36" height="36" viewBox="0 0 72 72" aria-hidden="true">
+                <rect x="3" y="3" width="66" height="66" rx="6" fill="none" stroke="var(--border)" />
+                <line x1="36" y1="6" x2="36" y2="66" stroke="var(--border)" stroke-dasharray="2 3" />
+                <line x1="6" y1="36" x2="66" y2="36" stroke="var(--border)" stroke-dasharray="2 3" />
+                <line x1="8" y1="64" x2="59" y2="64" stroke="var(--fail)" stroke-width="1.4" />
+                <polygon points="64,64 56,61 56,67" fill="var(--fail)" />
+                <text x="48" y="60" fill="var(--fail)" font-size="8" font-weight="700">X+</text>
+                <line x1="8" y1="64" x2="8" y2="13" stroke="var(--pass)" stroke-width="1.4" />
+                <polygon points="8,8 5,16 11,16" fill="var(--pass)" />
+                <text x="12" y="14" fill="var(--pass)" font-size="8" font-weight="700">Y+</text>
+                <circle cx="8" cy="64" r="2" fill="var(--text-3)" />
+                <circle :cx="topDotX" :cy="topDotY" r="4.5" fill="var(--primary)" opacity=".25" />
+                <circle :cx="topDotX" :cy="topDotY" r="2.6" fill="var(--primary)" />
+              </svg>
+              <small>{{ jogFrame === "table" ? "俯视 · 刀具相对" : "俯视 · 下为操作者" }}</small>
+            </div>
+            <button type="button" class="jog-btn" :class="{ busy: jogBusy === padKey(padRight) }" :disabled="!connected || jogBusy !== null" :title="`${padLabel(padRight)} · ${padEffect('右')}`" @click="jog(padRight.axis, padRight.sign)">
+              <b style="color: var(--fail)">→</b><span>{{ padLabel(padRight) }} 右</span><small>{{ padEffect("右") }}</small>
+            </button>
+            <span />
+            <button type="button" class="jog-btn" :class="{ busy: jogBusy === padKey(padDown) }" :disabled="!connected || jogBusy !== null" :title="`${padLabel(padDown)} · ${padEffect('前')}`" @click="jog(padDown.axis, padDown.sign)">
+              <b style="color: var(--pass)">↓</b><span>{{ padLabel(padDown) }} 前</span><small>{{ padEffect("前") }}</small>
+            </button>
+            <span />
+          </div>
+
+          <div class="jog-z">
+            <button type="button" class="jog-btn" :class="{ busy: jogBusy === 'Z+' }" :disabled="!connected || jogBusy !== null" title="Z+ · 抬刀离开工件（右手定则）" @click="jog('Z', 1)">
+              <b style="color: var(--running)">↑</b><span>Z+ 上</span><small>抬刀离开工件</small>
+            </button>
+            <div class="jog-zbar" title="Z 行程 -80 ~ 0 mm · 亮点为当前高度（示意映射）">
+              <svg width="14" height="30" viewBox="0 0 16 38" aria-hidden="true">
+                <line x1="8" y1="4" x2="8" y2="34" stroke="var(--border-strong)" stroke-width="2" />
+                <circle cx="8" :cy="zBarY" r="3.2" fill="var(--running)" />
+              </svg>
+            </div>
+            <button type="button" class="jog-btn" :class="{ busy: jogBusy === 'Z-' }" :disabled="!connected || jogBusy !== null" title="Z− · 趋近工件（右手定则）" @click="jog('Z', -1)">
+              <b style="color: var(--running)">↓</b><span>Z− 下</span><small>趋近工件</small>
+            </button>
+          </div>
+
+          <!-- 等距小 CNC 模型：随点动实时运动，刀尖轴矢量 + 投影虚线动态展示坐标系 -->
+          <CncModel class="jog-model" :x="mposX" :y="mposY" :z="mposZ" :a="mposA" :busy="jogBusy" :frame="jogFrame" />
+          </div>
+
+          <!-- 机器坐标：点动盘下方一排五轴紧凑卡，机械/工作双坐标 -->
+          <div class="jog-dro">
+            <div v-for="row in axisRows" :key="row.axis" class="dro-tile">
+              <div class="tile-head">
+                <span class="dro-ax" :style="{ color: row.color, borderColor: row.color }">{{ row.axis }}</span>
+                <span class="tile-note">{{ row.note }}</span>
+                <span v-if="row.axis === 'A'" class="dro-jog">
+                  <button type="button" :class="{ busy: jogBusy === 'A-' }" :disabled="!connected || jogBusy !== null" title="A 负向点动" @click="jog('A', -1)">−</button>
+                  <button type="button" :class="{ busy: jogBusy === 'A+' }" :disabled="!connected || jogBusy !== null" title="A 正向点动" @click="jog('A', 1)">＋</button>
+                </span>
+              </div>
+              <span class="dro-cell tile-cell"><i>机械</i><b class="mono dro-val">{{ axisNumber(row.mpos) }}</b></span>
+              <span class="dro-cell work tile-cell"><i>工作</i><b class="mono dro-val">{{ axisNumber(row.wpos) }}</b></span>
+            </div>
+            <p class="jog-note">机械 / 工作坐标 mm（A/B 为 deg）· 右手笛卡尔系（刀具相对工件）：X+ 右 / Y+ 后（远离操作者）/ Z+ 上（抬刀），随状态轮询刷新；俯视图与 Z 标尺按标称行程（X 240 · Y 180 · Z 80）示意映射，超限由设备软限位保护。<template v-if="jogFrame === 'table'"><br>当前为工作台基准：箭头＝工作台实际移动，固件 X/Y 与工作台反向（故 X+/Y+ 键位于左/前）；DRO 与俯视图仍显示刀具相对坐标。</template></p>
+          </div>
+        </div>
+      </article>
+
+      <div class="manual-aux span2">
+        <article class="card manual-motion-card">
           <div class="card-header">
-            <div><span class="eyebrow">CONTROL &amp; STATUS</span><h2>点动与机器状态</h2></div>
-            <span class="manual-updated">{{ updatedAt }}</span>
-          </div>
-
-          <div class="manual-status">
-            <p v-if="!connected" class="empty-row manual-disconnected">设备未连接：请先在上方选择连接方式（串口 / USB / WiFi）并点击「连接」，连接后才能点动和下发指令。</p>
-            <p v-else-if="statusError" class="empty-row">{{ statusError }}</p>
-            <template v-else-if="status">
-              <div class="manual-state-hero" :class="stateClass">
-                <strong>{{ status.state || "—" }}</strong>
-                <div class="manual-progress"><i :style="{ width: `${progress}%` }" /></div>
-                <small>加工进度 {{ progress }}% · 第 {{ status.progress?.line ?? 0 }} 行 · 预计剩余 {{ status.progress?.remaining_s ?? 0 }} s</small>
-              </div>
-              <table class="manual-coords">
-                <thead><tr><th>轴</th><th>机械坐标</th><th>工作坐标</th></tr></thead>
-                <tbody>
-                  <tr v-for="(axis, index) in ['X', 'Y', 'Z', 'A', 'B']" :key="axis">
-                    <td>{{ axis }}</td><td>{{ axisNumber(status.mpos?.[index]) }}</td><td>{{ axisNumber(status.wpos?.[index]) }}</td>
-                  </tr>
-                </tbody>
-              </table>
-              <div class="manual-chips">
-                <span>刀具 <strong>T{{ status.tool?.number ?? "—" }}</strong></span>
-                <span>主轴 <strong>{{ status.spindle?.current ?? 0 }} rpm</strong> · {{ status.spindle?.override ?? 100 }}%</span>
-                <span>进给倍率 <strong>{{ status.feed?.override ?? 100 }}%</strong></span>
-                <span>激光 <strong>{{ status.laser?.mode ? (status.laser?.on ? "输出中" : "模式开") : "关" }}</strong></span>
-                <span>探针电压 <strong>{{ status.probe_voltage ?? "—" }} V</strong></span>
-              </div>
-              <details class="manual-raw" :open="rawOpen" @toggle="rawOpen = ($event.target as HTMLDetailsElement).open">
-                <summary class="text-button">原始状态 JSON</summary>
-                <pre class="code-view">{{ JSON.stringify(status, null, 2) }}</pre>
-              </details>
-            </template>
-            <p v-else class="empty-row">尚未查询：点击“刷新状态”或执行任意指令后自动更新。</p>
-          </div>
-
-          <div class="manual-jog-divider">
-            <span>点动</span>
-            <div class="manual-jog-step">
-              <label for="manual-jog-distance">步长</label>
-              <select id="manual-jog-distance" v-model="jogDistance" :disabled="!connected">
-                <option>0.1</option><option>1</option><option>10</option><option>50</option>
-              </select>
-            </div>
-          </div>
-          <div class="manual-jog">
-            <div v-for="axis in ['X', 'Y', 'Z', 'A']" :key="axis" class="jog-axis">
-              <span class="jog-axis-name">{{ axis }}</span>
-              <button class="btn btn-secondary" :disabled="!connected" :title="`${axis} 负向点动`" @click="execute('jog', { axis, distance: Number(jogDistance) * -1 })">−</button>
-              <button class="btn btn-secondary" :disabled="!connected" :title="`${axis} 正向点动`" @click="execute('jog', { axis, distance: Number(jogDistance) })">＋</button>
-            </div>
+            <div><span class="eyebrow">MOTION</span><h2>运动与复位</h2></div>
           </div>
           <div class="manual-quick">
-            <button v-for="[op, label] in quickOps" :key="op" class="btn btn-small btn-secondary" :disabled="!connected" @click="execute(op, {})">{{ label }}</button>
+            <div v-for="[op, label] in quickOps" :key="op" class="dro-row">
+              <span class="dro-ax" :style="{ color: QUICK_META[op].color, borderColor: QUICK_META[op].color }">{{ QUICK_META[op].glyph }}</span>
+              <span class="dro-cell grow left"><i>快捷指令</i><b class="dro-val cmd-val">{{ label }}</b></span>
+              <span class="dro-acts">
+                <button type="button" class="btn btn-small btn-secondary" :disabled="!connected" @click="execute(op, {})">执行</button>
+              </span>
+            </div>
           </div>
+          <p class="manual-motion-hint">归零后机床坐标回到 (0, 0, 0)；Hold 暂停进给但保持使能，「停止加工」会解除使能，恢复前请先确认刀具位置。</p>
         </article>
-      </div>
 
-      <div class="manual-side">
         <article class="card manual-camera-card">
           <div class="card-header">
             <div><span class="eyebrow">CAMERA</span><h2>摄像头实时画面</h2></div>
@@ -556,36 +750,43 @@ onUnmounted(() => {
             </button>
           </div>
           <div class="manual-camera-fields">
-            <label>设备 IP
-              <span class="manual-port-pick">
-                <input v-model="wifiHost" class="input" list="camera-wifi-devices" placeholder="扫描选择或直接填写" spellcheck="false">
-                <button type="button" class="btn btn-small btn-secondary" :disabled="scanning" @click="scanDevices">{{ scanning ? "扫描中…" : "扫描" }}</button>
+            <div class="dro-row">
+              <span class="dro-ax" style="color: var(--running); border-color: var(--running)">网</span>
+              <span class="dro-cell grow"><i>设备 IP</i>
+                <span class="dro-pick">
+                  <input v-model="wifiHost" class="dro-ctl" list="camera-wifi-devices" placeholder="扫描选择或直接填写" spellcheck="false">
+                  <button type="button" class="btn btn-small btn-secondary" :disabled="scanning" @click="scanDevices">{{ scanning ? "扫描中…" : "扫描" }}</button>
+                </span>
               </span>
-            </label>
+              <span class="dro-sub">与连接表单共用 IP，扫描结果同样填充</span>
+            </div>
+            <div v-if="cameraOpen" class="dro-row block">
+              <CameraLiveView :host="wifiHost" />
+            </div>
           </div>
           <datalist id="camera-wifi-devices">
             <option v-for="device in devices" :key="device.ip" :value="device.ip">{{ device.name }}{{ device.busy ? "（忙）" : "" }}</option>
           </datalist>
-          <CameraLiveView v-if="cameraOpen" :host="wifiHost" />
-          <p class="manual-camera-hint">摄像头画面走设备 WiFi 通道（ws://IP:82），与串口/TCP 控制连接互不影响；设备 IP 与连接表单共用，扫描结果同样填充。</p>
+          <p class="manual-camera-hint">摄像头画面走设备 WiFi 通道（ws://IP:82），与串口/TCP 控制连接互不影响。</p>
         </article>
+      </div>
 
-        <article class="card manual-command-card">
+      <article class="card span2 manual-command-card">
           <div class="card-header">
             <div><span class="eyebrow">COMMANDS</span><h2>指令操作</h2></div>
             <input v-model="filter" class="manual-filter input" placeholder="搜索指令：主轴 / spindle …" spellcheck="false">
           </div>
           <p v-if="!connected" class="manual-lock-note">未连接设备：指令不可执行，请先在左侧连接。</p>
 
-          <div class="manual-send">
-            <div class="manual-send-head">
-              <strong>下发指令</strong>
-              <small>按 Carvera 下位机收包格式解析：0x8668 + 长度 + 报文类型 + 数据 + CRC16 + 帧尾</small>
-            </div>
-            <div class="manual-send-tabs">
-              <button type="button" :class="{ active: sendMode === 'text' }" @click="sendMode = 'text'">文本指令</button>
-              <button type="button" :class="{ active: sendMode === 'hex' }" @click="sendMode = 'hex'">HEX 帧</button>
-              <button v-if="sendInput" type="button" class="manual-send-clear" @click="clearSendInput">清空</button>
+          <div class="manual-send dro-block">
+            <div class="send-head">
+              <span class="dro-ax" style="color: var(--accent); border-color: var(--accent)">帧</span>
+              <span class="dro-cell grow left"><i>下发指令</i><b class="dro-val cmd-val">文本自动组帧 / HEX 帧解析</b></span>
+              <span class="jog-seg" role="group" aria-label="下发格式">
+                <button type="button" :class="{ on: sendMode === 'text' }" @click="sendMode = 'text'">文本指令</button>
+                <button type="button" :class="{ on: sendMode === 'hex' }" @click="sendMode = 'hex'">HEX 帧</button>
+              </span>
+              <button v-if="sendInput" type="button" class="btn btn-ghost btn-small" @click="clearSendInput">清空</button>
             </div>
             <textarea
               v-if="sendMode === 'text'"
@@ -615,52 +816,56 @@ onUnmounted(() => {
                 {{ sendBusy ? "下发中…" : "下发" }}
               </button>
               <small v-if="!connected">未连接：预览仍可用，下发需先连接设备</small>
+              <small class="send-frame-note">收包格式：0x8668 + 长度 + 报文类型 + 数据 + CRC16 + 帧尾</small>
             </div>
             <pre v-if="sendResult" class="manual-send-result" :class="sendResult.kind">{{ sendResult.text }}</pre>
           </div>
 
-          <div class="manual-tabs">
+          <div class="manual-tabs jog-seg wrap" role="tablist" aria-label="指令分类">
             <button
               v-for="group in manualOpGroups"
               :key="group.title"
-              class="manual-tab"
-              :class="{ active: !filter.trim() && group.title === activeTab }"
+              type="button"
+              role="tab"
+              :class="{ on: !filter.trim() && group.title === activeTab }"
+              :aria-selected="!filter.trim() && group.title === activeTab"
               @click="activeTab = group.title; filter = ''"
-            >{{ group.title }}<small>{{ group.ops.length }}</small></button>
+            ><span class="ic">{{ groupGlyph(group.title) }}</span>{{ group.title }}<small>{{ group.ops.length }}</small></button>
           </div>
           <div class="manual-commands" :class="{ locked: !connected }">
             <section v-for="group in groups" :key="group.title" class="manual-group">
-              <h3>{{ group.title }}</h3>
-              <div v-for="op in group.ops" :key="op" class="manual-command">
-                <div class="manual-command-main">
-                  <span class="manual-command-label" :title="op">{{ carveraOperations[op] || op }}</span>
-                  <span class="manual-command-fields">
-                    <label v-for="spec in carveraParamSpecs[op] || []" :key="spec.key">
-                      {{ spec.label }}
-                      <select v-if="spec.options" :value="paramValue(op, spec)" :disabled="!connected" @change="onParamInput(op, spec, $event)">
-                        <option v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</option>
-                      </select>
-                      <select v-else-if="spec.bool" :value="paramValue(op, spec)" :disabled="!connected" @change="onParamInput(op, spec, $event)">
-                        <option value="true">是</option><option value="false">否</option>
-                      </select>
-                      <span v-else-if="spec.localPicker" class="local-pick-wrap">
-                        <input :type="spec.number ? 'number' : 'text'" step="any" :value="paramValue(op, spec)" :disabled="!connected" @input="onParamInput(op, spec, $event)">
-                        <button type="button" class="btn btn-small btn-secondary local-pick-btn" :disabled="!connected" @click="openPicker(op, spec)">浏览…</button>
-                      </span>
-                      <input
-                        v-else
-                        :type="spec.number ? 'number' : 'text'"
-                        step="any"
-                        :list="spec.picker ? 'carvera-file-options' : undefined"
-                        :value="paramValue(op, spec)"
-                        :disabled="!connected"
-                        @focus="connected && spec.picker && loadCarveraFileOptions(spec.picker, paramValue(op, spec))"
-                        @input="onParamInput(op, spec, $event)"
-                      >
-                    </label>
-                  </span>
+              <h3><span class="ic">{{ groupGlyph(group.title) }}</span>{{ group.title }}</h3>
+              <div v-for="op in group.ops" :key="op" class="dro-row cmd-row">
+                <span class="dro-ax" style="color: var(--primary); border-color: var(--primary)">{{ groupGlyph(group.title) }}</span>
+                <span class="dro-cell grow left cmd-label" :title="op"><i>指令</i><b class="dro-val cmd-val">{{ carveraOperations[op] || op }}</b></span>
+                <span class="manual-command-fields">
+                  <label v-for="spec in carveraParamSpecs[op] || []" :key="spec.key">
+                    {{ spec.label }}
+                    <select v-if="spec.options" :value="paramValue(op, spec)" :disabled="!connected" @change="onParamInput(op, spec, $event)">
+                      <option v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</option>
+                    </select>
+                    <select v-else-if="spec.bool" :value="paramValue(op, spec)" :disabled="!connected" @change="onParamInput(op, spec, $event)">
+                      <option value="true">是</option><option value="false">否</option>
+                    </select>
+                    <span v-else-if="spec.localPicker" class="local-pick-wrap">
+                      <input :type="spec.number ? 'number' : 'text'" step="any" :value="paramValue(op, spec)" :disabled="!connected" @input="onParamInput(op, spec, $event)">
+                      <button type="button" class="btn btn-small btn-secondary local-pick-btn" :disabled="!connected" @click="openPicker(op, spec)">浏览…</button>
+                    </span>
+                    <input
+                      v-else
+                      :type="spec.number ? 'number' : 'text'"
+                      step="any"
+                      :list="spec.picker ? 'carvera-file-options' : undefined"
+                      :value="paramValue(op, spec)"
+                      :disabled="!connected"
+                      @focus="connected && spec.picker && loadCarveraFileOptions(spec.picker, paramValue(op, spec))"
+                      @input="onParamInput(op, spec, $event)"
+                    >
+                  </label>
+                </span>
+                <span class="dro-acts">
                   <button class="btn btn-small btn-secondary" :disabled="!connected" @click="execute(op)">执行</button>
-                </div>
+                </span>
                 <div v-if="results[op]" class="manual-command-result" :class="results[op].kind">{{ results[op].text }}</div>
               </div>
             </section>
@@ -668,7 +873,7 @@ onUnmounted(() => {
           </div>
         </article>
 
-        <article class="card manual-log-card">
+        <article class="card span2 manual-log-card">
           <div class="card-header">
             <div><span class="eyebrow">LOG</span><h2>执行日志</h2></div>
             <div class="manual-log-actions">
@@ -679,142 +884,140 @@ onUnmounted(() => {
           </div>
           <pre v-show="!logCollapsed" class="manual-log">{{ execLog }}</pre>
         </article>
-      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-/* 双栏布局：左列设备连接卡（常驻）+ 设备状态/点动控制卡（sticky），右列指令面板 + 执行日志（右侧更宽，指令行不那么挤） */
-.manual-layout { display: grid; grid-template-columns: minmax(300px, 4fr) minmax(0, 8fr); gap: 16px; align-items: start; }
-.manual-left { display: flex; flex-direction: column; gap: 16px; align-self: stretch; min-width: 0; }
-.manual-control-card { position: sticky; top: calc(var(--topbar-h) + 16px); }
-.manual-updated { color: var(--text-3); font-size: 11.5px; }
+/* 两列网格：连接 / 点动 / 指令 / 日志整行通栏，机器状态与（运动复位 + 摄像头）并排 */
+.manual-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+.manual-grid > * { min-width: 0; }
+.span2 { grid-column: 1 / -1; }
+.manual-aux { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; min-width: 0; align-items: start; }
 
-/* 设备连接卡：串口/WiFi 分段选择 + 参数 + 连接/断开 */
-.manual-connect { display: flex; flex-direction: column; gap: 12px; padding: 12px 18px 16px; }
-.manual-segment { display: inline-flex; align-self: flex-start; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
-.manual-segment-item { padding: 6px 18px; border-radius: 7px; color: var(--text-2); font-size: 12.5px; font-weight: 600; transition: background .12s, color .12s; }
-.manual-segment-item:disabled { opacity: .5; cursor: not-allowed; }
-.manual-segment-item.active { background: var(--surface); color: var(--primary-strong); box-shadow: 0 1px 4px rgba(0, 0, 0, .18); }
-.manual-connect-fields { display: flex; flex-wrap: wrap; gap: 10px; }
-.manual-connect-fields label { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 150px; color: var(--text-3); font-size: 10.5px; }
-.manual-connect-fields select, .manual-connect-fields input { min-width: 0; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 12.5px; }
-.manual-port-pick { display: flex; flex: 1; gap: 6px; align-items: center; }
-.manual-port-pick select, .manual-port-pick input { flex: 1; }
-.manual-connect-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
-.manual-connect-error { margin: 0; padding: 7px 10px; border-radius: 6px; background: var(--fail-soft); color: var(--fail); font-size: 12px; word-break: break-all; }
-.manual-connect-hint { margin: 0; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
-/* 摄像头实时画面卡片：设备 IP 一行排开（标签在左，输入与扫描在右），画面区域由 CameraLiveView 自带 */
-.manual-camera-fields label { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 12px; }
-.manual-camera-fields input { min-width: 0; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 12.5px; }
-.manual-camera-hint { margin: 8px 0 0; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
-/* 产品索引字段：占满一行，下拉风格与其他连接字段一致 */
-.manual-product-field { display: grid; gap: 4px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
-.manual-product-field select { height: 34px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); padding: 0 10px; font-size: 13px; }
-.manual-product-field small { font-weight: 400; color: var(--text-3); font-size: 11px; }
-.manual-connect-summary { margin: 0; font-size: 13.5px; word-break: break-all; }
-.manual-connect-summary small { color: var(--text-3); font-size: 11.5px; }
+/* 统一行卡语言：与坐标 DRO 同形式 —— 徽标 + 标签/值 + 说明 + 右侧动作 */
+.manual-connect { display: flex; flex-direction: column; gap: 6px; padding: 12px 18px 16px; }
+select.dro-ctl { cursor: pointer; }
+.cmd-val { font-size: 12.5px; font-weight: 600; font-family: inherit; overflow-wrap: anywhere; }
+.link-val { font-size: 13px; overflow-wrap: anywhere; }
+.send-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.send-frame-note { margin-left: auto; color: var(--text-4); font-size: 10px; }
+.manual-camera-fields { display: flex; flex-direction: column; gap: 6px; padding: 12px 18px 0; }
+.manual-camera-hint { margin: 8px 18px 14px; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
 .text-button:disabled { color: var(--text-3); cursor: not-allowed; text-decoration: none; }
-.manual-disconnected { line-height: 1.7; }
 
 /* 未连接：指令面板整体变暗，提示行说明原因 */
 .manual-lock-note { margin: 0; padding: 8px 18px; background: var(--pending-soft); color: var(--pending); font-size: 12px; }
 /* 下发指令：文本自动组帧 / HEX 帧解析（只解析不需要连接，下发需要已连接） */
-.manual-send { margin: 12px 18px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--input-bg); }
-.manual-send-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
-.manual-send-head strong { font-size: 12.5px; }
-.manual-send-head small { color: var(--text-3); font-size: 10.5px; }
-.manual-send-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; }
-.manual-send-tabs button { padding: 4px 9px; border: 1px solid var(--border); border-radius: 5px; background: transparent; color: var(--text-3); font-size: 11px; cursor: pointer; }
-.manual-send-tabs button.active { color: var(--primary-strong); border-color: var(--primary); background: var(--primary-soft); }
-.manual-send-tabs .manual-send-clear { margin-left: auto; }
-.manual-send-tabs .manual-send-clear:hover { color: var(--fail); border-color: var(--fail); }
-.manual-send-input { width: 100%; margin-top: 7px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 12px; line-height: 1.5; resize: vertical; outline: none; }
+.manual-send-input { width: 100%; margin-top: 7px; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 12px; line-height: 1.5; resize: vertical; outline: none; }
 .manual-send-input:focus { border-color: var(--primary); }
-.manual-send-preview { margin-top: 6px; padding: 6px 8px; border-radius: 5px; font-size: 10.5px; line-height: 1.6; }
+.manual-send-preview { margin-top: 6px; padding: 6px 8px; border-radius: 6px; font-size: 10.5px; line-height: 1.6; }
 .manual-send-preview.ok { color: var(--pass); background: var(--pass-soft); }
 .manual-send-preview.error { color: var(--fail); background: var(--fail-soft); }
 .manual-send-preview strong { display: block; font-weight: 600; }
 .manual-send-frame { display: block; margin-top: 3px; color: var(--text-2); font-size: 10px; word-break: break-all; }
-.manual-send-actions { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
+.manual-send-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 7px; }
 .manual-send-actions small { color: var(--text-3); font-size: 10px; }
-.manual-send-result { margin: 7px 0 0; padding: 6px 8px; border-radius: 5px; font: 10.5px/1.6 var(--mono); white-space: pre-wrap; word-break: break-all; }
+.manual-send-result { margin: 7px 0 0; padding: 6px 8px; border-radius: 6px; font: 10.5px/1.6 var(--mono); white-space: pre-wrap; word-break: break-all; }
 .manual-send-result.ok { color: var(--pass); background: var(--pass-soft); }
 .manual-send-result.error { color: var(--fail); background: var(--fail-soft); }
 .manual-send-result.pending { color: var(--running); background: var(--running-soft); }
 .manual-commands.locked { opacity: .6; }
 
-/* 设备状态主显区：大字状态 + 进度条 + 坐标表 + 状态芯片 */
-.manual-status { padding: 14px 18px 0; }
-.manual-state-hero { padding: 14px; border-radius: var(--radius); background: var(--surface-2); border: 1px solid var(--border); text-align: center; }
-.manual-state-hero strong { font-size: 20px; letter-spacing: 1px; }
-.manual-state-hero.run strong { color: var(--running); }
-.manual-state-hero.fail strong { color: var(--fail); }
-.manual-progress { height: 6px; margin: 10px 0 8px; background: var(--surface-3); border-radius: 3px; overflow: hidden; }
-.manual-progress i { display: block; height: 100%; background: var(--grad-primary); transition: width .3s; }
-.manual-state-hero small { color: var(--text-2); font-size: 11.5px; }
-.manual-coords { width: 100%; margin-top: 12px; border-collapse: collapse; font-size: 12.5px; }
-.manual-coords th { padding: 6px 8px; background: var(--surface-2); color: var(--text-2); font-size: 11px; text-align: right; }
-.manual-coords th:first-child, .manual-coords td:first-child { text-align: left; }
-.manual-coords td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: right; font-family: var(--mono); }
-.manual-chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
-.manual-chips span { padding: 5px 9px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; font-size: 11.5px; color: var(--text-2); }
-.manual-raw { margin-top: 10px; }
-.manual-raw .code-view { max-height: 240px; margin-top: 6px; }
-
-/* 点动控制：分隔标题 + 步距选择 + 四轴按钮 + 快捷指令 */
-.manual-jog-divider { display: flex; align-items: center; justify-content: space-between; margin: 16px 18px 10px; padding-top: 14px; border-top: 1px solid var(--border); }
-.manual-jog-divider > span { font-size: 13px; font-weight: 700; }
-.manual-jog-step { display: flex; align-items: center; gap: 7px; }
-.manual-jog-step label { color: var(--text-3); font-size: 11.5px; }
-.manual-jog-step select { padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 12.5px; }
-.manual-jog-step select:disabled { opacity: .5; cursor: not-allowed; }
-.manual-jog { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 0 18px; }
-.jog-axis { display: flex; align-items: center; gap: 8px; }
-.jog-axis-name { width: 20px; font-weight: 800; font-family: var(--mono); }
-.jog-axis .btn { flex: 1; }
-.manual-quick { display: flex; flex-wrap: wrap; gap: 7px; padding: 14px 18px 18px; }
+/* 点动控制卡：头部步距分段 + 右手定则说明 / XY 方向盘 / Z 升降柱，坐标五轴卡置于其下 */
+.jog-head { flex-wrap: wrap; row-gap: 8px; }
+.jog-head-sub { color: var(--text-3); font-size: 11.5px; }
+.jog-head-sp { flex: 1; }
+.jog-step-label { color: var(--text-3); font-size: 11.5px; }
+.jog-seg { display: inline-flex; padding: 2px; background: var(--surface-3); border: 1px solid var(--border); border-radius: 8px; }
+.jog-seg button { padding: 3px 10px; border-radius: 6px; color: var(--text-3); font-size: 12px; transition: background .12s, color .12s; }
+.jog-seg button.on { background: var(--surface); color: var(--text); font-weight: 700; box-shadow: 0 1px 2px rgba(0, 0, 0, .18); }
+.jog-seg button:disabled { opacity: .5; cursor: not-allowed; }
+.jog-wrap { padding: 14px 18px 18px; }
+.jog-controls { display: flex; gap: 18px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; }
+.jog-model { flex: 1 1 240px; max-width: 340px; min-width: 230px; }
+.jog-rule { flex: 0 0 180px; }
+.jog-rule-text { margin: 6px 0 0; color: var(--text-3); font-size: 10.5px; line-height: 1.7; }
+.jog-pad { display: grid; grid-template-columns: repeat(3, 72px); grid-auto-rows: 48px; gap: 5px; }
+.jog-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); cursor: pointer; padding: 3px 4px; color: var(--text); font-family: inherit; transition: border-color .12s, background .12s, transform .06s; }
+.jog-btn b { font-size: 13px; line-height: 1.1; }
+.jog-btn span { font-size: 11px; font-weight: 600; }
+.jog-btn small { font-size: 8.5px; color: var(--text-3); }
+.jog-btn:hover:not(:disabled) { border-color: var(--primary-border); background: var(--primary-soft); }
+.jog-btn:active:not(:disabled) { transform: translateY(1px); }
+.jog-btn:disabled { opacity: .45; cursor: not-allowed; }
+.jog-btn.busy { border-color: var(--primary); background: var(--primary-soft); box-shadow: 0 0 0 1px var(--primary-border); }
+.jog-top { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0; border: 1px dashed var(--border-strong); border-radius: 8px; background: var(--surface); }
+.jog-top small { font-size: 8.5px; color: var(--text-4); }
+.jog-z { display: flex; flex-direction: column; gap: 5px; width: 72px; }
+.jog-z .jog-btn { height: 48px; flex: none; }
+.jog-zbar { height: 32px; flex: none; display: flex; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+/* 机器坐标：点动盘下方一排五轴紧凑卡（窄屏自动折行） */
+.jog-dro { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; margin-top: 12px; }
+.dro-tile { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
+.tile-head { display: flex; align-items: center; gap: 6px; }
+.tile-note { flex: 1; min-width: 0; color: var(--text-3); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.tile-head .dro-jog { margin-left: 0; }
+.tile-head .dro-jog button { width: 24px; height: 22px; font-size: 12px; }
+.tile-cell { flex-direction: row; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; }
+.tile-cell .dro-val { font-size: 14px; }
+.jog-note { grid-column: 1 / -1; margin: 2px 0 0; color: var(--text-4); font-size: 10.5px; line-height: 1.6; }
+.manual-quick { display: flex; flex-direction: column; gap: 6px; padding: 12px 18px 6px; }
+.manual-motion-hint { margin: 0; padding: 4px 18px 16px; color: var(--text-3); font-size: 11px; line-height: 1.7; }
 .manual-estop { font-weight: 800; letter-spacing: 2px; }
 
-/* 右列指令面板：分类页签（均分铺满整行，不留缺口）+ 指令条目（字段 + 执行结果） */
-.manual-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+/* 指令面板：分类分段（与点动步距同款）+ 指令行卡（徽标 + 名称 + 参数 + 执行 + 结果） */
 .manual-command-card { min-width: 0; }
 .manual-filter { max-width: 240px; }
-.manual-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 18px 0; }
-.manual-tab { flex: 1 1 auto; padding: 6px 10px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-2); font-size: 12px; text-align: center; white-space: nowrap; transition: background .12s, border-color .12s; }
-.manual-tab small { margin-left: 5px; color: var(--text-3); }
-.manual-tab.active { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary-strong); font-weight: 700; }
-.manual-commands { padding: 12px 18px 18px; max-height: 640px; overflow-y: auto; }
-.manual-group h3 { margin: 10px 0 8px; font-size: 12.5px; color: var(--text-2); }
-.manual-command { margin-bottom: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--input-bg); transition: border-color .15s; }
-.manual-command:hover { border-color: var(--border-strong); }
-.manual-command-main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; }
-.manual-command-label { flex: none; width: min(150px, 100%); font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
+.jog-seg.wrap { display: flex; flex-wrap: wrap; margin: 12px 18px 0; }
+.jog-seg button { display: inline-flex; align-items: center; gap: 5px; }
+.jog-seg .ic { font-size: 12px; line-height: 1; }
+.jog-seg button small { color: var(--text-4); font-size: 10px; }
+.jog-seg button.on small { color: var(--text-3); }
+.manual-commands { padding: 10px 18px 18px; max-height: 640px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.manual-group h3 { display: flex; align-items: center; gap: 6px; margin: 10px 0 8px; font-size: 12.5px; color: var(--text-2); }
+.manual-group h3 .ic { color: var(--primary); }
+.cmd-row { align-items: flex-start; }
+.cmd-label { flex: 0 1 190px; min-width: 140px; }
 .manual-command-fields { flex: 1 1 220px; min-width: 0; display: flex; flex-wrap: wrap; gap: 8px; }
 .manual-command-fields label { display: flex; flex-direction: column; gap: 3px; color: var(--text-3); font-size: 10.5px; min-width: min(110px, 100%); flex: 1 1 110px; }
 .manual-command-fields input, .manual-command-fields select { padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 12px; }
 .manual-command-fields input:disabled, .manual-command-fields select:disabled { opacity: .6; cursor: not-allowed; }
-.manual-command-result { margin-top: 6px; padding: 5px 8px; border-radius: 6px; font: 11px/1.5 var(--mono); word-break: break-all; }
+.manual-command-result { flex-basis: 100%; margin-top: 2px; padding: 5px 8px; border-radius: 6px; font: 11px/1.5 var(--mono); word-break: break-all; }
 .manual-command-result.ok { background: var(--pass-soft); color: var(--pass); }
 .manual-command-result.error { background: var(--fail-soft); color: var(--fail); }
 .manual-command-result.pending { background: var(--running-soft); color: var(--running); }
 
-/* 执行日志：等宽字体滚动区 */
+/* 执行日志：与行卡同语言的等宽滚动区 */
 .manual-log-actions { display: flex; flex-wrap: wrap; gap: 8px 14px; }
-.manual-log { margin: 0; padding: 14px 18px; max-height: 300px; overflow: auto; font: 11.5px/1.65 var(--mono); color: var(--text-2); white-space: pre-wrap; word-break: break-all; }
+.manual-log { margin: 12px 18px 16px; padding: 10px 12px; max-height: 300px; overflow: auto; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); font: 11.5px/1.65 var(--mono); color: var(--text-2); white-space: pre-wrap; word-break: break-all; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+.manual-commands::-webkit-scrollbar, .manual-log::-webkit-scrollbar { width: 8px; height: 8px; }
+.manual-commands::-webkit-scrollbar-thumb, .manual-log::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 4px; }
+.manual-commands::-webkit-scrollbar-thumb:hover, .manual-log::-webkit-scrollbar-thumb:hover { background: var(--primary-border); }
+.manual-commands::-webkit-scrollbar-track, .manual-log::-webkit-scrollbar-track { background: transparent; }
 
-/* 窄屏：单栏堆叠 */
+/* 窄屏：单栏堆叠；点动盘方向盘按可用宽度伸缩 */
 @media (max-width: 1100px) {
-  .manual-layout { grid-template-columns: 1fr; }
-  .manual-control-card { position: static; }
+  .manual-grid { grid-template-columns: 1fr; }
+  .manual-aux { grid-template-columns: 1fr; }
+  .jog-dro { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 760px) {
-  .manual-command-label { width: auto; flex: 1 1 100%; }
-  .manual-camera-fields label { flex-wrap: wrap; }
+  .cmd-label { flex-basis: 100%; min-width: 0; }
+  .dro-cell.grow { flex-basis: 100%; }
+  .dro-acts { margin-left: 0; }
+  .jog-pad { grid-template-columns: repeat(3, minmax(64px, 1fr)); }
+  .jog-rule { flex: 1 1 100%; }
+  .jog-model { flex: 1 1 100%; max-width: 420px; }
+  .jog-z { width: auto; flex-direction: row; align-items: center; }
+  .jog-z .jog-btn { flex: 1; }
+  .jog-zbar { width: 40px; height: 16px; }
+  .jog-zbar svg { width: 38px; height: 16px; transform: rotate(-90deg); }
+  .jog-dro { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dro-cell { min-width: 70px; }
+  .dro-sub { flex-basis: 100%; min-width: 0; order: 6; }
 }
-@media (max-width: 520px) {
-  .manual-jog { grid-template-columns: 1fr; }
-  .manual-segment { flex-wrap: wrap; }
+@media (max-width: 480px) {
+  .jog-dro { grid-template-columns: 1fr; }
 }
 </style>

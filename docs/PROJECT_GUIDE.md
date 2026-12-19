@@ -1026,8 +1026,8 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | 文件传输 | `download`/`upload` 后设备不发 0xB0：先 0xB1（MD5）↔ 0xB2（摘要）握手，数据帧序号从 1 开始，下载帧长由设备决定（串口 128 / WiFi 8192）；传输出错后设备盲等 1 秒 | 按该握手实现；上位机出错时发 0xB5 取消帧并等待 1 秒再放下一条指令 |
 | UDP 发现广播 | 4 个字段（名称,IP,TCP端口,busy），没有运行状态 | 4/5 字段都接受 |
 | WiFi TCP | 客户端 10 秒无通讯即被设备断开 | 空闲超过 8 秒后的下一次发送先重连；发送失败重连一次 |
-| `set_aux_mode` 的 extout | 规约写成 M331，但固件里 M331 是自动集尘、自动外部输出是 `M331.3` | 发 `M331.3`/`M332.3` |
-| **迟到/异步的结果行**（固件在 ok 之后才推的结果行，1.0.9 / 1.1.4 / A1S v0.0.13 一致） | M471 配对：ok 后等接收端回 `P` 行再打印 `WP PAIR SUCCESS!/TIMEOUT!`；M6T/M491/M495 等 ATC 脚本：ok 只是入队确认，`ATCHandler::on_main_loop` 逐步执行脚本（脚本行与各自 ok 打到控制台），结束时打印 `Done ATC`（中断 `Kernel is halted!` / `Abort from ATC`）；`$H`/G28：ok 后打印 `G28 means goto clearance position on CARVERA` 并去间隙位；abort 内部派发 M5 先出一帧 `ok` 再回终行，suspend/resume 先出进度行再出终行（`Suspended, resume to continue playing` / `Playing file resumed`，中断 `Aborted by halt` / `Suspend aborted by halt` / `Resume aborted by kill`） | 专项封装等异步终行：`probe_pair` 等 `WP PAIR…`（35s 窗口）；ATC 指令等 `Done ATC`（300s，`ATC_RESULT_WAIT_S`；无脚本入队标记时不干等）；`$H`/G28 收掉 G28 尾行（等不到放过）；abort/suspend/resume 等到终行返回；中断/ERROR 行按设备错误抛出 |
+| `set_aux_mode` 的 vacuum / extout | A1S v0.0.13 起 `M331`/`M332`（.0）按机型生效：model 1 = 自动集尘，A1S/A1SATC = 自动外部输出模式；旧固件的 .3（外部输出）已取消，发 `M331.3` 回 `error:Unsupported command` | `vacuum` 与 `extout` 都发 `M331`/`M332`；blow/bed_clean/esd/mql/mql_prestart 发 .1/.2/.4/.5/.6 |
+| **迟到/异步的结果行**（固件在 ok 之后才推的结果行，1.0.9 / 1.1.4 / A1S v0.0.13 一致） | M471 配对：ok 后等接收端回 `P` 行再打印 `WP PAIR SUCCESS!/TIMEOUT!`；M6T/M491/M495 等 ATC 脚本：ok 只是入队确认，`ATCHandler::on_main_loop` 逐步执行脚本（脚本行与各自 ok 打到控制台），结束时打印 `Done ATC`（中断 `Kernel is halted!` / `Abort from ATC`）；`$H`/G28：ok 后打印 `G28 means goto clearance position on CARVERA` 并去间隙位；abort 内部派发 M5 先出一帧 `ok` 再回终行，suspend/resume 先出进度行再出终行（`Suspended, resume to continue playing` / `Playing file resumed`，中断 `Aborted by halt` / `Suspend aborted by halt` / `Resume aborted by kill`） | 专项封装等异步终行：`probe_pair` 等 `WP PAIR…`（35s 窗口）；ATC 指令等 `Done ATC`（300s，`ATC_RESULT_WAIT_S`；无脚本入队标记时不干等；raw M321 触发的换刀以 NullStream 派发、没有起始标记行，改按 ok 后 5s 内有没有脚本行跟出来、状态有没有离开 Idle 判断）；`$H`/G28 收掉 G28 尾行（等不到放过）；abort/suspend/resume 等到终行返回；中断/ERROR 行按设备错误抛出 |
 | 异步推送的 0x90 文本行 | 2.4G 无线探针接收端随时可能推 `WP voltage: […], start/end charging`、`WP power: […], addr: […]`、`RF Received Data`；Player 推 `Aborted by halt` / `Suspend cleared` / `Job restarted` / `Done printing file`；新代 play 的 `File size N`；ATC 的 `Done ATC` / `G28 means…` / `Kernel is halted!` | 等普通文本应答时跳过并记日志（`ASYNC_PUSH_PATTERNS`）；`get wp` 专门等到带地址的应答行（跳过 ok/无关行，`Probe Addr:[%u]` 与旧固件 `WP power: […], addr: [%u]` 都认）；`?` / `diagnose` 只认 0x81/0x82 帧，0x90 文本帧一律跳过继续等对应帧 |
 
 固件 1.0.9 **没有实现**的规约指令（设备会回 `ok` 但不执行，或直接报不支持）：`sn-get`、`sys-time`、0xB7 加工文件查询
@@ -1038,6 +1038,17 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 固件侧还要注意：**不要发不带来源的 `config-get <key>`**——它要加载整份配置缓存，在没有 SD 卡的板子上会让固件挂死，
 10 秒后被看门狗复位重启（联机实测）。驱动只发带 `sd` 的形式，手写 `raw` 指令时也要避免。没有 SD 卡时每次 `ls`
 要等约 1.5 秒才回报目录错误；`reset` 之后数秒内设备不应答。
+
+**真机的回读有滞后，而且滞后在固件侧**（A1SATC，固件 0.0.13.0.0.10，2026-12-19 逐条实测；`?` / `diagnose`
+本身往返稳定 20ms、一问一答）：指令的 ok 回来之后，状态串 / 诊断串要过一会儿才反映——`M493.2` 的刀号、
+`M32x` 的激光位、`G10 L20` 的工作坐标 20~140ms；照明、蜂鸣、主轴 / 电源风扇、扩展输出、吹气、探针供电 /
+充电这类开关量 110~450ms（多数 290~320ms）。流程里「发指令 → 立刻读状态 → 断言」约一半概率读到旧值。
+驱动兜了三处：`M493.2T<n>`（操作或 raw）、`laser_enter` / `laser_exit` / `laser_test_enter` /
+`laser_test_exit` 等回读与期望一致再返回（最多 `READBACK_SETTLE_MS` = 3s，迟迟不刷新直接报错并带上最后读到
+的值）；换刀 / 校准 / 调平类指令收到 `Done ATC` 后隔 0.2s 读两次、状态与刀号 / TLO 一致才返回
+（`_settle_atc_readback`，内置仿真器状态即时生效所以不等）；`unlock` 容忍刚解锁时的滞后。其余开关量驱动
+不代等，流程里一律用 `wait_for` 轮询（超时给到秒级），不要发完立即读。另：`diagnose` 的 `machinefan`
+字段不反映 `M871`（实测 4s 内不变），机舱风扇状态用 `switch machinefan` 的文本回读（应答是即时的）。
 
 内置仿真器（`CarveraDeviceSim`）的应答按上表的固件行为建模，仿真跑通的流程不会依赖规约里固件没实现的行为。
 
@@ -1050,7 +1061,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `model_info` / `sys_time_info` | 无 | 机型与运行时间（结构化字典；`sys-time` 固件 1.0.9 不支持） |
 | `play` / `suspend` / `resume` / `abort` | `path`（play；`local_path` 可选，先上传本地文件到设备再加工） | 加工控制，返回固件原文（如 `Playing …`） |
 | `estop` / `hold` / `resume_hold` | 无 | 急停 / Hold / 解除 Hold（`!` `~` 固件不应答，驱动用状态查询确认后返回 `ok`） |
-| `unlock` / `reset` / `home` | 无 | 解除锁定（$X，仅 HALT 状态有应答）/ 重启 MCU / 归零（$H） |
+| `unlock` / `reset` / `home` | 无 | 解除锁定（$X，仅 HALT 状态有应答；回读还报 Alarm 但其实已解锁时不再干等）/ 重启 MCU / 归零（$H） |
 | `jog` | `axis`、`distance` | 点动轴（G91G0，只等到 ok，不等到位） |
 | `move` | `axis`、`distance`、可选 `feed`（有则 G91G1 进给移动，无则 G91G0 快速移动）、`timeout_ms`、`poll_ms`、`tolerance` | 相对移动并等到位：先读初始机械坐标，再发移动指令等 ok，最后轮询状态到 Idle 且该轴到达目标（含报警/超时提示） |
 | `wait_for` | `source`（status/diagnose）、`path`（如 `state`、`spindle.current`、`probe.probe`）、`operator`（equals/not_equals/between/gt/gte/lt/lte/contains/truthy/exists）、`expected`、`timeout_ms`、`poll_ms` | 轮询状态/诊断直到字段满足条件，返回满足时的完整快照（用于诊断回读滞后的开关量、主轴升速等） |
@@ -1059,17 +1070,18 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `set_work_origin` | `x`、`y` | 设置工作原点（G10L2P0） |
 | `probe_work_origin` | `probe_height`、`tool_diameter` | XYZ 探测工作原点（M495.3） |
 | `goto` | `target`（clearance/work_origin/anchor1/anchor2/path_origin）、`x`,`y` | Goto 定位（M496.1~.5） |
-| `change_tool` / `drop_tool` / `calibrate_tool` / `set_tool_number` | `tool`（change/set） | 换刀（M6Tn）/ 卸刀 / 校准刀长（M491）/ 指定刀号（M493.2） |
-| `laser_enter` / `laser_exit` / `laser_test_enter` / `laser_test_exit` | 无 | 激光模式与测试模式（M321~M324） |
+| `change_tool` / `drop_tool` / `calibrate_tool` / `set_tool_number` | `tool`（change/set：0~1000，或 8888 激光 / 9999 探针模式 / -1 卸刀·空刀，两个操作口径相同） | 换刀（M6Tn）/ 卸刀 / 校准刀长（M491）/ 指定刀号（M493.2）。`M493.2T<n>`（操作或 raw）应答后等 `?` 的刀号回读一致再返回；等到 `Done ATC` 的操作再等一次回读稳定（状态、刀号 / TLO 不再变化）才返回（见上文“回读滞后”） |
+| `laser_enter` / `laser_exit` / `laser_test_enter` / `laser_test_exit` | 无 | 激光模式与测试模式（M321~M324）。**`laser_enter` 下发前先查状态，刀号不是 T8888 就先发 `M493.2T8888`**：固件在 M321 里附带下发 `M6T8888`，刀号不是 8888 时会排一段换刀脚本（手动换刀机型：松刀 → 等操作员按主按钮 → 夹刀 → 对刀测长，约 80s；测试中途终止后机器会一直卡在 Tool 状态等主按钮），刀号已是 8888 时 M6T 是空操作、M321 当即完成。已在激光模式时不再下发 M321（直接返回 ok）。`raw M321` 才是固件原行为：驱动在 ok 后观察 5s（`_wait_laser_atc`），见到脚本行 / 状态离开 Idle 就跟到 `Done ATC` 才返回 |
 | `set_laser_power` | `percent`（10~100） | 激光输出比率（M325） |
 | `probe_pair` / `probe_laser_on` | 无 | 无线探针配对 / 探针激光输出（M471/M472） |
 | `probe_address` | `address`（可选，1~99999；留空仅回读）、`timeout_ms` | 无线探针地址设置并回读校验：发 M470 S… 后轮询 `get wp`，兼容新固件 `Probe Addr:[%u]` 与旧固件 `WP power: […], addr: [%u]`；固件按 16 位保存（A1S v0.0.13 LPC 反编译 uxth/ldrh），>65535 返回 `effective`（低 16 位）、`wrapped: true` 与说明文案，回读不符直接报错 |
 | `set_feed_override` / `set_spindle_override` | `percent`（50~200） | 进给/转速倍率（M220/M223） |
-| `set_aux_mode` | `feature`（vacuum/extout/blow/bed_clean/esd）、`enabled` | 自动功能开关（M331/M332 系列；extout 发 M331.3，blow/bed_clean/esd 固件 1.0.9 未实现） |
+| `set_aux_mode` | `feature`（vacuum/extout/blow/bed_clean/esd/mql/mql_prestart）、`enabled` | 自动功能开关（M331/M332 系列；vacuum 与 extout 都发 M331/M332，.0 按机型生效——A1S/A1SATC 为自动外部输出；blow .1 / bed_clean .2 / esd .4 / mql .5 / mql_prestart .6，其中 mql/mql_prestart 仅部分机型支持，blow/bed_clean/esd 固件 1.0.9 未实现） |
 | `spindle_on` / `spindle_off` | `rpm`（0~15000，spindle_on） | 主轴开关（M3/M5，激光模式下 M3 为激光输出） |
 | `spindle_speed` | `rpm`（0~30000）、`expected`（`[下限, 上限]`，留空按 ±5%）、`tolerance`（抖动容差，留空按目标 2%）、`samples`（默认 3）、`poll_ms`、`timeout_ms` | 发 M3 后轮询 `spindle.current` 直到连续 `samples` 次落在范围内且极差 ≤ tolerance（稳定后才判定，避免升速途中首次入区误判），返回稳定转速、抖动、首次入区耗时 `first_ms` 与稳定耗时 `stable_ms/stable_s` |
 | `spindle_fan_on` / `spindle_fan_off` | `percent`（20~100） | 主轴风扇（M811/M812） |
 | `vacuum_on` / `vacuum_off` | `percent`（0~100） | 内置集尘/电源风扇（M801/M802） |
+| `machine_fan_on` / `machine_fan_off` | `percent`（0~100，machine_fan_on） | 机舱风扇（M871/M872，A1S v0.0.13）；`diagnose` 的 `machinefan` 字段不反映它，要回读状态用 `raw` 发 `switch machinefan`（应答即时） |
 | `light_on` / `light_off` / `air_blow_on` / `air_blow_off` / `beep_on` / `beep_off` | 无 | 照明（M821/M822）/ 吹气（M7/M9）/ 蜂鸣器（M861/M862，固件 1.0.9 未实现） |
 | `tool_sensor_power_on` / `tool_sensor_power_off` / `wp_change_power_on` / `wp_change_power_off` | 无 | ToolSensorPWR（M831/M832）/ WPChangePWR（M841/M842） |
 | `ext_out_on` / `ext_out_off` | `percent`（0~100，ext_out_on） | 外部输出（M851/M852） |
@@ -1139,19 +1151,23 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 ### `DebugAborted` / `_DebugSession`
 
-单步调试支持 v1 步骤式与 v2 控制流：`_DebugSession` 保存断点集合、执行范围（`start_mode`：`breakpoint` 断点单步 / `only` 只执行 target / `from` 从 target 开始）、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；断点模式起步 `mode=step`（第一个测试项前即暂停），`only`/`from` 不暂停。v2 的测试项在执行时才登记，检查点在 `ControlFlowRunner._execute_test` 里、登记之前；断点/目标按测试节点 ID 匹配，循环/子流程里同一节点每次执行都会命中。`from` 在开始执行时按流程顺序静态收集 target 之前的测试节点 ID（`skip_ids`，并行按分支顺序、循环展开一次、子流程按调用位置展开），`_execute_test` 里跳过；第一次执行到 target 时清空跳过集合。`only` 由 `ControlFlowRunner._execute_only_target()` 直接定位节点执行，不跑外层条件/循环，因此目标在条件不成立的分支里也会执行。并行分支会在各自线程走到检查点，`pause_gate` 串行化暂停（同一时刻只有一个测试项等在暂停点上），中止后 `aborted` 让排在后面的分支直接退出。`DebugAborted` 在调试中止时抛出，按 `_run_safely` 的 `DebugAborted` 分支收尾（正在执行的测试项记「调试已手动中止」，调试运行不生成报告）。
+单步调试支持 v1 步骤式与 v2 控制流：`_DebugSession` 保存断点集合、执行范围（`start_mode`：`breakpoint` 断点单步 / `only` 只执行 target / `from` 从 target 开始）、单步/继续模式、命令事件、最近一次变量快照和累计的打印输出 `prints`；断点模式起步 `mode=step`（第一个测试项前即暂停），`only`/`from` 不暂停。v2 的测试项在执行时才登记，检查点在 `ControlFlowRunner._execute_test` 里、登记之前；断点/目标按测试节点 ID 匹配，循环/子流程里同一节点每次执行都会命中。`from` 在开始执行时按流程顺序静态收集 target 之前的测试节点 ID（`skip_ids`，并行按分支顺序、循环展开一次、子流程按调用位置展开），`_execute_test` 里跳过；第一次执行到 target 时清空跳过集合。`only` 由 `ControlFlowRunner._execute_only_target()` 直接定位节点执行，不跑外层条件/循环，因此目标在条件不成立的分支里也会执行。并行分支会在各自线程走到检查点，`pause_gate` 串行化暂停（同一时刻只有一个测试项等在暂停点上），中止后 `aborted` 让排在后面的分支直接退出。`DebugAborted` 在调试中止时抛出，按 `_run_safely` 的 `DebugAborted` 分支收尾（正在执行的测试项记「调试已手动中止」，调试运行不生成报告）。单步粒度由 `step_unit`（`item` 按测试项 / `action` 按动作）决定：`step_action` 命令切到 `action`、`step` 切回 `item`；`pausable` 标记这次调试有没有暂停点（断点模式恒有；`only`/`from` 以 `action` 粒度启动时才有，否则执行完自动结束、只受理 `stop`）；`action_breakpoints` 是动作断点（`节点ID#动作序号`，序号与该节点 `actions` 的下标一致）。
 
-变量快照有两个更新点：暂停时写入该测试项**执行前**的变量；每个测试项执行完（无论成败）再刷新为**执行后**的变量，并把该项的打印输出（带测试项名）追加到 `prints`。因此断言失败、运行就此结束时，弹窗里看到的是执行后的值而不是空对象。
+变量快照有两个更新点：暂停时写入该测试项 / 动作**执行前**的变量（按动作单步时每个动作前都停，看到的正是上一个动作执行后的值；`action_results` 另带本次尝试里已执行动作的结果摘要）；每个测试项执行完（无论成败）再刷新为**执行后**的变量，并把该项的打印输出（带测试项名）追加到 `prints`。因此断言失败、运行就此结束时，弹窗里看到的是执行后的值而不是空对象。
 
-### `start_debug(run_id, breakpoints, start_mode, target)` / `debug_command(run_id, command)` / `debug_state(run_id)`
+### `start_debug(run_id, breakpoints, start_mode, target, step_unit, action_breakpoints)` / `debug_command(run_id, command)` / `debug_state(run_id, include_actions)`
 
-- `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话；`start_mode` / `target` 指定执行范围（默认 `breakpoint`，`only` 只执行 target、`from` 从 target 往后执行）。
-- `debug_command()`：API 线程下发 `continue`（到下一断点）/`step`（下一测试项）/`stop`（中止）；返回是否受理（不受理时接口回 409）。暂停中的命令（含 `stop`）只在**上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。运行中（不在暂停点）的 `stop` 随时受理：直接置 `aborted`，执行线程在**动作边界与 sleep 分段之间**抛 `DebugAborted` 立即退出——中止不再等当前测试项跑完（2 分钟观测项里点中止马上停），只有正在阻塞的单步设备通讯要等它返回/超时后才退出；并唤醒可能正等员工操作的人工交互。中止检查经 `_debug_abort_guard()` 传入 `_execute_actions`/`_sleep`（v1 与 v2 控制流同一条通道，与老化通道的 `cancel` 参数并存）。被中止时正在执行的测试项按 FAIL 落库（message「调试已手动中止」），没轮到的项注明未执行（`_run_safely` 的 `DebugAborted` 分支）。
-- `debug_state()`：运行详情附带暂停位置、模式、执行范围（`start_mode`/`target`/`target_done`）、断点、变量快照与打印输出 `prints`，以及 `finished`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
+- `start_debug()`：提交执行前注册调试会话，保证执行线程起步即见会话；`start_mode` / `target` 指定执行范围（默认 `breakpoint`，`only` 只执行 target、`from` 从 target 往后执行）；`step_unit`（`item` / `action`）是「单步」的初始粒度，`action_breakpoints` 是动作断点——`only`/`from` 以 `action` 粒度启动时会话带 `pausable`，同样有测试项边界与动作级的暂停点。
+- `debug_command()`：API 线程下发 `continue`（到下一断点——测试项断点或动作断点）/`step`（下一测试项，整项）/`step_action`（下一动作）/`stop`（中止）；返回是否受理（不受理时接口回 409）。暂停中的命令（含 `stop`）只在**上一条命令已被执行线程取走**时受理：会话里只放得下一条命令，这时再受理等于让后到的把先到的覆盖掉。运行中（不在暂停点）的 `stop` 随时受理：直接置 `aborted`，执行线程在**动作边界与 sleep 分段之间**抛 `DebugAborted` 立即退出——中止不再等当前测试项跑完（2 分钟观测项里点中止马上停），只有正在阻塞的单步设备通讯要等它返回/超时后才退出；并唤醒可能正等员工操作的人工交互。中止检查经 `_debug_abort_guard()` 传入 `_execute_actions`/`_sleep`（v1 与 v2 控制流同一条通道，与老化通道的 `cancel` 参数并存）。被中止时正在执行的测试项按 FAIL 落库（message「调试已手动中止」），没轮到的项注明未执行（`_run_safely` 的 `DebugAborted` 分支）。
+- `debug_state()`：运行详情附带暂停位置（`paused_at` 节点 ID + `paused_action` 动作序号，`None` 表示停在测试项边界）、模式、单步粒度 `step_unit`、有没有暂停点 `pausable`、执行范围（`start_mode`/`target`/`target_done`）、测试项 / 动作断点、变量快照与打印输出 `prints`，以及 `finished`；`include_actions=True`（只有带「流程编排」权限的调用方传）时另带最近进入的测试项 `actions_at` / `actions`（动作列表，取自脚本快照）与已执行动作的结果摘要 `action_results`。运行进行中取活动会话；运行结束后由 `_remember_debug()` 把最终状态存入 `debug_history`（`finished=True`、`paused=False`），所以调试结束后仍可查看，而调试命令不再受理（409）。非调试运行返回 `None`。
 
-### `_debug_checkpoint(session, run_id, step, context)`
+### `_debug_checkpoint(session, run_id, step, context, action_index=None, results=None)`
 
-每个测试项执行前的检查点：单步模式或命中断点时置暂停状态、保存变量快照、更新 `current_item`，阻塞等待调试命令；`stop` 抛 `DebugAborted`，`step`/`continue` 切换模式后继续执行。醒来后“取命令、清事件、解除暂停”三步在 `_debug_lock` 里一次做完，和 `debug_command()` 是同一把锁——不这样做的话，一条命令可能在“读完旧命令、还没清事件”的空隙里被受理，它置起的事件随即被清掉：接口返回“已受理”，命令却永远不被执行，运行就停在下一个测试项再也不动。调试运行全局只允许一个（开始接口 409 拦第二台），暂停中的调试不影响其他工位的正式测试。测试项的计时（`started_at`/`duration_ms`）从暂停结束、真正开始执行算起，不包含暂停等待的时间。
+调试检查点，返回（是否真的暂停过, 暂停等待的毫秒数）。`action_index` 为 `None` 时是**测试项边界**（整个测试项开始前；v1 在 `_execute_run`、v2 在 `_execute_test` 登记 RUNNING 之前调用，只对有暂停点的会话 `pausable` 调用）：单步模式或命中测试项断点时置暂停状态、保存变量快照、更新 `current_item`，阻塞等待调试命令。`action_index` 为动作序号时是**动作之前**（只由 `_execute_actions` 在单步粒度为 `action`、或带动作断点的会话里对每个没屏蔽的动作调用）：单步模式且 `step_unit == "action"`，或命中该动作的断点时暂停。`stop` 抛 `DebugAborted`，`step` / `step_action` / `continue` 切换模式与粒度后继续执行。
+
+停在测试项边界的暂停就是“第 1 个动作之前”：边界暂停过之后，调用方给首次尝试的 `_execute_actions()` 传 `debug_skip_first=True`，跳过第 1 个动作前的重复暂停（自动重试从第 1 个动作重新开始，不跳过）。暂停等待的时间由 `_execute_actions()` 从测试项 `timeout_ms` 预算和落库的 `duration_ms` 里扣除（同人工交互的等待），停下来看多久变量都不会判超时；测试项的 `started_at` 也是在边界暂停结束、真正开始执行时才写。
+
+醒来后“取命令、清事件、解除暂停”三步在 `_debug_lock` 里一次做完，和 `debug_command()` 是同一把锁——不这样做的话，一条命令可能在“读完旧命令、还没清事件”的空隙里被受理，它置起的事件随即被清掉：接口返回“已受理”，命令却永远不被执行，运行就停在下一个测试项再也不动。**中止检查与“标记暂停”也在同一把锁里**：运行中点「中止」走的是直接置 `aborted` 的路径（不置唤醒事件），中止若落在“检查完 `aborted`、还没标记暂停”的空隙里，执行线程会睡进一个等不到命令的暂停点、工位一直被占着（开始调试后立刻关窗口就会撞上）。调试运行全局只允许一个（开始接口 409 拦第二台），暂停中的调试不影响其他工位的正式测试。
 
 ### `submit(run_id)`
 
@@ -1170,11 +1186,11 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 - 如果是仿真器，更新当前 SN 等上下文。
 - 运行结束后统一关闭缓存中的所有协议。
 
-### `_execute_actions(step, context, protocols, flashers, on_progress, item_path, prints, attempt, cancel=None, timing=None)`
+### `_execute_actions(step, context, protocols, flashers, on_progress, item_path, prints, attempt, cancel=None, timing=None, abort=None, debug_skip_first=False)`
 
 按数组顺序执行一个步骤中的所有动作：
 
-1. 每个动作前检查步骤耗时是否超过 `timeout_ms`（耗时里扣除等员工确认 / 输入的时间，见下面的 `confirm` / `input`）；传了 `cancel` 回调时先问它一次，返回 True 就抛 `RunCancelled`（老化通道靠这个及时响应停止，生产测试不传、行为不变）。`sleep` 由 `_sleep(seconds, cancel)` 分段睡（每段最长 0.2 秒），每段之间同样检查取消。
+1. 每个动作前检查步骤耗时是否超过 `timeout_ms`（耗时里扣除等员工确认 / 输入的时间，见下面的 `confirm` / `input`；也扣除单步调试按动作暂停的等待）。调试会话按动作单步（或带动作断点）时，每个没屏蔽的动作执行前经过 `_debug_checkpoint()`，第 1 个动作是否跳过见 `debug_skip_first`；传了 `cancel` 回调时先问它一次，返回 True 就抛 `RunCancelled`（老化通道靠这个及时响应停止，生产测试不传、行为不变）。`sleep` 由 `_sleep(seconds, cancel)` 分段睡（每段最长 0.2 秒），每段之间同样检查取消。
 2. `sleep`：延时。
 3. `set`：模板渲染后写入上下文变量；`extract`（文本提数）：`_extract_value()` 在 `source` 文本里按正则取一个捕获组，按 `value_type` 转成数值或文本后写入 `variable` 变量——没匹配到时填了 `default` 就存 `default`，否则抛 `StepFailure`（实测值为原文、期望值为正则）。取到的数是数值，所以能直接做数值断言、进老化的监控曲线。
 4. `print`：打印变量。`value` 按断言同一套规则取值（`${}` 模板 / 裸变量路径，对象整体转 JSON），`label` 为可选显示名（缺省用表达式原文）；结果 `{label, value, attempt}` 追加到调用方传入的 `prints` 列表。动作一执行就写入，所以后面的断言失败时之前打印的内容仍保留。`${}` 里是不存在的变量时明确标注“未定义的变量”；单条文本超过 `PRINT_MAX_CHARS`（4000）截断并注明原长度。不改变任何判定。
@@ -1418,9 +1434,9 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 `GET /api/test-runs/debug-active`：未结束的调试运行（没有则 `null`），给流程编排页刷新 / 切页后找回调试窗口用。需要有“流程编排”功能。调试暂停多久由调试的人决定，期间一直占着工位，没有这个接口就只剩重启服务一条路能解除。
 
-`GET /api/test-runs/{run_id}`：返回当前状态和逐项明细（每项含 `prints` 打印输出），供前端轮询；调试运行附带 `debug_run` 标记与 `debug` 状态（暂停位置、模式、断点、变量快照、打印输出 `prints`、是否已结束 `finished`；调试结束后仍返回最终状态）。
+`GET /api/test-runs/{run_id}`：返回当前状态和逐项明细（每项含 `prints` 打印输出），供前端轮询；调试运行附带 `debug_run` 标记与 `debug` 状态（暂停位置、模式、单步粒度、断点、变量快照、打印输出 `prints`、是否已结束 `finished`；调试结束后仍返回最终状态）。调试状态里的 `debug.actions`（当前测试项的动作列表，流程内容）只带给有「流程编排」权限的调用方，其余账号为空列表。
 
-`POST /api/test-runs/{run_id}/debug`：单步调试控制，body `{"command": "continue"|"step"|"stop"}`；需要有“流程编排”功能（管理员和默认配置下的工程师）。断点模式下只在调试暂停中、且没有待执行的命令时受理并返回运行详情，否则 409 `该运行当前未处于调试暂停状态`——所以**接口返回 200 的命令一定会被执行**。例外：运行停在人工确认/输入弹窗、或处于 `only`/`from` 直接执行模式时，`stop` 同样受理（直接模式下当前测试项跑完后退出）。
+`POST /api/test-runs/{run_id}/debug`：单步调试控制，body `{"command": "continue"|"step"|"step_action"|"stop"}`；需要有“流程编排”功能（管理员和默认配置下的工程师）。`continue` 到下一个断点（测试项断点或动作断点）或结束、`step` 执行下一个测试项（整项）、`step_action` 只执行下一个动作——这三条只在调试暂停中、且没有待执行的命令时受理并返回运行详情，否则 409，所以**接口返回 200 的命令一定会被执行**。`stop` 运行中随时受理并立即生效（动作边界与 sleep 分段之间），执行线程还在收尾时重复点幂等受理（状态 `aborting`）。以逐动作粒度启动的 `only`/`from` 同样有暂停点；没勾时没有暂停点，只受理 `stop`。
 
 `POST /api/test-runs` 的 `debug` 字段（需要有“流程编排”功能；v1/v2 都支持）：`{"mode": "breakpoint"|"only"|"from", "breakpoints": [节点ID], "target": 节点ID}` 创建调试运行——跳过合格/复测次数复检（工位占用限制仍生效），运行写入 `debug=1`；调试运行不生成报告、不计复测次数。`mode=breakpoint`（默认）从头执行、起步即暂停在第一个测试项前；`only` 只执行 `target` 一个测试项（v2 直接定位节点执行，不跑外层条件/循环）；`from` 跳过 `target` 之前的测试项、从它开始正常执行到结束（`target` 被前置条件跳过时运行报错说明）。`only`/`from` 必须带存在于流程里的 `target`，服务端在创建运行前校验（422）。
 
@@ -1755,7 +1771,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - 测试项的通讯项（详情面板共用 `flow/CommItemPicker.vue`）：「通讯协议」下拉显示中文类型名；「通讯项」下拉列出该类型的内置项（“默认”）与自定义项，下方是所选通讯项的连接 / 下发 / 响应摘要，以及「修改通讯配置」（`router.push('/protocols?name=…')`；跳走前由 `ScriptsPage` 的 `onBeforeRouteLeave(() => confirmDiscard())` 做未保存确认）和「+ 新建通讯项」（打开全局弹窗，创建后自动选进当前测试项）。引用的通讯项已不在列表里（`commItems.loaded` 之后仍找不到）时标红提示；切换协议类型时把 `comm` 清回默认。大纲行的摘要与详情面板显示中文协议名与自定义通讯项显示名，动作摘要会标出“结构化帧 · N 个字段”“按字段拆分”。
 - 动作里的数据转换（仅 `codecProtocols` 里的协议显示）：`ActionFields.vue` 的「下发格式」「响应解析」下拉 + 三个子组件——`flow/CodecFields.vue`（数值类型 / 字节序 / 缩放，响应方向另有偏移与字节数，键名与通讯配置页一致，存在动作的 `codec` 里）、`flow/FrameFieldsEditor.vue`（结构化帧字段表：增删、上下移、按类型切换参数；防抖 300 ms 调 `/api/comm/frame-preview` 实时显示十六进制，`${变量}` 自动生成“示例值”输入框）、`flow/ParseFieldsEditor.vue`（帧头 / 校验算法与位置 / 字段表）。切回“沿用通讯配置”时清掉本方向的键，保持流程 JSON 干净；旧流程动作里的 `encoding` 字段以提示条展示并可一键清除。CAN 协议另显示「发送 ID」「响应 ID」。
 
-`flow/preview.ts` 把嵌套流程展开为扁平测试项列表，供执行台预览与计数。单步调试由 `components/DebugModal.vue` 实现：勾选断点创建调试运行，轮询渲染暂停横幅、测试项结果（完整信息、打印值、可展开的完整数据）、变量快照（标题说明当前是执行前还是执行后的值，调试结束后保留）与打印输出面板，支持继续/单步/中止。**调试会话找回**：弹窗每次打开都先查 `GET /api/test-runs/debug-active`，有未结束的调试运行就接着显示那个会话（提示“已找回暂停中的调试会话”），查完之前「开始调试」不可点——调试暂停多久由调试的人决定，期间一直占着工位，页面刷新或切走再回来后运行 ID 就没了，没有这一步就只剩重启服务一条路。`ScriptsPage` 进页面时也查一次：有未结束的调试运行就在页面顶部显示提示条（谁的调试、占着哪个工位），给出「继续调试」（直接打开调试窗口）和「中止」（确认后下发 `stop`，等运行结束再刷新）两个入口；调试窗口关闭后 `refreshActiveDebug()` 最多等 3 秒刷新提示条。调试对 v1/v2 都开放：断点候选由 `flow/model.ts` 的 `collectDebugTestNodes` 递归展开（v2 带 TRUE/FALSE、分支、循环体、子任务位置说明）；v2 起步即暂停时测试项还没登记，弹窗用 `paused_at`（节点 ID）回查定义补一行“即将执行”。
+`flow/preview.ts` 把嵌套流程展开为扁平测试项列表，供执行台预览与计数。单步调试由 `components/DebugModal.vue` 实现：勾选断点创建调试运行，轮询渲染暂停横幅、测试项结果（完整信息、打印值、可展开的完整数据）、变量快照（标题说明当前是执行前还是执行后的值，调试结束后保留）与打印输出面板，支持继续/单步/单步（动作）/中止；暂停时另列出当前测试项的动作列表，光标停在即将执行的动作上、已执行的显示结果摘要。**调试会话找回**：弹窗每次打开都先查 `GET /api/test-runs/debug-active`，有未结束的调试运行就接着显示那个会话（提示“已找回暂停中的调试会话”），查完之前「开始调试」不可点——调试暂停多久由调试的人决定，期间一直占着工位，页面刷新或切走再回来后运行 ID 就没了，没有这一步就只剩重启服务一条路。`ScriptsPage` 进页面时也查一次：有未结束的调试运行就在页面顶部显示提示条（谁的调试、占着哪个工位），给出「继续调试」（直接打开调试窗口）和「中止」（确认后下发 `stop`，等运行结束再刷新）两个入口；调试窗口关闭后 `refreshActiveDebug()` 最多等 3 秒刷新提示条。调试对 v1/v2 都开放：断点候选由 `flow/model.ts` 的 `collectDebugTestNodes` 递归展开（v2 带 TRUE/FALSE、分支、循环体、子任务位置说明）；v2 起步即暂停时测试项还没登记，弹窗用 `paused_at`（节点 ID）回查定义补一行“即将执行”。
 
 **流程文件导入导出**（`components/ScriptImportModal.vue` + `ScriptsPage.vue` 工具栏 + 条目「⋯」菜单）：流程库每个流程的「⋯」→「下载 JSON」把定义原样存成 `流程名-v版本.json`（`downloadScript()`，`safeFileName()` 去掉文件名里的非法字符），「导出全部」把启用中的流程打成 `{"format": "testsystem-flows", "exported_at": …, "scripts": […]}`（`exportAllScripts()`）；这两件 JSON 导出只在前端做。步骤式（v1）流程另有 Excel 导出：编辑器头栏「导出 Excel」走 `apiBlob()` 调 `POST /api/scripts/export-table`（导出当前草稿含未保存修改），条目「⋯」→「导出 Excel」调 `GET /api/scripts/{id}/export-table`（导出已保存版本）；下载文件名由 `downloadBlob()` 按流程名生成。控制流（v2）或校验失败由后端返回 422 并在 toast 里说明原因。「导入流程」弹窗四种模式：`pick`（选来源，并提供 Excel 模板下载链接）→ `single`（流程文件：`loadJson()` 先 `POST /api/scripts/validate`，通过后显示格式 / 测试项数 / 引用的通讯项）→ `table`（Excel：`loadTable()` 把文件作为请求体 `POST /api/scripts/import-table`，显示逐行动作摘要和带行号列名的错误，多工作表时 `switchSheet()` 切换）→ `bundle`（「导出全部」的文件：`prepareBundle()` 逐条列出，每条单独选“新建 / 替换 / 跳过”，`importBundle()` 逐条调接口并把结果写在行里，弹窗不自动关）。**导入不经过新的落库接口**：单个流程和表格在共用表单里确认名称 / 型号 / 工站 / 复测次数后，`saveOne()` 走 `POST /api/scripts`（另存为新流程）或 `PUT /api/scripts/{id}`（替换并存为新版本），主数据校验与手动保存一致；成功后发出 `imported`（页面刷新流程库并打开它）或 `changed`（只刷新流程库）。**是否“同一条流程”按「产品型号 + 工站 + 流程名称」判断**（`findMatch()`）：三者都对上才算已有流程、默认选“替换”；只是型号 + 工站相同、名称不同的，按新流程导入——一个工站可以绑定多个流程。`defaultTarget()` 在每次载入文件时重算默认目标（`findMatch()` 命中就替换，否则新建——不能只靠 `watch`，型号和工站可能与上一个文件完全相同而不触发），型号 / 工站改动时 `watch` 再跟着重选。文件里的型号不在主数据（或已停用）时下拉保留它并标注，让用户看见而不是悄悄变成空。
 
@@ -1784,15 +1800,15 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 - `AppModal.vue`：通用弹窗容器（Esc / 遮罩关闭、锁定滚动）。标准模式用 `title` + `eyebrow`（眉题）+ `.modal-footer`（左侧 `.left` 放次要说明或危险操作，右侧放主按钮），`printable` 让它在打印时保留；`mandatory` 表示必须操作才能继续的弹窗（没有关闭按钮，Esc / 遮罩都不关，焦点圈定与弹窗栈登记照常）。不带 `title` 的旧式模式仍被单步调试、本地文件选择器、新建通讯项、老化任务弹窗使用。打开时按顺序压进 `modals.modalStack`，`z-index = 100 + 所在层`——确认框叠在报告弹窗之上时才看得见（以前两者同层，后挂载的反而被压住）。
 - `ConfirmDialog.vue`：`confirm.ts` 的界面（常驻 `App.vue`）：取消在左、确认在右，Esc / 遮罩都算取消。
-- `InteractionModal.vue`：人工确认 / 人工输入数值弹窗（`mandatory` 模式的 `AppModal`）。接收页面轮询到的运行详情，`interactions` 非空就弹窗：显示测试项名、提示文字、设备诊断状态面板（`interaction.diagnostics` 存在时渲染 `DeviceDiagnosticsPanel.vue`，弹窗宽度随之放宽到 640px）、倒计时（配了超时）；数值弹窗有输入框 + 单位 + 允许范围，前端先按范围拦一道，后端 422 的提示显示在弹窗里。按钮「终止测试」（二次确认后 `abort`）与「确认继续 / 提交数值」。「确认继续」不自动获焦（回车、扫码枪的换行不会替员工点掉确认）；数值弹窗出现或切换时焦点进输入框，窗口重新获得焦点时也把焦点放回去。409（交互已被别处处理 / 已超时）静默当作已处理。发出 `done` 后页面立刻刷新一次运行状态。生产执行台（`ProductionPage.vue`）与单步调试窗口（`DebugModal.vue`）各挂一个。`kind=camera_view` 的交互由 `CameraLiveModal.vue` 接管，这里跳过。
-- `DeviceDiagnosticsPanel.vue`：人工弹窗里的「设备诊断状态」面板（`InteractionModal` 在交互带 `diagnostics` 时渲染）。分组展示「设备操控 → 设备诊断」页的所有变量（基本控制 8 项、状态监测 8 项、设备信息 3 项）及更新时间；变量标签/取值定义与 `DiagnosticsPage.vue` 共用 `lib/deviceDiagnostics.ts`（新增/改名诊断变量改那一份，两处同步）。
+- `InteractionModal.vue`：人工确认 / 人工输入数值弹窗（`mandatory` 模式的 `AppModal`）。接收页面轮询到的运行详情，`interactions` 非空就弹窗：显示测试项名、提示文字、设备诊断状态面板（`interaction.diagnostics` 存在时渲染 `DeviceDiagnosticsPanel.vue`，弹窗宽度随之放宽到 640px）、倒计时（配了超时）；数值弹窗有输入框 + 单位 + 允许范围，前端先按范围拦一道，后端 422 的提示显示在弹窗里。是非题（`lib/inputMode.ts` 判断：动作显式的 `input_mode` 优先，否则允许范围恰好 0~1、没填单位、提示文字以问号结尾）不显示输入框，改成「否 / 是」两个按钮，分别提交 `input` + `0` / `1`（与手输等价，断言照常判断）。按钮「终止测试」（二次确认后 `abort`）与「确认继续 / 提交数值 / 是 · 否」。「确认继续」与是 / 否按钮都不自动获焦（回车、扫码枪的换行不会替员工点掉确认或替员工选）；数值弹窗出现或切换时焦点进输入框，窗口重新获得焦点时也把焦点放回去。409（交互已被别处处理 / 已超时）静默当作已处理。发出 `done` 后页面立刻刷新一次运行状态。生产执行台（`ProductionPage.vue`）与单步调试窗口（`DebugModal.vue`）各挂一个。`kind=camera_view` 的交互由 `CameraLiveModal.vue` 接管，这里跳过。
+- `DeviceDiagnosticsPanel.vue`：人工弹窗里的「设备诊断状态」面板（`InteractionModal` 在交互带 `diagnostics` 时渲染）。分组展示「设备操控 → 设备诊断」页的变量（基本控制 / 状态监测 / 设备信息三组，只列测试项 `diagnostic_params` 勾选的那些；状态监测含 X/Y/Z/A 限位、探针、校准、急停、上盖开关、MQL、扩展输入（集尘器））；变量标签/取值定义与 `DiagnosticsPage.vue` 共用 `lib/deviceDiagnostics.ts`（新增/改名诊断变量改那一份，两处同步）。
 - `CameraLiveView.vue`：摄像头实时画面拉流组件（弹窗与手动控制页共用）。直连设备摄像头通道 `ws://<IP>:82/ws_video`，`onopen` 发 `start_stream`，收到二进制帧（每帧一张 JPEG）转 `URL.createObjectURL` 换 `<img>`；文本帧忽略；断线自动重连（2 秒 ×3 次），卸载 / 换 IP 即断开并 revoke 画面内存；实时 / 连接中 / 重连 / 失败状态都有角标或说明。
 - `CameraLiveModal.vue`：摄像头实时画面弹窗（`mandatory`，生产执行台与单步调试窗口各挂一个）。接管 `kind=camera_view` 的交互（`InteractionModal` 跳过）：`mode=device` 内嵌 `CameraLiveView` 直连设备拉流；`mode=simulator` 显示仿真占位动画（角标注明无真实摄像头）；`mode=unavailable` 说明取不到设备 IP、提示人工目视。按钮「确认（画面已检查）」（`action=camera_view`）与「终止测试」（二次确认），倒计时同人工确认弹窗。
 - `Pager.vue`：分页条（上一页 / 下一页 + “第 X–Y 条，共 N 条”），`change` 事件带回新页码。
 - `ToastHost.vue`：右下角 Toast 队列的渲染宿主。
 - `CommItemModal.vue`：全局“新建通讯项”弹窗（选协议类型 + 填显示名），常驻 `App.vue`，由 `stores/commItems.ts` 的 `openCommItemCreator()` 打开；创建后刷新通讯项摘要并回调 `onCreated`。
 - `ReportModal.vue`：报告详情弹窗。顶部结论条（合格 / 不合格、用时、报告编号、MES 状态），正文是逐项结果（断言明细、「打印变量」输出可展开）、流程快照、控制流记录、烧录记录、MES 上传记录；底部左侧「删除报告」（管理员，确认后进回收站——弹窗保持打开并提示已在回收站，可就地「恢复」），右侧「打印报告」「下载 JSON」「上传 MES」「关闭」。删除或恢复后发出 `changed`，`App.vue` 让 `reportsVersion` 加一，报告列表随之刷新。打印走 `printable` 规则，只打印这份报告。
-- `DebugModal.vue`：单步调试弹窗，含未结束调试会话的找回，见 8.6。
+- `DebugModal.vue`：单步调试弹窗，含未结束调试会话的找回，见 8.6。「单步」按测试项、「单步（动作）」只执行下一个动作；暂停时列出当前测试项的动作（后端 `debug.actions`，取自已保存的流程版本），光标停在即将执行的动作上、已执行的显示结果摘要；断点列表可展开测试项给单个动作设断点（`debugActionKey()` → `节点ID#动作序号`）；只执行 / 从选中步骤开始可勾「逐动作暂停」（`debug.step_unit = action`）。有暂停点的调试（`debug.pausable`）关窗口要中止，没有的关窗口后在后台跑完。
 - `ScriptImportModal.vue`：导入流程弹窗（流程文件 .json 的单个 / 全部两种文件、Excel 表格 .xlsx 三种来源），见 8.6。文件选择走隐藏的 `<input type="file">`（`pickFile()` 动态设置 `accept`，选完清空 `input.value`，同一个文件改完再选也能触发 `change`）。
 - `PasswordModal.vue`：修改密码（当前用户自己改：旧密码 + 两遍新密码），成功后 `markPasswordChanged()`。
 - `LocalFilePicker.vue`：工作站本地文件浏览（open/save 两种模式）。
@@ -1929,10 +1945,10 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 ### flash：固件烧录
 
 ```json
-{"type": "flash", "firmware": "app-v1.2.0.bin", "options": {"erase": true, "verify": true, "reset": true, "timeout_ms": 60000}, "save_as": "flash_result"}
+{"type": "flash", "firmware": "app-v1.2.0.bin", "options": {"erase": true, "verify": true, "reset": true}, "save_as": "flash_result"}
 ```
 
-按工位的烧录后端配置烧录已登记的固件（见 [固件烧录框架开发说明](FIRMWARE_FLASH.md)）。`firmware` 必填，填固件仓里的名称或 ID（可含 `${}`，运行时再解析）；`options` 可选（`erase` / `verify` / `reset` 布尔值、`timeout_ms` 1~600000）；`variables` 可选，传给后端模板的键值；`save_as` 可选，把烧录结果存成变量供后面的断言用。无论成败都写一条 `flash_records`，失败按测试项失败处理。
+按工位的烧录后端配置烧录已登记的固件（见 [固件烧录框架开发说明](FIRMWARE_FLASH.md)）。`firmware` 必填，填固件仓里的名称或 ID（可含 `${}`，运行时再解析）；`options` 可选（`erase` / `verify` / `reset` 布尔值；`timeout_ms` 可选 1~3600000，留空 = 用通道/后端配置或按固件大小自动估算，填了原样生效）；`variables` 可选，传给后端模板的键值；`save_as` 可选，把烧录结果存成变量供后面的断言用。测试项 `timeout_ms` 上限 1 小时，是烧录整体硬上限（烧录模板节点默认 30 分钟）。无论成败都写一条 `flash_records`，失败按测试项失败处理。
 
 ### assert：判定结果
 
@@ -2259,7 +2275,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 - 运行配置与自检（`tests/test_config.py`）：命令行 > 环境变量 > 配置文件 > 默认值、配置文件发现顺序（环境变量 / 程序目录）、TOML 解析与错误提示、未知键忽略、相对数据目录、打包版默认数据目录（`sys.frozen` / `sys._MEIPASS`）、`--check` 通过 / 失败的退出码、`main()` 把日志写进文件并把 `log_config=None` 交给 uvicorn、启动报配置错误时不启动、端口占用处理的 POSIX（lsof）分支解析。
 - Windows 发布包（PyInstaller 目录式，`packaging/`）：在构建出的 zip 解压后实测——`testsystem.exe --check`（配置文件发现、前端页面文件、全部硬件驱动库可导入）、用 `testsystem.conf` 指定端口启动、首页与静态资源、Excel 模板下载 → 导入 → 新建流程 → 仿真器 PASS、JSON 流程校验 / 新建 / 替换成 v2 / 重复绑定 409、2 通道老化各跑 3 轮 PASS（每个通道一个子进程）、`--restore`、`启动.bat --check`。同时修掉了打包脚本里的三个问题：spec 用 `pkgutil.walk_packages` 枚举 python-can 接口会触发 ETAS 驱动 DLL 加载失败、`collect_data_files` 未导入、uvicorn 的隐藏导入列表与当前版本不符；以及 `.bat` 用 UTF-8 + `chcp 65001` 时 cmd 会把半行当成命令执行（对照实验可复现，改为打包时转 GBK）。
 - Linux 发布包：只做了静态检查（`bash -n`、全部 LF、systemd 单元字段），**未在真实 Linux 上构建和运行**（开发机没有 WSL / Docker）。
-- 单步调试（`tests/test_debug_and_manual.py`）：命令交接期间不受理新命令（用“清事件很慢”的事件对象把竞态放大到必然出现——修复前这条测试失败，修复后通过）；上一条命令还没被执行线程取走时不受理新命令；调试暂停期间占着工位时，扫码预检与开始测试的提示里带上是谁占的、且不把它当作活动运行，`debug-active` 能找回它（管理员可查、操作工 403），中止后工位释放。另在真实服务上用探针复核：暂停后立刻连发“单步 → 继续”各 40 轮，顺序连发 0 条丢失，两线程同时发 0 条被覆盖。
+- 单步调试（`tests/test_debug_and_manual.py`）：命令交接期间不受理新命令（用“清事件很慢”的事件对象把竞态放大到必然出现——修复前这条测试失败，修复后通过）；上一条命令还没被执行线程取走时不受理新命令；调试暂停期间占着工位时，扫码预检与开始测试的提示里带上是谁占的、且不把它当作活动运行，`debug-active` 能找回它（管理员可查、操作工 403），中止后工位释放。另在真实服务上用探针复核：暂停后立刻连发“单步 → 继续”各 40 轮，顺序连发 0 条丢失，两线程同时发 0 条被覆盖。按动作单步（`step_action`）：v1 / v2 / 循环 / 并行分支逐动作暂停、测试项边界不重复停、自动重试从第 1 个动作前重新暂停、动作断点（`继续` 停在指定动作前）、暂停时间不计入测试项时限与耗时、`only`/`from` 逐动作暂停、参数校验（`step_unit`、动作断点的写法 / 越界 / 直接执行模式拒绝）、动作列表只给流程编排权限；开始调试后立刻中止不会卡在暂停点上（把“检查完中止、还没标记暂停”的窗口用慢快照放大到必然撞上——修复前这条测试失败）。
 - 接口文档一致性（`tests/test_docs_coverage.py`）：`docs/API.md` 必须覆盖应用里的每一个接口，也不能留着已经删掉的接口；标“公开”的接口与代码里的 `_PUBLIC_API_PATHS` 完全一致。接口清单取自 OpenAPI（这一版 FastAPI 把 `include_router` 进来的认证路由放在 `_IncludedRouter` 里，`app.routes` 顶层看不到）。
 - 接口级全量业务测试：对着隔离演练环境（`tools/sandbox.py`，虚拟设备 + 虚拟 MES）跑一遍全部业务，15 个模块 473 项断言全部通过，覆盖全部 101 个接口（含权限、错误码和边界：未登录 401、越权 403、非法参数 422、工位 / 资源冲突 409、MES 不可用 502）。
 - 浏览器逐页走查（同一套演练环境，桌面宽度 1440）：登录（错误密码提示、快捷填充）、生产测试（合格 / 不合格、「下一台」、报告弹窗）、老化（停止 / 重启通道、详情曲线）、报告中心（筛选、移入回收站、恢复、CSV 下载）、流程编排（搜索、三种编辑模式、Excel 与 JSON 导入、导出全部、单步调试与刷新后找回）、通讯配置、手动控制（内置仿真）、固件、MES 同步、系统设置三个页签、账号、改密全流程（旧密码失效、初始密码提醒消失），以及操作工和工程师两种受限视角（菜单范围、直接输入无权限地址被送回首页）。全程没有控制台报错或 Vue 警告。

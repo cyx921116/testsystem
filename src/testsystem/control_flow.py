@@ -285,8 +285,9 @@ class ControlFlowRunner:
         路径（path）作为 item_id 保证循环/子流程中同一节点每次出现都有独立记录；
         循环内的迭代次数会拼进显示名（“第 N 次”）。
         """
-        # 单步调试：断点模式在测试项真正开始前暂停（断点按节点 ID 匹配，循环/子流程里同一个
-        # 节点每次执行都会命中）；only/from 直接按执行范围跳过目标之前、或目标以外的测试项。
+        # 单步调试：有暂停点的调试（断点模式，或按动作粒度启动的直接执行模式）在测试项真正开始前暂停
+        # （断点按节点 ID 匹配，循环/子流程里同一个节点每次执行都会命中）；only/from 直接按执行范围
+        # 跳过目标之前、或目标以外的测试项。按动作粒度时每个动作执行前还会在 _execute_actions 里暂停。
         # 测试项在执行时才登记，所以起步即暂停时运行详情里还没有这一项，
         # 调试弹窗用 paused_at 反查流程定义显示下一步。
         session = self.service.debug_sessions.get(self.run["id"])
@@ -312,8 +313,9 @@ class ControlFlowRunner:
                         ("调试目标测试项已屏蔽，未执行（在流程编排里取消屏蔽后再调试）", self.run["id"]),
                     )
             return True
-        if session is not None and session.start_mode == "breakpoint":
-            self.service._debug_checkpoint(session, self.run["id"], step, context)
+        entered = False
+        if session is not None and session.pausable:
+            entered, _ = self.service._debug_checkpoint(session, self.run["id"], step, context)
         sequence = self._next_sequence()
         iteration = context.get("iteration")
         item_name = step["name"] if iteration is None else f"{step['name']}（第 {iteration} 次）"
@@ -364,6 +366,8 @@ class ControlFlowRunner:
                     self.service._flash_progress(self.run["id"], path), path,
                     prints=item_prints, attempt=attempt, timing=timing,
                     abort=abort_guard,
+                    # 测试项边界刚暂停过：那次暂停就是第 1 个动作之前，首次尝试不再重复停
+                    debug_skip_first=entered and attempt == 1,
                 )
                 final_status = "PASS"
                 final_message = "测试通过"

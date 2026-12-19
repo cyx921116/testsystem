@@ -2,6 +2,7 @@
 /** 设备诊断页：连接 Carvera 后像官方上位机的设备诊断页一样直接开关主轴/风扇/照明等，
  *  并实时查看限位、急停、温度与信号强度。连接与轮询与手动控制页共享（见 carveraConnection）。 */
 import { computed, onMounted, onUnmounted, reactive } from "vue";
+import MachineStatusCard from "../components/MachineStatusCard.vue";
 import { toast } from "../stores/toast";
 import { formatTime } from "../lib/format";
 import {
@@ -30,7 +31,7 @@ onUnmounted(() => window.clearInterval(pruneTimer));
 /** 指令下发后设备诊断回读有约 0.2~0.5s 滞后：开关先按目标值显示 3 秒，设备回读跟上或超时后恢复实际值 */
 const pendingControl = reactive<Record<string, { value: boolean; at: number }>>({});
 /** 滑条设定值：主轴默认 0（防止误启动），其余默认 100% */
-const setpoints = reactive<Record<string, number>>({ spindle: 0, spindle_fan: 100, laser: 100, ext_out: 100, vacuum: 100 });
+const setpoints = reactive<Record<string, number>>({ spindle: 0, spindle_fan: 100, machinefan: 100, laser: 100, ext_out: 100, vacuum: 100 });
 
 /** 诊断变量与人工弹窗共用同一份定义（lib/deviceDiagnostics.ts）；这里把当前回读值传进去。 */
 const snapshot = computed(() => ({ status: status.value, diag: diag.value }));
@@ -147,7 +148,7 @@ function onTransportChange(value: CarveraTransport) {
     <div class="page-toolbar">
       <div>
         <h2>设备诊断</h2>
-        <p>像设备诊断页一样直接开关主轴、风扇、照明、吹气等，并实时查看限位、急停、温度与信号强度；连接与手动控制页共享，离开页面即释放。</p>
+        <p>像设备诊断页一样直接开关主轴、风扇、照明、吹气等，并实时查看机器状态、限位、急停、温度与信号强度；连接与手动控制页共享，离开页面即释放。</p>
       </div>
       <div class="toolbar-actions">
         <span class="badge" :class="connBadge.className">{{ connBadge.text }}</span>
@@ -155,6 +156,9 @@ function onTransportChange(value: CarveraTransport) {
         <button class="btn btn-danger" :disabled="!connected" @click="estop">急停</button>
       </div>
     </div>
+
+    <!-- 机器状态：运行状态/进度/参数行，与手动控制共享连接与轮询 -->
+    <MachineStatusCard />
 
     <!-- 未连接：紧凑连接条（连接参数与手动控制页共用记忆） -->
     <article v-if="!connected" class="card diag-connect-card">

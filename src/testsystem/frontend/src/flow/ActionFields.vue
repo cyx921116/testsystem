@@ -8,6 +8,7 @@ import { computed } from "vue";
 import { carveraOperations, carveraParamSpecs, codecProtocols, receiveModeLabels, sendModeLabels } from "../lib/constants";
 import type { CarveraParamSpec } from "../lib/constants";
 import { backendLabels } from "../lib/flashBackends";
+import { resolveInputMode } from "../lib/inputMode";
 import type { FrameSpec, ParseSpec } from "../lib/types";
 import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
@@ -63,7 +64,7 @@ const legacyEncoding = computed(() =>
 /** 烧录高级选项是否偏离默认值：简易模式也要显示出来，避免已改过的设置被隐藏。 */
 const flashOptionsCustomized = computed(() => {
   const options = (props.action.options || {}) as Record<string, unknown>;
-  return (options.timeout_ms != null && Number(options.timeout_ms) !== 60000)
+  return (options.timeout_ms != null && options.timeout_ms !== "")
     || options.erase === false
     || options.verify === false
     || options.reset === false;
@@ -186,6 +187,15 @@ function updateFlasher(event: Event) {
   }
 }
 
+/** 烧录超时：留空就删掉键，让后端按通道配置/固件大小自动估算；填了原样保存。 */
+function setFlashTimeout(event: Event) {
+  const value = numberOrEmpty(event);
+  const options = { ...((props.action.options || {}) as Record<string, unknown>) };
+  if (value === "") delete options.timeout_ms;
+  else options.timeout_ms = value;
+  update({ options });
+}
+
 /** 流程烧录的运行时串口：留空就删掉字段（兼容旧通道里保存的串口）。 */
 function updateSerialPort(event: Event) {
   const port = inputValue(event).trim();
@@ -253,6 +263,23 @@ function setInputBound(key: "min" | "max", event: Event) {
   const value = numberOrEmpty(event);
   update({ [key]: value === "" ? undefined : value });
 }
+
+/** 人工输入的弹窗形式：选“自动判断”就不往流程 JSON 里写这个键（运行时按范围 / 单位 / 提示文字判断）。 */
+function setInputMode(event: Event) {
+  const value = selectValue(event);
+  update({ input_mode: value === "auto" ? undefined : value });
+}
+
+/** 弹窗形式下方的说明：自动判断时把判断结果和规则写出来，编辑的人不用跑一遍也知道会弹成什么样。 */
+const inputModeHint = computed(() => {
+  const mode = props.action.input_mode;
+  const choice = "「是」记 1、「否」记 0，后面的断言照常判断这个变量。";
+  if (mode === "yes_no") return `弹窗显示「是 / 否」两个按钮：${choice}最小值 / 最大值需包含 0 和 1。`;
+  if (mode === "number") return "弹窗显示数值输入框，员工填数提交（即使范围是 0~1）。";
+  return resolveInputMode(props.action) === "yes_no"
+    ? `按当前设置，运行时显示「是 / 否」按钮（范围 0~1、未填单位、提示以问号结尾）：${choice}`
+    : "按当前设置，运行时显示数值输入框。允许范围是 0~1、没填单位且提示文字以问号结尾时，会自动改成「是 / 否」按钮（是=1、否=0）。";
+});
 
 /** 人工输入的下发命令：清空 = 只存变量不下发（删掉这个键）。 */
 function setInputSendData(event: Event) {
@@ -598,6 +625,15 @@ function openPicker(spec: CarveraParamSpec) {
       </span>
       <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工填数提交后才继续；文字里可以写 ${变量名} 显示当时的值。</small>
     </label>
+    <label class="pilot-field">
+      <span>弹窗形式</span>
+      <select :value="String(action.input_mode || 'auto')" @change="setInputMode($event)">
+        <option value="auto">自动判断</option>
+        <option value="yes_no">是 / 否 按钮</option>
+        <option value="number">数值输入框</option>
+      </select>
+      <small class="pilot-field-hint">{{ inputModeHint }}</small>
+    </label>
     <div class="pilot-field-grid">
       <label class="pilot-field">
         <span>保存为变量</span>
@@ -713,8 +749,8 @@ function openPicker(spec: CarveraParamSpec) {
     </div>
     <div v-if="!simple || flashOptionsCustomized" class="pilot-field-grid">
       <label class="pilot-field">
-        <span>烧录超时 ms</span>
-        <input type="number" min="1" :value="Number((action.options as Record<string, unknown>)?.timeout_ms ?? 60000)" @input="update({ options: { ...((action.options || {}) as Record<string, unknown>), timeout_ms: Number(inputValue($event)) } })">
+        <span>烧录超时 ms（留空自动）</span>
+        <input type="number" min="1" :value="(action.options as Record<string, unknown>)?.timeout_ms == null ? '' : Number((action.options as Record<string, unknown>).timeout_ms)" placeholder="留空 = 按固件大小自动估算" @input="setFlashTimeout($event)">
       </label>
       <label v-for="key in ['erase', 'verify', 'reset']" :key="key" class="pilot-field">
         <span>{{ { erase: '烧录前擦除', verify: '烧录后校验', reset: '烧录后复位' }[key] }}</span>

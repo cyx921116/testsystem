@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 固件管理页：固件仓（一个固件一行，版本历史收进右侧抽屉）+ 烧录通道两个页签；登记走弹窗。 */
+/** 固件管理页：固件仓（一行并排两列卡片，版本历史收进右侧抽屉）+ 烧录通道两个页签；登记走弹窗。 */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { api } from "../lib/api";
@@ -20,7 +20,7 @@ const route = useRoute();
 const tab = ref<"repo" | "channels">("repo");
 const guideOpen = ref(false);
 
-// ---------- 固件仓：一个固件一行 ----------
+// ---------- 固件仓：一行并排两列卡片 ----------
 
 const search = ref("");
 /** 产品筛选："" = 全部，"(通用)" = 未指定产品型号的固件，其余为具体产品型号（按当前版本的登记信息匹配）。 */
@@ -375,38 +375,38 @@ onMounted(async () => {
           </select>
         </div>
       </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead><tr><th>固件</th><th>当前版本</th><th>产品 / 部件</th><th>类型 / 地址</th><th>大小</th><th>SHA-256</th><th>登记时间</th><th>操作</th></tr></thead>
-          <tbody>
-            <tr v-for="row in pagedRows" :key="row.name">
-              <td>
-                <button class="name-link sn-primary" type="button" @click="openDrawer(row.name)">{{ row.name }}</button>
-                <span class="sn-secondary">{{ row.current.description || "" }}</span>
-              </td>
-              <td>
-                <span class="sn-primary">v{{ row.current.version }}<span class="badge-current">当前</span></span>
-                <span class="sn-secondary">{{ row.versions.length }} 个版本</span>
-              </td>
-              <td>
-                <span class="sn-primary">{{ row.current.product_model || "通用" }}</span>
-                <span class="sn-secondary">{{ row.current.component || "—" }}</span>
-              </td>
-              <td>
-                <span v-if="firmwareRole(row.current)" class="sn-primary">{{ firmwareRole(row.current) }}</span>
-                <span class="sn-secondary mono">{{ firmwareRange(row.current) }}</span>
-              </td>
-              <td>{{ formatSize(row.current.size) }}</td>
-              <td><button class="sha-btn mono" type="button" :title="`点击复制完整 SHA-256：${row.current.sha256}`" @click="copySha(row.current.sha256)">{{ String(row.current.sha256 || "").slice(0, 12) }}…</button></td>
-              <td>{{ formatTime(row.current.registered_at) }}</td>
-              <td>
-                <button class="btn btn-small btn-secondary" :disabled="verifying === row.current.id" @click="verify(row.current)">校验</button>
-                <button class="btn btn-small btn-secondary" @click="openDrawer(row.name)">历史（{{ row.versions.length }}）</button>
-              </td>
-            </tr>
-            <tr v-if="!filteredRows.length"><td colspan="8" class="empty-row">{{ data.firmware.length ? "当前筛选下没有固件" : "固件仓为空，点右上角「登记固件」入仓第一份固件" }}</td></tr>
-          </tbody>
-        </table>
+      <!-- 固件仓：一行并排两列卡片，版本历史在右侧抽屉 -->
+      <div class="fw-grid">
+        <article v-for="row in pagedRows" :key="row.name" class="fw-card" title="点击查看版本历史" @click="openDrawer(row.name)">
+          <div class="fw-card-h">
+            <b class="mono">{{ row.name }}</b>
+            <span class="badge-current ver">v{{ row.current.version }} · 当前</span>
+            <span class="sp" />
+            <span class="fw-count">{{ row.versions.length }} 版本</span>
+          </div>
+          <div class="fw-meta">
+            <span><em>产品</em>{{ row.current.product_model || "通用" }}</span>
+            <span><em>部件</em>{{ row.current.component || "通用" }}</span>
+            <span><em>角色</em>{{ firmwareRole(row.current) || "—" }}</span>
+            <span class="mono"><em>地址</em>{{ firmwareRange(row.current) }}</span>
+          </div>
+          <div class="fw-cur">
+            <div class="fw-cur-row">
+              <span class="fw-sub">大小</span>
+              <span class="mono">{{ formatSize(row.current.size) }}</span>
+              <span class="fw-sub">SHA</span>
+              <button class="sha-btn mono" type="button" :title="`点击复制完整 SHA-256：${row.current.sha256}`" @click.stop="copySha(row.current.sha256)">{{ String(row.current.sha256 || "").slice(0, 12) }}…</button>
+            </div>
+            <div class="fw-cur-sub">{{ formatTime(row.current.registered_at) }}{{ row.current.description ? ` · ${row.current.description}` : "" }}</div>
+          </div>
+          <div class="fw-card-f">
+            <button class="fw-link" type="button" @click.stop="openDrawer(row.name)">版本历史 →</button>
+            <button class="btn btn-small btn-secondary" :disabled="verifying === row.current.id" @click.stop="verify(row.current)">校验</button>
+            <span class="sp" />
+            <span class="fw-sub">当前 v{{ row.current.version }}</span>
+          </div>
+        </article>
+        <p v-if="!filteredRows.length" class="empty-row fw-empty">{{ data.firmware.length ? "当前筛选下没有固件" : "固件仓为空，点右上角「登记固件」入仓第一份固件" }}</p>
       </div>
       <div v-if="filteredRows.length" class="card-body">
         <Pager :page="page" :page-size="pageSize" :total="filteredRows.length" @change="page = $event" />
@@ -548,12 +548,32 @@ onMounted(async () => {
 .repo-filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .repo-search { width: 220px; max-width: 100%; flex: 1 1 180px; height: 30px; }
 .repo-filters select { max-width: 100%; height: 30px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font-size: 12.5px; }
-/* 名称可点开版本历史；SHA 点击复制 */
-.name-link { padding: 0; color: var(--text); font-weight: 600; text-align: left; cursor: pointer; }
-.name-link:hover { color: var(--primary-strong); }
+/* 固件仓：一行并排两列卡片，整卡可点开版本历史 */
+.fw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 14px 18px 6px; }
+.fw-card { display: flex; flex-direction: column; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); cursor: pointer; transition: border-color .18s, transform .18s; }
+.fw-card:hover { border-color: var(--primary-border); transform: translateY(-1px); }
+.fw-card-h { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.fw-card-h b { font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-card-h .sp, .fw-card-f .sp { flex: 1; }
+.fw-count { flex: none; font-size: 10.5px; color: var(--text-3); background: var(--surface-3); border-radius: 8px; padding: 1px 8px; }
+.fw-meta { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; margin-bottom: 10px; }
+.fw-meta span { font-size: 12px; color: var(--text-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-meta em { margin-right: 6px; color: var(--text-3); font-size: 10.5px; font-style: normal; }
+.fw-cur { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; display: grid; gap: 4px; }
+.fw-cur-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.fw-cur-row .mono { font-size: 11.5px; color: var(--text); }
+.fw-sub { color: var(--text-3); font-size: 10.5px; }
+.fw-cur-sub { color: var(--text-3); font-size: 10.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-card-f { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 10px; }
+.fw-link { padding: 0; border: none; background: transparent; color: var(--link); font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.fw-link:hover { color: var(--primary-strong); }
+.fw-empty { grid-column: 1 / -1; }
+@media (max-width: 900px) { .fw-grid { grid-template-columns: 1fr; } }
+/* SHA 点击复制 */
 .sha-btn { padding: 0; color: var(--text-3); font-size: 11.5px; cursor: copy; }
 .sha-btn:hover { color: var(--text); }
 .badge-current { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: var(--primary-soft); color: var(--primary-strong); font-size: 10.5px; line-height: 18px; vertical-align: 1px; }
+.badge-current.ver { flex: none; margin-left: 0; font-weight: 600; white-space: nowrap; }
 /* 版本历史抽屉：右侧滑出，层级低于 AppModal（确认框/登记弹窗叠在上面） */
 .drawer-backdrop { position: fixed; inset: 0; z-index: 90; background: rgba(0, 0, 0, .5); display: flex; justify-content: flex-end; }
 .drawer { width: min(440px, 92vw); height: 100%; background: var(--surface); border-left: 1px solid var(--border-strong); display: flex; flex-direction: column; box-shadow: -12px 0 32px rgba(0, 0, 0, .35); }

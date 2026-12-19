@@ -36,7 +36,8 @@ export function createAction(type: string, protocol?: string): Action {
     extract: { type, source: "${last_response}", pattern: "([\\d.]+)", variable: "value" },
     assert: { type, actual: "${response}", operator: "equals", expected: "PASS" },
     sleep: { type, duration_ms: 500 },
-    flash: { type, firmware: "", target: "", save_as: "flash_result", options: { erase: true, verify: true, reset: true, timeout_ms: 60000 } },
+    // 烧录超时留空 = 用通道/后端配置（按固件大小自动估算），填了才按动作超时算
+    flash: { type, firmware: "", target: "", save_as: "flash_result", options: { erase: true, verify: true, reset: true } },
     // 蓝牙配网：ssid 支持 ${变量}；设备留空自动扫描取信号最强的 Makera 设备，结果可断言 ${变量.ok}
     ble_provision: {
       type, ssid: "", password: "", device_name: "", device_address: "", save_as: "ble_result",
@@ -258,15 +259,23 @@ export interface DebugTestNode {
   /** 所在位置（主流程 / TRUE / 分支名 / 循环体 / 子任务名），用于在断点列表里区分同名测试项 */
   scope: string;
   depth: number;
+  /** 测试项的动作列表（断点列表展开后按动作勾选动作断点） */
+  actions: Record<string, any>[];
+}
+
+/** 动作断点的键：测试节点 ID + # + 动作序号（从 0 起），与后端开始调试接口、执行器同一写法。 */
+export function debugActionKey(nodeId: string, index: number): string {
+  return `${nodeId}#${index}`;
 }
 
 export function collectDebugTestNodes(definition: any): DebugTestNode[] {
   if (!definition) return [];
   const result: DebugTestNode[] = [];
+  const actionsOf = (node: any): Record<string, any>[] => (Array.isArray(node?.actions) ? node.actions : []);
   if (Number(definition.schema_version || 1) === 1) {
     (definition.steps || []).forEach((step: any, index: number) => {
       if (!step?.id) return;
-      result.push({ id: String(step.id), name: step.name || `第 ${index + 1} 项`, scope: "步骤列表", depth: 0 });
+      result.push({ id: String(step.id), name: step.name || `第 ${index + 1} 项`, scope: "步骤列表", depth: 0, actions: actionsOf(step) });
     });
     return result;
   }
@@ -275,7 +284,7 @@ export function collectDebugTestNodes(definition: any): DebugTestNode[] {
       if (!node) return;
       const type = node.type || "test";
       if (type === "test") {
-        if (node.id) result.push({ id: String(node.id), name: node.name || "（未命名）", scope, depth });
+        if (node.id) result.push({ id: String(node.id), name: node.name || "（未命名）", scope, depth, actions: actionsOf(node) });
         return;
       }
       if (type === "condition") {

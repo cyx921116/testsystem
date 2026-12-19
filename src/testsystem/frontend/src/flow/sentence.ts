@@ -3,6 +3,7 @@
  * 卡片收起时也能一眼看懂这项在测什么、怎么判、失败怎么办。
  * 只用于展示（编辑时实时更新），不参与编译与执行。
  */
+import { resolveInputMode } from "../lib/inputMode";
 import { operatorLabels } from "./types";
 
 function text(value: unknown, max = 48): string {
@@ -52,7 +53,10 @@ export function actionSentence(action: Record<string, any>): string {
     case "confirm":
       return `弹窗确认：${text(action.message, 40) || "请确认后继续"}`;
     case "input":
-      return `弹窗输入 ${text(action.variable, 18) || "数值"}：${text(action.message, 32)}`;
+      // 是非题（弹窗是「是 / 否」按钮）说成“选择”，要填数的测量值说成“输入”
+      return resolveInputMode(action) === "yes_no"
+        ? `弹窗选择是 / 否 ${text(action.variable, 18) || "结果"}：${text(action.message, 32)}`
+        : `弹窗输入 ${text(action.variable, 18) || "数值"}：${text(action.message, 32)}`;
     case "camera_view":
       return `查看摄像头画面：${text(action.message, 36) || "请确认画面"}`;
     case "ble_provision":
@@ -82,7 +86,12 @@ export function nodeSentence(node: Record<string, any>): string {
     return `调用子任务「${node.subflow || "未选择"}」`;
   }
   const actions = node?.actions || [];
-  const body = actions.length ? actions.map(actionSentence).join("，然后") : "还没有配置动作";
+  // 已屏蔽的动作照常列出来但标明“（已屏蔽）”：卡片收起时也能看出这一项实际会执行哪些动作
+  const body = actions.length
+    ? actions
+        .map((action: Record<string, any>) => `${actionSentence(action)}${action.disabled === true ? "（已屏蔽）" : ""}`)
+        .join("，然后")
+    : "还没有配置动作";
   const fail = node.on_fail === "continue" ? "（失败后继续）" : "";
   return `${body}${fail}`;
 }
