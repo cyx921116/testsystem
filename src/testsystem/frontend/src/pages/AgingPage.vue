@@ -13,7 +13,7 @@ import AgingJobModal from "../components/AgingJobModal.vue";
 import NavIcon from "../components/NavIcon.vue";
 import { api } from "../lib/api";
 import { agingBadgeClass, agingJobStatusLabels } from "../lib/constants";
-import { formatUptime } from "../lib/format";
+import { formatTime, formatUptime } from "../lib/format";
 import { playAlarm, playTick } from "../lib/sound";
 import type { AgingChannel, AgingJob, AgingJobSummary, ScriptInfo } from "../lib/types";
 import { confirmDialog } from "../stores/confirm";
@@ -40,6 +40,13 @@ const detailChannel = computed(() => job.value?.channels.find((channel) => chann
 
 /** 通道流程下拉里列的流程：启用中的（停用的流程设置时会 404，不列出来） */
 const enabledScripts = computed(() => scripts.value.filter((script) => script.enabled));
+
+/** 跨任务汇总（页头一排数字）：运行中的任务数 / 通道数 / 失败+异常通道数 */
+const totals = computed(() => ({
+  jobs: jobs.value.filter((item) => item.status === "RUNNING").length,
+  running: jobs.value.reduce((sum, item) => sum + item.summary.running, 0),
+  failed: jobs.value.reduce((sum, item) => sum + item.summary.fail, 0),
+}));
 
 /** 任务参数摘要（看板标题下的一排标签）：模式单独做成选中 chip，其余依次排开 */
 const chips = computed(() => {
@@ -308,7 +315,14 @@ onUnmounted(() => {
 
 <template>
   <div>
-    <div class="page-head"><h2>老化测试</h2></div>
+    <div class="page-head">
+      <h2>老化测试</h2>
+      <div v-if="jobs.length" class="stat-strip">
+        <span class="stat"><b>{{ totals.jobs }}</b>个任务运行中</span>
+        <span class="stat"><b>{{ totals.running }}</b>个通道运行中</span>
+        <span class="stat" :class="{ fail: totals.failed > 0 }"><b>{{ totals.failed }}</b>失败 / 异常</span>
+      </div>
+    </div>
 
     <div class="aging-layout">
       <aside class="card job-list">
@@ -317,6 +331,8 @@ onUnmounted(() => {
           <li v-for="item in jobs" :key="item.id" :class="{ active: item.id === selectedId }" @click="select(item.id)">
             <strong>{{ item.name }}</strong>
             <span class="job-item-sub">{{ jobMode(item) }} · {{ jobDuration(item) }} · {{ jobFail(item) }}</span>
+            <span class="job-item-sub">运行 {{ item.summary.running }}/{{ item.summary.total }} · 失败 {{ item.summary.fail }} · 失败轮次 {{ item.fails }}</span>
+            <span class="job-item-meta">{{ formatTime(item.created_at) }}</span>
             <span class="badge" :class="agingBadgeClass[item.status]">{{ agingJobStatusLabels[item.status] }}</span>
             <button class="job-delete" type="button" title="删除任务" aria-label="删除任务" @click.stop="removeJob(item)">×</button>
           </li>
@@ -404,8 +420,12 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.page-head { margin-bottom: 14px; }
+.page-head { margin-bottom: 14px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 18px; }
 .page-head h2 { font-size: 20px; font-weight: 600; letter-spacing: .02em; }
+.stat-strip { display: flex; align-items: baseline; gap: 16px; }
+.stat { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+.stat b { margin-right: 4px; color: var(--text); font-family: var(--mono); font-size: 16px; font-weight: 700; }
+.stat.fail b { color: var(--fail); }
 .aging-layout { display: flex; gap: 14px; align-items: flex-start; }
 
 /* 左侧：250px 任务卡 */
@@ -421,6 +441,7 @@ onUnmounted(() => {
 .job-items li.active { border-color: var(--primary-border); background: var(--primary-soft); }
 .job-items strong { font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
 .job-item-sub { color: var(--text-3); font-size: 10.5px; overflow-wrap: anywhere; }
+.job-item-meta { color: var(--text-4); font-size: 10px; font-variant-numeric: tabular-nums; }
 .job-items .badge { height: 18px; padding: 0 6px; font-size: 10px; margin-top: 4px; width: max-content; }
 .job-delete {
   position: absolute; top: 6px; right: 6px; width: 18px; height: 18px; padding: 0;

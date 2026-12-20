@@ -1,1 +1,0 @@
-import{T as e,c as t,h as n,i as r,lt as i,st as a}from"./runtime-core.esm-bundler-D7Wc-24a.js";var o=n({__name:`StatusBadge`,props:{status:{}},setup(n){let o=n,s=r(()=>o.status||`PENDING`);return(n,r)=>(e(),t(`span`,{class:a([`badge`,`badge-${s.value.toLowerCase()}`])},i(s.value),3))}});export{o as t};

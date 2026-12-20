@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 机器状态卡：运行状态 + 加工进度 + 刀具/主轴/进给/激光/探针参数行 + 原始 JSON。
- *  放在设备诊断标签；与手动控制共享同一连接与状态轮询（carveraConnection）。 */
+ *  手动控制与设备诊断标签都在用；与手动控制共享同一连接与状态轮询（carveraConnection）。 */
 import { computed, ref } from "vue";
 import { connected, status, statusError, updatedAt } from "../stores/carveraConnection";
 

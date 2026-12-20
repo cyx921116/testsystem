@@ -1,0 +1,1 @@
+import{T as e,c as t,ct as n,h as r,i,ut as a}from"./runtime-core.esm-bundler-CndT3Inf.js";var o=r({__name:`StatusBadge`,props:{status:{}},setup(r){let o=r,s=i(()=>o.status||`PENDING`);return(r,i)=>(e(),t(`span`,{class:n([`badge`,`badge-${s.value.toLowerCase()}`])},a(s.value),3))}});export{o as t};

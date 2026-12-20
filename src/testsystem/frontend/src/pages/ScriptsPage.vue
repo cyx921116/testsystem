@@ -7,6 +7,8 @@ import { clone, downloadBlob, downloadText, fileTimestamp } from "../lib/format"
 import type { MasterItem, ScriptInfo, TestRun } from "../lib/types";
 import { createNode, retryAskStats, setAllRetryAsk } from "../flow/model";
 import FlowTimelineEditor from "../flow/FlowTimelineEditor.vue";
+import StepListEditor from "../flow/StepListEditor.vue";
+import OutlineEditor from "../flow/OutlineEditor.vue";
 import JsonFlowEditor from "../flow/JsonFlowEditor.vue";
 import AppModal from "../components/AppModal.vue";
 import DebugModal from "../components/DebugModal.vue";
@@ -38,7 +40,7 @@ const librarySummary = computed(() => {
   const enabled = data.scripts.filter((script) => script.enabled).length;
   return `共 ${total} 条流程 · ${enabled} 条启用`;
 });
-const mode = ref<"timeline" | "json">("timeline");
+const mode = ref<"list" | "outline" | "timeline" | "json">("timeline");
 const validation = ref<{ valid: boolean; message?: string; errors?: string[] } | null>(null);
 const librarySearch = ref("");
 const statusFilter = ref<"all" | "enabled" | "disabled">("all");
@@ -177,8 +179,21 @@ function onBeforeUnload(event: BeforeUnloadEvent) {
 /** 步骤式（v1）流程：直接编辑测试项保持 v1，引入控制节点才升级 v2。 */
 const isV1 = computed(() => !!draft.value && Number(draft.value.schema_version || 1) === 1);
 
-/** 流程图 / JSON 切换：从 JSON 切走时还有没解析回草稿的输入要先确认，避免静默丢掉。 */
-async function pickMode(next: "timeline" | "json") {
+/** 用户手动选过编辑模式后，切到另一条流程时不再强行拉回默认。 */
+const modePicked = ref(false);
+watch(draftId, () => {
+  if (!draft.value || modePicked.value) return;
+  mode.value = isV1.value ? "list" : "outline";
+});
+watch(isV1, (v1) => {
+  // v1 引入控制节点升级成 v2（或 JSON 里改回 v1）时跟随格式切换默认模式；用户选过就尊重用户
+  if (modePicked.value) return;
+  if (v1 && mode.value === "outline") mode.value = "list";
+  if (!v1 && mode.value === "list") mode.value = "outline";
+});
+
+/** 列表 / 大纲 / 流程图 / JSON 切换：从 JSON 切走时还有没解析回草稿的输入要先确认，避免静默丢掉。 */
+async function pickMode(next: "list" | "outline" | "timeline" | "json") {
   if (mode.value === "json" && next !== "json" && jsonDirty.value) {
     const ok = await confirmDialog({
       title: "JSON 还有未生效的修改",
@@ -189,6 +204,7 @@ async function pickMode(next: "timeline" | "json") {
     if (!ok) return;
     jsonDirty.value = false;
   }
+  modePicked.value = true;
   mode.value = next;
 }
 
@@ -570,15 +586,6 @@ const stationOptions = computed(() => {
   return masterOptions(compatible, draft.value?.station_code || "", "不限工站", data.master.stations);
 });
 
-/** 失败复测上限下拉：常用档位 + 跟随工位策略；当前值不在档位里时兜底保留。 */
-const retestOptions = computed(() => {
-  const current = draft.value?.max_retests;
-  const presets = [0, 1, 2, 3, 5];
-  const values = current !== undefined && current !== null && !presets.includes(Number(current))
-    ? [...presets, Number(current)] : presets;
-  return [{ value: "", label: "跟随工位策略" }, ...values.map((v) => ({ value: String(v), label: `${v} 次` }))];
-});
-
 /** 校验错误点击定位：支持「节点名」与 steps[0].then[1] 路径两种后端错误文案。 */
 async function locateError(error: string) {
   const named = error.match(/「([^」]+)」/);
@@ -932,7 +939,7 @@ onUnmounted(() => {
 // 不能用 inert：它连滚轮一起禁掉，长流程就看不完了。这里只拦“会改内容”的操作，展开 / 收起 / 选中 / 搜索 / 滚轮照常。
 
 /** 只读时也要能用的按钮和输入框：展开卡片 / 切换子任务 / 节点定位搜索 / 流程库搜索筛选 */
-const READONLY_USABLE = ".flw-h, .flw-caret, .flw-search, .flw-flow-select, .flw-head, .library-search, .library-filter, .library-tools .btn-ghost, .script-group-summary, .script-list-item, .script-more-btn";
+const READONLY_USABLE = ".flw-h, .flw-caret, .flw-search, .flw-flow-select, .flw-head, .library-search, .library-filter, .library-tools .btn-ghost, .script-group-summary, .script-list-item, .script-more-btn, .step-caret, .step-link, .outline-toggle, .outline-toolbar .outline-link:not(.danger), .outline-help .outline-icon-btn, .outline-subflows select, .outline-search-wrap, .outline-search-menu, .outline-mode-seg button, .outline-summary-card .outline-link, .outline-detail-close";
 /** 只读可用的区域里照样要拦的：上移 / 下移 / 复制 / 删除 / 插入 / 添加分支 / 子任务增删 */
 const READONLY_MUTATING = ".flw-ops, .flw-add, .flw-lane-add, .flw-branch-add, .flw-pal, .flw-toolbar .flw-tool, .flw-empty-main button, .script-item-menu";
 /** 会改内容的控件 */
@@ -1085,9 +1092,16 @@ function onSaveShortcut(event: KeyboardEvent) {
             </label>
             <label class="meta-field">
               <span>失败复测上限</span>
-              <select :value="draft.max_retests ?? ''" aria-label="失败复测上限" @change="onMetaInput('max_retests', $event)">
-                <option v-for="option in retestOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-              </select>
+              <input
+                type="number"
+                min="0"
+                max="20"
+                step="1"
+                placeholder="跟随工位策略"
+                aria-label="失败复测上限"
+                :value="draft.max_retests ?? ''"
+                @input="onMetaInput('max_retests', $event)"
+              >
             </label>
             <label class="meta-check" :title="`一键设置本流程全部测试项（含条件/并行/循环与子任务内测试项，共 ${retryAskState.total} 项）失败后是否弹窗询问操作员重测`">
               <input
@@ -1102,6 +1116,7 @@ function onSaveShortcut(event: KeyboardEvent) {
             </label>
             <span class="meta-sp" />
             <button
+              v-if="mode === 'timeline'"
               type="button"
               class="ed-switch"
               :class="{ on: !simpleMode }"
@@ -1111,8 +1126,10 @@ function onSaveShortcut(event: KeyboardEvent) {
               @click="setSimpleMode(!simpleMode)"
             ><i /><span>{{ simpleMode ? "简易模式" : "专家模式" }}</span></button>
             <div class="mode-switch" role="group" aria-label="编辑模式">
+              <button :class="{ active: mode === 'list' }" title="步骤列表：v1 逐条编辑测试项；v2 列出顶层节点，控制节点请到大纲或流程图编辑" @click="pickMode('list')">列表</button>
+              <button :class="{ active: mode === 'outline' }" title="大纲：一行一个节点，控制流（条件/并行/循环/子任务）结构一目了然" @click="pickMode('outline')">大纲</button>
               <button :class="{ active: mode === 'timeline' }" title="流程时间线：垂直流程图，点击卡片就地编辑，分支泳道常显" @click="pickMode('timeline')">流程图</button>
-              <button :class="{ active: mode === 'json' }" @click="pickMode('json')">JSON</button>
+              <button :class="{ active: mode === 'json' }" title="JSON：直接编辑定义，适合批量调整与粘贴" @click="pickMode('json')">JSON</button>
             </div>
           </div>
         </header>
@@ -1209,9 +1226,11 @@ function onSaveShortcut(event: KeyboardEvent) {
             </div>
           </aside>
 
-          <!-- 流程时间线 / JSON：共享同一份草稿 -->
+          <!-- 列表 / 大纲 / 流程图 / JSON 四种编辑模式：共享同一份草稿 -->
           <div class="ed-flow">
-            <FlowTimelineEditor v-if="mode === 'timeline'" ref="timelineRef" :draft="draft" :flow-key="draftKey" :simple="simpleMode" @change="(next) => (draft = next)" />
+            <StepListEditor v-if="mode === 'list'" :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" @open-outline="pickMode('outline')" />
+            <OutlineEditor v-else-if="mode === 'outline'" :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" />
+            <FlowTimelineEditor v-else-if="mode === 'timeline'" ref="timelineRef" :draft="draft" :flow-key="draftKey" :simple="simpleMode" @change="(next) => (draft = next)" />
             <JsonFlowEditor v-else :key="draftId ?? 'new'" :draft="draft" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
           </div>
         </div>

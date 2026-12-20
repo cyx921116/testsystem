@@ -39,6 +39,13 @@ function metric(value: number): string {
   return Number.isFinite(value) ? String(Number(value.toPrecision(5))) : "—";
 }
 
+/** 累计运行时长 hh:mm:ss。 */
+function clock(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(Math.floor(total / 3600))}:${pad(Math.floor((total % 3600) / 60))}:${pad(total % 60)}`;
+}
+
 /** 这个通道对流程里的某个通讯项实际使用的通讯项（没映射就用流程自己的）。 */
 function actualName(commName: string): string {
   return props.channel.comm[commName] || commName;
@@ -153,6 +160,12 @@ const cyclesTarget = computed(() => props.job.config.max_cycles || 0);
       </div>
     </div>
 
+    <div class="channel-stats">
+      <div><strong>{{ channel.pass_count }}</strong><span>通过</span></div>
+      <div :class="{ bad: channel.fail_count > 0 }"><strong>{{ channel.fail_count }}</strong><span>失败</span></div>
+      <div><strong>{{ clock(channel.elapsed_s) }}</strong><span>运行时长</span></div>
+    </div>
+
     <p class="channel-now" :class="{ live: channel.running }">
       <template v-if="channel.pending">正在启动通道进程…</template>
       <template v-else-if="channel.running">正在执行：<b>{{ channel.current_step_name || "等待下一轮" }}</b></template>
@@ -215,6 +228,13 @@ const cyclesTarget = computed(() => props.job.config.max_cycles || 0);
 .channel-cycles { color: var(--text-3); font-size: 11px; line-height: 1.55; }
 .channel-ops { display: flex; flex-direction: column; gap: 5px; flex: none; }
 .channel-ops .btn { min-width: 56px; }
+
+/* 累计统计：通过 / 失败 / 运行时长（轮次在上方进度环旁边） */
+.channel-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.channel-stats > div { display: grid; gap: 1px; padding: 6px 9px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--border); }
+.channel-stats strong { font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--text); }
+.channel-stats span { color: var(--text-3); font-size: 10.5px; }
+.channel-stats .bad strong { color: var(--fail); }
 
 .channel-now { margin: 0; min-height: 17px; color: var(--text-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .channel-now.live { color: var(--running); }

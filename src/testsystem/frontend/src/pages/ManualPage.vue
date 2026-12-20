@@ -10,6 +10,7 @@ import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
 import { toast } from "../stores/toast";
 import CameraLiveView from "../components/CameraLiveView.vue";
+import MachineStatusCard from "../components/MachineStatusCard.vue";
 const CncModel = defineAsyncComponent(() => import("../components/CncModel3D.vue"));
 import {
   baudrate, baudrates, bootstrap, canConnect, connect, connectSimulator, disconnect, connBadge, connError,
@@ -23,8 +24,8 @@ import {
 
 const CONNECT_API = "/api/manual/carvera";
 
-const JOG_STEPS = [0.1, 1, 5, 10];
-const jogDistance = ref(5);
+const JOG_STEPS = [0.1, 1, 5, 10, 50];
+const jogDistance = ref(10);
 
 // ---------- 点动：方向即按钮位置。方向基准可切换：工作台（默认，箭头=工作台实际移动）/ 刀具（箭头=刀具相对工件，ISO 841）。
 // 工作台移动机型上固件 +X/+Y 是刀具相对方向，与工作台实际移动相反，故工作台基准下 X/Y 下发符号取反；Z/A 不受影响。 ----------
@@ -724,6 +725,9 @@ onUnmounted(() => {
           </div>
         </div>
       </article>
+
+      <!-- 机器状态卡：状态 / 加工进度 / 刀具·主轴·进给·激光·探针 / 原始 JSON（与设备诊断标签同一组件，共享连接） -->
+      <MachineStatusCard class="span2" />
 
       <div class="manual-aux span2">
         <article class="card manual-motion-card">

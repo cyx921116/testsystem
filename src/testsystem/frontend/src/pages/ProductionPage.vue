@@ -212,6 +212,10 @@ const currentItem = computed(() => run.value?.items.find((item) => item.status =
 const firstFailure = computed(() =>
   run.value?.items.find((item) => item.status === "FAIL" && !String(item.message || "").includes("未执行")) || null);
 
+/** 失败 / 异常的测试项数：表头直接给操作员一个数，不用逐行找。 */
+const failedCount = computed(() =>
+  run.value?.items.filter((item) => item.status === "FAIL" || item.status === "ERROR").length ?? 0);
+
 function itemStateText(status: string): string {
   return { PASS: "通过", FAIL: "失败", RUNNING: "执行中", PENDING: "待测", SKIP: "跳过" }[status] || status;
 }
@@ -666,6 +670,7 @@ onUnmounted(() => {
           <span class="mono">{{ run ? `${run.sn} · ${run.station} · ${run.operator}` : (scan ? `${scan.sn} · 已绑定当前流程` : "等待扫描产品") }}</span>
         </div>
         <div class="table-head-side">
+          <span v-if="failedCount" class="item-total fail-total">失败 {{ failedCount }}</span>
           <span class="item-total">共 {{ tableItems.length }} 项</span>
           <span v-if="running" class="follow-state" :class="{ paused: !following }"><i />{{ following ? "跟随当前项" : "跟随已暂停" }}</span>
           <!-- 手动滚动明细表会暂停跟随（不跟人抢滚动条），点这里回到光标所在行并恢复 -->
@@ -674,9 +679,9 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="progress-track"><i :style="{ width: `${progress}%` }" :class="{ failed: run?.status === 'FAIL' }" /></div>
+      <!-- 运行中：顶部概览快速扫状态，下方明细表照常显示（实测值 / 判定条件 / 耗时 / 结果），光标跟随滚明细表 -->
       <div
         v-if="running"
-        ref="tableWrap"
         class="test-overview-wrap"
         :style="{ maxHeight: `${tableMaxHeight}px` }"
         @scroll.passive="onScroll"
@@ -688,7 +693,6 @@ onUnmounted(() => {
           <div
             v-for="(item, index) in tableItems"
             :key="index"
-            :data-test-item-index="index"
             class="overview-item"
             :class="[`row-${(item.status || 'PENDING').toLowerCase()}`, { 'row-current': index === cursorIndex }]"
             :aria-current="index === cursorIndex ? 'step' : undefined"
@@ -701,7 +705,6 @@ onUnmounted(() => {
         </div>
       </div>
       <div
-        v-else
         ref="tableWrap"
         class="table-wrap test-table-wrap"
         :style="{ maxHeight: `${tableMaxHeight}px` }"
@@ -821,6 +824,7 @@ onUnmounted(() => {
 .console.testing .banner-text span { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .console.testing .table-head { padding: 8px 14px 5px; }
 .follow-state { display: inline-flex; align-items: center; gap: 5px; margin-left: 0 !important; color: var(--running) !important; font-size: 11px !important; white-space: nowrap; }
+.item-total.fail-total { color: var(--fail) !important; border-color: color-mix(in srgb, var(--fail) 45%, transparent); }
 .follow-state i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .follow-state.paused { color: var(--warning) !important; }
 
