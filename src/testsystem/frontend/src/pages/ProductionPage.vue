@@ -174,16 +174,41 @@ watch(() => currentScript.value?.id, async (scriptId) => {
   }
 }, { immediate: true });
 
-/** 未运行时的测试项预览（PENDING；流程里屏蔽的项显示 SKIP）；运行中显示运行明细。 */
+/** 运行中确保加载的是「运行里那条流程」的定义：刷新页面领养运行时，选区可能还没跟上来，
+ *  全量测试项列表（run.items + 待测补齐）靠它打底，不能依赖选区。 */
+watch(() => run.value?.script_id, async (scriptId) => {
+  if (!scriptId || !run.value) return;
+  if (currentScript.value?.id === scriptId && currentDefinition.value) return;
+  try {
+    const full = await api<ScriptInfo>(`/api/scripts/${scriptId}`);
+    if (run.value?.script_id === scriptId) currentDefinition.value = full.definition ?? null;
+  } catch {
+    /* 拿不到就先按执行记录显示 */
+  }
+}, { immediate: true });
+
+/** 测试项列表：始终显示流程里的全部测试项。
+ *  未运行时是 PENDING 预览（屏蔽项 SKIP）；运行中/结束后把执行记录按名字叠到定义上——
+ *  终止/失败提前收场时 run.items 只登记了执行到的项，剩余项按「待测」补齐，员工能拉到底看还有哪些没测。 */
 const tableItems = computed<RunItem[]>(() => {
-  if (run.value) return run.value.items;
-  if (!currentDefinition.value) return [];
-  return previewTestNodes(currentDefinition.value).map((step) => ({
+  if (!currentDefinition.value) return run.value?.items ?? [];
+  const full = previewTestNodes(currentDefinition.value);
+  const pendingItem = (step: { name: string; disabled?: boolean; actions?: { type: string; expected?: any }[] }): RunItem => ({
     name: step.name,
     status: step.disabled ? "SKIP" : "PENDING",
     message: step.disabled ? "已屏蔽（流程设置）" : undefined,
     expected: step.actions?.find((action) => action.type === "assert")?.expected,
-  }));
+  });
+  if (!run.value) return full.map(pendingItem);
+  const remaining = [...run.value.items];
+  const rows = full.map((step) => {
+    const index = remaining.findIndex((item) => item.name === step.name);
+    if (index === -1) return pendingItem(step);
+    const [matched] = remaining.splice(index, 1);
+    return matched;
+  });
+  // 执行记录里有、当前流程定义里对不上号的（历史运行改名等）：补在末尾，不丢记录
+  return [...rows, ...remaining];
 });
 
 const progress = computed(() => {
