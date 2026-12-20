@@ -216,10 +216,6 @@ const firstFailure = computed(() =>
 const failedCount = computed(() =>
   run.value?.items.filter((item) => item.status === "FAIL" || item.status === "ERROR").length ?? 0);
 
-function itemStateText(status: string): string {
-  return { PASS: "通过", FAIL: "失败", RUNNING: "执行中", PENDING: "待测", SKIP: "跳过" }[status] || status;
-}
-
 // ---------- 光标跟随：明细表滚到正在执行的测试项 ----------
 
 const tableWrap = ref<HTMLElement | null>(null);
@@ -266,7 +262,7 @@ function fitTable() {
   const wrap = tableWrap.value;
   if (!wrap) return;
   const top = wrap.getBoundingClientRect().top;
-  tableMaxHeight.value = Math.round(Math.min(TABLE_MAX_HEIGHT, Math.max(96, window.innerHeight - top - 16)));
+  tableMaxHeight.value = Math.round(Math.min(TABLE_MAX_HEIGHT, Math.max(280, window.innerHeight - top - 16)));
 }
 
 /** 对准光标（跟随没暂停才会真的滚）；先等新的表格高度渲染，再判断当前行是否可见。 */
@@ -542,7 +538,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div>
+  <div class="production-page">
     <!-- 页头：标题说明 + 今日/累计数字（一行，不占首屏） -->
     <div class="page-toolbar">
       <div>
@@ -679,35 +675,11 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="progress-track"><i :style="{ width: `${progress}%` }" :class="{ failed: run?.status === 'FAIL' }" /></div>
-      <!-- 运行中：顶部概览快速扫状态，下方明细表照常显示（实测值 / 判定条件 / 耗时 / 结果），光标跟随滚明细表 -->
-      <div
-        v-if="running"
-        class="test-overview-wrap"
-        :style="{ maxHeight: `${tableMaxHeight}px` }"
-        @scroll.passive="onScroll"
-        @wheel.passive="onWheel"
-        @touchmove.passive="onTouchMove"
-        @pointerdown="onPointerDown"
-      >
-        <div class="test-overview">
-          <div
-            v-for="(item, index) in tableItems"
-            :key="index"
-            class="overview-item"
-            :class="[`row-${(item.status || 'PENDING').toLowerCase()}`, { 'row-current': index === cursorIndex }]"
-            :aria-current="index === cursorIndex ? 'step' : undefined"
-            :title="`${item.name} · ${itemStateText(item.status)}`"
-          >
-            <span class="overview-no">{{ String(index + 1).padStart(2, "0") }}</span>
-            <span class="overview-name">{{ item.name }}</span>
-            <span class="overview-status">{{ itemStateText(item.status) }}</span>
-          </div>
-        </div>
-      </div>
+      <!-- 测试项明细：运行中固定高度（底部报告栏不随行数跳动），光标跟随当前项，可自由滚动 -->
       <div
         ref="tableWrap"
         class="table-wrap test-table-wrap"
-        :style="{ maxHeight: `${tableMaxHeight}px` }"
+        :style="running ? { height: `${tableMaxHeight}px` } : { maxHeight: `${tableMaxHeight}px` }"
         @scroll.passive="onScroll"
         @wheel.passive="onWheel"
         @touchmove.passive="onTouchMove"
@@ -924,42 +896,6 @@ onUnmounted(() => {
 
 .item-total { flex: none; padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-2) !important; font-size: 10.5px !important; white-space: nowrap; }
 
-/* 运行中显示全部项目总览；当前项色块随执行位置移动并自动滚入视野 */
-.test-overview-wrap { overflow-y: auto; padding: 0 10px 8px; scroll-padding: 8px 0; }
-.test-overview { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(205px, 100%), 1fr)); gap: 4px; }
-.overview-item {
-  display: grid;
-  grid-template-columns: 25px minmax(0, 1fr) 38px;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  min-height: 32px;
-  padding: 4px 7px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface-2);
-  color: var(--text-2);
-  font-size: 11.5px;
-  transition: background .18s, border-color .18s, box-shadow .18s;
-}
-.overview-no { color: var(--text-3); font: 10.5px var(--font-mono); }
-.overview-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.overview-status { color: var(--text-3); font-size: 10px; text-align: right; white-space: nowrap; }
-.overview-item.row-pass { background: color-mix(in srgb, var(--pass) 8%, var(--surface)); border-color: color-mix(in srgb, var(--pass) 20%, transparent); }
-.overview-item.row-pass .overview-status { color: var(--pass); }
-.overview-item.row-fail { background: var(--fail-soft); border-color: color-mix(in srgb, var(--fail) 38%, transparent); }
-.overview-item.row-fail .overview-status { color: var(--fail); }
-.overview-item.row-skip .overview-status { color: var(--warning); }
-.overview-item.row-running, .overview-item.row-current {
-  border-color: var(--running);
-  background: color-mix(in srgb, var(--running) 28%, var(--surface));
-  color: var(--text);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--running) 20%, transparent), 0 0 18px color-mix(in srgb, var(--running) 22%, transparent);
-  animation: overview-current 1.4s ease-in-out infinite;
-}
-.overview-item.row-current .overview-no, .overview-item.row-current .overview-name, .overview-item.row-current .overview-status { color: #bceaff; font-weight: 700; }
-@keyframes overview-current { 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--running) 22%, transparent), 0 0 24px color-mix(in srgb, var(--running) 32%, transparent); } }
-
 /* 测试项明细：序号 / 名称 / 实测值 / 判定条件 / 耗时 / 结果 */
 .test-table { min-width: 560px; }
 .table-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 8px 14px 5px; }
@@ -1008,7 +944,9 @@ onUnmounted(() => {
 .test-table tbody tr.row-current.row-fail td:first-child::before { background: var(--fail); }
 
 /* 底部辅助信息默认折叠，需要查报告或失败统计时再展开 */
-.bottom-details { margin-top: 12px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+/* 页面纵向 flex：撑满 main-content，「测试辅助信息」不足一屏时也贴到页面最底 */
+.production-page { flex: 1; display: flex; flex-direction: column; }
+.bottom-details { margin-top: auto; position: sticky; bottom: 0; z-index: 20; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: 0 -6px 18px rgba(0, 0, 0, .35); }
 .bottom-details > summary { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 14px; cursor: pointer; color: var(--text-2); list-style: none; }
 .bottom-details > summary::-webkit-details-marker { display: none; }
 .bottom-details > summary::before { content: ""; width: 7px; height: 7px; border-right: 1.5px solid var(--text-3); border-bottom: 1.5px solid var(--text-3); transform: rotate(-45deg); transition: transform .12s; }

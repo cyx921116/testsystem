@@ -1403,7 +1403,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 .new-flow-hint { color: var(--text-4); font-size: 10.5px; line-height: 1.5; }
 
 /* 编辑器主体：左流程库 + 右流程图/JSON，内部滚动（随窗口高度伸缩） */
-.editor-body { display: flex; align-items: stretch; gap: 12px; height: clamp(420px, calc(100vh - 320px), 860px); padding: 12px 14px 14px; border-top: 1px solid var(--border); overflow: hidden; background: var(--surface); }
+.editor-body { display: flex; align-items: stretch; gap: 12px; height: calc(100vh - 250px); min-height: 420px; padding: 12px 14px 14px; border-top: 1px solid var(--border); overflow: hidden; background: var(--surface); }
 .ed-flow { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 .ed-flow > * { flex: 1; min-height: 0; }
 /* 只读（云端）：会改内容的控件压暗（它们点不动），添加 / 插入 / 移动 / 删除这类入口直接收起来 */
