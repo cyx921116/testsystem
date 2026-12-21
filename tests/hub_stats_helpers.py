@@ -21,9 +21,35 @@ from testsystem.hub.storage import ArtifactStorage
 from testsystem.utils import _utc_text
 
 
+def _day_start_utc(now: datetime) -> datetime:
+    """统计口径（东八区）当日 0 点对应的 UTC 时刻。"""
+    return (now + timedelta(hours=8)).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=8)
+
+
 def ago(**delta: float) -> str:
     """距现在若干时间之前的 UTC 时刻文本（ago(minutes=5)）。"""
     return _utc_text(datetime.now(UTC) - timedelta(**delta))
+
+
+def ago_in_day(**delta: float) -> str:
+    """ago() 的「必须落在统计口径今天」版本：给断言 ``range=today`` 的用例用。
+
+    看板的日切固定东八区（utc_offset_minutes 默认 480），与跑测试的机器时区无关；CI 跑在
+    UTC，UTC 的 15:00~16:00 是北京日切前后——「几分钟前」的种子会落进口径上的昨天，
+    today 断言全空（2026-12-22 00:0x 北京时间的 CI 就这样红过一轮）。分钟级种子（≤2 小时）
+    越过日切时前移到日切之后：成对种子会因此并拢，只给按条数 / 占比断言的用例用，别用在
+    靠时间差推时长的成对时间戳上（那些断言的是 24h / 7d 区间，不受日切影响，继续用 ago）；
+    小时 / 天级种子（造昨天、更早的数据）原样透传。
+    """
+    span = timedelta(**delta)
+    if span > timedelta(minutes=120):
+        return ago(**delta)
+    now = datetime.now(UTC)
+    value = now - span
+    floor = _day_start_utc(now) + timedelta(seconds=30)
+    if value < floor:
+        value = min(now, floor)
+    return _utc_text(value)
 
 
 def moment(text: str) -> datetime:

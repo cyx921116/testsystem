@@ -16,6 +16,7 @@ from hub_console_helpers import device_headers, handshake, login, make_device, m
 from hub_stats_helpers import (
     add_site,
     ago,
+    ago_in_day,
     assertion,
     item,
     make_cloud,
@@ -630,14 +631,14 @@ def test_cloud_stats_merge_sites_and_filter_by_site(tmp_path):
 
         # 淮北：8 过 2 败；深圳：1 过 3 败。两边的良率是 80% 和 25%
         for index in range(8):
-            seed_report(ctx.data_for("huaibei"), f"RPT-H{index}", f"SN-H{index}", finished_at=ago(minutes=30 - index),
+            seed_report(ctx.data_for("huaibei"), f"RPT-H{index}", f"SN-H{index}", finished_at=ago_in_day(minutes=30 - index),
                         items=[measure("电压检测", 5.0)])
         for index in range(2):
-            seed_report(ctx.data_for("huaibei"), f"RPT-HF{index}", f"SN-HF{index}", "FAIL", finished_at=ago(minutes=5),
+            seed_report(ctx.data_for("huaibei"), f"RPT-HF{index}", f"SN-HF{index}", "FAIL", finished_at=ago_in_day(minutes=5),
                         items=[measure("电压检测", 5.0), item("按键检测", "FAIL", sequence=2, message="按键无响应")])
-        seed_report(ctx.data_for("shenzhen"), "RPT-S0", "SN-S0", finished_at=ago(minutes=20), items=[measure("电压检测", 5.05)])
+        seed_report(ctx.data_for("shenzhen"), "RPT-S0", "SN-S0", finished_at=ago_in_day(minutes=20), items=[measure("电压检测", 5.05)])
         for index in range(3):
-            seed_report(ctx.data_for("shenzhen"), f"RPT-SF{index}", f"SN-SF{index}", "FAIL", finished_at=ago(minutes=4),
+            seed_report(ctx.data_for("shenzhen"), f"RPT-SF{index}", f"SN-SF{index}", "FAIL", finished_at=ago_in_day(minutes=4),
                         items=[item("按键检测", "FAIL", message="按键无响应")])
         # 老化数据走真实的上行接口（站点接入账号）
         for code, sn, status in (("huaibei", "SN-HA", "PASS"), ("shenzhen", "SN-SA", "FAIL")):
@@ -646,7 +647,7 @@ def test_cloud_stats_merge_sites_and_filter_by_site(tmp_path):
             # 与终端真实发送的顺序一致：启动（完整快照）→ 每轮（轻量快照）→ 结束（完整快照）
             batches = [
                 {"station": "ST-A", "batch_id": f"{code}-1", "seq": 1, "job": job, "channels": [
-                    channel(1, sn, "RUNNING", job_id=job["id"], started_at=ago(minutes=40))], "complete": True},
+                    channel(1, sn, "RUNNING", job_id=job["id"], started_at=ago_in_day(minutes=40))], "complete": True},
             ]
             for number in (1, 2):
                 light = channel(1, sn, "RUNNING", job_id=job["id"], cycle_count=number)
@@ -656,12 +657,12 @@ def test_cloud_stats_merge_sites_and_filter_by_site(tmp_path):
                                 "channels": [light],
                                 "cycles": [{"id": number, "job_id": job["id"], "channel_no": 1, "cycle_no": number, "sn": sn,
                                             "status": "PASS" if status == "PASS" or number == 1 else "FAIL",
-                                            "started_at": ago(minutes=35 - number), "duration_ms": 1000,
+                                            "started_at": ago_in_day(minutes=35 - number), "duration_ms": 1000,
                                             "message": "", "values": {}, "steps": None, "script_name": None,
                                             "script_version": None}]})
             batches.append({"station": "ST-A", "batch_id": f"{code}-2", "seq": 30, "job": job, "channels": [
                 channel(1, sn, status, job_id=job["id"], cycle_count=2, pass_count=2 if status == "PASS" else 1,
-                        fail_count=0 if status == "PASS" else 1, started_at=ago(minutes=40), finished_at=ago(minutes=20))],
+                        fail_count=0 if status == "PASS" else 1, started_at=ago_in_day(minutes=40), finished_at=ago_in_day(minutes=20))],
                 "complete": True})
             for payload in batches:
                 response = client.post("/api/v1/ingest/aging", headers=headers, json=payload)

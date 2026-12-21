@@ -2184,17 +2184,19 @@ class TestExecutor:
                     pass
         try:
             report_id = self._finalize(run_id)
-            if report_id and self.db.setting("auto_upload", False):
-                # 上传投递给独立线程：执行器立刻空出来跑下一台，MES 慢/超时不阻塞产线
-                self.upload_pool.submit(self._upload_report, report_id)
-            if report_id and self.db.setting("report_save_dir", ""):
-                # 本地报告归档（合格与不合格都保存）同样投递给独立线程：目录在网络盘上也不能拖住下一台
-                self.archive_pool.submit(self._save_report_local, report_id)
         except Exception:
+            log_exception()
             self.db.execute(
                 "UPDATE test_runs SET status = 'FAIL', error = ?, finished_at = ? WHERE id = ?",
                 ("报告生成失败，请联系管理员", utc_now(), run_id),
             )
+        else:
+            if report_id and self.db.setting("auto_upload", False):
+                # 上传投递给独立线程：执行器立刻空出来跑下一台，MES 慢/超时不阻塞产线
+                self._submit_background(self.upload_pool, self._upload_report, report_id)
+            if report_id and self.db.setting("report_save_dir", ""):
+                # 本地报告归档（合格与不合格都保存）同样投递给独立线程：目录在网络盘上也不能拖住下一台
+                self._submit_background(self.archive_pool, self._save_report_local, report_id)
         finally:
             # 运行彻底结束（报告与 MES 上传都处理完）：通知外部释放本次运行占用的串口/设备
             if self.on_finished is not None:
@@ -2202,6 +2204,14 @@ class TestExecutor:
                     self.on_finished(run_id)
                 except Exception:
                     log_exception()
+
+    def _submit_background(self, pool: Any, func: Any, *args: Any) -> None:
+        """往收尾用的后台线程池投递任务；执行器/服务已关闭时投递会 RuntimeError——
+        此时报告已落库，放弃这份后台工作（MES 上传 / 本地归档）不影响运行结果。"""
+        try:
+            pool.submit(func, *args)
+        except Exception:
+            log_exception()
 
     def _upload_report(self, report_id: str) -> None:
         """后台自动上传一份报告到 MES：失败只保留 FAILED 状态，可在报告中心重试。"""
