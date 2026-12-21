@@ -464,7 +464,7 @@ onMounted(async () => {
             <option v-for="component in data.firmwareComponents" :key="component" :value="component">{{ component }}</option>
             <option value="(通用)">通用（未指定部件）</option>
           </select>
-          <button class="btn btn-small btn-ghost" type="button" @click="componentsOpen = true">部件管理</button>
+          <button class="btn btn-small btn-secondary" type="button" @click="componentsOpen = true">部件管理</button>
         </div>
       </div>
       <!-- 固件仓：一行并排两列卡片，版本历史在右侧抽屉 -->
@@ -673,6 +673,8 @@ onMounted(async () => {
 .repo-filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .repo-search { width: 220px; max-width: 100%; flex: 1 1 180px; height: 30px; }
 .repo-filters select { max-width: 100%; height: 30px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font-size: 12.5px; }
+/* 部件管理与旁边的搜索框/下拉同高同款描边，别再落成无边框文字 */
+.repo-filters .btn { height: 30px; }
 /* 固件仓：一行并排两列卡片，整卡可点开版本历史 */
 .fw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 14px 18px 6px; }
 .fw-card { display: flex; flex-direction: column; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); cursor: pointer; transition: border-color .18s, transform .18s; }
