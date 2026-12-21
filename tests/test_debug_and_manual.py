@@ -6,6 +6,7 @@ import threading
 import time
 import types
 from collections import Counter
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -919,6 +920,22 @@ def step_command(admin: TestClient, run_id: str, command: str) -> dict:
     return wait_debug_moved(admin, run_id, debug_position(run))
 
 
+def wait_debug_snapshot(admin: TestClient, run_id: str, ready: Any) -> dict:
+    """慢机上"暂停位置已移动"可能先于配套状态落库可见（测试项翻 RUNNING、动作结果、变量）：
+    轮询等给定快照条件成立再返回（超时 5 秒返回最后的快照，语义断言留在调用方）。
+
+    暂停期间执行器不再推进，条件要么成立要么永远不成立，轮询不会错过窗口。
+    """
+    deadline = time.monotonic() + 5
+    run = admin.get(f"/api/test-runs/{run_id}").json()
+    while time.monotonic() < deadline:
+        if ready(run):
+            return run
+        time.sleep(0.05)
+        run = admin.get(f"/api/test-runs/{run_id}").json()
+    return run
+
+
 def test_debug_step_by_action_v1(admin: TestClient) -> None:
     """按动作单步：「单步（动作）」只执行下一个动作就暂停，测试项边界不重复停；「单步」仍是整个测试项。
 
@@ -939,6 +956,10 @@ def test_debug_step_by_action_v1(admin: TestClient) -> None:
     # 单步（动作）：只执行 set，停在第 2 个动作（断言）前，测试项还没结束
     run = step_command(admin, run["id"], "step_action")
     assert debug_position(run) == ("step1", 1)
+    # 暂停位置先移动、测试项状态与动作结果落库后可见（CI 慢 Windows 机实测）：
+    # 等 set 动作的结果与 RUNNING 状态落定再断言
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {"0": "1"}
+                              and bool(r["items"]) and r["items"][0]["status"] == "RUNNING")
     assert run["debug"]["step_unit"] == "action"
     assert run["debug"]["variables"]["var_step1"] == "1"
     assert run["debug"]["action_results"] == {"0": "1"}
@@ -947,7 +968,9 @@ def test_debug_step_by_action_v1(admin: TestClient) -> None:
     # 再单步（动作）：执行断言，测试项通过，停在下一项边界（不会先在第 1 个动作前多停一次）
     run = step_command(admin, run["id"], "step_action")
     assert debug_position(run) == ("step2", None)
-    run = wait_item_settled(admin, run)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {}
+                              and (r.get("debug") or {}).get("actions_at") == "step2"
+                              and bool(r["items"]) and r["items"][0]["status"] == "PASS")
     assert run["items"][0]["status"] == "PASS"
     assert run["debug"]["action_results"] == {}
     assert [action["type"] for action in run["debug"]["actions"]] == ["set", "assert"] and run["debug"]["actions_at"] == "step2"
@@ -984,6 +1007,10 @@ def test_debug_action_breakpoints(admin: TestClient) -> None:
     # 继续：step1 整项执行、step2 执行第 1 个动作，停在它的第 2 个动作（断言）前
     run = step_command(admin, run["id"], "continue")
     assert debug_position(run) == ("step2", 1)
+    # 等 step1 的 PASS、step2 的 RUNNING 与第 1 个动作结果落库（慢机竞态，见 wait_debug_snapshot）
+    run = wait_debug_snapshot(admin, run["id"], lambda r: len(r["items"]) > 1
+                              and r["items"][0]["status"] == "PASS" and r["items"][1]["status"] == "RUNNING"
+                              and (r.get("debug") or {}).get("action_results") == {"0": "1"})
     assert run["items"][0]["status"] == "PASS" and run["items"][1]["status"] == "RUNNING"
     assert run["debug"]["variables"]["var_step2"] == "1"
     assert run["debug"]["action_results"] == {"0": "1"}
@@ -1005,13 +1032,18 @@ def test_debug_step_by_action_retry_pauses_before_first_action(admin: TestClient
     }).json()
     run = wait_debug_pause(admin, run["id"])
     run = step_command(admin, run["id"], "step_action")
-    assert debug_position(run) == ("step1", 1) and run["debug"]["action_results"] == {"0": "1"}
+    assert debug_position(run) == ("step1", 1)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {"0": "1"})
+    assert run["debug"]["action_results"] == {"0": "1"}
     # 单步执行失败的断言：自动重试，第 2 次尝试从第 1 个动作前开始暂停
     run = step_command(admin, run["id"], "step_action")
     assert debug_position(run) == ("step1", 0)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {})
     assert run["debug"]["action_results"] == {}
     run = step_command(admin, run["id"], "step_action")
-    assert debug_position(run) == ("step1", 1) and run["debug"]["action_results"] == {"0": "1"}
+    assert debug_position(run) == ("step1", 1)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {"0": "1"})
+    assert run["debug"]["action_results"] == {"0": "1"}
     assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "continue"}).status_code == 200
     run = wait_run_finished(admin, run["id"])
     assert run["status"] == "FAIL"
@@ -1032,6 +1064,7 @@ def test_debug_action_pause_time_not_counted(admin: TestClient) -> None:
     # 执行 sleep（1.2 秒，占 2 秒预算的一大半），停在 set 前
     run = step_command(admin, run["id"], "step_action")
     assert debug_position(run) == ("step1", 1)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {"0": "已等待 1200 ms"})
     assert run["debug"]["action_results"] == {"0": "已等待 1200 ms"}
     time.sleep(2.5)  # 剩余预算只有 800ms：暂停时间若算进时限，这一项必超时
     assert debug_position(admin.get(f"/api/test-runs/{run['id']}").json()) == ("step1", 1)
@@ -1091,6 +1124,10 @@ def test_debug_step_by_action_v2(admin: TestClient) -> None:
     assert debug_position(run) == ("v2_step1", None) and run["items"] == []
     run = step_command(admin, run["id"], "step_action")
     assert debug_position(run) == ("v2_step1", 1)
+    # v2 明细在执行时才登记：等这一项登记成 RUNNING 且动作结果落库再断言（慢机竞态）
+    run = wait_debug_snapshot(admin, run["id"], lambda r: bool(r["items"])
+                              and r["items"][0]["node_id"] == "v2_step1" and r["items"][0]["status"] == "RUNNING"
+                              and (r.get("debug") or {}).get("action_results") == {"0": "1"})
     assert [item["node_id"] for item in run["items"]] == ["v2_step1"] and run["items"][0]["status"] == "RUNNING"
     assert run["debug"]["action_results"] == {"0": "1"}
     # 最后一个动作执行完，测试项通过，停在条件 TRUE 分支的测试项边界
