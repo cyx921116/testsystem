@@ -37,6 +37,12 @@ testsystem = "testsystem:main"
 testsystem-hub = "testsystem.hub:main"
 testsystem-cloud = "testsystem.hub:main_cloud"
 
+# 只收集 tests/ 的用例：仓里还有 blackbox_test/（独立 API 驱动脚本，按 python
+# 脚本方式运行，不是 pytest 用例）——裸 pytest 收集整仓时会因 scripts/test_aging.py
+# 与 tests/test_aging.py 模块重名直接收集失败
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]
 build-backend = "uv_build"
