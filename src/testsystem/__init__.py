@@ -7,7 +7,8 @@
 
 命令行：``testsystem``（启动测试终端）；``testsystem --hub``（启动主数据服务端，默认 8100 端口、
 hub-data/ 数据目录、testsystem-hub.conf 配置）；``testsystem --cloud``（启动云端汇总服务，默认 8200 端口、
-cloud-data/ 数据目录、testsystem-cloud.conf 配置）；``--restore <备份文件>``（恢复数据，服务须已停止）；
+cloud-data/ 数据目录、testsystem-cloud.conf 配置）；``--restore <备份文件>``（恢复数据，服务须已停止；
+终端恢复 testsystem.db，``--hub --restore`` 恢复 hub.db）；
 ``--check``（自检后退出，不启动服务）；``--config <文件>``、``--host``、``--port``、``--data-dir``、
 ``--log-level`` 临时覆盖配置（优先级见 config.py）。
 
@@ -31,6 +32,7 @@ import time
 import urllib.request
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 from . import config
 
@@ -380,17 +382,29 @@ def _release_stale_server(
     )
 
 
-def restore_main(arguments: list[str]) -> None:
-    """命令行恢复备份：``python src/main.py --restore <备份文件> [--data-dir <数据目录>]``。"""
+def restore_main(arguments: list[str], role: str = "terminal", settings: Any = None) -> None:
+    """命令行恢复备份：``python src/main.py --restore <备份文件> [--data-dir <数据目录>]``。
+
+    终端恢复 testsystem.db、Hub 恢复 hub.db（``--hub --restore``；数据目录按 Hub 的配置解析）。
+    """
     parser = argparse.ArgumentParser(prog="testsystem", description="用备份文件恢复 Pilot 生产测试系统的数据。")
     parser.add_argument("--restore", metavar="备份文件", required=True, help="系统设置页下载的、或数据目录 backups/ 下的 zip 文件")
     parser.add_argument("--data-dir", metavar="目录", default="", help="数据目录（默认取 TESTSYSTEM_DATA_DIR，否则按配置文件 / 默认位置）")
     args, _unknown = parser.parse_known_args(arguments)
-    data_dir = Path(args.data_dir) if args.data_dir else config.data_dir()
+    if args.data_dir:
+        data_dir = Path(args.data_dir)
+    elif settings is not None and settings.data_dir:
+        data_dir = Path(settings.data_dir)
+    elif role == "hub":
+        data_dir = config.program_dir() / config.HUB_DATA_DIR_NAME
+    else:
+        data_dir = config.data_dir()
+    db_file_name = "hub.db" if role == "hub" else "testsystem.db"
+    pid_file_name = "testsystem-hub.pid" if role == "hub" else "testsystem.pid"
     from .backup import BackupError, restore_backup
 
     try:
-        result = restore_backup(args.restore, data_dir)
+        result = restore_backup(args.restore, data_dir, db_file_name=db_file_name, pid_file_name=pid_file_name)
     except BackupError as exc:
         print(f"恢复失败：{exc}", flush=True)
         raise SystemExit(1) from exc
@@ -594,10 +608,25 @@ def main(argv: list[str] | None = None) -> None:
     previous_pid_name = _PID_FILE_NAME
     _PID_FILE_NAME = str(mode["pid"])
     if "--restore" in arguments:
-        if role != "terminal":
+        if role == "cloud":
             _PID_FILE_NAME = previous_pid_name
-            raise SystemExit(f"{mode['label']}不支持 --restore：请在终端上恢复数据")
-        restore_main(arguments)
+            raise SystemExit("云端汇总服务不支持 --restore：数据目录是中心库 + 每个站点一份数据，请按站点手工恢复")
+        try:
+            overrides, _rest = _parse_overrides(arguments)
+            if role == "terminal":
+                settings = config.load_settings(overrides)
+            else:
+                settings = config.load_settings(
+                    overrides,
+                    config_name=str(mode["config"]),
+                    default_port=int(mode["port"]),  # type: ignore[arg-type]
+                    default_data_dir_value=config.program_dir() / str(mode["data_dir"]),
+                    default_login_hints=role != "cloud",
+                )
+        except config.ConfigError as exc:
+            _PID_FILE_NAME = previous_pid_name
+            raise SystemExit(f"配置错误：{exc}") from exc
+        restore_main(arguments, role=role, settings=settings)
         _PID_FILE_NAME = previous_pid_name
         return
     try:

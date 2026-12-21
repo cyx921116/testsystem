@@ -977,3 +977,20 @@ export interface AuditQuery {
   actions: string[];
   items: AuditEntry[];
 }
+
+export interface HubBackup {
+  name: string;
+  size: number;
+  created_at: string;
+  auto: boolean;
+  db_bytes: number;
+  firmware_files: number;
+  broken?: boolean;
+}
+
+export interface MaintenanceResult {
+  cycles: number;
+  logs: number;
+  backup: HubBackup | null;
+  errors: string[];
+}
