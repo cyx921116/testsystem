@@ -20,13 +20,16 @@ class FakeEsp:
     IS_STUB = True
     secure_download_mode = False
 
-    def __init__(self, image: bytes, md5_ok: bool = True, fail_block_once: bool = False, fail_finish_once: bool = False):
+    def __init__(self, image: bytes, md5_ok: bool = True, fail_block_once: bool = False, fail_finish_once: bool = False,
+                 boot_header: int | None = 0xE9):
         self.image = image
         self.md5_ok = md5_ok
         # 模拟 USB 串口偶发丢包：第一次写块时抛 esptool 同款空 StopIteration
         self.fail_block_once = fail_block_once
         # 模拟数据写完但“退出压缩模式”响应丢失
         self.fail_finish_once = fail_finish_once
+        # 0x0 处的镜像头首字节（None = 读回全 0xFF，模拟空片/没烧 bootloader）
+        self.boot_header = boot_header
         self.calls: list[Any] = []
 
     def run_stub(self) -> "FakeEsp":
@@ -74,6 +77,12 @@ class FakeEsp:
         if not self.md5_ok:
             return "0" * 32
         return hashlib.md5(self.image).hexdigest()
+
+    def read_flash(self, address: int, size: int) -> bytes:
+        self.calls.append(("read_flash", address, size))
+        if self.boot_header is None:
+            return b"\xff" * size
+        return bytes([self.boot_header]) + b"\x00" * (size - 1)
 
     def hard_reset(self) -> None:
         self.calls.append("hard_reset")
@@ -144,7 +153,9 @@ def test_stub_flash_flow(firmware_repo, monkeypatch):
     assert esp.calls[0] == ("detect", "COM5", 115200, "default_reset")
     assert esp.calls[1] == "run_stub"
     assert ("change_baud", 921600) in esp.calls
-    assert "erase_flash" in esp.calls
+    # 默认按需擦（写入命令按扇区擦镜像覆盖区域）：不整片擦，镜像没覆盖整片也一样
+    assert "erase_flash" not in esp.calls
+    assert result["details"]["erase"] == "needed"
     begin = next(call for call in esp.calls if call[0] == "begin")
     assert begin[1] == 2000  # 未压缩大小
     assert begin[2] == len(zlib.compress(firmware_repo, 9))  # 压缩后大小
@@ -378,6 +389,32 @@ def test_full_image_skips_chip_erase(tmp_path, monkeypatch, firmware_repo):
     assert "defl_finish" in esp.calls
 
 
+def test_full_erase_channel_option_runs_chip_erase(firmware_repo, monkeypatch):
+    """通道勾 full_erase 且镜像没覆盖整片：先整片擦再写入（显式要求清空整片）。"""
+    esp = FakeEsp(firmware_repo)
+    install_fake_esptool(monkeypatch, esp)
+    flasher = EsptoolFlasher({"port": "COM5", "retries": 0, "full_erase": True})
+
+    result = flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
+
+    assert result["ok"] is True
+    assert "erase_flash" in esp.calls
+    assert result["details"]["erase"] == "device"
+
+
+def test_erase_false_records_skipped(firmware_repo, monkeypatch):
+    """烧录选项 erase=false：不做整片擦，details 里如实记录 erase=none。"""
+    esp = FakeEsp(firmware_repo)
+    install_fake_esptool(monkeypatch, esp)
+    flasher = EsptoolFlasher({"port": "COM5", "retries": 0, "full_erase": True})
+
+    result = flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {"erase": False}})
+
+    assert result["ok"] is True
+    assert "erase_flash" not in esp.calls
+    assert result["details"]["erase"] == "none"
+
+
 def test_flash_auto_follows_esp_native_port(firmware_repo, monkeypatch):
     """配置的串口不在位、系统里恰好一个乐鑫原生口：自动跟随新端口号完成烧录。
 
@@ -494,4 +531,42 @@ def test_finish_response_lost_verifies_and_succeeds(firmware_repo, monkeypatch):
     assert result["details"]["verified"] is True
     assert "finish_error" in result["details"]
     assert "结束响应丢失" in result["message"]
+    assert "hard_reset" in esp.calls
+
+
+def test_boot_image_health_check_catches_blank_bootloader(firmware_repo, monkeypatch):
+    """0x0 不是有效 ESP 镜像（bootloader 缺失/空片）：文件校验通过也判失败，不能假成功。"""
+    esp = FakeEsp(firmware_repo, boot_header=0xFF)
+    install_fake_esptool(monkeypatch, esp)
+    flasher = EsptoolFlasher({"port": "COM5", "retries": 0})
+
+    with pytest.raises(FlashError, match=r"启动镜像健康检查未通过.*0xFF.*0xE9"):
+        flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
+
+
+def test_boot_image_check_can_be_disabled(firmware_repo, monkeypatch):
+    """verify_boot=false：跳过启动健康检查并在 details 里如实标注（特殊布局逃生口）。"""
+    esp = FakeEsp(firmware_repo, boot_header=0xFF)
+    install_fake_esptool(monkeypatch, esp)
+    flasher = EsptoolFlasher({"port": "COM5", "retries": 0, "verify_boot": False})
+
+    result = flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
+
+    assert result["ok"] is True
+    assert "verify_boot=false" in result["details"]["boot_image_note"]
+    assert ("read_flash", 0, 32) not in esp.calls
+
+
+def test_boot_image_check_skipped_in_secure_download_mode(firmware_repo, monkeypatch):
+    """Secure Download Mode 不支持读回命令：健康检查降级跳过，不阻塞烧录。"""
+    esp = FakeEsp(firmware_repo)
+    esp.secure_download_mode = True
+    install_fake_esptool(monkeypatch, esp)
+    flasher = EsptoolFlasher({"port": "COM5", "retries": 0})
+
+    result = flasher.flash({"firmware": "esp_merged_v3.1.0.bin", "sn": "", "options": {}})
+
+    assert result["ok"] is True
+    assert "已跳过" in result["details"]["boot_image_note"]
+    assert ("read_flash", 0, 32) not in esp.calls
     assert "hard_reset" in esp.calls

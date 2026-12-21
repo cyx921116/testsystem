@@ -99,7 +99,17 @@ flash_jobs.py  FlashJobManager：烧录台批量任务（并行上限、排队�
  "options": {"erase": true, "verify": true, "reset": true, "timeout_ms": 60000}}
 ```
 
-`firmware` 支持 `${变量}` 在运行时解析，前端编辑器会列出固件仓中已登记的固件供选择；`flasher` 可选，填烧录通道名（在固件烧录页维护），不填走默认通道；`save_as` 保存烧录结果，后续动作可用 `${flash_result.ok}` 判定烧录是否成功、用 `${flash_result.firmware.version}` 等路径断言版本；`target`、`variables` 会透传给烧录后端（如外部工具命令模板）。
+`firmware` 支持 `${变量}` 在运行时解析，前端编辑器会列出固件仓中已登记的固件供选择；`flasher` 可选，填烧录通道名（在固件烧录页维护），不填走默认通道；`save_as` 保存烧录结果，后续动作可用 `${flash_result.ok}` 判定烧录是否成功、用 `${flash_result.firmware.version}` 等路径断言版本；`target`、`variables` 会透传烧录后端（如外部工具命令模板）。
+
+### 4.1 烧录质量保证（按需擦除下的正确性模型）
+
+「不整片擦会不会烧错、烧错了怎么办」的正确性模型——**擦除完整性不是靠整片擦保证的，是靠三层门禁保证的**：
+
+1. **写入区域必擦（机制保证）**：ESP 的写入命令（`flash_defl_begin`/`flash_begin`）本身按扇区擦掉镜像覆盖的区域（esptool CLI 同款行为）；fm.exe 的 Program 任务也是对写入区域先擦后写、每行数据带 ISP 协议校验和与芯片 ACK。整片擦唯一多做的事是清掉**镜像没覆盖的区域**，而那些区域不参与本次启动判定。
+2. **写入内容必验（端到端回读，默认开）**：ESP 是 stub 片上 MD5 回读（读的是芯片 Flash 实际内容，不是主机缓存），LPC 是 fm.exe `--verify` 整文件回读比对（`RESULT: File verified`）——写错一个字节都会判 FAIL。烧录台提交的任务永远带校验（选项固定默认全开）；只有流程作者显式写 `options.verify=false` 才会关（结果如实标「未校验」，`details.verified=false`，写入协议本身的行校验和仍在）。
+3. **启动区健康门禁（设备级校验，默认开）**：文件校验通过只证明"写的内容对"，抓不住「0x0 启动区是空的/坏的，板子起不来」。LPC 后端 `verify_device`（默认开）读回 0x0 向量表（全 FF/00、复位向量非 Thumb、SP 不在 SRAM 都判 FAIL）；ESP 后端 `verify_boot`（默认开）读回 0x0 的 32 字节镜像头，magic ≠ 0xE9（bootloader 缺失/损坏/空片）判 FAIL。两道门禁与烧录选项 `verify` 开关**独立**——快速模式下也在，各自可在通道里关闭。
+
+**万一烧录出错了怎么办**：判 FAIL → 重烧。重烧是幂等的（目标区域重新擦+写+校验），**不需要整片擦**——断电/断链留下的半写状态，重烧时被覆盖的区域会重新擦净，MD5/回读校验通过即恢复；`flash_records` 里失败记录可按 SN 追溯，烧录台「详情」可看失败阶段与工具日志。full_erase 真正需要的场景只有：换分区布局、要清掉镜像外残留数据（如重置 NVS）、出货前彻底清片——这些走通道里的「整片擦除」开关，而不是默认流程。
 
 ## 5. 烧录后端
 
@@ -145,6 +155,8 @@ esptool 4.x 库封装（锁 4.x，5.x 改了库 API）：`detect_chip` 自动识
 | `connect_mode` | `default_reset`（DTR/RTS 自动复位进下载模式）或 `no_reset`（手动进 boot） |
 | `no_stub` | 不走 stub 的慢速兼容模式 |
 | `erase_guard` | 检测到 Flash 加密/安全启动时拒绝擦除（默认开），防止把量产加密芯片刷成砖 |
+| `full_erase` | 整片擦除，默认关。**默认按需擦**：写入命令（`flash_defl_begin`/`flash_begin`）本身按扇区擦掉镜像覆盖的区域（esptool CLI 同款行为），省掉大容量芯片整片擦的 1~2 分钟（16MB 整片擦是几十秒的高电流窗口，实测还会把 USB-Serial/JTAG 拉掉线）；镜像已覆盖整片时即使勾选也不再单独整片擦（写入本来就擦到全部扇区）。只有要清空整片（比如换分区布局）时才勾选 |
+| `verify_boot` | 启动镜像健康门禁（默认开）：烧完读回 0x0 的 32 字节镜像头，magic ≠ `0xE9`（bootloader 缺失/损坏/空片——只烧应用镜像时最典型）判失败，拦截「文件校验通过但板子起不来」的假成功。Secure Download Mode 或读回失败时降级跳过并标注；特殊固件布局可在通道里关闭。与烧录选项 `verify` 独立 |
 | `timeout_ms` | 连接+擦除+写入+校验+复位总超时；**留空自动按固件大小估算**：stub 模式 `max(3 分钟, 2 分钟 + 1 秒/32KB)`（16MB 整包实测约 2.5 分钟，自动约 10.5 分钟）；`no_stub` 慢速模式 `max(5 分钟, 3 分钟 + 1 秒/8KB)`；显式填写的值原样生效 |
 
 烧录过程在阶段边界和每个写入块前检查总超时，到点抛出「esptool 烧录超时」；单块读/写超时仍保持 60 秒余量。
@@ -170,7 +182,7 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 ### 5.5 `FlashMagicFlasher`（NXP LPC 系列，LPC1768 等——真机验证）
 
 封装 Flash Magic（Embedded Systems Academy）命令行 fm.exe 烧录 NXP LPC 系列：
-`fm.exe --device LPC1768 --serialport COM3 --baudrate 57600 --hardwareispentry --eraseneeded="<hex>" --program="<hex>" --verify="<hex>"`——擦固件覆盖的扇区 → 烧录 → 校验一条命令完成（通道勾「整片擦除」时把 `--eraseneeded` 换成 `--erasedevice`）。
+`fm.exe --device LPC1768 --serialport COM3 --baudrate 57600 --hardwareispentry --eraseneeded="<hex>" --program="<hex>" --verify="<hex>" --read="0x0,0x3FF,<tmp>"`——擦固件覆盖的扇区 → 烧录 → 校验 → 读回向量表（设备级校验）一条命令完成（通道勾「整片擦除」时把 `--eraseneeded` 换成 `--erasedevice`；多个任务共用同一次进 ISP/autobaud 的会话，读回不再单独跑一轮工具）。
 
 配置：
 
@@ -181,6 +193,7 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 | `baudrate` | **57600**——LPC1768 实测只在 57600 下 autobaud 可靠（115200/9600/38400 均失败） |
 | `device` | 器件名（--device 参数），默认 LPC1768 |
 | `full_erase` | 整片擦除（`--erasedevice`），默认关。**默认只擦固件覆盖的扇区**：烧应用保留引导程序、烧引导程序保留应用，两者可以分别选、分别烧 |
+| `verify_device` | 设备级校验（读回 0x0 向量表），默认开；读回任务内联在主命令里，主命令没产出读回内容时自动回退单独读一轮 |
 | `app_base_address` | 应用固件的链接基址，默认 `0x4000`（LPC1768：前 16KB 给 bootloader）；只用于判断固件角色与消息文案 |
 | `timeout_ms` | 整片擦除+烧录+校验总超时；**留空自动按固件大小估算**：`max(5 分钟, 4 分钟 + 2 秒/KB)`（~500KB 应用固件实测 6~8 分钟，自动约 18 分钟；引导程序小固件走 5 分钟下限）；显式填写的值原样生效，不做钳制 |
 | `extra_args` | 追加的命令行参数（可选） |
@@ -209,7 +222,7 @@ pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可�
 
 **实时进度（按完成块数，不按地址比例）**：fm.exe 的输出是逐行实时的，后端按 `Erasing device/sector`、`Programming 0x…`、`Verifying 0x…` 统计**已完成的 512 字节块数 / 固件总块数**换算百分比（擦除 12–28% → 烧录 30–85% → 校验 85–95%）。不能按地址比例算——真机实测 fm.exe 会从高地址往低地址烧应用，地址比例会一开始就冲到 90% 然后不动；块数统计与输出顺序无关。擦除阶段没有细分输出时按心跳每 2 秒更新“已 N 秒”。烧录台卡片实时显示「烧录中 · 已 X分Y秒」，历史与详情显示总耗时。
 
-**成功是怎么校验的（两级）**：① **文件级**：fm.exe 退出码为 0 且输出包含 `RESULT: File verified`（工具回读芯片内容与文件逐字节比对，只覆盖文件地址范围）；② **设备级**（通道参数 `verify_device`，默认开）：烧录完再读回 `0x0–0x3FF`，检查 Cortex-M 向量表——`0x0` 全 `FF`/全 `00`（引导程序缺失或空片）、复位向量不是 Thumb 地址、复位向量超出 Flash、初始 SP 不在 LPC SRAM 范围，都会判**失败**并提示“文件已写入并校验，但设备校验未通过”。这正是「显示成功但板子不启动」的拦截点：只烧应用而 0x0 没有引导程序时，文件校验会通过，但设备校验会失败。注意 LPC 的 ISP 读命令区间太小（如 8 字节）会报传输错误，所以按 1KB 读。
+**成功是怎么校验的（两级）**：① **文件级**：fm.exe 退出码为 0 且输出包含 `RESULT: File verified`（工具回读芯片内容与文件逐字节比对，只覆盖文件地址范围）；流程/烧录台把烧录选项 `verify` 关掉时命令行里没有回读任务（57600 波特率下整文件回读约占流程一半时间），成功判定改看返回码与 ERROR 行，结果如实标记未校验；② **设备级**（通道参数 `verify_device`，默认开）：读回 `0x0–0x3FF`，检查 Cortex-M 向量表——`0x0` 全 `FF`/全 `00`（引导程序缺失或空片）、复位向量不是 Thumb 地址、复位向量超出 Flash、初始 SP 不在 LPC SRAM 范围，都会判**失败**并提示“文件已写入并校验，但设备校验未通过”。这正是「显示成功但板子不启动」的拦截点：只烧应用而 0x0 没有引导程序时，文件校验会通过，但设备校验会失败。读回任务拼在主命令末尾（同一次 ISP 会话内完成，不额外重新进 ISP/autobaud）；主命令没产出读回内容时（读回任务失败或 fm.exe 版本不支持组合）自动回退单独读一轮，`details.device_verify` 记录 `inline`/`separate`。注意 LPC 的 ISP 读命令区间太小（如 8 字节）会报传输错误，所以按 1KB 读。
 
 **串口预检**：烧录前先在系统里查该串口是否枚举得到，不在位直接报“串口 COM3 不存在（当前可用：…）——检查 USB 线缆、板子电源与串口驱动”，不会白跑一次 fm.exe；若端口在位但 fm.exe 仍报 `Failed to open`（被 Flash Magic 图形界面/串口助手/本系统另一实例占着），错误信息会补一句“多半被其他程序占用，先关掉再试”。手动进 ISP 的板子注意：预检只枚举、不打开串口（打开会拉 DTR/RTS 把板子复位）。
 

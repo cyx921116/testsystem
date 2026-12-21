@@ -2,7 +2,9 @@
 
 调用 Flash Magic（Embedded Systems Academy）的命令行接口烧录 NXP LPC 系列：
 ``fm.exe --device LPC1768 --serialport COM3 --baudrate 57600 --hardwareispentry
---erasedevice --program="<hex>" --verify="<hex>"``。
+--erasedevice --program="<hex>" --verify="<hex>" --read="0x0,0x3FF,<tmp>"``。
+擦除/烧录/校验/读回（设备级向量表校验）都是同一条命令里的任务，共用一次进
+ISP/autobaud 的会话；请求选项 verify 关闭时命令行里没有回读任务。
 
 Flash Magic 对 LPC 系列的 autobaud/握手/校验处理打磨了二十多年，比自行实现
 可靠（本系统早期的自实现串口 ISP 在真机写入阶段无法通过校验，已移除）。
@@ -328,6 +330,11 @@ class FlashMagicFlasher(BaseFlasher):
     2 秒/KB——~500KB 应用固件整流程实测 6~8 分钟；显式填写时按保存值原样生效，
     不静默钳制）、retries（通讯中断自动重试次数，默认 2——真机写中途偶发丢通讯，
     重进 ISP 再来一遍通常就好）、extra_args（追加参数，可选）。
+
+    速度相关：擦除+烧录+校验+设备校验（读回向量表）默认拼成**一条** fm.exe
+    命令——多个任务共用同一次进 ISP/autobaud 的会话，省掉烧完再单独跑一轮工具
+    的重复连接开销；请求选项 verify=false 时不追加 --verify（跳过 57600 波特率下
+    的整文件回读，约省一半时间，成功判定改看返回码与 ERROR 行）。
     """
 
     name = "flashmagic"
@@ -402,7 +409,11 @@ class FlashMagicFlasher(BaseFlasher):
         return max(300_000, 240_000 + (total_bytes * 2 * 1000) // 1024)
 
     def _check_vector_table(self, tool: Path, timeout_s: float) -> str:
-        """读回 0x0–0x8 的向量表做设备级校验；正常返回空串，异常返回原因。"""
+        """单独跑一轮 fm.exe 读回 0x0–0x8 的向量表做设备级校验；正常返回空串，异常返回原因。
+
+        现在只是回退路径：主命令行默认已带 --read 任务（同一次 ISP 会话内读回，快），
+        只有主命令没产出读回内容时才到这里（重新进 ISP + autobaud，多花十几秒）。
+        """
         device = str(self.config.get("device") or "LPC1768").strip() or "LPC1768"
         serialport = str(self.config.get("serialport") or "").strip()
         baudrate = str(self.config.get("baudrate", 57600)).strip() or "57600"
@@ -434,12 +445,16 @@ class FlashMagicFlasher(BaseFlasher):
             with contextlib.suppress(OSError):
                 path.unlink()
 
-    def _command_line(self, firmware_path: str | None, erase: bool = False) -> str:
-        """拼 Flash Magic 命令行：擦除 → 烧录 → 校验一个固件。
+    def _command_line(self, firmware_path: str | None, erase: bool = False,
+                      verify: bool = True, read_path: str | None = None) -> str:
+        """拼 Flash Magic 命令行：擦除 → 烧录 → 校验 → 读回，一个固件一条命令。
 
         erase=True 用 ``--erasedevice`` 整片擦；False（默认）用 ``--eraseneeded`` 只擦
         固件覆盖的扇区——LPC1768 的 bootloader 在前 16KB，烧应用时整片擦会把引导程序
         一起擦掉。按扇区擦让引导程序和应用可以分别选、分别烧、互不清除。
+        verify 参数控制是否生成回读任务行（``--verify``）；read_path 给出时追加
+        ``--read`` 任务读回 0x0 向量表——多个任务共用同一次进 ISP/autobaud 的会话，
+        比烧完再单独跑一轮 fm.exe 快。
         引号包住含空格的路径；整行交给 CreateProcess，避免参数转义吃掉引号。
         """
         tool, _source = self._resolve_tool()
@@ -461,7 +476,12 @@ class FlashMagicFlasher(BaseFlasher):
             parts.append(f'--eraseneeded="{firmware_path}"')
         if firmware_path:
             parts.append(f'--program="{firmware_path}"')
-            parts.append(f'--verify="{firmware_path}"')
+            if verify:
+                parts.append(f'--verify="{firmware_path}"')
+        # 读回任务排在 extra_args 之前：extra 里可能带 --startapplication 之类的收尾
+        # 任务，必须最后跑
+        if read_path:
+            parts.append(f'--read="0x0,0x3FF,{read_path}"')
         extra = str(self.config.get("extra_args") or "").strip()
         if extra:
             parts.append(extra)
@@ -491,7 +511,25 @@ class FlashMagicFlasher(BaseFlasher):
         # 默认按固件覆盖的扇区擦：烧应用保留引导程序、烧引导程序保留应用。
         # 通道里勾「整片擦除」才用 --erasedevice（会把两半都清掉，之后要按顺序分别烧）。
         full_erase = bool(self.config.get("full_erase"))
-        line = self._command_line(main_path, erase=full_erase)
+        verify_file = bool(options["verify"])
+        # 设备级校验（读回 0x0 向量表）直接拼进主命令行：fm.exe 一条命令里的多个任务
+        # 共用同一次进 ISP/autobaud 的会话，烧录+校验+读回一次跑完，省掉烧完再单独
+        # 跑一轮工具的重复连接（真机每轮 ISP 入口 + autobaud 都要十几秒）。读任务没
+        # 产出内容时（fm.exe 版本不支持组合 / 读任务失败）回退到单独读一轮的老路子。
+        device_verify = bool(self.config.get("verify_device", True))
+        read_path = ""
+        if device_verify:
+            fd, raw_path = tempfile.mkstemp(prefix="fm_vector_", suffix=".hex")
+            os.close(fd)
+            read_path = raw_path
+
+        def cleanup_read() -> None:
+            if read_path:
+                with contextlib.suppress(OSError):
+                    Path(read_path).unlink()
+
+        line = self._command_line(main_path, erase=full_erase, verify=verify_file,
+                                  read_path=read_path or None)
         # 超时：请求级 > 通道/行配置 > 按固件大小估算。用户显式保存的值原样生效，
         # 不做静默钳制（保存什么就用什么）；没填时按大小估算，避免固定小值把大应用
         # 固件砍在烧到一半（~500KB 应用实测 6~8 分钟）。
@@ -573,16 +611,29 @@ class FlashMagicFlasher(BaseFlasher):
                     continue
                 break
         except OSError as exc:
+            cleanup_read()
             raise FlashError(f"Flash Magic 启动失败：{exc}") from exc
         output = "\n".join(outputs)
         if timed_out:
+            cleanup_read()
             raise FlashError(f"Flash Magic 超时（{timeout_ms} ms）——擦整片 + 烧录 + 校验可能需要更长时间，"
                              "可在通道参数里调大 timeout_ms（留空则按固件大小自动估算）")
 
-        verified = SUCCESS_TOKEN in output
+        # verified 只反映真的做过文件回读比对：命令行里没有回读任务时保持 False，
+        # 不被输出里的历史内容误导
+        verified = SUCCESS_TOKEN in output if verify_file else False
+        # 成功判定：开了文件回读看 RESULT: File verified（工具逐字节比对）；烧录选项
+        # verify=false 时命令行里没有回读任务，改看返回码 + ERROR 行（fm.exe 任务
+        # 失败会打 ERROR 行并返回非 0）。
+        has_error_line = any(raw.strip().upper().startswith("ERROR:") for raw in output.splitlines())
+        success = returncode == 0 and (verified if verify_file else not has_error_line)
+        # 程序+校验已成功、只有末尾的 --read 任务失败（返回码非 0 但输出里有 File
+        # verified）：不算烧录失败，走单独读回退补一遍设备校验
+        read_task_failed = verified and not success
         details: dict[str, Any] = {"device": str(self.config.get("device") or "LPC1768"),
                                    "serialport": str(self.config.get("serialport") or ""),
                                    "verified": verified,
+                                   "verify_task": verify_file,
                                    "erase": "device" if full_erase else "needed",
                                    "main_role": main_role,
                                    "app_base": f"0x{app_base:X}",
@@ -600,7 +651,8 @@ class FlashMagicFlasher(BaseFlasher):
         output_tail = output.strip()[-600:]
         if output_tail:
             details["log_tail"] = output_tail
-        if returncode != 0 or not verified:
+        if not success and not read_task_failed:
+            cleanup_read()
             detail, hint = _failure_summary(output)
             title = f"Flash Magic 烧录失败（返回码 {returncode}"
             if attempt > 1:
@@ -614,10 +666,18 @@ class FlashMagicFlasher(BaseFlasher):
             raise FlashError(message, details=failure_details)
         # 文件级校验（RESULT: File verified）只证明写进去的内容等于文件；再读回 0x0 的
         # 向量表做设备级校验，能抓住「应用烧了但引导程序是空的，板子根本不会启动」。
-        if bool(self.config.get("verify_device", True)):
+        if device_verify:
             tick(None, "设备校验：读回 0x0 向量表")
-            problem = self._check_vector_table(tool, min(timeout_s, 60.0))
+            table = _hex_bytes(Path(read_path), 0, 8) if read_path else None
+            if table is not None:
+                problem = _vector_table_problem(table, int(self.config.get("flash_size_kb", 512) or 512))
+                details["device_verify"] = "inline"
+            else:
+                # 主命令没产出读回内容（--read 组合不支持/读任务失败）：回退单独读一轮
+                details["device_verify"] = "separate"
+                problem = self._check_vector_table(tool, min(timeout_s, 60.0))
             if problem:
+                cleanup_read()
                 details["bootloader_present"] = False
                 raise FlashError(
                     f"文件已写入并校验，但设备校验未通过：{problem}——板子可能无法启动；"
@@ -625,13 +685,17 @@ class FlashMagicFlasher(BaseFlasher):
                     details={**details, "log_tail": (details.get("log_tail") or "")},
                 )
             details["bootloader_present"] = True
+        if read_task_failed:
+            details["read_task_error"] = f"主命令末尾的读回任务失败（返回码 {returncode}），已单独读回校验"
         if options.get("reset") is False:
             details["reset_note"] = "Flash Magic 烧录完成后芯片自动复位运行，reset=false 已忽略"
+        cleanup_read()
         self._tick(on_progress, 100, "完成")
         role_note = {"bootloader": "引导程序 · ", "application": "应用程序 · ",
                      "combined": "整片镜像 · "}.get(main_role, "")
         erase_note = "整片擦除" if full_erase else "按扇区擦除"
-        extra_note = f"（{role_note}{erase_note}，已校验）"
+        verify_note = "已校验" if verified else "未校验"
+        extra_note = f"（{role_note}{erase_note}，{verify_note}）"
         return {
             "ok": True,
             "backend": self.name,

@@ -146,11 +146,20 @@ class EsptoolFlasher(BaseFlasher):
     至少 3 分钟、约 2 分钟 + 1 秒/32KB；no_stub 慢速模式约 3 分钟 + 1 秒/8KB；
     显式填写时按保存值原样生效）、retries（默认 1：USB 串口偶发断链时整包重烧
     次数）、erase_guard（默认 true：检测到 Flash 加密/安全启动时拒绝擦除，防止
-    把量产加密芯片刷成砖）。
+    把量产加密芯片刷成砖）、full_erase（默认 false：默认只擦固件覆盖的扇区——
+    写入命令 flash_defl_begin/flash_begin 本身按扇区擦，与 esptool CLI 默认行为
+    一致；勾选后先整片擦再写入，大容量芯片要多花 1~2 分钟）、verify_boot（默认
+    true：烧完读回 0x0 的 ESP 镜像头做启动健康门禁——只烧了应用镜像而 bootloader
+    缺失/损坏时文件校验照样通过但板子起不来，这里会判失败；特殊布局可关）。
     """
 
     name = "esptool"
     serial_port_key = "port"
+
+    #: ESP image 镜像头魔数（0xE9）：bootloader 区（0x0）第一个字节必是它，
+    #: merge 整包从 0x0 烧的镜像头也是它。读回不是这个值说明启动区不是有效
+    #: 镜像（空/坏/没烧 bootloader）——板子不会启动。
+    BOOT_IMAGE_MAGIC = 0xE9
 
     def probe(self) -> dict[str, Any]:
         """检查 esptool 已安装、串口号已配置且在位。"""
@@ -391,6 +400,7 @@ class EsptoolFlasher(BaseFlasher):
         except ValueError as exc:
             raise FlashError(f"base_address 不是合法数字：{self.config.get('base_address')}") from exc
         no_stub = bool(self.config.get("no_stub"))
+        full_erase = bool(self.config.get("full_erase"))
         log = io.StringIO()
         esp = None
         try:
@@ -448,17 +458,22 @@ class EsptoolFlasher(BaseFlasher):
                 if options["erase"]:
                     check_deadline("擦除 Flash")
                     self._guarded_erase(esp)
-                    if flash_end is not None and address + len(data) >= flash_end:
-                        # 镜像已覆盖整片：跳过整片擦除。esptool 的写入命令本身就按扇区
-                        # 擦掉镜像覆盖的区域（flash_begin/flash_defl_begin "performs an
-                        # erase"，CLI 默认也不做整片擦除）；16MB 整片擦除是一个几十秒的
-                        # 高电流窗口，实测会把 USB-Serial/JTAG 直接拉掉线（设备从系统
-                        # 消失，端口打不开 FileNotFoundError）
-                        tick(15, "镜像覆盖整片：跳过整片擦除，写入时按扇区擦")
+                    covers_whole_flash = flash_end is not None and address + len(data) >= flash_end
+                    if not full_erase or covers_whole_flash:
+                        # 默认按需擦（esptool CLI 同款行为）：写入命令 flash_defl_begin /
+                        # flash_begin 本身按扇区擦掉镜像覆盖的区域，不用先整片擦——16MB
+                        # 整片擦是几十秒的高电流窗口（镜像只覆盖一部分时纯属白等），实测
+                        # 还会把 USB-Serial/JTAG 拉掉线。镜像覆盖整片时即使勾了 full_erase
+                        # 也跳过：写入本来就会擦到全部扇区，结果等价且更安全。
+                        details["erase"] = "needed"
+                        tick(15, "按需擦除：写入时按扇区擦镜像覆盖的区域")
                     else:
+                        details["erase"] = "device"
                         tick(15, "整片擦除中（最长 120 秒，取决于芯片容量）")
                         esp.erase_flash()
                         tick(20, "擦除完成")
+                else:
+                    details["erase"] = "none"
                 compress = not no_stub
                 image = zlib.compress(data, 9) if compress else data
                 tick(25, f"写入固件 {firmware['name']}")
@@ -539,6 +554,7 @@ class EsptoolFlasher(BaseFlasher):
                     details["verified"] = True
                 else:
                     message += "（未校验）"
+                self._verify_boot_image(esp, details, tick, check_deadline)
                 if options["reset"]:
                     check_deadline("复位运行")
                     tick(97, "复位运行")
@@ -636,3 +652,39 @@ class EsptoolFlasher(BaseFlasher):
             raise
         except Exception:
             pass  # 个别芯片不支持这些查询：按不保护处理
+
+    def _verify_boot_image(self, esp: Any, details: dict[str, Any], tick: Any,
+                           check_deadline: Any) -> None:
+        """设备级启动健康门禁：读回 0x0 的镜像头，确认启动区是有效的 ESP 镜像。
+
+        文件级校验（MD5）只证明「写进去的内容等于文件」，抓不住「只烧了应用镜像、
+        0x0 的 bootloader 缺失/损坏，板子根本不会启动」——这与 FlashMagic 后端的
+        向量表校验对称，是最后一道防线（full_erase 也救不了这个场景：擦了更起
+        不来）。按 32 字节读镜像头，首字节 magic != 0xE9 判失败。Secure Download
+        Mode 不支持读回命令、读回失败（个别 ROM/stub 组合）时降级跳过并在
+        details 标注，不阻塞烧录；通道配置 verify_boot=false 可整体关闭。
+        """
+        if not bool(self.config.get("verify_boot", True)):
+            details["boot_image_note"] = "verify_boot=false：未做启动镜像健康检查"
+            return
+        if getattr(esp, "secure_download_mode", False):
+            details["boot_image_note"] = "Secure Download Mode 不支持读回：启动镜像健康检查已跳过"
+            return
+        check_deadline("启动镜像健康检查")
+        tick(92, "启动镜像健康检查（读回 0x0 镜像头）")
+        try:
+            header = bytes(esp.read_flash(0, 32))
+        except Exception as exc:  # noqa: BLE001 - 读回失败不阻塞烧录，如实标注即可
+            details["boot_image_note"] = f"读回镜像头失败，健康检查已跳过：{type(exc).__name__}"
+            return
+        if header[:1] == bytes([self.BOOT_IMAGE_MAGIC]):
+            details["boot_image_ok"] = True
+            return
+        details["boot_image_ok"] = False
+        magic_text = f"0x{header[0]:02X}" if header else "（读回为空）"
+        raise FlashError(
+            f"文件已写入并校验，但启动镜像健康检查未通过：0x0 处不是有效的 ESP 镜像"
+            f"（magic={magic_text}，应为 0xE9）——板子可能无法启动。"
+            "只烧了应用镜像时请先烧引导程序（bootloader），量产请直接烧 merge 整包；"
+            "确认产品就是特殊布局时可在通道里关闭 verify_boot",
+        )

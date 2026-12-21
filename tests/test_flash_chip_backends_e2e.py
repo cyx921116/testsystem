@@ -145,12 +145,19 @@ def test_lpc_flashmagic_through_flash_bench(chip_env, monkeypatch):
 
     calls: list[str] = []
 
+    #: fm.exe 读回 0x0 向量表的产出（正常向量：SP=0x10008000、复位向量 Thumb）
+    VECTOR_HEX = ":08000000008000100120000000\n:00000001FF\n"
+
     def fake_stream(command, timeout_s, cwd, on_line=None, on_heartbeat=None):
-        if "--read=" in command:
+        if "--program=" not in command and "--read=" in command:
+            # 单独读回命令（回退路径）
             _, _, raw_path = command.split('--read="', 1)[1].rsplit('"', 1)[0].split(",", 2)
-            Path(raw_path).write_text(":08000000008000100120000000\n:00000001FF\n", encoding="ascii")
+            Path(raw_path).write_text(VECTOR_HEX, encoding="ascii")
             return 0, "RESULT: Read completed", False, 0.05
         calls.append(command)
+        if "--read=" in command:  # 主命令内联的读回任务：同一次会话里写出结果文件
+            _, _, raw_path = command.split('--read="', 1)[1].rsplit('"', 1)[0].split(",", 2)
+            Path(raw_path).write_text(VECTOR_HEX, encoding="ascii")
         if on_line:
             on_line("STATUS: Erasing device...\n")
             on_line("STATUS: Programming 0x00000000...\n")
@@ -242,10 +249,13 @@ def test_chips_run_in_parallel_across_channels(chip_env, monkeypatch):
     import testsystem.flashers.flashmagic as flashmagic_module
 
     def fake_stream(command, timeout_s, cwd, on_line=None, on_heartbeat=None):
-        if "--read=" in command:
+        if "--program=" not in command and "--read=" in command:
             _, _, raw_path = command.split('--read="', 1)[1].rsplit('"', 1)[0].split(",", 2)
             Path(raw_path).write_text(":08000000008000100120000000\n:00000001FF\n", encoding="ascii")
             return 0, "RESULT: Read completed", False, 0.05
+        if "--read=" in command:  # 主命令内联的读回任务：同一次会话里写出结果文件
+            _, _, raw_path = command.split('--read="', 1)[1].rsplit('"', 1)[0].split(",", 2)
+            Path(raw_path).write_text(":08000000008000100120000000\n:00000001FF\n", encoding="ascii")
         if on_line:
             on_line("STATUS: Erasing device...\n")
             on_line("RESULT: File verified\n")
