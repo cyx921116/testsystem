@@ -444,7 +444,8 @@ def test_config_operations_report_device_failures() -> None:
 
 
 def test_aux_mode_extout_uses_plain_m331_on_a1s(device: CarveraProtocol) -> None:
-    """A1S v0.0.13：M331/M332 无子码按机型区分，A1S/A1SATC 为外部输出模式（旧固件 .3 已取消）。"""
+    """A1S v0.0.13：M331/M332 无子码 = 集尘/外部输出自动模式（Kernel 唯一 vacuum_mode 标志，
+    旧固件 .3 已取消；S: 第 9 段真机写死 0，auto_ext_out 恒为 0）。"""
     sent = _record_writes(device)
     device.execute("set_aux_mode", {"feature": "extout", "enabled": True})
     device.execute("set_aux_mode", {"feature": "extout", "enabled": False})
@@ -453,13 +454,33 @@ def test_aux_mode_extout_uses_plain_m331_on_a1s(device: CarveraProtocol) -> None
     assert spindle["auto_ext_out"] == 0 and spindle["dust_on"] == 0
 
 
-def test_aux_mode_vacuum_uses_plain_m331_and_a1s_maps_to_extendout(device: CarveraProtocol) -> None:
+def test_aux_mode_vacuum_sets_kernel_vacuum_mode_flag(device: CarveraProtocol) -> None:
     sent = _record_writes(device)
     device.execute("set_aux_mode", {"feature": "vacuum", "enabled": True})
     assert _decode(sent)[0][1] == b"M331"
-    # 默认仿真机型 A1S（Machine_Model 6）的 M331 对应外部输出模式；model 1 才走集尘
+    # Z1 1.1.4 Kernel::get_query_string：|S:rpm,target,override,vacuum_mode——标志在 S: 第 4 段
+    #（解析名 dust_on）；第 9 段真机写死 0，auto_ext_out 恒为 0
     spindle = device.execute("status", {})["spindle"]
-    assert spindle["auto_ext_out"] == 1 and spindle["dust_on"] == 0
+    assert spindle["dust_on"] == 1 and spindle["auto_ext_out"] == 0
+
+
+def test_spindle_links_ext_out_only_in_auto_mode(device: CarveraProtocol) -> None:
+    """固件 SpindleControl：集尘/外部输出自动模式（M331.0）下开主轴联动外部输出
+    （A1S 走 extendout，档位取 switch.vacuum.default_on_value=80），M5 关断；
+    M332 退出自动模式后主轴不再联动。"""
+    device.execute("status", {})  # 初始化仿真传输
+    device.execute("set_aux_mode", {"feature": "extout", "enabled": True})
+    device.execute("spindle_on", {"rpm": 5000})
+    diag = device.execute("diagnose", {})["misc"]
+    assert diag["ext_out"] == 1 and diag["ext_out_level"] == 80
+    device.execute("spindle_off", {})
+    assert device.execute("diagnose", {})["misc"]["ext_out"] == 0
+    # 退出自动模式（M332）后再开主轴：外部输出保持关
+    device.execute("set_aux_mode", {"feature": "extout", "enabled": False})
+    device.execute("spindle_on", {"rpm": 5000})
+    assert device.execute("diagnose", {})["misc"]["ext_out"] == 0
+    spindle = device.execute("status", {})["spindle"]
+    assert spindle["dust_on"] == 0 and spindle["current"] == 5000.0
 
 
 # ---------- 解析函数 ----------

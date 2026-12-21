@@ -659,6 +659,8 @@ class CarveraDeviceSim:
         self.beep = 0
         self.ext_out = 0
         self.ext_out_level = 0
+        # 集尘/外部输出自动模式联动时的输出档位（固件取 switch.vacuum.default_on_value，随附配置 80）
+        self.vacuum_on_value = int(float(config.get("vacuum_on_value", 80)))
         self.air = 0
         self.tool_sensor_pwr = 0
         self.wp_change_pwr = 0
@@ -918,14 +920,14 @@ class CarveraDeviceSim:
             return "Rebooting machine in 3 seconds..."
         match = re.fullmatch(r"M33([12])(?:\.(\d))?", head)
         if match:
-            # A1S v0.0.13：.0 按机型区分（model 1=集尘/vacuum，A1S/A1SATC=外部输出模式），
-            # .1 自动吹气、.2 台面清理、.4 静电清除、.5 MQL、.6 MQL 预启动（仅 A1S/A1SATC）；
-            # 旧固件的 .3 自动外部输出已取消。
+            # A1S v0.0.13：.0 = 集尘/外部输出自动模式（Kernel 唯一的 vacuum_mode 标志，
+            # 状态帧 S: 第 4 段就是它；按机型区分的是联动驱动的开关——model 1 联动内置集尘、
+            # A1S/A1SATC 联动外部输出，见 _link_aux_output）。.1 自动吹气、.2 台面清理、
+            # .4 静电清除、.5 MQL、.6 MQL 预启动（仅 A1S/A1SATC）；旧固件的 .3 已取消。
             enabled = 1 if match[1] == "1" else 0
             sub = match[2] or ""
             if sub == "":
-                key = "dust_on" if self._model_code() == 1 else "auto_ext_out"
-                self.aux[key] = enabled
+                self.aux["dust_on"] = enabled
             elif sub == "1":
                 self.aux["auto_blow"] = enabled
             elif sub == "2":
@@ -1053,10 +1055,12 @@ class CarveraDeviceSim:
                 self.laser.update(on=1, power=value)
             else:
                 self.spindle_rpm = value
+                self._link_aux_output(True)  # 固件 SpindleControl：开主轴联动集尘/外部输出
             return "ok"
         if head == "M5":  # 关主轴 / 关激光输出
             self.spindle_rpm = 0.0
             self.laser["on"] = 0
+            self._link_aux_output(False)  # 固件 M5 分支的联动关断与激光模式无关
             return "ok"
         if head == "M325":  # 激光输出比率 10~100
             self.laser["override"] = float(argument.lstrip("S") or 100)
@@ -1438,6 +1442,23 @@ class CarveraDeviceSim:
         name = self.model.strip().upper()
         return {"CA1": 1, "CARVERA": 1, "C1": 1, "Z1": 2, "Z1PRO": 3, "Z1_PRO": 3,
                 "A1SATC": 5, "A1S": 6}.get(name, 6)
+
+    def _link_aux_output(self, on: bool) -> None:
+        """集尘/外部输出自动模式（M331.0，vacuum_mode）随主轴 M3/M5 的联动。
+
+        固件 SpindleControl 的 M3/M5 分支按机型驱动不同开关：model 1（CARVERA）联动内置
+        集尘 vacuum，A1S/A1SATC 联动外部输出 extendout（档位取
+        switch.vacuum.default_on_value）；M5 只关状态不改档位，与 M852 关断语义一致。
+        """
+        if not self.aux["dust_on"]:
+            return
+        if self._model_code() == 1:
+            self.vacuum = self.vacuum_on_value if on else 0
+        elif on:
+            self.ext_out = 1
+            self.ext_out_level = self.vacuum_on_value
+        else:
+            self.ext_out = 0
 
     @staticmethod
     def _text_response(text: str) -> list[CarveraFrame]:

@@ -947,7 +947,10 @@ def test_execute_aux_mode_and_timelapse_operations(device: CarveraProtocol) -> N
     status = device.execute("status", {})
     assert status["spindle"]["auto_blow"] == 1
     assert status["spindle"]["static_remove"] == 1
-    assert status["spindle"]["auto_ext_out"] == 1
+    # M331 无子码置的是 Kernel 唯一 vacuum_mode 标志（S: 第 4 段，解析名 dust_on）；
+    # 第 9 段真机写死 0，auto_ext_out 恒为 0
+    assert status["spindle"]["dust_on"] == 1
+    assert status["spindle"]["auto_ext_out"] == 0
     assert device.execute("set_aux_mode", {"feature": "blow", "enabled": False}) == "ok"  # M332.1
     assert device.execute("status", {})["spindle"]["auto_blow"] == 0
     with pytest.raises(ProtocolError, match="feature"):
