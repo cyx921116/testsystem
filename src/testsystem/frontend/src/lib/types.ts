@@ -78,6 +78,8 @@ export interface StationSettings {
   /** 烧录卡死判定：连续多少秒没有进度就断开烧录器并判失败 */
   flash_stall_timeout_s?: number;
   auto_upload: boolean;
+  /** 测试报告本地归档目录：测试结束自动存 HTML 文件（合格/不合格都保存）；相对路径基于数据目录，空 = 关闭 */
+  report_save_dir?: string;
   /** 扫码即测：扫码预检通过后自动开始测试 */
   auto_start?: boolean;
   /** 老化“通过”轮次记录保留天数（0 = 不清理） */
@@ -227,6 +229,8 @@ export interface TestRun {
   mes_status?: string;
   error?: string;
   debug_run?: boolean;
+  /** 终止已受理、还没落库收尾（「停止测试」点过、当前动作还没返回） */
+  aborting?: boolean;
   debug?: DebugState;
   /** 待处理的人工交互（confirm/input/camera_view 动作弹窗）：非空时执行台弹窗等员工操作 */
   interactions?: RunInteraction[];

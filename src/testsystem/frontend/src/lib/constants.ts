@@ -67,6 +67,7 @@ export const receiveModeLabels: Record<string, string> = {
 export const actionLabels: Record<string, string> = {
   request: "发送并等待响应", send: "仅发送", receive: "等待接收", execute: "设备操作",
   read_signals: "读取设备信号", set: "设置变量", calc: "计算表达式", extract: "文本提数", assert: "结果断言",
+  probe_alloc: "探针地址分配（SN 去零防重复）",
   sleep: "延时等待", flash: "固件烧录", print: "打印变量",
   confirm: "人工确认（弹窗）", input: "人工输入数值（弹窗）", camera_view: "摄像头实时画面（弹窗）",
   ble_provision: "蓝牙配网",
@@ -75,7 +76,7 @@ export const actionLabels: Record<string, string> = {
 /** 动作类型 → 节点角标缩写。 */
 export const actionSymbols: Record<string, string> = {
   request: "REQ", send: "TX", receive: "RX", execute: "EXE", read_signals: "SIG",
-  set: "SET", calc: "CALC", extract: "RE", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
+  set: "SET", calc: "CALC", extract: "RE", probe_alloc: "WP", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
   confirm: "ACK", input: "IN", camera_view: "CAM", ble_provision: "BLE",
 };
 
@@ -181,6 +182,8 @@ export const carveraOperations: Record<string, string> = {
   wifi_scan: "扫描 WiFi 热点",
   wifi_connect: "连接 WiFi",
   wifi_disconnect: "断开 WiFi",
+  wifi_ap_info: "查找指定 WiFi 热点",
+  switch_transport: "切换通讯链路（WiFi）",
   config_set: "修改 Config 参数",
   config_get: "读取 Config 参数",
   config_restore: "从默认恢复 Config",
@@ -326,6 +329,12 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   remove: [{ key: "path", label: "文件/目录路径", picker: "any" }],
   rename: [{ key: "src", label: "原路径", picker: "any" }, { key: "dst", label: "新路径" }],
   wifi_connect: [{ key: "ssid", label: "热点名称" }, { key: "password", label: "密码" }],
+  wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}）" }, { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true }],
+  switch_transport: [
+    { key: "host", label: "设备 IP（留空先 UDP 自动发现，再用通讯项配置）" },
+    { key: "tcp_port", label: "TCP 端口（默认 2222）", number: true },
+    { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true },
+  ],
   config_set: [{ key: "key", label: "参数键名" }, { key: "value", label: "参数值" }],
   config_get: [{ key: "key", label: "参数键名" }],
   download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径", localPicker: "save" }],
@@ -348,7 +357,7 @@ export const manualOpGroups = [
   { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
   { title: "探测与调平", ops: ["clear_leveling", "do_margin", "do_zprobe", "do_leveling", "config_and_run"] },
   { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file"] },
-  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "discover", "config_set", "config_get", "config_restore", "config_default", "raw"] },
+  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw"] },
 ];
 
 /** 老化通道状态的中文说明（与后端 aging.STATUS_LABELS 一致）。 */

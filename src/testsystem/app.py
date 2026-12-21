@@ -376,6 +376,8 @@ class SettingsPayload(BaseModel):
     operator: str | None = Field(default=None, min_length=1, max_length=64)
     sn_pattern: str | None = Field(default=None, min_length=1, max_length=500)
     auto_upload: bool | None = None
+    # 测试报告本地归档目录：相对路径按数据目录解析，空 = 关闭（设置页可以填任意本地/网络盘路径）
+    report_save_dir: str | None = Field(default=None, max_length=500)
     max_retests: int | None = Field(default=None, ge=0, le=20)
     max_parallel_tests: int | None = Field(default=None, ge=1, le=32)
     auto_start: bool | None = None
@@ -902,6 +904,8 @@ def _run(run_id: str, debug_actions: bool = False) -> dict[str, Any]:
         "report_no": report["report_no"] if report else None,
         "mes_status": report["mes_status"] if report else None,
         "debug_run": bool(row["debug"]),
+        # 终止已受理、还没落库收尾（「停止测试」点过、当前动作还没返回）：前端据此显示“正在停止”
+        "aborting": executor.is_aborting(run_id),
         "debug": executor.debug_state(run_id, include_actions=debug_actions),
         # 待处理的人工交互（confirm/input 动作弹窗）：前端轮询到非空列表就弹窗等员工操作
         "interactions": executor.interaction_states(run_id),
@@ -3143,6 +3147,25 @@ def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Reques
     if not executor.debug_command(run_id, payload.command):
         raise HTTPException(409, "该调试运行当前不受理命令（已结束、已中止或命令交接中）")
     return _run(run_id, debug_actions=True)
+
+
+@app.post("/api/test-runs/{run_id}/stop")
+def stop_test_run(run_id: str) -> dict[str, Any]:
+    """操作员手动停止一次执行中的测试（生产执行台「停止测试」按钮）。
+
+    与人工弹窗上的「终止测试」同一套终止机制：置粘性终止标记并唤醒待处理弹窗，正在执行的
+    设备动作返回（或超时）后运行按“人为终止”落库，整体判 FAIL 并照常生成报告。
+    权限沿用 /api/test-runs 通配规则（生产测试或流程编排功能即可）：谁在盯这台测试，谁就该能停。
+    """
+    row = database.one("SELECT status, debug FROM test_runs WHERE id = ?", (run_id,))
+    if row is None:
+        raise HTTPException(404, "测试运行记录不存在")
+    if row["debug"]:
+        # 调试运行有自己的中止入口：暂停中直接置终止标记不会生效（等的是命令事件），误导操作员
+        raise HTTPException(409, "单步调试请在流程编排页里中止")
+    if row["status"] != "RUNNING" or not executor.terminate_run(run_id):
+        raise HTTPException(409, "该测试已结束，无需停止")
+    return _run(run_id)
 
 
 class InteractionPayload(BaseModel):

@@ -42,6 +42,8 @@ export function actionSentence(action: Record<string, any>): string {
       return `计算 ${text(action.variable, 20)} = ${text(action.expression, 36)}`;
     case "extract":
       return `从 ${text(action.source, 20)} 提取数值到 ${text(action.variable, 20)}`;
+    case "probe_alloc":
+      return `按 ${text(action.source, 20)} 后六位随机去零分配探针地址到 ${text(action.variable, 18)}`;
     case "assert":
       return `判断 ${assertionSentence(action)}`;
     case "sleep":

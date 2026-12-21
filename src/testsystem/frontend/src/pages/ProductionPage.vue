@@ -13,6 +13,7 @@ import StatusBadge from "../components/StatusBadge.vue";
 import NavIcon from "../components/NavIcon.vue";
 import { data, loadMasterData, loadScripts, loadStationSettings, rememberFlow, rememberStation, savedFlow, savedStation } from "../stores/data";
 import { modalStack, openReport } from "../stores/modals";
+import { confirmDialog } from "../stores/confirm";
 import { toast, toastOnce } from "../stores/toast";
 
 /**
@@ -33,6 +34,8 @@ const sn = ref("");
 const scan = ref<ScanResult | null>(null);
 const scanFeedback = ref<{ kind: "" | "success" | "error"; message: string; reportId?: string }>({ kind: "", message: "" });
 const run = ref<TestRun | null>(null);
+/** 停止已受理、运行还没落库：按钮转为「正在停止」，页面刷新后从运行详情的 aborting 恢复这个状态 */
+const stopping = ref(false);
 const snInput = ref<HTMLInputElement | null>(null);
 let pollTimer = 0;
 // 轮询令牌：清空执行台/离开页面时递增，使在途请求与已排队的下一次轮询全部作废
@@ -371,6 +374,7 @@ function resetConsole() {
   run.value = null;
   scan.value = null;
   sn.value = "";
+  stopping.value = false;
   scanFeedback.value = { kind: "", message: "" };
   void nextTick(focusSn);
 }
@@ -455,6 +459,27 @@ function stopPolling() {
   window.clearTimeout(pollTimer);
 }
 
+/** 停止测试：设备动作异常 / 测试项卡住时操作员手动终止（人工弹窗没开着时的唯一停止入口）。
+ *  受理后当前动作返回或超时才收尾落库，期间按钮保持「正在停止」并提示等待。 */
+async function stopTest() {
+  if (!run.value || run.value.status !== "RUNNING" || stopping.value) return;
+  const ok = await confirmDialog({
+    title: "停止测试",
+    message: `确定停止 ${run.value.sn} 的本次测试？当前动作返回后本次测试按人为终止记为不合格。`,
+    confirmLabel: "停止测试",
+    danger: true,
+  });
+  if (!ok) return;
+  stopping.value = true;
+  try {
+    const result = await api<TestRun>(`/api/test-runs/${run.value.id}/stop`, { method: "POST" });
+    run.value = result;
+  } catch (error) {
+    stopping.value = false;
+    toastOnce("production-stop", `停止失败：${(error as Error).message}`, "error");
+  }
+}
+
 /** 员工处理了人工确认/输入弹窗：立刻刷新一次运行状态（不等下一次轮询），弹窗随之收起或换成下一个。 */
 function refreshRun() {
   if (!run.value || run.value.status !== "RUNNING") return;
@@ -472,10 +497,13 @@ async function pollRun() {
     if (token !== pollToken) return;
     run.value = result;
     if (result.status === "RUNNING") {
+      // 停止受理后 run.aborting 会带过来：本地 stopping 与它对齐（页面刷新恢复后也一致）
+      stopping.value = Boolean(result.aborting);
       scanFeedback.value = { kind: "", message: `正在测试 ${result.sn}，请勿断开产品连接` };
       pollTimer = window.setTimeout(pollRun, 450);
     } else {
       // 一台测完：清掉扫码预检，开始按钮回到不可用——下一台要重新扫码，不能凭旧预检直接开测
+      stopping.value = false;
       scan.value = null;
       scanFeedback.value = {
         kind: result.status === "PASS" ? "success" : "error",
@@ -504,6 +532,7 @@ async function resumeRun(runId: string) {
   const result = await api<TestRun>(`/api/test-runs/${runId}`);
   if (token !== pollToken) return;
   run.value = result;
+  stopping.value = Boolean(result.aborting);
   selectedScriptId.value = result.script_id;
   const boundScript = data.scripts.find((item) => item.id === result.script_id);
   selectedProduct.value = boundScript ? boundScript.product_model : result.product_model;
@@ -627,7 +656,8 @@ onUnmounted(() => {
           </template>
           <template v-else-if="resultState === 'running'">
             <strong>测试中 <small>{{ run?.sn }}</small></strong>
-            <span>正在执行：{{ currentItem?.name || "准备中" }} · 已用时 {{ runDuration }}</span>
+            <span v-if="stopping">已请求停止，等待当前动作返回后按人为终止收尾…</span>
+            <span v-else>正在执行：{{ currentItem?.name || "准备中" }} · 已用时 {{ runDuration }}</span>
           </template>
           <template v-else-if="resultState === 'pass'">
             <strong class="verdict">合格 <small>PASS</small></strong>
@@ -647,6 +677,10 @@ onUnmounted(() => {
           </template>
         </div>
         <div class="banner-actions">
+          <!-- 停止测试：设备动作异常时操作员手动终止；人工弹窗里另有「终止测试」，两者同一套机制 -->
+          <button v-if="running" class="btn btn-danger btn-small" type="button" :disabled="stopping" @click="stopTest">
+            {{ stopping ? "正在停止…" : "停止测试" }}
+          </button>
           <button v-if="scanFeedback.reportId" class="btn btn-secondary btn-small" type="button" @click="openReport(scanFeedback.reportId!)">查看报告</button>
           <button v-if="resultState === 'pass' || resultState === 'fail'" class="btn btn-secondary btn-small" type="button" @click="resetConsole">下一台</button>
         </div>

@@ -266,6 +266,19 @@ CREATE TABLE IF NOT EXISTS mes_upload_logs (
     FOREIGN KEY(report_id) REFERENCES reports(id) ON DELETE CASCADE
 );
 
+-- 无线探针地址分配台账（probe_alloc 动作）：一台 SN 固定一个地址，随机去零分配时避开
+-- 其它机器已占用的地址，防止相邻工位的接收端/探针同址串扰。本机库各自记账，跨终端不共享。
+CREATE TABLE IF NOT EXISTS probe_addresses (
+    sn TEXT PRIMARY KEY,
+    address INTEGER NOT NULL,
+    sn_tail TEXT NOT NULL DEFAULT '',
+    candidates_json TEXT NOT NULL DEFAULT '[]',
+    shared_with TEXT,
+    station TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS flash_auto_numbers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL
@@ -596,6 +609,9 @@ DEFAULT_SETTINGS = {
     "operator": "OP-001",
     "sn_pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$",
     "auto_upload": False,
+    # 测试报告本地归档目录：每次正式测试结束自动把报告存成 HTML 文件（合格与不合格都保存），
+    # 按「完成时间_产品型号_SN」命名，分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭
+    "report_save_dir": "reports",
     "max_retests": 3,
     # 多工位并行上限：全部工位同时 RUNNING 的运行总数（含调试）。
     # 不同工位的测试并行执行、互不阻塞；同一工位同时仍只有一台在测

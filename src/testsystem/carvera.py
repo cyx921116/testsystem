@@ -601,7 +601,9 @@ class CarveraDeviceSim:
     改写的状态，用于无硬件验证帧编解码与测试流程。
     配置项：sn、version、model、factory_code、probe_address、latency_ms、
     homed（默认已回零；False 时 play/M 系列按固件拒绝）、
-    files（虚拟文件 {路径: 文本内容}）、wifi_list（扫描结果文本）。
+    files（虚拟文件 {路径: 文本内容}）、wifi_list（扫描结果文本）、
+    self_ap_rssi（扫描结果里设备自身 SoftAP 的信号强度，默认 -42；名称取 wifi.machine_name）、
+    config_store（预置 Config 参数，如把 wifi.machine_name 种成命名后的机器名）。
     """
 
     #: 文件取消帧负载：固件按 ``char buf[] = "ok\\r\\n"`` 的 sizeof 发送，带结尾 NUL
@@ -639,6 +641,8 @@ class CarveraDeviceSim:
         files = config.get("files") or {"/sd/gcodes/demo.nc": "G21\nG1 X10 F3000\n", "/sd/config.txt": "stop_on_cover_open true\n"}
         self.files: dict[str, bytes] = {str(path): str(content).encode() for path, content in files.items()}
         self.wifi_list = str(config.get("wifi_list", "MakeraOffice_2L,1,-38,0\nOUCK,1,-70,0"))
+        # 扫描结果里设备自身 SoftAP 的信号强度（ESP32 AP+STA 同射频，真实扫描能看到自己的热点）
+        self.self_ap_rssi = int(config.get("self_ap_rssi", -42))
         self.wifi_connected = ""
         # 运动/刀具/主轴/激光/辅助开关等可被指令改写的仿真状态
         self.mpos = {"X": -1.0, "Y": -1.0, "Z": -1.0, "A": 0.0, "B": 0.0}
@@ -677,6 +681,11 @@ class CarveraDeviceSim:
             "coordinate.anchor1_y": "-203.0",
             "wifi.machine_name": "Makera_A1S_01001",
         }
+        # 预置 Config 参数（仿真配置 config_store 键）：验证「机器命名」这类人工改配置的流程时，
+        # 直接把机器名种进仿真机，模拟员工已经改完名字的状态
+        store_seed = config.get("config_store")
+        if isinstance(store_seed, dict):
+            self.config_store.update({str(key): str(value) for key, value in store_seed.items()})
         # 文件传输状态（下载/上传互斥）；md5_store 保存上传时上位机告知的 MD5（固件写入 .md5 旁路文件）
         self._download: dict[str, Any] | None = None
         self._upload: dict[str, Any] | None = None
@@ -1262,7 +1271,13 @@ class CarveraDeviceSim:
         prompt = [] if send_eof else self._text_response("Scanning wifi signals...\n")
         if not self.wifi_list.strip():
             return prompt + (self._load_error("No wlan detected\r\n") if send_eof else self._text_response("No wlan detected\n"))
-        return prompt + [CarveraFrame(PTYPE_LOAD_INFO, self.wifi_list.encode())] + (self._finish() if send_eof else [])
+        # 设备自身 SoftAP（名称 = wifi.machine_name，随 config-set 动态改名）出现在扫描结果里：
+        # ESP32 AP+STA 同射频能看到自己的热点，与真机一致；名单里已有同名项时不重复加
+        own_name = str(self.config_store.get("wifi.machine_name", "")).strip()
+        lines = [line for line in self.wifi_list.split("\n") if line.strip()]
+        if own_name and all(line.split(",")[0].strip() != own_name for line in lines):
+            lines.append(f"{own_name},1,{self.self_ap_rssi},0")
+        return prompt + [CarveraFrame(PTYPE_LOAD_INFO, "\n".join(lines).encode())] + (self._finish() if send_eof else [])
 
     # ---------- 文件传输（固件 Player.cpp：0xB1 MD5 ↔ 0xB2 摘要握手，数据帧序号从 1 开始） ----------
 

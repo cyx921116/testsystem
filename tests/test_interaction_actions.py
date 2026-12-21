@@ -606,12 +606,106 @@ def test_abort_marks_run_failed(admin: TestClient) -> None:
     assert run["status"] == "FAIL"
     assert run["error"] == "操作员终止了测试"
     assert [item["status"] for item in run["items"]] == ["FAIL", "FAIL", "FAIL"]
-    assert run["items"][0]["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert run["items"][0]["message"] == "操作员终止测试"
     assert run["items"][1]["message"] == "操作员终止测试，本项未执行"
     assert run["items"][2]["message"] == "操作员终止测试，本项未执行"
     assert run["interactions"] == []
     report = admin.get(f"/api/reports/{run['report_id']}").json()
     assert report["status"] == "FAIL"
+
+
+# ---------- 手动停止（生产执行台「停止测试」按钮） ----------
+
+
+def test_stop_endpoint_stops_run_waiting_at_popup(admin: TestClient) -> None:
+    """「停止测试」在弹窗等着时受理：唤醒弹窗按终止退出，运行按人为终止落库判 FAIL，收尾后标记清掉。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认"}]),
+        step("third", "第三项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0011")
+    wait_for_interaction(admin, run["id"])
+    stopped = admin.post(f"/api/test-runs/{run['id']}/stop")
+    assert stopped.status_code == 200, stopped.text
+    finished = wait_run_finished(admin, run["id"])
+    assert finished["status"] == "FAIL"
+    assert finished["error"] == "操作员终止了测试"
+    assert [item["status"] for item in finished["items"]] == ["FAIL", "FAIL"]
+    assert finished["items"][0]["message"] == "操作员终止测试"
+    assert finished["items"][1]["message"] == "操作员终止测试，本项未执行"
+    assert finished["interactions"] == []
+    assert finished["aborting"] is False
+    assert app_module.executor.aborted_runs == set()  # 收尾后终止标记清掉，不影响下一次运行
+
+
+def test_stop_endpoint_stops_run_without_popup(admin: TestClient) -> None:
+    """「停止测试」在弹窗没开着时（设备动作执行中）也能停：sleep 分段检查点立即退出，正在执行的项记终止。"""
+    script_id = create_script(admin, v1_script([
+        step("first", "先过一项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        step("slow", "长等待", [{"type": "sleep", "duration_ms": 15000}], timeout_ms=30000),
+        step("third", "第三项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0012")
+    # 等执行线程进入长等待项再停：否则 stop 落在第一项上，落库的“正在执行项”是哪一项随机器快慢漂
+    deadline = time.monotonic() + 5
+    detail = get_run(admin, run["id"])
+    while time.monotonic() < deadline and detail["current_item"] != "slow":
+        assert detail["status"] == "RUNNING", detail
+        time.sleep(0.02)
+        detail = get_run(admin, run["id"])
+    assert detail["current_item"] == "slow", detail
+    stopped = admin.post(f"/api/test-runs/{run['id']}/stop")
+    assert stopped.status_code == 200, stopped.text
+    finished = wait_run_finished(admin, run["id"])
+    assert finished["status"] == "FAIL"
+    assert finished["error"] == "操作员终止了测试"
+    assert [item["status"] for item in finished["items"]] == ["PASS", "FAIL", "FAIL"]
+    assert finished["items"][1]["message"] == "操作员终止测试"
+    assert finished["items"][2]["message"] == "操作员终止测试，本项未执行"
+
+
+def test_stop_endpoint_rejects_finished_or_missing_run(admin: TestClient) -> None:
+    """运行不存在 404；已结束的运行再点停止 409；调试运行提示去流程编排页中止。"""
+    missing = admin.post("/api/test-runs/run-no-such/stop")
+    assert missing.status_code == 404
+    script_id = create_script(admin, v1_script([
+        step("only", "唯一一项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0013")
+    finished = wait_run_finished(admin, run["id"])
+    assert finished["status"] == "PASS"
+    stopped = admin.post(f"/api/test-runs/{run['id']}/stop")
+    assert stopped.status_code == 409 and "已结束" in stopped.json()["detail"]
+    # 调试运行（暂停中）不由这个端点停：直接置终止标记不会生效（等的是命令事件）
+    debug_run = admin.post("/api/test-runs", json={
+        "sn": "SN-INTER-0014", "script_id": script_id, "debug": {"mode": "breakpoint", "breakpoints": ["only"]},
+    })
+    assert debug_run.status_code == 201, debug_run.text
+    debug_id = debug_run.json()["id"]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and get_run(admin, debug_id)["debug"]["paused"] is not True:
+        time.sleep(0.02)
+    assert get_run(admin, debug_id)["debug"]["paused"] is True
+    rejected = admin.post(f"/api/test-runs/{debug_id}/stop")
+    assert rejected.status_code == 409 and "流程编排" in rejected.json()["detail"]
+    assert admin.post(f"/api/test-runs/{debug_id}/debug", json={"command": "stop"}).status_code == 200
+    wait_run_finished(admin, debug_id)
+
+
+def test_stop_endpoint_idempotent_and_released(admin: TestClient) -> None:
+    """终止已受理、执行线程还在收尾时再点幂等受理；线程退出后不再受理。独立执行器 + 假线程免时序竞态。"""
+    database = app_module.database
+    standalone = executor_module.TestExecutor(database)
+    blocker = threading.Event()
+    thread = threading.Thread(target=blocker.wait, args=(2,), daemon=True)
+    thread.start()
+    with standalone._threads_lock:
+        standalone._run_threads["run-fake"] = thread
+    assert standalone.terminate_run("run-fake") is True
+    assert standalone.terminate_run("run-fake") is True  # 已在停止中：幂等受理
+    blocker.set()
+    thread.join(timeout=2)
+    assert standalone.terminate_run("run-fake") is False
 
 
 def test_response_must_match_popup_and_run(admin: TestClient) -> None:
@@ -885,9 +979,9 @@ def test_parallel_abort_stops_sibling_branches(admin: TestClient) -> None:
     assert run["interactions"] == []
     by_name = {item["name"]: item for item in run["items"]}
     # 两个测试项终止时都已开始执行（慢分支正卡在 sleep 里）：都记“终止”，而不是“未执行”
-    assert by_name["快分支确认"]["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert by_name["快分支确认"]["message"] == "操作员终止测试"
     assert by_name["慢分支确认"]["status"] == "FAIL"
-    assert by_name["慢分支确认"]["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert by_name["慢分支确认"]["message"] == "操作员终止测试"
     assert app_module.executor.aborted_runs == set()  # 运行收尾后终止标记清掉，不影响同一执行器的下一次运行
 
 
@@ -1183,7 +1277,7 @@ def test_parallel_abort_interrupts_sibling_long_sleep(admin: TestClient) -> None
     assert time.monotonic() - started < 5, "兄弟分支没有及时退出"
     assert run["status"] == "FAIL" and run["error"] == "操作员终止了测试"
     slow = next(item for item in run["items"] if item["node_id"] == "slow")
-    assert slow["status"] == "FAIL" and slow["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert slow["status"] == "FAIL" and slow["message"] == "操作员终止测试"
 
 
 # ---------- 摄像头实时画面 ----------

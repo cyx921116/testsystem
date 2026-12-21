@@ -38,8 +38,8 @@ SUPPORTED_PROTOCOLS = {
     "jlink",
     "carvera",
 }
-# 动作类型：收发/执行设备操作/读取设备信号/变量赋值/计算表达式/文本提数/断言/延时/固件烧录/打印变量/人工确认/人工输入/摄像头实时画面
-ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", "calc", "extract", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view", "ble_provision"}
+# 动作类型：收发/执行设备操作/读取设备信号/变量赋值/计算表达式/文本提数/探针地址分配/断言/延时/固件烧录/打印变量/人工确认/人工输入/摄像头实时画面
+ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", "calc", "extract", "probe_alloc", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view", "ble_provision"}
 # 人工交互（confirm/input）超时上限：1 小时（等员工操作的等待不该受测试项 timeout_ms 那种短时限约束）
 INTERACTION_TIMEOUT_MAX_MS = 3600000
 #: “文本提数”存入变量的方式：auto 能转成数字的转数值、其余保持文本；number 必须是数值；text 一律保持文本
@@ -520,6 +520,17 @@ def _validate_action(
             errors.append(f"{path}.label 必须是文本")
     elif action_type == "extract":
         _validate_extract(action, path, errors)
+    elif action_type == "probe_alloc":
+        # 探针地址分配（SN 后六位随机去零 + 台账防重复）：地址变量必填；SN 来源/详情变量可选
+        if not VARIABLE_PATTERN.fullmatch(str(action.get("variable", ""))):
+            errors.append(f"{path}.variable 不是合法变量名")
+        mode = action.get("mode", "last6_drop_zero")
+        if mode != "last6_drop_zero":
+            errors.append(f"{path}.mode 仅支持 last6_drop_zero")
+        if "source" in action and not isinstance(action["source"], str):
+            errors.append(f"{path}.source 必须是文本（支持 ${{变量}} 模板）")
+        if "save_as" in action and not VARIABLE_PATTERN.fullmatch(str(action["save_as"])):
+            errors.append(f"{path}.save_as 不是合法变量名")
     elif action_type == "flash":
         firmware = action.get("firmware")
         if not isinstance(firmware, str) or not firmware.strip():

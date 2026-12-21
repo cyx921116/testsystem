@@ -28,6 +28,9 @@ export function actionSummary(action: Record<string, any>): string {
       return [text(action.variable), "=", text(action.expression)].filter(Boolean).join(" ");
     case "extract":
       return `${text(action.source)} → ${text(action.variable)}`;
+    case "probe_alloc":
+      // 探针地址分配：SN 来源 → 地址变量（详情看 save_as 的 summary）
+      return `${text(action.source)} → ${text(action.variable)}（后六位去零防重复）`;
     case "assert":
       return `${text(action.actual)} ${operatorLabels[action.operator] || action.operator || ""} ${text(action.expected)}`.trim();
     case "sleep":

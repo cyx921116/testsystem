@@ -408,6 +408,7 @@ uv run --extra hardware --with pyinstaller python packaging/build.py
 - `operator`：默认操作员。
 - `sn_pattern`：SN 正则表达式。
 - `auto_upload`：报告生成后是否自动上传 MES。
+- `report_save_dir`：测试报告本地归档目录，默认 `reports`（数据目录下）。每次正式测试结束自动把报告存成自包含的 HTML 文件（`report_export.py` 渲染，离线可打开、可直接打印），合格与不合格都保存：按「完成时间_产品型号_SN」命名（非法字符替换成下划线，同一秒重测追加 -2），分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭。归档投递给独立的 `archive_pool` 线程（单 worker 串行写），写盘失败只记日志，不影响产线。
 - `max_retests`：工位级失败复测次数上限，默认 3；0 表示失败后禁止复测。流程定义中的 `max_retests` 字段可针对单个流程覆盖该值（留空则跟随工位策略）。复测计次**按「SN + 流程」分别累计**（一个工站可以绑定多个流程，各流程的次数各算各的），数的是该流程下**未删除的报告**（管理员删除进回收站的那次不再计入，恢复后重新计入）；某个流程已有该 SN 的未删除 PASS 报告时，该流程禁止再测，但同一台产品仍可以接着测别的流程。MES 配置里的 `repeat_test_guard.enabled` 可以整体关掉这两条限制（任何 SN 可用任意流程反复测试）。
 - `max_parallel_tests`：多工位并行的上限，默认 8（1–32）。全部工位同时 RUNNING 的运行总数（含调试）达到上限时，新测试的扫码预检直接提示、开始接口返回 409；与运行 INSERT 同事务检查，并发提交不会挤破上限。
 - `auto_start`：扫码即测，默认 `false`。打开后扫码预检通过就直接开始测试。
@@ -1095,6 +1096,8 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `config_set` / `config_get` / `config_restore` / `config_default` | `key`,`value`（set/get） | Config 参数读写与恢复（规约 2.7；`config_get` 返回参数值，不存在则报错） |
 | `list_files` / `mkdir` / `remove` / `rename` | `path` / `src`,`dst` | SD 卡目录管理 |
 | `wifi_scan` / `wifi_connect` / `wifi_disconnect` | `ssid`,`password` | WiFi 配网 |
+| `wifi_ap_info` | `ssid`、`timeout_ms` 可选 | 在 `wlan -e` 扫描结果里按名称找热点并返回信息（`found`/`rssi`/`auth`/`connected`/`scan_count`/`message`），找不到不抛错（`found=False`），供流程断言机器自身热点（名称 = `wifi.machine_name`）的信号强度 |
+| `switch_transport` | `transport`（=tcp）、`host`、`tcp_port`、`timeout_ms` 可选 | 测试中段切换上位机链路（串口 → WiFi TCP）：host 留空先听 UDP 3333 广播发现（多台时报错要求明确 IP），切换后发一次状态探测验证，无应答按错误抛出；当前传输层为内置仿真时只记录参数不切链路（流程可继续走完后续项） |
 | `playing_file` | 无 | 当前加工文件路径与 MD5（0xB7，固件 1.0.9 未实现） |
 | `download_file` / `upload_file` | `path`、`local_path` | 文件传输（0xB1~0xB6，MD5 握手、序号从 1 起，出错发取消帧） |
 | `discover` | `timeout_ms` 可选 | 监听 UDP 3333 广播发现设备 |
@@ -1225,6 +1228,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 3. 无论成功失败，最终关闭所有协议连接；调试会话移入 `debug_history`（保留最终变量快照与打印输出供弹窗查看）。
 4. 调用 `_finalize()` 生成正式报告（调试运行返回空 ID，跳过报告与上传）。
 5. 如果开启 `auto_upload`，把上传投递给独立的上传线程（`upload_pool`）：MES 慢或超时不占执行器工作线程，下一台照常执行；上传失败只记录，不删除报告。
+6. 如果设置了 `report_save_dir`（默认数据目录下的 `reports`），把本地 HTML 归档投递给独立的 `archive_pool` 线程（单 worker 串行写）：按「完成时间_产品型号_SN」写进 PASS / FAIL 子目录，写盘失败只记日志，不影响产线。
 
 ### `_execute_run(run_id, protocols, flashers)`
 
@@ -1315,7 +1319,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 - `SNPayload`：接收 `sn` 和 `script_id`，限制 SN 长度。
 - `StartPayload`：在 SNPayload 上增加可选 `operator`（仅为兼容保留，实际取登录用户名）和 `debug`（单步调试：`{"mode": "breakpoint"|"only"|"from", "breakpoints": [步骤ID, ...], "target": 步骤ID}`；`mode` 省略为 `breakpoint`，`only`/`from` 必须带 `target`）。
 - `ConfigPayload`：通用配置对象。
-- `SettingsPayload`：系统设置的 11 个可选字段——工位 `station_id`、操作员 `operator`、SN 正则 `sn_pattern`、自动上传 `auto_upload`、复测上限 `max_retests`（0~20）、扫码即测 `auto_start`、老化通过轮次保留天数 `aging_keep_days`、自动备份 `auto_backup` / `backup_interval_hours`（1~720）/ `backup_keep`（1~100）、操作日志保留天数 `audit_keep_days`。
+- `SettingsPayload`：系统设置的可选字段——工位 `station_id`、操作员 `operator`、SN 正则 `sn_pattern`、自动上传 `auto_upload`、报告本地归档目录 `report_save_dir`（空 = 关闭）、复测上限 `max_retests`（0~20）、扫码即测 `auto_start`、老化通过轮次保留天数 `aging_keep_days`、自动备份 `auto_backup` / `backup_interval_hours`（1~720）/ `backup_keep`（1~100）、操作日志保留天数 `audit_keep_days`。
 
 Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 

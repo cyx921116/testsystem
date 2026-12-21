@@ -526,5 +526,9 @@
  {
   "path": "/api/test-runs/{run_id}/interaction",
   "methods": "POST"
+ },
+ {
+  "path": "/api/test-runs/{run_id}/stop",
+  "methods": "POST"
  }
 ]

@@ -15,6 +15,7 @@ import contextlib
 import json
 import math
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -35,6 +36,7 @@ from .flasher import (
     with_serial_port,
 )
 from .protocols import BaseProtocol, ProtocolError, create_protocol, discover_carvera_devices
+from .report_export import save_report_local
 from .signals import SignalError, read_signals
 from .utils import (
     REGEX_MAX_TEXT_CHARS,
@@ -510,6 +512,108 @@ def _calc_value(action: dict[str, Any], context: dict[str, Any], assertions: lis
         raise StepFailure(f"计算表达式失败：{exc}", assertions=assertions) from None
 
 
+# ---------------- 无线探针地址分配（probe_alloc 动作） ----------------
+
+#: 探针地址是 16 位（A1S 固件 M470 按 uxth 截断），候选超出 65535 会回绕成别的地址，没有意义
+_PROBE_ADDR_MAX = 65535
+#: 地址低/高字节恰为 0x0A/0x0D 时，接收端回的 A 行会被主板串口按行解析截断（docs/PROBE_CC2530_PROTOCOL.md §5.3）
+_PROBE_ADDR_UNSAFE_BYTES = {0x0A, 0x0D}
+#: 地址派生模式：取 SN（去空白）后 6 位，随机去掉其中一个 "0" 得到 5 位候选地址
+_PROBE_ALLOC_MODE = "last6_drop_zero"
+
+#: 分配台账写锁：多工位并行时排队进库，配合事务里的 BEGIN IMMEDIATE 保证「读占用 → 选地址 → 写台账」原子
+_probe_alloc_lock = threading.Lock()
+
+
+def _derive_probe_addr_candidates(sn: str, mode: str = _PROBE_ALLOC_MODE) -> list[int]:
+    """按「后六位随机去零」规则从 SN 推导全部合法候选地址（去重、按去零位置顺序）。
+
+    候选过滤三条：去掉一个 0 后剩下的必须全是数字；数值落在 1~65535（16 位地址且非 0）；
+    低/高字节不含 0x0A/0x0D（这两个字节会被主板串口行解析当换行截断，A 行回读直接丢）。
+    """
+    if mode != _PROBE_ALLOC_MODE:
+        raise ValueError(f"不支持的探针地址派生模式：{mode}")
+    tail = str(sn).strip()[-6:]
+    candidates: list[int] = []
+    seen: set[int] = set()
+    for index, char in enumerate(tail):
+        if char != "0":
+            continue
+        merged = tail[:index] + tail[index + 1:]
+        if not merged.isdigit():
+            continue
+        value = int(merged)
+        if not 1 <= value <= _PROBE_ADDR_MAX:
+            continue
+        if (value & 0xFF) in _PROBE_ADDR_UNSAFE_BYTES or (value >> 8) in _PROBE_ADDR_UNSAFE_BYTES:
+            continue
+        if value not in seen:
+            seen.add(value)
+            candidates.append(value)
+    return candidates
+
+
+def _probe_alloc_value(database: Database, action: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """「探针地址分配」动作：从 SN 推导候选并分配一个不与其它机器重复的地址。
+
+    分配规则：同一 SN 永远复用首次分配（返测不换地址，探针/接收端 NV 也少擦写）；新 SN 在候选里
+    随机挑一个没人用过的；候选全被占时才与已占用者共用（远距离无碍，summary 里带对方 SN 提醒）。
+    台账 probe_addresses 只在本机库记账（同机多工位有效，跨终端不共享）。推不出候选时存空串
+    不拦测试项，交给流程里后续 optional_if_set 的人工输入兜底。
+    """
+    sn = str(render_template(action.get("source", "${sn}"), context) or "").strip()
+    candidates = _derive_probe_addr_candidates(sn) if sn else []
+    chosen: int | None = None
+    reused = False
+    shared_with: str | None = None
+    if candidates:
+        with _probe_alloc_lock, database.session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = {
+                str(row["sn"]): int(row["address"])
+                for row in connection.execute("SELECT sn, address FROM probe_addresses").fetchall()
+            }
+            own = rows.get(sn)
+            if own in candidates:
+                chosen, reused = own, True
+            else:
+                taken = {address: other_sn for other_sn, address in rows.items() if other_sn != sn}
+                free = [value for value in candidates if value not in taken]
+                if free:
+                    chosen = secrets.choice(free)
+                else:
+                    chosen = secrets.choice(candidates)
+                    shared_with = taken[chosen]
+            connection.execute(
+                "INSERT OR REPLACE INTO probe_addresses "
+                "(sn, address, sn_tail, candidates_json, shared_with, station, run_id, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (sn, chosen, sn[-6:], json.dumps(candidates), shared_with,
+                 str(context.get("station", "")), str(context.get("run_id", "")), utc_now()),
+            )
+    sn_tail = sn[-6:] if sn else ""
+    if chosen is None:
+        reason = "SN 为空（本次运行没带 SN）" if not sn else (
+            f"SN 后六位 {sn_tail} 里没有可去掉的 0（或去掉后不是 1~65535 的合法地址）"
+        )
+        return {
+            "value": "", "sn_tail": sn_tail, "candidates": [], "chosen": None,
+            "reused": False, "shared_with": None,
+            "summary": f"探针地址未自动分配：{reason}，请人工核对 SN 后补录",
+        }
+    if reused:
+        detail = f"复用首次分配的地址 {chosen}"
+    elif shared_with:
+        detail = f"候选全部被占用，与 {shared_with} 共用地址 {chosen}（两台机器不要同时在同一区域测探针）"
+    else:
+        detail = f"随机选中未被占用的地址 {chosen}"
+    return {
+        "value": str(chosen), "sn_tail": sn_tail, "candidates": candidates, "chosen": chosen,
+        "reused": reused, "shared_with": shared_with,
+        "summary": f"SN 后六位 {sn_tail} → 去零候选 {candidates} → {detail}",
+    }
+
+
 def _codec_overrides(action: dict[str, Any], direction: str, **leading: Any) -> dict[str, Any]:
     """收集动作 codec 里属于某个方向（send_ / receive_）的覆盖项，并在最前面放上固定键（如下发格式）。
 
@@ -690,6 +794,9 @@ class TestExecutor:
         # MES 自动上传用独立线程池：上传慢（超时最长 120 秒）时不能占住执行线程，
         # 否则下一台产品已创建运行却一直 PENDING，产线节拍被 MES 网络质量拖慢
         self.upload_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mes-upload")
+        # 本地报告归档也用独立线程池：保存目录在网络盘上时写盘可能慢，同样不能占住执行线程；
+        # 单 worker 串行写，避免两台机器同秒测完抢同一个文件名
+        self.archive_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="report-archive")
         # 进行中的调试会话（run_id → 会话）；v1 步骤式与 v2 控制流都支持
         self.debug_sessions: dict[str, _DebugSession] = {}
         # 已结束的调试运行的最终状态（run_id → 状态字典），调试结束后弹窗仍可查看变量与打印输出
@@ -725,6 +832,10 @@ class TestExecutor:
         finally:
             with self._threads_lock:
                 self._run_threads.pop(run_id, None)
+            # 兜底清掉终止标记：停止请求可能恰好落在收尾清标记之后、线程退出之前，
+            # 留在集合里对已结束的运行没有任何意义（运行 ID 不复用，但也别让它常驻）
+            with self._interaction_lock:
+                self.aborted_runs.discard(run_id)
 
     def start_debug(
         self,
@@ -1013,6 +1124,25 @@ class TestExecutor:
                 ):
                     interaction.command = ("abort", None)
                     interaction.event.set()
+
+    def terminate_run(self, run_id: str) -> bool:
+        """操作员请求终止一次执行中的运行（生产执行台「停止测试」按钮）：随时受理。
+
+        与弹窗「终止测试」同一套终止机制：置粘性终止标记并唤醒待处理弹窗——有弹窗立即按
+        终止退出，没有则执行线程在动作边界 / sleep 分段抛 RunAborted；当前设备通讯阻塞时
+        等它返回或超时后退出。已在停止中幂等受理；运行线程已结束返回 False（这单已收尾）。
+        """
+        with self._threads_lock:
+            thread = self._run_threads.get(run_id)
+            if thread is None or not thread.is_alive():
+                return False
+        self._abort_interactions(run_id)
+        return True
+
+    def is_aborting(self, run_id: str) -> bool:
+        """终止已受理、运行还没落库收尾（运行详情带 aborting，前端据此显示“正在停止”）。"""
+        with self._interaction_lock:
+            return run_id in self.aborted_runs
 
     def _clear_interactions(self, run_id: str) -> None:
         """运行收尾：清掉该运行的交互登记与终止标记（正常路径 worker 自己会清，这里兜底防幽灵弹窗）。"""
@@ -1333,6 +1463,7 @@ class TestExecutor:
         for thread in threads:
             thread.join()
         self.upload_pool.shutdown(wait=True)
+        self.archive_pool.shutdown(wait=True)
 
     def _protocol(self, name: str, cache: dict[str, BaseProtocol], context: dict[str, Any]) -> BaseProtocol:
         """按通讯项名字取本次运行的协议连接（懒创建并缓存），并向仿真器注入运行上下文。
@@ -1807,6 +1938,16 @@ class TestExecutor:
                 # 文本提数：从应答文本里按正则取出数值（或文本）存进变量；取不到按测试项失败处理（或存 default）
                 context[action["variable"]] = _extract_value(action, context, assertions)
                 continue
+            if action_type == "probe_alloc":
+                # 探针地址分配：按 SN 后六位随机去零推导候选，从台账里挑不与其它机器重复的地址写入变量。
+                # 推不出候选时存空串不拦测试项，交给流程里后续 optional_if_set 的人工输入兜底
+                result = _probe_alloc_value(self.db, action, context)
+                context[action["variable"]] = result["value"]
+                last_value = result["value"]
+                context["last_response"] = result
+                if action.get("save_as"):
+                    context[action["save_as"]] = result
+                continue
             if action_type == "read_signals":
                 # 读取设备信号：按来源分组查询一次（status/diagnose/自定义指令），结果并入 signals 命名空间
                 comm_name = str(step.get("comm") or step["protocol"])
@@ -1968,13 +2109,13 @@ class TestExecutor:
         try:
             self._execute_run(run_id, protocols, flashers)
         except RunAborted:
-            # 操作员在人工确认/输入弹窗点了“终止测试”：不是程序异常，按“人为终止”落库——
-            # 正在执行的测试项记终止，后面没轮到的项注明未执行；运行带 error，整体判 FAIL
+            # 操作员终止了测试（人工弹窗上的「终止测试」或生产执行台「停止测试」按钮）：不是程序
+            # 异常，按“人为终止”落库——正在执行的测试项记终止，后面没轮到的项注明未执行；运行带 error，整体判 FAIL
             now = utc_now()
             self.db.execute(
                 "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
                 "WHERE run_id = ? AND status = 'RUNNING' AND skipped = 0",
-                ("操作员终止测试（人工确认/输入弹窗）", now, run_id),
+                ("操作员终止测试", now, run_id),
             )
             self.db.execute(
                 "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
@@ -2046,6 +2187,9 @@ class TestExecutor:
             if report_id and self.db.setting("auto_upload", False):
                 # 上传投递给独立线程：执行器立刻空出来跑下一台，MES 慢/超时不阻塞产线
                 self.upload_pool.submit(self._upload_report, report_id)
+            if report_id and self.db.setting("report_save_dir", ""):
+                # 本地报告归档（合格与不合格都保存）同样投递给独立线程：目录在网络盘上也不能拖住下一台
+                self.archive_pool.submit(self._save_report_local, report_id)
         except Exception:
             self.db.execute(
                 "UPDATE test_runs SET status = 'FAIL', error = ?, finished_at = ? WHERE id = ?",
@@ -2067,6 +2211,14 @@ class TestExecutor:
             MESUploader(self.db).upload(report_id)
         except Exception:
             # 自动上传失败不阻塞测试流程：报告已保留 FAILED 状态，可在报告中心重试
+            log_exception()
+
+    def _save_report_local(self, report_id: str) -> None:
+        """测试结束自动把报告存成本地 HTML 文件（report_save_dir 设置的目录）：失败只记日志。"""
+        try:
+            save_report_local(self.db, report_id)
+        except Exception:
+            # 归档失败不影响测试与报告：目录不可写（网络盘掉线等）时下一台继续尝试
             log_exception()
 
     def _execute_run(self, run_id: str, protocols: dict[str, BaseProtocol], flashers: dict[str, Any]) -> None:

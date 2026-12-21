@@ -34,6 +34,8 @@ export function createAction(type: string, protocol?: string): Action {
     calc: { type, variable: "calc_result", expression: "abs(${a} - ${b})" },
     // 文本提数：从最近一次应答里取第一个数字（圆括号里的内容）存进变量
     extract: { type, source: "${last_response}", pattern: "([\\d.]+)", variable: "value" },
+    // 探针地址分配：按 SN 后六位随机去零推导候选，从台账挑不与其它机器重复的地址写入变量
+    probe_alloc: { type, source: "${sn}", variable: "wp_code", save_as: "wp_alloc" },
     assert: { type, actual: "${response}", operator: "equals", expected: "PASS" },
     sleep: { type, duration_ms: 500 },
     // 烧录超时留空 = 用通道/后端配置（按固件大小自动估算），填了才按动作超时算

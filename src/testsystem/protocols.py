@@ -92,6 +92,10 @@ _WAIT_OPERATORS = frozenset({
 #: get wp 地址回读行：新固件 Probe Addr:[%u]；旧固件异步推送行 WP power: [3.61v], addr: [%u]
 _PROBE_ADDRESS_RE = re.compile(r"(?:Probe\s+Addr|addr)\s*:\s*\[(\d+)\]", re.IGNORECASE)
 
+#: 本机进程内的 M471 配对互斥：配对窗口互不重叠，避免接收端把隔壁工位正在配对的探针抓走。
+#: 只覆盖同一终端（跨终端是两台各自接机的机器，距离远，靠流程里的配对后按压验证兜底）。
+_probe_pairing_lock = threading.Lock()
+
 
 def _parse_probe_address(text: Any) -> int | None:
     """从 get wp 应答文本里提取无线探针地址（兼容新旧固件两种行格式）。"""
@@ -2069,7 +2073,10 @@ class CarveraProtocol(BaseProtocol):
         （探针完成配对或窗口超时）时主动推的异步 0x90，不属于本指令的应答。锁要跨
         “下发 + 等结果”整段持有——结果行晚到时会被下一次下发前的滞留帧清理吞掉。
         """
-        with self._io_guard():
+        # 配对窗口内接收端以 0xFFFF 广播监听，附近任何处于配对态的探针都可能被它抓走（串扰成
+        # 「配对 SUCCESS 但按自己的探针无触发」）——本机多工位同时配对时在这里排队，保证同一
+        # 终端的配对窗口互不重叠（跨终端各自一台机器，距离远，流程里的按压验证兜底）。
+        with _probe_pairing_lock, self._io_guard():
             self._request(self.FIXED_COMMANDS["probe_pair"], timeout_ms)
             deadline = time.monotonic() + self.PAIR_RESULT_WAIT_S
             return self._wait_async_line(
@@ -2427,6 +2434,10 @@ class CarveraProtocol(BaseProtocol):
             # 带 -e 固件才回 0x84 结束帧（规约里的 wlan -d disconnect 在固件 1.0.9 上没有结束帧）
             result = self.request("wlan -d disconnect -e", timeout_ms=timeout)
             return result if isinstance(result, str) else "；".join(str(line) for line in result)
+        if operation == "wifi_ap_info":
+            return self._wifi_ap_info(params, timeout)
+        if operation == "switch_transport":
+            return self._switch_transport(params)
         # ---- 规约 2.3/2.4/2.7：运动、刀具、激光、辅助开关、探测调平与 Config 指令 ----
         if operation == "unlock":
             return self._unlock(timeout)
@@ -3225,6 +3236,108 @@ class CarveraProtocol(BaseProtocol):
         return discover_carvera_devices(
             int(params.get("timeout_ms", 3000)), int(params.get("udp_port", 3333)),
         )
+
+    def _wifi_ap_info(self, params: dict[str, Any], timeout: int) -> dict[str, Any]:
+        """在 wlan -e 扫描结果里找指定热点，返回其信息（含信号强度 rssi）。
+
+        设备 SoftAP（名称 = wifi.machine_name）与 STA 共用同一射频，扫描结果里能看到自己的
+        热点——流程用它断言机器自身热点的信号强度。找不到不抛错（found=False），把扫到的
+        热点名放进 message，断言失败时员工能直接看出是「没扫到」还是「信号弱」。
+        """
+        ssid = str(self._required(params, "ssid") or "").strip()
+        result = self.request("wlan -e", timeout_ms=max(timeout, 10000))
+        lines = result if isinstance(result, list) else []
+        # 扫描结果可能在一条报文内以 \n 分隔多个热点（收集模式已按行拆开）
+        entries = [seg for line in lines for seg in str(line).split("\n") if seg.strip()]
+        parsed = [parse_wifi_entry(line) for line in entries]
+        entry = next((item for item in parsed if str(item.get("ssid", "")).strip() == ssid), None)
+        scanned = "、".join(str(item.get("ssid") or "") for item in parsed[:10])
+        if entry is None:
+            return {
+                "ssid": ssid, "found": False, "rssi": None, "auth": None, "connected": False,
+                "scan_count": len(parsed),
+                "message": f"扫描结果里没有热点「{ssid}」（共扫到 {len(parsed)} 个：{scanned}）",
+            }
+        return {
+            **entry, "found": True, "scan_count": len(parsed),
+            "message": f"找到热点「{ssid}」，信号强度 {entry.get('rssi')} dBm（共扫到 {len(parsed)} 个热点）",
+        }
+
+    def _switch_transport(self, params: dict[str, Any]) -> dict[str, Any]:
+        """测试中段切换上位机 ↔ 设备的通讯链路（串口 → WiFi TCP），切换后做一次状态探测验证。
+
+        典型用法：前段测试项走串口（USB）通讯，员工把电脑连上机器热点后切到 WiFi，
+        后面的测试项（摄像头、标定等）全部走 WiFi 通讯。host 留空时先听 UDP 3333 广播
+        自动发现设备（电脑连上机器热点后广播可达），发现不到再用通讯项配置里的地址。
+        传输层为内置仿真时只记录参数不切链路：仿真环境没有真实网络，流程要能走完后续项。
+        """
+        current = str(self.config.get("transport", "simulator"))
+        target = str(params.get("transport", "tcp") or "tcp").strip() or "tcp"
+        timeout = int(params.get("timeout_ms", 15000) or 15000)
+        if current == "simulator":
+            log_comm("EVT", f"switch_transport：仿真传输不切真实链路（目标 {target}）")
+            return {
+                "message": "仿真传输：未建立真实 WiFi 链路，按 WiFi 通讯继续（仅仿真环境如此）",
+                "transport": target,
+                "host": str(self.config.get("host", "") or ""),
+                "port": int(self.config.get("tcp_port", 2222) or 0),
+                "state": "",
+            }
+        if target != "tcp":
+            raise ProtocolError(f"switch_transport 目前只支持切换到 tcp（WiFi），收到：{target!r}")
+        host = str(params.get("host", "") or "").strip()
+        try:
+            port = int(params.get("tcp_port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not host:
+            # 电脑连上机器热点后，设备每秒经 UDP 3333 广播自身地址：先发现，失败再用配置地址
+            try:
+                devices = discover_carvera_devices(timeout_ms=min(max(timeout, 1000), 5000))
+            except Exception as exc:  # noqa: BLE001 - 广播监听失败（端口被占等）不算切换失败
+                log_comm("ERR", f"switch_transport：UDP 发现失败（{exc}），改用通讯项配置地址")
+                devices = []
+            if len(devices) == 1:
+                host = str(devices[0].get("ip") or "").strip()
+                if not port:
+                    port = int(devices[0].get("port") or 0)
+            elif len(devices) > 1:
+                names = "、".join(str(item.get("name") or "?") for item in devices[:5])
+                raise ProtocolError(
+                    f"当前网络里发现多台设备（{names}），请在 switch_transport 的 host 参数里明确设备 IP"
+                )
+        if host:
+            self.config["host"] = host
+        if port:
+            self.config["tcp_port"] = port
+        if not str(self.config.get("host") or "").strip():
+            raise ProtocolError(
+                "switch_transport 没有可用的设备地址：未提供 host、UDP 未发现设备且通讯项配置里"
+                "也没有 host——请确认电脑已连上机器热点后重测"
+            )
+        # 关旧链路再按新配置重连：复位 connected 后 connect() 按配置重建传输层
+        if self.connected:
+            try:
+                self._io.close()
+            except Exception:  # noqa: BLE001 - 旧链路关闭失败不拦新链路建立
+                pass
+            self.connected = False
+        self.connect()
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=min(max(timeout, 1000), 8000))
+        except ProtocolError as exc:
+            raise ProtocolError(
+                f"已连到 WiFi {self.config.get('host')}:{self.config.get('tcp_port', 2222)} "
+                f"但设备无应答（{exc}）——请确认电脑已连上机器热点、设备 WiFi 服务正常后重测"
+            ) from None
+        endpoint = f"{self.config.get('host')}:{self.config.get('tcp_port', 2222)}"
+        return {
+            "message": f"通讯已切换到 WiFi {endpoint}，设备状态 {status.get('state', '')}",
+            "transport": "tcp",
+            "host": str(self.config.get("host", "") or ""),
+            "port": int(self.config.get("tcp_port", 2222) or 0),
+            "state": str(status.get("state", "") or ""),
+        }
 
     def _wait_frame(self, deadline: float, quiet: bool = False) -> CarveraFrame:
         """读字节流并喂给帧解析器，直到凑出完整帧或超时；同批多帧先入队再逐个消费。

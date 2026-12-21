@@ -288,7 +288,8 @@ def test_file_download_upload_roundtrip(device: CarveraProtocol, tmp_path) -> No
 
 def test_wifi_and_directory_operations(device: CarveraProtocol) -> None:
     ssids = device.execute("wifi_scan", {})
-    assert [item["ssid"] for item in ssids] == ["MakeraOffice_2L", "OUCK"]
+    # 扫描结果含设备自身 SoftAP（名称 = wifi.machine_name，与 ESP32 AP+STA 真机行为一致）
+    assert [item["ssid"] for item in ssids] == ["MakeraOffice_2L", "OUCK", "Makera_A1S_01001"]
     connected = device.execute("wifi_connect", {"ssid": "OUCK", "password": "88888888"})
     assert connected["ip"] == "192.168.4.100"
     # 连接失败：原因在 0x83 信息行里，0x85 只表示失败
@@ -298,6 +299,26 @@ def test_wifi_and_directory_operations(device: CarveraProtocol) -> None:
     assert device.execute("wifi_disconnect", {}) == "Wifi Disconnected!"
     assert device.execute("rename", {"src": "/sd/gcodes/demo.nc", "dst": "/sd/gcodes/d2.nc"}) == "OK"
     assert device.execute("remove", {"path": "/sd/gcodes/d2.nc"}) == "OK"
+
+
+def test_wifi_ap_info_finds_own_ap(device: CarveraProtocol) -> None:
+    """wifi_ap_info：在扫描结果里按名称找热点并返回信号强度；改名后跟着新名字。"""
+    info = device.execute("wifi_ap_info", {"ssid": "Makera_A1S_01001"})
+    assert info["found"] is True and info["ssid"] == "Makera_A1S_01001"
+    assert isinstance(info["rssi"], int) and info["rssi"] < 0
+    # 找不到：不抛错，found=False 且 message 带扫到的热点名
+    missing = device.execute("wifi_ap_info", {"ssid": "NoSuchAp"})
+    assert missing["found"] is False and "MakeraOffice_2L" in missing["message"]
+    # config-set 改机器名后，自身热点按新名字出现在扫描里
+    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera-A1SATC-123456"})
+    renamed = device.execute("wifi_ap_info", {"ssid": "Makera-A1SATC-123456"})
+    assert renamed["found"] is True and renamed["rssi"] < 0
+
+
+def test_switch_transport_sim_is_noop(device: CarveraProtocol) -> None:
+    """仿真传输没有真实链路可切：switch_transport 记录参数并放行，流程后续项能继续跑。"""
+    result = device.execute("switch_transport", {"transport": "tcp"})
+    assert result["transport"] == "tcp" and "仿真" in result["message"]
 
 
 def test_test_connection_reports_machine_state(device: CarveraProtocol) -> None:

@@ -827,6 +827,28 @@ function openPicker(spec: CarveraParamSpec) {
     </div>
     <small class="pilot-field-hint">总耗时受测试项超时限制：各阶段超时之和超过测试项时限时，按测试项时限提前判失败。</small>
   </template>
+
+  <template v-if="action.type === 'probe_alloc'">
+    <label class="pilot-field">
+      <span>SN 来源</span>
+      <span class="pilot-token-wrap">
+        <input :value="String(action.source ?? '${sn}')" placeholder="${sn}" spellcheck="false" autocomplete="off" @input="update({ source: inputValue($event) })">
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ source: tokenValue(action.source, token) })" />
+      </span>
+      <small class="pilot-field-hint">取该值去掉首尾空白后的后 6 位，随机去掉其中一个「0」得到 5 位候选地址（1~65535，且低/高字节不含 0x0A/0x0D 串口截断字节）。</small>
+    </label>
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>地址存入变量</span>
+        <input :value="String(action.variable ?? '')" placeholder="wp_code" @input="update({ variable: inputValue($event) })">
+      </label>
+      <label class="pilot-field">
+        <span>分配详情保存为（可选）</span>
+        <input :value="String(action.save_as ?? '')" placeholder="wp_alloc" @input="update({ save_as: inputValue($event) })">
+      </label>
+    </div>
+    <small class="pilot-field-hint">同一 SN 复用首次分配（返测不换地址）；新 SN 随机挑未被其它机器占用的候选，台账记在本机数据库（同机多工位防重复，跨终端不共享）。候选全被占用才共用并在 ${变量.shared_with} 带出对方 SN；推不出候选时存空串，交给后续人工输入兜底。详情见 ${变量.summary}。</small>
+  </template>
 </template>
 
 
