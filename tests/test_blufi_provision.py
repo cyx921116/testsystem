@@ -94,19 +94,45 @@ def test_frame_checksum_corruption_detected() -> None:
 
 
 def test_split_fragments_rules() -> None:
-    """分片规则：单片负载不分片；超长切多片且尾片只剩 1~2 字节时并入前一片。"""
+    """分片规则（esp-idf 原版语义）：单帧装得下就整包单帧；分片帧数据区留 2 字节前缀。"""
     # 空负载与短负载：单帧
     assert split_fragments(b"", mtu=23, checksum=True) == [b""]
     assert len(split_fragments(b"abc", mtu=23, checksum=True)) == 1
-    # MTU 23、带校验：每片上限 = 23-4(帧头)-2(总长前缀)-2(校验) = 15
+    # MTU 23、带校验：整帧 ≤ MTU-3=20 → 分片帧数据区 = 2(前缀)+片，片上限 = 23-9-2 = 12
     chunks = split_fragments(bytes(range(31)), mtu=23, checksum=True)
-    assert [len(chunk) for chunk in chunks] == [15, 16]  # 尾片只剩 1 字节时并入前一片
+    assert [len(chunk) for chunk in chunks] == [12, 12, 7]
     chunks = split_fragments(bytes(range(30)), mtu=23, checksum=True)
-    assert [len(chunk) for chunk in chunks] == [15, 15]
+    assert [len(chunk) for chunk in chunks] == [12, 12, 6]
+    # MTU 23 不带校验：片上限 = 23-9 = 14
+    chunks = split_fragments(bytes(range(31)), mtu=23, checksum=False)
+    assert [len(chunk) for chunk in chunks] == [14, 14, 3]
+    # MTU 517（真机协商的大 MTU）：片上限钳到 253（帧数据区 2+253=255 ≤ 1 字节上限）
+    chunks = split_fragments(bytes(i & 0xFF for i in range(600)), mtu=517, checksum=False)
+    assert [len(chunk) for chunk in chunks] == [253, 253, 94]
 
 
-def test_encode_fragments_prefix_only_when_fragmented() -> None:
-    """首片带 2 字节总长前缀（仅真正分片时）；空负载与单片不带前缀；末片无分片标志。"""
+def test_split_fragments_clamped_to_blufi_datalen_on_large_mtu() -> None:
+    """大 MTU（真机可协商到 517）时每帧数据区仍要钳在 BluFi 1 字节 Data Length 上限内。
+
+    真机踩过的坑：DH 密钥包约 519 字节，MTU 517 时按 MTU 算出每片 511，
+    首片加 2 字节总长前缀 = 513 > 255，encode_frame 拒发（「帧数据长度 513」弹窗）。
+    """
+    payload = bytes(range(256)) * 2 + bytes(range(7))  # 519 字节（2048 位 DH 密钥包实际大小量级）
+    for mtu, checksum in ((517, False), (517, True), (260, False)):
+        chunks = split_fragments(payload, mtu=mtu, checksum=checksum)
+        assert sum(len(chunk) for chunk in chunks) == len(payload)
+        assert len(chunks) > 1
+        assert all(len(chunk) <= 253 for chunk in chunks)
+        # 编帧后 Data Length 也不能超 255（复现路径：encode_frame 的 1 字节上限校验）
+        seqs = iter(range(1000))
+        frames = encode_fragments(PKG_DATA, DATA_NEG, payload, seq=lambda: next(seqs), mtu=mtu, checksum=checksum)
+        for frame in frames:
+            assert frame[3] <= 255, frame[3]
+
+
+def test_encode_fragments_stock_semantics() -> None:
+    """esp-idf 原版分片语义：分片帧数据区 = [剩余长度 LE 2B] + 负载片（接收端跳过前 2 字节），
+    尾帧不带分片位、数据区 = 负载尾片原样；单帧装得下时整包单帧、不带前缀。"""
     key = derive_aes_key(b"\x02" * 32)
     # 单片（加密+校验）：没有前缀，末帧无 frag
     frames = encode_fragments(PKG_DATA, DATA_STA_WIFI_SSID, b"ssid", seq=iter([1]).__next__, checksum=True, aes_key=key)
@@ -114,7 +140,7 @@ def test_encode_fragments_prefix_only_when_fragmented() -> None:
     parsed = parse_frame(frames[0], key)
     assert parsed["payload"] == b"ssid" and not parsed["frag"]
 
-    # 分片：首片以总长（小端 2 字节）开头且带 frag 标志，末片不带标志
+    # 分片：首帧以总长（小端 2 字节）开头且带 frag 标志；尾帧不带标志、数据 = 尾片原样
     payload = bytes(range(40))
     seqs = iter(range(10))
     frames = encode_fragments(PKG_DATA, DATA_NEG, payload, seq=lambda: next(seqs), checksum=True)
@@ -126,9 +152,61 @@ def test_encode_fragments_prefix_only_when_fragmented() -> None:
     last = parse_frame(frames[-1])
     assert last["frag"] is False and last["payload"] == payload[-len(last["payload"]):]
 
+    # 逐帧重组成完整负载（模拟设备端重组）：每片跳 2 字节 + 尾帧原样
+    reassembled = bytearray()
+    for index, frame in enumerate(frames):
+        parsed = parse_frame(frame)
+        if parsed["frag"]:
+            reassembled.extend(parsed["payload"][2:])
+        else:
+            reassembled.extend(parsed["payload"])
+    assert bytes(reassembled) == payload
+
     # 空负载：单帧无数据无前缀（GET_WIFI_STATUS 这类无数据指令）
     frames = encode_fragments(PKG_CTRL, CTRL_GET_WIFI_STATUS, b"", seq=lambda: 5, encrypted=True, checksum=True, aes_key=key)
     assert len(frames) == 1 and parse_frame(frames[0], key)["payload"] == b""
+
+
+def test_session_seq_starts_at_zero_and_increments_per_frame() -> None:
+    """规约 4.5 示例：总长度帧 Seq=0x00、密钥数据帧 0x01/0x02/…——首帧必须 0x00。
+
+    真机踩过：先自增再用让首帧 Seq=0x01，设备直接回 ESP_BLUFI_SEQUENCE_ERROR(0)。
+    """
+    import asyncio
+
+    from testsystem.blufi import BluFiSession
+
+    class NullLink:
+        async def connect(self, address, timeout_s=10.0):
+            return {"address": address, "mtu": 23}
+
+        async def start_notify(self, callback):
+            self.callback = callback
+
+        async def write(self, data):
+            self.written.append(bytes(data))
+
+        async def close(self):
+            pass
+
+    async def collect():
+        link = NullLink()
+        link.written = []
+        session = BluFiSession(link)
+        await session.open("AA:BB:CC:DD:EE:FF")
+        # 发一个 40 字节负载（MTU 23 下分 3 片）：逐帧 seq 应为 0,1,2
+        await session._send(PKG_DATA, DATA_NEG, bytes(range(40)))
+        seqs = [frame[2] for frame in link.written]
+        return seqs
+
+    seqs = asyncio.run(collect())
+    assert seqs == [0, 1, 2]
+    # 下一帧接着递增（同一会话内连续计数）
+    session2 = BluFiSession.__new__(BluFiSession)
+    session2._tx_seq = 0
+    assert session2._next_seq() == 0
+    assert session2._next_seq() == 1
+    assert session2._next_seq() == 2
 
 
 def test_derive_aes_key_uses_salt_xor_md5() -> None:
@@ -154,7 +232,7 @@ def test_error_text_translations() -> None:
 
 
 def test_filter_scan_results() -> None:
-    """规约 4.4.2 过滤：新前缀 MK_、旧前缀 MAKERA_Z1_、UUID 命中、RSSI/MAC/精确名条件。"""
+    """规约 4.4.2 过滤：新前缀 MK_、旧前缀 MAKERA_Z1_、A1S 的 Makera* 名、UUID、RSSI/MAC/精确名条件。"""
     results = [
         {"name": "MK_A1S01", "address": "AA:BB:CC:DD:EE:01", "rssi": -40, "service_uuids": []},
         {"name": "MAKERA_Z1_OLD", "address": "AA:BB:CC:DD:EE:02", "rssi": -60, "service_uuids": []},
@@ -177,7 +255,57 @@ def test_filter_scan_results() -> None:
     by_name = filter_scan_results(results, name_exact="MK_A1S01")
     assert [item["address"] for item in by_name] == ["AA:BB:CC:DD:EE:01"]
     assert all(item["matched_by"] == "name_prefix" for item in matched if item["name"])
-    assert DEVICE_NAME_PREFIXES == ("MAKERA_Z1_", "MK_")
+    assert DEVICE_NAME_PREFIXES == ("MAKERA_Z1_", "MK_", "Makera")
+
+
+def test_filter_scan_results_a1s_names() -> None:
+    """A1S v0.0.13.0.0.9 广播名：固件在配置机器名前拼 MK_ 前缀（真机 Windows 列表核实）。
+
+    机器名 Makera-A1SATC-*、默认名 Makera_XX_* 都按前缀命中；精确名匹配要求
+    广播名等于目标名或以目标名结尾（剥掉固件拼的 MK_ 前缀后相等），大小写不敏感。
+    """
+    results = [
+        # 产线机器名经固件广播后的形态：MK_ + wifi.machine_name
+        {"name": "MK_Makera-A1SATC-0100017", "address": "AA:BB:CC:DD:EE:10", "rssi": -40, "service_uuids": []},
+        # 固件默认名（wifi.machine_name 未配置时）同样带 MK_ 前缀
+        {"name": "MK_Makera_XX_30AB", "address": "AA:BB:CC:DD:EE:11", "rssi": -55, "service_uuids": []},
+        # 不带前缀的裸机器名（部分系统回缓存名）也要命中
+        {"name": "Makera-A1SATC-0100018", "address": "AA:BB:CC:DD:EE:12", "rssi": -60, "service_uuids": []},
+        {"name": "makera-unknown-gadget", "address": "AA:BB:CC:DD:EE:13", "rssi": -45, "service_uuids": []},
+        {"name": "Makera-blufi", "address": "AA:BB:CC:DD:EE:14", "rssi": -70, "service_uuids": []},
+    ]
+    matched = filter_scan_results(results)
+    addresses = {item["address"] for item in matched}
+    # Makera 前缀（大小写不敏感）全部命中
+    assert {"AA:BB:CC:DD:EE:10", "AA:BB:CC:DD:EE:11", "AA:BB:CC:DD:EE:12", "AA:BB:CC:DD:EE:13", "AA:BB:CC:DD:EE:14"} <= addresses
+    # 精确名：目标填配置机器名（不含 MK_），广播名带 MK_ 前缀照样命中
+    by_name = filter_scan_results(results, name_exact="Makera-A1SATC-0100017")
+    assert [item["address"] for item in by_name] == ["AA:BB:CC:DD:EE:10"]
+    # 大小写不敏感；目标名带 MK_ 前缀也能匹配（老草稿里直接填广播名的写法）
+    assert [item["address"] for item in filter_scan_results(results, name_exact="mk_makera-a1satc-0100017")] == ["AA:BB:CC:DD:EE:10"]
+    # 相邻 SN 的机器不能被误配（尾号不同的完整名不做后缀包含）
+    assert filter_scan_results(results, name_exact="Makera-A1SATC-010001") == []
+    assert [item["address"] for item in filter_scan_results(results, name_exact="MK_Makera_XX_30AB")] == ["AA:BB:CC:DD:EE:11"]
+
+
+def test_provision_wifi_named_device_not_found(monkeypatch) -> None:
+    """指定机器名扫描不到：失败消息带上目标名（而不是泛泛的“未发现 Makera 设备”）。"""
+    from testsystem import blufi as blufi_module
+
+    device = FakeBlufiDevice()
+
+    async def fake_scan(**kwargs):
+        assert kwargs.get("name_exact") == "Makera-A1SATC-01001"
+        return []
+
+    monkeypatch.setattr(blufi_module, "scan_devices_async", fake_scan)
+    result = provision_wifi(
+        "测试一下", "12345678", device_name="Makera-A1SATC-01001", key_size=512,
+        link_factory=lambda: FakeGattLink(device), scan_timeout_s=0.5,
+    )
+    assert result["ok"] is False
+    assert "Makera-A1SATC-01001" in result["message"] and "未发现名为" in result["message"]
+    assert device.closed is False
 
 
 def test_parse_wifi_list() -> None:
@@ -227,6 +355,7 @@ class FakeBlufiDevice:
         self._aes_key: bytes | None = None
         self._rx_buffer = bytearray()
         self._rx_fragmenting = False
+        self._rx_total = 0
         self._seq = 0
         self._notify: callable | None = None  # type: ignore[valid-type]
 
@@ -251,23 +380,34 @@ class FakeBlufiDevice:
 
     # --- 协议侧 ---
     def on_write(self, data: bytes) -> None:
-        """收到主机一帧：解析（已加密的先解密）、分片重组、按子类型处理。"""
+        """收到主机一帧：解析（已加密的先解密）、分片重组、按子类型处理。
+
+        重组按 esp-idf 原版设备端语义：每个分片帧数据区前 2 字节跳过，
+        尾帧不带分片位、原样拼接，累计 == 总长才派发。
+        """
         if self.silent:
             return
         frame = parse_frame(data, self._aes_key)
         payload = bytes(frame["payload"])
         if frame["frag"]:
-            # 与会话侧同一规则：只有首片带 2 字节总长前缀
+            if len(payload) < 2:
+                return
             if not self._rx_fragmenting:
                 self._rx_fragmenting = True
-                self._rx_buffer.extend(payload[2:])
+                self._rx_total = int.from_bytes(payload[:2], "little")
+                self._rx_buffer = bytearray(payload[2:])
             else:
-                self._rx_buffer.extend(payload)
+                self._rx_buffer.extend(payload[2:])
             return
-        self._rx_buffer.extend(payload)
-        body = bytes(self._rx_buffer)
-        self._rx_buffer.clear()
-        self._rx_fragmenting = False
+        if self._rx_fragmenting:
+            self._rx_buffer.extend(payload)
+            if len(self._rx_buffer) != self._rx_total:
+                return
+            body = bytes(self._rx_buffer)
+            self._rx_buffer = bytearray()
+            self._rx_fragmenting = False
+        else:
+            body = payload
         self._dispatch(frame["pkg_type"], frame["subtype"], body)
 
     def _dispatch(self, pkg_type: int, subtype: int, data: bytes) -> None:

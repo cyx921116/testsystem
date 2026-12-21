@@ -5,7 +5,7 @@ Makera Z1 通过蓝牙配网：ESP32 端基于 ESP-IDF BLUFI 协议（定制版�
 AES-128-CFB 加密、DH 安全协商、分片重组），传输层用仓库已有的 bleak（hardware 依赖组）。
 
 对外三类可直接调用的接口（流程里的 ble_provision 动作底层就是 provision_wifi）：
-- ``scan_devices()``：BLE 扫描并按规约 4.4 过滤 Makera 配网设备（前缀 MK_/MAKERA_Z1_）
+- ``scan_devices()``：BLE 扫描并按规约 4.4 过滤 Makera 配网设备（前缀 MK_/MAKERA_Z1_/Makera*）
 - ``provision_wifi()``：一步完成配网（扫描→连接→安全协商→下发 SSID/密码→触发连接→轮询状态）
 - ``BluFiSession``：分步接口，供需要中间检查的调用方逐段执行
 """
@@ -29,8 +29,12 @@ BLUFI_SERVICE_UUID = "0000ffff-0000-1000-8000-00805f9b34fb"
 BLUFI_WRITE_CHAR_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"  # 写特征值：上位机 → ESP32
 BLUFI_NOTIFY_CHAR_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"  # 通知特征值：ESP32 → 上位机
 
-# 4.4.2 蓝牙设备过滤：V0.13 起前缀由 "MAKERA_Z1_" 改为 "MK_"，上位机两种都要兼容
-DEVICE_NAME_PREFIXES = ("MAKERA_Z1_", "MK_")
+# 4.4.2 蓝牙设备过滤：
+# - Z1/A1S v0.0.13 固件广播名 = "MK_" + 名称（blob 扫串 + 真机 Windows 蓝牙列表核实）：
+#   名称优先取 config wifi.machine_name（产线写成 Makera-A1SATC-xxxxxx 这类机器名，
+#   即 Windows 列表里的 MK_Makera-A1SATC-xxxxxx），未配置时回退默认名 Makera_XX_XXXX；
+# - 旧固件直接广播 MAKERA_Z1_ 前缀名。前缀匹配统一不区分大小写。
+DEVICE_NAME_PREFIXES = ("MAKERA_Z1_", "MK_", "Makera")
 
 PKG_CTRL = 0x00  # Type 低两位 00：控制包
 PKG_DATA = 0x01  # Type 低两位 01：数据包
@@ -281,23 +285,30 @@ def parse_frame(raw: bytes | bytearray, aes_key: bytes | None = None) -> dict[st
 
 
 def split_fragments(payload: bytes, *, mtu: int, checksum: bool) -> list[bytes]:
-    """把超长负载切成若干分片数据（规约 4.2.2 分片机制）。
+    """把超长负载切成若干分片数据（对齐 esp-idf 原版 blufi_prf.c 的分片语义）。
 
-    每片数据上限 = MTU - 4（帧头）- 2（分片总长前缀预留）- 2（校验，若有）；
-    首片开头带 2 字节总长度，末片 Frame Control 的分片位清零（由发送方按片序设置）。
-    尾片只剩 1~2 字节时并入前一片：设备端靠“数据以 2 字节总长开头”识别首片，
-    1~2 字节的尾片会与总长前缀混淆（与 pyBluFi 同一套规则）。
+    原版设备端对**每个**分片帧都跳过数据区前 2 字节（首帧 = 总长 LE，中间帧 = 剩余
+    长度占位），尾帧不带分片位、原样拼接，完成条件 = 累计 + 尾帧长 == 总长——
+    《通讯规约》4.2.2 写的"中间分片仅含数据内容"与原版实现不符，真机按原版语义校验
+    （规约示例的 DH 密钥包 ≈513B 也写明"需要分片"）。
+
+    分片帧数据区 = 2 字节前缀 + 负载片，帧数据长 ≤255 且整帧 ≤MTU；单帧装得下就
+    整包单帧发送（不带前缀，与原版一致）。
     """
-    limit = max(20, mtu) - FRAME_HEADER_LENGTH - 2 - (2 if checksum else 0)
+    checksum_len = 2 if checksum else 0
+    # BLE 写入一次最多 MTU-3 字节：整帧 = 4(帧头)+数据长+校验 ≤ MTU-3
+    single_limit = min(255, max(20, mtu) - 7 - checksum_len)
+    if len(payload) <= single_limit:
+        return [payload] if payload else [b""]
+    # 分片帧数据区还要多留 2 字节前缀（数据长 = 2+片）
+    limit = min(253, max(20, mtu) - 9 - checksum_len)
     chunks: list[bytes] = []
     data = payload
     while data:
         take = min(limit, len(data))
-        if 0 < len(data) - take <= 2:
-            take = len(data)
         chunks.append(data[:take])
         data = data[take:]
-    return chunks or [b""]
+    return chunks
 
 
 def encode_fragments(
@@ -312,19 +323,26 @@ def encode_fragments(
     mtu: int = DEFAULT_MTU,
     aes_key: bytes | None = None,
 ) -> list[bytes]:
-    """把一整包负载按分片机制编成若干 BLE 帧；seq() 逐帧取序号（每片独立序号）。
+    """把一整包负载按 esp-idf 原版分片机制编成若干 BLE 帧；seq() 逐帧取序号。
 
-    只有负载超过单片上限（真正分片）时，首片才带 2 字节总长前缀；空负载按单帧
-    发送、不带前缀（与 pyBluFi 的 postNonData 一致）。
+    对齐原版 btc_blufi_send_encap：分片帧数据区 = [剩余长度 LE 2B] + 负载片
+    （接收端跳过前 2 字节；首片的剩余长度就是整包总长），尾帧不带分片位、
+    数据区 = 负载尾片原样；单帧装得下时整包单帧发送、不带前缀。
     """
     chunks = split_fragments(payload, mtu=mtu, checksum=checksum)
     multi = len(chunks) > 1
     total_length = len(payload)
     frames: list[bytes] = []
+    sent = 0
     for index, chunk in enumerate(chunks):
+        is_last = index == len(chunks) - 1
         data = chunk
-        if multi and index == 0:
-            data = struct.pack("<H", total_length) + data
+        frag = False
+        if multi and not is_last:
+            # 分片帧：数据区前 2 字节 = 剩余长度（含本帧负载，LE），接收端跳过
+            remaining = total_length - sent
+            data = struct.pack("<H", remaining) + chunk
+            frag = True
         frames.append(
             encode_frame(
                 pkg_type,
@@ -334,10 +352,11 @@ def encode_fragments(
                 encrypted=encrypted,
                 checksum=checksum,
                 require_ack=require_ack,
-                frag=index < len(chunks) - 1,
+                frag=frag,
                 aes_key=aes_key,
             )
         )
+        sent += len(chunk)
     return frames
 
 
@@ -479,24 +498,29 @@ def filter_scan_results(
     min_rssi: int = -100,
     name_prefixes: tuple[str, ...] = DEVICE_NAME_PREFIXES,
 ) -> list[dict[str, Any]]:
-    """按规约 4.4.2 过滤扫描结果：服务 UUID / 设备名前缀（MK_、MAKERA_Z1_）→ RSSI/MAC 条件。
+    """按规约 4.4.2 过滤扫描结果：服务 UUID / 设备名前缀（MK_、MAKERA_Z1_、Makera*）→ RSSI/MAC 条件。
 
     results 每项含 name/address/rssi/service_uuids；返回追加 matched_by（命中方式）的列表。
+    设备名前缀与精确名都不区分大小写（不同固件代际广播名大小写不统一）。
+    name_exact 按「广播名 = 目标名或目标名后带前缀的形态」匹配：A1S/Z1 v0.0.13 固件
+    在配置机器名（wifi.machine_name）前面固定拼 "MK_" 前缀再广播（blob 扫串核实，
+    Windows 蓝牙列表见 MK_Makera-A1SATC-0100017），所以广播名以目标名结尾即命中。
     """
     matched: list[dict[str, Any]] = []
+    target = name_exact.strip().lower()
     for item in results:
         name = str(item.get("name") or "")
         address = str(item.get("address") or "").upper()
         rssi = item.get("rssi")
         uuids = [str(uuid).lower() for uuid in item.get("service_uuids") or []]
-        if name_exact and name != name_exact:
+        if target and not (name.lower() == target or name.lower().endswith(target)):
             continue
         if mac and address != mac.upper():
             continue
         if isinstance(rssi, int) and rssi < min_rssi:
             continue
         has_blufi_uuid = any(uuid in (BLUFI_SERVICE_UUID, "0000ffff-0000-1000-8000-00805f9b34fb") or uuid.endswith("ff00-0000-1000-8000-00805f9b34fb") for uuid in uuids)
-        by_prefix = any(name.startswith(prefix) for prefix in name_prefixes)
+        by_prefix = any(name.lower().startswith(prefix.lower()) for prefix in name_prefixes)
         if has_blufi_uuid:
             matched.append({**item, "matched_by": "uuid"})
         elif by_prefix:
@@ -593,6 +617,7 @@ class BluFiSession:
         self._tx_seq = 0
         self._rx_buffer = bytearray()
         self._rx_fragmenting = False
+        self._rx_total = 0
         self._pubkey_buffer = bytearray()
         self._dh_pair: DhKeyPair | None = None
         self._sec_event = asyncio.Event()
@@ -607,9 +632,12 @@ class BluFiSession:
                 self.on_progress(message)
 
     def _next_seq(self) -> int:
-        """发送序号 0x00~0xFF 循环使用（规约 4.2 Sequence）。"""
+        """发送序号 0x00 起逐帧递增、0xFF 后循环（规约 4.5 示例：总长度帧 Seq=0x00，
+        密钥数据帧 0x01/0x02/…；设备按期望序列号校验，首帧必须 0x00——先自增再用
+        会让首帧 0x01 直接触发 ESP_BLUFI_SEQUENCE_ERROR，真机踩过）。"""
+        seq = self._tx_seq
         self._tx_seq = (self._tx_seq + 1) & 0xFF
-        return self._tx_seq
+        return seq
 
     async def open(self, address: str, timeout_s: float = 10.0) -> dict[str, Any]:
         """建立 GATT 连接并订阅通知特征值（规约 4.5 步骤 1）。"""
@@ -651,6 +679,9 @@ class BluFiSession:
         """通知回调：解析帧 → 分片重组 → 按 (包类型, 子类型) 分发。
 
         在 bleak 的事件循环里被调用，只做解析与事件置位，不做耗时操作。
+        重组按 esp-idf 原版设备发送语义：每个分片帧数据区前 2 字节跳过
+        （首帧 = 总长 LE，中间帧 = 剩余长度占位），尾帧不带分片位、原样拼接，
+        累计长度 == 总长才派发（esp_blufi/btc_blufi_recv_handler 同规则）。
         """
         try:
             frame = parse_frame(raw, self.aes_key)
@@ -659,18 +690,30 @@ class BluFiSession:
             return
         payload = bytes(frame["payload"])
         if frame["frag"]:
-            # 规约 4.2.2：只有首片开头带 2 字节总长前缀，中间片是纯数据；
-            # 用「正在分片」标记区分首片与后续片（序号乱序只记录不中断）
+            if len(payload) < 2:
+                self._progress("分片帧数据不足 2 字节，忽略")
+                return
             if not self._rx_fragmenting:
                 self._rx_fragmenting = True
-                self._rx_buffer.extend(payload[2:])
+                self._rx_total = struct.unpack("<H", payload[:2])[0]
+                self._rx_buffer = bytearray(payload[2:])
             else:
-                self._rx_buffer.extend(payload)
+                self._rx_buffer.extend(payload[2:])
             return
-        self._rx_buffer.extend(payload)
-        data = bytes(self._rx_buffer)
-        self._rx_buffer.clear()
-        self._rx_fragmenting = False
+        data = payload
+        if self._rx_fragmenting:
+            # 尾帧：原样拼接，累计 == 总长才派发（esp-idf 校验规则）
+            self._rx_buffer.extend(data)
+            if len(self._rx_buffer) != self._rx_total:
+                self._progress(
+                    f"分片重组长度不符：累计 {len(self._rx_buffer)}，声明 {self._rx_total}，已丢弃"
+                )
+                self._rx_fragmenting = False
+                self._rx_buffer = bytearray()
+                return
+            data = bytes(self._rx_buffer)
+            self._rx_buffer = bytearray()
+            self._rx_fragmenting = False
         self._dispatch(frame["pkg_type"], frame["subtype"], data)
 
     def _dispatch(self, pkg_type: int, subtype: int, data: bytes) -> None:
@@ -788,13 +831,16 @@ class BluFiSession:
     ) -> dict[str, int]:
         """轮询连接状态直到成功/失败；返回最终状态字典，失败抛 BluFiError（带设备原因码）。
 
-        成功 = STA_CONN_SUCCESS(0x00)；FAIL(0x01) 或收到 ERROR 报文按错误码翻译中文后抛出；
-        CONNECTING(0x02)/NO_IP(0x03) 继续等待直到超时。
+        成功 = STA_CONN_SUCCESS(0x00)；FAIL(0x01) **不立即判死**——A1S v0.0.13 固件
+        的 WiFi 事件处理带自动重连（blob：WiFi连接失败（原因%d），1秒后重连），首次
+        握手失败后重连会成功，真机实测 BluFi 状态短暂 FAIL 后翻回 SUCCESS；所以 FAIL
+        只记录、继续轮询到超时，超时仍未成功才按失败抛出。CONNECTING(0x02)/NO_IP(0x03)
+        继续等待。设备主动报 ERROR（如未找到 AP）立即抛出。
         """
         self._check_security_ready()
         deadline = time.monotonic() + timeout_s
+        fail_note = ""
         while True:
-            self._error_event.clear()
             try:
                 state = await self.get_wifi_status()
             except BluFiError:
@@ -802,18 +848,23 @@ class BluFiSession:
                     raise BluFiError(f"配网失败：{self.last_error}", self.last_error_code) from None
                 raise
             if self._error_event.is_set() and self.last_error:
-                # 连接过程中的失败原因（如 201 未找到 AP）直接翻译抛出
+                # 连接过程中的失败原因（如 201 未找到 AP）直接翻译抛出；
+                # 事件可能在上一轮轮询后的任意时刻置位，必须先检查再清零
                 raise BluFiError(f"配网失败：{self.last_error}", self.last_error_code)
+            self._error_event.clear()
             code = state.get("sta_conn")
             if code == STA_CONN_SUCCESS:
                 return state
             if code == STA_CONN_FAIL:
-                raise BluFiError(
-                    f"配网失败：{self.last_error or '设备报告连接失败（STA_CONN_FAIL）'}",
-                    self.last_error_code,
-                )
+                fail_note = "设备报告连接失败（STA_CONN_FAIL，固件会自动重连）"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if fail_note:
+                    raise BluFiError(
+                        f"{fail_note}：{timeout_s:.0f} 秒内多次尝试未成功连上热点，"
+                        "请核对热点名称/密码、2.4GHz 频段、WPA2 加密与客户端数限制后重试",
+                        self.last_error_code,
+                    )
                 text = STA_CONN_TEXTS.get(code, (hex(code), "未知状态"))[1] if code is not None else "无状态"
                 raise BluFiError(
                     f"配网超时：{timeout_s:.0f} 秒内 WiFi 仍未连接成功（当前状态：{text}）",
@@ -877,7 +928,7 @@ def provision_wifi(
     negotiate_timeout_s: float = 10.0,
     status_timeout_s: float = 45.0,
     wifi_list: bool = False,
-    key_size: int = 2048,
+    key_size: int = 1024,
     min_rssi: int = -100,
     link_factory: Callable[[], Any] | None = None,
     on_progress: Callable[[str], None] | None = None,
@@ -889,6 +940,8 @@ def provision_wifi(
 
     设备定位：device_address（MAC）优先，其次 device_name（精确名），
     都不填则扫描后取信号最强的 Makera 设备。wifi_list=True 时附带返回扫描到的热点。
+    key_size 用 1024：A1S v0.0.13.0.0.9 真机 DHM 上限 128 字节（模数），2048 位会被
+    设备以 DH_PARAM_ERROR 拒绝（真机实测，规约写的 2048 位与固件不符）。
     link_factory 供测试注入假链路；返回结果字典见 ``_build_result``。
     """
     started = time.monotonic()
@@ -935,6 +988,13 @@ def provision_wifi(
                 else:
                     found = await scan_devices_async(min_rssi=min_rssi, timeout_s=scan_timeout_s)
                 if not found:
+                    if device_name.strip():
+                        return await finish(
+                            False,
+                            f"蓝牙扫描未发现名为「{device_name.strip()}」的配网设备（扫描 {scan_timeout_s:.0f} 秒；"
+                            "固件广播名 = MK_ + wifi.machine_name，确认机器名已写入且蓝牙广播已生效、"
+                            "设备通电处于配网模式、蓝牙适配器能收到该设备的广播）",
+                        )
                     return await finish(
                         False,
                         f"蓝牙扫描未发现 Makera 配网设备（前缀 {'/'.join(DEVICE_NAME_PREFIXES)}，确认设备已通电并处于配网模式）",
