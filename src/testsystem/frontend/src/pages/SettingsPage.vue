@@ -392,7 +392,7 @@ onMounted(() => {
             <div class="field span-2">
               <label for="setting-report-dir">测试报告本地保存目录</label>
               <input id="setting-report-dir" v-model="policy.reportSaveDir" class="mono" spellcheck="false" placeholder="reports">
-              <small>每次测试结束自动把报告存成 HTML 文件，合格与不合格都保存：按「完成时间_产品型号_SN」命名，分 PASS / FAIL 子目录存放，可直接打印；相对路径基于数据目录（默认 reports），留空关闭</small>
+              <small>每次测试结束自动把报告存成 PDF 文件，合格与不合格都保存：按「产品型号_SN_测试结束时间」命名，分 PASS / FAIL 子目录存放，可直接打印；相对路径基于数据目录（默认 reports），留空关闭</small>
             </div>
             <div class="field">
               <label for="setting-aging-keep">老化「通过」轮次保留天数</label>

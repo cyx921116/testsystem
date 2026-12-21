@@ -87,6 +87,9 @@ a = Analysis(
         # 表现为刚识别出 ESP32-S3 就失败；pyocd 的调试序列/SVD 数据同理作为非 .py 数据收齐
         *collect_data_files("esptool", include_py_files=False),
         *collect_data_files("pyocd", include_py_files=False),
+        # reportlab 的字体与 CMap 数据（报告 PDF 归档：中文 TTF 按系统路径取，但包内置
+        # 字体/度量数据被 rl_config 按包目录查找，漏收会在打包版渲染 PDF 时报错）
+        *collect_data_files("reportlab", include_py_files=False),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],

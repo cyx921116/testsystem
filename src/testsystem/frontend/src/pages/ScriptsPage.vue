@@ -1360,6 +1360,9 @@ function onSaveShortcut(event: KeyboardEvent) {
 .meta-field { display: inline-flex; align-items: center; gap: 5px; color: var(--text-3); font-size: 11px; white-space: nowrap; }
 .meta-field select { max-width: 190px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; }
 .meta-field select:focus { border-color: var(--primary); outline: none; }
+.meta-field input { width: 86px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
+.meta-field input:focus { border-color: var(--primary); outline: none; }
+.meta-field input::placeholder { color: var(--text-4); }
 .meta-sp { flex: 1; }
 .ed-switch { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px 3px 4px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-3); font-size: 11px; font-weight: 600; }
 .ed-switch i { position: relative; width: 26px; height: 14px; border-radius: 999px; background: var(--surface-3); border: 1px solid var(--border-strong); transition: background .15s, border-color .15s; }

@@ -17,6 +17,7 @@ from typing import Any, Iterator
 
 from . import config
 from .compiler import DEFAULT_SCRIPT, compile_script
+from .flasher import DEFAULT_FIRMWARE_COMPONENTS
 from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
 from .utils import json_dumps, new_id, utc_now
 
@@ -314,6 +315,9 @@ CREATE TABLE IF NOT EXISTS flash_jobs (
     manual INTEGER NOT NULL DEFAULT 0,
     -- 手动任务的完整连接参数（含当次选择的串口）；按通道提交的任务为空
     config_json TEXT NOT NULL DEFAULT '{}',
+    -- 任务级烧录选项（erase/verify/reset/timeout_ms，提交时已与默认值合并规范化）；
+    -- 空 = 全走后端默认
+    options_json TEXT NOT NULL DEFAULT '{}',
     firmware_name TEXT NOT NULL,
     -- 提交时钉住的固件版本条目 ID（老任务为空，执行时按名称回退解析）
     firmware_id TEXT NOT NULL DEFAULT '',
@@ -609,8 +613,8 @@ DEFAULT_SETTINGS = {
     "operator": "OP-001",
     "sn_pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$",
     "auto_upload": False,
-    # 测试报告本地归档目录：每次正式测试结束自动把报告存成 HTML 文件（合格与不合格都保存），
-    # 按「完成时间_产品型号_SN」命名，分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭
+    # 测试报告本地归档目录：每次正式测试结束自动把报告存成 PDF 文件（合格与不合格都保存），
+    # 按「产品型号_SN_完成时间」命名，分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭
     "report_save_dir": "reports",
     "max_retests": 3,
     # 多工位并行上限：全部工位同时 RUNNING 的运行总数（含调试）。
@@ -632,6 +636,8 @@ DEFAULT_SETTINGS = {
     "audit_keep_days": 365,
     # 在线更新：后台自动向主服务端检查新版本（发现后自动下载，安装仍由管理员在「系统更新」页触发）
     "update_auto_check": True,
+    # 固件部件名单（固件管理页「部件管理」可增删改；种子值见 flasher.DEFAULT_FIRMWARE_COMPONENTS）
+    "firmware_components": list(DEFAULT_FIRMWARE_COMPONENTS),
 }
 
 # 烧录后端默认配置：仿真器后端（无硬件时可完整演示烧录流程）
@@ -888,6 +894,11 @@ class Database:
                 connection.execute(
                     "ALTER TABLE flash_jobs ADD COLUMN manual INTEGER NOT NULL DEFAULT 0"
                 )
+            # flash_jobs 补 options_json 列：任务级烧录选项（擦除/校验/复位/超时）随任务留痕
+            if "options_json" not in job_columns:
+                connection.execute(
+                    "ALTER TABLE flash_jobs ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}'"
+                )
             # aging_channels 为“每个通道独立选流程”补列（老库的通道都跟随任务流程，补默认空值即可）
             channel_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(aging_channels)").fetchall()
@@ -1128,6 +1139,24 @@ class Database:
             "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
             (key, json_dumps(value), utc_now()),
         )
+
+    def firmware_components(self) -> list[str]:
+        """固件部件名单（settings 键 firmware_components，固件管理页可增删改）。
+
+        老库缺键时 initialize() 会按 DEFAULT_FIRMWARE_COMPONENTS 补种；这里仍做兜底——
+        键缺失或值坏了（不是字符串列表）就回退默认名单，保证登记/筛选永远有口径可用。
+        """
+        stored = self.setting("firmware_components")
+        if not isinstance(stored, list):
+            return list(DEFAULT_FIRMWARE_COMPONENTS)
+        seen: set[str] = set()
+        components: list[str] = []
+        for item in stored:
+            name = str(item or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                components.append(name)
+        return components or list(DEFAULT_FIRMWARE_COMPONENTS)
 
     def recover_interrupted_runs(self) -> None:
         """启动时收尾中断的运行：服务重启把 RUNNING 运行与其未完成项标记为失败。

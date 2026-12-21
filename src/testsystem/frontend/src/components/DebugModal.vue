@@ -65,6 +65,13 @@ const targetName = computed(() => {
   return testNodes.value.find((node) => node.id === id)?.name || id || "";
 });
 
+/** 执行方式的一行提示：怎么驱动 / 注意什么；完整说明收进下方折叠的「详细说明」里 */
+const modeHint = computed(() => {
+  if (startMode.value === "only") return "注意：只执行这一项，前序步骤设置的变量不存在，依赖它们的动作会失败（这正是要排查的信息）。";
+  if (startMode.value === "from") return "注意：它前面的测试项不执行，前序变量不存在；条件 / 循环 / 子任务照常生效。";
+  return "开始后停在第一个测试项前：单步＝下一个测试项整项跑完；单步（动作）＝只执行下一个动作；继续＝跑到下一个断点或结束。";
+});
+
 function toggleNodeExpand(nodeId: string) {
   const next = new Set(expandedNodes.value);
   if (next.has(nodeId)) next.delete(nodeId);
@@ -228,6 +235,41 @@ function isActionBreakpoint(index: number): boolean {
   return !!debug.value.action_breakpoints?.includes(key);
 }
 
+/** 动作输出区固定显示的动作序号：null = 跟随最近执行完的那个动作；点动作列表里已执行的行可固定回看某一条的输出 */
+const selectedAction = ref<number | null>(null);
+/** 底部页签：变量快照 / 打印输出 */
+const bottomTab = ref<"vars" | "prints">("vars");
+
+/** 最近一个有输出的动作序号；还没有任何输出时为 -1 */
+const latestResultIndex = computed(() => {
+  const results = debug.value.action_results || {};
+  let latest = -1;
+  for (const key of Object.keys(results)) {
+    const index = Number(key);
+    if (Number.isInteger(index) && results[key]) latest = Math.max(latest, index);
+  }
+  return latest;
+});
+
+// 换了测试项 / 换了运行：输出区回到“跟随最新”
+watch([actionNodeId, () => run.value?.id], () => { selectedAction.value = null; });
+
+/** 输出区当前显示的内容：固定选中的那条，否则跟随最新；没有可显示的动作为 null */
+const outputEntry = computed(() => {
+  const actions = currentActions.value;
+  const index = selectedAction.value !== null && selectedAction.value < actions.length
+    ? selectedAction.value
+    : latestResultIndex.value;
+  if (index < 0 || index >= actions.length) return null;
+  return { index, action: actions[index], result: debug.value.action_results?.[String(index)] || "" };
+});
+
+/** 点动作行：固定 / 取消固定这条动作的输出（只有已执行、有输出的行可以固定） */
+function selectAction(index: number) {
+  if (!actionResult(index) && selectedAction.value !== index) return;
+  selectedAction.value = selectedAction.value === index ? null : index;
+}
+
 const actionsEl = ref<HTMLElement | null>(null);
 
 // 光标换到别的动作时把它滚进视野：动作多的测试项（十几个动作）逐个走时，即将执行的那个始终看得到
@@ -264,16 +306,6 @@ const banner = computed(() => {
   }
   if (directMode.value) return { text: `运行中…${scope}`, className: "" };
   return { text: "运行中…", className: "" };
-});
-
-/** 变量快照的含义随调试阶段变化：暂停时是即将执行的动作之前的值，执行后立即刷新为执行后的值。 */
-const variablesTitle = computed(() => {
-  if (paused.value) {
-    if (actionCursor.value > 0) return `变量快照（「${pausedName.value}」上一个动作执行后 · 也就是即将执行的这个动作之前的值）`;
-    return `变量快照（即将执行「${pausedName.value}」· 以下是第 1 个动作执行前的值）`;
-  }
-  if (run.value?.status === "RUNNING") return "变量快照（最近一个测试项执行后）";
-  return "变量快照（最后一个测试项执行后）";
 });
 
 const hasVariables = computed(() => Object.keys(debug.value.variables || {}).length > 0);
@@ -428,90 +460,97 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <AppModal :open="open" width="760px" @close="close">
+  <AppModal :open="open" width="940px" @close="close">
     <div class="card-header">
       <div><span class="eyebrow">STEP DEBUG</span><h2>单步调试</h2></div>
       <button class="modal-close" aria-label="关闭" @click="close">×</button>
     </div>
 
     <div v-if="!inSession" class="debug-setup">
-      <p class="debug-tip">调试以当前<b>已保存</b>的流程版本运行：不生成报告、不计复测次数。先选执行方式，再选测试项；v2 控制流里嵌套在条件/循环/分支中的测试项同样可用。</p>
-      <div class="field"><label for="debug-sn">调试 SN</label><input id="debug-sn" v-model="sn" placeholder="DEBUG-001" maxlength="128"></div>
-      <div class="debug-modes">
-        <label>执行方式</label>
-        <div class="debug-mode-options">
-          <label class="debug-mode-item" :class="{ active: startMode === 'breakpoint' }">
-            <input v-model="startMode" type="radio" value="breakpoint">
-            <span><b>从头单步（断点）</b><small>从头执行，在勾选的测试项 / 动作前暂停，用「单步 / 单步（动作）/ 继续」控制</small></span>
-          </label>
-          <label class="debug-mode-item" :class="{ active: startMode === 'only' }">
-            <input v-model="startMode" type="radio" value="only">
-            <span><b>只执行选中这一步</b><small>跳过前后所有步骤，只执行选中的一个测试项</small></span>
-          </label>
-          <label class="debug-mode-item" :class="{ active: startMode === 'from' }">
-            <input v-model="startMode" type="radio" value="from">
-            <span><b>从选中步骤开始往后跑</b><small>跳过它前面的测试项，从它开始执行到流程结束</small></span>
-          </label>
-        </div>
-      </div>
-      <p v-if="startMode === 'only'" class="debug-tip">只执行选中的测试项：前后步骤都不执行。变量只有流程初始变量与 SN/工站/操作员，依赖前序步骤变量的动作会失败（这正是要排查的信息）。目标在条件/循环里时也直接执行，不看条件真假。</p>
-      <p v-else-if="startMode === 'from'" class="debug-tip">从选中的测试项开始执行到流程结束：它前面的测试项不执行，前序步骤设置的变量不存在；条件/循环/子任务照常生效，目标被前置条件跳过时会给出说明。</p>
-      <p v-else class="debug-tip">开始后流程先停在第一个测试项前（也就是它第 1 个动作之前）。<b>单步</b>＝执行下一个测试项（整项跑完才停）；<b>单步（动作）</b>＝只执行下一个动作，用它进入测试项内部一个动作一个动作地走；<b>继续</b>＝运行到下一个断点或结束。</p>
-      <label v-if="startMode !== 'breakpoint'" class="debug-step-options">
-        <input v-model="stepByAction" type="checkbox">
-        <span>
-          <b>逐动作暂停</b>
-          <small>在每个动作执行前暂停：开始后先停在选中的测试项前，用「单步（动作）」一个动作一个动作地执行。不勾选则直接执行完自动结束（中途不能暂停）。</small>
-        </span>
-      </label>
-      <p class="debug-tip">想看某个变量的值：在测试项里加一个「打印变量」动作，填 ${变量名}，放在断言<b>之前</b>。执行时结果会显示在“打印输出”里；逐动作执行时每个动作执行完，结果摘要直接显示在动作列表里；全部变量在“变量快照”里查看。</p>
-      <div v-if="startMode === 'breakpoint'" class="debug-breakpoints">
-        <label>断点（运行到该测试项 / 该动作前暂停；点 ▸ 展开测试项，可以给单个动作设断点）</label>
-        <div class="debug-breakpoint-list">
-          <template v-for="node in testNodes" :key="node.id">
-            <label class="debug-breakpoint-item" :style="{ paddingLeft: `${8 + node.depth * 14}px` }">
-              <button
-                v-if="node.actions.length"
-                type="button"
-                class="debug-node-toggle"
-                :aria-label="expandedNodes.has(node.id) ? '收起这个测试项的动作' : '展开这个测试项的动作'"
-                @click.prevent="toggleNodeExpand(node.id)"
-              >{{ expandedNodes.has(node.id) ? "▾" : "▸" }}</button>
-              <span v-else class="debug-node-toggle debug-node-toggle-empty">▸</span>
-              <input v-model="breakpoints" type="checkbox" :value="node.id">
-              <span class="debug-bp-dot" />{{ node.name }}<small>{{ node.scope }} · {{ node.id }}</small>
-            </label>
-            <template v-if="expandedNodes.has(node.id)">
-              <label
-                v-for="(action, index) in node.actions"
-                :key="`${node.id}-${index}`"
-                class="debug-breakpoint-item debug-action-bp"
-                :class="{ disabled: action?.disabled === true }"
-                :style="{ paddingLeft: `${8 + node.depth * 14 + 30}px` }"
-              >
-                <span class="debug-node-toggle debug-node-toggle-empty">▸</span>
-                <input v-model="actionBreakpoints" type="checkbox" :value="debugActionKey(node.id, index)">
-                <span class="debug-bp-dot" />{{ index + 1 }}. {{ actionSentence(action) }}<small v-if="action?.disabled === true">（已屏蔽，不会执行）</small>
+      <p class="debug-tip debug-tip-lead">以当前<b>已保存</b>的流程版本运行 · 不生成报告、不计复测次数；v2 控制流里嵌套的测试项同样可用。</p>
+      <div class="debug-setup-grid">
+        <div class="debug-setup-left">
+          <div class="field"><label for="debug-sn">调试 SN</label><input id="debug-sn" v-model="sn" placeholder="DEBUG-001" maxlength="128"></div>
+          <div class="debug-modes">
+            <label>执行方式</label>
+            <div class="debug-mode-options">
+              <label class="debug-mode-item" :class="{ active: startMode === 'breakpoint' }">
+                <input v-model="startMode" type="radio" value="breakpoint">
+                <span><b>从头单步（断点）</b><small>从头执行，在勾选的测试项 / 动作前暂停，用「单步 / 单步（动作）/ 继续」控制</small></span>
               </label>
-            </template>
-          </template>
-          <p v-if="!testNodes.length" class="empty-row">流程中没有测试项</p>
-        </div>
-      </div>
-      <div v-else class="debug-breakpoints">
-        <label>{{ startMode === "only" ? "选择要执行的测试项" : "选择起始测试项" }}</label>
-        <div class="debug-breakpoint-list">
-          <label
-            v-for="node in testNodes"
-            :key="node.id"
-            class="debug-breakpoint-item"
-            :class="{ active: target === node.id }"
-            :style="{ paddingLeft: `${8 + node.depth * 14}px` }"
-          >
-            <input v-model="target" type="radio" :value="node.id">
-            <span class="debug-bp-dot" :class="{ on: target === node.id }" />{{ node.name }}<small>{{ node.scope }} · {{ node.id }}</small>
+              <label class="debug-mode-item" :class="{ active: startMode === 'only' }">
+                <input v-model="startMode" type="radio" value="only">
+                <span><b>只执行选中这一步</b><small>跳过前后所有步骤，只执行选中的一个测试项</small></span>
+              </label>
+              <label class="debug-mode-item" :class="{ active: startMode === 'from' }">
+                <input v-model="startMode" type="radio" value="from">
+                <span><b>从选中步骤开始往后跑</b><small>跳过它前面的测试项，从它开始执行到流程结束</small></span>
+              </label>
+            </div>
+          </div>
+          <p class="debug-tip">{{ modeHint }}</p>
+          <label v-if="startMode !== 'breakpoint'" class="debug-step-options">
+            <input v-model="stepByAction" type="checkbox">
+            <span>
+              <b>逐动作暂停</b>
+              <small>在每个动作执行前暂停：用「单步（动作）」一个动作一个动作地执行。不勾选则直接执行完自动结束（中途不能暂停）。</small>
+            </span>
           </label>
-          <p v-if="!testNodes.length" class="empty-row">流程中没有测试项</p>
+          <details class="debug-help">
+            <summary>怎么看变量值 · 详细说明</summary>
+            <p class="debug-tip">想看某个变量的值：在测试项里加一个「打印变量」动作，填 ${变量名}，放在断言<b>之前</b>。执行时结果会显示在“打印输出”里；逐动作执行时每个动作执行完，完整输出显示在“动作输出”区；全部变量在“变量快照”里查看。</p>
+            <p v-if="startMode === 'only'" class="debug-tip">只执行选中的测试项：前后步骤都不执行。变量只有流程初始变量与 SN/工站/操作员，依赖前序步骤变量的动作会失败（这正是要排查的信息）。目标在条件/循环里时也直接执行，不看条件真假。</p>
+            <p v-else-if="startMode === 'from'" class="debug-tip">从选中的测试项开始执行到流程结束：它前面的测试项不执行，前序步骤设置的变量不存在；条件/循环/子任务照常生效，目标被前置条件跳过时会给出说明。</p>
+          </details>
+        </div>
+        <div v-if="startMode === 'breakpoint'" class="debug-breakpoints">
+          <label>断点（运行到勾选的测试项 / 动作前暂停；点 ▸ 展开单个动作设断点）</label>
+          <div class="debug-breakpoint-list">
+            <template v-for="node in testNodes" :key="node.id">
+              <label class="debug-breakpoint-item" :style="{ paddingLeft: `${8 + node.depth * 14}px` }">
+                <button
+                  v-if="node.actions.length"
+                  type="button"
+                  class="debug-node-toggle"
+                  :aria-label="expandedNodes.has(node.id) ? '收起这个测试项的动作' : '展开这个测试项的动作'"
+                  @click.prevent="toggleNodeExpand(node.id)"
+                >{{ expandedNodes.has(node.id) ? "▾" : "▸" }}</button>
+                <span v-else class="debug-node-toggle debug-node-toggle-empty">▸</span>
+                <input v-model="breakpoints" type="checkbox" :value="node.id">
+                <span class="debug-bp-dot" />{{ node.name }}<small>{{ node.scope }} · {{ node.id }}</small>
+              </label>
+              <template v-if="expandedNodes.has(node.id)">
+                <label
+                  v-for="(action, index) in node.actions"
+                  :key="`${node.id}-${index}`"
+                  class="debug-breakpoint-item debug-action-bp"
+                  :class="{ disabled: action?.disabled === true }"
+                  :style="{ paddingLeft: `${8 + node.depth * 14 + 30}px` }"
+                >
+                  <span class="debug-node-toggle debug-node-toggle-empty">▸</span>
+                  <input v-model="actionBreakpoints" type="checkbox" :value="debugActionKey(node.id, index)">
+                  <span class="debug-bp-dot" />{{ index + 1 }}. {{ actionSentence(action) }}<small v-if="action?.disabled === true">（已屏蔽，不会执行）</small>
+                </label>
+              </template>
+            </template>
+            <p v-if="!testNodes.length" class="empty-row">流程中没有测试项</p>
+          </div>
+        </div>
+        <div v-else class="debug-breakpoints">
+          <label>{{ startMode === "only" ? "选择要执行的测试项" : "选择起始测试项" }}</label>
+          <div class="debug-breakpoint-list">
+            <label
+              v-for="node in testNodes"
+              :key="node.id"
+              class="debug-breakpoint-item"
+              :class="{ active: target === node.id }"
+              :style="{ paddingLeft: `${8 + node.depth * 14}px` }"
+            >
+              <input v-model="target" type="radio" :value="node.id">
+              <span class="debug-bp-dot" :class="{ on: target === node.id }" />{{ node.name }}<small>{{ node.scope }} · {{ node.id }}</small>
+            </label>
+            <p v-if="!testNodes.length" class="empty-row">流程中没有测试项</p>
+          </div>
         </div>
       </div>
       <div class="form-actions">
@@ -521,105 +560,135 @@ onUnmounted(() => {
     </div>
 
     <div v-else class="debug-session">
-      <div class="debug-banner" :class="banner.className">{{ banner.text }}</div>
-      <!-- 步骤列表：光标跟着停下的 / 正在执行的步骤走，列表自动滚到它 -->
-      <ol ref="stepsEl" class="debug-steps">
-        <li
-          v-for="(item, index) in run?.items || []"
-          :key="item.item_id"
-          :class="{ paused: paused && isPausedItem(item), running: item.status === 'RUNNING', current: index === cursorIndex }"
-        >
-          <span class="debug-bp-dot" :class="{ on: isBreakpoint(item) }" />
-          <div class="debug-step-body">
-            <div class="debug-step-head">
-              <span class="debug-step-name">{{ item.name }}</span>
-              <StatusBadge :status="item.status" />
-              <small v-if="item.duration_ms">{{ formatDuration(item.duration_ms) }}</small>
-            </div>
-            <p
-              v-if="item.message"
-              class="debug-step-message"
-              :class="{ fail: item.status === 'FAIL', clamped: !expanded.has(item.item_id || '') && item.message.length > 160 }"
-            >{{ item.message }}</p>
+      <!-- 状态条 + 调试按钮同行置顶：不管列表多长，控制按钮都始终可见 -->
+      <div class="debug-topbar">
+        <div class="debug-banner" :class="banner.className">{{ banner.text }}</div>
+        <div class="debug-controls">
+          <template v-if="pausable">
+            <button class="btn btn-primary" :disabled="!paused" @click="command('continue')">继续</button>
+            <button class="btn btn-secondary" :disabled="!paused" title="执行下一个测试项（整项跑完）后暂停" @click="command('step')">单步</button>
             <button
-              v-if="item.message && item.message.length > 160"
-              type="button"
-              class="text-button debug-expand"
-              @click="toggleExpand(item.item_id || '')"
-            >{{ expanded.has(item.item_id || '') ? "收起" : "展开全部" }}</button>
-            <ul v-if="item.prints?.length" class="debug-prints">
-              <li v-for="(entry, index) in item.prints" :key="index">
-                <span class="debug-print-label">{{ entry.label }}</span> = <span class="debug-print-value">{{ entry.value }}</span>
-                <small v-if="(item.attempts || 0) > 1 && entry.attempt">第 {{ entry.attempt }} 次</small>
-              </li>
-            </ul>
-            <details v-if="['PASS', 'FAIL'].includes(item.status) && (item.assertions?.length || item.actual || item.expected)" class="debug-detail">
-              <summary class="text-button">完整数据（实际值 / 期望值 / 断言）</summary>
-              <pre class="code-view">{{ itemDetail(item) }}</pre>
-            </details>
-          </div>
-        </li>
-        <!-- v2 控制流在执行测试项时才登记明细：起步即暂停/循环下一轮时列表里还没有这一行，补一行“即将执行” -->
-        <li v-if="paused && !pausedItem" class="paused current debug-step-pending">
-          <span class="debug-bp-dot on" />
-          <div class="debug-step-body">
-            <div class="debug-step-head">
-              <span class="debug-step-name">{{ pausedName }}</span>
-              <StatusBadge status="PENDING" />
-            </div>
-            <p class="debug-step-message">即将执行（暂停在{{ debug.mode === "step" ? "单步" : "断点" }}）</p>
-          </div>
-        </li>
-      </ol>
-
-      <!-- 当前测试项的动作列表：暂停时光标停在即将执行的动作上，已执行的显示结果摘要 -->
-      <div v-if="currentActions.length" class="debug-panel">
-        <label>{{ actionsTitle }}</label>
-        <ol ref="actionsEl" class="debug-actions">
-          <li v-for="(action, index) in currentActions" :key="index" :class="actionState(index, action)">
-            <span class="debug-action-index">{{ index + 1 }}</span>
-            <span class="debug-bp-dot" :class="{ on: isActionBreakpoint(index) }" />
-            <div class="debug-action-body">
-              <span class="debug-action-text">{{ actionSentence(action) }}</span>
-              <small v-if="actionState(index, action) === 'current'" class="debug-action-flag">即将执行</small>
-              <small v-else-if="actionResult(index)" class="debug-action-result">→ {{ actionResult(index) }}</small>
-            </div>
-          </li>
-        </ol>
-      </div>
-
-      <div class="debug-panel">
-        <label>{{ variablesTitle }}</label>
-        <pre v-if="hasVariables" class="code-view">{{ JSON.stringify(debug.variables, null, 2) }}</pre>
-        <p v-else class="debug-empty">暂无变量</p>
-        <small class="debug-hint">取值方法：设备操作 / 收发动作的「结果保存为」会把结果存成变量；最近一次设备结果固定是 last_response，取某个字段写 ${last_response.state} 这样的路径。</small>
-      </div>
-
-      <div class="debug-panel">
-        <label>打印输出（「打印变量」动作）</label>
-        <pre v-if="debug.prints?.length" class="code-view debug-print-log">{{ printLog }}</pre>
-        <p v-else class="debug-empty">还没有打印输出：在测试项的断言之前加一个「打印变量」动作，填 ${变量名}</p>
-      </div>
-
-      <div class="form-actions">
-        <template v-if="pausable">
-          <button class="btn btn-primary" :disabled="!paused" @click="command('continue')">继续</button>
-          <button class="btn btn-secondary" :disabled="!paused" title="执行下一个测试项（整项跑完）后暂停" @click="command('step')">单步</button>
-          <button
-            class="btn btn-secondary"
-            :disabled="!paused"
-            title="只执行下一个动作后暂停：进入测试项内部一个动作一个动作地执行"
-            @click="command('step_action')"
-          >单步（动作）</button>
-          <!-- 中止运行中随时可点：后端在动作边界与 sleep 分段之间立即生效，不必等测试项跑完；
-               受理后按钮变“停止中…”（重复点击幂等，不会报错） -->
-          <button class="btn btn-ghost" :disabled="run?.status !== 'RUNNING'" @click="command('stop')">{{ aborting ? "停止中…" : "中止" }}</button>
+              class="btn btn-secondary"
+              :disabled="!paused"
+              title="只执行下一个动作后暂停：进入测试项内部一个动作一个动作地执行"
+              @click="command('step_action')"
+            >单步（动作）</button>
+            <!-- 中止运行中随时可点：后端在动作边界与 sleep 分段之间立即生效，不必等测试项跑完；
+                 受理后按钮变“停止中…”（重复点击幂等，不会报错） -->
+            <button class="btn btn-ghost" :disabled="run?.status !== 'RUNNING'" @click="command('stop')">{{ aborting ? "停止中…" : "中止" }}</button>
+          </template>
+          <button v-else-if="run?.status === 'RUNNING'" class="btn btn-ghost" @click="command('stop')">{{ aborting ? "停止中…" : "中止" }}</button>
           <button v-if="run?.status !== 'RUNNING'" class="btn btn-ghost" @click="close">关闭</button>
+        </div>
+      </div>
+      <small v-if="!pausable && run?.status === 'RUNNING'" class="debug-hint debug-direct-hint">直接执行模式（没有逐动作暂停）：执行完自动结束。「中止」立即受理并打断长等待；若当前动作正与设备通讯，等该次通讯返回（受通道超时限制）后立即结束调试，重复点击不会报错。</small>
+
+      <div class="debug-columns">
+        <!-- 左列：测试项进度。光标跟着停下的 / 正在执行的步骤走，列表自动滚到它 -->
+        <div class="debug-panel debug-steps-panel">
+          <label>测试项进度</label>
+          <ol ref="stepsEl" class="debug-steps">
+            <li
+              v-for="(item, index) in run?.items || []"
+              :key="item.item_id"
+              :class="{ paused: paused && isPausedItem(item), running: item.status === 'RUNNING', current: index === cursorIndex }"
+            >
+              <span class="debug-bp-dot" :class="{ on: isBreakpoint(item) }" />
+              <div class="debug-step-body">
+                <div class="debug-step-head">
+                  <span class="debug-step-name">{{ item.name }}</span>
+                  <StatusBadge :status="item.status" />
+                  <small v-if="item.duration_ms">{{ formatDuration(item.duration_ms) }}</small>
+                </div>
+                <p
+                  v-if="item.message"
+                  class="debug-step-message"
+                  :class="{ fail: item.status === 'FAIL', clamped: !expanded.has(item.item_id || '') && item.message.length > 160 }"
+                >{{ item.message }}</p>
+                <button
+                  v-if="item.message && item.message.length > 160"
+                  type="button"
+                  class="text-button debug-expand"
+                  @click="toggleExpand(item.item_id || '')"
+                >{{ expanded.has(item.item_id || '') ? "收起" : "展开全部" }}</button>
+                <ul v-if="item.prints?.length" class="debug-prints">
+                  <li v-for="(entry, index) in item.prints" :key="index">
+                    <span class="debug-print-label">{{ entry.label }}</span> = <span class="debug-print-value">{{ entry.value }}</span>
+                    <small v-if="(item.attempts || 0) > 1 && entry.attempt">第 {{ entry.attempt }} 次</small>
+                  </li>
+                </ul>
+                <details v-if="['PASS', 'FAIL'].includes(item.status) && (item.assertions?.length || item.actual || item.expected)" class="debug-detail">
+                  <summary class="text-button">完整数据（实际值 / 期望值 / 断言）</summary>
+                  <pre class="code-view">{{ itemDetail(item) }}</pre>
+                </details>
+              </div>
+            </li>
+            <!-- v2 控制流在执行测试项时才登记明细：起步即暂停/循环下一轮时列表里还没有这一行，补一行“即将执行” -->
+            <li v-if="paused && !pausedItem" class="paused current debug-step-pending">
+              <span class="debug-bp-dot on" />
+              <div class="debug-step-body">
+                <div class="debug-step-head">
+                  <span class="debug-step-name">{{ pausedName }}</span>
+                  <StatusBadge status="PENDING" />
+                </div>
+                <p class="debug-step-message">即将执行（暂停在{{ debug.mode === "step" ? "单步" : "断点" }}）</p>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <!-- 右列：当前测试项的动作列表 + 动作输出。点已执行的动作行，在输出区看完整输出 -->
+        <div class="debug-main">
+          <div v-if="currentActions.length" class="debug-panel">
+            <label>{{ actionsTitle }}</label>
+            <ol ref="actionsEl" class="debug-actions">
+              <li
+                v-for="(action, index) in currentActions"
+                :key="index"
+                :class="[actionState(index, action), { pinned: selectedAction === index, selectable: !!actionResult(index) }]"
+                @click="selectAction(index)"
+              >
+                <span class="debug-action-index">{{ index + 1 }}</span>
+                <span class="debug-bp-dot" :class="{ on: isActionBreakpoint(index) }" />
+                <div class="debug-action-body">
+                  <div class="debug-action-line">
+                    <span class="debug-action-text">{{ actionSentence(action) }}</span>
+                    <small v-if="actionState(index, action) === 'current'" class="debug-action-flag">即将执行</small>
+                  </div>
+                  <small v-if="actionState(index, action) !== 'current' && actionResult(index)" class="debug-action-result" :title="actionResult(index)">→ {{ actionResult(index) }}</small>
+                </div>
+              </li>
+            </ol>
+          </div>
+
+          <!-- 动作输出：完整结果单独一块等宽显示，不再挤在动作行里；默认跟随最新，点动作行可回看 -->
+          <div class="debug-output">
+            <div class="debug-output-head">
+              <label>动作输出</label>
+              <span v-if="outputEntry" class="debug-output-src">第 {{ outputEntry.index + 1 }} 个动作 · {{ actionSentence(outputEntry.action) }}</span>
+              <button v-if="selectedAction !== null && selectedAction !== latestResultIndex" type="button" class="text-button" @click="selectedAction = null">回到最新</button>
+            </div>
+            <pre v-if="outputEntry?.result" class="code-view debug-output-text">{{ outputEntry.result }}</pre>
+            <p v-else-if="outputEntry" class="debug-empty">这个动作还没有输出。</p>
+            <p v-else class="debug-empty">还没有动作输出：点「单步（动作）」执行一个动作后，它的完整结果显示在这里；点动作列表里已执行的行可以回看那条的输出。</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 变量快照 / 打印输出合并成页签，减少纵向堆叠 -->
+      <div class="debug-panel">
+        <div class="debug-tabs">
+          <button type="button" class="debug-tab" :class="{ active: bottomTab === 'vars' }" @click="bottomTab = 'vars'">变量快照</button>
+          <button type="button" class="debug-tab" :class="{ active: bottomTab === 'prints' }" @click="bottomTab = 'prints'">打印输出{{ debug.prints?.length ? `（${debug.prints.length}）` : "" }}</button>
+        </div>
+        <template v-if="bottomTab === 'vars'">
+          <pre v-if="hasVariables" class="code-view">{{ JSON.stringify(debug.variables, null, 2) }}</pre>
+          <p v-else class="debug-empty">暂无变量</p>
+          <small class="debug-hint">取值方法：设备操作 / 收发动作的「结果保存为」会把结果存成变量；最近一次设备结果固定是 last_response，取某个字段写 ${last_response.state} 这样的路径。</small>
         </template>
         <template v-else>
-          <button v-if="run?.status === 'RUNNING'" class="btn btn-ghost" @click="command('stop')">{{ aborting ? "停止中…" : "中止" }}</button>
-          <small v-if="run?.status === 'RUNNING'" class="debug-hint debug-direct-hint">直接执行模式（没有逐动作暂停）：执行完自动结束。「中止」立即受理并打断长等待；若当前动作正与设备通讯，等该次通讯返回（受通道超时限制）后立即结束调试，重复点击不会报错。</small>
-          <button v-else class="btn btn-ghost" @click="close">关闭</button>
+          <pre v-if="debug.prints?.length" class="code-view debug-print-log">{{ printLog }}</pre>
+          <p v-else class="debug-empty">还没有打印输出：在测试项的断言之前加一个「打印变量」动作，填 ${变量名}</p>
         </template>
       </div>
     </div>
@@ -635,6 +704,15 @@ onUnmounted(() => {
 .debug-tip { margin-bottom: 10px; color: var(--text-2); font-size: 12.5px; line-height: 1.7; }
 .debug-tip b { color: var(--text-1); }
 .debug-setup .field { margin-bottom: 14px; }
+/* 设置界面两栏：左边执行方式与说明，右边测试项列表——列表不再被长说明挤扁 */
+.debug-setup-grid { display: grid; grid-template-columns: minmax(300px, 360px) minmax(0, 1fr); gap: 4px 18px; align-items: start; }
+.debug-setup-left { min-width: 0; }
+.debug-tip-lead { margin-bottom: 12px; }
+.debug-help { margin-top: 2px; }
+.debug-help > summary { color: var(--text-2); font-size: 12px; font-weight: 600; cursor: pointer; user-select: none; }
+.debug-help > summary:hover { color: var(--text-1); }
+.debug-help > p { margin-top: 8px; margin-bottom: 0; }
+@media (max-width: 820px) { .debug-setup-grid { grid-template-columns: minmax(0, 1fr); } }
 .debug-modes { margin-bottom: 12px; }
 .debug-modes > label { display: block; margin-bottom: 6px; color: var(--text-2); font-size: 12px; font-weight: 600; }
 .debug-mode-options { display: grid; gap: 6px; }
@@ -651,10 +729,10 @@ onUnmounted(() => {
 .debug-step-options span { display: flex; flex-direction: column; gap: 2px; }
 .debug-step-options b { font-size: 13px; font-weight: 600; }
 .debug-step-options small { color: var(--text-3); font-size: 11.5px; line-height: 1.5; }
-.debug-direct-hint { flex: 1; margin: 0; }
+.debug-direct-hint { margin: 0 0 10px; }
 .debug-breakpoints { margin-top: 14px; }
 .debug-breakpoints > label { display: block; margin-bottom: 6px; color: var(--text-2); font-size: 12px; font-weight: 600; }
-.debug-breakpoint-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); padding: 6px; }
+.debug-breakpoint-list { max-height: min(48vh, 430px); overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); padding: 6px; }
 .debug-breakpoint-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; font-size: 13px; cursor: pointer; }
 .debug-breakpoint-item:hover { background: var(--surface-2); }
 .debug-breakpoint-item.active { background: var(--primary-soft); }
@@ -669,14 +747,22 @@ onUnmounted(() => {
 .debug-node-toggle-empty { visibility: hidden; }
 .debug-bp-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--border-strong); flex: none; }
 .debug-bp-dot.on { background: var(--fail); }
-.debug-banner { padding: 10px 13px; border-radius: var(--radius); background: var(--running-soft); color: var(--running); font-size: 13px; font-weight: 600; margin-bottom: 12px; }
+/* 会话顶栏：状态条 + 调试按钮同一行，按钮不再沉在页面最底部 */
+.debug-topbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }
+.debug-banner { flex: 1 1 320px; min-width: 0; padding: 10px 13px; border-radius: var(--radius); background: var(--running-soft); color: var(--running); font-size: 13px; font-weight: 600; }
+.debug-controls { display: flex; flex: none; gap: 8px; }
 .debug-banner.paused { background: var(--warning-soft); color: var(--warning); }
 .debug-banner.pass { background: var(--pass-soft); color: var(--pass); }
 .debug-banner.fail { background: var(--fail-soft); color: var(--fail); }
 
+/* 会话主体两栏：左列测试项进度，右列动作列表 + 动作输出 */
+.debug-columns { display: grid; grid-template-columns: minmax(260px, 330px) minmax(0, 1fr); gap: 14px; align-items: start; margin-bottom: 12px; }
+.debug-steps-panel, .debug-main { min-width: 0; }
+
 /* 测试项列表：名称 + 状态 + 完整结果信息（长信息默认 3 行，可展开）+ 打印值 + 可展开的完整数据 */
-.debug-steps { margin: 0 0 12px; padding: 0; list-style: none; max-height: 300px; overflow-y: auto; }
+.debug-steps { margin: 0; padding: 0; list-style: none; max-height: min(50vh, 460px); overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
 .debug-steps > li { display: flex; align-items: flex-start; gap: 9px; padding: 8px 9px; border-bottom: 1px solid var(--border); font-size: 13px; position: relative; }
+.debug-steps > li:last-child { border-bottom: 0; }
 .debug-steps > li.paused { background: var(--warning-soft); }
 .debug-steps > li.running { background: var(--running-soft); }
 .debug-steps > li > .debug-bp-dot { margin-top: 6px; }
@@ -709,11 +795,15 @@ onUnmounted(() => {
 .debug-detail { margin-top: 5px; }
 .debug-detail .code-view { max-height: 260px; margin-top: 4px; overflow: auto; }
 
-/* 当前测试项的动作列表：序号 + 动作说明 + 结果摘要；光标（即将执行的动作）行首琥珀色箭头 */
-.debug-actions { margin: 0; padding: 0; list-style: none; max-height: 240px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+/* 当前测试项的动作列表：序号 + 动作说明 + 单行结果摘要（完整输出在下方“动作输出”区）；
+   光标（即将执行的动作）行首琥珀色箭头；已执行的行可点，点中后左缘蓝色条标记“输出区显示的是这条” */
+.debug-actions { margin: 0; padding: 0; list-style: none; max-height: min(36vh, 320px); overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
 .debug-actions > li { display: flex; align-items: flex-start; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 12.5px; line-height: 1.55; position: relative; }
 .debug-actions > li:last-child { border-bottom: 0; }
 .debug-actions > li.current { background: var(--warning-soft); }
+.debug-actions > li.selectable { cursor: pointer; }
+.debug-actions > li.selectable:hover { background: var(--surface-2); }
+.debug-actions > li.pinned { box-shadow: inset 3px 0 0 var(--primary); }
 .debug-actions > li.current::before {
   content: "";
   position: absolute;
@@ -729,15 +819,26 @@ onUnmounted(() => {
 .debug-actions > li.disabled .debug-action-text { text-decoration: line-through; }
 .debug-actions > li > .debug-bp-dot { margin-top: 6px; }
 .debug-action-index { flex: none; width: 18px; color: var(--text-3); font: 11.5px/1.7 var(--mono); text-align: right; }
-.debug-action-body { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.debug-action-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.debug-action-line { display: flex; align-items: baseline; gap: 8px; }
 .debug-action-text { word-break: break-all; }
-.debug-action-flag { color: var(--warning); font-size: 11.5px; font-weight: 600; }
-.debug-action-result { color: var(--primary-strong); font: 11.5px/1.55 var(--mono); word-break: break-all; white-space: pre-wrap; }
+.debug-action-flag { flex: none; color: var(--warning); font-size: 11.5px; font-weight: 600; }
+.debug-action-result { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--primary-strong); font: 11.5px/1.55 var(--mono); }
 
-/* 变量快照与打印输出面板 */
+/* 动作输出区：完整输出单独一块等宽显示，不再挤在动作行里 */
+.debug-output-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 5px; }
+.debug-output-head > label { display: block; margin-bottom: 0; color: var(--text-2); font-size: 12px; font-weight: 600; }
+.debug-output-src { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 11.5px; }
+.debug-output-text { max-height: 180px; }
+
+/* 变量快照与打印输出面板（页签切换，减少纵向堆叠） */
 .debug-panel { margin-bottom: 12px; }
 .debug-panel > label { display: block; margin-bottom: 5px; color: var(--text-2); font-size: 12px; font-weight: 600; }
-.debug-panel .code-view { max-height: 200px; overflow: auto; }
+.debug-panel .code-view { max-height: 180px; overflow: auto; }
+.debug-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+.debug-tab { padding: 4px 12px; border: 1px solid var(--border); border-radius: 999px; background: none; color: var(--text-2); font-size: 12px; cursor: pointer; }
+.debug-tab:hover { color: var(--text-1); }
+.debug-tab.active { border-color: var(--primary); color: var(--primary-strong); background: var(--primary-soft); font-weight: 600; }
 .debug-print-log { white-space: pre-wrap; word-break: break-all; }
 .debug-empty { margin: 0; padding: 10px 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius); color: var(--text-3); font-size: 12px; line-height: 1.6; }
 .debug-hint { display: block; margin-top: 6px; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }

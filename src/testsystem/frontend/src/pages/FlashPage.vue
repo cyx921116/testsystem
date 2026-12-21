@@ -32,6 +32,8 @@ interface JobRow {
   target: string;
   /** 本行显式设置的连接参数（波特率、器件名、工具路径、校验开关等），提交时写入同名通道 */
   config: Record<string, any>;
+  /** 本行的任务级烧录选项（擦除/校验/复位/超时），提交时随任务下发；空 = 全走后端默认 */
+  options: Record<string, any>;
 }
 
 const tab = ref<"bench" | "records">("bench");
@@ -131,6 +133,7 @@ function rowsPayload(): Record<string, any>[] {
     sn: row.sn,
     target: row.target,
     config: { ...(row.config || {}) },
+    options: { ...(row.options || {}) },
   }));
 }
 
@@ -217,6 +220,7 @@ function rowFromMemory(memory: any): JobRow {
     sn: String(memory?.sn ?? ""),
     target: String(memory?.target ?? ""),
     config,
+    options: memory?.options && typeof memory.options === "object" ? { ...(memory.options as Record<string, any>) } : {},
   };
 }
 
@@ -368,6 +372,7 @@ function emptyRow(backend = "flashmagic"): JobRow {
     target: "",
     // 只存用户改过的参数；默认值提交时由 backendDefaults 补齐
     config: {},
+    options: {},
   };
 }
 
@@ -435,12 +440,27 @@ function effectiveConfig(row: JobRow): Record<string, any> {
   return config;
 }
 
+/** 行 options → 提交载荷：擦除/校验/复位原样带上（后端与默认值合并），超时只在填了正数时带。 */
+function rowOptionsPayload(row: JobRow): Record<string, any> {
+  const source = row.options || {};
+  const options: Record<string, any> = {
+    erase: source.erase !== false,
+    verify: source.verify !== false,
+    reset: source.reset !== false,
+  };
+  const timeout = Number(source.timeout_ms);
+  if (Number.isFinite(timeout) && timeout > 0) options.timeout_ms = Math.round(timeout);
+  return options;
+}
+
 // ---------- 行内烧录参数（串口/波特率/探针等） ----------
 const paramRowIndex = ref<number | null>(null);
 const paramForm = reactive<Record<string, any>>({});
 const paramShowAdvanced = ref(false);
 const paramTesting = ref(false);
 const paramResult = reactive<{ kind: "" | "success" | "error"; text: string }>({ kind: "", text: "" });
+/** 本行的任务级烧录选项（与连接参数分开保存）：全默认时提交等价于不传 options。 */
+const paramOptions = reactive({ erase: true, verify: true, reset: true, timeout_ms: "" });
 
 const paramRow = computed(() => (paramRowIndex.value === null ? null : rows[paramRowIndex.value] ?? null));
 const paramFields = computed<BackendField[]>(() => BACKEND_FIELDS[paramRow.value?.backend ?? ""] ?? []);
@@ -459,6 +479,11 @@ function openRowParams(index: number) {
   });
   const primary = PRIMARY_FIELDS[row.backend];
   if (primary?.key) paramForm[primary.key] = row.param;
+  const options = row.options || {};
+  paramOptions.erase = options.erase !== false;
+  paramOptions.verify = options.verify !== false;
+  paramOptions.reset = options.reset !== false;
+  paramOptions.timeout_ms = options.timeout_ms != null ? String(options.timeout_ms) : "";
   paramShowAdvanced.value = false;
   paramResult.kind = "";
   paramResult.text = "";
@@ -493,8 +518,23 @@ function saveRowParams() {
   row.config = config;
   const primary = PRIMARY_FIELDS[row.backend];
   if (primary?.key) row.param = paramForm[primary.key] == null ? "" : String(paramForm[primary.key]);
+  row.options = collectRowOptions();
   paramRowIndex.value = null;
   toast("本工位烧录参数已保存，提交时随任务下发", "success");
+}
+
+/** 任务烧录选项表单 → 行 options：超时留空不写（执行时按固件大小自动估算）。 */
+function collectRowOptions(): Record<string, any> {
+  const options: Record<string, any> = {
+    erase: Boolean(paramOptions.erase),
+    verify: Boolean(paramOptions.verify),
+    reset: Boolean(paramOptions.reset),
+  };
+  const timeout = Number(paramOptions.timeout_ms);
+  if (paramOptions.timeout_ms !== "" && Number.isFinite(timeout) && timeout > 0) {
+    options.timeout_ms = Math.round(timeout);
+  }
+  return options;
 }
 
 async function testRowParams() {
@@ -640,7 +680,7 @@ function rowFirmwareGroups(row: JobRow): FirmwareGroup[] {
       if (!!a.active !== !!b.active) return a.active ? -1 : 1;
       return String(b.registered_at || "").localeCompare(String(a.registered_at || ""));
     });
-  // 分组口径：选了产品 → 按部件分组（运控/主控/…，部件即产品下的二级索引）；
+  // 分组口径：选了产品 → 按部件分组（部件名单见固件管理页「部件管理」，部件即产品下的二级索引）；
   // 全部产品 → 按产品分组（选项文本带部件，见 firmwareOptionLabel）
   const byComponent = Boolean(wanted);
   const groups = new Map<string, FirmwareItem[]>();
@@ -652,7 +692,8 @@ function rowFirmwareGroups(row: JobRow): FirmwareGroup[] {
     if (bucket) bucket.push(item);
     else groups.set(label, [item]);
   }
-  const order = byComponent ? ["运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块", "通用部件"] : [];
+  // 部件顺序跟部件名单（固件管理页可维护）走，通用兜底排最后
+  const order = byComponent ? [...data.firmwareComponents, "通用部件"] : [];
   const sorted = [...groups.entries()].sort((a, b) => {
     // 按部件：走固定部件顺序，通用最后；按产品：选中产品组最前，通用最后
     if (byComponent) {
@@ -897,6 +938,7 @@ async function flashRow(index: number) {
       sn: row.sn.trim(),
       target: row.target.trim(),
       product_model: row.product.trim(),
+      options: rowOptionsPayload(row),
     };
     const created = await api<FlashJob[]>("/api/flash-jobs", { method: "POST", body: { items: [item] } });
     const job = created[0];
@@ -1420,6 +1462,16 @@ function toolOutput(job: FlashJob): string {
           type="button"
           @click="paramShowAdvanced = !paramShowAdvanced"
         >{{ paramShowAdvanced ? "收起高级参数" : "显示高级参数（工具路径 / 超时）" }}</button>
+        <div class="row-options">
+          <h4 class="row-options-title">任务烧录选项（本工位）</h4>
+          <div class="row-options-grid">
+            <label class="row-option-check"><input v-model="paramOptions.erase" type="checkbox">烧录前擦除</label>
+            <label class="row-option-check"><input v-model="paramOptions.verify" type="checkbox">烧录后校验</label>
+            <label class="row-option-check"><input v-model="paramOptions.reset" type="checkbox">烧录后复位</label>
+            <label class="row-option-timeout">总超时 ms<input v-model="paramOptions.timeout_ms" type="number" min="1" placeholder="留空 = 按固件大小自动估算"></label>
+          </div>
+          <p class="param-hint">管这一单任务的擦除 / 回读校验 / 复位与总超时，和上面连接参数里的器件级校验开关相互独立；不勾校验可提速，但失败件风险自负。</p>
+        </div>
         <p v-if="paramResult.text" class="param-result" :class="paramResult.kind">{{ paramResult.text }}</p>
       </template>
       <template #footer>
@@ -1676,6 +1728,14 @@ function toolOutput(job: FlashJob): string {
 /* ---------- 参数弹窗 ---------- */
 .param-hint { color: var(--text-3); font-size: 12.5px; line-height: 1.6; margin-bottom: 14px; }
 .advanced-toggle { margin-top: 10px; }
+.row-options { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.row-options-title { margin: 0 0 8px; font-size: 12.5px; font-weight: 700; color: var(--text-2); }
+.row-options-grid { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; margin-bottom: 8px; }
+.row-option-check { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+.row-option-check input { width: 14px; height: 14px; margin: 0; accent-color: var(--primary); }
+.row-option-timeout { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12.5px; white-space: nowrap; }
+.row-option-timeout input { width: 150px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 12.5px; }
+.row-option-timeout input:focus { border-color: var(--primary); outline: none; }
 .param-result { margin-top: 12px; font-size: 13px; }
 .param-result.success { color: var(--pass); }
 .param-result.error { color: var(--fail); }

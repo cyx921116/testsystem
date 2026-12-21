@@ -78,7 +78,7 @@ export interface StationSettings {
   /** 烧录卡死判定：连续多少秒没有进度就断开烧录器并判失败 */
   flash_stall_timeout_s?: number;
   auto_upload: boolean;
-  /** 测试报告本地归档目录：测试结束自动存 HTML 文件（合格/不合格都保存）；相对路径基于数据目录，空 = 关闭 */
+  /** 测试报告本地归档目录：测试结束自动存 PDF 文件（合格/不合格都保存）；相对路径基于数据目录，空 = 关闭 */
   report_save_dir?: string;
   /** 扫码即测：扫码预检通过后自动开始测试 */
   auto_start?: boolean;
@@ -389,7 +389,7 @@ export interface FirmwareItem {
   /** 是否当前版本（同名固件恰有一条 active；流程和烧录台里没钉版本的引用烧它） */
   active?: boolean;
   product_model?: string;
-  /** 固件所属整机部件（运控/主控/主轴电机/打刀电机/3D探针无线通讯模块），空 = 通用 */
+  /** 固件所属整机部件（名单终端可配，见 /api/firmware/components），空 = 通用 */
   component?: string;
   description?: string;
   size: number;

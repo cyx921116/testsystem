@@ -13,7 +13,6 @@ import { modalStack, openLocalFilePicker } from "../stores/modals";
 import AppModal from "../components/AppModal.vue";
 import Pager from "../components/Pager.vue";
 import FlashChannelsCard from "../components/FlashChannelsCard.vue";
-import { FIRMWARE_COMPONENTS } from "../lib/constants";
 
 const route = useRoute();
 
@@ -315,6 +314,98 @@ function closeRegister() {
   if (!registering.value) registerOpen.value = false;
 }
 
+// ---------- 部件管理（弹窗） ----------
+
+const componentsOpen = ref(false);
+const newComponent = ref("");
+const componentBusy = ref(false);
+/** 行内改名：renamingComponent = 原部件名（null = 没有行在改名），renameDraft = 输入框当前值 */
+const renamingComponent = ref<string | null>(null);
+const renameDraft = ref("");
+
+/** 某部件在固件仓里被多少个版本引用（0 = 可删除）。 */
+function componentUsage(name: string): number {
+  return data.componentUsage[name] || 0;
+}
+
+async function refreshComponents() {
+  await loadFirmware(true);
+}
+
+/** 新增部件：后端会拦重复名与「通用」保留字，409/422 走 toast。 */
+async function addComponent() {
+  const name = newComponent.value.trim();
+  if (!name || componentBusy.value) return;
+  componentBusy.value = true;
+  try {
+    const result = await api<{ message: string }>("/api/firmware/components", { method: "POST", body: { name } });
+    toast(result.message, "success");
+    newComponent.value = "";
+    await refreshComponents();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    componentBusy.value = false;
+  }
+}
+
+function startRename(name: string) {
+  renamingComponent.value = name;
+  renameDraft.value = name;
+}
+
+function cancelRename() {
+  renamingComponent.value = null;
+  renameDraft.value = "";
+}
+
+/** 部件改名：固件仓里引用该部件的版本条目由后端一并更新。 */
+async function submitRename(original: string) {
+  const name = renameDraft.value.trim();
+  if (!name || name === original || componentBusy.value) return;
+  componentBusy.value = true;
+  try {
+    const result = await api<{ message: string }>(`/api/firmware/components/${encodeURIComponent(original)}`, {
+      method: "PUT",
+      body: { name },
+    });
+    toast(result.message, "success");
+    cancelRename();
+    if (componentFilter.value === original) componentFilter.value = name;
+    await refreshComponents();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    componentBusy.value = false;
+  }
+}
+
+/** 删除部件：仍有固件引用时后端会拒绝（409），确认框先讲清楚。 */
+async function removeComponent(name: string) {
+  if (componentBusy.value) return;
+  const usage = componentUsage(name);
+  const ok = await confirmDialog({
+    title: "删除固件部件？",
+    message: usage
+      ? `部件「${name}」正被 ${usage} 个固件版本引用，删除会被拒绝；请先在固件仓里修改这些固件的部件（或删除固件）。`
+      : `部件「${name}」将从名单移除；之后登记固件不再可选，已删部件无法恢复。`,
+    confirmLabel: "删除部件",
+    danger: true,
+  });
+  if (!ok) return;
+  componentBusy.value = true;
+  try {
+    const result = await api<{ message: string }>(`/api/firmware/components/${encodeURIComponent(name)}`, { method: "DELETE" });
+    toast(result.message, "success");
+    if (componentFilter.value === name) componentFilter.value = "";
+    await refreshComponents();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    componentBusy.value = false;
+  }
+}
+
 onMounted(async () => {
   await loadFirmware();
   // 从烧录台「烧录通道配置」跳过来时直接落在通道页签（?focus=channels）
@@ -370,9 +461,10 @@ onMounted(async () => {
           </select>
           <select v-model="componentFilter" aria-label="按部件筛选固件">
             <option value="">全部部件</option>
-            <option v-for="component in FIRMWARE_COMPONENTS" :key="component" :value="component">{{ component }}</option>
+            <option v-for="component in data.firmwareComponents" :key="component" :value="component">{{ component }}</option>
             <option value="(通用)">通用（未指定部件）</option>
           </select>
+          <button class="btn btn-small btn-ghost" type="button" @click="componentsOpen = true">部件管理</button>
         </div>
       </div>
       <!-- 固件仓：一行并排两列卡片，版本历史在右侧抽屉 -->
@@ -515,8 +607,9 @@ onMounted(async () => {
           <label for="firmware-component">固件部件</label>
           <select id="firmware-component" v-model="registerForm.component">
             <option value="">通用</option>
-            <option v-for="component in FIRMWARE_COMPONENTS" :key="component" :value="component">{{ component }}</option>
+            <option v-for="component in data.firmwareComponents" :key="component" :value="component">{{ component }}</option>
           </select>
+          <small>部件名单在固件仓筛选旁的「部件管理」里维护</small>
         </div>
         <div class="field"><label for="firmware-description">说明（可选）</label><input id="firmware-description" v-model="registerForm.description" placeholder="量产固件"></div>
         <div class="field">
@@ -532,6 +625,38 @@ onMounted(async () => {
       <template #footer>
         <button class="btn btn-secondary" type="button" :disabled="registering" @click="closeRegister">取消</button>
         <button class="btn btn-primary" type="submit" form="firmware-register-form" :disabled="registering">{{ registering ? "登记中…" : "登记入仓" }}</button>
+      </template>
+    </AppModal>
+
+    <!-- 部件管理弹窗：固件部件名单的增删改；引用数来自固件仓，被引用的部件删不掉 -->
+    <AppModal :open="componentsOpen" title="固件部件" eyebrow="COMPONENTS" width="480px" @close="componentsOpen = false">
+      <div class="component-mgr">
+        <p class="component-mgr-note">部件用于按整机部位归类固件（产品下的二级索引）；被固件引用的部件不能删除，改名时引用它的固件会一并更新。</p>
+        <form class="component-add-row" @submit.prevent="addComponent">
+          <input v-model="newComponent" class="input" placeholder="新部件名，如：视觉模块" aria-label="新部件名" maxlength="64">
+          <button class="btn btn-primary" type="submit" :disabled="!newComponent.trim() || componentBusy">添加</button>
+        </form>
+        <ul class="component-list">
+          <li v-for="component in data.firmwareComponents" :key="component" class="component-row">
+            <template v-if="renamingComponent === component">
+              <input v-model="renameDraft" class="input component-rename-input" aria-label="新部件名" maxlength="64" @keyup.enter="submitRename(component)" @keyup.esc="cancelRename">
+              <button class="btn btn-small btn-primary" type="button" :disabled="componentBusy || !renameDraft.trim() || renameDraft.trim() === component" @click="submitRename(component)">保存</button>
+              <button class="btn btn-small btn-ghost" type="button" @click="cancelRename">取消</button>
+            </template>
+            <template v-else>
+              <span class="component-name">{{ component }}</span>
+              <span class="component-usage" :class="{ free: !componentUsage(component) }">{{ componentUsage(component) ? `${componentUsage(component)} 个固件` : "未使用" }}</span>
+              <span class="component-actions">
+                <button class="fw-link" type="button" @click="startRename(component)">重命名</button>
+                <button class="fw-link danger-text" type="button" @click="removeComponent(component)">删除</button>
+              </span>
+            </template>
+          </li>
+          <li v-if="!data.firmwareComponents.length" class="component-empty">部件名单为空：登记固件时只能选「通用」，先在上面添加部件</li>
+        </ul>
+      </div>
+      <template #footer>
+        <button class="btn btn-secondary" type="button" @click="componentsOpen = false">完成</button>
       </template>
     </AppModal>
   </div>
@@ -606,4 +731,17 @@ onMounted(async () => {
 .upload-progress { position: relative; height: 18px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
 .upload-progress-bar { height: 100%; background: var(--primary); transition: width .15s; }
 .upload-progress-text { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 10.5px; color: var(--text); }
+/* 部件管理弹窗 */
+.component-mgr { display: grid; gap: 12px; }
+.component-mgr-note { margin: 0; color: var(--text-3); font-size: 11px; line-height: 1.6; }
+.component-add-row { display: flex; gap: 8px; }
+.component-add-row input { flex: 1; min-width: 0; }
+.component-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.component-row { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
+.component-rename-input { flex: 1; min-width: 0; }
+.component-name { font-size: 13px; color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.component-usage { flex: none; margin-left: auto; font-size: 10.5px; color: var(--text-2); background: var(--surface-3); border-radius: 8px; padding: 1px 8px; white-space: nowrap; }
+.component-usage.free { color: var(--text-3); }
+.component-actions { flex: none; display: flex; gap: 12px; }
+.component-empty { padding: 12px; color: var(--text-3); font-size: 12px; text-align: center; border: 1px dashed var(--border-strong); border-radius: 9px; }
 </style>

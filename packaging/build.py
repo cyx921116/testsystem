@@ -101,7 +101,8 @@ def check_frontend(allow_stale: bool) -> None:
 #: 发布包必须带上的库：Excel 导入（基础依赖）和 pyproject 里 hardware 可选依赖的全部驱动。
 #: 构建环境里缺了，PyInstaller 只会打一行警告，出来的包就没有对应驱动——所以构建前先拦下。
 REQUIRED_MODULES = {
-    "openpyxl": "openpyxl（基础依赖）", "serial": "pyserial", "can": "python-can", "pymodbus": "pymodbus",
+    "openpyxl": "openpyxl（基础依赖）", "reportlab": "reportlab（基础依赖，报告 PDF 归档）",
+    "serial": "pyserial", "can": "python-can", "pymodbus": "pymodbus",
     "bleak": "bleak", "paho.mqtt.client": "paho-mqtt", "pylink": "pylink-square",
     "esptool": "esptool", "pyocd": "pyOCD",
 }

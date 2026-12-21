@@ -139,6 +139,8 @@ def test_flash_bench_state_persists_selected_stations_and_saved_params(bench_env
                 "sn": "SN-SAVED-1",
                 "target": "1",
                 "config": {"baudrate": 921600, "verify": True, "chip": "esp32"},
+                # 任务级烧录选项随行保存：关校验提速 + 显式超时
+                "options": {"erase": True, "verify": False, "reset": True, "timeout_ms": 900000},
             },
             {
                 "backend": "flashmagic",
@@ -148,6 +150,7 @@ def test_flash_bench_state_persists_selected_stations_and_saved_params(bench_env
                 "sn": "",
                 "target": "",
                 "config": {"timeout_s": 600},
+                "options": {},
             },
         ],
         # 工位 1 绑着进行中的任务 #17，工位 2 空闲：切页返回后进度仍回到原工位卡片

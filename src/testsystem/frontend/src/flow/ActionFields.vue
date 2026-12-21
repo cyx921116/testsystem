@@ -196,6 +196,28 @@ function setFlashTimeout(event: Event) {
   update({ options });
 }
 
+/** flash.variables 的文本形态：一行一个「名称=值」（值支持 ${流程变量}，运行时整体做模板渲染）。 */
+const flashVariablesText = computed(() =>
+  Object.entries((props.action.variables || {}) as Record<string, unknown>)
+    .map(([key, value]) => `${key}=${String(value ?? "")}`)
+    .join("\n"));
+
+/** 解析变量文本写回动作：全清空就删掉键；重名取最后一行；没写 = 的行忽略。 */
+function setFlashVariables(event: Event) {
+  const variables: Record<string, string> = {};
+  for (const line of inputValue(event).split("\n")) {
+    const item = line.trim();
+    const eq = item.indexOf("=");
+    if (eq <= 0) continue;
+    const key = item.slice(0, eq).trim();
+    if (key) variables[key] = item.slice(eq + 1).trim();
+  }
+  const next: Record<string, unknown> = { ...props.action };
+  if (Object.keys(variables).length) next.variables = variables;
+  else delete next.variables;
+  emit("change", next as Action);
+}
+
 /** 流程烧录的运行时串口：留空就删掉字段（兼容旧通道里保存的串口）。 */
 function updateSerialPort(event: Event) {
   const port = inputValue(event).trim();
@@ -738,6 +760,11 @@ function openPicker(spec: CarveraParamSpec) {
       <span>串口（可选）</span>
       <input :value="String(action.serialport ?? '')" placeholder="如 COM5；留空 = 用通道里保存的串口" @input="updateSerialPort($event)">
       <small class="pilot-field-hint">烧录通道默认不绑定串口；这里填本机实际串口（如 COM5），烧录时会覆盖通道配置。</small>
+    </label>
+    <label v-if="!simple || action.variables" class="pilot-field">
+      <span>烧录变量（可选）</span>
+      <textarea rows="2" spellcheck="false" :value="flashVariablesText" placeholder="一行一个：名称=值，如 slot=1" @input="setFlashVariables($event)"></textarea>
+      <small class="pilot-field-hint">传给烧录后端的附加变量：external_tool 命令模板里用 ${变量名} 引用（命令模板在烧录通道里配置）；值里也可以写 ${流程变量}，烧录时先按流程变量求值再下发。</small>
     </label>
     <div class="pilot-field-grid">
       <label class="pilot-field"><span>目标槽位（可选）</span><input :value="String(action.target ?? '')" @input="update({ target: inputValue($event) })"></label>

@@ -108,8 +108,10 @@ export const carveraOperations: Record<string, string> = {
   status: "查询机器状态",
   diagnose: "查询诊断数据",
   version: "查询固件版本",
+  model: "查询机器型号（文本）",
   model_info: "查询机器型号（结构化）",
   sn: "查询出厂 SN",
+  sys_time: "查询机器时间（文本）",
   sys_time_info: "查询运行时间（结构化）",
   ftype: "查询支持的文件类型",
   query_time: "查询机器时间",
@@ -193,6 +195,7 @@ export const carveraOperations: Record<string, string> = {
   upload_file: "上传文件到设备",
   discover: "UDP 发现设备",
   raw: "原始指令",
+  raw_frame: "原始帧直发（HEX 完整帧）",
 };
 
 /** 各 Carvera 操作的参数输入项规格：number 数字框、bool 是/否下拉、options 枚举下拉、picker 设备文件下拉、localPicker 工作站文件浏览。 */
@@ -345,11 +348,15 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "include_info", label: "返回固件信息行（G/M 代码提示行与终帧一并返回）", bool: true },
     { key: "timeout_ms", label: "超时 ms（默认通讯项配置）", number: true },
   ],
+  raw_frame: [
+    { key: "frame", label: "完整帧 HEX（帧头 8668…帧尾 55AA，CRC 按当前变体校验）" },
+    { key: "timeout_ms", label: "收应答超时 ms（默认通讯项配置）", number: true },
+  ],
 };
 
 /** 手动控制页的指令分组（覆盖 carveraOperations 全部规约指令）。 */
 export const manualOpGroups = [
-  { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model_info", "sys_time_info", "ftype", "query_time"] },
+  { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model", "model_info", "sys_time", "sys_time_info", "ftype", "query_time"] },
   { title: "加工控制", ops: ["play", "suspend", "resume", "abort", "hold", "resume_hold", "estop", "unlock", "reset", "sync_time", "playing_file", "timelapse_on", "timelapse_off"] },
   { title: "运动与原点", ops: ["jog", "home", "set_work_position", "set_work_origin", "probe_work_origin", "goto"] },
   { title: "刀具", ops: ["change_tool", "drop_tool", "calibrate_tool", "set_tool_number"] },
@@ -357,7 +364,7 @@ export const manualOpGroups = [
   { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
   { title: "探测与调平", ops: ["clear_leveling", "do_margin", "do_zprobe", "do_leveling", "config_and_run"] },
   { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file"] },
-  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw"] },
+  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw", "raw_frame"] },
 ];
 
 /** 老化通道状态的中文说明（与后端 aging.STATUS_LABELS 一致）。 */
@@ -383,5 +390,9 @@ export function agingStatusText(status?: string): string {
 /** 趋势图曲线配色（多条监控变量叠加时按顺序取用）。 */
 export const metricColors = ["#f0b64a", "#4cc9f0", "#4ade80", "#e8833f", "#c084fc", "#f472b6", "#a3e635", "#facc15"];
 
-/** 固件按整机部件分类：固件登记、固件仓展示、烧录台/流程选固件的二级索引口径（与后端 FIRMWARE_COMPONENTS 一致）。 */
+/**
+ * 固件部件的种子默认名单：运行时名单存后端 settings、固件管理页「部件管理」可增删改，
+ * 页面下拉一律用 stores/data.ts 的 data.firmwareComponents（GET /api/firmware/components）。
+ * 这份常量只作请求失败时的保底初值，与后端 flasher.DEFAULT_FIRMWARE_COMPONENTS 保持一致。
+ */
 export const FIRMWARE_COMPONENTS = ["运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块"] as const;

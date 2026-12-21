@@ -49,6 +49,14 @@ const visible = computed(() => {
   });
 });
 const broken = computed(() => list.value.filter((item) => !item.file_ok).length);
+/** 部件下拉选项：主服务端部件是自由填写，各终端按自己的部件名单过滤入库（名单外按通用）。
+ *  选项 = 种子默认名单（与终端初始名单一致的常用项）+ 仓里实际出现过的部件（新部件紧跟默认项之后）。 */
+const componentOptions = computed<string[]>(() => {
+  const used = [...new Set(list.value.map((item) => (item.component || "").trim()).filter(Boolean))]
+    .filter((name) => !(FIRMWARE_COMPONENTS as readonly string[]).includes(name))
+    .sort((a, b) => a.localeCompare(b));
+  return [...FIRMWARE_COMPONENTS, ...used];
+});
 /** 同名固件的版本数（组头提示用） */
 const versionCounts = computed<Map<string, number>>(() => {
   const counts = new Map<string, number>();
@@ -233,10 +241,11 @@ async function copySha(item: HubFirmware) {
           </label>
           <label class="field">
             <span>部件</span>
-            <select v-model="form.component" class="input">
+            <select v-model="form.component" class="input" title="部件在各终端按其部件名单过滤：名单里的原样入库，名单外的按通用入库">
               <option value="">（通用）</option>
-              <option v-for="component in FIRMWARE_COMPONENTS" :key="component" :value="component">{{ component }}</option>
+              <option v-for="component in componentOptions" :key="component" :value="component">{{ component }}</option>
             </select>
+            <small>终端按各自部件名单过滤入库</small>
           </label>
           <label class="field grow">
             <span>说明</span>
@@ -306,6 +315,7 @@ async function copySha(item: HubFirmware) {
 .release { display: flex; align-items: end; flex-wrap: wrap; gap: 12px 14px; }
 .release .field { flex: 0 1 150px; min-width: 130px; }
 .release .field.grow { flex: 1 1 200px; }
+.release .field small { display: block; margin-top: 3px; color: var(--text-3); font-size: 11px; line-height: 1.5; }
 .file-field { flex: 1 1 260px !important; }
 /* 原生文件框在深色主题里很突兀：藏起来，用“选择文件”按钮 + 文件名代替 */
 .file-pick { position: relative; display: flex; align-items: center; gap: 10px; min-width: 0; height: 30px; padding: 0 10px 0 5px; border: 1px solid var(--border); border-radius: 6px; background: rgba(11, 20, 38, .55); }

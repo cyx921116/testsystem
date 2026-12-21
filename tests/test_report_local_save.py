@@ -1,14 +1,18 @@
-"""测试报告本地归档（report_save_dir）：正式测试结束自动把报告存成本地 HTML 文件。
+"""测试报告本地归档（report_save_dir）：正式测试结束自动把报告存成本地 PDF 文件。
 
-覆盖：报告 JSON → 自包含 HTML（判定、汇总、明细、断言、打印输出、烧录记录、HTML 转义）、
-PASS / FAIL 子目录、按「完成时间_产品型号_SN」命名（非法字符清洗、同秒重名追加序号）、
-相对路径按数据目录解析、设置留空关闭，以及仿真协议全链路运行（PASS 与 FAIL 各归档一份，
-文件出现在对应子目录）。
+覆盖：报告 JSON → PDF（判定、汇总、明细、断言、打印输出、烧录记录、跨页表格、
+特殊字符不炸版式）、PASS / FAIL 子目录、按「产品型号_SN_测试结束时间」命名
+（非法字符清洗、同秒重名追加序号）、相对路径按数据目录解析、设置留空关闭，
+以及仿真协议全链路运行（PASS 与 FAIL 各归档一份，文件出现在对应子目录）。
+
+PDF 正文文字按字体子集编码，直接按字节搜中文不可靠，内容断言走 pypdf 的
+元数据（标题带报告编号）与页数；版面效果由样例目检覆盖。
 """
 from __future__ import annotations
 
+import io
 import json
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -16,7 +20,7 @@ from fastapi.testclient import TestClient
 
 import testsystem.app as app_module
 from testsystem.database import Database
-from testsystem.report_export import render_report_html, save_report_local
+from testsystem.report_export import render_report_pdf, save_report_local
 
 
 @pytest.fixture()
@@ -100,22 +104,57 @@ def _insert_report(database: Database, report: dict) -> str:
 
 
 def _stamp(iso: str) -> str:
-    """与实现相同的本地时间戳换算（文件名前缀），断言不依赖测试机的时区设置。"""
+    """与实现相同的本地时间戳换算（文件名后缀），断言不依赖测试机的时区设置。"""
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%Y%m%d_%H%M%S")
 
 
-# ---------------- HTML 渲染 ----------------
+def _read_pdf(data: bytes):
+    from pypdf import PdfReader
 
-def test_render_html_contains_report_fields():
-    """渲染结果带判定、汇总、明细、断言、打印输出与烧录记录，可直接离线打开。"""
+    return PdfReader(io.BytesIO(data))
+
+
+# ---------------- PDF 渲染 ----------------
+
+def test_render_pdf_basic():
+    """渲染结果是合法 PDF，标题带报告编号；带明细、断言、打印输出与屏蔽项时不炸版式。"""
+    report = _report(items=[*_report()["items"], {
+        "item_id": "s2", "node_id": "s2", "path": "s2", "iteration": 1,
+        "name": "WiFi 扫描", "sequence": 2, "status": "SKIP", "skipped": True,
+        "expected": "", "actual": "", "message": "已屏蔽", "attempts": 0,
+        "assertions": [], "prints": [], "started_at": None,
+        "finished_at": None, "duration_ms": 0,
+    }])
+    data = render_report_pdf(report)
+    assert data[:5] == b"%PDF-"
+    reader = _read_pdf(data)
+    assert (reader.metadata.title or "").endswith("RPT-20261221-ABCDEF12")
+    assert len(reader.pages) >= 1
+
+
+def test_render_pdf_escapes_hostile_markup():
+    """测试项名称 / 信息里的尖括号、& 不能炸掉 Paragraph 的 XML 解析，也不能被当标记渲染。"""
     report = _report(
-        items=[*_report()["items"], {
-            "item_id": "s2", "node_id": "s2", "path": "s2", "iteration": 1,
-            "name": "WiFi 扫描", "sequence": 2, "status": "SKIP", "skipped": True,
-            "expected": "", "actual": "", "message": "已屏蔽", "attempts": 0,
-            "assertions": [], "prints": [], "started_at": None,
-            "finished_at": None, "duration_ms": 0,
-        }],
+        status="FAIL",
+        summary={"total": 1, "passed": 0, "failed": 1, "skipped": 0},
+        items=[{**_report()["items"][0], "name": "<b>粗体&项</b>", "message": "<script>alert(1)</script>"}],
+    )
+    data = render_report_pdf(report)
+    assert data[:5] == b"%PDF-"
+    # 能被 pypdf 完整解析说明段落标记没有破坏文档结构
+    assert len(_read_pdf(data).pages) >= 1
+
+
+def test_render_pdf_multi_page_and_sections():
+    """长明细跨页（表头在每页重复），控制流与烧录记录两个附加区都渲染。"""
+    base = _report()["items"][0]
+    items = []
+    for index in range(60):
+        items.append({**base, "item_id": f"s{index}", "name": f"测试项 {index}", "sequence": index + 1})
+    report = _report(
+        items=items,
+        controls=[{"node_id": "n1", "name": "重试", "type": "retry", "path": "n1", "status": "PASS",
+                   "details": {"attempts": 2}, "started_at": None, "finished_at": None}],
         flash_records=[{
             "item_path": "s0/flash", "sn": "MKS0042",
             "firmware": {"name": "a1s.bin", "version": "0.0.13", "sha256": "ab" * 32},
@@ -123,29 +162,9 @@ def test_render_html_contains_report_fields():
             "details": {}, "finished_at": "2026-12-21T15:30:10.000Z",
         }],
     )
-    html = render_report_html(report)
-    assert "<!DOCTYPE html>" in html and 'lang="zh-CN"' in html
-    assert "RPT-20261221-ABCDEF12" in html and "MKS0042" in html and "MAKERA_A1S" in html
-    assert "合格" in html and "badge pass" in html
-    assert "电压检测" in html and "3.85" in html and "3.0~4.2" in html
-    assert "电压值 = 3.85" in html                       # 打印输出一行一条
-    assert "WiFi 扫描" in html and "badge skip" in html  # 屏蔽项也列出
-    assert "a1s.bin" in html and "esptool" in html       # 烧录记录
-
-
-def test_render_html_escapes_hostile_text():
-    """测试项名称 / 信息里的 HTML 特殊字符必须转义，不能把报告文件变成注入页。"""
-    report = _report(items=[{**_report()["items"][0], "name": "<b>粗体&项</b>", "message": "<script>alert(1)</script>"}])
-    html = render_report_html(report)
-    assert "<script>alert(1)</script>" not in html
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
-    assert "&lt;b&gt;粗体&amp;项&lt;/b&gt;" in html
-
-
-def test_render_fail_report():
-    """FAIL 报告显示不合格与红色判定。"""
-    html = render_report_html(_report(status="FAIL", summary={"total": 1, "passed": 0, "failed": 1, "skipped": 0}))
-    assert "不合格" in html and "badge fail" in html
+    data = render_report_pdf(report)
+    assert data[:5] == b"%PDF-"
+    assert len(_read_pdf(data).pages) >= 2
 
 
 # ---------------- 落盘规则 ----------------
@@ -159,18 +178,24 @@ def test_save_disabled_when_setting_empty(db):
 
 
 def test_save_pass_and_fail_to_subdirs(db):
-    """合格进 PASS、不合格进 FAIL 子目录，文件名 = 完成时间_产品型号_SN。"""
+    """合格进 PASS、不合格进 FAIL 子目录，文件名 = 产品型号_SN_测试结束时间。"""
     stamp = _stamp("2026-12-21T15:30:45.123Z")
     pass_id = _insert_report(db, _report())
     fail_id = _insert_report(db, _report(id="report-2", run_id="run-2", report_no="RPT-20261221-00000002", status="FAIL"))
     pass_path = save_report_local(db, pass_id)
     fail_path = save_report_local(db, fail_id)
     data_dir = Path(db.path).parent
-    assert pass_path == data_dir / "reports" / "PASS" / f"{stamp}_MAKERA_A1S_MKS0042.html"
-    assert fail_path == data_dir / "reports" / "FAIL" / f"{stamp}_MAKERA_A1S_MKS0042.html"
-    assert pass_path.exists() and fail_path.exists()
-    assert "RPT-20261221-ABCDEF12" in pass_path.read_text(encoding="utf-8")
-    assert "不合格" in fail_path.read_text(encoding="utf-8")
+    assert pass_path == data_dir / "reports" / "PASS" / f"MAKERA_A1S_MKS0042_{stamp}.pdf"
+    assert fail_path == data_dir / "reports" / "FAIL" / f"MAKERA_A1S_MKS0042_{stamp}.pdf"
+    assert pass_path.read_bytes()[:5] == b"%PDF-"
+    assert fail_path.read_bytes()[:5] == b"%PDF-"
+    assert (reader_metadata_title(fail_path) or "").endswith("RPT-20261221-00000002")
+
+
+def reader_metadata_title(path: Path) -> str | None:
+    from pypdf import PdfReader
+
+    return PdfReader(path).metadata.title
 
 
 def test_save_absolute_dir(db, tmp_path):
@@ -178,7 +203,7 @@ def test_save_absolute_dir(db, tmp_path):
     db.save_setting("report_save_dir", str(tmp_path / "archive"))
     report_id = _insert_report(db, _report())
     path = save_report_local(db, report_id)
-    assert path == tmp_path / "archive" / "PASS" / f"{_stamp('2026-12-21T15:30:45.123Z')}_MAKERA_A1S_MKS0042.html"
+    assert path == tmp_path / "archive" / "PASS" / f"MAKERA_A1S_MKS0042_{_stamp('2026-12-21T15:30:45.123Z')}.pdf"
     assert path.exists()
 
 
@@ -188,12 +213,12 @@ def test_filename_sanitizes_unsafe_chars(db):
     bad_id = _insert_report(db, _report(id="report-3", run_id="run-3", product_model="A/B:C"))
     path = save_report_local(db, bad_id)
     assert path is not None
-    assert path.name == f"{_stamp('2026-12-21T15:30:45.123Z')}_A_B_C_MKS0042.html"
+    assert path.name == f"A_B_C_MKS0042_{_stamp('2026-12-21T15:30:45.123Z')}.pdf"
     empty_id = _insert_report(db, _report(id="report-4", run_id="run-4", product_model=""))
     path = save_report_local(db, empty_id)
     assert path is not None
     assert "__" not in path.name
-    assert path.name.endswith("_MKS0042.html")
+    assert path.name == f"MKS0042_{_stamp('2026-12-21T15:30:45.123Z')}.pdf"
 
 
 def test_filename_collision_appends_suffix(db):
@@ -204,8 +229,8 @@ def test_filename_collision_appends_suffix(db):
     path1 = save_report_local(db, first)
     path2 = save_report_local(db, second)
     stamp = _stamp("2026-12-21T15:30:45.123Z")
-    assert path1.name == f"{stamp}_MAKERA_A1S_MKS0042.html"
-    assert path2.name == f"{stamp}_MAKERA_A1S_MKS0042-2.html"
+    assert path1.name == f"MAKERA_A1S_MKS0042_{stamp}.pdf"
+    assert path2.name == f"MAKERA_A1S_MKS0042_{stamp}-2.pdf"
     assert path1.exists() and path2.exists()
 
 
@@ -213,6 +238,19 @@ def test_missing_report_returns_none(db):
     """报告 ID 不存在（库里已被清）时静默跳过。"""
     db.save_setting("report_save_dir", "reports")
     assert save_report_local(db, "report-none") is None
+
+
+# ---------------- 设置接口 ----------------
+
+def test_settings_roundtrip(db, monkeypatch):
+    """设置接口可读写 report_save_dir：留空表示关闭，不校验非空。"""
+    client = _admin_client(db, monkeypatch)
+    saved = client.put("/api/settings", json={"report_save_dir": "D:/Reports/A1S"})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["report_save_dir"] == "D:/Reports/A1S"
+    saved = client.put("/api/settings", json={"report_save_dir": ""})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["report_save_dir"] == ""
 
 
 # ---------------- 全链路（仿真协议正式运行） ----------------
@@ -260,11 +298,11 @@ def _await_file(folder: Path, pattern: str) -> Path:
         if files:
             return files[0]
         _time.sleep(0.1)
-    raise AssertionError(f"归档文件没有出现：{folder}/{pattern}（现有 {list(folder.rglob('*.html'))}）")
+    raise AssertionError(f"归档文件没有出现：{folder}/{pattern}（现有 {list(folder.rglob('*.pdf'))}）")
 
 
 def test_full_run_archives_pass_and_fail(db, monkeypatch):
-    """正式运行结束自动归档：PASS 进 PASS 子目录、FAIL 进 FAIL 子目录，HTML 内容完整。"""
+    """正式运行结束自动归档：PASS 进 PASS 子目录、FAIL 进 FAIL 子目录，都是合法 PDF。"""
     client = _admin_client(db, monkeypatch)
     pass_def = {
         "schema_version": 1,
@@ -289,14 +327,14 @@ def test_full_run_archives_pass_and_fail(db, monkeypatch):
     assert _await_run(client, pass_run)["status"] == "PASS"
     assert _await_run(client, fail_run)["status"] == "FAIL"
     data_dir = Path(db.path).parent
-    pass_file = _await_file(data_dir / "reports" / "PASS", "*_MAKERA_A1S_MKS-PASS-001.html")
-    fail_file = _await_file(data_dir / "reports" / "FAIL", "*_MAKERA_A1S_MKS-FAIL-001.html")
-    pass_html = pass_file.read_text(encoding="utf-8")
-    fail_html = fail_file.read_text(encoding="utf-8")
-    assert "恒真判定" in pass_html and "合格" in pass_html
-    assert "恒失败判定" in fail_html and "不合格" in fail_html
+    pass_file = _await_file(data_dir / "reports" / "PASS", "MAKERA_A1S_MKS-PASS-001_*.pdf")
+    fail_file = _await_file(data_dir / "reports" / "FAIL", "MAKERA_A1S_MKS-FAIL-001_*.pdf")
+    assert pass_file.read_bytes()[:5] == b"%PDF-"
+    listed = client.get("/api/reports", params={"sn": "MKS-FAIL-001"}).json()
+    fail_report_no = listed["items"][0]["report_no"]
+    assert (reader_metadata_title(fail_file) or "").endswith(fail_report_no)
     # 调试运行没有正式报告：这里只跑了正式运行，两份归档之外不应有别的文件
-    assert len(list((data_dir / "reports").rglob("*.html"))) == 2
+    assert len(list((data_dir / "reports").rglob("*.pdf"))) == 2
 
 
 def test_full_run_no_archive_when_disabled(db, monkeypatch):

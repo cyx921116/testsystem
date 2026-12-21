@@ -17,7 +17,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from ..flasher import FIRMWARE_COMPONENTS, FlashError, delete_firmware, load_firmware_index, register_firmware
+from ..flasher import DEFAULT_FIRMWARE_COMPONENTS, FlashError, delete_firmware, load_firmware_index, register_firmware
 from ..utils import json_dumps, utc_now
 from .client import FirmwareChecksumError, HubClient, HubError
 
@@ -159,10 +159,11 @@ def _in_use(db: Any, name: str) -> bool:
     return False
 
 
-def _install(client: HubClient, name: str, payload: dict[str, Any]) -> None:
-    """下载并登记。主服务端上的“部件”是自由填写的，本机只认固定的几类，对不上的按通用处理。"""
+def _install(db: Any, client: HubClient, name: str, payload: dict[str, Any]) -> None:
+    """下载并登记。主服务端上的“部件”是自由填写的，本机只认部件名单里的几类（固件管理页可维护），
+    对不上的按通用处理。"""
     component = str(payload.get("component") or "").strip()
-    if component and component not in FIRMWARE_COMPONENTS:
+    if component and component not in db.firmware_components():
         component = ""
     sha256 = str(payload.get("sha256") or "").strip().lower()
     with client.download_firmware(name, sha256, int(payload.get("size") or 0)) as path:
@@ -213,7 +214,7 @@ def process(db: Any, client: HubClient, row: Any) -> bool:
         if row["op"] == "delete" or payload.get("deleted"):
             _remove(name)
         else:
-            _install(client, name, payload)
+            _install(db, client, name, payload)
     except (HubError, FlashError, OSError, ValueError) as exc:
         attempts = int(row["attempts"] or 0) + 1
         message = str(exc)[:500]

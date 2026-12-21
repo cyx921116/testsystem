@@ -301,8 +301,9 @@ def save_firmware_index(index: list[dict[str, Any]]) -> None:
     os.replace(temp_path, target)
 
 
-#: 固件按整机部件分类（产品主索引下的二级索引）：登记、固件仓展示、烧录台/流程选固件都用这一份口径
-FIRMWARE_COMPONENTS = ("运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块")
+#: 固件按整机部件分类（产品主索引下的二级索引）：登记、固件仓展示、烧录台/流程选固件都用这一份口径。
+#: 这只是**种子默认名单**——运行时名单存 settings（可增删改，见 Database.firmware_components / app.py 部件管理端点）
+DEFAULT_FIRMWARE_COMPONENTS = ("运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块")
 
 #: Windows 文件名的非法字符（< > : " | ? * 与控制字符；/ \ 由调用方先按路径分隔符剥掉）。
 #: 冒号在 NTFS 上是交换数据流（``bb:bad.bin`` 会写出 0 字节宿主文件 ``bb``），必须整个拒掉
@@ -335,7 +336,7 @@ def register_firmware(
     文件名与清单文件 firmware.json 相同（不区分大小写）的固件会被拒绝，防止覆盖清单；
     Windows 起不出来的文件名（非法字符 / 结尾的点或空格 / 保留设备名）也会被拒绝——
     否则要么写不进去当场 500，要么落盘的名字和登记的名字对不上，之后按名字找不到。
-    component 为固件所属部件（FIRMWARE_COMPONENTS 之一），按产品+部件二级索引；留空 = 通用。
+    component 为固件所属部件的自由标签（合法性由调用方按本机部件名单校验），按产品+部件二级索引；留空 = 通用。
     """
     source_path = Path(source)
     if not source_path.is_file():
@@ -350,8 +351,6 @@ def register_firmware(
     if name.split(".", 1)[0].upper() in WINDOWS_RESERVED_FILE_NAMES:
         raise FlashError(f"固件文件名不能用 Windows 保留设备名（CON、NUL、COM1…）：{name}")
     component = str(component or "").strip()
-    if component and component not in FIRMWARE_COMPONENTS:
-        raise FlashError(f"固件部件应为 {' / '.join(FIRMWARE_COMPONENTS)} 之一，收到：{component}")
     if name.lower() == INDEX_FILE:
         raise FlashError(f"固件文件名不能为 {INDEX_FILE}（与固件清单文件冲突）")
     with _INDEX_LOCK:
@@ -501,6 +500,30 @@ def activate_firmware(entry_id: str) -> dict[str, Any]:
             _mark_active(index, entry)
             save_firmware_index(index)
         return entry
+
+
+def count_component_usage() -> dict[str, int]:
+    """统计固件仓里各部件被多少个版本条目引用（部件管理的删除保护与引用数展示用）。"""
+    usage: dict[str, int] = {}
+    for item in load_firmware_index():
+        component = str(item.get("component") or "").strip()
+        if component:
+            usage[component] = usage.get(component, 0) + 1
+    return usage
+
+
+def rename_component_entries(old: str, new: str) -> int:
+    """把固件清单里所有登记为 old 部件的条目改成 new（部件改名时引用跟随），返回改动的条目数。"""
+    with _INDEX_LOCK:
+        index = load_firmware_index()
+        changed = 0
+        for item in index:
+            if str(item.get("component") or "").strip() == old:
+                item["component"] = new
+                changed += 1
+        if changed:
+            save_firmware_index(index)
+        return changed
 
 
 def _match_delete_targets(index: list[dict[str, Any]], name_or_id: str) -> list[dict[str, Any]]:

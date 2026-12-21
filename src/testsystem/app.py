@@ -79,6 +79,7 @@ from .flasher import (
     ILLEGAL_FIRMWARE_NAME_CHARS,
     WINDOWS_RESERVED_FILE_NAMES,
     activate_firmware,
+    count_component_usage,
     create_flasher,
     delete_flash_record,
     delete_firmware,
@@ -89,6 +90,7 @@ from .flasher import (
     normalize_flasher_profiles,
     purge_flash_records,
     register_firmware,
+    rename_component_entries,
     resolve_flasher_profile,
     resolve_firmware_targets,
     serial_port_key,
@@ -403,6 +405,16 @@ class FirmwareRegisterPayload(BaseModel):
     set_active: bool = True
 
 
+class FirmwareComponentPayload(BaseModel):
+    """固件部件新增请求体：部件名（固件管理页「部件管理」维护）。"""
+    name: str = Field(min_length=1, max_length=64)
+
+
+class FirmwareComponentRenamePayload(BaseModel):
+    """固件部件改名请求体：新部件名（引用该部件的固件条目会一并更新）。"""
+    name: str = Field(min_length=1, max_length=64)
+
+
 class FlasherConfigPayload(BaseModel):
     """烧录器配置请求体：烧录后端类型及其参数字典。"""
     backend: str = Field(min_length=1, max_length=32)
@@ -435,6 +447,8 @@ class FlashJobItemPayload(BaseModel):
     sn: str = Field(default="", max_length=64)
     target: str = Field(default="", max_length=64)
     product_model: str = Field(default="", max_length=64)
+    # 行级烧录选项（erase/verify/reset/timeout_ms）：None = 全走后端默认；提交时与默认值合并后随任务保存
+    options: dict[str, Any] | None = None
 
 
 class FlashJobsPayload(BaseModel):
@@ -444,7 +458,7 @@ class FlashJobsPayload(BaseModel):
 
 
 class FlashBenchRowPayload(BaseModel):
-    """烧录台一个工位的持久化状态（已选连接/固件/SN/槽位 + 该行已保存的烧录参数）。"""
+    """烧录台一个工位的持久化状态（已选连接/固件/SN/槽位 + 该行已保存的烧录参数与烧录选项）。"""
     backend: str = Field(default="", max_length=64)
     param: str = Field(default="", max_length=500)
     product: str = Field(default="", max_length=128)
@@ -452,6 +466,8 @@ class FlashBenchRowPayload(BaseModel):
     sn: str = Field(default="", max_length=128)
     target: str = Field(default="", max_length=128)
     config: dict[str, Any] = Field(default_factory=dict)
+    # 该行保存的任务级烧录选项（擦除/校验/复位/超时），提交时随任务下发；空 = 全走默认
+    options: dict[str, Any] = Field(default_factory=dict)
 
 
 class FlashBenchStatePayload(BaseModel):
@@ -2048,16 +2064,26 @@ def list_firmware() -> list[dict[str, Any]]:
         raise HTTPException(409, f"{exc}；请修复或移除固件仓目录下的 firmware.json 后重试") from exc
 
 
+def _check_firmware_component(component: str) -> str:
+    """登记固件前的部件校验：非空时必须是本机部件名单（settings，固件管理页可维护）之一。"""
+    component = str(component or "").strip()
+    if component and component not in database.firmware_components():
+        allowed = " / ".join(database.firmware_components())
+        raise HTTPException(422, f"固件部件应为 {allowed} 之一，收到：{component}")
+    return component
+
+
 @app.post("/api/firmware", status_code=201)
 def register_firmware_api(payload: FirmwareRegisterPayload) -> dict[str, Any]:
     """按工作站本地路径登记固件入仓（同名固件登记为版本历史里的一条）。"""
+    component = _check_firmware_component(payload.component)
     try:
         return register_firmware(
             payload.source,
             payload.version,
             payload.product_model,
             payload.description,
-            payload.component,
+            component,
             payload.set_active,
         )
     except FlashError as exc:
@@ -2092,6 +2118,7 @@ async def upload_firmware_api(
         raise HTTPException(422, "固件文件名不能以点或空格结尾，请先重命名再上传")
     if filename.split(".", 1)[0].upper() in WINDOWS_RESERVED_FILE_NAMES:
         raise HTTPException(422, "固件文件名不能用 Windows 保留设备名（CON、NUL、COM1…），请先重命名再上传")
+    _check_firmware_component(component)
     data = await request.body()
     if not data:
         raise HTTPException(422, "固件文件内容为空")
@@ -2260,6 +2287,87 @@ def delete_firmware_api(name: str) -> dict[str, Any]:
     if moved:
         message += "；" + "；".join(moved)
     return {"ok": True, "message": message, "firmware": removed[-1], "removed": removed}
+
+
+#: 「通用」是部件为空的展示口径，不是名单里的一项：不许建也不许删
+RESERVED_FIRMWARE_COMPONENT = "通用"
+
+
+def _firmware_component_list() -> list[str]:
+    components = database.firmware_components()
+    if not components:
+        raise HTTPException(409, "固件部件名单为空，请先在固件管理页添加部件")
+    return components
+
+
+def _locate_firmware_component(name: str) -> tuple[list[str], int]:
+    """按名字定位部件在名单里的下标；不存在返回 404。名字前后空格不参与匹配（与登记口径一致）。"""
+    components = _firmware_component_list()
+    index = next((i for i, item in enumerate(components) if item == name.strip()), -1)
+    if index < 0:
+        raise HTTPException(404, f"固件部件不存在：{name}")
+    return components, index
+
+
+@app.get("/api/firmware/components")
+def list_firmware_components() -> dict[str, Any]:
+    """固件部件名单与各部件的引用数（固件管理页「部件管理」与各处部件下拉的数据源）。"""
+    components = database.firmware_components()
+    usage = count_component_usage()
+    return {"components": components, "usage": {name: usage.get(name, 0) for name in components}}
+
+
+@app.post("/api/firmware/components", status_code=201)
+def add_firmware_component(payload: FirmwareComponentPayload) -> dict[str, Any]:
+    """新增固件部件：追加到名单末尾，新部件立即出现在登记与筛选的下拉里。"""
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(422, "固件部件名不能为空")
+    if name == RESERVED_FIRMWARE_COMPONENT:
+        raise HTTPException(422, f"「{RESERVED_FIRMWARE_COMPONENT}」是未指定部件的展示口径，不能作为部件名")
+    components = database.firmware_components()
+    if name in components:
+        raise HTTPException(409, f"固件部件已存在：{name}")
+    database.save_setting("firmware_components", [*components, name])
+    return {"ok": True, "message": f"固件部件已添加：{name}", "components": [*components, name]}
+
+
+@app.put("/api/firmware/components/{name}")
+def rename_firmware_component(name: str, payload: FirmwareComponentRenamePayload) -> dict[str, Any]:
+    """固件部件改名：名单里的名字更新，固件仓里引用该部件的版本条目一并跟着改。"""
+    if name.strip() == RESERVED_FIRMWARE_COMPONENT:
+        raise HTTPException(404, f"固件部件不存在：{name}")
+    components, index = _locate_firmware_component(name)
+    new_name = payload.name.strip()
+    if not new_name:
+        raise HTTPException(422, "固件部件名不能为空")
+    if new_name == RESERVED_FIRMWARE_COMPONENT:
+        raise HTTPException(422, f"「{RESERVED_FIRMWARE_COMPONENT}」是未指定部件的展示口径，不能作为部件名")
+    if new_name == components[index]:
+        return {"ok": True, "message": "部件名未变化", "components": components}
+    if new_name in components:
+        raise HTTPException(409, f"固件部件已存在：{new_name}")
+    changed = rename_component_entries(components[index], new_name)
+    components[index] = new_name
+    database.save_setting("firmware_components", components)
+    detail = f"，{changed} 个固件版本已同步更新" if changed else "（暂无固件使用该部件）"
+    return {"ok": True, "message": f"部件 {name} 已改名为 {new_name}{detail}", "components": components}
+
+
+@app.delete("/api/firmware/components/{name}")
+def delete_firmware_component(name: str) -> dict[str, Any]:
+    """删除固件部件：仍有固件版本登记在该部件下时拒绝（409），先改这些固件的部件或删除固件。"""
+    components, index = _locate_firmware_component(name)
+    target = components[index]
+    usage = count_component_usage().get(target, 0)
+    if usage:
+        raise HTTPException(
+            409,
+            f"固件部件 {target} 正被 {usage} 个固件版本使用，请先在固件仓里修改这些固件的部件（或删除固件）再删除部件",
+        )
+    components.pop(index)
+    database.save_setting("firmware_components", components)
+    return {"ok": True, "message": f"固件部件已删除：{target}", "components": components}
 
 
 @app.get("/api/flashers")

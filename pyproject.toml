@@ -7,6 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115,<1.0",
     "openpyxl>=3.1.5,<4",
+    "reportlab>=4.2,<5",
     "uvicorn>=0.32,<1.0",
 ]
 
@@ -30,6 +31,8 @@ hardware = [
 dev = [
     "httpx>=0.27,<1.0",
     "pytest>=8.0,<10.0",
+    # 测试解析归档 PDF（元数据 / 页数）用；运行时不需要
+    "pypdf>=5,<7",
 ]
 
 [project.scripts]

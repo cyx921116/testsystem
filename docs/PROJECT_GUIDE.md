@@ -408,7 +408,7 @@ uv run --extra hardware --with pyinstaller python packaging/build.py
 - `operator`：默认操作员。
 - `sn_pattern`：SN 正则表达式。
 - `auto_upload`：报告生成后是否自动上传 MES。
-- `report_save_dir`：测试报告本地归档目录，默认 `reports`（数据目录下）。每次正式测试结束自动把报告存成自包含的 HTML 文件（`report_export.py` 渲染，离线可打开、可直接打印），合格与不合格都保存：按「完成时间_产品型号_SN」命名（非法字符替换成下划线，同一秒重测追加 -2），分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭。归档投递给独立的 `archive_pool` 线程（单 worker 串行写），写盘失败只记日志，不影响产线。
+- `report_save_dir`：测试报告本地归档目录，默认 `reports`（数据目录下）。每次正式测试结束自动把报告存成 PDF 文件（`report_export.py` 用 reportlab 渲染，中文优先用系统字体、缺字体时退回内置 CID 字体），合格与不合格都保存：按「产品型号_SN_测试结束时间」命名（非法字符替换成下划线，同一秒重测追加 -2），分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭。归档投递给独立的 `archive_pool` 线程（单 worker 串行写），写盘失败只记日志，不影响产线。
 - `max_retests`：工位级失败复测次数上限，默认 3；0 表示失败后禁止复测。流程定义中的 `max_retests` 字段可针对单个流程覆盖该值（留空则跟随工位策略）。复测计次**按「SN + 流程」分别累计**（一个工站可以绑定多个流程，各流程的次数各算各的），数的是该流程下**未删除的报告**（管理员删除进回收站的那次不再计入，恢复后重新计入）；某个流程已有该 SN 的未删除 PASS 报告时，该流程禁止再测，但同一台产品仍可以接着测别的流程。MES 配置里的 `repeat_test_guard.enabled` 可以整体关掉这两条限制（任何 SN 可用任意流程反复测试）。
 - `max_parallel_tests`：多工位并行的上限，默认 8（1–32）。全部工位同时 RUNNING 的运行总数（含调试）达到上限时，新测试的扫码预检直接提示、开始接口返回 409；与运行 INSERT 同事务检查，并发提交不会挤破上限。
 - `auto_start`：扫码即测，默认 `false`。打开后扫码预检通过就直接开始测试。
@@ -1228,7 +1228,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 3. 无论成功失败，最终关闭所有协议连接；调试会话移入 `debug_history`（保留最终变量快照与打印输出供弹窗查看）。
 4. 调用 `_finalize()` 生成正式报告（调试运行返回空 ID，跳过报告与上传）。
 5. 如果开启 `auto_upload`，把上传投递给独立的上传线程（`upload_pool`）：MES 慢或超时不占执行器工作线程，下一台照常执行；上传失败只记录，不删除报告。
-6. 如果设置了 `report_save_dir`（默认数据目录下的 `reports`），把本地 HTML 归档投递给独立的 `archive_pool` 线程（单 worker 串行写）：按「完成时间_产品型号_SN」写进 PASS / FAIL 子目录，写盘失败只记日志，不影响产线。
+6. 如果设置了 `report_save_dir`（默认数据目录下的 `reports`），把本地 PDF 归档投递给独立的 `archive_pool` 线程（单 worker 串行写）：按「产品型号_SN_测试结束时间」写进 PASS / FAIL 子目录，写盘失败只记日志，不影响产线。
 
 ### `_execute_run(run_id, protocols, flashers)`
 

@@ -110,6 +110,11 @@ class FlashJobManager:
             job["details"] = json.loads(job.pop("details_json", "{}") or "{}")
         except json.JSONDecodeError:
             job["details"] = {}
+        try:
+            options = json.loads(job.pop("options_json", "{}") or "{}")
+        except json.JSONDecodeError:
+            options = {}
+        job["options"] = options if isinstance(options, dict) else {}
         return job
 
     def get(self, job_id: int) -> dict[str, Any] | None:
@@ -225,6 +230,9 @@ class FlashJobManager:
                 "firmware": str(firmware.get("id") or firmware["name"]),
                 "sn": str(raw.get("sn") or "").strip(),
                 "target": str(raw.get("target") or "").strip(),
+                # 行级烧录选项（擦除/校验/复位/超时）：与默认值合并后随任务保存，
+                # 排队/执行/失败留痕都用这一份
+                "options": raw.get("options"),
             })
             keys = create_flasher(backend_name, channel_config).resource_keys()
             for key in keys:
@@ -260,15 +268,16 @@ class FlashJobManager:
                 item["request"]["sn"] = item["sn"]
             with self._db.transaction() as connection:
                 job_id = int(connection.execute(
-                    "INSERT INTO flash_jobs(profile, backend, manual, config_json, firmware_name, "
+                    "INSERT INTO flash_jobs(profile, backend, manual, config_json, options_json, firmware_name, "
                     "firmware_id, firmware_version, firmware_sha256, sn, target, product_model, station, operator, "
                     "status, progress, message, details_json, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, '', '{}', ?, ?)",
                     (
                         item["profile"],
                         item["backend"],
                         1 if item["manual"] else 0,
                         json_dumps(item["config"]) if item["manual"] else "{}",
+                        json_dumps(item["request"]["options"]),
                         firmware["name"],
                         firmware.get("id", ""),
                         firmware.get("version", ""),
@@ -470,7 +479,8 @@ class FlashJobManager:
                 "firmware": str(job.get("firmware_id") or job["firmware_name"]),
                 "sn": job["sn"],
                 "target": job["target"],
-                "options": {},
+                # 提交时保存的行级烧录选项（老任务为空 = 全走后端默认）
+                "options": dict(job.get("options") or {}),
                 "variables": {},
             }
             # 阶段时间线：每次烧录落一份完整日志（logs/flash/<时间>-<烧录方式>-<固件>-*.log），
@@ -607,7 +617,7 @@ class FlashJobManager:
 
     def _record_failure(self, job: dict[str, Any], job_id: int, message: str, duration_ms: int) -> None:
         """资源冲突等无工具输出的失败留痕：先落追溯记录，调用方再更新任务状态。"""
-        request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": {}, "variables": {}}
+        request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": dict(job.get("options") or {}), "variables": {}}
         result = {
             "ok": False,
             "backend": job.get("backend", ""),
@@ -643,7 +653,7 @@ class FlashJobManager:
                 message = summary
             details = {"log_tail": raw[-2000:], **(details or {})}
         duration_ms = int((time.monotonic() - started) * 1000)
-        request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": {}, "variables": {}}
+        request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": dict(job.get("options") or {}), "variables": {}}
         result = {
             "ok": False,
             "backend": job.get("backend", ""),

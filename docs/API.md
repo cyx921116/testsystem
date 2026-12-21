@@ -149,10 +149,14 @@
 | --- | --- | --- | --- | --- |
 | GET | `/api/firmware` | 固件烧录、烧录台 | → `固件[]`（**同名固件的全部版本各一条**，`active: true` 是当前版本；Intel HEX 带 `start_address`/`end_address` 地址范围，用于区分引导程序/应用；.bin 无）。固件以文件名为身份做版本管理：同名重新登记 = 新增版本条目，旧版本与文件保留 | 409 `…请修复或移除固件仓目录下的 firmware.json 后重试`（清单损坏） |
 | POST | `/api/firmware` | 固件烧录 | `{source: 工作站本地路径(≤500), version(≤64), product_model?, component?, description?, set_active?（默认 true）}` → 201 `固件`。复制进固件仓（内容寻址 `blobs/<sha256><扩展名>`，同内容同扩展名去重）并记录 SHA-256；同名同内容 = 只更新那条登记的元信息不另增历史；**版本号唯一**：同名同版本号已被另一份内容占用时拒绝（改标签也不能占用）；`set_active=false` 只入库不动当前版本 | 422 文件不存在 / 版本为空 / `版本号已存在：…` 等 |
-| POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`component`、`description`、`set_active`（默认 true）可选 → 201 `固件`。版本号唯一约束同 `POST /api/firmware` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 / `版本号已存在：…` |
+| POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`component`、`description`、`set_active`（默认 true）可选 → 201 `固件`。`component` 按本机部件名单校验（固件页「部件管理」维护；主服务端上自由填写，终端按各自名单过滤——名单里的原样入库，名单外按通用）。版本号唯一约束同 `POST /api/firmware` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 / `版本号已存在：…` / 部件不在名单 |
 | POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过。参数可以是固件名（校验**当前版本**）、条目 ID 或 `名称@版本`（校验钉住的版本） | 422 固件不存在 / 文件缺失 / 校验和不符 |
 | POST | `/api/firmware/{entry_id}/activate` | 固件烧录 | → `{ok, message, firmware}`。把一个历史版本设回当前版本（回滚）：流程与烧录台里没钉版本的引用从此烧这一版 | 404 `固件未登记：…` |
 | DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware, removed[]}`。按条目 ID 或 `名称@版本` 删**单个版本**；按裸固件名删该固件名的**全部版本**。删掉当前版本且还剩其他版本时，当前版本自动移到剩余最新的一版（消息里说明）。历史 flash_records 保存快照，删除不影响追溯 | 409 `固件 … 正被流程引用（…）`（钉住被删版本、或按名引用当前版本/整固件）/ `有 N 条排队/执行中的烧录任务正在使用`；404 `固件未登记：…` |
+| GET | `/api/firmware/components` | 固件烧录、烧录台 | → `{components: 部件名[], usage: {部件: 引用数}}`。固件部件名单（固件页「部件管理」维护，存 settings）与各部件在固件仓里被多少个版本引用；登记/筛选/烧录台分组的下拉数据源 | 401 / 403 |
+| POST | `/api/firmware/components` | 固件烧录 | `{name(≤64)}` → 201 `{ok, message, components}`。追加部件到名单末尾（名字按 trim 后入库）；`通用` 是未指定部件的展示口径，不能作为部件名 | 409 部件已存在；422 名称为空 / `通用` 保留字 |
+| PUT | `/api/firmware/components/{name}` | 固件烧录 | `{name: 新名(≤64)}` → `{ok, message, components}`。部件改名：固件仓里引用该部件的版本条目一并更新（消息里说明改了几条） | 404 部件不存在；409 新名已存在；422 名称为空 / `通用` 保留字 |
+| DELETE | `/api/firmware/components/{name}` | 固件烧录 | → `{ok, message, components}`。从名单删除部件；仍有固件版本登记在该部件下时拒绝，先修改这些固件的部件或删除固件 | 409 `正被 N 个固件版本使用`；404 部件不存在 |
 | GET | `/api/flashers` | 固件烧录、烧录台 | → `[{name, description, driver_available}]`（simulator / esptool / pyocd / forge_writer / flashmagic / cc2530 / jlink / external_tool） | 401 / 403 |
 | GET | `/api/flasher/profiles` | 固件烧录、烧录台、流程编排 | → `{default: 通道名, profiles: [{name, backend, config}]}`（烧录通道：流程 flash 动作按名字选用；**通道不保存串口**，串口在烧录台每行或流程动作的 `serialport` 里运行时指定；旧配置里的 `serialport`/`port` 仍兼容） | 401 / 403 |
 | PUT | `/api/flasher/profiles` | 固件烧录、烧录台 | `{default, profiles: [{name(≤40), backend, config?}]}` → 同结构；整体保存，名字唯一、backend 必须在注册表内、default 必须在列表里；旧 `flasher` 键同步默认通道 | 422 `烧录通道配置…`（名字重复/后端不支持等） |
@@ -197,7 +201,7 @@
 | PUT | `/api/mes/stations/{code}` | MES 集成 | 只更新请求里带上的字段（同产品） | 404；422 同产品 |
 | DELETE | `/api/mes/stations/{code}` | MES 集成 | → `{message}` | 404；409 同产品 |
 
-**设置对象**：`station_id`（终端工位）、`operator`（默认操作员）、`sn_pattern`（SN 正则）、`auto_upload`（报告完成后自动上传 MES）、`report_save_dir`（测试报告本地归档目录：每次正式测试结束自动把报告存成 HTML 文件，合格与不合格都保存，按「完成时间_产品型号_SN」命名、分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭）、`max_retests`（失败复测上限 0~20）、`auto_start`（扫码即测）、`aging_keep_days`（老化“通过”轮次保留天数，0 = 不清理）、`auto_backup`、`backup_interval_hours`（1~720）、`backup_keep`（1~100）、`audit_keep_days`（操作日志保留天数）、`max_parallel_tests`（最大并行测试数 1~32，默认 8：全部工位同时 RUNNING 的运行总数上限）。
+**设置对象**：`station_id`（终端工位）、`operator`（默认操作员）、`sn_pattern`（SN 正则）、`auto_upload`（报告完成后自动上传 MES）、`report_save_dir`（测试报告本地归档目录：每次正式测试结束自动把报告存成 PDF 文件，合格与不合格都保存，按「产品型号_SN_测试结束时间」命名、分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭）、`max_retests`（失败复测上限 0~20）、`auto_start`（扫码即测）、`aging_keep_days`（老化“通过”轮次保留天数，0 = 不清理）、`auto_backup`、`backup_interval_hours`（1~720）、`backup_keep`（1~100）、`audit_keep_days`（操作日志保留天数）、`max_parallel_tests`（最大并行测试数 1~32，默认 8：全部工位同时 RUNNING 的运行总数上限）。
 
 **产品** `{code, name, spec, source: "mes"|"local", enabled, synced_at, updated_at}`；**工站** `{code, name, line, station_type, source, enabled, synced_at, updated_at}`。`source` 是数据来源：`mes` = HTTP 同步来的（只能改启停用），`local` = 本地维护的（前端显示为「MES」「本地」）。
 

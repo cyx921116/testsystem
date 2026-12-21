@@ -2224,7 +2224,7 @@ class TestExecutor:
             log_exception()
 
     def _save_report_local(self, report_id: str) -> None:
-        """测试结束自动把报告存成本地 HTML 文件（report_save_dir 设置的目录）：失败只记日志。"""
+        """测试结束自动把报告存成本地 PDF 文件（report_save_dir 设置的目录）：失败只记日志。"""
         try:
             save_report_local(self.db, report_id)
         except Exception:
