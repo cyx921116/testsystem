@@ -653,9 +653,15 @@ def test_reports_trash_and_cloud_forwarding(hub):
     assert client.get("/api/reports", params={"status": "X"}).status_code == 422
     assert client.get("/api/reports", params={"station": "ST-A", "limit": 2, "offset": 1}).json()["items"][0][
         "report_no"] == "RPT-B"
-    # 日期筛选按统计口径的时区（东八区）
-    today = (datetime.now(UTC) + timedelta(hours=8)).strftime("%Y-%m-%d")
-    assert client.get("/api/reports", params={"date_from": today}).json()["total"] == 3
+    # 日期筛选按统计口径的时区（东八区）；种子是 10~8 分钟前，北京日切 00:00~00:10 内可能跨到昨天，
+    # 这里按种子的真实东八区日期算期望值，不在日切窗口内硬断言全部落在“今天”
+    rows = db.all("SELECT finished_at FROM reports")
+    newest_day = max((datetime.fromisoformat(r["finished_at"]) + timedelta(hours=8)).strftime("%Y-%m-%d") for r in rows)
+    expected_on_day = sum(
+        1 for r in rows if (datetime.fromisoformat(r["finished_at"]) + timedelta(hours=8)).strftime("%Y-%m-%d") == newest_day
+    )
+    assert expected_on_day >= 1
+    assert client.get("/api/reports", params={"date_from": newest_day}).json()["total"] == expected_on_day
     assert client.get("/api/reports", params={"date_to": "2000-01-01"}).json()["total"] == 0
 
     detail = client.get("/api/reports/RPT-A").json()

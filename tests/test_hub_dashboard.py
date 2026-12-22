@@ -91,7 +91,8 @@ def seed_extras(db) -> None:
         db.execute("INSERT OR REPLACE INTO repair_codes(code, name, category, sort, updated_at) VALUES (?, ?, '', 1, ?)",
                    (code, name, ago_in_day(minutes=0)))
     seed_line(db)
-    seed_report(db, "RPT-06", "SN-004", "PASS", operator="bob", finished_at=ago_in_day(minutes=30), station="ST-B",
+    # RPT-06 参与 latest 按时间新旧排序断言（range=24h），与 seed_line 一致用 ago，避免日切时 ago_in_day 前移打乱次序
+    seed_report(db, "RPT-06", "SN-004", "PASS", operator="bob", finished_at=ago(minutes=30), station="ST-B",
                 product="PROD-2", flow="flow_2", items=[measure("电压检测", 5.05)])
     for number in range(2):
         seed_report(db, f"RPT-P{number}", f"SN-P{number}", "PASS", finished_at=ago_in_day(hours=30))
