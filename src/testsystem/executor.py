@@ -80,7 +80,16 @@ class RunCancelled(RuntimeError):
 
 
 class RunAborted(RuntimeError):
-    """操作员在人工确认/输入弹窗点了“终止测试”：整个运行按失败收尾。"""
+    """操作员在人工确认/输入弹窗点了“终止测试”：整个运行按失败收尾。
+
+    failure_message / item_id 仅在失败询问弹窗（retry_ask / continue_ask）点终止时携带，
+    供运行收尾保留该测试项原本的失败原因，不被通用“操作员终止测试”覆盖。
+    """
+
+    def __init__(self, message: str = "操作员终止了测试", *, failure_message: str = "", item_id: str = "") -> None:
+        super().__init__(message)
+        self.failure_message = failure_message
+        self.item_id = item_id
 
 
 class OperatorRetry(RuntimeError):
@@ -1401,7 +1410,11 @@ class TestExecutor:
             verb, _ = command if command is not None else ("abort", None)
             if verb == "abort":
                 self._abort_interactions(run_id, except_id=interaction_id)
-                raise RunAborted("操作员终止了测试")
+                raise RunAborted(
+                    "操作员终止了测试",
+                    failure_message=failure_message,
+                    item_id=str(item_path or step.get("id", "")),
+                )
             if verb == "continue":
                 return "continue"
             if verb == "ok":
@@ -2108,15 +2121,27 @@ class TestExecutor:
         flashers: dict[str, Any] = {}
         try:
             self._execute_run(run_id, protocols, flashers)
-        except RunAborted:
+        except RunAborted as exc:
             # 操作员终止了测试（人工弹窗上的「终止测试」或生产执行台「停止测试」按钮）：不是程序
-            # 异常，按“人为终止”落库——正在执行的测试项记终止，后面没轮到的项注明未执行；运行带 error，整体判 FAIL
+            # 异常，按“人为终止”落库——正在执行的测试项记终止，后面没轮到的项注明未执行；运行带 error，整体判 FAIL。
+            # 若终止发生在失败询问弹窗上，该项保留触发弹窗的原始失败原因并注明操作员终止。
             now = utc_now()
-            self.db.execute(
+            failure_item_id = str(getattr(exc, "item_id", "") or "")
+            failure_message = str(getattr(exc, "failure_message", "") or "")
+            preserved = bool(failure_item_id and failure_message)
+            sql = (
                 "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
-                "WHERE run_id = ? AND status = 'RUNNING' AND skipped = 0",
-                ("操作员终止测试", now, run_id),
+                "WHERE run_id = ? AND status = 'RUNNING' AND skipped = 0"
             )
+            if preserved:
+                self.db.execute(sql + " AND item_id != ?", ("操作员终止测试", now, run_id, failure_item_id))
+                self.db.execute(
+                    "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
+                    "WHERE run_id = ? AND item_id = ? AND status = 'RUNNING' AND skipped = 0",
+                    (f"{failure_message}（操作员终止测试）", now, run_id, failure_item_id),
+                )
+            else:
+                self.db.execute(sql, ("操作员终止测试", now, run_id))
             self.db.execute(
                 "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
                 "WHERE run_id = ? AND status = 'PENDING' AND skipped = 0",

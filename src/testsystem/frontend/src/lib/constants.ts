@@ -184,7 +184,8 @@ export const carveraOperations: Record<string, string> = {
   wifi_scan: "扫描 WiFi 热点",
   wifi_connect: "连接 WiFi",
   wifi_disconnect: "断开 WiFi",
-  wifi_ap_info: "查找指定 WiFi 热点",
+  wifi_ap_info: "设备侧扫描查找 WiFi 热点",
+  host_wifi_ap_info: "电脑侧扫描查找 WiFi 热点（测机器热点信号）",
   switch_transport: "切换通讯链路（WiFi）",
   config_set: "修改 Config 参数",
   config_get: "读取 Config 参数",
@@ -333,15 +334,17 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   rename: [{ key: "src", label: "原路径", picker: "any" }, { key: "dst", label: "新路径" }],
   wifi_connect: [{ key: "ssid", label: "热点名称" }, { key: "password", label: "密码" }],
   wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}）" }, { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true }],
+  host_wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}，如 ${cfg_name}）" }, { key: "timeout_ms", label: "超时 ms（默认 15000，含触发扫描与轮询）", number: true }],
   switch_transport: [
-    { key: "host", label: "设备 IP（留空先 UDP 自动发现，再用通讯项配置）" },
+    { key: "match_name", label: "机器名（按广播名精确匹配，支持 ${变量}，建议填）" },
+    { key: "host", label: "设备 IP（留空先按名字匹配广播，再用通讯项配置）" },
     { key: "tcp_port", label: "TCP 端口（默认 2222）", number: true },
     { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true },
   ],
   config_set: [{ key: "key", label: "参数键名" }, { key: "value", label: "参数值" }],
   config_get: [{ key: "key", label: "参数键名" }],
-  download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径", localPicker: "save" }],
-  upload_file: [{ key: "local_path", label: "本地文件路径", localPicker: "open" }, { key: "path", label: "设备保存路径" }],
+  download_file: [{ key: "path", label: "设备文件路径（仅文件，不含目录）", picker: "file" }, { key: "local_path", label: "本地保存路径（填目录会自动补文件名）", localPicker: "save" }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
+  upload_file: [{ key: "local_path", label: "本地文件路径", localPicker: "open" }, { key: "path", label: "设备保存路径" }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
   discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }],
   raw: [
     { key: "command", label: "原始指令文本" },
@@ -354,17 +357,17 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   ],
 };
 
-/** 手动控制页的指令分组（覆盖 carveraOperations 全部规约指令）。 */
+/** 手动控制页的指令分组（覆盖 carveraOperations 全部规约指令；wait_for 属流程轮询助手，手动页不露出）。 */
 export const manualOpGroups = [
   { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model", "model_info", "sys_time", "sys_time_info", "ftype", "query_time"] },
   { title: "加工控制", ops: ["play", "suspend", "resume", "abort", "hold", "resume_hold", "estop", "unlock", "reset", "sync_time", "playing_file", "timelapse_on", "timelapse_off"] },
-  { title: "运动与原点", ops: ["jog", "home", "set_work_position", "set_work_origin", "probe_work_origin", "goto"] },
+  { title: "运动与原点", ops: ["jog", "move", "wait_motion", "home", "set_work_position", "set_work_origin", "probe_work_origin", "goto"] },
   { title: "刀具", ops: ["change_tool", "drop_tool", "calibrate_tool", "set_tool_number"] },
-  { title: "激光与探针", ops: ["laser_enter", "laser_exit", "laser_test_enter", "laser_test_exit", "set_laser_power", "probe_pair", "probe_laser_on"] },
-  { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
+  { title: "激光与探针", ops: ["laser_enter", "laser_exit", "laser_test_enter", "laser_test_exit", "set_laser_power", "probe_pair", "probe_laser_on", "probe_address"] },
+  { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_speed", "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
   { title: "探测与调平", ops: ["clear_leveling", "do_margin", "do_zprobe", "do_leveling", "config_and_run"] },
   { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file"] },
-  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw", "raw_frame"] },
+  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "host_wifi_ap_info", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw", "raw_frame"] },
 ];
 
 /** 老化通道状态的中文说明（与后端 aging.STATUS_LABELS 一致）。 */
@@ -396,3 +399,10 @@ export const metricColors = ["#f0b64a", "#4cc9f0", "#4ade80", "#e8833f", "#c084f
  * 这份常量只作请求失败时的保底初值，与后端 flasher.DEFAULT_FIRMWARE_COMPONENTS 保持一致。
  */
 export const FIRMWARE_COMPONENTS = ["运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块"] as const;
+
+/**
+ * 探针电压读数 0 的说明（手动页状态格 / 设备诊断页状态条共用）。
+ * 机器状态里的 W: 只是「最后一次收到的探针电压上报」，开机初值 0.00、主板不轮询、也不会过期——
+ * 读到 0 就是开机以来控制器没收到过探针的上报。官方排障页把「电压一直是 0.0 V」归因于探针没配对或电池故障。
+ */
+export const PROBE_ZERO_HINT = "机器上报探针电压 0（W:0.00）：开机以来控制器没收到过无线探针的电压上报——固件只在收到上报时才更新这个值，也不轮询。官方排障里「电压一直是 0.0 V」的首要原因是探针没和这台机器配对，其次是探针没电或电池故障。10 秒自查：① 把探针放进充电座，确认「设备诊断」页的「无线探针充电」是开的（M841），充电黄灯亮说明在充电；② 按一下探针尖端，看「设备诊断 → 状态监测 → 探针」有没有点亮——不亮就是没配对，到「指令操作 → 激光与探针 → 无线探针配对」重新配对（30 秒内把探针按住约 10 秒，绿灯快闪后慢闪 5 次即成功）。";

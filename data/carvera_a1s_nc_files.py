@@ -9,7 +9,8 @@
 | 4th-test.nc | S4-29 4 轴联动空走 | A 轴连续旋转 + 小范围 XY 联动（空走） | 约 5min |
 | pcb-test.nc | S5-30 PCB 加工全流程 | 换探针 T0 → 2 号刀 T2 光面 → 3 号刀 T3 切槽/轮廓（PCB 测试工装） | 约 12min |
 | laser-test.nc | S5-32 激光对位与线宽 | 激光模式（M321/M325）双方向走线（贴美纹纸） | 约 4min |
-| fatigue-test-a1s.nc | 老化：2h 疲劳 / 8h 连续加工；产线 S2-9 LED 稳定性 | 大面积往返空走（主轴开，Z 安全高度），可连续跑 2h | ≥2h |
+| fatigue-test-a1s.nc | 老化：2h 疲劳 / 8h 连续加工 | 大面积往返空走（主轴开，Z 安全高度），可连续跑 2h | ≥2h |
+| led-fatigue-test-a1s.nc | 功能初测 `mk2_led_fatigue` LED 灯条疲劳观测（配合 `check_led`） | 主轴不开、G53 机械坐标微幅方环（中心 X-52.5/Y-122.5/Z-15、±2.5mm、每圈净位移 0，远离软限位边界），让机器持续 Run 供灯条观测 | ≥15min |
 | pcb-test-air.nc | 《MakeraA1S功能测试方案》疲劳区 PCB 加工 | 同 pcb-test.nc（方案用 -air 文件名；有 Makera 原版文件时直接覆盖） | 约 12min |
 | laser-test-air.nc | 同上 激光加工 | 同 laser-test.nc | 约 4min |
 | 4th-test-air.nc | 同上 旋转轴加工（空走 5min） | 同 4th-test.nc | 约 5min |
@@ -23,9 +24,10 @@
   改脚本顶部的 PCB_* 常量重新生成。
 
 用法：
-    python data/carvera_a1s_nc_files.py            # 生成到 data/nc/
-    python data/carvera_a1s_nc_files.py --out D:/x # 指定输出目录
-生成后把 *.nc 拷到 SD 卡根目录下的 gcodes/（即设备路径 /sd/gcodes/）。
+    python data/carvera_a1s_nc_files.py          # 生成到 data/nc/
+    python data/carvera_a1s_nc_files.py D:/x     # 指定输出目录（第 1 个非选项位置参数）
+功能初测的 LED 灯条疲劳步骤已通过 play 的 local_path 自动上传 led-fatigue-test-a1s.nc，
+不依赖人工拷卡；其它 NC 文件拷到 SD 卡根目录下的 gcodes/（即设备路径 /sd/gcodes/）即可。
 """
 import math
 import os
@@ -53,6 +55,8 @@ LASER_LENGTH = 100.0  # 横向线长 mm
 LASER_V_LENGTH = 50.0  # 纵向线长 mm
 LASER_FEED = 1200
 FATIGUE_MINUTES = 130  # 疲劳文件目标时长（≥2h，留出加工余量）
+LED_FATIGUE_MINUTES = 16  # LED 灯条疲劳观测 NC 目标最短时长（2min 观测窗口留足余量）
+LED_FATIGUE_FEED = 600  # LED 灯条疲劳 G53 微环进给 mm/min（真机实测 18s 持续 Run 无告警、主轴不转）
 
 
 class _Builder:
@@ -238,6 +242,36 @@ def gen_fatigue() -> tuple[str, _Builder]:
     return "fatigue-test-a1s.nc", builder
 
 
+def gen_led_fatigue() -> tuple[str, _Builder]:
+    """led-fatigue-test-a1s.nc：LED 灯条疲劳观测专用程序（主轴不转、G53 机械坐标微幅方环，约 16min）。
+
+    依据《MakeraA1S功能测试方案.xlsx》LED 灯条稳定性测试、固件源码（MainButton::led_tick）与真机实测：
+    - check_led（非 off）把 THEKERNEL->checkled 置 true；机器处于 RUN 时灯条被强制设为全红，
+      因此 LED 灯条疲劳观测只需要 NC 让机器持续保持在 Run 状态；
+    - 不启动主轴（显式 M5、绝不写 M3）、不往工件方向走 Z（Z 固定 -15 机械坐标安全高度）；
+    - 间隙位 (-5,-65,-3) 紧贴软限位边缘（G91 微移或 G4 驻留实测会触限位或提前回 Idle），
+      故用 G53 纯机械坐标方环围绕 (-52.5, -122.5, -15) 在 X[-55,-50] / Y[-125,-120] 内闭合循环，
+      距 x∈[-302,-1]、y∈[-212,-1]、z∈[-121,-1] 软限位边界均 >25mm。真机实测 18 秒连续 Run 无告警。
+    """
+    feed = LED_FATIGUE_FEED
+    # 单圈行程：(-50,-120) → (-55,-120) → (-55,-125) → (-50,-125) → (-50,-120)，边长 5mm，每圈 20mm
+    loop_distance = 20.0
+    loops = max(1, math.ceil(LED_FATIGUE_MINUTES * feed / loop_distance))
+    est_minutes = loops * loop_distance / feed
+    builder = _header(
+        f"led-fatigue-test-a1s.nc - LED strip fatigue observation (~{est_minutes:.1f}min)",
+        "use after check_led; spindle OFF, G53 machine-coord micro square loop around (-52.5,-122.5,-15)",
+    )
+    builder.add("M5", f"G53 G0 X-50 Y-120 Z-15")
+    for _loop in range(loops):
+        builder.move(f"G53 G1 X-55 Y-120 Z-15 F{feed}", dx=-5)
+        builder.move(f"G53 G1 X-55 Y-125 Z-15 F{feed}", dy=-5)
+        builder.move(f"G53 G1 X-50 Y-125 Z-15 F{feed}", dx=5)
+        builder.move(f"G53 G1 X-50 Y-120 Z-15 F{feed}", dy=5)
+    builder.add("M5")
+    return "led-fatigue-test-a1s.nc", builder
+
+
 #: 文件名 → 生成函数；进给不同，估算时长分别用各自进给。
 #: *-air.nc 为《MakeraA1S功能测试方案.xlsx》疲劳区引用的文件名，内容与对应基础文件一致
 #: （现场用 Makera 原版 Examples 文件时直接覆盖 SD 卡同名文件即可）。
@@ -247,6 +281,7 @@ GENERATORS = {
     "pcb-test.nc": (gen_pcb, PCB_TRACE_FEED),
     "laser-test.nc": (gen_laser, LASER_FEED),
     "fatigue-test-a1s.nc": (gen_fatigue, 4000),
+    "led-fatigue-test-a1s.nc": (gen_led_fatigue, LED_FATIGUE_FEED),
     "4th-test-air.nc": (lambda: gen_4th("4th-test-air.nc"), 2000),
     "pcb-test-air.nc": (lambda: gen_pcb("pcb-test-air.nc"), PCB_TRACE_FEED),
     "laser-test-air.nc": (lambda: gen_laser("laser-test-air.nc"), LASER_FEED),
@@ -260,12 +295,22 @@ _MOVE_WORD = re.compile(r"([XYZA])(-?\d+(?:\.\d+)?)")
 
 
 def _validate(name: str, text: str) -> None:
-    """校验生成结果：纯 ASCII、每条移动指令的坐标都在工作台范围内。"""
+    """校验生成结果：纯 ASCII；G90 绝对移动指令的坐标都在工作台范围内（G91 相对偏移另行按闭合环校验）。"""
+    absolute = True
     for number, line in enumerate(text.splitlines(), 1):
         try:
             line.encode("ascii")
         except UnicodeEncodeError:
             raise SystemExit(f"{name} 第 {number} 行含非 ASCII 字符：{line!r}")
+        token = line.strip().upper().split()[0] if line.strip() else ""
+        if token == "G90":
+            absolute = True
+            continue
+        if token == "G91":
+            absolute = False
+            continue
+        if not absolute:
+            continue
         match = _MOVE_LINE.match(line.strip())
         if not match:
             continue

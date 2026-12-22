@@ -576,6 +576,8 @@ def parse_config_get(text: str) -> str | None:
 class CarveraDeviceSim:
     """Carvera/Makera 设备仿真器：接收下行帧并生成与固件一致的上行帧。
 
+    三轴软限位（A1S 标称行程，归零位在行程上限、机床坐标为负）：点动/相对移动
+    夹紧在 [-行程, 0]，与真机软限位一致。A/B 旋转轴不设限。
     应答行为按 **Makera A1S 新一代固件 v0.0.13**（A1S 固件 bin 字符串 + Z1 1.1.4
     源码对照 + 真机实测）建模，默认身份即 A1S：
     - ``play`` **成功时不应答**（A1S 镜像里没有 ``Playing %s`` 字符串），错误才有帧：
@@ -601,13 +603,17 @@ class CarveraDeviceSim:
     改写的状态，用于无硬件验证帧编解码与测试流程。
     配置项：sn、version、model、factory_code、probe_address、latency_ms、
     homed（默认已回零；False 时 play/M 系列按固件拒绝）、
-    files（虚拟文件 {路径: 文本内容}）、wifi_list（扫描结果文本）、
-    self_ap_rssi（扫描结果里设备自身 SoftAP 的信号强度，默认 -42；名称取 wifi.machine_name）、
+    files（虚拟文件 {路径: 文本内容}）、wifi_list（设备 wlan -e 扫描结果文本）、
+    self_ap_rssi（电脑侧扫描 host_wifi_ap_info 仿真时机器自身热点的信号强度，默认 -42；名称取
+    wifi.machine_name——真机上设备自己扫不到自己的热点，见 CarveraProtocol._wifi_ap_info）、
     config_store（预置 Config 参数，如把 wifi.machine_name 种成命名后的机器名）。
     """
 
     #: 文件取消帧负载：固件按 ``char buf[] = "ok\\r\\n"`` 的 sizeof 发送，带结尾 NUL
     CAN_PAYLOAD = b"ok\r\n\x00"
+
+    #: 三轴软限位（A1S 固件软限位，机床坐标为负）：点动/相对移动夹紧在 [-行程, 0]，归零位在行程上限
+    SOFT_TRAVEL = {"X": 302.0, "Y": 212.0, "Z": 121.0}
 
     #: HALT（Alarm）下仍放行的指令：M999 清 HALT、$X 解锁（GcodeDispatch 白名单 + SimpleShell）
     _HALT_ALLOWED = {"M999", "$X"}
@@ -638,10 +644,17 @@ class CarveraDeviceSim:
         #: 机器时钟（Unix 秒）；未同步时 ``time`` 返回开机以来的秒数
         self.clock = 0
         self.playing_file = ""
-        files = config.get("files") or {"/sd/gcodes/demo.nc": "G21\nG1 X10 F3000\n", "/sd/config.txt": "stop_on_cover_open true\n"}
+        default_config_txt = (
+            "stop_on_cover_open true\n"
+            "soft_endstop.enable true\nsoft_endstop.x_min -302.0\nsoft_endstop.y_min -212.0\nsoft_endstop.z_min -121.0\n"
+            "spindle.default_rpm 10000\ndefault_seek_rate 3000.0\ndefault_feed_rate 1000\n"
+            "coordinate.clearance_x -5.0\ncoordinate.clearance_y -65.0\ncoordinate.clearance_z -3.0\n"
+            "coordinate.worksize_x 300.0\ncoordinate.worksize_y 140.0\n"
+        )
+        files = config.get("files") or {"/sd/gcodes/demo.nc": "G21\nG1 X10 F3000\n", "/sd/config.txt": default_config_txt}
         self.files: dict[str, bytes] = {str(path): str(content).encode() for path, content in files.items()}
         self.wifi_list = str(config.get("wifi_list", "MakeraOffice_2L,1,-38,0\nOUCK,1,-70,0"))
-        # 扫描结果里设备自身 SoftAP 的信号强度（ESP32 AP+STA 同射频，真实扫描能看到自己的热点）
+        # 电脑侧扫描（host_wifi_ap_info 仿真）时机器自身热点的信号强度；设备自己的 wlan -e 扫不到自己
         self.self_ap_rssi = int(config.get("self_ap_rssi", -42))
         self.wifi_connected = ""
         # 运动/刀具/主轴/激光/辅助开关等可被指令改写的仿真状态
@@ -651,6 +664,8 @@ class CarveraDeviceSim:
         self.tlo = -15.18
         self.spindle_rpm = 0.0
         self.laser = {"mode": 0, "on": 0, "test": 0, "power": 0.0, "override": 100.0}
+        self.laser_test_power = float(config.get("laser_test_power", 0.01))  # 激光测试基础占空比（固件默认 0.01）
+        self.checkled = False  # check_led / check_led off 设置的 THEKERNEL->checkled 标志
         self.aux = {"dust_on": 0, "auto_blow": 0, "auto_bed_clean": 0, "auto_ext_out": 0, "static_remove": 0}
         self.timelapse_auto = 1
         self.fan = 0
@@ -719,13 +734,22 @@ class CarveraDeviceSim:
         if self._download is not None or self._upload is not None:
             # 传输期间固件的普通指令解析不运行（? 也不应答），只有文件帧交给传输状态机；
             # 此时再来 download/upload 按新代固件回传输槽占用文案
-            if frame.type in {PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA,
+            if frame.type in {PTYPE_FILE_START, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA,
                               PTYPE_FILE_END, PTYPE_FILE_CAN, PTYPE_FILE_RETRY}:
                 return self._handle_transfer(frame)
             if frame.text.strip().partition(" ")[0] in {"download", "upload"}:
                 return self._text_response(
                     "Other client is currently uploading/downloading files. Please try again later.\r\n")
             return []
+        if frame.type == PTYPE_FILE_START:
+            # ESP32 文件传输启动帧：负载为 "upload <路径>" 或 "download <路径>"（与 0xA2 文本指令同路由）
+            text = frame.text.strip()
+            head = text.partition(" ")[0]
+            if head == "upload":
+                return self._start_upload(text)
+            if head == "download":
+                return self._start_download(text)
+            return self._can()
         if frame.type == PTYPE_CTRL_SINGLE:
             return self._handle_single(frame.payload[:1])
         if frame.type == PTYPE_CTRL_MULTI:
@@ -905,6 +929,11 @@ class CarveraDeviceSim:
             axis, delta = match[2], float(match[3])
             self.mpos[axis] += delta
             self.wpos[axis] += delta
+            # 软限位：真机归零位在行程上限（A1S 机床坐标为负，锚点坐标与官方手册一致），
+            # 到限位夹紧不再外跑——手动页 3D 坐标模型与机器一样停在限位上；A/B 旋转轴不设限
+            limit = self.SOFT_TRAVEL.get(axis)
+            if limit is not None:
+                self.mpos[axis] = max(-limit, min(0.0, self.mpos[axis]))
             return "ok"
         if head == "$X":  # Unlock：固件只在 HALT 状态下应答 $X，其余时候静默
             if self.state == "Alarm":
@@ -1049,19 +1078,20 @@ class CarveraDeviceSim:
             self._schedule_text("INFO: Please install manual tool T8888, then short-press main button to continue")
             self._schedule_text("Done ATC", self.atc_script_delay_s + 0.02)
             return ["turning laser mode on and change offset", "ok"]
-        if head == "M323":  # 激光测试模式
+        if head == "M323":  # 激光测试模式：PWM 功率 = laser_test_power × (M325 倍率 / 100)
             self.laser.update(mode=1, test=1)
+            self.laser["power"] = round(self.laser_test_power * self.laser["override"], 2)
             return "ok"
         if head == "M322":  # 退出激光模式
-            self.laser.update(mode=0, on=0)
+            self.laser.update(mode=0, on=0, test=0, power=0.0)
             return "ok"
         if head == "M324":  # 退出激光测试模式
-            self.laser.update(test=0, on=0)
+            self.laser.update(test=0, on=0, power=0.0)
             return "ok"
         if head == "M3":  # 开主轴（激光模式下为激光输出，n 为 0~100 的功率比）
             value = float(argument.lstrip("S") or 0)
             if self.laser["mode"]:
-                self.laser.update(on=1, power=value)
+                self.laser.update(on=1, power=value, test=0)
             else:
                 self.spindle_rpm = value
                 self._link_aux_output(True)  # 固件 SpindleControl：开主轴联动集尘/外部输出
@@ -1069,10 +1099,13 @@ class CarveraDeviceSim:
         if head == "M5":  # 关主轴 / 关激光输出
             self.spindle_rpm = 0.0
             self.laser["on"] = 0
+            self.laser["power"] = 0.0
             self._link_aux_output(False)  # 固件 M5 分支的联动关断与激光模式无关
             return "ok"
-        if head == "M325":  # 激光输出比率 10~100
+        if head == "M325":  # 激光功率倍率 %（固件未限 10~100：测试态功率 = laser_test_power × S/100）
             self.laser["override"] = float(argument.lstrip("S") or 100)
+            if self.laser["test"]:
+                self.laser["power"] = round(self.laser_test_power * self.laser["override"], 2)
             return "ok"
         if head == "M811":  # 主轴风扇 20~100
             self.fan = int(argument.lstrip("S") or 0)
@@ -1134,6 +1167,14 @@ class CarveraDeviceSim:
             return "Settings restored complete."
         if head == "config-default":  # 当前配置设为 default
             return "Settings save as default complete."
+        if head == "check_led":
+            # SimpleShell::test_led_command：只置 THEKERNEL->checkled 标志，固件不回任何文本帧（也没有 ok）
+            self.checkled = argument.strip().lower() != "off"
+            return ""
+        if head == "VCalStart":
+            return "VCAL running"
+        if head == "VCalStatus":
+            return "VCAL succeeded"
         if head == "M470":
             # 无线探针地址：A1S v0.0.13 LPC 固件用 uxth 截成 16 位后写 EEPROM 并打印（与 probe_addr ldrh 一致）
             match = re.fullmatch(r"S(-?\d+(?:\.\d+)?)", argument.strip(), re.IGNORECASE)
@@ -1271,13 +1312,12 @@ class CarveraDeviceSim:
         prompt = [] if send_eof else self._text_response("Scanning wifi signals...\n")
         if not self.wifi_list.strip():
             return prompt + (self._load_error("No wlan detected\r\n") if send_eof else self._text_response("No wlan detected\n"))
-        # 设备自身 SoftAP（名称 = wifi.machine_name，随 config-set 动态改名）出现在扫描结果里：
-        # ESP32 AP+STA 同射频能看到自己的热点，与真机一致；名单里已有同名项时不重复加
-        own_name = str(self.config_store.get("wifi.machine_name", "")).strip()
+        # 设备扫描不到自己的热点（与真机一致：ESP32 的 STA 收不到自己 SoftAP 的 beacon，A1S v0.0.13
+        # 2026-12-22 实测），所以这里不加 wifi.machine_name 那一行——机器自身热点的信号要走电脑侧扫描。
+        # 固件在列表最前面先回一行扫描状态「正在扫描WiFi网络…」，按 SSID 长度截断成残缺 UTF-8
         lines = [line for line in self.wifi_list.split("\n") if line.strip()]
-        if own_name and all(line.split(",")[0].strip() != own_name for line in lines):
-            lines.append(f"{own_name},1,{self.self_ap_rssi},0")
-        return prompt + [CarveraFrame(PTYPE_LOAD_INFO, "\n".join(lines).encode())] + (self._finish() if send_eof else [])
+        status_line = "正在扫描WiFi网".encode() + b"\xe7"
+        return prompt + [CarveraFrame(PTYPE_LOAD_INFO, status_line + b"\n" + "\n".join(lines).encode())] + (self._finish() if send_eof else [])
 
     # ---------- 文件传输（固件 Player.cpp：0xB1 MD5 ↔ 0xB2 摘要握手，数据帧序号从 1 开始） ----------
 

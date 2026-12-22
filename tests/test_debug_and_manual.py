@@ -271,10 +271,10 @@ def test_manual_control_keeps_device_state(admin: TestClient) -> None:
         "/api/manual/carvera/execute", json={"operation": operation, "params": params or {}}
     )
     assert execute("status").json()["result"]["state"] == "Idle"
-    assert execute("jog", {"axis": "X", "distance": 3}).status_code == 200
-    # 常驻连接：上一条 jog 的状态在下次查询中保持
+    assert execute("jog", {"axis": "X", "distance": -3}).status_code == 200
+    # 常驻连接：上一条 jog 的状态在下次查询中保持（软限位内自由移动）
     status = execute("status").json()["result"]
-    assert status["mpos"][0] == 2.0  # 初始 -1.0 + 3
+    assert status["mpos"][0] == -4.0  # 初始 -1.0 - 3
     assert execute("change_tool", {"tool": 4}).status_code == 200
     assert execute("status").json()["result"]["tool"]["number"] == 4
     bad = execute("fly")
@@ -291,6 +291,10 @@ def test_carvera_device_files_endpoint(admin: TestClient) -> None:
     entries = {entry["path"]: entry for entry in files.json()["entries"]}
     assert "/sd/gcodes/demo.nc" in entries
     assert entries["/sd/gcodes/demo.nc"]["directory"] is False
+    root = admin.get("/api/protocols/carvera/files", params={"path": "/sd"})
+    assert root.status_code == 200, root.text
+    dir_entries = [entry for entry in root.json()["entries"] if entry["directory"]]
+    assert dir_entries and all(entry["path"].endswith("/") for entry in dir_entries)
     missing = admin.get("/api/protocols/carvera/files", params={"path": "/sd/nowhere"})
     assert missing.status_code == 422
     outside = admin.get("/api/protocols/carvera/files", params={"path": "/etc"})

@@ -296,7 +296,7 @@ const filteredGroups = computed<ScriptGroup[]>(() => {
     .filter((group) => group.scripts.length || (statusFilter.value === "all" && (group.code.toLowerCase().includes(keyword) || group.name.toLowerCase().includes(keyword))));
 });
 
-/** 展开的组：默认只展开当前草稿所在组；搜索时全部展开。 */
+/** 展开的组：默认只展开当前草稿所在组（手风琴，一次一组，层级一眼看清）；搜索时全部展开。 */
 const expandedGroups = ref<Set<string>>(new Set());
 
 function isExpanded(group: ScriptGroup): boolean {
@@ -305,17 +305,19 @@ function isExpanded(group: ScriptGroup): boolean {
 }
 
 function toggleGroup(group: ScriptGroup) {
-  const next = new Set(expandedGroups.value);
-  if (next.has(group.code)) next.delete(group.code);
-  else next.add(group.code);
-  expandedGroups.value = next;
+  // 手风琴：展开一组就收起其它组，侧栏始终只显示一棵展开的产品子树
+  if (expandedGroups.value.has(group.code)) {
+    expandedGroups.value = new Set();
+  } else {
+    expandedGroups.value = new Set([group.code]);
+  }
 }
 
 function expandDraftGroup() {
   if (!draft.value) return;
   const code = draft.value.product_model || "";
   if (!expandedGroups.value.has(code)) {
-    expandedGroups.value = new Set([...expandedGroups.value, code]);
+    expandedGroups.value = new Set([code]);
   }
 }
 
@@ -720,8 +722,15 @@ const scriptMenuId = ref<number | null>(null);
 function toggleScriptMenu(scriptId: number) {
   scriptMenuId.value = scriptMenuId.value === scriptId ? null : scriptId;
 }
+/** 「流程设置」浮层（产品 / 工站 / 复测 / 全局询问）：元信息收进浮层，头栏只留一个入口。 */
+const settingsOpen = ref(false);
+function toggleSettings() {
+  if (readonly.value) return;
+  settingsOpen.value = !settingsOpen.value;
+}
 function closeFloatingMenus() {
   scriptMenuId.value = null;
+  settingsOpen.value = false;
 }
 
 const exportingExcel = ref(false);
@@ -1078,43 +1087,47 @@ function onSaveShortcut(event: KeyboardEvent) {
             </div>
           </div>
           <div class="editor-meta">
-            <label class="meta-field">
-              <span>产品</span>
-              <select :value="draft.product_model || ''" aria-label="产品型号" @change="onMetaInput('product_model', $event)">
-                <option v-for="option in productOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-              </select>
-            </label>
-            <label class="meta-field">
-              <span>工站</span>
-              <select :value="draft.station_code || ''" aria-label="绑定工站" @change="onMetaInput('station_code', $event)">
-                <option v-for="option in stationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-              </select>
-            </label>
-            <label class="meta-field">
-              <span>失败复测上限</span>
-              <input
-                type="number"
-                min="0"
-                max="20"
-                step="1"
-                placeholder="跟随工位策略"
-                aria-label="失败复测上限"
-                :value="draft.max_retests ?? ''"
-                @input="onMetaInput('max_retests', $event)"
-              >
-            </label>
-            <label class="meta-check" :title="`一键设置本流程全部测试项（含条件/并行/循环与子任务内测试项，共 ${retryAskState.total} 项）失败后是否弹窗询问操作员重测`">
-              <input
-                ref="retryAllCheckbox"
-                type="checkbox"
-                :checked="allRetryAsk"
-                :disabled="retryAskState.total === 0 || readonly"
-                @change="toggleAllRetryAsk"
-              >
-              <span>全部项询问复测</span>
-              <small v-if="retryAskState.total">{{ allRetryAsk ? retryAskState.total : partialRetryAsk ? `${retryAskState.enabled}/${retryAskState.total}` : "" }}</small>
-            </label>
-            <span class="meta-sp" />
+            <div v-if="!readonly" class="settings-anchor">
+              <button class="editor-tool-btn framed" type="button" title="产品 / 工站 / 失败复测上限 / 全部项询问复测" @click.stop="toggleSettings">⚙ 流程设置<small v-if="draft.product_model" class="settings-sum">{{ draft.product_model }}</small></button>
+              <div v-if="settingsOpen" class="editor-settings-pop" @click.stop>
+                <label class="field">
+                  <span>产品</span>
+                  <select :value="draft.product_model || ''" aria-label="产品型号" @change="onMetaInput('product_model', $event)">
+                    <option v-for="option in productOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>工站</span>
+                  <select :value="draft.station_code || ''" aria-label="绑定工站" @change="onMetaInput('station_code', $event)">
+                    <option v-for="option in stationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>失败复测上限</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="20"
+                    step="1"
+                    placeholder="跟随工位策略"
+                    aria-label="失败复测上限"
+                    :value="draft.max_retests ?? ''"
+                    @input="onMetaInput('max_retests', $event)"
+                  >
+                </label>
+                <label class="meta-check" :title="`一键设置本流程全部测试项（含条件/并行/循环与子任务内测试项，共 ${retryAskState.total} 项）失败后是否弹窗询问操作员重测`">
+                  <input
+                    ref="retryAllCheckbox"
+                    type="checkbox"
+                    :checked="allRetryAsk"
+                    :disabled="retryAskState.total === 0"
+                    @change="toggleAllRetryAsk"
+                  >
+                  <span>全部项询问复测</span>
+                  <small v-if="retryAskState.total">{{ allRetryAsk ? retryAskState.total : partialRetryAsk ? `${retryAskState.enabled}/${retryAskState.total}` : "" }}</small>
+                </label>
+              </div>
+            </div>
             <button
               v-if="mode === 'timeline'"
               type="button"
@@ -1125,6 +1138,7 @@ function onSaveShortcut(event: KeyboardEvent) {
               :title="simpleMode ? '当前简易模式：隐藏 ID 与未改动的高级项，点击切换专家模式' : '当前专家模式：显示全部字段，点击切换简易模式'"
               @click="setSimpleMode(!simpleMode)"
             ><i /><span>{{ simpleMode ? "简易模式" : "专家模式" }}</span></button>
+            <span class="meta-sp" />
             <div class="mode-switch" role="group" aria-label="编辑模式">
               <button :class="{ active: mode === 'list' }" title="步骤列表：v1 逐条编辑测试项；v2 列出顶层节点，控制节点请到大纲或流程图编辑" @click="pickMode('list')">列表</button>
               <button :class="{ active: mode === 'outline' }" title="大纲：一行一个节点，控制流（条件/并行/循环/子任务）结构一目了然" @click="pickMode('outline')">大纲</button>
@@ -1175,6 +1189,7 @@ function onSaveShortcut(event: KeyboardEvent) {
                 <div class="script-group-head">
                   <button type="button" class="script-group-summary" @click="toggleGroup(group)">
                     <span class="script-group-chevron" :class="{ open: isExpanded(group) }">▸</span>
+                    <span class="script-group-glyph">▤</span>
                     <span class="script-group-code">{{ group.code || "未关联产品" }}</span>
                     <small v-if="group.name">{{ group.name }}</small>
                     <span class="count-badge">{{ group.scripts.length }}</span>
@@ -1300,21 +1315,24 @@ function onSaveShortcut(event: KeyboardEvent) {
 .library-filter button { flex: 1; padding: 3px 0; border-radius: 5px; color: var(--text-3); font-size: 11px; transition: background .12s, color .12s; }
 .library-filter button.active { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .18); }
 
-/* 列表：无边框条目，名称占满整行；操作收进「⋯」菜单 */
-.script-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 6px 12px; }
-.script-group { margin-bottom: 4px; }
-.script-group-head { display: flex; align-items: center; gap: 2px; padding-right: 2px; }
-.script-group-summary { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; padding: 7px 6px; border-radius: 7px; text-align: left; font-size: 12.5px; }
+/* 列表：产品组（粘性组头）→ 树形引导线 → 流程条目，两级层级一眼可辨 */
+.script-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 6px 12px; }
+.script-group { margin-bottom: 2px; }
+/* 粘性组头：滚动子项时父产品始终可见；实底背景盖住穿过的条目 */
+.script-group-head { position: sticky; top: 0; z-index: 6; display: flex; align-items: center; gap: 2px; margin: 0 -6px; padding: 7px 4px 6px 2px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.script-group-summary { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; padding: 4px 5px; border-radius: 7px; text-align: left; font-size: 12px; }
 .script-group-summary:hover { background: var(--surface-2); }
-.script-group-chevron { color: var(--text-3); font-size: 10px; transition: transform .12s; }
+.script-group-glyph { flex: none; color: var(--text-4); font-size: 11px; }
+.script-group-chevron { flex: none; color: var(--text-3); font-size: 10px; transition: transform .12s; }
 .script-group-chevron.open { transform: rotate(90deg); }
-.script-group-code { font-weight: 700; font-family: var(--mono); font-size: 12px; }
-.script-group-summary small { flex: 1; color: var(--text-3); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.script-group-code { flex: none; font-weight: 700; font-family: var(--mono); font-size: 11.5px; color: var(--text-2); letter-spacing: .02em; }
+.script-group-summary small { flex: 1; color: var(--text-4); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .script-group-add { flex: none; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: none; border-radius: 5px; background: transparent; color: var(--text-3); font-size: 14px; visibility: hidden; }
 .script-group-head:hover .script-group-add { visibility: visible; }
 .script-group-add:hover { background: var(--primary-soft); color: var(--primary-strong); }
 
-.script-group-items { padding: 1px 0 5px 10px; }
+/* 树形引导线：子项通过左侧竖线挂在组干上，缩进体现从属 */
+.script-group-items { margin: 2px 0 8px 9px; padding-left: 6px; border-left: 1px solid var(--border); }
 .script-list-item { position: relative; display: flex; align-items: center; gap: 4px; width: 100%; margin-bottom: 1px; padding: 7px 6px 7px 9px; border: none; border-radius: 7px; background: transparent; cursor: pointer; transition: background .12s; }
 .script-list-item:hover { background: var(--surface-2); }
 .script-list-item.active { background: var(--primary-soft); }
@@ -1355,14 +1373,15 @@ function onSaveShortcut(event: KeyboardEvent) {
 .head-actions .btn kbd { margin-left: 6px; opacity: .75; font-size: 9.5px; }
 .btn-attention { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 30%, transparent); }
 
-/* 元信息行：产品 / 工站 / 失败复测上限 / 全部项询问复测 + 简易专家开关 + 模式切换 */
-.editor-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; padding: 8px 14px; border-top: 1px solid var(--border); background: var(--surface-2); }
-.meta-field { display: inline-flex; align-items: center; gap: 5px; color: var(--text-3); font-size: 11px; white-space: nowrap; }
-.meta-field select { max-width: 190px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; }
-.meta-field select:focus { border-color: var(--primary); outline: none; }
-.meta-field input { width: 86px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
-.meta-field input:focus { border-color: var(--primary); outline: none; }
-.meta-field input::placeholder { color: var(--text-4); }
+/* 视图条：流程设置（浮层）+ 简易专家开关 + 模式切换；元信息字段收进浮层，头栏不再拥挤 */
+.editor-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; padding: 7px 14px; border-top: 1px solid var(--border); background: var(--surface-2); }
+.settings-anchor { position: relative; }
+.editor-tool-btn.framed { display: inline-flex; align-items: center; gap: 7px; padding: 4px 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); }
+.editor-tool-btn.framed:hover:not(:disabled) { border-color: var(--primary-border); background: var(--surface-3); }
+.settings-sum { max-width: 110px; padding: 1px 7px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 10px; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.editor-settings-pop { position: absolute; top: calc(100% + 7px); left: 0; z-index: 70; display: grid; gap: 11px; width: 268px; padding: 13px 14px 12px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow); }
+.editor-settings-pop .field > span { color: var(--text-3); font-size: 11px; }
+.editor-settings-pop .field select, .editor-settings-pop .field input { height: 30px; padding: 0 8px; font-size: 12.5px; background: var(--surface-2); }
 .meta-sp { flex: 1; }
 .ed-switch { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px 3px 4px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-3); font-size: 11px; font-weight: 600; }
 .ed-switch i { position: relative; width: 26px; height: 14px; border-radius: 999px; background: var(--surface-3); border: 1px solid var(--border-strong); transition: background .15s, border-color .15s; }
@@ -1380,7 +1399,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 .editor-tool-btn.accent { color: var(--primary-strong); }
 .editor-tool-btn.accent:hover:not(:disabled) { background: var(--primary-soft); }
 
-.meta-check { display: inline-flex; align-items: center; gap: 5px; color: var(--text-3); font-size: 11px; cursor: pointer; white-space: nowrap; }
+.meta-check { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; cursor: pointer; white-space: nowrap; }
 .meta-check input { width: 14px; height: 14px; margin: 0; accent-color: var(--primary); }
 .meta-check small { color: var(--text-3); font-size: 10.5px; font-variant-numeric: tabular-nums; }
 
@@ -1441,8 +1460,8 @@ function onSaveShortcut(event: KeyboardEvent) {
 }
 @media (max-width: 760px) {
   .editor-head-row { padding: 10px 12px; }
-  .editor-meta { padding: 8px 12px; }
-  .meta-field select { max-width: 150px; }
+  .editor-meta { padding: 7px 12px; }
+  .editor-settings-pop { left: auto; right: 0; width: min(268px, calc(100vw - 40px)); }
   .validation-area { padding: 8px 12px 0; }
   .editor-body { padding: 10px 10px 12px; }
 }

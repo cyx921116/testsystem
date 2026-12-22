@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import testsystem.app as app_module
+import testsystem.protocols as protocol_module
 from testsystem.carvera import (
     PTYPE_CTRL_MULTI,
     PTYPE_NORMAL_INFO,
@@ -33,6 +34,7 @@ from testsystem.carvera import (
 )
 from testsystem.protocols import CarveraProtocol, ProtocolError, create_protocol, protocol_catalog
 from testsystem.database import Database
+from testsystem.hostwifi import HostWifiError
 
 STATUS_EXAMPLE = (
     "<Idle|MPos:-1.0000,-1.0000,-1.0000,0.0000,0.0000"
@@ -288,8 +290,9 @@ def test_file_download_upload_roundtrip(device: CarveraProtocol, tmp_path) -> No
 
 def test_wifi_and_directory_operations(device: CarveraProtocol) -> None:
     ssids = device.execute("wifi_scan", {})
-    # 扫描结果含设备自身 SoftAP（名称 = wifi.machine_name，与 ESP32 AP+STA 真机行为一致）
-    assert [item["ssid"] for item in ssids] == ["MakeraOffice_2L", "OUCK", "Makera_A1S_01001"]
+    # 固件在列表最前面先回一行扫描状态（按 SSID 长度截断成残缺 UTF-8），后面才是热点行；
+    # 设备扫不到自己的热点（ESP32 的 STA 收不到自己 SoftAP 的 beacon，A1S v0.0.13 真机实测，仿真器同此语义）
+    assert [item["ssid"] for item in ssids] == ["正在扫描WiFi网\ufffd", "MakeraOffice_2L", "OUCK"]
     connected = device.execute("wifi_connect", {"ssid": "OUCK", "password": "88888888"})
     assert connected["ip"] == "192.168.4.100"
     # 连接失败：原因在 0x83 信息行里，0x85 只表示失败
@@ -301,24 +304,118 @@ def test_wifi_and_directory_operations(device: CarveraProtocol) -> None:
     assert device.execute("remove", {"path": "/sd/gcodes/d2.nc"}) == "OK"
 
 
-def test_wifi_ap_info_finds_own_ap(device: CarveraProtocol) -> None:
-    """wifi_ap_info：在扫描结果里按名称找热点并返回信号强度；改名后跟着新名字。"""
-    info = device.execute("wifi_ap_info", {"ssid": "Makera_A1S_01001"})
-    assert info["found"] is True and info["ssid"] == "Makera_A1S_01001"
-    assert isinstance(info["rssi"], int) and info["rssi"] < 0
+def test_wifi_ap_info_cannot_see_own_ap(device: CarveraProtocol) -> None:
+    """wifi_ap_info：设备自己的 wlan -e 扫不到自己的热点（与真机一致）；别的热点按名称找得到。"""
+    own = device.execute("wifi_ap_info", {"ssid": "Makera_A1S_01001"})
+    assert own["found"] is False and own["scan_count"] == 2
+    other = device.execute("wifi_ap_info", {"ssid": "OUCK"})
+    assert other["found"] is True and other["rssi"] == -70 and other["auth"] is True
     # 找不到：不抛错，found=False 且 message 带扫到的热点名
     missing = device.execute("wifi_ap_info", {"ssid": "NoSuchAp"})
     assert missing["found"] is False and "MakeraOffice_2L" in missing["message"]
-    # config-set 改机器名后，自身热点按新名字出现在扫描里
+
+
+def test_host_wifi_ap_info_simulated(device: CarveraProtocol) -> None:
+    """host_wifi_ap_info（仿真）：电脑侧扫描能看到机器自己的热点，改名后跟着新名字；找不到不抛错。"""
+    info = device.execute("host_wifi_ap_info", {"ssid": "Makera_A1S_01001"})
+    assert info["found"] is True and info["rssi"] == -42 and info["rssi_estimated"] is False
+    assert info["signal_pct"] == 100 and info["band"] == "2.4G" and info["auth"] == "OPEN"
+    assert info["bssid"] and "电脑扫描找到热点" in info["message"] and "Makera_A1S_01001" in info["message"]
+    # 设备 wifi_list 里的别的热点也看得到
+    other = device.execute("host_wifi_ap_info", {"ssid": "OUCK"})
+    assert other["found"] is True and other["rssi"] == -70 and other["auth"] == "RSN"
+    missing = device.execute("host_wifi_ap_info", {"ssid": "NoSuchAp"})
+    assert missing["found"] is False and missing["rssi"] is None and "MakeraOffice_2L" in missing["message"]
+    # config-set 改机器名后，电脑扫到的机器热点按新名字出现
     device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera-A1SATC-123456"})
-    renamed = device.execute("wifi_ap_info", {"ssid": "Makera-A1SATC-123456"})
-    assert renamed["found"] is True and renamed["rssi"] < 0
+    renamed = device.execute("host_wifi_ap_info", {"ssid": "Makera-A1SATC-123456"})
+    assert renamed["found"] is True and renamed["rssi"] == -42
+    assert device.execute("host_wifi_ap_info", {"ssid": "Makera_A1S_01001"})["found"] is False
+
+
+def test_host_wifi_ap_info_real_transport(device: CarveraProtocol, monkeypatch) -> None:
+    """真机传输下 host_wifi_ap_info 走真实电脑侧扫描：找不到返回 found=False；扫描做不了报成 ProtocolError。
+
+    直接调 _host_wifi_ap_info：execute 会按改过的 transport 重连 TCP，这里只测电脑侧扫描这条分支。
+    """
+    monkeypatch.setitem(device.config, "transport", "tcp")
+    monkeypatch.setattr(protocol_module, "find_network", lambda ssid, timeout_ms: (None, []))
+    missing = device._host_wifi_ap_info({"ssid": "Makera-A1SATC-0100017"}, 15000)
+    assert missing["found"] is False and missing["rssi"] is None and "没有热点" in missing["message"]
+
+    def no_adapter(ssid: str, timeout_ms: int) -> None:
+        raise HostWifiError("没有可用的无线网卡接口")
+
+    monkeypatch.setattr(protocol_module, "find_network", no_adapter)
+    with pytest.raises(ProtocolError, match="电脑侧 WiFi 扫描失败.*无线网卡"):
+        device._host_wifi_ap_info({"ssid": "Makera-A1SATC-0100017"}, 15000)
+    # ssid 引用的变量未定义（null）：按缺失报错，不拿 "None" 去扫
+    with pytest.raises(ProtocolError, match="ssid.*null"):
+        device._host_wifi_ap_info({"ssid": None}, 15000)
+
+
+def test_wifi_ap_info_null_param_is_not_literal_none(device: CarveraProtocol) -> None:
+    """ssid 取到 null（${变量} 未定义，如单步调试只跑本项）按缺失报错：不能拿着热点名 "None" 去找。"""
+    with pytest.raises(ProtocolError, match="ssid.*null"):
+        device.execute("wifi_ap_info", {"ssid": None})
+
+
+def test_wifi_ap_info_skips_firmware_status_line(device: CarveraProtocol, monkeypatch) -> None:
+    """固件在列表最前面先回一行扫描状态（真机「正在扫描WiFi网…」）：不算热点、不进 message。"""
+    monkeypatch.setattr(
+        device, "request",
+        lambda *args, **kwargs: [
+            "正在扫描WiFi网\x8d", "MakerA_Test,1,-40,1", "CARVERA_WIFI_015702,0,-59,0",
+        ],
+    )
+    missing = device.execute("wifi_ap_info", {"ssid": "Makera-A1SATC-0100017"})
+    assert missing["found"] is False and missing["scan_count"] == 2
+    assert "正在扫描" not in missing["message"] and "MakerA_Test" in missing["message"]
+    # 没装 WiFi 模块的板子只回一行文字：一个热点行都没有时把固件原话带出来
+    monkeypatch.setattr(device, "request", lambda *args, **kwargs: ["No wlan detected"])
+    empty = device.execute("wifi_ap_info", {"ssid": "Makera-A1SATC-0100017"})
+    assert empty["scan_count"] == 0 and "No wlan detected" in empty["message"]
 
 
 def test_switch_transport_sim_is_noop(device: CarveraProtocol) -> None:
     """仿真传输没有真实链路可切：switch_transport 记录参数并放行，流程后续项能继续跑。"""
     result = device.execute("switch_transport", {"transport": "tcp"})
     assert result["transport"] == "tcp" and "仿真" in result["message"]
+
+
+def test_switch_transport_match_name_and_fallback(monkeypatch) -> None:
+    """switch_transport 按机器名精确匹配广播设备：匹配不到退回配置地址，绝不连到别的机器。"""
+    from types import SimpleNamespace
+
+    from testsystem import protocols as protocols_module
+
+    def make_device() -> CarveraProtocol:
+        device = CarveraProtocol({"transport": "tcp", "host": "10.9.9.9", "tcp_port": 2222, "timeout_ms": 2000})
+        monkeypatch.setattr(device, "connect", lambda: None)
+        monkeypatch.setattr(device, "request", lambda *args, **kwargs: {"state": "Idle"})
+        monkeypatch.setattr(device, "_io", SimpleNamespace(close=lambda: None), raising=False)
+        device.connected = True
+        return device
+
+    others = [{"name": "Makera-A1SATC-111111", "ip": "10.0.0.8", "port": 2222, "busy": False}]
+    ours = {"name": "Makera-A1SATC-123456", "ip": "192.168.4.1", "port": 2222, "busy": False}
+    with_name = lambda *args, **kwargs: others + [ours]  # noqa: E731
+    without_ours = lambda *args, **kwargs: others  # noqa: E731
+
+    # 广播里有同名的本机 → 用广播地址（即使配置里是别的地址）
+    monkeypatch.setattr(protocols_module, "discover_carvera_devices", with_name)
+    result = make_device().execute("switch_transport", {"match_name": "Makera-A1SATC-123456"})
+    assert result["host"] == "192.168.4.1"
+
+    # 广播里没有本机（比如电脑没连机器热点、只听到工厂网其它机器）→ 退回配置地址，不连别家
+    monkeypatch.setattr(protocols_module, "discover_carvera_devices", without_ours)
+    result = make_device().execute("switch_transport", {"match_name": "Makera-A1SATC-123456"})
+    assert result["host"] == "10.9.9.9"
+
+    # 不给 match_name 且发现多台 → 报错要求明确 host（不猜）
+    monkeypatch.setattr(protocols_module, "discover_carvera_devices", with_name)
+    with pytest.raises(ProtocolError, match="多台设备"):
+        make_device().execute("switch_transport", {})
 
 
 def test_test_connection_reports_machine_state(device: CarveraProtocol) -> None:
@@ -639,10 +736,18 @@ def test_execute_unlock_and_reset(device: CarveraProtocol) -> None:
 def test_execute_motion_and_origin_operations(device: CarveraProtocol) -> None:
     assert device.execute("set_work_position", {"axis": "X", "value": 0}) == "ok"  # G10L20P0X0.0
     assert device.execute("status", {})["wpos"][0] == 0.0
+    # 点动受软限位约束：归零位在行程上限（机床坐标为负），从 -1.0 再向 +X 越界会被夹紧回 0
     assert device.execute("jog", {"axis": "X", "distance": 5.5}) == "ok"  # G91G0X5.5
     status = device.execute("status", {})
-    assert status["mpos"][0] == 4.5  # 初始 -1.0 + 5.5
-    assert status["wpos"][0] == 5.5
+    assert status["mpos"][0] == 0.0  # 初始 -1.0 + 5.5 = 4.5，超出行程上限夹紧到 0
+    assert device.execute("jog", {"axis": "X", "distance": -20}) == "ok"  # 行程域内自由移动
+    assert device.execute("status", {})["mpos"][0] == -20.0
+    assert device.execute("jog", {"axis": "X", "distance": -500}) == "ok"  # 超出 -302 下限夹紧
+    assert device.execute("status", {})["mpos"][0] == -302.0
+    assert device.execute("jog", {"axis": "X", "distance": 5.5}) == "ok"
+    status = device.execute("status", {})
+    assert status["mpos"][0] == -296.5
+    assert status["wpos"][0] == -509.0  # 工作坐标随原始增量偏移（0+5.5-20-500+5.5，不另设限）
     assert device.execute("set_work_origin", {"x": 10, "y": 20}) == "ok"  # G10L2P0X10Y20
     status = device.execute("status", {})
     assert status["wpos"][0] == 10 and status["wpos"][1] == 20
@@ -798,9 +903,9 @@ def test_execute_move_waits_for_relative_position(device: CarveraProtocol) -> No
     """move 先读初始机械坐标再发相对移动，等到状态 Idle 且坐标到达目标才返回。"""
     status = device.execute(
         "move",
-        {"axis": "X", "distance": 10, "feed": 300, "timeout_ms": 1000, "poll_ms": 20, "tolerance": 0.2},
+        {"axis": "X", "distance": -10, "feed": 300, "timeout_ms": 1000, "poll_ms": 20, "tolerance": 0.2},
     )
-    assert status["mpos"][0] == pytest.approx(9.0)  # 初始 -1.0 + 10
+    assert status["mpos"][0] == pytest.approx(-11.0)  # 初始 -1.0 - 10（行程域内自由移动）
     status = device.execute("move", {"axis": "Z", "distance": -5, "timeout_ms": 1000, "poll_ms": 20})
     assert status["mpos"][2] == pytest.approx(-6.0)  # G0（无进给）
     with pytest.raises(ProtocolError, match="不能为 0"):

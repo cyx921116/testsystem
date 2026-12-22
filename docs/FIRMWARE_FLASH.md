@@ -179,21 +179,21 @@ esptool 4.x 库封装（锁 4.x，5.x 改了库 API）：`detect_chip` 自动识
 
 ### 5.4 `PyOCDFlasher`（SWD 调试器，覆盖 STM32 / LPC1768 等）
 
-pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可；STM32F1、LPC1768 等常见芯片内置支持（无需 CMSIS Pack），其它型号给 `pack` 配 .pack 文件。流程：选探针 → `FileProgrammer` 擦除+编程（按需擦除，`chip_erase=auto` 自动选最快）→ 复位。配置：
+pyOCD 通用后端：CMSIS-DAP（DAPLink）、ST-Link、J-Link 等探针均可。器件支持分两层：pyOCD 内置少量常见型号（STM32F1/F4/F7/H7、LPC1768 等，无需 CMSIS Pack），其余型号靠厂商 CMSIS DFP——**`vendor/cmsis_pack/` 随包分发了 STM32G4 器件包**（`Keil.STM32G4xx_DFP.2.2.0.pack`，覆盖 STM32G431VBTx 等全系，Windows 发布包携带），通道 `pack` 还可填别的 .pack 文件或放 .pack 的目录；器件解析不联网、不依赖 pyOCD 的在线器件索引。`target` 填厂商器件名即可（大小写不敏感，如 `STM32G431VBTx`；**别填 `STM32` 这种系列名**）。认不出时先给出名称相近的可用器件再报错，不碰硬件。流程：选探针 → `FileProgrammer` 擦除+编程（按需擦除，`chip_erase=auto` 自动选最快）→ 回读校验 → 复位。配置：
 
 | 配置 | 含义 |
 | --- | --- |
-| `target` | 器件名（必填），如 `stm32f103rc`、`lpc1768`；pyocd `list` 可查 |
+| `target` | 器件名（必填），如 `STM32G431VBTx`、`stm32f103rc`、`lpc1768`（大小写不敏感） |
 | `probe_serial` | 探针序列号（多个探针时选一个） |
 | `frequency` | SWD 频率 Hz（默认 4000000） |
 | `base_address` | `.bin` 固件的烧录基地址（默认 Flash 起始）；`.hex/.elf` 按文件内地址烧录，不支持该参数 |
-| `pack` | CMSIS Pack 路径（可选） |
+| `pack` | CMSIS Pack 路径（可选）：.pack 文件或放 .pack 的目录；留空自动用 `vendor/cmsis_pack/` 随包器件包 |
 | `chip_erase` | `auto` / `sector` / `chip` |
 | `connect_mode` | 探针连接方式：`halt`（默认，直接 halt）或 `under_reset`（连接期间持续复位，适合跑飞/低功耗的板子） |
 | `smart_flash` | pyOCD smart Flash 自动决策（默认开）：让 pyOCD 自行决定是否擦/编程某扇区；关闭则严格按请求整段写入 |
 | `timeout_ms` | 连接+擦除+编程+回读校验+复位总超时，默认 180000；显式填写时原样生效 |
 
-注意：pyOCD 的编程器写完**不做回读校验**（其 FlashLoader 校验仍是 TODO），本后端在 `verify=True` 时自己按块 `read_memory_block8` 回读比对；`.hex/.elf` 固件按格式自带地址、无法简单回读，会明确标记未校验。多个 SWD 后端/流程同时用一台探针时经 `pyocd:<serial>` 资源标识互斥。
+注意：pyOCD 的编程器写完**不做回读校验**（其 FlashLoader 校验仍是 TODO），本后端在 `verify=True` 时自己按 1KB 块 `read_memory_block8` 回读比对——`.bin` 从基地址起整段，**`.hex/.elf` 按文件里各数据段的地址逐一比对**（跳过落在目标映射之外的数据段，口径与 pyOCD FileProgrammer 一致；`details.verified_bytes` 记实际校验字节数），`.hex/.elf` 不再标「未校验」。运行期报错（如 `Target not detected`）在一行摘要后补现场处置提示（查供电/SWD 接线/调低频率/探针驱动）。多个 SWD 后端/流程同时用一台探针时经 `pyocd:<serial>` 资源标识互斥。
 
 ### 5.5 `FlashMagicFlasher`（NXP LPC 系列，LPC1768 等——真机验证）
 
@@ -407,7 +407,7 @@ SmartRFProgConsole.exe S EPV F="<固件.hex>"
 6. **API**：`/api/firmware`（清单/按路径登记/校验/激活版本）、`/api/firmware/upload`（浏览器文件上传登记，可带 `component` 部件）、`/api/firmware/components`（部件名单 CRUD）、`/api/flashers`（后端目录）、`/api/flasher/profiles`（通道配置）、`/api/flasher/config`（默认通道视图，兼容旧接口）、`/api/flasher/test`（连接测试）、`/api/serial-ports`（串口枚举）、`/api/flash-bench`（烧录台工作台状态：行参数 + 任务级选项 + `row_job_ids`）、`/api/flash-jobs`（烧录台任务：每行可传 `profile` 或 `backend` + `config`，后者用于行内手动烧录并把串口随任务保存；`options` 为任务级烧录选项）、`/api/flash-records*`（追溯记录查询/导出 CSV/日志下载），都需要“固件烧录”功能权限（管理员和默认配置下的工程师；串口枚举另对通讯配置/手动控制开放）。字段与错误码见[接口参考](API.md)。
 7. **MES**：如需上报烧录事件，复用现有 MES 报文映射，`${report.flash_records}` 等字段可进入映射上下文。
 8. **Hub 上行（接入主数据服务端时的三条路径）**：烧录结果原样上行，`details_json` 原样透传（厂商工具**日志文件不上传**，留在终端 `data/logs/flash/`）——① 运行内的 `flash_records` 随运行包上行；② 烧录台手动任务（不关联运行）的记录单独走 `flash.batch` 消息；③ 烧录台任务本身每次状态变化（提交/开始/结束/取消）都同步一份**任务快照**（排队耗时 = `details.started_at` − 提交时间）。任务级 `options` 只在终端本地生效，不上行。
-9. **打包**：`esptool`、`pyocd` 进入 hardware 可选依赖；PyInstaller spec 按 `esptool.targets`、`pyocd.probe`、`pyocd.target.builtin` 子模块收齐运行时动态加载的芯片/探针实现；峰岹 ForgeWriter 工具整目录放在仓库 `vendor/forge_writer/`，构建脚本把它拷进 Windows 发布包的 `testsystem/vendor/forge_writer/`（烧录通道 tool_path 留空即用自带的，Linux 包不带该工具）。
+9. **打包**：`esptool`、`pyocd` 进入 hardware 可选依赖；PyInstaller spec 按 `esptool.targets`、`pyocd.probe`、`pyocd.target.builtin`、`pyocd.target.pack`、`pyocd.target.family` 子模块收齐运行时动态加载的芯片/探针实现；峰岹 ForgeWriter、Flash Magic、TI SmartRF 和 pyOCD 的 CMSIS 器件包（`vendor/cmsis_pack/*.pack`，如 STM32G4）整目录放在仓库 `vendor/`，构建脚本把它们拷进 Windows 发布包的 `testsystem/vendor/`（烧录通道 tool_path 留空即用自带的，Linux 包不带这些工具）。
 
 ## 9. 外部依赖一览（部署工位要装什么）
 
@@ -415,14 +415,14 @@ SmartRFProgConsole.exe S EPV F="<固件.hex>"
 | --- | --- | --- | --- |
 | LPC1768 等 NXP LPC（串口 ISP） | Flash Magic 命令行（fm.exe） | ✔ 工具整目录随 Windows 发布包（`vendor/flash_magic/`，免安装绿色版） | 无；一条 USB 转串口线（DTR/RTS 自动进 ISP，或手动按 ISP 键复位） |
 | ESP32-S3 等 | esptool 库 | ✔ 已打进程序（hardware 依赖 + PyInstaller 收齐 targets） | 无；USB 转串口线（DTR/RTS 自动下载电路，或手动进 boot） |
-| STM32 / LPC1768（SWD） | pyOCD 库 | ✔ 已打进程序；**ST-Link 驱动安装器随包**（`vendor/st_link/`，ST-LINK Utility 4.6.0 安装器含 USB 驱动） | CMSIS-DAP/DAPLink 一般免驱（HID）；ST-Link 工位双击 `vendor/st_link/` 里的 setup 装一次；目标型号不在 pyOCD 内置列表时另下载厂商 CMSIS .pack 配到通道 `pack` 参数 |
+| STM32 / LPC1768（SWD） | pyOCD 库 + CMSIS 器件包 | ✔ 已打进程序；**ST-Link 驱动安装器随包**（`vendor/st_link/`，ST-LINK Utility 4.6.0 安装器含 USB 驱动）；**STM32G4 器件包随包**（`vendor/cmsis_pack/Keil.STM32G4xx_DFP.2.2.0.pack`，不用联网） | CMSIS-DAP/DAPLink 一般免驱（HID）；ST-Link 工位双击 `vendor/st_link/` 里的 setup 装一次；烧 STM32G431VBTx 等 STM32G4 型号直接填器件名即可；其它未内置型号把厂商 .pack 放到 `vendor/cmsis_pack/` 或配到通道 `pack` 参数 |
 | J-Link（后端 jlink） | pylink-square（已打包）+ SEGGER 软件 | ✔ **安装器随包**（`vendor/jlink/JLink_Windows_*.exe`） | 工位双击安装器装一次（默认选项即可，含 J-Link USB 驱动）；pylink 自动找到安装目录里的 DLL。量产校验/解锁尚未封装（见 §5.6 TODO），SWD 烧录优先用 pyocd |
 | CC2530（cc2530 专用后端） | TI SmartRF Flash Programmer（v1.13.10，项目自带） | ✔ **工具目录随包**（`vendor/cc_tool/smartrf_flash_programmer/`，含 `bin/SmartRFProgConsole.exe` 与 DLL） | 烧录不用安装、通道 `tool_path` 留空即用自带工具；CC Debugger 的 USB 驱动首次部署时跑一次同目录的 `Setup_SmartRF_Flash_Programmer*.exe`（也可保留已装的 TI 目录，`tool_path` 指向它）。TI 许可限公司内部部署使用、不得对外再分发 |
 | 峰岹 FU68xx（ForgeWriter） | `FTMcuForgeWriter.exe` | ✔ 工具整目录随 Windows 发布包（`vendor/forge_writer/`） | 工位要启用 **.NET Framework 3.5+**（Win10/11：控制面板 → 程序 → 启用或关闭 Windows 功能）；MCU USB Debug Adapter 免驱（USB 大容量存储类） |
 
 共同前提：hardware 可选依赖（pyserial 等）已在发布包里，源码运行时 `uv sync --extra hardware` 装齐。
 J-Link / ST-Link 安装器的源文件在仓库 `vendor/jlink/`、`vendor/st_link/`（各目录 README 是部署说明），
-打包缺失时构建只告警不拦截；峰岹 ForgeWriter、Flash Magic、TI SmartRF 是烧录后端自带工具的来源，
+打包缺失时构建只告警不拦截；峰岹 ForgeWriter、Flash Magic、TI SmartRF、CMSIS 器件包是烧录后端自带工具的来源，
 缺失会拦构建（发布包必须带）。
 
 ## 10. 芯片最小验证清单（实机联调）

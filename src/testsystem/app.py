@@ -68,6 +68,7 @@ from .config import static_dir
 from .data_codec import DataCodecError, build_frame, validate_codec_config
 from .database import DEFAULT_FLASHER_CONFIG, DEFAULT_MES_CONFIG, DEFAULT_SETTINGS, Database
 from .executor import TestExecutor
+from .manual_session import ManualCarveraSession
 from .serial_ports import describe_serial_error, detection_snapshot, resolve_carvera_port
 from .flash_jobs import FlashJobManager
 from .hubsync import hub_settings
@@ -1715,7 +1716,7 @@ def test_signals(name: str, payload: SignalTestPayload) -> dict[str, Any]:
 # ---- Carvera 手动控制与设备文件（管理员）：显式连接/断开，连接常驻复用，断开即释放串口 ----
 
 _manual_lock = threading.Lock()
-_manual_session: dict[str, Any] = {"protocol": None, "config": None, "connected_at": None}
+_manual_session: dict[str, Any] = {"protocol": None, "session": None, "config": None, "connected_at": None}
 #: 手动控制在资源占用登记里的名字
 MANUAL_OWNER = "manual"
 
@@ -1739,10 +1740,21 @@ def _release_protocol(protocol: Any) -> None:
         pass
 
 
+def _manual_session_obj() -> ManualCarveraSession | None:
+    """当前活着的手动会话管理器（未连接 / 已释放 / 与 protocol 字段不匹配时返回 None）。调用方需持有 _manual_lock。"""
+    session = _manual_session.get("session")
+    protocol = _manual_session.get("protocol")
+    if session is None or protocol is None or session.protocol is not protocol:
+        return None
+    if session._closed or getattr(protocol, "_released", False) or not protocol.connected:
+        return None
+    return session
+
+
 def _connection_snapshot() -> dict[str, Any]:
     """当前手动控制连接的状态快照（调用方需持有 _manual_lock）。"""
     protocol = _manual_session["protocol"]
-    if protocol is None:
+    if protocol is None or getattr(protocol, "_released", False):
         return {"connected": False}
     config = _manual_session["config"] or {}
     return {
@@ -1826,19 +1838,29 @@ def manual_carvera_connect(payload: ManualConnectPayload) -> dict[str, Any]:
         if conflict:
             raise HTTPException(409, f"无法连接：{conflict}")
         previous = _manual_session["protocol"]
-        _manual_session.update(protocol=None, config=None, connected_at=None)
-        _release_protocol(previous)
+        previous_session = _manual_session.get("session")
+        _manual_session.update(protocol=None, session=None, config=None, connected_at=None)
+        if previous_session is not None and previous_session.protocol is previous:
+            previous_session.close()
+        else:
+            _release_protocol(previous)
         RESOURCES.release(MANUAL_OWNER)
         protocol = None
+        session = None
         try:
             protocol = create_protocol("carvera", config)
-            protocol.test_connection()
-            status = protocol.execute("status", {})  # 结构化状态：用于连接提示和面板首屏
+            # Makera Studio 式初始化：初始 ?（5s 窗口）→ 下载 /sd/config.txt 解析软限位 → 拉 model/version/sn 等身份
+            session = ManualCarveraSession(protocol, config)
+            status = session.initialize()
+            session.start()
         except (ProtocolError, KeyError, ValueError, OSError) as exc:
-            _release_protocol(protocol)  # 连不上就不能留着占串口
+            if session is not None:
+                session.close()  # 连不上就不能留着占串口或留后台轮询线程
+            else:
+                _release_protocol(protocol)
             raise HTTPException(422, f"连接失败：{exc}") from exc
         RESOURCES.bind(MANUAL_OWNER, "手动控制", [resource_key("carvera", config)])
-        _manual_session.update(protocol=protocol, config=config, connected_at=utc_now())
+        _manual_session.update(protocol=protocol, session=session, config=config, connected_at=utc_now())
         state = _connection_snapshot()
     return {
         "ok": True,
@@ -1852,10 +1874,14 @@ def manual_carvera_connect(payload: ManualConnectPayload) -> dict[str, Any]:
 def manual_carvera_disconnect() -> dict[str, Any]:
     """断开手动控制连接：立即释放串口/TCP 连接，之后的指令需要重新点「连接」。"""
     with _manual_lock:
+        session = _manual_session.get("session")
         protocol = _manual_session["protocol"]
-        was_connected = protocol is not None
-        _manual_session.update(protocol=None, config=None, connected_at=None)
-        _release_protocol(protocol)
+        was_connected = protocol is not None and not getattr(protocol, "_released", False)
+        _manual_session.update(protocol=None, session=None, config=None, connected_at=None)
+        if session is not None and session.protocol is protocol:
+            session.close()
+        else:
+            _release_protocol(protocol)
         RESOURCES.release(MANUAL_OWNER)
         state = _connection_snapshot()
     return {"message": "已断开连接，串口已释放" if was_connected else "当前没有连接", "connection": state}
@@ -1901,7 +1927,13 @@ def manual_carvera_discover(timeout_ms: int = Query(default=3000, ge=200, le=100
 def _manual_protocol() -> Any:
     """取当前已连接的手动控制协议实例；未连接返回 None（不会自动建连）。"""
     with _manual_lock:
-        return _manual_session["protocol"]
+        session = _manual_session_obj()
+        if session is not None:
+            return session.protocol
+        protocol = _manual_session["protocol"]
+        if protocol is None or getattr(protocol, "_released", False) or not protocol.connected:
+            return None
+        return protocol
 
 
 def _device_entries(protocol: Any, path: str) -> list[dict[str, Any]]:
@@ -1919,11 +1951,18 @@ def _device_entries(protocol: Any, path: str) -> list[dict[str, Any]]:
 @app.post("/api/manual/carvera/execute")
 def manual_carvera_execute(payload: ManualExecutePayload) -> dict[str, Any]:
     """手动控制：在已连接的会话上执行设备操作；未连接时拒绝（不会悄悄建连占住串口）。"""
-    protocol = _manual_protocol()
-    if protocol is None:
-        raise HTTPException(409, MANUAL_NOT_CONNECTED)
+    with _manual_lock:
+        session = _manual_session_obj()
+    if session is not None:
+        protocol = session.protocol
+        runner = session.execute
+    else:
+        protocol = _manual_protocol()
+        if protocol is None:
+            raise HTTPException(409, MANUAL_NOT_CONNECTED)
+        runner = protocol.execute
     try:
-        result = protocol.execute(payload.operation, payload.params)
+        result = runner(payload.operation, payload.params)
     except ProtocolError as exc:
         if str(exc) == protocol.RELEASED_MESSAGE:
             raise HTTPException(409, MANUAL_NOT_CONNECTED) from exc
@@ -1931,6 +1970,43 @@ def manual_carvera_execute(payload: ManualExecutePayload) -> dict[str, Any]:
     except (KeyError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     return {"ok": True, "operation": payload.operation, "result": result}
+
+
+class ManualPollingPayload(BaseModel):
+    """手动会话轮询开关：diagnose 轮询开关（状态 ? 轮询常驻开启）。"""
+
+    diagnose: bool | None = None
+
+
+@app.get("/api/manual/carvera/state")
+def manual_carvera_state() -> dict[str, Any]:
+    """手动会话缓存快照（纯内存读取，不占串口、不触发设备指令）：前端每 500ms 拉取一次刷新界面。"""
+    with _manual_lock:
+        session = _manual_session_obj()
+    if session is None:
+        return {"connected": False}
+    snap = session.snapshot()
+    return snap if snap.get("connected") else {"connected": False}
+
+
+@app.post("/api/manual/carvera/polling")
+def manual_carvera_polling(payload: ManualPollingPayload) -> dict[str, Any]:
+    """设置后台轮询（如离开需要诊断回读的界面时关掉 diagnose，状态 ? 仍按 500ms 继续）。"""
+    with _manual_lock:
+        session = _manual_session_obj()
+    if session is None:
+        raise HTTPException(409, MANUAL_NOT_CONNECTED)
+    return session.set_polling(payload.diagnose)
+
+
+@app.post("/api/manual/carvera/refresh")
+def manual_carvera_refresh() -> dict[str, Any]:
+    """手动「刷新」按钮：立即做一次 ? 与 diagnose 轮询（设备锁被长指令占用时安全跳过），返回最新快照。"""
+    with _manual_lock:
+        session = _manual_session_obj()
+    if session is None:
+        raise HTTPException(409, MANUAL_NOT_CONNECTED)
+    return session.refresh_now()
 
 
 class ManualFramePayload(BaseModel):
@@ -2007,9 +2083,10 @@ def carvera_device_files(path: str = Query(default="/sd/gcodes", max_length=200)
         finally:
             _release_protocol(temporary)
     base = path.rstrip("/")
+    # 目录的 name 本身带末尾 /（parse_list_entry 约定），这里保留它让目录路径与文件路径一眼可辨
     return {
         "path": path,
-        "entries": [{**entry, "path": f"{base}/{entry['name'].rstrip('/')}"} for entry in entries],
+        "entries": [{**entry, "path": f"{base}/{entry['name']}"} for entry in entries],
     }
 
 

@@ -21,6 +21,7 @@ from testsystem.carvera import (
     PTYPE_FILE_DATA,
     PTYPE_FILE_END,
     PTYPE_FILE_MD5,
+    PTYPE_FILE_START,
     PTYPE_FILE_VIEW,
     PTYPE_LOAD_ERROR,
     PTYPE_LOAD_FINISH,
@@ -522,10 +523,11 @@ def test_upload_sends_md5_before_view_and_answers_one_based_requests(device: Car
     sent = _record_writes(device)
     uploaded = device.execute("upload_file", {"local_path": str(local), "path": "/sd/gcodes/u.nc"})
     frames = _decode(sent)
-    # HALT 预检（?）→ upload 指令 → 0xB1(MD5) → 0xB2(摘要) → 0xB3(序号 1 + 数据)
+    # HALT 预检（?）→ 0xB0 upload 启动帧 → 0xB1(MD5) → 0xB2(摘要) → 0xB3(序号 1 + 数据)
     assert [kind for kind, _ in frames] == [
-        PTYPE_CTRL_SINGLE, PTYPE_CTRL_MULTI, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA,
+        PTYPE_CTRL_SINGLE, PTYPE_FILE_START, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA,
     ]
+    assert frames[1][1] == b"upload /sd/gcodes/u.nc"
     assert frames[2][1] == uploaded["md5"].encode()
     assert frames[3][1] == (1).to_bytes(4, "big") + (8192).to_bytes(2, "big")
     assert frames[4][1] == (1).to_bytes(4, "big") + payload
@@ -565,10 +567,33 @@ def test_upload_answers_device_re_requests(tmp_path: Path) -> None:
     assert uploaded["frames"] == 1
     frames = _decode(io.sent)
     assert [kind for kind, _ in frames] == [
-        PTYPE_CTRL_SINGLE, PTYPE_CTRL_MULTI, PTYPE_FILE_MD5, PTYPE_FILE_VIEW,
+        PTYPE_CTRL_SINGLE, PTYPE_FILE_START, PTYPE_FILE_MD5, PTYPE_FILE_VIEW,
         PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA, PTYPE_FILE_DATA,
     ]
     assert [payload for kind, payload in frames if kind == PTYPE_FILE_DATA] == [(1).to_bytes(4, "big") + b"G21\n"] * 2
+    protocol.close()
+
+
+def test_upload_falls_back_to_a2_text_when_b0_start_times_out(tmp_path: Path) -> None:
+    """0xB0 启动帧 + 0xB1 MD5 超时未获 0xB2 应答时，自动回退发 0xA2 文本 upload 走旧固件通道。"""
+    local = tmp_path / "u.nc"
+    local.write_bytes(b"G21\n")
+    protocol, io = _scripted([
+        _frame(PTYPE_STATUS_RES, b"<Idle|MPos:0,0,0>"),          # HALT 预检
+        b"", b"",                                               # 0xB0 启动帧后首份 MD5 与设备索要均无 0xB2（脚本按写弹出，超时后剩余脚本留给 0xA2 阶段）
+        _frame(PTYPE_FILE_VIEW, b"ok\r\n"),                     # 0xA2 upload 后（经一次 write 弹出）收到设备 0xB2
+        _frame(PTYPE_FILE_DATA, (1).to_bytes(4, "big")),
+        _frame(PTYPE_FILE_END, b"ok\r\n"),
+    ])
+    protocol.TRANSFER_START_DELAY_S = 0.0
+    protocol.TRANSFER_ABORT_SETTLE_S = 0.0
+    uploaded = protocol.execute("upload_file", {"local_path": str(local), "path": "/sd/gcodes/u.nc", "timeout_ms": 60})
+    assert uploaded["frames"] == 1
+    kinds = [kind for kind, _ in _decode(io.sent)]
+    assert kinds[:2] == [PTYPE_CTRL_SINGLE, PTYPE_FILE_START]
+    assert PTYPE_CTRL_MULTI in kinds  # 回退发了 0xA2 upload
+    idx_a2 = kinds.index(PTYPE_CTRL_MULTI)
+    assert _decode(io.sent)[idx_a2][1] == b"upload /sd/gcodes/u.nc"
     protocol.close()
 
 
@@ -622,6 +647,61 @@ def test_device_cancel_reports_reason(device: CarveraProtocol, tmp_path: Path) -
         device.execute("download_file", {"path": "/sd/gcodes/ghost.nc", "local_path": str(tmp_path / "g.nc")})
     # 设备已自行结束传输：出错收尾时不再发取消帧
     assert device._io.device._download is None
+
+
+def test_download_and_play_reject_directory_path(device: CarveraProtocol, tmp_path: Path) -> None:
+    """以 / 结尾的目录路径不能当文件下载或加工。"""
+    with pytest.raises(ProtocolError, match="目录"):
+        device.execute("download_file", {"path": "/sd/gcodes/Examples/", "local_path": str(tmp_path / "x.nc")})
+    assert not (tmp_path / "x.nc").exists()
+    with pytest.raises(ProtocolError, match="目录"):
+        device.execute("play", {"path": "/sd/gcodes/Examples/"})
+
+
+def test_download_timeout_includes_stage_and_device_notes(tmp_path: Path) -> None:
+    """下载握手超时不能只报通用超时：要带出当前阶段、远端路径与期间收到的说明/非预期帧文本。"""
+    protocol, io = _scripted([
+        _frame(PTYPE_STATUS_RES, b"<Idle|MPos:0,0,0>"),              # HALT 预检
+        _frame(PTYPE_NORMAL_INFO, b"Opening SD file ...\r\n")        # download 指令后只有文本/列表帧，没有 0xB1
+        + _frame(PTYPE_LOAD_INFO, b"Examples/ is a directory\r\n"),
+        b"",                                                         # 出错收尾的 0xB5 取消帧不再应答
+    ])
+    protocol.TRANSFER_ABORT_SETTLE_S = 0.0
+    try:
+        with pytest.raises(ProtocolError) as excinfo:
+            protocol.execute("download_file", {
+                "path": "/sd/gcodes/Examples", "local_path": str(tmp_path / "x.nc"), "timeout_ms": 120,
+            })
+        text = str(excinfo.value)
+        assert "Carvera 设备响应超时" in text and "文件 MD5" in text
+        assert "/sd/gcodes/Examples" in text and "120 ms" in text
+        assert "Opening SD file" in text and "Examples/ is a directory" in text
+        assert not (tmp_path / "x.nc").exists()
+        assert 0xB5 in [kind for kind, _ in _decode(io.sent)]  # 仍发了取消帧退出设备传输态
+    finally:
+        protocol.close()
+
+
+def test_download_local_directory_and_write_failure(device: CarveraProtocol, tmp_path: Path) -> None:
+    """local_path 是目录（已存在或带末尾分隔符）时自动补远端文件名；写盘失败转成明确 ProtocolError。"""
+    target_dir = tmp_path / "save_dir"
+    target_dir.mkdir()
+    result = device.execute("download_file", {"path": "/sd/gcodes/demo.nc", "local_path": str(target_dir)})
+    assert Path(result["local_path"]) == target_dir / "demo.nc"
+    assert (target_dir / "demo.nc").read_bytes()
+
+    result2 = device.execute("download_file", {
+        "path": "/sd/gcodes/demo.nc", "local_path": str(tmp_path / "new_dir") + "/",
+    })
+    assert Path(result2["local_path"]) == tmp_path / "new_dir" / "demo.nc"
+    assert (tmp_path / "new_dir" / "demo.nc").exists()
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    with pytest.raises(ProtocolError, match="本地保存失败"):
+        device.execute("download_file", {"path": "/sd/gcodes/demo.nc", "local_path": str(blocker / "x.nc")})
+    # 传输已正常结束，写盘失败不应影响后续设备通讯
+    assert device.execute("version", {}) == SIM_VERSION
 
 
 def test_download_reports_stale_device_md5_without_failing(tmp_path: Path) -> None:

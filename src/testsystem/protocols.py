@@ -74,6 +74,7 @@ from .carvera import (
 )
 from .data_codec import CODEC_OVERRIDE_KEYS, decode_payload, encode_payload
 from .flasher import jlink_interface
+from .hostwifi import HostAp, HostWifiError, find_network, strongest
 from .protocol_definitions import PROTOCOL_DEFINITIONS
 from .serial_ports import describe_serial_error, resolve_carvera_port
 from .utils import resolve_path
@@ -1091,6 +1092,16 @@ class CarveraProtocol(BaseProtocol):
         # 一问一答协议：状态轮询与指令执行并发时，响应帧会被并发的等待方互相吞掉
         # （查询指令拿到状态报文）。所有公开 I/O 入口必须经 _io_guard 整段互斥。
         self._io_lock = threading.RLock()
+        # 写帧互斥：手动会话的实时急停（0x18）可不持 _io_lock 直写，但必须保证单帧字节不与其他写帧交错
+        self._tx_lock = threading.Lock()
+        # 手动会话后台轮询时置 True：静默 ? / diagnose 的常规收发帧不刷通讯日志（对齐 Makera Studio 静默轮询）
+        self._poll_quiet = False
+        # 最近一次见到的状态 / 诊断帧解析结果（含命令执行期间读到的 0x81/0x82，不再白白丢弃）
+        self._last_status: dict[str, Any] | None = None
+        self._last_diag: dict[str, Any] | None = None
+        self._last_status_ts = 0.0
+        self._last_diag_ts = 0.0
+        self._last_rx_monotonic = time.monotonic()
         # 最近一条超时放弃等待的指令（固件执行完才回 ok，放弃等待 ≠ 设备执行完了）：
         # 下次下发非探测指令前先查状态——仍忙就拒绝下发，别把新指令打进无应答的黑洞
         self._unacked_command = ""
@@ -1287,6 +1298,11 @@ class CarveraProtocol(BaseProtocol):
         self._dropped_seen = 0
         self._transfer_closed = False
         self._unacked_command = ""  # 新连接上没有历史未应答指令
+        self._last_status = None
+        self._last_diag = None
+        self._last_status_ts = 0.0
+        self._last_diag_ts = 0.0
+        self._last_rx_monotonic = time.monotonic()
         self.connected = True
         endpoint = {
             "simulator": "内置仿真",
@@ -1307,15 +1323,35 @@ class CarveraProtocol(BaseProtocol):
 
     def _tx(self, frame: bytes, note: str) -> None:
         """发送一帧并记录通讯日志（数据帧等大流量帧由调用方决定是否记录）。"""
-        log_comm("TX", note, frame.hex(" "))
-        self._io.write(frame)
+        if not self._poll_quiet:
+            log_comm("TX", note, frame.hex(" "))
+        with self._tx_lock:
+            self._io.write(frame)
 
     def _log_rx(self, frame: CarveraFrame) -> None:
         """记录一条上行帧：类型名 + 文本摘要；短负载附 hex 便于核对字节序/CRC。"""
+        if self._poll_quiet:
+            return
         name = self._FRAME_NAMES.get(frame.type, "未知")
         summary = frame.text[:120] if frame.payload else ""
         detail = frame.payload.hex(" ") if 0 < len(frame.payload) <= 32 else ""
         log_comm("RX", f"0x{frame.type:02X} {name}  {summary}".rstrip(), detail)
+
+    def _note_rx_frame(self, frame: CarveraFrame) -> None:
+        """任何上行帧到达都刷新最后收包时刻；状态/诊断帧顺便存入缓存供手动会话读取。"""
+        self._last_rx_monotonic = time.monotonic()
+        if frame.type == PTYPE_STATUS_RES:
+            try:
+                self._last_status = parse_status(frame.text)
+                self._last_status_ts = self._last_rx_monotonic
+            except Exception:
+                pass
+        elif frame.type == PTYPE_DIAG_RES:
+            try:
+                self._last_diag = parse_diag(frame.text)
+                self._last_diag_ts = self._last_rx_monotonic
+            except Exception:
+                pass
 
     @contextmanager
     def _io_guard(self) -> Iterator[None]:
@@ -1340,6 +1376,9 @@ class CarveraProtocol(BaseProtocol):
             if not data:
                 return
             for frame in self._parser.feed(data):
+                self._note_rx_frame(frame)
+                if self._poll_quiet and frame.type in {PTYPE_STATUS_RES, PTYPE_DIAG_RES}:
+                    continue
                 name = self._FRAME_NAMES.get(frame.type, "未知")
                 log_comm("EVT", f"丢弃滞留帧 0x{frame.type:02X} {name}  {frame.text[:60]}".rstrip())
 
@@ -2221,6 +2260,20 @@ class CarveraProtocol(BaseProtocol):
             msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
             self._tx(pack_frame(msg_type, command.encode(), self._variant), f"仅发送 {command}")
 
+    def send_realtime(self, data: str) -> None:
+        """不持 ``_io_lock`` 直接写一帧（仅用于固件在串口接收层立即处理的实时字符如 0x18 急停、!、~）。
+
+        长指令（如 $H）持有 ``_io_lock`` 等应答时，Makera Studio 仍能让急停立刻到达机器
+        （SerialConsole 对 PTYPE_CTRL_SINGLE 直接置 halt_flag）。这里用 ``_tx_lock`` 保证帧字节不与其他
+        写帧交错，但不等应答也不清接收缓冲——后续应答由当前持锁的读帧循环或下一次轮询自然吸收。
+        """
+        if self._released:
+            raise ProtocolError(self.RELEASED_MESSAGE)
+        self.connect()
+        command = str(data).strip()
+        msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
+        self._tx(pack_frame(msg_type, command.encode(), self._variant), f"实时指令 {command!r}")
+
     def receive(self, timeout_ms: int = 1000, size: int = 4096, options: dict[str, Any] | None = None) -> Any:
         """等待任意上行帧并按类型解析（用于接收设备主动上送）；options 仅为统一签名，不使用。"""
         with self._io_guard():
@@ -2369,6 +2422,7 @@ class CarveraProtocol(BaseProtocol):
             path = str(params.get("path", "")).strip()
             if not path:
                 raise ProtocolError("play 操作需要 path 参数（设备上的 G 代码绝对路径）")
+            self._require_remote_file_path(path, "加工（play）")
             self._require_not_halted(timeout, "加工（play）", self.SILENT_HINTS["play"])
             self._upload_local_if_given(params, path, timeout)
             return self._play_request(path, timeout)
@@ -2436,6 +2490,8 @@ class CarveraProtocol(BaseProtocol):
             return result if isinstance(result, str) else "；".join(str(line) for line in result)
         if operation == "wifi_ap_info":
             return self._wifi_ap_info(params, timeout)
+        if operation == "host_wifi_ap_info":
+            return self._host_wifi_ap_info(params, timeout)
         if operation == "switch_transport":
             return self._switch_transport(params)
         # ---- 规约 2.3/2.4/2.7：运动、刀具、激光、辅助开关、探测调平与 Config 指令 ----
@@ -2546,6 +2602,7 @@ class CarveraProtocol(BaseProtocol):
             raise ProtocolError("target 仅支持 clearance/work_origin/anchor1/anchor2/path_origin")
         if operation == "config_and_run":  # buffer … + play（Config and Run，规约 2.4-24、3.5）
             path = self._required(params, "path")
+            self._require_remote_file_path(path, "加工（config_and_run）")
             self._require_not_halted(timeout, "加工（config_and_run）", self.SILENT_HINTS["play"])
             self._upload_local_if_given(params, path, timeout)
             if params.get("leveling"):
@@ -2688,8 +2745,16 @@ class CarveraProtocol(BaseProtocol):
 
     @staticmethod
     def _required(params: dict[str, Any], key: str) -> str:
-        """取必填字符串参数；缺失或空白抛 ProtocolError。"""
-        value = str(params.get(key, "")).strip()
+        """取必填字符串参数；缺失、为 null 或空白抛 ProtocolError。
+
+        值为 None 多半是参数写成了 ``${变量}`` 而变量不存在（render_template 对独占整串的未定义占位符
+        给 None）——比如单步调试只跑本项，前序测试项写入的变量不在。不能 str() 成 "None" 当成合法值
+        发给设备（曾出现拿着热点名 "None" 去扫描结果里找），按缺失报错并点明原因。
+        """
+        value = params.get(key, "")
+        if value is None:
+            raise ProtocolError(f"缺少参数：{key}（取到的是 null：引用的变量未定义）")
+        value = str(value).strip()
         if not value:
             raise ProtocolError(f"缺少参数：{key}")
         return value
@@ -3008,19 +3073,31 @@ class CarveraProtocol(BaseProtocol):
                 raise
             return "ok"
 
+    @staticmethod
+    def _require_remote_file_path(path: str, action: str) -> None:
+        """拒绝以 / 结尾的目录路径直接当文件加工/下载。"""
+        if path.endswith("/"):
+            raise ProtocolError(
+                f"{action} 的设备路径指向目录（以 / 结尾）：{path}——请指定目录内的具体文件名"
+            )
+
     def _expect_frame(
         self, accepted: set[int], deadline: float, notes: list[str] | None = None,
     ) -> CarveraFrame:
-        """等待指定类型的文件传输帧；告警/错误/取消帧直接抛错，0x90 信息帧收进 notes。"""
+        """等待指定类型的文件传输帧；告警/错误/取消帧直接抛错，其余说明性文本收进 notes 供超时诊断。"""
         while True:
             frame = self._wait_frame(deadline)
             if frame.type in accepted:
                 return frame
-            if frame.type == PTYPE_NORMAL_INFO:
-                if notes is not None:
-                    notes.append(frame.text)
+            if frame.type in {PTYPE_STATUS_RES, PTYPE_DIAG_RES}:
                 continue
-            self._raise_transfer_error(frame)
+            if frame.type != PTYPE_NORMAL_INFO:
+                self._raise_transfer_error(frame)
+            if notes is not None and frame.text:
+                prefix = "" if frame.type == PTYPE_NORMAL_INFO else f"0x{frame.type:02X} "
+                notes.append(f"{prefix}{frame.text.strip()}")
+                if len(notes) > 20:
+                    del notes[:-20]
 
     def _raise_transfer_error(self, frame: CarveraFrame) -> None:
         """文件传输中收到告警/错误/取消帧：带上设备给出的原因抛错；其他类型由调用方继续等待。"""
@@ -3082,10 +3159,18 @@ class CarveraProtocol(BaseProtocol):
         （总帧数 4B + 帧长 2B，帧长由设备决定：串口 128 / WiFi 8192）→ 上位机逐帧发 0xB3
         索取（序号从 1 开始）→ 上位机 0xB4 → 设备 0xB4 ok。
         设备busy或文件不存在时回 0xB5 取消帧，原因在随后的 0x90 里。
+        ``timeout_ms`` 为单次握手/单帧应答超时上限；``local_path`` 指向目录（或带路径分隔符结尾）
+        时自动在目录下以远端文件名保存。超时错误会附带当前阶段与期间收到的设备文本。
         """
         remote_path = self._required(params, "path")
-        local_path = Path(self._required(params, "local_path"))
+        self._require_remote_file_path(remote_path, "下载文件（download）")
+        remote_name = remote_path.rstrip("/").rsplit("/", 1)[-1] or "download.nc"
+        local_raw = self._required(params, "local_path")
+        local_path = Path(local_raw)
+        if local_raw.endswith(("/", "\\")) or local_path.is_dir():
+            local_path = local_path / remote_name
         notes: list[str] = []
+        stage = "等待设备返回文件 MD5（0xB1 握手帧）"
         log_comm("EVT", f"开始下载设备文件 {remote_path}")
         self._transfer_closed = False
         try:
@@ -3097,6 +3182,7 @@ class CarveraProtocol(BaseProtocol):
             )
             device_md5 = self._expect_frame({PTYPE_FILE_MD5}, deadline, notes).text
             preferred = self._file_frame_size()
+            stage = "索取文件摘要后等待设备回 0xB2（总帧数与帧长）"
             self._tx(
                 pack_frame(PTYPE_FILE_VIEW, (0).to_bytes(4, "big") + preferred.to_bytes(2, "big"), self._variant),
                 f"索取文件摘要（期望帧长 {preferred}）",
@@ -3114,6 +3200,7 @@ class CarveraProtocol(BaseProtocol):
             while seq <= total_frames:
                 # 每帧单独计算超时：timeout_ms 是单帧应答上限，而不是整段传输的总预算
                 deadline = time.monotonic() + timeout_ms / 1000
+                stage = f"等待第 {seq}/{total_frames} 帧数据（0xB3）"
                 self._io.write(pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big"), self._variant))
                 frame = self._expect_frame({PTYPE_FILE_DATA, PTYPE_FILE_RETRY}, deadline, notes)
                 got_seq = int.from_bytes(frame.payload[0:4], "big") if len(frame.payload) >= 4 else -1
@@ -3126,13 +3213,24 @@ class CarveraProtocol(BaseProtocol):
                 data += frame.payload[4:]
                 seq += 1
             deadline = time.monotonic() + timeout_ms / 1000
+            stage = "发送下载结束帧后等待设备回 0xB4 确认"
             self._tx(pack_frame(PTYPE_FILE_END, b"", self._variant), "下载结束帧")
             self._expect_frame({PTYPE_FILE_END}, deadline, notes)
-        except BaseException:
+        except BaseException as exc:
             self._cancel_transfer()
+            if isinstance(exc, ProtocolError) and str(exc).startswith(self.TIMEOUT_MESSAGE):
+                detail = f"{self.TIMEOUT_MESSAGE}（下载 {remote_path}：{stage}，超时上限 {timeout_ms} ms）"
+                if notes:
+                    detail += f"；期间设备返回：{' / '.join(notes[-5:])}"
+                detail += "；请确认远端路径是存在的具体文件（不是目录），可先用 list_files 核对"
+                log_comm("ERR", detail)
+                raise ProtocolError(detail) from None
             raise
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        local_path.write_bytes(bytes(data))
+        try:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_path.write_bytes(bytes(data))
+        except OSError as exc:
+            raise ProtocolError(f"文件已从设备收完，但本地保存失败（{local_path}）：{exc}") from exc
         md5 = hashlib.md5(bytes(data)).hexdigest()
         # 设备的 MD5 来自上传时存的旁路文件，可能过期或为空：对不上只记录，不判失败
         md5_ok = device_md5.lower() == md5 if re.fullmatch(r"[0-9a-fA-F]{32}", device_md5) else None
@@ -3167,25 +3265,58 @@ class CarveraProtocol(BaseProtocol):
             data = local_path.read_bytes()
         except OSError as exc:
             raise ProtocolError(f"本地文件读取失败：{exc}") from exc
-        frame_size = self._file_frame_size()
+        configured_fs = int(self.config.get("file_frame_size", 0) or 0)
+        max_chunk = FrameParser.MAX_FRAME_LENGTH - 7
+        frame_size = configured_fs if configured_fs > 0 else 8192
+        if frame_size > max_chunk:
+            raise ProtocolError(f"file_frame_size 不能超过 {max_chunk} 字节（当前 {frame_size}）")
         total_frames = (len(data) + frame_size - 1) // frame_size
         md5 = hashlib.md5(data).hexdigest()
         notes: list[str] = []
         log_comm("EVT", f"开始上传 {local_path} → 设备 {remote_path}（{len(data)} 字节，{total_frames} 帧 × {frame_size}）")
         self._transfer_closed = False
+        md5_frame = pack_frame(PTYPE_FILE_MD5, md5.encode(), self._variant)
+        stage = "发送 upload 与首份 MD5（0xB1）后，等待设备回 0xB2 文件摘要请求或 0xB1 索要 MD5"
         try:
             self._drain_stale_frames()
-            deadline = time.monotonic() + timeout_ms / 1000
-            self._tx(pack_frame(PTYPE_CTRL_MULTI, f"upload {remote_path}".encode(), self._variant), f"指令 upload {remote_path}")
-            time.sleep(self.TRANSFER_START_DELAY_S)
-            self._io.write(pack_frame(PTYPE_FILE_MD5, md5.encode(), self._variant))
-            self._expect_frame({PTYPE_FILE_VIEW}, deadline, notes)  # 设备：request File view
+            for start_mode in ("0xb0", "0xa2"):
+                deadline = time.monotonic() + min(timeout_ms, 8000) / 1000
+                stage = "发送 0xB0 upload 启动帧与 MD5（0xB1）后，等待设备回 0xB2 文件摘要请求"
+                if start_mode == "0xb0":
+                    # A1S v0.0.13 / ESP32 接管文件传输：0xB0 帧 + ASCII 负载 "upload <远端路径>" 才进入上传态，
+                    # 发 0xA2 文本 upload 会被路由静默忽略（与 Makera Studio 实测一致）
+                    self._tx(
+                        pack_frame(PTYPE_FILE_START, f"upload {remote_path}".encode(), self._variant),
+                        f"启动帧 upload {remote_path}（0xB0）",
+                    )
+                else:
+                    self._tx(
+                        pack_frame(PTYPE_CTRL_MULTI, f"upload {remote_path}".encode(), self._variant),
+                        f"指令 upload {remote_path}（兼容旧固件 0xA2）",
+                    )
+                time.sleep(self.TRANSFER_START_DELAY_S)
+                self._io.write(md5_frame)
+                try:
+                    while True:
+                        frame = self._expect_frame({PTYPE_FILE_VIEW, PTYPE_FILE_MD5}, deadline, notes)
+                        if frame.type == PTYPE_FILE_VIEW:
+                            break  # 设备：request File view
+                        stage = "设备索要文件 MD5 已重发（0xB1），等待设备回 0xB2 文件摘要请求"
+                        log_comm("EVT", "设备回 0xB1 请求重发文件 MD5，立即重发")
+                        self._io.write(md5_frame)
+                    break
+                except ProtocolError as exc:
+                    if start_mode == "0xb0" and str(exc).startswith(self.TIMEOUT_MESSAGE):
+                        log_comm("EVT", "0xB0 启动帧未获应答，回退尝试 0xA2 文本 upload 指令")
+                        continue
+                    raise
             view = total_frames.to_bytes(4, "big") + frame_size.to_bytes(2, "big")
             self._tx(pack_frame(PTYPE_FILE_VIEW, view, self._variant), f"发送文件摘要（{total_frames} 帧 × {frame_size} 字节）")
             retries = 0
             sent = 0
             while True:
                 deadline = time.monotonic() + timeout_ms / 1000
+                stage = f"等待设备数据帧请求（已发送 {sent}/{total_frames} 帧）或 0xB4 结束确认"
                 frame = self._expect_frame(
                     {PTYPE_FILE_DATA, PTYPE_FILE_END, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_RETRY},
                     deadline, notes,
@@ -3193,7 +3324,7 @@ class CarveraProtocol(BaseProtocol):
                 if frame.type == PTYPE_FILE_END:
                     break
                 if frame.type == PTYPE_FILE_MD5:  # 设备（重新）索要 MD5
-                    self._io.write(pack_frame(PTYPE_FILE_MD5, md5.encode(), self._variant))
+                    self._io.write(md5_frame)
                     continue
                 if frame.type == PTYPE_FILE_VIEW:  # 设备（重新）索要文件摘要
                     self._tx(pack_frame(PTYPE_FILE_VIEW, view, self._variant), "重发文件摘要")
@@ -3216,10 +3347,21 @@ class CarveraProtocol(BaseProtocol):
                     pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big") + data[(seq - 1) * frame_size : seq * frame_size], self._variant)
                 )
                 sent = max(sent, seq)
-        except BaseException:
+        except BaseException as exc:
             self._cancel_transfer()
+            if isinstance(exc, ProtocolError) and str(exc).startswith(self.TIMEOUT_MESSAGE):
+                detail = f"{self.TIMEOUT_MESSAGE}（上传 {remote_path}：{stage}，单阶段超时上限 {timeout_ms} ms）"
+                if notes:
+                    detail += f"；期间设备返回：{' / '.join(notes[-5:])}"
+                detail += "；请确认设备 SD 卡目录可写、没有其它客户端正在传输文件（传输槽残留占用时可先取消传输或重启机器）"
+                log_comm("ERR", detail)
+                raise ProtocolError(detail) from None
             raise
         self._transfer_closed = False
+        # 设备在 0xB4 后紧接着异步推一行 Info: upload success（0x90），短收排干避免被紧随的 play 当成加工应答
+        for _ in range(3):
+            time.sleep(0.08)
+            self._drain_stale_frames()
         log_comm("EVT", f"上传完成 {remote_path}（{len(data)} 字节，{total_frames} 帧，重发 {retries} 次）")
         return {
             "path": remote_path,
@@ -3238,29 +3380,105 @@ class CarveraProtocol(BaseProtocol):
         )
 
     def _wifi_ap_info(self, params: dict[str, Any], timeout: int) -> dict[str, Any]:
-        """在 wlan -e 扫描结果里找指定热点，返回其信息（含信号强度 rssi）。
+        """在设备 wlan -e 扫描结果里找指定热点，返回其信息（含信号强度 rssi）。
 
-        设备 SoftAP（名称 = wifi.machine_name）与 STA 共用同一射频，扫描结果里能看到自己的
-        热点——流程用它断言机器自身热点的信号强度。找不到不抛错（found=False），把扫到的
-        热点名放进 message，断言失败时员工能直接看出是「没扫到」还是「信号弱」。
+        找不到不抛错（found=False），把扫到的热点名放进 message，断言失败时员工能直接看出是
+        「没扫到」还是「信号弱」。注意这是**设备眼里**的 WiFi 列表：真机（A1S v0.0.13，2026-12-22
+        实测）扫不到设备自己的热点——固件只输出 esp_wifi_scan_get_ap_records 的结果，ESP32 的 STA
+        收不到自己 SoftAP 的 beacon。要断言机器自身热点的信号强度得从电脑侧扫。
         """
-        ssid = str(self._required(params, "ssid") or "").strip()
+        ssid = self._required(params, "ssid")
         result = self.request("wlan -e", timeout_ms=max(timeout, 10000))
         lines = result if isinstance(result, list) else []
         # 扫描结果可能在一条报文内以 \n 分隔多个热点（收集模式已按行拆开）
         entries = [seg for line in lines for seg in str(line).split("\n") if seg.strip()]
-        parsed = [parse_wifi_entry(line) for line in entries]
+        # 固件在列表最前面先回一行扫描状态（「正在扫描WiFi网…」，按 SSID 长度截断）：
+        # 不是「SSID,是否加密,信号强度,是否已连接」格式的行不算热点
+        parsed = [
+            item for item in (parse_wifi_entry(line) for line in entries)
+            if isinstance(item.get("rssi"), int)
+        ]
         entry = next((item for item in parsed if str(item.get("ssid", "")).strip() == ssid), None)
-        scanned = "、".join(str(item.get("ssid") or "") for item in parsed[:10])
         if entry is None:
+            if parsed:
+                scanned = "、".join(str(item.get("ssid") or "") for item in parsed[:10])
+                note = f"（共扫到 {len(parsed)} 个：{scanned}）"
+            else:
+                # 一个热点行都没有（如没装 WiFi 模块时固件只回 No wlan detected）：把固件原话带出来
+                note = f"（设备只回了：{'；'.join(entries)[:200] or '空'}）"
             return {
                 "ssid": ssid, "found": False, "rssi": None, "auth": None, "connected": False,
                 "scan_count": len(parsed),
-                "message": f"扫描结果里没有热点「{ssid}」（共扫到 {len(parsed)} 个：{scanned}）",
+                "message": f"扫描结果里没有热点「{ssid}」{note}",
             }
         return {
             **entry, "found": True, "scan_count": len(parsed),
             "message": f"找到热点「{ssid}」，信号强度 {entry.get('rssi')} dBm（共扫到 {len(parsed)} 个热点）",
+        }
+
+    def _host_wifi_ap_info(self, params: dict[str, Any], timeout: int) -> dict[str, Any]:
+        """让**电脑的无线网卡**扫描并按名称找热点，返回信号强度（dBm）等信息——用来断言机器自己热点的信号。
+
+        机器的 wlan -e 扫不到机器自己的热点（见 _wifi_ap_info），所以「机器 WiFi 信号强度」只能
+        电脑侧扫（Windows Native WiFi API：触发扫描 + 轮询，给的是真实 dBm）。找不到不抛错
+        （found=False），message 带电脑扫到的前 10 个热点名。传输层为内置仿真时没有真实网卡：
+        按仿真器的机器名（config_store 的 wifi.machine_name）与 self_ap_rssi 模拟「电脑扫到了机器
+        热点」，让流程在仿真环境能走通。
+        """
+        ssid = self._required(params, "ssid")
+        io = getattr(self, "_io", None)
+        sim = getattr(io, "device", None) if str(self.config.get("transport", "simulator")) == "simulator" else None
+        if sim is not None:
+            return self._host_wifi_result(ssid, self._simulated_host_wifi(sim, ssid))
+        try:
+            return self._host_wifi_result(
+                ssid, find_network(ssid, timeout_ms=max(int(timeout or 0), 3000)),
+            )
+        except HostWifiError as exc:
+            raise ProtocolError(f"电脑侧 WiFi 扫描失败：{exc}") from exc
+
+    @staticmethod
+    def _simulated_host_wifi(sim: Any, ssid: str) -> tuple[HostAp | None, list[HostAp]]:
+        """仿真电脑侧扫描：结果 = 仿真器 wifi_list 里的热点 + 机器自己的热点（名称 = wifi.machine_name）。"""
+        aps: list[HostAp] = []
+        lines = [line for line in str(getattr(sim, "wifi_list", "") or "").split("\n") if line.strip()]
+        for index, line in enumerate(lines):
+            entry = parse_wifi_entry(line)
+            rssi = entry.get("rssi")
+            if not isinstance(rssi, int):
+                continue
+            aps.append(HostAp(
+                ssid=str(entry.get("ssid") or ""), bssid=f"02:00:00:00:00:{index + 2:02x}", rssi=rssi,
+                rssi_estimated=False, signal_pct=max(0, min(100, (rssi + 100) * 2)), channel=1 + index,
+                band="2.4G", auth="RSN" if entry.get("auth") else "OPEN", phy_type=7,
+            ))
+        name = str(getattr(sim, "config_store", {}).get("wifi.machine_name", "") or "").strip()
+        if name and strongest(aps, name) is None:
+            rssi = int(getattr(sim, "self_ap_rssi", -42))
+            aps.append(HostAp(
+                ssid=name, bssid="02:00:00:00:00:01", rssi=rssi, rssi_estimated=False,
+                signal_pct=max(0, min(100, (rssi + 100) * 2)), channel=6, band="2.4G", auth="OPEN", phy_type=7,
+            ))
+        return strongest(aps, ssid), aps
+
+    @staticmethod
+    def _host_wifi_result(ssid: str, outcome: tuple[HostAp | None, list[HostAp]]) -> dict[str, Any]:
+        """电脑侧扫描结果 → 流程用的字典：found 断言 + rssi 断言，找不到时 message 带扫到的热点名。"""
+        best, aps = outcome
+        if best is None:
+            scanned = "、".join(ap.ssid or "(隐藏)" for ap in aps[:10])
+            return {
+                "ssid": ssid, "found": False, "rssi": None, "rssi_estimated": False, "signal_pct": None,
+                "bssid": None, "channel": None, "band": None, "auth": None, "scan_count": len(aps),
+                "message": f"电脑扫描结果里没有热点「{ssid}」（共扫到 {len(aps)} 个：{scanned or '无'}）",
+            }
+        where = f"信道 {best.channel} {best.band}，" if best.channel else ""
+        return {
+            **best.to_dict(), "ssid": ssid, "found": True, "scan_count": len(aps),
+            "message": (
+                f"电脑扫描找到热点「{ssid}」，信号强度 {best.rssi} dBm"
+                f"（信号 {best.signal_pct}%，{where}共扫到 {len(aps)} 个热点）"
+            ),
         }
 
     def _switch_transport(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3268,12 +3486,15 @@ class CarveraProtocol(BaseProtocol):
 
         典型用法：前段测试项走串口（USB）通讯，员工把电脑连上机器热点后切到 WiFi，
         后面的测试项（摄像头、标定等）全部走 WiFi 通讯。host 留空时先听 UDP 3333 广播
-        自动发现设备（电脑连上机器热点后广播可达），发现不到再用通讯项配置里的地址。
+        自动发现设备（设备向自身 AP 网段 192.168.4.255 与 STA 网段各广播一份），发现不到
+        再用通讯项配置里的地址；match_name 填机器名时按名字精确匹配广播设备，匹配不到
+        绝不连广播里的其它设备（产线电脑同时连工厂网时广播里会混进别家机器）。
         传输层为内置仿真时只记录参数不切链路：仿真环境没有真实网络，流程要能走完后续项。
         """
         current = str(self.config.get("transport", "simulator"))
         target = str(params.get("transport", "tcp") or "tcp").strip() or "tcp"
         timeout = int(params.get("timeout_ms", 15000) or 15000)
+        match_name = str(params.get("match_name", "") or "").strip()
         if current == "simulator":
             log_comm("EVT", f"switch_transport：仿真传输不切真实链路（目标 {target}）")
             return {
@@ -3291,13 +3512,27 @@ class CarveraProtocol(BaseProtocol):
         except (TypeError, ValueError):
             port = 0
         if not host:
-            # 电脑连上机器热点后，设备每秒经 UDP 3333 广播自身地址：先发现，失败再用配置地址
+            # 电脑连上机器热点后，设备每秒向 AP 网段（192.168.4.255）与 STA 网段各广播一次自身地址：
+            # 先听广播发现，失败再用配置地址。match_name 给了机器名时按名字精确匹配——产线电脑可能
+            # 同时连着工厂网与机器热点，广播里会混进别家机器，名字对不上的一律不连，防止切错设备
             try:
                 devices = discover_carvera_devices(timeout_ms=min(max(timeout, 1000), 5000))
             except Exception as exc:  # noqa: BLE001 - 广播监听失败（端口被占等）不算切换失败
                 log_comm("ERR", f"switch_transport：UDP 发现失败（{exc}），改用通讯项配置地址")
                 devices = []
-            if len(devices) == 1:
+            if match_name:
+                matched = [item for item in devices if str(item.get("name") or "").strip() == match_name]
+                if len(matched) == 1:
+                    host = str(matched[0].get("ip") or "").strip()
+                    if not port:
+                        port = int(matched[0].get("port") or 0)
+                else:
+                    names = "、".join(str(item.get("name") or "?") for item in devices[:5]) or "无"
+                    log_comm(
+                        "EVT",
+                        f"switch_transport：广播里没有名为 {match_name} 的设备（发现：{names}），改用通讯项配置地址",
+                    )
+            elif len(devices) == 1:
                 host = str(devices[0].get("ip") or "").strip()
                 if not port:
                     port = int(devices[0].get("port") or 0)
@@ -3347,6 +3582,7 @@ class CarveraProtocol(BaseProtocol):
         while True:
             if self._pending:
                 frame = self._pending.pop(0)
+                self._note_rx_frame(frame)
                 # 文件数据帧流量大不入日志（传输起止与重传另有事件日志）
                 if frame.type != PTYPE_FILE_DATA:
                     self._log_rx(frame)
@@ -3732,6 +3968,11 @@ class _CarveraTcpIO:
     #: 空闲多久后视为设备已断开链接（固件 10 秒无通讯自动断开，留 2 秒余量）
     IDLE_RECONNECT_S = 8.0
 
+    #: TCP 建连超时上限（秒）：通讯项配置的 timeout_ms 是“指令应答”预算（现场可配到十几分钟），
+    #: 拿它当 connect 超时会让“IP 配错/不可达”的切换卡住整个动作；建连在局域网内秒级完成，
+    #: 10 秒足够宽裕
+    CONNECT_TIMEOUT_S = 10.0
+
     def __init__(self, config: dict[str, Any]):
         """保存配置并建立 TCP 连接；失败抛 ProtocolError。"""
         self._config = config
@@ -3742,9 +3983,10 @@ class _CarveraTcpIO:
     def _open(self) -> Any:
         """建立 TCP 连接；失败抛 ProtocolError。"""
         try:
+            timeout_s = min(float(self._config.get("timeout_ms", 2000)) / 1000, self.CONNECT_TIMEOUT_S)
             return socket.create_connection(
                 (self._config["host"], int(self._config.get("tcp_port", 2222))),
-                timeout=float(self._config.get("timeout_ms", 2000)) / 1000,
+                timeout=timeout_s,
             )
         except OSError as exc:
             raise ProtocolError(f"TCP 连接失败：{exc}") from exc

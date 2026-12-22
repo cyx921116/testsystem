@@ -44,6 +44,9 @@ hiddenimports = [
     "serial", "can", "pymodbus", "bleak", "paho.mqtt.client", "pylink",
     # 烧录后端：esptool / pyOCD 在烧录动作里才 import，顶层名要先收进来
     "esptool", "pyocd",
+    # pyOCD 的 CMSIS Pack 器件支持（vendor/cmsis_pack/*.pack 里的 STM32G4 等）：pack_target 动态
+    # 引用 target.family，pack 解析用 intelhex（.hex 回读校验）/ elftools（.elf 回读校验）
+    "pyocd.target.pack", "pyocd.target.family", "intelhex", "elftools.elf.elffile",
     # 整机 MakeraZ1 (USB)：pyusb + libusb_package（DLL 走下面的 collect_data_files）
     "usb", "usb.core", "usb.util", "usb.backend.libusb1", "libusb_package",
     # 烧录后端子包：flasher.py 的 LAZY_FLASHERS 注册表按字符串名字导入，
@@ -65,7 +68,7 @@ for _package in ("testsystem.hub", "testsystem.hubsync"):
 # 构建机器上有什么就收什么（Windows 上没有 bluez，Linux 上没有 winrt）
 for _package in (
     "uvicorn.loops", "uvicorn.protocols", "uvicorn.lifespan", "can.interfaces", "bleak.backends",
-    "esptool.targets", "pyocd.probe", "pyocd.target.builtin",
+    "esptool.targets", "pyocd.probe", "pyocd.target.builtin", "pyocd.target.pack", "pyocd.target.family",
 ):
     hiddenimports += submodule_names(_package)
 

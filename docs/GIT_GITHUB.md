@@ -13,7 +13,7 @@
 - 当时还没有安装 GitHub CLI（`gh`）。
 - 系统存在 `winget`，可用于安装 GitHub CLI。
 
-**现在的状态**（照着本文做完之后）：仓库根目录是 `D:\PythonPro`（`.git` 在这里），本项目在它下面的 `PythonPro-test\`；提交身份已配置；远端是 GitHub 上的 `cyx921116/testsystem`。所以日常只需要第 7 节“日常提交和更新”，前面的初始化步骤**不要重做**。
+**现在的状态**（照着本文做完之后）：仓库根目录是 `D:\PythonPro\PythonPro-test`（`.git` 就在这里，仓库根迁移后项目目录即仓库根）；提交身份已配置；远端是 GitHub 上的 `cyx921116/testsystem`。所以日常只需要第 7 节“日常提交和更新”，前面的初始化步骤**不要重做**。
 
 Git 提交姓名和邮箱会写入每一条提交记录。不要使用别人的身份，也不要随便填写一个不存在的邮箱。
 
@@ -178,7 +178,7 @@ git@github.com:用户名/仓库名.git
 
 ## 4. 初始化本地仓库
 
-在本项目目录 `D:\PythonPro\PythonPro-test` 打开 Git Bash（现在仓库根目录是上一级 `D:\PythonPro`，`.git` 在那里；下面以初始化时的做法为例，目录名按你自己的实际情况替换）：
+在本项目目录 `D:\PythonPro\PythonPro-test` 打开 Git Bash（现在仓库根目录就是项目目录 `D:\PythonPro\PythonPro-test`，`.git` 在那里；下面以初始化时的做法为例，目录名按你自己的实际情况替换）：
 
 ```bash
 git init -b main

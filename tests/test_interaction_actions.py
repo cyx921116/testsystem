@@ -502,6 +502,28 @@ def test_retry_ask_prompts_operator_after_failure(admin: TestClient) -> None:
     assert run["items"][1]["status"] == "PASS"
 
 
+def test_retry_ask_abort_preserves_original_failure_message(admin: TestClient) -> None:
+    """retry_ask 弹窗点「终止测试」：运行仍按人为终止收尾，但该项保留触发弹窗的原始失败原因。"""
+    definition = v1_script([
+        {**step("check", "结果断言", [
+            {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂", "message": "原始失败原因XYZ"},
+        ]), "on_fail": "stop", "retry_ask": True},
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-RETRY-ABORT")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "retry_ask"
+    assert respond(admin, run["id"], popup, "abort").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL" and run["error"] == "操作员终止了测试"
+    check = next(item for item in run["items"] if item["item_id"] == "check")
+    after = next(item for item in run["items"] if item["item_id"] == "after")
+    assert check["status"] == "FAIL"
+    assert "原始失败原因XYZ" in (check["message"] or "") and "操作员终止测试" in check["message"]
+    assert after["message"] == "操作员终止测试，本项未执行"
+
+
 def test_retry_ask_not_allowed_in_aging(admin: TestClient) -> None:
     """老化流程勾 retry_ask：无人值守没人点询问弹窗，校验直接拒绝。"""
     definition = v1_script([
@@ -1075,6 +1097,39 @@ def test_v2_retry_attempt_does_not_leak_previous_failure_values(admin: TestClien
     assert run["status"] == "FAIL" and item["attempts"] == 2
     assert item["actual"] == "" and item["expected"] == "" and item["assertions"] == []
     assert "第二次通讯失败" in item["message"]
+
+
+def test_v2_retry_ask_abort_preserves_original_failure_message(admin: TestClient) -> None:
+    """v2 控制流 retry_ask 弹窗终止：按 item_id 路径只保留触发项的原始失败原因，不误伤其他 RUNNING 项语义。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流失败询问终止",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [
+            {
+                **v2_test("check", "结果断言", [
+                    {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂", "message": "V2原始原因ABC"},
+                ]),
+                "on_fail": "stop",
+                "retry_ask": True,
+            },
+            v2_test("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-V2-RETRY-ABORT")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "retry_ask"
+    assert respond(admin, run["id"], popup, "abort").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL" and run["error"] == "操作员终止了测试"
+    check = next(item for item in run["items"] if item["node_id"] == "check")
+    assert check["status"] == "FAIL"
+    assert "V2原始原因ABC" in (check["message"] or "") and "操作员终止测试" in check["message"]
+    # v2 未轮到的节点不预建 item 行（或保持非 PASS），确认后续项没有继续执行通过
+    assert all(item["node_id"] != "after" or item["status"] != "PASS" for item in run["items"])
 
 
 def test_v2_retry_ask_prompts_operator_after_failure(admin: TestClient) -> None:

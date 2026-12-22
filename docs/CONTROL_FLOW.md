@@ -123,6 +123,19 @@ v2 使用递归结构，而不是允许用户任意画边。这样执行语义�
 
 **可选人工输入 `optional_if_set`**：`input` 动作可加 `"optional_if_set": true`——执行时如果目标变量已被前序动作（如 `extract` 从 SN 自动提取）赋了非空值，就跳过弹窗直接使用；变量为空/不存在时才弹窗让员工补录。适合“优先自动推导、推导不出再人工兜底”的字段（如无线探针地址、机器编号后 6 位）。
 
+**探针地址分配 `probe_alloc`**：给 Carvera 无线探针自动分配配对地址——按 SN **后六位去前导零**生成候选地址，查 `probe_addresses` 台账防重复（候选被占自动换下一个），地址写入 `variable`、分配明细存 `save_as`，供后面的设备操作（`M471` 配对）使用。执行器台账按工站隔离，同一地址不会被两台在测产品同时拿到；Excel 表格（`flow_table`）暂不支持该动作：
+
+```json
+{"type": "probe_alloc", "variable": "probe_address", "source": "${sn}", "save_as": "probe_alloc_detail"}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `variable` | 是 | 分配到的地址存入的变量名 |
+| `mode` | 否 | 目前仅 `last6_drop_zero`（SN 后六位去前导零），缺省即它 |
+| `source` | 否 | 自定义 SN 来源（`${变量}` 模板），缺省用本次运行的 SN |
+| `save_as` | 否 | 分配明细（候选、台账命中与否等）存入的变量名 |
+
 **打印变量 `print`**：把变量当前的值记到该测试项，不改变任何判定；单步调试的“打印输出”、执行台的测试项和报告里都能查看：
 
 ```json
@@ -174,7 +187,7 @@ v2 使用递归结构，而不是允许用户任意画边。这样执行语义�
 - **单步调试**：调试运行里同样弹窗（叠在调试窗口上面）；此时关闭调试窗口下发的 `stop` 也能中止它。
 - **老化测试不支持**这三种动作（无人值守，通道会一直等）：`aging.extract_steps` 直接拒绝，提示另存一个不含它们的流程。
 
-**蓝牙配网 `ble_provision`**：给带蓝牙的设备配 WiFi（走 [Carvera-Controller 通讯规约设计](../README.md)第 4 章的 BluFi 配网：BLE 扫描过滤 → GATT 连接 → DH 安全协商（共享密钥异或固定盐值后 MD5 派生 AES-128 密钥）→ 加密下发 SSID/密码 → 设置 STA 模式并触发连接 → 轮询连接状态）。与烧录动作同类（自带链路、不占测试项的通讯项），全自动无弹窗。**帧序号从 0x00 起逐帧递增、分片按 esp-idf 原版语义（每个分片帧数据区前 2 字节被设备跳过：首帧 = 总长小端 2 字节、中间帧 = 剩余长度占位；尾帧不带分片位原样拼接）、DH 用 1024 位**（A1S v0.0.13.0.0.9 真机实测：设备 DHM 模数上限 128 字节，2048 位会被设备拒绝，规约写 2048 位与固件不符）。**协议语义差异、真机踩坑全记录、故障排查表与推荐断言链见 [蓝牙配网标准化文档](BLUFI.md)**：
+**蓝牙配网 `ble_provision`**：给带蓝牙的设备配 WiFi（走 BluFi 配网：BLE 扫描过滤 → GATT 连接 → DH 安全协商（共享密钥异或固定盐值后 MD5 派生 AES-128 密钥）→ 加密下发 SSID/密码 → 设置 STA 模式并触发连接 → 轮询连接状态）。与烧录动作同类（自带链路、不占测试项的通讯项），全自动无弹窗。**帧序号从 0x00 起逐帧递增、分片按 esp-idf 原版语义（每个分片帧数据区前 2 字节被设备跳过：首帧 = 总长小端 2 字节、中间帧 = 剩余长度占位；尾帧不带分片位原样拼接）、DH 用 1024 位**（A1S v0.0.13.0.0.9 真机实测：设备 DHM 模数上限 128 字节，2048 位会被设备拒绝，规约写 2048 位与固件不符）。**协议语义差异、真机踩坑全记录、故障排查表与推荐断言链见 [蓝牙配网标准化文档](BLUFI.md)**：
 
 ```json
 {"type": "ble_provision", "ssid": "${wifi_ssid}", "password": "${wifi_pwd}",
@@ -410,11 +423,11 @@ root/call_identity<identity>/identity_test
 - 创建 `control_events`；
 - 保留旧 v1 脚本、运行和报告。
 
-## 6. 大纲编辑器前端
+## 6. 流程编辑器前端
 
 ### 6.1 技术栈
 
-整个前端为单页 Vue 应用，流程编排用可折叠大纲树编辑器（曾经的 Vue Flow 图形画布已移除——它只负责“把递归树画出来”，连线自动生成、位置自动布局、编辑全在右侧表单，用大纲树编辑同一棵树更直接，也彻底消除了大流程下画布全量重渲染的性能问题）：
+整个前端为单页 Vue 应用。流程编排页提供**四种编辑模式**，共享同一份草稿（互斥挂载，任一时刻只渲染一个；默认跟随流程格式：步骤式 v1 进列表、控制流 v2 进大纲，手动切换后本次会话内记住）：**步骤列表**（`StepListEditor.vue`）、**大纲树**（`OutlineEditor.vue`）、**流程图时间线**（`FlowTimelineEditor.vue`，v2 的默认模式——垂直时间线替代早年的 Vue Flow 画布与纯大纲树：连线自动生成、位置自动布局、卡片就地编辑，兼得图形直观与大流程性能）和 **JSON**（CodeMirror）：
 
 - Vue 3（组合式 API + `<script setup>`）；
 - TypeScript；
@@ -435,14 +448,25 @@ Node.js 只用于开发构建，正常运行不需要 Node.js。
 
 ```text
 src/testsystem/frontend/src/flow/
+├── StepListEditor.vue   步骤列表模式（v1 默认）：步骤折叠卡片、就地编辑、v2 只列顶层节点
 ├── OutlineEditor.vue    大纲树编辑器：行扁平化、折叠/展开、行间插入线、拖拽排序与移入容器、快捷键、搜索、子任务管理、流程摘要、测试项模板入口、V2 简易/专家模式
+├── FlowTimelineEditor.vue 流程图时间线编辑器（v2 默认）：垂直时间线 + 分支泳道，卡片内嵌 Inspector 就地编辑，编译报错可点击定位
+├── TimelineNode.vue     时间线节点卡片组件
+├── TimelineInsert.vue   时间线插入线组件（添加测试项 / 选节点类型）
+├── TimelinePalette.vue  时间线节点调色板
+├── timelineCtl.ts       各时间线组件共享的控制器（滚动/定位等）
 ├── OutlineActionList.vue 大纲内动作列表：单实例 ActionFields、任意位置插入/复制/删除动作
 ├── StepTemplateWizard.vue 测试项模板向导（选模板填关键输入生成测试项，仅 V2 使用）
 ├── templates.ts         常用测试项模板定义与生成
-├── sentence.ts          测试项/控制节点“一句话摘要”
+├── sentence.ts          测试项/控制节点“一句话摘要”（.outline-sentence 摘要行）
+├── actionText.ts        动作一行摘要（列表/时间线的动作摘要与长流程性能优化）
+├── outlineState.ts      折叠/动作展开状态（模块作用域，编辑器互斥挂载切换后不丢）
 ├── JsonFlowEditor.vue   JSON 编辑模式（CodeMirror 6，防抖实时解析写回草稿）
 ├── Inspector.vue        右侧详情面板（五类节点属性表单；动作折叠/插入/复制；simple 模式隐藏高级字段）
-├── ActionFields.vue     十一类动作参数表单（含 Modbus/J-Link/Carvera 具名参数、动作级数据转换、CAN ID；simple 模式隐藏高级项）
+├── ActionFields.vue     全部 17 类动作参数表单（含 Modbus/J-Link/Carvera 具名参数、动作级数据转换、CAN ID、烧录变量；simple 模式隐藏高级项）
+├── SignalSelector.vue   「读取设备信号」动作的信号勾选（内置 + 自定义点表）
+├── VariablePicker.vue   变量选择下拉（流程变量 / 设备信号 / last_response）
+├── DiagnosticParamsPicker.vue 人工弹窗设备诊断参数勾选（整个/分组/单个）
 ├── CodecFields.vue      十进制转换设置（数值类型 / 字节序 / 缩放，响应方向含偏移与字节数）
 ├── FrameFieldsEditor.vue 结构化帧字段表编辑 + 十六进制实时预览
 ├── ParseFieldsEditor.vue “按字段拆分”规则（帧头 / 校验 / 字段表）
@@ -457,12 +481,13 @@ src/testsystem/frontend/src/flow/
 └── types.ts             v2 类型、节点/动作/操作符标签
 ```
 
-构建产物（Vite 输出，随 wheel 发布）：
+构建产物（Vite 双入口输出，随 wheel 发布）：
 
 ```text
 src/testsystem/static/
-├── index.html
-└── assets/index-[hash].js / index-[hash].css
+├── index.html           终端界面入口
+├── hub.html             主数据服务端控制台入口
+└── assets/index-[hash].js / index-[hash].css 等
 ```
 
 产物随源码提交并打入 wheel，产线无需执行 npm。
@@ -470,11 +495,12 @@ src/testsystem/static/
 ### 6.4 编辑器组件职责
 
 - `OutlineEditor.vue`：维护当前子任务、选中路径和折叠状态；按折叠状态把递归树摊平成可见行数组（纯遍历零拷贝），行的增删移动都是 `model.ts` 的不可变路径更新，经 `change` 事件把完整草稿回写父页面。每个序列边界都有细插入线（`＋` 直接插测试项、`▾` 选节点类型，也是精确拖放目标）；行内 ↑↓ 同层移动、`⧉` 递归复制、删除；双击名称 / `F2` 就地重命名；键盘 `Enter` 下方插入、`Ctrl+Enter` 插入容器首个子组、`Ctrl+D` 复制、`Delete` 删除、`Alt+↑/↓` 移动、`↑/↓` 切换选中、`Esc` 取消；工具行搜索按名称 / 动作 / 条件定位。HTML5 拖拽排序，拖到组头（TRUE/FALSE/分支/循环体）追加进组、拖到容器行进第一个子组、拖到叶子行插到其后、拖到插入线落到该位置。V2 模式额外显示每行下方自然语言摘要、工具行「流程摘要」面板（点击条目跳转）、「＋ 测试项模板」向导入口，以及「简易 / 专家」模式切换（localStorage 记忆，仅 V2 生效；`simple` 通过 props 传给 Inspector/OutlineActionList/ActionFields 隐藏未改动的高级字段；诊断参数选择器与已填写的超时/重试、烧录配置等始终显示）。专家模式下自动关闭并隐藏流程摘要/节点摘要行；工具行收成单排（添加节点、测试项模板、搜索 / 右侧：子任务切换、流程摘要、简易/专家、⋯ 菜单里的展开收起与快捷键说明）；未选中节点时不渲染右侧详情面板，选中后才展开并显示好读的节点位置路径（如“主流程 / 第 1 项”），行内操作按钮在 hover/选中时浮出。
-- `StepListEditor.vue`：步骤列表模式；工具行「＋ 添加节点」菜单与每条步骤插入线的 `＋ / ▾` 都可插入测试项、条件、并行、循环、子任务（与大纲相同的 `prepareNodeForInsert`）；控制节点在列表里显示摘要，点击行切到大纲编辑结构。
+- `StepListEditor.vue`：步骤列表模式；工具行「＋ 添加节点」菜单与每条步骤插入线的 `＋ / ▾` 都可插入测试项、条件、并行、循环、子任务（与大纲相同的 `prepareNodeForInsert`）；控制节点在列表里显示摘要，点击行切到大纲或流程图编辑结构。长流程性能：动作默认只渲染一行摘要（`actionText.ts`），点开才创建 `ActionFields` 表单（同一时刻只渲染一个），步骤卡片用 `v-memo` + `content-visibility: auto`。
+- `FlowTimelineEditor.vue`（+ `TimelineNode.vue` / `TimelineInsert.vue` / `TimelinePalette.vue` / `timelineCtl.ts`）：流程图时间线模式，v2 的默认编辑方式。垂直时间线自上而下铺开节点卡片，条件的 TRUE/FALSE、并行各分支、循环体渲染为常显泳道；点卡片就地内嵌 `Inspector` 字段编辑（复用大纲的全部字段编辑器，编译产物与后端 v2 JSON 一致）；插入线 / 调色板添加节点；只读账号可浏览；流程编排页「编译校验」报错时点错误条目自动切到时间线并定位到对应卡片。简易/专家开关同样生效（`simple` 经 props 下传）。
 - `OutlineActionList.vue`：测试项展开后的动作列表；默认一行摘要，点开就地渲染一个 `ActionFields`（单实例），动作之间/末尾有插入线，支持复制、删除、上下移。
 - `Inspector.vue`：编辑五类节点及失败策略；条件分支、循环体、并行分支内经 `TypeAdder` 添加任意控制节点；子任务调用节点可跳转到被引用子任务。执行动作默认全部收起、点标题展开一个，可在任意位置插入和复制动作。
 - `TypeAdder.vue` / `typeMenu.ts`：一次点击的类型浮层菜单（Teleport 到 body、fixed 定位、底部自动上翻、点外部/Esc/滚动关闭，同一时刻只开一个）。
-- `ActionFields.vue`：编辑十一类测试动作（含「计算表达式」）；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link/Carvera 常用参数使用具名表单；`simple` 为真时隐藏未改动的下发/响应解析格式与烧录高级项（已有非默认设置时照常显示；烧录通道/串口/目标槽位始终可见）。
+- `ActionFields.vue`：编辑全部 17 类测试动作（含 `calc` 计算表达式、`probe_alloc` 探针地址分配、`ble_provision` 蓝牙配网）；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link/Carvera 常用参数使用具名表单；烧录动作带「烧录变量」表单（一行一个「名称 = 值」，支持 `${变量}`）与通道/串口/目标槽位；`simple` 为真时隐藏未改动的下发/响应解析格式与烧录高级项（已有非默认设置时照常显示；烧录通道/串口/目标槽位始终可见）。
 - `AssertionFields.vue`：编辑条件和断言，区间上下限与比较值使用十进制输入。
 - `JsonField.vue`：编辑操作参数和子流程输入，保留临时非法 JSON 的输入状态。
 - `JsonFlowEditor.vue`：CodeMirror 文档变更防抖 300 ms 实时解析，合法即整引用替换草稿、非法显示错误与行号；外部替换草稿在无未同步输入时同步进编辑器。
@@ -483,7 +509,7 @@ src/testsystem/static/
 ### 6.5 `model.ts` 主要函数
 
 - `createNode`：创建五类节点的合法默认结构。
-- `createAction`：创建十一类动作（含 `calc` 计算表达式）。
+- `createAction`：创建全部 17 类动作（含 `calc`、`probe_alloc`、`ble_provision`）。
 - `duplicateFlowNode`：递归深拷贝节点并重生成节点/分支 ID（复制容器时内部不共享 ID）。
 - `emptyDefinition` / `normalizeDefinition`：创建和规范化 v2。
 - `getAt` / `setAt`：按路径读取和不可变更新嵌套对象。
@@ -496,10 +522,14 @@ src/testsystem/static/
 - `currentStepsPath`：计算主流程或当前子任务的 steps 路径。
 - `findSubflowReferences`：递归查找主流程、条件、并行、循环和其他子任务中的引用，防止误删。
 - `pathKey` / `pathId`：生成选择键与行 key/ DOM id。
+- `prepareNodeForInsert`：v1 里插入控制节点时统一升级 v2 / 首个 subflow 补示例子任务（列表、大纲、时间线共用）。
+- `moveStep` / `removeStep` / `removeAction`：列表模式的不可变增删移（保持 v1）。
+- `debugActionKey` / `collectDebugTestNodes`：单步调试的动作断点键（`节点ID#动作序号`）与断点候选递归展开。
+- `retryAskStats` / `setAllRetryAsk`：统计与一键勾选/取消全部测试项的 `retry_ask`（头栏「全部项询问复测」）。
 
 ### 6.6 与页面同步
 
-编辑器不直接调用保存 API。它是受控组件：流程编排页持有草稿（`draft`），大纲/JSON 编辑器经 `change` 事件把更新后的完整 definition 回写，页面继续负责：
+编辑器不直接调用保存 API。它是受控组件：流程编排页持有草稿（`draft`），步骤列表 / 大纲 / 流程图时间线 / JSON 四个编辑器经 `change` 事件把更新后的完整 definition 回写，页面继续负责：
 
 - 编译校验；
 - 创建和更新脚本；
@@ -507,7 +537,7 @@ src/testsystem/static/
 - 生产测试选择；
 - 报告和 MES。
 
-打开脚本或保存回写会直接替换同一份草稿，大纲树按引用变化重新摊平行数组、JSON 编辑器同步文档内容，不存在双向同步循环。
+打开脚本或保存回写会直接替换同一份草稿，大纲树按引用变化重新摊平行数组、时间线重建卡片、JSON 编辑器同步文档内容，不存在双向同步循环。
 
 ## 7. 后端源文件
 
@@ -538,6 +568,8 @@ src/testsystem/static/
 - `_start_control` / `_finish_control`：保存控制事件。
 
 原 `TestExecutor` 仍负责运行生命周期、v1 执行、协议关闭、报告定稿和自动 MES 上传。
+
+v1 步骤式流程的 Excel 表格导入 / 导出（`flow_table.py`）不在本说明范围，见[用户使用手册 §4.5](USER_MANUAL.md) 与[项目开发说明 §7.16](PROJECT_GUIDE.md)。
 
 ## 8. 构建和运行
 

@@ -4,6 +4,8 @@
 > 适用版本：0.9.0
 > 目标：评估现有数据库设计，给出「边缘执行 + 中心存储」的拆分方案，使测试报告与测试流程可以在局域网/互联网间互通
 > 原则：边缘自治、事实单向汇聚、主数据版本化、不共享数据库文件
+>
+> **2026-12 现状**：本文的「边缘-中心同步」提案已在 SQLite 形态落地第一版——`hubsync/` 五个后台线程 + `sync_outbox` 发件箱（业务事务内入队）、`device_profile` 设备身份、**双向**主数据同步（revision 冲突检测，冲突入 `sync_conflicts` 人工处理）、固件下载队列（`sync_firmware`/`sync_waiting`）与更新包分发；中心侧是 `hub/` 的 SQLite（结构版本 6，33+ 张表），不是 PostgreSQL。本文 §7/§8/§12 的提案表名 / 端点 / 事件名与落地实现有出入（实际端点 `/api/v1/ingest/<kind>` 与 `/api/v1/master/*`，kind 为 `master.*` / `run` / `report.state` / `flash.batch` / `aging.batch` / `scan.batch` / `audit`），以 [HUB_ARCHITECTURE.md](HUB_ARCHITECTURE.md) 与代码为准；PostgreSQL / 对象存储仍是规模化时的演进方向。
 
 ## 目录
 
@@ -49,7 +51,7 @@
 现有的 `testsystem.db` 是一份**合格的单机边缘库**，但不是一份可以支撑多工位、跨网络的数据底座。它缺的不是表结构细节，而是三个维度：
 
 1. **设备身份**——没有 `device_id` / `site_id`，工站只是报告上的一个字符串；
-2. **同步模型**——没有 outbox、全局 ID、幂等键、接收时间和删除墓碑；
+2. **同步模型**——当时没有 outbox、全局 ID、幂等键、接收时间和删除墓碑（0.10.0 起已在 SQLite 形态落地第一版：`sync_outbox` 发件箱 + 批次幂等 + `device_profile`，见文首「2026-12 现状」；全局 ID / 删除墓碑仍属 PostgreSQL 目标态）；
 3. **主数据版本**——流程被就地覆盖（`scripts.version + 1`），没有不可变版本表。
 
 因此，正确做法不是把 `testsystem.db` 搬到服务器上，也不是让多台工位共享同一个 `.db` 文件，而是：
@@ -290,7 +292,8 @@
 | 老化轮次 | 边缘 | 边缘 → 中心 | 每 N 分钟 / 任务结束 | 失败轮全量 + 每通道日聚合 |
 | 审计日志 | 边缘 | 边缘 → 中心 | 批量 | 只增 |
 | SN 扫码事件 | 边缘 | 边缘 → 中心 | 扫码/随运行包 | 中心合并成 SN 谱系 |
-| 运行中状态、调试会话、烧录队列 | 边缘 | **不同步** | — | 纯运行时态，中心经心跳展示 |
+| 运行中状态、调试会话 | 边缘 | **不同步** | — | 纯运行时态，中心经心跳展示 |
+| 烧录队列（烧录台任务） | 边缘 | **状态快照上行** | `/api/v1/ingest/flash` 的 `job` | 提交 / 开始 / 结束 / 取消各一份快照（`seq` 单调，旧的丢弃）；无运行的手动烧录记录走 `flash.batch`；串口等连接参数与任务级 options 留在边缘 |
 | 串口/波特率/MQTT 凭据 | 边缘 | **不同步** | — | 本机硬件绑定，绝不进中心 |
 | 备份文件、NC 文件 | 边缘 | 按需 | 手动/发布 | NC 作为流程附件走对象存储；备份不上中心 |
 
@@ -896,8 +899,8 @@ GET /api/v1/edge/manifest?since={cursor}&app_version=0.9.0
 
 | 现有表 | 边缘 | 中心 | 同步策略 |
 | --- | --- | --- | --- |
-| `products` | 保留（本地先扫码后测试） | 合并为 `sn_registry` | 随运行包/扫码事件上行 |
-| `scripts` | 保留为缓存（只读） | `flows` + `flow_versions` | 中心下发，版本化 |
+| `products` | 保留（本地先扫码后测试） | `products`（主数据）+ `sn_registry`（SN 谱系）两张都在 | 随运行包 / 扫码事件上行；主数据**双向同步**（终端可改，冲突 409 入 `sync_conflicts`） |
+| `scripts` | 保留（可编辑，带 `uid` / `hub_revision` / `sync_state` / `content_hash`） | `flows` + `flow_versions` + `flow_drafts` | **双向**：终端可改并 `master/push`，Hub 控制台草稿 → 发布版本化下发（`changes` 日志） |
 | `protocol_configs` | 保留（含本机绑定） | 拆为协议语义模板 + 工站绑定 | 语义下发，绑定不上行 |
 | `settings` | 拆分：`device.yaml` + 本地运维 + 中心配置缓存 | 只存中心级配置 | 按类别处理 |
 | `users` | 保留（离线登录缓存） | 中心账号 + 角色 | 中心下发，本地缓存 |
@@ -907,7 +910,7 @@ GET /api/v1/edge/manifest?since={cursor}&app_version=0.9.0
 | `reports` | 保留（含制品路径） | `reports` + `report_deliveries` | 索引上行，制品进对象存储 |
 | `mes_upload_logs` | 保留（本地尝试记录） | `report_delivery_attempts` | 中心统一投递后以中心为准 |
 | `flash_records` | 保留 | `flash_records` | 独立事件或随运行包 |
-| `flash_jobs` | 保留 | 不上行 | 运行时态 |
+| `flash_jobs` | 保留（任务级 `options_json` 留边缘） | `flash_jobs`（Hub 同名表） | 状态快照上行（`/api/v1/ingest/flash` 的 `job`），完成仍写 `flash_records`（`item_path=flash-job:<id>`） |
 | `flash_auto_numbers` | 保留 | 不需要 | 本地计数器，建议改为单行计数 |
 | `aging_jobs` | 保留 | `aging_jobs` | 任务结束上行 |
 | `aging_channels` | 保留 | `aging_channels` | 任务结束/周期上行 |
@@ -915,6 +918,13 @@ GET /api/v1/edge/manifest?since={cursor}&app_version=0.9.0
 | `audit_logs` | 保留 | `audit_logs` | 批量上行 |
 | `mes_products` / `mes_stations` | 保留（主数据缓存） | 可由 Hub 或 MES 统一维护 | 中心下发或 MES 同步 |
 | `backups`（文件） | 保留 | 不需要 | 边缘运维数据 |
+| `scan_events` | 保留 | `scan_events` | 批量上行（`scan.batch`，按 id 游标） |
+| `probe_addresses` | 保留（无线探针地址台账，工位语义） | 暂不上行 | — |
+| `repair_records` | —（Hub 下发只读） | `repair_records` + `repair_codes` | 控制台登记，随主数据下发 |
+| `device_profile` | 保留（一台一条） | 握手登记到设备表 | 接入 / 握手时上报 |
+| `sync_outbox` / `sync_state` / `sync_errors` / `sync_conflicts` | 保留 | 不需要 | 同步基础设施与冲突处理页 |
+| `sync_firmware` / `sync_waiting` | 保留 | 不需要 | 固件下载重试队列与「流程等固件」等待队列 |
+| `update_packages`（Hub/云端） | — | 更新包仓库表 | 在线更新分发（不涉及边缘表） |
 
 ---
 

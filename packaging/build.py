@@ -182,11 +182,16 @@ VENDOR_TOOLS_REQUIRED = {
         "smartrf_flash_programmer/bin/SmartRFProgConsole.exe",
         "TI SmartRF Flash Programmer（CC2530）",
     ),
+    "cmsis_pack": (
+        ROOT / "vendor" / "cmsis_pack",
+        "Keil.STM32G4xx_DFP.2.2.0.pack",
+        "pyOCD STM32G4 CMSIS 器件包",
+    ),
 }
 
 
 def copy_vendor_tool(release: Path, tag: str) -> None:
-    """把烧录工具目录（峰岹 ForgeWriter、Flash Magic、TI SmartRF）整目录拷进 Windows 发布包。
+    """把烧录工具目录（峰岹 ForgeWriter、Flash Magic、TI SmartRF、CMSIS 器件包）整目录拷进 Windows 发布包。
 
     烧录通道的 tool_path 留空时运行时默认用它们（config.vendor_dir）。工具只在 Windows
     上能跑，Linux 包不带；仓库里缺文件直接报错，不让"静默少带"流到产线。

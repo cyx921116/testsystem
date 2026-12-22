@@ -156,8 +156,8 @@ def static_dir() -> Path:
 def vendor_dir(name: str) -> Path:
     """随程序分发的第三方工具目录：打包版在程序目录 vendor/<name>/（构建脚本从仓库
     vendor/ 原样拷贝），源码运行是仓库根 vendor/<name>/。目前有 forge_writer（峰岹
-    ForgeWriter）、flash_magic（NXP LPC）和 cc_tool（TI SmartRF，CC2530），
-    Windows 发布包都携带。"""
+    ForgeWriter）、flash_magic（NXP LPC）、cc_tool（TI SmartRF，CC2530）和 cmsis_pack
+    （pyOCD 的 CMSIS 器件包，如 STM32G4），Windows 发布包都携带。"""
     if is_frozen():
         return program_dir() / "vendor" / name
     return Path(__file__).resolve().parents[2] / "vendor" / name

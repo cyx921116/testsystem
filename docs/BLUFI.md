@@ -1,9 +1,13 @@
-# 蓝牙配网（BluFi）标准化文档
+# 蓝牙配网（BluFi）与蓝牙 BLE 通讯标准化文档
 
 Makera 机器的蓝牙配网（BluFi）功能已标准化封装：协议栈在 `src/testsystem/blufi.py`，
 流程动作 `ble_provision` 已接入编译器（v1/v2）、执行器、前端流程编辑器与 Excel 导入，
 **测试流程里直接添加动作即可调用**，全自动无弹窗。本文档是唯一权威说明——
 《Carvera-Controller 通讯规约设计 v0.16》第 4 章与固件实现有不符之处，一律以本文档第 3/4 节为准。
+**§8 附「蓝牙配网」与通讯配置页「蓝牙 BLE」通讯项的对照与用法**——两者都用 PC 蓝牙适配器
+（bleak），但互不依赖、配置互不相通。
+配网成功之后机器 WiFi 的两种工作模式（STA 客户端 / SoftAP 被电脑连接）、UDP 广播、TCP 控制
+台、测试流程中段切换 WiFi 通讯（`switch_transport`）与注意事项，见 [WIFI.md](WIFI.md)。
 
 - 协议栈：`blufi.py`（帧编解码、CRC16、AES-128-CFB8、DH 安全协商、分片重组、扫描过滤）
 - 流程动作：`ble_provision`（executor `_execute_ble_provision` → `provision_wifi`）
@@ -178,6 +182,61 @@ Makera 机器的蓝牙配网（BluFi）功能已标准化封装：协议栈在 `
 - WPA3-only 热点：机器按 WPA2 接入，需热点为 WPA2/WPA3 过渡模式（实测过渡模式可用）。
 - 设备端 ESP 日志（Recv STA SSID / WiFi 连接失败原因码）不走 USB 控制台协议帧，
   远程联调时看不到；需现场接 ESP32 日志 UART 才能抓固件内部原因码。
+
+## 8. 蓝牙配网（ble_provision）vs 通讯配置页「蓝牙 BLE」通讯项
+
+两个功能都走 PC 的蓝牙适配器（bleak），**除此之外互不相关**：配置互不相通、互不依赖、
+不共享连接。一句话结论：
+
+> **`ble_provision` 不需要、也不读取通讯配置里的任何蓝牙参数。**
+> 通讯配置页的「蓝牙 BLE」通讯项是给 `request` / `send` / `receive` 动作对 BLE 设备做
+> 通用特征值读写用的；配网动作自带独立链路（烧录、摄像头动作同理，都不占通讯项）。
+
+### 8.1 对照表
+
+| | 蓝牙配网 `ble_provision` | 蓝牙 BLE 通讯项 |
+| --- | --- | --- |
+| 用途 | 给 Makera 机器配 WiFi 凭据（BluFi 协议） | 对 BLE 设备做通用 GATT 特征值读写（应用数据收发） |
+| 目标设备 | Makera 机器的 BluFi 配网服务（固定：服务 `ffff`、写 `ff01`、通知 `ff02`） | 通讯项里自己填的 `address` + 读/写特征 UUID |
+| 协议栈 | `blufi.py`（自建：CRC16、AES-CFB8、DH、分片重组、状态机） | `BluetoothProtocol`（通用写→读透传，编解码按通讯项/动作配置） |
+| 链路生命周期 | **有会话**：连一次 → DH 协商 → 下发 → 触发连接 → 轮询状态 → 关闭 | **无会话**：每个 request/send/receive 动作单独「连接→写→读→断开」 |
+| 配置来源 | 动作字段自身（ssid/password/device_name/options） | 通讯配置页「蓝牙 BLE」通讯项（address、读写特征 UUID、超时、编解码） |
+| 测试项的 protocol/comm 字段 | 仍要选一个协议/通讯项（供同测试项其他动作与系统校验用），**配网动作本身不使用** | 必须选「蓝牙 BLE」通讯项（动作就靠它收发） |
+| 依赖 | bleak（hardware 依赖组） | bleak（hardware 依赖组） |
+| 与机器后续通讯 | 配网成功后机器有 WiFi——后续用 WiFi/TCP 通讯（或 switch_transport 切换）访问机器 | 不涉及 |
+
+### 8.2 蓝牙 BLE 通讯项怎么配（通讯配置页 → 新建通讯项 → 协议选「蓝牙 BLE」）
+
+| 字段 | 说明 | 默认 |
+| --- | --- | --- |
+| 设备 MAC / 标识（address） | 目标 BLE 设备地址（bleak 接受的 MAC/UUID 标识），必填 | AA:BB:CC:DD:EE:FF |
+| 写入特征 UUID（write_characteristic） | `send` / `request` 动作写数据的特征值，必填 | `0000ffe1-…`（Nordic UART 风格透传常见值） |
+| 读取特征 UUID（read_characteristic） | `request` / `receive` 动作读响应的特征值，必填 | 同上 |
+| 写入后等待应答（write_with_response） | true=带响应写（可靠），false=无响应写 | true |
+| 通讯超时（timeout_ms） | 建连+收发的总时限 | 5000 |
+| 编码 / 编解码字段 | 发送/接收的数据转换（文本/HEX/数值、字节序、缩放等），与串口通讯项同一套 | utf-8 |
+
+用法（测试项协议选「蓝牙 BLE」、通讯项选上面建的那一条）：
+
+```json
+{"type": "request", "data": "AT+VERSION?", "receive_format": "text"}
+{"type": "send", "data": "${cmd_hex}", "send_format": "hex"}
+{"type": "receive", "timeout_ms": 3000}
+```
+
+注意：每个动作都是独立的一次 BLE 连接（连接→写→读→断开），适合低频指令收发；
+需要持续会话/订阅通知的设备不适用（那是配网栈或专用驱动的领域）。
+经典蓝牙 SPP 设备不走这里——先在操作系统配对成虚拟串口，用「串口」协议。
+
+### 8.3 什么时候用哪个（决策）
+
+1. 要给 **Makera 机器**配 WiFi → 测试项里加 `ble_provision`（§1），与通讯配置无关。
+2. 要通过蓝牙**收发业务数据**（读传感器、发指令给 BLE 模块/外设）→ 建一条
+   「蓝牙 BLE」通讯项，测试项的 `request`/`send`/`receive` 动作引用它。
+3. 两者都要 → 同一个测试项里可以共存：`ble_provision` 不占通讯项，其他动作照常用
+   该项的通讯项（例如配网成功后 `switch_transport` 切到 WiFi/TCP 继续测）。
+4. 经典蓝牙 SPP（非 BLE GATT）→ 操作系统配对成虚拟串口 + 「串口」协议，两者都不用。
+
 
 
 
