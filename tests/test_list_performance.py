@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 import testsystem.app as app_module
 from testsystem.database import Database
+from testsystem.utils import utc_time_before_days
 
 
 @pytest.fixture
@@ -127,24 +128,29 @@ def test_fail_ranking_reads_small_field_and_backfills_legacy(isolated_api: Datab
     """失败项排行读 fail_names_json；老报告没有该字段时按 report_json 回填，同名/未执行过滤与旧逻辑一致。"""
     client = TestClient(app_module.app)
     login(client)
+    # 看板只统计最近 FAIL_RANKING_DAYS（7）天的报告：时间戳要跟着当前日期走，写死日期过了窗口排行就是空的
+    finished_at = utc_time_before_days(1)
     _insert_legacy_report(
         isolated_api, report_id="rpt_legacy_a", run_id="run_legacy_a", sn="SN-RANK-1",
-        finished_at="2026-12-11T10:00:00.000Z",
+        finished_at=finished_at,
     )
     # 新格式：fail_names_json 已写好，report_json 是空对象——排行若去解析它就拿不到名字
     isolated_api.execute(
-        "INSERT INTO products(sn, product_model, first_seen_at) VALUES ('SN-RANK-2', 'DEMO-100', '2026-12-11T11:00:00.000Z')"
+        "INSERT INTO products(sn, product_model, first_seen_at) VALUES ('SN-RANK-2', 'DEMO-100', ?)",
+        (finished_at,),
     )
     isolated_api.execute(
         "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, station, "
         "operator, status, started_at, finished_at) VALUES ('run_legacy_b', 'SN-RANK-2', 'DEMO-100', 1, 1, '{}', "
-        "'STATION-01', 'bench', 'FAIL', '2026-12-11T11:00:00.000Z', '2026-12-11T11:00:00.000Z')"
+        "'STATION-01', 'bench', 'FAIL', ?, ?)",
+        (finished_at, finished_at),
     )
     isolated_api.execute(
         "INSERT INTO reports(id, report_no, sn, run_id, product_model, station, operator, script_name, script_version, "
         "script_id, status, summary_json, fail_names_json, report_json, started_at, finished_at, duration_ms) "
         "VALUES ('rpt_legacy_b', 'RPT-b', 'SN-RANK-2', 'run_legacy_b', 'DEMO-100', 'STATION-01', 'bench', '新流程', 1, 1, "
-        "'FAIL', '{}', '[\"电压检查\", \"电压检查\"]', '{}', '2026-12-11T11:00:00.000Z', '2026-12-11T11:00:00.000Z', 1000)"
+        "'FAIL', '{}', '[\"电压检查\", \"电压检查\"]', '{}', ?, ?, 1000)",
+        (finished_at, finished_at),
     )
 
     ranking = client.get("/api/dashboard").json()["fail_ranking"]

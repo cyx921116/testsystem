@@ -9,7 +9,8 @@ import { toast } from "./toast";
 
 /**
  * Carvera 设备文件下拉：所有带 picker 的文件参数输入框共用一个 datalist，
- * 聚焦时按当前路径的目录部分加载设备文件列表（选中目录后再次聚焦可逐级进入）。
+ * 聚焦时按当前路径的目录部分加载设备文件列表。
+ * file 模式只给文件候选（目录不当文件结果给出）；dir 模式只给目录；any 模式两者都列。
  */
 export const carveraFiles = reactive({
   entries: [] as CarveraFileEntry[],
@@ -37,7 +38,11 @@ export async function loadCarveraFileOptions(mode: "file" | "dir" | "any", curre
     } else {
       entries = await fetchEntries(parent);
     }
-    carveraFiles.entries = mode === "dir" ? entries.filter((entry) => entry.directory) : entries;
+    carveraFiles.entries = mode === "dir"
+      ? entries.filter((entry) => entry.directory)
+      : mode === "file"
+        ? entries.filter((entry) => !entry.directory)
+        : entries;
     lastError = "";
   } catch (error) {
     carveraFiles.entries = [];

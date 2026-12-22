@@ -31,6 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..auth import SESSION_COOKIE, AuthService, create_auth_router
+from ..backup import BackupManager
 from .. import config as terminal_config
 from ..version import APP_VERSION
 from .admin import create_admin_router
@@ -50,6 +51,7 @@ from .features import FEATURES, ROLE_DEFAULTS, allowed, required_features
 from .firmware import create_firmware_console_router, create_firmware_router
 from .ingest import create_ingest_router
 from .live import create_live_router
+from .maintenance import Maintenance
 from .master import create_master_router
 from .relay import create_relay_router
 from .repairs import create_repairs_router
@@ -193,6 +195,10 @@ def create_app(
     if role == "hub":
         ctx.uplink = UplinkManager(db, db.path.parent, artifacts)
         ctx.journal = ctx.uplink.journal
+        # 数据备份（在线备份 hub.db + 固件仓，与终端同一个 BackupManager）与后台维护
+        # （清超期老化轮次/操作日志、按设置自动备份）：系统页「立即备份 / 立即清理」也走它们
+        ctx.backups = BackupManager(db, db_file_name=db.path.name)
+        ctx.maintenance = Maintenance(db, ctx.backups)
         # 终端自动发现的 UDP 应答：网址按启动配置里的端口和监听地址（没登记启动配置时按默认端口、全部网卡）
         web = terminal_config.active_settings()
         ctx.discovery = DiscoveryService(
@@ -229,6 +235,9 @@ def create_app(
                 ctx.uplink.start()
             # 「允许终端自动发现本服务端」开着的话，开始应答局域网里的探测
             ctx.discovery.start()
+            # 数据维护：启动先跑一轮（清超期数据 + 到期自动备份），之后每 6 小时一轮；
+            # run_once 有自己的锁，与「立即清理」按钮并发也排队执行
+            ctx.maintenance.start()
         # 例行清理：超期的控制台操作日志；固件仓库里登记没成功留下的孤儿文件和上传中断的临时文件
         prune_console_audit(db)
         if role == "hub":
@@ -237,12 +246,16 @@ def create_app(
         if role == "hub":
             ctx.uplink.stop()
             ctx.discovery.stop()
+            ctx.maintenance.stop()
 
     hub = FastAPI(title=_TITLES[role], version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
     # 供测试与运维脚本拿到上报管理器/上下文/登录限流器（不在接口里暴露）
     hub.state.uplink = ctx.uplink
     hub.state.context = ctx
     hub.state.login_throttle = throttle
+    if role == "hub":
+        hub.state.backups = ctx.backups
+        hub.state.maintenance = ctx.maintenance
 
     @hub.middleware("http")
     async def authenticate_request(request: Request, call_next: Any) -> Any:

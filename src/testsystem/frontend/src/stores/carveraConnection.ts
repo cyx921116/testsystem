@@ -2,7 +2,8 @@
  * Carvera 连接共享仓库（模块级单例）：手动控制页与设备诊断页共用。
  *
  * 后端的 Carvera 手动会话（/api/manual/carvera/*）同一时间只有一个，两个页面共享
- * 同一个连接与 2 秒状态/诊断轮询：在「手动控制 ↔ 设备诊断」之间切换不断开，
+ * 同一个连接与后台状态/诊断轮询（后端 500ms ? / 700ms diagnose、前端 500ms 快照刷新）：
+ * 在「手动控制 ↔ 设备诊断」之间切换不断开，
  * 离开这两个页面（路由离开守卫）或刷新/关闭标签页（pagehide beacon）才释放连接，
  * 串口/USB 设备不会被页面占着没人管。
  */
@@ -40,13 +41,22 @@ export const connection = ref<CarveraConnection>({ connected: false });
 export const connecting = ref(false);
 export const connError = ref("");
 
-// ---------- 设备状态与诊断（连接后每 2 秒轮询） ----------
+// ---------- 设备状态与诊断（后端会话按 Makera Studio 节奏轮询机器：500ms ? / 700ms diagnose；前端每 500ms 拉内存快照） ----------
 export const status = ref<any>(null);
 export const statusError = ref("");
 export const updatedAt = ref("");
 export const diag = ref<any>(null);
 export const diagError = ref("");
 export const diagUpdatedAt = ref("");
+/** 会话从 /sd/config.txt 解析的机器参数（软限位、间隙位、默认转速等）与身份/时间信息 */
+export const machineConfig = ref<any>(null);
+export const deviceInfo = ref<Record<string, any>>({});
+/** 会话后台状态（busy=有指令正在执行；心跳按最后收包时刻监测，30s 无数据判失活） */
+export const sessionBusy = ref(false);
+export const currentOp = ref<string | null>(null);
+export const currentOpElapsedMs = ref(0);
+export const heartbeat = ref<{ ok: boolean; age_ms: number; timeout_ms: number; grace_ms: number } | null>(null);
+export const diagnosePolling = ref(true);
 
 export const connected = computed(() => connection.value.connected);
 /** 记住的串口这次没检测到（设备没插/换了口）：下拉里保留它并标注，不悄悄改选别的口 */
@@ -64,9 +74,9 @@ export const connectionLabel = computed(() => {
   return "内置仿真";
 });
 
-/** 连接后展示的产品型号：优先设备自报（状态轮询的 model），否则用连接前选的产品 */
+/** 连接后展示的产品型号：优先设备自报（状态轮询或初始化 model 查询），否则用连接前选的产品 */
 export const displayModel = computed(() => {
-  const fromDevice = String(status.value?.model ?? "").trim();
+  const fromDevice = String(status.value?.model ?? "").trim() || String(deviceInfo.value?.model ?? "").trim();
   if (fromDevice) return fromDevice;
   return selectedProduct.value.trim();
 });
@@ -108,6 +118,12 @@ export function markDisconnected() {
   diag.value = null;
   diagError.value = "";
   diagUpdatedAt.value = "";
+  machineConfig.value = null;
+  deviceInfo.value = {};
+  sessionBusy.value = false;
+  currentOp.value = null;
+  currentOpElapsedMs.value = 0;
+  heartbeat.value = null;
 }
 
 /** 连接参数初值：本机记住的上次参数 → 通讯配置页保存的 Carvera 配置 → 默认值。 */
@@ -232,8 +248,8 @@ async function restoreConnection() {
       wifiHost.value = state.host || wifiHost.value;
       wifiPort.value = state.tcp_port ?? wifiPort.value;
     }
-    await refreshStatus();
-    refreshDiag();
+    await refreshState();
+    void refreshAll();
   } catch (error) {
     console.warn("恢复 Carvera 连接状态失败", error);
   }
@@ -265,7 +281,8 @@ export async function connect(): Promise<boolean> {
       statusError.value = "";
       updatedAt.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
     }
-    refreshDiag();
+    void refreshState();
+    void refreshAll();
     return true;
   } catch (error) {
     const message = (error as Error).message;
@@ -293,7 +310,8 @@ export async function connectSimulator(): Promise<boolean> {
       statusError.value = "";
       updatedAt.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
     }
-    refreshDiag();
+    void refreshState();
+    void refreshAll();
     return true;
   } catch (error) {
     const message = (error as Error).message;
@@ -319,6 +337,12 @@ export async function disconnect() {
   diag.value = null;
   diagError.value = "";
   diagUpdatedAt.value = "";
+  machineConfig.value = null;
+  deviceInfo.value = {};
+  sessionBusy.value = false;
+  currentOp.value = null;
+  currentOpElapsedMs.value = 0;
+  heartbeat.value = null;
 }
 
 /** 离开两个页面或关闭标签页时释放连接（sendBeacon 保证页面卸载后请求仍会发出）。 */
@@ -332,25 +356,48 @@ export function release() {
   }
 }
 
-// ---------- 轮询：状态 + 诊断共用一个 2 秒定时器；未连接时各函数直接返回 ----------
+// ---------- 轮询：后端会话负责与机器通讯（500ms ? / 700ms diagnose），前端只拉内存快照 ----------
 
 let pollTimer = 0;
-let statusPending = false;
-let diagPending = false;
+let statePending = false;
 
 function beginUpdate(refValue: { value: string }) {
   refValue.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
 }
 
-/** 查询并渲染机器状态；上一次请求未返回时跳过本轮，避免慢连接下请求堆积。 */
-export async function refreshStatus() {
-  if (!connected.value || statusPending) return;
-  statusPending = true;
+function applySnapshot(data: any) {
+  if (!data?.connected) {
+    markDisconnected();
+    return;
+  }
+  if (data.status) {
+    status.value = data.status;
+    if (data.status_updated_at) beginUpdate(updatedAt);
+  }
+  if (data.diag) {
+    diag.value = data.diag;
+    diagUpdatedAt.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+  }
+  // 偶发单次轮询超时不闪红「通讯异常」（Makera Studio 30s 心跳才判死）：连续 3 次失败或心跳超时再亮告警
+  const bad = Number(data.poll_failures ?? 0) >= 3 || (data.heartbeat && !data.heartbeat.ok);
+  statusError.value = bad ? String(data.comm_error || "机器心跳超时：超过 30 秒未收到数据") : "";
+  diagError.value = data.diag ? "" : statusError.value;
+  machineConfig.value = data.machine_config ?? machineConfig.value;
+  deviceInfo.value = data.device_info ?? deviceInfo.value;
+  sessionBusy.value = !!data.busy;
+  currentOp.value = data.current_op ?? null;
+  currentOpElapsedMs.value = Number(data.current_op_elapsed_ms ?? 0);
+  heartbeat.value = data.heartbeat ?? null;
+  if (data.diagnose_polling !== undefined) diagnosePolling.value = Boolean(data.diagnose_polling);
+}
+
+/** 拉取后端会话缓存快照（纯内存读取，不向机器发帧）；上一次未返回时跳过。 */
+export async function refreshState() {
+  if (!connected.value || statePending) return;
+  statePending = true;
   try {
-    const data = await api<{ result: any }>(`${CONNECT_API}/execute`, { method: "POST", body: { operation: "status", params: {} } });
-    status.value = data.result ?? null;
-    statusError.value = "";
-    beginUpdate(updatedAt);
+    const data = await api<any>(`${CONNECT_API}/state`);
+    applySnapshot(data);
   } catch (error) {
     if (isNotConnected(error)) {
       markDisconnected();
@@ -358,46 +405,42 @@ export async function refreshStatus() {
     }
     statusError.value = (error as Error).message;
   } finally {
-    statusPending = false;
+    statePending = false;
   }
 }
 
-/** 查询并渲染诊断数据；与状态同节奏轮询。 */
+/** 兼容旧调用：立即同步后端最新缓存快照（状态由会话后台 500ms 轮询机器持续更新）。 */
+export async function refreshStatus() {
+  await refreshState();
+}
+
+/** 兼容旧调用：同步最新诊断缓存（后台 diagnose 轮询持续更新）。 */
 export async function refreshDiag() {
-  if (!connected.value || diagPending) return;
-  diagPending = true;
-  try {
-    const data = await api<{ result: any }>(`${CONNECT_API}/execute`, { method: "POST", body: { operation: "diagnose", params: {} } });
-    diag.value = data.result ?? null;
-    diagError.value = "";
-    beginUpdate(diagUpdatedAt);
-  } catch (error) {
-    if (isNotConnected(error)) {
-      markDisconnected();
-      return;
-    }
-    diagError.value = (error as Error).message;
-  } finally {
-    diagPending = false;
-  }
+  await refreshState();
 }
 
-/** 页面级手动刷新：状态与诊断一起拉。 */
-export function refreshAll() {
-  refreshStatus();
-  refreshDiag();
+/** 页面级手动「刷新」：让后端立即做一次 ? 与 diagnose 轮询并回写快照。 */
+export async function refreshAll() {
+  if (!connected.value) return;
+  try {
+    const data = await api<any>(`${CONNECT_API}/refresh`, { method: "POST", body: {} });
+    applySnapshot(data);
+  } catch (error) {
+    if (isNotConnected(error)) markDisconnected();
+    else statusError.value = (error as Error).message;
+  }
 }
 
 /**
  * 在共享会话上执行一条设备操作（不带页面级的日志/结果回显，由调用方自行处理）：
  * 返回是否成功与结果/错误信息；连接被断开（409）时顺带把页面置回未连接。
+ * 成功后拉一次缓存快照并触发后端紧接一轮状态/诊断轮询，不再每次按钮点击额外发两条机器查询。
  */
 export async function executeOp(op: string, params: Record<string, any>): Promise<{ ok: boolean; result?: any; message?: string }> {
   if (!connected.value) return { ok: false, message: "设备未连接：请先连接设备" };
   try {
     const data = await api<{ result: any }>(`${CONNECT_API}/execute`, { method: "POST", body: { operation: op, params } });
-    refreshStatus();
-    refreshDiag();
+    void refreshState();
     return { ok: true, result: data.result };
   } catch (error) {
     if (isNotConnected(error)) {
@@ -435,7 +478,6 @@ export async function bootstrap() {
 function ensurePolling() {
   if (pollTimer) return;
   pollTimer = window.setInterval(() => {
-    refreshStatus();
-    refreshDiag();
-  }, 2000);
+    void refreshState();
+  }, 500);
 }

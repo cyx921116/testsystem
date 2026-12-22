@@ -288,7 +288,7 @@ function printReport() {
 .report-loading { padding: 40px; text-align: center; color: var(--text-2); }
 .report-loading p { margin-bottom: 14px; }
 .trash-notice { margin-bottom: 14px; align-items: center; justify-content: space-between; }
-.report-verdict { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.report-verdict { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 12px; }
 .report-verdict strong { font-size: 20px; font-weight: 700; letter-spacing: .02em; }
 .report-verdict strong.pass { color: var(--pass); }
 .report-verdict strong.fail { color: var(--fail); }

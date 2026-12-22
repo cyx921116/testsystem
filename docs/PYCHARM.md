@@ -116,7 +116,7 @@
 | 项目 | 干什么 |
 | --- | --- |
 | `src/` | **全部源码**：`src/main.py` 启动入口；`src/testsystem/` 后端包（`app.py` 全部接口、`executor.py` 测试执行、`protocols.py` 通讯协议、`database.py` 数据库、`auth.py` 登录权限、`aging.py` 老化……）；`src/testsystem/frontend/` 前端源码；`src/testsystem/static/` 前端**构建产物**（页面实际从这里读） |
-| `tests/` | 452 个自动化测试（pytest），push 后 CI 跑的就是它们 |
+| `tests/` | 约 1200 个自动化测试（pytest，只收集这个目录），push 后 CI 跑的就是它们 |
 | `docs/` | 全部文档（API 参考、部署手册、新手指南、CI/CD、故障排查、路线图……） |
 | `packaging/` | 打包发版：`build.py` 构建脚本、`testsystem.spec`（PyInstaller 配置）、`linux/` systemd 安装、`windows/` 启动 .bat |
 | `.github/workflows/ci.yml` | CI/CD 流水线：push 自动检查、打 tag 自动出双平台发布包 |
@@ -157,7 +157,7 @@
 3. Terminal 里 `uv sync --extra hardware` 建本项目 `.venv`，PyCharm 解释器指向它（第 2 节）；
 4. `uv run testsystem` 起服务验证（浏览器 <http://127.0.0.1:8000>，默认账号见 [部署手册](DEPLOY.md)）；
 5. 首次 push 时 PyCharm / Git 凭据管理器会弹 GitHub 登录，登录一次即可；
-6. **要在这台电脑跑真实数据**：从原电脑把 `data\`（以及 8000 实例用的 `src\data\`，如果在用）拷过来——测试数据不在 GitHub 上，新克隆里没有；
+6. **要在这台电脑跑真实数据**：产线基础数据（流程库、固件仓、加工文件）已随仓库 `src\data\` 入库，新克隆自带、发布包也会打进；只有运行期产生的本地数据（报告、SN 记录、日志）不在 GitHub 上，需要时从原电脑把 `data\` 拷过来；
 7. 确认能跑、能推之后，原电脑上的旧目录就是普通文件夹了，可随意处置。
 
-注意：一台电脑上的本地数据（测试报告、SN 记录）不会自动同步到另一台——多机共享数据走的是"数据库中心化"规划，见 [路线图](ROADMAP.md)。
+注意：一台电脑上的本地数据（测试报告、SN 记录）不会自动同步到另一台——多机共享数据已经用「主数据服务端（Hub）」实现（流程 / 固件下发、测试数据上行），部署见 [HUB_DEPLOY.md](HUB_DEPLOY.md)；「工位直连中心 PostgreSQL」的共库方案仍只是路线图里的备选，见 [路线图](ROADMAP.md)。

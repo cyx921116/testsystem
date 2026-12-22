@@ -57,6 +57,41 @@ def test_submit_runs_and_records(env):
     assert job_row["firmware_sha256"] == record["firmware_sha256"]
 
 
+def test_job_options_flow_through_submit_and_records(env):
+    """行级烧录选项（擦除/校验/复位/超时）随任务落库，查询与失败留痕都用同一份。"""
+    import json as _json
+
+    jobs = env.submit([{
+        "backend": "simulator", "config": {"step_delay_ms": 0},
+        "firmware": "app_v9.9.9.bin", "sn": "SN-OPT", "target": "",
+        # 只关校验 + 显式超时：erase/reset 没传，提交时补成默认 True
+        "options": {"verify": False, "timeout_ms": 123456},
+    }], "STATION-1", "op")
+    job_row = env._db.one("SELECT * FROM flash_jobs WHERE sn = 'SN-OPT'")
+    options = _json.loads(job_row["options_json"])
+    assert options["verify"] is False
+    assert options["erase"] is True and options["reset"] is True
+    assert options["timeout_ms"] == 123456
+
+    finished = wait_finished(env, jobs[0]["id"])
+    assert finished["status"] == "OK", finished["message"]
+    assert finished["options"]["verify"] is False and finished["options"]["timeout_ms"] == 123456
+
+    # 失败留痕（无工具输出的资源冲突失败也走 request 构造）：这里直接验证查询口带出选项即可
+    env._record_failure(env.get(jobs[0]["id"]), jobs[0]["id"], "串口被占用", 0)
+    assert finished["options"] == env.get(jobs[0]["id"])["options"]
+
+
+def test_job_without_options_defaults_to_empty(env):
+    """没传 options 的任务：落库为默认选项（全 True、无显式超时），执行行为与旧行为一致。"""
+    env.submit([{"backend": "simulator", "config": {"step_delay_ms": 0}, "firmware": "app_v9.9.9.bin", "sn": "SN-NOPT", "target": ""}], "STATION-1", "op")
+    import json as _json
+
+    job_row = env._db.one("SELECT * FROM flash_jobs WHERE sn = 'SN-NOPT'")
+    options = _json.loads(job_row["options_json"])
+    assert options == {"erase": True, "verify": True, "reset": True}
+
+
 def test_job_execution_resolves_pinned_version(env):
     """执行按提交时钉住的固件 ID 解析：当前版本已切到新版，跑的还是提交时那版。"""
     from pathlib import Path as _Path

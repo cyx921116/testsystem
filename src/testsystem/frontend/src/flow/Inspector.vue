@@ -8,6 +8,7 @@ import { clone, createAction, createId, createNode, setAt } from "./model";
 import ActionFields from "./ActionFields.vue";
 import AssertionFields from "./AssertionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
+import DiagnosticParamsPicker from "./DiagnosticParamsPicker.vue";
 import JsonField from "./JsonField.vue";
 import TypeAdder from "./TypeAdder.vue";
 import { actionSummary, actionTitle } from "./actionText";
@@ -18,6 +19,8 @@ const props = defineProps<{
   node: FlowNode;
   path: Path;
   currentFlow: string;
+  /** 简易模式：隐藏节点 ID 等高级项；诊断参数、已修改的超时/重试与动作设置照常显示 */
+  simple?: boolean;
 }>();
 const emit = defineEmits<{
   update: [updater: (node: FlowNode) => FlowNode];
@@ -34,6 +37,35 @@ function update(patch: Partial<FlowNode>) {
 
 function inputValue(event: Event): string {
   return (event.target as HTMLInputElement).value;
+}
+
+/** 把内部路径翻译成好读的位置说明（如“主流程 / 第 1 项”“TRUE 分支 / 第 2 项”）。 */
+const pathText = computed(() => {
+  const parts: string[] = [];
+  props.path.forEach((segment, index) => {
+    if (segment === "steps") parts.push(index === 0 ? "主流程" : "步骤");
+    else if (typeof segment === "number") parts.push(`第 ${segment + 1} 项`);
+    else if (segment === "then") parts.push("TRUE 分支");
+    else if (segment === "else") parts.push("FALSE 分支");
+    else if (segment === "branches") parts.push("并行分支");
+    else if (segment === "subflows") parts.push("子任务");
+    else if (segment !== "steps") parts.push(String(segment));
+  });
+  return parts.filter((part) => !/^(then|else|branches|subflows)$/.test(part)).join(" / ");
+});
+
+/** 简易模式默认收起的高级字段：一旦填了非默认值就照常显示，避免已有配置被隐藏。 */
+const showTiming = computed(() => !props.simple
+  || Number(props.node.timeout_ms ?? 5000) !== 5000
+  || Number(props.node.retries ?? 0) !== 0);
+const showMaxIterations = computed(() => !props.simple
+  || props.node.mode === "while"
+  || Number(props.node.max_iterations ?? 20) !== 20);
+const showSubflowInputs = computed(() => !props.simple
+  || Object.keys(props.node.inputs || {}).length > 0);
+/** 分支 ID 默认（branch_…）在简易模式隐藏；流程里已自定义过就照常显示。 */
+function showBranchId(branch: { id?: string }): boolean {
+  return !props.simple || Boolean(branch.id && !/^branch_/.test(branch.id));
 }
 
 function mutate(updater: (next: FlowNode) => void) {
@@ -93,6 +125,17 @@ function duplicateAction(index: number) {
   activeAction.value = index + 1;
 }
 
+/** 屏蔽/恢复单个动作：屏蔽的动作执行时跳过（不执行、不占通讯与超时预算），行内胶囊标出。
+ *  流程图编辑器（以及之前的大纲编辑器）的动作行都在这个面板里，⊘ 开关必须在这里。 */
+function toggleActionDisabled(index: number) {
+  mutate((next) => {
+    const action = next.actions![index];
+    if (!action) return;
+    if (action.disabled === true) delete action.disabled;
+    else action.disabled = true;
+  });
+}
+
 function moveBranch(index: number, direction: -1 | 1) {
   mutate((next) => {
     const branches = next.branches!;
@@ -139,10 +182,11 @@ function onProtocolChange(event: Event) {
     <div class="pilot-inspector-title">
       <span>{{ nodeLabels[node.type] }}</span>
       <strong>{{ node.name }}</strong>
-      <small>{{ path.join(" / ") }}</small>
+      <small>{{ pathText }}</small>
     </div>
+    <p v-if="simple" class="pilot-simple-note">简易模式：隐藏节点 ID 等高级项；诊断参数、已修改的超时/重试与动作设置照常显示。切到「专家」可编辑全部项。</p>
     <label class="pilot-field"><span>节点名称</span><input :value="node.name" @input="update({ name: inputValue($event) })"></label>
-    <label class="pilot-field"><span>节点 ID</span><input :value="node.id" @input="update({ id: inputValue($event) })"></label>
+    <label v-if="!simple" class="pilot-field"><span>节点 ID</span><input :value="node.id" @input="update({ id: inputValue($event) })"></label>
     <label class="pilot-field">
       <span>失败策略</span>
       <select :value="node.on_fail" @change="update({ on_fail: inputValue($event) as 'stop' | 'continue' })">
@@ -169,7 +213,12 @@ function onProtocolChange(event: Event) {
         </select>
       </label>
       <CommItemPicker :protocol="node.protocol || ''" :comm="node.comm" @change="(comm) => update({ comm })" />
-      <div class="pilot-field-grid">
+      <DiagnosticParamsPicker
+        v-if="node.protocol === 'carvera'"
+        :value="node.diagnostic_params || []"
+        @change="(diagnostic_params) => update({ diagnostic_params })"
+      />
+      <div v-if="showTiming" class="pilot-field-grid">
         <label class="pilot-field"><span>超时 ms</span><input type="number" :value="node.timeout_ms" @input="update({ timeout_ms: Number(inputValue($event)) })"></label>
         <label class="pilot-field"><span>重试</span><input type="number" :value="node.retries" @input="update({ retries: Number(inputValue($event)) })"></label>
       </div>
@@ -191,22 +240,24 @@ function onProtocolChange(event: Event) {
           <div class="pilot-action-insert">
             <TypeAdder :options="actionLabels" label="＋" compact title="在此插入动作" @add="(type) => insertActionAt(index, type)" />
           </div>
-          <div class="pilot-action-editor" :class="{ expanded: activeAction === index }">
+          <div class="pilot-action-editor" :class="{ expanded: activeAction === index, masked: action.disabled === true }">
             <div class="pilot-action-toolbar" :title="activeAction === index ? '收起字段' : '展开字段'" @click="toggleAction(index)">
               <span class="pilot-action-summary">
                 <i>{{ index + 1 }}</i>
                 <span class="pilot-action-caret">{{ activeAction === index ? "▾" : "▸" }}</span>
                 <strong>{{ actionTitle(action) }}</strong>
                 <small>{{ actionSummary(action) }}</small>
+                <span v-if="action.disabled === true" class="pilot-action-masked-chip" title="执行时跳过这个动作；点右侧 ⊘ 恢复">已屏蔽</span>
               </span>
               <div @click.stop>
+                <button type="button" class="pilot-action-mask" :class="{ on: action.disabled === true }" :title="action.disabled === true ? '恢复执行这个动作' : '屏蔽这个动作（执行时跳过）'" @click="toggleActionDisabled(index)">⊘</button>
                 <button type="button" title="上移动作" :disabled="index === 0" @click="moveAction(index, -1)">↑</button>
                 <button type="button" title="下移动作" :disabled="index === node.actions!.length - 1" @click="moveAction(index, 1)">↓</button>
                 <button type="button" title="复制动作" @click="duplicateAction(index)">⧉</button>
                 <button type="button" title="删除动作" @click="removeActionAt(index)">×</button>
               </div>
             </div>
-            <ActionFields v-if="activeAction === index" :action="action" :protocol="node.protocol" :comm="node.comm" @change="(updated) => mutate((next) => { next.actions![index] = updated; })" />
+            <ActionFields v-if="activeAction === index" :action="action" :protocol="node.protocol" :comm="node.comm" :simple="simple" @change="(updated) => mutate((next) => { next.actions![index] = updated; })" />
           </div>
         </template>
         <div class="pilot-action-insert end">
@@ -245,8 +296,8 @@ function onProtocolChange(event: Event) {
             </div>
           </div>
           <label class="pilot-field"><span>分支名称</span><input :value="branch.name" @input="mutate((next) => { next.branches![index].name = inputValue($event); })"></label>
-          <label class="pilot-field"><span>分支 ID</span><input :value="branch.id" @input="mutate((next) => { next.branches![index].id = inputValue($event); })"></label>
-          <small>{{ branch.steps.length }} 个节点 · 输出路径 <code>${branches.{{ branch.id }}.变量名}</code></small>
+          <label v-if="showBranchId(branch)" class="pilot-field"><span>分支 ID</span><input :value="branch.id" @input="mutate((next) => { next.branches![index].id = inputValue($event); })"></label>
+          <small v-if="showBranchId(branch)">{{ branch.steps.length }} 个节点 · 输出路径 <code>${branches.{{ branch.id }}.变量名}</code></small>
           <TypeAdder :options="nodeLabels" label="+ 添加" @add="(type) => emit('addNested', [...path, 'branches', index, 'steps'], type as NodeType)" />
           <button type="button" class="pilot-delete-button" :disabled="node.branches!.length <= 2" @click="removeBranch(index)">删除此分支</button>
         </div>
@@ -264,7 +315,7 @@ function onProtocolChange(event: Event) {
       </label>
       <label v-if="node.mode === 'count'" class="pilot-field"><span>循环次数</span><input type="number" min="1" max="100" :value="node.count" @input="update({ count: Number(inputValue($event)) })"></label>
       <AssertionFields v-else :value="node.condition!" @change="(condition) => update({ condition })" />
-      <label class="pilot-field"><span>最大迭代次数</span><input type="number" min="1" max="100" :value="node.max_iterations" @input="update({ max_iterations: Number(inputValue($event)) })"></label>
+      <label v-if="showMaxIterations" class="pilot-field"><span>最大迭代次数</span><input type="number" min="1" max="100" :value="node.max_iterations" @input="update({ max_iterations: Number(inputValue($event)) })"></label>
       <label class="pilot-checkbox"><input type="checkbox" :checked="node.break_on_fail" @change="update({ break_on_fail: ($event.target as HTMLInputElement).checked })">失败时中断循环</label>
       <div class="pilot-inspector-section">
         <strong>循环体</strong>
@@ -281,7 +332,7 @@ function onProtocolChange(event: Event) {
         </select>
       </label>
       <button type="button" class="pilot-secondary-button" :disabled="!node.subflow || !definition.subflows?.[node.subflow]" @click="emit('editSubflow', node.subflow!)">编辑此子任务</button>
-      <label class="pilot-field">
+      <label v-if="showSubflowInputs" class="pilot-field">
         <span>输入变量 JSON</span>
         <JsonField :value="node.inputs || {}" @change="(inputs) => update({ inputs: inputs as Record<string, unknown> })" />
       </label>
@@ -305,6 +356,7 @@ function onProtocolChange(event: Event) {
 .pilot-inspector-title > span { display: inline-block; margin-bottom: 6px; padding: 3px 7px; border-radius: 4px; color: var(--primary-strong); background: var(--primary-soft); font-size: 10px; font-weight: 700; }
 .pilot-inspector-title strong { display: block; font-size: 13.5px; }
 .pilot-inspector-title small { display: block; margin-top: 4px; color: var(--text-3); font: 10px var(--mono); overflow-wrap: anywhere; }
+.pilot-simple-note { margin: 0 0 12px; padding: 8px 10px; border: 1px dashed var(--border-strong); border-radius: 6px; color: var(--text-3); background: var(--surface-2); font-size: 10.5px; line-height: 1.6; }
 .pilot-field { display: block; margin-bottom: 10px; }
 .pilot-field > span { display: block; margin-bottom: 4px; color: var(--text-2); font-size: 11.5px; font-weight: 600; }
 .pilot-field input, .pilot-field select, .pilot-field textarea, .pilot-branch-editor input { width: 100%; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 12.5px; background: var(--surface-2); color: var(--text); outline: none; }
@@ -318,6 +370,7 @@ function onProtocolChange(event: Event) {
 .pilot-token-wrap > textarea + .variable-picker-trigger { top: 4px; }
 .pilot-field-hint { display: block; margin-top: 4px; color: var(--text-3); font-size: 10.5px; font-weight: 400; line-height: 1.5; }
 .pilot-field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+@media (max-width: 700px) { .pilot-field-grid { grid-template-columns: 1fr; } }
 .pilot-inspector-section { padding-top: 12px; margin-top: 13px; border-top: 1px dashed var(--border); }
 .pilot-inspector-section > strong { display: block; margin-bottom: 10px; font-size: 12px; }
 .pilot-secondary-button { display: inline-block; margin: 0 5px 7px 0; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface-2); font-size: 11.5px; }
@@ -335,6 +388,11 @@ function onProtocolChange(event: Event) {
 .pilot-action-caret { flex: none; color: var(--text-3); font-size: 9px; }
 .pilot-action-summary strong { flex: none; font-size: 12px; }
 .pilot-action-summary small { min-width: 0; overflow: hidden; color: var(--text-3); font-size: 10.5px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+/* 已屏蔽的动作：摘要划线淡化 + 胶囊；⊘ 保持高亮，一眼看得出再点一下就恢复 */
+.pilot-action-editor.masked .pilot-action-summary strong,
+.pilot-action-editor.masked .pilot-action-summary small { opacity: .55; text-decoration: line-through; }
+.pilot-action-masked-chip { flex: none; padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
+.pilot-action-toolbar button.pilot-action-mask.on { border-color: rgba(245, 192, 68, .5); color: var(--warning); background: var(--warning-soft); }
 /* 动作之间的插入线：3px 细条，＋ 浮在边界上，悬停相邻卡片时出现 */
 .pilot-action-insert { position: relative; z-index: 2; height: 3px; }
 .pilot-action-insert.end { height: auto; padding: 6px 0 2px 14px; }

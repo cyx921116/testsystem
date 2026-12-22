@@ -18,6 +18,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import math
 import re
 import select
 import socket
@@ -25,7 +26,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .carvera import (
     CMD_ESTOP,
@@ -73,12 +74,120 @@ from .carvera import (
 )
 from .data_codec import CODEC_OVERRIDE_KEYS, decode_payload, encode_payload
 from .flasher import jlink_interface
+from .hostwifi import HostAp, HostWifiError, find_network, strongest
 from .protocol_definitions import PROTOCOL_DEFINITIONS
 from .serial_ports import describe_serial_error, resolve_carvera_port
+from .utils import resolve_path
 
 
 class ProtocolError(RuntimeError):
     """协议连接/收发/操作失败（消息面向用户，可直接展示在测试项与提示中）。"""
+
+
+#: wait_for 支持的比较操作符（与流程断言操作符同一套命名）
+_WAIT_OPERATORS = frozenset({
+    "equals", "not_equals", "contains", "not_contains",
+    "gt", "gte", "lt", "lte", "between", "truthy", "exists",
+})
+
+#: get wp 地址回读行：新固件 Probe Addr:[%u]；旧固件异步推送行 WP power: [3.61v], addr: [%u]
+_PROBE_ADDRESS_RE = re.compile(r"(?:Probe\s+Addr|addr)\s*:\s*\[(\d+)\]", re.IGNORECASE)
+
+#: 本机进程内的 M471 配对互斥：配对窗口互不重叠，避免接收端把隔壁工位正在配对的探针抓走。
+#: 只覆盖同一终端（跨终端是两台各自接机的机器，距离远，靠流程里的配对后按压验证兜底）。
+_probe_pairing_lock = threading.Lock()
+
+
+def _parse_probe_address(text: Any) -> int | None:
+    """从 get wp 应答文本里提取无线探针地址（兼容新旧固件两种行格式）。"""
+    match = _PROBE_ADDRESS_RE.search(str(text or ""))
+    return int(match.group(1)) if match else None
+
+
+def _coerce_wait_expected(value: Any) -> Any:
+    """把 UI/JSON 里可能以文本保存的期望值转成合适的类型（数字、[下限, 下限]、布尔）。"""
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return value
+    if text.startswith(("[", "{", '"')):
+        try:
+            return json.loads(text)
+        except (TypeError, ValueError):
+            return value
+    if "," in text:
+        parts = [part.strip() for part in text.split(",")]
+        if parts and all(re.fullmatch(r"-?\d+(?:\.\d+)?", part) for part in parts):
+            return [float(part) if "." in part else int(part) for part in parts]
+        return value
+    if re.fullmatch(r"-?\d+", text):
+        return int(text)
+    if re.fullmatch(r"-?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", text):
+        return float(text)
+    if text.lower() in {"true", "false"}:
+        return text.lower() == "true"
+    return value
+
+
+def _wait_match(actual: Any, operator: str, expected: Any) -> bool:
+    """判断设备当前值是否满足等待条件（数值近似相等、区间、文本包含等）。"""
+    if operator in {"equals", "not_equals"}:
+        # 数值字段允许期望值以 UI 文本保存（"1" 与 1 等价）；文本字段保留原文比较，
+        # 不要把文本 "1" 强制转成数字后再去和字符串比较（那样永远不相等）。
+        actual_number = isinstance(actual, (int, float)) and not isinstance(actual, bool)
+        if actual_number:
+            coerced = _coerce_wait_expected(expected)
+            if isinstance(coerced, (int, float)) and not isinstance(coerced, bool):
+                equal = math.isclose(float(actual), float(coerced), rel_tol=1e-9, abs_tol=1e-12)
+            else:
+                equal = actual == expected
+        elif isinstance(actual, bool):
+            equal = actual == _coerce_wait_expected(expected)
+        else:
+            equal = actual == expected
+        return equal if operator == "equals" else not equal
+    if operator in {"contains", "not_contains"}:
+        # contains/not_contains 是文本（或容器）包含判断：期望值保持用户输入原文，
+        # 不能把 "1" 先转成整数 1 再 `1 in "<Idle|...>"`（TypeError 被吞成 False）。
+        if isinstance(actual, str):
+            if expected is None:
+                found = False
+            elif isinstance(expected, str):
+                found = expected in actual
+            else:
+                found = str(expected) in actual
+        else:
+            raw_expected = expected
+            coerced = _coerce_wait_expected(expected)
+            try:
+                found = raw_expected in actual or coerced in actual
+            except TypeError:
+                found = False
+        return found if operator == "contains" else not found
+    if operator in {"gt", "gte", "lt", "lte", "between"}:
+        expected = _coerce_wait_expected(expected)
+        try:
+            number = float(actual)
+            if operator == "between":
+                return (
+                    isinstance(expected, (list, tuple)) and len(expected) == 2
+                    and float(expected[0]) <= number <= float(expected[1])
+                )
+            target = float(expected)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return {
+            "gt": number > target,
+            "gte": number >= target,
+            "lt": number < target,
+            "lte": number <= target,
+        }[operator]
+    if operator == "truthy":
+        return bool(actual)
+    if operator == "exists":
+        return actual is not None and actual != ""
+    return False
 
 
 #: 打开串口失败且错误文本含这些关键词时，提示串口可能被别的连接占用
@@ -983,10 +1092,22 @@ class CarveraProtocol(BaseProtocol):
         # 一问一答协议：状态轮询与指令执行并发时，响应帧会被并发的等待方互相吞掉
         # （查询指令拿到状态报文）。所有公开 I/O 入口必须经 _io_guard 整段互斥。
         self._io_lock = threading.RLock()
+        # 写帧互斥：手动会话的实时急停（0x18）可不持 _io_lock 直写，但必须保证单帧字节不与其他写帧交错
+        self._tx_lock = threading.Lock()
+        # 手动会话后台轮询时置 True：静默 ? / diagnose 的常规收发帧不刷通讯日志（对齐 Makera Studio 静默轮询）
+        self._poll_quiet = False
+        # 最近一次见到的状态 / 诊断帧解析结果（含命令执行期间读到的 0x81/0x82，不再白白丢弃）
+        self._last_status: dict[str, Any] | None = None
+        self._last_diag: dict[str, Any] | None = None
+        self._last_status_ts = 0.0
+        self._last_diag_ts = 0.0
+        self._last_rx_monotonic = time.monotonic()
         # 最近一条超时放弃等待的指令（固件执行完才回 ok，放弃等待 ≠ 设备执行完了）：
         # 下次下发非探测指令前先查状态——仍忙就拒绝下发，别把新指令打进无应答的黑洞
         self._unacked_command = ""
         self._unacked_since = 0.0
+        # laser_enter 操作已保证刀号是 T8888（见 _laser_enter）：这次 M321 不会再排换刀脚本，不必盯异步输出
+        self._laser_tool_ready = False
 
     #: M471 配对结果行的等待上限：配对窗口约 30s（协议文档 pairDuration=30000000），留 5s 裕量
     PAIR_RESULT_WAIT_S = 35.0
@@ -1041,12 +1162,57 @@ class CarveraProtocol(BaseProtocol):
     #: ATC 脚本被中断（停机 / 被 abort 打断）时固件推的行 → 按设备错误抛出
     ATC_ABORT_TEXT = re.compile(r"^(Kernel is halted!|Abort from ATC\b)")
 
+    #: ATC 脚本完成行
+    ATC_DONE_LINE = re.compile(r"^Done ATC\b")
+
+    #: M321 进激光模式：固件在刀号不是 8888 时顺带下发 M6T8888，排进一段换刀脚本（松刀 → 等主按钮 →
+    #: 夹刀 → 对刀测长），ok 只是受理；刀号已是 8888 时 M6T 是空操作，M321 当即完成。
+    #: laser_enter 操作会先把刀号标记成 T8888 再发 M321（见 _laser_enter）；下面的观察窗口只管 raw M321
+    LASER_ENTER_RE = re.compile(r"^M321(?![0-9])")
+
+    #: raw M321 的 ok 之后观察多久：换刀脚本由 on_main_loop 异步执行，脚本行 / 换刀提示行会跟出来，
+    #: 但实机上头几步（走位）可能好几秒不出文本，所以这段时间里既听文本行、也隔一会儿查一次状态
+    #: （离开 Idle = 换刀已经开始）；一直安静且 Idle 才算没排脚本
+    LASER_ATC_WATCH_S = 5.0
+    LASER_ATC_POLL_INTERVAL_S = 0.3
+    LASER_ATC_PROBE_MS = 800
+    LASER_ATC_ANY_LINE = re.compile(r".")
+    #: laser_enter 下发前读一次状态的超时：健康链路 ? 应答只要几十毫秒，查不到就退回直发 M321
+    LASER_PRECHECK_TIMEOUT_MS = 5000
+
+    #: 解锁时等 “[Caution: Unlocked] ok” 的上限：解锁是即时的，等不到多半是回读滞后（其实已经解锁）
+    UNLOCK_REPLY_WAIT_MS = 3000
+
+    #: 真机（A1SATC，固件 0.0.13.0.0.10，ESP32 + LPC 双 MCU）的回读滞后在固件侧：指令的 ok 回来之后，状态串 /
+    #: 诊断串要过一会儿才反映——M493.2 的刀号、M32x 的激光位、G10 L20 的工作坐标 20~140ms，照明 / 蜂鸣 / 风扇 /
+    #: 扩展输出 / 吹气 / 探针供电这类开关量 110~450ms（2026-12-19 逐条实测；? / diagnose 本身往返稳定 20ms）。
+    #: 流程里「发指令 → 立刻读状态 → 断言」因此时好时坏地读到旧值：这几条指令下发后等回读与期望一致再返回，
+    #: Done ATC 之后等回读稳定再放行（_settle_atc_readback），其余开关量由流程的 wait_for 轮询兜底
+    READBACK_SETTLE_MS = 3000
+    READBACK_POLL_S = 0.08
+    READBACK_PROBE_MS = 1000
+    #: Done ATC 之后隔多久再读一次状态、最多读到什么时候；探测用短超时，读不到就放过
+    ATC_READBACK_GAP_S = 0.2
+    ATC_READBACK_SETTLE_S = 3.0
+    ATC_READBACK_PROBE_MS = 300
+    SET_TOOL_RE = re.compile(r"^M493\.2T(-?\d+)(?:\s|$)")
+    #: 激光指令下发后期望马上能读到的状态位（操作名 → [(路径, 期望值)]）；laser_enter 的在 _laser_enter 里
+    LASER_READBACK = {
+        "laser_exit": (("laser.mode", 0), ("laser.test", 0)),
+        "laser_test_enter": (("laser.test", 1),),
+        "laser_test_exit": (("laser.test", 0),),
+    }
+
     #: $H / G28 的异步尾行：固件回 ok 后由 ATCHandler::on_main_loop 打印并执行去间隙位的移动
     HOME_G28_LINE = re.compile(r"^G28 means goto clearance position on CARVERA\b")
 
     #: $H / G28 后等该尾行的时限（秒）：固件回 ok 后的下一次主循环立即打印；
     #: grbl 模式下 $H 发 G28.2 不触发该行，等不到放过（记日志）不当作失败
     HOME_G28_WAIT_S = 10.0
+
+    #: $H 归零从下发到固件回 ok 的等待上限（毫秒）：三轴回零实测可达数十秒，
+    #: 不能用通讯项默认超时（常见 2s）判定失败并留下“未应答”标记
+    HOME_TIMEOUT_MS = 120000
 
     #: Player 控制指令（abort/suspend/resume）的应答是多帧文本，结果在最后的终行；
     #: 中途还有进度行与内部派发 M5 产生的 ok 帧（固件 1.0.9 / 1.1.4 一致）
@@ -1086,6 +1252,7 @@ class CarveraProtocol(BaseProtocol):
         "probe_laser_on": "M472",
         "spindle_off": "M5",
         "spindle_fan_off": "M812",
+        "machine_fan_off": "M872",
         "vacuum_off": "M802",
         "light_on": "M821",
         "light_off": "M822",
@@ -1131,6 +1298,11 @@ class CarveraProtocol(BaseProtocol):
         self._dropped_seen = 0
         self._transfer_closed = False
         self._unacked_command = ""  # 新连接上没有历史未应答指令
+        self._last_status = None
+        self._last_diag = None
+        self._last_status_ts = 0.0
+        self._last_diag_ts = 0.0
+        self._last_rx_monotonic = time.monotonic()
         self.connected = True
         endpoint = {
             "simulator": "内置仿真",
@@ -1151,15 +1323,35 @@ class CarveraProtocol(BaseProtocol):
 
     def _tx(self, frame: bytes, note: str) -> None:
         """发送一帧并记录通讯日志（数据帧等大流量帧由调用方决定是否记录）。"""
-        log_comm("TX", note, frame.hex(" "))
-        self._io.write(frame)
+        if not self._poll_quiet:
+            log_comm("TX", note, frame.hex(" "))
+        with self._tx_lock:
+            self._io.write(frame)
 
     def _log_rx(self, frame: CarveraFrame) -> None:
         """记录一条上行帧：类型名 + 文本摘要；短负载附 hex 便于核对字节序/CRC。"""
+        if self._poll_quiet:
+            return
         name = self._FRAME_NAMES.get(frame.type, "未知")
         summary = frame.text[:120] if frame.payload else ""
         detail = frame.payload.hex(" ") if 0 < len(frame.payload) <= 32 else ""
         log_comm("RX", f"0x{frame.type:02X} {name}  {summary}".rstrip(), detail)
+
+    def _note_rx_frame(self, frame: CarveraFrame) -> None:
+        """任何上行帧到达都刷新最后收包时刻；状态/诊断帧顺便存入缓存供手动会话读取。"""
+        self._last_rx_monotonic = time.monotonic()
+        if frame.type == PTYPE_STATUS_RES:
+            try:
+                self._last_status = parse_status(frame.text)
+                self._last_status_ts = self._last_rx_monotonic
+            except Exception:
+                pass
+        elif frame.type == PTYPE_DIAG_RES:
+            try:
+                self._last_diag = parse_diag(frame.text)
+                self._last_diag_ts = self._last_rx_monotonic
+            except Exception:
+                pass
 
     @contextmanager
     def _io_guard(self) -> Iterator[None]:
@@ -1184,6 +1376,9 @@ class CarveraProtocol(BaseProtocol):
             if not data:
                 return
             for frame in self._parser.feed(data):
+                self._note_rx_frame(frame)
+                if self._poll_quiet and frame.type in {PTYPE_STATUS_RES, PTYPE_DIAG_RES}:
+                    continue
                 name = self._FRAME_NAMES.get(frame.type, "未知")
                 log_comm("EVT", f"丢弃滞留帧 0x{frame.type:02X} {name}  {frame.text[:60]}".rstrip())
 
@@ -1200,8 +1395,12 @@ class CarveraProtocol(BaseProtocol):
         with self._io_guard():
             return self._request(data, encoding, timeout_ms)
 
-    def _request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000) -> Any:
-        """request 的无锁实现：发送指令帧并分派响应（状态/诊断/文本/G 代码/收集模式）。"""
+    def _request(self, data: Any, encoding: str | None = None, timeout_ms: int = 1000, include_info: bool = False) -> Any:
+        """request 的无锁实现：发送指令帧并分派响应（状态/诊断/文本/G 代码/收集模式）。
+
+        include_info=True 时 G/M 代码把分发器终帧之前的信息行一并返回（按行拼接），
+        供 raw 动作在弹窗/报告里展示固件原文（如 ATC loosed!、M376 结果行、M942 提示行）。
+        """
         self.connect()
         self._drain_stale_frames()
         command = str(data).strip()
@@ -1219,9 +1418,26 @@ class CarveraProtocol(BaseProtocol):
             if command[:1] in self.GCODE_LINE_PREFIXES:
                 terminal, info = self._request_gcode(deadline)
                 if self._atc_queued(command, info):
-                    return self._wait_atc_done()
-                if re.match(r"^G28(?:\s|$)", command):
+                    atc_info: list[str] = []
+                    terminal = self._wait_atc_done(atc_info)
+                    if include_info and atc_info:
+                        # ATC 脚本执行期间固件打印的进度/结果行（如调平 Max deviation）也并入原文
+                        info.extend(atc_info)
+                elif self.LASER_ENTER_RE.match(command) and not self._laser_tool_ready:
+                    done = self._wait_laser_atc(info)
+                    if done is not None:
+                        terminal = done
+                elif re.match(r"^G28(?:\s|$)", command):
                     self._wait_home_tail()
+                set_tool = self.SET_TOOL_RE.match(command)
+                if set_tool:
+                    # 刀号已写进固件，等 ? 回读跟上（真机状态串刷新滞后）再返回，后面紧跟的读状态才是新值
+                    self._settle_readback(
+                        lambda: self._status_probe(self.READBACK_PROBE_MS),
+                        [("tool.number", int(set_tool.group(1)))], f"M493.2T{set_tool.group(1)}", timeout_ms,
+                    )
+                if include_info and info:
+                    return "\n".join([*info, str(terminal)])
                 return terminal
             if head in {"abort", "suspend", "resume"}:
                 return self._player_request(head, deadline)
@@ -1264,11 +1480,18 @@ class CarveraProtocol(BaseProtocol):
         """普通文本指令：返回第一个 0x90 应答；? / diagnose 返回解析后的字典。
 
         固件会主动推送异步 0x90 行（WP 电压/地址、Done ATC、G28 means… 等，见 ASYNC_PUSH_PATTERNS），
-        等待时跳过并记日志（get wp 在旧固件上的应答本身就是 WP 行，不跳）；?/diagnose 由专门
-        帧类型应答，任何 0x90 文本帧都跳过并继续等对应帧。
+        等待时跳过并记日志；?/diagnose 由专门帧类型应答，任何 0x90 文本帧都跳过并继续等对应帧。
+        get wp 特地等到带地址的应答行：新固件 Probe Addr:[%u]，旧固件 WP power: [...], addr: [%u]；
+        中间的 ok/提示行跳过（防止把 ok 当回读结果导致地址提取失败）。
         """
+        seen: list[str] = []
         while True:
-            frame = self._wait_frame(deadline)
+            try:
+                frame = self._wait_frame(deadline)
+            except ProtocolError as exc:
+                if command.startswith("get wp") and seen:
+                    raise ProtocolError(f"{exc}（设备已输出：{' / '.join(seen[-3:])}）") from None
+                raise
             if frame.type == PTYPE_STATUS_RES:
                 if command == CMD_STATUS:
                     return parse_status(frame.text)
@@ -1286,6 +1509,15 @@ class CarveraProtocol(BaseProtocol):
                 if command in {CMD_STATUS, "diagnose"}:
                     if text:
                         log_comm("EVT", f"跳过异步/无关文本帧：{text[:80]}")
+                    continue
+                if command.startswith("get wp"):
+                    if re.match(r"^error\b", text, re.IGNORECASE):
+                        raise ProtocolError(f"设备返回错误：{text}")
+                    if _parse_probe_address(text) is not None:
+                        return text.strip()
+                    if text.strip():
+                        seen.append(text.strip()[:60])
+                        log_comm("EVT", f"跳过 get wp 非地址行：{text[:80]}")
                     continue
                 if text and self._is_async_push(text) and not self._expects_push_line(command, text):
                     log_comm("EVT", f"跳过异步推送行：{text[:80]}")
@@ -1339,16 +1571,20 @@ class CarveraProtocol(BaseProtocol):
     def _wait_async_line(
         self, deadline: float, matcher: re.Pattern[str], timeout_message: str,
         abort_pattern: re.Pattern[str] | None = None,
+        info_out: list[str] | None = None,
+        quiet: bool = False,
     ) -> str:
         """等待固件异步推送的结果/终行（0x90 文本帧）：跳过状态/诊断帧与无关行，命中返回该行。
 
         失败/中断行（FAILURE_TEXT，或 abort_pattern 命中的行如 Kernel is halted!）按设备错误抛出；
         超时抛 ProtocolError(timeout_message + 期间输出的前几行)。
+        info_out 非空时把等待期间收到的无关行也按原顺序追加进去（ATC 脚本执行输出供 include_info 展示/解析）。
+        quiet=True 时超时不写“等待设备响应超时”错误日志（超时本身是正常结果的探测窗口）。
         """
         info: list[str] = []
         while True:
             try:
-                frame = self._wait_frame(deadline)
+                frame = self._wait_frame(deadline, quiet=quiet)
             except ProtocolError as exc:
                 if not str(exc).startswith(self.TIMEOUT_MESSAGE):
                     raise
@@ -1372,19 +1608,205 @@ class CarveraProtocol(BaseProtocol):
                 info.append(line)
                 if len(info) > 20:  # 只留最近若干行做诊断输出
                     info.pop(0)
+                if info_out is not None:
+                    info_out.append(line)
+                    if len(info_out) > 200:
+                        info_out.pop(0)
 
-    def _wait_atc_done(self) -> str:
+    def _wait_atc_done(self, info_out: list[str] | None = None) -> str:
         """ATC 脚本（M6T/M491/M495…）入队后等固件异步推送 “Done ATC”，返回该行。
 
         固件 ATCHandler::on_main_loop 逐步执行 script_queue：每一步把脚本行与它自己的 ok 打到
         控制台，队列清空且回到间隙位后打 “Done ATC”。ok 只是入队确认，Done ATC 才是完成信号。
+        info_out 非空时收集脚本执行期间打印的所有行（如调平的 Max deviation）。
+        等到之后还要等一次回读稳定（_settle_atc_readback）：流程常在换刀/校准后立刻读刀号或 TLO。
         """
         deadline = time.monotonic() + self.ATC_RESULT_WAIT_S
-        return self._wait_async_line(
-            deadline, re.compile(r"^Done ATC\b"),
+        done = self._wait_async_line(
+            deadline, self.ATC_DONE_LINE,
             f"等待 ATC 脚本完成超时：{self.ATC_RESULT_WAIT_S:.0f}s 内未收到 Done ATC 完成行",
             abort_pattern=self.ATC_ABORT_TEXT,
+            info_out=info_out,
         )
+        self._settle_atc_readback()
+        return done
+
+    def _laser_atc_started(self, first: str, info: list[str]) -> str:
+        """换刀脚本的首行到手后的收尾：失败/中断行直接报错，Done ATC 直接收工，否则等到 Done ATC。"""
+        info.append(first)
+        # 首行本身是失败/中断行时等不到 Done ATC 了（_wait_async_line 命中即返回，没走这两项检查）
+        if self.ATC_ABORT_TEXT.match(first) or self.FAILURE_TEXT.match(first):
+            raise ProtocolError(f"设备返回错误：{first}")
+        if self.ATC_DONE_LINE.match(first):
+            return first
+        return self._wait_atc_done(info)
+
+    def _status_probe(self, timeout_ms: int) -> dict[str, Any] | None:
+        """持锁期间查一次状态（? 属逃生命令，忙时也应答）；超时返回 None。"""
+        self._tx(pack_frame(PTYPE_CTRL_SINGLE, CMD_STATUS.encode(), self._variant), f"指令 {CMD_STATUS}")
+        try:
+            result = self._request_text(time.monotonic() + timeout_ms / 1000, CMD_STATUS)
+        except ProtocolError as exc:
+            if str(exc).startswith(self.TIMEOUT_MESSAGE):
+                return None
+            raise
+        return result if isinstance(result, dict) else None
+
+    def _settle_atc_readback(self) -> None:
+        """Done ATC 之后等 ? 回读稳定再放行后面的指令 / 读状态。
+
+        换刀脚本的末尾常是 M493.2 改刀号，而真机 ? 里的刀号 / TLO 要在 ok 之后几十到一百多毫秒才刷新
+        （2026-12-19 A1SATC 实测 20~111ms）：紧跟的 status 会读到换刀前的旧值，流程里「换刀后刀号应为 T2」
+        时好时坏，对刀回差这类比较两次 TLO 的项还会拿旧值算出偏小的极差。这里隔 ATC_READBACK_GAP_S 读两次，
+        状态与刀号 / TLO 两次一致才算稳定；读不到（老固件 / 链路忙）就放过，回读不让换刀指令本身报错。
+        内置仿真器的状态即时生效，不必等。
+        """
+        if self.config.get("transport", "simulator") == "simulator":
+            return
+        deadline = time.monotonic() + self.ATC_READBACK_SETTLE_S
+        previous = self._status_probe(self.ATC_READBACK_PROBE_MS)
+        while previous is not None:
+            time.sleep(self.ATC_READBACK_GAP_S)
+            current = self._status_probe(self.ATC_READBACK_PROBE_MS)
+            if current is None or self._readback_signature(current) == self._readback_signature(previous):
+                return
+            previous = current
+            if time.monotonic() >= deadline:
+                return
+
+    @staticmethod
+    def _readback_signature(status: dict[str, Any]) -> tuple[Any, Any]:
+        """回读稳定判定看的字段：机器状态与刀号 / TLO（换刀脚本只改这些）。"""
+        return status.get("state"), status.get("tool")
+
+    def _fixed_command(self, operation: str, timeout: int) -> Any:
+        """FIXED_COMMANDS 直发；激光模式 / 测试模式位在真机 ? 回读里有零点几秒滞后，等回读跟上再返回。"""
+        result = self.request(self.FIXED_COMMANDS[operation], timeout_ms=timeout)
+        expected = self.LASER_READBACK.get(operation)
+        if expected:
+            self._settle_readback(
+                lambda: self.request(CMD_STATUS, timeout_ms=min(timeout, self.READBACK_PROBE_MS)),
+                expected, operation, timeout,
+            )
+        return result
+
+    def _settle_readback(self, read: Callable[[], dict[str, Any] | None], expected: list[tuple[str, Any]],
+                         what: str, timeout_ms: int) -> None:
+        """等 ? 回读与期望一致（真机状态串刷新滞后）：全部满足即返回。
+
+        该固件的状态里没有这个字段时无从等待，直接放过。超时抛错并带上最后读到的值：指令已应答 ok
+        却迟迟读不到，多半是设备没执行——别让流程后面的断言去读旧值、报一条看不懂的失败。
+        """
+        limit_s = min(timeout_ms, self.READBACK_SETTLE_MS) / 1000
+        deadline = time.monotonic() + limit_s
+        last: dict[str, Any] = {}
+        while True:
+            try:
+                status = read()
+            except ProtocolError as exc:
+                if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                    raise
+                status = None
+            if status is not None:
+                pending = []
+                last = {}
+                for path, want in expected:
+                    try:
+                        actual = resolve_path(status, path)
+                    except (KeyError, IndexError, TypeError):
+                        continue
+                    last[path] = actual
+                    if actual != want:
+                        pending.append(path)
+                if not pending:
+                    return
+            if time.monotonic() >= deadline:
+                raise ProtocolError(
+                    f"{what}：固件已应答，但 {limit_s:.1f}s 内状态回读没变成期望值"
+                    f"（期望 {dict(expected)}，最后读到 {last or '无'}）"
+                )
+            time.sleep(self.READBACK_POLL_S)
+
+    def _wait_laser_atc(self, info: list[str]) -> str | None:
+        """M321 之后固件有没有顺带排换刀脚本：排了就等到 Done ATC（返回该行），没排返回 None。
+
+        刀号不是 8888 时固件在 M321 里附带下发 M6T8888，ATCHandler 把换刀脚本排进队列后立即回 ok，
+        脚本由 on_main_loop 异步执行、结束才推 Done ATC（手动换刀机型实测 80s 左右，要等操作员按主按钮）。
+        M6T8888 以 NullStream 派发，ATC_START_MARKERS 那些起始行收不到；而且实机上脚本头几步（走位）
+        可能好几秒不出文本（2026-12-19 真机：1~3s 后才见第一行）。所以在 LASER_ATC_WATCH_S 里分片盯：
+        ① 等到文本行（脚本行 / 换刀提示）→ 已入队，等脚本跑完，输出并入 info（raw 带 include_info 时能看到
+        “Please install manual tool T8888…”原文）；
+        ② 一片安静就查一次状态：离开 Idle（Tool/Run）→ 换刀已经开始，同样等到 Done ATC；Alarm → 报错。
+        全程安静且 Idle 才算没排（刀号本来就是 8888，M6T 是空操作）。首行是 ALARM/中断行按设备错误抛出。
+        """
+        deadline = time.monotonic() + self.LASER_ATC_WATCH_S
+        while True:
+            slice_deadline = min(deadline, time.monotonic() + self.LASER_ATC_POLL_INTERVAL_S)
+            try:
+                # quiet：安静是正常结果（刀号已是 8888），不记超时错误日志
+                return self._laser_atc_started(
+                    self._wait_async_line(slice_deadline, self.LASER_ATC_ANY_LINE, self.TIMEOUT_MESSAGE, quiet=True),
+                    info,
+                )
+            except ProtocolError as exc:
+                if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                    raise
+            status = self._status_probe(self.LASER_ATC_PROBE_MS)
+            if status is not None:
+                state = str(status.get("state", "")).strip().upper()
+                spindle = status.get("spindle") if isinstance(status.get("spindle"), dict) else {}
+                spindle_on = float(spindle.get("current") or 0) > 50  # 主轴真在转时 Run 不算换刀走位
+                if state == "ALARM":
+                    raise ProtocolError(f"进入激光模式后设备进入 Alarm 状态（停机原因代码 {status.get('halt_reason')}）")
+                if state in self.BUSY_STATES and not spindle_on:
+                    return self._wait_atc_done(info)  # 离开 Idle：换刀脚本已经在跑，等它结束
+            if time.monotonic() >= deadline:
+                return None
+
+    def _laser_enter(self, timeout: int) -> str:
+        """进激光模式（M321）：刀号不是 T8888 时先标记成 T8888，免得固件自己发起换刀。
+
+        固件 Laser.cpp 的 M321 在非激光模式下附带下发 M6T8888：刀号已是 8888 → 空操作，M321 当即完成；
+        否则 ATCHandler 排一段换刀脚本异步执行——手动换刀机型会松刀、走到换刀位等操作员按主按钮（状态
+        Tool，实测 80s 左右），期间后续指令全打在换刀过程里，测试终止后机器还一直卡在 Tool 状态。
+        产测流程里激光模块是人工装好的（装刀项 M490.2 → 人工 → M490.1 夹紧），不需要固件再换一次刀，
+        所以这里下发前先查一次状态：不在激光模式且刀号不是 8888 → 先发 M493.2T8888。已在激光模式 /
+        刀号已是 8888 时 M321 不会再排脚本，返回后不必再观察异步换刀（_laser_tool_ready 跳过
+        _wait_laser_atc）。状态查不到（超时）就退回直发 M321，照常观察换刀输出。
+        """
+        tool_ready = False
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=min(timeout, self.LASER_PRECHECK_TIMEOUT_MS))
+            laser = status.get("laser") if isinstance(status, dict) else None
+            tool = status.get("tool") if isinstance(status, dict) else None
+        except ProtocolError as exc:
+            if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                raise
+            laser = tool = None
+        if isinstance(laser, dict) and isinstance(tool, dict) and "mode" in laser and "number" in tool:
+            if laser.get("mode"):
+                # 已在激光模式：固件的 M321 进模式分支不会执行，不用再发（省一次往返，也不依赖它是否应答）
+                log_comm("EVT", f"laser_enter：设备已在激光模式，不重复下发 M321（当前刀号 T{tool.get('number')}）")
+                return "ok"
+            elif tool.get("number") == 8888:
+                tool_ready = True
+            else:
+                self.request("M493.2T8888", timeout_ms=timeout)
+                log_comm(
+                    "EVT",
+                    f"laser_enter：刀号 T{tool.get('number')} 先标记为 T8888 再进激光模式（否则固件会自己发起换刀）",
+                )
+                tool_ready = True
+        self._laser_tool_ready = tool_ready
+        try:
+            result = self.request(self.FIXED_COMMANDS["laser_enter"], timeout_ms=timeout)
+        finally:
+            self._laser_tool_ready = False
+        self._settle_readback(
+            lambda: self.request(CMD_STATUS, timeout_ms=min(timeout, self.READBACK_PROBE_MS)),
+            [("laser.mode", 1)], "laser_enter", timeout,
+        )
+        return result
 
     def _wait_home_tail(self) -> None:
         """消费 $H / G28 的异步尾行 “G28 means goto clearance position on CARVERA”。
@@ -1438,6 +1860,251 @@ class CarveraProtocol(BaseProtocol):
                     raise ProtocolError(f"设备返回错误：{line}")
                 info.append(line)
 
+    def _spindle_speed(self, params: dict[str, Any]) -> dict[str, Any]:
+        """设置主轴转速，轮询固件反馈的 spindle.current 直到稳定，再判断转速区间。
+
+        固件转速上升需要时间且实际转速会抖动：不能拿“第一次进入区间”当达标（升速途中
+        必然穿过区间边缘）。这里连续取 ``samples`` 次状态读数，全部落在 ``expected``
+        范围内且极差 ≤ ``tolerance`` 才算稳定；同时记录首次进入范围的耗时 ``first_ms``
+        与稳定完成耗时 ``stable_ms``（从下发 M3 指令起按固件反馈计算，用于 0→24000 升速时间）。
+        """
+        raw_rpm = params.get("rpm")
+        if isinstance(raw_rpm, bool) or raw_rpm in (None, ""):
+            raise ProtocolError("spindle_speed 需要 rpm 参数")
+        try:
+            rpm_float = float(raw_rpm)
+            if not rpm_float.is_integer():
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            raise ProtocolError("spindle_speed 的 rpm 必须是整数") from None
+        rpm = int(rpm_float)
+        if not 0 <= rpm <= 30000:
+            raise ProtocolError("spindle_speed 的 rpm 范围为 0~30000")
+        raw_expected = params.get("expected")
+        if raw_expected in (None, ""):
+            low, high = (0.0, 50.0) if rpm == 0 else (rpm * 0.95, rpm * 1.05)
+        else:
+            expected = _coerce_wait_expected(raw_expected)
+            if (
+                not isinstance(expected, (list, tuple)) or len(expected) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in expected)
+            ):
+                raise ProtocolError("spindle_speed 的 expected 必须是 [下限, 上限]（留空按目标 ±5%）")
+            low, high = float(expected[0]), float(expected[1])
+            if low > high:
+                raise ProtocolError("spindle_speed 的 expected 下限不能大于上限")
+        try:
+            tolerance_value = params.get("tolerance")
+            if tolerance_value in (None, ""):
+                tolerance = max(50.0, rpm * 0.02)
+            else:
+                tolerance = abs(float(tolerance_value))
+            if tolerance <= 0:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            raise ProtocolError("spindle_speed 的 tolerance 必须大于 0") from None
+        try:
+            samples_value = params.get("samples")
+            samples = 3 if samples_value in (None, "") else int(samples_value)
+        except (TypeError, ValueError):
+            raise ProtocolError("spindle_speed 的 samples 必须是整数") from None
+        if not 1 <= samples <= 20:
+            raise ProtocolError("spindle_speed 的 samples 范围为 1~20")
+        poll_ms = params.get("poll_ms")
+        if poll_ms in (None, ""):
+            poll_ms = 500
+        try:
+            poll_s = max(20, min(5000, int(poll_ms))) / 1000
+        except (TypeError, ValueError):
+            raise ProtocolError("spindle_speed 的 poll_ms 必须是整数") from None
+        timeout_value = params.get("timeout_ms")
+        if timeout_value in (None, ""):
+            timeout_ms = 60000
+        else:
+            try:
+                timeout_ms = int(timeout_value)
+            except (TypeError, ValueError):
+                raise ProtocolError("spindle_speed 的 timeout_ms 必须是整数") from None
+        if timeout_ms <= 0:
+            raise ProtocolError("spindle_speed 的 timeout_ms 必须大于 0")
+
+        initial = self.request(CMD_STATUS, timeout_ms=min(timeout_ms, 5000))
+        initial_state = str(initial.get("state", "")).strip()
+        if initial_state.upper() == "ALARM":
+            raise ProtocolError(
+                f"设备处于 Alarm 状态{self._halt_detail(initial.get('halt_reason'))}，无法设置主轴转速"
+            )
+        start_rpm = initial.get("spindle", {}).get("current")
+        try:
+            start_rpm = float(start_rpm) if start_rpm is not None else None
+        except (TypeError, ValueError):
+            start_rpm = None
+        started_at = time.monotonic()
+        self.request(f"M3 S{rpm}", timeout_ms=timeout_ms)
+        deadline = started_at + timeout_ms / 1000
+        window: list[float] = []
+        recent: list[float] = []
+        first_ms: int | None = None
+        stable_ms: int | None = None
+        last_state = initial_state
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                status = self.request(CMD_STATUS, timeout_ms=max(1, min(int(remaining * 1000), 1000)))
+            except ProtocolError as exc:
+                last_error = str(exc)
+                wait_s = min(poll_s, max(0.0, deadline - time.monotonic()))
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            state = str(status.get("state", "")).strip()
+            last_state = state or last_state
+            if state.upper() == "ALARM":
+                raise ProtocolError(
+                    f"设置主轴 {rpm} 转过程中设备进入 Alarm 状态{self._halt_detail(status.get('halt_reason'))}"
+                )
+            current = status.get("spindle", {}).get("current")
+            if isinstance(current, bool) or not isinstance(current, (int, float)):
+                last_error = f"状态报文缺少主轴实际转速（S 字段）：{current!r}"
+                wait_s = min(poll_s, max(0.0, deadline - time.monotonic()))
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            current = float(current)
+            elapsed_ms = int((time.monotonic() - started_at) * 1000)
+            recent.append(current)
+            if len(recent) > 8:
+                recent.pop(0)
+            if low <= current <= high:
+                if first_ms is None:
+                    first_ms = elapsed_ms
+                window.append(current)
+                if len(window) > samples:
+                    window.pop(0)
+                if len(window) == samples and (max(window) - min(window)) <= tolerance:
+                    stable_ms = elapsed_ms
+                    break
+            else:
+                window.clear()  # 脱离目标范围：重新累计连续稳定样本
+            wait_s = min(poll_s, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                time.sleep(wait_s)
+        if stable_ms is None:
+            span = f"{max(window) - min(window):.1f}" if len(window) >= 2 else "未知"
+            detail = (
+                f"目标 {rpm} rpm，范围 {low:g}~{high:g}，稳定要求连续 {samples} 次极差 ≤{tolerance:g} rpm；"
+                f"最近读数 {[round(v, 1) for v in recent[-6:]]}（当前窗口极差 {span}），"
+                f"最后状态 {last_state or '未知'}"
+            )
+            if last_error:
+                detail += f"，最后错误 {last_error}"
+            raise ProtocolError(f"等待主轴转速稳定超时（{timeout_ms} ms）：{detail}")
+        final_rpm = window[-1]
+        jitter = max(window) - min(window) if len(window) >= 2 else 0.0
+        return {
+            "target": rpm,
+            "rpm": round(final_rpm, 1),
+            "start_rpm": None if start_rpm is None else round(start_rpm, 1),
+            "expected": [low, high],
+            "tolerance": tolerance,
+            "samples": samples,
+            "values": [round(value, 1) for value in window],
+            "jitter": round(jitter, 1),
+            "first_ms": first_ms,
+            "stable_ms": stable_ms,
+            "stable_s": round(stable_ms / 1000, 2),
+            "elapsed_ms": stable_ms,
+            "state": last_state,
+            "temp": status.get("spindle", {}).get("temp"),
+        }
+
+    def _probe_address(self, params: dict[str, Any]) -> dict[str, Any]:
+        """无线探针地址设置/回读（M470 S<addr> + get wp）：校验 16 位截断并可靠解析回读地址。
+
+        A1S v0.0.13 / 1.0.9 的 M470 都用 16 位地址写入（A1S 固件反编译见 uxth / ldrh），
+        5 位机器编号 >65535 时会按低 16 位生效；这里把请求值与固件实际地址分开返回，
+        并在回读不一致时重试（兼容新固件 Probe Addr:[%u] 与旧固件异步 WP power: [...], addr: [%u]）。
+        """
+        raw_timeout = params.get("timeout_ms")
+        if raw_timeout in (None, ""):
+            timeout_ms = 5000
+        else:
+            try:
+                timeout_ms = int(raw_timeout)
+            except (TypeError, ValueError):
+                raise ProtocolError("probe_address 的 timeout_ms 必须是整数毫秒") from None
+            if timeout_ms <= 0:
+                raise ProtocolError("probe_address 的 timeout_ms 必须大于 0")
+        raw_address = params.get("address")
+        requested: int | None = None
+        effective: int | None = None
+        if raw_address not in (None, ""):
+            if isinstance(raw_address, bool):
+                raise ProtocolError("probe_address 的 address 必须是整数")
+            try:
+                value = float(raw_address)
+                if not value.is_integer():
+                    raise ValueError
+            except (TypeError, ValueError, OverflowError):
+                raise ProtocolError("probe_address 的 address 必须是整数") from None
+            requested = int(value)
+            if not 0 <= requested <= 0xFFFFFFFF:
+                raise ProtocolError("probe_address 的 address 必须在 0~4294967295 之间")
+            effective = requested & 0xFFFF
+            self.request(f"M470 S{requested}", timeout_ms=timeout_ms)
+        deadline = time.monotonic() + timeout_ms / 1000
+        actual: int | None = None
+        last_line = ""
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                line = str(self.request("get wp", timeout_ms=max(1, int(remaining * 1000))))
+            except ProtocolError as exc:
+                last_error = str(exc)
+                if deadline - time.monotonic() <= 0:
+                    break
+                time.sleep(0.15)
+                continue
+            last_line = line.strip()
+            parsed = _parse_probe_address(last_line)
+            if parsed is None:
+                last_error = f"get wp 应答里没有地址：{last_line!r}"
+                time.sleep(0.15)
+                continue
+            actual = parsed
+            if requested is None or actual == effective:
+                break
+            last_error = f"回读地址 {actual} 与期望 16 位地址 {effective} 不一致"
+            time.sleep(0.15)
+        if actual is None:
+            raise ProtocolError(f"探针地址回读失败：{last_error or '无应答'}")
+        if requested is not None and actual != effective:
+            raise ProtocolError(
+                f"探针地址校验失败：输入 {requested}（16 位地址应为 {effective}），"
+                f"get wp 回读 {actual}（{last_line}）"
+            )
+        wrapped = requested is not None and requested != effective
+        if requested is None:
+            summary = f"固件回读地址 {actual}"
+        elif wrapped:
+            summary = f"输入 {requested} 超出 16 位，固件按低 16 位地址 {actual} 写入（{requested} & 0xFFFF）"
+        else:
+            summary = f"输入地址 {requested}，固件回读 {actual}"
+        return {
+            "requested": requested,
+            "effective": actual if requested is None else effective,
+            "address": actual,
+            "wrapped": wrapped,
+            "response": last_line,
+            "summary": summary,
+        }
+
     def _probe_pair(self, timeout_ms: int) -> str:
         """M471 无线探针配对：等 ok 后继续收配对结果行（WP PAIR SUCCESS!/TIMEOUT!）并返回。
 
@@ -1445,7 +2112,10 @@ class CarveraProtocol(BaseProtocol):
         （探针完成配对或窗口超时）时主动推的异步 0x90，不属于本指令的应答。锁要跨
         “下发 + 等结果”整段持有——结果行晚到时会被下一次下发前的滞留帧清理吞掉。
         """
-        with self._io_guard():
+        # 配对窗口内接收端以 0xFFFF 广播监听，附近任何处于配对态的探针都可能被它抓走（串扰成
+        # 「配对 SUCCESS 但按自己的探针无触发」）——本机多工位同时配对时在这里排队，保证同一
+        # 终端的配对窗口互不重叠（跨终端各自一台机器，距离远，流程里的按压验证兜底）。
+        with _probe_pairing_lock, self._io_guard():
             self._request(self.FIXED_COMMANDS["probe_pair"], timeout_ms)
             deadline = time.monotonic() + self.PAIR_RESULT_WAIT_S
             return self._wait_async_line(
@@ -1513,6 +2183,11 @@ class CarveraProtocol(BaseProtocol):
             return ProtocolError(
                 f"{exc}：设备处于 Alarm/HALT 状态{detail}——该指令被固件忽略，先 $X 解锁（未回零时再 $H）"
             )
+        if upper == "HOME":
+            return ProtocolError(
+                f"{exc}：设备正在归零（状态 HOME）——归零完成前固件不会应答新指令，"
+                "请等待归零完成后重试"
+            )
         if upper in self.BUSY_STATES:
             return ProtocolError(
                 f"{exc}：设备忙，仍在执行该指令（状态 {state}）——固件要等它执行完才回 ok，"
@@ -1543,6 +2218,12 @@ class CarveraProtocol(BaseProtocol):
             ) from None
         state = str(status.get("state", "")).strip().upper()
         waited = max(1, int(time.monotonic() - self._unacked_since))
+        if state == "HOME":
+            log_comm("EVT", f"设备正在归零（状态 HOME，{waited} 秒），拦截新指令 {command} 不下发")
+            raise ProtocolError(
+                f"设备正在归零（状态 HOME，上次 {pending} 已执行 {waited} 秒），"
+                f"{command} 本次未下发；请等待归零完成，无需重复操作"
+            )
         if state in self.BUSY_STATES:
             log_comm("EVT", f"设备忙（状态 {state}），拦截新指令 {command} 不下发")
             raise ProtocolError(
@@ -1563,6 +2244,8 @@ class CarveraProtocol(BaseProtocol):
         except ProtocolError:
             return ""
         upper = state.upper()
+        if upper == "HOME":
+            return "设备正在归零（状态 HOME）：归零完成前不应答新指令，请等待归零完成"
         if upper in self.BUSY_STATES:
             return f"设备忙（状态 {state}）：固件在当前动作执行完之前不应答新帧，稍等再试"
         if upper == "ALARM":
@@ -1576,6 +2259,20 @@ class CarveraProtocol(BaseProtocol):
             command = str(data).strip()
             msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
             self._tx(pack_frame(msg_type, command.encode(), self._variant), f"仅发送 {command}")
+
+    def send_realtime(self, data: str) -> None:
+        """不持 ``_io_lock`` 直接写一帧（仅用于固件在串口接收层立即处理的实时字符如 0x18 急停、!、~）。
+
+        长指令（如 $H）持有 ``_io_lock`` 等应答时，Makera Studio 仍能让急停立刻到达机器
+        （SerialConsole 对 PTYPE_CTRL_SINGLE 直接置 halt_flag）。这里用 ``_tx_lock`` 保证帧字节不与其他
+        写帧交错，但不等应答也不清接收缓冲——后续应答由当前持锁的读帧循环或下一次轮询自然吸收。
+        """
+        if self._released:
+            raise ProtocolError(self.RELEASED_MESSAGE)
+        self.connect()
+        command = str(data).strip()
+        msg_type = PTYPE_CTRL_SINGLE if command in SINGLE_BYTE_COMMANDS else PTYPE_CTRL_MULTI
+        self._tx(pack_frame(msg_type, command.encode(), self._variant), f"实时指令 {command!r}")
 
     def receive(self, timeout_ms: int = 1000, size: int = 4096, options: dict[str, Any] | None = None) -> Any:
         """等待任意上行帧并按类型解析（用于接收设备主动上送）；options 仅为统一签名，不使用。"""
@@ -1664,7 +2361,10 @@ class CarveraProtocol(BaseProtocol):
         误报成超时、也避免把“没执行”误报成成功。
         """
         try:
-            result = self.request(f"play {path}", timeout_ms=max(timeout_ms, int(self.PLAY_REPLY_WINDOW_S * 1000)))
+            # 只等一个短窗口收错误/Playing：调用方 timeout_ms（通讯项默认可能长达十几分钟）
+            # 不能用作等待静默应答的时长，否则新一代固件静默成功时整条流程会被卡住十几分钟。
+            reply_window_ms = max(1, min(int(timeout_ms), int(self.PLAY_REPLY_WINDOW_S * 1000)))
+            result = self.request(f"play {path}", timeout_ms=reply_window_ms)
         except ProtocolError as exc:
             if str(exc).startswith(self.TIMEOUT_MESSAGE):
                 result = None  # 新一代固件成功时静默
@@ -1722,6 +2422,7 @@ class CarveraProtocol(BaseProtocol):
             path = str(params.get("path", "")).strip()
             if not path:
                 raise ProtocolError("play 操作需要 path 参数（设备上的 G 代码绝对路径）")
+            self._require_remote_file_path(path, "加工（play）")
             self._require_not_halted(timeout, "加工（play）", self.SILENT_HINTS["play"])
             self._upload_local_if_given(params, path, timeout)
             return self._play_request(path, timeout)
@@ -1787,6 +2488,12 @@ class CarveraProtocol(BaseProtocol):
             # 带 -e 固件才回 0x84 结束帧（规约里的 wlan -d disconnect 在固件 1.0.9 上没有结束帧）
             result = self.request("wlan -d disconnect -e", timeout_ms=timeout)
             return result if isinstance(result, str) else "；".join(str(line) for line in result)
+        if operation == "wifi_ap_info":
+            return self._wifi_ap_info(params, timeout)
+        if operation == "host_wifi_ap_info":
+            return self._host_wifi_ap_info(params, timeout)
+        if operation == "switch_transport":
+            return self._switch_transport(params)
         # ---- 规约 2.3/2.4/2.7：运动、刀具、激光、辅助开关、探测调平与 Config 指令 ----
         if operation == "unlock":
             return self._unlock(timeout)
@@ -1800,8 +2507,15 @@ class CarveraProtocol(BaseProtocol):
         if operation == "probe_pair":
             # 覆盖 FIXED_COMMANDS 的直发路径：要跨 ok 继续等配对结果行，见 _probe_pair
             return self._probe_pair(timeout)
+        if operation == "laser_enter":
+            # 覆盖 FIXED_COMMANDS 的直发路径：先把刀号标记成 T8888，固件才不会在 M321 里自己发起换刀
+            return self._laser_enter(timeout)
+        if operation == "home":
+            # $H 会等三轴回零跑完才回 ok，不能用通讯项默认 2s 超时；显式 timeout_ms 才覆盖
+            home_timeout = timeout if params.get("timeout_ms") not in (None, "") else max(timeout, self.HOME_TIMEOUT_MS)
+            return self.request(self.FIXED_COMMANDS["home"], timeout_ms=home_timeout)
         if operation in self.FIXED_COMMANDS:
-            return self.request(self.FIXED_COMMANDS[operation], timeout_ms=timeout)
+            return self._fixed_command(operation, timeout)
         if operation == "set_work_position":  # G10L20P0<axis><value>（菜单 X=0 / Set X，规约 2.4-8~16）
             return self.request(f"G10L20P0{self._axis(params)}{self._num(params, 'value')}", timeout_ms=timeout)
         if operation == "set_work_origin":  # G10L2P0X<x>Y<y>（Set work origin，规约 2.4-23）
@@ -1813,25 +2527,29 @@ class CarveraProtocol(BaseProtocol):
             if float(self._num(params, "distance")) == 0:
                 raise ProtocolError("jog 的 distance 不能为 0")
             return self.request(f"G91G0{self._axis(params)}{self._num(params, 'distance')}", timeout_ms=timeout)
-        if operation == "set_aux_mode":  # M331/M332(.1/.2/.3/.4)（自动集尘/外部输出/吹气/清理平台/静电清除，规约 2.4-18）
+        if operation == "set_aux_mode":  # M331/M332（A1S v0.0.13 辅助模式）
             feature = str(params.get("feature", "extout")).strip()
-            # 规约把外部输出也写成 M331/M332，但固件里 M331 是自动集尘、自动外部输出是 M331.3
-            # （SimpleShell.cpp）；.1/.2/.4 为规约里的吹气/清台面/静电清除，Carvera 固件 1.0.9 未实现
-            suffix = {"vacuum": "", "extout": ".3", "blow": ".1", "bed_clean": ".2", "esd": ".4"}.get(feature)
+            # A1S v0.0.13：.0 按机型区分（model 1=集尘，A1S/A1SATC=外部输出模式）；.1 自动吹气、
+            # .2 台面清理、.4 静电清除、.5 MQL、.6 MQL 预启动（仅 model 5/6）；旧固件 .3 已取消。
+            suffix = {"vacuum": "", "extout": "", "blow": ".1", "bed_clean": ".2",
+                      "esd": ".4", "mql": ".5", "mql_prestart": ".6"}.get(feature)
             if suffix is None:
-                raise ProtocolError("feature 仅支持 vacuum/extout/blow/bed_clean/esd")
+                raise ProtocolError("feature 仅支持 vacuum/extout/blow/bed_clean/esd/mql/mql_prestart")
             enabled = bool(params.get("enabled", True))
             return self.request(f"M33{1 if enabled else 2}{suffix}", timeout_ms=timeout)
-        if operation == "change_tool":  # M6T<n>（T0 探针、T8888 激光、T9999 3D 探针、T-1 卸刀，规约 2.4-19）
-            tool = int(params.get("tool", -999))
+        if operation in {"change_tool", "set_tool_number"}:
+            # M6T<n> 换刀 / M493.2T<n> 指定当前刀具号（规约 2.4-19）。两个操作的刀号口径相同：
+            # T0 探针、T8888 激光、T9999 探针模式（固件据此打开有线探针激光）、T-1 卸刀 / 标记空刀；
+            # 固件对这两个指令的刀号不做范围限制，0~1000 只是规约里普通刀号的范围
+            raw = params.get("tool")
+            try:
+                tool = -999 if isinstance(raw, bool) else int(raw)
+            except (TypeError, ValueError):
+                tool = -999  # 没填或不是整数：按越界报错
             if tool not in {-1, 8888, 9999} and not 0 <= tool <= 1000:
-                raise ProtocolError("tool 取值范围为 0~1000，或 8888（激光）/9999（3D 探针）/-1（卸刀）")
-            return self.request(f"M6T{tool}", timeout_ms=timeout)
-        if operation == "set_tool_number":  # M493.2T<n>（指定当前刀具号）
-            tool = int(params.get("tool", -1))
-            if not 0 <= tool <= 1000:
-                raise ProtocolError("tool 取值范围为 0~1000")
-            return self.request(f"M493.2T{tool}", timeout_ms=timeout)
+                raise ProtocolError("tool 取值范围为 0~1000，或 8888（激光）/9999（探针模式）/-1（卸刀）")
+            command = f"M6T{tool}" if operation == "change_tool" else f"M493.2T{tool}"
+            return self.request(command, timeout_ms=timeout)
         if operation == "set_laser_power":  # M325 S<n>（激光输出比率 10~100，规约 2.4-20）
             percent = int(params.get("percent", 100))
             if not 10 <= percent <= 100:
@@ -1842,11 +2560,18 @@ class CarveraProtocol(BaseProtocol):
             if not 0 <= rpm <= 15000:
                 raise ProtocolError("主轴转速取值范围为 0~15000（规约 M3）")
             return self.request(f"M3 S{rpm}", timeout_ms=timeout)
+        if operation == "spindle_speed":
+            return self._spindle_speed(params)
         if operation == "spindle_fan_on":  # M811 S<n>（主轴风扇 20~100）
             percent = int(params.get("percent", 100))
             if not 20 <= percent <= 100:
                 raise ProtocolError("主轴风扇取值范围为 20~100（规约 M811）")
             return self.request(f"M811 S{percent}", timeout_ms=timeout)
+        if operation == "machine_fan_on":  # M871 S<n>（机舱风扇 0~100）
+            percent = int(params.get("percent", 100))
+            if not 0 <= percent <= 100:
+                raise ProtocolError("机舱风扇功率取值范围为 0~100（M871）")
+            return self.request(f"M871 S{percent}", timeout_ms=timeout)
         if operation == "vacuum_on":  # M801 S<n>（内置集尘/电源风扇 0~100）
             percent = int(params.get("percent", 100))
             if not 0 <= percent <= 100:
@@ -1877,6 +2602,7 @@ class CarveraProtocol(BaseProtocol):
             raise ProtocolError("target 仅支持 clearance/work_origin/anchor1/anchor2/path_origin")
         if operation == "config_and_run":  # buffer … + play（Config and Run，规约 2.4-24、3.5）
             path = self._required(params, "path")
+            self._require_remote_file_path(path, "加工（config_and_run）")
             self._require_not_halted(timeout, "加工（config_and_run）", self.SILENT_HINTS["play"])
             self._upload_local_if_given(params, path, timeout)
             if params.get("leveling"):
@@ -1929,11 +2655,19 @@ class CarveraProtocol(BaseProtocol):
             return self._upload_file(params, timeout)
         if operation == "discover":
             return self._discover(params)
+        if operation == "probe_address":
+            return self._probe_address(params)
+        if operation == "wait_for":
+            return self._wait_for(params)
+        if operation == "wait_motion":
+            return self._wait_motion(params)
+        if operation == "move":
+            return self._move(params)
         if operation == "raw":
             command = str(params.get("command", "")).strip()
             if not command:
                 raise ProtocolError("raw 操作需要 command 参数")
-            return self.request(command, timeout_ms=timeout)
+            return self._request(command, timeout_ms=timeout, include_info=bool(params.get("include_info")))
         if operation == "raw_frame":
             return self._raw_frame(params, timeout)
         raise ProtocolError(f"不支持的 Carvera 操作：{operation}")
@@ -2011,8 +2745,16 @@ class CarveraProtocol(BaseProtocol):
 
     @staticmethod
     def _required(params: dict[str, Any], key: str) -> str:
-        """取必填字符串参数；缺失或空白抛 ProtocolError。"""
-        value = str(params.get(key, "")).strip()
+        """取必填字符串参数；缺失、为 null 或空白抛 ProtocolError。
+
+        值为 None 多半是参数写成了 ``${变量}`` 而变量不存在（render_template 对独占整串的未定义占位符
+        给 None）——比如单步调试只跑本项，前序测试项写入的变量不在。不能 str() 成 "None" 当成合法值
+        发给设备（曾出现拿着热点名 "None" 去扫描结果里找），按缺失报错并点明原因。
+        """
+        value = params.get(key, "")
+        if value is None:
+            raise ProtocolError(f"缺少参数：{key}（取到的是 null：引用的变量未定义）")
+        value = str(value).strip()
         if not value:
             raise ProtocolError(f"缺少参数：{key}")
         return value
@@ -2051,6 +2793,233 @@ class CarveraProtocol(BaseProtocol):
         if local_path:
             self._upload_file({"local_path": local_path, "path": device_path}, timeout_ms)
 
+    def _halt_detail(self, reason: Any) -> str:
+        """状态帧 H: 停机原因码 → 带中文说明的括号文本（无原因返回空串）。"""
+        if not isinstance(reason, int) or isinstance(reason, bool):
+            return f"（代码 {reason}）" if reason not in (None, "") else ""
+        label = self.HALT_REASON_LABELS.get(reason)
+        return f"（{label}，代码 {reason}）" if label else f"（代码 {reason}）"
+
+    def _poll_timeout_ms(self, params: dict[str, Any]) -> int:
+        """读取等待操作的 timeout_ms（缺省用通讯项配置超时）并校验为正数。"""
+        value = params.get("timeout_ms")
+        if value in (None, ""):
+            value = self.config.get("timeout_ms", 2000)
+        try:
+            timeout_ms = int(value)
+        except (TypeError, ValueError):
+            raise ProtocolError("timeout_ms 必须是整数毫秒") from None
+        if timeout_ms <= 0:
+            raise ProtocolError("timeout_ms 必须大于 0")
+        return timeout_ms
+
+    def _poll_interval_s(self, params: dict[str, Any], minimum_ms: int = 20, maximum_ms: int = 5000) -> float:
+        """轮询间隔（毫秒参数 → 秒），限制在安全范围内。"""
+        value = params.get("poll_ms")
+        if value in (None, ""):
+            value = 100
+        try:
+            interval_ms = int(value)
+        except (TypeError, ValueError):
+            raise ProtocolError("poll_ms 必须是整数毫秒") from None
+        return max(minimum_ms, min(maximum_ms, interval_ms)) / 1000
+
+    def _wait_for(self, params: dict[str, Any]) -> dict[str, Any]:
+        """轮询 status / diagnose，直到指定字段满足条件；返回满足条件时的完整快照。
+
+        用于等固件异步变化/诊断回读滞后：诊断位在开关指令后约 0.2~0.5 秒才更新，
+        固定 sleep 要么白等要么不够；这里每次重新查询，条件成立立即返回，超时报最后值。
+        """
+        source = str(params.get("source", "status")).strip().lower()
+        if source not in {"status", "diagnose"}:
+            raise ProtocolError("wait_for 的 source 仅支持 status 或 diagnose")
+        path = str(params.get("path", "")).strip()
+        if not path:
+            raise ProtocolError("wait_for 需要 path 参数（如 state、spindle.current、probe.probe）")
+        operator = str(params.get("operator", "equals")).strip()
+        if operator not in _WAIT_OPERATORS:
+            raise ProtocolError(f"wait_for 不支持的操作符：{operator}")
+        if operator not in {"truthy", "exists"} and "expected" not in params:
+            raise ProtocolError("wait_for 需要 expected 参数")
+        expected = params.get("expected")
+        timeout_ms = self._poll_timeout_ms(params)
+        interval_s = self._poll_interval_s(params)
+        command = CMD_STATUS if source == "status" else "diagnose"
+        deadline = time.monotonic() + timeout_ms / 1000
+        last_value: Any = None
+        has_value = False
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                data = self.request(command, timeout_ms=max(1, min(int(remaining * 1000), 1500)))
+                actual = resolve_path(data, path)
+                last_value = actual
+                has_value = True
+                last_error = ""
+                if _wait_match(actual, operator, expected):
+                    return data
+            except ProtocolError as exc:
+                last_error = str(exc)
+            except (KeyError, IndexError, TypeError):
+                last_error = f"响应里没有路径 {path}"
+            wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                time.sleep(wait_s)
+        target = f"{source}.{path} {operator} {expected!r}" if operator not in {"truthy", "exists"} else f"{source}.{path} {operator}"
+        detail = f"最后值 {last_value!r}" if has_value else f"未读到该字段（{last_error or '无响应'}）"
+        if has_value and last_error:
+            detail += f"，{last_error}"
+        raise ProtocolError(f"等待设备条件超时（{timeout_ms} ms）：{target}；{detail}")
+
+    def _wait_motion(self, params: dict[str, Any]) -> dict[str, Any]:
+        """等待设备运动停止：先让固件开始执行，再轮询到状态 Idle 且机械坐标连续两次不变。
+
+        用于 home / goto 这类 ok 之后才真正运动的指令：固件回 ok 只代表已接受，
+        立即查状态可能还是 Idle（运动尚未开始）；先等 settle_ms 再要求相邻两次位置一致。
+        """
+        timeout_ms = self._poll_timeout_ms(params)
+        interval_s = self._poll_interval_s(params)
+        try:
+            settle_value = params.get("settle_ms")
+            settle_ms = 250 if settle_value in (None, "") else int(settle_value)
+            tolerance_value = params.get("tolerance")
+            tolerance = 0.01 if tolerance_value in (None, "") else abs(float(tolerance_value))
+        except (TypeError, ValueError):
+            raise ProtocolError("settle_ms / tolerance 必须是数字") from None
+        deadline = time.monotonic() + timeout_ms / 1000
+        if settle_ms > 0:
+            initial_wait = min(settle_ms / 1000, max(0.0, deadline - time.monotonic()))
+            if initial_wait > 0:
+                time.sleep(initial_wait)
+        last_state = ""
+        last_mpos: list[float] | None = None
+        prev_mpos: list[float] | None = None
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                status = self.request(CMD_STATUS, timeout_ms=max(1, min(int(remaining * 1000), 1000)))
+            except ProtocolError as exc:
+                last_error = str(exc)
+                prev_mpos = None
+                wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            state = str(status.get("state", "")).strip()
+            last_state = state or last_state
+            mpos = status.get("mpos")
+            if (
+                isinstance(mpos, list)
+                and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in mpos)
+            ):
+                last_mpos = [float(value) for value in mpos]
+            if state.upper() == "ALARM":
+                raise ProtocolError(f"等待运动停止时设备进入 Alarm 状态{self._halt_detail(status.get('halt_reason'))}")
+            if state.upper() == "IDLE" and last_mpos is not None:
+                if (
+                    prev_mpos is not None and len(prev_mpos) == len(last_mpos)
+                    and all(abs(a - b) <= tolerance for a, b in zip(last_mpos, prev_mpos))
+                ):
+                    return status
+                prev_mpos = list(last_mpos)
+            else:
+                prev_mpos = None
+            wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                time.sleep(wait_s)
+        detail = f"最后状态 {last_state or '未知'}，位置 {last_mpos if last_mpos is not None else '未知'}"
+        if last_error:
+            detail += f"，最后错误 {last_error}"
+        raise ProtocolError(f"等待运动停止超时（{timeout_ms} ms）：{detail}")
+
+    def _move(self, params: dict[str, Any]) -> dict[str, Any]:
+        """相对移动并等待到位：G91G1<轴><距离>F<进给>（无 feed 时 G91G0），轮询确认真正走到目标。
+
+        固件对 G0/G1 先回 ok 再入运动规划，ok 不代表到位；这里先读初始机械坐标，
+        再等待状态回 Idle 且该轴坐标到达 初始+距离（容差 tolerance），超时/报警都按错误抛出。
+        """
+        axis = self._axis(params)
+        distance_text = self._num(params, "distance")
+        distance = float(distance_text)
+        if distance == 0:
+            raise ProtocolError("move 的 distance 不能为 0")
+        feed = params.get("feed")
+        if feed not in (None, ""):
+            try:
+                feed_value = float(feed)
+            except (TypeError, ValueError):
+                raise ProtocolError("move 的 feed 必须是数字") from None
+            if feed_value <= 0:
+                raise ProtocolError("move 的 feed 必须大于 0")
+            command = f"G91G1{axis}{distance_text}F{feed_value:g}"
+        else:
+            command = f"G91G0{axis}{distance_text}"
+        timeout_ms = self._poll_timeout_ms(params)
+        interval_s = self._poll_interval_s(params)
+        try:
+            tolerance_value = params.get("tolerance")
+            tolerance = 0.2 if tolerance_value in (None, "") else abs(float(tolerance_value))
+        except (TypeError, ValueError):
+            raise ProtocolError("move 的 tolerance 必须是数字") from None
+        index = {"X": 0, "Y": 1, "Z": 2, "A": 3}[axis]
+        initial = self.request(CMD_STATUS, timeout_ms=min(timeout_ms, 5000))
+        mpos = initial.get("mpos")
+        if not isinstance(mpos, list) or len(mpos) <= index:
+            raise ProtocolError("状态报文缺少机械坐标 MPos，无法等待运动到位")
+        try:
+            start = float(mpos[index])
+        except (TypeError, ValueError):
+            raise ProtocolError(f"状态报文里的 {axis} 轴坐标不是数字：{mpos[index]!r}") from None
+        target = start + distance
+        deadline = time.monotonic() + timeout_ms / 1000
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        self.request(command, timeout_ms=remaining_ms)
+        last_state = ""
+        last_pos: float | None = None
+        last_error = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                status = self.request(CMD_STATUS, timeout_ms=max(1, min(int(remaining * 1000), 1000)))
+            except ProtocolError as exc:
+                last_error = str(exc)
+                wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            state = str(status.get("state", "")).strip()
+            last_state = state or last_state
+            mpos = status.get("mpos")
+            if isinstance(mpos, list) and len(mpos) > index:
+                try:
+                    last_pos = float(mpos[index])
+                except (TypeError, ValueError):
+                    pass
+            if state.upper() == "ALARM":
+                pos_text = f"{last_pos:.3f}" if last_pos is not None else "未知"
+                raise ProtocolError(
+                    f"{axis} 轴移动过程中设备进入 Alarm 状态{self._halt_detail(status.get('halt_reason'))}："
+                    f"目标 {target:.3f}，当前位置 {pos_text}"
+                )
+            if state.upper() == "IDLE" and last_pos is not None and abs(last_pos - target) <= tolerance:
+                return status
+            wait_s = min(interval_s, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                time.sleep(wait_s)
+        pos_text = f"{last_pos:.3f}" if last_pos is not None else "未知"
+        detail = f"目标 {target:.3f}，最后状态 {last_state or '未知'}，位置 {pos_text}"
+        if last_error:
+            detail += f"，最后错误 {last_error}"
+        raise ProtocolError(f"等待 {axis} 轴移动到位超时（{timeout_ms} ms）：{detail}")
+
     def _wait_state(self, reached: Any, timeout_ms: int, message: str) -> str:
         """轮询状态查询直到条件满足（用于 ! / ~ 这类没有应答帧的指令），超时按设备错误抛出。"""
         deadline = time.monotonic() + timeout_ms / 1000
@@ -2082,27 +3051,53 @@ class CarveraProtocol(BaseProtocol):
         """$X 解锁：固件只在 HALT（Alarm）状态下应答 “[Caution: Unlocked]\\nok”，其余时候静默。
 
         所以先查状态：已锁定就发 $X 等应答；未锁定时 $X 是空操作，只发不等。
+        真机的 ? 回读有滞后（A1SATC 实测 0.1~2.5s）：刚解锁完状态里还是 Alarm，这时再发 $X 不会有应答，
+        等一小会儿没等到就再读一次状态——已经不是 Alarm 就当解锁成功，别干等到通讯超时。
         """
         state = self.request(CMD_STATUS, timeout_ms=timeout_ms).get("state")
         if state != "Alarm":
             self.send("$X")
             return "ok"
-        text = str(self.request("$X", timeout_ms=timeout_ms))
-        return "ok" if any(self.TERMINAL_OK.match(line.strip()) for line in text.splitlines()) else text
+        with self._io_guard():
+            self._tx(pack_frame(PTYPE_CTRL_MULTI, b"$X", self._variant), "指令 $X")
+            try:
+                self._wait_async_line(
+                    time.monotonic() + min(timeout_ms, self.UNLOCK_REPLY_WAIT_MS) / 1000,
+                    self.TERMINAL_OK, self.TIMEOUT_MESSAGE, quiet=True,
+                )
+            except ProtocolError as exc:
+                if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                    raise
+                if self.request(CMD_STATUS, timeout_ms=timeout_ms).get("state") != "Alarm":
+                    return "ok"
+                raise
+            return "ok"
+
+    @staticmethod
+    def _require_remote_file_path(path: str, action: str) -> None:
+        """拒绝以 / 结尾的目录路径直接当文件加工/下载。"""
+        if path.endswith("/"):
+            raise ProtocolError(
+                f"{action} 的设备路径指向目录（以 / 结尾）：{path}——请指定目录内的具体文件名"
+            )
 
     def _expect_frame(
         self, accepted: set[int], deadline: float, notes: list[str] | None = None,
     ) -> CarveraFrame:
-        """等待指定类型的文件传输帧；告警/错误/取消帧直接抛错，0x90 信息帧收进 notes。"""
+        """等待指定类型的文件传输帧；告警/错误/取消帧直接抛错，其余说明性文本收进 notes 供超时诊断。"""
         while True:
             frame = self._wait_frame(deadline)
             if frame.type in accepted:
                 return frame
-            if frame.type == PTYPE_NORMAL_INFO:
-                if notes is not None:
-                    notes.append(frame.text)
+            if frame.type in {PTYPE_STATUS_RES, PTYPE_DIAG_RES}:
                 continue
-            self._raise_transfer_error(frame)
+            if frame.type != PTYPE_NORMAL_INFO:
+                self._raise_transfer_error(frame)
+            if notes is not None and frame.text:
+                prefix = "" if frame.type == PTYPE_NORMAL_INFO else f"0x{frame.type:02X} "
+                notes.append(f"{prefix}{frame.text.strip()}")
+                if len(notes) > 20:
+                    del notes[:-20]
 
     def _raise_transfer_error(self, frame: CarveraFrame) -> None:
         """文件传输中收到告警/错误/取消帧：带上设备给出的原因抛错；其他类型由调用方继续等待。"""
@@ -2164,10 +3159,18 @@ class CarveraProtocol(BaseProtocol):
         （总帧数 4B + 帧长 2B，帧长由设备决定：串口 128 / WiFi 8192）→ 上位机逐帧发 0xB3
         索取（序号从 1 开始）→ 上位机 0xB4 → 设备 0xB4 ok。
         设备busy或文件不存在时回 0xB5 取消帧，原因在随后的 0x90 里。
+        ``timeout_ms`` 为单次握手/单帧应答超时上限；``local_path`` 指向目录（或带路径分隔符结尾）
+        时自动在目录下以远端文件名保存。超时错误会附带当前阶段与期间收到的设备文本。
         """
         remote_path = self._required(params, "path")
-        local_path = Path(self._required(params, "local_path"))
+        self._require_remote_file_path(remote_path, "下载文件（download）")
+        remote_name = remote_path.rstrip("/").rsplit("/", 1)[-1] or "download.nc"
+        local_raw = self._required(params, "local_path")
+        local_path = Path(local_raw)
+        if local_raw.endswith(("/", "\\")) or local_path.is_dir():
+            local_path = local_path / remote_name
         notes: list[str] = []
+        stage = "等待设备返回文件 MD5（0xB1 握手帧）"
         log_comm("EVT", f"开始下载设备文件 {remote_path}")
         self._transfer_closed = False
         try:
@@ -2179,6 +3182,7 @@ class CarveraProtocol(BaseProtocol):
             )
             device_md5 = self._expect_frame({PTYPE_FILE_MD5}, deadline, notes).text
             preferred = self._file_frame_size()
+            stage = "索取文件摘要后等待设备回 0xB2（总帧数与帧长）"
             self._tx(
                 pack_frame(PTYPE_FILE_VIEW, (0).to_bytes(4, "big") + preferred.to_bytes(2, "big"), self._variant),
                 f"索取文件摘要（期望帧长 {preferred}）",
@@ -2196,6 +3200,7 @@ class CarveraProtocol(BaseProtocol):
             while seq <= total_frames:
                 # 每帧单独计算超时：timeout_ms 是单帧应答上限，而不是整段传输的总预算
                 deadline = time.monotonic() + timeout_ms / 1000
+                stage = f"等待第 {seq}/{total_frames} 帧数据（0xB3）"
                 self._io.write(pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big"), self._variant))
                 frame = self._expect_frame({PTYPE_FILE_DATA, PTYPE_FILE_RETRY}, deadline, notes)
                 got_seq = int.from_bytes(frame.payload[0:4], "big") if len(frame.payload) >= 4 else -1
@@ -2208,13 +3213,24 @@ class CarveraProtocol(BaseProtocol):
                 data += frame.payload[4:]
                 seq += 1
             deadline = time.monotonic() + timeout_ms / 1000
+            stage = "发送下载结束帧后等待设备回 0xB4 确认"
             self._tx(pack_frame(PTYPE_FILE_END, b"", self._variant), "下载结束帧")
             self._expect_frame({PTYPE_FILE_END}, deadline, notes)
-        except BaseException:
+        except BaseException as exc:
             self._cancel_transfer()
+            if isinstance(exc, ProtocolError) and str(exc).startswith(self.TIMEOUT_MESSAGE):
+                detail = f"{self.TIMEOUT_MESSAGE}（下载 {remote_path}：{stage}，超时上限 {timeout_ms} ms）"
+                if notes:
+                    detail += f"；期间设备返回：{' / '.join(notes[-5:])}"
+                detail += "；请确认远端路径是存在的具体文件（不是目录），可先用 list_files 核对"
+                log_comm("ERR", detail)
+                raise ProtocolError(detail) from None
             raise
-        local_path.parent.mkdir(parents=True, exist_ok=True)
-        local_path.write_bytes(bytes(data))
+        try:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_path.write_bytes(bytes(data))
+        except OSError as exc:
+            raise ProtocolError(f"文件已从设备收完，但本地保存失败（{local_path}）：{exc}") from exc
         md5 = hashlib.md5(bytes(data)).hexdigest()
         # 设备的 MD5 来自上传时存的旁路文件，可能过期或为空：对不上只记录，不判失败
         md5_ok = device_md5.lower() == md5 if re.fullmatch(r"[0-9a-fA-F]{32}", device_md5) else None
@@ -2249,25 +3265,58 @@ class CarveraProtocol(BaseProtocol):
             data = local_path.read_bytes()
         except OSError as exc:
             raise ProtocolError(f"本地文件读取失败：{exc}") from exc
-        frame_size = self._file_frame_size()
+        configured_fs = int(self.config.get("file_frame_size", 0) or 0)
+        max_chunk = FrameParser.MAX_FRAME_LENGTH - 7
+        frame_size = configured_fs if configured_fs > 0 else 8192
+        if frame_size > max_chunk:
+            raise ProtocolError(f"file_frame_size 不能超过 {max_chunk} 字节（当前 {frame_size}）")
         total_frames = (len(data) + frame_size - 1) // frame_size
         md5 = hashlib.md5(data).hexdigest()
         notes: list[str] = []
         log_comm("EVT", f"开始上传 {local_path} → 设备 {remote_path}（{len(data)} 字节，{total_frames} 帧 × {frame_size}）")
         self._transfer_closed = False
+        md5_frame = pack_frame(PTYPE_FILE_MD5, md5.encode(), self._variant)
+        stage = "发送 upload 与首份 MD5（0xB1）后，等待设备回 0xB2 文件摘要请求或 0xB1 索要 MD5"
         try:
             self._drain_stale_frames()
-            deadline = time.monotonic() + timeout_ms / 1000
-            self._tx(pack_frame(PTYPE_CTRL_MULTI, f"upload {remote_path}".encode(), self._variant), f"指令 upload {remote_path}")
-            time.sleep(self.TRANSFER_START_DELAY_S)
-            self._io.write(pack_frame(PTYPE_FILE_MD5, md5.encode(), self._variant))
-            self._expect_frame({PTYPE_FILE_VIEW}, deadline, notes)  # 设备：request File view
+            for start_mode in ("0xb0", "0xa2"):
+                deadline = time.monotonic() + min(timeout_ms, 8000) / 1000
+                stage = "发送 0xB0 upload 启动帧与 MD5（0xB1）后，等待设备回 0xB2 文件摘要请求"
+                if start_mode == "0xb0":
+                    # A1S v0.0.13 / ESP32 接管文件传输：0xB0 帧 + ASCII 负载 "upload <远端路径>" 才进入上传态，
+                    # 发 0xA2 文本 upload 会被路由静默忽略（与 Makera Studio 实测一致）
+                    self._tx(
+                        pack_frame(PTYPE_FILE_START, f"upload {remote_path}".encode(), self._variant),
+                        f"启动帧 upload {remote_path}（0xB0）",
+                    )
+                else:
+                    self._tx(
+                        pack_frame(PTYPE_CTRL_MULTI, f"upload {remote_path}".encode(), self._variant),
+                        f"指令 upload {remote_path}（兼容旧固件 0xA2）",
+                    )
+                time.sleep(self.TRANSFER_START_DELAY_S)
+                self._io.write(md5_frame)
+                try:
+                    while True:
+                        frame = self._expect_frame({PTYPE_FILE_VIEW, PTYPE_FILE_MD5}, deadline, notes)
+                        if frame.type == PTYPE_FILE_VIEW:
+                            break  # 设备：request File view
+                        stage = "设备索要文件 MD5 已重发（0xB1），等待设备回 0xB2 文件摘要请求"
+                        log_comm("EVT", "设备回 0xB1 请求重发文件 MD5，立即重发")
+                        self._io.write(md5_frame)
+                    break
+                except ProtocolError as exc:
+                    if start_mode == "0xb0" and str(exc).startswith(self.TIMEOUT_MESSAGE):
+                        log_comm("EVT", "0xB0 启动帧未获应答，回退尝试 0xA2 文本 upload 指令")
+                        continue
+                    raise
             view = total_frames.to_bytes(4, "big") + frame_size.to_bytes(2, "big")
             self._tx(pack_frame(PTYPE_FILE_VIEW, view, self._variant), f"发送文件摘要（{total_frames} 帧 × {frame_size} 字节）")
             retries = 0
             sent = 0
             while True:
                 deadline = time.monotonic() + timeout_ms / 1000
+                stage = f"等待设备数据帧请求（已发送 {sent}/{total_frames} 帧）或 0xB4 结束确认"
                 frame = self._expect_frame(
                     {PTYPE_FILE_DATA, PTYPE_FILE_END, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_RETRY},
                     deadline, notes,
@@ -2275,7 +3324,7 @@ class CarveraProtocol(BaseProtocol):
                 if frame.type == PTYPE_FILE_END:
                     break
                 if frame.type == PTYPE_FILE_MD5:  # 设备（重新）索要 MD5
-                    self._io.write(pack_frame(PTYPE_FILE_MD5, md5.encode(), self._variant))
+                    self._io.write(md5_frame)
                     continue
                 if frame.type == PTYPE_FILE_VIEW:  # 设备（重新）索要文件摘要
                     self._tx(pack_frame(PTYPE_FILE_VIEW, view, self._variant), "重发文件摘要")
@@ -2298,10 +3347,21 @@ class CarveraProtocol(BaseProtocol):
                     pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big") + data[(seq - 1) * frame_size : seq * frame_size], self._variant)
                 )
                 sent = max(sent, seq)
-        except BaseException:
+        except BaseException as exc:
             self._cancel_transfer()
+            if isinstance(exc, ProtocolError) and str(exc).startswith(self.TIMEOUT_MESSAGE):
+                detail = f"{self.TIMEOUT_MESSAGE}（上传 {remote_path}：{stage}，单阶段超时上限 {timeout_ms} ms）"
+                if notes:
+                    detail += f"；期间设备返回：{' / '.join(notes[-5:])}"
+                detail += "；请确认设备 SD 卡目录可写、没有其它客户端正在传输文件（传输槽残留占用时可先取消传输或重启机器）"
+                log_comm("ERR", detail)
+                raise ProtocolError(detail) from None
             raise
         self._transfer_closed = False
+        # 设备在 0xB4 后紧接着异步推一行 Info: upload success（0x90），短收排干避免被紧随的 play 当成加工应答
+        for _ in range(3):
+            time.sleep(0.08)
+            self._drain_stale_frames()
         log_comm("EVT", f"上传完成 {remote_path}（{len(data)} 字节，{total_frames} 帧，重发 {retries} 次）")
         return {
             "path": remote_path,
@@ -2319,6 +3379,201 @@ class CarveraProtocol(BaseProtocol):
             int(params.get("timeout_ms", 3000)), int(params.get("udp_port", 3333)),
         )
 
+    def _wifi_ap_info(self, params: dict[str, Any], timeout: int) -> dict[str, Any]:
+        """在设备 wlan -e 扫描结果里找指定热点，返回其信息（含信号强度 rssi）。
+
+        找不到不抛错（found=False），把扫到的热点名放进 message，断言失败时员工能直接看出是
+        「没扫到」还是「信号弱」。注意这是**设备眼里**的 WiFi 列表：真机（A1S v0.0.13，2026-12-22
+        实测）扫不到设备自己的热点——固件只输出 esp_wifi_scan_get_ap_records 的结果，ESP32 的 STA
+        收不到自己 SoftAP 的 beacon。要断言机器自身热点的信号强度得从电脑侧扫。
+        """
+        ssid = self._required(params, "ssid")
+        result = self.request("wlan -e", timeout_ms=max(timeout, 10000))
+        lines = result if isinstance(result, list) else []
+        # 扫描结果可能在一条报文内以 \n 分隔多个热点（收集模式已按行拆开）
+        entries = [seg for line in lines for seg in str(line).split("\n") if seg.strip()]
+        # 固件在列表最前面先回一行扫描状态（「正在扫描WiFi网…」，按 SSID 长度截断）：
+        # 不是「SSID,是否加密,信号强度,是否已连接」格式的行不算热点
+        parsed = [
+            item for item in (parse_wifi_entry(line) for line in entries)
+            if isinstance(item.get("rssi"), int)
+        ]
+        entry = next((item for item in parsed if str(item.get("ssid", "")).strip() == ssid), None)
+        if entry is None:
+            if parsed:
+                scanned = "、".join(str(item.get("ssid") or "") for item in parsed[:10])
+                note = f"（共扫到 {len(parsed)} 个：{scanned}）"
+            else:
+                # 一个热点行都没有（如没装 WiFi 模块时固件只回 No wlan detected）：把固件原话带出来
+                note = f"（设备只回了：{'；'.join(entries)[:200] or '空'}）"
+            return {
+                "ssid": ssid, "found": False, "rssi": None, "auth": None, "connected": False,
+                "scan_count": len(parsed),
+                "message": f"扫描结果里没有热点「{ssid}」{note}",
+            }
+        return {
+            **entry, "found": True, "scan_count": len(parsed),
+            "message": f"找到热点「{ssid}」，信号强度 {entry.get('rssi')} dBm（共扫到 {len(parsed)} 个热点）",
+        }
+
+    def _host_wifi_ap_info(self, params: dict[str, Any], timeout: int) -> dict[str, Any]:
+        """让**电脑的无线网卡**扫描并按名称找热点，返回信号强度（dBm）等信息——用来断言机器自己热点的信号。
+
+        机器的 wlan -e 扫不到机器自己的热点（见 _wifi_ap_info），所以「机器 WiFi 信号强度」只能
+        电脑侧扫（Windows Native WiFi API：触发扫描 + 轮询，给的是真实 dBm）。找不到不抛错
+        （found=False），message 带电脑扫到的前 10 个热点名。传输层为内置仿真时没有真实网卡：
+        按仿真器的机器名（config_store 的 wifi.machine_name）与 self_ap_rssi 模拟「电脑扫到了机器
+        热点」，让流程在仿真环境能走通。
+        """
+        ssid = self._required(params, "ssid")
+        io = getattr(self, "_io", None)
+        sim = getattr(io, "device", None) if str(self.config.get("transport", "simulator")) == "simulator" else None
+        if sim is not None:
+            return self._host_wifi_result(ssid, self._simulated_host_wifi(sim, ssid))
+        try:
+            return self._host_wifi_result(
+                ssid, find_network(ssid, timeout_ms=max(int(timeout or 0), 3000)),
+            )
+        except HostWifiError as exc:
+            raise ProtocolError(f"电脑侧 WiFi 扫描失败：{exc}") from exc
+
+    @staticmethod
+    def _simulated_host_wifi(sim: Any, ssid: str) -> tuple[HostAp | None, list[HostAp]]:
+        """仿真电脑侧扫描：结果 = 仿真器 wifi_list 里的热点 + 机器自己的热点（名称 = wifi.machine_name）。"""
+        aps: list[HostAp] = []
+        lines = [line for line in str(getattr(sim, "wifi_list", "") or "").split("\n") if line.strip()]
+        for index, line in enumerate(lines):
+            entry = parse_wifi_entry(line)
+            rssi = entry.get("rssi")
+            if not isinstance(rssi, int):
+                continue
+            aps.append(HostAp(
+                ssid=str(entry.get("ssid") or ""), bssid=f"02:00:00:00:00:{index + 2:02x}", rssi=rssi,
+                rssi_estimated=False, signal_pct=max(0, min(100, (rssi + 100) * 2)), channel=1 + index,
+                band="2.4G", auth="RSN" if entry.get("auth") else "OPEN", phy_type=7,
+            ))
+        name = str(getattr(sim, "config_store", {}).get("wifi.machine_name", "") or "").strip()
+        if name and strongest(aps, name) is None:
+            rssi = int(getattr(sim, "self_ap_rssi", -42))
+            aps.append(HostAp(
+                ssid=name, bssid="02:00:00:00:00:01", rssi=rssi, rssi_estimated=False,
+                signal_pct=max(0, min(100, (rssi + 100) * 2)), channel=6, band="2.4G", auth="OPEN", phy_type=7,
+            ))
+        return strongest(aps, ssid), aps
+
+    @staticmethod
+    def _host_wifi_result(ssid: str, outcome: tuple[HostAp | None, list[HostAp]]) -> dict[str, Any]:
+        """电脑侧扫描结果 → 流程用的字典：found 断言 + rssi 断言，找不到时 message 带扫到的热点名。"""
+        best, aps = outcome
+        if best is None:
+            scanned = "、".join(ap.ssid or "(隐藏)" for ap in aps[:10])
+            return {
+                "ssid": ssid, "found": False, "rssi": None, "rssi_estimated": False, "signal_pct": None,
+                "bssid": None, "channel": None, "band": None, "auth": None, "scan_count": len(aps),
+                "message": f"电脑扫描结果里没有热点「{ssid}」（共扫到 {len(aps)} 个：{scanned or '无'}）",
+            }
+        where = f"信道 {best.channel} {best.band}，" if best.channel else ""
+        return {
+            **best.to_dict(), "ssid": ssid, "found": True, "scan_count": len(aps),
+            "message": (
+                f"电脑扫描找到热点「{ssid}」，信号强度 {best.rssi} dBm"
+                f"（信号 {best.signal_pct}%，{where}共扫到 {len(aps)} 个热点）"
+            ),
+        }
+
+    def _switch_transport(self, params: dict[str, Any]) -> dict[str, Any]:
+        """测试中段切换上位机 ↔ 设备的通讯链路（串口 → WiFi TCP），切换后做一次状态探测验证。
+
+        典型用法：前段测试项走串口（USB）通讯，员工把电脑连上机器热点后切到 WiFi，
+        后面的测试项（摄像头、标定等）全部走 WiFi 通讯。host 留空时先听 UDP 3333 广播
+        自动发现设备（设备向自身 AP 网段 192.168.4.255 与 STA 网段各广播一份），发现不到
+        再用通讯项配置里的地址；match_name 填机器名时按名字精确匹配广播设备，匹配不到
+        绝不连广播里的其它设备（产线电脑同时连工厂网时广播里会混进别家机器）。
+        传输层为内置仿真时只记录参数不切链路：仿真环境没有真实网络，流程要能走完后续项。
+        """
+        current = str(self.config.get("transport", "simulator"))
+        target = str(params.get("transport", "tcp") or "tcp").strip() or "tcp"
+        timeout = int(params.get("timeout_ms", 15000) or 15000)
+        match_name = str(params.get("match_name", "") or "").strip()
+        if current == "simulator":
+            log_comm("EVT", f"switch_transport：仿真传输不切真实链路（目标 {target}）")
+            return {
+                "message": "仿真传输：未建立真实 WiFi 链路，按 WiFi 通讯继续（仅仿真环境如此）",
+                "transport": target,
+                "host": str(self.config.get("host", "") or ""),
+                "port": int(self.config.get("tcp_port", 2222) or 0),
+                "state": "",
+            }
+        if target != "tcp":
+            raise ProtocolError(f"switch_transport 目前只支持切换到 tcp（WiFi），收到：{target!r}")
+        host = str(params.get("host", "") or "").strip()
+        try:
+            port = int(params.get("tcp_port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not host:
+            # 电脑连上机器热点后，设备每秒向 AP 网段（192.168.4.255）与 STA 网段各广播一次自身地址：
+            # 先听广播发现，失败再用配置地址。match_name 给了机器名时按名字精确匹配——产线电脑可能
+            # 同时连着工厂网与机器热点，广播里会混进别家机器，名字对不上的一律不连，防止切错设备
+            try:
+                devices = discover_carvera_devices(timeout_ms=min(max(timeout, 1000), 5000))
+            except Exception as exc:  # noqa: BLE001 - 广播监听失败（端口被占等）不算切换失败
+                log_comm("ERR", f"switch_transport：UDP 发现失败（{exc}），改用通讯项配置地址")
+                devices = []
+            if match_name:
+                matched = [item for item in devices if str(item.get("name") or "").strip() == match_name]
+                if len(matched) == 1:
+                    host = str(matched[0].get("ip") or "").strip()
+                    if not port:
+                        port = int(matched[0].get("port") or 0)
+                else:
+                    names = "、".join(str(item.get("name") or "?") for item in devices[:5]) or "无"
+                    log_comm(
+                        "EVT",
+                        f"switch_transport：广播里没有名为 {match_name} 的设备（发现：{names}），改用通讯项配置地址",
+                    )
+            elif len(devices) == 1:
+                host = str(devices[0].get("ip") or "").strip()
+                if not port:
+                    port = int(devices[0].get("port") or 0)
+            elif len(devices) > 1:
+                names = "、".join(str(item.get("name") or "?") for item in devices[:5])
+                raise ProtocolError(
+                    f"当前网络里发现多台设备（{names}），请在 switch_transport 的 host 参数里明确设备 IP"
+                )
+        if host:
+            self.config["host"] = host
+        if port:
+            self.config["tcp_port"] = port
+        if not str(self.config.get("host") or "").strip():
+            raise ProtocolError(
+                "switch_transport 没有可用的设备地址：未提供 host、UDP 未发现设备且通讯项配置里"
+                "也没有 host——请确认电脑已连上机器热点后重测"
+            )
+        # 关旧链路再按新配置重连：复位 connected 后 connect() 按配置重建传输层
+        if self.connected:
+            try:
+                self._io.close()
+            except Exception:  # noqa: BLE001 - 旧链路关闭失败不拦新链路建立
+                pass
+            self.connected = False
+        self.connect()
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=min(max(timeout, 1000), 8000))
+        except ProtocolError as exc:
+            raise ProtocolError(
+                f"已连到 WiFi {self.config.get('host')}:{self.config.get('tcp_port', 2222)} "
+                f"但设备无应答（{exc}）——请确认电脑已连上机器热点、设备 WiFi 服务正常后重测"
+            ) from None
+        endpoint = f"{self.config.get('host')}:{self.config.get('tcp_port', 2222)}"
+        return {
+            "message": f"通讯已切换到 WiFi {endpoint}，设备状态 {status.get('state', '')}",
+            "transport": "tcp",
+            "host": str(self.config.get("host", "") or ""),
+            "port": int(self.config.get("tcp_port", 2222) or 0),
+            "state": str(status.get("state", "") or ""),
+        }
+
     def _wait_frame(self, deadline: float, quiet: bool = False) -> CarveraFrame:
         """读字节流并喂给帧解析器，直到凑出完整帧或超时；同批多帧先入队再逐个消费。
 
@@ -2327,6 +3582,7 @@ class CarveraProtocol(BaseProtocol):
         while True:
             if self._pending:
                 frame = self._pending.pop(0)
+                self._note_rx_frame(frame)
                 # 文件数据帧流量大不入日志（传输起止与重传另有事件日志）
                 if frame.type != PTYPE_FILE_DATA:
                     self._log_rx(frame)
@@ -2712,6 +3968,11 @@ class _CarveraTcpIO:
     #: 空闲多久后视为设备已断开链接（固件 10 秒无通讯自动断开，留 2 秒余量）
     IDLE_RECONNECT_S = 8.0
 
+    #: TCP 建连超时上限（秒）：通讯项配置的 timeout_ms 是“指令应答”预算（现场可配到十几分钟），
+    #: 拿它当 connect 超时会让“IP 配错/不可达”的切换卡住整个动作；建连在局域网内秒级完成，
+    #: 10 秒足够宽裕
+    CONNECT_TIMEOUT_S = 10.0
+
     def __init__(self, config: dict[str, Any]):
         """保存配置并建立 TCP 连接；失败抛 ProtocolError。"""
         self._config = config
@@ -2722,9 +3983,10 @@ class _CarveraTcpIO:
     def _open(self) -> Any:
         """建立 TCP 连接；失败抛 ProtocolError。"""
         try:
+            timeout_s = min(float(self._config.get("timeout_ms", 2000)) / 1000, self.CONNECT_TIMEOUT_S)
             return socket.create_connection(
                 (self._config["host"], int(self._config.get("tcp_port", 2222))),
-                timeout=float(self._config.get("timeout_ms", 2000)) / 1000,
+                timeout=timeout_s,
             )
         except OSError as exc:
             raise ProtocolError(f"TCP 连接失败：{exc}") from exc

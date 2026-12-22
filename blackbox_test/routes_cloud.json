@@ -1,0 +1,374 @@
+[
+ {
+  "path": "/api/auth/features",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/auth/login",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/auth/login-hints",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/auth/logout",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/auth/me",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/auth/password",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/auth/users",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/auth/users",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/auth/users/{username}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/auth/users/{username}/enabled",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/auth/users/{username}/features",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/auth/users/{username}/password",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/comm-items",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/comm-items",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/comm-items/{name}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/comm-items/{name}",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/health",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/audit",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/batches",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/dashboard",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/dashboard/settings",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/dashboard/settings",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/hub/live",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/master",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/overview",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/reports",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/reports/{report_no}/download",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/sites",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/sites",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/hub/sites/{site_code}",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/hub/sites/{site_code}/enabled",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/hub/sites/{site_code}/token",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/hub/sn/{sn}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/stats/aging",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/stats/aging/metrics",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/stats/audit",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/stats/flash",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/stats/items",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/stats/stations",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/mes/products",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/mes/products",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/mes/products/{code}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/mes/products/{code}",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/mes/stations",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/mes/stations",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/mes/stations/{code}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/mes/stations/{code}",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/repair-codes",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/repair-codes",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/repairs",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/repairs",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/repairs/{repair_id}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/repairs/{repair_id}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/repairs/{repair_id}",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/reports",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/reports/empty-trash",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/reports/{report_no}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/reports/{report_no}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/reports/{report_no}/download",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/reports/{report_no}/purge",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/reports/{report_no}/restore",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/scripts",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/import-table",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/import-table/template",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/scripts/validate",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/{script_id}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/scripts/{script_id}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/scripts/{script_id}",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/scripts/{script_id}/disable",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/{script_id}/distribution",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/scripts/{script_id}/draft/discard",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/{script_id}/enable",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/{script_id}/publish",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/update/github/config",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/update/github/config",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/update/github/pull",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/install-self",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/upload",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/{platform}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/v1/enroll",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/handshake",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/ingest/aging",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/ingest/audit",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/ingest/flash",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/ingest/report-state",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/ingest/run",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/ingest/scan",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/master/changes",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/v1/master/push",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/status",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/uplink/master",
+  "methods": "POST"
+ }
+]

@@ -46,10 +46,13 @@ def _local_stamp() -> str:
     return datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
-def service_pid(data_dir: Path) -> int | None:
-    """数据目录对应的服务进程 PID：PID 文件存在且进程还活着时返回，否则 None。"""
+def service_pid(data_dir: Path, pid_file_name: str = PID_FILE_NAME) -> int | None:
+    """数据目录对应的服务进程 PID：PID 文件存在且进程还活着时返回，否则 None。
+
+    ``pid_file_name``：终端 testsystem.pid、Hub testsystem-hub.pid（角色各有各的，互不误判）。
+    """
     try:
-        pid = int((data_dir / PID_FILE_NAME).read_text(encoding="utf-8").strip())
+        pid = int((data_dir / pid_file_name).read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
     from . import _pid_alive  # 局部导入：启动器模块不依赖本模块，不会循环
@@ -65,9 +68,11 @@ class BackupManager:
     # PermissionError（审阅 B4）。备份是低频操作（手动点击 / 每日自动），串行没有代价。
     _create_lock = threading.Lock()
 
-    def __init__(self, source: Callable[[], Any] | Any):
+    def __init__(self, source: Callable[[], Any] | Any, db_file_name: str = DB_FILE_NAME):
         # 数据库对象的提供者：可以是 Database 本身，也可以是返回它的函数（与 AuditLog 同样的做法）
         self._source = source
+        # zip 里的库条目名跟库文件同名：终端是 testsystem.db，Hub 是 hub.db（恢复时按同一个名字落回）
+        self.db_file_name = db_file_name or DB_FILE_NAME
 
     @property
     def db(self) -> Any:
@@ -103,11 +108,11 @@ class BackupManager:
         firmware_dir = self.data_dir / FIRMWARE_DIR_NAME
         firmware_files = 0
         with tempfile.TemporaryDirectory() as staging:
-            staged_db = Path(staging) / DB_FILE_NAME
+            staged_db = Path(staging) / self.db_file_name
             db_bytes = self.db.backup_to(staged_db)
             try:
                 with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED) as archive:
-                    archive.write(staged_db, DB_FILE_NAME)
+                    archive.write(staged_db, self.db_file_name)
                     if firmware_dir.is_dir():
                         for path in sorted(firmware_dir.rglob("*")):
                             if path.is_file():
@@ -116,7 +121,7 @@ class BackupManager:
                     archive.writestr(MANIFEST_NAME, json_dumps({
                         "format": MANIFEST_FORMAT,
                         "created_at": utc_now(),
-                        "db": {"name": DB_FILE_NAME, "bytes": db_bytes},
+                        "db": {"name": self.db_file_name, "bytes": db_bytes},
                         "firmware_files": firmware_files,
                     }))
                 partial.replace(target)
@@ -200,17 +205,25 @@ class BackupManager:
         return created
 
 
-def restore_backup(archive_path: str | Path, data_dir: str | Path) -> dict[str, Any]:
+def restore_backup(
+    archive_path: str | Path,
+    data_dir: str | Path,
+    db_file_name: str = DB_FILE_NAME,
+    pid_file_name: str = PID_FILE_NAME,
+) -> dict[str, Any]:
     """用备份文件恢复数据目录。调用前必须已停止服务（这里会再检查一次 PID 文件）。
 
+    ``db_file_name`` 是备份 zip 里的库条目名，也是恢复后的库文件名：终端 testsystem.db、
+    Hub hub.db（清单里记录的名字必须一致，跨角色的备份拒绝恢复）。
     流程：校验 zip 与库完整性 → 当前数据挪到 ``restore-previous/<时间>/`` → 解压新数据。
     任何一步出错都在动原文件之前退出，不会把现有数据弄坏。
     """
     archive_path = Path(archive_path)
     data_dir = Path(data_dir)
+    db_file_name = db_file_name or DB_FILE_NAME
     if not archive_path.is_file():
         raise BackupError(f"备份文件不存在：{archive_path}")
-    pid = service_pid(data_dir)
+    pid = service_pid(data_dir, pid_file_name)
     if pid is not None:
         raise BackupError(f"服务正在运行（PID {pid}），请先停止服务再恢复")
     with tempfile.TemporaryDirectory() as staging:
@@ -218,21 +231,27 @@ def restore_backup(archive_path: str | Path, data_dir: str | Path) -> dict[str, 
         try:
             with zipfile.ZipFile(archive_path) as archive:
                 names = archive.namelist()
-                if DB_FILE_NAME not in names:
+                manifest = json.loads(archive.read(MANIFEST_NAME)) if MANIFEST_NAME in names else {}
+                recorded = str((manifest.get("db") or {}).get("name") or "")
+                if db_file_name not in names:
+                    if recorded and recorded != db_file_name:
+                        raise BackupError(f"这是 {recorded} 的备份，不能恢复到 {db_file_name}（角色不同）")
                     raise BackupError("备份文件里没有数据库，不是本系统的备份")
                 # 只解压数据库、固件仓与清单；每个条目都必须落在临时目录里（防止压缩包里夹带路径穿越的条目）
                 for name in names:
-                    if name != DB_FILE_NAME and name != MANIFEST_NAME and not name.startswith(f"{FIRMWARE_DIR_NAME}/"):
+                    if name != db_file_name and name != MANIFEST_NAME and not name.startswith(f"{FIRMWARE_DIR_NAME}/"):
                         continue
                     if not (staging_dir / name).resolve().is_relative_to(staging_dir.resolve()):
                         raise BackupError("备份文件内容不合法")
                     archive.extract(name, staging_dir)
-                manifest = json.loads(archive.read(MANIFEST_NAME)) if MANIFEST_NAME in names else {}
         except zipfile.BadZipFile as exc:
             raise BackupError("备份文件已损坏（不是有效的 zip）") from exc
+        recorded = str((manifest.get("db") or {}).get("name") or "")
+        if recorded and recorded != db_file_name:
+            raise BackupError(f"这是 {recorded} 的备份，不能恢复到 {db_file_name}（角色不同）")
         # 库完整性：备份里的数据库必须能打开且自检通过
         try:
-            connection = sqlite3.connect(staging_dir / DB_FILE_NAME)
+            connection = sqlite3.connect(staging_dir / db_file_name)
             try:
                 result = connection.execute("PRAGMA integrity_check").fetchall()
             finally:
@@ -245,14 +264,14 @@ def restore_backup(archive_path: str | Path, data_dir: str | Path) -> dict[str, 
         previous = data_dir / "restore-previous" / _local_stamp()
         previous.mkdir(parents=True, exist_ok=True)
         for suffix in ("", "-wal", "-shm", "-journal"):
-            source = data_dir / f"{DB_FILE_NAME}{suffix}"
+            source = data_dir / f"{db_file_name}{suffix}"
             if source.exists():
                 shutil.move(str(source), str(previous / source.name))
         firmware_target = data_dir / FIRMWARE_DIR_NAME
         if firmware_target.exists():
             shutil.move(str(firmware_target), str(previous / FIRMWARE_DIR_NAME))
         # 解压出来的文件挪到位
-        shutil.copy2(staging_dir / DB_FILE_NAME, data_dir / DB_FILE_NAME)
+        shutil.copy2(staging_dir / db_file_name, data_dir / db_file_name)
         if (staging_dir / FIRMWARE_DIR_NAME).is_dir():
             shutil.copytree(staging_dir / FIRMWARE_DIR_NAME, firmware_target)
         return {

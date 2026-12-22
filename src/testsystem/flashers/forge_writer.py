@@ -27,7 +27,8 @@ from typing import Any
 
 from ..config import vendor_dir
 from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
-                       save_flash_log, summarize_tool_error, validate_flash_request)
+                       resolve_flash_timeout_ms, save_flash_log, summarize_tool_error,
+                       validate_flash_request)
 from ..utils import utc_now
 
 #: 工具退出码 → 含义（Forge Writer 操作说明 V1.7「返回值含义」表）
@@ -306,8 +307,9 @@ class ForgeWriterFlasher(BaseFlasher):
 
     config 字段：tool_path（FTMcuForgeWriter.exe 完整路径；留空用程序自带的
     vendor/forge_writer/FTMcuForgeWriter.exe——Windows 发布包携带）、chip_index
-    （-F 型号索引，对照工具界面下拉顺序，默认 7）、timeout_ms（单次调用超时，
-    默认 120000）、extra_args（追加的命令行参数，可选）。
+    （-F 型号索引，对照工具界面下拉顺序，默认 7）、timeout_ms（整个烧录流程
+    总预算：擦除+烧录+校验三次调用共用，默认 120000；显式填写时按保存值原样
+    生效）、extra_args（追加的命令行参数，可选）。
     """
 
     name = "forge_writer"
@@ -505,7 +507,9 @@ class ForgeWriterFlasher(BaseFlasher):
         log_tail = ""
         log_file = ""
         # 整体预算：擦除+烧录+校验三次调用共用 timeout_ms，任何一步卡住都不会无限等
-        budget_ms = self._timeout_for(options)
+        budget_ms, budget_source = resolve_flash_timeout_ms(self.config, options, 120000)
+        details["timeout_ms"] = budget_ms
+        details["timeout_source"] = budget_source
         deadline = time.monotonic() + max(1, budget_ms) / 1000
 
         def remaining_ms() -> int:
@@ -551,10 +555,8 @@ class ForgeWriterFlasher(BaseFlasher):
             self.connected = False
 
     def _timeout_for(self, options: dict[str, Any]) -> int:
-        """整个烧录流程的总预算（擦除+烧录+校验三次调用共用）：请求级 timeout_ms，兜底 120s。"""
-        configured = int(self.config.get("timeout_ms", 120000))
-        requested = int(options.get("timeout_ms") or 0)
-        return requested if requested > 0 else configured
+        """整个烧录流程的总预算（擦除+烧录+校验三次调用共用）：请求级 > 配置 > 120s。"""
+        return resolve_flash_timeout_ms(self.config, options, 120000)[0]
 
 
 class ForgeExitError(FlashError):

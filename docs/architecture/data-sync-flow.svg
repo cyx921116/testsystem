@@ -1,0 +1,298 @@
+<svg width="1455pt" height="877pt"
+ viewBox="0.00 0.00 1455.00 877.00" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" style="max-width: 100%; height: auto; display: block;" preserveAspectRatio="xMidYMid meet">
+<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 873.05)">
+<title>sync_flow</title>
+<polygon fill="white" stroke="none" points="-4,4 -4,-873.05 1451.05,-873.05 1451.05,4 -4,4"/>
+<g id="clust1" class="cluster">
+<title>cluster_terminal</title>
+<path fill="#fdf9ef" stroke="#b08d3e" d="M20,-433.55C20,-433.55 499,-433.55 499,-433.55 505,-433.55 511,-439.55 511,-445.55 511,-445.55 511,-849.05 511,-849.05 511,-855.05 505,-861.05 499,-861.05 499,-861.05 20,-861.05 20,-861.05 14,-861.05 8,-855.05 8,-849.05 8,-849.05 8,-445.55 8,-445.55 8,-439.55 14,-433.55 20,-433.55"/>
+<text xml:space="preserve" text-anchor="middle" x="259.5" y="-846.25" font-family="Microsoft YaHei" font-size="12.00">测试终端（每台工位机，SQLite 自治执行）</text>
+</g>
+<g id="clust2" class="cluster">
+<title>cluster_hub</title>
+<path fill="#eef5fa" stroke="#4a7a9b" d="M536,-225.65C536,-225.65 1039,-225.65 1039,-225.65 1045,-225.65 1051,-231.65 1051,-237.65 1051,-237.65 1051,-507.55 1051,-507.55 1051,-513.55 1045,-519.55 1039,-519.55 1039,-519.55 536,-519.55 536,-519.55 530,-519.55 524,-513.55 524,-507.55 524,-507.55 524,-237.65 524,-237.65 524,-231.65 530,-225.65 536,-225.65"/>
+<text xml:space="preserve" text-anchor="middle" x="787.5" y="-504.75" font-family="Microsoft YaHei" font-size="12.00">主数据服务端 Hub（厂内一台，&#45;&#45;hub :8100）</text>
+</g>
+<g id="clust3" class="cluster">
+<title>cluster_cloud</title>
+<path fill="#f3eefa" stroke="#7a5a9b" d="M549,-8C549,-8 780,-8 780,-8 786,-8 792,-14 792,-20 792,-20 792,-180.85 792,-180.85 792,-186.85 786,-192.85 780,-192.85 780,-192.85 549,-192.85 549,-192.85 543,-192.85 537,-186.85 537,-180.85 537,-180.85 537,-20 537,-20 537,-14 543,-8 549,-8"/>
+<text xml:space="preserve" text-anchor="middle" x="664.5" y="-178.05" font-family="Microsoft YaHei" font-size="12.00">云端汇总服务（可选，&#45;&#45;cloud :8200，异地只读查看）</text>
+</g>
+<!-- biz -->
+<g id="node1" class="node">
+<title>biz</title>
+<path fill="#f5f0e6" stroke="#8a7a55" d="M181.7,-830.65C181.7,-830.65 36.3,-830.65 36.3,-830.65 30.3,-830.65 24.3,-824.65 24.3,-818.65 24.3,-818.65 24.3,-806.65 24.3,-806.65 24.3,-800.65 30.3,-794.65 36.3,-794.65 36.3,-794.65 181.7,-794.65 181.7,-794.65 187.7,-794.65 193.7,-800.65 193.7,-806.65 193.7,-806.65 193.7,-818.65 193.7,-818.65 193.7,-824.65 187.7,-830.65 181.7,-830.65"/>
+<text xml:space="preserve" text-anchor="middle" x="109" y="-815.95" font-family="Microsoft YaHei" font-size="11.00">业务写入</text>
+<text xml:space="preserve" text-anchor="middle" x="109" y="-802.75" font-family="Microsoft YaHei" font-size="11.00">测试/报告/流程/产品/工站/烧录/老化/审计</text>
+</g>
+<!-- outbox -->
+<g id="node2" class="node">
+<title>outbox</title>
+<path fill="#e8d9a8" stroke="#8a7a55" d="M400.65,-735.55C400.65,-737.92 364.95,-739.85 321,-739.85 277.05,-739.85 241.35,-737.92 241.35,-735.55 241.35,-735.55 241.35,-696.85 241.35,-696.85 241.35,-694.48 277.05,-692.55 321,-692.55 364.95,-692.55 400.65,-694.48 400.65,-696.85 400.65,-696.85 400.65,-735.55 400.65,-735.55"/>
+<path fill="none" stroke="#8a7a55" d="M400.65,-735.55C400.65,-733.18 364.95,-731.25 321,-731.25 277.05,-731.25 241.35,-733.18 241.35,-735.55"/>
+<text xml:space="preserve" text-anchor="middle" x="321" y="-719.5" font-family="Microsoft YaHei" font-size="11.00">sync_outbox 表</text>
+<text xml:space="preserve" text-anchor="middle" x="321" y="-706.3" font-family="Microsoft YaHei" font-size="11.00">与业务写入同事务入队（outbox.py）</text>
+</g>
+<!-- biz&#45;&gt;outbox -->
+<g id="edge1" class="edge">
+<title>biz&#45;&gt;outbox</title>
+<path fill="none" stroke="#b05a3e" stroke-width="1.5" d="M147.88,-794.33C178.97,-780.47 223.15,-760.79 259.1,-744.78"/>
+<polygon fill="#b05a3e" stroke="#b05a3e" stroke-width="1.5" points="260.18,-748.13 267.89,-740.86 257.33,-741.73 260.18,-748.13"/>
+<text xml:space="preserve" text-anchor="middle" x="225.12" y="-764.55" font-family="Microsoft YaHei" font-size="9.00">同事务</text>
+</g>
+<!-- tdb -->
+<g id="node3" class="node">
+<title>tdb</title>
+<path fill="#f5f0e6" stroke="#8a7a55" d="M150.48,-484.7C150.48,-487.07 120.23,-489 83,-489 45.77,-489 15.52,-487.07 15.52,-484.7 15.52,-484.7 15.52,-446 15.52,-446 15.52,-443.63 45.77,-441.7 83,-441.7 120.23,-441.7 150.48,-443.63 150.48,-446 150.48,-446 150.48,-484.7 150.48,-484.7"/>
+<path fill="none" stroke="#8a7a55" d="M150.48,-484.7C150.48,-482.33 120.23,-480.4 83,-480.4 45.77,-480.4 15.52,-482.33 15.52,-484.7"/>
+<text xml:space="preserve" text-anchor="middle" x="83" y="-468.65" font-family="Microsoft YaHei" font-size="11.00">终端 SQLite</text>
+<text xml:space="preserve" text-anchor="middle" x="83" y="-455.45" font-family="Microsoft YaHei" font-size="11.00">主数据本地副本 + 全部测试数据</text>
+</g>
+<!-- biz&#45;&gt;tdb -->
+<g id="edge2" class="edge">
+<title>biz&#45;&gt;tdb</title>
+<path fill="none" stroke="black" d="M107.71,-794.53C103.64,-740.51 91.03,-573.03 85.57,-500.46"/>
+<polygon fill="black" stroke="black" points="89.08,-500.47 84.84,-490.76 82.1,-501 89.08,-500.47"/>
+</g>
+<!-- manager -->
+<g id="node4" class="node">
+<title>manager</title>
+<path fill="#e8d9a8" stroke="#8a7a55" d="M491.12,-647.55C491.12,-647.55 380.88,-647.55 380.88,-647.55 374.88,-647.55 368.88,-641.55 368.88,-635.55 368.88,-635.55 368.88,-572.35 368.88,-572.35 368.88,-566.35 374.88,-560.35 380.88,-560.35 380.88,-560.35 491.12,-560.35 491.12,-560.35 497.12,-560.35 503.12,-566.35 503.12,-572.35 503.12,-572.35 503.12,-635.55 503.12,-635.55 503.12,-641.55 497.12,-647.55 491.12,-647.55"/>
+<text xml:space="preserve" text-anchor="middle" x="436" y="-633.65" font-family="Microsoft YaHei" font-size="11.00">SyncManager 五个后台线程</text>
+<text xml:space="preserve" text-anchor="middle" x="436" y="-620.45" font-family="Microsoft YaHei" font-size="11.00">① 主数据推送（严格顺序）</text>
+<text xml:space="preserve" text-anchor="middle" x="436" y="-607.25" font-family="Microsoft YaHei" font-size="11.00">② 长轮询拉取（顺带固件下载）</text>
+<text xml:space="preserve" text-anchor="middle" x="436" y="-594.05" font-family="Microsoft YaHei" font-size="11.00">③ 测试数据上行</text>
+<text xml:space="preserve" text-anchor="middle" x="436" y="-580.85" font-family="Microsoft YaHei" font-size="11.00">④ 状态心跳</text>
+<text xml:space="preserve" text-anchor="middle" x="436" y="-567.65" font-family="Microsoft YaHei" font-size="11.00">⑤ 局域网发现（UDP）</text>
+</g>
+<!-- outbox&#45;&gt;manager -->
+<g id="edge3" class="edge">
+<title>outbox&#45;&gt;manager</title>
+<path fill="none" stroke="black" d="M345.11,-692.09C356.23,-681.42 369.91,-668.31 383.25,-655.52"/>
+<polygon fill="black" stroke="black" points="385.59,-658.12 390.39,-648.67 380.75,-653.07 385.59,-658.12"/>
+</g>
+<!-- manager&#45;&gt;tdb -->
+<g id="edge11" class="edge">
+<title>manager&#45;&gt;tdb</title>
+<path fill="none" stroke="black" d="M368.66,-587.76C312.63,-573.83 231.56,-550.65 165,-519.55 150.91,-512.97 136.4,-504.28 123.58,-495.84"/>
+<polygon fill="black" stroke="black" points="125.64,-493.01 115.39,-490.32 121.72,-498.81 125.64,-493.01"/>
+<text xml:space="preserve" text-anchor="middle" x="224.48" y="-530.25" font-family="Microsoft YaHei" font-size="9.00">落本地副本</text>
+</g>
+<!-- conflict -->
+<g id="node5" class="node">
+<title>conflict</title>
+<path fill="#f0e0d0" stroke="#8a7a55" d="M322.25,-489.15C322.25,-489.15 191.75,-489.15 191.75,-489.15 185.75,-489.15 179.75,-483.15 179.75,-477.15 179.75,-477.15 179.75,-453.55 179.75,-453.55 179.75,-447.55 185.75,-441.55 191.75,-441.55 191.75,-441.55 322.25,-441.55 322.25,-441.55 328.25,-441.55 334.25,-447.55 334.25,-453.55 334.25,-453.55 334.25,-477.15 334.25,-477.15 334.25,-483.15 328.25,-489.15 322.25,-489.15"/>
+<text xml:space="preserve" text-anchor="middle" x="257" y="-475.25" font-family="Microsoft YaHei" font-size="11.00">冲突处理：服务端为准</text>
+<text xml:space="preserve" text-anchor="middle" x="257" y="-462.05" font-family="Microsoft YaHei" font-size="11.00">+ 本地另存副本（sync_conflicts）</text>
+<text xml:space="preserve" text-anchor="middle" x="257" y="-448.85" font-family="Microsoft YaHei" font-size="11.00">不静默覆盖</text>
+</g>
+<!-- manager&#45;&gt;conflict -->
+<g id="edge12" class="edge">
+<title>manager&#45;&gt;conflict</title>
+<path fill="none" stroke="black" stroke-dasharray="5,2" d="M379.85,-560.1C352.76,-539.43 320.91,-515.12 296.43,-496.44"/>
+<polygon fill="black" stroke="black" points="298.71,-493.78 288.64,-490.49 294.46,-499.34 298.71,-493.78"/>
+<text xml:space="preserve" text-anchor="middle" x="366.75" y="-530.25" font-family="Microsoft YaHei" font-size="9.00">基线不一致时</text>
+</g>
+<!-- waiting -->
+<g id="node6" class="node">
+<title>waiting</title>
+<path fill="#f0e0d0" stroke="#8a7a55" d="M490.88,-483.35C490.88,-483.35 375.12,-483.35 375.12,-483.35 369.12,-483.35 363.12,-477.35 363.12,-471.35 363.12,-471.35 363.12,-459.35 363.12,-459.35 363.12,-453.35 369.12,-447.35 375.12,-447.35 375.12,-447.35 490.88,-447.35 490.88,-447.35 496.88,-447.35 502.88,-453.35 502.88,-459.35 502.88,-459.35 502.88,-471.35 502.88,-471.35 502.88,-477.35 496.88,-483.35 490.88,-483.35"/>
+<text xml:space="preserve" text-anchor="middle" x="433" y="-468.65" font-family="Microsoft YaHei" font-size="11.00">sync_waiting</text>
+<text xml:space="preserve" text-anchor="middle" x="433" y="-455.45" font-family="Microsoft YaHei" font-size="11.00">引用未到位固件的流程变更先挂起</text>
+</g>
+<!-- manager&#45;&gt;waiting -->
+<g id="edge13" class="edge">
+<title>manager&#45;&gt;waiting</title>
+<path fill="none" stroke="black" stroke-dasharray="5,2" d="M435.06,-560.1C434.59,-538.92 434.04,-513.93 433.63,-495.08"/>
+<polygon fill="black" stroke="black" points="437.13,-495.11 433.41,-485.19 430.13,-495.27 437.13,-495.11"/>
+<text xml:space="preserve" text-anchor="middle" x="451.38" y="-530.25" font-family="Microsoft YaHei" font-size="9.00">固件未到位</text>
+</g>
+<!-- enroll -->
+<g id="node7" class="node">
+<title>enroll</title>
+<path fill="#f5f0e6" stroke="#8a7a55" d="M681.87,-483.35C681.87,-483.35 544.13,-483.35 544.13,-483.35 538.13,-483.35 532.13,-477.35 532.13,-471.35 532.13,-471.35 532.13,-459.35 532.13,-459.35 532.13,-453.35 538.13,-447.35 544.13,-447.35 544.13,-447.35 681.87,-447.35 681.87,-447.35 687.87,-447.35 693.87,-453.35 693.87,-459.35 693.87,-459.35 693.87,-471.35 693.87,-471.35 693.87,-477.35 687.87,-483.35 681.87,-483.35"/>
+<text xml:space="preserve" text-anchor="middle" x="613" y="-468.65" font-family="Microsoft YaHei" font-size="11.00">接入：enroll 自助登记（接入码）</text>
+<text xml:space="preserve" text-anchor="middle" x="613" y="-455.45" font-family="Microsoft YaHei" font-size="11.00">devices token 握手 / UDP 发现应答</text>
+</g>
+<!-- manager&#45;&gt;enroll -->
+<g id="edge4" class="edge">
+<title>manager&#45;&gt;enroll</title>
+<path fill="none" stroke="black" stroke-dasharray="5,2" d="M491.52,-560.1C521.18,-537.21 556.62,-509.86 581.54,-490.63"/>
+<polygon fill="black" stroke="black" points="583.57,-493.48 589.35,-484.6 579.29,-487.94 583.57,-493.48"/>
+<text xml:space="preserve" text-anchor="middle" x="564.55" y="-530.25" font-family="Microsoft YaHei" font-size="9.00">首次：接入码换 token</text>
+</g>
+<!-- apply -->
+<g id="node8" class="node">
+<title>apply</title>
+<path fill="#d8e8f2" stroke="#8a7a55" d="M1031.23,-489.15C1031.23,-489.15 914.77,-489.15 914.77,-489.15 908.77,-489.15 902.77,-483.15 902.77,-477.15 902.77,-477.15 902.77,-453.55 902.77,-453.55 902.77,-447.55 908.77,-441.55 914.77,-441.55 914.77,-441.55 1031.23,-441.55 1031.23,-441.55 1037.23,-441.55 1043.23,-447.55 1043.23,-453.55 1043.23,-453.55 1043.23,-477.15 1043.23,-477.15 1043.23,-483.15 1037.23,-489.15 1031.23,-489.15"/>
+<text xml:space="preserve" text-anchor="middle" x="973" y="-475.25" font-family="Microsoft YaHei" font-size="11.00">master.apply_change</text>
+<text xml:space="preserve" text-anchor="middle" x="973" y="-462.05" font-family="Microsoft YaHei" font-size="11.00">主数据唯一写入入口：编译校验 +</text>
+<text xml:space="preserve" text-anchor="middle" x="973" y="-448.85" font-family="Microsoft YaHei" font-size="11.00">并发基线 + 变更日志</text>
+</g>
+<!-- manager&#45;&gt;apply -->
+<g id="edge5" class="edge">
+<title>manager&#45;&gt;apply</title>
+<path fill="none" stroke="#4a7a9b" stroke-width="1.5" d="M503.49,-599.04C593.98,-591.91 758.26,-572.28 888,-519.55 903.04,-513.44 918.4,-504.72 931.85,-496.11"/>
+<polygon fill="#4a7a9b" stroke="#4a7a9b" stroke-width="1.5" points="933.41,-499.27 939.83,-490.84 929.56,-493.43 933.41,-499.27"/>
+<text xml:space="preserve" text-anchor="middle" x="911.08" y="-530.25" font-family="Microsoft YaHei" font-size="9.00">① 推送主数据变更（HTTP）</text>
+</g>
+<!-- notify -->
+<g id="node9" class="node">
+<title>notify</title>
+<path fill="#f5f0e6" stroke="#8a7a55" d="M1030.5,-381.1C1030.5,-381.1 939.5,-381.1 939.5,-381.1 933.5,-381.1 927.5,-375.1 927.5,-369.1 927.5,-369.1 927.5,-357.1 927.5,-357.1 927.5,-351.1 933.5,-345.1 939.5,-345.1 939.5,-345.1 1030.5,-345.1 1030.5,-345.1 1036.5,-345.1 1042.5,-351.1 1042.5,-357.1 1042.5,-357.1 1042.5,-369.1 1042.5,-369.1 1042.5,-375.1 1036.5,-381.1 1030.5,-381.1"/>
+<text xml:space="preserve" text-anchor="middle" x="985" y="-366.4" font-family="Microsoft YaHei" font-size="11.00">notify.py</text>
+<text xml:space="preserve" text-anchor="middle" x="985" y="-353.2" font-family="Microsoft YaHei" font-size="11.00">提交后唤醒长轮询中的终端</text>
+</g>
+<!-- manager&#45;&gt;notify -->
+<g id="edge7" class="edge">
+<title>manager&#45;&gt;notify</title>
+<path fill="none" stroke="#999999" d="M503.44,-602.43C707.35,-600.13 1306.65,-587.58 1358,-519.55 1381.03,-489.04 1379.76,-464.97 1358,-433.55 1324.14,-384.65 1152.42,-370.18 1054.2,-365.9"/>
+<polygon fill="#999999" stroke="#999999" points="1054.54,-362.41 1044.4,-365.5 1054.25,-369.4 1054.54,-362.41"/>
+<text xml:space="preserve" text-anchor="middle" x="1410.92" y="-462.65" font-family="Microsoft YaHei" font-size="9.00">④ 心跳 / ② 长轮询挂起</text>
+</g>
+<!-- ingest -->
+<g id="node10" class="node">
+<title>ingest</title>
+<path fill="#f5f0e6" stroke="#8a7a55" d="M861.35,-489.15C861.35,-489.15 734.65,-489.15 734.65,-489.15 728.65,-489.15 722.65,-483.15 722.65,-477.15 722.65,-477.15 722.65,-453.55 722.65,-453.55 722.65,-447.55 728.65,-441.55 734.65,-441.55 734.65,-441.55 861.35,-441.55 861.35,-441.55 867.35,-441.55 873.35,-447.55 873.35,-453.55 873.35,-453.55 873.35,-477.15 873.35,-477.15 873.35,-483.15 867.35,-489.15 861.35,-489.15"/>
+<text xml:space="preserve" text-anchor="middle" x="798" y="-475.25" font-family="Microsoft YaHei" font-size="11.00">ingest.py 上行落库</text>
+<text xml:space="preserve" text-anchor="middle" x="798" y="-462.05" font-family="Microsoft YaHei" font-size="11.00">run / report.state / flash.batch /</text>
+<text xml:space="preserve" text-anchor="middle" x="798" y="-448.85" font-family="Microsoft YaHei" font-size="11.00">aging.batch / scan.batch + 审计</text>
+</g>
+<!-- manager&#45;&gt;ingest -->
+<g id="edge6" class="edge">
+<title>manager&#45;&gt;ingest</title>
+<path fill="none" stroke="#4a7a9b" stroke-width="1.5" d="M503.55,-587C559.58,-572.65 640.67,-549.27 708,-519.55 723.08,-512.89 738.8,-504.26 752.79,-495.89"/>
+<polygon fill="#4a7a9b" stroke="#4a7a9b" stroke-width="1.5" points="754.47,-498.97 761.18,-490.77 750.82,-492.99 754.47,-498.97"/>
+<text xml:space="preserve" text-anchor="middle" x="740.16" y="-530.25" font-family="Microsoft YaHei" font-size="9.00">③ 运行包/烧录/老化/扫码/审计上行</text>
+</g>
+<!-- apply&#45;&gt;notify -->
+<g id="edge9" class="edge">
+<title>apply&#45;&gt;notify</title>
+<path fill="none" stroke="black" d="M975.78,-441.1C977.5,-426.77 979.71,-408.28 981.54,-393.01"/>
+<polygon fill="black" stroke="black" points="985.01,-393.44 982.73,-383.09 978.06,-392.61 985.01,-393.44"/>
+<text xml:space="preserve" text-anchor="middle" x="996.23" y="-411.45" font-family="Microsoft YaHei" font-size="9.00">提交后唤醒</text>
+</g>
+<!-- hdb -->
+<g id="node11" class="node">
+<title>hdb</title>
+<path fill="#f5f0e6" stroke="#8a7a55" d="M740.33,-382.45C740.33,-384.82 707.46,-386.75 667,-386.75 626.54,-386.75 593.67,-384.82 593.67,-382.45 593.67,-382.45 593.67,-343.75 593.67,-343.75 593.67,-341.38 626.54,-339.45 667,-339.45 707.46,-339.45 740.33,-341.38 740.33,-343.75 740.33,-343.75 740.33,-382.45 740.33,-382.45"/>
+<path fill="none" stroke="#8a7a55" d="M740.33,-382.45C740.33,-380.08 707.46,-378.15 667,-378.15 626.54,-378.15 593.67,-380.08 593.67,-382.45"/>
+<text xml:space="preserve" text-anchor="middle" x="667" y="-366.4" font-family="Microsoft YaHei" font-size="11.00">Hub SQLite</text>
+<text xml:space="preserve" text-anchor="middle" x="667" y="-353.2" font-family="Microsoft YaHei" font-size="11.00">主数据 + 变更日志 + 汇总测试数据</text>
+</g>
+<!-- apply&#45;&gt;hdb -->
+<g id="edge8" class="edge">
+<title>apply&#45;&gt;hdb</title>
+<path fill="none" stroke="black" d="M913.05,-441.16C904.71,-438.36 896.19,-435.73 888,-433.55 853.12,-424.26 842.75,-429.32 808,-419.55 781.09,-411.99 752.22,-401.15 727.66,-391.05"/>
+<polygon fill="black" stroke="black" points="729.03,-387.84 718.46,-387.22 726.34,-394.3 729.03,-387.84"/>
+</g>
+<!-- notify&#45;&gt;manager -->
+<g id="edge10" class="edge">
+<title>notify&#45;&gt;manager</title>
+<path fill="none" stroke="#b08d3e" stroke-width="1.5" d="M1042.59,-365.96C1091.25,-370.96 1158.25,-386.62 1192,-433.55 1214.32,-464.58 1217.12,-490.74 1192,-519.55 1148.07,-569.92 700.82,-592.78 515.63,-600.14"/>
+<polygon fill="#b08d3e" stroke="#b08d3e" stroke-width="1.5" points="515.68,-596.64 505.82,-600.52 515.95,-603.63 515.68,-596.64"/>
+<text xml:space="preserve" text-anchor="middle" x="1250.31" y="-468.05" font-family="Microsoft YaHei" font-size="9.00">② 长轮询应答（约 1s）：</text>
+<text xml:space="preserve" text-anchor="middle" x="1250.31" y="-457.25" font-family="Microsoft YaHei" font-size="9.00">主数据变更下发到所有终端</text>
+</g>
+<!-- ingest&#45;&gt;hdb -->
+<g id="edge14" class="edge">
+<title>ingest&#45;&gt;hdb</title>
+<path fill="none" stroke="black" d="M767.62,-441.1C749.35,-427.12 725.9,-409.18 706.24,-394.13"/>
+<polygon fill="black" stroke="black" points="708.49,-391.44 698.42,-388.15 704.23,-397 708.49,-391.44"/>
+</g>
+<!-- storage -->
+<g id="node12" class="node">
+<title>storage</title>
+<path fill="#d8e8f2" stroke="#8a7a55" d="M886.53,-381.1C886.53,-381.1 781.47,-381.1 781.47,-381.1 775.47,-381.1 769.47,-375.1 769.47,-369.1 769.47,-369.1 769.47,-357.1 769.47,-357.1 769.47,-351.1 775.47,-345.1 781.47,-345.1 781.47,-345.1 886.53,-345.1 886.53,-345.1 892.53,-345.1 898.53,-351.1 898.53,-357.1 898.53,-357.1 898.53,-369.1 898.53,-369.1 898.53,-375.1 892.53,-381.1 886.53,-381.1"/>
+<text xml:space="preserve" text-anchor="middle" x="834" y="-366.4" font-family="Microsoft YaHei" font-size="11.00">storage.py 报告 JSON 制品</text>
+<text xml:space="preserve" text-anchor="middle" x="834" y="-353.2" font-family="Microsoft YaHei" font-size="11.00">firmware.py 固件仓库分发</text>
+</g>
+<!-- ingest&#45;&gt;storage -->
+<g id="edge15" class="edge">
+<title>ingest&#45;&gt;storage</title>
+<path fill="none" stroke="black" d="M806.35,-441.1C811.6,-426.48 818.4,-407.54 823.94,-392.1"/>
+<polygon fill="black" stroke="black" points="827.12,-393.61 827.21,-383.02 820.53,-391.24 827.12,-393.61"/>
+<text xml:space="preserve" text-anchor="middle" x="830.58" y="-411.45" font-family="Microsoft YaHei" font-size="9.00">报告制品</text>
+</g>
+<!-- uplink -->
+<g id="node13" class="node">
+<title>uplink</title>
+<path fill="#d8e8f2" stroke="#8a7a55" d="M726.86,-294.45C726.86,-294.45 607.14,-294.45 607.14,-294.45 601.14,-294.45 595.14,-288.45 595.14,-282.45 595.14,-282.45 595.14,-245.65 595.14,-245.65 595.14,-239.65 601.14,-233.65 607.14,-233.65 607.14,-233.65 726.86,-233.65 726.86,-233.65 732.86,-233.65 738.86,-239.65 738.86,-245.65 738.86,-245.65 738.86,-282.45 738.86,-282.45 738.86,-288.45 732.86,-294.45 726.86,-294.45"/>
+<text xml:space="preserve" text-anchor="middle" x="667" y="-280.55" font-family="Microsoft YaHei" font-size="11.00">uplink.py 上报线程（可选上云）</text>
+<text xml:space="preserve" text-anchor="middle" x="667" y="-267.35" font-family="Microsoft YaHei" font-size="11.00">主数据按变更日志游标转发</text>
+<text xml:space="preserve" text-anchor="middle" x="667" y="-254.15" font-family="Microsoft YaHei" font-size="11.00">测试数据复用 sync_outbox 上行</text>
+<text xml:space="preserve" text-anchor="middle" x="667" y="-240.95" font-family="Microsoft YaHei" font-size="11.00">支持补传历史报告</text>
+</g>
+<!-- hdb&#45;&gt;uplink -->
+<g id="edge17" class="edge">
+<title>hdb&#45;&gt;uplink</title>
+<path fill="none" stroke="black" d="M667,-339.1C667,-329.28 667,-317.52 667,-306.28"/>
+<polygon fill="black" stroke="black" points="670.5,-306.39 667,-296.39 663.5,-306.39 670.5,-306.39"/>
+</g>
+<!-- storage&#45;&gt;manager -->
+<g id="edge16" class="edge">
+<title>storage&#45;&gt;manager</title>
+<path fill="none" stroke="#999999" stroke-dasharray="5,2" d="M892.97,-381.54C899.7,-383.37 906.49,-385.15 913,-386.75 978.76,-402.91 1025.76,-374 1058,-433.55 1076.2,-467.16 1082.23,-489.99 1058,-519.55 1024,-561.03 674.34,-588.04 514.71,-598.3"/>
+<polygon fill="#999999" stroke="#999999" points="514.82,-594.78 505.06,-598.91 515.26,-601.77 514.82,-594.78"/>
+<text xml:space="preserve" text-anchor="middle" x="1129.49" y="-462.65" font-family="Microsoft YaHei" font-size="9.00">固件下载（SHA&#45;256 校验后登记）</text>
+</g>
+<!-- relay -->
+<g id="node14" class="node">
+<title>relay</title>
+<path fill="#f5f0e6" stroke="#8a7a55" d="M645.12,-162.45C645.12,-162.45 556.88,-162.45 556.88,-162.45 550.88,-162.45 544.88,-156.45 544.88,-150.45 544.88,-150.45 544.88,-138.45 544.88,-138.45 544.88,-132.45 550.88,-126.45 556.88,-126.45 556.88,-126.45 645.12,-126.45 645.12,-126.45 651.12,-126.45 657.12,-132.45 657.12,-138.45 657.12,-138.45 657.12,-150.45 657.12,-150.45 657.12,-156.45 651.12,-162.45 645.12,-162.45"/>
+<text xml:space="preserve" text-anchor="middle" x="601" y="-147.75" font-family="Microsoft YaHei" font-size="11.00">relay.py 接收主数据转发</text>
+<text xml:space="preserve" text-anchor="middle" x="601" y="-134.55" font-family="Microsoft YaHei" font-size="11.00">→ 复用 apply_change</text>
+</g>
+<!-- uplink&#45;&gt;relay -->
+<g id="edge18" class="edge">
+<title>uplink&#45;&gt;relay</title>
+<path fill="none" stroke="#7a5a9b" stroke-width="1.5" d="M624.38,-233.32C617.84,-226.91 611.89,-219.63 607.75,-211.65 601.96,-200.51 599.87,-186.89 599.39,-174.91"/>
+<polygon fill="#7a5a9b" stroke="#7a5a9b" stroke-width="1.5" points="602.89,-175.02 599.38,-165.02 595.89,-175.02 602.89,-175.02"/>
+<text xml:space="preserve" text-anchor="middle" x="649.38" y="-203.55" font-family="Microsoft YaHei" font-size="9.00">主数据变更转发（HTTP）</text>
+</g>
+<!-- cingest -->
+<g id="node15" class="node">
+<title>cingest</title>
+<path fill="#f5f0e6" stroke="#8a7a55" d="M772.25,-162.45C772.25,-162.45 697.75,-162.45 697.75,-162.45 691.75,-162.45 685.75,-156.45 685.75,-150.45 685.75,-150.45 685.75,-138.45 685.75,-138.45 685.75,-132.45 691.75,-126.45 697.75,-126.45 697.75,-126.45 772.25,-126.45 772.25,-126.45 778.25,-126.45 784.25,-132.45 784.25,-138.45 784.25,-138.45 784.25,-150.45 784.25,-150.45 784.25,-156.45 778.25,-162.45 772.25,-162.45"/>
+<text xml:space="preserve" text-anchor="middle" x="735" y="-147.75" font-family="Microsoft YaHei" font-size="11.00">ingest 接收测试数据</text>
+<text xml:space="preserve" text-anchor="middle" x="735" y="-134.55" font-family="Microsoft YaHei" font-size="11.00">（复用终端上行格式）</text>
+</g>
+<!-- uplink&#45;&gt;cingest -->
+<g id="edge19" class="edge">
+<title>uplink&#45;&gt;cingest</title>
+<path fill="none" stroke="#7a5a9b" stroke-width="1.5" d="M684.16,-233.37C694.85,-214.89 708.5,-191.27 718.97,-173.17"/>
+<polygon fill="#7a5a9b" stroke="#7a5a9b" stroke-width="1.5" points="721.91,-175.08 723.88,-164.67 715.85,-171.58 721.91,-175.08"/>
+<text xml:space="preserve" text-anchor="middle" x="739.25" y="-203.55" font-family="Microsoft YaHei" font-size="9.00">测试数据上行（HTTP）</text>
+</g>
+<!-- context -->
+<g id="node16" class="node">
+<title>context</title>
+<path fill="#e2d8f0" stroke="#8a7a55" d="M738.15,-75.5C738.15,-78.78 704.91,-81.45 664,-81.45 623.09,-81.45 589.85,-78.78 589.85,-75.5 589.85,-75.5 589.85,-21.95 589.85,-21.95 589.85,-18.67 623.09,-16 664,-16 704.91,-16 738.15,-18.67 738.15,-21.95 738.15,-21.95 738.15,-75.5 738.15,-75.5"/>
+<path fill="none" stroke="#8a7a55" d="M738.15,-75.5C738.15,-72.22 704.91,-69.55 664,-69.55 623.09,-69.55 589.85,-72.22 589.85,-75.5"/>
+<text xml:space="preserve" text-anchor="middle" x="664" y="-58.62" font-family="Microsoft YaHei" font-size="11.00">context.py 按站点路由</text>
+<text xml:space="preserve" text-anchor="middle" x="664" y="-45.42" font-family="Microsoft YaHei" font-size="11.00">中心库：账号/站点注册/token 哈希</text>
+<text xml:space="preserve" text-anchor="middle" x="664" y="-32.22" font-family="Microsoft YaHei" font-size="11.00">站点库：sites/&lt;站点&gt;/hub.db</text>
+</g>
+<!-- relay&#45;&gt;context -->
+<g id="edge20" class="edge">
+<title>relay&#45;&gt;context</title>
+<path fill="none" stroke="black" d="M612.56,-126.26C619.24,-116.32 627.95,-103.36 636.3,-90.93"/>
+<polygon fill="black" stroke="black" points="639.06,-93.1 641.73,-82.85 633.25,-89.2 639.06,-93.1"/>
+</g>
+<!-- cingest&#45;&gt;context -->
+<g id="edge21" class="edge">
+<title>cingest&#45;&gt;context</title>
+<path fill="none" stroke="black" d="M721.98,-126.26C714.37,-116.22 704.44,-103.1 694.94,-90.57"/>
+<polygon fill="black" stroke="black" points="697.88,-88.66 689.06,-82.8 692.31,-92.89 697.88,-88.66"/>
+</g>
+<!-- legend -->
+<g id="node17" class="node">
+<title>legend</title>
+<polygon fill="#ffffff" stroke="#8a7a55" points="851.49,-830.65 518.51,-830.65 518.51,-794.65 857.49,-794.65 857.49,-824.65 851.49,-830.65"/>
+<polyline fill="none" stroke="#8a7a55" points="851.49,-830.65 851.49,-824.65"/>
+<polyline fill="none" stroke="#8a7a55" points="857.49,-824.65 851.49,-824.65"/>
+<text xml:space="preserve" text-anchor="middle" x="688" y="-815.95" font-family="Microsoft YaHei" font-size="11.00">主数据（流程/产品/工站/固件/维修）：任一终端或控制台修改 → Hub → 分发全部终端</text>
+<text xml:space="preserve" text-anchor="middle" x="688" y="-802.75" font-family="Microsoft YaHei" font-size="11.00">测试数据（运行/报告/烧录/老化/扫码/审计）：终端 → Hub →（可选）云端，单向汇总</text>
+</g>
+</g>
+</svg>

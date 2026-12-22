@@ -231,7 +231,7 @@ const sites = computed(() => result.value?.sites ?? []);
 </template>
 
 <style scoped>
-.sn-input { width: 280px; height: 30px; }
+.sn-input { width: 280px; max-width: 100%; flex: 1 1 200px; height: 30px; }
 .history { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .history-item { height: 26px; padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-2); font-size: 12px; }
 .history-item:hover { border-color: var(--primary-border); color: var(--primary-strong); }
@@ -281,7 +281,7 @@ b.bad { color: var(--fail) !important; }
 .event-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .event-head b { color: var(--text); font-size: 13.5px; font-weight: 600; }
 .event-type { padding: 0 6px; border: 1px solid var(--tone); border-radius: 3px; color: var(--tone); font-size: 10.5px; }
-.event-detail { margin-top: 2px; overflow: hidden; color: var(--text-2); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.event-detail { margin-top: 2px; color: var(--text-2); font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
 .event-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--text-4); font-size: 11.5px; }
 .panel .seg { flex-wrap: wrap; }
 .scroll-big { max-height: 560px; overflow: auto; }

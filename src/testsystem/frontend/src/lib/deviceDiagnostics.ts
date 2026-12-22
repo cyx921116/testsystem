@@ -78,6 +78,11 @@ export const DIAG_CONTROLS: DiagControlDef[] = [
     state: ({ diag }) => diag?.misc?.ext_out, live: ({ diag }) => diag?.misc?.ext_out_level,
   },
   {
+    key: "machinefan", label: "机舱风扇", hint: "M871 S / M872（0~100）", onOp: "machine_fan_on", offOp: "machine_fan_off",
+    min: 0, max: 100, step: 5, unit: "%", param: "percent",
+    state: ({ diag }) => diag?.machinefan?.on, live: ({ diag }) => diag?.machinefan?.power,
+  },
+  {
     key: "vacuum", label: "sw_enclosureFan", hint: "M801 S / M802（集尘/电控箱风扇）", onOp: "vacuum_on", offOp: "vacuum_off",
     min: 0, max: 100, step: 5, unit: "%", param: "percent",
     state: ({ diag }) => diag?.vacuum?.on, live: ({ diag }) => diag?.vacuum?.power,
@@ -96,7 +101,7 @@ export const DIAG_CONTROLS: DiagControlDef[] = [
   },
 ];
 
-/** 状态监测：限位、探针、急停、上盖 */
+/** 状态监测：限位、探针、急停、上盖、扩展输入 */
 export const DIAG_MONITORS: DiagMonitorDef[] = [
   { key: "x_plus", label: "X+ 限位", hint: "limits.x_plus", value: ({ diag }) => diag?.limits?.x_plus },
   { key: "y_plus", label: "Y+ 限位", hint: "limits.y_plus", value: ({ diag }) => diag?.limits?.y_plus },
@@ -106,6 +111,9 @@ export const DIAG_MONITORS: DiagMonitorDef[] = [
   { key: "calib", label: "校准", hint: "calib", value: ({ diag }) => diag?.probe?.calib },
   { key: "estop", label: "急停", hint: "estop", danger: true, value: ({ diag }) => diag?.estop },
   { key: "cover", label: "上盖开关", hint: "limits.cover", value: ({ diag }) => diag?.limits?.cover },
+  { key: "mql", label: "MQL 微量润滑", hint: "diagnose MQL", value: ({ diag }) => diag?.mql },
+  // diagnose 的 G 段第 3 位（固件 switch.extendin，P0.21 输入口）：外接集尘器 / 吸尘器的反馈输入，取下滤芯等告警时触发
+  { key: "ext_in", label: "扩展输入（集尘器）", hint: "misc.ext_in", value: ({ diag }) => diag?.misc?.ext_in },
 ];
 
 /** 设备信息：温度与信号强度 */

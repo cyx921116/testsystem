@@ -8,6 +8,7 @@ import { computed } from "vue";
 import { carveraOperations, carveraParamSpecs, codecProtocols, receiveModeLabels, sendModeLabels } from "../lib/constants";
 import type { CarveraParamSpec } from "../lib/constants";
 import { backendLabels } from "../lib/flashBackends";
+import { resolveInputMode } from "../lib/inputMode";
 import type { FrameSpec, ParseSpec } from "../lib/types";
 import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
@@ -24,8 +25,9 @@ import { createAction } from "./model";
 import type { Action, Assertion } from "./types";
 import { actionLabels } from "./types";
 
-/** 动作参数编辑表单：按动作类型渲染对应字段；Modbus/J-Link/Carvera 的 execute 提供结构化参数。 */
-const props = defineProps<{ action: Action; protocol?: string; comm?: string }>();
+/** 动作参数编辑表单：按动作类型渲染对应字段；Modbus/J-Link/Carvera 的 execute 提供结构化参数。
+ *  simple=true（简易模式）隐藏下发/响应解析格式等高级字段；若动作本身已配置高级转换则照常显示，避免设置被隐藏。 */
+const props = defineProps<{ action: Action; protocol?: string; comm?: string; simple?: boolean }>();
 const emit = defineEmits<{ change: [action: Action] }>();
 
 /** 变量下拉插入的文本：直接拼在字段现有内容后面（字段一般是空或 `${x}` 之类的小片段）。 */
@@ -59,6 +61,28 @@ const parseSpec = computed<ParseSpec>(() => (props.action.parse as ParseSpec) ||
 /** 旧版流程动作里的 encoding 字段：优先级高于通讯配置，编辑器里不再提供输入，只在存在时提示可清除。 */
 const legacyEncoding = computed(() =>
   sendMode.value === "config" && ["text", "hex", "json"].includes(String(props.action.encoding)) ? String(props.action.encoding) : "");
+/** 烧录高级选项是否偏离默认值：简易模式也要显示出来，避免已改过的设置被隐藏。 */
+const flashOptionsCustomized = computed(() => {
+  const options = (props.action.options || {}) as Record<string, unknown>;
+  return (options.timeout_ms != null && options.timeout_ms !== "")
+    || options.erase === false
+    || options.verify === false
+    || options.reset === false;
+});
+/** 动作是否已经带有非默认的编解码 / 帧 / 解析设置：简易模式也要把它露出来，避免高级配置被悄悄隐藏。 */
+const transferCustomized = computed(() => {
+  const action = props.action as Record<string, any>;
+  return Boolean(
+    (action.send_mode && action.send_mode !== "config")
+    || (action.receive_mode && action.receive_mode !== "config")
+    || (action.codec && Object.keys(action.codec).length)
+    || (action.frame && ((action.frame.fields?.length ?? 0) > 0 || action.frame.header))
+    || (action.parse && ((action.parse.fields?.length ?? 0) > 0 || action.parse.header))
+    || (action.encoding && action.encoding !== "text")
+    || action.can_id || action.response_id
+  );
+});
+const showTransfer = computed(() => !props.simple || transferCustomized.value);
 
 /** 选“十进制”时写入的完整默认值：编辑器里显示什么，运行时就按什么算。 */
 const SEND_DECIMAL_DEFAULTS = { send_type: "uint16", send_byte_order: "big", send_scale: 1 };
@@ -163,6 +187,37 @@ function updateFlasher(event: Event) {
   }
 }
 
+/** 烧录超时：留空就删掉键，让后端按通道配置/固件大小自动估算；填了原样保存。 */
+function setFlashTimeout(event: Event) {
+  const value = numberOrEmpty(event);
+  const options = { ...((props.action.options || {}) as Record<string, unknown>) };
+  if (value === "") delete options.timeout_ms;
+  else options.timeout_ms = value;
+  update({ options });
+}
+
+/** flash.variables 的文本形态：一行一个「名称=值」（值支持 ${流程变量}，运行时整体做模板渲染）。 */
+const flashVariablesText = computed(() =>
+  Object.entries((props.action.variables || {}) as Record<string, unknown>)
+    .map(([key, value]) => `${key}=${String(value ?? "")}`)
+    .join("\n"));
+
+/** 解析变量文本写回动作：全清空就删掉键；重名取最后一行；没写 = 的行忽略。 */
+function setFlashVariables(event: Event) {
+  const variables: Record<string, string> = {};
+  for (const line of inputValue(event).split("\n")) {
+    const item = line.trim();
+    const eq = item.indexOf("=");
+    if (eq <= 0) continue;
+    const key = item.slice(0, eq).trim();
+    if (key) variables[key] = item.slice(eq + 1).trim();
+  }
+  const next: Record<string, unknown> = { ...props.action };
+  if (Object.keys(variables).length) next.variables = variables;
+  else delete next.variables;
+  emit("change", next as Action);
+}
+
 /** 流程烧录的运行时串口：留空就删掉字段（兼容旧通道里保存的串口）。 */
 function updateSerialPort(event: Event) {
   const port = inputValue(event).trim();
@@ -231,6 +286,23 @@ function setInputBound(key: "min" | "max", event: Event) {
   update({ [key]: value === "" ? undefined : value });
 }
 
+/** 人工输入的弹窗形式：选“自动判断”就不往流程 JSON 里写这个键（运行时按范围 / 单位 / 提示文字判断）。 */
+function setInputMode(event: Event) {
+  const value = selectValue(event);
+  update({ input_mode: value === "auto" ? undefined : value });
+}
+
+/** 弹窗形式下方的说明：自动判断时把判断结果和规则写出来，编辑的人不用跑一遍也知道会弹成什么样。 */
+const inputModeHint = computed(() => {
+  const mode = props.action.input_mode;
+  const choice = "「是」记 1、「否」记 0，后面的断言照常判断这个变量。";
+  if (mode === "yes_no") return `弹窗显示「是 / 否」两个按钮：${choice}最小值 / 最大值需包含 0 和 1。`;
+  if (mode === "number") return "弹窗显示数值输入框，员工填数提交（即使范围是 0~1）。";
+  return resolveInputMode(props.action) === "yes_no"
+    ? `按当前设置，运行时显示「是 / 否」按钮（范围 0~1、未填单位、提示以问号结尾）：${choice}`
+    : "按当前设置，运行时显示数值输入框。允许范围是 0~1、没填单位且提示文字以问号结尾时，会自动改成「是 / 否」按钮（是=1、否=0）。";
+});
+
 /** 人工输入的下发命令：清空 = 只存变量不下发（删掉这个键）。 */
 function setInputSendData(event: Event) {
   const text = inputValue(event);
@@ -286,7 +358,7 @@ function openPicker(spec: CarveraParamSpec) {
   </label>
 
   <template v-if="['request', 'send'].includes(action.type)">
-    <template v-if="codecCapable">
+    <template v-if="codecCapable && showTransfer">
       <label class="pilot-field">
         <span>下发格式</span>
         <select :value="sendMode" @change="setSendMode(selectValue($event))">
@@ -309,7 +381,7 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
     <CodecFields v-if="codecCapable && sendMode === 'decimal'" :model-value="codec" direction="send" @update:model-value="setCodec" />
     <FrameFieldsEditor v-else-if="sendMode === 'frame'" :model-value="frame" @update:model-value="(value) => update({ frame: value })" />
-    <div v-if="protocol === 'can'" class="pilot-field-grid">
+    <div v-if="protocol === 'can' && (!simple || action.can_id || action.response_id)" class="pilot-field-grid">
       <label class="pilot-field">
         <span>发送 ID（CAN）</span>
         <input :value="String(action.can_id ?? '')" placeholder="留空用通讯配置" @input="update({ can_id: inputValue($event) })">
@@ -330,7 +402,7 @@ function openPicker(spec: CarveraParamSpec) {
   </template>
 
   <template v-if="action.type === 'request' || action.type === 'receive'">
-    <template v-if="codecCapable">
+    <template v-if="codecCapable && showTransfer">
       <label class="pilot-field">
         <span>响应解析</span>
         <select :value="receiveMode" @change="setReceiveMode(selectValue($event))">
@@ -465,6 +537,24 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
   </template>
 
+  <template v-if="action.type === 'calc'">
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>保存为变量</span>
+        <input :value="String(action.variable ?? '')" placeholder="calc_result" spellcheck="false" autocomplete="off" @input="update({ variable: inputValue($event) })">
+        <small class="pilot-field-hint">计算结果是数值，后面的动作用 ${变量名} 引用。</small>
+      </label>
+      <label class="pilot-field">
+        <span>计算表达式</span>
+        <span class="pilot-token-wrap">
+          <input class="mono" :value="String(action.expression ?? '')" placeholder="abs(${a} - ${b})" spellcheck="false" autocomplete="off" @input="update({ expression: inputValue($event) })">
+          <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ expression: tokenValue(action.expression, token) })" />
+        </span>
+        <small class="pilot-field-hint">支持 + - * / // % **、括号和 abs / min / max / round / sqrt；变量写成 ${变量名}，例如极差用 max(${a}, ${b}) - min(${a}, ${b})。</small>
+      </label>
+    </div>
+  </template>
+
   <template v-if="action.type === 'print'">
     <label class="pilot-field">
       <span>变量 / 表达式</span>
@@ -557,6 +647,15 @@ function openPicker(spec: CarveraParamSpec) {
       </span>
       <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工填数提交后才继续；文字里可以写 ${变量名} 显示当时的值。</small>
     </label>
+    <label class="pilot-field">
+      <span>弹窗形式</span>
+      <select :value="String(action.input_mode || 'auto')" @change="setInputMode($event)">
+        <option value="auto">自动判断</option>
+        <option value="yes_no">是 / 否 按钮</option>
+        <option value="number">数值输入框</option>
+      </select>
+      <small class="pilot-field-hint">{{ inputModeHint }}</small>
+    </label>
     <div class="pilot-field-grid">
       <label class="pilot-field">
         <span>保存为变量</span>
@@ -592,6 +691,15 @@ function openPicker(spec: CarveraParamSpec) {
       <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
       <small class="pilot-field-hint">配置后员工超时未输入，本测试项按失败处理。</small>
     </label>
+    <label class="pilot-checkbox">
+      <input
+        type="checkbox"
+        :checked="action.optional_if_set === true"
+        @change="update({ optional_if_set: ($event.target as HTMLInputElement).checked ? true : undefined })"
+      >
+      变量已有值时跳过弹窗（自动取值优先）
+    </label>
+    <small class="pilot-field-hint">勾选后，如果前序动作（如文本提数）已经给这个变量赋了非空值就直接使用、不弹窗；变量为空或不存在时才让员工输入。</small>
   </template>
 
   <template v-if="action.type === 'camera_view'">
@@ -653,6 +761,11 @@ function openPicker(spec: CarveraParamSpec) {
       <input :value="String(action.serialport ?? '')" placeholder="如 COM5；留空 = 用通道里保存的串口" @input="updateSerialPort($event)">
       <small class="pilot-field-hint">烧录通道默认不绑定串口；这里填本机实际串口（如 COM5），烧录时会覆盖通道配置。</small>
     </label>
+    <label v-if="!simple || action.variables" class="pilot-field">
+      <span>烧录变量（可选）</span>
+      <textarea rows="2" spellcheck="false" :value="flashVariablesText" placeholder="一行一个：名称=值，如 slot=1" @input="setFlashVariables($event)"></textarea>
+      <small class="pilot-field-hint">传给烧录后端的附加变量：external_tool 命令模板里用 ${变量名} 引用（命令模板在烧录通道里配置）；值里也可以写 ${流程变量}，烧录时先按流程变量求值再下发。</small>
+    </label>
     <div class="pilot-field-grid">
       <label class="pilot-field"><span>目标槽位（可选）</span><input :value="String(action.target ?? '')" @input="update({ target: inputValue($event) })"></label>
       <label class="pilot-field">
@@ -661,10 +774,10 @@ function openPicker(spec: CarveraParamSpec) {
         <small class="pilot-field-hint">保存烧录结果，可断言 ${变量.ok} 判定烧录是否成功</small>
       </label>
     </div>
-    <div class="pilot-field-grid">
+    <div v-if="!simple || flashOptionsCustomized" class="pilot-field-grid">
       <label class="pilot-field">
-        <span>烧录超时 ms</span>
-        <input type="number" min="1" :value="Number((action.options as Record<string, unknown>)?.timeout_ms ?? 60000)" @input="update({ options: { ...((action.options || {}) as Record<string, unknown>), timeout_ms: Number(inputValue($event)) } })">
+        <span>烧录超时 ms（留空自动）</span>
+        <input type="number" min="1" :value="(action.options as Record<string, unknown>)?.timeout_ms == null ? '' : Number((action.options as Record<string, unknown>).timeout_ms)" placeholder="留空 = 按固件大小自动估算" @input="setFlashTimeout($event)">
       </label>
       <label v-for="key in ['erase', 'verify', 'reset']" :key="key" class="pilot-field">
         <span>{{ { erase: '烧录前擦除', verify: '烧录后校验', reset: '烧录后复位' }[key] }}</span>
@@ -740,6 +853,28 @@ function openPicker(spec: CarveraParamSpec) {
       </label>
     </div>
     <small class="pilot-field-hint">总耗时受测试项超时限制：各阶段超时之和超过测试项时限时，按测试项时限提前判失败。</small>
+  </template>
+
+  <template v-if="action.type === 'probe_alloc'">
+    <label class="pilot-field">
+      <span>SN 来源</span>
+      <span class="pilot-token-wrap">
+        <input :value="String(action.source ?? '${sn}')" placeholder="${sn}" spellcheck="false" autocomplete="off" @input="update({ source: inputValue($event) })">
+        <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ source: tokenValue(action.source, token) })" />
+      </span>
+      <small class="pilot-field-hint">取该值去掉首尾空白后的后 6 位，随机去掉其中一个「0」得到 5 位候选地址（1~65535，且低/高字节不含 0x0A/0x0D 串口截断字节）。</small>
+    </label>
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>地址存入变量</span>
+        <input :value="String(action.variable ?? '')" placeholder="wp_code" @input="update({ variable: inputValue($event) })">
+      </label>
+      <label class="pilot-field">
+        <span>分配详情保存为（可选）</span>
+        <input :value="String(action.save_as ?? '')" placeholder="wp_alloc" @input="update({ save_as: inputValue($event) })">
+      </label>
+    </div>
+    <small class="pilot-field-hint">同一 SN 复用首次分配（返测不换地址）；新 SN 随机挑未被其它机器占用的候选，台账记在本机数据库（同机多工位防重复，跨终端不共享）。候选全被占用才共用并在 ${变量.shared_with} 带出对方 SN；推不出候选时存空串，交给后续人工输入兜底。详情见 ${变量.summary}。</small>
   </template>
 </template>
 

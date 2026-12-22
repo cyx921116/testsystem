@@ -409,4 +409,8 @@ watch(() => route.query, () => {
 .report-filters { padding: 14px 18px; border-bottom: 1px solid var(--border); }
 .report-filters .date-field { flex: 0 0 150px; }
 .section-tabs .count-badge { margin-left: 6px; vertical-align: 1px; }
+@media (max-width: 720px) {
+  .report-filters { padding: 12px 14px; }
+  .report-filters .date-field { flex: 1 1 100%; }
+}
 </style>

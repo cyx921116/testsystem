@@ -234,34 +234,42 @@ const groupsBySection = computed(() =>
 
 <style scoped>
 .machine-config { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
-.config-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.section-tabs { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; }
+.config-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.section-tabs { display: inline-flex; flex-wrap: wrap; max-width: 100%; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; }
 .section-tab { padding: 6px 18px; border: none; background: var(--surface); color: var(--text-2); font-size: 12px; cursor: pointer; }
 .section-tab + .section-tab { border-left: 1px solid var(--border); }
 .section-tab.active { background: var(--primary-soft); color: var(--primary-strong); font-weight: 700; }
-.config-toolbar-right { display: flex; align-items: center; gap: 8px; }
+.config-toolbar-right { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .config-dirty { color: var(--warning); font-size: 11.5px; }
 .config-empty { padding: 40px 16px; color: var(--text-3); text-align: center; font-size: 12.5px; }
 .config-groups { display: flex; flex-direction: column; gap: 14px; overflow-y: auto; min-height: 0; padding-bottom: 12px; }
 .config-group { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 10px 12px; }
 .config-group-title { font-weight: 700; color: var(--text); font-size: 12.5px; margin-bottom: 6px; }
-.config-entry { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 7px 4px; border-top: 1px solid var(--border); }
+.config-entry { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; padding: 7px 4px; border-top: 1px solid var(--border); }
 .config-entry:first-of-type, .config-group-title + .config-entry { border-top: none; }
 .config-entry.dirty { background: var(--warning-soft); border-radius: 6px; }
 .config-entry.failed { background: var(--fail-soft); border-radius: 6px; }
-.config-entry-info { min-width: 0; }
+.config-entry-info { min-width: 0; flex: 1 1 220px; }
 .config-entry-title { color: var(--text); font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
 .config-chip { padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
 .config-default { color: var(--text-3); font-size: 10px; font-style: normal; }
 .config-entry-desc { display: block; color: var(--text-3); font-size: 10.5px; }
 .config-entry-failed { display: block; color: var(--fail); font-size: 10.5px; }
 .config-key { display: block; color: var(--text-3); font-size: 9.5px; opacity: .7; }
-.config-entry-editor input, .config-entry-editor select { min-width: 190px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 11.5px; }
+.config-entry-editor { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.config-entry-editor input, .config-entry-editor select { min-width: 0; width: 190px; max-width: 100%; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 11.5px; }
 .config-switch input { width: 17px; height: 17px; accent-color: var(--primary); }
 .config-restore { display: flex; flex-direction: column; gap: 12px; }
 .config-restore .config-entry { border: 1px dashed var(--border-strong); border-radius: 8px; padding: 12px; }
-.config-restore-editor { display: flex; align-items: center; gap: 8px; flex: none; }
-.config-restore-editor input { width: 130px; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 11.5px; }
+.config-restore-editor { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: none; max-width: 100%; }
+.config-restore-editor input { width: min(130px, 100%); padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 11.5px; }
+@media (max-width: 700px) {
+  .config-entry { align-items: stretch; flex-direction: column; }
+  .config-entry-editor { justify-content: flex-start; }
+  .config-entry-editor input, .config-entry-editor select { flex: 1 1 auto; width: auto; }
+  .config-restore-editor { width: 100%; }
+  .config-restore-editor input { flex: 1 1 100px; }
+}
 .btn { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--border-strong); cursor: pointer; font-size: 12px; }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
 .btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; }

@@ -44,6 +44,9 @@ hiddenimports = [
     "serial", "can", "pymodbus", "bleak", "paho.mqtt.client", "pylink",
     # 烧录后端：esptool / pyOCD 在烧录动作里才 import，顶层名要先收进来
     "esptool", "pyocd",
+    # pyOCD 的 CMSIS Pack 器件支持（vendor/cmsis_pack/*.pack 里的 STM32G4 等）：pack_target 动态
+    # 引用 target.family，pack 解析用 intelhex（.hex 回读校验）/ elftools（.elf 回读校验）
+    "pyocd.target.pack", "pyocd.target.family", "intelhex", "elftools.elf.elffile",
     # 整机 MakeraZ1 (USB)：pyusb + libusb_package（DLL 走下面的 collect_data_files）
     "usb", "usb.core", "usb.util", "usb.backend.libusb1", "libusb_package",
     # 烧录后端子包：flasher.py 的 LAZY_FLASHERS 注册表按字符串名字导入，
@@ -65,7 +68,7 @@ for _package in ("testsystem.hub", "testsystem.hubsync"):
 # 构建机器上有什么就收什么（Windows 上没有 bluez，Linux 上没有 winrt）
 for _package in (
     "uvicorn.loops", "uvicorn.protocols", "uvicorn.lifespan", "can.interfaces", "bleak.backends",
-    "esptool.targets", "pyocd.probe", "pyocd.target.builtin",
+    "esptool.targets", "pyocd.probe", "pyocd.target.builtin", "pyocd.target.pack", "pyocd.target.family",
 ):
     hiddenimports += submodule_names(_package)
 
@@ -82,6 +85,14 @@ a = Analysis(
         *collect_data_files("pylink", include_py_files=False),
         # libusb-1.0.dll：整机 USB（MakeraZ1）用的 libusb 后端，不能依赖系统安装
         *collect_data_files("libusb_package", include_py_files=False),
+        # esptool 的 stub JSON（targets/stub_flasher/*/*.json）：detect_chip 只需要 Python 代码，
+        # 但 run_stub 会从包目录读 JSON 上传到芯片 RAM——漏收会报 Flasher stub data is missing，
+        # 表现为刚识别出 ESP32-S3 就失败；pyocd 的调试序列/SVD 数据同理作为非 .py 数据收齐
+        *collect_data_files("esptool", include_py_files=False),
+        *collect_data_files("pyocd", include_py_files=False),
+        # reportlab 的字体与 CMap 数据（报告 PDF 归档：中文 TTF 按系统路径取，但包内置
+        # 字体/度量数据被 rl_config 按包目录查找，漏收会在打包版渲染 PDF 时报错）
+        *collect_data_files("reportlab", include_py_files=False),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],

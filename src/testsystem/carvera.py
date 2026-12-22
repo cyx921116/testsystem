@@ -364,8 +364,10 @@ def parse_status(text: str) -> dict[str, Any]:
             result["spindle"] = dict(zip(names, values))
         elif key == "T":
             tool = {"number": values[0], "tlo": values[1] if len(values) > 1 else None}
-            if len(values) > 2:  # 手动换刀机型第 3 个参数为下一把刀号
+            if len(values) > 2:  # 手动换刀/待换刀机型第 3 个参数为下一把（或待确认）刀号
                 tool["next_number"] = values[2]
+            if len(values) > 3:  # A1S v0.0.13 手动换刀待确认状态第 4 个参数为动作码
+                tool["next_action"] = values[3]
             result["tool"] = tool
         elif key == "W":
             result["probe_voltage"] = values[0]
@@ -418,7 +420,16 @@ def parse_diag(text: str) -> dict[str, Any]:
             result["fan"] = {"on": values[0], "power": values[1] if len(values) > 1 else None}
         elif key == "G":
             names = ["light", "beep", "ext_in", "ext_out", "ext_out_level"]
-            result["misc"] = dict(zip(names, values))
+            misc = dict(zip(names, values))
+            if values:
+                # 两台固件的 G 首字段语义不同：A1S 1.0.7 回的是照明 PWM 亮度（开=100/关=0），
+                # 1.0.9 / Z1 1.1.4 回的是开关状态（开=1/关=0）；统一归一成布尔状态 1/0，
+                # 原始亮度另存 misc.light_level 便于界面/排障区分。
+                raw_light = values[0]
+                misc["light"] = 1 if raw_light not in (0, None) else 0
+                if raw_light not in (0, 1, None):
+                    misc["light_level"] = raw_light
+            result["misc"] = misc
         elif key == "T":
             result["tool_sensor_pwr"] = values[0]
         elif key == "R":
@@ -434,6 +445,15 @@ def parse_diag(text: str) -> dict[str, Any]:
             result["atc"] = {"atc_limit": values[0], "tool_sensor": values[1] if len(values) > 1 else None}
         elif key == "I":
             result["estop"] = values[0]
+        elif key == "M":
+            # A1S v0.0.13 新增：机舱风扇开关状态 + 功率（PWM %）
+            result["machinefan"] = {"on": values[0], "power": values[1] if len(values) > 1 else None}
+        elif key == "D":
+            # A1S v0.0.13 新增字段（固件当前与 switch air 同源）；字段含义未在固件文档说明，原样保留
+            result["diag_d"] = values[0] if values else None
+        elif key == "MQL":
+            # A1S v0.0.13 新增：MQL 微量润滑模式状态（M331.5 / M332.5）
+            result["mql"] = values[0] if values else None
         elif key == "RSSI":
             result["rssi"] = values[0]
         else:
@@ -556,6 +576,8 @@ def parse_config_get(text: str) -> str | None:
 class CarveraDeviceSim:
     """Carvera/Makera 设备仿真器：接收下行帧并生成与固件一致的上行帧。
 
+    三轴软限位（A1S 标称行程，归零位在行程上限、机床坐标为负）：点动/相对移动
+    夹紧在 [-行程, 0]，与真机软限位一致。A/B 旋转轴不设限。
     应答行为按 **Makera A1S 新一代固件 v0.0.13**（A1S 固件 bin 字符串 + Z1 1.1.4
     源码对照 + 真机实测）建模，默认身份即 A1S：
     - ``play`` **成功时不应答**（A1S 镜像里没有 ``Playing %s`` 字符串），错误才有帧：
@@ -581,11 +603,17 @@ class CarveraDeviceSim:
     改写的状态，用于无硬件验证帧编解码与测试流程。
     配置项：sn、version、model、factory_code、probe_address、latency_ms、
     homed（默认已回零；False 时 play/M 系列按固件拒绝）、
-    files（虚拟文件 {路径: 文本内容}）、wifi_list（扫描结果文本）。
+    files（虚拟文件 {路径: 文本内容}）、wifi_list（设备 wlan -e 扫描结果文本）、
+    self_ap_rssi（电脑侧扫描 host_wifi_ap_info 仿真时机器自身热点的信号强度，默认 -42；名称取
+    wifi.machine_name——真机上设备自己扫不到自己的热点，见 CarveraProtocol._wifi_ap_info）、
+    config_store（预置 Config 参数，如把 wifi.machine_name 种成命名后的机器名）。
     """
 
     #: 文件取消帧负载：固件按 ``char buf[] = "ok\\r\\n"`` 的 sizeof 发送，带结尾 NUL
     CAN_PAYLOAD = b"ok\r\n\x00"
+
+    #: 三轴软限位（A1S 固件软限位，机床坐标为负）：点动/相对移动夹紧在 [-行程, 0]，归零位在行程上限
+    SOFT_TRAVEL = {"X": 302.0, "Y": 212.0, "Z": 121.0}
 
     #: HALT（Alarm）下仍放行的指令：M999 清 HALT、$X 解锁（GcodeDispatch 白名单 + SimpleShell）
     _HALT_ALLOWED = {"M999", "$X"}
@@ -616,9 +644,18 @@ class CarveraDeviceSim:
         #: 机器时钟（Unix 秒）；未同步时 ``time`` 返回开机以来的秒数
         self.clock = 0
         self.playing_file = ""
-        files = config.get("files") or {"/sd/gcodes/demo.nc": "G21\nG1 X10 F3000\n", "/sd/config.txt": "stop_on_cover_open true\n"}
+        default_config_txt = (
+            "stop_on_cover_open true\n"
+            "soft_endstop.enable true\nsoft_endstop.x_min -302.0\nsoft_endstop.y_min -212.0\nsoft_endstop.z_min -121.0\n"
+            "spindle.default_rpm 10000\ndefault_seek_rate 3000.0\ndefault_feed_rate 1000\n"
+            "coordinate.clearance_x -5.0\ncoordinate.clearance_y -65.0\ncoordinate.clearance_z -3.0\n"
+            "coordinate.worksize_x 300.0\ncoordinate.worksize_y 140.0\n"
+        )
+        files = config.get("files") or {"/sd/gcodes/demo.nc": "G21\nG1 X10 F3000\n", "/sd/config.txt": default_config_txt}
         self.files: dict[str, bytes] = {str(path): str(content).encode() for path, content in files.items()}
         self.wifi_list = str(config.get("wifi_list", "MakeraOffice_2L,1,-38,0\nOUCK,1,-70,0"))
+        # 电脑侧扫描（host_wifi_ap_info 仿真）时机器自身热点的信号强度；设备自己的 wlan -e 扫不到自己
+        self.self_ap_rssi = int(config.get("self_ap_rssi", -42))
         self.wifi_connected = ""
         # 运动/刀具/主轴/激光/辅助开关等可被指令改写的仿真状态
         self.mpos = {"X": -1.0, "Y": -1.0, "Z": -1.0, "A": 0.0, "B": 0.0}
@@ -627,18 +664,43 @@ class CarveraDeviceSim:
         self.tlo = -15.18
         self.spindle_rpm = 0.0
         self.laser = {"mode": 0, "on": 0, "test": 0, "power": 0.0, "override": 100.0}
+        self.laser_test_power = float(config.get("laser_test_power", 0.01))  # 激光测试基础占空比（固件默认 0.01）
+        self.checkled = False  # check_led / check_led off 设置的 THEKERNEL->checkled 标志
         self.aux = {"dust_on": 0, "auto_blow": 0, "auto_bed_clean": 0, "auto_ext_out": 0, "static_remove": 0}
         self.timelapse_auto = 1
         self.fan = 0
         self.vacuum = 0
+        self.machinefan = 0
+        self.machinefan_power = 0
+        self.mql = 0
+        self.mql_prestart = 0
         self.light = 1
         self.beep = 0
         self.ext_out = 0
         self.ext_out_level = 0
+        # 集尘/外部输出自动模式联动时的输出档位（固件取 switch.vacuum.default_on_value，随附配置 80）
+        self.vacuum_on_value = int(float(config.get("vacuum_on_value", 80)))
         self.air = 0
         self.tool_sensor_pwr = 0
         self.wp_change_pwr = 0
-        self.config_store = {"stop_on_cover_open": "true"}
+        # 无线探针状态：地址（M470 按 16 位截断写入 / get wp 回读）、充电座开关、电压、触发信号
+        self.probe_voltage = float(config.get("probe_voltage", 4.13))
+        self.probe_pressed = bool(config.get("probe_pressed", False))
+        self.probe_paired = False
+        self.probe_pair_started_at = 0.0
+        #: 仿真里无法真的手按探针：配对成功后按此时长交替模拟“按下/松开”供交互调试跑通
+        self.probe_signal_cycle_s = max(0.0, float(config.get("probe_signal_cycle_s", 1.0)))
+        self.config_store = {
+            "stop_on_cover_open": "true",
+            "coordinate.anchor1_x": "-291.0",
+            "coordinate.anchor1_y": "-203.0",
+            "wifi.machine_name": "Makera_A1S_01001",
+        }
+        # 预置 Config 参数（仿真配置 config_store 键）：验证「机器命名」这类人工改配置的流程时，
+        # 直接把机器名种进仿真机，模拟员工已经改完名字的状态
+        store_seed = config.get("config_store")
+        if isinstance(store_seed, dict):
+            self.config_store.update({str(key): str(value) for key, value in store_seed.items()})
         # 文件传输状态（下载/上传互斥）；md5_store 保存上传时上位机告知的 MD5（固件写入 .md5 旁路文件）
         self._download: dict[str, Any] | None = None
         self._upload: dict[str, Any] | None = None
@@ -672,13 +734,22 @@ class CarveraDeviceSim:
         if self._download is not None or self._upload is not None:
             # 传输期间固件的普通指令解析不运行（? 也不应答），只有文件帧交给传输状态机；
             # 此时再来 download/upload 按新代固件回传输槽占用文案
-            if frame.type in {PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA,
+            if frame.type in {PTYPE_FILE_START, PTYPE_FILE_MD5, PTYPE_FILE_VIEW, PTYPE_FILE_DATA,
                               PTYPE_FILE_END, PTYPE_FILE_CAN, PTYPE_FILE_RETRY}:
                 return self._handle_transfer(frame)
             if frame.text.strip().partition(" ")[0] in {"download", "upload"}:
                 return self._text_response(
                     "Other client is currently uploading/downloading files. Please try again later.\r\n")
             return []
+        if frame.type == PTYPE_FILE_START:
+            # ESP32 文件传输启动帧：负载为 "upload <路径>" 或 "download <路径>"（与 0xA2 文本指令同路由）
+            text = frame.text.strip()
+            head = text.partition(" ")[0]
+            if head == "upload":
+                return self._start_upload(text)
+            if head == "download":
+                return self._start_download(text)
+            return self._can()
         if frame.type == PTYPE_CTRL_SINGLE:
             return self._handle_single(frame.payload[:1])
         if frame.type == PTYPE_CTRL_MULTI:
@@ -755,6 +826,31 @@ class CarveraDeviceSim:
                 self.clock = int(argument)
                 return ""
             return f"time = {self.clock or int(time.time() - self.started_at)}"
+        if head == "get":
+            option = argument.strip().lower()
+            if option in {"wp", "wp_state"}:
+                # 新固件（A1S v0.0.13 / Z1 1.1.4）SimpleShell：直接打印本地 probe_addr
+                return f"Probe Addr:[{self.probe_address}]\r\n"
+            return f"error: unknown option {option}\n"
+        if head == "switch":
+            # SimpleShell switch_command：查询开关状态（如 switch machinefan → switch machinefan is 1）
+            name = argument.strip()
+            states = {
+                "machinefan": self.machinefan, "powerfan": self.vacuum, "vacuum": self.vacuum,
+                "spindlefan": self.fan, "light": self.light, "beep": self.beep,
+                "extendout": self.ext_out, "toolsensor": self.tool_sensor_pwr,
+                "probecharger": self.wp_change_pwr, "air": self.air,
+            }
+            if name in states:
+                return f"switch {name} is {int(bool(states[name]))}"
+            return f"unknown switch {name}."
+        if head in {"check_5th", "check_4th"}:
+            # 5 轴/4 轴工装工厂测试命令：打印开始/结束行（无 ok 终帧；失败时固件置 HALT）
+            if self.state == "Alarm":
+                return "!!"
+            labels = {"check_5th": "5th", "check_4th": "4th"}
+            label = labels[head]
+            return [f"check_{label} beginning......", f"check_{label} end."]
         if head == "play":
             if self.state in {"Run", "Pause"}:
                 return "Currently printing, abort print first"
@@ -807,7 +903,7 @@ class CarveraDeviceSim:
             return "ok"
         return self._run_gcode(head, argument)
 
-    # 坐标设置/点动（G10、G91G0）、归零（$H）、解锁（$X）等 G 代码与 M 代码指令（规约 2.4）
+    # 坐标设置/点动（G10、G91G0/G91G1）、归零（$H）、解锁（$X）等 G 代码与 M 代码指令（规约 2.4）
     def _run_gcode(self, head: str, argument: str) -> str:
         """仿真 G 代码与 M 代码指令：改写坐标/刀具/主轴/激光/开关等状态并统一应答。"""
         if self.state == "Alarm" and head not in self._HALT_ALLOWED:
@@ -828,11 +924,16 @@ class CarveraDeviceSim:
         if match:  # Set work origin：设置工作原点
             self.wpos["X"], self.wpos["Y"] = float(match[1]), float(match[2])
             return "ok"
-        match = re.fullmatch(r"G91G0([XYZA])(-?\d+(?:\.\d+)?)", head)
-        if match:  # 手动控制页面点动：机械坐标与工作坐标同步偏移
-            axis, delta = match[1], float(match[2])
+        match = re.fullmatch(r"G91G([01])([XYZA])(-?\d+(?:\.\d+)?)(?:F(-?\d+(?:\.\d+)?))?", head)
+        if match:  # 手动控制页面点动 / 相对移动：机械坐标与工作坐标同步偏移（仿真即时到位）
+            axis, delta = match[2], float(match[3])
             self.mpos[axis] += delta
             self.wpos[axis] += delta
+            # 软限位：真机归零位在行程上限（A1S 机床坐标为负，锚点坐标与官方手册一致），
+            # 到限位夹紧不再外跑——手动页 3D 坐标模型与机器一样停在限位上；A/B 旋转轴不设限
+            limit = self.SOFT_TRAVEL.get(axis)
+            if limit is not None:
+                self.mpos[axis] = max(-limit, min(0.0, self.mpos[axis]))
             return "ok"
         if head == "$X":  # Unlock：固件只在 HALT 状态下应答 $X，其余时候静默
             if self.state == "Alarm":
@@ -846,24 +947,46 @@ class CarveraDeviceSim:
             # 固件回 ok 后由 ATCHandler::on_main_loop 异步补一行 G28 提示再去间隙位
             self._schedule_text("G28 means goto clearance position on CARVERA")
             return "ok"
-        if head == "reset":  # 重启 MCU：固件回显后约 3 秒复位，复位期间不应答
+        if head == "reset":  # 重启 MCU：固件回显后约 3 秒复位，复位期间不应答；重启归零后位置回原点
             self.state = "Idle"
             self.halt_reason = 0
             self.spindle_rpm = 0.0
+            self.mpos = dict.fromkeys(self.mpos, 0.0)
+            self.wpos = dict.fromkeys(self.wpos, 0.0)
+            self.homed = True
             self.progress = {"line": 0, "percent": 0, "remaining_s": 0}
             return "Rebooting machine in 3 seconds..."
         match = re.fullmatch(r"M33([12])(?:\.(\d))?", head)
         if match:
-            # M331/M332：自动集尘；M331.3/M332.3：自动外部输出（固件 SimpleShell.cpp）；
-            # .1/.2/.4 为规约里的自动吹气/清理台面/静电清除（Carvera 固件 1.0.9 未实现）
-            key = {"": "dust_on", "3": "auto_ext_out", "1": "auto_blow",
-                   "2": "auto_bed_clean", "4": "static_remove"}.get(match[2] or "")
-            if key:
-                self.aux[key] = 1 if match[1] == "1" else 0
+            # A1S v0.0.13：.0 = 集尘/外部输出自动模式（Kernel 唯一的 vacuum_mode 标志，
+            # 状态帧 S: 第 4 段就是它；按机型区分的是联动驱动的开关——model 1 联动内置集尘、
+            # A1S/A1SATC 联动外部输出，见 _link_aux_output）。.1 自动吹气、.2 台面清理、
+            # .4 静电清除、.5 MQL、.6 MQL 预启动（仅 A1S/A1SATC）；旧固件的 .3 已取消。
+            enabled = 1 if match[1] == "1" else 0
+            sub = match[2] or ""
+            if sub == "":
+                self.aux["dust_on"] = enabled
+            elif sub == "1":
+                self.aux["auto_blow"] = enabled
+            elif sub == "2":
+                self.aux["auto_bed_clean"] = enabled
+            elif sub == "4":
+                self.aux["static_remove"] = enabled
+            elif sub == "5":
+                self.mql = enabled
+            elif sub == "6":
+                if self._model_code() not in (5, 6):
+                    return "error:MQL prestart unavailable"
+                self.mql_prestart = enabled
+            else:
+                return "error:Unsupported command"
             return "ok"
         match = re.fullmatch(r"M493\.2T(-?\d+)", head)
         if match:  # 指定当前刀具号（M493.2T-1 = 先标记空刀）：同步生效
-            self.tool_number = int(match[1])
+            tool = int(match[1])
+            if self.laser["mode"] and tool != 8888:
+                return "ERROR: Can not change away from T8888 in laser mode; send M322 first!"
+            self.tool_number = tool
             return "ok"
         match = re.fullmatch(r"M6T(-?\d+)", head)
         if match:  # 换刀（M6T-1 为卸刀）：固件入队 ATC 脚本后立即回 ok，结束再异步推 Done ATC
@@ -897,6 +1020,8 @@ class CarveraDeviceSim:
                 lines.append("Auto z probe for 4 axis" if "F" not in letters else "Auto z probe, offset: 0.000, 0.000")
             if {"A", "B", "I", "J", "H"} <= letters:
                 lines.append("Auto leveling, grid: 5 * 5 height: 2.00")
+                lines.append("Max deviation from zero: 0.123")
+                lines.append("Max deviation between highest and lowest: 0.123")
             if "P" in letters:
                 lines.append("Goto path origin first")
             return [*lines, "ok"] if lines else "ok"
@@ -921,29 +1046,66 @@ class CarveraDeviceSim:
         if head in {"M492.1", "M492.2", "M494.1", "M494.2", "M497.1", "M497.2", "M497.3"}:
             # ATC/校准脚本的辅助序列（挪位检查、探针激光、状态标记）：仿真不改状态，统一 ok
             return "ok"
-        if head in {"M321", "M323"}:  # 进入激光模式 / 激光测试模式
-            self.laser["mode"] = 1
-            self.laser["test"] = 1 if head == "M323" else 0
+        if head == "M376":
+            # A1S v0.0.13：仅接受 I 5~31，要求三轴已回零；成功行 succeed 后用中文逗号接 Max deviation
+            arg = argument.strip().replace(" ", "")
+            if arg and (not re.fullmatch(r"I\d+", arg) or not 5 <= int(arg[1:]) <= 31):
+                return "error:M376 accepts only I (5-31)"
+            if not self.homed:
+                return "error:M376 requires all axes to be homed"
+            return [
+                "M376 succeed，Max deviation between highest and lowest: 0.0120 mm",
+                "M376 Total Points: 0,-290.000,0.10000",
+                "ok",
+            ]
+        if head == "M942":
+            # CAN 接口测试（CANOpenManager M942）：开始/结束提示行 + ok
+            return ["start Can testing......", "Can test finish......", "ok"]
+        if head == "M321":  # 进入激光模式
+            if self.laser["mode"]:
+                return ""  # 固件已在激光模式时静默返回
+            self.laser.update(mode=1, test=0)
+            if self._model_code() == 1:
+                # v0.0.13：model 1 附带 M6T-1（同步生效）
+                self.tool_number = -1
+                return "ok"
+            # 固件在 M321 里附带下发 M6T8888：刀号已是 8888（流程先 M493.2T8888）时是空操作，M321 当即完成；
+            # 否则排一段换刀脚本（松刀 → 等操作员按主按钮 → 夹刀 → 对刀测长，实机约 80s），
+            # ok 只是受理，脚本异步执行、结束才推 Done ATC（与 M6T 一致，协议层等到它才返回）
+            if self.tool_number == 8888:
+                return ["turning laser mode on and change offset", "ok"]
+            self.tool_number = 8888
+            self._schedule_text("INFO: Please install manual tool T8888, then short-press main button to continue")
+            self._schedule_text("Done ATC", self.atc_script_delay_s + 0.02)
+            return ["turning laser mode on and change offset", "ok"]
+        if head == "M323":  # 激光测试模式：PWM 功率 = laser_test_power × (M325 倍率 / 100)
+            self.laser.update(mode=1, test=1)
+            self.laser["power"] = round(self.laser_test_power * self.laser["override"], 2)
             return "ok"
         if head == "M322":  # 退出激光模式
-            self.laser.update(mode=0, on=0)
+            self.laser.update(mode=0, on=0, test=0, power=0.0)
             return "ok"
         if head == "M324":  # 退出激光测试模式
-            self.laser.update(test=0, on=0)
+            self.laser.update(test=0, on=0, power=0.0)
             return "ok"
         if head == "M3":  # 开主轴（激光模式下为激光输出，n 为 0~100 的功率比）
             value = float(argument.lstrip("S") or 0)
             if self.laser["mode"]:
-                self.laser.update(on=1, power=value)
+                self.laser.update(on=1, power=value, test=0)
             else:
                 self.spindle_rpm = value
+                self._link_aux_output(True)  # 固件 SpindleControl：开主轴联动集尘/外部输出
             return "ok"
         if head == "M5":  # 关主轴 / 关激光输出
             self.spindle_rpm = 0.0
             self.laser["on"] = 0
+            self.laser["power"] = 0.0
+            self._link_aux_output(False)  # 固件 M5 分支的联动关断与激光模式无关
             return "ok"
-        if head == "M325":  # 激光输出比率 10~100
+        if head == "M325":  # 激光功率倍率 %（固件未限 10~100：测试态功率 = laser_test_power × S/100）
             self.laser["override"] = float(argument.lstrip("S") or 100)
+            if self.laser["test"]:
+                self.laser["power"] = round(self.laser_test_power * self.laser["override"], 2)
             return "ok"
         if head == "M811":  # 主轴风扇 20~100
             self.fan = int(argument.lstrip("S") or 0)
@@ -954,6 +1116,15 @@ class CarveraDeviceSim:
         if head == "M851":  # 外部输出 0~100
             self.ext_out = 1
             self.ext_out_level = int(argument.lstrip("S") or 0)
+            return "ok"
+        if head == "M871":  # 机舱风扇 PWM（0~100，S0 = 关）
+            power = int(float(argument.lstrip("S") or 0))
+            self.machinefan = 1 if power > 0 else 0
+            self.machinefan_power = power if power > 0 else 0
+            return "ok"
+        if head == "M872":  # 机舱风扇关
+            self.machinefan = 0
+            self.machinefan_power = 0
             return "ok"
         switch = {
             "M812": ("fan", 0), "M802": ("vacuum", 0), "M852": ("ext_out", 0),
@@ -987,20 +1158,46 @@ class CarveraDeviceSim:
                 return f"sd: {key} is not in config"
             return ""  # 不带来源的 config-get 要加载整份配置缓存，无 SD 卡的固件 1.0.9 会挂死，不应答
         if head == "config-restore":  # 从 default 恢复
-            self.config_store = {"stop_on_cover_open": "true"}
+            self.config_store = {
+                "stop_on_cover_open": "true",
+                "coordinate.anchor1_x": "-291.0",
+                "coordinate.anchor1_y": "-203.0",
+                "wifi.machine_name": "Makera_A1S_01001",
+            }
             return "Settings restored complete."
         if head == "config-default":  # 当前配置设为 default
             return "Settings save as default complete."
+        if head == "check_led":
+            # SimpleShell::test_led_command：只置 THEKERNEL->checkled 标志，固件不回任何文本帧（也没有 ok）
+            self.checkled = argument.strip().lower() != "off"
+            return ""
+        if head == "VCalStart":
+            return "VCAL running"
+        if head == "VCalStatus":
+            return "VCAL succeeded"
+        if head == "M470":
+            # 无线探针地址：A1S v0.0.13 LPC 固件用 uxth 截成 16 位后写 EEPROM 并打印（与 probe_addr ldrh 一致）
+            match = re.fullmatch(r"S(-?\d+(?:\.\d+)?)", argument.strip(), re.IGNORECASE)
+            if match:
+                requested = int(float(match.group(1)))
+                effective = requested & 0xFFFF
+                self.probe_address = effective
+                return [f"Change WP address to: [{effective}]", "ok"]
+            return "ok"
         if head == "M471":
             # 无线探针配对（§4 配对流程）：主板给接收端发 'P' 后立即回提示行 + ok（进入约 30s
             # 配对监听），配对结果行是之后主板主动推的异步行（成功 SUCCESS / 窗口超时 TIMEOUT）。
             # 仿真在 probe_pair_delay_s 后推成功行——真实节奏取决于人按探针（真机实测约 15s）
+            self.probe_paired = True
+            self.probe_pair_started_at = time.monotonic()
             self._scheduled.append((
                 time.monotonic() + self.probe_pair_delay_s,
                 CarveraFrame(PTYPE_NORMAL_INFO, b"WP PAIR SUCCESS!\r\n"),
             ))
             return ["Set WP into pairing mode...", "ok"]
-        # M370 清调平、M472 无线探针激光、M496 Goto、buffer 预置指令：
+        if head == "M472":
+            return ["Open WP Laser...", "ok"]
+        # M370 清调平、M496 Goto、buffer 预置指令：
         # 仿真不改变状态，统一应答 ok
         return "ok"
 
@@ -1115,7 +1312,12 @@ class CarveraDeviceSim:
         prompt = [] if send_eof else self._text_response("Scanning wifi signals...\n")
         if not self.wifi_list.strip():
             return prompt + (self._load_error("No wlan detected\r\n") if send_eof else self._text_response("No wlan detected\n"))
-        return prompt + [CarveraFrame(PTYPE_LOAD_INFO, self.wifi_list.encode())] + (self._finish() if send_eof else [])
+        # 设备扫描不到自己的热点（与真机一致：ESP32 的 STA 收不到自己 SoftAP 的 beacon，A1S v0.0.13
+        # 2026-12-22 实测），所以这里不加 wifi.machine_name 那一行——机器自身热点的信号要走电脑侧扫描。
+        # 固件在列表最前面先回一行扫描状态「正在扫描WiFi网络…」，按 SSID 长度截断成残缺 UTF-8
+        lines = [line for line in self.wifi_list.split("\n") if line.strip()]
+        status_line = "正在扫描WiFi网".encode() + b"\xe7"
+        return prompt + [CarveraFrame(PTYPE_LOAD_INFO, status_line + b"\n" + "\n".join(lines).encode())] + (self._finish() if send_eof else [])
 
     # ---------- 文件传输（固件 Player.cpp：0xB1 MD5 ↔ 0xB2 摘要握手，数据帧序号从 1 开始） ----------
 
@@ -1240,6 +1442,15 @@ class CarveraDeviceSim:
             self.state = "Idle"
             self.spindle_rpm = 0.0
 
+    def _probe_triggered(self) -> bool:
+        """仿真无线探针触发信号：手动配置 probe_pressed，或配对成功后按周期交替模拟按下/松开。"""
+        if self.probe_signal_cycle_s > 0:
+            if not self.probe_paired:
+                return False
+            phase = (time.monotonic() - self.probe_pair_started_at) % (self.probe_signal_cycle_s * 2)
+            return phase < self.probe_signal_cycle_s
+        return self.probe_pressed
+
     def _status_text(self) -> str:
         """生成状态报文文本（<...> 格式）；加工中每次查询先推进一次进度。"""
         self._tick_progress()
@@ -1257,7 +1468,7 @@ class CarveraDeviceSim:
             f"|F:{feed},3000.0,{float(self.feed_override)}"
             f"|S:{self.spindle_rpm},10000.0,{float(self.spindle_override)},{self.aux['dust_on']},27.0,25.0"
             f",{self.aux['auto_blow']},{self.aux['auto_bed_clean']},{self.aux['auto_ext_out']},{self.aux['static_remove']}"
-            f"|T:{self.tool_number},{self.tlo:.3f}|W:4.13"
+            f"|T:{self.tool_number},{self.tlo:.3f}|W:{self.probe_voltage:.2f}"
             f"|L:{laser['mode']},{laser['on']},{laser['test']},{laser['power']:.1f},{laser['override']:.1f}"
             f"|P:{progress['line']},{progress['percent']},{progress['remaining_s']}"
             "|A:1|O:-1.351|" + f"H:{self.halt_reason}"
@@ -1275,9 +1486,34 @@ class CarveraDeviceSim:
             f"|V:{vacuum_on},{self.vacuum}"
             f"|F:{fan_on},{self.fan}"
             f"|G:{self.light},{self.beep},0,{self.ext_out},{self.ext_out_level}"
-            f"|T:{self.tool_sensor_pwr}|R:{self.air}|C:0"
-            f"|E:0,0,0,0,0,1,1,0|P:0,0|A:0,0|I:{1 if self.state == 'Alarm' else 0}|RSSI:-37}}\n"
+            f"|T:{self.tool_sensor_pwr}|R:{self.air}|C:{1 if self.wp_change_pwr else 0}"
+            f"|E:0,0,0,0,0,1,1,0|P:{1 if self._probe_triggered() else 0},0"
+            f"|A:0,0|I:{1 if self.state == 'Alarm' else 0}"
+            f"|M:{self.machinefan},{self.machinefan_power}|D:{self.air}|MQL:{self.mql}|RSSI:-37}}\n"
         )
+
+    def _model_code(self) -> int:
+        """机型名称 → 固件 Machine_Model 枚举（A1S=6 / A1SATC=5；其它按兼容映射）。"""
+        name = self.model.strip().upper()
+        return {"CA1": 1, "CARVERA": 1, "C1": 1, "Z1": 2, "Z1PRO": 3, "Z1_PRO": 3,
+                "A1SATC": 5, "A1S": 6}.get(name, 6)
+
+    def _link_aux_output(self, on: bool) -> None:
+        """集尘/外部输出自动模式（M331.0，vacuum_mode）随主轴 M3/M5 的联动。
+
+        固件 SpindleControl 的 M3/M5 分支按机型驱动不同开关：model 1（CARVERA）联动内置
+        集尘 vacuum，A1S/A1SATC 联动外部输出 extendout（档位取
+        switch.vacuum.default_on_value）；M5 只关状态不改档位，与 M852 关断语义一致。
+        """
+        if not self.aux["dust_on"]:
+            return
+        if self._model_code() == 1:
+            self.vacuum = self.vacuum_on_value if on else 0
+        elif on:
+            self.ext_out = 1
+            self.ext_out_level = self.vacuum_on_value
+        else:
+            self.ext_out = 0
 
     @staticmethod
     def _text_response(text: str) -> list[CarveraFrame]:

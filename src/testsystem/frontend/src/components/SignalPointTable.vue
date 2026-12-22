@@ -397,6 +397,11 @@ async function testSignal(key: string, custom?: CustomSignal) {
 .signal-row-form { padding: 4px 10px 10px; border-top: 1px dashed var(--border); }
 .signal-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; margin-top: 8px; }
 .signal-form-grid .span-2 { grid-column: span 2; }
+@media (max-width: 600px) {
+  .signal-builtin-items, .signal-form-grid { grid-template-columns: 1fr; }
+  .signal-form-grid .span-2 { grid-column: auto; }
+  .signal-block-head, .signal-row-head { flex-wrap: wrap; }
+}
 .signal-field { display: block; }
 .signal-field > span { display: block; margin-bottom: 3px; color: var(--text-2); font-size: 10.5px; font-weight: 600; }
 .signal-field input, .signal-field select, .signal-field textarea { width: 100%; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--input-bg); color: var(--text); font-size: 11.5px; outline: none; }

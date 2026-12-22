@@ -25,3 +25,14 @@ Thumbs.db
 # ZCode 工具目录：与本仓库无关，不跟踪
 .awb/
 .zcode/
+
+# Mimosa 安全扫描器的本地状态（工具自建，与代码无关）
+.mimosa/
+
+# 黑盒测试的运行时数据与结果产物（脚本与报告入库，envs 里是隔离数据目录）
+blackbox_test/envs/
+blackbox_test/results/
+
+# 在线更新功能的本地测试残留与厂商工具日志
+update-9.9.9/
+updater_log.txt

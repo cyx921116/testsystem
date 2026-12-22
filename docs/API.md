@@ -90,7 +90,7 @@
 
 ## 4. 流程 `/api/scripts`
 
-流程定义（v1 步骤式 / v2 控制流）的字段见[项目开发说明 §9](PROJECT_GUIDE.md) 和[控制流说明](CONTROL_FLOW.md)；Excel 表格格式见[用户使用手册 4.5](USER_MANUAL.md)。流程的下载、导出全部在前端完成（下载/复制按 id 取详情，导出全部走 `?include=definition`），**没有**导出接口。
+流程定义（v1 步骤式 / v2 控制流）的字段见[项目开发说明 §9](PROJECT_GUIDE.md) 和[控制流说明](CONTROL_FLOW.md)；Excel 表格格式见[用户使用手册 4.5](USER_MANUAL.md)。流程 JSON 的下载、导出全部在前端完成（下载/复制按 id 取详情，导出全部走 `?include=definition`）；步骤式（v1）流程另有 Excel 导出接口（详细表格格式，一行一个动作，可原样再导入）。
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
@@ -102,7 +102,9 @@
 | POST | `/api/scripts/{script_id}/disable` | 流程编排 | → `{message}`。停用（执行台不再索引），历史报告保留；可重新启用 | 404 `测试脚本不存在或已停用` |
 | DELETE | `/api/scripts/{script_id}` | 流程编排 | → `{ok, message}`。**删除**流程（从流程库移除，`deleted_at` 标记），历史运行与报告保留脚本快照不受影响 | 409 `流程 … 正被进行中的老化任务「…」引用，请先停止该老化任务再删除`；404 `测试脚本不存在或已停用` |
 | GET | `/api/scripts/import-table/template` | 登录即可 | → `.xlsx` 文件（示例行 + 「流程信息」+ 「说明」三张工作表） | — |
-| POST | `/api/scripts/import-table` | 流程编排 | 请求体 = `.xlsx` 原始字节（≤ 5 MB），可选 `?sheet=工作表名` → `{sheet, sheets: [], meta: {name, product_model, station_code, max_retests}, rows: [{row, name, summary}], comm_items: [{name, protocol, label, exists}], definition, valid, errors: [{row, column, message}], warnings: []}`。**只解析不保存**：确认后把 `definition` 交给新建 / 更新接口 | 422 空文件 / 超过 5 MB / 不是 xlsx / 找不到表头 / 工作表不存在 |
+| GET | `/api/scripts/{script_id}/export-table` | 登录即可 | → `.xlsx` 附件：把已保存的 v1 步骤式流程导出成详细表格（「测试流程」含测试项信息与逐行动作、「流程信息」+「说明」；可原样再导入）；停用的流程也能导出 | 404 `测试脚本不存在或已停用`；422 控制流（v2）流程不支持导出 Excel |
+| POST | `/api/scripts/export-table` | 流程编排 | `{definition}`（编辑器当前草稿，含未保存修改）→ `.xlsx` 附件；先编译校验再导出，不落库 | 422 编译失败 `{message, errors[]}`；422 控制流（v2）或空流程 |
+| POST | `/api/scripts/import-table` | 流程编排 | 请求体 = `.xlsx` 原始字节（≤ 5 MB），可选 `?sheet=工作表名` → `{sheet, sheets: [], meta: {name, product_model, station_code, max_retests, variables}, rows: [{row, name, summary}], comm_items: [{name, protocol, label, exists}], definition, valid, errors: [{row, column, message}], warnings: []}`。**只解析不保存**：确认后把 `definition` 交给新建 / 更新接口。支持导入模板的简易格式（一行一个测试项）与导出接口生成的详细格式（表头含「动作序号」列，一个测试项可占多行动作） | 422 空文件 / 超过 5 MB / 不是 xlsx / 找不到表头 / 工作表不存在 |
 
 **流程摘要对象**：`{id, name, product_model, station_code, version, enabled, step_count, uid, sync_state, created_at, updated_at}`，不含 `definition`。
 
@@ -120,7 +122,7 @@
 | POST | `/api/protocols/{name}/test` | 通讯配置 | `{config}` → `{ok, message}`。用请求体里的参数**实际连接一次**，不保存 | 404；409 `无法测试连接：…正被…占用`；422 参数不合法 / 连接失败 |
 | POST | `/api/protocols/{name}/signals/test` | 通讯配置 | `{config: 连接参数对象（含 signals 点表）, keys: [信号键名](1~64)}` → `{ok, values: {键名: 值}}`。用请求体里的参数**临时连接试读**，不保存；同一来源只查询一次 | 404；409 `无法试读信号：…正被…占用`；422 配置 / 点表不合法、信号不存在或取不到值 |
 | GET | `/api/comm-items` | 流程编排或通讯配置 | → `[{name, label, protocol, protocol_label, builtin, driver_available, summary: {connection, send, receive}}]`。给流程编辑器用，不含原始配置（不会带出密码） | 401 / 403 |
-| GET | `/api/comm-items/{name}/signals` | 流程编排或通讯配置 | → `{name, protocol, items: [{key, label, group, unit, type, description, builtin, source: {kind, operation?, command?, path?, regex?, params?}}]}`。内置信号（目前 Carvera 有 80 个）+ 该通讯项的自定义点表；不含连接参数/密码 | 404 `通讯项不存在`；422 点表配置不合法 |
+| GET | `/api/comm-items/{name}/signals` | 流程编排或通讯配置 | → `{name, protocol, items: [{key, label, group, unit, type, description, builtin, source: {kind, operation?, command?, path?, regex?, params?}}]}`。内置信号（目前 Carvera 有 83 个）+ 该通讯项的自定义点表；不含连接参数/密码 | 404 `通讯项不存在`；422 点表配置不合法 |
 | POST | `/api/comm/frame-preview` | 流程编排 | `{frame: 结构化帧定义, variables?: {名: 示例值}}` → `{hex, length, error}`。算不出时 `error` 是原因、`hex` 为空，**状态码仍是 200** | 401 / 403 |
 
 **通讯项**：`{name, protocol, protocol_label, label, builtin, description, fields: [{key, label, type, default, required, options, placeholder, group, help, depends_on}], driver_available, config, summary: {connection, send, receive}}`。`fields` 是表单字段定义，前端按它动态生成页面。
@@ -129,12 +131,15 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| POST | `/api/manual/carvera/connect` | 手动控制 | `{transport: serial\|usb\|tcp\|simulator, port?, baudrate?(默认 115200), host?, tcp_port?(默认 2222), timeout_ms?(默认 2000)}` → `{ok, message, connection, status}`。已有连接先释放，再建连并查一次状态。**串口的 `port` 可以留空**：自动识别 MakeraZ1（识别结果写进连接配置的 `port`）。`transport: "usb"` 走整机 MakeraZ1 的 WinUSB bulk 接口（VID 303A / PID 4002），不需要 COM 口 | 409 `无法连接：…正被…占用`；422 `连接失败：…` / 参数不合法 / 未识别到 MakeraZ1 且没有配置串口 / 未检测到 USB 设备或设备被其他程序占用 |
+| POST | `/api/manual/carvera/connect` | 手动控制 | `{transport: serial\|usb\|tcp\|simulator, port?, baudrate?(默认 115200), host?, tcp_port?(默认 2222), timeout_ms?(默认 2000)}` → `{ok, message, connection, status}`。已有连接先释放，再建连并按 Makera Studio 初始化：初始 `?`（5s 窗口）→ 下载解析 `/sd/config.txt`（软限位等，失败降级默认值不挡连接）→ 拉取 model/version/sn 等身份并做时间同步，随后启动后台状态/诊断轮询。**串口的 `port` 可以留空**：自动识别 MakeraZ1（识别结果写进连接配置的 `port`）。`transport: "usb"` 走整机 MakeraZ1 的 WinUSB bulk 接口（VID 303A / PID 4002），不需要 COM 口 | 409 `无法连接：…正被…占用`；422 `连接失败：…` / 参数不合法 / 未识别到 MakeraZ1 且没有配置串口 / 未检测到 USB 设备或设备被其他程序占用 |
 | POST | `/api/manual/carvera/disconnect` | 手动控制 | → `{message, connection: {connected: false}}` | — |
 | GET | `/api/manual/carvera/connection` | 手动控制 | → `{connected: false}`，或 `{connected, transport, port, baudrate, host, tcp_port, connected_at}`。只读，不会触发连接 | — |
+| GET | `/api/manual/carvera/state` | 手动控制 | → `{connected: true, status, diag, machine_config, device_info, busy, current_op, current_op_elapsed_ms, heartbeat: {ok, age_ms, timeout_ms, grace_ms}, diagnose_polling, comm_error, poll_failures, stats}`，未连接时 `{connected: false}`。**纯内存快照**：读取会话后台轮询（默认 `?` 500ms / `diagnose` 700ms）缓存，不占用串口也不向机器发帧，前端每 500ms 拉取一次 | — |
+| POST | `/api/manual/carvera/polling` | 手动控制 | `{diagnose?: bool}` → 同 `/state` 的最新快照。开关后台 `diagnose` 轮询（`?` 状态轮询保持开启） | 409 未连接 |
+| POST | `/api/manual/carvera/refresh` | 手动控制 | `{}` → 同 `/state` 的最新快照。立即尝试一次 `?` 与 `diagnose` 轮询（指令持有设备锁时安全跳过返回缓存） | 409 未连接 |
 | GET | `/api/manual/carvera/ports` | 手动控制、通讯配置、流程编排 | → `{driver_available, ports: [{device, description, hwid}], makera, auto_port, auto_reason, usb_devices: [{name, device_id, service}]}`。`makera` 是按描述/硬件 ID 识别到的 MakeraZ1 串口（没有为 `null`）；`auto_port`/`auto_reason` 是“串口号留空时”最终会用的口与原因；`usb_devices` 是 Windows 上名字含 Makera 的 USB 设备（整机 MakeraZ1 是 WinUSB、没有 COM 口，页面据此提示改用 USB 直连）。只枚举不连接 | — |
 | GET | `/api/manual/carvera/discover` | 手动控制 | `?timeout_ms=`（默认 3000）→ `{devices: [{name, ip, port, busy}]}`（UDP 3333 广播发现） | 422 `UDP 发现设备失败：…` |
-| POST | `/api/manual/carvera/execute` | 手动控制 | `{operation, params?: {}}` → `{ok, operation, result}`。只在已连接的会话上执行，不会自动建连。`operation="raw"` 下发文本指令（`{command}`）；`operation="raw_frame"` 按固件收包格式校验后原样下发完整帧（`{frame: HEX 文本}`，返回 `{sent, received: [{type, type_name, text, payload_hex, parsed?}], timeout_ms}`） | 409 `设备未连接…`；422 操作名 / 参数不合法、设备返回错误、帧校验失败 |
+| POST | `/api/manual/carvera/execute` | 手动控制 | `{operation, params?: {}}` → `{ok, operation, result}`。只在已连接的会话上执行，不会自动建连。手动会话层增加：单条指令互斥忙门禁（jog 等立即报「设备忙」）、`jog`/`move` 的 Alarm 与 XYZ 软限位下发前预检、`estop` 走 `0x18` 实时直写不等长指令锁。`operation="raw"` 下发文本指令（`{command}`）；`operation="raw_frame"` 按固件收包格式校验后原样下发完整帧（`{frame: HEX 文本}`，返回 `{sent, received: [{type, type_name, text, payload_hex, parsed?}], timeout_ms}`） | 409 `设备未连接…`；422 操作名 / 参数不合法、设备返回错误、帧校验失败 |
 | POST | `/api/manual/carvera/frame` | 手动控制 | `{mode: text\|hex, data}` → `{ok, mode, frame_hex, length, type, type_name, payload_hex, payload_text}`。**只解析不下发、不需要连接**：`text` 按 0x8668 格式自动组帧（单字节指令 0xA1 / 多字节 0xA2，XMODEM CRC16）；`hex` 解析完整帧并校验帧头/长度/帧尾/CRC16 | 422 指令为空、HEX 不合法、CRC/帧尾校验失败 |
 | GET | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | `?limit=`（默认 200）→ `{entries: [{time, direction, summary, detail}], total}`。内存里的最近 500 条 | — |
 | DELETE | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | → `{message}` | — |
@@ -147,10 +152,14 @@
 | --- | --- | --- | --- | --- |
 | GET | `/api/firmware` | 固件烧录、烧录台 | → `固件[]`（**同名固件的全部版本各一条**，`active: true` 是当前版本；Intel HEX 带 `start_address`/`end_address` 地址范围，用于区分引导程序/应用；.bin 无）。固件以文件名为身份做版本管理：同名重新登记 = 新增版本条目，旧版本与文件保留 | 409 `…请修复或移除固件仓目录下的 firmware.json 后重试`（清单损坏） |
 | POST | `/api/firmware` | 固件烧录 | `{source: 工作站本地路径(≤500), version(≤64), product_model?, component?, description?, set_active?（默认 true）}` → 201 `固件`。复制进固件仓（内容寻址 `blobs/<sha256><扩展名>`，同内容同扩展名去重）并记录 SHA-256；同名同内容 = 只更新那条登记的元信息不另增历史；**版本号唯一**：同名同版本号已被另一份内容占用时拒绝（改标签也不能占用）；`set_active=false` 只入库不动当前版本 | 422 文件不存在 / 版本为空 / `版本号已存在：…` 等 |
-| POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`component`、`description`、`set_active`（默认 true）可选 → 201 `固件`。版本号唯一约束同 `POST /api/firmware` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 / `版本号已存在：…` |
+| POST | `/api/firmware/upload` | 固件烧录 | 请求体 = 固件原始字节（≤ 256 MB）；查询参数 `name`、`version` 必填，`product_model`、`component`、`description`、`set_active`（默认 true）可选 → 201 `固件`。`component` 按本机部件名单校验（固件页「部件管理」维护；主服务端上自由填写，终端按各自名单过滤——名单里的原样入库，名单外按通用）。版本号唯一约束同 `POST /api/firmware` | 422 `固件文件名不能为空` / 版本缺失 / 超过上限 / `版本号已存在：…` / 部件不在名单 |
 | POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过。参数可以是固件名（校验**当前版本**）、条目 ID 或 `名称@版本`（校验钉住的版本） | 422 固件不存在 / 文件缺失 / 校验和不符 |
 | POST | `/api/firmware/{entry_id}/activate` | 固件烧录 | → `{ok, message, firmware}`。把一个历史版本设回当前版本（回滚）：流程与烧录台里没钉版本的引用从此烧这一版 | 404 `固件未登记：…` |
 | DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware, removed[]}`。按条目 ID 或 `名称@版本` 删**单个版本**；按裸固件名删该固件名的**全部版本**。删掉当前版本且还剩其他版本时，当前版本自动移到剩余最新的一版（消息里说明）。历史 flash_records 保存快照，删除不影响追溯 | 409 `固件 … 正被流程引用（…）`（钉住被删版本、或按名引用当前版本/整固件）/ `有 N 条排队/执行中的烧录任务正在使用`；404 `固件未登记：…` |
+| GET | `/api/firmware/components` | 固件烧录、烧录台 | → `{components: 部件名[], usage: {部件: 引用数}}`。固件部件名单（固件页「部件管理」维护，存 settings）与各部件在固件仓里被多少个版本引用；登记/筛选/烧录台分组的下拉数据源 | 401 / 403 |
+| POST | `/api/firmware/components` | 固件烧录 | `{name(≤64)}` → 201 `{ok, message, components}`。追加部件到名单末尾（名字按 trim 后入库）；`通用` 是未指定部件的展示口径，不能作为部件名 | 409 部件已存在；422 名称为空 / `通用` 保留字 |
+| PUT | `/api/firmware/components/{name}` | 固件烧录 | `{name: 新名(≤64)}` → `{ok, message, components}`。部件改名：固件仓里引用该部件的版本条目一并更新（消息里说明改了几条） | 404 部件不存在；409 新名已存在；422 名称为空 / `通用` 保留字 |
+| DELETE | `/api/firmware/components/{name}` | 固件烧录 | → `{ok, message, components}`。从名单删除部件；仍有固件版本登记在该部件下时拒绝，先修改这些固件的部件或删除固件 | 409 `正被 N 个固件版本使用`；404 部件不存在 |
 | GET | `/api/flashers` | 固件烧录、烧录台 | → `[{name, description, driver_available}]`（simulator / esptool / pyocd / forge_writer / flashmagic / cc2530 / jlink / external_tool） | 401 / 403 |
 | GET | `/api/flasher/profiles` | 固件烧录、烧录台、流程编排 | → `{default: 通道名, profiles: [{name, backend, config}]}`（烧录通道：流程 flash 动作按名字选用；**通道不保存串口**，串口在烧录台每行或流程动作的 `serialport` 里运行时指定；旧配置里的 `serialport`/`port` 仍兼容） | 401 / 403 |
 | PUT | `/api/flasher/profiles` | 固件烧录、烧录台 | `{default, profiles: [{name(≤40), backend, config?}]}` → 同结构；整体保存，名字唯一、backend 必须在注册表内、default 必须在列表里；旧 `flasher` 键同步默认通道 | 422 `烧录通道配置…`（名字重复/后端不支持等） |
@@ -158,7 +167,9 @@
 | PUT | `/api/flasher/config` | 固件烧录 | `{backend, config?: 参数对象}` → `{backend, config}`；同步成通道配置的默认通道（兼容旧接口） | 422 `不支持的烧录后端：…` |
 | POST | `/api/flasher/test` | 固件烧录 | `{backend, config?}` → `{ok, message}`。用请求体里的参数探测，不保存 | 422 `不支持的烧录后端：…` |
 | GET | `/api/serial-ports` | 固件烧录、烧录台、通讯配置、手动控制 | → `[{device, description, hwid}]`（本机串口枚举，不连接） | 409 缺 pyserial |
-| POST | `/api/flash-jobs` | 烧录台 | `{items: [{profile? 或 backend?+config?, firmware, sn?, target?, product_model?}] (1–32), station?}` → 201 `任务[]`。烧录台批量提交：行内手动烧录传 `backend` + 本行 `config`（串口随任务保存在 `flash_jobs.config_json`，不会写进通道），按命名通道提交只传 `profile`；`product_model` 为产品主索引（烧录台行选产品随任务/追溯记录留痕，固件登记的产品与所选不一致时拒绝，通用固件放行）；每条任务独立执行，并行上限 = 设置 `flash_job_parallel`；提交前校验通道/固件/串口占用 | 409 `烧录通道…不存在` / `固件未登记` / `未选择串口` / `串口 … 正被 … 占用` / `同一批里被选了两次`；422 `固件 … 登记的产品是 … 与所选产品 … 不一致` |
+| GET | `/api/flash-bench` | 烧录台 | → `{rows: [{backend, param, product, firmware, sn, target, config, options}], row_job_ids: [(int\|null)], updated_at?}`。烧录台上次保存的工位、每行参数、任务级烧录选项与各工位绑定的任务 ID（程序重启/换浏览器/切页返回后自动恢复；从未保存过或旧版状态没有 `row_job_ids` 时为空数组） | 401 / 403 |
+| PUT | `/api/flash-bench` | 烧录台 | `{rows: [{backend, param, product, firmware, sn, target, config?, options?}] (≤64), row_job_ids?: [(int\|null)] (≤64)}` → 同结构 + `updated_at`。整体保存烧录台工作台状态（已选工位、连接/固件/SN/槽位、该行已保存的烧录参数、任务级烧录选项与工位当前绑定的任务）；参数（含 timeout_ms 等）原样保存、原样下发，单终端一份 | 422 `烧录台状态过大…`（超过 64KB） |
+| POST | `/api/flash-jobs` | 烧录台 | `{items: [{profile? 或 backend?+config?, firmware, sn?, target?, product_model?, options?}] (1–32), station?}` → 201 `任务[]`。烧录台批量提交：行内手动烧录传 `backend` + 本行 `config`（串口随任务保存在 `flash_jobs.config_json`，不会写进通道），按命名通道提交只传 `profile`；`product_model` 为产品主索引（烧录台行选产品随任务/追溯记录留痕，固件登记的产品与所选不一致时拒绝，通用固件放行）；`options` 为任务级烧录选项（见下方「烧录任务」，不传走默认），随任务存 `flash_jobs.options_json` 并在执行时与后端默认合并；每条任务独立执行，并行上限 = 设置 `flash_job_parallel`；提交前校验通道/固件/串口占用 | 409 `烧录通道…不存在` / `固件未登记` / `未选择串口` / `串口 … 正被 … 占用` / `同一批里被选了两次`；422 `固件 … 登记的产品是 … 与所选产品 … 不一致` |
 | GET | `/api/flash-jobs/active` | 烧录台 | → `任务[]`（QUEUED/RUNNING，烧录台轮询进度） | 401 / 403 |
 | GET | `/api/flash-jobs` | 烧录台 | 查询参数 `limit`（默认 50，≤200）→ 最近结束的 `任务[]`（含失败与取消） | 401 / 403 |
 | POST | `/api/flash-jobs/{job_id}/cancel` | 烧录台 | → `任务`。只能取消还在排队的任务（RUNNING 不支持中断，防半砖） | 409 `任务 #… 已在执行…` / `不存在` |
@@ -172,14 +183,14 @@
 
 **固件**：`{id, name, version, active?, product_model, component?, description, size, sha256, stored_name?, registered_at, start_address?, end_address?}`（校验接口的返回里另带 `path`）。`id` 是版本条目标识：烧录任务提交即钉住 ID，登记新版本/切换当前版本不影响已提交任务。
 
-**烧录任务**：`{id, profile, backend, firmware_name, firmware_id, firmware_version, firmware_sha256, sn, target, station, operator, status(QUEUED/RUNNING/OK/FAIL/CANCELLED), progress(0–100), message, details, created_at, updated_at, finished_at}`。提交时把选中的固件版本钉成 `firmware_id`：执行按 ID 解析（老任务为空按名称回退），排队期间登记新版本/切换当前版本不偷换这一单要烧的内容。完成的任务（含失败）同步写一条 `flash_records`（`run_id` 为空、`item_path` 为 `flash-job:<id>`），报告中心按 SN 可追溯。
+**烧录任务**：`{id, profile, backend, firmware_name, firmware_id, firmware_version, firmware_sha256, sn, target, station, operator, status(QUEUED/RUNNING/OK/FAIL/CANCELLED), progress(0–100), message, details, options, created_at, updated_at, finished_at}`。`options` 为任务级烧录选项 `{erase, verify, reset, timeout_ms?}`（布尔项缺省按 true；`timeout_ms` 缺省/非正数不生效，由后端配置或按固件大小估算；保存时与默认值合并，原样随任务下发）。提交时把选中的固件版本钉成 `firmware_id`：执行按 ID 解析（老任务为空按名称回退），排队期间登记新版本/切换当前版本不偷换这一单要烧的内容。完成的任务（含失败）同步写一条 `flash_records`（`run_id` 为空、`item_path` 为 `flash-job:<id>`），报告中心按 SN 可追溯。
 
 ## 8. 系统设置与 MES
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/settings` | 登录即可 | → 设置对象（12 个字段，见下） | 401 |
-| PUT | `/api/settings` | 管理员 | 设置对象里**要改的字段**（支持部分更新）→ 更新后的设置对象。`station_id` / `operator` / `sn_pattern` 必填项 strip 后不能为空（纯空白按 422 拒收） | 422 取值越界 / `终端工位不能为空` 等 / `SN 正则表达式无效：…` / 正则有灾难性回溯风险 |
+| GET | `/api/settings` | 登录即可 | → 设置对象（17 个字段，见下） | 401 |
+| PUT | `/api/settings` | 管理员 | 设置对象里**要改的字段**（支持部分更新，可写 15 个；`firmware_components` 走固件部件接口、`auth_secret`/内部态不开放）→ 更新后的设置对象。`station_id` / `operator` / `sn_pattern` 必填项 strip 后不能为空（纯空白按 422 拒收） | 422 取值越界 / `终端工位不能为空` 等 / `SN 正则表达式无效：…` / 正则有灾难性回溯风险 |
 | GET | `/api/mes/config` | MES 集成 | → `{endpoint, method, timeout_seconds, headers, idempotency_header, payload_mode, payload_mapping, repeat_test_guard: {enabled}, master_data: {mode, simulator_enabled, products: {url, method, headers, items_path, field_map, enabled}, stations: {…}}}` | 401 / 403 |
 | PUT | `/api/mes/config` | MES 集成 | `{config: 同上结构}` → 保存后的配置 + `purged_simulator`（关闭模拟数据时清掉的模拟同步行条数，未清理为 0）。`master_data.simulator_enabled`（默认 true）关闭后模拟器不能同步，保存时自动清掉模拟器同步来的产品/工站行（本地行与 HTTP 同步行不动）；`repeat_test_guard.enabled`（默认 true）关闭后扫码 / 开始测试不再拦「已合格」与复测次数上限（任何 SN 可用任意流程反复测试） | 422 地址 / 方法 / 超时 / 报文模式不合法 / `simulator_enabled 必须是布尔值` / `repeat_test_guard.enabled 必须是布尔值` |
 | GET | `/api/mes/preview` | MES 集成 | → `{event, idempotencyKey, data: 报告}`。用最新一份报告（没有就用内置示例）渲染，不发送 | — |
@@ -193,7 +204,7 @@
 | PUT | `/api/mes/stations/{code}` | MES 集成 | 只更新请求里带上的字段（同产品） | 404；422 同产品 |
 | DELETE | `/api/mes/stations/{code}` | MES 集成 | → `{message}` | 404；409 同产品 |
 
-**设置对象**：`station_id`（终端工位）、`operator`（默认操作员）、`sn_pattern`（SN 正则）、`auto_upload`（报告完成后自动上传 MES）、`max_retests`（失败复测上限 0~20）、`auto_start`（扫码即测）、`aging_keep_days`（老化“通过”轮次保留天数，0 = 不清理）、`auto_backup`、`backup_interval_hours`（1~720）、`backup_keep`（1~100）、`audit_keep_days`（操作日志保留天数）、`max_parallel_tests`（最大并行测试数 1~32，默认 8：全部工位同时 RUNNING 的运行总数上限）。
+**设置对象**：`station_id`（终端工位）、`operator`（默认操作员）、`sn_pattern`（SN 正则）、`auto_upload`（报告完成后自动上传 MES）、`report_save_dir`（测试报告本地归档目录：每次正式测试结束自动把报告存成 PDF 文件，合格与不合格都保存，按「产品型号_SN_测试结束时间」命名、分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭）、`max_retests`（失败复测上限 0~20）、`auto_start`（扫码即测）、`max_parallel_tests`（最大并行测试数 1~32，默认 8：全部工位同时 RUNNING 的运行总数上限）、`flash_job_parallel`（烧录台并行数 1~16，默认 4：同时执行的手动烧录任务上限）、`flash_stall_timeout_s`（烧录卡死判定秒数 30~3600，默认 180：连续无进度回调判失败）、`update_auto_check`（在线更新后台自动检查新版本，默认开）、`firmware_components`（固件部件名单，走 `/api/firmware/components` 维护）、`aging_keep_days`（老化“通过”轮次保留天数，0 = 不清理）、`auto_backup`、`backup_interval_hours`（1~720）、`backup_keep`（1~100）、`audit_keep_days`（操作日志保留天数）。烧录台工作台另有内部键 `flash_bench_state`，不在本接口返回里。
 
 **产品** `{code, name, spec, source: "mes"|"local", enabled, synced_at, updated_at}`；**工站** `{code, name, line, station_type, source, enabled, synced_at, updated_at}`。`source` 是数据来源：`mes` = HTTP 同步来的（只能改启停用），`local` = 本地维护的（前端显示为「MES」「本地」）。
 
@@ -202,12 +213,13 @@
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
 | POST | `/api/test-runs/scan` | 生产测试（正式测试的预检；“流程编排”权限不能借它跑正式测试） | `{sn(≤128), script_id, station?}` → `{sn, product_model, can_start, report, active_run_id, attempt, max_attempts, message}`。`station` 是执行台选的工站，不传用终端工位。不写运行记录。**合格与复测按「SN + 流程」判定**：`report` 只带本流程最近一份报告（给“查看已有报告”用），`attempt` / `max_attempts` 也只数本流程；MES 配置关掉 `repeat_test_guard` 时这两条不拦截，`max_attempts` 返回 0（表示不限） | 404 流程不存在或已停用；422 `SN 格式不符合规则：…`；500 SN 规则本身配置错了，或规则有回溯风险（只有升级前保存的规则才会走到这里，提示去系统设置里简化）。SN 已绑定别的产品型号时 `can_start: false`，`message` 说明已绑型号（绑定只在首次扫码建立，不会被改写） |
-| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), debug?: {mode?: "breakpoint"\|"only"\|"from", breakpoints?: [节点ID], target?: 节点ID}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。`debug.mode` 省略时是 `breakpoint`（从头执行、按断点暂停）；`only` 只执行 `target` 一个测试项；`from` 跳过 `target` 之前的测试项、从它开始执行到结束（`only`/`from` 必须带 `target`，且目标必须在流程里）。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）；422 `debug.mode 只能是 breakpoint / only / from` / `只执行/从选中步骤执行时必须指定 debug.target（测试节点 ID）` / `调试目标测试项 X 不在流程里`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 在本流程已测试合格…` / `该 SN 在本流程复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
+| POST | `/api/test-runs` | 正式测试需要生产测试；带 `debug` 时必须流程编排 | `{sn, script_id, station?, operator?(兼容保留，实际取登录用户), ask_on_fail?, debug?: {mode?: "breakpoint"\|"only"\|"from", breakpoints?: [节点ID], target?: 节点ID, step_unit?: "item"\|"action", action_breakpoints?: ["节点ID#动作序号"]}}` → **201** `运行详情`（状态 RUNNING）。创建后立即返回，之后轮询运行详情。`debug.mode` 省略时是 `breakpoint`（从头执行、按断点暂停）；`only` 只执行 `target` 一个测试项；`from` 跳过 `target` 之前的测试项、从它开始执行到结束（`only`/`from` 必须带 `target`，且目标必须在流程里）。`debug.step_unit` 是「单步」的初始粒度：省略 / `item` 按测试项，`action` 按动作（`only`/`from` 以 `action` 启动才有暂停点：先停在目标测试项前，逐动作执行；不带动作为 `item` 时执行完自动结束）；`debug.action_breakpoints` 是动作断点（写成 `节点ID#动作序号`，序号从 0 起、与该测试项 `actions` 的下标一致；仅 `breakpoint` 模式可用），「继续」运行到这些动作前暂停。`ask_on_fail: true`（生产执行台发起时默认带）：未勾 `retry_ask` 且 `on_fail=stop` 的测试项失败、后面还有测试项时弹 `continue_ask` 询问是否继续后续测试；调试运行忽略该字段。**多工位并行**：不同工位的运行同时在跑（上限见工位策略 `max_parallel_tests`），同一工位同时仍只有一台 | 404；422 `请先扫描并绑定 SN，再开始测试`（正式测试必须先扫码）；422 `debug.mode 只能是 breakpoint / only / from` / `只执行/从选中步骤执行时必须指定 debug.target（测试节点 ID）` / `调试目标测试项 X 不在流程里` / `debug.step_unit 只能是 item（按测试项）/ action（按动作）` / `动作断点 只在断点单步模式（debug.mode = breakpoint）下可用` / `动作断点 X 不合法：应写成 测试节点ID#动作序号，且测试项要在流程里` / `动作断点 X 超出该测试项的动作数量（共 N 个，序号从 0 起）`；403 `单步调试需要流程编排功能权限`；403 `正式测试需要生产测试功能权限`；409 `该 SN 在本流程已测试合格…` / `该 SN 在本流程复测次数已用完…` / `该 SN 已绑定产品型号 X，与当前流程的产品 Y 不一致…` / `当前工位有测试正在执行` / `当前工位有单步调试尚未结束（SN …）…` / `该 SN 正在其他工位（X）测试中…` / `已达最大并行测试数（N/M）…` / `已有调试运行在进行（SN …）…` / `该流程绑定工站 X，与所选测试工站 Y 不一致…` / `无法开始测试：…正被…占用` |
 | GET | `/api/test-runs/active` | 生产测试或流程编排 | → `运行详情[]`（**列表**，全部工位的活动正式运行，按开始时间倒序）。多工位并行时一台电脑只取自己工位的那条，**调试运行不在内** | — |
 | GET | `/api/test-runs/debug-active` | 流程编排 | → 未结束的调试运行详情，或 `null`。流程编排页刷新后找回调试窗口用 | 401 / 403 |
-| GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次 | 404 运行不存在 |
-| POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"stop"}` → `运行详情`。只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行。例外：运行正停在人工确认 / 人工输入弹窗上（不在断点上）时，`stop` 同样受理；`only`/`from` 直接执行模式没有暂停点，`stop` 随时受理（当前测试项跑完后退出）。均按“操作员终止测试”收尾 | 403；409 `该运行当前未处于调试暂停状态`（没暂停、已结束、上一条还没被执行；直接执行模式除 stop 外） |
-| POST | `/api/test-runs/{run_id}/interaction` | 生产测试或流程编排（弹窗等谁，谁就能确认；产线操作工不需要流程编排权限） | `{interaction_id, action: "confirm"\|"input"\|"abort", value?}` → `运行详情`。受理员工在人工确认 / 人工输入弹窗上的操作：`confirm` 确认继续；`input` 提交数值（`value` 必须是 JSON 数字，整数保持整数；按流程里配置的最小 / 最大值校验）；`abort` 终止整次测试。**返回 200 的操作一定会被执行**（与调试命令同一套防丢规则）；并行分支里一处 `abort`，这次运行其余的弹窗一并终止 | 404 运行不存在；409 `该交互不存在或已被处理`（交互 ID 不属于这次运行、已被处理、已超时、上一条还没被执行）/ `该交互已受理，请等待执行`；422 `请输入数字` / `输入值不能小于 X` / `输入值不能大于 X` / `操作类型与弹窗不符`（弹窗继续等，改了重提） |
+| GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次。调试运行详情里的 `debug.actions`（当前测试项的动作列表，属于流程内容）只带给有「流程编排」权限的调用方，其余账号为空列表 | 404 运行不存在 |
+| POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"step_action"\|"stop"}` → `运行详情`。`continue` 继续到下一个断点（测试项断点或动作断点）或结束；`step` 执行下一个测试项（整项跑完）后暂停；`step_action` 只执行下一个动作后暂停（单步粒度切到按动作，`step` 切回按测试项）；`stop` 中止调试。前三条只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行。`stop` 运行中随时受理：立即生效（不等当前测试项跑完），已受理、执行线程还在收尾时再点幂等受理（状态里 `aborting: true`）。以 `step_unit: "action"` 启动的 `only`/`from` 同样有暂停点；没勾逐动作暂停的 `only`/`from` 没有暂停点，只受理 `stop`。调试中止按「调试已手动中止」收尾，调试运行不生成报告 | 403；409 `该调试运行当前不受理命令（已结束、已中止或命令交接中）`（没暂停、已结束、上一条还没被执行） |
+| POST | `/api/test-runs/{run_id}/stop` | 生产测试或流程编排 | → `运行详情`。操作员手动停止一次执行中的测试（生产执行台「停止测试」按钮，设备动作异常时用）：与人工弹窗上的「终止测试」同一套终止机制——置终止标记并唤醒待处理弹窗，正在执行的设备动作返回（或超时）后运行按“人为终止”落库，整体判 FAIL 并照常生成报告（占一次复测次数）。已受理、执行线程还在收尾时再点幂等受理（运行详情 `aborting: true` 表示终止已受理还没收尾完） | 404 运行不存在；409 `单步调试请在流程编排页里中止` / `该测试已结束，无需停止` |
+| POST | `/api/test-runs/{run_id}/interaction` | 生产测试或流程编排（弹窗等谁，谁就能确认；产线操作工不需要流程编排权限） | `{interaction_id, action: "confirm"\|"input"\|"camera_view"\|"abort"\|"retry"\|"skip"\|"retry_ask"\|"continue", value?}` → `运行详情`。受理员工在人工确认 / 人工输入 / 失败询问弹窗上的操作：`confirm` / `camera_view` 确认继续；`input` 提交数值（`value` 必须是 JSON 数字，整数保持整数；按流程里配置的最小 / 最大值校验；是 / 否 按钮弹窗点「是」/「否」即提交 `1` / `0`）；`retry` 重新测试此测试项；`retry_ask` / `skip` / `continue` 用于失败询问弹窗（重测 / 按失败策略 / 本项失败后继续后续测试）；`abort` 终止整次测试。**返回 200 的操作一定会被执行**（与调试命令同一套防丢规则）；并行分支里一处 `abort`，这次运行其余的弹窗一并终止 | 404 运行不存在；409 `该交互不存在或已被处理`（交互 ID 不属于这次运行、已被处理、已超时、上一条还没被执行）/ `该交互已受理，请等待执行`；422 `请输入数字` / `输入值不能小于 X` / `输入值不能大于 X` / `操作类型与弹窗不符`（弹窗继续等，改了重提） |
 
 **运行详情**：
 
@@ -221,6 +233,7 @@
   report_id, report_no,  // 调试运行为空
   mes_status,            // PENDING / SUCCESS / FAILED …
   debug_run,             // 是否调试运行
+  aborting,              // 终止已受理、还没落库收尾（「停止测试」点过、当前动作还没返回）；非终止中为 false
   debug,                 // 调试状态，见下；非调试运行为 null
   interactions,          // 待处理的人工交互弹窗，见下；没有待处理的为 []
   items: [{item_id, node_id, path, iteration, name, sequence, status, skipped, expected, actual,
@@ -236,9 +249,9 @@
 
 **测试项状态**：`PENDING` / `RUNNING` / `PASS` / `FAIL` / `SKIP`。`SKIP` 表示流程里把该项设为 `disabled: true`：没有执行、不计入合格判定（`skipped: true`，`attempts=0`、`duration_ms=0`，`message` 为「已屏蔽（流程设置）」）。
 
-**调试状态** `{paused, paused_at, mode: "step"|"continue", start_mode: "breakpoint"|"only"|"from", target, target_done, breakpoints: [步骤ID], variables, prints: [{label, value, attempt, step}], finished}`。`start_mode` 是执行范围（`breakpoint` 断点单步 / `only` 只执行选中步骤 / `from` 从选中步骤开始）；`target` 是 `only`/`from` 的目标测试节点 ID，`target_done` 表示目标是否真的执行到（`from` 可能被前置条件跳过，此时运行 `error` 会说明）。`variables` 暂停时是即将执行的那个测试项**执行前**的变量，执行完立刻刷新为执行后的值；调试结束后仍返回最终状态（`finished: true`）。`only`/`from` 不暂停，没有单步/继续命令；被跳过的 v1 测试项保持 `PENDING`，`message` 为「未执行（调试：…）」。
+**调试状态** `{paused, paused_at, paused_action, mode: "step"|"continue", step_unit: "item"|"action", start_mode: "breakpoint"|"only"|"from", target, target_done, pausable, breakpoints: [步骤ID], action_breakpoints: ["节点ID#动作序号"], variables, prints: [{label, value, attempt, step}], actions_at, actions: [动作], action_results: {动作序号: 文本}, aborting, finished}`。`start_mode` 是执行范围（`breakpoint` 断点单步 / `only` 只执行选中步骤 / `from` 从选中步骤开始）；`target` 是 `only`/`from` 的目标测试节点 ID，`target_done` 表示目标是否真的执行到（`from` 可能被前置条件跳过，此时运行 `error` 会说明）。`paused_at` 是暂停位置（测试节点 ID）；`paused_action` 是暂停在测试项的哪个动作前（动作序号从 0 起），`null` 表示停在测试项边界——也就是第 1 个动作之前。`mode` 为 `step`（单步模式：每个粒度单位都停）或 `continue`（只停在断点）；`step_unit` 是「单步」的粒度：`item` 按测试项、`action` 按动作，由最近一次 `step` / `step_action` 决定（开始调试时取 `debug.step_unit`）。`pausable` 表示这次调试有没有暂停点：断点模式恒为 `true`；`only`/`from` 默认 `false`（执行完自动结束，没有单步 / 继续命令），以 `step_unit: "action"` 启动时为 `true`。`breakpoints` / `action_breakpoints` 是测试项断点与动作断点。`actions_at` / `actions` 是最近进入的测试项节点 ID 与它的动作列表（取自调试运行的流程版本，不是编辑中的草稿），`actions` 只带给有「流程编排」权限的调用方，其余账号为 `[]`；`action_results` 是暂停所在的那次尝试里已执行动作的结果摘要（如 `{"0": "1"}`：有产出变量的动作取变量值，设备收发 / 操作取最近一次设备结果 `last_response`，等待 / 下发 / 断言 / 人工确认给出「已等待 N ms」这类说明；重试或换测试项后清空）。`variables` 暂停时是即将执行的那个测试项 / 动作**执行前**的变量，每个动作、每个测试项执行完立刻刷新为执行后的值；调试暂停的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。调试结束后仍返回最终状态（`finished: true`）。被跳过的 v1 测试项保持 `PENDING`，`message` 为「未执行（调试：…）」。
 
-**人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作）`interactions: [{id, run_id, kind: "confirm"|"input"|"retry_ask", message, item_path, unit, min, max, timeout_ms, created_at, diagnostics?}]`。`diagnostics` 可选：当前测试项的通讯项是 Carvera 协议时带上设备诊断快照 `{status, diag, updated_at, error?}`（`status` 为 `?` 状态查询的解析结果、`diag` 为 `diagnose` 的解析结果，等待弹窗期间每秒刷新；`error` 是读取失败的说明，只用于弹窗提示，不拦截流程）；其它协议不带该字段。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试（人工确认/输入弹窗）`，后面的项为 `操作员终止测试，本项未执行`。含这两个动作的流程不能用于老化（无人值守，通道会一直等）。
+**人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作，以及测试项失败询问弹窗）`interactions: [{id, run_id, kind: "confirm"|"input"|"camera_view"|"retry_ask"|"continue_ask", message, item_path, on_fail?, unit, min, max, input_mode?, timeout_ms, created_at, diagnostics?, diagnostics_params?}]`。`retry_ask` = 测试项勾了「失败后询问是否重测」；`continue_ask` = 运行带 `ask_on_fail: true`、测试项 `on_fail=stop` 且后面还有测试项，失败后询问是否继续后续测试；失败询问弹窗带 `on_fail: "stop"|"continue"` 供前端显示按钮文案。`diagnostics` 可选：仅当测试项勾选了 `diagnostic_params` 且当前测试项的通讯项是 Carvera 协议时带上设备诊断快照 `{status, diag, updated_at, error?}`（`status` 为 `?` 状态查询的解析结果、`diag` 为 `diagnose` 的解析结果，等待弹窗期间每秒刷新；`error` 是读取失败的说明，只用于弹窗提示，不拦截流程）；未勾选诊断参数或其它协议不带该字段（也不查询设备诊断）。`diagnostics_params` 可选：测试项编辑时勾选的诊断参数 key 列表（如 `["monitor:estop", "info:rssi"]`，对应 `control:`/`monitor:`/`info:` 分组；勾选整个设备诊断状态或整个分组时展开为该范围内的全部 key）；未配置时不带该字段，弹窗不显示设备诊断区。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。`input` 弹窗另带 `input_mode`：流程里显式配置的弹窗形式（`"yes_no"` 是 / 否 按钮 / `"number"` 数值输入框），没配置为 `null`，由前端按范围、单位、提示文字自动判断（规则见[控制流说明](CONTROL_FLOW.md)）；是 / 否 按钮提交的就是 `action: "input"` 加 `value: 1`（是）/ `0`（否）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。失败询问弹窗的 `continue` 动作让本项记 FAIL、后续测试项照常执行（覆盖本项 `on_fail=stop`，整体运行仍判 FAIL）；`skip` 按本项 `on_fail` 处理；`retry_ask` 整项从头重跑。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试`，后面的项为 `操作员终止测试，本项未执行`。含 `confirm` / `input` 动作或 `retry_ask` 的流程不能用于老化（无人值守，通道会一直等）。
 
 **扫码预检的判定顺序**（`message` 按先命中的那条给出）：本流程已有合格报告 → 本流程复测次数用完 → 本工位有正式测试在跑（`active_run_id` 是它，执行台据此恢复）→ 本工位被暂停的单步调试占着（`active_run_id` 仍为 `null`，不交给执行台）→ 该 SN 正在其他工位测试中 → 流程要用的串口 / 设备被占用 → 全部工位 RUNNING 总数达到并行上限（`max_parallel_tests`）→ 上次失败允许复测 → 可以开始。前两条按「SN + 流程」判定，MES 配置关掉 `repeat_test_guard` 时整体跳过（任何 SN 可用任意流程反复测试）。
 
@@ -257,7 +270,7 @@
 | DELETE | `/api/reports/{report_id}/purge` | 管理员 | → `{message}`。连同逐项结果一起删除，**不可恢复** | 404；409 `只能彻底删除回收站里的报告` |
 | POST | `/api/reports/empty-trash` | 管理员 | → `{message, count}`（删除份数） | — |
 
-**报告列表项** `{id, report_no, run_id, sn, product_model, station, operator, script_name, script_version, status, summary: {total, passed, failed, skipped?}, started_at, finished_at, duration_ms, mes_status, mes_uploaded}`。`total` 只统计参与判定的项（`passed + failed`），流程里屏蔽的测试项单独计入 `skipped`，不影响 `status`。
+**报告列表项** `{id, report_no, run_id, sn, product_model, station, operator, script_id, script_name, script_version, status, summary: {total, passed, failed, skipped?}, started_at, finished_at, duration_ms, mes_status, mes_uploaded}`。`total` 只统计参与判定的项（`passed + failed`），流程里屏蔽的测试项单独计入 `skipped`，不影响 `status`。
 
 **报告** `{schema_version, id, report_no, sn, run_id, product_model, station, operator, script: {id, name, version, definition…}, status, started_at, finished_at, duration_ms, summary, items: [测试项结果，同运行详情], controls, flash_records, mes_status, mes_uploaded…}`。屏蔽项在 `items` 里 `status: "SKIP"`、`skipped: true`、`message: "已屏蔽（流程设置）"`。每次测试各一份报告；复测时旧报告全部保留。
 
@@ -430,6 +443,11 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 | POST | `/api/hub/uplink/backfill` | 管理员 | `{days?(0~3650), limit?(1~20000，默认 5000)}` → 加入队列的数量等。把还没有云端确认标记的历史报告加入上报队列，可重复执行 | — |
 | GET | `/api/hub/uplink/errors` | 管理员 | `?limit=(≤500)` → `[上报失败记录]` | 401 / 403 |
 | DELETE | `/api/hub/uplink/errors/{error_id}` | 管理员 | → 忽略一条上报失败记录 | 404 |
+| GET | `/api/hub/backup` | 登录即可 | → `[{name, size, created_at(本地时间), auto, db_bytes, firmware_files}]`（新的在前）。仅厂内服务端。服务每天按设置自动备份（保留最近 7 份），恢复用启动器 `--hub --restore` | 401 |
+| POST | `/api/hub/backup` | 管理员 | → 201 备份对象。hub.db 在线备份 + 固件仓打成 zip，服务运行中即可 | 401 / 403；422 数据库还不存在等 |
+| GET | `/api/hub/backup/{name}/download` | 登录即可 | → zip 文件 | 404 `备份文件不存在` / 文件名不合法 |
+| DELETE | `/api/hub/backup/{name}` | 管理员 | → `{message}` | 404 |
+| POST | `/api/hub/maintenance/purge` | 管理员 | → `{cycles, logs, backup, errors: []}`。立即执行一轮维护：按看板设置的保留天数清理超期的老化通过轮次明细、清超期操作日志、按需自动备份（服务启动时与之后每 6 小时也自动跑一轮）。仅厂内服务端 | 401 / 403 |
 | GET | `/api/update` | 登录即可 | → `{version, platform, frozen, packages: [{id, platform, version, filename, size, sha256, notes, published_by, published_at}], installable: package\|null, github: {repo, proxy, has_token}}`。每个平台只留一份当前发布的包；`installable` 是本机平台上比自己新的那份（没有为 null） | 401 |
 | POST | `/api/update/upload` | 管理员 | `?name=(更新包文件名)&notes=`，请求体是包的原始字节 → 201 `{message, package}`。发布更新包（`testsystem-<版本>-<平台>.zip\|.tar.gz`）：校验命名规则、压缩包内容与文件名一致后按内容哈希入库，替换该平台旧包并清掉没人引用的旧文件；各终端下次检查更新时自动下载。厂商内服务端发布给终端；云端上传的包只给自己装 | 422 文件名不符合命名规则 / 压缩包内容与文件名不符 / 超过 2 GB / 包是空的；401 / 403 |
 | DELETE | `/api/update/{platform}` | 管理员 | → `{ok, package}`。撤销该平台的更新包：终端下次检查回到「已是最新」，已下载未安装的包留在终端上不动 | 404 该平台没有发布过更新包；401 / 403 |
@@ -552,6 +570,15 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
   --data-binary @流程表格.xlsx "http://127.0.0.1:8000/api/scripts/import-table"
 ```
 
+导出 v1 步骤式流程为 Excel（已保存流程或编辑器草稿）：
+
+```bash
+curl -s -b cookie.txt -o "流程.xlsx" "http://127.0.0.1:8000/api/scripts/12/export-table"
+curl -s -b cookie.txt -H "Content-Type: application/json" \
+  -d '{"definition": {"schema_version": 1, "name": "导出测试", "product_model": "PM-1", "steps": [...]}}' \
+  "http://127.0.0.1:8000/api/scripts/export-table"
+```
+
 ## 15. 0.3.0 的改动（相对提交 `f9a15cb`）
 
 0.3.0 相对上一次有变更记录的提交 `f9a15cb`（2026-12-04）新增了 39 个接口，另有 8 组已有接口的行为有变化。来历和升级注意事项见[变更记录](CHANGELOG.md)，这里只列接口层面的对照，方便对接时逐条核对。
@@ -633,48 +660,90 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 
 **没有新增数据表**，`aging_channels` 补了 `script_id` / `script_name` / `script_version` / `flow_json` 四列（服务启动时自动补，不需要手工迁移）。
 
-## 25. 0.12.0 的改动（相对提交 `87def15`）
+## 18. 0.6.0 的改动（相对提交 `2db834f`）
 
-0.12.0 相对 0.11.0（tag 提交 `87def15`，2026-12-16）的主要变化：固件仓版本化（内容寻址 + 多版本 + 激活回滚）、设备操控三合一页（新「机器配置」标签）、人工弹窗带上设备诊断快照（`interactions[].diagnostics`）、测试项失败重测询问与人工弹窗重测、动作级屏蔽、蓝牙配网动作、Carvera 全指令异步结果行与忙态处理。字段与错误码以对应章节的表格为准。
+0.6.0 相对 0.5.0 变更记录定稿的提交 `2db834f`（2026-12-07）没有新增接口，3 组已有接口的行为有变化。来历和升级注意事项见[变更记录](CHANGELOG.md)，这里只列接口层面的对照，方便对接时逐条核对。
 
-**新增接口**
-
-| 模块 | 接口 |
-| --- | --- |
-| 固件 | `POST /api/firmware/{entry_id}/activate`（把一个历史版本设回当前版本 / 回滚；流程与烧录台里没钉版本的引用从此烧这一版）。404 `固件未登记：…` |
-
-**有变化的接口**
+**行为有变化的已有接口**
 
 | 接口 | 变化 |
 | --- | --- |
-| `GET /api/firmware` | 同名固件的**全部版本**各一条，`active: true` 是当前版本；固件以文件名为身份做版本管理（同名重新登记 = 新增版本条目，旧版本与文件保留） |
-| `POST /api/firmware`、`POST /api/firmware/upload` | 新增 `component`、`set_active`（默认 true）；内容寻址存 `blobs/<sha256><扩展名>`；**同名同版本号唯一**：被另一份内容占用时拒绝登记（422 `版本号已存在：…`；Hub 409 回滚不留变更日志） |
-| `POST /api/firmware/{name}/verify` | 参数可为固件名（校验**当前版本**）、条目 ID 或 `名称@版本`（校验钉住的版本） |
-| `DELETE /api/firmware/{name}` | 按条目 ID 或 `名称@版本` 删**单个版本**；按裸固件名删该固件名的**全部版本**；删当前版本且还有剩余时当前版本自动移到剩余最新一版；返回多 `removed[]`；引用检查覆盖钉住被删版本与排队 / 执行中任务 |
-| `POST /api/v1/ingest/flash` | 新增 `job`（单个任务对象，终端上行口径；`jobs` 数组仍兼容并存）；非法元素 / 字段类型 422 并带字段名（修复 Hub 原先静默丢弃 `jobs` 数组） |
-| `GET /api/test-runs/{run_id}`（运行详情） | `interactions[]` 新增可选 `diagnostics`（当前测试项通讯项为 Carvera 协议时带 `{status, diag, updated_at, error?}`，弹窗等待期间每秒刷新；读取失败只用于弹窗提示、不拦截流程）；`interactions[].kind` 增加 `retry_ask`（测试项失败后的重测询问弹窗） |
+| `PUT /api/mes/config` | `master_data` 新增 `simulator_enabled`（布尔，默认 true，非布尔 422）；关闭时保存会顺带清掉模拟器同步来的主数据行，响应在配置对象上追加 `purged_simulator`（本次清理条数，未清理为 0） |
+| `GET /api/mes/products`、`GET /api/mes/stations` | 响应新增 `simulator_enabled`（当前模拟数据开关状态） |
+| `POST /api/mes/sync` | 模拟数据关闭且数据来源为模拟器时返回 422 `模拟数据已关闭，无法从模拟器同步…`（以前模拟器模式总是可同步） |
 
-**流程与数据**
+**没有新增数据表**，`mes_products` / `mes_stations` 补了 `sync_mode` 列（服务启动时自动补，不需要手工迁移）。
+## 19. 0.7.0 的改动（相对提交 `1fc8af6`）
 
-- 流程动作新增 `"disabled": true`（动作级屏蔽：执行时跳过、不占测试项时限与通讯）；测试项新增 `"retry_ask": true`（失败弹窗询问是否重测，老化流程禁用）；新动作 `ble_provision`（蓝牙 BluFi 配网：SSID / 密码 / 设备名 / MAC 支持 `${变量}`，自带蓝牙链路不占通讯项）。
-- 数据迁移（启动自动，无需手工）：终端库 `flash_jobs` 补 `firmware_id` 列；Hub 库结构 v5→v6（`firmware` 表主键改为 `id`、加 `active`，同名多版本并存）；固件仓文件迁入内容寻址 `blobs/<sha256><扩展名>`，老 `firmware.json` 条目自动补 `stored_name` / `active`。
-- 设备操控页：`/manual`、`/diagnostics` 旧路径重定向到 `/device?tab=…`。
+0.7.0 相对 0.6.0（合并提交 `1fc8af6`，2026-12-08）新增 5 组接口、改动 2 组已有接口，另有烧录后端目录与权限模型扩容。来历和升级注意事项见[变更记录](CHANGELOG.md)。
 
-## 24. 0.11.0 的改动（相对提交 `3fafd90`）
+**新增接口**（每组接口的字段、权限与错误码以第 4 / 7 节的表格为准，这里只列清单）
 
-0.11.0 相对 0.10.0（tag 提交 `3fafd90`，2026-12-13）的变化很小：烧录记录删除的两个新接口、全站密码输入框的「显示密码」切换（纯前端）、数据同步页开关的可视化（纯前端）。字段与错误码以第 7 节的表格为准。
+- 烧录通道：`GET|PUT /api/flasher/profiles`（读取放宽给烧录台与流程编排；保存同步旧 `flasher` 键）
+- 本机串口：`GET /api/serial-ports`（烧录通道 / 通讯配置 / 手动控制的串口下拉）
+- 烧录台任务：`POST /api/flash-jobs`（批量提交）、`GET /api/flash-jobs/active`（轮询进度）、`GET /api/flash-jobs`（历史）、`POST /api/flash-jobs/{job_id}/cancel`（只取消排队中的）
+- 流程：`POST /api/scripts/{script_id}/disable`（停用，原 `DELETE` 的语义拆分）、`DELETE /api/firmware/{name}`（删除固件，被启用流程引用时 409）
 
-**新增接口**
+**行为有变化的已有接口**
 
-| 接口 | 说明 |
+| 接口 | 变化 |
 | --- | --- |
-| `DELETE /api/flash-records/{record_id}` | 删除一条烧录记录（烧录台追溯页单条删除）；只删终端本地，已同步到主服务端的副本保留；记录引用的工具日志文件一并清理。404 记录不存在 |
-| `DELETE /api/flash-records` | 按筛选条件批量删除（`sn`/`product`/`ok`/`date_from`/`date_to`），**不带筛选 = 删除全部**（页面二次确认）；口径同上。422 日期或结果筛选值无效 |
+| `DELETE /api/scripts/{script_id}` | 语义从“停用”改为“**删除**”：从流程库移除（`deleted_at` 标记），列表不再返回；被进行中的老化任务引用时 409。停用改调 `POST /api/scripts/{script_id}/disable` |
+| `GET /api/scripts` | 已删除的流程不再出现在列表里 |
 
-**界面变化（接口不变）**
+**数据与依赖**
 
-- 全站密码与密钥输入框（登录、改密、账号管理、接入码 / 设备 token、站点 token、GitHub token）右侧新增「显示密码」眼睛按钮（新组件 `PasswordInput`）。
-- 数据同步页「启用同步 / 自动查找主服务端 / 校验 HTTPS 证书」补上可见的滑动开关（以前只有文字，看不出是开关）。
+- `scripts` 表补 `deleted_at` 列（服务启动自动迁移）；settings 表新增 `flasher_profiles`（旧 `flasher` 键自动迁移成 `default` 通道）与 `flasher_profiles` 相关的 `flash_job_parallel` 设置项。
+- 权限模型新增功能键 `flash`（烧录台），工程师默认功能包含；`/api/firmware`、`/api/flasher/profiles`、`/api/serial-ports` 的 GET 对 `flash` / `scripts` 放宽（见第 1.2 节表）。
+- hardware 可选依赖新增 `esptool>=4.7,<5` 与 `pyocd>=0.36,<1`。
+
+---
+
+## 20. 0.7.1 的改动（相对提交 `45a943a`）
+
+纯打包修复，接口无变化：`GET /api/flashers` 在 0.7.0 的 Windows 发布包里因 flashers 子包未被打进程序而 500（后端类型下拉为空的根因）；0.7.1 起 `flasher_catalog()` 对单个后端模块加载失败降级标记为不可用。详见[变更记录](CHANGELOG.md)。
+
+---
+
+## 21. 0.8.0 的改动（相对提交 `6c944a7`）
+
+0.8.0 相对 0.7.1（合并提交 `6c944a7`，2026-12-08）没有新增接口，主要是烧录域的字段与行为变化：CC2530 烧录后端、烧录通道与串口解耦、产品主索引贯穿固件/流程/老化/运行/报告。来历和升级注意事项见[变更记录](CHANGELOG.md)。
+
+**有变化的接口**（每组接口的字段、权限与错误码以第 7 / 8 节的表格为准，这里只列变化点）
+
+| 接口 | 变化 |
+| --- | --- |
+| `GET /api/flashers` | 后端目录新增 `cc2530`（TI SmartRF Flash Programmer，资源标识 `cc2530:local`，固件要求 Intel HEX） |
+| `GET / PUT /api/flasher/profiles` | **通道不再保存串口**：串口改在烧录台每行或流程 `flash` 动作的 `serialport` 运行时指定；旧配置里的 `serialport`/`port` 仍兼容（没有运行时指定时沿用） |
+| `POST /api/flash-jobs` | items 支持 `backend` + `config`（与 `profile` 二选一，完整参数随任务存 `flash_jobs.config_json`，不写回通道）；新增 `product_model`（产品主索引随任务/追溯留痕；固件登记的产品与所选不一致时 422，通用固件放行） |
+| `GET /api/flash-records` | 新增 `product` 筛选参数（产品型号精确，`-` = 通用/未指定）；item 新增产品字段 |
+| `POST /api/firmware/upload`、`GET /api/firmware` | 固件登记新增 `component` 部件字段（运控 / 主控 / 主轴电机 / 打刀电机 / 3D探针无线通讯模块），清单按产品与部件分组 |
+| `GET / POST /api/mes/stations` | 工站新增 `product_model`（所属产品，空 = 通用工站） |
+
+**数据与依赖**
+
+- `scripts` / `flash_jobs` / `flash_records` / `test_runs` 补 `product_model` 产品索引，`mes_stations` 补 `product_model`，固件索引新增 `component`——全部服务启动时自动迁移，不需要手工改库。
+- 打包发布包支持携带现网数据（`packaging/build.py --inject-data`，构建脚本能力，接口无变化）。
+
+## 22. 0.9.0 的改动（相对提交 `d728379`）
+
+0.9.0 相对 0.8.0（合并提交 `d728379`，2026-12-09）的主要变化：一个工站可以绑定多个流程、合格与复测按「SN + 流程」判定并可由 MES 配置整体关闭、MES 集成页与工站筛选、流程编排页重构（纯前端，接口不变）。来历与升级注意事项见[变更记录](CHANGELOG.md)。
+
+**有变化的接口**（字段、权限与错误码以第 4 / 9 / 11 节的表格为准，这里只列变化点）
+
+| 接口 | 变化 |
+| --- | --- |
+| `POST /api/scripts`、`PUT /api/scripts/{id}` | 测试项（v1 步骤 / v2 `test` 节点）新增可选 `disabled`（布尔，true = 屏蔽该项：执行时跳过、不参与判定；编译时把 false 规范化掉，非布尔 422）；**不再**因「同产品同工站已有启用流程」返回 409；`station_code` 只校验主数据存在且启用 |
+| `GET /api/test-runs/{id}`、报告接口 | 测试项新增 `skipped`；屏蔽项 `status` 为 `SKIP`。报告 `summary` 新增 `skipped`，`total` 改为只统计参与判定的项（`passed + failed`）；筛选字段不变 |
+| `POST /api/test-runs/scan` | 合格与复测判定按「SN + 流程」：`report` 只带本流程最近一份报告，`attempt` / `max_attempts` 只数本流程；MES 配置关闭 `repeat_test_guard` 时返回 `max_attempts: 0`（不限），`message` 说明限制已关闭 |
+| `POST /api/test-runs` | 事务内复检同样按「SN + 流程」；关闭 `repeat_test_guard` 时跳过「已合格」与次数上限（其余工位/资源/并行限制不变）。`debug` 新增 `mode` / `target`：`only` 只执行选中测试项、`from` 从选中测试项开始往后执行；省略 `mode` 仍是原来的断点单步。调试状态新增 `start_mode` / `target` / `target_done` |
+| `GET / PUT /api/mes/config` | 新增 `repeat_test_guard: {enabled}`（默认 `{enabled: true}`）；`enabled` 非布尔 422 |
+| `GET /api/reports`、`GET /api/reports/export.csv` 等 | 报告新增 `script_id`（所属流程）；筛选与分页字段不变 |
+
+**数据与迁移**
+
+- `reports` 新增 `script_id` 列：服务启动时自动补列，并从每份报告的 `report_json.script.id` 回填；同时建索引 `idx_reports_sn_script(sn, script_id)`。回填不到的老报告 `script_id` 为 `NULL`，不计入任何流程的合格/复测次数。
+- MES 配置 `repeat_test_guard` 缺省开启（与 0.8.0 行为一致），无需手工迁移。
 
 ## 23. 0.10.0 的改动（相对提交 `d9ef77c`）
 
@@ -713,88 +782,75 @@ curl -s -b cookie.txt -H "Content-Type: application/octet-stream" \
 - 终端库：`reports` 新增 `fail_names_json` 与覆盖索引 `idx_reports_deleted_finished`（启动自动补，老报告看板按需回填）。
 - 仓库新增 `src/data`（产线流程库、加工文件与固件仓）；CI 发版包自动注入这份数据（默认脱敏：账号与会话密钥不进包，首启重建 `admin / operator` 默认账号）。
 
-## 22. 0.9.0 的改动（相对提交 `d728379`）
+## 24. 0.11.0 的改动（相对提交 `3fafd90`）
 
-0.9.0 相对 0.8.0（合并提交 `d728379`，2026-12-09）的主要变化：一个工站可以绑定多个流程、合格与复测按「SN + 流程」判定并可由 MES 配置整体关闭、MES 集成页与工站筛选、流程编排页重构（纯前端，接口不变）。来历与升级注意事项见[变更记录](CHANGELOG.md)。
+0.11.0 相对 0.10.0（tag 提交 `3fafd90`，2026-12-13）的变化很小：烧录记录删除的两个新接口、全站密码输入框的「显示密码」切换（纯前端）、数据同步页开关的可视化（纯前端）。字段与错误码以第 7 节的表格为准。
 
-**有变化的接口**（字段、权限与错误码以第 4 / 9 / 11 节的表格为准，这里只列变化点）
+**新增接口**
+
+| 接口 | 说明 |
+| --- | --- |
+| `DELETE /api/flash-records/{record_id}` | 删除一条烧录记录（烧录台追溯页单条删除）；只删终端本地，已同步到主服务端的副本保留；记录引用的工具日志文件一并清理。404 记录不存在 |
+| `DELETE /api/flash-records` | 按筛选条件批量删除（`sn`/`product`/`ok`/`date_from`/`date_to`），**不带筛选 = 删除全部**（页面二次确认）；口径同上。422 日期或结果筛选值无效 |
+
+**界面变化（接口不变）**
+
+- 全站密码与密钥输入框（登录、改密、账号管理、接入码 / 设备 token、站点 token、GitHub token）右侧新增「显示密码」眼睛按钮（新组件 `PasswordInput`）。
+- 数据同步页「启用同步 / 自动查找主服务端 / 校验 HTTPS 证书」补上可见的滑动开关（以前只有文字，看不出是开关）。
+
+## 25. 0.12.0 的改动（相对提交 `87def15`）
+
+0.12.0 相对 0.11.0（tag 提交 `87def15`，2026-12-16）的主要变化：固件仓版本化（内容寻址 + 多版本 + 激活回滚）、设备操控三合一页（新「机器配置」标签）、人工弹窗带上设备诊断快照（`interactions[].diagnostics`）、测试项失败重测询问与人工弹窗重测、动作级屏蔽、蓝牙配网动作、Carvera 全指令异步结果行与忙态处理。字段与错误码以对应章节的表格为准。
+
+**新增接口**
+
+| 模块 | 接口 |
+| --- | --- |
+| 固件 | `POST /api/firmware/{entry_id}/activate`（把一个历史版本设回当前版本 / 回滚；流程与烧录台里没钉版本的引用从此烧这一版）。404 `固件未登记：…` |
+
+**有变化的接口**
 
 | 接口 | 变化 |
 | --- | --- |
-| `POST /api/scripts`、`PUT /api/scripts/{id}` | 测试项（v1 步骤 / v2 `test` 节点）新增可选 `disabled`（布尔，true = 屏蔽该项：执行时跳过、不参与判定；编译时把 false 规范化掉，非布尔 422）；**不再**因「同产品同工站已有启用流程」返回 409；`station_code` 只校验主数据存在且启用 |
-| `GET /api/test-runs/{id}`、报告接口 | 测试项新增 `skipped`；屏蔽项 `status` 为 `SKIP`。报告 `summary` 新增 `skipped`，`total` 改为只统计参与判定的项（`passed + failed`）；筛选字段不变 |
-| `POST /api/test-runs/scan` | 合格与复测判定按「SN + 流程」：`report` 只带本流程最近一份报告，`attempt` / `max_attempts` 只数本流程；MES 配置关闭 `repeat_test_guard` 时返回 `max_attempts: 0`（不限），`message` 说明限制已关闭 |
-| `POST /api/test-runs` | 事务内复检同样按「SN + 流程」；关闭 `repeat_test_guard` 时跳过「已合格」与次数上限（其余工位/资源/并行限制不变）。`debug` 新增 `mode` / `target`：`only` 只执行选中测试项、`from` 从选中测试项开始往后执行；省略 `mode` 仍是原来的断点单步。调试状态新增 `start_mode` / `target` / `target_done` |
-| `GET / PUT /api/mes/config` | 新增 `repeat_test_guard: {enabled}`（默认 `{enabled: true}`）；`enabled` 非布尔 422 |
-| `GET /api/reports`、`GET /api/reports/export.csv` 等 | 报告新增 `script_id`（所属流程）；筛选与分页字段不变 |
+| `GET /api/firmware` | 同名固件的**全部版本**各一条，`active: true` 是当前版本；固件以文件名为身份做版本管理（同名重新登记 = 新增版本条目，旧版本与文件保留） |
+| `POST /api/firmware`、`POST /api/firmware/upload` | 新增 `component`、`set_active`（默认 true）；内容寻址存 `blobs/<sha256><扩展名>`；**同名同版本号唯一**：被另一份内容占用时拒绝登记（422 `版本号已存在：…`；Hub 409 回滚不留变更日志） |
+| `POST /api/firmware/{name}/verify` | 参数可为固件名（校验**当前版本**）、条目 ID 或 `名称@版本`（校验钉住的版本） |
+| `DELETE /api/firmware/{name}` | 按条目 ID 或 `名称@版本` 删**单个版本**；按裸固件名删该固件名的**全部版本**；删当前版本且还有剩余时当前版本自动移到剩余最新一版；返回多 `removed[]`；引用检查覆盖钉住被删版本与排队 / 执行中任务 |
+| `POST /api/v1/ingest/flash` | 新增 `job`（单个任务对象，终端上行口径；`jobs` 数组仍兼容并存）；非法元素 / 字段类型 422 并带字段名（修复 Hub 原先静默丢弃 `jobs` 数组） |
+| `GET /api/test-runs/{run_id}`（运行详情） | `interactions[]` 新增可选 `diagnostics`（当前测试项通讯项为 Carvera 协议时带 `{status, diag, updated_at, error?}`，弹窗等待期间每秒刷新；读取失败只用于弹窗提示、不拦截流程）；`interactions[].kind` 增加 `retry_ask`（测试项失败后的重测询问弹窗） |
 
-**数据与迁移**
+**流程与数据**
 
-- `reports` 新增 `script_id` 列：服务启动时自动补列，并从每份报告的 `report_json.script.id` 回填；同时建索引 `idx_reports_sn_script(sn, script_id)`。回填不到的老报告 `script_id` 为 `NULL`，不计入任何流程的合格/复测次数。
-- MES 配置 `repeat_test_guard` 缺省开启（与 0.8.0 行为一致），无需手工迁移。
+- 流程动作新增 `"disabled": true`（动作级屏蔽：执行时跳过、不占测试项时限与通讯）；测试项新增 `"retry_ask": true`（失败弹窗询问是否重测，老化流程禁用）；新动作 `ble_provision`（蓝牙 BluFi 配网：SSID / 密码 / 设备名 / MAC 支持 `${变量}`，自带蓝牙链路不占通讯项）。
+- 数据迁移（启动自动，无需手工）：终端库 `flash_jobs` 补 `firmware_id` 列；Hub 库结构 v5→v6（`firmware` 表主键改为 `id`、加 `active`，同名多版本并存）；固件仓文件迁入内容寻址 `blobs/<sha256><扩展名>`，老 `firmware.json` 条目自动补 `stored_name` / `active`。
+- 设备操控页：`/manual`、`/diagnostics` 旧路径重定向到 `/device?tab=…`。
 
-## 21. 0.8.0 的改动（相对提交 `6c944a7`）
+## 26. 未发布的改动（相对 0.12.0，工作区提交 `f999eca`）
 
-0.8.0 相对 0.7.1（合并提交 `6c944a7`，2026-12-08）没有新增接口，主要是烧录域的字段与行为变化：CC2530 烧录后端、烧录通道与串口解耦、产品主索引贯穿固件/流程/老化/运行/报告。来历和升级注意事项见[变更记录](CHANGELOG.md)。
+0.12.0 之后（2026-12-17 ~ 12-22）的接口变化，字段与错误码以对应章节为准；完整的功能叙述见 [CHANGELOG](CHANGELOG.md) 的「未发布」节。
 
-**有变化的接口**（每组接口的字段、权限与错误码以第 7 / 8 节的表格为准，这里只列变化点）
+**新增接口**
+
+| 模块 | 接口 |
+| --- | --- |
+| 生产测试 | `POST /api/test-runs/{run_id}/stop`（操作员手动停止执行中的测试，生产台「停止测试」按钮；与人工弹窗「终止测试」同一终止机制，运行按“人为终止”判 FAIL 并照常出报告。404 运行不存在；409 已结束 / 调试运行请走 `/debug` 的 `stop`） |
+| 固件部件 | `GET /api/firmware/components`（名单 + 引用数）、`POST /api/firmware/components`（新增）、`PUT /api/firmware/components/{name}`（改名，引用条目跟随）、`DELETE /api/firmware/components/{name}`（被固件版本引用时 409） |
+| 流程 | `POST /api/scripts/export-table`（导出**当前草稿**为 Excel 详细格式）、`GET /api/scripts/{id}/export-table`（导出已保存版本；v2 / 校验失败 422） |
+
+**有变化的接口**
 
 | 接口 | 变化 |
 | --- | --- |
-| `GET /api/flashers` | 后端目录新增 `cc2530`（TI SmartRF Flash Programmer，资源标识 `cc2530:local`，固件要求 Intel HEX） |
-| `GET / PUT /api/flasher/profiles` | **通道不再保存串口**：串口改在烧录台每行或流程 `flash` 动作的 `serialport` 运行时指定；旧配置里的 `serialport`/`port` 仍兼容（没有运行时指定时沿用） |
-| `POST /api/flash-jobs` | items 支持 `backend` + `config`（与 `profile` 二选一，完整参数随任务存 `flash_jobs.config_json`，不写回通道）；新增 `product_model`（产品主索引随任务/追溯留痕；固件登记的产品与所选不一致时 422，通用固件放行） |
-| `GET /api/flash-records` | 新增 `product` 筛选参数（产品型号精确，`-` = 通用/未指定）；item 新增产品字段 |
-| `POST /api/firmware/upload`、`GET /api/firmware` | 固件登记新增 `component` 部件字段（运控 / 主控 / 主轴电机 / 打刀电机 / 3D探针无线通讯模块），清单按产品与部件分组 |
-| `GET / POST /api/mes/stations` | 工站新增 `product_model`（所属产品，空 = 通用工站） |
+| `POST /api/flash-jobs` | `items[]` 新增 `options`（任务级烧录选项 `{erase, verify, reset, timeout_ms?}`，与默认值合并后存 `flash_jobs.options_json`，执行时优先于通道/后端默认） |
+| `GET` / `PUT /api/flash-bench` | `rows[]` 新增 `options`（行内保存的任务级烧录选项，随工作台状态持久化） |
+| `GET` / `PUT /api/settings` | 返回与可写字段新增 `report_save_dir`（默认 `reports`，报告 PDF 归档目录）、`flash_job_parallel`（默认 4）、`flash_stall_timeout_s`（默认 180）、`update_auto_check`（默认 true）、`firmware_components`（名单，维护走部件接口） |
+| `POST /api/scripts/import-table` | 支持**详细格式**（含「动作序号」列、一行一个动作的导出格式）导入，与简易格式自动区分 |
+| `GET /api/test-runs/{run_id}` | `interactions[].kind` 增加 `continue_ask`（运行带 `ask_on_fail` 时步骤失败后的「继续后续测试」问询） |
 
-**数据与依赖**
+**流程与数据**
 
-- `scripts` / `flash_jobs` / `flash_records` / `test_runs` 补 `product_model` 产品索引，`mes_stations` 补 `product_model`，固件索引新增 `component`——全部服务启动时自动迁移，不需要手工改库。
-- 打包发布包支持携带现网数据（`packaging/build.py --inject-data`，构建脚本能力，接口无变化）。
+- 新动作 `probe_alloc`（无线探针地址分配：SN 后六位去零 + 台账防重复，`mode` 仅 `last6_drop_zero`；Excel 表格暂不支持）；`input` 动作新增 `optional_if_set`（变量已有值跳过弹窗）与 `input_mode` 显式取值（`yes_no` / `number`）；`execute` 的 Carvera 操作新增 `raw_frame`（下发完整 0x8668 帧）与裸文本 `model` / `sys_time`。
+- 测试项新增 `diagnostic_params`（人工弹窗显示哪些设备诊断参数，key 数组最多 64 项；不勾 = 弹窗不显示诊断区、后端不查设备）。
+- 数据迁移（启动自动，无需手工）：终端库 `flash_jobs` 补 `options_json` 列。
+- 内置 Carvera 信号目录 80 → 83 个（`GET /api/comm-items/{name}/signals`）。
 
-## 20. 0.7.1 的改动（相对提交 `45a943a`）
-
-纯打包修复，接口无变化：`GET /api/flashers` 在 0.7.0 的 Windows 发布包里因 flashers 子包未被打进程序而 500（后端类型下拉为空的根因）；0.7.1 起 `flasher_catalog()` 对单个后端模块加载失败降级标记为不可用。详见[变更记录](CHANGELOG.md)。
-
----
-
-## 19. 0.7.0 的改动（相对提交 `1fc8af6`）
-
-0.7.0 相对 0.6.0（合并提交 `1fc8af6`，2026-12-08）新增 5 组接口、改动 2 组已有接口，另有烧录后端目录与权限模型扩容。来历和升级注意事项见[变更记录](CHANGELOG.md)。
-
-**新增接口**（每组接口的字段、权限与错误码以第 4 / 7 节的表格为准，这里只列清单）
-
-- 烧录通道：`GET|PUT /api/flasher/profiles`（读取放宽给烧录台与流程编排；保存同步旧 `flasher` 键）
-- 本机串口：`GET /api/serial-ports`（烧录通道 / 通讯配置 / 手动控制的串口下拉）
-- 烧录台任务：`POST /api/flash-jobs`（批量提交）、`GET /api/flash-jobs/active`（轮询进度）、`GET /api/flash-jobs`（历史）、`POST /api/flash-jobs/{job_id}/cancel`（只取消排队中的）
-- 流程：`POST /api/scripts/{script_id}/disable`（停用，原 `DELETE` 的语义拆分）、`DELETE /api/firmware/{name}`（删除固件，被启用流程引用时 409）
-
-**行为有变化的已有接口**
-
-| 接口 | 变化 |
-| --- | --- |
-| `DELETE /api/scripts/{script_id}` | 语义从“停用”改为“**删除**”：从流程库移除（`deleted_at` 标记），列表不再返回；被进行中的老化任务引用时 409。停用改调 `POST /api/scripts/{script_id}/disable` |
-| `GET /api/scripts` | 已删除的流程不再出现在列表里 |
-
-**数据与依赖**
-
-- `scripts` 表补 `deleted_at` 列（服务启动自动迁移）；settings 表新增 `flasher_profiles`（旧 `flasher` 键自动迁移成 `default` 通道）与 `flasher_profiles` 相关的 `flash_job_parallel` 设置项。
-- 权限模型新增功能键 `flash`（烧录台），工程师默认功能包含；`/api/firmware`、`/api/flasher/profiles`、`/api/serial-ports` 的 GET 对 `flash` / `scripts` 放宽（见第 1.2 节表）。
-- hardware 可选依赖新增 `esptool>=4.7,<5` 与 `pyocd>=0.36,<1`。
-
----
-
-## 18. 0.6.0 的改动（相对提交 `2db834f`）
-
-0.6.0 相对 0.5.0 变更记录定稿的提交 `2db834f`（2026-12-07）没有新增接口，3 组已有接口的行为有变化。来历和升级注意事项见[变更记录](CHANGELOG.md)，这里只列接口层面的对照，方便对接时逐条核对。
-
-**行为有变化的已有接口**
-
-| 接口 | 变化 |
-| --- | --- |
-| `PUT /api/mes/config` | `master_data` 新增 `simulator_enabled`（布尔，默认 true，非布尔 422）；关闭时保存会顺带清掉模拟器同步来的主数据行，响应在配置对象上追加 `purged_simulator`（本次清理条数，未清理为 0） |
-| `GET /api/mes/products`、`GET /api/mes/stations` | 响应新增 `simulator_enabled`（当前模拟数据开关状态） |
-| `POST /api/mes/sync` | 模拟数据关闭且数据来源为模拟器时返回 422 `模拟数据已关闭，无法从模拟器同步…`（以前模拟器模式总是可同步） |
-
-**没有新增数据表**，`mes_products` / `mes_stations` 补了 `sync_mode` 列（服务启动时自动补，不需要手工迁移）。

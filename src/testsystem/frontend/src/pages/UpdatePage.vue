@@ -301,4 +301,19 @@ onBeforeUnmount(() => {
 .empty-hint {
   color: var(--text-muted, #666);
 }
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.card-head h3 { font-size: 14px; font-weight: 600; }
+.muted { color: var(--text-3); font-size: 12.5px; }
+@media (max-width: 720px) {
+  .card-head { padding: 12px 14px; }
+  .metric-grid { grid-template-columns: 1fr; }
+}
 </style>

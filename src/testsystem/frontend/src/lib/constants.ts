@@ -66,7 +66,8 @@ export const receiveModeLabels: Record<string, string> = {
 /** 动作类型 → 中文名。 */
 export const actionLabels: Record<string, string> = {
   request: "发送并等待响应", send: "仅发送", receive: "等待接收", execute: "设备操作",
-  read_signals: "读取设备信号", set: "设置变量", extract: "文本提数", assert: "结果断言",
+  read_signals: "读取设备信号", set: "设置变量", calc: "计算表达式", extract: "文本提数", assert: "结果断言",
+  probe_alloc: "探针地址分配（SN 去零防重复）",
   sleep: "延时等待", flash: "固件烧录", print: "打印变量",
   confirm: "人工确认（弹窗）", input: "人工输入数值（弹窗）", camera_view: "摄像头实时画面（弹窗）",
   ble_provision: "蓝牙配网",
@@ -75,7 +76,7 @@ export const actionLabels: Record<string, string> = {
 /** 动作类型 → 节点角标缩写。 */
 export const actionSymbols: Record<string, string> = {
   request: "REQ", send: "TX", receive: "RX", execute: "EXE", read_signals: "SIG",
-  set: "SET", extract: "RE", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
+  set: "SET", calc: "CALC", extract: "RE", probe_alloc: "WP", assert: "IF", sleep: "WAIT", flash: "FLASH", print: "LOG",
   confirm: "ACK", input: "IN", camera_view: "CAM", ble_provision: "BLE",
 };
 
@@ -107,8 +108,10 @@ export const carveraOperations: Record<string, string> = {
   status: "查询机器状态",
   diagnose: "查询诊断数据",
   version: "查询固件版本",
+  model: "查询机器型号（文本）",
   model_info: "查询机器型号（结构化）",
   sn: "查询出厂 SN",
+  sys_time: "查询机器时间（文本）",
   sys_time_info: "查询运行时间（结构化）",
   ftype: "查询支持的文件类型",
   query_time: "查询机器时间",
@@ -123,6 +126,9 @@ export const carveraOperations: Record<string, string> = {
   reset: "重启 MCU",
   home: "归零",
   jog: "点动轴",
+  move: "相对移动并等待到位",
+  wait_for: "等待设备条件（轮询）",
+  wait_motion: "等待运动停止",
   set_work_position: "设置轴工作坐标",
   set_work_origin: "设置工作原点",
   probe_work_origin: "XYZ 探测工作原点",
@@ -138,13 +144,17 @@ export const carveraOperations: Record<string, string> = {
   set_laser_power: "设置激光输出比率",
   probe_pair: "无线探针配对",
   probe_laser_on: "无线探针激光输出",
+  probe_address: "无线探针地址（M470 / get wp 回读校验）",
   set_feed_override: "设置进给倍率",
   set_spindle_override: "设置转速倍率",
-  set_aux_mode: "自动功能开关（集尘/吹气/清理/静电）",
+  set_aux_mode: "自动功能开关（外部输出/吹气/清理/静电/MQL）",
   spindle_on: "打开主轴",
+  spindle_speed: "设置主轴转速并等待稳定（固件反馈）",
   spindle_off: "关闭主轴",
   spindle_fan_on: "打开主轴风扇",
   spindle_fan_off: "关闭主轴风扇",
+  machine_fan_on: "打开机舱风扇",
+  machine_fan_off: "关闭机舱风扇",
   vacuum_on: "打开内置集尘",
   vacuum_off: "关闭内置集尘",
   light_on: "打开照明灯",
@@ -174,6 +184,9 @@ export const carveraOperations: Record<string, string> = {
   wifi_scan: "扫描 WiFi 热点",
   wifi_connect: "连接 WiFi",
   wifi_disconnect: "断开 WiFi",
+  wifi_ap_info: "设备侧扫描查找 WiFi 热点",
+  host_wifi_ap_info: "电脑侧扫描查找 WiFi 热点（测机器热点信号）",
+  switch_transport: "切换通讯链路（WiFi）",
   config_set: "修改 Config 参数",
   config_get: "读取 Config 参数",
   config_restore: "从默认恢复 Config",
@@ -183,6 +196,7 @@ export const carveraOperations: Record<string, string> = {
   upload_file: "上传文件到设备",
   discover: "UDP 发现设备",
   raw: "原始指令",
+  raw_frame: "原始帧直发（HEX 完整帧）",
 };
 
 /** 各 Carvera 操作的参数输入项规格：number 数字框、bool 是/否下拉、options 枚举下拉、picker 设备文件下拉、localPicker 工作站文件浏览。 */
@@ -218,6 +232,41 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "local_path", label: "本地 G 代码（可选，选择后先上传到设备）", localPicker: "open" },
   ],
   jog: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "distance", label: "步长（带符号，非 0）", number: true }],
+  move: [
+    { key: "axis", label: "轴", options: carveraAxisOptions },
+    { key: "distance", label: "相对距离（带符号，非 0）", number: true },
+    { key: "feed", label: "进给 F（留空为 G0 快速移动）", number: true },
+    { key: "timeout_ms", label: "超时 ms（等待回 ok 并到位）", number: true },
+    { key: "poll_ms", label: "轮询间隔 ms（默认 100）", number: true },
+    { key: "tolerance", label: "到位容差（默认 0.2）", number: true },
+  ],
+  wait_for: [
+    { key: "source", label: "数据来源", options: [
+      { value: "status", label: "状态查询（?）" },
+      { value: "diagnose", label: "诊断查询（diagnose）" },
+    ] },
+    { key: "path", label: "字段路径（如 state、spindle.current、probe.probe）" },
+    { key: "operator", label: "比较方式", options: [
+      { value: "equals", label: "等于" }, { value: "not_equals", label: "不等于" },
+      { value: "contains", label: "包含" }, { value: "not_contains", label: "不包含" },
+      { value: "gt", label: "大于" }, { value: "gte", label: "大于等于" },
+      { value: "lt", label: "小于" }, { value: "lte", label: "小于等于" },
+      { value: "between", label: "数值区间" }, { value: "truthy", label: "为真" }, { value: "exists", label: "存在且非空" },
+    ] },
+    { key: "expected", label: "期望值（数字 / 文本；区间写 [下限, 上限]）" },
+    { key: "timeout_ms", label: "超时 ms", number: true },
+    { key: "poll_ms", label: "轮询间隔 ms（默认 100）", number: true },
+  ],
+  wait_motion: [
+    { key: "timeout_ms", label: "超时 ms", number: true },
+    { key: "settle_ms", label: "先等待运动开始 ms（默认 250）", number: true },
+    { key: "poll_ms", label: "轮询间隔 ms（默认 100）", number: true },
+    { key: "tolerance", label: "位置稳定容差（默认 0.01）", number: true },
+  ],
+  probe_address: [
+    { key: "address", label: "探针地址（1~99999，固件按 16 位截断；留空仅回读）", number: true },
+    { key: "timeout_ms", label: "超时 ms（默认 5000）", number: true },
+  ],
   set_work_position: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "value", label: "工作坐标值", number: true }],
   set_work_origin: [{ key: "x", label: "工作原点 X", number: true }, { key: "y", label: "工作原点 Y", number: true }],
   probe_work_origin: [{ key: "probe_height", label: "Probe Height", number: true }, { key: "tool_diameter", label: "Tool Diameter", number: true }],
@@ -232,20 +281,31 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "x", label: "X（仅路径起点）", number: true },
     { key: "y", label: "Y（仅路径起点）", number: true },
   ],
-  change_tool: [{ key: "tool", label: "刀具号（0~1000，8888 激光，9999 3D 探针，-1 卸刀）", number: true }],
-  set_tool_number: [{ key: "tool", label: "刀具号（0~1000）", number: true }],
+  change_tool: [{ key: "tool", label: "刀具号（0~1000，8888 激光，9999 探针模式，-1 卸刀）", number: true }],
+  set_tool_number: [{ key: "tool", label: "刀具号（0~1000，8888 激光，9999 探针模式，-1 空刀）", number: true }],
   set_laser_power: [{ key: "percent", label: "激光输出比率 %（10~100）", number: true }],
   spindle_on: [{ key: "rpm", label: "主轴转速（0~15000）", number: true }],
+  spindle_speed: [
+    { key: "rpm", label: "目标转速（0~30000）", number: true },
+    { key: "expected", label: "稳定后允许范围（留空按 ±5%；如 [22800, 26200]）" },
+    { key: "tolerance", label: "抖动容差（连续样本极差，留空按目标 2%）", number: true },
+    { key: "samples", label: "连续稳定样本数（默认 3）", number: true },
+    { key: "poll_ms", label: "轮询间隔 ms（默认 500）", number: true },
+    { key: "timeout_ms", label: "超时 ms（默认 60000）", number: true },
+  ],
   spindle_fan_on: [{ key: "percent", label: "风扇功率 %（20~100）", number: true }],
+  machine_fan_on: [{ key: "percent", label: "机舱风扇功率 %（0~100）", number: true }],
   vacuum_on: [{ key: "percent", label: "集尘功率 %（0~100）", number: true }],
   ext_out_on: [{ key: "percent", label: "外部输出功率 %（0~100）", number: true }],
   set_aux_mode: [
     { key: "feature", label: "功能", options: [
-      { value: "extout", label: "自动外部输出（Air/Z1）" },
-      { value: "vacuum", label: "自动集尘（Carvera）" },
+      { value: "extout", label: "外部输出模式（A1S/A1SATC）" },
+      { value: "vacuum", label: "集尘模式（Air）" },
       { value: "blow", label: "自动主轴吹气" },
       { value: "bed_clean", label: "台面自动清理" },
       { value: "esd", label: "静电清除模式" },
+      { value: "mql", label: "MQL 微量润滑模式" },
+      { value: "mql_prestart", label: "MQL 预启动" },
     ] },
     { key: "enabled", label: "开启", bool: true, boolDefault: true },
   ],
@@ -273,25 +333,41 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   remove: [{ key: "path", label: "文件/目录路径", picker: "any" }],
   rename: [{ key: "src", label: "原路径", picker: "any" }, { key: "dst", label: "新路径" }],
   wifi_connect: [{ key: "ssid", label: "热点名称" }, { key: "password", label: "密码" }],
+  wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}）" }, { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true }],
+  host_wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}，如 ${cfg_name}）" }, { key: "timeout_ms", label: "超时 ms（默认 15000，含触发扫描与轮询）", number: true }],
+  switch_transport: [
+    { key: "match_name", label: "机器名（按广播名精确匹配，支持 ${变量}，建议填）" },
+    { key: "host", label: "设备 IP（留空先按名字匹配广播，再用通讯项配置）" },
+    { key: "tcp_port", label: "TCP 端口（默认 2222）", number: true },
+    { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true },
+  ],
   config_set: [{ key: "key", label: "参数键名" }, { key: "value", label: "参数值" }],
   config_get: [{ key: "key", label: "参数键名" }],
-  download_file: [{ key: "path", label: "设备文件路径", picker: "file" }, { key: "local_path", label: "本地保存路径", localPicker: "save" }],
-  upload_file: [{ key: "local_path", label: "本地文件路径", localPicker: "open" }, { key: "path", label: "设备保存路径" }],
+  download_file: [{ key: "path", label: "设备文件路径（仅文件，不含目录）", picker: "file" }, { key: "local_path", label: "本地保存路径（填目录会自动补文件名）", localPicker: "save" }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
+  upload_file: [{ key: "local_path", label: "本地文件路径", localPicker: "open" }, { key: "path", label: "设备保存路径" }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
   discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }],
-  raw: [{ key: "command", label: "原始指令文本" }],
+  raw: [
+    { key: "command", label: "原始指令文本" },
+    { key: "include_info", label: "返回固件信息行（G/M 代码提示行与终帧一并返回）", bool: true },
+    { key: "timeout_ms", label: "超时 ms（默认通讯项配置）", number: true },
+  ],
+  raw_frame: [
+    { key: "frame", label: "完整帧 HEX（帧头 8668…帧尾 55AA，CRC 按当前变体校验）" },
+    { key: "timeout_ms", label: "收应答超时 ms（默认通讯项配置）", number: true },
+  ],
 };
 
-/** 手动控制页的指令分组（覆盖 carveraOperations 全部规约指令）。 */
+/** 手动控制页的指令分组（覆盖 carveraOperations 全部规约指令；wait_for 属流程轮询助手，手动页不露出）。 */
 export const manualOpGroups = [
-  { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model_info", "sys_time_info", "ftype", "query_time"] },
+  { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model", "model_info", "sys_time", "sys_time_info", "ftype", "query_time"] },
   { title: "加工控制", ops: ["play", "suspend", "resume", "abort", "hold", "resume_hold", "estop", "unlock", "reset", "sync_time", "playing_file", "timelapse_on", "timelapse_off"] },
-  { title: "运动与原点", ops: ["jog", "home", "set_work_position", "set_work_origin", "probe_work_origin", "goto"] },
+  { title: "运动与原点", ops: ["jog", "move", "wait_motion", "home", "set_work_position", "set_work_origin", "probe_work_origin", "goto"] },
   { title: "刀具", ops: ["change_tool", "drop_tool", "calibrate_tool", "set_tool_number"] },
-  { title: "激光与探针", ops: ["laser_enter", "laser_exit", "laser_test_enter", "laser_test_exit", "set_laser_power", "probe_pair", "probe_laser_on"] },
-  { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_fan_on", "spindle_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
+  { title: "激光与探针", ops: ["laser_enter", "laser_exit", "laser_test_enter", "laser_test_exit", "set_laser_power", "probe_pair", "probe_laser_on", "probe_address"] },
+  { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_speed", "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
   { title: "探测与调平", ops: ["clear_leveling", "do_margin", "do_zprobe", "do_leveling", "config_and_run"] },
   { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file"] },
-  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "discover", "config_set", "config_get", "config_restore", "config_default", "raw"] },
+  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "host_wifi_ap_info", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw", "raw_frame"] },
 ];
 
 /** 老化通道状态的中文说明（与后端 aging.STATUS_LABELS 一致）。 */
@@ -317,5 +393,16 @@ export function agingStatusText(status?: string): string {
 /** 趋势图曲线配色（多条监控变量叠加时按顺序取用）。 */
 export const metricColors = ["#f0b64a", "#4cc9f0", "#4ade80", "#e8833f", "#c084fc", "#f472b6", "#a3e635", "#facc15"];
 
-/** 固件按整机部件分类：固件登记、固件仓展示、烧录台/流程选固件的二级索引口径（与后端 FIRMWARE_COMPONENTS 一致）。 */
+/**
+ * 固件部件的种子默认名单：运行时名单存后端 settings、固件管理页「部件管理」可增删改，
+ * 页面下拉一律用 stores/data.ts 的 data.firmwareComponents（GET /api/firmware/components）。
+ * 这份常量只作请求失败时的保底初值，与后端 flasher.DEFAULT_FIRMWARE_COMPONENTS 保持一致。
+ */
 export const FIRMWARE_COMPONENTS = ["运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块"] as const;
+
+/**
+ * 探针电压读数 0 的说明（手动页状态格 / 设备诊断页状态条共用）。
+ * 机器状态里的 W: 只是「最后一次收到的探针电压上报」，开机初值 0.00、主板不轮询、也不会过期——
+ * 读到 0 就是开机以来控制器没收到过探针的上报。官方排障页把「电压一直是 0.0 V」归因于探针没配对或电池故障。
+ */
+export const PROBE_ZERO_HINT = "机器上报探针电压 0（W:0.00）：开机以来控制器没收到过无线探针的电压上报——固件只在收到上报时才更新这个值，也不轮询。官方排障里「电压一直是 0.0 V」的首要原因是探针没和这台机器配对，其次是探针没电或电池故障。10 秒自查：① 把探针放进充电座，确认「设备诊断」页的「无线探针充电」是开的（M841），充电黄灯亮说明在充电；② 按一下探针尖端，看「设备诊断 → 状态监测 → 探针」有没有点亮——不亮就是没配对，到「指令操作 → 激光与探针 → 无线探针配对」重新配对（30 秒内把探针按住约 10 秒，绿灯快闪后慢闪 5 次即成功）。";

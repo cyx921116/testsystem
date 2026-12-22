@@ -69,7 +69,7 @@ function fieldId(field: BackendField): string {
 </template>
 
 <style scoped>
-.backend-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px 16px; align-items: start; }
+.backend-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 12px 16px; align-items: start; }
 .backend-fields .advanced { display: none; }
 .backend-fields.show-advanced .advanced { display: block; }
 /* 复选框：勾选框 + 标题一行，说明文字另起一行（默认的 flex 横排会把说明挤成一长条） */

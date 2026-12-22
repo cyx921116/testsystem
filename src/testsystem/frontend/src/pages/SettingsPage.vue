@@ -32,6 +32,7 @@ const policy = reactive({
   flashJobParallel: 4,
   flashStallTimeoutS: 180,
   autoUpload: false,
+  reportSaveDir: "reports",
   autoStart: false,
   agingKeepDays: 30,
   auditKeepDays: 365,
@@ -76,6 +77,7 @@ function applySettings(settings: StationSettings) {
   policy.flashJobParallel = settings.flash_job_parallel ?? 4;
   policy.flashStallTimeoutS = settings.flash_stall_timeout_s ?? 180;
   policy.autoUpload = Boolean(settings.auto_upload);
+  policy.reportSaveDir = settings.report_save_dir || "";
   policy.autoStart = Boolean(settings.auto_start);
   policy.agingKeepDays = settings.aging_keep_days ?? 30;
   policy.auditKeepDays = settings.audit_keep_days ?? 365;
@@ -117,6 +119,7 @@ async function savePolicy() {
         flash_job_parallel: clampInt(policy.flashJobParallel, 1, 16),
         flash_stall_timeout_s: clampInt(policy.flashStallTimeoutS, 30, 3600),
         auto_upload: policy.autoUpload,
+        report_save_dir: policy.reportSaveDir.trim(),
         auto_start: policy.autoStart,
         aging_keep_days: clampInt(policy.agingKeepDays, 0, 3650),
         audit_keep_days: clampInt(policy.auditKeepDays, 0, 3650),
@@ -386,6 +389,11 @@ onMounted(() => {
               <span><strong>报告完成后自动上传 MES</strong><small>上传失败时保留报告，可在报告中心重试</small></span>
               <input v-model="policy.autoUpload" type="checkbox"><i />
             </label>
+            <div class="field span-2">
+              <label for="setting-report-dir">测试报告本地保存目录</label>
+              <input id="setting-report-dir" v-model="policy.reportSaveDir" class="mono" spellcheck="false" placeholder="reports">
+              <small>每次测试结束自动把报告存成 PDF 文件，合格与不合格都保存：按「产品型号_SN_测试结束时间」命名，分 PASS / FAIL 子目录存放，可直接打印；相对路径基于数据目录（默认 reports），留空关闭</small>
+            </div>
             <div class="field">
               <label for="setting-aging-keep">老化「通过」轮次保留天数</label>
               <input id="setting-aging-keep" v-model.number="policy.agingKeepDays" type="number" min="0" max="3650" step="1">
@@ -568,4 +576,5 @@ onMounted(() => {
 .restore-help code { padding: 1px 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-3); color: var(--text); font: 12px var(--font-mono); }
 
 .audit-filter { padding: 14px 18px; border-bottom: 1px solid var(--border); }
+@media (max-width: 720px) { .audit-filter { padding: 12px 14px; } }
 </style>

@@ -45,9 +45,13 @@ def test_carvera_builtin_catalog_covers_status_and_diagnose() -> None:
     for key in (
         "state", "mpos_x", "mpos_b", "wpos_a", "spindle_rpm", "spindle_temp",
         "probe_voltage", "progress_percent", "diag_estop", "diag_limit_x_minus",
-        "diag_misc_light", "diag_atc_limit", "diag_rssi",
+        "diag_misc_light", "diag_atc_limit", "diag_rssi", "diag_misc_ext_in",
     ):
         assert key in keys, key
+    # 集尘器扩展输入：diagnose 的 G 段第 3 位；名字要带「扩展输入 / 集尘器」，否则在信号选择器里搜不到
+    ext_in = next(item for item in items if item["key"] == "diag_misc_ext_in")
+    assert "扩展输入" in ext_in["label"] and "集尘器" in ext_in["label"]
+    assert ext_in["source"] == {"kind": "execute", "operation": "diagnose", "path": "misc.ext_in"}
     # 其它协议没有内置目录，靠自定义点表
     assert signal_catalog("simulator", {}) == []
 

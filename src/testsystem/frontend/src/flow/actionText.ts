@@ -2,6 +2,7 @@
  * 动作的一行摘要（步骤列表 / 大纲动作明细共用）：类型中文名 + 关键参数。
  * 只做展示，不做编辑；编辑表单（ActionFields）按需渲染，避免长流程展开时一次创建上千个输入框。
  */
+import { resolveInputMode } from "../lib/inputMode";
 import { actionLabels, operatorLabels } from "./types";
 
 export function actionTitle(action: Record<string, any>): string {
@@ -23,8 +24,13 @@ export function actionSummary(action: Record<string, any>): string {
     }
     case "set":
       return [text(action.variable), "=", text(action.value)].filter(Boolean).join(" ");
+    case "calc":
+      return [text(action.variable), "=", text(action.expression)].filter(Boolean).join(" ");
     case "extract":
       return `${text(action.source)} → ${text(action.variable)}`;
+    case "probe_alloc":
+      // 探针地址分配：SN 来源 → 地址变量（详情看 save_as 的 summary）
+      return `${text(action.source)} → ${text(action.variable)}（后六位去零防重复）`;
     case "assert":
       return `${text(action.actual)} ${operatorLabels[action.operator] || action.operator || ""} ${text(action.expected)}`.trim();
     case "sleep":
@@ -39,9 +45,13 @@ export function actionSummary(action: Record<string, any>): string {
     case "print":
       return text(action.value);
     case "confirm":
-    case "input":
     case "camera_view":
       return text(action.message);
+    case "input": {
+      // 是非题（弹窗是「是 / 否」按钮）在摘要里标出来：列表上一眼能看出哪些输入项不用填数
+      const form = resolveInputMode(action);
+      return [text(action.message), form === "yes_no" ? "是 / 否" : ""].filter(Boolean).join(" · ");
+    }
     default:
       return text(action.data ?? action.value ?? action.message);
   }

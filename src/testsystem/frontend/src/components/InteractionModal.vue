@@ -2,16 +2,21 @@
 /**
  * 人工交互弹窗：流程里的「人工确认」/「人工输入数值」动作运行到这里时，
  * 执行线程阻塞等员工操作；运行详情轮询返回的 interactions 非空时弹出。
+ * 测试项失败时也复用这个弹窗：retry_ask（失败后询问是否重测）与 continue_ask
+ * （on_fail=stop 时询问是否继续后续测试）都可以让操作员选择「继续后续测试」。
  *
  * 必须操作才能继续：没有关闭按钮，Escape / 点遮罩也不关（AppModal 的 mandatory 模式）。
  * 「确认继续」不自动获得焦点：回车、扫码枪的换行都不会替员工把“我看到了”点掉。
  * 数值范围前端先拦一道，后端受理接口会再校验一次（422 的提示显示在弹窗里，改了重提）。
+ * 是非题（按 lib/inputMode 判断）不显示输入框，改成「是 / 否」两个按钮：「是」提交 1、「否」提交 0，
+ * 与员工手输 1 / 0 完全等价，后面的断言照常判断这个变量。
  * 生产执行台与单步调试弹窗共用：两边都把各自轮询到的运行详情传进来。
  */
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import AppModal from "./AppModal.vue";
 import DeviceDiagnosticsPanel from "./DeviceDiagnosticsPanel.vue";
 import { ApiError, api } from "../lib/api";
+import { resolveInputMode } from "../lib/inputMode";
 import { playAttention } from "../lib/sound";
 import type { RunInteraction, TestRun } from "../lib/types";
 import { confirmDialog } from "../stores/confirm";
@@ -30,15 +35,40 @@ const interaction = computed<RunInteraction | null>(() => {
 /** 排在后面还没处理的弹窗数（弹窗上提示一句，免得员工以为确认完就该结束了） */
 const queuedCount = computed(() => Math.max(0, (props.run?.interactions || [])
   .filter((item) => item.kind !== "camera_view").length - 1));
+/** 弹窗是否展示设备诊断区：必须同时有诊断快照且测试项勾选了诊断参数；未勾选不显示（也不按“全部”兜底） */
+const diagnosticsParams = computed(() => (interaction.value?.diagnostics_params || [])
+  .filter((key): key is string => typeof key === "string" && key.length > 0));
+const showDiagnostics = computed(() => !!interaction.value?.diagnostics && diagnosticsParams.value.length > 0);
 const isInput = computed(() => interaction.value?.kind === "input");
+/** 数值弹窗显示成「是 / 否」两个按钮（是=1、否=0）：显式配置优先，否则按范围 / 单位 / 提示文字自动判断 */
+const isYesNo = computed(() => isInput.value && resolveInputMode(interaction.value || {}) === "yes_no");
 /** 失败后询问是否重测（测试项勾了「失败后询问是否重测」时，断言/执行失败会弹这个） */
 const isRetryAsk = computed(() => interaction.value?.kind === "retry_ask");
+/** 失败后询问是否继续后续测试（on_fail=stop 且生产执行台发起、未勾重测询问的测试项失败时） */
+const isContinueAsk = computed(() => interaction.value?.kind === "continue_ask");
+const isFailureAsk = computed(() => isRetryAsk.value || isContinueAsk.value);
+/** retry_ask 里 on_fail=continue 时「不重测，继续」本来就会继续，不再重复显示「继续后续测试」 */
+const showContinue = computed(() => isContinueAsk.value || (isRetryAsk.value && interaction.value?.on_fail !== "continue"));
+const modalTitle = computed(() => {
+  if (isRetryAsk.value) return "测试项失败，是否重测？";
+  if (isContinueAsk.value) return "测试项失败，是否继续后续测试？";
+  if (isYesNo.value) return "请选择是或否";
+  return isInput.value ? "请输入数值" : "请确认后继续";
+});
+const modalEyebrow = computed(() => (
+  isFailureAsk.value ? "失败处理" : isYesNo.value ? "人工判断" : isInput.value ? "人工输入数值" : "人工确认"
+));
+const skipLabel = computed(() => {
+  if (isContinueAsk.value) return "停止后续测试";
+  return interaction.value?.on_fail === "continue" ? "不重测，继续" : "不重测，停止后续";
+});
 const itemName = computed(() => {
   const path = interaction.value?.item_path;
   return path ? props.run?.items.find((item) => item.path === path)?.name ?? "" : "";
 });
-/** 允许范围提示：至少填了一边才显示 */
+/** 允许范围提示：至少填了一边才显示（是 / 否 按钮只有 0 和 1 两个选项，不需要提示范围） */
 const rangeText = computed(() => {
+  if (isYesNo.value) return "";
   const { min, max } = interaction.value || {};
   if (min == null && max == null) return "";
   if (min != null && max != null) return `允许范围：${min} ~ ${max}`;
@@ -59,8 +89,8 @@ watch(() => interaction.value?.id, async (id, previous) => {
   error.value = "";
   if (id !== previous) playAttention();
   await nextTick();
-  // 数值弹窗：光标直接进输入框；确认弹窗：焦点落在提示文字上（回车不会误触「确认继续」）
-  if (isInput.value) inputEl.value?.focus();
+  // 数值弹窗：光标直接进输入框；确认 / 是非弹窗：焦点落在提示文字上（回车不会误触「确认继续」或替员工选是 / 否）
+  if (isInput.value && !isYesNo.value) inputEl.value?.focus();
   else messageEl.value?.focus();
 });
 
@@ -79,7 +109,7 @@ watch(() => interaction.value?.id, tickCountdown, { immediate: true });
 
 /** 操作员切回这个页面时（窗口重新获得焦点）：数值弹窗的输入框拿回焦点，直接就能输入。 */
 function focusNumberInput() {
-  if (isInput.value && interaction.value && document.activeElement !== inputEl.value) inputEl.value?.focus();
+  if (isInput.value && !isYesNo.value && interaction.value && document.activeElement !== inputEl.value) inputEl.value?.focus();
 }
 window.addEventListener("focus", focusNumberInput);
 onUnmounted(() => {
@@ -93,11 +123,17 @@ const remainingText = computed(() => {
   return `剩余 ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}，超时未操作本测试项按失败处理`;
 });
 
-async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_ask" | "skip") {
+/** answer：「是 / 否」按钮点的那一个（是=1、否=0）；不传表示数值弹窗，取输入框里的数 */
+async function submit(
+  action: "confirm" | "input" | "abort" | "retry" | "retry_ask" | "skip" | "continue",
+  answer?: number,
+) {
   const current = interaction.value;
   if (!current || submitting.value) return;
   let value: number | undefined;
-  if (action === "input") {
+  if (action === "input" && answer !== undefined) {
+    value = answer;
+  } else if (action === "input") {
     const text = numberText.value.trim();
     if (text === "") {
       error.value = "请输入数值";
@@ -158,9 +194,9 @@ async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_a
 <template>
   <AppModal
     :open="!!interaction"
-    :title="isRetryAsk ? '测试项失败，是否重测？' : isInput ? '请输入数值' : '请确认后继续'"
-    :eyebrow="isRetryAsk ? '失败处理' : isInput ? '人工输入数值' : '人工确认'"
-    :width="interaction?.diagnostics ? '640px' : '480px'"
+    :title="modalTitle"
+    :eyebrow="modalEyebrow"
+    :width="showDiagnostics ? '640px' : '480px'"
     mandatory
   >
     <p v-if="itemName" class="interaction-item">
@@ -168,8 +204,13 @@ async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_a
     </p>
     <!-- tabindex=-1：确认弹窗的焦点落在这里，键盘焦点不出弹窗，回车也不会误触确认 -->
     <p ref="messageEl" class="interaction-message" tabindex="-1">{{ interaction?.message }}</p>
-    <DeviceDiagnosticsPanel v-if="interaction?.diagnostics" :diagnostics="interaction.diagnostics" />
-    <form v-if="isInput" class="interaction-input-row" @submit.prevent="submit('input')">
+    <DeviceDiagnosticsPanel
+      v-if="showDiagnostics && interaction?.diagnostics"
+      :key="interaction.id"
+      :diagnostics="interaction.diagnostics!"
+      :params="diagnosticsParams"
+    />
+    <form v-if="isInput && !isYesNo" class="interaction-input-row" @submit.prevent="submit('input')">
       <input
         ref="inputEl"
         class="input"
@@ -196,15 +237,26 @@ async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_a
         <button v-if="isRetryAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('retry_ask')">
           {{ submitting ? "请稍候…" : "重新测试此测试项" }}
         </button>
-        <button v-if="isRetryAsk" class="btn btn-secondary" type="button" :disabled="submitting" @click="submit('skip')">
-          不重测，继续
+        <button v-if="isContinueAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('continue')">
+          {{ submitting ? "请稍候…" : "继续后续测试" }}
+        </button>
+        <button v-else-if="showContinue" class="btn btn-secondary" type="button" :disabled="submitting" @click="submit('continue')">
+          继续后续测试
+        </button>
+        <button v-if="isFailureAsk" class="btn btn-secondary" type="button" :disabled="submitting" @click="submit('skip')">
+          {{ skipLabel }}
         </button>
         <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting" @click="submit('abort')">终止测试</button>
       </div>
-      <button v-if="isInput" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('input')">
+      <!-- 是非题：点哪个就提交哪个值（是=1、否=0）；两个按钮都不自动获焦，回车 / 扫码枪的换行不会替员工选 -->
+      <template v-if="isInput && isYesNo">
+        <button class="btn btn-secondary interaction-choice" type="button" :disabled="submitting" @click="submit('input', 0)">否</button>
+        <button class="btn btn-primary interaction-choice" type="button" :disabled="submitting" @click="submit('input', 1)">是</button>
+      </template>
+      <button v-else-if="isInput" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('input')">
         {{ submitting ? "提交中…" : "提交数值" }}
       </button>
-      <button v-else-if="!isRetryAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
+      <button v-else-if="!isFailureAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
         {{ submitting ? "请稍候…" : "确认继续" }}
       </button>
     </template>
@@ -223,6 +275,8 @@ async function submit(action: "confirm" | "input" | "abort" | "retry" | "retry_a
 .interaction-input-row .input::-webkit-inner-spin-button,
 .interaction-input-row .input::-webkit-outer-spin-button { appearance: none; margin: 0; }
 .interaction-input-row .input { appearance: textfield; }
+/* 是 / 否 两个按钮加宽一点，产线上好点 */
+.interaction-choice { min-width: 96px; }
 .interaction-range { margin: 6px 0 0; color: var(--text-3); font-size: 12.5px; }
 .interaction-error { margin: 8px 0 0; color: var(--fail); font-size: 12.5px; }
 .interaction-countdown { margin: 10px 0 0; color: var(--warning); font-size: 12.5px; }

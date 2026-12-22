@@ -148,12 +148,14 @@ TESTSYSTEM_CONFIG=/etc/testsystem/testsystem.conf /opt/testsystem/testsystem/tes
 [server]
 host = "0.0.0.0"          # 0.0.0.0 = 局域网可访问；127.0.0.1 = 仅本机
 port = 8000
+# ssl_certfile = "/etc/ssl/testsystem/fullchain.pem"   # 程序自带 TLS（可选）：与 ssl_keyfile 必须一起配，
+# ssl_keyfile = "/etc/ssl/testsystem/privkey.pem"      # 配了就以 HTTPS 监听，会话 Cookie 自动带 Secure
 
 [paths]
 data_dir = "/var/lib/testsystem"   # 相对路径按配置文件所在目录算
 
 [security]
-secure_cookie = false      # 通过 HTTPS 访问时改 true
+secure_cookie = false      # 配了 SSL 证书时默认已带 Secure；纯 HTTP + HTTPS 反代部署要手动改 true
 login_hints = true         # 跨网段 / 非可信网络部署时改 false（登录页不再提示初始账号）
 
 [log]
@@ -168,8 +170,9 @@ level = "info"             # debug / info / warning / error
 | --- | --- | --- | --- | --- |
 | `server.host` | `TESTSYSTEM_HOST` | `--host` | `127.0.0.1` | 监听地址 |
 | `server.port` | `TESTSYSTEM_PORT` | `--port` | `8000` | 端口 |
+| `server.ssl_certfile` / `server.ssl_keyfile` | — | — | 空 | 程序自带 TLS：两个一起配就以 HTTPS 监听（都必填，只配一个按缺证书处理） |
 | `paths.data_dir` | `TESTSYSTEM_DATA_DIR` | `--data-dir` | 程序目录下的 `data/` | 数据目录 |
-| `security.secure_cookie` | `TESTSYSTEM_SECURE_COOKIE` | — | `false` | 会话 Cookie 加 Secure 标记 |
+| `security.secure_cookie` | `TESTSYSTEM_SECURE_COOKIE` | — | `false`（配了 SSL 证书则为 `true`） | 会话 Cookie 加 Secure 标记；HTTPS 反代（程序本身 HTTP）部署要手动改 `true` |
 | `security.login_hints` | `TESTSYSTEM_LOGIN_HINTS` | — | `true` | 登录页“初始账号”快捷提示；跨网段部署建议关（提示接口免登录、含初始密码明文） |
 | `log.level` | — | `--log-level` | `info` | 日志级别 |
 | `hub.url` | `TESTSYSTEM_HUB_URL` | — | 空 | 预置主服务端地址（写了就启用同步）；不写时终端在局域网里自动查找 |
@@ -182,6 +185,8 @@ level = "info"             # debug / info / warning / error
 | — | `TESTSYSTEM_OPERATOR_PASSWORD` | — | `operator123` | 首次建库时的操作工密码 |
 
 数据目录里有什么：`testsystem.db`（数据库）、`firmware/`（固件仓）、`backups/`（备份）、`logs/`（日志）、`testsystem.pid`（运行中才有）。
+
+> 注意区分两类配置：上面这些写在 `testsystem.conf` 里、改完要重启；**运行期设置**（工位策略、报告归档目录 `report_save_dir`、烧录并行数 `flash_job_parallel`、烧录卡死判定等）存在数据库里，管理员登录后在「系统设置」页改、立即生效，不要到配置文件里找。
 
 ### 5.2 命令行一览
 
@@ -201,7 +206,10 @@ testsystem\testsystem.exe --hub --check                不启动服务，只对�
 
 ## 六、HTTPS（可选）
 
-系统默认用 HTTP，适合局域网。需要跨网段或更严格的安全要求时，在前面的反向代理上做 HTTPS，并把配置里 `security.secure_cookie` 改成 `true`（否则浏览器不会在 HTTPS 下回传会话 Cookie）。nginx 示例：
+系统默认用 HTTP，适合局域网。需要跨网段或更严格的安全要求时有两种做法：
+
+- **程序自带 TLS**：配置 `[server]` 里把 `ssl_certfile` 与 `ssl_keyfile` 一起配上（必须成对），服务直接以 HTTPS 监听，会话 Cookie 自动带 Secure 标记，不用装代理；
+- **反向代理**：在前面的 nginx / Caddy 上做 HTTPS，并把配置里 `security.secure_cookie` 改成 `true`（否则浏览器不会在 HTTPS 下回传会话 Cookie）。nginx 示例：
 
 ```nginx
 location / {
@@ -225,7 +233,7 @@ location / {
 ## 七、备份、恢复与搬到另一台机器
 
 - **整库备份与恢复**：“系统设置 → 数据备份”里手动备份或设自动备份，得到含数据库和固件仓的 zip。恢复前先停止服务，再执行 `testsystem --restore <备份文件.zip>`：Windows 是 `testsystem\testsystem.exe --restore <备份文件.zip>`；Linux 先 `systemctl stop testsystem`，再 `sudo -u testsystem /opt/testsystem/testsystem/testsystem --restore <备份文件.zip>`（要用服务用户执行，恢复出来的文件才归它所有），然后 `systemctl start testsystem`。恢复前的数据会挪到数据目录的 `restore-previous/` 下，不会丢。恢复后所有账号要重新登录。
-- **只搬流程**：“流程编排”里每个流程可以「下载」成 JSON 文件，「导出全部」得到全部启用中的流程；在另一台机器上「导入流程」。也可以按模板填 Excel 表格再导入。通讯项（串口号等）是每台机器自己的配置，需要在那台机器的“通讯配置”页单独设置。
+- **只搬流程**：“流程编排”里每个流程的「⋯」菜单可以「下载 JSON」，「导出全部」得到全部启用中的流程；在另一台机器上「导入」。步骤式（v1）流程也可以导出 / 导入 Excel 表格（见用户手册 4.5）。通讯项（串口号等）是每台机器自己的配置，需要在那台机器的“通讯配置”页单独设置。
 - **换机器**：新机器按本手册装好后恢复备份，或者只导入流程文件后重新配置通讯项。
 
 ## 八、主数据服务端（Hub，可选）

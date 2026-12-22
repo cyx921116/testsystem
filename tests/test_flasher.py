@@ -15,6 +15,7 @@ from testsystem.flasher import (
     flasher_catalog,
     load_firmware_index,
     register_firmware,
+    resolve_flash_timeout_ms,
     sha256_file,
     summarize_tool_error,
     SimulatorFlasher,
@@ -249,6 +250,15 @@ def test_validate_flash_request_rejects_bad_input(firmware_repo):
         validate_flash_request({"firmware": "app.bin", "options": {"timeout_ms": 0}})
 
 
+def test_resolve_flash_timeout_prefers_explicit_saved_value():
+    """超时解析：请求级 > 配置（保存值）> 默认；显式保存的值原样生效，不被钳制或改写。"""
+    assert resolve_flash_timeout_ms({}, {}, 300_000) == (300_000, "auto")
+    assert resolve_flash_timeout_ms({"timeout_ms": 80_000_000}, {}, 300_000) == (80_000_000, "config")
+    assert resolve_flash_timeout_ms({"timeout_ms": 0}, {}, 180_000) == (180_000, "auto")
+    assert resolve_flash_timeout_ms({"timeout_ms": 500_000}, {"timeout_ms": 1_234_000}, 300_000) == (1_234_000, "request")
+    assert resolve_flash_timeout_ms({"timeout_ms": 500_000}, {"timeout_ms": ""}, 300_000) == (500_000, "config")
+
+
 def test_simulator_flasher_success_with_progress(firmware_repo):
     register_firmware(firmware_repo, version="2.0.0")
     events: list[tuple[int, str]] = []
@@ -393,6 +403,17 @@ def test_summarize_tool_error_keeps_serial_link_failure():
     assert summarize_tool_error(f"Packet content transfer stopped (received 12 bytes)\n{raw}") == (
         "Packet content transfer stopped (received 12 bytes)"
     )
+
+
+
+def test_summarize_tool_error_keeps_missing_stub_message():
+    """打包版漏了 esptool stub JSON 时，报错不能被最后一行 Detecting chip type 盖掉。"""
+    error = (
+        "Flasher stub data is missing for ESP32-S3. \n"
+        "This means the esptool installation is incomplete or broken - stub JSON files were removed"
+    )
+    raw = "Connecting...\nDetecting chip type... ESP32-S3"
+    assert summarize_tool_error(f"{error}\n{raw}") == "Flasher stub data is missing for ESP32-S3."
 
 
 def test_register_firmware_records_hex_address_range(tmp_path, monkeypatch):

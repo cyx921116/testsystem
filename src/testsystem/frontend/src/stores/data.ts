@@ -4,6 +4,7 @@
  */
 import { reactive } from "vue";
 import { api } from "../lib/api";
+import { FIRMWARE_COMPONENTS } from "../lib/constants";
 import type { FirmwareItem, FlasherProfiles, MasterItem, ScriptInfo, StationSettings } from "../lib/types";
 import { toast } from "./toast";
 
@@ -24,6 +25,10 @@ export const data = reactive({
   },
   settings: null as StationSettings | null,
   firmware: [] as FirmwareItem[],
+  /** 固件部件名单（固件管理页「部件管理」维护）：初值是种子默认，loadFirmware 时以后端为准 */
+  firmwareComponents: [...FIRMWARE_COMPONENTS] as string[],
+  /** 各部件在固件仓里被多少个版本引用（部件管理的删除保护与引用数展示用） */
+  componentUsage: {} as Record<string, number>,
   /** 烧录通道（固件烧录页维护）：流程 flash 动作与烧录台按名字选用 */
   flashProfiles: null as FlasherProfiles | null,
   /** 运行完成时递增，报告中心监听后自动刷新列表。 */
@@ -119,6 +124,14 @@ export async function loadFirmware(silent = false) {
     data.firmware = await api<FirmwareItem[]>("/api/firmware");
   } catch (error) {
     if (!silent) toast((error as Error).message, "error");
+  }
+  // 部件名单与引用数跟着固件仓一起刷；失败保留当前值（初值 = 种子默认），不弹窗打断页面
+  try {
+    const components = await api<{ components: string[]; usage: Record<string, number> }>("/api/firmware/components");
+    data.firmwareComponents = components.components?.length ? components.components : [...FIRMWARE_COMPONENTS];
+    data.componentUsage = components.usage || {};
+  } catch {
+    /* 名单拉不到就沿用上一份（或种子默认），固件列表本身不受影响 */
   }
 }
 

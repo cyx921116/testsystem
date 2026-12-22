@@ -2,20 +2,24 @@
 /**
  * 步骤列表编辑模式：以卡片列表逐条编辑测试项与动作。
  * v1 步骤式流程全部步骤都是测试项；v2 控制流也允许用列表看顶层节点：
- * 测试项照常展开编辑，控制节点（条件/并行/循环/子任务）只显示摘要并引导到大纲编辑。
+ * 测试项照常展开编辑，控制节点（条件/并行/循环/子任务）显示摘要并引导到大纲编辑。
+ * 任意位置都能插入任意节点类型（「＋ / ▾」插入线或上方「＋ 添加节点」菜单，含并行执行）；
+ * v1 引入控制节点时自动升级为 v2，普通测试项编辑仍保持 v1（可单步调试）。
  * 每行默认只显示摘要（序号 / 名称 / 协议 / 动作数），点开就地编辑字段与动作——
  * 长流程先看全貌，需要时再展开；「展开全部 / 收起全部」一次控制。
- * 与大纲、JSON 共享同一份草稿，所有编辑为不可变更新；v1 流程的编辑保持 v1（可单步调试）。
+ * 与大纲、JSON 共享同一份草稿，所有编辑为不可变更新。
  */
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { protocolLabel, protocolLabels, protocolTypes } from "../lib/constants";
 import { actionLabels, nodeLabels } from "./types";
 import type { Action, FlowNode, NodeType } from "./types";
-import { clone, createAction, createNode, duplicateFlowNode, insertActionAt, insertNode, moveStep, removeAction, removeStep, updateNode } from "./model";
+import { clone, createAction, duplicateFlowNode, insertActionAt, insertNode, moveStep, prepareNodeForInsert, removeAction, removeStep, updateNode } from "./model";
 import ActionFields from "./ActionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
+import DiagnosticParamsPicker from "./DiagnosticParamsPicker.vue";
 import TypeAdder from "./TypeAdder.vue";
 import { actionTitle, actionSummary } from "./actionText";
+import { DIAG_CONTROLS, DIAG_INFOS, DIAG_MONITORS } from "../lib/deviceDiagnostics";
 
 const props = defineProps<{ draft: any; flowKey?: number | null }>();
 const emit = defineEmits<{ change: [draft: any]; openOutline: [] }>();
@@ -92,6 +96,16 @@ const canExpand = computed(() => expandableIndexes.value.length > 0);
 /** 控制节点没有列表内表单：点击行直接切到大纲继续编辑。 */
 function openOutline() {
   emit("openOutline");
+}
+
+/** 在指定位置插入任意类型节点：测试项展开编辑，控制节点（并行/条件/循环/子任务）引导到大纲。 */
+function addNodeAt(index: number, type: NodeType) {
+  const { base, node } = prepareNodeForInsert(props.draft, type);
+  const sequence = base.steps || [];
+  const at = Math.min(Math.max(index, 0), sequence.length);
+  emit("change", insertNode(base, ["steps"], at, node));
+  expanded.value = type === "test" ? new Set([at]) : new Set();
+  activeAction.value = null;
 }
 
 /**
@@ -213,9 +227,7 @@ function removeStepAt(si: number) {
 
 /** 在指定位置插入一个测试项并展开它（步骤卡片之间的插入线用）。 */
 function insertStepAt(index: number) {
-  emit("change", insertNode(props.draft, ["steps"], index, createNode("test")));
-  expanded.value = new Set([index]);
-  activeAction.value = null;
+  addNodeAt(index, "test");
 }
 
 /** 复制节点（容器节点连分支一起递归复制），插到原节点下方并展开。 */
@@ -229,32 +241,51 @@ function duplicateStep(si: number) {
 
 onBeforeUnmount(stopExpand);
 
-/** 在末尾添加一个测试项并直接展开它。 */
-function addStep() {
-  const index = steps.value.length;
-  emit("change", insertNode(props.draft, ["steps"], index, createNode("test")));
-  expanded.value = new Set([...expanded.value, index]);
-}
-
 function actionsOf(step: any): any[] {
   return step.actions || [];
+}
+
+const DIAG_TOTAL = DIAG_CONTROLS.length + DIAG_MONITORS.length + DIAG_INFOS.length;
+
+/** 步骤摘要里的诊断弹窗配置提示：没配返回空（保持原摘要），配了显示「整个」或「N 项」。 */
+function diagSummary(step: any): string {
+  const count = Array.isArray(step.diagnostic_params) ? step.diagnostic_params.length : 0;
+  if (!count) return "";
+  return count >= DIAG_TOTAL ? "整个诊断" : `诊断 ${count} 项`;
 }
 </script>
 
 <template>
   <div class="steps-container">
     <div class="steps-toolbar">
-      <button type="button" class="step-add" @click="addStep">＋ 添加测试项</button>
-      <button type="button" class="step-link" :disabled="!canExpand" @click="expandAll">展开全部</button>
-      <button type="button" class="step-link" :disabled="!expanded.size" @click="collapseAll">收起全部</button>
-      <span class="steps-hint">{{ isV1 ? "步骤式流程按顺序执行；点一行展开字段与动作" : "v2 控制流：这里列出顶层节点；控制节点请到大纲编辑" }}</span>
+      <TypeAdder
+        :options="nodeLabels"
+        label="＋ 添加节点"
+        title="添加测试项、条件判断、并行执行、循环或子任务"
+        @add="(type) => addNodeAt(steps.length, type as NodeType)"
+      />
+      <span
+        class="steps-info"
+        :title="isV1 ? '步骤式流程按顺序执行；点击一行展开字段与动作；添加条件/并行/循环等控制节点会升级为 v2 控制流' : 'v2 控制流：这里编辑顶层测试项；并行/条件/循环的结构在「大纲」模式编辑'"
+      >ⓘ</span>
+      <div class="steps-toolbar-right">
+        <button type="button" class="step-link" :disabled="!canExpand" title="展开全部步骤" @click="expandAll">展开</button>
+        <button type="button" class="step-link" :disabled="!expanded.size" title="收起全部步骤" @click="collapseAll">收起</button>
+      </div>
     </div>
 
     <div class="steps-list">
       <template v-for="(step, si) in steps" :key="`step-${si}`">
-        <!-- 步骤间插入线：点击在该位置插入测试项 -->
+        <!-- 步骤间插入线：＋ 插入测试项，▾ 选择任意节点类型（含并行/条件/循环/子任务） -->
         <div v-if="si === 0" class="step-insert">
           <button type="button" title="在此插入测试项" @click="insertStepAt(0)">＋</button>
+          <TypeAdder
+            :options="nodeLabels"
+            label="▾"
+            compact
+            title="选择节点类型并插入（含并行/条件/循环/子任务）"
+            @add="(type) => addNodeAt(0, type as NodeType)"
+          />
           <span class="step-insert-line" />
         </div>
         <section
@@ -270,13 +301,14 @@ function actionsOf(step: any): any[] {
             :title="expanded.has(si) ? '收起' : '展开编辑'"
             @click.stop="toggle(si)"
           >{{ expanded.has(si) ? "▾" : "▸" }}</button>
-          <span v-else class="step-caret step-caret-leaf" title="控制节点在大纲模式编辑">◆</span>
+          <span v-else class="step-caret step-caret-leaf" title="控制节点在大纲模式编辑（点击切到大纲）">◆</span>
           <span class="step-number">{{ si + 1 }}</span>
           <strong>{{ step.name || "（未命名）" }}</strong>
           <span v-if="isTestNode(step) && step.disabled" class="step-disabled-chip" title="执行时跳过此项；展开后可取消屏蔽">已屏蔽</span>
           <span v-if="!isTestNode(step)" class="step-type-chip">{{ nodeLabels[nodeTypeOf(step)] }}</span>
-          <span v-if="isTestNode(step)" class="step-meta" :title="protocolLabel(step.protocol)">{{ actionsOf(step).length }} 动作</span>
-          <span v-else class="step-meta control-summary">{{ controlSummary(step) }} · 在大纲编辑</span>
+          <span v-if="isTestNode(step)" class="step-meta">{{ protocolLabel(step.protocol) }} · {{ actionsOf(step).length }} 动作</span>
+          <span v-if="isTestNode(step) && step.protocol === 'carvera' && step.diagnostic_params?.length" class="step-diag-chip" title="人工弹窗只显示并醒目高亮所勾选的设备诊断参数">{{ diagSummary(step) }}</span>
+          <span v-else-if="!isTestNode(step)" class="step-meta control-summary">{{ controlSummary(step) }} · 在大纲编辑</span>
           <div class="step-order" @click.stop>
             <button type="button" title="上移" :disabled="si === 0" @click="move(si, -1)">↑</button>
             <button type="button" title="下移" :disabled="si === steps.length - 1" @click="move(si, 1)">↓</button>
@@ -304,26 +336,32 @@ function actionsOf(step: any): any[] {
               </select>
             </div>
           </div>
-          <label class="step-disabled-row">
+          <label class="step-disabled-row" title="断言/执行失败时弹窗让操作员决定：重测=整项从头重跑且次数不限，不重测=按失败收场；勾选后自动重试不再生效，老化流程不支持">
             <input
               type="checkbox"
               :checked="step.retry_ask === true"
               @change="updateStepField(si, 'retry_ask', ($event.target as HTMLInputElement).checked)"
             >
-            失败后询问是否重测（断言/执行失败时弹窗让操作员决定：重测=整项从头重跑且次数不限，不重测=按失败收场；勾选后自动重试不再生效，老化流程不支持）
+            失败后询问是否重测（弹窗由操作员决定是否重跑整项）
           </label>
-          <label class="step-disabled-row">
+          <label class="step-disabled-row" title="执行时跳过此项、不占用通讯/烧录资源，报告显示 SKIP">
             <input
               type="checkbox"
               :checked="step.disabled === true"
               @change="updateStepField(si, 'disabled', ($event.target as HTMLInputElement).checked)"
             >
-            屏蔽此项测试（执行时跳过、不占用通讯/烧录资源，报告显示 SKIP）
+            屏蔽此项（执行时跳过，报告显示 SKIP）
           </label>
           <div class="step-comm">
             <CommItemPicker :protocol="step.protocol" :comm="step.comm" @change="(comm) => updateStepField(si, 'comm', comm)" />
           </div>
-          <div class="actions-label"><strong>逻辑动作（依次执行）</strong></div>
+          <div v-if="step.protocol === 'carvera'" class="step-diagnostics">
+            <DiagnosticParamsPicker
+              :value="step.diagnostic_params || []"
+              @change="(value) => updateStepField(si, 'diagnostic_params', value)"
+            />
+          </div>
+          <div class="actions-label"><strong>执行动作（依次执行）</strong><span>{{ actionsOf(step).length }} 个</span></div>
           <div class="action-list">
             <template v-for="(action, ai) in actionsOf(step)" :key="ai">
               <div class="action-insert">
@@ -350,11 +388,18 @@ function actionsOf(step: any): any[] {
         </section>
         <div class="step-insert">
           <button type="button" title="在此插入测试项" @click="insertStepAt(si + 1)">＋</button>
+          <TypeAdder
+            :options="nodeLabels"
+            label="▾"
+            compact
+            title="选择节点类型并插入（含并行/条件/循环/子任务）"
+            @add="(type) => addNodeAt(si + 1, type as NodeType)"
+          />
           <span class="step-insert-line" />
         </div>
       </template>
 
-      <div v-if="!steps.length" class="steps-empty">尚无测试项，点上方「＋ 添加测试项」开始。</div>
+      <div v-if="!steps.length" class="steps-empty">尚无节点，点上方「＋ 添加节点」开始。</div>
     </div>
   </div>
 </template>
@@ -362,21 +407,27 @@ function actionsOf(step: any): any[] {
 <style scoped>
 /* 步骤列表：工具条 + 可折叠的步骤行（展开后在该行内编辑字段与动作） */
 .steps-container { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.steps-toolbar { display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.steps-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.steps-toolbar :deep(.type-adder-trigger) { padding: 5px 10px; font-size: 11.5px; }
+.steps-info { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; color: var(--text-3); font-size: 11px; cursor: help; }
+.steps-info:hover { color: var(--text-2); background: var(--surface-3); }
+.steps-toolbar-right { display: flex; align-items: center; gap: 2px; margin-left: auto; }
 .step-add { padding: 5px 10px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface); font-size: 11.5px; }
 .step-add:hover { border-color: var(--primary); background: var(--primary-soft); }
-.step-link { padding: 4px 9px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-2); background: var(--surface); font-size: 11.5px; }
-.step-link:hover { color: var(--primary-strong); border-color: var(--primary); background: var(--primary-soft); }
+.step-link { padding: 4px 8px; border: 1px solid transparent; border-radius: 6px; color: var(--text-2); background: transparent; font-size: 11.5px; }
+.step-link:hover { color: var(--primary-strong); background: var(--primary-soft); }
 .step-link:disabled { opacity: .35; pointer-events: none; }
-.steps-hint { margin-left: auto; color: var(--text-3); font-size: 11px; }
 
-.steps-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 10px 24px; }
+.steps-list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px 24px; }
 /* 步骤卡片之间的插入线：3px 细条，＋ 浮在边界上，悬停相邻卡片时出现 */
 .step-insert { position: relative; z-index: 2; height: 3px; }
 .step-insert > button { position: absolute; left: 24px; top: -5px; opacity: 0; pointer-events: none; flex: none; display: grid; place-items: center; width: 14px; height: 14px; padding: 0; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--surface); color: var(--text-3); font-size: 10px; line-height: 1; }
-.step-insert-line { position: absolute; left: 44px; right: 6px; top: 1px; height: 1px; background: var(--border); opacity: .3; }
+.step-insert :deep(.type-adder) { position: absolute; left: 40px; top: -5px; opacity: 0; pointer-events: none; }
+.step-insert-line { position: absolute; left: 58px; right: 6px; top: 1px; height: 1px; background: var(--border); opacity: .3; }
 .step-item:hover + .step-insert > button,
-.step-insert:hover > button { opacity: 1; pointer-events: auto; }
+.step-item:hover + .step-insert :deep(.type-adder),
+.step-insert:hover > button,
+.step-insert:hover :deep(.type-adder) { opacity: 1; pointer-events: auto; }
 .step-item:hover + .step-insert .step-insert-line,
 .step-insert:hover .step-insert-line { background: var(--primary); opacity: 1; }
 .step-insert button:hover { border-color: var(--primary); color: var(--primary-strong); background: var(--primary-soft); }
@@ -399,8 +450,8 @@ function actionsOf(step: any): any[] {
 /* 已屏蔽：执行时跳过，摘要行用胶囊标出，名称淡化 */
 .step-disabled-chip { flex: none; padding: 1px 6px; border-radius: 4px; color: var(--warning); background: var(--warning-soft); font-size: 10px; font-weight: 700; }
 .step-item.disabled-node .step-summary > strong { color: var(--text-3); }
-.step-disabled-row { display: flex; align-items: center; gap: 7px; margin: 2px 0 8px; padding: 7px 9px; border: 1px dashed var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text-2); font-size: 11.5px; cursor: pointer; }
-.step-disabled-row input { width: 15px; height: 15px; accent-color: var(--warning); }
+.step-disabled-row { display: flex; align-items: center; gap: 6px; margin: 0 0 5px; padding: 4px 2px; color: var(--text-2); font-size: 11px; line-height: 1.5; cursor: pointer; }
+.step-disabled-row input { width: 14px; height: 14px; margin: 0; flex: none; accent-color: var(--warning); }
 .control-summary { color: var(--link); }
 .step-item.control .step-number { border-style: dashed; }
 .step-number {
@@ -421,6 +472,11 @@ function actionsOf(step: any): any[] {
 .step-summary strong { flex: 1 1 auto; overflow: hidden; font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
 .step-meta { flex: none; color: var(--text-3); font-size: 10.5px; }
 .step-summary:hover .step-meta, .step-item.open .step-meta { display: none; }
+.step-diag-chip {
+  flex: none; padding: 1px 7px; border-radius: 999px;
+  background: var(--primary-soft); color: var(--primary-strong);
+  font-size: 10.5px; font-weight: 600; white-space: nowrap;
+}
 .step-order { display: none; flex: none; gap: 1px; }
 .step-summary:hover .step-order, .step-item.open .step-order { display: flex; }
 .step-order button { width: 21px; height: 21px; padding: 0; border: none; border-radius: 4px; background: transparent; color: var(--text-3); font-size: 11px; }
@@ -434,9 +490,11 @@ function actionsOf(step: any): any[] {
 .step-fields input, .step-fields select { width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font-size: 12px; }
 .step-fields input:focus, .step-fields select:focus { border-color: var(--primary); outline: none; }
 .step-comm { padding-bottom: 4px; }
+.step-diagnostics { padding-bottom: 6px; }
 .step-comm :deep(.comm-picker) { max-width: 520px; }
-.actions-label { padding: 4px 0 6px; }
+.actions-label { display: flex; align-items: baseline; gap: 6px; padding: 8px 0 5px; }
 .actions-label strong { color: var(--text-2); font-size: 11.5px; }
+.actions-label span { color: var(--text-3); font-size: 10.5px; }
 /* 动作：默认一行摘要（点击展开编辑表单），同一时刻只渲染一个编辑表单 */
 .action-list { display: flex; flex-direction: column; gap: 2px; }
 /* 动作插入线：3px 细条，＋ 浮在边界上，悬停相邻动作时出现 */
@@ -466,4 +524,8 @@ function actionsOf(step: any): any[] {
 .action-editor { padding: 4px 10px 10px; }
 .steps-empty { padding: 48px 16px; color: var(--text-3); text-align: center; font-size: 12px; }
 @media (max-width: 1100px) { .step-fields { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 700px) {
+  .step-fields { grid-template-columns: 1fr; }
+  .action-type { min-width: 72px; }
+}
 </style>

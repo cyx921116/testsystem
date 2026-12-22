@@ -12,6 +12,7 @@ from hub_console_helpers import login, make_hub
 from hub_stats_helpers import (
     add_site,
     ago,
+    ago_in_day,
     item,
     make_cloud,
     measure,
@@ -77,42 +78,42 @@ def seed_extras(db) -> None:
     db.execute(
         "INSERT OR REPLACE INTO stations(code, name, line, station_type, enabled, revision, updated_at) "
         "VALUES ('ST-Z', 'Z 工站', '二线', '', 1, 1, ?)",
-        (ago(minutes=0),),
+        (ago_in_day(minutes=0),),
     )
     db.execute(
         "INSERT OR REPLACE INTO products(code, name, spec, description, enabled, revision, updated_at) "
         "VALUES ('PROD-2', '产品二', '', '', 1, 1, ?)",
-        (ago(minutes=0),),
+        (ago_in_day(minutes=0),),
     )
     seed_flow(db, "flow_1", "整机测试")
     seed_flow(db, "flow_2", "老化后测试")
     for code, name in (("E01", "按键不良"), ("E02", "主板不良")):
         db.execute("INSERT OR REPLACE INTO repair_codes(code, name, category, sort, updated_at) VALUES (?, ?, '', 1, ?)",
-                   (code, name, ago(minutes=0)))
+                   (code, name, ago_in_day(minutes=0)))
     seed_line(db)
-    seed_report(db, "RPT-06", "SN-004", "PASS", operator="bob", finished_at=ago(minutes=30), station="ST-B",
+    seed_report(db, "RPT-06", "SN-004", "PASS", operator="bob", finished_at=ago_in_day(minutes=30), station="ST-B",
                 product="PROD-2", flow="flow_2", items=[measure("电压检测", 5.05)])
     for number in range(2):
-        seed_report(db, f"RPT-P{number}", f"SN-P{number}", "PASS", finished_at=ago(hours=30))
-    seed_report(db, "RPT-DBG", "SN-DBG", "PASS", operator="bob", debug=True, finished_at=ago(minutes=10), duration_ms=5000)
-    seed_report(db, "RPT-DEL", "SN-DEL", "FAIL", finished_at=ago(minutes=8), deleted=True)
+        seed_report(db, f"RPT-P{number}", f"SN-P{number}", "PASS", finished_at=ago_in_day(hours=30))
+    seed_report(db, "RPT-DBG", "SN-DBG", "PASS", operator="bob", debug=True, finished_at=ago_in_day(minutes=10), duration_ms=5000)
+    seed_report(db, "RPT-DEL", "SN-DEL", "FAIL", finished_at=ago_in_day(minutes=8), deleted=True)
     for number in range(3):
-        seed_scan(db, f"SN-S{number}", created_at=ago(minutes=60 - number))
-    seed_scan(db, "SN-001", allowed=False, reason="passed", created_at=ago(minutes=1))
+        seed_scan(db, f"SN-S{number}", created_at=ago_in_day(minutes=60 - number))
+    seed_scan(db, "SN-001", allowed=False, reason="passed", created_at=ago_in_day(minutes=1))
     for number in range(2):
         seed_flash(db, f"SN-F{number}", duration_ms=1000)
     seed_flash(db, "SN-F9", ok=False, duration_ms=2000, message="校验失败", firmware="boot.bin", version="2.0.0")
-    seed_flash_job(db, "SN-J1", "OK", created_at=ago(minutes=40), started_at=ago(minutes=39), finished_at=ago(minutes=38),
+    seed_flash_job(db, "SN-J1", "OK", created_at=ago_in_day(minutes=40), started_at=ago_in_day(minutes=39), finished_at=ago_in_day(minutes=38),
                    duration_ms=60000)
-    seed_flash_job(db, "SN-J2", "FAIL", created_at=ago(minutes=37), started_at=ago(minutes=36), finished_at=ago(minutes=35),
+    seed_flash_job(db, "SN-J2", "FAIL", created_at=ago_in_day(minutes=37), started_at=ago_in_day(minutes=36), finished_at=ago_in_day(minutes=35),
                    duration_ms=30000)
-    seed_flash_job(db, "SN-J3", "RUNNING", created_at=ago(minutes=2))
-    seed_aging(db, "SN-A1", "PASS", started_at=ago(minutes=60), finished_at=ago(minutes=20), passes=3, channel_no=1)
-    seed_aging(db, "SN-A2", "FAIL", started_at=ago(minutes=60), finished_at=ago(minutes=20), passes=1, fails=1, channel_no=2)
-    seed_aging(db, "SN-A3", "RUNNING", started_at=ago(minutes=30), passes=2, channel_no=3)
-    seed_repair(db, "SN-003", created_at=ago(minutes=33), defect_code="E01", result="FIXED", minutes=30, report_no="RPT-04")
-    seed_repair(db, "SN-006", created_at=ago(minutes=18), defect_code="E02", result="SCRAP", minutes=45, report_no="RPT-08")
-    seed_repair(db, "SN-005", created_at=ago(minutes=24), defect_code="E01", result="", minutes=10, report_no="RPT-07")
+    seed_flash_job(db, "SN-J3", "RUNNING", created_at=ago_in_day(minutes=2))
+    seed_aging(db, "SN-A1", "PASS", started_at=ago_in_day(minutes=60), finished_at=ago_in_day(minutes=20), passes=3, channel_no=1)
+    seed_aging(db, "SN-A2", "FAIL", started_at=ago_in_day(minutes=60), finished_at=ago_in_day(minutes=20), passes=1, fails=1, channel_no=2)
+    seed_aging(db, "SN-A3", "RUNNING", started_at=ago_in_day(minutes=30), passes=2, channel_no=3)
+    seed_repair(db, "SN-003", created_at=ago_in_day(minutes=33), defect_code="E01", result="FIXED", minutes=30, report_no="RPT-04")
+    seed_repair(db, "SN-006", created_at=ago_in_day(minutes=18), defect_code="E02", result="SCRAP", minutes=45, report_no="RPT-08")
+    seed_repair(db, "SN-005", created_at=ago_in_day(minutes=24), defect_code="E01", result="", minutes=10, report_no="RPT-07")
 
 
 def test_dashboard_kpis_follow_the_definitions(hub):
@@ -297,14 +298,14 @@ def test_cloud_dashboard_merges_sites_and_recomputes_rates(tmp_path):
         for index in range(10):
             passed = index < 8
             seed_report(ctx.data_for("huaibei"), f"RPT-H{index}", f"SN-H{index}", "PASS" if passed else "FAIL",
-                        finished_at=ago(minutes=30 - index),
+                        finished_at=ago_in_day(minutes=30 - index),
                         items=[item("按键检测", "PASS" if passed else "FAIL", message="" if passed else "按键无响应")])
         for index in range(4):
             passed = index < 1
             seed_report(ctx.data_for("shenzhen"), f"RPT-S{index}", f"SN-S{index}", "PASS" if passed else "FAIL",
-                        finished_at=ago(minutes=20 - index), items=[item("按键检测", "PASS" if passed else "FAIL",
+                        finished_at=ago_in_day(minutes=20 - index), items=[item("按键检测", "PASS" if passed else "FAIL",
                                                                          message="" if passed else "按键无响应")])
-        seed_repair(ctx.data_for("shenzhen"), "SN-S1", created_at=ago(minutes=5), result="")
+        seed_repair(ctx.data_for("shenzhen"), "SN-S1", created_at=ago_in_day(minutes=5), result="")
 
         data = client.get("/api/hub/dashboard", params={"range": "24h"})
         assert data.status_code == 200, data.text

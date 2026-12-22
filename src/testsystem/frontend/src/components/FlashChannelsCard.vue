@@ -12,6 +12,7 @@ import { data, loadFlasherProfiles } from "../stores/data";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 import { BACKEND_FIELDS, backendLabels } from "../lib/flashBackends";
+import type { BackendField } from "../lib/flashBackends";
 import FlashBackendFields from "./FlashBackendFields.vue";
 
 const flashers = ref<FlasherInfo[]>([]);
@@ -22,7 +23,9 @@ const editing = ref(false);
 const editName = ref("");
 const editBackend = ref("simulator");
 const editForm = reactive<Record<string, any>>({});
+const editFormInitial = reactive<Record<string, any>>({});
 const editJson = ref("{}");
+const editJsonDirty = ref(false);
 const editOriginalName = ref("");
 const savingProfiles = ref(false);
 const testingChannel = ref(false);
@@ -95,11 +98,15 @@ async function refreshSerialPorts() {
 
 function loadEditForm(config: Record<string, any>) {
   Object.keys(editForm).forEach((key) => delete editForm[key]);
+  Object.keys(editFormInitial).forEach((key) => delete editFormInitial[key]);
   editFields.value.forEach((field) => {
     const value = config[field.key] ?? field.default;
-    editForm[field.key] = field.type === "checkbox" ? Boolean(value) : value ?? "";
+    const initial = field.type === "checkbox" ? Boolean(value) : value ?? "";
+    editForm[field.key] = initial;
+    editFormInitial[field.key] = initial;
   });
   editJson.value = JSON.stringify(config ?? {}, null, 2);
+  editJsonDirty.value = false;
 }
 
 function startAdd() {
@@ -132,15 +139,36 @@ function onBackendChange() {
   loadEditForm({});
 }
 
+/** 比较表单值是否变化：复选框按真假、数字/文本统一成字符串（输入框编辑后会变成字符串）。 */
+function formValueKey(field: BackendField, value: unknown): string {
+  if (field.type === "checkbox") return Boolean(value) ? "1" : "0";
+  if (value === "" || value == null) return "";
+  return String(value);
+}
+
+/**
+ * 表单值 + 完整 JSON 合并成要保存的通道参数。
+ *
+ * 规则：表单里改过的字段优先；没改过的字段保留 JSON 里的当前值（所以直接编辑
+ * 「完整 JSON 参数」再保存也能生效，不会被表单的旧值覆盖回去）；JSON 里删掉的
+ * 键也不再被表单默认值偷偷补回。JSON 没动过时，缺失的字段照旧补上表单默认值。
+ */
 function collectChannelConfig(): Record<string, unknown> {
   const config = parseJsonField(editJson.value || "{}", "通道参数");
   if (!config || Array.isArray(config) || typeof config !== "object") throw new Error("通道参数必须是 JSON 对象");
   editFields.value.forEach((field) => {
     const value = editForm[field.key];
+    const changed = formValueKey(field, value) !== formValueKey(field, editFormInitial[field.key]);
+    const keyPresent = Object.prototype.hasOwnProperty.call(config, field.key);
+    if (!changed && (keyPresent || editJsonDirty.value)) return;
     if (field.type === "checkbox") config[field.key] = Boolean(value);
     else if (field.type === "number") {
-      if (value === "" || value == null) return;
-      config[field.key] = Number(value);
+      if (value === "" || value == null) {
+        delete config[field.key];
+        return;
+      }
+      const numeric = Number(value);
+      if (!Number.isNaN(numeric)) config[field.key] = numeric;
     } else if (value !== "" && value != null) config[field.key] = value;
     else delete config[field.key];
   });
@@ -336,7 +364,7 @@ onMounted(loadAll);
       >{{ showAdvanced ? "收起高级参数" : "显示高级参数（工具路径 / 超时）" }}</button>
       <details class="advanced-editor">
         <summary>完整 JSON 参数 <span>可填写后端特定的扩展参数</span></summary>
-        <textarea v-model="editJson" class="code-input" rows="5" spellcheck="false" />
+        <textarea v-model="editJson" class="code-input" rows="5" spellcheck="false" @input="editJsonDirty = true" />
       </details>
       <div class="form-actions">
         <span v-if="channelResult.text" :class="channelResult.kind">{{ testingChannel ? "" : channelResult.text }}</span>

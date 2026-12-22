@@ -458,8 +458,8 @@ onBeforeUnmount(() => window.clearInterval(listTimer));
 .bar-state { flex: 1 1 260px; }
 .bar-state .dot { width: 8px; height: 8px; }
 .bar-flow { min-width: 0; }
-.bar-title { display: block; overflow: hidden; color: var(--text); font-size: 13.5px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
-.bar-sub { display: block; overflow: hidden; color: var(--text-3); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+.bar-title { display: block; color: var(--text); font-size: 13.5px; font-weight: 700; overflow-wrap: anywhere; }
+.bar-sub { display: block; color: var(--text-3); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .publish-bar .progress { width: 110px; }
 .bar-actions { display: flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
 .bar-actions .btn svg { margin-right: 4px; }
@@ -471,11 +471,11 @@ onBeforeUnmount(() => window.clearInterval(listTimer));
   border: 1px dashed var(--border); border-radius: var(--radius);
   background: rgba(34, 211, 238, .03);
 }
-.dist-device { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; }
+.dist-device { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; font-size: 12px; }
 .dist-code { flex: none; color: var(--text); white-space: nowrap; }
-.dist-name { flex: 1 1 auto; overflow: hidden; color: var(--text-2); text-overflow: ellipsis; white-space: nowrap; }
+.dist-name { flex: 1 1 120px; min-width: 0; color: var(--text-2); overflow-wrap: anywhere; }
 .dist-device .badge { flex: none; }
-.dist-device .bar-note { flex: none; margin-left: auto; overflow: hidden; text-overflow: ellipsis; }
+.dist-device .bar-note { flex: 1 1 auto; margin-left: auto; white-space: normal; }
 
 /* 选站点 */
 .pick-site { gap: 12px; }
@@ -487,7 +487,7 @@ onBeforeUnmount(() => window.clearInterval(listTimer));
 .conflict-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .conflict-card { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
 .conflict-card .card-eyebrow { color: var(--text-3); font-size: 11px; letter-spacing: .08em; }
-.conflict-card strong { overflow: hidden; color: var(--text); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.conflict-card strong { color: var(--text); font-size: 14px; overflow-wrap: anywhere; }
 .conflict-card span { color: var(--text-2); font-size: 12px; }
 .conflict-card.remote { border-color: color-mix(in srgb, var(--c-blue) 45%, transparent); }
 .conflict-card.draft { border-color: color-mix(in srgb, var(--warning) 50%, transparent); }

@@ -25,7 +25,8 @@ from typing import Any, Callable
 
 from ..comm_resources import serial_resource_key
 from ..flasher import (BaseFlasher, FlashError, ProgressCallback, find_firmware,
-                       save_flash_log, summarize_tool_error, validate_flash_request)
+                       resolve_flash_timeout_ms, save_flash_log, summarize_tool_error,
+                       validate_flash_request)
 from ..utils import utc_now
 
 
@@ -33,6 +34,12 @@ from ..utils import utc_now
 #: （esptool 丢包后内部重试会撞上已结束的 slip_reader 生成器，表现为空 StopIteration）
 _TRANSIENT_ERROR_MARKERS = (
     "StopIteration",
+    "SerialTimeoutException",
+    "Write timeout",
+    "Read timeout",
+    "Failed to start stub",
+    "There was no response",
+    "Response doesn't match request",
     "通讯中断",
     "丢包",
     "Cannot configure port",
@@ -83,6 +90,12 @@ def _is_port_open_error(text: str) -> bool:
 #: 端口自动跟随只认这个 VID，避免误抓台架上别的串口设备（FTDI/CP210x/CH340）。
 ESP_NATIVE_USB_VID = 0x303A
 
+#: 首次握手与上传 stub 用的 ROM 默认波特率（与官方 esptool CLI 一致：先 115200
+#: 连上、传完 stub，再用 change_baud 切到配置的高速波特率）。直接拿 921600 做握手
+#: 和 stub 上传，在部分 USB 桥/线缆上会丢包或写超时，表现为卡在 Detecting chip
+#: type 或刚连上就失败。
+ESP_ROM_BAUD = 115200
+
 
 class _SilenceHeartbeat:
     """烧录长阶段的心跳：静默超过间隔就按最后阶段名续播“已 N 秒”。
@@ -129,13 +142,24 @@ class EsptoolFlasher(BaseFlasher):
 
     config 字段：port、baudrate（默认 921600）、base_address（默认 "0x0"，单文件
     整包烧 0x0；只烧应用镜像填 0x10000）、no_stub（默认 false）、connect_mode
-    （默认 default_reset）、retries（默认 1：USB 串口偶发断链时整包重烧次数）、
-    erase_guard（默认 true：检测到 Flash 加密/安全启动时拒绝擦除，防止把量产
-    加密芯片刷成砖）。
+    （默认 default_reset）、timeout_ms（留空 = 按固件大小自动估算：stub 模式
+    至少 3 分钟、约 2 分钟 + 1 秒/32KB；no_stub 慢速模式约 3 分钟 + 1 秒/8KB；
+    显式填写时按保存值原样生效）、retries（默认 1：USB 串口偶发断链时整包重烧
+    次数）、erase_guard（默认 true：检测到 Flash 加密/安全启动时拒绝擦除，防止
+    把量产加密芯片刷成砖）、full_erase（默认 false：默认只擦固件覆盖的扇区——
+    写入命令 flash_defl_begin/flash_begin 本身按扇区擦，与 esptool CLI 默认行为
+    一致；勾选后先整片擦再写入，大容量芯片要多花 1~2 分钟）、verify_boot（默认
+    true：烧完读回 0x0 的 ESP 镜像头做启动健康门禁——只烧了应用镜像而 bootloader
+    缺失/损坏时文件校验照样通过但板子起不来，这里会判失败；特殊布局可关）。
     """
 
     name = "esptool"
     serial_port_key = "port"
+
+    #: ESP image 镜像头魔数（0xE9）：bootloader 区（0x0）第一个字节必是它，
+    #: merge 整包从 0x0 烧的镜像头也是它。读回不是这个值说明启动区不是有效
+    #: 镜像（空/坏/没烧 bootloader）——板子不会启动。
+    BOOT_IMAGE_MAGIC = 0xE9
 
     def probe(self) -> dict[str, Any]:
         """检查 esptool 已安装、串口号已配置且在位。"""
@@ -177,10 +201,14 @@ class EsptoolFlasher(BaseFlasher):
         if not data:
             raise FlashError(f"固件文件为空：{firmware['name']}")
         started = time.monotonic()
+        timeout_ms, timeout_source = self._resolve_timeout_ms(request, data)
         attempts = self._attempts()
         for attempt in range(1, attempts + 1):
             try:
-                return self._flash_once(request, firmware, data, started, on_progress)
+                return self._flash_once(
+                    request, firmware, data, started, on_progress,
+                    timeout_ms=timeout_ms, timeout_source=timeout_source,
+                )
             except FlashError as exc:
                 transient = _is_transient_error(exc)
                 if attempt >= attempts or not transient:
@@ -202,6 +230,23 @@ class EsptoolFlasher(BaseFlasher):
         except (TypeError, ValueError):
             retries = 1
         return 1 + max(0, min(retries, 5))
+
+    def _default_timeout_ms(self, size: int, no_stub: bool = False) -> int:
+        """按固件大小估算的默认总超时（毫秒）。
+
+        真机 16MB 整包（stub 压缩写 @921600）实测约 150 秒；按 stub 模式
+        120s + 1s/32KB（16MB ≈ 10.5 分钟）留足余量。no_stub 走 ROM 慢速路径
+        （约 10KB/s 量级），按 180s + 1s/8KB 估算（16MB ≈ 37 分钟）。
+        """
+        if no_stub:
+            return max(300_000, 180_000 + size * 1000 // (8 * 1024))
+        return max(180_000, 120_000 + size * 1000 // (32 * 1024))
+
+    def _resolve_timeout_ms(self, request: dict[str, Any], data: bytes) -> tuple[int, str]:
+        """解析本次烧录总超时：请求级 > 配置 > 按大小自动估算（显式值原样生效）。"""
+        no_stub = bool(self.config.get("no_stub"))
+        default_ms = self._default_timeout_ms(len(data), no_stub)
+        return resolve_flash_timeout_ms(self.config, request.get("options"), default_ms)
 
     def _esp_native_ports(self) -> list[str]:
         """当前系统里乐鑫原生 USB 串口（VID 303A）；枚举失败返回空。"""
@@ -243,6 +288,7 @@ class EsptoolFlasher(BaseFlasher):
         """
         configured = str(self.config.get("port"))
         baud = int(self.config.get("baudrate", 921600))
+        initial_baud = min(ESP_ROM_BAUD, baud) if baud > 0 else ESP_ROM_BAUD
         connect_mode = str(self.config.get("connect_mode", "default_reset"))
         note = ""
         port = configured
@@ -252,7 +298,7 @@ class EsptoolFlasher(BaseFlasher):
                 note = picked_note
                 tick(5, f"{note}（重连 {attempt}/{self.CONNECT_ATTEMPTS}）")
             try:
-                return detect_chip(port, baud=baud, connect_mode=connect_mode), note
+                return detect_chip(port, baud=initial_baud, connect_mode=connect_mode), note
             except Exception as exc:
                 text = str(exc).strip() or type(exc).__name__
                 if not _is_port_open_error(text):
@@ -269,6 +315,27 @@ class EsptoolFlasher(BaseFlasher):
                 tick(5, f"串口 {port} 暂时不可用，等待设备恢复（{attempt + 1}/{self.CONNECT_ATTEMPTS}）")
                 self._settle_before_reconnect(port, delay)
         raise FlashError(f"串口 {port} 打不开")  # 循环必然 return/raise，兜底
+
+    def _apply_baud(self, esp: Any) -> None:
+        """连上并（如需要）启动 stub 后，把串口切到配置的高速波特率。
+
+        握手/上传 stub 始终在 ROM 默认 115200 完成（见 ESP_ROM_BAUD）；ROM 不支持
+        改波特率时保持 115200 继续烧录（与官方 esptool CLI 一致）。
+        """
+        try:
+            baud = int(self.config.get("baudrate", 921600))
+        except (TypeError, ValueError):
+            return
+        if baud <= ESP_ROM_BAUD:
+            return
+        try:
+            esp.change_baud(baud)
+        except Exception as exc:
+            from esptool.util import NotImplementedInROMError
+
+            if isinstance(exc, NotImplementedInROMError):
+                return
+            raise
 
     def _settle_before_reconnect(self, port: str, delay_s: float) -> None:
         """重连前先真睡满间隔：枚举得到串口 ≠ 驱动能打开。
@@ -311,14 +378,29 @@ class EsptoolFlasher(BaseFlasher):
         data: bytes,
         started: float,
         on_progress: ProgressCallback | None,
+        timeout_ms: int | None = None,
+        timeout_source: str = "auto",
     ) -> dict[str, Any]:
         """一次完整烧录：连接→擦除→写入→校验→复位（失败由 flash() 决定是否重试）。"""
         options = request["options"]
+        if timeout_ms is None:
+            timeout_ms, timeout_source = self._resolve_timeout_ms(request, data)
+        timeout_ms = max(1, int(timeout_ms))
+        deadline = started + timeout_ms / 1000
+
+        def check_deadline(stage: str) -> None:
+            """总超时到点即终止（不依赖单步超时；提示如何调大）。"""
+            if time.monotonic() > deadline:
+                raise FlashError(
+                    f"esptool 烧录超时（{timeout_ms} ms）：卡在“{stage}”"
+                    "——检查串口/供电，或在烧录参数里调大 timeout_ms（留空自动按固件大小估算）"
+                )
         try:
             base_address = int(str(self.config.get("base_address", "0x0")), 0)
         except ValueError as exc:
             raise FlashError(f"base_address 不是合法数字：{self.config.get('base_address')}") from exc
         no_stub = bool(self.config.get("no_stub"))
+        full_erase = bool(self.config.get("full_erase"))
         log = io.StringIO()
         esp = None
         try:
@@ -344,11 +426,18 @@ class EsptoolFlasher(BaseFlasher):
             with contextlib.redirect_stdout(log):
                 tick(5, "连接芯片")
                 esp, port_note = self._connect(detect_chip, tick)
-                details: dict[str, Any] = {"chip": esp.CHIP_NAME, "stub": not no_stub}
-                if port_note:
-                    details["port_note"] = port_note
+                check_deadline("连接芯片")
+                # Secure Download Mode 不支持 RAM 下载 / stub：与官方 esptool CLI 一致退回 ROM 模式
+                if getattr(esp, "secure_download_mode", False) or getattr(esp, "stub_is_disabled", False):
+                    no_stub = True
                 if not no_stub:
                     esp = esp.run_stub()
+                if not getattr(esp, "secure_download_mode", False):
+                    self._apply_baud(esp)
+                details: dict[str, Any] = {"chip": esp.CHIP_NAME, "stub": not no_stub,
+                                           "timeout_ms": timeout_ms, "timeout_source": timeout_source}
+                if port_note:
+                    details["port_note"] = port_note
                 tick(10, f"已连接 {esp.CHIP_NAME}")
                 address = base_address
                 # esptool 写入前补齐 4 字节对齐（_update_image_flash_params 只在烧
@@ -367,18 +456,24 @@ class EsptoolFlasher(BaseFlasher):
                         "（确认 merge-bin 的目标容量与芯片一致）"
                     )
                 if options["erase"]:
+                    check_deadline("擦除 Flash")
                     self._guarded_erase(esp)
-                    if flash_end is not None and address + len(data) >= flash_end:
-                        # 镜像已覆盖整片：跳过整片擦除。esptool 的写入命令本身就按扇区
-                        # 擦掉镜像覆盖的区域（flash_begin/flash_defl_begin "performs an
-                        # erase"，CLI 默认也不做整片擦除）；16MB 整片擦除是一个几十秒的
-                        # 高电流窗口，实测会把 USB-Serial/JTAG 直接拉掉线（设备从系统
-                        # 消失，端口打不开 FileNotFoundError）
-                        tick(15, "镜像覆盖整片：跳过整片擦除，写入时按扇区擦")
+                    covers_whole_flash = flash_end is not None and address + len(data) >= flash_end
+                    if not full_erase or covers_whole_flash:
+                        # 默认按需擦（esptool CLI 同款行为）：写入命令 flash_defl_begin /
+                        # flash_begin 本身按扇区擦掉镜像覆盖的区域，不用先整片擦——16MB
+                        # 整片擦是几十秒的高电流窗口（镜像只覆盖一部分时纯属白等），实测
+                        # 还会把 USB-Serial/JTAG 拉掉线。镜像覆盖整片时即使勾了 full_erase
+                        # 也跳过：写入本来就会擦到全部扇区，结果等价且更安全。
+                        details["erase"] = "needed"
+                        tick(15, "按需擦除：写入时按扇区擦镜像覆盖的区域")
                     else:
+                        details["erase"] = "device"
                         tick(15, "整片擦除中（最长 120 秒，取决于芯片容量）")
                         esp.erase_flash()
                         tick(20, "擦除完成")
+                else:
+                    details["erase"] = "none"
                 compress = not no_stub
                 image = zlib.compress(data, 9) if compress else data
                 tick(25, f"写入固件 {firmware['name']}")
@@ -387,6 +482,7 @@ class EsptoolFlasher(BaseFlasher):
                     timeout = self._prepare_write_timeout(esp)
                     seq = 0
                     while len(image) > 0:
+                        check_deadline("写入固件")
                         block = image[0:esp.FLASH_WRITE_SIZE]
                         # timeout 必须是数字：esptool 4.x 的 command() 会 min(timeout, MAX_TIMEOUT)，
                         # 传 None 直接 TypeError（'<' not supported between 'int' and 'NoneType'）。
@@ -399,6 +495,7 @@ class EsptoolFlasher(BaseFlasher):
                     # 结束命令也按写块超时等待：16MB 压缩数据写完后 stub 可能还要收尾，
                     # 默认 3 秒会在数据已写完时误判断链（表现为空的串口读超时）。
                     # 先把阶段播报出去：这段时间进度条不动是正常的，不是设备没响应
+                    check_deadline("等待结束确认")
                     tick(86, f"写入 {seq}/{blocks} 块完成，等待结束确认（最长 {int(timeout)} 秒）")
                     try:
                         esp.flash_defl_finish(reboot=False, timeout=timeout)
@@ -416,17 +513,21 @@ class EsptoolFlasher(BaseFlasher):
                         esp, _port_note = self._connect(detect_chip, tick)
                         if not no_stub:
                             esp = esp.run_stub()
+                        if not getattr(esp, "secure_download_mode", False):
+                            self._apply_baud(esp)
                 else:
                     blocks = esp.flash_begin(len(data), address)
                     timeout = self._prepare_write_timeout(esp)
                     seq = 0
                     while len(image) > 0:
+                        check_deadline("写入固件")
                         block = image[0:esp.FLASH_WRITE_SIZE]
                         esp.flash_block(block + b"\xFF" * (esp.FLASH_WRITE_SIZE - len(block)), seq, timeout=timeout)
                         seq += 1
                         image = image[esp.FLASH_WRITE_SIZE:]
                         tick(25 + int(seq / blocks * 60), f"写入 {seq}/{blocks} 块（单块含扇区擦除，最长 {int(timeout)} 秒）")
                     if esp.IS_STUB:
+                        check_deadline("结束写入")
                         esp.flash_finish(reboot=False)
                 message = f"esptool 烧录完成：{firmware['name']} v{firmware['version']}"
                 if "finish_error" in details:
@@ -439,15 +540,23 @@ class EsptoolFlasher(BaseFlasher):
                     md5_s = max(3, int(8 * len(data) / 1e6))
                     size_mb = len(data) / 1e6
                     size_text = f"{size_mb:.0f}MB" if size_mb >= 1 else f"{max(1, len(data) // 1024)}KB"
+                    check_deadline("MD5 回读校验")
                     tick(88, f"MD5 回读校验中（{size_text} 约 {md5_s} 秒，最长 {md5_s + 15} 秒）")
                     self._prepare_md5_timeout(esp, len(data))
-                    digest = esp.flash_md5sum(address, len(data))
+                    try:
+                        digest = esp.flash_md5sum(address, len(data))
+                    finally:
+                        # MD5 回读会把端口读超时压到 3 秒左右；结束后恢复写块超时，
+                        # 避免后续复位/重连/下一任务吃旧的小超时
+                        self._prepare_write_timeout(esp)
                     if digest != hashlib.md5(data).hexdigest():
                         raise FlashError("MD5 回读校验失败：Flash 内容与固件不一致")
                     details["verified"] = True
                 else:
                     message += "（未校验）"
+                self._verify_boot_image(esp, details, tick, check_deadline)
                 if options["reset"]:
+                    check_deadline("复位运行")
                     tick(97, "复位运行")
                     esp.hard_reset()
                 tick(100, "完成")
@@ -470,7 +579,8 @@ class EsptoolFlasher(BaseFlasher):
             raw = log.getvalue().strip()
             error_text = str(exc).strip() or type(exc).__name__
             detail = summarize_tool_error(f"{error_text}\n{raw}") or "未知错误"
-            failure_details = {"log_tail": raw[-2000:], "error": error_text}
+            failure_details = {"log_tail": raw[-2000:], "error": error_text,
+                               "timeout_ms": timeout_ms, "timeout_source": timeout_source}
             if raw:
                 failure_details["log_file"] = save_flash_log(raw, firmware["name"], self.name)
             raise FlashError(f"esptool 烧录失败（{type(exc).__name__}）：{detail}", details=failure_details) from exc
@@ -482,7 +592,8 @@ class EsptoolFlasher(BaseFlasher):
             else:
                 error_text = str(exc).strip() or type(exc).__name__
                 detail = summarize_tool_error(f"{error_text}\n{raw}") or type(exc).__name__
-            failure_details = {"log_tail": raw[-2000:], "error": error_text}
+            failure_details = {"log_tail": raw[-2000:], "error": error_text,
+                               "timeout_ms": timeout_ms, "timeout_source": timeout_source}
             if raw:
                 failure_details["log_file"] = save_flash_log(raw, firmware["name"], self.name)
             raise FlashError(f"esptool 烧录失败（{type(exc).__name__}）：{detail}", details=failure_details) from exc
@@ -506,6 +617,12 @@ class EsptoolFlasher(BaseFlasher):
         if port is None:  # 极端情况（测试替身）：退回 esptool 默认 3 秒
             return 3.0
         port.timeout = self.BLOCK_TIMEOUT_S
+        # 写超时同样要放大：stub 边收边擦扇区时主机侧写也可能被流控/缓冲堵住，
+        # 默认 10 秒会在擦除中途抛 SerialTimeoutException("Write timeout")。
+        try:
+            port.write_timeout = self.BLOCK_TIMEOUT_S
+        except (AttributeError, NotImplementedError):
+            pass
         return self.BLOCK_TIMEOUT_S
 
     def _prepare_md5_timeout(self, esp: Any, size: int) -> None:
@@ -535,3 +652,39 @@ class EsptoolFlasher(BaseFlasher):
             raise
         except Exception:
             pass  # 个别芯片不支持这些查询：按不保护处理
+
+    def _verify_boot_image(self, esp: Any, details: dict[str, Any], tick: Any,
+                           check_deadline: Any) -> None:
+        """设备级启动健康门禁：读回 0x0 的镜像头，确认启动区是有效的 ESP 镜像。
+
+        文件级校验（MD5）只证明「写进去的内容等于文件」，抓不住「只烧了应用镜像、
+        0x0 的 bootloader 缺失/损坏，板子根本不会启动」——这与 FlashMagic 后端的
+        向量表校验对称，是最后一道防线（full_erase 也救不了这个场景：擦了更起
+        不来）。按 32 字节读镜像头，首字节 magic != 0xE9 判失败。Secure Download
+        Mode 不支持读回命令、读回失败（个别 ROM/stub 组合）时降级跳过并在
+        details 标注，不阻塞烧录；通道配置 verify_boot=false 可整体关闭。
+        """
+        if not bool(self.config.get("verify_boot", True)):
+            details["boot_image_note"] = "verify_boot=false：未做启动镜像健康检查"
+            return
+        if getattr(esp, "secure_download_mode", False):
+            details["boot_image_note"] = "Secure Download Mode 不支持读回：启动镜像健康检查已跳过"
+            return
+        check_deadline("启动镜像健康检查")
+        tick(92, "启动镜像健康检查（读回 0x0 镜像头）")
+        try:
+            header = bytes(esp.read_flash(0, 32))
+        except Exception as exc:  # noqa: BLE001 - 读回失败不阻塞烧录，如实标注即可
+            details["boot_image_note"] = f"读回镜像头失败，健康检查已跳过：{type(exc).__name__}"
+            return
+        if header[:1] == bytes([self.BOOT_IMAGE_MAGIC]):
+            details["boot_image_ok"] = True
+            return
+        details["boot_image_ok"] = False
+        magic_text = f"0x{header[0]:02X}" if header else "（读回为空）"
+        raise FlashError(
+            f"文件已写入并校验，但启动镜像健康检查未通过：0x0 处不是有效的 ESP 镜像"
+            f"（magic={magic_text}，应为 0xE9）——板子可能无法启动。"
+            "只烧了应用镜像时请先烧引导程序（bootloader），量产请直接烧 merge 整包；"
+            "确认产品就是特殊布局时可在通道里关闭 verify_boot",
+        )

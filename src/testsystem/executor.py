@@ -15,6 +15,7 @@ import contextlib
 import json
 import math
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -35,9 +36,12 @@ from .flasher import (
     with_serial_port,
 )
 from .protocols import BaseProtocol, ProtocolError, create_protocol, discover_carvera_devices
+from .report_export import save_report_local
 from .signals import SignalError, read_signals
 from .utils import (
     REGEX_MAX_TEXT_CHARS,
+    CalcError,
+    evaluate_calc,
     json_dumps,
     log_exception,
     new_id,
@@ -76,7 +80,16 @@ class RunCancelled(RuntimeError):
 
 
 class RunAborted(RuntimeError):
-    """操作员在人工确认/输入弹窗点了“终止测试”：整个运行按失败收尾。"""
+    """操作员在人工确认/输入弹窗点了“终止测试”：整个运行按失败收尾。
+
+    failure_message / item_id 仅在失败询问弹窗（retry_ask / continue_ask）点终止时携带，
+    供运行收尾保留该测试项原本的失败原因，不被通用“操作员终止测试”覆盖。
+    """
+
+    def __init__(self, message: str = "操作员终止了测试", *, failure_message: str = "", item_id: str = "") -> None:
+        super().__init__(message)
+        self.failure_message = failure_message
+        self.item_id = item_id
 
 
 class OperatorRetry(RuntimeError):
@@ -110,26 +123,50 @@ class _DebugSession:
     - from：跳过 target 之前的测试项，从 target 开始往后正常执行。
 
     mode 为断点模式的动态状态（初始 step 起步即暂停，命令可切到 continue）；
+    step_unit 是「单步」的粒度：item 按测试项（执行完整个测试项才停，默认）、action 按动作
+    （每个动作执行前都停）——「单步（动作）」命令切到 action，「单步」切回 item；
+    pausable 表示这次调试有没有暂停点：断点模式恒有；only/from 直接执行模式默认没有
+    （执行完自动结束），以按动作粒度启动时才有（逐动作暂停）。
     暂停时保存变量快照供前端展示，命令由 API 线程写入后 event 唤醒执行线程。
     变量快照在每个测试项执行后也会刷新（断言失败时才能看到执行后的值）；
     prints 累计“打印变量”动作的输出，随调试状态返回给弹窗。
 
     v2 控制流的并行分支会在线程里各自走到检查点：pause_gate 串行化暂停，
     同一时刻只让一个测试项停在暂停点上（否则多条分支同时等待同一个命令事件会互相卡死）。
-    only/from 不暂停，但并行分支仍可能并发查 skip_ids，所以 skip 判定要加锁。
+    only/from 默认不暂停，但并行分支仍可能并发查 skip_ids，所以 skip 判定要加锁。
     """
 
-    def __init__(self, breakpoints: list[str], start_mode: str = "breakpoint", target: str | None = None):
-        """保存断点集合与执行范围；断点模式下初始为单步（起步即暂停）。"""
+    def __init__(
+        self,
+        breakpoints: list[str],
+        start_mode: str = "breakpoint",
+        target: str | None = None,
+        step_unit: str = "item",
+        action_breakpoints: list[str] | None = None,
+    ):
+        """保存断点集合、执行范围与单步粒度；断点模式下初始为单步（起步即暂停）。"""
         self.breakpoints = set(breakpoints)
         self.start_mode = start_mode
         self.target = target
         self.mode = "step"
+        self.step_unit = step_unit
+        # 动作断点（“节点ID#动作序号”，序号从 0 起）：「继续」运行到这些动作前暂停
+        self.action_breakpoints = set(action_breakpoints or [])
+        self.pausable = start_mode == "breakpoint" or step_unit == "action"
         self.event = threading.Event()
         self.command: str | None = None
         self.paused_at: str | None = None
+        # 暂停在测试项的哪个动作前：None 表示停在测试项边界（也就是第 1 个动作之前）
+        self.paused_action: int | None = None
+        # 最近进入的测试项及其动作列表（取自运行用的脚本快照）：调试面板按它列出动作、标出光标
+        self.actions_at: str | None = None
+        self.actions: list[dict[str, Any]] = []
+        # 暂停所在的那次尝试里，已执行动作的结果摘要（动作序号 → 文本）
+        self.action_results: dict[str, str] = {}
         self.variables: dict[str, Any] = {}
         self.prints: list[dict[str, Any]] = []
+        # 并行分支会同时更新变量快照/打印输出，接口线程也在读：这些字段用独立锁保护
+        self.state_lock = threading.Lock()
         # 目标测试项是否已经执行到：only 记录目标已执行，from 用来判断目标是否真的走到
         self.target_done = False
         # from 模式要跳过的测试节点 ID（目标之前的节点，按流程执行顺序静态算出）
@@ -154,6 +191,69 @@ class _DebugSession:
                 return False
             return node_id in self.skip_ids
 
+    def enter_item(self, step_id: str, actions: list[dict[str, Any]]) -> None:
+        """记录执行线程刚进入的测试项动作列表；暂停中不改（面板显示的必须是停着的那一项）。"""
+        with self.state_lock:
+            if self.paused_at is None:
+                self.actions_at = step_id
+                self.actions = list(actions)
+
+    def pause(
+        self,
+        step: dict[str, Any],
+        action_index: int | None,
+        snapshot: dict[str, Any],
+        results: dict[str, str] | None,
+    ) -> None:
+        """标记暂停位置：测试项边界（action_index 为 None）或某个动作之前，并保存变量快照。"""
+        with self.state_lock:
+            self.paused_at = step["id"]
+            self.paused_action = action_index
+            self.actions_at = step["id"]
+            self.actions = list(step["actions"])
+            self.variables = snapshot
+            # 已执行动作的结果只属于当前这次尝试：停在动作前带上本次尝试的，停在测试项边界则清空
+            self.action_results = dict(results) if action_index is not None and results is not None else {}
+
+
+def _action_key(step_id: str, index: int) -> str:
+    """动作断点的键：测试节点 ID + 动作序号（与前端断点列表、开始调试接口同一写法）。"""
+    return f"{step_id}#{index}"
+
+
+#: 调试面板里单个动作结果摘要的长度上限：够看出设备回了什么，又不把整段应答塞进轮询载荷
+DEBUG_RESULT_MAX_CHARS = 160
+
+
+def _action_result(action: dict[str, Any], context: dict[str, Any]) -> str:
+    """调试面板用：一个刚执行完的动作的结果摘要（文本）。
+
+    有产出变量的动作（结果保存为 / 设置 / 计算 / 提数 / 人工输入）取变量的值；设备收发与操作
+    取最近一次设备结果 last_response（烧录 / 蓝牙配网取结果里给人看的说明）；
+    没有数据的动作（下发 / 等待 / 断言 / 人工确认）说明做了什么。走到这里说明动作没有抛错。
+    """
+    kind = action.get("type")
+    if kind == "sleep":
+        return f"已等待 {action.get('duration_ms', action.get('ms', 0))} ms"
+    if kind == "send":
+        return "已下发"
+    if kind == "assert":
+        return "通过"
+    if kind in ("confirm", "camera_view"):
+        return "已确认"
+    if kind == "print":
+        return _resolve_print(action, context)
+    name = str(action.get("save_as") or action.get("variable") or "")
+    value = context.get(name) if name else None
+    if value is None:
+        value = context.get("last_response")
+    if isinstance(value, dict) and isinstance(value.get("message"), str):
+        value = value["message"]
+    text = _text(value)
+    if len(text) > DEBUG_RESULT_MAX_CHARS:
+        text = f"{text[:DEBUG_RESULT_MAX_CHARS]}…"
+    return text or "完成"
+
 
 def _safe_snapshot(context: dict[str, Any]) -> dict[str, Any]:
     """变量快照：逐项转 JSON 安全值（不可序列化的转字符串），供调试面板展示。"""
@@ -164,6 +264,26 @@ def _safe_snapshot(context: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             snapshot[key] = str(value)
     return snapshot
+
+
+def _record_debug_state(
+    session: _DebugSession | None,
+    context: dict[str, Any],
+    step_name: str,
+    item_prints: list[dict[str, Any]],
+) -> None:
+    """测试项执行后刷新调试会话的变量快照与打印输出（并行分支线程安全）。
+
+    快照在锁外生成；写回与接口线程读取共用 session.state_lock，避免并行分支互相覆盖
+    或读到正在扩容的 prints 列表。
+    """
+    if session is None:
+        return
+    snapshot = _safe_snapshot(context)
+    entries = [{**entry, "step": step_name} for entry in item_prints]
+    with session.state_lock:
+        session.variables = snapshot
+        session.prints.extend(entries)
 
 
 def _text(value: Any) -> str:
@@ -340,6 +460,167 @@ def _extract_value(action: dict[str, Any], context: dict[str, Any], assertions: 
     if value_type == "text" or number is None:
         return picked
     return number
+
+
+#: calc 表达式里变量值的合法数字文本（允许正负号、小数与科学计数法，不允许嵌入运算符）
+_CALC_NUMBER_TEXT = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def _calc_value(action: dict[str, Any], context: dict[str, Any], assertions: list[dict[str, Any]]) -> Any:
+    """“计算表达式”动作：渲染 ${变量} 占位符后安全求值，返回数值结果（由调用方存进变量）。
+
+    变量值必须是数值（或纯数字文本）：字符串里的 "9**9**9"、"(1)-1" 之类若原样拼进算式会被当成
+    运算符执行，这里先逐项校验数值再渲染，既给出明确报错也堵住表达式注入。
+    """
+    expression = action.get("expression")
+    if not isinstance(expression, str) or not expression.strip():
+        raise StepFailure("计算表达式失败：表达式不能为空", assertions=assertions)
+    text = expression
+    if "${" in expression:
+        names = list(dict.fromkeys(name.strip() for name in _PLACEHOLDER.findall(expression)))
+        missing = [name for name in names if not _has_path(context, name)]
+        if missing:
+            raise StepFailure(f"计算表达式失败：未定义的变量 {'、'.join(missing)}", assertions=assertions)
+        replacements: dict[str, str] = {}
+        for name in names:
+            try:
+                value = resolve_path(context, name)
+            except KeyError:
+                raise StepFailure(f"计算表达式失败：未定义的变量 {name}", assertions=assertions) from None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                if not isinstance(value, str) or not _CALC_NUMBER_TEXT.fullmatch(value.strip()):
+                    raise StepFailure(
+                        f"计算表达式失败：变量 {name} 的值不是数值（{value!r}）", assertions=assertions,
+                    )
+                number_text = value.strip()
+                try:
+                    number: int | float = (
+                        float(number_text) if any(ch in number_text for ch in ".eE") else int(number_text)
+                    )
+                except (ValueError, OverflowError):
+                    raise StepFailure(
+                        f"计算表达式失败：变量 {name} 的值不是数值（{value!r}）", assertions=assertions,
+                    ) from None
+                if isinstance(number, float) and not math.isfinite(number):
+                    raise StepFailure(
+                        f"计算表达式失败：变量 {name} 的值不是有限数值（{value!r}）", assertions=assertions,
+                    )
+            else:
+                number = value
+                if isinstance(number, float) and not math.isfinite(number):
+                    raise StepFailure(
+                        f"计算表达式失败：变量 {name} 的值不是有限数值（{value!r}）", assertions=assertions,
+                    )
+            # 用解析后的规范数字文本替换占位符：避免 "007" 这种前导零文本直接进算式
+            # （Python 会把前导零数字字面量当语法错误），也彻底杜绝把运算符混进表达式。
+            replacements[name] = repr(number) if isinstance(number, float) else str(number)
+        text = _PLACEHOLDER.sub(lambda match: replacements[match.group(1).strip()], expression)
+    try:
+        return evaluate_calc(text)
+    except CalcError as exc:
+        raise StepFailure(f"计算表达式失败：{exc}", assertions=assertions) from None
+
+
+# ---------------- 无线探针地址分配（probe_alloc 动作） ----------------
+
+#: 探针地址是 16 位（A1S 固件 M470 按 uxth 截断），候选超出 65535 会回绕成别的地址，没有意义
+_PROBE_ADDR_MAX = 65535
+#: 地址低/高字节恰为 0x0A/0x0D 时，接收端回的 A 行会被主板串口按行解析截断（docs/PROBE_CC2530_PROTOCOL.md §5.3）
+_PROBE_ADDR_UNSAFE_BYTES = {0x0A, 0x0D}
+#: 地址派生模式：取 SN（去空白）后 6 位，随机去掉其中一个 "0" 得到 5 位候选地址
+_PROBE_ALLOC_MODE = "last6_drop_zero"
+
+#: 分配台账写锁：多工位并行时排队进库，配合事务里的 BEGIN IMMEDIATE 保证「读占用 → 选地址 → 写台账」原子
+_probe_alloc_lock = threading.Lock()
+
+
+def _derive_probe_addr_candidates(sn: str, mode: str = _PROBE_ALLOC_MODE) -> list[int]:
+    """按「后六位随机去零」规则从 SN 推导全部合法候选地址（去重、按去零位置顺序）。
+
+    候选过滤三条：去掉一个 0 后剩下的必须全是数字；数值落在 1~65535（16 位地址且非 0）；
+    低/高字节不含 0x0A/0x0D（这两个字节会被主板串口行解析当换行截断，A 行回读直接丢）。
+    """
+    if mode != _PROBE_ALLOC_MODE:
+        raise ValueError(f"不支持的探针地址派生模式：{mode}")
+    tail = str(sn).strip()[-6:]
+    candidates: list[int] = []
+    seen: set[int] = set()
+    for index, char in enumerate(tail):
+        if char != "0":
+            continue
+        merged = tail[:index] + tail[index + 1:]
+        if not merged.isdigit():
+            continue
+        value = int(merged)
+        if not 1 <= value <= _PROBE_ADDR_MAX:
+            continue
+        if (value & 0xFF) in _PROBE_ADDR_UNSAFE_BYTES or (value >> 8) in _PROBE_ADDR_UNSAFE_BYTES:
+            continue
+        if value not in seen:
+            seen.add(value)
+            candidates.append(value)
+    return candidates
+
+
+def _probe_alloc_value(database: Database, action: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """「探针地址分配」动作：从 SN 推导候选并分配一个不与其它机器重复的地址。
+
+    分配规则：同一 SN 永远复用首次分配（返测不换地址，探针/接收端 NV 也少擦写）；新 SN 在候选里
+    随机挑一个没人用过的；候选全被占时才与已占用者共用（远距离无碍，summary 里带对方 SN 提醒）。
+    台账 probe_addresses 只在本机库记账（同机多工位有效，跨终端不共享）。推不出候选时存空串
+    不拦测试项，交给流程里后续 optional_if_set 的人工输入兜底。
+    """
+    sn = str(render_template(action.get("source", "${sn}"), context) or "").strip()
+    candidates = _derive_probe_addr_candidates(sn) if sn else []
+    chosen: int | None = None
+    reused = False
+    shared_with: str | None = None
+    if candidates:
+        with _probe_alloc_lock, database.session() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = {
+                str(row["sn"]): int(row["address"])
+                for row in connection.execute("SELECT sn, address FROM probe_addresses").fetchall()
+            }
+            own = rows.get(sn)
+            if own in candidates:
+                chosen, reused = own, True
+            else:
+                taken = {address: other_sn for other_sn, address in rows.items() if other_sn != sn}
+                free = [value for value in candidates if value not in taken]
+                if free:
+                    chosen = secrets.choice(free)
+                else:
+                    chosen = secrets.choice(candidates)
+                    shared_with = taken[chosen]
+            connection.execute(
+                "INSERT OR REPLACE INTO probe_addresses "
+                "(sn, address, sn_tail, candidates_json, shared_with, station, run_id, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (sn, chosen, sn[-6:], json.dumps(candidates), shared_with,
+                 str(context.get("station", "")), str(context.get("run_id", "")), utc_now()),
+            )
+    sn_tail = sn[-6:] if sn else ""
+    if chosen is None:
+        reason = "SN 为空（本次运行没带 SN）" if not sn else (
+            f"SN 后六位 {sn_tail} 里没有可去掉的 0（或去掉后不是 1~65535 的合法地址）"
+        )
+        return {
+            "value": "", "sn_tail": sn_tail, "candidates": [], "chosen": None,
+            "reused": False, "shared_with": None,
+            "summary": f"探针地址未自动分配：{reason}，请人工核对 SN 后补录",
+        }
+    if reused:
+        detail = f"复用首次分配的地址 {chosen}"
+    elif shared_with:
+        detail = f"候选全部被占用，与 {shared_with} 共用地址 {chosen}（两台机器不要同时在同一区域测探针）"
+    else:
+        detail = f"随机选中未被占用的地址 {chosen}"
+    return {
+        "value": str(chosen), "sn_tail": sn_tail, "candidates": candidates, "chosen": chosen,
+        "reused": reused, "shared_with": shared_with,
+        "summary": f"SN 后六位 {sn_tail} → 去零候选 {candidates} → {detail}",
+    }
 
 
 def _codec_overrides(action: dict[str, Any], direction: str, **leading: Any) -> dict[str, Any]:
@@ -522,6 +803,9 @@ class TestExecutor:
         # MES 自动上传用独立线程池：上传慢（超时最长 120 秒）时不能占住执行线程，
         # 否则下一台产品已创建运行却一直 PENDING，产线节拍被 MES 网络质量拖慢
         self.upload_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mes-upload")
+        # 本地报告归档也用独立线程池：保存目录在网络盘上时写盘可能慢，同样不能占住执行线程；
+        # 单 worker 串行写，避免两台机器同秒测完抢同一个文件名
+        self.archive_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="report-archive")
         # 进行中的调试会话（run_id → 会话）；v1 步骤式与 v2 控制流都支持
         self.debug_sessions: dict[str, _DebugSession] = {}
         # 已结束的调试运行的最终状态（run_id → 状态字典），调试结束后弹窗仍可查看变量与打印输出
@@ -557,17 +841,31 @@ class TestExecutor:
         finally:
             with self._threads_lock:
                 self._run_threads.pop(run_id, None)
+            # 兜底清掉终止标记：停止请求可能恰好落在收尾清标记之后、线程退出之前，
+            # 留在集合里对已结束的运行没有任何意义（运行 ID 不复用，但也别让它常驻）
+            with self._interaction_lock:
+                self.aborted_runs.discard(run_id)
 
     def start_debug(
-        self, run_id: str, breakpoints: list[str], start_mode: str = "breakpoint", target: str | None = None
+        self,
+        run_id: str,
+        breakpoints: list[str],
+        start_mode: str = "breakpoint",
+        target: str | None = None,
+        step_unit: str = "item",
+        action_breakpoints: list[str] | None = None,
     ) -> None:
         """为运行注册调试会话（须在 submit 前调用，保证执行线程起步即见会话）。
 
         start_mode/target 指定直接执行范围：only 只执行 target，from 从 target 往后执行；
         默认 breakpoint 保持原有的断点单步行为。
+        step_unit 指定「单步」的初始粒度（item 按测试项 / action 按动作）；
+        action_breakpoints 为动作断点（“节点ID#动作序号”）。
         """
         with self._debug_lock:
-            self.debug_sessions[run_id] = _DebugSession(breakpoints, start_mode, target)
+            self.debug_sessions[run_id] = _DebugSession(
+                breakpoints, start_mode, target, step_unit, action_breakpoints,
+            )
 
     def debug_command(self, run_id: str, command: str) -> bool:
         """下发调试命令（continue/step/stop）；仅在暂停中或直接执行模式的中止请求受理。
@@ -603,27 +901,44 @@ class TestExecutor:
             return True
         return False
 
-    def debug_state(self, run_id: str) -> dict[str, Any] | None:
+    def debug_state(self, run_id: str, include_actions: bool = False) -> dict[str, Any] | None:
         """调试状态（暂停位置/模式/断点/最近一次变量快照/打印输出）；非调试运行返回 None。
 
         运行进行中取活动会话；运行结束后取保留的最终状态（finished=True），
         所以断言失败导致调试结束时，弹窗里仍能看到最后一个测试项执行后的变量。
+        include_actions 时带上最近进入的测试项的动作列表（流程定义内容，只给有流程编排权限的
+        调用方看）与已执行动作的结果摘要，调试面板据此逐动作显示。
         """
         with self._debug_lock:
             session = self.debug_sessions.get(run_id)
             if session is None:
                 return self.debug_history.get(run_id)
+            with session.state_lock:
+                variables = dict(session.variables)
+                prints = [dict(entry) for entry in session.prints]
+                actions = [dict(action) for action in session.actions] if include_actions else []
+                action_results = dict(session.action_results)
+                actions_at, paused_action = session.actions_at, session.paused_action
             return {
                 "paused": session.paused_at is not None,
                 "paused_at": session.paused_at,
+                "paused_action": paused_action,
                 "mode": session.mode,
+                "step_unit": session.step_unit,
                 "start_mode": session.start_mode,
                 "target": session.target,
                 "target_done": session.target_done,
+                "pausable": session.pausable,
                 "breakpoints": sorted(session.breakpoints),
+                "action_breakpoints": sorted(session.action_breakpoints),
                 # 暂停时为该测试项执行前的变量；测试项执行后立即刷新为执行后的值
-                "variables": dict(session.variables),
-                "prints": [dict(entry) for entry in session.prints],
+                "variables": variables,
+                "prints": prints,
+                # 最近进入的测试项及其动作列表（include_actions 为假时 actions 为空）
+                "actions_at": actions_at,
+                "actions": actions,
+                # 暂停所在尝试里已执行动作的结果摘要（动作序号 → 文本）
+                "action_results": action_results,
                 # 已受理中止但执行线程还卡在设备通讯里：前端据此显示“等待当前动作返回”
                 "aborting": session.aborted,
                 "finished": False,
@@ -631,16 +946,26 @@ class TestExecutor:
 
     def _remember_debug(self, run_id: str, session: _DebugSession) -> None:
         """缓存已结束的调试会话最终状态（最多 DEBUG_HISTORY_LIMIT 个运行，超出淘汰最早的）。"""
+        with session.state_lock:
+            variables = dict(session.variables)
+            prints = [dict(entry) for entry in session.prints]
         state = {
             "paused": False,
             "paused_at": None,
+            "paused_action": None,
             "mode": session.mode,
+            "step_unit": session.step_unit,
             "start_mode": session.start_mode,
             "target": session.target,
             "target_done": session.target_done,
+            "pausable": session.pausable,
             "breakpoints": sorted(session.breakpoints),
-            "variables": dict(session.variables),
-            "prints": [dict(entry) for entry in session.prints],
+            "action_breakpoints": sorted(session.action_breakpoints),
+            "variables": variables,
+            "prints": prints,
+            "actions_at": None,
+            "actions": [],
+            "action_results": {},
             "finished": True,
         }
         with self._debug_lock:
@@ -648,31 +973,62 @@ class TestExecutor:
             while len(self.debug_history) > DEBUG_HISTORY_LIMIT:
                 del self.debug_history[next(iter(self.debug_history))]
 
-    def _debug_checkpoint(self, session: _DebugSession, run_id: str, step: dict[str, Any], context: dict[str, Any]) -> None:
-        """测试项执行前的调试检查点：命中断点或单步模式时暂停，等待调试命令。
+    def _debug_checkpoint(
+        self,
+        session: _DebugSession,
+        run_id: str,
+        step: dict[str, Any],
+        context: dict[str, Any],
+        action_index: int | None = None,
+        results: dict[str, str] | None = None,
+    ) -> tuple[bool, int]:
+        """调试检查点：测试项边界或某个动作执行前，命中断点或单步模式时暂停，等待调试命令。
+
+        action_index 为 None 是测试项边界（整个测试项开始前，断点按测试节点 ID 命中，单步模式恒停）；
+        为动作序号是该动作开始前（只由 _execute_actions 调用：单步粒度为「动作」时每个动作都停，
+        否则只在命中动作断点时停）。results 为这次尝试里已执行动作的结果摘要，随暂停带给面板。
+        返回（是否真的暂停过, 暂停等待的毫秒数）——等待时间由调用方从测试项超时预算里扣除。
 
         v1 在主线程顺序执行；v2 的并行分支会在各自线程里调用这里，所以暂停阶段用
         session.pause_gate 串行化：同一时刻只有一个测试项等在暂停点上。后来的分支在门内
         重新判断模式/断点——上一条命令是“继续”时直接放行，不会被已经过去的暂停点二次卡住。
         """
-        if session.mode != "step" and step["id"] not in session.breakpoints:
-            return
+        action_key = "" if action_index is None else _action_key(step["id"], action_index)
+
+        def should_pause() -> bool:
+            if action_index is None:
+                return session.mode == "step" or step["id"] in session.breakpoints
+            if action_key in session.action_breakpoints:
+                return True
+            return session.mode == "step" and session.step_unit == "action"
+
+        if not should_pause():
+            return False, 0
         with session.pause_gate:
-            if session.aborted:
-                raise DebugAborted("调试已手动中止")
             # 等门期间上一条命令可能已经把模式切到继续、或断点已不再命中：重新判断
-            if session.mode != "step" and step["id"] not in session.breakpoints:
-                return
-            session.paused_at = step["id"]
-            session.variables = _safe_snapshot(context)
-            self.db.execute("UPDATE test_runs SET current_item = ? WHERE id = ?", (step["id"], run_id))
+            if not should_pause():
+                return False, 0
+            if action_index is None:
+                self.db.execute("UPDATE test_runs SET current_item = ? WHERE id = ?", (step["id"], run_id))
+            snapshot = _safe_snapshot(context)
+            # 中止检查与“标记暂停”必须在同一把锁里（与 debug_command 共用）：运行中点「中止」走的是
+            # 直接置 aborted 的路径，不置唤醒事件。要是在检查完 aborted 之后、标记暂停之前到达，
+            # 这里睡了过去、那边却以为还没暂停——运行就停在暂停点上再也等不到命令，工位一直被占着。
+            with self._debug_lock:
+                if session.aborted:
+                    raise DebugAborted("调试已手动中止")
+                session.pause(step, action_index, snapshot, results)
+            pause_started = time.monotonic()
             session.event.wait()
+            waited_ms = int((time.monotonic() - pause_started) * 1000)
             # 取命令、清事件、解除暂停三步在锁内一次做完（与 debug_command 同一把锁）。
             # 接口线程是看到“暂停中”才受理命令并置起事件的：这三步要是不加锁，一条命令可能在执行线程
             # 读完旧命令之后、清事件之前被受理，它置起的事件随即被清掉——接口返回“已受理”，命令却永远不被执行，
-            # 运行就停在下一个测试项再也不动。
-            with self._debug_lock:
+            # 运行就停在下一个测试项再也不动。暂停位置两个字段一并清（同时持有状态锁，与 debug_state
+            # 读时的加锁顺序一致），轮询不会读到“已不暂停、却还停在某个动作前”的半截状态。
+            with self._debug_lock, session.state_lock:
                 session.paused_at = None
+                session.paused_action = None
                 command, session.command = session.command, None
                 session.event.clear()
             if command == "stop":
@@ -681,7 +1037,28 @@ class TestExecutor:
                 # 否则执行线程收尾要等它，运行会一直挂到交互超时。
                 self._abort_interactions(run_id)
                 raise DebugAborted("调试已手动中止")
-            session.mode = "step" if command == "step" else "continue"
+            session.mode = "step" if command in ("step", "step_action") else "continue"
+            if command in ("step", "step_action"):
+                # 「单步」按测试项停、「单步（动作）」按动作停：后点的那个决定接下来的粒度
+                session.step_unit = "action" if command == "step_action" else "item"
+            return True, waited_ms
+
+    def _run_abort_guard(self, run_id: str, session: _DebugSession | None = None) -> Callable[[], None]:
+        """组合中止检查：调试中止抛 DebugAborted，操作员终止（弹窗）抛 RunAborted。
+
+        传给 _execute_actions / _sleep / _ask_retry：单步调试「中止」与弹窗「终止测试」
+        都在动作边界和 sleep 分段之间立即生效；并行分支里一处终止/中止也会立刻打断
+        兄弟分支，不必等它们走到下一个弹窗或测试项边界。
+        """
+        def check() -> None:
+            if session is not None and session.aborted:
+                raise DebugAborted("调试已手动中止")
+            with self._interaction_lock:
+                aborted = run_id in self.aborted_runs
+            if aborted:
+                raise RunAborted("操作员终止了测试")
+
+        return check
 
     # ---- 人工交互（confirm/input 动作）：运行暂停，等员工在页面上确认或输入 ----
 
@@ -718,8 +1095,13 @@ class TestExecutor:
                 # 重新测试此测试项：当前尝试按失败收场，执行线程在动作边界抛 OperatorRetry 重跑整项
                 interaction.command = ("retry", None)
             elif action == "skip":
-                # 重测询问弹窗的「不重测」：失败按原样收场，测试继续
+                # 失败询问弹窗的「不重测 / 停止后续」：失败按原样收场，走测试项配置的 on_fail
                 interaction.command = ("skip", None)
+            elif action == "continue":
+                # 失败询问弹窗的「继续后续测试」：本项记失败，后续测试项照常执行（覆盖 on_fail=stop）
+                if interaction.request["kind"] not in {"retry_ask", "continue_ask"}:
+                    return "invalid", "操作类型与弹窗不符"
+                interaction.command = ("continue", None)
             elif action == interaction.request["kind"]:
                 if action == "input":
                     # bool 是 int 的子类要显式排除；NaN 与两头范围比较都是 False，会绕过 min/max，必须显式拒绝
@@ -752,6 +1134,25 @@ class TestExecutor:
                     interaction.command = ("abort", None)
                     interaction.event.set()
 
+    def terminate_run(self, run_id: str) -> bool:
+        """操作员请求终止一次执行中的运行（生产执行台「停止测试」按钮）：随时受理。
+
+        与弹窗「终止测试」同一套终止机制：置粘性终止标记并唤醒待处理弹窗——有弹窗立即按
+        终止退出，没有则执行线程在动作边界 / sleep 分段抛 RunAborted；当前设备通讯阻塞时
+        等它返回或超时后退出。已在停止中幂等受理；运行线程已结束返回 False（这单已收尾）。
+        """
+        with self._threads_lock:
+            thread = self._run_threads.get(run_id)
+            if thread is None or not thread.is_alive():
+                return False
+        self._abort_interactions(run_id)
+        return True
+
+    def is_aborting(self, run_id: str) -> bool:
+        """终止已受理、运行还没落库收尾（运行详情带 aborting，前端据此显示“正在停止”）。"""
+        with self._interaction_lock:
+            return run_id in self.aborted_runs
+
     def _clear_interactions(self, run_id: str) -> None:
         """运行收尾：清掉该运行的交互登记与终止标记（正常路径 worker 自己会清，这里兜底防幽灵弹窗）。"""
         with self._interaction_lock:
@@ -771,10 +1172,13 @@ class TestExecutor:
     ) -> Callable[[], dict[str, Any] | None] | None:
         """人工弹窗期间读取设备诊断状态的回调（Carvera 的 status + diagnose 快照）。
 
-        只对 Carvera 通讯项启用；其它协议返回 None（弹窗不显示诊断区）。读取失败只记进
-        快照的 error，不影响弹窗与测试流程。刷新由执行线程在等员工的空档里做，走的是本次
-        运行缓存的协议连接（与流程动作同一连接），不额外占用设备。
+        仅当测试项勾选了 `diagnostic_params` 且通讯项是 Carvera 时启用；没勾选则返回 None
+        （弹窗不显示设备诊断区，也不查询设备）。读取失败只记进快照的 error，不影响弹窗与
+        测试流程。刷新由执行线程在等员工的空档里做，走的是本次运行缓存的协议连接（与流程
+        动作同一连接），不额外占用设备。
         """
+        if not self._diagnostic_param_keys(step):
+            return None
         comm_name = str(step.get("comm") or step.get("protocol") or "")
         if not comm_name:
             return None
@@ -813,6 +1217,14 @@ class TestExecutor:
 
         return read
 
+    @staticmethod
+    def _diagnostic_param_keys(step: dict[str, Any]) -> list[str]:
+        """测试项里勾选的人工弹窗诊断参数（空列表 = 弹窗不显示设备诊断、不查询设备）。"""
+        value = step.get("diagnostic_params")
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, str) and item]
+
     def _apply_diagnostics(
         self,
         interaction: "_Interaction",
@@ -838,6 +1250,7 @@ class TestExecutor:
         timing: dict[str, int] | None,
         extra: dict[str, Any] | None = None,
         diagnostics: Callable[[], dict[str, Any] | None] | None = None,
+        diagnostic_params: list[str] | None = None,
     ) -> tuple[Any, int]:
         """执行 confirm/input/camera_view 动作：登记交互 → 阻塞等员工操作 → 超时/终止/成功三分支。
 
@@ -869,8 +1282,14 @@ class TestExecutor:
             "timeout_ms": int(timeout_ms) if has_timeout else None,
             "created_at": utc_now(),
         }
+        if kind == "input":
+            # 弹窗形式原样带给前端（yes_no=是/否按钮、number=数值输入框）；没配置为 None，由前端按范围 / 单位 / 提示文字自动判断
+            request["input_mode"] = action.get("input_mode")
         if extra:
             request.update(extra)
+        selected_params = [item for item in (diagnostic_params or []) if isinstance(item, str) and item]
+        if selected_params:
+            request["diagnostics_params"] = selected_params
         # 登记前先取一份初始诊断快照：弹窗第一次出现在前端就带着设备状态，不闪空白也不跳宽度
         initial_diagnostics = diagnostics() if diagnostics is not None else None
         if initial_diagnostics is not None:
@@ -934,18 +1353,21 @@ class TestExecutor:
                 timing["paused_ms"] += waited_ms
         return outcome, waited_ms
 
-    def _ask_retry(
+    def _ask_failure_choice(
         self,
         run_id: str,
         step: dict[str, Any],
+        kind: str,
         failure_message: str,
         abort: Callable[[], None] | None,
         cancel: Callable[[], bool] | None,
         diagnostics: Callable[[], dict[str, Any] | None] | None = None,
-    ) -> bool:
-        """测试项失败后弹窗询问操作员是否重测（测试项勾了「失败后询问是否重测」时）。
+        item_path: str | None = None,
+    ) -> str:
+        """测试项失败后弹窗询问操作员（kind=retry_ask 是否重测 / kind=continue_ask 是否继续后续测试）。
 
-        返回 True = 重测（整项从第一个动作重跑）；False = 不重测（按失败收场走 on_fail）。
+        返回 "retry"（仅 retry_ask：整项从第一个动作重跑）/ "continue"（本项记失败，后续测试项照常
+        执行，覆盖 on_fail=stop）/ "skip"（按失败收场走 on_fail）。
         弹窗不设超时：操作员刚看完失败就在现场，何时决定由人掌握；「终止测试」随时可退出。
         diagnostics（可选）同 _wait_interaction：弹窗期间定时刷新设备诊断状态快照。
         """
@@ -953,12 +1375,16 @@ class TestExecutor:
         request = {
             "id": interaction_id,
             "run_id": run_id,
-            "kind": "retry_ask",
+            "kind": kind,
             "message": failure_message,
-            "item_path": str(step.get("id", "")),
+            "item_path": str(item_path or step.get("id", "")),
+            "on_fail": str(step.get("on_fail") or "stop"),
             "timeout_ms": None,
             "created_at": utc_now(),
         }
+        selected_params = self._diagnostic_param_keys(step)
+        if selected_params:
+            request["diagnostics_params"] = selected_params
         initial_diagnostics = diagnostics() if diagnostics is not None else None
         if initial_diagnostics is not None:
             request["diagnostics"] = initial_diagnostics
@@ -984,12 +1410,53 @@ class TestExecutor:
             verb, _ = command if command is not None else ("abort", None)
             if verb == "abort":
                 self._abort_interactions(run_id, except_id=interaction_id)
-                raise RunAborted("操作员终止了测试")
-            return verb == "ok"  # retry_ask（重测）= True；skip（不重测）= False
+                raise RunAborted(
+                    "操作员终止了测试",
+                    failure_message=failure_message,
+                    item_id=str(item_path or step.get("id", "")),
+                )
+            if verb == "continue":
+                return "continue"
+            if verb == "ok":
+                return "retry"
+            return "skip"
         finally:
             with self._interaction_lock:
                 interaction.closed = True
                 self.interactions.pop(interaction_id, None)
+
+    def _ask_retry(
+        self,
+        run_id: str,
+        step: dict[str, Any],
+        failure_message: str,
+        abort: Callable[[], None] | None,
+        cancel: Callable[[], bool] | None,
+        diagnostics: Callable[[], dict[str, Any] | None] | None = None,
+        item_path: str | None = None,
+    ) -> str:
+        """失败后询问是否重测（测试项勾了 retry_ask 时）：返回 retry / continue / skip。"""
+        return self._ask_failure_choice(
+            run_id, step, "retry_ask", failure_message, abort, cancel, diagnostics, item_path,
+        )
+
+    def _ask_continue(
+        self,
+        run_id: str,
+        step: dict[str, Any],
+        failure_message: str,
+        abort: Callable[[], None] | None,
+        cancel: Callable[[], bool] | None,
+        diagnostics: Callable[[], dict[str, Any] | None] | None = None,
+        item_path: str | None = None,
+    ) -> bool:
+        """失败后询问是否继续后续测试（未勾 retry_ask、on_fail=stop 且生产台开启 ask_on_fail 时）。
+
+        返回 True = 继续后续测试（覆盖 on_fail=stop）；False = 按失败收场（停止后续）。
+        """
+        return self._ask_failure_choice(
+            run_id, step, "continue_ask", failure_message, abort, cancel, diagnostics, item_path,
+        ) == "continue"
 
     def shutdown(self) -> None:
         """服务停止时等待所有运行线程结束；暂停中的调试会话与等待中的人工交互按终止唤醒。"""
@@ -1009,6 +1476,7 @@ class TestExecutor:
         for thread in threads:
             thread.join()
         self.upload_pool.shutdown(wait=True)
+        self.archive_pool.shutdown(wait=True)
 
     def _protocol(self, name: str, cache: dict[str, BaseProtocol], context: dict[str, Any]) -> BaseProtocol:
         """按通讯项名字取本次运行的协议连接（懒创建并缓存），并向仿真器注入运行上下文。
@@ -1124,9 +1592,24 @@ class TestExecutor:
         serial_port = str(render_template(raw_port, context)).strip() if isinstance(raw_port, str) else ""
         flasher = self._flasher(flashers, profile, serial_port)
         options = render_template(action.get("options", {}), context)
+        wait_ms = int(budget_ms)
         if isinstance(options, dict):
-            requested = int(options.get("timeout_ms") or budget_ms)
-            options = {**options, "timeout_ms": max(1, min(requested, budget_ms))}
+            options = dict(options)
+            raw_timeout = options.get("timeout_ms")
+            requested = 0
+            if raw_timeout not in (None, ""):
+                try:
+                    requested = int(raw_timeout)
+                except (TypeError, ValueError):
+                    requested = 0
+            if requested > 0:
+                # 动作显式超时是上限：不超过测试项剩余时限
+                options["timeout_ms"] = max(1, min(requested, int(budget_ms)))
+                wait_ms = options["timeout_ms"]
+            else:
+                # 动作没填超时：由烧录后端按通道配置/固件大小自动估算；测试项剩余时限仍是最外层硬上限
+                options.pop("timeout_ms", None)
+                wait_ms = int(budget_ms)
         request = {
             "firmware": render_template(action["firmware"], context),
             "sn": str(context.get("sn", "")),
@@ -1141,10 +1624,7 @@ class TestExecutor:
             "operator": str(context.get("operator", "")),
         }
         try:
-            result = self._run_flash_with_timeout(
-                flasher, request, on_progress,
-                int(options.get("timeout_ms") or budget_ms) if isinstance(options, dict) else int(budget_ms),
-            )
+            result = self._run_flash_with_timeout(flasher, request, on_progress, wait_ms)
         except FlashError as exc:
             self._record_flash(request, {
                 "ok": False,
@@ -1321,6 +1801,7 @@ class TestExecutor:
         cancel: Callable[[], bool] | None = None,
         timing: dict[str, int] | None = None,
         abort: Callable[[], None] | None = None,
+        debug_skip_first: bool = False,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         """顺序执行一个测试项的全部动作，返回（最后值, 期望值, 断言明细）。
 
@@ -1334,6 +1815,8 @@ class TestExecutor:
         单步调试「中止」靠它立即打断长 sleep/多动作测试项，不用等测试项跑完。
         timing（可选）为调用方提供的计时字典：confirm/input 动作等员工操作的耗时
         累计进 timing["paused_ms"]，不计入测试项 timeout_ms 预算（员工操作不该判设备超时）。
+        单步调试按动作粒度时每个动作执行前在调试检查点暂停（暂停等待同样不计入时限与耗时）；
+        debug_skip_first 表示测试项边界刚暂停过——那次暂停就是“第 1 个动作之前”，不再重复停一次。
         """
         started = time.monotonic()
         last_value: Any = None
@@ -1342,7 +1825,17 @@ class TestExecutor:
         # 本次尝试里人工交互的等待累计：从测试项超时预算里扣除（员工操作不该判设备超时）
         paused_ms = 0
         output = prints if prints is not None else []
-        for action in step["actions"]:
+        # 调试会话：进入的测试项动作列表记到会话里（面板据此列出动作）；单步粒度为「动作」或带动作断点时，
+        # 每个动作执行前经过调试检查点
+        run_id = str(context.get("run_id", ""))
+        session = self.debug_sessions.get(run_id)
+        step_debug = session is not None and (session.step_unit == "action" or bool(session.action_breakpoints))
+        if session is not None:
+            session.enter_item(step["id"], step["actions"])
+        # 本次尝试里已执行动作的结果摘要（动作序号 → 文本），暂停时随调试状态带给面板
+        action_results: dict[str, str] = {}
+        skip_first = debug_skip_first
+        for index, action in enumerate(step["actions"]):
             if abort is not None:
                 abort()
             if cancel is not None and cancel():
@@ -1356,6 +1849,25 @@ class TestExecutor:
                     "attempt": attempt,
                 })
                 continue
+            if step_debug:
+                if skip_first:
+                    skip_first = False
+                else:
+                    # 暂停前先把上一个动作的结果记下来：面板上每个已执行动作旁边能看到它产出/收到了什么
+                    previous = next(
+                        (done for done in range(index - 1, -1, -1) if step["actions"][done].get("disabled") is not True),
+                        None,
+                    )
+                    if previous is not None and str(previous) not in action_results:
+                        action_results[str(previous)] = _action_result(step["actions"][previous], context)
+                    paused_here, waited_ms = self._debug_checkpoint(
+                        session, run_id, step, context, action_index=index, results=action_results,
+                    )
+                    if paused_here:
+                        # 调试暂停等多久都不占测试项时限，也不算进落库的耗时
+                        paused_ms += waited_ms
+                        if timing is not None:
+                            timing["paused_ms"] += waited_ms
             elapsed_ms = (time.monotonic() - started) * 1000 - paused_ms
             remaining_ms = int(step["timeout_ms"]) - elapsed_ms
             if remaining_ms <= 0:
@@ -1380,6 +1892,19 @@ class TestExecutor:
                 _sleep(duration_ms / 1000, cancel, abort)
                 continue
             if action_type in {"confirm", "input", "camera_view"}:
+                if action_type == "input" and action.get("optional_if_set") is True:
+                    # 可选人工输入：前序动作已经算出/读到变量值时直接用，不再弹窗（如 SN 自动提取失败才人工补录）
+                    variable = str(action.get("variable", ""))
+                    existing = context.get(variable)
+                    if existing is not None and existing != "":
+                        last_value = existing
+                        context["last_response"] = existing
+                        output.append({
+                            "label": f"{variable}（已有值，跳过弹窗）"[:64],
+                            "value": existing,
+                            "attempt": attempt,
+                        })
+                        continue
                 # 人工交互：登记弹窗 → 阻塞等员工确认/输入/看画面确认。等待时长不占测试项时限（从预算里扣除），
                 # 同时经 timing 累计给调用方，从落库的测试项耗时里扣除
                 extra: dict[str, Any] | None = None
@@ -1392,6 +1917,7 @@ class TestExecutor:
                 value, waited_ms = self._wait_interaction(
                     action, context, item_path, output, attempt, cancel, timing, extra,
                     self._diagnostics_reader(step, protocols, context) if action_type != "camera_view" else None,
+                    diagnostic_params=self._diagnostic_param_keys(step),
                 )
                 paused_ms += waited_ms
                 if action_type == "input":
@@ -1409,6 +1935,10 @@ class TestExecutor:
             if action_type == "set":
                 context[action["variable"]] = render_template(action.get("value"), context)
                 continue
+            if action_type == "calc":
+                # 计算表达式：把 ${变量} 渲染成数值后按白名单算式求值，结果写进变量供断言/后续动作使用
+                context[action["variable"]] = _calc_value(action, context, assertions)
+                continue
             if action_type == "print":
                 # 打印变量：不改变任何判定，只把变量当前的值记到测试项和调试面板
                 output.append({
@@ -1420,6 +1950,16 @@ class TestExecutor:
             if action_type == "extract":
                 # 文本提数：从应答文本里按正则取出数值（或文本）存进变量；取不到按测试项失败处理（或存 default）
                 context[action["variable"]] = _extract_value(action, context, assertions)
+                continue
+            if action_type == "probe_alloc":
+                # 探针地址分配：按 SN 后六位随机去零推导候选，从台账里挑不与其它机器重复的地址写入变量。
+                # 推不出候选时存空串不拦测试项，交给流程里后续 optional_if_set 的人工输入兜底
+                result = _probe_alloc_value(self.db, action, context)
+                context[action["variable"]] = result["value"]
+                last_value = result["value"]
+                context["last_response"] = result
+                if action.get("save_as"):
+                    context[action["save_as"]] = result
                 continue
             if action_type == "read_signals":
                 # 读取设备信号：按来源分组查询一次（status/diagnose/自定义指令），结果并入 signals 命名空间
@@ -1510,6 +2050,20 @@ class TestExecutor:
                 context[action["save_as"]] = last_value
             elif action_type == "execute":
                 params = render_template(action.get("params", {}), context)
+                if isinstance(params, dict):
+                    # 测试项剩余时限也是设备操作的上限：Carvera 操作没配 timeout_ms 时会用通讯项
+                    # 配置超时（现场可长达 13 分钟，如 M490/M495 等长动作），设备掉线/无响应时
+                    # 会把一个 15 秒的测试项拖穿；显式配了更短的超时则保留更短的。
+                    requested = params.get("timeout_ms")
+                    if requested in (None, ""):
+                        params = {**params, "timeout_ms": max(1, int(remaining_ms))}
+                    else:
+                        try:
+                            requested_ms = int(float(requested))
+                        except (TypeError, ValueError):
+                            requested_ms = None
+                        if requested_ms is not None and requested_ms > remaining_ms:
+                            params = {**params, "timeout_ms": max(1, int(remaining_ms))}
                 last_value = protocol.execute(str(action["operation"]), params)
                 context["last_response"] = last_value
                 if action.get("save_as"):
@@ -1567,15 +2121,27 @@ class TestExecutor:
         flashers: dict[str, Any] = {}
         try:
             self._execute_run(run_id, protocols, flashers)
-        except RunAborted:
-            # 操作员在人工确认/输入弹窗点了“终止测试”：不是程序异常，按“人为终止”落库——
-            # 正在执行的测试项记终止，后面没轮到的项注明未执行；运行带 error，整体判 FAIL
+        except RunAborted as exc:
+            # 操作员终止了测试（人工弹窗上的「终止测试」或生产执行台「停止测试」按钮）：不是程序
+            # 异常，按“人为终止”落库——正在执行的测试项记终止，后面没轮到的项注明未执行；运行带 error，整体判 FAIL。
+            # 若终止发生在失败询问弹窗上，该项保留触发弹窗的原始失败原因并注明操作员终止。
             now = utc_now()
-            self.db.execute(
+            failure_item_id = str(getattr(exc, "item_id", "") or "")
+            failure_message = str(getattr(exc, "failure_message", "") or "")
+            preserved = bool(failure_item_id and failure_message)
+            sql = (
                 "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
-                "WHERE run_id = ? AND status = 'RUNNING' AND skipped = 0",
-                ("操作员终止测试（人工确认/输入弹窗）", now, run_id),
+                "WHERE run_id = ? AND status = 'RUNNING' AND skipped = 0"
             )
+            if preserved:
+                self.db.execute(sql + " AND item_id != ?", ("操作员终止测试", now, run_id, failure_item_id))
+                self.db.execute(
+                    "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
+                    "WHERE run_id = ? AND item_id = ? AND status = 'RUNNING' AND skipped = 0",
+                    (f"{failure_message}（操作员终止测试）", now, run_id, failure_item_id),
+                )
+            else:
+                self.db.execute(sql, ("操作员终止测试", now, run_id))
             self.db.execute(
                 "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
                 "WHERE run_id = ? AND status = 'PENDING' AND skipped = 0",
@@ -1643,14 +2209,19 @@ class TestExecutor:
                     pass
         try:
             report_id = self._finalize(run_id)
-            if report_id and self.db.setting("auto_upload", False):
-                # 上传投递给独立线程：执行器立刻空出来跑下一台，MES 慢/超时不阻塞产线
-                self.upload_pool.submit(self._upload_report, report_id)
         except Exception:
+            log_exception()
             self.db.execute(
                 "UPDATE test_runs SET status = 'FAIL', error = ?, finished_at = ? WHERE id = ?",
                 ("报告生成失败，请联系管理员", utc_now(), run_id),
             )
+        else:
+            if report_id and self.db.setting("auto_upload", False):
+                # 上传投递给独立线程：执行器立刻空出来跑下一台，MES 慢/超时不阻塞产线
+                self._submit_background(self.upload_pool, self._upload_report, report_id)
+            if report_id and self.db.setting("report_save_dir", ""):
+                # 本地报告归档（合格与不合格都保存）同样投递给独立线程：目录在网络盘上也不能拖住下一台
+                self._submit_background(self.archive_pool, self._save_report_local, report_id)
         finally:
             # 运行彻底结束（报告与 MES 上传都处理完）：通知外部释放本次运行占用的串口/设备
             if self.on_finished is not None:
@@ -1658,6 +2229,14 @@ class TestExecutor:
                     self.on_finished(run_id)
                 except Exception:
                     log_exception()
+
+    def _submit_background(self, pool: Any, func: Any, *args: Any) -> None:
+        """往收尾用的后台线程池投递任务；执行器/服务已关闭时投递会 RuntimeError——
+        此时报告已落库，放弃这份后台工作（MES 上传 / 本地归档）不影响运行结果。"""
+        try:
+            pool.submit(func, *args)
+        except Exception:
+            log_exception()
 
     def _upload_report(self, report_id: str) -> None:
         """后台自动上传一份报告到 MES：失败只保留 FAILED 状态，可在报告中心重试。"""
@@ -1667,6 +2246,14 @@ class TestExecutor:
             MESUploader(self.db).upload(report_id)
         except Exception:
             # 自动上传失败不阻塞测试流程：报告已保留 FAILED 状态，可在报告中心重试
+            log_exception()
+
+    def _save_report_local(self, report_id: str) -> None:
+        """测试结束自动把报告存成本地 PDF 文件（report_save_dir 设置的目录）：失败只记日志。"""
+        try:
+            save_report_local(self.db, report_id)
+        except Exception:
+            # 归档失败不影响测试与报告：目录不可写（网络盘掉线等）时下一台继续尝试
             log_exception()
 
     def _execute_run(self, run_id: str, protocols: dict[str, BaseProtocol], flashers: dict[str, Any]) -> None:
@@ -1695,6 +2282,7 @@ class TestExecutor:
             "run_id": run_id,
             "product_model": run["product_model"],
         }
+        ask_on_fail = bool(run["ask_on_fail"])
         session = self.debug_sessions.get(run_id)
         debug_mode = session.start_mode if session is not None else None
         target_index: int | None = None
@@ -1706,13 +2294,10 @@ class TestExecutor:
                 raise RuntimeError(f"调试目标测试项 {session.target} 不在流程里")
         only_done = False
         stop_remaining = False
-        # 调试中止检查：传进动作执行里，让「中止」在动作边界与 sleep 分段之间立即生效
-        abort_guard = _debug_abort_guard(session) if session is not None else None
+        # 中止检查：操作员终止（弹窗点终止）与调试中止，在动作边界、sleep 分段和测试项边界立即生效
+        abort_guard = self._run_abort_guard(run_id, session)
         for index, step in enumerate(script["steps"]):
-            if session is not None and session.aborted:
-                # 中止后的兜底检查：动作中途由 abort 守卫（_execute_actions/_sleep）抛 DebugAborted，
-                # 这里兜住「上一项刚结束、下一项还没开始」的边界，直接退出
-                raise DebugAborted("调试已手动中止")
+            abort_guard()
             if session is not None and debug_mode == "only" and (only_done or step["id"] != session.target):
                 self._mark_debug_skipped(run_id, step, "未执行（调试：只执行选中的测试项）")
                 continue
@@ -1746,9 +2331,11 @@ class TestExecutor:
                 "UPDATE test_runs SET current_item = ? WHERE id = ?",
                 (step["id"], run_id),
             )
-            if session is not None and debug_mode == "breakpoint":
+            if session is not None and session.pausable:
                 # 调试检查点：命中断点或单步模式时在此暂停，等待继续/单步/中止命令
-                self._debug_checkpoint(session, run_id, step, context)
+                entered, _ = self._debug_checkpoint(session, run_id, step, context)
+            else:
+                entered = False
             # 计时从调试暂停结束、测试项真正开始执行算起：暂停等待的时间不计入耗时
             item_started = utc_now()
             monotonic_start = time.monotonic()
@@ -1768,13 +2355,20 @@ class TestExecutor:
             max_attempts = int(step["retries"]) + 1
             attempts = 0
             attempt = 0
+            # 操作员在失败弹窗选了「继续后续测试」：覆盖本项的 on_fail=stop
+            force_continue = False
+            # 后面还有没屏蔽的测试项时才值得询问是否继续
+            has_remaining = any(not later.get("disabled") for later in script["steps"][index + 1:])
             while True:
                 attempt += 1
                 attempts = attempt
+                # 每次尝试重新开始记录结果：上一次尝试的实测值/断言明细不能残留到本次失败里
+                actual, expected, assertions = None, None, []
                 try:
                     actual, expected, assertions = self._execute_actions(
                         step, context, protocols, flashers, self._flash_progress(run_id, step["id"]), step["id"],
                         prints=item_prints, attempt=attempt, timing=timing, abort=abort_guard,
+                        debug_skip_first=entered and attempt == 1,
                     )
                     final_status = "PASS"
                     final_message = "测试通过"
@@ -1795,20 +2389,30 @@ class TestExecutor:
                     final_message = str(exc)
                     if step.get("retry_ask"):
                         # 失败后询问操作员是否重测（弹窗）：重测=整项从头重跑（次数不限，操作员
-                        # 就是重试控制器）；不重测=按失败收场走 on_fail。此模式不再自动重试——
-                        # 每次失败都问人，retries 预算不参与判定
-                        if self._ask_retry(
+                        # 就是重试控制器）；继续后续测试=本项记失败、后续照测；不重测=按失败收场
+                        # 走 on_fail。此模式不再自动重试——每次失败都问人，retries 预算不参与判定
+                        choice = self._ask_retry(
                             run_id, step, final_message, abort_guard, None,
                             self._diagnostics_reader(step, protocols, context),
-                        ):
+                        )
+                        if choice == "retry":
                             continue  # 操作员选重测：attempt+1 整项重跑，次数进 attempts 落库
-                        break  # 操作员选不重测：按失败落库
+                        if choice == "continue":
+                            force_continue = True  # 操作员选继续后续测试：覆盖 on_fail=stop
+                        break  # 操作员选不重测/继续：按失败落库
                     if attempt < max_attempts:
                         self.db.execute(
                             "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
                             (f"第 {attempt} 次失败，正在重试", run_id, step["id"]),
                         )
                     else:
+                        # 自动重试预算用完仍失败：生产执行台发起且本项 on_fail=stop 时，弹窗问是否继续后续测试
+                        if ask_on_fail and step.get("on_fail", "stop") == "stop" and has_remaining:
+                            if self._ask_continue(
+                                run_id, step, final_message, abort_guard, None,
+                                self._diagnostics_reader(step, protocols, context),
+                            ):
+                                force_continue = True
                         break  # 自动重试预算用完：按最后一次失败落库
             duration = round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"])
             self.db.execute(
@@ -1831,15 +2435,14 @@ class TestExecutor:
             if session is not None:
                 # 调试：测试项执行后刷新变量快照并累计打印输出——断言失败、运行就此结束时
                 # 弹窗里看到的是执行后的变量，而不是执行前的旧快照或空对象
-                session.variables = _safe_snapshot(context)
-                session.prints.extend({**entry, "step": step["name"]} for entry in item_prints)
+                _record_debug_state(session, context, step["name"], item_prints)
             if session is not None and debug_mode == "only":
                 # 只执行选中这一项：目标跑完（无论成败）就不再执行后面的步骤
                 session.target_done = True
                 only_done = True
             elif session is not None and debug_mode == "from" and step["id"] == session.target:
                 session.target_done = True
-            if final_status == "FAIL" and step["on_fail"] == "stop":
+            if final_status == "FAIL" and step["on_fail"] == "stop" and not force_continue:
                 stop_remaining = True
 
     def _register_skipped(

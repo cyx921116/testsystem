@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 固件管理页：固件仓（一个固件一行，版本历史收进右侧抽屉）+ 烧录通道两个页签；登记走弹窗。 */
+/** 固件管理页：固件仓（一行并排两列卡片，版本历史收进右侧抽屉）+ 烧录通道两个页签；登记走弹窗。 */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { api } from "../lib/api";
@@ -13,14 +13,13 @@ import { modalStack, openLocalFilePicker } from "../stores/modals";
 import AppModal from "../components/AppModal.vue";
 import Pager from "../components/Pager.vue";
 import FlashChannelsCard from "../components/FlashChannelsCard.vue";
-import { FIRMWARE_COMPONENTS } from "../lib/constants";
 
 const route = useRoute();
 
 const tab = ref<"repo" | "channels">("repo");
 const guideOpen = ref(false);
 
-// ---------- 固件仓：一个固件一行 ----------
+// ---------- 固件仓：一行并排两列卡片 ----------
 
 const search = ref("");
 /** 产品筛选："" = 全部，"(通用)" = 未指定产品型号的固件，其余为具体产品型号（按当前版本的登记信息匹配）。 */
@@ -315,6 +314,98 @@ function closeRegister() {
   if (!registering.value) registerOpen.value = false;
 }
 
+// ---------- 部件管理（弹窗） ----------
+
+const componentsOpen = ref(false);
+const newComponent = ref("");
+const componentBusy = ref(false);
+/** 行内改名：renamingComponent = 原部件名（null = 没有行在改名），renameDraft = 输入框当前值 */
+const renamingComponent = ref<string | null>(null);
+const renameDraft = ref("");
+
+/** 某部件在固件仓里被多少个版本引用（0 = 可删除）。 */
+function componentUsage(name: string): number {
+  return data.componentUsage[name] || 0;
+}
+
+async function refreshComponents() {
+  await loadFirmware(true);
+}
+
+/** 新增部件：后端会拦重复名与「通用」保留字，409/422 走 toast。 */
+async function addComponent() {
+  const name = newComponent.value.trim();
+  if (!name || componentBusy.value) return;
+  componentBusy.value = true;
+  try {
+    const result = await api<{ message: string }>("/api/firmware/components", { method: "POST", body: { name } });
+    toast(result.message, "success");
+    newComponent.value = "";
+    await refreshComponents();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    componentBusy.value = false;
+  }
+}
+
+function startRename(name: string) {
+  renamingComponent.value = name;
+  renameDraft.value = name;
+}
+
+function cancelRename() {
+  renamingComponent.value = null;
+  renameDraft.value = "";
+}
+
+/** 部件改名：固件仓里引用该部件的版本条目由后端一并更新。 */
+async function submitRename(original: string) {
+  const name = renameDraft.value.trim();
+  if (!name || name === original || componentBusy.value) return;
+  componentBusy.value = true;
+  try {
+    const result = await api<{ message: string }>(`/api/firmware/components/${encodeURIComponent(original)}`, {
+      method: "PUT",
+      body: { name },
+    });
+    toast(result.message, "success");
+    cancelRename();
+    if (componentFilter.value === original) componentFilter.value = name;
+    await refreshComponents();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    componentBusy.value = false;
+  }
+}
+
+/** 删除部件：仍有固件引用时后端会拒绝（409），确认框先讲清楚。 */
+async function removeComponent(name: string) {
+  if (componentBusy.value) return;
+  const usage = componentUsage(name);
+  const ok = await confirmDialog({
+    title: "删除固件部件？",
+    message: usage
+      ? `部件「${name}」正被 ${usage} 个固件版本引用，删除会被拒绝；请先在固件仓里修改这些固件的部件（或删除固件）。`
+      : `部件「${name}」将从名单移除；之后登记固件不再可选，已删部件无法恢复。`,
+    confirmLabel: "删除部件",
+    danger: true,
+  });
+  if (!ok) return;
+  componentBusy.value = true;
+  try {
+    const result = await api<{ message: string }>(`/api/firmware/components/${encodeURIComponent(name)}`, { method: "DELETE" });
+    toast(result.message, "success");
+    if (componentFilter.value === name) componentFilter.value = "";
+    await refreshComponents();
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    componentBusy.value = false;
+  }
+}
+
 onMounted(async () => {
   await loadFirmware();
   // 从烧录台「烧录通道配置」跳过来时直接落在通道页签（?focus=channels）
@@ -370,43 +461,44 @@ onMounted(async () => {
           </select>
           <select v-model="componentFilter" aria-label="按部件筛选固件">
             <option value="">全部部件</option>
-            <option v-for="component in FIRMWARE_COMPONENTS" :key="component" :value="component">{{ component }}</option>
+            <option v-for="component in data.firmwareComponents" :key="component" :value="component">{{ component }}</option>
             <option value="(通用)">通用（未指定部件）</option>
           </select>
+          <button class="btn btn-small btn-secondary" type="button" @click="componentsOpen = true">部件管理</button>
         </div>
       </div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead><tr><th>固件</th><th>当前版本</th><th>产品 / 部件</th><th>类型 / 地址</th><th>大小</th><th>SHA-256</th><th>登记时间</th><th>操作</th></tr></thead>
-          <tbody>
-            <tr v-for="row in pagedRows" :key="row.name">
-              <td>
-                <button class="name-link sn-primary" type="button" @click="openDrawer(row.name)">{{ row.name }}</button>
-                <span class="sn-secondary">{{ row.current.description || "" }}</span>
-              </td>
-              <td>
-                <span class="sn-primary">v{{ row.current.version }}<span class="badge-current">当前</span></span>
-                <span class="sn-secondary">{{ row.versions.length }} 个版本</span>
-              </td>
-              <td>
-                <span class="sn-primary">{{ row.current.product_model || "通用" }}</span>
-                <span class="sn-secondary">{{ row.current.component || "—" }}</span>
-              </td>
-              <td>
-                <span v-if="firmwareRole(row.current)" class="sn-primary">{{ firmwareRole(row.current) }}</span>
-                <span class="sn-secondary mono">{{ firmwareRange(row.current) }}</span>
-              </td>
-              <td>{{ formatSize(row.current.size) }}</td>
-              <td><button class="sha-btn mono" type="button" :title="`点击复制完整 SHA-256：${row.current.sha256}`" @click="copySha(row.current.sha256)">{{ String(row.current.sha256 || "").slice(0, 12) }}…</button></td>
-              <td>{{ formatTime(row.current.registered_at) }}</td>
-              <td>
-                <button class="btn btn-small btn-secondary" :disabled="verifying === row.current.id" @click="verify(row.current)">校验</button>
-                <button class="btn btn-small btn-secondary" @click="openDrawer(row.name)">历史（{{ row.versions.length }}）</button>
-              </td>
-            </tr>
-            <tr v-if="!filteredRows.length"><td colspan="8" class="empty-row">{{ data.firmware.length ? "当前筛选下没有固件" : "固件仓为空，点右上角「登记固件」入仓第一份固件" }}</td></tr>
-          </tbody>
-        </table>
+      <!-- 固件仓：一行并排两列卡片，版本历史在右侧抽屉 -->
+      <div class="fw-grid">
+        <article v-for="row in pagedRows" :key="row.name" class="fw-card" title="点击查看版本历史" @click="openDrawer(row.name)">
+          <div class="fw-card-h">
+            <b class="mono">{{ row.name }}</b>
+            <span class="badge-current ver">v{{ row.current.version }} · 当前</span>
+            <span class="sp" />
+            <span class="fw-count">{{ row.versions.length }} 版本</span>
+          </div>
+          <div class="fw-meta">
+            <span><em>产品</em>{{ row.current.product_model || "通用" }}</span>
+            <span><em>部件</em>{{ row.current.component || "通用" }}</span>
+            <span><em>角色</em>{{ firmwareRole(row.current) || "—" }}</span>
+            <span class="mono"><em>地址</em>{{ firmwareRange(row.current) }}</span>
+          </div>
+          <div class="fw-cur">
+            <div class="fw-cur-row">
+              <span class="fw-sub">大小</span>
+              <span class="mono">{{ formatSize(row.current.size) }}</span>
+              <span class="fw-sub">SHA</span>
+              <button class="sha-btn mono" type="button" :title="`点击复制完整 SHA-256：${row.current.sha256}`" @click.stop="copySha(row.current.sha256)">{{ String(row.current.sha256 || "").slice(0, 12) }}…</button>
+            </div>
+            <div class="fw-cur-sub">{{ formatTime(row.current.registered_at) }}{{ row.current.description ? ` · ${row.current.description}` : "" }}</div>
+          </div>
+          <div class="fw-card-f">
+            <button class="fw-link" type="button" @click.stop="openDrawer(row.name)">版本历史 →</button>
+            <button class="btn btn-small btn-secondary" :disabled="verifying === row.current.id" @click.stop="verify(row.current)">校验</button>
+            <span class="sp" />
+            <span class="fw-sub">当前 v{{ row.current.version }}</span>
+          </div>
+        </article>
+        <p v-if="!filteredRows.length" class="empty-row fw-empty">{{ data.firmware.length ? "当前筛选下没有固件" : "固件仓为空，点右上角「登记固件」入仓第一份固件" }}</p>
       </div>
       <div v-if="filteredRows.length" class="card-body">
         <Pager :page="page" :page-size="pageSize" :total="filteredRows.length" @change="page = $event" />
@@ -515,8 +607,9 @@ onMounted(async () => {
           <label for="firmware-component">固件部件</label>
           <select id="firmware-component" v-model="registerForm.component">
             <option value="">通用</option>
-            <option v-for="component in FIRMWARE_COMPONENTS" :key="component" :value="component">{{ component }}</option>
+            <option v-for="component in data.firmwareComponents" :key="component" :value="component">{{ component }}</option>
           </select>
+          <small>部件名单在固件仓筛选旁的「部件管理」里维护</small>
         </div>
         <div class="field"><label for="firmware-description">说明（可选）</label><input id="firmware-description" v-model="registerForm.description" placeholder="量产固件"></div>
         <div class="field">
@@ -534,26 +627,80 @@ onMounted(async () => {
         <button class="btn btn-primary" type="submit" form="firmware-register-form" :disabled="registering">{{ registering ? "登记中…" : "登记入仓" }}</button>
       </template>
     </AppModal>
+
+    <!-- 部件管理弹窗：固件部件名单的增删改；引用数来自固件仓，被引用的部件删不掉 -->
+    <AppModal :open="componentsOpen" title="固件部件" eyebrow="COMPONENTS" width="480px" @close="componentsOpen = false">
+      <div class="component-mgr">
+        <p class="component-mgr-note">部件用于按整机部位归类固件（产品下的二级索引）；被固件引用的部件不能删除，改名时引用它的固件会一并更新。</p>
+        <form class="component-add-row" @submit.prevent="addComponent">
+          <input v-model="newComponent" class="input" placeholder="新部件名，如：视觉模块" aria-label="新部件名" maxlength="64">
+          <button class="btn btn-primary" type="submit" :disabled="!newComponent.trim() || componentBusy">添加</button>
+        </form>
+        <ul class="component-list">
+          <li v-for="component in data.firmwareComponents" :key="component" class="component-row">
+            <template v-if="renamingComponent === component">
+              <input v-model="renameDraft" class="input component-rename-input" aria-label="新部件名" maxlength="64" @keyup.enter="submitRename(component)" @keyup.esc="cancelRename">
+              <button class="btn btn-small btn-primary" type="button" :disabled="componentBusy || !renameDraft.trim() || renameDraft.trim() === component" @click="submitRename(component)">保存</button>
+              <button class="btn btn-small btn-ghost" type="button" @click="cancelRename">取消</button>
+            </template>
+            <template v-else>
+              <span class="component-name">{{ component }}</span>
+              <span class="component-usage" :class="{ free: !componentUsage(component) }">{{ componentUsage(component) ? `${componentUsage(component)} 个固件` : "未使用" }}</span>
+              <span class="component-actions">
+                <button class="fw-link" type="button" @click="startRename(component)">重命名</button>
+                <button class="fw-link danger-text" type="button" @click="removeComponent(component)">删除</button>
+              </span>
+            </template>
+          </li>
+          <li v-if="!data.firmwareComponents.length" class="component-empty">部件名单为空：登记固件时只能选「通用」，先在上面添加部件</li>
+        </ul>
+      </div>
+      <template #footer>
+        <button class="btn btn-secondary" type="button" @click="componentsOpen = false">完成</button>
+      </template>
+    </AppModal>
   </div>
 </template>
 
 <style scoped>
-.toolbar-actions { display: flex; gap: 8px; align-items: center; }
+.toolbar-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; max-width: 100%; }
 /* 使用指引：默认收起，长文案不再常驻页面 */
 .guide-card { margin-bottom: 14px; }
 .guide-steps { margin: 0; padding-left: 18px; display: grid; gap: 8px; color: var(--text-2); font-size: 12.5px; line-height: 1.7; }
 .guide-steps strong { color: var(--text); }
 .guide-hint { display: block; margin-top: 10px; color: var(--text-3); font-size: 11px; line-height: 1.6; }
 /* 固件仓筛选 */
-.repo-filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.repo-search { width: 220px; height: 30px; }
-.repo-filters select { height: 30px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font-size: 12.5px; }
-/* 名称可点开版本历史；SHA 点击复制 */
-.name-link { padding: 0; color: var(--text); font-weight: 600; text-align: left; cursor: pointer; }
-.name-link:hover { color: var(--primary-strong); }
+.repo-filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; max-width: 100%; }
+.repo-search { width: 220px; max-width: 100%; flex: 1 1 180px; height: 30px; }
+.repo-filters select { max-width: 100%; height: 30px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font-size: 12.5px; }
+/* 部件管理与旁边的搜索框/下拉同高同款描边，别再落成无边框文字 */
+.repo-filters .btn { height: 30px; }
+/* 固件仓：一行并排两列卡片，整卡可点开版本历史 */
+.fw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 14px 18px 6px; }
+.fw-card { display: flex; flex-direction: column; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); cursor: pointer; transition: border-color .18s, transform .18s; }
+.fw-card:hover { border-color: var(--primary-border); transform: translateY(-1px); }
+.fw-card-h { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.fw-card-h b { font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-card-h .sp, .fw-card-f .sp { flex: 1; }
+.fw-count { flex: none; font-size: 10.5px; color: var(--text-3); background: var(--surface-3); border-radius: 8px; padding: 1px 8px; }
+.fw-meta { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; margin-bottom: 10px; }
+.fw-meta span { font-size: 12px; color: var(--text-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-meta em { margin-right: 6px; color: var(--text-3); font-size: 10.5px; font-style: normal; }
+.fw-cur { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; display: grid; gap: 4px; }
+.fw-cur-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.fw-cur-row .mono { font-size: 11.5px; color: var(--text); }
+.fw-sub { color: var(--text-3); font-size: 10.5px; }
+.fw-cur-sub { color: var(--text-3); font-size: 10.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-card-f { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 10px; }
+.fw-link { padding: 0; border: none; background: transparent; color: var(--link); font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.fw-link:hover { color: var(--primary-strong); }
+.fw-empty { grid-column: 1 / -1; }
+@media (max-width: 900px) { .fw-grid { grid-template-columns: 1fr; } }
+/* SHA 点击复制 */
 .sha-btn { padding: 0; color: var(--text-3); font-size: 11.5px; cursor: copy; }
 .sha-btn:hover { color: var(--text); }
 .badge-current { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: var(--primary-soft); color: var(--primary-strong); font-size: 10.5px; line-height: 18px; vertical-align: 1px; }
+.badge-current.ver { flex: none; margin-left: 0; font-weight: 600; white-space: nowrap; }
 /* 版本历史抽屉：右侧滑出，层级低于 AppModal（确认框/登记弹窗叠在上面） */
 .drawer-backdrop { position: fixed; inset: 0; z-index: 90; background: rgba(0, 0, 0, .5); display: flex; justify-content: flex-end; }
 .drawer { width: min(440px, 92vw); height: 100%; background: var(--surface); border-left: 1px solid var(--border-strong); display: flex; flex-direction: column; box-shadow: -12px 0 32px rgba(0, 0, 0, .35); }
@@ -565,25 +712,38 @@ onMounted(async () => {
 .compare-table td:first-child { color: var(--text-3); white-space: nowrap; }
 .version-card { border: 1px solid var(--border); border-radius: 12px; padding: 12px; background: var(--surface-2); display: grid; gap: 8px; }
 .version-card.current { border-color: var(--primary-border); background: var(--primary-soft); }
-.version-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.version-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
 .version-desc { color: var(--text-2); font-size: 12px; }
 .version-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--text-3); font-size: 11.5px; }
-.version-actions { display: flex; gap: 6px; }
+.version-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .danger-text { color: var(--fail); }
 /* 登记弹窗 */
 .register-form { display: grid; gap: 12px; }
-.register-seg { display: inline-flex; align-self: start; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
+.register-seg { display: inline-flex; flex-wrap: wrap; align-self: start; max-width: 100%; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
 .register-seg button { padding: 6px 16px; border-radius: 7px; color: var(--text-2); font-size: 12.5px; font-weight: 600; transition: background .12s, color .12s; }
 .register-seg button.active { background: var(--surface); color: var(--primary-strong); box-shadow: 0 1px 4px rgba(0, 0, 0, .18); }
 .dropzone { display: grid; gap: 4px; justify-items: center; padding: 22px 14px; border: 1.5px dashed var(--border-strong); border-radius: 12px; background: var(--input-bg); cursor: pointer; text-align: center; transition: border-color .12s, background .12s; }
 .dropzone:hover, .dropzone.over { border-color: var(--primary-border); background: var(--primary-soft); }
 .dropzone.filled { border-style: solid; }
-.source-row { display: flex; gap: 8px; }
-.source-row input { flex: 1; }
+.source-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.source-row input { flex: 1 1 180px; min-width: 0; }
 .check-label { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); }
 .check-label input { width: 14px; height: 14px; }
 .register-hint { color: var(--text-3); font-size: 11px; line-height: 1.6; }
 .upload-progress { position: relative; height: 18px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
 .upload-progress-bar { height: 100%; background: var(--primary); transition: width .15s; }
 .upload-progress-text { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 10.5px; color: var(--text); }
+/* 部件管理弹窗 */
+.component-mgr { display: grid; gap: 12px; }
+.component-mgr-note { margin: 0; color: var(--text-3); font-size: 11px; line-height: 1.6; }
+.component-add-row { display: flex; gap: 8px; }
+.component-add-row input { flex: 1; min-width: 0; }
+.component-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.component-row { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
+.component-rename-input { flex: 1; min-width: 0; }
+.component-name { font-size: 13px; color: var(--text); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.component-usage { flex: none; margin-left: auto; font-size: 10.5px; color: var(--text-2); background: var(--surface-3); border-radius: 8px; padding: 1px 8px; white-space: nowrap; }
+.component-usage.free { color: var(--text-3); }
+.component-actions { flex: none; display: flex; gap: 12px; }
+.component-empty { padding: 12px; color: var(--text-3); font-size: 12px; text-align: center; border: 1px dashed var(--border-strong); border-radius: 9px; }
 </style>

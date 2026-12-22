@@ -13,8 +13,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from ..backup import BackupError
 from ..hubsync.client import HubError
 from ..utils import _utc_text, attachment_headers
 from ..version import APP_VERSION
@@ -455,5 +457,45 @@ def create_admin_router(ctx: Any) -> APIRouter:
             if not _manager(ctx).dismiss_error(error_id):
                 raise HTTPException(404, "上报失败记录不存在（可能已被忽略或已清理）")
             return {"message": "已忽略"}
+
+        # ---------- 数据维护：备份 / 立即清理（终端同款能力；写操作默认仅管理员） ----------
+
+        @router.get("/backup")
+        def list_backups() -> list[dict[str, Any]]:
+            """备份列表（新的在前）：名字、大小、时间、是否自动备份。"""
+            return ctx.backups.list()
+
+        @router.post("/backup", status_code=201)
+        def create_backup() -> dict[str, Any]:
+            """立即创建一份备份（hub.db 在线备份 + 固件仓，服务运行中即可进行）。"""
+            try:
+                return ctx.backups.create()
+            except BackupError as exc:
+                raise HTTPException(422, str(exc)) from exc
+
+        @router.get("/backup/{name}/download")
+        def download_backup(name: str) -> FileResponse:
+            """下载备份文件（建议存到 U 盘或网盘，别只留在本机）。"""
+            try:
+                path = ctx.backups.path(name)
+            except BackupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            if not path.is_file():
+                raise HTTPException(404, "备份文件不存在")
+            return FileResponse(path, filename=path.name, media_type="application/zip")
+
+        @router.delete("/backup/{name}")
+        def delete_backup(name: str) -> dict[str, str]:
+            """删除一份备份。"""
+            try:
+                ctx.backups.delete(name)
+            except BackupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            return {"message": "备份已删除"}
+
+        @router.post("/maintenance/purge")
+        def run_maintenance() -> dict[str, Any]:
+            """立即执行一轮维护：清理超期的老化通过轮次与操作日志，按设置自动备份。"""
+            return ctx.maintenance.run_once()
 
     return router

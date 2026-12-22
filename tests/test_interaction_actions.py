@@ -18,7 +18,8 @@ from testsystem import executor as executor_module
 from testsystem.aging import AgingError, extract_steps
 from testsystem.compiler import ScriptValidationError, compile_script
 from testsystem.database import Database
-from testsystem.protocols import SimulatorProtocol
+from testsystem.executor import StepFailure
+from testsystem.protocols import ProtocolError, SimulatorProtocol
 
 
 def login(client: TestClient, username: str, password: str) -> None:
@@ -76,10 +77,13 @@ def create_script(client: TestClient, definition: dict) -> int:
     return created.json()["id"]
 
 
-def start_run(client: TestClient, script_id: int, sn: str) -> dict:
+def start_run(client: TestClient, script_id: int, sn: str, ask_on_fail: bool = False) -> dict:
     scan = client.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id})
     assert scan.status_code == 200 and scan.json()["can_start"] is True, scan.text
-    started = client.post("/api/test-runs", json={"sn": sn, "script_id": script_id})
+    payload: dict = {"sn": sn, "script_id": script_id}
+    if ask_on_fail:
+        payload["ask_on_fail"] = True
+    started = client.post("/api/test-runs", json=payload)
     assert started.status_code == 201, started.text
     return started.json()
 
@@ -220,6 +224,11 @@ def test_compile_rejects_invalid_interaction_actions() -> None:
         ([{"type": "input", "message": "填数", "variable": "v", "max": True}], "actions[0].max 必须是十进制数值"),
         ([{"type": "input", "message": "填数", "variable": "v", "unit": 3}], "actions[0].unit 必须是文本"),
         ([{"type": "input", "message": "填数", "variable": "v", "send_data": 5}], "actions[0].send_data 必须是下发命令文本"),
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "boolean"}], "actions[0].input_mode 只能是 yes_no（是 / 否 按钮）或 number（数值输入框）"),
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": True}], "actions[0].input_mode 只能是 yes_no（是 / 否 按钮）或 number（数值输入框）"),
+        # 是 / 否 按钮只会提交 0 和 1：范围把其中一个挡在外面时点了就被拒，保存时直接报错
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "yes_no", "min": 1, "max": 65535}], "actions[0].min / max 需包含 0 和 1"),
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "yes_no", "max": 0.5}], "actions[0].min / max 需包含 0 和 1"),
     ]
     for actions, fragment in bad_cases:
         with pytest.raises(ScriptValidationError) as excinfo:
@@ -231,16 +240,18 @@ def test_compile_normalizes_optional_fields() -> None:
     """可选字段留空即去掉：执行端只认“键存在”，空串混进去会被当成真的限制。"""
     compiled = compile_script(v1_script([step("s1", "测试项", [
         {"type": "confirm", "message": "  看红灯  ", "timeout_ms": ""},
-        {"type": "input", "message": "填数", "variable": "v", "min": "", "max": None, "send_data": "   "},
+        {"type": "input", "message": "填数", "variable": "v", "min": "", "max": None, "send_data": "   ", "input_mode": "auto"},
         {"type": "input", "message": "填数", "variable": "v", "min": 0, "max": 100, "unit": "V", "send_data": "AT+CAL=${v}", "timeout_ms": 30000},
+        {"type": "input", "message": "可见？", "variable": "j", "min": 0, "max": 1, "input_mode": "yes_no"},
     ])]))
-    first, second, third = compiled["steps"][0]["actions"]
+    first, second, third, fourth = compiled["steps"][0]["actions"]
     assert first == {"type": "confirm", "message": "看红灯"}
-    assert second == {"type": "input", "message": "填数", "variable": "v"}
+    assert second == {"type": "input", "message": "填数", "variable": "v"}  # input_mode=auto 等于没写
     assert third == {
         "type": "input", "message": "填数", "variable": "v", "min": 0, "max": 100,
         "unit": "V", "send_data": "AT+CAL=${v}", "timeout_ms": 30000,
     }
+    assert fourth == {"type": "input", "message": "可见？", "variable": "j", "min": 0, "max": 1, "input_mode": "yes_no"}
 
 
 # ---------- 人工确认 ----------
@@ -399,6 +410,63 @@ def test_input_integer_is_sent_as_integer(admin: TestClient, monkeypatch) -> Non
     assert run["items"][0]["prints"][0]["value"] == 5
 
 
+def test_input_yes_no_buttons_submit_zero_or_one(admin: TestClient) -> None:
+    """是 / 否 按钮：弹窗描述带 input_mode=yes_no（前端据此显示两个按钮）；点「是」提交 1、点「否」提交 0，
+    与员工手输 1 / 0 完全等价——后面的断言照常判断，是=通过、否=失败。"""
+    script_id = create_script(admin, v1_script([
+        step("laser", "探针激光目视", [
+            {"type": "input", "message": "探针前端激光点可见？", "variable": "judge_laser", "min": 0, "max": 1,
+             "input_mode": "yes_no"},
+            {"type": "assert", "actual": "${judge_laser}", "operator": "equals", "expected": 1},
+        ]),
+    ]))
+    yes = start_run(admin, script_id, "SN-INTER-YES1")
+    popup = wait_for_interaction(admin, yes["id"])["interactions"][0]
+    assert popup["kind"] == "input" and popup["input_mode"] == "yes_no"
+    assert respond(admin, yes["id"], popup, "input", 1).status_code == 200
+    run = wait_run_finished(admin, yes["id"])
+    assert run["status"] == "PASS", run["items"][0]
+    assert run["items"][0]["prints"] == [{"label": "judge_laser", "value": 1, "attempt": 1}]
+
+    no = start_run(admin, script_id, "SN-INTER-NO1")
+    popup = wait_for_interaction(admin, no["id"])["interactions"][0]
+    assert respond(admin, no["id"], popup, "input", 0).status_code == 200
+    run = wait_run_finished(admin, no["id"])
+    assert run["status"] == "FAIL"
+    assert run["items"][0]["status"] == "FAIL" and run["items"][0]["prints"][0]["value"] == 0
+
+
+def test_input_popup_passes_input_mode_through(admin: TestClient) -> None:
+    """弹窗形式原样透传：显式 number 强制输入框；没配置时为 null（前端按范围 / 单位 / 提示文字自动判断）；
+    确认弹窗不带这个字段。"""
+    script_id = create_script(admin, v1_script([
+        step("forced", "强制数值输入", [
+            {"type": "input", "message": "读数是 0.37 吗？", "variable": "meas", "min": 0, "max": 1, "input_mode": "number"},
+            {"type": "set", "variable": "done", "value": 1},
+        ]),
+        step("auto", "自动判断", [
+            {"type": "input", "message": "探针前端激光点可见？", "variable": "judge", "min": 0, "max": 1},
+            {"type": "set", "variable": "done", "value": 1},
+        ]),
+        step("confirm_step", "人工确认", [
+            {"type": "confirm", "message": "请确认"},
+            {"type": "set", "variable": "done", "value": 1},
+        ]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-MODE")
+    forced = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert forced["input_mode"] == "number"
+    assert respond(admin, run["id"], forced, "input", 0.37).status_code == 200
+    auto = next_popup(admin, run["id"], forced["id"])
+    assert auto["input_mode"] is None
+    assert respond(admin, run["id"], auto, "input", 1).status_code == 200
+    confirm = next_popup(admin, run["id"], auto["id"])
+    assert confirm["kind"] == "confirm" and "input_mode" not in confirm
+    assert respond(admin, run["id"], confirm, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"]
+
+
 # ---------- 终止、误操作与服务停止 ----------
 
 
@@ -434,6 +502,28 @@ def test_retry_ask_prompts_operator_after_failure(admin: TestClient) -> None:
     assert run["items"][1]["status"] == "PASS"
 
 
+def test_retry_ask_abort_preserves_original_failure_message(admin: TestClient) -> None:
+    """retry_ask 弹窗点「终止测试」：运行仍按人为终止收尾，但该项保留触发弹窗的原始失败原因。"""
+    definition = v1_script([
+        {**step("check", "结果断言", [
+            {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂", "message": "原始失败原因XYZ"},
+        ]), "on_fail": "stop", "retry_ask": True},
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-RETRY-ABORT")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "retry_ask"
+    assert respond(admin, run["id"], popup, "abort").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL" and run["error"] == "操作员终止了测试"
+    check = next(item for item in run["items"] if item["item_id"] == "check")
+    after = next(item for item in run["items"] if item["item_id"] == "after")
+    assert check["status"] == "FAIL"
+    assert "原始失败原因XYZ" in (check["message"] or "") and "操作员终止测试" in check["message"]
+    assert after["message"] == "操作员终止测试，本项未执行"
+
+
 def test_retry_ask_not_allowed_in_aging(admin: TestClient) -> None:
     """老化流程勾 retry_ask：无人值守没人点询问弹窗，校验直接拒绝。"""
     definition = v1_script([
@@ -442,6 +532,85 @@ def test_retry_ask_not_allowed_in_aging(admin: TestClient) -> None:
     definition["steps"][0]["retry_ask"] = True
     with pytest.raises(AgingError, match="失败后询问是否重测"):
         extract_steps(definition)
+
+
+def test_retry_ask_continue_after_failure_runs_remaining_items(admin: TestClient) -> None:
+    """retry_ask 弹窗点「继续后续测试」：本项记 FAIL，但覆盖 on_fail=stop，后续测试项照常执行。"""
+    definition = v1_script([
+        {**step("check", "结果断言", [
+            {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+        ]), "on_fail": "stop", "retry_ask": True},
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-RETRY-CONT")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "retry_ask" and popup["on_fail"] == "stop"
+    assert respond(admin, run["id"], popup, "continue").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    check = next(item for item in run["items"] if item["item_id"] == "check")
+    after = next(item for item in run["items"] if item["item_id"] == "after")
+    assert check["status"] == "FAIL" and "一定会挂" in (check["message"] or "")
+    assert after["status"] == "PASS"
+
+
+def test_continue_ask_prompts_on_stop_fail_when_run_asks_on_fail(admin: TestClient) -> None:
+    """生产执行台开启 ask_on_fail：未勾 retry_ask 的 on_fail=stop 测试项失败也弹窗问是否继续后续测试。"""
+    definition = v1_script([
+        step("check", "结果断言", [
+            {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+        ]),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-CONT-ASK", ask_on_fail=True)
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "continue_ask" and popup["item_path"] == "check"
+    assert popup["on_fail"] == "stop" and "一定会挂" in popup["message"]
+    assert respond(admin, run["id"], popup, "continue").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    check = next(item for item in run["items"] if item["item_id"] == "check")
+    after = next(item for item in run["items"] if item["item_id"] == "after")
+    assert check["status"] == "FAIL"
+    assert after["status"] == "PASS"
+
+
+def test_continue_ask_stop_keeps_remaining_unexecuted(admin: TestClient) -> None:
+    """continue_ask 弹窗点「停止后续测试」：后续测试项按原 on_fail=stop 记未执行。"""
+    definition = v1_script([
+        step("check", "结果断言", [
+            {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+        ]),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-CONT-STOP", ask_on_fail=True)
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "continue_ask"
+    assert respond(admin, run["id"], popup, "skip").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    after = next(item for item in run["items"] if item["item_id"] == "after")
+    assert after["status"] == "FAIL" and "前序测试失败" in (after["message"] or "")
+
+
+def test_stop_fail_does_not_prompt_without_ask_on_fail(admin: TestClient) -> None:
+    """接口直接发起（未开 ask_on_fail）保持原行为：on_fail=stop 失败直接停后续，不弹窗。"""
+    definition = v1_script([
+        step("check", "结果断言", [
+            {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+        ]),
+        step("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ])
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-CONT-OFF")
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL" and run["interactions"] == []
+    after = next(item for item in run["items"] if item["item_id"] == "after")
+    assert after["status"] == "FAIL" and "前序测试失败" in (after["message"] or "")
 
 
 def test_abort_marks_run_failed(admin: TestClient) -> None:
@@ -459,12 +628,106 @@ def test_abort_marks_run_failed(admin: TestClient) -> None:
     assert run["status"] == "FAIL"
     assert run["error"] == "操作员终止了测试"
     assert [item["status"] for item in run["items"]] == ["FAIL", "FAIL", "FAIL"]
-    assert run["items"][0]["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert run["items"][0]["message"] == "操作员终止测试"
     assert run["items"][1]["message"] == "操作员终止测试，本项未执行"
     assert run["items"][2]["message"] == "操作员终止测试，本项未执行"
     assert run["interactions"] == []
     report = admin.get(f"/api/reports/{run['report_id']}").json()
     assert report["status"] == "FAIL"
+
+
+# ---------- 手动停止（生产执行台「停止测试」按钮） ----------
+
+
+def test_stop_endpoint_stops_run_waiting_at_popup(admin: TestClient) -> None:
+    """「停止测试」在弹窗等着时受理：唤醒弹窗按终止退出，运行按人为终止落库判 FAIL，收尾后标记清掉。"""
+    script_id = create_script(admin, v1_script([
+        step("light", "指示灯确认", [{"type": "confirm", "message": "请确认"}]),
+        step("third", "第三项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0011")
+    wait_for_interaction(admin, run["id"])
+    stopped = admin.post(f"/api/test-runs/{run['id']}/stop")
+    assert stopped.status_code == 200, stopped.text
+    finished = wait_run_finished(admin, run["id"])
+    assert finished["status"] == "FAIL"
+    assert finished["error"] == "操作员终止了测试"
+    assert [item["status"] for item in finished["items"]] == ["FAIL", "FAIL"]
+    assert finished["items"][0]["message"] == "操作员终止测试"
+    assert finished["items"][1]["message"] == "操作员终止测试，本项未执行"
+    assert finished["interactions"] == []
+    assert finished["aborting"] is False
+    assert app_module.executor.aborted_runs == set()  # 收尾后终止标记清掉，不影响下一次运行
+
+
+def test_stop_endpoint_stops_run_without_popup(admin: TestClient) -> None:
+    """「停止测试」在弹窗没开着时（设备动作执行中）也能停：sleep 分段检查点立即退出，正在执行的项记终止。"""
+    script_id = create_script(admin, v1_script([
+        step("first", "先过一项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        step("slow", "长等待", [{"type": "sleep", "duration_ms": 15000}], timeout_ms=30000),
+        step("third", "第三项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0012")
+    # 等执行线程进入长等待项再停：否则 stop 落在第一项上，落库的“正在执行项”是哪一项随机器快慢漂
+    deadline = time.monotonic() + 5
+    detail = get_run(admin, run["id"])
+    while time.monotonic() < deadline and detail["current_item"] != "slow":
+        assert detail["status"] == "RUNNING", detail
+        time.sleep(0.02)
+        detail = get_run(admin, run["id"])
+    assert detail["current_item"] == "slow", detail
+    stopped = admin.post(f"/api/test-runs/{run['id']}/stop")
+    assert stopped.status_code == 200, stopped.text
+    finished = wait_run_finished(admin, run["id"])
+    assert finished["status"] == "FAIL"
+    assert finished["error"] == "操作员终止了测试"
+    assert [item["status"] for item in finished["items"]] == ["PASS", "FAIL", "FAIL"]
+    assert finished["items"][1]["message"] == "操作员终止测试"
+    assert finished["items"][2]["message"] == "操作员终止测试，本项未执行"
+
+
+def test_stop_endpoint_rejects_finished_or_missing_run(admin: TestClient) -> None:
+    """运行不存在 404；已结束的运行再点停止 409；调试运行提示去流程编排页中止。"""
+    missing = admin.post("/api/test-runs/run-no-such/stop")
+    assert missing.status_code == 404
+    script_id = create_script(admin, v1_script([
+        step("only", "唯一一项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+    ]))
+    run = start_run(admin, script_id, "SN-INTER-0013")
+    finished = wait_run_finished(admin, run["id"])
+    assert finished["status"] == "PASS"
+    stopped = admin.post(f"/api/test-runs/{run['id']}/stop")
+    assert stopped.status_code == 409 and "已结束" in stopped.json()["detail"]
+    # 调试运行（暂停中）不由这个端点停：直接置终止标记不会生效（等的是命令事件）
+    debug_run = admin.post("/api/test-runs", json={
+        "sn": "SN-INTER-0014", "script_id": script_id, "debug": {"mode": "breakpoint", "breakpoints": ["only"]},
+    })
+    assert debug_run.status_code == 201, debug_run.text
+    debug_id = debug_run.json()["id"]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and get_run(admin, debug_id)["debug"]["paused"] is not True:
+        time.sleep(0.02)
+    assert get_run(admin, debug_id)["debug"]["paused"] is True
+    rejected = admin.post(f"/api/test-runs/{debug_id}/stop")
+    assert rejected.status_code == 409 and "流程编排" in rejected.json()["detail"]
+    assert admin.post(f"/api/test-runs/{debug_id}/debug", json={"command": "stop"}).status_code == 200
+    wait_run_finished(admin, debug_id)
+
+
+def test_stop_endpoint_idempotent_and_released(admin: TestClient) -> None:
+    """终止已受理、执行线程还在收尾时再点幂等受理；线程退出后不再受理。独立执行器 + 假线程免时序竞态。"""
+    database = app_module.database
+    standalone = executor_module.TestExecutor(database)
+    blocker = threading.Event()
+    thread = threading.Thread(target=blocker.wait, args=(2,), daemon=True)
+    thread.start()
+    with standalone._threads_lock:
+        standalone._run_threads["run-fake"] = thread
+    assert standalone.terminate_run("run-fake") is True
+    assert standalone.terminate_run("run-fake") is True  # 已在停止中：幂等受理
+    blocker.set()
+    thread.join(timeout=2)
+    assert standalone.terminate_run("run-fake") is False
 
 
 def test_response_must_match_popup_and_run(admin: TestClient) -> None:
@@ -738,9 +1001,9 @@ def test_parallel_abort_stops_sibling_branches(admin: TestClient) -> None:
     assert run["interactions"] == []
     by_name = {item["name"]: item for item in run["items"]}
     # 两个测试项终止时都已开始执行（慢分支正卡在 sleep 里）：都记“终止”，而不是“未执行”
-    assert by_name["快分支确认"]["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert by_name["快分支确认"]["message"] == "操作员终止测试"
     assert by_name["慢分支确认"]["status"] == "FAIL"
-    assert by_name["慢分支确认"]["message"] == "操作员终止测试（人工确认/输入弹窗）"
+    assert by_name["慢分支确认"]["message"] == "操作员终止测试"
     assert app_module.executor.aborted_runs == set()  # 运行收尾后终止标记清掉，不影响同一执行器的下一次运行
 
 
@@ -778,6 +1041,298 @@ def test_parallel_branches_each_get_their_own_popup(admin: TestClient) -> None:
     assert respond(admin, run["id"], popups["input_b"], "input", 22).status_code == 200
     run = wait_run_finished(admin, run["id"])
     assert run["status"] == "PASS", [(item["name"], item["message"]) for item in run["items"]]
+
+
+def test_retry_attempt_does_not_leak_previous_failure_values(admin: TestClient, monkeypatch) -> None:
+    """自动重试：第一次断言失败的 actual/expected/assertions 不能残留到第二次协议失败的记录里。"""
+    definition = v1_script([
+        step("flaky", "重试项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}], retries=1),
+    ])
+    script_id = create_script(admin, definition)
+    calls = {"n": 0}
+
+    def fake_execute_actions(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise StepFailure(
+                "第一次断言失败", actual="A", expected="B",
+                assertions=[{"actual": "A", "operator": "equals", "expected": "B", "passed": False}],
+            )
+        raise ProtocolError("第二次通讯失败")
+
+    monkeypatch.setattr(app_module.executor, "_execute_actions", fake_execute_actions)
+    run = start_run(admin, script_id, "SN-INTER-STALE-1")
+    run = wait_run_finished(admin, run["id"])
+    item = run["items"][0]
+    assert run["status"] == "FAIL" and item["attempts"] == 2
+    assert item["actual"] == "" and item["expected"] == "" and item["assertions"] == []
+    assert "第二次通讯失败" in item["message"]
+
+
+def test_v2_retry_attempt_does_not_leak_previous_failure_values(admin: TestClient, monkeypatch) -> None:
+    definition = {
+        "schema_version": 2,
+        "name": "控制流重试失败详情",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [{**v2_test("flaky", "重试项", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]), "retries": 1}],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    calls = {"n": 0}
+
+    def fake_execute_actions(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise StepFailure(
+                "第一次断言失败", actual="A", expected="B",
+                assertions=[{"actual": "A", "operator": "equals", "expected": "B", "passed": False}],
+            )
+        raise ProtocolError("第二次通讯失败")
+
+    monkeypatch.setattr(app_module.executor, "_execute_actions", fake_execute_actions)
+    run = start_run(admin, script_id, "SN-INTER-STALE-2")
+    run = wait_run_finished(admin, run["id"])
+    item = run["items"][0]
+    assert run["status"] == "FAIL" and item["attempts"] == 2
+    assert item["actual"] == "" and item["expected"] == "" and item["assertions"] == []
+    assert "第二次通讯失败" in item["message"]
+
+
+def test_v2_retry_ask_abort_preserves_original_failure_message(admin: TestClient) -> None:
+    """v2 控制流 retry_ask 弹窗终止：按 item_id 路径只保留触发项的原始失败原因，不误伤其他 RUNNING 项语义。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流失败询问终止",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [
+            {
+                **v2_test("check", "结果断言", [
+                    {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂", "message": "V2原始原因ABC"},
+                ]),
+                "on_fail": "stop",
+                "retry_ask": True,
+            },
+            v2_test("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-V2-RETRY-ABORT")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "retry_ask"
+    assert respond(admin, run["id"], popup, "abort").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL" and run["error"] == "操作员终止了测试"
+    check = next(item for item in run["items"] if item["node_id"] == "check")
+    assert check["status"] == "FAIL"
+    assert "V2原始原因ABC" in (check["message"] or "") and "操作员终止测试" in check["message"]
+    # v2 未轮到的节点不预建 item 行（或保持非 PASS），确认后续项没有继续执行通过
+    assert all(item["node_id"] != "after" or item["status"] != "PASS" for item in run["items"])
+
+
+def test_v2_retry_ask_prompts_operator_after_failure(admin: TestClient) -> None:
+    """v2 控制流测试项同样支持「失败后询问是否重测」：重测不限次数、不重测走失败策略。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流失败重测",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [
+            {
+                **v2_test("check", "结果断言", [
+                    {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+                ]),
+                "on_fail": "continue",
+                "retry_ask": True,
+                "retries": 3,
+            },
+            v2_test("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-V2-RA")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "retry_ask" and popup["item_path"].endswith("check")
+    assert "一定会挂" in popup["message"]
+    # 第一次：重测 → 再次失败 → 再次询问
+    assert respond(admin, run["id"], popup, "retry_ask").status_code == 200
+    run = wait_for_next_interaction(admin, run["id"], popup["id"])
+    second = next(item for item in run["interactions"] if item["id"] != popup["id"])
+    assert second["kind"] == "retry_ask"
+    # 第二次：不重测 → 按失败收场，on_fail=continue 后续项照常执行
+    assert respond(admin, run["id"], second, "skip").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    check = next(item for item in run["items"] if item["node_id"] == "check")
+    assert check["status"] == "FAIL" and check["attempts"] == 2 and "一定会挂" in (check["message"] or "")
+    after = next(item for item in run["items"] if item["node_id"] == "after")
+    assert after["status"] == "PASS"
+
+
+def test_v2_retry_ask_continue_after_failure_runs_remaining_items(admin: TestClient) -> None:
+    """v2 retry_ask 弹窗点「继续后续测试」：本项 FAIL，覆盖 on_fail=stop 继续后续节点。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流失败继续",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [
+            {
+                **v2_test("check", "结果断言", [
+                    {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+                ]),
+                "on_fail": "stop",
+                "retry_ask": True,
+            },
+            v2_test("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-V2-CONT")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "retry_ask" and popup["on_fail"] == "stop"
+    assert respond(admin, run["id"], popup, "continue").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    check = next(item for item in run["items"] if item["node_id"] == "check")
+    after = next(item for item in run["items"] if item["node_id"] == "after")
+    assert check["status"] == "FAIL" and after["status"] == "PASS"
+
+
+def test_v2_continue_ask_prompts_on_stop_fail_when_run_asks_on_fail(admin: TestClient) -> None:
+    """v2 生产执行台开启 ask_on_fail：on_fail=stop 的普通失败弹 continue_ask，选继续后后续照测。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流失败继续询问",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [
+            v2_test("check", "结果断言", [
+                {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+            ]),
+            v2_test("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-V2-CA", ask_on_fail=True)
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["kind"] == "continue_ask" and popup["item_path"].endswith("check")
+    assert respond(admin, run["id"], popup, "continue").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    check = next(item for item in run["items"] if item["node_id"] == "check")
+    after = next(item for item in run["items"] if item["node_id"] == "after")
+    assert check["status"] == "FAIL" and after["status"] == "PASS"
+
+
+def test_v2_continue_through_condition_keeps_sequence_after_condition(admin: TestClient) -> None:
+    """v2 嵌套在条件分支里的失败选「继续后续测试」：覆盖外层条件节点的 on_fail=stop，后面的节点照常执行。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流条件内失败继续",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [
+            {
+                "type": "condition", "id": "cond", "name": "条件", "on_fail": "stop",
+                "condition": {"actual": "OK", "operator": "equals", "expected": "OK"},
+                "then": [{
+                    **v2_test("check", "分支内断言", [
+                        {"type": "assert", "actual": "OK", "operator": "equals", "expected": "一定会挂"},
+                    ]),
+                    "on_fail": "stop",
+                    "retry_ask": True,
+                }],
+                "else": [],
+            },
+            v2_test("after", "条件之后", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-V2-NEST")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "retry_ask" and popup["item_path"].endswith("/check")
+    assert respond(admin, run["id"], popup, "continue").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    after = next(item for item in run["items"] if item["node_id"] == "after")
+    assert after["status"] == "PASS"
+
+
+def test_v2_operator_retry_reruns_item_from_start(admin: TestClient) -> None:
+    """v2 控制流里弹窗点「重新测试此测试项」：整项从头重跑并保留重测痕迹（此前会异常终止运行）。"""
+    definition = {
+        "schema_version": 2,
+        "name": "控制流人工重测",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [
+            v2_test("light", "指示灯与蜂鸣器", [
+                {"type": "send", "data": "AT+LED=RED,BUZZ=ON"},
+                {"type": "confirm", "message": "红灯已亮、蜂鸣器已响，请确认后继续"},
+            ]),
+            v2_test("after", "后续测试", [{"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"}]),
+        ],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-V2-RT")
+    run = wait_for_interaction(admin, run["id"])
+    popup = run["interactions"][0]
+    assert popup["item_path"].endswith("/light")
+    assert respond(admin, run["id"], popup, "retry").status_code == 200
+    run = wait_for_next_interaction(admin, run["id"], popup["id"])
+    new_popup = next(item for item in run["interactions"] if item["id"] != popup["id"])
+    assert new_popup["kind"] == "confirm" and new_popup["item_path"].endswith("/light")
+    assert respond(admin, run["id"], new_popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", [(item["name"], item["message"]) for item in run["items"]]
+    light = next(item for item in run["items"] if item["node_id"] == "light")
+    assert light["attempts"] == 2
+    assert [entry["label"] for entry in light["prints"]] == ["人工确认·重测", "人工确认"]
+    assert next(item for item in run["items"] if item["node_id"] == "after")["status"] == "PASS"
+
+
+def test_parallel_abort_interrupts_sibling_long_sleep(admin: TestClient) -> None:
+    """并行分支一处终止：兄弟分支的长 sleep 不必睡完，在分段边界立即退出。"""
+    definition = {
+        "schema_version": 2,
+        "name": "并行终止打断兄弟分支",
+        "product_model": "INTERACT-300",
+        "variables": {},
+        "steps": [{
+            "type": "parallel", "id": "par", "name": "并行确认", "max_workers": 2, "on_fail": "stop",
+            "branches": [
+                {"id": "branch_fast", "name": "快分支", "steps": [v2_test("quick", "快分支确认", [
+                    {"type": "confirm", "message": "请确认 A"},
+                ])]},
+                {"id": "branch_sleep", "name": "长等待分支", "steps": [v2_test("slow", "长等待测试", [
+                    {"type": "sleep", "duration_ms": 30000},
+                    {"type": "assert", "actual": "OK", "operator": "equals", "expected": "OK"},
+                ])]},
+            ],
+        }],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = start_run(admin, script_id, "SN-INTER-0103")
+    run = wait_for_interaction(admin, run["id"])
+    popup = next(item for item in run["interactions"] if item["item_path"].endswith("/quick"))
+    started = time.monotonic()
+    assert respond(admin, run["id"], popup, "abort").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert time.monotonic() - started < 5, "兄弟分支没有及时退出"
+    assert run["status"] == "FAIL" and run["error"] == "操作员终止了测试"
+    slow = next(item for item in run["items"] if item["node_id"] == "slow")
+    assert slow["status"] == "FAIL" and slow["message"] == "操作员终止测试"
 
 
 # ---------- 摄像头实时画面 ----------
@@ -903,16 +1458,18 @@ def test_camera_view_popup_carries_device_target(admin: TestClient) -> None:
 
 
 def test_confirm_popup_carries_live_carvera_diagnostics(admin: TestClient) -> None:
-    """Carvera 通讯项上的人工弹窗带着设备诊断快照（status + diag），等待期间持续刷新。"""
+    """Carvera 通讯项勾选了诊断参数时，人工弹窗带着设备诊断快照，等待期间持续刷新。"""
     carvera_step = {
         **step("check", "设备状态确认", [{"type": "confirm", "message": "请对照设备诊断状态确认后继续"}]),
         "protocol": "carvera",
+        "diagnostic_params": ["monitor:estop", "info:rssi"],
     }
     script_id = create_script(admin, v1_script([carvera_step]))
     run = start_run(admin, script_id, "SN-INTER-0015")
     run = wait_for_interaction(admin, run["id"])
     popup = run["interactions"][0]
     assert popup["kind"] == "confirm"
+    assert popup["diagnostics_params"] == ["monitor:estop", "info:rssi"]
     snapshot = popup["diagnostics"]
     assert snapshot["status"]["state"] == "Idle"
     assert snapshot["status"]["mpos"]
@@ -932,6 +1489,23 @@ def test_confirm_popup_carries_live_carvera_diagnostics(admin: TestClient) -> No
         time.sleep(0.1)
     assert refreshed is not None, "等待弹窗期间设备诊断快照应定时刷新"
     assert refreshed["status"]["state"] == "Idle"
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+def test_carvera_popup_without_diagnostic_params_has_no_diagnostics(admin: TestClient) -> None:
+    """Carvera 测试项没勾选诊断参数时，人工弹窗不显示设备诊断区（也不查询设备诊断）。"""
+    carvera_step = {
+        **step("check", "未勾选诊断参数的确认", [{"type": "confirm", "message": "请确认"}]),
+        "protocol": "carvera",
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0015B")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "confirm"
+    assert "diagnostics" not in popup
+    assert "diagnostics_params" not in popup
     assert respond(admin, run["id"], popup, "confirm").status_code == 200
     run = wait_run_finished(admin, run["id"])
     assert run["status"] == "PASS", run["items"][0]["message"]
@@ -961,6 +1535,7 @@ def test_confirm_popup_survives_diagnostics_read_failure(admin: TestClient, monk
     carvera_step = {
         **step("check", "设备状态确认", [{"type": "confirm", "message": "请确认"}]),
         "protocol": "carvera",
+        "diagnostic_params": ["monitor:estop"],
     }
     script_id = create_script(admin, v1_script([carvera_step]))
     run = start_run(admin, script_id, "SN-INTER-0017")
@@ -974,21 +1549,82 @@ def test_confirm_popup_survives_diagnostics_read_failure(admin: TestClient, monk
 
 
 def test_retry_ask_popup_carries_carvera_diagnostics(admin: TestClient) -> None:
-    """失败后「是否重测」弹窗同样带设备诊断快照，操作员据此判断是否重测。"""
+    """失败后「是否重测」弹窗同样带设备诊断快照与测试项选的诊断参数。"""
     carvera_step = {
         **step("check", "失败重测试确认", [
             {"type": "assert", "actual": "A", "operator": "equals", "expected": "B"},
         ]),
         "protocol": "carvera",
         "retry_ask": True,
+        "diagnostic_params": ["monitor:estop"],
     }
     script_id = create_script(admin, v1_script([carvera_step]))
     run = start_run(admin, script_id, "SN-INTER-0018")
     popup = wait_for_interaction(admin, run["id"])["interactions"][0]
     assert popup["kind"] == "retry_ask"
+    assert popup["diagnostics_params"] == ["monitor:estop"]
     snapshot = popup["diagnostics"]
     assert snapshot["status"]["state"] == "Idle"
     assert snapshot["diag"]["estop"] == 0
     assert respond(admin, run["id"], popup, "skip").status_code == 200
     run = wait_run_finished(admin, run["id"])
     assert run["status"] == "FAIL"
+
+
+def test_confirm_popup_carries_selected_diagnostic_params(admin: TestClient) -> None:
+    """测试项编辑时选的 diagnostic_params 随交互下发，前端据此只显示/高亮选中的诊断参数。"""
+    carvera_step = {
+        **step("check", "按选中的诊断参数确认", [{"type": "confirm", "message": "请对照设备状态确认"}]),
+        "protocol": "carvera",
+        "diagnostic_params": ["monitor:estop", "info:rssi"],
+    }
+    script_id = create_script(admin, v1_script([carvera_step]))
+    run = start_run(admin, script_id, "SN-INTER-0019")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "confirm"
+    assert popup["diagnostics_params"] == ["monitor:estop", "info:rssi"]
+    # 快照仍下发完整 status/diag，前端按选中的 key 过滤显示
+    assert popup["diagnostics"]["diag"]["estop"] == 0
+    assert popup["diagnostics"]["diag"]["rssi"] == -37
+    assert respond(admin, run["id"], popup, "confirm").status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS", run["items"][0]["message"]
+
+
+def test_diagnostic_params_validation_and_dedupe(admin: TestClient) -> None:
+    """diagnostic_params 只接受 分组:key 形式；重复项去重；v1/v2 都校验。"""
+    def definition(params):
+        return v1_script([{
+            **step("check", "诊断参数校验", [{"type": "confirm", "message": "请确认"}]),
+            "protocol": "carvera",
+            "diagnostic_params": params,
+        }])
+
+    for bad in ("monitor:estop", ["estop"], ["monitor:estop", "bad key"], ["monitor:estop", 1]):
+        response = admin.post("/api/scripts", json={"definition": definition(bad)})
+        assert response.status_code == 422, (bad, response.text)
+        assert "diagnostic_params" in response.text
+
+    compiled = compile_script(definition(["monitor:estop", "info:rssi", "monitor:estop"]))
+    assert compiled["steps"][0]["diagnostic_params"] == ["monitor:estop", "info:rssi"]
+    # 空列表等价于不配置：编译时去掉该键（弹窗不显示设备诊断）
+    empty = compile_script(definition([]))
+    assert "diagnostic_params" not in empty["steps"][0]
+
+    v2 = {
+        "schema_version": 2,
+        "name": "控制流诊断参数",
+        "product_model": "INTERACT-100",
+        "variables": {},
+        "steps": [{
+            "id": "check", "name": "控制流确认", "type": "test", "on_fail": "stop",
+            "protocol": "carvera", "timeout_ms": 5000, "retries": 0,
+            "diagnostic_params": ["monitor:estop"],
+            "actions": [{"type": "confirm", "message": "请确认"}],
+        }],
+    }
+    compiled_v2 = compile_script(v2)
+    assert compiled_v2["steps"][0]["diagnostic_params"] == ["monitor:estop"]
+    with pytest.raises(ScriptValidationError) as excinfo:
+        compile_script({**v2, "steps": [{**v2["steps"][0], "diagnostic_params": ["nope"]}]})
+    assert "diagnostic_params" in str(excinfo.value)

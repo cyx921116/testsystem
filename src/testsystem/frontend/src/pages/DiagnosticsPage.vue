@@ -2,6 +2,7 @@
 /** 设备诊断页：连接 Carvera 后像官方上位机的设备诊断页一样直接开关主轴/风扇/照明等，
  *  并实时查看限位、急停、温度与信号强度。连接与轮询与手动控制页共享（见 carveraConnection）。 */
 import { computed, onMounted, onUnmounted, reactive } from "vue";
+import MachineStatusCard from "../components/MachineStatusCard.vue";
 import { toast } from "../stores/toast";
 import { formatTime } from "../lib/format";
 import {
@@ -30,7 +31,7 @@ onUnmounted(() => window.clearInterval(pruneTimer));
 /** 指令下发后设备诊断回读有约 0.2~0.5s 滞后：开关先按目标值显示 3 秒，设备回读跟上或超时后恢复实际值 */
 const pendingControl = reactive<Record<string, { value: boolean; at: number }>>({});
 /** 滑条设定值：主轴默认 0（防止误启动），其余默认 100% */
-const setpoints = reactive<Record<string, number>>({ spindle: 0, spindle_fan: 100, laser: 100, ext_out: 100, vacuum: 100 });
+const setpoints = reactive<Record<string, number>>({ spindle: 0, spindle_fan: 100, machinefan: 100, laser: 100, ext_out: 100, vacuum: 100 });
 
 /** 诊断变量与人工弹窗共用同一份定义（lib/deviceDiagnostics.ts）；这里把当前回读值传进去。 */
 const snapshot = computed(() => ({ status: status.value, diag: diag.value }));
@@ -147,7 +148,7 @@ function onTransportChange(value: CarveraTransport) {
     <div class="page-toolbar">
       <div>
         <h2>设备诊断</h2>
-        <p>像设备诊断页一样直接开关主轴、风扇、照明、吹气等，并实时查看限位、急停、温度与信号强度；连接与手动控制页共享，离开页面即释放。</p>
+        <p>像设备诊断页一样直接开关主轴、风扇、照明、吹气等，并实时查看机器状态、限位、急停、温度与信号强度；连接与手动控制页共享，离开页面即释放。</p>
       </div>
       <div class="toolbar-actions">
         <span class="badge" :class="connBadge.className">{{ connBadge.text }}</span>
@@ -155,6 +156,9 @@ function onTransportChange(value: CarveraTransport) {
         <button class="btn btn-danger" :disabled="!connected" @click="estop">急停</button>
       </div>
     </div>
+
+    <!-- 机器状态：运行状态/进度/参数行，与手动控制共享连接与轮询 -->
+    <MachineStatusCard />
 
     <!-- 未连接：紧凑连接条（连接参数与手动控制页共用记忆） -->
     <article v-if="!connected" class="card diag-connect-card">
@@ -301,11 +305,11 @@ function onTransportChange(value: CarveraTransport) {
 .diag-segment-item { padding: 6px 16px; border-radius: 7px; color: var(--text-2); font-size: 12.5px; font-weight: 600; transition: background .12s, color .12s; }
 .diag-segment-item:disabled { opacity: .5; cursor: not-allowed; }
 .diag-segment-item.active { background: var(--surface); color: var(--primary-strong); box-shadow: 0 1px 4px rgba(0, 0, 0, .18); }
-.diag-connect-field { display: flex; flex-direction: column; gap: 4px; color: var(--text-3); font-size: 10.5px; min-width: 170px; }
+.diag-connect-field { display: flex; flex-direction: column; gap: 4px; color: var(--text-3); font-size: 10.5px; min-width: min(170px, 100%); flex: 1 1 170px; }
 .diag-connect-field select, .diag-connect-field input { min-width: 0; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--input-bg); color: var(--text); font-size: 12.5px; }
 .diag-connect-pick { display: flex; flex: 1; gap: 6px; align-items: center; }
 .diag-connect-pick select, .diag-connect-pick input { flex: 1; }
-.diag-connect-actions { display: flex; align-items: center; gap: 14px; }
+.diag-connect-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; }
 .diag-connect-error { margin: 0 18px 12px; padding: 7px 10px; border-radius: 6px; background: var(--fail-soft); color: var(--fail); font-size: 12px; word-break: break-all; }
 .diag-connect-hint { flex: 1 1 100%; margin: 0 18px 12px; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
 .diag-connect-card .diag-connect + .diag-connect-hint { margin-top: -6px; }
@@ -317,9 +321,9 @@ function onTransportChange(value: CarveraTransport) {
 .diag-card { margin-bottom: 16px; }
 .diag-updated { color: var(--text-3); font-size: 11.5px; }
 .diag-grid { display: grid; gap: 12px; padding: 14px 18px 18px; }
-.diag-control-grid { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
-.diag-monitor-grid { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); padding-top: 4px; }
-.diag-info-grid { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); padding-top: 4px; }
+.diag-control-grid { grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); }
+.diag-monitor-grid { grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); padding-top: 4px; }
+.diag-info-grid { grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); padding-top: 4px; }
 
 .diag-control { padding: 12px 14px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--input-bg); }
 .diag-toggle span strong { font-size: 13.5px; }
@@ -329,7 +333,7 @@ function onTransportChange(value: CarveraTransport) {
 .diag-slider-scale { display: flex; align-items: baseline; justify-content: space-between; margin-top: 3px; color: var(--text-3); font-size: 11.5px; }
 .diag-slider-scale strong { color: var(--text); font-size: 13px; font-family: var(--mono); }
 
-.diag-monitor, .diag-info { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--input-bg); font-size: 12.5px; }
+.diag-monitor, .diag-info { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--input-bg); font-size: 12.5px; }
 .diag-monitor-label small, .diag-info span small { margin-left: 5px; color: var(--text-3); font-size: 10.5px; font-family: var(--mono); }
 .diag-monitor-state { display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); font-size: 11px; }
 .diag-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--border-strong); }

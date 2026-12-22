@@ -1,0 +1,63 @@
+// Pilot 生产测试系统 — 终端 ↔ Hub ↔ 云端 数据同步流向（当前架构，v0.12.0，2026-12-19）
+// 证据：hubsync/manager.py 五线程、outbox.py 同事务入队、hub/master.py apply_change、
+//       hub/uplink.py、hub/relay.py、hub/context.py、docs/HUB_ARCHITECTURE.md、docs/CLOUD_HUB.md
+// 预览：Qoder Graphviz DOT 查看器，或 dot -Tsvg data-sync-flow.dot -o data-sync-flow.svg
+digraph sync_flow {
+    rankdir=TB;
+    graph [fontname="Microsoft YaHei", fontsize=12, compound=true, nodesep=0.4, ranksep=0.6];
+    node  [fontname="Microsoft YaHei", fontsize=11, shape=box, style="rounded,filled", fillcolor="#f5f0e6", color="#8a7a55"];
+    edge  [fontname="Microsoft YaHei", fontsize=9];
+
+    subgraph cluster_terminal {
+        label="测试终端（每台工位机，SQLite 自治执行）"; style="rounded"; color="#b08d3e"; bgcolor="#fdf9ef";
+        biz [label="业务写入\n测试/报告/流程/产品/工站/烧录/老化/审计"];
+        outbox [label="sync_outbox 表\n与业务写入同事务入队（outbox.py）", shape=cylinder, fillcolor="#e8d9a8"];
+        tdb [label="终端 SQLite\n主数据本地副本 + 全部测试数据", shape=cylinder];
+        manager [label="SyncManager 五个后台线程\n① 主数据推送（严格顺序）\n② 长轮询拉取（顺带固件下载）\n③ 测试数据上行\n④ 状态心跳\n⑤ 局域网发现（UDP）", fillcolor="#e8d9a8"];
+        conflict [label="冲突处理：服务端为准\n+ 本地另存副本（sync_conflicts）\n不静默覆盖", fillcolor="#f0e0d0"];
+        waiting [label="sync_waiting\n引用未到位固件的流程变更先挂起", fillcolor="#f0e0d0"];
+    }
+
+    subgraph cluster_hub {
+        label="主数据服务端 Hub（厂内一台，--hub :8100）"; style="rounded"; color="#4a7a9b"; bgcolor="#eef5fa";
+        enroll [label="接入：enroll 自助登记（接入码）\ndevices token 握手 / UDP 发现应答"];
+        apply [label="master.apply_change\n主数据唯一写入入口：编译校验 +\n并发基线 + 变更日志", fillcolor="#d8e8f2"];
+        notify [label="notify.py\n提交后唤醒长轮询中的终端"];
+        ingest [label="ingest.py 上行落库\nrun / report.state / flash.batch /\naging.batch / scan.batch + 审计"];
+        hdb [label="Hub SQLite\n主数据 + 变更日志 + 汇总测试数据", shape=cylinder];
+        storage [label="storage.py 报告 JSON 制品\nfirmware.py 固件仓库分发", fillcolor="#d8e8f2"];
+        uplink [label="uplink.py 上报线程（可选上云）\n主数据按变更日志游标转发\n测试数据复用 sync_outbox 上行\n支持补传历史报告", fillcolor="#d8e8f2"];
+    }
+
+    subgraph cluster_cloud {
+        label="云端汇总服务（可选，--cloud :8200，异地只读查看）"; style="rounded"; color="#7a5a9b"; bgcolor="#f3eefa";
+        relay [label="relay.py 接收主数据转发\n→ 复用 apply_change"];
+        cingest [label="ingest 接收测试数据\n（复用终端上行格式）"];
+        context [label="context.py 按站点路由\n中心库：账号/站点注册/token 哈希\n站点库：sites/<站点>/hub.db", shape=cylinder, fillcolor="#e2d8f0"];
+    }
+
+    biz -> outbox [label="同事务", color="#b05a3e", penwidth=1.5];
+    biz -> tdb;
+    outbox -> manager;
+    manager -> enroll [label="首次：接入码换 token", style=dashed];
+    manager -> apply [label="① 推送主数据变更（HTTP）", color="#4a7a9b", penwidth=1.5];
+    manager -> ingest [label="③ 运行包/烧录/老化/扫码/审计上行", color="#4a7a9b", penwidth=1.5];
+    manager -> notify [label="④ 心跳 / ② 长轮询挂起", color="#999999"];
+    apply -> hdb;
+    apply -> notify [label="提交后唤醒"];
+    notify -> manager [label="② 长轮询应答（约 1s）：\n主数据变更下发到所有终端", color="#b08d3e", penwidth=1.5];
+    manager -> tdb [label="落本地副本"];
+    manager -> conflict [label="基线不一致时", style=dashed];
+    manager -> waiting [label="固件未到位", style=dashed];
+    ingest -> hdb;
+    ingest -> storage [label="报告制品"];
+    storage -> manager [label="固件下载（SHA-256 校验后登记）", style=dashed, color="#999999"];
+    hdb -> uplink;
+    uplink -> relay [label="主数据变更转发（HTTP）", color="#7a5a9b", penwidth=1.5];
+    uplink -> cingest [label="测试数据上行（HTTP）", color="#7a5a9b", penwidth=1.5];
+    relay -> context;
+    cingest -> context;
+
+    // 方向说明
+    legend [shape=note, fillcolor="#ffffff", label="主数据（流程/产品/工站/固件/维修）：任一终端或控制台修改 → Hub → 分发全部终端\n测试数据（运行/报告/烧录/老化/扫码/审计）：终端 → Hub →（可选）云端，单向汇总"];
+}

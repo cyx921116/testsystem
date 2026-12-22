@@ -184,4 +184,9 @@ async function submit() {
   .auth-hero { display: none; }
   .auth-screen { gap: 0; padding: 24px; }
 }
+@media (max-width: 480px) {
+  .auth-screen { padding: 16px 14px 52px; align-items: flex-start; padding-top: 40px; }
+  .auth-card { padding: 24px 18px 20px; }
+  .account-shortcuts { grid-template-columns: 1fr; }
+}
 </style>

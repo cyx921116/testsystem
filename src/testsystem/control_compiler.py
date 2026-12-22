@@ -27,6 +27,7 @@ from .compiler import (
     _number,
     _validate_action,
     _validate_comm,
+    _validate_diagnostic_params,
 )
 
 
@@ -104,7 +105,8 @@ def _sequence(
             if node.get("protocol") not in SUPPORTED_PROTOCOLS:
                 errors.append(f"{node_path}.protocol 不受支持")
             _validate_comm(node, node_path, errors, comm_items)
-            _number(node.get("timeout_ms", 5000), f"{node_path}.timeout_ms", errors, 1, 300000)
+            # 测试项时限上限 1 小时（烧录等长动作需要超过 5 分钟）
+            _number(node.get("timeout_ms", 5000), f"{node_path}.timeout_ms", errors, 1, 3_600_000)
             _integer(node.get("retries", 0), f"{node_path}.retries", errors, 0, 10)
             _normalize_disabled(node, node_path, errors)
             value = node.get("retry_ask")
@@ -114,6 +116,7 @@ def _sequence(
                 node["retry_ask"] = True
             else:
                 errors.append(f"{node_path}.retry_ask 必须是布尔值（true 表示失败后询问操作员是否重测）")
+            _validate_diagnostic_params(node, node_path, errors)
             actions = node.get("actions")
             if not isinstance(actions, list) or not actions:
                 errors.append(f"{node_path}.actions 至少需要一个动作")

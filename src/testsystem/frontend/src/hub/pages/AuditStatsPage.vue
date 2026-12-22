@@ -150,7 +150,7 @@ watch(() => d.value?.actions, (actions) => { if (actions?.length && action.value
 </template>
 
 <style scoped>
-.toolbar-actions .search { width: 180px; }
+.toolbar-actions .search { width: 180px; max-width: 100%; }
 .check { display: inline-flex; align-items: center; gap: 6px; height: 30px; color: var(--text-2); font-size: 12.5px; white-space: nowrap; cursor: pointer; }
 .src { padding: 0 6px; border: 1px solid var(--border); border-radius: 4px; color: var(--text-2); font-size: 11.5px; white-space: nowrap; }
 .src.console { border-color: color-mix(in srgb, var(--c-violet) 45%, transparent); color: #c4b5fd; }

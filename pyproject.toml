@@ -7,6 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115,<1.0",
     "openpyxl>=3.1.5,<4",
+    "reportlab>=4.2,<5",
     "uvicorn>=0.32,<1.0",
 ]
 
@@ -30,12 +31,20 @@ hardware = [
 dev = [
     "httpx>=0.27,<1.0",
     "pytest>=8.0,<10.0",
+    # 测试解析归档 PDF（元数据 / 页数）用；运行时不需要
+    "pypdf>=5,<7",
 ]
 
 [project.scripts]
 testsystem = "testsystem:main"
 testsystem-hub = "testsystem.hub:main"
 testsystem-cloud = "testsystem.hub:main_cloud"
+
+# 只收集 tests/ 的用例：仓里还有 blackbox_test/（独立 API 驱动脚本，按 python
+# 脚本方式运行，不是 pytest 用例）——裸 pytest 收集整仓时会因 scripts/test_aging.py
+# 与 tests/test_aging.py 模块重名直接收集失败
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]

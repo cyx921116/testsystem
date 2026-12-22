@@ -52,10 +52,16 @@ def workspace(build: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     (cc_dir / "smartrf_flash_programmer" / "bin" / "SmartRFProgConsole.exe").write_bytes(b"MZ fake smartrf")
     (cc_dir / "smartrf_flash_programmer" / "bin" / "MSP430.dll").write_bytes(b"fake dll")
     (cc_dir / "Setup_SmartRF_Flash_Programmer-1.12.8.exe").write_bytes(b"MZ fake flash programmer")
+    # pyOCD 的 CMSIS 器件包目录（STM32G4 等）：至少一个 .pack 在，后端才能认这些型号
+    pack_dir = tmp_path / "vendor" / "cmsis_pack"
+    pack_dir.mkdir(parents=True)
+    (pack_dir / "Keil.STM32G4xx_DFP.2.2.0.pack").write_bytes(b"PK fake cmsis pack")
+    (pack_dir / "README.txt").write_text("fake readme", encoding="utf-8")
     monkeypatch.setattr(build, "VENDOR_TOOLS_REQUIRED", {
         "forge_writer": (fake_vendor, "FTMcuForgeWriter.exe", "峰岹 ForgeWriter 烧录工具"),
         "flash_magic": (fake_fm, "fm.exe", "Flash Magic 烧录工具"),
         "cc_tool": (cc_dir, "smartrf_flash_programmer/bin/SmartRFProgConsole.exe", "TI SmartRF Flash Programmer（CC2530）"),
+        "cmsis_pack": (pack_dir, "Keil.STM32G4xx_DFP.2.2.0.pack", "pyOCD STM32G4 CMSIS 器件包"),
     })
     # 外部烧录工具的安装器（jlink / st_link）：假的 exe/zip 即可，只验证“有就带、缺就告警”
     jlink_dir = tmp_path / "vendor" / "jlink"
@@ -191,6 +197,14 @@ def test_spec_collects_hub_modules_automatically() -> None:
     assert '"index.html", "hub.html"' in spec
 
 
+
+def test_spec_collects_esptool_stub_and_pyocd_data() -> None:
+    """esptool 的 stub JSON 和 pyocd 的数据文件不是 .py，PyInstaller 不会自动收：
+    漏了 esptool 的 stub 会在打包版上识别出 ESP32-S3 后立刻报 stub data is missing。"""
+    spec = (ROOT / "packaging" / "testsystem.spec").read_text(encoding="utf-8")
+    assert 'collect_data_files("esptool"' in spec
+    assert 'collect_data_files("pyocd"' in spec
+
 def test_copy_text_rejects_characters_outside_gbk(build: ModuleType, tmp_path: Path) -> None:
     source = tmp_path / "源.bat"
     source.write_text("echo \U0001f680 火箭\n", encoding="utf-8")
@@ -261,6 +275,8 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
     assert (release / "testsystem" / "vendor" / "cc_tool" / "Setup_SmartRF_Flash_Programmer-1.12.8.exe").is_file()
     assert (release / "testsystem" / "vendor" / "cc_tool" / "smartrf_flash_programmer" / "bin" / "SmartRFProgConsole.exe").is_file()
     assert (release / "testsystem" / "vendor" / "st_link" / "STM32_ST-LINK_Utility_v4.6.0_setup.exe").is_file()
+    # pyOCD 的 STM32G4 器件包随包分发（不联网也能认 STM32G431VBTx）
+    assert (release / "testsystem" / "vendor" / "cmsis_pack" / "Keil.STM32G4xx_DFP.2.2.0.pack").is_file()
 
     target = build.archive(release, "windows-x64")
     assert target.name == "testsystem-9.9.9-windows-x64.zip"

@@ -452,7 +452,7 @@ const latest = computed(() => (d.value?.latest ?? []).slice(0, 30));
 .live-chip b { color: var(--text); font-family: var(--font-mono); font-weight: 600; }
 .live-chip.warn { border-color: color-mix(in srgb, var(--warning) 45%, transparent); background: var(--warning-soft); color: var(--warning); }
 .live-chip.warn b { color: var(--warning); }
-.gauge-row { display: flex; justify-content: space-around; gap: 8px; padding-top: 4px; }
+.gauge-row { display: flex; justify-content: space-around; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
 .quality-dl { margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
 .subhead { margin: 12px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--border); color: var(--primary); opacity: .8; font-size: 11px; font-weight: 600; letter-spacing: .1em; }
 .subhead:first-child { margin-top: 0; }
@@ -482,7 +482,7 @@ const latest = computed(() => (d.value?.latest ?? []).slice(0, 30));
 .stage-title svg { width: 12px; height: 12px; opacity: 0; transition: opacity .12s; }
 .stage:hover .stage-title svg { opacity: .8; }
 .stage strong { color: var(--tone); font-size: 24px; font-weight: 700; line-height: 1.2; }
-.stage-note, .stage-line { overflow: hidden; color: var(--text-3); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+.stage-note, .stage-line { color: var(--text-3); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .stage-alert { display: flex; align-items: center; gap: 5px; margin-top: 4px; color: var(--warning); font-size: 11.5px; }
 .stage-alert svg { width: 13px; height: 13px; flex: none; }
 @media (max-width: 1280px) { .stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

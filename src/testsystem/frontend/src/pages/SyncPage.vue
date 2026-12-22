@@ -595,30 +595,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.metric-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-  gap: 12px;
-}
-.metric-card {
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.metric-value {
-  font-size: 26px;
-  font-weight: 700;
-}
-.metric-label {
-  color: var(--muted);
-  font-size: 12px;
-}
-.metric-sub {
-  color: var(--muted);
-  font-size: 12px;
-  margin-top: 4px;
-}
 .row-actions {
   display: flex;
   gap: 8px;
@@ -638,6 +614,7 @@ onBeforeUnmount(() => {
 .sync-note {
   color: var(--text-3);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .empty-state {
   color: var(--muted);

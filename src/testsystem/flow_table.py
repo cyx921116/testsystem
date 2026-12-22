@@ -1,10 +1,11 @@
-"""Excel 表格导入测试流程：把“一行一个测试项”的表格转成 v1 步骤式流程，并生成导入模板。
+"""Excel 表格读写测试流程：v1 步骤式流程 ↔ 「测试流程」工作簿。
 
-表格格式（模板的「说明」工作表里写的也是这套约定）：
-- 按表头名字识别列，顺序随意；认不出的列忽略（可以放自己的备注）。表头要在前 30 行内，且含「测试项名称」；
-- 一行 = 一个测试项，行内动作顺序固定：主动作 → 文本提数 → 结果断言 → 打印变量；
-- 「动作」留空时按填了哪些列推断（见 infer_main_action）；「协议」「通讯项」留空沿用上一行；
-- 表格只表达按顺序执行的步骤（v1 流程）：条件、循环、并行、子流程和结构化帧等高级设置，导入后在流程编排里补。
+两套格式共用同一个导入入口（按表头里有没有「动作序号」列自动识别）：
+- 简易格式（导入模板、一行一个测试项）：按表头名字识别列，顺序随意、认不出的列忽略；
+  行列内动作顺序固定为 主动作 → 文本提数 → 结果断言 → 打印变量，「动作」留空时按填了哪些列推断；
+  只表达按顺序执行的步骤，条件/循环/并行/子流程等高级设置导入后在流程编排里补。
+- 详细格式（流程导出生成、一个测试项可占多行）：第一行写测试项信息，下面每行动作各占一行；
+  覆盖 v1 的全部步骤字段与全部动作类型，高级字段收入「动作参数(JSON)」列，可无损导出再导入。
 """
 from __future__ import annotations
 
@@ -160,6 +161,84 @@ PROTOCOL_ALIASES = {
     "makera": "carvera",
 }
 
+# ---------- 详细表格格式（流程导出 / 再次导入）：一个测试项可占多行，一行一个动作 ----------
+# 导出使用这套更完整的列，能无损表达 v1 的全部步骤字段和动作类型；导入时用「动作序号」列识别。
+# 测试项信息写在每个测试项的第一行；后续动作行只填动作列（测试项信息留空，沿用上一行所属的测试项）。
+
+DETAIL_STEP_COLUMNS: tuple[Column, ...] = (
+    Column("name", "测试项名称", ("名称", "步骤名称", "测试项", "项目名称"), "必填", "测试项名称；每个测试项从有名称的这一行开始"),
+    Column("id", "步骤ID", ("ID", "节点ID"), "可选", "留空自动生成（step_1、step_2…）；字母开头，可用字母、数字、下划线、连字符"),
+    Column("protocol", "协议", ("通讯协议",), "必填", "内置仿真器 / 串口 / CAN / TCP / WiFi / Modbus / 蓝牙 / MQTT / J-Link / Carvera"),
+    Column("comm", "通讯项", ("通讯项名称",), "可选", "通讯配置页里的自定义通讯项（名字或显示名），留空用该协议的内置通讯项"),
+    Column("timeout_ms", "超时(ms)", ("超时", "超时时间", "超时(毫秒)"), "可选", "整个测试项的时间上限（毫秒），默认 5000"),
+    Column("retries", "重试次数", ("重试",), "可选", "失败后自动重试几次，0~10，默认 0"),
+    Column("on_fail", "失败后", ("失败处理", "失败策略"), "可选", "停止（默认，后面的测试项不再执行）/ 继续（记为失败，继续往下测）"),
+    Column("retry_ask", "失败后询问重测", ("询问重测",), "可选", "填“是”时失败后弹窗询问操作员是否重测；默认否"),
+    Column("diagnostic_params", "弹窗诊断参数", ("诊断参数",), "可选", "人工弹窗显示的设备诊断参数 key，多个用逗号分开，如 monitor:estop, info:rssi；留空不显示诊断"),
+    Column("step_disabled", "屏蔽测试项", (), "可选", "填“是”时执行跳过该测试项，报告显示 SKIP；默认否"),
+)
+
+DETAIL_ACTION_COLUMNS: tuple[Column, ...] = (
+    Column("action_seq", "动作序号", (), "可选", "同一测试项内动作的顺序号（1、2、3…）；有这一列表示是详细导出格式"),
+    Column("action", "动作", ("动作类型", "主动作"), "必填", "动作类型；导出时自动写入，导入时也能填中文名或英文代码"),
+    Column("data", "发送数据", ("数据", "命令", "发送内容", "指令"), "条件必填", "发给设备的文本或 HEX，可含 ${变量}"),
+    Column("encoding", "编码", ("发送编码",), "可选", "文本（默认）/ HEX / JSON"),
+    Column("operation", "设备操作", ("操作名",), "条件必填", "设备操作名，如 read_holding_registers、status"),
+    Column("params", "操作参数", ("参数",), "可选", "名称=值（多个用逗号分开）或 JSON 对象"),
+    Column("variable", "变量名", (), "条件必填", "设置变量 / 计算表达式 / 人工输入：保存结果的变量；文本提数：从哪个变量提取（也可留空）"),
+    Column("value", "变量值", (), "可选", "设置变量的值；数字、true/false、数组、对象按内容解析，其余按文本"),
+    Column("expression", "计算表达式", (), "条件必填", "计算表达式，如 abs(${a} - ${b})"),
+    Column("save_as", "保存为", ("保存变量", "存为", "响应保存为"), "可选", "应答或操作结果保存到哪个变量"),
+    Column("extract_source", "提取来源", ("来源",), "可选", "文本提数的来源，如 ${response}；留空取最近一次应答"),
+    Column("pattern", "提取正则", ("正则", "正则表达式"), "条件必填", "按正则提取，取第 1 个圆括号里的内容，如 V([\\d.]+)"),
+    Column("extract_as", "提取存为", ("提取结果存为",), "条件必填", "提取到的值保存为哪个变量"),
+    Column("delay", "延时(ms)", ("延时", "延时时间", "等待(ms)", "等待时间"), "条件必填", "延时等待的毫秒数"),
+    Column("firmware", "固件", ("固件名称", "固件名"), "条件必填", "固件仓里登记的固件名或 ID"),
+    Column("print_value", "打印内容", ("打印",), "条件必填", "写进报告的文字，可含 ${变量}"),
+    Column("print_label", "打印名称", ("打印标签",), "可选", "打印项显示名"),
+    Column("actual", "判定对象", ("实际值", "判断对象"), "条件必填", "要比较的变量或变量路径"),
+    Column("operator", "判定方式", ("比较方式", "比较符", "判定"), "条件必填", "等于 / 不等于 / 包含 / 不包含 / 正则匹配 / 大于 / 大于等于 / 小于 / 小于等于 / 数值区间 / 为真 / 存在且非空"),
+    Column("expected", "期望值", ("期望", "期望结果", "预期值"), "条件必填", "区间写成 下限~上限（如 3.6~4.2）；数字/布尔/数组等按内容解析，文本以 json: 开头可强制按 JSON 解析"),
+    Column("message", "失败提示", ("失败说明",), "可选", "结果断言不通过时显示在报告里的说明"),
+    Column("prompt", "提示文字", ("弹窗提示",), "条件必填", "人工确认 / 人工输入 / 摄像头画面的弹窗提示文字，可含 ${变量}"),
+    Column("min_value", "最小值", (), "可选", "人工输入数值的下限（可选）"),
+    Column("max_value", "最大值", (), "可选", "人工输入数值的上限（可选）"),
+    Column("unit", "单位", (), "可选", "人工输入数值的单位（可选）"),
+    Column("signals", "设备信号", ("信号",), "条件必填", "读取设备信号：要读取的信号 key，多个用逗号分开"),
+    Column("host", "设备地址", ("设备IP",), "可选", "摄像头实时画面的设备 IP；留空自动发现"),
+    Column("ssid", "WiFi名称", ("SSID",), "条件必填", "蓝牙配网的 WiFi 名称（SSID），可含 ${变量}"),
+    Column("password", "WiFi密码", (), "可选", "蓝牙配网的 WiFi 密码，开放网络留空"),
+    Column("device_name", "蓝牙设备名", ("设备名称",), "可选", "蓝牙配网目标设备名；留空自动扫描"),
+    Column("device_address", "蓝牙地址", (), "可选", "蓝牙配网目标设备地址；留空自动扫描"),
+    Column("action_disabled", "屏蔽动作", (), "可选", "填“是”时执行跳过这个动作；默认否"),
+    Column("advanced", "动作参数(JSON)", ("高级设置",), "可选", "其他动作字段的 JSON 对象（如数据转换、烧录选项、超时等），通常不需要手动修改"),
+)
+
+DETAIL_COLUMNS: tuple[Column, ...] = DETAIL_STEP_COLUMNS + DETAIL_ACTION_COLUMNS
+DETAIL_COLUMNS_BY_KEY: dict[str, Column] = {column.key: column for column in DETAIL_COLUMNS}
+DETAIL_STEP_KEYS = frozenset(column.key for column in DETAIL_STEP_COLUMNS)
+DETAIL_ACTION_KEYS = frozenset(column.key for column in DETAIL_ACTION_COLUMNS)
+DETAIL_ACTION_LABELS: dict[str, str] = {
+    **ACTION_LABELS,
+    "read_signals": "读取设备信号",
+    "calc": "计算表达式",
+    "confirm": "人工确认",
+    "input": "人工输入数值",
+    "camera_view": "摄像头实时画面",
+    "ble_provision": "蓝牙配网",
+}
+DETAIL_ACTION_ALIASES = {
+    **ACTION_ALIASES,
+    "读取信号": "read_signals",
+    "计算": "calc",
+    "确认": "confirm",
+    "人工输入": "input",
+    "输入": "input",
+    "摄像头": "camera_view",
+    "摄像头画面": "camera_view",
+    "配网": "ble_provision",
+}
+
 
 def _cell_text(value: Any) -> str:
     """单元格的值统一转成文本：整数不带小数点，布尔转 true/false，空单元格是空串。"""
@@ -200,6 +279,12 @@ _HEADER_TABLE = {
     for column in COLUMNS
     for name in (column.title, *column.aliases)
 }
+DETAIL_ACTION_TABLE = _keyword_table(DETAIL_ACTION_LABELS, DETAIL_ACTION_ALIASES)
+DETAIL_HEADER_TABLE = {
+    _keyword(name): column
+    for column in DETAIL_COLUMNS
+    for name in (column.title, *column.aliases)
+}
 
 
 def _resolve(text: str, table: dict[str, str]) -> str | None:
@@ -221,11 +306,16 @@ def _openpyxl() -> Any:
 
 @dataclass
 class SheetTable:
-    """一张流程表格：工作表名、数据行（Excel 行号 + 各列文本）、认不出的表头。"""
+    """一张流程表格：工作表名、数据行（Excel 行号 + 各列文本）、认不出的表头。
+
+    detail=True 表示是流程导出生成的详细格式（有「动作序号」列，一行一个动作）；
+    False 是导入模板的简易格式（一行一个测试项）。
+    """
 
     name: str
     rows: list[tuple[int, dict[str, str]]]
     unknown_headers: list[str]
+    detail: bool = False
 
 
 @dataclass
@@ -256,6 +346,7 @@ _INFO_KEYS = {
     "产品型号": "product_model", "型号": "product_model",
     "工站代码": "station_code", "工站": "station_code",
     "失败复测次数": "max_retests", "最大复测次数": "max_retests", "复测次数": "max_retests",
+    "流程变量": "variables", "变量": "variables",
 }
 
 
@@ -274,22 +365,31 @@ def _read_info(raw_rows: list[tuple[Any, ...]]) -> dict[str, Any]:
             meta["max_retests"] = int(float(_keyword(str(meta["max_retests"])).replace(",", "")))
         except ValueError:
             pass  # 不是数字：原样交给编译校验报错
+    if "variables" in meta:
+        try:
+            meta["variables"] = json.loads(str(meta["variables"]))
+        except ValueError:
+            pass  # 不是合法 JSON：原样交给编译校验报错
     return meta
 
 
-def _find_header(raw_rows: list[tuple[Any, ...]]) -> tuple[int, dict[int, Column]] | None:
-    """在前 HEADER_SEARCH_ROWS 行里找表头行：含有「测试项名称」的那一行。返回（行下标、列号 → 列），找不到返回 None。
+def _find_header(raw_rows: list[tuple[Any, ...]]) -> tuple[int, dict[int, Column], str] | None:
+    """在前 HEADER_SEARCH_ROWS 行里找表头行：含有「测试项名称」的那一行。
 
+    返回（行下标、列号 → 列、格式）：表头含「动作序号」时按详细导出格式解析，否则按导入模板的简易格式。
     同一列出现两次（比如两个「期望值」）时取左边那个。
     """
     for index, row in enumerate(raw_rows[:HEADER_SEARCH_ROWS]):
+        words = {_keyword(_cell_text(cell)) for cell in row}
+        detail = _keyword("动作序号") in words
+        table = DETAIL_HEADER_TABLE if detail else _HEADER_TABLE
         columns: dict[int, Column] = {}
         for position, cell in enumerate(row):
-            column = _HEADER_TABLE.get(_keyword(_cell_text(cell)))
+            column = table.get(_keyword(_cell_text(cell)))
             if column is not None and column.key not in {item.key for item in columns.values()}:
                 columns[position] = column
         if any(column.key == "name" for column in columns.values()):
-            return index, columns
+            return index, columns, "detail" if detail else "simple"
     return None
 
 
@@ -316,7 +416,7 @@ def read_workbook(data: bytes, sheet: str | None = None) -> WorkbookTables:
     found = _find_header(raw_rows)
     if found is None:
         raise FlowTableError(f"没找到表头：请在前 {HEADER_SEARCH_ROWS} 行内放一行表头，且至少有「测试项名称」这一列（可以参考下载的模板）")
-    header_index, columns = found
+    header_index, columns, table_format = found
     header_row = raw_rows[header_index]
     known = {_keyword(_cell_text(header_row[position])) for position in columns}
     unknown_headers = [
@@ -328,7 +428,11 @@ def read_workbook(data: bytes, sheet: str | None = None) -> WorkbookTables:
         cells = {column.key: _cell_text(raw[position]) if position < len(raw) else "" for position, column in columns.items()}
         if any(cells.values()):
             rows.append((header_index + offset + 2, cells))  # Excel 行号从 1 数：表头下第一行是 header_index + 2
-    return WorkbookTables(sheets=sheets, table=SheetTable(name=name, rows=rows, unknown_headers=unknown_headers), meta=meta)
+    return WorkbookTables(
+        sheets=sheets,
+        table=SheetTable(name=name, rows=rows, unknown_headers=unknown_headers, detail=table_format == "detail"),
+        meta=meta,
+    )
 
 
 # ---------- 表格 → 流程定义 ----------
@@ -488,6 +592,18 @@ def _summary(actions: list[dict[str, Any]]) -> str:
             parts.append(f"打印 {action['value']}")
         elif kind == "assert":
             parts.append(f"{action['actual']} {OPERATOR_LABELS[action['operator']]} {action.get('expected', '')}".strip())
+        elif kind == "read_signals":
+            parts.append(f"读取设备信号 {', '.join(action.get('signals') or [])}")
+        elif kind == "calc":
+            parts.append(f"{action['variable']} = {action['expression']}")
+        elif kind == "confirm":
+            parts.append(f"人工确认 {action.get('message', '')}".strip())
+        elif kind == "input":
+            parts.append(f"人工输入 {action.get('message', '')} → {action.get('variable', '')}".strip())
+        elif kind == "camera_view":
+            parts.append(f"摄像头画面 {action.get('message', '')}".strip())
+        elif kind == "ble_provision":
+            parts.append(f"蓝牙配网 {action.get('ssid', '')}".strip())
     return "；".join(parts)
 
 
@@ -529,6 +645,8 @@ def build_definition(
     不传 comm_items 时不检查通讯项是否存在（与 compile_script 的约定一致）；
     firmware_resolver 用于确认“固件烧录”动作引用的固件存在（不传时查本机固件仓，Hub 传它自己的固件仓库）。
     """
+    if tables.table.detail:
+        return _build_detail_definition(tables, comm_items, comm_labels, firmware_resolver)
     known_comms = comm_items or {}
     labels = {_keyword(label): name for label, name in (comm_labels or {}).items()}
     table = tables.table
@@ -800,12 +918,16 @@ def build_definition(
         summaries.append({"row": row_number, "name": name, "summary": _summary(actions)})
 
     meta = tables.meta
+    variables = meta.get("variables", {})
+    if not isinstance(variables, dict):
+        errors.append({"row": None, "column": "流程变量", "message": "流程变量必须是 JSON 对象，如 {\"limit\": 10}"})
+        variables = {}
     definition: dict[str, Any] = {
         "schema_version": 1,
         "name": meta.get("name", ""),
         "product_model": meta.get("product_model", ""),
         "station_code": meta.get("station_code", ""),
-        "variables": {},
+        "variables": variables,
         "steps": steps,
     }
     if "max_retests" in meta:
@@ -855,6 +977,522 @@ def import_table(
         "errors": result.errors,
         "warnings": result.warnings,
     }
+
+
+# ---------- 详细格式：表格 → 流程定义 ----------
+
+_DETAIL_STEP_FIELD_TITLES = {
+    "id": "步骤ID", "name": "测试项名称", "protocol": "协议", "comm": "通讯项",
+    "timeout_ms": "超时(ms)", "retries": "重试次数", "on_fail": "失败后",
+    "retry_ask": "失败后询问重测", "diagnostic_params": "弹窗诊断参数", "disabled": "屏蔽测试项",
+}
+_DETAIL_ACTION_FIELD_TITLES = {
+    "data": "发送数据", "encoding": "编码", "operation": "设备操作", "params": "操作参数",
+    "variable": "变量名", "value": "变量值", "expression": "计算表达式", "save_as": "保存为",
+    "source": "提取来源", "pattern": "提取正则", "duration_ms": "延时(ms)", "firmware": "固件",
+    "label": "打印名称", "actual": "判定对象", "operator": "判定方式", "expected": "期望值",
+    "message": "失败提示", "min": "最小值", "max": "最大值", "unit": "单位", "signals": "设备信号",
+    "host": "设备地址", "ssid": "WiFi名称", "password": "WiFi密码",
+    "device_name": "蓝牙设备名", "device_address": "蓝牙地址",
+}
+
+
+def _detail_action_column(action_type: str, field: str) -> str:
+    """编译错误里的动作字段名 → 详细表格的列名（定位回用户改的那一列）。"""
+    if field == "type":
+        return "动作"
+    if action_type == "extract" and field == "variable":
+        return "提取存为"
+    if action_type in {"confirm", "input", "camera_view"} and field == "message":
+        return "提示文字"
+    if action_type == "print" and field == "value":
+        return "打印内容"
+    return _DETAIL_ACTION_FIELD_TITLES.get(field, "动作参数(JSON)")
+
+
+def _map_detail_compile_errors(
+    messages: list[str],
+    step_rows: list[int],
+    action_rows: list[list[int]],
+    action_types: list[list[str]],
+) -> list[dict[str, Any]]:
+    """把详细表格的编译错误换算回 Excel 行号与列名（测试项字段 / 动作字段）。"""
+    mapped: list[dict[str, Any]] = []
+    for message in messages:
+        generic = {"row": None, "column": "", "message": message}
+        match = _STEP_ERROR.match(message)
+        if not match or int(match.group(1)) >= len(step_rows):
+            mapped.append(generic)
+            continue
+        index = int(match.group(1))
+        action_index = None if match.group(2) is None else int(match.group(2))
+        field_name, rest = match.group(3) or "", match.group(4)
+        if action_index is None:
+            column = _DETAIL_STEP_FIELD_TITLES.get(field_name, "")
+            mapped.append({"row": step_rows[index], "column": column, "message": rest or message})
+            continue
+        rows = action_rows[index]
+        if action_index >= len(rows):
+            mapped.append({"row": step_rows[index], "column": "动作", "message": rest or message})
+            continue
+        kind = action_types[index][action_index] if action_index < len(action_types[index]) else ""
+        mapped.append({"row": rows[action_index], "column": _detail_action_column(kind, field_name), "message": rest or message})
+    return mapped
+
+
+def _detail_flag(text: str) -> bool:
+    """详细表格里的“是/否”开关：空和“否”返回 False，“是”/true/1 返回 True，其它报错。"""
+    word = _keyword(text)
+    if not word or word in {"否", "false", "0", "no", "n", "off"}:
+        return False
+    if word in {"是", "true", "1", "yes", "y", "on"}:
+        return True
+    raise ValueError(f"只能填“是”或“否”（现在是「{text}」）")
+
+
+def _detail_text(text: str) -> str:
+    """详细表格里的文本单元格：普通文本原样返回；以 json: 开头的按 JSON 解析后转回文本。"""
+    if text.startswith("json:"):
+        value = json.loads(text[len("json:"):].strip())
+        return value if isinstance(value, str) else _cell_text(value)
+    return text
+
+
+def _detail_data(text: str) -> Any:
+    """发送数据：允许文本，也允许 json: 强制解析成数字 / 数组 / 对象。"""
+    if text.startswith("json:"):
+        return json.loads(text[len("json:"):].strip())
+    return text
+
+
+def _detail_value(text: str) -> Any:
+    """变量值 / 期望值：json: 强制解析；其余按内容解析（数字、布尔、数组、对象、文本）。"""
+    if text.startswith("json:"):
+        return json.loads(text[len("json:"):].strip())
+    return _typed(text, structured=True)[0]
+
+
+def _parse_detail_action(cells: dict[str, str], fail: Any) -> dict[str, Any] | None:
+    """把一行动作列解析成动作对象；有解析错误时通过 fail 记下并返回 None。"""
+    local_errors: list[tuple[str, str]] = []
+
+    def fail_local(column: str, message: str) -> None:
+        local_errors.append((column, message))
+
+    raw_action = cells.get("action", "").strip()
+    kind = _resolve(raw_action, DETAIL_ACTION_TABLE) if raw_action else None
+    if not raw_action:
+        fail_local("动作", "需要填写动作类型（如 发送并等待响应 / 设备操作 / 结果断言 / 人工确认）")
+        for column, message in local_errors:
+            fail(column, message)
+        return None
+    if not kind:
+        fail_local("动作", f"不认识的动作「{raw_action}」，可填：{'、'.join(DETAIL_ACTION_LABELS.values())}")
+        for column, message in local_errors:
+            fail(column, message)
+        return None
+
+    extra: dict[str, Any] = {}
+    advanced_text = cells.get("advanced", "").strip()
+    if advanced_text:
+        try:
+            parsed = json.loads(advanced_text)
+        except ValueError as exc:
+            fail_local("动作参数(JSON)", f"不是合法的 JSON：{exc}")
+        else:
+            if isinstance(parsed, dict):
+                extra = parsed
+            else:
+                fail_local("动作参数(JSON)", "必须是 JSON 对象")
+
+    def text_field(key: str) -> str:
+        raw = cells.get(key, "")
+        if not raw:
+            return ""
+        try:
+            return _detail_text(raw)
+        except ValueError as exc:
+            fail_local(DETAIL_COLUMNS_BY_KEY[key].title, f"json: 后面不是合法的 JSON：{exc}")
+            return raw
+
+    def value_field(key: str) -> Any:
+        raw = cells.get(key, "")
+        if not raw:
+            return ""
+        try:
+            return _detail_value(raw)
+        except ValueError as exc:
+            fail_local(DETAIL_COLUMNS_BY_KEY[key].title, str(exc))
+            return raw
+
+    core: dict[str, Any] = {"type": kind}
+    if kind in {"request", "send"}:
+        raw_data = cells.get("data", "")
+        if not raw_data:
+            fail_local("发送数据", f"动作是「{DETAIL_ACTION_LABELS[kind]}」时需要填写「发送数据」")
+            data: Any = ""
+        else:
+            try:
+                data = _detail_data(raw_data)
+            except ValueError as exc:
+                fail_local("发送数据", f"json: 后面不是合法的 JSON：{exc}")
+                data = raw_data
+        core["data"] = data
+        enc_text = cells.get("encoding", "").strip()
+        if enc_text:
+            encoding = _resolve(enc_text, ENCODING_TABLE) or ""
+            if not encoding:
+                fail_local("编码", "只能填“文本”“HEX”或“JSON”")
+            else:
+                core["encoding"] = encoding
+        save_as = text_field("save_as")
+        if save_as:
+            core["save_as"] = save_as
+    elif kind == "receive":
+        save_as = text_field("save_as")
+        if not save_as:
+            fail_local("保存为", "动作是「等待接收」时需要填写「保存为」")
+        core["save_as"] = save_as
+    elif kind == "execute":
+        operation = text_field("operation")
+        if not operation:
+            fail_local("设备操作", "动作是「设备操作」时需要填写「设备操作」")
+        core["operation"] = operation
+        if cells.get("params", "").strip():
+            try:
+                core["params"] = _params(cells["params"])
+            except ValueError as exc:
+                fail_local("操作参数", str(exc))
+        save_as = text_field("save_as")
+        if save_as:
+            core["save_as"] = save_as
+    elif kind == "read_signals":
+        signals = [part.strip() for part in re.split(r"[,，;；\n]+", cells.get("signals", "")) if part.strip()]
+        if not signals:
+            fail_local("设备信号", "动作是「读取设备信号」时至少填写一个信号 key")
+        core["signals"] = signals
+    elif kind == "set":
+        variable = text_field("variable")
+        if not variable:
+            fail_local("变量名", "动作是「设置变量」时需要填写「变量名」")
+        core["variable"] = variable
+        core["value"] = value_field("value") if cells.get("value", "") != "" else ""
+    elif kind == "calc":
+        variable = text_field("variable")
+        expression = text_field("expression")
+        if not variable:
+            fail_local("变量名", "动作是「计算表达式」时需要填写「变量名」")
+        if not expression:
+            fail_local("计算表达式", "动作是「计算表达式」时需要填写「计算表达式」")
+        core["variable"] = variable
+        core["expression"] = expression
+    elif kind == "extract":
+        source = text_field("extract_source") or "last_response"
+        pattern = text_field("pattern")
+        target = text_field("extract_as")
+        if not pattern:
+            fail_local("提取正则", "动作是「文本提数」时需要填写「提取正则」")
+        if not target:
+            fail_local("提取存为", "动作是「文本提数」时需要填写「提取存为」")
+        core["source"] = source
+        core["pattern"] = pattern
+        core["variable"] = target
+    elif kind == "assert":
+        actual = text_field("actual")
+        if not actual:
+            fail_local("判定对象", "结果断言需要填写「判定对象」")
+        raw_operator = cells.get("operator", "").strip()
+        operator = _resolve(raw_operator, OPERATOR_TABLE) if raw_operator else None
+        if not operator:
+            fail_local("判定方式", f"不认识的判定方式「{raw_operator}」，可填：{'、'.join(OPERATOR_LABELS.values())}" if raw_operator else "结果断言需要填写「判定方式」")
+            operator = "equals"
+        core["actual"] = actual
+        core["operator"] = operator
+        raw_expected = cells.get("expected", "")
+        if operator not in {"truthy", "exists"}:
+            if not raw_expected:
+                fail_local("期望值", f"判定方式是「{OPERATOR_LABELS[operator]}」时需要填写「期望值」")
+            elif operator == "between":
+                if raw_expected.startswith("json:"):
+                    try:
+                        value = json.loads(raw_expected[len("json:"):].strip())
+                    except ValueError as exc:
+                        fail_local("期望值", f"json: 后面不是合法的 JSON：{exc}")
+                    else:
+                        if isinstance(value, list) and len(value) == 2:
+                            core["expected"] = value
+                        else:
+                            fail_local("期望值", "数值区间要写成“下限~上限”，如 3.6~4.2")
+                else:
+                    expected = _range(raw_expected, lambda column, message: fail_local(column, message))
+                    if expected is not None:
+                        core["expected"] = expected
+            else:
+                core["expected"] = value_field("expected")
+        elif raw_expected:
+            # 为真 / 存在且非空 不需要期望值；若原动作里有，照常保留以免导出再导入丢字段
+            core["expected"] = value_field("expected")
+        message = text_field("message")
+        if message:
+            core["message"] = message
+    elif kind == "sleep":
+        delay_text = cells.get("delay", "").strip()
+        delay = _integer(delay_text) if delay_text else None
+        if delay is None:
+            fail_local("延时(ms)", f"要填整数（毫秒），现在是「{delay_text}」" if delay_text else "动作是「延时等待」时需要填写「延时(ms)」")
+            delay = 0
+        core["duration_ms"] = delay
+    elif kind == "flash":
+        firmware = text_field("firmware")
+        if not firmware:
+            fail_local("固件", "动作是「固件烧录」时需要填写「固件」")
+        core["firmware"] = firmware
+        save_as = text_field("save_as")
+        if save_as:
+            core["save_as"] = save_as
+    elif kind == "print":
+        value = text_field("print_value")
+        if not value:
+            fail_local("打印内容", "动作是「打印变量」时需要填写「打印内容」")
+        core["value"] = value
+        label = text_field("print_label")
+        if label:
+            core["label"] = label
+    elif kind == "confirm":
+        prompt = text_field("prompt")
+        if not prompt.strip():
+            fail_local("提示文字", "人工确认需要填写「提示文字」")
+        core["message"] = prompt
+    elif kind == "input":
+        prompt = text_field("prompt")
+        if not prompt.strip():
+            fail_local("提示文字", "人工输入数值需要填写「提示文字」")
+        variable = text_field("variable")
+        if not variable:
+            fail_local("变量名", "人工输入数值需要填写「变量名」")
+        core["message"] = prompt
+        core["variable"] = variable
+        for key, target in (("min_value", "min"), ("max_value", "max")):
+            raw = cells.get(key, "").strip()
+            if not raw:
+                continue
+            number = _number(raw)
+            if number is None:
+                fail_local(DETAIL_COLUMNS_BY_KEY[key].title, f"要填数值，现在是「{raw}」")
+            else:
+                core[target] = number
+        unit = text_field("unit")
+        if unit:
+            core["unit"] = unit
+    elif kind == "camera_view":
+        prompt = text_field("prompt")
+        if not prompt.strip():
+            fail_local("提示文字", "摄像头实时画面需要填写「提示文字」")
+        core["message"] = prompt
+        host = text_field("host")
+        if host:
+            core["host"] = host
+    elif kind == "ble_provision":
+        ssid = text_field("ssid")
+        if not ssid:
+            fail_local("WiFi名称", "蓝牙配网需要填写「WiFi名称」（SSID）")
+        core["ssid"] = ssid
+        for key in ("password", "device_name", "device_address", "save_as"):
+            value = text_field(key)
+            if value:
+                core[key] = value
+
+    action = {**extra, **core}
+    try:
+        disabled = _detail_flag(cells.get("action_disabled", ""))
+    except ValueError as exc:
+        fail_local("屏蔽动作", str(exc))
+        disabled = False
+    if disabled:
+        action["disabled"] = True
+    else:
+        action.pop("disabled", None)
+
+    if local_errors:
+        for column, message in local_errors:
+            fail(column, message)
+        return None
+    return action
+
+
+def _build_detail_definition(
+    tables: WorkbookTables,
+    comm_items: dict[str, str] | None = None,
+    comm_labels: dict[str, str] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
+) -> BuildResult:
+    """详细格式表格 → v1 流程定义并编译校验：每个测试项从有名称的行开始，后续行是它的动作。"""
+    known_comms = comm_items or {}
+    labels = {_keyword(label): name for label, name in (comm_labels or {}).items()}
+    errors: list[dict[str, Any]] = []
+    warnings = [f"「{header}」列不是流程导出表格的列，已忽略" for header in tables.table.unknown_headers]
+    groups: list[tuple[int, dict[str, str], list[tuple[int, dict[str, str]]]]] = []
+    current_group: tuple[int, dict[str, str], list[tuple[int, dict[str, str]]]] | None = None
+    for row_number, cells in tables.table.rows:
+        if cells.get("name"):
+            current_group = (row_number, cells, [])
+            groups.append(current_group)
+        elif current_group is not None:
+            current_group[2].append((row_number, cells))
+        elif any(cells.get(key) for key in DETAIL_ACTION_KEYS):
+            errors.append({
+                "row": row_number, "column": "测试项名称",
+                "message": "这一行有动作内容但没有测试项名称：每个测试项的第一行要填「测试项名称」",
+            })
+    if not groups:
+        errors.append({"row": None, "column": "", "message": "表格里没有测试项：表头下面要有测试项名称"})
+    elif len(groups) > MAX_STEPS:
+        errors.append({"row": None, "column": "", "message": f"单个流程最多 {MAX_STEPS} 行测试项，现在有 {len(groups)} 项，请拆成多个流程"})
+
+    steps: list[dict[str, Any]] = []
+    step_rows: list[int] = []
+    action_rows: list[list[int]] = []
+    action_types: list[list[str]] = []
+    summaries: list[dict[str, Any]] = []
+    comm_refs: dict[str, dict[str, Any]] = {}
+    reported_comms: set[str] = set()
+    for order, (row_number, head_cells, tail_rows) in enumerate(groups[:MAX_STEPS], start=1):
+        errors_before = len(errors)
+
+        def fail(column: str, message: str, row: int = row_number) -> None:
+            errors.append({"row": row, "column": column, "message": message})
+
+        name = head_cells.get("name", "").strip()
+        step_id = head_cells.get("id", "").strip() or f"step_{order}"
+        raw_protocol = head_cells.get("protocol", "").strip()
+        protocol = _resolve(raw_protocol, PROTOCOL_TABLE) if raw_protocol else None
+        if not protocol:
+            if raw_protocol:
+                fail("协议", f"不认识的协议「{raw_protocol}」，可填：{'、'.join(PROTOCOL_LABELS.values())}")
+            else:
+                fail("协议", "需要填写协议（如 内置仿真器 / 串口 / Carvera）")
+            protocol = ""
+        comm = ""
+        raw_comm = head_cells.get("comm", "").strip()
+        if raw_comm:
+            comm = raw_comm if raw_comm in known_comms else labels.get(_keyword(raw_comm), raw_comm)
+            if comm_items is not None and comm not in known_comms:
+                if comm not in reported_comms:
+                    reported_comms.add(comm)
+                    fail("通讯项", f"通讯项「{raw_comm}」不存在：请填通讯配置里的名字或显示名，或先到通讯配置页新建")
+                comm = ""
+        timeout_ms: int | None = None
+        if head_cells.get("timeout_ms", "").strip():
+            timeout_ms = _integer(head_cells["timeout_ms"])
+            if timeout_ms is None:
+                fail("超时(ms)", f"要填整数（毫秒），现在是「{head_cells['timeout_ms']}」")
+        retries = 0
+        if head_cells.get("retries", "").strip():
+            parsed_retries = _integer(head_cells["retries"])
+            if parsed_retries is None:
+                fail("重试次数", f"要填整数，现在是「{head_cells['retries']}」")
+            else:
+                retries = parsed_retries
+        on_fail = "stop"
+        if head_cells.get("on_fail", "").strip():
+            resolved_on_fail = _resolve(head_cells["on_fail"], ON_FAIL_TABLE)
+            if resolved_on_fail:
+                on_fail = resolved_on_fail
+            else:
+                fail("失败后", f"只能填“停止”或“继续”，现在是「{head_cells['on_fail']}」")
+        retry_ask = False
+        if head_cells.get("retry_ask", "").strip():
+            try:
+                retry_ask = _detail_flag(head_cells["retry_ask"])
+            except ValueError as exc:
+                fail("失败后询问重测", str(exc))
+        step_disabled = False
+        if head_cells.get("step_disabled", "").strip():
+            try:
+                step_disabled = _detail_flag(head_cells["step_disabled"])
+            except ValueError as exc:
+                fail("屏蔽测试项", str(exc))
+        diag: list[str] = []
+        if head_cells.get("diagnostic_params", "").strip():
+            diag = [part for part in re.split(r"[,，;；\s]+", head_cells["diagnostic_params"]) if part]
+
+        actions: list[dict[str, Any]] = []
+        action_row_numbers: list[int] = []
+        action_kinds: list[str] = []
+        for action_row, cells in [(row_number, head_cells), *tail_rows]:
+            if not any(cells.get(key) for key in DETAIL_ACTION_KEYS):
+                continue
+
+            def action_fail(column: str, message: str, row: int = action_row) -> None:
+                errors.append({"row": row, "column": column, "message": message})
+
+            action = _parse_detail_action(cells, action_fail)
+            if action is not None:
+                actions.append(action)
+                action_row_numbers.append(action_row)
+                action_kinds.append(str(action.get("type", "")))
+
+        if len(errors) > errors_before:
+            continue
+        if not actions:
+            fail("动作", "每个测试项至少需要一个动作：在测试项下面补一行动作")
+            continue
+        step: dict[str, Any] = {
+            "id": step_id,
+            "name": name,
+            "protocol": protocol,
+            "timeout_ms": 5000 if timeout_ms is None else timeout_ms,
+            "retries": retries,
+            "on_fail": on_fail,
+            "actions": actions,
+        }
+        if comm:
+            step["comm"] = comm
+            comm_refs.setdefault(comm, {"name": comm, "protocol": known_comms.get(comm, ""), "exists": comm in known_comms})
+        if retry_ask:
+            step["retry_ask"] = True
+        if diag:
+            step["diagnostic_params"] = diag
+        if step_disabled:
+            step["disabled"] = True
+        steps.append(step)
+        step_rows.append(row_number)
+        action_rows.append(action_row_numbers)
+        action_types.append(action_kinds)
+        summaries.append({"row": row_number, "name": name, "summary": _summary(actions)})
+
+    meta = tables.meta
+    variables = meta.get("variables", {})
+    if not isinstance(variables, dict):
+        errors.append({"row": None, "column": "流程变量", "message": "流程变量必须是 JSON 对象，如 {\"limit\": 10}"})
+        variables = {}
+    definition: dict[str, Any] = {
+        "schema_version": 1,
+        "name": meta.get("name", ""),
+        "product_model": meta.get("product_model", ""),
+        "station_code": meta.get("station_code", ""),
+        "variables": variables,
+        "steps": steps,
+    }
+    if "max_retests" in meta:
+        definition["max_retests"] = meta["max_retests"]
+    if not errors and steps:
+        probe = dict(definition, name=definition["name"] or "表格导入", product_model=definition["product_model"] or "表格导入")
+        try:
+            compiled = compile_script(probe, comm_items, None, firmware_resolver)
+        except ScriptValidationError as exc:
+            errors.extend(_map_detail_compile_errors(exc.errors, step_rows, action_rows, action_types))
+        else:
+            if not errors:
+                compiled["name"], compiled["product_model"] = definition["name"], definition["product_model"]
+                definition = compiled
+    return BuildResult(
+        definition=None if errors else definition,
+        errors=errors,
+        warnings=warnings,
+        rows=summaries,
+        comm_refs=list(comm_refs.values()),
+    )
 
 
 # ---------- 模板 ----------
@@ -940,6 +1578,290 @@ def template_workbook() -> bytes:
     for column in COLUMNS:
         help_sheet.append([column.title, column.required, column.help])
     help_sheet.column_dimensions["A"].width = 60
+    help_sheet.column_dimensions["B"].width = 12
+    help_sheet.column_dimensions["C"].width = 90
+
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+# ---------- 详细格式：流程定义 → 表格 ----------
+
+_ACTION_EXPORT_CORE_KEYS: dict[str, frozenset[str]] = {
+    "request": frozenset({"type", "data", "encoding", "save_as"}),
+    "send": frozenset({"type", "data", "encoding", "save_as"}),
+    "receive": frozenset({"type", "save_as"}),
+    "execute": frozenset({"type", "operation", "params", "save_as"}),
+    "read_signals": frozenset({"type", "signals"}),
+    "set": frozenset({"type", "variable", "value"}),
+    "calc": frozenset({"type", "variable", "expression"}),
+    "extract": frozenset({"type", "source", "pattern", "variable"}),
+    "assert": frozenset({"type", "actual", "operator", "expected", "message"}),
+    "sleep": frozenset({"type", "duration_ms"}),
+    "flash": frozenset({"type", "firmware", "save_as"}),
+    "print": frozenset({"type", "value", "label"}),
+    "confirm": frozenset({"type", "message"}),
+    "input": frozenset({"type", "message", "variable", "min", "max", "unit"}),
+    "camera_view": frozenset({"type", "message", "host"}),
+    "ble_provision": frozenset({"type", "ssid", "password", "device_name", "device_address", "save_as"}),
+}
+
+
+def _json_text(value: Any) -> str:
+    return "json:" + json.dumps(value, ensure_ascii=False)
+
+
+def _encode_text_cell(value: Any) -> Any:
+    """普通文本字段：字符串原样写（以 json: 开头或首尾空白会被 Excel 读表去掉时用 json: 包一层），非字符串用 json: 写。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return _json_text(value) if value.startswith("json:") or value != value.strip() else value
+    return _json_text(value)
+
+
+def _encode_value_cell(value: Any) -> Any:
+    """变量值 / 期望值：尽量保持可读，同时保证类型能原样读回。"""
+    if value is None:
+        return _json_text(None)
+    if isinstance(value, str):
+        if value == "":
+            return _json_text("")
+        if value.startswith("json:") or value != value.strip():
+            return _json_text(value)
+        parsed, _ = _typed(value, structured=True)
+        if parsed != value:
+            return _json_text(value)
+        return value
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _encode_expected_cell(operator: str, value: Any) -> Any:
+    if operator == "between" and isinstance(value, (list, tuple)) and len(value) == 2:
+        return f"{_cell_text(value[0])}~{_cell_text(value[1])}"
+    return _encode_value_cell(value)
+
+
+def _step_to_detail_row(step: dict[str, Any]) -> dict[str, Any]:
+    dp = step.get("diagnostic_params")
+    protocol = str(step.get("protocol", ""))
+    on_fail = str(step.get("on_fail", "stop"))
+    return {
+        "name": step.get("name", ""),
+        "id": step.get("id", ""),
+        "protocol": PROTOCOL_LABELS.get(protocol, protocol),
+        "comm": step.get("comm") or "",
+        "timeout_ms": step.get("timeout_ms", 5000),
+        "retries": step.get("retries", 0),
+        "on_fail": ON_FAIL_LABELS.get(on_fail, on_fail),
+        "retry_ask": "是" if step.get("retry_ask") is True else "",
+        "diagnostic_params": ",".join(str(key) for key in dp) if isinstance(dp, list) else "",
+        "step_disabled": "是" if step.get("disabled") is True else "",
+    }
+
+
+def _action_to_detail_row(action: dict[str, Any], sequence: int) -> dict[str, Any]:
+    kind = str(action.get("type", ""))
+    core_keys = _ACTION_EXPORT_CORE_KEYS.get(kind)
+    if core_keys is None:
+        raise FlowTableError(f"动作类型「{kind or '未知'}」暂不支持导出为 Excel")
+    extra = {
+        key: value for key, value in action.items()
+        if key not in core_keys and key != "disabled"
+    }
+    row: dict[str, Any] = {
+        "action_seq": sequence,
+        "action": DETAIL_ACTION_LABELS.get(kind, kind),
+        "action_disabled": "是" if action.get("disabled") is True else "",
+        "advanced": json.dumps(extra, ensure_ascii=False) if extra else "",
+    }
+    if kind in {"request", "send"}:
+        row["data"] = _encode_text_cell(action.get("data"))
+        if "encoding" in action:
+            encoding = str(action.get("encoding", "text"))
+            row["encoding"] = ENCODING_LABELS.get(encoding, encoding)
+        if action.get("save_as"):
+            row["save_as"] = action["save_as"]
+    elif kind == "receive":
+        row["save_as"] = action.get("save_as", "")
+    elif kind == "execute":
+        row["operation"] = action.get("operation", "")
+        if "params" in action:
+            row["params"] = json.dumps(action.get("params") or {}, ensure_ascii=False)
+        if action.get("save_as"):
+            row["save_as"] = action["save_as"]
+    elif kind == "read_signals":
+        row["signals"] = ", ".join(str(key) for key in action.get("signals") or [])
+    elif kind == "set":
+        row["variable"] = action.get("variable", "")
+        row["value"] = _encode_value_cell(action.get("value"))
+    elif kind == "calc":
+        row["variable"] = action.get("variable", "")
+        row["expression"] = _encode_text_cell(action.get("expression", ""))
+    elif kind == "extract":
+        row["extract_source"] = _encode_text_cell(action.get("source", "last_response"))
+        row["pattern"] = _encode_text_cell(action.get("pattern", ""))
+        row["extract_as"] = action.get("variable", "")
+    elif kind == "assert":
+        row["actual"] = _encode_text_cell(action.get("actual", ""))
+        operator = str(action.get("operator", ""))
+        row["operator"] = OPERATOR_LABELS.get(operator, operator)
+        if "expected" in action:
+            row["expected"] = _encode_expected_cell(operator, action.get("expected"))
+        if action.get("message"):
+            row["message"] = _encode_text_cell(action["message"])
+    elif kind == "sleep":
+        row["delay"] = action.get("duration_ms", 0)
+    elif kind == "flash":
+        row["firmware"] = _encode_text_cell(action.get("firmware", ""))
+        if action.get("save_as"):
+            row["save_as"] = action["save_as"]
+    elif kind == "print":
+        row["print_value"] = _encode_text_cell(action.get("value", ""))
+        if action.get("label"):
+            row["print_label"] = _encode_text_cell(action["label"])
+    elif kind == "confirm":
+        row["prompt"] = _encode_text_cell(action.get("message", ""))
+    elif kind == "input":
+        row["prompt"] = _encode_text_cell(action.get("message", ""))
+        row["variable"] = action.get("variable", "")
+        if action.get("min") is not None:
+            row["min_value"] = action["min"]
+        if action.get("max") is not None:
+            row["max_value"] = action["max"]
+        if action.get("unit") is not None:
+            row["unit"] = _encode_text_cell(action["unit"])
+    elif kind == "camera_view":
+        row["prompt"] = _encode_text_cell(action.get("message", ""))
+        if action.get("host"):
+            row["host"] = _encode_text_cell(action["host"])
+    elif kind == "ble_provision":
+        row["ssid"] = _encode_text_cell(action.get("ssid", ""))
+        for key in ("password", "device_name", "device_address", "save_as"):
+            value = action.get(key)
+            if value is not None and value != "":
+                row[key] = _encode_text_cell(value)
+    return row
+
+
+def export_workbook(definition: dict[str, Any]) -> bytes:
+    """把 v1 步骤式流程导出成 Excel（详细表格格式）：每个测试项一行信息 + 每个动作一行，可原样再导入。
+
+    导出格式与导入共用同一套列定义：含「动作序号」列的表格按详细格式解析，
+    因此改完可以直接用「导入流程」导回 v1 流程；控制流（v2）流程不支持导出 Excel。
+    """
+    if not isinstance(definition, dict):
+        raise FlowTableError("流程定义必须是 JSON 对象")
+    if int(definition.get("schema_version") or 1) != 1:
+        raise FlowTableError("只有步骤式（v1）流程支持导出 Excel；控制流（v2）请使用 JSON 导出")
+    steps = definition.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise FlowTableError("流程里没有测试项，无法导出 Excel")
+    openpyxl = _openpyxl()
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = TEMPLATE_SHEET
+    sheet.append([column.title for column in DETAIL_COLUMNS])
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="FFF1CC")
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+    sheet.freeze_panes = "A2"
+    total_rows = 1
+    step_first_rows: list[int] = []
+    for step in steps:
+        if not isinstance(step, dict):
+            raise FlowTableError("流程里的测试项必须是对象")
+        step_cells = _step_to_detail_row(step)
+        actions = step.get("actions") or []
+        if not isinstance(actions, list) or not actions:
+            sheet.append([step_cells.get(column.key, "") for column in DETAIL_COLUMNS])
+            step_first_rows.append(total_rows + 1)
+            total_rows += 1
+            continue
+        for seq, action in enumerate(actions, start=1):
+            if not isinstance(action, dict):
+                raise FlowTableError("流程里的动作必须是对象")
+            action_cells = _action_to_detail_row(action, seq)
+            cells = {**step_cells, **action_cells} if seq == 1 else action_cells
+            sheet.append([cells.get(column.key, "") for column in DETAIL_COLUMNS])
+            if seq == 1:
+                step_first_rows.append(total_rows + 1)
+            total_rows += 1
+    sheet.auto_filter.ref = f"A1:{get_column_letter(len(DETAIL_COLUMNS))}{max(total_rows, 1)}"
+    widths = {
+        "name": 22, "id": 14, "protocol": 12, "comm": 16, "timeout_ms": 10, "retries": 9,
+        "on_fail": 9, "retry_ask": 12, "diagnostic_params": 22, "step_disabled": 10,
+        "action_seq": 8, "action": 16, "data": 24, "operation": 18, "params": 26, "value": 16,
+        "expression": 24, "save_as": 12, "extract_source": 16, "pattern": 18, "delay": 10,
+        "firmware": 16, "print_value": 24, "actual": 16, "expected": 20, "message": 22,
+        "prompt": 30, "signals": 20, "ssid": 16, "password": 14, "advanced": 30,
+    }
+    for index, column in enumerate(DETAIL_COLUMNS, start=1):
+        letter = get_column_letter(index)
+        sheet.column_dimensions[letter].width = widths.get(
+            column.key, max(10, min(30, len(column.title) * 2 + 2))
+        )
+    for row_number in step_first_rows:
+        sheet.cell(row=row_number, column=1).font = Font(bold=True)
+    dropdowns = {
+        "protocol": list(PROTOCOL_LABELS.values()),
+        "on_fail": list(ON_FAIL_LABELS.values()),
+        "action": list(DETAIL_ACTION_LABELS.values()),
+        "encoding": list(ENCODING_LABELS.values()),
+        "operator": list(OPERATOR_LABELS.values()),
+    }
+    column_letters = {
+        column.key: get_column_letter(index) for index, column in enumerate(DETAIL_COLUMNS, start=1)
+    }
+    for key, values in dropdowns.items():
+        validation = DataValidation(
+            type="list", formula1=f'"{",".join(values)}"', allow_blank=True,
+            errorStyle="warning", errorTitle="不在下拉列表里", error="可以从下拉列表选择，也可以填英文代码/别名。",
+        )
+        letter = column_letters[key]
+        sheet.add_data_validation(validation)
+        validation.add(f"{letter}2:{letter}{max(201, total_rows)}")
+
+    info = workbook.create_sheet(INFO_SHEET)
+    max_retests = definition.get("max_retests")
+    variables = definition.get("variables") or {}
+    for row in (
+        ("流程名称", definition.get("name", ""), "必填"),
+        ("产品型号", definition.get("product_model", ""), "必填：要和系统里“MES 集成”页的产品型号一致"),
+        ("工站代码", definition.get("station_code", ""), "可选：绑定后只在对应工站可选；留空表示不限工站"),
+        ("失败复测次数", "" if max_retests is None else max_retests, "可选：0~20，留空跟随工位策略"),
+        ("流程变量", json.dumps(variables, ensure_ascii=False) if variables else "", "可选：JSON 对象，流程级变量默认值"),
+    ):
+        info.append(list(row))
+    info.column_dimensions["A"].width = 16
+    info.column_dimensions["B"].width = 40
+    info.column_dimensions["C"].width = 60
+
+    help_sheet = workbook.create_sheet(HELP_SHEET)
+    rules = (
+        "本表由流程导出生成：每个测试项从有「测试项名称」的一行开始，下面可以有多个动作行（动作序号 1、2、3…）。",
+        "测试项信息（名称、步骤ID、协议、通讯项、超时、重试、失败后等）只填在每个测试项的第一行；后续动作行留空即可。",
+        "一行填写一个动作；「动作」列支持发送并等待响应、仅发送、等待接收、设备操作、读取设备信号、设置变量、计算表达式、文本提数、结果断言、延时等待、固件烧录、打印变量、人工确认、人工输入数值、摄像头实时画面、蓝牙配网。",
+        "改完可以回到「流程编排」页点「导入」重新导入为 v1 步骤式流程；不是本表的列会被忽略，可以放自己的备注。",
+        "「失败后」「屏蔽测试项」「屏蔽动作」等开关填“是”或“否”（留空按否处理）。",
+    )
+    for rule in rules:
+        help_sheet.append([rule])
+    help_sheet.append([])
+    help_sheet.append(["列名", "必填", "说明"])
+    for column in DETAIL_COLUMNS:
+        help_sheet.append([column.title, column.required, column.help])
+    help_sheet.column_dimensions["A"].width = 70
     help_sheet.column_dimensions["B"].width = 12
     help_sheet.column_dimensions["C"].width = 90
 

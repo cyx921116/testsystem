@@ -18,7 +18,7 @@
 | Job | 干什么 | 什么时候跑 |
 | --- | --- | --- |
 | `frontend` | 前端类型检查（vue-tsc）+ 构建演练（vite）——前端写错了类型这里就红 | 每次 push / PR |
-| `test` | 后端全量 pytest，**Ubuntu 和 Windows 各跑一遍**；顺带校验版本号三处一致 | 每次 push / PR |
+| `test` | 后端全量 pytest（只收集 `tests/` 目录——`pyproject.toml` 的 `testpaths = ["tests"]`，2026-12 起排除 `scripts/`、`blackbox_test/` 下的同名脚本），**Ubuntu 和 Windows 各跑一遍**；顺带校验版本号两处一致（`version.py` + `pyproject.toml`） | 每次 push / PR |
 | `package` + `release` | 两个系统各出一份发布包（`testsystem-<版本>-windows-x64.zip` / `testsystem-<版本>-linux-x64.tar.gz`），挂到 GitHub Release | **只在打 `v*` tag 时** |
 
 为什么要两个系统都跑测试：PyInstaller 不能交叉打包（在哪个系统上构建就出哪个系统的包），发布包天然要两个系统各打一份；顺带把"只在 Windows 上才暴露"的问题（路径、换行符、编码）挡在合并之前。
@@ -47,44 +47,42 @@
 
 单人维护时直接在 main 上改也没问题；多人协作或大改动建议走 `test` / 功能分支 + 合并。
 
-### 3.2 版本号改哪里（三处 + 一段文档）
+### 3.2 版本号改哪里（两处由 CI 校验 + 一段文档 + tag）
 
-版本号遵循"主.次.修订"（如 `0.3.1`）：**修 bug 或小改进加修订号，新功能加次版本号，不兼容的接口/流程格式变化加主版本号**。
+版本号遵循"主.次.修订"（如 `0.12.1`）：**修 bug 或小改进加修订号，新功能加次版本号，不兼容的接口/流程格式变化加主版本号**。
 
 | 位置 | 内容 |
 | --- | --- |
-| `src/testsystem/version.py` | `APP_VERSION = "0.3.0"`（健康检查、自检、日志显示的版本） |
-| `pyproject.toml` | `version = "0.3.0"`（包元数据，CI 会校验两处一致） |
-| `docs/CHANGELOG.md` | 顶部加这个版本的一节：新增 / 变化 / 修复 / 升级注意（改了接口或流程格式必须写） |
-| tag | `v0.3.1`（打 tag 触发发版，见下一节） |
+| `src/testsystem/version.py` | `APP_VERSION = "0.12.0"`（健康检查、自检、日志显示的版本） |
+| `pyproject.toml` | `version = "0.12.0"`（包元数据） |
+| `docs/CHANGELOG.md` | 顶部「未发布」一节改成正式版本号和日期：新增 / 变化 / 修复 / 升级注意（改了接口或流程格式必须写） |
+| tag | `v0.12.1`（打 tag 触发发版，见下一节） |
 
-三个地方改齐了才算改完——CI 里有一个专门的小步骤在管这个，不一致直接红。
+`version.py` 与 `pyproject.toml` 这两处改齐才算改完——CI 里有一个专门的小步骤在管这两个文件，不一致直接红；CHANGELOG 与 tag 名是人工约定，CI 不校验。`build.py` 构建前也会核对两处版本号，不一致直接报错。
 
 ### 3.3 发版步骤（照抄即可）
 
 ```bash
 # 1. 确认 main 是绿的（最近一次 push 的 CI 全部绿勾）
-# 2. 改版本号三处 + 把 CHANGELOG「未发布」一节改成正式版本号和日期
+# 2. 改版本号两处（version.py + pyproject.toml）+ 把 CHANGELOG「未发布」一节改成正式版本号和日期
 # 3. 提交
 git add -A -- . ':(exclude).awb' ':(exclude).zcode'
-git commit -m "chore(release): v0.3.1"
+git commit -m "chore(release): v0.12.1"
 # 4. 打 tag 并推送（tag 推上去才会触发发版！）
-git tag v0.3.1
+git tag v0.12.1
 git push origin main
-git push origin v0.3.1
+git push origin v0.12.1
 # 5. 打开 GitHub → Actions，等 package + release 两个 job 变绿（约 10~20 分钟）
-# 6. GitHub → Releases 页面：新 Release 下挂着 Windows zip 和 Linux tar.gz 两个包
-# 7. 给发布包补注产线数据（每次发版都必须做）
-#    CI runner 拿不到仓库外的 src/data（gitignore 挡着），所以 CI 出的只是基础包；
-#    用一条命令下载两个平台的基础包、注进 src/data、替换 Release 上的同名资产并核对 digest：
-python packaging/inject_release.py --tag v0.3.1
-#    - 注入 = 包内 testsystem/data/ 整目录替换为 src/data 的一致性快照（数据库 + 固件仓 + 备份 + 日志），
-#      正是打包版主程序启动时默认的数据目录；服务开着也能取，WAL/pid 运行期文件不会进包
-#    - 默认脱敏：users 表（密码哈希）与会话签名密钥不进包，解压首启自动重建默认账号
-#      （admin/admin123、operator/operator123，可用 TESTSYSTEM_ADMIN_PASSWORD / TESTSYSTEM_OPERATOR_PASSWORD
-#      环境变量覆盖初始密码），部署机器上再建正式账号改密；确实要连账号一起分发时加 --keep-credentials
-#    - 只处理单个平台：--only windows / --only linux；网络不稳时下载自动断点续传、上传自动重试，
-#      注入过的包在临时目录留 .injected 标记，重跑不会重复注入
+# 6. GitHub → Releases 页面：新 Release 下挂着 Windows zip 和 Linux tar.gz 两个包——
+#    CI 的 package job 会在打包后自动执行 `build.py --inject-data`，
+#    把仓库里已入库的 src/data（产线流程库 + 固件仓 + 加工文件）注进包内 testsystem/data/，
+#    默认脱敏（账号哈希与会话密钥不进包，解压首启重建 admin/admin123、operator/operator123）。
+#    所以发版到第 6 步就结束了，不需要再手工补数据。
+# 7.（仅补救用）CI 注入失败或要在本地重打带数据的包时，才手动执行：
+python packaging/inject_release.py --tag v0.12.1
+#    - 下载两个平台的基础包、注进 src/data、替换 Release 上的同名资产并核对 digest；
+#      只处理单个平台：--only windows / --only linux；注入过的包在临时目录留 .injected 标记，重跑不会重复注入
+#    - 确实要连现网账号一起分发时加 --keep-credentials（这样的包不要外发）；
 #    - 注意：包里仍有 MES 上报配置、操作日志等现网业务数据，Release 必须保持仓库私有
 ```
 

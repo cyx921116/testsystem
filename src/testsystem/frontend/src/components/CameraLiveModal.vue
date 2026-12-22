@@ -155,7 +155,7 @@ async function submit(action: "camera_view" | "abort") {
 /* 仿真占位：静态测试图卡 + 移动十字线，演示弹窗链路在动 */
 .cam-placeholder { position: relative; background: #000; border-radius: var(--radius); overflow: hidden; min-height: 240px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
 .cam-sim-pattern {
-  position: relative; width: 320px; height: 180px; border-radius: 6px; overflow: hidden;
+  position: relative; width: min(320px, 100%); aspect-ratio: 16 / 9; border-radius: 6px; overflow: hidden;
   background:
     repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.08) 0 1px, transparent 1px 24px),
     repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.08) 0 1px, transparent 1px 24px),

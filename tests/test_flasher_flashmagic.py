@@ -58,33 +58,41 @@ VECTOR_TABLE = bytes.fromhex("0080001001200000")
 class FakeStream:
     """替身 _run_streaming：回放输出行/心跳，记录命令行与工作目录。
 
-    --read 读回命令单独处理：按 ``vector_table`` 写一个最小的 Intel HEX 结果文件，
-    让烧录后的设备向量表校验能拿到数据；烧录/读回命令分别记在 calls / read_calls。
+    设备级向量表校验默认内联在主命令里（--read 任务）：主命令跑完时按
+    ``vector_table`` 写一个最小的 Intel HEX 结果文件，模拟 fm.exe 的读回产出；
+    单独的读回命令（回退路径）也按同样方式写。两类命令分别记在 calls / read_calls。
     """
 
     def __init__(self, returncode: int = 0, output: str = FM_OK, timed_out: bool = False,
-                 heartbeats: tuple[float, ...] = (), vector_table: bytes | None = VECTOR_TABLE):
+                 heartbeats: tuple[float, ...] = (), vector_table: bytes | None = VECTOR_TABLE,
+                 write_vector_on_main: bool = True):
         self.returncode = returncode
         self.output = output
         self.timed_out = timed_out
         self.heartbeats = heartbeats
         self.vector_table = vector_table
+        self.write_vector_on_main = write_vector_on_main
         self.calls: list[str] = []
         self.read_calls: list[str] = []
         self.cwds: list[str] = []
         self.timeouts: list[float] = []
 
+    def _write_vector(self, command: str) -> None:
+        _, _, raw_path = command.split('--read="', 1)[1].rsplit('"', 1)[0].split(",", 2)
+        table = self.vector_table
+        data_hex = table.hex().upper() if table else ""
+        Path(raw_path).write_text(f":08{0:04X}00{data_hex}00\n:00000001FF\n", encoding="ascii")
+
     def __call__(self, command: str, timeout_s: float, cwd: str, on_line=None, on_heartbeat=None):
-        if "--read=" in command:
+        if "--program=" not in command and "--read=" in command:
             self.read_calls.append(command)
-            _, _, raw_path = command.split('--read="', 1)[1].rsplit('"', 1)[0].split(",", 2)
-            table = self.vector_table
-            data_hex = table.hex().upper() if table else ""
-            Path(raw_path).write_text(f":08{0:04X}00{data_hex}00\n:00000001FF\n", encoding="ascii")
+            self._write_vector(command)
             return 0, "RESULT: Read completed", False, 0.05
         self.calls.append(command)
         self.cwds.append(cwd)
         self.timeouts.append(timeout_s)
+        if "--read=" in command and self.write_vector_on_main:
+            self._write_vector(command)
         for line in self.output.splitlines(keepends=True):
             if on_line:
                 on_line(line)
@@ -114,13 +122,15 @@ class RetryStream(FakeStream):
         self.attempts = list(attempts)
 
     def __call__(self, command: str, timeout_s: float, cwd: str, on_line=None, on_heartbeat=None):
-        if "--read=" in command:
+        if "--program=" not in command and "--read=" in command:
             return super().__call__(command, timeout_s, cwd, on_line, on_heartbeat)
         assert self.attempts, "fm.exe 调用次数超出回放清单"
         returncode, output = self.attempts.pop(0)
         self.calls.append(command)
         self.cwds.append(cwd)
         self.timeouts.append(timeout_s)
+        if "--read=" in command:
+            self._write_vector(command)
         for line in output.splitlines(keepends=True):
             if on_line:
                 on_line(line)
@@ -171,13 +181,16 @@ def test_full_flash_flow(firmware_repo, fm_exe, monkeypatch):
     assert result["details"]["verified"] is True
     assert len(fake.calls) == 1
     assert "--eraseneeded=" in fake.calls[0] and '--program=' in fake.calls[0]
+    # 设备级向量表校验内联在主命令里（--read 任务）：一次 ISP 会话跑完，不再单独跑一轮
+    assert '--read="0x0,0x3FF,' in fake.calls[0]
+    assert fake.read_calls == []
+    assert result["details"]["device_verify"] == "inline"
     # 工作目录设成工具所在目录（fm.exe 从自己的目录加载器件定义）
     assert fake.cwds[0] == str(fm_exe.parent)
     assert result["details"]["device"] == "LPC1768"
     assert result["details"]["serialport"] == "COM3"
     # 烧录后读回 0x0 向量表做设备级校验
     assert result["details"]["bootloader_present"] is True
-    assert len(fake.read_calls) == 1 and "--read=" in fake.read_calls[0]
     # 进度：开始 10%，中间按擦除/烧录/校验地址推进，最后 100%
     percents = [percent for percent, _ in ticks]
     assert percents[0] == 10 and percents[-1] == 100
@@ -353,6 +366,43 @@ def test_missing_success_token_fails(firmware_repo, fm_exe, monkeypatch):
         flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
 
 
+def test_verify_disabled_skips_file_readback(firmware_repo, fm_exe, monkeypatch):
+    """verify=false：命令行没有回读任务（省 57600 波特率下约一半时间），结果如实标记未校验。"""
+    # 没有 --verify 任务时 fm.exe 不会打 RESULT: File verified
+    output = "STATUS: Programming 0x00000000...\nRESULT: Programmed OK"
+    fake = FakeStream(output=output)
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {"verify": False}})
+    assert "--verify=" not in fake.calls[0]
+    assert result["ok"] is True
+    assert result["details"]["verified"] is False
+    assert result["details"]["verify_task"] is False
+    assert "未校验" in result["message"]
+
+
+def test_verify_disabled_error_output_fails(firmware_repo, fm_exe, monkeypatch):
+    """verify=false 时成功判定看返回码与 ERROR 行：工具报错照样判失败。"""
+    fake = FakeStream(returncode=1, output="ERROR: Operation Failed.  Failed to autobaud - step 1.")
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    with pytest.raises(FlashError, match="返回码 1"):
+        flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {"verify": False}})
+
+
+def test_read_task_failure_falls_back_to_separate_read(firmware_repo, fm_exe, monkeypatch):
+    """程序+校验成功、只有主命令末尾的读回任务失败：不算烧录失败，回退单独读一轮。"""
+    # write_vector_on_main=False 模拟 fm.exe 没产出读回文件（组合读回不被支持/读任务失败）
+    fake = FakeStream(returncode=1, output=FM_OK, write_vector_on_main=False)
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert result["ok"] is True
+    assert result["details"]["device_verify"] == "separate"
+    assert "读回任务失败" in result["details"]["read_task_error"]
+    assert len(fake.read_calls) == 1  # 回退单独读跑了一轮
+
+
 def test_nonzero_exit_reports_output_tail(firmware_repo, fm_exe, monkeypatch):
     fake = FakeStream(returncode=1, output="(E) Error: Unable to autobaud")
     monkeypatch.setattr(flashmagic, "_run_streaming", fake)
@@ -398,16 +448,41 @@ def test_transient_comm_loss_exhausts_retries(firmware_repo, fm_exe, monkeypatch
     assert len(fake.calls) == 2
 
 
-def test_timeout_clamped_to_sane_ceiling(firmware_repo, fm_exe, monkeypatch):
-    """通道把 timeout_ms 填成天文数字（如 80000000）也兜得住：有效超时收敛到上限内，
-    别让一个写死的 fm.exe 占着串口过夜（卡死兜底与看门狗不能一起失效）。"""
-    fake = FakeStream(timed_out=True)
+def test_configured_timeout_honored_exactly(firmware_repo, fm_exe, monkeypatch):
+    """保存的 timeout_ms 原样生效，不做静默钳制：显式填 80000000 就等 80000 秒。"""
+    fake = FakeStream()
     monkeypatch.setattr(flashmagic, "_run_streaming", fake)
     flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3",
                                  "timeout_ms": 80_000_000})
-    with pytest.raises(FlashError, match="超时"):
-        flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
-    assert fake.timeouts == [1800.0]  # 小固件估算值取 300s 下限 → 上限 30 分钟
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    assert fake.timeouts == [80_000.0]
+    assert result["details"]["timeout_ms"] == 80_000_000
+    assert result["details"]["timeout_source"] == "config"
+
+
+def test_request_timeout_overrides_channel_config(firmware_repo, fm_exe, monkeypatch):
+    """请求级 options.timeout_ms 优先于通道配置，同样按原值生效。"""
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3", "timeout_ms": 500000})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "",
+                            "options": {"timeout_ms": 1234000}})
+    assert fake.timeouts == [1234.0]
+    assert result["details"]["timeout_ms"] == 1234000
+    assert result["details"]["timeout_source"] == "request"
+
+
+def test_default_timeout_used_when_not_configured(firmware_repo, fm_exe, monkeypatch):
+    """没配 timeout_ms（前端留空）时走按固件大小自动估算，不再被固定 300s 覆盖。"""
+    fake = FakeStream()
+    monkeypatch.setattr(flashmagic, "_run_streaming", fake)
+    monkeypatch.setattr(flashmagic, "firmware_address_range", lambda _path: (0x4000, 0x81000))
+    flasher = FlashMagicFlasher({"tool_path": str(fm_exe), "serialport": "COM3"})
+    result = flasher.flash({"firmware": "bench_serfix_0x0.hex", "sn": "", "options": {}})
+    expected_ms = 240_000 + (0x81000 - 0x4000 + 1) * 2 * 1000 // 1024
+    assert fake.timeouts == [expected_ms / 1000]
+    assert result["details"]["timeout_ms"] == expected_ms
+    assert result["details"]["timeout_source"] == "auto"
 
 
 def test_default_timeout_scales_with_firmware_size(firmware_repo, fm_exe, monkeypatch):

@@ -5,6 +5,8 @@ import sys
 import threading
 import time
 import types
+from collections import Counter
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -269,10 +271,10 @@ def test_manual_control_keeps_device_state(admin: TestClient) -> None:
         "/api/manual/carvera/execute", json={"operation": operation, "params": params or {}}
     )
     assert execute("status").json()["result"]["state"] == "Idle"
-    assert execute("jog", {"axis": "X", "distance": 3}).status_code == 200
-    # 常驻连接：上一条 jog 的状态在下次查询中保持
+    assert execute("jog", {"axis": "X", "distance": -3}).status_code == 200
+    # 常驻连接：上一条 jog 的状态在下次查询中保持（软限位内自由移动）
     status = execute("status").json()["result"]
-    assert status["mpos"][0] == 2.0  # 初始 -1.0 + 3
+    assert status["mpos"][0] == -4.0  # 初始 -1.0 - 3
     assert execute("change_tool", {"tool": 4}).status_code == 200
     assert execute("status").json()["result"]["tool"]["number"] == 4
     bad = execute("fly")
@@ -289,6 +291,10 @@ def test_carvera_device_files_endpoint(admin: TestClient) -> None:
     entries = {entry["path"]: entry for entry in files.json()["entries"]}
     assert "/sd/gcodes/demo.nc" in entries
     assert entries["/sd/gcodes/demo.nc"]["directory"] is False
+    root = admin.get("/api/protocols/carvera/files", params={"path": "/sd"})
+    assert root.status_code == 200, root.text
+    dir_entries = [entry for entry in root.json()["entries"] if entry["directory"]]
+    assert dir_entries and all(entry["path"].endswith("/") for entry in dir_entries)
     missing = admin.get("/api/protocols/carvera/files", params={"path": "/sd/nowhere"})
     assert missing.status_code == 422
     outside = admin.get("/api/protocols/carvera/files", params={"path": "/etc"})
@@ -880,5 +886,410 @@ def test_debug_requires_script_permission(admin: TestClient) -> None:
     assert started.status_code == 201, started.text
     run = wait_debug_pause(admin, started.json()["id"])
     assert run["debug"]["paused_at"] == "t1"
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"}).status_code == 200
+    wait_run_finished(admin, run["id"])
+
+
+# ---------- 单步调试：按动作 ----------
+
+
+def debug_position(run: dict) -> tuple[str | None, int | None]:
+    """调试暂停位置：（测试节点 ID, 动作序号）；停在测试项边界时动作序号为 None，没暂停时为 (None, None)。"""
+    debug = run.get("debug") or {}
+    if not debug.get("paused"):
+        return None, None
+    return debug.get("paused_at"), debug.get("paused_action")
+
+
+def wait_debug_moved(admin: TestClient, run_id: str, previous: tuple) -> dict:
+    """轮询直到调试暂停位置离开 previous（命令受理后旧暂停状态还会被轮询到一小会儿）；运行结束则直接返回。"""
+    deadline = time.monotonic() + 5
+    run: dict = {}
+    while time.monotonic() < deadline:
+        run = admin.get(f"/api/test-runs/{run_id}").json()
+        if run["status"] != "RUNNING":
+            return run
+        position = debug_position(run)
+        if position not in (previous, (None, None)):
+            return run
+        time.sleep(0.05)
+    raise AssertionError(f"调试没有离开暂停位置 {previous}：{run}")
+
+
+def step_command(admin: TestClient, run_id: str, command: str) -> dict:
+    """下发一条调试命令并等调试离开当前暂停位置。"""
+    run = admin.get(f"/api/test-runs/{run_id}").json()
+    response = admin.post(f"/api/test-runs/{run_id}/debug", json={"command": command})
+    assert response.status_code == 200, response.text
+    return wait_debug_moved(admin, run_id, debug_position(run))
+
+
+def wait_debug_snapshot(admin: TestClient, run_id: str, ready: Any) -> dict:
+    """慢机上"暂停位置已移动"可能先于配套状态落库可见（测试项翻 RUNNING、动作结果、变量）：
+    轮询等给定快照条件成立再返回（超时 5 秒返回最后的快照，语义断言留在调用方）。
+
+    暂停期间执行器不再推进，条件要么成立要么永远不成立，轮询不会错过窗口。
+    """
+    deadline = time.monotonic() + 5
+    run = admin.get(f"/api/test-runs/{run_id}").json()
+    while time.monotonic() < deadline:
+        if ready(run):
+            return run
+        time.sleep(0.05)
+        run = admin.get(f"/api/test-runs/{run_id}").json()
+    return run
+
+
+def test_debug_step_by_action_v1(admin: TestClient) -> None:
+    """按动作单步：「单步（动作）」只执行下一个动作就暂停，测试项边界不重复停；「单步」仍是整个测试项。
+
+    测试项边界的暂停就是“第 1 个动作之前”；调试状态带出这一项的动作列表、已执行动作的结果摘要，
+    变量快照是最后一个动作执行后的值。
+    """
+    script_id = create_script(admin, step_script())
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-1", "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    assert debug_position(run) == ("step1", None)
+    assert [action["type"] for action in run["debug"]["actions"]] == ["set", "assert"]
+    assert run["debug"]["actions_at"] == "step1"
+    assert run["debug"]["step_unit"] == "item" and run["debug"]["pausable"] is True
+    assert run["debug"]["action_results"] == {}
+
+    # 单步（动作）：只执行 set，停在第 2 个动作（断言）前，测试项还没结束
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step1", 1)
+    # 暂停位置先移动、测试项状态与动作结果落库后可见（CI 慢 Windows 机实测）：
+    # 等 set 动作的结果与 RUNNING 状态落定再断言
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {"0": "1"}
+                              and bool(r["items"]) and r["items"][0]["status"] == "RUNNING")
+    assert run["debug"]["step_unit"] == "action"
+    assert run["debug"]["variables"]["var_step1"] == "1"
+    assert run["debug"]["action_results"] == {"0": "1"}
+    assert run["items"][0]["status"] == "RUNNING"
+
+    # 再单步（动作）：执行断言，测试项通过，停在下一项边界（不会先在第 1 个动作前多停一次）
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step2", None)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {}
+                              and (r.get("debug") or {}).get("actions_at") == "step2"
+                              and bool(r["items"]) and r["items"][0]["status"] == "PASS")
+    assert run["items"][0]["status"] == "PASS"
+    assert run["debug"]["action_results"] == {}
+    assert [action["type"] for action in run["debug"]["actions"]] == ["set", "assert"] and run["debug"]["actions_at"] == "step2"
+
+    # 「单步」：整个 step2 执行完，单步粒度切回按测试项
+    run = step_command(admin, run["id"], "step")
+    assert debug_position(run) == ("step3", None)
+    run = wait_item_settled(admin, run, index=1)
+    # v1 的测试项在开始时就预建 PENDING 行，停在边界时 step3 还没开始执行
+    assert [item["status"] for item in run["items"]] == ["PASS", "PASS", "PENDING"]
+    assert run["debug"]["step_unit"] == "item"
+
+    # 在边界上点「单步（动作）」：执行 step3 的第 1 个动作
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step3", 1)
+    # 继续：剩下的动作跑完，运行通过
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "continue"}).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS"
+    assert all(item["status"] == "PASS" for item in run["items"])
+    assert run["report_id"] is None
+
+
+def test_debug_action_breakpoints(admin: TestClient) -> None:
+    """动作断点（节点ID#动作序号）：「继续」运行到那个动作前暂停，按测试项粒度的会话同样生效。"""
+    script_id = create_script(admin, step_script())
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ABP-1", "script_id": script_id,
+        "debug": {"breakpoints": [], "action_breakpoints": ["step2#1"]},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    assert debug_position(run) == ("step1", None)  # 起步照旧停在第一个测试项前
+    assert run["debug"]["action_breakpoints"] == ["step2#1"]
+    # 继续：step1 整项执行、step2 执行第 1 个动作，停在它的第 2 个动作（断言）前
+    run = step_command(admin, run["id"], "continue")
+    assert debug_position(run) == ("step2", 1)
+    # 等 step1 的 PASS、step2 的 RUNNING 与第 1 个动作结果落库（慢机竞态，见 wait_debug_snapshot）
+    run = wait_debug_snapshot(admin, run["id"], lambda r: len(r["items"]) > 1
+                              and r["items"][0]["status"] == "PASS" and r["items"][1]["status"] == "RUNNING"
+                              and (r.get("debug") or {}).get("action_results") == {"0": "1"})
+    assert run["items"][0]["status"] == "PASS" and run["items"][1]["status"] == "RUNNING"
+    assert run["debug"]["variables"]["var_step2"] == "1"
+    assert run["debug"]["action_results"] == {"0": "1"}
+    # 继续：后面没有断点了，跑完
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "continue"}).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS"
+
+
+def test_debug_step_by_action_retry_pauses_before_first_action(admin: TestClient) -> None:
+    """自动重试从第 1 个动作重新开始：第 2 次尝试前照常暂停（动作序号 0），上一次的结果摘要不残留。"""
+    definition = step_script()
+    first = definition["steps"][0]
+    first["retries"] = 1
+    first["actions"][1]["expected"] = "2"  # 断言必失败：一次自动重试后按失败收场
+    script_id = create_script(admin, definition)
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-RETRY-1", "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step1", 1)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {"0": "1"})
+    assert run["debug"]["action_results"] == {"0": "1"}
+    # 单步执行失败的断言：自动重试，第 2 次尝试从第 1 个动作前开始暂停
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step1", 0)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {})
+    assert run["debug"]["action_results"] == {}
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step1", 1)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {"0": "1"})
+    assert run["debug"]["action_results"] == {"0": "1"}
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "continue"}).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL"
+    assert run["items"][0]["status"] == "FAIL" and run["items"][0]["attempts"] == 2
+
+
+def test_debug_action_pause_time_not_counted(admin: TestClient) -> None:
+    """按动作暂停多久都不占测试项时限：停到远超剩余预算后再继续，测试项照常通过而不是超时。"""
+    definition = step_script()
+    first = definition["steps"][0]
+    first["timeout_ms"] = 2000
+    first["actions"] = [{"type": "sleep", "duration_ms": 1200}, {"type": "set", "variable": "var_step1", "value": "1"}]
+    script_id = create_script(admin, definition)
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-TIME-1", "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    # 执行 sleep（1.2 秒，占 2 秒预算的一大半），停在 set 前
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step1", 1)
+    run = wait_debug_snapshot(admin, run["id"], lambda r: (r.get("debug") or {}).get("action_results") == {"0": "已等待 1200 ms"})
+    assert run["debug"]["action_results"] == {"0": "已等待 1200 ms"}
+    time.sleep(2.5)  # 剩余预算只有 800ms：暂停时间若算进时限，这一项必超时
+    assert debug_position(admin.get(f"/api/test-runs/{run['id']}").json()) == ("step1", 1)
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step2", None)
+    run = wait_item_settled(admin, run)
+    assert run["items"][0]["status"] == "PASS", run["items"][0]
+    assert run["items"][0]["duration_ms"] < 2000
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"}).status_code == 200
+    wait_run_finished(admin, run["id"])
+
+
+def test_debug_only_selected_step_by_action(admin: TestClient) -> None:
+    """「只执行选中这一步」以按动作粒度启动：先停在目标测试项边界，逐动作执行完自动结束。"""
+    script_id = create_script(admin, step_script())
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-ONLY-1", "script_id": script_id,
+        "debug": {"mode": "only", "target": "step2", "step_unit": "action"},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    assert debug_position(run) == ("step2", None)
+    assert run["debug"]["start_mode"] == "only" and run["debug"]["pausable"] is True
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step2", 1)
+    run = step_command(admin, run["id"], "step_action")
+    assert run["status"] == "PASS"
+    statuses = {item["node_id"]: item["status"] for item in run["items"]}
+    assert statuses == {"step1": "PENDING", "step2": "PASS", "step3": "PENDING"}
+
+
+def test_debug_from_selected_step_by_action(admin: TestClient) -> None:
+    """「从选中步骤开始」以按动作粒度启动：跳过目标之前的测试项，从目标起逐动作暂停。"""
+    script_id = create_script(admin, step_script())
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-FROM-1", "script_id": script_id,
+        "debug": {"mode": "from", "target": "step2", "step_unit": "action"},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    assert debug_position(run) == ("step2", None)
+    # 切回「单步」：step2 整项执行，停在 step3 边界；再继续跑完
+    run = step_command(admin, run["id"], "step")
+    assert debug_position(run) == ("step3", None)
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "continue"}).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS"
+    statuses = {item["node_id"]: item["status"] for item in run["items"]}
+    assert statuses == {"step1": "PENDING", "step2": "PASS", "step3": "PASS"}
+
+
+def test_debug_step_by_action_v2(admin: TestClient) -> None:
+    """v2 控制流按动作单步：测试项执行时才登记，停在第 2 个动作前时这一项是 RUNNING；循环每轮都逐动作停。"""
+    script_id = create_script(admin, control_script())
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-V2-1", "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    assert debug_position(run) == ("v2_step1", None) and run["items"] == []
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("v2_step1", 1)
+    # v2 明细在执行时才登记：等这一项登记成 RUNNING 且动作结果落库再断言（慢机竞态）
+    run = wait_debug_snapshot(admin, run["id"], lambda r: bool(r["items"])
+                              and r["items"][0]["node_id"] == "v2_step1" and r["items"][0]["status"] == "RUNNING"
+                              and (r.get("debug") or {}).get("action_results") == {"0": "1"})
+    assert [item["node_id"] for item in run["items"]] == ["v2_step1"] and run["items"][0]["status"] == "RUNNING"
+    assert run["debug"]["action_results"] == {"0": "1"}
+    # 最后一个动作执行完，测试项通过，停在条件 TRUE 分支的测试项边界
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("v2_then", None)
+    run = wait_item_settled(admin, run)
+    assert run["items"][0]["status"] == "PASS"
+    # 「单步」执行整项，停在循环内测试项（第 1 次）边界
+    run = step_command(admin, run["id"], "step")
+    assert debug_position(run) == ("v2_loop_test", None)
+    run = wait_item_settled(admin, run, index=1)
+    assert [item["status"] for item in run["items"]] == ["PASS", "PASS"]
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("v2_loop_test", 1)
+    # 下一轮循环：同一个节点再次停在边界
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("v2_loop_test", None)
+    run = wait_item_settled(admin, run, index=2)
+    assert run["items"][2]["status"] == "PASS" and run["items"][2]["name"] == "循环内测试（第 1 次）"
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"}).status_code == 200
+    wait_run_finished(admin, run["id"])
+
+
+def test_debug_parallel_branches_step_by_action(admin: TestClient) -> None:
+    """v2 并行分支按动作单步：同一时刻仍只有一个分支停在暂停点上，另一个分支在自己的下一个动作前排队。"""
+    definition = {
+        "schema_version": 2,
+        "name": "并行按动作调试流程",
+        "product_model": "DBG-200",
+        "variables": {},
+        "steps": [{
+            "id": "p_parallel",
+            "type": "parallel",
+            "name": "两路并行",
+            "on_fail": "stop",
+            "max_workers": 2,
+            "branches": [
+                {"id": "p_a", "name": "分支 A", "steps": [v2_test_node("p_step_a", "分支 A 测试", "var_p_a")]},
+                {"id": "p_b", "name": "分支 B", "steps": [v2_test_node("p_step_b", "分支 B 测试", "var_p_b")]},
+            ],
+        }],
+        "subflows": {},
+    }
+    script_id = create_script(admin, definition)
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-PAR", "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    # 两个分支各有「边界 → 第 2 个动作前」两个暂停点，先后顺序由谁先拿到暂停门决定
+    seen = [debug_position(run)]
+    for _ in range(3):
+        run = step_command(admin, run["id"], "step_action")
+        seen.append(debug_position(run))
+    run = step_command(admin, run["id"], "step_action")
+    assert run["status"] == "PASS", run
+    assert sorted(item["name"] for item in run["items"]) == ["分支 A 测试", "分支 B 测试"]
+    assert all(item["status"] == "PASS" for item in run["items"])
+    # 每个分支内部顺序固定：先边界（动作序号 None）、后第 2 个动作前（序号 1）
+    assert Counter(seen) == Counter([("p_step_a", None), ("p_step_a", 1), ("p_step_b", None), ("p_step_b", 1)])
+    for node in ("p_step_a", "p_step_b"):
+        assert seen.index((node, None)) < seen.index((node, 1))
+
+
+def test_debug_validates_step_unit_and_action_breakpoints(admin: TestClient) -> None:
+    """step_unit / action_breakpoints 校验：未知粒度、断点写法不对、序号越界、直接执行模式带动作断点都 422。"""
+    script_id = create_script(admin, step_script())
+    for payload in (
+        {"mode": "breakpoint", "step_unit": "bogus"},
+        {"mode": "breakpoint", "action_breakpoints": "step1#0"},
+        {"mode": "breakpoint", "action_breakpoints": ["step1"]},
+        {"mode": "breakpoint", "action_breakpoints": ["missing#0"]},
+        {"mode": "breakpoint", "action_breakpoints": ["step1#2"]},
+        {"mode": "only", "target": "step1", "action_breakpoints": ["step1#0"]},
+    ):
+        response = admin.post("/api/test-runs", json={
+            "sn": "DBG-ACT-BAD-1", "script_id": script_id, "debug": payload,
+        })
+        assert response.status_code == 422, payload
+    assert app_module.database.one("SELECT id FROM test_runs WHERE sn = ?", ("DBG-ACT-BAD-1",)) is None
+    # 合法的动作断点去重后原样返回
+    started = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-OK-1", "script_id": script_id,
+        "debug": {"mode": "breakpoint", "action_breakpoints": ["step1#0", " step1#0 "]},
+    })
+    assert started.status_code == 201, started.text
+    assert started.json()["debug"]["action_breakpoints"] == ["step1#0"]
+    assert admin.post(f"/api/test-runs/{started.json()['id']}/debug", json={"command": "stop"}).status_code == 200
+    wait_run_finished(admin, started.json()["id"])
+
+
+def test_debug_step_action_rejected_when_run_has_no_pause(admin: TestClient) -> None:
+    """直接执行模式（没勾逐动作暂停）没有暂停点：运行中发 step_action 不受理（409），运行照常跑完。"""
+    definition = step_script()
+    definition["steps"][0]["actions"].insert(0, {"type": "sleep", "duration_ms": 1500})
+    script_id = create_script(admin, definition)
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-NOPIX-1", "script_id": script_id, "debug": {"mode": "only", "target": "step1"},
+    }).json()
+    time.sleep(0.2)
+    assert admin.get(f"/api/test-runs/{run['id']}").json()["debug"]["pausable"] is False
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "step_action"}).status_code == 409
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "PASS"
+
+
+def test_debug_stop_right_after_start_does_not_hang(admin: TestClient, monkeypatch) -> None:
+    """开始调试后立刻中止（执行线程还没停到第一个暂停点）：运行必须结束，不能停在暂停点上干等。
+
+    以前中止检查与“标记暂停”之间有个窗口：中止恰好在这中间到达时，接口看它还没暂停，只立了中止
+    标记、没置唤醒事件；执行线程随后睡进暂停点，等一条永远不会来的命令，工位一直被占着。
+    关掉调试窗口时的后台中止、页面切走时的收尾都是“立刻中止”，撞得上这个窗口。
+    """
+    executor_module = sys.modules[type(app_module.executor).__module__]
+    original_snapshot = executor_module._safe_snapshot
+
+    def slow_snapshot(context: dict) -> dict:
+        """把“检查完中止、还没标记暂停”的窗口放大到必然撞上。"""
+        time.sleep(0.15)
+        return original_snapshot(context)
+
+    monkeypatch.setattr(executor_module, "_safe_snapshot", slow_snapshot)
+    script_id = create_script(admin, step_script())
+    for index in range(3):
+        run = admin.post("/api/test-runs", json={
+            "sn": f"DBG-STOP-EARLY-{index}", "script_id": script_id, "debug": {"breakpoints": []},
+        }).json()
+        assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"}).status_code == 200
+        run = wait_run_finished(admin, run["id"])
+        assert run["status"] == "FAIL" and "调试已手动中止" in (run["error"] or "")
+
+
+def test_debug_stop_while_paused_before_action(admin: TestClient) -> None:
+    """停在测试项内部某个动作前时点「中止」：正在执行的测试项按中止落库，运行判 FAIL，工位释放。"""
+    script_id = create_script(admin, step_script())
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-STOP-1", "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    run = wait_debug_pause(admin, run["id"])
+    run = step_command(admin, run["id"], "step_action")
+    assert debug_position(run) == ("step1", 1)
+    assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"}).status_code == 200
+    run = wait_run_finished(admin, run["id"])
+    assert run["status"] == "FAIL" and "调试已手动中止" in (run["error"] or "")
+    assert run["items"][0]["status"] == "FAIL" and "调试已手动中止" in (run["items"][0]["message"] or "")
+    assert admin.get("/api/test-runs/debug-active").json() is None
+
+
+def test_debug_actions_hidden_without_script_permission(admin: TestClient) -> None:
+    """调试状态里的动作列表是流程内容：只有生产测试权限的账号看运行详情时不带（变量快照等其余照旧）。"""
+    script_id = create_script(admin, step_script())
+    run = admin.post("/api/test-runs", json={
+        "sn": "DBG-ACT-PERM-1", "script_id": script_id, "debug": {"breakpoints": []},
+    }).json()
+    wait_debug_pause(admin, run["id"])
+    assert len(admin.get(f"/api/test-runs/{run['id']}").json()["debug"]["actions"]) == 2
+    operator = TestClient(app_module.app)
+    login(operator, "operator", "operator123")
+    debug = operator.get(f"/api/test-runs/{run['id']}").json()["debug"]
+    assert debug["actions"] == [] and debug["paused"] is True and debug["paused_at"] == "step1"
     assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"}).status_code == 200
     wait_run_finished(admin, run["id"])

@@ -6,11 +6,12 @@
  */
 import { computed, reactive } from "vue";
 import { api } from "../../lib/api";
+import { confirmDialog } from "../../stores/confirm";
 import { toast } from "../../stores/toast";
 import { fmtBytes, fmtInt, fmtTime } from "../format";
 import { usePolling } from "../composables/usePolling";
 import { buildQuery, hubConsole, siteParam } from "../stores/console";
-import type { Batch, Overview } from "../types";
+import type { Batch, HubBackup, MaintenanceResult, Overview } from "../types";
 import Icon from "../Icon.vue";
 import KpiCard from "../components/KpiCard.vue";
 import Panel from "../components/Panel.vue";
@@ -66,6 +67,73 @@ async function saveSettings() {
 
 const cloudSites = computed(() => (d.value?.sites ?? []).map((site) => ({ site, metrics: d.value?.by_site?.[site.code] })));
 const cloudTotals = computed(() => d.value?.totals);
+
+// ---------- 数据维护（备份 / 立即清理，仅厂内主服务端） ----------
+
+const backups = reactive<{ items: HubBackup[]; loaded: boolean; creating: boolean; purging: boolean }>({
+  items: [], loaded: false, creating: false, purging: false,
+});
+async function loadBackups() {
+  if (hubConsole.cloud) return;
+  try {
+    backups.items = await api<HubBackup[]>("/api/hub/backup");
+    backups.loaded = true;
+  } catch {
+    // 取不到时保持空列表；点操作时会再报错
+  }
+}
+void loadBackups();
+
+async function createBackup() {
+  backups.creating = true;
+  try {
+    const created = await api<HubBackup>("/api/hub/backup", { method: "POST" });
+    toast(`备份已创建：${created.name}`, "success");
+    await loadBackups();
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  } finally {
+    backups.creating = false;
+  }
+}
+
+async function removeBackup(item: HubBackup) {
+  const ok = await confirmDialog({
+    title: "删除这份备份？",
+    message: `确定删除备份「${item.name}」吗？\n只删除这一份备份文件，数据库与固件仓本身不受影响。`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const result = await api<{ message: string }>(`/api/hub/backup/${encodeURIComponent(item.name)}`, { method: "DELETE" });
+    toast(result.message, "success");
+    await loadBackups();
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  }
+}
+
+async function runPurge() {
+  const ok = await confirmDialog({
+    title: "立即清理？",
+    message: "按看板设置里的保留天数清理超期的老化通过轮次明细与操作日志，并按需做一次自动备份。\n运行 / 报告 / 烧录记录是追溯数据，不会被清理。",
+    confirmLabel: "清理",
+  });
+  if (!ok) return;
+  backups.purging = true;
+  try {
+    const result = await api<MaintenanceResult>("/api/hub/maintenance/purge", { method: "POST" });
+    const parts = [`老化轮次 ${result.cycles} 条`, `操作日志 ${result.logs} 条`];
+    if (result.backup) parts.push(`自动备份 ${result.backup.name}`);
+    toast(result.errors.length ? `清理完成，但有失败：${result.errors.join("；")}` : `清理完成：${parts.join("，")}`, result.errors.length ? "error" : "success");
+    await loadBackups();
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  } finally {
+    backups.purging = false;
+  }
+}
 </script>
 
 <template>
@@ -168,6 +236,36 @@ const cloudTotals = computed(() => d.value?.totals);
           </div>
           <div v-else class="panel-state state-empty"><b>还没有收到数据</b><span>终端连上并上传后，这里会出现收到的批次</span></div>
         </template>
+      </Panel>
+
+      <Panel v-if="!hubConsole.cloud" class="span-12" eyebrow="MAINTENANCE" title="数据维护" :loading="loading && !backups.loaded">
+        <template #tools>
+          <button class="btn btn-secondary btn-small" type="button" :disabled="backups.purging" @click="runPurge"><Icon name="refresh" />立即清理</button>
+          <button class="btn btn-primary btn-small" type="button" :disabled="backups.creating" @click="createBackup">{{ backups.creating ? "备份中…" : "立即备份" }}</button>
+        </template>
+        <div v-if="backups.items.length" class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>备份文件</th><th>创建时间</th><th>类型</th><th class="num">大小</th><th class="num">库</th><th class="num">固件文件</th><th></th></tr></thead>
+            <tbody>
+              <tr v-for="item in backups.items" :key="item.name">
+                <td><span class="cell-main mono">{{ item.name }}</span></td>
+                <td>{{ item.created_at }}</td>
+                <td><span class="badge" :class="item.auto ? 'badge-pending' : 'badge-pass'">{{ item.auto ? "自动" : "手动" }}</span></td>
+                <td class="num">{{ fmtBytes(item.size) }}</td>
+                <td class="num">{{ fmtBytes(item.db_bytes) }}</td>
+                <td class="num">{{ fmtInt(item.firmware_files) }}</td>
+                <td class="row-actions">
+                  <a class="btn btn-secondary btn-small" :href="`/api/hub/backup/${encodeURIComponent(item.name)}/download`" download>下载</a>
+                  <button class="btn btn-secondary btn-small" type="button" @click="removeBackup(item)">删除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="panel-state state-empty">
+          <b>还没有备份</b>
+          <span>点「立即备份」把 hub 数据库与固件仓存成一份 zip；每天也会按设置自动备份（保留最近 7 份），用启动器 --hub --restore 可恢复</span>
+        </div>
       </Panel>
     </div>
   </div>

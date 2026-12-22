@@ -68,6 +68,7 @@ from .config import static_dir
 from .data_codec import DataCodecError, build_frame, validate_codec_config
 from .database import DEFAULT_FLASHER_CONFIG, DEFAULT_MES_CONFIG, DEFAULT_SETTINGS, Database
 from .executor import TestExecutor
+from .manual_session import ManualCarveraSession
 from .serial_ports import describe_serial_error, detection_snapshot, resolve_carvera_port
 from .flash_jobs import FlashJobManager
 from .hubsync import hub_settings
@@ -79,6 +80,7 @@ from .flasher import (
     ILLEGAL_FIRMWARE_NAME_CHARS,
     WINDOWS_RESERVED_FILE_NAMES,
     activate_firmware,
+    count_component_usage,
     create_flasher,
     delete_flash_record,
     delete_firmware,
@@ -89,12 +91,13 @@ from .flasher import (
     normalize_flasher_profiles,
     purge_flash_records,
     register_firmware,
+    rename_component_entries,
     resolve_flasher_profile,
     resolve_firmware_targets,
     serial_port_key,
     with_serial_port,
 )
-from .flow_table import FlowTableError, import_table, template_workbook
+from .flow_table import FlowTableError, export_workbook, import_table, template_workbook
 from .maintenance import Maintenance
 from .mes import MESUploadError, MESUploadInProgress, MESUploader, build_payload
 from .mes_master import MESMasterConflictError, MESMasterData, MESMasterError, MESMasterMissingError, MESSyncError
@@ -251,6 +254,8 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("GET", "/api/flashers", frozenset({"firmware", "flash"})),
     ("*", "/api/flasher", frozenset({"firmware"})),
     ("*", "/api/flashers", frozenset({"firmware"})),
+    # 烧录台工作台状态（已选工位与每行已保存参数）：烧录台功能读写
+    ("*", "/api/flash-bench", frozenset({"flash"})),
     # 烧录台（手动批量烧录、多工位并行）：烧录台功能
     ("*", "/api/flash-jobs", frozenset({"flash"})),
     # 烧录记录（按 SN 追溯、导出 CSV、下载工具日志）：烧录台/报告中心/固件烧录均可查
@@ -331,10 +336,15 @@ class StartPayload(SNPayload):
     """开始测试请求体；operator 字段仅为兼容保留，实际取登录用户名（防伪造）。"""
 
     operator: str | None = Field(default=None, max_length=64)
-    # 单步调试：{"mode": "breakpoint"|"only"|"from", "breakpoints": [步骤ID], "target": 步骤ID}
+    # 单步调试：{"mode": "breakpoint"|"only"|"from", "breakpoints": [步骤ID], "target": 步骤ID,
+    # "step_unit": "item"|"action", "action_breakpoints": ["步骤ID#动作序号"]}
     # breakpoint 从头执行按断点暂停；only 只执行 target；from 从 target 开始往后执行。
-    # 调试运行不生成报告、不计复测次数
+    # step_unit 为「单步」的初始粒度（默认 item 按测试项；action 按动作，only/from 以此启动才有暂停点）；
+    # action_breakpoints 为动作断点（仅断点模式）。调试运行不生成报告、不计复测次数
     debug: dict[str, Any] | None = None
+    # 生产执行台发起时打开：on_fail=stop 的测试项失败后弹窗询问操作员「继续后续测试 / 停止」；
+    # 未勾选失败后询问重测的测试项也适用（勾了重测的弹窗自带「继续后续测试」按钮）
+    ask_on_fail: bool = False
 
 
 class ConfigPayload(BaseModel):
@@ -369,6 +379,8 @@ class SettingsPayload(BaseModel):
     operator: str | None = Field(default=None, min_length=1, max_length=64)
     sn_pattern: str | None = Field(default=None, min_length=1, max_length=500)
     auto_upload: bool | None = None
+    # 测试报告本地归档目录：相对路径按数据目录解析，空 = 关闭（设置页可以填任意本地/网络盘路径）
+    report_save_dir: str | None = Field(default=None, max_length=500)
     max_retests: int | None = Field(default=None, ge=0, le=20)
     max_parallel_tests: int | None = Field(default=None, ge=1, le=32)
     auto_start: bool | None = None
@@ -392,6 +404,16 @@ class FirmwareRegisterPayload(BaseModel):
     component: str = Field(default="", max_length=64)
     description: str = Field(default="", max_length=500)
     set_active: bool = True
+
+
+class FirmwareComponentPayload(BaseModel):
+    """固件部件新增请求体：部件名（固件管理页「部件管理」维护）。"""
+    name: str = Field(min_length=1, max_length=64)
+
+
+class FirmwareComponentRenamePayload(BaseModel):
+    """固件部件改名请求体：新部件名（引用该部件的固件条目会一并更新）。"""
+    name: str = Field(min_length=1, max_length=64)
 
 
 class FlasherConfigPayload(BaseModel):
@@ -426,12 +448,34 @@ class FlashJobItemPayload(BaseModel):
     sn: str = Field(default="", max_length=64)
     target: str = Field(default="", max_length=64)
     product_model: str = Field(default="", max_length=64)
+    # 行级烧录选项（erase/verify/reset/timeout_ms）：None = 全走后端默认；提交时与默认值合并后随任务保存
+    options: dict[str, Any] | None = None
 
 
 class FlashJobsPayload(BaseModel):
     """烧录台批量提交：一次多行（每行一个工位/目标），并行上限由系统设置控制。"""
     items: list[FlashJobItemPayload] = Field(min_length=1, max_length=32)
     station: str = Field(default="", max_length=64)
+
+
+class FlashBenchRowPayload(BaseModel):
+    """烧录台一个工位的持久化状态（已选连接/固件/SN/槽位 + 该行已保存的烧录参数与烧录选项）。"""
+    backend: str = Field(default="", max_length=64)
+    param: str = Field(default="", max_length=500)
+    product: str = Field(default="", max_length=128)
+    firmware: str = Field(default="", max_length=500)
+    sn: str = Field(default="", max_length=128)
+    target: str = Field(default="", max_length=128)
+    config: dict[str, Any] = Field(default_factory=dict)
+    # 该行保存的任务级烧录选项（擦除/校验/复位/超时），提交时随任务下发；空 = 全走默认
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class FlashBenchStatePayload(BaseModel):
+    """烧录台工作台状态整体保存：程序/浏览器重启或切页返回后恢复上次的工位、参数与工位绑定的任务。"""
+    rows: list[FlashBenchRowPayload] = Field(default_factory=list, max_length=64)
+    # 每个工位当前绑定的任务 ID（null = 空闲）：切到别的页面再回来仍把进度显示在对应工位卡片里
+    row_job_ids: list[int | None] = Field(default_factory=list, max_length=64)
 
 
 class MasterSyncPayload(BaseModel):
@@ -606,46 +650,76 @@ def _get_script(script_id: int, enabled_only: bool = True) -> sqlite3.Row:
     return row
 
 
-def _debug_target_exists(definition: dict[str, Any], target: str) -> bool:
-    """调试目标节点是否存在于流程定义里（v1 顶层步骤；v2 递归到条件/并行/循环与全部子流程）。
+def _debug_test_nodes(definition: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """流程里的全部测试节点（ID → 节点）：v1 顶层步骤；v2 递归到条件/并行/循环与全部子流程。
 
-    这里按“流程里有没有这个节点”判断，不按调用关系：目标在被调用到的子流程里时执行器能定位到；
+    按“流程里有没有这个节点”收集，不按调用关系：目标在被调用到的子流程里时执行器能定位到；
     在没被调用的子流程里会由执行器给出运行错误（好过在选步骤时因为调用顺序误报 422）。
     """
     if int(definition.get("schema_version") or 1) == 1:
-        return any(str(step.get("id")) == target for step in definition.get("steps", []))
-
-    found = False
+        return {
+            str(step["id"]): step
+            for step in definition.get("steps", [])
+            if isinstance(step, dict) and step.get("id")
+        }
+    found: dict[str, dict[str, Any]] = {}
 
     def walk(steps: list[dict[str, Any]] | None) -> None:
-        """递归扫描一段节点序列里的测试节点。"""
-        nonlocal found
+        """递归收集一段节点序列里的测试节点。"""
         for node in steps or []:
-            if found:
-                return
+            if not isinstance(node, dict):
+                continue
             node_type = node.get("type", "test")
             if node_type == "test":
-                if str(node.get("id")) == target:
-                    found = True
-                    return
+                if node.get("id"):
+                    found[str(node["id"])] = node
             elif node_type == "condition":
                 walk(node.get("then"))
-                if not found:
-                    walk(node.get("else"))
+                walk(node.get("else"))
             elif node_type == "parallel":
                 for branch in node.get("branches") or []:
-                    walk(branch.get("steps"))
-                    if found:
-                        return
+                    walk(branch.get("steps") if isinstance(branch, dict) else None)
             elif node_type == "loop":
                 walk(node.get("steps"))
 
     walk(definition.get("steps", []))
     for subflow in (definition.get("subflows") or {}).values():
-        if found:
-            break
-        walk(subflow.get("steps"))
+        walk(subflow.get("steps") if isinstance(subflow, dict) else None)
     return found
+
+
+def _debug_target_exists(definition: dict[str, Any], target: str) -> bool:
+    """调试目标节点是否存在于流程定义里（v1 顶层步骤；v2 递归到条件/并行/循环与全部子流程）。"""
+    return target in _debug_test_nodes(definition)
+
+
+#: 动作断点的写法：测试节点 ID + # + 动作序号（从 0 起，与流程里 actions 的下标一致）
+_ACTION_BREAKPOINT_PATTERN = re.compile(r"^(?P<node>[^#\s]+)#(?P<index>\d+)$")
+
+
+def _debug_action_breakpoints(definition: dict[str, Any], raw: Any) -> list[str]:
+    """校验并规范化调试的动作断点：每一项写成“节点ID#动作序号”，序号要在该测试项的动作范围内。
+
+    测试项按“流程里有没有这个节点”判断（规则与调试目标一致）；返回去重后的列表，不合法直接 422。
+    """
+    if not isinstance(raw, list):
+        raise HTTPException(422, "debug.action_breakpoints 必须是动作断点列表（写成 测试节点ID#动作序号）")
+    nodes = _debug_test_nodes(definition)
+    result: list[str] = []
+    for item in raw:
+        text = str(item).strip()
+        match = _ACTION_BREAKPOINT_PATTERN.fullmatch(text)
+        node = nodes.get(match.group("node")) if match else None
+        if node is None:
+            raise HTTPException(
+                422, f"动作断点 {text} 不合法：应写成 测试节点ID#动作序号，且测试项要在流程里"
+            )
+        total = len(node.get("actions") or [])
+        if int(match.group("index")) >= total:
+            raise HTTPException(422, f"动作断点 {text} 超出该测试项的动作数量（共 {total} 个，序号从 0 起）")
+        if text not in result:
+            result.append(text)
+    return result
 
 
 def _validate_sn(sn: str) -> str:
@@ -808,11 +882,13 @@ def _flow_resource_conflict(definition: dict[str, Any]) -> str:
     return ""
 
 
-def _run(run_id: str) -> dict[str, Any]:
+def _run(run_id: str, debug_actions: bool = False) -> dict[str, Any]:
     """组装运行详情：运行状态 + 逐项结果 + 控制流轨迹 + 烧录记录 + 关联报告，供前端轮询。
 
     执行中每 450ms 轮询一次，只取输出用得到的列——脚本快照（大流程可达几十 KB）不在其中，
     不让它跟着每一次轮询从库里拖出来。
+    debug_actions 为真时调试状态带上当前测试项的动作列表（流程定义内容）：只有流程编排权限的
+    调用方才传 True，单步调试面板据此逐动作显示。
     """
     row = database.one(
         "SELECT id, sn, product_model, script_id, script_version, station, operator, status, current_item, "
@@ -845,7 +921,9 @@ def _run(run_id: str) -> dict[str, Any]:
         "report_no": report["report_no"] if report else None,
         "mes_status": report["mes_status"] if report else None,
         "debug_run": bool(row["debug"]),
-        "debug": executor.debug_state(run_id),
+        # 终止已受理、还没落库收尾（「停止测试」点过、当前动作还没返回）：前端据此显示“正在停止”
+        "aborting": executor.is_aborting(run_id),
+        "debug": executor.debug_state(run_id, include_actions=debug_actions),
         # 待处理的人工交互（confirm/input 动作弹窗）：前端轮询到非空列表就弹窗等员工操作
         "interactions": executor.interaction_states(run_id),
         "items": [
@@ -1164,6 +1242,51 @@ def download_import_template() -> Response:
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers=attachment_headers("测试流程导入模板.xlsx", "flow-table-template.xlsx"),
     )
+
+
+def _excel_download(data: bytes, filename: str, fallback: str) -> Response:
+    """返回 .xlsx 附件响应：中文文件名走 RFC 5987，同时带 ASCII 兜底文件名。"""
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=attachment_headers(filename, fallback),
+    )
+
+
+def _safe_download_stem(name: str, default: str = "flow") -> str:
+    """下载文件名主体：去掉 Windows / Linux 文件名里不能出现的字符。"""
+    stem = "".join("_" if character in '\\/:*?"<>|\r\n' else character for character in str(name)).strip()
+    return stem or default
+
+
+@app.get("/api/scripts/{script_id}/export-table")
+def export_flow_table_by_id(script_id: int) -> Response:
+    """把已保存的 v1 步骤式流程导出成 Excel（详细表格格式），可用于备份或线下编辑后再导入。"""
+    row = _get_script(script_id, enabled_only=False)
+    definition = json.loads(row["definition_json"])
+    try:
+        data = export_workbook(definition)
+    except FlowTableError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    stem = _safe_download_stem(definition.get("name") or row["name"], f"flow-{script_id}")
+    return _excel_download(data, f"{stem}-v{row['version']}.xlsx", f"flow-{script_id}-v{row['version']}.xlsx")
+
+
+@app.post("/api/scripts/export-table")
+def export_flow_table_draft(payload: ScriptPayload) -> Response:
+    """把当前编辑器里的 v1 步骤式流程（含未保存修改）导出成 Excel，不落库。"""
+    if int((payload.definition or {}).get("schema_version") or 1) != 1:
+        raise HTTPException(422, "只有步骤式（v1）流程支持导出 Excel；控制流（v2）请使用 JSON 导出")
+    try:
+        definition = compile_script(payload.definition, _comm_item_types(), _comm_item_configs())
+    except ScriptValidationError as exc:
+        raise HTTPException(422, {"message": "脚本校验失败，无法导出 Excel", "errors": exc.errors}) from exc
+    try:
+        data = export_workbook(definition)
+    except FlowTableError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    stem = _safe_download_stem(definition.get("name"), "flow")
+    return _excel_download(data, f"{stem}.xlsx", "flow-table.xlsx")
 
 
 @app.post("/api/scripts/import-table")
@@ -1593,7 +1716,7 @@ def test_signals(name: str, payload: SignalTestPayload) -> dict[str, Any]:
 # ---- Carvera 手动控制与设备文件（管理员）：显式连接/断开，连接常驻复用，断开即释放串口 ----
 
 _manual_lock = threading.Lock()
-_manual_session: dict[str, Any] = {"protocol": None, "config": None, "connected_at": None}
+_manual_session: dict[str, Any] = {"protocol": None, "session": None, "config": None, "connected_at": None}
 #: 手动控制在资源占用登记里的名字
 MANUAL_OWNER = "manual"
 
@@ -1617,10 +1740,21 @@ def _release_protocol(protocol: Any) -> None:
         pass
 
 
+def _manual_session_obj() -> ManualCarveraSession | None:
+    """当前活着的手动会话管理器（未连接 / 已释放 / 与 protocol 字段不匹配时返回 None）。调用方需持有 _manual_lock。"""
+    session = _manual_session.get("session")
+    protocol = _manual_session.get("protocol")
+    if session is None or protocol is None or session.protocol is not protocol:
+        return None
+    if session._closed or getattr(protocol, "_released", False) or not protocol.connected:
+        return None
+    return session
+
+
 def _connection_snapshot() -> dict[str, Any]:
     """当前手动控制连接的状态快照（调用方需持有 _manual_lock）。"""
     protocol = _manual_session["protocol"]
-    if protocol is None:
+    if protocol is None or getattr(protocol, "_released", False):
         return {"connected": False}
     config = _manual_session["config"] or {}
     return {
@@ -1704,19 +1838,29 @@ def manual_carvera_connect(payload: ManualConnectPayload) -> dict[str, Any]:
         if conflict:
             raise HTTPException(409, f"无法连接：{conflict}")
         previous = _manual_session["protocol"]
-        _manual_session.update(protocol=None, config=None, connected_at=None)
-        _release_protocol(previous)
+        previous_session = _manual_session.get("session")
+        _manual_session.update(protocol=None, session=None, config=None, connected_at=None)
+        if previous_session is not None and previous_session.protocol is previous:
+            previous_session.close()
+        else:
+            _release_protocol(previous)
         RESOURCES.release(MANUAL_OWNER)
         protocol = None
+        session = None
         try:
             protocol = create_protocol("carvera", config)
-            protocol.test_connection()
-            status = protocol.execute("status", {})  # 结构化状态：用于连接提示和面板首屏
+            # Makera Studio 式初始化：初始 ?（5s 窗口）→ 下载 /sd/config.txt 解析软限位 → 拉 model/version/sn 等身份
+            session = ManualCarveraSession(protocol, config)
+            status = session.initialize()
+            session.start()
         except (ProtocolError, KeyError, ValueError, OSError) as exc:
-            _release_protocol(protocol)  # 连不上就不能留着占串口
+            if session is not None:
+                session.close()  # 连不上就不能留着占串口或留后台轮询线程
+            else:
+                _release_protocol(protocol)
             raise HTTPException(422, f"连接失败：{exc}") from exc
         RESOURCES.bind(MANUAL_OWNER, "手动控制", [resource_key("carvera", config)])
-        _manual_session.update(protocol=protocol, config=config, connected_at=utc_now())
+        _manual_session.update(protocol=protocol, session=session, config=config, connected_at=utc_now())
         state = _connection_snapshot()
     return {
         "ok": True,
@@ -1730,10 +1874,14 @@ def manual_carvera_connect(payload: ManualConnectPayload) -> dict[str, Any]:
 def manual_carvera_disconnect() -> dict[str, Any]:
     """断开手动控制连接：立即释放串口/TCP 连接，之后的指令需要重新点「连接」。"""
     with _manual_lock:
+        session = _manual_session.get("session")
         protocol = _manual_session["protocol"]
-        was_connected = protocol is not None
-        _manual_session.update(protocol=None, config=None, connected_at=None)
-        _release_protocol(protocol)
+        was_connected = protocol is not None and not getattr(protocol, "_released", False)
+        _manual_session.update(protocol=None, session=None, config=None, connected_at=None)
+        if session is not None and session.protocol is protocol:
+            session.close()
+        else:
+            _release_protocol(protocol)
         RESOURCES.release(MANUAL_OWNER)
         state = _connection_snapshot()
     return {"message": "已断开连接，串口已释放" if was_connected else "当前没有连接", "connection": state}
@@ -1779,7 +1927,13 @@ def manual_carvera_discover(timeout_ms: int = Query(default=3000, ge=200, le=100
 def _manual_protocol() -> Any:
     """取当前已连接的手动控制协议实例；未连接返回 None（不会自动建连）。"""
     with _manual_lock:
-        return _manual_session["protocol"]
+        session = _manual_session_obj()
+        if session is not None:
+            return session.protocol
+        protocol = _manual_session["protocol"]
+        if protocol is None or getattr(protocol, "_released", False) or not protocol.connected:
+            return None
+        return protocol
 
 
 def _device_entries(protocol: Any, path: str) -> list[dict[str, Any]]:
@@ -1797,11 +1951,18 @@ def _device_entries(protocol: Any, path: str) -> list[dict[str, Any]]:
 @app.post("/api/manual/carvera/execute")
 def manual_carvera_execute(payload: ManualExecutePayload) -> dict[str, Any]:
     """手动控制：在已连接的会话上执行设备操作；未连接时拒绝（不会悄悄建连占住串口）。"""
-    protocol = _manual_protocol()
-    if protocol is None:
-        raise HTTPException(409, MANUAL_NOT_CONNECTED)
+    with _manual_lock:
+        session = _manual_session_obj()
+    if session is not None:
+        protocol = session.protocol
+        runner = session.execute
+    else:
+        protocol = _manual_protocol()
+        if protocol is None:
+            raise HTTPException(409, MANUAL_NOT_CONNECTED)
+        runner = protocol.execute
     try:
-        result = protocol.execute(payload.operation, payload.params)
+        result = runner(payload.operation, payload.params)
     except ProtocolError as exc:
         if str(exc) == protocol.RELEASED_MESSAGE:
             raise HTTPException(409, MANUAL_NOT_CONNECTED) from exc
@@ -1809,6 +1970,43 @@ def manual_carvera_execute(payload: ManualExecutePayload) -> dict[str, Any]:
     except (KeyError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     return {"ok": True, "operation": payload.operation, "result": result}
+
+
+class ManualPollingPayload(BaseModel):
+    """手动会话轮询开关：diagnose 轮询开关（状态 ? 轮询常驻开启）。"""
+
+    diagnose: bool | None = None
+
+
+@app.get("/api/manual/carvera/state")
+def manual_carvera_state() -> dict[str, Any]:
+    """手动会话缓存快照（纯内存读取，不占串口、不触发设备指令）：前端每 500ms 拉取一次刷新界面。"""
+    with _manual_lock:
+        session = _manual_session_obj()
+    if session is None:
+        return {"connected": False}
+    snap = session.snapshot()
+    return snap if snap.get("connected") else {"connected": False}
+
+
+@app.post("/api/manual/carvera/polling")
+def manual_carvera_polling(payload: ManualPollingPayload) -> dict[str, Any]:
+    """设置后台轮询（如离开需要诊断回读的界面时关掉 diagnose，状态 ? 仍按 500ms 继续）。"""
+    with _manual_lock:
+        session = _manual_session_obj()
+    if session is None:
+        raise HTTPException(409, MANUAL_NOT_CONNECTED)
+    return session.set_polling(payload.diagnose)
+
+
+@app.post("/api/manual/carvera/refresh")
+def manual_carvera_refresh() -> dict[str, Any]:
+    """手动「刷新」按钮：立即做一次 ? 与 diagnose 轮询（设备锁被长指令占用时安全跳过），返回最新快照。"""
+    with _manual_lock:
+        session = _manual_session_obj()
+    if session is None:
+        raise HTTPException(409, MANUAL_NOT_CONNECTED)
+    return session.refresh_now()
 
 
 class ManualFramePayload(BaseModel):
@@ -1885,9 +2083,10 @@ def carvera_device_files(path: str = Query(default="/sd/gcodes", max_length=200)
         finally:
             _release_protocol(temporary)
     base = path.rstrip("/")
+    # 目录的 name 本身带末尾 /（parse_list_entry 约定），这里保留它让目录路径与文件路径一眼可辨
     return {
         "path": path,
-        "entries": [{**entry, "path": f"{base}/{entry['name'].rstrip('/')}"} for entry in entries],
+        "entries": [{**entry, "path": f"{base}/{entry['name']}"} for entry in entries],
     }
 
 
@@ -1942,16 +2141,26 @@ def list_firmware() -> list[dict[str, Any]]:
         raise HTTPException(409, f"{exc}；请修复或移除固件仓目录下的 firmware.json 后重试") from exc
 
 
+def _check_firmware_component(component: str) -> str:
+    """登记固件前的部件校验：非空时必须是本机部件名单（settings，固件管理页可维护）之一。"""
+    component = str(component or "").strip()
+    if component and component not in database.firmware_components():
+        allowed = " / ".join(database.firmware_components())
+        raise HTTPException(422, f"固件部件应为 {allowed} 之一，收到：{component}")
+    return component
+
+
 @app.post("/api/firmware", status_code=201)
 def register_firmware_api(payload: FirmwareRegisterPayload) -> dict[str, Any]:
     """按工作站本地路径登记固件入仓（同名固件登记为版本历史里的一条）。"""
+    component = _check_firmware_component(payload.component)
     try:
         return register_firmware(
             payload.source,
             payload.version,
             payload.product_model,
             payload.description,
-            payload.component,
+            component,
             payload.set_active,
         )
     except FlashError as exc:
@@ -1986,6 +2195,7 @@ async def upload_firmware_api(
         raise HTTPException(422, "固件文件名不能以点或空格结尾，请先重命名再上传")
     if filename.split(".", 1)[0].upper() in WINDOWS_RESERVED_FILE_NAMES:
         raise HTTPException(422, "固件文件名不能用 Windows 保留设备名（CON、NUL、COM1…），请先重命名再上传")
+    _check_firmware_component(component)
     data = await request.body()
     if not data:
         raise HTTPException(422, "固件文件内容为空")
@@ -2156,6 +2366,87 @@ def delete_firmware_api(name: str) -> dict[str, Any]:
     return {"ok": True, "message": message, "firmware": removed[-1], "removed": removed}
 
 
+#: 「通用」是部件为空的展示口径，不是名单里的一项：不许建也不许删
+RESERVED_FIRMWARE_COMPONENT = "通用"
+
+
+def _firmware_component_list() -> list[str]:
+    components = database.firmware_components()
+    if not components:
+        raise HTTPException(409, "固件部件名单为空，请先在固件管理页添加部件")
+    return components
+
+
+def _locate_firmware_component(name: str) -> tuple[list[str], int]:
+    """按名字定位部件在名单里的下标；不存在返回 404。名字前后空格不参与匹配（与登记口径一致）。"""
+    components = _firmware_component_list()
+    index = next((i for i, item in enumerate(components) if item == name.strip()), -1)
+    if index < 0:
+        raise HTTPException(404, f"固件部件不存在：{name}")
+    return components, index
+
+
+@app.get("/api/firmware/components")
+def list_firmware_components() -> dict[str, Any]:
+    """固件部件名单与各部件的引用数（固件管理页「部件管理」与各处部件下拉的数据源）。"""
+    components = database.firmware_components()
+    usage = count_component_usage()
+    return {"components": components, "usage": {name: usage.get(name, 0) for name in components}}
+
+
+@app.post("/api/firmware/components", status_code=201)
+def add_firmware_component(payload: FirmwareComponentPayload) -> dict[str, Any]:
+    """新增固件部件：追加到名单末尾，新部件立即出现在登记与筛选的下拉里。"""
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(422, "固件部件名不能为空")
+    if name == RESERVED_FIRMWARE_COMPONENT:
+        raise HTTPException(422, f"「{RESERVED_FIRMWARE_COMPONENT}」是未指定部件的展示口径，不能作为部件名")
+    components = database.firmware_components()
+    if name in components:
+        raise HTTPException(409, f"固件部件已存在：{name}")
+    database.save_setting("firmware_components", [*components, name])
+    return {"ok": True, "message": f"固件部件已添加：{name}", "components": [*components, name]}
+
+
+@app.put("/api/firmware/components/{name}")
+def rename_firmware_component(name: str, payload: FirmwareComponentRenamePayload) -> dict[str, Any]:
+    """固件部件改名：名单里的名字更新，固件仓里引用该部件的版本条目一并跟着改。"""
+    if name.strip() == RESERVED_FIRMWARE_COMPONENT:
+        raise HTTPException(404, f"固件部件不存在：{name}")
+    components, index = _locate_firmware_component(name)
+    new_name = payload.name.strip()
+    if not new_name:
+        raise HTTPException(422, "固件部件名不能为空")
+    if new_name == RESERVED_FIRMWARE_COMPONENT:
+        raise HTTPException(422, f"「{RESERVED_FIRMWARE_COMPONENT}」是未指定部件的展示口径，不能作为部件名")
+    if new_name == components[index]:
+        return {"ok": True, "message": "部件名未变化", "components": components}
+    if new_name in components:
+        raise HTTPException(409, f"固件部件已存在：{new_name}")
+    changed = rename_component_entries(components[index], new_name)
+    components[index] = new_name
+    database.save_setting("firmware_components", components)
+    detail = f"，{changed} 个固件版本已同步更新" if changed else "（暂无固件使用该部件）"
+    return {"ok": True, "message": f"部件 {name} 已改名为 {new_name}{detail}", "components": components}
+
+
+@app.delete("/api/firmware/components/{name}")
+def delete_firmware_component(name: str) -> dict[str, Any]:
+    """删除固件部件：仍有固件版本登记在该部件下时拒绝（409），先改这些固件的部件或删除固件。"""
+    components, index = _locate_firmware_component(name)
+    target = components[index]
+    usage = count_component_usage().get(target, 0)
+    if usage:
+        raise HTTPException(
+            409,
+            f"固件部件 {target} 正被 {usage} 个固件版本使用，请先在固件仓里修改这些固件的部件（或删除固件）再删除部件",
+        )
+    components.pop(index)
+    database.save_setting("firmware_components", components)
+    return {"ok": True, "message": f"固件部件已删除：{target}", "components": components}
+
+
 @app.get("/api/flashers")
 def get_flashers() -> list[dict[str, Any]]:
     """烧录后端目录（名称、描述、驱动可用性）。"""
@@ -2247,6 +2538,30 @@ def list_serial_ports() -> list[dict[str, Any]]:
         {"device": port.device, "description": port.description or "", "hwid": port.hwid or ""}
         for port in list_ports.comports()
     ]
+
+
+@app.get("/api/flash-bench")
+def get_flash_bench_state() -> dict[str, Any]:
+    """读取烧录台上次保存的工位、参数与工位绑定的任务 ID（程序重启/浏览器存储被清后仍可恢复）。"""
+    stored = database.setting("flash_bench_state", None)
+    if isinstance(stored, dict) and isinstance(stored.get("rows"), list):
+        state = dict(stored)
+        if not isinstance(state.get("row_job_ids"), list):
+            state["row_job_ids"] = []  # 旧版状态没有这个字段：按没有绑定任务处理
+        return state
+    return {"rows": [], "row_job_ids": []}
+
+
+@app.put("/api/flash-bench")
+def save_flash_bench_state(payload: FlashBenchStatePayload) -> dict[str, Any]:
+    """保存烧录台已选工位、每行已保存参数与工位绑定任务（单终端共享一份，随程序重启保留）。"""
+    rows = [entry.model_dump() for entry in payload.rows]
+    row_job_ids = list(payload.row_job_ids)
+    if len(json_dumps({"rows": rows, "row_job_ids": row_job_ids}).encode("utf-8")) > 64 * 1024:
+        raise HTTPException(422, "烧录台状态过大（每行参数合计不能超过 64KB）")
+    state = {"rows": rows, "row_job_ids": row_job_ids, "updated_at": utc_now()}
+    database.save_setting("flash_bench_state", state)
+    return state
 
 
 @app.post("/api/flash-jobs", status_code=201)
@@ -2788,6 +3103,8 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     debug_breakpoints: list[str] | None = None
     debug_mode = "breakpoint"
     debug_target: str | None = None
+    debug_step_unit = "item"
+    debug_action_breakpoints: list[str] = []
     if payload.debug is not None:
         # 单步调试：需流程编排功能。v1 步骤式与 v2 控制流都支持；调试运行不生成报告、不计复测次数。
         # 执行范围：breakpoint 从头开始按断点暂停；only 只执行 target；from 从 target 开始往后跑。
@@ -2807,6 +3124,14 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
         if not isinstance(raw_breakpoints, list):
             raise HTTPException(422, "debug.breakpoints 必须是节点 ID 列表")
         debug_breakpoints = [str(item) for item in raw_breakpoints]
+        # 单步粒度：item 按测试项（默认）；action 按动作——only/from 直接执行模式以此启动才有暂停点
+        debug_step_unit = str(payload.debug.get("step_unit") or "item")
+        if debug_step_unit not in {"item", "action"}:
+            raise HTTPException(422, "debug.step_unit 只能是 item（按测试项）/ action（按动作）")
+        raw_action_breakpoints = payload.debug.get("action_breakpoints", [])
+        if raw_action_breakpoints and debug_mode != "breakpoint":
+            raise HTTPException(422, "动作断点只在断点单步模式（debug.mode = breakpoint）下可用")
+        debug_action_breakpoints = _debug_action_breakpoints(definition, raw_action_breakpoints)
     elif request.state.user["role"] != "admin" and "production" not in request.state.user["features"]:
         # “流程编排”权限不含正式测试：只分配了流程编排的账号不能消耗 SN、生成正式报告、占工位
         raise HTTPException(403, "正式测试需要生产测试功能权限")
@@ -2906,7 +3231,8 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                 )
             connection.execute(
                 "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
-                "station, operator, status, debug, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?)",
+                "station, operator, status, debug, ask_on_fail, started_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?)",
                 (
                     run_id,
                     sn,
@@ -2917,6 +3243,7 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                     station,
                     operator,
                     1 if debug_run else 0,
+                    1 if (payload.ask_on_fail and not debug_run) else 0,
                     started_at,
                 ),
             )
@@ -2942,10 +3269,14 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
         RESOURCES.release(owner)
         raise
     if debug_breakpoints is not None:
-        # 先注册调试会话再提交执行：断点模式起步即暂停；only/from 直接按执行范围执行
-        executor.start_debug(run_id, debug_breakpoints, debug_mode, debug_target)
+        # 先注册调试会话再提交执行：断点模式（以及按动作粒度启动的直接执行模式）起步即暂停；
+        # 其余 only/from 直接按执行范围执行
+        executor.start_debug(
+            run_id, debug_breakpoints, debug_mode, debug_target,
+            step_unit=debug_step_unit, action_breakpoints=debug_action_breakpoints,
+        )
     executor.submit(run_id)
-    return _run(run_id)
+    return _run(run_id, debug_actions=debug_run)
 
 
 @app.get("/api/test-runs/active")
@@ -2971,41 +3302,64 @@ def active_debug_run() -> dict[str, Any] | None:
     row = database.one(
         "SELECT id FROM test_runs WHERE status = 'RUNNING' AND debug = 1 ORDER BY started_at DESC LIMIT 1"
     )
-    return _run(row["id"]) if row else None
+    return _run(row["id"], debug_actions=True) if row else None
 
 
 @app.get("/api/test-runs/{run_id}")
-def get_run(run_id: str) -> dict[str, Any]:
-    """运行详情（状态 + 逐项结果 + 控制流 + 烧录记录），前端执行中每 450ms 轮询一次。"""
-    return _run(run_id)
+def get_run(run_id: str, request: Request) -> dict[str, Any]:
+    """运行详情（状态 + 逐项结果 + 控制流 + 烧录记录），前端执行中每 450ms 轮询一次。
+
+    调试运行的动作列表（流程定义内容）只带给有流程编排权限的调用方。
+    """
+    return _run(run_id, debug_actions="scripts" in request.state.user["features"])
 
 
 class DebugCommandPayload(BaseModel):
-    """单步调试指令请求体：continue 继续 / step 下一测试项 / stop 中止。"""
-    command: str = Field(pattern="^(continue|step|stop)$")
+    """单步调试指令请求体：continue 继续 / step 执行下一测试项 / step_action 执行下一动作 / stop 中止。"""
+    command: str = Field(pattern="^(continue|step|step_action|stop)$")
 
 
 @app.post("/api/test-runs/{run_id}/debug")
 def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Request) -> dict[str, Any]:
-    """单步调试控制：continue 继续到下一断点 / step 执行下一测试项 / stop 中止调试。
+    """单步调试控制：continue 继续到下一断点 / step 执行下一测试项 / step_action 执行下一动作 / stop 中止调试。
 
     需要流程编排功能：只有生产测试权限的操作工不能控制别人正在进行的调试会话。
-    continue/step 只在暂停中受理；stop 运行中随时受理（立即生效，不等当前测试项跑完）。
+    step / step_action 只在暂停中受理；stop 运行中随时受理（立即生效，不等当前测试项跑完）。
     不受理的场景：不是调试运行、运行已结束、已中止过或命令交接中。
     """
     if "scripts" not in request.state.user["features"]:
         raise HTTPException(403, "单步调试需要流程编排功能权限")
     if not executor.debug_command(run_id, payload.command):
         raise HTTPException(409, "该调试运行当前不受理命令（已结束、已中止或命令交接中）")
+    return _run(run_id, debug_actions=True)
+
+
+@app.post("/api/test-runs/{run_id}/stop")
+def stop_test_run(run_id: str) -> dict[str, Any]:
+    """操作员手动停止一次执行中的测试（生产执行台「停止测试」按钮）。
+
+    与人工弹窗上的「终止测试」同一套终止机制：置粘性终止标记并唤醒待处理弹窗，正在执行的
+    设备动作返回（或超时）后运行按“人为终止”落库，整体判 FAIL 并照常生成报告。
+    权限沿用 /api/test-runs 通配规则（生产测试或流程编排功能即可）：谁在盯这台测试，谁就该能停。
+    """
+    row = database.one("SELECT status, debug FROM test_runs WHERE id = ?", (run_id,))
+    if row is None:
+        raise HTTPException(404, "测试运行记录不存在")
+    if row["debug"]:
+        # 调试运行有自己的中止入口：暂停中直接置终止标记不会生效（等的是命令事件），误导操作员
+        raise HTTPException(409, "单步调试请在流程编排页里中止")
+    if row["status"] != "RUNNING" or not executor.terminate_run(run_id):
+        raise HTTPException(409, "该测试已结束，无需停止")
     return _run(run_id)
 
 
 class InteractionPayload(BaseModel):
     """人工交互受理请求体：confirm 确认继续 / input 提交输入值 / camera_view 看完摄像头画面确认 /
-    retry 重新测试此测试项（当前尝试按失败收场并从头重跑）/ abort 终止测试。"""
+    retry 重新测试此测试项（当前尝试按失败收场并从头重跑）/ abort 终止测试 /
+    retry_ask 失败重测弹窗里选择重测 / skip 不重测按失败策略 / continue 本项失败后继续后续测试。"""
 
     interaction_id: str = Field(min_length=1, max_length=128)
-    action: str = Field(pattern="^(confirm|input|camera_view|abort|retry|skip|retry_ask)$")
+    action: str = Field(pattern="^(confirm|input|camera_view|abort|retry|skip|retry_ask|continue)$")
     # input 时为员工输入的数值（整数保持整数：填 5 下发就是 5，不是 5.0）；confirm/abort 不带。
     # 严格类型：只认 JSON 数字，文本 "12.5" 这类不替员工猜着转换
     value: StrictInt | StrictFloat | None = None
@@ -3013,7 +3367,8 @@ class InteractionPayload(BaseModel):
 
 @app.post("/api/test-runs/{run_id}/interaction")
 def respond_interaction(run_id: str, payload: InteractionPayload) -> dict[str, Any]:
-    """受理员工在人工确认/输入弹窗上的操作：confirm 确认继续 / input 提交数值 / retry 重测此项 / abort 终止测试。
+    """受理员工在人工确认/输入弹窗上的操作：confirm 确认继续 / input 提交数值 / retry 重测此项 /
+    skip 不重测按失败策略 / continue 失败后继续后续测试 / abort 终止测试。
 
     权限沿用 /api/test-runs 通配规则（生产测试或流程编排功能即可）：弹窗等谁，谁就该能确认。
     运行不存在返回 404；交互不存在/已处理/命令尚未执行返回 409，输入值越界返回 422（前端拦截后可改了重提）。
