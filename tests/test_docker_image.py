@@ -201,7 +201,10 @@ def _serve(status: int, tls: ssl.SSLContext | None = None) -> tuple[ThreadingHTT
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     if tls is not None:
-        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        # 握手放到各连接工作线程里做（do_handshake_on_connect=False），避免健康检查先发的明文 HTTP 探测
+        # 在 serve_forever 的 accept 里阻塞握手、拖慢随后的 HTTPS 回退；明文探测导致的握手报错静默忽略
+        server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        server.handle_error = lambda _request, _addr: None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, seen
 
@@ -276,6 +279,8 @@ def test_healthcheck_falls_back_to_https(healthcheck: ModuleType, monkeypatch: p
     """程序自带 HTTPS 时同一个端口说的是 TLS：按 HTTP 连不上要再按 HTTPS 试，而不是直接判成不健康。"""
     server, seen = _serve(200, tls=_self_signed(tmp_path))
     try:
+        # 测试本机 TLS 服务给足超时预算（Windows CI 高负载下回环握手偶发超过生产 healthcheck 的 2s）
+        monkeypatch.setattr(healthcheck, "_TIMEOUT_SECONDS", 10)
         monkeypatch.setenv("TESTSYSTEM_PORT", str(server.server_address[1]))
         assert healthcheck.main() == 0
         assert "/api/health" in seen
