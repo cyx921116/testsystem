@@ -282,9 +282,12 @@ def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch) -> N
     client, database = atc_sim_client
     import sqlite3
     real_db = sqlite3.connect(str(ROOT / "src" / "data" / "testsystem.db"))
-    raw = real_db.execute("SELECT definition_json FROM scripts WHERE id = 17").fetchone()[0]
+    row = real_db.execute("SELECT definition_json FROM scripts WHERE id = 17").fetchone()
     real_db.close()
-    patched = atc.patch_atc_flow(json.loads(raw))
+    if row is None:
+        # 本机运行库按裁决不入 CI：检出的旧快照里还没有脚本 17（ATC 流程只在本机库），跳过
+        pytest.skip("本机运行库没有脚本 17（ATC 初测流程只在本机库，运行时数据不入 CI）")
+    patched = atc.patch_atc_flow(json.loads(row[0]))
     run_ids = {
         "mk1_fw_upgrade", "mk1_signal_cover", "mk1_signal_probe", "mk1_signal_calib", "mk1_signal_estop",
         "mk2_wp_wireless_signal", "mk2_ext_in", "mk2_wp_pair", "mk2_led_check", "mk2_led_fatigue",
