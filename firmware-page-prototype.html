@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="zh-CN" class="hub-console">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>原型 · 固件仓库（上传区重排）</title>
+<style>
+/* ===== 设计令牌：与 hub.css 一致 ===== */
+:root {
+  --bg: #03060e; --surface: #070d1a; --surface-2: #0b1426; --surface-3: #111d36;
+  --surface-glass: rgba(6, 11, 22, .82);
+  --border: rgba(84, 132, 214, .17); --border-strong: rgba(96, 156, 255, .38);
+  --text: #e8f1ff; --text-2: #aebfda; --text-3: #8397b6; --text-4: #5a6b8f;
+  --input-bg: rgba(2, 6, 16, .55);
+  --primary: #22d3ee; --primary-strong: #7defff; --primary-soft: rgba(34, 211, 238, .12);
+  --primary-border: rgba(34, 211, 238, .45); --on-primary: #032229;
+  --grad-primary: linear-gradient(180deg, #4ee9f5, #14b8d4);
+  --link: #8ecbff; --link-soft: rgba(142, 203, 255, .12);
+  --pass: #34d399; --pass-soft: rgba(52, 211, 153, .13);
+  --fail: #fb7185; --fail-soft: rgba(251, 113, 133, .13);
+  --warning: #fbbf24; --warning-soft: rgba(251, 191, 36, .13);
+  --pending: #8397b6; --pending-soft: rgba(131, 151, 182, .16);
+  --radius: 6px; --radius-lg: 8px;
+  --glow-primary: 0 0 0 3px rgba(34, 211, 238, .22);
+  --panel-bg: linear-gradient(180deg, rgba(13, 23, 44, .78), rgba(6, 11, 22, .92));
+  --sidebar-w: 216px; --topbar-h: 54px;
+  --font-sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html.hub-console body {
+  margin: 0; color: var(--text); font: 13.5px/1.55 var(--font-sans);
+  background:
+    radial-gradient(1100px 520px at 8% -12%, rgba(34, 211, 238, .08), transparent 62%),
+    radial-gradient(900px 480px at 96% 0%, rgba(59, 130, 246, .11), transparent 60%),
+    radial-gradient(700px 500px at 50% 110%, rgba(139, 92, 246, .06), transparent 60%),
+    var(--bg);
+  background-attachment: fixed;
+}
+.num, .mono { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--font-mono); }
+svg { width: 15px; height: 15px; flex: none; }
+
+/* ===== 骨架：侧栏 + 顶栏 + 内容 ===== */
+.app { display: flex; min-height: 100vh; }
+.sidebar {
+  width: var(--sidebar-w); flex: none; display: flex; flex-direction: column;
+  background: var(--surface-glass); border-right: 1px solid var(--border);
+  padding: 12px 10px; position: sticky; top: 0; height: 100vh; overflow: auto;
+}
+.brand { display: flex; align-items: center; gap: 10px; padding: 6px 10px 16px; }
+.brand .logo { width: 30px; height: 30px; border-radius: 50%; border: 2.4px solid var(--primary); position: relative; }
+.brand .logo::before { content: ""; position: absolute; top: -4px; left: 50%; width: 7px; height: 7px; transform: translateX(-50%); border-radius: 50%; background: #7defff; }
+.brand b { font-size: 17px; letter-spacing: .14em; }
+.brand small { display: block; color: var(--text-3); font-size: 9.5px; letter-spacing: .18em; }
+.nav-group { color: var(--text-3); font-size: 10.5px; letter-spacing: .18em; padding: 12px 12px 6px; }
+.nav-item {
+  display: flex; align-items: center; gap: 9px; padding: 8px 12px; margin: 1px 0;
+  border-radius: 6px; color: var(--text-2); font-size: 13px; cursor: default; white-space: nowrap;
+}
+.nav-item:hover { background: var(--surface-2); color: var(--text); }
+.nav-item.active { background: var(--primary-soft); color: var(--primary-strong); font-weight: 600; box-shadow: inset 0 0 0 1px var(--primary-border); }
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.topbar {
+  height: var(--topbar-h); flex: none; display: flex; align-items: center; gap: 16px;
+  padding: 0 22px; border-bottom: 1px solid var(--border); background: var(--surface-glass);
+  position: sticky; top: 0; z-index: 5;
+}
+.topbar h1 { font-size: 16.5px; font-weight: 600; margin: 0; letter-spacing: .03em; }
+.topbar .sub { color: var(--text-3); font-size: 12px; }
+.topbar .right { margin-left: auto; display: flex; align-items: center; gap: 12px; color: var(--text-3); font-size: 12.5px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border: 1px solid var(--primary-border); border-radius: 999px; color: var(--primary-strong); background: var(--primary-soft); font-size: 12px; font-weight: 600; }
+.console-page { flex: 1; width: 100%; max-width: 1920px; padding: 18px 22px 36px; }
+
+/* ===== 通用控件（与 main.css 同款） ===== */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 34px; padding: 0 14px; border: 1px solid transparent; border-radius: var(--radius); font-size: 13px; font-weight: 600; white-space: nowrap; cursor: pointer; font-family: inherit; transition: filter .12s, background .12s, border-color .12s; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn-primary { background: var(--grad-primary); color: var(--on-primary); border: none; }
+.btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+.btn-secondary { background: var(--surface-2); border-color: var(--border-strong); color: var(--text); }
+.btn-secondary:hover:not(:disabled) { border-color: var(--text-3); background: var(--surface-3); }
+.btn-small { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 6px; }
+.input { width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font-size: 13.5px; outline: none; font-family: inherit; transition: border-color .12s, box-shadow .12s; }
+.input:hover:not(:disabled) { border-color: var(--text-4); }
+.input:focus { border-color: var(--primary); box-shadow: var(--glow-primary); }
+select.input { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--text-3) 50%), linear-gradient(135deg, var(--text-3) 50%, transparent 50%); background-position: calc(100% - 15px) 15px, calc(100% - 10px) 15px; background-size: 5px 5px; background-repeat: no-repeat; }
+.field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.field > span { color: var(--text-2); font-size: 12.5px; font-weight: 600; }
+.field > small { color: var(--text-3); font-size: 11px; line-height: 1.5; }
+.badge { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.badge-pass { background: var(--pass-soft); color: var(--pass); }
+.badge-pending { background: var(--pending-soft); color: var(--pending); }
+.text-button { color: var(--link); font-size: 13px; padding: 2px 4px; border-radius: 4px; background: none; border: none; cursor: pointer; font-family: inherit; }
+.text-button:hover { background: var(--link-soft); text-decoration: underline; }
+.text-button.danger { color: var(--fail); }
+.text-button.danger:hover { background: var(--fail-soft); }
+
+/* ===== 页头 ===== */
+.page-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 14px; }
+.page-toolbar h2 { font-size: 20px; font-weight: 600; letter-spacing: .04em; margin: 0; }
+.stat-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; color: var(--text-3); font-size: 12.5px; }
+.stat-meta b { color: var(--text); font-weight: 600; }
+.toolbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.toolbar-actions .input { width: 240px; height: 30px; font-size: 12.5px; }
+.panel-note { color: var(--text-3); font-size: 11.5px; }
+
+/* ===== 数据面板：细线描边 + 四角括号 ===== */
+.grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 12px; }
+.grid + .grid { margin-top: 12px; }
+.span-12 { grid-column: span 12; }
+.panel { position: relative; display: flex; flex-direction: column; background: var(--panel-bg); border: 1px solid var(--border); border-radius: var(--radius); }
+.corner { position: absolute; width: 9px; height: 9px; border: 1px solid var(--primary); opacity: .6; pointer-events: none; }
+.corner.tl { top: -1px; left: -1px; border-right: 0; border-bottom: 0; }
+.corner.tr { top: -1px; right: -1px; border-left: 0; border-bottom: 0; }
+.corner.bl { bottom: -1px; left: -1px; border-right: 0; border-top: 0; }
+.corner.br { bottom: -1px; right: -1px; border-left: 0; border-top: 0; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 10px; min-height: 44px; padding: 9px 14px; border-bottom: 1px solid var(--border); flex: none; }
+.panel-eyebrow { display: block; color: var(--primary); opacity: .7; font-size: 10px; font-weight: 600; letter-spacing: .16em; }
+.panel-head h3 { font-size: 14px; font-weight: 600; margin: 0; }
+.panel-tools { color: var(--text-3); font-size: 12px; }
+.panel-body { padding: 12px 14px; }
+
+/* ===== ★ 上传区（新布局）：文件行 → 信息行 → 发布行 ===== */
+.release { display: flex; flex-direction: column; gap: 14px; }
+
+/* ① 文件行：整行投放目标 */
+.file-drop {
+  display: flex; align-items: center; gap: 12px; padding: 11px 14px;
+  border: 1px dashed var(--border-strong); border-radius: var(--radius-lg);
+  background: rgba(2, 6, 16, .35); cursor: pointer; transition: border-color .12s, background .12s;
+}
+.file-drop:hover, .file-drop.drag { border-color: var(--primary); background: var(--primary-soft); }
+.file-drop .icon-wrap { display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 8px; background: var(--surface-3); color: var(--primary); }
+.file-drop .file-main { min-width: 0; flex: 1; }
+.file-drop .file-title { font-size: 13px; font-weight: 600; }
+.file-drop .file-title.empty { color: var(--text-3); font-weight: 400; }
+.file-drop .file-sub { color: var(--text-3); font-size: 11.5px; }
+.file-drop .pick-btn { flex: none; }
+.file-native { display: none; }
+
+/* 同名提示条 */
+.warn-strip { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border: 1px solid rgba(251, 191, 36, .3); border-radius: var(--radius); background: var(--warning-soft); color: var(--warning); font-size: 12px; }
+.warn-strip[hidden] { display: none; }
+
+/* ② 信息行：等高对齐的 4 列 */
+.meta-grid { display: grid; grid-template-columns: minmax(140px, 180px) minmax(170px, 1fr) minmax(170px, 1fr) minmax(220px, 1.6fr); gap: 12px 14px; }
+@media (max-width: 1100px) { .meta-grid { grid-template-columns: 1fr 1fr; } }
+
+/* ③ 发布行：左边发布方式卡片，右边动作 */
+.publish-row { display: flex; align-items: stretch; justify-content: space-between; flex-wrap: wrap; gap: 12px 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.mode-cards { display: flex; gap: 10px; flex-wrap: wrap; }
+.mode-card {
+  position: relative; display: flex; gap: 9px; align-items: flex-start; width: 252px;
+  padding: 9px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
+  background: rgba(2, 6, 16, .35); cursor: pointer; transition: border-color .12s, background .12s;
+}
+.mode-card:hover { border-color: var(--text-4); }
+.mode-card input { position: absolute; opacity: 0; pointer-events: none; }
+.mode-card .radio { width: 14px; height: 14px; margin-top: 2.5px; border-radius: 50%; border: 1.5px solid var(--text-3); flex: none; position: relative; }
+.mode-card.on { border-color: var(--primary-border); background: var(--primary-soft); }
+.mode-card.on .radio { border-color: var(--primary); }
+.mode-card.on .radio::after { content: ""; position: absolute; inset: 2.5px; border-radius: 50%; background: var(--primary); }
+.mode-card b { display: block; font-size: 12.5px; font-weight: 600; }
+.mode-card small { display: block; color: var(--text-3); font-size: 11px; line-height: 1.45; }
+.mode-card.on b { color: var(--primary-strong); }
+.release-action { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.release-action .hint { color: var(--text-3); font-size: 11.5px; max-width: 260px; }
+.progress { width: 220px; height: 4px; border-radius: 999px; background: var(--surface-3); overflow: hidden; display: none; }
+.progress i { display: block; height: 100%; width: 64%; background: var(--grad-primary); }
+
+/* ===== 清单表格 ===== */
+.table-wrap { margin: -12px -14px; }
+.data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.data-table th { padding: 9px 14px; background: var(--surface-2); border-bottom: 1px solid var(--border); color: var(--text-3); font-size: 12px; font-weight: 600; text-align: left; white-space: nowrap; }
+.data-table td { padding: 9px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.data-table tbody tr:last-child td { border-bottom: none; }
+.data-table tbody tr:hover td { background: rgba(34, 211, 238, .04); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.cell-main { display: block; }
+.cell-sub { display: block; color: var(--text-3); font-size: 11.5px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge-current { margin-left: 6px; font-size: 10.5px; }
+td.actions { white-space: nowrap; }
+.sha { font-family: var(--font-mono); font-size: 12px; }
+tr.history td { opacity: .82; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- 侧栏：只做上下文，不可点 -->
+  <aside class="sidebar">
+    <div class="brand"><span class="logo"></span><div><b>PILOT</b><small>TEST DATA CLOUD</small></div></div>
+    <div class="nav-group">数 据</div>
+    <div class="nav-item">▦ 生产看板</div>
+    <div class="nav-item">🕒 老化统计</div>
+    <div class="nav-item">⚡ 烧录统计</div>
+    <div class="nav-item">≡ 测试项分析</div>
+    <div class="nav-item">📊 工站效率</div>
+    <div class="nav-item">📜 操作日志</div>
+    <div class="nav-item">🔍 SN 追溯</div>
+    <div class="nav-group">工 程</div>
+    <div class="nav-item"> 流程编排</div>
+    <div class="nav-item">🏭 产品与工站</div>
+    <div class="nav-item">📡 通讯项目录</div>
+    <div class="nav-item active">⚙ 固件仓库</div>
+    <div class="nav-item">🔧 维修登记</div>
+    <div class="nav-item">📋 测试报告</div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div><h1>固件仓库</h1></div>
+      <span class="sub">上传固件并释放到全部终端，查看校验与引用</span>
+      <div class="right">
+        <span>● 服务正常 2026/12/23 23:37:06</span>
+        <span class="chip">主服务端</span>
+      </div>
+    </header>
+
+    <main class="console-page">
+      <div class="page-toolbar">
+        <div class="stat-meta">
+          <span>固件 <b class="num">4</b> 份</span>
+          <span class="panel-note">上传即释放到全部终端，终端下载后校验 SHA-256</span>
+        </div>
+        <div class="toolbar-actions">
+          <input class="input" placeholder="搜索名称 / 版本 / 引用它的流程" />
+          <button class="btn btn-secondary btn-small">⟳ 刷新</button>
+        </div>
+      </div>
+
+      <!-- ===================== 上传区（重排后的样子） ===================== -->
+      <div class="grid">
+        <section class="panel span-12">
+          <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+          <header class="panel-head">
+            <div><span class="panel-eyebrow">RELEASE</span><h3>上传并释放固件</h3></div>
+            <span class="panel-tools">同名固件重新上传 = 登记新版本并设为当前，旧版本保留可回滚</span>
+          </header>
+          <div class="panel-body">
+            <form class="release" onsubmit="return false">
+
+              <!-- ① 文件行：整行投放目标 -->
+              <div class="file-drop" id="drop" onclick="document.getElementById('fileInput').click()">
+                <span class="icon-wrap">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4m0 0l-4 4m4-4l4 4"/><path d="M4 17v2a1 1 0 001 1h14a1 1 0 001-1v-2"/></svg>
+                </span>
+                <span class="file-main">
+                  <span class="file-title empty" id="fileTitle">点击选择固件文件，或把文件拖到这里</span>
+                  <span class="file-sub" id="fileSub">支持 .bin / .hex / .elf / .zip 等，单份最大 512 MB；上传后自动计算 SHA-256</span>
+                </span>
+                <button class="btn btn-secondary btn-small pick-btn" type="button">选择文件</button>
+                <input id="fileInput" class="file-native" type="file" onchange="pickFile(this)" />
+              </div>
+              <div class="warn-strip" id="warnStrip" hidden>
+                ⚠ 同名固件已在仓库里（当前 v1.2.2）：这次上传会新增版本并设为当前，旧版本保留在历史里，各终端重新下载
+              </div>
+
+              <!-- ② 信息行：等高对齐 -->
+              <div class="meta-grid">
+                <label class="field">
+                  <span>版本 <i style="color:var(--fail);font-style:normal">*</i></span>
+                  <input class="input mono" id="verInput" placeholder="如 1.2.3" value="1.2.3" />
+                </label>
+                <label class="field">
+                  <span>适用产品</span>
+                  <select class="input"><option>（通用）</option><option>MAKERA_A1S</option><option>CARVERA</option></select>
+                </label>
+                <label class="field">
+                  <span>部件</span>
+                  <select class="input"><option>（通用）</option><option>主板</option><option>探针</option></select>
+                  <small>终端按各自部件名单过滤入库</small>
+                </label>
+                <label class="field">
+                  <span>说明</span>
+                  <input class="input" placeholder="改了什么" value="修复归零抖动，优化 ATC 换刀时序" />
+                </label>
+              </div>
+
+              <!-- ③ 发布行：发布方式卡片 + 动作 -->
+              <div class="publish-row">
+                <div class="mode-cards" id="modes">
+                  <label class="mode-card on">
+                    <input type="radio" name="mode" checked onchange="pickMode(this)" />
+                    <span class="radio"></span>
+                    <span><b>上传后设为当前版本</b><small>各终端下载这一版用于烧录；历史版本随时可回滚</small></span>
+                  </label>
+                  <label class="mode-card">
+                    <input type="radio" name="mode" onchange="pickMode(this)" />
+                    <span class="radio"></span>
+                    <span><b>只进仓库，暂不发布</b><small>先存进来不动当前版本，之后在清单里「设为当前」</small></span>
+                  </label>
+                </div>
+                <div class="release-action">
+                  <span class="hint" id="actionHint">a1s-main-1.2.3.bin · 812 KB</span>
+                  <button class="btn btn-primary" type="submit">⬆ 上传并释放到全部终端</button>
+                </div>
+              </div>
+              <div class="progress" id="prog"><i></i></div>
+            </form>
+          </div>
+        </section>
+      </div>
+
+      <!-- ===================== 固件清单（示例数据） ===================== -->
+      <div class="grid">
+        <section class="panel span-12">
+          <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+          <header class="panel-head">
+            <div><span class="panel-eyebrow">FIRMWARE</span><h3>固件清单</h3></div>
+            <span class="panel-tools">4 份</span>
+          </header>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr>
+                <th>固件</th><th>版本</th><th>适用产品</th><th>部件</th><th class="num">大小</th><th>SHA-256</th><th>引用它的流程</th><th>文件</th><th>发布</th><th class="num">操作</th>
+              </tr></thead>
+              <tbody>
+                <tr>
+                  <td><span class="cell-main">a1s-main</span><span class="cell-sub">修复归零抖动，优化 ATC 换刀时序</span><span class="cell-sub">2 个版本</span></td>
+                  <td class="mono">v1.2.3<span class="badge badge-pass badge-current">当前</span></td>
+                  <td class="mono">MAKERA_A1S</td><td>主板</td>
+                  <td class="num">812 KB</td>
+                  <td><button class="text-button sha">3fa9c4e8b21d07aa…</button></td>
+                  <td><span class="cell-main">A1S 主板烧录（工位 001~004）</span></td>
+                  <td><span class="badge badge-pass">完好</span></td>
+                  <td><span class="cell-main">admin</span><span class="cell-sub mono num">12-23 21:04</span></td>
+                  <td class="actions"><button class="text-button">校验</button> <button class="text-button danger">删除固件</button></td>
+                </tr>
+                <tr class="history">
+                  <td><span class="cell-main">a1s-main</span><span class="cell-sub">首版产线固件</span></td>
+                  <td class="mono">v1.2.2</td>
+                  <td class="mono">MAKERA_A1S</td><td>主板</td>
+                  <td class="num">806 KB</td>
+                  <td><button class="text-button sha">9b1e77d0c4a2f516…</button></td>
+                  <td><span class="cell-main">—</span></td>
+                  <td><span class="badge badge-pass">完好</span></td>
+                  <td><span class="cell-main">admin</span><span class="cell-sub mono num">12-20 14:12</span></td>
+                  <td class="actions"><button class="text-button">校验</button> <button class="text-button">设为当前</button> <button class="text-button danger">删除版本</button></td>
+                </tr>
+                <tr>
+                  <td><span class="cell-main">probe-cc2530</span><span class="cell-sub">无线探针固件，配对逻辑重写</span></td>
+                  <td class="mono">v0.9.1<span class="badge badge-pass badge-current">当前</span></td>
+                  <td class="mono">（通用）</td><td>探针</td>
+                  <td class="num">231 KB</td>
+                  <td><button class="text-button sha">c07df3a81be94d02…</button></td>
+                  <td><span class="cell-main">探针配对检验</span></td>
+                  <td><span class="badge badge-pending">文件缺失</span></td>
+                  <td><span class="cell-main">chen</span><span class="cell-sub mono num">12-19 09:40</span></td>
+                  <td class="actions"><button class="text-button">校验</button> <button class="text-button danger">删除固件</button></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+
+<script>
+// 演示交互：选文件 / 发布方式切换
+function pickFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const title = document.getElementById("fileTitle");
+  title.textContent = `${file.name} · ${(file.size / 1024).toFixed(0)} KB`;
+  title.classList.remove("empty");
+  document.getElementById("actionHint").textContent = `${file.name} · ${(file.size / 1024).toFixed(0)} KB`;
+  if (file.name.startsWith("a1s-main")) document.getElementById("warnStrip").hidden = false;
+}
+function pickMode(input) {
+  document.querySelectorAll(".mode-card").forEach((card) => card.classList.toggle("on", card.contains(input)));
+}
+const drop = document.getElementById("drop");
+["dragover", "dragleave", "drop"].forEach((type) =>
+  drop.addEventListener(type, (event) => {
+    event.preventDefault();
+    drop.classList.toggle("drag", type === "dragover");
+    if (type === "drop" && event.dataTransfer.files[0]) {
+      const input = document.getElementById("fileInput");
+      input.files = event.dataTransfer.files;
+      pickFile(input);
+    }
+  })
+);
+</script>
+</body>
+</html>

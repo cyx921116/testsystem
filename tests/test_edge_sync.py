@@ -335,3 +335,76 @@ def test_upload_thread_wake_cannot_be_taken_by_another_sync_thread():
     manager.wake()
     assert released["other"].wait(5), "页面点“立即同步”仍然叫醒所有线程"
     manager.stop()
+
+
+class StationMissingClient:
+    """send_run 一律被拒：工站还不在主数据里。"""
+
+    def send_run(self, bundle):
+        raise HubResponseError(409, "工站 STATION-01 不在主数据中，请先同步工站", {"code": "station_missing"})
+
+
+def enqueue_cap_run(database, data_dir, run_id: str) -> str:
+    with database.transaction() as connection:
+        relative = ingest.write_bundle(data_dir, run_id, {"run": {"id": run_id, "station": "STATION-01"}})
+        outbox.enqueue_bundle(connection, "run", run_id, relative)
+    return relative
+
+
+def test_station_missing_retries_then_moves_to_errors(sync_env):
+    """工站缺失：先退避重试，超过上限转「同步失败」让人工处理，不再无限刷 last_error。"""
+    database = sync_env
+    data_dir = database.path.parent
+    relative = enqueue_cap_run(database, data_dir, "run_cap1")
+    client = StationMissingClient()
+
+    for _ in range(ingest.STATION_MISSING_MAX_TRIES - 1):
+        row = outbox.claim_next(database, ingest.INGEST_KINDS)
+        assert row is not None
+        assert ingest.push_outbox_row(database, client, row, data_dir) == "retry"
+        # 跳过退避等待：把下次重试时间拨回现在
+        database.execute("UPDATE sync_outbox SET next_attempt_at = NULL WHERE acked_at IS NULL")
+    assert master.get_state(database, "last_error_kind", "") == "rejected"
+
+    row = outbox.claim_next(database, ingest.INGEST_KINDS)
+    assert row is not None
+    assert ingest.push_outbox_row(database, client, row, data_dir) == "error"
+    # 队列清了、错误进「同步失败」、bundle 留着供重试
+    assert "run" not in outbox.pending_counts(database)
+    error = database.one("SELECT * FROM sync_errors WHERE resolved_at IS NULL")
+    assert error["entity"] == "run" and "STATION-01" in error["message"]
+    assert json.loads(error["payload_json"])["payload_path"] == relative
+    assert (data_dir / relative).exists()
+
+    manager = hub_manager.SyncManager(database)
+    # 放弃：bundle 一并清掉
+    manager.discard_error(int(error["id"]))
+    assert database.one("SELECT 1 FROM sync_errors WHERE resolved_at IS NULL") is None
+    assert not (data_dir / relative).exists()
+
+    # 重试：按原路径重新排回 outbox（再走一遍到上限，确认重试链路完整）
+    relative2 = enqueue_cap_run(database, data_dir, "run_cap2")
+    for _ in range(ingest.STATION_MISSING_MAX_TRIES):
+        row = outbox.claim_next(database, ingest.INGEST_KINDS)
+        assert row is not None
+        ingest.push_outbox_row(database, client, row, data_dir)
+        database.execute("UPDATE sync_outbox SET next_attempt_at = NULL WHERE acked_at IS NULL")
+    error2 = database.one("SELECT * FROM sync_errors WHERE resolved_at IS NULL")
+    assert error2 is not None and json.loads(error2["payload_json"])["payload_path"] == relative2
+    manager.retry_error(int(error2["id"]))
+    queued = pending_rows(database)
+    assert len(queued) == 1 and queued[0]["kind"] == "run" and queued[0]["payload_path"] == relative2
+
+
+def test_last_error_kind_separates_unreachable_from_rejected(sync_env):
+    """连接不上=「连接异常」；被主服务端拒绝=「同步被拒」；恢复沟通后提示清掉。"""
+    database = sync_env
+    manager = hub_manager.SyncManager(database)
+    manager._mark_error("网络超时", "unreachable")
+    assert manager.status()["last_error_kind"] == "unreachable"
+    manager._rejected(HubResponseError(409, "工站 STATION-01 不在主数据中", {"code": "station_missing"}))
+    status = manager.status()
+    assert status["last_error_kind"] == "rejected" and "STATION-01" in status["last_error"]
+    # 拉取成功说明连接是通的：错误提示不再成立
+    manager.pull_once(FakeClient())
+    assert manager.status()["last_error"] == ""

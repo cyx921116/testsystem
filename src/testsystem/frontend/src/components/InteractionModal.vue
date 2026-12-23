@@ -42,6 +42,7 @@ const showDiagnostics = computed(() => !!interaction.value?.diagnostics && diagn
 const isInput = computed(() => interaction.value?.kind === "input");
 /** 数值弹窗显示成「是 / 否」两个按钮（是=1、否=0）：显式配置优先，否则按范围 / 单位 / 提示文字自动判断 */
 const isYesNo = computed(() => isInput.value && resolveInputMode(interaction.value || {}) === "yes_no");
+const isText = computed(() => isInput.value && resolveInputMode(interaction.value || {}) === "text");
 /** 失败后询问是否重测（测试项勾了「失败后询问是否重测」时，断言/执行失败会弹这个） */
 const isRetryAsk = computed(() => interaction.value?.kind === "retry_ask");
 /** 失败后询问是否继续后续测试（on_fail=stop 且生产执行台发起、未勾重测询问的测试项失败时） */
@@ -53,10 +54,11 @@ const modalTitle = computed(() => {
   if (isRetryAsk.value) return "测试项失败，是否重测？";
   if (isContinueAsk.value) return "测试项失败，是否继续后续测试？";
   if (isYesNo.value) return "请选择是或否";
+  if (isText.value) return "请输入文本内容";
   return isInput.value ? "请输入数值" : "请确认后继续";
 });
 const modalEyebrow = computed(() => (
-  isFailureAsk.value ? "失败处理" : isYesNo.value ? "人工判断" : isInput.value ? "人工输入数值" : "人工确认"
+  isFailureAsk.value ? "失败处理" : isYesNo.value ? "人工判断" : isText.value ? "人工输入文本" : isInput.value ? "人工输入数值" : "人工确认"
 ));
 const skipLabel = computed(() => {
   if (isContinueAsk.value) return "停止后续测试";
@@ -68,7 +70,7 @@ const itemName = computed(() => {
 });
 /** 允许范围提示：至少填了一边才显示（是 / 否 按钮只有 0 和 1 两个选项，不需要提示范围） */
 const rangeText = computed(() => {
-  if (isYesNo.value) return "";
+  if (isYesNo.value || isText.value) return "";
   const { min, max } = interaction.value || {};
   if (min == null && max == null) return "";
   if (min != null && max != null) return `允许范围：${min} ~ ${max}`;
@@ -130,9 +132,16 @@ async function submit(
 ) {
   const current = interaction.value;
   if (!current || submitting.value) return;
-  let value: number | undefined;
+  let value: number | string | undefined;
   if (action === "input" && answer !== undefined) {
     value = answer;
+  } else if (action === "input" && isText.value) {
+    const text = numberText.value.trim();
+    if (text === "") {
+      error.value = "请输入内容（不能为空）";
+      return;
+    }
+    value = text;
   } else if (action === "input") {
     const text = numberText.value.trim();
     if (text === "") {
@@ -204,6 +213,10 @@ async function submit(
     </p>
     <!-- tabindex=-1：确认弹窗的焦点落在这里，键盘焦点不出弹窗，回车也不会误触确认 -->
     <p ref="messageEl" class="interaction-message" tabindex="-1">{{ interaction?.message }}</p>
+    <details v-if="interaction?.detail" :key="interaction.id" class="interaction-detail">
+      <summary>查看详细说明</summary>
+      <p class="interaction-detail-body">{{ interaction.detail }}</p>
+    </details>
     <DeviceDiagnosticsPanel
       v-if="showDiagnostics && interaction?.diagnostics"
       :key="interaction.id"
@@ -215,15 +228,15 @@ async function submit(
         ref="inputEl"
         class="input"
         :value="numberText"
-        type="number"
-        step="any"
-        inputmode="decimal"
+        :type="isText ? 'text' : 'number'"
+        :step="isText ? undefined : 'any'"
+        :inputmode="isText ? 'text' : 'decimal'"
         autocomplete="off"
-        placeholder="请输入数值"
-        :min="interaction?.min ?? undefined"
-        :max="interaction?.max ?? undefined"
+        :placeholder="isText ? '请输入编号/文本（支持字母和数字）' : '请输入数值'"
+        :min="isText ? undefined : interaction?.min ?? undefined"
+        :max="isText ? undefined : interaction?.max ?? undefined"
         :disabled="submitting"
-        aria-label="数值"
+        :aria-label="isText ? '文本内容' : '数值'"
         @input="numberText = ($event.target as HTMLInputElement).value"
       >
       <span v-if="interaction?.unit" class="interaction-unit">{{ interaction.unit }}</span>
@@ -254,7 +267,7 @@ async function submit(
         <button class="btn btn-primary interaction-choice" type="button" :disabled="submitting" @click="submit('input', 1)">是</button>
       </template>
       <button v-else-if="isInput" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('input')">
-        {{ submitting ? "提交中…" : "提交数值" }}
+        {{ submitting ? "提交中…" : (isText ? "提交并记录" : "提交数值") }}
       </button>
       <button v-else-if="!isFailureAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
         {{ submitting ? "请稍候…" : "确认继续" }}
@@ -267,6 +280,10 @@ async function submit(
 .interaction-item { margin: 0 0 8px; color: var(--text-3); font-size: 12.5px; }
 .interaction-message { margin: 0; color: var(--text); font-size: 16px; font-weight: 600; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
 .interaction-message:focus { outline: none; }
+.interaction-detail { margin: 8px 0 0; font-size: 12.5px; color: var(--text-3); }
+.interaction-detail summary { cursor: pointer; user-select: none; color: var(--text-3); width: fit-content; }
+.interaction-detail summary:hover { color: var(--text-2); }
+.interaction-detail-body { margin: 6px 0 0; color: var(--text-2); font-size: 13px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
 .interaction-input-row { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 /* 沿用全局 .input 的深色底与聚焦描边；数值用等宽字体放大，产线上看得清 */
 .interaction-input-row .input { flex: 1; min-width: 0; height: 42px; font: 600 18px/1.3 var(--font-mono); color-scheme: dark; }

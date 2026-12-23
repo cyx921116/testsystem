@@ -384,3 +384,51 @@ def test_hub_firmware_name_at_version_reference_compiles(tmp_path):
             "/api/v1/master/push", headers=headers, json={"entity": "flow", "key": flow["uid"], "payload": flow}
         )
         assert accepted.status_code == 200, accepted.text
+
+
+# ---------- 固件部件（与终端的部件管理同形） ----------
+
+
+def test_firmware_components_crud_with_usage_and_rename_cascade(tmp_path):
+    """部件名单的增删改：改名引用跟随、被引用删不掉、保留字与重复名拦截（对齐终端接口语义）。"""
+    db, app = make_hub(tmp_path)
+    release_firmware(app, db, "app.bin", component="主控")
+    release_firmware(app, db, "boot.hex", version="1.0.0", component="运控")
+
+    with TestClient(app) as client:
+        login(client)
+
+        # 名单缺省 = 种子默认；usage 统计仓里的引用
+        listed = client.get("/api/firmware/components")
+        assert listed.status_code == 200
+        payload = listed.json()
+        assert "主控" in payload["components"] and "运控" in payload["components"]
+        assert payload["usage"]["主控"] == 1 and payload["usage"]["运控"] == 1
+
+        # 新增：重复名 / 「通用」保留字 / 空名都被拦
+        added = client.post("/api/firmware/components", json={"name": "视觉模块"})
+        assert added.status_code == 201 and "视觉模块" in added.json()["components"]
+        assert client.post("/api/firmware/components", json={"name": "视觉模块"}).status_code == 409
+        assert client.post("/api/firmware/components", json={"name": "通用"}).status_code == 422
+        assert client.post("/api/firmware/components", json={"name": "  "}).status_code == 422
+
+        # 改名：名单更新，引用该部件的固件版本一并跟随
+        renamed = client.put("/api/firmware/components/%E8%BF%90%E6%8E%A7", json={"name": "运动控制"})
+        assert renamed.status_code == 200, renamed.text
+        assert "运动控制" in renamed.json()["components"] and "运控" not in renamed.json()["components"]
+        assert db.one("SELECT component FROM firmware WHERE name = 'boot.hex'")["component"] == "运动控制"
+        # 改成已存在的名字被拒
+        assert client.put(
+            "/api/firmware/components/%E8%BF%90%E5%8A%A8%E6%8E%A7%E5%88%B6", json={"name": "主控"}
+        ).status_code == 409
+
+        # 删除：被引用的拒绝（提示里带引用数），无引用的可以删
+        busy = client.delete("/api/firmware/components/%E4%B8%BB%E6%8E%A7")
+        assert busy.status_code == 409 and "1 个固件版本" in busy.json()["detail"]
+        free = client.delete("/api/firmware/components/%E8%A7%86%E8%A7%89%E6%A8%A1%E5%9D%97")
+        assert free.status_code == 200
+        assert "视觉模块" not in client.get("/api/firmware/components").json()["components"]
+
+        # 不存在的部件 404；「通用」不能作为部件名参与改名
+        assert client.delete("/api/firmware/components/%E4%B8%8D%E5%AD%98%E5%9C%A8").status_code == 404
+        assert client.put("/api/firmware/components/%E4%B8%BB%E6%8E%A7", json={"name": "通用"}).status_code == 422

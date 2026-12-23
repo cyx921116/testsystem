@@ -171,7 +171,7 @@ def push_outbox_row(db: Any, client: HubClient, row: Any) -> str:
         _retry_later(db, row, str(exc))
         return "retry"
     except HubUnreachable as exc:
-        _retry_later(db, row, str(exc))
+        _retry_later(db, row, str(exc), kind="unreachable")
         return "retry"
 
     revision = int((result or {}).get("revision") or 0)
@@ -180,13 +180,14 @@ def push_outbox_row(db: Any, client: HubClient, row: Any) -> str:
     return "ok"
 
 
-def _retry_later(db: Any, row: Any, error: str) -> None:
+def _retry_later(db: Any, row: Any, error: str, *, kind: str = "rejected") -> None:
     """按尝试次数退避（5s、10s、20s… 最长 5 分钟），释放领取标记；原因写进同步状态供页面显示。"""
     attempts = int(row["attempts"] or 0) + 1
     delay = min(300, 5 * (2 ** min(attempts, 6)))
     next_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     outbox.release_with_error(db, int(row["id"]), error, next_at)
     set_state(db, "last_error", str(error)[:500])
+    set_state(db, "last_error_kind", kind)
     set_state(db, "last_error_at", utc_now())
 
 

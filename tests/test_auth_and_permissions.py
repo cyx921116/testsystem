@@ -408,3 +408,63 @@ def test_login_hints_only_while_default_password(isolated_api: Database) -> None
     # 所有默认账号都改过密码：不再提示
     assert admin.put("/api/auth/users/admin/password", json={"password": "admin-new-pass"}).status_code == 200
     assert anonymous.get("/api/auth/login-hints").json() == {"quick_fill": False, "accounts": []}
+
+
+
+def test_terminal_and_hub_same_browser_cookies_do_not_kick_each_other(tmp_path, monkeypatch):
+    """模拟同一浏览器同时开 127.0.0.1:8000（终端）与 127.0.0.1:8100（Hub）共享 Cookie 罐：登录/登出互不影响。"""
+    from testsystem.auth import AuthService
+    from testsystem.hub.app import create_app as create_hub_app
+    from testsystem.hub.database import HubDatabase
+    from testsystem.hub.storage import ArtifactStorage
+
+    term_db = Database(tmp_path / "term.db")
+    term_db.initialize()
+    monkeypatch.setattr(app_module, "database", term_db)
+    monkeypatch.setattr(app_module.auth_service, "db", term_db)
+    monkeypatch.setattr(app_module.auth_service, "cookie_name", "pilot_session")
+    app_module.auth_service._login_hints = None
+
+    hub_db = HubDatabase(tmp_path / "hub.db")
+    hub_db.initialize()
+    hub_app = create_hub_app(
+        hub_db, storage=ArtifactStorage(tmp_path / "artifacts"), uplink_autostart=False, discovery_port=0,
+    )
+
+    t_client = TestClient(app_module.app, base_url="http://127.0.0.1:8000")
+    h_client = TestClient(hub_app, base_url="http://127.0.0.1:8100")
+    jar: dict[str, str] = {}
+
+    def browser_call(client: TestClient, method: str, url: str, **kw):
+        # 浏览器规则：Cookie 按域名匹配、忽略端口——同一个 127.0.0.1 下的两个端口拿到完全相同的 Cookie 集
+        client.cookies.clear()
+        for k, v in jar.items():
+            client.cookies.set(k, v, domain="127.0.0.1", path="/")
+        resp = client.request(method, url, **kw)
+        jar.clear()
+        for k, v in client.cookies.items():
+            jar[k] = v
+        return resp
+
+    r = browser_call(t_client, "POST", "/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert r.status_code == 200, r.text
+    assert "pilot_session" in jar
+    assert browser_call(t_client, "GET", "/api/auth/me").status_code == 200
+
+    r = browser_call(h_client, "POST", "/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert r.status_code == 200, r.text
+    assert "pilot_hub_session" in jar and "pilot_session" in jar
+
+    assert browser_call(h_client, "GET", "/api/auth/me").status_code == 200
+    assert browser_call(t_client, "GET", "/api/auth/me").status_code == 200, "Hub 登录后终端会话被顶掉"
+
+    r = browser_call(t_client, "POST", "/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert r.status_code == 200
+    assert browser_call(h_client, "GET", "/api/auth/me").status_code == 200, "终端登录后 Hub 会话被顶掉"
+
+    r = browser_call(h_client, "POST", "/api/auth/logout")
+    assert r.status_code == 200
+    assert browser_call(h_client, "GET", "/api/auth/me").status_code == 401
+    assert browser_call(t_client, "GET", "/api/auth/me").status_code == 200, "Hub 登出把终端也踢下线了"
+
+    assert AuthService(term_db).cookie_name == "pilot_session"

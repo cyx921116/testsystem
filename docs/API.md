@@ -156,7 +156,7 @@
 | POST | `/api/firmware/{name}/verify` | 固件烧录 | → `{ok, message, firmware}`。文件存在且 SHA-256 与登记一致才算通过。参数可以是固件名（校验**当前版本**）、条目 ID 或 `名称@版本`（校验钉住的版本） | 422 固件不存在 / 文件缺失 / 校验和不符 |
 | POST | `/api/firmware/{entry_id}/activate` | 固件烧录 | → `{ok, message, firmware}`。把一个历史版本设回当前版本（回滚）：流程与烧录台里没钉版本的引用从此烧这一版 | 404 `固件未登记：…` |
 | DELETE | `/api/firmware/{name}` | 固件烧录 | → `{ok, message, firmware, removed[]}`。按条目 ID 或 `名称@版本` 删**单个版本**；按裸固件名删该固件名的**全部版本**。删掉当前版本且还剩其他版本时，当前版本自动移到剩余最新的一版（消息里说明）。历史 flash_records 保存快照，删除不影响追溯 | 409 `固件 … 正被流程引用（…）`（钉住被删版本、或按名引用当前版本/整固件）/ `有 N 条排队/执行中的烧录任务正在使用`；404 `固件未登记：…` |
-| GET | `/api/firmware/components` | 固件烧录、烧录台 | → `{components: 部件名[], usage: {部件: 引用数}}`。固件部件名单（固件页「部件管理」维护，存 settings）与各部件在固件仓里被多少个版本引用；登记/筛选/烧录台分组的下拉数据源 | 401 / 403 |
+| GET | `/api/firmware/components` | 固件烧录、烧录台 | → `{components: 部件名[], usage: {部件: 引用数}}`。固件部件名单（固件页「部件管理」维护，存 settings）与各部件在固件仓里被多少个版本引用；登记/筛选/烧录台分组的下拉数据源。主服务端控制台的 `/api/firmware` 提供同路径同形的部件接口（写操作要有固件管理功能，写动作进控制台操作日志；改名只跟随主服务端清单，各终端已登记的部件是它们自己的口径） | 401 / 403 |
 | POST | `/api/firmware/components` | 固件烧录 | `{name(≤64)}` → 201 `{ok, message, components}`。追加部件到名单末尾（名字按 trim 后入库）；`通用` 是未指定部件的展示口径，不能作为部件名 | 409 部件已存在；422 名称为空 / `通用` 保留字 |
 | PUT | `/api/firmware/components/{name}` | 固件烧录 | `{name: 新名(≤64)}` → `{ok, message, components}`。部件改名：固件仓里引用该部件的版本条目一并更新（消息里说明改了几条） | 404 部件不存在；409 新名已存在；422 名称为空 / `通用` 保留字 |
 | DELETE | `/api/firmware/components/{name}` | 固件烧录 | → `{ok, message, components}`。从名单删除部件；仍有固件版本登记在该部件下时拒绝，先修改这些固件的部件或删除固件 | 409 `正被 N 个固件版本使用`；404 部件不存在 |
@@ -366,7 +366,7 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/hub/status` | 数据同步 | `{config, device_id, station_code, hub_version, site_code, hub_id, enrolled_at, discovering, master_cursor, latest_revision, last_success_at, last_error, pending, pending_total, firmware_pending, conflicts, errors, …}`：连接、游标、待上传数量、冲突与失败数量、还没到位的固件等。`config` 是 `{enabled, url, station_code, interval_seconds, timeout_seconds, verify_tls, discovery, discovery_port, has_token, has_enroll_code, managed}`——不含 token / 接入码明文，`managed` 是由配置文件预置（页面上锁定）的项；`discovering` 为真表示正在局域网里找主服务端；`hub_id` 是记住的主服务端标识 |
+| GET | `/api/hub/status` | 数据同步 | `{config, device_id, station_code, hub_version, site_code, hub_id, enrolled_at, discovering, master_cursor, latest_revision, last_success_at, last_error, last_error_kind, pending, pending_total, firmware_pending, conflicts, errors, …}`：连接、游标、待上传数量、冲突与失败数量、还没到位的固件等。`last_error_kind` 是最近一次失败的性质：`unreachable` 连不上主服务端（页面显示「连接异常」）/ `rejected` 被主服务端拒绝（「同步被拒」）/ 其他为「同步错误」。`config` 是 `{enabled, url, station_code, interval_seconds, timeout_seconds, verify_tls, discovery, discovery_port, has_token, has_enroll_code, managed}`——不含 token / 接入码明文，`managed` 是由配置文件预置（页面上锁定）的项；`discovering` 为真表示正在局域网里找主服务端；`hub_id` 是记住的主服务端标识 |
 | PUT | `/api/hub/config` | 管理员 | `{enabled?, url?, token?, enroll_code?, station_code?, interval_seconds?, timeout_seconds?, verify_tls?, discovery?, discovery_port?}` → `{config, message}`。保存连接配置，只改传了的项；`token` / `enroll_code` 传空字符串表示清除。`enroll_code` 是终端自助接入用的接入码：手里没有 token（或 token 失效）时终端凭它在主服务端上自己登记。改到由配置文件 `testsystem.conf` 的 `[hub]` 段（或 `TESTSYSTEM_HUB_*`）预置的项返回 409 |
 | POST | `/api/hub/test` | 数据同步 | 强制握手一次，返回 `{hub_version, station_code, site_code, device_id, latest_revision, server_time, hub_id, enrolled}`；手里没有可用的 token 时先自助接入，`enrolled` 表示这次是不是顺带登记的。没启用、没填地址时 502 |
 | POST | `/api/hub/sync-now` | 数据同步 | 唤醒后台同步线程立即执行一轮 |
@@ -376,6 +376,7 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 | POST | `/api/hub/conflicts/{conflict_id}/resolve` | 数据同步 | `action=discard` 放弃本地改动；`action=fork` 另存为本地副本 |
 | GET | `/api/hub/errors` | 数据同步 | 未处理的同步失败（如远端流程校验不通过） |
 | POST | `/api/hub/errors/{error_id}/retry` | 数据同步 | 把失败重新排入上传队列 |
+| POST | `/api/hub/errors/{error_id}/discard` | 数据同步 | 放弃这条失败：不再重试；运行包数据连同它的 bundle 文件一并清掉 |
 
 ## 13.2 主数据服务端与云端汇总服务的接口
 
@@ -849,7 +850,7 @@ curl -s -b cookie.txt -H "Content-Type: application/json" \
 
 **流程与数据**
 
-- 新动作 `probe_alloc`（无线探针地址分配：SN 后六位去零 + 台账防重复，`mode` 仅 `last6_drop_zero`；Excel 表格暂不支持）；`input` 动作新增 `optional_if_set`（变量已有值跳过弹窗）与 `input_mode` 显式取值（`yes_no` / `number`）；`execute` 的 Carvera 操作新增 `raw_frame`（下发完整 0x8668 帧）与裸文本 `model` / `sys_time`。
+- 新动作 `probe_alloc`（无线探针地址分配：SN 的 R 后 7 位批次非零位+序列去一零拼接 5 位地址 + 台账防重复不共用，`mode` 为 `batch_serial_drop_zero`；Excel 表格暂不支持）；`input` 动作新增 `optional_if_set`（变量已有值跳过弹窗）与 `input_mode` 显式取值（`yes_no` / `number`）；`execute` 的 Carvera 操作新增 `raw_frame`（下发完整 0x8668 帧）与裸文本 `model` / `sys_time`。
 - 测试项新增 `diagnostic_params`（人工弹窗显示哪些设备诊断参数，key 数组最多 64 项；不勾 = 弹窗不显示诊断区、后端不查设备）。
 - 数据迁移（启动自动，无需手工）：终端库 `flash_jobs` 补 `options_json` 列。
 - 内置 Carvera 信号目录 80 → 83 个（`GET /api/comm-items/{name}/signals`）。

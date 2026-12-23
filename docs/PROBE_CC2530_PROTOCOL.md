@@ -263,3 +263,21 @@ receiver.hex 映像 0x0000–0x13EB（5100 字节，无代码分页）。向量�
 ---
 
 *文档整理于 2026-12-10，依据 receiver.hex 反汇编 + 飞书源码分析文档 + CarveraFirmware 主板侧源码 + 探针板原理图交叉核对。*
+
+---
+
+## 9. A1S v0.0.13（`Makera_A1S_lpc1768.hex`，基址 0x4000）主板侧二进制核对补充（2026-12-23）
+
+以下来自该 HEX 映像 Capstone Thumb 反汇编与 `SerialConsole2`/`Laser` 字符串交叉引用，部分与 master 源码已有差异，产测逻辑以本节二进制实证为准：
+
+| 功能 | 二进制地址锚点 | 实测行为与产测结论 |
+|---|---|---|
+| 上电发 `'Q'` | `0x00e4b0`（`SerialConsole2::on_main_loop` 入口），`0x00e610` | 构造时 `this+0x10=1`（firstrun），第一次主循环发 `'Q'` 后清标志；之后不再周期发 `Q`，`W:`/`wp_voltage` 只由探针 0x06 → `V` 行刷新 |
+| `get wp` / `get wp_state` | `0x043480`（比较 `"wp"` 字面量于 `0x05dc74`），`0x043498` | **只读主板 RAM 打印 `Probe Addr:[%u]`，不向接收端发 `Q`**；`M470` 改本地 RAM 后立即变，不能证明接收端收到改址 |
+| `M470 S<addr>` | `0x00e370` 分发（M=0x1D6）→ `0x00e3c0` | `uxth` 截 16 位 → 打印 `Change WP address to: [N]` → 发 `S lo hi #` → 写本地 `probe_addr`（`+0x50`）并写 EEPROM（`0x7764`）；接收端落盘后回 `A lo hi` 行，主板 `0x00e620` 更新 `probe_addr` 并推 `WP power: [..v], addr: [N]`（`0x00e660`） |
+| `M471` 配对 | `0x00e460`（M=0x1D7）；`P` 结果行处理 `0x00e732`–`0x00e764` | 打印 `Set WP into pairing mode...` 并发 `'P'`，随后分发器回 `ok`；结果行按 `received[1]` 推 `WP PAIR SUCCESS!` / `WP PAIR TIMEOUT!`。Studio 弹窗初始态提示 `Press the Wireless Probe until the green LED blinks quickly.`，点 Start Pairing 才发 M471 并做 30s 倒计时；真机日志 M471→SUCCESS 约 12~15s |
+| `M472` 探针激光 | `0x00e47c`（M=0x1D8） | **只打印 `Open WP Laser...` 并发一次 `'L'`**，不启动周期补发；探针激光有自灭机制，单次 `M472` 不足以维持点亮 |
+| 无线探针激光 1Hz 补发 | `0x0172f8`（`ATCHandler::countdown_probe_laser`），`0x021bd0` / `0x021be0`（`M494` ATC 分支） | `slow_ticker` 以 1Hz 调用；非 3DProbeMode 且 ATC 位为真时，`probe_laser_last`（`this+0x36`）<120 则每秒 +1 并触发 `set_wp_laser` → `SerialConsole2` `0x00e340` 发 `'L'`。`M494.0`/`M494.1`（子码 0/1）在 `0x022a26` 把它置 0（开启最长约 120s 补发），`M494.2` 在 `0x021be0` 置 9999 停止补发。**开无线探针激光应用 `M494.0`、关用 `M494.2`** |
+| 有线探针激光供电 | `switch.toolsensor`（P0.11，`M831`/`M832`） | ATC 分支下 `M494.0/.1` **不驱动 P0.11 供电开关**；有线探针激光开关用 `M831`/`M832`，diagnose `T:` 回读其状态 |
+| 充电开关与滞环 | `0x00e672`–`0x00e7f6`（`V` 行处理）；`switch.probecharger` P0.23（`M841`/`M842`），diagnose `C:` = `pad.state` | `V` 值 `>4.2` 直接丢弃；`V<=wp.min_voltage`（默认 3.6）且开关为关时自动置开并打印 `WP voltage: [..V], start charging`（`0x00e7ca`）；`V>=wp.max_voltage`（默认 4.1）且开关为开时自动置关并打印 `...end charging`（`0x00e7f2`）；3.6~4.1V 之间不改写开关。**M841 后紧跟读 C 仍可能与刚到的 V 上报抢状态**：读到 C=1 或通过本窗口内 `end charging` 均可证明 M841 已把开关打开过；M842 同理（C=0 或 `start charging`） |
+| 激光模块进模式 `M321` / `M321.2` | `0x028dbc` 起，子码判定 `0x028df0`–`0x028df8`，`.2` 出口 `0x0293d0` | `M321.2` 子码==2 只打 `turning laser mode on`，跳过换刀（`M6T8888`/`M6T-1`）与 `G92.5Z0` 偏移改动；裸 `M321` 在对应机型分支会附带换刀与改偏移。测试流程 `laser_enter` 应用 `M321.2` |

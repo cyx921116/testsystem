@@ -113,7 +113,7 @@ export const actionLabels: Record<string, string> = {
   set: "设置变量",
   calc: "计算表达式",
   extract: "文本提数",
-  probe_alloc: "探针地址分配（SN 去零防重复）",
+  probe_alloc: "探针地址分配（批次+序列去零不重复）",
   assert: "结果断言",
   sleep: "延时等待",
   flash: "固件烧录",

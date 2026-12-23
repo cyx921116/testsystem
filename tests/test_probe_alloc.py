@@ -1,12 +1,12 @@
-"""「探针地址分配」（probe_alloc）动作：按 SN 后六位随机去零推导候选，台账防重复分配。
+"""「探针地址分配」（probe_alloc）动作：R 后 7 位批次非零位+序列去一零推导候选，台账防重复、不共用。
 
-背景（2026-12-21）：无线探针配对的收发地址由 M470 写入接收端、配对时探针学习同一地址；
-两台机器地址相同且同时在测时，一台的探针按压会串扰到另一台。地址候选 = SN 后六位去掉
-一个 0；分配规则 = 同 SN 复用首次分配、新 SN 随机挑未被占用的候选，台账 probe_addresses
-按本机库记账。推不出候选存空串不拦测试项，交给流程里 optional_if_set 的人工输入兜底。
+规则（2026-12-23 确认）：SN 如 A1SA012601R0100017，R 后 7 位 `0100017` = 批次号 `01` + 产品序列号
+`00017`；从批次取非零数字（01/10 都取 1），5 位序列号去掉一个 0 得 4 位（00017 → 0017），按顺序拼接
+成 5 位地址 `10017`（批次 10 同理：1000017 → 10017）。同一 SN 复用其已登记且未被他占的安全地址；
+不同 SN 撞号时从其它候选/补充组合/哈希/全段空闲地址里另选，绝不与其它 SN 共用地址。
 
-覆盖：候选推导（去零、去重、16 位上限、0x0A/0x0D 字节过滤）、台账分配（复用/随机避让/
-共用告警）、编译校验、正式运行写台账与变量、失败兜底（空 SN 存空串 + optional 输入）。
+覆盖：候选推导（去零、拼接、排除 0/0xFFFF 与 0x0A/0x0D/0x23 字节）、台账分配（复用/撞号避让不共用/
+旧不安全或旧规则地址换新）、并发唯一、编译校验、正式运行写台账与变量、兜底免弹窗。
 """
 from __future__ import annotations
 
@@ -31,28 +31,28 @@ def db(tmp_path):
 # ---------------- 候选推导 ----------------
 
 def test_candidates_user_example():
-    """用户例子：SN 后六位 100011，三个连续 0 去哪个结果相同，候选去重后只有一个。"""
+    """用户例子：0100017 批次 01 取 1 + 序列 00017 去一零 0017 → 10017；批次 10 的 1000017 也得 10017。"""
+    assert _derive_probe_addr_candidates("A1SA012601R0100017") == [10017]
+    assert _derive_probe_addr_candidates("A1SA012601R1000017") == [10017]
     assert _derive_probe_addr_candidates("A1SA012601R0100011") == [10011]
 
 
 def test_candidates_multiple_zeros():
-    """不同位置去零得到不同候选；按去零位置顺序去重排列。"""
-    assert _derive_probe_addr_candidates("100001") == [10001]
-    assert _derive_probe_addr_candidates("100100") == [10100, 10010]
-    assert _derive_probe_addr_candidates("A1SATC0230723") == [23723]
+    """序列号不同位置去零得到不同候选时按去零位置去重排列；批次优先去掉其中的 0。"""
+    assert _derive_probe_addr_candidates("A1SA012601R0101020") == [11020, 10120, 10102]
+    assert _derive_probe_addr_candidates("A1SA012601R0102560") == [12560, 10256]
 
 
 def test_candidates_filtered():
-    """没有 0、去 0 后全 0、超过 16 位、低/高字节为 0x0A/0x0D 的候选都被过滤。"""
-    assert _derive_probe_addr_candidates("123456") == []          # 没有 0
-    assert _derive_probe_addr_candidates("000000") == []          # 地址 0 不合法
-    assert _derive_probe_addr_candidates("909999") == []          # 99999 > 65535
-    # 02560：去第 1 个 0 -> 2560 高字节 0x0A（串口行解析会被截断）过滤；去末尾 0 -> 256 保留
-    assert _derive_probe_addr_candidates("02560") == [256]
-    # 00013：去第 1 个 0 -> 0013 = 13 低字节 0x0D 过滤；去第 2 个 0 -> 013 同值过滤；去末位 -> 13 同
-    assert _derive_probe_addr_candidates("00013") == []
-    # 00023：去 0 得 23，安全
-    assert _derive_probe_addr_candidates("00023") == [23]
+    """序列无 0、批次取位后超 65534、字节含 0x0A/0x0D/0x23、广播 65535 等被过滤。"""
+    assert _derive_probe_addr_candidates("A1SA012601R0112345") == []        # 序列 12345 无 0 可去
+    assert _derive_probe_addr_candidates("A1SA012601R0700017") == []        # 7 + 0017 = 70017 > 65534
+    assert _derive_probe_addr_candidates("A1SA012601R0165535") == []        # 序列 65535 无 0 可去
+    # 10019 = 0x2723，低字节 0x23('#') 会让接收端 S 帧提前截断，严格候选必须排除
+    assert 10019 not in _derive_probe_addr_candidates("A1SA012601R0100019")
+    assert _derive_probe_addr_candidates("A1SA012601R0100019") == []
+    # 旧 mode 名兼容（内部统一按新规则）
+    assert _derive_probe_addr_candidates("A1SA012601R0100017", "last6_drop_zero") == [10017]
 
 
 def test_candidates_rejects_unknown_mode():
@@ -78,17 +78,16 @@ def test_alloc_reuses_same_sn(db):
 
 
 def test_alloc_avoids_taken_candidates(db):
-    """候选唯一的两台机器：第二台只能共用时 summary 带 shared_with；候选充裕时随机避开占用。"""
+    """不同 SN 主规则候选不重叠时各拿各的主候选地址。"""
     executor = TestExecutor(db)
-    first = _alloc(executor, "A1SATC0230723")   # 候选唯一 [23723]
-    assert first["value"] == "23723" and first["shared_with"] is None
-    # 另一台 SN 的候选集与第一台完全不重叠 → 不受影响
+    first = _alloc(executor, "A1SA012601R0100017")   # 主候选 [10017]
+    assert first["value"] == "10017" and first["shared_with"] is None
     second = _alloc(executor, "A1SA012601R0100011")
     assert second["value"] == "10011" and second["shared_with"] is None
 
 
-def test_alloc_shared_when_exhausted(db):
-    """候选全被占用时允许共用，但结果带 shared_with 提醒。"""
+def test_alloc_never_shares_when_primary_taken(db):
+    """主规则候选只有 10011 且已被另一 SN 占用：新 SN 另选空闲安全地址，绝不共用。"""
     executor = TestExecutor(db)
     with db.session() as conn:
         conn.execute(
@@ -97,21 +96,48 @@ def test_alloc_shared_when_exhausted(db):
             " VALUES ('SN-A', 10011, '', '[]', NULL, '', '', '2026-12-21T00:00:00Z')"
         )
     result = _alloc(executor, "A1SA012601R0100011")
-    # 候选只有 [10011]，全被 SN-A 占用 → 共用并带出对方 SN
-    assert result["value"] == "10011" and result["shared_with"] == "SN-A"
-    assert "SN-A" in result["summary"]
+    assert result["value"] != "10011"
+    assert result["shared_with"] is None
+    assert 10000 <= int(result["value"]) <= 65534
+    with db.session() as conn:
+        addrs = [row[0] for row in conn.execute("SELECT address FROM probe_addresses").fetchall()]
+    assert len(addrs) == len(set(addrs))
+
+
+def test_alloc_never_duplicates_across_many_same_rule_sns(db):
+    """20 台不同 SN 恰好推出同一主候选 10017：最终台账 20 个地址两两不同，同 SN 复测仍复用。"""
+    executor = TestExecutor(db)
+    sns = [f"LOT{i:03d}R0100017" for i in range(20)]
+    values = [_alloc(executor, sn)["value"] for sn in sns]
+    assert len(set(values)) == 20 and "10017" in values
+    assert all(10000 <= int(v) <= 65534 for v in values)
+    for sn, v in zip(sns, values):
+        again = _alloc(executor, sn)
+        assert again["value"] == v and again["reused"] is True
 
 
 def test_alloc_empty_sn_falls_back(db):
-    """SN 为空 / 无候选时存空串不抛错，summary 带原因。"""
+    """SN 为空存空串不写台账；非空 SN 无去零候选时按哈希自动派生安全地址（无需人工输入）。"""
     executor = TestExecutor(db)
     empty = _alloc(executor, "")
     assert empty["value"] == "" and "SN 为空" in empty["summary"]
-    no_zero = _alloc(executor, "A1SA123456")
-    assert no_zero["value"] == "" and "没有可去掉的 0" in no_zero["summary"]
-    # 空串不写台账
     with db.session() as conn:
         assert conn.execute("SELECT COUNT(*) FROM probe_addresses").fetchone()[0] == 0
+
+    no_zero = _alloc(executor, "A1S-NO-R-DIGITS")
+    assert 1 <= int(no_zero["value"]) <= 65534 and "哈希" in no_zero["summary"]
+    again = _alloc(executor, "A1S-NO-R-DIGITS")
+    assert again["value"] == no_zero["value"] and again["reused"] is True
+
+    # 台账里旧的不安全地址（如含 0x23 的 10019）不应被复用，自动换新安全地址
+    with db.session() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO probe_addresses "
+            "(sn, address, sn_tail, candidates_json, shared_with, station, run_id, updated_at)"
+            " VALUES ('A1SA0100019', 10019, '010019', '[]', NULL, '', '', '2026-12-23T00:00:00Z')"
+        )
+    healed = _alloc(executor, "A1SA0100019")
+    assert int(healed["value"]) != 10019 and 1 <= int(healed["value"]) <= 65534
 
 
 def test_alloc_parallel_unique(db):
@@ -235,7 +261,7 @@ def test_full_run_allocates_and_records(db, monkeypatch):
     assert body["status"] == "PASS", body
     items = body["items"]
     prints = items[0].get("prints")
-    assert prints and "SN 后六位 100011" in prints[0]["value"], prints
+    assert prints and "0100011" in prints[0]["value"] and "10011" in prints[0]["value"], prints
     # 台账落库：SN 的地址与变量一致
     with db.session() as conn:
         row = conn.execute("SELECT address FROM probe_addresses WHERE sn = ?",
@@ -243,8 +269,8 @@ def test_full_run_allocates_and_records(db, monkeypatch):
     assert row is not None and row["address"] == 10011
 
 
-def test_full_run_empty_sn_uses_optional_input(db, monkeypatch):
-    """SN 无候选时存空串，optional_if_set 的人工输入兜底；人工补录后流程继续。"""
+def test_full_run_no_zero_sn_auto_allocates_without_input(db, monkeypatch):
+    """SN 无 R 后 7 位去零候选时由哈希兜底自动分配地址，optional_if_set 输入不弹窗。"""
     client = _admin_client(db, monkeypatch)
     rid = _start_run(client, {
         "schema_version": 1,
@@ -277,4 +303,4 @@ def test_full_run_empty_sn_uses_optional_input(db, monkeypatch):
 
         _time.sleep(0.2)
     assert body["status"] == "PASS", body
-    assert answered, "空 SN 应回退到人工输入弹窗"
+    assert not answered, "非空 SN 已由哈希兜底自动分配地址，不应弹人工输入弹窗"

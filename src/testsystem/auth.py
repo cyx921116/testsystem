@@ -114,6 +114,7 @@ class AuthService:
         *,
         features: Mapping[str, str] | None = None,
         role_defaults: Mapping[str, Sequence[str]] | None = None,
+        cookie_name: str = SESSION_COOKIE,
     ):
         """绑定数据库实例；audit_hook 由 app.py 接到操作日志（记录登录成功/失败），没接时不记录。
 
@@ -122,6 +123,8 @@ class AuthService:
         （生产测试、老化、手动控制…），由 hub.features 传入自己的目录。
         """
         self.db = database
+        # 浏览器 Cookie 不按端口隔离：同机不同端口跑多角色时用各自 Cookie 名，避免互相覆盖会话
+        self.cookie_name = cookie_name
         self.audit_hook: Callable[..., None] | None = None
         # 登录前置检查（参数：IP、用户名），抛 HTTPException 即拒绝本次登录：
         # 对公网开放的服务（云端汇总服务）用它做失败次数限流；终端与厂内 Hub 不设置
@@ -474,7 +477,7 @@ def create_auth_router(service: AuthService) -> APIRouter:
         security.secure_cookie = true），产线 HTTP 内网默认关闭以免 Cookie 无法写入。
         """
         response.set_cookie(
-            SESSION_COOKIE,
+            service.cookie_name,
             service.issue_token(username),
             max_age=SESSION_SECONDS,
             httponly=True,
@@ -500,7 +503,7 @@ def create_auth_router(service: AuthService) -> APIRouter:
     @router.post("/logout")
     def logout(response: Response) -> dict[str, str]:
         """登出：删除会话 Cookie。"""
-        response.delete_cookie(SESSION_COOKIE, path="/")
+        response.delete_cookie(service.cookie_name, path="/")
         return {"message": "已退出登录"}
 
     @router.get("/login-hints")

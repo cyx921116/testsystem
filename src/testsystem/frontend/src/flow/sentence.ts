@@ -43,7 +43,7 @@ export function actionSentence(action: Record<string, any>): string {
     case "extract":
       return `从 ${text(action.source, 20)} 提取数值到 ${text(action.variable, 20)}`;
     case "probe_alloc":
-      return `按 ${text(action.source, 20)} 后六位随机去零分配探针地址到 ${text(action.variable, 18)}`;
+      return `按 ${text(action.source, 20)} 的 R 后 7 位（批次非零位+序列去一零）分配探针地址到 ${text(action.variable, 18)}（台账不重复）`;
     case "assert":
       return `判断 ${assertionSentence(action)}`;
     case "sleep":

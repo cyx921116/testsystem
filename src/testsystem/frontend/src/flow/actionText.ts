@@ -3,6 +3,7 @@
  * 只做展示，不做编辑；编辑表单（ActionFields）按需渲染，避免长流程展开时一次创建上千个输入框。
  */
 import { resolveInputMode } from "../lib/inputMode";
+import { carveraOperations } from "../lib/constants";
 import { actionLabels, operatorLabels } from "./types";
 
 export function actionTitle(action: Record<string, any>): string {
@@ -17,7 +18,7 @@ export function actionSummary(action: Record<string, any>): string {
     case "receive":
       return [text(action.comm), text(action.data ?? action.command)].filter(Boolean).join(" · ");
     case "execute":
-      return text(action.operation);
+      return text(carveraOperations[action.operation] || action.operation);
     case "read_signals": {
       const keys = Array.isArray(action.signals) ? action.signals : [];
       return keys.length ? `读取 ${keys.length} 个信号` : "未选择信号";
@@ -30,7 +31,7 @@ export function actionSummary(action: Record<string, any>): string {
       return `${text(action.source)} → ${text(action.variable)}`;
     case "probe_alloc":
       // 探针地址分配：SN 来源 → 地址变量（详情看 save_as 的 summary）
-      return `${text(action.source)} → ${text(action.variable)}（后六位去零防重复）`;
+      return `${text(action.source)} → ${text(action.variable)}（批次+序列去零防重复）`;
     case "assert":
       return `${text(action.actual)} ${operatorLabels[action.operator] || action.operator || ""} ${text(action.expected)}`.trim();
     case "sleep":

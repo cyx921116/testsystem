@@ -981,6 +981,9 @@ def provision_wifi(
         try:
             # 1) 定位设备
             address = device_address.strip()
+            if address:
+                # 已知 MAC 直连：跳过二次扫描，用调用方已扫得的广播名（device_name）回填设备信息供核对与报告展示
+                result["device"] = {"name": device_name.strip() or None, "address": address, "rssi": None}
             if not address:
                 # 异步流程里必须用异步扫描（scan_devices 内部 asyncio.run，嵌套事件循环会炸）
                 if device_name.strip():

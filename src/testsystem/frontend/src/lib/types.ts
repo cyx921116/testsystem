@@ -245,15 +245,17 @@ export interface RunInteraction {
    *  continue_ask：测试项 on_fail=stop 且生产执行台开启失败询问，失败后弹窗让操作员决定是否继续后续测试 */
   kind: "confirm" | "input" | "camera_view" | "retry_ask" | "continue_ask";
   message: string;
+  /** 可选详细说明：弹窗里默认折叠在「查看详细说明」下，员工点开才看 */
+  detail?: string;
   item_path: string;
   /** 失败询问弹窗（retry_ask / continue_ask）才有：本测试项配置的失败策略，用于按钮文案 */
   on_fail?: "stop" | "continue";
   unit?: string;
   min?: number | null;
   max?: number | null;
-  /** input 才有：流程里显式配置的弹窗形式（yes_no=是/否按钮、number=数值输入框）；
+  /** input 才有：流程里显式配置的弹窗形式（yes_no=是/否按钮、number=数值输入框、text=文本输入框）；
    *  null / 缺省 = 自动判断（范围 0~1、无单位、提示以问号结尾 → 是/否按钮），规则见 lib/inputMode */
-  input_mode?: "yes_no" | "number" | null;
+  input_mode?: "yes_no" | "number" | "text" | null;
   /** 可选超时 ms：配置后员工超时未操作，该测试项按失败处理 */
   timeout_ms?: number | null;
   /** camera_view 才有：画面来源（device=直连设备拉流；simulator=仿真占位画面；unavailable=取不到设备 IP） */
@@ -804,6 +806,8 @@ export interface HubSyncStatus {
   latest_revision?: number;
   last_success_at: string;
   last_error: string;
+  /** 失败性质：unreachable=连不上主服务端、rejected=被主服务端拒绝、其他=同步错误 */
+  last_error_kind?: string;
   oldest_pending: string | null;
   pending: Record<string, number>;
   pending_total: number;
