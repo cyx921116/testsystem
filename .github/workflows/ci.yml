@@ -109,6 +109,9 @@ jobs:
       - name: 注入产线数据（src/data → testsystem/data，默认脱敏）
         shell: bash
         run: python packaging/build.py --inject-data "$(ls dist/testsystem-*.zip dist/testsystem-*.tar.gz | head -1)"
+      - name: 注入干净 Hub 主库与产线预置配置（001~004 工站配置与开放自动接入）
+        shell: bash
+        run: uv run python packaging/build.py --line-deploy "$(ls dist/testsystem-*.zip dist/testsystem-*.tar.gz | head -1)"
       - name: 收集产物
         shell: bash
         run: |

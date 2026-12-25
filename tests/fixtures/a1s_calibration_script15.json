@@ -1,0 +1,7913 @@
+{
+ "id": 15,
+ "name": "Makera A1S 校准标定",
+ "product_model": "CARVERA",
+ "station_code": "",
+ "version": 3,
+ "enabled": 0,
+ "step_count": 41,
+ "uid": "flow_1d309e3592bb401ca1a977c41f5ef0cf",
+ "definition": {
+  "schema_version": 2,
+  "name": "Makera A1S 校准标定",
+  "product_model": "CARVERA",
+  "station_code": "",
+  "variables": {
+   "machine_code6": "",
+   "wp_code": ""
+  },
+  "steps": [
+   {
+    "type": "test",
+    "id": "mk1_precheck",
+    "name": "在线预检与解锁",
+    "protocol": "carvera",
+    "timeout_ms": 90000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_precheck_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_precheck_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "confirm",
+      "message": "【开机预检准备】请确认机器上盖已合上、急停旋钮已旋起复位、主轴转速已停且工作区无障碍物，然后点【继续】自动预检"
+     },
+     {
+      "type": "execute",
+      "operation": "diagnose",
+      "params": {},
+      "save_as": "dg_boot"
+     },
+     {
+      "type": "assert",
+      "actual": "dg_boot.estop",
+      "operator": "equals",
+      "expected": 0,
+      "message": "预检失败：急停未复位（diagnose estop 应为 0）"
+     },
+     {
+      "type": "assert",
+      "actual": "dg_boot.limits.cover",
+      "operator": "equals",
+      "expected": 1,
+      "message": "预检失败：上盖未闭合（diagnose limits.cover 应为 1）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "dg_boot_sp"
+     },
+     {
+      "type": "assert",
+      "actual": "${dg_boot_sp.spindle.current}",
+      "operator": "lte",
+      "expected": 50,
+      "message": "预检要求主轴实际转速低于 50 rpm"
+     },
+     {
+      "type": "print",
+      "value": "预检通过：estop=${dg_boot.estop}，上盖=${dg_boot.limits.cover}，主轴转速=${dg_boot_sp.spindle.current}",
+      "label": "开机预检"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_precheck_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_precheck_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk1_home",
+    "name": "上电归零",
+    "protocol": "carvera",
+    "timeout_ms": 180000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_home_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_home_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk1_home_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_home_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_home_hm.mpos.0",
+      "operator": "exists",
+      "expected": null,
+      "message": "归零后缺少 X 机械坐标"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_home_hm.mpos.1",
+      "operator": "exists",
+      "expected": null,
+      "message": "归零后缺少 Y 机械坐标"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_home_hm.mpos.2",
+      "operator": "exists",
+      "expected": null,
+      "message": "归零后缺少 Z 机械坐标"
+     },
+     {
+      "type": "print",
+      "value": "${mk1_home_hm.mpos.0}, ${mk1_home_hm.mpos.1}, ${mk1_home_hm.mpos.2}",
+      "label": "归零后机械坐标 X,Y,Z"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_home_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_home_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk1_fw_upgrade",
+    "name": "固件版本核验（0.0.13.0.0.9）",
+    "protocol": "carvera",
+    "timeout_ms": 180000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_fw_upgrade_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_fw_upgrade_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "version",
+      "params": {},
+      "save_as": "fw_ver_before"
+     },
+     {
+      "type": "print",
+      "value": "${fw_ver_before}",
+      "label": "升级前固件版本"
+     },
+     {
+      "type": "confirm",
+      "message": "当前固件为 ${fw_ver_before}，目标版本 0.0.13.0.0.9。已是目标版本直接点【继续】；不是请在 Makera Studio 升级固件并重启、待本系统重连机器后点【继续】，脚本自动核验升级后版本"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 60000,
+       "poll_ms": 500,
+       "expected": "Idle"
+      },
+      "save_as": "fw_after_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "fw_after_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "固件升级/重启后机器应回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "version",
+      "params": {},
+      "save_as": "fw_ver_new"
+     },
+     {
+      "type": "print",
+      "value": "${fw_ver_new}",
+      "label": "升级后回读固件版本"
+     },
+     {
+      "type": "assert",
+      "actual": "fw_ver_new",
+      "operator": "equals",
+      "expected": "0.0.13.0.0.9",
+      "message": "升级后固件版本应为 0.0.13.0.0.9（断言读升级后的 fw_ver_new）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_fw_upgrade_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_fw_upgrade_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_runout_tool",
+    "name": "装工装：百分表与默认钨钢棒 T2",
+    "protocol": "carvera",
+    "timeout_ms": 300000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_runout_tool_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_runout_tool_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk2_runout_tool_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_runout_tool_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_runout_tool_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "clearance",
+       "timeout_ms": 60000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk2_runout_tool_pre_clear"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_runout_tool_pre_clear.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 clearance 完成后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【换刀准备·目标 默认钨钢棒 T2（带套环）】主轴若有遗留刀具请先用手扶稳（空刀忽略）；注意先抬 Z 已到间隙位，请一并准备固定百分表的磁座/表架。准备好后点【继续】，脚本自动松刀 M490.2 并等回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "M490.2",
+       "timeout_ms": 120000,
+       "include_info": true
+      },
+      "save_as": "mk2_runout_tool_loose"
+     },
+     {
+      "type": "print",
+      "value": "${mk2_runout_tool_loose}",
+      "label": "M490.2 回显"
+     },
+     {
+      "type": "assert",
+      "actual": "${mk2_runout_tool_loose}",
+      "operator": "contains",
+      "expected": "ok",
+      "message": "M490.2 松/夹刀未应答 ok，请检查气压与打刀机构"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 30000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_runout_tool_loose_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_runout_tool_loose_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "M490.2 执行完成后应回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": -1
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": -1
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "tool.number",
+       "operator": "equals",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": -1
+      },
+      "save_as": "mk2_runout_tool_empty"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_runout_tool_empty.tool.number",
+      "operator": "equals",
+      "expected": -1,
+      "message": "当前刀号回读应为 T-1"
+     },
+     {
+      "type": "confirm",
+      "message": "【装刀提示·装入 默认钨钢棒 T2（带套环）】先把百分表吸在台面固定块上（表针稍后对准棒外圆），再把默认钨钢棒 T2 插入主轴夹头插到底。确认插到底并用手托稳后点【继续】，脚本自动夹紧 M490.1、等 Idle 并核验刀号"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "M490.1",
+       "timeout_ms": 120000,
+       "include_info": true
+      },
+      "save_as": "mk2_runout_tool_clamp"
+     },
+     {
+      "type": "print",
+      "value": "${mk2_runout_tool_clamp}",
+      "label": "M490.1 回显"
+     },
+     {
+      "type": "assert",
+      "actual": "${mk2_runout_tool_clamp}",
+      "operator": "contains",
+      "expected": "ok",
+      "message": "M490.1 松/夹刀未应答 ok，请检查气压与打刀机构"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 30000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_runout_tool_clamp_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_runout_tool_clamp_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "M490.1 执行完成后应回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": 2
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "tool.number",
+       "operator": "equals",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": 2
+      },
+      "save_as": "mk2_runout_tool_tool"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_runout_tool_tool.tool.number",
+      "operator": "equals",
+      "expected": 2,
+      "message": "当前刀号回读应为 T2"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_runout_tool_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_runout_tool_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_spindle_runout",
+    "name": "主轴径向跳动（200 转 ≤0.02mm）",
+    "protocol": "carvera",
+    "timeout_ms": 240000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_spindle_runout_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_spindle_runout_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk2_spindle_runout_sp0_pre"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_spindle_runout_sp0_pre.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_spindle_runout_sp0_pre.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk2_spindle_runout_home_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_spindle_runout_home_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": -40,
+       "feed": 300,
+       "tolerance": 0.2,
+       "timeout_ms": 30000,
+       "poll_ms": 100
+      },
+      "save_as": "runout_down"
+     },
+     {
+      "type": "assert",
+      "actual": "runout_down.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 轴下降 40mm 后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【主轴径向跳动】Z 已下降 40mm：请将百分表表针轻压在默认钨钢棒 T2 外圆上并预压/调零，手离开主轴后点【继续】，脚本自动启动主轴 200 rpm 并稳定转速"
+     },
+     {
+      "type": "execute",
+      "operation": "spindle_speed",
+      "params": {
+       "rpm": 200,
+       "expected": [
+        150,
+        280
+       ],
+       "tolerance": 40,
+       "samples": 3,
+       "poll_ms": 300,
+       "timeout_ms": 20000
+      },
+      "save_as": "sp_run"
+     },
+     {
+      "type": "assert",
+      "actual": "sp_run.rpm",
+      "operator": "between",
+      "expected": [
+       150,
+       280
+      ],
+      "message": "主轴 200 转稳定转速应在 150~280 rpm"
+     },
+     {
+      "type": "assert",
+      "actual": "sp_run.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "200 转稳定运转时设备状态应为 Idle"
+     },
+     {
+      "type": "print",
+      "value": "${sp_run.rpm}",
+      "label": "主轴 200 转实测转速（rpm）"
+     },
+     {
+      "type": "input",
+      "variable": "meas_runout",
+      "message": "主轴正以约 200 转运转：请读取百分表径向最大与最小读数差（mm，应 ≤0.02）后输入",
+      "min": 0,
+      "max": 0.5,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "spindle_off",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "sp_run_stop"
+     },
+     {
+      "type": "assert",
+      "actual": "sp_run_stop.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "关闭主轴后转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": 40,
+       "feed": 300,
+       "tolerance": 0.2,
+       "timeout_ms": 30000,
+       "poll_ms": 100
+      },
+      "save_as": "runout_up"
+     },
+     {
+      "type": "assert",
+      "actual": "runout_up.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "按方案关闭主轴后 Z 轴上升 40mm 应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_spindle_runout_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_spindle_runout_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_runout",
+      "operator": "between",
+      "expected": [
+       0,
+       0.02
+      ],
+      "message": "主轴径向跳动应在 2 丝以内（≤0.02 mm）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_square_tool",
+    "name": "装工装：加长钨钢棒 T3（垂直度）",
+    "protocol": "carvera",
+    "timeout_ms": 300000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_square_tool_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_square_tool_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk2_square_tool_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_square_tool_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_square_tool_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "clearance",
+       "timeout_ms": 60000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk2_square_tool_pre_clear"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_square_tool_pre_clear.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 clearance 完成后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【换刀准备·目标 加长钨钢棒 T3】主轴当前是刚做完径向跳动的默认钨钢棒 T2，请用手扶稳防掉落；百分表固定块按方案保留不拆。准备好后点【继续】，脚本自动松刀 M490.2 并等回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "M490.2",
+       "timeout_ms": 120000,
+       "include_info": true
+      },
+      "save_as": "mk2_square_tool_loose"
+     },
+     {
+      "type": "print",
+      "value": "${mk2_square_tool_loose}",
+      "label": "M490.2 回显"
+     },
+     {
+      "type": "assert",
+      "actual": "${mk2_square_tool_loose}",
+      "operator": "contains",
+      "expected": "ok",
+      "message": "M490.2 松/夹刀未应答 ok，请检查气压与打刀机构"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 30000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_square_tool_loose_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_square_tool_loose_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "M490.2 执行完成后应回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": -1
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": -1
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "tool.number",
+       "operator": "equals",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": -1
+      },
+      "save_as": "mk2_square_tool_empty"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_square_tool_empty.tool.number",
+      "operator": "equals",
+      "expected": -1,
+      "message": "当前刀号回读应为 T-1"
+     },
+     {
+      "type": "confirm",
+      "message": "【装刀提示·装入 加长钨钢棒 T3】换入加长钨钢棒 T3 插到底，百分表固定块保持不拆。确认插到底并用手托稳后点【继续】，脚本自动夹紧 M490.1、等 Idle 并核验刀号"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "M490.1",
+       "timeout_ms": 120000,
+       "include_info": true
+      },
+      "save_as": "mk2_square_tool_clamp"
+     },
+     {
+      "type": "print",
+      "value": "${mk2_square_tool_clamp}",
+      "label": "M490.1 回显"
+     },
+     {
+      "type": "assert",
+      "actual": "${mk2_square_tool_clamp}",
+      "operator": "contains",
+      "expected": "ok",
+      "message": "M490.1 松/夹刀未应答 ok，请检查气压与打刀机构"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 30000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_square_tool_clamp_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_square_tool_clamp_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "M490.1 执行完成后应回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": 3
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "tool.number",
+       "operator": "equals",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": 3
+      },
+      "save_as": "mk2_square_tool_tool"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_square_tool_tool.tool.number",
+      "operator": "equals",
+      "expected": 3,
+      "message": "当前刀号回读应为 T3"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_square_tool_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_square_tool_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_squareness_x",
+    "name": "Z 轴垂直度：左右（50mm ≤0.2mm）",
+    "protocol": "carvera",
+    "timeout_ms": 180000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_squareness_x_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_x_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk2_squareness_x_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_x_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_x_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【垂直度测量·左右方向】请确认百分表固定块不拆、表针按「左右方向」预压对准加长钨钢棒 T3，准备好后点【继续】，脚本先记录上端表读，再按 Excel 命令 `G91G1Z-50F200` 下移 50mm 记录下端表读，最后升回 50mm"
+     },
+     {
+      "type": "input",
+      "variable": "meas_sq_x_top",
+      "message": "移动前上端位置：请读取并输入百分表当前数值（mm，带正负号均可）",
+      "min": -20,
+      "max": 20,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": -50,
+       "feed": 200,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 100
+      },
+      "save_as": "mk2_squareness_x_zdown"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_x_zdown.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "G91G1Z-50F200 执行完成后应回 Idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_sq_x_bot",
+      "message": "下移 50mm 后下端位置：请读取并输入百分表当前数值（mm），随后脚本自动上升 50mm",
+      "min": -20,
+      "max": 20,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_sq_x",
+      "expression": "abs(${meas_sq_x_bot} - ${meas_sq_x_top})"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": 50,
+       "feed": 200,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 100
+      },
+      "save_as": "mk2_squareness_x_zup"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_x_zup.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 轴上升 50mm 恢复后应回 Idle"
+     },
+     {
+      "type": "print",
+      "value": "左右方向：上端读数 ${meas_sq_x_top}，下端读数 ${meas_sq_x_bot}，5cm 垂直度误差 ${meas_sq_x} mm（≤0.2mm）",
+      "label": "垂直度结果"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_sq_x",
+      "operator": "between",
+      "expected": [
+       0,
+       0.2
+      ],
+      "message": "左右方向 Z 轴垂直度（移动 5 厘米）误差应在 0.2mm 内"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_squareness_x_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_x_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_squareness_y",
+    "name": "Z 轴垂直度：前后（50mm ≤0.2mm）",
+    "protocol": "carvera",
+    "timeout_ms": 180000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_squareness_y_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_y_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk2_squareness_y_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_y_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_y_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【垂直度测量·前后方向】请确认百分表固定块不拆、表针按「前后方向」预压对准加长钨钢棒 T3，准备好后点【继续】，脚本先记录上端表读，再按 Excel 命令 `G91G1Z-50F200` 下移 50mm 记录下端表读，最后升回 50mm"
+     },
+     {
+      "type": "input",
+      "variable": "meas_sq_y_top",
+      "message": "移动前上端位置：请读取并输入百分表当前数值（mm，带正负号均可）",
+      "min": -20,
+      "max": 20,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": -50,
+       "feed": 200,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 100
+      },
+      "save_as": "mk2_squareness_y_zdown"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_y_zdown.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "G91G1Z-50F200 执行完成后应回 Idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_sq_y_bot",
+      "message": "下移 50mm 后下端位置：请读取并输入百分表当前数值（mm），随后脚本自动上升 50mm",
+      "min": -20,
+      "max": 20,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_sq_y",
+      "expression": "abs(${meas_sq_y_bot} - ${meas_sq_y_top})"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": 50,
+       "feed": 200,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 100
+      },
+      "save_as": "mk2_squareness_y_zup"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_y_zup.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 轴上升 50mm 恢复后应回 Idle"
+     },
+     {
+      "type": "print",
+      "value": "前后方向：上端读数 ${meas_sq_y_top}，下端读数 ${meas_sq_y_bot}，5cm 垂直度误差 ${meas_sq_y} mm（≤0.2mm）",
+      "label": "垂直度结果"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_sq_y",
+      "operator": "between",
+      "expected": [
+       0,
+       0.2
+      ],
+      "message": "前后方向 Z 轴垂直度（移动 5 厘米）误差应在 0.2mm 内"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_squareness_y_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_squareness_y_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_rotary_360",
+    "name": "4 轴正反 360°（回位 ≤0.1°）",
+    "protocol": "carvera",
+    "timeout_ms": 240000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_rotary_360_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_rotary_360_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -5,
+       "feed": 300,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "rot_pre_z_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "rot_pre_z_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -5 后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【旋转轴工装接入】垂直度/跳动已完成：请**取下百分表及表架**（不得留在台面上），主轴上的加长棒确认不干涉；按方案关机断电接好 4 轴工装后开机（已接好可直接确认），在卡盘贴好指向主轴箱中心的箭头标签。点【继续】自动全轴回零并正转 360°、再反转 360°"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "rot360_home_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "rot360_home_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "rot0"
+     },
+     {
+      "type": "assert",
+      "actual": "rot0.mpos.3",
+      "operator": "exists",
+      "expected": null,
+      "message": "4 轴归零后未读到 A 轴机械坐标"
+     },
+     {
+      "type": "print",
+      "value": "${rot0.mpos.3}",
+      "label": "A 轴归零基准机械坐标"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "A",
+       "distance": 360,
+       "feed": 1500,
+       "tolerance": 0.1,
+       "timeout_ms": 90000,
+       "poll_ms": 100
+      },
+      "save_as": "rot_fwd"
+     },
+     {
+      "type": "assert",
+      "actual": "rot_fwd.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "A 正转 360° 后应回 Idle"
+     },
+     {
+      "type": "print",
+      "value": "${rot_fwd.mpos.3}",
+      "label": "正转 360° 后 A 机械坐标"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "A",
+       "distance": -360,
+       "feed": 1500,
+       "tolerance": 0.1,
+       "timeout_ms": 90000,
+       "poll_ms": 100
+      },
+      "save_as": "rot_back"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "rot_back_st"
+     },
+     {
+      "type": "assert",
+      "actual": "rot_back_st.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "A 反转 360° 后应回 Idle"
+     },
+     {
+      "type": "calc",
+      "variable": "rot_home_err",
+      "expression": "abs((${rot_back_st.mpos.3}) - (${rot0.mpos.3}))"
+     },
+     {
+      "type": "print",
+      "value": "反转 360° 回位偏差：${rot_home_err}°",
+      "label": "4 轴回位误差"
+     },
+     {
+      "type": "assert",
+      "actual": "rot_home_err",
+      "operator": "lte",
+      "expected": 0.1,
+      "message": "正反 360° 后 A 回原位误差应 ≤0.1°"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_rotary_360_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_rotary_360_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_rotary_visual",
+    "name": "旋转方向与箭头回位目视",
+    "protocol": "carvera",
+    "timeout_ms": 60000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_rotary_visual_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_rotary_visual_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "input",
+      "variable": "judge_rot_dir",
+      "message": "目视确认：正反转方向符合右手螺旋定则，且卡盘箭头已回到初始指向？（是=合格）",
+      "min": 0,
+      "max": 1,
+      "input_mode": "yes_no"
+     },
+     {
+      "type": "assert",
+      "actual": "judge_rot_dir",
+      "operator": "equals",
+      "expected": 1,
+      "message": "目视确认：正反转方向符合右手螺旋定则，且卡盘箭头已回到初始指向？（是=合格）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_rotary_visual_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_rotary_visual_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_rotary_rehome",
+    "name": "4 轴 45° 设 A=0 重启回 Work Origin",
+    "protocol": "carvera",
+    "timeout_ms": 300000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_rotary_rehome_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_rotary_rehome_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "A",
+       "distance": 45,
+       "feed": 900,
+       "tolerance": 0.1,
+       "timeout_ms": 30000
+      },
+      "save_as": "rot45"
+     },
+     {
+      "type": "assert",
+      "actual": "rot45.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "A 转到 45° 后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "卡盘箭头已随 A 轴转过 45°：请在箭头**当前所指的物理位置贴好标记线**（作为回位基准），点【继续】脚本将当前位置设为 A=0 （写 EEPROM）并执行 Reset 重启、重新回零后回 Work Origin"
+     },
+     {
+      "type": "execute",
+      "operation": "set_work_position",
+      "params": {
+       "axis": "A",
+       "value": 0
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "wpos.3",
+       "operator": "between",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": [
+        -0.1,
+        0.1
+       ]
+      },
+      "save_as": "rot_w0"
+     },
+     {
+      "type": "assert",
+      "actual": "rot_w0.wpos.3",
+      "operator": "between",
+      "expected": [
+       -0.1,
+       0.1
+      ],
+      "message": "设置后 A 工作坐标应为 0"
+     },
+     {
+      "type": "execute",
+      "operation": "reset",
+      "params": {
+       "timeout_ms": 15000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 4500
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 180000,
+       "poll_ms": 500,
+       "expected": "Idle"
+      },
+      "save_as": "rot_rs_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "rot_rs_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Reset 重启（3 秒延迟）后设备应恢复并回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "rot_rs_home_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "rot_rs_home_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "work_origin",
+       "timeout_ms": 90000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 90000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "rot_goto_origin"
+     },
+     {
+      "type": "assert",
+      "actual": "rot_goto_origin.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 work_origin 完成后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "rot_origin"
+     },
+     {
+      "type": "assert",
+      "actual": "rot_origin.wpos.3",
+      "operator": "between",
+      "expected": [
+       -0.1,
+       0.1
+      ],
+      "message": "回 Work Origin 后 A 工作坐标应在 0±0.1° 内"
+     },
+     {
+      "type": "print",
+      "value": "回 Work Origin 后 A：WPos=${rot_origin.wpos.3}°，MPos=${rot_origin.mpos.3}",
+      "label": "A 回工作原点坐标"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_rotary_rehome_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_rotary_rehome_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_rotary_rehome_visual",
+    "name": "回工作原点箭头对准目视",
+    "protocol": "carvera",
+    "timeout_ms": 60000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_rotary_rehome_visual_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_rotary_rehome_visual_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "input",
+      "variable": "judge_rot_rehome",
+      "message": "目视确认：回到 Work Origin 后卡盘箭头与刚才贴的标记对准（误差 ≤0.1°）？（是=合格）",
+      "min": 0,
+      "max": 1,
+      "input_mode": "yes_no"
+     },
+     {
+      "type": "assert",
+      "actual": "judge_rot_rehome",
+      "operator": "equals",
+      "expected": 1,
+      "message": "目视确认：回到 Work Origin 后卡盘箭头与刚才贴的标记对准（误差 ≤0.1°）？（是=合格）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_rotary_rehome_visual_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_rotary_rehome_visual_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk2_5th_axis",
+    "name": "5 轴功能与零点开关（check_5th）",
+    "protocol": "carvera",
+    "timeout_ms": 120000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_5th_axis_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_5th_axis_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk2_5th_axis_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_5th_axis_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_5th_axis_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【5 轴功能测试】按方案使用 4 轴工装测试 5 轴：请确认 5 轴驱动已接好、零点开关与运动路径无干涉，点【继续】自动执行 `check_5th`（正转找零点后反转回位）。若失败机器会置 H=2 告警，可在重试时按提示处理"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "check_5th",
+       "timeout_ms": 30000,
+       "include_info": true
+      },
+      "save_as": "chk5_head"
+     },
+     {
+      "type": "print",
+      "value": "${chk5_head}",
+      "label": "check_5th 启动回显"
+     },
+     {
+      "type": "assert",
+      "actual": "chk5_head",
+      "operator": "contains",
+      "expected": "check_5th beginning",
+      "message": "check_5th 未输出 beginning（机器配置未开启 5 轴测试权限或固件不支持）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 60000,
+       "poll_ms": 100,
+       "expected": "Idle"
+      },
+      "save_as": "chk5_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "chk5_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "check_5th 后应保持 Idle；进入 Alarm（H=2）说明 5 轴零点未触发或一直触发"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "chk5_st"
+     },
+     {
+      "type": "assert",
+      "actual": "chk5_st.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "5 轴测试后状态回读应为 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk2_5th_axis_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk2_5th_axis_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_home_repeat_x",
+    "name": "X 轴归零重复精度（2 次 ≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 300000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_home_repeat_x_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_x_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_home_repeat_x_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_x_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_x_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【准备归零重复精度】旋转轴项目已全部完成：请确认台面上的 4 轴工装与全轴归零、对刀器位置均无干涉（有干涉就先拆下/移开并收好，确保后续对刀与探测安全），并在主轴左前侧固定百分表对准 X 归零基准。注意 `$H` 会驱动 X/Y/Z/A 全部回零，确认全轴与百分表无干涉后点【继续】做第 1 次归零"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk3_home_repeat_x_h1_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_x_h1_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_hx1",
+      "message": "第 1 次归零到位：请读取百分表当前数值并输入（mm，带正负号均可，脚本自动求两次差值）",
+      "min": -2,
+      "max": 2,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk3_home_repeat_x_h2_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_x_h2_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_hx2",
+      "message": "第 2 次归零到位：请读取百分表当前数值并输入（mm），随后自动计算 |第2次−第1次|",
+      "min": -2,
+      "max": 2,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_hdx",
+      "expression": "abs(${meas_hx1} - ${meas_hx2})"
+     },
+     {
+      "type": "print",
+      "value": "X 轴两次归零读数 ${meas_hx1} / ${meas_hx2} mm，差值 ${meas_hdx} mm（判据 ≤0.015mm）",
+      "label": "X 归零重复精度"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_hdx",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "X 轴两次归零差值应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_home_repeat_x_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_x_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_home_repeat_y",
+    "name": "Y 轴归零重复精度（2 次 ≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 300000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_home_repeat_y_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_y_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_home_repeat_y_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_y_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_y_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【Y 归零重复精度】请把百分表对到 Y 轴归零基准面（确认 4 轴工装已移开或与回零路径无干涉），确认表针在全轴回零移动中不超限、不碰卡爪后点【继续】"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk3_home_repeat_y_h1_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_y_h1_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_hy1",
+      "message": "第 1 次归零到位：请读取百分表当前数值并输入（mm，带正负号均可，脚本自动求两次差值）",
+      "min": -2,
+      "max": 2,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk3_home_repeat_y_h2_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_y_h2_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_hy2",
+      "message": "第 2 次归零到位：请读取百分表当前数值并输入（mm），随后自动计算 |第2次−第1次|",
+      "min": -2,
+      "max": 2,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_hdy",
+      "expression": "abs(${meas_hy1} - ${meas_hy2})"
+     },
+     {
+      "type": "print",
+      "value": "Y 轴两次归零读数 ${meas_hy1} / ${meas_hy2} mm，差值 ${meas_hdy} mm（判据 ≤0.015mm）",
+      "label": "Y 归零重复精度"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_hdy",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "Y 轴两次归零差值应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_home_repeat_y_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_y_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_home_repeat_z",
+    "name": "Z 轴归零重复精度（2 次 ≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 300000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_home_repeat_z_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_z_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_home_repeat_z_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_z_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_z_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【Z 归零重复精度】请把百分表对到 Z 轴归零基准面（Z 顶归零位附近），表针预留上抬与回落行程后点【继续】"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk3_home_repeat_z_h1_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_z_h1_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_hz1",
+      "message": "第 1 次归零到位：请读取百分表当前数值并输入（mm，带正负号均可，脚本自动求两次差值）",
+      "min": -2,
+      "max": 2,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk3_home_repeat_z_h2_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_z_h2_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_hz2",
+      "message": "第 2 次归零到位：请读取百分表当前数值并输入（mm），随后自动计算 |第2次−第1次|",
+      "min": -2,
+      "max": 2,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_hdz",
+      "expression": "abs(${meas_hz1} - ${meas_hz2})"
+     },
+     {
+      "type": "print",
+      "value": "Z 轴两次归零读数 ${meas_hz1} / ${meas_hz2} mm，差值 ${meas_hdz} mm（判据 ≤0.015mm）",
+      "label": "Z 归零重复精度"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_hdz",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "Z 轴两次归零差值应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_home_repeat_z_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_home_repeat_z_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_calib_repeat",
+    "name": "自动对刀器回差（Calibrate 2 次 ≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 300000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_calib_repeat_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_calib_repeat_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "cal_pre_st"
+     },
+     {
+      "type": "assert",
+      "actual": "cal_pre_st.tool.number",
+      "operator": "between",
+      "expected": [
+       1,
+       99
+      ],
+      "message": "本项 Calibrate 需主轴装有钨钢棒/刀具（刀号 1~99），空刀 T-1 或激光刀号会被固件拒绝"
+     },
+     {
+      "type": "confirm",
+      "message": "【自动对刀器回差】主轴当前为加长棒 T3（用于触碰自动对刀器测刀长）。请确认自动对刀器顶面清洁无遮挡、台面百分表/磁座与到对刀器位置（AutoLevel/对刀区）的移动路径无干涉，对刀时请勿用手触碰，点【继续】自动 HOME 并连做 2 次 Calibrate"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "calrep_home_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "calrep_home_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "calibrate_tool",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "cal1"
+     },
+     {
+      "type": "assert",
+      "actual": "cal1.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "第 1 次 Calibrate（Done ATC）后应为 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "cal1.tool.tlo",
+      "operator": "exists",
+      "expected": null,
+      "message": "第 1 次 Calibrate 未回读 TLO"
+     },
+     {
+      "type": "print",
+      "value": "${cal1.tool.tlo}",
+      "label": "第 1 次 Calibrate TLO"
+     },
+     {
+      "type": "execute",
+      "operation": "calibrate_tool",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "cal2"
+     },
+     {
+      "type": "assert",
+      "actual": "cal2.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "第 2 次 Calibrate（Done ATC）后应为 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "cal2.tool.tlo",
+      "operator": "exists",
+      "expected": null,
+      "message": "第 2 次 Calibrate 未回读 TLO"
+     },
+     {
+      "type": "print",
+      "value": "${cal2.tool.tlo}",
+      "label": "第 2 次 Calibrate TLO"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_calib_range",
+      "expression": "abs((${cal1.tool.tlo}) - (${cal2.tool.tlo}))"
+     },
+     {
+      "type": "print",
+      "value": "两次 TLO 差值（自动对刀器回差）：${meas_calib_range} mm",
+      "label": "对刀器回差"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_calib_range",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "两次 Calibrate 回差应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_calib_repeat_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_calib_repeat_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_backlash_xn",
+    "name": "X 轴负向移动回差（≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 120000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_xn_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xn_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_backlash_xn_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xn_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xn_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -10,
+       "feed": 300,
+       "tolerance": 0.1,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_xn_zlift_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xn_zlift_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -10 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "X",
+       "position": -30,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_xn_start_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xn_start_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "X 移到机械坐标 -30 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk3_backlash_xn_at_start"
+     },
+     {
+      "type": "confirm",
+      "message": "【X- 移动回差】X 已移到安全起点（机械坐标约 -30 mm，当前回读 ${mk3_backlash_xn_at_start.mpos.0} mm）。请将百分表表针预压在该轴基准面并调零、确认前后 ±10mm（Z 向 ±5mm）无干涉后点【继续】自动往返回起点"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": -10,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": 10,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_xn_back"
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 300
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_xn_idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_mv_xn",
+      "message": "已返回起点：请输入百分表当前读数（mm，正负号直接填，脚本自动取绝对值；回差判据 ≤0.015mm）",
+      "min": -0.5,
+      "max": 0.5,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_mv_xn_abs",
+      "expression": "abs(${meas_mv_xn})"
+     },
+     {
+      "type": "print",
+      "value": "X- 移动回差：表读数 ${meas_mv_xn} mm，绝对回差 ${meas_mv_xn_abs} mm（≤0.015mm 合格）",
+      "label": "X- 移动回差"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_mv_xn_abs",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "X- 移动回差应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_xn_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xn_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_backlash_xp",
+    "name": "X 轴正向移动回差（≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 120000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_xp_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xp_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_backlash_xp_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xp_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xp_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -10,
+       "feed": 300,
+       "tolerance": 0.1,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_xp_zlift_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xp_zlift_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -10 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "X",
+       "position": -30,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_xp_start_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xp_start_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "X 移到机械坐标 -30 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk3_backlash_xp_at_start"
+     },
+     {
+      "type": "confirm",
+      "message": "【X+ 移动回差】X 已移到安全起点（机械坐标约 -30 mm，当前回读 ${mk3_backlash_xp_at_start.mpos.0} mm）。请将百分表表针预压在该轴基准面并调零、确认前后 ±10mm（Z 向 ±5mm）无干涉后点【继续】自动往返回起点"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": 10,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": -10,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_xp_back"
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 300
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_xp_idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_mv_xp",
+      "message": "已返回起点：请输入百分表当前读数（mm，正负号直接填，脚本自动取绝对值；回差判据 ≤0.015mm）",
+      "min": -0.5,
+      "max": 0.5,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_mv_xp_abs",
+      "expression": "abs(${meas_mv_xp})"
+     },
+     {
+      "type": "print",
+      "value": "X+ 移动回差：表读数 ${meas_mv_xp} mm，绝对回差 ${meas_mv_xp_abs} mm（≤0.015mm 合格）",
+      "label": "X+ 移动回差"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_mv_xp_abs",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "X+ 移动回差应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_xp_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_xp_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_backlash_yn",
+    "name": "Y 轴负向移动回差（≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 120000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_yn_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yn_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_backlash_yn_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yn_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yn_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -10,
+       "feed": 300,
+       "tolerance": 0.1,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_yn_zlift_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yn_zlift_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -10 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Y",
+       "position": -30,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_yn_start_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yn_start_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Y 移到机械坐标 -30 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk3_backlash_yn_at_start"
+     },
+     {
+      "type": "confirm",
+      "message": "【Y- 移动回差】Y 已移到安全起点（机械坐标约 -30 mm，当前回读 ${mk3_backlash_yn_at_start.mpos.1} mm）。请将百分表表针预压在该轴基准面并调零、确认前后 ±10mm（Z 向 ±5mm）无干涉后点【继续】自动往返回起点"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": -10,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": 10,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_yn_back"
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 300
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_yn_idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_mv_yn",
+      "message": "已返回起点：请输入百分表当前读数（mm，正负号直接填，脚本自动取绝对值；回差判据 ≤0.015mm）",
+      "min": -0.5,
+      "max": 0.5,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_mv_yn_abs",
+      "expression": "abs(${meas_mv_yn})"
+     },
+     {
+      "type": "print",
+      "value": "Y- 移动回差：表读数 ${meas_mv_yn} mm，绝对回差 ${meas_mv_yn_abs} mm（≤0.015mm 合格）",
+      "label": "Y- 移动回差"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_mv_yn_abs",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "Y- 移动回差应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_yn_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yn_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_backlash_yp",
+    "name": "Y 轴正向移动回差（≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 120000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_yp_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yp_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_backlash_yp_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yp_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yp_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -10,
+       "feed": 300,
+       "tolerance": 0.1,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_yp_zlift_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yp_zlift_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -10 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Y",
+       "position": -30,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_yp_start_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yp_start_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Y 移到机械坐标 -30 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk3_backlash_yp_at_start"
+     },
+     {
+      "type": "confirm",
+      "message": "【Y+ 移动回差】Y 已移到安全起点（机械坐标约 -30 mm，当前回读 ${mk3_backlash_yp_at_start.mpos.1} mm）。请将百分表表针预压在该轴基准面并调零、确认前后 ±10mm（Z 向 ±5mm）无干涉后点【继续】自动往返回起点"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": 10,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": -10,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_yp_back"
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 300
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_yp_idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_mv_yp",
+      "message": "已返回起点：请输入百分表当前读数（mm，正负号直接填，脚本自动取绝对值；回差判据 ≤0.015mm）",
+      "min": -0.5,
+      "max": 0.5,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_mv_yp_abs",
+      "expression": "abs(${meas_mv_yp})"
+     },
+     {
+      "type": "print",
+      "value": "Y+ 移动回差：表读数 ${meas_mv_yp} mm，绝对回差 ${meas_mv_yp_abs} mm（≤0.015mm 合格）",
+      "label": "Y+ 移动回差"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_mv_yp_abs",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "Y+ 移动回差应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_yp_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_yp_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_backlash_zn",
+    "name": "Z 轴负向移动回差（≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 120000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_zn_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zn_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_backlash_zn_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zn_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zn_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -30,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_zn_start_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zn_start_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -30 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk3_backlash_zn_at_start"
+     },
+     {
+      "type": "confirm",
+      "message": "【Z- 移动回差】Z 已移到安全起点（机械坐标约 -30 mm，当前回读 ${mk3_backlash_zn_at_start.mpos.2} mm）。请将百分表表针预压在该轴基准面并调零、确认前后 ±10mm（Z 向 ±5mm）无干涉后点【继续】自动往返回起点"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": -5,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": 5,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_zn_back"
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 300
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_zn_idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_mv_zn",
+      "message": "已返回起点：请输入百分表当前读数（mm，正负号直接填，脚本自动取绝对值；回差判据 ≤0.015mm）",
+      "min": -0.5,
+      "max": 0.5,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_mv_zn_abs",
+      "expression": "abs(${meas_mv_zn})"
+     },
+     {
+      "type": "print",
+      "value": "Z- 移动回差：表读数 ${meas_mv_zn} mm，绝对回差 ${meas_mv_zn_abs} mm（≤0.015mm 合格）",
+      "label": "Z- 移动回差"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_mv_zn_abs",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "Z- 移动回差应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_zn_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zn_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_backlash_zp",
+    "name": "Z 轴正向移动回差（≤0.015mm）",
+    "protocol": "carvera",
+    "timeout_ms": 120000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_zp_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zp_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_backlash_zp_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zp_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zp_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -30,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_zp_start_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zp_start_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -30 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk3_backlash_zp_at_start"
+     },
+     {
+      "type": "confirm",
+      "message": "【Z+ 移动回差】Z 已移到安全起点（机械坐标约 -30 mm，当前回读 ${mk3_backlash_zp_at_start.mpos.2} mm）。请将百分表表针预压在该轴基准面并调零、确认前后 ±10mm（Z 向 ±5mm）无干涉后点【继续】自动往返回起点"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": 5,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": -5,
+       "feed": 300,
+       "tolerance": 0.05,
+       "timeout_ms": 30000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_backlash_zp_back"
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 300
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_zp_idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_mv_zp",
+      "message": "已返回起点：请输入百分表当前读数（mm，正负号直接填，脚本自动取绝对值；回差判据 ≤0.015mm）",
+      "min": -0.5,
+      "max": 0.5,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_mv_zp_abs",
+      "expression": "abs(${meas_mv_zp})"
+     },
+     {
+      "type": "print",
+      "value": "Z+ 移动回差：表读数 ${meas_mv_zp} mm，绝对回差 ${meas_mv_zp_abs} mm（≤0.015mm 合格）",
+      "label": "Z+ 移动回差"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_mv_zp_abs",
+      "operator": "between",
+      "expected": [
+       0,
+       0.015
+      ],
+      "message": "Z+ 移动回差应 ≤0.015 mm（1.5 丝）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_backlash_zp_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_backlash_zp_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_screw_noise",
+    "name": "丝杆异响检查（三轴自动往返听声）",
+    "protocol": "carvera",
+    "timeout_ms": 240000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_screw_noise_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_screw_noise_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_screw_noise_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_screw_noise_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_screw_noise_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【丝杆异响听声准备】请先把百分表表针**退开脱离工件接触**（避免大行程往返打弯表针）或取下百分表，确认 X/Y/Z 往返区域无干涉后点【继续】。脚本将自动驱动 X/Y 各 50mm、Z 40mm 往返各 2 次供听声（约半分钟）"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "X",
+       "position": -30,
+       "feed": 800,
+       "tolerance": 0.3,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_screw_noise_x0_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_screw_noise_x0_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "X 移到机械坐标 -30 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": -50,
+       "feed": 1000,
+       "tolerance": 0.3,
+       "timeout_ms": 30000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": 50,
+       "feed": 1000,
+       "tolerance": 0.3,
+       "timeout_ms": 30000
+      },
+      "save_as": "mk3_screw_noise_x_end1"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": -50,
+       "feed": 1000,
+       "tolerance": 0.3,
+       "timeout_ms": 30000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": 50,
+       "feed": 1000,
+       "tolerance": 0.3,
+       "timeout_ms": 30000
+      },
+      "save_as": "mk3_screw_noise_x_end2"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Y",
+       "position": -30,
+       "feed": 800,
+       "tolerance": 0.3,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_screw_noise_y0_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_screw_noise_y0_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Y 移到机械坐标 -30 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": -50,
+       "feed": 1000,
+       "tolerance": 0.3,
+       "timeout_ms": 30000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": 50,
+       "feed": 1000,
+       "tolerance": 0.3,
+       "timeout_ms": 30000
+      },
+      "save_as": "mk3_screw_noise_y_end1"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": -50,
+       "feed": 1000,
+       "tolerance": 0.3,
+       "timeout_ms": 30000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": 50,
+       "feed": 1000,
+       "tolerance": 0.3,
+       "timeout_ms": 30000
+      },
+      "save_as": "mk3_screw_noise_y_end2"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -25,
+       "feed": 400,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_screw_noise_z0_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_screw_noise_z0_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -25 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": -40,
+       "feed": 600,
+       "tolerance": 0.2,
+       "timeout_ms": 30000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Z",
+       "distance": 40,
+       "feed": 600,
+       "tolerance": 0.2,
+       "timeout_ms": 30000
+      },
+      "save_as": "mk3_screw_noise_z_end"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_screw_noise_move_idle"
+     },
+     {
+      "type": "input",
+      "variable": "judge_screw_noise",
+      "message": "刚才 X/Y/Z 自动往返过程中丝杆无异响、运行平稳？（是=合格）",
+      "min": 0,
+      "max": 1,
+      "input_mode": "yes_no"
+     },
+     {
+      "type": "assert",
+      "actual": "judge_screw_noise",
+      "operator": "equals",
+      "expected": 1,
+      "message": "刚才 X/Y/Z 自动往返过程中丝杆无异响、运行平稳？（是=合格）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_screw_noise_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_screw_noise_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_x_parallel",
+    "name": "X 轴与台面平行度（250mm ≤0.2mm）",
+    "protocol": "carvera",
+    "timeout_ms": 180000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_x_parallel_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_x_parallel_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_x_parallel_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_x_parallel_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_x_parallel_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "X",
+       "position": -25,
+       "feed": 600,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_x_parallel_start_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_x_parallel_start_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "X 移到机械坐标 -25 后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【X 轴平行度】X 已移到测量起点（机械坐标约 -25mm）。请确认百分表压在台面铝板有效测量面上、预压适中，且沿测量方向行程 250mm 路径无干涉（避开螺丝孔与台边台阶），点【继续】记录起点读数"
+     },
+     {
+      "type": "input",
+      "variable": "meas_par_x_a",
+      "message": "起点读数（X≈-25mm）：输入当前百分表数值（mm）",
+      "min": -20,
+      "max": 20,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": -250,
+       "feed": 1000,
+       "tolerance": 0.2,
+       "timeout_ms": 60000,
+       "poll_ms": 100
+      }
+     },
+     {
+      "type": "input",
+      "variable": "meas_par_x_b",
+      "message": "终点读数（X 已走 -250mm）：输入当前百分表数值（mm），随后脚本自动退回起点",
+      "min": -20,
+      "max": 20,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": 250,
+       "feed": 1000,
+       "tolerance": 0.2,
+       "timeout_ms": 60000,
+       "poll_ms": 100
+      },
+      "save_as": "mk3_x_parallel_back"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_x_parallel_back_idle"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_par_x",
+      "expression": "abs(${meas_par_x_b} - ${meas_par_x_a})"
+     },
+     {
+      "type": "print",
+      "value": "X 平行度起止表读 ${meas_par_x_a} / ${meas_par_x_b}，差值 ${meas_par_x} mm（250mm 内应 ≤0.2mm）",
+      "label": "X 平行度"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_par_x",
+      "operator": "between",
+      "expected": [
+       0,
+       0.2
+      ],
+      "message": "X 轴与台面平行度在 250mm 内应 ≤0.2 mm"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_x_parallel_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_x_parallel_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk3_y_parallel",
+    "name": "Y 轴与台面平行度（180mm ≤0.2mm）",
+    "protocol": "carvera",
+    "timeout_ms": 180000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_y_parallel_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_y_parallel_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk3_y_parallel_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_y_parallel_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_y_parallel_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Y",
+       "position": -20,
+       "feed": 600,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_y_parallel_start_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_y_parallel_start_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Y 移到机械坐标 -20 后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【Y 轴平行度】Y 已移到测量起点（机械坐标约 -20mm）。请确认百分表压在台面铝板有效测量面上、预压适中，且沿测量方向行程 180mm 路径无干涉（避开螺丝孔与台边台阶），点【继续】记录起点读数"
+     },
+     {
+      "type": "input",
+      "variable": "meas_par_y_a",
+      "message": "起点读数（Y≈-20mm）：输入当前百分表数值（mm）",
+      "min": -20,
+      "max": 20,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": -180,
+       "feed": 1000,
+       "tolerance": 0.2,
+       "timeout_ms": 60000,
+       "poll_ms": 100
+      }
+     },
+     {
+      "type": "input",
+      "variable": "meas_par_y_b",
+      "message": "终点读数（Y 已走 -180mm）：输入当前百分表数值（mm），随后脚本自动退回起点",
+      "min": -20,
+      "max": 20,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "Y",
+       "distance": 180,
+       "feed": 1000,
+       "tolerance": 0.2,
+       "timeout_ms": 60000,
+       "poll_ms": 100
+      },
+      "save_as": "mk3_y_parallel_back"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_y_parallel_back_idle"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_par_y",
+      "expression": "abs(${meas_par_y_b} - ${meas_par_y_a})"
+     },
+     {
+      "type": "print",
+      "value": "Y 平行度起止表读 ${meas_par_y_a} / ${meas_par_y_b}，差值 ${meas_par_y} mm（180mm 内应 ≤0.2mm）",
+      "label": "Y 平行度"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -15,
+       "feed": 400,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk3_y_parallel_zsafe_after_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_y_parallel_zsafe_after_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -15 后应回 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_par_y",
+      "operator": "between",
+      "expected": [
+       0,
+       0.2
+      ],
+      "message": "Y 轴与台面平行度在 180mm 内应 ≤0.2 mm"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk3_y_parallel_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk3_y_parallel_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_usb_charge",
+    "name": "后侧 USB 充电（R17-1）",
+    "protocol": "carvera",
+    "timeout_ms": 90000,
+    "retries": 0,
+    "on_fail": "continue",
+    "retry_ask": true,
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_usb_charge_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_usb_charge_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "confirm",
+      "message": "请将 USB 充电线/负载插到机器后侧 USB 口检查接口与充电接触（完成后点【继续】，脚本自动核验机器通讯与状态；异常可终止测试）"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "st_usb"
+     },
+     {
+      "type": "assert",
+      "actual": "st_usb.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "检查 USB 充电时机器通讯应保持正常 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_usb_charge_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_usb_charge_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ]
+   },
+   {
+    "type": "test",
+    "id": "mk4_manual_calib",
+    "name": "手动对刀器信号（中置磁吸按压/松开）",
+    "protocol": "carvera",
+    "timeout_ms": 180000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_manual_calib_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_manual_calib_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk4_manual_calib_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_manual_calib_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_manual_calib_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -50,
+       "feed": 300,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_manual_calib_zm_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_manual_calib_zm_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -50 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "X",
+       "position": -150,
+       "feed": 600,
+       "tolerance": 0.3,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_manual_calib_xm_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_manual_calib_xm_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "X 移到机械坐标 -150 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Y",
+       "position": -106,
+       "feed": 600,
+       "tolerance": 0.3,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_manual_calib_ym_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_manual_calib_ym_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Y 移到机械坐标 -106 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "diagnose",
+      "params": {},
+      "save_as": "dg_mc_base"
+     },
+     {
+      "type": "print",
+      "value": "按压前基线：probe.calib=${dg_mc_base.probe.calib}，probe.probe=${dg_mc_base.probe.probe}",
+      "label": "手动对刀器基线"
+     },
+     {
+      "type": "confirm",
+      "message": "【手动对刀器信号】三轴已移到中部附近（X≈-150, Y≈-106, Z≈-50，机床坐标负域中部高度）。请把**手动对刀器磁座吸附在主轴夹头上侧**，按压其触头并保持不动后点【继续】自动判定信号翻转"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "diagnose",
+       "path": "probe.calib",
+       "operator": "not_equals",
+       "timeout_ms": 10000,
+       "poll_ms": 30,
+       "expected": "${dg_mc_base.probe.calib}"
+      },
+      "save_as": "dg_mc1"
+     },
+     {
+      "type": "assert",
+      "actual": "dg_mc1.probe.calib",
+      "operator": "not_equals",
+      "expected": "${dg_mc_base.probe.calib}",
+      "message": "按压手动对刀器后 probe.calib 信号未相对基线翻转"
+     },
+     {
+      "type": "confirm",
+      "message": "已检测到对刀器信号翻转：请**松开触头**保持不动，点【继续】自动确认恢复基线"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "diagnose",
+       "path": "probe.calib",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 30,
+       "expected": "${dg_mc_base.probe.calib}"
+      },
+      "save_as": "dg_mc0"
+     },
+     {
+      "type": "assert",
+      "actual": "dg_mc0.probe.calib",
+      "operator": "equals",
+      "expected": "${dg_mc_base.probe.calib}",
+      "message": "松开手动对刀器后信号未恢复基线值"
+     },
+     {
+      "type": "print",
+      "value": "信号变化：${dg_mc_base.probe.calib}→${dg_mc1.probe.calib}→${dg_mc0.probe.calib}",
+      "label": "手动对刀器信号"
+     },
+     {
+      "type": "confirm",
+      "message": "信号验证通过：请**取下磁铁/手动对刀器与连线**，确认夹头周围无遗留物后点【继续】进入锚点 1 标定"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_manual_calib_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_manual_calib_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_anchor_calib",
+    "name": "锚点 1 标定、重启保持与原点核验",
+    "protocol": "carvera",
+    "timeout_ms": 360000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_anchor_calib_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_anchor_calib_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "config_get",
+      "params": {
+       "key": "coordinate.anchor1_x"
+      },
+      "save_as": "anc_old_x"
+     },
+     {
+      "type": "execute",
+      "operation": "config_get",
+      "params": {
+       "key": "coordinate.anchor1_y"
+      },
+      "save_as": "anc_old_y"
+     },
+     {
+      "type": "print",
+      "value": "标定前配置回读：anchor1_x=${anc_old_x}，anchor1_y=${anc_old_y}",
+      "label": "锚点 1 标定前值"
+     },
+     {
+      "type": "confirm",
+      "message": "【锚点 1 标定（Excel R17 第 3 条）】请用手动对刀器标定锚点 1 位置并配置到系统 `coordinate.anchor1_x`、`coordinate.anchor1_y`，配置后点击 **Apply** 生效，并**重启机器**、等自动归零结束且本系统重连后点【继续】。脚本自动回读重启后的 Anchor1 标定值（记入报告，无需手抄），并验证设原点后回到 Anchor1 的位置正确"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 180000,
+       "poll_ms": 500,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_anchor_calib_boot_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_anchor_calib_boot_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "重启归零后设备应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_anchor_calib_boot_mv"
+     },
+     {
+      "type": "execute",
+      "operation": "config_get",
+      "params": {
+       "key": "coordinate.anchor1_x"
+      },
+      "save_as": "anc_x"
+     },
+     {
+      "type": "execute",
+      "operation": "config_get",
+      "params": {
+       "key": "coordinate.anchor1_y"
+      },
+      "save_as": "anc_y"
+     },
+     {
+      "type": "print",
+      "value": "锚点 1 回读标定值：锚点1-X = ${anc_x} mm，锚点1-Y = ${anc_y} mm",
+      "label": "锚点 1-X / 锚点 1-Y（重启后回查）"
+     },
+     {
+      "type": "assert",
+      "actual": "anc_x",
+      "operator": "between",
+      "expected": [
+       -302,
+       0
+      ],
+      "message": "锚点 1-X 机械坐标应在行程范围 -302~0 mm 内"
+     },
+     {
+      "type": "assert",
+      "actual": "anc_y",
+      "operator": "between",
+      "expected": [
+       -212,
+       0
+      ],
+      "message": "锚点 1-Y 机械坐标应在行程范围 -212~0 mm 内"
+     },
+     {
+      "type": "execute",
+      "operation": "set_work_origin",
+      "params": {
+       "x": "${anc_x}",
+       "y": "${anc_y}"
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "anchor1",
+       "timeout_ms": 90000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 90000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_anchor_calib_goto_anc"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_anchor_calib_goto_anc.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 anchor1 完成后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk4_anchor_calib_pos"
+     },
+     {
+      "type": "calc",
+      "variable": "mk4_anchor_calib_dx",
+      "expression": "abs((${mk4_anchor_calib_pos.mpos.0}) - (${anc_x}))"
+     },
+     {
+      "type": "calc",
+      "variable": "mk4_anchor_calib_dy",
+      "expression": "abs((${mk4_anchor_calib_pos.mpos.1}) - (${anc_y}))"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_anchor_calib_dx",
+      "operator": "lte",
+      "expected": 2,
+      "message": "设原点后回 Anchor1 的 X 机械坐标与标定值偏差过大（应 <2mm）"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_anchor_calib_dy",
+      "operator": "lte",
+      "expected": 2,
+      "message": "设原点后回 Anchor1 的 Y 机械坐标与标定值偏差过大（应 <2mm）"
+     },
+     {
+      "type": "print",
+      "value": "回 Anchor1 位置：MPos X=${mk4_anchor_calib_pos.mpos.0} Y=${mk4_anchor_calib_pos.mpos.1}，WPos X=${mk4_anchor_calib_pos.wpos.0} Y=${mk4_anchor_calib_pos.wpos.1}",
+      "label": "Anchor1 原点位置核验"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "clearance",
+       "timeout_ms": 60000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_anchor_calib_back_clear"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_anchor_calib_back_clear.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 clearance 完成后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_anchor_calib_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_anchor_calib_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_probe_tool",
+    "name": "装刀：有线探针 T0",
+    "protocol": "carvera",
+    "timeout_ms": 300000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_probe_tool_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_tool_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk4_probe_tool_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_tool_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_tool_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "clearance",
+       "timeout_ms": 60000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_probe_tool_pre_clear"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_tool_pre_clear.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 clearance 完成后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【换刀准备·目标 有线探针 T0（Probe）】主轴当前是前序加长棒/工装件，请用手扶稳（若已取下为空刀则忽略）；松刀位置已在间隙位。准备好后点【继续】，脚本自动松刀 M490.2 并等回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "M490.2",
+       "timeout_ms": 120000,
+       "include_info": true
+      },
+      "save_as": "mk4_probe_tool_loose"
+     },
+     {
+      "type": "print",
+      "value": "${mk4_probe_tool_loose}",
+      "label": "M490.2 回显"
+     },
+     {
+      "type": "assert",
+      "actual": "${mk4_probe_tool_loose}",
+      "operator": "contains",
+      "expected": "ok",
+      "message": "M490.2 松/夹刀未应答 ok，请检查气压与打刀机构"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 30000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_probe_tool_loose_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_tool_loose_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "M490.2 执行完成后应回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": -1
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": -1
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "tool.number",
+       "operator": "equals",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": -1
+      },
+      "save_as": "mk4_probe_tool_empty"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_tool_empty.tool.number",
+      "operator": "equals",
+      "expected": -1,
+      "message": "当前刀号回读应为 T-1"
+     },
+     {
+      "type": "confirm",
+      "message": "【装刀提示·装入 有线探针 T0（Probe）】装入有线探针 T0 并插到底，**接好探针信号线**（探针将用于后续精度、M376 直线度与 AutoLevel）。确认插到底并用手托稳后点【继续】，脚本自动夹紧 M490.1、等 Idle 并核验刀号"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "M490.1",
+       "timeout_ms": 120000,
+       "include_info": true
+      },
+      "save_as": "mk4_probe_tool_clamp"
+     },
+     {
+      "type": "print",
+      "value": "${mk4_probe_tool_clamp}",
+      "label": "M490.1 回显"
+     },
+     {
+      "type": "assert",
+      "actual": "${mk4_probe_tool_clamp}",
+      "operator": "contains",
+      "expected": "ok",
+      "message": "M490.1 松/夹刀未应答 ok，请检查气压与打刀机构"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 30000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_probe_tool_clamp_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_tool_clamp_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "M490.1 执行完成后应回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": 0
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "tool.number",
+       "operator": "equals",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": 0
+      },
+      "save_as": "mk4_probe_tool_tool"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_tool_tool.tool.number",
+      "operator": "equals",
+      "expected": 0,
+      "message": "当前刀号回读应为 T0"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_probe_tool_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_tool_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_probe_repeat",
+    "name": "有线探针精度初测（5 次极差 ≤0.02mm）",
+    "protocol": "carvera",
+    "timeout_ms": 360000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_probe_repeat_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "confirm",
+      "message": "【有线探针精度准备】探针 T0 已装夹接线；请确认自动对刀器顶面清洁无碎屑、探针到对刀器位置的路径无障碍物（台面百分表/磁座已避让），点【继续】自动执行 HOME → 基准 Calibrate → 设 Z=0 → 连续 5 次 Calibrate"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_probe_repeat_home_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_home_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "calibrate_tool",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk4_probe_repeat_base"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_base.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "基准 Calibrate（Done ATC）后设备应回 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_base.tool.tlo",
+      "operator": "exists",
+      "expected": null,
+      "message": "基准 Calibrate 未回读到有效 TLO"
+     },
+     {
+      "type": "print",
+      "value": "${mk4_probe_repeat_base.tool.tlo}",
+      "label": "基准 Calibrate 后 TLO"
+     },
+     {
+      "type": "execute",
+      "operation": "set_work_position",
+      "params": {
+       "axis": "Z",
+       "value": 0
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 300
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "wpos.2",
+       "operator": "between",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": [
+        -0.1,
+        0.1
+       ]
+      },
+      "save_as": "mk4_probe_repeat_z0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_z0.wpos.2",
+      "operator": "between",
+      "expected": [
+       -0.1,
+       0.1
+      ],
+      "message": "设置 Z=0 后 Z 工作坐标应为 0"
+     },
+     {
+      "type": "execute",
+      "operation": "calibrate_tool",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk4_probe_repeat_p1"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p1.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "第 1 次 Calibrate 后设备应回 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p1.tool.tlo",
+      "operator": "exists",
+      "expected": null,
+      "message": "第 1 次 Calibrate 未回读 TLO"
+     },
+     {
+      "type": "print",
+      "value": "${mk4_probe_repeat_p1.tool.tlo}",
+      "label": "第 1 次 TLO"
+     },
+     {
+      "type": "execute",
+      "operation": "calibrate_tool",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk4_probe_repeat_p2"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p2.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "第 2 次 Calibrate 后设备应回 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p2.tool.tlo",
+      "operator": "exists",
+      "expected": null,
+      "message": "第 2 次 Calibrate 未回读 TLO"
+     },
+     {
+      "type": "print",
+      "value": "${mk4_probe_repeat_p2.tool.tlo}",
+      "label": "第 2 次 TLO"
+     },
+     {
+      "type": "execute",
+      "operation": "calibrate_tool",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk4_probe_repeat_p3"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p3.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "第 3 次 Calibrate 后设备应回 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p3.tool.tlo",
+      "operator": "exists",
+      "expected": null,
+      "message": "第 3 次 Calibrate 未回读 TLO"
+     },
+     {
+      "type": "print",
+      "value": "${mk4_probe_repeat_p3.tool.tlo}",
+      "label": "第 3 次 TLO"
+     },
+     {
+      "type": "execute",
+      "operation": "calibrate_tool",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk4_probe_repeat_p4"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p4.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "第 4 次 Calibrate 后设备应回 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p4.tool.tlo",
+      "operator": "exists",
+      "expected": null,
+      "message": "第 4 次 Calibrate 未回读 TLO"
+     },
+     {
+      "type": "print",
+      "value": "${mk4_probe_repeat_p4.tool.tlo}",
+      "label": "第 4 次 TLO"
+     },
+     {
+      "type": "execute",
+      "operation": "calibrate_tool",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "mk4_probe_repeat_p5"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p5.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "第 5 次 Calibrate 后设备应回 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_p5.tool.tlo",
+      "operator": "exists",
+      "expected": null,
+      "message": "第 5 次 Calibrate 未回读 TLO"
+     },
+     {
+      "type": "print",
+      "value": "${mk4_probe_repeat_p5.tool.tlo}",
+      "label": "第 5 次 TLO"
+     },
+     {
+      "type": "calc",
+      "variable": "meas_probe5_range",
+      "expression": "max(${mk4_probe_repeat_p1.tool.tlo}, ${mk4_probe_repeat_p2.tool.tlo}, ${mk4_probe_repeat_p3.tool.tlo}, ${mk4_probe_repeat_p4.tool.tlo}, ${mk4_probe_repeat_p5.tool.tlo}) - min(${mk4_probe_repeat_p1.tool.tlo}, ${mk4_probe_repeat_p2.tool.tlo}, ${mk4_probe_repeat_p3.tool.tlo}, ${mk4_probe_repeat_p4.tool.tlo}, ${mk4_probe_repeat_p5.tool.tlo})"
+     },
+     {
+      "type": "print",
+      "value": "${meas_probe5_range}",
+      "label": "5 次 Calibrate TLO 极差（mm）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_probe_repeat_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_probe_repeat_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_probe5_range",
+      "operator": "between",
+      "expected": [
+       0,
+       0.02
+      ],
+      "message": "有线探针 5 次 Calibrate TLO 极差应 ≤0.02 mm（2 丝）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_x_straightness",
+    "name": "X 轴直线度校准（M376 ≤0.2mm）",
+    "protocol": "carvera",
+    "timeout_ms": 900000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_x_straightness_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk4_x_straightness_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_x_straightness_home_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_home_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": 0
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": 0
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "tool.number",
+       "operator": "equals",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": 0
+      },
+      "save_as": "mk4_x_straightness_tool"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_tool.tool.number",
+      "operator": "equals",
+      "expected": 0,
+      "message": "当前刀号回读应为 T0"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -5,
+       "feed": 300,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_x_straightness_zsafe_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_zsafe_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -5 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "X",
+       "position": -150,
+       "feed": 600,
+       "tolerance": 0.3,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_x_straightness_xover_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_xover_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "X 移到机械坐标 -150 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Y",
+       "position": -120,
+       "feed": 600,
+       "tolerance": 0.3,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_x_straightness_yover_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_yover_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Y 移到机械坐标 -120 后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【X 直线度校准准备（Excel R18 步骤 1~3）】主轴已在安全高度移到中部大理石区域上方（X≈-150, Y≈-120, Z≈-5）。请核对：① 清理台面铝板无异物；② 在台面板左右两端放两个相同厚度量块（精度面朝上、尽量靠近 Y 方向中心、避开螺丝孔），在量块上放大理石直尺（精度面朝上）；③ 有线探针 T0 已接好信号线并装在主轴上（当前刀号已设 T0），且主轴已移动到**大理石上方待测区域**。确认无误后点【继续】，脚本按方案在 MDI 等价下发裸 `M376`（自动 15 点探测并补偿）"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "M376",
+       "timeout_ms": 600000,
+       "include_info": true
+      },
+      "save_as": "m376"
+     },
+     {
+      "type": "print",
+      "value": "${m376}",
+      "label": "M376 执行完整回显"
+     },
+     {
+      "type": "assert",
+      "actual": "m376",
+      "operator": "contains",
+      "expected": "succeed",
+      "message": "M376 命令执行后应报告“succeed”（固件报错或异常时协议层会直接抛错）"
+     },
+     {
+      "type": "extract",
+      "source": "${m376}",
+      "pattern": "Max deviation between highest and lowest:\\s*([0-9]+(?:\\.[0-9]+)?)",
+      "variable": "meas_m376_dev",
+      "value_type": "number"
+     },
+     {
+      "type": "print",
+      "value": "Max deviation：${meas_m376_dev} mm",
+      "label": "M376 最大偏差"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_m376_dev",
+      "operator": "between",
+      "expected": [
+       0,
+       0.2
+      ],
+      "message": "M376 最大偏差应在 0.2mm 内（与固件 0.2mm 硬阈值及原判据一致）"
+     },
+     {
+      "type": "extract",
+      "source": "${m376}",
+      "pattern": "(?s)(M376 Total Points:.*?)(?:\\r?\\nok\\s*)?$",
+      "variable": "m376_total_block",
+      "group": 1,
+      "value_type": "text"
+     },
+     {
+      "type": "extract",
+      "source": "${sn}",
+      "pattern": "[A-Za-z0-9_-]+",
+      "variable": "m376_sn_dir",
+      "group": 0,
+      "value_type": "text",
+      "default": "unknown"
+     },
+     {
+      "type": "execute",
+      "operation": "write_local_file",
+      "params": {
+       "path": "${m376_sn_dir}/x_calidata.txt",
+       "content": "${m376_total_block}"
+      },
+      "save_as": "m376_archive_file"
+     },
+     {
+      "type": "execute",
+      "operation": "write_local_file",
+      "params": {
+       "path": "x_calidata.txt",
+       "content": "${m376_total_block}"
+      },
+      "save_as": "m376_latest_file"
+     },
+     {
+      "type": "print",
+      "value": "已自动保存到：${m376_archive_file.path}（最新副本：${m376_latest_file.path}）",
+      "label": "x_calidata.txt 已保存（第 6 项）"
+     },
+     {
+      "type": "print",
+      "value": "${m376_total_block}",
+      "label": "M376 Total Points 归档内容"
+     },
+     {
+      "type": "assert",
+      "actual": "m376_archive_file.path",
+      "operator": "exists",
+      "expected": null,
+      "message": "x_calidata.txt 归档文件未生成"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "clearance",
+       "timeout_ms": 60000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_x_straightness_end_clear"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_end_clear.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 clearance 完成后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_x_straightness_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_straightness_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_x_recheck",
+    "name": "X 轴直线度复检跳动（≤0.03mm）",
+    "protocol": "carvera",
+    "timeout_ms": 180000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_x_recheck_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_recheck_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk4_x_recheck_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_recheck_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_recheck_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【X 直线度复检（Excel R18 步骤 5）】请将百分表安装在 Z 轴托板上，利用表架/表针微调让表针靠在大理石上表面并预压（无需移动机床 Z）。点【继续】后脚本自动驱动 X 在机械坐标 -30→-270→-30mm 区间往返一次（F1000），请眼睛盯表记录全程最大与最小读数差"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "X",
+       "position": -30,
+       "feed": 600,
+       "tolerance": 0.3,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_x_recheck_xa_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_recheck_xa_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "X 移到机械坐标 -30 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": -240,
+       "feed": 1000,
+       "tolerance": 0.5,
+       "timeout_ms": 60000,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_x_recheck_xout"
+     },
+     {
+      "type": "execute",
+      "operation": "move",
+      "params": {
+       "axis": "X",
+       "distance": 240,
+       "feed": 1000,
+       "tolerance": 0.5,
+       "timeout_ms": 60000,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_x_recheck_xback"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_x_recheck_idle"
+     },
+     {
+      "type": "input",
+      "variable": "meas_x_recheck",
+      "message": "X 往返复检结束：请输入刚才观察到的百分表最大变化量（mm，判据在 ±0.03mm 内，录入 ≤0.03）",
+      "min": 0,
+      "max": 1,
+      "input_mode": "number",
+      "unit": "mm"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_x_recheck_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_x_recheck_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_x_recheck",
+      "operator": "between",
+      "expected": [
+       0,
+       0.03
+      ],
+      "message": "复检百分表跳动应在 ±0.03mm 内（≤0.03mm）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_flatness",
+    "name": "台面平整度（Anchor1 原点 AutoLevel 5×5 ≤0.5mm）",
+    "protocol": "carvera",
+    "timeout_ms": 600000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_flatness_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_flatness_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk4_flatness_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_flatness_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_flatness_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【AutoLevel 前台面清理】请**取走台面上的大理石直尺、两块量块以及百分表/磁座**，清理并确认台面铝板整洁无异物；有线探针 T0 保持装夹并接好探针线，点【继续】自动抬 Z 到间隙位、设 Anchor1 工作原点并做 5×5 调平"
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": 0
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": 0
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "tool.number",
+       "operator": "equals",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": 0
+      },
+      "save_as": "mk4_flatness_tool"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_flatness_tool.tool.number",
+      "operator": "equals",
+      "expected": 0,
+      "message": "当前刀号回读应为 T0"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "clearance",
+       "timeout_ms": 60000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_flatness_pre_clear"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_flatness_pre_clear.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 clearance 完成后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "config_get",
+      "params": {
+       "key": "coordinate.anchor1_x"
+      },
+      "save_as": "flat_anc_x"
+     },
+     {
+      "type": "execute",
+      "operation": "config_get",
+      "params": {
+       "key": "coordinate.anchor1_y"
+      },
+      "save_as": "flat_anc_y"
+     },
+     {
+      "type": "execute",
+      "operation": "set_work_origin",
+      "params": {
+       "x": "${flat_anc_x}",
+       "y": "${flat_anc_y}"
+      }
+     },
+     {
+      "type": "calc",
+      "variable": "m495_x",
+      "expression": "round(-280 - (${flat_anc_x}))"
+     },
+     {
+      "type": "calc",
+      "variable": "m495_y",
+      "expression": "round(-195 - (${flat_anc_y}))"
+     },
+     {
+      "type": "print",
+      "value": "Anchor1=(${flat_anc_x}, ${flat_anc_y})，M495 工作起点偏移 X=${m495_x} Y=${m495_y}，A=250 B=125 I5 J5 H5 → 25 个落点机械 X≈-280~-30、Y≈-195~-70（均在软限位及 140mm 工作 Y 区内）",
+      "label": "调平网格参数"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "M495 X${m495_x}Y${m495_y}O0F0A250B125I5J5H5",
+       "timeout_ms": 300000,
+       "include_info": true
+      },
+      "save_as": "m495"
+     },
+     {
+      "type": "print",
+      "value": "${m495}",
+      "label": "M495 自动调平完整回显"
+     },
+     {
+      "type": "assert",
+      "actual": "m495",
+      "operator": "contains",
+      "expected": "Auto leveling",
+      "message": "M495 未进入 Auto leveling 脚本（可能未回零、刀号状态不符或被拒入队）"
+     },
+     {
+      "type": "assert",
+      "actual": "m495",
+      "operator": "contains",
+      "expected": "Max deviation between highest and lowest:",
+      "message": "AutoLevel 未返回台面最大偏差"
+     },
+     {
+      "type": "assert",
+      "actual": "m495",
+      "operator": "not_contains",
+      "expected": "Finding bed failed",
+      "message": "AutoLevel 寻面失败（Finding bed failed），检查探针高度/信号与台面清洁"
+     },
+     {
+      "type": "assert",
+      "actual": "m495",
+      "operator": "not_contains",
+      "expected": "Need at least",
+      "message": "AutoLevel 网格参数未满足固件要求"
+     },
+     {
+      "type": "extract",
+      "source": "${m495}",
+      "pattern": "Max deviation between highest and lowest:\\s*([0-9]+(?:\\.[0-9]+)?)",
+      "variable": "meas_flat_dev",
+      "value_type": "number"
+     },
+     {
+      "type": "print",
+      "value": "台面最大偏差：${meas_flat_dev} mm（判据 ≤0.5mm）",
+      "label": "台面平整度最大偏差"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "clearance",
+       "timeout_ms": 60000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_flatness_post_clear"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_flatness_post_clear.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 clearance 完成后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_flatness_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_flatness_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     },
+     {
+      "type": "assert",
+      "actual": "meas_flat_dev",
+      "operator": "between",
+      "expected": [
+       0,
+       0.5
+      ],
+      "message": "台面 AutoLevel 最大偏差应 ≤0.5 mm"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_motor_block_x",
+    "name": "电机阻挡报警：X+ 阻挡",
+    "protocol": "carvera",
+    "timeout_ms": 360000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_motor_block_x_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk4_motor_block_x_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -10,
+       "feed": 300,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_motor_block_x_zpos_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_zpos_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -10 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "X",
+       "position": -120,
+       "feed": 500,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_motor_block_x_xpos_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_xpos_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "X 移到机械坐标 -120 后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【X 轴 正方向（X+） 阻挡报警】机器已移到安全起始位置。请在 X 轴 正方向（X+） 运动前方约 5~20mm 处固定阻挡工装（预期 H=21 硬限位或 H=22 X 电机错误；不要直接卡在硬限位开关外侧，Z 向不要用 T0 探针针尖硬顶金属块）。点【继续】后脚本下发低速 `G91G1X30F300`（最多走 30/20mm 缓进挤压，触发即停）"
+     },
+     {
+      "type": "send",
+      "data": "G91G1X30F300",
+      "encoding": "text"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 20000,
+       "poll_ms": 100,
+       "expected": "Alarm"
+      },
+      "save_as": "mk4_motor_block_x_alarm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_alarm.state",
+      "operator": "equals",
+      "expected": "Alarm",
+      "message": "X正方向（X+） 阻挡后应进入 Alarm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_alarm.halt_reason",
+      "operator": "regex",
+      "expected": "^(21|22)$",
+      "message": "X正方向（X+） 阻挡停机原因码不符（期望 ^(21|22)$，即硬限位 21 或本轴电机错误码，排除软限位 10 等）"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_alarm.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "阻挡报警后主轴转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "execute",
+      "operation": "diagnose",
+      "params": {},
+      "save_as": "mk4_motor_block_x_dg"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_dg.estop",
+      "operator": "equals",
+      "expected": 0,
+      "message": "电机/限位阻挡报警时急停引脚信号应为 0（未按急停）"
+     },
+     {
+      "type": "print",
+      "value": "state=${mk4_motor_block_x_alarm.state}，H=${mk4_motor_block_x_alarm.halt_reason}，主轴=${mk4_motor_block_x_alarm.spindle.current} rpm",
+      "label": "X正方向（X+） 阻挡报警实测"
+     },
+     {
+      "type": "confirm",
+      "message": "已确认阻挡报警：请现在**撤除阻挡工装**并确认该轴恢复路径无障碍后点【继续】，脚本执行整机 reset 并重新回零"
+     },
+     {
+      "type": "execute",
+      "operation": "reset",
+      "params": {
+       "timeout_ms": 15000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 4500
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 180000,
+       "poll_ms": 500,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_motor_block_x_reboot_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_reboot_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "reset 重启后机器通讯应恢复并回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_motor_block_x_rehome_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_rehome_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_motor_block_x_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_x_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_motor_block_y",
+    "name": "电机阻挡报警：Y+ 阻挡",
+    "protocol": "carvera",
+    "timeout_ms": 360000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_motor_block_y_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk4_motor_block_y_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -10,
+       "feed": 300,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_motor_block_y_zpos_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_zpos_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -10 后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Y",
+       "position": -90,
+       "feed": 500,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_motor_block_y_xpos_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_xpos_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Y 移到机械坐标 -90 后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【Y 轴 正方向（Y+） 阻挡报警】机器已移到安全起始位置。请在 Y 轴 正方向（Y+） 运动前方约 5~20mm 处固定阻挡工装（预期 H=21 硬限位或 H=23 Y 电机错误；不要直接卡在硬限位开关外侧，Z 向不要用 T0 探针针尖硬顶金属块）。点【继续】后脚本下发低速 `G91G1Y30F300`（最多走 30/20mm 缓进挤压，触发即停）"
+     },
+     {
+      "type": "send",
+      "data": "G91G1Y30F300",
+      "encoding": "text"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 20000,
+       "poll_ms": 100,
+       "expected": "Alarm"
+      },
+      "save_as": "mk4_motor_block_y_alarm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_alarm.state",
+      "operator": "equals",
+      "expected": "Alarm",
+      "message": "Y正方向（Y+） 阻挡后应进入 Alarm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_alarm.halt_reason",
+      "operator": "regex",
+      "expected": "^(21|23)$",
+      "message": "Y正方向（Y+） 阻挡停机原因码不符（期望 ^(21|23)$，即硬限位 21 或本轴电机错误码，排除软限位 10 等）"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_alarm.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "阻挡报警后主轴转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "execute",
+      "operation": "diagnose",
+      "params": {},
+      "save_as": "mk4_motor_block_y_dg"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_dg.estop",
+      "operator": "equals",
+      "expected": 0,
+      "message": "电机/限位阻挡报警时急停引脚信号应为 0（未按急停）"
+     },
+     {
+      "type": "print",
+      "value": "state=${mk4_motor_block_y_alarm.state}，H=${mk4_motor_block_y_alarm.halt_reason}，主轴=${mk4_motor_block_y_alarm.spindle.current} rpm",
+      "label": "Y正方向（Y+） 阻挡报警实测"
+     },
+     {
+      "type": "confirm",
+      "message": "已确认阻挡报警：请现在**撤除阻挡工装**并确认该轴恢复路径无障碍后点【继续】，脚本执行整机 reset 并重新回零"
+     },
+     {
+      "type": "execute",
+      "operation": "reset",
+      "params": {
+       "timeout_ms": 15000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 4500
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 180000,
+       "poll_ms": 500,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_motor_block_y_reboot_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_reboot_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "reset 重启后机器通讯应恢复并回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_motor_block_y_rehome_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_rehome_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_motor_block_y_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_y_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_motor_block_z",
+    "name": "电机阻挡报警：Z- 阻挡",
+    "protocol": "carvera",
+    "timeout_ms": 360000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_motor_block_z_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk4_motor_block_z_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "move_machine",
+      "params": {
+       "axis": "Z",
+       "position": -40,
+       "feed": 300,
+       "tolerance": 0.2,
+       "timeout_ms": 40000,
+       "poll_ms": 50
+      },
+      "save_as": "mk4_motor_block_z_zpos_mv"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_zpos_mv.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "Z 移到机械坐标 -40 后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【Z 轴 负方向（Z-） 阻挡报警】机器已移到安全起始位置。请在 Z 轴 负方向（Z-） 运动前方约 5~20mm 处固定阻挡工装（预期 H=21 硬限位或 H=24 Z 电机错误；不要直接卡在硬限位开关外侧，Z 向不要用 T0 探针针尖硬顶金属块）。点【继续】后脚本下发低速 `G91G1Z-20F200`（最多走 30/20mm 缓进挤压，触发即停）"
+     },
+     {
+      "type": "send",
+      "data": "G91G1Z-20F200",
+      "encoding": "text"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 20000,
+       "poll_ms": 100,
+       "expected": "Alarm"
+      },
+      "save_as": "mk4_motor_block_z_alarm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_alarm.state",
+      "operator": "equals",
+      "expected": "Alarm",
+      "message": "Z负方向（Z-） 阻挡后应进入 Alarm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_alarm.halt_reason",
+      "operator": "regex",
+      "expected": "^(21|24)$",
+      "message": "Z负方向（Z-） 阻挡停机原因码不符（期望 ^(21|24)$，即硬限位 21 或本轴电机错误码，排除软限位 10 等）"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_alarm.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "阻挡报警后主轴转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "execute",
+      "operation": "diagnose",
+      "params": {},
+      "save_as": "mk4_motor_block_z_dg"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_dg.estop",
+      "operator": "equals",
+      "expected": 0,
+      "message": "电机/限位阻挡报警时急停引脚信号应为 0（未按急停）"
+     },
+     {
+      "type": "print",
+      "value": "state=${mk4_motor_block_z_alarm.state}，H=${mk4_motor_block_z_alarm.halt_reason}，主轴=${mk4_motor_block_z_alarm.spindle.current} rpm",
+      "label": "Z负方向（Z-） 阻挡报警实测"
+     },
+     {
+      "type": "confirm",
+      "message": "已确认阻挡报警：请现在**撤除阻挡工装**并确认该轴恢复路径无障碍后点【继续】，脚本执行整机 reset 并重新回零"
+     },
+     {
+      "type": "execute",
+      "operation": "reset",
+      "params": {
+       "timeout_ms": 15000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 4500
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 180000,
+       "poll_ms": 500,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_motor_block_z_reboot_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_reboot_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "reset 重启后机器通讯应恢复并回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_motor_block_z_rehome_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_rehome_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_motor_block_z_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_motor_block_z_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_axis_loose",
+    "name": "阻挡后三轴晃量检查（上电状态）",
+    "protocol": "carvera",
+    "timeout_ms": 90000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_axis_loose_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_axis_loose_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "input",
+      "variable": "judge_axis_loose",
+      "message": "当前为上电 Idle（电机保持）状态：请用手前后左右上下轻晃 X/Y/Z 三轴，确认无明显晃量？（是=合格）",
+      "min": 0,
+      "max": 1,
+      "input_mode": "yes_no"
+     },
+     {
+      "type": "assert",
+      "actual": "judge_axis_loose",
+      "operator": "equals",
+      "expected": 1,
+      "message": "当前为上电 Idle（电机保持）状态：请用手前后左右上下轻晃 X/Y/Z 三轴，确认无明显晃量？（是=合格）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_axis_loose_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_axis_loose_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_factory_defaults",
+    "name": "保存当前标定配置为出厂默认值",
+    "protocol": "carvera",
+    "timeout_ms": 120000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_factory_defaults_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_factory_defaults_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "confirm",
+      "message": "【保存标定后的出厂默认值】Excel 要求将当前已标定配置保存为出厂设置（DEFAULT）。点【继续】脚本执行 `config-default`（把 /sd/config.txt 复制保存为 /sd/config.default），并回读校验 Anchor1 参数未被覆盖"
+     },
+     {
+      "type": "execute",
+      "operation": "config_get",
+      "params": {
+       "key": "coordinate.anchor1_x"
+      },
+      "save_as": "fd_anc_before"
+     },
+     {
+      "type": "execute",
+      "operation": "config_default",
+      "params": {}
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 1000
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "fd_idle"
+     },
+     {
+      "type": "execute",
+      "operation": "config_get",
+      "params": {
+       "key": "coordinate.anchor1_x"
+      },
+      "save_as": "fd_anc_after"
+     },
+     {
+      "type": "calc",
+      "variable": "fd_anc_delta",
+      "expression": "abs((${fd_anc_before}) - (${fd_anc_after}))"
+     },
+     {
+      "type": "assert",
+      "actual": "fd_anc_delta",
+      "operator": "lte",
+      "expected": 0.001,
+      "message": "保存 DEFAULT 后 anchor1_x 配置被意外改动"
+     },
+     {
+      "type": "execute",
+      "operation": "config_get",
+      "params": {
+       "key": "stop_on_cover_open"
+      },
+      "save_as": "fd_cfg"
+     },
+     {
+      "type": "print",
+      "value": "已保存 /sd/config.default；anchor1_x=${fd_anc_after} 保持，stop_on_cover_open=${fd_cfg}",
+      "label": "出厂默认保存回读"
+     },
+     {
+      "type": "assert",
+      "actual": "fd_cfg",
+      "operator": "exists",
+      "expected": null,
+      "message": "回读 stop_on_cover_open 配置失败"
+     },
+     {
+      "type": "assert",
+      "actual": "fd_cfg",
+      "operator": "regex",
+      "expected": "(?i)^(true|false)$",
+      "message": "stop_on_cover_open 应为 true/false"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_factory_defaults_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_factory_defaults_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_finish_install",
+    "name": "收尾松刀取探针、拆 5 轴驱动装钣金",
+    "protocol": "carvera",
+    "timeout_ms": 420000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_finish_install_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_finish_install_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "mk4_finish_install_sp0"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_finish_install_sp0.spindle.current",
+      "operator": "lte",
+      "expected": 50,
+      "message": "操作前主轴实际转速应降到 50 rpm 以下"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_finish_install_sp0.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "操作前设备应处于 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "clearance",
+       "timeout_ms": 60000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_finish_install_clear"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_finish_install_clear.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 clearance 完成后应回 Idle"
+     },
+     {
+      "type": "confirm",
+      "message": "【收尾松刀准备】主轴当前为有线探针 T0（若不是探针请用手扶稳当前夹持物）。点【继续】自动松刀 M490.2 并标记空刀"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "M490.2",
+       "timeout_ms": 120000,
+       "include_info": true
+      },
+      "save_as": "fin_loose"
+     },
+     {
+      "type": "print",
+      "value": "${fin_loose}",
+      "label": "M490.2 回显"
+     },
+     {
+      "type": "assert",
+      "actual": "${fin_loose}",
+      "operator": "contains",
+      "expected": "ok",
+      "message": "M490.2 松/夹刀未应答 ok，请检查气压与打刀机构"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 30000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "fin_loose_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "fin_loose_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "M490.2 执行完成后应回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": -1
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "set_tool_number",
+      "params": {
+       "tool": -1
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "tool.number",
+       "operator": "equals",
+       "timeout_ms": 8000,
+       "poll_ms": 40,
+       "expected": -1
+      },
+      "save_as": "fin_tool_empty"
+     },
+     {
+      "type": "assert",
+      "actual": "fin_tool_empty.tool.number",
+      "operator": "equals",
+      "expected": -1,
+      "message": "当前刀号回读应为 T-1"
+     },
+     {
+      "type": "confirm",
+      "message": "请**取下主轴上的有线探针 T0 并收好连线**（确认主轴已空刀），然后按方案收尾：① **关机断电**；② 拔掉 **5 轴 8825 驱动**（只保留 4 轴驱动）；③ 安装 **A1S 主轴外罩上盖钣金** 与 **外框上背板钣金**；④ **重新上电开机**并等机器启动完成后点【继续】（脚本自动等通讯与 Idle 恢复）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 180000,
+       "poll_ms": 500,
+       "expected": "Idle"
+      },
+      "save_as": "fin_install_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "fin_install_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "重新上电后机器通讯应恢复且状态回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_finish_install_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_finish_install_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_finish_home",
+    "name": "收尾复核与归零回间隙位",
+    "protocol": "carvera",
+    "timeout_ms": 300000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 60000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_finish_home_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_finish_home_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "input",
+      "variable": "judge_finish_ok",
+      "message": "收尾复核：5 轴 8825 驱动已拔掉（仅留 4 轴驱动），两块新钣金已装好且无划痕/污点/掉漆/变形？（是=合格）",
+      "min": 0,
+      "max": 1,
+      "input_mode": "yes_no"
+     },
+     {
+      "type": "assert",
+      "actual": "judge_finish_ok",
+      "operator": "equals",
+      "expected": 1,
+      "message": "收尾复核：5 轴 8825 驱动已拔掉（仅留 4 轴驱动），两块新钣金已装好且无划痕/污点/掉漆/变形？（是=合格）"
+     },
+     {
+      "type": "confirm",
+      "message": "确认主轴已空刀、台面工具已清走且机内无人手后点【继续】，脚本自动做收尾归零并回到间隙位"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {
+       "timeout_ms": 120000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_finish_home_home_hm"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_finish_home_home_hm.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零及回间隙位运动结束后应回 Idle"
+     },
+     {
+      "type": "print",
+      "value": "归零后机械坐标：${mk4_finish_home_home_hm.mpos.0}, ${mk4_finish_home_home_hm.mpos.1}, ${mk4_finish_home_home_hm.mpos.2}",
+      "label": "收尾机械坐标"
+     },
+     {
+      "type": "execute",
+      "operation": "goto",
+      "params": {
+       "target": "clearance",
+       "timeout_ms": 60000
+      }
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 400
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 60000,
+       "settle_ms": 500,
+       "poll_ms": 100
+      },
+      "save_as": "mk4_finish_home_final_clear"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_finish_home_final_clear.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "定位 clearance 完成后应回 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_finish_home_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_finish_home_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   }
+  ],
+  "subflows": {},
+  "max_retests": 10
+ }
+}

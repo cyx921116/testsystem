@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import os
 import platform
 import re
@@ -395,6 +396,123 @@ def inject_data(archive: Path, source: Path, *, sanitize: bool = True) -> Path:
     return archive
 
 
+def _build_clean_hub_db_bytes(term_db_path: Path) -> bytes:
+    """从终端种子库用 Hub 原生接口生成干净 hub.db（只含主数据与一致的 changes/版本记录）。
+
+    只写启用的产品/工站与未删除流程（顺序：产品→工站→流程）；开启终端开放自助接入与自动发现；
+    不写 users / auth_secret，首启 initialize() 自动重建默认账号与新会话密钥。
+    """
+    src_dir = str(ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from testsystem.hub import enrollment
+    from testsystem.hub.context import HubContext
+    from testsystem.hub.database import HubDatabase
+    from testsystem.hub.storage import ArtifactStorage
+    from testsystem.hubsync import master as hm
+
+    staging = Path(tempfile.mkdtemp(prefix="hub-clean-seed-"))
+    try:
+        hub_db = staging / "hub.db"
+        hdb = HubDatabase(hub_db)
+        hdb.initialize()
+        ctx = HubContext(
+            hdb, ArtifactStorage(staging / "artifacts"), role="hub",
+            firmware_root=staging / "firmware", update_root=staging / "updates",
+        )
+        term = sqlite3.connect(f"file:{term_db_path.resolve()}?mode=ro", uri=True)
+        term.row_factory = sqlite3.Row
+        products = term.execute("SELECT * FROM mes_products WHERE enabled = 1 ORDER BY code").fetchall()
+        stations = term.execute("SELECT * FROM mes_stations WHERE enabled = 1 ORDER BY code").fetchall()
+        flows = term.execute("SELECT * FROM scripts WHERE deleted_at IS NULL ORDER BY id").fetchall()
+        term.close()
+        for row in products:
+            ctx.apply(hdb, "product", row["code"], "upsert", hm._product_payload(row), base_revision=0, actor="release-seed")
+        for row in stations:
+            ctx.apply(hdb, "station", row["code"], "upsert", hm._station_payload(row), base_revision=0, actor="release-seed")
+        for row in flows:
+            ctx.apply(hdb, "flow", row["uid"], "upsert", hm._flow_payload(row), base_revision=0, actor="release-seed")
+        enrollment.save_settings(hdb, mode="open", discovery=True)
+        hdb.execute("DELETE FROM users")
+        hdb.execute("DELETE FROM settings WHERE key = 'auth_secret'")
+        raw = sqlite3.connect(str(hub_db))
+        raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        raw.close()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(hub_db) + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        data = hub_db.read_bytes()
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return data
+
+
+def _lf_bytes(path: Path) -> bytes:
+    return path.read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8")
+
+
+def inject_line_deploy(archive: Path, config_dir: Path | None = None, *, term_db_path: Path | None = None) -> Path:
+    """给已打好/注入过终端数据的发布包（.zip / .tar.gz）补入干净 Hub 主库与产线预置配置。
+
+    幂等：覆盖同名配置、清空旧 hub-data/ 下残留（日志/pid 等）后只写干净的 hub.db；内容重复执行不重复加条目。
+    """
+    archive = archive.expanduser().resolve()
+    cfg = config_dir or (ROOT / "packaging" / "line-config")
+    if not archive.is_file():
+        raise SystemExit(f"找不到发布包：{archive}")
+    if not cfg.is_dir():
+        raise SystemExit(f"找不到产线配置目录：{cfg}")
+    term_db = term_db_path or (ROOT / "src" / "data" / "testsystem.db")
+    hub_bytes = _build_clean_hub_db_bytes(term_db)
+
+    top = _top_dir_of(archive)
+    hub_prefix = f"{top}/testsystem/hub-data/"
+    files: dict[str, bytes] = {
+        f"{top}/testsystem/hub-data/hub.db": hub_bytes,
+        f"{top}/testsystem/testsystem-hub.conf": _lf_bytes(cfg / "testsystem-hub.conf"),
+        f"{top}/testsystem/testsystem.conf": _lf_bytes(cfg / "testsystem-001.conf"),
+    }
+    for path in sorted(cfg.glob("testsystem-*.conf")):
+        if path.name != "testsystem-hub.conf":
+            files[f"{top}/station-config/{path.name}"] = _lf_bytes(path)
+
+    temp = archive.with_name(archive.name + ".tmp")
+    try:
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive) as original, zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as bundle:
+                for info in original.infolist():
+                    name = info.filename
+                    if name in files or name.startswith(hub_prefix):
+                        continue
+                    bundle.writestr(info, original.read(info.filename))
+                for arcname, data in files.items():
+                    zi = zipfile.ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
+                    zi.external_attr = (0o644 & 0xFFFF) << 16
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    bundle.writestr(zi, data)
+        elif archive.name.endswith(".tar.gz"):
+            with tarfile.open(archive, "r:*") as original, tarfile.open(temp, "w:gz") as bundle:
+                for member in original.getmembers():
+                    name = member.name.rstrip("/")
+                    if name in files or name.startswith(hub_prefix):
+                        continue
+                    bundle.addfile(member, original.extractfile(member) if member.isfile() else None)
+                for arcname, data in files.items():
+                    info = tarfile.TarInfo(arcname)
+                    info.size = len(data)
+                    info.mode = 0o644
+                    info.mtime = 0
+                    bundle.addfile(info, io.BytesIO(data))
+        else:
+            raise SystemExit(f"不支持的发布包格式：{archive}")
+        temp.replace(archive)
+    finally:
+        temp.unlink(missing_ok=True)
+    print(f"==> 已注入干净 Hub 主数据库与产线预置配置 → {archive.name}")
+    return archive
+
+
 def assemble(version: str, tag: str) -> Path:
     """把 PyInstaller 的输出和部署脚本组装成 dist/testsystem-<版本>-<平台>/，返回这个目录。"""
     program = DIST / "testsystem"
@@ -478,7 +596,17 @@ def main() -> int:
                              "默认脱敏：账号（密码哈希）与会话密钥不进包，首启自动重建默认账号")
     parser.add_argument("--keep-credentials", action="store_true",
                         help="--inject-data 时保留账号与会话密钥（默认脱敏；仅限确实要连账号一起分发的场合）")
+    parser.add_argument("--line-deploy", default="",
+                        help="给已打好/注入过数据的发布包（zip / tar.gz）补入干净 Hub 主库 hub.db 与产线预置配置文件")
+    parser.add_argument("--line-config-dir", default="",
+                        help="--line-deploy 的配置目录（默认 packaging/line-config）")
     arguments = parser.parse_args()
+
+    if arguments.line_deploy:
+        cfg_dir = Path(arguments.line_config_dir).expanduser() if arguments.line_config_dir else None
+        target = inject_line_deploy(Path(arguments.line_deploy).expanduser(), cfg_dir)
+        print(f"产线配置已就绪：{target}（{size_text(target)}）")
+        return 0
 
     # 注入模式：不重新打包、不看前端新鲜度，把现网数据补进 CI 出的基础包就结束
     if arguments.inject_data:

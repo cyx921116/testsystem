@@ -32,13 +32,9 @@ def _load_updater():
 updater = _load_updater()
 
 
-def _base_flow_from_db() -> dict:
-    conn = sqlite3.connect(REAL_DB)
-    try:
-        raw = conn.execute("SELECT definition_json FROM scripts WHERE id = 15").fetchone()[0]
-    finally:
-        conn.close()
-    return json.loads(raw)
+def _base_flow_fixture() -> dict:
+    fixture = json.loads((ROOT / "tests" / "fixtures" / "a1s_calibration_script15.json").read_text(encoding="utf-8"))
+    return fixture["definition"]
 
 
 def _step(flow: dict, sid: str) -> dict:
@@ -68,7 +64,7 @@ def _asserts(step: dict) -> list[dict]:
 
 
 def test_transform_idempotent_structure_and_compile():
-    base = _base_flow_from_db()
+    base = _base_flow_fixture()
     snapshot = copy.deepcopy(base)
     once = updater.transform_flow(base)
     twice = updater.transform_flow(once)
@@ -85,7 +81,7 @@ def test_transform_idempotent_structure_and_compile():
 
 
 def test_excel_precision_and_calibration_criteria_exact():
-    flow = updater.transform_flow(_base_flow_from_db())
+    flow = updater.transform_flow(_base_flow_fixture())
 
     # R11：主轴 200 转跳动 ≤0.02，先停主轴再判跳动；Z 降 40 / 升 40
     runout = _step(flow, "mk2_spindle_runout")
@@ -165,7 +161,7 @@ def test_excel_precision_and_calibration_criteria_exact():
 
 
 def test_all_m490_tool_changes_wait_idle_and_mark_tool():
-    flow = updater.transform_flow(_base_flow_from_db())
+    flow = updater.transform_flow(_base_flow_fixture())
     for st in flow["steps"]:
         cmds = _raw_cmds(st)
         if "M490.2" not in cmds and "M490.1" not in cmds:
@@ -191,7 +187,7 @@ def test_move_machine_zero_delta_and_soft_limit_guard():
         with pytest.raises(ProtocolError, match="软限位"):
             proto.execute("move_machine", {"axis": bad_axis, "position": bad_pos})
 
-    flow = updater.transform_flow(_base_flow_from_db())
+    flow = updater.transform_flow(_base_flow_fixture())
     for st in flow["steps"]:
         for a in st["actions"]:
             if a.get("operation") == "move_machine":
@@ -325,7 +321,7 @@ def test_full_compiled_flow_simulation_end_to_end(tmp_path, monkeypatch):
     db.initialize()
     _seed_sim_protocol(db, export_root)
 
-    raw_flow = _base_flow_from_db()
+    raw_flow = _base_flow_fixture()
     transformed = updater.transform_flow(raw_flow)
     conn = sqlite3.connect(db_path)
     comm_types = {r[0]: r[1] or r[0] for r in conn.execute("SELECT name, protocol FROM protocol_configs")}
@@ -432,15 +428,36 @@ def test_full_compiled_flow_simulation_end_to_end(tmp_path, monkeypatch):
 
 
 def test_update_database_in_place_preserves_identity_and_other_flows(tmp_path):
-    if not REAL_DB.exists():
-        pytest.skip("本机运行库不存在")
-    dst = tmp_path / "testsystem.db"
-    src_conn = sqlite3.connect(REAL_DB)
-    dst_conn = sqlite3.connect(dst)
-    src_conn.backup(dst_conn)
-    src_conn.close()
+    from testsystem.database import Database
 
-    other_before = dst_conn.execute("SELECT id, version, definition_json FROM scripts WHERE id IN (13, 14, 16)").fetchall()
+    dst = tmp_path / "testsystem.db"
+    Database(dst).initialize()
+    dst_conn = sqlite3.connect(dst)
+    dst_conn.row_factory = sqlite3.Row
+    template = dict(dst_conn.execute("SELECT * FROM scripts LIMIT 1").fetchone())
+    dst_conn.execute("DELETE FROM scripts")
+    cols = list(template.keys())
+    base_def = _base_flow_fixture()
+    rows = []
+    for sid in (13, 14, 15, 16):
+        row = dict(template)
+        row.update({
+            "id": sid,
+            "uid": f"flow_fixture_{sid}",
+            "name": base_def["name"] if sid == 15 else f"其他流程 {sid}",
+            "product_model": base_def.get("product_model", "MAKERA_A1S"),
+            "station_code": base_def.get("station_code", ""),
+            "version": 1,
+            "enabled": 1,
+            "deleted_at": None,
+            "definition_json": json.dumps(base_def if sid == 15 else {"name": f"其他流程 {sid}"}, ensure_ascii=False),
+            "step_count": len(base_def.get("steps", [])) if sid == 15 else 0,
+        })
+        rows.append(tuple(row[c] for c in cols))
+    dst_conn.executemany(f"INSERT INTO scripts ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})", rows)
+    dst_conn.commit()
+
+    other_before = [tuple(r) for r in dst_conn.execute("SELECT id, version, definition_json FROM scripts WHERE id IN (13, 14, 16)").fetchall()]
     uid_before = dst_conn.execute("SELECT uid FROM scripts WHERE id = 15").fetchone()[0]
     dst_conn.close()
 

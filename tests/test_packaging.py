@@ -217,6 +217,105 @@ def test_spec_collects_cmsis_pack_manager_dll_and_tools(build: ModuleType) -> No
     assert '"cmsis_pack_manager"' in spec and '"appdirs"' in spec
     assert build.WINDOWS_SCRIPTS and set(WINDOWS_SCRIPTS) <= set(build.WINDOWS_SCRIPTS)
 
+def _make_fake_release_archive(path: Path, top: str, term_db_bytes: bytes) -> Path:
+    import io
+    import sqlite3
+
+    if path.suffix == ".zip":
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr(f"{top}/testsystem/data/testsystem.db", term_db_bytes)
+            bundle.writestr(f"{top}/testsystem/testsystem.exe", b"MZ fake")
+            bundle.writestr(f"{top}/testsystem/hub-data/old-junk.log", b"junk")
+    else:
+        with tarfile.open(path, "w:gz") as bundle:
+            for name, data in (
+                (f"{top}/testsystem/data/testsystem.db", term_db_bytes),
+                (f"{top}/testsystem/testsystem", b"ELF fake"),
+                (f"{top}/testsystem/hub-data/old-junk.log", b"junk"),
+            ):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                bundle.addfile(info, io.BytesIO(data))
+    return path
+
+
+def _check_clean_hub_db(path: Path, expected: tuple[int, int, int]) -> None:
+    import json
+    import sqlite3
+
+    conn = sqlite3.connect(str(path))
+    try:
+        counts = (
+            conn.execute("SELECT COUNT(*) FROM flows WHERE deleted_at IS NULL").fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM products WHERE deleted_at IS NULL").fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM stations WHERE deleted_at IS NULL").fetchone()[0],
+        )
+        assert counts == expected, (counts, expected)
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM test_runs").fetchone()[0] == 0
+        assert conn.execute("SELECT value_json FROM settings WHERE key='auth_secret'").fetchone() is None
+        enroll = json.loads(conn.execute("SELECT value_json FROM settings WHERE key='enrollment'").fetchone()[0])
+        assert enroll["mode"] == "open" and enroll["discovery"] is True
+    finally:
+        conn.close()
+
+
+def test_inject_line_deploy_zip_and_tar_idempotent(build: ModuleType, tmp_path: Path) -> None:
+    import sqlite3
+    import tomllib
+
+    seed_db = ROOT / "src" / "data" / "testsystem.db"
+    if not seed_db.is_file():
+        pytest.skip("本机没有 src/data/testsystem.db 种子库")
+    seed_bytes = seed_db.read_bytes()
+    probe = tmp_path / "probe.db"
+    probe.write_bytes(seed_bytes)
+    c = sqlite3.connect(str(probe))
+    expected = (
+        c.execute("SELECT COUNT(*) FROM scripts WHERE deleted_at IS NULL").fetchone()[0],
+        c.execute("SELECT COUNT(*) FROM mes_products WHERE enabled=1").fetchone()[0],
+        c.execute("SELECT COUNT(*) FROM mes_stations WHERE enabled=1").fetchone()[0],
+    )
+    c.close()
+    cfg = ROOT / "packaging" / "line-config"
+
+    for archive_path, top in (
+        (tmp_path / "release.zip", "testsystem-9.9.9-windows-x64"),
+        (tmp_path / "release.tar.gz", "testsystem-9.9.9-linux-x64"),
+    ):
+        _make_fake_release_archive(archive_path, top, seed_bytes)
+        build.inject_line_deploy(archive_path, cfg, term_db_path=probe)
+        build.inject_line_deploy(archive_path, cfg, term_db_path=probe)  # 幂等：第二次不增加重复条目
+
+        hub_out = tmp_path / ("hub_" + archive_path.suffix.replace(".", "_") + ".db")
+        if archive_path.suffix == ".zip":
+            with zipfile.ZipFile(archive_path) as bundle:
+                names = bundle.namelist()
+                assert len(names) == len(set(names)), "zip 内出现重复条目"
+                hub_entries = [n for n in names if n.startswith(f"{top}/testsystem/hub-data/")]
+                assert hub_entries == [f"{top}/testsystem/hub-data/hub.db"]
+                hub_out.write_bytes(bundle.read(f"{top}/testsystem/hub-data/hub.db"))
+                tconf = tomllib.loads(bundle.read(f"{top}/testsystem/testsystem.conf").decode("utf-8"))
+                hconf = tomllib.loads(bundle.read(f"{top}/testsystem/testsystem-hub.conf").decode("utf-8"))
+                for i in range(1, 5):
+                    assert f"{top}/station-config/testsystem-00{i}.conf" in names
+        else:
+            with tarfile.open(archive_path, "r:*") as bundle:
+                names = [m.name for m in bundle.getmembers()]
+                assert len(names) == len(set(names)), "tar 内出现重复条目"
+                hub_entries = [n for n in names if n.startswith(f"{top}/testsystem/hub-data/")]
+                assert hub_entries == [f"{top}/testsystem/hub-data/hub.db"]
+                hub_out.write_bytes(bundle.extractfile(f"{top}/testsystem/hub-data/hub.db").read())
+                tconf = tomllib.loads(bundle.extractfile(f"{top}/testsystem/testsystem.conf").read().decode("utf-8"))
+                hconf = tomllib.loads(bundle.extractfile(f"{top}/testsystem/testsystem-hub.conf").read().decode("utf-8"))
+                for member in bundle.getmembers():
+                    assert member.mode == 0o644 or member.isdir(), member.name
+        _check_clean_hub_db(hub_out, expected)
+        assert tconf["hub"]["station_code"] == "001" and hconf["server"]["port"] == 8100
+        hub_out.unlink()
+
+
 def test_copy_text_rejects_characters_outside_gbk(build: ModuleType, tmp_path: Path) -> None:
     source = tmp_path / "源.bat"
     source.write_text("echo \U0001f680 火箭\n", encoding="utf-8")
