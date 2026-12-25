@@ -2090,6 +2090,130 @@ def carvera_device_files(path: str = Query(default="/sd/gcodes", max_length=200)
     }
 
 
+#: 手动页文件管理「上传」的单文件上限（文件内容先整体读进内存、再落临时盘传给设备）
+MAX_MANUAL_UPLOAD_BYTES = 64 * 1024 * 1024
+#: 设备文件名里不允许的字符：路径分隔符、FAT/Windows 都不收的符号与控制字符
+_DEVICE_FILE_NAME_BAD_CHARS = re.compile(r'[/\\:<>"|?*\x00-\x1f\x7f]')
+
+
+def _device_dir_path(raw: str) -> str:
+    """手动页文件管理的设备目录：留空取 /sd/gcodes，规范成以 /sd 开头、不带末尾 / 的绝对路径。
+
+    比 /api/protocols/carvera/files 多拦一层 ``..``：设备侧怎么解析它不确定，不让它跳出 SD 卡目录。
+    """
+    text = raw.strip()
+    path = f"/{text.strip('/')}" if text else "/sd/gcodes"
+    if path != "/sd" and not path.startswith("/sd/"):
+        raise HTTPException(422, "设备路径必须以 /sd 开头")
+    if ".." in path.split("/"):
+        raise HTTPException(422, "设备路径不能包含 ..")
+    return path
+
+
+def _device_file_name(raw: str) -> str:
+    """浏览器选的文件名 → 设备端文件名：只取最后一段（个别浏览器会带相对路径），拒绝空名、点开头与设备不收的字符。
+
+    点开头的文件固件 ``ls`` 不显示，传上去在文件管理里看不到，按不支持处理。
+    """
+    name = raw.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not name or name.startswith("."):
+        raise HTTPException(422, "设备文件名不能为空，也不能以点开头（机器的目录列表不显示点开头的文件）")
+    if _DEVICE_FILE_NAME_BAD_CHARS.search(name):
+        raise HTTPException(422, '设备文件名不能包含 / \\ : < > " | ? * 或控制字符，请先改名再上传')
+    return name
+
+
+def _manual_exec_context() -> tuple[Any, Any]:
+    """当前手动连接的协议实例与指令入口（会话管理器优先）；未连接回 409。
+
+    返回的入口执行期间不要持有 _manual_lock（传输可能跑几分钟，不能挡住状态查询与断开）。
+    """
+    with _manual_lock:
+        session = _manual_session_obj()
+    if session is not None:
+        return session.protocol, session.execute
+    protocol = _manual_protocol()
+    if protocol is None:
+        raise HTTPException(409, MANUAL_NOT_CONNECTED)
+    return protocol, protocol.execute
+
+
+@app.get("/api/manual/carvera/files")
+def manual_carvera_files(path: str = Query(default="/sd/gcodes", max_length=200)) -> dict[str, Any]:
+    """手动页文件管理：列出**当前手动连接**设备的一个目录（``ls -s``：名称、大小、修改日期）。
+
+    与 ``/api/protocols/carvera/files`` 的区别：没连接时回 409，不会拿通讯配置页保存的配置临时建连——
+    手动页没点「连接」就不该悄悄打开串口。设备忙（文件传输占用设备）时沿用指令互斥的报错（422）。
+    """
+    target = _device_dir_path(path)
+    protocol, runner = _manual_exec_context()
+    try:
+        entries = runner("list_files", {"path": target, "detailed": True})
+    except ProtocolError as exc:
+        if str(exc) == protocol.RELEASED_MESSAGE:
+            raise HTTPException(409, MANUAL_NOT_CONNECTED) from exc
+        raise HTTPException(422, str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    base = target.rstrip("/")
+    return {
+        "path": target,
+        "entries": [{**entry, "path": f"{base}/{entry['name']}"} for entry in entries],
+    }
+
+
+@app.post("/api/manual/carvera/files/upload")
+async def manual_carvera_upload(
+    request: Request,
+    path: str = Query(default="/sd/gcodes", max_length=200),
+    name: str = Query(min_length=1, max_length=255),
+    timeout_ms: int = Query(default=30000, ge=1000, le=600000),
+) -> dict[str, Any]:
+    """手动页文件管理「上传」：请求体是文件原始字节，存到当前手动连接设备的 ``path`` 目录、名为 ``name``。
+
+    与 ``/api/firmware/upload`` 同一种直传形式（不走 multipart，不新增依赖）。文件内容先整体读进内存、
+    落到临时目录，再用手动会话的 ``upload_file`` 传给设备（同名文件会被设备直接覆盖；设备忙、
+    目录不可写、Alarm 等沿用它的报错），传完即删临时文件。``timeout_ms`` 是握手/单帧的阶段超时：
+    手动会话默认的 2s 对文件传输不够，这里给 30s 起步。
+    """
+    directory = _device_dir_path(path)
+    file_name = _device_file_name(name)
+    if _manual_protocol() is None:
+        raise HTTPException(409, MANUAL_NOT_CONNECTED)
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_MANUAL_UPLOAD_BYTES:
+        raise HTTPException(413, "文件超过 64 MB 上限")
+    data = await request.body()
+    if not data:
+        raise HTTPException(422, "上传的文件是空的")
+    if len(data) > MAX_MANUAL_UPLOAD_BYTES:
+        raise HTTPException(413, "文件超过 64 MB 上限")
+    remote_path = f"{directory}/{file_name}"
+
+    def send_to_device() -> dict[str, Any]:
+        """写临时文件并经手动会话上传（同步、耗时，在线程池里执行，不卡事件循环）。"""
+        with tempfile.TemporaryDirectory(prefix="carvera-upload-") as staging:
+            staged = Path(staging) / "payload"
+            try:
+                staged.write_bytes(data)
+            except OSError as exc:
+                raise HTTPException(422, f"上传内容暂存失败：{exc}") from exc
+            protocol, runner = _manual_exec_context()
+            try:
+                result = runner("upload_file", {
+                    "local_path": str(staged), "path": remote_path, "timeout_ms": timeout_ms,
+                })
+            except ProtocolError as exc:
+                if str(exc) == protocol.RELEASED_MESSAGE:
+                    raise HTTPException(409, MANUAL_NOT_CONNECTED) from exc
+                raise HTTPException(422, str(exc)) from exc
+            except (KeyError, ValueError, OSError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return {"ok": True, "path": remote_path, "size": len(data), "result": result}
+
+    return await run_in_threadpool(send_to_device)
+
+
 @app.get("/api/local-files")
 def browse_local_files(path: str = Query(default="", max_length=500)) -> dict[str, Any]:
     """浏览工作站文件系统（管理员）：文件下载/上传的本地路径选择弹窗数据源。
@@ -3338,8 +3462,8 @@ def control_debug_run(run_id: str, payload: DebugCommandPayload, request: Reques
 def stop_test_run(run_id: str) -> dict[str, Any]:
     """操作员手动停止一次执行中的测试（生产执行台「停止测试」按钮）。
 
-    与人工弹窗上的「终止测试」同一套终止机制：置粘性终止标记并唤醒待处理弹窗，正在执行的
-    设备动作返回（或超时）后运行按“人为终止”落库，整体判 FAIL 并照常生成报告。
+    与人工弹窗上的「终止测试」同一套终止机制：置粘性终止标记并唤醒待处理弹窗，立即打断在途
+    设备通讯并下发设备 abort 停机，执行完当前测试项 cleanup_actions 后按“人为终止”落库（FAIL + 报告）。
     权限沿用 /api/test-runs 通配规则（生产测试或流程编排功能即可）：谁在盯这台测试，谁就该能停。
     """
     row = database.one("SELECT status, debug FROM test_runs WHERE id = ?", (run_id,))

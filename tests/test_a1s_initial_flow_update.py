@@ -128,7 +128,7 @@ def test_laser_5pct_auto_power_and_prompt_before_loose_release():
                 p = a.get("params", {})
                 assert "path" in p and "expected" in p or p.get("operator") in {"truthy", "exists"}, s["id"]
             assert (a.get("type") != "input" or a.get("optional_if_set") is True
-                    or a.get("variable") == "wp_sn"), s["id"]
+                    or a.get("variable") == "wp_sn" or a.get("input_mode") == "yes_no"), s["id"]
 
     mode_actions = _step(flow, "mk4_laser_mode")["actions"]
     assert not any(a.get("params", {}).get("command") == "M490.2" for a in mode_actions)
@@ -328,16 +328,84 @@ def test_pair_step_records_wireless_probe_number_as_text_into_report():
 
 def test_probe_lasers_use_firmware_verified_power_and_keepalive_commands():
     flow = updater.transform_flow(_fixture_flow())
-    wired_cmds = [a["params"]["command"] for a in _step(flow, "mk1_probe_laser_visual")["actions"]
-                  if a.get("operation") == "raw"]
-    wired_ops = [a["operation"] for a in _step(flow, "mk1_probe_laser_visual")["actions"]
-                 if a.get("type") == "execute"]
-    assert "tool_sensor_power_on" in wired_ops and "tool_sensor_power_off" in wired_ops
+    wired_step = _step(flow, "mk1_probe_laser_visual")
+    wired_actions = wired_step["actions"]
+    wired_cmds = [a["params"]["command"] for a in wired_actions if a.get("operation") == "raw"]
+    assert "tool_sensor_power_on" in [a.get("operation") for a in wired_actions] and \
+        "tool_sensor_power_off" in [a.get("operation") for a in wired_actions]
     assert "M494.1" not in wired_cmds  # ATC 分支 M494.1 不驱动有线探针激光供电脚 0.11
+
+    on_i = next(i for i, a in enumerate(wired_actions) if a.get("operation") == "tool_sensor_power_on")
+    off_i = next(i for i, a in enumerate(wired_actions) if a.get("operation") == "tool_sensor_power_off")
+    obs_i = next(i for i, a in enumerate(wired_actions)
+                 if a.get("type") == "confirm" and "先关闭激光再判定" in a["message"])
+    judge_i = next(i for i, a in enumerate(wired_actions)
+                   if a.get("type") == "input" and a.get("input_mode") == "yes_no")
+    assert on_i < obs_i < off_i < judge_i
+    assert all(a["type"] not in ("assert", "input") for a in wired_actions[on_i + 1:off_i])
+    assert all(i > off_i for i, a in enumerate(wired_actions) if a["type"] == "input")
+    assert any(a.get("operation") == "tool_sensor_power_off" for a in wired_step["cleanup_actions"])
 
     wp_actions = _step(flow, "mk2_wp_laser")["actions"]
     wp_cmds = [a["params"]["command"] for a in wp_actions if a.get("operation") == "raw"]
     assert wp_cmds == ["M494.0", "M494.2"]  # 先开 1Hz 补发维持窗口，目视确认后再停补发
+    wp_step = _step(flow, "mk2_wp_laser")
+    assert [a["params"]["command"] for a in wp_step["cleanup_actions"] if a.get("operation") == "raw"] == ["M494.2"]
+    on_cmd_i = next(i for i, a in enumerate(wp_actions)
+                    if a.get("operation") == "raw" and a["params"]["command"] == "M494.0")
+    off_cmd_i = next(i for i, a in enumerate(wp_actions)
+                     if a.get("operation") == "raw" and a["params"]["command"] == "M494.2")
+    judge_wp_i = next(i for i, a in enumerate(wp_actions)
+                      if a.get("type") == "input" and a.get("input_mode") == "yes_no")
+    assert on_cmd_i < off_cmd_i < judge_wp_i
+    assert all(a["type"] not in ("assert", "input") for a in wp_actions[on_cmd_i + 1:off_cmd_i])
+    # 提示不得再要求几秒确认熄灭或引导操作员在激光点亮时直接终止/复测
+    prompts = " ".join(str(a.get("message", "")) + str(a.get("detail", "")) for a in wp_actions)
+    assert "超时自灭有几秒延迟" not in prompts and "若一直不亮请点终止" not in prompts
+
+
+def test_patch_probe_laser_steps_preserves_other_steps_and_patches_script10():
+    import copy
+
+    other_step = {"type": "test", "id": "other", "name": "页面改过", "protocol": "carvera", "timeout_ms": 1000,
+                  "actions": [{"type": "print", "value": "x"}]}
+    disabled_laser = {"type": "test", "id": "mk2_wp_laser", "name": "禁用不动", "protocol": "carvera",
+                      "disabled": True, "actions": [{"type": "confirm", "message": "旧"}]}
+    script10 = {
+        "schema_version": 1, "name": "老脚本", "product_model": "MAKERA_A1S",
+        "steps": [
+            other_step, disabled_laser,
+            {"type": "test", "id": "mk1_probe_laser", "name": "有线激光", "protocol": "carvera", "timeout_ms": 120000,
+             "actions": [{"type": "execute", "operation": "tool_sensor_power_on", "params": {}}]},
+            {"type": "test", "id": "mk2_wireless_probe", "name": "无线复合", "protocol": "carvera", "timeout_ms": 300000,
+             "actions": [
+                 {"type": "execute", "operation": "wp_change_power_off", "params": {}},
+                 {"type": "execute", "operation": "probe_laser_on", "params": {}},
+                 {"type": "sleep", "duration_ms": 3000},
+                 {"type": "input", "variable": "judge_wp_laser", "min": 0, "max": 1, "message": "旧"},
+                 {"type": "assert", "actual": "judge_wp_laser", "operator": "equals", "expected": 1},
+                 {"type": "execute", "operation": "wp_change_power_on", "params": {}},
+             ]},
+        ],
+    }
+    before = copy.deepcopy(script10)
+    patched = updater.patch_probe_laser_steps(script10, include_legacy_script10=True)
+    assert script10 == before  # 不改动入参原对象
+    assert patched["steps"][0] == other_step and patched["steps"][1] == disabled_laser
+
+    w = patched["steps"][2]["actions"]
+    on_i = next(i for i, a in enumerate(w) if a.get("operation") == "tool_sensor_power_on")
+    off_i = next(i for i, a in enumerate(w) if a.get("operation") == "tool_sensor_power_off")
+    assert all(a["type"] not in ("assert", "input") for a in w[on_i + 1:off_i])
+    assert any(a.get("variable") == "judge_laser_visible" and a.get("input_mode") == "yes_no" for a in w)
+
+    comp = patched["steps"][3]["actions"]
+    ops = [a.get("operation") for a in comp if a.get("type") == "execute"]
+    cmds = [a.get("params", {}).get("command") for a in comp if a.get("operation") == "raw"]
+    assert "probe_laser_on" not in ops and cmds == ["M494.0", "M494.2"]
+    off_cmd = next(i for i, a in enumerate(comp) if a.get("operation") == "raw" and a["params"]["command"] == "M494.2")
+    assert all(i > off_cmd for i, a in enumerate(comp) if a["type"] in ("assert", "input"))
+    compile_script({**patched, "schema_version": 1})
 
 
 def test_tungsten_bar_reused_for_spindle_and_led_loads_t1_and_laser_clears_tool():

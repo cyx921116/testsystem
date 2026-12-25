@@ -13,6 +13,7 @@ import type { FrameSpec, ParseSpec } from "../lib/types";
 import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
 import { data } from "../stores/data";
+import { hubMode } from "../stores/hubMode";
 import DecimalListInput from "./DecimalListInput.vue";
 import AssertionFields from "./AssertionFields.vue";
 import CodecFields from "./CodecFields.vue";
@@ -778,7 +779,7 @@ function openPicker(spec: CarveraParamSpec) {
         </option>
       </select>
       <small class="pilot-field-hint">
-        {{ flashProfiles.length ? "通道在固件烧录页维护（烧录方式与器件参数，不含串口）；不选走默认通道。" : "尚无烧录通道：到固件烧录页新增，或留空用默认配置。" }}
+        {{ flashProfiles.length ? "通道在固件烧录页维护（烧录方式与器件参数，不含串口）；不选走默认通道。" : (hubMode.enabled ? "烧录通道是各终端本机的设置：控制台上不选，各终端执行时用自己配置的默认通道。" : "尚无烧录通道：到固件烧录页新增，或留空用默认配置。") }}
       </small>
     </label>
     <label class="pilot-field">

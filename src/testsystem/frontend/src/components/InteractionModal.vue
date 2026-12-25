@@ -166,7 +166,7 @@ async function submit(
     // 终止整个测试是重操作：二次确认防手滑（确认框叠在本弹窗上面）
     const ok = await confirmDialog({
       title: "终止测试",
-      message: "确定终止本次测试吗？本次运行将按不合格处理，后面的测试项不再执行。",
+      message: "确定终止本次测试吗？将立即停止当前设备指令并执行收尾清理（关灯/停补发），本次运行按不合格处理，后面的测试项不再执行。",
       confirmLabel: "终止",
       danger: true,
     });

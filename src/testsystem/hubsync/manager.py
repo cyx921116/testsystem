@@ -152,6 +152,7 @@ class SyncManager:
             str(config["token"]),
             timeout=float(config.get("timeout_seconds") or 15),
             verify_tls=bool(config.get("verify_tls", True)),
+            ca_cert=str(config.get("ca_cert") or "") or None,
         )
 
     def _prepare(self, *, force_handshake: bool = False) -> HubClient | None:
@@ -189,6 +190,7 @@ class SyncManager:
                 str(config.get("token") or ""),
                 timeout=float(config.get("timeout_seconds") or 15),
                 verify_tls=bool(config.get("verify_tls", True)),
+                ca_cert=str(config.get("ca_cert") or "") or None,
             )
             if client.token:
                 try:
@@ -242,6 +244,7 @@ class SyncManager:
                 "",
                 timeout=float(config.get("timeout_seconds") or 15),
                 verify_tls=bool(config.get("verify_tls", True)),
+                ca_cert=str(config.get("ca_cert") or "") or None,
             )
             result = client.enroll(device_id, station, str(config.get("enroll_code") or ""), computer_name())
         except HubResponseError as exc:

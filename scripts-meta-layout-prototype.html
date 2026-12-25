@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>原型 · 流程编排顶部参数栏与流程库布局</title>
+<style>
+:root {
+  --bg: #0b0c0f; --surface: #121418; --surface-2: #171a1f; --surface-3: #1f232a;
+  --border: #262a31; --border-strong: #363c46;
+  --text: #f1efe9; --text-2: #b3b0a7; --text-3: #8c8981; --text-4: #66645e;
+  --input-bg: rgba(0,0,0,.3);
+  --primary: #f5b94b; --primary-strong: #ffd27a; --primary-soft: rgba(245,185,75,.12);
+  --primary-border: rgba(245,185,75,.40); --on-primary: #241804;
+  --pass: #3fd27f; --pass-soft: rgba(63,210,127,.13); --accent: #e9903f;
+  --grad-primary: linear-gradient(180deg, #ffc766, #f0a93c);
+  --font-sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  --mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 var(--font-sans); }
+button { font: inherit; cursor: pointer; }
+
+/* 原型切换器（仅原型页有，正式页面不包含） */
+.proto-bar { position: sticky; top: 0; z-index: 100; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 10px 18px; background: #1a1710; border-bottom: 1px solid var(--primary-border); }
+.proto-tag { padding: 2px 8px; border-radius: 5px; background: var(--primary); color: var(--on-primary); font-weight: 700; font-size: 12px; }
+.proto-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.proto-tabs button { padding: 5px 12px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); color: var(--text-2); font-size: 12.5px; font-weight: 600; }
+.proto-tabs button.active { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-strong); }
+.proto-widths { display: flex; align-items: center; gap: 4px; margin-left: auto; color: var(--text-3); font-size: 12px; }
+.proto-widths button { padding: 4px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text-3); font-size: 11.5px; }
+.proto-widths button.active { border-color: var(--primary-border); color: var(--primary-strong); }
+.proto-desc { width: 100%; color: var(--text-2); font-size: 12px; }
+.proto-desc b { color: var(--primary-strong); }
+
+.stage { padding: 20px 24px 30px; display: flex; justify-content: center; }
+.page-shell { width: 100%; max-width: 1560px; }
+.page-head { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 14px; }
+.page-head h1 { margin: 0 0 4px; font-size: 22px; font-weight: 700; }
+.page-head p { margin: 0; color: var(--text-3); font-size: 12.5px; }
+.page-summary { color: var(--text-3); font-size: 12px; }
+
+.card { display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.editor-head { border-bottom: 1px solid var(--border); background: var(--surface); }
+.head-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 14px; }
+.lib-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--primary-border); border-radius: 7px; background: var(--primary-soft); color: var(--primary-strong); font-size: 12px; font-weight: 600; }
+.badge { min-width: 20px; padding: 1px 6px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 10.5px; text-align: center; }
+.title-input { flex: 1 1 220px; min-width: 140px; padding: 4px 7px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--text); font-size: 14px; font-weight: 600; }
+.schema-chip { flex: none; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; }
+.schema-chip.v1 { color: var(--accent); background: rgba(233,144,63,.14); }
+.schema-chip.v2 { color: var(--pass); background: var(--pass-soft); }
+.ver-chip { padding: 2px 7px; border: 1px dashed var(--border-strong); border-radius: 999px; color: var(--text-3); font: 10.5px var(--mono); white-space: nowrap; }
+.head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-left: auto; }
+.tool-btn { padding: 4px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--text-2); font-size: 11.5px; height: 26px; }
+.tool-btn:hover { background: var(--surface-3); color: var(--text); }
+.tool-btn.framed { border-color: var(--border-strong); background: var(--surface); }
+.btn-primary { padding: 4px 12px; border: none; border-radius: 7px; background: var(--grad-primary); color: var(--on-primary); font-size: 12px; font-weight: 700; height: 27px; }
+.btn-primary kbd { margin-left: 6px; font: 10px var(--mono); opacity: .7; }
+.btn-sec { padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface-2); color: var(--text-2); font-size: 11.5px; height: 27px; }
+
+/* 元信息横栏（三方案共用外层，内部结构不同） */
+.editor-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px; padding: 6px 14px; border-top: 1px solid var(--border); background: var(--surface-2); min-height: 41px; }
+.meta-sp { flex: 1 1 auto; }
+.mode-switch { display: flex; padding: 2px; background: var(--surface-3); border-radius: 8px; }
+.mode-switch button { padding: 2px 10px; border: none; border-radius: 6px; background: transparent; color: var(--text-3); font-size: 12px; }
+.mode-switch button.active { background: var(--surface); color: var(--text); font-weight: 700; }
+.ed-switch { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 2px 8px 2px 5px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-3); font-size: 11px; font-weight: 600; }
+.ed-switch i { width: 24px; height: 13px; border-radius: 999px; background: var(--surface-3); position: relative; display: inline-block; }
+.ed-switch i::after { content: ""; position: absolute; left: 1px; top: 1px; width: 9px; height: 9px; border-radius: 50%; background: var(--text-3); }
+
+/* 方案 A：普通 label + 独立控件，全部对齐 11.5px / 26px */
+.inline-field { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+.inline-field > label { font-size: 11.5px; color: var(--text-2); }
+.ctrl { height: 26px; padding: 0 7px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 11.5px; outline: none; }
+.ctrl:focus { border-color: var(--primary-border); }
+select.ctrl { padding-right: 22px; max-width: 230px; }
+input.ctrl.num { width: 54px; text-align: center; }
+.inline-check { display: inline-flex; align-items: center; gap: 5px; height: 26px; color: var(--text-2); font-size: 11.5px; white-space: nowrap; cursor: pointer; }
+.inline-check input { margin: 0; accent-color: var(--primary); }
+.inline-check small { color: var(--text-3); font-size: 10.5px; }
+
+/* 方案 B：分组参数盒（归属一组 / 复测一组，组内无框更干净） */
+.param-group { display: inline-flex; align-items: center; gap: 2px; padding: 2px 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.pg-title { padding: 0 6px 0 4px; color: var(--text-4); font-size: 10.5px; letter-spacing: .02em; }
+.pg-field { display: inline-flex; align-items: center; gap: 5px; height: 25px; padding: 0 5px; font-size: 11.5px; color: var(--text-3); white-space: nowrap; }
+.pg-field + .pg-field { border-left: 1px solid var(--border); margin-left: 2px; padding-left: 9px; }
+.pg-field select, .pg-field input { border: none; background: transparent; color: var(--text); font-size: 11.5px; height: 23px; outline: none; }
+.pg-field select { max-width: 195px; }
+.pg-field input { width: 42px; text-align: center; }
+.pg-field select option { background: var(--surface-2); color: var(--text); }
+.pg-check { display: inline-flex; align-items: center; gap: 5px; height: 25px; padding: 0 7px 0 4px; font-size: 11.5px; color: var(--text-2); white-space: nowrap; cursor: pointer; }
+.pg-check input { margin: 0; accent-color: var(--primary); }
+.pg-check small { color: var(--text-3); font-size: 10px; }
+
+/* 方案 C：内嵌标签胶囊（标签在框内，框随文字走，最紧凑且不会认错标签） */
+.pill-ctrl { display: inline-flex; align-items: center; height: 26px; padding: 0 4px 0 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); white-space: nowrap; }
+.pill-ctrl .pl { color: var(--text-3); font-size: 11px; margin-right: 5px; flex: none; }
+.pill-ctrl select, .pill-ctrl input { border: none; background: transparent; color: var(--text); font-size: 11.5px; height: 24px; outline: none; }
+.pill-ctrl select { max-width: 200px; }
+.pill-ctrl select option { background: var(--surface-2); color: var(--text); }
+.pill-ctrl input { width: 36px; text-align: center; }
+.pill-ctrl.is-product { border-color: var(--primary-border); background: rgba(245,185,75,.06); }
+.pill-check { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text-2); font-size: 11.5px; cursor: pointer; white-space: nowrap; }
+.pill-check input { margin: 0; accent-color: var(--primary); }
+
+/* 主体 */
+.body-row { display: flex; align-items: stretch; gap: 12px; padding: 12px; min-height: 640px; }
+.ed-lib { display: flex; flex-direction: column; flex: 0 0 236px; min-height: 0; max-height: 640px; padding: 9px 7px 7px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.library-tools { display: flex; align-items: center; gap: 5px; padding: 0 2px 8px; }
+.library-tools .grow { flex: 1; }
+.library-search { padding: 0 2px 8px; border-bottom: 1px solid var(--border); }
+.library-search input { width: 100%; height: 28px; padding: 3px 8px; font-size: 11.5px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--input-bg); color: var(--text); }
+.library-filter { display: flex; gap: 2px; margin-top: 6px; padding: 2px; background: var(--surface-3); border-radius: 7px; }
+.library-filter button { flex: 1; border: none; padding: 2px 0; border-radius: 5px; background: transparent; color: var(--text-3); font-size: 10.5px; }
+.library-filter button.active { background: var(--surface); color: var(--text); font-weight: 600; }
+.script-list { flex: 1; min-height: 0; overflow-y: auto; padding: 3px 3px 10px; }
+.script-group { margin-bottom: 1px; }
+.script-group-head { position: sticky; top: 0; z-index: 6; display: flex; align-items: center; gap: 2px; margin: 0 -2px 2px; padding: 1px 3px 1px 1px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; }
+.script-group-summary { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; padding: 3px 4px; border: none; border-radius: 5px; background: transparent; text-align: left; font-size: 11px; color: var(--text-2); }
+.chev { flex: none; width: 9px; color: var(--text-2); font-size: 10px; text-align: center; display: inline-block; transition: transform .12s; }
+.chev.open { transform: rotate(90deg); }
+.glyph { flex: none; color: var(--primary-strong); font-size: 10px; }
+.code { flex: none; font: 700 11px var(--mono); color: var(--text); }
+.gname { flex: 0 1 auto; min-width: 0; color: var(--text-3); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gcount { margin-left: auto; min-width: 16px; height: 15px; padding: 0 4px; display: inline-grid; place-items: center; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 9.5px; }
+.script-group-items { margin: 0 0 5px 11px; padding-left: 7px; border-left: 1px solid var(--border-strong); }
+.script-list-item { position: relative; display: flex; align-items: center; gap: 3px; width: 100%; margin-bottom: 1px; padding: 4px 5px 4px 7px; border: none; border-radius: 5px; background: transparent; cursor: pointer; text-align: left; }
+.script-list-item::before { content: ""; position: absolute; left: -8px; top: 11px; width: 8px; height: 1px; background: var(--border-strong); }
+.script-list-item:hover { background: var(--surface-2); }
+.script-list-item.active { background: var(--primary-soft); box-shadow: inset 2px 0 0 var(--primary); }
+.script-list-item.active strong { color: var(--primary-strong); font-weight: 600; }
+.si-main { flex: 1; min-width: 0; }
+.si-main strong { display: block; overflow: hidden; font-size: 11.5px; font-weight: 500; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.si-main span { display: block; margin-top: 1px; overflow: hidden; color: var(--text-3); font-size: 10px; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
+.si-more { flex: none; width: 20px; color: var(--text-3); text-align: center; opacity: 0; }
+.script-list-item:hover .si-more, .script-list-item.active .si-more { opacity: 1; }
+
+.editor-pane { flex: 1; min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); overflow: hidden; }
+.subbar { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+.list-head { display: grid; grid-template-columns: 36px 1fr 150px 90px; gap: 8px; padding: 9px 14px; color: var(--text-3); font-size: 11px; border-bottom: 1px solid var(--border); }
+.list-row { display: grid; grid-template-columns: 36px 1fr 150px 90px; gap: 8px; align-items: center; padding: 11px 14px; border-bottom: 1px solid var(--border); font-size: 12px; }
+.list-row .idx { display: inline-grid; place-items: center; width: 22px; height: 22px; border: 1px solid var(--border-strong); border-radius: 50%; color: var(--text-3); font-size: 10.5px; }
+.list-row .muted { color: var(--text-3); font-size: 11px; }
+.toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 200; padding: 8px 16px; border: 1px solid var(--primary-border); border-radius: 8px; background: var(--surface-3); color: var(--primary-strong); font-size: 12.5px; box-shadow: 0 8px 24px rgba(0,0,0,.4); opacity: 0; pointer-events: none; transition: opacity .15s; }
+.toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<div class="proto-bar">
+  <span class="proto-tag">原型预览（非正式页面）</span>
+  <div class="proto-tabs" id="schemeTabs">
+    <button data-scheme="A" class="active">方案 A · 按你标注全部平铺（独立下拉框）</button>
+    <button data-scheme="B">方案 B · 分组参数盒（推荐）</button>
+    <button data-scheme="C">方案 C · 标签内置胶囊（最省宽度）</button>
+  </div>
+  <div class="proto-widths">
+    预览宽度：
+    <button data-w="100%" class="active">铺满窗口</button>
+    <button data-w="1360px">1360px</button>
+    <button data-w="1180px">1180px（窄屏）</button>
+  </div>
+  <div class="proto-desc" id="schemeDesc"></div>
+</div>
+
+<div class="stage" id="stage">
+  <div class="page-shell" id="pageShell">
+    <div class="page-head">
+      <div>
+        <h1>流程编排</h1>
+        <p>管理测试流程：选择或新建流程，编辑步骤、校验并保存版本。</p>
+      </div>
+      <span class="page-summary">共 11 条流程 · 11 条启用</span>
+    </div>
+
+    <article class="card">
+      <header class="editor-head">
+        <div class="head-row">
+          <button class="lib-toggle">流程库 <span class="badge">11</span></button>
+          <input class="title-input" id="flowTitle" value="MAKERA_A1S 疲劳老化（2h 疲劳运行·无人值守）" readonly>
+          <span class="schema-chip v1">v1 步骤式</span>
+          <span class="ver-chip">版本 3</span>
+          <div class="head-actions">
+            <button class="tool-btn">↶</button>
+            <button class="tool-btn">↷</button>
+            <button class="tool-btn">编译校验</button>
+            <button class="tool-btn">单步调试</button>
+            <button class="tool-btn">导出 Excel</button>
+            <button class="btn-primary">保存新版本 <kbd>Ctrl S</kbd></button>
+          </div>
+        </div>
+      </header>
+
+      <div class="editor-meta" id="metaBar"></div>
+
+      <div class="body-row">
+        <aside class="ed-lib">
+          <div class="library-tools">
+            <button class="btn-primary grow" style="width:auto">＋ 新建</button>
+            <button class="btn-sec">导入</button>
+            <button class="btn-sec">导出全部</button>
+          </div>
+          <div class="library-search">
+            <input placeholder="搜索流程 / 工站 / 产品…">
+            <div class="library-filter">
+              <button class="active">全部</button><button>启用</button><button>停用</button>
+            </div>
+          </div>
+          <div class="script-list" id="scriptList"></div>
+        </aside>
+
+        <section class="editor-pane">
+          <div class="subbar">
+            <button class="tool-btn framed">⚙ 当前流程：列表模式</button>
+            <span style="flex:1"></span>
+            <button class="tool-btn">展开</button>
+            <button class="tool-btn">收起</button>
+          </div>
+          <div class="list-head"><span>#</span><span>测试项名称</span><span>协议 / 设备</span><span>失败策略</span></div>
+          <div id="stepRows"></div>
+        </section>
+      </div>
+    </article>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const products = [
+  { code: "01-CAR", name: "CARVERA" },
+  { code: "02-CAR_AIR", name: "CARVERA_AIR" },
+  { code: "03-MA_Z1", name: "MAKERA_Z1" },
+  { code: "04-MA_Z1P", name: "MAKERA_Z1PRO" },
+  { code: "05-MA_A1S", name: "MAKERA_A1S" },
+  { code: "CARVERA", name: "CARVERA" },
+  { code: "MAKERA_A1S", name: "MAKERA_A1S" }
+];
+const stations = [
+  { code: "", name: "不限工站", product_model: "" },
+  { code: "001", name: "MAKERA_A1S 整机功能初测工站", product_model: "05-MA_A1S" },
+  { code: "002", name: "MAKERA_A1S 疲劳老化测试工站", product_model: "05-MA_A1S" },
+  { code: "003", name: "MAKERA_A1S疲劳后复检工站", product_model: "05-MA_A1S" },
+  { code: "004", name: "MAKERA_A1S待机老化", product_model: "05-MA_A1S" }
+];
+const groups = [
+  { code: "05-MA_A1S", name: "MAKERA_A1S", open: true, scripts: [
+    { id: 31, name: "MAKERA_A1S 疲劳后复检（人工测量·弹窗）", station: "003", count: 7, ver: 3 },
+    { id: 32, name: "Makera A1S 疲劳与加工测试（疲劳测试区）", station: "002", count: 63, ver: 3 },
+    { id: 33, name: "MAKERA_A1S 疲劳老化（2h 疲劳运行·无人值守）", station: "002", count: 6, ver: 3, active: true },
+    { id: 34, name: "MAKERA_A1S ATC机型整机功能初测", station: "001", count: 57, ver: 4 },
+    { id: 35, name: "MAKERA_A1S 待机老化（72h 待机与周期操作）", station: "", count: 2, ver: 2 }
+  ]},
+  { code: "01-CAR", name: "CARVERA", open: false, scripts: [
+    { id: 41, name: "Makera A1S 功能初测（副本）", station: "", count: 57, ver: 1 },
+    { id: 42, name: "Makera A1S 校准标定（副本）", station: "", count: 41, ver: 1 }
+  ]}
+];
+
+const state = { scheme: "A", product: "05-MA_A1S", station: "002", maxRetests: 10, askAll: true, activeId: 33 };
+
+const descs = {
+  A: "<b>方案 A（按你的标注）</b>：去掉「流程设置」弹层按钮，把产品、工站、失败复测上限、全部项询问复测直接平铺在横栏里；标签字号与下拉框高度全部对齐原「流程设置」按钮（字号 11.5px、框高 26px）。简单直接，缺点是标签+外框占宽较多，产品名太长时可能省略。",
+  B: "<b>方案 B（推荐：分组参数盒）</b>：同样全部平铺、不藏弹层，但按含义分成「归属」（产品+工站）和「复测」（上限+询问复测）两个浅色参数盒，标签在盒内更紧凑，控件统一 11.5px / 25px。比方案 A 少一排外框线，扫一眼能分清哪组管什么。",
+  C: "<b>方案 C（最省宽度：标签内置胶囊）</b>：标签缩成「产品」「工站」小字放在下拉框里面，框子跟着文字长度走；产品胶囊用淡金描边提醒它是归属字段。横向占用最小，窄屏最不容易折行，产品全名也更不容易被截断。"
+};
+
+function productOptionsHtml() {
+  return products.map(p => `<option value="${p.code}" ${p.code === state.product ? "selected" : ""}>${p.code} · ${p.name}</option>`).join("");
+}
+function stationOptionsHtml() {
+  const list = stations.filter(s => !s.product_model || s.product_model === state.product);
+  return list.map(s => {
+    const label = s.code ? `${s.code} · ${s.name}` : s.name;
+    return `<option value="${s.code}" ${s.code === state.station ? "selected" : ""}>${label}</option>`;
+  }).join("");
+}
+
+function renderMeta() {
+  const bar = document.getElementById("metaBar");
+  const modeHtml = `
+    <div class="meta-sp"></div>
+    <div class="mode-switch">
+      <button class="active">列表</button><button>大纲</button><button>流程图</button><button>JSON</button>
+    </div>`;
+
+  if (state.scheme === "A") {
+    bar.innerHTML = `
+      <div class="inline-field"><label for="sAProd">产品</label><select id="sAProd" class="ctrl" data-act="product">${productOptionsHtml()}</select></div>
+      <div class="inline-field"><label for="sASt">工站</label><select id="sASt" class="ctrl" data-act="station">${stationOptionsHtml()}</select></div>
+      <div class="inline-field"><label>失败复测上限</label><input class="ctrl num" type="number" min="0" max="20" value="${state.maxRetests}" data-act="maxRetests"></div>
+      <label class="inline-check" title="一键设置全部测试项失败后是否询问复测"><input type="checkbox" data-act="askAll" ${state.askAll ? "checked" : ""}><span>全部项询问复测</span><small>6</small></label>
+      ${modeHtml}`;
+  } else if (state.scheme === "B") {
+    bar.innerHTML = `
+      <div class="param-group">
+        <span class="pg-title">流程归属</span>
+        <div class="pg-field"><span>产品</span><select data-act="product">${productOptionsHtml()}</select></div>
+        <div class="pg-field"><span>工站</span><select data-act="station">${stationOptionsHtml()}</select></div>
+      </div>
+      <div class="param-group">
+        <span class="pg-title">复测</span>
+        <div class="pg-field"><span>上限</span><input type="number" min="0" max="20" value="${state.maxRetests}" data-act="maxRetests"></div>
+        <label class="pg-check" title="一键设置全部测试项失败后是否询问复测"><input type="checkbox" data-act="askAll" ${state.askAll ? "checked" : ""}><span>全部项询问</span><small>6</small></label>
+      </div>
+      ${modeHtml}`;
+  } else {
+    bar.innerHTML = `
+      <label class="pill-ctrl is-product"><span class="pl">产品</span><select data-act="product">${productOptionsHtml()}</select></label>
+      <label class="pill-ctrl"><span class="pl">工站</span><select data-act="station">${stationOptionsHtml()}</select></label>
+      <label class="pill-ctrl"><span class="pl">失败复测上限</span><input type="number" min="0" max="20" value="${state.maxRetests}" data-act="maxRetests"></label>
+      <label class="pill-check" title="一键设置全部测试项失败后是否询问复测"><input type="checkbox" data-act="askAll" ${state.askAll ? "checked" : ""}><span>全部项询问复测</span></label>
+      ${modeHtml}`;
+  }
+
+  bar.querySelectorAll("[data-act]").forEach(el => {
+    const act = el.dataset.act;
+    const ev = el.tagName === "SELECT" || el.type === "checkbox" ? "change" : "input";
+    el.addEventListener(ev, () => {
+      if (act === "product") {
+        state.product = el.value;
+        const compatible = stations.filter(s => !s.product_model || s.product_model === state.product);
+        if (!compatible.some(s => s.code === state.station)) state.station = compatible[0]?.code || "";
+        toast(`已切换所属产品为 ${state.product}（保存后流程会归入该产品分组）`);
+      } else if (act === "station") {
+        state.station = el.value;
+        return;
+      } else if (act === "maxRetests") {
+        state.maxRetests = el.value;
+        return;
+      } else if (act === "askAll") {
+        state.askAll = el.checked;
+      }
+      renderMeta();
+    });
+  });
+}
+
+function renderLibrary() {
+  const box = document.getElementById("scriptList");
+  box.innerHTML = groups.map(g => `
+    <div class="script-group">
+      <div class="script-group-head">
+        <button class="script-group-summary" data-group="${g.code}">
+          <span class="chev ${g.open ? "open" : ""}">▸</span>
+          <span class="glyph">▤</span>
+          <span class="code">${g.code}</span>
+          <span class="gname">${g.name}</span>
+          <span class="gcount">${g.scripts.length}</span>
+        </button>
+      </div>
+      ${g.open ? `<div class="script-group-items">${g.scripts.map(s => `
+        <button class="script-list-item ${s.id === state.activeId ? "active" : ""}" data-id="${s.id}">
+          <span class="si-main">
+            <strong>${s.name}</strong>
+            <span>${s.station || "不限工站"} · ${s.count} 项 · 版本 ${s.ver}</span>
+          </span>
+          <span class="si-more">⋯</span>
+        </button>`).join("")}</div>` : ""}
+    </div>`).join("");
+
+  box.querySelectorAll("[data-group]").forEach(btn => btn.addEventListener("click", () => {
+    const g = groups.find(x => x.code === btn.dataset.group);
+    g.open = !g.open;
+    renderLibrary();
+  }));
+  box.querySelectorAll("[data-id]").forEach(btn => btn.addEventListener("click", () => {
+    const id = Number(btn.dataset.id);
+    state.activeId = id;
+    for (const g of groups) {
+      const hit = g.scripts.find(s => s.id === id);
+      if (hit) {
+        state.product = g.code;
+        state.station = hit.station;
+        state.maxRetests = hit.count < 10 ? 10 : 5;
+        document.getElementById("flowTitle").value = hit.name;
+      }
+    }
+    renderLibrary();
+    renderMeta();
+  }));
+
+  const active = document.querySelector(".script-list-item.active") || groups[0].scripts[0];
+  const steps = [
+    "每轮预检：解锁、回零、坐标归零记录",
+    "每轮耐久：照明/风扇/集尘各开关一次（回显校验，百次由轮数累计）",
+    "每轮：启动疲劳加工程序",
+    "疲劳监控①（5 次采样：无告警/温度/电压/转速）",
+    "疲劳监控②（4 次采样：无告警/温度/电压/转速）",
+    "每轮收尾：停加工、关主轴、回空闲"
+  ];
+  document.getElementById("stepRows").innerHTML = steps.map((s, i) => `
+    <div class="list-row"><span class="idx">${i + 1}</span><span>${s}</span><span class="muted">Carvera/Makera 设备 · ${i + 6} 动作</span><span class="muted">stop</span></div>
+  `).join("");
+}
+
+let toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+}
+
+document.querySelectorAll("#schemeTabs button").forEach(btn => btn.addEventListener("click", () => {
+  document.querySelectorAll("#schemeTabs button").forEach(b => b.classList.toggle("active", b === btn));
+  state.scheme = btn.dataset.scheme;
+  document.getElementById("schemeDesc").innerHTML = descs[state.scheme];
+  renderMeta();
+}));
+document.querySelectorAll(".proto-widths button").forEach(btn => btn.addEventListener("click", () => {
+  document.querySelectorAll(".proto-widths button").forEach(b => b.classList.toggle("active", b === btn));
+  document.getElementById("pageShell").style.maxWidth = btn.dataset.w;
+}));
+
+document.getElementById("schemeDesc").innerHTML = descs.A;
+renderMeta();
+renderLibrary();
+</script>
+</body>
+</html>

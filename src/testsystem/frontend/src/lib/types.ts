@@ -495,9 +495,12 @@ export interface LocalFileListing {
 
 export interface CarveraFileEntry {
   name: string;
+  /** 目录的 name 带末尾 /（与设备 ls 输出一致）；path 是拼好的完整设备路径 */
   path: string;
   directory: boolean;
   size: number;
+  /** 修改日期，设备 ls -s 给的 YYYYMMDDhhmmss（不带 -s 的列表没有这个字段） */
+  date?: string;
 }
 
 /** 手动控制页的串口选项（GET /api/manual/carvera/ports）。 */

@@ -81,19 +81,28 @@ def _normalize_base(url: str) -> str:
 class HubClient:
     """一个终端对 Hub 的最小客户端：握手、主数据推拉、数据上行、心跳、固件下载。"""
 
-    def __init__(self, base_url: str, token: str, *, timeout: float = 15.0, verify_tls: bool = True):
+    def __init__(self, base_url: str, token: str, *, timeout: float = 15.0, verify_tls: bool = True,
+                 ca_cert: str | None = None):
         self.base_url = _normalize_base(base_url)
         self.token = str(token or "").strip()
         self.timeout = max(3.0, float(timeout))
         self.verify_tls = bool(verify_tls)
+        self.ca_cert = str(ca_cert or "").strip()
         self._opener = urllib.request.build_opener(_NoRedirect)
-        if self.base_url.startswith("https://") and not self.verify_tls:
-            context = ssl.create_default_context()
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
-            self._opener = urllib.request.build_opener(
-                _NoRedirect, urllib.request.HTTPSHandler(context=context)
-            )
+        if self.base_url.startswith("https://"):
+            if not self.verify_tls:
+                context = ssl.create_default_context()
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                self._opener = urllib.request.build_opener(
+                    _NoRedirect, urllib.request.HTTPSHandler(context=context)
+                )
+            elif self.ca_cert:
+                # 自定义企业 CA 根证书固定（比直接关掉 verify_tls 安全：仍校验证书链与主机名）
+                context = ssl.create_default_context(cafile=self.ca_cert)
+                self._opener = urllib.request.build_opener(
+                    _NoRedirect, urllib.request.HTTPSHandler(context=context)
+                )
 
     def _open(self, request: urllib.request.Request, timeout: float) -> Any:
         """发请求并返回打开的响应；网络错误抛 HubUnreachable，非 2xx 抛 HubResponseError。"""

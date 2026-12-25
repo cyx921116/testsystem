@@ -37,7 +37,7 @@ from .devices import SITE_WIDE
 from .firmware import firmware_resolver
 from .live import OFFLINE_AFTER_S
 from .master import _comm_items as flow_comm_items
-from .master import _validate_flow, entity_payload, flow_step_count
+from .master import _validate_flow, entity_payload, flow_step_count, next_flow_numeric_id
 from .stats_common import flow_names, note_data_changed
 from .storage import discard_artifact
 
@@ -327,8 +327,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         uid = new_id("flow")
         now = utc_now()
         with db.transaction() as connection:
-            # 数字 id 只分配一次：从现有最大值往后排，删掉的流程占过的号不复用
-            flow_id = int(connection.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM flows").fetchone()[0])
+            # 数字 id 只分配一次：单调递增，删掉的流程占过的号不复用
+            flow_id = next_flow_numeric_id(connection)
             connection.execute(
                 "INSERT INTO flows(uid, id, name, product_model, station_code, version, enabled, definition_json, "
                 "content_hash, revision, step_count, updated_at, deleted_at) "

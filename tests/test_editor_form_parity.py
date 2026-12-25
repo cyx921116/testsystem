@@ -160,7 +160,7 @@ def test_key_ops_param_specs_complete() -> None:
         "probe_charge_test": {"sample_ms", "attempts", "timeout_ms"},
         "firmware_upgrade": {"target_version", "package_path", "timeout_ms"},
         "signal_check": {"path", "baseline", "active_value", "poll_ms", "hold_ms", "check_halt", "expect_halt_reason"},
-        "monitor_motion": {"duration_ms", "require_running", "poll_ms", "sample_every_ms", "stop_at_end"},
+        "monitor_motion": {"duration_ms", "require_running", "poll_ms", "sample_every_ms", "stop_at_end", "exit_check_led"},
         "ble_scan": {"device_name", "timeout_ms", "poll_ms"},
         "softap_refresh": {"timeout_ms", "settle_ms"},
         "move_machine": {"axis", "position", "feed", "tolerance", "poll_ms", "timeout_ms"},

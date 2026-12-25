@@ -13,6 +13,7 @@ import AppModal from "../components/AppModal.vue";
 import InteractionModal from "../components/InteractionModal.vue";
 import CameraLiveModal from "../components/CameraLiveModal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
+import VarSnapshot from "../components/VarSnapshot.vue";
 
 /** 流程单步调试：选择执行范围 → 开始（不生成报告、不计复测次数）。
  *  - 断点单步：从流程开头执行，在勾选的测试项 / 动作前暂停，用「单步 / 单步（动作）/ 继续」控制；
@@ -133,7 +134,7 @@ watch(() => props.open, async (open) => {
 
 const debug = computed<DebugState>(() => run.value?.debug ?? { paused: false });
 const paused = computed(() => run.value?.status === "RUNNING" && debug.value.paused);
-/** 已受理中止但执行线程还在收尾：重复点「中止」是幂等的，界面显示“等待当前动作返回” */
+/** 已受理中止但执行线程还在执行收尾清理：重复点「中止」是幂等的，界面显示“正在打断并收尾” */
 const aborting = computed(() => run.value?.status === "RUNNING" && !!debug.value.aborting);
 /** 这次调试有没有暂停点：断点模式恒有；直接执行模式默认没有（执行完自动结束），以逐动作暂停启动时才有。
  *  没有暂停点的调试关掉窗口后会在后台跑完；有暂停点的关窗口要中止，否则一直占着工位。 */
@@ -270,6 +271,38 @@ function selectAction(index: number) {
   selectedAction.value = selectedAction.value === index ? null : index;
 }
 
+// ---- 底部分析区（变量快照 / 打印输出）：固定高度、可拖拽调高，调试时始终贴在弹窗底部可见 ----
+
+/** 默认高度与拖拽上下限：上限按视口算，矮屏（如 1366×768）不会把中间的列表挤没 */
+const BOTTOM_DEFAULT_HEIGHT = 260;
+function bottomMaxHeight(): number {
+  return Math.max(220, Math.round(window.innerHeight * 0.42));
+}
+const bottomHeight = ref(BOTTOM_DEFAULT_HEIGHT);
+
+/** 拖拽调高：move/up 挂在 window 上，不依赖指针捕获——光标快速划过中间列表甚至移出弹窗也不会丢拖拽 */
+function startResize(event: PointerEvent) {
+  event.preventDefault();
+  const startY = event.clientY;
+  const startHeight = bottomHeight.value;
+  const onMove = (move: PointerEvent) => {
+    const delta = startY - move.clientY;
+    bottomHeight.value = Math.round(Math.min(bottomMaxHeight(), Math.max(150, startHeight + delta)));
+  };
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onUp);
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onUp);
+}
+
+function resetResize() {
+  bottomHeight.value = Math.min(BOTTOM_DEFAULT_HEIGHT, bottomMaxHeight());
+}
+
 const actionsEl = ref<HTMLElement | null>(null);
 
 // 光标换到别的动作时把它滚进视野：动作多的测试项（十几个动作）逐个走时，即将执行的那个始终看得到
@@ -302,7 +335,7 @@ const banner = computed(() => {
     return { text: `已暂停：${pausedName.value}${at}（${how}）`, className: "paused" };
   }
   if (aborting.value) {
-    return { text: `已受理中止：等待当前动作返回后立即结束${scope}（当前动作若在与设备通讯，受通道超时限制，通常几秒到几分钟）`, className: "paused" };
+    return { text: `已受理中止：正在立即打断当前设备通讯并执行收尾清理后结束${scope}…`, className: "paused" };
   }
   if (directMode.value) return { text: `运行中…${scope}`, className: "" };
   return { text: "运行中…", className: "" };
@@ -581,7 +614,7 @@ onUnmounted(() => {
           <button v-if="run?.status !== 'RUNNING'" class="btn btn-ghost" @click="close">关闭</button>
         </div>
       </div>
-      <small v-if="!pausable && run?.status === 'RUNNING'" class="debug-hint debug-direct-hint">直接执行模式（没有逐动作暂停）：执行完自动结束。「中止」立即受理并打断长等待；若当前动作正与设备通讯，等该次通讯返回（受通道超时限制）后立即结束调试，重复点击不会报错。</small>
+      <small v-if="!pausable && run?.status === 'RUNNING'" class="debug-hint debug-direct-hint">直接执行模式（没有逐动作暂停）：执行完自动结束。「中止」立即受理，实时打断在途设备通讯并执行收尾清理后结束，重复点击不会报错。</small>
 
       <div class="debug-columns">
         <!-- 左列：测试项进度。光标跟着停下的 / 正在执行的步骤走，列表自动滚到它 -->
@@ -675,21 +708,32 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 变量快照 / 打印输出合并成页签，减少纵向堆叠 -->
-      <div class="debug-panel">
+      <!-- 底部分析区：变量快照 / 打印输出。固定高度贴在弹窗底部（可拖上边条调高，双击恢复默认），
+           不再随整窗滚出屏幕——调试时变量和打印始终可见，中间列表自己滚动 -->
+      <div class="debug-bottom" :style="{ height: `${bottomHeight}px` }">
+        <button
+          type="button"
+          class="debug-resize"
+          title="拖拽调整高度（双击恢复默认）"
+          aria-label="调整面板高度"
+          @pointerdown="startResize"
+          @dblclick="resetResize"
+        />
         <div class="debug-tabs">
           <button type="button" class="debug-tab" :class="{ active: bottomTab === 'vars' }" @click="bottomTab = 'vars'">变量快照</button>
           <button type="button" class="debug-tab" :class="{ active: bottomTab === 'prints' }" @click="bottomTab = 'prints'">打印输出{{ debug.prints?.length ? `（${debug.prints.length}）` : "" }}</button>
         </div>
-        <template v-if="bottomTab === 'vars'">
-          <pre v-if="hasVariables" class="code-view">{{ JSON.stringify(debug.variables, null, 2) }}</pre>
-          <p v-else class="debug-empty">暂无变量</p>
-          <small class="debug-hint">取值方法：设备操作 / 收发动作的「结果保存为」会把结果存成变量；最近一次设备结果固定是 last_response，取某个字段写 ${last_response.state} 这样的路径。</small>
-        </template>
-        <template v-else>
-          <pre v-if="debug.prints?.length" class="code-view debug-print-log">{{ printLog }}</pre>
-          <p v-else class="debug-empty">还没有打印输出：在测试项的断言之前加一个「打印变量」动作，填 ${变量名}</p>
-        </template>
+        <div class="debug-bottom-body">
+          <template v-if="bottomTab === 'vars'">
+            <VarSnapshot v-if="hasVariables" :variables="debug.variables || {}" />
+            <p v-else class="debug-empty">暂无变量</p>
+            <small class="debug-hint">取值方法：设备操作 / 收发动作的「结果保存为」会把结果存成变量；最近一次设备结果固定是 last_response，取某个字段写 ${last_response.state} 这样的路径。</small>
+          </template>
+          <template v-else>
+            <pre v-if="debug.prints?.length" class="code-view debug-print-log">{{ printLog }}</pre>
+            <p v-else class="debug-empty">还没有打印输出：在测试项的断言之前加一个「打印变量」动作，填 ${变量名}</p>
+          </template>
+        </div>
       </div>
     </div>
   </AppModal>
@@ -701,6 +745,10 @@ onUnmounted(() => {
 
 <style scoped>
 .debug-setup, .debug-session { padding: 16px 18px 18px; }
+/* 会话视图撑满弹窗可用高度（86vh 减掉 card-header 约 51px，留 3px 余量）：
+   整窗不再滚动，顶部控制条与底部的变量快照/打印输出始终可见，滚动只发生在各列表内部 */
+.debug-session { display: flex; flex-direction: column; max-height: calc(86vh - 54px); }
+.debug-topbar { flex: none; }
 .debug-tip { margin-bottom: 10px; color: var(--text-2); font-size: 12.5px; line-height: 1.7; }
 .debug-tip b { color: var(--text-1); }
 .debug-setup .field { margin-bottom: 14px; }
@@ -755,12 +803,25 @@ onUnmounted(() => {
 .debug-banner.pass { background: var(--pass-soft); color: var(--pass); }
 .debug-banner.fail { background: var(--fail-soft); color: var(--fail); }
 
-/* 会话主体两栏：左列测试项进度，右列动作列表 + 动作输出 */
-.debug-columns { display: grid; grid-template-columns: minmax(260px, 330px) minmax(0, 1fr); gap: 14px; align-items: start; margin-bottom: 12px; }
-.debug-steps-panel, .debug-main { min-width: 0; }
+/* 会话主体两栏：左列测试项进度，右列动作列表 + 动作输出。占据顶栏与底部分析区之间的全部空间，
+   列表超出时在各自内部滚动（grid 行 minmax(0,1fr) 让列高跟随中段可用高度） */
+.debug-columns {
+  flex: 1 1 auto;
+  min-height: 120px;
+  display: grid;
+  grid-template-columns: minmax(260px, 330px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 14px;
+}
+.debug-steps-panel, .debug-main { min-width: 0; min-height: 0; }
+.debug-steps-panel { display: flex; flex-direction: column; }
+.debug-steps-panel > label { flex: none; }
+.debug-main { display: flex; flex-direction: column; gap: 10px; }
+.debug-main > .debug-panel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; margin-bottom: 0; }
+.debug-main > .debug-panel > label { flex: none; }
 
 /* 测试项列表：名称 + 状态 + 完整结果信息（长信息默认 3 行，可展开）+ 打印值 + 可展开的完整数据 */
-.debug-steps { margin: 0; padding: 0; list-style: none; max-height: min(50vh, 460px); overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+.debug-steps { margin: 0; padding: 0; list-style: none; flex: 1 1 auto; min-height: 0; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
 .debug-steps > li { display: flex; align-items: flex-start; gap: 9px; padding: 8px 9px; border-bottom: 1px solid var(--border); font-size: 13px; position: relative; }
 .debug-steps > li:last-child { border-bottom: 0; }
 .debug-steps > li.paused { background: var(--warning-soft); }
@@ -797,7 +858,7 @@ onUnmounted(() => {
 
 /* 当前测试项的动作列表：序号 + 动作说明 + 单行结果摘要（完整输出在下方“动作输出”区）；
    光标（即将执行的动作）行首琥珀色箭头；已执行的行可点，点中后左缘蓝色条标记“输出区显示的是这条” */
-.debug-actions { margin: 0; padding: 0; list-style: none; max-height: min(36vh, 320px); overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+.debug-actions { margin: 0; padding: 0; list-style: none; flex: 1 1 auto; min-height: 0; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius); }
 .debug-actions > li { display: flex; align-items: flex-start; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 12.5px; line-height: 1.55; position: relative; }
 .debug-actions > li:last-child { border-bottom: 0; }
 .debug-actions > li.current { background: var(--warning-soft); }
@@ -826,10 +887,44 @@ onUnmounted(() => {
 .debug-action-result { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--primary-strong); font: 11.5px/1.55 var(--mono); }
 
 /* 动作输出区：完整输出单独一块等宽显示，不再挤在动作行里 */
+.debug-output { flex: none; }
 .debug-output-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 5px; }
 .debug-output-head > label { display: block; margin-bottom: 0; color: var(--text-2); font-size: 12px; font-weight: 600; }
 .debug-output-src { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 11.5px; }
-.debug-output-text { max-height: 180px; }
+.debug-output-text { max-height: 150px; }
+
+/* 底部分析区（变量快照 / 打印输出页签）：固定高度贴在弹窗底部，上边条可拖拽调高 */
+.debug-bottom {
+  position: relative;
+  flex: none;
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 10px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.debug-resize {
+  position: absolute;
+  top: -7px;
+  left: 0;
+  right: 0;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  cursor: row-resize;
+  touch-action: none;
+  z-index: 2;
+}
+.debug-resize:hover, .debug-resize:active { background: var(--primary-soft); }
+.debug-resize:focus-visible { outline: 2px solid var(--primary); }
+.debug-bottom-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.debug-bottom-body .debug-empty { flex: none; }
+.debug-print-log { flex: 1 1 auto; min-height: 0; white-space: pre-wrap; word-break: break-all; }
+.debug-bottom-body > .debug-hint { flex: none; margin-top: 6px; margin-bottom: 0; }
 
 /* 变量快照与打印输出面板（页签切换，减少纵向堆叠） */
 .debug-panel { margin-bottom: 12px; }
@@ -839,7 +934,6 @@ onUnmounted(() => {
 .debug-tab { padding: 4px 12px; border: 1px solid var(--border); border-radius: 999px; background: none; color: var(--text-2); font-size: 12px; cursor: pointer; }
 .debug-tab:hover { color: var(--text-1); }
 .debug-tab.active { border-color: var(--primary); color: var(--primary-strong); background: var(--primary-soft); font-weight: 600; }
-.debug-print-log { white-space: pre-wrap; word-break: break-all; }
 .debug-empty { margin: 0; padding: 10px 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius); color: var(--text-3); font-size: 12px; line-height: 1.6; }
 .debug-hint { display: block; margin-top: 6px; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
 </style>

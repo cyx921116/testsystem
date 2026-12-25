@@ -43,6 +43,8 @@ export interface FlowNode {
   /** 人工弹窗显示的设备诊断参数 key（control:xxx / monitor:xxx / info:xxx）；不填 = 弹窗不显示设备诊断 */
   diagnostic_params?: string[];
   actions?: Action[];
+  /** 测试项收尾清理动作：每次尝试通过/失败/重测/终止/调试中止/超时退出前都执行（禁交互弹窗，逐条限时且异常隔离）。 */
+  cleanup_actions?: Action[];
   // condition 节点
   condition?: Assertion;
   then?: FlowNode[];

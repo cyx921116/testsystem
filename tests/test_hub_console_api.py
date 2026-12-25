@@ -896,3 +896,21 @@ def test_old_hub_database_gets_flow_step_count(tmp_path):
     database.execute("UPDATE flows SET step_count = 7 WHERE uid = 'flow_old'")
     database.initialize()
     assert database.one("SELECT step_count FROM flows WHERE uid = 'flow_old'")["step_count"] == 7
+
+
+def test_unpublished_flow_numeric_id_never_reused(hub):
+    """未发布流程硬删后，数字 id 不复用给后来的流程；发布分配新号也不复用。"""
+    client = hub.client
+    first = create_flow(client, definition(name="临时未发布A"))
+    first_id = first["id"]
+    assert client.delete(f"/api/scripts/{first_id}").status_code == 200
+
+    second = create_flow(client, definition(name="新建B"))
+    assert second["id"] > first_id
+    assert client.get(f"/api/scripts/{first_id}").status_code == 404
+
+    # 触发 _upsert_flow 新行分配（终端推送 / 新 uid 落库）
+    from testsystem.hub.master import next_flow_numeric_id
+    with hub.db.transaction() as connection:
+        allocated = next_flow_numeric_id(connection)
+    assert allocated > second["id"]

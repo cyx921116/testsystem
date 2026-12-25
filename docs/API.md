@@ -144,6 +144,8 @@
 | GET | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | `?limit=`（默认 200）→ `{entries: [{time, direction, summary, detail}], total}`。内存里的最近 500 条 | — |
 | DELETE | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | → `{message}` | — |
 | GET | `/api/protocols/carvera/files` | 手动控制、流程编排或通讯配置 | `?path=`（默认 `/sd/gcodes`）→ `{path, entries: [{name, raw, directory, size, date, path}]}` | 422 `设备路径必须以 /sd 开头` |
+| GET | `/api/manual/carvera/files` | 手动控制 | `?path=`（默认 `/sd/gcodes`；末尾 `/` 与不带开头 `/` 的写法会被规范）→ `{path, entries: [{name, raw, directory, size, date, path}]}`，手动页「文件」标签的文件管理器用。**只用当前手动连接**：没连接回 409，不会像 `/api/protocols/carvera/files` 那样拿通讯配置页保存的配置临时建连 | 409 `设备未连接…`；422 `设备路径必须以 /sd 开头` / `设备路径不能包含 ..` / 设备打不开目录（`设备返回错误：…`）/ 设备正忙（文件传输占用设备） |
+| POST | `/api/manual/carvera/files/upload` | 手动控制 | `?path=`（目标目录，默认 `/sd/gcodes`）`&name=`（设备端文件名，只取最后一段）`&timeout_ms=`（握手 / 单帧阶段超时，默认 30000）→ `{ok, path, size, result}`。**请求体是文件原始字节**（同 `/api/firmware/upload`，不走 multipart），单文件上限 64 MB；内容先落服务端临时目录，再用手动会话的 `upload_file` 传给设备，传完即删。设备上的同名文件会被直接覆盖 | 409 未连接（传输中途断开同样回 409）；413 超过 64 MB；422 空文件 / 文件名不合法（点开头，或含 `/ \ : < > " \| ? *` 与控制字符）/ 目标目录不合法 / 设备拒绝（忙、目录不可写、Alarm 等 `upload_file` 原有报错） |
 | GET | `/api/local-files` | **仅管理员** | `?path=`（空 = 盘符 / 根目录）→ `{path, parent, entries: [{name, path, directory, size}]}`，目录在前，最多 500 条。它能枚举服务器上任意目录，不开放给普通功能角色（固件登记、烧录工具路径等页面选服务器文件时由管理员操作） | 403；422 `目录不存在或不可访问：…` |
 
 ## 7. 固件与烧录后端
@@ -837,6 +839,7 @@ curl -s -b cookie.txt -H "Content-Type: application/json" \
 | 生产测试 | `POST /api/test-runs/{run_id}/stop`（操作员手动停止执行中的测试，生产台「停止测试」按钮；与人工弹窗「终止测试」同一终止机制，运行按“人为终止”判 FAIL 并照常出报告。404 运行不存在；409 已结束 / 调试运行请走 `/debug` 的 `stop`） |
 | 固件部件 | `GET /api/firmware/components`（名单 + 引用数）、`POST /api/firmware/components`（新增）、`PUT /api/firmware/components/{name}`（改名，引用条目跟随）、`DELETE /api/firmware/components/{name}`（被固件版本引用时 409） |
 | 流程 | `POST /api/scripts/export-table`（导出**当前草稿**为 Excel 详细格式）、`GET /api/scripts/{id}/export-table`（导出已保存版本；v2 / 校验失败 422） |
+| 手动控制 | `GET /api/manual/carvera/files`（手动页「文件」标签文件管理器列目录：只用当前手动连接，未连接 409）、`POST /api/manual/carvera/files/upload`（浏览器选的文件直传到设备目录，请求体为文件原始字节） |
 
 **有变化的接口**
 
@@ -847,6 +850,7 @@ curl -s -b cookie.txt -H "Content-Type: application/json" \
 | `GET` / `PUT /api/settings` | 返回与可写字段新增 `report_save_dir`（默认 `reports`，报告 PDF 归档目录）、`flash_job_parallel`（默认 4）、`flash_stall_timeout_s`（默认 180）、`update_auto_check`（默认 true）、`firmware_components`（名单，维护走部件接口） |
 | `POST /api/scripts/import-table` | 支持**详细格式**（含「动作序号」列、一行一个动作的导出格式）导入，与简易格式自动区分 |
 | `GET /api/test-runs/{run_id}` | `interactions[].kind` 增加 `continue_ask`（运行带 `ask_on_fail` 时步骤失败后的「继续后续测试」问询） |
+| `list_files`（`POST /api/manual/carvera/execute`、`GET /api/protocols/carvera/files`、流程 `execute` 动作） | 设备上带空格的文件名不再被截断：名称按行尾的「大小 日期」切出，`size` / `date` 不再错位（如 `Y-0-280 (Min-210) - 副本.NC 283 20261223141020`）；不带 `-s` 的目录项整行按名称处理 |
 
 **流程与数据**
 
@@ -854,4 +858,5 @@ curl -s -b cookie.txt -H "Content-Type: application/json" \
 - 测试项新增 `diagnostic_params`（人工弹窗显示哪些设备诊断参数，key 数组最多 64 项；不勾 = 弹窗不显示诊断区、后端不查设备）。
 - 数据迁移（启动自动，无需手工）：终端库 `flash_jobs` 补 `options_json` 列。
 - 内置 Carvera 信号目录 80 → 83 个（`GET /api/comm-items/{name}/signals`）。
+- 内置仿真（Carvera `transport: simulator`）：`mkdir` 建出的空目录现在也会出现在 `ls` 里（与真机一致，之前目录只由文件路径隐含，空目录列不出来），`rm` 能删掉这种空目录。
 

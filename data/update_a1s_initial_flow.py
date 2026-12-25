@@ -28,6 +28,9 @@
    - 信号类先验基线电平再提示触发→自动判触发→提示复位→自动判恢复；
    - 异响项改为主轴真实旋转中提示检查声音、点继续自动停转核验；有线探针激光目视用 M831/M832 供电开关，
      无线探针激光用 M494.0（启动 120s 每秒补发 'L'）/ M494.2（停止补发），不用单次补发的 M472；
+     两者都是「先关闭（M832 / M494.2），后判定（yes_no 人工选是/否并断言）」，关闭前不夹 assert，失败也不会带着激光判失败；
+     并配置测试项 cleanup_actions 收尾清理（执行器在通过/失败/重测/终止/调试中止/超时退出时强制运行），终止与重测也会自动关灯/停补发；
+     提示明确：M832 回读 T 只是供电开关状态；M494.2 只停止主板补发，无线协议无远程关灯命令，探针靠自身超时自灭；
    - VCalStart 标定后用 vcal_wait 自动等 VCAL succeeded（缓存与实时行都看，失败/取消立即报错），不再手填 1/0；
    - 固件版本断言改为升级后的 fw_ver_new（原脚本误断言升级前变量 fw_ver）；
    - 机器命名自动 config_set 并按回读断言；蓝牙/WiFi 步骤自取最新机器名，支持单项独立调试；
@@ -118,6 +121,14 @@ def _a(actual: str, operator: str, expected: Any = _UNSET, message: str = "") ->
 
 def _c(message: str) -> dict:
     return {"type": "confirm", "message": message}
+
+
+def _cd(message: str, detail: str) -> dict:
+    return {"type": "confirm", "message": message, "detail": detail}
+
+
+def _yes_no(variable: str, message: str, detail: str) -> dict:
+    return {"type": "input", "variable": variable, "input_mode": "yes_no", "message": message, "detail": detail}
 
 
 def _in(variable: str, message: str, lo: float = 0, hi: float = 1, **extra) -> dict:
@@ -386,21 +397,36 @@ def _wp_voltage_actions() -> list[dict]:
     ]
 
 
-def _wp_laser_actions() -> list[dict]:
+def _wp_laser_segment(judge_var: str = "judge_wp_laser") -> list[dict]:
     return [
-        *_ready("mk2_wp_laser"),
-        _c("【无线探针激光准备】请把无线探针从充电座取出拿在手里（或放在接收器附近平稳位置，确保探针处于唤醒状态、"
-           "不要用充电座给探针遮挡激光口），激光口朝安全方向后点【继续】自动点亮"),
+        _cd(
+            "请取出无线探针拿在手上并保持唤醒，激光口朝安全方向后点【继续】点亮",
+            "请把无线探针从充电座取出拿在手上（或放在接收器附近平稳位置），确保探针已唤醒、不要用充电座遮挡激光口，"
+            "激光口勿对人和眼睛。点【继续】后下发 M494.0，主板每秒补发一次点亮指令维持激光（最长约 120 秒）。",
+        ),
         _raw("M494.0", timeout_ms=8000, save_as="wp_laser_on_raw"),
-        _a(_t("wp_laser_on_raw"), "contains", "ok", "打开无线探针激光 M494.0 未应答 ok"),
-        _c("无线探针激光已下发开启（M494.0：固件 1Hz 每秒自动补发一次激光指令维持点亮，最长约 120 秒）："
-           "请确认**无线探针上的激光**已点亮后点【继续】（若一直不亮请点终止/复测，不要点继续放行）"),
+        _cd(
+            "请观察无线探针激光是否点亮，看完后点【继续】停止补发（不会立即熄灭）",
+            "M494.0 已下发，主板正以 1Hz 补发点亮指令。正常点【继续】会立即发 M494.2 停止补发，再在下一步判定点亮结果；"
+            "若激光不亮也可以直接点【重测】或【终止】——本项已配置收尾清理，重测、终止或失败退出时都会自动补发 M494.2 停止主板补发。"
+            "注意：无线探针协议没有远程关灯命令，M494.2 只停止主板补发，探针残余激光靠自身超时慢慢熄灭"
+            "（实测停发后数十秒内仍可能亮着，之后自灭），与本次点亮判定无关。",
+        ),
         _raw("M494.2", timeout_ms=8000, save_as="wp_laser_off_raw"),
-        _a(_t("wp_laser_off_raw"), "contains", "ok", "关闭无线探针激光 M494.2 未应答 ok"),
-        _sleep(2500),
-        _c("已发送 M494.2 停止激光补发：请确认无线探针上的激光已熄灭（探针超时自灭有几秒延迟），确认后点【继续】"),
-        *_end("mk2_wp_laser"),
+        _a(_t("wp_laser_on_raw"), "contains", "ok", "开启无线探针激光 M494.0 未应答 ok"),
+        _a(_t("wp_laser_off_raw"), "contains", "ok", "停止无线探针激光补发 M494.2 未应答 ok"),
+        _yes_no(
+            judge_var,
+            "刚才无线探针激光是否正常点亮过？",
+            "这里判定的是刚才点亮阶段的结果，主板补发已由 M494.2 停止。探针残余激光何时自灭与本次判定无关，无需等它熄灭；"
+            "正常点亮过选【是】，未点亮或异常选【否】。选【否】本项判失败，重测本项会重新下发 M494.0 开启补发。",
+        ),
+        _a(judge_var, "equals", 1, "无线探针激光目视不合格（人工目视结果选为「否」）"),
     ]
+
+
+def _wp_laser_actions(sid: str = "mk2_wp_laser", judge_var: str = "judge_wp_laser") -> list[dict]:
+    return [*_ready(sid), *_wp_laser_segment(judge_var), *_end(sid)]
 
 
 # ---------- 4. 激光模式 / 激光目视 ----------
@@ -711,18 +737,89 @@ def _fw_upgrade_actions() -> list[dict]:
     ]
 
 
-def _probe_laser_visual_actions() -> list[dict]:
+def _probe_laser_segment(judge_var: str = "judge_probe_laser_visual") -> list[dict]:
     return [
-        *_ready("mk1_probe_laser_visual"),
         _exec("tool_sensor_power_on"),
-        _wf("tool_sensor_pwr", "equals", 1, source="diagnose", timeout_ms=8000, save_as="dg_pl_on"),
-        _c("探针激光供电开关已打开（M831，diagnose T=1）：请确认有线探针/探针前端激光点亮后点【继续】，脚本自动关闭并核验"),
+        _sleep(500),
+        _exec("diagnose", {}, "dg_pl_on"),
+        _cd(
+            "请观察有线探针激光是否点亮，看完后点【继续】先关闭激光再判定结果",
+            "脚本已下发 M831 打开探针/对刀传感器供电开关（T 回读为供电开关状态，不等于光路一定正常），点亮情况靠目视。"
+            "点【继续】脚本立即发 M832 关闭供电，再在下一步选激光是否点亮正常；若激光不亮也可以直接点【重测】或【终止】——"
+            "本项已配置收尾清理（M832 关供电并等 T=0），重测、终止或中途失败退出时都会自动执行关闭供电。"
+            "若发生物理断连导致关闭指令未到达机器，可在手动控制页关闭「探针激光/对刀器供电」（M832）。",
+        ),
         _exec("tool_sensor_power_off"),
-        _wf("tool_sensor_pwr", "equals", 0, source="diagnose", timeout_ms=8000, save_as="dg_pl_off"),
-        _a(_t("dg_pl_on.tool_sensor_pwr"), "equals", 1, "M831 开探针激光开关后 T 应为 1"),
-        _a(_t("dg_pl_off.tool_sensor_pwr"), "equals", 0, "M832 关探针激光开关后 T 应为 0"),
-        *_end("mk1_probe_laser_visual"),
+        _wf("tool_sensor_pwr", "equals", 0, source="diagnose", timeout_ms=8000, poll_ms=30, save_as="dg_pl_off"),
+        _a(_t("dg_pl_on.tool_sensor_pwr"), "equals", 1, "M831 开启后供电开关回显 T 应为 1"),
+        _a(_t("dg_pl_off.tool_sensor_pwr"), "equals", 0, "M832 关闭后供电开关回显 T 应为 0"),
+        _yes_no(
+            judge_var,
+            "刚才目视有线探针激光是否正常点亮？",
+            "激光供电已由 M832 关闭。请选择刚才观察到的有线探针前端激光点亮情况：正常点亮选【是】，未点亮或异常选【否】；"
+            "选【否】本项判失败（供电已关闭），可按需重测本项。",
+        ),
+        _a(judge_var, "equals", 1, "有线探针激光目视不合格（人工目视结果选为「否」）"),
     ]
+
+
+def _probe_laser_visual_actions(sid: str = "mk1_probe_laser_visual", judge_var: str = "judge_probe_laser_visual") -> list[dict]:
+    return [*_ready(sid), *_probe_laser_segment(judge_var), *_end(sid)]
+
+
+def _wired_laser_cleanup_actions() -> list[dict]:
+    return [
+        _exec("tool_sensor_power_off", {"timeout_ms": 5000}),
+        _wf("tool_sensor_pwr", "equals", 0, source="diagnose", timeout_ms=3000, poll_ms=100, save_as="cleanup_wired_off"),
+    ]
+
+
+def _wp_laser_cleanup_actions() -> list[dict]:
+    return [_raw("M494.2", timeout_ms=5000)]
+
+
+def patch_probe_laser_steps(definition: dict, *, include_legacy_script10: bool = False) -> dict:
+    """只替换流程里的探针激光测试项/片段并配置收尾清理，保留页面其它步骤改动；被禁用步骤不动。"""
+    import copy
+
+    flow = copy.deepcopy(definition)
+    for step in flow.get("steps") or []:
+        if step.get("disabled"):
+            continue
+        sid = str(step.get("id") or "")
+        if sid == "mk1_probe_laser_visual":
+            step["actions"] = _probe_laser_visual_actions(sid)
+            step["cleanup_actions"] = _wired_laser_cleanup_actions()
+        elif sid == "mk2_wp_laser":
+            step["actions"] = _wp_laser_actions(sid)
+            step["cleanup_actions"] = _wp_laser_cleanup_actions()
+        elif include_legacy_script10 and sid == "mk1_probe_laser":
+            step["actions"] = _probe_laser_visual_actions(sid, judge_var="judge_laser_visible")
+            step["cleanup_actions"] = _wired_laser_cleanup_actions()
+        elif include_legacy_script10 and sid == "mk2_wireless_probe":
+            actions = list(step.get("actions") or [])
+            already_new = any(
+                a.get("operation") == "raw" and a.get("params", {}).get("command") == "M494.0"
+                for a in actions if a.get("type") == "execute"
+            )
+            if not already_new:
+                start = next(
+                    (i for i, a in enumerate(actions)
+                     if a.get("type") == "execute" and a.get("operation") == "probe_laser_on"),
+                    None,
+                )
+                end = next(
+                    (i for i, a in enumerate(actions)
+                     if start is not None and i > start and a.get("type") == "assert"
+                     and "judge_wp_laser" in str(a.get("actual") or "")),
+                    None,
+                )
+                if start is None or end is None:
+                    raise ValueError("mk2_wireless_probe 中未找到 probe_laser_on..judge_wp_laser 激光段")
+                actions[start:end + 1] = _wp_laser_segment(judge_var="judge_wp_laser")
+                step["actions"] = actions
+            step["cleanup_actions"] = _wp_laser_cleanup_actions()
+    return flow
 
 
 def _can_actions() -> list[dict]:
@@ -1188,6 +1285,7 @@ def transform_flow(definition: dict, led_local_path: str | None = None,
     patch("mk4_factory_defaults", _factory_defaults_actions(), timeout_ms=120000)
     patch("mk4_finish_install", _finish_install_actions(), timeout_ms=420000)
     patch("mk4_finish_home", _finish_home_actions(), timeout_ms=300000)
+    flow = patch_probe_laser_steps(flow)
     _optimize_waits(flow)
     return flow
 

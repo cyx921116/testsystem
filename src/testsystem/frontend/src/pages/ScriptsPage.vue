@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 流程编排页：流程库 + 流程时间线 / JSON 双模式编辑、编译校验与版本发布。 */
-import { computed, nextTick, onMounted, onUnmounted, provide, ref, watch, watchEffect } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, provide, ref, watch, watchEffect } from "vue";
 import { onBeforeRouteLeave } from "vue-router";
 import { ApiError, api, apiBlob } from "../lib/api";
 import { clone, downloadBlob, downloadText, fileTimestamp } from "../lib/format";
@@ -42,8 +42,38 @@ const librarySummary = computed(() => {
 });
 const mode = ref<"list" | "outline" | "timeline" | "json">("timeline");
 const validation = ref<{ valid: boolean; message?: string; errors?: string[] } | null>(null);
-const librarySearch = ref("");
-const statusFilter = ref<"all" | "enabled" | "disabled">("all");
+
+// 流程库视图记忆（sessionStorage，按标签页保存）：离开本页再回来恢复上次的分组展开、滚动位置、选中流程与筛选
+interface LibraryViewState {
+  expanded: string[];
+  selectedId: number | null;
+  scrollTop: number;
+  search: string;
+  statusFilter: "all" | "enabled" | "disabled";
+}
+const LIBRARY_VIEW_KEY = hubMode.enabled ? "pilot.scriptLibraryView.hub" : "pilot.scriptLibraryView.local";
+function readLibraryViewState(): LibraryViewState | null {
+  try {
+    const raw = sessionStorage.getItem(LIBRARY_VIEW_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LibraryViewState>;
+    return {
+      expanded: Array.isArray(parsed.expanded) ? parsed.expanded.filter((x): x is string => typeof x === "string") : [],
+      selectedId: typeof parsed.selectedId === "number" ? parsed.selectedId : null,
+      scrollTop: typeof parsed.scrollTop === "number" ? parsed.scrollTop : 0,
+      search: typeof parsed.search === "string" ? parsed.search : "",
+      statusFilter: parsed.statusFilter === "enabled" || parsed.statusFilter === "disabled" ? parsed.statusFilter : "all",
+    };
+  } catch {
+    return null;
+  }
+}
+const initialLibraryView = readLibraryViewState();
+let libraryScrollTop = initialLibraryView?.scrollTop ?? 0;
+let suspendGroupWatch = true;
+
+const librarySearch = ref(initialLibraryView?.search ?? "");
+const statusFilter = ref<"all" | "enabled" | "disabled">(initialLibraryView?.statusFilter ?? "all");
 const debugOpen = ref(false);
 const saving = ref(false);
 const importOpen = ref(false);
@@ -296,32 +326,67 @@ const filteredGroups = computed<ScriptGroup[]>(() => {
     .filter((group) => group.scripts.length || (statusFilter.value === "all" && (group.code.toLowerCase().includes(keyword) || group.name.toLowerCase().includes(keyword))));
 });
 
-/** 展开的组：默认只展开当前草稿所在组（手风琴，一次一组，层级一眼看清）；搜索时全部展开。 */
-const expandedGroups = ref<Set<string>>(new Set());
+/** 展开的组：可同时展开多个产品组方便对照；打开流程只补展开其所在组，不挤掉已展开的分组。 */
+const expandedGroups = ref<Set<string>>(new Set(initialLibraryView?.expanded ?? []));
+const scriptListEl = ref<HTMLElement | null>(null);
 
 function isExpanded(group: ScriptGroup): boolean {
-  if (librarySearch.value.trim()) return true;
   return expandedGroups.value.has(group.code);
 }
 
 function toggleGroup(group: ScriptGroup) {
-  // 手风琴：展开一组就收起其它组，侧栏始终只显示一棵展开的产品子树
-  if (expandedGroups.value.has(group.code)) {
-    expandedGroups.value = new Set();
-  } else {
-    expandedGroups.value = new Set([group.code]);
-  }
+  const next = new Set(expandedGroups.value);
+  if (next.has(group.code)) next.delete(group.code);
+  else next.add(group.code);
+  expandedGroups.value = next;
+}
+
+function collapseAllGroups() {
+  expandedGroups.value = new Set();
 }
 
 function expandDraftGroup() {
   if (!draft.value) return;
   const code = draft.value.product_model || "";
   if (!expandedGroups.value.has(code)) {
-    expandedGroups.value = new Set([code]);
+    const next = new Set(expandedGroups.value);
+    next.add(code);
+    expandedGroups.value = next;
   }
 }
 
-watch(draftId, expandDraftGroup);
+/** 搜索时自动展开命中的分组；用户仍可通过组头或“全部收起”手动折叠 */
+watch(librarySearch, (keyword) => {
+  if (!keyword.trim() || !suspendGroupWatch) return;
+  expandedGroups.value = new Set(filteredGroups.value.map((group) => group.code));
+});
+
+function saveLibraryView() {
+  try {
+    const view: LibraryViewState = {
+      expanded: [...expandedGroups.value],
+      selectedId: draftId.value,
+      scrollTop: scriptListEl.value?.scrollTop ?? libraryScrollTop,
+      search: librarySearch.value,
+      statusFilter: statusFilter.value,
+    };
+    sessionStorage.setItem(LIBRARY_VIEW_KEY, JSON.stringify(view));
+  } catch {
+    /* 存不进去只失去切页记忆，不影响编辑 */
+  }
+}
+
+function onLibraryScroll() {
+  if (scriptListEl.value) libraryScrollTop = scriptListEl.value.scrollTop;
+  saveLibraryView();
+}
+
+watch(expandedGroups, saveLibraryView, { deep: true });
+watch([librarySearch, statusFilter], saveLibraryView);
+watch(draftId, () => {
+  if (!suspendGroupWatch) expandDraftGroup();
+  saveLibraryView();
+});
 
 // ---------- 主服务端控制台（Hub 模式）----------
 // 这套页面在主服务端上行为略有不同：保存 = 存草稿（不升版本、不下发），发布由外层的发布条做；
@@ -477,11 +542,12 @@ async function toggleScriptEnabled(script: ScriptInfo) {
 /** 删除流程：从流程库移除（历史运行与报告保留快照）；正被进行中的老化任务引用时后端拒绝。 */
 async function deleteScript(script: ScriptInfo) {
   if (readonly.value) return;
+  const productCode = script.product_model || "";
   const ok = await confirmDialog({
     title: "删除测试流程？",
-    message: `流程「${script.name}」将从流程库移除。历史运行与报告保留脚本快照，不受影响；`
-      + "但执行台/老化将无法再选用它，进行中的老化任务需先停止。此操作不可撤销。",
-    confirmLabel: "删除流程",
+    message: `所属产品：${productCode || "未关联产品"}\n流程名称：${script.name}\n`
+      + "删除后将从流程库移除，执行台/老化无法再选用它（历史运行与报告保留脚本快照，不受影响）。此操作不可撤销。",
+    confirmLabel: `删除「${script.name}」`,
     danger: true,
   });
   if (!ok) return;
@@ -491,16 +557,25 @@ async function deleteScript(script: ScriptInfo) {
     const wasOpen = draftId.value === script.id;
     await loadScripts();
     if (wasOpen) {
-      // 删掉的是当前打开的流程：编辑器切走，避免对着已删除的草稿保存
-      draftId.value = null;
-      draftVersion.value = 0;
-      draftSavedAt.value = "";
-      draft.value = null;
-      clearHistory();
-      if (data.scripts.length) openScript(data.scripts[0].id);
-      else {
-        draft.value = newScriptDraft();
+      // 只留在被删脚本所属的产品分组内：优先切到同组下一条可见流程，组内空了则新建该产品的空草稿，绝不跨组跳转
+      const visible = (item: ScriptInfo) =>
+        (item.product_model || "") === productCode
+        && (statusFilter.value === "all" || (statusFilter.value === "enabled") === item.enabled);
+      const sibling = data.scripts.find(visible);
+      const fresh = sibling ? null : newScriptDraft(productCode);
+      const keepCode = sibling ? productCode : (fresh.product_model || "");
+      const nextExpanded = new Set(expandedGroups.value);
+      nextExpanded.add(keepCode);
+      expandedGroups.value = nextExpanded;
+      if (sibling) {
+        await openScript(sibling.id, false, true);
+      } else {
+        draft.value = fresh;
+        draftId.value = null;
+        draftVersion.value = null;
+        draftSavedAt.value = "";
         draftKey.value += 1;
+        validation.value = null;
         clearHistory();
         markSaved();
       }
@@ -722,15 +797,8 @@ const scriptMenuId = ref<number | null>(null);
 function toggleScriptMenu(scriptId: number) {
   scriptMenuId.value = scriptMenuId.value === scriptId ? null : scriptId;
 }
-/** 「流程设置」浮层（产品 / 工站 / 复测 / 全局询问）：元信息收进浮层，头栏只留一个入口。 */
-const settingsOpen = ref(false);
-function toggleSettings() {
-  if (readonly.value) return;
-  settingsOpen.value = !settingsOpen.value;
-}
 function closeFloatingMenus() {
   scriptMenuId.value = null;
-  settingsOpen.value = false;
 }
 
 const exportingExcel = ref(false);
@@ -920,19 +988,29 @@ onMounted(async () => {
     loadMasterData(),
     // 云端汇总服务不保存固件（没有这个接口）；主服务端控制台上没有单步调试
     hubMode.cloud ? Promise.resolve() : loadFirmware(),
-    loadFlasherProfiles(),
+    // 烧录通道配置是终端本机的设置：主服务端控制台没有 /api/flasher/profiles，不去请求（烧录步骤的通道下拉留空）
+    hubMode.enabled ? Promise.resolve() : loadFlasherProfiles(),
     loadScripts().catch((error) => toast((error as Error).message, "error")),
     loadCommItems(),
     hubMode.enabled ? Promise.resolve() : loadActiveDebug(),
   ]);
-  if (!draft.value && data.scripts.length) openScript(data.scripts[0].id);
+  // 切页回来优先恢复上次打开的流程与分组展开状态；第一次进页面才默认打开第一条并展开其分组
+  const wantedId = initialLibraryView?.selectedId;
+  const targetId = wantedId && data.scripts.some((item) => item.id === wantedId) ? wantedId : data.scripts[0]?.id;
+  if (!draft.value && targetId) await openScript(targetId, false, true);
   if (!draft.value) {
     draft.value = newScriptDraft();
     draftKey.value += 1;
     clearHistory();
     markSaved();
   }
-  expandDraftGroup();
+  if (!initialLibraryView) expandDraftGroup();
+  await nextTick();
+  if (initialLibraryView && scriptListEl.value) scriptListEl.value.scrollTop = libraryScrollTop;
+  suspendGroupWatch = false;
+});
+onBeforeUnmount(() => {
+  saveLibraryView();
 });
 onUnmounted(() => {
   window.removeEventListener("keydown", onSaveShortcut);
@@ -1087,35 +1165,39 @@ function onSaveShortcut(event: KeyboardEvent) {
             </div>
           </div>
           <div class="editor-meta">
-            <div v-if="!readonly" class="settings-anchor">
-              <button class="editor-tool-btn framed" type="button" title="产品 / 工站 / 失败复测上限 / 全部项询问复测" @click.stop="toggleSettings">⚙ 流程设置<small v-if="draft.product_model" class="settings-sum">{{ draft.product_model }}</small></button>
-              <div v-if="settingsOpen" class="editor-settings-pop" @click.stop>
-                <label class="field">
+            <template v-if="!readonly">
+              <div class="param-group">
+                <span class="pg-title">流程归属</span>
+                <div class="pg-field">
                   <span>产品</span>
-                  <select :value="draft.product_model || ''" aria-label="产品型号" @change="onMetaInput('product_model', $event)">
+                  <select class="pg-product" :value="draft.product_model || ''" aria-label="产品型号" @change="onMetaInput('product_model', $event)">
                     <option v-for="option in productOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                   </select>
-                </label>
-                <label class="field">
+                </div>
+                <div class="pg-field">
                   <span>工站</span>
-                  <select :value="draft.station_code || ''" aria-label="绑定工站" @change="onMetaInput('station_code', $event)">
+                  <select class="pg-station" :value="draft.station_code || ''" aria-label="绑定工站" @change="onMetaInput('station_code', $event)">
                     <option v-for="option in stationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                   </select>
-                </label>
-                <label class="field">
-                  <span>失败复测上限</span>
+                </div>
+              </div>
+              <div class="param-group">
+                <span class="pg-title">复测</span>
+                <div class="pg-field">
+                  <span>上限</span>
                   <input
+                    class="pg-num"
                     type="number"
                     min="0"
                     max="20"
                     step="1"
-                    placeholder="跟随工位策略"
+                    placeholder="策略"
                     aria-label="失败复测上限"
                     :value="draft.max_retests ?? ''"
                     @input="onMetaInput('max_retests', $event)"
                   >
-                </label>
-                <label class="meta-check" :title="`一键设置本流程全部测试项（含条件/并行/循环与子任务内测试项，共 ${retryAskState.total} 项）失败后是否弹窗询问操作员重测`">
+                </div>
+                <label class="pg-check" :title="`一键设置本流程全部测试项（含条件/并行/循环与子任务内测试项，共 ${retryAskState.total} 项）失败后是否弹窗询问操作员重测`">
                   <input
                     ref="retryAllCheckbox"
                     type="checkbox"
@@ -1123,10 +1205,15 @@ function onSaveShortcut(event: KeyboardEvent) {
                     :disabled="retryAskState.total === 0"
                     @change="toggleAllRetryAsk"
                   >
-                  <span>全部项询问复测</span>
+                  <span>全部项询问</span>
                   <small v-if="retryAskState.total">{{ allRetryAsk ? retryAskState.total : partialRetryAsk ? `${retryAskState.enabled}/${retryAskState.total}` : "" }}</small>
                 </label>
               </div>
+            </template>
+            <div v-else class="param-group is-readonly">
+              <span class="pg-title">流程归属</span>
+              <span class="pg-static">产品：{{ draft.product_model || "未绑定" }}</span>
+              <span class="pg-static">工站：{{ draft.station_code || "不限工站" }}</span>
             </div>
             <button
               v-if="mode === 'timeline'"
@@ -1172,6 +1259,13 @@ function onSaveShortcut(event: KeyboardEvent) {
               <button v-if="!readonly" class="btn btn-primary btn-small library-create" type="button" @click="openNewFlow()">＋ 新建</button>
               <button v-if="!readonly" class="btn btn-secondary btn-small" type="button" title="导入流程文件（.json）或 Excel 表格（.xlsx）" @click="importOpen = true">导入</button>
               <button class="btn btn-ghost btn-small" type="button" title="把流程库里全部启用中的流程导出成一个 JSON 文件" @click="exportAllScripts">导出全部</button>
+              <button class="btn btn-ghost btn-small library-collapse" type="button" title="收起全部产品分组" aria-label="收起全部产品分组" @click="collapseAllGroups">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 7.5L8 4l3.5 3.5" />
+                  <path d="M3 10.5h10" />
+                  <path d="M5 13h6" />
+                </svg>
+              </button>
             </div>
             <div class="library-search">
               <input v-model="librarySearch" class="input" placeholder="搜索流程 / 工站 / 产品…" spellcheck="false" aria-label="搜索流程">
@@ -1184,7 +1278,7 @@ function onSaveShortcut(event: KeyboardEvent) {
                 >{{ option[1] }}</button>
               </div>
             </div>
-            <div class="script-list">
+            <div ref="scriptListEl" class="script-list" @scroll.passive="onLibraryScroll">
               <div v-for="group in filteredGroups" :key="group.code" class="script-group">
                 <div class="script-group-head">
                   <button type="button" class="script-group-summary" @click="toggleGroup(group)">
@@ -1192,7 +1286,7 @@ function onSaveShortcut(event: KeyboardEvent) {
                     <span class="script-group-glyph">▤</span>
                     <span class="script-group-code">{{ group.code || "未关联产品" }}</span>
                     <small v-if="group.name">{{ group.name }}</small>
-                    <span class="count-badge">{{ group.scripts.length }}</span>
+                    <span class="count-badge group-count">{{ group.scripts.length }}</span>
                   </button>
                   <button v-if="!readonly" class="script-group-add" type="button" title="为该产品新建流程" aria-label="为该产品新建流程" @click.stop="openNewFlow(group.code)">＋</button>
                 </div>
@@ -1202,6 +1296,7 @@ function onSaveShortcut(event: KeyboardEvent) {
                     :key="script.id"
                     class="script-list-item"
                     :class="{ active: script.id === draftId, disabled: !script.enabled, 'menu-open': scriptMenuId === script.id }"
+                    :title="`${group.code || '未关联产品'} · ${script.name}${script.enabled ? '' : '（已停用）'}`"
                     @click="openScript(script.id)"
                   >
                     <div class="script-item-main">
@@ -1306,6 +1401,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 .library-tools .btn { min-width: 0; }
 .library-tools .library-create { flex: 1 1 auto; }
 .library-tools .btn-ghost { padding: 0 6px; font-size: 11px; color: var(--text-3); }
+.library-tools .library-collapse { flex: none; display: grid; place-items: center; width: 22px; padding: 0; line-height: 1; }
 .library-tools .btn-ghost:hover { color: var(--text); }
 
 /* 搜索框 + 状态筛选 */
@@ -1315,41 +1411,43 @@ function onSaveShortcut(event: KeyboardEvent) {
 .library-filter button { flex: 1; padding: 3px 0; border-radius: 5px; color: var(--text-3); font-size: 11px; transition: background .12s, color .12s; }
 .library-filter button.active { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .18); }
 
-/* 列表：产品组（粘性组头）→ 树形引导线 → 流程条目，两级层级一眼可辨 */
-.script-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 6px 12px; }
-.script-group { margin-bottom: 2px; }
-/* 粘性组头：滚动子项时父产品始终可见；实底背景盖住穿过的条目 */
-.script-group-head { position: sticky; top: 0; z-index: 6; display: flex; align-items: center; gap: 2px; margin: 0 -6px; padding: 7px 4px 6px 2px; background: var(--surface); border-bottom: 1px solid var(--border); }
-.script-group-summary { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; padding: 4px 5px; border-radius: 7px; text-align: left; font-size: 12px; }
-.script-group-summary:hover { background: var(--surface-2); }
-.script-group-glyph { flex: none; color: var(--text-4); font-size: 11px; }
-.script-group-chevron { flex: none; color: var(--text-3); font-size: 10px; transition: transform .12s; }
+/* 列表：产品组（浅色底块粘性组头）→ 树形干支线 → 紧凑流程条目，两级层级一眼可辨 */
+.script-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 4px 10px; }
+.script-group { margin-bottom: 1px; }
+/* 粘性组头：底色块与下方无底色条目形成层级对比；滚动子项时父产品保持可见 */
+.script-group-head { position: sticky; top: 0; z-index: 6; display: flex; align-items: center; gap: 2px; margin: 0 -2px 2px; padding: 1px 3px 1px 1px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; }
+.script-group-summary { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; padding: 3px 4px; border-radius: 5px; text-align: left; font-size: 11px; }
+.script-group-summary:hover { background: var(--surface-3); }
+.script-group-glyph { flex: none; color: var(--primary-strong); font-size: 10px; }
+.script-group-chevron { flex: none; width: 9px; color: var(--text-2); font-size: 10px; text-align: center; transition: transform .12s; }
 .script-group-chevron.open { transform: rotate(90deg); }
-.script-group-code { flex: none; font-weight: 700; font-family: var(--mono); font-size: 11.5px; color: var(--text-2); letter-spacing: .02em; }
-.script-group-summary small { flex: 1; color: var(--text-4); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.script-group-add { flex: none; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: none; border-radius: 5px; background: transparent; color: var(--text-3); font-size: 14px; visibility: hidden; }
-.script-group-head:hover .script-group-add { visibility: visible; }
+.script-group-code { flex: none; font-weight: 700; font-family: var(--mono); font-size: 11px; color: var(--text); letter-spacing: .01em; }
+.script-group-summary small { flex: 0 1 auto; min-width: 0; color: var(--text-3); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.script-group-summary .group-count { margin-left: auto; min-width: 16px; height: 15px; padding: 0 4px; font-size: 9.5px; line-height: 1; }
+.script-group-add { flex: none; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px; background: transparent; color: var(--text-3); font-size: 12px; visibility: hidden; }
+.script-group-head:hover .script-group-add, .script-group-add:focus-visible { visibility: visible; }
 .script-group-add:hover { background: var(--primary-soft); color: var(--primary-strong); }
 
-/* 树形引导线：子项通过左侧竖线挂在组干上，缩进体现从属 */
-.script-group-items { margin: 2px 0 8px 9px; padding-left: 6px; border-left: 1px solid var(--border); }
-.script-list-item { position: relative; display: flex; align-items: center; gap: 4px; width: 100%; margin-bottom: 1px; padding: 7px 6px 7px 9px; border: none; border-radius: 7px; background: transparent; cursor: pointer; transition: background .12s; }
+/* 树形干支线：左侧竖干 + 每条流程的横向短枝，缩进明确挂在所属产品下 */
+.script-group-items { margin: 0 0 5px 11px; padding-left: 7px; border-left: 1px solid var(--border-strong); }
+.script-list-item { position: relative; display: flex; align-items: center; gap: 3px; width: 100%; margin-bottom: 1px; padding: 4px 5px 4px 7px; border: none; border-radius: 5px; background: transparent; cursor: pointer; transition: background .12s; }
+.script-list-item::before { content: ""; position: absolute; left: -8px; top: 11px; width: 8px; height: 1px; background: var(--border-strong); pointer-events: none; }
 .script-list-item:hover { background: var(--surface-2); }
-.script-list-item.active { background: var(--primary-soft); }
-.script-list-item.active::before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2px; border-radius: 2px; background: var(--primary); }
-.script-list-item.disabled .script-item-main { opacity: .6; }
+.script-list-item.active { background: var(--primary-soft); box-shadow: inset 2px 0 0 var(--primary); }
+.script-list-item.active strong { color: var(--primary-strong); font-weight: 600; }
+.script-list-item.disabled .script-item-main { opacity: .58; }
 .script-item-main { flex: 1; min-width: 0; }
-.script-item-main strong { display: block; overflow: hidden; font-size: 12.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.script-item-main span { display: block; margin-top: 2px; overflow: hidden; color: var(--text-3); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
-.script-more-btn { flex: none; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: none; border-radius: 6px; background: transparent; color: var(--text-3); font-size: 15px; line-height: 1; opacity: 0; transition: opacity .12s, background .12s; }
-.script-list-item:hover .script-more-btn, .script-list-item.active .script-more-btn, .script-list-item.menu-open .script-more-btn { opacity: 1; }
+.script-item-main strong { display: block; overflow: hidden; font-size: 11.5px; font-weight: 500; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
+.script-item-main span { display: block; margin-top: 1px; overflow: hidden; color: var(--text-3); font-size: 10px; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
+.script-more-btn { flex: none; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px; background: transparent; color: var(--text-3); font-size: 13px; line-height: 1; opacity: 0; transition: opacity .12s, background .12s; }
+.script-list-item:hover .script-more-btn, .script-list-item.active .script-more-btn, .script-list-item.menu-open .script-more-btn, .script-more-btn:focus-visible { opacity: 1; }
 .script-more-btn:hover, .script-list-item.menu-open .script-more-btn { background: var(--surface-3); color: var(--text); }
-.script-item-menu { position: absolute; top: 30px; right: 4px; z-index: 40; display: grid; min-width: 132px; padding: 4px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface); box-shadow: var(--shadow); }
-.script-item-menu button { width: 100%; padding: 6px 9px; border: none; border-radius: 5px; background: transparent; color: var(--text-2); font-size: 12px; text-align: left; white-space: nowrap; }
+.script-item-menu { position: absolute; top: 26px; right: 4px; z-index: 40; display: grid; min-width: 128px; padding: 4px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); }
+.script-item-menu button { width: 100%; padding: 5px 9px; border: none; border-radius: 5px; background: transparent; color: var(--text-2); font-size: 11.5px; text-align: left; white-space: nowrap; }
 .script-item-menu button:hover { background: var(--surface-2); color: var(--text); }
 .script-item-menu button.danger:hover { background: var(--fail-soft); color: var(--fail); }
-.menu-divider { display: block; height: 1px; margin: 4px 3px; background: var(--border); }
-.script-group-empty { padding: 6px 10px; color: var(--text-3); font-size: 11.5px; }
+.menu-divider { display: block; height: 1px; margin: 3px; background: var(--border); }
+.script-group-empty { padding: 2px 8px 5px; color: var(--text-3); font-size: 10.5px; }
 
 /* 编辑器头栏：流程库开关 + 标题 + 状态芯片 + 操作；第二行元信息（产品/工站/复测/简易专家/模式） */
 .editor-head { border-bottom: 1px solid var(--border); background: var(--surface); }
@@ -1374,14 +1472,26 @@ function onSaveShortcut(event: KeyboardEvent) {
 .btn-attention { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 30%, transparent); }
 
 /* 视图条：流程设置（浮层）+ 简易专家开关 + 模式切换；元信息字段收进浮层，头栏不再拥挤 */
-.editor-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; padding: 7px 14px; border-top: 1px solid var(--border); background: var(--surface-2); }
-.settings-anchor { position: relative; }
+.editor-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px; padding: 6px 14px; border-top: 1px solid var(--border); background: var(--surface-2); }
 .editor-tool-btn.framed { display: inline-flex; align-items: center; gap: 7px; padding: 4px 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); }
 .editor-tool-btn.framed:hover:not(:disabled) { border-color: var(--primary-border); background: var(--surface-3); }
-.settings-sum { max-width: 110px; padding: 1px 7px; border-radius: 999px; background: var(--surface-3); color: var(--text-2); font-size: 10px; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.editor-settings-pop { position: absolute; top: calc(100% + 7px); left: 0; z-index: 70; display: grid; gap: 11px; width: 268px; padding: 13px 14px 12px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow); }
-.editor-settings-pop .field > span { color: var(--text-3); font-size: 11px; }
-.editor-settings-pop .field select, .editor-settings-pop .field input { height: 30px; padding: 0 8px; font-size: 12.5px; background: var(--surface-2); }
+/* 方案 B：流程归属 / 复测 两个分组参数盒，全部平铺不藏弹层；控件统一 11.5px / 25px */
+.param-group { display: inline-flex; align-items: center; gap: 2px; padding: 2px 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.param-group.is-readonly { gap: 12px; padding: 3px 10px; }
+.pg-title { padding: 0 6px 0 4px; color: var(--text-4); font-size: 10.5px; letter-spacing: .02em; white-space: nowrap; }
+.pg-field { display: inline-flex; align-items: center; gap: 5px; height: 25px; padding: 0 5px; color: var(--text-3); font-size: 11.5px; white-space: nowrap; }
+.pg-field + .pg-field { margin-left: 2px; padding-left: 9px; border-left: 1px solid var(--border); }
+.pg-field select, .pg-field input { height: 23px; padding: 0; border: none; border-radius: 4px; background: transparent; box-shadow: none; color: var(--text); font-size: 11.5px; outline: none; }
+.pg-field select:hover, .pg-field input:hover { background: var(--surface-2); }
+.pg-field select:focus, .pg-field input:focus { background: var(--surface-2); }
+.pg-field select.pg-product { max-width: 215px; }
+.pg-field select.pg-station { max-width: 235px; }
+.pg-field input.pg-num { width: 42px; text-align: center; }
+.pg-field select option { background: var(--surface-2); color: var(--text); }
+.pg-static { color: var(--text-2); font-size: 11.5px; white-space: nowrap; }
+.pg-check { display: inline-flex; align-items: center; gap: 5px; height: 25px; margin-left: 2px; padding: 0 7px 0 9px; border-left: 1px solid var(--border); color: var(--text-2); font-size: 11.5px; white-space: nowrap; cursor: pointer; }
+.pg-check input { width: 13px; height: 13px; margin: 0; accent-color: var(--primary); }
+.pg-check small { color: var(--text-3); font-size: 10px; font-variant-numeric: tabular-nums; }
 .meta-sp { flex: 1; }
 .ed-switch { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px 3px 4px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text-3); font-size: 11px; font-weight: 600; }
 .ed-switch i { position: relative; width: 26px; height: 14px; border-radius: 999px; background: var(--surface-3); border: 1px solid var(--border-strong); transition: background .15s, border-color .15s; }
@@ -1398,10 +1508,6 @@ function onSaveShortcut(event: KeyboardEvent) {
 .editor-tool-btn:disabled { opacity: .45; cursor: wait; }
 .editor-tool-btn.accent { color: var(--primary-strong); }
 .editor-tool-btn.accent:hover:not(:disabled) { background: var(--primary-soft); }
-
-.meta-check { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; cursor: pointer; white-space: nowrap; }
-.meta-check input { width: 14px; height: 14px; margin: 0; accent-color: var(--primary); }
-.meta-check small { color: var(--text-3); font-size: 10.5px; font-variant-numeric: tabular-nums; }
 
 /* 未结束的调试运行提示条：占着工位时给出继续调试 / 中止的入口 */
 .debug-notice { margin-bottom: 16px; align-items: center; flex-wrap: wrap; }
@@ -1460,8 +1566,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 }
 @media (max-width: 760px) {
   .editor-head-row { padding: 10px 12px; }
-  .editor-meta { padding: 7px 12px; }
-  .editor-settings-pop { left: auto; right: 0; width: min(268px, calc(100vw - 40px)); }
+  .editor-meta { padding: 6px 12px; }
   .validation-area { padding: 8px 12px 0; }
   .editor-body { padding: 10px 10px 12px; }
 }

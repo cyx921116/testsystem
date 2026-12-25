@@ -25,11 +25,11 @@ def login(client: TestClient) -> None:
     assert response.status_code == 200, response.text
 
 
-def make_script(client: TestClient, name: str) -> dict:
+def make_script(client: TestClient, name: str, product_model: str = "DEMO") -> dict:
     definition = {
         "schema_version": 1,
         "name": name,
-        "product_model": "DEMO",
+        "product_model": product_model,
         "variables": {},
         "steps": [{
             "id": "s1", "name": "示例项", "protocol": "simulator", "timeout_ms": 30000,
@@ -118,3 +118,77 @@ def test_deleted_script_column_migration(tmp_path):
     assert "deleted_at" in columns
     row = database.one("SELECT deleted_at FROM scripts")
     assert row["deleted_at"] is None
+
+
+def test_delete_original_keeps_independent_copy_in_new_product(scripts_env):
+    """复制到新产品的是独立流程：删原流程不影响新产品的副本，删除日志记为“删除流程”。"""
+    client = TestClient(app_module.app)
+    login(client)
+    original = make_script(client, "原产品流程", "OLD-P")
+    full = client.get(f"/api/scripts/{original['id']}").json()
+    definition = dict(full["definition"])
+    definition["product_model"] = "NEW-P"
+    definition["name"] = "原产品流程（副本）"
+    copied = client.post("/api/scripts", json={"definition": definition})
+    assert copied.status_code == 201, copied.text
+    copy_info = copied.json()
+    assert copy_info["id"] != original["id"]
+    assert copy_info["uid"] != original["uid"]
+
+    deleted = client.delete(f"/api/scripts/{original['id']}")
+    assert deleted.status_code == 200
+    listed = client.get("/api/scripts").json()
+    listed_ids = [item["id"] for item in listed]
+    assert original["id"] not in listed_ids and copy_info["id"] in listed_ids
+    entry = next(item for item in listed if item["id"] == copy_info["id"])
+    assert entry["product_model"] == "NEW-P" and entry["enabled"] is True
+    assert client.get(f"/api/scripts/{copy_info['id']}").status_code == 200
+
+    disabled = client.post(f"/api/scripts/{copy_info['id']}/disable")
+    assert disabled.status_code == 200
+    rows = scripts_env.all("SELECT action, target FROM audit_logs WHERE target LIKE 'script_id=%' ORDER BY id")
+    labels = {(row["action"], row["target"]) for row in rows}
+    assert ("删除流程", f"script_id={original['id']}") in labels
+    assert ("停用流程", f"script_id={copy_info['id']}") in labels
+
+
+def test_delete_master_product_station_blocked_when_referenced(scripts_env):
+    """本地产品/工站被未删除流程或下级工站引用时拒绝删除（与 Hub 规则一致），不误删、不留墓碑。"""
+    client = TestClient(app_module.app)
+    login(client)
+    assert client.post("/api/mes/products", json={"code": "P-DEL", "name": "待删产品"}).status_code == 201
+    assert client.post("/api/mes/products", json={"code": "P-FREE", "name": "替代产品"}).status_code == 201
+    assert client.post("/api/mes/stations", json={
+        "code": "S-DEL", "name": "待删工站", "product_model": "P-DEL",
+    }).status_code == 201
+
+    definition = {
+        "schema_version": 1, "name": "绑定流程", "product_model": "P-DEL", "station_code": "S-DEL",
+        "variables": {},
+        "steps": [{
+            "id": "s1", "name": "示例项", "protocol": "simulator", "timeout_ms": 30000,
+            "retries": 0, "on_fail": "stop", "actions": [{"type": "set", "variable": "v", "value": "1"}],
+        }],
+    }
+    created = client.post("/api/scripts", json={"definition": definition})
+    assert created.status_code == 201, created.text
+    script_id = created.json()["id"]
+
+    assert client.delete("/api/mes/stations/S-DEL").status_code == 409
+    assert client.delete("/api/mes/products/P-DEL").status_code == 409
+    tombstones = scripts_env.all(
+        "SELECT entity_key FROM sync_outbox WHERE op = 'delete' AND entity_key IN ('P-DEL', 'S-DEL')"
+    )
+    assert tombstones == []
+
+    # 改走流程后：工站先可删（产品还被工站绑着也不能删产品），工站删完产品才可删
+    definition["product_model"] = "P-FREE"
+    definition["station_code"] = ""
+    updated = client.put(f"/api/scripts/{script_id}", json={"definition": definition})
+    assert updated.status_code == 200, updated.text
+    assert client.delete("/api/mes/products/P-DEL").status_code == 409  # 仍被 S-DEL 绑定
+    assert client.delete("/api/mes/stations/S-DEL").status_code == 200
+    assert client.delete("/api/mes/products/P-DEL").status_code == 200
+    # 已软删的流程不再占用主数据：把引用 P-FREE 的流程删掉后产品可删
+    assert client.delete(f"/api/scripts/{script_id}").status_code == 200
+    assert client.delete("/api/mes/products/P-FREE").status_code == 200

@@ -36,7 +36,7 @@ from .flasher import (
     resolve_flasher_profile,
     with_serial_port,
 )
-from .protocols import BaseProtocol, ProtocolError, create_protocol, discover_carvera_devices
+from .protocols import BaseProtocol, CommandInterrupted, ProtocolError, create_protocol, discover_carvera_devices
 from .report_export import save_report_local
 from .signals import SignalError, read_signals
 from .utils import (
@@ -912,6 +912,9 @@ class TestExecutor:
         self.interactions: dict[str, _Interaction] = {}
         # 已被操作员终止的运行（run_id 集合）：终止后这次运行里新登记的弹窗直接按终止退出，运行收尾时清除
         self.aborted_runs: set[str] = set()
+        # 每次运行创建过的协议连接（含并行分支连接）：点停止/中止/弹窗终止时跨线程立即打断在途通讯
+        self._run_protocols: dict[str, set[BaseProtocol]] = {}
+        self._run_protocols_lock = threading.Lock()
         self._interaction_lock = threading.Lock()
         # 一次运行彻底结束时调用（app.py 用它释放本次运行占用的串口/设备）
         self.on_finished: Callable[[str], None] | None = None
@@ -971,10 +974,9 @@ class TestExecutor:
         这时受理的命令会被随后的清事件弄丢。上一条命令还没被执行线程取走时同样不受理：
         会话里只放得下一条命令，这时受理等于让后到的把先到的覆盖掉，接口说“已受理”的那条不会被执行。
 
-        运行中（不在暂停点）的 stop 随时受理：直接置 aborted，执行线程在动作边界与 sleep 分段之间
-        抛 DebugAborted 立即退出（当前这一步设备通讯阻塞时等它返回/超时后退出）。
-        已在停止中（用户反复点中止）时幂等受理返回 True——执行线程还卡在长设备通讯里不代表
-        中止没生效，报“不受理”会让用户以为点不动而干着急；前端据此显示“等待当前动作返回”。
+        运行中（不在暂停点）的 stop 随时受理：直接置 aborted，并立即打断本次运行占用的协议在途通讯、
+        实时下发设备 abort 停机，执行线程收到后立即抛 DebugAborted，先跑收尾清理动作再退出。
+        已在停止中（用户反复点中止）时幂等受理返回 True；前端据此显示“正在停止并收尾”。
         暂停中的 stop 走检查点路径（上面 paused 分支），同样会中止。
         """
         direct_stop = False
@@ -995,6 +997,7 @@ class TestExecutor:
                 direct_stop = True
         if direct_stop:
             self._abort_interactions(run_id)
+            self._interrupt_run_protocols(run_id, send_abort=True)
             return True
         return False
 
@@ -1036,7 +1039,7 @@ class TestExecutor:
                 "actions": actions,
                 # 暂停所在尝试里已执行动作的结果摘要（动作序号 → 文本）
                 "action_results": action_results,
-                # 已受理中止但执行线程还卡在设备通讯里：前端据此显示“等待当前动作返回”
+                # 已受理中止但执行线程还在打断设备通讯/执行收尾清理：前端据此显示“正在打断并收尾”
                 "aborting": session.aborted,
                 "finished": False,
             }
@@ -1222,6 +1225,10 @@ class TestExecutor:
             else:
                 return "invalid", "操作类型与弹窗不符"
             interaction.event.set()
+        if action == "abort":
+            # 弹窗终止立即生效：先置粘性终止标记并唤醒其它弹窗，再打断在途设备通讯，不等工作线程轮询
+            self._abort_interactions(run_id)
+            self._interrupt_run_protocols(run_id, send_abort=True)
         return "ok", ""
 
     def _abort_interactions(self, run_id: str, except_id: str | None = None) -> None:
@@ -1243,15 +1250,16 @@ class TestExecutor:
     def terminate_run(self, run_id: str) -> bool:
         """操作员请求终止一次执行中的运行（生产执行台「停止测试」按钮）：随时受理。
 
-        与弹窗「终止测试」同一套终止机制：置粘性终止标记并唤醒待处理弹窗——有弹窗立即按
-        终止退出，没有则执行线程在动作边界 / sleep 分段抛 RunAborted；当前设备通讯阻塞时
-        等它返回或超时后退出。已在停止中幂等受理；运行线程已结束返回 False（这单已收尾）。
+        与弹窗「终止测试」同一套终止机制：置粘性终止标记并唤醒待处理弹窗，同时立即打断本次运行的
+        在途设备通讯并实时下发设备 abort 停机；执行线程退出前会在收尾保护下执行测试项 cleanup_actions。
+        已在停止中幂等受理；运行线程已结束返回 False（这单已收尾）。
         """
         with self._threads_lock:
             thread = self._run_threads.get(run_id)
             if thread is None or not thread.is_alive():
                 return False
         self._abort_interactions(run_id)
+        self._interrupt_run_protocols(run_id, send_abort=True)
         return True
 
     def is_aborting(self, run_id: str) -> bool:
@@ -1593,7 +1601,7 @@ class TestExecutor:
         """按通讯项名字取本次运行的协议连接（懒创建并缓存），并向仿真器注入运行上下文。
 
         通讯项是通讯配置页里的某一项（内置项名字即协议类型，如 serial；自定义项如 serial_2），
-        连接参数取它的配置，驱动按它所属的协议类型创建。
+        连接参数取它的配置，驱动按它所属的协议类型创建。创建的连接按 run_id 登记，供中止立即打断。
         """
         if name not in cache:
             row = self.db.one("SELECT protocol, config_json FROM protocol_configs WHERE name = ?", (name,))
@@ -1601,9 +1609,78 @@ class TestExecutor:
                 raise ProtocolError(f"通讯项 {name} 不存在（可能已被删除），请在流程编排里重新选择通讯项")
             cache[name] = create_protocol(row["protocol"] or name, json.loads(row["config_json"]))
         protocol = cache[name]
+        run_id = str(context.get("run_id") or "")
+        if run_id:
+            with self._run_protocols_lock:
+                self._run_protocols.setdefault(run_id, set()).add(protocol)
         if hasattr(protocol, "set_context"):
             protocol.set_context(context)
         return protocol
+
+    def _interrupt_run_protocols(self, run_id: str, *, send_abort: bool = True) -> None:
+        """跨线程打断某次运行全部协议连接的在途等待（含并行分支独立连接）；单连接异常不影响其它连接。"""
+        with self._run_protocols_lock:
+            items = list(self._run_protocols.get(run_id, ()))
+        for protocol in items:
+            try:
+                protocol.interrupt(send_abort=send_abort)
+            except Exception:
+                log_exception()
+
+    def _run_cleanup_actions(
+        self,
+        step: dict[str, Any],
+        context: dict[str, Any],
+        protocols: dict[str, BaseProtocol],
+        flashers: dict[str, Any],
+        item_path: str,
+        item_prints: list[dict[str, Any]],
+        attempt: int,
+    ) -> None:
+        """测试项收尾清理：每次尝试结束（通过/失败/重测/终止/调试中止/超时）都在 finally 里调用。
+
+        - 清理期间包 begin_cleanup/end_cleanup：忽略中止标记，即使中止中或连续点停止也照常下发关灯/停补发；
+          只保护本分支协议缓存（protocols）里的连接，绝不碰并行兄弟分支的连接（否则兄弟分支的中止/取消会被吞掉）；
+        - 每条动作单独限时（≤10s）并单独 try/except，前一条失败不连坐跳过后续清理动作，异常绝不外抛。
+        """
+        cleanup = [a for a in (step.get("cleanup_actions") or []) if isinstance(a, dict)]
+        if not cleanup:
+            return
+        managed: list[BaseProtocol] = []
+        seen_ids: set[int] = set()
+        for proto in protocols.values():
+            if id(proto) not in seen_ids:
+                seen_ids.add(id(proto))
+                managed.append(proto)
+        for proto in managed:
+            try:
+                proto.begin_cleanup()
+            except Exception:
+                log_exception()
+        try:
+            for index, action in enumerate(cleanup):
+                if action.get("disabled") is True:
+                    continue
+                sub_step = {**step, "id": f"{step.get('id', 'item')}_cleanup_{index}", "actions": [action], "timeout_ms": 10000}
+                try:
+                    self._execute_actions(
+                        sub_step, context, protocols, flashers, None, item_path,
+                        prints=item_prints, attempt=attempt, timing={"paused_ms": 0},
+                        abort=None, cancel=None, debug_skip_first=True, ignore_controls=True,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - 收尾动作失败不能阻断剩余收尾或盖过原始异常
+                    log_exception()
+                    item_prints.append({
+                        "label": f"收尾清理第 {index + 1} 个动作未成功",
+                        "value": str(exc)[:160] or type(exc).__name__,
+                        "attempt": attempt,
+                    })
+        finally:
+            for proto in managed:
+                try:
+                    proto.end_cleanup()
+                except Exception:
+                    log_exception()
 
     def _comm_config(self, name: str) -> tuple[str, dict[str, Any]]:
         """读通讯项的协议类型与配置字典（不创建连接）：摄像头画面据此判断是不是仿真、取已填的设备 IP。"""
@@ -1935,6 +2012,35 @@ class TestExecutor:
         timing: dict[str, int] | None = None,
         abort: Callable[[], None] | None = None,
         debug_skip_first: bool = False,
+        ignore_controls: bool = False,
+    ) -> tuple[Any, Any, list[dict[str, Any]]]:
+        """执行测试项动作并兜底转换 CommandInterrupted（含弹窗诊断刷新等非 _io_call 路径），保证进入标准中止收尾。"""
+        try:
+            return self._execute_actions_inner(
+                step, context, protocols, flashers, on_progress, item_path, prints, attempt,
+                cancel=cancel, timing=timing, abort=abort, debug_skip_first=debug_skip_first,
+                ignore_controls=ignore_controls,
+            )
+        except CommandInterrupted:
+            if not ignore_controls and abort is not None:
+                abort()
+            raise RunAborted("执行已被中止") from None
+
+    def _execute_actions_inner(
+        self,
+        step: dict[str, Any],
+        context: dict[str, Any],
+        protocols: dict[str, BaseProtocol],
+        flashers: dict[str, Any] | None = None,
+        on_progress: Any = None,
+        item_path: str = "",
+        prints: list[dict[str, Any]] | None = None,
+        attempt: int = 1,
+        cancel: Callable[[], bool] | None = None,
+        timing: dict[str, int] | None = None,
+        abort: Callable[[], None] | None = None,
+        debug_skip_first: bool = False,
+        ignore_controls: bool = False,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         """顺序执行一个测试项的全部动作，返回（最后值, 期望值, 断言明细）。
 
@@ -1962,17 +2068,28 @@ class TestExecutor:
         # 每个动作执行前经过调试检查点
         run_id = str(context.get("run_id", ""))
         session = self.debug_sessions.get(run_id)
-        step_debug = session is not None and (session.step_unit == "action" or bool(session.action_breakpoints))
-        if session is not None:
+        step_debug = session is not None and not ignore_controls and (
+            session.step_unit == "action" or bool(session.action_breakpoints)
+        )
+
+        def _io_call(fn: Callable[[], Any]) -> Any:
+            try:
+                return fn()
+            except CommandInterrupted:
+                if not ignore_controls and abort is not None:
+                    abort()  # 按运行/调试各自语义抛 RunAborted 或 DebugAborted
+                raise RunCancelled("执行已被停止")
+        if session is not None and not ignore_controls:
             session.enter_item(step["id"], step["actions"])
         # 本次尝试里已执行动作的结果摘要（动作序号 → 文本），暂停时随调试状态带给面板
         action_results: dict[str, str] = {}
         skip_first = debug_skip_first
         for index, action in enumerate(step["actions"]):
-            if abort is not None:
-                abort()
-            if cancel is not None and cancel():
-                raise RunCancelled("执行已被停止")
+            if not ignore_controls:
+                if abort is not None:
+                    abort()
+                if cancel is not None and cancel():
+                    raise RunCancelled("执行已被停止")
             if action.get("disabled") is True:
                 # 屏蔽的动作：不执行、不占通讯与超时预算；留一行输出让运行/调试面板看得到它被跳过。
                 # 中止/取消检查在上面先行——即使后面的动作全是屏蔽的，中止照样立即生效
@@ -2063,7 +2180,7 @@ class TestExecutor:
                     # 下发格式/编码规则与「仅发送」动作一致（_send_plan 读 data 字段，这里把 send_data 映射过去）
                     protocol = self._protocol(str(step.get("comm") or step["protocol"]), protocols, context)
                     data, encoding, options = _send_plan({**action, "data": action["send_data"]}, context)
-                    protocol.send(data, encoding, {**options, **_can_ids(action)})
+                    _io_call(lambda: protocol.send(data, encoding, {**options, **_can_ids(action)}))
                 continue
             if action_type == "set":
                 context[action["variable"]] = render_template(action.get("value"), context)
@@ -2100,10 +2217,10 @@ class TestExecutor:
                 protocol = self._protocol(comm_name, protocols, context)
                 protocol_type, comm_config = self._comm_config(comm_name)
                 try:
-                    values = read_signals(
+                    values = _io_call(lambda: read_signals(
                         protocol, protocol_type, comm_config, action["signals"],
                         max(1, int(remaining_ms)),
-                    )
+                    ))
                 except SignalError as exc:
                     raise StepFailure(
                         f"读取设备信号失败：{exc}",
@@ -2148,10 +2265,10 @@ class TestExecutor:
                 try:
                     last_value = _finish_receive(
                         action,
-                        protocol.request(
+                        _io_call(lambda: protocol.request(
                             data, encoding, max(1, int(remaining_ms)),
                             {**options, **_receive_options(action), **_can_ids(action)},
-                        ),
+                        )),
                     )
                 except StepFailure as exc:
                     if exc.actual is not None:
@@ -2162,18 +2279,18 @@ class TestExecutor:
                     context[action["save_as"]] = last_value
             elif action_type == "send":
                 data, encoding, options = _send_plan(action, context)
-                protocol.send(data, encoding, {**options, **_can_ids(action)})
+                _io_call(lambda: protocol.send(data, encoding, {**options, **_can_ids(action)}))
             elif action_type == "receive":
                 try:
                     # 接收超时不得超出测试项剩余预算：慢动作作为最后一步时没有下一次检查，
                     # 必须在这里收口（动作自身配了更短的超时就用更短的）
                     last_value = _finish_receive(
                         action,
-                        protocol.receive(
+                        _io_call(lambda: protocol.receive(
                             min(int(action.get("timeout_ms", 1000)), max(1, int(remaining_ms))),
                             int(action.get("size", 4096)),
                             {**_receive_options(action), **_can_ids(action)},
-                        ),
+                        )),
                     )
                 except StepFailure as exc:
                     if exc.actual is not None:
@@ -2197,7 +2314,7 @@ class TestExecutor:
                             requested_ms = None
                         if requested_ms is not None and requested_ms > remaining_ms:
                             params = {**params, "timeout_ms": max(1, int(remaining_ms))}
-                last_value = protocol.execute(str(action["operation"]), params)
+                last_value = _io_call(lambda: protocol.execute(str(action["operation"]), params))
                 context["last_response"] = last_value
                 if action.get("save_as"):
                     context[action["save_as"]] = last_value
@@ -2228,7 +2345,7 @@ class TestExecutor:
         # 收尾前再核对一次预算：慢动作（receive/execute 等受驱动自身超时约束的）作为最后一步时，
         # 循环顶部的检查轮不到它，超时必须在这里判出来，否则测试项会以 PASS 超出配置时限
         # （人工交互的等待不计入，见循环里的 paused_ms）
-        if (time.monotonic() - started) * 1000 - paused_ms > int(step["timeout_ms"]):
+        if not ignore_controls and (time.monotonic() - started) * 1000 - paused_ms > int(step["timeout_ms"]):
             raise StepFailure(
                 f"测试项超过 {step['timeout_ms']} ms 超时限制",
                 actual=last_value,
@@ -2329,7 +2446,9 @@ class TestExecutor:
                 self._remember_debug(run_id, session)
             # 兜底清掉该运行的人工交互登记（正常路径 worker 的 finally 已清，防异常退出留幽灵弹窗）
             self._clear_interactions(run_id)
-            # 关闭本次运行打开的所有硬件连接（正常/异常路径都要释放）
+            # 关闭本次运行打开的所有硬件连接（正常/异常路径都要释放），并摘除协议登记
+            with self._run_protocols_lock:
+                self._run_protocols.pop(run_id, None)
             for protocol in protocols.values():
                 try:
                     protocol.close()
@@ -2390,6 +2509,18 @@ class TestExecutor:
             log_exception()
 
     def _execute_run(self, run_id: str, protocols: dict[str, BaseProtocol], flashers: dict[str, Any]) -> None:
+        """执行入口包装：任何未在动作内消化的在途中断（如失败询问/询问继续弹窗里的诊断刷新）都转为标准中止异常。"""
+        try:
+            self._execute_run_inner(run_id, protocols, flashers)
+        except CommandInterrupted:
+            session = self.debug_sessions.get(run_id)
+            try:
+                self._run_abort_guard(run_id, session)()  # 按已置标志抛 DebugAborted 或 RunAborted
+            except (DebugAborted, RunAborted):
+                raise
+            raise DebugAborted("调试已手动中止") if session is not None else RunAborted("操作员终止了测试")
+
+    def _execute_run_inner(self, run_id: str, protocols: dict[str, BaseProtocol], flashers: dict[str, Any]) -> None:
         """执行一次运行：v2 控制流交 ControlFlowRunner；v1 逐步骤执行并处理重试/失败策略。"""
         run = self.db.one("SELECT * FROM test_runs WHERE id = ?", (run_id,))
         if run is None or run["status"] != "RUNNING":
@@ -2498,14 +2629,18 @@ class TestExecutor:
                 # 每次尝试重新开始记录结果：上一次尝试的实测值/断言明细不能残留到本次失败里
                 actual, expected, assertions = None, None, []
                 try:
-                    actual, expected, assertions = self._execute_actions(
-                        step, context, protocols, flashers, self._flash_progress(run_id, step["id"]), step["id"],
-                        prints=item_prints, attempt=attempt, timing=timing, abort=abort_guard,
-                        debug_skip_first=entered and attempt == 1,
-                    )
-                    final_status = "PASS"
-                    final_message = "测试通过"
-                    break
+                    try:
+                        actual, expected, assertions = self._execute_actions(
+                            step, context, protocols, flashers, self._flash_progress(run_id, step["id"]), step["id"],
+                            prints=item_prints, attempt=attempt, timing=timing, abort=abort_guard,
+                            debug_skip_first=entered and attempt == 1,
+                        )
+                        final_status = "PASS"
+                        final_message = "测试通过"
+                        break
+                    finally:
+                        # 收尾清理在每次尝试的 finally 里执行：通过/失败/重测/终止/超时都会先清理再离开或进入 except
+                        self._run_cleanup_actions(step, context, protocols, flashers, step["id"], item_prints, attempt)
                 except OperatorRetry:
                     # 操作员在弹窗点了「重新测试此测试项」：当前尝试按失败收场，整项从头重跑。
                     # 不占自动重试预算（由人判断何时成功），重测次数随 attempts 落库可追溯

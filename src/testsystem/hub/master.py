@@ -500,6 +500,31 @@ def _upsert_station(connection: Any, key: str, data: dict[str, Any], revision: i
     )
 
 
+_FLOW_NUMERIC_ID_KEY = "flow_numeric_id_highwater"
+
+
+def next_flow_numeric_id(connection: Any) -> int:
+    """分配 Hub 流程数字 id（调用方须在写事务内）：单调递增，删掉的号不复用（含未发布硬删）。
+
+    只看 MAX(id)+1 会在删掉当前最大号的未发布流程后把旧号分给另一条新流程；改用 settings 高位水位记录。
+    """
+    row = connection.execute("SELECT value_json FROM settings WHERE key = ?", (_FLOW_NUMERIC_ID_KEY,)).fetchone()
+    high = 0
+    if row is not None:
+        try:
+            high = int(json.loads(row[0]))
+        except (TypeError, ValueError):
+            high = 0
+    max_existing = int(connection.execute("SELECT COALESCE(MAX(id), 0) FROM flows").fetchone()[0])
+    value = max(high, max_existing) + 1
+    connection.execute(
+        "INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        (_FLOW_NUMERIC_ID_KEY, json_dumps(value), utc_now()),
+    )
+    return value
+
+
 def _upsert_flow(
     connection: Any, key: str, data: dict[str, Any], content_hash: str, revision: int, actor: str = ""
 ) -> None:
@@ -508,8 +533,8 @@ def _upsert_flow(
     if existing is not None:
         flow_id = existing["id"]
     else:
-        # 数字 id 只分配一次：从现有最大值往后排，删掉的流程占过的号不复用
-        flow_id = int(connection.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM flows").fetchone()[0])
+        # 数字 id 只分配一次：单调递增，删掉的流程占过的号不复用
+        flow_id = next_flow_numeric_id(connection)
     definition_json = json_dumps(data["definition"])
     connection.execute(
         "INSERT INTO flows(uid, id, name, product_model, station_code, version, enabled, definition_json, "

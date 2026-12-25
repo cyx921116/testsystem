@@ -206,6 +206,72 @@ def pack_frame(msg_type: int, payload: bytes = b"", variant: str = "xmodem") -> 
     return FRAME_HEADER + body + crc16(body, variant).to_bytes(2, FRAME_BYTE_ORDER) + FRAME_TAIL
 
 
+_ARG_ESCAPE_PAIRS = ((" ", "\x01"), ("?", "\x02"), ("*", "\x03"), ("!", "\x04"), ("~", "\x05"))
+_SENSITIVE_KEY_RE = re.compile(r"(password|passwd|token|secret|enroll_code|api_key)", re.I)
+
+
+def escape_arg(text: str, *, path: bool = False) -> str:
+    """编码命令参数：空格→0x01、?→0x02、*→0x03、!→0x04、~→0x05（与固件 shift_parameter 互逆）。
+
+    path=True 时先把 Windows 反斜杠归一成 /；WiFi 密码/SSID 不要开 path，保留合法反斜杠。
+    """
+    value = str(text)
+    if path:
+        value = value.replace("\\", "/")
+    for plain, code in _ARG_ESCAPE_PAIRS:
+        value = value.replace(plain, code)
+    return value
+
+
+def unescape_arg(text: str) -> str:
+    """把 0x01~0x05 控制码还原为 空格/?/*/!/~（设备目录项、SSID 与 shift_parameter 同款编码）。"""
+    value = str(text)
+    for plain, code in _ARG_ESCAPE_PAIRS:
+        value = value.replace(code, plain)
+    return value
+
+
+def shift_param(params: str) -> tuple[str, str]:
+    """对齐固件 shift_parameter：取第一个空格前的词并还原 0x01~0x05，返回（首词, 剩余串）。"""
+    text = str(params)
+    idx = text.find(" ")
+    if idx < 0:
+        return unescape_arg(text), ""
+    return unescape_arg(text[:idx]), text[idx + 1:]
+
+
+def redact_command(text: str) -> str:
+    """通讯日志展示用脱敏：wlan 密码替换为 ***（兼容“指令 wlan …”等前缀）；0x01 显示为字面 \\x01。"""
+    raw = str(text)
+    match = re.search(r"\bwlan(?=\s|$)", raw, re.IGNORECASE)
+    if match:
+        prefix = raw[:match.start()]
+        tokens = [token for token in raw[match.end():].strip().split(" ") if token]
+        plain_count = 0
+        for i, token in enumerate(tokens):
+            if token.startswith("-"):
+                continue
+            plain_count += 1
+            if plain_count == 2:
+                tokens[i] = "***"
+        suffix = (" " + " ".join(tokens)) if tokens else ""
+        raw = f"{prefix}wlan{suffix}"
+    return raw.replace("\x01", "\\x01")
+
+
+def redact_params(params: dict[str, Any]) -> dict[str, Any]:
+    """返回脱敏后的参数字典副本（password/token/secret 等值置 ***），不修改传入字典。"""
+    out: dict[str, Any] = {}
+    for key, value in params.items():
+        if _SENSITIVE_KEY_RE.search(str(key)):
+            out[key] = "***" if value not in (None, "") else value
+        elif isinstance(value, dict):
+            out[key] = redact_params(value)
+        else:
+            out[key] = value
+    return out
+
+
 class FrameError(ValueError):
     """帧解析失败（CRC/帧尾校验不通过），FrameParser 内部吞掉并重新同步，不向外抛。"""
 
@@ -504,22 +570,34 @@ def parse_sys_time(text: str) -> dict[str, Any]:
 
 
 def parse_list_entry(line: str) -> dict[str, Any]:
-    """解析 ls -s 返回的一行（规约 2.5-1）：目录名以 / 结尾、大小为 0，大小与日期间以空格分割。
+    """解析 ls -s 返回的一行（规约 2.5-1）：``名称 大小 日期``，目录名以 / 结尾、大小为 0；不带 -s 时只有名称。
 
-    固件把名称里的空格替换成 0x01（避免与分隔符混淆），这里还原为空格。
+    固件把名称里的空格替换成 0x01（避免与分隔符混淆），收集层（_collect_load）已统一还原成空格，
+    所以这里不能按第一个空格切名称：按行尾的「数字大小 + 日期」把名称切出来，带空格的文件名
+    （如 ``Y-0-280 (Min-210) - 副本.NC 283 20261223141020``）才不会被截成 ``Y-0-280``。
+    日期是固件的 14 位 ``YYYYMMDDhhmmss``，也兼容 ``YYYY-MM-DD HH:MM[:SS]``。
     """
     text = line.strip()
-    name, _, rest = text.partition(" ")
-    size_text, _, date = rest.strip().partition(" ")
+    tokens = text.split(" ")
+    if len(tokens) >= 3 and re.fullmatch(r"\d{14}", tokens[-1]) and tokens[-2].isdigit():
+        name, size_text, date = " ".join(tokens[:-2]), tokens[-2], tokens[-1]
+    elif (len(tokens) >= 4 and tokens[-3].isdigit()
+          and re.fullmatch(r"\d{4}-\d{2}-\d{2}", tokens[-2]) and re.fullmatch(r"\d{2}:\d{2}(?::\d{2})?", tokens[-1])):
+        name, size_text, date = " ".join(tokens[:-3]), tokens[-3], f"{tokens[-2]} {tokens[-1]}"
+    else:
+        name, _, rest = text.partition(" ")
+        size_text, _, date = rest.strip().partition(" ")
     entry: dict[str, Any] = {"name": name.replace("\x01", " "), "raw": text}
-    entry["directory"] = name.endswith("/")
     try:
         entry["size"] = int(size_text)
     except ValueError:
+        # 不是「名称 大小 日期」格式（不带 -s 的目录项，名称可能带空格）：整行就是名称
+        entry["name"] = text.replace("\x01", " ")
         entry["size"] = 0
-        entry["date"] = rest.strip()
-        return entry
-    entry["date"] = date.strip()
+        entry["date"] = ""
+    else:
+        entry["date"] = date.strip()
+    entry["directory"] = entry["name"].endswith("/")
     return entry
 
 
@@ -625,6 +703,7 @@ class CarveraDeviceSim:
         config = config or {}
         self.sn = str(config.get("sn", "A1SSIM0001"))
         self.version = str(config.get("version", "0.0.13.0.0.9"))
+        self.ftype = str(config.get("ftype") or "nc")
         self.model = str(config.get("model", "A1S"))
         self.factory_code = int(config.get("factory_code", 4))
         self.probe_address = int(config.get("probe_address", 1085))
@@ -655,6 +734,8 @@ class CarveraDeviceSim:
         )
         files = config.get("files") or {"/sd/gcodes/demo.nc": "G21\nG1 X10 F3000\n", "/sd/config.txt": default_config_txt}
         self.files: dict[str, bytes] = {str(path): str(content).encode() for path, content in files.items()}
+        # mkdir 显式建过的目录（不带末尾 /）：里面还没有文件时真机 ls 也列得出来，文件路径隐含不出来，单独记
+        self.dirs: set[str] = set()
         self.wifi_list = str(config.get("wifi_list", "MakeraOffice_2L,1,-38,0\nOUCK,1,-70,0\nMakerA_Test,1,-52,0"))
         # 电脑侧扫描（host_wifi_ap_info 仿真）时机器自身热点的信号强度；设备自己的 wlan -e 扫不到自己
         self.self_ap_rssi = int(config.get("self_ap_rssi", -42))
@@ -887,7 +968,14 @@ class CarveraDeviceSim:
         if head == "sn-get":
             return f"sn = {self.sn}"
         if head == "ftype":
-            return "ftype = lz"
+            return f"ftype = {self.ftype}"
+        if head == "md5sum":
+            target = unescape_arg(argument)
+            if not target:
+                return "Error: md5sum requires a file path"
+            if target not in self.files:
+                return f"Error: file not found [{target}]"
+            return f"{hashlib.md5(self.files[target]).hexdigest()} {target}"
         if head == "sys-time":
             uptime = int(time.time() - self.started_at)
             return f"sys-time-data = 2026/04/09 16:20,{uptime},{int(uptime / 2)}"
@@ -922,6 +1010,7 @@ class CarveraDeviceSim:
             label = labels[head]
             return [f"check_{label} beginning......", f"check_{label} end."]
         if head == "play":
+            target_path = unescape_arg(argument)
             if self.state in {"Run", "Pause"}:
                 return "Currently printing, abort print first"
             if not self.homed:
@@ -929,10 +1018,10 @@ class CarveraDeviceSim:
                 self.state = "Alarm"
                 self.halt_reason = 15
                 return "ERROR:Machine has not been homed,Please home first!"
-            if argument not in self.files:
+            if target_path not in self.files:
                 return "Error:open file failed[P0]"
             self.state = "Run"
-            self.playing_file = argument
+            self.playing_file = target_path
             self.spindle_rpm = 10000.0
             self.progress = {"line": 0, "percent": 0, "remaining_s": 600}
             return ""  # 新一代固件 play 成功时不应答（A1S 镜像里没有 Playing %s 字符串）
@@ -1078,6 +1167,10 @@ class CarveraDeviceSim:
             old_tool = self.tool_number
             if new_tool == old_tool:
                 return "ok"  # 目标刀号就是当前刀号：固件什么都不排，不会再有 Done ATC
+            if not self.homed:
+                self.state = "Alarm"
+                self.halt_reason = 15
+                return "ERROR:Machine has not been homed,Please home first!"
             self.tool_number = new_tool
             if old_tool < 0:
                 marker = f"Start picking new tool: T{new_tool}"
@@ -1089,10 +1182,18 @@ class CarveraDeviceSim:
             return [marker, "ok"]
         if head == "M491":
             # Calibrate：入队 ATC 脚本后立即回 ok，结束再异步推 Done ATC
+            if not self.homed:
+                self.state = "Alarm"
+                self.halt_reason = 15
+                return "ERROR:Machine has not been homed,Please home first!"
             self._schedule_text("Done ATC")
             return "ok"
         if head == "M495" or head.startswith("M495."):
             # 探针/调平/扫描（M495.3、M495 X…）：入队 ATC 脚本后回起始提示行 + ok，结束再异步推 Done ATC
+            if not self.homed:
+                self.state = "Alarm"
+                self.halt_reason = 15
+                return "ERROR:Machine has not been homed,Please home first!"
             self._schedule_text("Done ATC")
             if head == "M495.3":
                 return "ok"
@@ -1345,9 +1446,11 @@ class CarveraDeviceSim:
 
         -s 附大小与日期；目录不存在回 0x85（无 SD 卡的固件也是这条应答，且约 1.5 秒后才回）。
         """
-        argument = command.strip().partition(" ")[2].strip()
-        detailed = argument.startswith("-s")
-        path = (argument[2:].strip() if detailed else argument) or "/sd"
+        raw_args = command.strip().partition(" ")[2].strip()
+        tokens = [item for item in raw_args.split(" ") if item]
+        flags = {item for item in tokens if item.startswith("-")}
+        detailed = "-s" in flags
+        path = unescape_arg(" ".join(item for item in tokens if not item.startswith("-"))) or "/sd"
         prefix = path.rstrip("/") + "/"
         subdirs: set[str] = set()
         files: list[tuple[str, int]] = []
@@ -1359,7 +1462,10 @@ class CarveraDeviceSim:
                 subdirs.add(rest.split("/", 1)[0])
                 continue
             files.append((rest, len(content)))
+        subdirs.update(item[len(prefix):] for item in self.dirs if item.startswith(prefix) and "/" not in item[len(prefix):])
         if not subdirs and not files:
+            if path.rstrip("/") in self.dirs:
+                return self._finish()  # 显式建过的空目录：只有结束帧（协议层按空目录处理）
             return self._load_error("Could not open directory!")
         lines = [self._ls_line(f"{name}/", 0, detailed) for name in sorted(subdirs)]
         lines += [self._ls_line(name, size, detailed) for name, size in files]
@@ -1380,23 +1486,30 @@ class CarveraDeviceSim:
         与固件一致：成功回 0x84 ``ok``（mv/mkdir 随后用 0x90 回显说明）；失败回 0x85 ``ok``，
         真正的原因走 0x90——rm 在 0x85 之前打印，mv/mkdir 在之后打印。
         """
-        arguments = command.strip().split(" ", 1)[1].split() if " " in command.strip() else []
+        rest = command.strip().partition(" ")[2].strip()
+        clean = " ".join(item for item in rest.split(" ") if item and item != "-e")
+        first, remainder = shift_param(clean)
         if head == "mkdir":
-            target = arguments[0] if arguments else ""
-            # 目录由文件路径隐含，创建即成功
+            target = first
+            # 目录由文件路径隐含，创建即成功；记下来是为了空目录也能被 ls 列出
+            if target:
+                self.dirs.add(target.rstrip("/"))
             return self._finish() + self._text_response(f"created directory {target}\r\n")
-        if head == "rm" and arguments:
-            target = arguments[0]
+        if head == "rm" and clean:
+            target = first
             prefix = target.rstrip("/") + "/"
             matched = [path for path in self.files if path == target or path.startswith(prefix)]
-            if not matched:
+            empty_dirs = [path for path in self.dirs if path == target.rstrip("/") or path.startswith(prefix)]
+            if not matched and not empty_dirs:
                 return self._text_response(f"Could not delete {target} \r\n") + self._load_error("ok\r\n")
             for path in matched:
                 del self.files[path]
                 self.md5_store.pop(path, None)
+            self.dirs.difference_update(empty_dirs)
             return self._finish()
-        if head == "mv" and len(arguments) >= 2:
-            src, dst = arguments[0], arguments[1]
+        dst, _ = shift_param(remainder.strip())
+        if head == "mv" and first and dst:
+            src, dst = first, dst
             if src not in self.files:
                 return self._load_error("ok\r\n") + self._text_response(f"Could not rename {src} to {dst}\r\n")
             self.files[dst] = self.files.pop(src)
@@ -1412,7 +1525,7 @@ class CarveraDeviceSim:
         arguments = command.strip().split()[1:]
         send_eof = "-e" in arguments
         disconnect = "-d" in arguments
-        words = [item for item in arguments if not item.startswith("-")]
+        words = [unescape_arg(item) for item in arguments if not item.startswith("-")]
         ssid = words[0] if words else ""
         if not disconnect and ssid:
             prompt = [] if send_eof else self._text_response(f"Connecting to wifi: {ssid}...\n")
@@ -1444,7 +1557,7 @@ class CarveraDeviceSim:
 
     def _start_download(self, command: str) -> list[CarveraFrame]:
         """开始下载：文件存在则进入下载态并先回 0xB1（文件 MD5），否则回 0xB5 并用 0x90 说明原因。"""
-        path = command.strip().partition(" ")[2].strip()
+        path = unescape_arg(command.strip().partition(" ")[2].strip())
         if path not in self.files:
             self._download = None
             return [self._can()] + self._text_response(f"Error: failed to open file [{path[:30]}]!\r\n")
@@ -1457,7 +1570,7 @@ class CarveraDeviceSim:
 
     def _start_upload(self, command: str) -> list[CarveraFrame]:
         """开始上传：进入上传态等待上位机的 0xB1（MD5），固件此时不发任何帧（不发 0xB0）。"""
-        path = command.strip().partition(" ")[2].strip()
+        path = unescape_arg(command.strip().partition(" ")[2].strip())
         self._upload = {"path": path, "stage": "md5", "total": 0, "seq": 1, "data": bytearray()}
         return []
 

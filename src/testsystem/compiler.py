@@ -369,6 +369,41 @@ def _validate_transfer(action: dict[str, Any], path: str, errors: list[str], pro
                 _can_id(action[key], f"{path}.{key}（{label}）", errors)
 
 
+#: 收尾清理里禁止放的交互弹窗动作类型：清理在中止/终止/重测/失败路径自动执行，放弹窗会把收尾卡死
+CLEANUP_FORBIDDEN_TYPES = frozenset({"confirm", "input", "camera_view"})
+
+
+def _validate_cleanup_actions(
+    step: dict[str, Any],
+    path: str,
+    errors: list[str],
+    comm_configs: dict[str, dict[str, Any]] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
+) -> None:
+    """校验测试项可选的收尾清理动作 cleanup_actions（非空数组、最多 20 条、禁交互弹窗）。"""
+    value = step.get("cleanup_actions")
+    if value is None:
+        return
+    if not isinstance(value, list):
+        errors.append(f"{path}.cleanup_actions 必须是动作数组")
+        return
+    if not value:
+        step.pop("cleanup_actions", None)
+        return
+    if len(value) > 20:
+        errors.append(f"{path}.cleanup_actions 最多 20 个动作")
+    for action_index, action in enumerate(value):
+        action_path = f"{path}.cleanup_actions[{action_index}]"
+        _validate_action(
+            action, action_path, errors,
+            step.get("protocol"), step.get("comm"), comm_configs, firmware_resolver,
+        )
+        if isinstance(action, dict) and action.get("type") in CLEANUP_FORBIDDEN_TYPES:
+            errors.append(
+                f"{action_path} 收尾清理不支持 {action.get('type')} 交互弹窗动作（终止/重测/失败自动执行时不能等人点弹窗）"
+            )
+
+
 def _validate_action(
     action: Any,
     path: str,
@@ -773,6 +808,7 @@ def compile_script(
                 action, f"{path}.actions[{action_index}]", errors,
                 step.get("protocol"), step.get("comm"), comm_configs, firmware_resolver,
             )
+        _validate_cleanup_actions(step, path, errors, comm_configs, firmware_resolver)
 
     if errors:
         raise ScriptValidationError(errors)

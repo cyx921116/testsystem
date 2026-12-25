@@ -110,11 +110,51 @@ def test_usb_io_writes_and_reads(fake_usb) -> None:
 def test_usb_io_reconnects_after_device_error(fake_usb) -> None:
     first = fake_usb()
     io = _CarveraUsbIO({"transport": "usb"})
+    io.RECONNECT_DELAYS = (0.001,)
     # 设备被重置：第一次写报错，重连会重新 find 到新设备
     first.interface.out.write_error = usb.core.USBError("device disconnected")
     second = fake_usb()
     io.write(b"\x86\x68x")
     assert second.interface.out.written == [b"\x86\x68x"]
+
+
+def test_usb_io_recovers_from_cleared_endpoints_without_attribute_error(fake_usb, monkeypatch: pytest.MonkeyPatch) -> None:
+    """重连失败后 _ep_out/_ep_in 已被清空：不抛 NoneType AttributeError，设备回来后可再连上。"""
+    first = fake_usb()
+    io = _CarveraUsbIO({"transport": "usb"})
+    second = fake_usb()
+    io.RECONNECT_DELAYS = (0.001, 0.001)
+
+    present = False
+    monkeypatch.setattr("usb.core.find", lambda **kwargs: second if present else None)
+
+    with pytest.raises(ProtocolError, match="自动重连失败"):
+        io._reconnect(usb.core.USBError("device disconnected"))
+    assert io._ep_out is None and io._ep_in is None
+
+    with pytest.raises(ProtocolError, match="自动重连失败"):
+        io.write(b"still-gone")
+
+    present = True
+    io.write(b"back-online")
+    assert second.interface.out.written == [b"back-online"]
+    assert first.disposed is True
+
+    io._ep_in = None
+    present = True
+    assert io.read(0.01) == b""
+
+
+def test_usb_io_wraps_persistent_io_failure_in_protocol_error(fake_usb) -> None:
+    first = fake_usb()
+    io = _CarveraUsbIO({"transport": "usb"})
+    io.RECONNECT_DELAYS = (0.001,)
+    first.interface.out.write_error = usb.core.USBError("device disconnected")
+    second = fake_usb()
+    second.interface.out.write_error = usb.core.USBError("still busy")
+
+    with pytest.raises(ProtocolError, match="USB 重连后发送仍失败"):
+        io.write(b"payload")
 
 
 def test_usb_io_reports_missing_device(fake_usb) -> None:

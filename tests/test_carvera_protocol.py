@@ -161,6 +161,22 @@ def test_parse_list_wifi_and_broadcast_entries() -> None:
     assert parse_udp_broadcast("bad,payload") is None
 
 
+def test_parse_list_entry_keeps_names_with_spaces() -> None:
+    """收集层把名称里的 0x01 还原成空格后才解析：名称按行尾的「大小 日期」切，带空格的名字不截断。"""
+    entry = parse_list_entry("Y-0-280 (Min-210) - 副本.NC 283 20261223141020")
+    assert (entry["name"], entry["size"], entry["date"], entry["directory"]) == (
+        "Y-0-280 (Min-210) - 副本.NC", 283, "20261223141020", False,
+    )
+    folder = parse_list_entry("my jobs/ 0 20260101120000")
+    assert folder["name"] == "my jobs/" and folder["directory"] is True and folder["size"] == 0
+    # 名称本身以数字结尾不会被当成大小；带分隔符的日期照旧
+    assert parse_list_entry("X-0-280 12 20260101120000")["name"] == "X-0-280"
+    dashed = parse_list_entry("my job.nc 10240 2026-04-01 13:57")
+    assert (dashed["name"], dashed["size"], dashed["date"]) == ("my job.nc", 10240, "2026-04-01 13:57")
+    # 不带 -s 的目录项只有名称（名称里的空格不是分隔符）
+    assert parse_list_entry("my jobs/") == {"name": "my jobs/", "raw": "my jobs/", "directory": True, "size": 0, "date": ""}
+
+
 # ---------- 协议驱动（内置仿真传输） ----------
 
 

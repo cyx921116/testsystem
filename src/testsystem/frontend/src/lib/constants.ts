@@ -381,7 +381,8 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "start_timeout_ms", label: "启动进 Run 最长等待 ms（默认 10000）", number: true },
     { key: "poll_ms", label: "内部状态轮询间隔 ms（默认 1500）", number: true },
     { key: "sample_every_ms", label: "进度快照记录间隔 ms（默认 20000）", number: true },
-    { key: "stop_at_end", label: "观测结束自动停机并退出 check_led", bool: true, boolDefault: true },
+    { key: "stop_at_end", label: "观测结束自动停机", bool: true, boolDefault: true },
+    { key: "exit_check_led", label: "观测结束立即退出 check_led 自检（否=人工判定后再关）", bool: true, boolDefault: true },
     { key: "stop_timeout_ms", label: "停机后等待 Idle 超时 ms（默认 45000）", number: true },
   ],
   set_machine_name: [

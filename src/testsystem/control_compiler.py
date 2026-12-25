@@ -27,6 +27,7 @@ from .compiler import (
     _number,
     _validate_action,
     _validate_comm,
+    _validate_cleanup_actions,
     _validate_diagnostic_params,
 )
 
@@ -128,6 +129,7 @@ def _sequence(
                     action, f"{node_path}.actions[{action_index}]", errors,
                     node.get("protocol"), node.get("comm"), comm_configs, firmware_resolver,
                 )
+            _validate_cleanup_actions(node, node_path, errors, comm_configs, firmware_resolver)
             node.setdefault("timeout_ms", 5000)
             node.setdefault("retries", 0)
             if node.get("comm") == "":

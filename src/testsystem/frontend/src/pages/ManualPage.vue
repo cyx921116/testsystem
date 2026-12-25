@@ -12,7 +12,9 @@ import { downloadText, fileTimestamp, formatTime } from "../lib/format";
 import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
 import { toast } from "../stores/toast";
+import type { OfflineSnapshot } from "../lib/cncModel/offline";
 import CameraLiveView from "../components/CameraLiveView.vue";
+import DeviceFileManager from "../components/DeviceFileManager.vue";
 const CncModel = defineAsyncComponent(() => import("../components/CncModel3D.vue"));
 import {
   baudrate, baudrates, bootstrap, canConnect, connect, connectSimulator, connection, connectionLabel, connected, connecting,
@@ -42,12 +44,20 @@ const PREFS_KEY = "pilot.manual.viewPrefs";
 const f3 = (value: number) => (Math.abs(value) < 5e-4 ? 0 : value).toFixed(3);
 const num = (value: unknown) => { const n = Number(value); return Number.isFinite(n) ? n : 0; };
 
-// ---------- 坐标：机床 G53 / 工件 G54 ----------
+// ---------- 坐标：机床 G53 / 工件 G54（未连接时跟随 3D 模型的离线预览） ----------
+const offlineSnap = ref<OfflineSnapshot | null>(null);
+const useOffline = computed(() => !connected.value && !!offlineSnap.value);
 const mpos = computed<[number, number, number, number]>(() => {
+  const o = offlineSnap.value;
+  if (!connected.value && o) return o.mpos;
   const m = status.value?.mpos;
   return [num(m?.[0]), num(m?.[1]), num(m?.[2]), num(m?.[3])];
 });
-const wpos = computed<number[] | null>(() => (Array.isArray(status.value?.wpos) ? (status.value.wpos as unknown[]).map(num) : null));
+const wpos = computed<number[] | null>(() => {
+  const o = offlineSnap.value;
+  if (!connected.value && o) return o.wpos;
+  return Array.isArray(status.value?.wpos) ? (status.value.wpos as unknown[]).map(num) : null;
+});
 const droFrame = ref<"m" | "w">((localStorage.getItem("pilot.manual.droFrame") === "w" ? "w" : "m"));
 function setDroFrame(frame: "m" | "w") {
   droFrame.value = frame;
@@ -90,10 +100,14 @@ const stateClass = computed(() => {
   if (/idle/i.test(s)) return "s-idle";
   return "s-move";
 });
-const toolNumber = computed(() => num(status.value?.tool?.number ?? -1));
+const toolNumber = computed(() => {
+  const o = offlineSnap.value;
+  if (useOffline.value && o) return o.tool;
+  return num(status.value?.tool?.number ?? -1);
+});
 const toolText = computed(() => {
   const n = toolNumber.value;
-  if (!status.value) return "—";
+  if (!status.value && !useOffline.value) return "—";
   if (n === 8888) return "激光 T8888";
   if (n === 9999) return "探针 T9999";
   return n > 0 ? `T${n}` : "空刀";
@@ -104,7 +118,11 @@ const feedText = computed(() => {
   const rate = f.target ?? f.current ?? 0;
   return `${Math.round(num(rate))} · ${Math.round(num(f.override ?? 100))}%`;
 });
-const rpmText = computed(() => (status.value?.spindle ? String(Math.round(num(status.value.spindle.current))) : "—"));
+const rpmText = computed(() => {
+  const o = offlineSnap.value;
+  if (useOffline.value && o) return String(Math.round(o.rpm));
+  return status.value?.spindle ? String(Math.round(num(status.value.spindle.current))) : "—";
+});
 const tempText = computed(() => {
   const s = status.value?.spindle;
   if (!s || (s.temp == null && s.cabinet_temp == null)) return "— / —";
@@ -304,6 +322,15 @@ const groups = computed(() => {
   if (!kw) return manualOpGroups.filter((group) => group.title === activeTab.value).map((group) => ({ title: group.title, ops: rowsOf(group.ops) }));
   return manualOpGroups.map((group) => ({ title: group.title, ops: rowsOf(group.ops) })).filter((group) => group.ops.length);
 });
+
+// ---------- 「文件」标签顶部的设备文件管理：浏览目录 / 新建文件夹 / 上传（组件常驻，切标签不丢上传任务） ----------
+const fileManagerActive = computed(() => activeTab.value === "文件管理" && !filter.value.trim());
+/** 文件管理里点选的文件：路径回填到下方下载 / 删除 / 重命名指令卡（只回填，执行仍由各自指令卡触发） */
+function onFileSelect(path: string) {
+  paramsOf("download_file").path = path;
+  paramsOf("remove").path = path;
+  paramsOf("rename").src = path;
+}
 function specsOf(op: string): CarveraParamSpec[] {
   return carveraParamSpecs[op] || [];
 }
@@ -387,7 +414,19 @@ async function execute(op: string, params?: Record<string, any>, opts: { quiet?:
   const finalParams = params ?? collectParams(op);
   const key = opts.key || op;
   if (!opts.quiet) results[key] = { text: "执行中…", kind: "pending" };
+  // 探针配对期间模型里探针快闪绿灯，成功后慢闪 5 下（设备不回读这个状态，按指令起止来）
+  if (op === "probe_pair") probePairing.value = true;
   const outcome = await executeOp(op, finalParams);
+  if (op === "probe_pair") {
+    probePairing.value = false;
+    if (outcome.ok) modelRef.value?.probePaired();
+  }
+  // 无线探针激光指示：设备不回读，指令成功后在模型里亮 20 秒
+  if (op === "probe_laser_on" && outcome.ok) {
+    probeLaserOn.value = true;
+    window.clearTimeout(probeLaserTimer);
+    probeLaserTimer = window.setTimeout(() => { probeLaserOn.value = false; }, 20000);
+  }
   if (outcome.ok) {
     const text = opts.quiet ? "ok" : (resultFormatters[op] || formatResult)(outcome.result);
     if (!opts.quiet) results[key] = { text, kind: "ok" };
@@ -473,10 +512,29 @@ function formatSendResult(result: any): string {
   return formatResult(result);
 }
 
+/** 未连接设备时终端是离线预览：文本 G 代码只在 3D 模型里走（? 查询、$H 回零、M3 S12000、M6 T5 换刀…），不下发设备。
+ *  返回是否受理。 */
+function runOffline(data: string): boolean {
+  demoOn.value = false;   // 终端里发离线指令：演示刀路让位给实际 G 代码
+  const reply = modelRef.value?.runOffline?.(data) ?? null;
+  termPush("in", data);
+  termHist.push(data); termIdx = termHist.length;
+  if (reply === null) {
+    termPush("err", "3D 模型还没就绪：离线预览要等机床模型加载完（或当前环境不支持 WebGL）");
+    return false;
+  }
+  // 空串表示已受理进异步队列（运动/换刀完成或失败后经 term 事件回执），不是错误
+  if (reply) termPush(/^(?:error|报警)/m.test(reply) ? "err" : "rx", reply);
+  return true;
+}
+
 async function sendCommand() {
   const data = sendText.value.trim();
   if (!connected.value) {
-    toast("设备未连接：请先连接设备", "error");
+    if (!data) return;
+    if (sendMode.value !== "text") { termPush("err", "离线预览只支持文本指令：连接设备后才能直发 HEX 帧"); return; }
+    sendText.value = "";
+    runOffline(data);
     return;
   }
   if (!data || sendBusy.value) return;
@@ -499,6 +557,15 @@ async function sendCommand() {
   termPush("err", message);
   appendLog(`下发指令失败：${message}`, "error");
   toast(`下发失败：${message}`, "error");
+}
+
+/** 粘贴多行程序：未连接时整段交给离线预览；连接设备时保持原样（整段文本作为一条指令下发） */
+function onTermPaste(event: ClipboardEvent) {
+  if (connected.value) return;
+  const text = event.clipboardData?.getData("text") ?? "";
+  if (!/\r?\n/.test(text.trim())) return;
+  event.preventDefault();
+  runOffline(text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).join("\n"));
 }
 
 function sendChip(command: string) {
@@ -620,8 +687,11 @@ function setView(name: string) {
 const viewProp = computed(() => `${viewName.value}#${viewTick.value}`);
 
 // ---------- 3D：回正 / 演示刀路 / 取景时避开的工具条与图例 ----------
-const modelRef = ref<{ reset: () => void } | null>(null);
-/** 演示刀路：只在模型里走一段示例刀路（不下发设备）；机器在动或发了任何指令就自动退出 */
+interface ModelApi { reset: () => void; runOffline: (text: string) => string | null; probePaired: () => void }
+const modelRef = ref<ModelApi | null>(null);
+const modelReady = ref(false);
+/** 演示刀路：在模型里走一遍完整联动（台面进出 ↔ TOOLLOCKER 刀盒盖开合 → ATC 取放刀 + 对刀器 → 切样件画刀路 →
+ *  取放无线探针点台面），不下发设备，未连接也能看；机器在动或发了任何指令就自动退出 */
 const demoOn = ref(false);
 const machineBusy = computed(() => /run|hold|jog|home/i.test(stateText.value) || !!jogBusy.value);
 watch(machineBusy, (busy) => { if (busy) demoOn.value = false; });
@@ -638,9 +708,35 @@ function measurePads() {
 
 /** 摄像头走设备 WiFi 通道：TCP 连接时直接用连接的 IP，否则用「设备 IP」输入框 */
 const cameraHost = computed(() => (connection.value.transport === "tcp" && connection.value.host ? connection.value.host : wifiHost.value.trim()));
+/** 机载摄像头小窗：双击画面放大到视图区正中的大画面（不跳页、不改布局），再双击 / Esc / 点遮罩还原成小窗 */
+const pipBig = ref(false);
+function togglePipBig() { if (cameraHost.value) pipBig.value = !pipBig.value; }
+function onPipKey(event: KeyboardEvent) { if (event.key === "Escape" && pipBig.value) pipBig.value = false; }
+watch(pipBig, (big) => { if (big) window.addEventListener("keydown", onPipKey); else window.removeEventListener("keydown", onPipKey); });
+watch(() => prefs.camera, (on) => { if (!on) pipBig.value = false; });
 const laserOn = computed(() => !!status.value?.laser?.on);
 const fanOn = computed(() => (diag.value?.fan?.on == null ? null : !!diag.value.fan.on));
 const lightOn = computed(() => (diag.value?.misc?.light == null ? null : !!diag.value.misc.light));
+
+// ---------- 3D 模型联动：各开关取上面同一套回读（设备没回读的沿用本地记录），模型里哪个亮着就带标注 ----------
+const linkState = (key: string): boolean => { const t = TOGGLES.find((x) => x.key === key); return t ? toggleState(t) : false; };
+const spindleOn = computed(() => (diag.value?.spindle?.on == null ? null : !!diag.value.spindle.on));
+const beepOn = computed(() => !!diag.value?.misc?.beep);
+const laserModeOn = computed(() => !!status.value?.laser?.mode || toolNumber.value === 8888);
+const laserTestOn = computed(() => !!status.value?.laser?.test);
+/** 状态灯按键的颜色跟随机器状态 */
+const modelState = computed(() => {
+  const s = stateText.value;
+  return /alarm|error|halt/i.test(s) ? "alarm" : /hold/i.test(s) ? "hold" : /home/i.test(s) ? "home" : /run|jog/i.test(s) ? "run" : "idle";
+});
+/** 罩门（模拟）：只在模型里开合蛤式罩门，不下发设备（实机的罩门是手动开的） */
+const doorSim = ref(false);
+/** 探针配对 / 激光指示：设备不回读这两个状态，按指令起止在模型里示意 */
+const probePairing = ref(false);
+const probeLaserOn = ref(false);
+let probeLaserTimer = 0;
+function onModelTerm(text: string, kind: string) { termPush(kind || "rx", text); }
+function onModelLog(text: string, kind: "ok" | "error" | "info") { appendLog(text, kind === "error" ? "error" : "ok"); }
 
 const VIEW_LABEL: Record<string, string> = { iso: "等轴测", front: "前", top: "俯", left: "左" };
 const QUICK_COMMANDS = ["?", "$H", "M3 S12000", "M5", "G92 X0 Y0 Z0", "G0 Z5", "G53 G0 X-150 Y-100 Z-10", "M999"];
@@ -657,6 +753,8 @@ onMounted(() => {
 });
 onUnmounted(() => {
   window.clearTimeout(sendPreviewTimer);
+  window.clearTimeout(probeLaserTimer);
+  window.removeEventListener("keydown", onPipKey);
   padObserver?.disconnect();
   onStopHold();
 });
@@ -771,6 +869,11 @@ onUnmounted(() => {
             :rpm="num(status?.spindle?.current)" :tool="toolNumber" :laser="laserOn" :light="lightOn" :fan="fanOn"
             :shell="prefs.shell" :axes="prefs.axes" :trail="prefs.trail" :follow="prefs.follow" :connected="connected"
             :view="viewProp" :clear-seq="clearSeq" :demo="demoOn" :pad-top="padTop" :pad-bottom="padBottom"
+            :spindle-on="spindleOn" :air="linkState('air')" :vacuum="linkState('vacuum')" :ext-out="linkState('extOut')"
+            :machine-fan="linkState('fan')" :beep="beepOn" :tool-sensor-power="linkState('toolSensor')"
+            :probe-charge="linkState('wpChange')" :timelapse="linkState('timelapse')" :laser-mode="laserModeOn" :laser-test="laserTestOn"
+            :probe-pairing="probePairing" :probe-laser="probeLaserOn" :state-name="modelState" :door="doorSim"
+            @term="onModelTerm" @log="onModelLog" @offline="offlineSnap = $event" @demo-end="demoOn = false" @ready="modelReady = $event"
           />
           <div ref="vtEl" class="mk-vt">
             <div>
@@ -789,7 +892,8 @@ onUnmounted(() => {
               <button type="button" class="mk-tg" :class="{ on: prefs.follow }" title="刀尖快出画面时镜头才跟着挪；关掉即回到默认视角" @click="prefs.follow = !prefs.follow">跟随刀尖</button>
               <button type="button" class="mk-tg" :class="{ on: prefs.camera }" @click="prefs.camera = !prefs.camera">摄像头</button>
               <button type="button" class="mk-tg act" title="回到默认视角，模型放回画面中央（双击画面同样回正）" @click="modelRef?.reset()">⟲ 回正</button>
-              <button type="button" class="mk-tg act" :class="{ on: demoOn }" :disabled="!connected || machineBusy" title="只在 3D 模型里走一段示例刀路（不下发设备）：看刀具联动与刀路的画法" @click="demoOn = !demoOn">▶ 演示刀路</button>
+              <button type="button" class="mk-tg act" :class="{ on: demoOn }" :disabled="machineBusy" title="只在 3D 模型里走完整联动演示（不下发设备，未连接也能看）：台面进出开合刀盒盖 → 取刀 T5 并对刀 → 合盖切样件画刀路 → 放回 → 取无线探针点台面 → 放回" @click="demoOn = !demoOn">▶ 演示刀路</button>
+              <button type="button" class="mk-tg act" :class="{ on: doorSim }" title="罩门（模拟）：只在 3D 模型里开合蛤式罩门，不下发设备（实机的罩门是手动开的）" @click="doorSim = !doorSim">罩门（模拟）</button>
               <!-- 演示提示跟在按钮后面随工具条换行：不飘在画面上挡模型，也不会压到坐标读数 -->
               <span v-if="demoOn" class="mk-demo">只在模型里走，不下发设备 · 发任何点动或指令即退出</span>
             </div>
@@ -877,10 +981,13 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- 机载摄像头小窗 -->
-          <div v-if="prefs.camera" class="mk-pip">
-            <div class="mk-pip-bar"><span>机载摄像头</span><span class="sp" /><button type="button" title="关闭画面" @click="prefs.camera = false">✕</button></div>
-            <CameraLiveView v-if="cameraHost" :host="cameraHost" />
+          <!-- 机载摄像头小窗：双击画面放大到视图区正中的大画面，再双击 / Esc / 点遮罩还原 -->
+          <div v-if="pipBig" class="mk-pip-mask" @click="pipBig = false" />
+          <div v-if="prefs.camera" class="mk-pip" :class="{ big: pipBig }">
+            <div class="mk-pip-bar"><span>机载摄像头{{ pipBig ? " · 双击画面还原" : "" }}</span><span class="sp" /><button type="button" title="关闭画面" @click="prefs.camera = false">✕</button></div>
+            <div v-if="cameraHost" class="mk-pip-live" :title="pipBig ? '双击还原小窗' : '双击放大画面'" @dblclick="togglePipBig">
+              <CameraLiveView :host="cameraHost" />
+            </div>
             <div v-else class="mk-pip-form">
               <input v-model="wifiHost" class="mk-ctl" list="camera-wifi-devices" placeholder="设备 IP（摄像头走 WiFi）" spellcheck="false" aria-label="摄像头设备 IP">
               <button type="button" class="btn btn-secondary btn-small" :disabled="scanning" @click="scanDevices">{{ scanning ? "扫描中…" : "扫描" }}</button>
@@ -899,6 +1006,7 @@ onUnmounted(() => {
           <input v-model="filter" class="mk-filter" placeholder="搜索指令：主轴 / spindle …" spellcheck="false" aria-label="搜索指令">
           <p v-if="!connected" class="mk-lock">未连接设备：指令不可执行，请先连接。</p>
           <div class="mk-opanes" :class="{ locked: !connected }">
+            <DeviceFileManager v-show="fileManagerActive" :active="fileManagerActive" @log="appendLog" @select="onFileSelect" />
             <section v-for="group in groups" :key="group.title" class="mk-group">
               <h3 v-if="filter.trim()">{{ group.title }}</h3>
               <template v-for="op in group.ops" :key="op">
@@ -969,17 +1077,17 @@ onUnmounted(() => {
               <span class="hint">↑↓ 历史</span>
             </div>
             <div ref="termBox" class="mk-thist" aria-live="polite">
-              <div v-if="!termLines.length" class="tl info">{{ sendMode === 'text' ? '示例：? · M3 S12000 · G92 X0 Y0 Z0 · G53 G0 X-150 Y-100 Z-10（按固件收包格式自动组帧）' : '粘贴完整帧 HEX，如：86 68 00 0B A2 4D 33 20 53 31 30 30 30 66 C0 55 AA' }}</div>
+              <div v-if="!termLines.length" class="tl info">{{ sendMode === 'text' ? (connected ? '示例：? · M3 S12000 · G92 X0 Y0 Z0 · G53 G0 X-150 Y-100 Z-10（按固件收包格式自动组帧）' : '未连接设备：终端是离线预览，G 代码只在 3D 模型里走、不会下发设备 —— ? 查询状态 · $H 回零 · M3 S12000 开主轴 · G0 X-50 Y-50 · G38.2 Z-10 探针 · M6 T5 换刀') : '粘贴完整帧 HEX，如：86 68 00 0B A2 4D 33 20 53 31 30 30 30 66 C0 55 AA' }}</div>
               <div v-for="(line, index) in termLines" :key="index" class="tl" :class="line.kind">{{ line.text }}</div>
             </div>
             <form class="mk-tin" @submit.prevent="sendCommand">
               <span>❯</span>
-              <input v-model="sendText" :placeholder="sendMode === 'text' ? 'G1 X-50 Y-20 F600' : '86 68 … 55 AA'" autocomplete="off" spellcheck="false" aria-label="指令输入" @keydown="onTermKey">
-              <button type="submit" class="btn btn-primary btn-small" :disabled="!connected || sendBusy || !sendText.trim()">{{ sendBusy ? "下发中…" : "发送" }}</button>
+              <input v-model="sendText" :placeholder="sendMode === 'text' ? 'G1 X-50 Y-20 F600' : '86 68 … 55 AA'" autocomplete="off" spellcheck="false" aria-label="指令输入" @keydown="onTermKey" @paste="onTermPaste">
+              <button type="submit" class="btn btn-primary btn-small" :disabled="sendBusy || !sendText.trim() || (!connected && sendMode !== 'text')">{{ sendBusy ? '下发中…' : (connected ? '发送' : '预览') }}</button>
             </form>
             <div v-if="sendPreview.kind" class="mk-preview" :class="sendPreview.kind">{{ sendPreview.text }}</div>
             <div class="mk-chips">
-              <button v-for="c in QUICK_COMMANDS" :key="c" type="button" :disabled="!connected" @click="sendChip(c)">{{ c }}</button>
+              <button v-for="c in QUICK_COMMANDS" :key="c" type="button" :disabled="!connected && !modelReady" @click="sendChip(c)">{{ c }}</button>
             </div>
           </section>
           <section class="mk-panel" aria-label="执行日志">
@@ -1119,8 +1227,19 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-pip-bar { display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 6px 0 8px; flex: none; background: rgba(11, 12, 15, .8); color: var(--text-2); font-size: 10.5px; letter-spacing: .04em; }
 .mk-pip-bar button { width: 20px; height: 18px; border-radius: 4px; color: var(--text-3); font-size: 11px; }
 .mk-pip-bar button:hover { background: var(--surface-3); color: var(--text); }
-.mk-pip > :deep(*) { flex: 1; min-height: 0; }
-.mk-pip-form { display: flex; gap: 6px; align-items: center; padding: 10px; }
+/* 只有画面区吃满剩余高度：标题条 / 地址表单保持自身高度（以前 `.mk-pip > *` 通配把标题条也拉成一半高） */
+.mk-pip > .mk-pip-live, .mk-pip > :deep(.camera-stage) { flex: 1; min-height: 0; }
+.mk-pip-live { display: flex; min-height: 0; cursor: zoom-in; user-select: none; }
+.mk-pip-live > :deep(*) { flex: 1; min-height: 0; }
+.mk-pip.big { left: 50%; top: 50%; right: auto; bottom: auto; transform: translate(-50%, -50%); width: min(94%, 1080px); height: min(88%, 680px); z-index: 5; border-color: rgba(88, 181, 232, .75); box-shadow: 0 18px 60px rgba(0, 0, 0, .7); cursor: default; }
+.mk-pip.big .mk-pip-bar { height: 28px; font-size: 12px; padding: 0 8px 0 11px; }
+.mk-pip.big .mk-pip-bar button { width: 26px; height: 22px; font-size: 13px; }
+.mk-pip.big .mk-pip-live { cursor: zoom-out; }
+.mk-pip.big :deep(.camera-stage) { min-height: 0; border-radius: 0; }
+.mk-pip.big :deep(.camera-frame) { width: 100%; height: 100%; max-height: none; object-fit: contain; }
+.mk-pip.big :deep(.camera-blank) { height: 100%; }
+.mk-pip-mask { position: absolute; inset: 0; z-index: 4; background: rgba(5, 7, 10, .62); backdrop-filter: blur(2px); }
+.mk-pip-form { display: flex; gap: 6px; align-items: center; padding: 10px; flex: none; }
 .mk-pip-form .mk-ctl { height: 28px; font-size: 12px; }
 
 /* 连接卡 */

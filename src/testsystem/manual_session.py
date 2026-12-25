@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .carvera import CMD_ESTOP, CMD_STATUS, log_comm
-from .protocols import ProtocolError
+from .protocols import ProtocolError, find_busy_broadcast
 
 
 def default_machine_config() -> dict[str, Any]:
@@ -123,6 +123,7 @@ class ManualCarveraSession:
 
         self._current_op: str | None = None
         self._current_op_started = 0.0
+        self._busy_warning = ""
 
         self._machine_config = default_machine_config()
         self._device_info: dict[str, Any] = {}
@@ -154,6 +155,7 @@ class ManualCarveraSession:
 
         self._load_sd_config(timeout)
         self._load_device_info()
+        self._check_busy_on_wifi()
 
         with self._meta_lock:
             self._next_status_due = time.monotonic() + self.STATUS_POLL_INTERVAL_S
@@ -209,6 +211,22 @@ class ManualCarveraSession:
             self._device_info["time_synced"] = False
             log_comm("EVT", f"手动会话时间同步未完成（已跳过）：{exc}")
         self._grace_until = time.monotonic() + self.HEARTBEAT_GRACE_S
+
+    def _check_busy_on_wifi(self) -> None:
+        """WiFi 手动连接前听一下 UDP 广播：目标机器广播 busy=1 时在日志和快照里给出占用提醒（不硬拦）。"""
+        self._busy_warning = ""
+        if self.config.get("transport") != "tcp" or not self.config.get("check_busy_on_connect", True):
+            return
+        try:
+            info = find_busy_broadcast(str(self.config.get("host") or ""), timeout_s=1.0)
+        except Exception:
+            return
+        if info:
+            self._busy_warning = (
+                f"设备 UDP 广播 busy=1（名称 {info.get('name') or '未知'}，运行状态 {info.get('state') or '未知'}）："
+                "机器可能正被另一台上位机控制或正在运行，请确认没有误连工位/别的控制器"
+            )
+            log_comm("ERR", self._busy_warning)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -355,8 +373,7 @@ class ManualCarveraSession:
                 self._current_op_started = time.monotonic()
             if operation in self.TRANSFER_OPS or (operation == "config_and_run" and params.get("local_path")):
                 self._transferring = True
-            if operation in {"jog", "move"}:
-                self._precheck_jog(params)
+            self._precheck_operation(operation, params)
 
             result = self.protocol.execute(operation, params)
             now = time.monotonic()
@@ -380,8 +397,53 @@ class ManualCarveraSession:
                 self._current_op_started = 0.0
             self._cmd_lock.release()
 
+    #: 手动页非应急动作里的运动/换刀/探测/主轴/激光类危险操作：加工（Run）/归零（Home）/换刀（Tool）或 Alarm 下预检拦截
+    SAFETY_GUARD_OPS = frozenset({
+        "jog", "move", "move_machine",
+        "change_tool", "drop_tool", "calibrate_tool",
+        "probe_work_origin", "do_zprobe", "do_leveling", "do_margin", "goto", "config_and_run",
+        "spindle_on", "spindle_speed", "laser_enter", "laser_test_enter", "set_laser_power",
+    })
+
+    def _fresh_status(self) -> dict[str, Any] | None:
+        now = time.monotonic()
+        with self._meta_lock:
+            status = self._status_cache
+            fresh = status is not None and (now - self._status_ts) < 2.0
+        if not fresh:
+            try:
+                timeout_ms = min(1500, max(500, int(self.protocol.config.get("timeout_ms", 2000))))
+                status = self.protocol.execute("status", {"timeout_ms": timeout_ms})
+                with self._meta_lock:
+                    self._status_cache = status
+                    self._status_ts = time.monotonic()
+            except Exception:
+                status = None
+        return status if isinstance(status, dict) else None
+
+    def _precheck_operation(self, operation: str, params: dict[str, Any]) -> None:
+        """危险手动操作的状态门禁（后端强制，不依赖前端禁用按钮）；急停不走这里（在拿锁前已直通）。"""
+        if operation in {"jog", "move"}:
+            self._precheck_jog(params)
+            return
+        if operation not in self.SAFETY_GUARD_OPS or params.get("allow_during_run", False):
+            return
+        status = self._fresh_status()
+        if not status:
+            return
+        state = str(status.get("state", "")).strip().upper()
+        if state == "ALARM":
+            raise ProtocolError(
+                f"设备处于 Alarm/HALT 状态，已拦截手动 {operation}：请先执行「解锁 $X」（必要时「回零 $H」）后重试"
+            )
+        if state in {"RUN", "HOME", "TOOL"}:
+            raise ProtocolError(
+                f"设备正在运行（状态 {state}），已拦截手动 {operation}，避免打断加工或发生干涉；"
+                "如需停止请先「中止」或「急停」"
+            )
+
     def _precheck_jog(self, params: dict[str, Any]) -> None:
-        """对齐 Makera Studio MotionController + SafetyManager：点动前检查 Alarm 状态与 XYZ 软限位。"""
+        """对齐 Makera Studio MotionController + SafetyManager：点动前检查 Alarm/加工状态与 XYZ 软限位。"""
         axis = str(params.get("axis", "")).strip().upper()
         if axis not in {"X", "Y", "Z", "A"}:
             raise ProtocolError("jog 的 axis 仅支持 X / Y / Z / A")
@@ -392,25 +454,16 @@ class ManualCarveraSession:
         if distance == 0 or distance != distance:
             raise ProtocolError("jog 的 distance 不能为 0")
 
-        now = time.monotonic()
-        with self._meta_lock:
-            status = self._status_cache
-            fresh = status is not None and (now - self._status_ts) < 2.0
-        if not fresh:
-            try:
-                status = self.protocol.execute("status", {"timeout_ms": min(1500, max(500, int(self.protocol.config.get("timeout_ms", 2000))))})
-                with self._meta_lock:
-                    self._status_cache = status
-                    self._status_ts = time.monotonic()
-            except Exception:
-                pass
-
-        if not isinstance(status, dict):
+        status = self._fresh_status()
+        if not status:
             return
-        if str(status.get("state", "")).strip() == "Alarm":
+        state = str(status.get("state", "")).strip().upper()
+        if state == "ALARM" or str(status.get("state", "")).strip() == "Alarm":
             raise ProtocolError(
                 "设备处于 Alarm 状态，点动会被固件拒绝：请先执行「解锁 $X」，未回零时再执行「回零 $H」后重试"
             )
+        if state in {"RUN", "HOME", "TOOL"} and not params.get("allow_during_run", False):
+            raise ProtocolError(f"设备正在运行（状态 {state}），已拦截手动点动；请先停止加工或回零")
         soft = self._machine_config.get("soft_endstop", {})
         mpos = status.get("mpos")
         if not soft.get("enabled", True) or axis not in soft["min"] or not isinstance(mpos, list) or len(mpos) < 4:
@@ -485,6 +538,7 @@ class ManualCarveraSession:
                 "current_op": current_op,
                 "current_op_elapsed_ms": elapsed_ms,
                 "comm_error": self._last_poll_error,
+                "busy_warning": self._busy_warning,
                 "poll_failures": self._poll_failures,
                 "heartbeat": heartbeat_info,
                 "stats": {

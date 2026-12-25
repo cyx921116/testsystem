@@ -157,6 +157,16 @@ def test_monitor_motion_catches_alarm_reason_and_stops_cleanly(sim_proto: protoc
     })
     assert ok_res["ok"] is True and ok_res["final_state"] == "Idle" and sim.checkled is False
 
+    sim.checkled = True
+    sim.state = "Run"
+    keep_led = sim_proto.execute("monitor_motion", {
+        "duration_ms": 120000, "sim_duration_ms": 500, "poll_ms": 100,
+        "exit_check_led": False,
+    })
+    assert keep_led["ok"] is True and keep_led["final_state"] == "Idle"
+    assert sim.checkled is True and "保持 check_led 自检模式" in keep_led["summary"]
+
+    sim.checkled = False
     sim.state = "Alarm"
     sim.halt_reason = 11
     bad = sim_proto.execute("monitor_motion", {"duration_ms": 120000, "poll_ms": 100})
@@ -192,7 +202,196 @@ def test_patch_atc_structure_and_prompt_rules() -> None:
     assert "home" in ops and "play" in ops and "monitor_motion" in ops and "config_get" in ops
     play = next(a for a in ft if a.get("operation") == "play")
     assert play["params"]["local_path"].endswith("led-fatigue-test-a1s.nc")
+    mon = next(a for a in ft if a.get("operation") == "monitor_motion")
+    assert mon["params"]["exit_check_led"] is False
+    input_idx = next(i for i, a in enumerate(ft) if a.get("variable") == "judge_led_fatigue")
+    off_idx = next(
+        i for i, a in enumerate(ft)
+        if a.get("type") == "send" and a.get("data") == "check_led off"
+    )
+    assert_idx = next(
+        i for i, a in enumerate(ft)
+        if a.get("type") == "assert" and a.get("actual") == "judge_led_fatigue"
+    )
+    assert input_idx < off_idx < assert_idx
     assert by["mk2_wp_repair"]["actions"][0]["message"] == "用户禁用的原提示保持不动"
+
+
+def test_laser_and_dust_collector_overrides() -> None:
+    from testsystem.compiler import compile_script
+
+    ids = ("mk2_ext_out", "mk2_ext_in", "mk4_laser_tool", "mk4_laser_mode", "mk4_laser_visual", "mk2_led_tool")
+    fixture = {
+        "name": "ATC激光集尘覆盖", "product_model": "MAKERA_A1S",
+        "steps": [
+            {"type": "test", "id": sid, "name": sid, "protocol": "carvera", "timeout_ms": 120000,
+             "diagnostic_params": ["control:ext_out"],
+             "actions": [{"type": "confirm", "message": "原提示"}]}
+            for sid in ids
+        ],
+    }
+    out = atc.patch_atc_flow(fixture)
+    compile_script(out)
+    by = {s["id"]: s for s in out["steps"]}
+
+    tool = by["mk4_laser_tool"]
+    tool_cmds = [a["params"]["command"] for a in tool["actions"] if a.get("operation") == "raw"]
+    # 主轴原有 T0 是 M490.1 夹着的：必须先 M490.2 松 T0，再人工夹激光模块标 T8888（不发 M490.1 夹激光模块）
+    assert "M490.2" in tool_cmds and not any(c.startswith(("M490.1", "M325")) for c in tool_cmds)
+    assert any(a.get("operation") == "set_tool_number" and a.get("params", {}).get("tool") == 8888 for a in tool["actions"])
+    assert sum(1 for a in tool["actions"] if a["type"] == "confirm") == 2
+
+    for sid in ("mk4_laser_mode", "mk4_laser_visual"):
+        acts = by[sid]["actions"]
+        ops = [a.get("operation") for a in acts if a.get("type") == "execute"]
+        raw_cmds = [a["params"]["command"] for a in acts if a.get("operation") == "raw"]
+        assert not any(c.startswith(("M325", "M490")) for c in raw_cmds)
+        assert "set_laser_power" not in ops
+        assert not any(a.get("operation") == "set_tool_number" and a.get("params", {}).get("tool") == -1 for a in acts)
+        for op in ("laser_enter", "laser_test_enter", "laser_test_exit", "laser_exit"):
+            assert op in ops
+        assert [a.get("operation") for a in by[sid]["cleanup_actions"]] == ["laser_test_exit", "laser_exit"]
+        confirms = [i for i, a in enumerate(acts) if a["type"] == "confirm"]
+        if sid == "mk4_laser_mode":
+            assert confirms == []
+        else:
+            on_idx = next(i for i, a in enumerate(acts) if a.get("operation") == "laser_test_enter")
+            off_idx = next(i for i, a in enumerate(acts) if a.get("operation") == "laser_test_exit")
+            assert len(confirms) == 1 and on_idx < confirms[0] < off_idx
+            judge_idx = next(i for i, a in enumerate(acts) if a.get("type") == "input" and a.get("variable") == "judge_laser_visual")
+            laser_mode_off_idx = next(i for i, a in enumerate(acts) if a.get("operation") == "laser_exit")
+            assert off_idx < laser_mode_off_idx < judge_idx
+
+    ext_out = by["mk2_ext_out"]["actions"]
+    on50 = next(i for i, a in enumerate(ext_out) if a.get("operation") == "ext_out_on" and a.get("params", {}).get("percent") == 50)
+    on100 = next(i for i, a in enumerate(ext_out) if a.get("operation") == "ext_out_on" and a.get("params", {}).get("percent") == 100)
+    off1 = next(i for i, a in enumerate(ext_out) if a.get("operation") == "ext_out_off" and i > on100)
+    hold50 = sum(a.get("duration_ms", 0) for a in ext_out[on50 + 1:on100] if a.get("type") == "sleep")
+    hold100 = sum(a.get("duration_ms", 0) for a in ext_out[on100 + 1:off1] if a.get("type") == "sleep")
+    assert hold50 >= 5000 and hold100 >= 6000
+    aux_en = [a for a in ext_out if a.get("operation") == "set_aux_mode"]
+    assert [a["params"]["enabled"] for a in aux_en] == [True, False]
+    assert any(a.get("operation") == "ext_out_off" for a in ext_out[off1 + 1:])
+
+    ext_in = by["mk2_ext_in"]
+    sc = next(a for a in ext_in["actions"] if a.get("operation") == "signal_check")
+    assert sc["params"]["baseline"] == 0 and sc["params"]["active_value"] == 1
+    assert ext_in["diagnostic_params"] == ["monitor:ext_in"]
+
+
+def test_tool_chain_follows_reordered_sequence_and_cleans_judgment() -> None:
+    from testsystem.compiler import compile_script
+
+    # 按用户调整后的顺序提供步骤，确认 patch 不改动顺序
+    ordered_ids = (
+        "mk2_tool_clamp", "mk2_spindle_tool", "mk2_spindle_sound", "mk2_tool_loose", "mk1_probe_install",
+        "mk4_laser_tool", "mk4_laser_visual", "mk2_led_tool", "mk2_led_check", "mk2_led_fatigue",
+        "mk4_air_visual", "mk2_wp_pair",
+    )
+    fixture = {
+        "name": "刀具链顺序", "product_model": "MAKERA_A1S",
+        "steps": [
+            {"type": "test", "id": sid, "name": sid, "protocol": "carvera", "timeout_ms": 120000,
+             "actions": [{"type": "confirm", "message": "旧提示"}]}
+            for sid in ordered_ids
+        ],
+    }
+    out = atc.patch_atc_flow(fixture)
+    compile_script(out)
+    assert [s["id"] for s in out["steps"]] == list(ordered_ids)
+    by = {s["id"]: s for s in out["steps"]}
+
+    def raw_cmds(sid):
+        return [a["params"]["command"] for a in by[sid]["actions"]
+                if a.get("type") == "execute" and a.get("operation") == "raw"]
+
+    def set_tools(sid):
+        return [a["params"]["tool"] for a in by[sid]["actions"] if a.get("operation") == "set_tool_number"]
+
+    assert "M490.1" in raw_cmds("mk2_tool_clamp") and "M490.2" not in raw_cmds("mk2_tool_clamp")
+    assert set_tools("mk2_tool_clamp") == [1]
+    assert any(a.get("variable") == "judge_tool_clamp" and a.get("input_mode") == "yes_no" for a in by["mk2_tool_clamp"]["actions"])
+
+    # 转速准备免换刀零弹窗、无重复写刀号
+    assert set_tools("mk2_spindle_tool") == []
+    assert not any(a["type"] == "confirm" for a in by["mk2_spindle_tool"]["actions"])
+
+    # 松 T1 提示不再误写有线探针，单写 T-1
+    assert "M490.2" in raw_cmds("mk2_tool_loose") and set_tools("mk2_tool_loose") == [-1]
+    loose_msgs = [str(a.get("message", "")) for a in by["mk2_tool_loose"]["actions"] if a.get("type") == "confirm"]
+    assert all("有线探针" not in m for m in loose_msgs) and any("钨钢棒 T1" in m for m in loose_msgs)
+
+    # 紧接松 T1 后直接装 T0：不重复 M490.2 空松刀、不重复写 T0
+    assert "M490.1" in raw_cmds("mk1_probe_install") and "M490.2" not in raw_cmds("mk1_probe_install")
+    assert set_tools("mk1_probe_install") == [0]
+
+    # LED 前：先松激光模块再装 T1，提示与动作一致
+    led_tools = by["mk2_led_tool"]["actions"]
+    assert "M490.2" in raw_cmds("mk2_led_tool") and "M490.1" in raw_cmds("mk2_led_tool")
+    assert set_tools("mk2_led_tool") == [-1, 1]
+    led_txt = json.dumps(led_tools, ensure_ascii=False)
+    assert "激光模块" in led_txt and "主轴当前是空刀" not in led_txt
+
+    # 感官项全部有 yes_no 判定且在安全状态（停主轴/退激光/关气阀/退出 LED 自检）之后
+    safe_marker = {
+        "mk2_spindle_sound": "spindle_off",
+        "mk4_laser_visual": "laser_exit",
+        "mk4_air_visual": "air_blow_off",
+        "mk2_led_check": None,  # 用 send check_led off 标记
+    }
+    for sid, op in safe_marker.items():
+        acts = by[sid]["actions"]
+        judge_i = next(i for i, a in enumerate(acts) if a.get("type") == "input" and a.get("input_mode") == "yes_no")
+        final_assert_i = next(i for i, a in enumerate(acts) if i > judge_i and a.get("type") == "assert")
+        if op:
+            marker_i = next(i for i, a in enumerate(acts) if a.get("operation") == op)
+            assert marker_i < judge_i < final_assert_i, sid
+        else:
+            # 灯条自检弹窗必须保持灯亮才能看灯选答案，退出自检只需在最终断言之前
+            off_i = next(i for i, a in enumerate(acts) if a.get("type") == "send" and a.get("data") == "check_led off")
+            assert judge_i < off_i < final_assert_i, sid
+    assert any(a.get("variable") == "judge_led_fatigue" and a.get("input_mode") == "yes_no" for a in by["mk2_led_fatigue"]["actions"])
+
+
+def test_atc_probe_laser_steps_close_before_judging() -> None:
+    from testsystem.compiler import compile_script
+
+    fixture = {
+        "name": "ATC探针激光覆盖", "product_model": "MAKERA_A1S",
+        "steps": [
+            {"type": "test", "id": "mk1_probe_laser_visual", "name": "有线探针激光目视", "protocol": "carvera",
+             "timeout_ms": 90000, "actions": [{"type": "confirm", "message": "旧有线提示"}]},
+            {"type": "test", "id": "mk2_wp_laser", "name": "无线探针激光", "protocol": "carvera",
+             "timeout_ms": 60000, "actions": [{"type": "confirm", "message": "旧无线提示"}]},
+        ],
+    }
+    out = atc.patch_atc_flow(fixture)
+    compile_script(out)
+    by = {s["id"]: s for s in out["steps"]}
+
+    w = by["mk1_probe_laser_visual"]["actions"]
+    on_i = next(i for i, a in enumerate(w) if a.get("operation") == "tool_sensor_power_on")
+    off_i = next(i for i, a in enumerate(w) if a.get("operation") == "tool_sensor_power_off")
+    assert off_i > next(i for i, a in enumerate(w) if a.get("type") == "confirm")
+    assert all(a["type"] not in ("assert", "input") for a in w[on_i + 1:off_i])
+    assert any(a["type"] == "assert" for a in w[off_i:])
+    assert "旧有线提示" not in json.dumps(w, ensure_ascii=False)
+
+    wp = by["mk2_wp_laser"]["actions"]
+    cmds = [a["params"]["command"] for a in wp if a.get("operation") == "raw"]
+    assert cmds == ["M494.0", "M494.2"]
+    on_wp = next(i for i, a in enumerate(wp)
+                 if a.get("operation") == "raw" and a["params"]["command"] == "M494.0")
+    off_wp = next(i for i, a in enumerate(wp)
+                  if a.get("operation") == "raw" and a["params"]["command"] == "M494.2")
+    assert all(a["type"] not in ("assert", "input") for a in wp[on_wp + 1:off_wp])
+    assert any(i > off_wp for i, a in enumerate(wp) if a["type"] == "input")
+    assert all(i > off_wp for i, a in enumerate(wp) if a["type"] == "input")
+    assert "超时自灭有几秒延迟" not in json.dumps(wp, ensure_ascii=False)
+    # 自带精简主提示 + detail 的步骤不应被 SHORT_PROMPTS 二次覆盖
+    assert any(a.get("message", "").startswith("请观察无线探针激光是否点亮") and a.get("detail") for a in wp)
+    assert by["mk1_probe_laser_visual"]["cleanup_actions"] and by["mk2_wp_laser"]["cleanup_actions"]
+    assert all(a["type"] not in ("confirm", "input", "camera_view") for s in by.values() for a in s["cleanup_actions"])
 
 
 def test_interaction_detail_reaches_modal(tmp_path, monkeypatch) -> None:
@@ -289,14 +488,25 @@ def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch) -> N
         pytest.skip("本机运行库没有脚本 17（ATC 初测流程只在本机库，运行时数据不入 CI）")
     patched = atc.patch_atc_flow(json.loads(row[0]))
     run_ids = {
-        "mk1_fw_upgrade", "mk1_signal_cover", "mk1_signal_probe", "mk1_signal_calib", "mk1_signal_estop",
-        "mk2_wp_wireless_signal", "mk2_ext_in", "mk2_wp_pair", "mk2_led_check", "mk2_led_fatigue",
+        "mk1_fw_upgrade", "mk2_tool_clamp", "mk2_spindle_tool", "mk1_spindle_temp", "mk2_spindle_sound",
+        "mk2_spindle_temp", "mk2_tool_loose", "mk1_probe_install",
+        "mk1_signal_cover", "mk1_signal_probe", "mk1_signal_calib", "mk1_signal_estop", "mk1_probe_laser_power",
+        "mk2_wp_wireless_signal", "mk2_ext_in", "mk2_ext_out", "mk4_laser_tool", "mk4_laser_mode",
+        "mk4_laser_visual", "mk2_wp_pair", "mk2_led_tool", "mk4_air_visual", "mk2_led_check", "mk2_led_fatigue",
+        "mk1_probe_laser_visual", "mk2_wp_laser",
     }
-    # LED 疲劳的 2 分钟观测在仿真下缩短（保留 require_running 与停机流程真实逻辑）
-    by_id = {s["id"]: s for s in patched["steps"]}
-    for a in by_id["mk2_led_fatigue"]["actions"]:
-        if a.get("operation") == "monitor_motion":
-            a["params"]["sim_duration_ms"] = 700
+    # 疲劳 2 分钟与人为保持 sleep 在仿真下缩短（保留真实执行顺序、判定与收尾清理逻辑）
+    for step in patched["steps"]:
+        if step["id"] not in run_ids:
+            continue
+        for a in step.get("actions") or []:
+            if a.get("operation") == "monitor_motion":
+                a["params"]["sim_duration_ms"] = 700
+            if a.get("type") == "sleep" and a.get("duration_ms", 0) > 100:
+                a["duration_ms"] = 100
+            if a.get("operation") == "spindle_speed":
+                a["params"]["poll_ms"] = 30
+                a["params"]["samples"] = 2
     selected = [s for s in patched["steps"] if s.get("id") in run_ids and not s.get("disabled")]
     created = client.post("/api/scripts", json={"definition": {
         "schema_version": 1, "name": "ATC专项仿真", "product_model": "MAKERA_A1S", "steps": selected,
@@ -311,7 +521,7 @@ def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch) -> N
 
     answered: set[str] = set()
     orig_sleep = time.sleep
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
         run = client.get(f"/api/test-runs/{run_id}").json()
         for popup in run.get("interactions") or []:
@@ -336,3 +546,149 @@ def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch) -> N
     run = client.get(f"/api/test-runs/{run_id}").json()
     failed = [(i["name"], i.get("message"), i.get("prints")) for i in run.get("items") or [] if i.get("status") not in ("PASS", "SKIP")]
     assert run["status"] == "PASS", f"仿真端到端失败：{json.dumps(failed, ensure_ascii=False)[:2000]}"
+
+
+def test_led_fatigue_keeps_checkled_until_judge_answered(atc_sim_client, monkeypatch) -> None:
+    import sqlite3
+    import testsystem.executor as executor_module
+
+    client, _database = atc_sim_client
+    real_db = sqlite3.connect(str(ROOT / "src" / "data" / "testsystem.db"))
+    row = real_db.execute("SELECT definition_json FROM scripts WHERE id = 17").fetchone()
+    real_db.close()
+    if row is None:
+        pytest.skip("本机库没有脚本 17")
+
+    patched = atc.patch_atc_flow(json.loads(row[0]))
+    step = next(s for s in patched["steps"] if s["id"] == "mk2_led_fatigue")
+    for a in step["actions"]:
+        if a.get("operation") == "monitor_motion":
+            a["params"]["sim_duration_ms"] = 600
+        if a.get("type") == "sleep":
+            a["duration_ms"] = 20
+
+    protos: list = []
+    orig_create = executor_module.create_protocol
+
+    def track_create(kind, config):
+        p = orig_create(kind, config)
+        protos.append(p)
+        return p
+
+    monkeypatch.setattr(executor_module, "create_protocol", track_create)
+    created = client.post("/api/scripts", json={"definition": {
+        "schema_version": 1, "name": "LED疲劳判后关灯测试", "product_model": "MAKERA_A1S", "steps": [step],
+    }})
+    assert created.status_code == 201, created.text
+    sid = created.json()["id"]
+    scan = client.post("/api/test-runs/scan", json={"sn": "A1SA012601R0100099", "script_id": sid})
+    assert scan.status_code == 200 and scan.json()["can_start"], scan.text
+    started = client.post("/api/test-runs", json={"sn": "A1SA012601R0100099", "script_id": sid})
+    assert started.status_code == 201, started.text
+    run_id = started.json()["id"]
+
+    def sims():
+        return [
+            p._io.device for p in protos
+            if getattr(p, "_io", None) is not None and hasattr(p._io, "device")
+        ]
+
+    answered = False
+    saw_red_while_prompt = False
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        run = client.get(f"/api/test-runs/{run_id}").json()
+        for popup in run.get("interactions") or []:
+            if popup["kind"] == "confirm":
+                action, value = "confirm", None
+            elif popup.get("input_mode") == "yes_no":
+                if answered:
+                    continue
+                devices = sims()
+                assert devices and all(d.checkled for d in devices), "判定弹窗出现时不应已退出 check_led"
+                assert all(d.state == "Idle" for d in devices), "判定弹窗出现时运动应已停止回 Idle"
+                saw_red_while_prompt = True
+                action, value = "input", 1
+            else:
+                action, value = "input", 1
+            resp = client.post(
+                f"/api/test-runs/{run_id}/interaction",
+                json={"interaction_id": popup["id"], "action": action, "value": value},
+            )
+            if resp.status_code in (200, 409) and popup.get("input_mode") == "yes_no":
+                answered = True
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+
+    run = client.get(f"/api/test-runs/{run_id}").json()
+    assert run["status"] == "PASS", run
+    assert saw_red_while_prompt and answered
+    assert sims() and all(not d.checkled for d in sims()), "判定完成后灯条自检应已退出"
+
+
+def test_laser_visual_judge_no_exits_laser_before_fail(atc_sim_client, monkeypatch) -> None:
+    """激光弱光目视选「否」判失败时，laser.mode / laser.test 必须已经退出为 0。"""
+    import sqlite3
+    import testsystem.executor as executor_module
+
+    client, database = atc_sim_client
+    real_db = sqlite3.connect(str(ROOT / "src" / "data" / "testsystem.db"))
+    row = real_db.execute("SELECT definition_json FROM scripts WHERE id = 17").fetchone()
+    real_db.close()
+    if row is None:
+        pytest.skip("本机库没有脚本 17")
+
+    protos: list = []
+    orig_create = executor_module.create_protocol
+
+    def track_create(kind, config):
+        p = orig_create(kind, config)
+        protos.append(p)
+        return p
+
+    monkeypatch.setattr(executor_module, "create_protocol", track_create)
+
+    patched = atc.patch_atc_flow(json.loads(row[0]))
+    step = next(s for s in patched["steps"] if s["id"] == "mk4_laser_visual")
+    created = client.post("/api/scripts", json={"definition": {
+        "schema_version": 1, "name": "激光判否测试", "product_model": "MAKERA_A1S", "steps": [step],
+    }})
+    assert created.status_code == 201, created.text
+    sid = created.json()["id"]
+    scan = client.post("/api/test-runs/scan", json={"sn": "A1SA012601R0100023", "script_id": sid})
+    assert scan.status_code == 200 and scan.json()["can_start"], scan.text
+    started = client.post("/api/test-runs", json={"sn": "A1SA012601R0100023", "script_id": sid})
+    assert started.status_code == 201, started.text
+    run_id = started.json()["id"]
+
+    answered: set[str] = set()
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        run = client.get(f"/api/test-runs/{run_id}").json()
+        for popup in run.get("interactions") or []:
+            if popup["id"] in answered:
+                continue
+            if popup["kind"] == "confirm":
+                action, value = "confirm", None
+            elif popup["kind"] == "input":
+                action, value = "input", 0  # yes_no 选「否」
+            elif popup["kind"] == "retry_ask":
+                action, value = "skip", None  # 失败询问弹窗选「不重测」，按 on_fail=continue 记失败收场
+            else:
+                action, value = "continue", None
+            resp = client.post(
+                f"/api/test-runs/{run_id}/interaction",
+                json={"interaction_id": popup["id"], "action": action, "value": value},
+            )
+            if resp.status_code in (200, 409):
+                answered.add(popup["id"])
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+
+    run = client.get(f"/api/test-runs/{run_id}").json()
+    assert run["status"] == "FAIL"
+    item = run["items"][0]
+    assert item["status"] == "FAIL" and "目视不合格" in str(item.get("message") or ""), item.get("message")
+    assert protos and all(p._io.device.laser["mode"] == 0 and p._io.device.laser["test"] == 0 for p in protos)
