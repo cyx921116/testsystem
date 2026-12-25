@@ -13,7 +13,9 @@ from __future__ import annotations
 #: 终端心跳活动时长、报告的 MES 结果 / 回收站信息、老化 / 烧录台 / 调试 / 扫码明细；
 #: v4：终端自助接入——接入码（enroll_codes）；v5：在线更新包（update_packages）；
 #: v6：固件仓版本化——firmware 表 name 主键改 id、加 active（同名固件多版本并存，见 _migrate）
-SCHEMA_VERSION = 6
+#: v7：一个业务工站允许多台终端同时接入（devices.station_code 不再唯一），实时状态/活动时长/
+#: 审计/扫码按设备维度区分主键；新增 Hub 统一管理的终端账号表与 SN 测试预占租约表
+SCHEMA_VERSION = 7
 
 SCHEMA = r"""
 -- 认证与键值配置：复用终端的 AuthService（users 表结构与终端保持一致）
@@ -68,7 +70,7 @@ CREATE TABLE IF NOT EXISTS devices (
     created_at TEXT NOT NULL
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_hub_devices_site ON devices(site_code, station_code);
+CREATE INDEX IF NOT EXISTS idx_hub_devices_site ON devices(site_code, station_code);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_hub_devices_device ON devices(device_id) WHERE device_id IS NOT NULL;
 
 -- 终端自助接入用的接入码（只有厂内 Hub 使用）。只存哈希，明文只在生成时返回一次：
@@ -99,6 +101,7 @@ CREATE TABLE IF NOT EXISTS products (
     enabled INTEGER NOT NULL DEFAULT 1,
     revision INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
+    client_updated_at TEXT NOT NULL DEFAULT '',
     deleted_at TEXT
 );
 
@@ -111,6 +114,7 @@ CREATE TABLE IF NOT EXISTS stations (
     enabled INTEGER NOT NULL DEFAULT 1,
     revision INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
+    client_updated_at TEXT NOT NULL DEFAULT '',
     deleted_at TEXT
 );
 
@@ -132,6 +136,7 @@ CREATE TABLE IF NOT EXISTS flows (
     revision INTEGER NOT NULL DEFAULT 0,
     step_count INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
+    client_updated_at TEXT NOT NULL DEFAULT '',
     deleted_at TEXT
 );
 
@@ -241,6 +246,7 @@ CREATE TABLE IF NOT EXISTS repair_codes (
 -- 利用率、节拍、在线时长这些“时间类”指标都从这里算；云端不转发心跳，站点库里这张表为空
 CREATE TABLE IF NOT EXISTS device_activity (
     site_code TEXT NOT NULL,
+    device_pk INTEGER NOT NULL DEFAULT 0,
     station_code TEXT NOT NULL,
     bucket TEXT NOT NULL,
     online_s REAL NOT NULL DEFAULT 0,
@@ -251,21 +257,22 @@ CREATE TABLE IF NOT EXISTS device_activity (
     aging_s REAL NOT NULL DEFAULT 0,
     flash_s REAL NOT NULL DEFAULT 0,
     heartbeats INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (site_code, station_code, bucket)
+    PRIMARY KEY (site_code, device_pk, bucket)
 );
 
 -- 终端实时状态：心跳上报的在测运行、进度、老化概况，以及这台终端已经拉取到的主数据版本
 -- （master_cursor，用来展示“流程已下发到几台”）。只是“最近一次心跳”的快照，
--- 所以按（站点, 工站）一行覆盖写；云端不转发实时状态，站点库里这张表为空
+-- 所以按（站点, device_pk 设备行主键）每台终端一行覆盖写（同工站多台终端各自一行）；云端不转发实时状态，站点库里这张表为空
 CREATE TABLE IF NOT EXISTS device_status (
     site_code TEXT NOT NULL,
+    device_pk INTEGER NOT NULL DEFAULT 0,
     station_code TEXT NOT NULL,
     device_id TEXT NOT NULL DEFAULT '',
     app_version TEXT NOT NULL DEFAULT '',
     master_cursor INTEGER NOT NULL DEFAULT 0,
     status_json TEXT NOT NULL DEFAULT '{}',
     reported_at TEXT NOT NULL,
-    PRIMARY KEY (site_code, station_code)
+    PRIMARY KEY (site_code, device_pk)
 );
 
 CREATE TABLE IF NOT EXISTS flow_versions (
@@ -409,6 +416,7 @@ CREATE TABLE IF NOT EXISTS mes_upload_logs (
 -- 扫码预检：每次扫码的放行 / 拦截结果与原因。拦截原因分布、扫码到开测的转化率从这里算
 CREATE TABLE IF NOT EXISTS scan_events (
     station_code TEXT NOT NULL,
+    device_key TEXT NOT NULL DEFAULT '',
     local_id INTEGER NOT NULL,
     sn TEXT NOT NULL DEFAULT '',
     product_model TEXT NOT NULL DEFAULT '',
@@ -419,7 +427,7 @@ CREATE TABLE IF NOT EXISTS scan_events (
     reason TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     received_at TEXT NOT NULL,
-    PRIMARY KEY (station_code, local_id)
+    PRIMARY KEY (station_code, device_key, local_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_hub_scans_time ON scan_events(created_at DESC);
@@ -585,6 +593,7 @@ CREATE INDEX IF NOT EXISTS idx_hub_cycles_time ON aging_cycles(started_at DESC);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
     station_code TEXT NOT NULL,
+    device_key TEXT NOT NULL DEFAULT '',
     local_id INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     username TEXT NOT NULL DEFAULT '',
@@ -596,7 +605,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     status_code INTEGER NOT NULL DEFAULT 0,
     success INTEGER NOT NULL DEFAULT 1,
     received_at TEXT NOT NULL,
-    PRIMARY KEY (station_code, local_id)
+    PRIMARY KEY (station_code, device_key, local_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_hub_audit_time ON audit_logs(created_at DESC);
@@ -679,4 +688,38 @@ CREATE TABLE IF NOT EXISTS console_audit (
 );
 
 CREATE INDEX IF NOT EXISTS idx_hub_console_audit_time ON console_audit(created_at DESC);
+
+-- 终端登录账号（与 Hub 控制台自身 users 分开）：结构与终端 users 对齐，支持终端离线用缓存口令哈希登录。
+-- client_updated_at 是编辑方最后修改时间（UTC ISO），双向同步冲突时以它最新的一份为最终版本
+CREATE TABLE IF NOT EXISTS terminal_accounts (
+    username TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin', 'engineer', 'operator')),
+    features TEXT,
+    password_salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    revision INTEGER NOT NULL DEFAULT 0,
+    client_updated_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_hub_terminal_accounts_role ON terminal_accounts(role, enabled);
+
+-- SN 测试预占租约：开测前在 Hub 原子抢占（同工站/跨工站同一 SN 同时只能一台在测），
+-- 运行记录上传到 Hub 时自动释放；终端死机断网靠 expires_at 到期兜底，测试期间由终端定期续约
+CREATE TABLE IF NOT EXISTS sn_test_leases (
+    sn TEXT PRIMARY KEY,
+    flow_uid TEXT NOT NULL DEFAULT '',
+    run_id TEXT NOT NULL,
+    device_id TEXT NOT NULL DEFAULT '',
+    operator TEXT NOT NULL DEFAULT '',
+    station_code TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sn_leases_run ON sn_test_leases(run_id);
 """

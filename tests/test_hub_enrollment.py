@@ -78,6 +78,12 @@ def devices(client: TestClient) -> dict[str, dict[str, Any]]:
     return {row["station_code"]: row for row in response.json()}
 
 
+def device_rows(client: TestClient) -> list[dict[str, Any]]:
+    response = client.get("/api/hub/devices")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def handshake_response(client: TestClient, token: str, station: str = "", device: str = "dev_a_0000001") -> dict[str, Any]:
     response = client.post("/api/v1/handshake", headers=device_headers(token),
                            json={"device_id": device, "station_code": station})
@@ -138,7 +144,7 @@ def test_open_mode_registers_a_terminal_that_knows_only_its_own_station(hub):
     body = response.json()
     assert body["created"] is True and body["hub_version"] and body["server_time"]
     device = body["device"]
-    assert device == {"station_code": "ST-A", "site_code": "default", "name": "A 工位电脑",
+    assert device == {"id": device["id"], "station_code": "ST-A", "site_code": "default", "name": "A 工位电脑",
                       "device_id": "dev_a_0000001", "app_version": "1.2.3", "enabled": True,
                       "last_seen_at": device["last_seen_at"], "created_at": device["created_at"]}
     token = body["token"]
@@ -239,39 +245,42 @@ def test_code_is_accepted_regardless_of_case_and_dashes(hub):
     assert enroll(client, station="ST-B", device="dev_b_0000001", code=code.replace("-", "")).status_code == 200
 
 
-def test_global_code_works_for_every_station_but_never_takes_over(hub):
-    """通用接入码任何工站都能用、可以反复用；但工站编号已被另一台终端占用时不顶替（409），原来那台不受影响。"""
+def test_global_code_and_open_mode_allow_many_terminals_on_same_station(hub):
+    """同一业务工站下的多台电脑（不同 device_id）可同时接入：各有独立设备行与 token，互不顶替互不影响。"""
     client, db = hub.client, hub.db
     code = global_code(client)
     first = enroll(client, station="ST-A", device="dev_a_0000001", code=code)
     second = enroll(client, station="ST-B", device="dev_b_0000001", code=code, name="B 工位电脑")
     assert first.status_code == 200 and second.status_code == 200, (first.text, second.text)
-    assert set(devices(client)) == {"ST-A", "ST-B"}
-    assert client.get(SETTINGS).json()["global_code"]["uses"] == 2
 
-    taken = enroll(client, station="ST-A", device="dev_a_0000002", code=code)
-    assert taken.status_code == 409
-    detail = taken.json()["detail"]
-    assert detail["code"] == "station_taken" and detail["station_code"] == "ST-A" and detail["last_seen_at"]
-    assert "device_id" not in detail, "不告诉来者那台终端的设备标识"
-    assert "重置 token" in detail["message"] and "系统设置" in detail["message"]
-    # 被拒的这一下不顶替、不换发：原终端的 token 照常可用
-    assert handshake_response(client, first.json()["token"])["station_code"] == "ST-A"
-    rows = audit_rows(db)
-    assert rows[-1]["ok"] is False and rows[-1]["detail"]["code"] == "station_taken"
-    # “工站被占用”是等管理员处理的状态：反复重试不会被限流
-    for _ in range(10):
-        assert enroll(client, station="ST-A", device="dev_a_0000002", code=code).status_code == 409
+    sibling = enroll(client, station="ST-A", device="dev_a_0000002", code=code, name="同工站另一台电脑")
+    assert sibling.status_code == 200, sibling.text
+    assert sibling.json()["created"] is True
+    assert sibling.json()["token"] != first.json()["token"]
+    rows_st_a = [r for r in device_rows(client) if r["station_code"] == "ST-A"]
+    assert {r["device_id"] for r in rows_st_a} == {"dev_a_0000001", "dev_a_0000002"}
+    assert handshake_response(client, first.json()["token"], device="dev_a_0000001")["station_code"] == "ST-A"
+    assert handshake_response(client, sibling.json()["token"], device="dev_a_0000002")["station_code"] == "ST-A"
 
-    # 开放接入同样不顶替
+    # 开放接入下同工站第三台电脑同样直接接入，不触发 station_taken
     set_mode(client, mode="open")
-    assert enroll(client, station="ST-A", device="dev_a_0000002").status_code == 409
-    # 管理员重置后解除了绑定：新终端就能接入了，旧 token 失效
-    assert client.post("/api/hub/devices/ST-A/token").status_code == 200
-    assert devices(client)["ST-A"]["device_id"] == ""
-    assert client.post("/api/v1/handshake", headers=device_headers(first.json()["token"]),
-                       json={"device_id": "dev_a_0000001"}).status_code == 401
-    assert enroll(client, station="ST-A", device="dev_a_0000002").status_code == 200
+    third = enroll(client, station="ST-A", device="dev_a_0000003", name="第三台电脑")
+    assert third.status_code == 200, third.text
+    assert handshake_response(client, first.json()["token"], device="dev_a_0000001")["station_code"] == "ST-A"
+    # 停用只针对指定那一台设备行（按 device_pk），不影响同工站其它终端
+    target_pk = third.json()["device"]["id"]
+    assert client.put(f"/api/hub/devices/ST-A/enabled?device_pk={target_pk}", json={"enabled": False}).status_code == 200
+    assert client.post("/api/v1/handshake", headers=device_headers(third.json()["token"]),
+                       json={"device_id": "dev_a_0000003"}).status_code == 401
+    assert handshake_response(client, sibling.json()["token"], device="dev_a_0000002")["station_code"] == "ST-A"
+    # 多台同站设备时，不指定 device_pk/device_id 的重置接口拒绝批量误伤，提示指定设备
+    ambiguous = client.post("/api/hub/devices/ST-A/token")
+    assert ambiguous.status_code == 409 and "多台终端设备" in str(ambiguous.json()["detail"])
+    # 指定某一台重置：只让那一台旧 token 失效，其它台照旧可用
+    assert client.post(f"/api/hub/devices/ST-A/token?device_pk={sibling.json()['device']['id']}").status_code == 200
+    assert client.post("/api/v1/handshake", headers=device_headers(sibling.json()["token"]),
+                       json={"device_id": "dev_a_0000002"}).status_code == 401
+    assert handshake_response(client, first.json()["token"], device="dev_a_0000001")["station_code"] == "ST-A"
 
 
 def test_station_code_belongs_to_one_station_and_one_terminal_and_may_take_over(hub):
@@ -299,23 +308,19 @@ def test_station_code_belongs_to_one_station_and_one_terminal_and_may_take_over(
     assert [(row["id"], row["uses"], row["device_id"]) for row in listing] == [(item["id"], 2, "dev_b_0000001")]
     assert db.one("SELECT device_id FROM devices WHERE station_code = 'ST-B'")["device_id"] == "dev_b_0000001"
 
-    # 为已被占用的工站发专属码：新终端顶替，旧终端的 token 立即失效
+    # 为已有终端的工站再发专属码：新电脑接入为同工站的新设备行，不踢掉旧电脑（同工站多机并存）
     _, replacement = station_code(client, "ST-A")
     takeover = enroll(client, station="ST-A", device="dev_a_0000001", code=replacement, name="新电脑")
     assert takeover.status_code == 200, takeover.text
-    assert takeover.json()["created"] is False
-    assert devices(client)["ST-A"]["name"] == "旧电脑", "顶替不改管理员登记的名称"
+    assert takeover.json()["created"] is True
     assert client.post("/api/v1/handshake", headers=device_headers(old_token),
-                       json={"device_id": "dev_old_000001"}).status_code == 401, "旧终端的 token 立即失效"
+                       json={"device_id": "dev_old_000001"}).status_code == 200, "同工站旧电脑不受影响"
     rows = audit_rows(db)
-    assert rows[-1]["detail"]["via"] == "专属接入码" and rows[-1]["detail"]["replaced"] == "dev_old_000001"
+    assert rows[-1]["detail"]["via"] == "专属接入码" and rows[-1]["detail"]["replaced"] == ""
 
 
-def test_a_used_station_code_cannot_take_the_station_back(hub):
-    """换电脑：新电脑凭新的专属码顶替旧电脑之后，旧电脑（手里还有它自己的专属码）不能再顶回来。
-
-    两台都在开着的时候，如果用过的专属码也能顶替，它们会一来一回互相挤：token 不停换发，谁的同步都做不成。
-    """
+def test_used_station_code_binds_only_its_owner_and_coexists_with_other_pcs(hub):
+    """专属码仍只归第一次用它的那台 device_id；同工站多台电脑各自接入后不互踢，停用一台不影响其余。"""
     client = hub.client
     _, old_code = station_code(client, "ST-A")
     assert enroll(client, device="dev_old_0000001", code=old_code).status_code == 200
@@ -324,18 +329,24 @@ def test_a_used_station_code_cannot_take_the_station_back(hub):
     _, new_code = station_code(client, "ST-A")
     new_token = enroll(client, device="dev_new_0000001", code=new_code, name="新电脑").json()["token"]
     assert client.post("/api/v1/handshake", headers=device_headers(old_token),
-                       json={"device_id": "dev_old_0000001"}).status_code == 401, "旧电脑的 token 立即失效"
+                       json={"device_id": "dev_old_0000001"}).status_code == 200, "同工站两台终端同时在线"
 
-    # 旧电脑拿着自己的专属码再来：只能得到“工站编号被占用”，新电脑的 token 不受影响
-    refused = enroll(client, device="dev_old_0000001", code=old_code)
-    assert refused.status_code == 409 and "已经有另一台终端在用" in message(refused)
-    assert devices(client)["ST-A"]["device_id"] == "dev_new_0000001"
+    # 旧电脑继续用自己的专属码接入：仍换发它自己那一行的 token，不影响新电脑
+    again = enroll(client, device="dev_old_0000001", code=old_code)
+    assert again.status_code == 200
+    assert client.post("/api/v1/handshake", headers=device_headers(old_token),
+                       json={"device_id": "dev_old_0000001"}).status_code == 401, "本机重登换发新 token，旧 token 失效"
     assert handshake_response(client, new_token, device="dev_new_0000001")["station_code"] == "ST-A"
 
-    # 管理员重置 token（解除绑定）之后，旧电脑凭它用过的专属码能接回去——这时没有谁被挤
-    assert client.post("/api/hub/devices/ST-A/token").status_code == 200
-    assert enroll(client, device="dev_old_0000001", code=old_code).status_code == 200
-    assert devices(client)["ST-A"]["device_id"] == "dev_old_0000001"
+    # 管理员按 device_pk 单独停用旧电脑：新电脑照常工作
+    rows_st_a = [r for r in device_rows(client) if r["station_code"] == "ST-A" and r["device_id"] == "dev_old_0000001"]
+    assert len(rows_st_a) == 1
+    pk = rows_st_a[0]["id"]
+    assert client.put(f"/api/hub/devices/ST-A/enabled?device_pk={pk}", json={"enabled": False}).status_code == 200
+    assert client.post("/api/v1/handshake", headers=device_headers(again.json()["token"]),
+                       json={"device_id": "dev_old_0000001"}).status_code == 401
+    assert handshake_response(client, new_token, device="dev_new_0000001")["station_code"] == "ST-A"
+    assert client.put(f"/api/hub/devices/ST-A/enabled?device_pk={pk}", json={"enabled": True}).status_code == 200
 
 
 def test_station_code_expires_and_can_be_revoked(hub):
@@ -422,14 +433,16 @@ def test_disabled_terminal_cannot_enroll_by_any_means(hub):
     assert enroll(client, code=code).status_code == 200
     assert [row["ok"] for row in audit_rows(db)] == [True, False, True], "接入成功照常记"
 
-    # 另一台终端被停用、同一台换了原因（码不对）：照常各记一条
-    assert client.put("/api/hub/devices/ST-A/enabled", json={"enabled": False}).status_code == 200
+    # 被停用只锁那一台 device_id：同工站另一台新电脑在开放接入下仍能接入；被停用那台自己仍被拒
+    target = [r for r in device_rows(client) if r["station_code"] == "ST-A"][0]["id"]
+    assert client.put(f"/api/hub/devices/ST-A/enabled?device_pk={target}", json={"enabled": False}).status_code == 200
     set_mode(client, mode="open")
-    assert enroll(client, device="dev_a_0000002").status_code == 403
-    assert [row["ok"] for row in audit_rows(db)] == [True, False, True, False]
+    assert enroll(client, device="dev_a_0000002", name="同工站新电脑").status_code == 200
+    assert enroll(client, device="dev_a_0000001").status_code == 403
+    assert [row["ok"] for row in audit_rows(db)] == [True, False, True, True, False]
     set_mode(client, mode="code")
-    assert enroll(client, code=WRONG_CODE).status_code == 403
-    assert [row["ok"] for row in audit_rows(db)] == [True, False, True, False, False], "码不对每次都记"
+    assert enroll(client, device="dev_a_0000002", code=WRONG_CODE).status_code == 403
+    assert [row["ok"] for row in audit_rows(db)][-1] is False, "码不对记失败"
 
 
 def test_rejection_memory_forgets_after_the_window_and_on_success():
@@ -456,13 +469,13 @@ def test_rejection_memory_forgets_after_the_window_and_on_success():
 
 
 def test_terminal_that_changes_its_station_is_moved_between_rows(hub):
-    """同一台终端改了工站编号再接入：从原来的那一行解绑，绑定到新的一行（device_id 全库唯一）。"""
+    """同一台终端改了工站编号再接入：它自己的那一行更新到新工站（device_id 全库唯一，不遗留旧行）。"""
     client = hub.client
     set_mode(client, mode="open")
     assert enroll(client, station="ST-A", device="dev_a_0000001").status_code == 200
     assert enroll(client, station="ST-B", device="dev_a_0000001").status_code == 200
     listing = devices(client)
-    assert listing["ST-A"]["device_id"] == "" and listing["ST-B"]["device_id"] == "dev_a_0000001"
+    assert set(listing) == {"ST-B"} and listing["ST-B"]["device_id"] == "dev_a_0000001"
 
 
 def test_enrollments_show_up_in_the_audit_statistics(hub):

@@ -80,7 +80,7 @@ const pages: Record<string, () => Promise<{ default: Component }>> = {
   terminals: () => import("./pages/DevicesPage.vue"),
   sites: () => import("./pages/SitesPage.vue"),
   uplink: () => import("./pages/UplinkPage.vue"),
-  users: () => import("../pages/UsersPage.vue"),
+  users: () => import("./pages/UsersPage.vue"),
   update: () => import("./pages/UpdatePage.vue"),
   system: () => import("./pages/SystemPage.vue"),
 };

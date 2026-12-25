@@ -329,7 +329,7 @@ def test_repair_records_are_master_data(tmp_path):
     assert [(item["entity"], item["key"]) for item in changes] == [("repair", "1"), ("repair", "2"), ("repair", "3"), ("repair", "1")]
     payload = changes[-1]["payload"]
     assert (payload["id"], payload["minutes"], payload["result"], payload["deleted"]) == (1, 45, "FIXED", False)
-    assert ENTITY_ORDER == ("firmware", "product", "station", "flow", "repair")
+    assert ENTITY_ORDER == ("firmware", "product", "station", "flow", "user", "repair")
 
     # 删除是软删除（看板统计随即不再计入），同样要带并发基线
     with pytest.raises(HTTPException):

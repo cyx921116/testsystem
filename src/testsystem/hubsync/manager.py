@@ -27,7 +27,8 @@ from urllib.parse import urlparse
 
 from ..utils import json_dumps, new_id, utc_now, log_exception
 from . import discovery, firmware as firmware_sync
-from . import hub_settings, ingest, master, outbox, status
+from . import firmware_push, hub_settings, ingest, master, outbox, status
+from . import sn_guard as sn_guard_sync
 from .client import HubClient, HubError, HubResponseError, HubUnreachable
 
 #: 握手缓存时间：Hub 用 last_seen_at 判断在线，60 秒刷新一次足够
@@ -283,7 +284,12 @@ class SyncManager:
             return "disabled"
         row = outbox.claim_next(self.db, master.MASTER_KINDS, strict=True)
         if row is None:
-            return "idle"
+            try:
+                sent = firmware_push.run_firmware_push(self.db, client)
+                return "ok" if sent else "idle"
+            except (HubError, OSError, ValueError) as exc:
+                self._mark_error(f"固件同步到 Hub 待重试：{exc}")
+                return "retry"
         return master.push_outbox_row(self.db, client, row)
 
     def pull_once(self, client: HubClient, *, wait: float = 0.0) -> int:
@@ -416,6 +422,7 @@ class SyncManager:
         心跳带回服务端当前的主数据版本，比本机新就唤醒拉取线程（长轮询之外的第二条路）。
         """
         last_sent = 0.0
+        last_lease_renew = 0.0
         was_busy: bool | None = None
         while not self._stop.is_set():
             try:
@@ -430,6 +437,15 @@ class SyncManager:
                         self._sleep(5.0)
                         continue
                     reply = client.send_status(payload) or {}
+                    now_mono = time.monotonic()
+                    if now_mono - last_lease_renew >= 15.0:
+                        running_ids = [
+                            str(r["id"])
+                            for r in self.db.all("SELECT id FROM test_runs WHERE status = 'RUNNING' AND debug = 0")
+                        ]
+                        if running_ids:
+                            sn_guard_sync.remote_renew(self.db, running_ids, client=client)
+                        last_lease_renew = now_mono
                     last_sent = time.monotonic()
                     was_busy = busy
                     latest = int(reply.get("latest_revision") or 0)

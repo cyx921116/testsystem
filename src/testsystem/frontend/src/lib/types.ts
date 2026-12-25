@@ -71,6 +71,10 @@ export interface StationSettings {
   operator: string;
   sn_pattern: string;
   max_retests: number;
+  /** 连上 Hub 时已测 SN 与在测占用由 Hub 全局统一判定（默认开启） */
+  sn_hub_guard?: boolean;
+  /** 未接 Hub 时的 SN 策略：local 按本机规则 / allow 断网放行联网补传 / forbid 必须连 Hub */
+  sn_offline_policy?: string;
   /** 多工位并行上限：全部工位同时 RUNNING 的运行总数（含调试），超出时新测试拒绝开始 */
   max_parallel_tests?: number;
   /** 烧录台并行上限：同时执行的手动烧录任务数 */

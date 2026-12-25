@@ -74,6 +74,7 @@ from .flash_jobs import FlashJobManager
 from .hubsync import hub_settings
 from .hubsync import ingest as hub_ingest
 from .hubsync import master as hub_master
+from .hubsync import sn_guard as hub_sn_guard
 from .hubsync.manager import SyncManager
 from .flasher import (
     FlashError,
@@ -135,6 +136,7 @@ sync_manager = SyncManager(lambda: database)
 # 在线更新：后台线程按周期向 hub 检查新版本并自动下载校验（安装由管理员在「系统更新」页一键触发）
 update_manager = UpdateManager(lambda: database)
 auth_service.audit_hook = audit_log.record
+auth_service.user_changed = lambda op, username: hub_master.enqueue_user_change(database, username, op=op)
 # 运行结束（报告与 MES 上传都处理完）后释放它占住的串口/设备
 executor.on_finished = lambda run_id: RESOURCES.release(f"run:{run_id}")
 
@@ -378,6 +380,8 @@ class SettingsPayload(BaseModel):
     station_id: str | None = Field(default=None, min_length=1, max_length=64)
     operator: str | None = Field(default=None, min_length=1, max_length=64)
     sn_pattern: str | None = Field(default=None, min_length=1, max_length=500)
+    sn_hub_guard: bool | None = None
+    sn_offline_policy: str | None = Field(default=None, pattern="^(local|allow|forbid)$")
     auto_upload: bool | None = None
     # 测试报告本地归档目录：相对路径按数据目录解析，空 = 关闭（设置页可以填任意本地/网络盘路径）
     report_save_dir: str | None = Field(default=None, max_length=500)
@@ -3102,7 +3106,10 @@ def _record_scan(sn: str, script: sqlite3.Row, station: str, user: dict[str, Any
 def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
     """扫码预检：判定该 SN 是否允许（复）测。
 
-    判定规则（第 2、3 条按「SN + 流程」判定，可由 MES 配置里的 repeat_test_guard 开关整体关闭）：
+    SN 格式（sn_pattern 正则）始终由本机校验。已测记录（第 2、3 条按「SN + 流程」判定，受 MES 配置
+    repeat_test_guard 开关控制）在开启 sn_hub_guard 且连上 Hub 时由 Hub 按全局已上传报告统一判定，
+    其它终端正在测同一 SN 也会被 Hub 预占租约拦截；未接 Hub 时按终端 sn_offline_policy（local/allow/forbid）决定。
+    本机规则细则：
     1. SN 已绑定了别的产品型号 → 拒绝（换用对应产品的流程，或由管理员处理）；绑定只在首次扫码时建立，
        不会被后来的扫码改写；
     2. 本流程已有 PASS 报告 → 禁止重复测试（同一台产品可以接着测别的流程）；
@@ -3219,6 +3226,49 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
         result["message"] = f"合格与复测限制已关闭：该 SN 在本流程已测过 {attempts} 次，可以继续测试"
     elif attempts > 0:
         result["message"] = f"该 SN 在本流程上次测试失败，允许复测（第 {attempts + 1}/{max_attempts} 次）"
+    if hub_sn_guard.hub_guard_active(database):
+        hub_state, hub_res = hub_sn_guard.remote_check(
+            database,
+            sn=sn,
+            flow_uid=str(script["uid"] or ""),
+            product_model=str(script["product_model"] or ""),
+            repeat_guard=guard,
+            max_attempts=max_attempts,
+        )
+        if hub_state == "hub" and hub_res is not None:
+            if guard:
+                result["attempt"] = int(hub_res.get("attempts") or 0) + 1
+            if not hub_res.get("allowed"):
+                result["can_start"] = False
+                local_busy = active is not None or debug_active is not None or conflict or at_parallel_cap
+                if not local_busy:
+                    reason = str(hub_res.get("reason") or "sn_busy")
+                    result["message"] = str(hub_res.get("message") or "该 SN 未通过 Hub 已测校验")
+            else:
+                local_ok = (
+                    passed is None and (not guard or attempts < max_attempts)
+                    and active is None and debug_active is None and sn_running is None
+                    and not binding_conflict and not conflict and not at_parallel_cap
+                )
+                result["can_start"] = bool(local_ok)
+                if local_ok:
+                    reason = "ok"
+                    result["message"] = "SN 校验通过（已测记录已由 Hub 统一核验），可以开始测试"
+        elif hub_state == "offline":
+            policy = hub_sn_guard.offline_policy(database)
+            if policy == "forbid":
+                result["can_start"] = False
+                reason = "hub_offline"
+                result["message"] = "未连接到 Hub：当前终端 SN 策略要求连接 Hub 后才能测试（已测 SN 由 Hub 统一管理）"
+            elif policy == "allow":
+                local_hw_ok = (
+                    active is None and debug_active is None and sn_running is None
+                    and not binding_conflict and not conflict and not at_parallel_cap
+                )
+                result["can_start"] = bool(local_hw_ok)
+                if local_hw_ok:
+                    reason = "ok"
+                    result["message"] = "未连接 Hub：按终端策略放行（SN 已测不作拦截），联网后记录自动补传 Hub"
     _record_scan(sn, script, station, user, reason)
     return result
 
@@ -3281,10 +3331,38 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     # 先查本次运行要用的串口/设备：被老化通道、别的测试或手动控制占着就直接说明是谁，不白跑一次失败的测试
     owner = f"run:{run_id}"
     debug_run = debug_breakpoints is not None
+    claimed_on_hub = False
+    skip_local_repeat_guard = False
+    if not debug_run and hub_sn_guard.hub_guard_active(database):
+        max_attempts_for_hub = 1 + _effective_max_retests(script)
+        guard_for_hub = _repeat_test_guard()
+        hub_state, hub_res = hub_sn_guard.remote_claim(
+            database,
+            sn=sn,
+            flow_uid=str(script["uid"] or ""),
+            product_model=str(script["product_model"] or ""),
+            run_id=run_id,
+            operator=operator,
+            station_code=station,
+            repeat_guard=guard_for_hub,
+            max_attempts=max_attempts_for_hub,
+        )
+        if hub_state == "hub" and hub_res is not None:
+            if not hub_res.get("allowed"):
+                raise HTTPException(409, str(hub_res.get("message") or "该 SN 未通过 Hub 已测校验，禁止开测"))
+            claimed_on_hub = True
+        elif hub_state == "offline":
+            policy = hub_sn_guard.offline_policy(database)
+            if policy == "forbid":
+                raise HTTPException(409, "未连接到 Hub：当前终端 SN 策略要求连接 Hub 后才能开始测试（已测 SN 由 Hub 统一管理）")
+            if policy == "allow":
+                skip_local_repeat_guard = True
     conflict = _flow_resource_conflict(definition) or RESOURCES.bind(
         owner, f"{'单步调试' if debug_run else '生产测试'}（SN {sn}）", _flow_resource_keys(definition)
     )
     if conflict:
+        if claimed_on_hub:
+            hub_sn_guard.remote_release(database, run_id=run_id)
         raise HTTPException(409, f"无法开始测试：{conflict}")
     try:
         with database.transaction() as connection:
@@ -3294,7 +3372,7 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
             # 3) 同工位已有 RUNNING 禁止再测；4) 全部工位 RUNNING 总数达到并行上限禁止再测；
             # 5) 已有调试运行在进行时禁止再开调试。
             # 调试运行跳过前两条限制（开发联调不消耗复测次数），其余限制仍然生效。
-            if not debug_run and _repeat_test_guard():
+            if not debug_run and not skip_local_repeat_guard and _repeat_test_guard():
                 if connection.execute(_PASSED_SQL, (sn, script["id"])).fetchone():
                     raise HTTPException(409, "该 SN 在本流程已测试合格，禁止重复测试")
                 max_attempts = 1 + _effective_max_retests(script)
@@ -3398,9 +3476,13 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                         ),
                     )
     except sqlite3.IntegrityError as exc:
+        if claimed_on_hub:
+            hub_sn_guard.remote_release(database, run_id=run_id)
         RESOURCES.release(owner)
         raise HTTPException(409, "SN 或工位状态冲突，请刷新后重试") from exc
     except Exception:
+        if claimed_on_hub:
+            hub_sn_guard.remote_release(database, run_id=run_id)
         RESOURCES.release(owner)
         raise
     if debug_breakpoints is not None:
@@ -3410,7 +3492,12 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
             run_id, debug_breakpoints, debug_mode, debug_target,
             step_unit=debug_step_unit, action_breakpoints=debug_action_breakpoints,
         )
-    executor.submit(run_id)
+    try:
+        executor.submit(run_id)
+    except Exception:
+        if claimed_on_hub:
+            hub_sn_guard.remote_release(database, run_id=run_id)
+        raise
     return _run(run_id, debug_actions=debug_run)
 
 

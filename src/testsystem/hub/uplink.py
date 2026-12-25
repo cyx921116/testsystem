@@ -187,7 +187,7 @@ def pending_relay(
     固件不参与上报（云端不保存固件文件）：在 SQL 里就排除掉，不让它们占条数名额或卡住游标。
     """
     rows = db.all(
-        "SELECT revision, entity, key, changed_at FROM changes WHERE revision > ? AND entity <> 'firmware' "
+        "SELECT revision, entity, key, changed_at FROM changes WHERE revision > ? AND entity NOT IN ('firmware', 'user') "
         "ORDER BY revision LIMIT ?",
         (int(since), max(1, int(max_items))),
     )

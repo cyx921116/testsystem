@@ -396,15 +396,22 @@ def inject_data(archive: Path, source: Path, *, sanitize: bool = True) -> Path:
     return archive
 
 
-def _build_clean_hub_db_bytes(term_db_path: Path) -> bytes:
-    """从终端种子库用 Hub 原生接口生成干净 hub.db（只含主数据与一致的 changes/版本记录）。
+def _build_clean_hub_bundle(
+    term_db_path: Path, term_fw_dir: Path | None = None
+) -> tuple[bytes, dict[str, bytes], dict[str, dict[str, int]]]:
+    """从终端种子库生成干净 Hub 主库、Hub 固件 blob 映射与主数据 Hub revision 对照。
 
-    只写启用的产品/工站与未删除流程（顺序：产品→工站→流程）；开启终端开放自助接入与自动发现；
-    不写 users / auth_secret，首启 initialize() 自动重建默认账号与新会话密钥。
+    - 主数据：启用的产品/工站与未删除流程 + 终端固件清单里的固件版本（写文件进 Hub 固件仓再 apply 元数据）；
+    - 开启开放自助接入与自动发现；不写 Hub users / auth_secret（首启 initialize 重建控制台账号与密钥）；
+    - 终端登录账号 ``terminal_accounts`` 由 ``initialize`` 预置 admin/operator（revision=0，不占主数据变更号）。
     """
     src_dir = str(ROOT / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
+    import hashlib
+    import json as _json
+
+    from testsystem.flasher import DEFAULT_FIRMWARE_COMPONENTS
     from testsystem.hub import enrollment
     from testsystem.hub.context import HubContext
     from testsystem.hub.database import HubDatabase
@@ -416,28 +423,80 @@ def _build_clean_hub_db_bytes(term_db_path: Path) -> bytes:
         hub_db = staging / "hub.db"
         hdb = HubDatabase(hub_db)
         hdb.initialize()
+        hdb.save_setting("firmware_components", list(DEFAULT_FIRMWARE_COMPONENTS))
         ctx = HubContext(
             hdb, ArtifactStorage(staging / "artifacts"), role="hub",
             firmware_root=staging / "firmware", update_root=staging / "updates",
         )
         term = sqlite3.connect(f"file:{term_db_path.resolve()}?mode=ro", uri=True)
         term.row_factory = sqlite3.Row
-        products = term.execute("SELECT * FROM mes_products WHERE enabled = 1 ORDER BY code").fetchall()
-        stations = term.execute("SELECT * FROM mes_stations WHERE enabled = 1 ORDER BY code").fetchall()
-        flows = term.execute("SELECT * FROM scripts WHERE deleted_at IS NULL ORDER BY id").fetchall()
-        term.close()
+        try:
+            products = term.execute("SELECT * FROM mes_products WHERE enabled = 1 ORDER BY code").fetchall()
+            stations = term.execute("SELECT * FROM mes_stations WHERE enabled = 1 ORDER BY code").fetchall()
+            flows = term.execute("SELECT * FROM scripts WHERE deleted_at IS NULL ORDER BY id").fetchall()
+        finally:
+            term.close()
         for row in products:
             ctx.apply(hdb, "product", row["code"], "upsert", hm._product_payload(row), base_revision=0, actor="release-seed")
         for row in stations:
             ctx.apply(hdb, "station", row["code"], "upsert", hm._station_payload(row), base_revision=0, actor="release-seed")
         for row in flows:
             ctx.apply(hdb, "flow", row["uid"], "upsert", hm._flow_payload(row), base_revision=0, actor="release-seed")
+
+        hub_blobs: dict[str, bytes] = {}
+        fw_dir = Path(term_fw_dir) if term_fw_dir is not None else None
+        if fw_dir is not None and (fw_dir / "firmware.json").is_file():
+            manifest = _json.loads((fw_dir / "firmware.json").read_text(encoding="utf-8"))
+            if isinstance(manifest, list):
+                items = sorted(manifest, key=lambda item: (1 if item.get("active") else 0, str(item.get("name") or "")))
+                for item in items:
+                    if not isinstance(item, dict) or not item.get("name") or not item.get("stored_name"):
+                        continue
+                    blob_src = fw_dir / "blobs" / str(item["stored_name"])
+                    if not blob_src.is_file():
+                        continue
+                    blob_bytes = blob_src.read_bytes()
+                    sha256 = str(item.get("sha256") or hashlib.sha256(blob_bytes).hexdigest()).lower()
+                    if hashlib.sha256(blob_bytes).hexdigest() != sha256:
+                        continue
+                    store_path = ctx.firmware.path_for(sha256)
+                    store_path.parent.mkdir(parents=True, exist_ok=True)
+                    if not store_path.exists():
+                        store_path.write_bytes(blob_bytes)
+                    hub_blobs[sha256] = blob_bytes
+                    name = str(item["name"])
+                    cur = hdb.one("SELECT COALESCE(MAX(revision), 0) AS r FROM firmware WHERE name = ?", (name,))
+                    ctx.apply(
+                        hdb, "firmware", name, "upsert",
+                        {
+                            "version": str(item.get("version") or ""),
+                            "product_model": str(item.get("product_model") or ""),
+                            "component": str(item.get("component") or ""),
+                            "description": str(item.get("description") or ""),
+                            "size": len(blob_bytes),
+                            "sha256": sha256,
+                            "set_active": bool(item.get("active", True)),
+                            "updated_at": str(item.get("registered_at") or ""),
+                        },
+                        int(cur["r"]),
+                        actor="release-seed",
+                    )
+        hdb.save_setting("firmware_components", list(DEFAULT_FIRMWARE_COMPONENTS))
         enrollment.save_settings(hdb, mode="open", discovery=True)
         hdb.execute("DELETE FROM users")
         hdb.execute("DELETE FROM settings WHERE key = 'auth_secret'")
+
+        rev_maps = {
+            "flow": {str(r["uid"]): int(r["revision"]) for r in hdb.all("SELECT uid, revision FROM flows WHERE deleted_at IS NULL")},
+            "product": {str(r["code"]): int(r["revision"]) for r in hdb.all("SELECT code, revision FROM products WHERE deleted_at IS NULL")},
+            "station": {str(r["code"]): int(r["revision"]) for r in hdb.all("SELECT code, revision FROM stations WHERE deleted_at IS NULL")},
+        }
+
         raw = sqlite3.connect(str(hub_db))
-        raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        raw.close()
+        try:
+            raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            raw.close()
         for suffix in ("-wal", "-shm"):
             sidecar = Path(str(hub_db) + suffix)
             if sidecar.exists():
@@ -445,6 +504,46 @@ def _build_clean_hub_db_bytes(term_db_path: Path) -> bytes:
         data = hub_db.read_bytes()
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+    return data, hub_blobs, rev_maps
+
+
+def _align_terminal_seed_for_hub(term_db_copy: Path, rev_maps: dict[str, dict[str, int]]) -> bytes:
+    """把包内终端种子库与预置 Hub 对齐：清旧发件箱与同步游标、本地行标记 synced 并对齐 hub_revision。
+
+    终端首次接上 Hub 时从游标 0 拉全量 changes 与账号快照做幂等覆盖对齐，但不会拿种子库的旧
+    sync_outbox 快照去反向覆盖 Hub 主数据。
+    """
+    conn = sqlite3.connect(str(term_db_copy))
+    try:
+        with conn:
+            for table, key_col, mapping in (
+                ("scripts", "uid", rev_maps.get("flow") or {}),
+                ("mes_products", "code", rev_maps.get("product") or {}),
+                ("mes_stations", "code", rev_maps.get("station") or {}),
+            ):
+                cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if "hub_revision" not in cols:
+                    continue
+                for key, rev in mapping.items():
+                    conn.execute(
+                        f"UPDATE {table} SET hub_revision = ?, sync_state = 'synced' WHERE {key_col} = ?",
+                        (int(rev), key),
+                    )
+            for table in ("sync_outbox", "sync_conflicts", "sync_errors", "sync_state", "sync_firmware", "sync_waiting"):
+                exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                if exists:
+                    conn.execute(f"DELETE FROM {table}")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    for suffix in ("-wal", "-shm"):
+        Path(str(term_db_copy) + suffix).unlink(missing_ok=True)
+    return term_db_copy.read_bytes()
+
+
+def _build_clean_hub_db_bytes(term_db_path: Path) -> bytes:
+    """兼容包装：只取干净 hub.db 字节（实现见 ``_build_clean_hub_bundle``）。"""
+    data, _blobs, _revs = _build_clean_hub_bundle(term_db_path, Path(term_db_path).parent / "firmware")
     return data
 
 
@@ -453,9 +552,10 @@ def _lf_bytes(path: Path) -> bytes:
 
 
 def inject_line_deploy(archive: Path, config_dir: Path | None = None, *, term_db_path: Path | None = None) -> Path:
-    """给已打好/注入过终端数据的发布包（.zip / .tar.gz）补入干净 Hub 主库与产线预置配置。
+    """给已打好/注入过终端数据的发布包（.zip / .tar.gz）补入干净 Hub 主库、Hub 固件仓与产线预置配置。
 
-    幂等：覆盖同名配置、清空旧 hub-data/ 下残留（日志/pid 等）后只写干净的 hub.db；内容重复执行不重复加条目。
+    默认从目标压缩包内已注入的终端库与终端固件仓提取，保证 Hub 与终端开箱同源；同时把包内终端库
+    的 hub_revision 对齐并清空旧 sync_outbox / 同步游标，避免首连反推旧快照。幂等可重复执行。
     """
     archive = archive.expanduser().resolve()
     cfg = config_dir or (ROOT / "packaging" / "line-config")
@@ -464,32 +564,66 @@ def inject_line_deploy(archive: Path, config_dir: Path | None = None, *, term_db
     if not cfg.is_dir():
         raise SystemExit(f"找不到产线配置目录：{cfg}")
     top = _top_dir_of(archive)
-    if term_db_path is not None:
-        hub_bytes = _build_clean_hub_db_bytes(term_db_path)
-    else:
-        # 默认从目标压缩包内已注入的 testsystem/data/testsystem.db 取（与该包终端库严格同源，不受外部工作区文件影响）
-        member_name = f"{top}/testsystem/data/testsystem.db"
-        if archive.suffix == ".zip":
-            with zipfile.ZipFile(archive) as original:
-                term_bytes = original.read(member_name)
-        else:
-            with tarfile.open(archive, "r:*") as original:
-                term_bytes = original.extractfile(member_name).read()
-        staging_term = Path(tempfile.mkdtemp(prefix="hub-term-src-")) / "testsystem.db"
-        try:
-            staging_term.write_bytes(term_bytes)
-            hub_bytes = _build_clean_hub_db_bytes(staging_term)
-        finally:
-            shutil.rmtree(staging_term.parent, ignore_errors=True)
     hub_prefix = f"{top}/testsystem/hub-data/"
+    hub_bytes: bytes
+    hub_blobs: dict[str, bytes]
+    rev_maps: dict[str, dict[str, int]]
+    extra_term_files: dict[str, bytes] = {}
+
+    if term_db_path is not None:
+        fw_dir = Path(term_db_path).parent / "firmware"
+        hub_bytes, hub_blobs, rev_maps = _build_clean_hub_bundle(Path(term_db_path), fw_dir)
+    else:
+        member_name = f"{top}/testsystem/data/testsystem.db"
+        fw_arc_prefix = f"{top}/testsystem/data/firmware/"
+        staging_root = Path(tempfile.mkdtemp(prefix="hub-term-src-"))
+        try:
+            staging_data = staging_root / "data"
+            (staging_data / "firmware" / "blobs").mkdir(parents=True, exist_ok=True)
+            if archive.suffix == ".zip":
+                with zipfile.ZipFile(archive) as original:
+                    staging_term = staging_data / "testsystem.db"
+                    staging_term.write_bytes(original.read(member_name))
+                    for name in original.namelist():
+                        if name.startswith(fw_arc_prefix) and not name.endswith("/"):
+                            rel = name[len(fw_arc_prefix):]
+                            if ".." in rel.split("/"):
+                                continue
+                            target = staging_data / "firmware" / rel
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(original.read(name))
+            else:
+                with tarfile.open(archive, "r:*") as original:
+                    staging_term = staging_data / "testsystem.db"
+                    staging_term.write_bytes(original.extractfile(member_name).read())
+                    for m in original.getmembers():
+                        mname = m.name.rstrip("/")
+                        if m.isfile() and mname.startswith(fw_arc_prefix):
+                            rel = mname[len(fw_arc_prefix):]
+                            if ".." in rel.split("/"):
+                                continue
+                            target = staging_data / "firmware" / rel
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            src_f = original.extractfile(m)
+                            target.write_bytes(src_f.read() if src_f is not None else b"")
+            fw_dir = staging_data / "firmware"
+            hub_bytes, hub_blobs, rev_maps = _build_clean_hub_bundle(staging_term, fw_dir)
+            aligned_bytes = _align_terminal_seed_for_hub(staging_term, rev_maps)
+            extra_term_files[f"{top}/testsystem/data/testsystem.db"] = aligned_bytes
+        finally:
+            shutil.rmtree(staging_root, ignore_errors=True)
+
     files: dict[str, bytes] = {
         f"{top}/testsystem/hub-data/hub.db": hub_bytes,
         f"{top}/testsystem/testsystem-hub.conf": _lf_bytes(cfg / "testsystem-hub.conf"),
         f"{top}/testsystem/testsystem.conf": _lf_bytes(cfg / "testsystem-001.conf"),
+        **extra_term_files,
     }
     for path in sorted(cfg.glob("testsystem-*.conf")):
         if path.name != "testsystem-hub.conf":
             files[f"{top}/station-config/{path.name}"] = _lf_bytes(path)
+    for sha256 in sorted(hub_blobs):
+        files[f"{hub_prefix}firmware/{sha256}"] = hub_blobs[sha256]
 
     temp = archive.with_name(archive.name + ".tmp")
     try:

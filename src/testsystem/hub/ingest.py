@@ -30,6 +30,8 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
+import contextvars
+
 from ..hubsync import ingest as edge_ingest
 from ..utils import json_dumps, sha256_json, utc_now
 from . import audit as audit_log
@@ -42,6 +44,19 @@ logger = logging.getLogger("testsystem")
 
 #: 报告状态事件在拒绝日志里的说法
 _STATE_VERBS = {"delete": "移入回收站", "restore": "恢复", "purge": "彻底删除", "mes": "改写 MES 结果"}
+# 当前上行请求对应的终端设备键（同工站多台终端各自的 local_id / batch_id 互不覆盖）
+_CURRENT_DEVICE_KEY: contextvars.ContextVar[str] = contextvars.ContextVar("hub_ingest_device_key", default="")
+
+
+def _device_key(device: Any) -> str:
+    did = str(device["device_id"] or "").strip()
+    if did:
+        return did[:64]
+    try:
+        pk = device["id"]
+    except (KeyError, IndexError):
+        pk = None
+    return f"row-{pk}" if pk is not None else str(device["station_code"] or "unknown")[:64]
 
 
 def _fresh_statistics(handler):
@@ -69,6 +84,7 @@ def _check_station(db: Any, station: str, device: Any) -> None:
     云端的站点接入账号（工站编号为 ``*``）收到的数据是厂内 Hub 转发的，工站在厂内已经按
     厂内主数据校验过，这里不再校验——否则工站后来被删除时，补传的历史运行会在云端永远被拒。
     """
+    _CURRENT_DEVICE_KEY.set(_device_key(device))
     if not station:
         raise HTTPException(422, "缺少工站编号")
     if device["station_code"] == SITE_WIDE:
@@ -162,7 +178,9 @@ def _batch_key(station: str, payload: dict[str, Any], kind: str) -> str:
     只用批次号的话发件箱会把不同工站的批次合并成一条，丢掉先到的那一批。
     """
     batch_id = str(payload.get("batch_id") or "").strip()
-    return f"{station}:{batch_id}" if batch_id else f"{station}:{kind}:{uuid4().hex}"
+    dev = _CURRENT_DEVICE_KEY.get("")
+    prefix = f"{station}:{dev}" if dev else station
+    return f"{prefix}:{batch_id}" if batch_id else f"{prefix}:{kind}:{uuid4().hex}"
 
 
 def _report_managed_by(db: Any, row: Any, device: Any) -> bool:
@@ -312,6 +330,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                 )
                 if conflict is not None:
                     raise conflict
+                connection.execute("DELETE FROM sn_test_leases WHERE run_id = ?", (run_id,))
                 if debug and connection.execute("SELECT 1 FROM test_runs WHERE id = ?", (run_id,)).fetchone() is not None:
                     # 调试运行的重复（同工站才会走到这里——别的工站已在上面被冲突检查拒掉）
                     _touch_batch(db, station, payload, "run", 1)
@@ -603,11 +622,12 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     continue
                 created_at = str(event.get("created_at") or now)
                 connection.execute(
-                    "INSERT OR REPLACE INTO scan_events(station_code, local_id, sn, product_model, flow_uid, "
+                    "INSERT OR REPLACE INTO scan_events(station_code, device_key, local_id, sn, product_model, flow_uid, "
                     "script_name, username, can_start, reason, created_at, received_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         station,
+                        (str(event.get("device_key") or "")[:64] or _CURRENT_DEVICE_KEY.get("") or _device_key(device)),
                         local_id,
                         str(event.get("sn") or "")[:120],
                         str(event.get("product_model") or "")[:64],
@@ -632,7 +652,12 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                         created_at,
                     )
             if journal is not None and journal.active and events:
-                journal.record(connection, "scan.batch", _batch_key(station, payload, "scan"), payload)
+                relay_events = [
+                    {**e, "device_key": (str(e.get("device_key") or "")[:64] or _CURRENT_DEVICE_KEY.get("") or _device_key(device))}
+                    if isinstance(e, dict) else e
+                    for e in events
+                ]
+                journal.record(connection, "scan.batch", _batch_key(station, payload, "scan"), {**payload, "events": relay_events})
         _touch_batch(db, station, payload, "scan", len(events))
         return {"ok": True, "count": len(events)}
 
@@ -648,11 +673,12 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         with db.transaction() as connection:
             for record in records:
                 connection.execute(
-                    "INSERT OR REPLACE INTO audit_logs(station_code, local_id, created_at, username, role, action, "
+                    "INSERT OR REPLACE INTO audit_logs(station_code, device_key, local_id, created_at, username, role, action, "
                     "target, detail_json, ip, status_code, success, received_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         station,
+                        (str(record.get("device_key") or "")[:64] or _CURRENT_DEVICE_KEY.get("") or _device_key(device)),
                         _field_int(record.get("id"), "records[].id") or _field_int(record.get("local_id"), "records[].local_id"),
                         str(record.get("created_at") or now),
                         str(record.get("username") or ""),
@@ -667,7 +693,12 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     ),
                 )
             if journal is not None and journal.active and records:
-                journal.record(connection, "audit.batch", _batch_key(station, payload, "audit"), payload)
+                relay_records = [
+                    {**r, "device_key": (str(r.get("device_key") or "")[:64] or _CURRENT_DEVICE_KEY.get("") or _device_key(device))}
+                    if isinstance(r, dict) else r
+                    for r in records
+                ]
+                journal.record(connection, "audit.batch", _batch_key(station, payload, "audit"), {**payload, "records": relay_records})
         _touch_batch(db, station, payload, "audit", len(records))
         return {"ok": True, "count": len(records)}
 
@@ -1034,6 +1065,9 @@ def _touch_batch(db: Any, station: str, payload: dict[str, Any], kind: str, coun
     batch_id = str(payload.get("batch_id") or "").strip()
     if not batch_id:
         return
+    dev = _CURRENT_DEVICE_KEY.get("")
+    if dev:
+        batch_id = f"{dev}:{batch_id}"
     try:
         db.execute(
             "INSERT OR IGNORE INTO ingest_batches(station_code, batch_id, kind, event_count, received_at) "

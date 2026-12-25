@@ -50,7 +50,7 @@ const codeForm = reactive({ station_code: "", note: "", days: 30 });
 const { data: liveData, loading: liveLoading, busy: liveBusy, error: liveError, refresh: liveRefresh } = usePolling<Live>(
   () => api<Live>("/api/hub/live"), 5000, () => [],
 );
-const liveBy = computed(() => new Map((liveData.value?.terminals ?? []).map((item) => [item.station_code, item])));
+const liveBy = computed(() => new Map((liveData.value?.terminals ?? []).map((item) => [item.device_pk, item])));
 const latest = computed(() => liveData.value?.latest_revision ?? 0);
 
 async function load() {
@@ -65,11 +65,8 @@ async function load() {
 }
 onMounted(() => { void load(); void loadOptions(true); void loadEnrollment(); });
 
-/** 还没登记成终端的工站（输入框的下拉提示） */
-const freeStations = computed(() => {
-  const taken = new Set(devices.value.map((item) => item.station_code));
-  return hubOptions.stations.filter((item) => !taken.has(item.code));
-});
+/** 工站编号下拉提示（同一工站允许多台终端并存，可选任意工站编号） */
+const freeStations = computed(() => hubOptions.stations);
 function stationName(code: string): string {
   return hubOptions.stations.find((item) => item.code === code)?.name ?? "";
 }
@@ -210,9 +207,9 @@ function codeBadge(item: EnrollmentCode): string {
 /** 接入码是被哪台终端用掉的：还是这个工站当前在用的那台就报它的名字（自助接入的终端是电脑名） */
 function codeUser(item: EnrollmentCode): { name: string; replaced: boolean } {
   if (!item.device_id) return { name: "", replaced: false };
-  const current = devices.value.find((device) => device.station_code === item.station_code);
-  if (current?.device_id === item.device_id) return { name: current.name || current.station_code, replaced: false };
-  return { name: "", replaced: Boolean(current) };
+  const current = devices.value.find((device) => device.device_id === item.device_id);
+  if (current) return { name: current.name || current.station_code, replaced: false };
+  return { name: "", replaced: false };
 }
 const modeText = computed(() => MODES.find((item) => item.value === enrollment.value?.mode)?.text ?? "");
 
@@ -243,13 +240,13 @@ async function create() {
 async function rotate(item: Device) {
   const ok = await confirmDialog({
     title: "重置接入 token",
-    message: `确定重置终端 ${item.station_code} 的接入 token 吗？\n旧 token 立即失效，并解除设备绑定：这个工站编号空出来，填过接入码的终端一分钟内会自己重新接入，不用人管（通用接入码哪台都行，专属接入码只认它原来那台）；没有接入码的终端要把新生成的 token 手动填进去。`,
+    message: `确定重置这台终端（${item.name || item.station_code}）的接入 token 吗？\n只影响这一台终端（同工站其它电脑不受影响）：它的旧 token 立即失效，一分钟内会自动重新接入；也可把新 token 手动填到该电脑的「数据同步」页。`,
     confirmLabel: "重置",
     danger: true,
   });
   if (!ok) return;
   try {
-    const result = await api<{ token: string }>(`/api/hub/devices/${encodeURIComponent(item.station_code)}/token`, { method: "POST" });
+    const result = await api<{ token: string }>(`/api/hub/devices/${encodeURIComponent(item.station_code)}/token?device_pk=${item.id}`, { method: "POST" });
     token.kind = "device";
     token.value = result.token;
     token.code = item.station_code;
@@ -262,8 +259,8 @@ async function rotate(item: Device) {
 
 async function toggle(item: Device) {
   try {
-    await api(`/api/hub/devices/${encodeURIComponent(item.station_code)}/enabled`, { method: "PUT", body: { enabled: !item.enabled } });
-    toast(`终端 ${item.station_code} 已${item.enabled ? "停用" : "启用"}`, "success");
+    await api(`/api/hub/devices/${encodeURIComponent(item.station_code)}/enabled?device_pk=${item.id}`, { method: "PUT", body: { enabled: !item.enabled } });
+    toast(`终端 ${item.name || item.station_code} 已${item.enabled ? "停用" : "启用"}`, "success");
     await load();
   } catch (failure) {
     toast((failure as Error).message, "error");
@@ -271,7 +268,7 @@ async function toggle(item: Device) {
 }
 
 function stateOf(item: Device): Terminal | null {
-  return liveBy.value.get(item.station_code) ?? null;
+  return liveBy.value.get(item.id) ?? null;
 }
 function lastSeen(seconds: number | null | undefined, fallback: string | null): string {
   if (seconds !== null && seconds !== undefined) return fmtAgo(seconds);
@@ -419,7 +416,7 @@ function lastSeen(seconds: number | null | undefined, fallback: string | null): 
           <table class="data-table">
             <thead><tr><th>工站</th><th>状态</th><th>主数据</th><th>设备标识</th><th>版本</th><th>最近在线</th><th>启用</th><th class="num">操作</th></tr></thead>
             <tbody>
-              <tr v-for="item in devices" :key="item.station_code">
+              <tr v-for="item in devices" :key="item.id">
                 <td><span class="cell-main">{{ item.name || item.station_code }}</span><span class="cell-sub mono">{{ item.station_code }}</span></td>
                 <td>
                   <span v-if="stateOf(item)" class="state"><i class="dot" :class="{ pulse: ['testing', 'aging'].includes(stateOf(item)!.state) }" :style="{ '--dot': STATE_COLOR[stateOf(item)!.state] }" />{{ STATE_TEXT[stateOf(item)!.state] }}</span>

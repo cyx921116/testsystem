@@ -10,12 +10,11 @@
 
 登记规则（终端调 ``POST /api/v1/enroll``）：
 
-- 终端用自己的工站编号 + 本机 device_id 登记：这个工站还没有设备就新建，已经有就换发 token；
-- 已停用的终端任何方式都不能接入；
-- 工站编号已经被另一台终端占用时，开放接入和通用接入码都**不顶替**（409 ``station_taken``：防止两台终端
-  把编号填成一样时互相挤掉，等管理员在「终端管理」里重置 token）；专属接入码是管理员专门为这个工站发的，
-  **第一次被使用时允许顶替**，原来那台的 token 立即失效；用过的专属接入码只认它自己那台终端，不能再顶替
-  （否则换下来的那台会和新电脑来回互相挤）；
+- 终端用自己的工站编号 + 本机 device_id 登记：按本机 device_id 认设备行（已有这行就换发它自己的 token），
+  没有则认领未绑定占位行或新建独立设备行；同一工站编号允许多台电脑各自独立接入并存，互不顶替互不挤下线；
+- 已停用的终端（按本机 device_id 对应的那一行判定）任何方式都不能自助接入；停用只影响那一台设备；
+- 专属接入码 ``scope='station'`` 仍只归第一次使用它的那一个 device_id（一码一机凭据语义不变），
+  但凭它接入新电脑时不再踢掉同工站其它已在运行的电脑；
 - 接入码不对这类失败按来源地址限流（复用登录限流 ``LoginThrottle``）；“工站编号被占用”“终端被停用”
   是等管理员处理的状态，不计入失败次数；
 - 每次接入（成功或被拒）记一条操作日志（操作名「终端自助接入」）。只有一种情况不重复记：等管理员处理的
@@ -290,43 +289,56 @@ def enroll(
         raise EnrollDenied(422, "工站编号不能为空")
     if throttle is not None:
         throttle.guard(ip, THROTTLE_KEY, subject="接入码错误次数过多（含已失效、与工站不匹配的接入码）")
+    token = device_service.new_token()
+    token_hash = device_service.hash_token(token)
+    now = utc_now()
+    created = False
+    replaced = ""
     try:
         grant = _admit(db, settings, payload, station)
-        existing = device_service.find_device(db, station, site)
-        if existing is not None and not existing["enabled"]:
-            raise EnrollDenied(403, f"工站 {station} 的终端已被管理员停用，不能自助接入")
-        # 专属接入码是管理员专门为这个工站发的：第一次被使用时允许新终端顶替原来那台（旧 token 立即失效）。
-        # 用过的不能再顶替——否则换下来的那台（手里还有它自己的专属码）会和新电脑来回互相挤，token 不停换发
-        takeover = grant is not None and grant["scope"] == "station" and not grant["device_id"]
-        bound = existing["device_id"] if existing is not None else ""
-        if bound and bound != device_id and not takeover:
-            raise EnrollDenied(
-                409,
-                f"工站编号 {station} 已经有另一台终端在用。如果这台是换下来的电脑，请管理员在「终端管理」里"
-                f"对 {station} 点「重置 token」，这台终端会在一分钟内自动接入；如果是工站编号填重了，"
-                f"请在本机「系统设置」里改成这台终端自己的编号",
-                code="station_taken",
-                detail={"station_code": station, "last_seen_at": existing["last_seen_at"] or ""},
-            )
-        created = existing is None
-        replaced = bound or ""
-        if existing is None:
-            device, token = device_service.create_device(db, station, payload.name, site)
-        else:
-            device, token = device_service.rotate_token(db, station, site)
-        now = utc_now()
         with db.transaction() as connection:
-            # 同一台终端改了工站编号再来接入：先把它从原来那一行解绑（device_id 全库唯一）
-            connection.execute(
-                "UPDATE devices SET device_id = NULL WHERE device_id = ? AND NOT (site_code = ? AND station_code = ?)",
-                (device_id, site, station),
-            )
-            connection.execute(
-                "UPDATE devices SET device_id = ?, app_version = ?, last_seen_at = ? WHERE site_code = ? AND station_code = ?",
-                (device_id, str(payload.app_version or "")[:32], now, site, station),
-            )
+            # 按本机 device_id 认设备行：同一台电脑重复接入只换它自己那行的 token；
+            # 同工站编号下的其它电脑（不同 device_id）各自保留独立设备行与 token，互不顶替、互不挤下线
+            existing = connection.execute(
+                "SELECT * FROM devices WHERE device_id = ? AND station_code <> ? ORDER BY id LIMIT 1",
+                (device_id, device_service.SITE_WIDE),
+            ).fetchone()
+            if existing is not None and not existing["enabled"]:
+                raise EnrollDenied(403, f"工站 {station} 的终端已被管理员停用，不能自助接入")
+            if existing is not None:
+                device_pk = int(existing["id"])
+                connection.execute(
+                    "UPDATE devices SET token_hash = ?, station_code = ?, app_version = ?, last_seen_at = ?, "
+                    "name = CASE WHEN ? <> '' THEN ? ELSE name END WHERE id = ?",
+                    (token_hash, station, str(payload.app_version or "")[:32], now,
+                     str(payload.name or "").strip(), str(payload.name or "").strip(), device_pk),
+                )
+                created = False
+            else:
+                # 优先认领该工站下管理员预建的未绑定占位行；没有就新建一台设备行
+                placeholder = connection.execute(
+                    "SELECT * FROM devices WHERE site_code = ? AND station_code = ? "
+                    "AND (device_id IS NULL OR device_id = '') ORDER BY id LIMIT 1",
+                    (site, station),
+                ).fetchone()
+                if placeholder is not None:
+                    device_pk = int(placeholder["id"])
+                    connection.execute(
+                        "UPDATE devices SET device_id = ?, token_hash = ?, app_version = ?, last_seen_at = ? WHERE id = ?",
+                        (device_id, token_hash, str(payload.app_version or "")[:32], now, device_pk),
+                    )
+                    created = False
+                else:
+                    cur = connection.execute(
+                        "INSERT INTO devices(station_code, site_code, name, device_id, token_hash, app_version, "
+                        "last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (station, site, str(payload.name or "").strip(), device_id, token_hash,
+                         str(payload.app_version or "")[:32], now, now),
+                    )
+                    device_pk = int(cur.lastrowid)
+                    created = True
             if grant is not None:
-                # 通用接入码谁都能用，不记是哪台终端；专属接入码第一次被谁用就归谁（_admit 据此只认这一台）
+                # 通用接入码谁都能用，不记是哪台终端；专属接入码仍只归第一次用它的那一台 device_id
                 connection.execute(
                     "UPDATE enroll_codes SET uses = uses + 1, last_used_at = ?, "
                     "device_id = CASE WHEN scope = 'station' THEN COALESCE(device_id, ?) ELSE device_id END WHERE id = ?",
@@ -356,7 +368,7 @@ def enroll(
             "replaced": replaced if replaced and replaced != device_id else "",
         },
     )
-    row = device_service.find_device(db, station, site)
+    row = db.one("SELECT * FROM devices WHERE id = ?", (device_pk,))
     return {
         "token": token,
         "device": device_service._public_device(row),

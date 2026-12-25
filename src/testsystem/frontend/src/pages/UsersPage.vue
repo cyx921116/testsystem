@@ -228,7 +228,7 @@ onMounted(() => {
     <div class="page-toolbar">
       <div>
         <h2>账号与角色权限</h2>
-        <p>管理员拥有全部功能；工程师与操作工的功能按账号分配，未单独分配时按角色默认功能生效。</p>
+        <p>管理员拥有全部功能；工程师与操作工的功能按账号分配。本地与 Hub 双向同步：任一端修改后自动上传到 Hub 并分发到其它终端，同名账号冲突时以最后修改的最新版本为准。</p>
       </div>
       <button class="btn btn-primary" type="button" @click="openCreate"><NavIcon name="plus" />新建账号</button>
     </div>

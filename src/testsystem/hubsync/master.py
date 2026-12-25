@@ -1,9 +1,12 @@
-"""主数据同步（终端侧）：把本地产品/工站/流程推到 Hub，并应用 Hub 下发的变更。
+"""主数据同步（终端侧）：本地产品/工站/流程/终端账号双向同步，并应用 Hub 下发的变更。
 
-冲突策略（已确认）：服务端版本为准。推送遇到 409 时把本地载荷与远端载荷写入
-``sync_conflicts``，本地行改为远端版本；页面可把本地版本另存为副本。
+冲突策略：终端自动推送统一带 ``merge_latest=True``，两边都能改、以最后修改时间 ``updated_at`` 最新
+的一份为最终版本自动收敛；当本地版本比 Hub 当前版本更旧（409）时把本地改为 Hub 最新版本并写入
+``sync_conflicts`` 留档供页面查看或另存副本（``user`` 冲突同样拉最新版本覆盖本地、不留待办假冲突）。
+另首次拉取前会对齐一次 Hub 的终端账号快照（覆盖初始 revision=0 种子账号），之后靠 changes 增量同步；
+本地有更新且尚未推送的账号改动（本地 updated_at 更晚且有未确认 outbox）不被旧快照/旧变更覆盖。
 
-下发的变更按 固件 → 产品 → 工站 → 流程 → 维修 的顺序应用：固件只入队（文件由 ``firmware`` 模块
+下发的变更按 固件 → 产品 → 工站 → 终端账号 → 流程 → 维修 的顺序应用：固件只入队（文件由 ``firmware`` 模块
 另行下载校验），引用了还没到位的固件的流程变更先挂起，等固件到位再应用。
 """
 from __future__ import annotations
@@ -20,8 +23,8 @@ from . import firmware as firmware_sync
 from . import outbox
 from .client import HubClient, HubResponseError, HubUnreachable
 
-MASTER_KINDS = ("master.product", "master.station", "master.flow")
-_ENTITY_ORDER = {"firmware": 0, "product": 1, "station": 2, "flow": 3, "repair": 4}
+MASTER_KINDS = ("master.product", "master.station", "master.flow", "master.user")
+_ENTITY_ORDER = {"firmware": 0, "product": 1, "station": 2, "user": 3, "flow": 4, "repair": 5}
 #: 维修登记里逐字同步的字段（与主服务端 hub.master._REPAIR_FIELDS 一致）
 _REPAIR_FIELDS = (
     "sn", "product_model", "station_code", "flow_uid", "report_no", "defect_code", "phenomenon",
@@ -102,6 +105,7 @@ def _product_payload(row: Any) -> dict[str, Any]:
         "description": row["description"],
         "enabled": bool(row["enabled"]),
         "origin": row["source"],
+        "updated_at": row["updated_at"],
     }
 
 
@@ -114,6 +118,7 @@ def _station_payload(row: Any) -> dict[str, Any]:
         "product_model": row["product_model"],
         "enabled": bool(row["enabled"]),
         "origin": row["source"],
+        "updated_at": row["updated_at"],
     }
 
 
@@ -127,10 +132,48 @@ def _flow_payload(row: Any) -> dict[str, Any]:
         "version": int(row["version"]),
         "enabled": bool(row["enabled"]),
         "definition": definition,
+        "updated_at": row["updated_at"],
         "content_hash": flow_content_hash(
             row["name"], row["product_model"], row["station_code"], row["version"], row["enabled"], definition
         ),
     }
+
+
+def _user_payload(row: Any) -> dict[str, Any]:
+    return {
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "role": row["role"],
+        "features": json.loads(row["features"]) if row["features"] else None,
+        "password_salt": row["password_salt"],
+        "password_hash": row["password_hash"],
+        "enabled": bool(row["enabled"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+def enqueue_user_change(db: Any, username: str, *, op: str = "upsert") -> None:
+    """本地账号/权限/密码变更后入队 master.user（未启用 Hub 同步时不入队，单机本地自管）。"""
+    from .hub_settings import load_config as load_hub_config
+
+    try:
+        if not load_hub_config(db).get("enabled"):
+            return
+        if op == "delete":
+            payload = {"username": username, "updated_at": utc_now()}
+            base_rev = 0
+        else:
+            row = db.one("SELECT * FROM users WHERE username = ?", (username,))
+            if row is None:
+                return
+            payload = _user_payload(row)
+            base_rev = int(row["hub_revision"] or 0)
+        with db.transaction() as connection:
+            outbox.enqueue_master(connection, "master.user", username, payload, op=op, base_revision=base_rev)
+    except Exception:  # noqa: BLE001 - 钩子失败不影响已提交的账号操作
+        from ..utils import log_exception
+
+        log_exception()
 
 
 # ---------- 推送 ----------
@@ -150,6 +193,7 @@ def push_outbox_row(db: Any, client: HubClient, row: Any) -> str:
                 "op": row["op"],
                 "base_revision": int(row["base_revision"] or 0),
                 "payload": payload,
+                "merge_latest": True,
             }
         )
     except HubResponseError as exc:
@@ -208,6 +252,8 @@ def _apply_ack(db: Any, entity: str, key: str, revision: int) -> None:
             "UPDATE mes_stations SET hub_revision = ?, sync_state = 'synced', sync_mode = 'hub' WHERE code = ?",
             (revision, key),
         )
+    elif entity == "user":
+        db.execute("UPDATE users SET hub_revision = ? WHERE username = ?", (revision, key))
 
 
 def _handle_conflict(db: Any, entity: str, key: str, local_payload: dict[str, Any], response: Any) -> None:
@@ -218,6 +264,11 @@ def _handle_conflict(db: Any, entity: str, key: str, local_payload: dict[str, An
         _set_sync_state(db, entity, key, "error")
         return
     remote_payload = remote["payload"]
+    if entity == "user":
+        # 终端账号冲突按最新版本直接收敛到本地（sync_conflicts 的解决/另存副本逻辑只支持产品/工站/流程）
+        revision = int(remote.get("revision") or 0)
+        apply_single(db, entity, key, remote_payload, revision, "upsert")
+        return
     if _payload_equal(entity, local_payload, remote_payload):
         return
     db.execute(
@@ -238,6 +289,8 @@ def _record_error(db: Any, entity: str, key: str, revision: int, message: str, p
 
 
 def _set_sync_state(db: Any, entity: str, key: str, state: str) -> None:
+    if entity == "user":
+        return
     table, column = (("scripts", "uid") if entity == "flow" else
                      ("mes_products", "code") if entity == "product" else ("mes_stations", "code"))
     db.execute(f"UPDATE {table} SET sync_state = ? WHERE {column} = ?", (state, key))
@@ -251,6 +304,18 @@ def pull_and_apply(db: Any, client: HubClient, *, wait: float = 0.0) -> int:
 
     ``wait`` > 0 时是长轮询：没有新变更就在服务端挂起这么多秒。调用方发现 ``has_more`` 时应当立刻再拉。
     """
+    if not get_state(db, "user_snapshot_done", False) and hasattr(client, "get_terminal_user_snapshot"):
+        try:
+            snap = client.get_terminal_user_snapshot() or {}
+            with db.transaction() as connection:
+                for item in snap.get("users") or []:
+                    _apply_user(connection, str(item.get("username") or ""), item, int(item.get("revision") or 0), "upsert", from_snapshot=True)
+            set_state(db, "user_snapshot_done", True)
+        except HubResponseError as exc:
+            if exc.status == 404:
+                set_state(db, "user_snapshot_done", True)
+        except HubUnreachable:
+            pass
     since = int(get_state(db, "master_cursor", 0))
     data = client.pull_changes(since, limit=PULL_BATCH, wait=wait) or {}
     changes = data.get("changes") or []
@@ -353,6 +418,123 @@ def _apply_one(
         firmware_sync.stage(connection, key, payload, revision, op)
     elif entity == "repair":
         _apply_repair(connection, key, payload, revision, op)
+    elif entity == "user":
+        _apply_user(connection, key, payload, revision, op)
+
+
+def _deleted_sessions_conn(connection: sqlite3.Connection) -> dict[str, int]:
+    from ..auth import DELETED_SESSIONS_KEY
+
+    row = connection.execute("SELECT value_json FROM settings WHERE key = ?", (DELETED_SESSIONS_KEY,)).fetchone()
+    try:
+        stored = json.loads(row["value_json"]) if row and row["value_json"] else {}
+    except (TypeError, ValueError):
+        stored = {}
+    return dict(stored) if isinstance(stored, dict) else {}
+
+
+def _save_deleted_sessions_conn(connection: sqlite3.Connection, sessions: dict[str, int]) -> None:
+    from ..auth import DELETED_SESSIONS_KEY
+
+    connection.execute(
+        "INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        (DELETED_SESSIONS_KEY, json_dumps(sessions), utc_now()),
+    )
+
+
+def _apply_user(
+    connection: sqlite3.Connection,
+    username: str,
+    payload: dict[str, Any],
+    revision: int,
+    op: str,
+    *,
+    from_snapshot: bool = False,
+) -> None:
+    """把 Hub 的终端账号版本应用到本机 users 表（终端离线也能用该口令哈希登录）。"""
+    row = connection.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    if op == "delete" or payload.get("deleted"):
+        if row is not None:
+            edit_ts = str(payload.get("updated_at") or "")
+            has_pending = connection.execute(
+                "SELECT 1 FROM sync_outbox WHERE kind = 'master.user' AND entity_key = ? AND acked_at IS NULL LIMIT 1",
+                (username,),
+            ).fetchone()
+            if has_pending and edit_ts and str(row["updated_at"] or "") > edit_ts:
+                return
+            sessions = _deleted_sessions_conn(connection)
+            sessions[username] = max(int(sessions.get(username, 0)), int(row["session_version"]) + 1)
+            _save_deleted_sessions_conn(connection, sessions)
+            connection.execute("DELETE FROM users WHERE username = ?", (username,))
+            connection.execute(
+                "DELETE FROM sync_outbox WHERE kind = 'master.user' AND entity_key = ? AND acked_at IS NULL",
+                (username,),
+            )
+        return
+
+    pwd_salt = str(payload.get("password_salt") or "")
+    pwd_hash = str(payload.get("password_hash") or "")
+    if not pwd_salt or not pwd_hash:
+        raise ValueError(f"终端账号 {username} 下发缺少密码盐或哈希")
+    role = str(payload.get("role") or "operator")
+    display_name = str(payload.get("display_name") or username)
+    enabled = 1 if payload.get("enabled", True) else 0
+    features_json = (
+        json_dumps(payload["features"])
+        if role != "admin" and payload.get("features") is not None
+        else None
+    )
+    edit_ts = str(payload.get("updated_at") or "") or utc_now()
+
+    if row is not None and not from_snapshot:
+        has_pending = connection.execute(
+            "SELECT 1 FROM sync_outbox WHERE kind = 'master.user' AND entity_key = ? AND acked_at IS NULL LIMIT 1",
+            (username,),
+        ).fetchone()
+        if has_pending and str(row["updated_at"] or "") > edit_ts:
+            return
+    if from_snapshot and row is not None and str(row["updated_at"] or "") > edit_ts:
+        return
+
+    if row is not None:
+        same = (
+            row["password_salt"] == pwd_salt
+            and row["password_hash"] == pwd_hash
+            and row["display_name"] == display_name
+            and row["role"] == role
+            and str(row["features"] or "") == str(features_json or "")
+            and int(row["enabled"]) == enabled
+        )
+        if same:
+            connection.execute("UPDATE users SET hub_revision = ? WHERE username = ?", (revision, username))
+            return
+        cred_changed = (
+            row["password_hash"] != pwd_hash or row["password_salt"] != pwd_salt or int(row["enabled"]) != enabled
+        )
+        session_version = int(row["session_version"]) + 1 if cred_changed else int(row["session_version"])
+        created_at = str(row["created_at"] or edit_ts)
+    else:
+        sessions = _deleted_sessions_conn(connection)
+        session_version = int(sessions.get(username, 0)) + 1
+        created_at = edit_ts
+
+    connection.execute(
+        "INSERT INTO users(username, display_name, role, features, password_salt, password_hash, enabled, "
+        "session_version, created_at, updated_at, hub_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(username) DO UPDATE SET display_name = excluded.display_name, role = excluded.role, "
+        "features = excluded.features, password_salt = excluded.password_salt, password_hash = excluded.password_hash, "
+        "enabled = excluded.enabled, session_version = excluded.session_version, "
+        "updated_at = excluded.updated_at, hub_revision = excluded.hub_revision",
+        (
+            username, display_name, role, features_json, pwd_salt, pwd_hash, enabled, session_version,
+            created_at, edit_ts, revision,
+        ),
+    )
+    connection.execute(
+        "DELETE FROM sync_outbox WHERE kind = 'master.user' AND entity_key = ? AND acked_at IS NULL",
+        (username,),
+    )
 
 
 def _apply_repair(connection: sqlite3.Connection, key: str, payload: dict[str, Any], revision: int, op: str) -> None:
@@ -389,6 +571,16 @@ def _payload_equal(entity: str, left: dict[str, Any], right: dict[str, Any]) -> 
     """比较两份载荷是否等价：等价时（例如自己的改动绕一圈回来）不记冲突。"""
     if entity == "flow":
         return str(left.get("content_hash") or "") == str(right.get("content_hash") or "")
+    if entity == "user":
+        for field in ("display_name", "role", "password_hash", "enabled"):
+            a, b = left.get(field), right.get(field)
+            if field == "enabled":
+                a, b = bool(a), bool(b)
+            if a != b:
+                return False
+        fa = [str(x) for x in left["features"]] if left.get("features") else []
+        fb = [str(x) for x in right["features"]] if right.get("features") else []
+        return fa == fb
     if entity == "product":
         keys = ("code", "name", "spec", "description", "enabled")
     else:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -130,14 +131,15 @@ def seed_activity(
 ) -> str:
     """往账号库的工站活动表里写一个小时桶（桶 = 那个时刻所在的小时）。"""
     bucket = _utc_text((datetime.now(UTC) - timedelta(minutes=minutes_ago)).replace(minute=0, second=0, microsecond=0))
+    dev_pk = zlib.crc32(str(station).encode("utf-8")) or 1
     db.execute(
-        "INSERT INTO device_activity(site_code, station_code, bucket, online_s, busy_s, testing_s, debug_s, aging_s, "
-        "flash_s, heartbeats) VALUES ('', ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-        "ON CONFLICT(site_code, station_code, bucket) DO UPDATE SET online_s = online_s + excluded.online_s, "
+        "INSERT INTO device_activity(site_code, device_pk, station_code, bucket, online_s, busy_s, testing_s, debug_s, aging_s, "
+        "flash_s, heartbeats) VALUES ('', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(site_code, device_pk, bucket) DO UPDATE SET online_s = online_s + excluded.online_s, "
         "busy_s = busy_s + excluded.busy_s, testing_s = testing_s + excluded.testing_s, "
         "debug_s = debug_s + excluded.debug_s, aging_s = aging_s + excluded.aging_s, "
         "flash_s = flash_s + excluded.flash_s, heartbeats = heartbeats + excluded.heartbeats",
-        (station, bucket, online_s, busy_s, testing_s, debug_s, aging_s, flash_s, heartbeats),
+        (dev_pk, station, bucket, online_s, busy_s, testing_s, debug_s, aging_s, flash_s, heartbeats),
     )
     return bucket
 

@@ -223,6 +223,58 @@ class HubClient:
         with self._download_firmware_stream(name, sha256, size) as path:
             yield path
 
+    def get_terminal_user_snapshot(self) -> dict[str, Any]:
+        """拉取 Hub 管理的终端账号全量快照（设备 token 认证）。"""
+        return self.request("GET", "/api/v1/master/terminal-users")
+
+    def sn_guard_check(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/api/v1/sn-guard/check", payload)
+
+    def sn_guard_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/api/v1/sn-guard/claim", payload)
+
+    def sn_guard_release(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/api/v1/sn-guard/release", payload)
+
+    def sn_guard_renew(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/api/v1/sn-guard/renew", payload)
+
+    def upload_firmware_bytes(
+        self,
+        name: str,
+        content: bytes,
+        *,
+        version: str,
+        product_model: str = "",
+        component: str = "",
+        description: str = "",
+        set_active: bool = False,
+    ) -> dict[str, Any]:
+        """把本地固件原始字节上传到 Hub 固件仓（设备 token 认证，元信息走查询参数）。"""
+        query = urlencode({
+            "name": name,
+            "version": version,
+            "product_model": product_model,
+            "component": component,
+            "description": description,
+            "set_active": "true" if set_active else "false",
+        })
+        url = urljoin(f"{self.base_url}/", f"api/v1/firmware/upload?{query}")
+        headers = {"Accept": "application/json", "Content-Type": "application/octet-stream"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        request = urllib.request.Request(url, data=bytes(content), headers=headers, method="POST")
+        with self._open(request, max(self.timeout, 60.0)) as response:
+            raw = response.read(MAX_BODY_BYTES)
+            text = raw.decode("utf-8", errors="replace")
+            return json.loads(text) if text else {}
+
+    def activate_firmware_sha(self, name: str, sha256: str) -> dict[str, Any]:
+        return self.request("POST", "/api/v1/firmware/activate-sha", {"name": name, "sha256": sha256})
+
+    def delete_firmware_remote(self, name: str) -> dict[str, Any]:
+        return self.request("DELETE", f"/api/v1/firmware/{quote(str(name), safe='')}")
+
     def get_firmware_manifest(self, name: str, version: str = "") -> dict[str, Any]:
         """读取设备侧固件清单（版本号、sha256、大小）：补拉当前版或按需核对指定版本用。"""
         suffix = f"?{urlencode({'version': version})}" if version else ""

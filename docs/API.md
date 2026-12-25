@@ -402,10 +402,10 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 | --- | --- | --- | --- | --- |
 | POST | `/api/v1/handshake` | 设备 token | `{device_id(8~64), app_version?, station_code?}` → `{hub_version, station_code, site_code, device_id, latest_revision, server_time, hub_id}`。把 token 绑定到这台终端；`hub_id` 是本服务端的固定标识（终端自动发现服务端时只认它） | 401 `缺少设备 token（Authorization: Bearer ...）` / token 无效或设备已停用；409 token 已绑定到另一台终端，或请求里的工站编号与 token 的不一致 |
 | POST | `/api/v1/enroll` | 接入码（或开放接入） | `{station_code(1~64), device_id(8~64), code?, app_version?, name?}（电脑名，终端在服务端上的显示名）}` → `{token, device, hub_version, hub_id, server_time, created}`。终端自助接入：不需要设备 token，凭接入码（服务端是开放接入时不用码）用自己的工站编号登记，换回这台终端的设备 token，之后照常用它。**`token` 只在这次响应里出现**；`hub_id` 与握手返回的一致。已停用的终端任何方式都不能接入；每次接入（成功或被拒）记一条操作日志「终端自助接入」（等管理员处理的被拒——被停用、编号被占用、还没开放自助接入——同一终端同一原因 10 分钟内只记第一条）。仅厂内服务端 | 403 `主服务端没有开放终端自助接入` / `主服务端要求接入码` / 接入码不正确、已失效、只能用于别的工站、已被另一台终端使用 / 终端已被管理员停用 / 云端汇总服务不接受终端接入；409 `detail.code = station_taken`：工站编号已被另一台终端占用（开放接入与通用接入码不顶替；专属接入码第一次被使用时可以），`detail` 另带 `station_code`、`last_seen_at`；422 工站编号为空或是 `*`；429 同一来源接入码连续错 8 次，锁定 10 分钟（被拒的 `detail` 都是 `{message, code, …}`） |
-| POST | `/api/v1/master/push` | 设备 token | `{entity: flow\|product\|station\|firmware\|repair, key, op: upsert\|delete, base_revision, payload}` → `{revision, entity, key, …}`。`base_revision` 与当前一致才接受并追加变更日志；内容相同视为已同步 | 409 版本冲突（`detail` 带远端实体）/ 仍被流程引用不能删；422 流程编译、产品工站绑定、固件未释放；403 云端的站点接入账号不能直接推送 |
+| POST | `/api/v1/master/push` | 设备 token | `{entity: flow\|product\|station\|user, key, op: upsert\|delete, base_revision, payload, merge_latest?: bool}` → `{revision, entity, key, …}`。默认 `base_revision` 与当前一致才接受；终端同步传 `merge_latest=true` 时按 `payload.updated_at` 最新修改时间优先自动收敛（流程版本号自动递增留档），本地更旧才 409；内容相同幂等返回不新增版本 | 409 版本冲突（`detail` 带远端实体）/ 仍被流程引用不能删；422 流程编译、产品工站绑定、固件未释放；403 云端的站点接入账号不能直接推送 |
 | GET | `/api/v1/master/changes` | 设备 token | `?since=&limit=(默认 200，≤500)&wait=(秒，≤60)` → `{latest, next_since, has_more, changes: [{revision, entity, key, op, payload}]}`（`payload` 是实体**当前**内容，删除为墓碑）。带 `wait` 且没有新变更时在服务端挂起，一有变更立即返回 | 401 |
 | GET | `/api/v1/firmware/{name}/download` | 设备 token | `?version=(可选，默认当前发布版；给了就下载该具体版本，用于流程钉住 名称@版本)` → 固件文件（流式），响应头 `X-Firmware-Sha256`、`X-Firmware-Size`。仅厂内服务端 | 401；404 `固件 … 没有发布到服务器`；410 仓库里的文件缺失 |
-| GET | `/api/v1/firmware/{name}/manifest` | 设备 token | `?version=(可选，默认当前发布版)` → `{name, version, active, size, sha256}`。设备侧只读固件清单：终端补拉缺失固件前取版本号 / 哈希 / 大小，或核对指定版本。仅厂内服务端 | 401；404 `固件 … 没有发布到服务器` |
+| GET | `/api/v1/firmware/{name}/manifest` | 设备 token | `?version=(可选，默认当前发布版)` → `{name, version, active, size, sha256, product_model, component, description}`。设备侧只读固件清单：终端补拉缺失固件前取版本号 / 哈希 / 大小，或核对指定版本。仅厂内服务端 | 401；404 `固件 … 没有发布到服务器` |
 | GET | `/api/v1/update/latest` | 设备 token | `?platform=(windows-x64 等)` → `{package: {id, version, platform, filename, size, sha256, notes, published_at}\|null}`。当前发布给该平台的更新包清单；没有发布过时 `package` 为 null（终端当作已是最新）。仅厂内服务端 | 401 |
 | GET | `/api/v1/update/download/{package_id}` | 设备 token | → 更新包文件（流式），响应头 `X-Update-Sha256`、`X-Update-Size`。仅厂内服务端 | 404 更新包没有发布到服务器（可能已被替换）；410 仓库里的文件缺失 |
 | POST | `/api/v1/status` | 设备 token | 心跳：`{device_id, app_version?, master_cursor, run?: {run_id, sn, product_model, flow_uid, flow_name, started_at, elapsed_ms, total, done, passed, failed, skipped}, debug?: bool, aging?: {job_id, name, started_at, channels: [{channel_no, sn, status, cycle, cycles}]}, flash?: 烧录台任务数, pending?: 待上传数量}` → `{ok, server_time, latest_revision}`（终端发现比自己的新就立刻去拉） | 401；409 token 已绑定到另一台终端；403 云端的站点接入账号 |
@@ -422,10 +422,10 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
 | GET | `/api/hub/overview` | 登录即可 | 厂内 → `{role, site_code, hub_version, devices, master, reports, runs, flash_records, aging_cycles, audit_logs}`；云端 → `{role, hub_version, sites, by_site, totals}`（`?site=` 指定时是该站点的明细） | 401 |
-| GET | `/api/hub/devices` | 登录即可 | → `[{station_code, name, device_id, app_version, enabled, last_seen_at, site_code, created_at}]`，不含 token。仅厂内服务端 | 401 |
-| POST | `/api/hub/devices` | 管理员 | `{station_code(≤64), name(≤120)}` → 201 `{device, token}`。手动登记一台终端（不靠接入码的方式）；**`token` 只在这次响应里出现** | 409 工站编号已登记 |
-| POST | `/api/hub/devices/{station_code}/token` | 管理员 | → `{device, token}`。重置 token：旧的立即失效，并解除设备绑定——这个工站编号空出来，能凭接入码（或开放接入）登记的终端一分钟内自动重新接入（通用接入码或开放接入哪台都行，专属接入码仍只认它原来那台）；也可以把新 token 手动填到终端 | 404 |
-| PUT | `/api/hub/devices/{station_code}/enabled` | 管理员 | `{enabled}` → 设备对象。停用后这台终端的请求一律被拒 | 404 |
+| GET | `/api/hub/devices` | 登录即可 | → `[{id, station_code, name, device_id, app_version, enabled, last_seen_at, site_code, created_at}]`，不含 token。同一工站编号可有多台终端设备行，按设备 `id`/`device_id` 区分。仅厂内服务端 | 401 |
+| POST | `/api/hub/devices` | 管理员 | `{station_code(≤64), name(≤120)}` → 201 `{device, token}`。手动登记一台终端（不靠接入码的方式）；同一工站可登记多台各自独立 token 的终端；**`token` 只在这次响应里出现** | 422 工站编号非法 |
+| POST | `/api/hub/devices/{station_code}/token` | 管理员 | `?device_pk=` 或 `?device_id=`（同工站多台时必填其一）→ `{device, token}`。重置**指定那一台**终端的 token：旧 token 立即失效并解绑该行 `device_id`（同工站其它终端不受影响，该终端一分钟内自动重新接入） | 404 设备不存在；409 未指定具体哪台 |
+| PUT | `/api/hub/devices/{station_code}/enabled` | 管理员 | `{enabled}` + `?device_pk=` 或 `?device_id=`（同工站多台时指定设备）→ 设备对象。只停用/启用指定那一台终端，其它同站终端不受影响 | 404；409 未指定具体哪台 |
 | GET | `/api/hub/enrollment` | 登录即可 | → `{mode, discovery, discovery_listening, discovery_port, discovery_error, discovery_local_only, discovery_url, updated_at, global_code, station_codes: [{id, station_code, note, enabled, expired, expires_at, uses, device_id, created_by, created_at, last_used_at}]}`。终端自助接入的全貌：`mode` 是接入方式（`off` 关闭 / `open` 开放接入 / `code` 接入码），`discovery` 是「允许终端自动发现本服务端」，`discovery_listening` 表示 UDP 应答是否真的在监听，`discovery_port` / `discovery_error` 是应答端口和没监听上的原因（开关开着却为 false：端口被占、被防火墙或杀毒软件拦了）；`discovery_local_only` 为 true 表示网页服务只监听本机地址，只有同一台电脑上的终端能发现并连上；`discovery_url` 是配置里写死的对外网址（`[hub] advertise_url`，Docker 部署用；没配是空串）；`global_code` 是当前通用接入码的信息（没有为 `null`），`station_codes` 是发出去的专属接入码（新的在前，含已作废、已过期的）。**不含接入码明文**。仅厂内服务端 | 401 |
 | PUT | `/api/hub/enrollment` | 管理员 | `{mode?, discovery?}` → 同上。改接入方式与自动发现开关，没传的项保留原值。`open`：能访问到服务端的终端装上程序就能登记（只适合可信的厂内网络）；`code`：要通用接入码或专属接入码。仅厂内服务端 | 401 / 403；422 `mode` 不合法 |
 | POST | `/api/hub/enrollment` | 管理员 | → 同上，另带 `enroll_code`。生成（或重新生成）通用接入码：全厂共用，任何工站编号都能用；接入方式切到 `code`。**明文只在这次响应里出现**，旧的通用接入码立即作废。仅厂内服务端 | 401 / 403 |
@@ -517,6 +517,39 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 `#/stats/*` 统计、`#/flows` 流程编排、`#/master` 产品与工站、`#/firmware` 固件仓库、`#/repairs` 维修登记、
 `#/reports` 测试报告、`#/terminals` 终端管理、`#/sites` 站点管理（云端）、`#/uplink` 云端上报、`#/users` 账号权限、
 `#/update` 系统更新、`#/system` 系统概览。使用说明见 [HUB_CONSOLE.md](HUB_CONSOLE.md)。
+
+## 13.3 终端账号集中管理与 SN 集中判定接口
+
+以下接口用于「终端账号与权限双向同步、固件双向同步、SN 已测记录由 Hub 统一判定」。
+
+### 13.3.1 Hub 控制台的终端账号管理（下发给所有生产测试终端登录用）
+
+Hub 控制台「账号权限 → 终端登录账号」页签使用这组接口。账号存于 Hub 的 `terminal_accounts` 表（与 Hub 控制台自身 `users` 分开），经主数据 `user` 实体（`changes` 流）下发到终端 `users` 表；终端本地也可修改并推送回 Hub，冲突时以 `updated_at` 最后修改时间最新者收敛。口令以 PBKDF2 盐+哈希存储与下发，终端离线也能校验登录。`user` 实体不参与上报云端。
+
+| 方法 | 路径 | 权限 | 请求 → 响应 | 主要错误 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/hub/terminal-users` | 管理员 | → 终端账号公开对象数组 `[{username, display_name, role, features, enabled, deletable, revision, created_at, updated_at}]`（不含口令哈希/盐） | 401 / 403 |
+| POST | `/api/hub/terminal-users` | 管理员 | `{username, display_name, role, password, features?}` → 201 终端账号对象。创建后经 `ctx.apply` 写 `changes` 并长轮询广播到各终端 | 409 `用户名已存在`；422 用户名/角色/密码/功能不合法 |
+| PUT | `/api/hub/terminal-users/{username}/features` | 管理员 | `{features: 终端功能键[]}` → 终端账号对象（管理员角色恒全部功能） | 404 终端账号不存在；422 角色为 admin 或未知功能键 |
+| PUT | `/api/hub/terminal-users/{username}/enabled` | 管理员 | `{enabled}` → 终端账号对象；停用时至少保留一个启用的 admin 终端账号；下发后终端旧会话失效 | 404；422 至少保留一个 admin |
+| PUT | `/api/hub/terminal-users/{username}/password` | 管理员 | `{password(8~128)}` → `{message}`。生成新盐与 PBKDF2 哈希并下发，终端旧会话失效 | 404；422 密码长度 |
+| DELETE | `/api/hub/terminal-users/{username}` | 管理员 | → `{message, username}`。只能删已停用的非内置账号；删除墓碑同步到各终端 | 404；422 启用中不可删 / 内置默认不可删 |
+| GET | `/api/hub/terminal-user-features` | 管理员 | → `{features: [{key, label}], role_defaults}`（**终端**功能目录与角色默认功能，区别于 Hub 控制台功能目录） | 401 / 403 |
+
+### 13.3.2 设备侧账号快照、固件上传与 SN 集中校验接口（设备 token 认证）
+
+| 方法 | 路径 | 权限 | 请求 → 响应 | 主要错误 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/v1/master/terminal-users` | 设备 token | → `{hub_id, users: [终端账号全量载荷含 password_salt/password_hash], server_time}`。供终端首次同步对齐初始 `revision=0` 默认账号（站点接入账号 `*` 不可调用） | 401；403 站点账号不可拉 |
+| POST | `/api/v1/firmware/upload` | 设备 token | 请求体为固件原始字节，`?name=&version=&product_model=&component=&description=&set_active=` → `{revision, sha256, size}`。终端把本地登记的固件传进 Hub 固件仓并经 `ctx.apply(merge_latest=True)` 发布广播到各终端 | 401；422 文件名/大小不合法 |
+| POST | `/api/v1/firmware/activate-sha` | 设备 token | `{name, sha256}` → `{ok, version}`。终端把指定已存在于 Hub 固件仓的版本设为当前版本并广播下发 | 401；404 版本不在 Hub 固件仓 |
+| DELETE | `/api/v1/firmware/{name}` | 设备 token | → `{ok, deleted}`。终端删除固件后同步到 Hub（仍被流程引用时拒绝），经 `changes` 分发删除 | 401；409 仍被流程引用 |
+| POST | `/api/v1/sn-guard/check` | 设备 token | `{sn, flow_uid, product_model, repeat_guard, max_attempts}` → `{ok, allowed, reason, message, passed, attempts, server_time}`。只查不锁：按 Hub 全部未删除正式报告按「SN + flow_uid」判合格/次数，并查未过期在测租约与型号绑定 | 401；403 站点账号 |
+| POST | `/api/v1/sn-guard/claim` | 设备 token | 同上 + `{run_id, operator, station_code, lease_ttl_s?}` → 同上（允许时带 `expires_at`）。在 `BEGIN IMMEDIATE` 事务内原子判定并占用 `sn_test_leases`（同 SN 全局互斥），同一 `run_id` 重试幂等 | 401；403；422 缺 run_id/SN |
+| POST | `/api/v1/sn-guard/release` | 设备 token | `{run_id}` → `{ok, released}`。主动释放本运行持有的租约（运行包上传 `/api/v1/ingest/run` 时 Hub 也会按 `run_id` 自动释放） | 401 |
+| POST | `/api/v1/sn-guard/renew` | 设备 token | `{run_ids: [...], lease_ttl_s?}` → `{ok, renewed}`。测试进行中终端心跳周期为未过期的在测租约延长有效期；死机断网不再续约到期自动解锁 | 401 |
+
+终端侧与 SN 策略相关的设置项（`GET/PUT /api/settings`，管理员可改）：`sn_hub_guard`（bool，默认 true，连上 Hub 时由 Hub 集中判定已测 SN 与在测占用）、`sn_offline_policy`（`local` 默认按本机本地规则 / `allow` 断网放行联网补传 / `forbid` 必须连上 Hub 才能开测）。SN 格式正则 `sn_pattern` 始终在本机校验。
 
 ## 14. 调用示例
 

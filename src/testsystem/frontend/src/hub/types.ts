@@ -232,6 +232,7 @@ export interface AgingLive {
 }
 
 export interface Terminal {
+  device_pk: number;
   station_code: string;
   name: string;
   site_code: string;
@@ -846,6 +847,7 @@ export interface HubReportDetail extends HubReport {
 // ---------- 终端 / 站点 / 云端上报 / 系统概览 ----------
 
 export interface Device {
+  id: number;
   station_code: string;
   site_code: string;
   name: string;

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
@@ -50,6 +51,28 @@ def _add_columns(connection: sqlite3.Connection, table: str, columns: dict[str, 
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
+def _table_create_sql(table: str) -> str:
+    match = re.search(rf"CREATE TABLE IF NOT EXISTS {re.escape(table)}\s*\(.*?\n\);", SCHEMA, re.S)
+    assert match is not None, f"missing DDL for {table}"
+    return match.group(0).rstrip(";")
+
+
+def _table_index_sqls(table: str) -> list[str]:
+    return [
+        m.group(0).rstrip(";")
+        for m in re.finditer(
+            rf"CREATE (?:UNIQUE )?INDEX IF NOT EXISTS \w+ ON {re.escape(table)}\([^)]*\)(?:\s+WHERE[^\n;]+)?;",
+            SCHEMA,
+        )
+    ]
+
+
+def _pk_columns(connection: sqlite3.Connection, table: str) -> list[str]:
+    rows = [r for r in connection.execute(f"PRAGMA table_info({table})").fetchall() if int(r["pk"]) > 0]
+    rows.sort(key=lambda r: int(r["pk"]))
+    return [str(r["name"]) for r in rows]
+
+
 class HubDatabase(Database):
     """Hub 的 SQLite 访问入口（与终端 Database 共用连接、事务和 settings 读写）。"""
 
@@ -82,6 +105,10 @@ class HubDatabase(Database):
             connection.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
             )
+        if accounts is None:
+            from .terminal_accounts import seed_terminal_accounts
+
+            seed_terminal_accounts(self)
         if accounts is None or accounts:
             from ..auth import AuthService
 
@@ -184,6 +211,79 @@ class HubDatabase(Database):
             connection.execute("DROP TABLE firmware_legacy")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_hub_firmware_name ON firmware(name)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_hub_firmware_product ON firmware(product_model, deleted_at)")
+
+        # v7：同一业务工站允许多台终端同时接入；编辑时间基线列、设备维度主键重建与终端账号表
+        for table in ("products", "stations", "flows"):
+            if table in {r["name"] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                _add_columns(connection, table, {"client_updated_at": "TEXT NOT NULL DEFAULT ''"})
+                connection.execute(f"UPDATE {table} SET client_updated_at = updated_at WHERE client_updated_at = ''")
+
+        if _columns(connection, "devices"):
+            connection.execute("DROP INDEX IF EXISTS idx_hub_devices_site")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_hub_devices_site ON devices(site_code, station_code)")
+
+        rebuild_specs = [
+            (
+                "device_activity",
+                ["site_code", "device_pk", "bucket"],
+                ["site_code", "device_pk", "station_code", "bucket", "online_s", "busy_s", "testing_s",
+                 "debug_s", "aging_s", "flash_s", "heartbeats"],
+                (
+                    "legacy.site_code, COALESCE((SELECT d.id FROM devices d WHERE d.site_code = legacy.site_code "
+                    "AND d.station_code = legacy.station_code LIMIT 1), -legacy.rowid), legacy.station_code, "
+                    "legacy.bucket, legacy.online_s, legacy.busy_s, legacy.testing_s, legacy.debug_s, "
+                    "legacy.aging_s, legacy.flash_s, legacy.heartbeats"
+                ),
+            ),
+            (
+                "device_status",
+                ["site_code", "device_pk"],
+                ["site_code", "device_pk", "station_code", "device_id", "app_version", "master_cursor",
+                 "status_json", "reported_at"],
+                (
+                    "legacy.site_code, COALESCE((SELECT d.id FROM devices d WHERE d.site_code = legacy.site_code "
+                    "AND d.station_code = legacy.station_code AND COALESCE(d.device_id, '') = COALESCE(legacy.device_id, '') LIMIT 1), "
+                    "-legacy.rowid), legacy.station_code, legacy.device_id, legacy.app_version, legacy.master_cursor, "
+                    "legacy.status_json, legacy.reported_at"
+                ),
+            ),
+            (
+                "audit_logs",
+                ["station_code", "device_key", "local_id"],
+                ["station_code", "device_key", "local_id", "created_at", "username", "role", "action", "target",
+                 "detail_json", "ip", "status_code", "success", "received_at"],
+                (
+                    "legacy.station_code, '', legacy.local_id, legacy.created_at, legacy.username, legacy.role, "
+                    "legacy.action, legacy.target, legacy.detail_json, legacy.ip, legacy.status_code, "
+                    "legacy.success, legacy.received_at"
+                ),
+            ),
+            (
+                "scan_events",
+                ["station_code", "device_key", "local_id"],
+                ["station_code", "device_key", "local_id", "sn", "product_model", "flow_uid", "script_name",
+                 "username", "can_start", "reason", "created_at", "received_at"],
+                (
+                    "legacy.station_code, '', legacy.local_id, legacy.sn, legacy.product_model, legacy.flow_uid, "
+                    "legacy.script_name, legacy.username, legacy.can_start, legacy.reason, legacy.created_at, "
+                    "legacy.received_at"
+                ),
+            ),
+        ]
+        for table, expected_pk, columns, select_expr in rebuild_specs:
+            present_pk = _pk_columns(connection, table)
+            if not present_pk or present_pk == expected_pk:
+                continue
+            legacy = f"{table}_legacy_v7"
+            connection.execute(f"DROP TABLE IF EXISTS {legacy}")
+            connection.execute(f"ALTER TABLE {table} RENAME TO {legacy}")
+            connection.execute(_table_create_sql(table))
+            connection.execute(
+                f"INSERT OR IGNORE INTO {table}({', '.join(columns)}) SELECT {select_expr} FROM {legacy} AS legacy"
+            )
+            connection.execute(f"DROP TABLE {legacy}")
+            for index_sql in _table_index_sqls(table):
+                connection.execute(index_sql)
 
     def prune_tombstones(self, days: int = TOMBSTONE_KEEP_DAYS) -> int:
         """清掉过了保留期的老化任务墓碑（任务连同通道、台档案、轮次一起删），返回删除的任务数。

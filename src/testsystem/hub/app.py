@@ -312,10 +312,15 @@ def create_app(
         # 固件只在厂内 Hub 上保存与分发：设备侧下载 + 控制台的上传 / 校验 / 删除
         hub.include_router(create_firmware_router(ctx))
         hub.include_router(create_firmware_console_router(ctx))
+        from .sn_guard import create_sn_guard_router
+        hub.include_router(create_sn_guard_router(ctx))
         # 在线更新：设备侧的清单与文件下载（终端来拉），控制台的上传 / GitHub 拉取 / 自安装
         hub.include_router(create_update_device_router(ctx))
         # 终端自助接入的设置与接入码（接入方式、自动发现开关、通用 / 专属接入码）
         hub.include_router(create_enrollment_router(ctx))
+        from .terminal_accounts import create_terminal_accounts_router, create_terminal_user_features_route
+        hub.include_router(create_terminal_accounts_router(ctx))
+        hub.include_router(create_terminal_user_features_route())
     hub.include_router(create_update_console_router(ctx))
 
     # 控制台：Vue 构建产物里的 hub.html（与终端页面同一次构建）。产物缺失时首页回退到随包的轻量管理页，

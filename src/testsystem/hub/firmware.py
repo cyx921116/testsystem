@@ -22,13 +22,14 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .config import firmware_dir
 from .devices import device_dependency
+from ..utils import utc_now
 
 if TYPE_CHECKING:
     from .context import HubContext
@@ -207,18 +208,24 @@ def firmware_resolver(db: Any, store: FirmwareStore) -> Any:
 
 
 def _flash_refs(document: Any) -> list[str]:
-    """流程定义里烧录步骤引用的固件写法清单（裸名称 / 名称@版本；``${变量}`` 的到运行时才知道）。"""
     from ..compiler import iter_test_nodes
 
     refs: list[str] = []
     if not isinstance(document, dict):
         return refs
     for node in iter_test_nodes(document):
-        for action in node.get("actions") or []:
-            if isinstance(action, dict) and action.get("type") == "flash":
-                value = str(action.get("firmware") or "").strip()
-                if value:
-                    refs.append(value)
+        actions = node.get("actions") if isinstance(node, dict) else None
+        for action in actions or []:
+            if not isinstance(action, dict):
+                continue
+            raw = None
+            if action.get("type") == "flash":
+                raw = action.get("firmware")
+            elif action.get("type") == "execute" and action.get("operation") == "firmware_upgrade":
+                params = action.get("params") if isinstance(action.get("params"), dict) else {}
+                raw = params.get("firmware")
+            if isinstance(raw, str) and raw.strip() and "${" not in raw and raw.strip() not in refs:
+                refs.append(raw.strip())
     return refs
 
 
@@ -284,13 +291,13 @@ def create_firmware_router(ctx: HubContext) -> APIRouter:
         ver = str(version or "").strip()
         if ver:
             row = db.one(
-                "SELECT name, version, active, size, sha256 FROM firmware WHERE name = ? AND version = ? "
+                "SELECT name, version, active, size, sha256, product_model, component, description FROM firmware WHERE name = ? AND version = ? "
                 "AND deleted_at IS NULL ORDER BY revision DESC LIMIT 1",
                 (name, ver),
             )
         else:
             row = db.one(
-                "SELECT name, version, active, size, sha256 FROM firmware WHERE name = ? AND deleted_at IS NULL "
+                "SELECT name, version, active, size, sha256, product_model, component, description FROM firmware WHERE name = ? AND deleted_at IS NULL "
                 "ORDER BY active DESC, revision DESC LIMIT 1",
                 (name,),
             )
@@ -299,6 +306,8 @@ def create_firmware_router(ctx: HubContext) -> APIRouter:
         return {
             "name": str(row["name"]), "version": str(row["version"]), "active": bool(row["active"]),
             "size": int(row["size"]), "sha256": str(row["sha256"]),
+            "product_model": str(row["product_model"] or ""), "component": str(row["component"] or ""),
+            "description": str(row["description"] or ""),
         }
 
     @router.get("/firmware/{name}/download")
@@ -340,6 +349,100 @@ def create_firmware_router(ctx: HubContext) -> APIRouter:
                 "Cache-Control": "private, no-cache",
             },
         )
+
+    @router.post("/firmware/upload")
+    async def device_upload_firmware(
+        request: Request,
+        name: str = Query(min_length=1, max_length=255),
+        version: str = Query(min_length=1, max_length=64),
+        product_model: str = Query(default="", max_length=64),
+        component: str = Query(default="", max_length=64),
+        description: str = Query(default="", max_length=500),
+        set_active: bool = Query(default=True),
+        device: Any = Depends(require_device),
+    ) -> dict[str, Any]:
+        """终端把本地新登记的固件上传到 Hub 固件仓并发布下发（与控制台上传同规则，双向同步用）。"""
+        import os
+
+        filename = str(name).replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if not valid_firmware_name(filename):
+            raise HTTPException(422, f"固件名 {filename!r} 不能用作文件名")
+        db = ctx.data_for(device["site_code"])
+        store = ctx.firmware
+        store.root.mkdir(parents=True, exist_ok=True)
+        staging = store.root / f".staging-dev-{os.getpid()}-{uuid.uuid4().hex}.tmp"
+        size = 0
+        try:
+            with open(staging, "wb") as handle:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_FIRMWARE_BYTES:
+                        raise HTTPException(422, f"固件文件超过 {MAX_FIRMWARE_BYTES // (1024 * 1024)} MB 上限")
+                    await run_in_threadpool(handle.write, chunk)
+            if size == 0:
+                raise HTTPException(422, "固件文件内容是空的")
+            with open(staging, "rb") as handle:
+                sha256, stored = await run_in_threadpool(store.save_stream, handle)
+        finally:
+            staging.unlink(missing_ok=True)
+        current = db.one("SELECT COALESCE(MAX(revision), 0) AS revision FROM firmware WHERE name = ?", (filename,))
+        actor = f"终端 {device['name'] or device['station_code']}"
+        result = ctx.apply(
+            db,
+            "firmware",
+            filename,
+            "upsert",
+            {
+                "version": version.strip(),
+                "product_model": product_model.strip(),
+                "component": component.strip(),
+                "description": description.strip(),
+                "size": stored,
+                "sha256": sha256,
+                "set_active": set_active,
+                "updated_at": utc_now(),
+            },
+            int(current["revision"]),
+            actor=actor,
+            merge_latest=True,
+        )
+        await run_in_threadpool(store.sweep_orphans, db.all)
+        return {"revision": int(result["revision"]), "sha256": sha256, "size": stored}
+
+    @router.post("/firmware/activate-sha")
+    def device_activate_firmware(payload: dict[str, Any] = Body(...), device: Any = Depends(require_device)) -> dict[str, Any]:
+        """终端切换当前版本指针后同步到 Hub（按名称 + sha256 找到 Hub 版本行设为当前并广播）。"""
+        db = ctx.data_for(device["site_code"])
+        name = str(payload.get("name") or "").strip()
+        sha256 = str(payload.get("sha256") or "").strip().lower()
+        row = db.one(
+            "SELECT id, version FROM firmware WHERE name = ? AND sha256 = ? AND deleted_at IS NULL "
+            "ORDER BY revision DESC LIMIT 1",
+            (name, sha256),
+        )
+        if row is None:
+            raise HTTPException(404, f"固件 {name} 的该版本不在 Hub 固件仓中")
+        actor = f"终端 {device['name'] or device['station_code']}"
+        ctx.apply_activate_firmware(db, str(row["id"]), actor=actor)
+        return {"ok": True, "version": str(row["version"])}
+
+    @router.delete("/firmware/{name}")
+    def device_delete_firmware(name: str, device: Any = Depends(require_device)) -> dict[str, Any]:
+        """终端删除本地固件后同步删除到 Hub（Hub 上会校验是否仍被流程引用）。"""
+        db = ctx.data_for(device["site_code"])
+        current = db.one(
+            "SELECT revision FROM firmware WHERE name = ? ORDER BY (deleted_at IS NULL) DESC, active DESC LIMIT 1",
+            (name,),
+        )
+        if current is None:
+            return {"ok": True, "deleted": False}
+        actor = f"终端 {device['name'] or device['station_code']}"
+        ctx.apply(
+            db, "firmware", name, "delete", {"updated_at": utc_now()},
+            int(current["revision"]), actor=actor, merge_latest=True,
+        )
+        return {"ok": True, "deleted": True}
+
 
     return router
 

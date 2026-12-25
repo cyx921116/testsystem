@@ -117,6 +117,7 @@ def accumulate_activity(
     previous_at: str | None,
     now: datetime,
     *,
+    device_pk: int = 0,
     offline_after_s: int = OFFLINE_AFTER_S,
     testing: bool = False,
     debug: bool = False,
@@ -141,15 +142,16 @@ def accumulate_activity(
         pieces = [(_bucket(window_start), seconds - tail), (_bucket(now), tail)]
     for bucket, span in pieces:
         connection.execute(
-            "INSERT INTO device_activity(site_code, station_code, bucket, online_s, busy_s, testing_s, debug_s, "
-            "aging_s, flash_s, heartbeats) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1) "
-            "ON CONFLICT(site_code, station_code, bucket) DO UPDATE SET online_s = device_activity.online_s + excluded.online_s, "
-            "busy_s = device_activity.busy_s + excluded.busy_s, "
+            "INSERT INTO device_activity(site_code, device_pk, station_code, bucket, online_s, busy_s, testing_s, debug_s, "
+            "aging_s, flash_s, heartbeats) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1) "
+            "ON CONFLICT(site_code, device_pk, bucket) DO UPDATE SET online_s = device_activity.online_s + excluded.online_s, "
+            "busy_s = device_activity.busy_s + excluded.busy_s, station_code = excluded.station_code, "
             "testing_s = device_activity.testing_s + excluded.testing_s, debug_s = device_activity.debug_s + excluded.debug_s, "
             "aging_s = device_activity.aging_s + excluded.aging_s, flash_s = device_activity.flash_s + excluded.flash_s, "
             "heartbeats = device_activity.heartbeats + 1",
             (
                 site_code,
+                int(device_pk),
                 station_code,
                 bucket,
                 span,
@@ -255,6 +257,7 @@ def _terminal(row: Any, latest: int, cutoff: str, now: datetime) -> dict[str, An
     except (TypeError, ValueError):
         queue = 0
     return {
+        "device_pk": int(row["device_pk"]) if row["device_pk"] is not None else 0,
         "station_code": row["station_code"],
         "name": row["name"],
         "site_code": row["site_code"],
@@ -289,10 +292,10 @@ def build_live(db: Any, identity: Any, *, now: datetime | None = None, offline_a
     latest_row = db.one("SELECT COALESCE(MAX(revision), 0) AS revision FROM changes")
     latest = int(latest_row["revision"] if latest_row else 0)
     rows = identity.all(
-        "SELECT d.station_code, d.name, d.site_code, d.device_id, d.app_version, d.last_seen_at, d.enabled, "
+        "SELECT d.id AS device_pk, d.station_code, d.name, d.site_code, d.device_id, d.app_version, d.last_seen_at, d.enabled, "
         "s.master_cursor, s.status_json FROM devices d "
-        "LEFT JOIN device_status s ON s.site_code = d.site_code AND s.station_code = d.station_code "
-        f"WHERE d.station_code <> ? ORDER BY d.station_code",
+        "LEFT JOIN device_status s ON s.device_pk = d.id "
+        f"WHERE d.station_code <> ? ORDER BY d.station_code, d.id",
         (SITE_WIDE,),
     )
     terminals = [_terminal(row, latest, cutoff, now) for row in rows]
@@ -355,13 +358,14 @@ def create_live_router(ctx: HubContext) -> APIRouter:
         aging = payload.aging is not None and any(item.status == "RUNNING" for item in payload.aging.channels)
         with ctx.identity.transaction() as connection:
             connection.execute(
-                "UPDATE devices SET last_seen_at = ?, app_version = ? WHERE site_code = ? AND station_code = ?",
-                (now, version, device["site_code"], device["station_code"]),
+                "UPDATE devices SET last_seen_at = ?, app_version = ? WHERE id = ?",
+                (now, version, int(device["id"])),
             )
-            # 先读上一次心跳的时间再覆盖它：两次心跳之间的时长记进工站活动（按小时累计）
+            # 先读上一次心跳的时间再覆盖它：两次心跳之间的时长记进本机活动（按小时累计，同工站多机分行）
+            device_pk = int(device["id"])
             previous = connection.execute(
-                "SELECT reported_at FROM device_status WHERE site_code = ? AND station_code = ?",
-                (device["site_code"], device["station_code"]),
+                "SELECT reported_at FROM device_status WHERE device_pk = ?",
+                (device_pk,),
             ).fetchone()
             try:
                 accumulate_activity(
@@ -370,6 +374,7 @@ def create_live_router(ctx: HubContext) -> APIRouter:
                     device["station_code"],
                     previous["reported_at"] if previous is not None else None,
                     datetime.now(UTC),
+                    device_pk=device_pk,
                     testing=payload.run is not None,
                     debug=payload.debug,
                     aging=aging,
@@ -378,14 +383,16 @@ def create_live_router(ctx: HubContext) -> APIRouter:
             except Exception:  # noqa: BLE001 - 活动时长记不上不能影响心跳本身
                 logger.exception("累计工站活动时长失败")
             connection.execute(
-                "INSERT INTO device_status(site_code, station_code, device_id, app_version, master_cursor, "
-                "status_json, reported_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(site_code, station_code) DO UPDATE SET device_id = excluded.device_id, "
+                "INSERT INTO device_status(site_code, device_pk, station_code, device_id, app_version, master_cursor, "
+                "status_json, reported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(site_code, device_pk) DO UPDATE SET device_id = excluded.device_id, "
+                "station_code = excluded.station_code, "
                 "app_version = excluded.app_version, "
                 "master_cursor = MAX(device_status.master_cursor, excluded.master_cursor), "
                 "status_json = excluded.status_json, reported_at = excluded.reported_at",
                 (
                     device["site_code"],
+                    device_pk,
                     device["station_code"],
                     payload.device_id or str(device["device_id"] or ""),
                     version,

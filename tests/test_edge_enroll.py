@@ -231,28 +231,18 @@ def test_retry_resumes_when_the_minute_is_over(link):
     assert enroll_requests(link) == 2
 
 
-def test_station_taken_waits_for_the_admin_and_then_recovers(link):
-    """工站编号被另一台终端占用：终端报“找管理员重置 token”并等；管理员重置后（下一次重试时）自己接上。"""
+def test_same_station_second_terminal_enrolls_and_both_stay_connected(link):
+    """同一工站编号下第二台电脑接入不再报 station_taken：两台各自持有独立 token，同时可握手与拉数据。"""
     manager = link.manager
     other = link.hub.post("/api/v1/enroll", json={"station_code": "ST-A", "device_id": "dev_other_00001"})
     assert other.status_code == 200, other.text
-    with pytest.raises(HubResponseError) as refused:
-        manager._prepare()
-    assert refused.value.status == 409 and refused.value.payload["code"] == "station_taken"
-    assert "重置 token" in str(refused.value) and "系统设置" in str(refused.value)
-    for _ in range(3):
-        with pytest.raises(HubError) as waiting:
-            manager._prepare()
-    assert enroll_requests(link) == 1, "等管理员处理期间不反复去问"
-    manager._mark_error(str(waiting.value))  # 后台线程写进状态页的就是这句
-    shown = manager.status()["last_error"]
-    assert "被拒" in shown and "重置 token" in shown and "系统设置" in shown, "页面上能看到该去找管理员做什么"
-
-    assert link.hub.post("/api/hub/devices/ST-A/token").status_code == 200
-    manager._auth_retry_after = time.monotonic() - 1
     client = manager._prepare()
     assert client is not None and client.pull_changes(0)["latest"] >= 0
-    assert hub_devices(link.hub)["ST-A"]["device_id"] == hub_settings.device_id(link.edge)
+    other_token = other.json()["token"]
+    assert link.hub.post("/api/v1/handshake", headers={"Authorization": f"Bearer {other_token}"},
+                         json={"device_id": "dev_other_00001", "station_code": "ST-A"}).status_code == 200
+    device_ids = {row["device_id"] for row in link.hub.get("/api/hub/devices").json() if row["station_code"] == "ST-A"}
+    assert device_ids == {"dev_other_00001", hub_settings.device_id(link.edge)}
 
 
 def test_disabled_terminal_is_told_why(link):

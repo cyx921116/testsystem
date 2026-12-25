@@ -36,10 +36,16 @@ def _flash_refs(definition: Any) -> list[str]:
         return refs
     for node in iter_test_nodes(definition):
         for action in (node.get("actions") if isinstance(node, dict) else None) or []:
-            if isinstance(action, dict) and action.get("type") == "flash":
+            if not isinstance(action, dict):
+                continue
+            raw = None
+            if action.get("type") == "flash":
                 raw = action.get("firmware")
-                if isinstance(raw, str) and raw.strip() and "${" not in raw and raw.strip() not in refs:
-                    refs.append(raw.strip())
+            elif action.get("type") == "execute" and action.get("operation") == "firmware_upgrade":
+                params = action.get("params") if isinstance(action.get("params"), dict) else {}
+                raw = params.get("firmware")
+            if isinstance(raw, str) and raw.strip() and "${" not in raw and raw.strip() not in refs:
+                refs.append(raw.strip())
     return refs
 
 
@@ -259,8 +265,19 @@ def process(db: Any, client: HubClient, row: Any) -> bool:
             # 钉住的指定版本：不动当前 active 指针、不替换正在使用的当前版本文件，直接存成非当前版本
             base, _, version = name.rpartition("@")
             version = str(payload.get("version") or version)
+            try:
+                meta = client.get_firmware_manifest(base, version)
+            except HubError:
+                meta = {}
             with client.download_firmware_version(base, version) as path:
-                register_firmware(path, version, "", "", "", set_active=False)
+                register_firmware(
+                    path, version, str(meta.get("product_model") or payload.get("product_model") or ""),
+                    str(meta.get("description") or ""), str(meta.get("component") or payload.get("component") or ""),
+                    set_active=False,
+                )
+            from . import firmware_push
+
+            firmware_push.mark_synced_name(db, str(payload.get("base_name") or base))
         else:
             if _in_use(db, name):
                 raise HubError("有烧录任务正在使用这份固件，等任务结束后自动更新")
@@ -268,6 +285,9 @@ def process(db: Any, client: HubClient, row: Any) -> bool:
                 _remove(name)
             else:
                 _install(db, client, name, payload)
+        from . import firmware_push
+
+        firmware_push.mark_synced_name(db, name)
     except (HubError, FlashError, OSError, ValueError) as exc:
         attempts = int(row["attempts"] or 0) + 1
         message = str(exc)[:500]

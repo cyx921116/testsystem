@@ -129,6 +129,9 @@ class AuthService:
         # 登录前置检查（参数：IP、用户名），抛 HTTPException 即拒绝本次登录：
         # 对公网开放的服务（云端汇总服务）用它做失败次数限流；终端与厂内 Hub 不设置
         self.login_guard: Callable[[str, str], None] | None = None
+        # 终端本地账号变更钩子（参数 op: "upsert"/"delete"、username），由 app.py 接到同步发件箱；
+        # Hub 从主数据变更流下发应用时直接写 SQL 不经过这里，不会回流
+        self.user_changed: Callable[[str, str], None] | None = None
         self._login_hints: tuple[float, list[dict[str, Any]]] | None = None  # (过期时刻, 提示列表)
         self.features: dict[str, str] = dict(FEATURES if features is None else features)
         self.role_defaults: dict[str, list[str]] = {
@@ -338,6 +341,7 @@ class AuthService:
                     1 if previous is None else previous + 1, now, now,
                 ),
             )
+        self._notify_user_change("upsert", username)
         row = self.db.one("SELECT * FROM users WHERE username = ?", (username,))
         return self._public_user(row)
 
@@ -353,6 +357,7 @@ class AuthService:
             "UPDATE users SET features = ?, updated_at = ? WHERE username = ?",
             (json_dumps(validated), utc_now(), username),
         )
+        self._notify_user_change("upsert", username)
         return self._public_user(self.db.one("SELECT * FROM users WHERE username = ?", (username,)))
 
     def set_enabled(self, username: str, enabled: bool, current_username: str) -> dict[str, Any]:
@@ -378,6 +383,7 @@ class AuthService:
                 (int(enabled), utc_now(), username),
             )
         self._login_hints = None
+        self._notify_user_change("upsert", username)
         return self._public_user(self.db.one("SELECT * FROM users WHERE username = ?", (username,)))
 
     def delete_user(self, username: str) -> None:
@@ -399,6 +405,7 @@ class AuthService:
             deleted = self._deleted_sessions(connection)
             deleted[username] = max(int(row["session_version"]), deleted.get(username, 0))
             self._save_deleted_sessions(connection, deleted)
+        self._notify_user_change("delete", username)
 
     def reset_password(self, username: str, new_password: str) -> None:
         """管理员重置他人密码：无需旧密码，重置后该用户所有会话失效。"""
@@ -423,6 +430,18 @@ class AuthService:
             "updated_at = ? WHERE username = ?",
             (salt, _password_hash(password, salt), utc_now(), username),
         )
+        self._notify_user_change("upsert", username)
+
+    def _notify_user_change(self, op: str, username: str) -> None:
+        hook = self.user_changed
+        if hook is None:
+            return
+        try:
+            hook(op, username)
+        except Exception:  # noqa: BLE001 - 同步入队失败不应让已提交的账号操作变成 500
+            from .utils import log_exception
+
+            log_exception()
 
 
 class LoginPayload(BaseModel):

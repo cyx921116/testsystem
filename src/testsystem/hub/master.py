@@ -1,4 +1,4 @@
-"""Hub 主数据：产品/工站/流程/固件/维修的校验、写入与分发。
+"""Hub 主数据：产品/工站/流程/固件/终端账号(user)/维修的校验、写入与分发。
 
 写入只有一个入口 ``apply_change``——终端推送（设备 token）、控制台（浏览器用户）、以后云端下发都调它：
 校验 → 在同一个 BEGIN IMMEDIATE 事务里比较并发基线、写实体行、追加变更日志 → 提交后唤醒长轮询的终端。
@@ -6,8 +6,10 @@
 
 并发控制：
 - 每个实体带 ``revision``（最后一次变更的全局 revision）；
-- 写入时带 ``base_revision``；与当前一致才接受，否则 409 并返回远端实体；
-- 内容哈希一致视为已同步（幂等），不产生新版本。
+- 写入时带 ``base_revision``；默认与当前一致才接受，否则 409 并返回远端实体；
+- 终端自动同步带 ``merge_latest=True`` 时（产品/工站/流程/终端账号）基线不一致按 ``updated_at``
+  编辑时间最新者胜出自动收敛（流程版本号自动递增留档历史版本），只有本地版本比 Hub 旧才返回 409；
+  固件 ``merge_latest`` 以最后到达 Hub 发布的版本为准；内容一致幂等返回不产生新 revision。
 
 终端用 ``GET /api/v1/master/changes?since=N[&wait=秒]`` 增量拉取：没有新变更时在服务端挂起等待
 （长轮询），一有变更立即返回，所以发布到终端生效通常在一秒左右。通知只决定“多快”：丢了也只是
@@ -26,14 +28,16 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from ..compiler import FirmwareResolver, ScriptValidationError, compile_script, iter_test_nodes
+import secrets
+
 from ..utils import flow_content_hash, json_dumps, new_id, sha256_json, utc_now
 from .context import HubContext
-from .devices import SITE_WIDE, device_dependency
+from .devices import SITE_WIDE, device_dependency, instance_id
 from .firmware import FirmwareStore, flows_using_firmware, valid_firmware_name, valid_sha256
 from .stats_common import note_data_changed
 
 #: 主数据实体，按终端的应用顺序排列：固件先于流程（流程编译要查固件仓），产品 / 工站先于流程（引用校验）
-ENTITY_ORDER = ("firmware", "product", "station", "flow", "repair")
+ENTITY_ORDER = ("firmware", "product", "station", "flow", "user", "repair")
 ENTITIES = frozenset(ENTITY_ORDER)
 #: 上报到云端时转发的实体。固件不转发——云端不保存固件文件，只转发一份清单没有意义
 RELAY_ENTITIES = frozenset(("product", "station", "flow", "repair"))
@@ -51,6 +55,7 @@ _TABLES = {
     "product": ("products", "code"),
     "station": ("stations", "code"),
     "flow": ("flows", "uid"),
+    "user": ("terminal_accounts", "username"),
     "firmware": ("firmware", "name"),
     "repair": ("repairs", "id"),
 }
@@ -59,11 +64,12 @@ _TABLES = {
 class MasterPushPayload(BaseModel):
     """终端推送一条主数据：entity/key/op/base_revision/payload。"""
 
-    entity: str = Field(pattern="^(product|station|flow)$")
+    entity: str = Field(pattern="^(product|station|flow|user)$")
     key: str = Field(min_length=1, max_length=120)
     op: str = Field(default="upsert", pattern="^(upsert|delete)$")
     base_revision: int = Field(default=0, ge=0)
     payload: dict[str, Any] = Field(default_factory=dict)
+    merge_latest: bool = Field(default=False)
 
 
 # ---------- 校验 ----------
@@ -253,6 +259,7 @@ def apply_change(
     firmware: FirmwareResolver | None = None,
     store: FirmwareStore | None = None,
     notifier: Any = None,
+    merge_latest: bool = False,
 ) -> dict[str, Any]:
     """写入一条主数据变更并返回 ``{revision, entity, key, content_hash}``（删除时带 ``deleted``）。
 
@@ -287,6 +294,8 @@ def apply_change(
             content_hash = normalized["sha256"]
         elif entity == "repair":
             normalized = _validate_repair(key, payload)
+        elif entity == "user":
+            normalized, content_hash = _validate_user(key, payload)
         else:
             normalized, content_hash, compiled = _validate_flow(db, key, payload, firmware)
             normalized["definition"] = compiled
@@ -301,7 +310,14 @@ def apply_change(
             normalized["id"] = int(key)
         current = _current_conn(connection, entity, key)
         if op == "delete":
-            result = _delete_conn(connection, entity, key, current, base_revision)
+            eff_base = int(base_revision)
+            if merge_latest and current is not None and current["deleted_at"] is None:
+                inc_ts = str(payload.get("updated_at") or "")
+                cur_raw = current["client_updated_at"] if "client_updated_at" in current.keys() else None
+                cur_ts = str(cur_raw or current["updated_at"] or "")
+                if not inc_ts or inc_ts >= cur_ts:
+                    eff_base = int(current["revision"])
+            result = _delete_conn(connection, entity, key, current, eff_base)
             changed = bool(result.get("deleted_now"))
             if changed and entity == "firmware":
                 discarded_hash = str(current["sha256"] or "")
@@ -310,13 +326,39 @@ def apply_change(
                 if int(base_revision) != int(current["revision"]) and not _same_content(
                     entity, current, normalized, content_hash
                 ):
-                    raise HTTPException(
-                        409,
-                        detail={"message": "主数据版本冲突", "remote": _remote(entity, current)},
-                    )
+                    superseded = False
+                    if merge_latest:
+                        if entity == "firmware":
+                            superseded = True
+                        else:
+                            inc_ts = str(payload.get("updated_at") or normalized.get("client_updated_at") or "")
+                            cur_ts = str(current["client_updated_at"] or current["updated_at"] or "")
+                            superseded = bool(inc_ts and inc_ts >= cur_ts)
+                    if not superseded:
+                        raise HTTPException(
+                            409,
+                            detail={"message": "主数据版本冲突", "remote": _remote(entity, current)},
+                        )
+                    if entity == "flow":
+                        candidate_version = max(int(normalized["version"]), int(current["version"]) + 1)
+                        while True:
+                            candidate_hash = flow_content_hash(
+                                normalized["name"], normalized["product_model"], normalized["station_code"],
+                                candidate_version, normalized["enabled"], normalized["definition"],
+                            )
+                            existing_ver = connection.execute(
+                                "SELECT content_hash FROM flow_versions WHERE uid = ? AND version = ?",
+                                (key, candidate_version),
+                            ).fetchone()
+                            if existing_ver is None or str(existing_ver["content_hash"]) == candidate_hash:
+                                break
+                            candidate_version += 1
+                        normalized["version"] = candidate_version
+                        content_hash = candidate_hash
                 if _same_content(entity, current, normalized, content_hash):
                     result = _accepted(entity, key, int(current["revision"]), _current_hash(current, entity))
             if result is None:
+                normalized["client_updated_at"] = str(payload.get("updated_at") or normalized.get("client_updated_at") or "") or utc_now()
                 if entity == "flow" and current is not None:
                     _check_flow_version_conn(connection, key, current, normalized, content_hash)
                 revision = _start_change(connection, entity, key, "upsert")
@@ -375,6 +417,94 @@ def activate_firmware_version(
     return result
 
 
+
+
+def _validate_user(key: str, data: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """校验一条终端账号全量载荷（含密码盐与哈希；Hub 页面改密时可传明文 password 字段在服务端哈希）。"""
+    from ..auth import (
+        FEATURES as TERMINAL_FEATURES,
+        ROLES,
+        USERNAME_PATTERN,
+        _password_hash,
+        _validate_password,
+    )
+
+    username = str(key or "").strip()
+    if not USERNAME_PATTERN.fullmatch(username):
+        raise HTTPException(422, "用户名需以字母开头，2~32 位，仅含字母、数字、点、下划线或连字符")
+    display_name = _text(data.get("display_name"), 64)
+    if not display_name:
+        raise HTTPException(422, "显示名称不能为空")
+    role = str(data.get("role") or "operator")
+    if role not in ROLES:
+        raise HTTPException(422, "角色仅支持 admin、engineer 或 operator")
+
+    features_raw = data.get("features")
+    if role == "admin":
+        stored_features = None
+    elif features_raw is None:
+        stored_features = None
+    elif isinstance(features_raw, list):
+        unknown = [str(item) for item in features_raw if str(item) not in TERMINAL_FEATURES]
+        if unknown:
+            raise HTTPException(422, f"未知功能：{'、'.join(unknown)}")
+        ordered = [key for key in TERMINAL_FEATURES if key in {str(item) for item in features_raw}]
+        stored_features = json_dumps(ordered)
+    else:
+        raise HTTPException(422, "features 必须是功能键列表或 null")
+
+    password_plain = data.get("password")
+    if password_plain is not None and str(password_plain) != "":
+        password_text = str(password_plain)
+        _validate_password(password_text)
+        salt = secrets.token_hex(16)
+        pwd_hash = _password_hash(password_text, salt)
+    else:
+        salt = str(data.get("password_salt") or "").strip()
+        pwd_hash = str(data.get("password_hash") or "").strip()
+        if not salt or not pwd_hash:
+            raise HTTPException(422, "账号载荷缺少密码盐或密码哈希")
+
+    enabled = 1 if data.get("enabled", True) else 0
+    edit_ts = str(data.get("updated_at") or data.get("client_updated_at") or "").strip() or utc_now()
+    normalized = {
+        "username": username,
+        "display_name": display_name,
+        "role": role,
+        "features": stored_features,
+        "password_salt": salt,
+        "password_hash": pwd_hash,
+        "enabled": enabled,
+        "client_updated_at": edit_ts,
+    }
+    content_hash = sha256_json({
+        "display_name": display_name,
+        "role": role,
+        "features": stored_features,
+        "password_salt": salt,
+        "password_hash": pwd_hash,
+        "enabled": enabled,
+    })
+    return normalized, content_hash
+
+
+def _upsert_user(connection: Any, key: str, data: dict[str, Any], revision: int) -> None:
+    now = utc_now()
+    connection.execute(
+        "INSERT INTO terminal_accounts(username, display_name, role, features, password_salt, password_hash, "
+        "enabled, revision, client_updated_at, created_at, updated_at, deleted_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) "
+        "ON CONFLICT(username) DO UPDATE SET display_name = excluded.display_name, role = excluded.role, "
+        "features = excluded.features, password_salt = excluded.password_salt, "
+        "password_hash = excluded.password_hash, enabled = excluded.enabled, revision = excluded.revision, "
+        "client_updated_at = excluded.client_updated_at, updated_at = excluded.updated_at, deleted_at = NULL",
+        (
+            key, data["display_name"], data["role"], data["features"], data["password_salt"], data["password_hash"],
+            data["enabled"], revision, str(data.get("client_updated_at") or now), now, now,
+        ),
+    )
+
+
 def _write_conn(
     connection: Any, entity: str, key: str, data: dict[str, Any], content_hash: str, revision: int, actor: str
 ) -> None:
@@ -386,6 +516,8 @@ def _write_conn(
         _upsert_firmware(connection, key, data, revision, actor)
     elif entity == "repair":
         _upsert_repair(connection, key, data, revision, actor)
+    elif entity == "user":
+        _upsert_user(connection, key, data, revision)
     else:
         _upsert_flow(connection, key, data, content_hash, revision, actor)
 
@@ -452,11 +584,17 @@ def _tombstone_row(
             return False
         _relay_upsert_conn(connection, entity, key, payload or {}, revision)
     table, column = _TABLES[entity]
-    enabled = ", enabled = 0" if entity in ("product", "station", "flow") else ""
-    connection.execute(
-        f"UPDATE {table} SET deleted_at = ?{enabled}, revision = ? WHERE {column} = ?",
-        (changed_at, revision, _key_value(entity, key)),
-    )
+    enabled = ", enabled = 0" if entity in ("product", "station", "flow", "user") else ""
+    if entity in ("product", "station", "flow", "user"):
+        connection.execute(
+            f"UPDATE {table} SET deleted_at = ?{enabled}, revision = ?, client_updated_at = ? WHERE {column} = ?",
+            (changed_at, revision, changed_at, _key_value(entity, key)),
+        )
+    else:
+        connection.execute(
+            f"UPDATE {table} SET deleted_at = ?{enabled}, revision = ? WHERE {column} = ?",
+            (changed_at, revision, _key_value(entity, key)),
+        )
     return True
 
 
@@ -479,24 +617,25 @@ def _next_repair_id_conn(connection: Any) -> int:
 def _upsert_product(connection: Any, key: str, data: dict[str, Any], revision: int) -> None:
     now = utc_now()
     connection.execute(
-        "INSERT INTO products(code, name, spec, description, enabled, revision, updated_at, deleted_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, NULL) "
+        "INSERT INTO products(code, name, spec, description, enabled, revision, updated_at, client_updated_at, deleted_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL) "
         "ON CONFLICT(code) DO UPDATE SET name = excluded.name, spec = excluded.spec, "
         "description = excluded.description, enabled = excluded.enabled, revision = excluded.revision, "
-        "updated_at = excluded.updated_at, deleted_at = NULL",
-        (key, data["name"], data["spec"], data["description"], data["enabled"], revision, now),
+        "updated_at = excluded.updated_at, client_updated_at = excluded.client_updated_at, deleted_at = NULL",
+        (key, data["name"], data["spec"], data["description"], data["enabled"], revision, now, str(data.get("client_updated_at") or now)),
     )
 
 
 def _upsert_station(connection: Any, key: str, data: dict[str, Any], revision: int) -> None:
     now = utc_now()
     connection.execute(
-        "INSERT INTO stations(code, name, line, station_type, product_model, enabled, revision, updated_at, deleted_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL) "
+        "INSERT INTO stations(code, name, line, station_type, product_model, enabled, revision, updated_at, client_updated_at, deleted_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) "
         "ON CONFLICT(code) DO UPDATE SET name = excluded.name, line = excluded.line, "
         "station_type = excluded.station_type, product_model = excluded.product_model, "
-        "enabled = excluded.enabled, revision = excluded.revision, updated_at = excluded.updated_at, deleted_at = NULL",
-        (key, data["name"], data["line"], data["station_type"], data["product_model"], data["enabled"], revision, now),
+        "enabled = excluded.enabled, revision = excluded.revision, updated_at = excluded.updated_at, "
+        "client_updated_at = excluded.client_updated_at, deleted_at = NULL",
+        (key, data["name"], data["line"], data["station_type"], data["product_model"], data["enabled"], revision, now, str(data.get("client_updated_at") or now)),
     )
 
 
@@ -538,12 +677,12 @@ def _upsert_flow(
     definition_json = json_dumps(data["definition"])
     connection.execute(
         "INSERT INTO flows(uid, id, name, product_model, station_code, version, enabled, definition_json, "
-        "content_hash, revision, step_count, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) "
+        "content_hash, revision, step_count, updated_at, client_updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) "
         "ON CONFLICT(uid) DO UPDATE SET name = excluded.name, product_model = excluded.product_model, "
         "station_code = excluded.station_code, version = excluded.version, enabled = excluded.enabled, "
         "definition_json = excluded.definition_json, content_hash = excluded.content_hash, "
         "revision = excluded.revision, step_count = excluded.step_count, "
-        "updated_at = excluded.updated_at, deleted_at = NULL",
+        "updated_at = excluded.updated_at, client_updated_at = excluded.client_updated_at, deleted_at = NULL",
         (
             key,
             flow_id,
@@ -557,6 +696,7 @@ def _upsert_flow(
             revision,
             int(data.get("step_count") or 0),
             now,
+            str(data.get("client_updated_at") or now),
         ),
     )
     connection.execute(
@@ -742,21 +882,24 @@ def load_changes(db: Any, since: int, limit: int) -> dict[str, Any]:
     return {"changes": items, "next_since": next_since, "latest": latest, "has_more": next_since < latest}
 
 
-def record_cursor(db: Any, site_code: str, station_code: str, cursor: int) -> None:
-    """记下一台终端已经拿到的主数据版本（“流程已下发到几台”按它算）。只增不减。"""
+def record_cursor(
+    db: Any, site_code: str, station_code: str, cursor: int, *, device_pk: int | None = None
+) -> None:
+    """记下一台终端已经拿到的主数据版本（“流程已下发到几台”按它算）。只增不减，同工站多台各记各的。"""
     cursor = int(cursor)
     if cursor <= 0:
         return
-    row = db.one(
-        "SELECT master_cursor FROM device_status WHERE site_code = ? AND station_code = ?",
-        (site_code, station_code),
-    )
+    if not device_pk:
+        dev = db.one("SELECT id FROM devices WHERE site_code = ? AND station_code = ? ORDER BY id LIMIT 1", (site_code, station_code))
+        device_pk = int(dev["id"]) if dev is not None else 0
+    row = db.one("SELECT master_cursor FROM device_status WHERE device_pk = ?", (int(device_pk),))
     if row is not None and int(row["master_cursor"]) >= cursor:
         return
     db.execute(
-        "INSERT INTO device_status(site_code, station_code, master_cursor, reported_at) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT(site_code, station_code) DO UPDATE SET master_cursor = excluded.master_cursor",
-        (site_code, station_code, cursor, utc_now()),
+        "INSERT INTO device_status(site_code, device_pk, station_code, master_cursor, reported_at) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(site_code, device_pk) DO UPDATE SET master_cursor = excluded.master_cursor, "
+        "station_code = excluded.station_code",
+        (site_code, int(device_pk), station_code, cursor, utc_now()),
     )
 
 
@@ -778,8 +921,22 @@ def create_master_router(ctx: HubContext) -> APIRouter:
             payload.op,
             payload.payload,
             payload.base_revision,
-            actor=str(device["station_code"]),
+            actor=f"终端 {device['name'] or device['station_code']}",
+            merge_latest=payload.merge_latest,
         )
+
+    @router.get("/terminal-users")
+    def terminal_user_snapshot(device: Any = Depends(require_device)) -> dict[str, Any]:
+        """设备侧拉取终端账号全量快照（含口令哈希，供离线登录；初始 revision=0 的种子账号靠它首次对齐）。"""
+        if device["station_code"] == SITE_WIDE:
+            raise HTTPException(403, "站点接入账号不能拉取终端登录账号")
+        db = ctx.data_for(device["site_code"])
+        rows = db.all("SELECT * FROM terminal_accounts WHERE deleted_at IS NULL ORDER BY username")
+        return {
+            "hub_id": instance_id(db),
+            "users": [entity_payload("user", r) for r in rows],
+            "server_time": utc_now(),
+        }
 
     @router.get("/changes")
     async def changes(
@@ -801,7 +958,8 @@ def create_master_router(ctx: HubContext) -> APIRouter:
                 result = await run_in_threadpool(load_changes, db, since, limit)
         if device["station_code"] != SITE_WIDE:
             await run_in_threadpool(
-                record_cursor, ctx.identity, device["site_code"], device["station_code"], result["next_since"]
+                record_cursor, ctx.identity, device["site_code"], device["station_code"], result["next_since"],
+                device_pk=int(device["id"]),
             )
         return result
 
@@ -879,6 +1037,8 @@ def _revision_of(change: dict[str, Any]) -> int:
 
 def _relay_upsert_conn(connection: Any, entity: str, key: str, payload: dict[str, Any], revision: int) -> None:
     """云端落一条上报的实体：内容已在厂内 Hub 校验过，这里只做字段规范化，不再编译流程。"""
+    if entity == "user":
+        raise HTTPException(422, "终端账号不参与云端上报")
     if entity == "product":
         _upsert_product(connection, key, _validate_product(key, payload), revision)
     elif entity == "station":
@@ -978,6 +1138,19 @@ def entity_payload(entity: str, row: Any) -> dict[str, Any]:
             "deleted": bool(row["deleted_at"]),
             "revision": int(row["revision"]),
         }
+    if entity == "user":
+        return {
+            "username": row["username"],
+            "display_name": row["display_name"],
+            "role": row["role"],
+            "features": json.loads(row["features"]) if row["features"] else None,
+            "password_salt": row["password_salt"],
+            "password_hash": row["password_hash"],
+            "enabled": bool(row["enabled"]),
+            "updated_at": str(row["client_updated_at"] or row["updated_at"] or ""),
+            "deleted": bool(row["deleted_at"]),
+            "revision": int(row["revision"]),
+        }
     if entity == "firmware":
         # 只有清单，没有文件本体：终端看到后按 name 去下载，再按 sha256 / size 校验。
         # id / active 标出这是哪个版本行、是不是当前版本（老终端会忽略这两个新字段）
@@ -1015,6 +1188,7 @@ def entity_payload(entity: str, row: Any) -> dict[str, Any]:
         "enabled": bool(row["enabled"]),
         "definition": definition,
         "content_hash": row["content_hash"],
+        "updated_at": str(row["client_updated_at"] or row["updated_at"] or ""),
         "deleted": bool(row["deleted_at"]),
         "revision": int(row["revision"]),
     }
@@ -1030,6 +1204,9 @@ def _current_hash(row: Any, entity: str) -> str:
 
 def _same_content(entity: str, row: Any, data: dict[str, Any], content_hash: str) -> bool:
     """当前 Hub 行与本次写入内容是否一致（一致则幂等返回，不产生新版本）。"""
+    if entity == "user":
+        columns = ("display_name", "role", "features", "password_salt", "password_hash")
+        return all(str(row[c] or "") == str(data[c] or "") for c in columns) and int(row["enabled"]) == int(data["enabled"])
     if entity == "flow":
         return str(row["content_hash"] or "") == content_hash and int(row["enabled"]) == int(data["enabled"])
     if entity == "firmware":

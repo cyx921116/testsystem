@@ -1,7 +1,8 @@
 """设备注册与设备侧鉴权：管理员创建设备拿一次性 token，终端用 Bearer token 访问 /api/v1。
 
 token 只保存 SHA-256 哈希；创建/重置时明文只返回一次，页面提示立即复制到终端。
-一个工站一台设备：同一站点内 station_code 唯一，首次握手时把终端生成的 device_id 绑定到该行。
+一台终端一条设备记录：同一站点内允许很多台终端共用一个业务工站编号（station_code 不唯一），
+每台终端靠自己的 device_id 与独立 token 区分；token 首次握手时绑定到该 token 所属的那一行。
 终端也可以凭接入码自助登记（终端自助接入，见 hub/enrollment.py），登记成功后拿到的就是这样的 token。
 
 云端汇总服务复用同一张表，但含义是「站点接入账号」：一个站点一条记录，station_code 固定为
@@ -56,19 +57,19 @@ def _site(site_code: str) -> str:
 
 
 def create_device(db: Any, station_code: str, name: str, site_code: str = "default") -> tuple[dict[str, Any], str]:
-    """创建设备并返回（设备行、明文 token）；该工站已经注册过设备时抛 ValueError。"""
+    """创建设备并返回（设备行、明文 token）；同一工站可有多台终端设备，各自独立 token。"""
     code = str(station_code or "").strip()
     site = _site(site_code)
     if not code or code == SITE_WIDE:
         raise ValueError("工站编号不能为空")
-    if find_device(db, code, site) is not None:
-        raise ValueError(f"工站 {code} 已经注册过设备")
     token = new_token()
-    db.execute(
-        "INSERT INTO devices(station_code, site_code, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-        (code, site, str(name or "").strip(), hash_token(token), utc_now()),
-    )
-    return _public_device(find_device(db, code, site)), token
+    with db.transaction() as connection:
+        cur = connection.execute(
+            "INSERT INTO devices(station_code, site_code, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+            (code, site, str(name or "").strip(), hash_token(token), utc_now()),
+        )
+        row = connection.execute("SELECT * FROM devices WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+    return _public_device(row), token
 
 
 def create_site(db: Any, site_code: str, name: str) -> tuple[dict[str, Any], str]:
@@ -107,36 +108,70 @@ def rename_site(db: Any, site_code: str, name: str) -> dict[str, Any]:
     return _public_device(find_device(db, SITE_WIDE, site_code))
 
 
-def rotate_token(
-    db: Any, station_code: str, site_code: str = "default", *, unbind: bool = False
-) -> tuple[dict[str, Any], str]:
-    """给已有设备换一个新 token（旧 token 立即失效），返回（设备行、明文 token）。
-
-    ``unbind=True`` 同时解除 device_id 的绑定：这个工站编号空出来，开放接入或通用接入码的终端可以自己重新接入
-    （专属接入码仍只认它原来的那台终端），不用管理员再复制粘贴 token。
-    """
+def _resolve_device_row(
+    db: Any,
+    station_code: str,
+    site_code: str,
+    *,
+    device_pk: int | None = None,
+    device_id: str | None = None,
+) -> Any | None:
+    """定位要操作的那一台设备：优先 device_pk，其次 device_id；都未给时按工站取（多台则抛 ValueError）。"""
     site = _site(site_code)
-    if find_device(db, station_code, site) is None:
+    if device_pk is not None and int(device_pk) > 0:
+        return db.one("SELECT * FROM devices WHERE id = ? AND site_code = ?", (int(device_pk), site))
+    if device_id:
+        row = db.one("SELECT * FROM devices WHERE device_id = ? AND site_code = ?", (str(device_id), site))
+        if row is not None and str(row["station_code"]) == station_code:
+            return row
+        return row
+    rows = db.all("SELECT * FROM devices WHERE site_code = ? AND station_code = ? ORDER BY id", (site, station_code))
+    if len(rows) > 1 and station_code != SITE_WIDE:
+        raise ValueError(f"工站 {station_code} 下有多台终端设备，请指定要操作的那一台（device_id）")
+    return rows[0] if rows else None
+
+
+def rotate_token(
+    db: Any,
+    station_code: str,
+    site_code: str = "default",
+    *,
+    unbind: bool = False,
+    device_pk: int | None = None,
+    device_id: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """给指定设备换一个新 token（旧 token 立即失效），返回（设备行、明文 token）。
+
+    ``unbind=True`` 同时解除该行 device_id 的绑定（只影响这一台设备行，不影响同工站其它终端）。
+    """
+    target = _resolve_device_row(db, station_code, site_code, device_pk=device_pk, device_id=device_id)
+    if target is None:
         raise LookupError(f"工站 {station_code} 没有注册设备")
     token = new_token()
     db.execute(
-        "UPDATE devices SET token_hash = ?, device_id = CASE WHEN ? THEN NULL ELSE device_id END "
-        "WHERE site_code = ? AND station_code = ?",
-        (hash_token(token), 1 if unbind else 0, site, station_code),
+        "UPDATE devices SET token_hash = ?, device_id = CASE WHEN ? THEN NULL ELSE device_id END WHERE id = ?",
+        (hash_token(token), 1 if unbind else 0, int(target["id"])),
     )
-    return _public_device(find_device(db, station_code, site)), token
+    row = db.one("SELECT * FROM devices WHERE id = ?", (int(target["id"]),))
+    return _public_device(row), token
 
 
-def set_enabled(db: Any, station_code: str, enabled: bool, site_code: str = "default") -> dict[str, Any]:
-    """启用/停用一台设备；停用后它的 token 立即不可用（历史数据保留）。"""
-    site = _site(site_code)
-    if find_device(db, station_code, site) is None:
+def set_enabled(
+    db: Any,
+    station_code: str,
+    enabled: bool,
+    site_code: str = "default",
+    *,
+    device_pk: int | None = None,
+    device_id: str | None = None,
+) -> dict[str, Any]:
+    """启用/停用一台设备；停用后它的 token 立即不可用（历史数据与同工站其它设备保留）。"""
+    target = _resolve_device_row(db, station_code, site_code, device_pk=device_pk, device_id=device_id)
+    if target is None:
         raise LookupError(f"工站 {station_code} 没有注册设备")
-    db.execute(
-        "UPDATE devices SET enabled = ? WHERE site_code = ? AND station_code = ?",
-        (1 if enabled else 0, site, station_code),
-    )
-    return _public_device(find_device(db, station_code, site))
+    db.execute("UPDATE devices SET enabled = ? WHERE id = ?", (1 if enabled else 0, int(target["id"])))
+    row = db.one("SELECT * FROM devices WHERE id = ?", (int(target["id"]),))
+    return _public_device(row)
 
 
 def find_device(db: Any, station_code: str, site_code: str = "default") -> Any | None:
@@ -168,6 +203,7 @@ def device_from_token(db: Any, token: str | None) -> Any | None:
 def _public_device(row: Any) -> dict[str, Any]:
     """设备行 → 页面/接口输出（剔除 token_hash）。"""
     return {
+        "id": int(row["id"]),
         "station_code": row["station_code"],
         "site_code": row["site_code"],
         "name": row["name"],
@@ -223,9 +259,8 @@ def create_v1_router(ctx: Any, site_default: str = "default") -> APIRouter:
         now = utc_now()
         with db.transaction() as connection:
             connection.execute(
-                "UPDATE devices SET device_id = ?, app_version = ?, last_seen_at = ? "
-                "WHERE site_code = ? AND station_code = ?",
-                (payload.device_id, str(payload.app_version or "")[:32], now, device["site_code"], station_code),
+                "UPDATE devices SET device_id = ?, app_version = ?, last_seen_at = ? WHERE id = ?",
+                (payload.device_id, str(payload.app_version or "")[:32], now, int(device["id"])),
             )
         data = ctx.data_for(device["site_code"])
         latest = data.one("SELECT COALESCE(MAX(revision), 0) AS revision FROM changes")

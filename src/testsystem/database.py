@@ -613,6 +613,10 @@ DEFAULT_SETTINGS = {
     "station_id": "STATION-01",
     "operator": "OP-001",
     "sn_pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$",
+    # SN 集中防重：连上 Hub 时已测 SN（合格/复测次数）与同时在测由 Hub 统一判定；
+    # sn_offline_policy 决定未接上 Hub 时的终端策略（local=按本机本地规则 / allow=断网放行联网补传 / forbid=必须连 Hub）
+    "sn_hub_guard": True,
+    "sn_offline_policy": "local",
     "auto_upload": False,
     # 测试报告本地归档目录：每次正式测试结束自动把报告存成 PDF 文件（合格与不合格都保存），
     # 按「产品型号_SN_完成时间」命名，分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭
@@ -958,6 +962,9 @@ class Database:
                     connection.executescript(_USERS_REBUILD_SCRIPT)
                 finally:
                     connection.execute("PRAGMA foreign_keys = ON")
+            user_columns = {row["name"] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
+            if "hub_revision" not in user_columns:
+                connection.execute("ALTER TABLE users ADD COLUMN hub_revision INTEGER NOT NULL DEFAULT 0")
             # protocol_configs 为“多个通讯项”补 label / protocol 列；内置项的协议类型就是它的名字
             protocol_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(protocol_configs)").fetchall()

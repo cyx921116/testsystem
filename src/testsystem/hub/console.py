@@ -184,6 +184,7 @@ def _terminals(ctx: HubContext) -> list[dict[str, Any]]:
     cutoff = _utc_text(datetime.now(UTC) - timedelta(seconds=OFFLINE_AFTER_S))
     return [
         {
+            "device_pk": int(row["device_pk"]),
             "station_code": str(row["station_code"]),
             "name": str(row["name"] or ""),
             "enabled": bool(row["enabled"]),
@@ -193,9 +194,9 @@ def _terminals(ctx: HubContext) -> list[dict[str, Any]]:
             "master_cursor": int(row["master_cursor"] or 0),
         }
         for row in ctx.identity.all(
-            "SELECT d.station_code, d.name, d.enabled, d.last_seen_at, d.app_version, s.master_cursor "
-            "FROM devices d LEFT JOIN device_status s ON s.site_code = d.site_code AND s.station_code = d.station_code "
-            "WHERE d.station_code <> ? ORDER BY d.station_code",
+            "SELECT d.id AS device_pk, d.station_code, d.name, d.enabled, d.last_seen_at, d.app_version, s.master_cursor "
+            "FROM devices d LEFT JOIN device_status s ON s.device_pk = d.id "
+            "WHERE d.station_code <> ? ORDER BY d.station_code, d.id",
             (SITE_WIDE,),
         )
     ]

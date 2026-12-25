@@ -50,7 +50,7 @@ def required_features(path: str) -> frozenset[str] | None:
 
 
 #: 任何方法都只有管理员能碰的路径（账号管理：列表、建号、分配功能、停用、重置密码、删号）
-_ADMIN_PATHS = ("/api/auth/users",)
+_ADMIN_PATHS = ("/api/auth/users", "/api/hub/terminal-users", "/api/hub/terminal-user-features")
 #: 登录即可的写操作：改自己的密码、退出登录
 _SELF_SERVICE_PATHS = frozenset({"/api/auth/password", "/api/auth/logout"})
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})

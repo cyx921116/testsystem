@@ -220,33 +220,48 @@ def create_admin_router(ctx: Any) -> APIRouter:
 
         @router.post("/devices", status_code=201)
         def create_device(payload: DevicePayload) -> dict[str, Any]:
-            """创建设备并返回一次性 token（页面提示立即复制到终端）。"""
+            """创建设备并返回一次性 token（同一工站可创建多台设备，各自独立 token）。"""
             try:
-                # 一台 Hub 只服务一个站点：设备的站点就是本 Hub 配置里的 site_code
                 device, token = device_service.create_device(ctx.identity, payload.station_code, payload.name, site_code())
             except ValueError as exc:
-                raise HTTPException(409 if "已经注册" in str(exc) else 422, str(exc)) from exc
+                raise HTTPException(422, str(exc)) from exc
             return {"device": device, "token": token}
 
         @router.post("/devices/{station_code}/token")
-        def rotate_token(station_code: str) -> dict[str, Any]:
-            """重置设备 token：旧 token 立即失效，并解除设备绑定。
-
-            解除绑定后，带着接入码的终端（含换了电脑的那台）可以自己重新接入；也可以把新 token 手动填到终端。
-            """
+        def rotate_token(
+            station_code: str,
+            device_pk: int | None = Query(default=None, gt=0),
+            device_id: str = Query(default="", max_length=64),
+        ) -> dict[str, Any]:
+            """重置某一台设备 token：旧 token 立即失效并解除该行绑定（不影响同工站其它终端）。"""
             try:
-                device, token = device_service.rotate_token(ctx.identity, station_code, site_code(), unbind=True)
+                device, token = device_service.rotate_token(
+                    ctx.identity, station_code, site_code(), unbind=True,
+                    device_pk=device_pk, device_id=device_id or None,
+                )
             except LookupError as exc:
                 raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
             return {"device": device, "token": token}
 
         @router.put("/devices/{station_code}/enabled")
-        def set_enabled(station_code: str, payload: EnabledPayload) -> dict[str, Any]:
-            """启用/停用设备。"""
+        def set_enabled(
+            station_code: str,
+            payload: EnabledPayload,
+            device_pk: int | None = Query(default=None, gt=0),
+            device_id: str = Query(default="", max_length=64),
+        ) -> dict[str, Any]:
+            """启用/停用某一台设备。"""
             try:
-                return device_service.set_enabled(ctx.identity, station_code, payload.enabled, site_code())
+                return device_service.set_enabled(
+                    ctx.identity, station_code, payload.enabled, site_code(),
+                    device_pk=device_pk, device_id=device_id or None,
+                )
             except LookupError as exc:
                 raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
 
     else:
         # ---------- 站点管理（云端） ----------

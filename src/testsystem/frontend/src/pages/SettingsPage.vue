@@ -27,6 +27,8 @@ const policy = reactive({
   station: "",
   operator: "",
   snPattern: "",
+  snHubGuard: true,
+  snOfflinePolicy: "local",
   maxRetests: 3,
   maxParallelTests: 8,
   flashJobParallel: 4,
@@ -72,6 +74,8 @@ function applySettings(settings: StationSettings) {
   policy.station = settings.station_id || "";
   policy.operator = settings.operator || "";
   policy.snPattern = settings.sn_pattern || "";
+  policy.snHubGuard = settings.sn_hub_guard ?? true;
+  policy.snOfflinePolicy = settings.sn_offline_policy || "local";
   policy.maxRetests = settings.max_retests ?? 3;
   policy.maxParallelTests = settings.max_parallel_tests ?? 8;
   policy.flashJobParallel = settings.flash_job_parallel ?? 4;
@@ -114,6 +118,8 @@ async function savePolicy() {
         station_id: policy.station.trim(),
         operator: policy.operator.trim(),
         sn_pattern: policy.snPattern.trim(),
+        sn_hub_guard: policy.snHubGuard,
+        sn_offline_policy: policy.snOfflinePolicy,
         max_retests: clampInt(policy.maxRetests, 0, 20),
         max_parallel_tests: clampInt(policy.maxParallelTests, 1, 32),
         flash_job_parallel: clampInt(policy.flashJobParallel, 1, 16),
@@ -352,6 +358,23 @@ onMounted(() => {
               <label for="setting-max-retests">失败复测次数上限（0–20）</label>
               <input id="setting-max-retests" v-model.number="policy.maxRetests" type="number" min="0" max="20" step="1">
               <small>测试失败的 SN 允许复测的次数，0 表示失败后禁止复测；已合格的 SN 始终禁止重复测试</small>
+            </div>
+            <div class="field">
+              <label for="setting-sn-hub-guard">Hub 集中 SN 防重</label>
+              <select id="setting-sn-hub-guard" v-model="policy.snHubGuard">
+                <option :value="true">开启（连上 Hub 时已测 SN 与在测占用由 Hub 统一判定）</option>
+                <option :value="false">关闭（只按本机本地已测记录判定）</option>
+              </select>
+              <small>多台电脑同时测不同机器建议开启：某台电脑测过的 SN 会实时传到 Hub，其它电脑再扫同一 SN 会被统一拦截；SN 格式仍按本机规则校验</small>
+            </div>
+            <div class="field">
+              <label for="setting-sn-offline-policy">未连接 Hub 时的 SN 策略</label>
+              <select id="setting-sn-offline-policy" v-model="policy.snOfflinePolicy">
+                <option value="local">按本机本地规则（默认）</option>
+                <option value="allow">断网放行（联网后记录自动补传 Hub）</option>
+                <option value="forbid">必须连接 Hub 才允许开测</option>
+              </select>
+              <small>网线断开、Hub 关机或未接入 Hub 时由终端按此策略决定；恢复联网后本机测试记录会自动补传 Hub</small>
             </div>
             <div class="field">
               <label for="setting-max-parallel">最大并行测试数（1–32）</label>
