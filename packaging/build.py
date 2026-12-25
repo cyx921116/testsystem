@@ -47,7 +47,10 @@ STATIC = ROOT / "src" / "testsystem" / "static"
 FRONTEND_SRC = ROOT / "src" / "testsystem" / "frontend" / "src"
 #: 前端源码比构建产物新出这么多秒才认定“忘了重新构建”（刚 git checkout 完时两者时间几乎相同，不算）
 STALE_TOLERANCE_SECONDS = 60
-WINDOWS_SCRIPTS = ("启动.bat", "启动主服务端.bat", "启动云端服务.bat", "安装开机自启.bat", "取消开机自启.bat")
+WINDOWS_SCRIPTS = (
+    "启动.bat", "启动主服务端.bat", "启动云端服务.bat", "安装开机自启.bat", "取消开机自启.bat",
+    "启动主服务端常驻.bat", "安装Hub开机自启.bat", "取消Hub开机自启.bat", "配置Hub防火墙端口.bat", "选择本机工站.bat",
+)
 LINUX_FILES = ("install.sh", "uninstall.sh", "testsystem.service")
 
 

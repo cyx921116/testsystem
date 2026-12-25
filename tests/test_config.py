@@ -273,6 +273,8 @@ def test_hub_provision_switches_and_env_beats_file(clean, monkeypatch):
     ("", {"TESTSYSTEM_HUB_ENABLED": "maybe"}, "TESTSYSTEM_HUB_ENABLED 只能是 true 或 false"),
     ("", {"TESTSYSTEM_HUB_DISCOVERY": "maybe"}, "TESTSYSTEM_HUB_DISCOVERY 只能是 true 或 false"),
     ("", {"TESTSYSTEM_HUB_DISCOVERY_PORT": "abc"}, "TESTSYSTEM_HUB_DISCOVERY_PORT 必须是 1~65535 的整数"),
+    ('[hub]\nstation_code = ""\n', {}, "hub.station_code 应该是工站编号"),
+    ('[hub]\nstation_code = "*"\n', {}, "hub.station_code 应该是工站编号"),
 ])
 def test_bad_hub_provision_values_name_the_key(clean, monkeypatch, text, env, fragment):
     path = write_config(clean, text)
@@ -284,6 +286,28 @@ def test_bad_hub_provision_values_name_the_key(clean, monkeypatch, text, env, fr
     assert fragment in str(info.value), str(info.value)
     if text:
         assert str(path) in str(info.value)
+
+
+def test_station_code_provision_and_apply(clean, monkeypatch):
+    """[hub] station_code 支持文件/环境变量预置；apply_provisioning 同步锁定 station_id 与同步工站编号。"""
+    from testsystem.hubsync import hub_settings
+
+    path = write_config(clean, '[hub]\nurl = "http://192.168.0.164:8100"\nenabled = true\nstation_code = "002"\n')
+    monkeypatch.setenv("TESTSYSTEM_CONFIG", str(path))
+    s = config.load_settings()
+    assert s.hub.items()["station_code"] == "002"
+    monkeypatch.setenv("TESTSYSTEM_HUB_STATION_CODE", " 003 ")
+    s = config.load_settings()
+    assert s.hub.items()["station_code"] == "003"
+
+    db = Database(clean / "term.db")
+    db.initialize()
+    hub_settings.apply_provisioning(db, s.hub.items())
+    assert db.setting("station_id") == "003"
+    hc = hub_settings.load_config(db)
+    assert hc["station_code"] == "003" and hc["url"] == "http://192.168.0.164:8100"
+    assert hub_settings.effective_station(db, hc) == "003"
+    assert "station_code" in hub_settings.managed_keys(db)
 
 
 def test_parse_overrides():

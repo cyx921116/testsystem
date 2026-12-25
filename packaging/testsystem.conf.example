@@ -40,3 +40,6 @@ level = "info"
 # discovery_port = 8100
 # 启用同步（缺省：写了地址就是启用）。这台电脑不需要同步时写 false
 # enabled = true
+# 本机工站编号（可选）：填了就以本文件为准锁定同步工站编号，并同步系统设置的 station_id。
+# 一个 Hub 多台终端接入时，每台终端填自己不同的工站编号（如 001 / 002 / 003 / 004），否则 Hub 会报 station_taken 拒绝后加入的同名工站
+# station_code = "001"

@@ -37,6 +37,7 @@ ENV_HUB_URL = "TESTSYSTEM_HUB_URL"
 ENV_HUB_ENROLL_CODE = "TESTSYSTEM_HUB_ENROLL_CODE"
 ENV_HUB_DISCOVERY = "TESTSYSTEM_HUB_DISCOVERY"
 ENV_HUB_DISCOVERY_PORT = "TESTSYSTEM_HUB_DISCOVERY_PORT"
+ENV_HUB_STATION_CODE = "TESTSYSTEM_HUB_STATION_CODE"
 LOG_LEVELS = ("debug", "info", "warning", "error")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -70,6 +71,7 @@ class HubProvision:
     enroll_code: str | None = None
     discovery: bool | None = None
     discovery_port: int | None = None
+    station_code: str | None = None
 
     def items(self) -> dict[str, Any]:
         """写了的项（键与同步配置的键同名）。"""
@@ -123,6 +125,7 @@ class FileSettings:
     hub_enroll_code: str | None = None
     hub_discovery: bool | None = None
     hub_discovery_port: int | None = None
+    hub_station_code: str | None = None
 
 
 def _environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -258,6 +261,12 @@ def load_file_settings(path: Path | None) -> FileSettings:
     hub_enroll_code = hub.get("enroll_code")
     if hub_enroll_code is not None and (not isinstance(hub_enroll_code, str) or not hub_enroll_code.strip()):
         raise ConfigError(f"配置文件 {path}：hub.enroll_code 应该是接入码（向主服务端管理员索取）")
+    hub_station_code = hub.get("station_code")
+    if hub_station_code is not None and (
+        not isinstance(hub_station_code, str) or not hub_station_code.strip()
+        or len(hub_station_code.strip()) > 64 or "*" in hub_station_code or any(ch.isspace() for ch in hub_station_code.strip())
+    ):
+        raise ConfigError(f"配置文件 {path}：hub.station_code 应该是工站编号（1~64 位无空白字符，如 \"001\"）")
     return FileSettings(
         path=path,
         host=host.strip() if host else None,
@@ -274,6 +283,7 @@ def load_file_settings(path: Path | None) -> FileSettings:
         hub_discovery=_optional_bool(hub.get("discovery"), path, "hub.discovery"),
         hub_discovery_port=None if hub.get("discovery_port") is None
         else _port(hub["discovery_port"], f"配置文件 {path}：hub.discovery_port"),
+        hub_station_code=hub_station_code.strip() if hub_station_code else None,
     )
 
 
@@ -385,6 +395,7 @@ def _hub_provision(environ: Mapping[str, str], file_settings: FileSettings) -> H
         enroll_code=str(environ.get(ENV_HUB_ENROLL_CODE, "") or "").strip() or file_settings.hub_enroll_code,
         discovery=file_settings.hub_discovery if discovery is None else discovery,
         discovery_port=_port(port_text, ENV_HUB_DISCOVERY_PORT) if port_text else file_settings.hub_discovery_port,
+        station_code=str(environ.get(ENV_HUB_STATION_CODE, "") or "").strip() or file_settings.hub_station_code,
     )
 
 
@@ -478,6 +489,8 @@ def describe(settings: Settings) -> list[str]:
             parts.append(f"自动查找主服务端{'开' if hub['discovery'] else '关'}")
         if "discovery_port" in hub:
             parts.append(f"查找端口 {hub['discovery_port']}")
+        if "station_code" in hub:
+            parts.append(f"工站编号 {hub['station_code']}")
         lines.append("数据同步预置（配置文件 [hub] 段 / 环境变量）：" + "，".join(parts))
     return lines
 

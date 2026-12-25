@@ -141,6 +141,8 @@ def apply_provisioning(db: Any, items: dict[str, Any]) -> dict[str, Any]:
     if str(values.get("url") or "").strip() and "enabled" not in values:
         values["enabled"] = True
     config = save_config(db, values, respect_managed=False)
+    if "station_code" in values:
+        db.save_setting("station_id", str(values["station_code"]))
     db.save_setting(MANAGED_KEY, sorted(values))
     return config
 
