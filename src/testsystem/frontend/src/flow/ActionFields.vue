@@ -234,6 +234,13 @@ function updateParam(key: string, value: unknown) {
   update({ params: { ...params.value, [key]: value } });
 }
 
+/** Carvera execute 兜底参数键：凡 action.params 里存在但预设表单未列出的键，一律照常显示可编辑，绝不隐藏。 */
+const extraCarveraParamKeys = computed<string[]>(() => {
+  const specKeys = new Set((carveraParamSpecs[operation.value] || []).map((spec) => spec.key));
+  if (operation.value === "list_files") specKeys.add("detailed");
+  return Object.keys(params.value || {}).filter((key) => !specKeys.has(key));
+});
+
 function onTypeChange(event: Event) {
   emit("change", createAction((event.target as HTMLSelectElement).value, props.protocol));
 }
@@ -298,6 +305,7 @@ const inputModeHint = computed(() => {
   const choice = "「是」记 1、「否」记 0，后面的断言照常判断这个变量。";
   if (mode === "yes_no") return `弹窗显示「是 / 否」两个按钮：${choice}最小值 / 最大值需包含 0 和 1。`;
   if (mode === "number") return "弹窗显示数值输入框，员工填数提交（即使范围是 0~1）。";
+  if (mode === "text") return "弹窗显示文本输入框：可填字母与数字（如探针激光刻字编号），以文本形式保存并写入报告。";
   return resolveInputMode(props.action) === "yes_no"
     ? `按当前设置，运行时显示「是 / 否」按钮（范围 0~1、未填单位、提示以问号结尾）：${choice}`
     : "按当前设置，运行时显示数值输入框。允许范围是 0~1、没填单位且提示文字以问号结尾时，会自动改成「是 / 否」按钮（是=1、否=0）。";
@@ -498,6 +506,14 @@ function openPicker(spec: CarveraParamSpec) {
           >
         </label>
       </template>
+      <label v-for="key in extraCarveraParamKeys" :key="`extra-${key}`" class="pilot-field">
+        <span>{{ key }}（参数）</span>
+        <select v-if="typeof params[key] === 'boolean'" :value="params[key] ? '1' : '0'" @change="updateParam(key, inputValue($event) === '1')">
+          <option value="1">是</option><option value="0">否</option>
+        </select>
+        <input v-else-if="typeof params[key] === 'number'" type="number" step="any" :value="String(params[key])" @input="updateParam(key, numberOrEmpty($event))">
+        <input v-else :value="String(params[key] ?? '')" @input="updateParam(key, inputValue($event))">
+      </label>
       <label v-if="operation === 'list_files'" class="pilot-field">
         <span>详细列表</span>
         <select :value="String(params.detailed === false ? 0 : 1)" @change="updateParam('detailed', inputValue($event) === '1')">
@@ -632,6 +648,10 @@ function openPicker(spec: CarveraParamSpec) {
       <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工点「确认继续」才执行后面的动作；弹窗里也可以直接终止测试。文字里可以写 ${变量名}，弹窗显示当时的值（如“电压 ${voltage} V，请对照仪表确认”）。</small>
     </label>
     <label class="pilot-field">
+      <span>折叠详细说明（可选，弹窗默认收起）</span>
+      <textarea rows="2" :value="String(action.detail ?? '')" placeholder="原长解释/注意事项写这里，弹窗里默认折叠，员工点开「查看详细说明」才显示" @input="update({ detail: inputValue($event) || undefined })" />
+    </label>
+    <label class="pilot-field">
       <span>超时 ms（可选）</span>
       <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
       <small class="pilot-field-hint">配置后员工超时未确认，本测试项按失败处理；等待时间不计入测试项自身的超时限制。</small>
@@ -648,11 +668,16 @@ function openPicker(spec: CarveraParamSpec) {
       <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工填数提交后才继续；文字里可以写 ${变量名} 显示当时的值。</small>
     </label>
     <label class="pilot-field">
+      <span>折叠详细说明（可选，弹窗默认收起）</span>
+      <textarea rows="2" :value="String(action.detail ?? '')" placeholder="原长解释/填写说明写这里，弹窗里默认折叠，员工点开「查看详细说明」才显示" @input="update({ detail: inputValue($event) || undefined })" />
+    </label>
+    <label class="pilot-field">
       <span>弹窗形式</span>
       <select :value="String(action.input_mode || 'auto')" @change="setInputMode($event)">
         <option value="auto">自动判断</option>
         <option value="yes_no">是 / 否 按钮</option>
         <option value="number">数值输入框</option>
+        <option value="text">文本输入框（支持字母数字编号）</option>
       </select>
       <small class="pilot-field-hint">{{ inputModeHint }}</small>
     </label>

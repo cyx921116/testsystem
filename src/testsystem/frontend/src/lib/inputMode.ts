@@ -24,10 +24,10 @@ type InputModeFields = {
   max?: unknown;
 };
 
-/** 弹窗最终显示成什么：显式配置优先（yes_no / number），否则按自动规则判断。 */
-export function resolveInputMode(fields: InputModeFields | Record<string, unknown>): "yes_no" | "number" {
+/** 弹窗最终显示成什么：显式配置优先（yes_no / number / text），否则按自动规则判断。 */
+export function resolveInputMode(fields: InputModeFields | Record<string, unknown>): "yes_no" | "number" | "text" {
   const { input_mode, message, unit, min, max } = fields as InputModeFields;
-  if (input_mode === "yes_no" || input_mode === "number") return input_mode;
+  if (input_mode === "yes_no" || input_mode === "number" || input_mode === "text") return input_mode;
   const yesNo = min === 0 && max === 1 && !unit && asksQuestion(message);
   return yesNo ? "yes_no" : "number";
 }

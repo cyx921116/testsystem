@@ -37,7 +37,7 @@ Makera 机器的蓝牙配网（BluFi）功能已标准化封装：协议栈在 `
 | `ssid` | 是 | 热点名（UTF-8 ≤32 字节），支持 `${变量}` |
 | `password` | 否 | 热点密码（≤64 字节；开放网络留空） |
 | `device_name` | 否 | 按蓝牙名定位目标机器（见 §3.4 广播名构成；建议填机器名，多机同场防误连） |
-| `device_address` | 否 | 按 MAC 直连，跳过扫描 |
+| `device_address` | 否 | 按 MAC 直连，跳过扫描（不会再次重扫蓝牙，也不查 GATT 名；`result.device.name` 直接回填传入的 `device_name`，建议传已用 `ble_scan` 扫到的真实广播名） |
 | `save_as` | 否 | 结果对象：`ok` / `sta_conn`（0 成功获取 IP）/ `sta_conn_text` / `op_mode` / `device`（name/address/rssi）/ `elapsed_ms` |
 | `options.*_timeout_ms` | 否 | 扫描 / 蓝牙连接 / 安全协商 / 等待连上 WiFi 四阶段超时；总耗时封顶在测试项 `timeout_ms` 内 |
 

@@ -34,7 +34,7 @@ export function createAction(type: string, protocol?: string): Action {
     calc: { type, variable: "calc_result", expression: "abs(${a} - ${b})" },
     // 文本提数：从最近一次应答里取第一个数字（圆括号里的内容）存进变量
     extract: { type, source: "${last_response}", pattern: "([\\d.]+)", variable: "value" },
-    // 探针地址分配：按 SN 后六位随机去零推导候选，从台账挑不与其它机器重复的地址写入变量
+    // 探针地址分配：按 SN 的 R 后 7 位（批次非零位+序列去一零）推导候选，从台账挑不与其它 SN 重复的地址写入变量
     probe_alloc: { type, source: "${sn}", variable: "wp_code", save_as: "wp_alloc" },
     assert: { type, actual: "${response}", operator: "equals", expected: "PASS" },
     sleep: { type, duration_ms: 500 },

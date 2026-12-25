@@ -1060,7 +1060,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | UDP 发现广播 | 4 个字段（名称,IP,TCP端口,busy），没有运行状态 | 4/5 字段都接受 |
 | WiFi TCP | 客户端 10 秒无通讯即被设备断开 | 空闲超过 8 秒后的下一次发送先重连；发送失败重连一次 |
 | `set_aux_mode` 的 vacuum / extout | A1S v0.0.13 起 `M331`/`M332`（.0）按机型生效：model 1 = 自动集尘，A1S/A1SATC = 自动外部输出模式；旧固件的 .3（外部输出）已取消，发 `M331.3` 回 `error:Unsupported command` | `vacuum` 与 `extout` 都发 `M331`/`M332`；blow/bed_clean/esd/mql/mql_prestart 发 .1/.2/.4/.5/.6 |
-| **迟到/异步的结果行**（固件在 ok 之后才推的结果行，1.0.9 / 1.1.4 / A1S v0.0.13 一致） | M471 配对：ok 后等接收端回 `P` 行再打印 `WP PAIR SUCCESS!/TIMEOUT!`；M6T/M491/M495 等 ATC 脚本：ok 只是入队确认，`ATCHandler::on_main_loop` 逐步执行脚本（脚本行与各自 ok 打到控制台），结束时打印 `Done ATC`（中断 `Kernel is halted!` / `Abort from ATC`）；`$H`/G28：ok 后打印 `G28 means goto clearance position on CARVERA` 并去间隙位；abort 内部派发 M5 先出一帧 `ok` 再回终行，suspend/resume 先出进度行再出终行（`Suspended, resume to continue playing` / `Playing file resumed`，中断 `Aborted by halt` / `Suspend aborted by halt` / `Resume aborted by kill`） | 专项封装等异步终行：`probe_pair` 等 `WP PAIR…`（35s 窗口）；ATC 指令等 `Done ATC`（300s，`ATC_RESULT_WAIT_S`；无脚本入队标记时不干等；raw M321 触发的换刀以 NullStream 派发、没有起始标记行，改按 ok 后 5s 内有没有脚本行跟出来、状态有没有离开 Idle 判断）；`$H`/G28 收掉 G28 尾行（等不到放过）；abort/suspend/resume 等到终行返回；中断/ERROR 行按设备错误抛出 |
+| **迟到/异步的结果行**（固件在 ok 之后才推的结果行，1.0.9 / 1.1.4 / A1S v0.0.13 一致） | M471 配对：ok 后等接收端回 `P` 行再打印 `WP PAIR SUCCESS!/TIMEOUT!`；M6T/M491/M495 等 ATC 脚本：ok 只是入队确认，`ATCHandler::on_main_loop` 逐步执行脚本（脚本行与各自 ok 打到控制台），结束时打印 `Done ATC`（中断 `Kernel is halted!` / `Abort from ATC`）；`$H`/G28：ok 后打印 `G28 means goto clearance position on CARVERA` 并去间隙位；abort 内部派发 M5 先出一帧 `ok` 再回终行，suspend/resume 先出进度行再出终行（`Suspended, resume to continue playing` / `Playing file resumed`，中断 `Aborted by halt` / `Suspend aborted by halt` / `Resume aborted by kill`） | 专项封装等异步终行：`probe_pair` 等 `WP PAIR…`（35s 窗口）；ATC 指令等 `Done ATC`（300s，`ATC_RESULT_WAIT_S`；无脚本入队标记时不干等；等到后再用 0.15s 短窗口吸收尾部 `0x90` 行，若出现 `Aborted by halt` / `error` / `ALARM` 等失败或中断行则抛错并并入回显，防 Studio 日志中 `Done ATC` 同毫秒紧跟错误的场景污染下一条指令；raw M321 触发的换刀以 NullStream 派发、没有起始标记行，改按 ok 后 5s 内有没有脚本行跟出来、状态有没有离开 Idle 判断）；`$H`/G28 收掉 G28 尾行（等不到放过）；abort/suspend/resume 等到终行返回；中断/ERROR 行按设备错误抛出 |
 | 异步推送的 0x90 文本行 | 2.4G 无线探针接收端随时可能推 `WP voltage: […], start/end charging`、`WP power: […], addr: […]`、`RF Received Data`；Player 推 `Aborted by halt` / `Suspend cleared` / `Job restarted` / `Done printing file`；新代 play 的 `File size N`；ATC 的 `Done ATC` / `G28 means…` / `Kernel is halted!` | 等普通文本应答时跳过并记日志（`ASYNC_PUSH_PATTERNS`）；`get wp` 专门等到带地址的应答行（跳过 ok/无关行，`Probe Addr:[%u]` 与旧固件 `WP power: […], addr: [%u]` 都认）；`?` / `diagnose` 只认 0x81/0x82 帧，0x90 文本帧一律跳过继续等对应帧 |
 
 固件 1.0.9 **没有实现**的规约指令（设备会回 `ok` 但不执行，或直接报不支持）：`sn-get`、`sys-time`、0xB7 加工文件查询
@@ -1097,18 +1097,22 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `estop` / `hold` / `resume_hold` | 无 | 急停 / Hold / 解除 Hold（`!` `~` 固件不应答，驱动用状态查询确认后返回 `ok`） |
 | `unlock` / `reset` / `home` | 无 | 解除锁定（$X，仅 HALT 状态有应答；回读还报 Alarm 但其实已解锁时不再干等）/ 重启 MCU / 归零（$H） |
 | `jog` | `axis`、`distance` | 点动轴（G91G0，只等到 ok，不等到位） |
-| `move` | `axis`、`distance`、可选 `feed`（有则 G91G1 进给移动，无则 G91G0 快速移动）、`timeout_ms`、`poll_ms`、`tolerance` | 相对移动并等到位：先读初始机械坐标，再发移动指令等 ok，最后轮询状态到 Idle 且该轴到达目标（含报警/超时提示） |
+| `move` | `axis`、`distance`、可选 `feed`（有则 G91G1 进给移动，无则 G91G0 快速移动）、`timeout_ms`、`poll_ms`、`tolerance` | 相对移动并等到位：先读初始机械坐标，再发移动指令等 ok，最后轮询状态到 Idle 且该轴到达目标（含报警/超时提示）；`distance` 不能为 0 |
+| `move_machine` | `axis`、`position`（目标机械坐标 mm）、`feed`、`tolerance`（默认 0.1）、`timeout_ms`、`poll_ms` | 绝对机械坐标到位：读当前 `mpos` 自行计算相对差值，已处于目标容差内直接返回当前状态（不发零位移 G 代码），否则按差值走 `_move` 等到位；X/Y/Z 目标先按 TFcard 软限位（X −302~0、Y −212~0、Z −121~0）预检，越界直接报错不下发 |
 | `wait_for` | `source`（status/diagnose）、`path`（如 `state`、`spindle.current`、`probe.probe`）、`operator`（equals/not_equals/between/gt/gte/lt/lte/contains/truthy/exists）、`expected`、`timeout_ms`、`poll_ms` | 轮询状态/诊断直到字段满足条件，返回满足时的完整快照（用于诊断回读滞后的开关量、主轴升速等） |
 | `wait_motion` | `timeout_ms`、可选 `settle_ms`（默认 250）、`poll_ms`、`tolerance` | 等运动停止：先等运动开始，再轮询到状态 Idle 且相邻两次机械坐标一致（用于 home / goto 这类 ok 后才真正运动的指令） |
 | `set_work_position` | `axis`、`value` | 设置轴工作坐标（G10L20P0） |
-| `set_work_origin` | `x`、`y` | 设置工作原点（G10L2P0） |
+| `set_work_origin` | `x`、`y` | 设置工作原点（G10L2P0；固件 L2 语义是把 G54 X/Y 机械坐标偏移写为该值并存 EEPROM，所以要设 Anchor1 为原点应传回读的 `anchor1_x/y`，传 0,0 是设到机械零点） |
 | `probe_work_origin` | `probe_height`、`tool_diameter` | XYZ 探测工作原点（M495.3） |
 | `goto` | `target`（clearance/work_origin/anchor1/anchor2/path_origin）、`x`,`y` | Goto 定位（M496.1~.5） |
 | `change_tool` / `drop_tool` / `calibrate_tool` / `set_tool_number` | `tool`（change/set：0~1000，或 8888 激光 / 9999 探针模式 / -1 卸刀·空刀，两个操作口径相同） | 换刀（M6Tn）/ 卸刀 / 校准刀长（M491）/ 指定刀号（M493.2）。`M493.2T<n>`（操作或 raw）应答后等 `?` 的刀号回读一致再返回；等到 `Done ATC` 的操作再等一次回读稳定（状态、刀号 / TLO 不再变化）才返回（见上文“回读滞后”） |
 | `laser_enter` / `laser_exit` / `laser_test_enter` / `laser_test_exit` | 无 | 激光模式与测试模式（M321~M324）。**`laser_enter` 下发前先查状态，刀号不是 T8888 就先发 `M493.2T8888`**：固件在 M321 里附带下发 `M6T8888`，刀号不是 8888 时会排一段换刀脚本（手动换刀机型：松刀 → 等操作员按主按钮 → 夹刀 → 对刀测长，约 80s；测试中途终止后机器会一直卡在 Tool 状态等主按钮），刀号已是 8888 时 M6T 是空操作、M321 当即完成。已在激光模式时不再下发 M321（直接返回 ok）。`raw M321` 才是固件原行为：驱动在 ok 后观察 5s（`_wait_laser_atc`），见到脚本行 / 状态离开 Idle 就跟到 `Done ATC` 才返回 |
 | `set_laser_power` | `percent`（10~100） | 激光输出比率（M325） |
 | `probe_pair` / `probe_laser_on` | 无 | 无线探针配对 / 探针激光输出（M471/M472） |
-| `probe_address` | `address`（可选，1~99999；留空仅回读）、`timeout_ms` | 无线探针地址设置并回读校验：发 M470 S… 后轮询 `get wp`，兼容新固件 `Probe Addr:[%u]` 与旧固件 `WP power: […], addr: [%u]`；固件按 16 位保存（A1S v0.0.13 LPC 反编译 uxth/ldrh），>65535 返回 `effective`（低 16 位）、`wrapped: true` 与说明文案，回读不符直接报错 |
+| `probe_address` | `address`（可选，1~65534 安全地址；留空仅回读）、`timeout_ms`、`verify_receiver`（可选，默认 false） | 无线探针地址设置并回读校验：发 M470 S… 后轮询回读，固件按 16 位截断（`effective`/`wrapped`）。会拒发保留地址 0/0xFFFF 及低/高字节含 0x23(`#`)、0x0A、0x0D 的地址（`#` 会提前终止接收端 S 帧使其静默丢弃改址）。A1S 新固件 `get wp` 只读主板本地 RAM；`verify_receiver=true` 时额外等接收端 `S` 落盘后回报的 `WP power` 地址与期望一致才通过（返回 `receiver_address`/`receiver_response`） |
+| `set_machine_name` | `sn`（必填，取末尾 7 位数字作编号）、`write`（可选，默认 true；false 只计算不写配置）、`timeout_ms` | 按产线规则生成/写入机器名：`atc.operating_mode=1`（或缺省回退判为 ATC）用 `Makera-A1SATC-<SN末7位>`，`=0`（QTC）用 `Makera-A1SQTC-<SN末7位>`；机器名限 ≤26 字节以容纳蓝牙 `MK_` 广播名（≤29 字节）。`write=true` 执行 `config-set sd wifi.machine_name` 并 `config-get` 复核一致（SD 文件读写立即生效，ESP32 热点名与蓝牙广播名需断电重启整机后加载）；`write=false` 供蓝牙配网项独立核对应有目标名 |
+| `vcal_wait` | `timeout_ms`、`poll_ms`（可选） | 摄像头标定自动判定：轮询 `VCalStatus` 并核对 `VCalStart` 后缓存/新到的 `VCAL succeeded`、`VCAL failed`/`cancelled` 终态行（运动状态轮询期间到达的异步结果行也已缓存），成功返回 `{state: "succeeded", response}`，失败或超时抛错 |
+| `write_local_file` | `path`（相对 `x_calidata` 目录的 `.txt` 相对路径）、`content` | 把标定结果文本写入本机 `data/x_calidata/` 下（`local_export_root` 可配根目录；路径沙箱限制在该目录内，防 `..`/绝对路径越界），UTF-8 编码、自动补末尾换行，返回 `{path, bytes}`。用于校准标定流程自动归档 M376 `Total Points` 到按 SN 分目录的 `x_calidata.txt` 及最新副本 |
 | `set_feed_override` / `set_spindle_override` | `percent`（50~200） | 进给/转速倍率（M220/M223） |
 | `set_aux_mode` | `feature`（vacuum/extout/blow/bed_clean/esd/mql/mql_prestart）、`enabled` | 自动功能开关（M331/M332 系列；vacuum 与 extout 都发 M331/M332，.0 按机型生效——A1S/A1SATC 为自动外部输出；blow .1 / bed_clean .2 / esd .4 / mql .5 / mql_prestart .6，其中 mql/mql_prestart 仅部分机型支持，blow/bed_clean/esd 固件 1.0.9 未实现） |
 | `spindle_on` / `spindle_off` | `rpm`（0~15000，spindle_on） | 主轴开关（M3/M5，激光模式下 M3 为激光输出） |
@@ -1241,7 +1245,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 11. `execute`：执行 Modbus/J-Link 等特定操作。
 12. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸路径），执行断言并记录明细。
 
-**纯计算与台账动作 `calc` / `probe_alloc`**（不需要通讯项，与 `set` / `extract` 同组先执行）：`calc` 用安全求值器计算 `expression`（`${}` 模板已先渲染）写入 `variable`；`probe_alloc` 给无线探针分配地址——按 SN 后六位去前导零生成候选，查 `probe_addresses` 台账防重复（撞号换下一个候选），`source` 可选自定义 SN 来源（`${}` 模板），分配地址写入 `variable`、分配明细存 `save_as`（`mode` 目前仅 `last6_drop_zero`），供 Carvera 无线探针配对（M471）前使用。
+**纯计算与台账动作 `calc` / `probe_alloc`**（不需要通讯项，与 `set` / `extract` 同组先执行）：`calc` 用安全求值器计算 `expression`（`${}` 模板已先渲染）写入 `variable`；`probe_alloc` 给无线探针分配地址——取 SN 中 R 后 7 位（前 2 位批次 + 后 5 位产品序列号），批次取非零位（01/10 取 1）与序列号去掉一个 0 的 4 位按序拼成 5 位候选（如 0100017 → 10017；排除 0/0xFFFF 与字节 0x0A/0x0D/0x23），查 `probe_addresses` 台账防重复、不共用（同 SN 复用未被他占的地址，撞号或旧地址不符规则时换主规则/同 7 位补充组合/哈希/全段空闲安全候选，仅 SN 为空返回空串），`source` 可选自定义 SN 来源（`${}` 模板），分配地址写入 `variable`、分配明细存 `save_as`（`mode` 目前为 `batch_serial_drop_zero`，兼容旧值 `last6_drop_zero`），供 Carvera 无线探针写地址（M470）与配对（M471）前使用。
 
 **蓝牙配网动作 `ble_provision`**（`_execute_ble_provision()`，BLE 直连不经测试项通讯项）：给带 BluFi 的设备配 WiFi——`ssid` 必填（支持 `${变量}`）、`password` 可空（开放网络）；`device_name` / `device_address` 留空时自动扫描取信号最强的 Makera 设备（`MK_` / `MAKERA_Z1_` 前缀）。`options` 可调 `scan_timeout_ms` / `connect_timeout_ms` / `negotiate_timeout_ms` / `status_timeout_ms`（1000–300000）与 `wifi_list`（是否返回热点列表）；结果存 `save_as`。协议封装见 `blufi.py` 与 [蓝牙配网标准化文档](BLUFI.md)。
 
@@ -2056,7 +2060,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 {"type": "probe_alloc", "variable": "probe_address", "source": "${sn}", "save_as": "probe_alloc_detail"}
 ```
 
-按 SN 后六位去前导零生成候选地址，查 `probe_addresses` 台账防重复（撞号换候选），地址写入 `variable`、明细存 `save_as`；`mode` 目前仅 `last6_drop_zero`。供 Carvera 无线探针配对（M471）前分配地址。
+按 SN 的 R 后 7 位（批次非零位 + 序列号去一个 0）推导 5 位安全候选地址（排除 0/0xFFFF 及字节 0x0A/0x0D/0x23，补充组合与 SN 哈希/全段扫描兜底），查 `probe_addresses` 台账防重复且不共用（撞号换空闲候选），地址写入 `variable`、明细存 `save_as`；`mode` 为 `batch_serial_drop_zero`（兼容旧 `last6_drop_zero`）。供 Carvera 无线探针写地址（M470）与配对（M471）前自动分配地址。
 
 ### ble_provision：蓝牙配网
 

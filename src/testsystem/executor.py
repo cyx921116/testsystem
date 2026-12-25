@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import re
@@ -24,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
-from .blufi import BluFiError, provision_wifi
+from .blufi import BluFiError, STA_CONN_SUCCESS, STA_CONN_TEXTS, provision_wifi
 from .data_codec import CODEC_OVERRIDE_KEYS, DataCodecError, build_frame, parse_frame
 from .database import DEFAULT_FLASHER_CONFIG, Database
 from .flasher import (
@@ -523,103 +524,199 @@ def _calc_value(action: dict[str, Any], context: dict[str, Any], assertions: lis
 
 # ---------------- 无线探针地址分配（probe_alloc 动作） ----------------
 
-#: 探针地址是 16 位（A1S 固件 M470 按 uxth 截断），候选超出 65535 会回绕成别的地址，没有意义
-_PROBE_ADDR_MAX = 65535
-#: 地址低/高字节恰为 0x0A/0x0D 时，接收端回的 A 行会被主板串口按行解析截断（docs/PROBE_CC2530_PROTOCOL.md §5.3）
-_PROBE_ADDR_UNSAFE_BYTES = {0x0A, 0x0D}
-#: 地址派生模式：取 SN（去空白）后 6 位，随机去掉其中一个 "0" 得到 5 位候选地址
-_PROBE_ALLOC_MODE = "last6_drop_zero"
+#: 探针地址是 16 位（A1S 固件 M470 按 uxth 截断）；65535(0xFFFF) 是接收端配对广播短地址，不作普通探针地址
+_PROBE_ADDR_MAX = 65534
+#: 低/高字节禁含：0x0A/0x0D 会截断主板对 A 行的按行解析；0x23('#') 是接收端 S 地址帧结束符，
+#: 地址字节为 0x23 会让接收端提前收尾并丢弃整条改址命令（见 docs/PROBE_CC2530_PROTOCOL.md §5.1 ISR 0x0946）
+_PROBE_ADDR_UNSAFE_BYTES = {0x0A, 0x0D, 0x23}
+#: 地址派生模式：取 SN 中 R 后 7 位（前 2 位批次号 + 后 5 位产品序列号）：
+#: 批次取非零数字（01/10 均取 1），序列号去掉一个 0 得 4 位，按顺序拼成 5 位地址（如 0100017 → 10017）
+_PROBE_ALLOC_MODE = "batch_serial_drop_zero"
+#: 兼容旧流程显式写的 mode 值：运行时统一按新规则执行
+_PROBE_ALLOC_COMPAT_MODES = {_PROBE_ALLOC_MODE, "last6_drop_zero"}
 
 #: 分配台账写锁：多工位并行时排队进库，配合事务里的 BEGIN IMMEDIATE 保证「读占用 → 选地址 → 写台账」原子
 _probe_alloc_lock = threading.Lock()
 
 
-def _derive_probe_addr_candidates(sn: str, mode: str = _PROBE_ALLOC_MODE) -> list[int]:
-    """按「后六位随机去零」规则从 SN 推导全部合法候选地址（去重、按去零位置顺序）。
+def _addr_bytes_safe(value: int) -> bool:
+    return 1 <= value <= _PROBE_ADDR_MAX and (
+        (value & 0xFF) not in _PROBE_ADDR_UNSAFE_BYTES and ((value >> 8) & 0xFF) not in _PROBE_ADDR_UNSAFE_BYTES
+    )
 
-    候选过滤三条：去掉一个 0 后剩下的必须全是数字；数值落在 1~65535（16 位地址且非 0）；
-    低/高字节不含 0x0A/0x0D（这两个字节会被主板串口行解析当换行截断，A 行回读直接丢）。
-    """
-    if mode != _PROBE_ALLOC_MODE:
-        raise ValueError(f"不支持的探针地址派生模式：{mode}")
-    tail = str(sn).strip()[-6:]
+
+def _probe_seven_digits(sn: str) -> str:
+    """提取 SN 中 R 后的 7 位数字（批次 2 位 + 序列 5 位）；无 R 标记时退回 SN 末尾 7 位纯数字。"""
+    text = str(sn or "").strip().upper()
+    matches = re.findall(r"R(\d{7})(?!\d)", text)
+    if matches:
+        return matches[-1]
+    tail = text[-7:]
+    return tail if len(tail) == 7 and tail.isdigit() else ""
+
+
+def _dedup_ordered(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _batch_nonzero_parts(batch: str) -> list[str]:
+    """批次 2 位取 1 位非零数字：有 0 则去掉 0（01/10 → 1）；无 0 时按原顺序给两个非零位。"""
+    if "0" in batch:
+        parts = [batch[:i] + batch[i + 1:] for i, ch in enumerate(batch) if ch == "0"]
+    else:
+        parts = [batch[0], batch[1]] if len(batch) == 2 else []
+    return _dedup_ordered([p for p in parts if len(p) == 1 and p.isdigit() and p != "0"])
+
+
+def _fallback_probe_addr_candidates(sn: str) -> list[int]:
+    """主规则与 7 位补充候选均不可用时，按 SN 哈希确定性生成一批安全候选兜底。"""
     candidates: list[int] = []
     seen: set[int] = set()
-    for index, char in enumerate(tail):
-        if char != "0":
-            continue
-        merged = tail[:index] + tail[index + 1:]
-        if not merged.isdigit():
-            continue
-        value = int(merged)
-        if not 1 <= value <= _PROBE_ADDR_MAX:
-            continue
-        if (value & 0xFF) in _PROBE_ADDR_UNSAFE_BYTES or (value >> 8) in _PROBE_ADDR_UNSAFE_BYTES:
-            continue
-        if value not in seen:
+    for i in range(128):
+        digest = hashlib.sha256(f"{sn.strip()}#{i}".encode("utf-8")).digest()
+        value = 10000 + int.from_bytes(digest[:2], "big") % 54000
+        if _addr_bytes_safe(value) and value not in seen:
             seen.add(value)
             candidates.append(value)
     return candidates
 
 
-def _probe_alloc_value(database: Database, action: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-    """「探针地址分配」动作：从 SN 推导候选并分配一个不与其它机器重复的地址。
+def _derive_probe_addr_candidates(sn: str, mode: str = _PROBE_ALLOC_MODE) -> list[int]:
+    """按「R 后 7 位：批次非零位 + 序列号去一个 0」推导严格 5 位候选地址（安全字节过滤、去重）。
 
-    分配规则：同一 SN 永远复用首次分配（返测不换地址，探针/接收端 NV 也少擦写）；新 SN 在候选里
-    随机挑一个没人用过的；候选全被占时才与已占用者共用（远距离无碍，summary 里带对方 SN 提醒）。
-    台账 probe_addresses 只在本机库记账（同机多工位有效，跨终端不共享）。推不出候选时存空串
-    不拦测试项，交给流程里后续 optional_if_set 的人工输入兜底。
+    例：SN=A1SA012601R0100017 → 7 位 0100017（批次 01、序列 00017）→ 批次取 1 + 序列去一个 0 得 0017
+    → 拼接 10017；批次为 10 时同样取其中的 1。结果过滤 0x0A/0x0D/0x23 字节与 0/0xFFFF。
+    """
+    if mode not in _PROBE_ALLOC_COMPAT_MODES:
+        raise ValueError(f"不支持的探针地址派生模式：{mode}")
+    seven = _probe_seven_digits(sn)
+    if not seven:
+        return []
+    batch, serial = seven[:2], seven[2:]
+    batch_parts = _batch_nonzero_parts(batch)
+    serial_parts = _dedup_ordered([serial[:i] + serial[i + 1:] for i, ch in enumerate(serial) if ch == "0"])
+    candidates: list[int] = []
+    seen: set[int] = set()
+    for b_part in batch_parts:
+        for s_part in serial_parts:
+            merged = b_part + s_part
+            if len(merged) != 5 or not merged.isdigit():
+                continue
+            value = int(merged)
+            if value >= 10000 and _addr_bytes_safe(value) and value not in seen:
+                seen.add(value)
+                candidates.append(value)
+    return candidates
+
+
+def _supplementary_probe_addr_candidates(sn: str, exclude: set[int]) -> list[int]:
+    """同一串 7 位数字里按原顺序另取其它 5 位组合（首选拼接被占用或含禁用字节时补充，仍须 5 位安全地址）。"""
+    seven = _probe_seven_digits(sn)
+    if not seven:
+        return []
+    batch_parts = _batch_nonzero_parts(seven[:2])
+    from itertools import combinations
+
+    ranked: list[tuple[bool, tuple[int, ...], int]] = []
+    seen: set[int] = set(exclude)
+    for idxs in combinations(range(7), 5):
+        text = "".join(seven[i] for i in idxs)
+        if text[0] == "0":
+            continue
+        value = int(text)
+        if value in seen or not _addr_bytes_safe(value):
+            continue
+        seen.add(value)
+        ranked.append((text[0] not in batch_parts, idxs, value))
+    ranked.sort()
+    return [value for _, _, value in ranked]
+
+
+def _probe_alloc_value(database: Database, action: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """「探针地址分配」动作：从 SN 的 R 后 7 位推导 5 位地址，台账内绝不与其它 SN 重复。
+
+    优先在同 SN 已登记且仍符合候选池、未被其它 SN 占用的地址上复用；新 SN 先从未占用的主规则候选里挑，
+    主规则候选全被占（或含 0x23 等禁用字节）才依次用 7 位取 5 位的补充组合、SN 哈希候选与 10000~65534 全段
+    空闲扫描兜底——任何情况下都不把已分配给其它 SN 的地址再分出去（不共用）。SN 为空返回空串由流程提示。
     """
     sn = str(render_template(action.get("source", "${sn}"), context) or "").strip()
-    candidates = _derive_probe_addr_candidates(sn) if sn else []
+    mode = str(action.get("mode") or _PROBE_ALLOC_MODE)
+    primary = _derive_probe_addr_candidates(sn, mode) if sn else []
+    supplementary = _supplementary_probe_addr_candidates(sn, set(primary)) if sn else []
+    hash_fallback = [v for v in (_fallback_probe_addr_candidates(sn) if sn else []) if v not in set(primary) and v not in set(supplementary)]
+    candidates: list[int] = []
+    for group in (primary, supplementary, hash_fallback):
+        for value in group:
+            if value not in candidates:
+                candidates.append(value)
+    seven = _probe_seven_digits(sn)
+    sn_tail = seven or (sn[-7:] if sn else "")
     chosen: int | None = None
     reused = False
-    shared_with: str | None = None
+    pool_kind = ""
     if candidates:
         with _probe_alloc_lock, database.session() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            rows = {
-                str(row["sn"]): int(row["address"])
+            rows = [
+                (str(row["sn"]), int(row["address"]))
                 for row in connection.execute("SELECT sn, address FROM probe_addresses").fetchall()
-            }
-            own = rows.get(sn)
-            if own in candidates:
+            ]
+            own = next((address for other_sn, address in rows if other_sn == sn), None)
+            taken = {address for other_sn, address in rows if other_sn != sn}
+            if own is not None and own in candidates and own not in taken and _addr_bytes_safe(own):
                 chosen, reused = own, True
             else:
-                taken = {address: other_sn for other_sn, address in rows.items() if other_sn != sn}
-                free = [value for value in candidates if value not in taken]
-                if free:
-                    chosen = secrets.choice(free)
-                else:
-                    chosen = secrets.choice(candidates)
-                    shared_with = taken[chosen]
-            connection.execute(
-                "INSERT OR REPLACE INTO probe_addresses "
-                "(sn, address, sn_tail, candidates_json, shared_with, station, run_id, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (sn, chosen, sn[-6:], json.dumps(candidates), shared_with,
-                 str(context.get("station", "")), str(context.get("run_id", "")), utc_now()),
-            )
-    sn_tail = sn[-6:] if sn else ""
+                for kind, group in (("primary", primary), ("supplementary", supplementary), ("hash", hash_fallback)):
+                    free = [value for value in group if value not in taken]
+                    if free:
+                        chosen = secrets.choice(free)
+                        pool_kind = kind
+                        break
+                if chosen is None:
+                    # 极端兜底：全 10000~65534 段扫描任何尚未被其它 SN 占用的安全地址，绝不共用
+                    for value in range(10000, _PROBE_ADDR_MAX + 1):
+                        if _addr_bytes_safe(value) and value not in taken:
+                            chosen = value
+                            pool_kind = "range_scan"
+                            break
+            if chosen is not None:
+                connection.execute(
+                    "INSERT OR REPLACE INTO probe_addresses "
+                    "(sn, address, sn_tail, candidates_json, shared_with, station, run_id, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (sn, chosen, sn_tail, json.dumps(candidates), None,
+                     str(context.get("station", "")), str(context.get("run_id", "")), utc_now()),
+                )
     if chosen is None:
-        reason = "SN 为空（本次运行没带 SN）" if not sn else (
-            f"SN 后六位 {sn_tail} 里没有可去掉的 0（或去掉后不是 1~65535 的合法地址）"
-        )
+        reason = "SN 为空（请先扫码 SN 再启动测试）" if not sn else "可用安全地址已全部占用（未分配重复地址，请清理台账后重试）"
         return {
-            "value": "", "sn_tail": sn_tail, "candidates": [], "chosen": None,
+            "value": "", "sn_tail": sn_tail, "candidates": candidates, "chosen": None,
             "reused": False, "shared_with": None,
-            "summary": f"探针地址未自动分配：{reason}，请人工核对 SN 后补录",
+            "summary": f"探针地址未自动分配：{reason}",
         }
     if reused:
-        detail = f"复用首次分配的地址 {chosen}"
-    elif shared_with:
-        detail = f"候选全部被占用，与 {shared_with} 共用地址 {chosen}（两台机器不要同时在同一区域测探针）"
+        detail = f"复用该 SN 已登记的未占用地址 {chosen}"
+        source_label = "复用台账地址"
+    elif pool_kind == "primary":
+        detail = f"从主规则未占用候选中选中地址 {chosen}（不重复）"
+        source_label = "批次非零位+序列去零候选"
+    elif pool_kind == "supplementary":
+        detail = f"主规则候选被占用或含禁用字节，改从同 7 位其它 5 位组合中选未占用地址 {chosen}"
+        source_label = "7 位按序取 5 位补充候选"
     else:
-        detail = f"随机选中未被占用的地址 {chosen}"
+        detail = f"规则候选均不可用/已占用，改用兜底未占用安全地址 {chosen}"
+        source_label = "哈希/全段兜底安全候选"
+    tail_desc = f"R 后 7 位 {sn_tail}（批次 {sn_tail[:2]} + 序列 {sn_tail[2:]}）" if seven else f"SN 末 7 位 {sn_tail or '空'}"
     return {
-        "value": str(chosen), "sn_tail": sn_tail, "candidates": candidates, "chosen": chosen,
-        "reused": reused, "shared_with": shared_with,
-        "summary": f"SN 后六位 {sn_tail} → 去零候选 {candidates} → {detail}",
+        "value": str(chosen), "sn_tail": sn_tail, "sn_7digits": seven, "candidates": candidates,
+        "chosen": chosen, "reused": reused, "shared_with": None,
+        "summary": f"{source_label}（{tail_desc}）→ {detail}；主规则候选 {primary or '无'}",
     }
 
 
@@ -1104,14 +1201,23 @@ class TestExecutor:
                 interaction.command = ("continue", None)
             elif action == interaction.request["kind"]:
                 if action == "input":
-                    # bool 是 int 的子类要显式排除；NaN 与两头范围比较都是 False，会绕过 min/max，必须显式拒绝
-                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                        return "invalid", "请输入有效数字"
-                    low, high = interaction.request.get("min"), interaction.request.get("max")
-                    if low is not None and value < low:
-                        return "invalid", f"输入值不能小于 {low}"
-                    if high is not None and value > high:
-                        return "invalid", f"输入值不能大于 {high}"
+                    if interaction.request.get("input_mode") == "text":
+                        if not isinstance(value, str):
+                            return "invalid", "请输入文本内容"
+                        value = value.strip()
+                        if not value:
+                            return "invalid", "请输入内容（不能为空或全是空白）"
+                        if len(value) > 128:
+                            return "invalid", "输入内容过长（最多 128 个字符）"
+                    else:
+                        # bool 是 int 的子类要显式排除；NaN 与两头范围比较都是 False，会绕过 min/max，必须显式拒绝
+                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                            return "invalid", "请输入有效数字"
+                        low, high = interaction.request.get("min"), interaction.request.get("max")
+                        if low is not None and value < low:
+                            return "invalid", f"输入值不能小于 {low}"
+                        if high is not None and value > high:
+                            return "invalid", f"输入值不能大于 {high}"
                 interaction.command = ("ok", value)
             else:
                 return "invalid", "操作类型与弹窗不符"
@@ -1282,6 +1388,10 @@ class TestExecutor:
             "timeout_ms": int(timeout_ms) if has_timeout else None,
             "created_at": utc_now(),
         }
+        detail_raw = str(action.get("detail") or "").strip()
+        if detail_raw:
+            rendered_detail = render_template(detail_raw, context)
+            request["detail"] = detail_raw if rendered_detail is None else str(rendered_detail)
         if kind == "input":
             # 弹窗形式原样带给前端（yes_no=是/否按钮、number=数值输入框）；没配置为 None，由前端按范围 / 单位 / 提示文字自动判断
             request["input_mode"] = action.get("input_mode")
@@ -1341,7 +1451,8 @@ class TestExecutor:
                 # input：数值已由 interaction_response 按配置范围校验过，这里直接写入上下文
                 context[action["variable"]] = payload
                 if prints is not None:
-                    prints.append({"label": str(action["variable"])[:64], "value": payload, "attempt": attempt})
+                    label = str(action.get("label") or action["variable"])[:64]
+                    prints.append({"label": label, "value": payload, "attempt": attempt})
                 outcome = payload
         finally:
             # 登记、摘除、计时三件事成功失败都要做：超时/终止/重试失败之后测试项的耗时同样要扣掉等待
@@ -1734,6 +1845,28 @@ class TestExecutor:
             "status_timeout_s": max(1.0, min(stages["status_timeout_ms"], total_ms) / 1000),
             "wifi_list": bool(options.get("wifi_list", False)),
         }
+        # 内置仿真通讯下没有真实蓝牙外设：若仍去扫电脑周围真蓝牙，改名写在仿真机内存里，真机广播名对不上必超时失败。
+        # 仿真通讯直接模拟配网成功返回，使流程在纯仿真联调与真机联调中都能闭环。
+        comm_name = str(step.get("comm") or step.get("protocol") or "")
+        try:
+            protocol_type, comm_config = self._comm_config(comm_name)
+        except Exception:
+            protocol_type, comm_config = "", {}
+        if protocol_type == "carvera" and str(comm_config.get("transport", "")).strip().lower() == "simulator":
+            raw_bt_name = str(request.get("device_name") or "").strip()
+            sim_bt_name = raw_bt_name if raw_bt_name.upper().startswith("MK_") else (f"MK_{raw_bt_name}" if raw_bt_name else "MK_SIM_A1S")
+            return {
+                "ok": True,
+                "message": f"仿真环境：已模拟蓝牙配网成功（SSID {request['ssid']}，未扫描真实蓝牙）",
+                "device": {"name": sim_bt_name, "address": "SIM-BLE"},
+                "negotiated": True,
+                "sta_conn": STA_CONN_SUCCESS,
+                "sta_conn_text": STA_CONN_TEXTS[STA_CONN_SUCCESS][1],
+                "op_mode": 1,
+                "error_code": 0,
+                "simulated": True,
+            }
+
         progress = self._provision_progress(str(context.get("run_id", "")), str(step.get("id", "")))
         try:
             return self._run_provision_with_timeout(request, progress, total_ms)
@@ -1952,8 +2085,8 @@ class TestExecutor:
                 context[action["variable"]] = _extract_value(action, context, assertions)
                 continue
             if action_type == "probe_alloc":
-                # 探针地址分配：按 SN 后六位随机去零推导候选，从台账里挑不与其它机器重复的地址写入变量。
-                # 推不出候选时存空串不拦测试项，交给流程里后续 optional_if_set 的人工输入兜底
+                # 探针地址分配：按 SN 的 R 后 7 位（批次非零位 + 序列去一零）推导 5 位候选，台账防撞号不共用。
+                # 只有 SN 为空才存空串不拦测试项，由流程断言提示先扫 SN
                 result = _probe_alloc_value(self.db, action, context)
                 context[action["variable"]] = result["value"]
                 last_value = result["value"]

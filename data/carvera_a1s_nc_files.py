@@ -10,7 +10,7 @@
 | pcb-test.nc | S5-30 PCB 加工全流程 | 换探针 T0 → 2 号刀 T2 光面 → 3 号刀 T3 切槽/轮廓（PCB 测试工装） | 约 12min |
 | laser-test.nc | S5-32 激光对位与线宽 | 激光模式（M321/M325）双方向走线（贴美纹纸） | 约 4min |
 | fatigue-test-a1s.nc | 老化：2h 疲劳 / 8h 连续加工 | 大面积往返空走（主轴开，Z 安全高度），可连续跑 2h | ≥2h |
-| led-fatigue-test-a1s.nc | 功能初测 `mk2_led_fatigue` LED 灯条疲劳观测（配合 `check_led`） | 主轴不开、G53 机械坐标微幅方环（中心 X-52.5/Y-122.5/Z-15、±2.5mm、每圈净位移 0，远离软限位边界），让机器持续 Run 供灯条观测 | ≥15min |
+| led-fatigue-test-a1s.nc | 功能初测 `mk2_led_fatigue` LED 灯条疲劳观测（配合 `check_led`） | 主轴不开、全程无 Z 参数的 G53 纯 XY 方环（X[-55,-50]/Y[-125,-120]，避开 A1SATC 加工 Y 上限约 -66.47 与软限位），让机器持续 Run 供灯条观测 | ≥15min |
 | pcb-test-air.nc | 《MakeraA1S功能测试方案》疲劳区 PCB 加工 | 同 pcb-test.nc（方案用 -air 文件名；有 Makera 原版文件时直接覆盖） | 约 12min |
 | laser-test-air.nc | 同上 激光加工 | 同 laser-test.nc | 约 4min |
 | 4th-test-air.nc | 同上 旋转轴加工（空走 5min） | 同 4th-test.nc | 约 5min |
@@ -243,31 +243,31 @@ def gen_fatigue() -> tuple[str, _Builder]:
 
 
 def gen_led_fatigue() -> tuple[str, _Builder]:
-    """led-fatigue-test-a1s.nc：LED 灯条疲劳观测专用程序（主轴不转、G53 机械坐标微幅方环，约 16min）。
+    """led-fatigue-test-a1s.nc：LED 灯条疲劳观测专用程序（主轴不转、G53 机械坐标纯 XY 方环，约 16min）。
 
-    依据《MakeraA1S功能测试方案.xlsx》LED 灯条稳定性测试、固件源码（MainButton::led_tick）与真机实测：
-    - check_led（非 off）把 THEKERNEL->checkled 置 true；机器处于 RUN 时灯条被强制设为全红，
-      因此 LED 灯条疲劳观测只需要 NC 让机器持续保持在 Run 状态；
-    - 不启动主轴（显式 M5、绝不写 M3）、不往工件方向走 Z（Z 固定 -15 机械坐标安全高度）；
-    - 间隙位 (-5,-65,-3) 紧贴软限位边缘（G91 微移或 G4 驻留实测会触限位或提前回 Idle），
-      故用 G53 纯机械坐标方环围绕 (-52.5, -122.5, -15) 在 X[-55,-50] / Y[-125,-120] 内闭合循环，
-      距 x∈[-302,-1]、y∈[-212,-1]、z∈[-121,-1] 软限位边界均 >25mm。真机实测 18 秒连续 Run 无告警。
+    按 LPC v0.0.13.0.0.9 二进制新增的 A1SATC 加工 Y 区保护修正（真机 H=10 报警根因）：
+    - A1SATC（MachineModel=5）文件加工要求机器坐标 Y <= coordinate.anchor1_y + coordinate.atc_y_limit_offset
+      （官方配置 -202.47 + 136 = -66.47mm）；在加工 Y 区外（如回零后间隙位 Y≈-27）执行带 Z 变化的 G 代码会报
+      `error: Enter machining Y area before Z-changing or XZ/YZ arcs.` 并置 H=10（SOFT_LIMIT）进 Alarm；
+    - 所以本文件任何一行都不写 Z 参数：首段只做纯 XY 机械坐标移动 `G53 G0 X-50 Y-120` 进入加工 Y 区，
+      Z 交给固件文件定位逻辑（File positioning: raising Z / 进入加工 Y 区后 restoring Z）自行处理；
+    - 微方环固定在机器坐标 X∈[-55,-50]、Y∈[-125,-120]（远小于加工 Y 上限 -66.47，距软限位 x[-302,-1]/y[-212,-1]
+      边界均 >50mm，不撞加工 Y 上限也不触 X/Y 软限位），主轴全程 M5 不启动，配合 check_led 让灯条全红观测。
     """
     feed = LED_FATIGUE_FEED
-    # 单圈行程：(-50,-120) → (-55,-120) → (-55,-125) → (-50,-125) → (-50,-120)，边长 5mm，每圈 20mm
     loop_distance = 20.0
     loops = max(1, math.ceil(LED_FATIGUE_MINUTES * feed / loop_distance))
     est_minutes = loops * loop_distance / feed
     builder = _header(
         f"led-fatigue-test-a1s.nc - LED strip fatigue observation (~{est_minutes:.1f}min)",
-        "use after check_led; spindle OFF, G53 machine-coord micro square loop around (-52.5,-122.5,-15)",
+        "use after check_led; spindle OFF, pure-XY G53 loop X[-55,-50] Y[-125,-120], no Z word (A1SATC Y-zone safe)",
     )
-    builder.add("M5", f"G53 G0 X-50 Y-120 Z-15")
+    builder.add("M5", "G53 G0 X-50 Y-120")
     for _loop in range(loops):
-        builder.move(f"G53 G1 X-55 Y-120 Z-15 F{feed}", dx=-5)
-        builder.move(f"G53 G1 X-55 Y-125 Z-15 F{feed}", dy=-5)
-        builder.move(f"G53 G1 X-50 Y-125 Z-15 F{feed}", dx=5)
-        builder.move(f"G53 G1 X-50 Y-120 Z-15 F{feed}", dy=5)
+        builder.move(f"G53 G1 X-55 Y-120 F{feed}", dx=-5)
+        builder.move(f"G53 G1 X-55 Y-125 F{feed}", dy=-5)
+        builder.move(f"G53 G1 X-50 Y-125 F{feed}", dx=5)
+        builder.move(f"G53 G1 X-50 Y-120 F{feed}", dy=5)
     builder.add("M5")
     return "led-fatigue-test-a1s.nc", builder
 

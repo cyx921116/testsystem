@@ -386,6 +386,8 @@ def parse_status(text: str) -> dict[str, Any]:
         elif key == "C":
             names = ["machine_code", "factory_code", "inch", "absolute"]
             result["config"] = dict(zip(names, values))
+        elif key == "OTA":
+            result["ota"] = {"state": values[0], "progress": values[1] if len(values) > 1 else None}
         elif key == "E":
             names = ["file_transfer", "timelapse_auto", "timelapse_recording", "tf_used_mb", "tf_total_mb"]
             result["ext"] = dict(zip(names, values))
@@ -616,7 +618,7 @@ class CarveraDeviceSim:
     SOFT_TRAVEL = {"X": 302.0, "Y": 212.0, "Z": 121.0}
 
     #: HALT（Alarm）下仍放行的指令：M999 清 HALT、$X 解锁（GcodeDispatch 白名单 + SimpleShell）
-    _HALT_ALLOWED = {"M999", "$X"}
+    _HALT_ALLOWED = {"M999", "$X", "reset"}
 
     def __init__(self, config: dict[str, Any] | None = None):
         """按配置初始化虚拟机器状态、虚拟 SD 卡文件与 WiFi 扫描结果。"""
@@ -653,7 +655,7 @@ class CarveraDeviceSim:
         )
         files = config.get("files") or {"/sd/gcodes/demo.nc": "G21\nG1 X10 F3000\n", "/sd/config.txt": default_config_txt}
         self.files: dict[str, bytes] = {str(path): str(content).encode() for path, content in files.items()}
-        self.wifi_list = str(config.get("wifi_list", "MakeraOffice_2L,1,-38,0\nOUCK,1,-70,0"))
+        self.wifi_list = str(config.get("wifi_list", "MakeraOffice_2L,1,-38,0\nOUCK,1,-70,0\nMakerA_Test,1,-52,0"))
         # 电脑侧扫描（host_wifi_ap_info 仿真）时机器自身热点的信号强度；设备自己的 wlan -e 扫不到自己
         self.self_ap_rssi = int(config.get("self_ap_rssi", -42))
         self.wifi_connected = ""
@@ -683,6 +685,15 @@ class CarveraDeviceSim:
         self.air = 0
         self.tool_sensor_pwr = 0
         self.wp_change_pwr = 0
+        # 可选充电滞环仿真：M841 后 V>=max 自动关断、M842 后 V<=min 自动补开并推 WP voltage 回执
+        self.probe_charge_hysteresis = bool(config.get("probe_charge_hysteresis", False))
+        self.wp_min_voltage = float(config.get("wp_min_voltage", 3.6))
+        self.wp_max_voltage = float(config.get("wp_max_voltage", 4.1))
+        self.wp_charge_auto_delay_s = max(0.0, float(config.get("probe_charge_auto_delay_s", 0.05)))
+        self._wp_auto_pending: list[tuple[float, int]] = []
+        self._wp_auto_frames: list[CarveraFrame] = []
+        self.wp_laser_keepalive = False
+        self.wp_laser_last = 9999
         # 无线探针状态：地址（M470 按 16 位截断写入 / get wp 回读）、充电座开关、电压、触发信号
         self.probe_voltage = float(config.get("probe_voltage", 4.13))
         self.probe_pressed = bool(config.get("probe_pressed", False))
@@ -694,6 +705,10 @@ class CarveraDeviceSim:
             "stop_on_cover_open": "true",
             "coordinate.anchor1_x": "-291.0",
             "coordinate.anchor1_y": "-203.0",
+            "coordinate.atc_y_limit_offset": "136.0",
+            "soft_endstop.x_min": "-302.0",
+            "soft_endstop.y_min": "-212.0",
+            "soft_endstop.z_min": "-121.0",
             "wifi.machine_name": "Makera_A1S_01001",
         }
         # 预置 Config 参数（仿真配置 config_store 键）：验证「机器命名」这类人工改配置的流程时，
@@ -701,6 +716,16 @@ class CarveraDeviceSim:
         store_seed = config.get("config_store")
         if isinstance(store_seed, dict):
             self.config_store.update({str(key): str(value) for key, value in store_seed.items()})
+        # 热点名与蓝牙广播名的生效状态：config-set 只改 config_store，热点名要 ap enable / 重启才重载，
+        # 蓝牙广播名只在开机 BluFi 初始化锁定（ble_broadcast_name 可预置未重启时的旧广播名）
+        self.ap_enabled = bool(config.get("ap_enabled", True))
+        self.active_ap_ssid = str(config.get("active_ap_ssid") or self.config_store.get("wifi.machine_name", ""))
+        self.ble_fixed_name = str(config.get("ble_broadcast_name") or "") or None
+        # 信号自动序列覆盖（signal_check 仿真）与 OTA 状态（status 帧末尾 |OTA:state,progress）
+        self.signal_overrides: dict[str, int] = {}
+        self._signal_events: list[tuple[float, str, int]] = []
+        self.ota_state = int(config.get("ota_state", 0))
+        self.ota_progress = int(config.get("ota_progress", 0))
         # 文件传输状态（下载/上传互斥）；md5_store 保存上传时上位机告知的 MD5（固件写入 .md5 旁路文件）
         self._download: dict[str, Any] | None = None
         self._upload: dict[str, Any] | None = None
@@ -712,11 +737,54 @@ class CarveraDeviceSim:
         #: 仿真给个很小的值，让协议层的“等待异步结果行”路径真被跑到
         self.atc_script_delay_s = max(0.0, float(config.get("atc_script_delay_s", 0.05)))
 
+    def schedule_signal(self, path: str, base: int, active: int, start_delay_s: float = 0.15,
+                        hold_s: float = 0.4, release: bool = True) -> None:
+        """排一段信号时间线：立即给基线，start_delay 后变 active，再过 hold_s 复位（release=True）。"""
+        now = time.monotonic()
+        self.signal_overrides[path] = int(base)
+        self._signal_events.append((now + start_delay_s, path, int(active)))
+        if release:
+            self._signal_events.append((now + start_delay_s + hold_s, path, int(base)))
+        self._apply_signal_events()
+
+    def _apply_signal_events(self) -> None:
+        if self._signal_events:
+            now = time.monotonic()
+            due = [e for e in self._signal_events if e[0] <= now]
+            self._signal_events = [e for e in self._signal_events if e[0] > now]
+            for _, path, val in sorted(due, key=lambda item: item[0]):
+                self.signal_overrides[path] = int(val)
+                if path == "estop" and val:
+                    self.state = "Alarm"
+                    self.halt_reason = 13
+                elif path == "probe.probe":
+                    self.probe_pressed = bool(val)
+
+    def _apply_wp_auto(self) -> None:
+        if not self._wp_auto_pending:
+            return
+        now = time.monotonic()
+        keep = []
+        for at, target in self._wp_auto_pending:
+            if at <= now:
+                self.wp_change_pwr = target
+                tag = "start" if target == 1 else "end"
+                self._wp_auto_frames.append(CarveraFrame(
+                    PTYPE_NORMAL_INFO,
+                    f"WP voltage: [{self.probe_voltage:.2f}V], {tag} charging\r\n".encode(),
+                ))
+            else:
+                keep.append((at, target))
+        self._wp_auto_pending = keep
+
     def take_due_frames(self) -> list[CarveraFrame]:
         """取出已到期的计划帧（配对结果、ATC 完成、G28 行等延时上报），传输层在 read 时轮询。"""
+        self._apply_wp_auto()
         now = time.monotonic()
         due = [frame for at, frame in self._scheduled if at <= now]
         self._scheduled = [item for item in self._scheduled if item[0] > now]
+        due.extend(self._wp_auto_frames)
+        self._wp_auto_frames = []
         return due
 
     def _schedule_text(self, text: str, delay_s: float | None = None) -> None:
@@ -729,6 +797,8 @@ class CarveraDeviceSim:
 
     def handle(self, frame: CarveraFrame) -> list[CarveraFrame]:
         """处理一帧下行报文，返回零或多帧上行响应（诊断查询走 0x82 独立帧）。"""
+        self._apply_signal_events()
+        self._apply_wp_auto()
         if self.latency_ms:
             time.sleep(self.latency_ms / 1000)
         if self._download is not None or self._upload is not None:
@@ -901,6 +971,20 @@ class CarveraDeviceSim:
         if head == "M223":
             self.spindle_override = int(argument.lstrip("S") or 100)
             return "ok"
+        if head == "upgrade":
+            return "ok"
+        if head == "ap":  # ESP32 路由 ap 命令：disable/enable 立即按当前 wifi.machine_name 重配 SoftAP
+            sub = argument.strip().lower()
+            if sub == "disable":
+                self.ap_enabled = False
+                return ["AP disabled", "ok"]
+            if sub == "enable":
+                self.ap_enabled = True
+                self.active_ap_ssid = str(self.config_store.get("wifi.machine_name", "") or "")
+                return ["AP enabled", "ok"]
+            if sub.startswith("ssid "):
+                return "AP ssid saved, apply on reboot"
+            return f"AP enabled: {int(self.ap_enabled)}, ssid: {self.active_ap_ssid}"
         return self._run_gcode(head, argument)
 
     # 坐标设置/点动（G10、G91G0/G91G1）、归零（$H）、解锁（$X）等 G 代码与 M 代码指令（规约 2.4）
@@ -1043,8 +1127,17 @@ class CarveraDeviceSim:
                     self.clamp_status = "CLAMPED"
                     lines.append("ATC clamped!")
             return [*lines, "ok"]
-        if head in {"M492.1", "M492.2", "M494.1", "M494.2", "M497.1", "M497.2", "M497.3"}:
-            # ATC/校准脚本的辅助序列（挪位检查、探针激光、状态标记）：仿真不改状态，统一 ok
+        if head in {"M494.0", "M494.1"}:
+            # ATC 分支：probe_laser_last=0 → countdown_probe_laser 每秒补发 'L'（持续 120 秒）
+            self.wp_laser_last = 0
+            self.wp_laser_keepalive = True
+            return "ok"
+        if head == "M494.2":
+            self.wp_laser_last = 9999
+            self.wp_laser_keepalive = False
+            return "ok"
+        if head in {"M492.1", "M492.2", "M497.1", "M497.2", "M497.3"}:
+            # ATC/校准脚本的辅助序列（挪位检查、状态标记）：仿真不改状态，统一 ok
             return "ok"
         if head == "M376":
             # A1S v0.0.13：仅接受 I 5~31，要求三轴已回零；成功行 succeed 后用中文逗号接 Max deviation
@@ -1061,17 +1154,16 @@ class CarveraDeviceSim:
         if head == "M942":
             # CAN 接口测试（CANOpenManager M942）：开始/结束提示行 + ok
             return ["start Can testing......", "Can test finish......", "ok"]
-        if head == "M321":  # 进入激光模式
+        m_laser = re.fullmatch(r"M321(?:\.(\d+))?", head)
+        if m_laser:  # 进入激光模式：M321.2 不换刀不改 G92 偏移；裸 M321 按机型附带换刀/偏移
             if self.laser["mode"]:
                 return ""  # 固件已在激光模式时静默返回
             self.laser.update(mode=1, test=0)
+            if m_laser.group(1) == "2":
+                return ["turning laser mode on", "ok"]
             if self._model_code() == 1:
-                # v0.0.13：model 1 附带 M6T-1（同步生效）
                 self.tool_number = -1
-                return "ok"
-            # 固件在 M321 里附带下发 M6T8888：刀号已是 8888（流程先 M493.2T8888）时是空操作，M321 当即完成；
-            # 否则排一段换刀脚本（松刀 → 等操作员按主按钮 → 夹刀 → 对刀测长，实机约 80s），
-            # ok 只是受理，脚本异步执行、结束才推 Done ATC（与 M6T 一致，协议层等到它才返回）
+                return ["turning laser mode on and change offset", "ok"]
             if self.tool_number == 8888:
                 return ["turning laser mode on and change offset", "ok"]
             self.tool_number = 8888
@@ -1126,12 +1218,31 @@ class CarveraDeviceSim:
             self.machinefan = 0
             self.machinefan_power = 0
             return "ok"
+        if head in {"M841", "M842"}:
+            target = 1 if head == "M841" else 0
+            self._wp_auto_pending = []
+            if self.probe_charge_hysteresis:
+                auto_target = None
+                if target == 1 and self.probe_voltage >= self.wp_max_voltage:
+                    auto_target = 0
+                elif target == 0 and self.probe_voltage <= self.wp_min_voltage:
+                    auto_target = 1
+                if auto_target is not None:
+                    if self.wp_charge_auto_delay_s <= 0:
+                        self.wp_change_pwr = auto_target
+                        tag = "start" if auto_target == 1 else "end"
+                        return [
+                            f"WP voltage: [{self.probe_voltage:.2f}V], {tag} charging",
+                            "ok",
+                        ]
+                    self._wp_auto_pending.append((time.monotonic() + self.wp_charge_auto_delay_s, auto_target))
+            self.wp_change_pwr = target
+            return "ok"
         switch = {
             "M812": ("fan", 0), "M802": ("vacuum", 0), "M852": ("ext_out", 0),
             "M821": ("light", 1), "M822": ("light", 0),
             "M7": ("air", 1), "M9": ("air", 0),
             "M831": ("tool_sensor_pwr", 1), "M832": ("tool_sensor_pwr", 0),
-            "M841": ("wp_change_pwr", 1), "M842": ("wp_change_pwr", 0),
             "M861": ("beep", 1), "M862": ("beep", 0),
         }.get(head)
         if switch:
@@ -1162,6 +1273,10 @@ class CarveraDeviceSim:
                 "stop_on_cover_open": "true",
                 "coordinate.anchor1_x": "-291.0",
                 "coordinate.anchor1_y": "-203.0",
+                "coordinate.atc_y_limit_offset": "136.0",
+                "soft_endstop.x_min": "-302.0",
+                "soft_endstop.y_min": "-212.0",
+                "soft_endstop.z_min": "-121.0",
                 "wifi.machine_name": "Makera_A1S_01001",
             }
             return "Settings restored complete."
@@ -1176,12 +1291,14 @@ class CarveraDeviceSim:
         if head == "VCalStatus":
             return "VCAL succeeded"
         if head == "M470":
-            # 无线探针地址：A1S v0.0.13 LPC 固件用 uxth 截成 16 位后写 EEPROM 并打印（与 probe_addr ldrh 一致）
+            # A1S v0.0.13 LPC 固件：uxth 截成 16 位、发 S lo hi # 给接收端、写本地 probe_addr/EEPROM 并回 ok；
+            # 接收端 S 落盘完成后异步回 A 行，主板据此打印 WP power: [电压v], addr: [N]（真实接收端地址）
             match = re.fullmatch(r"S(-?\d+(?:\.\d+)?)", argument.strip(), re.IGNORECASE)
             if match:
                 requested = int(float(match.group(1)))
                 effective = requested & 0xFFFF
                 self.probe_address = effective
+                self._schedule_text(f"WP power: [{self.probe_voltage:.2f}v], addr: [{effective}]", delay_s=0.02)
                 return [f"Change WP address to: [{effective}]", "ok"]
             return "ok"
         if head == "M471":
@@ -1197,7 +1314,11 @@ class CarveraDeviceSim:
             return ["Set WP into pairing mode...", "ok"]
         if head == "M472":
             return ["Open WP Laser...", "ok"]
-        # M370 清调平、M496 Goto、buffer 预置指令：
+        if head == "M496.3":  # Goto Anchor1：按机械坐标移到 anchor1_x/y（Z 保持）
+            self.mpos["X"] = float(self.config_store.get("coordinate.anchor1_x", "-291.0"))
+            self.mpos["Y"] = float(self.config_store.get("coordinate.anchor1_y", "-203.0"))
+            return "ok"
+        # M370 清调平、其余 M496 Goto、buffer 预置指令：
         # 仿真不改变状态，统一应答 ok
         return "ok"
 
@@ -1473,22 +1594,28 @@ class CarveraDeviceSim:
             f"|P:{progress['line']},{progress['percent']},{progress['remaining_s']}"
             "|A:1|O:-1.351|" + f"H:{self.halt_reason}"
             f"|C:1,{self.factory_code},0,1"
-            f"|E:0,{self.timelapse_auto},0,1234,5678>\n"
+            f"|E:0,{self.timelapse_auto},0,1234,5678|OTA:{self.ota_state},{self.ota_progress}>\n"
         )
 
     def _diag_text(self) -> str:
         """生成诊断报文文本（{...} 格式），反映当前各开关与告警状态。"""
         vacuum_on = 1 if self.vacuum else 0
         fan_on = 1 if self.fan else 0
+        ov = self.signal_overrides
+        cover_v = int(ov.get("limits.cover", 1))
+        probe_v = int(ov.get("probe.probe", 1 if self._probe_triggered() else 0))
+        calib_v = int(ov.get("probe.calib", 0))
+        ext_in_v = int(ov.get("misc.ext_in", 0))
+        estop_v = int(ov.get("estop", 1 if self.state == "Alarm" else 0))
         return (
             f"{{S:{1 if self.spindle_rpm else 0},{int(self.spindle_rpm)}"
             f"|L:{self.laser['on']},{self.laser['power']:.1f}"
             f"|V:{vacuum_on},{self.vacuum}"
             f"|F:{fan_on},{self.fan}"
-            f"|G:{self.light},{self.beep},0,{self.ext_out},{self.ext_out_level}"
+            f"|G:{self.light},{self.beep},{ext_in_v},{self.ext_out},{self.ext_out_level}"
             f"|T:{self.tool_sensor_pwr}|R:{self.air}|C:{1 if self.wp_change_pwr else 0}"
-            f"|E:0,0,0,0,0,1,1,0|P:{1 if self._probe_triggered() else 0},0"
-            f"|A:0,0|I:{1 if self.state == 'Alarm' else 0}"
+            f"|E:0,0,0,0,0,{cover_v},1,0|P:{probe_v},{calib_v}"
+            f"|A:0,0|I:{estop_v}"
             f"|M:{self.machinefan},{self.machinefan_power}|D:{self.air}|MQL:{self.mql}|RSSI:-37}}\n"
         )
 

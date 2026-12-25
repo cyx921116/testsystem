@@ -224,8 +224,8 @@ def test_compile_rejects_invalid_interaction_actions() -> None:
         ([{"type": "input", "message": "填数", "variable": "v", "max": True}], "actions[0].max 必须是十进制数值"),
         ([{"type": "input", "message": "填数", "variable": "v", "unit": 3}], "actions[0].unit 必须是文本"),
         ([{"type": "input", "message": "填数", "variable": "v", "send_data": 5}], "actions[0].send_data 必须是下发命令文本"),
-        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "boolean"}], "actions[0].input_mode 只能是 yes_no（是 / 否 按钮）或 number（数值输入框）"),
-        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": True}], "actions[0].input_mode 只能是 yes_no（是 / 否 按钮）或 number（数值输入框）"),
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "boolean"}], "actions[0].input_mode 只能是"),
+        ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": True}], "actions[0].input_mode 只能是"),
         # 是 / 否 按钮只会提交 0 和 1：范围把其中一个挡在外面时点了就被拒，保存时直接报错
         ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "yes_no", "min": 1, "max": 65535}], "actions[0].min / max 需包含 0 和 1"),
         ([{"type": "input", "message": "可见？", "variable": "v", "input_mode": "yes_no", "max": 0.5}], "actions[0].min / max 需包含 0 和 1"),
@@ -1628,3 +1628,56 @@ def test_diagnostic_params_validation_and_dedupe(admin: TestClient) -> None:
     with pytest.raises(ScriptValidationError) as excinfo:
         compile_script({**v2, "steps": [{**v2["steps"][0], "diagnostic_params": ["nope"]}]})
     assert "diagnostic_params" in str(excinfo.value)
+
+
+# ---------- 文本输入（input_mode=text）记录字母数字编号 ----------
+
+
+def test_text_input_records_alphanumeric_code_to_report(admin: TestClient) -> None:
+    from testsystem import report_export
+
+    bad = v1_script([
+        step("s_bad", "错误文本范围", [
+            {"type": "input", "variable": "wp_sn", "input_mode": "text", "min": 1, "max": 10, "message": "编号"},
+        ]),
+    ])
+    with pytest.raises(ScriptValidationError):
+        compile_script(bad)
+
+    script_id = create_script(admin, v1_script([
+        step("s_pair", "无线探针配对与编号记录", [
+            {"type": "input", "variable": "wp_sn", "input_mode": "text", "label": "无线探针编号",
+             "message": "请输入探针底部激光刻字编号"},
+        ]),
+    ], name="文本探针编号记录"))
+    run = start_run(admin, script_id, "SN-TEXT-INPUT-1")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    assert popup["kind"] == "input" and popup["input_mode"] == "text"
+
+    # 空白、非字符串在 text 模式都被后端 422 拒绝且弹窗仍在
+    assert respond(admin, run["id"], popup, "input", "   ").status_code == 422
+    assert respond(admin, run["id"], popup, "input", 12345).status_code == 422
+    ok = respond(admin, run["id"], popup, "input", "  WP10112601P03157  ")
+    assert ok.status_code == 200, ok.text
+
+    finished = wait_run_finished(admin, run["id"])
+    assert finished["status"] == "PASS", finished
+    item = finished["items"][0]
+    assert item["actual"] == "WP10112601P03157"
+    assert {"label": "无线探针编号", "value": "WP10112601P03157", "attempt": 1} in item["prints"]
+    assert "无线探针编号 = WP10112601P03157" in report_export._print_lines(item)
+
+
+def test_numeric_input_still_rejects_string_payload(admin: TestClient) -> None:
+    script_id = create_script(admin, v1_script([
+        step("s_num", "数值输入", [
+            {"type": "input", "variable": "v", "input_mode": "number", "min": 0, "max": 10, "message": "填数字"},
+        ]),
+    ], name="数值输入拒绝文本"))
+    run = start_run(admin, script_id, "SN-NUM-INPUT-1")
+    popup = wait_for_interaction(admin, run["id"])["interactions"][0]
+    # 即使字符串看着像数字，数值弹窗也不偷偷转换
+    assert respond(admin, run["id"], popup, "input", "5").status_code == 422
+    assert respond(admin, run["id"], popup, "input", 5).status_code == 200
+    finished = wait_run_finished(admin, run["id"])
+    assert finished["status"] == "PASS"

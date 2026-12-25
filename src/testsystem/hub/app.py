@@ -30,7 +30,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from ..auth import SESSION_COOKIE, AuthService, create_auth_router
+from ..auth import AuthService, create_auth_router
 from ..backup import BackupManager
 from .. import config as terminal_config
 from ..version import APP_VERSION
@@ -190,6 +190,8 @@ def create_app(
     db = database or HubDatabase()
     # 没有单独传账号服务时用主服务端的功能目录（流程编排 / 固件管理 / 报告与维修），不是终端那套
     auth = auth_service or AuthService(db, features=FEATURES, role_defaults=ROLE_DEFAULTS)
+    # 与终端区分会话 Cookie 名（浏览器 Cookie 不分端口），Hub / 云端也各自独立
+    auth.cookie_name = "pilot_hub_session" if role == "hub" else "pilot_cloud_session"
     artifacts = storage or ArtifactStorage(artifacts_dir())
     ctx = HubContext(db, artifacts, role=role, sites_dir=sites_dir, firmware_root=firmware_root, update_root=update_root)
     if role == "hub":
@@ -270,7 +272,7 @@ def create_app(
                 # 不给 Cache-Control 的话浏览器会按启发式规则缓存一阵子，旧脚本连新接口容易出错
                 response.headers["Cache-Control"] = "no-cache"
             return response
-        user = auth.user_from_token(request.cookies.get(SESSION_COOKIE))
+        user = auth.user_from_token(request.cookies.get(auth.cookie_name))
         if user is None:
             return JSONResponse(status_code=401, content={"detail": "登录已失效，请重新登录"})
         request.state.user = user

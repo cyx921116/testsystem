@@ -43,11 +43,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, StrictFloat, StrictInt
+from pydantic import BaseModel, Field, StrictFloat, StrictInt, StrictStr
 
 from .aging import AgingError, AgingManager
 from .audit import AuditLog, AuditMiddleware
-from .auth import SESSION_COOKIE, AuthService, create_auth_router
+from .auth import AuthService, create_auth_router
 from .backup import BackupError, BackupManager
 from .carvera import (
     COMM_LOG,
@@ -289,10 +289,10 @@ async def authenticate_request(request: Request, call_next: Any) -> Any:
     """认证与授权中间件：解析会话 Cookie，未登录 401，无功能权限 403。"""
     path = request.url.path
     if not (path == "/api" or path.startswith("/api/")) or path in _PUBLIC_API_PATHS:
-        if path in _DOCS_PATHS and auth_service.user_from_token(request.cookies.get(SESSION_COOKIE)) is None:
+        if path in _DOCS_PATHS and auth_service.user_from_token(request.cookies.get(auth_service.cookie_name)) is None:
             return JSONResponse(status_code=401, content={"detail": "登录后才能查看接口文档"})
         return await call_next(request)
-    user = auth_service.user_from_token(request.cookies.get(SESSION_COOKIE))
+    user = auth_service.user_from_token(request.cookies.get(auth_service.cookie_name))
     if user is None:
         return JSONResponse(status_code=401, content={"detail": "登录已失效，请重新登录"})
     request.state.user = user
@@ -3360,9 +3360,9 @@ class InteractionPayload(BaseModel):
 
     interaction_id: str = Field(min_length=1, max_length=128)
     action: str = Field(pattern="^(confirm|input|camera_view|abort|retry|skip|retry_ask|continue)$")
-    # input 时为员工输入的数值（整数保持整数：填 5 下发就是 5，不是 5.0）；confirm/abort 不带。
-    # 严格类型：只认 JSON 数字，文本 "12.5" 这类不替员工猜着转换
-    value: StrictInt | StrictFloat | None = None
+    # input 时为员工输入的数值（整数保持整数：填 5 下发就是 5，不是 5.0）；input_mode=text 时为文本字符串
+    # （编号类可含字母）；严格类型避免把数字模式下的文本 "12.5" 偷偷转成数值，confirm/abort 不带。
+    value: StrictInt | StrictFloat | StrictStr | None = None
 
 
 @app.post("/api/test-runs/{run_id}/interaction")
@@ -3977,7 +3977,19 @@ def retry_hub_error(error_id: int) -> dict[str, str]:
         sync_manager.retry_error(error_id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     return {"message": "已重新排队"}
+
+
+@app.post("/api/hub/errors/{error_id}/discard")
+def discard_hub_error(error_id: int) -> dict[str, str]:
+    """放弃一条失败：不再重试；运行包数据一并清掉。"""
+    try:
+        sync_manager.discard_error(error_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"message": "已放弃"}
 
 
 @app.post("/api/hub/backfill")
