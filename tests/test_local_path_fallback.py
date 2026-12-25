@@ -83,3 +83,66 @@ def test_download_local_path_falls_back_when_drive_missing(tmp_path, monkeypatch
         assert Path(out["local_path"]) == saved
     finally:
         p.close()
+
+
+def test_upload_tfcard_bundle_overwrites_and_keeps_unrelated_files(tmp_path, monkeypatch) -> None:
+    import zipfile
+
+    monkeypatch.setattr(protocols_module, "data_dir", lambda: tmp_path)
+    tfcard_dir = tmp_path / "tfcard"
+    tfcard_dir.mkdir()
+    entries = {
+        "config.txt": b"new-config-123",
+        "config.default": b"default-cfg",
+        "factory.ini": b"Machine_Model=5\nAtc_enable=1\n",
+        ".VCal/VCalInput.json": b'{"threshold": 1}',
+        "gcodes/Examples/Tests/kongpao-a1satc.nc": b"G21\n" * 100,
+        "gcodes/a.md5": b"0123456789abcdef",
+    }
+    bundle = tfcard_dir / "A1SATC-TFcard-v0.0.14.0.0.10.zip"
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel, content in entries.items():
+            zf.writestr(rel, content)
+    with zipfile.ZipFile(tfcard_dir / "A1S-TFcard-v0.0.14.0.0.10.zip", "w") as zf:
+        zf.writestr("factory.ini", b"Machine_Model=6\nAtc_enable=0\n")
+
+    p = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 2000})
+    p.connect()
+    try:
+        sim = p._io.device
+        sim.files["/sd/config.txt"] = b"OLD"
+        sim.files["/sd/keep-me.nc"] = b"KEEP"
+        res = p.execute("upload_tfcard_bundle", {"variant": "A1SATC"})
+        assert res["ok"] is True and res["files"] == len(entries)
+        assert res["bytes"] == sum(len(v) for v in entries.values())
+        for rel, content in entries.items():
+            assert sim.files[f"/sd/{rel}"] == content
+        assert sim.files["/sd/keep-me.nc"] == b"KEEP"
+
+        res_a1s = p.execute("upload_tfcard_bundle", {"bundle": "A1S-TFcard-v0.0.14.0.0.10.zip", "variant": "A1S"})
+        assert res_a1s["files"] == 1
+        assert sim.files["/sd/factory.ini"] == b"Machine_Model=6\nAtc_enable=0\n"
+        assert sim.files["/sd/config.txt"] == b"new-config-123"
+    finally:
+        p.close()
+
+
+def test_upload_tfcard_bundle_rejects_zip_slip_and_missing(tmp_path, monkeypatch) -> None:
+    import zipfile
+
+    monkeypatch.setattr(protocols_module, "data_dir", lambda: tmp_path)
+    tfcard_dir = tmp_path / "tfcard"
+    tfcard_dir.mkdir()
+    bad = tfcard_dir / "bad.zip"
+    with zipfile.ZipFile(bad, "w") as zf:
+        zf.writestr("../evil.txt", b"bad")
+    p = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 2000})
+    p.connect()
+    try:
+        with pytest.raises(protocols_module.ProtocolError, match="非法路径条目"):
+            p.execute("upload_tfcard_bundle", {"bundle": str(bad)})
+        assert "/evil.txt" not in p._io.device.files
+        with pytest.raises(protocols_module.ProtocolError, match="找不到 TF 卡文件包"):
+            p.execute("upload_tfcard_bundle", {"bundle": "ghost.zip"})
+    finally:
+        p.close()

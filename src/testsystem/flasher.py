@@ -303,7 +303,7 @@ def save_firmware_index(index: list[dict[str, Any]]) -> None:
 
 #: 固件按整机部件分类（产品主索引下的二级索引）：登记、固件仓展示、烧录台/流程选固件都用这一份口径。
 #: 这只是**种子默认名单**——运行时名单存 settings（可增删改，见 Database.firmware_components / app.py 部件管理端点）
-DEFAULT_FIRMWARE_COMPONENTS = ("运控", "主控", "主轴电机", "打刀电机", "3D探针无线通讯模块")
+DEFAULT_FIRMWARE_COMPONENTS = ("运控", "主控", "整机", "主轴电机", "打刀电机", "3D探针无线通讯模块")
 
 #: Windows 文件名的非法字符（< > : " | ? * 与控制字符；/ \ 由调用方先按路径分隔符剥掉）。
 #: 冒号在 NTFS 上是交换数据流（``bb:bad.bin`` 会写出 0 字节宿主文件 ``bb``），必须整个拒掉

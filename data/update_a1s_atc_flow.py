@@ -4,7 +4,9 @@
 覆盖四块：
 1. 固件版本核验与在线升级：按固件仓引用 FW_FIRMWARE_REF（名称@版本，从固件管理登记的 blob 调取并校验 SHA-256）
    在线升级到 v0.0.14.0.0.10，容忍 ESP32 重启断线跨阶段等待，升级后独立读 version 断言一致；已是目标版本直接过。
-   随后每次自动上传 A1SATC 新版 VCalInput.json 到 /sd/.VCal/VCalInput.json（适配 v0.0.14 新增 6 项阈值配置）。
+   随后每次自动把 A1SATC 整份 TF 卡内容包（A1SATC-TFcard-v0.0.14.0.0.10.zip，55 个文件，含 config.txt/config.default/
+   factory.ini/.VCal/VCalInput.json 与 gcodes 示例等）覆盖上传到 /sd（卡上同名文件直接替换），再 reset 重启加载新配置、
+   重新回零并复核固件版本；全程无需员工插拔 SD 卡或手动拷贝。
 2. 信号检测一次动作自动判定（signal_check）：弹窗精简为一次「点继续后做一遍动作」，脚本在同一窗口内自动抓
    基线→稳定触发→复位，按触发保持时长、掉回抖动次数、总切换次数与最终复位判定传感器好坏；急停额外核对 H=13 并自动解锁。
 3. 弹窗提示精简：所有启用的 confirm/input 主提示压成一句话操作指令，原长解释收进默认折叠的 detail 字段。
@@ -46,8 +48,10 @@ ROOT = Path(__file__).resolve().parent.parent
 FW_TARGET_VERSION = "0.0.14.0.0.10"
 FW_FIRMWARE_REF = f"firmware-v{FW_TARGET_VERSION}.bin@{FW_TARGET_VERSION}"
 FW_PKG_LOCAL_NAME = f"firmware-v{FW_TARGET_VERSION}.bin"
-VCAL_INPUT_LOCAL = "VCalInput.A1SATC.json"
-VCAL_INPUT_REMOTE = "/sd/.VCal/VCalInput.json"
+TFCARD_BUNDLE_NAME = f"A1SATC-TFcard-v{FW_TARGET_VERSION}.zip"
+TFCARD_VARIANT = "A1SATC"
+TFCARD_EXPECTED_FILES = 55
+TFCARD_EXPECTED_BYTES = 17556279
 LED_NC_NAME = "led-fatigue-test-a1s.nc"
 LED_NC_REMOTE = f"/sd/gcodes/{LED_NC_NAME}"
 LED_NC_LOCAL = str((ROOT / "data" / "nc" / LED_NC_NAME).resolve())
@@ -97,13 +101,25 @@ def _fw_upgrade_actions(step_id: str) -> list[dict[str, Any]]:
         _exec("version", {}, "fw_ver_after"),
         _p(_t("fw_ver_after"), "升级后版本回读"),
         _a(_t("fw_ver_after"), "equals", FW_TARGET_VERSION, f"升级完成后固件版本与目标 {FW_TARGET_VERSION} 不一致（详见上方版本回读）"),
-        # v0.0.14.0.0.10 更新记录：VCalInput.json 新增 6 项阈值配置；在线升级不刷 SD 卡配置，每次无论是否跳过刷固件都同步
-        _exec("upload_file", {
-            "local_path": VCAL_INPUT_LOCAL, "path": VCAL_INPUT_REMOTE, "timeout_ms": 30000,
-            "fallback_subdir": "firmware/packages",
-        }, "vcal_cfg_up"),
-        _a("vcal_cfg_up.size", "gt", 0, "标定阈值配置 VCalInput.json 上传后大小应大于 0"),
-        _p(f"已同步 A1SATC 标定阈值配置 VCalInput.json 到 {VCAL_INPUT_REMOTE}（{_t('vcal_cfg_up.size')} 字节，适配 {FW_TARGET_VERSION}）", "标定配置文件同步"),
+        # A1SATC TF 卡整包覆盖上传：包含新 VCalInput.json（6 项阈值）、config.txt/config.default、factory.ini（ATC 机型参数）与示例 NC；
+        # 每次无论是否跳过刷固件都同步，卡上同名文件直接替换，传完 reset 重启让固件重新加载 config.txt 与 factory.ini。
+        _exec("upload_tfcard_bundle", {
+            "bundle": TFCARD_BUNDLE_NAME, "variant": TFCARD_VARIANT, "remote_root": "/sd",
+            "per_file_timeout_ms": 180000, "timeout_ms": 1500000,
+        }, "tf_up"),
+        _a("tf_up.ok", "truthy", "TF 卡文件包覆盖上传未成功"),
+        _a("tf_up.files", "equals", TFCARD_EXPECTED_FILES, f"TF 卡上传文件数应为 {TFCARD_EXPECTED_FILES}（A1SATC 全部内容）"),
+        _a("tf_up.bytes", "equals", TFCARD_EXPECTED_BYTES, "TF 卡上传文件总字节数应与 A1SATC 源包一致"),
+        _p(_t("tf_up.summary"), "TF 卡整包覆盖上传结果"),
+        _exec("reset", {"timeout_ms": 15000}),
+        _sleep(4500),
+        _wf("state", "equals", "Idle", timeout_ms=180000, poll_ms=500, save_as="tf_reboot_idle"),
+        _a("tf_reboot_idle.state", "equals", "Idle", "TF 卡覆盖上传后 reset 重启应恢复 Idle"),
+        _exec("home", {"timeout_ms": 120000}),
+        _exec("wait_motion", {"timeout_ms": 120000, "settle_ms": 500, "poll_ms": 100}, "tf_home_wm"),
+        _a("tf_home_wm.state", "equals", "Idle", "reset 后重新回零应回 Idle"),
+        _exec("version", {}, "fw_ver_final"),
+        _a(_t("fw_ver_final"), "equals", FW_TARGET_VERSION, "重启后固件版本回读仍应为目标版本"),
         *_end(step_id),
     ]
 
@@ -901,9 +917,9 @@ def patch_atc_flow(definition: dict[str, Any]) -> dict[str, Any]:
         if step.get("disabled"):
             continue
         if sid == "mk1_fw_upgrade":
-            step["name"] = f"固件版本核验与在线升级（{FW_TARGET_VERSION}）"
+            step["name"] = f"固件版本核验、TF卡同步与在线升级（{FW_TARGET_VERSION}）"
             step["actions"] = _fw_upgrade_actions(sid)
-            step["timeout_ms"] = 600000
+            step["timeout_ms"] = 1800000
             continue
         sig_spec = _signal_specs(sid)
         if sig_spec is not None:

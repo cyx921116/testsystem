@@ -240,10 +240,15 @@ def test_patch_atc_structure_and_prompt_rules() -> None:
     assert fw_up["params"]["firmware"] == atc.FW_FIRMWARE_REF
     assert fw_up["params"]["target_version"] == "0.0.14.0.0.10"
     assert "package_path" not in fw_up["params"]
-    vc_up = next(a for a in fw if a.get("type") == "execute" and a.get("operation") == "upload_file")
-    assert vc_up["params"]["path"] == "/sd/.VCal/VCalInput.json"
-    assert vc_up["params"]["local_path"] == "VCalInput.A1SATC.json"
-    assert fw.index(vc_up) > fw.index(fw_up)
+    tf_up = next(a for a in fw if a.get("type") == "execute" and a.get("operation") == "upload_tfcard_bundle")
+    assert tf_up["params"]["remote_root"] == "/sd"
+    assert tf_up["params"]["variant"] == "A1SATC"
+    assert tf_up["params"]["bundle"].endswith(".zip")
+    assert fw.index(tf_up) > fw.index(fw_up)
+    ops = [a.get("operation") for a in fw if a.get("type") == "execute"]
+    assert "reset" in ops and ops.index("reset") > ops.index("upload_tfcard_bundle")
+    assert "home" in ops and ops.index("home") > ops.index("reset")
+    assert by["mk1_fw_upgrade"]["timeout_ms"] == 1800000
     assert not any(a.get("type") == "confirm" for a in fw)
     for sid in ("mk1_signal_cover", "mk1_signal_probe", "mk1_signal_calib", "mk1_signal_estop", "mk2_wp_wireless_signal", "mk2_ext_in"):
         acts = by[sid]["actions"]

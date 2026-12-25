@@ -3348,6 +3348,9 @@ class CarveraProtocol(BaseProtocol):
         if operation == "upload_file":
             self._require_not_halted(timeout, "文件上传（upload）", self.SILENT_HINTS["upload"])
             return self._upload_file(params, timeout)
+        if operation == "upload_tfcard_bundle":
+            self._require_not_halted(timeout, "TF 卡整包上传（upload）", self.SILENT_HINTS["upload"])
+            return self._upload_tfcard_bundle(params, timeout)
         if operation == "discover":
             return self._discover(params)
         if operation == "probe_address":
@@ -4208,6 +4211,146 @@ class CarveraProtocol(BaseProtocol):
             "md5": md5,
             "device_md5": device_md5,
             "md5_ok": md5_ok,
+        }
+
+    def _upload_tfcard_bundle(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
+        """把本地 TF 卡内容 zip 整包解压并覆盖上传到 SD 卡（默认 /sd），卡上已有同名文件直接替换。
+
+        包放在数据目录 ``tfcard/`` 下（也可传 ``bundle`` 绝对路径）；条目路径按 zip 内相对路径落到
+        ``remote_root`` 下（例如包内 ``config.txt`` → ``/sd/config.txt``、``gcodes/x.nc`` → ``/sd/gcodes/x.nc``，
+        隐藏目录如 ``.VCal/VCalInput.json`` 也会一并上传）。只增改覆盖，不删除卡上其它原有文件。
+        """
+        import tempfile
+        import zipfile
+
+        variant = str(params.get("variant") or "A1SATC").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", variant):
+            raise ProtocolError(f"TF 卡变体名称非法：{variant!r}")
+        remote_root = str(params.get("remote_root") or "/sd").strip().rstrip("/")
+        if not remote_root.startswith("/") or remote_root == "/" or ".." in remote_root.split("/"):
+            raise ProtocolError(f"TF 卡目标根目录非法：{remote_root!r}（应为 /sd 之类的 SD 子目录）")
+        self._path_arg(remote_root)
+
+        tfcard_dir = Path(data_dir()) / "tfcard"
+        bundle_raw = str(params.get("bundle") or "").strip()
+        bundle_path: Path | None = None
+        if bundle_raw:
+            direct = Path(bundle_raw)
+            if direct.is_file():
+                bundle_path = direct
+            else:
+                candidate = tfcard_dir / _local_basename(bundle_raw)
+                if candidate.is_file():
+                    bundle_path = candidate
+        else:
+            matches = sorted(tfcard_dir.glob(f"{variant}-TFcard*.zip")) if tfcard_dir.is_dir() else []
+            if matches:
+                bundle_path = matches[-1]
+        if bundle_path is None or not bundle_path.is_file():
+            raise ProtocolError(
+                f"找不到 TF 卡文件包（bundle={bundle_raw or f'{variant}-TFcard*.zip'}，查找目录 {tfcard_dir}）"
+            )
+
+        try:
+            zf = zipfile.ZipFile(bundle_path)
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise ProtocolError(f"TF 卡文件包读取失败（{bundle_path}）：{exc}") from exc
+
+        with zf:
+            files: list[tuple[str, int]] = []
+            seen: set[str] = set()
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = info.filename.replace("\\", "/")
+                parts = rel.split("/")
+                if (
+                    not rel or rel.startswith("/")
+                    or any(part in ("", ".", "..") for part in parts)
+                    or ":" in parts[0]
+                    or any(ord(ch) < 32 for ch in rel)
+                ):
+                    raise ProtocolError(f"TF 卡文件包含非法路径条目：{info.filename!r}")
+                if rel in seen:
+                    raise ProtocolError(f"TF 卡文件包含重复条目：{rel}")
+                seen.add(rel)
+                files.append((rel, int(info.file_size)))
+            if not files:
+                raise ProtocolError(f"TF 卡文件包为空：{bundle_path}")
+            total_bytes = sum(size for _, size in files)
+            max_total = int(params.get("max_total_bytes") or 1024 * 1024 * 1024)
+            if total_bytes > max_total:
+                raise ProtocolError(f"TF 卡文件包总大小 {total_bytes} 字节超过上限 {max_total} 字节")
+
+            dirs: set[str] = set()
+            for rel, _ in files:
+                parts = rel.split("/")[:-1]
+                for idx in range(1, len(parts) + 1):
+                    dirs.add("/".join(parts[:idx]))
+
+            budget_ms = int(params.get("timeout_ms") or max(timeout_ms, 1500000))
+            per_ms = int(params.get("per_file_timeout_ms") or 180000)
+            deadline = time.monotonic() + budget_ms / 1000.0
+            for d in sorted(dirs, key=lambda s: (s.count("/"), s)):
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise ProtocolError(f"TF 卡整包上传超时（建目录阶段超过总预算 {budget_ms} ms）")
+                try:
+                    self.request(
+                        f"mkdir {self._path_arg(f'{remote_root}/{d}')}",
+                        timeout_ms=min(8000, max(1000, remaining_ms)),
+                    )
+                except ProtocolError as exc:
+                    if str(exc).startswith(self.TIMEOUT_MESSAGE):
+                        raise
+
+            log_comm("EVT", f"开始 TF 卡整包覆盖上传 {bundle_path} → {remote_root}（{len(files)} 个文件，共 {total_bytes} 字节）")
+            uploaded = 0
+            uploaded_bytes = 0
+            tmp_dir = tempfile.TemporaryDirectory(prefix="tfcard-up-")
+            try:
+                for rel, expected_size in sorted(files):
+                    remaining_ms = int((deadline - time.monotonic()) * 1000)
+                    if remaining_ms <= 0:
+                        raise ProtocolError(
+                            f"TF 卡整包上传超时（已完成 {uploaded}/{len(files)} 个文件，超过总预算 {budget_ms} ms）"
+                        )
+                    target = f"{remote_root}/{rel}"
+                    tmp_path = Path(tmp_dir.name) / f"{uploaded}.bin"
+                    tmp_path.write_bytes(zf.read(rel))
+                    try:
+                        res = self._upload_file(
+                            {
+                                "local_path": str(tmp_path),
+                                "path": target,
+                                "skip_same": False,
+                                "timeout_ms": per_ms,
+                            },
+                            max(30000, min(per_ms, remaining_ms)),
+                        )
+                    except ProtocolError as exc:
+                        raise ProtocolError(f"TF 卡文件上传失败（{rel} → {target}）：{exc}") from exc
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+                    size = int(res.get("size") or 0)
+                    if size != expected_size:
+                        raise ProtocolError(
+                            f"TF 卡文件上传字节数不一致（{rel}：上传 {size} 字节，源包 {expected_size} 字节）"
+                        )
+                    uploaded += 1
+                    uploaded_bytes += size
+            finally:
+                tmp_dir.cleanup()
+
+        log_comm("EVT", f"TF 卡整包覆盖上传完成 {uploaded}/{len(files)} 个文件到 {remote_root}（{uploaded_bytes} 字节）")
+        return {
+            "ok": True,
+            "bundle": str(bundle_path),
+            "variant": variant,
+            "remote_root": remote_root,
+            "files": uploaded,
+            "bytes": uploaded_bytes,
+            "summary": f"TF 卡文件包已覆盖上传到 {remote_root}：{uploaded}/{len(files)} 个文件全部成功，共 {uploaded_bytes} 字节（卡上同名文件已直接替换）",
         }
 
     def _upload_file(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:

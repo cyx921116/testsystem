@@ -205,6 +205,7 @@ export const carveraOperations: Record<string, string> = {
   playing_file: "查询当前加工文件",
   download_file: "下载设备文件",
   upload_file: "上传文件到设备",
+  upload_tfcard_bundle: "TF卡文件包覆盖上传（整包替换到 SD 卡）",
   discover: "UDP 发现设备",
   raw: "原始指令",
   raw_frame: "原始帧直发（HEX 完整帧）",
@@ -447,6 +448,13 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   config_get: [{ key: "key", label: "参数键名", required: true }, { key: "timeout_ms", label: "超时 ms（可选）", number: true }],
   download_file: [{ key: "path", label: "设备文件路径（仅文件，不含目录）", required: true, picker: "file" }, { key: "local_path", label: "本地保存路径（填目录会自动补文件名）", required: true, localPicker: "save" }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
   upload_file: [{ key: "local_path", label: "本地文件路径", required: true, localPicker: "open" }, { key: "path", label: "设备保存路径", required: true }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
+  upload_tfcard_bundle: [
+    { key: "bundle", label: "TF 卡 zip 包文件名（默认在数据目录 tfcard/ 下查找，留空按 variant 匹配）" },
+    { key: "variant", label: "机型目录变体（如 A1SATC / A1S，默认 A1SATC）" },
+    { key: "remote_root", label: "SD 卡目标根目录（默认 /sd，已有同名文件直接覆盖）" },
+    { key: "per_file_timeout_ms", label: "单文件上传超时 ms（默认 180000）", number: true },
+    { key: "timeout_ms", label: "整包上传总预算 ms（默认 1500000）", number: true },
+  ],
   discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }, { key: "udp_port", label: "UDP 广播端口（默认 3333）", number: true }],
   raw: [
     { key: "command", label: "原始指令文本", required: true },
@@ -470,7 +478,7 @@ export const manualOpGroups = [
   { title: "激光与探针", ops: ["laser_enter", "laser_exit", "laser_test_enter", "laser_test_exit", "set_laser_power", "probe_pair", "probe_laser_on", "probe_address"] },
   { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
   { title: "探测与调平", ops: ["clear_leveling", "do_margin", "do_zprobe", "do_leveling", "config_and_run"] },
-  { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file"] },
+  { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file", "upload_tfcard_bundle"] },
   { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "host_wifi_ap_info", "ble_scan", "camera_snapshot", "softap_refresh", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw", "raw_frame"] },
 ];
 
