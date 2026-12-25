@@ -245,15 +245,17 @@ export interface RunInteraction {
    *  continue_ask：测试项 on_fail=stop 且生产执行台开启失败询问，失败后弹窗让操作员决定是否继续后续测试 */
   kind: "confirm" | "input" | "camera_view" | "retry_ask" | "continue_ask";
   message: string;
+  /** 可选详细说明：弹窗里默认折叠在「查看详细说明」下，员工点开才看 */
+  detail?: string;
   item_path: string;
   /** 失败询问弹窗（retry_ask / continue_ask）才有：本测试项配置的失败策略，用于按钮文案 */
   on_fail?: "stop" | "continue";
   unit?: string;
   min?: number | null;
   max?: number | null;
-  /** input 才有：流程里显式配置的弹窗形式（yes_no=是/否按钮、number=数值输入框）；
+  /** input 才有：流程里显式配置的弹窗形式（yes_no=是/否按钮、number=数值输入框、text=文本输入框）；
    *  null / 缺省 = 自动判断（范围 0~1、无单位、提示以问号结尾 → 是/否按钮），规则见 lib/inputMode */
-  input_mode?: "yes_no" | "number" | null;
+  input_mode?: "yes_no" | "number" | "text" | null;
   /** 可选超时 ms：配置后员工超时未操作，该测试项按失败处理 */
   timeout_ms?: number | null;
   /** camera_view 才有：画面来源（device=直连设备拉流；simulator=仿真占位画面；unavailable=取不到设备 IP） */
@@ -493,9 +495,12 @@ export interface LocalFileListing {
 
 export interface CarveraFileEntry {
   name: string;
+  /** 目录的 name 带末尾 /（与设备 ls 输出一致）；path 是拼好的完整设备路径 */
   path: string;
   directory: boolean;
   size: number;
+  /** 修改日期，设备 ls -s 给的 YYYYMMDDhhmmss（不带 -s 的列表没有这个字段） */
+  date?: string;
 }
 
 /** 手动控制页的串口选项（GET /api/manual/carvera/ports）。 */
@@ -601,6 +606,18 @@ export interface AgingChannelFlow {
   custom: boolean;
 }
 
+/** 通道级连接方式：usb=USB 直连（WinUSB）、serial=串口 COM、tcp=IP；mode 为空表示跟随流程自带。 */
+export type AgingChannelEndpointMode = "" | "usb" | "serial" | "tcp";
+
+export interface AgingChannelEndpoint {
+  mode: AgingChannelEndpointMode;
+  port?: string;
+  host?: string;
+  tcp_port?: number;
+  baudrate?: number;
+  usb_serial?: string;
+}
+
 /** 老化通道：一台产品一个通道，各自一个子进程循环执行流程。 */
 export interface AgingChannel {
   channel_no: number;
@@ -619,6 +636,8 @@ export interface AgingChannel {
   elapsed_s: number;
   /** 流程里的通讯项 → 本通道实际使用的通讯项（没映射的用流程自己的） */
   comm: Record<string, string>;
+  /** 本通道选的物理连接方式与地址（优先于通讯项映射，不改变共用的流程快照） */
+  endpoint: AgingChannelEndpoint;
   /** 本通道生效的流程：跟随任务，或自己另选的（设置时固化了快照） */
   flow: AgingChannelFlow;
   /** 本通道另选了流程时的通讯项列表（含可替换项）；跟随任务时为 null，用 job.flow_comms */
@@ -804,6 +823,8 @@ export interface HubSyncStatus {
   latest_revision?: number;
   last_success_at: string;
   last_error: string;
+  /** 失败性质：unreachable=连不上主服务端、rejected=被主服务端拒绝、其他=同步错误 */
+  last_error_kind?: string;
   oldest_pending: string | null;
   pending: Record<string, number>;
   pending_total: number;

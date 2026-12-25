@@ -24,12 +24,9 @@ def test_detects_makera_by_description_or_hwid(monkeypatch: pytest.MonkeyPatch) 
     ])
     assert serial_ports.find_makera_port() == "COM6"
     assert serial_ports.resolve_carvera_port("")[0] == "COM6"
-    # 配置里写了旧端口（设备换口后 COM5 不存在）：识别到 MakeraZ1 时优先用它
-    assert serial_ports.resolve_carvera_port("COM5") == (
-        "COM6", "自动识别 MakeraZ1（COM6），忽略配置里的 COM5"
-    )
-    # 配置与识别结果一致时说明里不出现“忽略”
-    assert serial_ports.resolve_carvera_port("com6")[1] == "自动识别 MakeraZ1（COM6）"
+    # 显式填写的串口优先：多台 Makera 同时插上时不能被识别列表的第一台盖掉
+    assert serial_ports.resolve_carvera_port("COM5") == ("COM5", "按配置使用 COM5")
+    assert serial_ports.resolve_carvera_port("COM6") == ("COM6", "按配置使用 COM6")
 
 
 def test_hwid_match_is_case_insensitive(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -44,7 +41,7 @@ def test_falls_back_to_configured_port_when_no_makera(monkeypatch: pytest.Monkey
         {"device": "COM3", "description": "USB-SERIAL CH340 (COM3)", "hwid": "USB VID_1A86&PID_7523"},
     ])
     port, reason = serial_ports.resolve_carvera_port("COM5")
-    assert (port, reason) == ("COM5", "按配置使用 COM5（未识别到 MakeraZ1）")
+    assert (port, reason) == ("COM5", "按配置使用 COM5")
     # 显式配置时不做“唯一串口”兜底（避免悄悄换到扫码枪之类的串口）
     assert serial_ports.find_makera_port(allow_single_fallback=False) is None
     assert serial_ports.find_makera_port(allow_single_fallback=True) == "COM3"
@@ -74,13 +71,25 @@ def test_no_ports_at_all(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_resource_key_resolves_auto_port(monkeypatch: pytest.MonkeyPatch) -> None:
-    """资源互斥按实际会打开的串口登记：两个通讯项都写“自动”也要指向同一个 serial:COMx。"""
+    """自动配置解析到识别口；显式 COM 口按自己的资源键登记，互不混淆。"""
     fake_ports(monkeypatch, [{"device": "COM6", "description": "MakeraZ1", "hwid": ""}])
     assert resource_key("carvera", {"transport": "serial", "port": ""}) == "serial:COM6"
-    assert resource_key("carvera", {"transport": "serial", "port": "COM5"}) == "serial:COM6"
+    assert resource_key("carvera", {"transport": "serial", "port": "COM5"}) == "serial:COM5"
     # 没识别到、配置留空：没有可登记的资源
     fake_ports(monkeypatch, [])
     assert resource_key("carvera", {"transport": "serial", "port": ""}) is None
+
+
+def test_multiple_makera_ports_keep_explicit_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_ports(monkeypatch, [
+        {"device": "COM5", "description": "MakeraZ1 (COM5)", "hwid": "USB VID_303A&PID_4002"},
+        {"device": "COM8", "description": "MakeraZ1 (COM8)", "hwid": "USB VID_303A&PID_4002"},
+        {"device": "COM12", "description": "MakeraZ1 (COM12)", "hwid": "USB VID_303A&PID_4002"},
+    ])
+    assert serial_ports.resolve_carvera_port("COM8")[0] == "COM8"
+    assert serial_ports.resolve_carvera_port("COM12")[0] == "COM12"
+    assert serial_ports.resolve_carvera_port("")[0] == "COM5"
+    assert serial_ports.resolve_carvera_port("auto")[0] == "COM5"
 
 
 @pytest.fixture

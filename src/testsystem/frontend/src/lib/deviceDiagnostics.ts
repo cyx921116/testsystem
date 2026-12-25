@@ -114,11 +114,24 @@ export const DIAG_MONITORS: DiagMonitorDef[] = [
   { key: "mql", label: "MQL 微量润滑", hint: "diagnose MQL", value: ({ diag }) => diag?.mql },
   // diagnose 的 G 段第 3 位（固件 switch.extendin，P0.21 输入口）：外接集尘器 / 吸尘器的反馈输入，取下滤芯等告警时触发
   { key: "ext_in", label: "扩展输入（集尘器）", hint: "misc.ext_in", value: ({ diag }) => diag?.misc?.ext_in },
+  // 主按钮物理引脚不导出到 diagnose：短按主按钮的真实上报是状态帧 state=Alarm + H:1（MANUAL，Studio 显示 Halt Manually）
+  {
+    key: "main_button_halt", label: "主按钮停机信号", hint: "status H:1（MANUAL，非急停）", danger: true,
+    value: ({ status }) => (Number(status?.halt_reason) === 1 ? 1 : 0),
+  },
+  {
+    key: "alarm_state", label: "Alarm 告警状态", hint: "status state == Alarm", danger: true,
+    value: ({ status }) => (String(status?.state || "").toLowerCase() === "alarm" ? 1 : 0),
+  },
 ];
 
-/** 设备信息：温度与信号强度 */
+/** 设备信息：温度、停机原因与信号强度 */
 export const DIAG_INFOS: DiagInfoDef[] = [
   { key: "spindle_temp", label: "主轴温度", hint: "S.temp", unit: "℃", value: ({ status }) => status?.spindle?.temp },
+  {
+    key: "halt_reason", label: "停机原因码 H", hint: "status H（1=主按钮MANUAL，13=急停）", unit: "",
+    value: ({ status }) => status?.halt_reason,
+  },
   {
     key: "cabinet_temp", label: "st_enclosure_temp", hint: "S.cabinet_temp", unit: "℃",
     value: ({ status }) => status?.spindle?.cabinet_temp,

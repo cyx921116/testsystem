@@ -13,6 +13,7 @@ import {
   baudrate, baudrates, bootstrap, canConnect, connect, connectSimulator, disconnect,
   connBadge, connError, connection, connectionLabel, connected, connecting, diag, diagError, diagUpdatedAt,
   displayModel, executeOp, loadPorts, portLabel, portMissing, ports, portsLoading, portsMessage, refreshAll,
+  diagnosePolling, setDiagnosePolling,
   saveSettings, scanDevices, scanMessage, scanning, selectedPort, status, transport, transports,
   detectedPort, wifiHost, wifiPort, devices,
 } from "../stores/carveraConnection";
@@ -50,6 +51,10 @@ function controlOn(c: DiagControlDef): boolean {
 function liveValue(c: DiagControlDef): string {
   const value = c.live?.(snapshot.value);
   return value === undefined || value === null ? "—" : `${value}${c.unit || ""}`;
+}
+
+async function toggleDiagnosePolling() {
+  await setDiagnosePolling(!diagnosePolling.value);
 }
 
 /** 诊断回读跟上目标值（或超过 3 秒）后撤销覆盖。 */
@@ -152,6 +157,13 @@ function onTransportChange(value: CarveraTransport) {
       </div>
       <div class="toolbar-actions">
         <span class="badge" :class="connBadge.className">{{ connBadge.text }}</span>
+        <button
+          type="button"
+          :class="diagnosePolling ? 'btn btn-secondary' : 'btn btn-ghost'"
+          :disabled="!connected"
+          title="开启时后台约每 700ms 查询 diagnose 刷新开关与信号状态；关闭后仅保留 ? 状态轮询（500ms），可减轻总线占用"
+          @click="toggleDiagnosePolling"
+        >{{ diagnosePolling ? "诊断轮询：开" : "诊断轮询：关" }}</button>
         <button class="btn btn-ghost" :disabled="!connected" @click="refreshAll">刷新</button>
         <button class="btn btn-danger" :disabled="!connected" @click="estop">急停</button>
       </div>

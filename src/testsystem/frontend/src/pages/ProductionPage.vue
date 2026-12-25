@@ -460,12 +460,12 @@ function stopPolling() {
 }
 
 /** 停止测试：设备动作异常 / 测试项卡住时操作员手动终止（人工弹窗没开着时的唯一停止入口）。
- *  受理后当前动作返回或超时才收尾落库，期间按钮保持「正在停止」并提示等待。 */
+ *  受理后立即打断在途设备指令并执行收尾清理（cleanup_actions），随后按人为终止落库。 */
 async function stopTest() {
   if (!run.value || run.value.status !== "RUNNING" || stopping.value) return;
   const ok = await confirmDialog({
     title: "停止测试",
-    message: `确定停止 ${run.value.sn} 的本次测试？当前动作返回后本次测试按人为终止记为不合格。`,
+    message: `确定停止 ${run.value.sn} 的本次测试？将立即停止当前设备指令并执行收尾清理（关灯/停补发），本次测试按人为终止记为不合格。`,
     confirmLabel: "停止测试",
     danger: true,
   });
@@ -656,7 +656,7 @@ onUnmounted(() => {
           </template>
           <template v-else-if="resultState === 'running'">
             <strong>测试中 <small>{{ run?.sn }}</small></strong>
-            <span v-if="stopping">已请求停止，等待当前动作返回后按人为终止收尾…</span>
+            <span v-if="stopping">正在立即停止设备指令并执行收尾清理…</span>
             <span v-else>正在执行：{{ currentItem?.name || "准备中" }} · 已用时 {{ runDuration }}</span>
           </template>
           <template v-else-if="resultState === 'pass'">

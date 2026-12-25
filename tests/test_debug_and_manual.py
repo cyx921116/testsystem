@@ -1,6 +1,7 @@
 """Carvera 手动控制、设备文件下拉数据源与流程单步调试（断点/单步/中止）测试。"""
 from __future__ import annotations
 
+import hashlib
 import sys
 import threading
 import time
@@ -51,6 +52,38 @@ def connect_simulator(admin: TestClient) -> None:
     """手动控制改为显式连接：测试里用内置仿真连上（不依赖硬件）。"""
     response = admin.post("/api/manual/carvera/connect", json={"transport": "simulator"})
     assert response.status_code == 200, response.text
+
+
+def test_manual_polling_endpoint_controls_diagnose_polling(admin: TestClient) -> None:
+    connect_simulator(admin)
+    try:
+        resp = admin.post("/api/manual/carvera/polling", json={"diagnose": False})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["diagnose_polling"] is False
+        assert admin.get("/api/manual/carvera/state").json()["diagnose_polling"] is False
+        # 关闭 diagnose 后台轮询后 ? 状态查询照常可用
+        st = admin.post("/api/manual/carvera/execute", json={"operation": "status", "params": {}})
+        assert st.status_code == 200 and st.json()["result"]["state"] == "Idle"
+        resp = admin.post("/api/manual/carvera/polling", json={"diagnose": True})
+        assert resp.status_code == 200 and resp.json()["diagnose_polling"] is True
+    finally:
+        admin.post("/api/manual/carvera/disconnect")
+    assert admin.post("/api/manual/carvera/polling", json={"diagnose": True}).status_code == 409
+
+
+def test_monitor_motion_require_running_default_matches_ui_bool_default(admin: TestClient) -> None:
+    connect_simulator(admin)
+    proto = app_module._manual_protocol()
+    assert proto is not None
+    base = {
+        "duration_ms": 1600, "sim_duration_ms": 1600, "start_timeout_ms": 1000,
+        "poll_ms": 200, "sample_every_ms": 200, "stop_at_end": False, "exit_check_led": False,
+    }
+    # 不传 require_running 时按前端 boolDefault: true（开始后必须进入 Run）处理：Idle 下应判未进入 Run
+    omitted = proto.execute("monitor_motion", dict(base))
+    assert omitted["ok"] is False and "未进入 Run" in omitted["reason"]
+    explicit_off = proto.execute("monitor_motion", {**base, "require_running": False})
+    assert explicit_off["ok"] is True
 
 
 def step_script() -> dict:
@@ -299,6 +332,85 @@ def test_carvera_device_files_endpoint(admin: TestClient) -> None:
     assert missing.status_code == 422
     outside = admin.get("/api/protocols/carvera/files", params={"path": "/etc"})
     assert outside.status_code == 422
+
+
+def test_manual_file_manager_lists_connected_device(admin: TestClient) -> None:
+    """手动页文件管理：未连接回 409（不像流程下拉那样临时建连）；连上后列当前目录，目录项带路径、大小与日期。"""
+    denied = admin.get("/api/manual/carvera/files")
+    assert denied.status_code == 409 and "未连接" in denied.json()["detail"]
+    connect_simulator(admin)
+    listed = admin.get("/api/manual/carvera/files")
+    assert listed.status_code == 200, listed.text
+    data = listed.json()
+    assert data["path"] == "/sd/gcodes"
+    demo = next(entry for entry in data["entries"] if entry["name"] == "demo.nc")
+    assert demo["path"] == "/sd/gcodes/demo.nc" and demo["directory"] is False and demo["size"] > 0
+    assert demo["date"] == "20260601120000"
+    root = admin.get("/api/manual/carvera/files", params={"path": "/sd"}).json()["entries"]
+    folders = [entry for entry in root if entry["directory"]]
+    assert folders[0]["name"] == "gcodes/" and folders[0]["path"] == "/sd/gcodes/"
+    # 路径规范化：末尾 / 与不带开头 / 的写法都接受；跳出 SD 卡、带 .. 与不存在的目录都 422
+    assert admin.get("/api/manual/carvera/files", params={"path": "/sd/gcodes/"}).json()["path"] == "/sd/gcodes"
+    assert admin.get("/api/manual/carvera/files", params={"path": "sd/gcodes"}).json()["path"] == "/sd/gcodes"
+    for bad in ("/etc", "/sd/../etc", "/sd/nowhere"):
+        assert admin.get("/api/manual/carvera/files", params={"path": bad}).status_code == 422, bad
+
+
+def test_manual_file_manager_mkdir_and_upload(admin: TestClient, tmp_path) -> None:
+    """新建文件夹后空目录也能列出来；上传的文件落到指定目录、大小与 MD5 一致，传完设备仍可下发指令。"""
+    connect_simulator(admin)
+    created = admin.post("/api/manual/carvera/execute", json={"operation": "mkdir", "params": {"path": "/sd/gcodes/jobs"}})
+    assert created.status_code == 200, created.text
+    folder = admin.get("/api/manual/carvera/files", params={"path": "/sd/gcodes"}).json()["entries"]
+    assert any(entry["directory"] and entry["path"] == "/sd/gcodes/jobs/" for entry in folder)
+    assert admin.get("/api/manual/carvera/files", params={"path": "/sd/gcodes/jobs"}).json()["entries"] == []
+
+    payload = b"G21\nG90\nG0 X-10 Y-10\n"
+    uploaded = admin.post("/api/manual/carvera/files/upload", params={"path": "/sd/gcodes/jobs", "name": "part-1.nc"}, content=payload)
+    assert uploaded.status_code == 200, uploaded.text
+    result = uploaded.json()
+    assert result["ok"] is True and result["path"] == "/sd/gcodes/jobs/part-1.nc" and result["size"] == len(payload)
+    assert result["result"]["md5"] == hashlib.md5(payload).hexdigest()
+    entries = {entry["path"]: entry for entry in admin.get("/api/manual/carvera/files", params={"path": "/sd/gcodes/jobs"}).json()["entries"]}
+    assert entries["/sd/gcodes/jobs/part-1.nc"]["size"] == len(payload)
+    # 文件名带空格：传上去后列表里名称完整、大小与日期不错位
+    spaced = b"G21\n"
+    upload = admin.post("/api/manual/carvera/files/upload", params={"path": "/sd/gcodes/jobs", "name": "part 2.nc"}, content=spaced)
+    assert upload.status_code == 200 and upload.json()["path"] == "/sd/gcodes/jobs/part 2.nc"
+    listed = {entry["path"]: entry for entry in admin.get("/api/manual/carvera/files", params={"path": "/sd/gcodes/jobs"}).json()["entries"]}
+    assert (listed["/sd/gcodes/jobs/part 2.nc"]["name"], listed["/sd/gcodes/jobs/part 2.nc"]["size"]) == ("part 2.nc", len(spaced))
+    # 下载回来逐字节一致：上传内容没有在临时文件这一跳里走样
+    local = admin.post("/api/manual/carvera/execute", json={
+        "operation": "download_file",
+        "params": {"path": "/sd/gcodes/jobs/part-1.nc", "local_path": str(tmp_path)},
+    })
+    assert local.status_code == 200, local.text
+    assert (tmp_path / "part-1.nc").read_bytes() == payload
+    status = admin.post("/api/manual/carvera/execute", json={"operation": "status", "params": {}})
+    assert status.status_code == 200 and status.json()["result"]["state"] == "Idle"
+
+
+def test_manual_file_manager_upload_validation(admin: TestClient, monkeypatch) -> None:
+    """上传校验：未连接 409；空文件、非法文件名、跳出 SD 卡 422；超过上限 413；操作员无手动控制权限 403。"""
+    assert admin.post("/api/manual/carvera/files/upload", params={"name": "a.nc"}, content=b"G21\n").status_code == 409
+    connect_simulator(admin)
+    assert admin.post("/api/manual/carvera/files/upload", params={"name": "a.nc"}, content=b"").status_code == 422
+    for bad_name in (".", "..", ".hidden", "a:b.nc", "a?.nc", "a|b.nc"):
+        response = admin.post("/api/manual/carvera/files/upload", params={"name": bad_name}, content=b"G21\n")
+        assert response.status_code == 422, bad_name
+    assert admin.post("/api/manual/carvera/files/upload", params={"name": "a.nc", "path": "/etc"}, content=b"G21\n").status_code == 422
+    original_limit = app_module.MAX_MANUAL_UPLOAD_BYTES
+    monkeypatch.setattr(app_module, "MAX_MANUAL_UPLOAD_BYTES", 10)
+    too_big = admin.post("/api/manual/carvera/files/upload", params={"name": "big.bin"}, content=b"x" * 64)
+    assert too_big.status_code == 413, too_big.text
+    monkeypatch.setattr(app_module, "MAX_MANUAL_UPLOAD_BYTES", original_limit)
+    # 浏览器给的文件名带相对路径时只取最后一段
+    trimmed = admin.post("/api/manual/carvera/files/upload", params={"name": "C:\\fakepath\\ok.nc", "path": "/sd"}, content=b"G21\n")
+    assert trimmed.status_code == 200 and trimmed.json()["path"] == "/sd/ok.nc"
+    operator = TestClient(app_module.app)
+    login(operator, "operator", "operator123")
+    assert operator.get("/api/manual/carvera/files").status_code == 403
+    assert operator.post("/api/manual/carvera/files/upload", params={"name": "a.nc"}, content=b"G21\n").status_code == 403
 
 
 def test_local_files_browse(admin: TestClient, tmp_path) -> None:
@@ -1293,3 +1405,26 @@ def test_debug_actions_hidden_without_script_permission(admin: TestClient) -> No
     assert debug["actions"] == [] and debug["paused"] is True and debug["paused_at"] == "step1"
     assert admin.post(f"/api/test-runs/{run['id']}/debug", json={"command": "stop"}).status_code == 200
     wait_run_finished(admin, run["id"])
+
+
+def test_manual_files_list_respects_session_transfer_lock(admin: TestClient) -> None:
+    """手动列目录走会话互斥入口：文件传输占用 _cmd_lock 时回 422 忙，而不是绕过会话直接往设备发 ls。"""
+    connect_simulator(admin)
+    assert admin.get("/api/manual/carvera/files", params={"path": "/sd"}).status_code == 200
+    assert admin.get("/api/manual/carvera/files", params={"path": "/sdcard"}).status_code == 422
+
+    with app_module._manual_lock:
+        session = app_module._manual_session_obj()
+    assert session is not None
+    session._cmd_lock.acquire()
+    session._current_op = "upload_file"
+    try:
+        busy = admin.get("/api/manual/carvera/files")
+        assert busy.status_code == 422 and "设备忙" in busy.json()["detail"]
+        up_busy = admin.post("/api/manual/carvera/files/upload", params={"name": "busy.nc"}, content=b"G21\n")
+        assert up_busy.status_code == 422 and "设备忙" in up_busy.json()["detail"]
+    finally:
+        session._current_op = None
+        session._cmd_lock.release()
+
+    assert admin.get("/api/manual/carvera/files").status_code == 200

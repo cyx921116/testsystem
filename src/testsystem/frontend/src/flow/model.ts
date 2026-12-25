@@ -4,6 +4,7 @@
  * 所有编辑操作返回新对象（setAt 沿路径逐层浅拷贝），赋回响应式草稿即可触发重渲染；
  * Path 为从流程定义根到目标值的下标/键序列（如 ["steps", 0, "then", 1]）。
  */
+import { carveraParamSpecs } from "../lib/constants";
 import type { Action, FlowDefinition, FlowNode, NodeType, Path } from "./types";
 
 /** 深拷贝（JSON 往返，流程定义均为纯数据）。 */
@@ -16,11 +17,39 @@ export function createId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
+/** execute 切换操作或新建动作时写入的默认参数：枚举与布尔默认值必须落进 params，
+ *  否则下拉框显示 option[0] / boolDefault、后端却收到缺省值（如 jog 缺 axis、goto 缺 target）。 */
+export function defaultExecuteParams(operation: string, protocol?: string): Record<string, any> {
+  if (protocol === "carvera") {
+    const params: Record<string, any> = {};
+    for (const spec of carveraParamSpecs[operation] || []) {
+      if (spec.bool) params[spec.key] = Boolean(spec.boolDefault);
+      else if (spec.options) params[spec.key] = spec.options[0].value;
+    }
+    return params;
+  }
+  if (protocol === "jlink") {
+    if (operation === "read_memory") return { address: 0, size: 4 };
+    if (operation === "write_memory") return { address: 0, data: [0] };
+    if (operation === "read_register") return { register: 0 };
+    if (operation === "write_register") return { register: 0, value: 0 };
+    return {};
+  }
+  if (protocol === "modbus") {
+    if (operation === "write_register" || operation === "write_coil") return { address: 0, value: 0 };
+    return { address: 0, count: 1 };
+  }
+  return {};
+}
+
 /** 各动作类型的默认参数（与 app.js 的 defaultAction 保持一致）。 */
 export function createAction(type: string, protocol?: string): Action {
-  // carvera 步骤的 execute 默认“查询机器状态”，而不是 Modbus 读寄存器（与 app.js defaultActionFor 一致）
+  // execute 默认操作必须属于当前协议：J-Link 不能用 Modbus 的 read_holding_registers
+  if (type === "execute" && protocol === "jlink") {
+    return clone({ type, operation: "read_memory", params: defaultExecuteParams("read_memory", protocol), save_as: "result" });
+  }
   if (type === "execute" && protocol === "carvera") {
-    return clone({ type, operation: "status", params: {}, save_as: "result" });
+    return clone({ type, operation: "status", params: defaultExecuteParams("status", protocol), save_as: "result" });
   }
   const defaults: Record<string, Action> = {
     request: { type, data: "AT+SELFTEST?", save_as: "response" },
@@ -34,7 +63,7 @@ export function createAction(type: string, protocol?: string): Action {
     calc: { type, variable: "calc_result", expression: "abs(${a} - ${b})" },
     // 文本提数：从最近一次应答里取第一个数字（圆括号里的内容）存进变量
     extract: { type, source: "${last_response}", pattern: "([\\d.]+)", variable: "value" },
-    // 探针地址分配：按 SN 后六位随机去零推导候选，从台账挑不与其它机器重复的地址写入变量
+    // 探针地址分配：按 SN 的 R 后 7 位（批次非零位+序列去一零）推导候选，从台账挑不与其它 SN 重复的地址写入变量
     probe_alloc: { type, source: "${sn}", variable: "wp_code", save_as: "wp_alloc" },
     assert: { type, actual: "${response}", operator: "equals", expected: "PASS" },
     sleep: { type, duration_ms: 500 },

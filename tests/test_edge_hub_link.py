@@ -633,3 +633,57 @@ def test_sync_threads_deliver_published_data_within_seconds(link, monkeypatch):
         link.manager.stop()
     # 卡在长轮询里的线程等这次请求返回（最长 5 秒）后退出
     assert wait_until(lambda: all(not thread.is_alive() for thread in threads), timeout=15)
+
+
+def test_pinned_firmware_versions_sync_on_demand_without_flipping_current(link):
+    """流程钉住 名称@历史版本 / 未发布入库版本 时：终端按需下载该版本（set_active=False 不动当前版本指针），
+    下载完再放行流程编译；本机当前版本仍是 Hub 发布的 active 版本，流程不会被停用。"""
+    content_v1 = b"FIRMWARE-CONTENT-V1"
+    content_v15 = b"FIRMWARE-CONTENT-1.5"
+    release(link.hub, "pin.bin", content_v1, version="1.0.0")
+    release(link.hub, "pin.bin", b"FIRMWARE-CONTENT-V2", version="2.0.0")
+    staged_only = link.hub.post(
+        "/api/firmware/upload",
+        params={"name": "pin.bin", "version": "1.5.0", "set_active": "false"},
+        content=content_v15,
+    )
+    assert staged_only.status_code == 201, staged_only.text
+
+    pinned_old = publish_flow(link.hub, definition("钉旧版流程", "pin.bin@1.0.0"))
+    pinned_unreleased = publish_flow(link.hub, definition("钉入库版流程", "pin.bin@1.5.0"))
+
+    # 单独按版本下载：拿到指定版本的字节，版本不存在返回 404
+    with link.client.download_firmware_version("pin.bin", "1.0.0") as path:
+        assert path.read_bytes() == content_v1
+    with pytest.raises(HubResponseError) as missing:
+        with link.client.download_firmware_version("pin.bin", "9.9.9"):
+            pass
+    assert missing.value.status == 404
+
+    # 全新终端首次拉取：两个流程都不因缺钉住的版本而停用，当前版本保持 2.0.0
+    link.manager.pull_once(link.client)
+    assert flow_row(link.edge, pinned_old["uid"])["enabled"] == 1
+    assert flow_row(link.edge, pinned_unreleased["uid"])["enabled"] == 1
+    assert flasher.find_firmware("pin.bin@1.0.0")["sha256"] == hashlib.sha256(content_v1).hexdigest()
+    assert flasher.find_firmware("pin.bin@1.5.0")["sha256"] == hashlib.sha256(content_v15).hexdigest()
+    assert flasher.find_firmware("pin.bin")["version"] == "2.0.0", "钉住旧版本入库不能抢占本机当前版本指针"
+    assert firmware_sync.pending(link.edge) == [] and waiting(link.edge) == [] and open_errors(link.edge) == 0
+
+
+def test_flow_with_missing_local_bare_firmware_is_staged_and_released(link):
+    """流程引用本机完全没有、且本轮没有固件变更队列项的裸固件名时：先补拉当前发布版再应用流程，不先停用。"""
+    release(link.hub, "bare.bin", b"BARE-V1", version="1.0.0")
+    flow = publish_flow(link.hub, definition("裸固件流程", "bare.bin"))
+    master._apply_changes(link.edge, [{
+        "entity": "flow", "key": flow["uid"], "op": "upsert", "revision": 10,
+        "payload": {
+            "uid": flow["uid"], "name": flow["name"], "product_model": flow["product_model"],
+            "station_code": flow["station_code"], "version": flow["version"], "enabled": True,
+            "definition": flow["definition"],
+        },
+    }])
+    assert waiting(link.edge) and link.edge.one("SELECT name FROM scripts WHERE uid = ?", (flow["uid"],)) is None
+    assert firmware_sync.run_due(link.edge, link.client) == ["bare.bin"]
+    assert master.release_waiting(link.edge) == 1
+    row = flow_row(link.edge, flow["uid"])
+    assert row["enabled"] == 1 and flasher.find_firmware("bare.bin")["version"] == "1.0.0"

@@ -1,18 +1,22 @@
 <script setup lang="ts">
 /** 手动控制页：连接 Carvera 后查看 3D 机床模型与坐标、点动、下发规约指令、终端直发与执行日志。
- *  布局：顶部机器状态条 → 左（坐标 DRO + 点动）/ 中（3D 视图）/ 右（指令分组 + 状态格）→ 底部（终端 + 执行日志）。
+ *  布局：顶部统一机器状态面板（状态 + 设备操作）→ 左（坐标 DRO + 点动）/ 中（3D 视图）/ 右（指令分组）→ 底部（终端 + 执行日志）。
  *  连接与状态/诊断轮询和设备诊断标签共享（stores/carveraConnection），页内切换不断开。
  *  坐标系按机床行业标准（ISO 841 右手笛卡尔）：+X 右、+Z 上、+Y 指向机内；A1S 上 X/Z 动刀架、Y 动工作台，
  *  所以 Y+ 是工作台向操作者前进——点动键一律按标准轴方向标注，小字说明实际移动的部件。 */
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api } from "../lib/api";
-import { PROBE_ZERO_HINT, carveraOperations, carveraParamSpecs, haltReasonText, manualOpGroups } from "../lib/constants";
+import { carveraOperations, carveraParamSpecs, haltReasonText, manualOpGroups } from "../lib/constants";
 import type { CarveraParamSpec } from "../lib/constants";
 import { downloadText, fileTimestamp, formatTime } from "../lib/format";
-import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
 import { toast } from "../stores/toast";
+import type { OfflineSnapshot } from "../lib/cncModel/offline";
 import CameraLiveView from "../components/CameraLiveView.vue";
+import DeviceFileManager from "../components/DeviceFileManager.vue";
+import DeviceGcodeSelect from "../components/DeviceGcodeSelect.vue";
+import OpParamFields from "../components/OpParamFields.vue";
+import MachineStatusCard from "../components/MachineStatusCard.vue";
 const CncModel = defineAsyncComponent(() => import("../components/CncModel3D.vue"));
 import {
   baudrate, baudrates, bootstrap, canConnect, connect, connectSimulator, connection, connectionLabel, connected, connecting,
@@ -42,12 +46,20 @@ const PREFS_KEY = "pilot.manual.viewPrefs";
 const f3 = (value: number) => (Math.abs(value) < 5e-4 ? 0 : value).toFixed(3);
 const num = (value: unknown) => { const n = Number(value); return Number.isFinite(n) ? n : 0; };
 
-// ---------- 坐标：机床 G53 / 工件 G54 ----------
+// ---------- 坐标：机床 G53 / 工件 G54（未连接时跟随 3D 模型的离线预览） ----------
+const offlineSnap = ref<OfflineSnapshot | null>(null);
+const useOffline = computed(() => !connected.value && !!offlineSnap.value);
 const mpos = computed<[number, number, number, number]>(() => {
+  const o = offlineSnap.value;
+  if (!connected.value && o) return o.mpos;
   const m = status.value?.mpos;
   return [num(m?.[0]), num(m?.[1]), num(m?.[2]), num(m?.[3])];
 });
-const wpos = computed<number[] | null>(() => (Array.isArray(status.value?.wpos) ? (status.value.wpos as unknown[]).map(num) : null));
+const wpos = computed<number[] | null>(() => {
+  const o = offlineSnap.value;
+  if (!connected.value && o) return o.wpos;
+  return Array.isArray(status.value?.wpos) ? (status.value.wpos as unknown[]).map(num) : null;
+});
 const droFrame = ref<"m" | "w">((localStorage.getItem("pilot.manual.droFrame") === "w" ? "w" : "m"));
 function setDroFrame(frame: "m" | "w") {
   droFrame.value = frame;
@@ -55,9 +67,9 @@ function setDroFrame(frame: "m" | "w") {
 }
 // 轴名后的小字是该轴「＋」方向的含义（标准轴方向）；A1S 的 X/Z 动刀架、Y 动工作台
 const AXIS_META = [
-  { axis: "X", color: "var(--fail)", unit: "mm", note: "＋刀架右移" },
-  { axis: "Y", color: "var(--pass)", unit: "mm", note: "＋工作台前进" },
-  { axis: "Z", color: "var(--running)", unit: "mm", note: "＋抬刀" },
+  { axis: "X", color: "var(--fail)", unit: "mm", note: "+刀架右移" },
+  { axis: "Y", color: "var(--pass)", unit: "mm", note: "+工作台前进" },
+  { axis: "Z", color: "var(--running)", unit: "mm", note: "+抬刀" },
   { axis: "A", color: "var(--text-3)", unit: "deg", note: "旋转轴" },
 ] as const;
 const droRows = computed(() => AXIS_META.map((meta, index) => ({
@@ -75,61 +87,18 @@ const dotLeft = computed(() => pct(mpos.value[0], TRAVEL.value.x));
 const dotTop = computed(() => pct(mpos.value[1], TRAVEL.value.y));
 const zTop = computed(() => pct(mpos.value[2], TRAVEL.value.z));
 const busyLabel = computed(() => (currentOp.value ? (carveraOperations[currentOp.value] || currentOp.value) : ""));
-const heartbeatBad = computed(() => Boolean(heartbeat.value && !heartbeat.value.ok));
 const softLimitsEnabled = computed(() => machineConfig.value?.soft_endstop?.enabled !== false);
 
-// ---------- 机器状态条 ----------
+// ---------- 机器状态：统一由顶部 MachineStatusCard 展示；stateText / toolNumber 仍供模型联动与演示保护使用 ----------
 const stateText = computed(() => {
-  if (!connected.value) return "未连接";
+  if (!connected.value) return "—";
   return String(status.value?.state ?? "").trim() || (status.value ? "—" : "查询中…");
 });
-const stateClass = computed(() => {
-  if (!connected.value) return "s-warn";
-  const s = stateText.value;
-  if (/alarm|error|halt/i.test(s)) return "s-alarm";
-  if (/idle/i.test(s)) return "s-idle";
-  return "s-move";
+const toolNumber = computed(() => {
+  const o = offlineSnap.value;
+  if (useOffline.value && o) return o.tool;
+  return num(status.value?.tool?.number ?? -1);
 });
-const toolNumber = computed(() => num(status.value?.tool?.number ?? -1));
-const toolText = computed(() => {
-  const n = toolNumber.value;
-  if (!status.value) return "—";
-  if (n === 8888) return "激光 T8888";
-  if (n === 9999) return "探针 T9999";
-  return n > 0 ? `T${n}` : "空刀";
-});
-const feedText = computed(() => {
-  const f = status.value?.feed;
-  if (!f) return "—";
-  const rate = f.target ?? f.current ?? 0;
-  return `${Math.round(num(rate))} · ${Math.round(num(f.override ?? 100))}%`;
-});
-const rpmText = computed(() => (status.value?.spindle ? String(Math.round(num(status.value.spindle.current))) : "—"));
-const tempText = computed(() => {
-  const s = status.value?.spindle;
-  if (!s || (s.temp == null && s.cabinet_temp == null)) return "— / —";
-  return `${s.temp == null ? "—" : Number(s.temp).toFixed(0)} / ${s.cabinet_temp == null ? "—" : Number(s.cabinet_temp).toFixed(0)}`;
-});
-const progress = computed(() => Math.max(0, Math.min(100, num(status.value?.progress?.percent))));
-/** 探针电压读数 0 不是「测到 0 V」：机器上报的是 W:0.00——固件只在收到无线探针的电压上报时才更新这个字段 */
-const probeVolt = computed(() => num(status.value?.probe_voltage));
-const probeText = computed(() => (status.value?.probe_voltage == null ? "—" : probeVolt.value > 0 ? `${probeVolt.value.toFixed(2)} V` : "无数据"));
-const statusTiles = computed(() => {
-  const s = status.value;
-  const laser = s?.laser?.mode ? (s.laser.on ? "输出中" : "模式开") : "关";
-  const noProbe = s?.probe_voltage != null && probeVolt.value === 0;
-  return [
-    { label: "状态", value: stateText.value, cls: stateClass.value === "s-idle" ? "ok" : stateClass.value === "s-alarm" ? "warn" : "", title: "" },
-    { label: "主轴倍率", value: s?.spindle ? `${Math.round(num(s.spindle.override ?? 100))}%` : "—", cls: "", title: "" },
-    { label: "主轴温度", value: s?.spindle?.temp == null ? "—" : `${Number(s.spindle.temp).toFixed(0)} ℃`, cls: "", title: "" },
-    { label: "柜内温度", value: s?.spindle?.cabinet_temp == null ? "—" : `${Number(s.spindle.cabinet_temp).toFixed(0)} ℃`, cls: "", title: "" },
-    { label: "激光", value: s ? laser : "—", cls: s?.laser?.on ? "warn" : "", title: "" },
-    { label: "探针电压", value: probeText.value, cls: noProbe ? "dim" : "", title: noProbe ? PROBE_ZERO_HINT : "无线探针电池电压（机器状态 W 字段）" },
-    { label: "加工进度", value: s ? `${progress.value.toFixed(0)}%` : "—", cls: "", title: "" },
-    { label: "进给倍率", value: s?.feed ? `${Math.round(num(s.feed.override ?? 100))}%` : "—", cls: "", title: "" },
-  ];
-});
-const rawOpen = ref(false);
 
 // ---------- 连接卡（未连接时盖在 3D 视图上） ----------
 const connectOpen = ref(false);
@@ -229,8 +198,15 @@ async function zeroWork(axes: string[]) {
 
 // ---------- 指令面板：分组 + 开关合并 ----------
 const TAB_LABEL: Record<string, string> = {
-  状态与查询: "状态", 加工控制: "加工", 运动与原点: "运动", 刀具: "刀具", 激光与探针: "激光·探针",
-  主轴与辅助: "主轴·辅助", 探测与调平: "探测·调平", 文件管理: "文件", 网络与配置: "网络·配置",
+  状态与查询: "状态", 加工控制: "加工", 运动与原点: "运动", 刀具: "刀具", 激光与探针: "激光",
+  主轴与辅助: "辅助", 探测与调平: "探测", 文件管理: "文件", 网络与配置: "网络",
+};
+const OP_SHORT_LABEL: Record<string, string> = {
+  probe_address: "探针地址读写", set_aux_mode: "自动功能开关", set_spindle_override: "主轴倍率",
+  move: "相对移动（到位）", probe_work_origin: "探测工作原点", config_and_run: "Config and Run",
+  host_wifi_ap_info: "电脑侧热点信号检测", wifi_ap_info: "设备侧搜索 WiFi", set_tool_number: "指定当前刀号",
+  model: "机器型号（文本）", model_info: "机器型号（结构化）", sys_time: "机器时间（文本）",
+  sys_time_info: "运行时间（结构化）", version: "固件版本", sn: "出厂 SN", ftype: "支持的文件类型",
 };
 interface ToggleSpec { key: string; label: string; hint?: string; on: string; off: string; state: (s: any, d: any) => boolean | null }
 /** 成对的开关指令合并成一个切换行；状态优先取设备回读（diagnose/status），设备不回读的用本地记录 */
@@ -281,6 +257,10 @@ async function runToggle(t: ToggleSpec) {
     return;
   }
   const next = !toggleState(t);
+  if (next && t.key === "spindle") {
+    const rpm = Number(paramsOf(t.on).rpm);
+    if (!Number.isFinite(rpm) || rpm <= 0) paramsOf(t.on).rpm = Math.round(machineConfig.value?.spindle_default_rpm || 10000);
+  }
   localOn[t.key] = next;
   // 结果回显挂在「开」指令名下（切换行按 on 键渲染）；失败时撤销乐观本地态
   const ok = await execute(next ? t.on : t.off, undefined, { key: t.on });
@@ -289,9 +269,38 @@ async function runToggle(t: ToggleSpec) {
 
 const activeTab = ref(manualOpGroups[0].title);
 const filter = ref("");
+const tabsEl = ref<HTMLElement | null>(null);
+const activeTabMeta = computed(() => manualOpGroups.find((group) => group.title === activeTab.value) || manualOpGroups[0]);
+const fileManagerActive = computed(() => activeTab.value === "文件管理");
+
+function selectTab(title: string) {
+  activeTab.value = title;
+  filter.value = "";
+  void nextTick(() => {
+    const current = tabsEl.value?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  });
+}
+
+function onTabKeydown(event: KeyboardEvent, index: number) {
+  const keys = ["ArrowRight", "ArrowLeft", "Home", "End"];
+  if (!keys.includes(event.key)) return;
+  event.preventDefault();
+  const total = manualOpGroups.length;
+  const next = event.key === "Home" ? 0 : event.key === "End" ? total - 1
+    : (index + (event.key === "ArrowRight" ? 1 : -1) + total) % total;
+  const title = manualOpGroups[next].title;
+  selectTab(title);
+  void nextTick(() => {
+    tabsEl.value?.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus();
+  });
+}
+
 const groups = computed(() => {
   const kw = filter.value.trim().toLowerCase();
-  const hit = (op: string) => !kw || op.toLowerCase().includes(kw) || (carveraOperations[op] || "").toLowerCase().includes(kw);
+  const hit = (op: string) => !kw || op.toLowerCase().includes(kw)
+    || (carveraOperations[op] || "").toLowerCase().includes(kw)
+    || specsOf(op).some((spec) => spec.label.toLowerCase().includes(kw));
   const rowsOf = (ops: string[]) => {
     const rows: string[] = [];
     for (const op of ops) {
@@ -301,18 +310,81 @@ const groups = computed(() => {
     }
     return rows;
   };
-  if (!kw) return manualOpGroups.filter((group) => group.title === activeTab.value).map((group) => ({ title: group.title, ops: rowsOf(group.ops) }));
-  return manualOpGroups.map((group) => ({ title: group.title, ops: rowsOf(group.ops) })).filter((group) => group.ops.length);
+  if (kw) return manualOpGroups.filter((group) => group.title !== "文件管理").map((group) => ({ title: group.title, ops: rowsOf(group.ops) })).filter((group) => group.ops.length);
+  return manualOpGroups.filter((group) => group.title === activeTab.value).map((group) => ({ title: group.title, ops: rowsOf(group.ops) }));
 });
+
+type SectionKind = "play" | "toggle" | "button" | "form";
+interface OpSection { kind: SectionKind; ops: string[] }
+function rowKind(op: string): SectionKind {
+  if (op === "play") return "play";
+  if (toggleByOn[op]) return "toggle";
+  return specsOf(op).length ? "form" : "button";
+}
+function sectionsOf(ops: string[]): OpSection[] {
+  const out: OpSection[] = [];
+  for (const op of ops) {
+    const kind = rowKind(op);
+    const last = out[out.length - 1];
+    if (last && last.kind === kind) last.ops.push(op);
+    else out.push({ kind, ops: [op] });
+  }
+  return out;
+}
+
+function shortOpLabel(op: string): string {
+  return OP_SHORT_LABEL[op] || carveraOperations[op] || op;
+}
+function specVisible(op: string, spec: CarveraParamSpec): boolean {
+  const p = paramsOf(op);
+  if (op === "goto" && (spec.key === "x" || spec.key === "y")) return p.target === "path_origin";
+  if (op === "do_margin" && (spec.key === "xmax" || spec.key === "ymax")) return Boolean(p.scan_margin);
+  if (op === "config_and_run") {
+    if (spec.key === "xmax" || spec.key === "ymax") return Boolean(p.scan_margin);
+    if (spec.key === "probe_x" || spec.key === "probe_y") return Boolean(p.z_probe);
+    if (["width", "height", "x_points", "y_points", "clearance"].includes(spec.key)) return Boolean(p.leveling);
+  }
+  return true;
+}
+const ADV_PARAM_KEYS = new Set(["timeout_ms", "poll_ms", "tolerance", "settle_ms", "samples", "include_info", "strict_md5"]);
+function basicSpecs(op: string): CarveraParamSpec[] {
+  return specsOf(op).filter((spec) => specVisible(op, spec) && !ADV_PARAM_KEYS.has(spec.key));
+}
+function advancedSpecs(op: string): CarveraParamSpec[] {
+  return specsOf(op).filter((spec) => specVisible(op, spec) && ADV_PARAM_KEYS.has(spec.key));
+}
+function isDangerOp(op: string): boolean {
+  return ["estop", "reset", "abort", "config_restore", "config_default", "clear_leveling"].includes(op);
+}
+const TOOL_PRESETS = [
+  ...Array.from({ length: 12 }, (_, i) => ({ value: i + 1, label: `T${i + 1}` })),
+  { value: 8888, label: "激光" },
+  { value: 9999, label: "探针" },
+];
+function quickChangeTool(tool: number) {
+  if (!connected.value || sessionBusy.value) return;
+  paramsOf("change_tool").tool = tool;
+  void execute("change_tool", { tool });
+}
+
 function specsOf(op: string): CarveraParamSpec[] {
   return carveraParamSpecs[op] || [];
 }
 
-const results = reactive<Record<string, { text: string; kind: string }>>({});
+const latestResult = ref<{ label: string; text: string; kind: string } | null>(null);
 const paramValues = reactive<Record<string, Record<string, any>>>({});
 const OP_PARAM_DEFAULTS: Record<string, Record<string, any>> = {
   ...TOGGLE_DEFAULTS,
-  // 手动会话默认超时只有 2000ms，文件传输握手/单帧给它 30s 起步，仍可在参数框改小或改大
+  play: { path: "", local_path: "" },
+  // A1S 机床坐标行程为负（回零在 0），默认负向距离从回零位点动不会超正限位
+  jog: { axis: "X", distance: -1 },
+  move: { axis: "X", distance: -10, feed: 1000 },
+  change_tool: { tool: 1 },
+  set_tool_number: { tool: 1 },
+  set_laser_power: { percent: 50 },
+  set_feed_override: { percent: 100 },
+  set_spindle_override: { percent: 100 },
+  do_leveling: { x: -150, y: -50, width: 200, height: 120, x_points: 5, y_points: 5, clearance: 5 },
   download_file: { timeout_ms: 30000 },
   upload_file: { timeout_ms: 30000 },
 };
@@ -329,16 +401,6 @@ function onParamInput(op: string, spec: CarveraParamSpec, event: Event) {
   if (spec.number) value = value === "" ? "" : Number(value);
   if (spec.bool) value = value === "true";
   paramsOf(op)[spec.key] = value;
-}
-
-function paramValue(op: string, spec: CarveraParamSpec): string {
-  const value = paramValues[op]?.[spec.key];
-  if (value === undefined) {
-    if (spec.bool) return String(Boolean(spec.boolDefault));
-    if (spec.options) return spec.options[0].value;
-    return "";
-  }
-  return String(value);
 }
 
 /** 「浏览…」：选择本地路径回填；选本地文件而设备路径为空时自动带出 /sd/gcodes/<文件名>。 */
@@ -363,6 +425,7 @@ function collectParams(op: string): Record<string, any> {
   const source = paramValues[op] || {};
   const params: Record<string, any> = {};
   (carveraParamSpecs[op] || []).forEach((spec) => {
+    if (!specVisible(op, spec)) return;
     let value = source[spec.key];
     if (value === undefined || value === "") {
       if (spec.bool) value = Boolean(spec.boolDefault);
@@ -375,6 +438,21 @@ function collectParams(op: string): Record<string, any> {
   return params;
 }
 
+/** 表单提交前校验必填/条件必填参数：缺失时不向后端发残缺数据。 */
+function missingRequiredLabels(op: string, params: Record<string, any>): string[] {
+  const labels: string[] = [];
+  for (const spec of carveraParamSpecs[op] || []) {
+    if (!specVisible(op, spec)) continue;
+    const needed = Boolean(spec.required) || Boolean(spec.requiredWhen && params[spec.requiredWhen]);
+    if (!needed) continue;
+    const v = params[spec.key];
+    if (v === undefined || v === null || v === "" || (typeof v === "number" && Number.isNaN(v))) {
+      labels.push(spec.label.replace(/（[^（）]*）/g, "").trim());
+    }
+  }
+  return labels;
+}
+
 /** 执行一条手动指令：结果回显在指令行下方并写入执行日志，toast 即时反馈，随后刷新状态与诊断面板。返回是否成功。
  *  quiet：点动这类高频操作只记一行日志、不弹 toast、不占用指令行回显。 */
 async function execute(op: string, params?: Record<string, any>, opts: { quiet?: boolean; label?: string; key?: string } = {}): Promise<boolean> {
@@ -382,15 +460,36 @@ async function execute(op: string, params?: Record<string, any>, opts: { quiet?:
     toast("设备未连接：请先选择连接方式（串口 / USB / WiFi）并连接", "error");
     return false;
   }
-  demoOn.value = false;   // 真机要动了：演示刀路让位给实际坐标
   const label = opts.label || carveraOperations[op] || op;
   const finalParams = params ?? collectParams(op);
-  const key = opts.key || op;
-  if (!opts.quiet) results[key] = { text: "执行中…", kind: "pending" };
+  const missing = missingRequiredLabels(op, finalParams);
+  if (missing.length) {
+    const text = `请填写必填参数：${missing.join("、")}`;
+    latestResult.value = { label, text, kind: "error" };
+    toast(`${label}：${text}`, "error");
+    return false;
+  }
+  demoOn.value = false;   // 真机要动了：演示刀路让位给实际坐标
+  if (!opts.quiet) latestResult.value = { label, text: "执行中…", kind: "pending" };
+  // 换刀指令下发时同步启动模型换刀编排：主轴到刀位开盒、取放刀、台面收回合盖，避免 500ms 采样漏掉动作
+  if (op === "change_tool") modelRef.value?.playToolChange(Number(finalParams.tool ?? 0));
+  else if (op === "drop_tool") modelRef.value?.playToolChange(0);
+  // 探针配对期间模型里探针快闪绿灯，成功后慢闪 5 下（设备不回读这个状态，按指令起止来）
+  if (op === "probe_pair") probePairing.value = true;
   const outcome = await executeOp(op, finalParams);
+  if (op === "probe_pair") {
+    probePairing.value = false;
+    if (outcome.ok) modelRef.value?.probePaired();
+  }
+  // 无线探针激光指示：设备不回读，指令成功后在模型里亮 20 秒
+  if (op === "probe_laser_on" && outcome.ok) {
+    probeLaserOn.value = true;
+    window.clearTimeout(probeLaserTimer);
+    probeLaserTimer = window.setTimeout(() => { probeLaserOn.value = false; }, 20000);
+  }
   if (outcome.ok) {
     const text = opts.quiet ? "ok" : (resultFormatters[op] || formatResult)(outcome.result);
-    if (!opts.quiet) results[key] = { text, kind: "ok" };
+    if (!opts.quiet) latestResult.value = { label, text, kind: "ok" };
     appendLog(opts.quiet ? `${label} → ok` : `${label} ${formatParams(finalParams)}\n→ ${text}`, "ok");
     if (!opts.quiet) toast(`${label} → ${text.length > 60 ? `${text.slice(0, 60)}…` : text}`, "success");
     return true;
@@ -398,7 +497,7 @@ async function execute(op: string, params?: Record<string, any>, opts: { quiet?:
   const message = outcome.message || "未知错误";
   const disconnected = message.startsWith("连接已断开");
   const busyHint = !disconnected && /^(设备正在归零|设备忙)/.test(message);
-  if (!opts.quiet) results[key] = { text: disconnected ? "连接已断开" : busyHint ? message : `失败：${message}`, kind: busyHint ? "pending" : "error" };
+  if (!opts.quiet) latestResult.value = { label, text: disconnected ? "连接已断开" : busyHint ? message : `失败：${message}`, kind: busyHint ? "pending" : "error" };
   appendLog(`${label} ${opts.quiet ? "" : formatParams(finalParams)}\n→ ${disconnected ? "连接已断开，指令未执行" : busyHint ? message : `失败：${message}`}`.replace(" \n→", "\n→"), "error");
   toast(disconnected ? message : busyHint ? message : `${label} 失败：${message}`, disconnected || !busyHint ? "error" : "");
   return false;
@@ -473,10 +572,29 @@ function formatSendResult(result: any): string {
   return formatResult(result);
 }
 
+/** 未连接设备时终端是离线预览：文本 G 代码只在 3D 模型里走（? 查询、$H 回零、M3 S12000、M6 T5 换刀…），不下发设备。
+ *  返回是否受理。 */
+function runOffline(data: string): boolean {
+  demoOn.value = false;   // 终端里发离线指令：演示刀路让位给实际 G 代码
+  const reply = modelRef.value?.runOffline?.(data) ?? null;
+  termPush("in", data);
+  termHist.push(data); termIdx = termHist.length;
+  if (reply === null) {
+    termPush("err", "3D 模型还没就绪：离线预览要等机床模型加载完（或当前环境不支持 WebGL）");
+    return false;
+  }
+  // 空串表示已受理进异步队列（运动/换刀完成或失败后经 term 事件回执），不是错误
+  if (reply) termPush(/^(?:error|报警)/m.test(reply) ? "err" : "rx", reply);
+  return true;
+}
+
 async function sendCommand() {
   const data = sendText.value.trim();
   if (!connected.value) {
-    toast("设备未连接：请先连接设备", "error");
+    if (!data) return;
+    if (sendMode.value !== "text") { termPush("err", "离线预览只支持文本指令：连接设备后才能直发 HEX 帧"); return; }
+    sendText.value = "";
+    runOffline(data);
     return;
   }
   if (!data || sendBusy.value) return;
@@ -499,6 +617,15 @@ async function sendCommand() {
   termPush("err", message);
   appendLog(`下发指令失败：${message}`, "error");
   toast(`下发失败：${message}`, "error");
+}
+
+/** 粘贴多行程序：未连接时整段交给离线预览；连接设备时保持原样（整段文本作为一条指令下发） */
+function onTermPaste(event: ClipboardEvent) {
+  if (connected.value) return;
+  const text = event.clipboardData?.getData("text") ?? "";
+  if (!/\r?\n/.test(text.trim())) return;
+  event.preventDefault();
+  runOffline(text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).join("\n"));
 }
 
 function sendChip(command: string) {
@@ -585,7 +712,16 @@ const resultFormatters: Record<string, (result: any) => string> = {
   diagnose: formatDiagnoseSummary,
   model_info: formatModelSummary,
   sys_time_info: formatSysTimeSummary,
+  play: (result) => {
+    const text = formatResult(result);
+    return text === "ok" ? "加工指令已下发" : text;
+  },
 };
+
+function copyLatestResult() {
+  if (!latestResult.value) return;
+  void navigator.clipboard?.writeText(latestResult.value.text).then(() => toast("已复制结果", "success")).catch(() => {});
+}
 
 // ---------- 执行日志 ----------
 const logText = ref("");
@@ -620,8 +756,11 @@ function setView(name: string) {
 const viewProp = computed(() => `${viewName.value}#${viewTick.value}`);
 
 // ---------- 3D：回正 / 演示刀路 / 取景时避开的工具条与图例 ----------
-const modelRef = ref<{ reset: () => void } | null>(null);
-/** 演示刀路：只在模型里走一段示例刀路（不下发设备）；机器在动或发了任何指令就自动退出 */
+interface ModelApi { reset: () => void; runOffline: (text: string) => string | null; probePaired: () => void; playToolChange: (target: number) => void }
+const modelRef = ref<ModelApi | null>(null);
+const modelReady = ref(false);
+/** 演示刀路：在模型里走一遍完整联动（台面进出 ↔ TOOLLOCKER 刀盒盖开合 → ATC 取放刀 + 对刀器 → 切样件画刀路 →
+ *  取放无线探针点台面），不下发设备，未连接也能看；机器在动或发了任何指令就自动退出 */
 const demoOn = ref(false);
 const machineBusy = computed(() => /run|hold|jog|home/i.test(stateText.value) || !!jogBusy.value);
 watch(machineBusy, (busy) => { if (busy) demoOn.value = false; });
@@ -638,9 +777,41 @@ function measurePads() {
 
 /** 摄像头走设备 WiFi 通道：TCP 连接时直接用连接的 IP，否则用「设备 IP」输入框 */
 const cameraHost = computed(() => (connection.value.transport === "tcp" && connection.value.host ? connection.value.host : wifiHost.value.trim()));
+/** 机载摄像头小窗：双击画面放大到视图区正中的大画面（不跳页、不改布局），再双击 / Esc / 点遮罩还原成小窗 */
+const pipBig = ref(false);
+function togglePipBig() { if (cameraHost.value) pipBig.value = !pipBig.value; }
+function onPipKey(event: KeyboardEvent) { if (event.key === "Escape" && pipBig.value) pipBig.value = false; }
+watch(pipBig, (big) => { if (big) window.addEventListener("keydown", onPipKey); else window.removeEventListener("keydown", onPipKey); });
+watch(() => prefs.camera, (on) => { if (!on) pipBig.value = false; });
 const laserOn = computed(() => !!status.value?.laser?.on);
 const fanOn = computed(() => (diag.value?.fan?.on == null ? null : !!diag.value.fan.on));
 const lightOn = computed(() => (diag.value?.misc?.light == null ? null : !!diag.value.misc.light));
+
+// ---------- 3D 模型联动：各开关取上面同一套回读（设备没回读的沿用本地记录），模型里哪个亮着就带标注 ----------
+const linkState = (key: string): boolean => { const t = TOGGLES.find((x) => x.key === key); return t ? toggleState(t) : false; };
+const spindleOn = computed(() => (diag.value?.spindle?.on == null ? null : !!diag.value.spindle.on));
+const beepOn = computed(() => !!diag.value?.misc?.beep);
+const laserModeOn = computed(() => !!status.value?.laser?.mode || toolNumber.value === 8888);
+const laserTestOn = computed(() => !!status.value?.laser?.test);
+/** 状态灯按键的颜色跟随机器状态 */
+const modelState = computed(() => {
+  const s = stateText.value;
+  return /alarm|error|halt/i.test(s) ? "alarm" : /hold/i.test(s) ? "hold" : /home/i.test(s) ? "home" : /run|jog/i.test(s) ? "run" : "idle";
+});
+/** 罩门（模拟）：只在模型里开合蛤式罩门，不下发设备（实机的罩门是手动开的） */
+const doorSim = ref(false);
+/** 刀盒翻盖预览：null 随工作台 Y 机械联动，0 强制打开，1 强制合上 */
+const lidMode = ref<number | null>(null);
+const lidModeModel = computed({
+  get: () => lidMode.value === null ? "auto" : String(lidMode.value),
+  set: (value: string) => { lidMode.value = value === "auto" ? null : Number(value); },
+});
+/** 探针配对 / 激光指示：设备不回读这两个状态，按指令起止在模型里示意 */
+const probePairing = ref(false);
+const probeLaserOn = ref(false);
+let probeLaserTimer = 0;
+function onModelTerm(text: string, kind: string) { termPush(kind || "rx", text); }
+function onModelLog(text: string, kind: "ok" | "error" | "info") { appendLog(text, kind === "error" ? "error" : "ok"); }
 
 const VIEW_LABEL: Record<string, string> = { iso: "等轴测", front: "前", top: "俯", left: "左" };
 const QUICK_COMMANDS = ["?", "$H", "M3 S12000", "M5", "G92 X0 Y0 Z0", "G0 Z5", "G53 G0 X-150 Y-100 Z-10", "M999"];
@@ -657,6 +828,8 @@ onMounted(() => {
 });
 onUnmounted(() => {
   window.clearTimeout(sendPreviewTimer);
+  window.clearTimeout(probeLaserTimer);
+  window.removeEventListener("keydown", onPipKey);
   padObserver?.disconnect();
   onStopHold();
 });
@@ -665,31 +838,31 @@ onUnmounted(() => {
 <template>
   <div class="mk-root">
     <div class="mk-page">
-      <!-- 机器状态条 -->
-      <div class="mk-mbar">
-        <button type="button" class="mk-pill mk-conn" :class="{ bad: !connected, warn: connected && statusError }" :title="connected ? `更换 / 断开连接（后台轮询：? 500ms · diagnose 700ms；最后收包 ${heartbeat ? (heartbeat.age_ms / 1000).toFixed(1) : '—'}s 前）` : '连接设备'" @click="connectOpen = true">
-          <i />{{ connected ? connectionLabel : "未连接" }}<template v-if="connected && displayModel"> · {{ displayModel }}</template>
-        </button>
-        <span class="mk-state" :class="stateClass" aria-live="polite">{{ stateText }}</span>
-        <span class="mk-m"><b>T</b><span>{{ toolText }}</span></span>
-        <span class="mk-m mk-hide"><b>F</b><span>{{ feedText }}</span></span>
-        <span class="mk-m"><b>S</b><span>{{ rpmText }}</span> rpm</span>
-        <span class="mk-m mk-hide"><b>温度</b><span>{{ tempText }}</span> ℃</span>
-        <span class="mk-m mk-hide"><b>进度</b><span>{{ progress.toFixed(0) }}%</span></span>
-        <span class="sp" />
-        <span v-if="sessionBusy" class="mk-pill warn" title="指令在设备上执行中；点动等操作请等其完成，急停可随时下发">执行中：{{ busyLabel }} · {{ (currentOpElapsedMs / 1000).toFixed(1) }}s</span>
-        <span v-if="heartbeatBad" class="mk-pill bad" :title="`超过 ${heartbeat?.timeout_ms ? heartbeat.timeout_ms / 1000 : 30}s 未收到机器数据`">心跳超时</span>
-        <span v-else-if="connected && statusError" class="mk-pill bad mk-hide">{{ statusError }}</span>
-        <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" title="立即查询一次 ? 状态与 diagnose 诊断" @click="refreshAll">刷新</button>
-        <template v-if="connected">
-          <button type="button" class="btn btn-secondary btn-small" @click="onDisconnect">断开</button>
+      <!-- 顶部统一机器状态面板：合并原顶部状态条、右下 8 宫格与诊断页状态条，看模型时状态就在正上方 -->
+      <MachineStatusCard class="mk-top-status" :show-temperature="true">
+        <template #connection>
+          <button type="button" class="mk-pill mk-conn" :class="{ bad: !connected, warn: connected && statusError }" :title="connected ? `更换连接（后台轮询：? 500ms · diagnose 700ms；最后收包 ${heartbeat ? (heartbeat.age_ms / 1000).toFixed(1) : '—'}s 前）` : '连接设备'" @click="connectOpen = true">
+            <i />{{ connected ? connectionLabel : "未连接" }}<template v-if="connected && displayModel"> · {{ displayModel }}</template>
+          </button>
         </template>
-        <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" title="进给保持 !（0xA1，固件接收层立即处理）" @click="execute('hold', {})">暂停 !</button>
-        <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" title="循环启动 / 解除保持 ~（0xA1）" @click="execute('resume_hold', {})">恢复 ~</button>
-        <button type="button" class="btn btn-primary btn-small" :disabled="!connected || sessionBusy" @click="execute('home', {})">回零 $H</button>
-        <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" @click="execute('unlock', {})">解锁 $X</button>
-        <button type="button" class="btn btn-danger btn-small mk-estop" :disabled="!connected" title="实时急停 0x18（不等待长指令结束，立即写入）" @click="execute('estop', {})">急停</button>
-      </div>
+        <template #footer>
+          <div class="mk-sf-left">
+            <span v-if="sessionBusy" class="mk-pill warn" title="指令在设备上执行中；点动等操作请等其完成，急停可随时下发">执行中：{{ busyLabel }} · {{ (currentOpElapsedMs / 1000).toFixed(1) }}s</span>
+            <span v-else-if="!connected" class="mk-sf-hint">未连接设备：点「连接设备」选择 USB / 串口 / WiFi，或在下方终端离线预览 G 代码</span>
+            <span v-else class="mk-sf-hint">状态自动实时刷新 · 急停不等待长指令结束，随时可下发</span>
+          </div>
+          <div class="mk-sf-actions">
+            <button v-if="!connected" type="button" class="btn btn-primary btn-small" @click="connectOpen = true">连接设备</button>
+            <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" title="立即查询一次 ? 状态与 diagnose 诊断" @click="refreshAll">刷新</button>
+            <button v-if="connected" type="button" class="btn btn-secondary btn-small" @click="onDisconnect">断开</button>
+            <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" title="进给保持 !（0xA1，固件接收层立即处理）" @click="execute('hold', {})">暂停 !</button>
+            <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" title="循环启动 / 解除保持 ~（0xA1）" @click="execute('resume_hold', {})">恢复 ~</button>
+            <button type="button" class="btn btn-primary btn-small" :disabled="!connected || sessionBusy" @click="execute('home', {})">回零 $H</button>
+            <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" @click="execute('unlock', {})">解锁 $X</button>
+            <button type="button" class="btn btn-danger btn-small mk-estop" :disabled="!connected" title="实时急停 0x18（不等待长指令结束，立即写入）" @click="execute('estop', {})">急停</button>
+          </div>
+        </template>
+      </MachineStatusCard>
 
       <div class="mk-grid">
         <!-- 左：坐标 + 点动 -->
@@ -715,7 +888,7 @@ onUnmounted(() => {
           </section>
 
           <section class="mk-panel" aria-label="点动">
-            <div class="mk-ph"><span class="eb">JOG</span>点动<span class="sp" /><span class="mk-ph-hint">{{ softLimitsEnabled ? "软限位已启用 · 超限预检拦截" : "软限位关" }} · 步距 mm（A °）</span></div>
+            <div class="mk-ph"><span class="eb">JOG</span>点动<span class="sp" /><span class="mk-ph-hint">{{ softLimitsEnabled ? "软限位开" : "软限位关" }} · 步距 mm</span></div>
             <div class="mk-seg grow" role="group" aria-label="步距">
                 <button v-for="s in STEP_OPTIONS" :key="s" type="button" :class="{ on: !jogCont && jogStep === s }" @click="jogCont = false; jogStep = s">{{ s }}</button>
                 <button type="button" :class="{ on: jogCont }" title="按住持续移动（按进给速度分段走，松开即停，单次最多 30 mm）" @click="jogCont = !jogCont">连续</button>
@@ -742,7 +915,6 @@ onUnmounted(() => {
                 </div>
               </div>
               <div class="mk-arow">
-                <span class="mk-ax" style="color: var(--text-3)">A</span>
                 <span class="mk-range" style="flex: 1"><b>F <span>{{ jogFeed }}</span></b>
                   <input v-model.number="jogFeed" type="range" min="100" max="3000" step="50" aria-label="连续点动进给 mm/min">
                   <span>mm/min</span>
@@ -771,34 +943,53 @@ onUnmounted(() => {
             :rpm="num(status?.spindle?.current)" :tool="toolNumber" :laser="laserOn" :light="lightOn" :fan="fanOn"
             :shell="prefs.shell" :axes="prefs.axes" :trail="prefs.trail" :follow="prefs.follow" :connected="connected"
             :view="viewProp" :clear-seq="clearSeq" :demo="demoOn" :pad-top="padTop" :pad-bottom="padBottom"
+            :spindle-on="spindleOn" :air="linkState('air')" :vacuum="linkState('vacuum')" :ext-out="linkState('extOut')"
+            :machine-fan="linkState('fan')" :beep="beepOn" :tool-sensor-power="linkState('toolSensor')"
+            :probe-charge="linkState('wpChange')" :timelapse="linkState('timelapse')" :laser-mode="laserModeOn" :laser-test="laserTestOn"
+            :probe-pairing="probePairing" :probe-laser="probeLaserOn" :state-name="modelState" :door="doorSim" :lid="lidMode"
+            @term="onModelTerm" @log="onModelLog" @offline="offlineSnap = $event" @demo-end="demoOn = false" @ready="modelReady = $event"
           />
           <div ref="vtEl" class="mk-vt">
-            <div>
-              <div class="mk-seg glass" role="group" aria-label="视角">
-                <button v-for="v in ['iso', 'front', 'top', 'left']" :key="v" type="button" :class="{ on: viewName === v }" @click="setView(v)">{{ VIEW_LABEL[v] }}</button>
+            <div class="mk-vt-row">
+              <div class="mk-vt-group">
+                <div class="mk-seg glass" role="group" aria-label="视角">
+                  <button v-for="v in ['iso', 'front', 'top', 'left']" :key="v" type="button" :class="{ on: viewName === v }" @click="setView(v)">{{ VIEW_LABEL[v] }}</button>
+                </div>
+                <div class="mk-seg glass" role="group" aria-label="外壳显示">
+                  <button type="button" :class="{ on: prefs.shell === 'glass' }" title="半透明外壳" @click="prefs.shell = 'glass'">半透明</button>
+                  <button type="button" :class="{ on: prefs.shell === 'hidden' }" title="隐藏外壳" @click="prefs.shell = 'hidden'">隐藏</button>
+                  <button type="button" :class="{ on: prefs.shell === 'solid' }" title="实体外壳" @click="prefs.shell = 'solid'">实体</button>
+                </div>
               </div>
-              <div class="mk-seg glass" role="group" aria-label="外壳">
-                <button type="button" :class="{ on: prefs.shell === 'glass' }" @click="prefs.shell = 'glass'">外壳半透明</button>
-                <button type="button" :class="{ on: prefs.shell === 'hidden' }" @click="prefs.shell = 'hidden'">隐藏外壳</button>
-                <button type="button" :class="{ on: prefs.shell === 'solid' }" @click="prefs.shell = 'solid'">实体外壳</button>
-              </div>
-            </div>
-            <div>
-              <button type="button" class="mk-tg" :class="{ on: prefs.axes }" @click="prefs.axes = !prefs.axes">坐标系</button>
-              <button type="button" class="mk-tg" :class="{ on: prefs.trail }" title="机器在工件零平面以下（工件 Z ≤ 0）走过的路径画在台面上；机器跑程序时画出来的就是实际刀路" @click="prefs.trail = !prefs.trail">刀路</button>
-              <button type="button" class="mk-tg" :class="{ on: prefs.follow }" title="刀尖快出画面时镜头才跟着挪；关掉即回到默认视角" @click="prefs.follow = !prefs.follow">跟随刀尖</button>
-              <button type="button" class="mk-tg" :class="{ on: prefs.camera }" @click="prefs.camera = !prefs.camera">摄像头</button>
               <button type="button" class="mk-tg act" title="回到默认视角，模型放回画面中央（双击画面同样回正）" @click="modelRef?.reset()">⟲ 回正</button>
-              <button type="button" class="mk-tg act" :class="{ on: demoOn }" :disabled="!connected || machineBusy" title="只在 3D 模型里走一段示例刀路（不下发设备）：看刀具联动与刀路的画法" @click="demoOn = !demoOn">▶ 演示刀路</button>
-              <!-- 演示提示跟在按钮后面随工具条换行：不飘在画面上挡模型，也不会压到坐标读数 -->
-              <span v-if="demoOn" class="mk-demo">只在模型里走，不下发设备 · 发任何点动或指令即退出</span>
             </div>
+            <div class="mk-vt-row">
+              <div class="mk-vt-group">
+                <button type="button" class="mk-tg" :class="{ on: prefs.axes }" @click="prefs.axes = !prefs.axes">坐标系</button>
+                <button type="button" class="mk-tg" :class="{ on: prefs.trail }" title="工件 Z ≤ 0 时记录刀路轨迹" @click="prefs.trail = !prefs.trail">刀路</button>
+                <button type="button" class="mk-tg" :class="{ on: prefs.follow }" title="刀尖快出画面时镜头跟着移动" @click="prefs.follow = !prefs.follow">跟随</button>
+                <button type="button" class="mk-tg" :class="{ on: prefs.camera }" title="机载摄像头小窗" @click="prefs.camera = !prefs.camera">摄像头</button>
+              </div>
+              <div class="mk-vt-group">
+                <select v-model="lidModeModel" class="mk-lid-sel" title="刀盒翻盖：默认随工作台 Y 机械联动，也可选择手动预览开合" aria-label="刀盒翻盖联动">
+                  <option value="auto">刀盒随台面</option>
+                  <option value="0">刀盒打开</option>
+                  <option value="1">刀盒合上</option>
+                </select>
+                <button type="button" class="mk-tg act" :class="{ on: doorSim }" title="只在模型里开合罩门（实机罩门为手动开合）" @click="doorSim = !doorSim">罩门</button>
+                <button type="button" class="mk-tg act" :class="{ on: demoOn }" :disabled="machineBusy" title="模型内演示完整联动（含刀盒开合与 ATC 换刀），不下发设备" @click="demoOn = !demoOn">演示刀路</button>
+              </div>
+            </div>
+            <span v-if="demoOn" class="mk-demo">模型演示中 · 下发指令即退出</span>
           </div>
-          <div ref="legendEl" class="mk-legend">
-            <div><i class="ax x" />X+ 刀架右移 · <i class="ax y" />Y+ 工作台前进 · <i class="ax z" />Z+ 抬刀（右手笛卡尔 ISO 841）</div>
-            <div><i class="cy" />刀尖 · 机床原点在回零位（右上后角 + Z 顶），行程域为负：{{ travelRangeText }}</div>
-            <div><i class="cy hollow" />刀具可达范围 300×200（随工作台）· <i class="or" />刀库区（后 60 mm）与工件原点 G54 · <i class="tr" />刀路（工件 Z ≤ 0 的路径）</div>
-          </div>
+          <details ref="legendEl" class="mk-legend">
+            <summary>图例与坐标说明</summary>
+            <div class="mk-legend-body">
+              <div><i class="ax x" />X+ 刀架右移 · <i class="ax y" />Y+ 工作台前进 · <i class="ax z" />Z+ 抬刀（ISO 841）</div>
+              <div><i class="cy" />刀尖 · 行程域：{{ travelRangeText }}</div>
+              <div><i class="cy hollow" />可达范围 300×200 · <i class="or" />刀库区 / G54 · <i class="tr" />刀路（工件 Z ≤ 0）</div>
+            </div>
+          </details>
           <button type="button" class="mk-lnk mk-clear" title="清空刀路轨迹" :disabled="!prefs.trail" @click="clearSeq += 1">清空刀路</button>
 
           <!-- 连接卡：未连接 / 更换连接 -->
@@ -812,8 +1003,8 @@ onUnmounted(() => {
                   <div class="mk-field"><label>产品型号</label>
                     <select v-model="selectedProduct" class="mk-ctl" :disabled="connecting" aria-label="连接的产品型号" @change="saveSettings">
                       <option value="">未指定产品</option>
-                      <option v-if="selectedProduct && !productOptions.includes(selectedProduct)" :value="selectedProduct">{{ selectedProduct }}（不在产品主数据里）</option>
-                      <option v-for="model in productOptions" :key="model" :value="model">{{ model }}</option>
+                      <option v-if="selectedProduct && !productOptions.some((o) => o.value === selectedProduct)" :value="selectedProduct">{{ selectedProduct }}（不在产品主数据里）</option>
+                      <option v-for="option in productOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                     </select>
                   </div>
                   <div class="mk-field"><label>连接方式</label>
@@ -877,10 +1068,13 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- 机载摄像头小窗 -->
-          <div v-if="prefs.camera" class="mk-pip">
-            <div class="mk-pip-bar"><span>机载摄像头</span><span class="sp" /><button type="button" title="关闭画面" @click="prefs.camera = false">✕</button></div>
-            <CameraLiveView v-if="cameraHost" :host="cameraHost" />
+          <!-- 机载摄像头小窗：双击画面放大到视图区正中的大画面，再双击 / Esc / 点遮罩还原 -->
+          <div v-if="pipBig" class="mk-pip-mask" @click="pipBig = false" />
+          <div v-if="prefs.camera" class="mk-pip" :class="{ big: pipBig }">
+            <div class="mk-pip-bar"><span>机载摄像头{{ pipBig ? " · 双击画面还原" : "" }}</span><span class="sp" /><button type="button" title="关闭画面" @click="prefs.camera = false">✕</button></div>
+            <div v-if="cameraHost" class="mk-pip-live" :title="pipBig ? '双击还原小窗' : '双击放大画面'" @dblclick="togglePipBig">
+              <CameraLiveView :host="cameraHost" />
+            </div>
             <div v-else class="mk-pip-form">
               <input v-model="wifiHost" class="mk-ctl" list="camera-wifi-devices" placeholder="设备 IP（摄像头走 WiFi）" spellcheck="false" aria-label="摄像头设备 IP">
               <button type="button" class="btn btn-secondary btn-small" :disabled="scanning" @click="scanDevices">{{ scanning ? "扫描中…" : "扫描" }}</button>
@@ -891,71 +1085,81 @@ onUnmounted(() => {
           </div>
         </section>
 
-        <!-- 右：指令分组 + 状态格 -->
+        <!-- 右：指令分组（实时状态统一在顶部 MachineStatusCard） -->
         <section class="mk-panel mk-ops" aria-label="指令操作">
-          <div class="mk-tabs" role="tablist" aria-label="指令分类">
-            <button v-for="group in manualOpGroups" :key="group.title" type="button" role="tab" :title="group.title" :class="{ on: !filter.trim() && group.title === activeTab }" :aria-selected="!filter.trim() && group.title === activeTab" @click="activeTab = group.title; filter = ''">{{ TAB_LABEL[group.title] || group.title }}</button>
+          <div ref="tabsEl" class="mk-tabs" role="tablist" aria-label="指令分类">
+            <button
+              v-for="(group, index) in manualOpGroups"
+              :key="group.title"
+              type="button"
+              role="tab"
+              :title="group.title"
+              :aria-selected="group.title === activeTab"
+              :tabindex="group.title === activeTab ? 0 : -1"
+              @click="selectTab(group.title)"
+              @keydown="onTabKeydown($event, index)"
+            >{{ TAB_LABEL[group.title] || group.title }}</button>
           </div>
-          <input v-model="filter" class="mk-filter" placeholder="搜索指令：主轴 / spindle …" spellcheck="false" aria-label="搜索指令">
-          <p v-if="!connected" class="mk-lock">未连接设备：指令不可执行，请先连接。</p>
-          <div class="mk-opanes" :class="{ locked: !connected }">
-            <section v-for="group in groups" :key="group.title" class="mk-group">
-              <h3 v-if="filter.trim()">{{ group.title }}</h3>
-              <template v-for="op in group.ops" :key="op">
-                <!-- 成对的开关指令：一个切换行 -->
-                <div v-if="toggleByOn[op]" class="op-row toggle" :class="{ on: toggleState(toggleByOn[op]), unknown: !toggleKnown(toggleByOn[op]) }">
-                  <button type="button" class="op-toggle" :disabled="!connected" @click="runToggle(toggleByOn[op])">
-                    <i class="dot" /><b>{{ toggleByOn[op].label }}</b><small>{{ toggleByOn[op].hint }}</small>
-                  </button>
-                  <div v-if="specsOf(op).length" class="op-params">
-                    <label v-for="spec in specsOf(op)" :key="spec.key" class="op-param">
-                      <span>{{ spec.label }}</span>
-                      <select v-if="spec.options" class="mk-ctl" :value="paramValue(op, spec)" :disabled="!connected" @change="onParamInput(op, spec, $event)">
-                        <option v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</option>
-                      </select>
-                      <select v-else-if="spec.bool" class="mk-ctl" :value="paramValue(op, spec)" :disabled="!connected" @change="onParamInput(op, spec, $event)">
-                        <option value="true">是</option><option value="false">否</option>
-                      </select>
-                      <input v-else class="mk-ctl" :type="spec.number ? 'number' : 'text'" step="any" :value="paramValue(op, spec)" :disabled="!connected" @input="onParamInput(op, spec, $event)">
-                    </label>
+          <div class="mk-filter-wrap">
+            <span class="mk-filter-ico" aria-hidden="true">⌕</span>
+            <input v-model="filter" class="mk-filter" :placeholder="fileManagerActive ? '搜索当前目录文件…' : '搜索全部指令：主轴 / spindle …'" spellcheck="false" aria-label="搜索">
+            <button v-if="filter" type="button" class="mk-filter-clear" aria-label="清空搜索" @click="filter = ''">×</button>
+          </div>
+          <div v-if="latestResult && !fileManagerActive" class="mk-latest-result" :class="latestResult.kind" role="status">
+            <div class="lr-head"><b>{{ latestResult.label }}</b><span class="sp" /><button type="button" title="复制结果" @click="copyLatestResult">复制</button><button type="button" title="关闭" aria-label="关闭结果" @click="latestResult = null">×</button></div>
+            <div class="lr-text">{{ latestResult.text }}</div>
+          </div>
+          <div class="mk-opanes" role="tabpanel" :aria-label="activeTabMeta.title">
+            <DeviceFileManager v-show="fileManagerActive" :active="fileManagerActive" :query="filter" @log="appendLog" />
+            <template v-if="!fileManagerActive">
+              <p v-if="!connected" class="mk-lock">未连接设备：指令不可执行，请先连接。</p>
+              <section v-for="group in groups" :key="group.title" class="mk-group">
+                <h3 v-if="filter.trim()" class="mk-group-title">{{ group.title }}</h3>
+                <template v-for="(section, sIdx) in sectionsOf(group.ops)" :key="sIdx">
+                  <div v-if="section.kind === 'play'" class="op-card op-play">
+                    <div class="op-head"><span class="op-title">加工文件</span><span class="op-badge">SD 卡</span></div>
+                    <DeviceGcodeSelect v-model="paramsOf('play').path" :active="activeTab === '加工控制' || !!filter.trim()" :disabled="!connected" />
+                    <button type="button" class="btn btn-primary op-play-go" :disabled="!connected || !String(paramsOf('play').path || '').trim() || sessionBusy" @click="execute('play')">执行所选文件</button>
+                    <details class="op-adv">
+                      <summary>从工作站选本地 G 代码上传后执行</summary>
+                      <OpParamFields :op="'play'" :specs="specsOf('play').filter((s) => s.key === 'local_path')" :values="paramsOf('play')" :disabled="!connected" @input="(s, e) => onParamInput('play', s, e)" @update-value="(s, v) => { paramsOf('play')[s.key] = v; }" @pick="(s) => openPicker('play', s)" />
+                    </details>
                   </div>
-                  <div v-if="results[op]" class="op-result" :class="results[op].kind">{{ results[op].text }}</div>
-                </div>
-                <!-- 普通指令：名称 + 参数 + 执行 -->
-                <div v-else class="op-row">
-                  <button type="button" class="op-run" :class="{ sm: specsOf(op).length }" :disabled="!connected" :title="carveraOperations[op] || op" @click="execute(op)">
-                    <b v-if="!specsOf(op).length">{{ carveraOperations[op] || op }}</b><template v-else>执行</template>
-                  </button>
-                  <div v-if="specsOf(op).length" class="op-main">
-                    <div class="op-name">{{ carveraOperations[op] || op }}<code>{{ op }}</code></div>
-                    <div class="op-params">
-                      <label v-for="spec in specsOf(op)" :key="spec.key" class="op-param">
-                        <span>{{ spec.label }}</span>
-                        <select v-if="spec.options" class="mk-ctl" :value="paramValue(op, spec)" :disabled="!connected" @change="onParamInput(op, spec, $event)">
-                          <option v-for="option in spec.options" :key="option.value" :value="option.value">{{ option.label }}</option>
-                        </select>
-                        <select v-else-if="spec.bool" class="mk-ctl" :value="paramValue(op, spec)" :disabled="!connected" @change="onParamInput(op, spec, $event)">
-                          <option value="true">是</option><option value="false">否</option>
-                        </select>
-                        <span v-else-if="spec.localPicker" class="mk-pick">
-                          <input class="mk-ctl" :type="spec.number ? 'number' : 'text'" step="any" :value="paramValue(op, spec)" :disabled="!connected" @input="onParamInput(op, spec, $event)">
-                          <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" @click="openPicker(op, spec)">浏览…</button>
-                        </span>
-                        <input v-else class="mk-ctl" :type="spec.number ? 'number' : 'text'" step="any" :list="spec.picker ? 'carvera-file-options' : undefined" :value="paramValue(op, spec)" :disabled="!connected" @focus="connected && spec.picker && loadCarveraFileOptions(spec.picker, paramValue(op, spec))" @input="onParamInput(op, spec, $event)">
-                      </label>
+                  <div v-else-if="section.kind === 'toggle'" class="op-toggle-list">
+                    <div v-for="op in section.ops" :key="op" class="op-toggle-item" :class="{ on: toggleState(toggleByOn[op]), unknown: !toggleKnown(toggleByOn[op]) }">
+                      <button type="button" class="op-toggle-btn" :disabled="!connected" :title="`${toggleByOn[op].label} ${toggleByOn[op].hint || ''}`" @click="runToggle(toggleByOn[op])">
+                        <span>{{ toggleByOn[op].label }}</span><small v-if="toggleByOn[op].hint">{{ toggleByOn[op].hint }}</small><i class="sw" />
+                      </button>
+                      <OpParamFields v-if="basicSpecs(op).length" :op="op" :specs="basicSpecs(op)" :values="paramsOf(op)" :disabled="!connected" @input="(s, e) => onParamInput(op, s, e)" @update-value="(s, v) => { paramsOf(op)[s.key] = v; }" @pick="(s) => openPicker(op, s)" />
                     </div>
                   </div>
-                  <div v-if="results[op]" class="op-result" :class="results[op].kind">{{ results[op].text }}</div>
-                </div>
-              </template>
-            </section>
-            <p v-if="!groups.length" class="mk-empty">没有匹配的指令</p>
+                  <div v-else-if="section.kind === 'button'" class="op-btn-grid">
+                    <button v-for="op in section.ops" :key="op" type="button" class="op-quick-btn" :class="{ danger: isDangerOp(op) }" :disabled="!connected" :title="`${carveraOperations[op] || op}（${op}）`" @click="execute(op)">{{ shortOpLabel(op) }}</button>
+                  </div>
+                  <div v-else>
+                    <div v-for="op in section.ops" :key="op" class="op-card">
+                      <div class="op-head">
+                        <span class="op-title" :title="`${carveraOperations[op]}（${op}）`">{{ shortOpLabel(op) }}</span>
+                        <button type="button" class="btn btn-small op-go" :class="isDangerOp(op) ? 'btn-danger' : 'btn-primary'" :disabled="!connected" @click="execute(op)">执行</button>
+                      </div>
+                      <div v-if="op === 'change_tool'" class="tool-quick">
+                        <span class="tool-quick-label">快捷换刀（点击直接执行）</span>
+                        <div class="tool-chips">
+                          <button v-for="t in TOOL_PRESETS" :key="t.value" type="button" :disabled="!connected || sessionBusy" :title="`换刀到 ${t.label}`" @click="quickChangeTool(t.value)">{{ t.label }}</button>
+                        </div>
+                      </div>
+                      <OpParamFields v-if="basicSpecs(op).length" :op="op" :specs="basicSpecs(op)" :values="paramsOf(op)" :disabled="!connected" :picker-active="activeTab === group.title || !!filter.trim()" @input="(s, e) => onParamInput(op, s, e)" @update-value="(s, v) => { paramsOf(op)[s.key] = v; }" @pick="(s) => openPicker(op, s)" />
+                      <details v-if="advancedSpecs(op).length" class="op-adv">
+                        <summary>高级参数（{{ advancedSpecs(op).length }}）</summary>
+                        <OpParamFields :op="op" :specs="advancedSpecs(op)" :values="paramsOf(op)" :disabled="!connected" @input="(s, e) => onParamInput(op, s, e)" @update-value="(s, v) => { paramsOf(op)[s.key] = v; }" @pick="(s) => openPicker(op, s)" />
+                      </details>
+                    </div>
+                  </div>
+                </template>
+              </section>
+              <p v-if="!groups.length" class="mk-empty">没有匹配的指令</p>
+            </template>
           </div>
-          <div class="mk-status">
-            <div v-for="tile in statusTiles" :key="tile.label" :title="tile.title || undefined"><small>{{ tile.label }}</small><b :class="tile.cls">{{ tile.value }}</b></div>
-            <button type="button" class="mk-raw-btn" :class="{ on: rawOpen }" title="原始状态 JSON" @click="rawOpen = !rawOpen">JSON</button>
-          </div>
-          <pre v-if="rawOpen" class="mk-raw code-view">{{ status ? JSON.stringify(status, null, 2) : "尚未查询" }}</pre>
         </section>
 
         <!-- 底：终端 + 执行日志 -->
@@ -969,17 +1173,17 @@ onUnmounted(() => {
               <span class="hint">↑↓ 历史</span>
             </div>
             <div ref="termBox" class="mk-thist" aria-live="polite">
-              <div v-if="!termLines.length" class="tl info">{{ sendMode === 'text' ? '示例：? · M3 S12000 · G92 X0 Y0 Z0 · G53 G0 X-150 Y-100 Z-10（按固件收包格式自动组帧）' : '粘贴完整帧 HEX，如：86 68 00 0B A2 4D 33 20 53 31 30 30 30 66 C0 55 AA' }}</div>
+              <div v-if="!termLines.length" class="tl info">{{ sendMode === 'text' ? (connected ? '示例：? · M3 S12000 · G92 X0 Y0 Z0 · G53 G0 X-150 Y-100 Z-10（按固件收包格式自动组帧）' : '未连接设备：终端是离线预览，G 代码只在 3D 模型里走、不会下发设备 —— ? 查询状态 · $H 回零 · M3 S12000 开主轴 · G0 X-50 Y-50 · G38.2 Z-10 探针 · M6 T5 换刀') : '粘贴完整帧 HEX，如：86 68 00 0B A2 4D 33 20 53 31 30 30 30 66 C0 55 AA' }}</div>
               <div v-for="(line, index) in termLines" :key="index" class="tl" :class="line.kind">{{ line.text }}</div>
             </div>
             <form class="mk-tin" @submit.prevent="sendCommand">
               <span>❯</span>
-              <input v-model="sendText" :placeholder="sendMode === 'text' ? 'G1 X-50 Y-20 F600' : '86 68 … 55 AA'" autocomplete="off" spellcheck="false" aria-label="指令输入" @keydown="onTermKey">
-              <button type="submit" class="btn btn-primary btn-small" :disabled="!connected || sendBusy || !sendText.trim()">{{ sendBusy ? "下发中…" : "发送" }}</button>
+              <input v-model="sendText" :placeholder="sendMode === 'text' ? 'G1 X-50 Y-20 F600' : '86 68 … 55 AA'" autocomplete="off" spellcheck="false" aria-label="指令输入" @keydown="onTermKey" @paste="onTermPaste">
+              <button type="submit" class="btn btn-primary btn-small" :disabled="sendBusy || !sendText.trim() || (!connected && sendMode !== 'text')">{{ sendBusy ? '下发中…' : (connected ? '发送' : '预览') }}</button>
             </form>
             <div v-if="sendPreview.kind" class="mk-preview" :class="sendPreview.kind">{{ sendPreview.text }}</div>
             <div class="mk-chips">
-              <button v-for="c in QUICK_COMMANDS" :key="c" type="button" :disabled="!connected" @click="sendChip(c)">{{ c }}</button>
+              <button v-for="c in QUICK_COMMANDS" :key="c" type="button" :disabled="!connected && !modelReady" @click="sendChip(c)">{{ c }}</button>
             </div>
           </section>
           <section class="mk-panel" aria-label="执行日志">
@@ -996,12 +1200,12 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-/* ---------- 页面骨架：视口高度内一屏排完（矮屏最小 780px 后整页滚动） ---------- */
+/* ---------- 页面骨架：顶部状态面板固定在最上方，下方三栏工作区 + 终端日志，整页自然滚动 ---------- */
 .mk-root { container-type: inline-size; width: 100%; }
-.mk-page { display: flex; flex-direction: column; gap: 8px; height: max(780px, calc(100vh - 178px)); min-width: 0; }
-.mk-grid { flex: 1; min-height: 0; display: grid; gap: 8px; grid-template-columns: 286px minmax(0, 1fr) 340px; grid-template-rows: minmax(0, 1fr) 176px; grid-template-areas: "left view ops" "dock dock dock"; }
-.mk-left { grid-area: left; display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; overflow: auto; scrollbar-width: none; }
-.mk-left::-webkit-scrollbar { display: none; }
+.mk-page { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.mk-grid { flex: none; min-height: 0; display: grid; gap: 10px; height: max(780px, calc(100vh - 285px)); grid-template-columns: 286px minmax(0, 1fr) 348px; grid-template-rows: minmax(0, 1fr) 166px; grid-template-areas: "left view ops" "dock dock dock"; }
+.mk-left { grid-area: left; display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; overflow-y: auto; scrollbar-width: thin; }
+.mk-left > .mk-panel { flex: none; }
 .mk-view { grid-area: view; }
 .mk-ops { grid-area: ops; }
 .mk-dock { grid-area: dock; }
@@ -1012,9 +1216,9 @@ onUnmounted(() => {
 .mk-ph .eb, .eb { font-size: 10.5px; font-weight: 700; letter-spacing: .1em; color: var(--text-3); }
 .mk-ph .hint { font-size: 11px; font-weight: 400; color: var(--text-3); }
 .mk-ph-hint { font-size: 11px; font-weight: 400; color: var(--text-3); }
-.mk-seg.grow { display: flex; margin: 8px 12px 0; }
-.mk-seg.grow button { flex: 1; height: 26px; text-align: center; }
-.mk-pb { padding: 9px 12px; min-height: 0; }
+.mk-seg.grow { display: flex; margin: 6px 10px 0; }
+.mk-seg.grow button { flex: 1; height: 25px; text-align: center; padding: 0 4px; }
+.mk-pb { padding: 7px 10px; min-height: 0; }
 .mk-seg { display: inline-flex; gap: 1px; padding: 2px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2); }
 .mk-seg button { height: 22px; padding: 0 8px; border-radius: 5px; color: var(--text-2); font-size: 12px; font-weight: 600; white-space: nowrap; transition: background .12s, color .12s; }
 .mk-seg button:hover { color: var(--text); }
@@ -1032,9 +1236,9 @@ select.mk-ctl { cursor: pointer; padding-right: 24px; }
 .mk-lnk:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
 .mk-lnk:disabled { opacity: .4; cursor: not-allowed; }
 
-/* ---------- 机器状态条 ---------- */
-.mk-mbar { display: flex; align-items: center; gap: 8px; height: 46px; flex: none; padding: 0 10px 0 12px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); white-space: nowrap; overflow: hidden; }
-.mk-pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; max-width: 360px; padding: 0 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ---------- 顶部机器状态面板 ---------- */
+.mk-top-status { flex: none; margin-bottom: 0; }
+.mk-pill { display: inline-flex; align-items: center; gap: 6px; height: 26px; max-width: 380px; padding: 0 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mk-pill i { width: 7px; height: 7px; border-radius: 50%; background: var(--pass); flex: none; }
 .mk-pill.warn { border-color: color-mix(in srgb, var(--warning) 40%, transparent); color: var(--warning); background: var(--warning-soft); }
 .mk-pill.bad { border-color: color-mix(in srgb, var(--fail) 45%, transparent); color: var(--fail); background: var(--fail-soft); }
@@ -1042,22 +1246,15 @@ button.mk-conn { cursor: pointer; transition: border-color .12s; }
 button.mk-conn:hover { border-color: var(--border-strong); color: var(--text); }
 button.mk-conn.bad i { background: var(--text-4); }
 button.mk-conn.warn i { background: var(--warning); }
-.mk-state { display: inline-flex; align-items: center; gap: 7px; height: 28px; padding: 0 12px; border-radius: 8px; font: 700 12.5px var(--mono); background: var(--surface-3); color: var(--text-2); border: 1px solid var(--border-strong); }
-.mk-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--text-4); }
-.mk-state.s-idle { color: var(--pass); } .mk-state.s-idle::before { background: var(--pass); box-shadow: 0 0 8px var(--pass); }
-.mk-state.s-move { color: var(--running); } .mk-state.s-move::before { background: var(--running); box-shadow: 0 0 8px var(--running); animation: mk-blink .7s ease-in-out infinite; }
-.mk-state.s-alarm { color: var(--fail); border-color: color-mix(in srgb, var(--fail) 50%, transparent); background: var(--fail-soft); } .mk-state.s-alarm::before { background: var(--fail); }
-.mk-state.s-warn { color: var(--warning); } .mk-state.s-warn::before { background: var(--warning); }
-@keyframes mk-blink { 50% { opacity: .35; } }
-.mk-m { font-size: 12px; color: var(--text-3); }
-.mk-m b { font-weight: 700; color: var(--text-4); margin-right: 3px; }
-.mk-m span { font: 600 12.5px var(--mono); color: var(--text); }
+.mk-sf-left { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.mk-sf-hint { color: var(--text-3); font-size: 12px; }
+.mk-sf-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-left: auto; }
 .mk-estop { font-weight: 800; letter-spacing: 2px; }
 
 /* ---------- 坐标 DRO ---------- */
-.mk-dro { display: grid; grid-template-columns: 22px 96px 26px minmax(0, 1fr); align-items: baseline; column-gap: 6px; row-gap: 2px; }
-.mk-ax { font: 700 13px var(--mono); }
-.mk-val { font: 500 23px/1.3 var(--mono); font-variant-numeric: tabular-nums; text-align: right; letter-spacing: .2px; color: var(--text); }
+.mk-dro { display: grid; grid-template-columns: 20px 90px 22px minmax(0, 1fr); align-items: baseline; column-gap: 5px; row-gap: 1px; }
+.mk-ax { font: 700 12.5px var(--mono); }
+.mk-val { font: 500 21px/1.28 var(--mono); font-variant-numeric: tabular-nums; text-align: right; letter-spacing: .2px; color: var(--text); }
 .mk-val.dim { color: var(--text-3); }
 .mk-u { font-size: 11px; color: var(--text-4); }
 .mk-note { font-size: 10.5px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1065,7 +1262,7 @@ button.mk-conn.warn i { background: var(--warning); }
 
 /* ---------- 点动 ---------- */
 .mk-jog { display: grid; grid-template-columns: minmax(0, 1fr) 54px; gap: 8px; align-items: stretch; }
-.mk-pad { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(3, 52px); gap: 5px; }
+.mk-pad { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(3, 44px); gap: 5px; }
 .mk-jb { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface-2); color: var(--text); touch-action: none; user-select: none; -webkit-user-select: none; transition: background .1s, border-color .1s; }
 .mk-jb b { font: 700 15px/1.1 var(--mono); }
 .mk-jb small { font-size: 10.5px; color: var(--text-3); line-height: 1.1; white-space: nowrap; }
@@ -1076,10 +1273,10 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-mini::before { content: ""; position: absolute; right: 8px; left: 8px; top: 9px; border-top: 1px dashed rgba(255, 154, 60, .45); }
 .mk-mini em { position: absolute; right: 5px; top: 3px; font: 700 9.5px var(--mono); color: #ff9a3c; font-style: normal; }
 .mk-mini i { position: absolute; width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; border-radius: 50%; background: #35d6ff; box-shadow: 0 0 0 3px rgba(53, 214, 255, .22), 0 0 10px rgba(53, 214, 255, .8); transition: left .25s, top .25s; }
-.mk-zr { display: grid; grid-template-rows: 52px minmax(0, 1fr) 52px; gap: 5px; }
+.mk-zr { display: grid; grid-template-rows: 44px minmax(0, 1fr) 44px; gap: 5px; }
 .mk-zbar { position: relative; margin: 4px auto; width: 8px; border-radius: 4px; background: var(--surface-3); border: 1px solid var(--border); }
 .mk-zbar i { position: absolute; left: 50%; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; background: #35d6ff; box-shadow: 0 0 0 3px rgba(53, 214, 255, .22); transition: top .25s; }
-.mk-arow { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.mk-arow { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
 .mk-range { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); min-width: 0; }
 .mk-range input { flex: 1; min-width: 0; accent-color: var(--primary); }
 .mk-range b { font: 600 12px var(--mono); color: var(--text); white-space: nowrap; }
@@ -1088,18 +1285,21 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-ajog button:hover:not(:disabled) { border-color: var(--primary-border); background: var(--primary-soft); color: var(--primary-strong); }
 .mk-ajog button.hold { border-color: var(--primary); background: var(--primary-soft); }
 .mk-ajog button:disabled { opacity: .45; cursor: not-allowed; }
-.mk-orig { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin-top: 8px; }
-.mk-orig .btn { height: 30px; gap: 6px; padding: 0 6px; font-size: 12px; }
-.mk-orig .btn small { font-size: 10px; font-weight: 500; color: var(--text-3); font-family: var(--mono); }
+.mk-orig { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin-top: 6px; }
+.mk-orig .btn { height: 28px; gap: 4px; padding: 0 5px; font-size: 11.5px; }
+.mk-orig .btn small { flex: none; font-size: 10px; font-weight: 500; color: var(--text-3); font-family: var(--mono); }
 
 /* ---------- 3D 视图 ---------- */
 .mk-view { position: relative; min-height: 0; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; background: radial-gradient(ellipse at 50% 42%, #191d25 0%, #101217 58%, #0b0c0f 100%); }
 .mk-model { position: absolute; inset: 0; }
-.mk-vt { position: absolute; left: 10px; right: 10px; top: 10px; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; pointer-events: none; z-index: 3; }
-.mk-vt > div { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; pointer-events: auto; }
+.mk-vt { position: absolute; left: 10px; right: 10px; top: 10px; display: flex; flex-direction: column; gap: 6px; pointer-events: none; z-index: 3; }
+.mk-vt-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; min-width: 0; pointer-events: none; }
+.mk-vt-group { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; min-width: 0; pointer-events: auto; }
 .mk-seg.glass { background: var(--surface-glass); }
-.mk-seg.glass button { height: 26px; }
-.mk-tg { height: 28px; padding: 0 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-glass); color: var(--text-2); font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+.mk-seg.glass button { height: 24px; padding: 0 7px; }
+.mk-tg { height: 26px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-glass); color: var(--text-2); font-size: 11.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px; pointer-events: auto; }
+.mk-lid-sel { height: 26px; padding: 0 6px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-glass); color: var(--text-2); font-size: 11.5px; font-weight: 600; outline: none; cursor: pointer; pointer-events: auto; }
+.mk-lid-sel option { background: var(--surface); color: var(--text); }
 .mk-tg::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--text-4); }
 .mk-tg:hover { color: var(--text); border-color: var(--border-strong); }
 .mk-tg.on { color: var(--primary-strong); border-color: var(--primary-border); }
@@ -1107,7 +1307,11 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-tg.act::before { display: none; }
 .mk-tg:disabled { opacity: .45; cursor: not-allowed; }
 .mk-demo { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--primary-border); background: var(--surface-glass); color: var(--primary-strong); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
-.mk-legend { position: absolute; left: 12px; bottom: 12px; z-index: 3; display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: 9px; background: var(--surface-glass); border: 1px solid var(--border); font-size: 11.5px; line-height: 1.4; color: var(--text-2); pointer-events: none; max-width: calc(100% - 150px); }
+.mk-legend { position: absolute; left: 12px; bottom: 12px; z-index: 3; padding: 4px 9px; border-radius: 8px; background: var(--surface-glass); border: 1px solid var(--border); font-size: 11px; line-height: 1.45; color: var(--text-3); max-width: calc(100% - 130px); }
+.mk-legend summary { cursor: pointer; font-weight: 600; color: var(--text-2); list-style: none; user-select: none; }
+.mk-legend summary::before { content: "ⓘ "; color: var(--primary); }
+.mk-legend[open] summary { color: var(--primary-strong); margin-bottom: 4px; }
+.mk-legend-body { color: var(--text-2); font-size: 11px; }
 .mk-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
 .mk-legend .ax.x { background: #ff7b7b; } .mk-legend .ax.y { background: #5fdc94; } .mk-legend .ax.z { background: #74abff; }
 .mk-legend .cy { background: #35d6ff; }
@@ -1119,8 +1323,19 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-pip-bar { display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 6px 0 8px; flex: none; background: rgba(11, 12, 15, .8); color: var(--text-2); font-size: 10.5px; letter-spacing: .04em; }
 .mk-pip-bar button { width: 20px; height: 18px; border-radius: 4px; color: var(--text-3); font-size: 11px; }
 .mk-pip-bar button:hover { background: var(--surface-3); color: var(--text); }
-.mk-pip > :deep(*) { flex: 1; min-height: 0; }
-.mk-pip-form { display: flex; gap: 6px; align-items: center; padding: 10px; }
+/* 只有画面区吃满剩余高度：标题条 / 地址表单保持自身高度（以前 `.mk-pip > *` 通配把标题条也拉成一半高） */
+.mk-pip > .mk-pip-live, .mk-pip > :deep(.camera-stage) { flex: 1; min-height: 0; }
+.mk-pip-live { display: flex; min-height: 0; cursor: zoom-in; user-select: none; }
+.mk-pip-live > :deep(*) { flex: 1; min-height: 0; }
+.mk-pip.big { left: 50%; top: 50%; right: auto; bottom: auto; transform: translate(-50%, -50%); width: min(94%, 1080px); height: min(88%, 680px); z-index: 5; border-color: rgba(88, 181, 232, .75); box-shadow: 0 18px 60px rgba(0, 0, 0, .7); cursor: default; }
+.mk-pip.big .mk-pip-bar { height: 28px; font-size: 12px; padding: 0 8px 0 11px; }
+.mk-pip.big .mk-pip-bar button { width: 26px; height: 22px; font-size: 13px; }
+.mk-pip.big .mk-pip-live { cursor: zoom-out; }
+.mk-pip.big :deep(.camera-stage) { min-height: 0; border-radius: 0; }
+.mk-pip.big :deep(.camera-frame) { width: 100%; height: 100%; max-height: none; object-fit: contain; }
+.mk-pip.big :deep(.camera-blank) { height: 100%; }
+.mk-pip-mask { position: absolute; inset: 0; z-index: 4; background: rgba(5, 7, 10, .62); backdrop-filter: blur(2px); }
+.mk-pip-form { display: flex; gap: 6px; align-items: center; padding: 10px; flex: none; }
 .mk-pip-form .mk-ctl { height: 28px; font-size: 12px; }
 
 /* 连接卡 */
@@ -1140,56 +1355,74 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-acts { display: flex; justify-content: flex-end; gap: 8px; }
 
 /* ---------- 右：指令 ---------- */
-.mk-tabs { display: flex; flex-wrap: wrap; gap: 1px; padding: 6px 6px 0; flex: none; border-bottom: 1px solid var(--border); }
-.mk-tabs button { padding: 0 9px; height: 26px; border-radius: 6px 6px 0 0; color: var(--text-3); font-size: 12px; font-weight: 600; white-space: nowrap; position: relative; }
-.mk-tabs button:hover { color: var(--text); }
-.mk-tabs button.on { color: var(--primary-strong); }
-.mk-tabs button.on::after { content: ""; position: absolute; left: 9px; right: 9px; bottom: -1px; height: 2px; border-radius: 2px; background: var(--primary); }
-.mk-filter { margin: 8px 10px 0; height: 28px; padding: 0 9px; flex: none; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--input-bg); color: var(--text); font-size: 12px; outline: none; }
-.mk-filter:focus { border-color: var(--primary); box-shadow: var(--glow-primary); }
-.mk-lock { margin: 8px 10px 0; padding: 6px 9px; flex: none; border-radius: 8px; background: var(--pending-soft); color: var(--pending); font-size: 11.5px; }
+.mk-tabs { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 1px; padding: 5px 6px 0; flex: none; border-bottom: 1px solid var(--border); }
+.mk-tabs::-webkit-scrollbar { display: none; }
+.mk-tabs button { flex: 1 1 0; min-width: 31px; padding: 0 3px; height: 31px; border-radius: 6px 6px 0 0; color: var(--text-3); font-size: 12px; font-weight: 600; white-space: nowrap; position: relative; transition: color .12s, background .12s; }
+.mk-tabs button:hover { color: var(--text); background: var(--surface-2); }
+.mk-tabs button[aria-selected="true"] { color: var(--primary-strong); }
+.mk-tabs button[aria-selected="true"]::after { content: ""; position: absolute; left: 4px; right: 4px; bottom: -1px; border-bottom: 2px solid var(--primary); }
+.mk-filter-wrap { display: flex; align-items: center; gap: 6px; height: 29px; margin: 7px 10px 0; padding: 0 8px; flex: none; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--input-bg); }
+.mk-filter-wrap:focus-within { border-color: var(--primary); box-shadow: var(--glow-primary); }
+.mk-filter-ico { color: var(--text-3); font-size: 14px; line-height: 1; }
+.mk-filter { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--text); font-size: 12px; outline: none; }
+.mk-filter-clear { flex: none; width: 20px; height: 20px; border-radius: 5px; color: var(--text-3); font-size: 14px; }
+.mk-filter-clear:hover { background: var(--surface-3); color: var(--text); }
+.mk-latest-result { margin: 6px 10px 0; padding: 5px 8px; flex: none; border: 1px solid var(--border); border-left: 3px solid var(--pass); border-radius: 7px; background: var(--surface-2); }
+.mk-latest-result.pending { border-left-color: var(--running); }
+.mk-latest-result.error { border-left-color: var(--fail); }
+.lr-head { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-2); }
+.lr-head b { font-weight: 600; }
+.lr-head button { color: var(--text-3); font-size: 11px; padding: 0 4px; border-radius: 4px; }
+.lr-head button:hover { color: var(--text); background: var(--surface-3); }
+.lr-text { margin-top: 2px; max-height: 76px; overflow: auto; font: 11px/1.45 var(--mono); color: var(--text-2); white-space: pre-wrap; word-break: break-all; scrollbar-width: thin; }
+.mk-latest-result.ok .lr-text { color: var(--pass); }
+.mk-latest-result.error .lr-text { color: var(--fail); }
+.mk-lock { margin: 0 0 8px; padding: 6px 9px; border-radius: 7px; background: var(--pending-soft); color: var(--pending); font-size: 11.5px; }
 .mk-opanes { flex: 1; min-height: 0; overflow: auto; padding: 8px 10px 10px; scrollbar-width: thin; }
-.mk-opanes.locked { opacity: .6; }
-.mk-group h3 { margin: 4px 2px 6px; font-size: 11.5px; font-weight: 700; color: var(--text-3); letter-spacing: .04em; }
-.op-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); }
-.op-row:last-child { margin-bottom: 0; }
-.op-run { display: flex; align-items: center; justify-content: center; width: 100%; min-height: 30px; padding: 4px 10px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 12.5px; font-weight: 600; text-align: left; transition: border-color .12s, background .12s, transform .06s; }
-.op-run b { font-weight: 600; }
-.op-run.sm { width: auto; min-width: 56px; order: 3; margin-left: auto; }
-.op-run:hover:not(:disabled) { border-color: var(--text-3); background: var(--surface-3); }
-.op-run:active:not(:disabled) { transform: translateY(1px); }
-.op-run:disabled { opacity: .45; cursor: not-allowed; }
-.op-main { flex: 1 1 160px; min-width: 0; }
-.op-name { font-size: 12.5px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
-.op-name code { margin-left: 6px; color: var(--text-4); font: 500 10.5px var(--mono); }
-.op-params { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.op-param { display: flex; flex-direction: column; gap: 3px; min-width: min(120px, 100%); flex: 1 1 120px; color: var(--text-3); font-size: 10.5px; }
-.op-param .mk-ctl { height: 28px; font-size: 12px; }
-.op-param .mk-pick { width: 100%; }
-.op-result { flex-basis: 100%; margin-top: 2px; padding: 5px 8px; border-radius: 6px; font: 11px/1.5 var(--mono); word-break: break-all; white-space: pre-wrap; }
-.op-result.ok { background: var(--pass-soft); color: var(--pass); }
-.op-result.error { background: var(--fail-soft); color: var(--fail); }
-.op-result.pending { background: var(--running-soft); color: var(--running); }
-.op-toggle { display: flex; align-items: center; gap: 8px; flex: 1 1 140px; min-height: 30px; padding: 4px 10px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 12.5px; text-align: left; transition: border-color .12s, background .12s; }
-.op-toggle b { font-weight: 600; flex: 1; }
-.op-toggle small { color: var(--text-3); font: 500 10.5px var(--mono); }
-.op-toggle .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-4); flex: none; }
-.op-toggle:hover:not(:disabled) { border-color: var(--text-3); background: var(--surface-3); }
-.op-toggle:disabled { opacity: .45; cursor: not-allowed; }
-.op-row.toggle.on { border-color: var(--primary-border); background: var(--primary-soft); }
-.op-row.toggle.on .op-toggle { border-color: var(--primary); color: var(--primary-strong); }
-.op-row.toggle.on .op-toggle .dot { background: var(--primary); box-shadow: 0 0 6px var(--primary); }
-.op-row.toggle.unknown .op-toggle .dot { box-shadow: inset 0 0 0 2px var(--text-3); background: transparent; }
-.op-row.toggle.on.unknown .op-toggle .dot { box-shadow: none; background: var(--primary); }
+.mk-group-title { margin: 6px 2px 5px; font-size: 11.5px; font-weight: 700; color: var(--text-3); }
+
+.op-btn-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 7px; }
+.op-quick-btn { height: 32px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface-2); color: var(--text); font-size: 11.5px; font-weight: 600; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: border-color .12s, background .12s; }
+.op-quick-btn:hover:not(:disabled) { border-color: var(--primary-border); background: var(--primary-soft); color: var(--primary-strong); }
+.op-quick-btn.danger { color: var(--fail); }
+.op-quick-btn:disabled { opacity: .45; cursor: not-allowed; }
+
+.op-card { margin-bottom: 7px; padding: 7px 8px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.op-card:last-child, .op-btn-grid:last-child, .op-toggle-list:last-child { margin-bottom: 0; }
+.op-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 27px; }
+.op-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; color: var(--text); }
+.op-badge { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--surface-3); color: var(--text-3); font-size: 10px; }
+.op-go { flex: none; min-width: 58px; height: 26px; font-size: 12px; }
+.op-play-go { width: 100%; height: 31px; margin-top: 7px; font-size: 12.5px; }
+.op-adv { margin-top: 6px; font-size: 11px; color: var(--text-3); }
+.op-adv summary { cursor: pointer; padding: 2px 0; user-select: none; list-style-position: inside; }
+.op-adv summary:hover { color: var(--primary-strong); }
+
+.op-toggle-list { display: flex; flex-direction: column; gap: 5px; margin-bottom: 8px; }
+.op-toggle-item { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); transition: border-color .12s, background .12s; }
+.op-toggle-item.on { border-color: var(--primary-border); background: var(--primary-soft); }
+.op-toggle-btn { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 132px; min-height: 28px; color: var(--text); text-align: left; }
+.op-toggle-btn span { font-size: 12px; font-weight: 600; }
+.op-toggle-btn small { margin-left: auto; color: var(--text-4); font: 10px var(--mono); }
+.op-toggle-btn .sw { position: relative; flex: none; width: 28px; height: 16px; margin-left: auto; border-radius: 999px; background: var(--surface-3); border: 1px solid var(--border-strong); transition: background .15s, border-color .15s; }
+.op-toggle-btn .sw::after { content: ""; position: absolute; left: 2px; top: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--text-3); transition: transform .16s, background .15s; }
+.op-toggle-item.unknown .op-toggle-btn .sw { border-style: dashed; }
+.op-toggle-item.on .op-toggle-btn .sw { background: var(--primary); border-color: var(--primary); }
+.op-toggle-item.on .op-toggle-btn .sw::after { transform: translateX(12px); background: #fff; }
+.op-toggle-btn:disabled { opacity: .45; cursor: not-allowed; }
+.op-toggle-item :deep(.op-params) { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; width: auto; margin-top: 0; }
+.op-toggle-item :deep(.op-param) { flex-direction: row; align-items: center; gap: 5px; }
+.op-toggle-item :deep(.op-param > span:first-child) { display: inline; flex: none; font-size: 11px; color: var(--text-3); }
+.op-toggle-item :deep(.op-param .mk-ctl) { flex: none; width: 86px; }
+
+.tool-quick { margin: 6px 0 2px; padding-bottom: 6px; border-bottom: 1px dashed var(--border); }
+.tool-quick-label { display: block; font-size: 10.5px; color: var(--text-3); margin-bottom: 5px; }
+.tool-chips { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.tool-chips button { height: 25px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface); color: var(--text-2); font: 600 10.5px var(--mono); }
+.tool-chips button:hover:not(:disabled) { border-color: var(--primary); color: var(--primary-strong); background: var(--primary-soft); }
+.tool-chips button:disabled { opacity: .45; cursor: not-allowed; }
 .mk-empty { padding: 24px 10px; text-align: center; color: var(--text-3); font-size: 12.5px; }
-.mk-status { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; padding: 8px 10px 10px; border-top: 1px solid var(--border); flex: none; }
-.mk-status div { padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); min-width: 0; }
-.mk-status small { display: block; color: var(--text-3); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mk-status b { font: 600 13px/1.3 var(--mono); color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.mk-status b.ok { color: var(--pass); } .mk-status b.warn { color: var(--warning); } .mk-status b.dim { color: var(--text-3); font-size: 12px; }
-.mk-raw-btn { grid-column: 1 / -1; height: 22px; border: 1px dashed var(--border-strong); border-radius: 6px; color: var(--text-3); font-size: 10.5px; font-weight: 700; letter-spacing: .08em; }
-.mk-raw-btn.on, .mk-raw-btn:hover { color: var(--text-2); border-color: var(--text-3); }
-.mk-raw { flex: none; max-height: 200px; margin: 0 10px 10px; font-size: 10.5px; }
+
 
 /* ---------- 底：终端 + 日志 ---------- */
 .mk-dock { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 8px; min-height: 0; min-width: 0; }
@@ -1212,18 +1445,15 @@ button.mk-conn.warn i { background: var(--warning); }
 
 /* ---------- 窄宽自适应（容器查询：面板自身宽度） ---------- */
 @container (max-width: 1280px) {
-  .mk-grid { grid-template-columns: 262px minmax(0, 1fr) 312px; }
-  .mk-mbar .mk-hide { display: none; }
+  .mk-grid { grid-template-columns: 264px minmax(0, 1fr) 328px; }
   .mk-legend { font-size: 10.5px; }
 }
 @container (max-width: 1040px) {
-  .mk-page { height: auto; }
-  .mk-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; grid-template-areas: "view" "left" "ops" "dock"; }
+  .mk-grid { height: auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; grid-template-areas: "view" "left" "ops" "dock"; }
   .mk-view { height: 460px; }
   .mk-left { overflow: visible; }
-  .mk-ops { height: 440px; }
+  .mk-ops { height: 520px; }
   .mk-dock { height: 220px; }
-  .mk-mbar { height: auto; min-height: 46px; flex-wrap: wrap; padding: 6px 10px; row-gap: 6px; }
 }
 @container (max-width: 640px) {
   .mk-view { height: 380px; }
@@ -1232,5 +1462,4 @@ button.mk-conn.warn i { background: var(--warning); }
   .mk-dock { grid-template-columns: minmax(0, 1fr); grid-template-rows: 220px 170px; height: auto; }
   .mk-ops { height: 480px; }
 }
-@media (prefers-reduced-motion: reduce) { .mk-state.s-move::before { animation: none; } }
 </style>

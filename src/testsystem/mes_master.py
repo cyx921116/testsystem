@@ -384,6 +384,33 @@ class MESMasterData:
         if current["source"] == "mes":
             raise MESMasterConflictError("该数据来自 MES 同步，不能本地删除；可在 MES 端删除后同步，或在本地停用")
         with self.db.transaction() as connection:
+            # 与 Hub 的删除保护一致：被未删除流程 / 下级工站引用时拒绝，避免本地留下悬空引用后推送被 Hub 409 打回
+            if entity == "products":
+                used_scripts = connection.execute(
+                    "SELECT name FROM scripts WHERE product_model = ? AND deleted_at IS NULL ORDER BY id", (code,)
+                ).fetchall()
+                if used_scripts:
+                    shown = "、".join(row["name"] for row in used_scripts[:3]) + ("等" if len(used_scripts) > 3 else "")
+                    raise MESMasterConflictError(
+                        f"产品 {code} 仍被 {len(used_scripts)} 个流程引用，不能删除：{shown}（请先修改流程所属产品或删除对应流程）"
+                    )
+                used_stations = connection.execute(
+                    "SELECT code FROM mes_stations WHERE product_model = ? ORDER BY code", (code,)
+                ).fetchall()
+                if used_stations:
+                    codes = "、".join(row["code"] for row in used_stations[:5])
+                    raise MESMasterConflictError(
+                        f"产品 {code} 仍被工站 {codes} 绑定，不能删除（请先解除或删除这些工站）"
+                    )
+            else:
+                used_scripts = connection.execute(
+                    "SELECT name FROM scripts WHERE station_code = ? AND deleted_at IS NULL ORDER BY id", (code,)
+                ).fetchall()
+                if used_scripts:
+                    shown = "、".join(row["name"] for row in used_scripts[:3]) + ("等" if len(used_scripts) > 3 else "")
+                    raise MESMasterConflictError(
+                        f"工站 {code} 仍被 {len(used_scripts)} 个流程引用，不能删除：{shown}（请先修改流程绑定工站或删除对应流程）"
+                    )
             hub_master.enqueue_delete(
                 connection,
                 "product" if entity == "products" else "station",

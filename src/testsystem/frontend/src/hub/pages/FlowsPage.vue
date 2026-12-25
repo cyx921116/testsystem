@@ -139,6 +139,14 @@ async function afterWrite(id: number) {
   } catch (failure) {
     toast((failure as Error).message, "error");
   }
+  if (!data.scripts.some((item) => item.id === id)) {
+    if (hubMode.flowId === id) {
+      hubMode.flowId = null;
+      hubMode.flowReload += 1;
+    }
+    dist.refresh();
+    return;
+  }
   if (hubMode.flowId === id) hubMode.flowReload += 1;
   dist.refresh();
 }
@@ -164,17 +172,20 @@ async function discard() {
   const id = hubMode.flowId;
   if (id === null || busy.value) return;
   const flow = current.value;
+  const unpublished = !flow || !flow.published || !Number(flow.version);
   const ok = await confirmDialog({
-    title: "放弃这份草稿？",
-    message: `流程「${flow?.name ?? ""}」的草稿会被删除，正式版本（v${flow?.version ?? 0}）不受影响，各终端继续使用正式版本。\n草稿里没发布的修改会丢，此操作不可撤销。`,
-    confirmLabel: "放弃草稿",
+    title: unpublished ? "移除这份未发布草稿？" : "放弃这份草稿？",
+    message: unpublished
+      ? `流程「${flow?.name ?? ""}」还没有发布过，移除后将从流程库删除这份草稿（各终端上本来就没有它）。\n此操作不可撤销。`
+      : `流程「${flow?.name ?? ""}」的草稿会被删除，正式版本（v${flow?.version ?? 0}）不受影响，各终端继续使用正式版本。\n草稿里没发布的修改会丢，此操作不可撤销。`,
+    confirmLabel: unpublished ? "移除草稿" : "放弃草稿",
     danger: true,
   });
   if (!ok) return;
   busy.value = true;
   try {
     await api(`/api/scripts/${id}/draft/discard`, { method: "POST" });
-    toast("草稿已放弃，正式版本不受影响", "success");
+    toast(unpublished ? "未发布草稿已移除" : "草稿已放弃，正式版本不受影响", "success");
     await afterWrite(id);
   } catch (failure) {
     toast((failure as Error).message, "error");

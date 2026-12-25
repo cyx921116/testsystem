@@ -267,7 +267,7 @@ CREATE TABLE IF NOT EXISTS mes_upload_logs (
     FOREIGN KEY(report_id) REFERENCES reports(id) ON DELETE CASCADE
 );
 
--- 无线探针地址分配台账（probe_alloc 动作）：一台 SN 固定一个地址，随机去零分配时避开
+-- 无线探针地址分配台账（probe_alloc 动作）：一台 SN 固定一个地址，R 后 7 位批次+序列派生分配时避开其它 SN 已占用地址
 -- 其它机器已占用的地址，防止相邻工位的接收端/探针同址串扰。本机库各自记账，跨终端不共享。
 CREATE TABLE IF NOT EXISTS probe_addresses (
     sn TEXT PRIMARY KEY,
@@ -358,6 +358,7 @@ CREATE TABLE IF NOT EXISTS aging_channels (
     channel_no INTEGER NOT NULL,
     sn TEXT,
     comm_json TEXT NOT NULL DEFAULT '{}',
+    endpoint_json TEXT NOT NULL DEFAULT '{}',
     script_id INTEGER,
     script_name TEXT,
     script_version INTEGER,
@@ -908,6 +909,7 @@ class Database:
                 "script_name": "TEXT",
                 "script_version": "INTEGER",
                 "flow_json": "TEXT NOT NULL DEFAULT ''",
+                "endpoint_json": "TEXT NOT NULL DEFAULT '{}'",
             }.items():
                 if name not in channel_columns:
                     connection.execute(f"ALTER TABLE aging_channels ADD COLUMN {name} {definition}")

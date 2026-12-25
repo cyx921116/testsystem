@@ -7,13 +7,15 @@ import { computed } from "vue";
 import { useRouter } from "vue-router";
 import { protocolLabel } from "../lib/constants";
 import { commItems, commItemsFor, openCommItemCreator } from "../stores/commItems";
+import { hubMode } from "../stores/hubMode";
 import { hasFeature } from "../stores/session";
 
 const props = defineProps<{ protocol: string; comm?: string }>();
 const emit = defineEmits<{ change: [comm: string] }>();
 
 /** 能否修改通讯配置：没有“通讯配置”功能的账号只看得见摘要，不显示跳转与新建。 */
-const canConfigure = computed(() => hasFeature("protocols"));
+const canConfigure = computed(() =>
+  hubMode.enabled ? !hubMode.cloud && hasFeature("scripts") : hasFeature("protocols"));
 
 const router = useRouter();
 
@@ -32,10 +34,18 @@ function onChange(event: Event) {
 
 /** 跳到通讯配置页修改参数；流程有未保存修改时由流程编排页的路由守卫统一确认。 */
 function openConfig() {
+  if (hubMode.enabled) {
+    router.push({ path: "/comm-items" });
+    return;
+  }
   router.push({ path: "/protocols", query: { name: props.comm || props.protocol } });
 }
 
 function createItem() {
+  if (hubMode.enabled) {
+    router.push({ path: "/comm-items" });
+    return;
+  }
   openCommItemCreator({ protocol: props.protocol, onCreated: (item) => emit("change", item.name) });
 }
 </script>
@@ -49,15 +59,18 @@ function createItem() {
         <option v-for="item in custom" :key="item.name" :value="item.name">{{ item.label }}（{{ item.name }}）</option>
         <option v-if="missing" :value="comm">{{ comm }}（已不存在）</option>
       </select>
-      <small class="pilot-field-hint">同一种协议可以建多个通讯项（如两个串口），这里决定本测试项实际连哪一个。</small>
+      <small class="pilot-field-hint">{{ hubMode.enabled ? "连接参数与信号点表在各终端「通讯配置」里填；这里选定流程引用的通讯项名字与协议。" : "同一种协议可以建多个通讯项（如两个串口），这里决定本测试项实际连哪一个。" }}</small>
     </label>
     <div v-if="shown" class="comm-summary">
-      <span><b>连接</b>{{ shown.summary.connection }}</span>
-      <span v-if="shown.summary.send"><b>下发</b>{{ shown.summary.send }}</span>
-      <span v-if="shown.summary.receive"><b>响应</b>{{ shown.summary.receive }}</span>
+      <span><b>连接</b>{{ shown.summary?.connection || `${protocolLabel(shown.protocol)} · 参数在终端设置` }}</span>
+      <span v-if="shown.summary?.send"><b>下发</b>{{ shown.summary.send }}</span>
+      <span v-if="shown.summary?.receive"><b>响应</b>{{ shown.summary.receive }}</span>
     </div>
     <p v-if="missing" class="comm-missing">通讯项 {{ comm }} 已不存在，请重新选择；保存流程时会提示校验失败。</p>
-    <div v-if="canConfigure" class="comm-links">
+    <div v-if="canConfigure && hubMode.enabled" class="comm-links">
+      <button type="button" class="text-button" @click="createItem">到「通讯项目录」新建 / 管理通讯项</button>
+    </div>
+    <div v-else-if="canConfigure" class="comm-links">
       <button type="button" class="text-button" @click="openConfig">修改通讯配置</button>
       <button type="button" class="text-button" @click="createItem">+ 新建通讯项（{{ protocolLabel(protocol) }}）</button>
     </div>

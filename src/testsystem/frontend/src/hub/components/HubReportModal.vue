@@ -35,6 +35,14 @@ const error = ref("");
 const missing = ref(false);
 const busy = ref("");
 
+function printLine(entry: unknown): string {
+  if (entry && typeof entry === "object") {
+    const e = entry as { label?: unknown; value?: unknown };
+    return `${String(e.label ?? "实测")}：${String(e.value ?? "")}`;
+  }
+  return String(entry ?? "");
+}
+
 async function load() {
   if (!props.reportNo) return;
   loading.value = true;
@@ -162,6 +170,7 @@ function repair() {
                 <td>
                   <span class="sn-primary">{{ item.name }}</span>
                   <span v-if="item.message" class="sn-secondary">{{ item.message }}</span>
+                  <div v-for="(p, pi) in item.prints || []" :key="`p-${index}-${pi}`" class="sn-secondary">{{ printLine(p) }}</div>
                   <details v-if="item.assertions?.length">
                     <summary class="text-button">断言明细</summary>
                     <pre class="assertion-detail">{{ JSON.stringify(item.assertions, null, 2) }}</pre>

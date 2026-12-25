@@ -13,6 +13,7 @@ import type { FrameSpec, ParseSpec } from "../lib/types";
 import { loadCarveraFileOptions } from "../stores/carveraFiles";
 import { openLocalFilePicker } from "../stores/modals";
 import { data } from "../stores/data";
+import { hubMode } from "../stores/hubMode";
 import DecimalListInput from "./DecimalListInput.vue";
 import AssertionFields from "./AssertionFields.vue";
 import CodecFields from "./CodecFields.vue";
@@ -21,7 +22,7 @@ import JsonField from "./JsonField.vue";
 import ParseFieldsEditor from "./ParseFieldsEditor.vue";
 import SignalSelector from "./SignalSelector.vue";
 import VariablePicker from "./VariablePicker.vue";
-import { createAction } from "./model";
+import { createAction, defaultExecuteParams } from "./model";
 import type { Action, Assertion } from "./types";
 import { actionLabels } from "./types";
 
@@ -231,15 +232,23 @@ function updateSerialPort(event: Event) {
 }
 
 function updateParam(key: string, value: unknown) {
-  update({ params: { ...params.value, [key]: value } });
+  update({ params: { ...defaultExecuteParams(operation.value, props.protocol), ...params.value, [key]: value } });
 }
+
+/** Carvera execute 兜底参数键：凡 action.params 里存在但预设表单未列出的键，一律照常显示可编辑，绝不隐藏。 */
+const extraCarveraParamKeys = computed<string[]>(() => {
+  const specKeys = new Set((carveraParamSpecs[operation.value] || []).map((spec) => spec.key));
+  if (operation.value === "list_files") specKeys.add("detailed");
+  return Object.keys(params.value || {}).filter((key) => !specKeys.has(key));
+});
 
 function onTypeChange(event: Event) {
   emit("change", createAction((event.target as HTMLSelectElement).value, props.protocol));
 }
 
 function onOperationChange(event: Event) {
-  update({ operation: (event.target as HTMLSelectElement).value, params: {} });
+  const nextOp = (event.target as HTMLSelectElement).value;
+  update({ operation: nextOp, params: defaultExecuteParams(nextOp, props.protocol) });
 }
 
 function inputValue(event: Event): string {
@@ -298,6 +307,7 @@ const inputModeHint = computed(() => {
   const choice = "「是」记 1、「否」记 0，后面的断言照常判断这个变量。";
   if (mode === "yes_no") return `弹窗显示「是 / 否」两个按钮：${choice}最小值 / 最大值需包含 0 和 1。`;
   if (mode === "number") return "弹窗显示数值输入框，员工填数提交（即使范围是 0~1）。";
+  if (mode === "text") return "弹窗显示文本输入框：可填字母与数字（如探针激光刻字编号），以文本形式保存并写入报告。";
   return resolveInputMode(props.action) === "yes_no"
     ? `按当前设置，运行时显示「是 / 否」按钮（范围 0~1、未填单位、提示以问号结尾）：${choice}`
     : "按当前设置，运行时显示数值输入框。允许范围是 0~1、没填单位且提示文字以问号结尾时，会自动改成「是 / 否」按钮（是=1、否=0）。";
@@ -468,7 +478,7 @@ function openPicker(spec: CarveraParamSpec) {
     <template v-if="protocol === 'carvera'">
       <template v-for="spec in carveraParamSpecs[operation] || []" :key="spec.key">
         <label v-if="spec.number" class="pilot-field">
-          <span>{{ spec.label }}</span>
+          <span>{{ spec.label }}<b v-if="spec.required" class="req-star"> *</b></span>
           <input type="number" step="any" :value="String(params[spec.key] ?? '')" @input="updateParam(spec.key, numberOrEmpty($event))">
         </label>
         <label v-else-if="spec.bool" class="pilot-field">
@@ -485,7 +495,7 @@ function openPicker(spec: CarveraParamSpec) {
         </label>
         <label v-else class="pilot-field">
           <span>{{ spec.label }}</span>
-          <span v-if="spec.localPicker" class="local-pick-wrap">
+          <span v-if="spec.localPicker && !hubMode.enabled" class="local-pick-wrap">
             <input :value="String(params[spec.key] ?? '')" @input="updateParam(spec.key, inputValue($event))">
             <button type="button" class="pilot-secondary-button local-pick-btn" @click="openPicker(spec)">浏览…</button>
           </span>
@@ -496,8 +506,17 @@ function openPicker(spec: CarveraParamSpec) {
             @focus="spec.picker && loadCarveraFileOptions(spec.picker, inputValue($event))"
             @input="updateParam(spec.key, inputValue($event))"
           >
+          <small v-if="spec.localPicker && hubMode.enabled" class="pilot-field-hint">填各终端电脑上的文件路径（流程在终端本机执行，不在 Hub 服务器上读取）。</small>
         </label>
       </template>
+      <label v-for="key in extraCarveraParamKeys" :key="`extra-${key}`" class="pilot-field">
+        <span>{{ key }}（参数）</span>
+        <select v-if="typeof params[key] === 'boolean'" :value="params[key] ? '1' : '0'" @change="updateParam(key, inputValue($event) === '1')">
+          <option value="1">是</option><option value="0">否</option>
+        </select>
+        <input v-else-if="typeof params[key] === 'number'" type="number" step="any" :value="String(params[key])" @input="updateParam(key, numberOrEmpty($event))">
+        <input v-else :value="String(params[key] ?? '')" @input="updateParam(key, inputValue($event))">
+      </label>
       <label v-if="operation === 'list_files'" class="pilot-field">
         <span>详细列表</span>
         <select :value="String(params.detailed === false ? 0 : 1)" @change="updateParam('detailed', inputValue($event) === '1')">
@@ -632,6 +651,10 @@ function openPicker(spec: CarveraParamSpec) {
       <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工点「确认继续」才执行后面的动作；弹窗里也可以直接终止测试。文字里可以写 ${变量名}，弹窗显示当时的值（如“电压 ${voltage} V，请对照仪表确认”）。</small>
     </label>
     <label class="pilot-field">
+      <span>折叠详细说明（可选，弹窗默认收起）</span>
+      <textarea rows="2" :value="String(action.detail ?? '')" placeholder="原长解释/注意事项写这里，弹窗里默认折叠，员工点开「查看详细说明」才显示" @input="update({ detail: inputValue($event) || undefined })" />
+    </label>
+    <label class="pilot-field">
       <span>超时 ms（可选）</span>
       <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
       <small class="pilot-field-hint">配置后员工超时未确认，本测试项按失败处理；等待时间不计入测试项自身的超时限制。</small>
@@ -648,11 +671,16 @@ function openPicker(spec: CarveraParamSpec) {
       <small class="pilot-field-hint">运行到这一步时执行台弹窗并暂停，员工填数提交后才继续；文字里可以写 ${变量名} 显示当时的值。</small>
     </label>
     <label class="pilot-field">
+      <span>折叠详细说明（可选，弹窗默认收起）</span>
+      <textarea rows="2" :value="String(action.detail ?? '')" placeholder="原长解释/填写说明写这里，弹窗里默认折叠，员工点开「查看详细说明」才显示" @input="update({ detail: inputValue($event) || undefined })" />
+    </label>
+    <label class="pilot-field">
       <span>弹窗形式</span>
       <select :value="String(action.input_mode || 'auto')" @change="setInputMode($event)">
         <option value="auto">自动判断</option>
         <option value="yes_no">是 / 否 按钮</option>
         <option value="number">数值输入框</option>
+        <option value="text">文本输入框（支持字母数字编号）</option>
       </select>
       <small class="pilot-field-hint">{{ inputModeHint }}</small>
     </label>
@@ -732,17 +760,17 @@ function openPicker(spec: CarveraParamSpec) {
       <span class="pilot-token-wrap">
         <input
           list="pilot-firmware-options"
-          :placeholder="firmware.length ? '选择或输入固件名称' : '固件仓为空，请先在“固件烧录”页面登记'"
+          :placeholder="firmware.length ? '选择或输入固件名称' : (hubMode.enabled ? '固件仓库为空，请先在「固件仓库」上传并释放' : '固件仓为空，请先在“固件烧录”页面登记')"
           :value="String(action.firmware ?? '')"
           @input="update({ firmware: inputValue($event) })"
         >
         <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ firmware: token })" />
       </span>
       <datalist id="pilot-firmware-options">
-        <option v-for="item in firmware" :key="item.id" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 当前版本</option>
+        <option v-for="item in firmware.filter((entry) => entry.active)" :key="item.id" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 当前版本</option>
         <option v-for="item in firmware.filter((entry) => !entry.active)" :key="item.id" :value="`${item.name}@${item.version}`">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 钉住此历史版本</option>
       </datalist>
-      <small class="pilot-field-hint">裸固件名 = 一直烧当前版本（登记新版本自动跟上）；要锁死某版就选「钉住此历史版本」（存成 名称@版本）。候选来自“固件烧录”页的固件仓；也可填 ${变量} 在运行时解析。</small>
+      <small class="pilot-field-hint">裸固件名 = 一直烧当前版本（登记新版本自动跟上）；要锁死某版就选「钉住此历史版本」（存成 名称@版本）。候选来自{{ hubMode.enabled ? "控制台「固件仓库」" : "“固件烧录”页的固件仓" }}；也可填 ${变量} 在运行时解析。</small>
     </label>
     <label class="pilot-field">
       <span>烧录通道（可选）</span>
@@ -753,7 +781,7 @@ function openPicker(spec: CarveraParamSpec) {
         </option>
       </select>
       <small class="pilot-field-hint">
-        {{ flashProfiles.length ? "通道在固件烧录页维护（烧录方式与器件参数，不含串口）；不选走默认通道。" : "尚无烧录通道：到固件烧录页新增，或留空用默认配置。" }}
+        {{ flashProfiles.length ? "通道在固件烧录页维护（烧录方式与器件参数，不含串口）；不选走默认通道。" : (hubMode.enabled ? "烧录通道是各终端本机的设置：控制台上不选，各终端执行时用自己配置的默认通道。" : "尚无烧录通道：到固件烧录页新增，或留空用默认配置。") }}
       </small>
     </label>
     <label class="pilot-field">

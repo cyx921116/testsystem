@@ -11,6 +11,7 @@
 流程取自“流程编排”里保存的流程：v1 步骤流程，或主流程里只有测试节点的 v2 流程。
 建任务时固化一份任务级默认流程；每个通道还可以单独另选流程（设置时同样固化快照，
 之后改/停用/删除那个流程都不影响已设置的通道），不另选的就跟随任务默认流程。
+通道也可以只选自己的物理连接方式（USB 直连 / 串口 COM / IP），共用任务默认流程不变。
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from typing import Any
 from .aging_worker import MSG_CYCLE, MSG_CYCLE_START, MSG_STEP, STOP_OPERATOR_LABELS, channel_worker_main
 from .comm_resources import RESOURCES, resource_key, resource_label
 from .database import DEFAULT_SETTINGS, Database
+from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
 from .protocols import protocol_type_info
 from .utils import json_dumps, local_time_text, log_exception, new_id, regex_within_limit, utc_now, utc_time_before_days
 
@@ -62,6 +64,13 @@ DEFAULT_JOB_CONFIG: dict[str, Any] = {
 }
 #: 流程快照里每个测试项保留的字段
 STEP_FIELDS = ("id", "name", "protocol", "comm", "timeout_ms", "retries", "on_fail", "actions")
+#: 通道级连接方式：USB 直连（WinUSB）、串口（COM）、IP（TCP）；空 = 跟随流程自带/通讯项映射
+ENDPOINT_MODES = {"usb", "serial", "tcp"}
+#: 非 Carvera 流程里允许按通道切换串口 / IP 的通用通讯协议
+GENERIC_ENDPOINT_PROTOCOLS = {"serial", "tcp", "wifi"}
+#: 通道端点覆盖在子进程 comm_items 里使用的内部键（同一通道的所有目标引用共用一条连接）
+CHANNEL_ENDPOINT_KEY = "__channel_endpoint__"
+ENDPOINT_MODE_LABELS = {"usb": "USB 直连", "serial": "串口", "tcp": "IP"}
 #: 接口返回的通道字段（数据库列）
 CHANNEL_COLUMNS = (
     "channel_no", "sn", "status", "pid", "cycle_count", "pass_count", "fail_count", "first_fail_at",
@@ -730,14 +739,96 @@ class AgingManager:
             return flow["steps"], flow.get("variables") or {}
         return json.loads(job["steps_json"]), json.loads(job["variables_json"] or "{}")
 
+    @staticmethod
+    def _endpoint_target_refs(steps: list[dict[str, Any]], mode: str) -> list[str]:
+        """通道连接方式作用到流程里的哪些通讯引用：优先 Carvera 通讯项，否则通用串口/TCP 通讯项。"""
+        refs = referenced_comms(steps)
+        carvera_refs = [name for name, protocol in refs.items() if protocol == "carvera"]
+        if carvera_refs:
+            return carvera_refs
+        if mode == "usb":
+            raise AgingError("USB 直连（WinUSB）仅支持 Carvera/Makera 协议流程；当前流程请选择串口或 IP")
+        generic_refs = [name for name, protocol in refs.items() if protocol in GENERIC_ENDPOINT_PROTOCOLS]
+        if not generic_refs:
+            raise AgingError("当前流程没有可切换连接方式的通讯项（支持 Carvera 设备、串口或 TCP 流程）")
+        return generic_refs
+
+    def _base_comm_config(self, reference: str) -> dict[str, Any]:
+        row = self.db.one("SELECT config_json FROM protocol_configs WHERE name = ?", (reference,))
+        return json.loads(row["config_json"]) if row else {}
+
+    def _endpoint_item(
+        self, endpoint: dict[str, Any], reference: str, ref_protocol: str, sn: str,
+    ) -> tuple[str, dict[str, Any], str]:
+        """把通道端点配置转成 (实际协议类型, 通讯配置, 显示名)，保留流程通讯项的非连接参数与编解码设置。"""
+        mode = endpoint["mode"]
+        base = {**DEFAULT_PROTOCOL_CONFIGS.get(ref_protocol, {}), **self._base_comm_config(reference)}
+        if ref_protocol == "carvera":
+            config = dict(base)
+            config["transport"] = mode
+            if mode == "serial":
+                config["port"] = endpoint["port"]
+                if endpoint.get("baudrate") is not None:
+                    config["baudrate"] = endpoint["baudrate"]
+                address = f"{config['port']} @ {config.get('baudrate', 115200)}"
+            elif mode == "tcp":
+                config["host"] = endpoint["host"]
+                config["tcp_port"] = endpoint["tcp_port"]
+                address = f"{config['host']}:{config['tcp_port']}"
+            else:
+                if endpoint.get("usb_serial"):
+                    config["usb_serial"] = endpoint["usb_serial"]
+                else:
+                    config.pop("usb_serial", None)
+                address = f"序列号 {config['usb_serial']}" if config.get("usb_serial") else "默认第一台（多台同型号需填序列号）"
+            if sn:
+                # 复用驱动已有的 expected_sn 开机核验，防止 COM/IP 换绑后把 A 机结果记到 B 机名下
+                config["expected_sn"] = sn
+            return "carvera", config, f"{ENDPOINT_MODE_LABELS[mode]} {address}"
+
+        target_protocol = "serial" if mode == "serial" else "tcp"
+        defaults = DEFAULT_PROTOCOL_CONFIGS[target_protocol]
+        config = {key: copy.deepcopy(value) for key, value in base.items() if key in defaults}
+        config = {**defaults, **config}
+        if mode == "serial":
+            config["port"] = endpoint["port"]
+            if endpoint.get("baudrate") is not None:
+                config["baudrate"] = endpoint["baudrate"]
+            address = f"{config['port']} @ {config.get('baudrate', 115200)}"
+        else:
+            config["host"] = endpoint["host"]
+            config["port"] = endpoint["tcp_port"]
+            address = f"{config['host']}:{config['port']}"
+        return target_protocol, config, f"{ENDPOINT_MODE_LABELS[mode]} {address}"
+
     def _channel_steps(self, job: sqlite3.Row, channel: sqlite3.Row) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-        """按通道的通讯项映射换掉测试项里的通讯项，并快照实际用到的通讯项配置（给子进程）。"""
+        """按通道连接方式 / 通讯项映射替换测试项通讯项，并快照实际通讯配置（给子进程）。
+
+        通道选了连接方式（USB/串口/IP）时，它优先于通讯项映射作用到目标通讯引用上；
+        流程里其余通讯引用（如额外的串口仪表）仍按原通讯项映射处理。通道默认流程本身不变。
+        """
         mapping = json.loads(channel["comm_json"] or "{}")
+        endpoint = self._row_endpoint(channel)
         steps, _variables = self._channel_flow(job, channel)
+        endpoint_mode = str(endpoint.get("mode") or "")
+        target_refs = set(self._endpoint_target_refs(steps, endpoint_mode)) if endpoint_mode else set()
+        refs = referenced_comms(steps)
+        endpoint_item: tuple[str, dict[str, Any], str] | None = None
+        if target_refs:
+            first_ref = next(ref for ref in refs if ref in target_refs)
+            endpoint_item = self._endpoint_item(endpoint, first_ref, refs[first_ref], str(channel["sn"] or ""))
+
         comm_items: dict[str, dict[str, Any]] = {}
         resolved: list[dict[str, Any]] = []
         for step in steps:
             reference = str(step.get("comm") or step["protocol"])
+            if reference in target_refs and endpoint_item is not None:
+                target_protocol, target_config, target_label = endpoint_item
+                comm_items[CHANNEL_ENDPOINT_KEY] = {
+                    "protocol": target_protocol, "config": copy.deepcopy(target_config), "label": target_label,
+                }
+                resolved.append({**step, "comm": CHANNEL_ENDPOINT_KEY, "protocol": target_protocol})
+                continue
             actual = mapping.get(reference, reference)
             row = self.db.one("SELECT label, protocol, config_json FROM protocol_configs WHERE name = ?", (actual,))
             if row is None:
@@ -751,6 +842,11 @@ class AgingManager:
                 }
             resolved.append({**step, "comm": actual})
         return resolved, comm_items
+
+    @staticmethod
+    def _row_endpoint(channel: sqlite3.Row) -> dict[str, Any]:
+        keys = channel.keys()
+        return json.loads(channel["endpoint_json"] or "{}") if "endpoint_json" in keys else {}
 
     def _flow_comms(self, catalog: dict[str, dict[str, str]], steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """一份流程用到的通讯项，以及同类型下可替换成的通讯项（流程卡片上的通讯项下拉数据）。"""
@@ -769,6 +865,7 @@ class AgingManager:
         """通道行 → 接口返回：解析 JSON 列、补上监控变量平均值，叠加运行中进程的实时状态。"""
         data = {key: row[key] for key in CHANNEL_COLUMNS}
         data["comm"] = json.loads(row["comm_json"] or "{}")
+        data["endpoint"] = self._row_endpoint(row)
         data["values"] = json.loads(row["last_values_json"] or "{}")
         data["stats"] = {
             name: {
@@ -989,6 +1086,64 @@ class AgingManager:
             (json_dumps(cleaned), job_id, channel["channel_no"]),
         ):
             raise AgingError("通道正在运行，请先停止", 409)
+        return self.get_job(job_id)
+
+    def _clean_endpoint(
+        self, job: sqlite3.Row, channel: sqlite3.Row, endpoint: dict[str, Any],
+    ) -> dict[str, Any]:
+        """校验并规范化通道连接方式：mode 为空表示清除，回到流程自带 / 通讯项映射。"""
+        if not isinstance(endpoint, dict):
+            raise AgingError("连接方式参数格式不正确")
+        mode = str(endpoint.get("mode") or "").strip()
+        if not mode:
+            return {}
+        if mode not in ENDPOINT_MODES:
+            raise AgingError("连接方式只能是 USB 直连（usb）、串口（serial）或 IP（tcp）")
+        steps, _variables = self._channel_flow(job, channel)
+        target_refs = self._endpoint_target_refs(steps, mode)
+        base = self._base_comm_config(target_refs[0])
+        if mode == "serial":
+            port = str(endpoint.get("port") or "").strip()
+            if not port:
+                raise AgingError("选择串口时必须填写或选择串口号（如 COM5）")
+            cleaned: dict[str, Any] = {"mode": mode, "port": port}
+            baudrate = endpoint.get("baudrate")
+            if baudrate is not None and baudrate != "":
+                if isinstance(baudrate, bool) or not isinstance(baudrate, int) or not 1200 <= baudrate <= 4000000:
+                    raise AgingError("波特率须为 1200~4000000 的整数")
+                cleaned["baudrate"] = baudrate
+            return cleaned
+        if mode == "tcp":
+            host = str(endpoint.get("host") or "").strip()
+            if not host or any(char.isspace() for char in host):
+                raise AgingError("选择 IP 时必须填写设备 IP 地址或主机名（不能包含空格）")
+            candidate_port = base.get("tcp_port", base.get("port"))
+            default_port = candidate_port if isinstance(candidate_port, int) and not isinstance(candidate_port, bool) else 2222
+            tcp_port = endpoint.get("tcp_port")
+            if tcp_port is None or tcp_port == "":
+                tcp_port = default_port
+            if isinstance(tcp_port, bool) or not isinstance(tcp_port, int) or not 1 <= tcp_port <= 65535:
+                raise AgingError("TCP 端口须为 1~65535 的整数")
+            return {"mode": mode, "host": host, "tcp_port": tcp_port}
+        usb_serial = str(endpoint.get("usb_serial") or "").strip()
+        cleaned = {"mode": mode}
+        if usb_serial:
+            cleaned["usb_serial"] = usb_serial
+        return cleaned
+
+    def set_endpoint(self, job_id: str, channel_no: int, endpoint: dict[str, Any]) -> dict[str, Any]:
+        """设置通道连接方式（USB 直连 / 串口 / IP）；所有通道仍可共用任务的默认流程快照。"""
+        job = self._job_row(job_id)
+        channel = self._ensure_idle(job_id, channel_no)
+        cleaned = self._clean_endpoint(job, channel, endpoint)
+        with self.db.transaction() as connection:
+            changed = connection.execute(
+                "UPDATE aging_channels SET endpoint_json = ? WHERE job_id = ? AND channel_no = ? AND status != 'RUNNING'",
+                (json_dumps(cleaned), job_id, channel_no),
+            ).rowcount
+            if not changed:
+                raise AgingError("通道正在运行，请先停止", 409)
+            self._sync_state(connection, [job_id])
         return self.get_job(job_id)
 
     def set_script(self, job_id: str, channel_no: int, script_id: int | None) -> dict[str, Any]:

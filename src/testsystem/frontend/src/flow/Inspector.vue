@@ -3,7 +3,7 @@
 import { computed, ref, watch } from "vue";
 import { protocolLabels, protocolTypes } from "../lib/constants";
 import { actionLabels, nodeLabels } from "./types";
-import type { FlowDefinition, FlowNode, NodeType, Path } from "./types";
+import type { Action, FlowDefinition, FlowNode, NodeType, Path } from "./types";
 import { clone, createAction, createId, createNode, setAt } from "./model";
 import ActionFields from "./ActionFields.vue";
 import AssertionFields from "./AssertionFields.vue";
@@ -100,7 +100,61 @@ const actionCount = computed(() => (props.node.actions || []).length);
 
 watch(() => props.path.join("."), () => {
   activeAction.value = null;
+  activeCleanup.value = null;
 });
+
+// 收尾清理动作：禁放交互弹窗（清理在中止/终止/重测/失败时自动执行，弹窗会卡住收尾）
+const activeCleanup = ref<number | null>(null);
+const cleanupActionLabels = Object.fromEntries(
+  Object.entries(actionLabels).filter(([key]) => !["confirm", "input", "camera_view", "flash", "ble_provision"].includes(key)),
+);
+
+function cleanupActions(node: FlowNode): Action[] {
+  return node.cleanup_actions || [];
+}
+
+function insertCleanupAt(index: number, type: string) {
+  const list = [...cleanupActions(props.node)];
+  list.splice(index, 0, createAction(type, props.node.protocol));
+  update({ cleanup_actions: list });
+  activeCleanup.value = index;
+}
+
+function removeCleanupAt(index: number) {
+  const list = cleanupActions(props.node).slice();
+  list.splice(index, 1);
+  update({ cleanup_actions: list });
+  if (activeCleanup.value !== null && activeCleanup.value >= index) {
+    activeCleanup.value = activeCleanup.value > 0 ? activeCleanup.value - 1 : null;
+  }
+}
+
+function moveCleanup(index: number, direction: -1 | 1) {
+  const list = cleanupActions(props.node).slice();
+  const target = index + direction;
+  if (target < 0 || target >= list.length) return;
+  [list[index], list[target]] = [list[target], list[index]];
+  update({ cleanup_actions: list });
+  activeCleanup.value = target;
+}
+
+function duplicateCleanupAt(index: number) {
+  const list = cleanupActions(props.node).slice();
+  const source = list[index];
+  if (!source) return;
+  list.splice(index + 1, 0, clone(source));
+  update({ cleanup_actions: list });
+  activeCleanup.value = index + 1;
+}
+
+function toggleCleanupDisabled(index: number) {
+  const list = cleanupActions(props.node).slice();
+  const item = clone(list[index]);
+  if (item.disabled === true) delete item.disabled;
+  else item.disabled = true;
+  list[index] = item;
+  update({ cleanup_actions: list });
+}
 watch(actionCount, (count) => {
   if (activeAction.value !== null && activeAction.value >= count) activeAction.value = null;
 });
@@ -264,6 +318,37 @@ function onProtocolChange(event: Event) {
           <TypeAdder :options="actionLabels" label="＋ 添加动作" @add="(type) => insertActionAt((node.actions || []).length, type)" />
         </div>
         <p class="pilot-inspector-note">先采集数据，再添加断言。动作结果用变量连接，无需手工编写编码或执行代码。</p>
+      </div>
+
+      <div class="pilot-inspector-section">
+        <div class="pilot-section-title"><strong>收尾清理动作</strong><span>通过/失败/重测/终止都会执行</span></div>
+        <p class="pilot-inspector-note">
+          每次尝试结束（含终止测试、调试中止、点重测、断言失败与超时）都会自动执行这里的动作，如关探针激光 M832、停止无线激光补发 M494.2。
+          清理期间忽略中止标记、单条最长 10 秒且单条失败不影响后续清理；不支持交互弹窗动作。
+        </p>
+        <div v-if="!(node.cleanup_actions || []).length" class="pilot-action-empty">未配置收尾清理动作（按需添加关灯/停补发指令）。</div>
+        <template v-for="(action, index) in cleanupActions(node)" :key="`cleanup-${index}`">
+          <div class="pilot-action-editor" :class="{ expanded: activeCleanup === index, masked: action.disabled === true }">
+            <div class="pilot-action-toolbar" @click="activeCleanup = activeCleanup === index ? null : index">
+              <span class="pilot-action-summary">
+                <i>{{ index + 1 }}</i>
+                <strong>{{ actionTitle(action) }}</strong>
+                <small>{{ actionSummary(action) }}</small>
+              </span>
+              <div @click.stop>
+                <button type="button" title="屏蔽/恢复" @click="toggleCleanupDisabled(index)">⊘</button>
+                <button type="button" title="上移" :disabled="index === 0" @click="moveCleanup(index, -1)">↑</button>
+                <button type="button" title="下移" :disabled="index === cleanupActions(node).length - 1" @click="moveCleanup(index, 1)">↓</button>
+                <button type="button" title="复制" @click="duplicateCleanupAt(index)">⧉</button>
+                <button type="button" title="删除" @click="removeCleanupAt(index)">×</button>
+              </div>
+            </div>
+            <ActionFields v-if="activeCleanup === index" :action="action" :protocol="node.protocol" :comm="node.comm" :simple="simple" @change="(updated) => { const list = cleanupActions(node).slice(); list[index] = updated; update({ cleanup_actions: list }); }" />
+          </div>
+        </template>
+        <div class="pilot-action-insert end">
+          <TypeAdder :options="cleanupActionLabels" label="＋ 添加收尾清理动作" @add="(type) => insertCleanupAt(cleanupActions(node).length, type)" />
+        </div>
       </div>
     </template>
 

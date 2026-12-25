@@ -15,7 +15,7 @@ import { api } from "../lib/api";
 import { agingBadgeClass, agingJobStatusLabels } from "../lib/constants";
 import { formatTime, formatUptime } from "../lib/format";
 import { playAlarm, playTick } from "../lib/sound";
-import type { AgingChannel, AgingJob, AgingJobSummary, ScriptInfo } from "../lib/types";
+import type { AgingChannel, AgingChannelEndpoint, AgingJob, AgingJobSummary, ScriptInfo } from "../lib/types";
 import { confirmDialog } from "../stores/confirm";
 import { clearToastKey, toast, toastOnce } from "../stores/toast";
 
@@ -31,6 +31,7 @@ const scanInput = ref<HTMLInputElement | null>(null);
 const adding = ref(false);
 const addCount = ref(1);
 const scripts = ref<ScriptInfo[]>([]);
+const serialPorts = ref<{ device: string; description: string; hwid: string }[]>([]);
 /** 上次轮询时的通道状态：用来发现“刚刚失败 / 刚刚完成”的通道再提示 */
 let previous = new Map<number, AgingChannel>();
 let jobTimer: number | undefined;
@@ -188,6 +189,21 @@ function setComm(no: number, mapping: Record<string, string>) {
   void run(() => api(`/api/aging/jobs/${selectedId.value}/channels/${no}/comm`, { method: "PUT", body: { mapping } }));
 }
 
+function setEndpoint(no: number, endpoint: AgingChannelEndpoint) {
+  void run(
+    () => api(`/api/aging/jobs/${selectedId.value}/channels/${no}/endpoint`, { method: "PUT", body: endpoint }),
+    endpoint.mode ? `通道 ${no} 连接方式已保存` : `通道 ${no} 已恢复跟随流程自带通讯`,
+  );
+}
+
+async function loadSerialPorts() {
+  try {
+    serialPorts.value = await api<{ device: string; description: string; hwid: string }[]>("/api/serial-ports");
+  } catch {
+    serialPorts.value = [];
+  }
+}
+
 function setScript(no: number, scriptId: number | null) {
   void run(
     () => api(`/api/aging/jobs/${selectedId.value}/channels/${no}/script`, { method: "PUT", body: { script_id: scriptId } }),
@@ -304,6 +320,7 @@ async function onJobSaved(saved: AgingJob) {
 
 onMounted(() => {
   void loadJobs();
+  void loadSerialPorts();
   jobTimer = window.setInterval(() => void refreshJob(), 2000);
   listTimer = window.setInterval(() => void loadJobs(), 8000);
 });
@@ -407,6 +424,8 @@ onUnmounted(() => {
               @detail="detailNo = channel.channel_no"
               @flow="setScript(channel.channel_no, $event)"
               @comm="setComm(channel.channel_no, $event)"
+              @endpoint="setEndpoint(channel.channel_no, $event)"
+              @refresh-ports="loadSerialPorts"
               @sn="bindSn(channel.channel_no, $event)"
             />
           </div>
@@ -414,6 +433,9 @@ onUnmounted(() => {
       </section>
     </div>
 
+    <datalist id="aging-serial-port-options">
+      <option v-for="item in serialPorts" :key="item.device" :value="item.device">{{ item.description }}</option>
+    </datalist>
     <AgingJobModal :open="jobModalOpen" :job="editing ? job : null" @close="jobModalOpen = false" @saved="onJobSaved" />
     <AgingChannelModal v-if="job && detailChannel" :channel="detailChannel" :job="job" @close="detailNo = null" />
   </div>

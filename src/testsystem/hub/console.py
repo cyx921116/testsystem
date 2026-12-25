@@ -28,8 +28,10 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from ..compiler import ID_PATTERN, STATION_CODE_PATTERN, ScriptValidationError, compile_script
+from ..data_codec import DataCodecError, build_frame
 from ..flow_table import FlowTableError, export_workbook, import_table, template_workbook
 from ..protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
+from ..protocols import protocol_type_info
 from ..utils import _utc_text, attachment_headers, json_dumps, new_id, utc_now
 from .config import utc_offset_minutes
 from .context import HubContext
@@ -37,7 +39,7 @@ from .devices import SITE_WIDE
 from .firmware import firmware_resolver
 from .live import OFFLINE_AFTER_S
 from .master import _comm_items as flow_comm_items
-from .master import _validate_flow, entity_payload, flow_step_count
+from .master import _validate_flow, entity_payload, flow_step_count, next_flow_numeric_id
 from .stats_common import flow_names, note_data_changed
 from .storage import discard_artifact
 
@@ -284,6 +286,11 @@ def _resolver(ctx: HubContext, db: Any) -> Any:
     return _any_firmware if ctx.cloud else firmware_resolver(db, ctx.firmware)
 
 
+class CommFramePreviewPayload(BaseModel):
+    frame: dict[str, Any]
+    variables: dict[str, Any] = Field(default_factory=dict)
+
+
 def create_console_router(ctx: HubContext) -> APIRouter:
     """构建控制台路由（浏览器用户；写权限在中间件里按功能裁决）。"""
     router = APIRouter(prefix="/api", tags=["Hub 控制台"])
@@ -327,8 +334,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         uid = new_id("flow")
         now = utc_now()
         with db.transaction() as connection:
-            # 数字 id 只分配一次：从现有最大值往后排，删掉的流程占过的号不复用
-            flow_id = int(connection.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM flows").fetchone()[0])
+            # 数字 id 只分配一次：单调递增，删掉的流程占过的号不复用
+            flow_id = next_flow_numeric_id(connection)
             connection.execute(
                 "INSERT INTO flows(uid, id, name, product_model, station_code, version, enabled, definition_json, "
                 "content_hash, revision, step_count, updated_at, deleted_at) "
@@ -544,11 +551,18 @@ def create_console_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/scripts/{script_id}/draft/discard")
     def discard_draft(script_id: int) -> dict[str, Any]:
-        """放弃草稿：正式版本不受影响。还没发布过的流程放弃后只剩一个空壳。"""
+        """放弃草稿：已发布流程的正式版本不受影响；从没发布过的流程连同草稿行一起从流程库移除，不留空壳。"""
         require_writable(ctx)
         db = ctx.data_for("")
         row = _flow_row(db, script_id)
-        db.execute("DELETE FROM flow_drafts WHERE uid = ?", (str(row["uid"]),))
+        uid = str(row["uid"])
+        if int(row["version"]) == 0:
+            with db.transaction() as connection:
+                connection.execute("DELETE FROM flow_drafts WHERE uid = ?", (uid,))
+                connection.execute("DELETE FROM flows WHERE uid = ? AND version = 0", (uid,))
+            return {"ok": True, "deleted": True, "id": script_id, "name": row["name"],
+                    "message": f"未发布草稿「{row['name']}」已移除"}
+        db.execute("DELETE FROM flow_drafts WHERE uid = ?", (uid,))
         return {"ok": True, "flow": _detail(ctx, "", db, row)}
 
     def set_enabled(script_id: int, enabled: bool, request: Request) -> dict[str, Any]:
@@ -634,6 +648,15 @@ def create_console_router(ctx: HubContext) -> APIRouter:
                 entry["flows"].append(str(row["name"]))
         return usage
 
+    @router.post("/comm/frame-preview")
+    def preview_frame(payload: CommFramePreviewPayload) -> dict[str, Any]:
+        """结构化帧预览：与终端 /api/comm/frame-preview 同形，按字段表和示例变量试算、不落库。"""
+        try:
+            data = build_frame(payload.frame, payload.variables)
+        except (DataCodecError, TypeError, ValueError, KeyError) as exc:
+            return {"hex": "", "length": 0, "error": str(exc)}
+        return {"hex": data.hex(" ").upper(), "length": len(data), "error": ""}
+
     @router.get("/comm-items")
     def list_comm_items(site: str = Query(default="", max_length=64)) -> list[dict[str, Any]]:
         """通讯项目录（流程编辑器的下拉用）：内置协议项 + 目录里登记的自定义项 + 流程里引用过但没登记的通讯项。
@@ -665,6 +688,16 @@ def create_console_router(ctx: HubContext) -> APIRouter:
                     entry["sites"].append(code)
         for entry in items.values():
             entry["label"] = entry["label"] or entry["name"]
+            # 与终端 GET /api/comm-items 的 CommItem 结构对齐（summary / protocol_label / driver_available），
+            # 同时保留 Hub 目录页用的 managed / used_by / sites 字段；连接参数仍由终端本机维护
+            info = protocol_type_info(str(entry["protocol"])) or {}
+            entry["protocol_label"] = info.get("label") or str(entry["protocol"])
+            entry["driver_available"] = bool(info.get("driver_available", False))
+            entry["summary"] = {
+                "connection": f"{entry['protocol_label']} · 连接参数在各终端「通讯配置」中设置",
+                "send": "",
+                "receive": "",
+            }
         # 内置协议项按协议定义里的顺序排（与终端一致），其后是目录里登记的，最后是只在流程里出现过的
         return sorted(
             items.values(),

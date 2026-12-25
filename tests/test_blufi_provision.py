@@ -510,6 +510,20 @@ def run_provision(device: FakeBlufiDevice, **overrides) -> dict:
     return provision_wifi("TestWiFi-5G", "p@ss1234", link_factory=lambda: FakeGattLink(device), **defaults)
 
 
+def test_provision_wifi_by_address_keeps_reported_name(monkeypatch) -> None:
+    """已知 MAC 直连：不做二次蓝牙扫描，且把传入的已扫得广播名写入 session/result.device.name。"""
+    from testsystem import blufi as blufi_module
+
+    async def forbidden_scan(**kwargs):
+        raise AssertionError("device_address 直连不应再次扫描蓝牙")
+
+    monkeypatch.setattr(blufi_module, "scan_devices_async", forbidden_scan)
+    result = run_provision(FakeBlufiDevice(), device_name="MK_Makera-A1SATC-0100017")
+    assert result["ok"] is True
+    assert result["device"]["name"] == "MK_Makera-A1SATC-0100017"
+    assert result["device"]["address"] == "AA:BB:CC:DD:EE:FF"
+
+
 def test_provision_wifi_success_end_to_end() -> None:
     """端到端成功：协商→下发（密文到设备）→触发连接→轮询到 SUCCESS；设备侧密钥/数据一致。"""
     device = FakeBlufiDevice()
@@ -758,3 +772,37 @@ def test_executor_provision_hard_timeout(tmp_path, monkeypatch) -> None:
     assert "蓝牙配网失败" in str(exc.value)
     elapsed = time.monotonic() - started
     assert 4 <= elapsed < 5  # 4 秒总预算（4×1s）到点即返回，不等 5 秒的假任务跑完
+
+
+def test_executor_ble_provision_skips_real_radio_on_carvera_simulator(tmp_path, monkeypatch) -> None:
+    """carvera 仿真通讯下 ble_provision 直接模拟成功，不调用真实蓝牙扫描/配网函数（真机通讯仍走原路径）。"""
+    import json
+
+    database = Database(tmp_path / "blufi-sim-guard.db")
+    database.initialize()
+    row = database.one("SELECT config_json FROM protocol_configs WHERE name = 'carvera'")
+    cfg = json.loads(row["config_json"])
+    cfg["transport"] = "simulator"
+    database.execute("UPDATE protocol_configs SET config_json = ? WHERE name = 'carvera'", (json.dumps(cfg),))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("仿真通讯不应调用真实蓝牙配网")
+
+    monkeypatch.setattr(executor_module, "provision_wifi", forbidden)
+    ex = executor_module.TestExecutor(database)
+    action = {
+        "type": "ble_provision", "ssid": "MakerA_Test", "password": "12345678",
+        "device_name": "Makera-A1SATC-0100019", "save_as": "bt",
+    }
+    step = {"id": "mk4_bt_config", "protocol": "carvera", "comm": "carvera", "actions": [action]}
+    result = ex._execute_ble_provision(action, step, {"run_id": "r-sim", "device_name": ""}, budget_ms=60000)
+    assert result["ok"] is True and result["simulated"] is True
+    assert result["sta_conn"] == 0 and result["device"]["name"] == "MK_Makera-A1SATC-0100019"
+
+    # 真机 usb 通讯仍会走原配网函数（由它报错说明确实进入了真实路径）
+    cfg["transport"] = "usb"
+    database.execute("UPDATE protocol_configs SET config_json = ? WHERE name = 'carvera'", (json.dumps(cfg),))
+    monkeypatch.setattr(executor_module, "provision_wifi",
+                        lambda *a, **kw: {"ok": True, "message": "real-called", "sta_conn": 0, "device": {"name": "X"}})
+    real_result = ex._execute_ble_provision(action, step, {"run_id": "r-usb"}, budget_ms=60000)
+    assert real_result["message"] == "real-called" and not real_result.get("simulated")

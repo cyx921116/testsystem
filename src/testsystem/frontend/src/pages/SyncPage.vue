@@ -51,7 +51,12 @@ const connectionLabel = computed(() => {
   if (!value) return "读取中";
   if (!value.config.enabled) return "未启用";
   if (value.discovering) return "正在查找主服务端";
-  if (value.last_error) return "连接异常";
+  if (value.last_error) {
+    // 连不上才算「连接异常」；被主服务端拒绝是数据/配置问题，别让人去查网络
+    if (value.last_error_kind === "unreachable") return "连接异常";
+    if (value.last_error_kind === "rejected") return "同步被拒";
+    return "同步错误";
+  }
   if (value.last_success_at) return "已连接";
   return "等待首次同步";
 });
@@ -59,7 +64,8 @@ const connectionLabel = computed(() => {
 const connectionBadge = computed(() => {
   const label = connectionLabel.value;
   if (label === "已连接") return "badge-success";
-  if (label === "连接异常") return "badge-fail";
+  if (label === "连接异常" || label === "同步错误") return "badge-fail";
+  if (label === "同步被拒") return "badge-warning";
   return "badge-pending";
 });
 
@@ -83,6 +89,11 @@ const entityLabels: Record<string, string> = {
   station: "工站",
   firmware: "固件",
   repair: "维修登记",
+  run: "测试运行",
+  "report.state": "报告状态",
+  "flash.batch": "烧录记录",
+  "aging.batch": "老化轮次",
+  "scan.batch": "扫码预检",
 };
 
 /** 主数据版本卡片下面的一行：服务端还有更新的版本没拉到时提示一声 */
@@ -347,6 +358,26 @@ async function retryError(item: SyncError): Promise<void> {
   }
 }
 
+async function discardError(item: SyncError): Promise<void> {
+  const ok = await confirmDialog({
+    title: "放弃这条数据？",
+    message: `「${entityLabels[item.entity] || item.entity}」${item.entity_key} 将不再上传，运行数据一并清掉，之后无法恢复。`,
+    confirmLabel: "放弃",
+    danger: true,
+  });
+  if (!ok) return;
+  busy.value = `error-${item.id}`;
+  try {
+    await api(`/api/hub/errors/${item.id}/discard`, { method: "POST" });
+    toast("已放弃", "success");
+    await loadAll();
+  } catch (error) {
+    toast(error instanceof Error ? error.message : String(error), "error");
+  } finally {
+    busy.value = "";
+  }
+}
+
 function summaryText(payload: Record<string, unknown>): string {
   const name = payload.name ?? payload.code ?? payload.uid ?? "";
   const version = payload.version !== undefined ? `v${payload.version}` : "";
@@ -583,7 +614,12 @@ onBeforeUnmount(() => {
                   <td><code>{{ item.entity_key }}</code></td>
                   <td class="wrap">{{ item.message }}</td>
                   <td>{{ formatTime(item.created_at) }}</td>
-                  <td><button class="text-button" :disabled="busy !== ''" @click="retryError(item)">重试</button></td>
+                  <td>
+                    <span class="row-actions">
+                      <button class="text-button" :disabled="busy !== ''" @click="retryError(item)">重试</button>
+                      <button class="text-button danger" :disabled="busy !== ''" @click="discardError(item)">放弃</button>
+                    </span>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -619,5 +655,9 @@ onBeforeUnmount(() => {
 .empty-state {
   color: var(--muted);
   padding: 12px 0;
+}
+/* 窄屏：冲突 / 失败表格不再把列压成竖排，改在 table-wrap 里横向滚动 */
+.data-table {
+  min-width: 740px;
 }
 </style>

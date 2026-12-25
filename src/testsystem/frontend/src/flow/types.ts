@@ -43,6 +43,8 @@ export interface FlowNode {
   /** 人工弹窗显示的设备诊断参数 key（control:xxx / monitor:xxx / info:xxx）；不填 = 弹窗不显示设备诊断 */
   diagnostic_params?: string[];
   actions?: Action[];
+  /** 测试项收尾清理动作：每次尝试通过/失败/重测/终止/调试中止/超时退出前都执行（禁交互弹窗，逐条限时且异常隔离）。 */
+  cleanup_actions?: Action[];
   // condition 节点
   condition?: Assertion;
   then?: FlowNode[];
@@ -113,7 +115,7 @@ export const actionLabels: Record<string, string> = {
   set: "设置变量",
   calc: "计算表达式",
   extract: "文本提数",
-  probe_alloc: "探针地址分配（SN 去零防重复）",
+  probe_alloc: "探针地址分配（批次+序列去零不重复）",
   assert: "结果断言",
   sleep: "延时等待",
   flash: "固件烧录",

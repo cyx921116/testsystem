@@ -38,6 +38,9 @@ _RESERVED_FILE_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL", *(f"COM{digit}" for digit in range(1, 10)), *(f"LPT{digit}" for digit in range(1, 10))}
 )
 INGEST_KINDS = ("run", "report.state", "flash.batch", "aging.batch", "scan.batch")
+#: 工站不在主数据（station_missing）的自动重试上限：不补建工站它永远推不上去，
+#: 超过次数后转「同步失败」让人工处理（补建工站后点重试，或放弃），不再无限刷 last_error
+STATION_MISSING_MAX_TRIES = 10
 #: 批次 kind → 服务器 /api/v1/ingest/ 下的路径（终端 → Hub 与 厂内 Hub → 云端 共用这一段发送代码）
 BATCH_PATHS = {
     "report.state": "report-state",
@@ -612,14 +615,21 @@ def push_outbox_row(db: Any, client: HubClient, row: Any, data_dir: str | Path) 
         else:
             return "error"
     except HubResponseError as exc:
-        # Hub 还没有这个工站的主数据：属于暂时性依赖，退避重试而不是把数据丢掉
+        # Hub 还没有这个工站的主数据：属于暂时性依赖，先退避重试而不是把数据丢掉；
+        # 但工站不补建就永远不会成功，超过上限后转「同步失败」让人工处理
         if exc.status == 409 and isinstance(exc.payload, dict) and exc.payload.get("code") == "station_missing":
-            _retry_later(db, row, str(exc))
+            tries = int(row["attempts"] or 0) + 1
+            if tries >= STATION_MISSING_MAX_TRIES:
+                message = f"{exc}；自动重试 {tries} 次未成功，已停止。在主服务端补建该工站后可点重试，或放弃这条数据"
+                _record_error(db, kind, str(row["entity_key"]), message, payload_json=_stopped_payload(row, kind))
+                outbox.ack(db, int(row["id"]))
+                return "error"
+            _retry_later(db, row, str(exc), kind="rejected")
             return "retry"
         if exc.status in (401, 403):
             # 凭据问题（token 被重置、设备被停用）：改好配置就能恢复，数据必须留在队列里等，
             # 不能当成“坏数据”丢掉——否则重置一次 token 就会把断网期间攒下的报告全部清空
-            _retry_later(db, row, str(exc))
+            _retry_later(db, row, str(exc), kind="rejected")
             return "retry"
         if exc.status in (400, 409, 422):
             _record_error(db, kind, str(row["entity_key"]), str(exc))
@@ -627,10 +637,10 @@ def push_outbox_row(db: Any, client: HubClient, row: Any, data_dir: str | Path) 
                 drop_bundle(data_dir, str(row["payload_path"]))
             outbox.ack(db, int(row["id"]))
             return "error"
-        _retry_later(db, row, str(exc))
+        _retry_later(db, row, str(exc), kind="rejected")
         return "retry"
     except HubUnreachable as exc:
-        _retry_later(db, row, str(exc))
+        _retry_later(db, row, str(exc), kind="unreachable")
         return "retry"
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         _record_error(db, kind, str(row["entity_key"]), f"运行包读取失败：{exc}")
@@ -640,15 +650,37 @@ def push_outbox_row(db: Any, client: HubClient, row: Any, data_dir: str | Path) 
     return "ok"
 
 
-def _record_error(db: Any, entity: str, key: str, message: str) -> None:
+def _record_error(db: Any, entity: str, key: str, message: str, *, payload_json: str = "{}") -> None:
     db.execute(
         "INSERT INTO sync_errors(entity, entity_key, revision, message, payload_json, created_at) "
-        "VALUES (?, ?, 0, ?, '{}', ?)",
-        (entity, key, str(message)[:1000], utc_now()),
+        "VALUES (?, ?, 0, ?, ?, ?)",
+        (entity, key, str(message)[:1000], payload_json, utc_now()),
     )
 
 
-def _retry_later(db: Any, row: Any, error: str) -> None:
+def _stopped_payload(row: Any, kind: str) -> str:
+    """停止重试时留给「同步失败」的载荷：运行包记文件路径（文件保留，重试还要用），批次记原载荷。"""
+    if kind == "run":
+        relative = str(row["payload_path"] or "")
+        return json_dumps({"payload_path": relative}) if relative else "{}"
+    return str(row["payload_json"] or "{}")
+
+
+def reenqueue(connection: sqlite3.Connection, entity: str, key: str, payload: dict[str, Any]) -> bool:
+    """把「同步失败」里的一条测试数据重新排回 outbox（人工点重试，同事务调用）。没有可重发内容的返回 False。"""
+    if entity == "run":
+        relative = str(payload.get("payload_path") or "")
+        if not relative:
+            return False
+        outbox.enqueue_bundle(connection, "run", key, relative)
+        return True
+    if entity in BATCH_PATHS and payload:
+        outbox.enqueue_master(connection, entity, key, payload)
+        return True
+    return False
+
+
+def _retry_later(db: Any, row: Any, error: str, *, kind: str = "error") -> None:
     """指数退避，最长 5 分钟；同时把原因写到同步状态，页面上能直接看到为什么在等。"""
     from datetime import UTC, datetime, timedelta
 
@@ -660,6 +692,7 @@ def _retry_later(db: Any, row: Any, error: str) -> None:
     outbox.release_with_error(db, int(row["id"]), error, next_at)
     try:
         master_state.set_state(db, "last_error", str(error)[:500])
+        master_state.set_state(db, "last_error_kind", kind)
         master_state.set_state(db, "last_error_at", utc_now())
     except Exception:  # noqa: BLE001 - 记录状态失败不影响退避本身
         pass

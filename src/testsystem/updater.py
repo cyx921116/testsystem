@@ -764,6 +764,7 @@ class UpdateManager:
             str(config_map["token"]),
             timeout=float(config_map.get("timeout_seconds") or 15),
             verify_tls=bool(config_map.get("verify_tls", True)),
+            ca_cert=str(config_map.get("ca_cert") or "") or None,
         )
 
     def _auto_check_enabled(self) -> bool:
@@ -774,12 +775,14 @@ class UpdateManager:
             return True
 
     def _loop(self) -> None:
+        from .hubsync.client import HubError
+
         while not self._stop.is_set():
             try:
                 if self._auto_check_enabled():
                     self._tick()
-            except UpdateError:
-                pass  # 还没接入主服务端之类的常态：安静跳过，等下一轮
+            except (UpdateError, HubError):
+                pass  # 还没接入主服务端或 Hub 暂不可达之类的常态：安静跳过，等下一轮
             except Exception:  # noqa: BLE001 - 后台轮询任何错误都不中断线程
                 utils.log_exception()
             self._wake.wait(CHECK_INTERVAL_S)

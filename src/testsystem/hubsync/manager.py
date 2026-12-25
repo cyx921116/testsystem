@@ -152,6 +152,7 @@ class SyncManager:
             str(config["token"]),
             timeout=float(config.get("timeout_seconds") or 15),
             verify_tls=bool(config.get("verify_tls", True)),
+            ca_cert=str(config.get("ca_cert") or "") or None,
         )
 
     def _prepare(self, *, force_handshake: bool = False) -> HubClient | None:
@@ -189,6 +190,7 @@ class SyncManager:
                 str(config.get("token") or ""),
                 timeout=float(config.get("timeout_seconds") or 15),
                 verify_tls=bool(config.get("verify_tls", True)),
+                ca_cert=str(config.get("ca_cert") or "") or None,
             )
             if client.token:
                 try:
@@ -242,6 +244,7 @@ class SyncManager:
                 "",
                 timeout=float(config.get("timeout_seconds") or 15),
                 verify_tls=bool(config.get("verify_tls", True)),
+                ca_cert=str(config.get("ca_cert") or "") or None,
             )
             result = client.enroll(device_id, station, str(config.get("enroll_code") or ""), computer_name())
         except HubResponseError as exc:
@@ -268,6 +271,7 @@ class SyncManager:
         _client, info, enrolled = self._connect(force_handshake=True)
         master.set_state(self.db, "last_success_at", utc_now())
         master.set_state(self.db, "last_error", "")
+        master.set_state(self.db, "last_error_kind", "")
         return {**info, "enrolled": enrolled}
 
     # ---------- 主数据 ----------
@@ -350,15 +354,16 @@ class SyncManager:
                 while processed < 200 and not self._stop.is_set():
                     outcome = self.run_master_once()
                     if outcome in {"idle", "disabled", "retry"}:
-                        if outcome == "retry":
-                            self._mark_error(self._last_error() or "同步失败，稍后重试")
+                        # retry 的原因 _retry_later 已经记过（含类别）；这里只兜底没有消息的情况
+                        if outcome == "retry" and not self._last_error():
+                            self._mark_error("同步失败，稍后重试")
                         break
                     processed += 1
                 if processed:
                     master.set_state(self.db, "last_success_at", utc_now())
                     master.set_state(self.db, "last_error", "")
             except HubUnreachable as exc:
-                self._mark_error(str(exc))
+                self._mark_error(str(exc), "unreachable")
                 self._sleep(RETRY_S)
                 continue
             except HubResponseError as exc:
@@ -388,7 +393,7 @@ class SyncManager:
                 if pulled:
                     master.set_state(self.db, "last_success_at", utc_now())
             except HubUnreachable as exc:
-                self._mark_error(str(exc))
+                self._mark_error(str(exc), "unreachable")
                 self._sleep(RETRY_S)
                 continue
             except HubResponseError as exc:
@@ -431,7 +436,7 @@ class SyncManager:
                     if latest > int(payload["master_cursor"]):
                         self.wake()
             except HubUnreachable as exc:
-                self._mark_error(str(exc))
+                self._mark_error(str(exc), "unreachable")
                 self._sleep(RETRY_S)
                 continue
             except HubResponseError as exc:
@@ -472,7 +477,7 @@ class SyncManager:
                     master.set_state(self.db, "last_success_at", utc_now())
                     master.set_state(self.db, "last_error", "")
             except HubUnreachable as exc:
-                self._mark_error(str(exc))
+                self._mark_error(str(exc), "unreachable")
                 self._sleep(RETRY_S)
                 continue
             except HubResponseError as exc:
@@ -530,7 +535,8 @@ class SyncManager:
         if found.ambiguous:
             listing = "、".join(f"{hub['url']}（站点 {hub['site_code'] or '未设置'}）" for hub in found.candidates)
             self._mark_error(
-                f"局域网里找到多台主服务端：{listing}。请在「数据同步」页填写要连接的那一台的地址，或关掉「自动查找主服务端」"
+                f"局域网里找到多台主服务端：{listing}。请在「数据同步」页填写要连接的那一台的地址，或关掉「自动查找主服务端」",
+                "error",
             )
             return None
         hub = found.hub
@@ -541,13 +547,15 @@ class SyncManager:
             # 找到了却连不上（服务端只监听了别的地址、防火墙拦了…）：不把这个地址存下来，不然会抱着它等 5 分钟才再找
             self._mark_error(
                 f"找到了主服务端（{hub['url']}），但是连不上它：{reason}。"
-                "请确认服务端的网页服务监听着这个地址、防火墙放行了它的端口；或者把能访问的地址填进「数据同步」页"
+                "请确认服务端的网页服务监听着这个地址、防火墙放行了它的端口；或者把能访问的地址填进「数据同步」页",
+                "unreachable",
             )
             return None
         master.set_state(self.db, "discovered_at", utc_now())
         if hub["url"] != str(config.get("url") or ""):
             hub_settings.save_config(self.db, {"url": hub["url"]}, respect_managed=False)
             master.set_state(self.db, "last_error", "")
+            master.set_state(self.db, "last_error_kind", "")
         self._unreachable_since = 0.0
         self._auth_retry_after = 0.0
         self.wake()
@@ -559,19 +567,25 @@ class SyncManager:
         waiter.wait(timeout=max(0.5, seconds))
         waiter.clear()
 
-    def _mark_error(self, message: str) -> None:
-        """记录最近一次同步错误（状态页显示）并持久化。"""
+    def _mark_error(self, message: str, kind: str = "error") -> None:
+        """记录最近一次同步错误（状态页显示）并持久化。
+
+        ``kind`` 区分失败性质：unreachable=连不上主服务端（页面显示「连接异常」）、
+        rejected=主服务端拒绝了推送（「同步被拒」）、其他=「同步错误」。
+        """
         master.set_state(self.db, "last_error", str(message)[:500])
+        master.set_state(self.db, "last_error_kind", kind)
         master.set_state(self.db, "last_error_at", utc_now())
 
     def _clear_error(self) -> None:
         """和主服务端这一轮沟通成功：之前的失败提示不再成立。"""
         if self._last_error():
             master.set_state(self.db, "last_error", "")
+            master.set_state(self.db, "last_error_kind", "")
 
     def _rejected(self, exc: HubResponseError) -> None:
         """请求被服务端拒了。401 说明手里的 token 已经不管用：作废握手缓存，下一轮重新接入。"""
-        self._mark_error(str(exc))
+        self._mark_error(str(exc), "rejected")
         if exc.status == 401:
             self._last_handshake = 0.0
 
@@ -603,6 +617,8 @@ class SyncManager:
             "latest_revision": int(master.get_state(self.db, "latest_revision", 0) or 0),
             "last_success_at": master.get_state(self.db, "last_success_at", ""),
             "last_error": master.get_state(self.db, "last_error", ""),
+            # 失败性质：unreachable=连不上（连接异常）、rejected=被主服务端拒绝（同步被拒）、其他=同步错误
+            "last_error_kind": master.get_state(self.db, "last_error_kind", ""),
             "oldest_pending": outbox.oldest_pending(self.db),
             "pending": pending,
             "pending_total": sum(pending.values()),
@@ -726,8 +742,22 @@ class SyncManager:
                     master.enqueue_product(connection, key)
                 elif entity == "station":
                     master.enqueue_station(connection, key)
+                elif not ingest.reenqueue(connection, entity, key, payload):
+                    raise ValueError("这条失败没有可重发的数据（原内容已不在本机），请放弃它")
                 connection.execute("UPDATE sync_errors SET resolved_at = ? WHERE id = ?", (utc_now(), error_id))
         self.wake()
+
+    def discard_error(self, error_id: int) -> None:
+        """放弃一条失败：不再重试；运行包连同它的 bundle 文件一起清掉。"""
+        row = self.db.one("SELECT * FROM sync_errors WHERE id = ? AND resolved_at IS NULL", (error_id,))
+        if row is None:
+            raise LookupError("失败记录不存在或已处理")
+        entity = str(row["entity"])
+        if entity == "run":
+            relative = str(_loads(row["payload_json"]).get("payload_path") or "")
+            if relative:
+                ingest.drop_bundle(self.db.path.parent, relative)
+        self.db.execute("UPDATE sync_errors SET resolved_at = ? WHERE id = ?", (utc_now(), error_id))
 
 
 def computer_name() -> str:

@@ -7,6 +7,7 @@ node_modules/
 .edge-debug/
 .ui-debug-data/
 hub-data/
+hub-data-local/
 .idea/
 .vscode/
 data/

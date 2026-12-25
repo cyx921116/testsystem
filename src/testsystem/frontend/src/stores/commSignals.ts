@@ -5,6 +5,7 @@
 import { reactive } from "vue";
 import { api } from "../lib/api";
 import type { SignalInfo } from "../lib/types";
+import { hubMode } from "./hubMode";
 
 export const commSignals = reactive({
   /** 通讯项名字 → 信号目录（内置 + 自定义）。 */
@@ -22,6 +23,8 @@ const inflight = new Map<string, Promise<SignalInfo[]>>();
 /** 拉取一个通讯项的完整信号目录；同一通讯项并发请求只发一次。失败时抛错，由调用方决定怎么提示。 */
 export async function loadCommSignals(name: string, force = false): Promise<SignalInfo[]> {
   if (!name) return [];
+  // 信号点表随各终端本机的通讯配置维护，Hub 控制台没有 /signals 点表接口：不请求终端专属接口、不报错
+  if (hubMode.enabled) return commSignals.catalogs[name] || [];
   if (!force && commSignals.catalogs[name]) return commSignals.catalogs[name];
   const running = inflight.get(name);
   if (running) return running;

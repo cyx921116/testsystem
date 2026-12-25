@@ -46,7 +46,7 @@ INTERACTION_TIMEOUT_MAX_MS = 3600000
 EXTRACT_VALUE_TYPES = {"auto", "number", "text"}
 #: “人工输入数值”的弹窗形式：yes_no 是 / 否 两个按钮（是记 1、否记 0）；number 数值输入框。
 #: 不写（或写 auto）由前端按范围 / 单位 / 提示文字自动判断，见前端 lib/inputMode.ts
-INPUT_MODES = {"auto", "yes_no", "number"}
+INPUT_MODES = {"auto", "yes_no", "number", "text"}
 # 断言操作符（assert 动作的判定方式）
 ASSERT_OPERATORS = {
     "equals",
@@ -222,6 +222,14 @@ def _validate_interaction_common(action: dict[str, Any], path: str, errors: list
         errors.append(f"{path}.message 不能为空（弹窗给员工看的提示文字）")
     else:
         action["message"] = message.strip()
+    detail = action.get("detail")
+    if detail is not None:
+        if not isinstance(detail, str) or len(detail.strip()) > 2000:
+            errors.append(f"{path}.detail 必须是 2000 字以内的文本（弹窗默认折叠的详细说明）")
+        elif not detail.strip():
+            action.pop("detail", None)
+        else:
+            action["detail"] = detail.strip()
     # 留空的超时统一去掉这个键：执行端只认“有 timeout_ms 键”才计时，免得空串/None 混进去
     if action.get("timeout_ms") in (None, ""):
         action.pop("timeout_ms", None)
@@ -269,10 +277,17 @@ def _validate_input_action(action: dict[str, Any], path: str, errors: list[str])
     if input_mode in (None, "", "auto"):
         action.pop("input_mode", None)  # 缺省 / auto = 自动判断（老流程行为不变）
     elif input_mode not in INPUT_MODES:
-        errors.append(f"{path}.input_mode 只能是 yes_no（是 / 否 按钮）或 number（数值输入框）")
+        errors.append(f"{path}.input_mode 只能是 yes_no（是 / 否 按钮）、number（数值输入框）或 text（文本输入框）")
     elif input_mode == "yes_no" and _bound_excludes_zero_or_one(low, high):
         # 是 / 否 按钮只会提交 1 和 0：配置的范围要把这两个值都放进来，否则点了按钮就被接口拒掉
         errors.append(f"{path}.min / max 需包含 0 和 1（「是」记 1、「否」记 0）")
+    elif input_mode == "text" and (low is not None or high is not None):
+        errors.append(f"{path}.min / max 在 text（文本输入框）模式下不支持，请去掉数值范围")
+    label = action.get("label")
+    if label is None or (isinstance(label, str) and not label.strip()):
+        action.pop("label", None)
+    elif not isinstance(label, str) or len(label.strip()) > 64:
+        errors.append(f"{path}.label 必须是不超过 64 字符的文本（输入值在报告里的显示标签）")
     send_data = action.get("send_data")
     if send_data is None or (isinstance(send_data, str) and not send_data.strip()):
         action.pop("send_data", None)  # 留空 = 只存变量不下发
@@ -352,6 +367,41 @@ def _validate_transfer(action: dict[str, Any], path: str, errors: list[str], pro
         for key, label in (("can_id", "发送 ID"), ("response_id", "响应 ID")):
             if str(action.get(key) or "").strip():
                 _can_id(action[key], f"{path}.{key}（{label}）", errors)
+
+
+#: 收尾清理里禁止放的交互弹窗动作类型：清理在中止/终止/重测/失败路径自动执行，放弹窗会把收尾卡死
+CLEANUP_FORBIDDEN_TYPES = frozenset({"confirm", "input", "camera_view"})
+
+
+def _validate_cleanup_actions(
+    step: dict[str, Any],
+    path: str,
+    errors: list[str],
+    comm_configs: dict[str, dict[str, Any]] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
+) -> None:
+    """校验测试项可选的收尾清理动作 cleanup_actions（非空数组、最多 20 条、禁交互弹窗）。"""
+    value = step.get("cleanup_actions")
+    if value is None:
+        return
+    if not isinstance(value, list):
+        errors.append(f"{path}.cleanup_actions 必须是动作数组")
+        return
+    if not value:
+        step.pop("cleanup_actions", None)
+        return
+    if len(value) > 20:
+        errors.append(f"{path}.cleanup_actions 最多 20 个动作")
+    for action_index, action in enumerate(value):
+        action_path = f"{path}.cleanup_actions[{action_index}]"
+        _validate_action(
+            action, action_path, errors,
+            step.get("protocol"), step.get("comm"), comm_configs, firmware_resolver,
+        )
+        if isinstance(action, dict) and action.get("type") in CLEANUP_FORBIDDEN_TYPES:
+            errors.append(
+                f"{action_path} 收尾清理不支持 {action.get('type')} 交互弹窗动作（终止/重测/失败自动执行时不能等人点弹窗）"
+            )
 
 
 def _validate_action(
@@ -521,12 +571,12 @@ def _validate_action(
     elif action_type == "extract":
         _validate_extract(action, path, errors)
     elif action_type == "probe_alloc":
-        # 探针地址分配（SN 后六位随机去零 + 台账防重复）：地址变量必填；SN 来源/详情变量可选
+        # 探针地址分配（R 后 7 位批次非零位+序列去零 + 台账防重复不共用）：地址变量必填；SN 来源/详情变量可选
         if not VARIABLE_PATTERN.fullmatch(str(action.get("variable", ""))):
             errors.append(f"{path}.variable 不是合法变量名")
-        mode = action.get("mode", "last6_drop_zero")
-        if mode != "last6_drop_zero":
-            errors.append(f"{path}.mode 仅支持 last6_drop_zero")
+        mode = action.get("mode", "batch_serial_drop_zero")
+        if mode not in ("batch_serial_drop_zero", "last6_drop_zero"):
+            errors.append(f"{path}.mode 仅支持 batch_serial_drop_zero")
         if "source" in action and not isinstance(action["source"], str):
             errors.append(f"{path}.source 必须是文本（支持 ${{变量}} 模板）")
         if "save_as" in action and not VARIABLE_PATTERN.fullmatch(str(action["save_as"])):
@@ -758,6 +808,7 @@ def compile_script(
                 action, f"{path}.actions[{action_index}]", errors,
                 step.get("protocol"), step.get("comm"), comm_configs, firmware_resolver,
             )
+        _validate_cleanup_actions(step, path, errors, comm_configs, firmware_resolver)
 
     if errors:
         raise ScriptValidationError(errors)
