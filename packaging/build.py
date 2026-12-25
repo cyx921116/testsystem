@@ -463,10 +463,24 @@ def inject_line_deploy(archive: Path, config_dir: Path | None = None, *, term_db
         raise SystemExit(f"找不到发布包：{archive}")
     if not cfg.is_dir():
         raise SystemExit(f"找不到产线配置目录：{cfg}")
-    term_db = term_db_path or (ROOT / "src" / "data" / "testsystem.db")
-    hub_bytes = _build_clean_hub_db_bytes(term_db)
-
     top = _top_dir_of(archive)
+    if term_db_path is not None:
+        hub_bytes = _build_clean_hub_db_bytes(term_db_path)
+    else:
+        # 默认从目标压缩包内已注入的 testsystem/data/testsystem.db 取（与该包终端库严格同源，不受外部工作区文件影响）
+        member_name = f"{top}/testsystem/data/testsystem.db"
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive) as original:
+                term_bytes = original.read(member_name)
+        else:
+            with tarfile.open(archive, "r:*") as original:
+                term_bytes = original.extractfile(member_name).read()
+        staging_term = Path(tempfile.mkdtemp(prefix="hub-term-src-")) / "testsystem.db"
+        try:
+            staging_term.write_bytes(term_bytes)
+            hub_bytes = _build_clean_hub_db_bytes(staging_term)
+        finally:
+            shutil.rmtree(staging_term.parent, ignore_errors=True)
     hub_prefix = f"{top}/testsystem/hub-data/"
     files: dict[str, bytes] = {
         f"{top}/testsystem/hub-data/hub.db": hub_bytes,
