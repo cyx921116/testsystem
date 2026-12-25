@@ -476,8 +476,9 @@ def describe(settings: Settings) -> list[str]:
         f"登录页初始账号提示：{'开' if settings.login_hints else '关'}",
     ]
     hub = settings.hub.items()
-    if hub:
-        # 接入码是凭据，不打印，只说明有没有预置
+    conf_name = settings.config_path.name if settings.config_path is not None else ""
+    if hub and conf_name not in (HUB_CONFIG_FILE_NAME, CLOUD_CONFIG_FILE_NAME):
+        # 接入码是凭据，不打印，只说明有没有预置；[hub] discovery_port 等也是 Hub 自身配置键，不在 Hub/Cloud 下打印成终端预置
         parts = []
         if "enabled" in hub:
             parts.append(f"同步{'启用' if hub['enabled'] else '关闭'}")
