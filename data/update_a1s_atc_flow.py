@@ -100,7 +100,7 @@ def _fw_upgrade_actions(step_id: str) -> list[dict[str, Any]]:
         # v0.0.14.0.0.10 更新记录：VCalInput.json 新增 6 项阈值配置；在线升级不刷 SD 卡配置，每次无论是否跳过刷固件都同步
         _exec("upload_file", {
             "local_path": VCAL_INPUT_LOCAL, "path": VCAL_INPUT_REMOTE, "timeout_ms": 30000,
-            "fallback_subdir": str(Path("firmware") / "packages"),
+            "fallback_subdir": "firmware/packages",
         }, "vcal_cfg_up"),
         _a("vcal_cfg_up.size", "gt", 0, "标定阈值配置 VCalInput.json 上传后大小应大于 0"),
         _p(f"已同步 A1SATC 标定阈值配置 VCalInput.json 到 {VCAL_INPUT_REMOTE}（{_t('vcal_cfg_up.size')} 字节，适配 {FW_TARGET_VERSION}）", "标定配置文件同步"),

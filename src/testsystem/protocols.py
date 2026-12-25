@@ -97,6 +97,21 @@ _SIM_CAMERA_JPEG_B64 = (
 )
 
 
+def _local_basename(raw_path: str) -> str:
+    """跨平台取文件名：Windows 反斜杠和 POSIX 斜杠都能正确取到末段（Linux 跑含 Windows 路径的流程配置也适用）。"""
+    return str(raw_path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+
+
+def _missing_windows_drive(raw_path: str) -> bool:
+    """形如 X:/ 或 X:\\ 的 Windows 盘符路径：在 Windows 上判断该盘是否存在；在非 Windows 系统上视为不存在该盘。"""
+    m = re.match(r"^\s*([A-Za-z]):[\\/]", str(raw_path))
+    if not m:
+        return False
+    if sys.platform != "win32":
+        return True
+    return not Path(f"{m.group(1).upper()}:/").exists()
+
+
 class ProtocolError(RuntimeError):
     """协议连接/收发/操作失败（消息面向用户，可直接展示在测试项与提示中）。"""
 
@@ -3606,7 +3621,7 @@ class CarveraProtocol(BaseProtocol):
         p = Path(str(raw_path))
         if p.is_file():
             return p
-        rel = Path(subdir) / p.name
+        rel = Path(str(subdir).replace("\\", "/")) / _local_basename(raw_path)
         candidates = [
             Path(data_dir()) / rel,
             Path(sys.executable).resolve().parent / "data" / rel,
@@ -4078,10 +4093,11 @@ class CarveraProtocol(BaseProtocol):
         self._require_remote_file_path(remote_path, "下载文件（download）")
         remote_name = remote_path.rstrip("/").rsplit("/", 1)[-1] or "download.nc"
         local_raw = self._required(params, "local_path")
-        local_path = Path(local_raw)
-        if local_path.is_absolute() and not Path(local_path.anchor).exists():
+        raw_text = str(local_raw)
+        local_path = Path(raw_text)
+        if _missing_windows_drive(raw_text) or (local_path.is_absolute() and not Path(local_path.anchor).exists()):
             # 流程写死了本机盘符绝对路径（如开发机 D:\...），产线机器无该盘符时回退到数据目录 download 下
-            local_path = Path(data_dir()) / "download" / local_path.name
+            local_path = Path(data_dir()) / "download" / _local_basename(raw_text)
         if local_raw.endswith(("/", "\\")) or local_path.is_dir():
             local_path = local_path / remote_name
         local_root = params.get("local_root") or self.config.get("download_root")
@@ -4208,7 +4224,7 @@ class CarveraProtocol(BaseProtocol):
             subdirs = [str(params["fallback_subdir"])] if params.get("fallback_subdir") else []
             subdirs += ["nc", str(Path("firmware") / "packages")]
             for sub in subdirs:
-                candidate = Path(data_dir()) / sub / local_path.name
+                candidate = Path(data_dir()) / str(sub).replace("\\", "/") / _local_basename(local_raw)
                 if candidate.is_file():
                     local_path = candidate
                     break
