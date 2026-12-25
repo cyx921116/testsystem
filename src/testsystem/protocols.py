@@ -4202,7 +4202,16 @@ class CarveraProtocol(BaseProtocol):
         0xB3（序号 4B + 数据）→ 收齐后设备 0xB4 ok。设备中途重发 0xB1/0xB2/0xB3 表示没收到对应内容，
         上位机照发即可；机器 busy 或建不了文件时设备回 0xB5 取消帧。
         """
-        local_path = Path(self._required(params, "local_path"))
+        local_raw = self._required(params, "local_path")
+        local_path = Path(local_raw)
+        if not local_path.is_file():
+            subdirs = [str(params["fallback_subdir"])] if params.get("fallback_subdir") else []
+            subdirs += ["nc", str(Path("firmware") / "packages")]
+            for sub in subdirs:
+                candidate = Path(data_dir()) / sub / local_path.name
+                if candidate.is_file():
+                    local_path = candidate
+                    break
         remote_path = self._required(params, "path")
         try:
             data = local_path.read_bytes()
@@ -4647,14 +4656,19 @@ class CarveraProtocol(BaseProtocol):
     def _firmware_upgrade(self, params: dict[str, Any]) -> dict[str, Any]:
         """固件版本在线升级：版本一致直接返回；不一致则上传聚合包到 /sd/firmware.bin、发 upgrade 并跨重启轮询复核版本。
 
-        依据 v0.0.13.0.0.9 ESP32 二进制（app_upgrade / cmd_router）：
-        - upload /sd/firmware.bin 完成后仅对 v3(头长40) 包自动触发；本目标 v2 包（头长 32、magic ee73514d）
+        固件来源优先级：firmware（固件仓登记引用：名称 / 名称@版本 / fw_ ID，走 find_firmware 校验 SHA-256 后取 blob）
+        > package_path（本地聚合包路径，兼容旧写法；运行数据目录 firmware/packages 下同名文件回退查找）。
+
+        依据 A1S v0.0.13 / v0.0.14 ESP32 二进制（app_upgrade / cmd_router）：
+        - upload /sd/firmware.bin 完成后仅对 v3(头长40) 包自动触发；v2 包（头长 32、magic ee73514d）
           上传后需显式发控制台命令 `upgrade`（与 `reset` 同分支调 0x42022a3c 唤醒 app_upgrade 任务）。
         - 状态从 `?` 状态帧尾部 `|OTA:state,progress>` 读取：0 空闲 / 1 刷 ESP32 / 2 刷 LPC / 3 失败 / 4 成功。
         - set_success(0x42022840) 写 state=4/progress=100 后约 3 秒定时器自动重启 ESP32，重启后 app_main 续跑
           phase=2 用 /sd/lpc1768.bin 刷 LPC；升级期间 USB 断线/超时不算失败，持续重连到版本读回一致为止。
         """
-        target_version = str(params.get("target_version") or "0.0.13.0.0.9").strip()
+        from .flasher import FlashError, find_firmware
+
+        fw_ref = str(params.get("firmware") or "").strip()
         timeout_ms = max(120000, int(params.get("timeout_ms", 600000) or 600000))
         remote_path = str(params.get("remote_path") or "/sd/firmware.bin").strip()
 
@@ -4662,8 +4676,9 @@ class CarveraProtocol(BaseProtocol):
             getattr(getattr(self, "_io", None), "device", None)
             if str(self.config.get("transport", "simulator")) == "simulator" else None
         )
-        before_version = str(self._execute("version", {"timeout_ms": 10000}))
         if sim is not None:
+            target_version = str(params.get("target_version") or "0.0.13.0.0.9").strip()
+            before_version = str(self._execute("version", {"timeout_ms": 10000}))
             upgraded = before_version != target_version
             if params.get("simulate_fail"):
                 return {
@@ -4681,6 +4696,22 @@ class CarveraProtocol(BaseProtocol):
                 ),
             }
 
+        before_version = str(self._execute("version", {"timeout_ms": 10000}))
+        fw_entry: dict[str, Any] | None = None
+        if fw_ref:
+            try:
+                fw_entry = find_firmware(fw_ref)
+            except FlashError as exc:
+                return {
+                    "ok": False, "before_version": before_version, "after_version": before_version,
+                    "upgraded": False, "simulated": False,
+                    "reason": f"固件仓调取失败：{exc}",
+                    "summary": f"固件升级失败：固件仓未找到或校验失败（{fw_ref}）：{exc}",
+                    "firmware_ref": fw_ref,
+                }
+        target_version = str(
+            params.get("target_version") or (fw_entry.get("version") if fw_entry else "") or "0.0.13.0.0.9"
+        ).strip()
         if before_version == target_version:
             return {
                 "ok": True, "before_version": before_version, "after_version": before_version,
@@ -4688,7 +4719,9 @@ class CarveraProtocol(BaseProtocol):
                 "summary": f"固件版本已是目标 {target_version}，无需升级",
             }
 
-        pkg_path = str(params.get("package_path") or "").strip()
+        pkg_path = str(fw_entry["path"]) if fw_entry is not None else str(params.get("package_path") or "").strip()
+        if pkg_path and not Path(pkg_path).is_file():
+            pkg_path = str(self._resolve_local_existing_file(pkg_path, Path("firmware") / "packages"))
         if not pkg_path or pkg_path.lower() == "null":
             return {
                 "ok": False, "before_version": before_version, "after_version": before_version,
@@ -4719,7 +4752,8 @@ class CarveraProtocol(BaseProtocol):
             return {
                 "ok": ok, "before_version": before_version, "after_version": after,
                 "upgraded": after != before_version, "simulated": False, "reason": reason,
-                "summary": summary, "elapsed_ms": int((time.monotonic() - started) * 1000), **extra,
+                "summary": summary, "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "firmware_ref": fw_ref, "package_path": pkg_path, **extra,
             }
 
         with self._io_guard():

@@ -189,7 +189,7 @@ export const carveraOperations: Record<string, string> = {
   camera_snapshot: "摄像头抓图自动保存（按 SN 后 7 位命名）",
   ble_scan: "电脑侧蓝牙扫描目标广播名（验证 MK_ 新名生效）",
   softap_refresh: "免断电刷新机器热点（ap disable/enable）",
-  firmware_upgrade: "固件在线升级（版本不符自动刷包并复核）",
+  firmware_upgrade: "固件在线升级（从固件仓调取或本地包，版本不符自动刷写）",
   signal_check: "信号一次动作自动判定（触发与复位/防抖/防粘连）",
   monitor_motion: "疲劳运行监测与停机（报警停机码捕获）",
   set_machine_name: "机器命名（按 SN 计算并写入机器名）",
@@ -371,8 +371,9 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "settle_ms", label: "重开热点后等待稳定 ms（默认 600）", number: true },
   ],
   firmware_upgrade: [
-    { key: "target_version", label: "目标固件版本（已是该版本直接跳过升级）" },
-    { key: "package_path", label: "本地聚合升级包路径（.bin，可点「浏览…」选择）", required: true, localPicker: "open" },
+    { key: "firmware", label: "固件仓登记固件（名称 / 名称@版本 / fw_ ID，推荐钉版本如 name.bin@0.0.14.0.0.10）" },
+    { key: "target_version", label: "目标固件版本（已是该版本跳过升级；留空且填 firmware 时取登记版本）" },
+    { key: "package_path", label: "本地聚合包路径（可选：仅在未填 firmware 时使用）", localPicker: "open" },
     { key: "timeout_ms", label: "升级总超时 ms（含重启与刷运动板，默认 540000）", number: true },
   ],
   signal_check: [

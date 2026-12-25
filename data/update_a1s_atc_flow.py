@@ -2,8 +2,9 @@
 """脚本 17「Makera A1S ATC机型功能初测」专项优化（基于库内最新定义局部补丁，保留页面其它改动与禁用项）。
 
 覆盖四块：
-1. 固件版本核验与在线升级：版本 != 0.0.13.0.0.9 时自动上传聚合升级包到 /sd/firmware.bin 并发 upgrade 在线刷写，
-   容忍 ESP32 重启断线跨阶段等待，升级完成后再独立读 version 断言与 0.0.13.0.0.9 一致；已是目标版本直接过。
+1. 固件版本核验与在线升级：按固件仓引用 FW_FIRMWARE_REF（名称@版本，从固件管理登记的 blob 调取并校验 SHA-256）
+   在线升级到 v0.0.14.0.0.10，容忍 ESP32 重启断线跨阶段等待，升级后独立读 version 断言一致；已是目标版本直接过。
+   随后每次自动上传 A1SATC 新版 VCalInput.json 到 /sd/.VCal/VCalInput.json（适配 v0.0.14 新增 6 项阈值配置）。
 2. 信号检测一次动作自动判定（signal_check）：弹窗精简为一次「点继续后做一遍动作」，脚本在同一窗口内自动抓
    基线→稳定触发→复位，按触发保持时长、掉回抖动次数、总切换次数与最终复位判定传感器好坏；急停额外核对 H=13 并自动解锁。
 3. 弹窗提示精简：所有启用的 confirm/input 主提示压成一句话操作指令，原长解释收进默认折叠的 detail 字段。
@@ -42,8 +43,11 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-FW_TARGET_VERSION = "0.0.13.0.0.9"
-FW_PKG_PATH = str((ROOT / "src" / "data" / "firmware" / "packages" / "firmware-v0.0.13.0.0.9.bin").resolve())
+FW_TARGET_VERSION = "0.0.14.0.0.10"
+FW_FIRMWARE_REF = f"firmware-v{FW_TARGET_VERSION}.bin@{FW_TARGET_VERSION}"
+FW_PKG_LOCAL_NAME = f"firmware-v{FW_TARGET_VERSION}.bin"
+VCAL_INPUT_LOCAL = "VCalInput.A1SATC.json"
+VCAL_INPUT_REMOTE = "/sd/.VCal/VCalInput.json"
 LED_NC_NAME = "led-fatigue-test-a1s.nc"
 LED_NC_REMOTE = f"/sd/gcodes/{LED_NC_NAME}"
 LED_NC_LOCAL = str((ROOT / "data" / "nc" / LED_NC_NAME).resolve())
@@ -84,15 +88,22 @@ def _fw_upgrade_actions(step_id: str) -> list[dict[str, Any]]:
     return [
         *_ready(step_id),
         _exec("version", {}, "fw_ver_before"),
-        _p(f"当前固件版本：{_t('fw_ver_before')}；目标版本：{FW_TARGET_VERSION}", "固件版本比对"),
+        _p(f"当前固件版本：{_t('fw_ver_before')}；目标版本：{FW_TARGET_VERSION}（固件仓：{FW_FIRMWARE_REF}）", "固件版本比对"),
         _exec("firmware_upgrade", {
-            "target_version": FW_TARGET_VERSION, "package_path": FW_PKG_PATH, "timeout_ms": 540000,
+            "target_version": FW_TARGET_VERSION, "firmware": FW_FIRMWARE_REF, "timeout_ms": 540000,
         }, "fw_up"),
         _p(_t("fw_up.summary"), "固件在线升级结果"),
         _a("fw_up.ok", "truthy", "固件在线升级未成功（原因见上方「固件在线升级结果」打印；可重测本项重试）"),
         _exec("version", {}, "fw_ver_after"),
         _p(_t("fw_ver_after"), "升级后版本回读"),
-        _a(_t("fw_ver_after"), "equals", FW_TARGET_VERSION, "升级完成后固件版本与目标 0.0.13.0.0.9 不一致（详见上方版本回读）"),
+        _a(_t("fw_ver_after"), "equals", FW_TARGET_VERSION, f"升级完成后固件版本与目标 {FW_TARGET_VERSION} 不一致（详见上方版本回读）"),
+        # v0.0.14.0.0.10 更新记录：VCalInput.json 新增 6 项阈值配置；在线升级不刷 SD 卡配置，每次无论是否跳过刷固件都同步
+        _exec("upload_file", {
+            "local_path": VCAL_INPUT_LOCAL, "path": VCAL_INPUT_REMOTE, "timeout_ms": 30000,
+            "fallback_subdir": str(Path("firmware") / "packages"),
+        }, "vcal_cfg_up"),
+        _a("vcal_cfg_up.size", "gt", 0, "标定阈值配置 VCalInput.json 上传后大小应大于 0"),
+        _p(f"已同步 A1SATC 标定阈值配置 VCalInput.json 到 {VCAL_INPUT_REMOTE}（{_t('vcal_cfg_up.size')} 字节，适配 {FW_TARGET_VERSION}）", "标定配置文件同步"),
         *_end(step_id),
     ]
 
@@ -890,7 +901,7 @@ def patch_atc_flow(definition: dict[str, Any]) -> dict[str, Any]:
         if step.get("disabled"):
             continue
         if sid == "mk1_fw_upgrade":
-            step["name"] = "固件版本核验与在线升级（0.0.13.0.0.9）"
+            step["name"] = f"固件版本核验与在线升级（{FW_TARGET_VERSION}）"
             step["actions"] = _fw_upgrade_actions(sid)
             step["timeout_ms"] = 600000
             continue

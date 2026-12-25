@@ -78,7 +78,7 @@ TARGET_FLOW_NAME = "Makera A1S 功能初测（副本）"
 LED_NC_NAME = "led-fatigue-test-a1s.nc"
 LED_NC_REMOTE = f"/sd/gcodes/{LED_NC_NAME}"
 REPAIR_STEP_ID = "mk2_wp_repair"
-FW_TARGET_VERSION = "0.0.13.0.0.9"
+FW_TARGET_VERSION = "0.0.14.0.0.10"
 _UNSET = object()
 
 

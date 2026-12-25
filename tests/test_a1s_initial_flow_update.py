@@ -464,7 +464,7 @@ def carvera_sim_client(tmp_path, monkeypatch):
         "UPDATE protocol_configs SET config_json = ? WHERE name = 'carvera'",
         (json.dumps({
             "transport": "simulator", "timeout_ms": 8000, "model": "A1S", "sn": "A1S2026000017",
-            "version": "0.0.13.0.0.9", "probe_pair_delay_s": 0.2, "atc_script_delay_s": 0.03,
+            "version": updater.FW_TARGET_VERSION, "probe_pair_delay_s": 0.2, "atc_script_delay_s": 0.03,
             "probe_signal_cycle_s": 0.3, "probe_voltage": 4.13,
             "probe_charge_hysteresis": True, "probe_charge_auto_delay_s": 0.0,
             "files": {"/sd/gcodes/led-fatigue-test-a1s.nc": local_led_nc},

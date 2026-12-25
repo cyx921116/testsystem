@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "hmirror": 0,
+  "vflip": 1,
+  "board_definition_id": 1,
+  "board_square_mm": 20.0,
+  "board_marker_mm": 15.0,
+  "image_width_px": 1600,
+  "image_height_px": 1200,
+  "demo_only": false,
+  "K": [
+    1392.3699393789952,
+    0.0,
+    835.8475917046992,
+    0.0,
+    1395.3993742482114,
+    654.4045809687069,
+    0.0,
+    0.0,
+    1.0
+  ],
+  "D": [
+    0.09952407825087756,
+    -0.2141120747623549,
+    -0.001768172843127576,
+    0.000198787420389744,
+    0.0
+  ],
+  "anchors": [
+    {"point": "P1", "capture_id": 0, "corner_id": 25, "x_mm": -213.800, "y_mm": -106.800},
+    {"point": "P2", "capture_id": 0, "corner_id": 47, "x_mm": -213.800, "y_mm": -146.800},
+    {"point": "P3", "capture_id": 0, "corner_id": 29, "x_mm": -133.800, "y_mm": -106.800},
+    {"point": "P4", "capture_id": 0, "corner_id": 51, "x_mm": -133.800, "y_mm": -146.800},
+    {"point": "P5", "capture_id": 0, "corner_id": 13, "x_mm": -233.800, "y_mm": -86.800},
+    {"point": "P6", "capture_id": 0, "corner_id": 63, "x_mm": -113.800, "y_mm": -166.800}
+  ],
+  "positions": [
+    {
+      "name": "view0",
+      "target_mpos_mm": [-2.0, -110.0, -2.0],
+      "jpeg_count": 1
+    },
+    {
+      "name": "view1",
+      "target_mpos_mm": [-2.0, -80.0, -2.0],
+      "jpeg_count": 1
+    }
+  ],
+  "position_options": {
+    "max_mean_px": 5.0,
+    "max_p95_px": 5.0,
+    "max_mean_plane_mm": 0.5
+  },
+  "max_baseline_error_mm": 2.0,
+  "max_p4_error_mm": 1.0,
+  "max_second_capture_xy_error_mm": 1.0
+}

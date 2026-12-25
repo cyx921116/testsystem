@@ -149,6 +149,52 @@ def test_firmware_upgrade_real_flow_tolerates_reboot_disconnect(monkeypatch, tmp
     assert calls["upgrade_sent"] == 1
 
 
+def test_firmware_upgrade_pulls_registered_repo_firmware(monkeypatch, tmp_path: Path) -> None:
+    import testsystem.flasher as flasher_module
+
+    monkeypatch.setattr(flasher_module, "config_data_dir", lambda: tmp_path)
+    pkg = tmp_path / "firmware-v0.0.14.0.0.10.bin"
+    pkg.write_bytes(b"\xee\x73\x51\x4d" + bytes([2, 0x20, 3, 0]) + b"\x00" * 4096)
+    entry = flasher_module.register_firmware(
+        pkg, "0.0.14.0.0.10", product_model="MAKERA_A1S", component="主控",
+        description="整机在线升级聚合包", set_active=True,
+    )
+    assert entry["stored_name"] != entry["name"]
+    blob_path = tmp_path / "firmware" / "blobs" / entry["stored_name"]
+    assert blob_path.is_file() and (tmp_path / "firmware" / "firmware.json").is_file()
+
+    p = create_protocol("carvera", {"transport": "usb", "timeout_ms": 1000})
+    monkeypatch.setattr(p, "connect", lambda: None)
+    monkeypatch.setattr(protocols_module.time, "sleep", lambda s: None)
+    uploads: list[dict] = []
+    monkeypatch.setattr(p, "_upload_file", lambda params, t: uploads.append(params) or {"ok": True})
+
+    current_ver = {"v": "0.0.13.0.0.9"}
+    monkeypatch.setattr(p, "request", lambda data, encoding=None, timeout_ms=1000, options=None: f"version = {current_ver['v']}")
+    script = [(1, 100), (4, 100), (2, 100), (0, 100)]
+    calls = {"n": 0}
+
+    def fake_request(data, encoding=None, timeout_ms=1000, include_info=False, *, drain=True):
+        cmd = str(data).strip()
+        if cmd == "upgrade":
+            return "ok"
+        item = script[min(calls["n"], len(script) - 1)]
+        calls["n"] += 1
+        state, prog = item
+        if state == 0:
+            current_ver["v"] = "0.0.14.0.0.10"
+        return {"state": "Idle", "ota": {"state": state, "progress": prog}}
+
+    monkeypatch.setattr(p, "_request", fake_request)
+    ref = f"firmware-v0.0.14.0.0.10.bin@0.0.14.0.0.10"
+    res = p._firmware_upgrade({"target_version": "0.0.14.0.0.10", "firmware": ref, "timeout_ms": 120000})
+    assert res["ok"] is True and res["after_version"] == "0.0.14.0.0.10" and res["firmware_ref"] == ref, res
+    assert len(uploads) == 1 and Path(uploads[0]["local_path"]) == blob_path, uploads
+
+    miss = p._firmware_upgrade({"firmware": "firmware-v0.0.14.0.0.10.bin@9.9.9", "timeout_ms": 120000})
+    assert miss["ok"] is False and "固件仓" in miss["reason"], miss
+
+
 def test_monitor_motion_catches_alarm_reason_and_stops_cleanly(sim_proto: protocols_module.CarveraProtocol) -> None:
     sim = sim_proto._io.device
     sim.state = "Run"
@@ -190,7 +236,14 @@ def test_patch_atc_structure_and_prompt_rules() -> None:
     out = atc.patch_atc_flow(fixture)
     by = {s["id"]: s for s in out["steps"]}
     fw = by["mk1_fw_upgrade"]["actions"]
-    assert any(a.get("operation") == "firmware_upgrade" for a in fw if a.get("type") == "execute")
+    fw_up = next(a for a in fw if a.get("type") == "execute" and a.get("operation") == "firmware_upgrade")
+    assert fw_up["params"]["firmware"] == atc.FW_FIRMWARE_REF
+    assert fw_up["params"]["target_version"] == "0.0.14.0.0.10"
+    assert "package_path" not in fw_up["params"]
+    vc_up = next(a for a in fw if a.get("type") == "execute" and a.get("operation") == "upload_file")
+    assert vc_up["params"]["path"] == "/sd/.VCal/VCalInput.json"
+    assert vc_up["params"]["local_path"] == "VCalInput.A1SATC.json"
+    assert fw.index(vc_up) > fw.index(fw_up)
     assert not any(a.get("type") == "confirm" for a in fw)
     for sid in ("mk1_signal_cover", "mk1_signal_probe", "mk1_signal_calib", "mk1_signal_estop", "mk2_wp_wireless_signal", "mk2_ext_in"):
         acts = by[sid]["actions"]

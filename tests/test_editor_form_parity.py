@@ -158,7 +158,7 @@ def test_key_ops_param_specs_complete() -> None:
     expected = {
         "set_machine_name": {"sn", "write", "timeout_ms"},
         "probe_charge_test": {"sample_ms", "attempts", "timeout_ms"},
-        "firmware_upgrade": {"target_version", "package_path", "timeout_ms"},
+        "firmware_upgrade": {"firmware", "target_version", "package_path", "timeout_ms"},
         "signal_check": {"path", "baseline", "active_value", "poll_ms", "hold_ms", "check_halt", "expect_halt_reason"},
         "monitor_motion": {"duration_ms", "require_running", "poll_ms", "sample_every_ms", "stop_at_end", "exit_check_led"},
         "ble_scan": {"device_name", "timeout_ms", "poll_ms"},
