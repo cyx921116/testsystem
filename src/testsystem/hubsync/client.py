@@ -22,7 +22,7 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urlencode, urljoin
 
 from ..utils import json_dumps
 from ..version import APP_VERSION
@@ -220,12 +220,34 @@ class HubClient:
         网络错误抛 HubUnreachable，服务端拒绝抛 HubResponseError，校验不过抛 FirmwareChecksumError；
         三种情况都会先清掉临时目录。
         """
+        with self._download_firmware_stream(name, sha256, size) as path:
+            yield path
+
+    def get_firmware_manifest(self, name: str, version: str = "") -> dict[str, Any]:
+        """读取设备侧固件清单（版本号、sha256、大小）：补拉当前版或按需核对指定版本用。"""
+        suffix = f"?{urlencode({'version': version})}" if version else ""
+        return self.request("GET", f"/api/v1/firmware/{quote(str(name), safe='')}/manifest{suffix}")
+
+    @contextmanager
+    def download_firmware_version(self, name: str, version: str) -> Iterator[Path]:
+        """按版本号下载固件（流程钉住 ``名称@版本`` 的历史版本，即使它不是当前发布版）。
+
+        内容哈希与大小取服务端同一响应头 ``X-Firmware-Sha256 / X-Firmware-Size`` 校验。
+        """
+        with self._download_firmware_stream(name, "", 0, version=str(version)) as path:
+            yield path
+
+    @contextmanager
+    def _download_firmware_stream(
+        self, name: str, sha256: str, size: int, version: str = ""
+    ) -> Iterator[Path]:
         expected_sha = str(sha256 or "").strip().lower()
         expected_size = max(0, int(size or 0))
         folder = Path(tempfile.mkdtemp(prefix="testsystem-firmware-"))
         try:
             target = folder / str(name)
-            url = urljoin(f"{self.base_url}/", f"/api/v1/firmware/{quote(str(name), safe='')}/download")
+            suffix = f"?{urlencode({'version': version})}" if version else ""
+            url = urljoin(f"{self.base_url}/", f"/api/v1/firmware/{quote(str(name), safe='')}/download{suffix}")
             request = urllib.request.Request(
                 url,
                 headers={
@@ -237,8 +259,17 @@ class HubClient:
             )
             digest = hashlib.sha256()
             received = 0
-            limit = expected_size if expected_size > 0 else MAX_FIRMWARE_BYTES
             with self._open(request, max(self.timeout, _DOWNLOAD_TIMEOUT_S)) as response:
+                if not expected_sha:
+                    expected_sha = str(response.headers.get("X-Firmware-Sha256") or "").strip().lower()
+                if expected_size <= 0:
+                    try:
+                        expected_size = max(0, int(response.headers.get("X-Firmware-Size") or 0))
+                    except (TypeError, ValueError):
+                        expected_size = 0
+                if not expected_sha or expected_size <= 0:
+                    raise FirmwareChecksumError(f"固件 {name} 服务端响应缺少 sha256 / size 清单头")
+                limit = expected_size
                 with open(target, "wb") as handle:
                     while True:
                         chunk = response.read(_DOWNLOAD_CHUNK)

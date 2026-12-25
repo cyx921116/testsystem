@@ -21,7 +21,7 @@ from .serial_ports import resolve_carvera_port
 
 #: 通讯项配置里指向同一类资源的键
 RESOURCE_LABELS: dict[str, str] = {
-    "serial": "串口", "tcp": "TCP 设备", "can": "CAN 通道", "ble": "蓝牙设备", "mqtt": "MQTT 连接", "jlink": "J-Link",
+    "serial": "串口", "tcp": "TCP 设备", "usb": "USB 设备", "can": "CAN 通道", "ble": "蓝牙设备", "mqtt": "MQTT 连接", "jlink": "J-Link",
     "pyocd": "调试探针",
 }
 
@@ -71,7 +71,9 @@ def resource_key(protocol: str, config: dict[str, Any]) -> str | None:
                 text = str(value or "").strip().lower()
                 text = text[2:] if text.startswith("0x") else text
                 return text or default
-            return f"usb:{part(config.get('usb_vid'), '303a')}:{part(config.get('usb_pid'), '4002')}"
+            key = f"usb:{part(config.get('usb_vid'), '303a')}:{part(config.get('usb_pid'), '4002')}"
+            serial_no = str(config.get("usb_serial") or "").strip()
+            return f"{key}:{serial_no}" if serial_no else key
         if transport == "tcp":
             return _tcp_key(config.get("host"), config.get("tcp_port"))
         return None

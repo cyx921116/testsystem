@@ -67,9 +67,9 @@ const filteredRows = computed<FirmwareRow[]>(() => {
       if (!hit) return false;
     }
     const model = (row.current.product_model || "").trim();
-    if (productFilter.value && (productFilter.value === "(通用)" ? model : model !== productFilter.value)) return false;
+    if (productFilter.value && (productFilter.value === "(通用)" ? Boolean(model) : model !== productFilter.value)) return false;
     const component = (row.current.component || "").trim();
-    if (componentFilter.value && (componentFilter.value === "(通用)" ? component : component !== componentFilter.value)) return false;
+    if (componentFilter.value && (componentFilter.value === "(通用)" ? Boolean(component) : component !== componentFilter.value)) return false;
     return true;
   });
 });

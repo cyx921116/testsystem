@@ -219,3 +219,81 @@ def test_flow_table_roundtrip_probe_alloc_detail_and_new_ops() -> None:
     back = import_table(data, comm_items={"carvera": "carvera"})
     assert back["valid"] is True and back["errors"] == [], back.get("errors")
     assert back["definition"] == compiled
+
+
+MODEL_TS = ROOT / "src" / "testsystem" / "frontend" / "src" / "flow" / "model.ts"
+
+
+def test_modbus_and_jlink_operation_maps_and_param_keys_match_backend() -> None:
+    af = ACTION_FIELDS_VUE.read_text(encoding="utf-8")
+    modbus_keys = set(re.findall(r"^\s{2}(\w+):", _extract_balanced(af, "const modbusOperations"), flags=re.M))
+    jlink_keys = set(re.findall(r"^\s{2}(\w+):", _extract_balanced(af, "const jlinkOperations"), flags=re.M))
+    assert modbus_keys == {
+        "read_holding_registers", "read_input_registers", "read_coils", "read_discrete_inputs",
+        "write_register", "write_coil",
+    }
+    assert jlink_keys == {"read_memory", "write_memory", "read_register", "write_register", "reset", "halt", "go"}
+    # 参数键名与 protocols.py 的 Modbus / J-Link execute 读取键一致
+    for key in ("address", "count", "value"):
+        assert f"updateParam('{key}'" in af
+    for key in ("address", "size", "data", "register", "value"):
+        assert f"updateParam('{key}'" in af
+
+
+def test_flow_editor_materializes_visible_defaults_and_jlink_default_op() -> None:
+    model_ts = MODEL_TS.read_text(encoding="utf-8")
+    assert "export function defaultExecuteParams(" in model_ts
+    create_fn = model_ts[model_ts.index("export function createAction"):model_ts.index("const defaults")]
+    jlink_branch = create_fn[create_fn.index('protocol === "jlink"') : create_fn.index('protocol === "carvera"')]
+    assert '"read_memory"' in jlink_branch
+    assert "read_holding_registers" not in jlink_branch
+
+    af = ACTION_FIELDS_VUE.read_text(encoding="utf-8")
+    change_fn = af[af.index("function onOperationChange"):af.index("function inputValue")]
+    assert "defaultExecuteParams(nextOp, props.protocol)" in change_fn
+    assert "params: {}" not in change_fn
+    assert "...defaultExecuteParams(operation.value, props.protocol)" in af
+
+
+def test_carvera_manual_required_validation_and_negative_jog_defaults() -> None:
+    const_ts = CONSTANTS_TS.read_text(encoding="utf-8")
+    assert "required?: boolean;" in const_ts and "requiredWhen?: string;" in const_ts
+    manual_vue = (ROOT / "src" / "testsystem" / "frontend" / "src" / "pages" / "ManualPage.vue").read_text(encoding="utf-8")
+    assert 'jog: { axis: "X", distance: -1 }' in manual_vue
+    assert 'move: { axis: "X", distance: -10, feed: 1000 }' in manual_vue
+    assert "missingRequiredLabels(op, finalParams)" in manual_vue
+    # 隐藏条件参数不应被 collectParams 带入请求
+    collect_fn = manual_vue[manual_vue.index("function collectParams"):manual_vue.index("function missingRequiredLabels")]
+    assert "if (!specVisible(op, spec)) return;" in collect_fn
+
+
+FLOW_DIR = ROOT / "src" / "testsystem" / "frontend" / "src"
+
+
+def test_hub_shared_editor_components_adapt_to_console_routes_and_shapes() -> None:
+    comm_picker = (FLOW_DIR / "flow" / "CommItemPicker.vue").read_text(encoding="utf-8")
+    assert "shown.summary?.connection" in comm_picker and "shown.summary.connection" not in comm_picker
+    assert 'router.push({ path: "/comm-items" })' in comm_picker and 'path: "/protocols"' in comm_picker
+    assert "hubMode.enabled" in comm_picker
+
+    action_fields = (FLOW_DIR / "flow" / "ActionFields.vue").read_text(encoding="utf-8")
+    assert "firmware.filter((entry) => entry.active)" in action_fields
+    assert "spec.localPicker && !hubMode.enabled" in action_fields
+
+    comm_signals = (FLOW_DIR / "stores" / "commSignals.ts").read_text(encoding="utf-8")
+    fetch_fn = comm_signals[comm_signals.index("export async function loadCommSignals"):]
+    assert fetch_fn.index("if (hubMode.enabled)") < fetch_fn.index("api<SignalResponse>")
+    signal_selector = (FLOW_DIR / "flow" / "SignalSelector.vue").read_text(encoding="utf-8")
+    assert 'v-if="hubMode.enabled"' in signal_selector and "hubMode.enabled || !name.value" in signal_selector
+
+    scripts_vue = (FLOW_DIR / "pages" / "ScriptsPage.vue").read_text(encoding="utf-8")
+    assert "if (!hubMode.enabled && !(await validateScript(false, JSON.parse(submitted))))" in scripts_vue
+    import_modal = (FLOW_DIR / "components" / "ScriptImportModal.vue").read_text(encoding="utf-8")
+    assert "hubMode.enabled || script.enabled" in import_modal and "待发布" in import_modal
+
+
+def test_firmware_generic_filter_keeps_only_unspecified_rows() -> None:
+    for rel in ("pages/FirmwarePage.vue", "hub/pages/FirmwarePage.vue"):
+        src = (FLOW_DIR / rel).read_text(encoding="utf-8")
+        assert "? Boolean(model) :" in src and "? Boolean(component) :" in src
+        assert "? model :" not in src and "? component :" not in src

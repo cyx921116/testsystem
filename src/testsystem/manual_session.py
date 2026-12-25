@@ -92,8 +92,8 @@ class ManualCarveraSession:
     #: XMODEM 文件传输期间固件不运行普通指令解析（? 也不应答），轮询必须避开
     TRANSFER_OPS = {"download_file", "upload_file"}
 
-    #: 紧急/恢复类控制允许等当前短指令收尾后尽快执行（而非直接报忙）
-    CONTROL_OPS = {"abort", "suspend", "resume", "hold", "resume_hold"}
+    #: 紧急/恢复/关主轴类控制允许等当前短指令收尾后尽快执行（而非直接报忙）
+    CONTROL_OPS = {"abort", "suspend", "resume", "hold", "resume_hold", "spindle_off"}
     CONTROL_LOCK_TIMEOUT_S = 3.0
 
     def __init__(self, protocol: Any, config: dict[str, Any]):

@@ -54,6 +54,38 @@ def connect_simulator(admin: TestClient) -> None:
     assert response.status_code == 200, response.text
 
 
+def test_manual_polling_endpoint_controls_diagnose_polling(admin: TestClient) -> None:
+    connect_simulator(admin)
+    try:
+        resp = admin.post("/api/manual/carvera/polling", json={"diagnose": False})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["diagnose_polling"] is False
+        assert admin.get("/api/manual/carvera/state").json()["diagnose_polling"] is False
+        # 关闭 diagnose 后台轮询后 ? 状态查询照常可用
+        st = admin.post("/api/manual/carvera/execute", json={"operation": "status", "params": {}})
+        assert st.status_code == 200 and st.json()["result"]["state"] == "Idle"
+        resp = admin.post("/api/manual/carvera/polling", json={"diagnose": True})
+        assert resp.status_code == 200 and resp.json()["diagnose_polling"] is True
+    finally:
+        admin.post("/api/manual/carvera/disconnect")
+    assert admin.post("/api/manual/carvera/polling", json={"diagnose": True}).status_code == 409
+
+
+def test_monitor_motion_require_running_default_matches_ui_bool_default(admin: TestClient) -> None:
+    connect_simulator(admin)
+    proto = app_module._manual_protocol()
+    assert proto is not None
+    base = {
+        "duration_ms": 1600, "sim_duration_ms": 1600, "start_timeout_ms": 1000,
+        "poll_ms": 200, "sample_every_ms": 200, "stop_at_end": False, "exit_check_led": False,
+    }
+    # 不传 require_running 时按前端 boolDefault: true（开始后必须进入 Run）处理：Idle 下应判未进入 Run
+    omitted = proto.execute("monitor_motion", dict(base))
+    assert omitted["ok"] is False and "未进入 Run" in omitted["reason"]
+    explicit_off = proto.execute("monitor_motion", {**base, "require_running": False})
+    assert explicit_off["ok"] is True
+
+
 def step_script() -> dict:
     """三个纯 set/assert 测试项的 v1 流程：不触碰硬件，调试行为确定。"""
     def step(step_id: str, name: str) -> dict:

@@ -606,6 +606,18 @@ export interface AgingChannelFlow {
   custom: boolean;
 }
 
+/** 通道级连接方式：usb=USB 直连（WinUSB）、serial=串口 COM、tcp=IP；mode 为空表示跟随流程自带。 */
+export type AgingChannelEndpointMode = "" | "usb" | "serial" | "tcp";
+
+export interface AgingChannelEndpoint {
+  mode: AgingChannelEndpointMode;
+  port?: string;
+  host?: string;
+  tcp_port?: number;
+  baudrate?: number;
+  usb_serial?: string;
+}
+
 /** 老化通道：一台产品一个通道，各自一个子进程循环执行流程。 */
 export interface AgingChannel {
   channel_no: number;
@@ -624,6 +636,8 @@ export interface AgingChannel {
   elapsed_s: number;
   /** 流程里的通讯项 → 本通道实际使用的通讯项（没映射的用流程自己的） */
   comm: Record<string, string>;
+  /** 本通道选的物理连接方式与地址（优先于通讯项映射，不改变共用的流程快照） */
+  endpoint: AgingChannelEndpoint;
   /** 本通道生效的流程：跟随任务，或自己另选的（设置时固化了快照） */
   flow: AgingChannelFlow;
   /** 本通道另选了流程时的通讯项列表（含可替换项）；跟随任务时为 null，用 job.flow_comms */

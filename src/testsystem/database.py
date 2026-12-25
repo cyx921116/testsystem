@@ -358,6 +358,7 @@ CREATE TABLE IF NOT EXISTS aging_channels (
     channel_no INTEGER NOT NULL,
     sn TEXT,
     comm_json TEXT NOT NULL DEFAULT '{}',
+    endpoint_json TEXT NOT NULL DEFAULT '{}',
     script_id INTEGER,
     script_name TEXT,
     script_version INTEGER,
@@ -908,6 +909,7 @@ class Database:
                 "script_name": "TEXT",
                 "script_version": "INTEGER",
                 "flow_json": "TEXT NOT NULL DEFAULT ''",
+                "endpoint_json": "TEXT NOT NULL DEFAULT '{}'",
             }.items():
                 if name not in channel_columns:
                     connection.execute(f"ALTER TABLE aging_channels ADD COLUMN {name} {definition}")

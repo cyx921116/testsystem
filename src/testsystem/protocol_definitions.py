@@ -133,9 +133,12 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             field("usb_pid", "USB PID（可选）", default="", placeholder="4002",
                   help="留空 = MakeraZ1 默认 PID 4002。",
                   depends_on={"key": "transport", "value": "usb"}),
-            field("port", "串口号", default="", placeholder="留空 = 自动识别 MakeraZ1（也可填 COM5）",
-                  help="插上设备后自动按 MakeraZ1 找串口（设备换 USB 口、COM 号变了也不用改）；"
-                       "识别不到时才用这里填的口（兼容没有标识的转接板）。",
+            field("usb_serial", "USB 序列号（可选）", default="", placeholder="多台同型号 USB 直连时填写",
+                  help="留空 = 取第一台匹配的 USB 设备（多台同时插时必须填写序列号区分，否则按同一资源互斥）。",
+                  depends_on={"key": "transport", "value": "usb"}),
+            field("port", "串口号", default="", placeholder="填 COM5，或留空自动识别 MakeraZ1",
+                  help="填了 COM 号就固定使用这个串口（多台同时接入时不会串到别的机器）；"
+                       "留空或填 auto 才自动识别 MakeraZ1。",
                   depends_on={"key": "transport", "value": "serial"}),
             field("baudrate", "波特率", "number", 115200,
                   depends_on={"key": "transport", "value": "serial"}),
@@ -401,6 +404,10 @@ def _describe_connection(protocol: str, config: dict[str, Any]) -> str:
         transport = str(config.get("transport", "simulator"))
         if transport == "serial":
             return f"USB 串口 {config.get('port', '')} @ {config.get('baudrate', 115200)}"
+        if transport == "usb":
+            serial_no = str(config.get("usb_serial") or "").strip()
+            suffix = f"（序列号 {serial_no}）" if serial_no else ""
+            return f"USB 直连 {config.get('usb_vid') or '303A'}:{config.get('usb_pid') or '4002'}{suffix}"
         if transport == "tcp":
             return f"WiFi TCP {config.get('host', '')}:{config.get('tcp_port', 2222)}"
         return "内置仿真（无需硬件）"

@@ -400,6 +400,7 @@ watch([draftId, isDirty], ([id, dirty]) => {
 }, { flush: "sync" });
 watch(() => hubMode.flowReload, () => {
   if (hubMode.flowId !== null) void openScript(hubMode.flowId, true);
+  else if (hubMode.enabled) resetRemovedDraft();
 });
 
 // ---------- 草稿打开/新建/复制/启停 ----------
@@ -425,6 +426,17 @@ async function openScript(scriptId: number, force = false, skipConfirm = false) 
   draftVersion.value = full.version;
   draftSavedAt.value = full.draft?.saved_at ?? "";
   draft.value = clone(full.definition);
+  draftKey.value += 1;
+  validation.value = null;
+  clearHistory();
+  markSaved();
+}
+
+function resetRemovedDraft() {
+  draftId.value = null;
+  draftVersion.value = 0;
+  draftSavedAt.value = "";
+  draft.value = newScriptDraft();
   draftKey.value += 1;
   validation.value = null;
   clearHistory();
@@ -723,7 +735,8 @@ async function saveScript() {
     // 目标与内容在进入时就固定：校验/请求往返期间切换流程不会把 A 的内容写进 B
     const targetId = draftId.value;
     const submitted = JSON.stringify(draft.value);
-    if (!await validateScript(false, JSON.parse(submitted))) { toast("请先修正脚本校验错误", "error"); return; }
+    // 终端保存正式版本必须先编译通过；Hub 草稿允许不完整内容先落草稿，发布接口再完整校验
+    if (!hubMode.enabled && !(await validateScript(false, JSON.parse(submitted)))) { toast("请先修正脚本校验错误", "error"); return; }
     const saved = await api<ScriptInfo>(targetId ? `/api/scripts/${targetId}` : "/api/scripts", {
       method: targetId ? "PUT" : "POST",
       body: {
@@ -901,7 +914,8 @@ async function onScriptsChanged() {
     return;
   }
   const current = data.scripts.find((script) => script.id === draftId.value);
-  if (!current || current.version === draftVersion.value) return;
+  // Hub 批量导入写入的是草稿（不升 version），不能用 version 相等判断“没变化”
+  if (!current || (!hubMode.enabled && current.version === draftVersion.value)) return;
   if (isDirty.value) {
     toast("编辑器里打开的流程已被导入的新版本替换；当前草稿有未保存的修改，再保存会覆盖新版本", "error");
     return;

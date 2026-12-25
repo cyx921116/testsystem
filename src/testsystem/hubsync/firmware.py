@@ -17,7 +17,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from ..flasher import DEFAULT_FIRMWARE_COMPONENTS, FlashError, delete_firmware, load_firmware_index, register_firmware
+from ..flasher import DEFAULT_FIRMWARE_COMPONENTS, FlashError, delete_firmware, find_firmware, load_firmware_index, register_firmware
 from ..utils import json_dumps, utc_now
 from .client import FirmwareChecksumError, HubClient, HubError
 
@@ -28,27 +28,69 @@ RETRY_MAX_S = 300.0
 ERROR_AFTER_ATTEMPTS = 3
 
 
-def dependencies(definition: Any, staged: set[str]) -> list[str]:
-    """流程里写死引用的固件名中，还没到位的那几个（``${变量}`` 写法要到运行时才知道，不管）。
-
-    名称@版本 的钉住写法按名字部分比对（同步队列按固件名走）。
-    """
+def _flash_refs(definition: Any) -> list[str]:
     from ..compiler import iter_test_nodes
 
+    refs: list[str] = []
+    if not isinstance(definition, dict):
+        return refs
+    for node in iter_test_nodes(definition):
+        for action in (node.get("actions") if isinstance(node, dict) else None) or []:
+            if isinstance(action, dict) and action.get("type") == "flash":
+                raw = action.get("firmware")
+                if isinstance(raw, str) and raw.strip() and "${" not in raw and raw.strip() not in refs:
+                    refs.append(raw.strip())
+    return refs
+
+
+def stage_missing_flow_firmware(connection: Any, definition: Any, revision: int) -> None:
+    """把流程引用、但本机还没有的固件（钉住的 ``名称@版本`` 或本机缺失的裸名）补进下载队列。
+
+    钉住的版本以 ``名称@版本`` 作为队列主键、``op='pinned'`` 存进 ``sync_firmware``：下载时指定版本并以
+    ``set_active=False`` 入库，不动本机当前版本指针；同一队列键已在表里时 ``DO NOTHING`` 不重置重试次数。
+    """
+    refs = _flash_refs(definition)
+    if not refs:
+        return
+    now = utc_now()
+    index = load_firmware_index()
+    for ref in refs:
+        if "@" in ref:
+            base, _, version = ref.rpartition("@")
+            if not base or not version:
+                continue
+            try:
+                find_firmware(ref)
+                continue
+            except FlashError:
+                pass
+            connection.execute(
+                "INSERT INTO sync_firmware(name, op, revision, payload_json, attempts, next_attempt_at, last_error, "
+                "created_at, updated_at) VALUES (?, 'pinned', ?, ?, 0, NULL, '', ?, ?) ON CONFLICT(name) DO NOTHING",
+                (ref, int(revision or 0), json_dumps({"version": version, "base_name": base}), now, now),
+            )
+        elif not any(item.get("name") == ref for item in index):
+            connection.execute(
+                "INSERT INTO sync_firmware(name, op, revision, payload_json, attempts, next_attempt_at, last_error, "
+                "created_at, updated_at) VALUES (?, 'fetch_current', ?, ?, 0, NULL, '', ?, ?) ON CONFLICT(name) DO NOTHING",
+                (ref, int(revision or 0), json_dumps({"version": ""}), now, now),
+            )
+
+
+def dependencies(definition: Any, staged: set[str]) -> list[str]:
+    """流程写死引用的固件依赖中还没到位的那几个（``${变量}`` 写法到运行时才知道，不管）。
+
+    裸名按固件名等队列里的发布版变更；``名称@版本`` 还要等对应的钉住版本下载队列项（``staged`` 里的同名键）。
+    """
     names: list[str] = []
     if not isinstance(definition, dict) or not staged:
         return names
-    for node in iter_test_nodes(definition):
-        for action in (node.get("actions") if isinstance(node, dict) else None) or []:
-            if not isinstance(action, dict) or action.get("type") != "flash":
-                continue
-            name = action.get("firmware")
-            if not isinstance(name, str) or "${" in name:
-                continue
-            name = name.strip()
-            base = name.rpartition("@")[0] if "@" in name else name
-            if base in staged and base not in names:
-                names.append(base)
+    for ref in _flash_refs(definition):
+        base = ref.rpartition("@")[0] if "@" in ref else ref
+        if base in staged and base not in names:
+            names.append(base)
+        if "@" in ref and ref in staged and ref not in names:
+            names.append(ref)
     return names
 
 
@@ -165,6 +207,10 @@ def _install(db: Any, client: HubClient, name: str, payload: dict[str, Any]) -> 
     component = str(payload.get("component") or "").strip()
     if component and component not in db.firmware_components():
         component = ""
+    if not str(payload.get("version") or "").strip() or not str(payload.get("sha256") or "").strip():
+        # fetch_current 补拉队列项只记了固件名：先向 Hub 要当前发布版的完整清单再下载校验
+        meta = client.get_firmware_manifest(name)
+        payload = {**payload, "version": meta["version"], "sha256": meta["sha256"], "size": meta["size"]}
     sha256 = str(payload.get("sha256") or "").strip().lower()
     with client.download_firmware(name, sha256, int(payload.get("size") or 0)) as path:
         entry = register_firmware(
@@ -209,12 +255,19 @@ def process(db: Any, client: HubClient, row: Any) -> bool:
     payload = json.loads(row["payload_json"] or "{}")
     revision = int(row["revision"] or 0)
     try:
-        if _in_use(db, name):
-            raise HubError("有烧录任务正在使用这份固件，等任务结束后自动更新")
-        if row["op"] == "delete" or payload.get("deleted"):
-            _remove(name)
+        if row["op"] == "pinned":
+            # 钉住的指定版本：不动当前 active 指针、不替换正在使用的当前版本文件，直接存成非当前版本
+            base, _, version = name.rpartition("@")
+            version = str(payload.get("version") or version)
+            with client.download_firmware_version(base, version) as path:
+                register_firmware(path, version, "", "", "", set_active=False)
         else:
-            _install(db, client, name, payload)
+            if _in_use(db, name):
+                raise HubError("有烧录任务正在使用这份固件，等任务结束后自动更新")
+            if row["op"] == "delete" or payload.get("deleted"):
+                _remove(name)
+            else:
+                _install(db, client, name, payload)
     except (HubError, FlashError, OSError, ValueError) as exc:
         attempts = int(row["attempts"] or 0) + 1
         message = str(exc)[:500]
@@ -266,7 +319,7 @@ def pending(db: Any) -> list[dict[str, Any]]:
             payload = {}
         items.append(
             {
-                "name": row["name"],
+                "name": str(payload.get("base_name") or str(row["name"]).rpartition("@")[0]) if row["op"] == "pinned" else row["name"],
                 "op": row["op"],
                 "version": str(payload.get("version") or ""),
                 "revision": int(row["revision"] or 0),

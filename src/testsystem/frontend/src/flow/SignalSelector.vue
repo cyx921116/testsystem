@@ -6,6 +6,7 @@
 import { computed, ref, watch } from "vue";
 import type { SignalInfo } from "../lib/types";
 import { loadCommSignals } from "../stores/commSignals";
+import { hubMode } from "../stores/hubMode";
 
 const props = defineProps<{ comm: string; protocol?: string; value: string[] }>();
 const emit = defineEmits<{ change: [keys: string[]] }>();
@@ -19,8 +20,10 @@ const filter = ref("");
 const selected = computed(() => new Set(props.value || []));
 
 async function load(force = false) {
-  if (!name.value) {
+  if (hubMode.enabled || !name.value) {
     items.value = [];
+    loading.value = false;
+    error.value = "";
     return;
   }
   loading.value = true;
@@ -91,10 +94,56 @@ function removeUnknown(key: string) {
 function labelOf(key: string): string {
   return items.value.find((item) => item.key === key)?.label || key;
 }
+
+// Hub 控制台不保存各终端的信号点表：只维护流程里已选/手输的信号键名（键名规则与后端 SIGNAL_KEY_PATTERN 一致）
+const hubKeyInput = ref("");
+const hubKeyError = ref("");
+const SIGNAL_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+function addHubKey() {
+  const key = hubKeyInput.value.trim();
+  hubKeyError.value = "";
+  if (!SIGNAL_KEY_RE.test(key)) {
+    hubKeyError.value = "键名需以字母或下划线开头，只含字母、数字、下划线（最长 64 位）";
+    return;
+  }
+  if ((props.value || []).includes(key)) {
+    hubKeyError.value = `信号 ${key} 已在列表里`;
+    return;
+  }
+  if ((props.value || []).length >= 64) {
+    hubKeyError.value = "最多选择 64 个设备信号";
+    return;
+  }
+  emitKeys([...(props.value || []), key]);
+  hubKeyInput.value = "";
+}
 </script>
 
 <template>
   <div class="signal-selector">
+    <template v-if="hubMode.enabled">
+      <div class="signal-selector-head">
+        <strong>设备信号</strong><small>已选 {{ (value || []).length }} / 64</small><span />
+        <button v-if="(value || []).length && !hubMode.cloud" type="button" class="signal-selector-clear" @click="clearAll">清空</button>
+      </div>
+      <p class="signal-selector-note">
+        信号点表在各终端的「通讯配置」里维护。这里保留并编辑流程勾选的信号键名，不会把未加载目录的键误报为“已不存在”。
+      </p>
+      <div class="signal-hub-tags">
+        <span v-for="key in (value || [])" :key="key" class="signal-hub-tag">
+          <code>{{ key }}</code>
+          <button type="button" :title="`移除 ${key}`" :aria-label="`移除 ${key}`" @click="removeUnknown(key)">×</button>
+        </span>
+        <span v-if="!(value || []).length" class="signal-selector-note">尚未选择信号</span>
+      </div>
+      <form v-if="!hubMode.cloud" class="signal-hub-add" @submit.prevent="addHubKey">
+        <input v-model="hubKeyInput" class="signal-selector-filter" placeholder="输入信号键名后添加" spellcheck="false" aria-label="信号键名">
+        <button type="submit" class="btn btn-secondary btn-small" :disabled="!hubKeyInput.trim()">添加</button>
+      </form>
+      <p v-if="hubKeyError" class="signal-selector-note error">{{ hubKeyError }}</p>
+    </template>
+    <template v-else>
     <div class="signal-selector-head">
       <strong>设备信号</strong>
       <small v-if="!loading && !error">已选 {{ (value || []).length }} / {{ total }}</small>
@@ -136,6 +185,7 @@ function labelOf(key: string): string {
         </div>
       </div>
     </template>
+    </template>
 
     <p v-if="(value || []).length" class="signal-selector-value">
       执行时写入：
@@ -156,6 +206,13 @@ function labelOf(key: string): string {
 .signal-selector-note { padding: 4px 2px 7px; color: var(--text-3); font-size: 10.5px; line-height: 1.6; }
 .signal-selector-note.error { color: var(--fail); }
 .signal-selector-note.warning { color: var(--warning); }
+.signal-hub-tags { display: flex; flex-wrap: wrap; gap: 5px; margin: 4px 0 7px; }
+.signal-hub-tag { display: inline-flex; align-items: center; gap: 5px; padding: 2px 4px 2px 7px; border: 1px solid var(--border-strong); border-radius: 5px; background: var(--surface-3); font-size: 11px; }
+.signal-hub-tag code { color: var(--text); font: 11px var(--mono); }
+.signal-hub-tag button { color: var(--text-3); padding: 0 3px; font-size: 13px; line-height: 1; }
+.signal-hub-tag button:hover { color: var(--fail); }
+.signal-hub-add { display: flex; align-items: center; gap: 6px; }
+.signal-hub-add .signal-selector-filter { flex: 1; }
 .signal-selector-note code { margin: 0 4px; font-size: 10px; }
 .signal-selector-group { margin-bottom: 7px; }
 .signal-selector-group-head { display: flex; align-items: center; gap: 6px; padding: 3px 2px; color: var(--text-2); font-size: 10.5px; cursor: pointer; }

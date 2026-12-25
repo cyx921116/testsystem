@@ -914,3 +914,62 @@ def test_unpublished_flow_numeric_id_never_reused(hub):
     with hub.db.transaction() as connection:
         allocated = next_flow_numeric_id(connection)
     assert allocated > second["id"]
+
+
+def test_comm_items_response_matches_terminal_shape_and_frame_preview_auth(hub) -> None:
+    from testsystem.hub.features import allowed
+
+    items = hub.client.get("/api/comm-items").json()
+    assert items and all(
+        "summary" in item and "connection" in item["summary"]
+        and item["protocol_label"] and "driver_available" in item
+        and "managed" in item and "used_by" in item
+        for item in items
+    )
+    demo_frame = {
+        "fields": [
+            {"type": "hex", "value": "AA 55"},
+            {"type": "uint16", "value": "${cmd}"},
+            {"type": "checksum", "algorithm": "sum8"},
+        ]
+    }
+    preview = hub.client.post("/api/comm/frame-preview", json={"frame": demo_frame, "variables": {"cmd": 1}})
+    assert preview.status_code == 200 and preview.json()["error"] == "" and preview.json()["length"] == 5
+    missing = hub.client.post("/api/comm/frame-preview", json={"frame": demo_frame, "variables": {}})
+    assert missing.status_code == 200 and missing.json()["error"]
+
+    engineer = {"role": "engineer", "features": ["scripts"]}
+    assert allowed(engineer, "POST", "/api/comm/frame-preview") is True
+    assert not allowed({"role": "operator", "features": []}, "POST", "/api/comm/frame-preview")
+
+
+def test_discard_unpublished_draft_removes_shell_and_published_keeps_version(hub) -> None:
+    client = hub.client
+    draft_flow = create_flow(client, definition(name="未发布草稿"))
+    assert draft_flow["version"] == 0
+    discarded = client.post(f"/api/scripts/{draft_flow['id']}/draft/discard")
+    assert discarded.status_code == 200 and discarded.json().get("deleted") is True
+    assert client.get(f"/api/scripts/{draft_flow['id']}").status_code == 404
+    assert all(item["id"] != draft_flow["id"] for item in client.get("/api/scripts").json())
+
+    pub = create_flow(client, definition(name="已发布流程"))
+    assert publish(client, pub["id"]).status_code == 200
+    current_version = client.get(f"/api/scripts/{pub['id']}").json()["version"]
+    modified = definition(name="已发布流程-草稿改动")
+    assert client.put(f"/api/scripts/{pub['id']}", json={"definition": modified}).status_code == 200
+    resp = client.post(f"/api/scripts/{pub['id']}/draft/discard")
+    assert resp.status_code == 200 and resp.json()["flow"]["version"] == current_version
+    assert client.get(f"/api/scripts/{pub['id']}").status_code == 200
+    summary = next(item for item in client.get("/api/scripts").json() if item["id"] == pub["id"])
+    assert summary["version"] == current_version and summary["has_draft"] is False
+
+
+def test_hub_draft_save_allows_incomplete_but_publish_validates(hub) -> None:
+    flow = create_flow(hub.client, definition(name="草稿先存"))
+    bad = definition(name="草稿先存-半成品")
+    bad["steps"][0]["actions"].append({"type": "not_a_real_action"})
+    saved = hub.client.put(f"/api/scripts/{flow['id']}", json={"definition": bad})
+    assert saved.status_code == 200, saved.text
+    assert hub.client.get(f"/api/scripts/{flow['id']}").json()["has_draft"] is True
+    rejected = publish(hub.client, flow["id"])
+    assert rejected.status_code == 422

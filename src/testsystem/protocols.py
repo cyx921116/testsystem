@@ -22,6 +22,7 @@ import math
 import re
 import select
 import socket
+import sys
 import threading
 import time
 from collections import deque
@@ -29,6 +30,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from .camera_ws import CameraWsError, fetch_camera_jpeg, jpeg_size
 from .carvera import (
     CMD_ESTOP,
     CMD_HOLD,
@@ -76,6 +78,7 @@ from .carvera import (
     redact_command,
     redact_params,
 )
+from .config import data_dir
 from .data_codec import CODEC_OVERRIDE_KEYS, decode_payload, encode_payload
 from .flasher import jlink_interface
 from .hostwifi import HostAp, HostWifiError, find_network, strongest
@@ -86,6 +89,12 @@ from .utils import resolve_path
 
 class CommandInterrupted(BaseException):
     """运行/调试中止触发的在途通讯中断：继承 BaseException，避免被协议内部重试的 except Exception 吞掉。"""
+
+
+_SIM_CAMERA_JPEG_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//"
+    "wAALCAAwAEABAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/ANJm1nUPEeqWlnrH2OCz8rav2ZJM70yeTz1B/OrH9leIv+ho/wDJCP8Axo/srxF/0NH/AJIR/wCNH9leIv8AoaP/ACQj/wAajt7HXbq2iuIPFW6KZA6N/Z6DKkZB59qk/srxF/0NH/khH/jR/ZXiL/oaP/JCP/Gq6trOn+I9LtLzWPtkF55u5fsyR42JkcjnqR+VWNH/AORu8Q/9u3/os1v0UVneHf8AkW9L/wCvOL/0AVzuv/8ACEf2zcf21/x/fL5v+u/ujH3eOmOlZ3/Ftf8AP2mtyf7N/bnhT7D/AMevkzeT1+55Q29eemOvNWdH/wCRu8Q/9u3/AKLNb9FFZ3h3/kW9L/684v8A0AVW1DUtcgvZIrLw99rgXG2b7ake7gZ+UjIwcj8Kr/2v4l/6FT/yox/4Ul+8sniXwy88XkyslwXj3BtjGMZGR1weM0afbwXXijxHDcwxzRN9l3JIoZT8hPIPvWl/YGi/9AfT/wDwGT/Cj+wNF/6A+n/+Ayf4Uf2Bov8A0B9P/wDAZP8ACqGg6JpEugadLLpVi8j2sTMzW6EsSgyScdaqah4Pae9klsrnT7SBsbYf7Jhk28DPzHk5OT+NV/8AhCbv/oKaf/4JYKsy2MWneIfDVvEkKsBceY0UKxCR/KUFtq8AnFW9H/5G7xD/ANu3/os1v0UVneHf+Rb0v/rzi/8AQBXO6/8A8IR/bNx/bX/H98vm/wCu/ujH3eOmOlZ3/Ftf8/aa3J/s39ueFPsP/Hr5M3k9fueUNvXnpjrzSsus6f4j1S7s9H+2QXnlbW+0pHjYmDweepP5VY/tXxF/0K//AJPx/wCFH9q+Iv8AoV//ACfj/wAKP7V8Rf8AQr/+T8f+FQ2V5r1lZQWkXhljHBGsaltQjyQowM8deKm/tXxF/wBCv/5Px/4Uf2r4i/6Ff/yfj/wquq6zqHiPS7u80f7HBZ+bub7Skmd6YHA56gfnX//Z"
+)
 
 
 class ProtocolError(RuntimeError):
@@ -1203,14 +1212,21 @@ class CarveraProtocol(BaseProtocol):
     #: 探测失败也别把长等待拖在超时路径上
     BUSY_PROBE_TIMEOUT_MS = 1500
 
+    #: M3 开主轴默认应答超时：真机固件要等主轴升到目标转速才回 ok（实测 M3 S10000 约 2.5s），
+    #: 不能被普通指令的 2s 默认超时误判为未应答；调用方显式传 timeout_ms 时仍尊重
+    SPINDLE_ON_TIMEOUT_MS = 15000
+    #: M5 关主轴同样实测约 2.5~3.2s 才回 ok（主轴停转确认/内部同步），给 10s 默认预算避免误报超时
+    SPINDLE_OFF_TIMEOUT_MS = 10000
+
     #: 忙时也必须放行的指令：状态/诊断是探测手段本身；Player 族（play/abort/suspend/resume/
     #: goto/buffer/progress/upload/download）与 estop 是“内联应答命令”——固件的串口分发
     #: 在加工中照样运行，play 会回「Currently printing, abort print first」这类拒绝而不是
-    #: 无应答，abort/estop 恰恰是加工中最需要的中止手段；$X/reset 是解锁与重启的逃生通道。
+    #: 无应答，abort/estop 恰恰是加工中最需要的中止手段；$X/reset 是解锁与重启的逃生通道；
+    #: M5 是关主轴逃生指令——A1S 主轴转动期间 ? 状态就是 RUN，若把 RUN 当运动忙拦截 M5 会永远关不掉主轴。
     #: 这些指令不参与“未应答拦截”，超时也不进未应答标记（否则一台正在加工的机器会把
     #: 唯一能停它的命令拦在门外）
     ALWAYS_ALLOWED = frozenset({
-        CMD_STATUS, "diagnose", CMD_ESTOP, "$X", "M999", "reset",
+        CMD_STATUS, "diagnose", CMD_ESTOP, "$X", "M999", "reset", "M5",
         "play", "progress", "abort", "suspend", "resume", "goto", "buffer", "upload", "download",
     })
 
@@ -1689,6 +1705,7 @@ class CarveraProtocol(BaseProtocol):
                 return
             for frame in self._parser.feed(data):
                 self._note_rx_frame(frame)
+                self._note_late_ok(frame)
                 if self._poll_quiet and frame.type in {PTYPE_STATUS_RES, PTYPE_DIAG_RES}:
                     continue
                 name = self._FRAME_NAMES.get(frame.type, "未知")
@@ -1833,6 +1850,7 @@ class CarveraProtocol(BaseProtocol):
             if frame.type == PTYPE_NORMAL_INFO:
                 text = frame.text
                 if command in {CMD_STATUS, "diagnose"}:
+                    self._note_late_ok(frame)
                     if text:
                         log_comm("EVT", f"跳过异步/无关文本帧：{text[:80]}")
                     continue
@@ -2808,6 +2826,15 @@ class CarveraProtocol(BaseProtocol):
             "——可能被当前固件静默丢弃或不支持，确认指令与设备状态后再试"
         )
 
+    def _note_late_ok(self, frame: CarveraFrame) -> None:
+        """上一条超时未应答的指令，其迟到的 ok 在后续清理/轮询时被吸收：确认已收尾，清掉未应答标记。"""
+        if not self._unacked_command or frame.type != PTYPE_NORMAL_INFO:
+            return
+        lines = [line.strip() for line in frame.text.splitlines() if line.strip()]
+        if any(self.TERMINAL_OK.match(line) for line in lines):
+            log_comm("EVT", f"收到上一条指令 {self._unacked_command} 迟到的 ok，清除未应答标记")
+            self._unacked_command = ""
+
     def _settle_unacked(self, command: str) -> None:
         """上一条指令还没等到应答时按协议拦住新下发：固件执行完上一条之前不应答新指令。
 
@@ -3024,6 +3051,8 @@ class CarveraProtocol(BaseProtocol):
         """execute 的无锁实现：把结构化操作映射为规约指令并校验参数范围。"""
         if operation == "ble_scan":
             return self._ble_scan(params)  # 纯电脑侧蓝牙扫描，不依赖串口/USB 已连上（重启期间也能扫）
+        if operation == "camera_snapshot":
+            return self._camera_snapshot(params)  # 纯电脑侧走 WiFi 摄像头流抓图保存，不占用串口/指令通道
         self.connect()
         if operation == "signal_check":
             return self._signal_check(params)
@@ -3159,6 +3188,11 @@ class CarveraProtocol(BaseProtocol):
             # $H 会等三轴回零跑完才回 ok，不能用通讯项默认 2s 超时；显式 timeout_ms 才覆盖
             home_timeout = timeout if params.get("timeout_ms") not in (None, "") else max(timeout, self.HOME_TIMEOUT_MS)
             return self.request(self.FIXED_COMMANDS["home"], timeout_ms=home_timeout)
+        if operation == "spindle_off":
+            # M5 物理停主轴很快但固件回 ok 要 2.5~3.2s：超时内等住 ok 返回成功，避免前端误判失败回滚开关；
+            # M5 首词在 ALWAYS_ALLOWED 里，即使上一条未回 ok 或状态为 RUN 也照常直达设备
+            m5_timeout = int(params.get("timeout_ms") or max(timeout, self.SPINDLE_OFF_TIMEOUT_MS))
+            return self.request(self.FIXED_COMMANDS["spindle_off"], timeout_ms=m5_timeout)
         if operation in self.FIXED_COMMANDS:
             return self._fixed_command(operation, timeout)
         if operation == "set_work_position":  # G10L20P0<axis><value>（菜单 X=0 / Set X，规约 2.4-8~16）
@@ -3204,7 +3238,8 @@ class CarveraProtocol(BaseProtocol):
             rpm = int(params.get("rpm", 0))
             if not 0 <= rpm <= 15000:
                 raise ProtocolError("主轴转速取值范围为 0~15000（规约 M3）")
-            return self.request(f"M3 S{rpm}", timeout_ms=timeout)
+            m3_timeout = int(params.get("timeout_ms") or max(timeout, self.SPINDLE_ON_TIMEOUT_MS))
+            return self.request(f"M3 S{rpm}", timeout_ms=m3_timeout)
         if operation == "spindle_speed":
             return self._spindle_speed(params)
         if operation == "spindle_fan_on":  # M811 S<n>（主轴风扇 20~100）
@@ -3352,6 +3387,98 @@ class CarveraProtocol(BaseProtocol):
             raise ProtocolError(f"本地标定文件写入失败（{target}）：{exc}") from None
         return {"path": str(target), "bytes": len(encoded)}
 
+    def _camera_snapshot(self, params: dict[str, Any]) -> dict[str, Any]:
+        """从设备 WiFi 摄像头流（ws://host:82/ws_video）抓一帧 JPEG 自动保存到本机。
+
+        纯电脑侧操作，不依赖也不占用串口/TCP 指令通道；默认按 sn 参数的最后 7 个字符命名为
+        ``<SN后7位>.jpg``（也可传 filename 指定），默认存到 ``<data_dir>/camera_images/``
+        （相对 save_dir 按数据目录解析）。保存后用系统默认看图软件打开（仿真模式不弹窗），
+        抓完立即断开摄像头 WebSocket，不抢占后续实时画面。
+        """
+        import os
+        import subprocess
+
+        is_sim = str(self.config.get("transport", "simulator")) == "simulator"
+        host = str(params.get("host") or "192.168.4.1").strip()
+        port = int(params.get("port") or 82)
+        timeout_ms = int(params.get("timeout_ms") or 15000)
+        skip_frames = int(params.get("skip_frames", 1))
+        min_bytes = max(64, int(params.get("min_bytes") or 512))
+
+        if params.get("simulate_fail"):
+            raise ProtocolError("摄像头抓图模拟失败（simulate_fail=True）")
+        frames_seen = 0
+        if is_sim:
+            import base64
+            jpg = base64.b64decode(_SIM_CAMERA_JPEG_B64)
+            width, height = jpeg_size(jpg)
+            frames_seen = skip_frames + 1
+        else:
+            try:
+                jpg, frames_seen = fetch_camera_jpeg(
+                    host, port, timeout_ms=timeout_ms, skip_frames=skip_frames, min_bytes=min_bytes,
+                )
+            except CameraWsError as exc:
+                raise ProtocolError(
+                    f"摄像头图像自动抓取失败（ws://{host}:{port}/ws_video）：{exc}。"
+                    "请确认电脑已连接机器 WiFi 热点，且浏览器等其它页面没有占用摄像头画面（同一时刻只服务一个观众）"
+                ) from exc
+            width, height = jpeg_size(jpg)
+
+        raw_name = str(params.get("filename") or "").strip()
+        if not raw_name:
+            sn = str(params.get("sn") or "").strip()
+            if not sn:
+                raise ProtocolError("camera_snapshot 缺少 sn 或 filename 参数，无法命名保存图片")
+            if sn.lower() in {"null", "none", "undefined"}:
+                raise ProtocolError(f"机器 SN 无效（回读/输入为 {sn}）：无法按 SN 后 7 位命名图片，请检查扫码 SN")
+            raw_name = sn[-7:]
+        safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name).strip(". ")
+        safe_stem = re.sub(r"\.(jpe?g)$", "", safe_stem, flags=re.IGNORECASE).strip(". ")
+        if not safe_stem:
+            raise ProtocolError(f"摄像头图片文件名无效：{raw_name!r}")
+
+        base_dir = Path(str(self.config.get("camera_save_root") or data_dir()))
+        raw_dir = str(params.get("save_dir") or "").strip()
+        target_dir = Path(raw_dir) if raw_dir else base_dir / "camera_images"
+        if not target_dir.is_absolute():
+            target_dir = base_dir / target_dir
+        target = (target_dir / f"{safe_stem}.jpg").resolve()
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + ".tmp")
+            tmp.write_bytes(jpg)
+            os.replace(tmp, target)
+        except OSError as exc:
+            raise ProtocolError(f"摄像头图像保存失败（{target}）：{exc}") from None
+
+        want_open = bool(params.get("open_file", True)) and not is_sim
+        opened = False
+        if want_open:
+            try:
+                if os.name == "nt":
+                    os.startfile(str(target))  # type: ignore[attr-defined]
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                opened = True
+            except Exception:
+                opened = False
+
+        message = f"摄像头图像已自动保存：{target}（{len(jpg)} 字节"
+        if width and height:
+            message += f"，{width}x{height}"
+        message += "）"
+        message += "，已自动打开图片" if opened else "，可在上述路径查看"
+        log_comm("EVT", message)
+        return {
+            "ok": True, "path": str(target), "dir": str(target.parent), "filename": target.name,
+            "bytes": len(jpg), "width": width, "height": height, "frames_seen": frames_seen,
+            "host": host, "port": port, "opened": opened, "message": message,
+        }
+
     def _raw_frame(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
         """按固件收包格式解析用户输入的完整帧并原样下发，收集应答帧。
 
@@ -3468,10 +3595,33 @@ class CarveraProtocol(BaseProtocol):
                    f"H{self._num(params, 'clearance')}")
         return f"buffer {command}" if buffered else command
 
+    @staticmethod
+    def _resolve_local_existing_file(raw_path: str, subdir: str | Path) -> Path:
+        """本地源文件（NC / 固件包）查找：优先用流程给的路径，不存在时按文件名到运行数据目录对应子目录找。
+
+        流程库里可能保存了开发机绝对路径（如 D:\\PythonPro\\...\\data\\nc\\x.nc），换到产线机器解压到其它盘符
+        或目录后原路径不存在；回退到 <data_dir>/<subdir>/<文件名> 后发布包开箱即用。都找不到时返回原路径，
+        由调用方原有的文件读取报错原样抛出。
+        """
+        p = Path(str(raw_path))
+        if p.is_file():
+            return p
+        rel = Path(subdir) / p.name
+        candidates = [
+            Path(data_dir()) / rel,
+            Path(sys.executable).resolve().parent / "data" / rel,
+            Path(__file__).resolve().parents[2] / "src" / "data" / rel,
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return p
+
     def _upload_local_if_given(self, params: dict[str, Any], device_path: str, timeout_ms: int) -> None:
         """play/config_and_run 的可选 local_path：给了本地文件就先上传到设备目标路径再执行。"""
-        local_path = str(params.get("local_path", "")).strip()
-        if local_path:
+        local_raw = str(params.get("local_path", "")).strip()
+        if local_raw:
+            local_path = str(self._resolve_local_existing_file(local_raw, "nc"))
             upload_params = {
                 "local_path": local_path,
                 "path": device_path,
@@ -3929,6 +4079,9 @@ class CarveraProtocol(BaseProtocol):
         remote_name = remote_path.rstrip("/").rsplit("/", 1)[-1] or "download.nc"
         local_raw = self._required(params, "local_path")
         local_path = Path(local_raw)
+        if local_path.is_absolute() and not Path(local_path.anchor).exists():
+            # 流程写死了本机盘符绝对路径（如开发机 D:\...），产线机器无该盘符时回退到数据目录 download 下
+            local_path = Path(data_dir()) / "download" / local_path.name
         if local_raw.endswith(("/", "\\")) or local_path.is_dir():
             local_path = local_path / remote_name
         local_root = params.get("local_root") or self.config.get("download_root")
@@ -4542,6 +4695,7 @@ class CarveraProtocol(BaseProtocol):
                 "upgraded": False, "simulated": False, "reason": "未配置升级包路径 package_path",
                 "summary": "固件升级未执行：缺少 package_path",
             }
+        pkg_path = str(self._resolve_local_existing_file(pkg_path, Path("firmware") / "packages"))
         try:
             header = Path(pkg_path).read_bytes()[:32]
         except OSError as exc:
@@ -4682,7 +4836,7 @@ class CarveraProtocol(BaseProtocol):
         sample_every_s = max(0.1, min(float(params.get("sample_every_ms", 20000) or 20000) / 1000.0, 60.0))
         stop_at_end = bool(params.get("stop_at_end", True))
         exit_check_led = bool(params.get("exit_check_led", True))
-        require_running = bool(params.get("require_running", False))
+        require_running = bool(params.get("require_running", True))
         start_timeout_s = max(1.0, min(float(params.get("start_timeout_ms", 10000) or 10000) / 1000.0, 60.0))
         stop_timeout_s = max(5.0, min(float(params.get("stop_timeout_ms", 45000) or 45000) / 1000.0, 90.0))
 
@@ -5255,8 +5409,8 @@ class _CarveraSimIO:
 class _CarveraSerialIO:
     """USB 串口传输（pyserial，可选依赖）；句柄被系统重置（USB 重新枚举等）后自动重连。
 
-    串口号支持“自动识别 MakeraZ1”：识别到设备（或配置留空）时用识别到的口——
-    设备换 USB 口、COM 号变了也不用改配置；识别不到才用配置里显式填的口。
+    显式填写串口号时固定用该口（多台设备同时接入不会串机）；配置留空或填 auto 时才自动识别
+    MakeraZ1（换 USB 口、COM 号变了也不用改配置）。
     close() 之后不再自动重连：断开连接必须让出串口，不能被在途请求的重连重新占住。
     """
 
@@ -5278,7 +5432,7 @@ class _CarveraSerialIO:
         self._serial = self._open()
 
     def _open(self) -> Any:
-        """解析串口并打开（识别 MakeraZ1 优先）；识别不到且没配置串口时给出带串口列表的错误。"""
+        """解析串口并打开（显式配置优先，留空/auto 自动识别）；失败给出带串口列表的错误。"""
         port, reason = resolve_carvera_port(self._config.get("port"))
         if not port:
             raise ProtocolError(describe_serial_error())
@@ -5321,7 +5475,7 @@ class _CarveraSerialIO:
             time.sleep(delay)
             self._check_released()
             try:
-                # 每次重连都重新识别 MakeraZ1：USB 重新枚举后 COM 号可能已经变了
+                # 每次重连都重新解析串口：自动模式下 USB 重枚举后 COM 号可能已变；显式模式固定回原口
                 handle = self._open()
                 handle.reset_input_buffer()
                 self._serial = handle
@@ -5461,10 +5615,33 @@ class _CarveraUsbIO:
 
     @property
     def endpoint(self) -> str:
-        """给连接状态/日志显示的设备标识（VID:PID）。"""
+        """给连接状态/日志显示的设备标识（VID:PID，配置 usb_serial 时附上序列号）。"""
         vid = _usb_id(self._config.get("usb_vid"), CARVERA_USB_VID)
         pid = _usb_id(self._config.get("usb_pid"), CARVERA_USB_PID)
-        return f"{vid:04X}:{pid:04X}"
+        serial_no = str(self._config.get("usb_serial") or "").strip()
+        return f"{vid:04X}:{pid:04X}" + (f"（{serial_no}）" if serial_no else "")
+
+    def _find_device(self, vid: int, pid: int) -> Any:
+        """按 VID/PID 找 USB 设备；配置 usb_serial 时在同型号设备里按描述符序列号精确匹配。"""
+        import usb.core
+
+        serial_no = str(self._config.get("usb_serial") or "").strip()
+        if not serial_no:
+            return usb.core.find(idVendor=vid, idProduct=pid, backend=_usb_backend())
+        devices = list(usb.core.find(find_all=True, idVendor=vid, idProduct=pid, backend=_usb_backend()) or [])
+        seen: list[str] = []
+        for item in devices:
+            try:
+                candidate = str(item.serial_number or "").strip()
+            except Exception:
+                candidate = ""
+            seen.append(candidate or "（无序列号）")
+            if candidate == serial_no:
+                return item
+        detail = f"，当前同 VID/PID 设备序列号：{'、'.join(seen)}" if seen else ""
+        raise ProtocolError(
+            f"未找到 USB 序列号为「{serial_no}」的 MakeraZ1 USB 设备（{vid:04X}:{pid:04X}）{detail}"
+        )
 
     def _open(self) -> None:
         """找到设备、claim 接口、取 bulk 端点；失败抛 ProtocolError（占用/没插都说明原因）。"""
@@ -5473,7 +5650,7 @@ class _CarveraUsbIO:
 
         vid = _usb_id(self._config.get("usb_vid"), CARVERA_USB_VID)
         pid = _usb_id(self._config.get("usb_pid"), CARVERA_USB_PID)
-        device = usb.core.find(idVendor=vid, idProduct=pid, backend=_usb_backend())
+        device = self._find_device(vid, pid)
         if device is None:
             raise ProtocolError(
                 f"未检测到 MakeraZ1 USB 设备（{vid:04X}:{pid:04X}）：请确认 USB 线已插好"

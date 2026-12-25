@@ -168,7 +168,7 @@
 | GET | `/api/flasher/config` | 固件烧录 | → `{backend, config}`（视图 = 通道配置里的默认通道，兼容旧字段） | 401 / 403 |
 | PUT | `/api/flasher/config` | 固件烧录 | `{backend, config?: 参数对象}` → `{backend, config}`；同步成通道配置的默认通道（兼容旧接口） | 422 `不支持的烧录后端：…` |
 | POST | `/api/flasher/test` | 固件烧录 | `{backend, config?}` → `{ok, message}`。用请求体里的参数探测，不保存 | 422 `不支持的烧录后端：…` |
-| GET | `/api/serial-ports` | 固件烧录、烧录台、通讯配置、手动控制 | → `[{device, description, hwid}]`（本机串口枚举，不连接） | 409 缺 pyserial |
+| GET | `/api/serial-ports` | 固件烧录、烧录台、通讯配置、手动控制、老化测试 | → `[{device, description, hwid}]`（本机串口枚举，不连接） | 409 缺 pyserial |
 | GET | `/api/flash-bench` | 烧录台 | → `{rows: [{backend, param, product, firmware, sn, target, config, options}], row_job_ids: [(int\|null)], updated_at?}`。烧录台上次保存的工位、每行参数、任务级烧录选项与各工位绑定的任务 ID（程序重启/换浏览器/切页返回后自动恢复；从未保存过或旧版状态没有 `row_job_ids` 时为空数组） | 401 / 403 |
 | PUT | `/api/flash-bench` | 烧录台 | `{rows: [{backend, param, product, firmware, sn, target, config?, options?}] (≤64), row_job_ids?: [(int\|null)] (≤64)}` → 同结构 + `updated_at`。整体保存烧录台工作台状态（已选工位、连接/固件/SN/槽位、该行已保存的烧录参数、任务级烧录选项与工位当前绑定的任务）；参数（含 timeout_ms 等）原样保存、原样下发，单终端一份 | 422 `烧录台状态过大…`（超过 64KB） |
 | POST | `/api/flash-jobs` | 烧录台 | `{items: [{profile? 或 backend?+config?, firmware, sn?, target?, product_model?, options?}] (1–32), station?}` → 201 `任务[]`。烧录台批量提交：行内手动烧录传 `backend` + 本行 `config`（串口随任务保存在 `flash_jobs.config_json`，不会写进通道），按命名通道提交只传 `profile`；`product_model` 为产品主索引（烧录台行选产品随任务/追溯记录留痕，固件登记的产品与所选不一致时拒绝，通用固件放行）；`options` 为任务级烧录选项（见下方「烧录任务」，不传走默认），随任务存 `flash_jobs.options_json` 并在执行时与后端默认合并；每条任务独立执行，并行上限 = 设置 `flash_job_parallel`；提交前校验通道/固件/串口占用 | 409 `烧录通道…不存在` / `固件未登记` / `未选择串口` / `串口 … 正被 … 占用` / `同一批里被选了两次`；422 `固件 … 登记的产品是 … 与所选产品 … 不一致` |
@@ -287,12 +287,13 @@
 | GET | `/api/aging/flow-preview` | 老化测试 | `?script_id=` → `{script_id, name, version, enabled, supported, message, steps: [{id, name, protocol, comm}], comms: [{name, protocol, label}], variables: [可作监控变量的变量名]}` | 404 |
 | GET | `/api/aging/jobs` | 老化测试 | → `[{id, name, product_model, script_id, script_version, script_name, operator, created_at, total, running, idle, pass, fail, stopped}]` | — |
 | POST | `/api/aging/jobs` | 老化测试 | `{name(≤64), script_id, channels?(默认 4), config?: 老化参数}` → 201 `任务详情`。固化流程快照并建通道。`script_id` / `channels` 与老化参数里的数值都是**严格整数**（JSON `true`/`false` 与文本数字按 422 拒收） | 404 流程不存在；422 流程不能用于老化（含控制节点或烧录动作）/ 参数越界 |
-| GET | `/api/aging/jobs/{job_id}` | 老化测试 | → `任务详情`（通道实时状态，页面每 2 秒轮询） | 404 |
+| GET | `/api/aging/jobs/{job_id}` | 老化测试 | → `任务详情`（通道实时状态与 `endpoint` 连接方式，页面每 2 秒轮询；`aging_channels` 新增 `endpoint_json` 列，老库启动自动补列） | 404 |
 | PATCH | `/api/aging/jobs/{job_id}` | 老化测试 | `{name?, config?}` → `任务详情`。**传了 `config` 就是整体替换**，请带上全部参数；运行中的通道按启动时的参数跑完 | 404；422 |
 | DELETE | `/api/aging/jobs/{job_id}` | 老化测试 | → `{message}`。连同通道与轮次记录一起删 | 404；409 还有通道在运行 |
 | POST | `/api/aging/jobs/{job_id}/channels` | 老化测试 | `{count?(默认 1)}` → `任务详情`（通道总数 ≤ 64） | 404；422 超过上限 |
 | DELETE | `/api/aging/jobs/{job_id}/channels/{channel_no}` | 老化测试 | → `任务详情`。只能删从未启动过的通道 | 404；409 已启动过 |
-| PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/comm` | 老化测试 | `{mapping: {流程里的通讯项名: 实际使用的通讯项名}}` → `任务详情`。类型必须一致；映射按通道生效的流程校验（通道另选了流程就按它的快照） | 404；409 通道运行中；422 通讯项不存在 / 类型不一致 |
+| PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/comm` | 老化测试 | `{mapping: {流程里的通讯项名: 实际使用的通讯项名}}` → `任务详情`。类型必须一致；映射按通道生效的流程校验（通道另选了流程就按它的快照）。通道设了 `endpoint` 连接方式时，被覆盖的目标通讯引用以 `endpoint` 为准 | 404；409 通道运行中；422 通讯项不存在 / 类型不一致 |
+| PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/endpoint` | 老化测试 | `{mode: ""\|"usb"\|"serial"\|"tcp", port?, host?, tcp_port?, baudrate?, usb_serial?}` → `任务详情`（通道 `endpoint` 返回保存值）。通道级物理连接覆盖：**不改流程、各通道仍共用任务默认流程快照**。`usb`=WinUSB 直连（仅流程含 Carvera 通讯项时可选；`usb_serial` 可选，多台同 VID/PID 时用于按 USB 描述符序列号选设备并参与资源互斥）；`serial` 必填 `port`（如 `COM5`，`baudrate` 省略则沿用流程通讯项）；`tcp` 必填 `host`，`tcp_port` 省略时取流程通讯项端口或 2222。作用范围：流程含 Carvera 通讯项时覆盖这些 Carvera 引用（底层仍是 `carvera` 协议，`config.transport` 分别为 `usb`/`serial`/`tcp`）；否则覆盖流程的通用 `serial`/`tcp`/`wifi` 引用（串口模式转 `serial` 驱动、IP 模式转 `tcp` 驱动，测试项 `protocol` 与 `comm` 同步解析，`serial` 编解码/超时等公共设置保留；非 Carvera 流程选 `usb` 报 422）。通道绑定 SN 且目标为 `carvera` 时启动快照自动写入 `expected_sn = 通道 SN`。`mode: ""` 清除覆盖并恢复通讯项映射/流程自带 | 404；409 通道运行中（含并发启动守卫）；422 参数缺失/越界、流程不支持所选方式 |
 | PUT | `/api/aging/jobs/{job_id}/channels/{channel_no}/script` | 老化测试 | `{script_id: int \| null}` → `任务详情`。给通道单独另选流程（`null` = 清除，回到跟随任务流程）；设置时固化流程快照，换了流程会清空该通道的通讯项映射。通道详情里 `flow`（`{script_id, script_name, script_version, custom}`）与 `flow_comms`（仅 `custom` 时下发，跟随任务时为 `null`，用任务级的 `flow_comms`） | 404；409 通道运行中；422 流程不能用于老化（含控制节点等） |
 | POST | `/api/aging/jobs/{job_id}/channels/{channel_no}/sn` | 老化测试 | `{sn}` → `任务详情`。换 SN 会清掉上一台的统计 | 404；409 |
 | POST | `/api/aging/jobs/{job_id}/channels/{channel_no}/reset` | 老化测试 | → `任务详情`。解绑 SN、统计清零、回到未开始；轮次记录不删 | 404；409 通道运行中 |
@@ -403,7 +404,8 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 | POST | `/api/v1/enroll` | 接入码（或开放接入） | `{station_code(1~64), device_id(8~64), code?, app_version?, name?}（电脑名，终端在服务端上的显示名）}` → `{token, device, hub_version, hub_id, server_time, created}`。终端自助接入：不需要设备 token，凭接入码（服务端是开放接入时不用码）用自己的工站编号登记，换回这台终端的设备 token，之后照常用它。**`token` 只在这次响应里出现**；`hub_id` 与握手返回的一致。已停用的终端任何方式都不能接入；每次接入（成功或被拒）记一条操作日志「终端自助接入」（等管理员处理的被拒——被停用、编号被占用、还没开放自助接入——同一终端同一原因 10 分钟内只记第一条）。仅厂内服务端 | 403 `主服务端没有开放终端自助接入` / `主服务端要求接入码` / 接入码不正确、已失效、只能用于别的工站、已被另一台终端使用 / 终端已被管理员停用 / 云端汇总服务不接受终端接入；409 `detail.code = station_taken`：工站编号已被另一台终端占用（开放接入与通用接入码不顶替；专属接入码第一次被使用时可以），`detail` 另带 `station_code`、`last_seen_at`；422 工站编号为空或是 `*`；429 同一来源接入码连续错 8 次，锁定 10 分钟（被拒的 `detail` 都是 `{message, code, …}`） |
 | POST | `/api/v1/master/push` | 设备 token | `{entity: flow\|product\|station\|firmware\|repair, key, op: upsert\|delete, base_revision, payload}` → `{revision, entity, key, …}`。`base_revision` 与当前一致才接受并追加变更日志；内容相同视为已同步 | 409 版本冲突（`detail` 带远端实体）/ 仍被流程引用不能删；422 流程编译、产品工站绑定、固件未释放；403 云端的站点接入账号不能直接推送 |
 | GET | `/api/v1/master/changes` | 设备 token | `?since=&limit=(默认 200，≤500)&wait=(秒，≤60)` → `{latest, next_since, has_more, changes: [{revision, entity, key, op, payload}]}`（`payload` 是实体**当前**内容，删除为墓碑）。带 `wait` 且没有新变更时在服务端挂起，一有变更立即返回 | 401 |
-| GET | `/api/v1/firmware/{name}/download` | 设备 token | → 固件文件（流式），响应头 `X-Firmware-Sha256`、`X-Firmware-Size`。仅厂内服务端 | 404 `固件 … 没有发布到服务器`；410 仓库里的文件缺失 |
+| GET | `/api/v1/firmware/{name}/download` | 设备 token | `?version=(可选，默认当前发布版；给了就下载该具体版本，用于流程钉住 名称@版本)` → 固件文件（流式），响应头 `X-Firmware-Sha256`、`X-Firmware-Size`。仅厂内服务端 | 401；404 `固件 … 没有发布到服务器`；410 仓库里的文件缺失 |
+| GET | `/api/v1/firmware/{name}/manifest` | 设备 token | `?version=(可选，默认当前发布版)` → `{name, version, active, size, sha256}`。设备侧只读固件清单：终端补拉缺失固件前取版本号 / 哈希 / 大小，或核对指定版本。仅厂内服务端 | 401；404 `固件 … 没有发布到服务器` |
 | GET | `/api/v1/update/latest` | 设备 token | `?platform=(windows-x64 等)` → `{package: {id, version, platform, filename, size, sha256, notes, published_at}\|null}`。当前发布给该平台的更新包清单；没有发布过时 `package` 为 null（终端当作已是最新）。仅厂内服务端 | 401 |
 | GET | `/api/v1/update/download/{package_id}` | 设备 token | → 更新包文件（流式），响应头 `X-Update-Sha256`、`X-Update-Size`。仅厂内服务端 | 404 更新包没有发布到服务器（可能已被替换）；410 仓库里的文件缺失 |
 | POST | `/api/v1/status` | 设备 token | 心跳：`{device_id, app_version?, master_cursor, run?: {run_id, sn, product_model, flow_uid, flow_name, started_at, elapsed_ms, total, done, passed, failed, skipped}, debug?: bool, aging?: {job_id, name, started_at, channels: [{channel_no, sn, status, cycle, cycles}]}, flash?: 烧录台任务数, pending?: 待上传数量}` → `{ok, server_time, latest_revision}`（终端发现比自己的新就立刻去拉） | 401；409 token 已绑定到另一台终端；403 云端的站点接入账号 |
@@ -481,7 +483,7 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
 | POST | `/api/scripts/{script_id}/publish` | 流程编排 | `{rebase?: bool}` → `{message, flow, revision, changed}`。完整校验 → 内容变了版本 +1 并启用 → 写变更日志、唤醒终端的长轮询 → 清掉草稿。内容没变只清草稿 | 404；409 `没有待发布的修改` / `流程还没有内容：先保存草稿再发布` / 起草之后正式版本被别人更新过（对比后带 `rebase` 重试即覆盖）；422 校验不通过 |
-| POST | `/api/scripts/{script_id}/draft/discard` | 流程编排 | → `{ok, flow}`。放弃草稿，正式版本不受影响 | 404；409 没有待发布的草稿 |
+| POST | `/api/scripts/{script_id}/draft/discard` | 流程编排 | 已发布流程放弃草稿 → `{ok, flow}`，正式版本不受影响；从未发布过的流程（version=0）连同草稿行一起移除 → `{ok, deleted: true, id, name, message}`（不留空壳流程） | 401 / 403；404 流程不存在 |
 | POST | `/api/scripts/{script_id}/enable` | 流程编排 | → `{message, …}`。重新启用已停用的流程，不升版本；下发到各终端 | 404；409 `流程还没有发布，先发布再启用 / 停用` |
 | GET | `/api/scripts/{script_id}/distribution` | 登录即可 | `?site=` → 这份流程下发到各终端的进度：哪几台已经拿到、哪几台还没拉（离线 / 版本落后） | 404 |
 | POST | `/api/comm-items` | 流程编排 | `{name?(≤40，留空自动生成), protocol(≤32), label(≤40)}` → 201 `{message, …}`。只登记名字 / 协议类型 / 显示名，不含连接配置 | 422 `不支持的协议类型：…` / 名字不合法；409 是内置通讯项的名字 / `通讯项 … 已存在` |

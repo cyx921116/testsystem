@@ -10,6 +10,7 @@ import { previewTestNodes } from "../flow/preview";
 import { api } from "../lib/api";
 import type { MasterItem, ScriptInfo } from "../lib/types";
 import { data } from "../stores/data";
+import { hubMode } from "../stores/hubMode";
 import { toast } from "../stores/toast";
 import AppModal from "./AppModal.vue";
 import NavIcon from "./NavIcon.vue";
@@ -167,7 +168,7 @@ const jsonFormat = computed(() =>
 const jsonCommItems = computed(() => (jsonDefinition.value ? commNames(jsonDefinition.value) : []));
 const tableCommItems = computed(() => (table.value?.valid ? table.value.comm_items : []));
 const replaceCandidates = computed(() =>
-  data.scripts.filter((script) => script.enabled && script.product_model === form.value.product_model));
+  data.scripts.filter((script) => (hubMode.enabled || script.enabled) && script.product_model === form.value.product_model));
 
 /** 默认的导入目标：流程库里有同名、同型号、同工站的启用流程就替换它（存为新版本），否则新建。 */
 function defaultTarget() {
@@ -226,7 +227,7 @@ function selectOptions(
 function findMatch(productModel: string, stationCode: string, name?: string): ScriptInfo | null {
   if (!productModel) return null;
   const candidates = data.scripts.filter((script) =>
-    script.enabled && script.product_model === productModel && (script.station_code || "") === stationCode);
+    (hubMode.enabled || script.enabled) && script.product_model === productModel && (script.station_code || "") === stationCode);
   if (!candidates.length) return null;
   if (name !== undefined) return candidates.find((script) => script.name === name.trim()) || null;
   return candidates.length === 1 ? candidates[0] : null;
@@ -284,7 +285,9 @@ async function importBundle() {
       try {
         const saved = await saveDefinition(entry.definition, entry.target);
         entry.status = "done";
-        entry.result = entry.target === "create" ? `已新建（v${saved.version}）` : `已替换为新版本 v${saved.version}`;
+        entry.result = hubMode.enabled
+          ? (entry.target === "create" ? "已新建草稿（待发布）" : "已保存到草稿（待发布）")
+          : (entry.target === "create" ? `已新建（v${saved.version}）` : `已替换为新版本 v${saved.version}`);
         succeeded += 1;
       } catch (error) {
         entry.status = "failed";
@@ -319,7 +322,9 @@ async function saveOne() {
   try {
     const saved = await saveDefinition(definition, target.value);
     const updating = target.value !== "create";
-    toast(updating ? `已替换为「${saved.name}」的新版本 v${saved.version}` : `已导入流程「${saved.name}」（v${saved.version}）`, "success");
+    toast(hubMode.enabled
+      ? `已把「${saved.name}」${updating ? "保存到草稿" : "导入为草稿"}：发布后各终端生效`
+      : (updating ? `已替换为「${saved.name}」的新版本 v${saved.version}` : `已导入流程「${saved.name}」（v${saved.version}）`), "success");
     emit("imported", saved);
   } catch (error) {
     toast((error as Error).message, "error");
@@ -484,7 +489,7 @@ function requestClose() {
 
     <template v-if="mode !== 'pick'" #footer>
       <span class="footer-note">
-        {{ mode === "bundle" ? "替换 = 用文件里的内容存为新版本，历史报告不受影响；导入后流程库自动刷新，这里保留每一行的结果。" : "" }}
+        {{ mode === "bundle" ? (hubMode.enabled ? "替换 = 把文件内容写入该流程的草稿（保存草稿后需「发布并下发」各终端才更新）；" : "替换 = 用文件里的内容存为新版本，历史报告不受影响；") + "导入后流程库自动刷新，这里保留每一行的结果。" : "" }}
       </span>
       <button class="btn btn-ghost" type="button" :disabled="busy || saving" @click="emit('close')">关闭</button>
       <button

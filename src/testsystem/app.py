@@ -260,8 +260,8 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("*", "/api/flash-jobs", frozenset({"flash"})),
     # 烧录记录（按 SN 追溯、导出 CSV、下载工具日志）：烧录台/报告中心/固件烧录均可查
     ("*", "/api/flash-records", frozenset({"flash", "reports", "firmware"})),
-    # 串口列表给烧录通道/通讯配置/手动控制的串口下拉用（只读枚举，不建立连接）
-    ("GET", "/api/serial-ports", frozenset({"firmware", "flash", "protocols", "manual"})),
+    # 串口列表给烧录通道/通讯配置/手动控制/老化通道的连接下拉用（只读枚举，不建立连接）
+    ("GET", "/api/serial-ports", frozenset({"firmware", "flash", "protocols", "manual", "aging"})),
     # 老化测试：任务、通道的启动/停止与记录导出（扫码/不扫码都在这个功能里）
     ("*", "/api/aging", frozenset({"aging"})),
 )
@@ -555,6 +555,17 @@ class AgingCommPayload(BaseModel):
     """通道的通讯项映射：{流程里的通讯项名字: 本通道实际使用的通讯项名字}，留空表示不替换。"""
 
     mapping: dict[str, str]
+
+
+class AgingEndpointPayload(BaseModel):
+    """通道连接方式：usb=USB 直连（WinUSB，仅 Carvera 协议流程）、serial=串口 COM、tcp=IP；空串清除。"""
+
+    mode: Literal["", "usb", "serial", "tcp"] = ""
+    port: str = Field(default="", max_length=64)
+    host: str = Field(default="", max_length=128)
+    tcp_port: StrictInt | None = Field(default=None, ge=1, le=65535)
+    baudrate: StrictInt | None = Field(default=None, ge=1200, le=4000000)
+    usb_serial: str = Field(default="", max_length=128)
 
 
 class AgingScriptPayload(BaseModel):
@@ -3844,6 +3855,13 @@ def remove_aging_channel(job_id: str, channel_no: int) -> dict[str, Any]:
 def set_aging_comm(job_id: str, channel_no: int, payload: AgingCommPayload) -> dict[str, Any]:
     """设置通道的通讯项映射（这个通道用哪个串口/CAN 通讯项）；通道运行中 409。"""
     return aging_manager.set_comm(job_id, channel_no, payload.mapping)
+
+
+@app.put("/api/aging/jobs/{job_id}/channels/{channel_no}/endpoint")
+@_aging_errors
+def set_aging_endpoint(job_id: str, channel_no: int, payload: AgingEndpointPayload) -> dict[str, Any]:
+    """设置通道连接方式（USB 直连 / 串口 / IP）及本通道地址参数，共用任务默认流程；运行中 409。"""
+    return aging_manager.set_endpoint(job_id, channel_no, payload.model_dump())
 
 
 @app.put("/api/aging/jobs/{job_id}/channels/{channel_no}/script")

@@ -273,15 +273,55 @@ def create_firmware_router(ctx: HubContext) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["Hub 固件分发"])
     require_device = device_dependency(ctx.identity)
 
-    @router.get("/firmware/{name}/download")
-    def download(name: str, device: Any = Depends(require_device)) -> FileResponse:
-        """下载一份已发布的固件文件（流式返回）；响应头带 sha256 与大小，终端据此校验。"""
+    @router.get("/firmware/{name}/manifest")
+    def manifest(
+        name: str,
+        version: str = Query(default="", max_length=64),
+        device: Any = Depends(require_device),
+    ) -> dict[str, Any]:
+        """设备侧只读固件清单：默认当前发布版；``?version=x.y`` 取指定版本（含版本号、sha256、大小）。"""
         db = ctx.data_for(device["site_code"])
-        row = db.one(
-            "SELECT name, size, sha256 FROM firmware WHERE name = ? AND deleted_at IS NULL "
-            "ORDER BY active DESC, revision DESC LIMIT 1",
-            (name,),
-        )
+        ver = str(version or "").strip()
+        if ver:
+            row = db.one(
+                "SELECT name, version, active, size, sha256 FROM firmware WHERE name = ? AND version = ? "
+                "AND deleted_at IS NULL ORDER BY revision DESC LIMIT 1",
+                (name, ver),
+            )
+        else:
+            row = db.one(
+                "SELECT name, version, active, size, sha256 FROM firmware WHERE name = ? AND deleted_at IS NULL "
+                "ORDER BY active DESC, revision DESC LIMIT 1",
+                (name,),
+            )
+        if row is None:
+            raise HTTPException(404, f"固件 {name} 没有发布到服务器")
+        return {
+            "name": str(row["name"]), "version": str(row["version"]), "active": bool(row["active"]),
+            "size": int(row["size"]), "sha256": str(row["sha256"]),
+        }
+
+    @router.get("/firmware/{name}/download")
+    def download(
+        name: str,
+        version: str = Query(default="", max_length=64),
+        device: Any = Depends(require_device),
+    ) -> FileResponse:
+        """下载固件文件（流式返回）：默认当前发布版；``?version=x.y`` 取指定版本（流程钉住 名称@版本 用）。"""
+        db = ctx.data_for(device["site_code"])
+        ver = str(version or "").strip()
+        if ver:
+            row = db.one(
+                "SELECT name, size, sha256 FROM firmware WHERE name = ? AND version = ? AND deleted_at IS NULL "
+                "ORDER BY revision DESC LIMIT 1",
+                (name, ver),
+            )
+        else:
+            row = db.one(
+                "SELECT name, size, sha256 FROM firmware WHERE name = ? AND deleted_at IS NULL "
+                "ORDER BY active DESC, revision DESC LIMIT 1",
+                (name,),
+            )
         if row is None:
             raise HTTPException(404, f"固件 {name} 没有发布到服务器")
         try:

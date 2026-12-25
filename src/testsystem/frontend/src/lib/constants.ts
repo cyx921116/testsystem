@@ -186,6 +186,7 @@ export const carveraOperations: Record<string, string> = {
   wifi_disconnect: "断开 WiFi",
   wifi_ap_info: "设备侧扫描查找 WiFi 热点",
   host_wifi_ap_info: "电脑侧扫描查找 WiFi 热点（测机器热点信号）",
+  camera_snapshot: "摄像头抓图自动保存（按 SN 后 7 位命名）",
   ble_scan: "电脑侧蓝牙扫描目标广播名（验证 MK_ 新名生效）",
   softap_refresh: "免断电刷新机器热点（ap disable/enable）",
   firmware_upgrade: "固件在线升级（版本不符自动刷包并复核）",
@@ -216,6 +217,10 @@ export interface CarveraParamSpec {
   number?: boolean;
   bool?: boolean;
   boolDefault?: boolean;
+  /** 提交前必填（空值不发给后端） */
+  required?: boolean;
+  /** 某个布尔开关参数为 true 时本字段必填（如扫描边界开启后 xmax/ymax 必填） */
+  requiredWhen?: string;
   options?: { value: string; label: string }[];
   picker?: "file" | "dir" | "any";
   localPicker?: "open" | "save";
@@ -238,13 +243,13 @@ const carveraLevelingParams: CarveraParamSpec[] = [
 
 export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   play: [
-    { key: "path", label: "G 代码路径（设备端，如 /sd/gcodes/a.nc）", picker: "file" },
+    { key: "path", label: "G 代码路径（设备端，如 /sd/gcodes/a.nc）", required: true, picker: "file" },
     { key: "local_path", label: "本地 G 代码（可选，选择后先上传到设备）", localPicker: "open" },
   ],
-  jog: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "distance", label: "步长（带符号，非 0）", number: true }],
+  jog: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "distance", label: "步长（带符号，非 0）", number: true, required: true }],
   move: [
     { key: "axis", label: "轴", options: carveraAxisOptions },
-    { key: "distance", label: "相对距离（带符号，非 0）", number: true },
+    { key: "distance", label: "相对距离（带符号，非 0）", number: true, required: true },
     { key: "feed", label: "进给 F（留空为 G0 快速移动）", number: true },
     { key: "timeout_ms", label: "超时 ms（等待回 ok 并到位）", number: true },
     { key: "poll_ms", label: "轮询间隔 ms（默认 100）", number: true },
@@ -278,9 +283,9 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "verify_receiver", label: "写后回读校验接收端地址（可选）", bool: true },
     { key: "timeout_ms", label: "超时 ms（默认 5000）", number: true },
   ],
-  set_work_position: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "value", label: "工作坐标值", number: true }],
-  set_work_origin: [{ key: "x", label: "工作原点 X", number: true }, { key: "y", label: "工作原点 Y", number: true }],
-  probe_work_origin: [{ key: "probe_height", label: "Probe Height", number: true }, { key: "tool_diameter", label: "Tool Diameter", number: true }],
+  set_work_position: [{ key: "axis", label: "轴", options: carveraAxisOptions }, { key: "value", label: "工作坐标值", number: true, required: true }],
+  set_work_origin: [{ key: "x", label: "工作原点 X", number: true, required: true }, { key: "y", label: "工作原点 Y", number: true, required: true }],
+  probe_work_origin: [{ key: "probe_height", label: "Probe Height", number: true, required: true }, { key: "tool_diameter", label: "Tool Diameter", number: true, required: true }],
   goto: [
     { key: "target", label: "目标位置", options: [
       { value: "clearance", label: "Clearance" },
@@ -292,12 +297,12 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "x", label: "X（仅路径起点）", number: true },
     { key: "y", label: "Y（仅路径起点）", number: true },
   ],
-  change_tool: [{ key: "tool", label: "刀具号（0~1000，8888 激光，9999 探针模式，-1 卸刀）", number: true }],
-  set_tool_number: [{ key: "tool", label: "刀具号（0~1000，8888 激光，9999 探针模式，-1 空刀）", number: true }],
+  change_tool: [{ key: "tool", label: "刀具号（0~1000，8888 激光，9999 探针模式，-1 卸刀）", number: true, required: true }],
+  set_tool_number: [{ key: "tool", label: "刀具号（0~1000，8888 激光，9999 探针模式，-1 空刀）", number: true, required: true }],
   set_laser_power: [{ key: "percent", label: "激光输出比率 %（10~100）", number: true }],
   spindle_on: [{ key: "rpm", label: "主轴转速（0~15000）", number: true }],
   spindle_speed: [
-    { key: "rpm", label: "目标转速（0~30000）", number: true },
+    { key: "rpm", label: "目标转速（0~30000）", number: true, required: true },
     { key: "expected", label: "稳定后允许范围（留空按 ±5%；如 [22800, 26200]）" },
     { key: "tolerance", label: "抖动容差（连续样本极差，留空按目标 2%）", number: true },
     { key: "samples", label: "连续稳定样本数（默认 3）", number: true },
@@ -320,32 +325,40 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     ] },
     { key: "enabled", label: "开启", bool: true, boolDefault: true },
   ],
-  do_margin: [...carveraXYParams, { key: "scan_margin", label: "扫描边界（Scan Margin）", bool: true }, { key: "xmax", label: "X 最大值（勾选扫描时）", number: true }, { key: "ymax", label: "Y 最大值（勾选扫描时）", number: true }],
-  do_zprobe: [...carveraXYParams, { key: "probe_x", label: "探测点 X 偏移", number: true }, { key: "probe_y", label: "探测点 Y 偏移", number: true }],
-  do_leveling: [...carveraXYParams, ...carveraLevelingParams],
+  do_margin: [
+    ...carveraXYParams.map((s) => ({ ...s, required: true })),
+    { key: "scan_margin", label: "扫描边界（Scan Margin）", bool: true },
+    { key: "xmax", label: "X 最大值（勾选扫描时）", number: true, requiredWhen: "scan_margin" },
+    { key: "ymax", label: "Y 最大值（勾选扫描时）", number: true, requiredWhen: "scan_margin" },
+  ],
+  do_zprobe: [...carveraXYParams.map((s) => ({ ...s, required: true })), { key: "probe_x", label: "探测点 X 偏移", number: true, required: true }, { key: "probe_y", label: "探测点 Y 偏移", number: true, required: true }],
+  do_leveling: [
+    ...carveraXYParams.map((s) => ({ ...s, required: true })),
+    ...carveraLevelingParams.map((s) => ({ ...s, required: true })),
+  ],
   config_and_run: [
-    { key: "path", label: "G 代码路径（设备端）", picker: "file" },
+    { key: "path", label: "G 代码路径（设备端）", required: true, picker: "file" },
     { key: "local_path", label: "本地 G 代码（可选，选择后先上传到设备）", localPicker: "open" },
-    ...carveraXYParams,
+    ...carveraXYParams.map((s) => ({ ...s, required: true })),
     { key: "scan_margin", label: "扫描加工边界", bool: true },
-    { key: "xmax", label: "X 最大值（扫描时）", number: true },
-    { key: "ymax", label: "Y 最大值（扫描时）", number: true },
+    { key: "xmax", label: "X 最大值（扫描时）", number: true, requiredWhen: "scan_margin" },
+    { key: "ymax", label: "Y 最大值（扫描时）", number: true, requiredWhen: "scan_margin" },
     { key: "z_probe", label: "Z 轴高度探测", bool: true },
-    { key: "probe_x", label: "探测点 X 偏移（Z 探测时）", number: true },
-    { key: "probe_y", label: "探测点 Y 偏移（Z 探测时）", number: true },
+    { key: "probe_x", label: "探测点 X 偏移（Z 探测时）", number: true, requiredWhen: "z_probe" },
+    { key: "probe_y", label: "探测点 Y 偏移（Z 探测时）", number: true, requiredWhen: "z_probe" },
     { key: "leveling", label: "自动调平", bool: true },
-    ...carveraLevelingParams,
+    ...carveraLevelingParams.map((s) => ({ ...s, requiredWhen: "leveling" })),
   ],
   set_feed_override: [{ key: "percent", label: "进给倍率 %（50~200）", number: true }],
   set_spindle_override: [{ key: "percent", label: "转速倍率 %（50~200）", number: true }],
   sync_time: [{ key: "timestamp", label: "Unix 时间戳（留空为当前时间）", number: true }],
   list_files: [{ key: "path", label: "目录路径（默认 /sd/gcodes）", picker: "dir" }],
-  mkdir: [{ key: "path", label: "目录路径" }],
-  remove: [{ key: "path", label: "文件/目录路径", picker: "any" }],
-  rename: [{ key: "src", label: "原路径", picker: "any" }, { key: "dst", label: "新路径" }],
-  wifi_connect: [{ key: "ssid", label: "热点名称" }, { key: "password", label: "密码" }],
-  wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}）" }, { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true }],
-  host_wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}，如 ${cfg_name}）" }, { key: "timeout_ms", label: "超时 ms（默认 15000，含触发扫描与轮询）", number: true }],
+  mkdir: [{ key: "path", label: "目录路径", required: true }],
+  remove: [{ key: "path", label: "文件/目录路径", required: true, picker: "any" }],
+  rename: [{ key: "src", label: "原路径", required: true, picker: "any" }, { key: "dst", label: "新路径", required: true }],
+  wifi_connect: [{ key: "ssid", label: "热点名称", required: true }, { key: "password", label: "密码" }],
+  wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}）", required: true }, { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true }],
+  host_wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}，如 ${cfg_name}）", required: true }, { key: "timeout_ms", label: "超时 ms（默认 15000，含触发扫描与轮询）", number: true }],
   ble_scan: [
     { key: "device_name", label: "目标机器名或 MK_ 广播名（支持 ${变量}，留空扫任意 Makera 设备）" },
     { key: "timeout_ms", label: "总扫描上限 ms（默认 15000，轮询直到找到或超时）", number: true },
@@ -359,11 +372,11 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   ],
   firmware_upgrade: [
     { key: "target_version", label: "目标固件版本（已是该版本直接跳过升级）" },
-    { key: "package_path", label: "本地聚合升级包路径（.bin，可点「浏览…」选择）", localPicker: "open" },
+    { key: "package_path", label: "本地聚合升级包路径（.bin，可点「浏览…」选择）", required: true, localPicker: "open" },
     { key: "timeout_ms", label: "升级总超时 ms（含重启与刷运动板，默认 540000）", number: true },
   ],
   signal_check: [
-    { key: "path", label: "信号路径（probe.probe / limits.cover / probe.calib / estop / misc.ext_in）" },
+    { key: "path", label: "信号路径（probe.probe / limits.cover / probe.calib / estop / misc.ext_in）", required: true },
     { key: "baseline", label: "基线值（留空自动读取稳定基线）", number: true },
     { key: "active_value", label: "触发目标值（留空表示偏离基线即触发）", number: true },
     { key: "timeout_ms", label: "监测总窗口 ms（默认 30000）", number: true },
@@ -386,7 +399,7 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "stop_timeout_ms", label: "停机后等待 Idle 超时 ms（默认 45000）", number: true },
   ],
   set_machine_name: [
-    { key: "sn", label: "机器 SN（支持 ${sn}）" },
+    { key: "sn", label: "机器 SN（支持 ${sn}）", required: true },
     { key: "write", label: "写入 SD 配置（否=仅计算目标机器名预览）", bool: true, boolDefault: true },
     { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true },
   ],
@@ -411,40 +424,53 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "path", label: "相对路径（存到 x_calidata 目录内，.txt）" },
     { key: "content", label: "写入的文本内容（支持 ${变量}）" },
   ],
+  camera_snapshot: [
+    { key: "host", label: "摄像头设备 IP（默认 192.168.4.1）" },
+    { key: "port", label: "摄像头流端口（默认 82）", number: true },
+    { key: "sn", label: "机器 SN（取最后 7 位命名，支持 ${变量}）" },
+    { key: "filename", label: "指定文件名（可选，填了则优先于 sn 后 7 位）" },
+    { key: "save_dir", label: "保存目录（留空存数据目录 camera_images，相对路径按数据目录解析）" },
+    { key: "skip_frames", label: "丢弃开头旧帧数（默认 1，取更新的一帧）", number: true },
+    { key: "min_bytes", label: "最小有效 JPEG 字节数（默认 512）", number: true },
+    { key: "timeout_ms", label: "连接与抓帧超时 ms（默认 15000）", number: true },
+    { key: "open_file", label: "保存后自动打开图片（仿真模式不弹窗）", bool: true, boolDefault: true },
+  ],
   switch_transport: [
-    { key: "transport", label: "目标通讯类型（当前支持 tcp）" },
+    { key: "transport", label: "目标通讯类型", options: [{ value: "tcp", label: "WiFi / TCP（当前仅支持）" }] },
     { key: "match_name", label: "机器名（按广播名精确匹配，支持 ${变量}，建议填）" },
     { key: "host", label: "设备 IP（留空先按名字匹配广播，再用通讯项配置）" },
     { key: "tcp_port", label: "TCP 端口（默认 2222）", number: true },
     { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true },
   ],
-  config_set: [{ key: "key", label: "参数键名" }, { key: "value", label: "参数值" }, { key: "timeout_ms", label: "超时 ms（可选）", number: true }],
-  config_get: [{ key: "key", label: "参数键名" }, { key: "timeout_ms", label: "超时 ms（可选）", number: true }],
-  download_file: [{ key: "path", label: "设备文件路径（仅文件，不含目录）", picker: "file" }, { key: "local_path", label: "本地保存路径（填目录会自动补文件名）", localPicker: "save" }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
-  upload_file: [{ key: "local_path", label: "本地文件路径", localPicker: "open" }, { key: "path", label: "设备保存路径" }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
+  config_set: [{ key: "key", label: "参数键名", required: true }, { key: "value", label: "参数值", required: true }, { key: "timeout_ms", label: "超时 ms（可选）", number: true }],
+  config_get: [{ key: "key", label: "参数键名", required: true }, { key: "timeout_ms", label: "超时 ms（可选）", number: true }],
+  download_file: [{ key: "path", label: "设备文件路径（仅文件，不含目录）", required: true, picker: "file" }, { key: "local_path", label: "本地保存路径（填目录会自动补文件名）", required: true, localPicker: "save" }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
+  upload_file: [{ key: "local_path", label: "本地文件路径", required: true, localPicker: "open" }, { key: "path", label: "设备保存路径", required: true }, { key: "timeout_ms", label: "单帧/握手超时 ms（留空取连接配置）", number: true }],
   discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }, { key: "udp_port", label: "UDP 广播端口（默认 3333）", number: true }],
   raw: [
-    { key: "command", label: "原始指令文本" },
+    { key: "command", label: "原始指令文本", required: true },
     { key: "include_info", label: "返回固件信息行（G/M 代码提示行与终帧一并返回）", bool: true },
     { key: "timeout_ms", label: "超时 ms（默认通讯项配置）", number: true },
   ],
   raw_frame: [
-    { key: "frame", label: "完整帧 HEX（帧头 8668…帧尾 55AA，CRC 按当前变体校验）" },
+    { key: "frame", label: "完整帧 HEX（帧头 8668…帧尾 55AA，CRC 按当前变体校验）", required: true },
     { key: "timeout_ms", label: "收应答超时 ms（默认通讯项配置）", number: true },
   ],
 };
 
-/** 手动控制页的指令分组（覆盖 carveraOperations 全部规约指令；wait_for 属流程轮询助手，手动页不露出）。 */
+/** 手动控制页的指令分组（93 个手动常用指令）。carveraOperations 全部 102 个操作都在流程编辑器可选；
+ *  手动页不露出 wait_for（轮询助手）与 8 个流程测试辅助操作：firmware_upgrade / signal_check / monitor_motion /
+ *  set_machine_name / move_machine / probe_charge_test / vcal_wait / write_local_file。 */
 export const manualOpGroups = [
   { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model", "model_info", "sys_time", "sys_time_info", "ftype", "query_time"] },
   { title: "加工控制", ops: ["play", "suspend", "resume", "abort", "hold", "resume_hold", "estop", "unlock", "reset", "sync_time", "playing_file", "timelapse_on", "timelapse_off"] },
   { title: "运动与原点", ops: ["jog", "move", "wait_motion", "home", "set_work_position", "set_work_origin", "probe_work_origin", "goto"] },
   { title: "刀具", ops: ["change_tool", "drop_tool", "calibrate_tool", "set_tool_number"] },
   { title: "激光与探针", ops: ["laser_enter", "laser_exit", "laser_test_enter", "laser_test_exit", "set_laser_power", "probe_pair", "probe_laser_on", "probe_address"] },
-  { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_speed", "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
+  { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
   { title: "探测与调平", ops: ["clear_leveling", "do_margin", "do_zprobe", "do_leveling", "config_and_run"] },
   { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file"] },
-  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "host_wifi_ap_info", "ble_scan", "softap_refresh", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw", "raw_frame"] },
+  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "host_wifi_ap_info", "ble_scan", "camera_snapshot", "softap_refresh", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw", "raw_frame"] },
 ];
 
 /** 老化通道状态的中文说明（与后端 aging.STATUS_LABELS 一致）。 */

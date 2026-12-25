@@ -1,9 +1,8 @@
 """本机串口枚举与 MakeraZ1 自动识别。
 
-Carvera/Makera 设备的串口号不再需要写死：插上设备后，按串口描述或硬件 ID 里是否含
-Makera / Carvera 找到它对应的 COM 口（设备管理器里显示为 MakeraZ1 (USB)）。
-识别不到时仍尊重显式配置的串口号（兼容没有标识的 USB 转接板/老机型）；配置留空且
-识别不到时，报错里带上本机串口列表，方便现场判断。
+显式配置的串口号优先使用，保证多台设备同时接入时各通道各用各的 COM 口；配置留空或填
+``auto`` 时才按串口描述/硬件 ID 里的 Makera / Carvera 自动找 COM 口。自动识别不到时，
+报错里带上本机串口列表，方便现场判断。
 
 资源互斥（``comm_resources``）也用这里的识别结果，避免“配置留空自动连 COM6”却按空串
 登记资源、两个流程同时抢同一个物理串口。
@@ -68,20 +67,16 @@ def find_makera_port(*, allow_single_fallback: bool = False) -> str | None:
 def resolve_carvera_port(configured: Any) -> tuple[str | None, str]:
     """决定这次 Carvera 串口连接用哪个口，返回 (端口, 给人看的原因)。
 
-    优先级：名称识别到的 MakeraZ1 → 配置里的串口号 → （配置留空时）本机唯一串口 → 无。
-    识别到设备时优先用它：设备换 USB 口、COM 号变了也不用改配置。
+    优先级：显式配置的串口号 → （配置留空/auto 时）名称识别到的 MakeraZ1 → （配置留空时）本机唯一串口 → 无。
+    多台 Makera 同时插上时必须尊重显式 COM 口，否则所有通道都会连到识别列表里的第一台。
     """
     text = str(configured or "").strip()
     configured_auto = text.lower() in AUTO_VALUES
-    detected = find_makera_port(allow_single_fallback=configured_auto)
-    if detected:
-        if configured_auto:
-            return detected, f"自动识别 MakeraZ1（{detected}）"
-        if text.upper() == detected.upper():
-            return detected, f"自动识别 MakeraZ1（{detected}）"
-        return detected, f"自动识别 MakeraZ1（{detected}），忽略配置里的 {text}"
     if not configured_auto:
-        return text, f"按配置使用 {text}（未识别到 MakeraZ1）"
+        return text, f"按配置使用 {text}"
+    detected = find_makera_port(allow_single_fallback=True)
+    if detected:
+        return detected, f"自动识别 MakeraZ1（{detected}）"
     return None, "未识别到 MakeraZ1 USB 串口，也没有配置串口号"
 
 

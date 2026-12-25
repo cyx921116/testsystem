@@ -44,6 +44,8 @@ export interface Machine {
   clearTrail(): void;
   readonly tool: number;
   readonly laserMode: boolean;
+  /** 刀盒翻盖进度：0 = 完全打开，1 = 完全合上 */
+  readonly lidProgress: number;
   /** 主轴上装的东西伸出主轴鼻端的长度：铣刀 39、激光模块 54、探针全长 */
   readonly heldLen: number;
 }

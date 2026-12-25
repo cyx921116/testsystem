@@ -297,6 +297,7 @@ def _apply_changes(db: Any, changes: list[dict[str, Any]]) -> None:
             op = str(change.get("op") or "upsert")
             try:
                 if entity == "flow" and op != "delete":
+                    firmware_sync.stage_missing_flow_firmware(connection, payload.get("definition"), revision)
                     needs = firmware_sync.dependencies(payload.get("definition"), firmware_sync.staged_names(connection))
                     if needs:
                         firmware_sync.hold(connection, change, needs)

@@ -22,7 +22,7 @@ import JsonField from "./JsonField.vue";
 import ParseFieldsEditor from "./ParseFieldsEditor.vue";
 import SignalSelector from "./SignalSelector.vue";
 import VariablePicker from "./VariablePicker.vue";
-import { createAction } from "./model";
+import { createAction, defaultExecuteParams } from "./model";
 import type { Action, Assertion } from "./types";
 import { actionLabels } from "./types";
 
@@ -232,7 +232,7 @@ function updateSerialPort(event: Event) {
 }
 
 function updateParam(key: string, value: unknown) {
-  update({ params: { ...params.value, [key]: value } });
+  update({ params: { ...defaultExecuteParams(operation.value, props.protocol), ...params.value, [key]: value } });
 }
 
 /** Carvera execute 兜底参数键：凡 action.params 里存在但预设表单未列出的键，一律照常显示可编辑，绝不隐藏。 */
@@ -247,7 +247,8 @@ function onTypeChange(event: Event) {
 }
 
 function onOperationChange(event: Event) {
-  update({ operation: (event.target as HTMLSelectElement).value, params: {} });
+  const nextOp = (event.target as HTMLSelectElement).value;
+  update({ operation: nextOp, params: defaultExecuteParams(nextOp, props.protocol) });
 }
 
 function inputValue(event: Event): string {
@@ -477,7 +478,7 @@ function openPicker(spec: CarveraParamSpec) {
     <template v-if="protocol === 'carvera'">
       <template v-for="spec in carveraParamSpecs[operation] || []" :key="spec.key">
         <label v-if="spec.number" class="pilot-field">
-          <span>{{ spec.label }}</span>
+          <span>{{ spec.label }}<b v-if="spec.required" class="req-star"> *</b></span>
           <input type="number" step="any" :value="String(params[spec.key] ?? '')" @input="updateParam(spec.key, numberOrEmpty($event))">
         </label>
         <label v-else-if="spec.bool" class="pilot-field">
@@ -494,7 +495,7 @@ function openPicker(spec: CarveraParamSpec) {
         </label>
         <label v-else class="pilot-field">
           <span>{{ spec.label }}</span>
-          <span v-if="spec.localPicker" class="local-pick-wrap">
+          <span v-if="spec.localPicker && !hubMode.enabled" class="local-pick-wrap">
             <input :value="String(params[spec.key] ?? '')" @input="updateParam(spec.key, inputValue($event))">
             <button type="button" class="pilot-secondary-button local-pick-btn" @click="openPicker(spec)">浏览…</button>
           </span>
@@ -505,6 +506,7 @@ function openPicker(spec: CarveraParamSpec) {
             @focus="spec.picker && loadCarveraFileOptions(spec.picker, inputValue($event))"
             @input="updateParam(spec.key, inputValue($event))"
           >
+          <small v-if="spec.localPicker && hubMode.enabled" class="pilot-field-hint">填各终端电脑上的文件路径（流程在终端本机执行，不在 Hub 服务器上读取）。</small>
         </label>
       </template>
       <label v-for="key in extraCarveraParamKeys" :key="`extra-${key}`" class="pilot-field">
@@ -758,17 +760,17 @@ function openPicker(spec: CarveraParamSpec) {
       <span class="pilot-token-wrap">
         <input
           list="pilot-firmware-options"
-          :placeholder="firmware.length ? '选择或输入固件名称' : '固件仓为空，请先在“固件烧录”页面登记'"
+          :placeholder="firmware.length ? '选择或输入固件名称' : (hubMode.enabled ? '固件仓库为空，请先在「固件仓库」上传并释放' : '固件仓为空，请先在“固件烧录”页面登记')"
           :value="String(action.firmware ?? '')"
           @input="update({ firmware: inputValue($event) })"
         >
         <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ firmware: token })" />
       </span>
       <datalist id="pilot-firmware-options">
-        <option v-for="item in firmware" :key="item.id" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 当前版本</option>
+        <option v-for="item in firmware.filter((entry) => entry.active)" :key="item.id" :value="item.name">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 当前版本</option>
         <option v-for="item in firmware.filter((entry) => !entry.active)" :key="item.id" :value="`${item.name}@${item.version}`">v{{ item.version || "?" }} · {{ item.product_model || "通用" }} · 钉住此历史版本</option>
       </datalist>
-      <small class="pilot-field-hint">裸固件名 = 一直烧当前版本（登记新版本自动跟上）；要锁死某版就选「钉住此历史版本」（存成 名称@版本）。候选来自“固件烧录”页的固件仓；也可填 ${变量} 在运行时解析。</small>
+      <small class="pilot-field-hint">裸固件名 = 一直烧当前版本（登记新版本自动跟上）；要锁死某版就选「钉住此历史版本」（存成 名称@版本）。候选来自{{ hubMode.enabled ? "控制台「固件仓库」" : "“固件烧录”页的固件仓" }}；也可填 ${变量} 在运行时解析。</small>
     </label>
     <label class="pilot-field">
       <span>烧录通道（可选）</span>

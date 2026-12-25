@@ -1,11 +1,12 @@
 <script setup lang="ts">
 /**
  * 老化通道卡片：一个通道对应一台产品。显示 SN、状态、轮次/通过/失败、运行时长、正在执行的测试项、
- * 监控变量最近值；没在运行时可以给本通道选流程、选通讯项、绑定 SN、启动；运行中可以停止。
+ * 监控变量最近值；没在运行时可以给本通道选流程、选连接方式（USB/串口/IP）或通讯项、绑定 SN、启动；运行中可以停止。
  */
-import { computed, ref } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import { agingBadgeClass, agingStatusText } from "../lib/constants";
-import type { AgingChannel, AgingJob, ScriptInfo } from "../lib/types";
+import type { AgingChannel, AgingChannelEndpoint, AgingChannelEndpointMode, AgingJob, ScriptInfo } from "../lib/types";
+import { toast } from "../stores/toast";
 
 const props = defineProps<{ channel: AgingChannel; job: AgingJob; scripts: ScriptInfo[] }>();
 const emit = defineEmits<{
@@ -16,6 +17,8 @@ const emit = defineEmits<{
   detail: [];
   flow: [scriptId: number | null];
   comm: [mapping: Record<string, string>];
+  endpoint: [endpoint: AgingChannelEndpoint];
+  refreshPorts: [];
   sn: [sn: string];
 }>();
 
@@ -51,12 +54,122 @@ function actualName(commName: string): string {
   return props.channel.comm[commName] || commName;
 }
 
+const endpointDraft = reactive<{
+  mode: AgingChannelEndpointMode;
+  port: string;
+  host: string;
+  tcp_port: number | string;
+  usb_serial: string;
+}>({ mode: "", port: "", host: "", tcp_port: 2222, usb_serial: "" });
+
+function resetEndpointDraft() {
+  const ep = props.channel.endpoint || { mode: "" };
+  endpointDraft.mode = ep.mode || "";
+  endpointDraft.port = ep.port || "";
+  endpointDraft.host = ep.host || "";
+  endpointDraft.tcp_port = ep.tcp_port ?? 2222;
+  endpointDraft.usb_serial = ep.usb_serial || "";
+}
+// 只在服务端保存值真正变化时重置草稿；2 秒轮询产生的新对象不会打断正在输入的地址
+watch(() => JSON.stringify(props.channel.endpoint || {}), resetEndpointDraft, { immediate: true });
+
+const supportsCarvera = computed(() => flowComms.value.some((comm) => comm.protocol === "carvera"));
+const supportsEndpoint = computed(() =>
+  flowComms.value.some((comm) => ["carvera", "serial", "tcp", "wifi"].includes(comm.protocol)),
+);
+const savedEndpointMode = computed(() => props.channel.endpoint?.mode || "");
+
+function endpointOverrides(commProtocol: string): boolean {
+  if (!savedEndpointMode.value) return false;
+  if (supportsCarvera.value) return commProtocol === "carvera";
+  return ["serial", "tcp", "wifi"].includes(commProtocol);
+}
+
+function endpointSummary(ep: AgingChannelEndpoint | undefined): string {
+  if (!ep?.mode) return "流程自带";
+  if (ep.mode === "usb") return `USB 直连${ep.usb_serial ? `（序列号 ${ep.usb_serial}）` : ""}`;
+  if (ep.mode === "serial") return `串口 ${ep.port || ""}`;
+  return `IP ${ep.host || ""}:${ep.tcp_port || 2222}`;
+}
+
+function endpointPayload(): AgingChannelEndpoint | null {
+  if (!endpointDraft.mode) return { mode: "" };
+  if (endpointDraft.mode === "serial") {
+    const port = endpointDraft.port.trim();
+    return port ? { mode: "serial", port } : null;
+  }
+  if (endpointDraft.mode === "tcp") {
+    const host = endpointDraft.host.trim();
+    const rawPort = String(endpointDraft.tcp_port).trim();
+    const tcpPort = rawPort ? Number(rawPort) : 2222;
+    if (!host || /\s/.test(host) || !Number.isInteger(tcpPort) || tcpPort < 1 || tcpPort > 65535) return null;
+    return { mode: "tcp", host, tcp_port: tcpPort };
+  }
+  const usbSerial = endpointDraft.usb_serial.trim();
+  return usbSerial ? { mode: "usb", usb_serial: usbSerial } : { mode: "usb" };
+}
+
+const endpointDirty = computed(() => {
+  const payload = endpointPayload();
+  if (!payload) return true;
+  const saved = props.channel.endpoint || { mode: "" };
+  if (payload.mode !== (saved.mode || "")) return true;
+  if (payload.mode === "serial") return payload.port !== saved.port;
+  if (payload.mode === "tcp") return payload.host !== saved.host || payload.tcp_port !== (saved.tcp_port || 2222);
+  if (payload.mode === "usb") return (payload.usb_serial || "") !== (saved.usb_serial || "");
+  return false;
+});
+
+function onEndpointMode(event: Event) {
+  endpointDraft.mode = (event.target as HTMLSelectElement).value as AgingChannelEndpointMode;
+  if (endpointDraft.mode === "tcp" && !endpointDraft.tcp_port) endpointDraft.tcp_port = 2222;
+  applyEndpoint(true);
+}
+
+function applyEndpoint(silent = false) {
+  const payload = endpointPayload();
+  if (!payload) {
+    if (!silent) {
+      toast(
+        endpointDraft.mode === "serial" ? "请选择或输入串口号（如 COM5）" : "请填写设备 IP 地址（端口 1~65535，不能含空格）",
+        "error",
+      );
+    }
+    return;
+  }
+  if (silent && !endpointDirty.value) return;
+  emit("endpoint", payload);
+}
+
+function endpointResourceKey(ep: AgingChannelEndpoint | undefined): string {
+  if (!ep?.mode) return "";
+  if (ep.mode === "serial") return `serial:${(ep.port || "").trim().toUpperCase()}`;
+  if (ep.mode === "tcp") return `tcp:${(ep.host || "").trim().toLowerCase()}:${ep.tcp_port || 2222}`;
+  return `usb:${(ep.usb_serial || "").trim() || "__default__"}`;
+}
+
+const endpointConflicts = computed(() => {
+  const mode = props.channel.endpoint?.mode;
+  if (!mode) return [];
+  const mine = endpointResourceKey(props.channel.endpoint);
+  const other = props.job.channels.find(
+    (item) => item.channel_no !== props.channel.channel_no && endpointResourceKey(item.endpoint) === mine,
+  );
+  if (!other) return [];
+  return [mode === "usb" && !props.channel.endpoint.usb_serial
+    ? `与通道 ${other.channel_no} 都选了 USB 直连且未填序列号，会被当成同一台设备，不能同时运行`
+    : `连接目标（${endpointSummary(props.channel.endpoint)}）与通道 ${other.channel_no} 相同，同时运行会冲突`];
+});
+
+/** 未被通道连接方式覆盖的通讯引用（混合流程里的额外仪表等仍可用通讯项映射）。 */
+const remainingMappedComms = computed(() => flowComms.value.filter((comm) => !endpointOverrides(comm.protocol)));
+
 /** 独占型硬件（串口、CAN、蓝牙、J-Link、Carvera）：同一个通讯项不能被两个通道同时打开。 */
 const EXCLUSIVE_PROTOCOLS = new Set(["serial", "can", "bluetooth", "jlink", "carvera"]);
 const conflicts = computed(() => {
   const messages: string[] = [];
   for (const comm of flowComms.value) {
-    if (!EXCLUSIVE_PROTOCOLS.has(comm.protocol)) continue;
+    if (!EXCLUSIVE_PROTOCOLS.has(comm.protocol) || endpointOverrides(comm.protocol)) continue;
     const actual = actualName(comm.name);
     const other = props.job.channels.find(
       (item) => item.channel_no !== props.channel.channel_no && (item.comm[comm.name] || comm.name) === actual,
@@ -187,8 +300,38 @@ const cyclesTarget = computed(() => props.job.config.max_cycles || 0);
     </div>
     <p v-else class="channel-flow-readonly" :class="{ custom: channel.flow.custom }" :title="flowLabel">流程：{{ flowLabel }}</p>
 
-    <div v-if="idle && flowComms.length" class="channel-comm">
-      <label v-for="comm in flowComms" :key="comm.name">
+    <div v-if="idle && flowComms.length && supportsEndpoint" class="channel-endpoint">
+      <label>
+        <span>连接方式</span>
+        <select class="input" :value="endpointDraft.mode" @change="onEndpointMode">
+          <option value="">跟随流程自带</option>
+          <option value="usb" :disabled="!supportsCarvera">USB（直连）</option>
+          <option value="serial">串口（COM）</option>
+          <option value="tcp">IP 地址（TCP）</option>
+        </select>
+      </label>
+      <div v-if="endpointDraft.mode === 'serial'" class="endpoint-row">
+        <input v-model="endpointDraft.port" class="input" list="aging-serial-port-options" placeholder="选或填 COM 口，如 COM5" spellcheck="false" @change="applyEndpoint(true)">
+        <button type="button" class="btn btn-ghost btn-small" title="刷新串口列表" @click="emit('refreshPorts')">↻</button>
+      </div>
+      <div v-else-if="endpointDraft.mode === 'tcp'" class="endpoint-row ip">
+        <input v-model="endpointDraft.host" class="input" placeholder="设备 IP，如 192.168.1.50" spellcheck="false" @change="applyEndpoint(true)">
+        <input v-model.number="endpointDraft.tcp_port" class="input port" type="number" min="1" max="65535" title="TCP 端口（默认 2222）" placeholder="2222" @change="applyEndpoint(true)">
+      </div>
+      <div v-else-if="endpointDraft.mode === 'usb'" class="endpoint-usb">
+        <input v-model="endpointDraft.usb_serial" class="input" placeholder="USB 序列号（多台同型号直连时填写）" spellcheck="false" @change="applyEndpoint(true)">
+        <p v-if="!endpointDraft.usb_serial.trim()" class="channel-hint">未填序列号时按第一台 USB 设备连接，多台同型号同时插会被互斥拦截。</p>
+      </div>
+      <div v-if="endpointDraft.mode" class="endpoint-actions">
+        <span :class="{ 'unsaved-hint': endpointDirty }">{{ endpointDirty ? "待保存：填好后自动保存" : "已保存 · 共用同一流程" }}</span>
+        <button type="button" class="btn btn-secondary btn-small" @click="applyEndpoint(false)">应用连接</button>
+      </div>
+      <p v-for="message in endpointConflicts" :key="message" class="channel-warn">{{ message }}</p>
+    </div>
+    <p v-else-if="!idle && savedEndpointMode" class="channel-flow-readonly">连接：{{ endpointSummary(channel.endpoint) }}</p>
+
+    <div v-if="idle && remainingMappedComms.length" class="channel-comm">
+      <label v-for="comm in remainingMappedComms" :key="comm.name">
         <span>{{ comm.label }}{{ comm.name !== comm.protocol ? `（${comm.name}）` : "" }}</span>
         <select class="input" :value="channel.comm[comm.name] || ''" @change="onComm(comm.name, $event)">
           <option value="">流程自带</option>
@@ -260,5 +403,15 @@ const cyclesTarget = computed(() => props.job.config.max_cycles || 0);
 .channel-comm label { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); align-items: center; gap: 8px; }
 .channel-comm label > span { color: var(--text-2); font-size: 11.5px; overflow-wrap: anywhere; }
 .channel-comm select { padding: 5px 8px; font-size: 12px; color: var(--text); }
+.channel-endpoint { display: grid; gap: 6px; }
+.channel-endpoint > label { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); align-items: center; gap: 8px; }
+.channel-endpoint > label > span { color: var(--text-2); font-size: 11.5px; }
+.channel-endpoint select, .channel-endpoint input { min-width: 0; padding: 5px 8px; font-size: 12px; color: var(--text); }
+.endpoint-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
+.endpoint-row.ip { grid-template-columns: minmax(0, 1fr) 82px; }
+.endpoint-usb { display: grid; gap: 4px; }
+.endpoint-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.endpoint-actions > span, .channel-hint { margin: 0; color: var(--text-3); font-size: 11px; line-height: 1.4; }
+.endpoint-actions > span.unsaved-hint { color: var(--warning); }
 .channel-warn { margin: 0; color: var(--warning); font-size: 11.5px; line-height: 1.5; }
 </style>

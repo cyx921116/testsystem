@@ -236,10 +236,25 @@ def test_laser_and_dust_collector_overrides() -> None:
 
     tool = by["mk4_laser_tool"]
     tool_cmds = [a["params"]["command"] for a in tool["actions"] if a.get("operation") == "raw"]
-    # 主轴原有 T0 是 M490.1 夹着的：必须先 M490.2 松 T0，再人工夹激光模块标 T8888（不发 M490.1 夹激光模块）
-    assert "M490.2" in tool_cmds and not any(c.startswith(("M490.1", "M325")) for c in tool_cmds)
-    assert any(a.get("operation") == "set_tool_number" and a.get("params", {}).get("tool") == 8888 for a in tool["actions"])
+    # 先 M490.2 松掉 T0，人工装入激光模块后发 M490.1 自动夹刀并标 T8888
+    assert "M490.2" in tool_cmds and "M490.1" in tool_cmds
+    assert tool_cmds.index("M490.2") < tool_cmds.index("M490.1")
+    assert not any(c.startswith("M325") for c in tool_cmds)
+    assert [a["params"]["tool"] for a in tool["actions"] if a.get("operation") == "set_tool_number"] == [-1, 8888]
     assert sum(1 for a in tool["actions"] if a["type"] == "confirm") == 2
+    clamp_judge_i = next(
+        i for i, a in enumerate(tool["actions"])
+        if a.get("type") == "input" and a.get("variable") == "judge_laser_clamp" and a.get("input_mode") == "yes_no"
+    )
+    clamp_cmd_i = next(
+        i for i, a in enumerate(tool["actions"])
+        if a.get("operation") == "raw" and a.get("params", {}).get("command") == "M490.1"
+    )
+    assert clamp_cmd_i < clamp_judge_i
+    assert any(
+        a.get("type") == "assert" and a.get("actual") == "judge_laser_clamp" and a.get("expected") == 1
+        for a in tool["actions"][clamp_judge_i + 1:]
+    )
 
     for sid in ("mk4_laser_mode", "mk4_laser_visual"):
         acts = by[sid]["actions"]
@@ -392,6 +407,181 @@ def test_atc_probe_laser_steps_close_before_judging() -> None:
     assert any(a.get("message", "").startswith("请观察无线探针激光是否点亮") and a.get("detail") for a in wp)
     assert by["mk1_probe_laser_visual"]["cleanup_actions"] and by["mk2_wp_laser"]["cleanup_actions"]
     assert all(a["type"] not in ("confirm", "input", "camera_view") for s in by.values() for a in s["cleanup_actions"])
+
+
+def test_camera_steps_follow_worksheet_and_hold_pose() -> None:
+    from testsystem.compiler import compile_script
+
+    ids = ["mk4_camera", "mk4_camera_calib", "mk2_led_tool"]
+    fixture = {
+        "schema_version": 2, "name": "ATC摄像头流程", "product_model": "05-MA_A1S",
+        "variables": {"machine_code7": "0100017"},
+        "steps": [
+            {"type": "test", "id": sid, "name": sid, "protocol": "carvera", "timeout_ms": 120000,
+             "on_fail": "continue", "actions": [{"type": "confirm", "message": "旧提示"}]}
+            for sid in ids
+        ],
+    }
+    out = atc.patch_atc_flow(fixture)
+    compile_script(out)
+    # 幂等：重复打补丁不会重复插入摄像头步骤
+    out_twice = atc.patch_atc_flow(out)
+    assert [s["id"] for s in out_twice["steps"]] == [s["id"] for s in out["steps"]]
+
+    steps = out["steps"]
+    by = {s["id"]: s for s in steps}
+    pos = next(i for i, s in enumerate(steps) if s["id"] == "mk4_camera")
+    assert [s["id"] for s in steps[pos:pos + 6]] == list(atc.CAMERA_STEP_IDS)
+    assert steps[pos + 6]["id"] == "mk4_camera_calib"
+
+    cam_steps = [by[i] for i in atc.CAMERA_STEP_IDS]
+    g53_all: list[str] = []
+    expected_judges = [
+        "judge_cam_normal", "judge_cam_stripe", "judge_cam_table_rack",
+        "judge_cam_rack_angle", "judge_cam_scale", "judge_cam_download",
+    ]
+    for step, jvar in zip(cam_steps, expected_judges):
+        assert len(step["actions"]) <= 50
+        acts = step["actions"]
+        yi = next(i for i, a in enumerate(acts) if a.get("variable") == jvar)
+        assert acts[yi]["type"] == "input" and acts[yi]["input_mode"] == "yes_no"
+        assert acts[yi + 1].get("type") == "assert" and acts[yi + 1].get("actual") == jvar
+        for a in acts:
+            if a.get("operation") == "raw" and str(a.get("params", {}).get("command", "")).startswith("G53"):
+                g53_all.append(a["params"]["command"])
+    assert g53_all == ["G53 G0 X-2 Y-80 Z-2", "G53 G0 X-5 Y-7 Z-3", "G53 G0 X-2 Y-145 Z-2"]
+
+    # 2/6：M822 关灯看条纹 → M821 开灯核验 → 再选是否条纹
+    stripe = by["mk4_camera_stripe"]["actions"]
+    off_i = next(i for i, a in enumerate(stripe) if a.get("operation") == "light_off")
+    view_i = next(i for i, a in enumerate(stripe) if a["type"] == "camera_view")
+    on_i = next(i for i, a in enumerate(stripe) if a.get("operation") == "light_on")
+    judge_i = next(i for i, a in enumerate(stripe) if a.get("variable") == "judge_cam_stripe")
+    assert off_i < view_i < on_i < judge_i
+    assert any(a.get("operation") == "light_on" for a in by["mk4_camera_stripe"]["cleanup_actions"])
+
+    # 第 5 项先 G53 到位再提示反向放图卡；第 5 项放卡后及第 6 项全程无任何运动指令
+    s5 = by["mk4_camera_scale"]["actions"]
+    g53_5_i = next(i for i, a in enumerate(s5) if a.get("params", {}).get("command") == "G53 G0 X-2 Y-145 Z-2")
+    card_i = next(i for i, a in enumerate(s5) if a["type"] == "confirm" and "反向放置" in a.get("message", "") and "贴紧刀架" in a.get("message", ""))
+    assert g53_5_i < card_i
+
+    def assert_no_motion(actions):
+        for a in actions:
+            assert a.get("operation") not in ("home", "jog", "play", "move", "spindle_speed")
+            if a.get("operation") == "raw":
+                cmd = str(a.get("params", {}).get("command", "")).strip().upper()
+                assert not cmd.startswith(("G0", "G1", "G53", "$H")), cmd
+
+    assert_no_motion(s5[card_i + 1:])
+    dl_acts = by["mk4_camera_download"]["actions"]
+    assert_no_motion(dl_acts)
+    snap_i = next(i for i, a in enumerate(dl_acts) if a.get("operation") == "camera_snapshot")
+    dl_confirm_i = next(i for i, a in enumerate(dl_acts) if a["type"] == "confirm")
+    dl_judge_i = next(i for i, a in enumerate(dl_acts) if a.get("variable") == "judge_cam_download")
+    assert snap_i < dl_confirm_i < dl_judge_i
+    snap_params = dl_acts[snap_i]["params"]
+    assert out["variables"]["camera_host"] == "192.168.4.1"
+    assert all(a.get("host") == "${camera_host}" for st in cam_steps for a in st["actions"] if a["type"] == "camera_view")
+    assert snap_params["sn"] == "${sn}" and snap_params["host"] == "${camera_host}" and snap_params["port"] == 82
+    assert dl_acts[snap_i].get("save_as") == "cam_snapshot"
+    assert "${cam_snapshot.path}" in dl_acts[dl_confirm_i]["detail"]
+    assert "浏览器打开 192.168.4.1 下载图像" not in dl_acts[dl_confirm_i]["message"]
+
+    calib = by["mk4_camera_calib"]["actions"]
+    assert any(a.get("params", {}).get("command") == "VCalStart" for a in calib)
+    assert any(a.get("operation") == "vcal_wait" for a in calib)
+    cal_msg = next(a["message"] for a in calib if a["type"] == "confirm")
+    assert "销钉" in cal_msg and "锚点 1" in cal_msg and "平整水平" in cal_msg and "图卡" in cal_msg
+
+
+def test_all_enabled_prompts_concise_on_local_script23() -> None:
+    import sqlite3
+
+    from testsystem.compiler import compile_script
+
+    db_path = ROOT / "src" / "data" / "testsystem.db"
+    conn = sqlite3.connect(db_path)
+    row = conn.execute("SELECT definition_json FROM scripts WHERE id = 23").fetchone()
+    conn.close()
+    if row is None:
+        pytest.skip("本机库没有脚本 23")
+    out = atc.patch_atc_flow(json.loads(row[0]))
+    compile_script(out)
+    for step in out["steps"]:
+        if step.get("disabled"):
+            continue
+        for a in step.get("actions") or []:
+            if a.get("type") not in ("confirm", "input", "camera_view"):
+                continue
+            msg = str(a.get("message") or "")
+            assert 0 < len(msg) <= 65, (step["id"], msg)
+            assert "**" not in msg and "一次做完" not in msg, (step["id"], msg)
+            if a.get("input_mode") == "yes_no":
+                assert msg.endswith(("？", "?")), (step["id"], msg)
+
+
+def test_camera_and_laser_clamp_end_to_end_sim(atc_sim_client, tmp_path) -> None:
+    client, _database = atc_sim_client
+    target_ids = [
+        "mk4_laser_tool", "mk4_laser_mode", "mk4_laser_visual",
+        *atc.CAMERA_STEP_IDS, "mk4_camera_calib",
+    ]
+    fixture = {
+        "schema_version": 2, "name": "ATC激光与摄像头仿真", "product_model": "MAKERA_A1S",
+        "variables": {"machine_code7": "0100017"},
+        "steps": [
+            {"type": "test", "id": sid, "name": sid, "protocol": "carvera", "timeout_ms": 120000,
+             "on_fail": "continue", "actions": [{"type": "confirm", "message": "旧提示"}]}
+            for sid in target_ids
+        ],
+    }
+    patched = atc.patch_atc_flow(fixture)
+    for step in patched["steps"]:
+        for a in step.get("actions") or []:
+            if a.get("operation") == "camera_snapshot":
+                a["params"]["save_dir"] = str(tmp_path / "cam_imgs")
+    created = client.post("/api/scripts", json={"definition": {
+        "schema_version": 2, "name": "ATC激光与摄像头仿真", "product_model": "MAKERA_A1S",
+        "variables": patched["variables"], "steps": patched["steps"],
+    }})
+    assert created.status_code == 201, created.text
+    sid = created.json()["id"]
+    scan = client.post("/api/test-runs/scan", json={"sn": "A1SA012601R0100017", "script_id": sid})
+    assert scan.status_code == 200 and scan.json()["can_start"], scan.text
+    started = client.post("/api/test-runs", json={"sn": "A1SA012601R0100017", "script_id": sid})
+    assert started.status_code == 201, started.text
+    run_id = started.json()["id"]
+
+    answered: set[str] = set()
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        run = client.get(f"/api/test-runs/{run_id}").json()
+        for popup in run.get("interactions") or []:
+            if popup["id"] in answered:
+                continue
+            if popup["kind"] in ("confirm", "camera_view"):
+                action, value = ("camera_view" if popup["kind"] == "camera_view" else "confirm"), None
+            else:
+                action, value = "input", 1
+            resp = client.post(
+                f"/api/test-runs/{run_id}/interaction",
+                json={"interaction_id": popup["id"], "action": action, "value": value},
+            )
+            if resp.status_code in (200, 409):
+                answered.add(popup["id"])
+        if run["status"] != "RUNNING":
+            break
+        time.sleep(0.05)
+
+    run = client.get(f"/api/test-runs/{run_id}").json()
+    failed = [(i["name"], i.get("message")) for i in run.get("items") or [] if i.get("status") not in ("PASS", "SKIP")]
+    assert run["status"] == "PASS", f"激光与摄像头仿真失败：{failed}"
+    assert len(run["items"]) == len(target_ids)
+    saved_img = tmp_path / "cam_imgs" / "0100017.jpg"
+    assert saved_img.is_file() and saved_img.read_bytes()[:2] == b"\xff\xd8"
+    cam_item = next(i for i in run["items"] if "下载图像" in i["name"])
+    assert any(str(saved_img) in str(p.get("value", "")) for p in cam_item.get("prints") or [])
 
 
 def test_interaction_detail_reaches_modal(tmp_path, monkeypatch) -> None:

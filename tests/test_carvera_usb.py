@@ -186,3 +186,29 @@ def test_usb_id_parsing() -> None:
 def test_usb_transport_resource_key() -> None:
     assert resource_key("carvera", {"transport": "usb"}) == "usb:303a:4002"
     assert resource_key("carvera", {"transport": "usb", "usb_vid": "0x1234", "usb_pid": "AB"}) == "usb:1234:ab"
+    assert resource_key("carvera", {"transport": "usb", "usb_serial": "SN-A"}) != resource_key(
+        "carvera", {"transport": "usb", "usb_serial": "SN-B"},
+    )
+    assert resource_key("carvera", {"transport": "usb", "usb_serial": "SN-A"}) == resource_key(
+        "carvera", {"transport": "usb", "usb_serial": "SN-A"},
+    )
+
+
+def test_usb_serial_selects_matching_device(monkeypatch: pytest.MonkeyPatch, fake_usb) -> None:
+    first = fake_usb()
+    first.serial_number = "MK-USB-001"
+    second = fake_usb()
+    second.serial_number = "MK-USB-002"
+
+    def find(**kwargs):  # noqa: ANN003, ANN202
+        return [first, second] if kwargs.get("find_all") else first
+
+    monkeypatch.setattr(usb.core, "find", find)
+    io = _CarveraUsbIO({"transport": "usb", "usb_serial": "MK-USB-002"})
+    assert second.interface.claimed is True and first.interface.claimed is False
+    assert "MK-USB-002" in io.endpoint
+    io.close()
+
+    with pytest.raises(ProtocolError, match="MK-USB-003") as excinfo:
+        _CarveraUsbIO({"transport": "usb", "usb_serial": "MK-USB-003"})
+    assert "MK-USB-001" in str(excinfo.value) and "MK-USB-002" in str(excinfo.value)

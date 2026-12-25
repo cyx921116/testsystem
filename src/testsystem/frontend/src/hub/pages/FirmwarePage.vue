@@ -52,9 +52,9 @@ const visible = computed(() => {
   const rows = productFilter.value || componentFilter.value
     ? filtered.filter((item) => {
         const model = (item.product_model || "").trim();
-        if (productFilter.value && (productFilter.value === "(通用)" ? model : model !== productFilter.value)) return false;
+        if (productFilter.value && (productFilter.value === "(通用)" ? Boolean(model) : model !== productFilter.value)) return false;
         const component = (item.component || "").trim();
-        if (componentFilter.value && (componentFilter.value === "(通用)" ? component : component !== componentFilter.value)) return false;
+        if (componentFilter.value && (componentFilter.value === "(通用)" ? Boolean(component) : component !== componentFilter.value)) return false;
         return true;
       })
     : filtered;
@@ -448,7 +448,7 @@ async function removeComponent(name: string) {
           <select v-model="componentFilter" class="input filter-select" aria-label="按部件筛选固件">
             <option value="">全部部件</option>
             <option v-for="component in componentOptions" :key="component" :value="component">{{ component }}（{{ componentCount(component) }}）</option>
-            <option value="(通用)">通用（未指定部件）</option>
+            <option value="(通用)">通用（未指定部件）（{{ componentCount("(通用)") }}）</option>
           </select>
           <button v-if="writable" class="btn btn-secondary btn-small" type="button" @click="componentsOpen = true">部件管理</button>
         </template>

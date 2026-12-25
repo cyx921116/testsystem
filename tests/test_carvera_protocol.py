@@ -612,6 +612,85 @@ def test_home_operation_uses_dedicated_long_timeout(monkeypatch: pytest.MonkeyPa
     protocol.close()
 
 
+def test_spindle_on_uses_spinup_timeout_unless_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M3 等主轴升速才回 ok（实测 10k 约 2.5s）：手动默认 15s 预算，不能被普通 2s 超时误判未应答。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 2000})
+    protocol.connect()
+    captured: dict[str, object] = {}
+
+    def fake_request(data, encoding=None, timeout_ms=1000, options=None):
+        captured["command"] = data
+        captured["timeout_ms"] = timeout_ms
+        return "ok"
+
+    monkeypatch.setattr(protocol, "request", fake_request)
+    assert protocol.execute("spindle_on", {"rpm": 10000}) == "ok"
+    assert captured == {"command": "M3 S10000", "timeout_ms": protocol.SPINDLE_ON_TIMEOUT_MS}
+    assert protocol.execute("spindle_on", {"rpm": 8000, "timeout_ms": 6000}) == "ok"
+    assert captured == {"command": "M3 S8000", "timeout_ms": 6000}
+    protocol.close()
+
+
+def test_spindle_off_uses_settle_timeout_unless_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M5 物理停主轴快但 ok 迟到（实测约 3s）：默认 10s 等住 ok，不被 2s 默认超时误报失败。"""
+    protocol = create_protocol("carvera", {"transport": "simulator", "timeout_ms": 2000})
+    protocol.connect()
+    captured: dict[str, object] = {}
+
+    def fake_request(data, encoding=None, timeout_ms=1000, options=None):
+        captured["command"] = data
+        captured["timeout_ms"] = timeout_ms
+        return "ok"
+
+    monkeypatch.setattr(protocol, "request", fake_request)
+    assert protocol.execute("spindle_off", {}) == "ok"
+    assert captured == {"command": "M5", "timeout_ms": protocol.SPINDLE_OFF_TIMEOUT_MS}
+    assert protocol.execute("spindle_off", {"timeout_ms": 5000}) == "ok"
+    assert captured == {"command": "M5", "timeout_ms": 5000}
+    protocol.close()
+
+
+def test_spindle_off_not_blocked_by_unacked_run_state(device: CarveraProtocol) -> None:
+    """主轴旋转时固件 ? 上报 RUN：M5 是停主轴逃生指令，必须在状态探测之前就直达设备。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    device._unacked_command, device._unacked_since = "M3 S10000", time.monotonic() - 10
+    ok_frame = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", device._variant)
+    io = _RecordingIO(replies=[ok_frame])
+    device._io = io
+    assert device.execute("spindle_off", {"timeout_ms": 300}) == "ok"
+    assert len(io.writes) == 1
+    frame = protocol_module.parse_frame(io.writes[0], device._variant)
+    assert frame.payload.decode("utf-8") == "M5"
+
+
+def test_late_ok_during_drain_clears_unacked_marker(device: CarveraProtocol) -> None:
+    """超时才回、随后被清缓冲吸收的迟到 ok：说明上一条已执行完，不能继续记未应答。"""
+    device.connect()
+    device._unacked_command = "M3 S10000"
+    late_ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", device._variant)
+    device._io = _ScriptedIO(pending=late_ok)
+    device._drain_stale_frames()
+    assert device._unacked_command == ""
+
+
+def test_late_ok_absorbed_by_status_poll_clears_unacked_marker(device: CarveraProtocol) -> None:
+    """迟到 ok 在后台 ? 轮询读帧阶段到达：跳过它并清未应答标记，同时正常读到本次状态。"""
+    device.connect()
+    device._unacked_command = "M3 S10000"
+    late_ok = pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", device._variant)
+    device._io = _ScriptedIO(replies=[late_ok + _status_frame(device, "Run")])
+    status = device.request("?", timeout_ms=300)
+    assert status["state"] == "Run"
+    assert device._unacked_command == ""
+
+
+def test_manual_session_spindle_off_waits_for_short_lock() -> None:
+    from testsystem.manual_session import ManualCarveraSession
+
+    assert "spindle_off" in ManualCarveraSession.CONTROL_OPS
+
+
 def test_unacked_command_cleared_when_alarm_then_asks_unlock(device: CarveraProtocol) -> None:
     """设备 Alarm 说明上一条已被固件忽略：清掉标记并提示先解锁。"""
     device.BUSY_PROBE_TIMEOUT_MS = 200

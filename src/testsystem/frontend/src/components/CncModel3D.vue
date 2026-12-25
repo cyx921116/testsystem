@@ -72,6 +72,8 @@ const props = withDefaults(defineProps<{
   stateName?: string;
   /** 罩门（模拟）：打开蛤式罩门 */
   door?: boolean;
+  /** 刀盒翻盖手动预览：null 跟随台面 Y 机械联动，0 打开，1 合上 */
+  lid?: number | null;
   /** 浮动标注：亮着的开关旁显示名字 */
   labels?: boolean;
 }>(), {
@@ -80,7 +82,7 @@ const props = withDefaults(defineProps<{
   demo: false, padTop: 0, padBottom: 0,
   spindleOn: null, air: null, vacuum: null, extOut: null, machineFan: null, beep: false,
   toolSensorPower: null, probeCharge: null, timelapse: null, laserMode: false, laserTest: false,
-  probePairing: false, probeLaser: false, stateName: "idle", door: false, labels: true,
+  probePairing: false, probeLaser: false, stateName: "idle", door: false, lid: null, labels: true,
 });
 
 const emit = defineEmits<{
@@ -176,6 +178,7 @@ let post: Post | null = null;
 let demo: Demo | null = null;
 let demoEnded = false;   // 本次演示已自然走完（等父组件把 demo 置回 false 之前不再重播）
 let atc: ToolChange | null = null;
+let startToolVisual: ((target: number) => void) | null = null;
 let offline: OfflineSim | null = null;
 let disposeScene: (() => void) | null = null;
 let api: { setView: (name: string) => void; reset: () => void; clearTrail: () => void; reframe: () => void } | null = null;
@@ -455,6 +458,44 @@ async function buildScene(el: HTMLDivElement, meta: Record<string, unknown>, bin
   offline = offSim;
   M.setTool(0);
   const real = baseState();
+  const blendS: MachineState = baseState();
+
+  // 设备坐标每 500ms 刷新一次：始终从「当前画面正在显示的位置」线性过渡到新目标坐标，
+  // 不依赖历史样条起点，因此长间隔跳变、仿真器瞬时到位或轮询抖动都不会造成第一帧跳点。
+  let segFrom: [number, number, number] | null = null;
+  let segTo: [number, number, number] = [lim(props.x, x0, x1), lim(props.y, y0, y1), lim(props.z, z0, z1)];
+  let segStart = 0, segDur = 0.5;
+  function interpolatedLivePos(now: number): [number, number, number] {
+    const p: [number, number, number] = [lim(props.x, x0, x1), lim(props.y, y0, y1), lim(props.z, z0, z1)];
+    if (!segFrom) { segFrom = [...p]; segTo = [...p]; segStart = now; segDur = 0.5; }
+    const elapsed = (now - segStart) / 1000;
+    const uNow = clamp(elapsed / segDur, 0, 1);
+    const current: [number, number, number] = [
+      segFrom[0] + (segTo[0] - segFrom[0]) * uNow,
+      segFrom[1] + (segTo[1] - segFrom[1]) * uNow,
+      segFrom[2] + (segTo[2] - segFrom[2]) * uNow,
+    ];
+    if (Math.hypot(p[0] - segTo[0], p[1] - segTo[1], p[2] - segTo[2]) > 1e-4) {
+      segDur = clamp(elapsed > 0.2 && elapsed < 2 ? elapsed : 0.5, 0.3, 0.8);
+      segFrom = current; segTo = p; segStart = now;
+      return current;
+    }
+    return current;
+  }
+
+  let lastDeviceTool: number | null = null;
+  let liveAtc = false;
+  let atcBlend = 0;
+  let wasAtcActive = false;
+  function beginVisualAtc(target: number) {
+    if (!props.connected || dm.active || tc.active) return;
+    Object.assign(sim, { x: real.x || props.x, y: real.y || props.y, z: real.z || props.z, rpm: 0, spindleOn: false, trail: false, cutting: false, stateName: "run" });
+    sim.x = real.x; sim.y = real.y; sim.z = real.z;
+    tc.start(target);
+    liveAtc = true;
+    atcBlend = Math.max(atcBlend, 0.02);
+  }
+  startToolVisual = beginVisualAtc;
 
   // ---- 导航小陀螺（2D 画布：X 红 / Y 绿 / Z 蓝，按相机朝向画）----
   const gzCanvas = gizmoEl.value;
@@ -485,6 +526,7 @@ async function buildScene(el: HTMLDivElement, meta: Record<string, unknown>, bin
   let last = performance.now(), snapT = 0, emaDt = 16, warm = 0;
   const v3 = new THREE.Vector3(), v2 = new THREE.Vector3();
   let shownTool = Number.NaN, shownLaser: boolean | null = null;
+  let lastLidAttr = "";
   const frame = (now: number) => {
     raf = requestAnimationFrame(frame);
     const dt = clamp((now - last) / 1000, 0, 0.05); last = now;
@@ -496,6 +538,8 @@ async function buildScene(el: HTMLDivElement, meta: Record<string, unknown>, bin
     const demoOn = !!props.demo;
     if (demoOn) {
       if (!dm.active && !demoEnded) {
+        if (tc.active) tc.stop();
+        liveAtc = false; atcBlend = 0;
         // 连着设备时从当前实际坐标起步；没连接时从「回零 + 台面在外」起步（刀盒盖打开、刀库与探针都在画面里）
         if (live) Object.assign(sim, { x: props.x, y: props.y, z: props.z });
         else Object.assign(sim, { x: MC.xPose, y: 0, z: 0 });
@@ -507,24 +551,34 @@ async function buildScene(el: HTMLDivElement, meta: Record<string, unknown>, bin
       demoEnded = false;
       if (dm.active) dm.stop();
     }
-    if (!live && !demoOn) offSim.step(dt, now);
+    if (!live && !demoOn) { offSim.step(dt, now); segFrom = null; }
     const demoWas = dm.active;
     if (dm.active) dm.step(dt);
     if (demoWas && !dm.active) { demoEnded = true; emit("demoEnd"); }
     if (tc.active && (live || !offSim.held)) tc.step(dt);
+    if (live && wasAtcActive && !tc.active) { shownTool = Number.NaN; shownLaser = null; }
+    wasAtcActive = tc.active;
 
     const wp: number[] | null = Array.isArray(props.wpos) && props.wpos.length >= 3 ? props.wpos : null;
     const tip = M.tip;
     if (live && !demoOn) {
-      // 刀具与激光模块跟设备刀号；开关状态取设备回读（没回读的按默认）
       const toolNo = props.tool > 0 || props.tool === 8888 || props.tool === 9999 ? props.tool : 0;
-      if (toolNo !== shownTool) { M.setTool(toolNo); shownTool = toolNo; }
-      if (props.laserMode !== shownLaser) { M.setLaserMode(props.laserMode); shownLaser = props.laserMode; }
+      if (lastDeviceTool === null) lastDeviceTool = toolNo;
+      else if (toolNo !== lastDeviceTool) {
+        lastDeviceTool = toolNo;
+        const expectedInternal = toolNo === 9999 ? -3 : toolNo === 8888 ? -2 : toolNo;
+        if (!tc.active && M.tool !== expectedInternal) beginVisualAtc(toolNo);
+      }
+      if (atcBlend < 0.02) {
+        if (toolNo !== shownTool) { M.setTool(toolNo); shownTool = toolNo; }
+        if (props.laserMode !== shownLaser) { M.setLaserMode(props.laserMode); shownLaser = props.laserMode; }
+      }
+      const px = interpolatedLivePos(now);
       const rpm = Math.max(0, Number(props.rpm) || 0);
       const ts = A.toolsetter;
       real.toolTouch = !!ts && Math.abs(tip.x - ts.c[0]) < 11 && Math.abs(tip.z - tab.position.z - ts.c[2]) < 11 && tip.y < ts.bb[4] + 1.5 && tip.y > ts.bb[4] - 12;
       Object.assign(real, {
-        x: lim(props.x, x0, x1), y: lim(props.y, y0, y1), z: lim(props.z, z0, z1),
+        x: px[0], y: px[1], z: px[2],
         rpm: Number(props.rpm) || 0, spindleOn: props.spindleOn == null ? rpm > 0 : !!props.spindleOn,
         light: props.light == null ? true : !!props.light, air: !!props.air, vacuum: !!props.vacuum, extOut: !!props.extOut,
         fanMachine: !!props.machineFan, fanSpindle: props.fan == null ? true : !!props.fan, beep: !!props.beep,
@@ -532,9 +586,23 @@ async function buildScene(el: HTMLDivElement, meta: Record<string, unknown>, bin
         laserOn: !!props.laser, laserTest: !!props.laserTest, probePairing: !!props.probePairing, probeLaser: !!props.probeLaser,
         stateName: props.stateName, trail: props.trail && !!wp && Number(wp[2]) <= 0.05,
       });
+    } else if (!live) {
+      lastDeviceTool = null;
     }
-    const S = live && !demoOn ? real : sim;
+    if (liveAtc) {
+      atcBlend = tc.active ? Math.min(1, atcBlend + dt * 2.8) : Math.max(0, atcBlend - dt * 2.2);
+      if (atcBlend <= 0) { liveAtc = false; shownTool = Number.NaN; shownLaser = null; }
+    }
+    const S = live && !demoOn
+      ? (liveAtc ? Object.assign(blendS, real, {
+          x: (real.x ?? 0) + ((sim.x ?? 0) - (real.x ?? 0)) * atcBlend,
+          y: (real.y ?? 0) + ((sim.y ?? 0) - (real.y ?? 0)) * atcBlend,
+          z: (real.z ?? 0) + ((sim.z ?? 0) - (real.z ?? 0)) * atcBlend,
+          trail: real.trail && atcBlend < 0.2,
+        }) : real)
+      : sim;
     S.door = props.door ? 1 : 0;
+    S.lid = props.lid == null ? undefined : clamp(props.lid, 0, 1);
     if (S === sim) {
       sim.trail = props.trail && (sim.z ?? 0) - offSim.G54.z <= 0.02;
       sim.probePairing = !!props.probePairing; sim.probeLaser = !!props.probeLaser;
@@ -589,6 +657,8 @@ async function buildScene(el: HTMLDivElement, meta: Record<string, unknown>, bin
     if (post && warm > 5 && emaDt > 40) post.params.enabled = false;
     if (post) post.render(scene, camera);
     else { r.setClearColor(0x000000, 0); r.clear(); r.render(scene, camera); }
+    const lidAttr = M.lidProgress.toFixed(2);
+    if (lidAttr !== lastLidAttr) { el.dataset.lidProgress = lidAttr; lastLidAttr = lidAttr; }
     if (!still) { const a = now * 0.001; sweepA.rotation.z = a * 0.42; sweepB.rotation.z = Math.PI - a * 0.31; }
 
     drawGizmo();
@@ -624,6 +694,7 @@ async function buildScene(el: HTMLDivElement, meta: Record<string, unknown>, bin
 onMounted(() => { void init(); });
 onBeforeUnmount(() => {
   disposed = true;
+  startToolVisual = null;
   cancelAnimationFrame(raf);
   resizeObserver?.disconnect();
   controls?.dispose();
@@ -656,13 +727,15 @@ defineExpose({
   },
   /** 无线探针配对成功：座里的探针慢闪 5 下绿灯 */
   probePaired: () => machine?.fx.probePaired(),
+  /** 换刀视觉联动：按真实座标取放刀并驱动台面进出与刀盒开合 */
+  playToolChange: (target: number) => startToolVisual?.(target),
 });
 </script>
 
 <template>
   <div ref="host" class="cnc3d" :class="{ off: !connected && !offlineUsed }">
     <canvas ref="gizmoEl" class="cnc3d-gizmo" width="104" height="104" aria-hidden="true"></canvas>
-    <div ref="tag" class="cnc3d-tag" :style="{ top: `${padTop - 20}px` }" hidden></div>
+    <div ref="tag" class="cnc3d-tag" :style="{ top: `${Math.max(8, padTop - 6)}px` }" hidden></div>
     <div v-if="loading >= 0" class="cnc3d-load" role="status">
       <span class="cnc3d-spin"></span>
       <span>正在加载机床模型{{ loading < 1 ? ` ${Math.round(loading * 100)}%` : "…" }}</span>

@@ -902,18 +902,20 @@ function buildMachine(scene, opts = {}) {
   function clearTrail() { trail.clear(); trailState.last.set(NaN, NaN, NaN); trailState.on = false; }
 
   // ---------------------------------------------------------------- state
-  const cur = { x: MC.xPose, y: MC.yPose, z: 0, door: 0, light: 0, led: 0, key: 0, air: 0, vac: 0, laser: 0 };
+  const LID_OPEN_Y = -20, LID_CLOSED_Y = -70;
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  const mechanicalLid = (y) => clamp01((LID_OPEN_Y - y) / (LID_OPEN_Y - LID_CLOSED_Y));
+  const cur = { x: MC.xPose, y: MC.yPose, z: 0, door: 0, lid: mechanicalLid(MC.yPose), light: 0, led: 0, key: 0, air: 0, vac: 0, laser: 0 };
   const tip = new THREE.Vector3(A.spindle[0], A.spindle[3] - MC.toolLen, A.spindle[2]);
   let time = 0;
   let tool = 0, laserMode = false;
   // how far the point of the held item reaches below the spindle nose: end mill 39, laser module 54, probe its whole length
   let heldLen = MC.toolLen;
 
-  // ---- TOOLLOCKER flip lid (mechanical, keyed off the table Y) ----
-  // Table out (Y >= LID_OPEN_Y): the smoked panel stands open on the tower top behind the tool row (CAD pose).
-  // Table in (Y <= LID_CLOSED_Y): it lifts out of its slot, folds down flat, glides forward over the rack and stands
-  // vertically in front of the collars (closed). Every stage eases with a smoothstep so the corners do not snap.
-  const LID_OPEN_Y = -20, LID_CLOSED_Y = -70;
+  // ---- TOOLLOCKER flip lid: mechanical Y linkage by default, or explicit state.lid progress (0 open .. 1 closed).
+  // cur.lid advances at a bounded pace (~1.5s full travel) so a 500ms status jump still plays the full
+  // lift -> fold -> slide -> close sequence instead of snapping through it in a few frames.
+  const LID_TRAVEL_S = 1.5;
   const LID_A0 = LID_OPEN_ANGLE;              // open panel long axis above the horizontal (CAD pose)
   const smoothstep = (a, b, w) => { const t = Math.min(1, Math.max(0, (w - a) / (b - a))); return t * t * (3 - 2 * t); };
   function lidPose(w) {
@@ -949,9 +951,15 @@ function buildMachine(scene, opts = {}) {
   function setTool(n) { tool = n === 9999 ? -3 : n === 8888 ? -2 : (n | 0); applyTool(); }
   function setLaserMode(on) { laserMode = !!on; applyTool(); }
 
+  let shellMode = 'glass', topHidden = false;
+  const topMeshSet = new Set(topMeshes);
+  function applyShellVisibility() {
+    for (const m of shellMeshes) m.visible = shellMode !== 'hidden' && !(topHidden && topMeshSet.has(m));
+    for (const m of doorMeshes()) m.visible = shellMode !== 'hidden';
+  }
   function setShell(mode) {
-    for (const m of shellMeshes) m.visible = mode !== 'hidden';
-    for (const m of doorMeshes()) m.visible = mode !== 'hidden';
+    shellMode = mode;
+    applyShellVisibility();
     for (const m of pcMeshes) {
       m.material = mode === 'solid' ? mat.pcSolid : mat.pc;
       m.castShadow = false;
@@ -959,7 +967,7 @@ function buildMachine(scene, opts = {}) {
     fx.onShell(mode);
   }
   function doorMeshes() { return door.children; }
-  function setTopVisible(v) { for (const m of topMeshes) m.visible = v; }
+  function setTopVisible(v) { topHidden = !v; applyShellVisibility(); }
 
   function updateChain(ch, delta, offset) {
     const a = ch.a0 + delta / 2;                 // fixed-run length; the bend travels half the moving end's displacement
@@ -997,10 +1005,12 @@ function buildMachine(scene, opts = {}) {
     groups.x.position.x = cur.x - MC.xPose;
     groups.z.position.y = cur.z - MC.zPose;
     groups.y.position.z = cur.y - MC.yPose;
-    // TOOLLOCKER flip lid: purely mechanical, driven by the table Y (open with the table out, closed once it is in)
+    // TOOLLOCKER flip lid: mechanical from table Y, or explicit 0..1 progress override
     if (A.lid) {
-      const w = Math.min(1, Math.max(0, (LID_OPEN_Y - cur.y) / (LID_OPEN_Y - LID_CLOSED_Y)));
-      const p = lidPose(w);
+      const targetW = typeof state.lid === 'number' ? clamp01(state.lid) : mechanicalLid(cur.y);
+      const step = dt / LID_TRAVEL_S;
+      cur.lid = targetW > cur.lid ? Math.min(targetW, cur.lid + step) : Math.max(targetW, cur.lid - step);
+      const p = lidPose(cur.lid);
       groups.lid.position.set(0, p.y, p.z);
       groups.lid.rotation.x = p.x;
     }
@@ -1067,7 +1077,7 @@ function buildMachine(scene, opts = {}) {
     return th;
   }
 
-  return { root, groups, mat, meshes, rotors, chains, A, MC, update, cur, setShell, setTopVisible, setTool, setLaserMode, fx, tools, tip, trail, clearTrail, applyTheme, bbox, strips, screenGlow, PROBE,
+  return { root, groups, mat, meshes, rotors, chains, A, MC, update, cur, get lidProgress() { return cur.lid; }, setShell, setTopVisible, setTool, setLaserMode, fx, tools, tip, trail, clearTrail, applyTheme, bbox, strips, screenGlow, PROBE,
     get tool() { return laserMode ? -2 : tool; }, get laserMode() { return laserMode; }, get heldLen() { return heldLen; } };
 }
 // ---------------------------------------------------------------------------------------------

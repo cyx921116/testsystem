@@ -11,6 +11,8 @@ import { computed, ref, watch } from "vue";
 import { api, ApiError } from "../lib/api";
 import type { CarveraConnection, CarveraDiscoveredDevice, CarveraSerialPort, ProtocolInfo } from "../lib/types";
 import { router } from "../router";
+import { data, loadMasterData } from "./data";
+import { toast } from "./toast";
 
 const CONNECT_API = "/api/manual/carvera";
 /** 上次使用的连接参数记在本机浏览器里，下次进页面直接带出 */
@@ -90,8 +92,42 @@ export const connBadge = computed(() => {
   return { text: model ? `已连接 · ${model}` : "已连接", className: "badge-pass" };
 });
 
-/** 产品型号选项（统一来源：MES 主数据 + 固件仓 + 流程）；MES 数据进页面时拉一次 */
-export const productOptions = ref<string[]>([]);
+/** 产品型号选项：优先启用中的主数据产品（编码 · 名称），主数据为空时退回固件/流程里的型号 */
+export interface ProductOption { value: string; label: string }
+
+function matchMasterProduct(model: string) {
+  const key = model.trim().toLowerCase();
+  if (!key) return undefined;
+  return data.master.products.find((item) => item.code.trim().toLowerCase() === key)
+    || data.master.products.find((item) => (item.name || "").trim().toLowerCase() === key || (item.spec || "").trim().toLowerCase() === key);
+}
+
+export const productOptions = computed<ProductOption[]>(() => {
+  const enabled = data.master.products.filter((item) => item.enabled);
+  if (enabled.length) {
+    return enabled.map((item) => ({
+      value: item.code,
+      label: item.name && item.name !== item.code ? `${item.code} · ${item.name}` : item.code,
+    }));
+  }
+  const models = new Set<string>();
+  for (const item of data.firmware) {
+    const model = (item.product_model || "").trim();
+    if (model) models.add(model);
+  }
+  for (const item of data.scripts) {
+    const model = (item.product_model || "").trim();
+    if (model) models.add(model);
+  }
+  return [...models].sort((a, b) => a.localeCompare(b)).map((model) => ({ value: model, label: model }));
+});
+
+// 早期记住的可能是型号名（如 MAKERA_A1S），主数据加载后归并到对应编码（如 05-MA_A1S），避免下拉里再单挂一项
+watch(() => data.master.products, (products) => {
+  if (!products.length || !selectedProduct.value) return;
+  const match = matchMasterProduct(selectedProduct.value);
+  if (match && match.enabled && match.code !== selectedProduct.value) selectedProduct.value = match.code;
+}, { immediate: true });
 
 export function isNotConnected(error: unknown): boolean {
   return error instanceof ApiError && error.status === 409;
@@ -158,30 +194,8 @@ async function loadSavedDefaults() {
   } catch {
     loadSettings({});
   }
-  // 产品索引选项：MES 主数据 + 固件仓 + 流程（任一来源拉不到就跳过，产品下拉仍可用已记住的值）
-  try {
-    const [master, firmware, scriptList] = await Promise.all([
-      api<{ items: { code: string }[] }>("/api/mes/products"),
-      api<{ product_model?: string }[]>("/api/firmware").catch(() => []),
-      api<{ product_model: string }[]>("/api/scripts").catch(() => []),
-    ]);
-    const models = new Set<string>();
-    for (const item of master.items || []) {
-      const code = (item.code || "").trim();
-      if (code) models.add(code);
-    }
-    for (const item of firmware as { product_model?: string }[]) {
-      const model = (item.product_model || "").trim();
-      if (model) models.add(model);
-    }
-    for (const item of scriptList as { product_model: string }[]) {
-      const model = (item.product_model || "").trim();
-      if (model) models.add(model);
-    }
-    productOptions.value = [...models].sort((a, b) => a.localeCompare(b));
-  } catch {
-    /* 主数据不可用时静默：产品下拉保留本机记住的上次选择 */
-  }
+  // 产品下拉读共享主数据缓存；本地为空时主动拉一次（拉不到则退回缓存里的固件/流程型号）
+  if (!data.master.products.length) await loadMasterData(true);
 }
 
 export async function loadPorts() {
@@ -389,6 +403,21 @@ function applySnapshot(data: any) {
   currentOpElapsedMs.value = Number(data.current_op_elapsed_ms ?? 0);
   heartbeat.value = data.heartbeat ?? null;
   if (data.diagnose_polling !== undefined) diagnosePolling.value = Boolean(data.diagnose_polling);
+}
+
+/** 开关后台 diagnose 轮询（? 状态轮询不受影响）；关闭可减轻长指令或手动操作时的总线占用。 */
+export async function setDiagnosePolling(enabled: boolean): Promise<boolean> {
+  if (!connected.value) return false;
+  try {
+    const data = await api<any>(`${CONNECT_API}/polling`, { method: "POST", body: { diagnose: enabled } });
+    if (data.diagnose_polling !== undefined) diagnosePolling.value = Boolean(data.diagnose_polling);
+    else applySnapshot(data);
+    return true;
+  } catch (error) {
+    if (isNotConnected(error)) markDisconnected();
+    toast((error as Error).message || "设置诊断轮询失败", "error");
+    return false;
+  }
 }
 
 /** 拉取后端会话缓存快照（纯内存读取，不向机器发帧）；上一次未返回时跳过。 */

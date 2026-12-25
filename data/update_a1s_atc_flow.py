@@ -11,9 +11,9 @@
    play 带 local_path 强制上传本地无 Z 字纯 XY 安全 NC（修复 SD 旧文件/缺文件 P0 与加工 Y 区 H=10 报警），
    monitor_motion 全程盯 Alarm 精确报 H 码与原因、定时记进度，到点发 abort 停运动但保持 check_led 全红自检，
    待人工点完「是/否」后再下发 check_led off（中途失败/终止仍由 cleanup_actions 兜底关灯）。
-5. 激光与集尘器：激光模块改人工装夹确认后标 T8888（不发 M490 自动松夹刀）；激光只进 M321.2+M323 激光测试模式
-   回读 test=1 并目视，不发 M325 调 PWM 倍率，目视后 M324+M322 退出；集尘扩展输出 50%/100% 各保持 5s/6s 再关断，
-   Auto 标志自测后退出；集尘扩展输入固定 baseline=0/active_value=1，弹窗诊断参数挂 monitor:ext_in。
+5. 激光与集尘器：先 M490.2 松掉前序 T0，人工装入激光模块后自动发 M490.1 夹刀并标 T8888、人工确认夹紧；
+   激光只进 M321.2+M323 激光测试模式回读 test=1 并目视，不发 M325 调 PWM 倍率，目视后 M324+M322 退出；
+   集尘扩展输出 50%/100% 各保持 5s/6s 再关断，Auto 标志自测后退出；集尘扩展输入固定 baseline=0/active_value=1。
 6. 探针激光（有线 mk1_probe_laser_visual / 无线 mk2_wp_laser）：先关后判——观察弹窗点继续后立即发 M832 / M494.2，
    所有断言与 yes_no 人工目视判定都放在关闭之后；并配 cleanup_actions（M832 关供电 / M494.2 停补发）由执行器在
    终止、重测、失败、调试中止时也强制执行；无线提示明确 M494.2 只停补发、探针靠自身超时熄灭，不要求几秒内确认已熄灭。
@@ -23,6 +23,14 @@
      → 有线探针信号/激光/风扇等（T0 保持装夹）→ 松 T0 换装激光模块（人工夹紧标 T8888，纠正旧版不松 T0 就让人取的错提示）
      → 激光模式/弱光目视（yes_no 在退出激光后判定，cleanup 兜底 M324/M322）→ 后续项 → LED 前松 T8888 装 T1 → LED 自检/疲劳判否
      → 收尾松 T1。全链去除连续重复的 set_tool_number；感官项（拉刀、异响、吹气、灯条自检、疲劳、激光目视）结果落 yes_no 判定。
+8. 摄像头测试（mk4_camera 原地展开为 6 个独立判定项，保持所在位置）：①初始画面清晰度（mk4_camera）；
+   ②M822 关补光灯查条纹后 M821 开灯再判定（mk4_camera_stripe）；③回零后 G53 G0 X-2 Y-80 Z-2 看完整台面与刀架
+   （mk4_camera_table_rack）；④G53 G0 X-5 Y-7 Z-3 看刀架完整且倾斜 <30°（mk4_camera_rack_angle）；
+   ⑤G53 G0 X-2 Y-145 Z-2 后反向放置测试图卡贴紧刀架看前端标尺与图形（mk4_camera_scale）；⑥保持机器与图卡不动，
+   程序自动连 ws://${camera_host}:82/ws_video（camera_host 默认 192.168.4.1，即连上机器热点后的地址）抓一帧 JPEG 以 <SN后7位>.jpg 自动保存（默认 data/camera_images/）并用默认看图
+   软件打开，员工核对中间/下方十字标尺与 14 号黑白条纹即可（mk4_camera_download，camera_snapshot 纯电脑侧操作）。
+   每项观察后紧跟 yes_no 判定、单独计合格与重测；前两项 cleanup 兜底 M821 开灯。
+   标定前提示清台取出图卡、用销钉把标定板平整水平固定在锚点 1 且不遮挡摄像头。
 """
 from __future__ import annotations
 
@@ -39,6 +47,7 @@ FW_PKG_PATH = str((ROOT / "src" / "data" / "firmware" / "packages" / "firmware-v
 LED_NC_NAME = "led-fatigue-test-a1s.nc"
 LED_NC_REMOTE = f"/sd/gcodes/{LED_NC_NAME}"
 LED_NC_LOCAL = str((ROOT / "data" / "nc" / LED_NC_NAME).resolve())
+CAMERA_HOST = "192.168.4.1"
 
 
 def _base():
@@ -92,27 +101,27 @@ def _signal_specs(step_id: str) -> tuple[list[dict[str, Any]], int] | None:
     """返回该信号项替换后的完整动作与步骤 timeout_ms；非目标信号项返回 None。"""
     table: dict[str, tuple[str, str, str, dict[str, Any], int]] = {
         "mk1_signal_cover": (
-            "上盖", "点继续后请打开机器上盖再合上（一次做完，不用中途再点确认）。",
+            "上盖", "点【继续】后打开上盖，再合上。",
             "上盖信号（打开0→合上1）", {
                 "path": "limits.cover", "baseline": 1, "active_value": 0,
                 "timeout_ms": 30000, "poll_ms": 50, "hold_ms": 200,
             }, 90000,
         ),
         "mk1_signal_probe": (
-            "有线探针", "点继续后请轻按主轴上探针的针尖一次再松开（一次做完）。",
+            "有线探针", "点【继续】后轻按主轴上的探针针尖一次，再松开。",
             "有线探针信号（触发1→松开0）", {
                 "path": "probe.probe", "baseline": 0, "active_value": 1,
                 "timeout_ms": 30000, "poll_ms": 50, "hold_ms": 200,
             }, 90000,
         ),
         "mk1_signal_calib": (
-            "对刀器", "点继续后请按压自动对刀器顶面一次再松开（一次做完，不用中途再点确认）。",
+            "对刀器", "点【继续】后按压自动对刀器顶面一次，再松开。",
             "自动对刀器信号翻转", {
                 "path": "probe.calib", "timeout_ms": 30000, "poll_ms": 50, "hold_ms": 150,
             }, 90000,
         ),
         "mk1_signal_estop": (
-            "急停", "点继续后请按下急停按钮再旋起复位（脚本自动判定并解锁回空闲）。",
+            "急停", "点【继续】后按下急停按钮，再旋起复位。",
             "急停信号（按下1→复位0，H=13）", {
                 "path": "estop", "baseline": 0, "active_value": 1,
                 "timeout_ms": 35000, "poll_ms": 50, "hold_ms": 150,
@@ -120,14 +129,14 @@ def _signal_specs(step_id: str) -> tuple[list[dict[str, Any]], int] | None:
             }, 120000,
         ),
         "mk2_wp_wireless_signal": (
-            "无线探针", "点继续后请按压无线探针针尖一次再松开（手持按也可以，一次做完）。",
+            "无线探针", "点【继续】后轻按无线探针针尖一次，再松开。",
             "无线探针信号（触发1→松开0）", {
                 "path": "probe.probe", "baseline": 0, "active_value": 1,
                 "timeout_ms": 30000, "poll_ms": 50, "hold_ms": 150,
             }, 90000,
         ),
         "mk2_ext_in": (
-            "集尘扩展输入", "点继续后请触发集尘器反馈信号（取下集尘滤芯或拨动测试开关），再恢复原位。",
+            "集尘扩展输入", "点【继续】后触发集尘器反馈信号（如取下滤芯），再恢复原位。",
             "集尘扩展输入信号变化与恢复", {
                 "path": "misc.ext_in", "baseline": 0, "active_value": 1,
                 "timeout_ms": 30000, "poll_ms": 50, "hold_ms": 150,
@@ -165,10 +174,9 @@ def _wp_pair_actions(sid: str = "mk2_wp_pair") -> list[dict[str, Any]]:
     return [
         *_ready(sid),
         _confirm(
-            "请长按无线探针至绿灯快闪后点【继续】开始配对（远离其它配对机器）。",
-            "对齐 Makera Studio 的 Start Pairing 时序：先把无线探针拿到本机附近（远离其它正在配对或充电的机器），"
-            "长按探针直到**绿灯快闪**（进入配对模式）后，点【继续】下发 M471 开启约 30 秒配对窗口。"
-            "点完后可松手把探针放在接收器附近静候，脚本自动等配对结果并核对地址，无需一直按住针尖，结果出来后会再提示按压针尖验证。",
+            "请长按无线探针至绿灯快闪后点【继续】配对（远离其它机器）。",
+            "先把无线探针拿到本机附近，远离其它正在配对或充电的机器。长按探针至绿灯快闪（进入配对模式）后点【继续】，"
+            "脚本下发 M471 开启约 30 秒配对窗口。点完后可松手把探针放在手边静候，无需一直按住针尖，结果出来后会再提示按压针尖验证。",
         ),
         _exec("probe_pair", {}, "pair_result"),
         _a(_t("pair_result"), "contains", "SUCCESS",
@@ -181,15 +189,15 @@ def _wp_pair_actions(sid: str = "mk2_wp_pair") -> list[dict[str, Any]]:
         _p(f"配对后地址回读：{_t('wp_pair_addr.address')}（{_t('wp_pair_addr.response')}）", "配对后地址回读"),
         _a(_t("wp_pair_addr.address"), "between", [1, 65534], "配对后主板地址回读应在 1~65534"),
         _confirm(
-            "配对成功。点【继续】后请按压一次无线探针针尖再松开（自动判触发与复位）。",
-            "配对成功且地址回读正常后，本项自动做一次按压→松开监测：确认触发信号变为 1 并稳定保持，再确认松开后回到 0，"
-            "无需中途再次点确认。若按压不触发，说明探针未学到地址或附近其它探针被抢配，可点重测重新配对。",
+            "配对成功。点【继续】后轻按探针针尖一次再松开。",
+            "配对成功且地址回读正常后，脚本自动监测一次按压→松开：确认触发信号变为 1 并稳定保持，松开后回到 0，中途无需再点确认。"
+            "若按压不触发，说明探针未学到地址或附近其它探针被抢配，可点重测重新配对。",
         ),
         *_signal_block(pair_signal_params, "无线探针", "配对后探针触发信号"),
         *_end(sid),
         {
             "type": "input", "variable": "wp_sn", "input_mode": "text", "label": "无线探针编号",
-            "message": "请查看探针底部刻字编号并完整输入（含字母，如 WP10112601P03157）。",
+            "message": "请输入探针底部刻字编号（含字母，如 WP10112601P03157）。",
             "detail": "【记录无线探针编号】配对与触发验证已通过。请查看无线探针底部外圈的激光刻字编号（如 WP10112601P03157），"
                       "完整输入字母和数字后点【提交并记录】，编号将自动写入本次测试报告并同步到 wp_id 变量",
         },
@@ -211,7 +219,7 @@ def _led_fatigue_actions(step_id: str) -> list[dict[str, Any]]:
     return [
         *_ready(step_id),
         _confirm(
-            "点继续后自动回零并运行 2 分钟 LED 疲劳，请观察灯条有无灭段/闪烁（异常可终止）。",
+            "点【继续】自动回零并跑 2 分钟 LED 疲劳，请观察灯条有无灭段或闪烁。",
             detail + "【结果判定】跑满自动停止运动后灯条仍保持全红自检，脚本弹出是/否按钮；您点选判定后才退出 check_led 自检，判定结果计入本项合格与否。",
         ),
         _exec("home", {"timeout_ms": 120000}),
@@ -260,7 +268,7 @@ def _spindle_tool_clamp_actions(sid: str = "mk2_tool_clamp") -> list[dict[str, A
         *_ready(sid),
         *_b._spindle_stopped(f"{sid}_sp0"),
         _confirm(
-            "请确认夹头已空，装入钨钢棒 T1 托稳后点【继续】夹刀。",
+            "请确认夹头为空，装入钨钢棒 T1 并托稳，点【继续】夹刀。",
             "前序固件版本核验已完成，主轴应为空夹头。若夹头内仍留有上次旧刀或旧探针，请先在机器上松刀取下再点继续；"
             "本项直接发 M490.1 夹紧并标记刀号 T1（不在夹头有旧件时强行二次夹紧）。",
         ),
@@ -268,7 +276,7 @@ def _spindle_tool_clamp_actions(sid: str = "mk2_tool_clamp") -> list[dict[str, A
         *_b._set_tool_checked(1, f"{sid}_tool_chk"),
         _b._yes_no(
             "judge_tool_clamp",
-            "请轻拉钨钢棒确认夹紧：是否拉不出且夹头无异响？",
+            "轻拉钨钢棒：是否拉不出且无松动异响？",
             "M490.1 回显 ok 与刀号 T1 只是程序回读，机械夹紧必须人工核验。请轻拉一下钨钢棒：拉不出且无异响选【是】；"
             "拉得动、有松动或夹头异响选【否】（本项判失败，可在确认无危险后重测本项重新夹刀）。",
         ),
@@ -302,7 +310,7 @@ def _spindle_sound_actions(sid: str = "mk2_spindle_sound") -> list[dict[str, Any
         }, "sp_sound"),
         _a(_t("sp_sound.rpm"), "between", [9000, 12000], "主轴异响测试前应先稳定在 10000 rpm（允许 9000~12000）"),
         _confirm(
-            "主轴正 10000 转运行：请听声音并看接头，听完点【继续】先停主轴再判定。",
+            "主轴正以 10000 转运行：请听异响并看电源接头，看完点【继续】停主轴。",
             "主轴正在 10000 转旋转：请站在安全距离听运转声音是否正常（有无尖锐啸叫、周期性撞击/摩擦声），并目视电源接头是否牢固无松动打火。"
             "切勿伸手触碰旋转刀具或接头。无论正常与否都请点【继续】让脚本先停主轴（M5）并等转速降到 ≤50 rpm，再在下一步选【是/否】判定。",
         ),
@@ -312,7 +320,7 @@ def _spindle_sound_actions(sid: str = "mk2_spindle_sound") -> list[dict[str, Any
         _a(_t("sp_sound_stop.spindle.temp"), "between", [0, 70], "主轴温度应在正常范围 0~70℃"),
         _b._yes_no(
             "judge_spindle_sound",
-            "刚才主轴 10000 转的声音与电源接头是否正常？",
+            "主轴 10000 转的声音与电源接头是否正常？",
             "主轴已停转。刚才声音正常且接头牢固无异常选【是】；有异常啸叫/异响或接头松动/发烫/异味选【否】，本项判不合格。",
         ),
         _a("judge_spindle_sound", "equals", 1, "主轴异响与接头人工检查不合格（选为「否」）"),
@@ -326,14 +334,14 @@ def _tool_loose_t1_actions(sid: str = "mk2_tool_loose") -> list[dict[str, Any]]:
         *_ready(sid),
         *_b._spindle_stopped(f"{sid}_sp0"),
         _confirm(
-            "请扶稳主轴上的钨钢棒 T1，点【继续】自动松刀取下（下一步改装 T0）。",
+            "请扶稳主轴上的钨钢棒 T1，点【继续】自动松刀。",
             "当前主轴上装的是前段转速测试用的钨钢棒 T1（不是有线探针）。松刀前请用手扶稳钨钢棒下端，防止松开后直接掉下磕碰台面；"
             "松开后下一弹窗再取下收好，随后换装有线探针 T0。",
         ),
         *_b._m490("M490.2", f"{sid}_loose", "M490.2 松刀"),
         *_b._set_tool_checked(-1, f"{sid}_empty"),
         _confirm(
-            "请取下钨钢棒 T1 收好，确认夹头已空后点【继续】（下一项装 T0）。",
+            "请取下钨钢棒 T1 收好，确认夹头为空后点【继续】。",
             "请把松开的钨钢棒 T1 从夹头中取下收好，确认主轴夹头内无遗留刀具、套环或杂物。下一项将直接夹紧有线探针 T0，不再空松刀头。",
         ),
         *_end(sid),
@@ -347,7 +355,7 @@ def _probe_t0_install_actions(sid: str = "mk1_probe_install") -> list[dict[str, 
         *_ready(sid),
         *_b._spindle_stopped(f"{sid}_sp0"),
         _confirm(
-            "请把有线探针 T0 插入主轴插到底并托稳，点【继续】夹紧（夹头已空）。",
+            "请把有线探针 T0 插入主轴插到底并托稳，点【继续】夹紧。",
             "上一项已松开并取下钨钢棒 T1，本项直接发 M490.1 夹紧有线探针 T0，不再重复空松刀。"
             "请确认夹头已空，把 T0 对准夹头插到底并用手指托稳本体后点继续。若单独调试运行本项且主轴仍有旧件，请先在机器上松刀取下再点继续。",
         ),
@@ -364,52 +372,60 @@ def _probe_t0_install_actions(sid: str = "mk1_probe_install") -> list[dict[str, 
 
 # 未单独改结构步骤的 (step_id, type, ordinal) -> 精简一句话提示；原 message 全部收进 detail
 SHORT_PROMPTS: dict[tuple[str, str, int], str] = {
-    ("mk1_precheck", "confirm", 0): "请确认上盖已合上、急停旋钮已旋起、主轴周围无障碍物。",
-    ("mk1_main_button", "confirm", 0): "请轻按一下面板主按钮约 0.5 秒就松开（切勿长按），脚本自动判定停机信号。",
-    ("mk1_spindle_fan", "confirm", 0): "请把手放在主轴风扇出风口旁感受风力变化（点继续后自动跑约 15 秒）。",
-    ("mk1_power_fan", "confirm", 0): "请站在电源箱或集尘出风口旁感受风力变化（点继续后自动跑约 15 秒）。",
-    ("mk1_cabin_fan", "confirm", 0): "请站在机箱出风口旁感受机舱风扇风力变化（点继续后自动跑两档风力）。",
-    ("mk2_wp_address", "input", 0): "自动分配异常时请手动输入探针地址（1~65534 的整数）。",
-    ("mk2_wp_charge", "confirm", 0): "请把无线探针放到充电座线圈中心，拿起再放下一次唤醒后保持放在座上。",
-    ("mk2_wp_voltage", "confirm", 0): "请把无线探针放在充电座上（或离座 20cm 内拿着），轻按针尖一次唤醒。",
-    ("mk2_ext_out", "confirm", 0): "请将集尘器接到扩展输出接口并通电，点继续后自动测试 50%/100% 输出与关断。",
-    ("mk4_air_echo", "confirm", 0): "请将出气嘴朝安全方向（勿对人或易吹飞物品），随后自动吹气 3 秒。",
-    ("mk4_usb_charge", "confirm", 0): "请将 USB 充电线或负载插到机器后侧 USB 口，检查接口与充电接触。",
-    ("mk4_machine_name", "confirm", 0): "请将机器整机断电 5 秒再重新开机，让新蓝牙名生效（仿真器直接点继续）。",
-    ("mk4_wifi_connect", "confirm", 0): "请将电脑 WiFi 连接到机器热点 ${wifi_ap_name}，连好后点继续。",
-    ("mk4_camera_calib", "confirm", 0): "请把摄像头标定板擦干净、平整固定在锚点 1 位置（无遮挡）。",
-    ("mk4_finish_install", "confirm", 0): "请用手扶住主轴上的测试刀 T1（已是空刀则无需扶），准备自动松刀。",
-    ("mk4_finish_install", "confirm", 1): "请取下主轴上的 T1 收好，按工艺拆 5 轴驱动、装回钣金并重新上电。",
-    ("mk4_finish_home", "confirm", 0): "请确认刀具已取下、钣金已装好且工作区无人手，准备自动归零。",
+    ("mk1_precheck", "confirm", 0): "请确认上盖闭合、急停旋起、主轴周围无障碍物。",
+    ("mk1_main_button", "confirm", 0): "请轻按主按钮约 0.5 秒松开（勿长按），脚本自动判定。",
+    ("mk1_spindle_fan", "confirm", 0): "请把手放在主轴风扇出风口旁感受风力，点【继续】自动测试。",
+    ("mk1_power_fan", "confirm", 0): "请站在电源/集尘出风口旁感受风力，点【继续】自动测试。",
+    ("mk1_cabin_fan", "confirm", 0): "请站在机箱出风口旁感受风力变化，点【继续】自动测试。",
+    ("mk1_probe_laser_visual", "confirm", 0): "请观察有线探针激光是否点亮，看完点【继续】先关激光再判定。",
+    ("mk1_probe_laser_visual", "input", 0): "有线探针激光是否正常点亮？",
+    ("mk2_wp_address", "input", 0): "自动分配失败：请手动输入探针地址（1~65534）。",
+    ("mk2_wp_laser", "confirm", 0): "请手持无线探针保持唤醒、激光口朝安全方向，点【继续】点亮。",
+    ("mk2_wp_laser", "confirm", 1): "请观察无线探针激光是否点亮，看完点【继续】停止补发。",
+    ("mk2_wp_laser", "input", 0): "刚才无线探针激光是否正常点亮？",
+    ("mk2_wp_charge", "confirm", 0): "请把探针放到充电座线圈中心，拿起再放下唤醒后放在座上。",
+    ("mk2_wp_voltage", "confirm", 0): "请把探针放在充电座上（或 20cm 内手持），轻按针尖唤醒。",
+    ("mk2_ext_out", "confirm", 0): "请将集尘器接到扩展输出并通电，点【继续】测试 50%/100% 输出。",
+    ("mk4_air_echo", "confirm", 0): "请将出气嘴朝安全方向（勿对人），随后自动吹气 3 秒。",
+    ("mk4_usb_charge", "confirm", 0): "请将 USB 充电线插入机器后侧 USB 口，确认接触良好后点【继续】。",
+    ("mk4_machine_name", "confirm", 0): "请将整机断电 5 秒后重新上电（仿真器直接点【继续】）。",
+    ("mk4_wifi_connect", "confirm", 0): "请把电脑 WiFi 连到热点 ${wifi_ap_name}，连好后点【继续】。",
+    ("mk4_finish_install", "confirm", 0): "请扶住主轴上的测试刀 T1（空刀则不用扶），准备自动松刀。",
+    ("mk4_finish_install", "confirm", 1): "请取下 T1 收好，按工艺拆 5 轴驱动、装回钣金并重新上电。",
+    ("mk4_finish_home", "confirm", 0): "请确认刀具已取下、钣金已装好且周围无人，准备自动归零。",
 }
 
 
 def _laser_install_actions(sid: str) -> list[dict[str, Any]]:
-    """换装激光模块：先扶稳 T0 并 M490.2 松掉前序夹着的有线探针 T0，再人工装夹激光模块并标 T8888。
-
-    激光模块本身仍按约定人工夹紧（不发 M490.1 自动夹，避免夹刀电机反馈超时阻断激光测试）；
-    但前序 T0 是由 M490.1 夹紧的，必须先发 M490.2 松刀并标 T-1，不能让人直接手拔夹紧的 T0。
-    """
+    """换装激光模块：M490.2 松 T0 → 人工装入托稳激光模块 → M490.1 自动夹刀 → 标 T8888 并人工核验夹紧。"""
     st = f"{sid}_st"
     return [
         *_ready(sid),
         *_b._spindle_stopped(f"{sid}_sp0"),
         _confirm(
-            "请扶稳主轴上的有线探针 T0，点【继续】自动松刀取下 T0。",
+            "请扶稳主轴上的有线探针 T0，点【继续】自动松刀。",
             "有线探针 T0 在前面装刀项由 M490.1 夹紧后一直留在主轴上，直接手拔会损坏探针或夹头。本项先自动发 M490.2 松刀；"
             "请点继续前用手扶稳 T0 本体，松开后在下一弹窗取下收好。",
         ),
         *_b._m490("M490.2", f"{sid}_loose", "M490.2 松刀"),
         *_b._set_tool_checked(-1, f"{sid}_empty"),
         _confirm(
-            "请取下 T0 收好，装入激光模块夹紧并接好线后点【继续】标 T8888。",
-            "请先取下松开的 T0 收好、确认夹头已空；再把激光模块装入主轴夹头、接好连线并**手动夹紧固定**（托住轻晃确认不松动）。"
-            "按约定激光模块不自动发 M490.1 夹刀；点【继续】后脚本标记刀号 T8888 并核验刀号与激光模式为 0。",
+            "请取下 T0 收好，把激光模块插入主轴插到底并托稳，点【继续】自动夹刀。",
+            "先取下松开的 T0 收好并确认夹头为空；再把激光模块刀柄对准主轴夹头插到底，手托稳模块本体（勿拉电源线）后点【继续】。"
+            "脚本自动发 M490.1 夹刀、标记刀号 T8888 并回读核验。",
         ),
+        *_b._m490("M490.1", f"{sid}_clamp", "M490.1 夹刀"),
         *_b._set_tool_checked(8888, f"{sid}_tool"),
+        _b._yes_no(
+            "judge_laser_clamp",
+            "轻晃激光模块确认：是否夹紧无松动？",
+            "M490.1 已执行夹刀并标记刀号 T8888。请轻晃激光模块本体确认夹持牢固（不要拉电源线）："
+            "牢固无松动选【是】；松动、夹不紧或夹刀异响选【否】。",
+        ),
+        _a("judge_laser_clamp", "equals", 1, "激光模块夹紧核验不合格（选为「否」）：请检查气压/夹头后重测本项"),
         _exec("status", {}, st),
         _a(f"{st}.laser.mode", "equals", 0, "装激光模块后未开激光前 laser.mode 应为 0"),
-        _p("激光模块已装夹并标记刀号 T8888（人工夹紧确认由前序弹窗完成）", "激光模块装刀核验"),
+        _p("激光模块已 M490.1 夹紧、人工确认牢固并标记刀号 T8888", "激光模块装刀核验"),
         *_end(sid),
     ]
 
@@ -457,7 +473,7 @@ def _laser_visual_actions(sid: str) -> list[dict[str, Any]]:
     return [
         *_laser_mode_only_prefix(sid),
         _confirm(
-            "激光弱光测试已开启，请确认光点清晰、位置正常后点【继续】先退出激光。",
+            "激光弱光已开启：请观察光点是否清晰、位置正常，看完点【继续】关激光。",
             "当前进入激光测试模式（M321.2 + M323）按默认弱光输出并核验了功率>0，不发送 M325 调功率。"
             "无论光点正常与否都请点【继续】：脚本先执行 M324 退出测试模式、M322 退出激光模式并核验回读为 0，然后在下一步让您选【是/否】判定；"
             "这样即使选【否】判失败，激光也已经关闭。",
@@ -465,7 +481,7 @@ def _laser_visual_actions(sid: str) -> list[dict[str, Any]]:
         *_laser_mode_only_exit(sid),
         _b._yes_no(
             "judge_laser_visual",
-            "刚才弱光激光的光点是否清晰可见、位置正常？",
+            "刚才激光弱光光点是否清晰、位置正常？",
             "激光模式与测试模式已退出（回读 test=0、mode=0）。刚才光点清晰可见且位置正常请选【是】；不亮、极暗看不清或位置异常请选【否】判不合格。",
         ),
         _a("judge_laser_visual", "equals", 1, "激光弱光目视不合格（人工判定选为「否」，激光已退出）"),
@@ -480,8 +496,8 @@ def _led_tool_actions(sid: str = "mk2_led_tool") -> list[dict[str, Any]]:
         *_ready(sid),
         *_b._spindle_stopped(f"{sid}_sp0"),
         _confirm(
-            "请扶稳主轴上的激光模块并扶好连线，点【继续】松刀取下（换 T1 跑疲劳）。",
-            "前面激光测试后主轴上仍是激光模块 T8888，本项先自动发 M490.2 松刀。请用手托稳激光模块并扶住电源线，"
+            "请托稳激光模块并扶住电源线，点【继续】自动松刀。",
+            "激光模块 T8888 在前面已用 M490.1 夹紧，本项先自动发 M490.2 松刀。请用手托稳模块本体并扶好电源线，"
             "防止松开后掉落或拉扯线材；松开后下一弹窗再取下并换装钨钢棒 T1。",
         ),
         *_b._m490("M490.2", f"{sid}_loose", "M490.2 松刀"),
@@ -527,13 +543,13 @@ def _air_visual_actions(sid: str = "mk4_air_visual") -> list[dict[str, Any]]:
     return [
         *_ready(sid),
         _confirm(
-            "请接好出气嘴气路并确认接头插紧，点【继续】自动打开吹气。",
+            "请接好出气嘴气路并插紧接头，点【继续】自动开吹气。",
             "请将出气嘴对准安全方向（勿对人或易吹飞物），接好气路并确认接头插紧后点【继续】；脚本开 M7 并等回读 air=1。",
         ),
         _exec("air_blow_on"),
         _wf("air", "equals", 1, source="diagnose", timeout_ms=5000, save_as="dg_air_v"),
         _confirm(
-            "吹气已开启，请检查气路畅通与漏气，检查后点【继续】先关吹气。",
+            "吹气已开启：请检查气流与接头漏气，看完点【继续】先关吹气。",
             "吹气已开启且回读 air=1。请确认出气口气流是否正常、各接头处有无明显漏气声。无论是否正常都请点【继续】先关吹气（M9）再判结果。",
         ),
         _exec("air_blow_off"),
@@ -543,10 +559,228 @@ def _air_visual_actions(sid: str = "mk4_air_visual") -> list[dict[str, Any]]:
         _p(f"吹气开关回读 {_t('dg_air_v.air')}→{_t('dg_air_v0.air')}", "吹气开关核验"),
         _b._yes_no(
             "judge_air_visual",
-            "刚才吹气时气路是否畅通、接头处无明显漏气？",
+            "刚才吹气气路是否畅通、接头无明显漏气？",
             "吹气阀已关闭（air=0）。刚才气流正常且接头无明显漏气请选【是】；无气、气流很小或接头明显漏气请选【否】判不合格。",
         ),
         _a("judge_air_visual", "equals", 1, "吹气气路人工检查不合格（选为「否」，吹气阀已关）"),
+        *_end(sid),
+    ]
+
+
+def _cam_g53_move(tag: str, cmd: str) -> list[dict[str, Any]]:
+    dg, wm = f"{tag}_dg", f"{tag}_wm"
+    return [
+        _exec("diagnose", {}, dg),
+        _a(f"{dg}.limits.cover", "equals", 1, "移动前请合上机器上盖（cover=1），防止开盖保护停机"),
+        _b._raw(cmd, timeout_ms=60000, save_as=f"{tag}_cmd", include_info=True),
+        _p(_t(f"{tag}_cmd"), f"移动指令 {cmd} 回显"),
+        _a(_t(f"{tag}_cmd"), "contains", "ok", f"移动指令 {cmd} 未应答 ok，请检查通讯与软限位"),
+        _exec("wait_motion", {"timeout_ms": 90000, "settle_ms": 500, "poll_ms": 100}, wm),
+        _a(f"{wm}.state", "equals", "Idle", f"移动到 {cmd} 后机器应停止并回到 Idle"),
+    ]
+
+
+def _cam_judge(variable: str, question: str, detail: str, fail_msg: str) -> list[dict[str, Any]]:
+    return [
+        _b._yes_no(variable, question, detail),
+        _a(variable, "equals", 1, fail_msg),
+    ]
+
+
+CAMERA_STEP_IDS = (
+    "mk4_camera",
+    "mk4_camera_stripe",
+    "mk4_camera_table_rack",
+    "mk4_camera_rack_angle",
+    "mk4_camera_scale",
+    "mk4_camera_download",
+)
+
+
+def _camera_test_steps(base_step: dict[str, Any]) -> list[dict[str, Any]]:
+    """按工艺单把摄像头测试拆成 6 个独立判定项；第 5 项到位后不再发任何运动指令直到第 6 项结束。"""
+    specs: list[tuple[str, str, list[dict[str, Any]], list[dict[str, Any]], int]] = []
+    sid0 = CAMERA_STEP_IDS[0]
+    specs.append((
+        sid0, "摄像头测试（1/6 画面清晰度）",
+        [
+            *_ready(sid0),
+            _exec("light_on"),
+            _wf("misc.light", "equals", 1, source="diagnose", timeout_ms=5000, save_as="cam_light_init"),
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+             "message": "查看摄像头实时画面（或浏览器打开 ${camera_host}），确认清晰度后点【确认】。"},
+            *_cam_judge(
+                "judge_cam_normal",
+                "摄像头画面是否正常清晰？",
+                "画面清晰、能正常看清目标、无黑屏/花屏/明显卡顿选【是】；黑屏、花屏、模糊或画面异常选【否】。",
+                "摄像头清晰度检查不合格（人工选为「否」）",
+            ),
+            *_end(sid0),
+        ],
+        [_exec("light_on", {"timeout_ms": 5000})],
+        180000,
+    ))
+    sid1 = CAMERA_STEP_IDS[1]
+    specs.append((
+        sid1, "摄像头测试（2/6 关灯条纹检查）",
+        [
+            *_ready(sid1),
+            _exec("light_off"),
+            _wf("misc.light", "equals", 0, source="diagnose", timeout_ms=5000, save_as="cam_light_off"),
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+             "message": "补光灯已关闭（M822）：观察画面是否有条纹，看完点【确认】重新开灯。"},
+            _exec("light_on"),
+            _wf("misc.light", "equals", 1, source="diagnose", timeout_ms=5000, save_as="cam_light_back"),
+            _a("cam_light_back.misc.light", "equals", 1, "补光灯重开（M821）后回读应为开启状态"),
+            *_cam_judge(
+                "judge_cam_stripe",
+                "关闭补光灯后画面是否无条纹？",
+                "补光灯已重新打开（M821）。刚才关灯观察时画面无条纹选【是】；出现条纹或明显干扰纹选【否】。",
+                "摄像头关灯条纹检查不合格（关灯后画面有条纹）",
+            ),
+            *_end(sid1),
+        ],
+        [_exec("light_on", {"timeout_ms": 5000})],
+        180000,
+    ))
+    sid2 = CAMERA_STEP_IDS[2]
+    specs.append((
+        sid2, "摄像头测试（3/6 台面与刀架视野）",
+        [
+            *_ready(sid2),
+            _exec("diagnose", {}, "cam_home_dg"),
+            _a("cam_home_dg.limits.cover", "equals", 1, "回零前请合上机器上盖（cover=1），防止开盖保护停机"),
+            _exec("home", {"timeout_ms": 120000}),
+            _exec("wait_motion", {"timeout_ms": 120000, "settle_ms": 500, "poll_ms": 100}, "cam_home_wm"),
+            _a("cam_home_wm.state", "equals", "Idle", "摄像头移动前自动回零后机器应回到 Idle"),
+            _b._raw("G21", timeout_ms=10000),
+            *_cam_g53_move("cam_pos1", "G53 G0 X-2 Y-80 Z-2"),
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+             "message": "已到位 G53 G0 X-2 Y-80 Z-2：观察能否看全台面和刀架，看完点【确认】。"},
+            *_cam_judge(
+                "judge_cam_table_rack",
+                "是否能看到完整的台面与刀架？",
+                "实时画面中台面与刀架均完整入镜选【是】；任一部分被裁切、看不到或画面异常选【否】。",
+                "摄像头视野检查不合格（未看全台面与刀架）",
+            ),
+            *_end(sid2),
+        ],
+        [],
+        300000,
+    ))
+    sid3 = CAMERA_STEP_IDS[3]
+    specs.append((
+        sid3, "摄像头测试（4/6 刀架与倾角）",
+        [
+            *_ready(sid3),
+            *_cam_g53_move("cam_pos2", "G53 G0 X-5 Y-7 Z-3"),
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+             "message": "已到位 G53 G0 X-5 Y-7 Z-3：观察刀架是否完整、倾斜角度是否小于 30°，看完点【确认】。"},
+            *_cam_judge(
+                "judge_cam_rack_angle",
+                "是否完整看到刀架且倾斜角度小于 30°？",
+                "刀架完整入镜且刀架倾斜角度小于 30 度选【是】；刀架不完整或倾斜角度不小于 30 度选【否】。",
+                "刀架视野/倾斜角度检查不合格（人工选为「否」）",
+            ),
+            *_end(sid3),
+        ],
+        [],
+        300000,
+    ))
+    sid4 = CAMERA_STEP_IDS[4]
+    specs.append((
+        sid4, "摄像头测试（5/6 刀架前端标尺）",
+        [
+            *_ready(sid4),
+            *_cam_g53_move("cam_pos3", "G53 G0 X-2 Y-145 Z-2"),
+            _confirm(
+                "已到位：请将测试图卡反向放置并贴紧刀架，放好后点【继续】。",
+                "机器已停在 G53 G0 X-2 Y-145 Z-2。请将测试图卡反向放置并贴紧刀架后点【继续】观察画面；"
+                "从现在起到第 6 项下载图像判定结束，不要再移动机器或图卡。",
+            ),
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+             "message": "观察实时画面：能否清晰看到刀架前端标尺与图形。看完点【确认】。"},
+            *_cam_judge(
+                "judge_cam_scale",
+                "是否能清晰看到刀架前端标尺与图形？",
+                "图卡反向贴紧刀架后，画面能清晰分辨刀架前端标尺刻度与图形选【是】；模糊、看不清或被遮挡选【否】。",
+                "刀架前端标尺清晰度检查不合格（人工选为「否」）",
+            ),
+            *_end(sid4),
+        ],
+        [],
+        300000,
+    ))
+    sid5 = CAMERA_STEP_IDS[5]
+    specs.append((
+        sid5, "摄像头测试（6/6 下载图像核对）",
+        [
+            *_ready(sid5),
+            _exec("camera_snapshot", {
+                "host": "${camera_host}", "port": 82, "sn": "${sn}",
+                "timeout_ms": 20000, "skip_frames": 1, "open_file": True,
+            }, "cam_snapshot"),
+            _p(_t("cam_snapshot.message"), "摄像头图像自动保存结果"),
+            _a("cam_snapshot.ok", "truthy", "摄像头图像未成功自动保存"),
+            _a("cam_snapshot.bytes", "gte", 512, "摄像头自动保存的图片文件过小，可能未抓到有效画面"),
+            _confirm(
+                "图片已自动保存并打开：请核对十字标尺与 14 号条纹后点【继续】。",
+                "程序已从 ${camera_host} 自动抓取当前画面，无需手动在浏览器下载或改名。文件已按 SN 后 7 位保存为 "
+                "${cam_snapshot.filename}，完整路径：${cam_snapshot.path}。若图片未自动弹出，可打开上述路径查看。"
+                "期间请保持机器与测试图卡不动，核对完图片后点【继续】选判定结果。",
+            ),
+            *_cam_judge(
+                "judge_cam_download",
+                "下载图像是否看清中间、下方三个十字标尺及 14 号黑白条纹？",
+                "打开下载后的图片核对：①中间十字标尺清晰；②下方三个十字标尺清晰；③能看到 14 号条纹的黑白效果。"
+                "三项都满足选【是】；任一看不清选【否】。下一项标定前再移除测试图卡。",
+                "下载图像检查不合格（十字标尺或 14 号黑白条纹看不清）",
+            ),
+            *_end(sid5),
+        ],
+        [],
+        300000,
+    ))
+    out: list[dict[str, Any]] = []
+    for step_id, name, actions, cleanup, timeout_ms in specs:
+        st = copy.deepcopy(base_step)
+        st["id"] = step_id
+        st["name"] = name
+        st["actions"] = actions
+        st["timeout_ms"] = timeout_ms
+        if cleanup:
+            st["cleanup_actions"] = cleanup
+        else:
+            st.pop("cleanup_actions", None)
+        out.append(st)
+    return out
+
+
+def _camera_calib_actions(sid: str) -> list[dict[str, Any]]:
+    return [
+        *_ready(sid),
+        _confirm(
+            "请清理台面取出图卡，用销钉将标定板固定在锚点 1（平整水平、不挡摄像头），点【继续】标定。",
+            "先将台面密度板清理干净、无异物并移除测试图卡；再用销钉把摄像头标定板固定在锚点 1 位置，"
+            "确保标定板平整、水平且摄像头无遮挡，然后点【继续】。脚本自动执行 VCalStart（等同 MDI 输入）并等待标定结果："
+            "对应 MDI 菜单显示 success 即通过（本流程判定 VCAL succeeded）；显示 fail 或 VCAL failed 时，请检查摄像头图像质量与安装角度后重测。",
+        ),
+        _exec("diagnose", {}, "vcal_dg"),
+        _a("vcal_dg.limits.cover", "equals", 1, "标定前请合上机器上盖（cover=1），防止运动中开盖停机"),
+        _b._raw("G21", timeout_ms=10000),
+        _exec("status", {}, "vcal_fresh_st"),
+        _wf("state", "equals", "Idle", timeout_ms=15000, save_as="vcal_pre_idle"),
+        _a("vcal_pre_idle.state", "equals", "Idle", "标定开始前设备应处于公制 Idle"),
+        _b._raw("VCalStart", timeout_ms=30000, save_as="vcal", include_info=True),
+        _p(_t("vcal"), "VCalStart 启动回显"),
+        _a(_t("vcal"), "not_contains", "failed", "VCalStart 启动失败：请确认已回零、公制 G21、设备 Idle"),
+        _sleep(3000),
+        _exec("wait_motion", {"timeout_ms": 240000, "settle_ms": 1000, "poll_ms": 50, "tolerance": 0.02}, "vcal_motion"),
+        _wf("state", "equals", "Idle", timeout_ms=60000, save_as="vcal_done_idle"),
+        _a("vcal_done_idle.state", "equals", "Idle", "VCalStart 标定运动结束后设备应回到 Idle"),
+        _exec("vcal_wait", {"timeout_ms": 120000, "poll_ms": 1000}, "vcal_result"),
+        _p(f"标定终态：{_t('vcal_result.state')}（{_t('vcal_result.response')}）", "摄像头标定自动判定"),
+        _a(_t("vcal_result.state"), "equals", "succeeded", "摄像头标定失败（非 success）：请检查摄像头图像质量与安装角度后重测"),
         *_end(sid),
     ]
 
@@ -593,7 +827,7 @@ def _ext_out_actions() -> list[dict[str, Any]]:
     return [
         *_ready("mk2_ext_out"),
         _confirm(
-            "请将集尘器接到扩展输出接口并通电，点继续后自动测试 50%/100% 输出与关断。",
+            "请将集尘器接到扩展输出并通电，点【继续】自动测试 50%/100% 与关断。",
             "脚本按 50% 保持 5 秒 → 100% 保持 6 秒 → 关闭（停 2 秒）运行并回读扩展输出开关与档位，"
             "最后自测 Auto 模式标志并自动退出 Auto（主轴转动才会触发 Auto 联动输出）。",
         ),
@@ -635,7 +869,22 @@ def _ext_out_actions() -> list[dict[str, Any]]:
 
 def patch_atc_flow(definition: dict[str, Any]) -> dict[str, Any]:
     flow = copy.deepcopy(definition)
-    steps = flow.get("steps") or []
+    flow.setdefault("variables", {}).setdefault("camera_host", CAMERA_HOST)
+    raw_steps = flow.get("steps") or []
+    cam_base = next((s for s in raw_steps if s.get("id") == "mk4_camera"), None)
+    expand_cam = cam_base is not None and not cam_base.get("disabled")
+    expanded: list[dict[str, Any]] = []
+    cam_inserted = False
+    for step in raw_steps:
+        sid = step.get("id")
+        if expand_cam and sid in CAMERA_STEP_IDS:
+            if sid == "mk4_camera" and not cam_inserted:
+                expanded.extend(_camera_test_steps(cam_base))
+                cam_inserted = True
+            continue
+        expanded.append(step)
+    steps = expanded
+    flow["steps"] = steps
     for step in steps:
         sid = str(step.get("id") or "")
         if step.get("disabled"):
@@ -732,6 +981,13 @@ def patch_atc_flow(definition: dict[str, Any]) -> dict[str, Any]:
             step["timeout_ms"] = 60000
             step["cleanup_actions"] = [_exec("air_blow_off", {"timeout_ms": 5000})]
             continue
+        if sid in CAMERA_STEP_IDS:
+            continue
+        if sid == "mk4_camera_calib":
+            step["name"] = "摄像头标定（VCalStart）"
+            step["actions"] = _camera_calib_actions(sid)
+            step["timeout_ms"] = 480000
+            continue
         if sid == "mk4_air_echo":
             step["cleanup_actions"] = [_exec("air_blow_off", {"timeout_ms": 5000})]
             continue
@@ -743,7 +999,7 @@ def patch_atc_flow(definition: dict[str, Any]) -> dict[str, Any]:
             continue
 
     for step in steps:
-        if step.get("disabled"):
+        if step.get("disabled") or step.get("id") in CAMERA_STEP_IDS:
             continue
         # 主轴各转速档步骤若有历史弹窗参数保持原样，只做刀号去重与温度实测留痕
         _dedupe_tool_set(step)
@@ -755,12 +1011,12 @@ def patch_atc_flow(definition: dict[str, Any]) -> dict[str, Any]:
                 continue
             ord_n = ordinals.get(kind, 0)
             ordinals[kind] = ord_n + 1
-            if action.get("detail") and len(str(action.get("message") or "")) <= 65:
-                continue
             key = (str(step.get("id") or ""), str(kind), ord_n)
-            orig = str(action.get("message") or "")
             short = SHORT_PROMPTS.get(key)
+            orig = str(action.get("message") or "")
             if not short:
+                if action.get("detail") and len(orig) <= 65:
+                    continue
                 head, sep, tail = orig.partition("：")
                 short = tail.strip() if sep and tail.strip().startswith("请") else orig.split("。")[0].strip()
                 short = short[:70]
@@ -771,7 +1027,8 @@ def patch_atc_flow(definition: dict[str, Any]) -> dict[str, Any]:
     return flow
 
 
-def update_atc_database(db_path: str, script_id: int = 17, *, dry_run: bool = False) -> dict[str, Any]:
+def update_atc_database(db_path: str, script_id: int = 17, *, dry_run: bool = False,
+                        backup_tag: str = "atc-fw-signal-led-prompts") -> dict[str, Any]:
     from testsystem.database import Database
     from testsystem.hubsync import master as hub_master
     from testsystem.utils import json_dumps, utc_now
@@ -796,7 +1053,7 @@ def update_atc_database(db_path: str, script_id: int = 17, *, dry_run: bool = Fa
         return info
     db_path_obj = Path(db_path)
     info["backup"] = _b._backup_definition(
-        db_path_obj, script_id, row["name"], row["version"], raw_def, "atc-fw-signal-led-prompts",
+        db_path_obj, script_id, row["name"], row["version"], raw_def, backup_tag,
     )
     db = Database(db_path)
     with db.transaction() as connection:
