@@ -354,10 +354,10 @@ def secure_cookie(environ: Mapping[str, str] | None = None) -> bool:
 
 
 def login_hints_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """登录页是否显示“仍在用初始密码的默认账号”快捷提示：TESTSYSTEM_LOGIN_HINTS > 配置文件 > 开。
+    """登录页是否显示“仍在用初始密码的默认账号”快捷提示：TESTSYSTEM_LOGIN_HINTS > 配置文件 > 关（缺省关闭）。
 
-    提示会把初始密码直接回给未登录的浏览器：产线内网单机是便利设计；一旦部署到
-    跨网段或非可信网络（配合 HTTPS 远程访问），应把它关掉。
+    提示会把初始账号和密码明文直接回给未登录的浏览器，缺省一律关闭；仅内网调试确有需要时
+    由管理员在 security.login_hints 显式设为 true 开启。
     """
     if _ACTIVE is not None:
         return _ACTIVE.login_hints
@@ -366,7 +366,7 @@ def login_hints_enabled(environ: Mapping[str, str] | None = None) -> bool:
     if value is not None and value.strip():
         return value.strip().lower() != "false"
     file_value = load_file_settings(config_file_path(environ)).login_hints
-    return True if file_value is None else file_value
+    return False if file_value is None else file_value
 
 
 def _env_switch(value: str | None, name: str) -> bool | None:
@@ -406,15 +406,14 @@ def load_settings(
     config_name: str = CONFIG_FILE_NAME,
     default_port: int = DEFAULT_PORT,
     default_data_dir_value: Path | None = None,
-    default_login_hints: bool = True,
+    default_login_hints: bool = False,
 ) -> Settings:
     """按“命令行 > 环境变量 > 配置文件 > 默认值”合并出本次启动的配置。
 
     overrides 为命令行参数（config / host / port / data_dir / log_level，没传的键不参与）。
     ``config_name`` / ``default_port`` / ``default_data_dir_value`` / ``default_login_hints`` 供
     主数据服务端与云端汇总服务复用：Hub 用 testsystem-hub.conf、8100、hub-data/；
-    云端用 testsystem-cloud.conf、8200、cloud-data/，并且初始账号提示默认关闭（对公网开放）。
-    终端不传这些参数时行为不变。
+    云端用 testsystem-cloud.conf、8200、cloud-data/。登录页初始账号明文提示各角色默认均关闭。
     """
     overrides = overrides or {}
     environ = _environ(environ)

@@ -357,7 +357,7 @@ def test_tls_files_must_come_as_a_pair(clean, monkeypatch):
 
 
 def test_role_specific_defaults_for_login_hints_and_port(clean):
-    """云端对公网开放：默认端口 8200、初始账号提示默认关闭；终端与厂内 Hub 保持原样。"""
+    """默认端口按角色区分；登录页初始账号明文提示各角色缺省全部关闭，显式 login_hints=true 才开。"""
     cloud = config.load_settings(
         config_name=config.CLOUD_CONFIG_FILE_NAME,
         default_port=config.CLOUD_DEFAULT_PORT,
@@ -365,6 +365,9 @@ def test_role_specific_defaults_for_login_hints_and_port(clean):
         default_login_hints=False,
     )
     assert (cloud.port, cloud.login_hints, cloud.secure_cookie) == (8200, False, False)
+    assert config.load_settings().login_hints is False
+    assert config.login_hints_enabled() is False
+    write_config(clean, "[security]\nlogin_hints = true\n")
     assert config.load_settings().login_hints is True
     assert (config.HUB_DEFAULT_PORT, config.HUB_CONFIG_FILE_NAME) == (8100, "testsystem-hub.conf")
     assert (config.CLOUD_DEFAULT_PORT, config.CLOUD_CONFIG_FILE_NAME, config.CLOUD_DATA_DIR_NAME) == (

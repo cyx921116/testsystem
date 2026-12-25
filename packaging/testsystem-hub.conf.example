@@ -23,8 +23,7 @@ data_dir = "hub-data"
 # 通过 HTTPS 访问时为 true（配了上面的 ssl_certfile 时不用写，默认就是 true）：会话 Cookie 才会带 Secure 标记。
 # 前面有反向代理终结 HTTPS 时，这里要显式写 true
 secure_cookie = false
-# 异地同事要经公网 / 跨网段访问：关闭登录页的初始账号提示。主数据服务端缺省是“开”的（产线内网的便利设计），
-# 所以这里必须显式写 false
+# 登录页初始账号提示缺省关闭（免登录接口含初始密码明文，不往登录页下发）
 login_hints = false
 
 [log]

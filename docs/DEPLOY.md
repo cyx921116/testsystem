@@ -156,7 +156,7 @@ data_dir = "/var/lib/testsystem"   # 相对路径按配置文件所在目录算
 
 [security]
 secure_cookie = false      # 配了 SSL 证书时默认已带 Secure；纯 HTTP + HTTPS 反代部署要手动改 true
-login_hints = true         # 跨网段 / 非可信网络部署时改 false（登录页不再提示初始账号）
+login_hints = false        # 默认不显示初始账号明文（缺省即 false，显式写明）
 
 [log]
 level = "info"             # debug / info / warning / error
@@ -173,7 +173,7 @@ level = "info"             # debug / info / warning / error
 | `server.ssl_certfile` / `server.ssl_keyfile` | — | — | 空 | 程序自带 TLS：两个一起配就以 HTTPS 监听（都必填，只配一个按缺证书处理） |
 | `paths.data_dir` | `TESTSYSTEM_DATA_DIR` | `--data-dir` | 程序目录下的 `data/` | 数据目录 |
 | `security.secure_cookie` | `TESTSYSTEM_SECURE_COOKIE` | — | `false`（配了 SSL 证书则为 `true`） | 会话 Cookie 加 Secure 标记；HTTPS 反代（程序本身 HTTP）部署要手动改 `true` |
-| `security.login_hints` | `TESTSYSTEM_LOGIN_HINTS` | — | `true` | 登录页“初始账号”快捷提示；跨网段部署建议关（提示接口免登录、含初始密码明文） |
+| `security.login_hints` | `TESTSYSTEM_LOGIN_HINTS` | — | `false` | 登录页“初始账号”快捷提示（默认关；提示接口免登录、含初始密码明文，显式 true 才开） |
 | `log.level` | — | `--log-level` | `info` | 日志级别 |
 | `hub.url` | `TESTSYSTEM_HUB_URL` | — | 空 | 预置主服务端地址（写了就启用同步）；不写时终端在局域网里自动查找 |
 | `hub.enroll_code` | `TESTSYSTEM_HUB_ENROLL_CODE` | — | 空 | 预置接入码（终端自助接入用，向主服务端管理员索取） |

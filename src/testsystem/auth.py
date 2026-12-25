@@ -61,8 +61,8 @@ ROLE_DEFAULT_FEATURES: dict[str, list[str]] = {
 }
 
 #: 默认账号：(用户名, 显示名, 角色, 初始密码环境变量名, 初始密码)。初始化时写入；
-#: 登录页只在某个账号的密码仍是初始值时才提示它（见 AuthService.login_hints；
-#: 可用 security.login_hints 配置整体关闭，联网部署建议关）。
+#: 显式开启 login_hints 时，登录页只提示密码仍是初始值的账号（见 AuthService.login_hints；
+#: 缺省关闭，避免把初始密码明文发给未登录的浏览器）。
 DEFAULT_ACCOUNTS: tuple[tuple[str, str, str, str, str], ...] = (
     ("admin", "系统管理员", "admin", "TESTSYSTEM_ADMIN_PASSWORD", "admin123"),
     ("operator", "生产操作工", "operator", "TESTSYSTEM_OPERATOR_PASSWORD", "operator123"),
@@ -216,7 +216,7 @@ class AuthService:
         """仍在使用初始密码、且未被停用的默认账号（登录页快捷填充用）。
 
         每个默认账号要算一次口令哈希，所以把结果缓存一小会儿；改密/重置/停用后缓存作废。
-        联网部署（跨网段/非可信网络）应通过 security.login_hints 配置关闭：未登录的
+        缺省（及联网部署）通过 security.login_hints 关闭：未登录的
         浏览器也能调这个接口，开着等于把初始密码主动告诉局域网里的任何人。
         """
         if not login_hints_enabled():

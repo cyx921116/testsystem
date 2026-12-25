@@ -150,7 +150,7 @@ def test_compose_files_persist_data_and_split_roles() -> None:
     assert hub["environment"]["TESTSYSTEM_DATA_DIR"] == "/data"
     assert hub["environment"]["TESTSYSTEM_HOST"] == "0.0.0.0"
     assert hub["environment"]["TESTSYSTEM_PORT"] == "8100"
-    # 登录页的初始账号提示对异地开放的机器必须关掉（主数据服务端缺省是开的）
+    # 登录页的初始账号提示必须关闭（系统缺省已关，容器环境变量再显式锁定为 false）
     assert hub["environment"]["TESTSYSTEM_LOGIN_HINTS"] == "false"
     assert hub["restart"] == "unless-stopped"
     # 构建上下文是仓库根目录：Dockerfile 里的 COPY pyproject.toml / COPY src 都从那里取

@@ -1,8 +1,8 @@
 """联网部署加固：登录页初始账号提示可配置关闭、服务器目录浏览仅管理员。
 
 对应场景：服务部署到跨网段/非可信网络（配合 HTTPS 远程访问）时——
-- ``/api/auth/login-hints`` 是免登录接口，默认会把仍在用初始密码的账号和密码明文直接回给浏览器，
-  ``security.login_hints = false``（或环境变量 ``TESTSYSTEM_LOGIN_HINTS=false``）后返回空列表；
+- ``/api/auth/login-hints`` 是免登录接口，缺省返回空列表（不回初始密码明文）；只有显式
+  ``security.login_hints = true`` 或 ``TESTSYSTEM_LOGIN_HINTS=true`` 才返回仍在用初始密码的账号提示；
 - ``/api/local-files`` 能枚举服务器任意目录的文件名和大小，收紧为仅管理员（与端点注释一致）。
 """
 from __future__ import annotations
@@ -36,8 +36,18 @@ def api(tmp_path, monkeypatch):
 
 
 def test_login_hints_env_switch(api: TestClient, monkeypatch) -> None:
-    """默认开（单机产线的首次登录便利）；TESTSYSTEM_LOGIN_HINTS=false 后免登录也拿不到任何提示。"""
-    hints = api.get("/api/auth/login-hints")
+    """默认关（未登录浏览器拿不到初始密码明文）；TESTSYSTEM_LOGIN_HINTS=true 开启，false 再关。"""
+    import testsystem.config as cfg_module
+
+    monkeypatch.setattr(cfg_module, "_ACTIVE", None)
+    monkeypatch.delenv("TESTSYSTEM_LOGIN_HINTS", raising=False)
+    app_module.auth_service._login_hints = None
+    stranger = TestClient(app_module.app)
+    assert stranger.get("/api/auth/login-hints").json() == {"quick_fill": False, "accounts": []}
+
+    monkeypatch.setenv("TESTSYSTEM_LOGIN_HINTS", "true")
+    app_module.auth_service._login_hints = None
+    hints = stranger.get("/api/auth/login-hints")
     assert hints.status_code == 200
     assert hints.json()["quick_fill"] is True
     assert {item["username"] for item in hints.json()["accounts"]} == {"admin", "operator"}

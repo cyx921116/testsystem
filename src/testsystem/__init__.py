@@ -621,7 +621,7 @@ def main(argv: list[str] | None = None) -> None:
                     config_name=str(mode["config"]),
                     default_port=int(mode["port"]),  # type: ignore[arg-type]
                     default_data_dir_value=config.program_dir() / str(mode["data_dir"]),
-                    default_login_hints=role != "cloud",
+                    default_login_hints=False,
                 )
         except config.ConfigError as exc:
             _PID_FILE_NAME = previous_pid_name
@@ -640,7 +640,7 @@ def main(argv: list[str] | None = None) -> None:
                 default_port=int(mode["port"]),  # type: ignore[arg-type]
                 default_data_dir_value=config.program_dir() / str(mode["data_dir"]),
                 # 云端对公网开放：登录页的初始账号提示默认关闭（配置文件里显式写 true 才开）
-                default_login_hints=role != "cloud",
+                default_login_hints=False,
             )
     except config.ConfigError as exc:
         raise SystemExit(f"配置错误：{exc}") from exc

@@ -375,8 +375,9 @@ def test_recreated_account_does_not_revive_old_cookie(isolated_api: Database) ->
     assert isolated_api.one("SELECT session_version FROM users WHERE username = 'fresh'")["session_version"] == 1
 
 
-def test_login_hints_only_while_default_password(isolated_api: Database) -> None:
-    """登录页提示只在默认账号还用初始密码时出现；改密后消失。仍用初始密码登录的响应带提醒标记。"""
+def test_login_hints_only_while_default_password(isolated_api: Database, monkeypatch) -> None:
+    """显式开启 login_hints 时，提示只在默认账号还用初始密码时出现；改密后消失。仍用初始密码登录的响应带提醒标记。"""
+    monkeypatch.setattr("testsystem.auth.login_hints_enabled", lambda environ=None: True)
     app_module.auth_service._login_hints = None  # 上一个测试可能留有缓存
     anonymous = TestClient(app_module.app)
     hints = anonymous.get("/api/auth/login-hints")
