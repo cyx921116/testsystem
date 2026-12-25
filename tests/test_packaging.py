@@ -19,7 +19,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 LINUX_SCRIPTS = ("install.sh", "uninstall.sh", "testsystem.service")
-WINDOWS_SCRIPTS = ("启动.bat", "启动主服务端.bat", "启动云端服务.bat", "安装开机自启.bat", "取消开机自启.bat")
+WINDOWS_SCRIPTS = (
+    "启动.bat", "启动主服务端.bat", "启动云端服务.bat", "安装开机自启.bat", "取消开机自启.bat",
+    "启动主服务端常驻.bat", "安装Hub开机自启.bat", "取消Hub开机自启.bat", "配置Hub防火墙端口.bat", "选择本机工站.bat",
+)
 #: 发布包根目录附带的说明文档（build.py 缺一份就报错）
 BUNDLED_DOCS = ("DEPLOY.md", "HUB_DEPLOY.md", "CLOUD_HUB.md", "HUB_CONSOLE.md")
 
@@ -204,6 +207,15 @@ def test_spec_collects_esptool_stub_and_pyocd_data() -> None:
     spec = (ROOT / "packaging" / "testsystem.spec").read_text(encoding="utf-8")
     assert 'collect_data_files("esptool"' in spec
     assert 'collect_data_files("pyocd"' in spec
+
+
+def test_spec_collects_cmsis_pack_manager_dll_and_tools(build: ModuleType) -> None:
+    """pyOCD 认 STM32G4 必须经 cmsis_pack_manager 的 cffi .dll：非 .pyd 不会被静态分析收进包，必须在 spec 里显式带 binaries。"""
+    spec = (ROOT / "packaging" / "testsystem.spec").read_text(encoding="utf-8")
+    assert 'collect_dynamic_libs("cmsis_pack_manager")' in spec
+    assert 'binaries=[*collect_dynamic_libs("cmsis_pack_manager")]' in spec
+    assert '"cmsis_pack_manager"' in spec and '"appdirs"' in spec
+    assert build.WINDOWS_SCRIPTS and set(WINDOWS_SCRIPTS) <= set(build.WINDOWS_SCRIPTS)
 
 def test_copy_text_rejects_characters_outside_gbk(build: ModuleType, tmp_path: Path) -> None:
     source = tmp_path / "源.bat"

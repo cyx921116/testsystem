@@ -12,7 +12,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
 ROOT = Path(SPECPATH).resolve().parent
 STATIC = ROOT / "src" / "testsystem" / "static"
@@ -45,8 +45,10 @@ hiddenimports = [
     # 烧录后端：esptool / pyOCD 在烧录动作里才 import，顶层名要先收进来
     "esptool", "pyocd",
     # pyOCD 的 CMSIS Pack 器件支持（vendor/cmsis_pack/*.pack 里的 STM32G4 等）：pack_target 动态
-    # 引用 target.family，pack 解析用 intelhex（.hex 回读校验）/ elftools（.elf 回读校验）
+    # 引用 target.family，pack 解析用 intelhex（.hex 回读校验）/ elftools（.elf 回读校验）；
+    # pack_target 导入 cmsis_pack_manager（其 Python 子模块经 cffi 加载随包 .dll）
     "pyocd.target.pack", "pyocd.target.family", "intelhex", "elftools.elf.elffile",
+    "cmsis_pack_manager", "cmsis_pack_manager.cmsis_pack_manager", "appdirs",
     # 整机 MakeraZ1 (USB)：pyusb + libusb_package（DLL 走下面的 collect_data_files）
     "usb", "usb.core", "usb.util", "usb.backend.libusb1", "libusb_package",
     # 烧录后端子包：flasher.py 的 LAZY_FLASHERS 注册表按字符串名字导入，
@@ -75,7 +77,9 @@ for _package in (
 a = Analysis(
     [str(ROOT / "packaging" / "entry.py")],
     pathex=[str(ROOT / "src")],
-    binaries=[],
+    # cmsis_pack_manager 经 cffi 按包目录相对路径 dlopen cmsis_pack_manager.dll（非 .pyd 扩展），
+    # 默认静态分析不会收，漏收时打包版 pyOCD 认任何器件（含 STM32G4）都会在 import pack_target 时报 0x7e
+    binaries=[*collect_dynamic_libs("cmsis_pack_manager")],
     datas=[
         (str(STATIC), "testsystem/static"),
         # 主数据服务端的管理页（testsystem --hub）：纯静态文件，不需要二次构建
