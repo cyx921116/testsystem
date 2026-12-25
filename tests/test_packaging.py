@@ -267,35 +267,32 @@ def test_inject_line_deploy_uses_archive_bundled_db_not_external(tmp_path: Path,
 
     seed = (ROOT / "src" / "data" / "testsystem.db").read_bytes()
     # 构造一个与外部 src/data 明显不同的包内库：删掉一半启用脚本（如只保留 2 个）
-    import tempfile
+    from contextlib import closing
 
-    with tempfile.TemporaryDirectory() as td:
-        mod_db = Path(td) / "mod.db"
-        mod_db.write_bytes(seed)
-        conn = sqlite3.connect(str(mod_db))
+    mod_db = tmp_path / "mod.db"
+    mod_db.write_bytes(seed)
+    with closing(sqlite3.connect(str(mod_db))) as conn, conn:
         keep_ids = [r[0] for r in conn.execute("SELECT id FROM scripts WHERE deleted_at IS NULL ORDER BY id LIMIT 2")]
         conn.execute(f"DELETE FROM scripts WHERE id NOT IN ({','.join('?' for _ in keep_ids)})", keep_ids)
-        conn.commit()
-        c = sqlite3.connect(str(mod_db))
-        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        c.close()
-        mod_bytes = mod_db.read_bytes()
-        expected_flows = 2
+    with closing(sqlite3.connect(str(mod_db))) as chk:
+        chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    mod_bytes = mod_db.read_bytes()
+    expected_flows = 2
 
-        zp = _make_fake_release_archive(tmp_path / "inpkg.zip", "testsystem-9.9.9-windows-x64", mod_bytes)
-        build.inject_line_deploy(zp, ROOT / "packaging" / "line-config")
-        with zipfile.ZipFile(zp) as bundle:
-            hub_out = Path(td) / "hub_from_zip.db"
-            hub_out.write_bytes(bundle.read("testsystem-9.9.9-windows-x64/testsystem/hub-data/hub.db"))
-        _check_clean_hub_db(hub_out, (expected_flows, 5, 4))
+    zp = _make_fake_release_archive(tmp_path / "inpkg.zip", "testsystem-9.9.9-windows-x64", mod_bytes)
+    build.inject_line_deploy(zp, ROOT / "packaging" / "line-config")
+    with zipfile.ZipFile(zp) as bundle:
+        hub_out = tmp_path / "hub_from_zip.db"
+        hub_out.write_bytes(bundle.read("testsystem-9.9.9-windows-x64/testsystem/hub-data/hub.db"))
+    _check_clean_hub_db(hub_out, (expected_flows, 5, 4))
 
-        tp = tmp_path / "inpkg.tar.gz"
-        _make_fake_release_archive(tp, "testsystem-9.9.9-linux-x64", mod_bytes)
-        build.inject_line_deploy(tp, ROOT / "packaging" / "line-config")
-        with tarfile.open(tp, "r:*") as bundle:
-            hub_out2 = Path(td) / "hub_from_tar.db"
-            hub_out2.write_bytes(bundle.extractfile("testsystem-9.9.9-linux-x64/testsystem/hub-data/hub.db").read())
-        _check_clean_hub_db(hub_out2, (expected_flows, 5, 4))
+    tp = tmp_path / "inpkg.tar.gz"
+    _make_fake_release_archive(tp, "testsystem-9.9.9-linux-x64", mod_bytes)
+    build.inject_line_deploy(tp, ROOT / "packaging" / "line-config")
+    with tarfile.open(tp, "r:*") as bundle:
+        hub_out2 = tmp_path / "hub_from_tar.db"
+        hub_out2.write_bytes(bundle.extractfile("testsystem-9.9.9-linux-x64/testsystem/hub-data/hub.db").read())
+    _check_clean_hub_db(hub_out2, (expected_flows, 5, 4))
 
 
 def test_inject_line_deploy_zip_and_tar_idempotent(build: ModuleType, tmp_path: Path) -> None:
