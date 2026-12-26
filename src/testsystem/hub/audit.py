@@ -39,6 +39,7 @@ ACTION_LABELS: dict[tuple[str, str], str] = {
     ("POST", "/api/scripts/{script_id}/draft/discard"): "放弃流程草稿",
     ("POST", "/api/scripts/{script_id}/disable"): "停用流程",
     ("POST", "/api/scripts/{script_id}/enable"): "启用流程",
+    ("POST", "/api/scripts/{script_id}/move"): "移动流程到产品/工站",
     ("DELETE", "/api/scripts/{script_id}"): "删除流程",
     ("POST", "/api/mes/products"): "添加产品主数据",
     ("PUT", "/api/mes/products/{code}"): "修改产品主数据",

@@ -1,0 +1,108 @@
+ops compared 100 | ops with findings 12
+
+[terminal] GET /api/test-runs/active  (d_terminal_deep, 2 bytes, 类型 TestRun)  ← pages/ProductionPage.vue:496, pages/ProductionPage.vue:532, pages/ProductionPage.vue:577
+   ★必填+读取了但没返回: id  (string) of TestRun
+   ★必填+读取了但没返回: sn  (string) of TestRun
+   ★必填+读取了但没返回: status  (string) of TestRun
+   ★必填+读取了但没返回: items  (RunItem[]) of TestRun
+   ★必填+读取了但没返回: product_model  (string) of TestRun
+   ★必填+读取了但没返回: station  (string) of TestRun
+   ★必填+读取了但没返回: script_id  (number) of TestRun
+   ★必填+读取了但没返回: operator  (string) of TestRun
+   ·必填但没返回(未读取): script_version  (number) of TestRun
+   ·必填但没返回(未读取): started_at  (string) of TestRun
+   ○可选+读取了,样本里没出现: report_id  (string | undefined)
+   ○可选+读取了,样本里没出现: report_no  (string | undefined)
+   ○可选+读取了,样本里没出现: mes_status  (string | undefined)
+   ○可选+读取了,样本里没出现: aborting  (boolean | undefined)
+   ○可选+读取了,样本里没出现: debug  (DebugState | undefined)
+   ○可选+读取了,样本里没出现: interactions  (RunInteraction[] | undefined)
+
+[terminal] GET /api/serial-ports  (d_terminal_deep, 2 bytes, 类型 []SerialPortInfo)  ← components/FlashChannelsCard.vue:81, components/FlashChannelsCard.vue:92, pages/FlashPage.vue:408
+   ·必填但没返回(未读取): device  (string)
+   ·必填但没返回(未读取): description  (string)
+   ·必填但没返回(未读取): hwid  (string)
+
+[terminal] GET /api/flash-jobs/active  (d_terminal_deep, 2 bytes, 类型 []FlashJob)  ← pages/FlashPage.vue:844, App.vue:93
+   ★必填+读取了但没返回: id  (number) of FlashJob
+   ★必填+读取了但没返回: profile  (string) of FlashJob
+   ★必填+读取了但没返回: backend  (string) of FlashJob
+   ★必填+读取了但没返回: firmware_name  (string) of FlashJob
+   ★必填+读取了但没返回: firmware_version  (string) of FlashJob
+   ★必填+读取了但没返回: sn  (string) of FlashJob
+   ★必填+读取了但没返回: target  (string) of FlashJob
+   ★必填+读取了但没返回: progress  (number) of FlashJob
+   ★必填+读取了但没返回: message  (string) of FlashJob
+   ★必填+读取了但没返回: created_at  (string) of FlashJob
+   ★必填+读取了但没返回: updated_at  (string) of FlashJob
+   ·必填但没返回(未读取): firmware_sha256  (string) of FlashJob
+   ·必填但没返回(未读取): station  (string) of FlashJob
+   ·必填但没返回(未读取): operator  (string) of FlashJob
+   ·必填但没返回(未读取): product_model  (string) of FlashJob
+   ·必填但没返回(未读取): status  (string)
+   ○可选+读取了,样本里没出现: details  (Record<string, any> | undefined)
+   ○可选+读取了,样本里没出现: finished_at  (string | null | undefined)
+
+[terminal] GET /api/hub/conflicts  (d_terminal_deep, 2 bytes, 类型 []SyncConflict)  ← pages/SyncPage.vue:156
+   ★必填+读取了但没返回: id  (number) of SyncConflict
+   ·必填但没返回(未读取): entity  ("station" | "product" | "flow") of SyncConflict
+   ·必填但没返回(未读取): key  (string) of SyncConflict
+   ·必填但没返回(未读取): local  (Record<string, unknown>) of SyncConflict
+   ·必填但没返回(未读取): remote  (Record<string, unknown>) of SyncConflict
+   ·必填但没返回(未读取): created_at  (string) of SyncConflict
+
+[terminal] GET /api/hub/errors  (d_terminal_deep, 2 bytes, 类型 []SyncError)  ← pages/SyncPage.vue:157
+   ★必填+读取了但没返回: id  (number) of SyncError
+   ★必填+读取了但没返回: entity  (string) of SyncError
+   ★必填+读取了但没返回: entity_key  (string) of SyncError
+   ★必填+读取了但没返回: message  (string) of SyncError
+   ★必填+读取了但没返回: created_at  (string) of SyncError
+   ·必填但没返回(未读取): revision  (number) of SyncError
+
+[hub] GET /api/firmware  (d_hub_console, 820 bytes, 类型 []FirmwareItem)  ← stores/data.ts:124, hub/pages/FirmwarePage.vue:34
+   ★必填+读取了但没返回: registered_at  (string) of FirmwareItem
+   ○可选+读取了,样本里没出现: start_address  (number | undefined)
+   ○可选+读取了,样本里没出现: end_address  (number | undefined)
+
+[hub] GET /api/hub/stats/audit  (d_hub_console, 37982 bytes, 类型 AuditStats)  ← hub/pages/AuditStatsPage.vue:37
+   ·必填但没返回(未读取): product  (string) of AuditStats
+   ·必填但没返回(未读取): station  (string) of AuditStats
+   ·必填但没返回(未读取): site  (string) of AuditStats
+
+[hub] GET /api/reports/{report_no}  (d_hub_console, 648 bytes, 类型 HubReportDetail)  ← hub/components/HubReportModal.vue:70
+   ★必填+读取了但没返回: script  ({ name: string; version: number; definition?: any; }) of ReportDetail
+   ○可选+读取了,样本里没出现: controls  ({ name: string; type: string; path?: string; status: string; details?: unknown; }[] | u...)
+   ○可选+读取了,样本里没出现: flash_records  ({ firmware?: { name?: string; version?: string; sha256?: string; }; backend?: string; o...)
+
+[hub] GET /api/hub/uplink/errors  (d_hub_console, 2 bytes, 类型 []{ id: number; entity: string; entity_key: string; message: string; created_at: string; })  ← hub/pages/UplinkPage.vue:31
+   ·必填但没返回(未读取): id  (number)
+   ·必填但没返回(未读取): entity  (string)
+   ·必填但没返回(未读取): entity_key  (string)
+   ·必填但没返回(未读取): message  (string)
+   ·必填但没返回(未读取): created_at  (string)
+
+[cloud] GET /api/scripts  (d_cloud, 2 bytes, 类型 []ScriptInfo)  ← stores/data.ts:95, pages/ScriptsPage.vue:871
+   ★必填+读取了但没返回: id  (number) of ScriptInfo
+   ★必填+读取了但没返回: name  (string) of ScriptInfo
+   ★必填+读取了但没返回: product_model  (string) of ScriptInfo
+   ★必填+读取了但没返回: station_code  (string) of ScriptInfo
+   ★必填+读取了但没返回: version  (number) of ScriptInfo
+   ★必填+读取了但没返回: enabled  (boolean) of ScriptInfo
+   ○可选+读取了,样本里没出现: step_count  (number | undefined)
+   ○可选+读取了,样本里没出现: definition  (any)
+   ○可选+读取了,样本里没出现: published  (boolean | undefined)
+   ○可选+读取了,样本里没出现: has_draft  (boolean | undefined)
+   ○可选+读取了,样本里没出现: draft_outdated  (boolean | undefined)
+   ○可选+读取了,样本里没出现: distribution  ({ total: number; synced: number; } | undefined)
+   ○可选+读取了,样本里没出现: updated_at  (string | undefined)
+   ○可选+读取了,样本里没出现: draft  ({ definition: unknown; saved_by: string; saved_at: string; base_revision: number; step_...)
+
+[cloud] GET /api/hub/stats/audit  (d_cloud, 6946 bytes, 类型 AuditStats)  ← hub/pages/AuditStatsPage.vue:37
+   ·必填但没返回(未读取): product  (string) of AuditStats
+   ·必填但没返回(未读取): station  (string) of AuditStats
+   ·必填但没返回(未读取): site  (string) of AuditStats
+
+[cloud] GET /api/reports/{report_no}  (d_cloud, 631 bytes, 类型 HubReportDetail)  ← hub/components/HubReportModal.vue:70
+   ★必填+读取了但没返回: script  ({ name: string; version: number; definition?: any; }) of ReportDetail
+   ○可选+读取了,样本里没出现: controls  ({ name: string; type: string; path?: string; status: string; details?: unknown; }[] | u...)
+   ○可选+读取了,样本里没出现: flash_records  ({ firmware?: { name?: string; version?: string; sha256?: string; }; backend?: string; o...)

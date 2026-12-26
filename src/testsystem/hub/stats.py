@@ -21,6 +21,7 @@ from .stats_aging import compute_aging, empty_aging
 from .stats_aging import metric_series, prune_pass_cycles, render_aging
 from .stats_aging import prepare_for_merge as prepare_aging
 from .stats_audit import compute_console, compute_terminal, render_audit
+from .stats_camera import query_camera_rows, render_camera
 from .stats_common import ResultCache, merge_parts, merge_raw, range_bounds, valid_range
 from .stats_flash import compute_flash, empty_flash, render_flash
 from .stats_flash import prepare_for_merge as prepare_flash
@@ -149,6 +150,32 @@ def create_stats_router(ctx: HubContext) -> APIRouter:
             lambda code, data: compute_items(data, bounds, product, station, name),
         )
         result = render_items(raw, bounds, offset_minutes, name)
+        result["site"] = site
+        return cache.put(key, meta(result, bounds, range=range_name, product=product, station=station))
+
+    @router.get("/stats/camera")
+    def camera(
+        range: str = Query(default="today", max_length=8),
+        product: str = Query(default="", max_length=64),
+        station: str = Query(default="", max_length=64),
+        site: str = Query(default="", max_length=64),
+        prefix: str = Query(default="摄像头测试", max_length=64),
+        failure_limit: int = Query(default=24, ge=1, le=100),
+    ) -> dict[str, Any]:
+        """摄像头专项统计：整组最终通过率 / 一次通过率 FPY / 失败率、各步失败率与耗时、
+        工站 / 操作员 / 产品对比、Pillow 画质指标分布与失败抓图墙（``prefix`` 指定测试项名称前缀）。"""
+        range_name, product, station, site, offset_minutes, bounds = scope(range, product, station, site)
+        clean_prefix = prefix.strip() or "摄像头测试"
+        key = ("camera", range_name, product, station, site, clean_prefix, failure_limit, offset_minutes)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        combined: list[dict[str, Any]] = []
+        storages: dict[str, Any] = {}
+        for code, data, storage in ctx.targets(site):
+            combined.extend(query_camera_rows(data, bounds, product, station, clean_prefix, code))
+            storages[code] = storage
+        result = render_camera(combined, storages, bounds, offset_minutes, clean_prefix, failure_limit=failure_limit)
         result["site"] = site
         return cache.put(key, meta(result, bounds, range=range_name, product=product, station=station))
 

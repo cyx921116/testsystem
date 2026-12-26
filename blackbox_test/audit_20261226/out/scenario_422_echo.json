@@ -1,0 +1,26 @@
+[
+ {
+  "case": "S1 改密接口 422 响应不应回显用户输入的口令明文",
+  "ok": false,
+  "expected": "响应里不出现 new_password / current_password 的输入值",
+  "actual": "HTTP 422 {\"detail\": [{\"type\": \"string_too_short\", \"loc\": [\"body\", \"new_password\"], \"msg\": \"String should have at least 8 characters\", \"input\": \"Ab#2026\", \"ctx\": {\"min_length\": 8}}]}"
+ },
+ {
+  "case": "S2 建账号接口 422 响应不应回显口令明文",
+  "ok": false,
+  "expected": "响应里不出现 password 的输入值",
+  "actual": "HTTP 422 {\"detail\": [{\"type\": \"string_too_short\", \"loc\": [\"body\", \"password\"], \"msg\": \"String should have at least 8 characters\", \"input\": \"Sh#1\", \"ctx\": {\"min_length\": 8}}]}"
+ },
+ {
+  "case": "S3 登录接口参数校验失败时不回显口令明文",
+  "ok": false,
+  "expected": "响应里不出现 password 的输入值",
+  "actual": "HTTP 422 {\"detail\": [{\"type\": \"string_too_long\", \"loc\": [\"body\", \"password\"], \"msg\": \"String should have at most 128 characters\", \"input\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+ },
+ {
+  "case": "S4 超长字段 422 响应是否整段回显输入（信息性）",
+  "ok": false,
+  "expected": "不整段回显（信息性检查）",
+  "actual": "HTTP 200 长度 682 片段 {\"config\": {\"enabled\": true, \"url\": \"http://127.0.0.1:99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"
+ }
+]

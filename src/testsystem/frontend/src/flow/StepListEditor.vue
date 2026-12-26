@@ -13,11 +13,13 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { protocolLabel, protocolLabels, protocolTypes } from "../lib/constants";
 import { actionLabels, nodeLabels } from "./types";
 import type { Action, FlowNode, NodeType } from "./types";
-import { clone, createAction, duplicateFlowNode, insertActionAt, insertNode, moveStep, prepareNodeForInsert, removeAction, removeStep, updateNode } from "./model";
+import { clone, createAction, duplicateFlowNode, insertActionAt, insertNode, insertNodeCopy, moveStep, prepareNodeForInsert, removeAction, removeStep, updateNode } from "./model";
 import ActionFields from "./ActionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
 import DiagnosticParamsPicker from "./DiagnosticParamsPicker.vue";
 import TypeAdder from "./TypeAdder.vue";
+import ClipboardPasteButton from "./ClipboardPasteButton.vue";
+import { flowClipboard, copyActionToClipboard, copyNodeToClipboard, takeClipboardAction } from "./clipboard";
 import { actionTitle, actionSummary } from "./actionText";
 import { DIAG_CONTROLS, DIAG_INFOS, DIAG_MONITORS } from "../lib/deviceDiagnostics";
 
@@ -203,6 +205,44 @@ function duplicateActionAt(si: number, ai: number) {
   activeAction.value = { step: si, action: ai + 1 };
 }
 
+/** 复制动作到跨脚本剪贴板：不改动本流程，切到任意脚本后粘贴。 */
+function copyCrossScript(si: number, ai: number) {
+  const step = props.draft.steps?.[si];
+  const action = step?.actions?.[ai];
+  if (!action) return;
+  copyActionToClipboard(action, {
+    scriptName: props.draft?.name, nodeName: step.name, protocol: step.protocol,
+  });
+}
+
+function pasteActionAt(si: number, ai: number, action: Action) {
+  emit("change", insertActionAt(props.draft, ["steps", si], action, ai));
+  activeAction.value = { step: si, action: ai };
+}
+
+function pasteActionFromClipboard(si: number, ai: number) {
+  const action = takeClipboardAction();
+  if (action) pasteActionAt(si, ai, action);
+}
+
+/** 复制整个步骤 / 顶层节点（含协议、通讯项、全部动作与配置）到其他脚本。 */
+function copyStepCrossScript(si: number) {
+  const step = steps.value[si];
+  if (!step) return;
+  copyNodeToClipboard(step, { scriptName: props.draft?.name, definition: props.draft });
+}
+
+function pasteStepAtIndex(index: number) {
+  const item = flowClipboard.value;
+  if (!item || item.kind !== "node" || !item.node) return;
+  const next = insertNodeCopy(props.draft, ["steps"], index, item.node, item.subflows || {});
+  emit("change", next);
+  const insertedIndex = Math.min(Math.max(index, 0), (next.steps || []).length - 1);
+  expanded.value = new Set(insertedIndex >= 0 ? [insertedIndex] : []);
+  activeAction.value = null;
+}
+
+
 function removeActionAt(si: number, ai: number) {
   emit("change", removeAction(props.draft, si, ai));
   // 删掉的是正在编辑的动作（或它前面的动作让下标整体前移）：直接收起编辑表单，
@@ -269,6 +309,7 @@ function diagSummary(step: any): string {
         :title="isV1 ? '步骤式流程按顺序执行；点击一行展开字段与动作；添加条件/并行/循环等控制节点会升级为 v2 控制流' : 'v2 控制流：这里编辑顶层测试项；并行/条件/循环的结构在「大纲」模式编辑'"
       >ⓘ</span>
       <div class="steps-toolbar-right">
+        <ClipboardPasteButton kind="node" label="粘贴步骤/节点" @paste="pasteStepAtIndex(steps.length)" />
         <button type="button" class="step-link" :disabled="!canExpand" title="展开全部步骤" @click="expandAll">展开</button>
         <button type="button" class="step-link" :disabled="!expanded.size" title="收起全部步骤" @click="collapseAll">收起</button>
       </div>
@@ -286,10 +327,11 @@ function diagSummary(step: any): string {
             title="选择节点类型并插入（含并行/条件/循环/子任务）"
             @add="(type) => addNodeAt(0, type as NodeType)"
           />
+          <ClipboardPasteButton kind="node" compact label="粘贴" @paste="pasteStepAtIndex(0)" />
           <span class="step-insert-line" />
         </div>
         <section
-          v-memo="[step, expanded.has(si), editingActionOf(si), si, steps.length]"
+          v-memo="[step, expanded.has(si), editingActionOf(si), si, steps.length, flowClipboard?.copiedAt]"
           class="step-item"
           :class="{ open: expanded.has(si) && isTestNode(step), control: !isTestNode(step), 'disabled-node': isTestNode(step) && step.disabled }"
         >
@@ -312,7 +354,10 @@ function diagSummary(step: any): string {
           <div class="step-order" @click.stop>
             <button type="button" title="上移" :disabled="si === 0" @click="move(si, -1)">↑</button>
             <button type="button" title="下移" :disabled="si === steps.length - 1" @click="move(si, 1)">↓</button>
-            <button type="button" title="复制节点（含分支内容）" @click="duplicateStep(si)">⧉</button>
+            <button type="button" title="在本流程内复制节点（含分支内容）" @click="duplicateStep(si)">⧉</button>
+            <button type="button" class="node-copy-cross" title="复制整个步骤/节点到其他脚本" aria-label="复制整个步骤/节点到其他脚本" @click="copyStepCrossScript(si)">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="3" width="8" height="10" rx="1.5"/><path d="M12 8h2.5M12.5 6l2 2-2 2"/></svg>
+            </button>
             <button type="button" class="danger" title="删除节点" @click="removeStepAt(si)">×</button>
           </div>
         </div>
@@ -366,6 +411,7 @@ function diagSummary(step: any): string {
             <template v-for="(action, ai) in actionsOf(step)" :key="ai">
               <div class="action-insert">
                 <TypeAdder :options="actionLabels" label="＋" compact title="在此插入动作" @add="(type) => addActionAt(si, ai, type)" />
+                <ClipboardPasteButton kind="action" compact :target-protocol="step.protocol" @paste="pasteActionFromClipboard(si, ai)" />
               </div>
               <div class="action-row" :class="{ editing: isEditing(si, ai) }">
                 <div class="action-summary-row" :class="{ masked: action.disabled === true }" :title="isEditing(si, ai) ? '收起编辑' : '点击编辑这个动作'" @click="activateAction(si, ai)">
@@ -374,7 +420,10 @@ function diagSummary(step: any): string {
                   <span class="action-text">{{ actionSummary(action) }}</span>
                   <span v-if="action.disabled === true" class="action-disabled-chip" title="执行时跳过这个动作；点右侧 ⊘ 恢复">已屏蔽</span>
                   <button type="button" class="action-duplicate" :title="action.disabled === true ? '恢复执行这个动作' : '屏蔽这个动作（执行时跳过）'" @click.stop="toggleActionDisabled(si, ai)">⊘</button>
-                  <button type="button" class="action-duplicate" title="复制动作" @click.stop="duplicateActionAt(si, ai)">⧉</button>
+                  <button type="button" class="action-duplicate" title="在本项内复制动作" @click.stop="duplicateActionAt(si, ai)">⧉</button>
+                  <button type="button" class="action-duplicate action-copy-cross" title="复制到其他脚本（复制后打开任意脚本粘贴）" aria-label="复制到其他脚本" @click.stop="copyCrossScript(si, ai)">
+                    <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg>
+                  </button>
                   <button type="button" class="action-delete" title="删除动作" @click.stop="removeActionAt(si, ai)">×</button>
                 </div>
                 <div v-if="isEditing(si, ai)" class="action-editor">
@@ -382,7 +431,10 @@ function diagSummary(step: any): string {
                 </div>
               </div>
             </template>
-            <TypeAdder :options="actionLabels" label="＋ 添加动作" @add="(type) => addAction(si, type)" />
+            <div class="action-tail-bar">
+              <TypeAdder :options="actionLabels" label="＋ 添加动作" @add="(type) => addAction(si, type)" />
+              <ClipboardPasteButton kind="action" :target-protocol="step.protocol" @paste="pasteActionFromClipboard(si, actionsOf(step).length)" />
+            </div>
           </div>
         </div>
         </section>
@@ -395,6 +447,7 @@ function diagSummary(step: any): string {
             title="选择节点类型并插入（含并行/条件/循环/子任务）"
             @add="(type) => addNodeAt(si + 1, type as NodeType)"
           />
+          <ClipboardPasteButton kind="node" compact label="粘贴" @paste="pasteStepAtIndex(si + 1)" />
           <span class="step-insert-line" />
         </div>
       </template>
@@ -504,6 +557,12 @@ function diagSummary(step: any): string {
 .action-row:hover + .action-insert > .type-adder,
 .action-insert:hover > .type-adder { opacity: 1; pointer-events: auto; }
 .action-insert:hover::before { background: var(--primary); opacity: 1; }
+.action-insert > .flow-clip-paste { position: absolute; left: 44px; top: -5px; z-index: 3; opacity: 0; pointer-events: none; transition: opacity .12s; }
+.action-row:hover + .action-insert > .flow-clip-paste,
+.action-insert:hover > .flow-clip-paste,
+.action-insert:focus-within > .flow-clip-paste { opacity: 1; pointer-events: auto; }
+.steps-container .step-insert > .flow-clip-paste.compact { left: 62px; top: -5px; width: auto; height: 14px; padding: 0 5px; font-size: 10px; line-height: 14px; z-index: 3; }
+.action-tail-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .action-row { border-radius: 6px; }
 .action-row.editing { margin-bottom: 4px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); }
 .action-summary-row { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; cursor: pointer; }

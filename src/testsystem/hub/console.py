@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ..compiler import ID_PATTERN, STATION_CODE_PATTERN, ScriptValidationError, compile_script
@@ -39,7 +40,7 @@ from .devices import SITE_WIDE
 from .firmware import firmware_resolver
 from .live import OFFLINE_AFTER_S
 from .master import _comm_items as flow_comm_items
-from .master import _validate_flow, entity_payload, flow_step_count, next_flow_numeric_id
+from .master import _validate_flow, db_has_products, entity_payload, flow_step_count, next_flow_numeric_id
 from .stats_common import flow_names, note_data_changed
 from .storage import discard_artifact
 
@@ -88,6 +89,13 @@ class DraftPayload(ScriptPayload):
 
     expected_draft_at: str | None = Field(default=None, max_length=64)
     rebase: bool = False
+
+
+class MoveScriptPayload(BaseModel):
+    """移动流程归属请求体：只改目标产品与工站。"""
+
+    product_model: str = Field(default="", max_length=64)
+    station_code: str = Field(default="", max_length=64)
 
 
 class MasterItemPayload(BaseModel):
@@ -492,6 +500,98 @@ def create_console_router(ctx: HubContext) -> APIRouter:
                  flow_step_count(payload.definition), now, uid),
             )
         return _detail(ctx, "", db, _flow_row(db, script_id))
+
+    def _check_move_target(product_model: str, station_code: str) -> None:
+        """未发布流程移动时的主数据校验（草稿可能尚未编译通过，这里只查产品与工站绑定）。"""
+        db = ctx.data_for("")
+        if db_has_products(db) and db.one(
+            "SELECT 1 FROM products WHERE code = ? AND deleted_at IS NULL", (product_model,)
+        ) is None:
+            raise HTTPException(422, f"产品 {product_model} 不在主数据中，请先同步产品")
+        if station_code and db.one("SELECT 1 FROM stations LIMIT 1") is not None:
+            station = db.one("SELECT product_model FROM stations WHERE code = ? AND deleted_at IS NULL", (station_code,))
+            if station is None:
+                raise HTTPException(422, f"工站 {station_code} 不在主数据中，请先同步工站")
+            station_product = str(station["product_model"] or "").strip()
+            if station_product and station_product != product_model:
+                raise HTTPException(422, f"工站 {station_code} 属于产品 {station_product}，与流程产品不一致")
+
+    @router.post("/scripts/{script_id}/move")
+    def move_script(script_id: int, payload: MoveScriptPayload, request: Request) -> dict[str, Any]:
+        """移动流程到其他产品/工站：正式流程立即升版本下发（保留启用状态）；未发布流程直接改草稿归属。
+
+        已有草稿时同步更新草稿的归属并把草稿基线对齐到新正式版本，避免单纯移动让草稿变成“已过期”。
+        """
+        require_writable(ctx)
+        db = ctx.data_for("")
+        row = _flow_row(db, script_id)
+        uid = str(row["uid"])
+        product_model = payload.product_model.strip()
+        station_code = payload.station_code.strip()
+        if not product_model:
+            raise HTTPException(422, "流程必须绑定产品型号")
+        if product_model == str(row["product_model"] or "") and station_code == str(row["station_code"] or ""):
+            return {
+                "message": "流程归属未变化", "flow": _detail(ctx, "", db, row),
+                "revision": int(row["revision"]), "changed": False,
+            }
+        now = utc_now()
+        if int(row["version"]) == 0:
+            draft = db.one("SELECT * FROM flow_drafts WHERE uid = ?", (uid,))
+            base_definition = _loads(draft["definition_json"]) if draft is not None else {}
+            candidate = {**base_definition, "product_model": product_model, "station_code": station_code}
+            meta = _draft_meta(candidate)
+            _check_move_target(product_model, station_code)
+            with db.transaction() as connection:
+                connection.execute(
+                    "UPDATE flows SET name = ?, product_model = ?, station_code = ?, updated_at = ? WHERE uid = ?",
+                    (meta["name"], product_model, station_code, now, uid),
+                )
+                if draft is not None:
+                    connection.execute(
+                        "UPDATE flow_drafts SET name = ?, product_model = ?, station_code = ?, definition_json = ?, "
+                        "saved_at = ? WHERE uid = ?",
+                        (meta["name"], product_model, station_code, json_dumps(candidate), now, uid),
+                    )
+            updated = _flow_row(db, script_id)
+            return {
+                "message": f"流程「{meta['name']}」已移动到 {product_model} / {station_code or '不限工站'}（草稿，发布后下发）",
+                "flow": _detail(ctx, "", db, updated), "revision": int(updated["revision"]), "changed": True,
+            }
+
+        published_definition = _loads(row["definition_json"])
+        published_definition["product_model"] = product_model
+        published_definition["station_code"] = station_code
+        data = {
+            "name": str(row["name"]),
+            "product_model": product_model,
+            "station_code": station_code,
+            "definition": published_definition,
+            "version": int(row["version"]) + 1,
+            "enabled": bool(row["enabled"]),
+        }
+        try:
+            _validate_flow(db, uid, data, _resolver(ctx, db))
+        except HTTPException as exc:
+            raise HTTPException(exc.status_code, _validation_errors(exc)) from exc
+        result = ctx.apply(db, "flow", uid, "upsert", data, int(row["revision"]), actor=_username(request))
+        new_revision = int(result["revision"])
+        draft = db.one("SELECT * FROM flow_drafts WHERE uid = ?", (uid,))
+        if draft is not None:
+            draft_definition = _loads(draft["definition_json"])
+            draft_definition["product_model"] = product_model
+            draft_definition["station_code"] = station_code
+            with db.transaction() as connection:
+                connection.execute(
+                    "UPDATE flow_drafts SET product_model = ?, station_code = ?, definition_json = ?, base_revision = ?, "
+                    "saved_at = ? WHERE uid = ?",
+                    (product_model, station_code, json_dumps(draft_definition), new_revision, now, uid),
+                )
+        flow = _detail(ctx, "", db, _flow_row(db, script_id))
+        return {
+            "message": f"流程「{row['name']}」已移动到 {product_model} / {station_code or '不限工站'}（v{flow['version']}），正在下发到各终端",
+            "flow": flow, "revision": new_revision, "changed": True,
+        }
 
     @router.post("/scripts/{script_id}/publish")
     def publish_script(script_id: int, request: Request) -> dict[str, Any]:
@@ -1009,7 +1109,21 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             raise HTTPException(410, f"报告 {report_no} 的文件已经不在服务器上（记录还在，文件可能在清理磁盘或迁移时丢失）") from exc
         except (OSError, EOFError, ValueError) as exc:
             raise HTTPException(500, f"报告文件读取失败：{exc}") from exc
-        return {**report, **report_item(row, code, {})}
+        images = storage.list_report_images(str(row["artifact_path"] or ""))
+        return {**report, **report_item(row, code, {}), "images": images}
+
+    @router.get("/reports/{report_no}/images/{filename}")
+    def report_image(
+        report_no: str, filename: str, request: Request, site: str = Query(default="", max_length=64)
+    ) -> FileResponse:
+        """报告附带的摄像头抓图：权限与回收站可见性同报告详情，只发索引内且真实存在的图片。"""
+        _code, _db, storage, row = locate_report(report_no, request, site)
+        try:
+            path = storage.report_image_file(str(row["artifact_path"] or ""), filename)
+        except ValueError:
+            raise HTTPException(404, "图片不存在") from None
+        media_type = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
+        return FileResponse(path, media_type=media_type, headers={"Cache-Control": "private, max-age=3600"})
 
     @router.get("/reports/{report_no}/download")
     def download_report(report_no: str, request: Request, site: str = Query(default="", max_length=64)) -> Response:

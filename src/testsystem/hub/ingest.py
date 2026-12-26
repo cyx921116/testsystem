@@ -5,7 +5,8 @@
   拒收（detail 带 ``code``：run_station_conflict / run_report_conflict）——终端发件箱把 400/409/422
   记进 sync_errors 后确认，不会像 500 那样无限重试；
   单步调试的运行包不带报告（``run.debug`` 为真），只落运行、测试项与控制事件；
-- 报告 JSON 存 artifacts/，数据库只存索引、摘要与校验值；
+- 报告 JSON 存 artifacts/，数据库只存索引、摘要与校验值；运行包顶层的 ``images``（摄像头抓图 base64）
+  解码校验后存到报告旁边的 ``*_images/`` 目录，索引随报告读取、随报告彻底删除一并清理；
 - 所有批量接口按自然键 upsert，重复上传不会产生重复行；
 - 设备 token 认证终端实例；数据里的工站按主数据校验（一台服务器可服务多个工位）；
 - 报告状态（回收站 / 恢复 / 彻底删除 / MES 结果）只能改本终端的报告，见 ``_report_managed_by``；
@@ -21,10 +22,14 @@
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import functools
+import hashlib
 import json
 import logging
 import sqlite3
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -145,6 +150,49 @@ def _field_list(payload: dict[str, Any], key: str) -> list[dict[str, Any]]:
     if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
         raise HTTPException(422, f"{key} 必须是对象数组")
     return value
+
+
+def _parse_run_images(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """校验并解码运行包顶层的 ``images``（摄像头抓图 base64），全部在落文件前完成，坏包按 422 拒收。"""
+    raw_list = _field_list(payload, "images")
+    if len(raw_list) > edge_ingest.MAX_RUN_IMAGES:
+        raise HTTPException(422, f"images 数量超过上限（最多 {edge_ingest.MAX_RUN_IMAGES} 张）")
+    decoded: list[dict[str, Any]] = []
+    total_bytes = 0
+    for entry in raw_list:
+        name = str(entry.get("name") or "image.jpg").strip()[:120]
+        if not name or "/" in name or "\\" in name or Path(name).suffix.lower() not in edge_ingest.CAMERA_IMAGE_EXTENSIONS:
+            raise HTTPException(422, f"images 图片文件名或格式不支持（只支持 jpg/jpeg/png）：{name!r}")
+        data = entry.get("data")
+        if not isinstance(data, str) or not data:
+            raise HTTPException(422, "images[].data 必须是非空 base64 字符串")
+        try:
+            raw = base64.b64decode(data.encode("ascii"), validate=True)
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            raise HTTPException(422, "images[].data 不是有效的 base64") from None
+        if not raw or len(raw) > edge_ingest.MAX_IMAGE_BYTES:
+            raise HTTPException(422, f"images 单张图片大小超出限制（最大 {edge_ingest.MAX_IMAGE_BYTES} 字节）")
+        total_bytes += len(raw)
+        if total_bytes > edge_ingest.MAX_IMAGES_TOTAL_BYTES:
+            raise HTTPException(422, f"images 图片总大小超出限制（最大 {edge_ingest.MAX_IMAGES_TOTAL_BYTES} 字节）")
+        sha256 = hashlib.sha256(raw).hexdigest()
+        digest = entry.get("sha256")
+        if digest is not None and digest != "":
+            if not isinstance(digest, str) or sha256 != digest.lower():
+                raise HTTPException(422, "images 图片 sha256 与内容不一致")
+        # 画质指标在 Hub 端对入库图片计算（Pillow 基础项 + 在 Hub 注册的扩展钩子），不改终端脚本与判定
+        from ..image_quality import analyze_jpeg
+
+        try:
+            quality = analyze_jpeg(raw)
+        except Exception as exc:  # noqa: BLE001 - 非标准 JPEG 或图像解码失败不影响图片本体入库
+            logger.warning("抓图画质分析跳过（%s）：%s", name, exc)
+            quality = {}
+        decoded.append({
+            "item_id": str(entry.get("item_id") or "")[:128], "name": name, "raw": raw,
+            "quality": quality, "sha256": sha256,
+        })
+    return decoded
 
 
 def _field_int(value: Any, field: str, default: int = 0) -> int:
@@ -278,6 +326,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         clock_skew_ms = _field_int(run.get("clock_skew_ms"), "run.clock_skew_ms")
         report_duration_ms = _field_int(report.get("duration_ms") or run.get("duration_ms") or 0, "report.duration_ms")
         mes_attempts = _field_int(report.get("mes_attempts"), "report.mes_attempts")
+        images = _parse_run_images(payload)
         _check_station(db, station, device)
 
         artifact_path = artifact_sha = ""
@@ -338,6 +387,8 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                 if not debug:
                     # 判重全部通过才写报告制品：并发下先判重再落盘，不会覆盖已入库报告的文件
                     artifact_path, artifact_sha, artifact_bytes = storage.save_report(report_no, report_json)
+                    if images:
+                        storage.save_report_images(artifact_path, images)
                 if journal is not None and journal.active:
                     try:
                         # 上报包以 run.id 为文件名，写在判重之后（同一个事务里）才不会被并发覆盖

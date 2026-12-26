@@ -16,6 +16,7 @@ export interface TimelineCtl {
   remove(path: Path): void;
   move(path: Path, direction: -1 | 1): void;
   duplicate(path: Path): void;
+  pasteNode(sequencePath: Path, index: number): void;
   dragStart(path: Path): void;
   dragEnd(): void;
   dropAt(sequencePath: Path, index: number): void;

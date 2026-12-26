@@ -1,0 +1,44 @@
+[
+ {
+  "case": "C1-0 全新终端 admin 用默认口令登录",
+  "ok": true,
+  "expected": "200",
+  "actual": "登录完成"
+ },
+ {
+  "case": "C1-1 全新终端（默认账号）接入 Hub 后，已登录的 admin 不应被踢下线",
+  "ok": true,
+  "expected": "200",
+  "actual": "GET /api/auth/me -> 200"
+ },
+ {
+  "case": "C1-2 全新终端（默认账号）接入 Hub 后，已登录的 operator 不应被踢下线",
+  "ok": true,
+  "expected": "200",
+  "actual": "GET /api/auth/me -> 200"
+ },
+ {
+  "case": "C1-3 被踢后仍能用原口令重新登录（至少不要把人锁在门外）",
+  "ok": true,
+  "expected": "200",
+  "actual": "200"
+ },
+ {
+  "case": "C2-1 终端 admin 口令不应被 Hub 的 admin 口令静默替换",
+  "ok": true,
+  "expected": "Hub 的口令不应能登录终端 admin",
+  "actual": "终端用 Hub 的 admin 口令登录 -> 401；终端用自己原来的默认口令 -> 200"
+ },
+ {
+  "case": "C2-2 终端 operator 口令不应被 Hub 的 operator 口令静默替换",
+  "ok": true,
+  "expected": "Hub 的口令不应能登录终端 operator",
+  "actual": "终端用 Hub 的 operator 口令 -> 401；终端用原默认口令 -> 200"
+ },
+ {
+  "case": "B1 专属接入码复用：实际行为与页面文案一致",
+  "ok": true,
+  "expected": "文案「这个工站编号被别的终端占着时，它第一次使用可以顶替」→ 第二台接入成功且原设备 token 401",
+  "actual": "第二台接入 -> 403 {'detail': {'message': '主服务端要求接入码：请在「数据同步」页填写接入码（向管理员索取）', 'code': ''}}；原设备握手 -> None；该工站设备数 0"
+ }
+]

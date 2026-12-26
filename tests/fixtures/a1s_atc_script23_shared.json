@@ -1,0 +1,595 @@
+{
+ "definition": {
+  "schema_version": 2,
+  "name": "Makera A1S ATC机型整机功能初测",
+  "product_model": "05-MA_A1S",
+  "station_code": "001",
+  "variables": {
+   "wp_code": "",
+   "machine_name_target": "",
+   "wp_sn": "",
+   "machine_code7": "",
+   "camera_host": "192.168.4.1"
+  },
+  "steps": [
+   {
+    "type": "test",
+    "id": "mk1_precheck",
+    "name": "在线预检与解锁",
+    "protocol": "carvera",
+    "timeout_ms": 90000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_precheck_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_precheck_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "confirm",
+      "message": "请确认上盖闭合、急停旋起、主轴周围无障碍物。",
+      "detail": "【开机预检准备】请确认机器上盖已合上、急停旋钮已旋起复位、主轴转速已停且工作区无障碍物，然后点【继续】自动预检"
+     },
+     {
+      "type": "execute",
+      "operation": "diagnose",
+      "params": {},
+      "save_as": "dg_boot"
+     },
+     {
+      "type": "assert",
+      "actual": "dg_boot.estop",
+      "operator": "equals",
+      "expected": 0,
+      "message": "预检失败：急停未复位（diagnose estop 应为 0）"
+     },
+     {
+      "type": "assert",
+      "actual": "dg_boot.limits.cover",
+      "operator": "equals",
+      "expected": 1,
+      "message": "预检失败：上盖未闭合（diagnose limits.cover 应为 1）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "spindle.current",
+       "operator": "lte",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": 50
+      },
+      "save_as": "dg_boot_sp"
+     },
+     {
+      "type": "assert",
+      "actual": "${dg_boot_sp.spindle.current}",
+      "operator": "lte",
+      "expected": 50,
+      "message": "预检要求主轴实际转速低于 50 rpm"
+     },
+     {
+      "type": "print",
+      "value": "预检通过：estop=${dg_boot.estop}，上盖=${dg_boot.limits.cover}，主轴转速=${dg_boot_sp.spindle.current}",
+      "label": "开机预检"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_precheck_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_precheck_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk1_fw_upgrade",
+    "name": "固件版本核验与在线升级（0.0.13.0.0.9）",
+    "protocol": "carvera",
+    "timeout_ms": 600000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_fw_upgrade_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_fw_upgrade_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "execute",
+      "operation": "version",
+      "params": {},
+      "save_as": "fw_ver_before"
+     },
+     {
+      "type": "print",
+      "value": "当前固件版本：${fw_ver_before}；目标版本：0.0.13.0.0.9",
+      "label": "固件版本比对"
+     },
+     {
+      "type": "execute",
+      "operation": "firmware_upgrade",
+      "params": {
+       "target_version": "0.0.13.0.0.9",
+       "package_path": "D:\\PythonPro\\PythonPro-test\\src\\data\\firmware\\packages\\firmware-v0.0.13.0.0.9.bin",
+       "timeout_ms": 540000
+      },
+      "save_as": "fw_up"
+     },
+     {
+      "type": "print",
+      "value": "${fw_up.summary}",
+      "label": "固件在线升级结果"
+     },
+     {
+      "type": "assert",
+      "actual": "fw_up.ok",
+      "operator": "truthy",
+      "expected": "固件在线升级未成功（原因见上方「固件在线升级结果」打印；可重测本项重试）"
+     },
+     {
+      "type": "execute",
+      "operation": "version",
+      "params": {},
+      "save_as": "fw_ver_after"
+     },
+     {
+      "type": "print",
+      "value": "${fw_ver_after}",
+      "label": "升级后版本回读"
+     },
+     {
+      "type": "assert",
+      "actual": "${fw_ver_after}",
+      "operator": "equals",
+      "expected": "0.0.13.0.0.9",
+      "message": "升级完成后固件版本与目标 0.0.13.0.0.9 不一致（详见上方版本回读）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_fw_upgrade_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_fw_upgrade_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk1_home",
+    "name": "上电归零",
+    "protocol": "carvera",
+    "timeout_ms": 180000,
+    "retries": 0,
+    "on_fail": "stop",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 50,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_home_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_home_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发，请排查后重试"
+     },
+     {
+      "type": "execute",
+      "operation": "home",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 120000,
+       "settle_ms": 500,
+       "poll_ms": 50
+      },
+      "save_as": "st_home"
+     },
+     {
+      "type": "assert",
+      "actual": "st_home.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "归零结束后应回 Idle"
+     },
+     {
+      "type": "assert",
+      "actual": "st_home.mpos.0",
+      "operator": "exists",
+      "message": "回读 X 机械坐标实际值"
+     },
+     {
+      "type": "assert",
+      "actual": "st_home.mpos.1",
+      "operator": "exists",
+      "message": "回读 Y 机械坐标实际值"
+     },
+     {
+      "type": "assert",
+      "actual": "st_home.mpos.2",
+      "operator": "exists",
+      "message": "回读 Z 机械坐标实际值"
+     },
+     {
+      "type": "print",
+      "value": "${st_home.mpos.0},${st_home.mpos.1},${st_home.mpos.2}",
+      "label": "归零后机械坐标 X,Y,Z（实际值）"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 50,
+       "expected": "Idle"
+      },
+      "save_as": "mk1_home_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk1_home_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_usb_charge",
+    "name": "后侧 USB 充电",
+    "protocol": "carvera",
+    "timeout_ms": 90000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_usb_charge_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_usb_charge_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "confirm",
+      "message": "请将 USB 充电线插入机器后侧 USB 口，确认接触良好后点【继续】。",
+      "detail": "请将 USB 充电线/负载插到机器后侧 USB 口检查接口与充电接触（完成后点【继续】，脚本自动核验机器通讯与状态；异常可终止测试）"
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "st_usb"
+     },
+     {
+      "type": "assert",
+      "actual": "st_usb.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "检查 USB 充电时机器通讯应保持正常 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_usb_charge_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_usb_charge_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   },
+   {
+    "type": "test",
+    "id": "mk4_camera_calib",
+    "name": "摄像头标定（VCalStart）",
+    "protocol": "carvera",
+    "timeout_ms": 480000,
+    "retries": 0,
+    "on_fail": "continue",
+    "actions": [
+     {
+      "type": "execute",
+      "operation": "unlock",
+      "params": {}
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_camera_calib_ready"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_camera_calib_ready.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+     },
+     {
+      "type": "confirm",
+      "message": "请清理台面取出图卡，用销钉将标定板固定在锚点 1（平整水平、不挡摄像头），点【继续】标定。",
+      "detail": "先将台面密度板清理干净、无异物并移除测试图卡；再用销钉把摄像头标定板固定在锚点 1 位置，确保标定板平整、水平且摄像头无遮挡，然后点【继续】。脚本自动执行 VCalStart（等同 MDI 输入）并等待标定结果：对应 MDI 菜单显示 success 即通过（本流程判定 VCAL succeeded）；显示 fail 或 VCAL failed 时，请检查摄像头图像质量与安装角度后重测。"
+     },
+     {
+      "type": "execute",
+      "operation": "diagnose",
+      "params": {},
+      "save_as": "vcal_dg"
+     },
+     {
+      "type": "assert",
+      "actual": "vcal_dg.limits.cover",
+      "operator": "equals",
+      "expected": 1,
+      "message": "标定前请合上机器上盖（cover=1），防止运动中开盖停机"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "G21",
+       "timeout_ms": 10000
+      }
+     },
+     {
+      "type": "execute",
+      "operation": "status",
+      "params": {},
+      "save_as": "vcal_fresh_st"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 15000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "vcal_pre_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "vcal_pre_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "标定开始前设备应处于公制 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "raw",
+      "params": {
+       "command": "VCalStart",
+       "timeout_ms": 30000,
+       "include_info": true
+      },
+      "save_as": "vcal"
+     },
+     {
+      "type": "print",
+      "value": "${vcal}",
+      "label": "VCalStart 启动回显"
+     },
+     {
+      "type": "assert",
+      "actual": "${vcal}",
+      "operator": "not_contains",
+      "expected": "failed",
+      "message": "VCalStart 启动失败：请确认已回零、公制 G21、设备 Idle"
+     },
+     {
+      "type": "sleep",
+      "duration_ms": 3000
+     },
+     {
+      "type": "execute",
+      "operation": "wait_motion",
+      "params": {
+       "timeout_ms": 240000,
+       "settle_ms": 1000,
+       "poll_ms": 50,
+       "tolerance": 0.02
+      },
+      "save_as": "vcal_motion"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 60000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "vcal_done_idle"
+     },
+     {
+      "type": "assert",
+      "actual": "vcal_done_idle.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "VCalStart 标定运动结束后设备应回到 Idle"
+     },
+     {
+      "type": "execute",
+      "operation": "vcal_wait",
+      "params": {
+       "timeout_ms": 120000,
+       "poll_ms": 1000
+      },
+      "save_as": "vcal_result"
+     },
+     {
+      "type": "print",
+      "value": "标定终态：${vcal_result.state}（${vcal_result.response}）",
+      "label": "摄像头标定自动判定"
+     },
+     {
+      "type": "assert",
+      "actual": "${vcal_result.state}",
+      "operator": "equals",
+      "expected": "succeeded",
+      "message": "摄像头标定失败（非 success）：请检查摄像头图像质量与安装角度后重测"
+     },
+     {
+      "type": "execute",
+      "operation": "wait_for",
+      "params": {
+       "source": "status",
+       "path": "state",
+       "operator": "equals",
+       "timeout_ms": 10000,
+       "poll_ms": 40,
+       "expected": "Idle"
+      },
+      "save_as": "mk4_camera_calib_end"
+     },
+     {
+      "type": "assert",
+      "actual": "mk4_camera_calib_end.state",
+      "operator": "equals",
+      "expected": "Idle",
+      "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+     }
+    ],
+    "retry_ask": true
+   }
+  ]
+ }
+}

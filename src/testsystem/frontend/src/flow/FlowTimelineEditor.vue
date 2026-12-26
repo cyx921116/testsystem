@@ -8,6 +8,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from "vue";
 import TimelineNode from "./TimelineNode.vue";
 import TimelineInsert from "./TimelineInsert.vue";
+import ClipboardPasteButton from "./ClipboardPasteButton.vue";
+import { flowClipboard } from "./clipboard";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 import {
@@ -19,6 +21,7 @@ import {
   findSubflowReferences,
   getAt,
   insertNode,
+  insertNodeCopy,
   moveNode,
   pathKey,
   prepareNodeForInsert,
@@ -169,6 +172,21 @@ function duplicate(path: Path) {
   const index = Number(path[path.length - 1]) + 1;
   emitChange(insertNode(props.draft, sequencePath, index, duplicateFlowNode(original)));
   expandedKey.value = pathKey([...sequencePath, index]);
+  paletteKey.value = null;
+}
+
+function pasteNode(sequencePath: Path, index: number) {
+  const item = flowClipboard.value;
+  if (!item || item.kind !== "node" || !item.node) return;
+  let sequence: FlowNode[] = [];
+  try {
+    sequence = getAt<FlowNode[]>(props.draft, sequencePath) || [];
+  } catch {
+    sequence = [];
+  }
+  const target = Math.min(Math.max(index, 0), sequence.length);
+  emitChange(insertNodeCopy(props.draft, sequencePath, target, item.node, item.subflows || {}));
+  expandedKey.value = pathKey([...sequencePath, target]);
   paletteKey.value = null;
 }
 
@@ -363,6 +381,7 @@ const ctl: TimelineCtl = reactive({
   remove,
   move,
   duplicate,
+  pasteNode,
   dragStart,
   dragEnd,
   dropAt,
@@ -390,6 +409,7 @@ const subflowName = computed(() =>
         <span v-if="subflowError" class="flw-subflow-err">{{ subflowError }}</span>
       </div>
       <div class="flw-toolbar-right">
+        <ClipboardPasteButton kind="node" label="粘贴步骤/节点" class="flw-paste-node-btn" @paste="pasteNode(rootStepsPath, steps.length)" />
         <span class="flw-hint">拖动 ⠿ 排序 · ＋ 任意位置插入</span>
       </div>
     </div>
@@ -431,6 +451,7 @@ const subflowName = computed(() =>
 .flw-editor { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; background: var(--surface); }
 .flw-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 8px; padding: 7px 10px; border-bottom: 1px solid var(--border); }
 .flw-toolbar-left, .flw-toolbar-right { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.flw-toolbar-right .flw-paste-node-btn { padding: 3px 9px; font-size: 11.5px; }
 .flw-flow-select { max-width: 220px; padding: 4px 7px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 11.5px; font-weight: 600; }
 .flw-tool { padding: 4px 9px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface); font-size: 11.5px; font-weight: 600; transition: background .12s, border-color .12s; }
 .flw-tool:hover { background: var(--primary-soft); border-color: var(--primary); }

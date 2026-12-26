@@ -13,6 +13,7 @@ import type { FlowNode, NodeType, Path } from "./types";
 import { nodeLabels } from "./types";
 import { nodeSentence } from "./sentence";
 import { timelineCtlKey, typeIcons, typeRails } from "./timelineCtl";
+import { copyNodeToClipboard, flowClipboard } from "./clipboard";
 
 const props = defineProps<{ node: FlowNode; path: Path; index: number; top: boolean }>();
 const ctl = inject(timelineCtlKey)!;
@@ -84,6 +85,10 @@ function addBranch() {
   }));
 }
 
+function copyCrossScript() {
+  copyNodeToClipboard(props.node, { scriptName: ctl.draft.name, definition: ctl.draft });
+}
+
 // ---------- 拖拽 ----------
 const dragOver = ref(false);
 
@@ -138,7 +143,11 @@ function onLaneDrop(event: DragEvent, lane: Lane) {
       <div class="flw-ops" @click.stop>
         <button type="button" title="上移" :disabled="index === 0" @click="ctl.move(path, -1)">↑</button>
         <button type="button" title="下移" :disabled="index >= siblingCount - 1" @click="ctl.move(path, 1)">↓</button>
-        <button type="button" title="复制（含分支内容）" @click="ctl.duplicate(path)">⧉</button>
+        <button type="button" title="在本流程内复制（含分支内容）" @click="ctl.duplicate(path)">⧉</button>
+        <button type="button" class="node-copy-cross" title="复制整个步骤/节点到其他脚本" aria-label="复制整个步骤/节点到其他脚本" @click="copyCrossScript">
+          <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="3" width="8" height="10" rx="1.5"/><path d="M12 8h2.5M12.5 6l2 2-2 2"/></svg>
+        </button>
+        <button v-if="flowClipboard?.kind === 'node'" type="button" class="node-paste-card" title="在下方粘贴剪贴板里的步骤/节点" aria-label="在下方粘贴剪贴板节点" @click="ctl.pasteNode(path.slice(0, -1), index + 1)">贴</button>
         <button type="button" title="删除" class="del" @click="ctl.remove(path)">✕</button>
       </div>
       <span class="flw-caret">{{ expanded ? "▾" : "▸" }}</span>
@@ -174,6 +183,7 @@ function onLaneDrop(event: DragEvent, lane: Lane) {
           <small>{{ lane.steps.length }} 项</small>
           <span class="sp" />
           <button type="button" class="flw-lane-add" @click.stop="ctl.togglePalette(lanePaletteId(lane))">＋ 插入</button>
+          <button v-if="flowClipboard?.kind === 'node'" type="button" class="flw-lane-add node-paste-lane" title="粘贴剪贴板里的步骤/节点到此分支末尾" @click.stop="ctl.pasteNode(lane.stepsPath, lane.steps.length)">粘贴</button>
         </div>
         <TimelinePalette :sequence-path="lane.stepsPath" :index="lane.steps.length" />
         <template v-for="(child, ci) in lane.steps" :key="child.id || ci">

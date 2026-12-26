@@ -11,6 +11,8 @@ import CommItemPicker from "./CommItemPicker.vue";
 import DiagnosticParamsPicker from "./DiagnosticParamsPicker.vue";
 import JsonField from "./JsonField.vue";
 import TypeAdder from "./TypeAdder.vue";
+import ClipboardPasteButton from "./ClipboardPasteButton.vue";
+import { copyActionToClipboard, copyNodeToClipboard, takeClipboardAction } from "./clipboard";
 import { actionSummary, actionTitle } from "./actionText";
 
 /** 右侧节点检查器：按节点类型渲染属性表单（测试项动作列表、条件分支、并行分支、循环、子流程）。 */
@@ -179,6 +181,27 @@ function duplicateAction(index: number) {
   activeAction.value = index + 1;
 }
 
+function copyCrossScript(index: number) {
+  const action = (props.node.actions || [])[index];
+  if (!action) return;
+  copyActionToClipboard(action, {
+    scriptName: props.definition.name, nodeName: props.node.name, protocol: props.node.protocol,
+  });
+}
+
+function pasteActionAt(index: number) {
+  const action = takeClipboardAction();
+  if (!action) return;
+  const actions = [...(props.node.actions || [])];
+  actions.splice(index, 0, action);
+  update({ actions });
+  activeAction.value = index;
+}
+
+function copyWholeNodeCrossScript() {
+  copyNodeToClipboard(props.node, { scriptName: props.definition.name, definition: props.definition });
+}
+
 /** 屏蔽/恢复单个动作：屏蔽的动作执行时跳过（不执行、不占通讯与超时预算），行内胶囊标出。
  *  流程图编辑器（以及之前的大纲编辑器）的动作行都在这个面板里，⊘ 开关必须在这里。 */
 function toggleActionDisabled(index: number) {
@@ -293,6 +316,7 @@ function onProtocolChange(event: Event) {
         <template v-for="(action, index) in node.actions || []" :key="index">
           <div class="pilot-action-insert">
             <TypeAdder :options="actionLabels" label="＋" compact title="在此插入动作" @add="(type) => insertActionAt(index, type)" />
+            <ClipboardPasteButton kind="action" compact :target-protocol="node.protocol" @paste="pasteActionAt(index)" />
           </div>
           <div class="pilot-action-editor" :class="{ expanded: activeAction === index, masked: action.disabled === true }">
             <div class="pilot-action-toolbar" :title="activeAction === index ? '收起字段' : '展开字段'" @click="toggleAction(index)">
@@ -307,7 +331,10 @@ function onProtocolChange(event: Event) {
                 <button type="button" class="pilot-action-mask" :class="{ on: action.disabled === true }" :title="action.disabled === true ? '恢复执行这个动作' : '屏蔽这个动作（执行时跳过）'" @click="toggleActionDisabled(index)">⊘</button>
                 <button type="button" title="上移动作" :disabled="index === 0" @click="moveAction(index, -1)">↑</button>
                 <button type="button" title="下移动作" :disabled="index === node.actions!.length - 1" @click="moveAction(index, 1)">↓</button>
-                <button type="button" title="复制动作" @click="duplicateAction(index)">⧉</button>
+                <button type="button" title="在本项内复制副本" @click="duplicateAction(index)">⧉</button>
+                <button type="button" class="action-clip-copy-btn" title="复制到其他脚本（复制后打开任意脚本粘贴）" aria-label="复制到其他脚本" @click="copyCrossScript(index)">
+                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" style="vertical-align: -1px"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg>
+                </button>
                 <button type="button" title="删除动作" @click="removeActionAt(index)">×</button>
               </div>
             </div>
@@ -316,6 +343,7 @@ function onProtocolChange(event: Event) {
         </template>
         <div class="pilot-action-insert end">
           <TypeAdder :options="actionLabels" label="＋ 添加动作" @add="(type) => insertActionAt((node.actions || []).length, type)" />
+          <ClipboardPasteButton kind="action" :target-protocol="node.protocol" @paste="pasteActionAt((node.actions || []).length)" />
         </div>
         <p class="pilot-inspector-note">先采集数据，再添加断言。动作结果用变量连接，无需手工编写编码或执行代码。</p>
       </div>
@@ -428,7 +456,8 @@ function onProtocolChange(event: Event) {
       <span>当前子任务显示名称</span>
       <input :value="definition.subflows?.[currentFlow]?.name" @input="onSubflowNameInput">
     </label>
-    <button type="button" class="pilot-duplicate-button" @click="emit('duplicate')">复制此节点（含分支内容）</button>
+    <button type="button" class="pilot-duplicate-button node-copy-cross" @click="copyWholeNodeCrossScript">复制整个节点到其他脚本（含配置、动作与分支）</button>
+    <button type="button" class="pilot-duplicate-button" @click="emit('duplicate')">在本流程内复制此节点（含分支内容）</button>
     <button type="button" class="pilot-delete-button" @click="emit('delete')">删除此节点</button>
   </div>
 </template>
@@ -480,7 +509,11 @@ function onProtocolChange(event: Event) {
 .pilot-action-toolbar button.pilot-action-mask.on { border-color: rgba(245, 192, 68, .5); color: var(--warning); background: var(--warning-soft); }
 /* 动作之间的插入线：3px 细条，＋ 浮在边界上，悬停相邻卡片时出现 */
 .pilot-action-insert { position: relative; z-index: 2; height: 3px; }
-.pilot-action-insert.end { height: auto; padding: 6px 0 2px 14px; }
+.pilot-action-insert.end { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; height: auto; padding: 6px 0 2px 14px; }
+.pilot-action-insert > .flow-clip-paste.compact { position: absolute; left: 34px; top: -5px; z-index: 3; opacity: 0; pointer-events: none; transition: opacity .12s; }
+.pilot-action-editor:hover + .pilot-action-insert > .flow-clip-paste.compact,
+.pilot-action-insert:hover > .flow-clip-paste.compact,
+.pilot-action-insert:focus-within > .flow-clip-paste.compact { opacity: 1; pointer-events: auto; }
 .pilot-action-insert:not(.end) > .type-adder { position: absolute; left: 14px; top: -4px; opacity: 0; pointer-events: none; }
 .pilot-action-insert:not(.end)::before { content: ""; position: absolute; left: 32px; right: 2px; top: 1px; height: 1px; background: var(--border); opacity: .3; }
 .pilot-action-editor:hover + .pilot-action-insert > .type-adder,

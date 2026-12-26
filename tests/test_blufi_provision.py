@@ -21,6 +21,7 @@ import pytest
 
 from testsystem import executor as executor_module
 from testsystem.blufi import (
+    CONNECT_UNREACHABLE_RETRIES,
     CTRL_CONNECT_WIFI,
     CTRL_GET_WIFI_LIST,
     CTRL_GET_WIFI_STATUS,
@@ -40,8 +41,10 @@ from testsystem.blufi import (
     STA_CONN_NO_IP,
     STA_CONN_SUCCESS,
     BluFiError,
+    BleakGattLink,
     blufi_crc16,
     derive_aes_key,
+    describe_ble_error,
     encode_frame,
     encode_fragments,
     error_text,
@@ -53,6 +56,7 @@ from testsystem.blufi import (
 )
 from testsystem.compiler import ScriptValidationError, compile_script
 from testsystem.database import Database
+from testsystem.utils import json_dumps, new_id, utc_now
 
 # ---------------------------------------------------------------------------
 # 帧层：CRC16 / 编解码 / 分片
@@ -640,6 +644,130 @@ def test_provision_wifi_scan_no_device(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 链路层：bleak 原生异常翻译与「设备不可达」自动重试（CI 没有蓝牙适配器，换成假 bleak）
+# ---------------------------------------------------------------------------
+
+
+class FakeBleakError(Exception):
+    """替身：bleak.exc.BleakError（连接与服务发现阶段的错误）。"""
+
+
+class BleakDeviceNotFoundError(FakeBleakError):
+    """替身：bleak.exc.BleakDeviceNotFoundError（广播没扫到；报文也参与识别）。"""
+
+
+def _install_fake_bleak(monkeypatch, failures: list[BaseException | None]) -> list:
+    """给 blufi 换上假的 bleak：BleakClient.connect 依次抛出 failures 里的异常（None = 连上）。
+
+    重试间隔按 0 计；返回每次 connect 传入的超时（即调用记录）。
+    """
+    from types import SimpleNamespace
+
+    from testsystem import blufi as blufi_module
+
+    calls: list = []
+
+    class FakeClient:
+        def __init__(self, address, timeout=10.0):
+            self.address = address
+            self.timeout = timeout
+            self.is_connected = False
+            self.mtu_size = 517
+
+        async def connect(self):
+            calls.append(self.timeout)
+            outcome = failures[min(len(calls), len(failures)) - 1]
+            if outcome is not None:
+                raise outcome
+            self.is_connected = True
+
+    monkeypatch.setattr(blufi_module, "_import_bleak", lambda: SimpleNamespace(BleakClient=FakeClient))
+    monkeypatch.setattr(blufi_module, "CONNECT_UNREACHABLE_RETRY_DELAY_S", 0)
+    return calls
+
+
+def test_describe_ble_error_translations() -> None:
+    """四类底层报错各有中文说法与排查方向；「扫得到连不上」与「没扫到」明确区分。"""
+    address = "38:44:BE:C1:A6:4E"
+    unreachable = describe_ble_error(
+        address, FakeBleakError("Could not get GATT services: Unreachable"), timeout_s=10, retries=2
+    )
+    assert "已扫到设备" in unreachable and address in unreachable and "连接不上" in unreachable
+    assert "已自动重试 2 次" in unreachable and "Unreachable" in unreachable
+    assert "已自动重试" not in describe_ble_error(address, FakeBleakError("x: Unreachable"), timeout_s=10)
+
+    missing = describe_ble_error(
+        address, BleakDeviceNotFoundError(f"Device with address {address} was not found."), timeout_s=10
+    )
+    assert "没有扫到设备" in missing and address in missing and "10 秒内" in missing
+
+    timeout = describe_ble_error(address, asyncio.TimeoutError(), timeout_s=5)
+    assert "连接超时" in timeout and "5 秒内" in timeout
+
+    # 其它报错（含连上之后特征值找不到）走通用说法，不会被误判成「设备没扫到」
+    for text in ("Device does not support GATT sessions", "Characteristic 0000ff02-x was not found!"):
+        generic = describe_ble_error(address, FakeBleakError(text), timeout_s=5)
+        assert "连接/通讯失败" in generic and text in generic and "没有扫到" not in generic
+
+
+def test_gatt_link_retries_unreachable_then_connects(monkeypatch) -> None:
+    """广播扫得到但连不上（Unreachable）：自动重试后连上，重试进度经回调报出，最终不报错。"""
+    calls = _install_fake_bleak(monkeypatch, [FakeBleakError("Could not get GATT services: Unreachable"), None])
+    notes: list[str] = []
+    info = asyncio.run(BleakGattLink(on_retry=notes.append).connect("38:44:BE:C1:A6:4E", timeout_s=8))
+    assert info == {"address": "38:44:BE:C1:A6:4E", "mtu": 517}
+    assert len(calls) == 2 and calls[0] == 8  # 重试沿用同一个客户端与超时
+    assert len(notes) == 1 and "自动重试" in notes[0] and "1/2" in notes[0]
+
+
+def test_gatt_link_unreachable_exhausts_retries(monkeypatch) -> None:
+    """一直 Unreachable：重试 CONNECT_UNREACHABLE_RETRIES 次后抛中文 BluFiError（带重试次数与原始报错）。"""
+    calls = _install_fake_bleak(monkeypatch, [FakeBleakError("Could not get GATT services: Unreachable")])
+    with pytest.raises(BluFiError) as exc:
+        asyncio.run(BleakGattLink().connect("38:44:BE:C1:A6:4E", timeout_s=10))
+    assert len(calls) == 1 + CONNECT_UNREACHABLE_RETRIES == 3
+    message = str(exc.value)
+    assert "连接不上" in message and "已自动重试 2 次" in message and "Could not get GATT services" in message
+
+
+def test_gatt_link_not_found_is_not_retried(monkeypatch) -> None:
+    """广播没扫到（地址错 / 设备没在广播）：不重试，直接报「没有扫到设备」。"""
+    calls = _install_fake_bleak(
+        monkeypatch, [BleakDeviceNotFoundError("Device with address AA:BB:CC:DD:EE:FF was not found.")]
+    )
+    with pytest.raises(BluFiError) as exc:
+        asyncio.run(BleakGattLink().connect("AA:BB:CC:DD:EE:FF", timeout_s=5))
+    assert len(calls) == 1
+    assert "没有扫到设备 AA:BB:CC:DD:EE:FF" in str(exc.value) and "5 秒内" in str(exc.value)
+
+
+def test_gatt_link_timeout_becomes_blufi_error(monkeypatch) -> None:
+    """bleak 内部超时不再以一句空文案外泄。"""
+    _install_fake_bleak(monkeypatch, [asyncio.TimeoutError()])
+    with pytest.raises(BluFiError) as exc:
+        asyncio.run(BleakGattLink().connect("AA:BB:CC:DD:EE:FF", timeout_s=3))
+    assert "连接超时" in str(exc.value) and "3 秒内" in str(exc.value)
+
+
+def test_provision_wifi_link_native_error_becomes_failure() -> None:
+    """连上之后链路抛 bleak 原生异常（中途断链 / 特征值不可用）：只算本次配网失败，不向外抛。"""
+    device = FakeBlufiDevice()
+
+    class DroppingLink(FakeGattLink):
+        async def write(self, data: bytes) -> None:
+            raise FakeBleakError("Characteristic 0000ff01-x was not found!")
+
+    link = DroppingLink(device)
+    result = provision_wifi(
+        "TestWiFi-5G", "p@ss1234", device_address="AA:BB:CC:DD:EE:FF", key_size=512,
+        link_factory=lambda: link, connect_timeout_s=5, negotiate_timeout_s=5, status_timeout_s=5,
+    )
+    assert result["ok"] is False
+    assert "蓝牙链路异常" in result["message"] and "was not found" in result["message"]
+    assert link.address == ""  # 失败也会话收尾断链，不给下一次重测留残留连接
+
+
+# ---------------------------------------------------------------------------
 # 流程接入：编译校验 + 执行器分发
 # ---------------------------------------------------------------------------
 
@@ -750,8 +878,105 @@ def test_executor_provision_failure_becomes_step_failure(tmp_path, monkeypatch) 
     assert exc.value.actual == {"ssid": "Fixed-SSID"}
 
 
+def test_executor_provision_native_exception_becomes_step_failure(tmp_path, monkeypatch) -> None:
+    """蓝牙链路的原生异常（不是 BluFiError）同样只判本项失败，不再落到整场运行的「测试执行异常」。"""
+    from testsystem.executor import StepFailure
+
+    database = Database(tmp_path / "blufi-executor-native.db")
+    database.initialize()
+    ex = executor_module.TestExecutor(database)
+
+    def fake_provision(ssid, password, **kwargs):
+        raise RuntimeError("Could not get GATT services: Unreachable")
+
+    monkeypatch.setattr(executor_module, "provision_wifi", fake_provision)
+    step = {"id": "net", "timeout_ms": 30000, "actions": [provision_action(ssid="Fixed-SSID")]}
+    with pytest.raises(StepFailure) as exc:
+        ex._execute_actions(step, {"run_id": "r1"}, {})
+    assert "蓝牙配网失败" in str(exc.value) and "Unreachable" in str(exc.value)
+    assert exc.value.actual == {"ssid": "Fixed-SSID"}
+
+
+def test_executor_provision_budget_includes_unreachable_retries(tmp_path, monkeypatch) -> None:
+    """总预算 = 四个阶段之和 + 不可达重试余量（次数 ×（连接超时 + 间隔）），并封顶测试项剩余时限。"""
+    database = Database(tmp_path / "blufi-executor-budget.db")
+    database.initialize()
+    ex = executor_module.TestExecutor(database)
+    seen: dict = {}
+
+    def capture(request, on_progress, timeout_ms):
+        seen["timeout_ms"] = timeout_ms
+        return {"ok": True, "message": "配网成功"}
+
+    monkeypatch.setattr(ex, "_run_provision_with_timeout", capture)
+    step = {"id": "net", "timeout_ms": 120000, "actions": [provision_action(options={"connect_timeout_ms": 1000})]}
+    # 扫描 10 + 连接 1 + 协商 10 + 状态 45（秒），外加 2 ×（连接 1 秒 + 间隔 2 秒）
+    ex._execute_actions(step, {"run_id": "r1"}, {})
+    assert seen["timeout_ms"] == 10000 + 1000 + 10000 + 45000 + 2 * (1000 + 2000)
+    ex._execute_ble_provision(step["actions"][0], step, {"run_id": "r1"}, budget_ms=50000)
+    assert seen["timeout_ms"] == 50000
+
+
+def test_run_continues_after_ble_link_native_exception(tmp_path, monkeypatch) -> None:
+    """整场运行：配网项因蓝牙链路原生异常失败（on_fail=continue）后，后续测试项照常执行，运行不带执行异常。"""
+    compiled = compile_script({
+        "schema_version": 1,
+        "name": "蓝牙链路异常后继续测试",
+        "product_model": "DBG-BLUFI",
+        "variables": {},
+        "steps": [
+            {"id": "net", "name": "给设备配网", "protocol": "simulator", "timeout_ms": 30000,
+             "retries": 0, "on_fail": "continue", "actions": [provision_action()]},
+            {"id": "after", "name": "后续测试项", "protocol": "simulator", "timeout_ms": 30000,
+             "retries": 0, "on_fail": "stop",
+             "actions": [{"type": "assert", "actual": "PASS", "operator": "equals", "expected": "PASS"}]},
+        ],
+    })
+    database = Database(tmp_path / "blufi-run-continue.db")
+    database.initialize()
+    run_id, sn = new_id("run"), "BLUFIRUN0001"
+    now = utc_now()
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO scripts(id, name, product_model, version, enabled, definition_json, step_count, "
+            "created_at, updated_at) VALUES (77, ?, ?, 1, 1, ?, 2, ?, ?)",
+            (compiled["name"], compiled["product_model"], json_dumps(compiled), now, now),
+        )
+        connection.execute(
+            "INSERT OR IGNORE INTO products(sn, product_model, first_seen_at) VALUES (?, ?, ?)",
+            (sn, compiled["product_model"], now),
+        )
+        connection.execute(
+            "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
+            "station, operator, status, debug, ask_on_fail, started_at) "
+            "VALUES (?, ?, ?, 77, 1, ?, 'ST-BLE', 'tester', 'RUNNING', 0, 0, ?)",
+            (run_id, sn, compiled["product_model"], json_dumps(compiled), now),
+        )
+        # 与开始测试的接口一致：步骤式流程在创建运行时预建 PENDING 测试项行
+        for sequence, step in enumerate(compiled["steps"]):
+            connection.execute(
+                "INSERT INTO test_items(run_id, item_id, node_id, path, item_name, sequence, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'PENDING')",
+                (run_id, step["id"], step["id"], step["id"], step["name"], sequence),
+            )
+
+    def fake_provision(ssid, password, **kwargs):
+        raise RuntimeError("Could not get GATT services: Unreachable")
+
+    monkeypatch.setattr(executor_module, "provision_wifi", fake_provision)
+    executor_module.TestExecutor(database)._run_safely(run_id)
+
+    run = database.one("SELECT status, error FROM test_runs WHERE id = ?", (run_id,))
+    items = {row["item_id"]: row for row in database.all(
+        "SELECT item_id, status, message FROM test_items WHERE run_id = ?", (run_id,))}
+    assert items["net"]["status"] == "FAIL"
+    assert "蓝牙配网失败" in items["net"]["message"] and "Unreachable" in items["net"]["message"]
+    assert items["after"]["status"] == "PASS"  # 后续项照常执行
+    assert run["status"] == "FAIL" and not run["error"]  # 本项失败判 FAIL，但不是「测试执行异常」收场
+
+
 def test_executor_provision_hard_timeout(tmp_path, monkeypatch) -> None:
-    """BLE 卡死：总超时（各阶段之和，封顶测试项剩余时限）到点即判失败，不等卡住的适配器。"""
+    """BLE 卡死：总超时（各阶段之和 + 不可达重试余量，封顶测试项剩余时限）到点即判失败，不等卡住的适配器。"""
     import time as time_module
 
     database = Database(tmp_path / "blufi-executor-hang.db")
@@ -763,15 +988,17 @@ def test_executor_provision_hard_timeout(tmp_path, monkeypatch) -> None:
         return {"ok": True, "message": "不该到达"}
 
     monkeypatch.setattr(executor_module, "provision_wifi", hanging_provision)
-    action = provision_action(options={"scan_timeout_ms": 1000, "connect_timeout_ms": 1000,
-                                       "negotiate_timeout_ms": 1000, "status_timeout_ms": 1000})
+    # 重试间隔按 0 计：总预算 = 扫描 0.25 + 连接 0.25×3 + 协商 0.25 + 状态 0.25 = 1.5 秒
+    monkeypatch.setattr(executor_module, "CONNECT_UNREACHABLE_RETRY_DELAY_S", 0.0)
+    action = provision_action(options={"scan_timeout_ms": 250, "connect_timeout_ms": 250,
+                                       "negotiate_timeout_ms": 250, "status_timeout_ms": 250})
     step = {"id": "net", "timeout_ms": 60000, "actions": [action]}
     started = time.monotonic()
     with pytest.raises(Exception) as exc:
         ex._execute_ble_provision(action, step, {"run_id": "r1"}, budget_ms=60000)
-    assert "蓝牙配网失败" in str(exc.value)
+    assert "蓝牙配网失败" in str(exc.value) and "1500 ms" in str(exc.value)
     elapsed = time.monotonic() - started
-    assert 4 <= elapsed < 5  # 4 秒总预算（4×1s）到点即返回，不等 5 秒的假任务跑完
+    assert 1.5 <= elapsed < 2.5  # 1.5 秒总预算到点即返回，不等 5 秒的假任务跑完
 
 
 def test_executor_ble_provision_skips_real_radio_on_carvera_simulator(tmp_path, monkeypatch) -> None:
@@ -806,3 +1033,53 @@ def test_executor_ble_provision_skips_real_radio_on_carvera_simulator(tmp_path, 
                         lambda *a, **kw: {"ok": True, "message": "real-called", "sta_conn": 0, "device": {"name": "X"}})
     real_result = ex._execute_ble_provision(action, step, {"run_id": "r-usb"}, budget_ms=60000)
     assert real_result["message"] == "real-called" and not real_result.get("simulated")
+
+
+# ---------------------------------------------------------------------------
+# 通讯项「蓝牙 BLE」：底层报错中文化（与配网共用同一套说法）
+# ---------------------------------------------------------------------------
+
+
+def test_bluetooth_protocol_errors_are_translated(monkeypatch) -> None:
+    """「测试连接」遇到底层报错：给中文排查方向，不再是纯英文的 bleak 原文或空文案。"""
+    import sys
+    from types import SimpleNamespace
+
+    from testsystem.protocols import BluetoothProtocol, ProtocolError
+
+    outcomes: list[BaseException] = []
+
+    class FakeClient:
+        def __init__(self, address, timeout=5.0):
+            self.is_connected = False
+
+        async def __aenter__(self):
+            if outcomes:
+                raise outcomes[0]
+            self.is_connected = True
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    monkeypatch.setitem(sys.modules, "bleak", SimpleNamespace(BleakClient=FakeClient))
+    protocol = BluetoothProtocol({"address": "38:44:BE:C1:A6:4E", "timeout_ms": 5000})
+
+    outcomes[:] = [FakeBleakError("Could not get GATT services: Unreachable")]
+    with pytest.raises(ProtocolError) as exc:
+        protocol.test_connection()
+    assert str(exc.value).startswith("BLE 通讯失败：")
+    assert "已扫到设备 38:44:BE:C1:A6:4E" in str(exc.value) and "连接不上" in str(exc.value)
+
+    outcomes[:] = [BleakDeviceNotFoundError("Device with address 38:44:BE:C1:A6:4E was not found.")]
+    with pytest.raises(ProtocolError) as exc:
+        protocol.test_connection()
+    assert "没有扫到设备" in str(exc.value) and "5 秒内" in str(exc.value)
+
+    outcomes[:] = [asyncio.TimeoutError()]
+    with pytest.raises(ProtocolError) as exc:
+        protocol.receive(timeout_ms=3000)  # 超时文字按这次连接实际用的时限
+    assert "连接超时" in str(exc.value) and "3 秒内" in str(exc.value)
+
+    outcomes[:] = []  # 连得上时行为不变
+    assert protocol.test_connection() == {"ok": True, "message": "BLE GATT 连接成功"}

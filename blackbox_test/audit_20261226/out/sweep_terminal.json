@@ -1,0 +1,150 @@
+{
+ "/": {
+  "info": "{\"hash\":\"#/\",\"len\":1596,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 13,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/flash": {
+  "info": "{\"hash\":\"#/flash\",\"len\":800,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 21,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/aging": {
+  "info": "{\"hash\":\"#/aging\",\"len\":363,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 13,
+  "bad": [
+   "GET /api/health -> null",
+   "GET /api/reports?limit=1 -> null",
+   "GET /api/flash-jobs/active -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/reports": {
+  "info": "{\"hash\":\"#/reports\",\"len\":7121,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 10,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/scripts": {
+  "info": "{\"hash\":\"#/scripts\",\"len\":2520,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 15,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/protocols": {
+  "info": "{\"hash\":\"#/protocols\",\"len\":3144,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/device": {
+  "info": "{\"hash\":\"#/device\",\"len\":1906,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 12,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/device?tab=diagnostics": {
+  "info": "{\"hash\":\"#/device?tab=diagnostics\",\"len\":568,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/device?tab=config": {
+  "info": "{\"hash\":\"#/device?tab=config\",\"len\":316,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 15,
+  "bad": [
+   "GET /api/health -> null",
+   "GET /api/reports?limit=1 -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/firmware": {
+  "info": "{\"hash\":\"#/firmware\",\"len\":387,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/mes": {
+  "info": "{\"hash\":\"#/mes\",\"len\":587,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 12,
+  "bad": [
+   "GET /api/health -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/sync": {
+  "info": "{\"hash\":\"#/sync\",\"len\":877,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/settings": {
+  "info": "{\"hash\":\"#/settings\",\"len\":1540,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/update": {
+  "info": "{\"hash\":\"#/update\",\"len\":386,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 12,
+  "bad": [
+   "GET /api/health -> null",
+   "GET /api/reports?limit=1 -> null",
+   "GET /api/flash-jobs/active -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/users": {
+  "info": "{\"hash\":\"#/users\",\"len\":608,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 MES 集成 数据同步 系统设置 系统更新 账号权限 系 系统管理员 管理员 · 工位 STATION-01 密码 退出 工位 STATION-01 \"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ }
+}

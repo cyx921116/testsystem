@@ -1,0 +1,26 @@
+[
+ {
+  "case": "D1 Hub 上改的终端账号口令已下发到 T1",
+  "ok": true,
+  "expected": "T1 用强口令可登录、默认口令不可",
+  "actual": "强口令 -> 200；默认口令 -> 401"
+ },
+ {
+  "case": "D2-a 新终端接入后，T1 的 admin 口令不应被改回默认口令",
+  "ok": true,
+  "expected": "默认口令不应能登录 T1 admin",
+  "actual": "接入新终端后 T1：默认口令 -> 401；强口令 -> 200"
+ },
+ {
+  "case": "D2-b 新终端 T2 应拿到 Hub 上设的强口令",
+  "ok": true,
+  "expected": "T2 用强口令可登录",
+  "actual": "T2 强口令 -> 200；T2 默认口令 -> 401"
+ },
+ {
+  "case": "D3 新终端接入不应踢掉 T1 已登录的会话",
+  "ok": true,
+  "expected": "200",
+  "actual": "GET /api/auth/me(T1) -> 200"
+ }
+]

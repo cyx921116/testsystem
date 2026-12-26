@@ -2,6 +2,7 @@
 /** 时间线连接线 + 插入点：点 ＋ 展开节点类型调色板；也是拖拽落点。 */
 import { computed, inject } from "vue";
 import TimelinePalette from "./TimelinePalette.vue";
+import ClipboardPasteButton from "./ClipboardPasteButton.vue";
 import { pathKey } from "./model";
 import type { Path } from "./types";
 import { timelineCtlKey } from "./timelineCtl";
@@ -28,6 +29,7 @@ const open = computed(() => ctl.paletteKey === paletteId.value);
       aria-label="在此插入节点"
       @click.stop="ctl.togglePalette(paletteId)"
     >＋</button>
+    <ClipboardPasteButton kind="node" compact label="粘贴节点" class="flw-insert-paste-node" @paste="ctl.pasteNode(sequencePath, index)" />
   </div>
   <TimelinePalette :sequence-path="sequencePath" :index="index" />
 </template>
@@ -43,4 +45,5 @@ const open = computed(() => ctl.paletteKey === paletteId.value);
   transition: border-color .12s, color .12s, background .12s;
 }
 .flw-add:hover, .flw-add.open { border-color: var(--primary-border); color: var(--primary); background: var(--primary-soft); }
+.flw-link > .flw-insert-paste-node { position: absolute; left: calc(50% + 15px); top: 50%; transform: translateY(-50%); z-index: 4; box-shadow: var(--shadow); }
 </style>

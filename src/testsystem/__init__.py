@@ -12,12 +12,13 @@ cloud-data/ 数据目录、testsystem-cloud.conf 配置）；``--restore <备份
 ``--check``（自检后退出，不启动服务）；``--config <文件>``、``--host``、``--port``、``--data-dir``、
 ``--log-level`` 临时覆盖配置（优先级见 config.py）。
 
-三种角色是同一个程序、同一套启动流程，差别只在配置文件名、默认端口、默认数据目录、PID 文件名和
-健康检查里报的服务名（见 ``_ROLE_MODES``）。
+三种角色是同一个程序、同一套启动流程，差别只在配置文件名、默认端口、默认数据目录、PID 文件名、
+健康检查里报的服务名和随包的启动脚本名（见 ``_ROLE_MODES``）。
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import multiprocessing
@@ -40,7 +41,8 @@ _PID_FILE_NAME = "testsystem.pid"
 _STILL_ACTIVE = 259  # Windows GetExitCodeProcess 的“仍在运行”退出码
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
-#: 三种运行角色的差异项：配置文件名、默认端口、默认数据目录名、PID 文件名、健康检查里的服务名
+#: 三种运行角色的差异项：配置文件名、默认端口、默认数据目录名、PID 文件名、健康检查里的服务名、
+#: 随包的启动脚本名（启动失败时提示用）
 _ROLE_MODES = {
     "terminal": {
         "flag": None,
@@ -50,6 +52,7 @@ _ROLE_MODES = {
         "pid": "testsystem.pid",
         "service": "testsystem",
         "label": "测试终端",
+        "launcher": "启动.bat",
     },
     "hub": {
         "flag": "--hub",
@@ -59,6 +62,7 @@ _ROLE_MODES = {
         "pid": "testsystem-hub.pid",
         "service": "hub",
         "label": "主数据服务端（Hub）",
+        "launcher": "启动主服务端.bat",
     },
     "cloud": {
         "flag": "--cloud",
@@ -68,6 +72,7 @@ _ROLE_MODES = {
         "pid": "testsystem-cloud.pid",
         "service": "hub",
         "label": "云端汇总服务（Cloud）",
+        "launcher": "启动云端服务.bat",
     },
 }
 
@@ -471,6 +476,18 @@ _OPTIONAL_DRIVERS = (
 )
 
 
+def _data_dir_write_error(data_dir: Path) -> OSError | None:
+    """数据目录能不能读写：建目录、写一个探针文件再删掉。能写返回 None，不能写返回那个 OSError。"""
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        probe = data_dir / f".write-check-{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        return exc
+    return None
+
+
 def check_main(settings: config.Settings) -> int:
     """自检：打印生效的配置，逐项检查前端页面文件、数据目录、数据库、依赖和端口。全部通过返回 0，否则 1。
 
@@ -504,14 +521,11 @@ def check_main(settings: config.Settings) -> int:
         ok(f"前端页面文件 {index_page}")
     else:
         fail(f"找不到前端页面文件 {index_page}：源码运行请先构建前端，打包版请重新打包")
-    try:
-        settings.data_dir.mkdir(parents=True, exist_ok=True)
-        probe = settings.data_dir / f".write-check-{os.getpid()}"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+    write_error = _data_dir_write_error(settings.data_dir)
+    if write_error is None:
         ok(f"数据目录可读写：{settings.data_dir}")
-    except OSError as exc:
-        fail(f"数据目录不可读写：{settings.data_dir}（{exc}）")
+    else:
+        fail(f"数据目录不可读写：{settings.data_dir}（{write_error}）")
     database_path = settings.data_dir / "testsystem.db"
     if not database_path.is_file():
         note("数据库尚未创建（服务第一次启动时自动建表）")
@@ -580,6 +594,65 @@ def _open_browser_when_ready(server: object, settings: config.Settings) -> None:
             logger.warning("打开浏览器失败：%s，请手动访问：%s", exc, url)
 
     threading.Thread(target=open_when_ready, name="browser-opener", daemon=True).start()
+
+
+def _require_writable_data_dir(settings: config.Settings, mode: dict[str, object]) -> None:
+    """启动前确认数据目录可写；不可写就说明原因和处理办法后退出（退出码 1）。
+
+    数据库、固件仓、日志都在数据目录里，没有写权限服务本来就起不来。以前要等到 uvicorn 的
+    lifespan 里建表失败才退出：控制台上是一百多行调用栈，真正的原因在最后一行，默认窗口高度下
+    根本看不到。最常见的情况是发布包放进了 ``C:\\Program Files``，又没有用管理员身份运行。
+    """
+    exc = _data_dir_write_error(settings.data_dir)
+    if exc is None:
+        return
+    if os.name == "nt":
+        cause = "常见原因：程序放在 C:\\Program Files 这类受保护目录下，又没有用管理员身份运行。"
+        options = [
+            "  1. 把整个发布包拷到当前登录用户可写的普通目录再启动——推荐，数据目录会跟着一起走"
+            "（比如在 C 盘根目录新建 C:\\Pilot\\，或放 C:\\Users\\Public\\ 下面）；",
+            f"  2. 右键「{mode['launcher']}」选「以管理员身份运行」；",
+            "  3. 程序留在原处，启动时加 --data-dir <可写目录>（或改配置文件 [paths] 里的 data_dir）；"
+            "新目录是空库，原数据目录里的内容要先拷过去。",
+        ]
+    else:
+        cause = "常见原因：数据目录属于别的用户（比如用 sudo 启动过一次），或者所在介质只读。"
+        options = [
+            "  1. 把发布包放到运行服务的账号可写的目录（比如 ~/pilot）再启动——推荐，数据目录会跟着一起走；",
+            "  2. 程序留在原处，启动时加 --data-dir <可写目录>（或改配置文件 [paths] 里的 data_dir）；"
+            "新目录是空库，原数据目录里的内容要先拷过去。",
+        ]
+    raise SystemExit(
+        "\n".join(
+            [
+                f"数据目录不可写，{mode['label']}无法启动：{settings.data_dir}",
+                f"  原因：{exc}",
+                f"  {cause}",
+                "数据库、固件仓和日志都放在数据目录里，没有写权限服务起不来。处理办法（任选其一）：",
+                *options,
+            ]
+        )
+    )
+
+
+def selector_loop() -> asyncio.AbstractEventLoop:
+    """uvicorn 的事件循环工厂（``uvicorn.Config(loop="testsystem:selector_loop")``）：建一个 Selector 循环。
+
+    Windows 默认的 Proactor 循环在 0.0.0.0 上监听时一直挂着一个 AcceptEx；这台机器的网卡地址一变
+    （DHCP 换址、Wi-Fi 重连、睡眠唤醒、虚拟网卡增减），这个 accept 会以 WinError 64「指定的网络名不再可用」
+    失败，asyncio 随即把监听套接字关掉且不再重开——进程和窗口都还在，但再也接不了新连接，只能重启
+    （CPython gh-93821，3.14.11 / 3.15.3 起才修；3.12、3.13 没有）。Selector 循环没有挂着的 accept，
+    监听套接字不随网卡变化失效；代价是 select() 同时照看的套接字数有上限（Windows 上一千个左右），
+    对终端 / 主服务端这种连接数的 Web 服务绰绰有余。项目里没有用到 Proactor 独有的功能（事件循环子进程、管道）。
+    """
+    return asyncio.SelectorEventLoop()
+
+
+def _loop_options() -> dict[str, str]:
+    """uvicorn 的事件循环选项：Windows 上用 Selector 循环（见 ``selector_loop``），其他平台不动 uvicorn 的默认。"""
+    if sys.platform == "win32":
+        return {"loop": "testsystem:selector_loop"}
+    return {}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -659,6 +732,8 @@ def main(argv: list[str] | None = None) -> None:
     config.set_active_settings(settings)
     log_file = None
     try:
+        # 数据目录不可写就到此为止：先说清楚原因和处理办法，不进 lifespan 里打一屏调用栈
+        _require_writable_data_dir(settings, mode)
         log_file = config.configure_logging(settings)
         if role == "cloud":
             from .hub.app import cloud_app as app
@@ -692,6 +767,7 @@ def main(argv: list[str] | None = None) -> None:
                 timeout_graceful_shutdown=3,
                 log_config=None,
                 **tls_options,
+                **_loop_options(),
             )
             server = uvicorn.Server(server_config)
             # 登记运行中的 server：在线更新安装完要先回响应、再由 server_runtime.request_shutdown()

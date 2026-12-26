@@ -193,6 +193,7 @@ export const carveraOperations: Record<string, string> = {
   signal_check: "信号一次动作自动判定（触发与复位/防抖/防粘连）",
   monitor_motion: "疲劳运行监测与停机（报警停机码捕获）",
   set_machine_name: "机器命名（按 SN 计算并写入机器名）",
+  write_sn: "SN 写入与读取校验（NVS 一次写入并回读核对）",
   move_machine: "绝对机械坐标移动（软限位预检）",
   probe_charge_test: "无线探针充电开关测试（M841/M842 防滞环误判）",
   vcal_wait: "摄像头标定结果等待（VCalStatus 判定）",
@@ -405,6 +406,10 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "write", label: "写入 SD 配置（否=仅计算目标机器名预览）", bool: true, boolDefault: true },
     { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true },
   ],
+  write_sn: [
+    { key: "sn", label: "目标 SN（支持 ${sn}，1~32 位非空格可打印 ASCII）", required: true },
+    { key: "timeout_ms", label: "单次指令超时 ms（默认 15000）", number: true },
+  ],
   move_machine: [
     { key: "axis", label: "轴", options: carveraAxisOptions },
     { key: "position", label: "目标机械坐标 mm（按 TFcard 软限位预检）", number: true },
@@ -467,9 +472,9 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   ],
 };
 
-/** 手动控制页的指令分组（93 个手动常用指令）。carveraOperations 全部 102 个操作都在流程编辑器可选；
- *  手动页不露出 wait_for（轮询助手）与 8 个流程测试辅助操作：firmware_upgrade / signal_check / monitor_motion /
- *  set_machine_name / move_machine / probe_charge_test / vcal_wait / write_local_file。 */
+/** 手动控制页的指令分组（103 个手动常用指令）。carveraOperations 全部 105 个操作都在流程编辑器可选；
+ *  手动页不露出 wait_for（轮询助手）与 10 个流程测试辅助操作：firmware_upgrade / signal_check / monitor_motion /
+ *  set_machine_name / write_sn / spindle_speed / move_machine / probe_charge_test / vcal_wait / write_local_file。 */
 export const manualOpGroups = [
   { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model", "model_info", "sys_time", "sys_time_info", "ftype", "query_time"] },
   { title: "加工控制", ops: ["play", "suspend", "resume", "abort", "hold", "resume_hold", "estop", "unlock", "reset", "sync_time", "playing_file", "timelapse_on", "timelapse_off"] },

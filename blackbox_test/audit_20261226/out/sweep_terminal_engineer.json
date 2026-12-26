@@ -1,0 +1,145 @@
+{
+ "/": {
+  "info": "{\"hash\":\"#/\",\"len\":1574,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 13,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/flash": {
+  "info": "{\"hash\":\"#/flash\",\"len\":778,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 21,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/aging": {
+  "info": "{\"hash\":\"#/aging\",\"len\":341,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 10,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/reports": {
+  "info": "{\"hash\":\"#/reports\",\"len\":6848,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 12,
+  "bad": [
+   "GET /api/health -> null",
+   "GET /api/reports?limit=1 -> null",
+   "GET /api/flash-jobs/active -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/scripts": {
+  "info": "{\"hash\":\"#/scripts\",\"len\":2498,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 15,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/protocols": {
+  "info": "{\"hash\":\"#/protocols\",\"len\":3122,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/device": {
+  "info": "{\"hash\":\"#/device\",\"len\":1884,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 13,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/device?tab=diagnostics": {
+  "info": "{\"hash\":\"#/device?tab=diagnostics\",\"len\":546,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/device?tab=config": {
+  "info": "{\"hash\":\"#/device?tab=config\",\"len\":294,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 15,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/firmware": {
+  "info": "{\"hash\":\"#/firmware\",\"len\":365,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 12,
+  "bad": [
+   "GET /api/health -> null",
+   "GET /api/reports?limit=1 -> null",
+   "GET /api/flash-jobs/active -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/mes": {
+  "info": "{\"hash\":\"#/\",\"len\":1574,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 13,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/sync": {
+  "info": "{\"hash\":\"#/sync\",\"len\":881,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/settings": {
+  "info": "{\"hash\":\"#/\",\"len\":1574,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 13,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/update": {
+  "info": "{\"hash\":\"#/\",\"len\":1574,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 13,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/users": {
+  "info": "{\"hash\":\"#/\",\"len\":1574,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 烧录台 老化测试 报告中心 38 工程配置 流程编排 29 通讯配置 设备操控 固件烧录 系统 数据同步 巡 巡检工程师 工程师 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12\"}",
+  "apiCalls": 13,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ }
+}

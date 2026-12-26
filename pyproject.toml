@@ -1,12 +1,13 @@
 [project]
 name = "testsystem"
-version = "0.14.0"
+version = "0.15.1"
 description = "生产测试、SN 追溯、低代码流程编排与 MES 上报系统"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115,<1.0",
     "openpyxl>=3.1.5,<4",
+    "pillow>=10.0,<13",
     "reportlab>=4.2,<5",
     "uvicorn>=0.32,<1.0",
 ]

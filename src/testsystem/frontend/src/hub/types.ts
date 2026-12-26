@@ -819,9 +819,18 @@ export interface HubReport {
 }
 
 /** 报告详情：列表字段 + 完整报告 JSON（测试项、控制流、烧录记录） */
+export interface HubReportImage {
+  filename: string;
+  name: string;
+  item_id?: string;
+  bytes?: number;
+}
+
 export interface HubReportDetail extends HubReport {
   summary: { total?: number; passed?: number; failed?: number; skipped?: number } & Record<string, unknown>;
+  images?: HubReportImage[];
   items: {
+    item_id?: string;
     name: string;
     message?: string;
     actual: unknown;
@@ -995,4 +1004,90 @@ export interface MaintenanceResult {
   logs: number;
   backup: HubBackup | null;
   errors: string[];
+}
+
+export interface CameraMetricStat {
+  n: number;
+  mean: number;
+  std: number;
+  min: number;
+  p10: number | null;
+  p50: number | null;
+  p90: number | null;
+  max: number;
+}
+
+export interface CameraStepStat {
+  item: string;
+  tests: number;
+  pass: number;
+  fail: number;
+  skipped: number;
+  pass_rate: number | null;
+  fail_rate: number | null;
+  first_pass: number;
+  first_pass_rate: number | null;
+  retries: number;
+  retry_rate: number | null;
+  avg_duration_ms: number;
+  p95_duration_ms: number;
+  quality: Record<string, CameraMetricStat>;
+  fail_messages: { message: string; count: number }[];
+}
+
+export interface CameraGroupStat {
+  runs: number;
+  pass_rate: number | null;
+  fpy_rate: number | null;
+  avg_duration_ms: number;
+}
+
+export interface CameraFailureImage {
+  filename: string;
+  name: string;
+  bytes?: number;
+}
+
+export interface CameraFailureItem {
+  report_no: string;
+  site: string;
+  item_id: string;
+  item_name: string;
+  sn: string;
+  station: string;
+  finished_at: string;
+  message: string;
+  status: string;
+  images: CameraFailureImage[];
+  quality?: Record<string, number>;
+}
+
+export interface CameraStats {
+  prefix: string;
+  quality_labels?: Record<string, string>;
+  summary: {
+    runs: number;
+    pass_runs: number;
+    fail_runs: number;
+    fpy_runs: number;
+    pass_rate: number | null;
+    fail_rate: number | null;
+    fpy_rate: number | null;
+    avg_duration_ms: number;
+    p95_duration_ms: number;
+  };
+  steps: CameraStepStat[];
+  trend: {
+    granularity: string;
+    labels: string[];
+    runs: number[];
+    pass_rate: (number | null)[];
+    fpy_rate: (number | null)[];
+  };
+  by_station: (CameraGroupStat & { station: string })[];
+  by_operator: (CameraGroupStat & { operator: string })[];
+  by_product: (CameraGroupStat & { product_model: string })[];
+  failures: CameraFailureItem[];
+  period: { since: string; until: string };
+  generated_at: string;
 }

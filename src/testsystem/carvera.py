@@ -787,6 +787,9 @@ class CarveraDeviceSim:
             "coordinate.anchor1_x": "-291.0",
             "coordinate.anchor1_y": "-203.0",
             "coordinate.atc_y_limit_offset": "136.0",
+            "coordinate.toolrack_offset_x": "126.0",
+            "coordinate.toolrack_offset_y": "196.0",
+            "coordinate.toolrack_z": "-101.500",
             "soft_endstop.x_min": "-302.0",
             "soft_endstop.y_min": "-212.0",
             "soft_endstop.z_min": "-121.0",
@@ -966,7 +969,24 @@ class CarveraDeviceSim:
         if head == "model":
             return f"model = {self.model}, 1, {self.factory_code}, {self.probe_address},{self.state}"
         if head == "sn-get":
-            return f"sn = {self.sn}"
+            cur_sn = str(self.sn or "").strip()
+            if not cur_sn or cur_sn.lower() == "null":
+                return "sn = null"
+            return f"sn = {cur_sn}"
+        if head == "sn-set":
+            parts = command.split()
+            if len(parts) < 2:
+                return "The command format is invalid"
+            value = parts[1]
+            if not 1 <= len(value) <= 32:
+                return "Invalid len"
+            if any(not 0x20 <= ord(ch) <= 0x7E for ch in value):
+                return "There are some illegal characters in the sn"
+            cur_sn = str(self.sn or "").strip()
+            if cur_sn and cur_sn.lower() != "null":
+                return "The value of sn cannot be changed"
+            self.sn = value
+            return f"Success:sn = {value}"
         if head == "ftype":
             return f"ftype = {self.ftype}"
         if head == "md5sum":
@@ -1375,6 +1395,9 @@ class CarveraDeviceSim:
                 "coordinate.anchor1_x": "-291.0",
                 "coordinate.anchor1_y": "-203.0",
                 "coordinate.atc_y_limit_offset": "136.0",
+                "coordinate.toolrack_offset_x": "126.0",
+                "coordinate.toolrack_offset_y": "196.0",
+                "coordinate.toolrack_z": "-101.500",
                 "soft_endstop.x_min": "-302.0",
                 "soft_endstop.y_min": "-212.0",
                 "soft_endstop.z_min": "-121.0",

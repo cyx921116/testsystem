@@ -1,0 +1,168 @@
+{
+ "D:/Git/": {
+  "info": "{\"hash\":\"#/\",\"len\":2635,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 生产看板 良率、一次通过率、\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/aging": {
+  "info": "{\"hash\":\"#/stats/aging\",\"len\":798,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 老化统计 老化台数、轮次通过\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/flash": {
+  "info": "{\"hash\":\"#/stats/flash\",\"len\":817,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 烧录统计 烧录记录与烧录台任\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/items": {
+  "info": "{\"hash\":\"#/stats/items\",\"len\":807,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 测试项分析 每个测试项的通过\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/stations": {
+  "info": "{\"hash\":\"#/stats/stations\",\"len\":761,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 工站效率 在线、利用率、各状\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/audit": {
+  "info": "{\"hash\":\"#/stats/audit\",\"len\":2196,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 操作日志 终端与控制台上的操\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/trace": {
+  "info": "{\"hash\":\"#/trace\",\"len\":324,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 SN 追溯 一颗 SN 的扫\"}",
+  "apiCalls": 5,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/flows": {
+  "info": "{\"hash\":\"#/flows\",\"len\":306,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 流程编排 编辑测试流程，发布\"}",
+  "apiCalls": 5,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/master": {
+  "info": "{\"hash\":\"#/master\",\"len\":607,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 产品与工站 维护产品型号与工\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/comm-items": {
+  "info": "{\"hash\":\"#/comm-items\",\"len\":714,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 通讯项目录 登记流程引用的通\"}",
+  "apiCalls": 6,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/repairs": {
+  "info": "{\"hash\":\"#/repairs\",\"len\":981,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 维修登记 登记不良、原因、措\"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/reports": {
+  "info": "{\"hash\":\"#/reports\",\"len\":1697,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 测试报告 全部终端上传的测试\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/sites": {
+  "info": "{\"hash\":\"#/sites\",\"len\":539,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 站点管理 登记各厂的 Hub\"}",
+  "apiCalls": 6,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/users": {
+  "info": "{\"hash\":\"#/users\",\"len\":471,\"title\":\"Pilot 测试数据云\",\"head\":\"Not Found PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 账号权限\"}",
+  "apiCalls": 7,
+  "bad": [
+   "GET /api/hub/terminal-users -> 404",
+   "GET /api/hub/terminal-user-features -> 404"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [
+   {
+    "kind": "http",
+    "status": 404,
+    "url": "http://localhost:8880/api/hub/terminal-users",
+    "from": "http://localhost:8880/?v=1798247673057#/users"
+   },
+   {
+    "kind": "http",
+    "status": 404,
+    "url": "http://localhost:8880/api/hub/terminal-user-features",
+    "from": "http://localhost:8880/?v=1798247673057#/users"
+   }
+  ],
+  "slow": []
+ },
+ "/update": {
+  "info": "{\"hash\":\"#/update\",\"len\":730,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 系统更新 上传或从 GitH\"}",
+  "apiCalls": 6,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/system": {
+  "info": "{\"hash\":\"#/system\",\"len\":479,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 系统概览 数据量、存储占用、\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [
+   {
+    "level": "error",
+    "text": "TypeError: Cannot read properties of undefined (reading 'flows')\n    at http://localhost:8880/static/assets/SystemPage-D_pyJ0B1.js:2:4110\n    at r (http://localhost:8880/static/assets/runtime-core.esm-bundler-CndT3Inf.js:1:23821)\n    at qr (http://localhost:8880/static/assets/runtime-core.esm-bundler-CndT3Inf.js:1:35213)\n    at Proxy.<anonymous> (http://localhost:8880/static/assets/Panel-DppPyIKj.js:1:1456)\n    at Ei (http://localhost:8880/static/assets/runtime-core.esm-bundler-CndT3Inf.js:1:435",
+    "url": "http://localhost:8880/?v=1798247681427#/system"
+   }
+  ],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ }
+}

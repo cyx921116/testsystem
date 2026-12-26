@@ -1,0 +1,50 @@
+[
+ {
+  "case": "A组-a 自动收敛后 Hub/t1/t2 三方一致",
+  "ok": true,
+  "expected": "三方同名",
+  "actual": "{'hub': 'A组-T2改', 't1': 'A组-T2改', 't2': 'A组-T2改'}"
+ },
+ {
+  "case": "A组-b 自动收敛结果是「最后修改」的那一版（t2 改）",
+  "ok": true,
+  "expected": "三方都是 A组-T2改",
+  "actual": "{'hub': 'A组-T2改', 't1': 'A组-T2改', 't2': 'A组-T2改'}"
+ },
+ {
+  "case": "A组-c 自动收敛后不残留冲突条目",
+  "ok": false,
+  "expected": "冲突 0 条",
+  "actual": "t1=0 t2=1 例: {\"id\": 2, \"entity\": \"product\", \"key\": \"ML-CONF-A\", \"local\": {\"code\": \"ML-CONF-A\", \"name\": \"A组-T2改\", \"spec\": \"\", \"description\": \"\", \"enabled\": true, \"origin\": \"local\", \"updated_at\": \"2026-12-26T01:37:12.804Z\"}, \"remote\": "
+ },
+ {
+  "case": "A组-d 对残留条目点「另存副本」后三方仍一致",
+  "ok": true,
+  "expected": "三方同名",
+  "actual": "{'hub': 'A组-T2改', 't1': 'A组-T2改', 't2': 'A组-T2改'}"
+ },
+ {
+  "case": "A组-e 僵尸条目上「另存副本」不应产生多余的产品副本",
+  "ok": false,
+  "expected": "只有原产品一个编码",
+  "actual": "{'hub': ['ML-CONF-A'], 't1': ['ML-CONF-A'], 't2': ['ML-CONF-A', 'ML-CONF-A-FORK2']}"
+ },
+ {
+  "case": "B组-a 自动收敛后 Hub/t1/t2 三方一致",
+  "ok": true,
+  "expected": "三方同名",
+  "actual": "{'hub': 'B组-T1改', 't1': 'B组-T1改', 't2': 'B组-T1改'}"
+ },
+ {
+  "case": "B组-b 自动收敛结果是「最后修改」的那一版（t2 改）",
+  "ok": false,
+  "expected": "三方都是 B组-T2改",
+  "actual": "{'hub': 'B组-T1改', 't1': 'B组-T1改', 't2': 'B组-T1改'}"
+ },
+ {
+  "case": "B组-c 自动收敛后不残留冲突条目",
+  "ok": true,
+  "expected": "冲突 0 条",
+  "actual": "t1=0 t2=0"
+ }
+]

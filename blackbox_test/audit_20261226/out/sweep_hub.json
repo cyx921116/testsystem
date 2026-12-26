@@ -1,0 +1,164 @@
+{
+ "D:/Git/": {
+  "info": "{\"hash\":\"#/\",\"len\":2180,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 生产看\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/aging": {
+  "info": "{\"hash\":\"#/stats/aging\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 老化统\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/flash": {
+  "info": "{\"hash\":\"#/stats/flash\",\"len\":1094,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 烧录统\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/items": {
+  "info": "{\"hash\":\"#/stats/items\",\"len\":687,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 测试项\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/stations": {
+  "info": "{\"hash\":\"#/stats/stations\",\"len\":904,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 工站效\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/audit": {
+  "info": "{\"hash\":\"#/stats/audit\",\"len\":16013,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 操作日\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/trace": {
+  "info": "{\"hash\":\"#/trace\",\"len\":296,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 SN \"}",
+  "apiCalls": 4,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/flows": {
+  "info": "{\"hash\":\"#/flows\",\"len\":719,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 流程编\"}",
+  "apiCalls": 10,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/master": {
+  "info": "{\"hash\":\"#/master\",\"len\":541,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 产品与\"}",
+  "apiCalls": 6,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/comm-items": {
+  "info": "{\"hash\":\"#/comm-items\",\"len\":717,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 通讯项\"}",
+  "apiCalls": 5,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/firmware": {
+  "info": "{\"hash\":\"#/firmware\",\"len\":969,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 固件仓\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/repairs": {
+  "info": "{\"hash\":\"#/repairs\",\"len\":532,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 维修登\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/reports": {
+  "info": "{\"hash\":\"#/reports\",\"len\":1242,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 测试报\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/terminals": {
+  "info": "{\"hash\":\"#/terminals\",\"len\":1187,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 终端管\"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/uplink": {
+  "info": "{\"hash\":\"#/uplink\",\"len\":753,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 云端上\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/users": {
+  "info": "{\"hash\":\"#/users\",\"len\":557,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 账号权\"}",
+  "apiCalls": 6,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/update": {
+  "info": "{\"hash\":\"#/update\",\"len\":828,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 系统更\"}",
+  "apiCalls": 6,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/system": {
+  "info": "{\"hash\":\"#/system\",\"len\":1742,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 系统 终端管理 云端上报 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 系统概\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ }
+}

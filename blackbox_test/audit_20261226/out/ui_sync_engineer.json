@@ -1,0 +1,24 @@
+{
+ "disabled": [
+  "hub-enabled:true:false",
+  "hub-url:true:false",
+  "hub-enroll-code:true:false",
+  "hub-station:true:false",
+  "hub-token:true:false"
+ ],
+ "submitters": [
+  "BUTTON::disabled=false",
+  "BUTTON::disabled=false",
+  "BUTTON:测试连接:disabled=false",
+  "BUTTON:立即同步:disabled=false",
+  "BUTTON:首次上传现有主数据:disabled=false",
+  "BUTTON:补传历史数据:disabled=false"
+ ],
+ "toastAfterEdit": "没有该功能的访问权限，请联系管理员分配",
+ "requests": [
+  "PUT /api/hub/config -> 403",
+  "PUT /api/hub/config -> 403"
+ ],
+ "testConnection": null,
+ "toastAfterTest": "没有该功能的访问权限，请联系管理员分配 | 表单里有改动还没保存：先点「保存配置」，再测试连接（测试用的是已保存的配置）"
+}

@@ -1,0 +1,510 @@
+[
+ {
+  "path": "/api/auth/login",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/auth/logout",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/auth/login-hints",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/auth/me",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/auth/password",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/auth/users",
+  "methods": "GET,POST"
+ },
+ {
+  "path": "/api/auth/features",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/auth/users/{username}/features",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/auth/users/{username}/enabled",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/auth/users/{username}/password",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/auth/users/{username}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/health",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/dashboard",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/scripts",
+  "methods": "GET,POST"
+ },
+ {
+  "path": "/api/scripts/{script_id}",
+  "methods": "DELETE,GET,PUT"
+ },
+ {
+  "path": "/api/scripts/validate",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/import-table/template",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/scripts/{script_id}/export-table",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/scripts/export-table",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/import-table",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/{script_id}/disable",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/protocols",
+  "methods": "GET,POST"
+ },
+ {
+  "path": "/api/comm-items",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/comm-items/{name}/signals",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/protocols/{name}",
+  "methods": "DELETE,PATCH,PUT"
+ },
+ {
+  "path": "/api/comm/frame-preview",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/protocols/{name}/test",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/protocols/{name}/signals/test",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/manual/carvera/connect",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/manual/carvera/disconnect",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/manual/carvera/connection",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/manual/carvera/ports",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/manual/carvera/discover",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/manual/carvera/execute",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/manual/carvera/state",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/manual/carvera/polling",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/manual/carvera/refresh",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/manual/carvera/frame",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/manual/carvera/comm-log",
+  "methods": "DELETE,GET"
+ },
+ {
+  "path": "/api/protocols/carvera/files",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/manual/carvera/files",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/manual/carvera/files/upload",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/local-files",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/firmware",
+  "methods": "GET,POST"
+ },
+ {
+  "path": "/api/firmware/upload",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/firmware/{name}/verify",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/firmware/{entry_id}/activate",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/firmware/{name}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/firmware/components",
+  "methods": "GET,POST"
+ },
+ {
+  "path": "/api/firmware/components/{name}",
+  "methods": "DELETE,PUT"
+ },
+ {
+  "path": "/api/flashers",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/flasher/config",
+  "methods": "GET,PUT"
+ },
+ {
+  "path": "/api/flasher/test",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/flasher/profiles",
+  "methods": "GET,PUT"
+ },
+ {
+  "path": "/api/serial-ports",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/flash-bench",
+  "methods": "GET,PUT"
+ },
+ {
+  "path": "/api/flash-jobs",
+  "methods": "DELETE,GET,POST"
+ },
+ {
+  "path": "/api/flash-jobs/active",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/flash-jobs/{job_id}/cancel",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/flash-jobs/{job_id}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/flash-records",
+  "methods": "DELETE,GET"
+ },
+ {
+  "path": "/api/flash-records/export.csv",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/flash-records/{record_id}/log",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/flash-records/{record_id}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/settings",
+  "methods": "GET,PUT"
+ },
+ {
+  "path": "/api/mes/config",
+  "methods": "GET,PUT"
+ },
+ {
+  "path": "/api/mes/preview",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/mes/products",
+  "methods": "GET,POST"
+ },
+ {
+  "path": "/api/mes/stations",
+  "methods": "GET,POST"
+ },
+ {
+  "path": "/api/mes/sync",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/mes/products/{code}",
+  "methods": "DELETE,PUT"
+ },
+ {
+  "path": "/api/mes/stations/{code}",
+  "methods": "DELETE,PUT"
+ },
+ {
+  "path": "/api/test-runs/scan",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/test-runs",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/test-runs/active",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/test-runs/debug-active",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/test-runs/{run_id}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/test-runs/{run_id}/debug",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/test-runs/{run_id}/stop",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/test-runs/{run_id}/interaction",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/reports",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/reports/export.csv",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/reports/{report_id}",
+  "methods": "DELETE,GET"
+ },
+ {
+  "path": "/api/reports/{report_id}/download",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/reports/{report_id}/upload-logs",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/reports/{report_id}/upload",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/reports/{report_id}/restore",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/reports/{report_id}/purge",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/reports/empty-trash",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/aging/flow-preview",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/aging/jobs",
+  "methods": "GET,POST"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}",
+  "methods": "DELETE,GET,PATCH"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/comm",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/endpoint",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/script",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/sn",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/reset",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/start",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/stop",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/start-all",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/stop-all",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/scan",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/cycles",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/cycles/{cycle_id}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/aging/jobs/{job_id}/export",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/backup",
+  "methods": "GET,POST"
+ },
+ {
+  "path": "/api/backup/{name}/download",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/backup/{name}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/maintenance/purge",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/audit-logs",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/status",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/config",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/hub/test",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/hub/sync-now",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/hub/conflicts",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/conflicts/{conflict_id}/resolve",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/hub/errors",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/errors/{error_id}/retry",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/hub/errors/{error_id}/discard",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/hub/backfill",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/status",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/update/check",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/install",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/config",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/hub/backfill-data",
+  "methods": "POST"
+ }
+]

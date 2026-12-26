@@ -33,6 +33,16 @@ Thumbs.db
 # 黑盒测试的运行时数据与结果产物（脚本与报告入库，envs 里是隔离数据目录）
 blackbox_test/envs/
 blackbox_test/results/
+# 按日期归档的黑盒审计（如 audit_20261226/）：只入库脚本与报告，隔离数据目录、截图、运行结果与原始抓包不进库
+blackbox_test/audit_*/envs/
+blackbox_test/audit_*/dyn/
+blackbox_test/audit_*/shots/
+blackbox_test/audit_*/results/
+blackbox_test/audit_*/logs/
+blackbox_test/audit_*/out/captures.json
+blackbox_test/audit_*/out/fe_scan.json
+blackbox_test/audit_*/out/contract.json
+blackbox_test/audit_*/out/openapi_*.json
 
 # 在线更新功能的本地测试残留与厂商工具日志
 update-9.9.9/

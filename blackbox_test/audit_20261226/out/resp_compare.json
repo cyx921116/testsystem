@@ -1,0 +1,2043 @@
+{
+ "checked": [
+  {
+   "role": "terminal",
+   "opKey": "GET /api/auth/me",
+   "size": 312,
+   "instance": "d_terminal_deep",
+   "props": 9,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 1
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/auth/login-hints",
+   "size": 37,
+   "instance": "d_terminal_deep",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/scripts",
+   "size": 8276,
+   "instance": "d_terminal_deep",
+   "props": 17,
+   "missing": 8,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 6
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/mes/products",
+   "size": 5249,
+   "instance": "d_runs_reports",
+   "props": 4,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/mes/stations",
+   "size": 4699,
+   "instance": "d_runs_reports",
+   "props": 4,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/settings",
+   "size": 539,
+   "instance": "d_terminal_deep",
+   "props": 17,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/firmware",
+   "size": 2318,
+   "instance": "d_flash_fw",
+   "props": 12,
+   "missing": 2,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 2
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/firmware/components",
+   "size": 141,
+   "instance": "d_terminal_deep",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/flasher/profiles",
+   "size": 294,
+   "instance": "d_flash_fw",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/scripts/{script_id}",
+   "size": 1645,
+   "instance": "d_flash_fw",
+   "props": 17,
+   "missing": 7,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 5
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/dashboard",
+   "size": 5443,
+   "instance": "d_terminal_deep",
+   "props": 12,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/test-runs/active",
+   "size": 2,
+   "instance": "d_terminal_deep",
+   "props": 19,
+   "missing": 19,
+   "hard": 8,
+   "soft": 2,
+   "maybe": 6
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/test-runs/{run_id}",
+   "size": 1861,
+   "instance": "d_aging",
+   "props": 19,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/protocols/carvera/files",
+   "size": 180,
+   "instance": "d_terminal_deep",
+   "props": 1,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/comm-items/{name}/signals",
+   "size": 59,
+   "instance": "d_terminal_deep",
+   "props": 3,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/comm-items",
+   "size": 3776,
+   "instance": "d_aging",
+   "props": 7,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/protocols",
+   "size": 63472,
+   "instance": "d_aging",
+   "props": 10,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/manual/carvera/comm-log",
+   "size": 2663,
+   "instance": "d_terminal_deep",
+   "props": 1,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/manual/carvera/ports",
+   "size": 141,
+   "instance": "d_terminal_deep",
+   "props": 6,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/manual/carvera/discover",
+   "size": 15,
+   "instance": "d_terminal_deep",
+   "props": 1,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/manual/carvera/connection",
+   "size": 20,
+   "instance": "d_terminal_deep",
+   "props": 7,
+   "missing": 6,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 5
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/flashers",
+   "size": 902,
+   "instance": "d_terminal_deep",
+   "props": 3,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/serial-ports",
+   "size": 2,
+   "instance": "d_terminal_deep",
+   "props": 3,
+   "missing": 3,
+   "hard": 0,
+   "soft": 3,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/flash-bench",
+   "size": 31,
+   "instance": "d_terminal_deep",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/flash-records",
+   "size": 3878,
+   "instance": "d_flash_fw",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/flash-jobs/active",
+   "size": 2,
+   "instance": "d_terminal_deep",
+   "props": 18,
+   "missing": 18,
+   "hard": 11,
+   "soft": 5,
+   "maybe": 2
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/flash-jobs",
+   "size": 895,
+   "instance": "d_flash_fw",
+   "props": 18,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/hub/status",
+   "size": 778,
+   "instance": "d_runs_reports",
+   "props": 30,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/hub/conflicts",
+   "size": 2,
+   "instance": "d_terminal_deep",
+   "props": 6,
+   "missing": 6,
+   "hard": 1,
+   "soft": 5,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/hub/errors",
+   "size": 2,
+   "instance": "d_terminal_deep",
+   "props": 6,
+   "missing": 6,
+   "hard": 5,
+   "soft": 1,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/reports",
+   "size": 23738,
+   "instance": "d_flows_comm",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/aging/flow-preview",
+   "size": 566,
+   "instance": "d_terminal_deep",
+   "props": 9,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/aging/jobs",
+   "size": 27868,
+   "instance": "d_aging",
+   "props": 11,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/aging/jobs/{job_id}",
+   "size": 2046,
+   "instance": "d_aging",
+   "props": 32,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/auth/users",
+   "size": 1002,
+   "instance": "d_aging",
+   "props": 8,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 1
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/auth/features",
+   "size": 557,
+   "instance": "d_terminal_deep",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/backup",
+   "size": 308,
+   "instance": "d_terminal_deep",
+   "props": 7,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/audit-logs",
+   "size": 14031,
+   "instance": "d_aging",
+   "props": 3,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/update/status",
+   "size": 193,
+   "instance": "d_terminal_deep",
+   "props": 10,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/local-files",
+   "size": 167,
+   "instance": "d_terminal_deep",
+   "props": 3,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/reports/{report_id}",
+   "size": 2026,
+   "instance": "d_aging",
+   "props": 24,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/reports/{report_id}/upload-logs",
+   "size": 2,
+   "instance": "d_terminal_deep",
+   "props": 0,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/auth/me",
+   "size": 242,
+   "instance": "d_hub_console",
+   "props": 9,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 1
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/scripts",
+   "size": 832,
+   "instance": "d_hub_master",
+   "props": 17,
+   "missing": 2,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 2
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/mes/products",
+   "size": 1242,
+   "instance": "d_hub_master",
+   "props": 4,
+   "missing": 2,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/mes/stations",
+   "size": 623,
+   "instance": "d_hub_agg",
+   "props": 4,
+   "missing": 2,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/firmware",
+   "size": 820,
+   "instance": "d_hub_console",
+   "props": 18,
+   "missing": 3,
+   "hard": 1,
+   "soft": 0,
+   "maybe": 2
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/firmware/components",
+   "size": 141,
+   "instance": "d_hub_console",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/comm-items",
+   "size": 2621,
+   "instance": "d_hub_console",
+   "props": 10,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/scripts/{script_id}",
+   "size": 2059,
+   "instance": "d_hub_master",
+   "props": 17,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/auth/users",
+   "size": 442,
+   "instance": "d_hub_console",
+   "props": 8,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 1
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/auth/features",
+   "size": 210,
+   "instance": "d_hub_console",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/dashboard",
+   "size": 11498,
+   "instance": "d_hub_agg",
+   "props": 30,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/live",
+   "size": 1505,
+   "instance": "d_hub_master",
+   "props": 9,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/stats/aging",
+   "size": 3634,
+   "instance": "d_hub_agg",
+   "props": 17,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/stats/flash",
+   "size": 6048,
+   "instance": "d_hub_agg",
+   "props": 22,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/stats/items",
+   "size": 2770,
+   "instance": "d_hub_agg",
+   "props": 14,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 1
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/stats/stations",
+   "size": 4071,
+   "instance": "d_hub_agg",
+   "props": 11,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/stats/audit",
+   "size": 37982,
+   "instance": "d_hub_console",
+   "props": 24,
+   "missing": 3,
+   "hard": 0,
+   "soft": 3,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/sn/{sn}",
+   "size": 2012,
+   "instance": "d_hub_agg",
+   "props": 3,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/scripts/{script_id}/distribution",
+   "size": 673,
+   "instance": "d_hub_master",
+   "props": 5,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/repairs",
+   "size": 1507,
+   "instance": "d_hub_agg",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/repair-codes",
+   "size": 1477,
+   "instance": "d_hub_master",
+   "props": 6,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/reports/{report_no}",
+   "size": 648,
+   "instance": "d_hub_console",
+   "props": 27,
+   "missing": 4,
+   "hard": 1,
+   "soft": 0,
+   "maybe": 2
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/reports",
+   "size": 6420,
+   "instance": "d_hub_agg",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/devices",
+   "size": 741,
+   "instance": "d_hub_master",
+   "props": 9,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/enrollment",
+   "size": 1131,
+   "instance": "d_hub_agg",
+   "props": 10,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/uplink",
+   "size": 511,
+   "instance": "d_hub_console",
+   "props": 14,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/uplink/errors",
+   "size": 2,
+   "instance": "d_hub_console",
+   "props": 5,
+   "missing": 5,
+   "hard": 0,
+   "soft": 5,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/terminal-users",
+   "size": 574,
+   "instance": "d_hub_console",
+   "props": 8,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 1
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/terminal-user-features",
+   "size": 557,
+   "instance": "d_hub_console",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/update",
+   "size": 187,
+   "instance": "d_hub_agg",
+   "props": 6,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/overview",
+   "size": 320,
+   "instance": "d_hub_agg",
+   "props": 13,
+   "missing": 3,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 3
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/batches",
+   "size": 7359,
+   "instance": "d_hub_master",
+   "props": 6,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/dashboard/settings",
+   "size": 46,
+   "instance": "d_hub_console",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/backup",
+   "size": 156,
+   "instance": "d_hub_console",
+   "props": 7,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/auth/me",
+   "size": 242,
+   "instance": "d_cloud",
+   "props": 9,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 1
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/scripts",
+   "size": 2,
+   "instance": "d_cloud",
+   "props": 17,
+   "missing": 17,
+   "hard": 6,
+   "soft": 0,
+   "maybe": 8
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/mes/products",
+   "size": 896,
+   "instance": "d_cloud",
+   "props": 4,
+   "missing": 2,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/mes/stations",
+   "size": 841,
+   "instance": "d_cloud",
+   "props": 4,
+   "missing": 2,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/comm-items",
+   "size": 2621,
+   "instance": "d_cloud",
+   "props": 10,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/auth/users",
+   "size": 234,
+   "instance": "d_cloud",
+   "props": 8,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 1
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/auth/features",
+   "size": 210,
+   "instance": "d_cloud",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/sites",
+   "size": 403,
+   "instance": "d_cloud",
+   "props": 8,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/dashboard",
+   "size": 12193,
+   "instance": "d_cloud",
+   "props": 30,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/live",
+   "size": 313,
+   "instance": "d_cloud",
+   "props": 9,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/stats/aging",
+   "size": 1908,
+   "instance": "d_cloud",
+   "props": 17,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/stats/flash",
+   "size": 3019,
+   "instance": "d_cloud",
+   "props": 22,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/stats/items",
+   "size": 2771,
+   "instance": "d_cloud",
+   "props": 14,
+   "missing": 1,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 1
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/stats/stations",
+   "size": 2112,
+   "instance": "d_cloud",
+   "props": 11,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/stats/audit",
+   "size": 6946,
+   "instance": "d_cloud",
+   "props": 24,
+   "missing": 3,
+   "hard": 0,
+   "soft": 3,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/sn/{sn}",
+   "size": 1420,
+   "instance": "d_cloud",
+   "props": 3,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/repairs",
+   "size": 1513,
+   "instance": "d_cloud",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/repair-codes",
+   "size": 1477,
+   "instance": "d_cloud",
+   "props": 6,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/reports/{report_no}",
+   "size": 631,
+   "instance": "d_cloud",
+   "props": 27,
+   "missing": 4,
+   "hard": 1,
+   "soft": 0,
+   "maybe": 2
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/reports",
+   "size": 7494,
+   "instance": "d_cloud",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/update",
+   "size": 159,
+   "instance": "d_cloud",
+   "props": 6,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/overview",
+   "size": 1131,
+   "instance": "d_cloud",
+   "props": 13,
+   "missing": 7,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 3
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/batches",
+   "size": 304,
+   "instance": "d_cloud",
+   "props": 6,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/dashboard/settings",
+   "size": 46,
+   "instance": "d_cloud",
+   "props": 2,
+   "missing": 0,
+   "hard": 0,
+   "soft": 0,
+   "maybe": 0
+  }
+ ],
+ "findings": [
+  {
+   "role": "terminal",
+   "opKey": "GET /api/test-runs/active",
+   "instance": "d_terminal_deep",
+   "size": 2,
+   "typeName": "TestRun",
+   "files": [
+    "pages/ProductionPage.vue:496",
+    "pages/ProductionPage.vue:532",
+    "pages/ProductionPage.vue:577",
+    "components/DebugModal.vue:424",
+    "pages/ScriptsPage.vue:985"
+   ],
+   "hard": [
+    {
+     "prop": "id",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "sn",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "status",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "items",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "RunItem[]"
+    },
+    {
+     "prop": "product_model",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "station",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "script_id",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "number"
+    },
+    {
+     "prop": "operator",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "soft": [
+    {
+     "prop": "script_version",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "number"
+    },
+    {
+     "prop": "started_at",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "maybe": [
+    {
+     "prop": "report_id",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string | undefined"
+    },
+    {
+     "prop": "report_no",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string | undefined"
+    },
+    {
+     "prop": "mes_status",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "string | undefined"
+    },
+    {
+     "prop": "aborting",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "boolean | undefined"
+    },
+    {
+     "prop": "debug",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "DebugState | undefined"
+    },
+    {
+     "prop": "interactions",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "TestRun",
+     "collectionEmpty": false,
+     "sample": "RunInteraction[] | undefined"
+    }
+   ]
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/serial-ports",
+   "instance": "d_terminal_deep",
+   "size": 2,
+   "typeName": "[]SerialPortInfo",
+   "files": [
+    "components/FlashChannelsCard.vue:81",
+    "components/FlashChannelsCard.vue:92",
+    "pages/FlashPage.vue:408",
+    "pages/FlashPage.vue:416",
+    "pages/FlashPage.vue:777",
+    "pages/AgingPage.vue:201"
+   ],
+   "hard": [],
+   "soft": [
+    {
+     "prop": "device",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": null,
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "description",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": null,
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "hwid",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": null,
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "maybe": []
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/flash-jobs/active",
+   "instance": "d_terminal_deep",
+   "size": 2,
+   "typeName": "[]FlashJob",
+   "files": [
+    "pages/FlashPage.vue:844",
+    "App.vue:93"
+   ],
+   "hard": [
+    {
+     "prop": "id",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "number"
+    },
+    {
+     "prop": "profile",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "backend",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "firmware_name",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "firmware_version",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "sn",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "target",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "progress",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "number"
+    },
+    {
+     "prop": "message",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "created_at",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "updated_at",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "soft": [
+    {
+     "prop": "firmware_sha256",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "station",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "operator",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "product_model",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "status",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": null,
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "maybe": [
+    {
+     "prop": "details",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "Record<string, any> | undefined"
+    },
+    {
+     "prop": "finished_at",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "FlashJob",
+     "collectionEmpty": false,
+     "sample": "string | null | undefined"
+    }
+   ]
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/hub/conflicts",
+   "instance": "d_terminal_deep",
+   "size": 2,
+   "typeName": "[]SyncConflict",
+   "files": [
+    "pages/SyncPage.vue:156"
+   ],
+   "hard": [
+    {
+     "prop": "id",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "SyncConflict",
+     "collectionEmpty": false,
+     "sample": "number"
+    }
+   ],
+   "soft": [
+    {
+     "prop": "entity",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "SyncConflict",
+     "collectionEmpty": false,
+     "sample": "\"station\" | \"product\" | \"flow\""
+    },
+    {
+     "prop": "key",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "SyncConflict",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "local",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "SyncConflict",
+     "collectionEmpty": false,
+     "sample": "Record<string, unknown>"
+    },
+    {
+     "prop": "remote",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "SyncConflict",
+     "collectionEmpty": false,
+     "sample": "Record<string, unknown>"
+    },
+    {
+     "prop": "created_at",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "SyncConflict",
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "maybe": []
+  },
+  {
+   "role": "terminal",
+   "opKey": "GET /api/hub/errors",
+   "instance": "d_terminal_deep",
+   "size": 2,
+   "typeName": "[]SyncError",
+   "files": [
+    "pages/SyncPage.vue:157"
+   ],
+   "hard": [
+    {
+     "prop": "id",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "SyncError",
+     "collectionEmpty": false,
+     "sample": "number"
+    },
+    {
+     "prop": "entity",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "SyncError",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "entity_key",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "SyncError",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "message",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "SyncError",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "created_at",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "SyncError",
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "soft": [
+    {
+     "prop": "revision",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "SyncError",
+     "collectionEmpty": false,
+     "sample": "number"
+    }
+   ],
+   "maybe": []
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/firmware",
+   "instance": "d_hub_console",
+   "size": 820,
+   "typeName": "[]FirmwareItem",
+   "files": [
+    "stores/data.ts:124",
+    "hub/pages/FirmwarePage.vue:34"
+   ],
+   "hard": [
+    {
+     "prop": "registered_at",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "FirmwareItem",
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "soft": [],
+   "maybe": [
+    {
+     "prop": "start_address",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "FirmwareItem",
+     "collectionEmpty": false,
+     "sample": "number | undefined"
+    },
+    {
+     "prop": "end_address",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "FirmwareItem",
+     "collectionEmpty": false,
+     "sample": "number | undefined"
+    }
+   ]
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/stats/audit",
+   "instance": "d_hub_console",
+   "size": 37982,
+   "typeName": "AuditStats",
+   "files": [
+    "hub/pages/AuditStatsPage.vue:37"
+   ],
+   "hard": [],
+   "soft": [
+    {
+     "prop": "product",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "AuditStats",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "station",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "AuditStats",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "site",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "AuditStats",
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "maybe": []
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/reports/{report_no}",
+   "instance": "d_hub_console",
+   "size": 648,
+   "typeName": "HubReportDetail",
+   "files": [
+    "hub/components/HubReportModal.vue:70"
+   ],
+   "hard": [
+    {
+     "prop": "script",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "ReportDetail",
+     "collectionEmpty": false,
+     "sample": "{ name: string; version: number; definition?: any; }"
+    }
+   ],
+   "soft": [],
+   "maybe": [
+    {
+     "prop": "controls",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "HubReportDetail",
+     "collectionEmpty": false,
+     "sample": "{ name: string; type: string; path?: string; status: string; details?: unknown; }[] | u..."
+    },
+    {
+     "prop": "flash_records",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "HubReportDetail",
+     "collectionEmpty": false,
+     "sample": "{ firmware?: { name?: string; version?: string; sha256?: string; }; backend?: string; o..."
+    }
+   ]
+  },
+  {
+   "role": "hub",
+   "opKey": "GET /api/hub/uplink/errors",
+   "instance": "d_hub_console",
+   "size": 2,
+   "typeName": "[]{ id: number; entity: string; entity_key: string; message: string; created_at: string; }",
+   "files": [
+    "hub/pages/UplinkPage.vue:31"
+   ],
+   "hard": [],
+   "soft": [
+    {
+     "prop": "id",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": null,
+     "collectionEmpty": false,
+     "sample": "number"
+    },
+    {
+     "prop": "entity",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": null,
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "entity_key",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": null,
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "message",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": null,
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "created_at",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": null,
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "maybe": []
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/scripts",
+   "instance": "d_cloud",
+   "size": 2,
+   "typeName": "[]ScriptInfo",
+   "files": [
+    "stores/data.ts:95",
+    "pages/ScriptsPage.vue:871"
+   ],
+   "hard": [
+    {
+     "prop": "id",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "number"
+    },
+    {
+     "prop": "name",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "product_model",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "station_code",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "version",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "number"
+    },
+    {
+     "prop": "enabled",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "boolean"
+    }
+   ],
+   "soft": [],
+   "maybe": [
+    {
+     "prop": "step_count",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "number | undefined"
+    },
+    {
+     "prop": "definition",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "any"
+    },
+    {
+     "prop": "published",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "boolean | undefined"
+    },
+    {
+     "prop": "has_draft",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "boolean | undefined"
+    },
+    {
+     "prop": "draft_outdated",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "boolean | undefined"
+    },
+    {
+     "prop": "distribution",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "{ total: number; synced: number; } | undefined"
+    },
+    {
+     "prop": "updated_at",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "string | undefined"
+    },
+    {
+     "prop": "draft",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "ScriptInfo",
+     "collectionEmpty": false,
+     "sample": "{ definition: unknown; saved_by: string; saved_at: string; base_revision: number; step_..."
+    }
+   ]
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/hub/stats/audit",
+   "instance": "d_cloud",
+   "size": 6946,
+   "typeName": "AuditStats",
+   "files": [
+    "hub/pages/AuditStatsPage.vue:37"
+   ],
+   "hard": [],
+   "soft": [
+    {
+     "prop": "product",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "AuditStats",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "station",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "AuditStats",
+     "collectionEmpty": false,
+     "sample": "string"
+    },
+    {
+     "prop": "site",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": false,
+     "of": "AuditStats",
+     "collectionEmpty": false,
+     "sample": "string"
+    }
+   ],
+   "maybe": []
+  },
+  {
+   "role": "cloud",
+   "opKey": "GET /api/reports/{report_no}",
+   "instance": "d_cloud",
+   "size": 631,
+   "typeName": "HubReportDetail",
+   "files": [
+    "hub/components/HubReportModal.vue:70"
+   ],
+   "hard": [
+    {
+     "prop": "script",
+     "optional": false,
+     "maybeUndefined": false,
+     "accessed": true,
+     "of": "ReportDetail",
+     "collectionEmpty": false,
+     "sample": "{ name: string; version: number; definition?: any; }"
+    }
+   ],
+   "soft": [],
+   "maybe": [
+    {
+     "prop": "controls",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "HubReportDetail",
+     "collectionEmpty": false,
+     "sample": "{ name: string; type: string; path?: string; status: string; details?: unknown; }[] | u..."
+    },
+    {
+     "prop": "flash_records",
+     "optional": true,
+     "maybeUndefined": true,
+     "accessed": true,
+     "of": "HubReportDetail",
+     "collectionEmpty": false,
+     "sample": "{ firmware?: { name?: string; version?: string; sha256?: string; }; backend?: string; o..."
+    }
+   ]
+  }
+ ]
+}

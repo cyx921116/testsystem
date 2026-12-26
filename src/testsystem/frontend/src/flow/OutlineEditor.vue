@@ -10,6 +10,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } f
 import Inspector from "./Inspector.vue";
 import OutlineActionList from "./OutlineActionList.vue";
 import TypeAdder from "./TypeAdder.vue";
+import ClipboardPasteButton from "./ClipboardPasteButton.vue";
+import { copyNodeToClipboard, flowClipboard } from "./clipboard";
 import { protocolLabel } from "../lib/constants";
 import { DIAG_CONTROLS, DIAG_INFOS, DIAG_MONITORS } from "../lib/deviceDiagnostics";
 import { commItems } from "../stores/commItems";
@@ -26,6 +28,7 @@ import {
   findSubflowReferences,
   getAt,
   insertNode,
+  insertNodeCopy,
   moveNode,
   pathId,
   pathKey,
@@ -420,6 +423,38 @@ function duplicateAt(path: Path) {
   selectedPath.value = [...sequencePath, index];
 }
 
+/** 复制整个步骤/节点（含动作、分支、引用子任务）到跨脚本剪贴板。 */
+function copyCrossScriptNode(node: AstNode) {
+  copyNodeToClipboard(node, { scriptName: props.draft?.name, definition: props.draft });
+}
+
+/** 把剪贴板里的整步骤/节点粘贴到指定序列与下标（保留原名、重生成内部 ID、子任务冲突自动改名）。 */
+function pasteClipboardNodeAt(sequencePath: Path, index: number) {
+  const item = flowClipboard.value;
+  if (!item || item.kind !== "node" || !item.node) return;
+  let seq: AstNode[] = [];
+  try {
+    seq = getAt<AstNode[]>(props.draft, sequencePath) || [];
+  } catch {
+    seq = [];
+  }
+  const target = Math.min(Math.max(index, 0), seq.length);
+  const next = insertNodeCopy(props.draft, sequencePath, target, item.node, item.subflows || {});
+  emitChange(next);
+  resetSelectionAfterRestructure();
+  selectedPath.value = [...sequencePath, target];
+}
+
+function pasteClipboardNodeAtEnd() {
+  let len = 0;
+  try {
+    len = (getAt<AstNode[]>(props.draft, rootStepsPath.value) || []).length;
+  } catch {
+    len = 0;
+  }
+  pasteClipboardNodeAt(rootStepsPath.value, len);
+}
+
 // ---------- 自然语言流程摘要 / 测试项模板向导（V2 友好体验） ----------
 
 const summaryOpen = ref(false);
@@ -646,7 +681,27 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 function onKeydown(event: KeyboardEvent) {
   // 弹窗 / 类型菜单 / 输入框里不接管按键：让弹窗、原生撤销和表单输入正常工作
   if (modalStack.length > 0 || openTypeMenu.value !== null) return;
-  if (isEditableTarget(event.target) || isInteractiveTarget(event.target)) return;
+  if (isEditableTarget(event.target)) return;
+  const ctrl = event.ctrlKey || event.metaKey;
+  if (ctrl && event.key.toLowerCase() === "c" && selectedRow.value && !window.getSelection()?.toString()) {
+    event.preventDefault();
+    copyCrossScriptNode(selectedRow.value.node);
+    return;
+  }
+  if (ctrl && event.key.toLowerCase() === "v") {
+    const item = flowClipboard.value;
+    if (!item || item.kind !== "node" || !item.node) return;
+    event.preventDefault();
+    if (selectedRow.value) {
+      const seqPath = selectedRow.value.path.slice(0, -1);
+      const idx = Number(selectedRow.value.path[selectedRow.value.path.length - 1]) + 1;
+      pasteClipboardNodeAt(seqPath, idx);
+    } else {
+      pasteClipboardNodeAtEnd();
+    }
+    return;
+  }
+  if (isInteractiveTarget(event.target)) return;
   if (event.key === "F2") {
     const row = selectedRow.value;
     if (!row) return;
@@ -894,6 +949,9 @@ function onInspectorDuplicate() {
               </button>
             </div>
           </div>
+          <div class="outline-node-paste-wrap" @click.stop>
+            <ClipboardPasteButton kind="node" label="粘贴步骤/节点" class="outline-node-paste-btn" @paste="pasteClipboardNodeAtEnd" />
+          </div>
           <!-- 搜索跳转：长流程按名称 / 动作内容定位节点 -->
           <div class="outline-search-wrap">
             <input
@@ -979,7 +1037,9 @@ function onInspectorDuplicate() {
                 <dl>
                   <div><dt>Enter</dt><dd>在选中节点下方插入测试项</dd></div>
                   <div><dt>Ctrl + Enter</dt><dd>插入到选中容器的第一个子组</dd></div>
-                  <div><dt>Ctrl + D</dt><dd>复制选中节点</dd></div>
+                  <div><dt>Ctrl + D</dt><dd>在本流程内复制选中节点</dd></div>
+                  <div><dt>Ctrl + C</dt><dd>复制整个节点到其他脚本剪贴板</dd></div>
+                  <div><dt>Ctrl + V</dt><dd>粘贴剪贴板里的节点/步骤（跨脚本可用）</dd></div>
                   <div><dt>Delete</dt><dd>删除选中节点</dd></div>
                   <div><dt>Alt + ↑ / ↓</dt><dd>同层上移 / 下移</dd></div>
                   <div><dt>↑ / ↓</dt><dd>切换选中节点</dd></div>
@@ -1041,6 +1101,7 @@ function onInspectorDuplicate() {
               title="选择要插入的节点类型"
               @add="(type) => addNodeAt(type as NodeType, row.sequencePath, row.index, type === 'test')"
             />
+            <ClipboardPasteButton kind="node" compact label="粘贴" @paste="pasteClipboardNodeAt(row.sequencePath, row.index)" />
             <span class="outline-insert-line" />
           </div>
           <!-- 组头行：条件的 TRUE/FALSE、并行分支、循环体（drop 目标，不可选中） -->
@@ -1098,7 +1159,10 @@ function onInspectorDuplicate() {
               <span class="outline-row-actions" @click.stop>
                 <button type="button" title="上移" :disabled="isFirstSibling(row)" @click.stop="moveSibling(row, -1)">↑</button>
                 <button type="button" title="下移" :disabled="isLastSibling(row)" @click.stop="moveSibling(row, 1)">↓</button>
-                <button type="button" title="复制节点（含分支内容）" @click.stop="duplicateAt(row.path)">⧉</button>
+                <button type="button" title="在本流程内复制节点（含分支内容）" @click.stop="duplicateAt(row.path)">⧉</button>
+                <button type="button" class="node-copy-cross" title="复制整个步骤/节点到其他脚本" aria-label="复制整个步骤/节点到其他脚本" @click.stop="copyCrossScriptNode(row.node)">
+                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="3" width="8" height="10" rx="1.5"/><path d="M12 8h2.5M12.5 6l2 2-2 2"/></svg>
+                </button>
                 <button type="button" class="danger" title="删除节点" @click.stop="removeAt(row.path)">×</button>
               </span>
             </div>
@@ -1164,7 +1228,10 @@ function onInspectorDuplicate() {
               <span class="outline-row-actions" @click.stop>
                 <button type="button" title="上移" :disabled="isFirstSibling(row)" @click.stop="moveSibling(row, -1)">↑</button>
                 <button type="button" title="下移" :disabled="isLastSibling(row)" @click.stop="moveSibling(row, 1)">↓</button>
-                <button type="button" title="复制节点（含分支内容）" @click.stop="duplicateAt(row.path)">⧉</button>
+                <button type="button" title="在本流程内复制节点（含分支内容）" @click.stop="duplicateAt(row.path)">⧉</button>
+                <button type="button" class="node-copy-cross" title="复制整个步骤/节点到其他脚本" aria-label="复制整个步骤/节点到其他脚本" @click.stop="copyCrossScriptNode(row.node)">
+                  <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="3" width="8" height="10" rx="1.5"/><path d="M12 8h2.5M12.5 6l2 2-2 2"/></svg>
+                </button>
                 <button type="button" class="danger" title="删除节点" @click.stop="removeAt(row.path)">×</button>
               </span>
             </div>
@@ -1249,6 +1316,8 @@ function onInspectorDuplicate() {
 .outline-toolbar-left { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .outline-toolbar-right { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; margin-left: auto; }
 .outline-tool { padding: 4px 7px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface); font-size: 11.5px; font-weight: 600; transition: background .12s, border-color .12s; }
+.outline-node-paste-wrap { display: inline-flex; flex: none; }
+.outline-node-paste-wrap .flow-clip-paste { padding: 4px 8px; font-size: 11.5px; font-weight: 600; }
 .outline-tool:hover, .outline-tool.open { background: var(--primary-soft); border-color: var(--primary); }
 .outline-tool:disabled { opacity: .4; pointer-events: none; }
 /* 添加节点：触发器 + 下拉菜单（各类型的用途一句话说明） */
@@ -1464,6 +1533,11 @@ function onInspectorDuplicate() {
 .outline-insert > .outline-insert-btn { left: var(--indent); pointer-events: none; }
 .outline-insert > .type-adder { left: calc(var(--indent) + 17px); pointer-events: none; }
 .outline-insert > .outline-insert-line { position: absolute; top: 2px; left: calc(var(--indent) + 36px); right: 8px; height: 1px; background: var(--border); opacity: .35; }
+.outline-insert > .flow-clip-paste.compact { position: absolute; left: calc(var(--indent) + 33px); top: -5px; z-index: 3; opacity: 0; pointer-events: none; transition: opacity .12s; }
+.outline-insert:hover > .flow-clip-paste.compact,
+.outline-row:hover + .outline-insert > .flow-clip-paste.compact,
+.outline-group:hover + .outline-insert > .flow-clip-paste.compact,
+.outline-insert:focus-within > .flow-clip-paste.compact { opacity: 1; pointer-events: auto; }
 .outline-insert:hover > .outline-insert-btn,
 .outline-insert:hover > .type-adder,
 .outline-row:hover + .outline-insert > .outline-insert-btn,

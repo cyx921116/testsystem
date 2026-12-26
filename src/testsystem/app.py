@@ -326,6 +326,13 @@ class ScriptPayload(BaseModel):
     definition: dict[str, Any]
 
 
+class MoveScriptPayload(BaseModel):
+    """流程移动请求体：只改归属的产品与工站，不动流程步骤内容。"""
+
+    product_model: str = Field(default="", max_length=64)
+    station_code: str = Field(default="", max_length=64)
+
+
 class SNPayload(BaseModel):
     """扫码预检请求体：station 为执行台选中的测试工站（缺省回退终端工站）。"""
 
@@ -1347,6 +1354,42 @@ def update_script(script_id: int, payload: ScriptPayload) -> dict[str, Any]:
         )
         hub_master.enqueue_flow(connection, script_id)
     return _script(_get_script(script_id))
+
+
+@app.post("/api/scripts/{script_id}/move")
+def move_script(script_id: int, payload: MoveScriptPayload) -> dict[str, Any]:
+    """移动流程到其他产品/工站：只改归属，保留启用/停用状态（版本 +1），历史报告仍引用原快照。"""
+    row = _get_script(script_id, enabled_only=False)
+    product_model = payload.product_model.strip()
+    station_code = payload.station_code.strip()
+    if not product_model:
+        raise HTTPException(422, "产品型号不能为空")
+    if product_model == row["product_model"] and station_code == (row["station_code"] or ""):
+        return {"message": "流程归属未变化", "flow": _script(row), "changed": False}
+    definition = json.loads(row["definition_json"])
+    definition["product_model"] = product_model
+    definition["station_code"] = station_code
+    try:
+        compiled = compile_script(definition, _comm_item_types(), _comm_item_configs())
+    except ScriptValidationError as exc:
+        raise HTTPException(422, {"message": "脚本校验失败", "errors": exc.errors}) from exc
+    station_code = _validate_script_binding(compiled)
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE scripts SET product_model = ?, station_code = ?, version = version + 1, "
+            "definition_json = ?, step_count = ?, updated_at = ? WHERE id = ?",
+            (
+                compiled["product_model"], station_code, json_dumps(compiled),
+                len(compiled.get("steps") or []), utc_now(), script_id,
+            ),
+        )
+        hub_master.enqueue_flow(connection, script_id)
+    updated = _get_script(script_id, enabled_only=False)
+    return {
+        "message": f"流程「{compiled['name']}」已移动到 {compiled['product_model']} / {station_code or '不限工站'}",
+        "flow": _script(updated),
+        "changed": True,
+    }
 
 
 @app.post("/api/scripts/{script_id}/disable")

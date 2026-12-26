@@ -614,6 +614,7 @@ def rebuild_run_bundle(db: Any, storage: Any, run_id: str) -> dict[str, Any]:
             "clock_skew_ms": int(run["clock_skew_ms"] or 0),
         },
         "items": items,
+        "images": storage.read_report_images(report["artifact_path"]),
         "controls": controls,
         "flash_records": flashes,
         "report": {

@@ -43,6 +43,7 @@ def fake_server_run(monkeypatch, seen: dict, *, fail: str = "", interrupt: bool 
         if interrupt:
             raise KeyboardInterrupt
         seen["app"] = self.config.app
+        seen["config"] = self.config
         seen["pid"] = testsystem._read_pid_file()
         seen["kwargs"] = {
             "host": self.config.host,
@@ -536,3 +537,63 @@ def test_cloud_check_reports_plain_http_as_a_hint(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "云端汇总服务" in output and str(tmp_path / "sites") in output
     assert "[提示] 没有配置 HTTPS" in output
+
+
+def test_data_dir_write_error_creates_and_probes_directory(tmp_path):
+    """探针函数：能写时顺带把目录建出来并返回 None（探针文件写完即删）；建不了目录就返回那个 OSError。"""
+    fresh = tmp_path / "nested" / "data"
+    assert testsystem._data_dir_write_error(fresh) is None
+    assert fresh.is_dir() and list(fresh.iterdir()) == []
+
+    blocked = tmp_path / "not-a-directory"  # 用一个文件当数据目录：建不了目录也写不进去
+    blocked.write_text("x", encoding="utf-8")
+    assert isinstance(testsystem._data_dir_write_error(blocked), OSError)
+
+
+def test_main_refuses_unwritable_data_dir_before_starting_server(tmp_path, monkeypatch):
+    """数据目录不可写（典型：发布包放进 C:\\Program Files，又没用管理员身份运行）：三种角色都在启动前
+    拦下、说清处理办法后退出。以前要等到 lifespan 里建表失败才退出，控制台上是一百多行调用栈，
+    真正的原因在最后一行，默认窗口高度下看不到。"""
+    blocked = tmp_path / "not-a-directory"  # 用一个文件当数据目录：建不了目录也写不进去
+    blocked.write_text("x", encoding="utf-8")
+    fake_server_run(monkeypatch, {}, fail="数据目录不可写时不应启动服务")
+    port = str(free_port())
+    roles = ((["--hub"], "主数据服务端（Hub）", "启动主服务端.bat"), ([], "测试终端", "启动.bat"), (["--cloud"], "云端汇总服务（Cloud）", "启动云端服务.bat"))
+    for arguments, label, launcher in roles:
+        with pytest.raises(SystemExit) as excinfo:
+            testsystem.main([*arguments, "--data-dir", str(blocked), "--port", port])
+        message = str(excinfo.value)
+        assert message.splitlines()[0] == f"数据目录不可写，{label}无法启动：{blocked}"
+        assert "数据库、固件仓和日志都放在数据目录里" in message and "处理办法" in message
+        assert "--data-dir" in message and "新目录是空库" in message
+        if os.name == "nt":
+            assert "C:\\Program Files" in message and "C:\\Pilot\\" in message  # 只有 C 盘的电脑也照着做得到
+            assert f"右键「{launcher}」选「以管理员身份运行」" in message
+        assert testsystem_config._ACTIVE is None  # type: ignore[attr-defined]  # 提前退出也要撤掉登记的配置
+
+
+def test_server_uses_selector_event_loop_on_windows_only(tmp_path, monkeypatch):
+    """Windows 上服务用 Selector 事件循环，其他平台不动 uvicorn 的默认。
+
+    Windows 默认的 Proactor 循环在 0.0.0.0 上监听时挂着一个 AcceptEx，网卡地址一变（DHCP 换址、Wi-Fi
+    重连）就以 WinError 64「指定的网络名不再可用」失败，asyncio 随即关掉监听套接字且不再重开：进程
+    还在，但再也接不了新连接（CPython gh-93821，3.14.11 起才修）。
+    """
+    import asyncio
+
+    monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path))
+    seen: dict = {}
+    fake_server_run(monkeypatch, seen)
+
+    monkeypatch.setattr(testsystem.sys, "platform", "win32")
+    testsystem.main(["--hub", "--port", str(free_port())])
+    assert seen["config"].loop == "testsystem:selector_loop"
+    loop = seen["config"].get_loop_factory()()
+    try:
+        assert isinstance(loop, asyncio.SelectorEventLoop)
+    finally:
+        loop.close()
+
+    monkeypatch.setattr(testsystem.sys, "platform", "linux")
+    testsystem.main(["--hub", "--port", str(free_port())])
+    assert seen["config"].loop == "auto"
