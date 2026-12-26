@@ -505,7 +505,8 @@ _SAVED_ROOT_LEVEL: int | None = None
 def configure_logging(settings: Settings) -> Path | None:
     """同时输出到控制台和轮转日志文件（<数据目录>/logs/testsystem.log，5 MB × 5 份，UTF-8）。
 
-    返回日志文件路径；目录建不出来（比如只读介质）时只用控制台并打印提醒，服务照常启动。
+    返回日志文件路径；目录建不出来（比如只读介质）时只用控制台并打印提醒，这里不拦着——
+    数据目录本身不可写的情况由 main() 启动前先拦下（见 _require_writable_data_dir）。
     重复调用会先撤掉上一次装上的处理器，不会越写越多。
     """
     global _SAVED_ROOT_LEVEL

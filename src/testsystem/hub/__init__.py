@@ -14,7 +14,6 @@
 """
 from __future__ import annotations
 
-import os
 import sys
 
 from .. import config as root_config
@@ -62,7 +61,7 @@ def cloud_security_warnings(settings: root_config.Settings) -> list[str]:
 
 def check_main(settings: root_config.Settings, role: str = "hub") -> int:
     """Hub / 云端自检：配置、数据目录、静态页与端口。返回 0 表示通过。"""
-    from .. import _port_available, _probe_running_service
+    from .. import _data_dir_write_error, _port_available, _probe_running_service
 
     from .config import console_dir, hub_static_dir  # 局部导入：这里会设置 testsystem.hub.config 包属性
 
@@ -87,14 +86,11 @@ def check_main(settings: root_config.Settings, role: str = "hub") -> int:
     def note(message: str) -> None:
         print(f"  [提示] {message}", flush=True)
 
-    try:
-        settings.data_dir.mkdir(parents=True, exist_ok=True)
-        probe = settings.data_dir / f".write-check-{os.getpid()}"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+    write_error = _data_dir_write_error(settings.data_dir)
+    if write_error is None:
         ok(f"数据目录可读写：{settings.data_dir}")
-    except OSError as exc:
-        fail(f"数据目录不可读写：{settings.data_dir}（{exc}）")
+    else:
+        fail(f"数据目录不可读写：{settings.data_dir}（{write_error}）")
 
     index_page = hub_static_dir() / "index.html"
     if index_page.is_file():

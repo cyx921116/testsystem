@@ -1,0 +1,50 @@
+[
+ {
+  "case": "E1 工程师不能修改数据同步配置（接口注明仅管理员）",
+  "ok": true,
+  "expected": "403",
+  "actual": "403 {\"detail\": \"没有该功能的访问权限，请联系管理员分配\"}"
+ },
+ {
+  "case": "E2 工程师可以保存烧录器配置（工程师默认含固件烧录功能）",
+  "ok": true,
+  "expected": "200",
+  "actual": "200 {\"backend\": \"simulator\", \"config\": {\"step_delay_ms\": 20}}"
+ },
+ {
+  "case": "E3 工程师可以保存烧录通道",
+  "ok": true,
+  "expected": "200",
+  "actual": "200 {\"default\": \"sim\", \"profiles\": [{\"name\": \"sim\", \"backend\": \"simulator\", \"config\": {\"step_delay_ms\": 20}}]}"
+ },
+ {
+  "case": "O1 操作工不能改烧录器配置",
+  "ok": true,
+  "expected": "403",
+  "actual": "PUT /api/flasher/config -> 403 {\"detail\": \"没有该功能的访问权限，请联系管理员分配\"}"
+ },
+ {
+  "case": "O2 操作工不能提交烧录任务",
+  "ok": true,
+  "expected": "403",
+  "actual": "POST /api/flash-jobs -> 403 {\"detail\": \"没有该功能的访问权限，请联系管理员分配\"}"
+ },
+ {
+  "case": "O3 操作工不能改系统设置",
+  "ok": true,
+  "expected": "403",
+  "actual": "PUT /api/settings -> 403 {\"detail\": \"没有该功能的访问权限，请联系管理员分配\"}"
+ },
+ {
+  "case": "O4 操作工不能建账号",
+  "ok": true,
+  "expected": "403",
+  "actual": "POST /api/auth/users -> 403 {\"detail\": \"没有该功能的访问权限，请联系管理员分配\"}"
+ },
+ {
+  "case": "O5 操作工不能删报告",
+  "ok": true,
+  "expected": "403",
+  "actual": "DELETE /api/reports/NOPE-1 -> 403 {\"detail\": \"没有该功能的访问权限，请联系管理员分配\"}"
+ }
+]

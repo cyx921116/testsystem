@@ -16,8 +16,11 @@ bundle 以“一次运行”为原子单元：运行、测试项、控制事件�
 """
 from __future__ import annotations
 
+import base64
 import gzip
+import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -27,6 +30,8 @@ from typing import Any
 from ..utils import json_dumps, new_id, sha256_json, utc_now
 from . import outbox
 from .client import HubClient, HubResponseError, HubUnreachable
+
+logger = logging.getLogger("testsystem")
 
 OUTBOX_DIR = "sync-outbox"
 #: 能直接当文件名用的运行包 id：字母、数字、下划线、连字符，最长 100（终端生成的 ``run_<uuid>``、
@@ -41,6 +46,11 @@ INGEST_KINDS = ("run", "report.state", "flash.batch", "aging.batch", "scan.batch
 #: 工站不在主数据（station_missing）的自动重试上限：不补建工站它永远推不上去，
 #: 超过次数后转「同步失败」让人工处理（补建工站后点重试，或放弃），不再无限刷 last_error
 STATION_MISSING_MAX_TRIES = 10
+#: 摄像头抓图随运行包上行：单张 / 总量 / 每份报告张数上限（base64 进 JSON，需控制发件箱与请求体体积）
+CAMERA_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
+MAX_RUN_IMAGES = 24
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGES_TOTAL_BYTES = 32 * 1024 * 1024
 #: 批次 kind → 服务器 /api/v1/ingest/ 下的路径（终端 → Hub 与 厂内 Hub → 云端 共用这一段发送代码）
 BATCH_PATHS = {
     "report.state": "report-state",
@@ -423,6 +433,107 @@ def enqueue_run(
     return True
 
 
+def _camera_image_path(value: Any) -> Path | None:
+    """从动作返回值（字典或 JSON）以及流程已有的抓图保存提示文本里认出 camera_snapshot 的路径。"""
+    candidate = value
+    if isinstance(candidate, str):
+        text = candidate.strip()
+        prefix = "摄像头图像已自动保存："
+        if text.startswith(prefix):
+            raw_file = text[len(prefix):].split("（", 1)[0].strip()
+            path = Path(raw_file)
+            return path if path.suffix.lower() in CAMERA_IMAGE_EXTENSIONS else None
+        if not text.startswith("{") or '"path"' not in text:
+            return None
+        try:
+            candidate = json.loads(text)
+        except ValueError:
+            return None
+    if not isinstance(candidate, dict) or not candidate.get("filename"):
+        return None
+    raw_path = candidate.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    path = Path(raw_path.strip())
+    return path if path.suffix.lower() in CAMERA_IMAGE_EXTENSIONS else None
+
+
+def collect_run_images(
+    report_json: dict[str, Any] | None,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """收集本次运行测试项产出（actual 或打印变量）里的摄像头图片，读成 base64 附进运行包。
+
+    文件在收尾打包时读一次写进发件箱 bundle：断网排队期间即使本机图片被清理，重发也不再依赖原路径。
+    缺文件、读失败或超出数量/体积上限时跳过该张并记日志，不影响报告正文上传。
+    """
+    sources: list[tuple[str, Any]] = []
+    report_items = report_json.get("items") if isinstance(report_json, dict) else None
+    if isinstance(report_items, list):
+        for entry in report_items:
+            if not isinstance(entry, dict):
+                continue
+            item_id = str(entry.get("item_id") or "")
+            sources.append((item_id, entry.get("actual")))
+            prints = entry.get("prints")
+            if isinstance(prints, list):
+                for printed in prints:
+                    if isinstance(printed, dict):
+                        sources.append((item_id, printed.get("snapshot")))
+                        sources.append((item_id, printed.get("value")))
+    for row in items:
+        item_id = str(row.get("item_id") or "")
+        sources.append((item_id, row.get("actual")))
+        raw_prints = row.get("prints_json")
+        if isinstance(raw_prints, str) and raw_prints:
+            try:
+                parsed_prints = json.loads(raw_prints)
+            except ValueError:
+                parsed_prints = []
+            if isinstance(parsed_prints, list):
+                for printed in parsed_prints:
+                    if isinstance(printed, dict):
+                        sources.append((item_id, printed.get("snapshot")))
+
+    images: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    total_bytes = 0
+    for item_id, value in sources:
+        path = _camera_image_path(value)
+        if path is None:
+            continue
+        try:
+            resolved = path.resolve()
+            key = (item_id[:128], os.path.normcase(str(resolved)))
+            if key in seen:
+                continue
+            seen.add(key)
+            if len(images) >= MAX_RUN_IMAGES:
+                logger.warning("运行抓图超过 %d 张，其余不再随包上传", MAX_RUN_IMAGES)
+                return images
+            size = resolved.stat().st_size
+            if size <= 0 or size > MAX_IMAGE_BYTES:
+                logger.warning("跳过过大或空抓图（%s，%d 字节）", resolved, size)
+                continue
+            if total_bytes + size > MAX_IMAGES_TOTAL_BYTES:
+                logger.warning("运行抓图总量超过 %d 字节，其余不再随包上传", MAX_IMAGES_TOTAL_BYTES)
+                return images
+            raw = resolved.read_bytes()
+            if not raw or len(raw) > MAX_IMAGE_BYTES:
+                continue
+            total_bytes += len(raw)
+            images.append({
+                "item_id": item_id[:128],
+                "name": resolved.name[:120],
+                "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "data": base64.b64encode(raw).decode("ascii"),
+            })
+        except OSError as exc:
+            logger.warning("读取抓图失败，未随运行包上传（%s）：%s", path, exc)
+    return images
+
+
 def build_run_bundle(
     connection: sqlite3.Connection,
     run_id: str,
@@ -462,6 +573,7 @@ def build_run_bundle(
     script = connection.execute("SELECT uid FROM scripts WHERE id = ?", (run["script_id"],)).fetchone()
     snapshot = json.loads(run["script_snapshot_json"] or "{}")
     snapshot_hash = sha256_json(snapshot)
+    item_dicts = [dict(row) for row in items]
     return {
         "device": {},
         "run": {
@@ -486,7 +598,8 @@ def build_run_bundle(
             "duration_ms": _duration_ms(run["started_at"], run["finished_at"]),
             "clock_skew_ms": 0,
         },
-        "items": [dict(row) for row in items],
+        "items": item_dicts,
+        "images": collect_run_images(report_json, item_dicts) if report_no else [],
         "controls": [dict(row) for row in controls],
         "flash_records": [dict(row) for row in flashes],
         "report": {

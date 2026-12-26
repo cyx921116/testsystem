@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import logging
 import struct
 import threading
 import time
@@ -118,6 +119,12 @@ SECURITY_SALT = bytes(
 FRAME_HEADER_LENGTH = 4
 # GATT 单帧数据上限：bleak 未上报 MTU 时按最小 ATT_MTU（23）-3 取 20
 DEFAULT_MTU = 23
+# bleak 连接报「设备不可达」（广播扫得到、但建链或 GATT 服务发现失败）时的自动重试：这类失败多为瞬时
+# （上一条连接刚断、设备正被别的中心设备连着、信号临界），隔几秒再连往往就成功。
+CONNECT_UNREACHABLE_RETRIES = 2
+CONNECT_UNREACHABLE_RETRY_DELAY_S = 2.0
+
+logger = logging.getLogger(__name__)
 
 
 class BluFiError(Exception):
@@ -447,19 +454,83 @@ def _import_bleak() -> Any:
     return bleak
 
 
+def is_ble_not_found(exc: BaseException) -> bool:
+    """bleak 是否报了「没扫到设备广播」（BleakDeviceNotFoundError；按报文识别，不依赖 bleak 版本）。"""
+    text = str(exc).lower()
+    return "device with address" in text and "was not found" in text
+
+
+def is_ble_unreachable(exc: BaseException) -> bool:
+    """bleak 是否报了「设备不可达」（Could not get GATT services: Unreachable）。"""
+    return "unreachable" in str(exc).lower()
+
+
+def describe_ble_error(address: str, exc: BaseException, *, timeout_s: float | None = None, retries: int = 0) -> str:
+    """把 bleak（Windows 蓝牙栈）连接阶段的原生英文异常翻成带排查方向的中文说明。
+
+    bleak 的 connect 分两步：先扫广播，没扫到报 ``Device with address … was not found``（地址填错 /
+    设备没在广播）；扫到了才建链并读 GATT 服务，这一步失败 Windows 回 ``Unreachable``——所以
+    Unreachable 的含义是「地址对、设备在广播，但电脑此刻连不上它」，不是配置错。
+    ``retries`` 为已经自动重试的次数；蓝牙配网与通讯项「蓝牙 BLE」共用这里的说法。
+    """
+    text = str(exc).strip() or type(exc).__name__
+    wait = f"{timeout_s:.0f} 秒" if timeout_s else "限定时间"
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return (
+            f"蓝牙连接超时：{wait}内没有完成与设备 {address} 的连接（信号弱或设备无响应；"
+            "把设备移近终端后重试，或调大超时时间）"
+        )
+    if is_ble_not_found(exc):
+        return (
+            f"蓝牙没有扫到设备 {address} 的广播（{wait}内）。确认机器已上电且在广播、地址填的是这台机器的"
+            f"蓝牙 MAC、电脑蓝牙适配器已开启且在接收范围内"
+        )
+    if is_ble_unreachable(exc):
+        retried = f"（已自动重试 {retries} 次）" if retries else ""
+        return (
+            f"蓝牙已扫到设备 {address} 的广播，但连接不上{retried}。常见原因：信号太弱（收得到广播、"
+            "建不了链——把设备移近、别隔着金属罩）、设备正被手机 App 或另一台终端连着、设备刚重启或"
+            "上一条连接刚断开、电脑蓝牙适配器异常；确认后等几秒重试，或把电脑蓝牙关开一次"
+            f"（原始报错：{text}）"
+        )
+    return f"蓝牙设备 {address} 连接/通讯失败：{text}。确认电脑蓝牙适配器正常、设备在接收范围内后重试"
+
+
 class BleakGattLink:
     """真实 BLE GATT 链路（bleak）：连接、订阅 ff02 通知、写 ff01 特征值。"""
 
-    def __init__(self) -> None:
+    def __init__(self, on_retry: Callable[[str], None] | None = None) -> None:
         self._client: Any = None
+        # 连接自动重试时回调一句进度（配网会话把它写进测试项 message，前端轮询可见）
+        self._on_retry = on_retry
 
     async def connect(self, address: str, timeout_s: float = 10.0) -> dict[str, Any]:
-        """建立 GATT 连接，返回设备地址与协商后的 MTU。"""
+        """建立 GATT 连接，返回设备地址与协商后的 MTU。
+
+        连接失败一律抛带排查方向的中文 BluFiError（上层按普通配网失败处理）。设备广播扫得到
+        但连不上（Unreachable）多为瞬时，隔几秒自动重试 CONNECT_UNREACHABLE_RETRIES 次。
+        """
         bleak = _import_bleak()
         client = bleak.BleakClient(address, timeout=max(1.0, float(timeout_s)))
-        await client.connect()
+        attempts = CONNECT_UNREACHABLE_RETRIES + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                await client.connect()
+                break
+            except Exception as exc:  # noqa: BLE001 - bleak 的原生异常在这里统一翻译
+                if not is_ble_unreachable(exc) or attempt == attempts:
+                    raise BluFiError(
+                        describe_ble_error(address, exc, timeout_s=timeout_s, retries=attempt - 1)
+                    ) from exc
+                if self._on_retry is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_retry(
+                            f"设备广播扫得到但连接不上，{CONNECT_UNREACHABLE_RETRY_DELAY_S:.0f} 秒后自动重试"
+                            f"（第 {attempt}/{CONNECT_UNREACHABLE_RETRIES} 次）"
+                        )
+                await asyncio.sleep(CONNECT_UNREACHABLE_RETRY_DELAY_S)
         if not client.is_connected:
-            raise BluFiError(f"BLE 设备 {address} 连接失败")
+            raise BluFiError(f"蓝牙设备 {address} 连接失败（电脑蓝牙未能与设备建立连接）")
         self._client = client
         return {
             "address": str(getattr(client, "address", address)),
@@ -1008,7 +1079,7 @@ def provision_wifi(
                 result["device"] = {"name": best.get("name"), "address": address, "rssi": best.get("rssi")}
 
             # 2) 连接 + 安全协商 + 下发配置
-            link = (link_factory or BleakGattLink)()
+            link = link_factory() if link_factory else BleakGattLink(on_retry=on_progress)
             session = BluFiSession(link, key_size=key_size, on_progress=on_progress)
             if result["device"]:
                 session.device_name = str(result["device"].get("name") or "")
@@ -1036,5 +1107,9 @@ def provision_wifi(
         except BluFiError as exc:
             result["error_code"] = exc.code
             return await finish(False, str(exc))
+        except Exception as exc:  # noqa: BLE001 - 蓝牙链路的原生异常也只算本次配网失败，不外泄
+            # 连上之后中途断链、特征值不可用等 bleak 原生异常：完整调用栈进日志，操作员看到一句中文
+            logger.exception("蓝牙配网链路异常（设备 %s）", result.get("device"))
+            return await finish(False, f"蓝牙链路异常（配网过程中连接中断或特征值不可用）：{exc}")
 
     return asyncio.run(run())

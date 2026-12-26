@@ -1,0 +1,140 @@
+{
+ "/": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:03 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/flash": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:07 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/aging": {
+  "info": "{\"hash\":\"#/aging\",\"len\":301,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:17 操作工 老化测试 老化任务 还没有老化任务。点「新建\"}",
+  "apiCalls": 10,
+  "bad": [
+   "GET /api/health -> null",
+   "GET /api/reports?limit=1 -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/reports": {
+  "info": "{\"hash\":\"#/reports\",\"len\":6808,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:22 操作工 测试报告中心 每次测试各有一份报告，保留测试\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/scripts": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:26 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/protocols": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:30 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/device": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:34 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/device?tab=diagnostics": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:38 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/device?tab=config": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:42 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/firmware": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:46 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/mes": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:50 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/sync": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:54 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/settings": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:05:59 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/update": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:06:03 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/users": {
+  "info": "{\"hash\":\"#/\",\"len\":1534,\"title\":\"Pilot 生产测试系统\",\"head\":\"P PILOT PRODUCTION TEST OS 生产执行 生产测试 老化测试 报告中心 38 巡 巡检操作工 操作工 · 工位 STATION-01 密码 退出 工位 STATION-01 · 1 号功能测试工站 就绪 2026/12/26 10:06:07 操作工 生产测试 选好产品与流程，扫描 SN 后开始\"}",
+  "apiCalls": 11,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ }
+}

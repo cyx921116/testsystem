@@ -25,7 +25,14 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
-from .blufi import BluFiError, STA_CONN_SUCCESS, STA_CONN_TEXTS, provision_wifi
+from .blufi import (
+    CONNECT_UNREACHABLE_RETRIES,
+    CONNECT_UNREACHABLE_RETRY_DELAY_S,
+    STA_CONN_SUCCESS,
+    STA_CONN_TEXTS,
+    BluFiError,
+    provision_wifi,
+)
 from .data_codec import CODEC_OVERRIDE_KEYS, DataCodecError, build_frame, parse_frame
 from .database import DEFAULT_FLASHER_CONFIG, Database
 from .flasher import (
@@ -1899,6 +1906,11 @@ class TestExecutor:
                 value = int(default)
             stages[key] = value
             total += value
+        # 设备广播扫得到但连不上（Unreachable）时链路层会自动重试 CONNECT_UNREACHABLE_RETRIES 次，
+        # 每次重新计时：这部分计入总预算，免得重试挤掉后面「等 WiFi 连上」的时间、最后以总超时收场
+        total += CONNECT_UNREACHABLE_RETRIES * (
+            stages["connect_timeout_ms"] + int(CONNECT_UNREACHABLE_RETRY_DELAY_S * 1000)
+        )
         total_ms = min(total, budget_ms)
 
         def template(field: str) -> str:
@@ -1954,6 +1966,8 @@ class TestExecutor:
                 f"蓝牙配网失败：{total_ms} ms 内没有完成（蓝牙适配器/设备可能无响应），确认后重试",
                 actual={"ssid": request["ssid"]},
             ) from exc
+        except Exception as exc:  # noqa: BLE001 - 蓝牙链路的任何异常都只判本项失败，不让整场运行以「测试执行异常」收场
+            raise StepFailure(f"蓝牙配网失败：{exc}", actual={"ssid": request["ssid"]}) from exc
 
     def _run_provision_with_timeout(
         self, request: dict[str, Any], on_progress: Any, timeout_ms: int
@@ -2175,6 +2189,56 @@ class TestExecutor:
                     # confirm/camera_view 只是暂停，不改变任何变量与最后值
                     last_value = value
                     context["last_response"] = value
+                if action_type == "camera_view" and action.get("save_snapshot", True):
+                    # 员工点确认后顺手抓一帧留存（不改变 camera_view 的人工判定语义、不改 last_value）。
+                    # 用模块级抓图函数而非 self._protocol(...)，避免为抓图额外建立/占用串口连接。
+                    from .protocols import capture_camera_snapshot
+
+                    snap_started = time.monotonic()
+                    try:
+                        sn_tail = re.sub(r"[^0-9A-Za-z]", "", str(context.get("sn") or ""))[-7:] or "nosn"
+                        item_stem = re.sub(
+                            r'[<>:"/\\|?*\x00-\x1f]', "_", str(item_path or step.get("id") or "camera")
+                        ).strip(". ")[-40:] or "camera"
+                        raw_filename = action.get("filename")
+                        filename = (
+                            str(render_template(raw_filename, context) or "").strip()
+                            if isinstance(raw_filename, str) and raw_filename.strip()
+                            else f"{sn_tail}_{item_stem}"
+                        )
+                        snap_params: dict[str, Any] = {
+                            "filename": filename,
+                            "open_file": False,
+                            "timeout_ms": min(8000, max(500, int(action.get("snapshot_timeout_ms") or 8000))),
+                        }
+                        if extra and extra.get("host"):
+                            snap_params["host"] = extra["host"]
+                        if extra and extra.get("port"):
+                            snap_params["port"] = extra["port"]
+                        if action.get("save_dir"):
+                            snap_params["save_dir"] = str(action["save_dir"])
+                        snap = capture_camera_snapshot(
+                            snap_params, is_simulator=(extra or {}).get("mode") == "simulator",
+                        )
+                        output.append({
+                            "label": "自动抓图",
+                            "value": f"{snap['filename']}（{snap['width']}x{snap['height']}，{snap['bytes']} 字节）",
+                            "attempt": attempt,
+                            "snapshot": {
+                                "path": snap["path"], "filename": snap["filename"], "bytes": snap["bytes"],
+                            },
+                        })
+                    except Exception as exc:  # noqa: BLE001 - 抓图只作留档上传，失败不影响测试项判定
+                        log_exception()
+                        output.append({
+                            "label": "自动抓图", "value": f"自动抓帧未保存（不影响人工判定）：{exc}"[:200],
+                            "attempt": attempt,
+                        })
+                    finally:
+                        snap_ms = round((time.monotonic() - snap_started) * 1000)
+                        paused_ms += snap_ms
+                        if timing is not None:
+                            timing["paused_ms"] = timing.get("paused_ms", 0) + snap_ms
                 if action.get("send_data"):
                     # 配了下发命令：把员工输入（${变量}）填进模板，经本测试项的通讯项下发。
                     # 下发格式/编码规则与「仅发送」动作一致（_send_plan 读 data 字段，这里把 send_data 映射过去）

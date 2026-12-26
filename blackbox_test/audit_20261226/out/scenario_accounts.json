@@ -1,0 +1,62 @@
+[
+ {
+  "case": "A1-a 终端接入 Hub 后，admin 已登录会话仍有效",
+  "ok": true,
+  "expected": "200（接入不应当把已登录的人踢下线）",
+  "actual": "GET /api/auth/me -> 200"
+ },
+ {
+  "case": "A1-b 终端接入 Hub 后，本地独有账号 local_eng 的会话仍有效",
+  "ok": true,
+  "expected": "200",
+  "actual": "GET /api/auth/me -> 200"
+ },
+ {
+  "case": "A1-c 终端 admin 自己设的密码在接入后仍然有效",
+  "ok": true,
+  "expected": "TermAdmin#2026 仍可登录",
+  "actual": "TermAdmin#2026 -> 200"
+ },
+ {
+  "case": "A1-d 终端 admin 密码不应被 Hub 的默认口令覆盖",
+  "ok": true,
+  "expected": "Hub 默认口令不应能登录终端 admin",
+  "actual": "Hub 默认口令 -> 401"
+ },
+ {
+  "case": "A1-e 本地独有账号 local_eng 仍可登录",
+  "ok": true,
+  "expected": "200",
+  "actual": "200"
+ },
+ {
+  "case": "A1-f 本地独有账号没有被 Hub 快照删除",
+  "ok": true,
+  "expected": "local_eng 仍在账号列表",
+  "actual": "['admin', 'local_eng', 'operator']"
+ },
+ {
+  "case": "A2-a 在终端 A 改 admin 密码，终端 B 已登录的 admin 会话不应被踢下线",
+  "ok": false,
+  "expected": "200",
+  "actual": "GET /api/auth/me(终端B) -> 401"
+ },
+ {
+  "case": "A2-b 终端 A 改的密码不应改掉终端 B 的 admin 密码",
+  "ok": false,
+  "expected": "终端 B 的 admin 仍用它自己的密码",
+  "actual": "B 用 A 新设的口令 -> 200；B 用原口令 -> 401"
+ },
+ {
+  "case": "A3 终端 A 新建的账号会下发到终端 B（集中账号管理的设计预期）",
+  "ok": true,
+  "expected": "200（按 v0.14 设计账号集中同步）",
+  "actual": "终端 B 用 shared_op 登录 -> 200"
+ },
+ {
+  "case": "B1 专属接入码被另一台设备使用后，原设备 token 的表现与页面文案一致",
+  "ok": false,
+  "expected": "页面写「这个工站编号被别的终端占着时，它第一次使用可以顶替」→ 原设备 token 应 401；若 v0.14 改为并存则应 200 且文案要改",
+  "actual": "第二台接入 -> 422；原设备握手 -> None"
+ }
+]

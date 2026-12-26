@@ -6,6 +6,8 @@ import { ApiError, api, apiBlob } from "../lib/api";
 import { clone, downloadBlob, downloadText, fileTimestamp } from "../lib/format";
 import type { MasterItem, ScriptInfo, TestRun } from "../lib/types";
 import { createNode, retryAskStats, setAllRetryAsk } from "../flow/model";
+import { actionTitle } from "../flow/actionText";
+import { flowClipboard, clearFlowClipboard } from "../flow/clipboard";
 import FlowTimelineEditor from "../flow/FlowTimelineEditor.vue";
 import StepListEditor from "../flow/StepListEditor.vue";
 import OutlineEditor from "../flow/OutlineEditor.vue";
@@ -528,6 +530,143 @@ async function duplicateScript(script: ScriptInfo) {
   toast("已复制为新草稿，保存后生效", "success");
 }
 
+// ---------- 移动流程到其他产品 / 工站（菜单 + 拖拽到产品分组） ----------
+const moveOpen = ref(false);
+const moveTargetScript = ref<ScriptInfo | null>(null);
+const moveProduct = ref("");
+const moveStation = ref("");
+const moving = ref(false);
+const dragScriptId = ref<number | null>(null);
+const dropGroupCode = ref<string | null>(null);
+
+const moveProductOptions = computed(() => masterOptions(data.master.products, moveProduct.value, "请选择产品"));
+const moveStationOptions = computed(() => {
+  const product = moveProduct.value;
+  const compatible = data.master.stations.filter((item) => !product || !item.product_model || item.product_model === product);
+  return masterOptions(compatible, moveStation.value, "不限工站", data.master.stations);
+});
+watch(moveProduct, (product) => {
+  const station = data.master.stations.find((item) => item.code === moveStation.value);
+  if (station?.product_model && station.product_model !== product) moveStation.value = "";
+});
+
+const moveTargetIsPublished = computed(() => {
+  const target = moveTargetScript.value;
+  return !!target && (hubMode.enabled ? target.published !== false && Number(target.version) > 0 : true);
+});
+
+function stationCompatibleWith(stationCode: string, productCode: string): string {
+  if (!stationCode) return "";
+  const known = data.master.stations.find((item) => item.code === stationCode);
+  return !known?.product_model || known.product_model === productCode ? stationCode : "";
+}
+
+function openMoveScript(script: ScriptInfo, targetProduct?: string) {
+  if (readonly.value) return;
+  scriptMenuId.value = null;
+  const product = targetProduct ?? script.product_model ?? "";
+  moveTargetScript.value = script;
+  moveProduct.value = product;
+  moveStation.value = stationCompatibleWith(script.station_code || "", product);
+  moveOpen.value = true;
+}
+
+async function confirmMoveScript() {
+  const target = moveTargetScript.value;
+  if (!target || moving.value) return;
+  const product = moveProduct.value.trim();
+  const station = moveStation.value.trim();
+  if (!product) {
+    toast("请选择目标产品型号", "error");
+    return;
+  }
+  if (product === (target.product_model || "") && station === (target.station_code || "")) {
+    moveOpen.value = false;
+    toast("流程归属未变化");
+    return;
+  }
+  if (draftId.value === target.id && isDirty.value) {
+    const ok = await confirmDialog({
+      title: "移动前放弃当前未保存的修改？",
+      message: "流程移动直接作用于服务端已保存的内容。移动完成后编辑器会重新载入移动后的流程，当前编辑器里未保存的修改会丢失。\n\n如想保留这些修改，请先取消并保存，再执行移动。",
+      confirmLabel: "放弃修改并移动",
+      cancelLabel: "先去保存",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  moving.value = true;
+  try {
+    const result = await api<{ message: string }>(`/api/scripts/${target.id}/move`, {
+      method: "POST",
+      body: { product_model: product, station_code: station },
+    });
+    moveOpen.value = false;
+    toast(result.message, "success");
+    await loadScripts();
+    if (!expandedGroups.value.has(product)) {
+      expandedGroups.value = new Set([...expandedGroups.value, product]);
+    }
+    if (draftId.value === target.id) {
+      await openScript(target.id, true, true);
+    }
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    moving.value = false;
+  }
+}
+
+function onScriptDragStart(event: DragEvent, script: ScriptInfo) {
+  if (readonly.value) {
+    event.preventDefault();
+    return;
+  }
+  closeFloatingMenus();
+  dragScriptId.value = script.id;
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("application/x-testsystem-script-id", String(script.id));
+    event.dataTransfer.setData("text/plain", script.name);
+  }
+}
+
+function onScriptDragEnd() {
+  dragScriptId.value = null;
+  dropGroupCode.value = null;
+}
+
+function onGroupDragOver(event: DragEvent, group: ScriptGroup) {
+  if (readonly.value || dragScriptId.value === null) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  dropGroupCode.value = group.code;
+}
+
+function onGroupDragLeave(event: DragEvent, group: ScriptGroup) {
+  if (dropGroupCode.value !== group.code) return;
+  const current = event.currentTarget as HTMLElement | null;
+  if (current && event.relatedTarget && current.contains(event.relatedTarget as Node)) return;
+  dropGroupCode.value = null;
+}
+
+function onGroupDrop(event: DragEvent, group: ScriptGroup) {
+  if (readonly.value) return;
+  event.preventDefault();
+  const rawId = event.dataTransfer?.getData("application/x-testsystem-script-id");
+  const scriptId = Number(rawId) || dragScriptId.value;
+  dragScriptId.value = null;
+  dropGroupCode.value = null;
+  const script = data.scripts.find((item) => item.id === scriptId);
+  if (!script) return;
+  if ((script.product_model || "") === group.code) return;
+  if (!group.code) {
+    toast("不能把流程拖到未关联产品的分组，请用「移动到产品/工站…」选择具体产品", "error");
+    return;
+  }
+  openMoveScript(script, group.code);
+}
+
 /** 停用/重新启用流程：停用后执行台不再索引；启用走保存通道（版本 +1）。
  *  主服务端上启用直接作用于正式版本（不升版本），和停用一样立即下发到各终端。 */
 async function toggleScriptEnabled(script: ScriptInfo) {
@@ -1040,7 +1179,7 @@ onUnmounted(() => {
 // 不能用 inert：它连滚轮一起禁掉，长流程就看不完了。这里只拦“会改内容”的操作，展开 / 收起 / 选中 / 搜索 / 滚轮照常。
 
 /** 只读时也要能用的按钮和输入框：展开卡片 / 切换子任务 / 节点定位搜索 / 流程库搜索筛选 */
-const READONLY_USABLE = ".flw-h, .flw-caret, .flw-search, .flw-flow-select, .flw-head, .library-search, .library-filter, .library-tools .btn-ghost, .script-group-summary, .script-list-item, .script-more-btn, .step-caret, .step-link, .outline-toggle, .outline-toolbar .outline-link:not(.danger), .outline-help .outline-icon-btn, .outline-subflows select, .outline-search-wrap, .outline-search-menu, .outline-mode-seg button, .outline-summary-card .outline-link, .outline-detail-close";
+const READONLY_USABLE = ".flw-h, .flw-caret, .flw-search, .flw-flow-select, .flw-head, .library-search, .library-filter, .library-tools .btn-ghost, .script-group-summary, .script-list-item, .script-more-btn, .step-caret, .step-link, .outline-toggle, .outline-toolbar .outline-link:not(.danger), .outline-help .outline-icon-btn, .outline-subflows select, .outline-search-wrap, .outline-search-menu, .outline-mode-seg button, .outline-summary-card .outline-link, .outline-detail-close, .action-copy-cross, .action-clip-copy-btn, .node-copy-cross";
 /** 只读可用的区域里照样要拦的：上移 / 下移 / 复制 / 删除 / 插入 / 添加分支 / 子任务增删 */
 const READONLY_MUTATING = ".flw-ops, .flw-add, .flw-lane-add, .flw-branch-add, .flw-pal, .flw-toolbar .flw-tool, .flw-empty-main button, .script-item-menu";
 /** 会改内容的控件 */
@@ -1072,6 +1211,7 @@ function guardReadOnlyAlways(event: Event) {
 /** 编辑区里的按键：只读时只放行翻看用的方向键 / 翻页 / Esc，和搜索框里的输入 */
 function guardReadOnlyKey(event: KeyboardEvent) {
   if (!readonly.value) return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c") return;
   const element = event.target as Element | null;
   if (element?.closest?.(".flw-search, .library-search")) return;
   if (/^(ArrowUp|ArrowDown|ArrowLeft|ArrowRight|PageUp|PageDown|Home|End|Escape)$/.test(event.key)) return;
@@ -1261,6 +1401,24 @@ function onSaveShortcut(event: KeyboardEvent) {
           </div>
         </div>
 
+        <!-- 跨脚本剪贴板（单个动作 / 整个步骤或节点）：切流程不清空 -->
+        <div v-if="flowClipboard" class="action-clipboard-bar">
+          <span class="action-clipboard-tag">{{ flowClipboard.kind === 'node' ? '节点剪贴板' : '动作剪贴板' }}</span>
+          <span v-if="flowClipboard.kind === 'node'" class="action-clipboard-text" :title="`来自「${flowClipboard.scriptName}」的完整步骤/节点（含配置、动作与分支）`">
+            已复制整个步骤/节点：<b>{{ flowClipboard.nodeName }}</b>
+            <small>来自「{{ flowClipboard.scriptName }}」{{ flowClipboard.protocol ? ` · 协议 ${flowClipboard.protocol}` : '' }}</small>
+          </span>
+          <span v-else class="action-clipboard-text" :title="`来自「${flowClipboard.scriptName} / ${flowClipboard.nodeName}」`">
+            已复制单个动作：<b>{{ flowClipboard.action ? actionTitle(flowClipboard.action) : '' }}</b>
+            <small>来自「{{ flowClipboard.scriptName }} / {{ flowClipboard.nodeName }}」</small>
+          </span>
+          <span v-if="flowClipboard.kind === 'node'" class="action-clipboard-hint">
+            切到任意脚本 → 点顶部/工具栏「粘贴步骤/节点」，或悬停步骤/节点间隙点「粘贴」（大纲也可 Ctrl+C / Ctrl+V）
+          </span>
+          <span v-else class="action-clipboard-hint">打开任意脚本 → 展开测试项 → 点「粘贴动作」或悬停动作间隙点「粘贴」</span>
+          <button type="button" class="btn btn-ghost btn-small" @click="clearFlowClipboard">清空</button>
+        </div>
+
         <div
           class="editor-body" :class="{ 'is-readonly': readonly }"
           @pointerdown.capture="guardReadOnlyControl" @click.capture="guardReadOnlyControl" @keydown.capture="guardReadOnlyKey"
@@ -1294,7 +1452,13 @@ function onSaveShortcut(event: KeyboardEvent) {
             </div>
             <div ref="scriptListEl" class="script-list" @scroll.passive="onLibraryScroll">
               <div v-for="group in filteredGroups" :key="group.code" class="script-group">
-                <div class="script-group-head">
+                <div
+                  class="script-group-head"
+                  :class="{ 'drop-target': dropGroupCode === group.code && dragScriptId !== null }"
+                  @dragover="onGroupDragOver($event, group)"
+                  @dragleave="onGroupDragLeave($event, group)"
+                  @drop="onGroupDrop($event, group)"
+                >
                   <button type="button" class="script-group-summary" @click="toggleGroup(group)">
                     <span class="script-group-chevron" :class="{ open: isExpanded(group) }">▸</span>
                     <span class="script-group-glyph">▤</span>
@@ -1309,9 +1473,12 @@ function onSaveShortcut(event: KeyboardEvent) {
                     v-for="script in group.scripts"
                     :key="script.id"
                     class="script-list-item"
-                    :class="{ active: script.id === draftId, disabled: !script.enabled, 'menu-open': scriptMenuId === script.id }"
-                    :title="`${group.code || '未关联产品'} · ${script.name}${script.enabled ? '' : '（已停用）'}`"
+                    :class="{ active: script.id === draftId, disabled: !script.enabled, 'menu-open': scriptMenuId === script.id, 'is-dragging': dragScriptId === script.id }"
+                    :draggable="!readonly"
+                    :title="`${group.code || '未关联产品'} · ${script.name}${script.enabled ? '' : '（已停用）'}${readonly ? '' : '（可拖拽到目标产品分组移动）'}`"
                     @click="openScript(script.id)"
+                    @dragstart="onScriptDragStart($event, script)"
+                    @dragend="onScriptDragEnd"
                   >
                     <div class="script-item-main">
                       <strong>{{ script.name }}</strong>
@@ -1336,6 +1503,7 @@ function onSaveShortcut(event: KeyboardEvent) {
                       <button type="button" @click="scriptMenuId = null; downloadScript(script)">下载 JSON</button>
                       <button type="button" @click="exportScriptExcel(script)">导出 Excel</button>
                       <button v-if="!readonly" type="button" @click="scriptMenuId = null; duplicateScript(script)">复制为新流程</button>
+                      <button v-if="!readonly" type="button" title="把这条流程移动到别的产品或工站下" @click="openMoveScript(script)">移动到产品/工站…</button>
                       <template v-if="!readonly">
                         <span class="menu-divider" />
                         <button type="button" @click="scriptMenuId = null; toggleScriptEnabled(script)">{{ script.enabled ? "停用" : "启用" }}</button>
@@ -1395,6 +1563,38 @@ function onSaveShortcut(event: KeyboardEvent) {
       </template>
     </AppModal>
 
+    <AppModal :open="moveOpen" title="移动流程到产品 / 工站" width="460px" @close="moveOpen = false">
+      <div v-if="moveTargetScript" class="new-flow-form">
+        <p class="move-current-info">
+          正在移动：<b>{{ moveTargetScript.name }}</b><br>
+          <span>当前归属：{{ moveTargetScript.product_model || "未绑定" }} / {{ moveTargetScript.station_code || "不限工站" }}</span>
+        </p>
+        <label class="settings-field">
+          <span>目标产品型号</span>
+          <select v-model="moveProduct" aria-label="移动目标产品型号">
+            <option v-for="option in moveProductOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+          </select>
+        </label>
+        <label class="settings-field">
+          <span>目标工站</span>
+          <select v-model="moveStation" aria-label="移动目标工站">
+            <option v-for="option in moveStationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+          </select>
+        </label>
+        <small class="new-flow-hint">
+          <template v-if="hubMode.enabled">
+            <template v-if="moveTargetIsPublished">已发布流程移动后立即生成新版本并下发到各终端，保留原启用/停用状态；若有草稿，草稿归属同步更新且不会丢失草稿里的其他修改。</template>
+            <template v-else>这份流程还未发布：移动只更新草稿归属（立即归入目标产品分组），发布后下发到终端。</template>
+          </template>
+          <template v-else>移动只修改流程归属的产品与工站，不改动测试步骤内容；版本号 +1，保留原启用/停用状态。目标产品或专属工站必须启用且归属一致。</template>
+        </small>
+      </div>
+      <template #footer>
+        <button class="btn btn-secondary" type="button" :disabled="moving" @click="moveOpen = false">取消</button>
+        <button class="btn btn-primary" type="button" :disabled="moving" @click="confirmMoveScript">{{ moving ? "正在移动…" : "确认移动" }}</button>
+      </template>
+    </AppModal>
+
     <DebugModal v-if="!hubMode.enabled" :open="debugOpen" :draft-id="draftId" :draft="draft" @close="debugOpen = false; refreshActiveDebug()" />
     <ScriptImportModal :open="importOpen" @close="importOpen = false" @imported="onImported" @changed="onScriptsChanged" />
   </div>
@@ -1441,6 +1641,9 @@ function onSaveShortcut(event: KeyboardEvent) {
 .script-group-add { flex: none; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: none; border-radius: 4px; background: transparent; color: var(--text-3); font-size: 12px; visibility: hidden; }
 .script-group-head:hover .script-group-add, .script-group-add:focus-visible { visibility: visible; }
 .script-group-add:hover { background: var(--primary-soft); color: var(--primary-strong); }
+.script-group-head.drop-target { background: var(--primary-soft); border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 30%, transparent); }
+.script-list-item[draggable="true"] { cursor: grab; }
+.script-list-item.is-dragging { opacity: .45; }
 
 /* 树形干支线：左侧竖干 + 每条流程的横向短枝，缩进明确挂在所属产品下 */
 .script-group-items { margin: 0 0 5px 11px; padding-left: 7px; border-left: 1px solid var(--border-strong); }
@@ -1536,8 +1739,18 @@ function onSaveShortcut(event: KeyboardEvent) {
 .validation-locate { padding: 0; border: none; background: transparent; color: inherit; font-size: inherit; text-align: left; cursor: pointer; }
 .validation-locate:hover { text-decoration: underline; }
 
-/* 新建流程弹窗 */
+/* 跨脚本动作剪贴板提示条 */
+.action-clipboard-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 10px 14px 0; padding: 7px 12px; border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border)); border-radius: 8px; background: var(--primary-soft); font-size: 11.5px; color: var(--text-2); }
+.action-clipboard-tag { flex: none; padding: 1px 7px; border-radius: 999px; background: var(--surface); color: var(--primary-strong); font-size: 10.5px; font-weight: 700; }
+.action-clipboard-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.action-clipboard-text b { color: var(--text); font-weight: 600; }
+.action-clipboard-text small { margin-left: 6px; color: var(--text-3); font-size: 10.5px; }
+.action-clipboard-hint { flex: 1 1 200px; color: var(--text-3); font-size: 11px; }
+
+/* 新建 / 移动流程弹窗 */
 .new-flow-form { display: grid; gap: 12px; }
+.move-current-info { margin: 0; padding: 9px 11px; border-radius: 7px; background: var(--surface-2); color: var(--text-2); font-size: 12px; line-height: 1.6; }
+.move-current-info span { color: var(--text-3); font-size: 11px; }
 .settings-field { display: grid; gap: 4px; color: var(--text-3); font-size: 10.5px; }
 .settings-field select, .settings-field input { width: 100%; height: 32px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 12.5px; }
 .settings-field select:focus, .settings-field input:focus { border-color: var(--primary); background: var(--input-bg); outline: none; }

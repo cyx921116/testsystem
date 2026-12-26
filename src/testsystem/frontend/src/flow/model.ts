@@ -5,7 +5,7 @@
  * Path 为从流程定义根到目标值的下标/键序列（如 ["steps", 0, "then", 1]）。
  */
 import { carveraParamSpecs } from "../lib/constants";
-import type { Action, FlowDefinition, FlowNode, NodeType, Path } from "./types";
+import type { Action, FlowDefinition, FlowNode, NodeType, Path, SubflowDefinition } from "./types";
 
 /** 深拷贝（JSON 往返，流程定义均为纯数据）。 */
 export function clone<T>(value: T): T {
@@ -112,7 +112,7 @@ export function createNode(type: NodeType): FlowNode {
 }
 
 /** 递归克隆节点并重生成节点 / 分支 ID：复制带分支的容器时，副本内部不能和原节点共用 ID。 */
-function cloneNodeWithNewIds(node: FlowNode): FlowNode {
+export function cloneNodeWithNewIds(node: FlowNode): FlowNode {
   const copy = clone(node);
   copy.id = createId(copy.type || "test");
   if (copy.type === "condition") {
@@ -135,6 +135,117 @@ export function duplicateFlowNode(node: FlowNode): FlowNode {
   const copy = cloneNodeWithNewIds(node);
   copy.name = `${node.name || "未命名"} 副本`;
   return copy;
+}
+
+/** 收集一段节点（含容器分支）里直接调用到的子任务 ID。 */
+function directSubflowIds(nodes: FlowNode[]): string[] {
+  const ids = new Set<string>();
+  const visit = (list: FlowNode[]) => {
+    for (const node of list || []) {
+      if (!node || typeof node !== "object") continue;
+      if (node.type === "subflow" && node.subflow) ids.add(String(node.subflow));
+      if (node.type === "condition") { visit(node.then || []); visit(node.else || []); }
+      else if (node.type === "parallel") (node.branches || []).forEach((branch) => visit(branch.steps || []));
+      else if (node.type === "loop") visit(node.steps || []);
+    }
+  };
+  visit(nodes);
+  return [...ids];
+}
+
+/** 把整棵节点树里引用的子任务名重映射到新 key（用于跨脚本粘贴子任务冲突改名）。 */
+function remapSubflowRefsInNodes(nodes: FlowNode[], idMap: Record<string, string>) {
+  for (const node of nodes || []) {
+    if (!node || typeof node !== "object") continue;
+    if (node.type === "subflow" && node.subflow && idMap[node.subflow]) node.subflow = idMap[node.subflow];
+    if (node.type === "condition") { remapSubflowRefsInNodes(node.then || [], idMap); remapSubflowRefsInNodes(node.else || [], idMap); }
+    else if (node.type === "parallel") (node.branches || []).forEach((branch) => remapSubflowRefsInNodes(branch.steps || [], idMap));
+    else if (node.type === "loop") remapSubflowRefsInNodes(node.steps || [], idMap);
+  }
+}
+
+/** 跨脚本复制节点时一并带上它（含分支/子任务内部）引用到的全部子任务定义，含多级嵌套。 */
+export function collectNodeSubflows(
+  node: FlowNode,
+  subflows: Record<string, SubflowDefinition> | undefined,
+): Record<string, SubflowDefinition> {
+  const collected: Record<string, SubflowDefinition> = {};
+  const queue = directSubflowIds([node]);
+  while (queue.length) {
+    const id = queue.shift()!;
+    if (id in collected || !subflows || !subflows[id]) continue;
+    const sf = clone(subflows[id]);
+    collected[id] = sf;
+    queue.push(...directSubflowIds(sf.steps || []));
+  }
+  return collected;
+}
+
+/** 跨脚本粘贴整棵节点/步骤：重生成内部节点与分支 ID（保留原名）、v1 遇控制节点升 v2，并合并引用子任务。 */
+export function insertNodeCopy(
+  definition: FlowDefinition,
+  sequencePath: Path,
+  index: number,
+  sourceNode: FlowNode,
+  sourceSubflows: Record<string, SubflowDefinition> = {},
+): FlowDefinition {
+  let base = definition;
+  const sourceType = (sourceNode.type || "test") as NodeType;
+  if (sourceType !== "test" && Number(base.schema_version || 1) === 1) {
+    base = normalizeDefinition(base);
+  }
+  const node = cloneNodeWithNewIds(sourceNode);
+  if (Number(base.schema_version || 1) !== 1 && !node.type) node.type = "test";
+
+  const targetSubflows = { ...(base.subflows || {}) };
+  const mergedSubflows: Record<string, SubflowDefinition> = { ...targetSubflows };
+  const idMap: Record<string, string> = {};
+  const pendingWrite = new Set<string>();
+  const queue = Object.keys(collectNodeSubflows(sourceNode, sourceSubflows));
+  const visited = new Set<string>();
+  while (queue.length) {
+    const oldId = queue.shift()!;
+    if (visited.has(oldId)) continue;
+    visited.add(oldId);
+    const sourceSf = sourceSubflows[oldId];
+    if (!sourceSf) continue;
+    const existing = targetSubflows[oldId];
+    let targetId = oldId;
+    if (existing) {
+      if (JSON.stringify(existing) === JSON.stringify(sourceSf)) {
+        idMap[oldId] = oldId;
+        queue.push(...directSubflowIds(sourceSf.steps || []));
+        continue;
+      }
+      let suffix = 1;
+      const candidate = () => (suffix === 1 ? `${oldId}_copy` : `${oldId}_copy${suffix}`);
+      while (targetSubflows[candidate()] || Object.values(idMap).includes(candidate())) suffix += 1;
+      targetId = candidate();
+    }
+    idMap[oldId] = targetId;
+    pendingWrite.add(oldId);
+    queue.push(...directSubflowIds(sourceSf.steps || []));
+  }
+
+  for (const oldId of pendingWrite) {
+    const targetId = idMap[oldId];
+    const sourceSf = sourceSubflows[oldId];
+    const copiedSf = clone(sourceSf);
+    copiedSf.steps = (copiedSf.steps || []).map(cloneNodeWithNewIds);
+    remapSubflowRefsInNodes(copiedSf.steps, idMap);
+    mergedSubflows[targetId] = copiedSf;
+  }
+  remapSubflowRefsInNodes([node], idMap);
+
+  const withSubflows = { ...base, subflows: mergedSubflows };
+  let sequenceLength = 0;
+  try {
+    sequenceLength = (getAt<FlowNode[]>(withSubflows, sequencePath) || []).length;
+  } catch {
+    sequenceLength = 0;
+  }
+  const targetIndex = Math.min(Math.max(index, 0), sequenceLength);
+  return insertNode(withSubflows, sequencePath, targetIndex, node);
 }
 
 /** 空白 v2 控制流流程（新建流程时的初始定义）。 */

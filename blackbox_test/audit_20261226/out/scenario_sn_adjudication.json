@@ -1,0 +1,44 @@
+[
+ {
+  "case": "N0 1 号站首次扫码放行",
+  "ok": true,
+  "expected": "200 can_start=true",
+  "actual": "200 {\"sn\": \"SNLINE-101849\", \"product_model\": \"SN-P\", \"can_start\": true, \"report\": null, \"active_run_id\": null, \"attempt\": 1, \"max_attempts\": 4, \"message\": \"SN 校验通过（已测记录已由 Hub 统一核验），可以开始测试\"}"
+ },
+ {
+  "case": "N0-b 1 号站测试 PASS",
+  "ok": true,
+  "expected": "PASS",
+  "actual": "201 PASS"
+ },
+ {
+  "case": "N1 同一 SN 同一产品换到 2 号站（多工站流转）：预检放行",
+  "ok": true,
+  "expected": "200 can_start=true",
+  "actual": "200 {\"sn\": \"SNLINE-101849\", \"product_model\": \"SN-P\", \"can_start\": true, \"report\": null, \"active_run_id\": null, \"attempt\": 1, \"max_attempts\": 4, \"message\": \"SN 校验通过（已测记录已由 Hub 统一核验），可以开始测试\"}"
+ },
+ {
+  "case": "N1-b 2 号站测试 PASS",
+  "ok": true,
+  "expected": "PASS",
+  "actual": "201 PASS"
+ },
+ {
+  "case": "N2 回到 1 号站复测同一 SN：预检放行",
+  "ok": false,
+  "expected": "200 can_start=true",
+  "actual": "200 {\"sn\": \"SNLINE-101849\", \"product_model\": \"SN-P\", \"can_start\": false, \"report\": {\"id\": \"report_7866da8ab57e400caf7303d8f66b7426\", \"report_no\": \"RPT-20261226-F66EA723\", \"status\": \"PASS\"}, \"active_run_id\": null, \"attempt\": 2, \"max_attempts\": 4, \"message\": \"该 SN 在本流程已测试合格（Hub 全局记录），禁止重复测试\"}"
+ },
+ {
+  "case": "N3 同一 SN 用另一产品的流程扫码：拒绝且原因清楚",
+  "ok": false,
+  "expected": "4xx 且说明 SN 已绑定其它产品",
+  "actual": "200 {\"sn\": \"SNLINE-101849\", \"product_model\": \"SN-Q\", \"can_start\": false, \"report\": null, \"active_run_id\": null, \"attempt\": 1, \"max_attempts\": 4, \"message\": \"该 SN 已绑定产品型号 SN-P，与当前流程产品 SN-Q 不一致（Hub 全局型号绑定）\"}"
+ },
+ {
+  "case": "N4 Hub 谱系里两次测试都留档",
+  "ok": true,
+  "expected": "tests>=2",
+  "actual": "{\"tests\": 2, \"passed\": 2, \"failed\": 0, \"first_status\": \"PASS\", \"last_status\": \"PASS\", \"first_pass\": true, \"rework\": false, \"fixed\": true, \"scans\": 2, \"scans_blocked\": 0, \"flash\": 0, \"flash_failed\": 0,"
+ }
+]

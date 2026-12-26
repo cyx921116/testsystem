@@ -1,0 +1,26 @@
+{
+ "T1 用户名不符合「字母开头」(1ab)": {
+  "toast": "用户名需以字母开头，2~32 位，仅含字母、数字、点、下划线或连字符",
+  "requests": [
+   "POST /api/auth/users -> 422 {\"detail\":\"用户名需以字母开头，2~32 位，仅含字母、数字、点、下划线或连字符\"}"
+  ]
+ },
+ "T2 显示名称超长(200 字)": {
+  "toast": "String should have at most 64 characters",
+  "requests": [
+   "POST /api/auth/users -> 422 {\"detail\":[{\"type\":\"string_too_long\",\"loc\":[\"body\",\"display_name\"],\"msg\":\"String should have at most 64 characters\",\"input\":\"长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长\",\"ctx\":{\"max_length\":64}}]}"
+  ]
+ },
+ "T3 密码 7 位（前端 minlength=8）": {
+  "toast": "String should have at least 8 characters",
+  "requests": [
+   "POST /api/auth/users -> 422 {\"detail\":[{\"type\":\"string_too_short\",\"loc\":[\"body\",\"password\"],\"msg\":\"String should have at least 8 characters\",\"input\":\"Ab#2026\",\"ctx\":{\"min_length\":8}}]}"
+  ]
+ },
+ "T4 用户名含非法字符": {
+  "toast": "用户名需以字母开头，2~32 位，仅含字母、数字、点、下划线或连字符",
+  "requests": [
+   "POST /api/auth/users -> 422 {\"detail\":\"用户名需以字母开头，2~32 位，仅含字母、数字、点、下划线或连字符\"}"
+  ]
+ }
+}

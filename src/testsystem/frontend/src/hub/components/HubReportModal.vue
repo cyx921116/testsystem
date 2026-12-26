@@ -13,7 +13,7 @@ import { toast } from "../../stores/toast";
 import AppModal from "../../components/AppModal.vue";
 import StatusBadge from "../../components/StatusBadge.vue";
 import { buildQuery } from "../stores/console";
-import type { HubReportDetail } from "../types";
+import type { HubReportDetail, HubReportImage } from "../types";
 
 const props = defineProps<{
   open: boolean;
@@ -42,6 +42,23 @@ function printLine(entry: unknown): string {
   }
   return String(entry ?? "");
 }
+
+function imageUrl(filename: string): string {
+  if (!report.value) return "";
+  return `/api/reports/${encodeURIComponent(report.value.report_no)}/images/${encodeURIComponent(filename)}${buildQuery({ site: props.site })}`;
+}
+
+function itemImages(item: { item_id?: string }): HubReportImage[] {
+  if (!item.item_id || !report.value?.images) return [];
+  return report.value.images.filter((img) => img.item_id === item.item_id);
+}
+
+const extraImages = computed(() => {
+  const detail = report.value;
+  if (!detail?.images?.length) return [];
+  const ids = new Set((detail.items || []).map((item) => item.item_id).filter(Boolean));
+  return detail.images.filter((img) => !img.item_id || !ids.has(img.item_id));
+});
 
 async function load() {
   if (!props.reportNo) return;
@@ -175,6 +192,20 @@ function repair() {
                     <summary class="text-button">断言明细</summary>
                     <pre class="assertion-detail">{{ JSON.stringify(item.assertions, null, 2) }}</pre>
                   </details>
+                  <div v-if="itemImages(item).length" class="item-images">
+                    <a
+                      v-for="img in itemImages(item)"
+                      :key="img.filename"
+                      class="item-image-link"
+                      :href="imageUrl(img.filename)"
+                      target="_blank"
+                      rel="noopener"
+                      :title="`打开原图：${img.name}`"
+                    >
+                      <img :src="imageUrl(img.filename)" :alt="img.name" loading="lazy">
+                      <span>{{ img.name }}</span>
+                    </a>
+                  </div>
                 </td>
                 <td><span class="sn-primary">{{ displayValue(item.actual) }}</span><span class="sn-secondary">期望 {{ displayValue(item.expected) }}</span></td>
                 <td class="num">{{ item.attempts || 0 }}</td>
@@ -184,6 +215,24 @@ function repair() {
             </tbody>
           </table>
         </div>
+
+        <template v-if="extraImages.length">
+          <h3 class="report-section-title">报告图片（{{ extraImages.length }}）</h3>
+          <div class="item-images">
+            <a
+              v-for="img in extraImages"
+              :key="img.filename"
+              class="item-image-link"
+              :href="imageUrl(img.filename)"
+              target="_blank"
+              rel="noopener"
+              :title="`打开原图：${img.name}`"
+            >
+              <img :src="imageUrl(img.filename)" :alt="img.name" loading="lazy">
+              <span>{{ img.name }}</span>
+            </a>
+          </div>
+        </template>
 
         <template v-if="report.controls?.length">
           <h3 class="report-section-title">控制流执行记录</h3>
@@ -267,6 +316,10 @@ function repair() {
 .sn-primary { display: block; }
 .sn-secondary { display: block; color: var(--text-3); font-size: 11.5px; word-break: break-all; }
 .assertion-detail { max-height: 200px; overflow: auto; margin: 6px 0 0; padding: 8px; border-radius: 6px; background: var(--surface-3); font: 11px/1.5 var(--font-mono); }
+.item-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.item-image-link { display: inline-flex; flex-direction: column; width: 132px; text-decoration: none; color: var(--text-2); font-size: 11px; }
+.item-image-link img { display: block; width: 132px; height: 100px; object-fit: contain; border: 1px solid var(--border); border-radius: 6px; background: #000; }
+.item-image-link span { margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .left { display: flex; gap: 8px; margin-right: auto; }
 @media (max-width: 800px) { .report-summary { grid-template-columns: repeat(2, 1fr); } }
 </style>

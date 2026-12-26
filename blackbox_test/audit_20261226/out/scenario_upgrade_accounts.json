@@ -1,0 +1,26 @@
+[
+ {
+  "case": "E3-a 终端接入 Hub 不应把已登录的 admin 踢下线",
+  "ok": false,
+  "expected": "200",
+  "actual": "GET /api/auth/me(admin) -> 401"
+ },
+ {
+  "case": "E3-b 终端 admin 原口令在接入后仍应有效（或至少明确提示口令已由 Hub 接管）",
+  "ok": false,
+  "expected": "原口令仍可登录，或口令未被替换",
+  "actual": "原默认口令 -> 401；Hub 上设的口令 -> 200"
+ },
+ {
+  "case": "E3-c 本地独有账号 op_x 的会话不受影响",
+  "ok": true,
+  "expected": "200",
+  "actual": "GET /api/auth/me(op_x) -> 200"
+ },
+ {
+  "case": "E3-d 本地独有账号 op_x 仍可登录",
+  "ok": true,
+  "expected": "200",
+  "actual": "200"
+ }
+]

@@ -1,0 +1,159 @@
+{
+ "/stats/aging": {
+  "info": "{\"hash\":\"#/stats/aging\",\"len\":608,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 老化统计 老化台数、轮次通过率、失败原因与监控变量 服务正常 2026/12/26 10:08:32 大\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/flash": {
+  "info": "{\"hash\":\"#/stats/flash\",\"len\":627,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 烧录统计 烧录记录与烧录台任务的成功率、耗时与失败原因 服务正常 2026/12/26 10:08:36\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/items": {
+  "info": "{\"hash\":\"#/stats/items\",\"len\":435,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 测试项分析 每个测试项的通过率、耗时、重试率与 SPC 能力 服务正常 2026/12/26 10:08\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/stations": {
+  "info": "{\"hash\":\"#/stats/stations\",\"len\":526,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 工站效率 在线、利用率、各状态时长、测试量与节拍 服务正常 2026/12/26 10:08:45 大屏\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/audit": {
+  "info": "{\"hash\":\"#/stats/audit\",\"len\":769,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 操作日志 终端与控制台上的操作：谁、在哪台、做了什么 服务正常 2026/12/26 10:08:49 \"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/trace": {
+  "info": "{\"hash\":\"#/trace\",\"len\":247,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 SN 追溯 一颗 SN 的扫码、测试、烧录、老化、维修全过程 服务正常 2026/12/26 10:08\"}",
+  "apiCalls": 4,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/flows": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:03 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/master": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:07 \"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/comm-items": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:12 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/firmware": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:16 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/repairs": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:20 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/reports": {
+  "info": "{\"hash\":\"#/reports\",\"len\":309,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 测试报告 全部终端上传的测试报告：筛选、详情、回收站 服务正常 2026/12/26 10:09:31 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/terminals": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:34 \"}",
+  "apiCalls": 9,
+  "bad": [
+   "GET /api/hub/live -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/uplink": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:38 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/users": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:43 \"}",
+  "apiCalls": 9,
+  "bad": [
+   "GET /api/hub/live -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/update": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:47 \"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/system": {
+  "info": "{\"hash\":\"#/\",\"len\":1211,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 测试报告 巡 巡检操作工 操作工 · ui_operator 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状态 服务正常 2026/12/26 10:09:51 \"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ }
+}

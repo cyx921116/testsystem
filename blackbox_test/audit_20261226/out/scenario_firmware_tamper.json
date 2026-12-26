@@ -1,0 +1,32 @@
+[
+ {
+  "case": "G1 上传后 verify 200",
+  "ok": true,
+  "expected": "200 ok",
+  "actual": "200 {'ok': True, 'message': '固件 tamper_probe.bin（v1.0.0）校验通过，SHA-256 与登记一致', 'firmware': {'id': 'fw_97ee5bb050ee485b851ef41e"
+ },
+ {
+  "case": "G2-a 真实存储文件存在且与登记 SHA-256 一致",
+  "ok": true,
+  "expected": "文件存在且哈希一致",
+  "actual": "path=afe26cf7045f1871… exists=True"
+ },
+ {
+  "case": "G3 篡改真实文件后 verify 应 422 校验和不匹配",
+  "ok": true,
+  "expected": "422 固件校验和不匹配",
+  "actual": "422 {'detail': '固件校验和不匹配：tamper_probe.bin'}"
+ },
+ {
+  "case": "G4 固件被篡改时提交烧录任务应被拒绝",
+  "ok": true,
+  "expected": "4xx（烧录前校验拦截）",
+  "actual": "409 {'detail': '固件校验和不匹配：tamper_probe.bin'}"
+ },
+ {
+  "case": "G4-b 固件清单对被篡改的条目有可见标识（可选增强，缺失记观察项）",
+  "ok": false,
+  "expected": "清单标出完整性异常（增强建议）",
+  "actual": "[{\"id\": \"fw_97ee5bb050ee485b851ef41ee03a93d1\", \"name\": \"tamper_probe.bin\", \"version\": \"1.0.0\", \"product_model\": \"\", \"component\": \"\", \"description\": \"integrity\", \"size\": 16391, \"sha256\": \"afe26cf7045f1"
+ }
+]

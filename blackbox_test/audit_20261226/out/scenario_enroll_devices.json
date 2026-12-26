@@ -1,0 +1,50 @@
+[
+ {
+  "case": "Z1-1 文案「这个工站编号被别的终端占着时，它（专属码）第一次使用可以顶替」",
+  "ok": false,
+  "expected": "专属码接入成功且原终端 token 失效（=顶替）；若 v0.14 改为并存则应改文案",
+  "actual": "专属码接入 -> 200；新终端握手 200；原终端(通用码)握手 200；该工站设备 [('zgeneral000001', True), ('zdedicated0001', True)]"
+ },
+ {
+  "case": "Z1-2 文案「一码只给一台终端」：同一专属码给第二台终端使用",
+  "ok": true,
+  "expected": "第二次使用应被拒绝（或明确说明可重复使用）",
+  "actual": "第二台用同一专属码接入 -> 403 {\"detail\": {\"message\": \"这个接入码已经被另一台终端使用了，请向管理员要一个新的\", \"code\": \"\"}}；第一台握手 -> 200"
+ },
+ {
+  "case": "Z2-1 按 device_pk 停用只影响那一台",
+  "ok": true,
+  "expected": "停用 -> 200；A 握手 401；B 握手 200",
+  "actual": "停用 -> 200 {'id': 3, 'station_code': 'Z-MT', 'site_code': 'default', 'name': '终端-0001', 'device_id': 'zmulti000；A 握手 401；B 握手 200"
+ },
+ {
+  "case": "Z2-2 多终端工站不带 device_pk 的停用/启用请求有明确提示",
+  "ok": true,
+  "expected": "409 且提示指定终端",
+  "actual": "409 {\"detail\": \"工站 Z-MT 下有多台终端设备，请指定要操作的那一台（device_id）\"}"
+ },
+ {
+  "case": "Z2-3 重置 token 只影响那一台",
+  "ok": true,
+  "expected": "200；B 旧 token 401、新 token 200；A 不受影响",
+  "actual": "重置 -> 200；B 旧 token 401；B 新 token 200；A 200"
+ },
+ {
+  "case": "Z3-1 通用码终端 token 被重置后可凭通用码重新接入（页面写一分钟内自动重新接入）",
+  "ok": true,
+  "expected": "200 且新 token 可握手",
+  "actual": "重新接入 -> 200 {\"token\": \"Hd_KBPQXkJEk-UPtPO_mMqsuueMyGpEAlKHrMk_gbaQ\", \"device\": {\"id\": 4, \"station_code\": \"Z-MT\", \"site_code\": \"default\", \"name\": \"终端-000"
+ },
+ {
+  "case": "Z3-2 专属码终端 token 被重置后，凭同一专属码重新接入（页面写一分钟内自动重新接入）",
+  "ok": true,
+  "expected": "200（否则该终端重置 token 后就接不回来，弹窗文案不成立）",
+  "actual": "重新接入 -> 200 {\"token\": \"E1NWa3fn1yMp-OLhDZl29Civv5sUMzbHuHCqhyW_UHA\", \"device\": {\"id\": 2, \"station_code\": \"Z-ST\", \"site_code\": \"default\", \"name\": \"终端-0001\", \"device_id\": \"zdedicated0001\", \"app_version\": \"\", \"last_"
+ },
+ {
+  "case": "Z4 device_id 不足 8 位时的提示可读",
+  "ok": true,
+  "expected": "422",
+  "actual": "422 {\"detail\": [{\"type\": \"string_too_short\", \"loc\": [\"body\", \"device_id\"], \"msg\": \"String should have at least 8 characters\", \"input\": \"short\", \"ctx\": {\"min_length\": 8}}]}"
+ }
+]

@@ -1,0 +1,24 @@
+feat(hub): 同工站多终端并发接入与账号/固件/流程双向最新版同步、SN集中判定（v0.14.0）
+
+- Hub 支持同一业务工站（如 001）下多台电脑各自独立 device_id/token 同时接入，互不挤下线
+- devices 站点工站唯一索引改普通索引；device_status/device_activity/audit_logs/scan_events 主键按设备隔离（v7 迁移保留历史数据），心跳在线与稼动按设备分行、工站汇总口径不变
+- 账号权限双向同步：Hub 新增终端账号 terminal_accounts 与 CRUD/快照接口及 changes user 实体下发（含 PBKDF2 哈希，终端断网可登录；改密/停用递增会话版本）；Hub 账号页新增终端登录账号/控制台账号双页签
+- 流程脚本与产品/工站主数据 merge_latest 按 updated_at 最新修改优先自动收敛（流程版本自动递增留档 flow_versions），同步解决后分发到落后终端；固件支持终端上传 Hub 再分发各机与版本指针同步，流程 firmware_upgrade 引用纳入自动拉取
+- 通讯配置保持终端本地管理不锁定不下发覆盖
+- SN 格式本机校验；已测 SN（合格/复测次数）与在测占用由 Hub 集中判定，开测原子租约预占（claim/心跳续约/上传报告自动释放/TTL 到期解锁）；未接 Hub 时 sn_offline_policy（local/allow/forbid）终端可配
+- 产线包预置 Hub 固件 blob 与干净 hub.db、对齐终端种子库 hub_revision 并清空旧 sync_outbox/游标，避免首连反推旧快照
+- 更新 docs/API.md 覆盖全部新接口，版本升至 0.14.0
+
+feat(security): 登录页初始账号明文与快捷填充默认关闭（v0.13.1）
+
+- security.login_hints 缺省改为 false（终端与 Hub 一致），不往未登录浏览器下发明文账号密码
+- 产线 5 个 testsystem.conf / testsystem-hub.conf 显式写 login_hints = false
+- 示例配置、部署文档与相关测试同步；版本号 0.13.0 -> 0.13.1
+
+feat(atc): TF卡整包覆盖上传与固件归属05-MA_A1S/整机部件（v0.13.2）
+
+- 新增 Carvera upload_tfcard_bundle 操作：zip 安全解压、递归建目录、同名直接覆盖上传到 /sd 并核对文件数与总字节数
+- ATC 初测 mk1_fw_upgrade 改为上传 A1SATC 整份 TF 卡 55 个文件后 reset 重启、回零并复核版本，步骤超时 30 分钟
+- 固件条目归属改为 05-MA_A1S、部件为整机；DEFAULT_FIRMWARE_COMPONENTS 与种子库 firmware_components 加入整机
+- 附带 A1SATC/A1S 两份 TF 卡 zip，移除旧单文件 VCalInput 登记，干净种子库写入脚本 23 更新
+

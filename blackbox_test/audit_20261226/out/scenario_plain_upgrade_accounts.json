@@ -1,0 +1,26 @@
+[
+ {
+  "case": "F3-a Hub 侧没改过任何终端账号，终端接入后 admin 会话不应被踢",
+  "ok": false,
+  "expected": "200",
+  "actual": "GET /api/auth/me(admin) -> 401"
+ },
+ {
+  "case": "F3-b Hub 侧没改过任何终端账号，终端接入后 operator 会话不应被踢",
+  "ok": false,
+  "expected": "200",
+  "actual": "GET /api/auth/me(operator) -> 401"
+ },
+ {
+  "case": "F3-c 口令没变：原默认口令仍可登录",
+  "ok": true,
+  "expected": "200/200",
+  "actual": "admin -> 200；operator -> 200"
+ },
+ {
+  "case": "F3-d 终端同步状态里能看到「账号已由 Hub 接管」之类的提示",
+  "ok": false,
+  "expected": "有可追溯提示",
+  "actual": "{\"config\": {\"enabled\": true, \"url\": \"http://127.0.0.1:8891\", \"station_code\": \"F-ST\", \"interval_seconds\": 5, \"timeout_seconds\": 10, \"verify_tls\": true, \"discovery\": false, \"discovery_port\": 8100, \"has_token\": true, \"has_enroll_code\": false, \"managed\": [\"discovery\"]}, \"device_id\": \"dev_a3f47f2e94c54f1"
+ }
+]

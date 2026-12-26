@@ -7,6 +7,8 @@
 import { computed, ref, watch } from "vue";
 import ActionFields from "./ActionFields.vue";
 import TypeAdder from "./TypeAdder.vue";
+import ClipboardPasteButton from "./ClipboardPasteButton.vue";
+import { copyActionToClipboard, takeClipboardAction } from "./clipboard";
 import { actionSummary, actionTitle } from "./actionText";
 import { clone, createAction, insertActionAt, updateNode } from "./model";
 import { actionLabels } from "./types";
@@ -43,6 +45,22 @@ function duplicateAt(index: number) {
   if (!action) return;
   emit("change", insertActionAt(props.definition, props.nodePath, clone(action), index + 1));
   active.value = index + 1;
+}
+
+function copyCrossScript(index: number) {
+  const action = actions.value[index];
+  if (!action) return;
+  copyActionToClipboard(action, {
+    scriptName: props.definition.name, nodeName: props.node.name, protocol: props.node.protocol,
+  });
+}
+
+function pasteActionAt(index: number) {
+  const action = takeClipboardAction();
+  if (!action) return;
+  emit("change", insertActionAt(props.definition, props.nodePath, action, index));
+  active.value = index;
+  emit("select");
 }
 
 function removeAt(index: number) {
@@ -87,6 +105,7 @@ function toggleDisabled(index: number) {
     <template v-for="(action, index) in actions" :key="index">
       <div class="step-action-insert">
         <TypeAdder :options="actionLabels" label="＋" compact title="在此插入动作" @add="(type) => insertAt(index, type)" />
+        <ClipboardPasteButton kind="action" compact :target-protocol="node.protocol" @paste="pasteActionAt(index)" />
       </div>
       <div class="step-action-row" :class="{ editing: active === index }">
         <div class="step-action" :class="{ masked: action.disabled === true }" :title="active === index ? '收起动作字段' : '点击编辑这个动作'" @click="toggle(index)">
@@ -98,7 +117,10 @@ function toggleDisabled(index: number) {
             <button type="button" :title="action.disabled === true ? '恢复执行这个动作' : '屏蔽这个动作（执行时跳过）'" @click="toggleDisabled(index)">⊘</button>
             <button type="button" title="上移动作" :disabled="index === 0" @click="move(index, -1)">↑</button>
             <button type="button" title="下移动作" :disabled="index === actions.length - 1" @click="move(index, 1)">↓</button>
-            <button type="button" title="复制动作" @click="duplicateAt(index)">⧉</button>
+            <button type="button" title="在本项内复制副本" @click="duplicateAt(index)">⧉</button>
+            <button type="button" class="action-copy-cross" title="复制到其他脚本（复制后打开任意脚本粘贴）" aria-label="复制到其他脚本" @click="copyCrossScript(index)">
+              <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg>
+            </button>
             <button type="button" class="danger" title="删除动作" @click="removeAt(index)">×</button>
           </span>
         </div>
@@ -109,6 +131,7 @@ function toggleDisabled(index: number) {
     </template>
     <div class="step-action-insert end">
       <TypeAdder :options="actionLabels" label="＋ 添加动作" compact title="在末尾添加动作" @add="(type) => insertAt(actions.length, type)" />
+      <ClipboardPasteButton kind="action" :target-protocol="node.protocol" @paste="pasteActionAt(actions.length)" />
     </div>
   </div>
 </template>
@@ -117,7 +140,11 @@ function toggleDisabled(index: number) {
 .outline-action-list { display: flex; flex-direction: column; gap: 1px; }
 /* 动作插入线：3px 细条，＋ 浮在边界上，悬停相邻动作时出现，不占纵向空间 */
 .step-action-insert { position: relative; z-index: 2; height: 3px; }
-.step-action-insert.end { height: auto; padding: 5px 0 2px 16px; }
+.step-action-insert.end { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; height: auto; padding: 5px 0 2px 16px; }
+.step-action-insert > .flow-clip-paste.compact { position: absolute; left: 36px; top: -5px; z-index: 3; opacity: 0; pointer-events: none; transition: opacity .12s; }
+.step-action-row:hover + .step-action-insert > .flow-clip-paste.compact,
+.step-action-insert:hover > .flow-clip-paste.compact,
+.step-action-insert:focus-within > .flow-clip-paste.compact { opacity: 1; pointer-events: auto; }
 .step-action-insert:not(.end) > .type-adder { position: absolute; left: 16px; top: -4px; opacity: 0; pointer-events: none; }
 .step-action-insert:not(.end)::before { content: ""; position: absolute; left: 34px; right: 6px; top: 1px; height: 1px; background: var(--border); opacity: .3; }
 .step-action-row:hover + .step-action-insert > .type-adder,

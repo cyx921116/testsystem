@@ -1,0 +1,231 @@
+== 路由/方法对不上: 64
+  [hub,cloud] components/InteractionModal.vue:189  POST /api/test-runs/:p/interaction
+  [hub,cloud] components/CameraLiveModal.vue:86  POST /api/test-runs/:p/interaction
+  [hub,cloud] stores/data.ts:117  GET /api/settings
+  [cloud] stores/data.ts:124  GET /api/firmware
+  [cloud] stores/data.ts:130  GET /api/firmware/components
+  [hub,cloud] stores/data.ts:141  GET /api/flasher/profiles
+  [hub,cloud] stores/carveraFiles.ts:22  GET /api/protocols/carvera/files
+  [hub,cloud] stores/commSignals.ts:34  GET /api/comm-items/:p/signals
+  [hub,cloud] components/DebugModal.vue:90  POST /api/test-runs/:p/debug
+  [hub,cloud] components/DebugModal.vue:119  GET /api/test-runs/debug-active
+  [hub,cloud] components/DebugModal.vue:388  POST /api/test-runs
+  [hub,cloud] components/DebugModal.vue:424  GET /api/test-runs/:p
+  [hub,cloud] components/DebugModal.vue:449  POST /api/test-runs/:p/debug
+  [terminal,hub,cloud] components/ScriptImportModal.vue:141  POST /api/scripts/import-table:p
+  [terminal,hub,cloud] pages/ScriptsPage.vue:600  POST /api/scripts/:p/move
+  [terminal] pages/ScriptsPage.vue:678  POST /api/scripts/:p/enable
+  [hub,cloud] pages/ScriptsPage.vue:1093  GET /api/test-runs/debug-active
+  [hub,cloud] pages/ScriptsPage.vue:1122  POST /api/test-runs/:p/debug
+  [hub,cloud] pages/ScriptsPage.vue:1124  GET /api/test-runs/:p
+  [terminal] pages/FlashPage.vue:1038  DELETE /api/flash-records:p
+  [hub] hub/stores/console.ts:53  GET /api/hub/sites
+  [hub,cloud] hub/pages/CameraStatsPage.vue:41  GET /api/hub/stats/camera
+  [cloud] hub/pages/FirmwarePage.vue:34  GET /api/firmware
+  [cloud] hub/pages/FirmwarePage.vue:75  GET /api/firmware/components
+  [cloud] hub/pages/FirmwarePage.vue:200  POST /api/firmware/:p/verify
+  [cloud] hub/pages/FirmwarePage.vue:211  POST /api/firmware/:p/activate
+  [cloud] hub/pages/FirmwarePage.vue:234  DELETE /api/firmware/:p
+  [cloud] hub/pages/FirmwarePage.vue:274  POST /api/firmware/components
+  [cloud] hub/pages/FirmwarePage.vue:301  PUT /api/firmware/components/:p
+  [cloud] hub/pages/FirmwarePage.vue:331  DELETE /api/firmware/components/:p
+  [cloud] hub/pages/DevicesPage.vue:58  GET /api/hub/devices
+  [cloud] hub/pages/DevicesPage.vue:78  GET /api/hub/enrollment
+  [cloud] hub/pages/DevicesPage.vue:88  PUT /api/hub/enrollment
+  [cloud] hub/pages/DevicesPage.vue:144  POST /api/hub/enrollment
+  [cloud] hub/pages/DevicesPage.vue:164  POST /api/hub/enrollment/codes
+  [cloud] hub/pages/DevicesPage.vue:191  DELETE /api/hub/enrollment/codes/:p
+  [cloud] hub/pages/DevicesPage.vue:225  POST /api/hub/devices
+  [cloud] hub/pages/DevicesPage.vue:249  POST /api/hub/devices/:p/token
+  [cloud] hub/pages/DevicesPage.vue:262  PUT /api/hub/devices/:p/enabled
+  [hub] hub/pages/SitesPage.vue:45  GET /api/hub/sites
+  [hub] hub/pages/SitesPage.vue:60  POST /api/hub/sites
+  [hub] hub/pages/SitesPage.vue:84  POST /api/hub/sites/:p/token
+  [hub] hub/pages/SitesPage.vue:96  PUT /api/hub/sites/:p/enabled
+  [hub] hub/pages/SitesPage.vue:114  PUT /api/hub/sites/:p
+  [cloud] hub/pages/UplinkPage.vue:24  GET /api/hub/uplink
+  [cloud] hub/pages/UplinkPage.vue:31  GET /api/hub/uplink/errors
+  [cloud] hub/pages/UplinkPage.vue:65  PUT /api/hub/uplink/config
+  [cloud] hub/pages/UplinkPage.vue:88  POST /api/hub/uplink/test
+  [cloud] hub/pages/UplinkPage.vue:101  POST /api/hub/uplink/sync
+  [cloud] hub/pages/UplinkPage.vue:119  POST /api/hub/uplink/backfill
+  [cloud] hub/pages/UplinkPage.vue:129  DELETE /api/hub/uplink/errors/:p
+  [terminal,cloud] components/TerminalAccountsPanel.vue:39  GET /api/hub/terminal-users
+  [terminal,cloud] components/TerminalAccountsPanel.vue:49  GET /api/hub/terminal-user-features
+  [terminal,cloud] components/TerminalAccountsPanel.vue:87  POST /api/hub/terminal-users
+  [terminal,cloud] components/TerminalAccountsPanel.vue:119  PUT /api/hub/terminal-users/:p/enabled
+  [terminal,cloud] components/TerminalAccountsPanel.vue:139  DELETE /api/hub/terminal-users/:p
+  [terminal,cloud] components/TerminalAccountsPanel.vue:165  PUT /api/hub/terminal-users/:p/password
+  [terminal,cloud] components/TerminalAccountsPanel.vue:191  PUT /api/hub/terminal-users/:p/features
+  [cloud] hub/pages/UpdatePage.vue:77  GET /api/hub/devices
+  [cloud] hub/pages/SystemPage.vue:79  GET /api/hub/backup
+  [cloud] hub/pages/SystemPage.vue:90  POST /api/hub/backup
+  [cloud] hub/pages/SystemPage.vue:109  DELETE /api/hub/backup/:p
+  [cloud] hub/pages/SystemPage.vue:126  POST /api/hub/maintenance/purge
+  [hub,cloud] hub/main.ts:26  GET /api/health
+
+== 前端多发的请求字段（后端模型没有）: 9
+  [terminal] components/ScriptImportModal.vue:269  GET /api/scripts/{script_id}  fe=["definition","definition"]
+  [hub] components/ScriptImportModal.vue:269  GET /api/scripts/{script_id}  fe=["definition","definition"]
+  [cloud] components/ScriptImportModal.vue:269  GET /api/scripts/{script_id}  fe=["definition","definition"]
+  [terminal] pages/ScriptsPage.vue:879  GET /api/scripts/{script_id}  fe=["definition","expected_draft_at","definition","expected_draft_at"]
+  [hub] pages/ScriptsPage.vue:879  GET /api/scripts/{script_id}  fe=["definition","expected_draft_at","definition","expected_draft_at"]
+  [cloud] pages/ScriptsPage.vue:879  GET /api/scripts/{script_id}  fe=["definition","expected_draft_at","definition","expected_draft_at"]
+  [terminal] stores/carveraConnection.ts:455  POST /api/manual/carvera/refresh  fe=[]
+  [terminal] components/DeviceFileManager.vue:259  POST /api/manual/carvera/files/upload  fe=["lastModified","name","webkitRelativePath","size","type","arrayBuffer","bytes","slice","stream","text"]
+  [hub] hub/pages/UplinkPage.vue:119  POST /api/hub/uplink/backfill  fe=["days","limit"]
+
+== 请求字段类型不匹配: 14
+  [terminal] components/DebugModal.vue:449  POST /api/test-runs/{run_id}/debug.command  fe=DebugCommand  be=string
+  [terminal] components/SignalPointTable.vue:176  POST /api/protocols/{name}/signals/test.keys  fe=string[]  be=array<string>
+  [terminal] pages/ManualPage.vue:532  POST /api/manual/carvera/frame.mode  fe=SendMode  be=string
+  [terminal] pages/FlashPage.vue:943  POST /api/flash-jobs.items  fe={ backend: string; config: Record<string, any>; firmware: string; sn: string; target: s...  be=array<FlashJobItemPayload>
+  [terminal] pages/AgingPage.vue:194  PUT /api/aging/jobs/{job_id}/channels/{channel_no}/endpoint.mode  fe=AgingChannelEndpointMode  be=string
+  [terminal] pages/UsersPage.vue:91  POST /api/auth/users.features  fe=string[]  be=array<string>|null
+  [hub] pages/UsersPage.vue:91  POST /api/auth/users.features  fe=string[]  be=array<string>|null
+  [cloud] pages/UsersPage.vue:91  POST /api/auth/users.features  fe=string[]  be=array<string>|null
+  [terminal] pages/UsersPage.vue:206  PUT /api/auth/users/{username}/features.features  fe=string[]  be=array<string>
+  [hub] pages/UsersPage.vue:206  PUT /api/auth/users/{username}/features.features  fe=string[]  be=array<string>
+  [cloud] pages/UsersPage.vue:206  PUT /api/auth/users/{username}/features.features  fe=string[]  be=array<string>
+  [hub] hub/pages/DevicesPage.vue:88  PUT /api/hub/enrollment.mode  fe=EnrollmentMode | undefined  be=string|null
+  [hub] components/TerminalAccountsPanel.vue:87  POST /api/hub/terminal-users.features  fe=string[]  be=array<string>|null
+  [hub] components/TerminalAccountsPanel.vue:191  PUT /api/hub/terminal-users/{username}/features.features  fe=string[]  be=array<string>
+
+== 前端多发的查询参数（后端未声明，被忽略）: 0
+
+== 后端可选请求字段，前端从未发送:
+  [terminal] POST /api/manual/carvera/connect  缺 timeout_ms:integer   ← stores/carveraConnection.ts:285, stores/carveraConnection.ts:318
+  [terminal] POST /api/flash-jobs  缺 station:string   ← pages/FlashPage.vue:943
+  [terminal] POST /api/mes/products  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string, enabled:boolean|null   ← pages/MesPage.vue:301
+  [terminal] POST /api/mes/stations  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string, enabled:boolean|null   ← pages/MesPage.vue:301
+  [terminal] PUT /api/mes/products/{code}  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string   ← pages/MesPage.vue:298, pages/MesPage.vue:314
+  [terminal] PUT /api/mes/stations/{code}  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string   ← pages/MesPage.vue:298, pages/MesPage.vue:314
+  [terminal] POST /api/test-runs  缺 operator:string|null   ← pages/ProductionPage.vue:439, components/DebugModal.vue:388
+  [terminal] PUT /api/hub/config  缺 enabled:boolean|null, url:string|null, station_code:string|null, interval_seconds:integer|null, timeout_seconds:integer|null, verify_tls:boolean|null, discovery:boolean|null, discovery_port:integer|null   ← pages/SyncPage.vue:187, pages/SyncPage.vue:209, pages/SyncPage.vue:230
+  [hub] POST /api/mes/products  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string, enabled:boolean|null   ← hub/pages/MasterDataPage.vue:146
+  [hub] PUT /api/mes/products/{code}  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string   ← hub/pages/MasterDataPage.vue:150, hub/pages/MasterDataPage.vue:164
+  [hub] POST /api/mes/stations  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string, enabled:boolean|null   ← hub/pages/MasterDataPage.vue:146
+  [hub] PUT /api/mes/stations/{code}  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string   ← hub/pages/MasterDataPage.vue:150, hub/pages/MasterDataPage.vue:164
+  [hub] POST /api/update/github/pull  缺 tag:string, platform:string   ← hub/pages/UpdatePage.vue:237
+  [cloud] POST /api/mes/products  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string, enabled:boolean|null   ← hub/pages/MasterDataPage.vue:146
+  [cloud] PUT /api/mes/products/{code}  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string   ← hub/pages/MasterDataPage.vue:150, hub/pages/MasterDataPage.vue:164
+  [cloud] POST /api/mes/stations  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string, enabled:boolean|null   ← hub/pages/MasterDataPage.vue:146
+  [cloud] PUT /api/mes/stations/{code}  缺 code:string, name:string, spec:string, description:string, line:string, station_type:string, product_model:string   ← hub/pages/MasterDataPage.vue:150, hub/pages/MasterDataPage.vue:164
+  [cloud] POST /api/update/github/pull  缺 tag:string, platform:string   ← hub/pages/UpdatePage.vue:237
+
+== 后端可选查询参数，前端从未使用:
+  [terminal] POST /api/manual/carvera/files/upload  timeout_ms:integer
+  [terminal] GET /api/flash-records  sn:string, ok:string, product:string, date_from:string, date_to:string, offset:integer
+  [terminal] GET /api/mes/products  include_disabled:boolean
+  [terminal] GET /api/mes/stations  include_disabled:boolean
+  [terminal] GET /api/reports  sn:string, status:string, mes_status:string, product_model:string, station:string, date_from:string, date_to:string, offset:integer
+  [terminal] GET /api/reports/export.csv  sn:string, status:string, mes_status:string, product_model:string, station:string, date_from:string, date_to:string
+  [terminal] GET /api/aging/jobs/{job_id}/channels/{channel_no}/cycles  status:any, offset:integer
+  [terminal] GET /api/audit-logs  username:string, action:string, limit:integer, offset:integer
+  [terminal] GET /api/hub/conflicts  limit:integer
+  [terminal] GET /api/hub/errors  limit:integer
+  [hub] POST /api/hub/devices/{station_code}/token  device_id:string
+  [hub] PUT /api/hub/devices/{station_code}/enabled  device_id:string
+  [hub] GET /api/hub/uplink/errors  limit:integer
+  [hub] GET /api/hub/stats/aging/metrics  channel:any, points:integer, rows:integer
+  [hub] GET /api/scripts  site:string
+  [hub] GET /api/scripts/{script_id}/export-table  site:string
+  [hub] GET /api/scripts/{script_id}  site:string
+  [hub] GET /api/scripts/{script_id}/distribution  site:string
+  [hub] GET /api/comm-items  site:string
+  [hub] GET /api/mes/products  site:string
+  [hub] GET /api/mes/stations  site:string
+  [hub] GET /api/repair-codes  site:string
+  [cloud] GET /api/hub/stats/aging/metrics  channel:any, points:integer, rows:integer
+  [cloud] GET /api/scripts  site:string
+  [cloud] GET /api/scripts/{script_id}/export-table  site:string
+  [cloud] GET /api/scripts/{script_id}  site:string
+  [cloud] GET /api/scripts/{script_id}/distribution  site:string
+  [cloud] GET /api/comm-items  site:string
+  [cloud] GET /api/mes/products  site:string
+  [cloud] GET /api/mes/stations  site:string
+  [cloud] GET /api/repair-codes  site:string
+
+== 后端有、前端无调用的操作:
+  [terminal] 13
+      POST /api/scripts
+      GET /api/scripts/import-table/template
+      POST /api/scripts/import-table
+      POST /api/firmware/upload
+      GET /api/flasher/config
+      PUT /api/flasher/config
+      DELETE /api/flash-records
+      GET /api/flash-records/export.csv
+      GET /api/flash-records/{record_id}/log
+      GET /api/reports/{report_id}/download
+      DELETE /api/reports/{report_id}/purge
+      GET /api/aging/jobs/{job_id}/export
+      GET /api/backup/{name}/download
+  [hub] 40
+      GET /api/auth/login-hints
+      GET /api/hub/reports
+      GET /api/hub/reports/{report_no}/download
+      GET /api/hub/master
+      GET /api/hub/backup/{name}/download
+      POST /api/v1/handshake
+      POST /api/v1/enroll
+      POST /api/v1/master/push
+      GET /api/v1/master/terminal-users
+      GET /api/v1/master/changes
+      POST /api/v1/uplink/master
+      POST /api/v1/ingest/run
+      POST /api/v1/ingest/report-state
+      POST /api/v1/ingest/flash
+      POST /api/v1/ingest/aging
+      POST /api/v1/ingest/scan
+      POST /api/v1/ingest/audit
+      POST /api/v1/status
+      POST /api/scripts
+      GET /api/scripts/import-table/template
+      POST /api/scripts/import-table
+      GET /api/reports/{report_no}/images/{filename}
+      GET /api/reports/{report_no}/download
+      GET /api/repairs/{repair_id}
+      GET /api/hub/audit
+      GET /api/v1/firmware/{name}/manifest
+      GET /api/v1/firmware/{name}/download
+      POST /api/v1/firmware/upload
+      POST /api/v1/firmware/activate-sha
+      DELETE /api/v1/firmware/{name}
+      POST /api/firmware/upload
+      POST /api/v1/sn-guard/check
+      POST /api/v1/sn-guard/claim
+      POST /api/v1/sn-guard/release
+      POST /api/v1/sn-guard/renew
+      GET /api/v1/update/latest
+      GET /api/v1/update/download/{package_id}
+      DELETE /api/hub/enrollment
+      POST /api/update/upload
+      GET /api/update/github/config
+  [cloud] 26
+      GET /api/auth/login-hints
+      GET /api/hub/reports
+      GET /api/hub/reports/{report_no}/download
+      GET /api/hub/master
+      POST /api/v1/handshake
+      POST /api/v1/enroll
+      POST /api/v1/master/push
+      GET /api/v1/master/terminal-users
+      GET /api/v1/master/changes
+      POST /api/v1/uplink/master
+      POST /api/v1/ingest/run
+      POST /api/v1/ingest/report-state
+      POST /api/v1/ingest/flash
+      POST /api/v1/ingest/aging
+      POST /api/v1/ingest/scan
+      POST /api/v1/ingest/audit
+      POST /api/v1/status
+      POST /api/scripts
+      GET /api/scripts/import-table/template
+      POST /api/scripts/import-table
+      GET /api/reports/{report_no}/images/{filename}
+      GET /api/reports/{report_no}/download
+      GET /api/repairs/{repair_id}
+      GET /api/hub/audit
+      POST /api/update/upload
+      GET /api/update/github/config

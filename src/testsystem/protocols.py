@@ -921,14 +921,24 @@ class ModbusProtocol(BaseProtocol):
 class BluetoothProtocol(BaseProtocol):
     """BLE GATT（bleak）：写特征值后读特征值；asyncio 协程在线程池中同步执行。"""
 
-    def _run(self, coroutine: Any) -> Any:
-        """同步执行一段 BLE 协程，并把底层异常统一包装为 ProtocolError。"""
+    def _run(self, coroutine: Any, timeout_ms: Any = None) -> Any:
+        """同步执行一段 BLE 协程，并把底层异常统一包装为 ProtocolError。
+
+        连接类错误（没扫到广播 / 扫得到但连不上 / 超时）带中文排查方向，与蓝牙配网共用同一套说法；
+        ``timeout_ms`` 是这次连接用的超时（不传取通讯项的 timeout_ms），只用于组织提示文字。
+        """
         try:
             return asyncio.run(coroutine)
         except Exception as exc:
             if isinstance(exc, ProtocolError):
                 raise
-            raise ProtocolError(f"BLE 通讯失败：{exc}") from exc
+            from .blufi import describe_ble_error
+
+            timeout = float(self.config.get("timeout_ms", 5000)) if timeout_ms is None else float(timeout_ms)
+            raise ProtocolError(
+                "BLE 通讯失败："
+                + describe_ble_error(str(self.config.get("address", "")), exc, timeout_s=timeout / 1000)
+            ) from exc
 
     async def _request(self, data: Any, encoding: str | None, read: bool, options: dict[str, Any] | None = None) -> Any:
         """建立 BLE 连接并写请求特征值；read 为真时再读响应特征值返回。"""
@@ -970,7 +980,7 @@ class BluetoothProtocol(BaseProtocol):
                 value = await client.read_gatt_char(self.config["read_characteristic"])
                 return self.decode_data(value, None, options)
 
-        return self._run(read())
+        return self._run(read(), timeout_ms=timeout_ms)
 
     def test_connection(self) -> dict[str, Any]:
         """尝试建立 BLE 连接验证设备可达。"""
@@ -1169,6 +1179,104 @@ class JLinkProtocol(BaseProtocol):
         """连接目标芯片并读取 Core ID 验证通讯。"""
         self.connect()
         return {"ok": True, "message": f"J-Link 已连接，Core ID: {self.device.core_id()}"}
+
+
+def capture_camera_snapshot(
+    params: dict[str, Any],
+    *,
+    config: dict[str, Any] | None = None,
+    is_simulator: bool | None = None,
+) -> dict[str, Any]:
+    """纯电脑侧抓一帧摄像头 JPEG 并原子保存到本机，返回路径与图片信息（不占串口/TCP 指令通道）。
+
+    与 ``CarveraProtocol._camera_snapshot`` 同一实现：既供 ``camera_snapshot`` 协议动作调用，也供
+    ``camera_view`` 确认后的自动抓帧直接调用（无需实例化/连接串口协议驱动）。只保存图片，不计算画质指标
+    （画质分析统一在 Hub 图片入库时做）。
+    """
+    import os
+    import subprocess
+
+    cfg = config or {}
+    is_sim = (str(cfg.get("transport", "simulator")) == "simulator") if is_simulator is None else bool(is_simulator)
+    host = str(params.get("host") or "192.168.4.1").strip()
+    port = int(params.get("port") or 82)
+    timeout_ms = int(params.get("timeout_ms") or 15000)
+    skip_frames = int(params.get("skip_frames", 1))
+    min_bytes = max(64, int(params.get("min_bytes") or 512))
+
+    if params.get("simulate_fail"):
+        raise ProtocolError("摄像头抓图模拟失败（simulate_fail=True）")
+    frames_seen = 0
+    if is_sim:
+        import base64
+        jpg = base64.b64decode(_SIM_CAMERA_JPEG_B64)
+        width, height = jpeg_size(jpg)
+        frames_seen = skip_frames + 1
+    else:
+        try:
+            jpg, frames_seen = fetch_camera_jpeg(
+                host, port, timeout_ms=timeout_ms, skip_frames=skip_frames, min_bytes=min_bytes,
+            )
+        except CameraWsError as exc:
+            raise ProtocolError(
+                f"摄像头图像自动抓取失败（ws://{host}:{port}/ws_video）：{exc}。"
+                "请确认电脑已连接机器 WiFi 热点，且浏览器等其它页面没有占用摄像头画面（同一时刻只服务一个观众）"
+            ) from exc
+        width, height = jpeg_size(jpg)
+
+    raw_name = str(params.get("filename") or "").strip()
+    if not raw_name:
+        sn = str(params.get("sn") or "").strip()
+        if not sn:
+            raise ProtocolError("camera_snapshot 缺少 sn 或 filename 参数，无法命名保存图片")
+        if sn.lower() in {"null", "none", "undefined"}:
+            raise ProtocolError(f"机器 SN 无效（回读/输入为 {sn}）：无法按 SN 后 7 位命名图片，请检查扫码 SN")
+        raw_name = sn[-7:]
+    safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name).strip(". ")
+    safe_stem = re.sub(r"\.(jpe?g)$", "", safe_stem, flags=re.IGNORECASE).strip(". ")
+    if not safe_stem:
+        raise ProtocolError(f"摄像头图片文件名无效：{raw_name!r}")
+
+    base_dir = Path(str(cfg.get("camera_save_root") or data_dir()))
+    raw_dir = str(params.get("save_dir") or "").strip()
+    target_dir = Path(raw_dir) if raw_dir else base_dir / "camera_images"
+    if not target_dir.is_absolute():
+        target_dir = base_dir / target_dir
+    target = (target_dir / f"{safe_stem}.jpg").resolve()
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_bytes(jpg)
+        os.replace(tmp, target)
+    except OSError as exc:
+        raise ProtocolError(f"摄像头图像保存失败（{target}）：{exc}") from None
+
+    want_open = bool(params.get("open_file", True)) and not is_sim
+    opened = False
+    if want_open:
+        try:
+            if os.name == "nt":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            opened = True
+        except Exception:
+            opened = False
+
+    message = f"摄像头图像已自动保存：{target}（{len(jpg)} 字节"
+    if width and height:
+        message += f"，{width}x{height}"
+    message += "）"
+    message += "，已自动打开图片" if opened else "，可在上述路径查看"
+    log_comm("EVT", message)
+    return {
+        "ok": True, "path": str(target), "dir": str(target.parent), "filename": target.name,
+        "bytes": len(jpg), "width": width, "height": height, "frames_seen": frames_seen,
+        "host": host, "port": port, "opened": opened, "message": message,
+    }
 
 
 class CarveraProtocol(BaseProtocol):
@@ -2532,6 +2640,67 @@ class CarveraProtocol(BaseProtocol):
             result["receiver_response"] = receiver_line
         return result
 
+    def _device_sn_value(self, timeout_ms: int) -> tuple[str, str]:
+        """发 sn-get 读取机器 NVS 内的 SN，返回 (归一化 SN, 应答原文)；sn = null 归一化为空串。"""
+        raw = str(self.request("sn-get", timeout_ms=timeout_ms)).strip()
+        pair = parse_kv_text(raw)
+        value = (pair[1] if pair and pair[0].strip().lower() == "sn" else raw).strip()
+        if value.lower() == "null":
+            return "", raw
+        return value, raw
+
+    def _write_sn(self, params: dict[str, Any]) -> dict[str, Any]:
+        """写入并回读校验机器出厂 SN（ESP32 NVS factory:machine_sn，sn-get / sn-set）。
+
+        固件规则（A1S 固件二进制核实）：
+        - sn-get 回 ``sn = <值>``（未写入回 ``sn = null``）；sn-set <SN> 成功回 ``Success:sn = <SN>``。
+        - SN 长度须 1~32 且为非空白可打印 ASCII（0x21~0x7E；固件按空白分词，含空格会被截断）。
+        - NVS 中一旦已有非空 machine_sn，sn-set 一律回 ``The value of sn cannot be changed``（不可覆盖）。
+        本操作幂等：空机先 sn-set 再独立 sn-get 回读；已等于目标值直接通过不再写；已存其它值判失败不覆盖。
+        """
+        timeout_ms = int(params.get("timeout_ms", 15000) or 15000)
+        target = str(params.get("sn") or "").strip()
+        result: dict[str, Any] = {
+            "ok": False, "expected": target, "before": "", "after": "",
+            "wrote": False, "write_response": "", "summary": "",
+        }
+        if not target or not 1 <= len(target) <= 32 or any(not 0x21 <= ord(ch) <= 0x7E for ch in target):
+            result["summary"] = (
+                f"目标 SN「{target or '空'}」不符合机器 SN 格式要求：须为 1~32 位非空格可打印 ASCII 字符"
+                "（字母/数字/常用符号，不含中文与空格）"
+            )
+            return result
+
+        before, _ = self._device_sn_value(timeout_ms)
+        result["before"] = before
+        if before == target:
+            result.update({
+                "ok": True, "after": before,
+                "summary": f"机器内 SN 已是目标值且回读一致（复测免重写）：{before}",
+            })
+            return result
+        if before:
+            result.update({
+                "after": before,
+                "summary": (
+                    f"机器内已存有其它 SN（{before}），与本次扫码 SN（{target}）不一致；"
+                    "固件 SN 写入后不可更改，拒绝覆盖。请核对是否连错机器或机身标签贴错"
+                ),
+            })
+            return result
+
+        resp = str(self.request(f"sn-set {target}", timeout_ms=timeout_ms)).strip()
+        after, _ = self._device_sn_value(timeout_ms)
+        result.update({"wrote": True, "write_response": resp, "after": after})
+        result["ok"] = after == target
+        if result["ok"]:
+            result["summary"] = f"SN 首次写入成功并回读一致：目标 {target}，sn-set 应答「{resp}」，sn-get 回读 {after}"
+        else:
+            result["summary"] = (
+                f"SN 写入后回读不一致：目标 {target}，sn-set 应答「{resp}」，实际回读「{after or '空'}」"
+            )
+        return result
+
     def _set_machine_name(self, params: dict[str, Any]) -> dict[str, Any]:
         """按产线规则计算/写入机器名：ATC = Makera-A1SATC-<SN末7位>，QTC = Makera-A1SQTC-<SN末7位>。
 
@@ -3359,6 +3528,8 @@ class CarveraProtocol(BaseProtocol):
             return self._probe_charge_test(params)
         if operation == "set_machine_name":
             return self._set_machine_name(params)
+        if operation == "write_sn":
+            return self._write_sn(params)
         if operation == "vcal_wait":
             return self._vcal_wait(params)
         if operation == "wait_for":
@@ -3413,89 +3584,7 @@ class CarveraProtocol(BaseProtocol):
         （相对 save_dir 按数据目录解析）。保存后用系统默认看图软件打开（仿真模式不弹窗），
         抓完立即断开摄像头 WebSocket，不抢占后续实时画面。
         """
-        import os
-        import subprocess
-
-        is_sim = str(self.config.get("transport", "simulator")) == "simulator"
-        host = str(params.get("host") or "192.168.4.1").strip()
-        port = int(params.get("port") or 82)
-        timeout_ms = int(params.get("timeout_ms") or 15000)
-        skip_frames = int(params.get("skip_frames", 1))
-        min_bytes = max(64, int(params.get("min_bytes") or 512))
-
-        if params.get("simulate_fail"):
-            raise ProtocolError("摄像头抓图模拟失败（simulate_fail=True）")
-        frames_seen = 0
-        if is_sim:
-            import base64
-            jpg = base64.b64decode(_SIM_CAMERA_JPEG_B64)
-            width, height = jpeg_size(jpg)
-            frames_seen = skip_frames + 1
-        else:
-            try:
-                jpg, frames_seen = fetch_camera_jpeg(
-                    host, port, timeout_ms=timeout_ms, skip_frames=skip_frames, min_bytes=min_bytes,
-                )
-            except CameraWsError as exc:
-                raise ProtocolError(
-                    f"摄像头图像自动抓取失败（ws://{host}:{port}/ws_video）：{exc}。"
-                    "请确认电脑已连接机器 WiFi 热点，且浏览器等其它页面没有占用摄像头画面（同一时刻只服务一个观众）"
-                ) from exc
-            width, height = jpeg_size(jpg)
-
-        raw_name = str(params.get("filename") or "").strip()
-        if not raw_name:
-            sn = str(params.get("sn") or "").strip()
-            if not sn:
-                raise ProtocolError("camera_snapshot 缺少 sn 或 filename 参数，无法命名保存图片")
-            if sn.lower() in {"null", "none", "undefined"}:
-                raise ProtocolError(f"机器 SN 无效（回读/输入为 {sn}）：无法按 SN 后 7 位命名图片，请检查扫码 SN")
-            raw_name = sn[-7:]
-        safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name).strip(". ")
-        safe_stem = re.sub(r"\.(jpe?g)$", "", safe_stem, flags=re.IGNORECASE).strip(". ")
-        if not safe_stem:
-            raise ProtocolError(f"摄像头图片文件名无效：{raw_name!r}")
-
-        base_dir = Path(str(self.config.get("camera_save_root") or data_dir()))
-        raw_dir = str(params.get("save_dir") or "").strip()
-        target_dir = Path(raw_dir) if raw_dir else base_dir / "camera_images"
-        if not target_dir.is_absolute():
-            target_dir = base_dir / target_dir
-        target = (target_dir / f"{safe_stem}.jpg").resolve()
-
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(target.name + ".tmp")
-            tmp.write_bytes(jpg)
-            os.replace(tmp, target)
-        except OSError as exc:
-            raise ProtocolError(f"摄像头图像保存失败（{target}）：{exc}") from None
-
-        want_open = bool(params.get("open_file", True)) and not is_sim
-        opened = False
-        if want_open:
-            try:
-                if os.name == "nt":
-                    os.startfile(str(target))  # type: ignore[attr-defined]
-                elif sys.platform == "darwin":
-                    subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                else:
-                    subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                opened = True
-            except Exception:
-                opened = False
-
-        message = f"摄像头图像已自动保存：{target}（{len(jpg)} 字节"
-        if width and height:
-            message += f"，{width}x{height}"
-        message += "）"
-        message += "，已自动打开图片" if opened else "，可在上述路径查看"
-        log_comm("EVT", message)
-        return {
-            "ok": True, "path": str(target), "dir": str(target.parent), "filename": target.name,
-            "bytes": len(jpg), "width": width, "height": height, "frames_seen": frames_seen,
-            "host": host, "port": port, "opened": opened, "message": message,
-        }
+        return capture_camera_snapshot(params, config=self.config)
 
     def _raw_frame(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
         """按固件收包格式解析用户输入的完整帧并原样下发，收集应答帧。

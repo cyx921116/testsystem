@@ -1,0 +1,159 @@
+{
+ "/stats/aging": {
+  "info": "{\"hash\":\"#/stats/aging\",\"len\":635,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 老化统计 老化台数、轮次通过率、失败原因与监控变量\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/flash": {
+  "info": "{\"hash\":\"#/stats/flash\",\"len\":654,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 烧录统计 烧录记录与烧录台任务的成功率、耗时与失败\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/items": {
+  "info": "{\"hash\":\"#/stats/items\",\"len\":462,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 测试项分析 每个测试项的通过率、耗时、重试率与 S\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/stations": {
+  "info": "{\"hash\":\"#/stats/stations\",\"len\":553,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 工站效率 在线、利用率、各状态时长、测试量与节拍 \"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/stats/audit": {
+  "info": "{\"hash\":\"#/stats/audit\",\"len\":796,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 操作日志 终端与控制台上的操作：谁、在哪台、做了什\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/trace": {
+  "info": "{\"hash\":\"#/trace\",\"len\":274,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 SN 追溯 一颗 SN 的扫码、测试、烧录、老化、\"}",
+  "apiCalls": 4,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/flows": {
+  "info": "{\"hash\":\"#/flows\",\"len\":547,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 流程编排 编辑测试流程，发布后几秒内下发到全部终端\"}",
+  "apiCalls": 10,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/master": {
+  "info": "{\"hash\":\"#/master\",\"len\":283,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 产品与工站 维护产品型号与工站主数据，保存即下发 \"}",
+  "apiCalls": 6,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/comm-items": {
+  "info": "{\"hash\":\"#/comm-items\",\"len\":695,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 通讯项目录 登记流程引用的通讯项（名字 / 协议 \"}",
+  "apiCalls": 5,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/firmware": {
+  "info": "{\"hash\":\"#/firmware\",\"len\":661,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 固件仓库 上传固件并释放到全部终端，查看校验和与引\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/repairs": {
+  "info": "{\"hash\":\"#/repairs\",\"len\":469,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 维修登记 登记不良、原因、措施与维修结果，维护不良\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/reports": {
+  "info": "{\"hash\":\"#/reports\",\"len\":336,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 测试报告 全部终端上传的测试报告：筛选、详情、回收\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/terminals": {
+  "info": "{\"hash\":\"#/\",\"len\":1238,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状\"}",
+  "apiCalls": 9,
+  "bad": [
+   "GET /api/hub/live -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/uplink": {
+  "info": "{\"hash\":\"#/\",\"len\":1238,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状\"}",
+  "apiCalls": 9,
+  "bad": [
+   "GET /api/hub/live -> null"
+  ],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/users": {
+  "info": "{\"hash\":\"#/\",\"len\":1238,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状\"}",
+  "apiCalls": 8,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/update": {
+  "info": "{\"hash\":\"#/\",\"len\":1238,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状\"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/system": {
+  "info": "{\"hash\":\"#/\",\"len\":1238,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT TEST DATA CLOUD 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 固件仓库 维修登记 测试报告 巡 巡检工程师 工程师 · ui_engineer 密码 退出 生产看板 良率、一次通过率、产能、维修与工站实时状\"}",
+  "apiCalls": 9,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ }
+}
