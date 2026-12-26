@@ -323,8 +323,9 @@ def test_full_run_archives_pass_and_fail(db, monkeypatch):
         }],
     }
     pass_run = _start_run(client, pass_def, "MKS-PASS-001")
-    fail_run = _start_run(client, fail_def, "MKS-FAIL-001")
     assert _await_run(client, pass_run)["status"] == "PASS"
+    # 一个工位同一时刻只接一场正式运行：等第一场结束再开第二场（慢机上连开两场，第二次扫码会被判「工位正在测试」）
+    fail_run = _start_run(client, fail_def, "MKS-FAIL-001")
     assert _await_run(client, fail_run)["status"] == "FAIL"
     data_dir = Path(db.path).parent
     pass_file = _await_file(data_dir / "reports" / "PASS", "MAKERA_A1S_MKS-PASS-001_*.pdf")
