@@ -28,6 +28,9 @@ import testsystem.updater as updater
 from testsystem.database import Database
 from testsystem.version import APP_VERSION
 
+#: 真实的 subprocess.Popen（_arm_install 会把全局 subprocess.Popen 换成记录器，bash -n 校验要用真的）
+_REAL_POPEN = subprocess.Popen
+
 #: 假包用的“比当前版本新”的版本号：这些用例断言的是「有更新可用」，跟随实际版本走，不要硬编码
 NEWER = ".".join([*APP_VERSION.split(".")[:-1], str(int(APP_VERSION.split(".")[-1]) + 1)])
 
@@ -592,9 +595,12 @@ def _assert_posix_script(text: str, *, preserve: bool, unit: str, candidate: str
     for reason in _RESTART_REASONS:
         assert re.search(rf"fail {reason}(?:\n\s*|; )start_program", text), reason
     if script_path is not None and shutil.which("bash"):
-        # 语法校验：f-string 里的花括号转义、续行符写错都在这里现形
-        checked = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True)
-        assert checked.returncode == 0, checked.stderr
+        # 语法校验：f-string 里的花括号转义、续行符写错都在这里现形。
+        # 注意 _arm_install 把 subprocess.Popen 换成了记录器（updater.subprocess 就是全局 subprocess 模块），
+        # subprocess.run 会撞上它报 NoneType 不能做上下文管理器；这里用导入时保存的真实 Popen 跑 bash
+        proc = _REAL_POPEN(["bash", "-n", str(script_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _, stderr = proc.communicate()
+        assert proc.returncode == 0, stderr
 
 
 def test_install_generates_script_and_requests_shutdown(env, monkeypatch):
