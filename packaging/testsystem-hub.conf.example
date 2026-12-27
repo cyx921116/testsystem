@@ -1,8 +1,10 @@
 # Pilot 主数据服务端（Hub）运行配置（示例）。
 #
-# 用法：复制一份，改名为 testsystem-hub.conf，放在程序（testsystem / testsystem.exe）同一个目录；
+# 用法：复制一份，改名为 testsystem-hub.conf，放在发布包目录下（与 testsystem 文件夹并列，和「启动主服务端.bat」
+# 同一层）；没有这个文件时按默认值运行（端口 8100、数据目录 hub-data）。
 # 然后用 `testsystem --hub` 启动。改完重启服务生效。
 # 优先级：命令行 > 环境变量（TESTSYSTEM_HOST / TESTSYSTEM_PORT / TESTSYSTEM_DATA_DIR …）> 本文件 > 默认值。
+# 配置文件和数据目录都在程序目录外面：在线升级只换 testsystem 文件夹，不会碰到它们。
 
 [server]
 # 0.0.0.0 = 局域网里的测试终端和异地同事都能访问；只想本机访问时用 127.0.0.1
@@ -15,8 +17,8 @@ port = 8100
 # ssl_keyfile = "/etc/ssl/pilot/privkey.pem"
 
 [paths]
-# Hub 数据库、报告制品、日志都在这里。相对路径按本配置文件所在目录算。
-# 云服务器建议改成绝对路径，如 "/var/lib/testsystem-hub"。
+# Hub 数据库、报告制品、日志都在这里。相对路径按本配置文件所在目录算：保持 "hub-data" 就是发布包目录下的
+# hub-data\（与 testsystem 文件夹并列）。云服务器建议改成绝对路径，如 "/var/lib/testsystem-hub"。
 data_dir = "hub-data"
 
 [security]

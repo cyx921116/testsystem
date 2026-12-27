@@ -6,8 +6,8 @@
 仿固件下发）；hub / 云端自己也从这份清单里挑比自己新的包自更新（``POST /api/update/install-self``）。
 
 特意不走主数据变更流：更新包动辄几百 MB，没必要让它跟着中继到云端，终端按自己的节奏轮询。
-GitHub 拉取用于有外网的主服务端 / 云端：私仓资产要先取 302 的签名地址再不带凭据下载（与发版脚本
-``packaging/inject_release.py`` 同一套路），下载支持断点续传——直连 GitHub 的网络每几 MB 可能掐一次连接。
+GitHub 拉取用于有外网的主服务端 / 云端：私仓资产要先取 302 的签名地址再不带凭据下载，下载支持断点续传——
+直连 GitHub 的网络每几 MB 可能掐一次连接。发布包里只有程序、不带数据，所以拉下来的包直接就能装。
 """
 from __future__ import annotations
 
@@ -16,13 +16,11 @@ import logging
 import os
 import re
 import shutil
-import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
-import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -91,21 +89,29 @@ def _entry(row: Any) -> dict[str, Any]:
 
 
 def _verify_archive_root(path: Path, parsed: dict[str, str]) -> None:
-    """压缩包里确实有以 ``testsystem-<版本>-<平台>/`` 开头的条目（防止拿错文件冒充更新包）。"""
-    release_root = f"testsystem-{parsed['version']}-{parsed['platform']}"
+    """压缩包里确实有以 ``testsystem-<版本>-<平台>/`` 开头的条目（防止拿错文件冒充更新包）。
+
+    校验逻辑与终端的本地上传共用 updater 里的同一份；这里只把业务错误转成接口错误。
+    """
     try:
-        if parsed["suffix"] == "zip":
-            with zipfile.ZipFile(path) as bundle:
-                names = [info.filename.replace("\\", "/") for info in bundle.infolist() if not info.is_dir()]
-        else:
-            with tarfile.open(path, "r:*") as bundle:
-                names = [member.name.replace("\\", "/") for member in bundle if member.isreg()]
-    except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
-        raise HTTPException(422, f"更新包打不开（{parsed['suffix']} 格式无效）：{exc}") from exc
-    if not any(name.startswith(f"{release_root}/") for name in names):
-        raise HTTPException(
-            422, f"压缩包里没有 {release_root}/ 开头的内容，不像本项目的发布包（文件名与内容要一致）"
-        )
+        updater.verify_archive(path, parsed)
+    except updater.UpdateError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def sweep_missing_packages(db: Any, store: FirmwareStore) -> list[str]:
+    """清单里文件已经不在仓库的更新包直接撤销（恢复旧备份后常见：库回到了快照，包文件没回来）。
+
+    留着清单的话终端会去下载一个 410，怎么重试都没用。返回被撤销的平台。
+    """
+    removed: list[str] = []
+    for row in db.all("SELECT platform, sha256 FROM update_packages"):
+        if not store.has(str(row["sha256"])):
+            db.execute("DELETE FROM update_packages WHERE platform = ?", (row["platform"],))
+            removed.append(str(row["platform"]))
+    if removed:
+        logger.warning("更新包文件不在仓库里，已撤销这些平台的发布（要分发请在控制台重新上传）：%s", "、".join(removed))
+    return removed
 
 
 def _replace_package(db: Any, store: FirmwareStore, parsed: dict[str, str], sha256: str, size: int,
@@ -129,7 +135,7 @@ def _replace_package(db: Any, store: FirmwareStore, parsed: dict[str, str], sha2
     return _entry(row)
 
 
-# ---------- GitHub Releases 拉取（与 packaging/inject_release.py 同一套路） ----------
+# ---------- GitHub Releases 拉取（先取 302 签名地址，再断点续传） ----------
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -318,6 +324,10 @@ def create_update_console_router(ctx: HubContext) -> APIRouter:
             "packages": packages,
             "installable": installable,
             "github": {"repo": github["repo"], "proxy": github["proxy"], "has_token": bool(github["token"])},
+            # 安装前会先在这里留一份数据快照；更新留下的旧程序目录列出来提醒清理
+            "data_dir": str(updater.config.data_dir()),
+            "leftovers": updater.leftover_dirs(),
+            "last_install": updater.load_last_install(),
         }
 
     @router.post("/upload", status_code=201)
@@ -328,8 +338,9 @@ def create_update_console_router(ctx: HubContext) -> APIRouter:
     ) -> dict[str, Any]:
         """上传并发布更新包：请求体是包的原始字节，元信息走查询参数（与固件上传同形）。
 
-        文件边收边落到仓库的临时文件（不整包读进内存），收完算哈希、按内容归档，并校验压缩包
-        里的目录名与文件名一致；同一平台重新上传 = 发布新版本，旧包随之替换，各终端下次检查时更新。
+        文件边收边落到仓库的临时文件（不整包读进内存，与终端本地上传共用同一套接收代码），收完算哈希、
+        按内容归档，并校验压缩包里的目录名与文件名一致；同一平台重新上传 = 发布新版本，旧包随之替换，
+        各终端下次检查时更新。
         """
         filename = str(name).replace("\\", "/").rsplit("/", 1)[-1].strip()
         parsed = valid_package_name(filename)
@@ -340,19 +351,13 @@ def create_update_console_router(ctx: HubContext) -> APIRouter:
         db = own_db()
         store.root.mkdir(parents=True, exist_ok=True)
         staging = store.root / f".staging-{os.getpid()}-{uuid.uuid4().hex}.tmp"
-        size = 0
         try:
-            with open(staging, "wb") as handle:
-                async for chunk in request.stream():
-                    size += len(chunk)
-                    if size > MAX_PACKAGE_BYTES:
-                        raise HTTPException(422, f"更新包超过 {MAX_PACKAGE_BYTES // (1024 * 1024)} MB 上限")
-                    await run_in_threadpool(handle.write, chunk)
-            if size == 0:
-                raise HTTPException(422, "更新包内容是空的")
+            await updater.receive_upload(request.stream(), store.root, staging.name)
             _verify_archive_root(staging, parsed)
-            with open(staging, "rb") as handle:
+            with staging.open("rb") as handle:
                 sha256, stored = await run_in_threadpool(store.save_stream, handle)
+        except updater.UpdateError as exc:
+            raise HTTPException(422, str(exc)) from exc
         finally:
             staging.unlink(missing_ok=True)
         entry = _replace_package(db, store, parsed, sha256, stored, notes.strip(),
@@ -361,6 +366,19 @@ def create_update_console_router(ctx: HubContext) -> APIRouter:
             "message": f"更新包 {filename}（v{entry['version']}）已发布，各终端下次检查更新时会自动下载",
             "package": entry,
         }
+
+    @router.delete("/leftovers")
+    def discard_leftover_dir(path: str = Query(min_length=1, max_length=1000)) -> dict[str, Any]:
+        """删除一个更新留下的目录（仅管理员）：``path`` 要与总览列出的残留目录一致。
+
+        只删不带现网数据的两类——上一版程序目录（.old）与启动失败已回滚的那一版（.failed-*）；
+        含数据或配置的旧目录（.old-kept-*）不在这里删，要人核对过数据再手工删。
+        （要放在 ``/{platform}`` 前面：否则 ``leftovers`` 会被当成平台名。）
+        """
+        try:
+            return updater.discard_leftover(path)
+        except updater.UpdateError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @router.delete("/{platform}")
     def delete_package(platform: str, request: Request) -> dict[str, Any]:
@@ -450,7 +468,10 @@ def create_update_console_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/install-self")
     def install_self(request: Request) -> dict[str, Any]:
-        """用本平台已发布的更新包安装本机（hub / 云端自更新）：与终端相同的换目录重启流程。"""
+        """用本平台已发布的更新包安装本机（hub / 云端自更新）：与终端相同的换目录重启流程。
+
+        安装前会先留一份数据快照（hub.db + 数据目录下的全部现网数据，见 backup.py）；备份不了就不装。
+        """
         platform = updater.platform_tag()
         row = live_row(platform)
         if not updater.is_newer_version(str(row["version"]), APP_VERSION):
@@ -463,8 +484,11 @@ def create_update_console_router(ctx: HubContext) -> APIRouter:
             staged = updater.stage_package(archive)
         except updater.UpdateError as exc:
             raise HTTPException(409, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(409, f"读取更新包失败：{exc}") from exc
         try:
-            return updater.install_update(staged)
+            # 云端没有备份管理器（多站点各自一个库），快照只在 hub 上留
+            return updater.install_update(staged, backups=getattr(ctx, "backups", None))
         except updater.UpdateError as exc:
             raise HTTPException(409, str(exc)) from exc
 

@@ -41,6 +41,28 @@ export function displayValue(value: unknown): string {
   return String(value);
 }
 
+/** 测试项里一个长操作的进度：标签（烧录 / 机器升级…）、百分比、阶段说明。 */
+export interface StepProgress {
+  label: string;
+  percent: number;
+  detail: string;
+}
+
+const STEP_PROGRESS_PATTERN = /^(\S+?) (\d{1,3})%：([\s\S]*)$/;
+
+/**
+ * 解析测试项 message 里的进度前缀「<标签> 45%：<阶段>」。
+ * 执行器把烧录、机器固件升级、SD 卡上传的进度写进正在执行的测试项 message，生产页据此画进度条；
+ * 不是这个格式（测试通过 / 失败原因等）返回 null。
+ */
+export function parseStepProgress(message: unknown): StepProgress | null {
+  const match = String(message ?? "").match(STEP_PROGRESS_PATTERN);
+  if (!match) return null;
+  const percent = Number(match[2]);
+  if (percent > 100) return null;
+  return { label: match[1], percent, detail: match[3] };
+}
+
 /** MES 上传状态 → 中文文案。 */
 export function mesStatusText(status: string | undefined): string {
   return ({ PENDING: "待上传", UPLOADING: "上传中", SUCCESS: "上传成功", FAILED: "上传失败" } as Record<string, string>)[status || ""] || "未生成";

@@ -31,6 +31,8 @@ const d = computed(() => data.value);
 const master = computed(() => d.value?.master);
 const reports = computed(() => d.value?.reports);
 const siteName = (code: string) => (code ? hubConsole.sites.find((item) => item.code === code)?.name || code : "（本厂）");
+/** 批次号入库时带「设备ID:」前缀（同工站多台终端各自的批次互不覆盖），页面上只显示批次本身，悬停看完整值 */
+const shortBatch = (batchId: string) => (batchId.includes(":") ? batchId.slice(batchId.indexOf(":") + 1) : batchId);
 
 // ---------- 看板设置（厂内主服务端） ----------
 
@@ -229,7 +231,7 @@ async function runPurge() {
                   <td class="mono">{{ item.station_code || "—" }}</td>
                   <td><span class="badge" :class="item.kind === 'run' ? 'badge-running' : 'badge-pending'">{{ KIND_LABEL[item.kind] || item.kind }}</span></td>
                   <td class="num">{{ fmtInt(item.event_count) }}</td>
-                  <td class="mono clipped" :title="item.batch_id">{{ item.batch_id }}</td>
+                  <td class="mono clipped" :title="item.batch_id">{{ shortBatch(item.batch_id) }}</td>
                 </tr>
               </tbody>
             </table>

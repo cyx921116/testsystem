@@ -6,6 +6,7 @@ G/M 代码等终帧 ok、error/ALARM 应答报错、目录项合帧与 0x01、�
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import socket
 import threading
@@ -29,6 +30,7 @@ from testsystem.carvera import (
     PTYPE_NORMAL_INFO,
     PTYPE_STATUS_RES,
     CarveraDeviceSim,
+    CarveraFrame,
     FrameParser,
     pack_frame,
     parse_config_get,
@@ -560,11 +562,13 @@ def test_upload_answers_device_re_requests(tmp_path: Path) -> None:
         _frame(PTYPE_FILE_VIEW, b"ok\r\n"),                      # 再 request File view
         _frame(PTYPE_FILE_DATA, (1).to_bytes(4, "big")),         # 设备请求第 1 帧
         _frame(PTYPE_FILE_DATA, (1).to_bytes(4, "big")),         # 没收到，再要一次第 1 帧
-        _frame(PTYPE_FILE_END, b"ok\r\n"),
+        # 0xB4 之后紧跟异步的 upload success 行（fclose 落盘后才打印）
+        _frame(PTYPE_FILE_END, b"ok\r\n") + _frame(PTYPE_NORMAL_INFO, b"Info: upload success: /sd/gcodes/u.nc.\r\n"),
     ])
     protocol.TRANSFER_START_DELAY_S = 0.0
     uploaded = protocol.execute("upload_file", {"local_path": str(local), "path": "/sd/gcodes/u.nc", "timeout_ms": 300})
     assert uploaded["frames"] == 1
+    assert uploaded["finalized"] is True
     frames = _decode(io.sent)
     assert [kind for kind, _ in frames] == [
         PTYPE_CTRL_SINGLE, PTYPE_FILE_START, PTYPE_FILE_MD5, PTYPE_FILE_VIEW,
@@ -572,6 +576,57 @@ def test_upload_answers_device_re_requests(tmp_path: Path) -> None:
     ]
     assert [payload for kind, payload in frames if kind == PTYPE_FILE_DATA] == [(1).to_bytes(4, "big") + b"G21\n"] * 2
     protocol.close()
+
+
+def _sim_ls_names(sim: CarveraDeviceSim, path: str = "/sd/gcodes") -> list[str]:
+    """直接驱动仿真器列目录，返回名称列表。"""
+    frames = sim.handle(CarveraFrame(PTYPE_CTRL_MULTI, f"ls -s {path}".encode()))
+    lines = [line for frame in frames if frame.type == PTYPE_LOAD_INFO
+             for line in frame.text.splitlines() if line.strip()]
+    return [str(parse_list_entry(line)["name"]) for line in lines]
+
+
+def test_simulator_upload_finalizes_after_end_like_firmware() -> None:
+    """仿真上传收尾与固件 upload_success 同序（Player.cpp）：先回 0xB4 → fclose 落盘要 upload_finalize_delay_s 秒，
+    这段窗口里 ls 看不到新文件 → 落盘后才推 Info: upload success。"""
+    sim = CarveraDeviceSim({"upload_finalize_delay_s": 0.08})
+    payload = b"G21\n"
+    assert sim.handle(CarveraFrame(PTYPE_FILE_START, b"upload /sd/gcodes/slow.nc")) == []
+    md5 = hashlib.md5(payload).hexdigest().encode()  # noqa: S324 - 协议约定就是 MD5，不是加密用途
+    assert [frame.type for frame in sim.handle(CarveraFrame(PTYPE_FILE_MD5, md5))] == [PTYPE_FILE_VIEW]
+    view = (1).to_bytes(4, "big") + (8192).to_bytes(2, "big")
+    assert [frame.type for frame in sim.handle(CarveraFrame(PTYPE_FILE_VIEW, view))] == [PTYPE_FILE_DATA]
+    # 最后一帧：只回 0xB4，没有成功行
+    assert [frame.type for frame in sim.handle(CarveraFrame(PTYPE_FILE_DATA, (1).to_bytes(4, "big") + payload))] == [PTYPE_FILE_END]
+    assert "slow.nc" not in _sim_ls_names(sim)  # 0xB4 已回，文件还没落盘
+    assert sim.take_due_frames() == []
+    time.sleep(0.1)
+    due = sim.take_due_frames()
+    assert [frame.type for frame in due] == [PTYPE_NORMAL_INFO] and "upload success" in due[0].text
+    assert "slow.nc" in _sim_ls_names(sim)
+
+
+def test_upload_waits_for_device_finalize_before_listing(device: CarveraProtocol, tmp_path: Path) -> None:
+    """设备落盘慢（大文件刷 FAT/目录项要几百毫秒）：upload_file 要等到设备的 upload success 再返回，
+    紧接着 list_files 就能看到文件——手动页上传后校验曾把这种慢落盘误报成「目录里未找到该文件」；
+    同名覆盖同理，返回时目录里已是新内容的大小。"""
+    device.connect()
+    sim: CarveraDeviceSim = device._io.device
+    sim.upload_finalize_delay_s = 0.6
+    local = tmp_path / "big.nc"
+    local.write_bytes(b"G21\n" * 6000)
+    device.TRANSFER_START_DELAY_S = 0.0
+    started = time.monotonic()
+    uploaded = device.execute("upload_file", {"local_path": str(local), "path": "/sd/gcodes/big.nc", "timeout_ms": 2000})
+    assert uploaded["finalized"] is True
+    assert time.monotonic() - started >= 0.6
+    sizes = {entry["name"]: entry["size"] for entry in device.execute("list_files", {"path": "/sd/gcodes", "detailed": True})}
+    assert sizes.get("big.nc") == 24000
+    local.write_bytes(b"G90\n" * 10)
+    again = device.execute("upload_file", {"local_path": str(local), "path": "/sd/gcodes/big.nc", "timeout_ms": 2000})
+    assert again["finalized"] is True
+    sizes = {entry["name"]: entry["size"] for entry in device.execute("list_files", {"path": "/sd/gcodes", "detailed": True})}
+    assert sizes.get("big.nc") == 40
 
 
 def test_upload_falls_back_to_a2_text_when_b0_start_times_out(tmp_path: Path) -> None:
@@ -583,7 +638,7 @@ def test_upload_falls_back_to_a2_text_when_b0_start_times_out(tmp_path: Path) ->
         b"", b"",                                               # 0xB0 启动帧后首份 MD5 与设备索要均无 0xB2（脚本按写弹出，超时后剩余脚本留给 0xA2 阶段）
         _frame(PTYPE_FILE_VIEW, b"ok\r\n"),                     # 0xA2 upload 后（经一次 write 弹出）收到设备 0xB2
         _frame(PTYPE_FILE_DATA, (1).to_bytes(4, "big")),
-        _frame(PTYPE_FILE_END, b"ok\r\n"),
+        _frame(PTYPE_FILE_END, b"ok\r\n") + _frame(PTYPE_NORMAL_INFO, b"Info: upload success: /sd/gcodes/u.nc.\r\n"),
     ])
     protocol.TRANSFER_START_DELAY_S = 0.0
     protocol.TRANSFER_ABORT_SETTLE_S = 0.0

@@ -20,7 +20,7 @@ import MachineStatusCard from "../components/MachineStatusCard.vue";
 const CncModel = defineAsyncComponent(() => import("../components/CncModel3D.vue"));
 import {
   baudrate, baudrates, bootstrap, canConnect, connect, connectSimulator, connection, connectionLabel, connected, connecting,
-  connError, currentOp, currentOpElapsedMs, detectedPort, deviceInfo, diag, devices, disconnect, displayModel, executeOp, heartbeat,
+  connError, currentOp, currentOpElapsedMs, currentOpProgress, detectedPort, deviceInfo, diag, devices, disconnect, displayModel, executeOp, heartbeat,
   loadPorts, machineConfig, portLabel, portMissing, ports, portsLoading, portsMessage, productOptions, refreshAll, refreshState,
   saveSettings, scanDevices, scanMessage, scanning, selectedPort, selectedProduct, sessionBusy, status, statusError,
   transport, transports, usbDevices, wifiHost, wifiPort,
@@ -87,6 +87,8 @@ const dotLeft = computed(() => pct(mpos.value[0], TRAVEL.value.x));
 const dotTop = computed(() => pct(mpos.value[1], TRAVEL.value.y));
 const zTop = computed(() => pct(mpos.value[2], TRAVEL.value.z));
 const busyLabel = computed(() => (currentOp.value ? (carveraOperations[currentOp.value] || currentOp.value) : ""));
+/** 长操作（SD 卡上传、固件升级）的阶段进度，跟在「执行中」后面：如「写入 SD 卡 45%」 */
+const busyProgress = computed(() => (currentOpProgress.value ? ` · ${currentOpProgress.value.message}` : ""));
 const softLimitsEnabled = computed(() => machineConfig.value?.soft_endstop?.enabled !== false);
 
 // ---------- 机器状态：统一由顶部 MachineStatusCard 展示；stateText / toolNumber 仍供模型联动与演示保护使用 ----------
@@ -204,7 +206,7 @@ const TAB_LABEL: Record<string, string> = {
 const OP_SHORT_LABEL: Record<string, string> = {
   probe_address: "探针地址读写", set_aux_mode: "自动功能开关", set_spindle_override: "主轴倍率",
   move: "相对移动（到位）", probe_work_origin: "探测工作原点", config_and_run: "Config and Run",
-  host_wifi_ap_info: "电脑侧热点信号检测", wifi_ap_info: "设备侧搜索 WiFi", set_tool_number: "指定当前刀号",
+  host_wifi_ap_info: "电脑侧热点信号检测", host_wifi_connect: "电脑连接机器热点", wifi_ap_info: "设备侧搜索 WiFi", set_tool_number: "指定当前刀号",
   model: "机器型号（文本）", model_info: "机器型号（结构化）", sys_time: "机器时间（文本）",
   sys_time_info: "运行时间（结构化）", version: "固件版本", sn: "出厂 SN", ftype: "支持的文件类型",
 };
@@ -847,7 +849,7 @@ onUnmounted(() => {
         </template>
         <template #footer>
           <div class="mk-sf-left">
-            <span v-if="sessionBusy" class="mk-pill warn" title="指令在设备上执行中；点动等操作请等其完成，急停可随时下发">执行中：{{ busyLabel }} · {{ (currentOpElapsedMs / 1000).toFixed(1) }}s</span>
+            <span v-if="sessionBusy" class="mk-pill warn" title="指令在设备上执行中；点动等操作请等其完成，急停可随时下发">执行中：{{ busyLabel }}{{ busyProgress }} · {{ (currentOpElapsedMs / 1000).toFixed(1) }}s</span>
             <span v-else-if="!connected" class="mk-sf-hint">未连接设备：点「连接设备」选择 USB / 串口 / WiFi，或在下方终端离线预览 G 代码</span>
             <span v-else class="mk-sf-hint">状态自动实时刷新 · 急停不等待长指令结束，随时可下发</span>
           </div>

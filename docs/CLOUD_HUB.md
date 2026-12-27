@@ -132,7 +132,7 @@ cloud-data/
 1. 准备一台云服务器（2 核 4 GB 起步，系统盘之外建议挂一块数据盘放 `cloud-data`），
    安全组只放行 22（运维）与 HTTPS 端口；
 2. 放入程序（发布包解压，或源码 `uv sync --no-dev`）；
-3. 复制 `testsystem-cloud.conf.example` 为 `testsystem-cloud.conf`：
+3. 复制 `testsystem-cloud.conf.example` 为 `testsystem-cloud.conf`（发布包的示例在 `testsystem/` 里，复制到解压目录下、与程序目录并列，程序会自己找到；用 Linux systemd 部署时照 HUB_DEPLOY.md 第 3 节放 `/etc/testsystem/` 并用 `TESTSYSTEM_CONFIG` 指过去）：
 
    ```toml
    [server]

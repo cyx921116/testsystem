@@ -28,7 +28,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from ..compiler import ID_PATTERN, STATION_CODE_PATTERN, ScriptValidationError, compile_script
+from ..compiler import ID_PATTERN, STATION_CODE_PATTERN, ScriptValidationError, compile_script, lint_script
 from ..data_codec import DataCodecError, build_frame
 from ..flow_table import FlowTableError, export_workbook, import_table, template_workbook
 from ..protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
@@ -362,9 +362,13 @@ def create_console_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/scripts/validate")
     def validate_script(payload: ScriptPayload) -> dict[str, Any]:
-        """发布前的完整校验（不保存）：流程能否编译、产品 / 工站是否在主数据里、烧录步骤引用的固件是否已释放。"""
+        """发布前的完整校验（不保存）：流程能否编译、产品 / 工站是否在主数据里、烧录步骤引用的固件是否已释放。
+
+        warnings 为编译提醒（不阻断发布）：如动作类指令后紧跟读状态、中间没有等待动作。
+        """
         db = ctx.data_for("")
         definition = payload.definition
+        warnings = lint_script(definition)
         data = {
             "name": definition.get("name"),
             "product_model": definition.get("product_model"),
@@ -376,8 +380,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         try:
             _normalized, _content_hash, compiled = _validate_flow(db, "validate", data, _resolver(ctx, db))
         except HTTPException as exc:
-            return {"valid": False, **_validation_errors(exc)}
-        return {"valid": True, "message": f"校验通过，共 {flow_step_count(compiled)} 个测试项", "compiled": compiled}
+            return {"valid": False, **_validation_errors(exc), "warnings": warnings}
+        return {"valid": True, "message": f"校验通过，共 {flow_step_count(compiled)} 个测试项", "compiled": compiled, "warnings": warnings}
 
     @router.get("/scripts/import-table/template")
     def download_import_template() -> Response:

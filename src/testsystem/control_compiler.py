@@ -29,6 +29,7 @@ from .compiler import (
     _validate_comm,
     _validate_cleanup_actions,
     _validate_diagnostic_params,
+    _validate_finish_actions,
 )
 
 
@@ -322,6 +323,7 @@ def compile_control_script(
     if station_code and not STATION_CODE_PATTERN.fullmatch(station_code):
         errors.append("station_code 仅允许字母、数字、点、下划线、连字符，且以字母或数字开头")
     _normalize_max_retests(script, errors)
+    _validate_finish_actions(script, errors, comm_items, comm_configs, firmware_resolver)
     if not isinstance(script.get("variables", {}), dict):
         errors.append("variables 必须是对象")
     steps = script.get("steps")

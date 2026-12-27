@@ -197,7 +197,7 @@ def test_saving_a_script_checks_comm_references(admin: TestClient) -> None:
 
     can_name = admin.post("/api/protocols", json={"protocol": "can", "label": "CAN 2"}).json()["name"]
     mismatch = admin.post("/api/scripts/validate", json={"definition": script_with_comm(can_name)})
-    assert mismatch.json() == {"valid": False, "errors": [f"steps[0].comm 与通讯协议不一致：{can_name} 是 can 类型的通讯项"]}
+    assert mismatch.json() == {"valid": False, "errors": [f"steps[0].comm 与通讯协议不一致：{can_name} 是 can 类型的通讯项"], "warnings": []}
 
     bad_name = admin.post("/api/scripts/validate", json={"definition": script_with_comm("my item!")})
     assert bad_name.json()["errors"] == ["steps[0].comm 需以字母开头，仅含字母、数字、下划线或连字符"]

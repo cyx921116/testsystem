@@ -9,22 +9,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
-import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 BB_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BB_DIR))
 from bb_common import (  # noqa: E402
-    ENVS_DIR, HUB_ROUTES, PY, REPO, RESULTS_DIR, Client, Env, Recorder, unique_sn,
+    ENVS_DIR, HUB_ROUTES, RESULTS_DIR, Client, Env, Recorder, unique_sn,
 )
 
 MODULE = "sync_master"
@@ -150,28 +147,8 @@ def v1(method: str, path: str, token: str | None = None, payload=None, **kw):
 
 
 def restart_env(env: Env, extra: dict | None = None) -> bool:
-    """重启服务进程（数据目录不变，虚拟设备/MES 不动）；extra 附加环境变量（如 TESTSYSTEM_CONFIG）。"""
-    env.process.terminate()
-    try:
-        env.process.wait(15)
-    except subprocess.TimeoutExpired:
-        env.process.kill()
-    environ = {**os.environ, "TESTSYSTEM_DATA_DIR": str(env.data_dir), "TESTSYSTEM_PORT": str(env.port),
-               "TESTSYSTEM_HOST": "127.0.0.1", "PYTHONUNBUFFERED": "1", **(extra or {})}
-    args = [PY, "src/main.py"] + (["--hub"] if env.role == "hub" else [])
-    env._log_fh = open(env.log_path, "a", encoding="utf-8")
-    env.process = subprocess.Popen(args, cwd=str(REPO), env=environ, stdout=env._log_fh, stderr=subprocess.STDOUT)
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        if env.process.poll() is not None:
-            return False
-        try:
-            with urllib.request.urlopen(f"{env.base_url}/api/health", timeout=2) as resp:
-                if resp.status == 200:
-                    return True
-        except (OSError, urllib.error.URLError):
-            time.sleep(0.3)
-    return False
+    """重启服务进程（数据目录、虚拟设备/MES 不动，隔离环境变量照常带上）；extra 附加环境变量（如 TESTSYSTEM_CONFIG）。"""
+    return env.restart(extra)
 
 
 # ---------------------------------------------------------------- 小工具
@@ -610,7 +587,6 @@ def phase3_uplink_conflict():
     disable_sync(t1_admin)
     s, b, _ = t1_admin.post("/api/scripts", {"definition": flow_def("SM冲突本地", "SM-P1")})
     f4_uid = b.get("uid") if isinstance(b, dict) else ""
-    f4_id = b.get("id") if isinstance(b, dict) else None
     chk("t1 建冲突流程", s == 201 and bool(f4_uid), "201 有 uid", f"{s}")
     hub_def = flow_def("SM冲突Hub版", "SM-P1")
     s, b, _ = v1("POST", "/api/v1/master/push", MAN_TOKEN,
@@ -861,11 +837,14 @@ def phase6_provision():
     got = poll(lambda: has_product(t2_admin, "SM-PROV"), 30)
     chk("t2 自动拿到 SM-PROV", bool(got), "含 SM-PROV", "未同步")
 
-    grp("撤销预置（无 TESTSYSTEM_CONFIG 重启）：managed 清空，页面恢复可改")
+    grp("撤销预置（无 TESTSYSTEM_CONFIG 重启）：url/enabled 不再受管，页面恢复可改")
     chk("t2 普通重启", restart_env(t2), "health 200", "重启失败")
     t2_admin.login("admin", "admin123")
     cfg = status(t2_admin).get("config", {})
-    chk("managed 清空", not (cfg.get("managed") or []), "managed 为空", f"managed={cfg.get('managed')}")
+    # 隔离环境始终带 TESTSYSTEM_HUB_DISCOVERY=false（bb_common.ISOLATED_ENV），discovery 一直归环境变量管；
+    # 这里只看配置文件预置的 url/enabled 是否已放开
+    chk("url/enabled 已不在 managed", not ({"url", "enabled"} & set(cfg.get("managed") or [])), "managed 不含 url/enabled",
+        f"managed={cfg.get('managed')}")
     st("页面改 url 恢复 200", t2_admin.put("/api/hub/config", {"url": HUB_URL}), 200)
     st("页面改 interval 恢复 200", t2_admin.put("/api/hub/config", {"interval_seconds": 5}), 200)
 
@@ -996,7 +975,6 @@ def phase8_boundaries():
     grp("产品删除后终端引用流程扫码仍放行（源码不校验产品存在）+ 推送被拒记错误")
     disable_sync(t2_admin)
     s, b, _ = t2_admin.post("/api/scripts", {"definition": flow_def("SM引用P2流程", "SM-P2")})
-    f6_id = b.get("id") if isinstance(b, dict) else None
     f6_uid = b.get("uid") if isinstance(b, dict) else ""
     chk("t2 建引用 SM-P2 流程", s == 201, "201", f"{s}")
     st("Hub 删除 SM-P2（无 Hub 流程引用）", hub_admin.delete("/api/mes/products/SM-P2"), 200)
@@ -1013,56 +991,86 @@ def phase8_boundaries():
 
 
 def phase9_concurrent():
-    grp("两终端并发改同一产品：先推者赢，后推者 409 服务端为准")
+    # 现行冲突策略（v0.14 起）：终端自动推送带 merge_latest，按修改时间 updated_at 最新者胜出自动收敛；
+    # 只有本地版本比 Hub 当前版本更旧时才 409——以 Hub 版本覆盖本地，并留档到冲突列表（可另存副本）
+    def hub_name(code: str):
+        return next((p.get("name") for p in hub_master().get("products", []) if p.get("code") == code), None)
+
+    grp("两终端先后改同一产品：后改者按修改时间胜出并三端收敛；本地比 Hub 旧的推送 409、服务端为准")
     hub_admin.post("/api/mes/products", {"code": "SM-CONF", "name": "冲突产品"})
     poll(lambda: has_product(t1_admin, "SM-CONF") and has_product(t2_admin, "SM-CONF"), 25)
     disable_sync(t1_admin)
     disable_sync(t2_admin)
     t1_admin.put("/api/mes/products/SM-CONF", {"name": "T1改"})
+    time.sleep(0.05)  # 比较的是毫秒级 updated_at：两次修改之间留出先后
     t2_admin.put("/api/mes/products/SM-CONF", {"name": "T2改"})
     enable_sync(t1_admin)
-    got = poll(lambda: next((p.get("name") for p in hub_master().get("products", []) if p.get("code") == "SM-CONF"), None) == "T1改", 30)
-    chk("t1 先推成功 Hub=T1改", bool(got), "Hub name=T1改", "未更新")
+    got = poll(lambda: hub_name("SM-CONF") == "T1改", 30)
+    chk("t1 先推成功 Hub=T1改", bool(got), "Hub name=T1改", f"Hub name={hub_name('SM-CONF')}")
     enable_sync(t2_admin)
-    got = poll(lambda: status(t2_admin).get("conflicts", 0) >= 1, 30)
-    chk("t2 后推 409 进冲突", bool(got), "conflicts>=1", f"conflicts={status(t2_admin).get('conflicts')}")
-    chk("t2 服务端为准覆盖本地", product(t2_admin, "SM-CONF").get("name") == "T1改", "name=T1改",
-        f"name={product(t2_admin, 'SM-CONF').get('name')}")
+    got = poll(lambda: hub_name("SM-CONF") == "T2改", 30)
+    chk("t2 后改：推送被接受 Hub=T2改（不 409）", bool(got), "Hub name=T2改", f"Hub name={hub_name('SM-CONF')}")
+    got = poll(lambda: product(t1_admin, "SM-CONF").get("name") == "T2改"
+               and product(t2_admin, "SM-CONF").get("name") == "T2改", 30)
+    chk("两终端都收敛到 T2改", bool(got), "t1/t2 name=T2改",
+        f"t1={product(t1_admin, 'SM-CONF').get('name')} t2={product(t2_admin, 'SM-CONF').get('name')}")
+    flush_pending(t2_admin)
+    chk("后改者不留冲突", not any(c.get("key") == "SM-CONF" for c in conflicts(t2_admin))
+        and not any(c.get("key") == "SM-CONF" for c in conflicts(t1_admin)), "两端都无 SM-CONF 冲突",
+        f"t2={[c.get('key') for c in conflicts(t2_admin)]} t1={[c.get('key') for c in conflicts(t1_admin)]}")
 
-    grp("t2 冲突列表 local/remote；fork 生成本地副本 SM-CONF-FORK2")
-    entry = next((c for c in conflicts(t2_admin) if c.get("key") == "SM-CONF"), None)
-    chk("冲突条目存在", entry is not None, "含 SM-CONF", "未找到")
+    # 本地版本比 Hub 旧：t2 断开同步期间改了 SM-CONF2，之后 Hub 控制台又改了同一个产品
+    hub_admin.post("/api/mes/products", {"code": "SM-CONF2", "name": "冲突产品二"})
+    poll(lambda: has_product(t1_admin, "SM-CONF2") and has_product(t2_admin, "SM-CONF2"), 25)
+    disable_sync(t2_admin)
+    t2_admin.put("/api/mes/products/SM-CONF2", {"name": "T2改二"})
+    time.sleep(0.05)
+    hub_admin.put("/api/mes/products/SM-CONF2", {"name": "Hub改二"})
+    enable_sync(t2_admin)
+    got = poll(lambda: any(c.get("key") == "SM-CONF2" for c in conflicts(t2_admin)), 30)
+    chk("本地比 Hub 旧：推送 409 进冲突", bool(got), "t2 冲突含 SM-CONF2", f"keys={[c.get('key') for c in conflicts(t2_admin)]}")
+    flush_pending(t2_admin)  # 等那条被拒的推送出队，再核对最终状态
+    chk("服务端为准覆盖本地", product(t2_admin, "SM-CONF2").get("name") == "Hub改二", "name=Hub改二",
+        f"name={product(t2_admin, 'SM-CONF2').get('name')}")
+    chk("Hub 保持控制台改的值", hub_name("SM-CONF2") == "Hub改二", "Hub name=Hub改二", f"Hub name={hub_name('SM-CONF2')}")
+
+    grp("冲突条目 local/remote 载荷；fork 把本地改动另存为副本 SM-CONF2-FORK2")
+    entry = next((c for c in conflicts(t2_admin) if c.get("key") == "SM-CONF2"), None)
+    chk("冲突条目存在", entry is not None, "含 SM-CONF2", "未找到")
     if entry:
-        chk("local=T2改", (entry.get("local") or {}).get("name") == "T2改", "local=T2改",
+        chk("local=T2改二", (entry.get("local") or {}).get("name") == "T2改二", "local=T2改二",
             f"local={(entry.get('local') or {}).get('name')}")
         remote = entry.get("remote") or {}
         rname = remote.get("name") or (remote.get("payload") or {}).get("name")
-        chk("remote=T1改", rname == "T1改", "remote=T1改", f"remote={rname}")
+        chk("remote=Hub改二", rname == "Hub改二", "remote=Hub改二", f"remote={rname}")
         st("fork → 200", t2_admin.post(f"/api/hub/conflicts/{entry['id']}/resolve", {"action": "fork"}), 200)
-        chk("fork 副本 SM-CONF-FORK2", has_product(t2_admin, "SM-CONF-FORK2"), "含 FORK2",
-            f"codes={[i.get('code') for i in products(t2_admin)][:15]}")
+        forked = product(t2_admin, "SM-CONF2-FORK2")
+        chk("fork 副本 SM-CONF2-FORK2 保留本地改动", forked.get("name") == "T2改二", "name=T2改二",
+            f"codes={[i.get('code') for i in products(t2_admin)][:15]} name={forked.get('name')}")
+        chk("副本只在本机，不上行 Hub", not hub_has("products", "SM-CONF2-FORK2"), "Hub 无副本", "Hub 出现了副本")
     resolve_all(t2_admin)
 
-    grp("第二产品冲突 discard 处理：冲突清零，Hub 权威不变")
-    hub_admin.post("/api/mes/products", {"code": "SM-CONF2", "name": "冲突产品二"})
-    poll(lambda: has_product(t1_admin, "SM-CONF2") and has_product(t2_admin, "SM-CONF2"), 25)
-    disable_sync(t1_admin)
+    grp("第三产品冲突 discard 处理：冲突清零，Hub 权威不变，不生成副本")
+    hub_admin.post("/api/mes/products", {"code": "SM-CONF3", "name": "冲突产品三"})
+    poll(lambda: has_product(t1_admin, "SM-CONF3") and has_product(t2_admin, "SM-CONF3"), 25)
     disable_sync(t2_admin)
-    t1_admin.put("/api/mes/products/SM-CONF2", {"name": "T1改二"})
-    t2_admin.put("/api/mes/products/SM-CONF2", {"name": "T2改二"})
-    enable_sync(t1_admin)
-    poll(lambda: next((p.get("name") for p in hub_master().get("products", []) if p.get("code") == "SM-CONF2"), None) == "T1改二", 30)
+    t2_admin.put("/api/mes/products/SM-CONF3", {"name": "T2改三"})
+    time.sleep(0.05)
+    hub_admin.put("/api/mes/products/SM-CONF3", {"name": "Hub改三"})
     enable_sync(t2_admin)
-    poll(lambda: status(t2_admin).get("conflicts", 0) >= 1, 30)
-    entry2 = next((c for c in conflicts(t2_admin) if c.get("key") == "SM-CONF2"), None)
-    if entry2:
-        st("discard → 200", t2_admin.post(f"/api/hub/conflicts/{entry2['id']}/resolve", {"action": "discard"}), 200)
+    got = poll(lambda: any(c.get("key") == "SM-CONF3" for c in conflicts(t2_admin)), 30)
+    chk("SM-CONF3 冲突条目存在", bool(got), "含 SM-CONF3", f"keys={[c.get('key') for c in conflicts(t2_admin)]}")
+    flush_pending(t2_admin)
+    entry3 = next((c for c in conflicts(t2_admin) if c.get("key") == "SM-CONF3"), None)
+    if entry3:
+        st("discard → 200", t2_admin.post(f"/api/hub/conflicts/{entry3['id']}/resolve", {"action": "discard"}), 200)
     resolve_all(t2_admin)
     chk("discard 后冲突清零", status(t2_admin).get("conflicts", 0) == 0, "conflicts=0",
         f"conflicts={status(t2_admin).get('conflicts')}")
-    chk("Hub 权威名不变", next((p.get("name") for p in hub_master().get("products", []) if p.get("code") == "SM-CONF2"), None) == "T1改二",
-        "Hub=T1改二", "被改")
-    chk("discard 不生成副本", not has_product(t2_admin, "SM-CONF2-FORK2"), "无 FORK2", "出现了副本")
+    chk("Hub 保持 Hub改三", hub_name("SM-CONF3") == "Hub改三", "Hub=Hub改三", f"Hub name={hub_name('SM-CONF3')}")
+    chk("discard 不生成副本", not has_product(t2_admin, "SM-CONF3-FORK2"), "无 FORK2", "出现了副本")
+    chk("本地保持 Hub 版本", product(t2_admin, "SM-CONF3").get("name") == "Hub改三", "name=Hub改三",
+        f"name={product(t2_admin, 'SM-CONF3').get('name')}")
 
 
 def phase10_audit():

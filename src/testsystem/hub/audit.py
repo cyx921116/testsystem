@@ -58,6 +58,7 @@ ACTION_LABELS: dict[tuple[str, str], str] = {
     ("PUT", "/api/update/github/config"): "保存 GitHub 拉取配置",
     ("POST", "/api/update/github/pull"): "从 GitHub 拉取更新包",
     ("POST", "/api/update/install-self"): "安装本机系统更新",
+    ("DELETE", "/api/update/leftovers"): "删除更新留下的目录",
     ("POST", "/api/repairs"): "登记维修",
     ("PUT", "/api/repairs/{repair_id}"): "修改维修登记",
     ("DELETE", "/api/repairs/{repair_id}"): "删除维修登记",

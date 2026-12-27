@@ -404,6 +404,76 @@ def _validate_cleanup_actions(
             )
 
 
+#: 运行结束的默认收尾动作（只对含 Carvera 测试项的流程生效）：关主轴 / 退出激光模式 / 关外部输出。
+#: 测试项自己的收尾清理漏写、被设备忙拦住或没生效时，整场运行结束前再把这三路输出关掉
+DEFAULT_FINISH_ACTIONS: tuple[dict[str, Any], ...] = (
+    {"type": "execute", "operation": "spindle_off"},
+    {"type": "execute", "operation": "laser_exit"},
+    {"type": "execute", "operation": "ext_out_off"},
+)
+
+
+def _first_carvera_comm(script: dict[str, Any]) -> str:
+    """流程里第一个 Carvera 测试项用的通讯项（没写 comm 就是内置项 carvera）；没有 Carvera 测试项返回空串。"""
+    for node in iter_test_nodes(script):
+        if isinstance(node, dict) and node.get("protocol") == "carvera":
+            return str(node.get("comm") or "carvera")
+    return ""
+
+
+def resolve_finish_actions(script: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    """运行结束时执行的动作与默认通讯项（执行器与编辑器共用同一口径）。
+
+    - 没写 finish_actions：流程里有 Carvera 测试项 → 默认关主轴 / 退出激光模式 / 关外部输出，用第一个
+      Carvera 测试项的通讯项；没有 Carvera 测试项 → 运行结束什么都不做；
+    - ``finish_actions: []``：运行结束什么都不做；
+    - 自定义列表：动作自带的 comm 优先，否则用第一个 Carvera 测试项的通讯项（没有就退回内置项 carvera）。
+    """
+    value = script.get("finish_actions")
+    comm = _first_carvera_comm(script)
+    if value is None:
+        return ([dict(action) for action in DEFAULT_FINISH_ACTIONS], comm) if comm else ([], "")
+    return ([action for action in value if isinstance(action, dict)], comm or "carvera")
+
+
+def _validate_finish_actions(
+    script: dict[str, Any],
+    errors: list[str],
+    comm_items: dict[str, str] | None = None,
+    comm_configs: dict[str, dict[str, Any]] | None = None,
+    firmware_resolver: FirmwareResolver | None = None,
+) -> None:
+    """校验流程级运行收尾动作 finish_actions（v1 步骤式与 v2 控制流共用）。
+
+    可缺省（缺省 = 对含 Carvera 测试项的流程关主轴 / 退出激光模式 / 关外部输出）；空数组表示运行结束
+    什么都不做；最多 20 条、禁交互弹窗（整场运行结束时自动执行，没人守着弹窗）；动作可用 comm 指定通讯项。
+    """
+    value = script.get("finish_actions")
+    if value is None:
+        script.pop("finish_actions", None)
+        return
+    if not isinstance(value, list):
+        errors.append("finish_actions 必须是动作数组（空数组 = 运行结束不执行收尾动作）")
+        return
+    if not value:
+        script["finish_actions"] = []
+        return
+    if len(value) > 20:
+        errors.append("finish_actions 最多 20 个动作")
+    default_comm = _first_carvera_comm(script)
+    for index, action in enumerate(value):
+        path = f"finish_actions[{index}]"
+        explicit_comm = action.get("comm") if isinstance(action, dict) else None
+        comm = str(explicit_comm or default_comm or "carvera")
+        if explicit_comm and comm_items is not None and comm not in comm_items:
+            errors.append(f"{path}.comm 不存在：{comm}（请先在通讯配置页新建该通讯项）")
+        _validate_action(
+            action, path, errors, (comm_items or {}).get(comm, "carvera"), comm, comm_configs, firmware_resolver,
+        )
+        if isinstance(action, dict) and action.get("type") in CLEANUP_FORBIDDEN_TYPES:
+            errors.append(f"{path} 运行收尾不支持 {action.get('type')} 交互弹窗动作（整场运行结束时自动执行，不能等人点弹窗）")
+
+
 def _validate_action(
     action: Any,
     path: str,
@@ -709,6 +779,189 @@ def iter_test_nodes(definition: dict[str, Any]) -> Iterator[dict[str, Any]]:
             yield from walk(subflow.get("steps"))
 
 
+# ---------- 编译提醒（lint）：动作类指令后紧跟读状态、中间没有等待 ----------
+# 不阻断保存，只在「编译校验」结果里列出来。Carvera 固件串行处理指令：运动 / 换刀 / 回零这类指令先回 ok
+# （或排队后台执行）动作还要跑一会儿，开关量（蜂鸣 / 照明 / 风扇 / 扩展输出 / 吹气）ok 后 0.1~0.5 秒才反映到
+# diagnose —— 紧跟着读状态读到的是旧值。流程里发完这类指令要先 wait_for / wait_motion（或 move 等自带等待的操作）再读。
+
+#: 返回时动作未必结束的 Carvera 设备操作（运动 / 定位类）。换刀 / 对刀 / 探测（change_tool、calibrate_tool、
+#: probe_work_origin、do_leveling…）和原始指令 M6T / M491 / M495.x 由驱动等到 “Done ATC” 才返回，不在此列
+_LINT_MOTION_OPS = frozenset({"goto", "home", "jog", "config_and_run"})
+#: 返回时状态回读还没跟上的开关量操作
+_LINT_SWITCH_OPS = frozenset({
+    "light_on", "light_off", "beep_on", "beep_off", "air_blow_on", "air_blow_off", "vacuum_on", "vacuum_off",
+    "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "ext_out_on", "ext_out_off",
+    "timelapse_on", "timelapse_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on",
+    "wp_change_power_off", "probe_laser_on", "set_laser_power", "laser_test_enter", "laser_test_exit", "set_aux_mode",
+    "set_feed_override", "set_spindle_override", "set_work_position", "set_work_origin", "clear_leveling",
+})
+#: 整体读取设备此刻状态的操作（版本号、SN、文件列表这类查询不受动作影响，不算）
+_LINT_READING_OPS = frozenset({"status", "diagnose", "config_get", "read_signals"})
+#: 返回时设备已落定的操作（内部等待到位 / 等 Done ATC / 等回读校验）：经过它们，前面的动作指令已经执行完
+_LINT_WAITING_OPS = frozenset({
+    "move", "move_machine", "wait_for", "wait_motion", "spindle_speed", "spindle_on", "spindle_off", "probe_work_origin",
+    "do_margin", "do_zprobe", "do_leveling", "set_tool_number", "laser_enter", "laser_exit", "monitor_motion",
+    "vcal_wait", "probe_charge_test", "probe_pair", "probe_address", "home", "change_tool", "drop_tool", "calibrate_tool",
+})
+#: 要等人操作 / 本身就很长的动作类型：经过它们设备早已落定
+_LINT_SLOW_ACTION_TYPES = frozenset({"confirm", "input", "camera_view", "flash", "ble_provision"})
+#: 原始指令里的运动 / 定位类指令头：G0~G3（前面可带 G20/G21/G90/G91 模式字，如 G91G0X10）、G28 回零、
+#: G92/G10 设坐标（回读滞后）、M496.x Goto、$H
+_LINT_RAW_MOTION_RE = re.compile(
+    r"^(?:(?:G(?:20|21|90|91)(?![.\d]))*G0?[0-3](?![.\d])|G28(?![.\d])|G(?:92|10)(?![.\d])|M496(?:\.\d+)?(?!\d)|\$H)",
+    re.IGNORECASE,
+)
+#: 原始指令里的开关量指令头：M7xx / M8xx（冷却、集尘、照明、吹气、扩展输出、风扇、探针供电与补发，不含 M89x
+#: 配置读写）、M494.x 探针补发、M322~M325 激光开关与功率（M321 进入激光模式由驱动等 ATC 完成）
+_LINT_RAW_SWITCH_RE = re.compile(
+    r"^(?:M[78][0-8]\d(?:\.\d+)?(?!\d)|M494(?:\.\d+)?(?!\d)|M32[2-5](?![.\d]))",
+    re.IGNORECASE,
+)
+#: 原始指令里整体读取状态的查询
+_LINT_RAW_READING_RE = re.compile(r"^(?:\?|diagnose(?!\w)|config-get(?!\w))", re.IGNORECASE)
+#: 显式延时多久视为作者已等过：运动 / 换刀类靠延时并不可靠，只有开关量认可短延时
+_LINT_SWITCH_SLEEP_MS = 500
+_LINT_MOTION_SLEEP_MS = 2000
+_LINT_MAX_WARNINGS = 50
+
+#: 动作分类：wait=返回时设备已落定；delayed=先应答动作还在跑 / 回读滞后；read=读取设备此刻状态；neutral=不涉及
+_LintKind = tuple[str, str, str]
+
+
+def _lint_classify_text(text: str) -> LintKind:
+    """原始指令（可多行）的分类：有动作类指令按动作算（运动 / 换刀优先于开关量），否则有只读查询按读取算。"""
+    motion = ""
+    switch = ""
+    reading = False
+    for raw_line in re.split(r"[\r\n]+", str(text or "")):
+        segment = raw_line.split(";", 1)[0].strip()
+        if not segment:
+            continue
+        if _LINT_RAW_MOTION_RE.match(segment):
+            motion = motion or segment[:24]
+        elif _LINT_RAW_SWITCH_RE.match(segment):
+            switch = switch or segment[:24]
+        elif _LINT_RAW_READING_RE.match(segment):
+            reading = True
+    if motion:
+        return "delayed", motion, "motion"
+    if switch:
+        return "delayed", switch, "switch"
+    return ("read", str(text or "").strip()[:24], "") if reading else ("neutral", "", "")
+
+
+def _lint_classify(action: dict[str, Any]) -> LintKind:
+    action_type = action.get("type")
+    if action_type == "sleep":
+        try:
+            duration = int(float(action.get("duration_ms") or 0))
+        except (TypeError, ValueError):
+            duration = 0
+        if duration >= _LINT_MOTION_SLEEP_MS:
+            return "wait", "", ""
+        if duration >= _LINT_SWITCH_SLEEP_MS:
+            return "sleep", "", ""
+        return "neutral", "", ""
+    if action_type in _LINT_SLOW_ACTION_TYPES:
+        return "wait", "", ""
+    if action_type in {"request", "send"}:
+        return _lint_classify_text(str(action.get("data") or ""))
+    if action_type != "execute":
+        return "neutral", "", ""
+    operation = str(action.get("operation") or "")
+    if operation == "raw":
+        return _lint_classify_text(str((action.get("params") or {}).get("command") or ""))
+    if operation in _LINT_READING_OPS:
+        return "read", operation, ""
+    if operation in _LINT_WAITING_OPS:
+        # home 两者都是：进去先等前面的运动停下，返回后自己去间隙位的移动又是后台的
+        return ("delayed", operation, "motion") if operation in _LINT_MOTION_OPS else "wait", "", ""
+    if operation in _LINT_MOTION_OPS:
+        return "delayed", operation, "motion"
+    if operation in _LINT_SWITCH_OPS:
+        return "delayed", operation, "switch"
+    return "neutral", "", ""
+
+
+def _lint_test_node(node: dict[str, Any], path: str, warnings: list[str], pending: tuple[str, str, str, str] | None):
+    """检查一个测试项的动作序列；返回带出给下一个兄弟测试项的「未等完的动作」（动作路径, 说明, 类别, 空）。"""
+    for index, action in enumerate(node.get("actions") or []):
+        if not isinstance(action, dict) or action.get("disabled") is True:
+            continue
+        kind, label, category = _lint_classify(action)
+        action_path = f"{path}.actions[{index}]"
+        if kind == "wait":
+            pending = None
+        elif kind == "sleep" and pending is not None and pending[2] == "switch":
+            pending = None  # 开关量回读滞后只有零点几秒：延时半秒以上算等过；运动 / 换刀类不认短延时
+        if kind == "read" and pending is not None:
+            if len(warnings) < _LINT_MAX_WARNINGS:
+                where = "" if pending[0].split(".actions")[0] == path else f"上一步 {pending[0]} 的 "
+                if pending[2] == "switch":
+                    warnings.append(
+                        f"{action_path}：开关量指令（{where}{pending[1]}）后立刻读取设备状态——真机回读滞后约 0.1~0.5 秒，"
+                        "容易读到旧值；建议先用 wait_for 轮询目标状态（或延时 ≥ 0.5 秒）再读"
+                    )
+                else:
+                    warnings.append(
+                        f"{action_path}：紧跟在动作类指令（{where}{pending[1]}）之后读取设备状态，中间没有等待动作——"
+                        "固件先回 ok、动作可能还在执行，容易读到旧值；建议在两者之间加 wait_for / wait_motion（或 move 等自带等待的操作）"
+                    )
+            pending = None  # 同一个未等完的动作只提醒一次
+        if kind == "delayed":
+            pending = (action_path, label, category, "")
+    return pending
+
+
+def _lint_sequence(nodes: Any, prefix: str, warnings: list[str], pending: tuple[str, str, str, str] | None):
+    """按文档顺序检查一段节点序列（主流程 / 分支 / 循环体 / 子流程体共用）。
+
+    「未等完的动作」只沿兄弟节点往下带：条件、并行之后不知道实际走了哪一支，不带过去。
+    """
+    for index, node in enumerate(nodes or []):
+        if not isinstance(node, dict):
+            continue
+        path = f"{prefix}[{index}]"
+        node_type = node.get("type", "test")
+        if node_type == "test":
+            if node.get("protocol") == "carvera" and not node.get("disabled"):
+                pending = _lint_test_node(node, path, warnings, pending)
+        elif node_type == "condition":
+            _lint_sequence(node.get("then"), f"{path}.then", warnings, pending)
+            _lint_sequence(node.get("else"), f"{path}.else", warnings, pending)
+            pending = None
+        elif node_type == "parallel":
+            for branch_index, branch in enumerate(node.get("branches") or []):
+                if isinstance(branch, dict):
+                    _lint_sequence(branch.get("steps"), f"{path}.branches[{branch_index}].steps", warnings, None)
+            pending = None
+        elif node_type == "loop":
+            _lint_sequence(node.get("steps"), f"{path}.steps", warnings, pending)
+            pending = None
+        else:
+            pending = None
+    return pending
+
+
+def lint_script(definition: Any) -> list[str]:
+    """编译提醒（不阻断保存）：动作类指令后紧跟读状态、中间没有等待动作的位置。
+
+    每条文案以节点路径开头（``steps[3].actions[5]``、``steps[0].then[1].actions[2]``、``subflows.x.steps[0].actions[1]``），
+    与校验错误同一套路径写法，前端可以定位。定义不合法时返回空列表（交给编译校验报错）。
+    """
+    if not isinstance(definition, dict):
+        return []
+    warnings: list[str] = []
+    _lint_sequence(definition.get("steps"), "steps", warnings, None)
+    if definition.get("schema_version", 1) == 2:
+        subflows = definition.get("subflows")
+        if isinstance(subflows, dict):
+            for name, subflow in subflows.items():
+                if isinstance(subflow, dict):
+                    _lint_sequence(subflow.get("steps"), f"subflows.{name}.steps", warnings, None)
+    return warnings
+
+
 #: 固件解析函数：按名称或 ID 确认一份固件可用，查不到就抛异常（异常消息原样进校验错误）。
 #: 终端默认查本机固件仓（data/firmware）；Hub 没有终端磁盘上那个目录，校验流程时传它自己的固件仓库
 FirmwareResolver = Callable[[str], Any]
@@ -756,6 +1009,7 @@ def compile_script(
     if station_code and not STATION_CODE_PATTERN.fullmatch(station_code):
         errors.append("station_code 仅允许字母、数字、点、下划线、连字符，且以字母或数字开头")
     _normalize_max_retests(script, errors)
+    _validate_finish_actions(script, errors, comm_items, comm_configs, firmware_resolver)
     if not isinstance(script.get("variables", {}), dict):
         errors.append("variables 必须是 JSON 对象")
     steps = script.get("steps")

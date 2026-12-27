@@ -41,7 +41,7 @@ def main() -> None:
     hit_hub: set[str] = set()
     hit_cloud: set[str] = set()
     ambiguous: set[str] = set()
-    modules = defaultdict(lambda: {"cases": 0, "pass": 0, "fail": 0, "boundary": 0, "bugs": []})
+    modules = defaultdict(lambda: {"cases": 0, "pass": 0, "fail": 0, "skip": 0, "boundary": 0, "bugs": []})
     all_cases: list[dict] = []
 
     for hits_file in sorted(RESULTS.glob("hits_*.jsonl")):
@@ -80,7 +80,8 @@ def main() -> None:
             m = modules[module]
             m["cases"] += 1
             m["pass"] += rec["status"] == "PASS"
-            m["fail"] += rec["status"] != "PASS"
+            m["skip"] += rec["status"] == "SKIP"
+            m["fail"] += rec["status"] == "FAIL"
             m["boundary"] += bool(rec.get("boundary"))
             if rec.get("bug"):
                 m["bugs"].append({"case": rec["id"], "title": rec["title"], **rec["bug"]})
@@ -99,7 +100,8 @@ def main() -> None:
         "totals": {
             "cases": len(all_cases),
             "pass": sum(c["status"] == "PASS" for c in all_cases),
-            "fail": sum(c["status"] != "PASS" for c in all_cases),
+            "fail": sum(c["status"] == "FAIL" for c in all_cases),
+            "skip": sum(c["status"] == "SKIP" for c in all_cases),
             "boundary": sum(bool(c.get("boundary")) for c in all_cases),
             "bugs": sum(len(m["bugs"]) for m in modules.values()),
         },
@@ -110,7 +112,10 @@ def main() -> None:
     print(f"main: {cov['main']['hit']}/{cov['main']['total']}  hub: {cov['hub']['hit']}/{cov['hub']['total']}  cloud: {cov['cloud']['hit']}/{cov['cloud']['total']}")
     print(f"cases: {summary['totals']}")
     for name, m in modules.items():
-        print(f"  {name}: {m['cases']} cases, {m['fail']} fail, {m['boundary']} boundary, {len(m['bugs'])} bugs")
+        print(f"  {name}: {m['cases']} cases, {m['fail']} fail, {m['skip']} skip, {m['boundary']} boundary, {len(m['bugs'])} bugs")
+    skipped = [f"{c['id']} {c['title']}（{c['actual']}）" for c in all_cases if c["status"] == "SKIP"]
+    if skipped:
+        print("skipped:", *skipped, sep="\n  ")
     if cov["main"]["missing"]:
         print("main missing:", *cov["main"]["missing"], sep="\n  ")
     if cov["hub"]["missing"]:

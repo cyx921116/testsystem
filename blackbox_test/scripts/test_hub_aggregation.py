@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from bb_common import BB_DIR, ENVS_DIR, RESULTS_DIR, HUB_ROUTES, CLOUD_ROUTES, Client, Env, Recorder  # noqa: E402
+from bb_common import ENVS_DIR, RESULTS_DIR, HUB_ROUTES, CLOUD_ROUTES, Client, Env, Recorder, record_crash  # noqa: E402
 
 MODULE = "hub_aggregation"
 REC = Recorder(MODULE)
@@ -150,6 +150,8 @@ def main():
         hub.start()
         cloud.start()
         run_all(hub, cloud)
+    except Exception as exc:  # noqa: BLE001 - 驱动脚本中途异常也要落一条失败用例，汇总照常出
+        record_crash(MODULE, exc)
     finally:
         cloud.stop()
         hub.stop()

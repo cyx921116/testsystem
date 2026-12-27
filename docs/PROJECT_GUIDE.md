@@ -130,6 +130,7 @@ Testsystem/
 │   ├── CLOUD_HUB.md          可选的两级部署：云端汇总服务（异地只读查看与多厂汇总）
 │   ├── DATA_ARCHITECTURE.md  中心化存储的长期演进方案（PostgreSQL/对象存储）
 │   ├── FIRMWARE_FLASH.md      固件烧录框架、固件仓与后端接入路线
+│   ├── A1S_TFCARD_UPGRADE.md  A1S 机载固件升级与 TF 卡机制（聚合包格式、OTA 状态机、空卡行为，固件反汇编摸底）
 │   ├── BLUFI.md               蓝牙配网（BluFi）标准化：ble_provision 动作、协议语义与真机踩坑
 │   ├── TROUBLESHOOTING.md     按现象查的故障排查手册
 │   ├── CI_CD.md               CI/CD 与版本管理（push 检查、tag 发版）
@@ -165,7 +166,7 @@ Testsystem/
         ├── aging_worker.py    老化通道子进程：循环执行流程、统计、响应停止
         ├── audit.py           操作日志：ASGI 中间件记录写请求与越权访问
         ├── auth.py            用户、密码哈希、签名会话和角色 API
-        ├── backup.py          数据备份与恢复（数据库 + 固件仓打成 zip）
+        ├── backup.py          数据备份与恢复（数据库 + 数据目录下全部现网数据 + 配置留档打成 zip，清单格式 2）
         ├── carvera.py         Carvera/Makera 通讯规约：帧编解码、状态解析、设备仿真
         ├── comm_resources.py  通讯资源标识与占用登记（串口/设备同一时刻只归一方）
         ├── data_codec.py      十进制数值与协议二进制编解码
@@ -183,7 +184,8 @@ Testsystem/
         ├── report_export.py   测试报告 PDF 渲染与本地归档（`report_save_dir`）
         ├── flow_table.py      Excel 表格导入：列定义与别名、xlsx 读取、表格 → v1 流程、模板生成
         ├── maintenance.py     后台维护：清理过期轮次记录/操作日志、按设置自动备份
-        ├── updater.py         在线更新：版本/包名解析、检查下载、安全解包、安装（更新脚本换目录、失败回滚）、终端侧检查线程
+        ├── manual_session.py  手动控制会话：后台状态/诊断轮询、指令串行与忙门禁（只读查询等锁）、点动安全预检
+        ├── updater.py         在线更新：版本/包名解析、检查下载与本地上传、安全解包、安装（安装前数据快照 → 更新脚本只换程序目录、失败回滚）、残留目录管理、终端侧检查线程
         ├── server_runtime.py  运行中的 uvicorn server 句柄：更新安装完请求优雅停机
         ├── mes.py             MES 报文构造、HTTP 上传、上传日志
         ├── mes_master.py      MES 主数据同步（产品/工站）与本地维护
@@ -211,7 +213,7 @@ Testsystem/
             └── assets/        构建产物 JS/CSS（随 wheel 发布）
 ```
 
-运行时还会在数据目录里出现 `testsystem.db`（数据库）、`firmware/`（固件仓）、`backups/`（备份）、`logs/`（运行日志）和 `testsystem.pid`（服务进程 PID），它们是本地产线数据，不属于源码，整个 `data/` 已被 `.gitignore` 排除。数据目录的位置由 `config.py` 解析（默认是程序目录下的 `data/`，可用配置文件、环境变量或命令行改到别处，见 7.15）。
+运行时还会在数据目录里出现 `testsystem.db`（数据库）、`firmware/`（固件仓）、`backups/`（备份）、`logs/`（运行日志）和 `testsystem.pid`（服务进程 PID），它们是本地产线数据，不属于源码，整个 `data/` 已被 `.gitignore` 排除。数据目录的位置由 `config.py` 解析（源码运行默认是当前目录的 `data/`；打包版默认在程序目录的**上一级**、与 `testsystem` 文件夹并列——程序与数据分开，在线更新只换程序目录；可用配置文件、环境变量或命令行改到别处，见 7.15）。
 
 ## 4. 启动入口和初始化顺序
 
@@ -244,12 +246,12 @@ Testsystem/
 | --- | --- | --- | --- |
 | 监听地址 | `TESTSYSTEM_HOST` | `--host` | `127.0.0.1`；改成 `0.0.0.0` 才允许其他机器访问 |
 | HTTP 端口 | `TESTSYSTEM_PORT` | `--port` | `8000` |
-| 数据目录 | `TESTSYSTEM_DATA_DIR` | `--data-dir` | 发布包：程序所在目录的 `data`；源码运行：当前目录的 `data` |
-| 配置文件 | `TESTSYSTEM_CONFIG` | `--config` | 没指定时找程序所在目录（源码运行是当前目录）的 `testsystem.conf`，没有就全用默认值 |
+| 数据目录 | `TESTSYSTEM_DATA_DIR` | `--data-dir` | 发布包：程序目录的**上一级**的 `data`（与 `testsystem` 文件夹并列）；源码运行：当前目录的 `data` |
+| 配置文件 | `TESTSYSTEM_CONFIG` | `--config` | 发布包：先找程序目录的上一级（与启动脚本同级）的 `testsystem.conf`，再找程序目录里的（旧布局）；源码运行：当前目录的 `testsystem.conf`；都没有就全用默认值 |
 | 安全 Cookie | `TESTSYSTEM_SECURE_COOKIE` | — | `false` |
 | 日志级别 | — | `--log-level` | `info` |
 
-源码运行时通常没有配置文件，行为和以前一样（环境变量照旧有效）；发布包里带 `testsystem.conf.example`，部署时把地址、端口、数据目录写在那里。TOML 写法和部署示例见[部署手册](DEPLOY.md)第五节。`TESTSYSTEM_ADMIN_PASSWORD` / `TESTSYSTEM_OPERATOR_PASSWORD` 只在首次建库时决定初始密码，不属于运行配置。
+源码运行时通常没有配置文件，行为和以前一样（环境变量照旧有效）；发布包的程序目录里带 `testsystem.conf.example`，部署时复制成解压目录下的 `testsystem.conf`（与 `testsystem` 文件夹并列，Windows 包也可以用根目录的 `选择本机工站.bat` 直接套用工站预置配置），把地址、端口、数据目录写在那里。TOML 写法和部署示例见[部署手册](DEPLOY.md)第五节。`TESTSYSTEM_ADMIN_PASSWORD` / `TESTSYSTEM_OPERATOR_PASSWORD` 只在首次建库时决定初始密码，不属于运行配置。
 
 `pyproject.toml` 中：
 
@@ -357,9 +359,9 @@ uv build
 uv run --extra hardware --with pyinstaller python packaging/build.py
 ```
 
-产物在 `dist/` 下（已被 .gitignore 排除）：Windows 是 `testsystem-<版本>-windows-x64.zip`，Linux 是 `testsystem-<版本>-linux-x64.tar.gz`——在哪个系统上构建就得到哪个系统的包，PyInstaller 不能交叉打包。解压后 Windows 双击「启动.bat」，Linux 执行 `sudo ./install.sh`；安装、升级、开机自启、配置文件的完整说明见[部署手册](DEPLOY.md)。
+产物在 `dist/` 下（已被 .gitignore 排除）：Windows 是 `testsystem-<版本>-windows-x64.zip`，Linux 是 `testsystem-<版本>-linux-x64.tar.gz`——在哪个系统上构建就得到哪个系统的包，PyInstaller 不能交叉打包。**包里只有程序，不带任何数据、数据库与现网配置**（产线数据以主数据服务端为准，终端装好接入后自动同步）：解压后 Windows 双击「启动.bat」，Linux 执行 `sudo ./install.sh`；安装、升级、开机自启、配置文件的完整说明见[部署手册](DEPLOY.md)。
 
-- `packaging/build.py`：构建脚本。先做两项检查——前端产物不比前端源码旧（旧了就报错，防止把旧页面打进包；确认前端是最新的可加 `--allow-stale-frontend`）、构建环境装齐了 hardware 可选依赖和 openpyxl（`--extra hardware` 不能省，缺了 PyInstaller 只打一行警告、出来的包却没有对应驱动，所以直接报错），并核对 `version.py` 与 `pyproject.toml` 的版本号一致；然后调用 PyInstaller，把 `testsystem.conf.example`、`docs/DEPLOY.md` 和对应平台的脚本组装成 `dist/testsystem-<版本>-<平台>/` 并压缩，最后删掉 PyInstaller 的中间目录。
+- `packaging/build.py`：构建脚本。先做两项检查——前端产物不比前端源码旧（旧了就报错，防止把旧页面打进包；确认前端是最新的可加 `--allow-stale-frontend`）、构建环境装齐了 hardware 可选依赖和 openpyxl（`--extra hardware` 不能省，缺了 PyInstaller 只打一行警告、出来的包却没有对应驱动，所以直接报错），并核对 `version.py` 与 `pyproject.toml` 的版本号一致；然后调用 PyInstaller，把三份 `*.conf.example` 放进 `testsystem/`、把 `docs/DEPLOY.md`、启动脚本和对应平台的脚本组装到发布包根目录（Windows 包另有 `station-config/` 工站预置配置与 `选择本机工站.bat`），压成 `dist/testsystem-<版本>-<平台>.zip / .tar.gz`；**最后一道闸 `check_release_is_clean()`**：发布包的前两层里不许有 `data/`、`hub-data/`、`*.db`、PID 文件和现网 `*.conf`（样例只能是 `.conf.example`），混进数据就中止——这条同时拦本地打包和 CI 出包；最后删掉 PyInstaller 的中间目录。
 - `packaging/testsystem.spec`：PyInstaller 说明。入口是 `packaging/entry.py`，`pathex` 指向 `src/`，前端产物作为数据文件放到 `testsystem/static`（`app.py` 经 `config.static_dir()` 在打包运行时定位 `sys._MEIPASS` 下的这个目录，源码运行仍用包内 `static/`）。uvicorn（按 `"auto"` 这类配置名动态选实现）、python-can 和 bleak（按名字选各厂商后端）的子模块静态分析找不到，spec **扫磁盘上的 `.py` 文件**生成隐藏导入——不能用 `pkgutil.walk_packages`，它会逐个 import，有的厂商后端（如 python-can 的 ETAS 接口）一导入就加载本机的驱动 DLL，构建机器上没装会直接报错。排除 tkinter、pytest、httpx。
 - `packaging/windows/*.bat`：仓库里是 UTF-8，`build.py` 打包时转成 **GBK + CRLF**。cmd 在 `chcp 65001` 下读含中文的批处理会算错文件位置（把半行当成命令执行，实测可复现），所以批处理不能用“UTF-8 + 65001”的写法，脚本里统一 `chcp 936 >nul`。
 - `packaging/linux/`：`install.sh`（建系统用户并加入 `dialout` 组、程序装到 `/opt/testsystem`、数据 `/var/lib/testsystem`、配置 `/etc/testsystem/testsystem.conf`、systemd 服务）、`uninstall.sh`（`--purge` 连数据一起删）、`testsystem.service`（`Restart=on-failure`；`TimeoutStopSec=40` 覆盖老化的停止宽限期）。
@@ -367,7 +369,7 @@ uv run --extra hardware --with pyinstaller python packaging/build.py
 其他要点：
 
 - 硬件厂商驱动不属于 Python 包，不在包内：CAN 适配器驱动、SEGGER J-Link Software 需在目标机器上另行安装；
-- 数据目录默认是程序所在目录的 `data/`，由 `config.py` 统一解析（见 7.15）；
+- 数据目录与配置文件默认在程序目录的**上一级**（与 `testsystem` 文件夹并列），由 `config.py` 统一解析（见 7.15）——程序与数据分开，在线更新只换程序目录；
 - `main()` 开头的 `multiprocessing.freeze_support()` 必须保留（见 4.1），否则打包后每个老化通道子进程都会再启动一个服务；
 - 实测情况：Windows 发布包已在打包产物上跑过自检、配置文件启动、Excel 导入流程、2 通道老化（每个通道一个子进程）和 `--restore`；**Linux 包没有在真实 Linux 上构建和运行过**（开发机没有 WSL / Docker，只做了脚本语法、换行符和 systemd 单元的静态检查），第一次部署到 Linux 服务器时请按部署手册走一遍并留意 `install.sh` 的输出。
 
@@ -730,6 +732,18 @@ steps[2].actions[1].expected
 
 这里不使用 `eval()` 或 `exec()`，因此测试工程师编写的是受控数据流，而不是可直接访问服务器文件和系统的 Python 程序。
 
+### 流程级 `finish_actions`（`resolve_finish_actions()` / `_validate_finish_actions()`）与编译提醒 `lint_script()`
+
+- `DEFAULT_FINISH_ACTIONS`：流程没写 `finish_actions` 且含 Carvera 测试项时的默认运行收尾三条——`spindle_off` / `laser_exit` / `ext_out_off`（M5 / M322 / M852）。
+- `_first_carvera_comm(script)`：`iter_test_nodes()` 里第一个 `protocol == "carvera"` 的测试节点的 `comm`（没写就是内置项 `carvera`）；没有这样的节点返回空串。
+- `resolve_finish_actions(script) -> (actions, comm)`：执行期取收尾动作的唯一出口（`executor._run_finish_actions()` 调用，见 7.6）。字段缺省 / `None` → 有 Carvera 通讯项时给默认三条的拷贝、否则空列表；`[]` → 空列表（显式不执行）；数组 → 原样返回。第二个返回值是动作没单独写 `comm` 时用的通讯项（没有时退回 `carvera`）。
+- `_validate_finish_actions(script, errors, comm_items, comm_configs, firmware_resolver)`：v1 的 `compile_script()` 与 v2 的 `compile_control_script()` 在 `_normalize_max_retests()` 之后各调一次。`None` 从脚本里删掉；不是数组、超过 20 条、单条动作不合法（复用 `_validate_action()`，错误路径 `finish_actions[i] …`）、动作里显式写的 `comm` 不存在、类型落在 `CLEANUP_FORBIDDEN_TYPES`（`confirm` / `input` / `camera_view`，整场结束时自动执行、没人守着弹窗）里都报错；`[]` 原样保留。
+- `lint_script(definition) -> list[str]`：**编译提醒**——纯启发式，不改脚本、不抛错，不改变 `valid` 的结论；定义不是字典时返回空列表。只看 `protocol == "carvera"` 且未屏蔽的测试节点（`iter_test_nodes()` 的范围：v1 各步骤，v2 含条件分支 / 并行分支 / 循环体 / 子流程），逐个测试节点的动作序列扫（屏蔽的动作跳过），维护一个“未等完的动作”`pending`（动作路径、说明、类别）：
+  - 分类（`_lint_classify()`）：`execute` 的 `home` / `goto` / `jog` / `config_and_run`（`_LINT_MOTION_OPS`）与开关量操作（`_LINT_SWITCH_OPS`：照明 / 蜂鸣 / 吹气 / 集尘 / 风扇 / 外部输出 / 探针供电 / 倍率 / 工件坐标等）记为待落定（运动类 / 开关量类）；`send` / `request` 的 `data` 与 `execute(raw)` 的 `command` 按文本匹配（可多行，忽略 `;` 后的注释）——`_LINT_RAW_MOTION_RE`（`G0`~`G3` 可带 `G90` / `G91` / `G20` / `G21` 前缀、`G28`、`G92` / `G10`、`M496.x`、`$H`）优先，其次 `_LINT_RAW_SWITCH_RE`（`M7xx` / `M8xx` 开关、`M494.x`、`M322`~`M325`），只匹配到 `_LINT_RAW_READING_RE`（`?` / `diagnose` / `config-get`）的算读状态；`status` / `diagnose` / `config_get` / `read_signals`（`_LINT_READING_OPS`）是读状态；`wait_for` / `wait_motion` / `move` / `move_machine` / 换刀对刀探测类（驱动内部等到完成，`_LINT_WAITING_OPS`）与 `confirm` / `input` / `camera_view` / `flash` / `ble_provision`（`_LINT_SLOW_ACTION_TYPES`）返回时设备已落定，清掉 `pending`；`sleep` ≥ 2 秒全清、≥ 0.5 秒只清开关量类（回读滞后只有零点几秒，运动类不认短延时）。换刀 / 对刀 / `play` 这类驱动内部已等待完成的操作不算动作类指令；`home` 归待落定（进 `home` 会先等前面的运动停下，返回后自己去间隙位的移动又是后台的，所以它只是把前面的待落定换成自己，不清除）。
+  - 待落定之后碰到读状态就报一条、同一个待落定只报一次；`pending` 沿**兄弟**节点往下带（上一步归零、下一步一上来就读状态同样读到旧值，提醒里写「上一步 `steps[2]` 的 home」），进条件分支与循环体时带进去（第一轮 / 所选分支的第一个节点看得到），条件、并行、循环之后不带出（不知道实际走了哪一支、跑了几轮），并行分支内部从空开始。
+  - 文案与校验错误同一套路径写法（`steps[3].actions[5]：…`、`steps[0].then[1].actions[2]：…`、`subflows.x.steps[0].actions[1]：…`），前端 `locateError` 直接能解析；开关量类说明“真机回读滞后约 0.1~0.5 秒”并建议 `wait_for` 或延时 ≥ 0.5 秒，运动类说明“固件先回 ok、动作可能还在执行”并建议 `wait_for` / `wait_motion`。上限 `_LINT_MAX_WARNINGS`（50 条）。
+  - 调用点：`app.py` 的 `validate_script()` 与 `hub/console.py` 的 `/scripts/validate`——对**提交的原始定义**跑（编译没过时提醒照样能出），编译通过与失败两种响应都带 `warnings`。保存接口（`POST` / `PUT /api/scripts`）不跑提醒，只在显式校验时给。
+
 ### `control_compiler.py`：v2 控制流编译
 
 `compile_control_script(source, comm_items=None)` 是 `schema_version: 2` 流程的编译入口（`compile_script()` 按版本分派）。节点类型 `NODE_TYPES`：`test`（测试项，与 v1 步骤同构，动作和断言复用 `_validate_action()` 的规则）、`condition`（`condition` 是一条断言，`then` / `else` 是两段子节点序列）、`parallel`（2~8 个分支，`max_workers` 控制并发度）、`loop`（`count` 固定次数或 `while` 条件循环，都有 `max_iterations` 保险丝）、`subflow`（用 `call` 引用脚本级 `subflows` 字典里的子流程，`inputs` 传参）。编译期保证：
@@ -737,7 +751,7 @@ steps[2].actions[1].expected
 - 节点 ID 全局唯一：`_register_id()` 把主流程和全部子流程的 ID 放在一个集合里查重。
 - 嵌套不超过 6 层、节点总数不超过 500：`_sequence()` 递归时用 `depth` 和计数器限制，防止失控的深层嵌套拖垮执行器。
 - 子流程引用必须存在、没有循环调用、里面必须有测试节点：`_subflow_graph()` 建调用图，`_check_subflow_calls()` 沿调用链检测环，`_contains_test()` 兜住空子流程。
-- 整个流程至少含一个 `test` 节点；流程级 `max_retests` 由 `_normalize_max_retests()` 校验（与 v1 共用）。
+- 整个流程至少含一个 `test` 节点；流程级 `max_retests` 由 `_normalize_max_retests()` 校验（与 v1 共用），流程级 `finish_actions` 由 `_validate_finish_actions()` 校验（与 v1 共用，见上）。
 
 详细的结构、字段与示例见 [控制流说明](CONTROL_FLOW.md)。
 
@@ -1055,7 +1069,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `play` 不应答的情形 | 未回零（此时固件打印 `ERROR:Machine has not been homed…` 并把机器置为 HALT）、处于 HALT 状态 | 超时信息里附带原因；play/config_and_run/download_file/upload_file 执行前先查状态，Alarm 时直接报「设备处于 Alarm 状态（停机原因）」并附解锁/回零指引 |
 | HALT 时 Player 指令被静默丢弃 | `Player::on_console_line_received` 开头 `if is_halted(): return`——HALT 状态下 play/download/upload/abort 等全部**无应答**（连 0xB5 取消帧都不回） | play/config_and_run/download_file/upload_file 先做 HALT 预检（一次约 20ms 的状态查询），把真实原因报出来而不是等超时；状态帧 `H:` 停机原因代码已按固件 `Kernel.h` 枚举译成中文（前后端同一张表） |
 | **新一代固件 play 成功时不应答**（A1S v0.0.13 / MakeraZ1 1.1.4 起的架构：ESP32 接管 SD，`download`/`upload`/`ls` 的 LPC1768 处理函数被清空成空函数，play 由 ESP32 打开文件后经 0xF1~0xF3 帧把 G 代码喂给 LPC1768） | 1.0.9 会回 `Playing <路径>`；新一代固件整个镜像里**没有 `Playing %s` 应答字符串**（反推自 A1S v0.0.13 固件包，2026-12-14），成功时一句不回；失败回错误帧（`Error:open file failed[P0]` 文件打不开、`ERROR:Machine has not been homed…` 未回零、`Currently printing…` 正在加工） | `play`/`config_and_run` 先等 1 秒收应答（错误帧/`Playing` 都在这个窗口内出现），静默则轮询状态确认：state→Run/Hold/… 报「加工已开始」，Alarm 报停机原因，一直 Idle 报「未开始加工（核对文件路径与回零）」——不再把"成功但不应答"误报成超时 |
-| 新一代固件的文件传输/目录（ESP32 实现） | 握手仍是 0xB1(MD5)↔0xB2(摘要)+0xB3 序号帧（字符串反推），MD5 旁路文件 `.md5`、压缩缓存 `.lz` 布局不变；**SD 路径做了机型 chroot**：ESP32 的 `/sd` 就是卡上 `<机型>/` 文件夹（TF 卡 `A1S/gcodes/.md5/…`、`A1S/.VCal/…` ↔ 固件字符串 `/sd/gcodes/.md5/%s`、`/sd/.VCal/…`），所以驱动仍用 `/sd/gcodes/…` 即可；忙的文案变成 `machine or file transfer busy`、`Other client is currently uploading/downloading files…`（传输槽是独占的，上次传输卡死会一直占着，需重启机器恢复） | 握手代码不变；HALT 预检 + 0xB5 原因透传已覆盖忙碌/占用的报错显示 |
+| 新一代固件的文件传输/目录（ESP32 实现） | 握手仍是 0xB1(MD5)↔0xB2(摘要)+0xB3 序号帧（字符串反推），MD5 旁路文件 `.md5`、压缩缓存 `.lz` 布局不变；**`/sd` 就是卡根目录、没有机型 chroot**（2026-12-27 反汇编证实，旧「`/sd` = 卡上 `<机型>/` 文件夹」结论有误——`/sd/A1S` 等路径在固件里不存在，机型文件夹只是官方 TFcard 包的摆放习惯，详见 [A1S_TFCARD_UPGRADE.md](A1S_TFCARD_UPGRADE.md) §5）；驱动仍用 `/sd/gcodes/…` 即可，但**固件不会自动建上传目标的父目录**（只按需建 `.md5`/`.lz` 记录目录且 mkdir 非递归），空卡传 `/sd/gcodes/…` 前要先 `mkdir`；忙的文案是 `machine or file transfer busy`、`Other client is currently uploading/downloading files…`（传输槽独占，上次传输卡死会一直占着，需重启机器恢复） | 握手代码不变；HALT 预检 + 0xB5 原因透传已覆盖忙碌/占用的报错显示 |
 | 文件传输 | `download`/`upload` 后设备不发 0xB0：先 0xB1（MD5）↔ 0xB2（摘要）握手，数据帧序号从 1 开始，下载帧长由设备决定（串口 128 / WiFi 8192）；传输出错后设备盲等 1 秒 | 按该握手实现；上位机出错时发 0xB5 取消帧并等待 1 秒再放下一条指令 |
 | UDP 发现广播 | 4 个字段（名称,IP,TCP端口,busy），没有运行状态 | 4/5 字段都接受 |
 | WiFi TCP | 客户端 10 秒无通讯即被设备断开 | 空闲超过 8 秒后的下一次发送先重连；发送失败重连一次 |
@@ -1082,6 +1096,13 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 （`_settle_atc_readback`，内置仿真器状态即时生效所以不等）；`unlock` 容忍刚解锁时的滞后。其余开关量驱动
 不代等，流程里一律用 `wait_for` 轮询（超时给到秒级），不要发完立即读。另：`diagnose` 的 `machinefan`
 字段不反映 `M871`（实测 4s 内不变），机舱风扇状态用 `switch machinefan` 的文本回读（应答是即时的）。
+
+**收尾屏障 `settle_device(timeout_ms, *, hard=False)`**（2026-12-27）：超时放弃等待不等于设备执行完了——测试项超时后上一条指令可能还在设备上跑，这时下发的收尾动作要么被 `_settle_unacked` 拦住不发、要么躺在固件接收缓冲里没有应答。测试项的 `cleanup_actions` 与整场运行的 `finish_actions` 之前先调它等一等（调用方见 7.6 的“收尾屏障与两级收尾动作”）：
+
+- 只在“固件此刻不受理新指令”时等：归零（`HOME`）/ 换刀脚本（`TOOL`）进行中（`SETTLE_ALWAYS_BLOCKING`——归零由串口线程内联执行、换刀脚本在后台逐步执行，收尾动作发过去要么没应答要么插进脚本中间），或上一条指令还没回 ok（`_unacked_command` 非空）且状态仍忙（`_settle_blocking()`）。主轴旋转、规划器排空、SD 播放期间的 `Run` 控制台是空闲的，指令照常受理，不等。
+- 每 `SETTLE_POLL_S`（0.1 秒）探测一次（`_settle_probe()` 走常规 `request(?)`，顺带把上一条迟到的 ok 收掉）。等满 `timeout_ms` 仍忙先发 `abort`（`_settle_abort()`：停 SD 播放；对归零、夹刀这类内联指令没有作用但无害）再留 `SETTLE_ABORT_GRACE_S`（3 秒）；仍不停时 `hard=True`（操作员终止 / 调试中止）经 `_settle_estop()` 下发实时急停 0x18 并等设备进 Alarm（最多 `SETTLE_ESTOP_WAIT_S`，2 秒），否则放弃等待交回收尾动作。
+- 返回 `{"state", "pending", "waited_ms", "escalated", "settled"}`，任何情况不抛错：状态探测失败、等待中被 `CommandInterrupted` 打断都按 `settled=False` 返回。`BaseProtocol` 没有这个方法，其它协议的收尾直接跳过屏障。
+- 流程编辑侧的配套是编译提醒 `compiler.lint_script()`（见 7.2）：把“动作类指令后紧跟读状态、中间没有等待”的位置在保存前指出来，避免流程自己制造“读到旧值”和“指令没执行完就进入下一项”。
 
 内置仿真器（`CarveraDeviceSim`）的应答按上表的固件行为建模，仿真跑通的流程不会依赖规约里固件没实现的行为。
 
@@ -1135,9 +1156,11 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 | `wifi_scan` / `wifi_connect` / `wifi_disconnect` | `ssid`,`password` | WiFi 配网 |
 | `wifi_ap_info` | `ssid`、`timeout_ms` 可选 | 在设备 `wlan -e` 扫描结果里按名称找热点并返回信息（`found`/`rssi`/`auth`/`connected`/`scan_count`/`message`），找不到不抛错（`found=False`）；**设备扫不到自己的热点**（ESP32 的 STA 收不到自己 SoftAP 的 beacon，真机实测），用于找别的热点（如产线测试热点 `MakerA_Test`——id=13 功能测试的 47 项） |
 | `host_wifi_ap_info` | `ssid`、`timeout_ms` 可选 | **电脑的无线网卡**扫描并按名称找热点（Windows Native WiFi API：触发扫描 + 轮询，真实 dBm），返回 `found`/`rssi`/`rssi_estimated`/`signal_pct`/`bssid`/`channel`/`band`/`auth`/`scan_count`/`message`，找不到不抛错——供流程断言**机器自身热点**（名称 = `wifi.machine_name`）的信号强度；仿真传输下按仿真器机器名模拟扫到，详见 [WIFI.md](WIFI.md) §4.2 |
+| `host_wifi_connect` | `ssid`（必填）、`password`（留空=开放热点）、`timeout_ms`（默认 20000）、`ip_prefix`（默认 `192.168.4.`）、`interface` 可选 | 电脑自动连机器热点（把员工手动点 WiFi 自动化）：生成并写入 Windows WLAN 配置文件 → `netsh wlan connect` → 轮询 WLAN API 当前连接与 `ipconfig`，连上目标热点且本机拿到 `192.168.4.x` 地址才返回 `{connected, already, ssid, ip, profile, interface, signal_quality, bssid, elapsed_ms, message}`，超时抛「电脑连接 WiFi 热点失败：…」（带最后状态/本机地址/可见热点）；纯电脑侧、不依赖设备链路；只支持 Windows；仿真下按 `ap_enabled`/`active_ap_ssid` 校验，名称不符或 AP 关闭报错，详见 [WIFI.md](WIFI.md) §4.3 |
 | `switch_transport` | `transport`（=tcp）、`match_name`、`host`、`tcp_port`、`timeout_ms` 可选 | 测试中段切换上位机链路（串口 → WiFi TCP）：host 留空先听 UDP 3333 广播发现，`match_name` 填机器名时按广播名精确匹配（匹配不到不连广播里的其它设备，退回通讯项配置地址——防止电脑同时连工厂网时切到别家机器）；多台无 match_name 报错要求明确 IP，切换后发一次状态探测验证，无应答按错误抛出；当前传输层为内置仿真时只记录参数不切链路（流程可继续走完后续项） |
 | `playing_file` | 无 | 当前加工文件路径与 MD5（0xB7，固件 1.0.9 未实现） |
 | `download_file` / `upload_file` | `path`、`local_path`、`timeout_ms` 可选 | 文件传输（0xB1~0xB6，MD5 握手、序号从 1 起，出错发取消帧）。`download_file` 的 `path` 必须是具体文件（目录路径报错）；`local_path` 指向目录时自动补远端文件名；超时错误附带当前阶段与期间收到的设备文本；手动页文件模式下拉只列文件，下载/上传默认单帧超时 30000 ms |
+| `tfcard_check` | `path`（默认 /sd）、`timeout_ms`（默认 8000）可选 | TF 卡快速检测：对目标目录发 `ls`，可读即 `ok=True`（**已格式化的空卡返回空目录也算通过**）；未插卡/未格式化 FAT32 时归一成 `ok=False` + 中文原因（固件 `format_if_mount_failed=0` 不会自动格式化裸卡，需人工格式化后插回，见 [A1S_TFCARD_UPGRADE.md](A1S_TFCARD_UPGRADE.md) §5）。空卡场景在固件升级后、TF 整包上传前排一项快速失败；`upload_tfcard_bundle` 建目录前也会自动做同样检测 |
 | `discover` | `timeout_ms` 可选 | 监听 UDP 3333 广播发现设备 |
 | `raw` | `command`、可选 `include_info`（G/M 代码把终帧前的信息行与 ok 一并返回）、`timeout_ms` | 透传任意文本指令 |
 | `raw_frame` | `frame`（完整帧 HEX 文本） | 手动控制「下发指令」HEX 模式：输入的就是下位机接收的字节（0x8668 帧），下发前按当前 CRC16 变体解析校验（坏帧报错不进设备），下发后收集应答帧 |
@@ -1242,7 +1265,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 8. `request`：发送并接收，保存到 `last_response` 和可选变量。
 9. `send`：只发送。
 10. `receive`：接收并保存变量。
-11. `execute`：执行 Modbus/J-Link 等特定操作。
+11. `execute`：执行 Modbus/J-Link 等特定操作。Carvera 的长操作（`firmware_upgrade` / `upload_tfcard_bundle` / `upload_file`）执行期间，执行器给协议挂进度回调，把进度写成测试项消息 `<标签> <n>%：<阶段>`（标签为 机器升级 / TF卡整包上传 / SD卡文件上传，与烧录的 `烧录 n%：…` 是同一约定），生产页按这个格式画出当前项的进度条；手动会话同样挂回调，进度放进状态快照的 `current_op_progress`（`{percent, message}`，操作结束清空）。
 12. `assert`：经 `resolve_value()` 解析实际值与期望值（支持 `${}` 模板和裸路径），执行断言并记录明细。
 
 **纯计算与台账动作 `calc` / `probe_alloc`**（不需要通讯项，与 `set` / `extract` 同组先执行）：`calc` 用安全求值器计算 `expression`（`${}` 模板已先渲染）写入 `variable`；`probe_alloc` 给无线探针分配地址——取 SN 中 R 后 7 位（前 2 位批次 + 后 5 位产品序列号），批次取非零位（01/10 取 1）与序列号去掉一个 0 的 4 位按序拼成 5 位候选（如 0100017 → 10017；排除 0/0xFFFF 与字节 0x0A/0x0D/0x23），查 `probe_addresses` 台账防重复、不共用（同 SN 复用未被他占的地址，撞号或旧地址不符规则时换主规则/同 7 位补充组合/哈希/全段空闲安全候选，仅 SN 为空返回空串），`source` 可选自定义 SN 来源（`${}` 模板），分配地址写入 `variable`、分配明细存 `save_as`（`mode` 目前为 `batch_serial_drop_zero`，兼容旧值 `last6_drop_zero`），供 Carvera 无线探针写地址（M470）与配对（M471）前使用。
@@ -1268,7 +1291,7 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 
 1. 调用 `_execute_run()`。
 2. 捕获未预期异常，把未完成项标记为 FAIL，并记录运行异常。
-3. 无论成功失败，最终关闭所有协议连接；调试会话移入 `debug_history`（保留最终变量快照与打印输出供弹窗查看）。
+3. 无论成功失败，最终先执行流程级运行收尾 `_run_finish_actions()`（见下），再关闭所有协议连接；调试会话移入 `debug_history`（保留最终变量快照与打印输出供弹窗查看）。
 4. 调用 `_finalize()` 生成正式报告（调试运行返回空 ID，跳过报告与上传）。
 5. 如果开启 `auto_upload`，把上传投递给独立的上传线程（`upload_pool`）：MES 慢或超时不占执行器工作线程，下一台照常执行；上传失败只记录，不删除报告。
 6. 如果设置了 `report_save_dir`（默认数据目录下的 `reports`），把本地 PDF 归档投递给独立的 `archive_pool` 线程（单 worker 串行写）：按「产品型号_SN_测试结束时间」写进 PASS / FAIL 子目录，写盘失败只记日志，不影响产线。
@@ -1302,6 +1325,14 @@ Carvera/Makera 雕刻机通讯规约（V0.16）：`0x8668` 帧头 + 长度 + 报
 9. 更新运行状态与产品最后测试时间。
 10. 插入 `reports`，利用唯一约束做最后防线。
 11. 返回报告 ID，供自动 MES 上传使用。
+
+### 收尾屏障与两级收尾动作（`_run_cleanup_actions()` / `_settle_devices()` / `_run_finish_actions()`）
+
+固件串行处理指令，“超时放弃等待”不等于“设备执行完了”：测试项超时、断言失败或被终止时，上一条指令可能还在设备上跑，这时下发的收尾动作会被拦住不发或得不到应答。所以收尾分两层，每层执行之前都先过一道**收尾屏障**：
+
+- **收尾屏障**（`_settle_devices(managed, item_prints, attempt, *, hard)`）：对本次收尾要用的每个连接调 `settle_device()`（见 7.5 的 `CarveraProtocol`；没有这个方法的协议跳过），上限 `SETTLE_TIMEOUT_MS`（30 秒）。`hard=True` 表示这次运行是操作员终止 / 调试中止（`_run_aborting(run_id)`：`aborted_runs` 里有它，或调试会话已 `aborted`），等满仍不停可以升级急停。屏障绝不抛错；等过设备（≥ 0.4 秒）或升级过 abort / 急停时由 `_settle_note()` 写一条 `设备落定：…` 到该项 `prints`（急停：提示设备已进 Alarm、下次测试前先解锁回零；abort 没停下：提示本次收尾动作可能被设备忽略），设备本来就空闲时只有一次状态探测、不留痕。
+- **测试项收尾清理**（`_run_cleanup_actions(step, context, protocols, flashers, item_path, item_prints, attempt, *, settle=False, run_id=None)`）：v1 重试循环与 v2 的 `_execute_test()` 在每次尝试的 `finally` 里调用，`settle=本次尝试是否没通过`。`settle=True` 时先过屏障（此时即使没配 `cleanup_actions` 也会进来——只为等设备落定），再逐条执行该测试项的 `cleanup_actions`：连接包 `begin_cleanup()` / `end_cleanup()`（收尾保护，忽略中止标记）、每条单独限时 10 秒、单独 `try/except`，失败记 `收尾清理第 N 个动作未成功`，绝不外抛、不改变 PASS / FAIL。详见[测试项收尾清理与立即中止机制](TEST_ITEM_CLEANUP_AND_ABORT.md)。
+- **流程级运行收尾**（`_run_finish_actions(run_id, protocols, *, hard=False)`）：`_run_safely()` 的 `finally` 里、关闭连接之前调用（在 `_finalize()` 之前，所以运行仍是 RUNNING、工位仍占用）。动作来自 `resolve_finish_actions(脚本快照)`（见 7.2；`disabled` 的跳过），**只用本次运行已经建立的连接**——按通讯项查本次运行的 `protocols` 缓存，没建立（Carvera 测试项都被屏蔽 / 没轮到就终止）或 `connected` 为假的通讯项不临时建连，对应动作记 `未下发：…`；连接先 `begin_cleanup()`、过屏障（`hard` 取的是 `_clear_interactions()` 清终止标记**之前**的快照 `operator_stopped`），再逐条经 `_execute_actions()` 以单动作子步骤执行（`FINISH_ACTION_TIMEOUT_MS` 10 秒，`ignore_controls=True` 不受调试断点与中止检查影响），默认三个操作在打印里显示 `FINISH_ACTION_LABELS` 的中文名（关主轴 M5 / 退出激光模式 M322 / 关外部输出 M852）。上下文只有流程变量与内置变量，没有测试过程中产生的变量。全部笔记追加到 `sequence` 最大的那个已执行测试项（`status IN ('PASS','FAIL')` 且未屏蔽）的 `prints_json`：`运行收尾：已执行：…`、`运行收尾第 N 个动作未成功`、`未下发：…`、`设备落定：…`；没有这样的测试项时只留日志。
 
 ## 7.7 `mes.py`：MES 报文和上传
 
@@ -1396,7 +1427,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | --- | --- | --- |
 | GET | `/api/scripts` | `list_scripts()`：列出流程及定义 |
 | POST | `/api/scripts` | `create_script()`：编译后创建 v1 |
-| POST | `/api/scripts/validate` | `validate_script()`：只校验不保存，返回全部错误 |
+| POST | `/api/scripts/validate` | `validate_script()`：只校验不保存，返回全部错误；编译通过与失败两种结果都另带 `warnings`（编译提醒，`compiler.lint_script()` 对提交的定义跑一遍，不改变 `valid`） |
 | PUT | `/api/scripts/{id}` | `update_script()`：编译后保存，版本自动加 1 |
 | DELETE | `/api/scripts/{id}` | `disable_script()`：逻辑停用，不删除历史追溯 |
 | GET | `/api/scripts/import-table/template` | `download_import_template()`：下载 Excel 导入模板（流程表格 + 流程信息 + 说明三张工作表），登录即可 |
@@ -1507,7 +1538,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 | POST | `/api/manual/carvera/connect` | 连接设备，body 四选一：`{"transport": "serial", "port", "baudrate"}` / `{"transport": "usb"}` / `{"transport": "tcp", "host", "tcp_port"}` / `{"transport": "simulator"}`。校验参数（422）→ 释放已有会话 → 建连并查询一次状态；失败返回 422 `连接失败：…` 且不留会话（串口/USB 随即释放）。成功返回 `message`（含当前状态）、`connection` 快照与首屏 `status`。`transport: "usb"` 走整机 MakeraZ1 的 WinUSB bulk（VID 303A / PID 4002），`port` 可留空表示自动识别串口 |
 | POST | `/api/manual/carvera/disconnect` | 断开并释放串口/USB/TCP：调用协议的 `release()`，之后任何调用（含在途请求）都不会自动重连；没有连接时返回「当前没有连接」 |
 | GET | `/api/manual/carvera/connection` | 当前连接快照：未连接为 `{"connected": false}`，否则含 `transport` 与 `port/baudrate` 或 `host/tcp_port`、`connected_at`。页面进入时据此恢复显示，不会触发建连 |
-| POST | `/api/manual/carvera/execute` | 对当前会话执行任意设备操作（body `{"operation", "params"}`）；未连接返回 409「设备未连接…」，不会用保存的配置自动建连。会话内仿真状态在指令间保持 |
+| POST | `/api/manual/carvera/execute` | 对当前会话执行任意设备操作（body `{"operation", "params"}`）；未连接返回 409「设备未连接…」，不会用保存的配置自动建连。会话内仿真状态在指令间保持。会话一次只执行一条指令，忙门禁按读写分类：会改设备的指令在上一条未完成时立即 422「设备忙：…已拦截本次…避免排队堆积」；只读查询（`ManualCarveraSession.READ_OPS`：`status` / `diagnose` / `config_get` / `version` 等）等 `_cmd_lock` 最多 30 秒（`READ_LOCK_TIMEOUT_S`）再执行，等满才 422「设备忙：指令（…）仍在执行中，已等待 30 秒放弃本次…」；文件传输期间一律立即 422「设备正在传输文件…」；`hold` / `resume_hold` / `abort` 等控制指令照旧最多等 3 秒 |
 | GET | `/api/manual/carvera/ports` | 枚举工作站串口：`{"driver_available", "ports": [{"device", "description", "hwid"}], "makera", "auto_port", "auto_reason", "usb_devices"}`（按端口名自然排序）；`usb_devices` 为名字含 Makera 的 USB 设备（整机 WinUSB 无 COM 口，页面据此提示改 USB 直连） |
 | GET | `/api/manual/carvera/discover?timeout_ms=` | UDP 3333 广播发现设备（默认 3000 ms）：`{"devices": [{"name", "ip", "port", "busy"}]}`；网卡不可用返回 422 |
 | GET | `/api/manual/carvera/comm-log?limit=` | 通讯调试日志（`carvera.COMM_LOG` 内存环形缓冲 500 条）：TX/RX 帧（含 hex）、连接事件、丢帧计数、UDP 发现与传输进度 |
@@ -1569,14 +1600,14 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/backup` | 备份列表（新的在前）：名字、大小、本地时间、是否自动备份、库大小、固件文件数 |
-| POST | `/api/backup` | 立即创建一份手动备份（数据库在线备份 + 固件仓打成 zip），服务运行中即可 |
+| GET | `/api/backup` | 备份列表（新的在前）：名字、大小、本地时间、类型（手动 / 自动 / 安装更新前的快照）、库大小、固件文件数、带了哪些数据目录 |
+| POST | `/api/backup` | 立即创建一份手动备份（数据库 + 数据目录下全部现网数据 + 配置留档打成 zip），服务运行中即可 |
 | GET | `/api/backup/{name}/download` | 下载备份文件 |
 | DELETE | `/api/backup/{name}` | 删除一份备份 |
 | POST | `/api/maintenance/purge` | 立即执行一轮维护，返回 `{cycles, logs, backup, errors}` |
 | GET | `/api/audit-logs?username=&action=&limit=&offset=` | 操作日志（新的在前），按账号、操作名模糊筛选，附带可筛选的操作名列表 `actions` |
 
-恢复备份没有 API（必须在服务停止时做）：`python src/main.py --restore <备份文件.zip>`。
+恢复备份没有 API（必须在服务停止时做）：`python src/main.py --restore <备份文件.zip>`（打包版 `testsystem.exe --restore …`，主服务端带 `--hub`）。
 
 ## 7.10 `flasher.py`：固件烧录
 
@@ -1671,10 +1702,10 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 ### `backup.py`：备份与恢复
 
-- `BackupManager.create(auto=False)`：`sqlite3` 在线备份接口导出 `testsystem.db`（服务运行中也能备，拿到的是一致快照）+ 整个 `firmware/` + `manifest.json`（备份时间、库字节数、固件文件数），打成 `backups/testsystem-YYYYMMDD-HHMMSS.zip`（自动备份多一段 `auto-`，同一秒内撞名追加 `-2`、`-3`）。先写 `.partial` 写完再改名，中途失败不会留下半截文件。
+- `BackupManager.create(auto=False, kind=None)`：`sqlite3` 在线备份接口导出数据库（服务运行中也能备，拿到的是一致快照）+ 数据目录下除 `backups/`、`logs/`、`updates/`、`restore-previous/` 外的**每个**子目录（固件仓 `firmware/`、运行包、NC 文件、报告、摄像头图片……以后新增的数据目录不用改这里就自动被覆盖）+ 数据目录下的其它文件（不含 PID）+ 生效配置文件的留档副本（放在 `conf/`，恢复时不覆盖现网配置）+ `manifest.json`（格式 2：备份时间、程序版本、备份类型、库字节数、各目录的文件数与字节数、文件清单、跳过了什么），打成 `backups/testsystem-YYYYMMDD-HHMMSS.zip`（自动备份多一段 `auto-`，安装更新前的快照多一段 `pre-update-`，同一秒内撞名追加 `-2`、`-3`）。先写 `.partial` 写完再改名，中途失败不会留下半截文件；写之前按原大小的 1.2 倍检查磁盘剩余空间，不够就不写。主服务端用同一个类（`db_file_name="hub.db"`），备份的是全部终端汇总上来的数据。三种类型：手动 / 自动 / 安装更新前的快照（`pre_update` 快照只留最近 3 份，单个超过 512 MB 的目录跳过并记在清单里）。
 - `list()` / `describe(path)` / `path(name)` / `delete(name)`：名字必须符合 `NAME_PATTERN`（防止 `../` 之类路径穿越）；清单读不出来的标 `broken`。
-- `prune(keep)`：只删旧的**自动**备份，手动备份不受影响；`latest_auto_time()` 按文件名取最近一份自动备份的时间；`auto_backup_if_due(interval_hours, keep)`：距上次自动备份超过间隔才备，备完按份数轮换。
-- `restore_backup(archive_path, data_dir)`：`service_pid()` 发现 PID 文件记录的服务进程还活着就拒绝；校验 zip（必须是有效 zip、含数据库、条目不越出临时目录）→ 备份里的库必须打开并通过 `PRAGMA integrity_check` → 当前数据（库及其 `-wal/-shm/-journal`、固件仓）整体挪到 `restore-previous/<时间戳>/` → 解包新数据。任何一步出错都在动原文件之前退出。
+- `prune(keep)`：只删旧的**自动**备份，手动备份不受影响；`prune_pre_update(keep)`：轮换安装更新前的快照；`latest_auto_time()` 按文件名取最近一份自动备份的时间；`auto_backup_if_due(interval_hours, keep)`：距上次自动备份超过间隔才备，备完按份数轮换。
+- `restore_backup(archive_path, data_dir, db_file_name, pid_file_name)`：`service_pid()` 发现 PID 文件记录的服务进程还活着就拒绝；清单里记录的库名与本次角色不一致（终端 `testsystem.db` / 主服务端 `hub.db`）也拒绝；校验 zip（必须是有效 zip、含数据库、条目不越出临时目录，只解压清单登记的数据目录与文件）→ 备份里的库必须打开并通过 `PRAGMA integrity_check` → 当前数据（库及其 `-wal/-shm/-journal`、清单登记的每个数据目录与文件）整体挪到 `restore-previous/<时间戳>/` → 换成备份里的那一份（备份时没有的目录恢复后也没有，原来的在 `restore-previous` 里）。格式 1 的老备份（只有数据库与固件仓）按原行为只恢复固件仓。任何一步出错都在动原文件之前退出。
 
 ### `maintenance.py`：后台维护
 
@@ -1701,13 +1732,15 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 ### 配置文件：`config_file_path()` / `load_file_settings(path)`
 
-- 位置：环境变量 `TESTSYSTEM_CONFIG` 指定的文件（必须存在），否则程序所在目录下的 `testsystem.conf`，都没有返回 `None`。
+- 位置：环境变量 `TESTSYSTEM_CONFIG` 指定的文件（必须存在）；否则打包版先找程序目录的**上一级**（与启动脚本同级）的 `testsystem.conf`，再找程序目录里的（0.15.1 及更早的旧布局）；源码运行找当前目录下的 `testsystem.conf`；都没有返回 `None`。主数据服务端 / 云端换文件名（`testsystem-hub.conf` / `testsystem-cloud.conf`），规则相同。
 - 格式是 TOML，用标准库 `tomllib` 读，认这些段：`[server] host / port / ssl_certfile / ssl_keyfile`、`[paths] data_dir`、`[security] secure_cookie / login_hints`、`[log] level`，以及终端预置主服务端连接的 `[hub] url / enabled / enroll_code / discovery / discovery_port`（合并成 `Settings.hub`，启动时由 `app.apply_hub_provisioning()` 写进同步配置）。主数据服务端的 `[hub]` 段另由 `hub/config.py` 读。不认识的键**忽略**（旧版本程序也能读新版本的配置文件）；认得的键类型不对、端口越界、级别不认识则抛 `ConfigError`。相对的 `data_dir` 按配置文件所在目录算——整个部署目录挪到别处不用改配置。
 - `_load_toml()` 按（路径、修改时间、大小）缓存解析结果：`flasher.firmware_dir()` 这类运行中会反复调用的函数不必每次读文件，改了配置文件也会自动失效。
 
-### 打包与源码的位置差异：`is_frozen()` / `program_dir()` / `default_data_dir()` / `static_dir()`
+### 打包与源码的位置差异：`is_frozen()` / `program_dir()` / `data_dir_for()` / `default_data_dir()` / `migrate_legacy_layout()` / `static_dir()`
 
-打包版（`sys.frozen`）的“程序目录”是可执行文件所在目录，前端页面在 `sys._MEIPASS` 下的 `testsystem/static`；源码运行的“程序目录”是当前工作目录，前端页面是包内的 `static/`。数据目录默认是程序目录下的 `data`——所以打包版不再跟着启动时的工作目录走（从“启动.bat”、快捷方式、systemd 启动都不会各建一个数据库）。
+打包版（`sys.frozen`）的“程序目录”是可执行文件所在目录，前端页面在 `sys._MEIPASS` 下的 `testsystem/static`；源码运行的“程序目录”是当前工作目录，前端页面是包内的 `static/`。数据目录默认在程序目录的**上一级**、与程序目录并列（终端 `data`、主服务端 `hub-data`、云端 `cloud-data`；源码运行仍是当前目录的 `data`）——所以打包版不再跟着启动时的工作目录走（从“启动.bat”、快捷方式、systemd 启动都不会各建一个数据库），在线更新整个换掉程序目录时数据原地不动。
+
+`migrate_legacy_layout()`：0.15.1 及更早的打包版把 `data/` 与 `testsystem*.conf` 放在程序目录**里面**，新版本第一次启动时把它们挪到外面，只在打包版且**没有歧义**时做——配置文件是“程序目录里有、外面没有、没用 `TESTSYSTEM_CONFIG` 显式指定”才挪；数据目录是“按配置算出的生效目录正好是新的默认位置、新位置还没有库、老位置有库”才整目录改名挪过去（同一块磁盘上瞬间完成）。配置把数据目录明确指到程序目录里面的就不动，启动时打印说明提醒改配置；挪不成（被占用）也不影响启动，沿用原位置并在重启时再试。返回（给人看的说明，启动时打印；没挪成时是这次要继续沿用的老数据目录）。
 
 ### 生效配置：`set_active_settings()` / `data_dir()` / `secure_cookie()`
 
@@ -1751,6 +1784,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - `import_table(data, sheet, *, comm_items, comm_labels) -> dict`：读表 + 转换的组合，返回接口需要的全部字段（`sheet`、`sheets`、`meta`、`rows`、`comm_items`、`definition`、`valid`、`errors`、`warnings`）。`comm_items` 是“通讯项名字 → 协议类型”、`comm_labels` 是“显示名 → 名字”，由 `app.py` 从 `protocol_configs` 表取。`read_workbook()` 按表头是否有「动作序号」列区分简易/详细格式；详细格式由 `_build_detail_definition()` 解析（第一行测试项信息，后续每行动作，按 `DETAIL_STEP_KEYS`/`DETAIL_ACTION_KEYS` 归组，`_parse_detail_action()` 生成动作并把未直接映射的字段从「动作参数(JSON)」合并回来）。
 - `export_workbook(definition) -> bytes`：把 v1 步骤式流程写成详细格式工作簿（「测试流程」+「流程信息」（含流程变量 JSON）+「说明」；`动作序号` 列用于导入识别；`_encode_text_cell`/`_encode_value_cell` 保证首尾空白、`json:` 前缀、数字/布尔/数组/对象等类型原样读回）。控制流（v2）与空流程抛 `FlowTableError`（接口转 422）。导出→导入可无损还原测试项字段与全部动作（17 种中除 `probe_alloc` 外的 16 种，包括 `confirm`/`input`/`camera_view`/`read_signals`/`calc`/`ble_provision` 及高级字段）。
 - `template_workbook() -> bytes`：生成简易导入模板——「测试流程」（8 行仿真器示例；动作 / 判定方式 / 失败后 / 编码 / 协议列带下拉选项）、「流程信息」、「说明」。
+- 「流程信息」表的 `_INFO_KEYS` 另认「运行收尾动作」/「收尾动作」一行：`_read_info()` 按 JSON 解析成 `finish_actions`（解析不了就原样交给 `compile_script()` 报「finish_actions 必须是动作数组」，这类错误不带行号），简易与详细两种格式的构建器都把它并进定义；`export_workbook()` 的「流程信息」里原样写回（没写该字段留空、`[]` 写 `[]`、自定义写动作数组）。
 
 上限：文件 5 MB（接口层）、解压后 50 MB、100 行（与 `compile_script` 对 v1 流程的上限一致）。表格只能表达按顺序执行的步骤；条件 / 循环 / 并行 / 子流程不在表格里，导入后在流程编排里补；结构化帧、按字段拆分、CAN 的收发 ID 等导出时写入「动作参数(JSON)」列以便无损往返。
 
@@ -1818,7 +1852,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 
 ## 8.6 流程编排页与大纲编辑器
 
-`pages/ScriptsPage.vue`：页头一行标题与概况（「流程编排」+ 一句说明 + 流程总数 / 启用数），下面是一体式**工作台**——一块面板内左右分栏（左侧 252px 流程库 + 右侧编辑器，一条分隔线），不再是两张卡片并排。流程库头部是标题与折叠按钮（「«」折叠成窄把手，状态记 localStorage `pilot.scriptLibraryCollapsed`）；下面一行是「＋ 新建流程」（主按钮）/「导入」/「导出全部」与搜索、状态筛选；按产品分组的列表条目名称占满宽度，每条右侧的「⋯」菜单收起下载 JSON / 导出 Excel / 复制 / 停用启用 / 删除（不再在行内堆一排小按钮），组头 hover 露出「＋」。编辑器头栏分两行：第一行流程名（行内输入）+ 格式芯片（v1/v2）+ 版本芯片（脏时“● 未保存”）+ ↶ / ↷ 撤销重做 +「编译校验」「单步调试」与 v1 的「导出 Excel」（均为轻量工具按钮）+ 主按钮「保存新版本」（Hub 模式下是「保存草稿」，发布用流程发布条）；第二行是元信息行——产品型号 / 绑定工站 / 失败复测上限直接平铺成字段，加「全部项询问复测」一键勾选（一键设置流程里全部测试项的 `retry_ask`，勾选框上带 n/N 计数）——右侧是简易/专家开关（只在流程图模式显示，与大纲工具行的开关共用同一记忆）和编辑模式切换（列表 / 大纲 / 流程图 / JSON）。未保存更改用修订号计数与已保存草稿引用跟踪（任何编辑递增 `draftRevision`，保存后 `markSaved()` 对齐；撤销/重做回到已保存草稿时不会误报未保存；保存防串写等需要精确对比的场景单独 stringify），Ctrl/Cmd+S 快捷保存，保存前调用 `/api/scripts/validate` 编译校验，结果以头栏下的横幅展示（报错可点击定位，流程图模式自动切过去定位到对应卡片）。导出 Excel 走 `POST /api/scripts/export-table`（当前草稿，含未保存修改）或 `GET /api/scripts/{id}/export-table`（已保存流程）。编辑区高度 `calc(100vh - 250px)`（最小 420px），随窗口撑满。
+`pages/ScriptsPage.vue`：页头一行标题与概况（「流程编排」+ 一句说明 + 流程总数 / 启用数），下面是一体式**工作台**——一块面板内左右分栏（左侧 252px 流程库 + 右侧编辑器，一条分隔线），不再是两张卡片并排。流程库头部是标题与折叠按钮（「«」折叠成窄把手，状态记 localStorage `pilot.scriptLibraryCollapsed`）；下面一行是「＋ 新建流程」（主按钮）/「导入」/「导出全部」与搜索、状态筛选；按产品分组的列表条目名称占满宽度，每条右侧的「⋯」菜单收起下载 JSON / 导出 Excel / 复制 / 停用启用 / 删除（不再在行内堆一排小按钮），组头 hover 露出「＋」。编辑器头栏分两行：第一行流程名（行内输入）+ 格式芯片（v1/v2）+ 版本芯片（脏时“● 未保存”）+ ↶ / ↷ 撤销重做 +「编译校验」「单步调试」与 v1 的「导出 Excel」（均为轻量工具按钮）+ 主按钮「保存新版本」（Hub 模式下是「保存草稿」，发布用流程发布条）；第二行是元信息行——产品型号 / 绑定工站 / 失败复测上限直接平铺成字段，加「全部项询问复测」一键勾选（一键设置流程里全部测试项的 `retry_ask`，勾选框上带 n/N 计数）与末尾的「运行收尾」下拉（默认：关主轴 · 退出激光模式 · 关外部输出 / 自定义动作 / 不执行，对应流程字段 `finish_actions` 的缺省 / 动作数组 / `[]`；选「自定义动作」时元信息行下方挂 `flow/FinishActionsEditor.vue`，首次切入预填默认三条；JSON 模式里还有没解析的输入时不允许切换档位）——右侧是简易/专家开关（只在流程图模式显示，与大纲工具行的开关共用同一记忆）和编辑模式切换（列表 / 大纲 / 流程图 / JSON）。未保存更改用修订号计数与已保存草稿引用跟踪（任何编辑递增 `draftRevision`，保存后 `markSaved()` 对齐；撤销/重做回到已保存草稿时不会误报未保存；保存防串写等需要精确对比的场景单独 stringify），Ctrl/Cmd+S 快捷保存，保存前调用 `/api/scripts/validate` 编译校验，结果以头栏下的横幅展示（报错可点击定位，流程图模式自动切过去定位到对应卡片）；响应里的 `warnings`（编译提醒）另起一条琥珀色横幅（`.validation.warn`，与错误的红色横幅分开），条目同样经 `locateError` 定位，toast 写「脚本编译校验通过（有 N 条提醒，见下方）」。导出 Excel 走 `POST /api/scripts/export-table`（当前草稿，含未保存修改）或 `GET /api/scripts/{id}/export-table`（已保存流程）。编辑区高度 `calc(100vh - 250px)`（最小 420px），随窗口撑满。
 
 四种编辑模式共享同一份草稿（互斥挂载，任一时刻只渲染一个；默认跟随流程格式：步骤式进列表、控制流进大纲，用户手动切过之后本次会话内尊重用户的选择，格式变化不再自动跳）：
 
@@ -1841,7 +1875,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - `pages/ManualPage.vue`：一屏三段布局（`.mk-root` 容器查询，窄屏自动上下堆叠）——**顶部机器状态条**（连接标签 / 运行状态 / 刀号 F / 进给·转速 / 温度 / 进度 + 刷新 / 断开 / 回零 `$H` / 解锁 `$X` / 急停），**中部三栏**：左栏坐标 DRO（机床 G53 / 工件 G54 切换 + G54 偏置，`pilot.manual.droFrame` 记住选择）与点动面板（步距 0.01 / 0.1 / 1 / 10 / 100 mm；「连续」= 按住用 `move`（G91 G1）按进给速度分段走、松开即停、单次最多 30 mm，`pointerdown/up` + `setPointerCapture`；方向按机床行业标准坐标系标注：X+ 刀架右移、Z+ 抬刀、**Y+ 工作台前进**——编程坐标是刀具相对工件，A1S 的 X / Z 动刀架、Y 动工作台；回间隙位 / 回工件原点 / 设工件原点 / 工件 Z 清零；行程常量 `TRAVEL` = 302 / 212 / 121），中栏 3D 机床模型（`defineAsyncComponent` 懒加载 `CncModel3D.vue`，见下）与其上的工具条（视角 等轴测 / 前 / 俯 / 左、外壳 半透明 / 隐藏 / 实体、坐标系 / 刀路 / 跟随刀尖 / 摄像头开关、⟲ 回正、▶ 演示刀路、图例、「清空刀路」；工具条与图例的高度用 `ResizeObserver` 量成 `padTop` / `padBottom` 传给 3D 组件，取景与居中都避开这两块；演示提示跟在按钮后面随工具条换行；「▶ 演示刀路」只在 `machineBusy`（run/hold/jog/home）时禁用、未连接也能点，`@demo-end` 把 `demoOn` 置回 false，终端里发离线指令 `runOffline` 也会退出演示），右栏指令面板（`manualOpGroups` 分组页签用 `TAB_LABEL` 短标签 + 搜索过滤；成对的开关指令由 `TOGGLES` 合并成一个切换行——状态点优先取 `diagnose` / `status` 回读、设备不回读的按本地记录，默认参数见 `TOGGLE_DEFAULTS`，开 / 关两次执行的结果都回显在同一行；带参数指令行内字段与执行结果回显）与状态格；**底部**指令发送终端与执行日志。**连接卡是盖在 3D 视图上的浮层**（`.mk-connect`）：未连接时打开，已连接后点状态条的连接标签再打开（换连接 / 断开 / 返回手动控制）；串口 / USB / WiFi 分段选择、串口下拉 + 波特率、设备 IP / TCP 端口 + UDP 扫描、内置仿真入口，上次的连接参数存 `localStorage`。摄像头小窗（`CameraLiveView`；TCP 连接时直接用连接的 IP、否则在小窗里填 IP；摄像头走设备 WiFi 通道，与控制连接互不影响。**双击画面放大**：`.mk-pip` 加 `big` 类变成盖在 3D 视图区正中的大画面（`pipBig`，仅当有 `cameraHost` 时可放大；再双击 / `Esc` / 点 `.mk-pip-mask` 遮罩还原，关闭摄像头自动还原；标题条写「机载摄像头 · 双击画面还原」。只有 `.mk-pip-live` / `.camera-stage` 吃满剩余高度，标题条与地址表单 `flex: none`）默认关闭，随视图偏好一起记忆（`pilot.manual.viewPrefs`：外壳 / 坐标系 / 刀路 / 跟随 / 摄像头）。**指令发送终端**：文本模式把 `?` / `M3 S1000` 等按固件收包格式自动组帧（0xA1 单字节 / 0xA2 多字节，XMODEM CRC16），HEX 模式粘贴完整帧按 0x8668 结构校验后原样下发（`execute("raw_frame")`）；输入后 300ms 防抖调 `POST /api/manual/carvera/frame` 预览实际字节 / 解析结果（只解析不需要连接），回车或「发送」后应答解析进终端与执行日志，↑ / ↓ 翻历史，常用指令快捷按钮。**显式连接**：未连接时所有控制置灰、不轮询；连接后页面自身 0.8 秒状态轮询（运行 / 点动 / 回零期间约 0.25 秒；共享仓库仍是 2 秒一轮、上一轮未返回时跳过）。进入页面只调 `/connection` 恢复显示（不建连）；离开页面（路由切换或 `pagehide`）用 `sendBeacon` 调 `disconnect` 释放串口；执行中收到 409 即回到未连接。
 - `components/DeviceFileManager.vue`：手动页「文件」页签顶部的**设备文件管理**（版式对齐 Makera Studio「文件存储」页：路径面包屑 + 名称 / 修改日期 / 大小三列，文件夹恒在文件前、点表头排序）。组件用 `v-show` 常驻（`ManualPage` 传 `active`），切页签不丢当前目录与上传任务；进入页签 / 连上 / 换设备时列目录，断开清空。**列目录**走 `GET /api/manual/carvera/files`（只用当前手动连接，未连接 409；后端还是旧进程没这个接口时提示「重启服务」而不是甩一句 404）；**上传**走 `POST /api/manual/carvera/files/upload`（请求体是文件原始字节），多文件排队逐个传，同名先 `confirmDialog` 确认覆盖（取消即跳过这些文件），传完刷新并核对每个文件确实出现在目录里（没有就标红——文件名不被机器支持时设备可能把它存成别的名字）；**新建文件夹**复用 `mkdir`（名称不许带空格：固件按空格分参数）。会话快照里 `current_op` 为 `upload_file` / `download_file`（含下方指令卡发起的传输）时视为设备被占用：目录导航 / 刷新 / 新建停用，传输结束后自动补一次列目录；点文件行只是回填路径（`select` 事件 → `ManualPage.onFileSelect` 写入下载 / 删除 / 重命名指令卡的参数框），不碰设备。请求序号 `loadSeq` 丢弃迟到的旧目录响应。
 - 设备文件接口（`app.py`）：`GET /api/manual/carvera/files` 与 `POST /api/manual/carvera/files/upload` 经 `_manual_exec_context()` 拿当前会话的协议实例与指令入口（不持 `_manual_lock` 执行，传输跑几分钟也不挡状态查询）；上传内容先落 `TemporaryDirectory` 再走 `upload_file`，单文件上限 `MAX_MANUAL_UPLOAD_BYTES`（64 MB），设备文件名校验 `_device_file_name`、目录规范化 `_device_dir_path`（比 `/api/protocols/carvera/files` 多拦 `..`）。与 `/api/protocols/carvera/files` 的区别：未连接直接 409，不拿通讯配置页的配置临时建连。`carvera.parse_list_entry` 按行尾的「数字大小 + 日期」切名称（收集层 `_collect_load` 已把名称里的 0x01 还原成空格），带空格的设备文件名不会被截断。
-- 后端会话：`app.py` 的 `_manual_session`（`_manual_lock` 保护）保存当前协议实例，`connect` 建连、`disconnect` 调 `protocol.release()`。`release()` 置 `_released` 标记并关闭串口/TCP，之后读写一律抛「连接已断开」，因此断开后在途请求、迟到的心跳都不会触发自动重连把串口重新占住。
+- 后端会话：`app.py` 的 `_manual_session`（`_manual_lock` 保护）保存当前协议实例，`connect` 建连、`disconnect` 调 `protocol.release()`。`release()` 置 `_released` 标记并关闭串口/TCP，之后读写一律抛「连接已断开」，因此断开后在途请求、迟到的心跳都不会触发自动重连把串口重新占住。手动控制的会话实现在 `manual_session.py` 的 `ManualCarveraSession`（后台 500ms 状态 / 700ms 诊断轮询、指令串行 `_cmd_lock`、点动软限位与 Alarm 预检，见 [MANUAL_INTERACTION.md](MANUAL_INTERACTION.md)）。忙门禁按读写分类（2026-12-27）：`READ_OPS`（状态 / 诊断 / Config 读取 / 版本 / 机型等只读查询）被另一条指令挡住时等锁最多 30 秒（`READ_LOCK_TIMEOUT_S`）再执行，不再立即 422；会改设备的指令照旧立即 422「…已拦截本次…」；文件传输期间一律立即 422。机器配置页的整页读取（57 个 `config_get`）同时改成逐条串行下发（`MachineConfigTab.vue`），不再一次并发打满会话。
 - `pages/ProtocolsPage.vue`：左侧通讯项导航**按协议类型分组**（组头：符号 + 类型名 + 驱动状态 + 「＋」新建；组内内置项在前、自定义项按创建顺序，`#/protocols?name=通讯项名字` 直达某一项、`?new=协议类型` 直接弹出新建，页面已打开时改地址参数同样生效），右侧按协议元数据动态生成字段表单 + 「设备信号（点表）」区（`components/SignalPointTable.vue`：内置信号只读可试读、自定义信号增删改并入 `config.signals`，试读调 `POST /api/protocols/{name}/signals/test` 用当前未保存配置临时连接）+ 完整 JSON + 连接测试；自定义通讯项在标题处就地「改名」（不用 `window.prompt`——内嵌浏览器不支持）、底部「删除」（被启用中的流程引用时后端 409 并列出流程名）；页底 Carvera 通讯日志（可折叠、可下载 .log）。右侧表单有未保存的修改时标题旁出现「有未保存的修改」标记，切换通讯项或离开页面（`onBeforeRouteLeave`）都会先确认；「测试连接」用表单里的当前参数验证但**不保存**（通过后提示“配置尚未保存”）。TCP / WiFi / Modbus TCP 的连接参数里有「允许多个连接共用」开关（`allow_shared`），默认关——这些设备按独占资源登记（见 7.9 的“通讯资源占用”）。
 
 ## 8.8 MES、固件、报告与账号页
@@ -1866,7 +1900,7 @@ Pydantic 在业务函数之前拒绝缺失或类型明显错误的请求。
 - `ConfirmDialog.vue`：`confirm.ts` 的界面（常驻 `App.vue`）：取消在左、确认在右，Esc / 遮罩都算取消。
 - `InteractionModal.vue`：人工确认 / 人工输入数值弹窗（`mandatory` 模式的 `AppModal`）。接收页面轮询到的运行详情，`interactions` 非空就弹窗：显示测试项名、提示文字、设备诊断状态面板（`interaction.diagnostics` 存在时渲染 `DeviceDiagnosticsPanel.vue`，弹窗宽度随之放宽到 640px）、倒计时（配了超时）；数值弹窗有输入框 + 单位 + 允许范围，前端先按范围拦一道，后端 422 的提示显示在弹窗里。是非题（`lib/inputMode.ts` 判断：动作显式的 `input_mode` 优先，否则允许范围恰好 0~1、没填单位、提示文字以问号结尾）不显示输入框，改成「否 / 是」两个按钮，分别提交 `input` + `0` / `1`（与手输等价，断言照常判断）。弹窗还承担执行器发起的两类问询：`kind=retry_ask`（测试项勾了 `retry_ask`，失败后问「重新测试此测试项 / 继续」）与 `kind=continue_ask`（运行带 `ask_on_fail`，步骤失败后问「继续后续测试 / 终止测试」，选继续覆盖该步骤 `on_fail=stop`）。按钮「终止测试」（二次确认后 `abort`）与「确认继续 / 提交数值 / 是 · 否」。「确认继续」与是 / 否按钮都不自动获焦（回车、扫码枪的换行不会替员工点掉确认或替员工选）；数值弹窗出现或切换时焦点进输入框，窗口重新获得焦点时也把焦点放回去。409（交互已被别处处理 / 已超时）静默当作已处理。发出 `done` 后页面立刻刷新一次运行状态。生产执行台（`ProductionPage.vue`）与单步调试窗口（`DebugModal.vue`）各挂一个。`kind=camera_view` 的交互由 `CameraLiveModal.vue` 接管，这里跳过。
 - `DeviceDiagnosticsPanel.vue`：人工弹窗里的「设备诊断状态」面板（`InteractionModal` 在交互带 `diagnostics` 时渲染）。分组展示「设备操控 → 设备诊断」页的变量（基本控制 / 状态监测 / 设备信息三组，只列测试项 `diagnostic_params` 勾选的那些；状态监测含 X/Y/Z/A 限位、探针、校准、急停、上盖开关、MQL、扩展输入（集尘器））；变量标签/取值定义与 `DiagnosticsPage.vue` 共用 `lib/deviceDiagnostics.ts`（新增/改名诊断变量改那一份，两处同步）。
-- `MachineStatusCard.vue`：设备诊断标签顶部的「机器状态」卡——**一行紧凑状态条**（`.status-strip`：运行状态 + 加工进度条占 1.5 份宽，刀具 T / 主轴 S / 进给 F / 激光 L / 探针 P 各一格，`flex-wrap` 窄屏自动折行），原始状态 JSON 收在右上角按钮里；与手动控制共享 `carveraConnection` 的连接与状态。探针电压为 0（机器上报 `W:0.00` = 控制器开机以来没收到无线探针的电压上报，固件只在收到上报时才更新、不轮询）时显示「无数据」并用 `title` 挂 `PROBE_ZERO_HINT`（`constants.ts`，与手动控制页状态格共用：按 Makera 官方排障首要原因是探针没和这台机器配对，附 10 秒自查步骤），不显示成「0.00 V」。
+- `MachineStatusCard.vue`：手动控制标签顶部的「机器状态」卡（设备诊断标签不再重复挂这张卡，只留基本控制 / 状态监测 / 设备信息三块）——**一行紧凑状态条**（`.status-strip`：运行状态 + 加工进度条占 1.5 份宽，刀具 T / 主轴 S / 进给 F / 激光 L / 探针 P 各一格，`flex-wrap` 窄屏自动折行），原始状态 JSON 收在右上角按钮里；与手动控制共享 `carveraConnection` 的连接与状态。探针电压为 0（机器上报 `W:0.00` = 控制器开机以来没收到无线探针的电压上报，固件只在收到上报时才更新、不轮询）时显示「无数据」并用 `title` 挂 `PROBE_ZERO_HINT`（`constants.ts`，与手动控制页状态格共用：按 Makera 官方排障首要原因是探针没和这台机器配对，附 10 秒自查步骤），不显示成「0.00 V」。
 - `CameraLiveView.vue`：摄像头实时画面拉流组件（弹窗与手动控制页共用）。直连设备摄像头通道 `ws://<IP>:82/ws_video`，`onopen` 发 `start_stream`，收到二进制帧（每帧一张 JPEG）转 `URL.createObjectURL` 换 `<img>`；文本帧忽略；断线自动重连（2 秒 ×3 次），卸载 / 换 IP 即断开并 revoke 画面内存；实时 / 连接中 / 重连 / 失败状态都有角标或说明。
 - `CncModel3D.vue`：手动控制页的 3D 机床模型（three.js + `OrbitControls`；与 SVG 示意图 `CncModel.vue` 是两个组件，SVG 版在 WebGL 初始化失败或网格加载失败时作兜底并附一行原因）。**模型是整机 CAD 装配体（`a1s-atc-000_asm.stp`）提取的真实网格**：脚本把 STEP 离散成 469 个零件、约 40 万三角形的网格，meshopt 压缩后作为静态资源随包分发（`lib/cncModel/a1s-atc.bin` + `a1s-atc.meta.json`，Vite `?url` 引入，打包时随 `static/assets` 收集；同一份数据也是原型片段的来源）。运行时 `lib/cncModel/machine.js`（纯 JS，类型面 `machine.d.ts`）的 `createMachineModule(THREE)` 只依赖 three 核心：内置纯 JS meshopt 解码器（宿主禁用 WebAssembly 时也能解，`lib.decodeScene`）、按桶（分组 × 材质）合并的静态网格、**运动组 `groups.{x,z,y,lid,door,shell,screen}`** 与旋转件（主轴转子 / 丝杆 / 风扇）、拖链弧长模型、效果层（灯带、照明、吹气、集尘、激光、探针状态灯与光环、浮动标签）。**外观是主题化科幻材质，不是实机涂装**：默认「曜石 · 霓虹」（`DEFAULT_THEME`；运行时另有 `holo` / `ice` / `violet` / `ember` 四套，页面只用默认）——PBR 材质 + 注入着色器的高光轮廓（fresnel rim）+ 台面全息网格 + 边光玻璃外壳（`pc`）+ 烟色亚克力（`smoke`，刀盒翻盖）+ 发光灯带 / 面板 / 状态灯，程序化柔光箱（PMREM）环境光照；**后期是自带的辉光链**（`makePost`：MSAA 半浮点渲染目标 → 阈值提亮 → 可分离高斯模糊 ×3 → ACES 合成，画布保持透明；不依赖 `EffectComposer`；帧时间 EMA 持续 > 40 ms 自动关掉后期退回直接渲染）。**运动与可见行为全部由运行时按机床状态驱动**：X 移动刀架（`groups.x`）与主轴滑块（`groups.z`，挂在 x 下）、Y 移动工作台（`groups.y`；刀库 / 探针座 / 刀盒翻盖 / 刀路都在台面坐标系里）、软限位 −302 / −212 / −121 与固件一致；**TOOLLOCKER 刀盒翻盖（`groups.lid`，挂在台面下）是纯机械联动、按工作台 Y 开合**：Y ≥ −20（工作台出来 / 回零 / 换刀位）时烟色亚克力盖板立在刀库后上方（CAD 姿态，朝前印白色 `TOOLLOCKER` 与 `12 + 1 ATC`），Y ≤ −70（工作台收进去加工）时依次抬起出槽 → 翻平 → 前移越过刀排 → 竖立盖在刀排正前方（同款烟色盖板 + 印刷字，刀具透过盖板可见），各段 smoothstep 过渡；位置来自 `A.lid = {hinge, center, closed}` 锚点（`build_scene.py` 的 `LID_HINGE / LID_CENTER / LID_CLOSED`），场景构建时把翻盖零件的实例矩阵平移到铰轴局部坐标、归入 `lid` 组（`rules.py`：面板 `smoke`、嵌入板 `rack`；原四连杆侧臂 `A1S-0018` 直接不进场景）。**刀具与无线探针**：12 支 1/8″ 短柄立铣刀（`TOOL_TOTAL = 50` mm、`TOOL_R = 1.5875`、刃长 `TOOL_FLUTE = 12` mm：钢色刀柄 + 螺旋刃纹理（CanvasTexture 斜纹，在圆柱上展开成螺旋）+ 端面倒角；刀尖落在夹座弹簧孔内、夹环上方只露约 13 mm，与实机一致，`RACK_TIP_DROP = 29.5`）按固件刀号 T1..T12（T1 最右）插在套环夹座里；无线探针（`PROBE`，62 mm：球头测针 → 锥形头 → LED 环 → 本体 → 充电带 → 顶盖 → 6 mm 尾柄；尺寸按 CAD 探针座 EDU-无线探针座 拟合的估计值）沉在座里（本体沉入座块、顶盖与夹环顶齐平），状态灯：座内充电黄、被触发 / 配对成功绿、探针激光红；换刀（`makeToolChange`，对应 M6 Tn）与探针取放（T9999）走「抬 Z → 到座上方 → 下到夹持高度 → 夹 / 放 → 抬 Z → 对刀器碰一下（刀库刀）→ 回停靠位」，`pickZ` 保证持刀刀尖正好落在就位刀尖（`slotTipY + toolLen − spindle[3]`）；激光模块 T8888 切换主轴头。**演示刀路（`makeDemo`，「▶ 演示刀路」）是整条链路的脚本演示**（不下发设备）：`makeDemo` 内部自建一个 `makeToolChange` 驱动器按阶段走完整流程——抬 Z / 台面出来（Y=0，刀盒盖打开）→ 取 T5（ATC 取放 + 对刀器对刀 + 回停靠位）→ 台面收进（Y ≤ −70，刀盒盖合上）切样件（cx −150 / cy −122，速比 1.25，主轴 12000、集尘 / 吹气 / 照明开）并在台面画刀路 → 台面出来开盖放回 T5 → 取无线探针 T9999 移到样件上方按 `PROBE_TOUCH` 点台面（探针触发灯绿）→ 抬刀、台面出来、放回探针 → 结束停在台面在外 / 刀盒打开；`start()/stop()/step(dt)` + `active` / `progress` / `segs`。组件离线 / 演示共用状态 `sim` 的初值改为 `{ x: MC.xPose, y: 0 }`（回零 + 台面在外：一打开就看到打开的刀盒盖、12 支刀与探针）；演示期间跳过 `offSim.step()` 并先 `offSim.stop()`（未连接也能演示，左栏 DRO / 刀号走离线快照跟着模型走）；演示自然走完发 `demoEnd`（父组件据此把按钮弹起），`demoEnded` 标志防止 props.demo 尚未回落时循环重播；`sim.probeTriggered` 在 `S === sim` 时按 `M.tool === -3` 且测尖贴面（+0.35 mm）计算（离线 / 演示都亮触发灯）。罩门（蛤式前罩，`door`）与 `setShell`（`glass` / `hidden` / `solid`）照旧；台面上有坐标标记（红 X / 绿 Y / 蓝 Z 三轴与机床原点 G53、行程域负向、刀具可达范围 300×200 青框与后 60 mm 刀库区橙虚线、工件原点 G54 三角架、刀尖十字与标签，按机床行业标准 ISO 841）和浮动标签。**两种驱动模式**：已连接设备时按共享仓库的实时状态 / 诊断（`status` / `diag` 与 `linkState` 合并的开关量：主轴、照明、吹气、集尘、外部输出、风扇、蜂鸣、对刀器供电、激光模式 / 测试、探针配对 / 探针激光——后两者设备不回读，按本地操作计时显示）驱动；**未连接时是离线预览**（`lib/cncModel/offline.ts` 的 `createOfflineSim`）：终端里发的文本 G 代码只在模型里走、不下发设备——支持 G0/G1/G2/G3（按直线插值）、G53/G54、G90/G91、G28、G92、G10 L20、G38.x 探测（碰到台面 / 工件 / 刀架即停回 `[PRB:…]`）、M3/M4/M5、M7/M9、M801/M802、M851/M852、M811/M812、M871/M872、M321 T8888、M6 Tn 换刀（同一套换刀序列）、`$H` / `$X` / `!` / `~` / `?`，超软限位像真机一样进报警；坐标 / 刀号 / 转速通过 `offline` 事件回传快照，左栏 DRO 跟着动。props：`x/y/z/a/wpos/rpm/tool/light/fan/laser/spindleOn/air/vacuum/extOut/machineFan/beep/toolSensorPower/probeCharge/timelapse/laserMode/laserTest/probePairing/probeLaser/stateName/door/labels/shell/axes/trail/follow/connected/view/clearSeq/demo/padTop/padBottom`；emits：`term`（终端应答）、`log`（执行日志）、`offline`（离线快照）、`demoEnd`（演示刀路自然走完）、`ready`；`defineExpose`：`setView` / `reset` / `clearTrail` / `runOffline(text)` / `probePaired()`。视角预设（`iso` / `front` / `top` / `left`，`setView()` 带补间）；`padTop` / `padBottom` 是工具条 / 图例盖住的高度，`fitDistance()` 按画幅与遮挡取景、`setViewOffset` 把注视点挪到可用区域正中，`⟲ 回正` / 双击 = `reset()`，「跟随刀尖」是软跟随；刀路轨迹与演示刀路照旧（台面坐标系里的加粗线段，预分配缓冲原位改数据）；**画布按 CSS 像素设置**（`setSize(w, h, false)`，`setViewport` / `setScissor` 传 CSS 像素），`ResizeObserver` 跟随容器，隐藏或零尺寸时跳过渲染；`prefers-reduced-motion` 下关掉舞台扫光动效；未连接且没走离线预览时根节点挂 `off` 类（画布压暗去色）。
 - `CameraLiveModal.vue`：摄像头实时画面弹窗（`mandatory`，生产执行台与单步调试窗口各挂一个）。接管 `kind=camera_view` 的交互（`InteractionModal` 跳过）：`mode=device` 内嵌 `CameraLiveView` 直连设备拉流；`mode=simulator` 显示仿真占位动画（角标注明无真实摄像头）；`mode=unavailable` 说明取不到设备 IP、提示人工目视。按钮「确认（画面已检查）」（`action=camera_view`）与「终止测试」（二次确认），倒计时同人工确认弹窗。
@@ -2329,8 +2363,8 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 ## 13. 部署与安全建议
 
 1. 用发布包部署（[部署手册](DEPLOY.md)）：Windows 工控机双击「启动.bat」，需要通电即用就再运行「安装开机自启.bat」（当前用户登录后自动弹出服务窗口，关闭窗口即停止服务）；Linux 服务器用 `install.sh` 装成 systemd 服务，异常退出自动拉起、串口走 `dialout` 组。不要用多个 Uvicorn worker 共用同一个物理工位。
-2. 数据目录放在可备份、权限受控的磁盘，不要放在源码目录同步盘中；发布包的数据目录在 `testsystem.conf` 的 `paths.data_dir` 里改（Linux 默认 `/var/lib/testsystem`，与程序目录分开，升级程序不动数据）。
-3. 定期备份数据：系统设置页可「立即备份」并下载，默认每天自动备份一份、保留 7 份在数据目录的 `backups/` 下（服务启动后先检查一次）。备份用的是 SQLite 在线备份接口，服务运行中也能备；不要直接复制正在写入的库文件。备份文件要定期下载到 U 盘或网盘——和数据放在同一块盘上，盘坏了就一起没了。恢复先停服务，再执行 `testsystem --restore <备份文件.zip>`（源码运行是 `uv run testsystem --restore …` 或 `python src/main.py --restore …`；恢复前的数据会挪到 `restore-previous/`）。只搬流程不搬数据时，用流程编排页的「下载 / 导出全部 / 导入流程」。
+2. 数据目录放在可备份、权限受控的磁盘，不要放在源码目录同步盘中；发布包的数据目录在 `testsystem.conf` 的 `paths.data_dir` 里改（Windows 包默认在解压目录下、与 `testsystem` 文件夹并列的 `data\`；Linux 默认 `/var/lib/testsystem`；都与程序目录分开，升级程序不动数据）。
+3. 定期备份数据：系统设置页可「立即备份」并下载，默认每天自动备份一份、保留 7 份在数据目录的 `backups/` 下（服务启动后先检查一次）。备份内容是数据库 + 数据目录下的全部现网数据（固件仓、NC 文件、报告、摄像头图片……）+ 配置文件的留档副本，用的是 SQLite 在线备份接口，服务运行中也能备；不要直接复制正在写入的库文件。备份文件要定期下载到 U 盘或网盘——和数据放在同一块盘上，盘坏了就一起没了。恢复先停服务，再执行 `testsystem --restore <备份文件.zip>`（源码运行是 `uv run testsystem --restore …` 或 `python src/main.py --restore …`；恢复前的数据会挪到 `restore-previous/`）。每台终端备份自己的数据，主服务端备份全部终端汇总上来的数据（`--hub --restore` 恢复）；在线安装更新前程序会自动再留一份数据快照（只留最近 3 份），回滚时用它还原。只搬流程不搬数据时，用流程编排页的「下载 / 导出全部 / 导入流程」。
 4. 只允许受信产线内网访问；跨网段时增加反向代理、TLS 和身份认证。
 5. 系统已有登录和角色权限，但仍不应直接暴露到公网；上线前修改所有初始密码（仍在用初始密码的账号登录后顶栏会一直提醒，登录页的初始账号快捷按钮也只对这类账号显示），HTTPS 环境启用安全 Cookie。
 6. MQTT、MES 密码存储在本地数据库，必须限制文件访问。
@@ -2379,6 +2413,7 @@ SN 绑定步骤建议同时校验产品返回 SN 与扫码 SN，避免扫了 A �
 - 流程导入导出与 Excel 表格（`tests/test_flow_transfer.py`）：模板自解析与往返、表头别名 / 顺序 / 多余列、「流程信息」与工作表选择、合并单元格与协议沿用、动作推断、延时行超时放宽、期望值类型规则、行错误与编译错误回映射到行列、重复步骤 ID、行数上限、坏文件与超限的 422、模板下载的附件文件名（RFC 5987）、权限（操作工不能导入表格但能下载模板）、通讯项按名字或显示名识别、导入 → 新建 → 仿真器跑通 PASS 且报告里有打印输出；Excel 导出详细格式：模板流程往返、全部动作（17 种中除 `probe_alloc` 外的 16 种）与扩展字段/类型/变量往返、v2 与空流程拒绝、详细表格行/列错误映射、两个导出接口（已保存流程 / 编辑草稿）与权限。
 - 运行配置与自检（`tests/test_config.py`）：命令行 > 环境变量 > 配置文件 > 默认值、配置文件发现顺序（环境变量 / 程序目录）、TOML 解析与错误提示、未知键忽略、相对数据目录、打包版默认数据目录（`sys.frozen` / `sys._MEIPASS`）、`--check` 通过 / 失败的退出码、`main()` 把日志写进文件并把 `log_config=None` 交给 uvicorn、启动报配置错误时不启动、端口占用处理的 POSIX（lsof）分支解析。
 - Windows 发布包（PyInstaller 目录式，`packaging/`）：在构建出的 zip 解压后实测——`testsystem.exe --check`（配置文件发现、前端页面文件、全部硬件驱动库可导入）、用 `testsystem.conf` 指定端口启动、首页与静态资源、Excel 模板下载 → 导入 → 新建流程 → 仿真器 PASS、JSON 流程校验 / 新建 / 替换成 v2 / 重复绑定 409、2 通道老化各跑 3 轮 PASS（每个通道一个子进程）、`--restore`、`启动.bat --check`。同时修掉了打包脚本里的三个问题：spec 用 `pkgutil.walk_packages` 枚举 python-can 接口会触发 ETAS 驱动 DLL 加载失败、`collect_data_files` 未导入、uvicorn 的隐藏导入列表与当前版本不符；以及 `.bat` 用 UTF-8 + `chcp 65001` 时 cmd 会把半行当成命令执行（对照实验可复现，改为打包时转 GBK）。
+- 在线更新沙箱实测（2026-12-27）：用真实的 0.15.1 Windows 发布包程序 + 当前更新器生成的安装脚本，在隔离目录（不碰产线数据、不弹窗口）里跑 10 个场景共 126 项断言全部通过——新布局正常安装（程序目录换成新版、根目录启动脚本换新、数据目录与配置原地不动、服务按原参数拉起、健康检查确认版本切换）、新版本起不来自动回滚并用安装前快照还原数据、主服务端角色安装（`--hub` 原参数拉起、`hub-data` 不动）、老布局（数据与配置还在程序目录里）的安装与回滚、同一程序目录里还有别的进程、程序目录改名失败、暂存文件丢失、旧进程不退出、健康检查版本不一致——后面这几种都不动程序，旧版本照常运行。配套单测：`tests/test_updater.py`（两种平台脚本的关键行、残留目录删除与端点、权限）、`tests/test_update_hub.py`、`tests/test_packaging.py`（发布包不带数据的最后一道闸）。
 - Linux 发布包：只做了静态检查（`bash -n`、全部 LF、systemd 单元字段），**未在真实 Linux 上构建和运行**（开发机没有 WSL / Docker）。
 - 单步调试（`tests/test_debug_and_manual.py`）：命令交接期间不受理新命令（用“清事件很慢”的事件对象把竞态放大到必然出现——修复前这条测试失败，修复后通过）；上一条命令还没被执行线程取走时不受理新命令；调试暂停期间占着工位时，扫码预检与开始测试的提示里带上是谁占的、且不把它当作活动运行，`debug-active` 能找回它（管理员可查、操作工 403），中止后工位释放。另在真实服务上用探针复核：暂停后立刻连发“单步 → 继续”各 40 轮，顺序连发 0 条丢失，两线程同时发 0 条被覆盖。按动作单步（`step_action`）：v1 / v2 / 循环 / 并行分支逐动作暂停、测试项边界不重复停、自动重试从第 1 个动作前重新暂停、动作断点（`继续` 停在指定动作前）、暂停时间不计入测试项时限与耗时、`only`/`from` 逐动作暂停、参数校验（`step_unit`、动作断点的写法 / 越界 / 直接执行模式拒绝）、动作列表只给流程编排权限；开始调试后立刻中止不会卡在暂停点上（把“检查完中止、还没标记暂停”的窗口用慢快照放大到必然撞上——修复前这条测试失败）。
 - 接口文档一致性（`tests/test_docs_coverage.py`）：`docs/API.md` 必须覆盖应用里的每一个接口，也不能留着已经删掉的接口；标“公开”的接口与代码里的 `_PUBLIC_API_PATHS` 完全一致。接口清单取自 OpenAPI（这一版 FastAPI 把 `include_router` 进来的认证路由放在 `_IncludedRouter` 里，`app.routes` 顶层看不到）。

@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hub_console_helpers import device_headers, login, make_device, make_hub
+import testsystem.config as config
 from testsystem.hub.app import create_app
 from testsystem.hub.database import HubDatabase
 from testsystem.hub.storage import ArtifactStorage
@@ -201,6 +202,28 @@ def test_install_self_flow(hub, tmp_path, monkeypatch):
     assert "源码运行" in response.json()["detail"]
 
 
+def test_leftover_dirs_listed_and_discarded(hub, tmp_path, monkeypatch):
+    """总览列出本机更新留下的目录；删除只认列出来的、不带数据的那两类（含数据的旧目录 409），
+    不在清单上的路径 409；这条路由不会被当成「平台名」去撤销更新包。"""
+    client = hub["client"]
+    monkeypatch.setattr(config, "program_dir", lambda: tmp_path / "pilot" / "testsystem")
+    failed = tmp_path / "pilot" / "testsystem.failed-20260101-000000"
+    failed.mkdir(parents=True)
+    kept = tmp_path / "pilot" / "testsystem.old-kept-20260101-000000"
+    (kept / "data").mkdir(parents=True)
+    payload = client.get("/api/update").json()
+    assert payload["data_dir"] and payload["last_install"] is None
+    assert [item["kind"] for item in payload["leftovers"]] == ["kept", "failed"]
+    refused = client.delete("/api/update/leftovers", params={"path": str(kept)})
+    assert refused.status_code == 409 and "可能还有数据或配置" in refused.json()["detail"]
+    assert (kept / "data").is_dir()
+    assert client.delete("/api/update/leftovers", params={"path": str(tmp_path)}).status_code == 409
+    done = client.delete("/api/update/leftovers", params={"path": str(failed)})
+    assert done.status_code == 200 and done.json()["name"] == failed.name
+    assert not failed.exists()
+    assert [item["kind"] for item in client.get("/api/update").json()["leftovers"]] == ["kept"]
+
+
 def test_cloud_console_update_works(cloud):
     """云端汇总服务：更新包存中心库（不按站点分库），控制台接口不需要 ?site=；上传只给自己装。"""
     overview = cloud.get("/api/update")
@@ -238,6 +261,7 @@ def test_update_endpoints_admin_only(hub):
     assert denied.status_code == 403
     assert client.post("/api/update/github/pull", json={}).status_code == 403
     assert client.put("/api/update/github/config", json={"repo": "a/b"}).status_code == 403
+    assert client.delete("/api/update/leftovers", params={"path": "x"}).status_code == 403
     # 越权尝试留在操作日志里（动作记为「越权访问（已拒绝）」、对象是请求路径；日志仅管理员能看）
     client.post("/api/auth/logout")
     login(client)

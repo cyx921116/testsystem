@@ -2,7 +2,7 @@
 /** 单步调试弹窗：按测试项或按动作逐步执行流程，实时展示每步结果、当前测试项的动作列表、打印的变量值与变量快照，便于排错。 */
 import { computed, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
-import { formatDuration } from "../lib/format";
+import { formatDuration, parseStepProgress, type StepProgress } from "../lib/format";
 import type { DebugState, RunItem, TestRun } from "../lib/types";
 import { revealRow } from "../lib/scrollFollow";
 import { collectDebugTestNodes, debugActionKey } from "../flow/model";
@@ -316,7 +316,17 @@ const actionsTitle = computed(() => (actionItemName.value
   ? `「${actionItemName.value}」的动作（${currentActions.value.length} 个）`
   : `动作（${currentActions.value.length} 个）`));
 
-const banner = computed(() => {
+/** 正在执行的测试项里长操作的进度（机器升级 / TF 卡上传 / 烧录）：执行器把「<标签> 45%：<阶段>」写进测试项 message，
+ *  与生产页同一份数据；不是这个格式（或这一项没在执行）返回 null。 */
+function runningProgress(item: RunItem): StepProgress | null {
+  return item.status === "RUNNING" ? parseStepProgress(item.message) : null;
+}
+
+/** 状态条上的进度摘要：正在执行的那一项有进度时带上「标签 百分比%」，不用翻测试项列表也能看到走到哪了；
+ *  完整阶段说明（TF 卡阶段是整条文件路径，很长）只放在悬停提示和测试项行里，状态条保持一行 */
+const runningProgressNow = computed<StepProgress | null>(() => (run.value?.items || []).map(runningProgress).find(Boolean) || null);
+
+const banner = computed<{ text: string; className: string; title?: string }>(() => {
   if (!run.value) return { text: "—", className: "" };
   const scope = directMode.value
     ? activeMode.value === "only"
@@ -337,8 +347,11 @@ const banner = computed(() => {
   if (aborting.value) {
     return { text: `已受理中止：正在立即打断当前设备通讯并执行收尾清理后结束${scope}…`, className: "paused" };
   }
-  if (directMode.value) return { text: `运行中…${scope}`, className: "" };
-  return { text: "运行中…", className: "" };
+  const current = runningProgressNow.value;
+  const progress = current ? ` · ${current.label} ${current.percent}%` : "";
+  const title = current ? `${current.label} ${current.percent}% · ${current.detail}` : "";
+  if (directMode.value) return { text: `运行中…${progress}${scope}`, className: "", title };
+  return { text: `运行中…${progress}`, className: "", title };
 });
 
 const hasVariables = computed(() => Object.keys(debug.value.variables || {}).length > 0);
@@ -595,7 +608,7 @@ onUnmounted(() => {
     <div v-else class="debug-session">
       <!-- 状态条 + 调试按钮同行置顶：不管列表多长，控制按钮都始终可见 -->
       <div class="debug-topbar">
-        <div class="debug-banner" :class="banner.className">{{ banner.text }}</div>
+        <div class="debug-banner" :class="banner.className" :title="banner.title">{{ banner.text }}</div>
         <div class="debug-controls">
           <template v-if="pausable">
             <button class="btn btn-primary" :disabled="!paused" @click="command('continue')">继续</button>
@@ -633,8 +646,13 @@ onUnmounted(() => {
                   <StatusBadge :status="item.status" />
                   <small v-if="item.duration_ms">{{ formatDuration(item.duration_ms) }}</small>
                 </div>
+                <!-- 长操作进度（机器升级 / TF 卡上传 / 烧录）：与生产页测试项行同款的细进度条 + 「标签 百分比% · 阶段」 -->
+                <span v-if="runningProgress(item)" class="debug-progress">
+                  <span class="debug-progress-track" role="progressbar" aria-label="当前测试项进度" :aria-valuenow="runningProgress(item)!.percent" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: `${runningProgress(item)!.percent}%` }" /></span>
+                  <span class="debug-step-message debug-progress-text">{{ runningProgress(item)!.label }} {{ runningProgress(item)!.percent }}% · {{ runningProgress(item)!.detail }}</span>
+                </span>
                 <p
-                  v-if="item.message"
+                  v-else-if="item.message"
                   class="debug-step-message"
                   :class="{ fail: item.status === 'FAIL', clamped: !expanded.has(item.item_id || '') && item.message.length > 160 }"
                 >{{ item.message }}</p>
@@ -846,6 +864,11 @@ onUnmounted(() => {
 .debug-step-message { margin: 4px 0 0; color: var(--text-3); font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; }
 .debug-step-message.fail { color: var(--fail); }
 .debug-step-message.clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+/* 长操作进度（机器升级 / TF 卡上传 / 烧录）：细条与生产页测试项行同款；阶段说明沿用本列表的消息字体，可换行不截断 */
+.debug-progress { display: block; }
+.debug-progress-track { display: block; margin-top: 7px; height: 3px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
+.debug-progress-track i { display: block; height: 100%; background: var(--primary); border-radius: 2px; transition: width .25s; }
+.debug-progress-text { display: block; margin-top: 2px; line-height: 1.4; }
 .debug-expand { margin-top: 2px; font-size: 11.5px; }
 .debug-prints { margin: 6px 0 0; padding: 0; list-style: none; }
 .debug-prints li { padding: 3px 8px; border-radius: 5px; background: var(--surface-2); font: 11.5px/1.5 var(--mono); word-break: break-all; }

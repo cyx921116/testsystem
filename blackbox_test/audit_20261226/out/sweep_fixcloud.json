@@ -1,0 +1,20 @@
+{
+ "/system": {
+  "info": "{\"hash\":\"#/system\",\"len\":385,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 系统概览 数据量、存储占用、\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ },
+ "/users": {
+  "info": "{\"hash\":\"#/users\",\"len\":463,\"title\":\"Pilot 测试数据云\",\"head\":\"PILOT CLOUD DATA HUB 数据 生产看板 老化统计 烧录统计 测试项分析 摄像头统计 工站效率 操作日志 SN 追溯 工程 流程编排 产品与工站 通讯项目录 维修登记 测试报告 系统 站点管理 账号权限 系统更新 系统概览 系 系统管理员 管理员 · admin 密码 退出 账号权限 管理登录账号、角色\"}",
+  "apiCalls": 7,
+  "bad": [],
+  "console": [],
+  "exceptions": [],
+  "loading": [],
+  "slow": []
+ }
+}

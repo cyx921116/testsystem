@@ -90,6 +90,7 @@
   - 每条清理动作包成单动作子步骤（`timeout_ms=10000`），`_execute_actions` 原有逻辑会把 `params.timeout_ms` 和 `sleep` 限制在该剩余预算内；
   - 每条独立 `try/except BaseException`：前一条失败只把原因写入该项 `prints`（标签 `收尾清理第 N 个动作未成功`），继续执行后续清理动作，且**绝不外抛异常盖过原始 PASS/FAIL/中止结果**；
   - `action.disabled == True` 的清理动作会被跳过。
+  - **收尾屏障（2026-12-27 补）**：调用方在本次尝试**没通过**（超时 / 断言失败 / 操作员终止 / 调试中止）时传 `settle=True`——先经 `_settle_devices()` 让本次收尾要用的连接过一遍 `CarveraProtocol.settle_device(30000, hard=…)`：设备还在归零 / 换刀脚本里、或上一条指令没回 ok 且状态仍忙时等它做完（最多 30 秒；等满仍忙先发 `abort`，操作员终止 / 调试中止的运行可再升级急停 `0x18`），把情况记进该项 `prints`（`设备落定：…`）之后才执行清理动作。设备本来就空闲时只有一次状态探测、不留痕。原因：超时放弃等待 ≠ 设备执行完了——上一条指令还在设备上跑时，清理动作会被拦住不发或躺在固件接收缓冲里没有应答。屏障对非 Carvera 协议是空操作（`BaseProtocol` 没有 `settle_device`）。整场运行结束另有一道流程级的「运行收尾动作」（`finish_actions`），见[控制流说明 3.6](CONTROL_FLOW.md) 与[用户使用手册 4.2 第 14 条](USER_MANUAL.md)。
 - `_execute_actions`（第 2003 行）拆分为薄包装 + `_execute_actions_inner`：
   - 新增 `ignore_controls` 参数：为 `True` 时跳过动作前 `abort`/`cancel` 检查、跳过动作断点/单步检查点、跳过末尾超预算报错（清理不被调试单步暂停卡住）；
   - 内部所有协议 I/O 调用（`send`、`request`、`receive`、`execute`、`read_signals`、弹窗 `send_data`）都经 `_io_call` 包装：捕获 `CommandInterrupted` 后调用 `abort` 守卫抛出本次运行对应的 `RunAborted` 或 `DebugAborted`；
@@ -106,6 +107,7 @@ while True:  # 每次尝试
             执行主 actions（含观察弹窗、正常关灯/停补发、yes_no 判定、断言）
         finally:
             执行 cleanup_actions   # ← 异常或 break 离开内层 try 时先执行清理
+                                   #   本次尝试没通过时先过收尾屏障（等设备落定，最多 30 秒）
         break
     except OperatorRetry:
         ... continue               # ← 清理已执行完，再重跑下一遍 actions

@@ -32,10 +32,12 @@ LABELS = {
     "discovery_port": "查找端口",
 }
 
-#: 没保存过配置时的取值。新装的终端默认启用同步并自动查找主服务端：服务端那边打开了「开放接入 + 自动发现」，
-#: 这台终端装好就能连上；用不着同步的终端在「数据同步」页关掉即可（保存后一直以页面为准）
+#: 没保存过配置时的取值。新装的终端**默认不同步、也不自动查找**：装机/调试用的终端落在产线局域网里时，
+#: 默认开启 + 自动发现会自己连上生产 Hub，调试数据就污染过去了；要接主服务端的终端由管理员在
+#: 「数据同步」页显式开启（或接入包在 testsystem.conf 的 [hub] 段预置 url——写了地址启动时仍会按
+#: ``apply_provisioning`` 的规则启用同步）。保存过配置后一直以页面为准。
 DEFAULT_HUB_CONFIG: dict[str, Any] = {
-    "enabled": True,
+    "enabled": False,
     "url": "",
     "token": "",
     "enroll_code": "",
@@ -43,7 +45,7 @@ DEFAULT_HUB_CONFIG: dict[str, Any] = {
     "interval_seconds": 30,
     "timeout_seconds": 15,
     "verify_tls": True,
-    "discovery": True,
+    "discovery": False,
     "discovery_port": DEFAULT_DISCOVERY_PORT,
 }
 
@@ -61,7 +63,7 @@ def _normalize(config: dict[str, Any]) -> dict[str, Any]:
     config["interval_seconds"] = max(5, min(600, int(config.get("interval_seconds") or 30)))
     config["timeout_seconds"] = max(3, min(120, int(config.get("timeout_seconds") or 15)))
     config["verify_tls"] = bool(config.get("verify_tls", True))
-    config["discovery"] = bool(config.get("discovery", True))
+    config["discovery"] = bool(config.get("discovery", False))
     config["discovery_port"] = max(1, min(65535, int(config.get("discovery_port") or DEFAULT_DISCOVERY_PORT)))
     return config
 
@@ -123,7 +125,7 @@ def public_config(config: dict[str, Any], managed: list[str] | None = None) -> d
         "interval_seconds": int(config.get("interval_seconds") or 30),
         "timeout_seconds": int(config.get("timeout_seconds") or 15),
         "verify_tls": bool(config.get("verify_tls", True)),
-        "discovery": bool(config.get("discovery", True)),
+        "discovery": bool(config.get("discovery", False)),
         "discovery_port": int(config.get("discovery_port") or DEFAULT_DISCOVERY_PORT),
         "has_token": bool(config.get("token")),
         "has_enroll_code": bool(config.get("enroll_code")),

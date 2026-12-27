@@ -30,6 +30,7 @@ v2 使用递归结构，而不是允许用户任意画边。这样执行语义�
 - `variables`：主流程初始变量。
 - `steps`：主流程节点数组。
 - `subflows`：子流程 ID 到定义的映射。
+- `finish_actions`（可选）：流程级运行收尾动作数组，整场运行结束后执行（见 3.6）。
 - 所有节点具有唯一 `id`、`name` 和 `on_fail`。
 - 编译器最多接受 500 个节点、6 层结构嵌套、6 层子流程调用。
 
@@ -371,6 +372,38 @@ While：
 ${subflows.call_identity.device_sn}
 ```
 
+## 3.6 流程级运行收尾 `finish_actions`
+
+流程级的可选字段（v1 步骤式与 v2 控制流都有，不是节点）：整场运行结束——通过、失败、操作员终止、调试中止、执行异常都算——之后、关闭设备连接之前执行的一组动作。测试项自己的 `cleanup_actions` 是逐项兜底，这一组是整场最后再兜一次：某项的清理漏写、被设备忙拦住或没生效时，至少把主轴、激光模式、外部输出这类“不停会出事”的输出关掉。
+
+```json
+{
+  "schema_version": 2,
+  "name": "复杂产品测试",
+  "finish_actions": [
+    {"type": "execute", "operation": "spindle_off"},
+    {"type": "execute", "operation": "laser_exit", "comm": "carvera_main"},
+    {"type": "execute", "operation": "raw", "params": {"command": "M852"}, "disabled": true}
+  ],
+  "steps": []
+}
+```
+
+取值：
+
+- **不写该字段**：流程里有 Carvera 测试项时执行默认三条 `spindle_off`（M5）/ `laser_exit`（M322）/ `ext_out_off`（M852），通讯项取第一个 Carvera 测试项的 `comm`（没写就是内置项 `carvera`）；没有 Carvera 测试项则什么都不做。
+- **`[]`**：运行结束什么都不做（显式关闭）。
+- **动作数组**：每条是普通动作对象（与 `cleanup_actions` 同构，可用全部动作类型），可带 `"comm"` 单独指定通讯项；`disabled: true` 的跳过。
+
+编译校验（`compiler._validate_finish_actions()`，v1 的 `compile_script()` 与 v2 的 `compile_control_script()` 都调用）：必须是数组、最多 20 条、每条经 `_validate_action()` 校验字段与参数，显式写的 `comm` 必须存在；`confirm` / `input` / `camera_view` 这类交互弹窗动作不允许（整场结束时自动执行，没人守着弹窗）。固件烧录 / 蓝牙配网编译器不拦，但编辑器的添加菜单不提供（耗时长，不适合放在收尾里）。
+
+执行（`TestExecutor._run_finish_actions()`，在 `_run_safely()` 的 `finally` 里、关闭连接之前；此时运行状态仍是 RUNNING，工位仍被占用）：
+
+1. 只用本次运行已经建立的连接：按通讯项查本次运行的协议缓存，运行没用到（Carvera 测试项都被屏蔽 / 没轮到就终止）或设备没连上的通讯项不临时建连，对应动作记「未下发」。
+2. 连接先进入收尾保护（`begin_cleanup()`），过一遍**收尾屏障**（`CarveraProtocol.settle_device()`，最多 30 秒；操作员终止 / 调试中止的运行 `hard=True`，等满仍不停可升级急停）。
+3. 逐条执行，每条单独限时 10 秒（`FINISH_ACTION_TIMEOUT_MS`）、单独 `try/except`，一条失败不影响其余。模板变量只有流程变量与内置变量（`sn` / `station` / `operator` / `run_id` / `product_model`），没有测试过程中产生的变量——收尾动作里不要引用 `${测试变量}`。
+4. 结果追加到**最后一个执行过的测试项**的 `prints`：`运行收尾：已执行：关主轴 M5 / 退出激光模式 M322 / …`、`运行收尾第 N 个动作未成功` 或 `未下发：…`；屏障等过设备时另有一条 `设备落定：…`。一条测试项都没执行过时只写日志。
+
 ## 4. 失败作用域
 
 每个序列都在当前层级处理 `on_fail`：
@@ -464,6 +497,7 @@ src/testsystem/frontend/src/flow/
 ├── outlineState.ts      折叠/动作展开状态（模块作用域，编辑器互斥挂载切换后不丢）
 ├── JsonFlowEditor.vue   JSON 编辑模式（CodeMirror 6，防抖实时解析写回草稿）
 ├── Inspector.vue        右侧详情面板（五类节点属性表单；动作折叠/插入/复制；simple 模式隐藏高级字段）
+├── FinishActionsEditor.vue 流程级运行收尾动作（finish_actions）编辑器：行内展开、单动作通讯项、屏蔽/上下移/复制
 ├── ActionFields.vue     全部 17 类动作参数表单（含 Modbus/J-Link/Carvera 具名参数、动作级数据转换、CAN ID、烧录变量；simple 模式隐藏高级项）
 ├── SignalSelector.vue   「读取设备信号」动作的信号勾选（内置 + 自定义点表）
 ├── VariablePicker.vue   变量选择下拉（流程变量 / 设备信号 / last_response）
@@ -500,6 +534,7 @@ src/testsystem/static/
 - `FlowTimelineEditor.vue`（+ `TimelineNode.vue` / `TimelineInsert.vue` / `TimelinePalette.vue` / `timelineCtl.ts`）：流程图时间线模式，v2 的默认编辑方式。垂直时间线自上而下铺开节点卡片，条件的 TRUE/FALSE、并行各分支、循环体渲染为常显泳道；点卡片就地内嵌 `Inspector` 字段编辑（复用大纲的全部字段编辑器，编译产物与后端 v2 JSON 一致）；插入线 / 调色板添加节点；只读账号可浏览；流程编排页「编译校验」报错时点错误条目自动切到时间线并定位到对应卡片。简易/专家开关同样生效（`simple` 经 props 下传）。
 - `OutlineActionList.vue`：测试项展开后的动作列表；默认一行摘要，点开就地渲染一个 `ActionFields`（单实例），动作之间/末尾有插入线，支持复制、删除、上下移。
 - `Inspector.vue`：编辑五类节点及失败策略；条件分支、循环体、并行分支内经 `TypeAdder` 添加任意控制节点；子任务调用节点可跳转到被引用子任务。执行动作默认全部收起、点标题展开一个，可在任意位置插入和复制动作。
+- `FinishActionsEditor.vue`：编辑流程级 `finish_actions`（见 3.6）。行样式复用 `Inspector.vue` 里的全局 `pilot-*` 类，点标题行展开一个 `ActionFields`，每条动作多一个「通讯项」下拉（留空 = 跟随流程：`defaultComm`，由 `model.ts` 的 `firstCarveraComm()` 取流程里第一个 Carvera 测试项的通讯项）；添加菜单剔除 `confirm` / `input` / `camera_view` / `flash` / `ble_provision`。它挂在 `ScriptsPage.vue` 元信息行「运行收尾」选「自定义动作」时出现的面板里；下拉的三档（默认 / 自定义动作 / 不执行）分别对应删除字段 / 保留动作数组 / `[]`。
 - `TypeAdder.vue` / `typeMenu.ts`：一次点击的类型浮层菜单（Teleport 到 body、fixed 定位、底部自动上翻、点外部/Esc/滚动关闭，同一时刻只开一个）。
 - `ActionFields.vue`：编辑全部 17 类测试动作（含 `calc` 计算表达式、`probe_alloc` 探针地址分配、`ble_provision` 蓝牙配网）；发送动作使用十进制数据或文本指令，编码由协议配置接管，Modbus/J-Link/Carvera 常用参数使用具名表单；烧录动作带「烧录变量」表单（一行一个「名称 = 值」，支持 `${变量}`）与通道/串口/目标槽位；`simple` 为真时隐藏未改动的下发/响应解析格式与烧录高级项（已有非默认设置时照常显示；烧录通道/串口/目标槽位始终可见）。
 - `AssertionFields.vue`：编辑条件和断言，区间上下限与比较值使用十进制输入。
@@ -527,6 +562,7 @@ src/testsystem/static/
 - `moveStep` / `removeStep` / `removeAction`：列表模式的不可变增删移（保持 v1）。
 - `debugActionKey` / `collectDebugTestNodes`：单步调试的动作断点键（`节点ID#动作序号`）与断点候选递归展开。
 - `retryAskStats` / `setAllRetryAsk`：统计与一键勾选/取消全部测试项的 `retry_ask`（头栏「全部项询问复测」）。
+- `firstCarveraComm`：取流程里第一个 Carvera 测试节点的通讯项名（没写就是内置项 `carvera`；没有 Carvera 测试节点返回空串），运行收尾动作的默认通讯项。
 
 ### 6.6 与页面同步
 
@@ -550,6 +586,7 @@ src/testsystem/static/
 - `_register_id`：检查 ID、名称和失败策略。
 - `_subflow_graph` / `_check_subflow_calls`：检查缺失引用、循环调用和调用深度。
 - `_contains_test`：确保脚本至少包含一个测试节点。
+- 流程级 `finish_actions` 经 `compiler._validate_finish_actions()` 校验（与 v1 同一套规则，见 3.6）。编译提醒不产生于编译期：`app.py` / `hub/console.py` 的校验接口在编译之后另调 `compiler.lint_script()`（v1 / v2 共用）。
 
 `compiler.compile_script()` 检测 `schema_version == 2` 后转到该编译器；其他版本继续走 v1。
 
@@ -560,7 +597,7 @@ src/testsystem/static/
 - `execute`：建立主上下文并执行主序列。
 - `_sequence`：执行当前层级并处理失败作用域。
 - `_execute_node`：按节点类型分派。
-- `_execute_test`：执行测试、重试并保存唯一 occurrence。
+- `_execute_test`：执行测试、重试并保存唯一 occurrence；每次尝试的 `finally` 里调用 `TestExecutor._run_cleanup_actions(settle=本次尝试是否没通过, run_id=…)`，没通过时先过收尾屏障再执行该测试项的 `cleanup_actions`。
 - `_execute_condition`：计算条件并执行选中分支。
 - `_execute_parallel`：用独立线程池执行分支并汇总上下文。
 - `_execute_loop`：处理 count/while、迭代变量和循环上限。

@@ -68,7 +68,7 @@
 | --- | --- | --- | --- | --- |
 | POST | `/api/auth/login` | 公开 | `{username(≤64), password(≤128)}` → `{user: 用户对象}`，并下发 Cookie。`user.default_password` 为真表示这个账号还在用初始密码 | 401 `用户名或密码错误，或账号已停用` |
 | POST | `/api/auth/logout` | 公开 | 无请求体 → `{message}`，清除 Cookie | — |
-| GET | `/api/auth/login-hints` | 公开 | → `{quick_fill: bool, accounts: [{username, display_name, role, password}]}`。只列出**仍在用初始密码**的账号（登录页的快捷入口用），全部改过密码后 `accounts` 为空、`quick_fill` 为 false。配置 `security.login_hints = false`（或环境变量 `TESTSYSTEM_LOGIN_HINTS=false`）时固定返回空列表——跨网段 / 非可信网络部署建议关闭 | — |
+| GET | `/api/auth/login-hints` | 公开 | → `{quick_fill: bool, accounts: [{username, display_name, role, password}]}`。只列出**仍在用初始密码**的账号（登录页的快捷入口用），全部改过密码后 `accounts` 为空、`quick_fill` 为 false。**缺省关闭**（v0.13.1 起）：要在配置里显式写 `security.login_hints = true`（或环境变量 `TESTSYSTEM_LOGIN_HINTS=true`）才开启；`security.login_hints = false`（或 `TESTSYSTEM_LOGIN_HINTS=false`）时固定返回空列表——跨网段 / 非可信网络部署保持关闭 | — |
 | GET | `/api/auth/me` | 登录即可 | → `{user: 用户对象}` | 401 |
 | POST | `/api/auth/password` | 登录即可 | `{current_password, new_password(8~128 位)}` → `{message}`。改完后旧会话全部失效，需要重新登录 | 422 `当前密码不正确` / `密码长度必须为 8~128 位` |
 | GET | `/api/auth/users` | 管理员 | → `用户对象[]` | 401 / 403 |
@@ -85,7 +85,7 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/health` | 公开 | → `{status: "ok", service: "testsystem", version, time, station, master_revision}`。启动器用它判断端口上是不是本系统；`master_revision` 是本机主数据版本，主服务端下发了新的流程 / 产品 / 工站 / 固件时会变，页面据此自动刷新列表 | — |
+| GET | `/api/health` | 公开 | → `{status: "ok", service: "testsystem", version, time, station, master_revision, debug_mode}`。启动器用它判断端口上是不是本系统；`master_revision` 是本机主数据版本，主服务端下发了新的流程 / 产品 / 工站 / 固件时会变，页面据此自动刷新列表；`debug_mode` 给页面顶部的调试横幅用（随健康检查轮询刷新） | — |
 | GET | `/api/dashboard` | 登录即可 | → `{total, passed, failed, today, today_passed, today_failed, today_yield, yield, active_run_id, recent_reports: 报告列表项[], fail_ranking: [{name, count, products}], fail_ranking_days}`。只统计未删除的报告；`active_run_id` 不含调试运行 | 401 |
 
 ## 4. 流程 `/api/scripts`
@@ -135,7 +135,7 @@
 | POST | `/api/manual/carvera/connect` | 手动控制 | `{transport: serial\|usb\|tcp\|simulator, port?, baudrate?(默认 115200), host?, tcp_port?(默认 2222), timeout_ms?(默认 2000)}` → `{ok, message, connection, status}`。已有连接先释放，再建连并按 Makera Studio 初始化：初始 `?`（5s 窗口）→ 下载解析 `/sd/config.txt`（软限位等，失败降级默认值不挡连接）→ 拉取 model/version/sn 等身份并做时间同步，随后启动后台状态/诊断轮询。**串口的 `port` 可以留空**：自动识别 MakeraZ1（识别结果写进连接配置的 `port`）。`transport: "usb"` 走整机 MakeraZ1 的 WinUSB bulk 接口（VID 303A / PID 4002），不需要 COM 口 | 409 `无法连接：…正被…占用`；422 `连接失败：…` / 参数不合法 / 未识别到 MakeraZ1 且没有配置串口 / 未检测到 USB 设备或设备被其他程序占用 |
 | POST | `/api/manual/carvera/disconnect` | 手动控制 | → `{message, connection: {connected: false}}` | — |
 | GET | `/api/manual/carvera/connection` | 手动控制 | → `{connected: false}`，或 `{connected, transport, port, baudrate, host, tcp_port, connected_at}`。只读，不会触发连接 | — |
-| GET | `/api/manual/carvera/state` | 手动控制 | → `{connected: true, status, diag, machine_config, device_info, busy, current_op, current_op_elapsed_ms, heartbeat: {ok, age_ms, timeout_ms, grace_ms}, diagnose_polling, comm_error, poll_failures, stats}`，未连接时 `{connected: false}`。**纯内存快照**：读取会话后台轮询（默认 `?` 500ms / `diagnose` 700ms）缓存，不占用串口也不向机器发帧，前端每 500ms 拉取一次 | — |
+| GET | `/api/manual/carvera/state` | 手动控制 | → `{connected: true, status, diag, machine_config, device_info, busy, current_op, current_op_elapsed_ms, current_op_progress, heartbeat: {ok, age_ms, timeout_ms, grace_ms}, diagnose_polling, comm_error, poll_failures, stats}`，未连接时 `{connected: false}`。`current_op_progress` 是当前长操作（文件上传 / 下载、TF 卡整包上传、固件升级）的进度 `{percent: 0~100, message}`，没有进行中的长操作时为 `null`。**纯内存快照**：读取会话后台轮询（默认 `?` 500ms / `diagnose` 700ms）缓存，不占用串口也不向机器发帧，前端每 500ms 拉取一次 | — |
 | POST | `/api/manual/carvera/polling` | 手动控制 | `{diagnose?: bool}` → 同 `/state` 的最新快照。开关后台 `diagnose` 轮询（`?` 状态轮询保持开启） | 409 未连接 |
 | POST | `/api/manual/carvera/refresh` | 手动控制 | `{}` → 同 `/state` 的最新快照。立即尝试一次 `?` 与 `diagnose` 轮询（指令持有设备锁时安全跳过返回缓存） | 409 未连接 |
 | GET | `/api/manual/carvera/ports` | 手动控制、通讯配置、流程编排 | → `{driver_available, ports: [{device, description, hwid}], makera, auto_port, auto_reason, usb_devices: [{name, device_id, service}]}`。`makera` 是按描述/硬件 ID 识别到的 MakeraZ1 串口（没有为 `null`）；`auto_port`/`auto_reason` 是“串口号留空时”最终会用的口与原因；`usb_devices` 是 Windows 上名字含 Makera 的 USB 设备（整机 MakeraZ1 是 WinUSB、没有 COM 口，页面据此提示改用 USB 直连）。只枚举不连接 | — |
@@ -146,7 +146,7 @@
 | DELETE | `/api/manual/carvera/comm-log` | 手动控制或通讯配置 | → `{message}` | — |
 | GET | `/api/protocols/carvera/files` | 手动控制、流程编排或通讯配置 | `?path=`（默认 `/sd/gcodes`）→ `{path, entries: [{name, raw, directory, size, date, path}]}` | 422 `设备路径必须以 /sd 开头` |
 | GET | `/api/manual/carvera/files` | 手动控制 | `?path=`（默认 `/sd/gcodes`；末尾 `/` 与不带开头 `/` 的写法会被规范）→ `{path, entries: [{name, raw, directory, size, date, path}]}`，手动页「文件」标签的文件管理器用。**只用当前手动连接**：没连接回 409，不会像 `/api/protocols/carvera/files` 那样拿通讯配置页保存的配置临时建连 | 409 `设备未连接…`；422 `设备路径必须以 /sd 开头` / `设备路径不能包含 ..` / 设备打不开目录（`设备返回错误：…`）/ 设备正忙（文件传输占用设备） |
-| POST | `/api/manual/carvera/files/upload` | 手动控制 | `?path=`（目标目录，默认 `/sd/gcodes`）`&name=`（设备端文件名，只取最后一段）`&timeout_ms=`（握手 / 单帧阶段超时，默认 30000）→ `{ok, path, size, result}`。**请求体是文件原始字节**（同 `/api/firmware/upload`，不走 multipart），单文件上限 64 MB；内容先落服务端临时目录，再用手动会话的 `upload_file` 传给设备，传完即删。设备上的同名文件会被直接覆盖 | 409 未连接（传输中途断开同样回 409）；413 超过 64 MB；422 空文件 / 文件名不合法（点开头，或含 `/ \ : < > " \| ? *` 与控制字符）/ 目标目录不合法 / 设备拒绝（忙、目录不可写、Alarm 等 `upload_file` 原有报错） |
+| POST | `/api/manual/carvera/files/upload` | 手动控制 | `?path=`（目标目录，默认 `/sd/gcodes`）`&name=`（设备端文件名，只取最后一段）`&timeout_ms=`（握手 / 单帧阶段超时，默认 30000）→ `{ok, path, size, result}`。**请求体是文件原始字节**（同 `/api/firmware/upload`，不走 multipart），单文件上限 64 MB；内容先落服务端临时目录，再用手动会话的 `upload_file` 传给设备，传完即删。设备上的同名文件会被直接覆盖（是否覆盖由页面在上传前弹窗确认）。**接口返回前会等设备回 `Info: upload success`**：固件是先回 0xB4、再 `fclose` 落盘、最后才打印这一行，0xB4 时目录里还没有这个文件；等待预算按文件大小 1~10 秒，没等到按收齐处理，`result.finalized`（`true` / `false`）标明是否等到——返回后紧接着列目录即可看到文件 | 409 未连接（传输中途断开同样回 409）；413 超过 64 MB；422 空文件 / 文件名不合法（点开头，或含 `/ \ : < > " \| ? *` 与控制字符）/ 目标目录不合法 / 设备拒绝（忙、目录不可写、Alarm 等 `upload_file` 原有报错） |
 | GET | `/api/local-files` | **仅管理员** | `?path=`（空 = 盘符 / 根目录）→ `{path, parent, entries: [{name, path, directory, size}]}`，目录在前，最多 500 条。它能枚举服务器上任意目录，不开放给普通功能角色（固件登记、烧录工具路径等页面选服务器文件时由管理员操作） | 403；422 `目录不存在或不可访问：…` |
 
 ## 7. 固件与烧录后端
@@ -192,8 +192,8 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/settings` | 登录即可 | → 设置对象（17 个字段，见下） | 401 |
-| PUT | `/api/settings` | 管理员 | 设置对象里**要改的字段**（支持部分更新，可写 15 个；`firmware_components` 走固件部件接口、`auth_secret`/内部态不开放）→ 更新后的设置对象。`station_id` / `operator` / `sn_pattern` 必填项 strip 后不能为空（纯空白按 422 拒收） | 422 取值越界 / `终端工位不能为空` 等 / `SN 正则表达式无效：…` / 正则有灾难性回溯风险 |
+| GET | `/api/settings` | 登录即可 | → 设置对象（20 个字段，见下） | 401 |
+| PUT | `/api/settings` | 管理员 | 设置对象里**要改的字段**（支持部分更新，可写 18 个；`firmware_components` 走固件部件接口、`auth_secret`/内部态不开放）→ 更新后的设置对象。`station_id` / `operator` / `sn_pattern` 必填项 strip 后不能为空（纯空白按 422 拒收） | 422 取值越界 / `终端工位不能为空` 等 / `SN 正则表达式无效：…` / 正则有灾难性回溯风险 |
 | GET | `/api/mes/config` | MES 集成 | → `{endpoint, method, timeout_seconds, headers, idempotency_header, payload_mode, payload_mapping, repeat_test_guard: {enabled}, master_data: {mode, simulator_enabled, products: {url, method, headers, items_path, field_map, enabled}, stations: {…}}}` | 401 / 403 |
 | PUT | `/api/mes/config` | MES 集成 | `{config: 同上结构}` → 保存后的配置 + `purged_simulator`（关闭模拟数据时清掉的模拟同步行条数，未清理为 0）。`master_data.simulator_enabled`（默认 true）关闭后模拟器不能同步，保存时自动清掉模拟器同步来的产品/工站行（本地行与 HTTP 同步行不动）；`repeat_test_guard.enabled`（默认 true）关闭后扫码 / 开始测试不再拦「已合格」与复测次数上限（任何 SN 可用任意流程反复测试） | 422 地址 / 方法 / 超时 / 报文模式不合法 / `simulator_enabled 必须是布尔值` / `repeat_test_guard.enabled 必须是布尔值` |
 | GET | `/api/mes/preview` | MES 集成 | → `{event, idempotencyKey, data: 报告}`。用最新一份报告（没有就用内置示例）渲染，不发送 | — |
@@ -202,7 +202,7 @@
 | POST | `/api/mes/sync` | MES 集成 | `{target?: "products"\|"stations"\|"both"}`（默认 both）→ `{products: {total, added, updated, disabled, synced_at}, stations: {…}}`。只同步一项时只有那一个键 | 422 `target` 不合法 / 模拟数据已关闭；502 上游同步失败 |
 | POST | `/api/mes/products` | MES 集成 | `{code?, name?, spec?, enabled?}` → 201 `{message, item: 产品}`。本地产品 | 409 `编号已存在：…`；422 `编号不能为空` / `名称不能为空` |
 | PUT | `/api/mes/products/{code}` | MES 集成 | 只更新请求里带上的字段：本地行可发完整对象，也可只发 `{enabled}` 启停；MES 同步来的行只能改 `enabled` | 404 `编号不存在`；422 `名称不能为空` / `MES 同步的数据仅支持启用/停用…` |
-| DELETE | `/api/mes/products/{code}` | MES 集成 | → `{message}` | 404；409 `该数据来自 MES 同步，不能本地删除…` |
+| DELETE | `/api/mes/products/{code}` | MES 集成 | → `{message}` | 404；409 `该数据来自 MES 同步，不能本地删除…`；409 `产品 … 仍被 N 个流程引用，不能删除：…` / `产品 … 仍被工站 … 绑定，不能删除`（被未删除的流程或工站引用时拒绝） |
 | POST | `/api/mes/stations` | MES 集成 | `{code?, name?, line?, station_type?, enabled?}` → 201 `{message, item: 工站}` | 409 `编号已存在`；422 |
 | PUT | `/api/mes/stations/{code}` | MES 集成 | 只更新请求里带上的字段（同产品） | 404；422 同产品 |
 | DELETE | `/api/mes/stations/{code}` | MES 集成 | → `{message}` | 404；409 同产品 |
@@ -315,29 +315,39 @@
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/backup` | 管理员 | → `[{name, size, created_at(本地时间), auto, db_bytes, firmware_files}]`（新的在前） | 401 / 403 |
-| POST | `/api/backup` | 管理员 | → 201 备份对象。数据库在线备份 + 固件仓打成 zip，服务运行中即可 | 401 / 403 |
+| GET | `/api/backup` | 管理员 | → `[{name, size, created_at(本地时间), auto, kind(manual\|auto\|pre-update), db_bytes, firmware_files, dirs: [带进了哪些数据目录], skipped: 快照里没带的目录数, broken?}]`（新的在前）。`kind` 区分手动备份 / 自动备份 / 安装更新前的数据快照 | 401 / 403 |
+| POST | `/api/backup` | 管理员 | → 201 `{…同上, path}`。数据库在线备份 + 数据目录下的**全部现网数据**（除 `backups/`、`logs/`、`updates/`、`restore-previous/` 外的每个子目录：固件仓、运行包、NC 文件、报告、摄像头图片…）+ 数据目录下的其它文件 + 生效配置文件的副本（放在 `conf/`，只留存），打成一份 zip（清单 `format: 2`），服务运行中即可 | 401 / 403；422 数据库还不存在 / 磁盘空间不够（带原因） |
 | GET | `/api/backup/{name}/download` | 管理员 | → zip 文件 | 404 `备份文件不存在` |
 | DELETE | `/api/backup/{name}` | 管理员 | → `{message}` | 404 |
 | POST | `/api/maintenance/purge` | 管理员 | → `{cycles, logs, backup, errors: []}`。立即执行一轮维护：清理过期的老化轮次记录与操作日志，按设置自动备份 | 401 / 403 |
 | GET | `/api/audit-logs` | 管理员 | `?username=&action=&limit=(默认 50)&offset=` → `{total, actions: [可筛选的操作名], items: [{id, created_at, username, role, action, target, ip, status_code, success, detail}]}`（新的在前） | 401 / 403 |
 
-恢复备份没有接口（必须停服务）：`testsystem --restore <备份文件.zip>`，见[部署手册](DEPLOY.md)。
+恢复备份没有接口（必须停服务）：`testsystem --restore <备份文件.zip>`，见[部署手册](DEPLOY.md)。恢复前校验备份与数据库的完整性，
+清单里登记的每个数据目录整份换成备份里的那一份（当前数据先挪到 `restore-previous/<时间>/`，不会直接丢掉）；配置文件只留档，
+不覆盖现网的。格式 1 的旧备份（只有数据库与固件仓）照样能恢复。
 
 ### 12.1 在线更新 `/api/update`——均为管理员
 
-更新包就是 CI 发布的整包（`testsystem-<版本>-<平台>.zip` / `.tar.gz`），由主数据服务端统一发布（见 13.2 节的控制台接口）。
-终端后台每 30 分钟向主服务端问一次有没有新版本（`update_auto_check` 设置可关），发现后**自动下载并校验 SHA-256**，
-解包暂存（包里就算带了数据也不会盖掉本机 `data/` 与 `testsystem.conf`）；**安装**始终由管理员在页面一键触发。
-安装只发生在打包版上：服务优雅停机后由随包生成的更新脚本换目录并重新拉起，新版本起不来会自动回滚到旧版本；
-源码运行的终端安装时会被拒绝（开发机请用 git pull）。有测试在执行、烧录台有排队/执行中的任务或老化通道在运行时，
-安装会被拒绝并说明在等谁。
+更新包就是 CI 发布的整包（`testsystem-<版本>-<平台>.zip` / `.tar.gz`），**包里只有程序，不带任何数据**——流程、固件、账号、
+测试记录都不在包里（产线数据以主数据服务端为准），升级只换程序目录，数据目录与配置文件在程序目录旁边、不受影响。
+包有两种来源：主数据服务端统一发布（见 13.2 节的控制台接口），或没接主服务端的终端在本机上传（`POST /api/update/upload`）。
+终端后台每 30 分钟向主服务端问一次有没有新版本（`update_auto_check` 设置可关），发现后**自动下载并校验 SHA-256**；
+两种来源的包都解包到程序目录外的 `.update/<版本>/`，**安装**始终由管理员在页面一键触发。
+安装只发生在打包版上：先自动留一份数据快照（`kind: pre-update`，备份不了就不装）→ 服务优雅停机 → 随包生成的更新脚本
+换掉程序目录并重新拉起 → 健康检查确认版本切换；新版本起不来会自动回滚到旧版本并用快照还原数据，原因写在
+`last_install.detail`。源码运行的终端安装时会被拒绝（开发机请用 git pull）。有测试在执行、烧录台有排队/执行中的任务或
+老化通道在运行时，安装会被拒绝并说明在等谁。
+更新留下的目录列在 `leftovers` 里：上一版程序目录（`testsystem.old`）与启动失败已回滚的那一版（`testsystem.failed-*`）
+确认新版没问题后可以在页面删除；里面还有数据或配置的旧目录（`testsystem.old-kept-*`）不在这里删（409），要人核对过再手工删。
 
 | 方法 | 路径 | 权限 | 请求 → 返回 | 错误 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/update/status` | 管理员 | → `{version, platform, frozen, auto_check, phase(idle\|downloading\|extracting\|ready\|installing), error, last_check_at, available: {version, platform, size, sha256, notes, published_at}\|null, staged: {version, dir, release, staged_at}\|null, last_install: {status(ok\|failed), target, reason, at}\|null}`。当前版本与平台、可用新版本、下载/解包进度、最近一次安装结果 | 401 / 403 |
+| GET | `/api/update/status` | 管理员 | → `{version, platform, frozen, auto_check, phase(idle\|downloading\|extracting\|ready\|installing), error, last_check_at, available: {version, platform, size, sha256, notes, published_at, source(hub\|local)}\|null, staged: {version, platform, filename, archive, dir, staged_at}\|null, last_install: {status(ok\|failed), target, reason, at, backup?, detail?}\|null, program_dir, data_dir, leftovers: [{kind(previous\|kept\|failed), path, note}]}`。当前版本与平台、可用新版本（`source` 是主服务端分发的还是本地上传的）、下载/解包进度、最近一次安装结果（`reason` 原因码、`detail` 人话说明、`backup` 安装前快照的路径）、程序目录与数据目录的位置、更新留下的目录 | 401 / 403 |
 | POST | `/api/update/check` | 管理员 | → `{available, message}`。立即询问一次主服务端；发现新版本后后台自动下载解包 | 409 `尚未接入主服务端…` / 检查或下载失败（带原因） |
-| POST | `/api/update/install` | 管理员 | → `{message, target_version}`。安装已就绪的更新包并重启服务。响应先返回，随后服务优雅停机，由更新脚本换目录（保留数据与配置）并拉起新版本；页面在响应后轮询 `/api/health` 等版本切换 | 409 没有就绪的更新包 / 有任务在执行（带是谁） / 源码运行不支持 / 平台不符 / 版本不比当前新 |
+| POST | `/api/update/install` | 管理员 | → `{message, target_version, backup}`。安装已就绪的更新包并重启服务：先留一份数据快照（`backup` 是它的路径），响应先返回，随后服务优雅停机，由更新脚本换掉程序目录（数据目录与配置在旁边不动）并拉起新版本，起不来自动回滚；页面在响应后轮询 `/api/health` 等版本切换 | 409 没有就绪的更新包 / 有任务在执行（带是谁） / 源码运行不支持 / 暂存文件丢失 / 平台不符 / 版本不比当前新 / 程序目录的上一级不可写 / 安装前的数据备份没有成功 / 上一轮的旧程序目录被占用 |
+| POST | `/api/update/upload` | 管理员 | `?name=(更新包文件名)&notes=`，请求体是包的原始字节。**终端**（没接主服务端也能在线更新）→ 201 同 GET `/api/update/status`（`phase: ready`、`available.source: "local"`）：边收边落到数据目录的 `updates/`，收完校验压缩包并解包到程序目录外的暂存目录，之后「安装并重启」与主服务端分发的包走同一条流程。**主服务端 / 云端** → 201 `{message, package}`：发布更新包——校验命名规则、压缩包内容与文件名一致后按内容哈希入库，替换该平台旧包并清掉没人引用的旧文件，各终端下次检查更新时自动下载（云端上传的包只给自己装） | 422 文件名不符合命名规则 / 平台与本机不符（终端）/ 压缩包内容与文件名不符 / 超过 2 GB / 包是空的；409 版本不比当前新（终端）；401 / 403 |
+| DELETE | `/api/update/local` | 管理员 | → 同 GET `/api/update/status`。丢掉本地上传的更新包（暂存目录与上传的文件一并删掉），回到空闲状态；当前就绪的包来自主服务端时什么都不删 | 401 / 403 |
+| DELETE | `/api/update/leftovers` | 管理员 | `?path=(状态接口列出的目录)` → `{message, path, name}`。删除一个更新留下的目录：只删上一版程序目录（`kind: previous`）与启动失败已回滚的那一版（`kind: failed`）；里面还有数据或配置的旧目录（`kind: kept`）拒绝 | 409 `…里可能还有数据或配置，不能在这里删除` / 不是更新留下的目录 / 没删干净（被别的程序占用）；401 / 403 |
 | PUT | `/api/update/config` | 管理员 | `{auto_check}` → 同 GET `/api/update/status`。开/关后台自动检查（关掉后仍可手动检查） | 401 / 403 |
 
 ## 13. 页面与接口文档（不在 `/api/` 下）
@@ -370,7 +380,7 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| GET | `/api/hub/status` | 数据同步 | `{config, device_id, station_code, hub_version, site_code, hub_id, enrolled_at, discovering, master_cursor, latest_revision, last_success_at, last_error, last_error_kind, pending, pending_total, firmware_pending, conflicts, errors, …}`：连接、游标、待上传数量、冲突与失败数量、还没到位的固件等。`last_error_kind` 是最近一次失败的性质：`unreachable` 连不上主服务端（页面显示「连接异常」）/ `rejected` 被主服务端拒绝（「同步被拒」）/ 其他为「同步错误」。`config` 是 `{enabled, url, station_code, interval_seconds, timeout_seconds, verify_tls, discovery, discovery_port, has_token, has_enroll_code, managed}`——不含 token / 接入码明文，`managed` 是由配置文件预置（页面上锁定）的项；`discovering` 为真表示正在局域网里找主服务端；`hub_id` 是记住的主服务端标识 |
+| GET | `/api/hub/status` | 数据同步 | `{config, device_id, debug_mode, station_code, hub_version, site_code, hub_id, enrolled_at, discovering, master_cursor, latest_revision, last_success_at, last_error, last_error_kind, pending, pending_total, firmware_pending, conflicts, errors, …}`：连接、游标、待上传数量、冲突与失败数量、还没到位的固件等。`debug_mode` 为真表示终端调试模式开着（同步与自动查找被强制停用，页面上显示提示）。`last_error_kind` 是最近一次失败的性质：`unreachable` 连不上主服务端（页面显示「连接异常」）/ `rejected` 被主服务端拒绝（「同步被拒」）/ 其他为「同步错误」。`config` 是 `{enabled, url, station_code, interval_seconds, timeout_seconds, verify_tls, discovery, discovery_port, has_token, has_enroll_code, managed}`——不含 token / 接入码明文，`managed` 是由配置文件预置（页面上锁定）的项；`discovering` 为真表示正在局域网里找主服务端；`hub_id` 是记住的主服务端标识 |
 | PUT | `/api/hub/config` | 管理员 | `{enabled?, url?, token?, enroll_code?, station_code?, interval_seconds?, timeout_seconds?, verify_tls?, discovery?, discovery_port?}` → `{config, message}`。保存连接配置，只改传了的项；`token` / `enroll_code` 传空字符串表示清除。`enroll_code` 是终端自助接入用的接入码：手里没有 token（或 token 失效）时终端凭它在主服务端上自己登记。改到由配置文件 `testsystem.conf` 的 `[hub]` 段（或 `TESTSYSTEM_HUB_*`）预置的项返回 409 |
 | POST | `/api/hub/test` | 数据同步 | 强制握手一次，返回 `{hub_version, station_code, site_code, device_id, latest_revision, server_time, hub_id, enrolled}`；手里没有可用的 token 时先自助接入，`enrolled` 表示这次是不是顺带登记的。没启用、没填地址时 502 |
 | POST | `/api/hub/sync-now` | 数据同步 | 唤醒后台同步线程立即执行一轮 |
@@ -442,25 +452,26 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 | GET | `/api/hub/reports/{report_no}/download` | 登录即可 | `?site=` → 报告 JSON 文件。回收站里的报告只有管理员能下载（与 `/api/reports/{report_no}/download` 一致） | 404 报告不存在（含非管理员下载回收站里的报告）；410 报告文件缺失 |
 | GET | `/api/hub/master` | 登录即可 | `?site=` → `{products: […], stations: […], flows: [{…, version, revision, enabled}]}` | 401 |
 | GET | `/api/hub/batches` | 登录即可 | `?limit=(≤200)&site=` → `[最近收到的数据批次]`（排障用） | 401 |
-| GET | `/api/hub/uplink` | 管理员 | → `{config(不含 token), device_id, cloud_version, site_code, master_cursor, master_latest, pending, pending_total, reports_unsynced, oldest_pending, last_success_at, last_error, last_error_at, errors}`。仅厂内服务端 | 401 / 403 |
+| GET | `/api/hub/uplink` | 管理员 | → `{config(不含 token), device_id, cloud_version, site_code, master_cursor, master_latest, pending, pending_total, reports_unsynced, oldest_pending, last_success_at, last_error, last_error_at, errors}`。仅厂内服务端。`master_latest` 与 `master_cursor` 同口径：只数会上报到云端的主数据（产品 / 工站 / 流程 / 维修），固件与终端账号的变更不计入——两者相等即主数据已追平云端 | 401 / 403 |
 | PUT | `/api/hub/uplink/config` | 管理员 | `{enabled?, url?(≤300), token?(≤200), interval_seconds?(5~600), timeout_seconds?(3~300), verify_tls?}` → 同状态接口。启用时地址与 token 必须齐全 | 422 |
 | POST | `/api/hub/uplink/test` | 管理员 | → 立即和云端握手的结果（云端版本、所属站点）；没启用也能测 | 连不上时返回失败信息 |
 | POST | `/api/hub/uplink/sync` | 管理员 | → 让上报线程立刻跑一轮，返回状态 | — |
 | POST | `/api/hub/uplink/backfill` | 管理员 | `{days?(0~3650), limit?(1~20000，默认 5000)}` → 加入队列的数量等。把还没有云端确认标记的历史报告加入上报队列，可重复执行 | — |
 | GET | `/api/hub/uplink/errors` | 管理员 | `?limit=(≤500)` → `[上报失败记录]` | 401 / 403 |
 | DELETE | `/api/hub/uplink/errors/{error_id}` | 管理员 | → 忽略一条上报失败记录 | 404 |
-| GET | `/api/hub/backup` | 登录即可 | → `[{name, size, created_at(本地时间), auto, db_bytes, firmware_files}]`（新的在前）。仅厂内服务端。服务每天按设置自动备份（保留最近 7 份），恢复用启动器 `--hub --restore` | 401 |
-| POST | `/api/hub/backup` | 管理员 | → 201 备份对象。hub.db 在线备份 + 固件仓打成 zip，服务运行中即可 | 401 / 403；422 数据库还不存在等 |
+| GET | `/api/hub/backup` | 登录即可 | → `[{name, size, created_at(本地时间), auto, kind(manual\|auto\|pre-update), db_bytes, firmware_files, dirs, skipped, broken?}]`（新的在前，字段同终端 `GET /api/backup`）。仅厂内服务端。服务每天按设置自动备份（保留最近 7 份），在线安装更新前另留数据快照（保留最近 3 份）；恢复用启动器 `--hub --restore` | 401 |
+| POST | `/api/hub/backup` | 管理员 | → 201 `{…同上, path}`。hub.db 在线备份 + `hub-data` 下全部现网数据（固件仓、各终端上报的运行包与报告图片…）+ 配置文件副本打成 zip（清单 `format: 2`，与终端同一个 BackupManager），服务运行中即可 | 401 / 403；422 数据库还不存在等 |
 | GET | `/api/hub/backup/{name}/download` | 登录即可 | → zip 文件 | 404 `备份文件不存在` / 文件名不合法 |
 | DELETE | `/api/hub/backup/{name}` | 管理员 | → `{message}` | 404 |
 | POST | `/api/hub/maintenance/purge` | 管理员 | → `{cycles, logs, backup, errors: []}`。立即执行一轮维护：按看板设置的保留天数清理超期的老化通过轮次明细、清超期操作日志、按需自动备份（服务启动时与之后每 6 小时也自动跑一轮）。仅厂内服务端 | 401 / 403 |
-| GET | `/api/update` | 登录即可 | → `{version, platform, frozen, packages: [{id, platform, version, filename, size, sha256, notes, published_by, published_at}], installable: package\|null, github: {repo, proxy, has_token}}`。每个平台只留一份当前发布的包；`installable` 是本机平台上比自己新的那份（没有为 null） | 401 |
-| POST | `/api/update/upload` | 管理员 | `?name=(更新包文件名)&notes=`，请求体是包的原始字节 → 201 `{message, package}`。发布更新包（`testsystem-<版本>-<平台>.zip\|.tar.gz`）：校验命名规则、压缩包内容与文件名一致后按内容哈希入库，替换该平台旧包并清掉没人引用的旧文件；各终端下次检查更新时自动下载。厂商内服务端发布给终端；云端上传的包只给自己装 | 422 文件名不符合命名规则 / 压缩包内容与文件名不符 / 超过 2 GB / 包是空的；401 / 403 |
+| GET | `/api/update` | 登录即可 | → `{version, platform, frozen, packages: [{id, platform, version, filename, size, sha256, notes, published_by, published_at}], installable: package\|null, github: {repo, proxy, has_token}, data_dir, leftovers: [{kind(previous\|kept\|failed), path, note}], last_install: {status(ok\|failed), target, reason, at, backup?, detail?}\|null}`。每个平台只留一份当前发布的包（包里只有程序、不带数据）；`installable` 是本机平台上比自己新的那份（没有为 null）；`data_dir` 是安装前留数据快照的地方，`leftovers` / `last_install` 与终端 `GET /api/update/status` 同形 | 401 |
 | DELETE | `/api/update/{platform}` | 管理员 | → `{ok, package}`。撤销该平台的更新包：终端下次检查回到「已是最新」，已下载未安装的包留在终端上不动 | 404 该平台没有发布过更新包；401 / 403 |
 | GET | `/api/update/github/config` | 登录即可 | → `{repo, proxy, has_token}`（token 只写不读）。存在 hub 库 settings 的 `update_github` 键里 | 401 |
 | PUT | `/api/update/github/config` | 管理员 | `{repo?(owner/name), token?(没传=保留原值，空串=清除), proxy?(http(s)://…，可选)}` → 同上。从 GitHub Releases 拉更新包要用的私仓配置 | 422 repo 不是 owner/name 形式 / 代理地址协议不对；401 / 403 |
-| POST | `/api/update/github/pull` | 管理员 | `{tag?(不填=最新发布), platform?(缺省本机平台，要给另一种平台的终端发包时再拉一次)}` → 201 `{message, package}`。从 GitHub Releases 找到该平台的 `testsystem-<版本>-<平台>` 资产，按 302 签名地址断点续传下载（与发版脚本同一套路），校验后发布。网络不稳时可能要几十秒到几分钟 | 409 未配置 repo 或 token；404 该发布上没有这个平台的更新包；502 GitHub API 或下载失败（带原因）；401 / 403 |
-| POST | `/api/update/install-self` | 管理员 | → `{message, target_version}`。用本平台已发布的包安装服务端自己（流程与终端一致：优雅停机 → 更新脚本换目录、保留数据 → 重启 → 健康检查，失败自动回滚；仅打包版支持）。服务端是厂内 Hub 时各终端不受影响，重启期间它们的同步请求短暂失败后会自动恢复 | 404 本平台没有发布过更新包；409 版本不比当前新 / 源码运行 / 容器里运行 / 暂存失败；401 / 403 |
+| POST | `/api/update/github/pull` | 管理员 | `{tag?(不填=最新发布), platform?(缺省本机平台，要给另一种平台的终端发包时再拉一次)}` → 201 `{message, package}`。从 GitHub Releases 找到该平台的 `testsystem-<版本>-<平台>` 资产，按 302 签名地址断点续传下载，校验后发布。网络不稳时可能要几十秒到几分钟 | 409 未配置 repo 或 token；404 该发布上没有这个平台的更新包；502 GitHub API 或下载失败（带原因）；401 / 403 |
+| POST | `/api/update/install-self` | 管理员 | → `{message, target_version, backup}`。用本平台已发布的包安装服务端自己（流程与终端一致：先留一份数据快照 → 优雅停机 → 更新脚本只换程序目录，`hub-data` 与配置不动 → 重启 → 健康检查，起不来自动回滚并用快照还原数据；仅打包版支持，Linux 上由非 root 的 systemd 服务运行时拒绝）。服务端是厂内 Hub 时各终端不受影响，重启期间它们的同步请求短暂失败后会自动恢复 | 404 本平台没有发布过更新包；409 版本不比当前新 / 源码运行 / 容器里运行 / 暂存失败 / 程序目录的上一级不可写 / 备份没有成功；401 / 403 |
+
+上传发布 `POST /api/update/upload`（请求体是包的原始字节，`?name=&notes=`，201 `{message, package}`）与删除更新留下的目录 `DELETE /api/update/leftovers`（含数据的旧目录 409）都和终端同路径，表写在 12.1 节。
 
 **看板、实时与统计**（都是 `GET`、登录即可；`range` 取 `today` / `24h` / `7d` / `30d`，云端角色另有 `?site=`）：
 
@@ -897,4 +908,54 @@ curl -s -b cookie.txt -H "Content-Type: application/json" \
 - 数据迁移（启动自动，无需手工）：终端库 `flash_jobs` 补 `options_json` 列。
 - 内置 Carvera 信号目录 80 → 83 个（`GET /api/comm-items/{name}/signals`）。
 - 内置仿真（Carvera `transport: simulator`）：`mkdir` 建出的空目录现在也会出现在 `ls` 里（与真机一致，之前目录只由文件路径隐含，空目录列不出来），`rm` 能删掉这种空目录。
+
+## 27. 未发布的改动（相对 0.15.1，工作区）
+
+0.15.1 之后（2026-12-27）的接口变化。这一轮是发布与数据布局的改版——**发布包里只有程序，不带任何数据**，程序目录与数据目录彻底分开，在线更新只换程序目录。字段与错误码以对应章节的表格为准；完整的功能叙述见 [CHANGELOG](CHANGELOG.md) 的「未发布」节。
+
+**新增接口**
+
+| 模块 | 接口 |
+| --- | --- |
+| 在线更新（终端） | `POST /api/update/upload`（没接主服务端的终端把本地更新包上传给本机安装，201 返回更新状态）、`DELETE /api/update/local`（丢掉本地上传的包） |
+| 在线更新（终端 / 主服务端 / 云端同路径） | `DELETE /api/update/leftovers?path=`（删除更新留下的目录：只删上一版程序目录与启动失败已回滚的那一版；含数据或配置的旧目录 409） |
+
+**有变化的接口**
+
+| 接口 | 变化 |
+| --- | --- |
+| `GET /api/update/status` | `available` 新增 `source`（`hub` 主服务端分发的 / `local` 本地上传的）；`staged` 新增 `platform`、`filename`、`archive`（去掉 `release`）；`last_install` 新增 `backup`（安装前数据快照的路径）、`detail`（失败原因的人话说明）；新增 `program_dir`、`data_dir`（程序目录与数据目录的位置）与 `leftovers[]`（`kind`：`previous` 上一版程序目录 / `kept` 含数据或配置的旧目录 / `failed` 启动失败已回滚的那一版） |
+| `POST /api/update/install` | 安装前先留一份数据快照（备份不了就不装，409）；返回新增 `backup`；409 的原因新增「暂存文件丢失」「程序目录的上一级不可写」「安装前的数据备份没有成功」「上一轮的旧程序目录被占用」 |
+| `GET /api/update`、`POST /api/update/install-self`（主服务端 / 云端） | 总览新增 `data_dir`、`leftovers`、`last_install`（与终端同形）；自更新同样先留数据快照，返回新增 `backup` |
+| `GET` / `POST /api/backup`、`GET` / `POST /api/hub/backup` | 备份对象新增 `kind`（`manual` / `auto` / `pre-update`）、`dirs`（带进了哪些数据目录）、`skipped`（快照里没带的目录数）；备份内容从「数据库 + 固件仓」扩大为数据库 + 数据目录下全部现网数据 + 配置文件副本（清单 `format: 2`，格式 1 的旧备份照样能恢复） |
+
+**配置与部署**
+
+- 配置文件与数据目录默认在程序目录**外面**：打包版按 `TESTSYSTEM_CONFIG` → 程序目录的上一级 `testsystem*.conf` → 程序目录内（旧布局）的顺序找配置；`[paths] data_dir` 的相对路径以程序目录的上一级为基准（终端 `data/`、主服务端 `hub-data/`、云端 `cloud-data/`）。接口里出现的绝对路径（`program_dir` / `data_dir`、报告归档目录等）相应变化。源码运行时位置不变。
+- 从 0.15.1 及更早的版本升级：第一次要手动，并把旧的 `data/`、`*.conf` 从程序目录挪到程序目录旁边（新版本首次启动发现程序目录里还留着旧布局且不产生歧义时也会自动挪），见[部署手册](DEPLOY.md) 3.4。
+- `[hub] discovery_port` 允许填 `0`（由系统随机分配端口；仅用于本机多实例并行调试）。
+
+## 28. 未发布的改动（相对 0.15.1，工作区）：测试收尾与编译提醒
+
+0.15.1 之后（2026-12-27）测试收尾这一块的接口变化，与第 27 节同一基线。没有新增接口；完整的功能叙述见 [CHANGELOG](CHANGELOG.md) 的「未发布」节。
+
+**有变化的接口**
+
+| 接口 | 变化 |
+| --- | --- |
+| `POST /api/scripts/validate`（终端与主服务端同路径） | 响应新增 `warnings`（字符串数组，编译提醒，**不改变 `valid` 的结论**）：Carvera 测试项里动作类指令后紧跟读状态、中间没有等待动作的位置。每条以节点路径开头（`steps[3].actions[5]：…`，与校验错误同一套写法，可定位），编译没通过时同样返回；没有提醒时为 `[]` |
+| `POST` / `PUT /api/scripts`（保存流程） | 流程定义新增可选的流程级字段 `finish_actions`（见下）；编译校验新增 `finish_actions …` 类错误（不是数组 / 超过 20 条 / 交互弹窗动作 / `comm` 不存在 / 动作本身不合法） |
+| `POST /api/scripts/import-table`、`POST /api/scripts/export-table`、`GET /api/scripts/{id}/export-table` | 「流程信息」表新增一行「运行收尾动作」（JSON 数组）：导出时原样写出（没写该字段留空，`[]` 写 `[]`）；导入时按 JSON 解析，不是合法 JSON 时按编译错误（`row: null`）报出 |
+| `GET /api/test-runs/{run_id}`、报告 | `items[].prints` 可能多出两类记录：`设备落定`（收尾屏障等过设备、或升级 abort / 急停时的结论，`attempt` 为当次尝试序号）与 `运行收尾` / `运行收尾第 N 个动作未成功`（整场运行结束执行的收尾动作及结果，追加在最后一个执行过的测试项上） |
+| `POST /api/manual/carvera/execute`、`GET /api/manual/carvera/files` | 只读查询（`ManualCarveraSession.READ_OPS`：`status`、`diagnose`、`config_get`、`version`、`model`、`model_info`、`sn`、`sys_time`、`sys_time_info`、`ftype`、`query_time`、`playing_file`、`list_files`、`wifi_ap_info`、`host_wifi_ap_info`、`ble_scan`、`discover`、`camera_snapshot`、`tfcard_check`）被另一条指令占着设备时等它收尾（最多 30 秒）再执行，不再立即 422；等满仍是 422，文案改为「设备忙：指令（…）仍在执行中，已等待 30 秒放弃本次 <操作>；请等它完成后再读取」。会改设备的指令照旧立即 422「…已拦截本次 <操作> 避免排队堆积…」。文件传输期间只读查询也立即 422，文案「设备正在传输文件，暂不受理 <操作>；等传输结束后再试」 |
+
+**流程与数据**
+
+- 流程定义（v1 步骤式与 v2 控制流）新增流程级可选字段 `finish_actions`：整场运行结束（通过 / 失败 / 终止 / 异常）后、关闭连接之前执行的动作数组。
+  - 不写：流程里有 Carvera 测试项时默认执行 `spindle_off`（M5）、`laser_exit`（M322）、`ext_out_off`（M852），通讯项取第一个 Carvera 测试项的（没写就是内置项 `carvera`）；没有 Carvera 测试项则什么都不做。
+  - `[]`：运行结束什么都不做。
+  - 自定义：每条是普通动作对象（同 `cleanup_actions`），可带 `"comm": "<通讯项名>"` 单独指定通讯项；禁 `confirm` / `input` / `camera_view`，最多 20 条，`"disabled": true` 的跳过。
+  - 执行口径：先对本次运行已建立的连接做收尾屏障（等设备把在执行的指令做完，最多 30 秒，等满仍忙发 `abort`；操作员终止 / 调试中止时可升级急停 `0x18`），再逐条执行，每条单独限时 10 秒、单条失败不影响其余；**只走本次运行已经建立的连接**（运行没连上设备的通讯项不临时建连，对应动作记「未下发」）。
+- 测试项收尾清理（`cleanup_actions`）之前的收尾屏障：测试项没通过（超时 / 断言失败 / 操作员终止 / 调试中止）时先等设备落定再执行清理动作；只在归零 / 换刀脚本进行中、或上一条指令没回 ok 且状态仍忙时等。
+- `warnings` 的判定口径：动作类指令 = Carvera 的 `goto` / `home` / `jog` / `config_and_run` 与开关量操作（`light_*`、`beep_*`、`air_blow_*`、`vacuum_*`、`*_fan_*`、`ext_out_*`、`tool_sensor_power_*`、`wp_change_power_*`、`set_aux_mode`、`set_work_position` 等），以及原始指令里的 `G0`~`G3`（可带 `G90`/`G91`/`G20`/`G21` 前缀）、`G28`、`G92`/`G10`、`M496.x`、`$H`、`M7xx`/`M8xx`（不含 `M89x`）、`M494.x`、`M322`~`M325`；读状态 = `status` / `diagnose` / `config_get` / `read_signals`，以及原始指令 `?` / `diagnose` / `config-get`；等待动作 = `wait_for` / `wait_motion` / `move` / `move_machine` / 换刀对刀探测类（驱动内部等到完成）/ `confirm` / `input` 等人工弹窗，延时 ≥ 0.5 秒只认可开关量、≥ 2 秒都认可。换刀 / 对刀 / `play` 这类驱动内部已等待完成的操作不当作动作类指令。
 

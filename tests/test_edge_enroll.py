@@ -193,6 +193,39 @@ def test_a_stale_error_disappears_once_the_terminal_is_back_online(link):
     assert manager.status()["last_error"] == "固件校验和不一致", "之后新出的错误照常显示"
 
 
+def handshake_requests(link: SimpleNamespace) -> int:
+    return sum(1 for _method, url in link.transport.requests if url.endswith("/api/v1/handshake"))
+
+
+def test_a_token_typed_in_by_hand_shakes_again_before_pushing(link):
+    """管理员在服务端重置 token、再把新 token 手工填回终端：上一轮握手还没过期，也要先重新握手再推数据。
+
+    不重新握手的话，服务端那边设备还是「已解绑」，推上去的数据只能按设备行号（row-N）记；
+    等重新握手绑定 device_id 后再补传同一条，就成了另一条（审计重复计数）。
+    """
+    manager, edge = link.manager, link.edge
+    client = manager._prepare()
+    assert client is not None
+    device_id = hub_settings.device_id(edge)
+    reset = link.hub.post("/api/hub/devices/ST-A/token")
+    assert reset.status_code == 200 and reset.json()["device"]["device_id"] == "", "重置后设备解绑"
+    shaken = handshake_requests(link)
+
+    # 「数据同步」页只改了 token（保存走的就是这条路径），握手缓存还在有效期内
+    hub_settings.save_config(edge, {"token": reset.json()["token"]})
+    manager.config_changed()
+    fresh = manager._prepare()
+    assert fresh is not None and fresh.token == reset.json()["token"]
+    assert handshake_requests(link) == shaken + 1, "换了 token 先重新握手，再拿它去推数据"
+    assert hub_devices(link.hub)["ST-A"]["device_id"] == device_id, "推数据之前设备已重新绑定"
+    assert enroll_requests(link) == 1, "手工填回的新 token 有效，不必再自助登记"
+
+    # 这组地址 + token 握过手了：之后照常复用，改同步间隔这类无关配置也不作废
+    hub_settings.save_config(edge, {"interval_seconds": 45})
+    manager.config_changed()
+    assert manager._prepare() is not None and handshake_requests(link) == shaken + 1
+
+
 # ---------- 被拒之后 ----------
 
 
@@ -317,18 +350,20 @@ def test_network_failures_are_not_mistaken_for_a_refusal(link, monkeypatch):
     assert manager._discovery_active(current, now=time.monotonic() + DISCOVERY_AFTER_S) is False
 
 
-def test_a_fresh_terminal_has_sync_on_and_looks_for_the_server(tmp_path):
-    """新装的终端（没保存过配置）：同步默认启用、自动查找默认开启，没有地址时处于“正在查找主服务端”。"""
+def test_a_fresh_terminal_has_sync_off_by_default(tmp_path):
+    """新装的终端（没保存过配置）：同步与自动查找默认关闭（0.16.0 起）——调试/待装机终端落在产线
+    局域网里不会自己连上生产 Hub；要接主服务端的终端由管理员在「数据同步」页显式开启。"""
     edge = Database(tmp_path / "fresh.db")
     edge.initialize()
     manager = SyncManager(edge)
     fresh = hub_settings.load_config(edge)
-    assert fresh["enabled"] is True and fresh["discovery"] is True and fresh["url"] == "" and fresh["token"] == ""
-    assert fresh["discovery_port"] == 8100
-    assert manager.status()["discovering"] is True and manager._prepare() is None
-    # 不想要同步的终端：在页面上关掉，之后一直是关的
-    hub_settings.save_config(edge, {"enabled": False})
-    assert hub_settings.load_config(edge)["enabled"] is False and manager.status()["discovering"] is False
+    assert fresh["enabled"] is False and fresh["discovery"] is False
+    assert fresh["url"] == "" and fresh["token"] == "" and fresh["discovery_port"] == 8100
+    assert manager.status()["discovering"] is False and manager._prepare() is None
+    # 要接主服务端的终端：页面上显式开启（保存后一直以页面为准），没有地址且开着查找 = 正在查找
+    hub_settings.save_config(edge, {"enabled": True, "discovery": True})
+    fresh = hub_settings.load_config(edge)
+    assert fresh["enabled"] is True and manager.status()["discovering"] is True
 
 
 # ---------- 配置文件预置 ----------
@@ -428,11 +463,11 @@ def test_explicit_off_in_the_config_file_stays_off(terminal):
 
 
 def test_without_a_config_file_the_page_manages_everything(terminal):
-    """配置文件里没写 [hub] 段：所有项都由页面管理，页面上填的接入码、开关都能保存。"""
+    """配置文件里没写 [hub] 段：所有项都由页面管理（默认不同步、不自动查找），页面上填的接入码、开关都能保存。"""
     provision(terminal)
     client = admin_client()
     shown = sync_config(client)
-    assert shown["managed"] == [] and shown["enabled"] is True and shown["discovery"] is True
+    assert shown["managed"] == [] and shown["enabled"] is False and shown["discovery"] is False
     saved = client.put(
         "/api/hub/config", json={"enabled": True, "url": UNREACHABLE, "enroll_code": "7KPT-9XRD-2MWF-QHBN"},
     )

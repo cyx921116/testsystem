@@ -73,20 +73,13 @@ git tag v0.12.1
 git push origin main
 git push origin v0.12.1
 # 5. 打开 GitHub → Actions，等 package + release 两个 job 变绿（约 10~20 分钟）
-# 6. GitHub → Releases 页面：新 Release 下挂着 Windows zip 和 Linux tar.gz 两个包——
-#    CI 的 package job 会在打包后自动执行 `build.py --inject-data`，
-#    把仓库里已入库的 src/data（产线流程库 + 固件仓 + 加工文件）注进包内 testsystem/data/，
-#    默认脱敏（账号哈希与会话密钥不进包，解压首启重建 admin/admin123、operator/operator123）。
-#    所以发版到第 6 步就结束了，不需要再手工补数据。
-# 7.（仅补救用）CI 注入失败或要在本地重打带数据的包时，才手动执行：
-python packaging/inject_release.py --tag v0.12.1
-#    - 下载两个平台的基础包、注进 src/data、替换 Release 上的同名资产并核对 digest；
-#      只处理单个平台：--only windows / --only linux；注入过的包在临时目录留 .injected 标记，重跑不会重复注入
-#    - 确实要连现网账号一起分发时加 --keep-credentials（这样的包不要外发）；
-#    - 注意：包里仍有 MES 上报配置、操作日志等现网业务数据，Release 必须保持仓库私有
+# 6. GitHub → Releases 页面：新 Release 下挂着 Windows zip 和 Linux tar.gz 两个包。
+#    包里只有程序（外加工站预置配置 station-config/ 和启动脚本），不带任何数据、数据库与现网配置：
+#    产线数据以主数据服务端为准，终端装好接入后自动同步，所以发版到第 6 步就结束了，没有「往包里补数据」这一步。
+#    打包脚本的最后一道闸会检查产物里没有 data/、*.db、现网 *.conf，CI 出的包同样经过这道闸。
 ```
 
-升级产线机器：下载对应平台的包，按[部署手册的升级步骤](DEPLOY.md)操作（先备份数据目录，再换程序目录）。
+升级产线机器：在主服务端控制台「系统更新」页上传（或从 GitHub Releases 拉取）这个包，各终端在线更新；或者下载对应平台的包，按[部署手册的升级步骤](DEPLOY.md)操作。**从 0.15.1 及更早的版本升上来时第一次要手动**（旧版本的在线安装在 Windows 上有已知问题），见部署手册 3.4。
 
 ### 3.4 本机装不全环境也能发版
 

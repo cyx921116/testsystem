@@ -639,6 +639,9 @@ DEFAULT_SETTINGS = {
     "backup_keep": 7,
     # 操作日志保留天数（0 = 不清理）
     "audit_keep_days": 365,
+    # 调试模式：测试工程师调试这台终端时打开——数据同步与自动查找强制停用、运行不进同步发包队列、
+    # 页面顶部常显调试横幅；切回正式模式也不会把调试期间攒下的数据推上去（见 docs/DEV_DEBUG.md）
+    "debug_mode": False,
     # 在线更新：后台自动向主服务端检查新版本（发现后自动下载，安装仍由管理员在「系统更新」页触发）
     "update_auto_check": True,
     # 固件部件名单（固件管理页「部件管理」可增删改；种子值见 flasher.DEFAULT_FIRMWARE_COMPONENTS）

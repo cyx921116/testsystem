@@ -29,6 +29,7 @@ const policy = reactive({
   snPattern: "",
   snHubGuard: true,
   snOfflinePolicy: "local",
+  debugMode: false,
   maxRetests: 3,
   maxParallelTests: 8,
   flashJobParallel: 4,
@@ -76,6 +77,7 @@ function applySettings(settings: StationSettings) {
   policy.snPattern = settings.sn_pattern || "";
   policy.snHubGuard = settings.sn_hub_guard ?? true;
   policy.snOfflinePolicy = settings.sn_offline_policy || "local";
+  policy.debugMode = Boolean(settings.debug_mode);
   policy.maxRetests = settings.max_retests ?? 3;
   policy.maxParallelTests = settings.max_parallel_tests ?? 8;
   policy.flashJobParallel = settings.flash_job_parallel ?? 4;
@@ -120,6 +122,7 @@ async function savePolicy() {
         sn_pattern: policy.snPattern.trim(),
         sn_hub_guard: policy.snHubGuard,
         sn_offline_policy: policy.snOfflinePolicy,
+        debug_mode: policy.debugMode,
         max_retests: clampInt(policy.maxRetests, 0, 20),
         max_parallel_tests: clampInt(policy.maxParallelTests, 1, 32),
         flash_job_parallel: clampInt(policy.flashJobParallel, 1, 16),
@@ -403,6 +406,10 @@ onMounted(() => {
             <label class="toggle-row span-2">
               <span><strong>扫码即测</strong><small>扫码预检通过后直接开始测试，不用再点「开始测试」或按 F2</small></span>
               <input v-model="policy.autoStart" type="checkbox"><i />
+            </label>
+            <label class="toggle-row span-2">
+              <span><strong>调试模式</strong><small>调试这台终端时打开：数据同步与自动上报停用、测试数据不进同步队列（切回正式模式也不会补传），页面顶部显示调试横幅</small></span>
+              <input v-model="policy.debugMode" type="checkbox"><i />
             </label>
           </div>
 

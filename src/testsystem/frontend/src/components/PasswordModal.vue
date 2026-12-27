@@ -52,6 +52,7 @@ async function submit() {
         <label for="confirm-own-password">确认新密码</label>
         <PasswordInput id="confirm-own-password" v-model="form.confirm" autocomplete="new-password" minlength="8" required />
       </div>
+      <p class="password-tip">账号在各终端与主服务端之间同步：保存后所有终端的同名账号都会改用这个新密码，其他终端上已登录的同名账号需要重新登录。</p>
     </form>
     <template #footer>
       <button class="btn btn-ghost" type="button" @click="close">取消</button>
@@ -62,4 +63,5 @@ async function submit() {
 
 <style scoped>
 .password-form { display: flex; flex-direction: column; gap: 13px; }
+.password-tip { margin: 0; color: var(--text-3, #9aa3b2); font-size: 12px; line-height: 1.6; }
 </style>

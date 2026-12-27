@@ -4,7 +4,17 @@
 把监听地址、端口、数据目录、日志级别写在那里，改完重启服务即可。
 
 数据目录的解析也收敛在这里：数据库、固件仓、PID 文件、日志都通过 data_dir() 取（环境变量 > 配置文件 > 默认值）。
-打包版默认用程序所在目录下的 data/，不再跟着启动时的工作目录走；源码运行仍是 <工作目录>/data。
+
+目录布局（打包版）：现网数据与配置文件放在**程序目录外面**，与程序目录并列——
+
+    <发布包目录>/                 ← 启动脚本、说明文档也在这里
+      testsystem/                 ← 程序目录（在线更新时整个换掉）
+      data/  hub-data/  cloud-data/          数据目录（默认）
+      testsystem.conf  testsystem-hub.conf   配置文件
+
+这样在线更新只换 testsystem/ 这一个目录，数据原地不动（见 updater.py）。0.15.1 及更早的版本把数据目录
+和配置文件放在程序目录里面，新版本第一次启动时会自动把它们迁出来（``migrate_legacy_layout``）。
+源码运行没有“发布包目录”的概念，仍是 <工作目录>/data 与 <工作目录>/testsystem.conf，和以前一样。
 
 终端的 ``[hub]`` 段（和 ``TESTSYSTEM_HUB_*`` 环境变量）预置“数据同步”的几项：主服务端地址、接入码、是否自动查找
 主服务端。写了的项每次启动以它为准（页面上锁定），接入包里带上配置文件，终端装好就能连上主服务端。
@@ -13,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import sys
 import tomllib
 from collections.abc import Mapping
@@ -41,6 +52,8 @@ ENV_HUB_STATION_CODE = "TESTSYSTEM_HUB_STATION_CODE"
 LOG_LEVELS = ("debug", "info", "warning", "error")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
+#: 终端的数据目录名（打包版在 <发布包目录>/data，与程序目录并列）
+DATA_DIR_NAME = "data"
 #: 主数据服务端（Hub）的默认端口与数据目录：与终端同机运行时不抢 8000 端口和 data/ 目录
 HUB_DEFAULT_PORT = 8100
 HUB_DATA_DIR_NAME = "hub-data"
@@ -144,9 +157,19 @@ def program_dir() -> Path:
     return Path.cwd()
 
 
+def data_dir_for(name: str) -> Path:
+    """某个角色的默认数据目录（``data`` / ``hub-data`` / ``cloud-data``）。
+
+    打包版放在**程序目录的上一级**、与程序目录并列（``<发布包目录>/data``）：在线更新整个换掉程序目录时
+    数据原地不动。源码运行仍是 ``<工作目录>/data``（与以前一致）。
+    """
+    program = program_dir()
+    return (program.parent if is_frozen() else program) / name
+
+
 def default_data_dir() -> Path:
-    """没有显式指定时的数据目录：打包版在程序所在目录的 data/，源码运行是 <工作目录>/data。"""
-    return program_dir() / "data"
+    """没有显式指定时的终端数据目录（见 ``data_dir_for``）。"""
+    return data_dir_for(DATA_DIR_NAME)
 
 
 def static_dir() -> Path:
@@ -167,9 +190,10 @@ def vendor_dir(name: str) -> Path:
 
 
 def config_file_path(environ: Mapping[str, str] | None = None, name: str = CONFIG_FILE_NAME) -> Path | None:
-    """配置文件的位置：TESTSYSTEM_CONFIG 指定的文件（必须存在）；否则程序所在目录下的 ``name``；都没有返回 None。
+    """配置文件的位置：TESTSYSTEM_CONFIG 指定的文件（必须存在）；否则程序所在目录的**上一级**下的 ``name``
+    （打包版，与启动脚本同级）；再否则程序目录下的 ``name``（老布局）；都没有返回 None。
 
-    ``name`` 供主数据服务端使用（testsystem-hub.conf），终端保持默认的 testsystem.conf。
+    ``name`` 供主数据服务端 / 云端使用（testsystem-hub.conf / testsystem-cloud.conf），终端保持默认的 testsystem.conf。
     """
     environ = _environ(environ)
     if environ.get(ENV_CONFIG):
@@ -177,6 +201,10 @@ def config_file_path(environ: Mapping[str, str] | None = None, name: str = CONFI
         if not path.is_file():
             raise ConfigError(f"{ENV_CONFIG} 指向的配置文件不存在：{path}")
         return path
+    if is_frozen():
+        beside = program_dir().parent / name
+        if beside.is_file():
+            return beside
     path = program_dir() / name
     return path if path.is_file() else None
 
@@ -224,6 +252,19 @@ def _port(value: Any, source: str) -> int:
         raise ConfigError(f"{source} 必须是 1~65535 的整数，现在是 {value!r}") from exc
     if not 1 <= port <= 65535:
         raise ConfigError(f"{source} 必须在 1~65535 之间，现在是 {port}")
+    return port
+
+
+def _port_or_zero(value: Any, source: str) -> int:
+    """自动发现端口的写法：1~65535 的端口，或者 0（Hub 写 0 表示本部署不提供自动发现）。"""
+    if isinstance(value, bool):
+        raise ConfigError(f"{source} 必须是 0~65535 的整数")
+    try:
+        port = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{source} 必须是 0~65535 的整数，现在是 {value!r}") from exc
+    if not 0 <= port <= 65535:
+        raise ConfigError(f"{source} 必须在 0~65535 之间，现在是 {port}")
     return port
 
 
@@ -282,7 +323,7 @@ def load_file_settings(path: Path | None) -> FileSettings:
         hub_enroll_code=hub_enroll_code.strip() if hub_enroll_code else None,
         hub_discovery=_optional_bool(hub.get("discovery"), path, "hub.discovery"),
         hub_discovery_port=None if hub.get("discovery_port") is None
-        else _port(hub["discovery_port"], f"配置文件 {path}：hub.discovery_port"),
+        else _port_or_zero(hub["discovery_port"], f"配置文件 {path}：hub.discovery_port"),
         hub_station_code=hub_station_code.strip() if hub_station_code else None,
     )
 
@@ -394,7 +435,7 @@ def _hub_provision(environ: Mapping[str, str], file_settings: FileSettings) -> H
         enabled=file_settings.hub_enabled if enabled is None else enabled,
         enroll_code=str(environ.get(ENV_HUB_ENROLL_CODE, "") or "").strip() or file_settings.hub_enroll_code,
         discovery=file_settings.hub_discovery if discovery is None else discovery,
-        discovery_port=_port(port_text, ENV_HUB_DISCOVERY_PORT) if port_text else file_settings.hub_discovery_port,
+        discovery_port=_port_or_zero(port_text, ENV_HUB_DISCOVERY_PORT) if port_text else file_settings.hub_discovery_port,
         station_code=str(environ.get(ENV_HUB_STATION_CODE, "") or "").strip() or file_settings.hub_station_code,
     )
 
@@ -456,6 +497,91 @@ def load_settings(
         ssl_keyfile=file_settings.ssl_keyfile,
         hub=_hub_provision(environ, file_settings),
     )
+
+
+# ---------- 老布局迁移（程序目录里面的数据目录 / 配置文件 → 程序目录外面） ----------
+
+
+def _same_path(left: Path | str, right: Path | str) -> bool:
+    """两个路径是不是同一个位置（大小写按本平台规则、绝对化以后比较）。"""
+    return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(os.path.abspath(str(right)))
+
+
+def migrate_legacy_layout(
+    data_dir_name: str,
+    config_name: str,
+    db_file_name: str,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[list[str], Path | None]:
+    """把老布局（数据目录与配置文件放在程序目录**里面**）迁到程序目录外面。
+
+    0.15.1 及更早的打包版把 ``data/``、``hub-data/`` 和 ``testsystem*.conf`` 放在程序目录里，在线更新换掉
+    程序目录时就会连数据一起换掉。新版本第一次启动时在这里把它们挪出来，之后更新只换程序目录。
+    只在打包版做，而且只在**没有歧义**的时候做：
+
+    - 配置文件：程序目录里有、外面没有，并且没有用 ``TESTSYSTEM_CONFIG`` 显式指定 → 挪到外面；
+    - 数据目录：按（迁移后的）配置算出生效的数据目录，只有它正好是新的默认位置、新位置还没有库、
+      而程序目录里的老位置有库时 → 整个目录改名挪过去（同一块磁盘上瞬间完成）。配置把数据目录明确
+      指到程序目录里面的（绝对路径）就不动，留给在线更新脚本在换目录时挪（见 updater._preserved_paths）。
+
+    返回（给人看的说明，启动时打印；没挪成时是这次要继续沿用的老数据目录，否则 None）。任何一步失败都不影响启动。
+    """
+    environ = _environ(environ)
+    notes: list[str] = []
+    if not is_frozen():
+        return notes, None
+    program = program_dir()
+    root = program.parent
+    legacy_data = program / data_dir_name
+    target = root / data_dir_name
+
+    if not environ.get(ENV_CONFIG):
+        legacy_conf, new_conf = program / config_name, root / config_name
+        if legacy_conf.is_file() and not new_conf.exists():
+            try:
+                os.rename(legacy_conf, new_conf)
+            except OSError:
+                # 改名不成（被别的程序占用之类）就复制一份出去：外面这份生效，里面那份随程序目录更新时消失
+                try:
+                    shutil.copy2(legacy_conf, new_conf)
+                except OSError:
+                    notes.append(f"配置文件 {legacy_conf} 没能迁到程序目录外面，这次仍用原位置")
+                else:
+                    notes.append(f"配置文件已复制到程序目录外面：{new_conf}")
+            else:
+                notes.append(f"配置文件已迁到程序目录外面：{legacy_conf} → {new_conf}")
+
+    try:
+        effective = load_settings(None, environ, config_name=config_name, default_data_dir_value=target).data_dir
+    except ConfigError as exc:
+        notes.append(f"读取配置失败（{exc}），没有迁移数据目录")
+        return notes, None
+    if not _same_path(effective, target):
+        if _same_path(effective, legacy_data):
+            notes.append(
+                f"配置文件把数据目录指到了程序目录里面（{legacy_data}）：建议改成程序目录外面的路径，"
+                "否则每次在线更新都要在换目录时挪数据"
+            )
+        return notes, None
+    if (target / db_file_name).exists():
+        if legacy_data.is_dir():
+            notes.append(
+                f"程序目录里还留着一个旧的数据目录 {legacy_data}：现在用的是 {target}，"
+                "确认数据无误后可以手工删除旧目录"
+            )
+        return notes, None
+    if not (legacy_data / db_file_name).is_file():
+        return notes, None  # 程序目录里没有带数据的目录（全新安装，或只剩日志的空目录）：新位置照常建库
+    try:
+        os.rename(legacy_data, target)
+    except OSError:
+        notes.append(
+            f"数据目录没能迁到程序目录外面（{legacy_data} 正被占用？），这次仍使用原位置；"
+            "关掉占用它的程序后重启服务会再试一次"
+        )
+        return notes, legacy_data
+    notes.append(f"数据目录已迁到程序目录外面：{legacy_data} → {target}（以后在线更新只换程序目录，数据不再搬动）")
+    return notes, None
 
 
 def describe(settings: Settings) -> list[str]:

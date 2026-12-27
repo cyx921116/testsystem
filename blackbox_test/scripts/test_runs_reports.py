@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from bb_common import BB_DIR, ENVS_DIR, RESULTS_DIR, Client, Env, Recorder, unique_sn  # noqa: E402
+from bb_common import ENVS_DIR, RESULTS_DIR, Client, Env, Recorder, record_crash, unique_sn  # noqa: E402
 from sandbox import FAILING_FLOW, SIMULATOR_FLOW, tcp_flow  # noqa: E402
 
 MODULE = "runs_reports"
@@ -90,6 +90,8 @@ def main() -> None:
     C = Client(env.base_url, MODULE)
     try:
         run_all(env, C)
+    except Exception as exc:  # noqa: BLE001 - 驱动脚本中途异常也要落一条失败用例，汇总照常出
+        record_crash(MODULE, exc)
     finally:
         try:
             stub.shutdown()
@@ -516,18 +518,9 @@ def run_all(env: Env, C: Client) -> None:
          "PASS，报告实际值为 '20'（不是 20.0）", f"{fin3.get('status')} actual={rep3['items'][0]['actual']}", boundary=True)
 
     st, b, _ = interact("run_does_not_exist", "whatever", "confirm")
+    # 运行不存在 → 404（respond_interaction 先校验运行存在再受理交互；早期一律回 409 的缺陷已修）
     case("对不存在的 run 提交交互应 404（API.md 约定）",
-         st == 404, "404 运行不存在", f"{st} {detail(b)}", boundary=True,
-         severity="low",
-         bug={
-             "summary": "对不存在的运行提交人工交互返回 409「该交互不存在或已被处理」，而非 API.md 约定的 404「运行不存在」",
-             "root_cause": "respond_interaction 不校验 run 是否存在；executor.interaction_response 只查交互登记表，"
-                           "查不到一律返回结果码 gone，接口层把 gone/busy 统一映射成 409，无法区分「运行不存在」与「交互已处理」",
-             "location": "src/testsystem/app.py:2835-2837; src/testsystem/executor.py:679-682",
-             "reproduce": "POST /api/test-runs/run_does_not_exist/interaction {interaction_id:'whatever',action:'confirm'} → 409",
-             "severity": "low",
-             "suggestion": "在 respond_interaction 里先校验运行存在（不存在抛 404 运行不存在），再走交互受理，符合 docs/API.md:207 的错误约定",
-         })
+         st == 404, "404 运行不存在", f"{st} {detail(b)}", boundary=True)
 
     sn_i4 = unique_sn("BI4")
     scan(sn_i4, cf_id)
@@ -875,18 +868,11 @@ def run_all(env: Env, C: Client) -> None:
 
     # ================= 10. MES 主数据 =================
     st, b, _ = C.post("/api/mes/products", {"code": "BB-PROD", "name": "黑盒产品", "spec": "BB-1"})
-    case("新增本地产品", st == 201 and b["item"]["source"] == "本地" and b["item"]["enabled"] is True,
-         "201 source=本地 enabled=true（API.md:195 约定 source:\"MES\"|\"本地\"）", f"{st} {b.get('item')}",
-         severity="low",
-         bug={
-             "summary": "主数据接口 source 字段实际返回 'local'/'mes'，与 API.md 约定的 \"本地\"/\"MES\" 枚举不一致（文档契约缺陷）",
-             "root_cause": "_serialize 直接透传数据库 source 枚举 local/mes；中文枚举只在前端 MesPage.vue:553 显示层映射，"
-                           "API.md:195 却把显示值写成了接口返回值，按文档对接的第三方会解析失败",
-             "location": "src/testsystem/mes_master.py:311; docs/API.md:195",
-             "reproduce": "POST /api/mes/products {code:'BB-PROD',name:'黑盒产品'} → 201 item.source='local'（文档约定 '本地'）",
-             "severity": "low",
-             "suggestion": "修订 API.md 明确 source 枚举为 local/mes（或后端序列化时映射为中文），保持文档与接口一致",
-         })
+    # v0.13 起 source 枚举为 local/mes（接口返回数据库枚举，中文仅前端显示层映射）；
+    # docs/API.md「产品对象」已按实际返回修订为 source:"mes"|"local"，旧期望「本地」是早期文档口径。
+    case("新增本地产品", st == 201 and b["item"]["source"] == "local" and b["item"]["enabled"] is True,
+         "201 source=local enabled=true（mes_master.create_item 落 source='local'；API.md 产品对象约定 source:\"mes\"|\"local\"）",
+         f"{st} {b.get('item')}")
     st, b, _ = C.post("/api/mes/products", {"code": "BB-PROD", "name": "重复"})
     case("产品编号重复 409", st == 409 and "已存在" in detail(b), "409", f"{st} {detail(b)}", boundary=True)
     s1 = C.post("/api/mes/products", {"code": "", "name": "x"})
@@ -970,17 +956,9 @@ def run_all(env: Env, C: Client) -> None:
     http_row = next((i for i in prods["items"] if i["code"] == "HTTP-100"), None)
     case("HTTP 模式同步（本地桩 MES）：按 items_path/field_map 拉取",
          st == 200 and b["products"]["added"] == 1 and b["stations"]["added"] == 1
-         and http_row and http_row["name"] == "HTTP 同步产品" and http_row["source"] == "MES",
-         "added=1/1，字段映射正确，source=MES（API.md:195）", f"{st} {b} row={http_row}",
-         severity="low",
-         bug={
-             "summary": "HTTP 同步行 source 返回 'mes' 而非 API.md 约定的 'MES'（与 RUN-090 同一文档契约缺陷）",
-             "root_cause": "_serialize 透传数据库枚举 local/mes，中文值仅前端显示层映射，API.md:195 描述与接口不符",
-             "location": "src/testsystem/mes_master.py:311; docs/API.md:195",
-             "reproduce": "master_data.mode=http 同步后 GET /api/mes/products → HTTP-100 行 source='mes'",
-             "severity": "low",
-             "suggestion": "同 RUN-090：修订文档枚举或后端统一映射",
-         })
+         and http_row and http_row["name"] == "HTTP 同步产品" and http_row["source"] == "mes",
+         "added=1/1，字段映射正确，source=mes（HTTP 同步行落 source='mes'；API.md 产品对象约定 source:\"mes\"|\"local\"）",
+         f"{st} {b} row={http_row}")
     cfg["master_data"]["stations"]["url"] = "http://127.0.0.1:9/stations"
     C.put("/api/mes/config", {"config": cfg})
     st, b, _ = C.post("/api/mes/sync", {"target": "stations"})
@@ -1006,9 +984,16 @@ def run_all(env: Env, C: Client) -> None:
     st, b, _ = C.delete("/api/mes/products/BB-REF")
     _, flow_def, _ = C.get(f"/api/scripts/{ref_id}")
     st2, b2, _ = C.put(f"/api/scripts/{ref_id}", {"definition": flow_def["definition"]})
-    case("删除被流程引用的产品：删除放行，但再保存流程被主数据校验拦截",
-         st == 200 and st2 == 422 and "不在产品主数据" in detail(b2),
-         "删除 200（无引用保护）；保存 422", f"del={st} save={st2} {detail(b2)}", boundary=True)
+    st3, b3, _ = C.post("/api/mes/products", {"code": "BB-NOREF", "name": "无引用产品"})
+    st4, b4, _ = C.delete("/api/mes/products/BB-NOREF")
+    # 引用保护（mes_master.delete_item）：本地产品被未删除流程 / 工站绑定引用时 409 拒删，
+    # 避免留下悬空引用后被 Hub 推送 409 打回；无引用的本地产品正常可删。
+    case("删除被流程引用的产品 409（引用保护）；无引用产品可删",
+         st == 409 and "仍被" in detail(b) and "流程引用" in detail(b)
+         and st2 == 200  # 产品没删成、仍在线主数据里，流程再保存不受影响
+         and st3 == 201 and st4 == 200,
+         "删除被引用产品 409 且提示仍被流程引用；流程再保存 200；无引用产品新增 201、删除 200",
+         f"del={st} {detail(b)} save={st2} 无引用={st3}/{st4}", boundary=True)
 
     # ================= 11. 合格与复测总开关 =================
     mes_config(repeat_test_guard={"enabled": False})

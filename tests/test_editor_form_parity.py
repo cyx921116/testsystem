@@ -168,6 +168,7 @@ def test_key_ops_param_specs_complete() -> None:
         "write_local_file": {"path", "content"},
         "probe_address": {"address", "verify_receiver"},
         "switch_transport": {"transport", "match_name", "host", "tcp_port", "timeout_ms"},
+        "host_wifi_connect": {"ssid", "password", "timeout_ms", "ip_prefix"},
     }
     for op, keys in expected.items():
         missing = sorted(keys - specs.get(op, set()))

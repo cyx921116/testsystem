@@ -194,13 +194,21 @@ def create_admin_router(ctx: Any) -> APIRouter:
             }
         sites = _list_sites(ctx.identity, cutoff)
         totals: dict[str, Any] = {"sites": len(sites), "online": sum(1 for item in sites if item["online"])}
+        # 合计行包含主数据（流程/产品/工站与主数据版本）：页面直接读 totals.master，缺了会整块报错（第四轮 BUG-24）
+        master_totals: dict[str, Any] = {"flows": 0, "products": 0, "stations": 0, "latest_revision": 0}
         for metrics in by_site.values():
+            for key in ("flows", "products", "stations"):
+                master_totals[key] += int(metrics["master"][key])
+            master_totals["latest_revision"] = max(
+                master_totals["latest_revision"], int(metrics["master"]["latest_revision"])
+            )
             totals["reports"] = totals.get("reports", 0) + metrics["reports"]["count"]
             totals["reports_bytes"] = totals.get("reports_bytes", 0) + metrics["reports"]["bytes"]
             totals["reports_recent"] = totals.get("reports_recent", 0) + metrics["reports"]["recent"]
             totals["reports_recent_pass"] = totals.get("reports_recent_pass", 0) + metrics["reports"]["recent_pass"]
             for key in ("runs", "flash_records", "aging_cycles", "audit_logs"):
                 totals[key] = totals.get(key, 0) + metrics[key]
+        totals["master"] = master_totals
         return {
             "role": "cloud",
             "hub_version": APP_VERSION,

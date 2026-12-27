@@ -12,6 +12,8 @@
 
 当前已接入主系统：流程脚本通过 `flash` 动作烧录已登记固件（可按通道名选择烧录器），烧录器连接由执行器按通道配置管理，结果写入 `flash_records` 表并随运行和报告追溯；前端提供固件管理页（固件仓 + 烧录通道）、烧录台页和烧录动作字段。J-Link 后端的安全解锁和量产校验仍是 TODO，量产前必须按芯片封装。
 
+> 注意：A1S 机器**自身**的在线升级（聚合包上传到 `/sd/firmware.bin` + `upgrade` 命令，走机器控制台协议）不属于本烧录框架，由 Carvera 驱动的 `firmware_upgrade` 动作实现；聚合包格式、OTA 状态机与 TF 卡依赖见 [A1S_TFCARD_UPGRADE.md](A1S_TFCARD_UPGRADE.md)。
+
 ## 2. 总体结构
 
 ```text
@@ -42,7 +44,7 @@ flash_jobs.py  FlashJobManager：烧录台批量任务（并行上限、排队�
 
 ## 3. 固件仓
 
-固件仓位于数据目录下的 `firmware/`（`flasher.firmware_dir()`；默认是程序目录下的 `data/firmware`，数据目录可以用配置文件 `paths.data_dir`、环境变量 `TESTSYSTEM_DATA_DIR` 或命令行 `--data-dir` 改到别处，见 `config.py`），与 SQLite 数据库共用同一个数据目录。两个部分：
+固件仓位于数据目录下的 `firmware/`（`flasher.firmware_dir()`；源码运行默认是当前目录的 `data/firmware`，发布包在程序目录上一级、与 `testsystem` 文件夹并列的 `data\firmware`；数据目录可以用配置文件 `paths.data_dir`、环境变量 `TESTSYSTEM_DATA_DIR` 或命令行 `--data-dir` 改到别处，见 `config.py`），与 SQLite 数据库共用同一个数据目录。两个部分：
 
 - 固件文件本体：新登记的固件按内容寻址存进 `firmware/blobs/<sha256><原扩展名>`（保留扩展名供烧录后端判断格式，同内容同扩展名只存一份）；版本化之前登记的老文件仍在固件仓根目录按原文件名放；
 - `firmware.json` 清单：JSON 数组，**同名固件的每个版本一条记录**（`active: true` 是当前版本，同名恰有一条）。

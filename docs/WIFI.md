@@ -199,7 +199,7 @@ disable` 可配
 
 电脑连接机器 WiFi（切换 WiFi 通讯）
 
-input 弹窗「请将电脑 WiFi 连接到机器热点：`${cfg_name}`，已连接成功？」（是/否）→ **`switch_transport {transport:"tcp", match_name:"${cfg_name}"}`** → 断言返回 `transport == "tcp"`
+input 弹窗「请将电脑 WiFi 连接到机器热点：`${cfg_name}`，已连接成功？」（是/否）→ **`switch_transport {transport:"tcp", match_name:"${cfg_name}"}`** → 断言返回 `transport == "tcp"`。2026-12-27 起可用 **`host_wifi_connect {ssid: "${cfg_name}"}`** 把前半段「员工手动点热点」也自动化（成功后紧接 `switch_transport`，把 input 弹窗拿掉），见 §4.3
 
 49~56
 
@@ -230,6 +230,20 @@ input 弹窗「请将电脑 WiFi 连接到机器热点：`${cfg_name}`，已连�
 -   返回 `{ssid, found, rssi, rssi_estimated, signal_pct, bssid, channel, band, auth, scan_count, message}`， **`rssi` 是网卡给的真实 dBm**（网卡没给时按信号百分比折算并标 `rssi_estimated=true`），**找不到不抛错** （`found=False`，message 带电脑扫到的前 10 个热点名——现场一眼看出是「没扫到」还是「信号弱」）； 电脑没有无线网卡 / WLAN 服务没跑 / 非 Windows → 报「电脑侧 WiFi 扫描失败：…」测试项失败；
 -   `wifi_ap_info`（`_wifi_ap_info`）是**设备侧**扫描：发 `wlan -e` 收集热点行按名字找，适合断言「机器能扫到工厂热点 `MakerA_Test` 及其信号」——**id=13 的 47 项（v29 起）就是这么用**：扫的是普通热点，机器扫得到，测的是机器 WiFi 模块/天线的接收能力； 固件在列表最前面先回一行扫描状态（「正在扫描WiFi网…」，按 SSID 长度截断），不算热点；
 -   RSSI 断言阈值 `[-70, -20]` 是流程护栏值（越接近 0 越强；-70 以下 WiFi 通讯明显不稳）， 可在流程编辑器按现场调整。
+
+### 4.3 `host_wifi_connect` 电脑自动连机器热点（2026-12-27 新增）
+
+把「员工在电脑 WiFi 列表里点机器热点」自动化：`execute {operation:"host_wifi_connect", params:{ssid:"${cfg_name}", timeout_ms:20000}}`（`protocols.py _host_wifi_connect` + `hostwifi.py connect_hotspot`）。
+
+1.  **参数**：`ssid`（必填，支持 `${变量}`；空卡机器用 `ap get` 读出的 `Makera_XX_XXXX` 或 `${cfg_name}`）、`password`（留空=机器默认的开放热点；设了 AP 密码才填 WPA2 密码 8~63 位）、`timeout_ms`（默认 20000，含写配置、建连与等 DHCP）、`ip_prefix`（本机要拿到的网段前缀，默认 `192.168.4.`）、`interface`（可选，netsh 的无线网卡接口名，如 `WLAN`；单网卡不用填）；
+2.  **步骤**：已经是目标热点且有 `192.168.4.x` 地址 → 直接返回（`already=true`，不重写配置）；否则生成 WLAN 配置文件 XML（开放网络 `open/none` 或 `WPA2PSK/AES`，SSID 写 `<hex>`+`<name>`）→ 临时目录里以相对文件名 `netsh wlan add profile filename=… user=current` 写入（同名覆盖；文件名/输出路径带空格也不会拆坏）→ `netsh wlan connect name=<配置> ssid=<热点>`（未连上每 3 秒重发）→ 每 0.5 秒轮询：WlanQueryInterface（opcode 7，`WLAN_CONNECTION_ATTRIBUTES`）看当前连接是否为目标 SSID，再 `ipconfig` 解析本机 IPv4 是否拿到 `ip_prefix` 网段地址；
+3.  **返回** `{connected: true, already, ssid, ip, profile, interface, signal_quality, bssid, elapsed_ms, message}`；**失败抛 ProtocolError**「电脑连接 WiFi 热点失败：…」，超时文案带最后连接状态、本机 IPv4 列表、当前可见热点（不含目标时会提示）与最近一次 netsh 报错——测试项失败走 retry_ask；
+4.  **纯电脑侧操作、不依赖设备链路**（与 `ble_scan` 一样在协议 `connect` 之前分发），在 USB/串口链路下调用即可；连上后照旧 `switch_transport {transport:"tcp", host:"192.168.4.1", tcp_port:2222}`（或 `match_name`）；
+5.  **只支持 Windows**（wlanapi + netsh + ipconfig，无第三方依赖，控制台调用隐藏窗口）；非 Windows / 没有无线网卡报「电脑连接 WiFi 热点失败：…」；
+6.  **仿真传输**下不切真实 WiFi：按仿真器当前 `ap_enabled` / `active_ap_ssid` 校验，名称不符或 AP 关闭直接报错（与 `host_wifi_ap_info` 同语义），匹配返回 `connected=true`、`ip=192.168.4.2`；
+7.  **实测（2026-12-27）**：0.0.14.0.0.9 / 0.0.14.0.0.10 真机，`host_wifi_connect` 从工厂 WiFi 切到机器热点并拿到 `192.168.4.x` 约 1.6~2.3 s（含 DHCP）。
+8.  **热点名怎么拿**：控制台 `ap get` 真机回 `AP enable=<0|1> ssid=<名> password=<密码或 NULL> channel=<1-11>`（流程用 `execute {operation:"raw", params:{command:"ap get"}}`，正则取 `ssid[=:\s]+(\S+)`）；空卡/无 config.txt 的机器名是 `Makera_XX_%02X%02X`（STA MAC 第 5、6 字节，如 MAC `…:a6:4c` → `Makera_XX_A64C`；电脑扫描列表里该热点的 BSSID 末字节 = MAC 末字节 + 1）。同名机器（多台都叫 TF 模板默认名 `Makera_A1SATC_01001`）没法靠名字区分，USB 直连的那台用 `ap get` 认。
+9.  **速度实测（2026-12-27，同一台 0.0.14.0.0.9、同一 3.97 MB / 486 帧文件，8192 字节停等帧）**：机器热点 TCP `192.168.4.1` 与工厂局域网 TCP 都是约 **50 s（≈77 KB/s、103 ms/帧）**；USB 约 31 s（≈128 KB/s、64 ms/帧，12-25 0.0.13 日志）。TCP `?` 往返 ~80 ms（含发送前 20 ms 清滞留帧）比 USB 慢。**大文件上传走 USB 更快**（升级包走 USB），WiFi 只用于切过去后的测试项（摄像头、标定等小指令）。
 
 ---
 
@@ -266,6 +280,14 @@ input 弹窗「请将电脑 WiFi 连接到机器热点：`${cfg_name}`，已连�
 `{ssid, found, rssi, rssi_estimated, signal_pct, bssid, channel, band, auth, scan_count, message}`
 
 电脑侧扫描找机器自身热点并断言信号强度（§4.2；id=13 v28 的 47 项用过，v29 起改回设备侧扫 `MakerA_Test`）
+
+`host_wifi_connect`
+
+`ssid`（必填）、`password`（留空=开放热点）、`timeout_ms`（默认 20000）、`ip_prefix`（默认 `192.168.4.`）、`interface`（可选）
+
+`{connected, already, ssid, ip, profile, interface, signal_quality, bssid, elapsed_ms, message}`
+
+电脑自动连机器热点（生成 WLAN profile → `netsh wlan connect` → 轮询到连上目标热点且本机拿到 `192.168.4.x` 地址才返回），把人工点 WiFi 自动化；失败抛「电脑连接 WiFi 热点失败：…」（§4.3）
 
 `wifi_connect`
 
@@ -324,6 +346,8 @@ USB/串口下依次发 `ap disable` / `ap enable`，**免断电**按当前 `wifi
 -   `ble_scan` 在仿真传输下不扫真蓝牙：默认广播名取 `MK_<当前 wifi.machine_name>`；通讯配置显式预置 `ble_broadcast_name` 时可模拟「改名后未断电重启、蓝牙仍是旧广播名」的场景；
 -   通讯项配置可带 `config_store` 预置 Config 参数（如把机器名种成命名后的值，模拟 45 项人工改名）；
 -   `switch_transport` 在仿真传输下只记录参数返回 `transport=tcp`（不切真实链路），流程可走完后续项。
+-   `host_wifi_connect` 在仿真传输下不切真实 WiFi：按仿真器当前 `ap_enabled` / `active_ap_ssid` 校验（`config-set` 改名后、`softap_refresh` 前仍按旧名匹配，与真机一致），名称相符返回 `connected=true, simulated=true, ip=192.168.4.2`，名称不符 / AP 关闭直接报错；
+-   仿真器 `ap get` 应答与固件原文一致：`AP enable=<0|1> ssid=<名> password=<密码或 NULL> channel=<信道>`（通讯配置可预置 `ap_password` / `ap_channel`，默认空 / 1；未设密码打印 `NULL`），改配置后同样要 `softap_refresh` 才刷新热点名。
 
 ---
 
@@ -377,17 +401,23 @@ WiFi 8192 / 串口 128
 4.  **多机同场的广播混串**：电脑同时连工厂网 + 机器热点时，UDP 广播里会混进别家机器—— `switch_transport` **务必带 `match_name`**（流程已带 `${cfg_name}`）；匹配不到退回配置地址 绝不乱连，多台且无 match_name 直接报错。
 5.  **改名后：蓝牙名必须整机重启才生效；AP 热点名可免断电刷新（v0.0.13.0.0.9 ESP32 反汇编核实）**：Studio 改名发 `config-set sd wifi.machine_name <名>`，其 `config-set` 处理函数（`0x4202177c`）只更新配置源并回 `sd: ... has been set to ...`，**不做任何 WiFi/BLE 重载或重启调用**（Studio 弹窗的 Restart 提示虽是通用参数页固定文案，但对蓝牙广播名这条确实适用）：
     - **蓝牙广播名（`MK_` + `wifi.machine_name`）**：名字构造函数 `0x4201e3a4`（读 `config.txt` 的 `wifi.machine_name`、截断 23 字节、拼 `MK_` 前缀，未配置回退 `MK_Makera_XX_%02X%02X`）全固件只在 BluFi GAP 回调的 `BLUFI init finish` 分支（`0x4201e7a7`）调用一次来设广播名——**不是改完立马就能搜到新名**，只在开机初始化锁定一次，必须重启 ESP32。产线操作即**整机断电 5 秒重上电**（LPC 软复位 `NVIC_SystemReset()` 只复位 LPC；USB 发 `reset` 被 ESP32 路由器转给 OTA 升级任务 `0x42022a3c`，也不是干净的 ESP32 重初始化）。
-    - **机器 AP 热点名**：SoftAP 默认 SSID 构造函数 `0x4201a014` 优先读 `wifi.machine_name`，原本也只在 `app_wifi_initialise`（`0x42011270`，仅 `app_main` 调用一次）写入 AP 配置；但 ESP32 路由自带 `ap disable` / `ap enable`（`0x4201a4a8`）命令，重新 enable 时（`0x4201a438`→`0x4201a014`→`0x42010fb8`）会立即用当前 `wifi.machine_name` 拼 SSID 并调 `esp_wifi_set_mode(APSTA)` / `esp_wifi_set_config(AP)`，回 `AP disabled` / `AP enabled`——**不用断电就能搜到新热点名**（开关瞬间旧热点上的客户端会断开，所以要在 USB/串口下执行，对应操作 `softap_refresh`）。`ap ssid <名>` 自定义 NVS 名则回 `AP ssid saved, apply on reboot`（要重启，且优先级低于 `wifi.machine_name`）。
+    - **机器 AP 热点名**：SoftAP 默认 SSID 构造函数 `0x4201a014` 优先读 `wifi.machine_name`，原本也只在 `app_wifi_initialise`（`0x42011270`，仅 `app_main` 调用一次）写入 AP 配置；但 ESP32 路由自带 `ap disable` / `ap enable`（`0x4201a4a8`）命令，重新 enable 时（`0x4201a438`→`0x4201a014`→`0x42010fb8`）会立即用当前 `wifi.machine_name` 拼 SSID 并调 `esp_wifi_set_mode(APSTA)` / `esp_wifi_set_config(AP)`，回 `AP disabled` / `AP enabled`——**不用断电就能搜到新热点名**（开关瞬间旧热点上的客户端会断开，所以要在 USB/串口下执行，对应操作 `softap_refresh`）。`ap ssid <名>` **不是存 NVS**（2026-12-27 反汇编更正）：它调用与 `config-set sd` 同一个 config.txt 写入函数，键就是 `wifi.machine_name`（0.0.13：`0x4201a67d`→`0x42021a00`→`0x4202098c`；0.0.14 同构 `0x4201a7f5`→`0x42021b78`→`0x42020b04`），成功回 `AP ssid saved, apply on reboot`（要重启是因为蓝牙名只在开机锁定），失败回 `Failed to save AP ssid`。NVS 的 `softap` 命名空间只存 AP 信道 / 密码 / 开关（`ap channel` / `ap password` / `ap enable` / `ap disable`），**不存机器名**。
     - **流程落点（17 v7 / 13 v47 / 16 v10 / 14 v43）**：命名项先 `softap_refresh` 免断电刷新热点，再弹窗要求整机断电重上电，随后用 `ble_scan`（最长 60s）**真实蓝牙扫描验证 `MK_<新名>` 已出现**（员工没断电只点继续会失败，不再靠 `config_get`/`state=Idle` 假通过）；蓝牙配网项先 `wifi_disconnect` 后用 `ble_scan` 确认目标在线并拿 MAC，再 `ble_provision` 传 `device_address` 按 MAC 直连；WiFi 连接项确认后用 `host_wifi_ap_info` 验证电脑网卡能扫到新 SSID，再 `switch_transport` 直连 `192.168.4.1:2222`。
 6.  **RSSI 阈值**：47 项护栏 `-70 ~ -20 dBm`（机器 `wlan -e` 扫描行里的 dBm）；-70 以下通讯明显不稳，真机报「信号强度超出」 先确认测试热点 `MakerA_Test` 开着、离机器不远，再检查机器 WiFi 天线，最后才考虑调阈值。
 7.  **TCP 客户端占满**：机器 TCP 有客户端数上限；手动控制页/浏览器工具的残留连接会让 新连接被拒（广播 busy=1 是信号）。切换失败报「maximum number of client connections」时 先断开多余客户端。
 8.  **扫描结果不含自身热点**：机器的 `wifi_scan`/`wlan -e` **扫不到机器自己的 SoftAP**（真机实测，§4.2；固件只输出 ESP32 扫描记录，STA 收不到自己的 beacon）——早先文档/仿真器写的「能看到自己」是错的，已纠正。断言机器热点信号一律用 `host_wifi_ap_info`（电脑侧扫描）；`wifi_ap_info` 只用来找别的热点（如产线测试热点 `MakerA_Test`，id=13 的 47 项）。
 9.  **热点频段**：机器 2.4GHz——工厂热点必须 2.4G（5GHz-only 连不上）；WPA3-only 需为 WPA2/WPA3 过渡模式（实测过渡可用）；STA 连上热点后信道会跟随切换，SoftAP 与热点异信道 不影响电脑连机器热点（实测）。
 10.  **`wlan` 指令的结束帧**：`wlan` 只有带 `-e`（`wlan -e` / `wlan <ssid> <pwd> -e` / `wlan -d disconnect -e`）才回 0x84 结束帧，裸发会等到超时——流程一律用结构化操作 （驱动已带 `-e`）。
-11.  **驱动版本**：`wifi_ap_info` / `switch_transport` 是 2026-12-21/22 新增操作、`host_wifi_ap_info` 是 2026-12-22 新增、`ble_scan` / `softap_refresh` 是 2026-12-23 新增——**上位机服务实例必须重启**才会认识（老进程跑新流程会把操作名当未知指令）。
+11.  **驱动版本**：`wifi_ap_info` / `switch_transport` 是 2026-12-21/22 新增操作、`host_wifi_ap_info` 是 2026-12-22 新增、`ble_scan` / `softap_refresh` 是 2026-12-23 新增、`host_wifi_connect` 是 2026-12-27 新增——**上位机服务实例必须重启**才会认识（老进程跑新流程会把操作名当未知指令）。
 12.  **电脑侧扫描的前提**：工位电脑要有无线网卡且 WLAN AutoConfig 服务在跑（连机器热点本来就需要）；扫描时电脑连着工厂热点不受影响（网卡短暂离信道）。网卡报的中心频率有偏差，信道号取自信标里的主信道字段。
 13.  **仿真验证搭法**：拷用户库 → 通讯项 `wifi_list` 里要有 `MakerA_Test`（仿真器默认名单没有，47 项会按「没有找到测试热点」失败）、`config_store` 种机器名 → 假 `provision_wifi` 替身 → retry_ask 自动答「继续」。物理按键类项在仿真必然失败， 判定看 45~57 项。
 14.  **单步调试只跑某一项时前序变量不存在**：47 项（v29 起）用字面量 `MakerA_Test`，单步可直接跑；仍引用前序变量的项（如 48 项的 `${cfg_name}`，45 项写入）单步时占位符会渲染成 null，设备操作明确报「缺少参数：ssid（取到的是 null：引用的变量未定义）」，不再拿 "None" 当热点名去扫——要单测这类项，把参数临时写成字面量，或在流程初始变量里种上该变量。
+15.  **机器没有 TF 卡内容（无卡，或空卡上没有 config.txt）时的 WiFi 行为（2026-12-27 按 0.0.13 / 0.0.14 镜像反汇编核实，两版一致）**：
+    - **设 AP 能**：`app_main` 里 SD 挂载结果只影响日志，`app_wifi_initialise`（0.0.13 `0x42011270`）与 BluFi 初始化照常执行。SoftAP 照常起，热点名读不到 `wifi.machine_name` 时回退 `Makera_XX_%02X%02X`（MAC 末两字节），蓝牙广播名回退 `MK_Makera_XX_%02X%02X`，UDP 发现广播名 = 热点名（同一个 `wifi_config.ap.ssid` 缓冲区）；AP 密码 / 信道 / 开关取自 NVS。
+    - **连 WiFi 能**：`wlan <ssid> <pwd>` 与蓝牙配网都走 `esp_wifi_set_config(STA)`，凭据由 ESP-IDF 存在 flash NVS（命名空间 `nvs.net80211`），开机由 `app_wifi_initialise` 回读并自动重连，与卡无关。
+    - **写机器名不能**：`config-set sd wifi.machine_name <名>` 与 `ap ssid <名>` 都写 `/sd/config.txt`，写入函数（0.0.13 `0x4202098c` / 0.0.14 `0x42020b04`）开头先 `fopen("/sd/config.txt","r")`，卡不在或卡上没有 config.txt 直接返回失败，**没有 NVS 回退**。前者控制台回 `sd: wifi.machine_name not enough space to overwrite existing key/value`（文案有误导性，其实是文件打不开；上位机 `config_set` 报「设备返回错误」），后者回 `Failed to save AP ssid`。`config_get` 此时干净地回 `sd: wifi.machine_name is not in config`（上位机报「Config 参数不存在」）。空卡要命名，必须先让卡上有 config.txt（TF 整包上传，或单文件上传 `/sd/config.txt`）——固件没有任何路径会在空卡上凭空创建它（`config-restore` 要求 config.default 已存在）。
+16.  **拿机器当前热点名（含 MAC 默认名）/ `ap get` 原文（2026-12-27 真机 0.0.14.0.0.9 与 0.0.14.0.0.10 实测）**：控制台 `ap get` 回 `AP enable=<0|1> ssid=<名> password=<密码或 NULL> channel=<1-11>`（空卡那台实测 `AP enable=1 ssid=Makera_XX_A64C password=NULL channel=1`，BSSID `38:44:be:c1:a6:4d`，STA MAC `…:a6:4c`）；流程用 `execute {operation:"raw", params:{command:"ap get"}}`，正则 `ssid[=:\s]+(\S+)`。空卡 / 无 config.txt 时热点名是 `Makera_XX_%02X%02X`（STA MAC 第 5、6 字节），电脑扫描的同名热点 BSSID 末字节 = MAC 末字节 + 1。多台插同版本 TF 卡的机器会用同一个默认机器名（模板 config.txt 的 `Makera_A1SATC_01001`），按名字分不出机器——USB 直连的那台用 `ap get` 认。
+17.  **上传速度实测（2026-12-27）**：同一 3.97 MB / 486 帧文件（8192 字节停等帧，`upload_file` 固定帧长），0.0.14.0.0.9 机器 **WiFi（机器热点 192.168.4.1 与工厂局域网 TCP 完全一致）≈50 s（≈77 KB/s、103 ms/帧）**，USB ≈31 s（≈128 KB/s、64 ms/帧，12-25 0.0.13 日志）；TCP `?` 往返 ~80 ms（含每次发送前 20 ms 清滞留帧）比 USB 慢。瓶颈在 TCP 路径每帧往返而非 SoftAP 信号（两台路径同速），**升级包/大文件走 USB 更快**，WiFi 只用于切过去后的摄像头、标定等小指令项；`host_wifi_connect` 切热点约 1.6~2.3 s。
 
 ---
 
@@ -494,7 +524,7 @@ TCP 连接被拒「maximum number of client connections」
 
 -   流程 `scripts.id=13`「Makera A1S 功能初测」v29（45~48 项，§4 实录；47 项 = 机器 `wlan -e` 扫 `MakerA_Test`）；
 -   单测 `tests/test_hostwifi.py`（两种记录布局解析、信道/加密判定、真实扫描集成）、 `tests/test_carvera_protocol.py`：`test_host_wifi_ap_info_simulated`、`test_host_wifi_ap_info_real_transport`、 `test_wifi_ap_info_cannot_see_own_ap`、 `test_wifi_ap_info_null_param_is_not_literal_none`、 `test_switch_transport_sim_is_noop`、 `test_switch_transport_match_name_and_fallback`、`test_wifi_and_directory_operations`；
--   仿真端到端：`%TEMP%\zcode-patches\verify_id13_v29_test_ap.py`（整流程，验证库 `data/verify_id13_v29/`，通讯项 `wifi_list` 需含 `MakerA_Test`）与 `verify_id13_v29_single_step.py`（47 项单步：热点不可见 / -52 dBm / -75 dBm 三例）。
+-   整流程 / 单步的仿真端到端验证用的是一次性脚本（放 `%TEMP%\zcode-patches\`，不进仓库；验证库是临时拷贝，用完即删）；长期回归靠上一行的单测。
 
 **相关文档**
 

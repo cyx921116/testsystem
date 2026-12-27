@@ -13,7 +13,6 @@ from hub_console_helpers import (
     control_flow_payload,
     device_headers,
     flow_payload,
-    handshake,
     login,
     make_device,
     make_hub,
@@ -263,6 +262,14 @@ def test_firmware_is_never_relayed_to_cloud(tmp_path):
     assert [item["entity"] for item in items] == ["product"]
     assert (cursor, latest) == (2, 3), "游标越过固件变更推进到最后一条已报出的记录"
     assert pending_relay(hub_db, cursor) == ([], 2, 3)
+
+    # 状态接口的「最新版本」与游标同口径（只数会上报的实体）：固件排在变更日志末尾时，
+    # 追平后页面不该仍显示游标落后
+    hub_db.save_setting("uplink_state", {**(hub_db.setting("uplink_state") or {}), "master_cursor": cursor})
+    with TestClient(hub_app) as client:
+        login(client)
+        status = client.get("/api/hub/uplink").json()
+    assert status["master_cursor"] == status["master_latest"] == 2, status
 
     result = ctx.apply(hub_db, "repair", "", payload={"sn": "SN-1", "result": "SCRAP"})
     items, cursor, latest = pending_relay(hub_db, cursor)

@@ -2,7 +2,7 @@
 /** 生产执行台：扫码开工、运行状态轮询与逐项结果展示的主操作页。 */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
-import { displayValue, formatDuration, formatTime, mesStatusText } from "../lib/format";
+import { displayValue, formatDuration, formatTime, mesStatusText, parseStepProgress, type StepProgress } from "../lib/format";
 import { playFail, playPass, playTick } from "../lib/sound";
 import { useScrollFollow } from "../lib/scrollFollow";
 import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "../lib/types";
@@ -235,6 +235,11 @@ const resultState = computed(() => {
 
 /** 正在执行的测试项（横幅里显示当前走到哪一步）。 */
 const currentItem = computed(() => run.value?.items.find((item) => item.status === "RUNNING") || null);
+/** 正在执行的测试项里长操作的进度（烧录、机器固件升级、SD 卡上传由执行器写进 message）；没有就 null。 */
+function runningProgress(item: { status?: string; message?: string } | null | undefined): StepProgress | null {
+  return item && item.status === "RUNNING" ? parseStepProgress(item.message) : null;
+}
+const currentStepProgress = computed(() => runningProgress(currentItem.value));
 
 /** 第一条自己失败的测试项（“前序测试失败，本项未执行”的不算）：横幅里直接告诉操作员坏在哪。 */
 const firstFailure = computed(() =>
@@ -657,7 +662,7 @@ onUnmounted(() => {
           <template v-else-if="resultState === 'running'">
             <strong>测试中 <small>{{ run?.sn }}</small></strong>
             <span v-if="stopping">正在立即停止设备指令并执行收尾清理…</span>
-            <span v-else>正在执行：{{ currentItem?.name || "准备中" }} · 已用时 {{ runDuration }}</span>
+            <span v-else>正在执行：{{ currentItem?.name || "准备中" }}<template v-if="currentStepProgress"> · {{ currentStepProgress.label }} {{ currentStepProgress.percent }}%</template> · 已用时 {{ runDuration }}</span>
           </template>
           <template v-else-if="resultState === 'pass'">
             <strong class="verdict">合格 <small>PASS</small></strong>
@@ -751,7 +756,12 @@ onUnmounted(() => {
               <td class="num">{{ String(index + 1).padStart(2, "0") }}</td>
               <td>
                 {{ item.name }}
-                <span v-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message" :class="{ 'skip-message': item.status === 'SKIP' }">{{ item.message }}</span>
+                <!-- 长操作进行中：进度条 + 阶段说明（执行器把进度写在 message 里，形如「机器升级 45%：…」） -->
+                <span v-if="runningProgress(item)" class="item-progress">
+                  <span class="item-progress-track" role="progressbar" aria-label="当前测试项进度" :aria-valuenow="runningProgress(item)!.percent" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: `${runningProgress(item)!.percent}%` }" /></span>
+                  <span class="item-progress-text" :title="`${runningProgress(item)!.label} ${runningProgress(item)!.percent}% · ${runningProgress(item)!.detail}`">{{ runningProgress(item)!.label }} {{ runningProgress(item)!.percent }}% · {{ runningProgress(item)!.detail }}</span>
+                </span>
+                <span v-else-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message" :class="{ 'skip-message': item.status === 'SKIP' }">{{ item.message }}</span>
                 <details v-if="item.prints?.length" class="item-prints">
                   <summary class="text-button">打印（{{ item.prints.length }} 条）</summary>
                   <pre>{{ item.prints.map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
@@ -975,6 +985,10 @@ onUnmounted(() => {
 .test-table td:nth-child(3) { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-message { display: block; margin-top: 2px; color: var(--fail); font-size: 12px; }
 .item-message.skip-message { color: var(--warning); }
+.item-progress { display: block; max-width: 600px; margin-top: 4px; }
+.item-progress-track { display: block; height: 3px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
+.item-progress-track i { display: block; height: 100%; background: var(--primary); border-radius: 2px; transition: width .25s; }
+.item-progress-text { display: block; margin-top: 2px; color: var(--text-3); font-size: 12px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* “打印变量”动作的输出：默认收起，点开看每条“显示名 = 值” */
 .item-prints pre { max-height: 160px; overflow: auto; margin: 6px 0 2px; padding: 6px 8px; background: var(--surface-3); border-radius: 6px; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
 /* 测试项行底色：结果语义色的淡淡一层 */

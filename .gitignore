@@ -47,3 +47,6 @@ blackbox_test/audit_*/out/openapi_*.json
 # 在线更新功能的本地测试残留与厂商工具日志
 update-9.9.9/
 updater_log.txt
+
+# A1S 整机下线冒烟测试的报告（源码运行时落在当前目录；打包版落在 exe 旁边）
+冒烟记录/

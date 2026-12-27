@@ -15,7 +15,7 @@ from pathlib import Path
 BB_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BB_DIR))
 
-from bb_common import Client, Env, Recorder, unique_sn, RESULTS_DIR  # noqa: E402
+from bb_common import Client, Env, Recorder, record_crash, unique_sn, RESULTS_DIR  # noqa: E402
 
 import openpyxl  # noqa: E402
 
@@ -270,19 +270,29 @@ def section_compile():
     d = v1("BB-坏协议", [st("a", [req("X")], protocol="foobar")])
     post_neg("VAL-007", "非法 protocol 拒绝", d)
     val_neg("VAL-008", "validate 非法 protocol 同样拒绝", d)
-    # timeout 边界 0 / 负 / 超大
+    # timeout 边界：0/负数拒绝；旧上限 300000 已放开（测试项时限上限 1 小时，烧录长动作需要）
     results = []
-    for tv in (0, -1, 300001):
+    created_id = None
+    for tv, expect_st in ((0, 422), (-1, 422), (300001, 201)):
         d = v1("BB-超时", [st("a", [req("AT+SELFTEST?")], timeout_ms=tv)])
         s, b, _ = create(d)
-        results.append((tv, s, err_text(b)))
-    ok("VAL-009", "timeout_ms 0/负/超大(300001) 均 422",
-       all(400 <= s < 500 for _, s, _ in results), "三者均 4xx",
+        results.append((tv, s, expect_st))
+        if s == 201 and isinstance(b, dict) and b.get("id"):
+            created_id = b["id"]
+    if created_id:
+        CLI.delete(f"/api/scripts/{created_id}")
+    ok("VAL-009", "timeout_ms 0/负数 422；超旧上限 300001 放行 201（超时上限放开）",
+       all(s == e for _, s, e in results), "0/-1→422；300001→201",
        "; ".join(f"{tv}->{s}" for tv, s, _ in results), boundary=True)
-    d = v1("BB-超时上限", [st("a", [req("AT+SELFTEST?")], timeout_ms=300000)])
+    d = v1("BB-超时上限", [st("a", [req("AT+SELFTEST?")], timeout_ms=3_600_000)])
     s, b, _ = validate(d)
-    ok("VAL-010", "timeout_ms 上限 300000 合法", s == 200 and b.get("valid") is True,
-       "valid=true", f"HTTP {s}, valid={b.get('valid') if isinstance(b, dict) else b}", boundary=True)
+    d2 = v1("BB-超时超限", [st("a", [req("AT+SELFTEST?")], timeout_ms=3_600_001)])
+    s2, b2, _ = validate(d2)
+    ok("VAL-010", "timeout_ms 现行上限边界 3600000 合法 / 3600001 拒绝",
+       s == 200 and b.get("valid") is True and s2 == 200 and b2.get("valid") is False,
+       "3600000 valid=true；3600001 valid=false",
+       f"3600000: HTTP {s} valid={b.get('valid')}; 3600001: HTTP {s2} valid={b2.get('valid') if isinstance(b2, dict) else b2}",
+       boundary=True)
     results = []
     for rv in (-1, 11):
         d = v1("BB-重试", [st("a", [req("AT+SELFTEST?")], retries=rv)])
@@ -1116,9 +1126,15 @@ def section_comm():
     ok("COMM-028", "comm-items/{name}/signals 返回结构", s == 200 and "items" in b and b.get("name") == tcp_name,
        "200 + items", f"HTTP {s}")
     s, b, _ = CLI.get("/api/comm-items/carvera/signals")
-    n_items = len(b.get("items", [])) if isinstance(b, dict) else 0
-    ok("COMM-029", "carvera 内置信号目录 80 个", s == 200 and n_items == 80, "80 个内置信号",
-       f"HTTP {s}, n={n_items}")
+    c_items = b.get("items", []) if isinstance(b, dict) else []
+    c_keys = {it.get("key") for it in c_items}
+    # 关键信号抽样：状态/坐标/主轴/进度/诊断（含 v0.13 新增的机舱风扇、扩展输入、SD 卡容量）
+    key_signals = {"state", "mpos_x", "wpos_z", "spindle_rpm", "progress_percent",
+                   "diag_estop", "diag_machinefan_power", "diag_misc_ext_in", "ext_tf_total_mb"}
+    ok("COMM-029", "carvera 内置信号目录 83 个且关键信号齐备",
+       s == 200 and len(c_items) == 83 and key_signals <= c_keys
+       and all(it.get("builtin") for it in c_items),
+       "83 个内置信号（builtin=true）+ 关键键名存在", f"HTTP {s}, n={len(c_items)}")
     s, b, _ = CLI.get("/api/comm-items/nope_99/signals")
     neg("COMM-030", "不存在通讯项 signals 404", s, b, expect_status=404)
     # carvera 设备文件
@@ -1349,7 +1365,7 @@ def main():
         missing = coverage_report()
         # 汇总
         cases = REC.count
-        passed = failed = boundary = 0
+        passed = failed = skipped = boundary = 0
         cp = RESULTS_DIR / f"cases_{MODULE}.jsonl"
         for line in cp.read_text(encoding="utf-8").splitlines():
             try:
@@ -1358,17 +1374,21 @@ def main():
                 continue
             if rec.get("status") == "PASS":
                 passed += 1
+            elif rec.get("status") == "SKIP":  # 环境不具备：单独计数，不算失败
+                skipped += 1
             else:
                 failed += 1
             if rec.get("boundary"):
                 boundary += 1
-        print(f"\n=== 汇总：用例 {cases}，通过 {passed}，失败 {failed}，边界 {boundary} ===")
+        print(f"\n=== 汇总：用例 {cases}，通过 {passed}，失败 {failed}，跳过 {skipped}，边界 {boundary} ===")
         if BUGS:
             print("=== 缺陷清单 ===")
             for bid, d in BUGS.items():
                 print(f"[{bid}] ({d['severity']}) {d['summary']} @ {d['location']}")
         if missing:
             print("警告：存在未命中接口", missing)
+    except Exception as exc:  # noqa: BLE001 - 驱动脚本中途异常也要落一条失败用例，汇总照常出
+        record_crash(MODULE, exc)
     finally:
         env.stop()
 

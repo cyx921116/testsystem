@@ -349,6 +349,7 @@ _INFO_KEYS = {
     "工站代码": "station_code", "工站": "station_code",
     "失败复测次数": "max_retests", "最大复测次数": "max_retests", "复测次数": "max_retests",
     "流程变量": "variables", "变量": "variables",
+    "运行收尾动作": "finish_actions", "收尾动作": "finish_actions",
 }
 
 
@@ -370,6 +371,11 @@ def _read_info(raw_rows: list[tuple[Any, ...]]) -> dict[str, Any]:
     if "variables" in meta:
         try:
             meta["variables"] = json.loads(str(meta["variables"]))
+        except ValueError:
+            pass  # 不是合法 JSON：原样交给编译校验报错
+    if "finish_actions" in meta:
+        try:
+            meta["finish_actions"] = json.loads(str(meta["finish_actions"]))
         except ValueError:
             pass  # 不是合法 JSON：原样交给编译校验报错
     return meta
@@ -934,6 +940,8 @@ def build_definition(
     }
     if "max_retests" in meta:
         definition["max_retests"] = meta["max_retests"]
+    if "finish_actions" in meta:
+        definition["finish_actions"] = meta["finish_actions"]
 
     # 编译校验：对能构建出来的步骤照常编译（即使别的行有错误），一次把问题列全
     if steps:
@@ -1478,6 +1486,8 @@ def _build_detail_definition(
     }
     if "max_retests" in meta:
         definition["max_retests"] = meta["max_retests"]
+    if "finish_actions" in meta:
+        definition["finish_actions"] = meta["finish_actions"]
     if not errors and steps:
         probe = dict(definition, name=definition["name"] or "表格导入", product_model=definition["product_model"] or "表格导入")
         try:
@@ -1838,12 +1848,18 @@ def export_workbook(definition: dict[str, Any]) -> bytes:
     info = workbook.create_sheet(INFO_SHEET)
     max_retests = definition.get("max_retests")
     variables = definition.get("variables") or {}
+    finish_actions = definition.get("finish_actions")
     for row in (
         ("流程名称", definition.get("name", ""), "必填"),
         ("产品型号", definition.get("product_model", ""), "必填：要和系统里“MES 集成”页的产品型号一致"),
         ("工站代码", definition.get("station_code", ""), "可选：绑定后只在对应工站可选；留空表示不限工站"),
         ("失败复测次数", "" if max_retests is None else max_retests, "可选：0~20，留空跟随工位策略"),
         ("流程变量", json.dumps(variables, ensure_ascii=False) if variables else "", "可选：JSON 对象，流程级变量默认值"),
+        (
+            "运行收尾动作",
+            "" if finish_actions is None else json.dumps(finish_actions, ensure_ascii=False),
+            "可选：整场运行结束后执行的动作数组（JSON）；留空 = 含 Carvera 测试项时默认关主轴 / 退出激光模式 / 关外部输出，[] = 不执行",
+        ),
     ):
         info.append(list(row))
     info.column_dimensions["A"].width = 16

@@ -77,6 +77,8 @@ class SyncManager:
         self._wake_ingest = threading.Event()
         self._threads: list[threading.Thread] = []
         self._last_handshake = 0.0
+        # 上次握手用的是哪组地址 + token：换过 token（Hub 重置后重新填入）或地址，缓存就不能再复用（见 _handshake_cached）
+        self._handshake_for: tuple[str, str] = ("", "")
         self._last_purge = 0.0
         # 握手 / 自助接入同一时刻只让一个线程做：四个线程同时去登记会互相把对方刚拿到的 token 作废
         self._connect_lock = threading.Lock()
@@ -156,18 +158,42 @@ class SyncManager:
             ca_cert=str(config.get("ca_cert") or "") or None,
         )
 
+    def _debug_mode(self) -> bool:
+        """终端「调试模式」开关（系统设置 debug_mode）：开着时同步与自动查找一律视为停用。
+
+        挡住的是后台推拉与自动发现（这里和 ``_discovery_active``）；运行不进发件箱由
+        executor 收尾处的入队判断负责——两条都断，调试期间的数据才真正出不去。
+        """
+        return bool(self.db.setting("debug_mode", False))
+
     def _prepare(self, *, force_handshake: bool = False) -> HubClient | None:
         """读取配置并（按需）握手；返回可用客户端，没启用或没填地址时返回 None。
 
         手里没有 token、或服务端说 token 失效了，会先自助接入（``_connect``）。
+        调试模式开着时一律返回 None：四个后台线程全部空转（见 ``_debug_mode``）。
         """
+        if self._debug_mode():
+            return None
         config = hub_settings.load_config(self.db)
         if not config.get("enabled") or not config.get("url"):
             return None
         now = time.monotonic()
-        if config.get("token") and not force_handshake and now - self._last_handshake <= HANDSHAKE_TTL_S:
+        if self._handshake_cached(config, now, force_handshake=force_handshake):
             return self._client(config)
         return self._connect(force_handshake=force_handshake)[0]
+
+    def _handshake_cached(self, config: dict[str, Any], now: float, *, force_handshake: bool = False) -> bool:
+        """握手结果能不能直接复用：握过手、还在有效期里，而且握的就是手里这组地址 + token。
+
+        Hub 重置 token 后设备是「已解绑」状态，要靠握手重新绑定 device_id。管理员把新 token 填进来的那一刻
+        上一轮握手往往还没过期——不复核的话后台线程会拿着新 token 直接推数据，Hub 只能按设备行号（row-N）
+        记这些行，等重新握手绑定后再补传同一条就成了另一条（审计重复计数）。
+        """
+        return (
+            bool(config.get("token")) and not force_handshake
+            and now - self._last_handshake <= HANDSHAKE_TTL_S
+            and self._handshake_for == (str(config.get("url") or "").strip().rstrip("/"), str(config.get("token") or "").strip())
+        )
 
     def _connect(self, *, force_handshake: bool = False) -> tuple[HubClient, dict[str, Any], bool]:
         """拿到一个握过手的客户端：（客户端, 握手返回, 这次是不是重新接入过）。
@@ -179,7 +205,7 @@ class SyncManager:
         with self._connect_lock:
             config = hub_settings.load_config(self.db)
             now = time.monotonic()
-            if config.get("token") and not force_handshake and now - self._last_handshake <= HANDSHAKE_TTL_S:
+            if self._handshake_cached(config, now, force_handshake=force_handshake):
                 return self._client(config), self._handshake_info, False  # type: ignore[return-value]  # 配置里有 token
             station = hub_settings.effective_station(self.db, config)
             device_id = hub_settings.device_id(self.db)
@@ -218,6 +244,7 @@ class SyncManager:
             )
         now = time.monotonic()
         self._last_handshake = now
+        self._handshake_for = (client.base_url, client.token)
         self._handshake_info = info
         self._unreachable_since = 0.0
         self._auth_retry_after = 0.0
@@ -264,6 +291,8 @@ class SyncManager:
 
     def test_connection(self) -> dict[str, Any]:
         """页面“测试连接”：强制握手并返回 Hub 信息；需要时先自助接入。配置缺失时抛 ValueError。"""
+        if self._debug_mode():
+            raise HubError("调试模式运行中：数据同步已停用，切回正式模式后再测试连接")
         config = hub_settings.load_config(self.db)
         if not config.get("enabled") or not config.get("url"):
             raise ValueError("请先填写主服务端地址，并启用同步")
@@ -520,8 +549,9 @@ class SyncManager:
             self._sleep(DISCOVERY_TICK_S)
 
     def _discovery_active(self, config: dict[str, Any], now: float | None = None) -> bool:
-        """现在要不要在局域网里找主服务端：开着自动查找，并且没有地址，或填的地址已经连不上 5 分钟。"""
-        if not config.get("enabled") or not config.get("discovery"):
+        """现在要不要在局域网里找主服务端：开着自动查找，并且没有地址，或填的地址已经连不上 5 分钟。
+        调试模式开着时一律不找（防止调试终端自动连上产线里的生产 Hub）。"""
+        if self._debug_mode() or not config.get("enabled") or not config.get("discovery"):
             return False
         if not config.get("url"):
             return True
@@ -620,6 +650,8 @@ class SyncManager:
         errors = self.db.one("SELECT COUNT(*) AS count FROM sync_errors WHERE resolved_at IS NULL")["count"]
         return {
             "config": hub_settings.public_config(config, hub_settings.managed_keys(self.db)),
+            # 调试模式开着时同步被强制停用，页面据此显示提示（比“未启用”更能说明原因）
+            "debug_mode": self._debug_mode(),
             "device_id": hub_settings.device_id(self.db),
             "station_code": hub_settings.effective_station(self.db, config),
             "hub_version": master.get_state(self.db, "hub_version", ""),

@@ -54,6 +54,32 @@ interface ApiOptions {
   body?: unknown;
 }
 
+/** 常见参数校验错误按类型转成中文（后端 422 只保证 loc/msg/type/ctx，msg 本身是英文）。 */
+const VALIDATION_LABELS: Record<string, string> = {
+  string_too_long: "长度不能超过 {max} 个字符",
+  string_too_short: "长度至少需要 {min} 个字符",
+  missing: "缺少该字段",
+  string_type: "内容类型不对",
+  enum: "不在允许的选项里",
+  greater_than_equal: "不能小于 {ge}",
+  less_than_equal: "不能大于 {le}",
+};
+
+/** 一条校验错误转成「字段名：原因」；字段名取 loc 最后一段（body 里的顶层字段不留前缀）。 */
+function describeValidationError(item: any): string {
+  const loc = Array.isArray(item.loc) ? item.loc.map(String) : [];
+  const field = loc.length && loc[loc.length - 1] !== "body" ? loc[loc.length - 1] : "";
+  const template = VALIDATION_LABELS[String(item.type || "")];
+  const text = template
+    ? template
+        .replace("{max}", item.ctx?.max_length)
+        .replace("{min}", item.ctx?.min_length)
+        .replace("{ge}", item.ctx?.ge)
+        .replace("{le}", item.ctx?.le)
+    : String(item.msg || "参数不合法");
+  return field ? `${field}：${text}` : text;
+}
+
 /** 把失败响应的文本解析成可读的 ApiError（JSON / 编译错误列表 / 纯文本兜底）。 */
 function buildApiError(status: number, text: string, url: string): ApiError {
   let payload: any = null;
@@ -62,7 +88,7 @@ function buildApiError(status: number, text: string, url: string): ApiError {
   }
   let message = payload?.detail || payload?.message || `请求失败（HTTP ${status}）`;
   if (typeof message === "object") {
-    message = message.message || (Array.isArray(message) ? message.map((item: any) => item.msg).join("；") : JSON.stringify(message));
+    message = message.message || (Array.isArray(message) ? message.map(describeValidationError).join("；") : JSON.stringify(message));
     if (payload?.detail?.errors) message += `：${payload.detail.errors.join("；")}`;
   }
   const error = new ApiError(message);
@@ -113,4 +139,40 @@ export async function apiBlob(url: string, options: ApiOptions = {}): Promise<Bl
   const response = await fetchOrThrow(url, requestInit(options));
   if (!response.ok) throw buildApiError(response.status, await response.text(), url);
   return response.blob();
+}
+
+/**
+ * 带上传进度的大文件直传（请求体是文件原始字节）：fetch 拿不到「发出去了多少」，这里用 XMLHttpRequest。
+ * 错误处理与 api() 一致；onProgress 收到的是「浏览器 → 后端」已发送的百分比（0~100）。
+ * 注意它发完（100%）只表示后端已收齐，后端再往设备写的那一段要靠各自的进度接口轮询。
+ */
+export function apiUpload<T = unknown>(url: string, file: Blob, onProgress?: (percent: number) => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("POST", scoped(url));
+    if (onProgress && request.upload) {
+      request.upload.onprogress = (event: ProgressEvent) => {
+        if (!event.lengthComputable || !event.total) return;
+        onProgress(Math.min(100, Math.floor((event.loaded / event.total) * 100)));
+      };
+    }
+    request.onerror = () => {
+      onConnectivity?.(false);
+      reject(new ApiError("无法连接后端服务：服务可能已重启或停止，请刷新页面重试"));
+    };
+    request.onload = () => {
+      onConnectivity?.(true);
+      const text = request.responseText;
+      if (request.status < 200 || request.status >= 300) {
+        reject(buildApiError(request.status, text, url));
+        return;
+      }
+      let payload: any = null;
+      if (text) {
+        try { payload = JSON.parse(text); } catch { payload = text; }
+      }
+      resolve(payload as T);
+    };
+    request.send(file);
+  });
 }

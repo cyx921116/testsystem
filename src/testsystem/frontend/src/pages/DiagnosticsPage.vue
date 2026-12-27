@@ -2,7 +2,6 @@
 /** 设备诊断页：连接 Carvera 后像官方上位机的设备诊断页一样直接开关主轴/风扇/照明等，
  *  并实时查看限位、急停、温度与信号强度。连接与轮询与手动控制页共享（见 carveraConnection）。 */
 import { computed, onMounted, onUnmounted, reactive } from "vue";
-import MachineStatusCard from "../components/MachineStatusCard.vue";
 import { toast } from "../stores/toast";
 import { formatTime } from "../lib/format";
 import {
@@ -153,7 +152,6 @@ function onTransportChange(value: CarveraTransport) {
     <div class="page-toolbar">
       <div>
         <h2>设备诊断</h2>
-        <p>像设备诊断页一样直接开关主轴、风扇、照明、吹气等，并实时查看机器状态、限位、急停、温度与信号强度；连接与手动控制页共享，离开页面即释放。</p>
       </div>
       <div class="toolbar-actions">
         <span class="badge" :class="connBadge.className">{{ connBadge.text }}</span>
@@ -168,9 +166,6 @@ function onTransportChange(value: CarveraTransport) {
         <button class="btn btn-danger" :disabled="!connected" @click="estop">急停</button>
       </div>
     </div>
-
-    <!-- 机器状态：运行状态/进度/参数行，与手动控制共享连接与轮询 -->
-    <MachineStatusCard />
 
     <!-- 未连接：紧凑连接条（连接参数与手动控制页共用记忆） -->
     <article v-if="!connected" class="card diag-connect-card">

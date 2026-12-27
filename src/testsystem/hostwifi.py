@@ -1,10 +1,14 @@
-"""电脑侧 WiFi 扫描（Windows Native WiFi API：wlanapi.dll，ctypes 调用，无第三方依赖）。
+"""电脑侧 WiFi 扫描与连热点（Windows Native WiFi API：wlanapi.dll，ctypes 调用，无第三方依赖）。
 
 机器自己的 ``wlan -e`` 扫不到机器自己的热点——A1S 固件只输出 ``esp_wifi_scan_get_ap_records``
 的结果，ESP32 的 STA 收不到自己 SoftAP 的 beacon（2026-12-22 真机实测）——所以要断言机器热点的
 信号强度只能由电脑的无线网卡来扫。流程里的 ``host_wifi_ap_info`` 操作用它：触发一次扫描 → 轮询
 BSS 列表 → 按名称找热点（同名多条取信号最强的）或超时。Windows 只在扫描后才填 BSS 列表
 （不触发扫描时缓存里往往只有当前连接的那一个），所以不能只读一次列表就下结论。
+
+``host_wifi_connect`` 操作（2026-12-27 新增）用 :func:`connect_hotspot` 自动化「电脑连机器热点」：
+生成并写入 WLAN 配置文件（开放网络或 WPA2-PSK）→ ``netsh wlan connect`` → 用 WlanQueryInterface
+查当前连接、``ipconfig`` 查本机 IPv4，直到连上目标热点且拿到 192.168.4.x 地址。
 
 记录布局不照抄 MSDN：``WLAN_INTERFACE_INFO`` 实测 GUID 在前、描述在后（文档写反了），这里两种
 顺序都试、以系统认哪个 GUID 为准；``WLAN_BSS_ENTRY`` 在 Win11（26300）上是 360 字节的紧凑记录，
@@ -15,11 +19,17 @@ IE 数据块放在记录数组之后（记录末尾两个字段是数据块偏�
 from __future__ import annotations
 
 import ctypes
+import locale
+import os
+import re
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from typing import Any, Iterator
+from xml.sax.saxutils import escape as _xml_sax_escape
 
 # 不 import ctypes.wintypes：它在非 Windows 平台上不一定可用（CI 的 Linux 任务也要能 import 本模块），
 # Windows 的 DWORD/WORD/LONG/BOOL 都是定长整数，这里直接用 c_uint32/c_uint16/c_int32。
@@ -65,6 +75,17 @@ _IE_VENDOR = 221
 _IE_DS_PARAM = 3
 _IE_HT_OPERATION = 61
 _WPA_OUI = bytes.fromhex("0050F2010101")
+#: WlanQueryInterface 的 opcode：当前连接（WLAN_CONNECTION_ATTRIBUTES）
+_WLAN_OPCODE_CURRENT_CONNECTION = 7
+#: 机器 SoftAP 网段（固件 SoftAP 固定 192.168.4.1，电脑连上后 DHCP 分 192.168.4.x）
+_MACHINE_AP_IP_PREFIX = "192.168.4."
+#: ipconfig 输出里带 IPv4 地址的行（中英文 Windows 的地址行都含 IPv4 字样）
+_IPV4_LINE_RE = re.compile(r"IPv4[^:：]*[:：]\s*(\d{1,3}(?:\.\d{1,3}){3})")
+
+
+def _xml_escape(text: str) -> str:
+    """XML 元素文本转义（SSID / 密码 / 配置文件名里可能有 & < > 引号）。"""
+    return _xml_sax_escape(text, {'"': "&quot;", "'": "&apos;"})
 
 
 class HostWifiError(Exception):
@@ -304,6 +325,27 @@ def _interface_description(data: bytes, index: int, order: str) -> str:
     return raw.decode("utf-16-le", "replace").split("\x00", 1)[0]
 
 
+def _parse_connection_attributes(data: bytes) -> dict[str, Any] | None:
+    """解析 WlanQueryInterface(opcode=7) 返回的 WLAN_CONNECTION_ATTRIBUTES（64 位对齐）。
+
+    Win11 实测 604 字节：0 isState / 4 wlanConnectionMode / 8 strProfileName[512] /
+    520 DOT11_SSID（uSSIDLength 4 + ucSSID 32）/ 556 dot11BssType / 560 dot11Bssid[6] /
+    568 dot11PhyType / 572 uDot11PhyIndex / 576 wlanSignalQuality / 580 rxRate / 584 txRate。
+    """
+    if len(data) < 556:
+        return None
+    state, mode = struct.unpack_from("<II", data, 0)
+    profile = data[8:8 + 512].decode("utf-16-le", "replace").split("\x00", 1)[0]
+    ssid_len = min(_u32(data, 520), _SSID_MAX)
+    ssid = data[524:524 + ssid_len].decode("utf-8", "replace")
+    bssid = ":".join(f"{byte:02x}" for byte in data[560:566]) if len(data) >= 566 else ""
+    quality = _u32(data, 576) if len(data) >= 580 else None
+    return {
+        "connected": state == 1, "state": state, "mode": mode, "profile": profile,
+        "ssid": ssid, "bssid": bssid, "signal_quality": quality,
+    }
+
+
 class _GUID(ctypes.Structure):
     _fields_ = [
         ("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16),
@@ -333,6 +375,10 @@ class _WlanApi:
         self.dll.WlanGetNetworkBssList.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_void_p,
             pointer_type,
+        ]
+        self.dll.WlanQueryInterface.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32), pointer_type, ctypes.POINTER(ctypes.c_int),
         ]
         self.dll.WlanFreeMemory.argtypes = [ctypes.c_void_p]
         self.dll.WlanCloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -410,6 +456,30 @@ class _WlanApi:
         finally:
             self.dll.WlanFreeMemory(pointer)
 
+    def current_connection(self) -> dict[str, Any] | None:
+        """查询这块无线网卡当前连接（WlanQueryInterface opcode 7）。
+
+        返回 ``{"connected", "state", "mode", "profile", "ssid", "bssid", "signal_quality"}``；
+        未连接（ERROR_INVALID_STATE）或查询失败返回 None。布局按 64 位对齐的
+        WLAN_CONNECTION_ATTRIBUTES（Win11 实测 604 字节）：0 isState / 4 wlanConnectionMode /
+        8 strProfileName[512] / 520 DOT11_SSID（长度 4 + SSID 32）/ 556 bssType / 560 BSSID[6] /
+        568 phyType / 572 phyIndex / 576 signalQuality / 580 rxRate / 584 txRate。
+        """
+        size = ctypes.c_uint32()
+        pointer = ctypes.c_void_p()
+        value_type = ctypes.c_int()
+        code = self.dll.WlanQueryInterface(
+            self.handle, ctypes.byref(self.guid), _WLAN_OPCODE_CURRENT_CONNECTION, None,
+            ctypes.byref(size), ctypes.byref(pointer), ctypes.byref(value_type),
+        )
+        if code != 0:
+            return None
+        try:
+            data = ctypes.string_at(pointer.value, size.value)
+        finally:
+            self.dll.WlanFreeMemory(pointer)
+        return _parse_connection_attributes(data)
+
     def close(self) -> None:
         handle, self.handle = getattr(self, "handle", None), None
         if handle is not None:
@@ -474,3 +544,243 @@ def find_network(ssid: str, timeout_ms: int = 15000) -> tuple[HostAp | None, lis
     """电脑侧扫描并按名称找热点：返回 (同名里信号最强的一条或 None, 扫到的全部热点)。"""
     aps = scan_networks(timeout_ms, target=ssid)
     return strongest(aps, ssid), aps
+
+
+# ---------------------------------------------------------------- 电脑连接热点（host_wifi_connect）
+
+
+def build_profile_xml(ssid: str, password: str = "", *, profile_name: str | None = None) -> str:
+    """生成 Windows WLAN 配置文件（WLANProfile XML）文本。
+
+    password 为空 → 开放网络（authentication=open / encryption=none，机器 SoftAP 默认就是开放的）；
+    非空 → WPA2-PSK / AES（密码 8~63 字符）。profile_name 留空与 SSID 同名（netsh wlan connect 按
+    name= 找配置）。SSID 同时写 <hex>（UTF-8 字节）与 <name>，Windows 两种都认、hex 不怕特殊字符。
+    """
+    if not ssid:
+        raise HostWifiError("热点名称（ssid）不能为空")
+    if any(ch in ssid for ch in "\r\n\x00"):
+        raise HostWifiError("热点名称不能包含换行或 NUL 控制字符")
+    raw = ssid.encode("utf-8")
+    if len(raw) > _SSID_MAX:
+        raise HostWifiError(f"热点名称过长（{len(raw)} 字节，Windows SSID 最多 {_SSID_MAX} 字节）")
+    profile = ssid if profile_name is None else str(profile_name)
+    if not profile or any(ch in profile for ch in "\r\n\x00"):
+        raise HostWifiError("WLAN 配置文件名不能为空或包含控制字符")
+    password = "" if password is None else str(password)
+    if any(ch in password for ch in "\r\n\x00"):
+        raise HostWifiError("WiFi 密码不能包含换行或 NUL 控制字符")
+    if password and not 8 <= len(password) <= 63:
+        raise HostWifiError("WPA2 密码长度需为 8~63 字符")
+    indent = " " * 12
+    if password:
+        security = (
+            f"{indent}<authEncryption>\n"
+            f"{indent}    <authentication>WPA2PSK</authentication>\n"
+            f"{indent}    <encryption>AES</encryption>\n"
+            f"{indent}    <useOneX>false</useOneX>\n"
+            f"{indent}</authEncryption>\n"
+            f"{indent}<sharedKey>\n"
+            f"{indent}    <keyType>passPhrase</keyType>\n"
+            f"{indent}    <protected>false</protected>\n"
+            f"{indent}    <keyContent>{_xml_escape(password)}</keyContent>\n"
+            f"{indent}</sharedKey>\n"
+        )
+    else:
+        security = (
+            f"{indent}<authEncryption>\n"
+            f"{indent}    <authentication>open</authentication>\n"
+            f"{indent}    <encryption>none</encryption>\n"
+            f"{indent}    <useOneX>false</useOneX>\n"
+            f"{indent}</authEncryption>\n"
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">\n'
+        f"    <name>{_xml_escape(profile)}</name>\n"
+        "    <SSIDConfig>\n"
+        "        <SSID>\n"
+        f"            <hex>{raw.hex().upper()}</hex>\n"
+        f"            <name>{_xml_escape(ssid)}</name>\n"
+        "        </SSID>\n"
+        "    </SSIDConfig>\n"
+        "    <connectionType>ESS</connectionType>\n"
+        "    <connectionMode>manual</connectionMode>\n"
+        "    <MSM>\n"
+        "        <security>\n"
+        f"{security}"
+        "        </security>\n"
+        "    </MSM>\n"
+        "</WLANProfile>\n"
+    )
+
+
+def _decode_console(raw: bytes) -> str:
+    """netsh / ipconfig 输出解码：先 UTF-8，再系统 ANSI 代码页，最后 GBK 兜底，坏字节替换。"""
+    for encoding in ("utf-8", locale.getpreferredencoding(False), "mbcs", "gbk"):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def _run_console_command(argv: list[str], *, cwd: str | None = None, timeout_s: float = 30.0) -> tuple[int, str]:
+    """在隐藏窗口里跑一条控制台命令（参数列表、不经 shell），返回 (退出码, 合并输出文本)。"""
+    if sys.platform != "win32":  # pragma: no cover - 只在非 Windows 平台上走到
+        raise HostWifiError("电脑侧连接 WiFi 只支持 Windows（本机没有 netsh / ipconfig）")
+    try:
+        proc = subprocess.run(
+            argv, capture_output=True, timeout=timeout_s, cwd=cwd,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HostWifiError(f"执行系统命令失败（{argv[0] if argv else ''}）：{exc}") from exc
+    return proc.returncode, _decode_console(proc.stdout + proc.stderr)
+
+
+def local_ipv4_addresses() -> list[str]:
+    """本机各网卡的 IPv4 地址（解析 ipconfig 输出里带 IPv4 的行，中英文 Windows 通用）。"""
+    code, output = _run_console_command(["ipconfig"], timeout_s=15.0)
+    if code != 0:
+        raise HostWifiError(f"ipconfig 失败（退出码 {code}）：{output.strip()[:200]}")
+    addresses: list[str] = []
+    for line in output.splitlines():
+        match = _IPV4_LINE_RE.search(line)
+        if match and match.group(1) not in addresses:
+            addresses.append(match.group(1))
+    return addresses
+
+
+def add_wlan_profile(
+    ssid: str, password: str = "", *, profile_name: str | None = None, interface: str | None = None,
+) -> str:
+    """写入（同名覆盖）当前用户的 Windows WLAN 配置文件，返回配置文件名。
+
+    配置文件放临时目录、以相对文件名 filename=<名> 交给 netsh（cwd 设临时目录，避开用户名
+    带空格时路径引号被拆坏）。同名配置已存在时 netsh 也返回 0（覆盖写入）。
+    """
+    profile = ssid if profile_name is None else str(profile_name)
+    xml = build_profile_xml(ssid, password, profile_name=profile)
+    with tempfile.TemporaryDirectory(prefix="ts_wlan_") as tmp_dir:
+        with tempfile.NamedTemporaryFile(
+            "w", dir=tmp_dir, prefix="profile_", suffix=".xml", encoding="utf-8", newline="\n", delete=False,
+        ) as handle:
+            handle.write(xml)
+            file_name = os.path.basename(handle.name)
+        argv = ["netsh", "wlan", "add", "profile", f"filename={file_name}", "user=current"]
+        if interface:
+            argv.append(f"interface={interface}")
+        code, output = _run_console_command(argv, cwd=tmp_dir, timeout_s=30.0)
+    if code != 0:
+        raise HostWifiError(
+            f"写入 WiFi 配置文件失败（netsh wlan add profile 退出码 {code}）：{output.strip()[:200]}"
+        )
+    return profile
+
+
+def connect_wlan(profile: str, ssid: str, interface: str | None = None) -> tuple[int, str]:
+    """发起连接请求（netsh wlan connect name=<配置> ssid=<热点>），返回 (退出码, 输出)。"""
+    argv = ["netsh", "wlan", "connect", f"name={profile}", f"ssid={ssid}"]
+    if interface:
+        argv.append(f"interface={interface}")
+    return _run_console_command(argv, timeout_s=30.0)
+
+
+def connect_hotspot(
+    ssid: str,
+    password: str = "",
+    *,
+    timeout_ms: int = 20000,
+    interface: str | None = None,
+    profile_name: str | None = None,
+    ip_prefix: str = _MACHINE_AP_IP_PREFIX,
+    poll_ms: int = 500,
+) -> dict[str, Any]:
+    """让电脑的无线网卡连上指定热点，并等到拿到 ``ip_prefix`` 网段（默认 192.168.4.x）的 IPv4 地址。
+
+    步骤：已连着目标热点且拿到该网段地址直接返回（already=True）→ 生成并写入 WLAN 配置文件
+    （password 留空=开放网络，否则 WPA2-PSK）→ netsh wlan connect（未连上时每 3 秒重发）→
+    轮询 WLAN API 当前连接 + ipconfig 地址，直到连上目标热点且地址落在 ip_prefix 网段。
+    超时抛 HostWifiError（带最后连接状态、本机地址与扫到的热点名）。
+    成功返回 ``{"connected": True, "already": bool, "ssid", "ip", "profile", "interface",
+    "signal_quality"?, "bssid"?, "elapsed_ms", "message"}``。
+    """
+    password = "" if password is None else str(password)
+    profile = ssid if profile_name is None else str(profile_name)
+    build_profile_xml(ssid, password, profile_name=profile)  # 参数非法直接报错，不写系统配置
+    timeout_s = max(1.0, int(timeout_ms) / 1000.0)
+    started = time.monotonic()
+    deadline = started + timeout_s
+    poll_s = max(50, int(poll_ms)) / 1000.0
+    api = _WlanApi()
+    try:
+        def matched_ip(addresses: list[str]) -> str | None:
+            return next((address for address in addresses if address.startswith(ip_prefix)), None)
+
+        connection = api.current_connection()
+        if connection and connection.get("connected") and connection.get("ssid") == ssid:
+            ip = matched_ip(local_ipv4_addresses())
+            if ip:
+                return {
+                    "connected": True, "already": True, "ssid": ssid, "ip": ip,
+                    "profile": connection.get("profile") or profile, "interface": api.interface,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "message": f"电脑已连接热点「{ssid}」，本机地址 {ip}（原本已连接，未重新配置）",
+                }
+        add_wlan_profile(ssid, password, profile_name=profile, interface=interface)
+        last_connect_at = float("-inf")
+        last_connect_error = ""
+        last_connection: dict[str, Any] | None = connection
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            on_target = bool(
+                last_connection and last_connection.get("connected") and last_connection.get("ssid") == ssid
+            )
+            if not on_target and now - last_connect_at >= 3.0:
+                last_connect_at = now
+                code, output = connect_wlan(profile, ssid, interface)
+                if code != 0:
+                    last_connect_error = output.strip()[:200]
+            last_connection = api.current_connection()
+            if last_connection and last_connection.get("connected") and last_connection.get("ssid") == ssid:
+                ip = matched_ip(local_ipv4_addresses())
+                if ip:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    return {
+                        "connected": True, "already": False, "ssid": ssid, "ip": ip,
+                        "profile": last_connection.get("profile") or profile,
+                        "interface": api.interface,
+                        "signal_quality": last_connection.get("signal_quality"),
+                        "bssid": last_connection.get("bssid"),
+                        "elapsed_ms": elapsed_ms,
+                        "message": f"电脑已连接热点「{ssid}」，本机地址 {ip}（用时 {elapsed_ms} ms）",
+                    }
+            time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
+        # 超时：做一次诊断（当前状态 + 本机地址 + 不触发新扫描的 BSS 缓存里有没有目标热点）
+        try:
+            host_ips = local_ipv4_addresses()
+        except HostWifiError:
+            host_ips = []
+        state = last_connection or {}
+        if state.get("connected"):
+            state_text = f"已连接「{state.get('ssid')}」（状态码 {state.get('state')}）"
+        elif state:
+            state_text = f"未连接（状态码 {state.get('state')}）"
+        else:
+            state_text = "未连接"
+        visible_text = ""
+        try:
+            aps = parse_bss_list(api.bss_list_bytes() or b"")
+            names = [ap.ssid for ap in aps if ap.ssid][:8]
+            visible_text = f"；当前可见热点：{'、'.join(names) or '无'}"
+            if not any(ap.ssid == ssid for ap in aps):
+                visible_text += f"（列表里没有目标热点「{ssid}」，请确认机器热点已开、电脑在信号范围内）"
+        except HostWifiError:
+            pass
+        error_text = f"；最近一次 netsh connect 报错：{last_connect_error}" if last_connect_error else ""
+        raise HostWifiError(
+            f"{int(timeout_s * 1000)} ms 内未连上热点「{ssid}」并拿到 {ip_prefix} 网段地址："
+            f"最后状态 {state_text}，本机 IPv4：{'、'.join(host_ips) or '无'}{visible_text}{error_text}"
+        )
+    finally:
+        api.close()

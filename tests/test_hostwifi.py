@@ -1,12 +1,14 @@
-"""电脑侧 WiFi 扫描（hostwifi）：WlanGetNetworkBssList 字节块的解析与热点查找。
+"""电脑侧 WiFi 扫描与连热点（hostwifi）：BSS 列表解析、热点查找、profile 生成与连接等待。
 
 解析用手工拼的 WLAN_BSS_LIST 字节块覆盖两种系统布局（Win11 紧凑记录 / 旧系统内联变长记录），
-不依赖真实无线网卡；真实扫描只在 Windows 且有网卡时跑一次。
+不依赖真实无线网卡；真实扫描只在 Windows 且有网卡时跑一次。连热点（connect_hotspot）用假的
+WlanApi / netsh / ipconfig 替身验证状态机，不切本机网络。
 """
 from __future__ import annotations
 
 import struct
 import sys
+import types
 
 import pytest
 
@@ -16,8 +18,13 @@ from testsystem.hostwifi import (
     HostWifiError,
     _auth_from_ie,
     _channel_from_ie,
+    _decode_console,
     _frequency_to_channel,
+    _parse_connection_attributes,
+    build_profile_xml,
+    connect_hotspot,
     find_network,
+    local_ipv4_addresses,
     parse_bss_list,
     strongest,
 )
@@ -217,3 +224,220 @@ def test_real_scan_on_this_pc() -> None:
     for ap in aps:
         assert -100 <= ap.rssi <= 0 and 0 <= ap.signal_pct <= 100
         assert len(ap.bssid) == 17
+
+
+# ---------- 电脑连接热点（host_wifi_connect 的底层实现） ----------
+
+
+def _connection_blob(
+    state: int = 1, mode: int = 0, profile: str = "MakerA_Test_5G", ssid: str = "MakerA_Test_5G",
+    bssid: bytes = b"\xb0\xdf\xc1\x20\xb0\x11", quality: int = 93,
+) -> bytes:
+    blob = bytearray(604)
+    struct.pack_into("<II", blob, 0, state, mode)
+    name = profile.encode("utf-16-le")
+    blob[8:8 + len(name)] = name
+    raw_ssid = ssid.encode("utf-8")
+    struct.pack_into("<I", blob, 520, len(raw_ssid))
+    blob[524:524 + len(raw_ssid)] = raw_ssid
+    blob[560:566] = bssid
+    struct.pack_into("<I", blob, 576, quality)
+    return bytes(blob)
+
+
+def test_parse_connection_attributes_matches_win11_layout() -> None:
+    """WLAN_CONNECTION_ATTRIBUTES（Win11 实测 604 字节）字段偏移：当前连接状态/配置名/SSID。"""
+    blob = _connection_blob()
+    assert _parse_connection_attributes(blob) == {
+        "connected": True, "state": 1, "mode": 0, "profile": "MakerA_Test_5G",
+        "ssid": "MakerA_Test_5G", "bssid": "b0:df:c1:20:b0:11", "signal_quality": 93,
+    }
+    disconnected = _parse_connection_attributes(_connection_blob(state=4, ssid="", quality=0))
+    assert disconnected["connected"] is False and disconnected["state"] == 4
+    assert _parse_connection_attributes(b"\x00" * 100) is None
+
+
+def test_build_profile_xml_open_and_wpa2() -> None:
+    xml = build_profile_xml("Makera_A1SATC_01001")
+    assert "<authentication>open</authentication>" in xml and "<encryption>none</encryption>" in xml
+    assert "<hex>4D616B6572615F4131534154435F3031303031</hex>" in xml
+    assert xml.count("<name>Makera_A1SATC_01001</name>") == 2
+    assert "sharedKey" not in xml
+
+    psk = build_profile_xml("Test & AP", "secret123", profile_name="TS & Profile")
+    assert "<authentication>WPA2PSK</authentication>" in psk and "<encryption>AES</encryption>" in psk
+    assert "<keyContent>secret123</keyContent>" in psk
+    assert "<name>TS &amp; Profile</name>" in psk and "<name>Test &amp; AP</name>" in psk
+    assert "<hex>546573742026204150</hex>" in psk
+    # 中文 SSID 按 UTF-8 字节写 hex
+    assert "<hex>E6B58BE8AF95</hex>" in build_profile_xml("测试")
+
+
+def test_build_profile_xml_validates_inputs() -> None:
+    with pytest.raises(HostWifiError, match="不能为空"):
+        build_profile_xml("")
+    with pytest.raises(HostWifiError, match="过长"):
+        build_profile_xml("x" * 33)
+    with pytest.raises(HostWifiError, match="8~63"):
+        build_profile_xml("ap", "short")
+    with pytest.raises(HostWifiError, match="控制字符"):
+        build_profile_xml("ap\n", "")
+    with pytest.raises(HostWifiError, match="控制字符"):
+        build_profile_xml("ap", "12345678\n")
+
+
+def test_decode_console_and_local_ipv4_parse(monkeypatch) -> None:
+    assert _decode_console("测试适配器".encode("utf-8")) == "测试适配器"
+    assert _decode_console("测试适配器".encode("gbk")) == "测试适配器"
+    sample = (
+        "Windows IP 配置\n\n无线局域网适配器 WLAN:\n\n"
+        "   IPv4 地址 . . . . . . . . . . . . : 192.168.4.2\n"
+        "   子网掩码  . . . . . . . . . . . . : 255.255.255.0\n"
+        "以太网适配器 以太网:\n"
+        "   IPv4 地址 . . . . . . . . . . . . : 10.0.0.5\n"
+        "   IPv4 Address. . . . . . . . . . . : 192.168.4.2\n"
+    )
+
+    def fake_run(argv, *, cwd=None, timeout_s=30.0):
+        assert argv == ["ipconfig"]
+        return 0, sample
+
+    monkeypatch.setattr(hostwifi, "_run_console_command", fake_run)
+    assert local_ipv4_addresses() == ["192.168.4.2", "10.0.0.5"]
+
+
+def test_add_wlan_profile_writes_xml_and_checks_netsh(monkeypatch) -> None:
+    captured: dict = {}
+
+    def fake_run(argv, *, cwd=None, timeout_s=30.0):
+        captured["argv"] = argv
+        names = list(hostwifi.os.listdir(cwd))
+        captured["files"] = names
+        with open(hostwifi.os.path.join(cwd, names[0]), encoding="utf-8") as handle:
+            captured["xml"] = handle.read()
+        return 0, "已将配置文件 Makera_A1SATC_01001 添加到接口 WLAN。"
+
+    monkeypatch.setattr(hostwifi, "_run_console_command", fake_run)
+    assert hostwifi.add_wlan_profile("Makera_A1SATC_01001") == "Makera_A1SATC_01001"
+    argv = captured["argv"]
+    assert argv[:4] == ["netsh", "wlan", "add", "profile"]
+    assert argv[4].startswith("filename=profile_") and argv[4].endswith(".xml")
+    assert argv[5] == "user=current"
+    assert "<name>Makera_A1SATC_01001</name>" in captured["xml"]
+    assert captured["files"] == [argv[4].removeprefix("filename=")]
+
+    def failing_run(argv, *, cwd=None, timeout_s=30.0):
+        return 1, "配置文件无效"
+
+    monkeypatch.setattr(hostwifi, "_run_console_command", failing_run)
+    with pytest.raises(HostWifiError, match="退出码 1.*配置文件无效"):
+        hostwifi.add_wlan_profile("Makera_A1SATC_01001")
+
+
+class _FakeWlanApi:
+    """假的 _WlanApi：连接快照按顺序返回（最后一个保持），记录 close。"""
+
+    def __init__(self, connections=None, bss: bytes = b""):
+        self.interface = "Fake Wi-Fi"
+        self._connections = list(connections or [])
+        self._bss = bss
+        self.closed = False
+
+    def current_connection(self):
+        if not self._connections:
+            return None
+        if len(self._connections) > 1:
+            return self._connections.pop(0)
+        return self._connections[0]
+
+    def bss_list_bytes(self) -> bytes:
+        return self._bss
+
+    def close(self) -> None:
+        self.closed = True
+
+
+_TARGET = "Makera_A1SATC_01001"
+
+
+def _conn(ssid: str, connected: bool = True) -> dict:
+    return {
+        "connected": connected, "state": 1 if connected else 4, "mode": 0, "profile": ssid,
+        "ssid": ssid if connected else "", "bssid": "38:44:be:c1:a6:4c" if connected else "",
+        "signal_quality": 80 if connected else None,
+    }
+
+
+def test_connect_hotspot_returns_immediately_when_already_connected(monkeypatch) -> None:
+    calls: list[str] = []
+    api = _FakeWlanApi([_conn(_TARGET)])
+    monkeypatch.setattr(hostwifi, "_WlanApi", lambda: api)
+    monkeypatch.setattr(hostwifi, "local_ipv4_addresses", lambda: ["192.168.0.165", "192.168.4.7"])
+    monkeypatch.setattr(hostwifi, "add_wlan_profile", lambda *a, **k: calls.append("add"))
+    monkeypatch.setattr(hostwifi, "connect_wlan", lambda *a, **k: calls.append("connect"))
+    result = connect_hotspot(_TARGET)
+    assert result["connected"] is True and result["already"] is True and result["ip"] == "192.168.4.7"
+    assert calls == [] and api.closed is True
+
+
+def test_connect_hotspot_switches_network_and_waits_for_dhcp(monkeypatch) -> None:
+    calls: list[str] = []
+    api = _FakeWlanApi([_conn("MakerA_Test_5G"), _conn("MakerA_Test_5G"), _conn(_TARGET), _conn(_TARGET)])
+    ips = iter([["192.168.0.165"], ["192.168.0.165", "192.168.4.9"]])
+
+    def fake_add(ssid, password="", **kwargs):
+        calls.append(f"add:{ssid}:{password}:{kwargs.get('profile_name')}")
+        return ssid
+
+    def fake_connect(profile, ssid, interface=None):
+        calls.append(f"connect:{profile}:{ssid}")
+        return 0, "ok"
+
+    monkeypatch.setattr(hostwifi, "_WlanApi", lambda: api)
+    monkeypatch.setattr(hostwifi.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(hostwifi, "local_ipv4_addresses", lambda: next(ips))
+    monkeypatch.setattr(hostwifi, "add_wlan_profile", fake_add)
+    monkeypatch.setattr(hostwifi, "connect_wlan", fake_connect)
+    result = connect_hotspot(_TARGET, poll_ms=50)
+    assert result["connected"] is True and result["already"] is False and result["ip"] == "192.168.4.9"
+    assert result["profile"] == _TARGET and result["bssid"] == "38:44:be:c1:a6:4c"
+    assert calls == [f"add:{_TARGET}::{_TARGET}", f"connect:{_TARGET}:{_TARGET}"]
+    assert api.closed is True
+
+
+def test_connect_hotspot_timeout_reports_state_and_visible_aps(monkeypatch) -> None:
+    api = _FakeWlanApi([_conn("MakerA_Test_5G")], bss=compact_buffer([_rows()[0]]))
+    clock = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += max(float(seconds), 0.05)
+
+    fake_time = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=fake_sleep)
+    connect_calls: list[str] = []
+
+    def fake_connect(profile, ssid, interface=None):
+        connect_calls.append(ssid)
+        return 0, "ok"
+
+    monkeypatch.setattr(hostwifi, "_WlanApi", lambda: api)
+    monkeypatch.setattr(hostwifi, "time", fake_time)
+    monkeypatch.setattr(hostwifi, "local_ipv4_addresses", lambda: ["192.168.0.165"])
+    monkeypatch.setattr(hostwifi, "add_wlan_profile", lambda ssid, password="", **kwargs: ssid)
+    monkeypatch.setattr(hostwifi, "connect_wlan", fake_connect)
+    with pytest.raises(HostWifiError) as excinfo:
+        connect_hotspot(_TARGET, timeout_ms=1000, poll_ms=200)
+    message = str(excinfo.value)
+    assert f"1000 ms 内未连上热点「{_TARGET}」并拿到 192.168.4. 网段地址" in message
+    assert "最后状态 已连接「MakerA_Test_5G」" in message
+    assert "本机 IPv4：192.168.0.165" in message
+    assert "当前可见热点：MakerA_Test" in message and "列表里没有目标热点" in message
+    assert api.closed is True and connect_calls
+
+
+def test_connect_hotspot_validates_before_touching_system(monkeypatch) -> None:
+    def fail_api():
+        raise AssertionError("非法参数不应打开 WlanApi")
+
+    monkeypatch.setattr(hostwifi, "_WlanApi", fail_api)
+    with pytest.raises(HostWifiError, match="8~63"):
+        connect_hotspot(_TARGET, "short")

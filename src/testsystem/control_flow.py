@@ -360,6 +360,8 @@ class ControlFlowRunner:
             attempts = attempt
             # 每次尝试重新开始记录结果：上一次尝试的实测值/断言明细不能残留到本次失败里
             actual, expected, assertions = None, None, []
+            # 本次尝试的动作是否全部执行完（通过）：没通过时收尾清理前要先过收尾屏障
+            attempt_ok = False
             try:
                 try:
                     actual, expected, assertions = self.service._execute_actions(
@@ -370,13 +372,18 @@ class ControlFlowRunner:
                         # 测试项边界刚暂停过：那次暂停就是第 1 个动作之前，首次尝试不再重复停
                         debug_skip_first=entered and attempt == 1,
                     )
+                    attempt_ok = True
                     final_status = "PASS"
                     final_message = "测试通过"
                     break
                 finally:
                     # 收尾清理（cleanup_actions）：通过/失败/重测/终止/调试中止都先执行再进 except 或跳出循环，
-                    # 保证失败询问/重测弹窗弹出前关灯与停补发已经完成
-                    self.service._run_cleanup_actions(step, context, protocols, flashers, path, item_prints, attempt)
+                    # 保证失败询问/重测弹窗弹出前关灯与停补发已经完成；
+                    # 没通过的尝试先等设备把在执行的指令做完（操作员终止时等不到可升级急停）再清理
+                    self.service._run_cleanup_actions(
+                        step, context, protocols, flashers, path, item_prints, attempt,
+                        settle=not attempt_ok, run_id=self.run["id"],
+                    )
             except OperatorRetry:
                 # 操作员在弹窗点了「重新测试此测试项」：当前尝试按失败收场，整项从头重跑。
                 # 不占自动重试预算（由人判断何时成功），重测次数随 attempts 落库可追溯
