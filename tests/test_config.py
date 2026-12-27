@@ -530,6 +530,21 @@ def test_check_passes_on_a_fresh_install(clean, capsys):
     assert data_dir.is_dir() and not (data_dir / "testsystem.db").exists()  # 自检只建目录，不建库
 
 
+def test_check_stdout_cp1252_console_does_not_crash_on_chinese(clean, monkeypatch) -> None:
+    """PyInstaller 冻结包在 cp1252 区域设置机器上 stdout 默认 cp1252：自检打印中文不能 UnicodeEncodeError。"""
+    import io
+
+    buf = io.BytesIO()
+    cp1252_stdout = io.TextIOWrapper(buf, encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", cp1252_stdout)
+    with pytest.raises(SystemExit) as info:
+        testsystem.main(["--check", "--data-dir", str(clean / "data"), "--port", str(free_port())])
+    cp1252_stdout.flush()
+    assert info.value.code == 0
+    text = buf.getvalue().decode("utf-8")
+    assert "自检通过" in text and "OpenCV" in text
+
+
 def test_check_reports_problems(clean, capsys, monkeypatch):
     """前端文件缺失、数据目录不可写、端口被别的程序占着：逐项报问题，退出码 1。"""
     port = free_port()

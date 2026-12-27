@@ -14,6 +14,8 @@
 
 ### 修复
 
+- **打包离线自检在英文代码页（cp1252）Windows 机器上打印中文崩溃**：PyInstaller 冻结模式忽略 `PYTHONUTF8` 环境变量，`check_main` 往重定向 stdout 打印中文自检标题时 `UnicodeEncodeError: 'charmap' codec can't encode...`（首版 tag CI 的 Ubuntu 包通过、Windows 包因此失败未发布）。现 `check_main` 在开头对 `sys.stdout/stderr` 进程内 `reconfigure(encoding="utf-8", errors="replace")`，`build.py` 子进程按 `encoding="utf-8", errors="replace"` 解码；新增模拟 cp1252 `TextIOWrapper` stdout 的自检单测。
+
 - **摄像头看图自动保存偶发丢图（6 次看图丢第 2 / 第 3 张）**：根因是员工点「确认」时前端实时画面弹窗的浏览器 WebSocket 还没关闭（且弹窗未卸载前 `CameraLiveView` 有 2 秒自动重连可能把流抢回去），后端立刻连同一单观众 `/ws_video` 抓帧导致互抢超时；抓帧只有单次机会且失败被 `except Exception` 吞掉只记提示，测试项照常 PASS。现改为前端确认/终止前先同步 `stopStream()` 关闭并阻断重连、再等 500ms 后提交确认；后端抓帧加会话释放等待（`snapshot_settle_ms` 默认 400ms）与取流阶段退避重试（`snapshot_retries` 默认 2 次、间隔 800ms，TCP 未连上 `stage=connect` 不重试且单次连接超时上限收紧到 3s）；抓图耗时仍全部计入 `paused_ms`；`RunAborted`/`RunCancelled`/`DebugAborted` 不被兜底吞掉；同一测试项多个看图动作默认文件名加 `_v{动作序号}` 防覆盖。`camera_inspect` 算法建议异常内部降级为提示，不影响抓图与原流程。回归测试 `tests/test_camera_auto_snapshot.py`。
 
 ## 0.16.0（2026-12-27）

@@ -392,7 +392,7 @@ def verify_bundled_algorithms(release: Path, tag: str) -> None:
         env = {k: v for k, v in os.environ.items() if not k.startswith("TESTSYSTEM_")}
         completed = subprocess.run(
             [str(exe), "--check", "--data-dir", tmp_dir, "--port", str(free_port)],
-            env=env, capture_output=True, text=True, timeout=120,
+            env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=120,
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -517,8 +517,18 @@ def check_main(settings: config.Settings) -> int:
     部署到新机器后先跑一次 ``testsystem --check``：缺文件、没写权限、少依赖、端口被占这些问题在启动前就能看到。
     """
     import importlib
+    import io
     import platform
     import sqlite3
+
+    # PyInstaller 冻结模式忽略 PYTHONUTF8：在英文代码页（cp1252）机器上 stdout 编码仍是 cp1252，
+    # 直接 print 中文自检报告会 UnicodeEncodeError。进程内固定 UTF-8 + replace（pytest 捕获对象同样是 TextIOWrapper）。
+    for _stream in (sys.stdout, sys.stderr):
+        if isinstance(_stream, io.TextIOWrapper):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
 
     problems = 0
     print("Pilot 生产测试系统自检", flush=True)
