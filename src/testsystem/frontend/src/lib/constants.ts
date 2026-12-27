@@ -186,6 +186,7 @@ export const carveraOperations: Record<string, string> = {
   wifi_disconnect: "断开 WiFi",
   wifi_ap_info: "设备侧扫描查找 WiFi 热点",
   host_wifi_ap_info: "电脑侧扫描查找 WiFi 热点（测机器热点信号）",
+  host_wifi_connect: "电脑连接 WiFi 热点（自动写配置，等拿到 192.168.4.x）",
   camera_snapshot: "摄像头抓图自动保存（按 SN 后 7 位命名）",
   ble_scan: "电脑侧蓝牙扫描目标广播名（验证 MK_ 新名生效）",
   softap_refresh: "免断电刷新机器热点（ap disable/enable）",
@@ -207,6 +208,7 @@ export const carveraOperations: Record<string, string> = {
   download_file: "下载设备文件",
   upload_file: "上传文件到设备",
   upload_tfcard_bundle: "TF卡文件包覆盖上传（整包替换到 SD 卡）",
+  tfcard_check: "TF 卡快速检测（ls 验证卡已挂载可读，空卡也算通过）",
   discover: "UDP 发现设备",
   raw: "原始指令",
   raw_frame: "原始帧直发（HEX 完整帧）",
@@ -361,6 +363,12 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   wifi_connect: [{ key: "ssid", label: "热点名称", required: true }, { key: "password", label: "密码" }],
   wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}）", required: true }, { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true }],
   host_wifi_ap_info: [{ key: "ssid", label: "热点名称（支持 ${变量}，如 ${cfg_name}）", required: true }, { key: "timeout_ms", label: "超时 ms（默认 15000，含触发扫描与轮询）", number: true }],
+  host_wifi_connect: [
+    { key: "ssid", label: "热点名称（支持 ${变量}，如 ${cfg_name}）", required: true },
+    { key: "password", label: "热点密码（留空=机器默认开放热点）" },
+    { key: "timeout_ms", label: "超时 ms（默认 20000，含建连与等 DHCP）", number: true },
+    { key: "ip_prefix", label: "期望本机网段前缀（默认 192.168.4.）" },
+  ],
   ble_scan: [
     { key: "device_name", label: "目标机器名或 MK_ 广播名（支持 ${变量}，留空扫任意 Makera 设备）" },
     { key: "timeout_ms", label: "总扫描上限 ms（默认 15000，轮询直到找到或超时）", number: true },
@@ -460,6 +468,11 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "per_file_timeout_ms", label: "单文件上传超时 ms（默认 180000）", number: true },
     { key: "timeout_ms", label: "整包上传总预算 ms（默认 1500000）", number: true },
   ],
+  tfcard_check: [
+    { key: "path", label: "检测目录（默认 /sd；对它发 ls，可读即通过）" },
+    { key: "label", label: "检测标签（写入结果原因文案，默认「TF 卡检测」，可填「升级前检测」等）" },
+    { key: "timeout_ms", label: "检测超时 ms（默认 8000，卡未挂载时按此超时快速失败）", number: true },
+  ],
   discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }, { key: "udp_port", label: "UDP 广播端口（默认 3333）", number: true }],
   raw: [
     { key: "command", label: "原始指令文本", required: true },
@@ -472,9 +485,9 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   ],
 };
 
-/** 手动控制页的指令分组（103 个手动常用指令）。carveraOperations 全部 105 个操作都在流程编辑器可选；
- *  手动页不露出 wait_for（轮询助手）与 10 个流程测试辅助操作：firmware_upgrade / signal_check / monitor_motion /
- *  set_machine_name / write_sn / spindle_speed / move_machine / probe_charge_test / vcal_wait / write_local_file。 */
+/** 手动控制页的指令分组（103 个手动常用指令）。carveraOperations 全部 106 个操作都在流程编辑器可选；
+ *  手动页不露出 wait_for（轮询助手）与 11 个流程测试辅助操作：firmware_upgrade / signal_check / monitor_motion /
+ *  set_machine_name / write_sn / spindle_speed / move_machine / probe_charge_test / vcal_wait / write_local_file / tfcard_check。 */
 export const manualOpGroups = [
   { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model", "model_info", "sys_time", "sys_time_info", "ftype", "query_time"] },
   { title: "加工控制", ops: ["play", "suspend", "resume", "abort", "hold", "resume_hold", "estop", "unlock", "reset", "sync_time", "playing_file", "timelapse_on", "timelapse_off"] },
@@ -484,7 +497,7 @@ export const manualOpGroups = [
   { title: "主轴与辅助", ops: ["spindle_on", "spindle_off", "spindle_fan_on", "spindle_fan_off", "machine_fan_on", "machine_fan_off", "vacuum_on", "vacuum_off", "light_on", "light_off", "air_blow_on", "air_blow_off", "ext_out_on", "ext_out_off", "beep_on", "beep_off", "tool_sensor_power_on", "tool_sensor_power_off", "wp_change_power_on", "wp_change_power_off", "set_aux_mode", "set_feed_override", "set_spindle_override"] },
   { title: "探测与调平", ops: ["clear_leveling", "do_margin", "do_zprobe", "do_leveling", "config_and_run"] },
   { title: "文件管理", ops: ["list_files", "mkdir", "remove", "rename", "download_file", "upload_file", "upload_tfcard_bundle"] },
-  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "host_wifi_ap_info", "ble_scan", "camera_snapshot", "softap_refresh", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw", "raw_frame"] },
+  { title: "网络与配置", ops: ["wifi_scan", "wifi_connect", "wifi_disconnect", "wifi_ap_info", "host_wifi_ap_info", "host_wifi_connect", "ble_scan", "camera_snapshot", "softap_refresh", "switch_transport", "discover", "config_set", "config_get", "config_restore", "config_default", "raw", "raw_frame"] },
 ];
 
 /** 老化通道状态的中文说明（与后端 aging.STATUS_LABELS 一致）。 */

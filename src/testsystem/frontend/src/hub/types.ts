@@ -935,7 +935,19 @@ export type Overview = {
   devices?: { total: number; online: number };
   sites?: Site[];
   by_site?: Record<string, SiteMetrics>;
-  totals?: { sites: number; online: number; reports: number; reports_bytes: number; reports_recent: number; reports_recent_pass: number } & SiteMetrics;
+  totals?: {
+    sites: number;
+    online: number;
+    master: SiteMetrics["master"];
+    reports: number;
+    reports_bytes: number;
+    reports_recent: number;
+    reports_recent_pass: number;
+    runs: number;
+    flash_records: number;
+    aging_cycles: number;
+    audit_logs: number;
+  };
 } & Partial<SiteMetrics>;
 
 export interface Batch {

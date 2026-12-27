@@ -2,8 +2,8 @@
 """multi_conflict 黑盒测试（第二轮深度）：多终端同时接入一个 Hub 时的数据冲突 / 丢失 / 错乱。
 
 环境：1 Hub(8831) + 3 终端(8832/8833/8834)，各自独立数据目录与虚拟设备/MES。
-主题覆盖：接入冲突、同 SN 跨工站、报告不可修改、report-state 归属、主数据 revision 冲突、
-并发不丢不重、seq 乱序丢弃、停用/恢复、汇总一致性。
+主题覆盖：接入（同工站多台终端并存、不顶替；停用/重置 token 要指定设备）、同 SN 跨工站、报告不可修改、
+report-state 归属、主数据 revision 冲突、run.id 跨工站冲突拒收、并发不丢不重、seq 乱序丢弃、停用/恢复、汇总一致性。
 
 只用 HTTP 模拟数据驱动；不修改项目源码；结果写 results/cases_multi_conflict.jsonl、hits_multi_conflict.jsonl。
 运行：PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe blackbox_test/scripts/test_multi_conflict.py
@@ -123,6 +123,8 @@ hub_admin = anon = None
 tadmin = {}          # 1/2/3 -> 终端管理员 Client
 TOK = {}             # 协议终端 token：P1/P2/P3/G1
 DEV = {}             # 协议终端 device_id
+SIDE = {}            # 同工站并存的另一台终端的 token（验证「停用/接入只影响那一台」）
+first_pk = None      # MC-P1 第一台设备的行 id
 GCODE = ""           # 通用接入码
 
 # 数据账本：用于汇总一致性精确核对
@@ -264,7 +266,7 @@ def phase0():
 
 
 def phase_enroll():
-    global GCODE
+    global GCODE, first_pk
     grp("接入方式初始关闭：自助接入 403、非法方式 422")
     st("初始 mode=off", hub_admin.get("/api/hub/enrollment"), 200, cond=lambda x: x.get("mode") == "off")
     st("off 模式接入 → 403", hub_admin.post("/api/v1/enroll", {"station_code": "MC-P1", "device_id": "mcp1dev01"}), 403)
@@ -275,10 +277,15 @@ def phase_enroll():
     s, b, _ = hub_admin.post("/api/v1/enroll", {"station_code": "MC-P1", "device_id": "mcp1dev01", "name": "协议终端1"})
     st("T1 开放接入 → 200 created", (s, b, _), 200, cond=lambda x: bool(x.get("token")) and x.get("created") is True)
     TOK["P1"] = b.get("token", ""); DEV["P1"] = "mcp1dev01"
+    first_pk = (b.get("device") or {}).get("id")
 
-    grp("开放接入同 station_code 第二台 → 409 station_taken（不顶替）")
+    grp("开放接入同 station_code 第二台 → 200 并存（独立设备行与 token，不顶替）")
     s, b, _ = hub_admin.post("/api/v1/enroll", {"station_code": "MC-P1", "device_id": "mcp1other"})
-    st("第二台占用同工站 → 409", (s, b, _), 409, cond=lambda x: (x.get("detail") or x).get("code") == "station_taken")
+    st("第二台同工站接入 → 200 created", (s, b, _), 200,
+       cond=lambda x: x.get("created") is True and bool(x.get("token")) and x.get("token") != TOK["P1"]
+       and (x.get("device") or {}).get("id") != first_pk)
+    st("原终端 token 握手仍 200（未被顶替）",
+       v1("POST", "/api/v1/handshake", TOK["P1"], {"device_id": DEV["P1"], "station_code": "MC-P1"}), 200)
 
     grp("T2/T3 各自工站开放接入成功")
     for key, station, dev in (("P2", "MC-P2", "mcp2dev01"), ("P3", "MC-P3", "mcp3dev01")):
@@ -308,22 +315,26 @@ def phase_enroll():
         if station == "MC-G1":
             TOK["G1"] = b.get("token", ""); DEV["G1"] = dev
 
-    grp("通用码接入已被占用工站（异设备）→ 409 不顶替")
+    grp("通用码接入同工站的另一台电脑：200 并存，原终端 token 仍有效")
     s, b, _ = hub_admin.post("/api/v1/enroll", {"code": GCODE, "station_code": "MC-P2", "device_id": "mcgrab01"})
-    st("通用码抢占用工站 → 409", (s, b, _), 409, cond=lambda x: (x.get("detail") or x).get("code") == "station_taken")
+    st("通用码接入已有终端的工站 → 200 新 token", (s, b, _), 200,
+       cond=lambda x: bool(x.get("token")) and x.get("token") != TOK["P2"])
+    SIDE["P2"] = b.get("token", "") if isinstance(b, dict) else ""
+    st("原终端 token 握手仍 200（未被顶替）",
+       v1("POST", "/api/v1/handshake", TOK["P2"], {"device_id": DEV["P2"], "station_code": "MC-P2"}), 200)
 
-    grp("专属码首次使用顶替原终端、旧 token 立即失效")
+    grp("专属码首次使用：新电脑接入并独占该码；原终端不被顶替、token 仍有效")
     s, b, _ = hub_admin.post("/api/hub/enrollment/codes", {"station_code": "MC-P1", "days": 30})
     st("生成 MC-P1 专属码 → 201", (s, b, _), 201, cond=lambda x: bool(x.get("enroll_code")))
     take_code = b.get("enroll_code", "")
     old_p1 = TOK["P1"]
     s, b, _ = hub_admin.post("/api/v1/enroll", {"code": take_code, "station_code": "MC-P1", "device_id": "mcp1take1"})
-    st("专属码首次顶替 → 200 新 token", (s, b, _), 200, cond=lambda x: bool(x.get("token")) and x.get("token") != old_p1)
+    st("专属码首次使用 → 200 新 token", (s, b, _), 200, cond=lambda x: bool(x.get("token")) and x.get("token") != old_p1)
     TOK["P1"] = b.get("token", ""); DEV["P1"] = "mcp1take1"
-    st("被顶替旧 token 握手 → 401", v1("POST", "/api/v1/handshake", old_p1, {"device_id": "mcp1dev01"}), 401)
-    st("被顶替旧 token 上行 → 401", v1("POST", "/api/v1/ingest/scan", old_p1, {"station": "MC-P1", "events": []}), 401)
+    st("原终端 token 握手仍 200", v1("POST", "/api/v1/handshake", old_p1, {"device_id": "mcp1dev01", "station_code": "MC-P1"}), 200)
+    st("原终端 token 上行仍 200", v1("POST", "/api/v1/ingest/scan", old_p1, {"station": "MC-P1", "events": []}), 200)
 
-    grp("已用专属码换设备再接 → 403（不能再顶替）")
+    grp("已用专属码换设备再接 → 403（一码一机）")
     st("已用专属码异设备 → 403", hub_admin.post("/api/v1/enroll", {"code": take_code, "station_code": "MC-P1", "device_id": "mcp1late"}), 403)
 
     grp("专属码配错工站 → 403")
@@ -341,7 +352,7 @@ def phase_enroll():
     st("解绑后通用码重新接入 → 200", (s, b, _), 200, cond=lambda x: bool(x.get("token")))
     TOK["G1"] = b.get("token", ""); DEV["G1"] = "mcg1re001"
 
-    grp("接入审计：成功与被拒（station_taken）均留痕")
+    grp("接入审计：成功与被拒均留痕")
     _, b, _ = hub_admin.get("/api/hub/audit?action=" + urllib.parse.quote("终端自助接入") + "&limit=200")
     items = b.get("items", []) if isinstance(b, dict) else []
     chk("审计含成功接入", any(x.get("success") for x in items), "有 success=True", f"n={len(items)}")
@@ -437,7 +448,7 @@ def phase_master():
     flow_change = next((c for c in b.get("changes", []) if c.get("key") == "MC-FLOW-1"), {})
     st("T3 增量拉取含流程 v2", (s, b, _), 200, cond=lambda x: flow_change.get("payload", {}).get("version") == 2)
 
-    grp("三真实终端经各自 station_id 接入 Hub（open/code），设备列表共 9 台")
+    grp("三真实终端经各自 station_id 接入 Hub（open/code），设备列表共 12 台（同工站并存不合并）")
     for i, code in ((1, "MC-E1"), (2, "MC-E2"), (3, "MC-E3")):
         cfg = {"enabled": True, "url": HUB_URL, "enroll_code": GCODE, "station_code": code,
                "discovery": False, "interval_seconds": 5, "timeout_seconds": 10}
@@ -445,7 +456,12 @@ def phase_master():
         s, b, _ = tadmin[i].post("/api/hub/test")
         st(f"t{i} 测试连接接入", (s, b, _), 200, cond=lambda x, c=code: x.get("station_code") == c and bool(x.get("hub_id")))
     _, b, _ = hub_admin.get("/api/hub/devices")
-    chk("Hub 设备列表共 9 台", len(b) == 9, "9", f"{len(b)}")
+    by_station: dict = {}
+    for row in b if isinstance(b, list) else []:
+        by_station[row.get("station_code")] = by_station.get(row.get("station_code"), 0) + 1
+    # MC-P1 三台（开放接入 + 同工站并存 + 专属码新电脑）、MC-P2 两台（开放接入 + 通用码并存），其余各一台
+    want = {"MC-P1": 3, "MC-P2": 2, "MC-P3": 1, "MC-G1": 1, "MC-G2": 1, "MC-G3": 1, "MC-E1": 1, "MC-E2": 1, "MC-E3": 1}
+    chk("Hub 设备列表共 12 台", by_station == want, "12（P1×3/P2×2/其余×1）", f"{sum(by_station.values())}（{by_station}）")
 
     grp("t1 下行同步：游标追上、本地含 Hub 产品")
     tadmin[1].post("/api/hub/sync-now")
@@ -545,42 +561,23 @@ def phase_imm():
     st("同工站同运行不同内容 → 409", v1("POST", "/api/v1/ingest/run", TOK["P1"],
        bundle("mc-imm-run1", "MC-SN-IMM", "MC-RPT-IMM", "MC-P1", "MC-PROD-A", DEV["P1"], marker="changed")), 409)
 
-    grp("不同工站相同 run_id（不同报告号）应按 (station,run_id) 各自留档")
+    grp("不同工站相同 run_id（不同报告号）→ 409 run_station_conflict，先到的报告保留")
     s, b = ingest(TOK["P1"], bundle("mc-shared-run", "MC-SN-SH1", "MC-RPT-SH1", "MC-P1", "MC-PROD-A", DEV["P1"]))
     st("T1 共享 run_id 上报", (s, b, None), 200)
     s2, b2, _ = v1("POST", "/api/v1/ingest/run", TOK["P2"],
                    bundle("mc-shared-run", "MC-SN-SH2", "MC-RPT-SH2", "MC-P2", "MC-PROD-B", DEV["P2"]))
-    if s2 == 200 and isinstance(b2, dict) and b2.get("ok") and not b2.get("duplicate"):
-        LIVE["MC-RPT-SH2"] = "MC-P2"; RUNS.add("mc-shared-run")
-    ok = s2 == 200 and reports(sn="MC-SN-SH2").get("total") == 1 and reports(sn="MC-SN-SH1").get("total") == 1
-    bug = None
-    if not ok:
-        bug = mkbug("不同工站相同 run_id 上行返回 500（应各自留档）",
-                    "test_runs.id 是全局 PRIMARY KEY、reports.run_id 全局 UNIQUE；ingest_run 用 INSERT OR REPLACE test_runs 后 INSERT reports，"
-                    "跨工站同 run_id 撞 reports.run_id UNIQUE → sqlite3.IntegrityError 未捕获冒成 500。文档宣称按 (station,run_id) 幂等但表结构未含 station。",
-                    "src/testsystem/hub/ingest.py:265,297; src/testsystem/hub/schema.py:297,364",
-                    "T1 ingest run.id=mc-shared-run/report=MC-RPT-SH1(station MC-P1) 成功后，T2 同 run.id 不同 report(station MC-P2) 上行",
-                    "中" if s2 >= 500 else "低",
-                    "test_runs 主键与 reports.run_id 唯一约束改为 (station_code, run_id)，或落库前按 (station,run_id) 查重并对 IntegrityError 返回幂等/409。")
-    chk("跨工站同 run_id 各自留档不报错", ok, "200 且两 SN 各 1 份", f"HTTP {s2} SH1={reports(sn='MC-SN-SH1').get('total')} SH2={reports(sn='MC-SN-SH2').get('total')}",
-        bug=bug, severity="中" if s2 >= 500 else "低")
-    # 原报告必须仍在（无丢失）
-    chk("T1 原报告未丢失", reports(sn="MC-SN-SH1").get("total") == 1, "1", f"{reports(sn='MC-SN-SH1').get('total')}")
+    st("T2 异工站同 run_id → 409 run_station_conflict", (s2, b2, _), 409,
+       cond=lambda x: (x.get("detail") or x).get("code") == "run_station_conflict")
+    chk("先到报告 MC-RPT-SH1 仍在", reports(sn="MC-SN-SH1").get("total") == 1, "1", f"{reports(sn='MC-SN-SH1').get('total')}")
+    chk("后到报告未留档", reports(sn="MC-SN-SH2").get("total") == 0, "0", f"{reports(sn='MC-SN-SH2').get('total')}")
 
-    grp("同工站相同 run_id 不同报告号 → 应 4xx/幂等而非 500")
+    grp("同工站相同 run_id 不同报告号 → 409 run_report_conflict，原报告不丢")
     s3, b3, _ = v1("POST", "/api/v1/ingest/run", TOK["P1"],
                    bundle("mc-shared-run", "MC-SN-SH3", "MC-RPT-SH3", "MC-P1", "MC-PROD-A", DEV["P1"]))
     if s3 == 200 and isinstance(b3, dict) and b3.get("ok") and not b3.get("duplicate"):
         LIVE["MC-RPT-SH3"] = "MC-P1"; RUNS.add("mc-shared-run")
-    ok3 = s3 < 500
-    bug3 = None
-    if not ok3:
-        bug3 = mkbug("同工站相同 run_id 不同报告号上行返回 500",
-                    "reports.run_id 全局 UNIQUE，同一 run_id 第二份报告 INSERT 撞唯一约束 → IntegrityError 未捕获 → 500。",
-                    "src/testsystem/hub/ingest.py:297; src/testsystem/hub/schema.py:364",
-                    "同一 station 同 run.id=mc-shared-run 再传不同 report_no=MC-RPT-SH3",
-                    "中", "对 run_id 已存在但报告号不同的情况返回 409/幂等，或约束改为 (station,run_id,report_no)。")
-    chk("同工站同 run_id 不同报告号不冒 500", ok3, "<500", f"HTTP {s3}", bug=bug3, severity="中" if not ok3 else "")
+    st("同工站同 run_id 换报告号 → 409 run_report_conflict", (s3, b3, _), 409,
+       cond=lambda x: (x.get("detail") or x).get("code") == "run_report_conflict")
     chk("原报告仍未丢失", reports(sn="MC-SN-SH1").get("total") == 1, "1", f"{reports(sn='MC-SN-SH1').get('total')}")
 
     grp("调试运行无报告放行（两工站）；run.id 非法/缺报告 422")
@@ -769,7 +766,7 @@ def phase_conc():
     chk("烧录台状态仍 DONE（未回退）", any(j.get("status") == "DONE" for j in jobs) and not any(j.get("status") == "RUNNING" for j in jobs),
         "DONE", f"{[j.get('status') for j in jobs]}")
 
-    grp("scan/audit 同 local_id 跨工站不合并（工站前缀键）")
+    grp("scan/audit 同 local_id 跨工站不合并（批次键 = 设备前缀 + batch_id）")
     global AUDIT_N
     t = now_iso()
     for key, station in (("P1", "MC-P1"), ("P2", "MC-P2"), ("P3", "MC-P3")):
@@ -782,8 +779,14 @@ def phase_conc():
     site = (b.get("sites") or [{}])[0]
     chk("三工站扫码各 5 条共 15（未合并）", site.get("summary", {}).get("scans") == 15, "15", f"{site.get('summary', {}).get('scans')}")
     _, bb, _ = hub_admin.get("/api/hub/batches?limit=200")
-    duprows = [r for r in bb if r.get("batch_id") == "mc-dup-batch"]
-    chk("同 batch_id 三工站各一行（工站前缀）", len({r.get("station_code") for r in duprows}) == 3, "3 工站", f"{len(duprows)} 行")
+    # 批次表的 batch_id 存成「<设备 device_id>:<终端 batch_id>」、主键 (工站, batch_id)：同一 batch_id 来自
+    # 不同终端时各记一行（同一终端的 scan/audit 共用这一行，先到的 kind 记在行上）
+    duprows = [r for r in bb if str(r.get("batch_id", "")).endswith(":mc-dup-batch")]
+    dup_stations = {r.get("station_code") for r in duprows}
+    dup_keys = {r.get("batch_id") for r in duprows}
+    chk("同 batch_id 三工站各一行（设备前缀，未合并）",
+        len(duprows) == 3 and dup_stations == {"MC-P1", "MC-P2", "MC-P3"} and len(dup_keys) == 3, "3 行 / 3 工站 / 3 个不同键",
+        f"{len(duprows)} 行 / {sorted(dup_stations)} / {len(dup_keys)} 个键")
 
     grp("真实终端 t1 跑仿真测试 → 报告按 MC-E1 自动上行")
     _, sb, _ = tadmin[1].get("/api/scripts")
@@ -810,16 +813,20 @@ def phase_conc():
 
 
 def phase_disable():
-    grp("Hub 停用 T2 → ingest/handshake 401，历史数据保留")
+    grp("Hub 停用 T2 → ingest/handshake 401，历史数据保留；同工站另一台不受影响")
     before = station_total("MC-P2")
-    st("停用 MC-P2", hub_admin.put("/api/hub/devices/MC-P2/enabled", {"enabled": False}), 200)
+    st("MC-P2 下有两台：不指定设备 → 409", hub_admin.put("/api/hub/devices/MC-P2/enabled", {"enabled": False}), 409)
+    st(f"停用 MC-P2 的 {DEV['P2']}", hub_admin.put(f"/api/hub/devices/MC-P2/enabled?device_id={DEV['P2']}", {"enabled": False}), 200,
+       cond=lambda x: x.get("device_id") == DEV["P2"] and x.get("enabled") is False)
     st("停用后 ingest → 401", v1("POST", "/api/v1/ingest/scan", TOK["P2"], {"station": "MC-P2", "events": []}), 401)
     st("停用后 handshake → 401", v1("POST", "/api/v1/handshake", TOK["P2"], {"device_id": DEV["P2"]}), 401)
+    st("同工站另一台 ingest 仍 200", v1("POST", "/api/v1/ingest/scan", SIDE["P2"], {"station": "MC-P2", "events": []}), 200)
     chk("停用后历史报告保留", station_total("MC-P2") == before, f"{before}", f"{station_total('MC-P2')}")
 
-    grp("停用终端自助接入 403；启用后 ingest 恢复")
-    st("停用终端接入 → 403", hub_admin.post("/api/v1/enroll", {"code": GCODE, "station_code": "MC-P2", "device_id": "mcp2dev01"}), 403)
-    st("启用 MC-P2", hub_admin.put("/api/hub/devices/MC-P2/enabled", {"enabled": True}), 200)
+    grp("被停用的那台自助接入 403；启用后 ingest 恢复")
+    st("停用终端接入 → 403", hub_admin.post("/api/v1/enroll", {"code": GCODE, "station_code": "MC-P2", "device_id": DEV["P2"]}), 403)
+    st(f"启用 MC-P2 的 {DEV['P2']}", hub_admin.put(f"/api/hub/devices/MC-P2/enabled?device_id={DEV['P2']}", {"enabled": True}), 200,
+       cond=lambda x: x.get("device_id") == DEV["P2"] and x.get("enabled") is True)
     st("启用后 ingest 恢复", v1("POST", "/api/v1/ingest/scan", TOK["P2"], {"station": "MC-P2", "events": []}), 200)
 
     grp("接入方式切 off：新注册 403，已接入终端不受影响")
@@ -847,9 +854,9 @@ def phase_consistency():
         want = ledger_by_station.get(s, 0)
         chk(f"{s} 报告数一致", station_total(s) == want, f"{want}", f"{station_total(s)}")
 
-    grp("设备总数 9、主数据产品/流程/工站计数一致")
+    grp("设备总数 12、主数据产品/流程/工站计数一致")
     _, d, _ = hub_admin.get("/api/hub/devices")
-    chk("设备总数 9", len(d) == 9, "9", f"{len(d)}")
+    chk("设备总数 12", len(d) == 12, "12", f"{len(d)}")
     m = hub_master()
     chk("产品 3（A/B/CPX，FORK2 仅终端本地）", len(m.get("products", [])) == 3, "3", f"{len(m.get('products', []))}")
     chk("流程 1", len(m.get("flows", [])) == 1, "1", f"{len(m.get('flows', []))}")

@@ -4,7 +4,8 @@
  * 接入不用逐台填 token：填一个接入码（服务端是开放接入时什么都不用填），终端自己登记；
  * 服务端打开「允许终端自动发现」时连地址都不用填，终端在局域网里自己找。
  * 主数据（流程/工站/产品）在本机保存后自动进入 outbox，由后台线程推送到 Hub；
- * 其他终端对同一实体的改动通过 Hub 分发回来。冲突按“服务端为准 + 本地另存副本”处理。
+ * 其他终端对同一实体的改动通过 Hub 分发回来。并发改动按「最后修改的最新版本」自动收敛；
+ * 本地改动被覆盖时会留档在冲突列表，可另存副本或放弃本地，改动推上去获胜后留档自动了结。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { api } from "../lib/api";
@@ -153,8 +154,8 @@ async function loadStatus(): Promise<void> {
 async function loadDetails(): Promise<void> {
   try {
     const [conflictList, errorList] = await Promise.all([
-      api<SyncConflict[]>("/api/hub/conflicts"),
-      api<SyncError[]>("/api/hub/errors"),
+      api<SyncConflict[]>("/api/hub/conflicts?limit=500"),
+      api<SyncError[]>("/api/hub/errors?limit=500"),
     ]);
     conflicts.value = conflictList;
     errors.value = errorList;
@@ -418,6 +419,9 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else>
+      <div v-if="status?.debug_mode" class="notice warning">
+        <strong>调试模式运行中：</strong>数据同步与自动查找已停用，测试数据不会上报；到「系统设置」页关闭调试模式后恢复同步。
+      </div>
       <div class="metric-grid">
         <div class="card metric-card">
           <span class="metric-value">{{ status?.pending_total ?? 0 }}</span>

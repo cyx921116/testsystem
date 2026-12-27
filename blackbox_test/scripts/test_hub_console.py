@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import gzip
 import hashlib
 import io
 import json
@@ -20,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from bb_common import BB_DIR, ENVS_DIR, RESULTS_DIR, HUB_ROUTES, Client, Env, Recorder, PY  # noqa: E402
+from bb_common import BB_DIR, ENVS_DIR, RESULTS_DIR, HUB_ROUTES, Client, Env, Recorder, record_crash  # noqa: E402
 
 MODULE = "hub_console"
 REC = Recorder(MODULE)
@@ -78,6 +77,8 @@ def main() -> int:
         anon = C(env.base_url, MODULE, routes=HUB_ROUTES)
         run_all(env, admin, anon)
         stub = globals().get("_STUB")
+    except Exception as exc:  # noqa: BLE001 - 驱动脚本中途异常也要落一条失败用例，汇总照常出
+        record_crash(MODULE, exc)
     finally:
         if stub is not None:
             stub.shutdown()
@@ -647,6 +648,15 @@ def run_all(env: Env, admin: Client, anon: Client) -> None:
     case("报告制品文件丢失 → 410", saved is not None and s == 410, "410", f"{s} {b}", boundary=True)
 
     # ---------- 6. 维修 ----------
+    # 前置：登记/修改维修要求 defect_code 已在不良代码字典里（repairs.py:_require_dictionary_code，否则 422）。
+    # PUT /api/repair-codes 是全量保存：不在列表里且没被引用的编码（含 database.py 预置的 DEFAULT_REPAIR_CODES）
+    # 会被清掉；这里用小写「solder」顺带验证保存时统一转大写。与接入码前置同风格用裸断言。
+    s0, b0 = admin.get("/api/repair-codes")
+    s1, b1 = admin.put("/api/repair-codes", {"items": [{"code": "VOLT", "name": "电压异常", "category": "电气"},
+                                                       {"code": "solder", "name": "焊接不良"}]})
+    setup_codes = {c.get("code") for c in b1.get("items", [])} if isinstance(b1, dict) else set()
+    assert s0 == 200 and isinstance(b0, list), f"不良代码字典列表失败 {s0} {b0}"
+    assert s1 == 200 and {"VOLT", "SOLDER"} <= setup_codes, f"不良代码字典前置失败 {s1} {b1}"
     s, b = admin.post("/api/repairs", {"sn": "SN-A4", "report_no": "RPT-BB-005", "defect_code": "VOLT",
                                        "result": "PENDING", "minutes": 30, "phenomenon": "电压超限", "operator": "修理工"})
     repair_id = b.get("id") if isinstance(b, dict) else None
@@ -671,24 +681,29 @@ def run_all(env: Env, admin: Client, anon: Client) -> None:
     s, b = admin.post("/api/repairs", {"sn": "SN-X", "report_no": "RPT-NO-SUCH"})
     case("关联不存在的报告 404", s == 404, "404", f"{s} {b}", boundary=True)
     s, b = admin.post("/api/repairs", {"sn": "SN-X", "defect_code": "不存在的故障码!!"})
-    bug = None
-    if s == 201:
-        bug = {"summary": "维修登记接受字典外/非法格式的故障码（预期拒绝）",
-               "root_cause": "RepairPayload.defect_code 仅限长 64，创建/更新均未对照 repair_codes 字典或 _CODE_PATTERN 校验",
-               "location": "src/testsystem/hub/repairs.py:38 (defect_code 字段) / repairs.py:192 create_repair",
-               "reproduce": "POST /api/repairs {sn:'SN-X', defect_code:'不存在的故障码!!'} → 201",
-               "severity": "低", "suggestion": "登记时校验 defect_code 存在于字典（或至少符合编码格式），否则 422"}
-        admin.delete(f"/api/repairs/{b.get('id')}")
-    case("非法故障码登记应被拒绝", s == 422, "422", f"{s} {b}", boundary=True, bug=bug, severity="低")
+    s2, b2 = admin.put(f"/api/repairs/{repair_id}", {"defect_code": "NOPE"})
+    ok = (s == 422 and "不在字典里" in str(b) and s2 == 422 and "不在字典里" in str(b2))
+    case("字典外故障码登记/修改均 422（提示先维护字典）", ok, "422/422 提示不在字典里",
+         f"{s} {b} / {s2} {b2}", boundary=True)
     s0, b0 = admin.get("/api/repair-codes")
+    base_codes = {c.get("code"): c for c in b0} if isinstance(b0, list) else {}
     s1, b1 = admin.put("/api/repair-codes", {"items": [{"code": "VOLT", "name": "电压异常", "category": "电气"},
                                                        {"code": "solder", "name": "焊接不良"}]})
-    codes = {c["code"]: c for c in b1.get("items", [])} if isinstance(b1, dict) else {}
+    codes = {c.get("code"): c for c in b1.get("items", [])} if isinstance(b1, dict) else {}
     s2, b2 = admin.put("/api/repair-codes", {"items": [{"code": "SOLDER", "name": "焊接不良"}]})
     kept = b2.get("kept_in_use", []) if isinstance(b2, dict) else []
-    case("故障码字典：列表/小写转大写 / 在用编码保留", s0 == 200 and isinstance(b0, list)
-         and s1 == 200 and "SOLDER" in codes and s2 == 200 and "VOLT" in kept,
-         "200 列表；SOLDER 大写；VOLT kept_in_use", f"{s0}/{s1} {list(codes)} / {s2} kept={kept}")
+    removed = b2.get("removed", []) if isinstance(b2, dict) else []
+    s3, b3 = admin.get("/api/repair-codes")
+    still = {c.get("code"): c for c in b3} if isinstance(b3, list) else {}
+    ok = (s0 == 200 and base_codes.get("VOLT", {}).get("in_use") == 1
+          and base_codes.get("SOLDER", {}).get("in_use") == 0
+          and s1 == 200 and "SOLDER" in codes and codes.get("VOLT", {}).get("in_use") == 1
+          and s2 == 200 and "VOLT" in kept and removed == []
+          and s3 == 200 and "VOLT" in still and still.get("VOLT", {}).get("in_use") == 1)
+    case("故障码字典：列表带 in_use / 小写转大写 / 在用编码保留不删", ok,
+         "列表 VOLT in_use=1 SOLDER=0；SOLDER 大写；VOLT kept_in_use 且仍在列表 in_use=1",
+         f"{s0} in_use={base_codes.get('VOLT', {}).get('in_use')}/{base_codes.get('SOLDER', {}).get('in_use')} / "
+         f"{s1} {sorted(codes)} / {s2} kept={kept} removed={removed} / {s3} VOLT_in_use={still.get('VOLT', {}).get('in_use')}")
     s1, _ = admin.put("/api/repair-codes", {"items": [{"code": "A1", "name": "x"}, {"code": "a1", "name": "y"}]})
     s2, _ = admin.put("/api/repair-codes", {"items": [{"code": "A2", "name": " "}]})
     s3, _ = admin.put("/api/repair-codes", {"items": [{"code": "1ABC", "name": "x"}]})
@@ -816,7 +831,7 @@ def run_all(env: Env, admin: Client, anon: Client) -> None:
     # ---------- 9. 固件 ----------
     fw_content = bytes(range(256)) * 8  # 2KB
     fw_sha = hashlib.sha256(fw_content).hexdigest()
-    s, b = admin.post(f"/api/firmware/upload?name=bbfw.bin&version=1.0&product_model=BBM-100",
+    s, b = admin.post("/api/firmware/upload?name=bbfw.bin&version=1.0&product_model=BBM-100",
                       raw_body=fw_content, content_type="application/octet-stream")
     ok = s == 201 and b.get("firmware", {}).get("sha256") == fw_sha
     s2, b2 = admin.get("/api/firmware")
@@ -1031,7 +1046,7 @@ def run_all(env: Env, admin: Client, anon: Client) -> None:
     s2, b2 = admin.get("/api/hub/uplink")
     case("云端不可达（关闭端口）：test 422 + last_error",
          s1 == 422 and bool(b2.get("last_error")), "422 且 last_error 非空",
-         f"{s1} {b1} last_error={str(b2.get('last_error'))[:60]}", boundary=True)
+         f"{s1} {b1} 后台={str(last_err)[:60]} 手动={str(b2.get('last_error'))[:60]}", boundary=True)
     # 构造真实上报失败：假云端对 /api/v1/uplink/master 回 422
     stub = RejectMasterStub(8838)
     globals()["_STUB"] = stub

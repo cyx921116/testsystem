@@ -150,6 +150,10 @@ app.py  ──  ManualCarveraSession（src/testsystem/manual_session.py）
             ├── 指令执行：单条互斥（_cmd_lock）
             │     jog/move 立即拒绝并发（报「设备忙：…」422，不排队堆积）
             │     hold/resume_hold/abort/suspend/resume 最多等 3s 锁后执行
+            │     只读查询（READ_OPS：status/diagnose/config_get/version 等）最多等 30s 锁后执行，
+            │       等满才 422「设备忙：指令（…）仍在执行中，已等待 30 秒放弃本次 …」（2026-12-27 起；
+            │       此前与 jog 一样立即 422，机器配置页整页并发读取时满屏「设备忙」）
+            │     文件传输期间（_transferring）除急停外一律立即 422「设备正在传输文件，暂不受理 …」
             │     每条指令完成后触发后台立即补一轮 ?/diagnose，快照 50ms 内更新
             ├── SafetyManager 式预检（仅手动会话，不影响流程 execute）：
             │     jog/move 前检查 Alarm 状态、X/Y/Z 软限位（来自 /sd/config.txt），越界直接 422 拦截
@@ -182,7 +186,7 @@ CarveraProtocol（src/testsystem/protocols.py，保留流程所需的完整一�
 | `POST /api/manual/carvera/disconnect` | 停轮询线程、释放协议与资源占用 | 断开后再发 `/execute` 返回 409 |
 | `GET /api/manual/carvera/connection` | 连接参数摘要（兼容原契约） | 未连接返回 `{"connected": false}` |
 | `GET /api/manual/carvera/state` | **内存快照**（status/diag 缓存、`machine_config`、`device_info`、busy/current_op、heartbeat、轮询统计） | 不向机器发帧，前端每 500ms 拉取 |
-| `POST /api/manual/carvera/execute` | 执行结构化指令（经会话忙门禁、预检或急停直通） | 设备忙/预检拒绝返回 422，未连接/释放返回 409 |
+| `POST /api/manual/carvera/execute` | 执行结构化指令（经会话忙门禁、预检或急停直通） | 会改设备的指令设备忙时立即 422（不排队堆积）；只读查询（`READ_OPS`）等锁最多 30 秒；文件传输中一律立即 422；预检拒绝返回 422，未连接/释放返回 409 |
 | `POST /api/manual/carvera/polling` | 开关 `diagnose` 轮询 `{diagnose: bool}` | `?` 状态轮询保持开启 |
 | `POST /api/manual/carvera/refresh` | 立即执行一次状态/诊断轮询并回最新快照 | 顶栏「刷新」按钮 |
 | `POST /api/manual/carvera/frame` / `/comm-log` | 帧预览与通讯日志 | 保持原逻辑 |
@@ -202,6 +206,7 @@ CarveraProtocol（src/testsystem/protocols.py，保留流程所需的完整一�
 - **自动重连边界**：Makera Studio 30s 心跳超时后会主动断开并在 1s 后自动重连。当前手动会话如实上报 `heartbeat.ok=false` 并亮「心跳超时」徽标，不擅自断开用户正在排障的手动会话（TCP 断线重连底层 `CarveraProtocol` 原有机制仍保留）。
 - **`config.txt` 缓存与 `.VCal` 下载**：每次手动连接只下载一次 `/sd/config.txt`（A1S USB 实测约 0.5s），未做「MD5 相同取消下载用缓存」优化；相机视觉标定 `.VCal` 文件属于 CAM/视觉识别功能，手动页未自动下载。
 - **连续点动**：作为额外保留项（默认关闭），仍按进给速度分段下发 `move`（松手停止发新段，不主动发 0x18 急停）。Makera Studio 原生点动为步距式 `G91 G0`，建议日常使用步距模式。
+- **只读查询等锁而不是被拒**（2026-12-27）：`ManualCarveraSession.READ_OPS`（状态 / 诊断 / Config 读取 / 版本 / 机型 / SN / 时间 / 文件列表 / WiFi 与蓝牙扫描 / 发现 / 摄像头快照 / TF 卡检测，共 20 个只读操作）被另一条指令占着设备时等 `_cmd_lock` 最多 `READ_LOCK_TIMEOUT_S`（30 秒）再执行——设备诊断页的 2 秒轮询、机器配置页的整页读取不会再因为上一条指令（点动、回零、写入配置）还没回 ok 而满屏「设备忙」；会改设备的指令照旧立即 422 不排队，文件传输期间只读查询也立即 422。配套把机器配置页的整页读取改成逐条串行下发（`MachineConfigTab.vue`，此前 57 个 `config_get` 一次并发下发自己把自己挤成「设备忙」）。用例：`tests/test_debug_and_manual.py::test_manual_read_ops_wait_for_running_command_instead_of_rejecting`。
 
 ## 6. 验证记录
 

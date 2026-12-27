@@ -33,6 +33,7 @@ from .blufi import (
     BluFiError,
     provision_wifi,
 )
+from .compiler import resolve_finish_actions
 from .data_codec import CODEC_OVERRIDE_KEYS, DataCodecError, build_frame, parse_frame
 from .database import DEFAULT_FLASHER_CONFIG, Database
 from .flasher import (
@@ -1634,6 +1635,130 @@ class TestExecutor:
             except Exception:
                 log_exception()
 
+    #: 运行收尾（finish_actions）每条动作的时限，与测试项收尾清理一致
+    FINISH_ACTION_TIMEOUT_MS = 10000
+    #: 默认收尾动作在报告打印里的中文名（操作名 → 说明）
+    FINISH_ACTION_LABELS = {"spindle_off": "关主轴 M5", "laser_exit": "退出激光模式 M322", "ext_out_off": "关外部输出 M852"}
+
+    def _run_finish_actions(self, run_id: str, protocols: dict[str, BaseProtocol], *, hard: bool = False) -> None:
+        """流程级运行收尾：整场运行结束（通过 / 失败 / 终止 / 异常）后、关闭连接之前执行 finish_actions。
+
+        测试项自己的 cleanup_actions 漏写、被设备忙拦住或没生效时，这里再把该关的输出关掉——
+        流程没写 finish_actions 时，对含 Carvera 测试项的流程默认关主轴 / 退出激光模式 / 关外部输出
+        （``finish_actions: []`` 表示运行结束什么都不做）。动作按通讯项归到本次运行的连接上逐条执行：
+        每条单独限时、单独 try/except，执行前先过收尾屏障（操作员终止 / 调试中止时可升级急停），
+        异常绝不外抛。结果追加到最后一个执行过的测试项的打印里（报告可见）；没有测试项时只记日志。
+        只用本次运行已经建立的连接（见下）：没连上设备的通讯项不临时建连，对应动作记「未下发」。
+        """
+        notes: list[dict[str, Any]] = []
+        try:
+            run = self.db.one(
+                "SELECT sn, station, operator, product_model, script_snapshot_json FROM test_runs WHERE id = ?", (run_id,),
+            )
+            if run is None:
+                return
+            script = json.loads(run["script_snapshot_json"])
+            actions, default_comm = resolve_finish_actions(script)
+            actions = [action for action in actions if isinstance(action, dict) and action.get("disabled") is not True]
+            if not actions:
+                return
+            context: dict[str, Any] = {
+                **(script.get("variables") or {}),
+                "sn": run["sn"], "station": run["station"], "operator": run["operator"],
+                "run_id": run_id, "product_model": run["product_model"],
+            }
+            flashers: dict[str, Any] = {}
+            # （序号, 动作, 通讯项）：动作自带的 comm 优先，否则用流程里第一个 Carvera 测试项的通讯项
+            plan = [
+                (index, action, str(action.get("comm") or default_comm or "carvera"))
+                for index, action in enumerate(actions)
+            ]
+            managed: list[BaseProtocol] = []
+            unavailable: dict[str, str] = {}
+            for comm in dict.fromkeys(item[2] for item in plan):
+                # 只用本次运行已经建立的连接：运行里没用到这个通讯项（Carvera 测试项都被屏蔽 / 没轮到就终止）
+                # 或设备压根没连上时，没有东西需要收尾，不为收尾动作临时建连（设备不可达时白白等连接超时）
+                protocol = protocols.get(comm)
+                if protocol is None:
+                    unavailable[comm] = "本次运行没有用到该通讯项，未建立连接"
+                elif not getattr(protocol, "connected", True):
+                    unavailable[comm] = "设备未连接"
+                elif all(protocol is not item for item in managed):
+                    managed.append(protocol)
+            for protocol in managed:
+                try:
+                    protocol.begin_cleanup()
+                except Exception:
+                    log_exception()
+            try:
+                self._settle_devices(managed, notes, 1, hard=hard)
+                done: list[str] = []
+                for index, action, comm in plan:
+                    label = f"运行收尾第 {index + 1} 个动作未成功"
+                    if comm in unavailable:
+                        notes.append({"label": label, "value": f"未下发：{unavailable[comm]}", "attempt": 1})
+                        continue
+                    sub_step = {
+                        "id": f"finish_{index}", "name": "运行收尾", "protocol": "carvera", "comm": comm,
+                        "actions": [action], "timeout_ms": self.FINISH_ACTION_TIMEOUT_MS,
+                    }
+                    try:
+                        self._execute_actions(
+                            sub_step, context, protocols, flashers, None, "finish",
+                            prints=notes, attempt=1, timing={"paused_ms": 0},
+                            abort=None, cancel=None, debug_skip_first=True, ignore_controls=True,
+                        )
+                        done.append(self._finish_action_label(action))
+                    except BaseException as exc:  # noqa: BLE001 - 一条收尾动作失败不阻断其余收尾
+                        log_exception()
+                        notes.append({"label": label, "value": str(exc)[:160] or type(exc).__name__, "attempt": 1})
+                if done:
+                    notes.insert(0, {"label": "运行收尾", "value": "已执行：" + " / ".join(done), "attempt": 1})
+            finally:
+                for protocol in managed:
+                    try:
+                        protocol.end_cleanup()
+                    except Exception:
+                        log_exception()
+        except Exception:
+            log_exception()
+            return
+        if not notes:
+            return
+        try:
+            last = self.db.one(
+                "SELECT item_id, prints_json FROM test_items WHERE run_id = ? AND skipped = 0 AND status IN ('PASS', 'FAIL') "
+                "ORDER BY sequence DESC, id DESC LIMIT 1",
+                (run_id,),
+            )
+            if last is None:
+                return
+            try:
+                prints = json.loads(last["prints_json"] or "[]")
+            except (TypeError, ValueError):
+                prints = []
+            if not isinstance(prints, list):
+                prints = []
+            prints.extend(notes)
+            self.db.execute(
+                "UPDATE test_items SET prints_json = ? WHERE run_id = ? AND item_id = ?",
+                (json_dumps(prints), run_id, last["item_id"]),
+            )
+        except Exception:
+            log_exception()
+
+    @classmethod
+    def _finish_action_label(cls, action: dict[str, Any]) -> str:
+        """收尾动作在报告打印里的说明：默认三个操作有中文名，其余显示操作名 / 动作类型。"""
+        if action.get("type") == "execute":
+            operation = str(action.get("operation") or "")
+            return cls.FINISH_ACTION_LABELS.get(operation) or operation
+        return str(action.get("type") or "动作")
+
+    #: 收尾屏障（设备落定）等待上限：测试项失败/终止后、收尾清理之前，等设备把在执行的指令做完的时间；
+    #: 等满后发 abort，操作员终止时再升级急停（见 CarveraProtocol.settle_device）
+    SETTLE_TIMEOUT_MS = 30000
+
     def _run_cleanup_actions(
         self,
         step: dict[str, Any],
@@ -1643,15 +1768,21 @@ class TestExecutor:
         item_path: str,
         item_prints: list[dict[str, Any]],
         attempt: int,
+        *,
+        settle: bool = False,
+        run_id: str | None = None,
     ) -> None:
         """测试项收尾清理：每次尝试结束（通过/失败/重测/终止/调试中止/超时）都在 finally 里调用。
 
+        - settle=True（本次尝试没通过）时先过收尾屏障：超时放弃等待 ≠ 设备执行完了，上一条指令
+          可能还在设备上跑，这时收尾动作会被拦住不发或得不到应答——先等它做完（或停下）再清理；
+          本次运行是操作员终止/调试中止时（run_id）屏障可以升级到急停；
         - 清理期间包 begin_cleanup/end_cleanup：忽略中止标记，即使中止中或连续点停止也照常下发关灯/停补发；
           只保护本分支协议缓存（protocols）里的连接，绝不碰并行兄弟分支的连接（否则兄弟分支的中止/取消会被吞掉）；
         - 每条动作单独限时（≤10s）并单独 try/except，前一条失败不连坐跳过后续清理动作，异常绝不外抛。
         """
         cleanup = [a for a in (step.get("cleanup_actions") or []) if isinstance(a, dict)]
-        if not cleanup:
+        if not cleanup and not settle:
             return
         managed: list[BaseProtocol] = []
         seen_ids: set[int] = set()
@@ -1665,6 +1796,10 @@ class TestExecutor:
             except Exception:
                 log_exception()
         try:
+            if settle:
+                self._settle_devices(managed, item_prints, attempt, hard=bool(run_id) and self._run_aborting(str(run_id)))
+            if not cleanup:
+                return
             for index, action in enumerate(cleanup):
                 if action.get("disabled") is True:
                     continue
@@ -1688,6 +1823,55 @@ class TestExecutor:
                     proto.end_cleanup()
                 except Exception:
                     log_exception()
+
+    def _run_aborting(self, run_id: str) -> bool:
+        """本次运行是否已被操作员终止 / 调试中止（粘性标记）：收尾屏障据此决定能否升级到急停。"""
+        session = self.debug_sessions.get(run_id)
+        return run_id in self.aborted_runs or (session is not None and bool(session.aborted))
+
+    def _settle_devices(
+        self,
+        managed: list[BaseProtocol],
+        item_prints: list[dict[str, Any]],
+        attempt: int,
+        *,
+        hard: bool = False,
+    ) -> None:
+        """收尾屏障：让本次收尾要用的设备连接先把在执行的指令做完（或在终止时停下），再把情况记进打印。
+
+        只有 Carvera 这类“固件串行处理指令”的协议有 settle_device；其它协议跳过。单条连接
+        出错只记日志，绝不阻断收尾。设备本来就空闲时只有一次状态探测、不留打印。
+        """
+        for proto in managed:
+            settle = getattr(proto, "settle_device", None)
+            if settle is None:
+                continue
+            try:
+                outcome = settle(self.SETTLE_TIMEOUT_MS, hard=hard)
+            except (CommandInterrupted, Exception):  # noqa: BLE001 - 屏障绝不阻断收尾
+                log_exception()
+                continue
+            note = self._settle_note(outcome if isinstance(outcome, dict) else {})
+            if note:
+                item_prints.append({"label": "设备落定", "value": note, "attempt": attempt})
+
+    @staticmethod
+    def _settle_note(outcome: dict[str, Any]) -> str:
+        """把收尾屏障的结果写成一句给报告看的话；设备本来空闲（没等、没升级）时返回空串不留痕。"""
+        waited_s = max(0, int(outcome.get("waited_ms") or 0)) / 1000
+        escalated = str(outcome.get("escalated") or "")
+        state = str(outcome.get("state") or "未知")
+        pending = str(outcome.get("pending") or "")
+        what = f"{pending}（状态 {state}）" if pending else f"指令（状态 {state}）"
+        if escalated == "estop":
+            return f"等待 {waited_s:.1f} 秒设备仍未停下（{what}），已下发急停：设备进入 Alarm，下次测试前先解锁、回零"
+        if escalated == "abort":
+            return f"等待 {waited_s:.1f} 秒设备仍在执行 {what}，已发 abort 未停下；本次收尾动作可能被设备忽略"
+        if not outcome.get("settled"):
+            return ""
+        if waited_s < 0.4:
+            return ""
+        return f"设备仍在执行 {what}，等待 {waited_s:.1f} 秒后已停下，再执行收尾"
 
     def _comm_config(self, name: str) -> tuple[str, dict[str, Any]]:
         """读通讯项的协议类型与配置字典（不创建连接）：摄像头画面据此判断是不是仿真、取已填的设备 IP。"""
@@ -2378,7 +2562,15 @@ class TestExecutor:
                             requested_ms = None
                         if requested_ms is not None and requested_ms > remaining_ms:
                             params = {**params, "timeout_ms": max(1, int(remaining_ms))}
-                last_value = _io_call(lambda: protocol.execute(str(action["operation"]), params))
+                operation = str(action["operation"])
+                # 测试项的库内标识要用 item_path：新一代（v2）流程的测试项按节点路径（root/xxx）落库，
+                # v1 才是步骤 id——拿步骤 id 去写，v2 下一行都匹配不上，进度落不到正在执行的测试项上
+                reporter = self._device_progress_reporter(protocol, operation, run_id, item_path or step.get("id"))
+                try:
+                    last_value = _io_call(lambda: protocol.execute(operation, params))
+                finally:
+                    if reporter is not None:
+                        protocol.set_progress_reporter(None)
                 context["last_response"] = last_value
                 if action.get("save_as"):
                     context[action["save_as"]] = last_value
@@ -2427,6 +2619,34 @@ class TestExecutor:
                 (f"烧录 {percent}%：{message}", run_id, item_id),
             )
 
+        return report
+
+    #: 会主动上报进度的设备操作 → 测试项 message 的前缀（标签里不能有空格，前端按「<标签> <百分比>%：」切分）。
+    #: 与烧录的「烧录 45%：…」同形，生产页按这个格式给正在执行的测试项画进度条
+    PROGRESS_OPERATION_LABELS = {
+        "firmware_upgrade": "机器升级",
+        "upload_tfcard_bundle": "TF卡整包上传",
+        "upload_file": "SD卡文件上传",
+    }
+
+    def _device_progress_reporter(self, protocol: Any, operation: str, run_id: str, item_id: Any) -> Any:
+        """给会报进度的设备操作（机器固件升级、SD 卡文件上传）生成进度回调：写进测试项 message。
+
+        与烧录回调同一个通道（前端轮询测试项 message）。操作不上报进度、协议没有进度通道、
+        或不在整场运行里（没有 run_id）时返回 None，调用方就不必摘回调。
+        """
+        label = self.PROGRESS_OPERATION_LABELS.get(operation)
+        set_reporter = getattr(protocol, "set_progress_reporter", None)
+        if not label or set_reporter is None or not run_id:
+            return None
+
+        def report(percent: int, message: str) -> None:
+            self.db.execute(
+                "UPDATE test_items SET message = ? WHERE run_id = ? AND item_id = ?",
+                (f"{label} {percent}%：{message}", run_id, item_id),
+            )
+
+        set_reporter(report)
         return report
 
     def _run_safely(self, run_id: str) -> None:
@@ -2505,6 +2725,8 @@ class TestExecutor:
             )
         finally:
             session = self.debug_sessions.pop(run_id, None)
+            # 本次运行是否被操作员终止 / 调试中止：要在清终止标记之前取（收尾屏障据此决定能否升级急停）
+            operator_stopped = run_id in self.aborted_runs or (session is not None and bool(session.aborted))
             if session is not None:
                 # 调试结束：保留最终的变量快照与打印输出，弹窗在运行结束后仍可查看
                 self._remember_debug(run_id, session)
@@ -2513,6 +2735,8 @@ class TestExecutor:
             # 关闭本次运行打开的所有硬件连接（正常/异常路径都要释放），并摘除协议登记
             with self._run_protocols_lock:
                 self._run_protocols.pop(run_id, None)
+            # 流程级运行收尾（finish_actions）：关连接之前把该关的输出关掉；操作员终止 / 调试中止时收尾屏障可升级急停
+            self._run_finish_actions(run_id, protocols, hard=operator_stopped)
             for protocol in protocols.values():
                 try:
                     protocol.close()
@@ -2692,6 +2916,8 @@ class TestExecutor:
                 attempts = attempt
                 # 每次尝试重新开始记录结果：上一次尝试的实测值/断言明细不能残留到本次失败里
                 actual, expected, assertions = None, None, []
+                # 本次尝试的动作是否全部执行完（通过）：没通过时收尾清理前要先过收尾屏障
+                attempt_ok = False
                 try:
                     try:
                         actual, expected, assertions = self._execute_actions(
@@ -2699,12 +2925,17 @@ class TestExecutor:
                             prints=item_prints, attempt=attempt, timing=timing, abort=abort_guard,
                             debug_skip_first=entered and attempt == 1,
                         )
+                        attempt_ok = True
                         final_status = "PASS"
                         final_message = "测试通过"
                         break
                     finally:
-                        # 收尾清理在每次尝试的 finally 里执行：通过/失败/重测/终止/超时都会先清理再离开或进入 except
-                        self._run_cleanup_actions(step, context, protocols, flashers, step["id"], item_prints, attempt)
+                        # 收尾清理在每次尝试的 finally 里执行：通过/失败/重测/终止/超时都会先清理再离开或进入 except；
+                        # 没通过的尝试先等设备把在执行的指令做完（操作员终止时等不到可升级急停）再清理
+                        self._run_cleanup_actions(
+                            step, context, protocols, flashers, step["id"], item_prints, attempt,
+                            settle=not attempt_ok, run_id=run_id,
+                        )
                 except OperatorRetry:
                     # 操作员在弹窗点了「重新测试此测试项」：当前尝试按失败收场，整项从头重跑。
                     # 不占自动重试预算（由人判断何时成功），重测次数随 attempts 落库可追溯
@@ -2927,13 +3158,15 @@ class TestExecutor:
                     (status, finished_at, run_id),
                 )
                 # 主数据服务端：调试运行不带报告，但运行、测试项与控制事件照样上传（统计调试次数与耗时）；
-                # 同样不写 SN 谱系，和这里“不更新产品最近测试时间”是同一条规矩
-                try:
-                    from .hubsync import ingest as hub_ingest
+                # 同样不写 SN 谱系，和这里“不更新产品最近测试时间”是同一条规矩。
+                # 终端「调试模式」开着时不入队：调试数据不出本机，切回正式模式也不会补传
+                if not bool(self.db.setting("debug_mode", False)):
+                    try:
+                        from .hubsync import ingest as hub_ingest
 
-                    hub_ingest.enqueue_run(connection, self.db.path.parent, run_id)
-                except Exception:  # noqa: BLE001 - 同步失败不能回滚运行
-                    log_exception()
+                        hub_ingest.enqueue_run(connection, self.db.path.parent, run_id)
+                    except Exception:  # noqa: BLE001 - 同步失败不能回滚运行
+                        log_exception()
                 return ""
             report = {
                 "schema_version": "1.0",
@@ -3023,19 +3256,21 @@ class TestExecutor:
             )
             # 主数据服务端：报告落库的同一事务里把运行包排进 outbox。
             # 打包/磁盘异常不能影响报告本身，因此单独兜底；未入队的运行可以用“补传历史”补上。
-            try:
-                from .hubsync import ingest as hub_ingest
+            # 终端「调试模式」开着时不入队：这台终端上的调试数据不出本机，切回正式模式也不会补传
+            if not bool(self.db.setting("debug_mode", False)):
+                try:
+                    from .hubsync import ingest as hub_ingest
 
-                hub_ingest.enqueue_run(
-                    connection,
-                    self.db.path.parent,
-                    run_id,
-                    report_no=report_no,
-                    report_status=status,
-                    summary=summary,
-                    report_json=report,
-                    mes_status="PENDING",
-                )
-            except Exception:  # noqa: BLE001 - 同步失败不能回滚报告
-                log_exception()
+                    hub_ingest.enqueue_run(
+                        connection,
+                        self.db.path.parent,
+                        run_id,
+                        report_no=report_no,
+                        report_status=status,
+                        summary=summary,
+                        report_json=report,
+                        mes_status="PENDING",
+                    )
+                except Exception:  # noqa: BLE001 - 同步失败不能回滚报告
+                    log_exception()
             return report_id

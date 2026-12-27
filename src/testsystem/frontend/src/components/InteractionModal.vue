@@ -17,6 +17,7 @@ import AppModal from "./AppModal.vue";
 import DeviceDiagnosticsPanel from "./DeviceDiagnosticsPanel.vue";
 import { ApiError, api } from "../lib/api";
 import { resolveInputMode } from "../lib/inputMode";
+import { formatPromptSegments } from "../lib/promptFormat";
 import { playAttention } from "../lib/sound";
 import type { RunInteraction, TestRun } from "../lib/types";
 import { confirmDialog } from "../stores/confirm";
@@ -35,6 +36,8 @@ const interaction = computed<RunInteraction | null>(() => {
 /** 排在后面还没处理的弹窗数（弹窗上提示一句，免得员工以为确认完就该结束了） */
 const queuedCount = computed(() => Math.max(0, (props.run?.interactions || [])
   .filter((item) => item.kind !== "camera_view").length - 1));
+const messageSegments = computed(() => formatPromptSegments(interaction.value?.message));
+const detailSegments = computed(() => formatPromptSegments(interaction.value?.detail));
 /** 弹窗是否展示设备诊断区：必须同时有诊断快照且测试项勾选了诊断参数；未勾选不显示（也不按“全部”兜底） */
 const diagnosticsParams = computed(() => (interaction.value?.diagnostics_params || [])
   .filter((key): key is string => typeof key === "string" && key.length > 0));
@@ -212,10 +215,14 @@ async function submit(
       测试项：{{ itemName }}<template v-if="queuedCount"> · 另有 {{ queuedCount }} 个弹窗待处理</template>
     </p>
     <!-- tabindex=-1：确认弹窗的焦点落在这里，键盘焦点不出弹窗，回车也不会误触确认 -->
-    <p ref="messageEl" class="interaction-message" tabindex="-1">{{ interaction?.message }}</p>
+    <p ref="messageEl" class="interaction-message" tabindex="-1">
+      <span v-for="(seg, i) in messageSegments" :key="i" :style="seg.style">{{ seg.text }}</span>
+    </p>
     <details v-if="interaction?.detail" :key="interaction.id" class="interaction-detail">
       <summary>查看详细说明</summary>
-      <p class="interaction-detail-body">{{ interaction.detail }}</p>
+      <p class="interaction-detail-body">
+        <span v-for="(seg, i) in detailSegments" :key="i" :style="seg.style">{{ seg.text }}</span>
+      </p>
     </details>
     <DeviceDiagnosticsPanel
       v-if="showDiagnostics && interaction?.diagnostics"

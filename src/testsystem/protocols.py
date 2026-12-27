@@ -81,7 +81,7 @@ from .carvera import (
 from .config import data_dir
 from .data_codec import CODEC_OVERRIDE_KEYS, decode_payload, encode_payload
 from .flasher import jlink_interface
-from .hostwifi import HostAp, HostWifiError, find_network, strongest
+from .hostwifi import HostAp, HostWifiError, connect_hotspot, find_network, strongest
 from .protocol_definitions import PROTOCOL_DEFINITIONS
 from .serial_ports import describe_serial_error, resolve_carvera_port
 from .utils import resolve_path
@@ -341,6 +341,22 @@ class BaseProtocol:
         """保存连接配置；connected 标记当前是否已建立连接。"""
         self.config = config
         self.connected = False
+        #: 长操作（文件传输、固件升级）的进度回调 ``(percent, message)``；默认不挂，由执行器 / 手动会话按需设置
+        self._progress_reporter: Callable[[int, str], None] | None = None
+
+    def set_progress_reporter(self, reporter: Callable[[int, str], None] | None) -> None:
+        """挂上长操作的进度回调（传 None 摘掉）：percent 为 0~100，message 为阶段说明（如「已发送 12/80 帧」）。"""
+        self._progress_reporter = reporter
+
+    def report_progress(self, percent: int, message: str) -> None:
+        """上报一次进度：没挂回调时什么都不做；回调自己出错也不会打断正在进行的设备操作。"""
+        reporter = self._progress_reporter
+        if reporter is None:
+            return
+        try:
+            reporter(max(0, min(100, int(percent))), message)
+        except Exception:  # noqa: BLE001 - 进度只是给人看的，不能反过来打断设备操作
+            pass
 
     def interrupt(self, send_abort: bool = True) -> None:
         """可选中止钩子：打断本连接的在途等待并按需下发设备停机；默认无操作。"""
@@ -1382,6 +1398,14 @@ class CarveraProtocol(BaseProtocol):
 
     #: 发出 upload 后稍等再发首帧：设备要先把指令派发给 Player 并切入传输态，早到的 0xB1 会被丢弃
     TRANSFER_START_DELAY_S = 0.05
+
+    #: 上传收尾等「Info: upload success」的预算：基础时长 + 每 MB 追加，封顶（秒）。
+    #: 固件是先回 0xB4、再 fclose 落盘、最后才打印这一行（Player.cpp upload_success）——0xB4 只说明
+    #: 数据帧收齐，此时紧接着 ls 目录里还没有这个文件（大文件刷 FAT/目录项要几百毫秒）。
+    TRANSFER_FINALIZE_BASE_S = 1.0
+    TRANSFER_FINALIZE_PER_MB_S = 0.5
+    TRANSFER_FINALIZE_MAX_S = 10.0
+    UPLOAD_SUCCESS_RE = re.compile(r"upload\s+success", re.IGNORECASE)
 
     #: 文件传输单帧最大重试次数
     TRANSFER_MAX_RETRIES = 10
@@ -3073,6 +3097,113 @@ class CarveraProtocol(BaseProtocol):
             return "设备处于 Alarm/HALT 状态：多数指令被固件忽略，先 $X 解锁（未回零时再 $H）"
         return ""
 
+    #: 收尾屏障（settle_device）：两次状态探测的间隔；发 abort 后留给它生效的时间；急停后等设备进 Alarm 的上限
+    SETTLE_POLL_S = 0.1
+    SETTLE_ABORT_GRACE_S = 3.0
+    SETTLE_ESTOP_WAIT_S = 2.0
+    #: 这些状态说明固件此刻不受理新指令（与有没有未应答的指令无关）：归零由串口线程内联执行，
+    #: 换刀脚本在后台逐步执行——收尾动作发过去要么没有应答，要么插进脚本中间
+    SETTLE_ALWAYS_BLOCKING = frozenset({"HOME", "TOOL"})
+
+    def settle_device(self, timeout_ms: int, *, hard: bool = False) -> dict[str, Any]:
+        """收尾屏障：等设备把在执行的指令做完（或把它停下），之后的收尾动作才会被固件受理。
+
+        超时放弃等待 ≠ 设备执行完了——超时的指令还在设备上跑，这时下发的收尾动作要么被
+        ``_settle_unacked`` 拦住不发，要么躺在固件接收缓冲里迟迟没有应答。所以测试项的收尾清理、
+        整场运行的收尾动作之前先来这里等一等：
+
+        - 只在“固件确实不受理新指令”时等：归零（HOME）/ 换刀脚本（TOOL）进行中，或上一条指令
+          还没回 ok（``_unacked_command`` 非空）且状态仍忙。主轴旋转、规划器排空、SD 播放期间的
+          Run 控制台是空闲的，指令照常受理，不等；
+        - 等满 ``timeout_ms`` 仍忙：发 abort（加工中内联应答、停 SD 播放；对归零、夹刀这类内联
+          指令没有作用但无害）再留一小会儿；
+        - 仍不停：``hard=True``（操作员终止 / 调试中止）时下发实时急停 0x18 让设备进 Alarm；
+          否则放弃等待交回收尾动作，由调用方把情况记进报告。
+
+        返回 ``{"state", "pending", "waited_ms", "escalated", "settled"}``。本方法不抛错：
+        状态探测失败按 ``settled=False`` 返回，绝不阻断收尾。
+        """
+        started = time.monotonic()
+        try:
+            return self._settle_loop(timeout_ms, hard=hard, started=started)
+        except (CommandInterrupted, Exception) as exc:  # noqa: BLE001 - 收尾路径绝不外抛：等待被打断等情况按未落定返回
+            log_comm("EVT", f"收尾屏障：等待被打断（{exc}）")
+            return {
+                "state": "", "pending": self._unacked_command, "waited_ms": int((time.monotonic() - started) * 1000),
+                "escalated": "", "settled": False,
+            }
+
+    def _settle_loop(self, timeout_ms: int, *, hard: bool, started: float) -> dict[str, Any]:
+        outcome = {"state": "", "pending": "", "waited_ms": 0, "escalated": "", "settled": True}
+        deadline = started + max(0, int(timeout_ms)) / 1000
+        escalated = ""
+        while True:
+            status = self._settle_probe()
+            if status is None:
+                outcome.update(waited_ms=int((time.monotonic() - started) * 1000), escalated=escalated, settled=False)
+                return outcome
+            state = str(status.get("state", "")).strip()
+            upper = state.upper()
+            pending = self._unacked_command
+            outcome.update(state=state, pending=pending)
+            if upper == "ALARM" or not self._settle_blocking(upper, pending):
+                break
+            if time.monotonic() < deadline:
+                self._sleep(self.SETTLE_POLL_S)
+                continue
+            if not escalated:
+                log_comm("EVT", f"收尾屏障：等待 {int(timeout_ms) / 1000:.0f} 秒设备仍在执行 {pending or '指令'}（状态 {state}），下发 abort")
+                escalated = "abort"
+                self._settle_abort()
+                deadline = time.monotonic() + self.SETTLE_ABORT_GRACE_S
+                continue
+            if not hard:
+                outcome["settled"] = False
+                break
+            log_comm("EVT", f"收尾屏障：操作员终止后设备仍未停下（{pending or '指令'}，状态 {state}），下发实时急停 0x18")
+            escalated = "estop"
+            self._settle_estop()
+            deadline = time.monotonic() + self.SETTLE_ESTOP_WAIT_S
+            while time.monotonic() < deadline:
+                self._sleep(self.SETTLE_POLL_S)
+                status = self._settle_probe()
+                if status is None or str(status.get("state", "")).strip().upper() == "ALARM":
+                    if status is not None:
+                        outcome["state"] = str(status.get("state", "")).strip()
+                    break
+            break
+        outcome.update(waited_ms=int((time.monotonic() - started) * 1000), escalated=escalated)
+        return outcome
+
+    def _settle_blocking(self, upper_state: str, pending: str) -> bool:
+        """设备此刻是否不受理新指令：归零 / 换刀脚本进行中，或有指令没回 ok 且状态仍忙。"""
+        if upper_state in self.SETTLE_ALWAYS_BLOCKING:
+            return True
+        return bool(pending) and upper_state in self.BUSY_STATES
+
+    def _settle_probe(self) -> dict[str, Any] | None:
+        """收尾屏障的状态探测：走常规请求路径，顺带把上一条指令迟到的 ok 收掉（清未应答标记）。"""
+        try:
+            status = self.request(CMD_STATUS, timeout_ms=self.BUSY_PROBE_TIMEOUT_MS)
+        except (CommandInterrupted, Exception) as exc:  # noqa: BLE001 - 收尾路径不抛错：探测失败交给后续收尾动作自己报原因
+            log_comm("EVT", f"收尾屏障：状态探测失败（{exc}）")
+            return None
+        return status if isinstance(status, dict) else None
+
+    def _settle_abort(self) -> None:
+        """收尾屏障的软停：发 abort 停 SD 播放；内联指令执行期间固件不应答，超时忽略。"""
+        try:
+            self.request("abort", timeout_ms=3000)
+        except (CommandInterrupted, Exception) as exc:  # noqa: BLE001 - abort 没得到应答不算失败，后面还有急停升级
+            log_comm("EVT", f"收尾屏障：abort 未得到应答（忽略）：{exc}")
+
+    def _settle_estop(self) -> None:
+        """收尾屏障的硬停：实时急停 0x18 不持 _io_lock 直写，固件在接收层立即置 halt_flag。"""
+        try:
+            self.send_realtime(CMD_ESTOP)
+        except (CommandInterrupted, Exception) as exc:  # noqa: BLE001 - 急停下发失败只记日志，本地收尾照常进行
+            log_comm("ERR", f"收尾屏障：实时急停下发失败（忽略，本地收尾照常进行）：{exc}")
+
     def send(self, data: Any, encoding: str | None = None, options: dict[str, Any] | None = None) -> None:
         """仅发送不等响应（急停、G 代码流等场景）；options 仅为统一签名，不使用。"""
         with self._io_guard():
@@ -3237,6 +3368,8 @@ class CarveraProtocol(BaseProtocol):
             return self._ble_scan(params)  # 纯电脑侧蓝牙扫描，不依赖串口/USB 已连上（重启期间也能扫）
         if operation == "camera_snapshot":
             return self._camera_snapshot(params)  # 纯电脑侧走 WiFi 摄像头流抓图保存，不占用串口/指令通道
+        if operation == "host_wifi_connect":
+            return self._host_wifi_connect(params)  # 纯电脑侧连机器热点（写 profile + netsh），不依赖设备链路
         self.connect()
         if operation == "signal_check":
             return self._signal_check(params)
@@ -3520,6 +3653,8 @@ class CarveraProtocol(BaseProtocol):
         if operation == "upload_tfcard_bundle":
             self._require_not_halted(timeout, "TF 卡整包上传（upload）", self.SILENT_HINTS["upload"])
             return self._upload_tfcard_bundle(params, timeout)
+        if operation == "tfcard_check":
+            return self._tfcard_check(params)
         if operation == "discover":
             return self._discover(params)
         if operation == "probe_address":
@@ -4126,6 +4261,11 @@ class CarveraProtocol(BaseProtocol):
             raise ProtocolError(f"设备返回错误：{frame.text or '未知原因'}")
         if frame.type == PTYPE_FILE_CAN:
             notes: list[str] = []
+            # 真机 0.0.14 的 0xB5 帧负载本身就是错误文本（如 Error: failed to open file [/sd/x]!），
+            # 0.0.13/旧固件另有随后的 0x90 行；"ok" 是仿真的占位负载不算原因
+            cancel_text = frame.text.replace("\x00", "").strip()
+            if cancel_text and cancel_text.lower() != "ok":
+                notes.append(cancel_text)
             self._read_tail(notes, self.TAIL_READ_S)  # 固件在取消帧之后才打印原因
             self._settle_after_abort()
             self._transfer_closed = True  # 设备已自行退出传输态，不必再发取消帧
@@ -4302,6 +4442,80 @@ class CarveraProtocol(BaseProtocol):
             "md5_ok": md5_ok,
         }
 
+    #: 传输循环里进度上报的最小间隔（秒）：帧很多时不逐帧回调；0% 与 100% 不受限制
+    PROGRESS_MIN_INTERVAL_S = 0.4
+
+    def _transfer_progress(self, label: str) -> Callable[[int, int], None]:
+        """生成传输循环用的进度上报函数 ``report(done, total)``：换算成百分比、限频后交给 report_progress。"""
+        last = {"percent": -1, "at": 0.0}
+
+        def report(done: int, total: int) -> None:
+            percent = min(100, int(done * 100 / max(int(total), 1)))
+            now = time.monotonic()
+            if percent == last["percent"] or (percent not in (0, 100) and now - last["at"] < self.PROGRESS_MIN_INTERVAL_S):
+                return
+            last["percent"], last["at"] = percent, now
+            self.report_progress(percent, f"{label}：{done}/{total} 帧")
+
+        return report
+
+    @contextmanager
+    def _remap_progress(self, mapper: Callable[[int, str], tuple[int, str]]) -> Iterator[None]:
+        """内层操作报的 0~100 进度经 mapper 换算后转交给外层回调（整包上传、固件升级这类多段操作用）。
+
+        mapper 返回（换算后的百分比，阶段说明）；限频规则与单文件传输一致，但换算后百分比变了就一定报。
+        """
+        outer = self._progress_reporter
+        if outer is not None:
+            last = {"percent": -1, "at": 0.0}
+
+            def relay(percent: int, message: str) -> None:
+                mapped_percent, mapped_message = mapper(percent, message)
+                now = time.monotonic()
+                if mapped_percent == last["percent"] or (
+                    mapped_percent not in (0, 100) and now - last["at"] < self.PROGRESS_MIN_INTERVAL_S
+                ):
+                    return
+                last["percent"], last["at"] = mapped_percent, now
+                try:
+                    outer(mapped_percent, mapped_message)
+                except Exception:  # noqa: BLE001 - 同 report_progress：展示失败不打断设备操作
+                    pass
+
+            self._progress_reporter = relay
+        try:
+            yield
+        finally:
+            self._progress_reporter = outer
+
+    def _tfcard_check(self, params: dict[str, Any]) -> dict[str, Any]:
+        """TF 卡快速检测：对目标目录发 ls，验证卡已挂载可读（已格式化的空卡 ls 返回空目录也算通过）。
+
+        未插卡/未格式化 FAT32/卡损坏时设备对 ls 会 0x85 报错或不应答，这里归一成 ok=False + 原因，
+        不抛异常（供流程断言 ok 并把 reason 展示给产线）。典型用法：固件升级后、TF 整包上传前先排
+        一项，把「卡没挂上」与「上传/升级失败」区分开（固件侧 format_if_mount_failed=0，裸卡永不
+        自动挂载，只能人工格式化，见 docs/A1S_TFCARD_UPGRADE.md §5）。
+        """
+        path = str(params.get("path") or "/sd").strip() or "/sd"
+        if not path.startswith("/") or path == "/" or ".." in path.split("/"):
+            raise ProtocolError(f"TF 卡检测目录非法：{path!r}（应为 /sd 之类的 SD 绝对路径）")
+        label = str(params.get("label") or "TF 卡检测").strip()
+        timeout_ms = max(2000, min(int(params.get("timeout_ms", 8000) or 8000), 120000))
+        try:
+            res = self.request(f"ls {self._path_arg(path)}", timeout_ms=timeout_ms)
+        except ProtocolError as exc:
+            text = str(exc)
+            hint = "请确认卡已插入并格式化为 FAT32（固件不会自动格式化），或检查设备连接"
+            if text.startswith(self.TIMEOUT_MESSAGE):
+                reason = f"{label}：设备未应答 ls {path}（卡未挂载、未插卡或连接异常）——{hint}"
+            else:
+                reason = f"{label}：设备拒绝读取 {path}（{text}）——{hint}"
+            return {"ok": False, "mounted": False, "path": path, "reason": reason, "summary": reason}
+        entries = res if isinstance(res, list) else ([] if res == "OK" else [str(res)])
+        reason = f"{label}：卡已挂载，{path} 可读（{len(entries)} 项）"
+        return {"ok": True, "mounted": True, "path": path, "entries": len(entries),
+                "reason": reason, "summary": reason}
+
     def _upload_tfcard_bundle(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
         """把本地 TF 卡内容 zip 整包解压并覆盖上传到 SD 卡（默认 /sd），卡上已有同名文件直接替换。
 
@@ -4379,6 +4593,11 @@ class CarveraProtocol(BaseProtocol):
 
             budget_ms = int(params.get("timeout_ms") or max(timeout_ms, 1500000))
             per_ms = int(params.get("per_file_timeout_ms") or 180000)
+            # 建目录前先快速确认卡已挂载可读：未插卡/未格式化时 mkdir 与上传只会以含糊的设备报错收场，
+            # 这里直接给「卡没挂上」的明确失败原因（流程里已单独排 tfcard_check 时这一步几乎零开销）
+            probe = self._tfcard_check({"path": remote_root, "label": "TF 卡整包上传前检测", "timeout_ms": 8000})
+            if not probe.get("ok"):
+                raise ProtocolError(f"TF 卡整包上传中止：{probe.get('reason')}")
             deadline = time.monotonic() + budget_ms / 1000.0
             for d in sorted(dirs, key=lambda s: (s.count("/"), s)):
                 remaining_ms = int((deadline - time.monotonic()) * 1000)
@@ -4396,6 +4615,17 @@ class CarveraProtocol(BaseProtocol):
             log_comm("EVT", f"开始 TF 卡整包覆盖上传 {bundle_path} → {remote_root}（{len(files)} 个文件，共 {total_bytes} 字节）")
             uploaded = 0
             uploaded_bytes = 0
+            # 整体进度按字节算：progress_state 记着「当前文件之前已完成多少字节、当前文件多大、显示用标签」，
+            # 由 bundle_progress 把单文件的 0~100 换算成整包的百分比
+            progress_state = {"before": 0, "size": 0, "label": ""}
+
+            def bundle_progress(percent: int, message: str) -> tuple[int, str]:
+                done_bytes = progress_state["before"] + int(progress_state["size"] * percent / 100)
+                # 最后一个文件也要核对了字节数才算完，这里最多报到 99
+                overall = min(99, int(done_bytes * 100 / max(total_bytes, 1)))
+                return overall, f"{progress_state['label']}：{message}"
+
+            self.report_progress(0, f"共 {len(files)} 个文件、{total_bytes} 字节，开始上传")
             tmp_dir = tempfile.TemporaryDirectory(prefix="tfcard-up-")
             try:
                 for rel, expected_size in sorted(files):
@@ -4407,16 +4637,20 @@ class CarveraProtocol(BaseProtocol):
                     target = f"{remote_root}/{rel}"
                     tmp_path = Path(tmp_dir.name) / f"{uploaded}.bin"
                     tmp_path.write_bytes(zf.read(rel))
+                    progress_state.update(
+                        before=uploaded_bytes, size=expected_size, label=f"（{uploaded + 1}/{len(files)}）{rel}"
+                    )
                     try:
-                        res = self._upload_file(
-                            {
-                                "local_path": str(tmp_path),
-                                "path": target,
-                                "skip_same": False,
-                                "timeout_ms": per_ms,
-                            },
-                            max(30000, min(per_ms, remaining_ms)),
-                        )
+                        with self._remap_progress(bundle_progress):
+                            res = self._upload_file(
+                                {
+                                    "local_path": str(tmp_path),
+                                    "path": target,
+                                    "skip_same": False,
+                                    "timeout_ms": per_ms,
+                                },
+                                max(30000, min(per_ms, remaining_ms)),
+                            )
                     except ProtocolError as exc:
                         raise ProtocolError(f"TF 卡文件上传失败（{rel} → {target}）：{exc}") from exc
                     finally:
@@ -4432,6 +4666,7 @@ class CarveraProtocol(BaseProtocol):
                 tmp_dir.cleanup()
 
         log_comm("EVT", f"TF 卡整包覆盖上传完成 {uploaded}/{len(files)} 个文件到 {remote_root}（{uploaded_bytes} 字节）")
+        self.report_progress(100, f"已上传 {uploaded}/{len(files)} 个文件（{uploaded_bytes} 字节）")
         return {
             "ok": True,
             "bundle": str(bundle_path),
@@ -4538,6 +4773,8 @@ class CarveraProtocol(BaseProtocol):
             self._tx(pack_frame(PTYPE_FILE_VIEW, view, self._variant), f"发送文件摘要（{total_frames} 帧 × {frame_size} 字节）")
             retries = 0
             sent = 0
+            report = self._transfer_progress(f"上传 {remote_path}")
+            report(0, total_frames)
             while True:
                 deadline = time.monotonic() + timeout_ms / 1000
                 stage = f"等待设备数据帧请求（已发送 {sent}/{total_frames} 帧）或 0xB4 结束确认"
@@ -4571,6 +4808,7 @@ class CarveraProtocol(BaseProtocol):
                     pack_frame(PTYPE_FILE_DATA, seq.to_bytes(4, "big") + data[(seq - 1) * frame_size : seq * frame_size], self._variant)
                 )
                 sent = max(sent, seq)
+                report(sent, total_frames)
         except BaseException as exc:
             self._cancel_transfer()
             if isinstance(exc, ProtocolError) and str(exc).startswith(self.TIMEOUT_MESSAGE):
@@ -4584,10 +4822,11 @@ class CarveraProtocol(BaseProtocol):
         finally:
             self._transfer_in_progress = False
         self._transfer_closed = False
-        # 设备在 0xB4 后紧接着异步推一行 Info: upload success（0x90），短收排干避免被紧随的 play 当成加工应答
-        for _ in range(3):
-            self._sleep(0.08)
-            self._drain_stale_frames()
+        self.report_progress(100, f"上传 {remote_path}：设备已确认收齐 {sent}/{total_frames} 帧，正在写入 SD 卡")
+        # 0xB4 只说明数据帧收齐：固件这之后才 fclose 落盘、再推一行 Info: upload success（0x90），
+        # 等到这一行再返回——紧接着的 ls / play 才看得到文件（见 _await_upload_finalized）
+        finalized = self._await_upload_finalized(remote_path, len(data))
+        self._drain_stale_frames()
         device_md5: str | None = None
         md5_ok: bool | None = None
         if params.get("verify_md5", False):
@@ -4597,7 +4836,11 @@ class CarveraProtocol(BaseProtocol):
                 raise ProtocolError(
                     f"上传后 MD5 复核不一致：本地 {md5}，设备 md5sum 返回 {device_md5 or raw_md5}"
                 )
-        log_comm("EVT", f"上传完成 {remote_path}（{len(data)} 字节，{total_frames} 帧，重发 {retries} 次）")
+        log_comm(
+            "EVT",
+            f"上传完成 {remote_path}（{len(data)} 字节，{total_frames} 帧，重发 {retries} 次，"
+            f"{'设备已回 upload success' if finalized else '未等到 upload success 行'}）",
+        )
         return {
             "path": remote_path,
             "local_path": str(local_path),
@@ -4608,7 +4851,40 @@ class CarveraProtocol(BaseProtocol):
             "device_md5": device_md5,
             "md5_ok": md5_ok,
             "skipped": False,
+            "finalized": finalized,
         }
+
+    def _await_upload_finalized(self, remote_path: str, size: int) -> bool:
+        """收到 0xB4 后等设备推「Info: upload success」，返回是否等到。
+
+        固件 upload_success 是先回 0xB4、再 fclose 落盘（刷 FAT 与目录项，大文件要几百毫秒）、最后才打印
+        这一行（Player.cpp）。0xB4 时紧接着 ls，目录里还没有这个文件——手动页文件管理上传后校验
+        误报「目录里未找到该文件」就是这么来的。预算按文件大小放宽；没等到不判失败（按收齐处理，
+        个别固件不回这行），期间的 0xB5 取消 / 错误 / 告警帧照常抛错（.lz 解压失败走这条）。
+        """
+        budget = min(self.TRANSFER_FINALIZE_MAX_S,
+                     self.TRANSFER_FINALIZE_BASE_S + size / (1024 * 1024) * self.TRANSFER_FINALIZE_PER_MB_S)
+        started = time.monotonic()
+        deadline = started + budget
+        while True:
+            try:
+                frame = self._wait_frame(deadline, quiet=True)
+            except ProtocolError as exc:
+                if not str(exc).startswith(self.TIMEOUT_MESSAGE):
+                    raise  # 连接读失败等真错误照常抛出，只有「没等到」才按收齐处理
+                log_comm("EVT", f"上传 {remote_path}：{budget:.1f} 秒内未收到设备的 upload success 行，按 0xB4 收齐处理")
+                return False
+            if frame.type in {PTYPE_STATUS_RES, PTYPE_DIAG_RES}:
+                continue  # 轮询应答与收尾无关
+            if frame.type == PTYPE_NORMAL_INFO:
+                if self.UPLOAD_SUCCESS_RE.search(frame.text):
+                    log_comm("EVT", f"设备已写完 {remote_path}（{frame.text.strip()}，0xB4 后 {(time.monotonic() - started) * 1000:.0f} ms）")
+                    return True
+                log_comm("EVT", f"上传收尾期间收到说明行：{frame.text.strip()[:80]}")
+                continue
+            if frame.type in {PTYPE_FILE_CAN, PTYPE_LOAD_ERROR, PTYPE_ALARM_INFO}:
+                self._raise_transfer_error(frame)
+            log_comm("EVT", f"上传收尾期间丢弃滞留帧 0x{frame.type:02X} {self._FRAME_NAMES.get(frame.type, '未知')}")
 
     @staticmethod
     def _discover(params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -5004,12 +5280,33 @@ class CarveraProtocol(BaseProtocol):
                 "firmware_ref": fw_ref, "package_path": pkg_path, **extra,
             }
 
+        # 页面进度的分段：上传固件包占 0~70%，机器刷 ESP32 占 70~87%，刷 LPC 占 87~97%，重启后复核版本占 97~100%。
+        # 同一百分比不重复上报（机器卡在某个进度时每 1.5 秒轮询一次，不必每次都往外报）
+        reported = [-1]
+
+        def report(percent: int, message: str) -> None:
+            if percent != reported[0]:
+                reported[0] = percent
+                self.report_progress(percent, message)
+
+        def phase_progress(state: int, prog: int) -> tuple[int, str] | None:
+            """机器上报的 OTA 阶段刷写进度 → 页面百分比与说明；不在刷写阶段返回 None。"""
+            prog = max(0, min(100, prog))
+            if state == 1:
+                return 70 + int(prog * 17 / 100), f"机器正在写入主控（ESP32）{prog}%"
+            if state == 2:
+                return 87 + int(prog * 10 / 100), f"机器正在写入运动控制板（LPC）{prog}%"
+            return None
+
         with self._io_guard():
+            report(0, f"正在上传固件包到机器 {remote_path}")
             try:
-                self._upload_file({"local_path": pkg_path, "path": remote_path}, upload_ms)
+                with self._remap_progress(lambda percent, message: (int(percent * 0.7), f"上传固件包 {percent}%（{message}）")):
+                    self._upload_file({"local_path": pkg_path, "path": remote_path}, upload_ms)
             except ProtocolError as exc:
                 return result(False, f"固件包上传失败：{exc}", before_version, f"固件升级失败：上传包到机器失败（{exc}）")
             log_comm("EVT", f"固件包已上传至 {remote_path}，发送 upgrade 命令启动在线升级")
+            report(70, "固件包已上传，通知机器开始升级")
 
             def read_ota() -> tuple[int, int] | None:
                 try:
@@ -5050,6 +5347,9 @@ class CarveraProtocol(BaseProtocol):
                     if state in (1, 2) or (state != 3 and prog > 0 and prog < 100):
                         saw_active = True
                         state3_since = None
+                        phase = phase_progress(state, prog)
+                        if phase is not None:
+                            report(*phase)
                     elif state == 4 or (saw_active and state == 0):
                         ota_succeeded = True
                         break
@@ -5072,6 +5372,7 @@ class CarveraProtocol(BaseProtocol):
                     max_progress=max_progress,
                 )
 
+            report(97, "机器已重启，正在回读版本复核")
             after_version = before_version
             stable_hits = 0
             while time.monotonic() < deadline:
@@ -5085,10 +5386,12 @@ class CarveraProtocol(BaseProtocol):
                 if after_version == target_version:
                     stable_hits += 1
                     if stable_hits >= 2:
+                        report(100, f"固件已升级：{before_version} → {after_version}")
                         return result(
                             True, "", after_version,
                             f"固件在线升级完成并复核一致：{before_version} → {after_version}（OTA 最终状态 {last_state}）",
                         )
+                    report(97 + stable_hits, f"版本回读为 {after_version}，再确认一次")
                 else:
                     stable_hits = 0
 
@@ -5457,6 +5760,54 @@ class CarveraProtocol(BaseProtocol):
                 f"（信号 {best.signal_pct}%，{where}共扫到 {len(aps)} 个热点）"
             ),
         }
+
+    def _host_wifi_connect(self, params: dict[str, Any]) -> dict[str, Any]:
+        """让电脑的无线网卡连上机器热点（把「员工手动在 WiFi 列表点机器热点」自动化）。
+
+        参数：ssid（必填，支持 ${变量}，如 ${cfg_name} 或 raw `ap get` 读出的当前热点名）、
+        password（留空=机器默认的开放热点；设了 AP 密码时填 WPA2 密码）、timeout_ms（默认 20000，
+        含写配置、建连与等 DHCP）、ip_prefix（本机要拿到的网段前缀，默认 192.168.4.）、
+        interface（可选，netsh 的无线网卡接口名，如 WLAN；单网卡不用填）。
+        电脑侧实现见 hostwifi.connect_hotspot：生成并写入 WLAN profile → netsh wlan connect →
+        轮询当前连接与 ipconfig，连上目标热点并拿到 ip_prefix 网段地址才返回成功；超时抛
+        ProtocolError（带最后连接状态、本机地址与扫到的热点名）。
+        纯电脑侧操作、不依赖设备链路（和 ble_scan 一样在 connect 之前分发）；传输层为内置仿真时
+        没有真实网卡：按仿真器当前热点状态（ap_enabled / active_ap_ssid）模拟，热点未开或名称不符
+        直接报错，让流程在仿真环境也能验证命名 / softap_refresh 的顺序。
+        """
+        ssid = self._required(params, "ssid")
+        raw_password = params.get("password")
+        password = "" if raw_password is None else str(raw_password)
+        raw_timeout = params.get("timeout_ms")
+        timeout_ms = 20000 if raw_timeout in (None, "") else max(3000, int(raw_timeout))
+        interface = str(params.get("interface") or "").strip() or None
+        ip_prefix = str(params.get("ip_prefix") or "").strip() or "192.168.4."
+        if not re.match(r"^(?:\d{1,3}\.){3}$", ip_prefix):
+            raise ProtocolError(f"ip_prefix 需是形如 192.168.4. 的三段网段前缀，收到：{ip_prefix!r}")
+        if str(self.config.get("transport", "simulator")) == "simulator":
+            self.connect()
+            sim = getattr(self._io, "device", None)
+            name = str(
+                getattr(sim, "active_ap_ssid", None)
+                or getattr(sim, "config_store", {}).get("wifi.machine_name", "")
+                or ""
+            ).strip()
+            if not bool(getattr(sim, "ap_enabled", True)):
+                raise ProtocolError(f"仿真：机器热点未开启（AP 已关闭），无法连接「{ssid}」")
+            if name != ssid:
+                raise ProtocolError(f"仿真：机器当前热点名是「{name}」，与要连接的「{ssid}」不一致")
+            log_comm("EVT", f"host_wifi_connect：仿真传输不切换真实 WiFi（目标 {ssid}）")
+            return {
+                "connected": True, "already": False, "ssid": ssid, "ip": f"{ip_prefix}2",
+                "profile": ssid, "interface": "仿真无线网卡", "elapsed_ms": 0, "simulated": True,
+                "message": f"仿真传输：未真实连接电脑 WiFi（目标热点「{ssid}」，按已连接 {ip_prefix}2 继续）",
+            }
+        try:
+            return connect_hotspot(
+                ssid, password, timeout_ms=timeout_ms, interface=interface, ip_prefix=ip_prefix,
+            )
+        except HostWifiError as exc:
+            raise ProtocolError(f"电脑连接 WiFi 热点失败：{exc}") from exc
 
     def _switch_transport(self, params: dict[str, Any]) -> dict[str, Any]:
         """测试中段切换上位机 ↔ 设备的通讯链路（串口 → WiFi TCP），切换后做一次状态探测验证。

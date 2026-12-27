@@ -1,4 +1,7 @@
-"""脚本 17 ATC 功能初测专项优化测试：固件在线升级、一次动作信号判定、折叠 detail 与 LED 疲劳防限位。"""
+"""ATC 机型整机功能初测（种子库脚本 23，早期本机库里是脚本 17）专项优化测试：
+固件在线升级、一次动作信号判定、折叠 detail 与 LED 疲劳防限位。
+端到端用例从种子库取这条流程的当前定义，挑出相关测试项在仿真器上跑。
+"""
 from __future__ import annotations
 
 import importlib.util
@@ -27,6 +30,46 @@ def _load_atc():
 
 
 atc = _load_atc()
+
+#: ATC 机型整机功能初测流程在种子库（src/data/testsystem.db）里的脚本 id；早期本机库里它曾是 17
+ATC_SCRIPT_ID = 23
+SEED_DB = ROOT / "src" / "data" / "testsystem.db"
+
+
+def seed_script_definition(script_id: int) -> dict | None:
+    """只读取种子库里一条流程的定义；库里没有这条返回 None。
+
+    以 immutable 方式打开：不在 src/data 下留下 -wal/-shm 附属文件（只读连接关掉时不会自己清）。
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(f"file:{SEED_DB.as_posix()}?mode=ro&immutable=1", uri=True)
+    try:
+        row = conn.execute("SELECT definition_json FROM scripts WHERE id = ?", (script_id,)).fetchone()
+    finally:
+        conn.close()
+    return json.loads(row[0]) if row else None
+
+
+def fake_tfcard_bundle(target_dir: Path) -> Path:
+    """造一份 TF 卡整包：条目数与总字节数和流程断言（TFCARD_EXPECTED_FILES / BYTES）一致，内容随意。
+
+    真实的 A1SATC TF 卡包有十几 MB、不入库；端到端仿真只需要它「能解出、能建目录并逐文件传到仿真器、
+    数量与字节数对得上」。条目分散在两级子目录里，顺带走到建目录那一段。
+    """
+    import zipfile
+
+    count, total = int(atc.TFCARD_EXPECTED_FILES), int(atc.TFCARD_EXPECTED_BYTES)
+    path = target_dir / "A1SATC-TFcard-sim.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
+        for index in range(count):
+            if index == count - 1:
+                size = total - (count - 1)  # 最后一个条目吃掉剩余字节，其余各 1 字节
+            else:
+                size = 1
+            name = f".VCal/VCalInput_{index:03d}.json" if index % 2 else f"gcodes/sample_{index:03d}.nc"
+            archive.writestr(name, b"\0" * size)
+    return path
 
 
 @pytest.fixture()
@@ -186,7 +229,7 @@ def test_firmware_upgrade_pulls_registered_repo_firmware(monkeypatch, tmp_path: 
         return {"state": "Idle", "ota": {"state": state, "progress": prog}}
 
     monkeypatch.setattr(p, "_request", fake_request)
-    ref = f"firmware-v0.0.14.0.0.10.bin@0.0.14.0.0.10"
+    ref = "firmware-v0.0.14.0.0.10.bin@0.0.14.0.0.10"
     res = p._firmware_upgrade({"target_version": "0.0.14.0.0.10", "firmware": ref, "timeout_ms": 120000})
     assert res["ok"] is True and res["after_version"] == "0.0.14.0.0.10" and res["firmware_ref"] == ref, res
     assert len(uploads) == 1 and Path(uploads[0]["local_path"]) == blob_path, uploads
@@ -554,17 +597,12 @@ def test_camera_steps_follow_worksheet_and_hold_pose() -> None:
 
 
 def test_all_enabled_prompts_concise_on_local_script23() -> None:
-    import sqlite3
-
     from testsystem.compiler import compile_script
 
-    db_path = ROOT / "src" / "data" / "testsystem.db"
-    conn = sqlite3.connect(db_path)
-    row = conn.execute("SELECT definition_json FROM scripts WHERE id = 23").fetchone()
-    conn.close()
-    if row is None:
-        pytest.skip("本机库没有脚本 23")
-    out = atc.patch_atc_flow(json.loads(row[0]))
+    definition = seed_script_definition(ATC_SCRIPT_ID)
+    if definition is None:
+        pytest.skip(f"种子库里没有脚本 {ATC_SCRIPT_ID}")
+    out = atc.patch_atc_flow(definition)
     compile_script(out)
     for step in out["steps"]:
         if step.get("disabled"):
@@ -725,16 +763,13 @@ def atc_sim_client(tmp_path, monkeypatch):
         orig_sleep(0.05)
 
 
-def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch) -> None:
+def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch, tmp_path) -> None:
     client, database = atc_sim_client
-    import sqlite3
-    real_db = sqlite3.connect(str(ROOT / "src" / "data" / "testsystem.db"))
-    row = real_db.execute("SELECT definition_json FROM scripts WHERE id = 17").fetchone()
-    real_db.close()
-    if row is None:
-        # 本机运行库按裁决不入 CI：检出的旧快照里还没有脚本 17（ATC 流程只在本机库），跳过
-        pytest.skip("本机运行库没有脚本 17（ATC 初测流程只在本机库，运行时数据不入 CI）")
-    patched = atc.patch_atc_flow(json.loads(row[0]))
+    definition = seed_script_definition(ATC_SCRIPT_ID)
+    if definition is None:
+        # 种子库快照较旧时还没有这条流程（运行时数据不入 CI），跳过
+        pytest.skip(f"种子库里没有脚本 {ATC_SCRIPT_ID}（ATC 机型整机功能初测）")
+    patched = atc.patch_atc_flow(definition)
     run_ids = {
         "mk1_fw_upgrade", "mk2_tool_clamp", "mk2_spindle_tool", "mk1_spindle_temp", "mk2_spindle_sound",
         "mk2_spindle_temp", "mk2_tool_loose", "mk1_probe_install",
@@ -743,6 +778,8 @@ def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch) -> N
         "mk4_laser_visual", "mk2_wp_pair", "mk2_led_tool", "mk4_air_visual", "mk2_led_check", "mk2_led_fatigue",
         "mk1_probe_laser_visual", "mk2_wp_laser",
     }
+    # 固件项每次都会把 A1SATC 整份 TF 卡内容包覆盖上传到 /sd：换成按流程断言造的合成包（真实包不入库）
+    bundle = str(fake_tfcard_bundle(tmp_path))
     # 疲劳 2 分钟与人为保持 sleep 在仿真下缩短（保留真实执行顺序、判定与收尾清理逻辑）
     for step in patched["steps"]:
         if step["id"] not in run_ids:
@@ -755,6 +792,8 @@ def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch) -> N
             if a.get("operation") == "spindle_speed":
                 a["params"]["poll_ms"] = 30
                 a["params"]["samples"] = 2
+            if a.get("operation") == "upload_tfcard_bundle":
+                a["params"]["bundle"] = bundle
     selected = [s for s in patched["steps"] if s.get("id") in run_ids and not s.get("disabled")]
     created = client.post("/api/scripts", json={"definition": {
         "schema_version": 1, "name": "ATC专项仿真", "product_model": "MAKERA_A1S", "steps": selected,
@@ -777,6 +816,9 @@ def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch) -> N
                 continue
             if popup["kind"] == "confirm":
                 action, value = "confirm", None
+            elif popup["kind"] == "retry_ask":
+                # 失败后询问重测：仿真里不重测，按失败策略收场，让用例尽快带着失败项的信息结束
+                action, value = "skip", None
             elif popup.get("input_mode") == "text" or popup.get("variable") == "wp_sn":
                 action, value = "input", "WP10112601P03157"
             else:
@@ -792,22 +834,22 @@ def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch) -> N
         orig_sleep(0.05)
 
     run = client.get(f"/api/test-runs/{run_id}").json()
-    failed = [(i["name"], i.get("message"), i.get("prints")) for i in run.get("items") or [] if i.get("status") not in ("PASS", "SKIP")]
+    failed = [
+        (i["name"], i.get("message"), (i.get("prints") or [])[-3:]) for i in run.get("items") or []
+        if i.get("status") not in ("PASS", "SKIP")
+    ]
     assert run["status"] == "PASS", f"仿真端到端失败：{json.dumps(failed, ensure_ascii=False)[:2000]}"
 
 
 def test_led_fatigue_keeps_checkled_until_judge_answered(atc_sim_client, monkeypatch) -> None:
-    import sqlite3
     import testsystem.executor as executor_module
 
     client, _database = atc_sim_client
-    real_db = sqlite3.connect(str(ROOT / "src" / "data" / "testsystem.db"))
-    row = real_db.execute("SELECT definition_json FROM scripts WHERE id = 17").fetchone()
-    real_db.close()
-    if row is None:
-        pytest.skip("本机库没有脚本 17")
+    definition = seed_script_definition(ATC_SCRIPT_ID)
+    if definition is None:
+        pytest.skip(f"种子库里没有脚本 {ATC_SCRIPT_ID}")
 
-    patched = atc.patch_atc_flow(json.loads(row[0]))
+    patched = atc.patch_atc_flow(definition)
     step = next(s for s in patched["steps"] if s["id"] == "mk2_led_fatigue")
     for a in step["actions"]:
         if a.get("operation") == "monitor_motion":
@@ -877,15 +919,12 @@ def test_led_fatigue_keeps_checkled_until_judge_answered(atc_sim_client, monkeyp
 
 def test_laser_visual_judge_no_exits_laser_before_fail(atc_sim_client, monkeypatch) -> None:
     """激光弱光目视选「否」判失败时，laser.mode / laser.test 必须已经退出为 0。"""
-    import sqlite3
     import testsystem.executor as executor_module
 
     client, database = atc_sim_client
-    real_db = sqlite3.connect(str(ROOT / "src" / "data" / "testsystem.db"))
-    row = real_db.execute("SELECT definition_json FROM scripts WHERE id = 17").fetchone()
-    real_db.close()
-    if row is None:
-        pytest.skip("本机库没有脚本 17")
+    definition = seed_script_definition(ATC_SCRIPT_ID)
+    if definition is None:
+        pytest.skip(f"种子库里没有脚本 {ATC_SCRIPT_ID}")
 
     protos: list = []
     orig_create = executor_module.create_protocol
@@ -897,7 +936,7 @@ def test_laser_visual_judge_no_exits_laser_before_fail(atc_sim_client, monkeypat
 
     monkeypatch.setattr(executor_module, "create_protocol", track_create)
 
-    patched = atc.patch_atc_flow(json.loads(row[0]))
+    patched = atc.patch_atc_flow(definition)
     step = next(s for s in patched["steps"] if s["id"] == "mk4_laser_visual")
     created = client.post("/api/scripts", json={"definition": {
         "schema_version": 1, "name": "激光判否测试", "product_model": "MAKERA_A1S", "steps": [step],

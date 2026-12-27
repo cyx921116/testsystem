@@ -528,7 +528,11 @@ class UplinkManager:
         config = load_config(self.db)
         state = get_state(self.db)
         pending = outbox.pending_counts(self.db)
-        latest_row = self.db.one("SELECT COALESCE(MAX(revision), 0) AS revision FROM changes")
+        # 「最新版本」与 pending_relay 同口径：固件、终端账号不上报，不计入（过滤条件改动时两处一起改）。
+        # 按全部变更取最大值的话，最后几条恰好是固件/账号时游标永远追不上，页面会一直标着「落后」
+        latest_row = self.db.one(
+            "SELECT COALESCE(MAX(revision), 0) AS revision FROM changes WHERE entity NOT IN ('firmware', 'user')"
+        )
         unsynced = self.db.one("SELECT COUNT(*) AS count FROM reports WHERE cloud_synced_at IS NULL")["count"]
         errors = self.db.one("SELECT COUNT(*) AS count FROM sync_errors WHERE resolved_at IS NULL")["count"]
         return {

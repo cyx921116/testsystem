@@ -804,6 +804,9 @@ class CarveraDeviceSim:
         # 蓝牙广播名只在开机 BluFi 初始化锁定（ble_broadcast_name 可预置未重启时的旧广播名）
         self.ap_enabled = bool(config.get("ap_enabled", True))
         self.active_ap_ssid = str(config.get("active_ap_ssid") or self.config_store.get("wifi.machine_name", ""))
+        # ap get 回读的 SoftAP 参数（固件原文 AP enable=%d ssid=%s password=%s channel=%u；没设密码打印 NULL）
+        self.ap_password = str(config.get("ap_password") or "")
+        self.ap_channel = int(config.get("ap_channel", 1) or 1)
         self.ble_fixed_name = str(config.get("ble_broadcast_name") or "") or None
         # 信号自动序列覆盖（signal_check 仿真）与 OTA 状态（status 帧末尾 |OTA:state,progress）
         self.signal_overrides: dict[str, int] = {}
@@ -820,6 +823,11 @@ class CarveraDeviceSim:
         #: ATC 脚本（M6/M491/M495）与 $H 的异步尾行延时：固件实机是几十秒到分钟级（脚本逐步执行），
         #: 仿真给个很小的值，让协议层的“等待异步结果行”路径真被跑到
         self.atc_script_delay_s = max(0.0, float(config.get("atc_script_delay_s", 0.05)))
+        #: 上传收尾延时：固件先回 0xB4，fclose 落盘（刷 FAT/目录项）后才推 Info: upload success（Player.cpp
+        #: upload_success）；这段窗口里 ls 目录还看不到新文件。仿真默认给个很小的值让协议层「等 upload success」
+        #: 的路径真被跑到，要复现慢 SD 卡/大文件就调大
+        self.upload_finalize_delay_s = max(0.0, float(config.get("upload_finalize_delay_s", 0.05)))
+        self._pending_writes: list[tuple[float, str, bytes]] = []
 
     def schedule_signal(self, path: str, base: int, active: int, start_delay_s: float = 0.15,
                         hold_s: float = 0.4, release: bool = True) -> None:
@@ -861,9 +869,20 @@ class CarveraDeviceSim:
                 keep.append((at, target))
         self._wp_auto_pending = keep
 
+    def _apply_pending_writes(self) -> None:
+        """把收尾到期的上传文件落进虚拟文件系统：0xB4 之后、upload success 之前 ls 看不到它（与真机一致）。"""
+        if not self._pending_writes:
+            return
+        now = time.monotonic()
+        due = [item for item in self._pending_writes if item[0] <= now]
+        self._pending_writes = [item for item in self._pending_writes if item[0] > now]
+        for _, path, data in due:
+            self.files[path] = data
+
     def take_due_frames(self) -> list[CarveraFrame]:
         """取出已到期的计划帧（配对结果、ATC 完成、G28 行等延时上报），传输层在 read 时轮询。"""
         self._apply_wp_auto()
+        self._apply_pending_writes()
         now = time.monotonic()
         due = [frame for at, frame in self._scheduled if at <= now]
         self._scheduled = [item for item in self._scheduled if item[0] > now]
@@ -883,6 +902,7 @@ class CarveraDeviceSim:
         """处理一帧下行报文，返回零或多帧上行响应（诊断查询走 0x82 独立帧）。"""
         self._apply_signal_events()
         self._apply_wp_auto()
+        self._apply_pending_writes()
         if self.latency_ms:
             time.sleep(self.latency_ms / 1000)
         if self._download is not None or self._upload is not None:
@@ -1093,7 +1113,16 @@ class CarveraDeviceSim:
                 return ["AP enabled", "ok"]
             if sub.startswith("ssid "):
                 return "AP ssid saved, apply on reboot"
-            return f"AP enabled: {int(self.ap_enabled)}, ssid: {self.active_ap_ssid}"
+            if sub == "get":
+                # 固件 sub_4201a3c8 原文：AP enable=%d ssid=%s password=%s channel=%u\r\n（未设密码打印 NULL），
+                # 路由层随后再回一行 ok；与真机一致，热点名取当前生效的 active_ap_ssid（改配置后要 ap enable 才刷新）
+                password = self.ap_password or "NULL"
+                return [
+                    f"AP enable={int(self.ap_enabled)} ssid={self.active_ap_ssid} "
+                    f"password={password} channel={self.ap_channel}",
+                    "ok",
+                ]
+            return "ERROR: Invalid AP Command!"
         return self._run_gcode(head, argument)
 
     # 坐标设置/点动（G10、G91G0/G91G1）、归零（$H）、解锁（$X）等 G 代码与 M 代码指令（规约 2.4）
@@ -1677,14 +1706,21 @@ class CarveraDeviceSim:
         return CarveraFrame(PTYPE_FILE_DATA, seq.to_bytes(4, FRAME_BYTE_ORDER))
 
     def _finish_upload(self, data: bytes) -> list[CarveraFrame]:
-        """上传收尾：写入虚拟文件，回 0xB4 ok 和成功信息（固件原文）。"""
+        """上传收尾（与固件 Player.cpp upload_success 同序）：先回 0xB4 ok，文件在收尾延时后落盘，
+        落盘后才推成功信息（固件原文）。"""
         state = self._upload
         if state is None:
             return []
         self._upload = None
-        self.files[state["path"]] = data
-        return [CarveraFrame(PTYPE_FILE_END, b"ok\r\n")] + self._text_response(
-            f"Info: upload success: {state['path']}.\r\n")
+        path = state["path"]
+        end = [CarveraFrame(PTYPE_FILE_END, b"ok\r\n")]
+        success = f"Info: upload success: {path}."
+        if self.upload_finalize_delay_s > 0:
+            self._pending_writes.append((time.monotonic() + self.upload_finalize_delay_s, path, bytes(data)))
+            self._schedule_text(success, self.upload_finalize_delay_s)
+            return end
+        self.files[path] = data
+        return end + self._text_response(f"{success}\r\n")
 
     # ---------- 状态/诊断文本 ----------
 

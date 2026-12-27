@@ -13,7 +13,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 import testsystem.app as app_module
+from testsystem.carvera import CarveraDeviceSim
 from testsystem.database import Database
+from testsystem.manual_session import ManualCarveraSession
+from testsystem.protocols import ProtocolError
 
 
 def login(client: TestClient, username: str, password: str) -> None:
@@ -411,6 +414,33 @@ def test_manual_file_manager_upload_validation(admin: TestClient, monkeypatch) -
     login(operator, "operator", "operator123")
     assert operator.get("/api/manual/carvera/files").status_code == 403
     assert operator.post("/api/manual/carvera/files/upload", params={"name": "a.nc"}, content=b"G21\n").status_code == 403
+
+
+def test_manual_file_manager_upload_waits_for_device_finalize(admin: TestClient, monkeypatch) -> None:
+    """真机顺序：设备先回 0xB4，文件落盘（刷 FAT/目录项）后才推 upload success，大文件要几百毫秒。
+    上传接口要等到落盘再返回，前端紧接着列目录就能看到文件——手动页上传后校验不再误报
+    「目录里未找到该文件」。"""
+    original_init = CarveraDeviceSim.__init__
+
+    def slow_finalize_init(self, config, *args, **kwargs) -> None:
+        original_init(self, config, *args, **kwargs)
+        self.upload_finalize_delay_s = 0.6
+
+    monkeypatch.setattr(CarveraDeviceSim, "__init__", slow_finalize_init)
+    connect_simulator(admin)
+    payload = b"G21\n" * 200
+    started = time.monotonic()
+    uploaded = admin.post("/api/manual/carvera/files/upload", params={"path": "/sd/gcodes", "name": "pirate.nc"}, content=payload)
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["result"]["finalized"] is True
+    assert time.monotonic() - started >= 0.6
+    names = [entry["name"] for entry in admin.get("/api/manual/carvera/files", params={"path": "/sd/gcodes"}).json()["entries"]]
+    assert "pirate.nc" in names
+    # 同名再传：设备上已有该文件，上传后目录里就是新内容
+    again = admin.post("/api/manual/carvera/files/upload", params={"path": "/sd/gcodes", "name": "pirate.nc"}, content=b"G90\n")
+    assert again.status_code == 200 and again.json()["result"]["finalized"] is True
+    sizes = {entry["name"]: entry["size"] for entry in admin.get("/api/manual/carvera/files", params={"path": "/sd/gcodes"}).json()["entries"]}
+    assert sizes["pirate.nc"] == 4
 
 
 def test_local_files_browse(admin: TestClient, tmp_path) -> None:
@@ -1408,7 +1438,10 @@ def test_debug_actions_hidden_without_script_permission(admin: TestClient) -> No
 
 
 def test_manual_files_list_respects_session_transfer_lock(admin: TestClient) -> None:
-    """手动列目录走会话互斥入口：文件传输占用 _cmd_lock 时回 422 忙，而不是绕过会话直接往设备发 ls。"""
+    """手动列目录走会话互斥入口：文件传输占用 _cmd_lock 时回 422 忙，而不是绕过会话直接往设备发 ls。
+
+    只读查询平时会等占用设备的指令收尾，但文件传输可能持续几分钟、读了也得不到应答：传输期间照旧立即报忙。
+    """
     connect_simulator(admin)
     assert admin.get("/api/manual/carvera/files", params={"path": "/sd"}).status_code == 200
     assert admin.get("/api/manual/carvera/files", params={"path": "/sdcard"}).status_code == 422
@@ -1418,11 +1451,82 @@ def test_manual_files_list_respects_session_transfer_lock(admin: TestClient) -> 
     assert session is not None
     session._cmd_lock.acquire()
     session._current_op = "upload_file"
+    session._transferring = True
     try:
+        t0 = time.monotonic()
         busy = admin.get("/api/manual/carvera/files")
-        assert busy.status_code == 422 and "设备忙" in busy.json()["detail"]
+        assert busy.status_code == 422 and "设备正在传输文件" in busy.json()["detail"]
+        assert time.monotonic() - t0 < 2.0  # 传输期间不干等
         up_busy = admin.post("/api/manual/carvera/files/upload", params={"name": "busy.nc"}, content=b"G21\n")
-        assert up_busy.status_code == 422 and "设备忙" in up_busy.json()["detail"]
+        assert up_busy.status_code == 422 and "设备正在传输文件" in up_busy.json()["detail"]
+    finally:
+        session._transferring = False
+        session._current_op = None
+        session._cmd_lock.release()
+
+
+def test_manual_read_ops_wait_for_running_command_instead_of_rejecting(admin: TestClient, monkeypatch) -> None:
+    """只读查询（config_get / status / 列目录…）被另一条指令挡住时等它收尾再执行，不再直接报「设备忙」；
+    会改设备的指令（jog）照旧立即拒绝、不排队；等满上限才报忙，文案说明是等超了。"""
+    connect_simulator(admin)
+    with app_module._manual_lock:
+        session = app_module._manual_session_obj()
+    original_execute = session.protocol.execute
+    release = threading.Event()
+    started = threading.Event()
+
+    def slow_home(operation: str, params: dict):
+        if operation == "home":
+            started.set()
+            release.wait(timeout=5.0)
+        return original_execute(operation, params)
+
+    monkeypatch.setattr(session.protocol, "execute", slow_home)
+    errors: list[Exception] = []
+
+    def run_home() -> None:
+        try:
+            session.execute("home", {})
+        except Exception as exc:  # pragma: no cover - 线程异常汇总到主线程断言
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_home)
+    worker.start()
+    try:
+        assert started.wait(timeout=2.0)
+        results: dict[str, Any] = {}
+
+        def read_config() -> None:
+            try:
+                results["config_get"] = session.execute("config_get", {"key": "wifi.machine_name"})
+            except Exception as exc:  # pragma: no cover
+                results["config_get"] = exc
+
+        reader = threading.Thread(target=read_config)
+        reader.start()
+        time.sleep(0.3)
+        assert reader.is_alive(), "只读查询应当等归零结束，而不是立即返回"
+        jog = admin.post("/api/manual/carvera/execute", json={"operation": "jog", "params": {"axis": "X", "distance": -1}})
+        assert jog.status_code == 422 and "已拦截本次 jog" in jog.json()["detail"]
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+        reader.join(timeout=5.0)
+    assert not errors and isinstance(results.get("config_get"), str), results  # 归零结束后读到了 Config 值
+    assert admin.get("/api/manual/carvera/state").json()["busy"] is False
+
+    # 等满上限：报忙并说明等了多久（上限调小，免得用例干等）
+    monkeypatch.setattr(ManualCarveraSession, "READ_LOCK_TIMEOUT_S", 0.3)
+    session._cmd_lock.acquire()
+    session._current_op = "home"
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(ProtocolError, match="设备忙：指令（home）.*已等待 0.3 秒放弃本次 config_get"):
+            session.execute("config_get", {"key": "wifi.machine_name"})
+        # Windows 的 monotonic 时钟粒度约 15.6ms（GetTickCount64），量出来的等待可能比上限短十几毫秒：留出容差
+        assert time.monotonic() - t0 >= 0.3 - 0.05
+        with pytest.raises(ProtocolError, match="已拦截本次 jog 避免排队堆积"):
+            session.execute("jog", {"axis": "X", "distance": -1})
     finally:
         session._current_op = None
         session._cmd_lock.release()

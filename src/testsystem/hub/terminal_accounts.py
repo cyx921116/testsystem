@@ -73,12 +73,19 @@ def public_account(row: Any) -> dict[str, Any]:
     }
 
 
+#: 预置账号的固定时间戳：必须早于任何一次真实安装/初始化。「终端先装、Hub 后建」的升级现场，
+# 终端本地账号（updated_at 更晚）在首次账号快照里凭 hubsync.master._apply_user 的时间戳豁免
+# 保留本地口令与登录会话——此前种子用 utc_now() 打时间戳，后建的 Hub 永远比老终端「新」，
+# 终端一接入就被踢下线、种子口令静默覆盖本地（第四轮测试 BUG-26）。
+SEED_TIMESTAMP = "2026-01-01T00:00:00.000Z"
+
+
 def seed_terminal_accounts(db: Any) -> int:
     """厂内 Hub 首次初始化时预置 admin/operator（直接落表 revision=0，不占 changes 主数据序号）。"""
     count = int(db.one("SELECT COUNT(*) AS n FROM terminal_accounts")["n"])
     if count > 0:
         return 0
-    now = utc_now()
+    now = SEED_TIMESTAMP
     inserted = 0
     with db.transaction() as connection:
         for username, display_name, role, env_name, fallback in DEFAULT_ACCOUNTS:

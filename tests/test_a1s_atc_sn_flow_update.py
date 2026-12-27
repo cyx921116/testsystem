@@ -1,4 +1,7 @@
-"""脚本 23 新增「SN 写入与读取校验」（write_sn 操作、仿真器 sn-set 与流程原地更新）测试。"""
+"""脚本 23 新增「SN 写入与读取校验」（write_sn 操作、仿真器 sn-set 与流程原地更新）测试。
+
+流程定义取自种子库（src/data/testsystem.db）里的脚本 23；种子库较旧、还没有这条流程时跳过。
+"""
 from __future__ import annotations
 
 import json
@@ -75,14 +78,20 @@ def test_write_sn_operation_rejects_invalid_target(bad_sn: str) -> None:
 
 
 def _script23_definition() -> dict:
+    """只读取种子库里脚本 23 的定义。
+
+    以 immutable 方式打开：不在 src/data 下留 -wal/-shm 附属文件（只读连接关掉时不会自己清）。
+    """
     db_path = ROOT / "src" / "data" / "testsystem.db"
     if not db_path.is_file():
-        pytest.skip("本机运行库不存在")
-    conn = sqlite3.connect(str(db_path))
-    row = conn.execute("SELECT definition_json FROM scripts WHERE id = 23").fetchone()
-    conn.close()
+        pytest.skip("种子库不存在")
+    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro&immutable=1", uri=True)
+    try:
+        row = conn.execute("SELECT definition_json FROM scripts WHERE id = 23").fetchone()
+    finally:
+        conn.close()
     if row is None:
-        pytest.skip("本机运行库没有脚本 23")
+        pytest.skip("种子库没有脚本 23")
     return json.loads(row[0])
 
 
@@ -113,7 +122,7 @@ def test_patch_sn_flow_inserts_after_upgrade_and_idempotent() -> None:
 def test_update_database_writes_backup_and_version(tmp_path: Path) -> None:
     src_db = ROOT / "src" / "data" / "testsystem.db"
     if not src_db.is_file():
-        pytest.skip("本机运行库不存在")
+        pytest.skip("种子库不存在")
     tmp_db = tmp_path / "testsystem.db"
     shutil.copy2(src_db, tmp_db)
     conn = sqlite3.connect(str(tmp_db))

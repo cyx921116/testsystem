@@ -64,11 +64,35 @@
   "methods": "PUT"
  },
  {
+  "path": "/api/comm/frame-preview",
+  "methods": "POST"
+ },
+ {
   "path": "/api/firmware",
   "methods": "GET"
  },
  {
+  "path": "/api/firmware/components",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/firmware/components",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/firmware/components/{name}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/firmware/components/{name}",
+  "methods": "PUT"
+ },
+ {
   "path": "/api/firmware/upload",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/firmware/{entry_id}/activate",
   "methods": "POST"
  },
  {
@@ -85,6 +109,22 @@
  },
  {
   "path": "/api/hub/audit",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/backup",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/backup",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/hub/backup/{name}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/hub/backup/{name}/download",
   "methods": "GET"
  },
  {
@@ -148,6 +188,10 @@
   "methods": "GET"
  },
  {
+  "path": "/api/hub/maintenance/purge",
+  "methods": "POST"
+ },
+ {
   "path": "/api/hub/master",
   "methods": "GET"
  },
@@ -180,6 +224,10 @@
   "methods": "GET"
  },
  {
+  "path": "/api/hub/stats/camera",
+  "methods": "GET"
+ },
+ {
   "path": "/api/hub/stats/flash",
   "methods": "GET"
  },
@@ -190,6 +238,34 @@
  {
   "path": "/api/hub/stats/stations",
   "methods": "GET"
+ },
+ {
+  "path": "/api/hub/terminal-user-features",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/terminal-users",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/terminal-users",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/hub/terminal-users/{username}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/hub/terminal-users/{username}/enabled",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/hub/terminal-users/{username}/features",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/hub/terminal-users/{username}/password",
+  "methods": "PUT"
  },
  {
   "path": "/api/hub/uplink",
@@ -300,6 +376,10 @@
   "methods": "GET"
  },
  {
+  "path": "/api/reports/{report_no}/images/{filename}",
+  "methods": "GET"
+ },
+ {
   "path": "/api/reports/{report_no}/purge",
   "methods": "DELETE"
  },
@@ -313,6 +393,10 @@
  },
  {
   "path": "/api/scripts",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/export-table",
   "methods": "POST"
  },
  {
@@ -356,15 +440,71 @@
   "methods": "POST"
  },
  {
+  "path": "/api/scripts/{script_id}/export-table",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/scripts/{script_id}/move",
+  "methods": "POST"
+ },
+ {
   "path": "/api/scripts/{script_id}/publish",
   "methods": "POST"
+ },
+ {
+  "path": "/api/update",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/update/github/config",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/update/github/config",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/update/github/pull",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/install-self",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/leftovers",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/update/upload",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/{platform}",
+  "methods": "DELETE"
  },
  {
   "path": "/api/v1/enroll",
   "methods": "POST"
  },
  {
+  "path": "/api/v1/firmware/activate-sha",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/firmware/upload",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/firmware/{name}",
+  "methods": "DELETE"
+ },
+ {
   "path": "/api/v1/firmware/{name}/download",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/v1/firmware/{name}/manifest",
   "methods": "GET"
  },
  {
@@ -404,8 +544,36 @@
   "methods": "POST"
  },
  {
+  "path": "/api/v1/master/terminal-users",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/v1/sn-guard/check",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/sn-guard/claim",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/sn-guard/release",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/sn-guard/renew",
+  "methods": "POST"
+ },
+ {
   "path": "/api/v1/status",
   "methods": "POST"
+ },
+ {
+  "path": "/api/v1/update/download/{package_id}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/v1/update/latest",
+  "methods": "GET"
  },
  {
   "path": "/api/v1/uplink/master",

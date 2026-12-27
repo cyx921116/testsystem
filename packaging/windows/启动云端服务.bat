@@ -9,9 +9,9 @@ if not exist "testsystem\testsystem.exe" (
   pause
   exit /b 1
 )
-if not exist "testsystem\testsystem-cloud.conf" (
-  echo [提示] 还没有 testsystem\testsystem-cloud.conf：首次使用请复制 testsystem\testsystem-cloud.conf.example，
-  echo        改名为 testsystem-cloud.conf，按里面的说明修改（对公网开放必须配置 HTTPS 并关闭初始账号提示）。
+if not exist "testsystem-cloud.conf" (
+  echo [提示] 还没有 testsystem-cloud.conf：首次使用请把 testsystem\testsystem-cloud.conf.example 复制到本目录
+  echo        （与 testsystem 文件夹并列），改名为 testsystem-cloud.conf，按里面的说明修改（对公网开放必须配置 HTTPS 并关闭初始账号提示）。
   echo.
 )
 echo 正在启动 Pilot 云端汇总服务。关闭本窗口即停止服务；监听地址见下面“监听地址”一行。

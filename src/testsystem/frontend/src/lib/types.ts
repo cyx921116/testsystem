@@ -75,6 +75,8 @@ export interface StationSettings {
   sn_hub_guard?: boolean;
   /** 未接 Hub 时的 SN 策略：local 按本机规则 / allow 断网放行联网补传 / forbid 必须连 Hub */
   sn_offline_policy?: string;
+  /** 调试模式：同步与自动上报停用、运行不进同步队列，页面顶部常显调试横幅（仅管理员可切） */
+  debug_mode?: boolean;
   /** 多工位并行上限：全部工位同时 RUNNING 的运行总数（含调试），超出时新测试拒绝开始 */
   max_parallel_tests?: number;
   /** 烧录台并行上限：同时执行的手动烧录任务数 */
@@ -238,6 +240,15 @@ export interface TestRun {
   debug?: DebugState;
   /** 待处理的人工交互（confirm/input/camera_view 动作弹窗）：非空时执行台弹窗等员工操作 */
   interactions?: RunInteraction[];
+  /** v2 控制节点执行事件（生产页据此隐藏条件未命中分支的预览行） */
+  controls?: Array<{
+    node_id: string;
+    type: string;
+    path: string;
+    status?: string;
+    details?: { branch?: string; [key: string]: unknown } | null;
+    finished_at?: string | null;
+  }>;
 }
 
 /** 一次人工交互的弹窗描述：kind=confirm 只等确认；kind=input 要输入数值（可选范围校验）；
@@ -822,6 +833,8 @@ export interface HubSyncStatus {
   enrolled_at?: string;
   /** 正在局域网里找主服务端 */
   discovering?: boolean;
+  /** 终端调试模式开着：同步与自动查找被强制停用（页面上显示提示） */
+  debug_mode?: boolean;
   master_cursor: number;
   /** 服务端当前的主数据版本：比 master_cursor 大说明还有变更没拉到 */
   latest_revision?: number;

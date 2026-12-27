@@ -220,8 +220,23 @@ def push_outbox_row(db: Any, client: HubClient, row: Any) -> str:
 
     revision = int((result or {}).get("revision") or 0)
     _apply_ack(db, entity, key, revision)
+    _resolve_conflicts_on_ack(db, entity, key)
     outbox.ack(db, int(row["id"]))
     return "ok"
+
+
+def _resolve_conflicts_on_ack(db: Any, entity: str, key: str) -> None:
+    """本地改动被 Hub 接受后，同实体的未解决冲突已过时（本地最新内容已同步上去），自动了结。
+
+    「本地改动被远端覆盖时留档」是 merge_latest 的设计，但落败一方的改动随后按 updated_at
+    推上去获胜时，早前留档的冲突与三方真实数据已经对不上，留着只会累积成「僵尸冲突」并诱导
+    误操作（如在过时条目上另存副本会凭空多出重复实体，第四轮测试 BUG-27）。
+    """
+    db.execute(
+        "UPDATE sync_conflicts SET resolved_at = ?, resolution = 'auto_synced' "
+        "WHERE entity = ? AND entity_key = ? AND resolved_at IS NULL",
+        (utc_now(), entity, key),
+    )
 
 
 def _retry_later(db: Any, row: Any, error: str, *, kind: str = "rejected") -> None:
@@ -270,6 +285,13 @@ def _handle_conflict(db: Any, entity: str, key: str, local_payload: dict[str, An
         apply_single(db, entity, key, remote_payload, revision, "upsert")
         return
     if _payload_equal(entity, local_payload, remote_payload):
+        return
+    # 同一实体未处理前只留一条：推送 409 与拉取应用可能先后到达，重复插入只会让
+    # 冲突列表越积越多、条目内容与真实数据对不上（第四轮测试 BUG-27）
+    if db.one(
+        "SELECT 1 FROM sync_conflicts WHERE entity = ? AND entity_key = ? AND resolved_at IS NULL LIMIT 1",
+        (entity, key),
+    ) is not None:
         return
     db.execute(
         "INSERT INTO sync_conflicts(entity, entity_key, local_json, remote_json, created_at) VALUES (?, ?, ?, ?, ?)",

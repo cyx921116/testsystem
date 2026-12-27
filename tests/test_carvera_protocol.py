@@ -32,7 +32,7 @@ from testsystem.carvera import (
     parse_udp_broadcast,
     parse_wifi_entry,
 )
-from testsystem.protocols import CarveraProtocol, ProtocolError, create_protocol, protocol_catalog
+from testsystem.protocols import CarveraProtocol, CommandInterrupted, ProtocolError, create_protocol, protocol_catalog
 from testsystem.database import Database
 from testsystem.hostwifi import HostWifiError
 
@@ -354,6 +354,70 @@ def test_host_wifi_ap_info_simulated(device: CarveraProtocol) -> None:
     renamed = device.execute("host_wifi_ap_info", {"ssid": "Makera-A1SATC-123456"})
     assert renamed["found"] is True and renamed["rssi"] == -42
     assert device.execute("host_wifi_ap_info", {"ssid": "Makera_A1S_01001"})["found"] is False
+
+
+def test_ap_get_returns_firmware_reply_format(device: CarveraProtocol) -> None:
+    """ap get 仿真应答对齐固件原文 sub_4201a3c8：AP enable=%d ssid=%s password=%s channel=%u。"""
+    line = device.execute("raw", {"command": "ap get"})
+    assert line == "AP enable=1 ssid=Makera_A1S_01001 password=NULL channel=1"
+    sim = device._io.device
+    sim.ap_password = "12345678"
+    sim.ap_channel = 9
+    assert device.execute("raw", {"command": "ap get"}) == (
+        "AP enable=1 ssid=Makera_A1S_01001 password=12345678 channel=9"
+    )
+    # config-set 只改配置不改当前生效热点名；softap_refresh 之后才跟着新名字
+    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera-A1SATC-123456"})
+    assert "ssid=Makera_A1S_01001" in device.execute("raw", {"command": "ap get"})
+    device.execute("softap_refresh", {"timeout_ms": 5000, "settle_ms": 0})
+    assert "ssid=Makera-A1SATC-123456" in device.execute("raw", {"command": "ap get"})
+    device.execute("raw", {"command": "ap disable"})
+    assert device.execute("raw", {"command": "ap get"}).startswith("AP enable=0 ")
+
+
+def test_host_wifi_connect_simulated(device: CarveraProtocol) -> None:
+    """host_wifi_connect（仿真）：当前热点名匹配才成功；名称不符或 AP 关闭报错。"""
+    ok = device.execute("host_wifi_connect", {"ssid": "Makera_A1S_01001"})
+    assert ok["connected"] is True and ok["already"] is False and ok["ip"] == "192.168.4.2"
+    assert ok["simulated"] is True and "仿真" in ok["message"]
+    with pytest.raises(ProtocolError, match="不一致"):
+        device.execute("host_wifi_connect", {"ssid": "Makera-A1SATC-9999999"})
+    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera-A1SATC-123456"})
+    # 改名后热点名还没刷新（未 softap_refresh）：仍按旧名匹配
+    with pytest.raises(ProtocolError, match="不一致"):
+        device.execute("host_wifi_connect", {"ssid": "Makera-A1SATC-123456"})
+    device.execute("softap_refresh", {"timeout_ms": 5000, "settle_ms": 0})
+    assert device.execute("host_wifi_connect", {"ssid": "Makera-A1SATC-123456"})["connected"] is True
+    device.execute("raw", {"command": "ap disable"})
+    with pytest.raises(ProtocolError, match="热点未开启"):
+        device.execute("host_wifi_connect", {"ssid": "Makera-A1SATC-123456"})
+
+
+def test_host_wifi_connect_real_transport(device: CarveraProtocol, monkeypatch) -> None:
+    """真机链路 host_wifi_connect 走 connect_hotspot：参数透传、HostWifiError 变 ProtocolError。"""
+    monkeypatch.setitem(device.config, "transport", "serial")
+    seen: dict = {}
+
+    def fake_connect(ssid, password, *, timeout_ms, interface, ip_prefix):
+        seen.update(ssid=ssid, password=password, timeout_ms=timeout_ms, interface=interface, ip_prefix=ip_prefix)
+        return {"connected": True, "ssid": ssid, "ip": "192.168.4.2", "message": "ok"}
+
+    monkeypatch.setattr(protocol_module, "connect_hotspot", fake_connect)
+    result = device._host_wifi_connect({"ssid": "Makera-A1SATC-0100017", "password": "12345678", "timeout_ms": 5000})
+    assert result["connected"] is True
+    assert seen == {
+        "ssid": "Makera-A1SATC-0100017", "password": "12345678", "timeout_ms": 5000,
+        "interface": None, "ip_prefix": "192.168.4.",
+    }
+
+    def timeout_connect(ssid, password, *, timeout_ms, interface, ip_prefix):
+        raise HostWifiError(f"{timeout_ms} ms 内未连上热点「{ssid}」并拿到 192.168.4. 网段地址")
+
+    monkeypatch.setattr(protocol_module, "connect_hotspot", timeout_connect)
+    with pytest.raises(ProtocolError, match="电脑连接 WiFi 热点失败.*未连上热点"):
+        device._host_wifi_connect({"ssid": "Makera-A1SATC-0100017"})
+    with pytest.raises(ProtocolError, match="ip_prefix"):
+        device._host_wifi_connect({"ssid": "Makera-A1SATC-0100017", "ip_prefix": "192.168.4"})
 
 
 def test_softap_refresh_rejects_tcp_link(device: CarveraProtocol) -> None:
@@ -720,6 +784,156 @@ def test_probe_commands_never_mark_unacked(device: CarveraProtocol) -> None:
     with pytest.raises(ProtocolError, match="设备响应超时"):
         device.request("?", timeout_ms=150)
     assert device._unacked_command == ""
+
+
+# ---------- 收尾屏障：收尾动作之前先等设备把在执行的指令做完（或停下） ----------
+
+
+class _StateIO(_RecordingIO):
+    """状态可控的桩传输层：? 回当前状态帧，abort 回固件原文（ok + Aborted…），其余指令回 ok；收到实时急停 0x18 后转 Alarm。"""
+
+    def __init__(self, protocol: CarveraProtocol, state: str = "Run") -> None:
+        super().__init__()
+        self._protocol = protocol
+        self.state = state
+        self.probes = 0
+
+    def write(self, data: bytes) -> None:
+        self.writes.append(data)
+        payload = protocol_module.parse_frame(data, self._protocol._variant).payload
+        if payload == b"?":
+            self.probes += 1
+            self._outbox += _status_frame(self._protocol, self.state)
+        elif payload == b"\x18":
+            self.state = "Alarm"
+        elif payload == b"abort":
+            self._outbox += pack_frame(PTYPE_NORMAL_INFO, b"ok\r\nAborted playing or paused file.\r\n", self._protocol._variant)
+        else:
+            self._outbox += pack_frame(PTYPE_NORMAL_INFO, b"ok\r\n", self._protocol._variant)
+
+
+def _settle_setup(device: CarveraProtocol, monkeypatch: pytest.MonkeyPatch, state: str = "Run") -> _StateIO:
+    """收尾屏障走快速轮询，并换上状态可控的桩传输层。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    monkeypatch.setattr(device, "SETTLE_POLL_S", 0.01)
+    monkeypatch.setattr(device, "SETTLE_ABORT_GRACE_S", 0.06)
+    monkeypatch.setattr(device, "SETTLE_ESTOP_WAIT_S", 0.3)
+    device.connect()
+    io = _StateIO(device, state)
+    device._io = io
+    return io
+
+
+def _sent_payloads(device: CarveraProtocol, io: _RecordingIO) -> list[bytes]:
+    return [protocol_module.parse_frame(frame, device._variant).payload for frame in io.writes]
+
+
+@pytest.mark.parametrize(("state", "pending"), [("Idle", ""), ("Idle", "M490.1"), ("Run", ""), ("Alarm", "")])
+def test_settle_device_returns_at_once_when_device_accepts_commands(
+    device: CarveraProtocol, monkeypatch: pytest.MonkeyPatch, state: str, pending: str,
+) -> None:
+    """设备空闲、已 Alarm，或只是主轴旋转 / 规划器排空（Run 但没有未应答指令）：控制台空闲、指令照常受理，不等也不发任何东西。"""
+    io = _settle_setup(device, monkeypatch, state)
+    device._unacked_command, device._unacked_since = pending, time.monotonic() - 5
+    started = time.monotonic()
+    outcome = device.settle_device(5000, hard=True)
+    assert time.monotonic() - started < 0.5
+    assert outcome["settled"] is True and outcome["escalated"] == ""
+    assert outcome["state"] == state and outcome["pending"] == pending
+    assert io.probes == 1 and _sent_payloads(device, io) == [b"?"]
+
+
+def test_settle_device_waits_for_unacked_command_to_finish(
+    device: CarveraProtocol, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """上一条指令没回 ok 且设备仍忙：等到它做完（状态回 Idle）才返回，期间的收尾指令才发得出去。"""
+    io = _settle_setup(device, monkeypatch, "Run")
+    device._unacked_command, device._unacked_since = "M490.1", time.monotonic() - 5
+    timer = threading.Timer(0.15, lambda: setattr(io, "state", "Idle"))
+    timer.daemon = True
+    timer.start()
+    try:
+        outcome = device.settle_device(5000)
+    finally:
+        timer.cancel()
+    assert outcome["settled"] is True and outcome["escalated"] == ""
+    assert outcome["state"] == "Idle" and outcome["pending"] == "M490.1"
+    assert 100 <= outcome["waited_ms"] < 2000 and io.probes >= 3
+    assert set(_sent_payloads(device, io)) == {b"?"}
+
+
+@pytest.mark.parametrize("state", ["Tool", "Home"])
+def test_settle_device_waits_for_tool_script_and_homing(
+    device: CarveraProtocol, monkeypatch: pytest.MonkeyPatch, state: str,
+) -> None:
+    """归零 / 换刀脚本进行中固件不受理新指令（与有没有未应答的指令无关）：等到结束再收尾。"""
+    io = _settle_setup(device, monkeypatch, state)
+    timer = threading.Timer(0.15, lambda: setattr(io, "state", "Idle"))
+    timer.daemon = True
+    timer.start()
+    try:
+        outcome = device.settle_device(5000)
+    finally:
+        timer.cancel()
+    assert outcome["settled"] is True and outcome["escalated"] == ""
+    assert outcome["state"] == "Idle" and outcome["waited_ms"] >= 100 and io.probes >= 3
+
+
+def test_settle_device_aborts_then_gives_up_when_not_operator_stop(
+    device: CarveraProtocol, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """等满仍忙：发 abort 再留一小会儿；不是操作员终止就不升级急停，如实报告设备没停下。"""
+    io = _settle_setup(device, monkeypatch, "Run")
+    device._unacked_command, device._unacked_since = "M6", time.monotonic() - 5
+    started = time.monotonic()
+    outcome = device.settle_device(120)
+    elapsed = time.monotonic() - started
+    sent = _sent_payloads(device, io)
+    assert outcome["escalated"] == "abort" and outcome["settled"] is False
+    assert outcome["state"] == "Run" and outcome["pending"] == "M6"
+    assert sent.count(b"abort") == 1 and b"\x18" not in sent
+    assert 0.1 <= elapsed < 2.0
+
+
+def test_settle_device_estops_after_abort_on_operator_stop(
+    device: CarveraProtocol, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """操作员终止后设备仍不停（abort 管不住的换刀脚本等）：升级实时急停 0x18，设备进 Alarm 才算停下。"""
+    io = _settle_setup(device, monkeypatch, "Tool")
+    outcome = device.settle_device(120, hard=True)
+    sent = _sent_payloads(device, io)
+    assert outcome["escalated"] == "estop" and outcome["settled"] is True and outcome["state"] == "Alarm"
+    assert sent.index(b"abort") < sent.index(b"\x18") and sent.count(b"\x18") == 1
+    assert io.state == "Alarm"
+
+
+def test_settle_device_reports_unsettled_when_status_probe_fails(
+    device: CarveraProtocol, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """状态都问不动（断线）：按未落定返回，不发 abort / 急停，也不抛错。"""
+    device.BUSY_PROBE_TIMEOUT_MS = 200
+    device.connect()
+    io = _RecordingIO()
+    device._io = io
+    outcome = device.settle_device(1000, hard=True)
+    assert outcome["settled"] is False and outcome["escalated"] == ""
+    assert _sent_payloads(device, io) == [b"?"]
+
+
+def test_settle_device_never_raises_when_wait_is_interrupted(
+    device: CarveraProtocol, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """等待期间被外部打断（CommandInterrupted 继承 BaseException）：按未落定返回，不把异常带进收尾。"""
+    io = _settle_setup(device, monkeypatch, "Run")
+    device._unacked_command, device._unacked_since = "M6", time.monotonic() - 5
+
+    def broken_sleep(seconds: float) -> None:
+        raise CommandInterrupted("模拟等待被打断")
+
+    monkeypatch.setattr(device, "_sleep", broken_sleep)
+    outcome = device.settle_device(1000, hard=True)
+    assert outcome["settled"] is False and outcome["escalated"] == "" and outcome["pending"] == "M6"
+    assert set(_sent_payloads(device, io)) == {b"?"}
 
 
 def test_raw_frame_empty_reply_appends_busy_note(device: CarveraProtocol) -> None:

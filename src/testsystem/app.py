@@ -61,7 +61,7 @@ from .carvera import (
     parse_hex_bytes,
 )
 from .comm_resources import RESOURCES, resource_key, resource_label
-from .compiler import ScriptValidationError, compile_script, iter_test_nodes
+from .compiler import ScriptValidationError, compile_script, iter_test_nodes, lint_script
 from .config import active_settings
 from .config import data_dir as config_data_dir
 from .config import static_dir
@@ -105,7 +105,18 @@ from .mes_master import MESMasterConflictError, MESMasterData, MESMasterError, M
 from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS, describe_comm_config
 from .protocols import ProtocolError, create_protocol, discover_carvera_devices, protocol_type_info
 from .signals import SignalError, normalize_signals, read_signals, signal_catalog
-from .updater import UpdateError, UpdateManager, settle_pending_update
+from .updater import (
+    UpdateError,
+    UpdateManager,
+    discard_leftover,
+    is_newer_version,
+    parse_package_name,
+    platform_tag,
+    receive_upload,
+    settle_pending_update,
+    updates_dir,
+    verify_archive,
+)
 from .utils import (
     attachment_headers,
     json_dumps,
@@ -201,8 +212,15 @@ def _json_safe(value: Any) -> Any:
 
 @app.exception_handler(RequestValidationError)
 async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
-    """参数校验失败统一回 422：错误里的非法输入（NaN / Infinity 等）先转成 JSON 安全的文本。"""
-    errors = [{key: _json_safe(item) for key, item in error.items()} for error in exc.errors()]
+    """参数校验失败统一回 422：错误里的非法输入（NaN / Infinity 等）先转成 JSON 安全的文本。
+
+    pydantic 的错误条目默认带 input/url：input 会把用户提交的口令等敏感字段原样回显进响应
+    （第四轮测试 BUG-28），url 是文档链接，都不外发——只保留字段位置、原因、类型与约束值。
+    """
+    errors = [
+        {key: _json_safe(item) for key, item in error.items() if key not in ("input", "url")}
+        for error in exc.errors()
+    ]
     return JSONResponse(status_code=422, content={"detail": errors})
 
 
@@ -390,6 +408,8 @@ class SettingsPayload(BaseModel):
     sn_hub_guard: bool | None = None
     sn_offline_policy: str | None = Field(default=None, pattern="^(local|allow|forbid)$")
     auto_upload: bool | None = None
+    # 调试模式：同步与自动查找强制停用、运行不进同步发包队列，页面顶部常显调试横幅（仅管理员可切）
+    debug_mode: bool | None = None
     # 测试报告本地归档目录：相对路径按数据目录解析，空 = 关闭（设置页可以填任意本地/网络盘路径）
     report_save_dir: str | None = Field(default=None, max_length=500)
     max_retests: int | None = Field(default=None, ge=0, le=20)
@@ -1091,11 +1111,13 @@ def _validate_mes_config(config: dict[str, Any]) -> None:
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     """健康检查（免登录）：服务标识（启动器据此分辨“已在运行”与“残留进程”）、状态、时间、终端工站，
-    以及本机主数据版本——主服务端下发了新的流程 / 产品 / 工站 / 固件时版本会变，页面据此刷新列表。"""
+    以及本机主数据版本——主服务端下发了新的流程 / 产品 / 工站 / 固件时版本会变，页面据此刷新列表。
+    ``debug_mode`` 给页面顶部的调试横幅用（健康检查 5 秒轮询一次，开关后横幅自己跟着变）。"""
     return {
         "status": "ok", "service": "testsystem", "version": APP_VERSION,
         "time": utc_now(), "station": database.setting("station_id"),
         "master_revision": hub_master.data_revision(database),
+        "debug_mode": bool(database.setting("debug_mode", False)),
     }
 
 
@@ -1235,12 +1257,16 @@ def create_script(payload: ScriptPayload) -> dict[str, Any]:
 
 @app.post("/api/scripts/validate")
 def validate_script(payload: ScriptPayload) -> dict[str, Any]:
-    """仅编译校验不保存：返回是否通过、错误列表或规范化后的定义。"""
+    """仅编译校验不保存：返回是否通过、错误列表或规范化后的定义。
+
+    warnings 是编译提醒（不阻断保存）：如动作类指令后紧跟读状态、中间没有等待动作，文案以节点路径开头，前端可定位。
+    """
+    warnings = lint_script(payload.definition)
     try:
         compiled = compile_script(payload.definition, _comm_item_types(), _comm_item_configs())
     except ScriptValidationError as exc:
-        return {"valid": False, "errors": exc.errors}
-    return {"valid": True, "message": f"校验通过，共 {len(compiled['steps'])} 个测试项", "compiled": compiled}
+        return {"valid": False, "errors": exc.errors, "warnings": warnings}
+    return {"valid": True, "message": f"校验通过，共 {len(compiled['steps'])} 个测试项", "compiled": compiled, "warnings": warnings}
 
 
 #: 上传的导入表格大小上限（流程表格通常只有几十 KB）
@@ -2981,6 +3007,9 @@ def save_settings(payload: SettingsPayload) -> dict[str, Any]:
             if not value and key in _REQUIRED_SETTING_LABELS:
                 raise HTTPException(422, f"{_REQUIRED_SETTING_LABELS[key]}不能为空")
         database.save_setting(key, value)
+    if "debug_mode" in changes:
+        # 调试模式开关立刻作用于同步后台线程：开了就停推停拉停查找，关了马上恢复（不等下一轮轮询）
+        sync_manager.config_changed()
     return get_settings()
 
 
@@ -4328,11 +4357,57 @@ def update_check() -> dict[str, Any]:
 def update_install() -> dict[str, Any]:
     """安装已就绪的更新包并重启服务（仅管理员，打包版才支持）。
 
-    响应先返回，随后服务优雅停机，由更新脚本换目录（保留数据与配置）并拉起新版本；
-    新版本起不来时脚本会自动回滚到旧版本。页面在响应后轮询健康检查等它回来。
+    安装前先留一份数据快照（数据库 + 数据目录下的全部现网数据，备份不了就不装）；响应先返回，
+    随后服务优雅停机，由更新脚本在程序目录外换掉程序目录（数据目录与配置在程序目录旁边，不受影响）
+    并拉起新版本；新版本起不来时脚本会自动回滚。页面在响应后轮询健康检查等它回来。
     """
     try:
-        return update_manager.install_now(busy_reason=_update_busy_reason())
+        return update_manager.install_now(busy_reason=_update_busy_reason(), backups=backups)
+    except UpdateError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/update/upload", status_code=201)
+async def update_upload(request: Request, name: str = Query(min_length=1, max_length=255)) -> dict[str, Any]:
+    """上传本地的更新包给本机安装（仅管理员）：没有接入主服务端的终端也能在线更新。
+
+    请求体是包的原始字节（文件名走查询参数，与主服务端上传同形），边收边落到数据目录的 ``updates/``；
+    收完校验压缩包并解包到程序目录外的暂存目录，之后的「安装并重启」与主服务端分发的包走同一条流程。
+    文件名要符合规则、平台要与本机一致、版本要比当前新。
+    """
+    filename = str(name).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    parsed = parse_package_name(filename)
+    if parsed is None:
+        raise HTTPException(422, f"更新包名 {filename!r} 不符合命名规则（应为 testsystem-<版本>-<平台>.zip 或 .tar.gz）")
+    if parsed["platform"] != platform_tag():
+        raise HTTPException(422, f"更新包平台是 {parsed['platform']}，本机是 {platform_tag()}，不能安装")
+    if not is_newer_version(parsed["version"], APP_VERSION):
+        raise HTTPException(409, f"更新包版本（v{parsed['version']}）不比当前版本（v{APP_VERSION}）新")
+    archive = updates_dir() / parsed["filename"]
+    try:
+        await receive_upload(request.stream(), archive.parent, archive.name)
+        verify_archive(archive, parsed)
+        return await run_in_threadpool(update_manager.stage_local, archive)
+    except UpdateError as exc:
+        archive.unlink(missing_ok=True)
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/update/local")
+def update_local_discard() -> dict[str, Any]:
+    """丢掉本地上传的更新包（暂存目录与上传的文件一并删掉），回到空闲状态。"""
+    return update_manager.clear_local()
+
+
+@app.delete("/api/update/leftovers")
+def update_leftover_discard(path: str = Query(min_length=1, max_length=1000)) -> dict[str, Any]:
+    """删除一个更新留下的目录（仅管理员）：``path`` 要与状态接口列出的残留目录一致。
+
+    只删不带现网数据的两类——上一版程序目录（.old）与启动失败已回滚的那一版（.failed-*）；
+    含数据或配置的旧目录（.old-kept-*）不在这里删，要人核对过数据再手工删。
+    """
+    try:
+        return discard_leftover(path)
     except UpdateError as exc:
         raise HTTPException(409, str(exc)) from exc
 

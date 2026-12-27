@@ -184,6 +184,18 @@ def test_busy_guard_snapshot_and_diagnose_polling_switch(admin: TestClient, monk
 
     # 关闭 diagnose 轮询后只跑 ? 状态轮询；重新打开后恢复
     admin.post("/api/manual/carvera/polling", json={"diagnose": False})
+
+    def diag_polls() -> int:
+        return admin.get("/api/manual/carvera/state").json()["stats"]["diag_polls"]
+
+    # 关开关的那一刻可能有一轮 diagnose 轮询已经在路上（它出发时开关还开着，返回后才计数）：
+    # 机器忙时这一轮会晚落地，先等计数稳定再取基线，别把这一轮算成「关了还在轮询」
+    def diag_settled() -> bool:
+        before = diag_polls()
+        time.sleep(1.1)
+        return diag_polls() == before
+
+    assert _wait_for(diag_settled, timeout_s=6.0), "关闭 diagnose 轮询后计数仍在增长"
     s0 = admin.get("/api/manual/carvera/state").json()
     assert s0["diagnose_polling"] is False
     time.sleep(1.1)

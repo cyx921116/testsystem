@@ -21,7 +21,7 @@ from urllib.parse import quote
 BB_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BB_DIR))
 
-from bb_common import Client, Env, Recorder, unique_sn  # noqa: E402
+from bb_common import Client, Env, Recorder, record_crash, unique_sn  # noqa: E402
 
 MODULE = "auth_sys"
 
@@ -160,6 +160,8 @@ def main() -> int:
     try:
         env.start()
         run_cases(rec, env)
+    except Exception as exc:  # noqa: BLE001 - 驱动脚本中途异常也要落一条失败用例，汇总照常出
+        record_crash(MODULE, exc)
     finally:
         env.stop()
     summarize(rec)
@@ -176,12 +178,26 @@ def run_cases(rec: Recorder, env: Env) -> None:
               "200，含 status/service/version/time/station/master_revision", f"{status} {body}")
 
     status, body, _ = new_client(env).get("/api/auth/login-hints")
+    accounts = (body or {}).get("accounts") if isinstance(body, dict) else None
+    # v0.13.1 起 login_hints 缺省关闭（不再向未登录浏览器下发初始账号明文，见 CHANGELOG）；
+    # 开关只在启动配置：TESTSYSTEM_LOGIN_HINTS 环境变量 / 配置文件 [security] login_hints（config.login_hints_enabled），
+    # 没有运行时设置接口，所以这里用带 extra 环境变量的重启打开开关（此时还没有任何登录会话，重启不影响别的用例）。
+    rec.check("AUTH-002", "login-hints 默认关闭：quick_fill=false、accounts 为空",
+              status == 200 and body.get("quick_fill") is False and accounts == [],
+              "200，quick_fill=false、accounts=[]（config.login_hints_enabled 缺省 false；CHANGELOG v0.13.1）",
+              f"{status} {body}")
+
+    # 带环境变量重启打开开关：数据目录与虚拟设备/MES 不动，DB 与账号保留（Env.restart 自带旧日志改名重试）
+    if not env.restart(extra={"TESTSYSTEM_LOGIN_HINTS": "true"}):
+        raise RuntimeError("auth_sys 服务重启失败，见 results/server_auth_sys.log / .prev.log")
+    status, body, _ = new_client(env).get("/api/auth/login-hints")
     accounts = {item["username"]: item for item in (body or {}).get("accounts", [])} if isinstance(body, dict) else {}
-    rec.check("AUTH-002", "login-hints 初始提示 admin/operator（仍在用初始密码）",
-              status == 200 and body.get("quick_fill") is True and set(accounts) == {"admin", "operator"}
+    rec.check("AUTH-002b", "TESTSYSTEM_LOGIN_HINTS=true 重启后提示 admin/operator（仍在用初始密码）",
+              status == 200 and body.get("quick_fill") is True
+              and set(accounts) == {"admin", "operator"}
               and accounts.get("admin", {}).get("password") == "admin123"
               and accounts.get("operator", {}).get("password") == "operator123",
-              "200，quick_fill=true，accounts 含 admin(admin123)/operator(operator123)", f"{status} {body}")
+              "重启后 200，quick_fill=true，accounts 含 admin(admin123)/operator(operator123)", f"{status} {body}")
 
     anon = new_client(env)
     probes = [anon.get("/api/auth/me"), anon.get("/api/settings"), anon.get("/api/dashboard"),
@@ -561,9 +577,12 @@ def run_cases(rec: Recorder, env: Env) -> None:
               boundary=True)
     status, body, _ = new_client(env).get("/api/auth/login-hints")
     names = {item["username"] for item in body.get("accounts", [])} if isinstance(body, dict) else set()
+    # 开关已在 AUTH-002b 通过 TESTSYSTEM_LOGIN_HINTS=true 重启打开；改密作废提示缓存（auth._update_password），
+    # admin 改密后不再满足「仍是初始密码」，从提示中消失，operator 未改密仍在。
     rec.check("AUTH-084", "admin 改密后 login-hints 中 admin 消失，operator（未改密）仍在",
-              status == 200 and "admin" not in names and "operator" in names,
-              "200，accounts 只含 operator", f"{status} {body}")
+              status == 200 and isinstance(body, dict) and body.get("quick_fill") is True
+              and "admin" not in names and names == {"operator"},
+              "200，quick_fill=true，accounts 只含 operator", f"{status} {body}")
 
     # ---------------- 6. 系统设置 ----------------
     status, body, _ = admin.get("/api/settings")

@@ -5,10 +5,12 @@ import { onBeforeRouteLeave } from "vue-router";
 import { ApiError, api, apiBlob } from "../lib/api";
 import { clone, downloadBlob, downloadText, fileTimestamp } from "../lib/format";
 import type { MasterItem, ScriptInfo, TestRun } from "../lib/types";
-import { createNode, retryAskStats, setAllRetryAsk } from "../flow/model";
+import { createAction, createNode, defaultExecuteParams, firstCarveraComm, retryAskStats, setAllRetryAsk } from "../flow/model";
 import { actionTitle } from "../flow/actionText";
+import type { Action } from "../flow/types";
 import { flowClipboard, clearFlowClipboard } from "../flow/clipboard";
 import FlowTimelineEditor from "../flow/FlowTimelineEditor.vue";
+import FinishActionsEditor from "../flow/FinishActionsEditor.vue";
 import StepListEditor from "../flow/StepListEditor.vue";
 import OutlineEditor from "../flow/OutlineEditor.vue";
 import JsonFlowEditor from "../flow/JsonFlowEditor.vue";
@@ -43,7 +45,7 @@ const librarySummary = computed(() => {
   return `共 ${total} 条流程 · ${enabled} 条启用`;
 });
 const mode = ref<"list" | "outline" | "timeline" | "json">("timeline");
-const validation = ref<{ valid: boolean; message?: string; errors?: string[] } | null>(null);
+const validation = ref<{ valid: boolean; message?: string; errors?: string[]; warnings?: string[] } | null>(null);
 
 // 流程库视图记忆（sessionStorage，按标签页保存）：离开本页再回来恢复上次的分组展开、滚动位置、选中流程与筛选
 interface LibraryViewState {
@@ -783,6 +785,47 @@ function onMetaInput(key: string, event: Event) {
   draft.value = next;
 }
 
+// ---------- 运行收尾动作（finish_actions） ----------
+// 整场运行结束后执行的动作，三档：默认（不写该字段）= 流程含 Carvera 测试项时关主轴 / 退出激光模式 / 关外部输出；
+// 自定义 = 逐条编辑（切过来时先带出默认三件套再改）；不执行 = 空数组。与后端 resolve_finish_actions 同一口径。
+const DEFAULT_FINISH_OPERATIONS = ["spindle_off", "laser_exit", "ext_out_off"];
+const finishMode = computed<"default" | "custom" | "none">(() => {
+  const value = draft.value?.finish_actions;
+  if (value === undefined || value === null) return "default";
+  return Array.isArray(value) && value.length ? "custom" : "none";
+});
+/** 运行收尾默认用的通讯项：流程里第一个 Carvera 测试项的通讯项；空串 = 流程里没有 Carvera 测试项（默认档什么都不执行）。 */
+const finishDefaultComm = computed(() => (draft.value ? firstCarveraComm(draft.value) : ""));
+const finishReadonlyText = computed(() => ({
+  default: finishDefaultComm.value ? "默认（关主轴 / 退出激光模式 / 关外部输出）" : "默认（无 Carvera 测试项，不执行）",
+  custom: `自定义 ${((draft.value?.finish_actions as unknown[]) || []).length} 个动作`,
+  none: "不执行",
+})[finishMode.value]);
+
+function onFinishModeChange(event: Event) {
+  if (!draft.value || readonly.value) return;
+  if (mode.value === "json" && jsonDirty.value) {
+    toast("JSON 里还有无法解析的内容，请先修正或切回流程图编辑再切换运行收尾", "error");
+    return;
+  }
+  const value = (event.target as HTMLSelectElement).value;
+  // 不可变替换：撤销历史保存的是草稿引用
+  const next = { ...draft.value };
+  if (value === "default") delete next.finish_actions;
+  else if (value === "none") next.finish_actions = [];
+  else {
+    next.finish_actions = DEFAULT_FINISH_OPERATIONS.map((operation) => ({
+      ...createAction("execute", "carvera"), operation, params: defaultExecuteParams(operation, "carvera"),
+    }));
+  }
+  draft.value = next;
+}
+
+function setFinishActions(actions: Action[]) {
+  if (!draft.value || readonly.value) return;
+  draft.value = { ...draft.value, finish_actions: actions };
+}
+
 /** 主数据下拉选项：启用行 + 当前值兜底（已停用/不适用于当前产品/不在主数据时保留并标注）。 */
 function masterOptions(
   items: MasterItem[],
@@ -849,12 +892,15 @@ async function locateError(error: string) {
 /** 编译校验草稿并展示结果；返回是否通过。可传入要校验的定义（保存时校验提交快照，而不是此刻的草稿）。 */
 async function validateScript(showSuccess = true, target?: unknown): Promise<boolean> {
   try {
-    const result = await api<{ valid: boolean; message?: string; errors?: string[] }>("/api/scripts/validate", {
+    const result = await api<{ valid: boolean; message?: string; errors?: string[]; warnings?: string[] }>("/api/scripts/validate", {
       method: "POST",
       body: { definition: target ?? draft.value },
     });
     validation.value = result;
-    if (showSuccess && result.valid) toast("脚本编译校验通过", "success");
+    // warnings（编译提醒）不阻断保存：动作类指令后紧跟读状态、中间没有等待动作之类的隐患，列在结果区供人判断
+    if (showSuccess && result.valid) {
+      toast(result.warnings?.length ? `脚本编译校验通过（有 ${result.warnings.length} 条提醒，见下方）` : "脚本编译校验通过", "success");
+    }
     return result.valid;
   } catch (error) {
     validation.value = { valid: false, errors: [(error as Error).message] };
@@ -1363,11 +1409,29 @@ function onSaveShortcut(event: KeyboardEvent) {
                   <small v-if="retryAskState.total">{{ allRetryAsk ? retryAskState.total : partialRetryAsk ? `${retryAskState.enabled}/${retryAskState.total}` : "" }}</small>
                 </label>
               </div>
+              <div class="param-group">
+                <span class="pg-title">运行收尾</span>
+                <div class="pg-field">
+                  <span>整场结束</span>
+                  <select
+                    class="pg-finish"
+                    :value="finishMode"
+                    aria-label="运行收尾动作"
+                    :title="finishMode === 'custom' ? '整场运行结束后按下方列表逐条执行收尾动作' : '整场运行结束后（通过 / 失败 / 终止）先等设备把在执行的指令做完，再关主轴 / 退出激光模式 / 关外部输出；测试项自己的收尾清理漏写或没生效时兜底'"
+                    @change="onFinishModeChange($event)"
+                  >
+                    <option value="default">{{ finishDefaultComm ? "默认：关主轴 · 退出激光模式 · 关外部输出" : "默认（无 Carvera 测试项，不执行）" }}</option>
+                    <option value="custom">自定义动作</option>
+                    <option value="none">不执行</option>
+                  </select>
+                </div>
+              </div>
             </template>
             <div v-else class="param-group is-readonly">
               <span class="pg-title">流程归属</span>
               <span class="pg-static">产品：{{ draft.product_model || "未绑定" }}</span>
               <span class="pg-static">工站：{{ draft.station_code || "不限工站" }}</span>
+              <span class="pg-static">运行收尾：{{ finishReadonlyText }}</span>
             </div>
             <button
               v-if="mode === 'timeline'"
@@ -1399,6 +1463,19 @@ function onSaveShortcut(event: KeyboardEvent) {
               </li>
             </ul>
           </div>
+          <div v-if="validation.warnings?.length" class="validation warn">
+            <strong>编译提醒 {{ validation.warnings.length }} 条（不影响保存，点条目定位到动作所在的测试项）</strong>
+            <ul>
+              <li v-for="(warning, index) in validation.warnings" :key="index">
+                <button type="button" class="validation-locate" title="点击在流程图中定位该测试项" @click="locateError(warning)">{{ warning }}</button>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- 运行收尾动作（自定义档）：整场运行结束后执行的动作列表，通讯项默认跟随流程里第一个 Carvera 测试项 -->
+        <div v-if="draft && finishMode === 'custom'" class="finish-panel">
+          <FinishActionsEditor :actions="draft.finish_actions || []" :default-comm="finishDefaultComm" :simple="simpleMode" @change="setFinishActions" />
         </div>
 
         <!-- 跨脚本剪贴板（单个动作 / 整个步骤或节点）：切流程不清空 -->
@@ -1703,6 +1780,7 @@ function onSaveShortcut(event: KeyboardEvent) {
 .pg-field select:focus, .pg-field input:focus { background: var(--surface-2); }
 .pg-field select.pg-product { max-width: 215px; }
 .pg-field select.pg-station { max-width: 235px; }
+.pg-field select.pg-finish { max-width: 268px; }
 .pg-field input.pg-num { width: 42px; text-align: center; }
 .pg-field select option { background: var(--surface-2); color: var(--text); }
 .pg-static { color: var(--text-2); font-size: 11.5px; white-space: nowrap; }
@@ -1732,10 +1810,16 @@ function onSaveShortcut(event: KeyboardEvent) {
 
 /* 编译校验结果条：错误可点击，在流程图中定位对应节点 */
 .validation-area { padding: 10px 16px 0; }
+.finish-panel { padding: 0 16px 12px; border-top: 1px solid transparent; }
 .validation { padding: 11px 14px; border-radius: var(--radius); font-size: 12.5px; }
 .validation.success { background: var(--pass-soft); border: 1px solid color-mix(in srgb, var(--pass) 40%, transparent); color: var(--pass); }
 .validation.error { background: var(--fail-soft); border: 1px solid color-mix(in srgb, var(--fail) 40%, transparent); color: var(--fail); }
 .validation.error ul { margin: 6px 0 0; padding-left: 18px; }
+.validation + .validation { margin-top: 8px; }
+/* 编译提醒：黄色警示条（不是错误，不阻断保存） */
+.validation.warn { background: var(--warning-soft); border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent); color: var(--text); }
+.validation.warn ul { margin: 6px 0 0; padding-left: 18px; }
+.validation.warn .validation-locate { max-width: 100%; line-height: 1.55; white-space: normal; }
 .validation-locate { padding: 0; border: none; background: transparent; color: inherit; font-size: inherit; text-align: left; cursor: pointer; }
 .validation-locate:hover { text-decoration: underline; }
 
@@ -1795,6 +1879,7 @@ function onSaveShortcut(event: KeyboardEvent) {
   .editor-head-row { padding: 10px 12px; }
   .editor-meta { padding: 6px 12px; }
   .validation-area { padding: 8px 12px 0; }
+  .finish-panel { padding: 0 12px 10px; }
   .editor-body { padding: 10px 10px 12px; }
 }
 </style>

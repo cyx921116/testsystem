@@ -2,7 +2,8 @@
 /**
  * 机器配置标签页：读写设备 SD 卡 config.txt（官方控制器同源的键目录）。
  *
- * - 取值：config-get sd <key>（逐键查询，设备互斥锁内串行执行，整页约 1~3 秒）；
+ * - 取值：config-get sd <key>（逐键查询；后端手动会话是单锁且设备忙时直接拒绝不排队，
+ *   所以整页取值必须逐条顺序下发，读到的值即时上屏，不再等整页读完）；
  * - 写入：改过的键统一「应用」，逐键 config-set sd <key> <value>，失败的键逐条提示；
  * - 恢复页：恢复默认（RESTORE）/ 保存为默认（DEFAULT）走 config-restore / config-default，
  *   与官方控制器一致要求输入大写确认词防误触。
@@ -17,6 +18,8 @@ import { toast } from "../stores/toast";
 type Section = "basic" | "advanced" | "restore";
 const section = ref<Section>("basic");
 const loading = ref(false);
+/** 本轮已读到的键数（工具栏按钮上显示进度） */
+const readCount = ref(0);
 const applying = ref(false);
 const values = reactive<Record<string, string>>({});
 const failed = reactive<Record<string, string>>({});
@@ -37,12 +40,24 @@ async function execute<T>(operation: string, params: Record<string, unknown>): P
   return result.result;
 }
 
-/** 逐键读取当前值并记录原始值：失败的键记进 failed（值留空），不阻塞其他键。 */
+/**
+ * 读取轮次令牌：后端手动会话单锁、设备忙时直接拒绝（不排队），并发多条 config_get 只会有一条拿到锁，
+ * 其余全部报「设备忙」——整页取值必须逐键串行下发。重新读取/断开时令牌递增，旧轮次读完当前键就停。
+ */
+let loadGeneration = 0;
+
+/** 逐键串行读取当前值并记录原始值：失败的键记进 failed（值留空），不阻塞其他键。 */
 async function loadAllWithOriginals() {
+  const generation = ++loadGeneration;
   loading.value = true;
+  readCount.value = 0;
   Object.keys(failed).forEach((key) => delete failed[key]);
   Object.keys(dirty).forEach((key) => delete dirty[key]);
-  await Promise.allSettled(MACHINE_CONFIG_KEYS.map(async (key) => { await loadOne(key); }));
+  for (const key of MACHINE_CONFIG_KEYS) {
+    if (generation !== loadGeneration || !connected.value) return;
+    await loadOne(key);
+    readCount.value += 1;
+  }
   loading.value = false;
 }
 
@@ -53,6 +68,8 @@ function originalOf(entry: MachineConfigEntry): string {
 }
 
 async function loadOne(key: string) {
+  // 读取期间（值是逐条上屏的）用户已经改过的键不覆盖：它的原值留空，按「未应用」处理
+  if (dirty[key]) return;
   try {
     originals[key] = String(await execute<string>("config_get", { key }));
     values[key] = originals[key];
@@ -62,9 +79,13 @@ async function loadOne(key: string) {
   }
 }
 
-// connected 首次转真时整页取值
+// connected 首次转真时整页取值；断开时让在途的读取轮次停在当前键，不再对已断开的会话继续下发
 watch(connected, (value) => {
   if (value) void loadAllWithOriginals();
+  else {
+    loadGeneration += 1;
+    loading.value = false;
+  }
 }, { immediate: true });
 
 function onEdit(entry: MachineConfigEntry, value: string) {
@@ -154,14 +175,14 @@ const groupsBySection = computed(() =>
           @click="apply"
         >{{ applying ? "写入中…" : "应用" }}</button>
         <button type="button" class="btn btn-secondary" :disabled="!connected || loading" @click="loadAllWithOriginals">
-          {{ loading ? "读取中…" : "重新读取" }}
+          {{ loading ? `读取中 ${readCount}/${MACHINE_CONFIG_KEYS.length}` : "重新读取" }}
         </button>
       </div>
     </div>
 
     <div v-if="!connected" class="config-empty">连接设备后可读取与修改机器配置（与手动控制共享同一连接）。</div>
-    <div v-else-if="loading" class="config-empty">正在读取 {{ MACHINE_CONFIG_KEYS.length }} 个参数…</div>
 
+    <!-- 读取期间照常渲染分组：逐键串行取值要几秒，读到的值即时上屏，进度见工具栏按钮 -->
     <template v-else>
       <div v-if="section !== 'restore'" class="config-groups">
         <div v-for="group in groupsBySection" :key="group.group" class="config-group">

@@ -23,7 +23,7 @@ from pathlib import Path
 BB_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BB_DIR))
 from bb_common import (  # noqa: E402
-    ENVS_DIR, HUB_ROUTES, MAIN_ROUTES, RESULTS_DIR, Client, Env, Recorder, unique_sn,
+    ENVS_DIR, HUB_ROUTES, RESULTS_DIR, Client, Env, Recorder, unique_sn,
 )
 from sandbox import FAILING_FLOW, SIMULATOR_FLOW  # noqa: E402
 
@@ -641,7 +641,7 @@ def phase_outbox():
     sn = unique_sn("RGOB")
     state = run_test(pass_sid, sn)
     assert state.get("status") == "PASS", f"运行未 PASS: {state.get('status')}"
-    run_id, report_no = state["id"], state["report_no"]
+    run_id = state["id"]
     # 抢先用协议终端把同一 run_id 以别的工站/报告号落库 → 终端上行必撞 run_station_conflict
     s, b, _ = v1("POST", "/api/v1/ingest/run", TOK["P2"],
                  bundle(run_id, "RG-SN-PREEMPT", "RG-RPT-PREEMPT", "RG-P2", DEV["P2"]))
@@ -666,16 +666,21 @@ def phase_outbox():
     check("不再无限重试：8s 后 pending 仍 0、错误条数不增长", status2.get("pending_total", -1) == 0 and n_err1 <= n_err0,
           "pending=0 且 errors 不增", f"pending={status2.get('pending_total')} errors {n_err0}→{n_err1}")
     if entry:
+        # v0.15 起：没有可重发内容的失败（被 409 拒收、原内容已丢弃的运行包）重试不再假装成功——
+        # 回 422 并提示放弃，要用 discard 了结；了结后 pending 仍为 0、错误条目不复活
         s, b, _ = tadmin.post(f"/api/hub/errors/{entry['id']}/retry")
+        check("errors retry：run 坏数据无可重发内容 → 422 并提示放弃（不假装已重新排队）",
+              s == 422 and "放弃" in str(b), "422 提示放弃", f"HTTP {s} {str(b)[:150]}", boundary=True)
+        s2, _b2, _ = tadmin.post(f"/api/hub/errors/{entry['id']}/discard")
         time.sleep(3)
         _, errs, _ = tadmin.get("/api/hub/errors")
         resolved = all(e["id"] != entry["id"] for e in errs)
         _, st3, _ = tadmin.get("/api/hub/status")
-        check("errors retry → 200 且失败记录被处理（run 坏数据无可重排队列，记录解决、不复活风暴）",
-              s == 200 and resolved and st3.get("pending_total", -1) == 0,
-              "200 记录解决 pending=0", f"HTTP {s} resolved={resolved} pending={st3.get('pending_total')}")
+        check("errors discard → 200 且失败记录解决（pending=0，不复活风暴）",
+              s2 == 200 and resolved and st3.get("pending_total", -1) == 0,
+              "200 记录解决 pending=0", f"HTTP {s2} resolved={resolved} pending={st3.get('pending_total')}")
     else:
-        check("errors retry → 200 且失败记录被处理", False, "有错误条目", "无")
+        check("errors retry/discard → 失败记录被处理", False, "有错误条目", "无")
     st("retry 不存在的失败记录 → 404", tadmin.post("/api/hub/errors/999999/retry"), 404, boundary=True)
 
 

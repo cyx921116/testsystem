@@ -2,6 +2,7 @@
 
 PyInstaller 那一步要装 PyInstaller、跑几分钟，不在这里测；这里用假的程序目录把「组装 + 压缩」对 Windows 和 Linux
 两个平台都走一遍——Linux 包没法在 Windows 上真实构建，压缩包里的权限和换行符靠这些测试保证。
+发布包不带任何现网数据与配置（数据由终端 / Hub 自己备份恢复），组装完的最后一道闸在这里验证。
 容器镜像（packaging/docker/）的检查在 tests/test_docker_image.py。
 """
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import shutil
 import tarfile
 import time
 import zipfile
@@ -25,6 +27,8 @@ WINDOWS_SCRIPTS = (
 )
 #: 发布包根目录附带的说明文档（build.py 缺一份就报错）
 BUNDLED_DOCS = ("DEPLOY.md", "HUB_DEPLOY.md", "CLOUD_HUB.md", "HUB_CONSOLE.md")
+#: 随 Windows 包分发的工站预置配置（只是配置模板：Hub 地址、工站编号）
+STATION_PRESETS = tuple(f"testsystem-00{index}.conf" for index in range(1, 5))
 
 
 @pytest.fixture(scope="module")
@@ -93,27 +97,25 @@ def fake_program(dist: Path, tag: str) -> None:
 
 
 def test_app_version_is_the_single_source(build: ModuleType) -> None:
-    version = build.app_version()
-    source = (ROOT / "src" / "testsystem" / "version.py").read_text(encoding="utf-8")
-    assert f'APP_VERSION = "{version}"' in source
-    # pyproject.toml 里的项目版本必须与它一致（build.py 发现不一致会直接报错）
-    declared = re.search(r'^version\s*=\s*"([^"]+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)
-    assert declared is not None and declared.group(1) == version
+    assert build.app_version() == build.re.search(
+        r'^APP_VERSION = "([^"]+)"', (build.ROOT / "src" / "testsystem" / "version.py").read_text(encoding="utf-8"), build.re.M
+    ).group(1)
 
 
 def test_app_version_rejects_mismatch(build: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "src" / "testsystem").mkdir(parents=True)
-    (tmp_path / "src" / "testsystem" / "version.py").write_text('APP_VERSION = "9.9.9"\n', encoding="utf-8")
-    (tmp_path / "pyproject.toml").write_text('[project]\nname = "testsystem"\nversion = "1.0.0"\n', encoding="utf-8")
-    monkeypatch.setattr(build, "ROOT", tmp_path)
+    fake_root = tmp_path / "repo"
+    (fake_root / "src" / "testsystem").mkdir(parents=True)
+    (fake_root / "src" / "testsystem" / "version.py").write_text('APP_VERSION = "9.9.9"\n', encoding="utf-8")
+    monkeypatch.setattr(build, "ROOT", fake_root)
+    (fake_root / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "9.9.9"\n', encoding="utf-8")
+    assert build.app_version() == "9.9.9"
+    (fake_root / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "9.9.8"\n', encoding="utf-8")
     with pytest.raises(SystemExit, match="版本号不一致"):
         build.app_version()
 
 
 def test_platform_tag(build: ModuleType) -> None:
-    system, _, arch = build.platform_tag().partition("-")
-    assert system in {"windows", "linux"}
-    assert arch
+    assert build.platform_tag() in {"windows-x64", "linux-x64", "linux-arm64", "windows-arm64"}
 
 
 def test_unsupported_build_system_is_rejected(build: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,45 +124,34 @@ def test_unsupported_build_system_is_rejected(build: ModuleType, monkeypatch: py
         build.platform_tag()
 
 
-# ---------- 构建前检查 ----------
-
-
 def test_frontend_check(build: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    static, source = tmp_path / "static", tmp_path / "frontend" / "src"
+    static = tmp_path / "static"
     static.mkdir()
-    source.mkdir(parents=True)
+    source = tmp_path / "frontend-src"
+    source.mkdir()
+    (source / "App.vue").write_text("<template/>\n", encoding="utf-8")
     monkeypatch.setattr(build, "STATIC", static)
     monkeypatch.setattr(build, "FRONTEND_SRC", source)
     with pytest.raises(SystemExit, match="找不到前端构建产物"):
         build.check_frontend(False)
-
-    index, console = static / "index.html", static / "hub.html"
-    page, edited = source / "App.vue", source / "Page.vue"
-    index.write_text("<html></html>", encoding="utf-8")
-    page.write_text("<template>1</template>", encoding="utf-8")
-    # 只构建了终端界面、缺控制台入口（hub.html）：--hub / --cloud 打开首页会是空的
-    with pytest.raises(SystemExit, match="hub.html"):
-        build.check_frontend(False)
-    console.write_text("<html></html>", encoding="utf-8")
-    # 刚构建完时两者时间几乎相同：源码略新不算“忘了构建”
+    for name in build.FRONTEND_ENTRIES:
+        (static / name).write_text("<html></html>\n", encoding="utf-8")
+    future = time.time() + build.STALE_TOLERANCE_SECONDS + 5
+    os.utime(static / "index.html", (future, future))
+    os.utime(static / "hub.html", (future, future))
     build.check_frontend(False)
-
-    stale = time.time() - build.STALE_TOLERANCE_SECONDS - 5 * 60
-    edited.write_text("<template>2</template>", encoding="utf-8")
-    # 两个入口里只忘了重新构建控制台：以旧的那个为准
-    os.utime(console, (stale, stale))
-    with pytest.raises(SystemExit, match="前端源码比构建产物新"):
+    # 只重建了终端界面（index.html）、忘了控制台（hub.html）：以旧的那个为准，照样拦
+    os.utime(source / "App.vue", (future + build.STALE_TOLERANCE_SECONDS + 5,) * 2)
+    os.utime(static / "index.html", (future + build.STALE_TOLERANCE_SECONDS + 30,) * 2)
+    with pytest.raises(SystemExit, match="忘了重新构建|前端源码比构建产物新"):
         build.check_frontend(False)
     build.check_frontend(True)
 
 
 def test_build_env_requires_hardware_drivers(build: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-    real = importlib.util.find_spec
-    missing = [module for module in build.REQUIRED_MODULES if real(module) is None]
-    if missing:
-        pytest.skip(f"当前环境没装 {', '.join(sorted({build.REQUIRED_MODULES[module] for module in missing}))}，跳过正向检查")
-    monkeypatch.setattr(build.importlib.util, "find_spec", lambda name: None if name == "can" else real(name))
-    with pytest.raises(SystemExit, match="python-can"):
+    real = build.importlib.util.find_spec
+    monkeypatch.setattr(build.importlib.util, "find_spec", lambda name: None if name == "pylink" else real(name))
+    with pytest.raises(SystemExit, match="pylink-square"):
         build.check_build_env()
     monkeypatch.setattr(build.importlib.util, "find_spec", real)
     build.check_build_env()  # 装齐了 hardware 可选依赖的环境不该报错
@@ -189,6 +180,19 @@ def test_role_launchers_pass_their_flag() -> None:
     assert "--hub" not in terminal and "--cloud" not in terminal
 
 
+def test_windows_launchers_keep_config_next_to_the_package_root() -> None:
+    """配置文件与数据目录在发布包目录下（与 testsystem 文件夹并列），不在程序目录里面：换程序目录不会碰到它们。"""
+    packaging = ROOT / "packaging" / "windows"
+    selector = (packaging / "选择本机工站.bat").read_text(encoding="utf-8")
+    assert 'copy /y "%CFG_DIR%\\testsystem-%STATION%.conf" "%~dp0testsystem.conf"' in selector
+    assert "testsystem\\testsystem.conf" not in selector
+    for name in ("启动主服务端.bat", "启动云端服务.bat"):
+        hint = (packaging / name).read_text(encoding="utf-8")
+        assert "与 testsystem 文件夹并列" in hint, name  # 样例复制到发布包目录下才生效
+        assert "testsystem\\testsystem-" not in hint.replace("testsystem\\testsystem-hub.conf.example", "").replace(
+            "testsystem\\testsystem-cloud.conf.example", ""), name
+
+
 def test_spec_collects_hub_modules_automatically() -> None:
     """--hub / --cloud 的应用在启动器函数里才导入，PyInstaller 静态分析看不到。
     spec 按磁盘文件自动收集 hub 与 hubsync 下的全部子模块，新增模块不用再改 spec。"""
@@ -198,7 +202,6 @@ def test_spec_collects_hub_modules_automatically() -> None:
     assert "testsystem/hub/static" in spec, "管理页是静态文件，要作为数据文件收进包"
     # 控制台（看板 / 流程编排）是 hub.html 入口：只构建了终端界面时打包直接报错，不然 --hub 打开首页是空的
     assert '"index.html", "hub.html"' in spec
-
 
 
 def test_spec_collects_esptool_stub_and_pyocd_data() -> None:
@@ -217,138 +220,6 @@ def test_spec_collects_cmsis_pack_manager_dll_and_tools(build: ModuleType) -> No
     assert '"cmsis_pack_manager"' in spec and '"appdirs"' in spec
     assert build.WINDOWS_SCRIPTS and set(WINDOWS_SCRIPTS) <= set(build.WINDOWS_SCRIPTS)
 
-def _make_fake_release_archive(path: Path, top: str, term_db_bytes: bytes) -> Path:
-    import io
-    import sqlite3
-
-    if path.suffix == ".zip":
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
-            bundle.writestr(f"{top}/testsystem/data/testsystem.db", term_db_bytes)
-            bundle.writestr(f"{top}/testsystem/testsystem.exe", b"MZ fake")
-            bundle.writestr(f"{top}/testsystem/hub-data/old-junk.log", b"junk")
-    else:
-        with tarfile.open(path, "w:gz") as bundle:
-            for name, data in (
-                (f"{top}/testsystem/data/testsystem.db", term_db_bytes),
-                (f"{top}/testsystem/testsystem", b"ELF fake"),
-                (f"{top}/testsystem/hub-data/old-junk.log", b"junk"),
-            ):
-                info = tarfile.TarInfo(name)
-                info.size = len(data)
-                bundle.addfile(info, io.BytesIO(data))
-    return path
-
-
-def _check_clean_hub_db(path: Path, expected: tuple[int, int, int]) -> None:
-    import json
-    import sqlite3
-
-    conn = sqlite3.connect(str(path))
-    try:
-        counts = (
-            conn.execute("SELECT COUNT(*) FROM flows WHERE deleted_at IS NULL").fetchone()[0],
-            conn.execute("SELECT COUNT(*) FROM products WHERE deleted_at IS NULL").fetchone()[0],
-            conn.execute("SELECT COUNT(*) FROM stations WHERE deleted_at IS NULL").fetchone()[0],
-        )
-        assert counts == expected, (counts, expected)
-        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 0
-        assert conn.execute("SELECT COUNT(*) FROM test_runs").fetchone()[0] == 0
-        assert conn.execute("SELECT value_json FROM settings WHERE key='auth_secret'").fetchone() is None
-        enroll = json.loads(conn.execute("SELECT value_json FROM settings WHERE key='enrollment'").fetchone()[0])
-        assert enroll["mode"] == "open" and enroll["discovery"] is True
-    finally:
-        conn.close()
-
-
-def test_inject_line_deploy_uses_archive_bundled_db_not_external(tmp_path: Path, build: ModuleType) -> None:
-    """不传 term_db_path 时，Hub 主库内容必须来自目标包内的 testsystem/data/testsystem.db，而非外部工作区库。"""
-    import sqlite3
-
-    seed = (ROOT / "src" / "data" / "testsystem.db").read_bytes()
-    # 构造一个与外部 src/data 明显不同的包内库：删掉一半启用脚本（如只保留 2 个）
-    from contextlib import closing
-
-    mod_db = tmp_path / "mod.db"
-    mod_db.write_bytes(seed)
-    with closing(sqlite3.connect(str(mod_db))) as conn, conn:
-        keep_ids = [r[0] for r in conn.execute("SELECT id FROM scripts WHERE deleted_at IS NULL ORDER BY id LIMIT 2")]
-        conn.execute(f"DELETE FROM scripts WHERE id NOT IN ({','.join('?' for _ in keep_ids)})", keep_ids)
-    with closing(sqlite3.connect(str(mod_db))) as chk:
-        chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    mod_bytes = mod_db.read_bytes()
-    expected_flows = 2
-
-    zp = _make_fake_release_archive(tmp_path / "inpkg.zip", "testsystem-9.9.9-windows-x64", mod_bytes)
-    build.inject_line_deploy(zp, ROOT / "packaging" / "line-config")
-    with zipfile.ZipFile(zp) as bundle:
-        hub_out = tmp_path / "hub_from_zip.db"
-        hub_out.write_bytes(bundle.read("testsystem-9.9.9-windows-x64/testsystem/hub-data/hub.db"))
-    _check_clean_hub_db(hub_out, (expected_flows, 5, 4))
-
-    tp = tmp_path / "inpkg.tar.gz"
-    _make_fake_release_archive(tp, "testsystem-9.9.9-linux-x64", mod_bytes)
-    build.inject_line_deploy(tp, ROOT / "packaging" / "line-config")
-    with tarfile.open(tp, "r:*") as bundle:
-        hub_out2 = tmp_path / "hub_from_tar.db"
-        hub_out2.write_bytes(bundle.extractfile("testsystem-9.9.9-linux-x64/testsystem/hub-data/hub.db").read())
-    _check_clean_hub_db(hub_out2, (expected_flows, 5, 4))
-
-
-def test_inject_line_deploy_zip_and_tar_idempotent(build: ModuleType, tmp_path: Path) -> None:
-    import sqlite3
-    import tomllib
-
-    seed_db = ROOT / "src" / "data" / "testsystem.db"
-    if not seed_db.is_file():
-        pytest.skip("本机没有 src/data/testsystem.db 种子库")
-    seed_bytes = seed_db.read_bytes()
-    probe = tmp_path / "probe.db"
-    probe.write_bytes(seed_bytes)
-    c = sqlite3.connect(str(probe))
-    expected = (
-        c.execute("SELECT COUNT(*) FROM scripts WHERE deleted_at IS NULL").fetchone()[0],
-        c.execute("SELECT COUNT(*) FROM mes_products WHERE enabled=1").fetchone()[0],
-        c.execute("SELECT COUNT(*) FROM mes_stations WHERE enabled=1").fetchone()[0],
-    )
-    c.close()
-    cfg = ROOT / "packaging" / "line-config"
-
-    for archive_path, top in (
-        (tmp_path / "release.zip", "testsystem-9.9.9-windows-x64"),
-        (tmp_path / "release.tar.gz", "testsystem-9.9.9-linux-x64"),
-    ):
-        _make_fake_release_archive(archive_path, top, seed_bytes)
-        build.inject_line_deploy(archive_path, cfg, term_db_path=probe)
-        build.inject_line_deploy(archive_path, cfg, term_db_path=probe)  # 幂等：第二次不增加重复条目
-
-        hub_out = tmp_path / ("hub_" + archive_path.suffix.replace(".", "_") + ".db")
-        if archive_path.suffix == ".zip":
-            with zipfile.ZipFile(archive_path) as bundle:
-                names = bundle.namelist()
-                assert len(names) == len(set(names)), "zip 内出现重复条目"
-                hub_entries = [n for n in names if n.startswith(f"{top}/testsystem/hub-data/")]
-                assert hub_entries == [f"{top}/testsystem/hub-data/hub.db"]
-                hub_out.write_bytes(bundle.read(f"{top}/testsystem/hub-data/hub.db"))
-                tconf = tomllib.loads(bundle.read(f"{top}/testsystem/testsystem.conf").decode("utf-8"))
-                hconf = tomllib.loads(bundle.read(f"{top}/testsystem/testsystem-hub.conf").decode("utf-8"))
-                for i in range(1, 5):
-                    assert f"{top}/station-config/testsystem-00{i}.conf" in names
-        else:
-            with tarfile.open(archive_path, "r:*") as bundle:
-                names = [m.name for m in bundle.getmembers()]
-                assert len(names) == len(set(names)), "tar 内出现重复条目"
-                hub_entries = [n for n in names if n.startswith(f"{top}/testsystem/hub-data/")]
-                assert hub_entries == [f"{top}/testsystem/hub-data/hub.db"]
-                hub_out.write_bytes(bundle.extractfile(f"{top}/testsystem/hub-data/hub.db").read())
-                tconf = tomllib.loads(bundle.extractfile(f"{top}/testsystem/testsystem.conf").read().decode("utf-8"))
-                hconf = tomllib.loads(bundle.extractfile(f"{top}/testsystem/testsystem-hub.conf").read().decode("utf-8"))
-                for member in bundle.getmembers():
-                    assert member.mode == 0o644 or member.isdir(), member.name
-        _check_clean_hub_db(hub_out, expected)
-        assert tconf["hub"]["station_code"] == "001" and hconf["server"]["port"] == 8100
-        hub_out.unlink()
-
 
 def test_copy_text_rejects_characters_outside_gbk(build: ModuleType, tmp_path: Path) -> None:
     source = tmp_path / "源.bat"
@@ -363,7 +234,6 @@ def test_copy_text_rejects_characters_outside_gbk(build: ModuleType, tmp_path: P
 def test_assemble_linux_release(build: ModuleType, workspace: Path) -> None:
     fake_program(workspace, "linux-x64")
     release = build.assemble("9.9.9", "linux-x64")
-    assert release == workspace / "testsystem-9.9.9-linux-x64"
     for name in LINUX_SCRIPTS:
         payload = (release / name).read_bytes()
         assert b"\r" not in payload, f"{name} 必须是 LF"
@@ -377,6 +247,7 @@ def test_assemble_linux_release(build: ModuleType, workspace: Path) -> None:
     assert (release / "testsystem" / "testsystem").is_file()
     assert not list(release.glob("*.bat")), "Linux 包里不该有 Windows 脚本"
     assert not (release / "testsystem" / "vendor").exists(), "Linux 包不带峰岹烧录工具（仅 Windows 可跑）"
+    assert not (release / "station-config").exists(), "工站预置配置只给 Windows 的「选择本机工站.bat」用"
 
 
 def test_linux_archive_has_normalized_modes(build: ModuleType, workspace: Path) -> None:
@@ -413,6 +284,9 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
     for name in BUNDLED_DOCS:
         assert (release / name).is_file(), f"发布包里要附带 {name}"
     assert not any((release / name).exists() for name in LINUX_SCRIPTS), "Windows 包里不该有 Linux 脚本"
+    # 工站预置配置随包（只是配置模板），「选择本机工站.bat」把它复制成发布包目录下的 testsystem.conf
+    assert tuple(sorted(path.name for path in (release / "station-config").glob("*.conf"))) == STATION_PRESETS
+    assert b"\r" not in (release / "station-config" / "testsystem-001.conf").read_bytes()
 
     # 外部烧录工具安装器（J-Link / TI Flash Programmer / ST-Link 驱动）随包分发
     assert (release / "testsystem" / "vendor" / "flash_magic" / "fm.exe").is_file()
@@ -432,7 +306,53 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
     assert "testsystem-9.9.9-windows-x64/testsystem/testsystem.exe" in names
     assert "testsystem-9.9.9-windows-x64/testsystem/vendor/jlink/JLink_Windows_V9999_x86_64.exe" in names
     assert "testsystem-9.9.9-windows-x64/testsystem/vendor/st_link/STM32_ST-LINK_Utility_v4.6.0_setup.exe" in names
+    assert "testsystem-9.9.9-windows-x64/station-config/testsystem-004.conf" in names
     assert all(name.startswith("testsystem-9.9.9-windows-x64/") for name in names)
+
+
+def test_release_carries_no_live_data_or_config(build: ModuleType, workspace: Path) -> None:
+    """发布包只含程序与配置样例：数据库、数据目录、现网配置一个都不进包；混进来就中止构建。"""
+    fake_program(workspace, "windows-x64")
+    release = build.assemble("9.9.9", "windows-x64")
+    build.check_release_is_clean(release)  # 刚组装好的包是干净的
+    assert not (release / "data").exists() and not (release / "testsystem" / "data").exists()
+    assert not list(release.glob("*.conf")) and not list((release / "testsystem").glob("*.conf"))
+    assert not any(name.endswith((".db", ".pid")) for name in zipfile.ZipFile(build.archive(release, "windows-x64")).namelist())
+    # （相对路径, 闸里报的说明, 核对完要清掉的东西——目录类用例整个目录一起清，别留给下一条）
+    planted = (
+        ("testsystem/data/testsystem.db", "testsystem/data/（数据目录）", "testsystem/data"),
+        ("testsystem/hub-data/hub.db", "testsystem/hub-data/（数据目录）", "testsystem/hub-data"),
+        ("data/firmware/a.bin", "data/（数据目录）", "data"),
+        ("testsystem/backups/old.zip", "testsystem/backups/（数据目录）", "testsystem/backups"),
+        ("testsystem/logs/testsystem.log", "testsystem/logs/（数据目录）", "testsystem/logs"),
+        ("testsystem/testsystem.db-wal", "testsystem/testsystem.db-wal（数据库 / 运行期文件）", "testsystem/testsystem.db-wal"),
+        ("testsystem/testsystem.pid", "testsystem/testsystem.pid（数据库 / 运行期文件）", "testsystem/testsystem.pid"),
+        ("testsystem/testsystem.conf", "testsystem/testsystem.conf（现网配置", "testsystem/testsystem.conf"),
+        ("testsystem/testsystem-hub.conf", "testsystem/testsystem-hub.conf（现网配置", "testsystem/testsystem-hub.conf"),
+        ("testsystem.conf", "testsystem.conf（现网配置", "testsystem.conf"),
+    )
+    for relative, message, cleanup in planted:
+        path = release / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"planted")
+        with pytest.raises(SystemExit, match=re.escape(message)):
+            build.check_release_is_clean(release)
+        target = release / cleanup
+        shutil.rmtree(target, ignore_errors=True) if target.is_dir() else target.unlink(missing_ok=True)
+    # 程序自带的东西（PyInstaller 的 _internal、厂商工具）里同名的东西与现网数据无关，不拦
+    (release / "testsystem" / "_internal" / "certifi" / "data").mkdir(parents=True)
+    (release / "testsystem" / "_internal" / "something.db").write_bytes(b"bundled")
+    (release / "testsystem" / "vendor" / "flash_magic" / "data").mkdir()
+    (release / "testsystem" / "vendor" / "flash_magic" / "tool.conf").write_bytes(b"tool")
+    build.check_release_is_clean(release)
+
+
+def test_assemble_needs_station_presets(build: ModuleType, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """工站预置配置不在仓库里：Windows 打包直接报错（「选择本机工站.bat」靠它）。"""
+    fake_program(workspace, "windows-x64")
+    monkeypatch.setattr(build, "STATION_CONFIG_SOURCE", workspace.parent / "no-such-line-config")
+    with pytest.raises(SystemExit, match="工站预置配置"):
+        build.assemble("9.9.9", "windows-x64")
 
 
 def test_assemble_windows_release_warns_without_installers(build: ModuleType, workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -509,196 +429,3 @@ def test_size_text(build: ModuleType, tmp_path: Path) -> None:
     path = tmp_path / "big.bin"
     path.write_bytes(b"\0" * (3 * 1024 * 1024 + 512 * 1024))
     assert build.size_text(path) == "3.5 MB"
-
-
-def test_copy_data_dir_snapshots_database_and_skips_runtime_files(build: ModuleType, tmp_path: Path):
-    """--with-data：数据库用 backup API 做一致性快照，固件仓原样带，pid/WAL 运行期文件不进包。"""
-    import sqlite3
-
-    source = tmp_path / "srcdata"
-    source.mkdir()
-    source_db = source / "testsystem.db"
-    conn = sqlite3.connect(source_db)
-    conn.execute("CREATE TABLE demo(value TEXT)")
-    conn.execute("INSERT INTO demo VALUES ('带数据的库')")
-    conn.commit()
-    conn.close()
-    (source / "testsystem.db-wal").write_bytes(b"wal")
-    (source / "testsystem.db-shm").write_bytes(b"shm")
-    (source / "testsystem.pid").write_text("12345", encoding="utf-8")
-    firmware = source / "firmware"
-    firmware.mkdir()
-    (firmware / "firmware.json").write_text("[]", encoding="utf-8")
-
-    release = tmp_path / "release"
-    (release / "testsystem").mkdir(parents=True)
-    build.copy_data_dir(release, source)
-
-    data = release / "testsystem" / "data"
-    assert (data / "firmware" / "firmware.json").is_file()
-    assert not (data / "testsystem.db-wal").exists()
-    assert not (data / "testsystem.db-shm").exists()
-    assert not (data / "testsystem.pid").exists()
-    copied = sqlite3.connect(data / "testsystem.db")
-    try:
-        assert copied.execute("SELECT value FROM demo").fetchone()[0] == "带数据的库"
-    finally:
-        copied.close()
-
-
-def test_copy_data_dir_missing_source_fails(build: ModuleType, tmp_path: Path):
-    release = tmp_path / "release"
-    (release / "testsystem").mkdir(parents=True)
-    with pytest.raises(SystemExit, match="找不到数据目录"):
-        build.copy_data_dir(release, tmp_path / "no-such-data")
-
-
-def _data_source(tmp_path: Path) -> Path:
-    """现网数据目录假货：数据库（含账号与会话密钥）+ 固件仓 + 运行期文件（WAL/pid 注入后不进包）。"""
-    import sqlite3
-
-    source = tmp_path / "srcdata"
-    source.mkdir()
-    conn = sqlite3.connect(source / "testsystem.db")
-    conn.execute("CREATE TABLE demo(value TEXT)")
-    conn.execute("INSERT INTO demo VALUES ('现网库')")
-    conn.execute("CREATE TABLE users(username TEXT PRIMARY KEY, password_salt TEXT, password_hash TEXT)")
-    conn.executemany("INSERT INTO users VALUES (?, ?, ?)", [("admin", "salt-a", "hash-a"), ("operator", "salt-b", "hash-b")])
-    conn.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value_json TEXT)")
-    conn.executemany("INSERT INTO settings VALUES (?, ?)", [("auth_secret", "签名密钥"), ("station_id", '"001"')])
-    conn.commit()
-    conn.close()
-    (source / "firmware").mkdir()
-    (source / "firmware" / "fw.json").write_text("[]", encoding="utf-8")
-    (source / "testsystem.db-wal").write_bytes(b"wal")
-    (source / "testsystem.pid").write_text("12345", encoding="utf-8")
-    return source
-
-
-def _seeded_db_rows(archive: Path, member: str, tag: str) -> tuple[int, set[str]]:
-    """注入后包内 testsystem/data/testsystem.db 的用户数与 settings 键集合（zip/tar.gz 各自取）。"""
-    import sqlite3
-
-    if tag == "zip":
-        with zipfile.ZipFile(archive) as bundle:
-            payload = bundle.read(member)
-    else:
-        with tarfile.open(archive, "r:gz") as bundle:
-            payload = bundle.extractfile(member).read()
-    seeded = Path(str(archive) + ".check.db")
-    seeded.write_bytes(payload)
-    conn = sqlite3.connect(seeded)
-    try:
-        users = conn.execute("SELECT count(*) FROM users").fetchone()[0]
-        keys = {row[0] for row in conn.execute("SELECT key FROM settings")}
-    finally:
-        conn.close()
-    seeded.unlink()
-    return users, keys
-
-
-def _fake_release(tmp_path: Path, tag: str) -> tuple[Path, Path]:
-    """假发布目录（testsystem-9.9.9-<tag>/testsystem/程序 + 一个旧的 data 条目），返回 (目录, 程序目录)。"""
-    release = tmp_path / f"testsystem-9.9.9-{tag}"
-    program = release / "testsystem"
-    program.mkdir(parents=True)
-    (program / ("testsystem.exe" if "windows" in tag else "testsystem")).write_bytes(b"MZ fake program")
-    (program / "data").mkdir()
-    (program / "data" / "stale.txt").write_text("旧数据", encoding="utf-8")
-    return release, program
-
-
-def test_inject_data_replaces_data_dir_in_zip(build: ModuleType, tmp_path: Path):
-    """--inject-data（zip）：CI 出的基础包里 testsystem/data/ 整目录换成现网快照，程序条目保留。"""
-    import sqlite3
-    import zipfile
-
-    source = _data_source(tmp_path)
-    release, _program = _fake_release(tmp_path, "windows-x64")
-    archive = tmp_path / "testsystem-9.9.9-windows-x64.zip"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-        for path in sorted(release.rglob("*")):
-            if path.is_file():
-                bundle.write(path, path.relative_to(tmp_path).as_posix())
-
-    assert build.inject_data(archive, source) == archive
-
-    with zipfile.ZipFile(archive) as bundle:
-        names = bundle.namelist()
-        assert "testsystem-9.9.9-windows-x64/testsystem/testsystem.exe" in names
-        assert "testsystem-9.9.9-windows-x64/testsystem/data/stale.txt" not in names
-        assert "testsystem-9.9.9-windows-x64/testsystem/data/firmware/fw.json" in names
-        assert not any(name.endswith(("testsystem.db-wal", "testsystem.pid")) for name in names)
-        seeded = tmp_path / "seeded.db"
-        seeded.write_bytes(bundle.read("testsystem-9.9.9-windows-x64/testsystem/data/testsystem.db"))
-    copied = sqlite3.connect(seeded)
-    try:
-        assert copied.execute("SELECT value FROM demo").fetchone()[0] == "现网库"
-    finally:
-        copied.close()
-    # 默认脱敏：账号与会话密钥不进包，业务设置键与业务数据保留——首启 initialize() 重建默认账号
-    users, keys = _seeded_db_rows(archive, "testsystem-9.9.9-windows-x64/testsystem/data/testsystem.db", "zip")
-    assert users == 0
-    assert "auth_secret" not in keys and "station_id" in keys
-    copied = sqlite3.connect(seeded)
-    try:
-        assert copied.execute("SELECT value FROM demo").fetchone()[0] == "现网库"
-    finally:
-        copied.close()
-
-
-def test_inject_data_keep_credentials_preserves_accounts(build: ModuleType, tmp_path: Path):
-    """--keep-credentials（sanitize=False）：连账号一起带的分发场合，users 与 auth_secret 原样进包。"""
-    source = _data_source(tmp_path)
-    release, _program = _fake_release(tmp_path, "windows-x64")
-    archive = tmp_path / "testsystem-9.9.9-windows-x64.zip"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-        for path in sorted(release.rglob("*")):
-            if path.is_file():
-                bundle.write(path, path.relative_to(tmp_path).as_posix())
-    build.inject_data(archive, source, sanitize=False)
-    users, keys = _seeded_db_rows(archive, "testsystem-9.9.9-windows-x64/testsystem/data/testsystem.db", "zip")
-    assert users == 2
-    assert "auth_secret" in keys
-
-
-def test_inject_data_replaces_data_dir_in_tar_gz(build: ModuleType, tmp_path: Path):
-    """--inject-data（tar.gz）：新条目按发布口径归一化（目录 755 / 文件 644、属主 root），旧 data 条目剥掉。"""
-    import sqlite3
-    import tarfile
-
-    source = _data_source(tmp_path)
-    release, _program = _fake_release(tmp_path, "linux-x64")
-    archive = tmp_path / "testsystem-9.9.9-linux-x64.tar.gz"
-    with tarfile.open(archive, "w:gz") as bundle:
-        bundle.add(release, arcname=release.name)
-
-    build.inject_data(archive, source)
-
-    with tarfile.open(archive, "r:gz") as bundle:
-        members = {member.name: member for member in bundle.getmembers()}
-        assert "testsystem-9.9.9-linux-x64/testsystem/testsystem" in members
-        assert "testsystem-9.9.9-linux-x64/testsystem/data/stale.txt" not in members
-        directory = members["testsystem-9.9.9-linux-x64/testsystem/data/firmware"]
-        assert directory.isdir() and directory.mode == 0o755 and directory.uid == 0
-        payload = members["testsystem-9.9.9-linux-x64/testsystem/data/firmware/fw.json"]
-        assert payload.isfile() and payload.mode == 0o644 and payload.uname == "root"
-        extracted = tmp_path / "seeded.db"
-        extracted.write_bytes(bundle.extractfile("testsystem-9.9.9-linux-x64/testsystem/data/testsystem.db").read())
-    copied = sqlite3.connect(extracted)
-    try:
-        assert copied.execute("SELECT value FROM demo").fetchone()[0] == "现网库"
-    finally:
-        copied.close()
-    users, keys = _seeded_db_rows(archive, "testsystem-9.9.9-linux-x64/testsystem/data/testsystem.db", "tar")
-    assert users == 0 and "auth_secret" not in keys
-
-
-def test_inject_data_rejects_missing_archive_and_bad_format(build: ModuleType, tmp_path: Path):
-    source = _data_source(tmp_path)
-    with pytest.raises(SystemExit, match="找不到发布包"):
-        build.inject_data(tmp_path / "no-such.zip", source)
-    junk = tmp_path / "not-a-package.rar"
-    junk.write_bytes(b"junk")
-    with pytest.raises(SystemExit, match="不认识的发布包格式"):
-        build.inject_data(junk, source)

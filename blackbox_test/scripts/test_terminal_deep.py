@@ -9,19 +9,16 @@
 from __future__ import annotations
 
 import copy
-import json
-import os
 import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from bb_common import BB_DIR, ENVS_DIR, PY, REPO, RESULTS_DIR, Client, Env, Recorder, unique_sn  # noqa: E402
+from bb_common import BB_DIR, ENVS_DIR, PY, REPO, RESULTS_DIR, Client, Env, Recorder, record_crash, unique_sn  # noqa: E402
 from sandbox import FAILING_FLOW, SIMULATOR_FLOW  # noqa: E402
 
 MODULE = "terminal_deep"
@@ -139,23 +136,9 @@ def rec_server():
 
 
 def restart_process(env: Env, wait=60):
-    """同数据目录重启服务进程（复用已启动的虚拟设备/MES）。"""
-    envv = {**os.environ, "TESTSYSTEM_DATA_DIR": str(env.data_dir), "TESTSYSTEM_PORT": str(env.port),
-            "TESTSYSTEM_HOST": "127.0.0.1", "PYTHONUNBUFFERED": "1"}
-    env._log_fh = open(env.log_path, "a", encoding="utf-8")
-    env.process = subprocess.Popen([PY, "src/main.py"], cwd=str(REPO), env=envv,
-                                   stdout=env._log_fh, stderr=subprocess.STDOUT)
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        if env.process.poll() is not None:
-            raise RuntimeError(f"重启失败，日志 {env.log_path}")
-        try:
-            with urllib.request.urlopen(f"{env.base_url}/api/health", timeout=2) as resp:
-                if resp.status == 200:
-                    return
-        except OSError:
-            time.sleep(0.3)
-    raise RuntimeError("重启后服务未就绪")
+    """同数据目录重启服务进程（复用已启动的虚拟设备/MES）；进程已被外部结束过也能直接调。"""
+    if not env.restart(wait=wait):
+        raise RuntimeError(f"重启失败，日志 {env.log_path}")
 
 
 def main():
@@ -164,6 +147,8 @@ def main():
     C = Client(env.base_url, MODULE)
     try:
         run_all(env, C)
+    except Exception as exc:  # noqa: BLE001 - 驱动脚本中途异常也要落一条失败用例，汇总照常出
+        record_crash(MODULE, exc)
     finally:
         env.stop()
     print("\n========== 汇总 ==========")

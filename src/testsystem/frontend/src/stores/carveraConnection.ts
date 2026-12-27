@@ -57,6 +57,8 @@ export const deviceInfo = ref<Record<string, any>>({});
 export const sessionBusy = ref(false);
 export const currentOp = ref<string | null>(null);
 export const currentOpElapsedMs = ref(0);
+/** 当前长操作（SD 卡上传、固件升级）最近一次上报的进度；操作结束后后端清空，这里是 null */
+export const currentOpProgress = ref<{ percent: number; message: string } | null>(null);
 export const heartbeat = ref<{ ok: boolean; age_ms: number; timeout_ms: number; grace_ms: number } | null>(null);
 export const diagnosePolling = ref(true);
 
@@ -159,6 +161,7 @@ export function markDisconnected() {
   sessionBusy.value = false;
   currentOp.value = null;
   currentOpElapsedMs.value = 0;
+  currentOpProgress.value = null;
   heartbeat.value = null;
 }
 
@@ -356,6 +359,7 @@ export async function disconnect() {
   sessionBusy.value = false;
   currentOp.value = null;
   currentOpElapsedMs.value = 0;
+  currentOpProgress.value = null;
   heartbeat.value = null;
 }
 
@@ -401,6 +405,7 @@ function applySnapshot(data: any) {
   sessionBusy.value = !!data.busy;
   currentOp.value = data.current_op ?? null;
   currentOpElapsedMs.value = Number(data.current_op_elapsed_ms ?? 0);
+  currentOpProgress.value = data.current_op_progress ?? null;
   heartbeat.value = data.heartbeat ?? null;
   if (data.diagnose_polling !== undefined) diagnosePolling.value = Boolean(data.diagnose_polling);
 }

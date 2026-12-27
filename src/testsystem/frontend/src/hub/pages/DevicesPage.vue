@@ -204,12 +204,11 @@ function codeState(item: EnrollmentCode): string {
 function codeBadge(item: EnrollmentCode): string {
   return item.enabled ? (item.device_id ? "badge-pass" : "badge-warning") : "badge-pending";
 }
-/** 接入码是被哪台终端用掉的：还是这个工站当前在用的那台就报它的名字（自助接入的终端是电脑名） */
-function codeUser(item: EnrollmentCode): { name: string; replaced: boolean } {
-  if (!item.device_id) return { name: "", replaced: false };
+/** 接入码是被哪台终端用掉的：设备列表里能对上就报它的名字（自助接入的终端是电脑名） */
+function codeUser(item: EnrollmentCode): { name: string } {
+  if (!item.device_id) return { name: "" };
   const current = devices.value.find((device) => device.device_id === item.device_id);
-  if (current) return { name: current.name || current.station_code, replaced: false };
-  return { name: "", replaced: false };
+  return { name: current ? current.name || current.station_code : "" };
 }
 const modeText = computed(() => MODES.find((item) => item.value === enrollment.value?.mode)?.text ?? "");
 
@@ -332,7 +331,7 @@ function lastSeen(seconds: number | null | undefined, fallback: string | null): 
           </div>
 
           <div class="enroll-codes">
-            <div class="block-title">专属接入码<span class="cell-sub">为一个工站编号生成，一码只给一台终端；这个工站编号被别的终端占着时，它第一次使用可以顶替</span></div>
+            <div class="block-title">专属接入码<span class="cell-sub">为一个工站编号生成，一码只给一台终端；同一工站编号允许多台终端并存，重置某台的 token 后它可凭自己的专属码重新接入</span></div>
             <form class="form-grid" @submit.prevent="createStationCode">
               <label class="field">
                 <span>工站编号</span>
@@ -371,7 +370,6 @@ function lastSeen(seconds: number | null | undefined, fallback: string | null): 
                       </template>
                       <template v-else>
                         <span class="mono clipped" :title="item.device_id">{{ item.device_id.slice(0, 14) }}…</span>
-                        <span v-if="codeUser(item).replaced" class="cell-sub">这个工站现在换成了别的终端</span>
                       </template>
                     </td>
                     <td class="mono">{{ fmtTime(item.created_at) }}</td>

@@ -77,11 +77,15 @@ level = "debug"
 
 
 def test_data_dir_defaults_for_source_and_frozen(clean, monkeypatch):
-    """源码运行默认 <工作目录>/data；打包版默认程序所在目录的 data/，不随启动时的工作目录变。"""
+    """源码运行默认 <工作目录>/data；打包版默认程序目录**上一级**的 data/（与程序目录并列：在线更新换掉
+    程序目录时数据原地不动），不随启动时的工作目录变。"""
     assert same(config.data_dir(), clean / "data")
-    freeze(monkeypatch, clean / "package" / "testsystem.exe")
-    assert same(config.data_dir(), clean / "package" / "data")
-    assert config.static_dir() == clean / "package" / "testsystem" / "static"
+    freeze(monkeypatch, clean / "kit" / "testsystem" / "testsystem.exe")
+    assert same(config.data_dir(), clean / "kit" / "data")
+    assert same(config.data_dir_for("hub-data"), clean / "kit" / "hub-data")
+    assert same(config.data_dir_for("cloud-data"), clean / "kit" / "cloud-data")
+    # freeze() 把解包目录设成程序目录本身，所以静态目录在 <程序目录>/testsystem/static
+    assert config.static_dir() == clean / "kit" / "testsystem" / "testsystem" / "static"
 
 
 def test_data_dir_env_beats_file_beats_default(clean, monkeypatch):
@@ -93,17 +97,93 @@ def test_data_dir_env_beats_file_beats_default(clean, monkeypatch):
 
 
 def test_config_file_is_discovered_next_to_program(clean, monkeypatch):
-    """没有 TESTSYSTEM_CONFIG 时：打包版找可执行文件所在目录的 testsystem.conf，源码运行找当前工作目录的。"""
+    """没有 TESTSYSTEM_CONFIG 时：源码运行找当前工作目录的 testsystem.conf；打包版先找程序目录**上一级**的
+    （新布局，与启动脚本同级），没有再找程序目录里的（0.15.1 及更早的老布局）；两处都有时外面那份优先。"""
     assert config.config_file_path() is None and config.load_settings().port == 8000
     write_config(clean, "[server]\nport = 9001\n")
     assert config.config_file_path() == clean / "testsystem.conf" and config.load_settings().port == 9001
+    (clean / "testsystem.conf").unlink()
 
-    package = clean / "package"
-    package.mkdir()
-    freeze(monkeypatch, package / "testsystem.exe")
+    kit = clean / "kit"
+    program = kit / "testsystem"
+    program.mkdir(parents=True)
+    freeze(monkeypatch, program / "testsystem.exe")
     assert config.config_file_path() is None
-    write_config(package, "[server]\nport = 9002\n")
-    assert config.load_settings().port == 9002
+    # 老布局：配置文件在程序目录里面
+    write_config(program, "[server]\nport = 9002\n")
+    assert same(config.config_file_path(), program / "testsystem.conf") and config.load_settings().port == 9002
+    # 新布局：程序目录上一级的那份优先
+    write_config(kit, "[server]\nport = 9003\n")
+    assert same(config.config_file_path(), kit / "testsystem.conf") and config.load_settings().port == 9003
+
+
+def legacy_kit(clean: Path, monkeypatch, *, conf: str = "") -> tuple[Path, Path, Path]:
+    """搭一个 0.15.1 及更早的老布局：程序目录 kit/testsystem/ 里有 testsystem.conf 与带库的 data/。"""
+    kit = clean / "kit"
+    program = kit / "testsystem"
+    program.mkdir(parents=True)
+    freeze(monkeypatch, program / "testsystem.exe")
+    if conf:
+        write_config(program, conf)
+    legacy_data = program / "data"
+    legacy_data.mkdir()
+    (legacy_data / "testsystem.db").write_bytes(b"SQLite format 3\x00 old data")
+    (legacy_data / "testsystem.pid").write_text("4242", encoding="utf-8")
+    return kit, program, legacy_data
+
+
+def test_legacy_layout_is_migrated_out_of_program_dir(clean, monkeypatch):
+    """老布局第一次启动：程序目录里的配置文件与数据目录挪到程序目录外面（配置里相对的 data 跟着配置文件走）。"""
+    kit, program, legacy_data = legacy_kit(clean, monkeypatch, conf='[paths]\ndata_dir = "data"\n[server]\nport = 8005\n')
+    notes, fallback = config.migrate_legacy_layout("data", "testsystem.conf", "testsystem.db")
+    assert fallback is None
+    assert same(config.config_file_path(), kit / "testsystem.conf") and not (program / "testsystem.conf").exists()
+    assert not legacy_data.exists()
+    assert (kit / "data" / "testsystem.db").is_file() and (kit / "data" / "testsystem.pid").is_file()
+    settings = config.load_settings()
+    assert same(settings.data_dir, kit / "data") and settings.port == 8005
+    assert any("配置文件已迁到程序目录外面" in note for note in notes)
+    assert any("数据目录已迁到程序目录外面" in note for note in notes)
+
+
+def test_legacy_layout_migration_only_when_unambiguous(clean, monkeypatch):
+    """外面已经有数据目录时里面的原样留着（只提示）；配置把数据目录明确指到程序目录里时不动；
+    用 TESTSYSTEM_CONFIG 显式指定配置文件时不挪它；源码运行不迁移。"""
+    kit, program, legacy_data = legacy_kit(clean, monkeypatch, conf="[server]\nport = 8001\n")
+    (kit / "data").mkdir()
+    (kit / "data" / "testsystem.db").write_bytes(b"SQLite format 3\x00 newer data")
+    notes, fallback = config.migrate_legacy_layout("data", "testsystem.conf", "testsystem.db")
+    assert fallback is None
+    assert legacy_data.is_dir() and (legacy_data / "testsystem.db").is_file()
+    assert (kit / "data" / "testsystem.db").read_bytes().endswith(b"newer data")
+    assert any("旧的数据目录" in note for note in notes)
+
+    # 配置把数据目录指到程序目录里面（绝对路径）：不改配置、不挪数据，留给在线更新脚本在换目录时挪
+    kit2, program2, legacy_data2 = legacy_kit(
+        clean / "second", monkeypatch,
+        conf=f'[paths]\ndata_dir = "{(clean / "second" / "kit" / "testsystem" / "data").as_posix()}"\n',
+    )
+    notes, fallback = config.migrate_legacy_layout("data", "testsystem.conf", "testsystem.db")
+    assert fallback is None and legacy_data2.is_dir()
+    assert any("指到了程序目录里面" in note for note in notes)
+    assert same(config.load_settings().data_dir, legacy_data2)
+
+    # 显式指定配置文件：不挪它（数据目录仍然按它算出来的位置迁出去）
+    kit3, program3, legacy_data3 = legacy_kit(clean / "third", monkeypatch, conf="[server]\nport = 8003\n")
+    monkeypatch.setenv("TESTSYSTEM_CONFIG", str(program3 / "testsystem.conf"))
+    notes, fallback = config.migrate_legacy_layout("data", "testsystem.conf", "testsystem.db")
+    assert fallback is None
+    assert (program3 / "testsystem.conf").is_file() and not (kit3 / "testsystem.conf").exists()
+    assert not legacy_data3.exists() and (kit3 / "data" / "testsystem.db").is_file()
+    assert not any("配置文件" in note for note in notes)
+    monkeypatch.delenv("TESTSYSTEM_CONFIG")
+
+    # 源码运行：什么都不做（legacy_kit 会重新冻结，所以建完目录再解冻）
+    kit4, program4, legacy_data4 = legacy_kit(clean / "fourth", monkeypatch, conf="[server]\nport = 8004\n")
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    notes, fallback = config.migrate_legacy_layout("data", "testsystem.conf", "testsystem.db")
+    assert fallback is None and notes == []
+    assert (program4 / "testsystem.conf").is_file() and legacy_data4.is_dir() and not (kit4 / "data").exists()
 
 
 def test_missing_config_named_by_env_is_an_error(clean, monkeypatch):
@@ -262,17 +342,27 @@ def test_hub_provision_switches_and_env_beats_file(clean, monkeypatch):
     assert config.load_settings().hub.url == "http://192.168.1.10:8100", "去掉环境变量就回到配置文件"
 
 
+def test_hub_discovery_port_accepts_zero(clean, monkeypatch):
+    """Hub 写 discovery_port = 0 表示本部署不提供自动发现（配置样例里就这么写）：配置文件与环境变量都认。"""
+    path = write_config(clean, "[hub]\ndiscovery_port = 0\n")
+    monkeypatch.setenv("TESTSYSTEM_CONFIG", str(path))
+    assert config.load_settings().hub.discovery_port == 0
+    monkeypatch.setenv("TESTSYSTEM_HUB_DISCOVERY_PORT", "0")
+    assert config.load_settings().hub.discovery_port == 0
+
+
 @pytest.mark.parametrize(("text", "env", "fragment"), [
     ('[hub]\nurl = ""\n', {}, "hub.url 应该是主服务端的地址"),
     ("[hub]\nurl = 12\n", {}, "hub.url 应该是主服务端的地址"),
     ('[hub]\nenroll_code = ""\n', {}, "hub.enroll_code 应该是接入码"),
     ('[hub]\nenabled = "yes"\n', {}, "hub.enabled 只能是 true 或 false"),
     ("[hub]\ndiscovery = 1\n", {}, "hub.discovery 只能是 true 或 false"),
-    ("[hub]\ndiscovery_port = 70000\n", {}, "hub.discovery_port 必须在 1~65535 之间"),
+    ("[hub]\ndiscovery_port = 70000\n", {}, "hub.discovery_port 必须在 0~65535 之间"),
+    ("[hub]\ndiscovery_port = -1\n", {}, "hub.discovery_port 必须在 0~65535 之间"),
     ("", {"TESTSYSTEM_HUB_URL": "192.168.1.10:8100"}, "主服务端地址必须以 http:// 或 https:// 开头"),
     ("", {"TESTSYSTEM_HUB_ENABLED": "maybe"}, "TESTSYSTEM_HUB_ENABLED 只能是 true 或 false"),
     ("", {"TESTSYSTEM_HUB_DISCOVERY": "maybe"}, "TESTSYSTEM_HUB_DISCOVERY 只能是 true 或 false"),
-    ("", {"TESTSYSTEM_HUB_DISCOVERY_PORT": "abc"}, "TESTSYSTEM_HUB_DISCOVERY_PORT 必须是 1~65535 的整数"),
+    ("", {"TESTSYSTEM_HUB_DISCOVERY_PORT": "abc"}, "TESTSYSTEM_HUB_DISCOVERY_PORT 必须是 0~65535 的整数"),
     ('[hub]\nstation_code = ""\n', {}, "hub.station_code 应该是工站编号"),
     ('[hub]\nstation_code = "*"\n', {}, "hub.station_code 应该是工站编号"),
 ])

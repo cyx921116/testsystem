@@ -464,6 +464,8 @@ def test_upload_skip_same_and_verify_md5(tmp_path: Path) -> None:
     orig_finish = sim._finish_upload
 
     def bad_finish(data: bytes):
+        # 文件默认在收尾延时后才落盘：这里让它立刻落盘，下面的坏块覆盖才不会被延时落盘冲掉
+        sim.upload_finalize_delay_s = 0.0
         frames = orig_finish(data)
         sim.files["/sd/gcodes/bad.nc"] = b"corrupted!" + data[1:]
         return frames

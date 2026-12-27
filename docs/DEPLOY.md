@@ -23,10 +23,8 @@ uv run --extra hardware --with pyinstaller python packaging/build.py
 ```
 
 - 产物在 `dist/` 下：`testsystem-<版本>-windows-x64.zip` 或 `testsystem-<版本>-linux-x64.tar.gz`。
-- **带上现网数据（数据库、固件仓、备份）一起打包**：加 `--with-data`（默认取仓库 `src/data`，也可 `--data-dir <目录>` 指定）。数据库用 SQLite backup API 做一致性快照，服务开着也能打；解压后直接启动就带着当前账号、流程、烧录通道与固件仓。**这样的包含账号密码哈希与 MES 密钥，只用于自己部署，不要外发。**
-  ```bash
-  uv run --extra hardware --with pyinstaller python packaging/build.py --with-data
-  ```
+- **发布包只带程序，不带任何数据、数据库和现网配置**。流程、产品、固件、账号这些以主数据服务端（Hub）的数据为准：终端装好后接入主服务端就自动同步下来；没接主服务端的终端用自己的数据目录。打包脚本的最后一道闸会检查产物里没有 `data/`、`hub-data/`、`*.db` 和现网 `*.conf`，发现就直接中止构建。
+- Windows 包的根目录另带 `station-config\testsystem-001.conf ~ testsystem-004.conf` 四个工站预置配置（只含工站编号与接入主服务端的设置，不含账号），双击「选择本机工站.bat」一键套用。
 - **PyInstaller 不能交叉打包**：在 Windows 上构建得到 Windows 包，在 Linux 上构建得到 Linux 包。要给 Linux 服务器出包，就在一台 Linux 机器（或 CI）上用同样的命令构建（Linux 上同样先装 uv 和 Node.js 构建前端）。
 - 构建前先确认前端是最新的：脚本发现前端源码比构建产物新会直接报错，按提示执行 `npm run build` 即可。
 
@@ -34,26 +32,31 @@ uv run --extra hardware --with pyinstaller python packaging/build.py
 
 ### 3.1 安装与启动
 
-1. 把 zip 解压到一个**当前用户可写**的目录（比如 `D:\Pilot\`；只有 C 盘的电脑就在 C 盘根目录新建 `C:\Pilot\`，普通权限即可），不要放在 `C:\Program Files` 下——数据库和日志默认写在程序目录里。放进去的话普通权限启动会直接提示「数据目录不可写」并退出（要么挪出来，要么以管理员身份运行）。
+1. 把 zip 解压到一个**当前用户可写**的目录（比如 `D:\Pilot\`；只有 C 盘的电脑就在 C 盘根目录新建 `C:\Pilot\`，普通权限即可），不要放在 `C:\Program Files` 下——数据目录和配置文件就放在解压目录下（与程序目录并列），在线更新也要在这个目录里暂存新版本。放进去的话普通权限启动会直接提示「数据目录不可写」并退出（要么挪出来，要么以管理员身份运行）。
 2. 双击「启动.bat」。会弹出一个服务窗口，里面有一行“监听地址”，用浏览器打开它（默认 <http://127.0.0.1:8000>）。**关闭这个窗口就是停止服务。**
 3. 第一次启动会自动建库，初始账号 `admin / admin123`，登录后请立即改密码。
 
-目录结构：
+目录结构（程序与数据是分开的：升级只换 `testsystem` 文件夹，别把自己的文件放进去）：
 
 ```
-testsystem-<版本>-windows-x64\
-  启动.bat  安装开机自启.bat  取消开机自启.bat
-  DEPLOY.md
-  testsystem\
-    testsystem.exe            程序
-    _internal\                运行库（不要动）
-    testsystem.conf.example   配置示例
-    data\                     数据（第一次启动自动创建）：数据库、固件仓、备份、日志
+Pilot\                                  ← 解压出来的目录（名字随意）
+  启动.bat  安装开机自启.bat  取消开机自启.bat  选择本机工站.bat      终端的启动脚本
+  启动主服务端.bat  启动主服务端常驻.bat  启动云端服务.bat  …          主服务端 / 云端的启动脚本
+  DEPLOY.md                             说明文档
+  station-config\                       工站预置配置（testsystem-001.conf ~ 004.conf）
+  testsystem\                           程序目录（在线更新时整个换掉）
+    testsystem.exe                      程序
+    _internal\  vendor\                 运行库与随包的烧录工具（不要动）
+    testsystem.conf.example  …          配置样例
+  data\                                 数据目录（第一次启动自动创建）：数据库、固件仓、备份、日志
+  testsystem.conf                       配置文件（从样例复制，或由「选择本机工站.bat」生成）
 ```
 
 ### 3.2 让局域网里的其他电脑也能打开
 
-复制 `testsystem\testsystem.conf.example`，改名为同目录下的 `testsystem.conf`，把 `host` 保持为 `"0.0.0.0"`，重启服务。其他电脑在浏览器里输入 `http://<这台机器的 IP>:8000`。只想本机使用就把 `host` 改成 `"127.0.0.1"`。Windows 防火墙第一次启动时如果询问，选“允许专用网络”。
+把 `testsystem\testsystem.conf.example` 复制一份，改名为**解压目录下**（与 `testsystem` 文件夹并列）的 `testsystem.conf`，把 `host` 保持为 `"0.0.0.0"`，重启服务。其他电脑在浏览器里输入 `http://<这台机器的 IP>:8000`。只想本机使用就把 `host` 改成 `"127.0.0.1"`。Windows 防火墙第一次启动时如果询问，选“允许专用网络”。
+
+产线终端要接入主数据服务端时不用手改配置：双击「选择本机工站.bat」选本机的工站编号，它会生成带工站编号与主服务端地址的 `testsystem.conf`（见 [DEPLOY_NO_CLOUD.md](DEPLOY_NO_CLOUD.md)）。
 
 ### 3.3 开机自启（可选）
 
@@ -63,16 +66,25 @@ testsystem-<版本>-windows-x64\
 
 ### 3.4 升级
 
-优先用**在线更新**（0.10.0 起，前提是这台终端已接入主数据服务端）：主服务端控制台的「系统更新」页上传（或从 GitHub Releases 拉取）新版本的更新包后，终端会在 30 分钟内自动发现并下载校验；管理员在终端的「系统更新」页点「安装并重启」即可——服务自动停机、换目录（保留 `data` 与 `testsystem.conf`）、重新拉起，新版本起不来会自动回滚到旧版本。有测试在执行、烧录台有任务或老化通道在跑时安装会被拒绝，等它们结束再装。安装记录与失败原因都在「系统更新」页可见。
+**方式一：在线更新（推荐）。** 终端接入了主数据服务端时，管理员在主服务端控制台的「系统更新」页上传（或从 GitHub Releases 拉取）新版本的更新包，终端会在 30 分钟内自动发现并下载校验；没有接入主服务端的终端，管理员在终端的「系统更新」页「本地上传更新包」里选 CI 发布的整包（`testsystem-<版本>-windows-x64.zip`）。两种来源装起来是同一条流程，在「系统更新」页点「安装并重启」：
 
-手动升级（终端没接入主服务端、或要跨大版本时）：
+1. 先自动留一份数据快照（数据库 + 数据目录里的全部现网数据，见第七节）；备份不了就不装。
+2. 服务停机，更新脚本把 `testsystem` 文件夹换成新版本，根目录的启动脚本和说明文档一并换成新版。
+3. 重新拉起服务，页面自动恢复。`data\`、`hub-data\`、`testsystem.conf` 都在程序目录旁边，整个过程不碰。
 
-1. 关闭服务窗口（停止服务）。
-2. 在“系统设置 → 数据备份”里做一次备份（或者直接复制整个 `testsystem\data` 目录）。
-3. 解压新包。把旧目录里的 `testsystem` 改名为 `testsystem.old`，把新包里的 `testsystem` 放到同一位置，再把旧目录里的 `data` 文件夹和 `testsystem.conf`（如果有）挪进新的 `testsystem` 目录。
-4. 双击「启动.bat」。确认正常后再删除 `testsystem.old`。
+新版本起不来会自动回滚到旧版本，并用安装前的快照还原数据。有测试在执行、烧录台有任务或老化通道在跑时安装会被拒绝，等它们结束再装。安装记录、失败原因、数据目录的位置都在「系统更新」页可见；换下来的旧程序目录 `testsystem.old` 留在解压目录下，用几天确认新版没问题后在同一页「更新留下的目录」里点删除（里面没有数据）。
 
-不要只把新包的文件覆盖到旧的 `_internal` 里：新旧版本的运行库混在一起可能出问题。
+**方式二：手动升级。** 从 0.15.1 及更早的版本升上来时**第一次只能用这种**：那些版本里的在线安装在 Windows 上有已知问题（更新脚本和暂存目录都放在程序目录里，程序目录一改名脚本就读不下去，服务会停在半路；健康检查的匹配式也有错），而且它们是按“数据放在程序目录里”的旧布局写的。这一版起更新脚本和暂存目录都在程序目录外面，升上来以后的版本之间都可以放心在线更新。
+
+1. 关闭服务窗口（停止服务）。顺手在旧版本的“系统设置 → 数据备份”里点一次备份。
+2. 把旧目录里的 `testsystem` 文件夹改名为 `testsystem.old`，把新包里的 `testsystem` 文件夹放到同一位置；再把新包根目录的启动脚本、`DEPLOY.md`、`station-config` 也拷过来（同名覆盖）。
+3. 新包不用做别的；**从 0.15.1 或更早版本来的**要多做一步——把旧布局下放在程序目录里面的数据与配置挪到外面来：
+   - `testsystem.old\data` 挪出来，与 `testsystem` 并列（变成 `Pilot\data`）；同机还跑着主服务端的话 `testsystem.old\hub-data` 同样挪出来。
+   - `testsystem.old\testsystem.conf`（还有 `testsystem-hub.conf`）挪出来与 `testsystem` 并列；配置里 `paths.data_dir` 如果写的是程序目录里的路径，改成 `data`（相对路径按配置文件所在目录算）或者删掉这一行用默认值。
+4. 双击「启动.bat」。新版本在 `data\` 里接着用原来的数据库与固件仓；「系统更新」页的「程序与数据的位置」应该显示两个并列的目录。
+5. 确认正常后删除 `testsystem.old`。
+
+不要只把新包的文件覆盖到旧的 `_internal` 里：新旧版本的运行库混在一起可能出问题。（万一解压时把新包直接盖在了旧目录上、`data` 和 `testsystem.conf` 还留在程序目录里面：新版本第一次启动会把它们自动挪到程序目录外面，日志里会打印挪到了哪里。）
 
 ### 3.5 杀毒软件
 
@@ -142,7 +154,7 @@ TESTSYSTEM_CONFIG=/etc/testsystem/testsystem.conf /opt/testsystem/testsystem/tes
 
 优先级：**命令行参数 > 环境变量 > 配置文件 > 默认值**。
 
-配置文件 `testsystem.conf` 的查找顺序：环境变量 `TESTSYSTEM_CONFIG` 指定的文件 → 程序所在目录下的 `testsystem.conf`（源码运行时是当前工作目录）。都没有时全部用默认值。
+配置文件 `testsystem.conf` 的查找顺序：环境变量 `TESTSYSTEM_CONFIG` 指定的文件 → **程序目录的上一级**下的 `testsystem.conf`（打包版：与启动脚本同级，在 `testsystem` 文件夹旁边）→ 程序目录下的 `testsystem.conf`（0.15.1 及更早的老布局；源码运行时是当前工作目录）。都没有时全部用默认值。
 
 ```toml
 [server]
@@ -171,7 +183,7 @@ level = "info"             # debug / info / warning / error
 | `server.host` | `TESTSYSTEM_HOST` | `--host` | `127.0.0.1` | 监听地址 |
 | `server.port` | `TESTSYSTEM_PORT` | `--port` | `8000` | 端口 |
 | `server.ssl_certfile` / `server.ssl_keyfile` | — | — | 空 | 程序自带 TLS：两个一起配就以 HTTPS 监听（都必填，只配一个按缺证书处理） |
-| `paths.data_dir` | `TESTSYSTEM_DATA_DIR` | `--data-dir` | 程序目录下的 `data/` | 数据目录 |
+| `paths.data_dir` | `TESTSYSTEM_DATA_DIR` | `--data-dir` | 打包版：程序目录旁边的 `data/`（与 `testsystem` 文件夹并列）；源码运行：工作目录下的 `data/` | 数据目录 |
 | `security.secure_cookie` | `TESTSYSTEM_SECURE_COOKIE` | — | `false`（配了 SSL 证书则为 `true`） | 会话 Cookie 加 Secure 标记；HTTPS 反代（程序本身 HTTP）部署要手动改 `true` |
 | `security.login_hints` | `TESTSYSTEM_LOGIN_HINTS` | — | `false` | 登录页“初始账号”快捷提示（默认关；提示接口免登录、含初始密码明文，显式 true 才开） |
 | `log.level` | — | `--log-level` | `info` | 日志级别 |
@@ -184,7 +196,7 @@ level = "info"             # debug / info / warning / error
 | — | `TESTSYSTEM_ADMIN_PASSWORD` | — | `admin123` | 首次建库时的管理员密码 |
 | — | `TESTSYSTEM_OPERATOR_PASSWORD` | — | `operator123` | 首次建库时的操作工密码 |
 
-数据目录里有什么：`testsystem.db`（数据库）、`firmware/`（固件仓）、`backups/`（备份）、`logs/`（日志）、`testsystem.pid`（运行中才有）。
+数据目录里有什么：`testsystem.db`（数据库：账号、流程、产品与工站主数据、测试运行与报告、烧录与老化记录、审计日志……）、`firmware/`（固件仓）、`backups/`（备份）、`logs/`（日志）、`updates/`（收下来的更新包与安装记录）、`testsystem.pid`（运行中才有）。**数据目录与程序目录是分开的**：升级、回滚都不碰它，搬机器只要带走它（见第七节）。
 
 > 注意区分两类配置：上面这些写在 `testsystem.conf` 里、改完要重启；**运行期设置**（工位策略、报告归档目录 `report_save_dir`、烧录并行数 `flash_job_parallel`、烧录卡死判定等）存在数据库里，管理员登录后在「系统设置」页改、立即生效，不要到配置文件里找。
 
@@ -232,9 +244,43 @@ location / {
 
 ## 七、备份、恢复与搬到另一台机器
 
-- **整库备份与恢复**：“系统设置 → 数据备份”里手动备份或设自动备份，得到含数据库和固件仓的 zip。恢复前先停止服务，再执行 `testsystem --restore <备份文件.zip>`：Windows 是 `testsystem\testsystem.exe --restore <备份文件.zip>`；Linux 先 `systemctl stop testsystem`，再 `sudo -u testsystem /opt/testsystem/testsystem/testsystem --restore <备份文件.zip>`（要用服务用户执行，恢复出来的文件才归它所有），然后 `systemctl start testsystem`。恢复前的数据会挪到数据目录的 `restore-previous/` 下，不会丢。恢复后所有账号要重新登录。
+### 7.1 什么会被备份
+
+每台机器备份自己的数据；主数据服务端备份的是全部终端汇总上来的数据：
+
+| 角色 | 备的是哪里的数据 | 备份文件放在 |
+| --- | --- | --- |
+| 测试终端 | 本机数据目录 `data\` | `data\backups\` |
+| 主数据服务端 | `hub-data\`：所有终端上报的运行、报告、烧录、老化记录，流程 / 产品 / 工站主数据，固件仓，控制台账号 | `hub-data\backups\` |
+| 云端汇总服务 | 不做备份（各站点的数据在各自的厂内主数据服务端上） | — |
+
+一份备份是一个 zip，里面有（清单 `manifest.json`，格式 2）：
+
+- **数据库**（`testsystem.db` / `hub.db`）：账号、流程脚本、产品与工站主数据、通讯配置、系统设置、测试运行与报告、烧录记录与任务、老化轮次、操作日志、扫码记录……用 SQLite 在线备份接口导出，服务开着也能备；
+- **数据目录下其余全部现网数据**：固件仓 `firmware/`、终端上报的运行包 `artifacts/`（主数据服务端）、TF 卡整包、NC 文件、报告、摄像头图片、同步外发箱 `sync-outbox/`，以及以后新增的任何数据目录——按目录整体带走，新增目录不用改备份逻辑；
+- **数据目录下的零散文件**（运行期的 `*.pid` 除外）；
+- **生效的配置文件**（放在备份的 `conf/` 下，只留存；恢复时不覆盖现网配置）。
+
+不进备份的只有四样：备份自己（`backups/`）、日志（`logs/`）、更新包缓存（`updates/`，可以重新下载）和恢复留档（`restore-previous/`）。主数据服务端上已发布的更新包也在 `updates/` 里，所以同样不进备份：恢复到新机器后到控制台「系统更新」页重新上传或从 GitHub 再拉一次。
+
+三种备份：**手动**（页面点「立即备份」）、**自动**（服务启动时距上次自动备份超过设定的小时数就备一份，只保留最近 N 份）、**安装更新前的快照**（点「安装并重启」时自动留一份，只保留最近 3 份；单个目录超过 512 MB 的不打进快照，记在清单里，恢复时也不动它）。
+
+### 7.2 恢复
+
+恢复前会校验备份与数据库完整性。清单里登记的每个数据目录都换成备份里的那一份，当前数据先挪到数据目录的 `restore-previous/<时间>/` 下，不会直接丢掉。恢复后所有账号要重新登录。
+
+1. 停止服务：Windows 关掉服务窗口；Linux `systemctl stop testsystem`。
+2. Windows 执行 `testsystem\testsystem.exe --restore <备份文件.zip>`；Linux 执行 `sudo -u testsystem /opt/testsystem/testsystem/testsystem --restore <备份文件.zip>`（要用服务用户执行，恢复出来的文件才归它所有）。恢复主数据服务端时带上角色参数：`testsystem.exe --hub --restore <备份文件.zip>`。
+3. 启动服务。
+
+老格式的备份（只有数据库和固件仓）照样能恢复。
+
+### 7.3 搬到另一台机器 / 重装
+
+- **整台终端搬家**：旧机器在“系统设置 → 数据备份”里做一份备份，把 zip 拷到新机器 → 新机器按第三节装好新版本，**先别启动** → 按 7.2 恢复 → 启动。配置文件 `testsystem.conf` 不在数据目录里，记得一起拷到新机器的解压目录下（备份的 `conf/` 里也留了一份）；想连历史备份一起带，把旧机器的 `data\backups\` 整个拷到新机器的 `data\` 下。
+- **主数据服务端搬家**：同样先在控制台「系统概览 → 数据维护」里备份，新机器装好后 `testsystem.exe --hub --restore`。全部终端的汇总数据都在这一份里，终端不用逐台处理。
 - **只搬流程**：“流程编排”里每个流程的「⋯」菜单可以「下载 JSON」，「导出全部」得到全部启用中的流程；在另一台机器上「导入」。步骤式（v1）流程也可以导出 / 导入 Excel 表格（见用户手册 4.5）。通讯项（串口号等）是每台机器自己的配置，需要在那台机器的“通讯配置”页单独设置。
-- **换机器**：新机器按本手册装好后恢复备份，或者只导入流程文件后重新配置通讯项。
+- **只换程序、数据不动**：重装或回退程序版本时，`data\`、`hub-data\` 与 `testsystem.conf` 留在原地，换 `testsystem\` 文件夹即可（见 3.4）。
 
 ## 八、主数据服务端（Hub，可选）
 

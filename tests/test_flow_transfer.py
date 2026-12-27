@@ -643,6 +643,27 @@ def test_export_workbook_roundtrip_all_actions_and_fields() -> None:
     assert len(back["rows"]) == 3  # 预览仍按测试项一行一个
 
 
+def test_export_workbook_roundtrip_finish_actions() -> None:
+    """运行收尾动作（finish_actions）随「流程信息」工作表往返：自定义列表与空数组（= 运行结束不执行）都不丢。"""
+    definition = detail_flow()
+    for value in ([{"type": "execute", "operation": "spindle_off"}, {"type": "execute", "operation": "raw", "params": {"command": "M852"}}], []):
+        custom = {**definition, "finish_actions": value}
+        back = import_table(export_workbook(custom), comm_items=None)
+        assert back["valid"] is True, back["errors"]
+        assert back["definition"] == custom
+    info_rows = {row[0].value: row[1].value for row in openpyxl.load_workbook(
+        io.BytesIO(export_workbook({**definition, "finish_actions": []})),
+    )["流程信息"].iter_rows(min_row=2)}
+    assert info_rows["运行收尾动作"] == "[]"  # 空数组必须原样导出，不能和「没写」混同
+
+
+def test_bad_finish_actions_reported_as_generic_error() -> None:
+    """「流程信息」里运行收尾动作不是合法 JSON 数组：编译报错，没有对应的表格行。"""
+    result = build(workbook_bytes([[column.title for column in COLUMNS], check_row("a")], info=[("运行收尾动作", "[{")]))
+    assert result.definition is None
+    assert len(result.errors) == 1 and result.errors[0]["row"] is None and "finish_actions" in result.errors[0]["message"]
+
+
 def test_export_workbook_rejects_v2_and_empty() -> None:
     """控制流 v2 和不含测试项的定义不能导出 Excel。"""
     with pytest.raises(FlowTableError, match="控制流"):

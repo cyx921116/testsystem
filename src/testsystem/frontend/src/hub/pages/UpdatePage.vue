@@ -2,12 +2,23 @@
 /**
  * 系统更新（仅管理员）：上传发布更新包给终端、从 GitHub Releases 拉取、用已发布的包安装本机。
  *
- * 更新包就是 CI 发布的整包（testsystem-<版本>-<平台>.zip|.tar.gz）；每个平台只留一份当前发布的包，
- * 重新上传即替换。终端后台自动检查下载、管理员在终端上确认安装；这里看的是发布侧和本机自更新。
+ * 更新包就是 CI 发布的整包（testsystem-<版本>-<平台>.zip|.tar.gz），里面只有程序、不带任何数据或配置；
+ * 每个平台只留一份当前发布的包，重新上传即替换。终端后台自动检查下载、管理员在终端上确认安装；
+ * 这里看的是发布侧和本机自更新（安装前先留一份数据快照；只替换程序目录，数据目录与配置不动；
+ * 起不来自动回滚）。更新留下的旧程序目录列在这里，确认用不着了再删。
  * 「终端版本」列出每台终端握手时上报的程序版本，谁还在旧版一目了然（仅厂内主服务端）。
  */
 import { computed, reactive, ref, watch } from "vue";
 import { api } from "../../lib/api";
+import {
+  discardUpdateLeftover,
+  leftoverDeletable,
+  leftoverKindLabels,
+  updateFailureText,
+  waitForUpdatedService,
+  type LastInstall,
+  type UpdateLeftover,
+} from "../../lib/update";
 import { confirmDialog } from "../../stores/confirm";
 import { toast } from "../../stores/toast";
 import { clip, fmtBytes, fmtTime } from "../format";
@@ -35,6 +46,11 @@ interface UpdateOverview {
   packages: UpdatePackage[];
   installable: UpdatePackage | null;
   github: { repo: string; proxy: string; has_token: boolean };
+  /** 数据目录：更新只换程序目录，这里的东西不动 */
+  data_dir: string;
+  /** 更新留下的目录（上一版程序、含数据的旧目录、起不来已回滚的那一版） */
+  leftovers: UpdateLeftover[];
+  last_install: LastInstall | null;
 }
 
 interface HubDeviceRow {
@@ -263,8 +279,9 @@ async function installSelf() {
   const target = data.value?.installable?.version ?? "";
   const ok = await confirmDialog({
     title: "安装本机更新",
-    message: `将把这台服务端更新到 v${target} 并自动重启（通常一两分钟），期间控制台与终端的同步会短暂中断并自动恢复。`
-      + "数据与配置会原样保留；新版本起不来会自动回滚。确定继续？",
+    message: `将把这台服务端更新到 v${target} 并自动重启（通常一两分钟），期间控制台与终端的同步会短暂中断并自动恢复。\n`
+      + "安装前会先把数据整体备份一份（备份数据库与数据目录下的全部现网数据；备份不了就不会安装）。"
+      + "更新只替换程序目录，数据目录与配置文件原样保留；新版本起不来会自动回滚，并用这份备份还原数据。确定继续？",
     confirmLabel: "安装并重启",
   });
   if (!ok) return;
@@ -272,31 +289,50 @@ async function installSelf() {
     const result = await api<{ message: string; target_version: string }>("/api/update/install-self", { method: "POST" });
     toast(result.message, "success");
     waiting.value = true;
-    waitingNote.value = "服务正在重启，页面马上会自动恢复…";
-    const deadline = Date.now() + 4 * 60 * 1000;
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      try {
-        const response = await fetch(`/api/health?t=${Date.now()}`);
-        if (response.ok) {
-          const payload = await response.json();
-          if (payload.version === target) {
-            waitingNote.value = `已更新到 v${target}，正在刷新页面…`;
-            setTimeout(() => {
-              window.location.href = `/?v=${Date.now()}#/update`;
-            }, 1200);
-            return;
-          }
-          waitingNote.value = `服务已恢复（v${payload.version}），但还不是目标版本：可能已自动回滚，请刷新查看`;
+    // 自动回滚了就不再干等：拿到失败记录直接显示原因
+    const failed = await waitForUpdatedService({
+      target: result.target_version,
+      note: (text) => {
+        waitingNote.value = text;
+      },
+      lastInstall: async () => {
+        try {
+          return (await api<UpdateOverview>("/api/update")).last_install;
+        } catch {
+          return null;
         }
-      } catch {
-        // 服务还没起来，继续等
-      }
-    }
-    waitingNote.value = "等了 4 分钟还没看到新版本：请刷新本页确认服务状态";
+      },
+    });
+    waiting.value = false;
+    if (failed) toast(`安装没有成功：${updateFailureText(failed)}`, "error");
+    await refresh();
   } catch (failure) {
     toast((failure as Error).message, "error");
     waiting.value = false;
+  }
+}
+
+// ---------- 更新留下的目录 ----------
+
+const removing = ref("");
+
+async function removeLeftover(item: UpdateLeftover) {
+  const ok = await confirmDialog({
+    title: "删除这个目录？",
+    message: `${item.path}\n${item.note}。\n删除后无法恢复。`,
+    confirmLabel: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  removing.value = item.path;
+  try {
+    const result = await discardUpdateLeftover(item);
+    toast(result.message || "已删除", "success");
+    await refresh();
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  } finally {
+    removing.value = "";
   }
 }
 </script>
@@ -311,9 +347,19 @@ async function installSelf() {
     </div>
 
     <div class="grid">
-      <Panel title="本机版本与自更新" :loading="loading" :error="error" :busy="busy" class="span-2">
+      <Panel title="本机版本与自更新" :loading="loading" :error="error" :busy="busy" :keep-content="!!data" class="span-2">
         <template #default>
+          <!-- 服务重启那几秒轮询会失败：有旧数据时内容照旧显示（等重启的提示不能被错误态顶掉） -->
           <div v-if="waiting" class="callout warn">{{ waitingNote }}</div>
+          <div v-if="data?.last_install" class="callout" :class="data.last_install.status === 'ok' ? 'ok' : 'fail'">
+            <template v-if="data.last_install.status === 'ok'">
+              上次自更新成功：已更新到 v{{ data.last_install.target }}（{{ fmtTime(data.last_install.at) }}）。
+            </template>
+            <template v-else>
+              上次自更新失败（目标 v{{ data.last_install.target }}，{{ fmtTime(data.last_install.at) }}）：{{ updateFailureText(data.last_install) }}
+              <template v-if="data.last_install.backup">。安装前留的数据快照：<code class="wrap">{{ data.last_install.backup }}</code></template>
+            </template>
+          </div>
           <div v-if="data" class="version-row">
             <div class="version-box">
               <span class="version-label">当前版本</span>
@@ -334,6 +380,35 @@ async function installSelf() {
           <p v-if="data && !data.frozen" class="muted">
             源码 / 容器里跑的服务端不支持自更新：源码用 git pull，容器拉新镜像重建。
           </p>
+          <div v-if="data?.frozen" class="stack info-block">
+            <p class="muted">
+              数据目录：<code class="wrap">{{ data.data_dir }}</code>。自更新只替换程序目录，这里的数据与配置文件不动；
+              安装前会先把数据整体备份一份到它的 backups 里（备份不了就不装），新版本起不来自动回滚。
+            </p>
+            <div v-if="data.leftovers.length" class="leftovers">
+              <span class="muted">更新留下的目录（在程序目录旁边，确认用不着了再删）：</span>
+              <ul class="leftover-list">
+                <li v-for="item in data.leftovers" :key="item.path" class="leftover">
+                  <div class="leftover-main">
+                    <div class="leftover-title">
+                      <span class="badge" :class="item.kind === 'kept' ? 'badge-warning' : 'badge-pending'">{{ leftoverKindLabels[item.kind] || item.kind }}</span>
+                      <code class="wrap">{{ item.path }}</code>
+                    </div>
+                    <span class="muted">{{ item.note }}</span>
+                  </div>
+                  <button
+                    v-if="leftoverDeletable(item)"
+                    class="btn btn-danger-ghost btn-small"
+                    type="button"
+                    :disabled="removing !== ''"
+                    @click="removeLeftover(item)"
+                  >
+                    删除
+                  </button>
+                </li>
+              </ul>
+            </div>
+          </div>
         </template>
       </Panel>
 
@@ -393,7 +468,8 @@ async function installSelf() {
             </div>
             <p class="muted">
               命名必须是 testsystem-&lt;版本&gt;-&lt;平台&gt;.zip（或 .tar.gz，Linux 包），比如
-              <code>testsystem-0.10.0-windows-x64.zip</code>；每个平台只留一份当前发布的包，重新上传即替换。
+              <code>testsystem-0.16.0-windows-x64.zip</code>；每个平台只留一份当前发布的包，重新上传即替换。
+              包里只有程序，不带任何数据或配置：终端升级后接着用自己数据目录里的数据，流程、固件这些主数据以这里为准下发。
             </p>
           </div>
         </template>
@@ -589,8 +665,54 @@ async function installSelf() {
   margin-bottom: 10px;
 }
 .callout.warn {
-  background: var(--warn-soft, #fff4e0);
-  color: var(--warn, #8a5a00);
+  background: var(--warning-soft, #fff4e0);
+  color: var(--warning, #8a5a00);
+}
+.callout.ok {
+  background: var(--pass-soft, rgba(52, 211, 153, .13));
+  color: var(--pass, #2c8a4b);
+}
+.callout.fail {
+  background: var(--fail-soft, rgba(251, 113, 133, .12));
+  color: var(--fail, #c0392b);
+}
+.callout code {
+  color: inherit;
+}
+.info-block {
+  margin-top: 10px;
+}
+.leftovers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.leftover-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.leftover {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.leftover-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.leftover-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 button.primary,
 button.ghost,

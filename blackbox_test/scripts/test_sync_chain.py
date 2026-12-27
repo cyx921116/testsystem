@@ -234,6 +234,18 @@ def hub_db_query(sql, params=()):
         conn.close()
 
 
+def audit_duplicate_keys():
+    """Hub 审计表里（工站, local_id）重复的组数。
+
+    故意不带 device_key：本模块一个工站只有一台终端，同一条审计要是先后以不同的设备键落库
+    （例如 Hub 重置 token 后终端没重新握手就推数据，被记成 row-N；2026-12-26 全量回归时抓到过），
+    按表主键（工站, device_key, local_id）查重看不出来，这里能看出来。
+    """
+    rows = hub_db_query("SELECT COUNT(*) c FROM (SELECT station_code, local_id FROM audit_logs "
+                        "GROUP BY station_code, local_id HAVING COUNT(*) > 1)")
+    return rows[0]["c"]
+
+
 def bundle(run_id, sn, report_no, station, *, started=None, skew=0):
     t = started or now_iso()
     run = {"id": run_id, "station": station, "sn": sn, "product_model": PRODUCT,
@@ -729,9 +741,11 @@ def phase_backfill():
     got = poll(lambda: tstatus(1).get("pending_total", 1) == 0, 60)
     _, ab2, _ = hub_admin.get("/api/hub/stats/audit?range=7d&source=terminal&limit=500")
     chk("队列清空", bool(got), "0", f"{tstatus(1).get('pending_total')}")
-    dup = hub_db_query("SELECT COUNT(*) c FROM (SELECT station_code, local_id FROM audit_logs "
-                       "GROUP BY station_code, local_id HAVING COUNT(*) > 1)")
-    chk("审计重传无重复键（幂等）", dup[0]["c"] == 0, "0 重复键", f"{dup[0]['c']} 重复键")
+    dup = audit_duplicate_keys()
+    chk("审计重传无重复键（幂等）", dup == 0, "0 重复键", f"{dup} 重复键")
+    # 期间终端自己的操作还会产生新审计，只断言不丢：重传后事件数不少于重传前
+    chk("审计重传事件数不少于重传前", ab2.get("summary", {}).get("events", 0) >= audit_before,
+        f">={audit_before}", f"{ab2.get('summary', {}).get('events', 0)}")
     chk("SC-E1 总数仍 12", station_total("SC-E1") == 12, "12", f"{station_total('SC-E1')}")
 
 
@@ -745,6 +759,12 @@ def phase_audit():
     got = poll(pwd_arrived, 60)
     chk("Hub 审计含 SC-E1 修改密码", bool(got), "有记录", "无")
     st("t1 改回原密码", tadmin[1].post("/api/auth/password", {"current_password": "ScNewPass123", "new_password": "admin123"}), 200)
+
+    # v0.14 起终端账号随主数据同步：t1 上改密（含改回）会让 t2/t3 上同一账号在此之前登录的会话失效，
+    # 而后面还要用它们的登录态——等各自同步到「已改回」的版本后重新登录
+    for idx in (2, 3):
+        relogged = poll(lambda i=idx: tadmin[i].login("admin", "admin123")[0] == 200, 30, 1.0)
+        chk(f"t{idx} 账号同步后重新登录", bool(relogged), "200", "超时")
 
     grp("t2 删报告 → 回收站状态同步到 Hub；restore → 恢复")
     no = next(no for no, s in LIVE.items() if s == "SC-E2")
@@ -766,9 +786,10 @@ def phase_audit():
     got = poll(lambda: tstatus(2).get("pending_total", 1) == 0, 60)
     _, ab2, _ = hub_admin.get("/api/hub/stats/audit?range=7d&source=terminal&limit=500")
     chk("队列清空", bool(got), "0", f"{tstatus(2).get('pending_total')}")
-    dup = hub_db_query("SELECT COUNT(*) c FROM (SELECT station_code, local_id FROM audit_logs "
-                       "GROUP BY station_code, local_id HAVING COUNT(*) > 1)")
-    chk("审计重传无重复键（幂等）", dup[0]["c"] == 0, "0 重复键", f"{dup[0]['c']} 重复键")
+    dup = audit_duplicate_keys()
+    chk("审计重传无重复键（幂等）", dup == 0, "0 重复键", f"{dup} 重复键")
+    chk("审计重传事件数不少于重传前", ab2.get("summary", {}).get("events", 0) >= before, f">={before}",
+        f"{ab2.get('summary', {}).get('events', 0)}")
     chk("SC-E2 报告数不增", station_total("SC-E2") == 10, "10", f"{station_total('SC-E2')}")
 
     grp("Hub 审计按工站汇总：E1/E2/E3 均有归属记录")

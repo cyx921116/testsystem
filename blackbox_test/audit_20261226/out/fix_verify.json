@@ -1,0 +1,26 @@
+[
+ {
+  "case": "V1 终端登录 422 不含口令明文",
+  "ok": true,
+  "expected": "422 且 detail 无 input 字段",
+  "actual": "422 {\"detail\": [{\"type\": \"string_too_long\", \"loc\": [\"body\", \"password\"], \"msg\": \"String should have at most 128 characters\", \"ctx\": {\"max_length\": 128}}]}"
+ },
+ {
+  "case": "V3 种子账号时间戳是固定早时刻（不再晚于任何真实终端）",
+  "ok": true,
+  "expected": "2026-01-01T00:00:00.000Z",
+  "actual": "{'username': 'admin', 'updated_at': '2026-01-01T00:00:00.000Z', 'created_at': '2026-01-01T00:00:00.000Z'}"
+ },
+ {
+  "case": "V4 Hub 终端账号改密 422 不含口令明文",
+  "ok": true,
+  "expected": "422 且 detail 无 input",
+  "actual": "422 {\"detail\": \"密码长度必须为 8~128 位\"}"
+ },
+ {
+  "case": "V5 云端 overview totals 含 master 合计",
+  "ok": true,
+  "expected": "totals.master.{flows,products,stations,latest_revision}",
+  "actual": "{\"sites\": 0, \"online\": 0, \"master\": {\"flows\": 0, \"products\": 0, \"stations\": 0, \"latest_revision\": 0}}"
+ }
+]

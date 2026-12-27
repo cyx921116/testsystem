@@ -40,6 +40,10 @@
   "methods": "GET"
  },
  {
+  "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/endpoint",
+  "methods": "PUT"
+ },
+ {
   "path": "/api/aging/jobs/{job_id}/channels/{channel_no}/reset",
   "methods": "POST"
  },
@@ -172,7 +176,27 @@
   "methods": "POST"
  },
  {
+  "path": "/api/firmware/components",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/firmware/components",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/firmware/components/{name}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/firmware/components/{name}",
+  "methods": "PUT"
+ },
+ {
   "path": "/api/firmware/upload",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/firmware/{entry_id}/activate",
   "methods": "POST"
  },
  {
@@ -182,6 +206,14 @@
  {
   "path": "/api/firmware/{name}/verify",
   "methods": "POST"
+ },
+ {
+  "path": "/api/flash-bench",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/flash-bench",
+  "methods": "PUT"
  },
  {
   "path": "/api/flash-jobs",
@@ -209,11 +241,19 @@
  },
  {
   "path": "/api/flash-records",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/flash-records",
   "methods": "GET"
  },
  {
   "path": "/api/flash-records/export.csv",
   "methods": "GET"
+ },
+ {
+  "path": "/api/flash-records/{record_id}",
+  "methods": "DELETE"
  },
  {
   "path": "/api/flash-records/{record_id}/log",
@@ -272,6 +312,10 @@
   "methods": "GET"
  },
  {
+  "path": "/api/hub/errors/{error_id}/discard",
+  "methods": "POST"
+ },
+ {
   "path": "/api/hub/errors/{error_id}/retry",
   "methods": "POST"
  },
@@ -324,11 +368,31 @@
   "methods": "POST"
  },
  {
+  "path": "/api/manual/carvera/files",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/manual/carvera/files/upload",
+  "methods": "POST"
+ },
+ {
   "path": "/api/manual/carvera/frame",
   "methods": "POST"
  },
  {
+  "path": "/api/manual/carvera/polling",
+  "methods": "POST"
+ },
+ {
   "path": "/api/manual/carvera/ports",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/manual/carvera/refresh",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/manual/carvera/state",
   "methods": "GET"
  },
  {
@@ -460,6 +524,10 @@
   "methods": "POST"
  },
  {
+  "path": "/api/scripts/export-table",
+  "methods": "POST"
+ },
+ {
   "path": "/api/scripts/import-table",
   "methods": "POST"
  },
@@ -485,6 +553,14 @@
  },
  {
   "path": "/api/scripts/{script_id}/disable",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/scripts/{script_id}/export-table",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/scripts/{script_id}/move",
   "methods": "POST"
  },
  {
@@ -529,6 +605,34 @@
  },
  {
   "path": "/api/test-runs/{run_id}/stop",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/check",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/config",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/update/install",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/update/leftovers",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/update/local",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/update/status",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/update/upload",
   "methods": "POST"
  }
 ]

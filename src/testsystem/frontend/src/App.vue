@@ -26,6 +26,8 @@ const route = useRoute();
 const router = useRouter();
 const now = ref(new Date().toLocaleString("zh-CN", { hour12: false }));
 const serverOk = ref(true);
+/** 调试模式（系统设置）：开着时同步与上报全部停用，顶部横幅常显提醒（随健康检查每 5 秒刷新） */
+const debugMode = ref(false);
 const version = ref("");
 const collapsed = ref(localStorage.getItem("pilot.sidebar") === "collapsed");
 /** 侧边栏角标：报告总数 / 烧录运行中任务数（流程数直接读共享缓存 data.scripts） */
@@ -61,8 +63,9 @@ async function refreshMasterData(): Promise<boolean> {
 
 async function checkHealth() {
   try {
-    const health = await api<{ station: string; version?: string; master_revision?: number }>("/api/health");
+    const health = await api<{ station: string; version?: string; master_revision?: number; debug_mode?: boolean }>("/api/health");
     version.value = health.version || "";
+    debugMode.value = Boolean(health.debug_mode);
     if (!data.settings) {
       data.settings = { station_id: health.station, operator: "", sn_pattern: "", max_retests: 3, auto_upload: false };
     }
@@ -271,6 +274,11 @@ watch(() => session.user, (user) => {
           <span class="role-badge" :class="session.user.role">{{ roleText(session.user.role) }}</span>
         </div>
       </header>
+      <!-- 调试模式横幅：系统设置里打开后常显，提醒在场所有人这台终端的数据不出本机 -->
+      <div v-if="debugMode" class="debug-banner" role="status">
+        <span class="debug-banner-dot" />
+        调试模式运行中 — 数据同步与自动上报已停用，测试数据只保存在本机（设置页可切回正式模式）
+      </div>
       <div class="page-container">
         <router-view />
       </div>

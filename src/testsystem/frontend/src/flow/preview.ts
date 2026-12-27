@@ -20,3 +20,44 @@ export function previewTestNodes(definition: FlowDefinition | any): FlowNode[] {
   }
   return collect(definition?.steps);
 }
+
+/** 运行态生产页预览：在 previewTestNodes 基础上剔除「已判定完成的条件节点中未走分支」下的测试节点，
+ *  避免原生 condition 分支跳过项在明细表残留英文 PENDING 行；正在执行或尚未判定分支的节点全部保留。 */
+export function previewRunTestNodes(
+  definition: FlowDefinition | any,
+  controls?: Array<{ type?: string; path?: string; details?: { branch?: string } | null }> | null,
+): FlowNode[] {
+  const untakenPrefixes: string[] = [];
+  for (const c of controls || []) {
+    if (!c || c.type !== "condition" || !c.path) continue;
+    const branch = c.details?.branch;
+    if (branch === "then" || branch === "else") {
+      untakenPrefixes.push(`${c.path}.${branch === "then" ? "else" : "then"}/`);
+    }
+  }
+  const entries: Array<{ node: FlowNode; path: string }> = [];
+  const subflows = definition?.subflows || {};
+  function collect(nodes: FlowNode[] | undefined, seqPath: string, visited = new Set<string>()) {
+    for (const node of nodes || []) {
+      const type = node.type || "test";
+      const nodePath = `${seqPath}/${node.id}`;
+      if (type === "test") {
+        entries.push({ node, path: nodePath });
+      } else if (type === "condition") {
+        collect(node.then, `${nodePath}.then`, visited);
+        collect(node.else, `${nodePath}.else`, visited);
+      } else if (type === "parallel") {
+        for (const branch of node.branches || []) collect(branch.steps, `${nodePath}.${branch.id}`, visited);
+      } else if (type === "loop") {
+        collect(node.steps, `${nodePath}[1]`, visited);
+      } else if (type === "subflow" && node.subflow && subflows[node.subflow] && !visited.has(node.subflow)) {
+        const nextVisited = new Set(visited).add(node.subflow);
+        collect(subflows[node.subflow].steps, `${nodePath}<${node.subflow}>`, nextVisited);
+      }
+    }
+  }
+  collect(definition?.steps, "root");
+  return entries
+    .filter((entry) => !untakenPrefixes.some((prefix) => entry.path.startsWith(prefix)))
+    .map((entry) => entry.node);
+}

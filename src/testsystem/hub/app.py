@@ -27,6 +27,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -240,10 +241,14 @@ def create_app(
             # 数据维护：启动先跑一轮（清超期数据 + 到期自动备份），之后每 6 小时一轮；
             # run_once 有自己的锁，与「立即清理」按钮并发也排队执行
             ctx.maintenance.start()
-        # 例行清理：超期的控制台操作日志；固件仓库里登记没成功留下的孤儿文件和上传中断的临时文件
+        # 例行清理：超期的控制台操作日志；固件仓库里登记没成功留下的孤儿文件和上传中断的临时文件；
+        # 更新包清单里文件已经不在的发布（恢复了旧备份之后常见）直接撤销，免得终端去下载一个 410
         prune_console_audit(db)
         if role == "hub":
             ctx.firmware.sweep_orphans(db.all)
+        from .update import sweep_missing_packages
+
+        sweep_missing_packages(db, ctx.updates)
         yield
         if role == "hub":
             ctx.uplink.stop()
@@ -289,6 +294,16 @@ def create_app(
     def health() -> dict[str, str]:
         """健康检查：启动器/监控探测用，不需要登录；role 让管理页在登录前就知道该显示哪一套界面。"""
         return {"status": "ok", "service": "hub", "role": role, "version": APP_VERSION}
+
+    @hub.exception_handler(RequestValidationError)
+    async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        """参数校验失败统一回 422：不回显用户输入——pydantic 的 input 会把提交的口令明文
+        带进响应体（第四轮测试 BUG-28），只保留字段位置、原因、类型与约束值。"""
+        errors = [
+            {key: item for key, item in error.items() if key not in ("input", "url")}
+            for error in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": errors})
 
     hub.include_router(create_auth_router(auth))
     hub.include_router(create_admin_router(ctx))

@@ -14,6 +14,10 @@ cloud-data/ 数据目录、testsystem-cloud.conf 配置）；``--restore <备份
 
 三种角色是同一个程序、同一套启动流程，差别只在配置文件名、默认端口、默认数据目录、PID 文件名、
 健康检查里报的服务名和随包的启动脚本名（见 ``_ROLE_MODES``）。
+
+目录布局（打包版）：程序在 ``<发布包目录>/testsystem/``，数据目录（``data/``、``hub-data/``、``cloud-data/``）
+与配置文件放在发布包目录下、与程序目录并列——在线更新只换程序目录，数据原地不动。0.15.1 及更早的版本
+把它们放在程序目录里面，新版本第一次启动时由 ``_migrate_legacy_layout`` 自动迁出来。
 """
 from __future__ import annotations
 
@@ -42,17 +46,18 @@ _STILL_ACTIVE = 259  # Windows GetExitCodeProcess 的“仍在运行”退出码
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 #: 三种运行角色的差异项：配置文件名、默认端口、默认数据目录名、PID 文件名、健康检查里的服务名、
-#: 随包的启动脚本名（启动失败时提示用）
+#: 随包的启动脚本名（启动失败时提示用）、数据库文件名（判断数据目录里有没有数据用）
 _ROLE_MODES = {
     "terminal": {
         "flag": None,
         "config": config.CONFIG_FILE_NAME,
         "port": config.DEFAULT_PORT,
-        "data_dir": "data",
+        "data_dir": config.DATA_DIR_NAME,
         "pid": "testsystem.pid",
         "service": "testsystem",
         "label": "测试终端",
         "launcher": "启动.bat",
+        "db": "testsystem.db",
     },
     "hub": {
         "flag": "--hub",
@@ -63,6 +68,7 @@ _ROLE_MODES = {
         "service": "hub",
         "label": "主数据服务端（Hub）",
         "launcher": "启动主服务端.bat",
+        "db": "hub.db",
     },
     "cloud": {
         "flag": "--cloud",
@@ -73,6 +79,7 @@ _ROLE_MODES = {
         "service": "hub",
         "label": "云端汇总服务（Cloud）",
         "launcher": "启动云端服务.bat",
+        "db": "hub.db",
     },
 }
 
@@ -401,7 +408,7 @@ def restore_main(arguments: list[str], role: str = "terminal", settings: Any = N
     elif settings is not None and settings.data_dir:
         data_dir = Path(settings.data_dir)
     elif role == "hub":
-        data_dir = config.program_dir() / config.HUB_DATA_DIR_NAME
+        data_dir = config.data_dir_for(config.HUB_DATA_DIR_NAME)
     else:
         data_dir = config.data_dir()
     db_file_name = "hub.db" if role == "hub" else "testsystem.db"
@@ -419,6 +426,22 @@ def restore_main(arguments: list[str], role: str = "terminal", settings: Any = N
         "现在可以启动服务；恢复后所有账号需要重新登录。",
         flush=True,
     )
+
+
+def _migrate_legacy_layout(mode: dict[str, object], overrides: dict[str, str]) -> list[str]:
+    """打包版启动前把老布局（数据目录、配置文件在程序目录里面）迁到程序目录外面。
+
+    说明在控制台打印一遍（调用方再记进日志）；数据目录这次没挪成时，用 --data-dir 覆盖回老位置，
+    服务照常起来（见 ``config.migrate_legacy_layout``）。命令行已经指定了数据目录 / 配置文件的听命令行。
+    """
+    if overrides.get("data_dir") or overrides.get("config"):
+        return []
+    notes, fallback = config.migrate_legacy_layout(str(mode["data_dir"]), str(mode["config"]), str(mode["db"]))
+    for note in notes:
+        print(f"  [提示] {note}", flush=True)
+    if fallback is not None:
+        overrides["data_dir"] = str(fallback)
+    return notes
 
 
 #: 命令行里可以临时覆盖配置的参数 → load_settings 的键
@@ -686,6 +709,7 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit("云端汇总服务不支持 --restore：数据目录是中心库 + 每个站点一份数据，请按站点手工恢复")
         try:
             overrides, _rest = _parse_overrides(arguments)
+            _migrate_legacy_layout(mode, overrides)
             if role == "terminal":
                 settings = config.load_settings(overrides)
             else:
@@ -693,7 +717,7 @@ def main(argv: list[str] | None = None) -> None:
                     overrides,
                     config_name=str(mode["config"]),
                     default_port=int(mode["port"]),  # type: ignore[arg-type]
-                    default_data_dir_value=config.program_dir() / str(mode["data_dir"]),
+                    default_data_dir_value=config.data_dir_for(str(mode["data_dir"])),
                     default_login_hints=False,
                 )
         except config.ConfigError as exc:
@@ -704,6 +728,8 @@ def main(argv: list[str] | None = None) -> None:
         return
     try:
         overrides, arguments = _parse_overrides(arguments)
+        # 打包版首次启动：老布局（数据目录、配置文件在程序目录里面）迁到程序目录外面
+        layout_notes = _migrate_legacy_layout(mode, overrides)
         if role == "terminal":
             settings = config.load_settings(overrides)
         else:
@@ -711,7 +737,7 @@ def main(argv: list[str] | None = None) -> None:
                 overrides,
                 config_name=str(mode["config"]),
                 default_port=int(mode["port"]),  # type: ignore[arg-type]
-                default_data_dir_value=config.program_dir() / str(mode["data_dir"]),
+                default_data_dir_value=config.data_dir_for(str(mode["data_dir"])),
                 # 云端对公网开放：登录页的初始账号提示默认关闭（配置文件里显式写 true 才开）
                 default_login_hints=False,
             )
@@ -746,6 +772,8 @@ def main(argv: list[str] | None = None) -> None:
         logger.info("运行模式：%s", mode["label"])
         for line in config.describe(settings):
             logger.info(line)
+        for note in layout_notes:
+            logger.warning(note)
         if log_file is None:
             logger.warning("日志文件不可用，本次运行只输出到控制台")
         if role == "cloud":

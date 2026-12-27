@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 BB_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BB_DIR))
 
-from bb_common import BB_DIR as _BB, Env, Client, Recorder, RESULTS_DIR, unique_sn  # noqa: E402
+from bb_common import Env, Client, Recorder, RESULTS_DIR, record_crash, unique_sn  # noqa: E402
 
 MODULE = "flash_fw"
 
@@ -87,8 +87,8 @@ def main() -> int:
         counter["n"] += 1
         return f"FLS-{counter['n']:03d}"
 
-    def check(title, cond, expected, actual, boundary=False, steps=""):
-        cid = nid()
+    def check(title, cond, expected, actual, boundary=False, steps="", cid=None):
+        cid = cid or nid()  # 默认顺序编号；补挂旧编号段（如 FLS-150/151）时显式指定
         bug, severity = None, ""
         if not cond:
             bug = BUGS.get(cid) or make_bug(title, "待定位", "待定", steps or title, "一般", "待分析")
@@ -154,14 +154,38 @@ def main() -> int:
               "列表含 bb_fw_a.bin v1.0.0 及正确 sha256", f"{st} {entry}")
 
         fw_a_v2 = b"\xA5" * 2048
+        v1_sha = sha256(fw_a_bytes)  # v1.0.0 的原始内容校验和
         st, body, _ = upload_fw(fw_a, fw_a_v2, version="2.0.0")
         st2, lst, _ = c.get("/api/firmware")
         same = [e for e in lst if e["name"] == fw_a]
-        check("重名上传覆盖旧条目（源码 register_firmware 语义）",
-              st == 201 and len(same) == 1 and same[0]["version"] == "2.0.0"
-              and same[0]["sha256"] == sha256(fw_a_v2),
-              "201，清单仅 1 条且版本/校验和更新", f"{st} {same}", boundary=True)
+        by_ver = {e["version"]: e for e in same}
+        check("同名不同版本上传 → 版本历史两条并存（内容寻址版本管理，register_firmware 语义）",
+              st == 201 and len(same) == 2
+              and by_ver.get("1.0.0", {}).get("sha256") == v1_sha
+              and by_ver.get("2.0.0", {}).get("sha256") == sha256(fw_a_v2)
+              and by_ver.get("2.0.0", {}).get("active") is True
+              and by_ver.get("1.0.0", {}).get("active") is False,
+              "201；同名固件 v1.0.0/v2.0.0 两条并存，各自 sha256 正确，新版本为当前版本(active)",
+              f"{st} {same}", boundary=True)
         fw_a_bytes = fw_a_v2
+
+        # 固件版本管理语义（v0.13 起）：同名同版本同内容 = 幂等；同名同版本不同内容 = 拒绝
+        st, body, _ = upload_fw(fw_a, fw_a_v2, version="2.0.0")
+        st2, lst2, _ = c.get("/api/firmware")
+        same2 = [e for e in lst2 if e["name"] == fw_a]
+        check("同名同版本同内容重复登记 → 幂等不另增历史",
+              st == 201 and len(same2) == 2
+              and {e["id"] for e in same2} == {e["id"] for e in same}
+              and {e["version"] for e in same2} == {"1.0.0", "2.0.0"},
+              "201；清单仍 2 条且条目 id/版本不变", f"{st} {same2}", boundary=True, cid="FLS-150")
+
+        st, body, _ = upload_fw(fw_a, b"\x5A" * 128, version="2.0.0")
+        st2, lst3, _ = c.get("/api/firmware")
+        same3 = [e for e in lst3 if e["name"] == fw_a]
+        check("同名同版本不同内容 → 拒绝（版本号唯一，防 名称@版本 引用被偷换）",
+              st == 422 and "版本号已存在" in msg(body) and len(same3) == 2,
+              "422 版本号已存在；清单仍 2 条不受影响", f"{st} {msg(body)} 条数={len(same3)}",
+              boundary=True, cid="FLS-151")
 
         st, body, _ = upload_fw("bb_empty.bin", b"")
         check("上传空文件拒绝", st == 422 and "为空" in msg(body), "422 固件文件内容为空", f"{st} {msg(body)}", boundary=True)
@@ -266,12 +290,15 @@ def main() -> int:
         st, body, _ = c.post("/api/firmware/bb_not_exist.bin/verify")
         check("verify 未登记固件拒绝", st == 422 and "未登记" in msg(body), "422 固件未登记", f"{st} {msg(body)}")
 
-        fw_path = data_dir / "firmware" / fw_a
-        fw_path.write_bytes(b"TAMPERED" * 100)
+        # 固件文件按内容寻址存 blobs/<sha256><扩展名>（清单条目 stored_name），篡改必须落在真实 blob 上
+        fw_blob = data_dir / "firmware" / "blobs" / f"{sha256(fw_a_bytes)}.bin"
+        fw_blob.write_bytes(b"TAMPERED" * 100)
         st, body, _ = c.post(f"/api/firmware/{fw_a}/verify")
-        check("篡改固件文件后 verify 失败（校验和不匹配）", st == 422 and "不匹配" in msg(body),
+        check("篡改固件 blob 文件后 verify 失败（校验和不匹配）", st == 422 and "校验和不匹配" in msg(body),
               "422 固件校验和不匹配", f"{st} {msg(body)}", boundary=True)
-        upload_fw(fw_a, fw_a_bytes, version="2.0.0")  # 恢复
+        fw_blob.write_bytes(fw_a_bytes)  # 恢复 blob 内容（同内容重复登记会复用已有 blob，不会重拷）
+        st, body, _ = c.post(f"/api/firmware/{fw_a}/verify")
+        assert st == 200 and body.get("ok") is True, f"blob 恢复失败，后续烧录用例会失真：{st} {body}"
 
         st, body, _ = c.delete("/api/firmware/bb_trav.bin")
         st2, body2, _ = c.post("/api/firmware/bb_trav.bin/verify")
@@ -616,8 +643,8 @@ def main() -> int:
               "200 result.state=Idle 含 mpos", f"{st} {str(result)[:120]}")
 
         st, body, _ = c.post("/api/manual/carvera/execute", {"operation": "version"})
-        check("execute version 返回仿真固件版本", st == 200 and body.get("result") == "1.0.7.0.1.4",
-              "200 result=1.0.7.0.1.4", f"{st} {body}")
+        check("execute version 返回仿真固件版本", st == 200 and body.get("result") == "0.0.13.0.0.9",
+              "200 result=0.0.13.0.0.9（仿真器对齐 A1S 新一代固件默认版本）", f"{st} {body}")
 
         for percent, expect_ok, label in ((50, True, "下界 50"), (200, True, "上界 200"),
                                           (49, False, "下界外 49"), (201, False, "上界外 201")):
@@ -633,8 +660,8 @@ def main() -> int:
         check("execute 未知操作拒绝 422", st == 422 and "不支持" in msg(body), "422 不支持的 Carvera 操作", f"{st} {msg(body)}", boundary=True)
 
         st, body, _ = c.post("/api/manual/carvera/execute", {"operation": "play", "params": {"path": "/sd/gcodes/nope.nc"}})
-        check("play 不存在文件拒绝 422（设备拒绝执行）", st == 422 and "拒绝" in msg(body),
-              "422 设备拒绝执行 File not found", f"{st} {msg(body)}", boundary=True)
+        check("play 不存在文件拒绝 422（设备返回错误）", st == 422 and "open file failed" in msg(body),
+              "422 设备返回错误 Error:open file failed[P0]（仿真器对齐真机文案）", f"{st} {msg(body)}", boundary=True)
 
         raw_status = pack(0xA1, b"?")
         st, body, _ = c.post("/api/manual/carvera/frame", {"mode": "text", "data": "?"})
@@ -826,14 +853,12 @@ def main() -> int:
         st, body, _ = fl.get("/api/manual/carvera/connection")
         check("仅 flash 功能账号访问手动控制 403", st == 403, "403", f"{st} {msg(body)}")
 
-        # ================= G. 阻塞项 =================
+        # ================= G. 环境不具备（SKIP，不算失败） =================
         cid = nid()
-        rec.case(cid, "真实硬件烧录后端联机烧录（jlink/esptool/pyocd/flashmagic/forge_writer/cc2530）",
-                 expected="接真实探针/串口完成烧录并留痕",
-                 actual="无真实硬件与厂商工具环境，无法联机烧录；已用 simulator 仿真后端覆盖任务全流程，"
-                        "并用 flasher/test 验证各硬件后端探测路径的明确不可用应答（不 500）",
-                 passed=False, bug=None, severity="阻塞",
-                 steps="probe 接口已测；flash 主流程需硬件，标记 BLOCKED")
+        rec.skip(cid, "真实硬件烧录后端联机烧录（jlink/esptool/pyocd/flashmagic/forge_writer/cc2530）",
+                 "本机无真实烧录器/探针与厂商工具，无法联机烧录（环境不具备记 SKIP）；"
+                 "烧录任务全流程已用 simulator 仿真后端覆盖，各硬件后端探测路径的"
+                 "明确不可用应答（不 500）已由 flasher/test 用例验证")
 
         # ================= 覆盖率统计 =================
         required = {
@@ -862,14 +887,17 @@ def main() -> int:
 
         cases = [json.loads(ln) for ln in (RESULTS_DIR / f"cases_{MODULE}.jsonl").read_text(encoding="utf-8").splitlines()]
         passed = sum(1 for x in cases if x["status"] == "PASS")
-        blocked = sum(1 for x in cases if x["severity"] == "阻塞")
-        failed = len(cases) - passed - blocked
+        skipped = sum(1 for x in cases if x["status"] == "SKIP")
+        failed = len(cases) - passed - skipped
         boundary = sum(1 for x in cases if x["boundary"])
-        print(f"用例 {len(cases)}：PASS {passed} / FAIL {failed} / BLOCKED {blocked}；边界用例 {boundary}")
+        print(f"用例 {len(cases)}：PASS {passed} / FAIL {failed} / SKIP {skipped}；边界用例 {boundary}")
         for x in cases:
             if x["status"] == "FAIL" and x["severity"] != "阻塞":
                 print(f"  FAIL {x['id']} {x['title']} | 期望 {x['expected']} | 实际 {x['actual']}")
         return 0
+    except Exception as exc:  # noqa: BLE001 - 驱动脚本中途异常也要落一条失败用例，汇总照常出
+        record_crash(MODULE, exc)
+        return 1
     finally:
         env.stop()
 

@@ -86,6 +86,9 @@ export interface FlowDefinition {
   variables: Record<string, unknown>;
   steps: FlowNode[];
   subflows: Record<string, SubflowDefinition>;
+  /** 流程级运行收尾动作：整场运行结束（通过/失败/终止）后执行（禁交互弹窗，逐条限时且异常隔离）。
+   *  不写 = 含 Carvera 测试项时默认关主轴 / 退出激光模式 / 关外部输出；空数组 = 运行结束什么都不做。 */
+  finish_actions?: Action[];
 }
 
 /** 固件仓条目（flash 动作选择固件时的候选信息）。 */

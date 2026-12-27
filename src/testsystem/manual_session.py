@@ -5,7 +5,8 @@
   随后按短超时依次拉取 ``time``、``model``、``version``、``sys-time``、``ftype``、``sn-get`` 并做 ``time <ts>`` 时间同步。
 - 后台单 I/O 轮询：每 500ms 一次 ``?``（0xA1）、每 700ms 一次 ``diagnose``（0xA2，可开关）。
   轮询带 ``canPoll`` 门禁（未连接/释放、文件传输中、有指令持有设备锁时跳过本轮），且轮询帧静默（不刷通讯日志）。
-- 指令串行队列与忙门禁：同时只执行一条结构化指令；``jog`` 这类高频指令在上一条未完成时直接提示设备忙、不排队堆积。
+- 指令串行队列与忙门禁：同时只执行一条结构化指令；``jog`` 这类高频指令在上一条未完成时直接提示设备忙、不排队堆积；
+  只读查询（``READ_OPS``：状态、Config 读取、版本等）例外——等占用设备的指令收尾后再读（最多 30 秒）。
 - SafetyManager 预检：``jog`` 在下发前做软限位与 Alarm 状态检查（真机软限位超限会直接 HALT，原因码 10），预检拦截不发给机器。
 - 实时控制字符直通：``0x18`` 急停不持 ``_io_lock`` 立即写入（固件 SerialConsole 在接收层直接置 halt_flag），长指令执行中也能立即急停。
 - 被动心跳：监测「距最后一帧上行数据的时长」（固件通信链路活性），30s 无数据且过了 30s 初始宽限期判连接失活。
@@ -96,6 +97,16 @@ class ManualCarveraSession:
     CONTROL_OPS = {"abort", "suspend", "resume", "hold", "resume_hold", "spindle_off"}
     CONTROL_LOCK_TIMEOUT_S = 3.0
 
+    #: 只读查询（不改变设备状态）：被另一条指令挡住时等它收尾再执行（最多 READ_LOCK_TIMEOUT_S），不直接报「设备忙」拦截。
+    #: 机器配置页整页读取、设备信息查询都走这里；点动 / 加工 / 开关量 / 改 Config 这类会改设备的指令照旧不排队。
+    #: 状态与诊断页面读的是后台轮询缓存，不经过这里
+    READ_OPS = frozenset({
+        "status", "diagnose", "version", "model", "model_info", "sn", "sys_time", "sys_time_info", "ftype",
+        "query_time", "playing_file", "list_files", "config_get", "wifi_ap_info", "host_wifi_ap_info", "ble_scan",
+        "discover", "camera_snapshot", "tfcard_check",
+    })
+    READ_LOCK_TIMEOUT_S = 30.0
+
     def __init__(self, protocol: Any, config: dict[str, Any]):
         self.protocol = protocol
         self.config = dict(config)
@@ -123,6 +134,8 @@ class ManualCarveraSession:
 
         self._current_op: str | None = None
         self._current_op_started = 0.0
+        #: 当前长操作（文件上传、固件升级）最近一次上报的进度 ``{"percent", "message"}``；没有可报的就 None
+        self._current_op_progress: dict[str, Any] | None = None
         self._busy_warning = ""
 
         self._machine_config = default_machine_config()
@@ -358,11 +371,25 @@ class ManualCarveraSession:
             self._next_status_due = 0.0
             return "急停指令已下发（0x18），设备进入 Alarm 后请先解锁 $X（必要时重新回零 $H）"
 
-        lock_timeout = self.CONTROL_LOCK_TIMEOUT_S if operation in self.CONTROL_OPS else 0.0
+        if operation in self.READ_OPS and not self._transferring:
+            # 只读查询：等占用设备的指令收尾再读（不排队堆积的规则只管会改设备的指令）；
+            # 文件传输可能持续几分钟，读了也得不到应答，照旧立即报忙
+            lock_timeout = self.READ_LOCK_TIMEOUT_S
+        elif operation in self.CONTROL_OPS:
+            lock_timeout = self.CONTROL_LOCK_TIMEOUT_S
+        else:
+            lock_timeout = 0.0
         acquired = self._cmd_lock.acquire(timeout=lock_timeout)
         if not acquired:
+            if self._transferring:
+                raise ProtocolError(f"设备正在传输文件，暂不受理 {operation}；等传输结束后再试")
             with self._meta_lock:
                 running = self._current_op or "上一条指令"
+            if operation in self.READ_OPS:
+                raise ProtocolError(
+                    f"设备忙：指令（{running}）仍在执行中，已等待 {lock_timeout:g} 秒放弃本次 {operation}；"
+                    "请等它完成后再读取"
+                )
             raise ProtocolError(
                 f"设备忙：指令（{running}）仍在执行中，已拦截本次 {operation} 避免排队堆积；"
                 "请等待其完成，如需紧急中止请点击「急停」"
@@ -375,7 +402,7 @@ class ManualCarveraSession:
                 self._transferring = True
             self._precheck_operation(operation, params)
 
-            result = self.protocol.execute(operation, params)
+            result = self._run_with_progress(operation, params)
             now = time.monotonic()
             with self._meta_lock:
                 if operation == "status" and isinstance(result, dict):
@@ -395,7 +422,30 @@ class ManualCarveraSession:
             with self._meta_lock:
                 self._current_op = None
                 self._current_op_started = 0.0
+                self._current_op_progress = None
             self._cmd_lock.release()
+
+    def _run_with_progress(self, operation: str, arguments: dict[str, Any]) -> Any:
+        """下发设备操作，期间把协议层上报的长操作进度（SD 卡上传、固件升级）记进会话快照给页面画进度条。
+
+        协议没有进度通道（测试里的替身）时直接下发；操作结束（成败都算）摘掉回调。
+        """
+        from functools import partial
+
+        dispatch = partial(self.protocol.execute, operation, arguments)
+        set_reporter = getattr(self.protocol, "set_progress_reporter", None)
+        if set_reporter is None:
+            return dispatch()
+        set_reporter(self._record_op_progress)
+        try:
+            return dispatch()
+        finally:
+            set_reporter(None)
+
+    def _record_op_progress(self, percent: int, message: str) -> None:
+        """协议层进度回调：只记最新一条，页面轮询快照时取走。"""
+        with self._meta_lock:
+            self._current_op_progress = {"percent": int(percent), "message": str(message)}
 
     #: 手动页非应急动作里的运动/换刀/探测/主轴/激光类危险操作：加工（Run）/归零（Home）/换刀（Tool）或 Alarm 下预检拦截
     SAFETY_GUARD_OPS = frozenset({
@@ -511,6 +561,7 @@ class ManualCarveraSession:
             diag_ts = self._diag_ts
             busy = self._cmd_lock.locked()
             current_op = self._current_op
+            current_progress = self._current_op_progress
             elapsed_ms = int((now - self._current_op_started) * 1000) if self._current_op and self._current_op_started else 0
             heartbeat_info = {
                 "ok": False,
@@ -537,6 +588,7 @@ class ManualCarveraSession:
                 "busy": busy,
                 "current_op": current_op,
                 "current_op_elapsed_ms": elapsed_ms,
+                "current_op_progress": dict(current_progress) if current_progress else None,
                 "comm_error": self._last_poll_error,
                 "busy_warning": self._busy_warning,
                 "poll_failures": self._poll_failures,

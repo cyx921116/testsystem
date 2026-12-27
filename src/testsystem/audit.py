@@ -90,6 +90,9 @@ ACTION_LABELS: dict[tuple[str, str], str] = {
     ("POST", "/api/update/check"): "检查系统更新",
     ("POST", "/api/update/install"): "安装系统更新",
     ("PUT", "/api/update/config"): "保存更新设置",
+    ("POST", "/api/update/upload"): "上传本地更新包",
+    ("DELETE", "/api/update/local"): "丢掉本地更新包",
+    ("DELETE", "/api/update/leftovers"): "删除更新留下的目录",
 }
 
 #: 从响应 JSON 里摘出来当“操作对象”的字段（只摘标识与名称，不摘配置内容）

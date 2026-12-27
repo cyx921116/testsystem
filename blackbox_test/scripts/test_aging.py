@@ -15,7 +15,7 @@ from pathlib import Path
 
 BB = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BB))
-from bb_common import BB_DIR, RESULTS_DIR, Client, Env, Recorder, unique_sn  # noqa: E402
+from bb_common import BB_DIR, RESULTS_DIR, Client, Env, Recorder, record_crash, unique_sn  # noqa: E402
 from sandbox import FAILING_FLOW, SIMULATOR_FLOW, tcp_flow  # noqa: E402
 
 TERMINAL = {"PASS", "FAIL", "STOPPED", "ERROR", "INTERRUPTED"}
@@ -372,9 +372,12 @@ def main():
                 "total=3，cycle_no=1,2,3，values 非空", f"{st} total={cyc['total']} nos={nos}")
         pass_id = cyc["items"][0]["id"]
         st, det, _ = c.get(f"/api/aging/jobs/{jx['id']}/cycles/{pass_id}")
-        t.check("PASS 轮次详情接口可用（docs/API.md 称通过轮也带明细）",
-                st == 200 and det.get("steps"), "200 且 steps 明细非空（按 API 文档）",
-                f"{st} steps={det.get('steps')!r}（源码只对非 PASS 轮保存明细）")
+        # 现行设计（aging._record_cycle）：失败/停止轮才存 steps_json，通过轮只存监控值，
+        # docs/API.md 轮次详情行也写明「通过的轮次只存监控值（steps 为 null）」；旧期望「通过轮也带明细」已过时。
+        t.check("PASS 轮次详情 200：values 非空、steps=null（通过轮只存监控值，现行设计）",
+                st == 200 and det.get("steps") is None and bool(det.get("values")) and det.get("status") == "PASS",
+                "200，status=PASS，values 非空，steps 为 null（aging._record_cycle：status=PASS 不存 steps_json）",
+                f"{st} steps={det.get('steps')!r} values={bool(det.get('values'))}")
         t.neg("轮次详情不存在 404", c.get(f"/api/aging/jobs/{jx['id']}/cycles/999999"), code=404)
         t.neg("cycles status 非法 422", c.get(f"/api/aging/jobs/{jx['id']}/channels/1/cycles?status=BAD"))
         t.neg("cycles limit=0 422", c.get(f"/api/aging/jobs/{jx['id']}/channels/1/cycles?limit=0"), boundary=True)
@@ -698,11 +701,11 @@ def main():
 
         # ================= 6b. 运行时长收结果 =================
         ch = wait_ch(c, jdur["id"], 1, TERMINAL, timeout=120)
-        elapsed_wall = time.monotonic() - dur_started
         t.check("duration_minutes=1 到时自动停（不限轮次），elapsed≥60s",
                 ch and ch["status"] == "PASS" and ch["elapsed_s"] >= 59 and ch["cycle_count"] >= 30
                 and "老化完成" in ch["last_message"],
-                "PASS，elapsed≥59s，约 60 轮", ch and (ch["status"], ch["elapsed_s"], ch["cycle_count"], ch["last_message"][:50]))
+                "PASS，elapsed≥59s，约 60 轮", ch and (ch["status"], ch["elapsed_s"], ch["cycle_count"], ch["last_message"][:50],
+                                                   f"墙钟 {time.monotonic() - dur_started:.1f}s"))
         st, body, _ = mkjob(c, "BB-时长0不限", sim_script, duration_minutes=0, max_cycles=2)
         c.post(f"/api/aging/jobs/{body['id']}/channels/1/start")
         ch = wait_ch(c, body["id"], 1, TERMINAL, timeout=60)
@@ -784,6 +787,8 @@ def main():
         print(f"==== 用例 {len(cases)} 通过 {passed} 失败 {len(failed)} 边界 {boundary} ====")
         for x in failed:
             print(f"FAIL {x['id']} {x['title']} | 期望: {x['expected']} | 实际: {x['actual'][:150]}")
+    except Exception as exc:  # noqa: BLE001 - 驱动脚本中途异常也要落一条失败用例，汇总照常出
+        record_crash("aging", exc)
     finally:
         env.stop()
 

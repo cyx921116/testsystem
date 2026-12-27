@@ -4,6 +4,8 @@
 运行：PYTHONIOENCODING=utf-8 .venv/Scripts/python.exe blackbox_test/scripts/test_sync_data.py
 数据全部由真实终端业务流产生（仿真器老化 / 仿真烧录 / 扫码预检 / 正式测试 / MES / 审计），
 经 终端事务发件箱 → Hub ingest → Hub 上行日志 → Cloud 同套 ingest 链路验证端到端一致性。
+SN 已测记录与型号绑定由 Hub 集中判定（v0.14 起）：跨站同一个 SN 要用同型号的流程接着测，
+开测预占的 SN 租约在运行包到达 Hub 后才释放——用例顺序按这个约束排。
 禁止 pytest；不修改项目源码；仅 blackbox_test/ 下产生文件。
 """
 from __future__ import annotations
@@ -195,16 +197,21 @@ def main():
         t1.start()
         t2.start()
         run_all(hub, cloud, t1, t2)
+    except Exception as exc:  # noqa: BLE001 - 驱动脚本中途异常也要落一条失败用例，后面的汇总照常出
+        import traceback
+        traceback.print_exc()
+        case("驱动脚本异常中断（后续用例未执行）", False, "全部用例执行完成", f"{type(exc).__name__}: {exc}")
     finally:
         t2.stop()
         t1.stop()
         cloud.stop()
         hub.stop()
 
-    cases = [json.loads(line) for line in (RESULTS_DIR / f"cases_{MODULE}.jsonl").read_text(encoding="utf-8").splitlines()]
+    cases = [json.loads(line) for line in (RESULTS_DIR / f"cases_{MODULE}.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     passed = sum(1 for c in cases if c["status"] == "PASS")
+    failed = sum(1 for c in cases if c["status"] == "FAIL")
     boundary = sum(1 for c in cases if c["boundary"])
-    print(f"\n==== 汇总: 用例 {len(cases)} | PASS {passed} | FAIL {len(cases) - passed} | 边界 {boundary} ====")
+    print(f"\n==== 汇总: 用例 {len(cases)} | PASS {passed} | FAIL {failed} | 边界 {boundary} ====")
     for c in cases:
         if c["status"] == "FAIL":
             print(f"[FAIL] {c['id']} {c['title']} | 期望: {c['expected']} | 实际: {c['actual']}")
@@ -283,23 +290,29 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
         assert c.put(f"/api/protocols/{sim_good}",
                      {"config": {**defaults["simulator"], "latency_ms": 5, "responses": {"AT+VOLTAGE?": 12.3}}})[0] == 200
 
-        def script(defn, name):
+        def script(defn, name, product=model):
             d = copy.deepcopy(defn)
             d["name"] = name
-            d["product_model"] = model
+            d["product_model"] = product
             for stp in d["steps"]:
                 stp["comm"] = sim_good
             s2, b2 = c.post("/api/scripts", {"definition": d})
             assert s2 == 201, f"建流程失败 {b2}"
             return b2["id"]
 
-        probe = script(SIMULATOR_FLOW, f"SD老化探针-{model}")
-        failing = script(FAILING_FLOW, f"SD必失败-{model}")
-        run_flow = script(SIMULATOR_FLOW, f"SD正式测试-{model}")
-        return sim_good, probe, failing, run_flow
+        return sim_good, script
 
-    _, probe1, fail1, run1 = setup_terminal(c1, "MDL-SD1")
-    _, probe2, fail2, run2 = setup_terminal(c2, "MDL-SD2")
+    _, mk1 = setup_terminal(c1, "MDL-SD1")
+    _, mk2 = setup_terminal(c2, "MDL-SD2")
+    probe1 = mk1(SIMULATOR_FLOW, "SD老化探针-MDL-SD1")
+    fail1 = mk1(FAILING_FLOW, "SD必失败-MDL-SD1")
+    run1 = mk1(SIMULATOR_FLOW, "SD正式测试-MDL-SD1")
+    probe2 = mk2(SIMULATOR_FLOW, "SD老化探针-MDL-SD2")
+    fail2 = mk2(FAILING_FLOW, "SD必失败-MDL-SD2")
+    run2 = mk2(SIMULATOR_FLOW, "SD正式测试-MDL-SD2")
+    # t2 上属于 MDL-SD1 的流程：SN 已测记录与型号绑定由 Hub 集中判定，同一个 SN 要在别的工站接着测，
+    # 得用同型号的流程（别的型号的流程扫它会被 Hub 拦）
+    run2_sd1 = mk2(SIMULATOR_FLOW, "SD正式测试-MDL-SD1", "MDL-SD1")
 
     _, mcfg = c1.get("/api/mes/config")
     c1.put("/api/mes/config", {"config": {**mcfg, "endpoint": f"http://127.0.0.1:{t1.mes.port}/api/mes/test-reports"}})
@@ -318,10 +331,12 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
     SN_F2 = unique_sn("SDF2")
 
     def do_run(c, sn, script_id):
+        """开始并等一场正式测试结束。开测被拒（非 201）先记一条失败用例再抛出，由 main 落「异常中断」。"""
         s, b = c.post("/api/test-runs", {"sn": sn, "script_id": script_id})
-        assert s == 201, f"开始测试失败 {s} {b}"
-        state = c.wait_run(b["id"], timeout=60)
-        return state
+        if s != 201 or not isinstance(b, dict) or not b.get("id"):
+            case(f"开始测试 SN {sn}（流程 {script_id}）→ 201", False, "201", f"HTTP {s}: {str(b)[:300]}")
+            raise RuntimeError(f"开始测试失败 {s} {b}")
+        return c.wait_run(b["id"], timeout=60)
 
     def report_of(c, state):
         _, rep = c.get(f"/api/reports/{state['report_id']}")
@@ -338,13 +353,13 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
         return s, b
 
     def hub_in_trash(report_no, want):
-        s, b = ha.get(f"/api/reports?deleted=true&limit=200")
+        s, b = ha.get("/api/reports?deleted=true&limit=200")
         items = b.get("items", []) if isinstance(b, dict) else []
         found = any(x.get("report_no") == report_no for x in items)
         return found == want
 
     def cloud_in_trash(report_no, want):
-        s, b = ca.get(f"/api/reports?deleted=true&site=sd-site&limit=200")
+        s, b = ca.get("/api/reports?deleted=true&site=sd-site&limit=200")
         items = b.get("items", []) if isinstance(b, dict) else []
         return any(x.get("report_no") == report_no for x in items) == want
 
@@ -562,23 +577,12 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
     byfw = fb.get("by_firmware", [])
     fa = next((v for v in byfw if v.get("firmware_name") == fw_a), {})
     fbb = next((v for v in byfw if v.get("firmware_name") == fw_b), {})
+    # 失败记录也带固件身份（build_flash_record 在 result.firmware 为空时回退 request.firmware 解析），
+    # 所以此处失败记录能归到各自固件名下；早期「失败记录固件身份全空」的缺陷已修，不再挂缺陷说明
     vals("Hub 按固件分组精确（A/B 各 2 记录 1 成功，任务各 2）", [
         ("A.records", 2, fa.get("records")), ("A.ok", 1, fa.get("ok")), ("A.jobs", 2, fa.get("jobs")),
         ("B.records", 2, fbb.get("records")), ("B.ok", 1, fbb.get("ok")), ("B.jobs", 2, fbb.get("jobs")),
-    ], bug=make_bug(
-        "失败烧录记录丢失固件身份：firmware_name/version/sha256 全为空，Hub 按固件分组少计失败记录",
-        "终端失败收尾 _fail()/_record_failure() 构造 result 时硬编码 \"firmware\": {}，"
-        "而 build_flash_record() 只从 result.firmware 取固件身份（不看 request.firmware=job.firmware_name），"
-        "insert_flash_record() 遂写入 firmware_name=''；失败记录无法追溯烧的是哪个固件，"
-        "Hub stats/flash by_firmware 把失败记录归到空固件名，A/B 各只剩 1 条成功记录。",
-        "src/testsystem/flash_jobs.py:639（_fail result firmware={}）; :604（_record_failure）; "
-        "src/testsystem/flasher.py:600（build_flash_record 取 result.firmware）; :656（insert firmware_name）",
-        "仿真后端 fail_at_stage=写入固件 提交烧录任务→FAIL；查终端 flash_records 该行 firmware_name=''，"
-        "Hub /api/hub/stats/flash by_firmware 中 sd_fw_a.bin/sd_fw_b.bin records=1（应为 2）",
-        "中",
-        "失败收尾用 job 已知固件填充 result.firmware（find_firmware(job.firmware_name) 或至少 name/version/sha256），"
-        "或 build_flash_record 在 result.firmware 为空时回退 request.firmware 解析，保证成败记录都可按固件追溯。"),
-       severity="中")
+    ])
     byt = {x.get("target"): x for x in fb.get("by_target", [])}
     byst = {x.get("station_code"): x for x in fb.get("by_station", [])}
     vals("Hub 按芯片/工站分组精确（CHIP-A/B 各 1 成 1 败；每站 2 记录）", [
@@ -589,17 +593,29 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
 
     # ================= E. 扫码谱系 / 正式测试 / MES / 报告状态 =================
     print("--- E 扫码/测试/MES/报告状态 ---", flush=True)
+    # v0.14 起 SN 的已测记录与型号绑定由 Hub 集中判定：SN 第一次到 Hub 时绑定型号，之后别的型号的流程扫它一律拦；
+    # 同型号的流程换个工站接着测照常放行（已测按「SN + 流程」算）
     sc1 = [c1.post("/api/test-runs/scan", {"sn": sn, "script_id": run1}) for sn in (SN_TRACE, SN_CROSS, SN_A)]
-    case("t1 预检放行：SN_TRACE/SN_CROSS/SN_A（can_start=true×3）",
+    case("t1 预检放行：SN_TRACE/SN_CROSS/SN_A（Hub 尚无记录，can_start=true×3）",
          all(s == 200 and b.get("can_start") for s, b in sc1), "true×3", str([b.get("can_start") for _s, b in sc1]))
-    # 首绑语义依赖到达顺序：先让 t1 的 SN_CROSS(MDL-SD1) 扫码事件抵达 Hub 完成首绑，再放 t2 扫码
+    # 型号绑定取决于谁先到 Hub：先让 t1 的扫码事件（MDL-SD1）抵达 Hub 完成绑定，再放 t2 扫码
     sync_term(c1)
     wait_until(lambda: (lambda r: r if r[0] == 200 and r[1].get("sites") and
                         r[1]["sites"][0].get("product_model") == "MDL-SD1" else None)(
         ha.get(f"/api/hub/sn/{q(SN_CROSS)}")), timeout=60)
-    sc2 = [c2.post("/api/test-runs/scan", {"sn": sn, "script_id": run2}) for sn in (SN_TRACE, SN_CROSS, SN_B)]
-    case("t2 预检放行：SN_TRACE/SN_CROSS/SN_B（跨站同 SN 本地独立判定）",
-         all(s == 200 and b.get("can_start") for s, b in sc2), "true×3", str([b.get("can_start") for _s, b in sc2]))
+    # t2 先用同型号（MDL-SD1）流程扫跨站的 SN_TRACE：本机与 Hub 的型号绑定一致，放行
+    sc_trace = c2.post("/api/test-runs/scan", {"sn": SN_TRACE, "script_id": run2_sd1})
+    sc2 = [c2.post("/api/test-runs/scan", {"sn": sn, "script_id": run2}) for sn in (SN_CROSS, SN_B)]
+    case("t2 预检放行：同型号流程扫跨站 SN_TRACE、本型号流程扫新 SN_B（can_start=true×2）",
+         all(s == 200 and b.get("can_start") for s, b in (sc_trace, sc2[1])), "true×2",
+         str([(s, b.get("can_start"), str(b.get("message"))[:50]) for s, b in (sc_trace, sc2[1])]))
+    case("t2 用 MDL-SD2 流程扫 t1 已扫过的 SN_CROSS：Hub 集中判定拦截（型号全局绑定 MDL-SD1）",
+         sc2[0][0] == 200 and sc2[0][1].get("can_start") is False and "MDL-SD1" in str(sc2[0][1].get("message")),
+         "can_start=false 且提示已绑 MDL-SD1",
+         f"{sc2[0][0]} can_start={sc2[0][1].get('can_start')} {str(sc2[0][1].get('message'))[:120]}")
+    sx, bx = c2.post("/api/test-runs", {"sn": SN_CROSS, "script_id": run2})
+    case("跳过扫码直接开测同样被 Hub 拦：SN_CROSS 用 MDL-SD2 流程开始 → 409",
+         sx == 409 and "MDL-SD1" in str(bx), "409 且提示已绑 MDL-SD1", f"{sx} {str(bx)[:160]}")
 
     n0 = len(t1.mes.received)
     st_a = do_run(c1, SN_A, run1)
@@ -635,9 +651,10 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
          "SUCCESS attempts=2", f"{hr[1].get('mes_status') if hr else '超时'}/{hr[1].get('mes_attempts') if hr else ''}")
 
     st_t1 = do_run(c1, SN_TRACE, run1)
-    st_t2 = do_run(c2, SN_TRACE, run2)
+    sync_term(c1)  # t1 的运行包到达 Hub 后才释放 SN 预占租约，t2 这时才能开测同一个 SN
+    st_t2 = do_run(c2, SN_TRACE, run2_sd1)
     st_b = do_run(c2, SN_B, run2)
-    case("SN_TRACE 双终端正式测试 PASS + t2 SN_B PASS",
+    case("SN_TRACE 双终端正式测试 PASS（t2 用同型号流程）+ t2 SN_B PASS",
          st_t1.get("status") == "PASS" and st_t2.get("status") == "PASS" and st_b.get("status") == "PASS",
          "PASS×3", f"{st_t1.get('status')}/{st_t2.get('status')}/{st_b.get('status')}")
 
@@ -651,14 +668,14 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
     sync_term(c1)
     sync_term(c2)
 
-    # 扫码事件计数：t1 = TRACE,CROSS,A,MESF,R2(放行) + A复扫(拦截) = 6；t2 = TRACE,CROSS,B = 3
+    # 扫码事件计数：t1 = TRACE,CROSS,A,MESF,R2(放行) + A复扫(拦截) = 6；t2 = TRACE(同型号放行),CROSS(Hub 拦截),B(放行) = 3
     def scan_block():
         _, b = ha.get("/api/hub/dashboard?range=today")
         sc = b.get("scans", {}) if isinstance(b, dict) else {}
         return sc if sc.get("total", 0) >= 9 else None
     scb = wait_until(scan_block, timeout=60) or {}
-    vals("Hub 扫码事件数=终端预检次数（9 事件 / 8 放行 / 1 拦截）", [
-        ("total", 9, scb.get("total")), ("allowed", 8, scb.get("allowed")), ("blocked", 1, scb.get("blocked")),
+    vals("Hub 扫码事件数=终端预检次数（9 事件 / 7 放行 / 2 拦截）", [
+        ("total", 9, scb.get("total")), ("allowed", 7, scb.get("allowed")), ("blocked", 2, scb.get("blocked")),
     ])
 
     tr = wait_until(lambda: (lambda r: r if r[0] == 200 and r[1].get("sites") else None)(
@@ -822,6 +839,16 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
     s_pc2, _ = c2.post("/api/auth/password", {"current_password": "SdPass12345", "new_password": "admin123"})
     c2.login("admin", "admin123")
     case("t2 修改密码并改回（审计动作产生）", s_pc == 200 and s_pc2 == 200, "200×2", f"{s_pc}/{s_pc2}")
+    # v0.14 起终端账号随主数据同步：t2 上改 admin 密码，t1 长轮询拉到这条账号变更后本机 admin 的会话版本
+    # 跟着变，t1 上在此之前登录的 c1 立刻失效（令牌里的 session_version 对不上），密码改回也不会恢复。
+    # 这是设计行为：先断言下来，再给 c1 重新登录——不重新登录的话后面读 t1 全是 401
+    s_old, _ = wait_until(lambda: (lambda r: r if r[0] == 401 else None)(c1.get("/api/hub/status")),
+                          timeout=20, interval=0.5) or (None, None)
+    case("账号同步：t2 改 admin 密码后，t1 上同一账号的旧会话失效（401）", s_old == 401, "401", f"{s_old}")
+    # 等 t1 同步到「已改回」的版本（能重新登录）再继续；落地前的尝试只会多留几条「登录失败」审计
+    s_rl = wait_until(lambda: (lambda r: r[0] if r[0] == 200 else None)(c1.login("admin", "admin123")),
+                      timeout=30, interval=1.0)
+    case("密码改回后 t1 同步到新版本，admin 重新登录成功", s_rl == 200, "200", f"{s_rl}")
 
     _, a1 = c1.get("/api/audit-logs?limit=1")
     _, a2 = c2.get("/api/audit-logs?limit=1")
@@ -843,7 +870,8 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
     ab2r = wait_until(audit_match, timeout=90)
     ab2, tot1, tot2 = ab2r if ab2r else ({}, tot1, tot2)
     case("Hub 终端审计总数=两终端审计之和（含登录，逐站光标补传）", ab2r is not None,
-         f"{tot1}+{tot2}={tot1 + tot2}", f"{ab2.get('summary', {}).get('events') if ab2r else '超时'}")
+         f"{tot1}+{tot2}={tot1 + tot2}",
+         f"{ab2.get('summary', {}).get('events') if ab2r else '超时'}（t1={tot1} t2={tot2}）")
     bst_a = {x["station_code"]: x["count"] for x in ab2.get("by_station", [])}
     vals("Hub 审计按工站精确（SD-E1/SD-E2 各自相等）", [
         ("E1", tot1, bst_a.get("SD-E1")), ("E2", tot2, bst_a.get("SD-E2")),
@@ -990,18 +1018,22 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
     def final_match():
         _, hovf_now = ha.get("/api/hub/overview")
         _, covf = ca.get("/api/hub/overview")
+        # 云端只有会上报的实体（固件、终端账号不上云）：主数据版本拿 Hub「会上报的那部分」的最新版本比，
+        # 即上行状态里的 master_latest（与游标同口径）
+        _, ups_now = ha.get("/api/hub/uplink")
         sitef = (covf.get("by_site", {}) if isinstance(covf, dict) else {}).get("sd-site")
-        if not sitef:
+        if not sitef or not isinstance(ups_now, dict):
             return None
         if sitef.get("reports", {}).get("count") != hovf_now.get("reports", {}).get("count"):
             return None
         if any(sitef.get(k) != hovf_now.get(k) for k in ("runs", "flash_records", "aging_cycles", "audit_logs")):
             return None
-        if sitef.get("master", {}).get("latest_revision") != hovf_now.get("master", {}).get("latest_revision"):
+        if sitef.get("master", {}).get("latest_revision") != ups_now.get("master_latest"):
             return None
         return (covf, hovf_now)
     matched_f = wait_until(final_match, timeout=90)
     covf, hovf = matched_f if matched_f else ({}, hovf)
+    _, ups_f = ha.get("/api/hub/uplink")
     sitef = (covf.get("by_site", {}) if covf else {}).get("sd-site", {})
     vals("终态 Cloud==Hub（报告/运行/老化/烧录/审计/主数据版本 全一致）", [
         ("reports", hovf.get("reports", {}).get("count"), sitef.get("reports", {}).get("count")),
@@ -1009,7 +1041,8 @@ def run_all(hub: Env, cloud: Env, t1: Env, t2: Env):
         ("aging_cycles", hovf.get("aging_cycles"), sitef.get("aging_cycles")),
         ("flash_records", hovf.get("flash_records"), sitef.get("flash_records")),
         ("audit_logs", hovf.get("audit_logs"), sitef.get("audit_logs")),
-        ("master_rev", hovf.get("master", {}).get("latest_revision"), sitef.get("master", {}).get("latest_revision")),
+        ("master_rev(会上报部分)", ups_f.get("master_latest") if isinstance(ups_f, dict) else None,
+         sitef.get("master", {}).get("latest_revision")),
     ])
 
 

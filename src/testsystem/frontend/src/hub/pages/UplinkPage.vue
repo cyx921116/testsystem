@@ -28,7 +28,7 @@ const errorsLoading = ref(false);
 async function loadErrors() {
   errorsLoading.value = true;
   try {
-    errors.value = await api<typeof errors.value>("/api/hub/uplink/errors");
+    errors.value = await api<typeof errors.value>("/api/hub/uplink/errors?limit=500");
   } catch {
     // 连通状态由顶栏提示
   } finally {

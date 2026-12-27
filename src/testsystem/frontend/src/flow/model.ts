@@ -571,3 +571,13 @@ export function setAllRetryAsk(definition: any, enabled: boolean): any {
   });
   return next;
 }
+
+/** 运行收尾动作默认用的通讯项：流程里第一个 Carvera 测试项的通讯项（没写就是内置项 carvera）；没有 Carvera 测试项返回空串。
+ *  与后端 compiler._first_carvera_comm 同一口径。 */
+export function firstCarveraComm(definition: any): string {
+  let comm = "";
+  forEachTestNode(definition, (node) => {
+    if (!comm && node.protocol === "carvera") comm = String(node.comm || "carvera");
+  });
+  return comm;
+}

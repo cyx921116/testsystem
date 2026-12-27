@@ -1,10 +1,10 @@
 <script setup lang="ts">
 /** 一体化设备文件管理：目录浏览、新建、上传/拖放上传、选中后的加工 / 下载 / 重命名 / 删除都在本面板完成。 */
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
-import { ApiError, api } from "../lib/api";
+import { ApiError, api, apiUpload } from "../lib/api";
 import { formatFileSize } from "../lib/format";
 import type { CarveraFileEntry } from "../lib/types";
-import { connected, connection, currentOp, executeOp, isNotConnected, markDisconnected, sessionBusy } from "../stores/carveraConnection";
+import { connected, connection, currentOp, currentOpProgress, executeOp, isNotConnected, markDisconnected, sessionBusy } from "../stores/carveraConnection";
 import { confirmDialog } from "../stores/confirm";
 import { openLocalFilePicker } from "../stores/modals";
 import { toast } from "../stores/toast";
@@ -16,7 +16,9 @@ const BAD_NAME_CHARS = /[/\\:<>"|?*\u0000-\u001f\u007f]/;
 type SortKey = "name" | "date" | "size";
 type UploadState = "pending" | "uploading" | "done" | "error" | "skipped";
 type EditMode = "" | "rename" | "download";
-interface UploadTask { id: number; name: string; size: number; state: UploadState; message: string; startedAt: number }
+/** sent：浏览器 → 测试终端已发送的百分比；staleMessage：本任务开传时会话里残留的上一条进度说明（用来忽略它）；
+ *  note：进行中的附加说明（设备忙、自动等待重试） */
+interface UploadTask { id: number; name: string; size: number; state: UploadState; message: string; startedAt: number; sent: number; staleMessage: string; note: string }
 
 const props = withDefaults(defineProps<{ active: boolean; query?: string }>(), { query: "" });
 const emit = defineEmits<{
@@ -43,7 +45,9 @@ const fileInput = ref<HTMLInputElement | null>(null);
 const dragOver = ref(false);
 const uploading = computed(() => tasks.value.some((task) => task.state === "pending" || task.state === "uploading"));
 const transferring = computed(() => sessionBusy.value && (currentOp.value === "upload_file" || currentOp.value === "download_file"));
-const locked = computed(() => uploading.value || createBusy.value || transferring.value);
+/** 上传前的准备（刷新目录、等覆盖确认）：这期间不能再发起一次上传或切目录 */
+const preparing = ref(false);
+const locked = computed(() => uploading.value || createBusy.value || transferring.value || preparing.value);
 
 const mode = ref<EditMode>("");
 const renameName = ref("");
@@ -224,20 +228,61 @@ function onDrop(event: DragEvent) {
   if (files.length && !locked.value && connected.value) void uploadFiles(files);
 }
 
+/** 设备名单与本地文件名比对的键：去首尾空白、不分大小写（SD 卡是 FAT，同名即同一个文件）。 */
+function nameKey(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+/** 当前目录里的文件（不含文件夹），按比对键索引。 */
+function deviceFiles(): Map<string, CarveraFileEntry> {
+  return new Map(entries.value.filter((entry) => !entry.directory).map((entry) => [nameKey(entry.name), entry]));
+}
+
+/** 设备会话被别的指令占着（机器配置页在后台逐键读配置、点动等）时后端直接拒收上传：等一会儿自动重试。
+ *  被拒时什么都还没发给设备，重试是安全的；最长等 BUSY_RETRIES × BUSY_RETRY_MS。 */
+const BUSY_RETRY_MS = 500;
+const BUSY_RETRIES = 20;
+function isBusyError(err: unknown): boolean {
+  return err instanceof ApiError && /^(设备忙|设备正在传输文件)/.test(err.message);
+}
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
 async function uploadFiles(files: File[]) {
   if (locked.value || !connected.value) return;
   const directory = path.value;
-  const existing = new Set(entries.value.filter((entry) => !entry.directory).map((entry) => entry.name.toLowerCase()));
-  const clashing = files.filter((file) => existing.has(file.name.toLowerCase()));
+  preparing.value = true;
   let allowed = files;
-  if (clashing.length) {
-    const ok = await confirmDialog({
-      title: "覆盖同名文件？",
-      message: `设备上已有同名文件，上传会直接覆盖：\n${clashing.map((file) => file.name).join("、")}`,
-      confirmLabel: "覆盖上传",
-      danger: true,
-    });
-    if (!ok) allowed = files.filter((file) => !clashing.includes(file));
+  try {
+    // 覆盖提示以设备上此刻的名单为准：先刷新一次目录（页面上的列表可能是上次留下的，或设备被别的客户端改过）。
+    // 刷新失败就退回用刷新前的列表判断，不因为一次 ls 失败挡住上传
+    const shown = deviceFiles();
+    const existing = (await load(directory)) ? deviceFiles() : shown;
+    if (!connected.value || path.value !== directory) return;
+    const clashing = files.filter((file) => existing.has(nameKey(file.name)));
+    if (clashing.length) {
+      const lines = clashing.map((file) => {
+        const entry = existing.get(nameKey(file.name));
+        if (!entry) return file.name;
+        const sameSize = (entry.size || 0) === file.size;
+        return `${file.name}（设备上 ${formatFileSize(entry.size || 0)}${entry.date ? `，修改于 ${formatDate(entry.date)}` : ""}${sameSize ? "，大小与本次上传相同" : ""}）`;
+      });
+      const ok = await confirmDialog({
+        title: "覆盖同名文件？",
+        message: [
+          `设备上已有 ${clashing.length} 个同名文件，继续上传会直接覆盖：`,
+          ...lines,
+          `点「跳过」则不上传这些文件${files.length > clashing.length ? "，其余文件照常上传" : ""}。`,
+        ].join("\n"),
+        confirmLabel: "覆盖上传",
+        cancelLabel: "跳过同名文件",
+        danger: true,
+      });
+      if (!ok) allowed = files.filter((file) => !clashing.includes(file));
+    }
+  } finally {
+    preparing.value = false;
   }
   if (!connected.value || path.value !== directory) return;
   tasks.value = files.map((file, index) => ({
@@ -247,6 +292,9 @@ async function uploadFiles(files: File[]) {
     state: allowed.includes(file) ? "pending" : "skipped",
     message: allowed.includes(file) ? "" : "已跳过（未覆盖同名文件）",
     startedAt: 0,
+    sent: 0,
+    staleMessage: "",
+    note: "",
   }));
   let done = 0;
   let failed = 0;
@@ -255,34 +303,64 @@ async function uploadFiles(files: File[]) {
     const file = files[task.id];
     task.state = "uploading";
     task.startedAt = now.value = Date.now();
-    try {
-      await api(`${FILES_API}/upload?path=${encodeURIComponent(directory)}&name=${encodeURIComponent(file.name)}`, { method: "POST", body: file });
-      task.state = "done";
-      task.message = "已上传";
-      done += 1;
-      emit("log", `上传 ${file.name} → ${directory}/${file.name}（${formatFileSize(file.size)}）`, "ok");
-    } catch (err) {
-      const message = describeError(err);
-      task.state = "error";
-      task.message = message;
-      failed += 1;
-      emit("log", `上传 ${file.name}\n→ 失败：${message}`, "error");
-      if (isNotConnected(err)) {
-        for (const rest of tasks.value) {
-          if (rest.state === "pending") { rest.state = "error"; rest.message = "连接已断开，未上传"; failed += 1; }
+    // 会话里可能还残留上一个文件的进度（轮询有半秒延迟）：记下来，和它一样的进度不算本文件的
+    task.staleMessage = deviceProgress()?.message ?? "";
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await apiUpload(
+          `${FILES_API}/upload?path=${encodeURIComponent(directory)}&name=${encodeURIComponent(file.name)}`,
+          file,
+          (percent) => { task.sent = percent; task.note = ""; },
+        );
+        task.state = "done";
+        task.message = "已上传";
+        done += 1;
+        emit("log", `上传 ${file.name} → ${directory}/${file.name}（${formatFileSize(file.size)}）`, "ok");
+        break;
+      } catch (err) {
+        if (isBusyError(err) && attempt < BUSY_RETRIES) {
+          task.sent = 0;
+          task.note = `设备忙，${BUSY_RETRY_MS / 1000} 秒后自动重试（${attempt}/${BUSY_RETRIES - 1}）`;
+          if (attempt === 1) emit("log", `上传 ${file.name}\n→ 设备忙，自动等待重试：${(err as Error).message}`, "error");
+          await sleep(BUSY_RETRY_MS);
+          if (connected.value) {
+            task.staleMessage = deviceProgress()?.message ?? "";
+            continue;
+          }
+        }
+        const message = connected.value ? describeError(err) : "连接已断开，未上传";
+        task.state = "error";
+        task.message = message;
+        failed += 1;
+        emit("log", `上传 ${file.name}\n→ 失败：${message}`, "error");
+        if (isNotConnected(err) || !connected.value) {
+          for (const rest of tasks.value) {
+            if (rest.state === "pending") { rest.state = "error"; rest.message = "连接已断开，未上传"; failed += 1; }
+          }
         }
         break;
       }
     }
   }
+  if (!done && !failed) { toast(`已跳过 ${tasks.value.length} 个同名文件，未上传`); return; }
   if (!connected.value) { toast("连接已断开，上传已中断", "error"); return; }
-  const listed = await load();
-  if (listed && path.value === directory) {
-    const onDevice = new Set(entries.value.filter((entry) => !entry.directory).map((entry) => entry.name.toLowerCase()));
+  // 回读目录核对。后端会等设备回 upload success（文件真正落盘）才返回，正常一次就能看到；
+  // 个别设备落盘慢时再试两次，不要急着判「目录里未找到」
+  let onDevice: Map<string, CarveraFileEntry> | null = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt) await sleep(400);
+    if (!connected.value) { onDevice = null; break; }
+    if (path.value !== directory) { onDevice = null; break; }
+    if (!(await load())) break;
+    const listedNow = deviceFiles();
+    onDevice = listedNow;
+    if (tasks.value.every((task) => task.state !== "done" || listedNow.has(nameKey(task.name)))) break;
+  }
+  if (onDevice) {
     for (const task of tasks.value) {
-      if (task.state === "done" && !onDevice.has(task.name.toLowerCase())) {
+      if (task.state === "done" && !onDevice.has(nameKey(task.name))) {
         task.state = "error";
-        task.message = "目录里未找到该文件（文件名可能不被机器支持）";
+        task.message = "设备已确认接收，但目录里未找到该文件（文件名可能不被机器支持，或 SD 卡仍在写入），请刷新确认";
         done -= 1;
         failed += 1;
       }
@@ -294,8 +372,36 @@ async function uploadFiles(files: File[]) {
 function elapsedText(task: UploadTask): string {
   return task.startedAt ? `${Math.max(0, (now.value - task.startedAt) / 1000).toFixed(1)} s` : "";
 }
+
+/** 测试终端 → SD 卡这一段的进度：会话状态 500ms 轮询一次，后端在操作进行中才报、结束后清空。 */
+function deviceProgress(): { percent: number; message: string } | null {
+  return currentOp.value === "upload_file" ? currentOpProgress.value : null;
+}
+
+/** 本任务「写入 SD 卡」那一段的进度；浏览器还没把文件发完、或会话里只有上一个文件的残留进度时为 null。 */
+function writeProgress(task: UploadTask): { percent: number; message: string } | null {
+  if (task.sent < 100) return null;
+  const device = deviceProgress();
+  return device && device.message !== task.staleMessage ? device : null;
+}
+
+/** 整体进度：浏览器 → 测试终端占前 30%，测试终端 → SD 卡占后 70%。 */
+const SEND_SHARE = 0.3;
+function uploadPercent(task: UploadTask): number {
+  if (task.state !== "uploading") return task.state === "done" ? 100 : 0;
+  const write = writeProgress(task);
+  // 数据帧发完（100%）后设备还要 fclose 落盘、回 upload success 才算上传完成：进行中最多显示 99%
+  if (write) return Math.min(99, Math.round(SEND_SHARE * 100 + write.percent * (1 - SEND_SHARE)));
+  return Math.min(99, Math.round(task.sent * SEND_SHARE));
+}
 function taskText(task: UploadTask): string {
-  return task.state === "uploading" ? `上传中 · ${elapsedText(task)}` : task.message;
+  if (task.state !== "uploading") return task.message;
+  if (task.note) return `${task.note} · ${elapsedText(task)}`;
+  const write = writeProgress(task);
+  const stage = !write
+    ? task.sent >= 100 ? "已发到测试终端，等待写入 SD 卡…" : `发送到测试终端 ${task.sent}%`
+    : write.percent >= 100 ? "设备正在保存到 SD 卡…" : `写入 SD 卡 ${write.percent}%`;
+  return `${stage} · ${elapsedText(task)}`;
 }
 
 watch(uploading, (busy) => {
@@ -535,6 +641,15 @@ watch(transferring, (busy) => {
       <div v-for="task in tasks" :key="task.id" class="fm-task" :class="task.state" :title="task.message || task.name">
         <span class="fm-task-name">{{ task.name }}</span>
         <span class="fm-task-state">{{ taskText(task) }}</span>
+        <span
+          v-if="task.state === 'uploading'"
+          class="fm-task-bar"
+          role="progressbar"
+          aria-label="上传进度"
+          :aria-valuenow="uploadPercent(task)"
+          aria-valuemin="0"
+          aria-valuemax="100"
+        ><i :style="{ width: `${uploadPercent(task)}%` }" /></span>
       </div>
     </div>
 
@@ -610,9 +725,11 @@ watch(transferring, (busy) => {
 .fm-tasks { border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; background: var(--surface-2); }
 .fm-tasks-head { display: flex; align-items: center; justify-content: space-between; color: var(--text-3); font-size: 11px; font-weight: 600; margin-bottom: 2px; }
 .fm-link { color: var(--primary-strong); font-size: 11px; padding: 1px 4px; border-radius: 4px; }
-.fm-task { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; font-size: 11px; }
+.fm-task { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 8px; padding: 2px 0; font-size: 11px; }
 .fm-task-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
 .fm-task-state { flex: none; color: var(--text-3); }
+.fm-task-bar { flex: 0 0 100%; display: block; height: 3px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
+.fm-task-bar i { display: block; height: 100%; background: var(--running); border-radius: 2px; transition: width .25s; }
 .fm-task.done .fm-task-state { color: var(--pass); }
 .fm-task.uploading .fm-task-state { color: var(--running); }
 .fm-task.error .fm-task-state { color: var(--fail); }

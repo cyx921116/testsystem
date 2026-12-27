@@ -9,21 +9,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
-import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
 BB_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BB_DIR))
 from bb_common import (  # noqa: E402
-    ENVS_DIR, HUB_ROUTES, PY, REPO, RESULTS_DIR, Client, Env, Recorder, unique_sn,
+    ENVS_DIR, HUB_ROUTES, RESULTS_DIR, Client, Env, Recorder, unique_sn,
 )
 
 MODULE = "hub_edge"
@@ -132,8 +128,11 @@ edge = Env("hub_edge_edge", 8827, 8737, 8747)
 HUB_URL = "http://127.0.0.1:8826"
 
 hub_admin = edge_admin = hub_op = edge_op = anon = None
-man_token = ""          # BB-MAN-01 手动设备 token（重置后更新）
-MAN_DEV = "bbman001"    # BB-MAN-01 绑定的 device_id
+man_token = ""          # BB-MAN-01 第一台设备的 token（重置后更新）
+man_pk = None           # BB-MAN-01 第一台设备的 device_pk（同工站多台时按它指定操作对象）
+MAN_DEV = "bbman001"    # BB-MAN-01 第一台绑定的 device_id
+man2_token = ""         # BB-MAN-01 第二台设备的 token（验证「按台操作互不影响」）
+MAN2_DEV = "bbman009"
 
 
 def v1(method: str, path: str, token: str | None = None, payload=None, **kw):
@@ -141,29 +140,6 @@ def v1(method: str, path: str, token: str | None = None, payload=None, **kw):
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return hub_admin.request(method, path, payload, headers=headers, **kw)
-
-
-def restart_hub():
-    """只重启 Hub 服务进程（数据目录不变，虚拟设备/MES 不动）。"""
-    hub.process.terminate()
-    try:
-        hub.process.wait(15)
-    except subprocess.TimeoutExpired:
-        hub.process.kill()
-    env = {**os.environ, "TESTSYSTEM_DATA_DIR": str(hub.data_dir), "TESTSYSTEM_PORT": str(hub.port),
-           "TESTSYSTEM_HOST": "127.0.0.1", "PYTHONUNBUFFERED": "1"}
-    hub._log_fh = open(hub.log_path, "a", encoding="utf-8")
-    hub.process = subprocess.Popen([PY, "src/main.py", "--hub"], cwd=str(REPO), env=env,
-                                   stdout=hub._log_fh, stderr=subprocess.STDOUT)
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(f"{HUB_URL}/api/health", timeout=2) as resp:
-                if resp.status == 200:
-                    return True
-        except (OSError, urllib.error.URLError):
-            time.sleep(0.3)
-    return False
 
 
 def run_bundle(run_id: str, sn: str, report_no: str, station: str = "BB-MAN-01", **over):
@@ -319,6 +295,7 @@ def phase_enrollment() -> str:
     s, b, _ = hub_admin.post("/api/v1/enroll", {"station_code": "BB-OPEN-01", "device_id": "bbopen01"})
     st("开放模式无码接入 → 200 发 token", (s, b, _), 200, cond=lambda x: bool(x.get("token")) and x.get("created") is True)
     open_token = b.get("token", "") if isinstance(b, dict) else ""
+    open_pk = (b.get("device") or {}).get("id") if isinstance(b, dict) else None
 
     grp("enroll 字段边界：device_id 7/65、station 65/*")
     st("接入 device_id 7 位 → 422", hub_admin.post("/api/v1/enroll", {"station_code": "BB-X-01", "device_id": "a" * 7}), 422, boundary=True)
@@ -326,7 +303,7 @@ def phase_enrollment() -> str:
     st("接入 station_code 65 位 → 422", hub_admin.post("/api/v1/enroll", {"station_code": "s" * 65, "device_id": "bbdev001"}), 422, boundary=True)
     st("接入 station_code=* → 422", hub_admin.post("/api/v1/enroll", {"station_code": "*", "device_id": "bbdev001"}), 422)
 
-    grp("通用码生成、错误码 403、占用工站 409")
+    grp("通用码生成、错误码 403、同工站多台终端并存（不顶替）")
     s, b, _ = hub_admin.post("/api/hub/enrollment")
     st("生成通用接入码（切到 code 模式）", (s, b, _), 200, cond=lambda x: x.get("mode") == "code" and bool(x.get("enroll_code")))
     g1 = b.get("enroll_code", "") if isinstance(b, dict) else ""
@@ -334,9 +311,10 @@ def phase_enrollment() -> str:
     s, b, _ = hub_admin.post("/api/v1/enroll", {"code": g1, "station_code": "BB-CODE-01", "device_id": "bbcod001"})
     st("通用码接入新工站 → 200", (s, b, _), 200, cond=lambda x: bool(x.get("token")))
     st("错误接入码 → 403", hub_admin.post("/api/v1/enroll", {"code": "WRONG-CODE", "station_code": "BB-CODE-02", "device_id": "bbcod002"}), 403)
-    st("通用码接入已被占用工站（异设备）→ 409 station_taken",
-       hub_admin.post("/api/v1/enroll", {"code": g1, "station_code": "BB-OPEN-01", "device_id": "bbtaken1"}), 409,
-       cond=lambda x: (x.get("detail") or x).get("code") == "station_taken")
+    s, b, _ = hub_admin.post("/api/v1/enroll", {"code": g1, "station_code": "BB-OPEN-01", "device_id": "bbtaken1"})
+    st("通用码接入已有终端的工站（另一台）→ 200 新建设备行", (s, b, _), 200,
+       cond=lambda x: bool(x.get("token")) and x.get("created") is True and (x.get("device") or {}).get("id") not in (None, open_pk))
+    st("原终端 token 不受影响（握手仍 200）", v1("POST", "/api/v1/handshake", open_token, {"device_id": "bbopen01"}), 200)
 
     grp("专属码有效期边界 0/1/365/366 与工站 *")
     st("专属码 days=0 → 422", hub_admin.post("/api/hub/enrollment/codes", {"station_code": "BB-ST-A", "days": 0}), 422, boundary=True)
@@ -359,12 +337,16 @@ def phase_enrollment() -> str:
     st("同设备重接 → 200 换发 token", (s, b, _), 200, cond=lambda x: bool(x.get("token")) and x.get("token") != sta_token1)
     st("换发后旧 token 握手 → 401", v1("POST", "/api/v1/handshake", sta_token1, {"device_id": "bbsta001"}), 401)
 
-    grp("专属码首次使用顶替原设备、旧 token 失效")
+    grp("专属码接入同工站的另一台电脑：并存、不顶替，原设备 token 仍有效")
     s, b, _ = hub_admin.post("/api/hub/enrollment/codes", {"station_code": "BB-OPEN-01", "days": 30})
     takeover_code = b.get("enroll_code", "") if isinstance(b, dict) else ""
     s, b, _ = hub_admin.post("/api/v1/enroll", {"code": takeover_code, "station_code": "BB-OPEN-01", "device_id": "bbnewpc1"})
-    st("专属码首次使用顶替原设备 → 200", (s, b, _), 200, cond=lambda x: bool(x.get("token")))
-    st("被顶替设备旧 token → 401", v1("POST", "/api/v1/handshake", open_token, {"device_id": "bbopen01"}), 401)
+    st("专属码接入同工站新电脑 → 200（自己的 token）", (s, b, _), 200, cond=lambda x: bool(x.get("token")) and x.get("token") != open_token)
+    st("原设备 token 握手仍 200（没被踢下线）", v1("POST", "/api/v1/handshake", open_token, {"device_id": "bbopen01"}), 200)
+    st("原设备 token 上行仍 200", v1("POST", "/api/v1/ingest/scan", open_token, {"station": "BB-OPEN-01", "events": []}), 200)
+    s, b, _ = hub_admin.get("/api/hub/devices")
+    st("设备列表里 BB-OPEN-01 下共 3 台（各自独立设备行）", (s, b, _), 200,
+       cond=lambda x: len([d for d in x if d.get("station_code") == "BB-OPEN-01"]) == 3, desc="3 台")
 
     grp("作废专属码：拒绝接入、幂等、404")
     st("作废专属码", hub_admin.delete(f"/api/hub/enrollment/codes/{code_a_id}"), 200, cond=lambda x: x.get("enabled") is False)
@@ -438,14 +420,22 @@ def phase_terminal_chain(enroll_code: str):
 
 
 def phase_v1():
-    global man_token, MAN_DEV
-    grp("手动创建设备与重复/非法工站拒绝")
+    global man_token, MAN_DEV, man_pk, man2_token, MAN2_DEV
+    grp("手动创建设备：同工站可多台（各自独立 token）、非法工站拒绝")
     s, b, _ = hub_admin.post("/api/hub/devices", {"station_code": "BB-MAN-01", "name": "手工测试台"})
     st("手动创建设备 → 201 返回 token", (s, b, _), 201, cond=lambda x: bool(x.get("token")))
     man_token = b.get("token", "") if isinstance(b, dict) else ""
-    st("重复创建设备 → 409", hub_admin.post("/api/hub/devices", {"station_code": "BB-MAN-01"}), 409)
+    man_pk = (b.get("device") or {}).get("id") if isinstance(b, dict) else None
+    s, b, _ = hub_admin.post("/api/hub/devices", {"station_code": "BB-MAN-01", "name": "同工站第二台"})
+    st("同工站再建一台 → 201（token 各自独立）", (s, b, _), 201,
+       cond=lambda x: bool(x.get("token")) and x.get("token") != man_token and (x.get("device") or {}).get("id") != man_pk)
+    man2_token = b.get("token", "") if isinstance(b, dict) else ""
+    st("第二台握手绑定自己的 device_id", v1("POST", "/api/v1/handshake", man2_token, {"device_id": MAN2_DEV, "station_code": "BB-MAN-01"}), 200)
     st("创建设备 station=* → 422", hub_admin.post("/api/hub/devices", {"station_code": "*"}), 422)
     st("创建设备 station 65 位 → 422", hub_admin.post("/api/hub/devices", {"station_code": "s" * 65}), 422, boundary=True)
+    _, b, _ = hub_admin.get("/api/hub/devices")
+    chk("设备列表里 BB-MAN-01 下共 2 台", len([d for d in b if d.get("station_code") == "BB-MAN-01"]) == 2, "2 台",
+        f"{len([d for d in b if d.get('station_code') == 'BB-MAN-01'])} 台")
 
     grp("握手鉴权、device_id 边界与绑定冲突")
     st("错误 token 握手 → 401", v1("POST", "/api/v1/handshake", "bad-token", {"device_id": MAN_DEV}), 401)
@@ -576,18 +566,23 @@ def phase_v1():
     st("心跳 master_cursor=-1 → 422", v1("POST", "/api/v1/status", man_token, {**hb, "master_cursor": -1}), 422, boundary=True)
     st("心跳 run.total=100001 → 422", v1("POST", "/api/v1/status", man_token, {**hb, "run": {**hb["run"], "total": 100001}}), 422, boundary=True)
 
-    grp("设备停用拒上行、启用恢复")
-    st("停用设备", hub_admin.put("/api/hub/devices/BB-MAN-01/enabled", {"enabled": False}), 200)
-    st("停用后设备 token 上行 → 401", v1("POST", "/api/v1/ingest/scan", man_token, {"station": "BB-MAN-01", "events": []}), 401)
-    st("重新启用设备", hub_admin.put("/api/hub/devices/BB-MAN-01/enabled", {"enabled": True}), 200)
+    grp("设备停用拒上行、启用恢复（同工站多台时按 device_pk 指定，互不影响）")
+    st("多台工站不指定设备停用 → 409", hub_admin.put("/api/hub/devices/BB-MAN-01/enabled", {"enabled": False}), 409)
+    st("按 device_pk 停用第一台", hub_admin.put(f"/api/hub/devices/BB-MAN-01/enabled?device_pk={man_pk}", {"enabled": False}), 200,
+       cond=lambda x: x.get("id") == man_pk and x.get("enabled") is False)
+    st("停用后该设备 token 上行 → 401", v1("POST", "/api/v1/ingest/scan", man_token, {"station": "BB-MAN-01", "events": []}), 401)
+    st("同工站另一台不受影响（上行仍 200）", v1("POST", "/api/v1/ingest/scan", man2_token, {"station": "BB-MAN-01", "events": []}), 200)
+    st("重新启用第一台", hub_admin.put(f"/api/hub/devices/BB-MAN-01/enabled?device_pk={man_pk}", {"enabled": True}), 200)
     st("启用后握手恢复", v1("POST", "/api/v1/handshake", man_token, {"device_id": MAN_DEV}), 200)
 
-    grp("token 重置：旧 token 失效、新 token 重新绑定")
-    s, b, _ = hub_admin.post("/api/hub/devices/BB-MAN-01/token")
+    grp("token 重置：旧 token 失效、新 token 重新绑定（按 device_pk，不影响同工站其它终端）")
+    st("多台工站不指定设备重置 → 409", hub_admin.post("/api/hub/devices/BB-MAN-01/token"), 409)
+    s, b, _ = hub_admin.post(f"/api/hub/devices/BB-MAN-01/token?device_pk={man_pk}")
     st("重置 token → 200 新 token", (s, b, _), 200, cond=lambda x: bool(x.get("token")) and x.get("token") != man_token)
     old_token = man_token
     man_token = b.get("token", "") if isinstance(b, dict) else ""
     st("重置后旧 token → 401", v1("POST", "/api/v1/handshake", old_token, {"device_id": MAN_DEV}), 401)
+    st("同工站另一台 token 不受影响", v1("POST", "/api/v1/handshake", man2_token, {"device_id": MAN2_DEV}), 200)
     MAN_DEV = "bbman002"
     st("新 token 可重新绑定新设备", v1("POST", "/api/v1/handshake", man_token, {"device_id": MAN_DEV}), 200)
 
@@ -850,7 +845,7 @@ def phase_errors_backfill():
             state = edge_admin.wait_run(b["id"], timeout=60)
             chk(f"仿真测试 #{i + 1} 完成且 PASS", state.get("status") == "PASS", "status=PASS", f"status={state.get('status')}")
     grp("两条运行报告自动上行到 Hub")
-    got = poll(lambda: (hub_admin.get(f"/api/hub/reports?station=BB-EDGE-01")[1] or {}).get("total", 0) >= 2, 40)
+    got = poll(lambda: (hub_admin.get("/api/hub/reports?station=BB-EDGE-01")[1] or {}).get("total", 0) >= 2, 40)
     chk("两条运行报告自动上行到 Hub", bool(got), "Hub reports(station=BB-EDGE-01).total>=2",
         f"total={(hub_admin.get('/api/hub/reports?station=BB-EDGE-01')[1] or {}).get('total')}")
 
@@ -872,18 +867,14 @@ def phase_errors_backfill():
     # ---- Hub 停机 → 错误记录 → 恢复 → 重试成功 ----
     grp("Hub 停机：错误记录、数据积压、连接 502")
     st("停机前终端建本地产品 BB-OFFLINE-1", edge_admin.post("/api/mes/products", {"code": "BB-OFFLINE-1", "name": "断网产品"}), 201)
-    hub.process.terminate()
-    try:
-        hub.process.wait(15)
-    except subprocess.TimeoutExpired:
-        hub.process.kill()
+    hub.terminate()
     sync_now()
     got = poll(lambda: edge_status().get("last_error") and edge_status().get("pending_total", 0) >= 1, 30)
     chk("Hub 停机：sync-now 记录错误且数据积压", bool(got), "last_error 非空且 pending>=1",
         f"last_error={edge_status().get('last_error')!r} pending={edge_status().get('pending_total')}")
     st("Hub 停机时测试连接 → 502", edge_admin.post("/api/hub/test"), 502)
     grp("Hub 恢复：重启、积压清空、补推、错误清除")
-    chk("Hub 重启成功", restart_hub(), "health 200", "重启失败")
+    chk("Hub 重启成功", hub.restart(), "health 200", "重启失败")
     hub_admin.login("admin", "admin123")
     sync_now()
     got = poll(lambda: edge_status().get("pending_total", 1) == 0, 90, 1.0)
@@ -900,13 +891,13 @@ def phase_live_overview():
        cond=lambda x: x.get("devices", {}).get("total", 0) >= 3 and x.get("reports", {}).get("count", 0) >= 2
        and x.get("runs", 0) >= 3 and x.get("master", {}).get("products", 0) > 0 and x.get("master", {}).get("latest_revision", 0) > 0,
        desc="devices>=3,reports>=2,runs>=3,master>0")
-    # 给 BB-MAN-01 发一个在测心跳，验证实时看板
+    # 给 BB-MAN-01 第一台发一个在测心跳，验证实时看板（同工站第二台没在测，按 device_id 认行）
     grp("live 实时状态与汇总一致")
     v1("POST", "/api/v1/status", man_token,
        {"device_id": MAN_DEV, "master_cursor": 0,
         "run": {"run_id": "bb-live-2", "sn": "BB-LIVE-SN", "product_model": "BB-PROD-1", "total": 4, "done": 2, "passed": 2, "failed": 0, "elapsed_ms": 2000}})
     s, b, _ = hub_admin.get("/api/hub/live")
-    man = next((t for t in b.get("terminals", []) if t.get("station_code") == "BB-MAN-01"), {}) if isinstance(b, dict) else {}
+    man = next((t for t in b.get("terminals", []) if t.get("device_id") == MAN_DEV), {}) if isinstance(b, dict) else {}
     edge_t = next((t for t in b.get("terminals", []) if t.get("station_code") == "BB-EDGE-01"), {}) if isinstance(b, dict) else {}
     st("live：BB-MAN-01 在测且汇总一致", (s, b, _), 200,
        cond=lambda x: man.get("state") == "testing" and x.get("summary", {}).get("total") == len(x.get("terminals", []))

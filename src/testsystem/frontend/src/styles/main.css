@@ -664,6 +664,30 @@ input::placeholder, textarea::placeholder { color: var(--text-4); }
 .notice.warning { border-color: color-mix(in srgb, var(--warning) 40%, transparent); background: var(--warning-soft); color: var(--text); }
 .notice.danger { border-color: color-mix(in srgb, var(--fail) 40%, transparent); background: var(--fail-soft); color: var(--text); }
 
+/* 调试模式横幅（App.vue 顶栏下方常显）：琥珀警示色，在场一眼可见“这台终端的数据不出本机” */
+.debug-banner {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 10px 16px 0;
+  padding: 9px 14px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: var(--radius);
+  background: var(--warning-soft);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: .01em;
+}
+.debug-banner-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warning);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--warning) 22%, transparent);
+}
+
 /* 弹窗：顶部居下浮层 + 深色遮罩；头部/正文/底部三段式 */
 .modal-backdrop {
   position: fixed;

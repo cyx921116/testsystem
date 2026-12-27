@@ -10,6 +10,7 @@ if not exist "testsystem\testsystem.exe" (
   exit /b 1
 )
 echo 正在启动 Pilot 生产测试系统。关闭本窗口即停止服务；监听地址见下面“监听地址”一行。
+echo 数据目录 data 与配置文件 testsystem.conf 都在本目录下（与 testsystem 文件夹并列），在线升级不会动它们。
 echo 需要临时换端口时可以这样：启动.bat --port 9000
 echo.
 "%~dp0testsystem\testsystem.exe" %*
