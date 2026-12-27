@@ -6,6 +6,7 @@ import json
 import shutil
 import sqlite3
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,8 @@ from testsystem.carvera import CarveraDeviceSim
 from testsystem.database import Database
 
 ROOT = Path(__file__).resolve().parents[1]
+TF_ZIP = ROOT / "src" / "data" / "tfcard" / "A1SATC-TFcard-v0.0.14.0.0.10.zip"
+FW_BLOB = ROOT / "src" / "data" / "firmware" / "blobs" / "d06f158ce49bedd4d4c887256be26b0338e4ae7e41f73d472a0c0d448377613a.bin"
 
 
 def _load_mod():
@@ -29,6 +32,22 @@ def _load_mod():
 
 
 sd_mod = _load_mod()
+
+
+@pytest.fixture(autouse=True)
+def _repo_sd_sources(tmp_path_factory, monkeypatch):
+    """SD 源目录用仓库自带的 TFcard zip 解压出来（与 D:/烧录器 里的 TFcard/A1SATC 逐字节一致），
+    CI 和没同步烧录器目录的电脑上都能跑；固件包路径指向仓库里的 blob。"""
+    source = tmp_path_factory.mktemp("tfcard_a1satc")
+    with zipfile.ZipFile(TF_ZIP) as bundle:
+        for info in bundle.infolist():
+            rel = Path(info.filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise AssertionError(f"TFcard zip 含非法路径：{info.filename}")
+            bundle.extract(info, source)
+    monkeypatch.setattr(sd_mod, "TF_SOURCE_ROOT", source)
+    monkeypatch.setattr(sd_mod, "FW_LOCAL_PKG", str(FW_BLOB))
+    return source
 
 
 def _script23_def() -> dict:

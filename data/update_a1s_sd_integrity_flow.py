@@ -53,8 +53,10 @@ BATCH_MAX_FILES = 11
 DIRS_PER_SLEEP_GROUP = 6
 
 
-def collect_manifest(source_root: Path = TF_SOURCE_ROOT) -> list[dict[str, Any]]:
-    root = Path(source_root)
+def collect_manifest(source_root: Path | None = None) -> list[dict[str, Any]]:
+    # 默认值在调用时才读模块全局 TF_SOURCE_ROOT：测试/脚本可以改这个全局指到别的目录（如从仓库
+    # 自带的 TFcard zip 解压出来的临时目录），不在定义函数时把它绑死
+    root = Path(source_root) if source_root is not None else Path(TF_SOURCE_ROOT)
     if not root.is_dir():
         raise SystemExit(f"找不到 TFcard 源目录：{root}")
     items: list[dict[str, Any]] = []

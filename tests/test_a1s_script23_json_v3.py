@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sqlite3
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,9 @@ from testsystem.carvera import CarveraDeviceSim
 from testsystem.database import Database
 
 ROOT = Path(__file__).resolve().parents[1]
+SEED_DB = ROOT / "src" / "data" / "testsystem.db"
+TF_ZIP = ROOT / "src" / "data" / "tfcard" / "A1SATC-TFcard-v0.0.14.0.0.10.zip"
+FW_BLOB = ROOT / "src" / "data" / "firmware" / "blobs" / "d06f158ce49bedd4d4c887256be26b0338e4ae7e41f73d472a0c0d448377613a.bin"
 
 
 def _load_builder():
@@ -25,12 +30,37 @@ def _load_builder():
 
 
 builder = _load_builder()
-OUT_JSON = Path(r"D:\烧录器\Makera A1S ATC机型整机功能初测_含SD完整性核对.json")
 
 
-def test_generated_json_importable_and_rules() -> None:
-    assert OUT_JSON.is_file()
-    d = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+@pytest.fixture(scope="module")
+def v3_json(tmp_path_factory):
+    """用仓库种子库里的脚本 23 底稿 + 随库 TFcard zip / 固件 blob 现场生成，不依赖 D:\\烧录器 本地目录。"""
+    source = tmp_path_factory.mktemp("tfcard_a1satc")
+    with zipfile.ZipFile(TF_ZIP) as bundle:
+        for info in bundle.infolist():
+            rel = Path(info.filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise AssertionError(f"TFcard zip 含非法路径：{info.filename}")
+            bundle.extract(info, source)
+    old_root, old_pkg = builder.sd_flow.TF_SOURCE_ROOT, builder.sd_flow.FW_LOCAL_PKG
+    builder.sd_flow.TF_SOURCE_ROOT = source
+    builder.sd_flow.FW_LOCAL_PKG = str(FW_BLOB)
+    try:
+        conn = sqlite3.connect(f"file:{SEED_DB}?mode=ro&immutable=1", uri=True)
+        row = conn.execute("SELECT definition_json FROM scripts WHERE id = 23").fetchone()
+        conn.close()
+        assert row is not None, "种子库里没有 scripts.id=23"
+        patched = builder.build_definition(json.loads(row[0]))
+        compiled = builder.ref.compile_for_db(str(SEED_DB), patched)
+    finally:
+        builder.sd_flow.TF_SOURCE_ROOT, builder.sd_flow.FW_LOCAL_PKG = old_root, old_pkg
+    out = tmp_path_factory.mktemp("script23_v3") / "script23.json"
+    out.write_text(json.dumps(compiled, ensure_ascii=False), encoding="utf-8")
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_generated_json_importable_and_rules(v3_json) -> None:
+    d = v3_json
     assert isinstance(d.get("steps"), list) and d["name"] == "Makera A1S ATC机型整机功能初测"
     from testsystem.compiler import compile_script
     compile_script(d)
@@ -154,9 +184,9 @@ def _run_steps(client: TestClient, steps: list[dict]) -> dict:
     return client.get(f"/api/test-runs/{run_id}").json()
 
 
-def test_v3_key_steps_sim_end_to_end(v3_sim_client) -> None:
+def test_v3_key_steps_sim_end_to_end(v3_sim_client, v3_json) -> None:
     client, devices = v3_sim_client
-    d = json.loads(OUT_JSON.read_text(encoding="utf-8"))
+    d = v3_json
     by = {s["id"]: s for s in d["steps"]}
 
     # 1. 手动装夹核验项（不含 M490.1）

@@ -288,7 +288,11 @@ def test_build_profile_xml_validates_inputs() -> None:
 
 def test_decode_console_and_local_ipv4_parse(monkeypatch) -> None:
     assert _decode_console("测试适配器".encode("utf-8")) == "测试适配器"
+    # 中文 Windows 上 netsh/ipconfig 输出走 ANSI 代码页 GBK；英文 Windows CI 的首选编码是 cp1252，
+    # 它会把 GBK 字节原样解成乱码又不报错——这里模拟中文 Windows 的代码页，别依赖跑测试的机器语言
+    monkeypatch.setattr(hostwifi.locale, "getpreferredencoding", lambda *args, **kwargs: "gbk")
     assert _decode_console("测试适配器".encode("gbk")) == "测试适配器"
+    assert _decode_console(b"IPv4 Address . . . : 192.168.4.2") == "IPv4 Address . . . : 192.168.4.2"
     sample = (
         "Windows IP 配置\n\n无线局域网适配器 WLAN:\n\n"
         "   IPv4 地址 . . . . . . . . . . . . : 192.168.4.2\n"

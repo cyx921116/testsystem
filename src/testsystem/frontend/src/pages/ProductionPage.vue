@@ -6,7 +6,7 @@ import { displayValue, formatDuration, formatTime, mesStatusText, parseStepProgr
 import { playFail, playPass, playTick } from "../lib/sound";
 import { useScrollFollow } from "../lib/scrollFollow";
 import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "../lib/types";
-import { previewTestNodes } from "../flow/preview";
+import { previewRunTestNodes } from "../flow/preview";
 import InteractionModal from "../components/InteractionModal.vue";
 import CameraLiveModal from "../components/CameraLiveModal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
@@ -195,7 +195,7 @@ watch(() => run.value?.script_id, async (scriptId) => {
  *  终止/失败提前收场时 run.items 只登记了执行到的项，剩余项按「待测」补齐，员工能拉到底看还有哪些没测。 */
 const tableItems = computed<RunItem[]>(() => {
   if (!currentDefinition.value) return run.value?.items ?? [];
-  const full = previewTestNodes(currentDefinition.value);
+  const full = previewRunTestNodes(currentDefinition.value, run.value?.controls);
   const pendingItem = (step: { name: string; disabled?: boolean; actions?: { type: string; expected?: any }[] }): RunItem => ({
     name: step.name,
     status: step.disabled ? "SKIP" : "PENDING",

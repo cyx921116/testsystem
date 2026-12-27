@@ -38,6 +38,9 @@ def env(tmp_path, monkeypatch):
     """隔离数据目录与程序目录（解包暂存要落在临时目录里，不能污染仓库根）。"""
     monkeypatch.setenv("TESTSYSTEM_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(config, "program_dir", lambda: tmp_path / "bench")
+    # 这些用例模拟在终端里手工运行的进程；CI（GitHub Actions runner 本身是 systemd 服务）里进程带着
+    # INVOCATION_ID / 服务 cgroup，_running_unit() 会误以为本进程由 systemd 服务拉起而拒绝非 root 安装
+    monkeypatch.setattr(updater, "_running_unit", lambda: None)
     database = Database(tmp_path / "updater.db")
     database.initialize()
     return SimpleNamespace(tmp_path=tmp_path, database=database)

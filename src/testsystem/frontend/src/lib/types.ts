@@ -240,6 +240,15 @@ export interface TestRun {
   debug?: DebugState;
   /** 待处理的人工交互（confirm/input/camera_view 动作弹窗）：非空时执行台弹窗等员工操作 */
   interactions?: RunInteraction[];
+  /** v2 控制节点执行事件（生产页据此隐藏条件未命中分支的预览行） */
+  controls?: Array<{
+    node_id: string;
+    type: string;
+    path: string;
+    status?: string;
+    details?: { branch?: string; [key: string]: unknown } | null;
+    finished_at?: string | null;
+  }>;
 }
 
 /** 一次人工交互的弹窗描述：kind=confirm 只等确认；kind=input 要输入数值（可选范围校验）；
