@@ -107,6 +107,8 @@ def check_frontend(allow_stale: bool) -> None:
 REQUIRED_MODULES = {
     "openpyxl": "openpyxl（基础依赖）", "reportlab": "reportlab（基础依赖，报告 PDF 归档）",
     "PIL": "pillow（基础依赖，抓图画质指标）",
+    "numpy": "numpy（基础依赖，摄像头图像算法）",
+    "cv2": "opencv-python-headless（基础依赖，摄像头图像算法，勿换成带 Qt 的 opencv-python）",
     "serial": "pyserial", "can": "python-can", "pymodbus": "pymodbus",
     "bleak": "bleak", "paho.mqtt.client": "paho-mqtt", "pylink": "pylink-square",
     "esptool": "esptool", "pyocd": "pyOCD",
@@ -359,6 +361,47 @@ def size_text(path: Path) -> str:
     return f"{size / 1024 / 1024:.1f} MB"
 
 
+def verify_bundled_algorithms(release: Path, tag: str) -> None:
+    """打包后硬校验离线算法运行库已收进程序目录，并实跑内置程序的 ``--check`` 自检。
+
+    产线电脑离线无法 pip 安装 numpy / OpenCV：这里既查 PyInstaller 产物里的 cv2/numpy 二进制文件与
+    内置 profile JSON，又在隔离临时目录里运行刚打出来的可执行程序 ``--check``（它会实际 import cv2/numpy
+    并加载默认 profile）。缺 DLL / 漏收数据文件在 CI 打包阶段就报错，不会流到现场。
+    """
+    import socket
+    import tempfile
+
+    program = release / "testsystem"
+    internal = program / "_internal" if (program / "_internal").is_dir() else program
+    if not (internal / "numpy").is_dir():
+        raise SystemExit(f"发布包缺少内置 numpy 包目录：{internal / 'numpy'}（检查 pyproject.toml 依赖与 PyInstaller numpy hook）")
+    cv2_dir = internal / "cv2"
+    cv2_bins = list(cv2_dir.glob("*.pyd")) + list(cv2_dir.glob("*.so*")) + list(internal.glob("cv2*.pyd")) + list(internal.glob("cv2*.so*"))
+    if not cv2_dir.is_dir() or not cv2_bins:
+        raise SystemExit(f"发布包缺少内置 OpenCV（cv2）原生二进制：{cv2_dir}（检查 opencv-python-headless 依赖是否装进构建环境）")
+    profiles_dir = internal / "testsystem" / "camera_profiles"
+    if not (profiles_dir / "a1s_cam_1_clear.json").is_file():
+        raise SystemExit(f"发布包缺少内置算法 profile JSON：{profiles_dir}（检查 testsystem.spec 的 datas 收集项）")
+
+    exe = program / ("testsystem.exe" if tag.startswith("windows") else "testsystem")
+    tmp_dir = tempfile.mkdtemp(prefix="ts_pkg_check_")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            free_port = int(sock.getsockname()[1])
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TESTSYSTEM_")}
+        completed = subprocess.run(
+            [str(exe), "--check", "--data-dir", tmp_dir, "--port", str(free_port)],
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    if completed.returncode != 0:
+        tail = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()[-3000:]
+        raise SystemExit(f"打包后的程序执行 --check 自检未通过（离线运行库或内置资源不全）：\n{tail}")
+    print("==> 离线算法库打包自检通过：内置 numpy / OpenCV / 默认 profile 均可正常加载", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="构建 Pilot 生产测试系统的发布包")
     parser.add_argument("--allow-stale-frontend", action="store_true", help="前端源码比构建产物新时也照常打包")
@@ -372,6 +415,7 @@ def main() -> int:
         run_pyinstaller(tag)
     release = assemble(version, tag)
     check_release_is_clean(release)
+    verify_bundled_algorithms(release, tag)
     target = archive(release, tag)
     # 中间目录占空间：发布包目录和压缩包已经有了，PyInstaller 的原始输出不再保留
     shutil.rmtree(DIST / "testsystem", ignore_errors=True)

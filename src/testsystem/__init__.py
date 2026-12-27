@@ -569,6 +569,23 @@ def check_main(settings: config.Settings) -> int:
         fail(f"缺少 openpyxl，Excel 表格导入不可用：{exc}（安装依赖后重启服务：uv sync，或 pip install openpyxl）")
     else:
         ok("Excel 表格导入（openpyxl）可用")
+    for module, label in (("numpy", "numpy 数组计算"), ("cv2", "OpenCV 图像算法（opencv-python-headless）")):
+        try:
+            importlib.import_module(module)
+        except Exception as exc:  # noqa: BLE001 - 离线打包版若漏收二进制会在这里暴露
+            fail(f"缺少或无法加载 {module}，摄像头算法判定依据不可用：{exc}（{label}；发布包需重新打包内置该库）")
+        else:
+            ok(f"摄像头算法库可用：{label}（{module}）")
+    try:
+        from .camera_inspect import load_profile
+
+        for profile_name in ("a1s_cam_1_clear", "a1s_cam_2_stripe", "a1s_cam_3_table_rack",
+                             "a1s_cam_4_rack_angle", "a1s_cam_5_scale", "a1s_cam_6_chart"):
+            load_profile(profile_name)
+    except Exception as exc:  # noqa: BLE001
+        fail(f"摄像头算法默认 profile 加载失败：{exc}")
+    else:
+        ok("摄像头算法 6 个默认 profile 加载正常")
     for label, module in _OPTIONAL_DRIVERS:
         try:
             importlib.import_module(module)

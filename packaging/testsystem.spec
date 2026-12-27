@@ -39,6 +39,8 @@ def submodule_names(package: str) -> list[str]:
 
 # 运行时按名字动态导入、静态分析找不到的模块，要显式收进来
 hiddenimports = [
+    # 摄像头图像算法（核心依赖，离线发布包必须内置 numpy 与 OpenCV headless 二进制）
+    "numpy", "cv2",
     # Excel 模板在函数里导入的子模块；--check 自检按名字导入的驱动
     "openpyxl.styles", "openpyxl.utils", "openpyxl.worksheet.datavalidation", "et_xmlfile",
     "serial", "can", "pymodbus", "bleak", "paho.mqtt.client", "pylink",
@@ -84,6 +86,8 @@ a = Analysis(
         (str(STATIC), "testsystem/static"),
         # 主数据服务端的管理页（testsystem --hub）：纯静态文件，不需要二次构建
         (str(ROOT / "src" / "testsystem" / "hub" / "static"), "testsystem/hub/static"),
+        # 摄像头图像算法内置默认 profile（JSON 判据配置）：现场覆盖放在数据目录 camera_profiles/
+        (str(ROOT / "src" / "testsystem" / "camera_profiles"), "testsystem/camera_profiles"),
         # 这两个包里的 DLL / 固件等不是 Python 扩展，静态分析发现不了，按数据文件收
         *collect_data_files("can", include_py_files=False),
         *collect_data_files("pylink", include_py_files=False),

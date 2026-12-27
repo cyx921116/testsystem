@@ -222,7 +222,8 @@
 | GET | `/api/test-runs/{run_id}` | 生产测试或流程编排 | → `运行详情`。执行中前端每 450 ms 轮询一次。调试运行详情里的 `debug.actions`（当前测试项的动作列表，属于流程内容）只带给有「流程编排」权限的调用方，其余账号为空列表 | 404 运行不存在 |
 | POST | `/api/test-runs/{run_id}/debug` | 流程编排 | `{command: "continue"\|"step"\|"step_action"\|"stop"}` → `运行详情`。`continue` 继续到下一个断点（测试项断点或动作断点）或结束；`step` 执行下一个测试项（整项跑完）后暂停；`step_action` 只执行下一个动作后暂停（单步粒度切到按动作，`step` 切回按测试项）；`stop` 中止调试。前三条只在**调试暂停中、且没有待执行的命令**时受理——返回 200 的命令一定会被执行。`stop` 运行中随时受理：立即生效（不等当前测试项跑完），已受理、执行线程还在收尾时再点幂等受理（状态里 `aborting: true`）。以 `step_unit: "action"` 启动的 `only`/`from` 同样有暂停点；没勾逐动作暂停的 `only`/`from` 没有暂停点，只受理 `stop`。调试中止按「调试已手动中止」收尾，调试运行不生成报告 | 403；409 `该调试运行当前不受理命令（已结束、已中止或命令交接中）`（没暂停、已结束、上一条还没被执行） |
 | POST | `/api/test-runs/{run_id}/stop` | 生产测试或流程编排 | → `运行详情`。操作员手动停止一次执行中的测试（生产执行台「停止测试」按钮，设备动作异常时用）：与人工弹窗上的「终止测试」同一套终止机制——置终止标记并唤醒待处理弹窗，正在执行的设备动作返回（或超时）后运行按“人为终止”落库，整体判 FAIL 并照常生成报告（占一次复测次数）。已受理、执行线程还在收尾时再点幂等受理（运行详情 `aborting: true` 表示终止已受理还没收尾完） | 404 运行不存在；409 `单步调试请在流程编排页里中止` / `该测试已结束，无需停止` |
-| POST | `/api/test-runs/{run_id}/interaction` | 生产测试或流程编排（弹窗等谁，谁就能确认；产线操作工不需要流程编排权限） | `{interaction_id, action: "confirm"\|"input"\|"camera_view"\|"abort"\|"retry"\|"skip"\|"retry_ask"\|"continue", value?}` → `运行详情`。受理员工在人工确认 / 人工输入 / 失败询问弹窗上的操作：`confirm` / `camera_view` 确认继续；`input` 提交数值（`value` 必须是 JSON 数字，整数保持整数；按流程里配置的最小 / 最大值校验；是 / 否 按钮弹窗点「是」/「否」即提交 `1` / `0`）；`retry` 重新测试此测试项；`retry_ask` / `skip` / `continue` 用于失败询问弹窗（重测 / 按失败策略 / 本项失败后继续后续测试）；`abort` 终止整次测试。**返回 200 的操作一定会被执行**（与调试命令同一套防丢规则）；并行分支里一处 `abort`，这次运行其余的弹窗一并终止 | 404 运行不存在；409 `该交互不存在或已被处理`（交互 ID 不属于这次运行、已被处理、已超时、上一条还没被执行）/ `该交互已受理，请等待执行`；422 `请输入数字` / `输入值不能小于 X` / `输入值不能大于 X` / `操作类型与弹窗不符`（弹窗继续等，改了重提） |
+| POST | `/api/test-runs/{run_id}/interaction` | 生产测试或流程编排（弹窗等谁，谁就能确认；产线操作工不需要流程编排权限） | `{interaction_id, action: "confirm"\|"input"\|"camera_view"\|"abort"\|"retry"\|"skip"\|"retry_ask"\|"continue", value?}` → `运行详情`。受理员工在人工确认 / 人工输入 / 失败询问弹窗上的操作：`confirm` / `camera_view` 确认继续；`input` 提交输入值——非文本模式 `value` 必须是 JSON 数字（整数保持整数；按流程里配置的最小 / 最大值校验；是 / 否 按钮弹窗点「是」/「否」即提交 `1` / `0`），`input_mode="text"` 时 `value` 必须是字符串（去首尾空白、非空、最长 128 字符）；`retry` 重新测试此测试项；`retry_ask` / `skip` / `continue` 用于失败询问弹窗（重测 / 按失败策略 / 本项失败后继续后续测试）；`abort` 终止整次测试。**返回 200 的操作一定会被执行**（与调试命令同一套防丢规则）；并行分支里一处 `abort`，这次运行其余的弹窗一并终止 | 404 运行不存在；409 `该交互不存在或已被处理`（交互 ID 不属于这次运行、已被处理、已超时、上一条还没被执行）/ `该交互已受理，请等待执行`；422 `请输入数字` / `请输入有效数字` / `请输入文本内容` / `请输入内容（不能为空或全是空白）` / `输入内容过长（最多 128 个字符）` / `输入值不能小于 X` / `输入值不能大于 X` / `操作类型与弹窗不符`（弹窗继续等，改了重提） |
+| POST | `/api/camera-inspect-frame` | 生产测试或流程编排 | `{profile: profile名称或内联对象, image_base64: JPEG/PNG图片的base64, overrides?: 按check名覆盖判据的对象}` → `{pass, suggest: 1\|0, judge: 1\|0, verdict: "PASS"\|"FAIL", verdict_label: "建议正常"\|"建议异常", summary, profile, profile_hash, passed_count, total_count, checks: [{name, label, pass, skipped, value, expected_text, text}], note, width, height}`。供 `camera_view` 实时画面弹窗周期性把浏览器**已拉到的当前帧**发给终端纯离线分析（numpy/OpenCV），在实时视频下方显示算法判定依据；不另连摄像头 WebSocket、不抢占 `/ws_video` 拉流，也不改变流程的 `input` / `assert` 判定。详见 [CAMERA_ALGORITHM.md](CAMERA_ALGORITHM.md) | 401 / 403；413 图片超过 10 MB；422 `image_base64 不是有效的 base64 字符串` / 图片解码失败 / profile 不存在或格式非法（在弹窗建议区显示原因，不影响继续看画面） |
 
 **运行详情**：
 
@@ -243,7 +244,7 @@
            assertions: [{actual, operator, expected, pass, message}],
            attempts, duration_ms,   // duration_ms 不含等员工确认 / 输入的时间
            message,
-           prints: [{label, value, attempt}],      // “打印变量”的输出（人工确认 / 人工输入也记在这里）
+           prints: [{label, value, attempt, snapshot?}],      // “打印变量”的输出（人工确认 / 人工输入也记在这里；camera_view 自动抓图带 snapshot: {path, filename, bytes}）
            started_at, finished_at}],
   controls,              // v2 控制流的执行轨迹
   flash_records          // 固件烧录记录
@@ -254,7 +255,7 @@
 
 **调试状态** `{paused, paused_at, paused_action, mode: "step"|"continue", step_unit: "item"|"action", start_mode: "breakpoint"|"only"|"from", target, target_done, pausable, breakpoints: [步骤ID], action_breakpoints: ["节点ID#动作序号"], variables, prints: [{label, value, attempt, step}], actions_at, actions: [动作], action_results: {动作序号: 文本}, aborting, finished}`。`start_mode` 是执行范围（`breakpoint` 断点单步 / `only` 只执行选中步骤 / `from` 从选中步骤开始）；`target` 是 `only`/`from` 的目标测试节点 ID，`target_done` 表示目标是否真的执行到（`from` 可能被前置条件跳过，此时运行 `error` 会说明）。`paused_at` 是暂停位置（测试节点 ID）；`paused_action` 是暂停在测试项的哪个动作前（动作序号从 0 起），`null` 表示停在测试项边界——也就是第 1 个动作之前。`mode` 为 `step`（单步模式：每个粒度单位都停）或 `continue`（只停在断点）；`step_unit` 是「单步」的粒度：`item` 按测试项、`action` 按动作，由最近一次 `step` / `step_action` 决定（开始调试时取 `debug.step_unit`）。`pausable` 表示这次调试有没有暂停点：断点模式恒为 `true`；`only`/`from` 默认 `false`（执行完自动结束，没有单步 / 继续命令），以 `step_unit: "action"` 启动时为 `true`。`breakpoints` / `action_breakpoints` 是测试项断点与动作断点。`actions_at` / `actions` 是最近进入的测试项节点 ID 与它的动作列表（取自调试运行的流程版本，不是编辑中的草稿），`actions` 只带给有「流程编排」权限的调用方，其余账号为 `[]`；`action_results` 是暂停所在的那次尝试里已执行动作的结果摘要（如 `{"0": "1"}`：有产出变量的动作取变量值，设备收发 / 操作取最近一次设备结果 `last_response`，等待 / 下发 / 断言 / 人工确认给出「已等待 N ms」这类说明；重试或换测试项后清空）。`variables` 暂停时是即将执行的那个测试项 / 动作**执行前**的变量，每个动作、每个测试项执行完立刻刷新为执行后的值；调试暂停的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。调试结束后仍返回最终状态（`finished: true`）。被跳过的 v1 测试项保持 `PENDING`，`message` 为「未执行（调试：…）」。
 
-**人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值动作，以及测试项失败询问弹窗）`interactions: [{id, run_id, kind: "confirm"|"input"|"camera_view"|"retry_ask"|"continue_ask", message, item_path, on_fail?, unit, min, max, input_mode?, timeout_ms, created_at, diagnostics?, diagnostics_params?}]`。`retry_ask` = 测试项勾了「失败后询问是否重测」；`continue_ask` = 运行带 `ask_on_fail: true`、测试项 `on_fail=stop` 且后面还有测试项，失败后询问是否继续后续测试；失败询问弹窗带 `on_fail: "stop"|"continue"` 供前端显示按钮文案。`diagnostics` 可选：仅当测试项勾选了 `diagnostic_params` 且当前测试项的通讯项是 Carvera 协议时带上设备诊断快照 `{status, diag, updated_at, error?}`（`status` 为 `?` 状态查询的解析结果、`diag` 为 `diagnose` 的解析结果，等待弹窗期间每秒刷新；`error` 是读取失败的说明，只用于弹窗提示，不拦截流程）；未勾选诊断参数或其它协议不带该字段（也不查询设备诊断）。`diagnostics_params` 可选：测试项编辑时勾选的诊断参数 key 列表（如 `["monitor:estop", "info:rssi"]`，对应 `control:`/`monitor:`/`info:` 分组；勾选整个设备诊断状态或整个分组时展开为该范围内的全部 key）；未配置时不带该字段，弹窗不显示设备诊断区。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值；`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。`input` 弹窗另带 `input_mode`：流程里显式配置的弹窗形式（`"yes_no"` 是 / 否 按钮 / `"number"` 数值输入框），没配置为 `null`，由前端按范围、单位、提示文字自动判断（规则见[控制流说明](CONTROL_FLOW.md)）；是 / 否 按钮提交的就是 `action: "input"` 加 `value: 1`（是）/ `0`（否）。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。失败询问弹窗的 `continue` 动作让本项记 FAIL、后续测试项照常执行（覆盖本项 `on_fail=stop`，整体运行仍判 FAIL）；`skip` 按本项 `on_fail` 处理；`retry_ask` 整项从头重跑。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试`，后面的项为 `操作员终止测试，本项未执行`。含 `confirm` / `input` 动作或 `retry_ask` 的流程不能用于老化（无人值守，通道会一直等）。
+**人工交互**（流程里的 `confirm` 人工确认 / `input` 人工输入数值 / `camera_view` 摄像头实时画面动作，以及测试项失败询问弹窗）`interactions: [{id, run_id, kind: "confirm"|"input"|"camera_view"|"retry_ask"|"continue_ask", message, detail?, item_path, on_fail?, unit, min, max, input_mode?, timeout_ms, created_at, diagnostics?, diagnostics_params?}]`。`retry_ask` = 测试项勾了「失败后询问是否重测」；`continue_ask` = 运行带 `ask_on_fail: true`、测试项 `on_fail=stop` 且后面还有测试项，失败后询问是否继续后续测试；失败询问弹窗带 `on_fail: "stop"|"continue"` 供前端显示按钮文案。`diagnostics` 可选：仅当测试项勾选了 `diagnostic_params` 且当前测试项的通讯项是 Carvera 协议时带上设备诊断快照 `{status, diag, updated_at, error?}`（`status` 为 `?` 状态查询的解析结果、`diag` 为 `diagnose` 的解析结果，等待弹窗期间每秒刷新；`error` 是读取失败的说明，只用于弹窗提示，不拦截流程）；未勾选诊断参数或其它协议不带该字段（也不查询设备诊断）。`diagnostics_params` 可选：测试项编辑时勾选的诊断参数 key 列表（如 `["monitor:estop", "info:rssi"]`，对应 `control:`/`monitor:`/`info:` 分组；勾选整个设备诊断状态或整个分组时展开为该范围内的全部 key）；未配置时不带该字段，弹窗不显示设备诊断区。执行线程停在动作上等员工操作，前端轮询到非空列表就弹窗（必须操作才继续），处理完用 `POST …/interaction` 受理。`message` 里的 `${变量}` 已替换成当时的值，`detail`（动作配置了折叠详细说明时出现，`${变量}` 同样已替换；≤2000 字）由前端默认折叠在「查看详细说明」里；两者都可能含轻量高亮标记（`**强调**` / `[颜色]文字[/颜色]`，由前端按纯文本分段渲染，不是 HTML）。`min` / `max` / `timeout_ms` 为 `null` 表示没配置（不限制 / 一直等）。`input` 弹窗另带 `input_mode`：流程里显式配置的弹窗形式（`"yes_no"` 是 / 否 按钮 / `"number"` 数值输入框 / `"text"` 文本输入框），没配置为 `null`，由前端按范围、单位、提示文字自动判断（规则见[控制流说明](CONTROL_FLOW.md)）；是 / 否 按钮提交的就是 `action: "input"` 加 `value: 1`（是）/ `0`（否），`input_mode="text"` 时提交字符串 `value`（最长 128 字符）。`camera_view` 弹窗确认后执行端自动抓一帧保存，往该项 `prints` 追加带 `snapshot` 的 `自动抓图` 记录（不影响人工判定，失败只记打印；动作 `save_snapshot: false` 可关闭）。前端弹窗在发确认请求前先关闭实时流并等 500ms 让设备释放单观众会话；后端非仿真再按 `snapshot_settle_ms`（默认 400ms）短等后对取流/握手阶段失败按 `snapshot_retries`（默认 2 次，退避 800ms）重抓（TCP 未连上不重试），抓图与重试耗时均计入暂停预算、不占测试项 `timeout_ms` 与 `duration_ms`。配了 `timeout_ms` 时 `created_at + timeout_ms` 就是截止时刻，超时该测试项按失败处理（有重试次数会重新弹一次）。等待员工的时间**不计入**测试项的 `timeout_ms` 时限与 `duration_ms`。失败询问弹窗的 `continue` 动作让本项记 FAIL、后续测试项照常执行（覆盖本项 `on_fail=stop`，整体运行仍判 FAIL）；`skip` 按本项 `on_fail` 处理；`retry_ask` 整项从头重跑。`abort` 之后运行判 FAIL：`error` 为 `操作员终止了测试`，正在执行的测试项 `message` 为 `操作员终止测试`，后面的项为 `操作员终止测试，本项未执行`。含 `confirm` / `input` / `camera_view` 动作或 `retry_ask` 的流程不能用于老化（无人值守，通道会一直等）。
 
 **扫码预检的判定顺序**（`message` 按先命中的那条给出）：本流程已有合格报告 → 本流程复测次数用完 → 本工位有正式测试在跑（`active_run_id` 是它，执行台据此恢复）→ 本工位被暂停的单步调试占着（`active_run_id` 仍为 `null`，不交给执行台）→ 该 SN 正在其他工位测试中 → 流程要用的串口 / 设备被占用 → 全部工位 RUNNING 总数达到并行上限（`max_parallel_tests`）→ 上次失败允许复测 → 可以开始。前两条按「SN + 流程」判定，MES 配置关掉 `repeat_test_guard` 时整体跳过（任何 SN 可用任意流程反复测试）。
 
@@ -877,9 +878,9 @@ curl -s -b cookie.txt -H "Content-Type: application/json" \
 - 数据迁移（启动自动，无需手工）：终端库 `flash_jobs` 补 `firmware_id` 列；Hub 库结构 v5→v6（`firmware` 表主键改为 `id`、加 `active`，同名多版本并存）；固件仓文件迁入内容寻址 `blobs/<sha256><扩展名>`，老 `firmware.json` 条目自动补 `stored_name` / `active`。
 - 设备操控页：`/manual`、`/diagnostics` 旧路径重定向到 `/device?tab=…`。
 
-## 26. 未发布的改动（相对 0.12.0，工作区提交 `f999eca`）
+## 26. 0.12.0 之后的改动（相对 0.12.0，工作区提交 `f999eca`）
 
-0.12.0 之后（2026-12-17 ~ 12-22）的接口变化，字段与错误码以对应章节为准；完整的功能叙述见 [CHANGELOG](CHANGELOG.md) 的「未发布」节。
+0.12.0 之后（2026-12-17 ~ 12-22，随后随 0.13.0～0.15.1 发布）的接口变化，字段与错误码以对应章节为准；完整的功能叙述见 [CHANGELOG](CHANGELOG.md) 的对应版本节。
 
 **新增接口**
 
@@ -903,15 +904,15 @@ curl -s -b cookie.txt -H "Content-Type: application/json" \
 
 **流程与数据**
 
-- 新动作 `probe_alloc`（无线探针地址分配：SN 的 R 后 7 位批次非零位+序列去一零拼接 5 位地址 + 台账防重复不共用，`mode` 为 `batch_serial_drop_zero`；Excel 表格暂不支持）；`input` 动作新增 `optional_if_set`（变量已有值跳过弹窗）与 `input_mode` 显式取值（`yes_no` / `number`）；`execute` 的 Carvera 操作新增 `raw_frame`（下发完整 0x8668 帧）与裸文本 `model` / `sys_time`。
+- 新动作 `probe_alloc`（无线探针地址分配：SN 的 R 后 7 位批次非零位+序列去一零拼接 5 位地址 + 台账防重复不共用，`mode` 为 `batch_serial_drop_zero`；Excel 详细格式已支持导出/导入）；`input` 动作新增 `optional_if_set`（变量已有值跳过弹窗）与 `input_mode` 显式取值（`yes_no` / `number` / `text`）；`execute` 的 Carvera 操作新增 `raw_frame`（下发完整 0x8668 帧）与裸文本 `model` / `sys_time`。
 - 测试项新增 `diagnostic_params`（人工弹窗显示哪些设备诊断参数，key 数组最多 64 项；不勾 = 弹窗不显示诊断区、后端不查设备）。
 - 数据迁移（启动自动，无需手工）：终端库 `flash_jobs` 补 `options_json` 列。
 - 内置 Carvera 信号目录 80 → 83 个（`GET /api/comm-items/{name}/signals`）。
 - 内置仿真（Carvera `transport: simulator`）：`mkdir` 建出的空目录现在也会出现在 `ls` 里（与真机一致，之前目录只由文件路径隐含，空目录列不出来），`rm` 能删掉这种空目录。
 
-## 27. 未发布的改动（相对 0.15.1，工作区）
+## 27. 0.16.0 的改动（相对 0.15.1）
 
-0.15.1 之后（2026-12-27）的接口变化。这一轮是发布与数据布局的改版——**发布包里只有程序，不带任何数据**，程序目录与数据目录彻底分开，在线更新只换程序目录。字段与错误码以对应章节的表格为准；完整的功能叙述见 [CHANGELOG](CHANGELOG.md) 的「未发布」节。
+0.15.1 之后（2026-12-27，0.16.0 发布）的接口变化。这一轮是发布与数据布局的改版——**发布包里只有程序，不带任何数据**，程序目录与数据目录彻底分开，在线更新只换程序目录。字段与错误码以对应章节的表格为准；完整的功能叙述见 [CHANGELOG](CHANGELOG.md) 的 0.16.0 节。
 
 **新增接口**
 
@@ -935,9 +936,9 @@ curl -s -b cookie.txt -H "Content-Type: application/json" \
 - 从 0.15.1 及更早的版本升级：第一次要手动，并把旧的 `data/`、`*.conf` 从程序目录挪到程序目录旁边（新版本首次启动发现程序目录里还留着旧布局且不产生歧义时也会自动挪），见[部署手册](DEPLOY.md) 3.4。
 - `[hub] discovery_port` 允许填 `0`（由系统随机分配端口；仅用于本机多实例并行调试）。
 
-## 28. 未发布的改动（相对 0.15.1，工作区）：测试收尾与编译提醒
+## 28. 0.16.0 的改动（相对 0.15.1）：测试收尾与编译提醒
 
-0.15.1 之后（2026-12-27）测试收尾这一块的接口变化，与第 27 节同一基线。没有新增接口；完整的功能叙述见 [CHANGELOG](CHANGELOG.md) 的「未发布」节。
+0.15.1 之后（2026-12-27，0.16.0 发布）测试收尾这一块的接口变化，与第 27 节同一基线。没有新增接口；完整的功能叙述见 [CHANGELOG](CHANGELOG.md) 的 0.16.0 节。
 
 **有变化的接口**
 

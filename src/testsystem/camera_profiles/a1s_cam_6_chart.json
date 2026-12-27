@@ -1,0 +1,107 @@
+{
+  "name": "a1s_cam_6_chart",
+  "version": 1,
+  "label": "6/6 十字标尺与14号条纹参考",
+  "unit": "ratio",
+  "description": "中间十字与下方三处十字 ROI 清晰度 + 14 号黑白条纹对比度/灰阶差参考初值；标定工具可改为 4 个十字模板锚点精确定位。",
+  "checks": [
+    {
+      "name": "cross_center",
+      "label": "中间十字清晰度",
+      "type": "sharpness",
+      "roi": [
+        0.4,
+        0.25,
+        0.2,
+        0.2
+      ],
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 90
+        }
+      ]
+    },
+    {
+      "name": "cross_bottom_left",
+      "label": "左下十字清晰度",
+      "type": "sharpness",
+      "roi": [
+        0.1,
+        0.62,
+        0.2,
+        0.25
+      ],
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 90
+        }
+      ]
+    },
+    {
+      "name": "cross_bottom_mid",
+      "label": "中下十字清晰度",
+      "type": "sharpness",
+      "roi": [
+        0.4,
+        0.62,
+        0.2,
+        0.25
+      ],
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 90
+        }
+      ]
+    },
+    {
+      "name": "cross_bottom_right",
+      "label": "右下十字清晰度",
+      "type": "sharpness",
+      "roi": [
+        0.7,
+        0.62,
+        0.2,
+        0.25
+      ],
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 90
+        }
+      ]
+    },
+    {
+      "name": "stripe_14",
+      "label": "14号黑白条纹",
+      "type": "bar_contrast",
+      "roi": [
+        0.3,
+        0.45,
+        0.4,
+        0.18
+      ],
+      "params": {
+        "orientation": "vertical"
+      },
+      "conditions": [
+        {
+          "metric": "delta",
+          "operator": "gte",
+          "expected": 40
+        },
+        {
+          "metric": "contrast",
+          "operator": "gte",
+          "expected": 0.25
+        }
+      ]
+    }
+  ]
+}

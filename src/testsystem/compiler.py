@@ -613,6 +613,15 @@ def _validate_action(
             errors.append(f"{path}.host 必须是文本（设备 IP，留空则自动发现）")
         elif "${" not in host and not _HOST_PATTERN.fullmatch(host.strip()):
             errors.append(f"{path}.host 不是合法的 IP 或主机名")
+        inspect_spec = action.get("inspect")
+        if inspect_spec is None or (isinstance(inspect_spec, str) and not inspect_spec.strip()):
+            action.pop("inspect", None)
+        elif not isinstance(inspect_spec, (str, dict)):
+            errors.append(f"{path}.inspect 必须是 profile 名称字符串或内联 JSON 对象")
+        elif isinstance(inspect_spec, str):
+            action["inspect"] = inspect_spec.strip()
+        if action.get("overrides") is not None and not isinstance(action.get("overrides"), dict):
+            errors.append(f"{path}.overrides 必须是 JSON 对象")
     elif action_type == "ble_provision":
         # 蓝牙配网（规约第 4 章）：给设备配 WiFi。ssid 必填（支持 ${变量}），密码可空（开放网络）；
         # device_name/device_address 留空则自动扫描取信号最强的 Makera 设备（前缀 MK_/MAKERA_Z1_）

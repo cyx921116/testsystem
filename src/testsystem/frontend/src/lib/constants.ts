@@ -188,6 +188,7 @@ export const carveraOperations: Record<string, string> = {
   host_wifi_ap_info: "电脑侧扫描查找 WiFi 热点（测机器热点信号）",
   host_wifi_connect: "电脑连接 WiFi 热点（自动写配置，等拿到 192.168.4.x）",
   camera_snapshot: "摄像头抓图自动保存（按 SN 后 7 位命名）",
+  camera_inspect: "摄像头图像算法检测（按 profile 输出建议指标，供取值/断言）",
   ble_scan: "电脑侧蓝牙扫描目标广播名（验证 MK_ 新名生效）",
   softap_refresh: "免断电刷新机器热点（ap disable/enable）",
   firmware_upgrade: "固件在线升级（从固件仓调取或本地包，版本不符自动刷写）",
@@ -449,6 +450,19 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "min_bytes", label: "最小有效 JPEG 字节数（默认 512）", number: true },
     { key: "timeout_ms", label: "连接与抓帧超时 ms（默认 15000）", number: true },
     { key: "open_file", label: "保存后自动打开图片（仿真模式不弹窗）", bool: true, boolDefault: true },
+    { key: "inspect", label: "算法建议 profile 名（可选，如 a1s_cam_6_chart；填了保存后顺带算建议写入打印）" },
+  ],
+  camera_inspect: [
+    { key: "profile", label: "算法 profile 名或内联 JSON 对象（内置 a1s_cam_1_clear ~ a1s_cam_6_chart）", required: true },
+    { key: "image_path", label: "待判图片路径（选填，填了直接判这张图、不重新抓摄像头）" },
+    { key: "host", label: "摄像头设备 IP（不填 image_path 时现场抓帧用）" },
+    { key: "port", label: "摄像头流端口（默认 82）", number: true },
+    { key: "sn", label: "机器 SN（抓帧保存取后 7 位命名，支持 ${变量}）" },
+    { key: "filename", label: "抓帧保存文件名（选填，优先于 sn）" },
+    { key: "save_dir", label: "抓帧保存目录（留空存数据目录 camera_images）" },
+    { key: "annotate", label: "本地保存 *_annotated.jpg 标注图（不上传 Hub）", bool: true, boolDefault: true },
+    { key: "open_file", label: "抓帧保存后自动打开图片（默认关闭）", bool: true, boolDefault: false },
+    { key: "timeout_ms", label: "抓帧超时 ms（默认 15000）", number: true },
   ],
   switch_transport: [
     { key: "transport", label: "目标通讯类型", options: [{ value: "tcp", label: "WiFi / TCP（当前仅支持）" }] },
@@ -485,9 +499,9 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   ],
 };
 
-/** 手动控制页的指令分组（103 个手动常用指令）。carveraOperations 全部 106 个操作都在流程编辑器可选；
- *  手动页不露出 wait_for（轮询助手）与 11 个流程测试辅助操作：firmware_upgrade / signal_check / monitor_motion /
- *  set_machine_name / write_sn / spindle_speed / move_machine / probe_charge_test / vcal_wait / write_local_file / tfcard_check。 */
+/** 手动控制页的指令分组。carveraOperations 全部操作都在流程编辑器可选；
+ *  手动页不露出 wait_for（轮询助手）与流程测试辅助操作（camera_inspect / firmware_upgrade / signal_check /
+ *  monitor_motion / set_machine_name / write_sn / spindle_speed / move_machine / probe_charge_test / vcal_wait / write_local_file / tfcard_check 等）。 */
 export const manualOpGroups = [
   { title: "状态与查询", ops: ["status", "diagnose", "version", "sn", "model", "model_info", "sys_time", "sys_time_info", "ftype", "query_time"] },
   { title: "加工控制", ops: ["play", "suspend", "resume", "abort", "hold", "resume_hold", "estop", "unlock", "reset", "sync_time", "playing_file", "timelapse_on", "timelapse_off"] },

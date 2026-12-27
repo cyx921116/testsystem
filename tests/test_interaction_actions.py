@@ -1440,7 +1440,7 @@ def test_camera_view_popup_carries_device_target(admin: TestClient) -> None:
         (json.dumps({"transport": "tcp", "host": "192.168.1.30"}),),
     )
     carvera_step = {
-        **step("cam", "摄像头成像", [{"type": "camera_view", "message": "请观察画面"}]),
+        **step("cam", "摄像头成像", [{"type": "camera_view", "message": "请观察画面", "save_snapshot": False}]),
         "protocol": "carvera",
     }
     script_id = create_script(admin, v1_script([carvera_step]))

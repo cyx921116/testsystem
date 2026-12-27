@@ -1,0 +1,48 @@
+{
+  "name": "a1s_cam_2_stripe",
+  "version": 1,
+  "label": "2/6 关灯条纹参考",
+  "unit": "ratio",
+  "description": "关灯画面条纹（行均值去趋势 FFT 主峰/邻域噪声本底比）与极暗黑屏参考初值；只判关灯帧，不套用开灯清晰度阈值。",
+  "checks": [
+    {
+      "name": "stripe_band",
+      "label": "横向干扰条纹",
+      "type": "stripe_banding",
+      "roi": [
+        0.08,
+        0.08,
+        0.84,
+        0.84
+      ],
+      "params": {
+        "orientation": "horizontal"
+      },
+      "conditions": [
+        {
+          "metric": "peak_ratio",
+          "operator": "lte",
+          "expected": 30
+        }
+      ]
+    },
+    {
+      "name": "exposure_dim",
+      "label": "画面未黑死",
+      "type": "exposure",
+      "roi": [
+        0.1,
+        0.1,
+        0.8,
+        0.8
+      ],
+      "conditions": [
+        {
+          "metric": "mean",
+          "operator": "gte",
+          "expected": 8
+        }
+      ]
+    }
+  ]
+}

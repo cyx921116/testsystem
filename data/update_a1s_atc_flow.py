@@ -634,7 +634,7 @@ def _camera_test_steps(base_step: dict[str, Any]) -> list[dict[str, Any]]:
             *_ready(sid0),
             _exec("light_on"),
             _wf("misc.light", "equals", 1, source="diagnose", timeout_ms=5000, save_as="cam_light_init"),
-            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000, "inspect": "a1s_cam_1_clear",
              "message": "查看摄像头实时画面（或浏览器打开 ${camera_host}），确认清晰度后点【确认】。"},
             *_cam_judge(
                 "judge_cam_normal",
@@ -654,7 +654,7 @@ def _camera_test_steps(base_step: dict[str, Any]) -> list[dict[str, Any]]:
             *_ready(sid1),
             _exec("light_off"),
             _wf("misc.light", "equals", 0, source="diagnose", timeout_ms=5000, save_as="cam_light_off"),
-            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000, "inspect": "a1s_cam_2_stripe",
              "message": "补光灯已关闭（M822）：观察画面是否有条纹，看完点【确认】重新开灯。"},
             _exec("light_on"),
             _wf("misc.light", "equals", 1, source="diagnose", timeout_ms=5000, save_as="cam_light_back"),
@@ -682,7 +682,7 @@ def _camera_test_steps(base_step: dict[str, Any]) -> list[dict[str, Any]]:
             _a("cam_home_wm.state", "equals", "Idle", "摄像头移动前自动回零后机器应回到 Idle"),
             _b._raw("G21", timeout_ms=10000),
             *_cam_g53_move("cam_pos1", "G53 G0 X-2 Y-80 Z-2"),
-            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000, "inspect": "a1s_cam_3_table_rack",
              "message": "已到位 G53 G0 X-2 Y-80 Z-2：观察能否看全台面和刀架，看完点【确认】。"},
             *_cam_judge(
                 "judge_cam_table_rack",
@@ -701,7 +701,7 @@ def _camera_test_steps(base_step: dict[str, Any]) -> list[dict[str, Any]]:
         [
             *_ready(sid3),
             *_cam_g53_move("cam_pos2", "G53 G0 X-5 Y-7 Z-3"),
-            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000, "inspect": "a1s_cam_4_rack_angle",
              "message": "已到位 G53 G0 X-5 Y-7 Z-3：观察刀架是否完整、倾斜角度是否小于 30°，看完点【确认】。"},
             *_cam_judge(
                 "judge_cam_rack_angle",
@@ -725,7 +725,7 @@ def _camera_test_steps(base_step: dict[str, Any]) -> list[dict[str, Any]]:
                 "机器已停在 G53 G0 X-2 Y-145 Z-2。请将测试图卡反向放置并贴紧刀架后点【继续】观察画面；"
                 "从现在起到第 6 项下载图像判定结束，不要再移动机器或图卡。",
             ),
-            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000,
+            {"type": "camera_view", "host": "${camera_host}", "timeout_ms": 180000, "inspect": "a1s_cam_5_scale",
              "message": "观察实时画面：能否清晰看到刀架前端标尺与图形。看完点【确认】。"},
             *_cam_judge(
                 "judge_cam_scale",
@@ -746,6 +746,7 @@ def _camera_test_steps(base_step: dict[str, Any]) -> list[dict[str, Any]]:
             _exec("camera_snapshot", {
                 "host": "${camera_host}", "port": 82, "sn": "${sn}",
                 "timeout_ms": 20000, "skip_frames": 1, "open_file": True,
+                "inspect": "a1s_cam_6_chart",
             }, "cam_snapshot"),
             _p(_t("cam_snapshot.message"), "摄像头图像自动保存结果"),
             _a("cam_snapshot.ok", "truthy", "摄像头图像未成功自动保存"),

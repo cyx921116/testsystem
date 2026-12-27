@@ -304,6 +304,22 @@ def _text(value: Any) -> str:
     return str(value)
 
 
+def _append_inspection_print(output: list[dict[str, Any]], result: dict[str, Any], attempt: int) -> None:
+    insp = result.get("inspection")
+    if not isinstance(insp, dict) or not insp.get("summary"):
+        return
+    entry: dict[str, Any] = {
+        "label": "算法判定依据",
+        "value": f"{insp['summary']}（仅供参考）",
+        "attempt": attempt,
+    }
+    if result.get("path") and result.get("filename"):
+        entry["snapshot"] = {
+            "path": result["path"], "filename": result["filename"], "bytes": result.get("bytes", 0),
+        }
+    output.append(entry)
+
+
 def _sleep(
     seconds: float,
     cancel: Callable[[], bool] | None = None,
@@ -2361,6 +2377,11 @@ class TestExecutor:
                     # 串口传输时可能要 UDP 发现最多 3 秒，这段等待不计入测试项超时预算
                     camera_started = time.monotonic()
                     extra = self._camera_target(action, str(step.get("comm") or step["protocol"]), context)
+                    if action.get("inspect"):
+                        # 实时画面弹窗用当前已拉取的帧调终端本地分析接口算算法建议，不额外连摄像头抢占拉流
+                        rendered_inspect = render_template(action["inspect"], context)
+                        if rendered_inspect:
+                            extra["inspect"] = rendered_inspect
                     paused_ms += int((time.monotonic() - camera_started) * 1000)
                 value, waited_ms = self._wait_interaction(
                     action, context, item_path, output, attempt, cancel, timing, extra,
@@ -2385,11 +2406,16 @@ class TestExecutor:
                             r'[<>:"/\\|?*\x00-\x1f]', "_", str(item_path or step.get("id") or "camera")
                         ).strip(". ")[-40:] or "camera"
                         raw_filename = action.get("filename")
-                        filename = (
-                            str(render_template(raw_filename, context) or "").strip()
-                            if isinstance(raw_filename, str) and raw_filename.strip()
-                            else f"{sn_tail}_{item_stem}"
-                        )
+                        if isinstance(raw_filename, str) and raw_filename.strip():
+                            filename = str(render_template(raw_filename, context) or "").strip()
+                        else:
+                            same_item_cams = sum(
+                                1 for item in (step.get("actions") or [])
+                                if isinstance(item, dict) and item.get("type") == "camera_view"
+                                and item.get("save_snapshot", True) and item.get("disabled") is not True
+                            )
+                            suffix = f"_v{index + 1}" if same_item_cams > 1 else ""
+                            filename = f"{sn_tail}_{item_stem}{suffix}"
                         snap_params: dict[str, Any] = {
                             "filename": filename,
                             "open_file": False,
@@ -2401,18 +2427,57 @@ class TestExecutor:
                             snap_params["port"] = extra["port"]
                         if action.get("save_dir"):
                             snap_params["save_dir"] = str(action["save_dir"])
-                        snap = capture_camera_snapshot(
-                            snap_params, is_simulator=(extra or {}).get("mode") == "simulator",
-                        )
-                        output.append({
-                            "label": "自动抓图",
-                            "value": f"{snap['filename']}（{snap['width']}x{snap['height']}，{snap['bytes']} 字节）",
-                            "attempt": attempt,
-                            "snapshot": {
-                                "path": snap["path"], "filename": snap["filename"], "bytes": snap["bytes"],
-                            },
-                        })
-                    except Exception as exc:  # noqa: BLE001 - 抓图只作留档上传，失败不影响测试项判定
+                        if action.get("inspect"):
+                            snap_params["inspect"] = render_template(action["inspect"], context)
+                            snap_params["inspect_annotate"] = bool(action.get("inspect_annotate", True))
+                        if isinstance(action.get("overrides"), dict):
+                            snap_params["inspect_overrides"] = render_template(action["overrides"], context)
+                        is_sim_snap = (extra or {}).get("mode") == "simulator"
+                        try:
+                            max_retries = max(0, min(5, int(action.get("snapshot_retries", 2))))
+                        except (TypeError, ValueError):
+                            max_retries = 2
+                        try:
+                            settle_ms = max(0, min(3000, int(action.get("snapshot_settle_ms", 400))))
+                        except (TypeError, ValueError):
+                            settle_ms = 400
+                        if not is_sim_snap and settle_ms:
+                            # 前端确认前已关闭弹窗实时流，再等一小段让设备摄像头服务端释放上一个观众会话
+                            _sleep(settle_ms / 1000, cancel, abort)
+                        for snap_try in range(max_retries + 1):
+                            try:
+                                snap = capture_camera_snapshot(snap_params, is_simulator=is_sim_snap)
+                            except (RunAborted, RunCancelled, DebugAborted):
+                                raise
+                            except Exception as exc:  # noqa: BLE001 - 抓图只作留档上传，失败不影响测试项判定
+                                log_exception()
+                                # TCP 还没连上多是电脑不在摄像头热点/网络不通，重试无意义；已连上后的握手/取流失败
+                                # 多是弹窗会话切换抢占，关闭本次连接后短退避重抓通常即可恢复。
+                                cause = getattr(exc, "__cause__", None)
+                                stage = getattr(exc, "stage", None) or getattr(cause, "stage", None)
+                                connect_failed = stage == "connect"
+                                if snap_try >= max_retries or connect_failed:
+                                    output.append({
+                                        "label": "自动抓图",
+                                        "value": f"自动抓帧未保存（不影响人工判定）：{exc}"[:200],
+                                        "attempt": attempt,
+                                    })
+                                    break
+                                _sleep(0.8, cancel, abort)
+                                continue
+                            output.append({
+                                "label": "自动抓图",
+                                "value": f"{snap['filename']}（{snap['width']}x{snap['height']}，{snap['bytes']} 字节）",
+                                "attempt": attempt,
+                                "snapshot": {
+                                    "path": snap["path"], "filename": snap["filename"], "bytes": snap["bytes"],
+                                },
+                            })
+                            _append_inspection_print(output, snap, attempt)
+                            break
+                    except (RunAborted, RunCancelled, DebugAborted):
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - 参数解析等意外失败也不改变人工判定
                         log_exception()
                         output.append({
                             "label": "自动抓图", "value": f"自动抓帧未保存（不影响人工判定）：{exc}"[:200],
@@ -2574,6 +2639,8 @@ class TestExecutor:
                 context["last_response"] = last_value
                 if action.get("save_as"):
                     context[action["save_as"]] = last_value
+                if isinstance(last_value, dict):
+                    _append_inspection_print(output, last_value, attempt)
             elif action_type == "assert":
                 actual = resolve_value(action["actual"], context)
                 expected = resolve_value(action.get("expected"), context)

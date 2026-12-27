@@ -246,6 +246,7 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     # 未结束的调试运行（流程编排页刷新后找回调试窗口）只有流程编排能查：这条要排在上面那条前面才生效（首条命中）
     ("GET", "/api/test-runs/debug-active", frozenset({"scripts"})),
     ("*", "/api/test-runs", frozenset({"production", "scripts"})),
+    ("POST", "/api/camera-inspect-frame", frozenset({"production", "scripts"})),
     # 删除报告（移入回收站、彻底删除）与清空回收站、恢复报告：仅管理员。
     # 恢复与清空没法用前缀单独放行，在处理函数里判断角色
     ("DELETE", "/api/reports", frozenset()),
@@ -3675,6 +3676,44 @@ def respond_interaction(run_id: str, payload: InteractionPayload) -> dict[str, A
     if result == "invalid":
         raise HTTPException(422, detail)
     return _run(run_id)
+
+
+class CameraInspectFramePayload(BaseModel):
+    """实时画面弹窗当前帧算法建议请求体：直接传弹窗已拉到的 JPEG/PNG base64，不另连摄像头 WebSocket。"""
+
+    profile: str | dict[str, Any]
+    image_base64: str = Field(min_length=1, max_length=16_000_000)
+    overrides: dict[str, Any] | None = None
+
+
+@app.post("/api/camera-inspect-frame")
+def inspect_camera_frame(payload: CameraInspectFramePayload) -> dict[str, Any]:
+    """对实时画面弹窗上传的当前帧跑算法 profile，返回「算法建议判定结果与依据」（只作参考，不改测试判定）。
+
+    权限沿用 /api/test-runs（生产测试或流程编排均可调用）：员工在生产执行台看画面时弹窗自动调用。
+    图片过大、base64 或图片字节不合法、profile 不存在或判据配置错误一律返回 422，前端弹窗在建议区显示原因。
+    """
+    import base64
+    import binascii
+
+    from .camera_inspect import build_advice, inspect_image
+
+    if len(payload.image_base64) > 14_000_000:
+        raise HTTPException(413, "上传帧过大（单张图片不能超过 10 MB）")
+    try:
+        raw = base64.b64decode(payload.image_base64.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        raise HTTPException(422, "image_base64 不是有效的 base64 字符串") from None
+    if not raw or len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(422, "图片为空或超过 10 MB 大小上限")
+    try:
+        ir = inspect_image(raw, payload.profile, overrides=payload.overrides)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    result = build_advice(ir)
+    result["width"] = ir["width"]
+    result["height"] = ir["height"]
+    return result
 
 
 # ---- 报告查询与回收站 ----

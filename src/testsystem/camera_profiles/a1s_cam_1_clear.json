@@ -1,0 +1,90 @@
+{
+  "name": "a1s_cam_1_clear",
+  "version": 1,
+  "label": "1/6 画面清晰度参考",
+  "unit": "ratio",
+  "description": "画面清晰度、黑屏/过曝、色偏参考初值（laplacian 方差、亮度分位、R/G 与 B/G）；仅供参考，可用 camera_calibrate 按现场好图标定覆盖。卡顿请结合弹窗实时帧率与画面人工判断。",
+  "checks": [
+    {
+      "name": "sharpness_center",
+      "label": "中心清晰度",
+      "type": "sharpness",
+      "roi": [
+        0.2,
+        0.2,
+        0.6,
+        0.6
+      ],
+      "params": {
+        "method": "laplacian"
+      },
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 100
+        }
+      ]
+    },
+    {
+      "name": "exposure_main",
+      "label": "亮度/黑屏/过曝",
+      "type": "exposure",
+      "roi": [
+        0.05,
+        0.05,
+        0.9,
+        0.9
+      ],
+      "conditions": [
+        {
+          "metric": "mean",
+          "operator": "between",
+          "expected": [
+            30,
+            225
+          ]
+        },
+        {
+          "metric": "p95",
+          "operator": "gte",
+          "expected": 55
+        },
+        {
+          "metric": "white_ratio",
+          "operator": "lte",
+          "expected": 0.65
+        }
+      ]
+    },
+    {
+      "name": "color_main",
+      "label": "色彩/花屏倾向",
+      "type": "color_cast",
+      "roi": [
+        0.1,
+        0.1,
+        0.8,
+        0.8
+      ],
+      "conditions": [
+        {
+          "metric": "red_green",
+          "operator": "between",
+          "expected": [
+            0.65,
+            1.45
+          ]
+        },
+        {
+          "metric": "blue_green",
+          "operator": "between",
+          "expected": [
+            0.6,
+            1.45
+          ]
+        }
+      ]
+    }
+  ]
+}

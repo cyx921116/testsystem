@@ -19,6 +19,7 @@ import importlib.util
 import inspect
 import json
 import math
+import os
 import re
 import select
 import socket
@@ -84,7 +85,7 @@ from .flasher import jlink_interface
 from .hostwifi import HostAp, HostWifiError, connect_hotspot, find_network, strongest
 from .protocol_definitions import PROTOCOL_DEFINITIONS
 from .serial_ports import describe_serial_error, resolve_carvera_port
-from .utils import resolve_path
+from .utils import log_exception, resolve_path
 
 
 class CommandInterrupted(BaseException):
@@ -1234,10 +1235,12 @@ def capture_camera_snapshot(
                 host, port, timeout_ms=timeout_ms, skip_frames=skip_frames, min_bytes=min_bytes,
             )
         except CameraWsError as exc:
-            raise ProtocolError(
+            err = ProtocolError(
                 f"摄像头图像自动抓取失败（ws://{host}:{port}/ws_video）：{exc}。"
                 "请确认电脑已连接机器 WiFi 热点，且浏览器等其它页面没有占用摄像头画面（同一时刻只服务一个观众）"
-            ) from exc
+            )
+            err.stage = exc.stage  # type: ignore[attr-defined]  # 供 camera_view 自动抓帧区分连不上与取流抢占重试
+            raise err from exc
         width, height = jpeg_size(jpg)
 
     raw_name = str(params.get("filename") or "").strip()
@@ -1268,6 +1271,11 @@ def capture_camera_snapshot(
     except OSError as exc:
         raise ProtocolError(f"摄像头图像保存失败（{target}）：{exc}") from None
 
+    inspection = None
+    raw_inspect = params.get("inspect")
+    if raw_inspect:
+        inspection = run_snapshot_inspection(jpg, target, raw_inspect, params)
+
     want_open = bool(params.get("open_file", True)) and not is_sim
     opened = False
     if want_open:
@@ -1288,10 +1296,95 @@ def capture_camera_snapshot(
     message += "）"
     message += "，已自动打开图片" if opened else "，可在上述路径查看"
     log_comm("EVT", message)
-    return {
+    result = {
         "ok": True, "path": str(target), "dir": str(target.parent), "filename": target.name,
         "bytes": len(jpg), "width": width, "height": height, "frames_seen": frames_seen,
         "host": host, "port": port, "opened": opened, "message": message,
+    }
+    if inspection is not None:
+        result["inspection"] = inspection
+    return result
+
+
+def run_snapshot_inspection(jpg: bytes, target: Path, profile: Any, params: dict[str, Any]) -> dict[str, Any]:
+    """对已保存的摄像头 JPEG 跑算法建议：只作参考依据，任何算法异常都降级成提示，绝不影响抓图与流程。"""
+    try:
+        from .camera_inspect import build_advice, inspect_image
+
+        ir = inspect_image(
+            jpg, profile, overrides=params.get("inspect_overrides"),
+            annotate=bool(params.get("inspect_annotate", True)),
+        )
+        advice = build_advice(ir)
+        if ir.get("annotated_jpeg"):
+            ann_target = target.with_name(f"{target.stem}_annotated.jpg")
+            try:
+                ann_tmp = ann_target.with_name(ann_target.name + ".tmp")
+                ann_tmp.write_bytes(ir["annotated_jpeg"])
+                os.replace(ann_tmp, ann_target)
+                advice["annotated_path"] = str(ann_target)
+            except OSError:
+                pass
+        return advice
+    except Exception as exc:  # noqa: BLE001 - 建议功能异常不能影响抓图保存和原人工判定流程
+        log_exception()
+        return {
+            "pass": False, "suggest": 0, "judge": 0, "verdict": "ERROR", "verdict_label": "算法分析未完成",
+            "summary": f"算法判定依据计算失败（不影响流程）：{str(exc)[:120]}",
+            "checks": [], "note": "算法建议仅供参考，请结合实时画面人工判定",
+        }
+
+
+def run_camera_inspect(params: dict[str, Any], *, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``camera_inspect`` 协议操作：读已有图片或现场抓一帧保存后跑算法建议，返回顶层可直接断言的结构。"""
+    profile = params.get("profile") or params.get("inspect")
+    if not profile:
+        raise ProtocolError("camera_inspect 缺少 profile 参数（profile 名称或内联 JSON 对象）")
+    image_path = str(params.get("image_path") or "").strip()
+    overrides = params.get("overrides") if isinstance(params.get("overrides"), dict) else params.get("inspect_overrides")
+    if image_path:
+        path = Path(image_path)
+        if path.suffix.lower() not in {".jpg", ".jpeg", ".png"} or not path.is_file():
+            raise ProtocolError(f"camera_inspect 指定的图片不存在或不是 jpg/png：{image_path}")
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise ProtocolError(f"读取待检测图片失败（{image_path}）：{exc}") from None
+        from .camera_inspect import build_advice, inspect_image, public_result
+
+        try:
+            ir = inspect_image(raw, profile, overrides=overrides, annotate=bool(params.get("annotate", True)))
+        except ValueError as exc:
+            raise ProtocolError(f"摄像头图像算法检测配置或图片错误：{exc}") from None
+        ann_path = ""
+        if ir.get("annotated_jpeg"):
+            ann_target = path.with_name(f"{path.stem}_annotated.jpg")
+            try:
+                ann_target.write_bytes(ir["annotated_jpeg"])
+                ann_path = str(ann_target)
+            except OSError:
+                pass
+        clean = public_result(ir)
+        advice = build_advice(ir)
+        clean["inspection"] = advice
+        clean["annotated_path"] = ann_path
+        clean["message"] = f"{advice['summary']}（图片：{path}）"
+        return clean
+    snap_params = dict(params)
+    snap_params["inspect"] = profile
+    if overrides:
+        snap_params["inspect_overrides"] = overrides
+    snap_params["inspect_annotate"] = bool(params.get("annotate", True))
+    snap = capture_camera_snapshot(snap_params, config=config)
+    advice = snap.get("inspection") or {}
+    return {
+        **advice,
+        "ok": bool(snap.get("ok", True)),
+        "path": snap.get("path"), "filename": snap.get("filename"), "bytes": snap.get("bytes"),
+        "width": snap.get("width"), "height": snap.get("height"), "host": snap.get("host"), "port": snap.get("port"),
+        "inspection": advice,
+        "annotated_path": advice.get("annotated_path", ""),
+        "message": f"{advice.get('summary', '')}（图片：{snap.get('path')}）",
     }
 
 
@@ -3368,6 +3461,8 @@ class CarveraProtocol(BaseProtocol):
             return self._ble_scan(params)  # 纯电脑侧蓝牙扫描，不依赖串口/USB 已连上（重启期间也能扫）
         if operation == "camera_snapshot":
             return self._camera_snapshot(params)  # 纯电脑侧走 WiFi 摄像头流抓图保存，不占用串口/指令通道
+        if operation == "camera_inspect":
+            return run_camera_inspect(params, config=self.config)  # 纯电脑侧图像算法检测（建议或独立断言用）
         if operation == "host_wifi_connect":
             return self._host_wifi_connect(params)  # 纯电脑侧连机器热点（写 profile + netsh），不依赖设备链路
         self.connect()

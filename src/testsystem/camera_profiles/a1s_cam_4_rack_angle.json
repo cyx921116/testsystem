@@ -1,0 +1,50 @@
+{
+  "name": "a1s_cam_4_rack_angle",
+  "version": 1,
+  "label": "4/6 刀架倾角与清晰度参考",
+  "unit": "ratio",
+  "description": "ROI 长直线主导方向相对 reference_angle（默认 0°，标定工具按好机实测写入基准角）的偏差 < 30°，并核 ROI 清晰度。",
+  "checks": [
+    {
+      "name": "rack_tilt",
+      "label": "刀架倾角(<30°)",
+      "type": "tilt_angle",
+      "roi": [
+        0.18,
+        0.12,
+        0.64,
+        0.76
+      ],
+      "params": {
+        "reference_angle": 0,
+        "search_half_range": 60,
+        "min_line_len": 30
+      },
+      "conditions": [
+        {
+          "metric": "angle_diff",
+          "operator": "lt",
+          "expected": 30
+        }
+      ]
+    },
+    {
+      "name": "rack_sharpness",
+      "label": "刀架区域清晰度",
+      "type": "sharpness",
+      "roi": [
+        0.18,
+        0.12,
+        0.64,
+        0.76
+      ],
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 40
+        }
+      ]
+    }
+  ]
+}

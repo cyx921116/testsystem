@@ -19,7 +19,11 @@ _MAX_HEADER_BYTES = 16 * 1024
 
 
 class CameraWsError(RuntimeError):
-    """摄像头 WebSocket 连接、握手或取帧失败。"""
+    """摄像头 WebSocket 连接、握手或取帧失败；stage 区分 connect（TCP 未连上）与 stream（握手/取流阶段）。"""
+
+    def __init__(self, message: str, *, stage: str = "stream") -> None:
+        super().__init__(message)
+        self.stage = stage
 
 
 def _remaining(deadline: float) -> float:
@@ -189,7 +193,15 @@ def fetch_camera_jpeg(
 
     sock: socket.socket | None = None
     try:
-        sock = socket.create_connection((host, port), timeout=min(10.0, _remaining(deadline)))
+        sock = socket.create_connection((host, port), timeout=min(3.0, _remaining(deadline)))
+    except socket.timeout as exc:
+        raise CameraWsError(
+            f"连接或读取摄像头 WebSocket 超时（{host}:{port}）：请确认已连接机器 WiFi 热点且摄像头未被其它页面占用",
+            stage="connect",
+        ) from exc
+    except OSError as exc:
+        raise CameraWsError(f"无法连接摄像头 WebSocket（{host}:{port}）：{exc}", stage="connect") from exc
+    try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         buf: bytearray = bytearray()
         _handshake(sock, host, port, path, deadline, buf)
@@ -235,9 +247,12 @@ def fetch_camera_jpeg(
     except CameraWsError:
         raise
     except socket.timeout as exc:
-        raise CameraWsError(f"连接或读取摄像头 WebSocket 超时（{host}:{port}）：请确认已连接机器 WiFi 热点且摄像头未被其它页面占用") from exc
+        raise CameraWsError(
+            f"连接或读取摄像头 WebSocket 超时（{host}:{port}）：请确认已连接机器 WiFi 热点且摄像头未被其它页面占用",
+            stage="stream",
+        ) from exc
     except OSError as exc:
-        raise CameraWsError(f"无法连接摄像头 WebSocket（{host}:{port}）：{exc}") from exc
+        raise CameraWsError(f"摄像头 WebSocket 通讯中断（{host}:{port}）：{exc}", stage="stream") from exc
     finally:
         if sock is not None:
             try:

@@ -278,11 +278,42 @@ export interface RunInteraction {
   /** camera_view 且 mode=device：设备 IP 与摄像头流端口（ws://host:port/ws_video） */
   host?: string;
   port?: number;
+  /** camera_view 配了 inspect 时：算法 profile 名称或内联对象，实时画面弹窗据此调 /api/camera-inspect-frame 算参考建议 */
+  inspect?: string | Record<string, unknown>;
   /** 人工确认 / 输入 / 重测询问弹窗期间：Carvera 设备诊断状态快照（等待时定时刷新，供人工判断状态） */
   diagnostics?: DiagnosticSnapshot | null;
   /** 测试项编辑时勾选的诊断参数 key 列表；未勾选时不带该字段且不下发 diagnostics（弹窗不显示诊断区） */
   diagnostics_params?: string[];
   created_at: string;
+}
+
+/** 实时画面弹窗下方展示的算法判定建议与逐项依据（仅供参考，不改变原流程判定） */
+export interface CameraAdviceCheck {
+  name: string;
+  label: string;
+  pass: boolean;
+  skipped?: boolean;
+  value?: number | null;
+  expected_text?: string;
+  text: string;
+  brief?: string;
+}
+
+export interface CameraAdviceResult {
+  pass: boolean;
+  suggest: number;
+  judge: number;
+  verdict: string;
+  verdict_label: string;
+  summary: string;
+  profile?: string;
+  profile_hash?: string;
+  passed_count: number;
+  total_count: number;
+  checks: CameraAdviceCheck[];
+  note?: string;
+  width?: number;
+  height?: number;
 }
 
 export interface ScanResult {

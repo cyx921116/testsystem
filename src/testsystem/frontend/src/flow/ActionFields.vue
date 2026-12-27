@@ -748,6 +748,11 @@ function openPicker(spec: CarveraParamSpec) {
       <small class="pilot-field-hint">摄像头画面走设备的 WiFi 通道（ws://IP:82/ws_video），与本测试项的串口/仿真通讯互不影响。通讯项是内置仿真或取不到 IP 时，弹窗显示占位画面/提示，不会卡住流程。</small>
     </label>
     <label class="pilot-field">
+      <span>算法判定建议 profile（可选，仅供参考）</span>
+      <input :value="String(action.inspect ?? '')" placeholder="留空不显示算法建议；如 a1s_cam_1_clear ~ a1s_cam_6_chart" spellcheck="false" autocomplete="off" @input="update({ inspect: inputValue($event) })">
+      <small class="pilot-field-hint">填了 profile 名后，实时画面弹窗下方会周期性用当前已拉到的帧计算算法建议与各项依据供员工参考；原确认与后续 是/否 人工判定流程完全不变，确认后保存的第 6 张等照片照常上传 Hub。</small>
+    </label>
+    <label class="pilot-field">
       <span>超时 ms（可选）</span>
       <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
       <small class="pilot-field-hint">配置后员工超时未确认，本测试项按失败处理；等待时间不计入测试项自身的超时限制。</small>

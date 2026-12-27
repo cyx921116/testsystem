@@ -21,14 +21,25 @@ let reconnectTimer = 0;
 let attempts = 0;
 /** 主动关闭（换地址/卸载）时置位：onclose 不再走重连 */
 let closing = false;
+let lastBlob: Blob | null = null;
+let frameSeq = 0;
+const frameTimes: number[] = [];
+
+function getLiveInfo() {
+  const now = performance.now();
+  while (frameTimes.length && now - frameTimes[0] > 3000) frameTimes.shift();
+  const fps = frameTimes.length >= 2 ? (frameTimes.length - 1) * 1000 / Math.max(1, frameTimes[frameTimes.length - 1] - frameTimes[0]) : 0;
+  return { blob: lastBlob, seq: frameSeq, fps: Math.round(fps * 10) / 10 };
+}
 
 function closeSocket() {
   if (ws) {
-    closing = true;
-    ws.onclose = null;
-    ws.close();
+    const current = ws;
     ws = null;
-    closing = false;
+    current.onopen = null;
+    current.onmessage = null;
+    current.onclose = null;
+    current.close();
   }
   if (reconnectTimer) {
     window.clearTimeout(reconnectTimer);
@@ -36,8 +47,22 @@ function closeSocket() {
   }
 }
 
+function stopStream() {
+  closing = true;
+  closeSocket();
+  if (frameUrl.value) {
+    URL.revokeObjectURL(frameUrl.value);
+    frameUrl.value = "";
+  }
+  state.value = "idle";
+  stateText.value = "";
+}
+
+defineExpose({ stopStream, getLiveInfo });
+
 function connect() {
   closeSocket();
+  closing = false;
   const host = props.host.trim();
   if (!host) {
     state.value = "idle";
@@ -54,10 +79,14 @@ function connect() {
   }
   ws.onopen = () => {
     // 设备要求先发 start_stream 才开始推流；文本帧回包（若有）在 onmessage 里忽略
-    ws?.send("start_stream");
+    if (closing || !ws) return;
+    ws.send("start_stream");
   };
   ws.onmessage = (event: MessageEvent) => {
-    if (!(event.data instanceof Blob)) return;
+    if (closing || !(event.data instanceof Blob)) return;
+    lastBlob = event.data;
+    frameSeq += 1;
+    frameTimes.push(performance.now());
     if (frameUrl.value) URL.revokeObjectURL(frameUrl.value);
     frameUrl.value = URL.createObjectURL(event.data);
     attempts = 0;
@@ -90,6 +119,7 @@ watch(() => props.host, () => {
 }, { immediate: true });
 
 onUnmounted(() => {
+  closing = true;
   closeSocket();
   if (frameUrl.value) URL.revokeObjectURL(frameUrl.value);
 });

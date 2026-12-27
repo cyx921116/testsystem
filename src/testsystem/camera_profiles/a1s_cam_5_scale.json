@@ -1,0 +1,56 @@
+{
+  "name": "a1s_cam_5_scale",
+  "version": 1,
+  "label": "5/6 前端标尺清晰度参考",
+  "unit": "ratio",
+  "description": "标尺区域局部清晰度与灰度对比度参考初值（局部 ROI 而非全图，防止背景清晰掩盖标尺虚焦）；标定工具可绑定十字锚点自动跟随位置。",
+  "checks": [
+    {
+      "name": "scale_sharpness",
+      "label": "标尺清晰度与对比",
+      "type": "sharpness",
+      "roi": [
+        0.22,
+        0.2,
+        0.56,
+        0.6
+      ],
+      "params": {
+        "method": "laplacian"
+      },
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 90
+        },
+        {
+          "metric": "contrast",
+          "operator": "gte",
+          "expected": 20
+        }
+      ]
+    },
+    {
+      "name": "scale_contrast",
+      "label": "刻度明暗对比",
+      "type": "bar_contrast",
+      "roi": [
+        0.22,
+        0.2,
+        0.56,
+        0.6
+      ],
+      "params": {
+        "orientation": "vertical"
+      },
+      "conditions": [
+        {
+          "metric": "delta",
+          "operator": "gte",
+          "expected": 30
+        }
+      ]
+    }
+  ]
+}

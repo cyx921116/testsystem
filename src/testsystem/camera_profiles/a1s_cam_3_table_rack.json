@@ -1,0 +1,89 @@
+{
+  "name": "a1s_cam_3_table_rack",
+  "version": 1,
+  "label": "3/6 台面与刀架视野参考",
+  "unit": "ratio",
+  "description": "左/中/右三块视野纹理与亮度参考初值（无模板初版，排除只拍到局部/大片遮挡/黑屏）；标定工具可升级为刀架模板定位 + margin_min 边缘余量精确判据。",
+  "checks": [
+    {
+      "name": "view_left",
+      "label": "左侧视野纹理",
+      "type": "sharpness",
+      "roi": [
+        0.04,
+        0.2,
+        0.28,
+        0.6
+      ],
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 45
+        }
+      ]
+    },
+    {
+      "name": "view_center",
+      "label": "中央视野纹理",
+      "type": "sharpness",
+      "roi": [
+        0.36,
+        0.2,
+        0.28,
+        0.6
+      ],
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 45
+        }
+      ]
+    },
+    {
+      "name": "view_right",
+      "label": "右侧视野纹理",
+      "type": "sharpness",
+      "roi": [
+        0.68,
+        0.2,
+        0.28,
+        0.6
+      ],
+      "conditions": [
+        {
+          "metric": "value",
+          "operator": "gte",
+          "expected": 45
+        }
+      ]
+    },
+    {
+      "name": "exposure_main",
+      "label": "整体曝光",
+      "type": "exposure",
+      "roi": [
+        0.05,
+        0.05,
+        0.9,
+        0.9
+      ],
+      "conditions": [
+        {
+          "metric": "mean",
+          "operator": "between",
+          "expected": [
+            30,
+            225
+          ]
+        },
+        {
+          "metric": "p95",
+          "operator": "gte",
+          "expected": 50
+        }
+      ]
+    }
+  ]
+}
