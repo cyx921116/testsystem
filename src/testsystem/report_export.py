@@ -78,6 +78,8 @@ def _print_lines(item: dict[str, Any]) -> str:
     lines = []
     attempts = int(item.get("attempts") or 0)
     for entry in item.get("prints") or []:
+        if entry.get("label") == "__item_chart__":
+            continue  # 通用曲线 JSON 供前端图标弹窗展示，文本报告只导出可读打印
         line = f"{entry.get('label')} = {entry.get('value')}"
         if attempts > 1 and entry.get("attempt"):
             line += f"（第 {entry.get('attempt')} 次）"

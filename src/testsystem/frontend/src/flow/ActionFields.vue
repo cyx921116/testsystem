@@ -4,8 +4,8 @@
  * 通讯类动作（发送并等待响应 / 仅发送 / 等待接收）可单独设置数据转换：下发格式、响应解析、CAN ID，
  * 不设置时沿用测试项所选通讯项的配置。
  */
-import { computed } from "vue";
-import { carveraOperations, carveraParamSpecs, codecProtocols, receiveModeLabels, sendModeLabels } from "../lib/constants";
+import { computed, onMounted } from "vue";
+import { carveraOperations, carveraParamSpecs, codecProtocols, receiveModeLabels, sad350Operations, sendModeLabels } from "../lib/constants";
 import type { CarveraParamSpec } from "../lib/constants";
 import { backendLabels } from "../lib/flashBackends";
 import { resolveInputMode } from "../lib/inputMode";
@@ -16,6 +16,8 @@ import { data } from "../stores/data";
 import { hubMode } from "../stores/hubMode";
 import DecimalListInput from "./DecimalListInput.vue";
 import AssertionFields from "./AssertionFields.vue";
+import ForeachActionsEditor from "./ForeachActionsEditor.vue";
+import { commItems, loadCommItems } from "../stores/commItems";
 import CodecFields from "./CodecFields.vue";
 import FrameFieldsEditor from "./FrameFieldsEditor.vue";
 import JsonField from "./JsonField.vue";
@@ -28,8 +30,74 @@ import { actionLabels } from "./types";
 
 /** 动作参数编辑表单：按动作类型渲染对应字段；Modbus/J-Link/Carvera 的 execute 提供结构化参数。
  *  simple=true（简易模式）隐藏下发/响应解析格式等高级字段；若动作本身已配置高级转换则照常显示，避免设置被隐藏。 */
-const props = defineProps<{ action: Action; protocol?: string; comm?: string; simple?: boolean }>();
+const props = defineProps<{ action: Action; protocol?: string; comm?: string; simple?: boolean; sub?: boolean }>();
 const emit = defineEmits<{ change: [action: Action] }>();
+
+onMounted(() => {
+  if (!commItems.loaded && !commItems.items.length) loadCommItems().catch(() => undefined);
+});
+
+/** 动作自带 comm 覆盖时，按该通讯项的协议类型渲染参数表单（如 carvera 测试项里调 sad350 光栅操作）。 */
+const effectiveProtocol = computed(() => {
+  const overrideComm = String(props.action.comm || "").trim();
+  if (overrideComm) {
+    const found = commItems.items.find((item) => item.name === overrideComm);
+    if (found?.protocol) return found.protocol;
+  }
+  return props.protocol || "";
+});
+/** 模板内 bare `protocol` 统一取有效协议（动作级 comm 覆盖优先）。 */
+const protocol = effectiveProtocol;
+
+const availableActionLabels = computed<Record<string, string>>(() => {
+  if (!props.sub) return actionLabels;
+  const out: Record<string, string> = {};
+  for (const [key, label] of Object.entries(actionLabels)) if (key !== "foreach") out[key] = label;
+  return out;
+});
+
+const foreachActions = computed<Action[]>(() => Array.isArray(props.action.actions) ? (props.action.actions as Action[]) : []);
+
+function setActionComm(event: Event) {
+  const value = (event.target as HTMLSelectElement).value;
+  update({ comm: value || undefined });
+}
+
+function setVarValue(event: Event) {
+  const raw = (event.target as HTMLInputElement).value;
+  const text = raw.trim();
+  if ((text.startsWith("[") && text.endsWith("]")) || (text.startsWith("{") && text.endsWith("}"))) {
+    try {
+      update({ value: JSON.parse(text) });
+      return;
+    } catch {
+      update({ value: raw });
+      return;
+    }
+  }
+  update({ value: decimalOrText(raw) });
+}
+
+function toggleJogAxis(axis: string, checked: boolean) {
+  const cur = Array.isArray(props.action.axes) ? props.action.axes.map(String) : ["X", "Y", "Z"];
+  const next = checked ? (cur.includes(axis) ? cur : [...cur, axis]) : cur.filter((a) => a !== axis);
+  update({ axes: next.length ? next : undefined });
+}
+
+function setForeachItems(event: Event) {
+  const raw = (event.target as HTMLInputElement).value;
+  const text = raw.trim();
+  if (text.includes("${")) {
+    update({ items: raw });
+    return;
+  }
+  const parts = text.split(/[,，]/).map((p) => p.trim()).filter(Boolean);
+  if (parts.length && parts.every((p) => /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(p))) {
+    update({ items: parts.map(Number) });
+  } else {
+    update({ items: text ? parts : [] });
+  }
+}
 
 /** 变量下拉插入的文本：直接拼在字段现有内容后面（字段一般是空或 `${x}` 之类的小片段）。 */
 function tokenValue(current: unknown, token: string): string {
@@ -52,7 +120,7 @@ const assertion = computed(() => props.action as unknown as Assertion);
 // ---------- 通讯动作的数据转换（下发格式 / 响应解析 / CAN ID） ----------
 
 /** 当前协议是否使用通用编解码：是，动作里才能单独设置数据转换。 */
-const codecCapable = computed(() => codecProtocols.has(props.protocol || ""));
+const codecCapable = computed(() => codecProtocols.has(effectiveProtocol.value));
 const sendMode = computed(() => String(props.action.send_mode || "config"));
 const receiveMode = computed(() => String(props.action.receive_mode || "config"));
 /** 动作里保存的覆盖项：键名与通讯配置页的字段一致（send_type、receive_scale…），两个方向共用一个对象。 */
@@ -232,7 +300,15 @@ function updateSerialPort(event: Event) {
 }
 
 function updateParam(key: string, value: unknown) {
-  update({ params: { ...defaultExecuteParams(operation.value, props.protocol), ...params.value, [key]: value } });
+  update({ params: { ...defaultExecuteParams(operation.value, effectiveProtocol.value), ...params.value, [key]: value } });
+}
+
+/** 光栅尺操作参数：留空即删除该键，运行时使用通讯项配置（中文参数键与后端 sad350.py 一致）。 */
+function setSad350Param(key: string, value: unknown) {
+  const next: Record<string, unknown> = { ...(params.value || {}) };
+  if (value === "" || value === undefined) delete next[key];
+  else next[key] = value;
+  update({ params: next });
 }
 
 /** Carvera execute 兜底参数键：凡 action.params 里存在但预设表单未列出的键，一律照常显示可编辑，绝不隐藏。 */
@@ -243,12 +319,12 @@ const extraCarveraParamKeys = computed<string[]>(() => {
 });
 
 function onTypeChange(event: Event) {
-  emit("change", createAction((event.target as HTMLSelectElement).value, props.protocol));
+  emit("change", createAction((event.target as HTMLSelectElement).value, effectiveProtocol.value));
 }
 
 function onOperationChange(event: Event) {
   const nextOp = (event.target as HTMLSelectElement).value;
-  update({ operation: nextOp, params: defaultExecuteParams(nextOp, props.protocol) });
+  update({ operation: nextOp, params: defaultExecuteParams(nextOp, effectiveProtocol.value) });
 }
 
 function inputValue(event: Event): string {
@@ -338,7 +414,16 @@ const jlinkOperations: Record<string, string> = {
   go: "运行",
 };
 const operationOptions = computed<Record<string, string>>(() =>
-  props.protocol === "modbus" ? modbusOperations : props.protocol === "jlink" ? jlinkOperations : carveraOperations);
+  effectiveProtocol.value === "modbus" ? { ...modbusOperations, ...sad350Operations }
+    : effectiveProtocol.value === "jlink" ? jlinkOperations : carveraOperations);
+/** 当前选中的是不是光栅尺 SAD350 中文操作（挂在 Modbus 协议下，参数与 Modbus 寄存器操作不同）。 */
+const sad350Operation = computed(() => {
+  const op = operation.value;
+  return Object.prototype.hasOwnProperty.call(sad350Operations, op) ? op : "";
+});
+/** 光栅尺单值读取操作：可选“数值格式”（跟随通讯配置 / 小数显示 / 原始整数）。 */
+const sad350SingleRead = computed(() =>
+  ["读取X轴坐标", "读取Y轴坐标", "读取Z轴坐标", "读取U轴坐标", "读取W轴坐标"].includes(operation.value));
 
 /** 「浏览…」：打开工作站文件弹窗选择本地路径回填；选本地文件而设备路径为空时自动带出 /sd/gcodes/<文件名>。 */
 function openPicker(spec: CarveraParamSpec) {
@@ -363,8 +448,17 @@ function openPicker(spec: CarveraParamSpec) {
   <label class="pilot-field">
     <span>动作类型</span>
     <select :value="action.type" @change="onTypeChange">
-      <option v-for="(label, key) in actionLabels" :key="key" :value="key">{{ label }}</option>
+      <option v-for="(label, key) in availableActionLabels" :key="key" :value="key">{{ label }}</option>
     </select>
+  </label>
+
+  <label v-if="['execute', 'request', 'send', 'receive', 'read_signals'].includes(action.type)" class="pilot-field">
+    <span>通讯项覆盖（可选，用于同一测试项内调用其他协议设备）</span>
+    <select :value="String(action.comm ?? '')" @change="setActionComm">
+      <option value="">跟随测试项默认通讯项</option>
+      <option v-for="item in commItems.items" :key="item.name" :value="item.name">{{ item.label || item.name }}（{{ item.name }} · {{ item.protocol_label || item.protocol }}）</option>
+    </select>
+    <small class="pilot-field-hint">例如测试项默认 Carvera 走位，本动作选「光栅尺通讯 sad350」即可在同一测试项里直接读光栅尺。</small>
   </label>
 
   <template v-if="['request', 'send'].includes(action.type)">
@@ -455,6 +549,45 @@ function openPicker(spec: CarveraParamSpec) {
           <option value="0">0 · 断开</option><option value="1">1 · 闭合</option>
         </select>
       </label>
+      <template v-if="sad350Operation">
+        <p class="pilot-field-hint">
+          光栅尺 SAD350 操作使用所选通讯项（如“光栅尺通讯”）的串口、波特率、设备 ID 与稳定性配置；结果均为十进制数。坐标默认按状态字小数位换算成小数（如 12.34），原始整数在“X轴原始值”里。
+        </p>
+        <label class="pilot-field">
+          <span>稳定次数</span>
+          <input type="number" step="1" min="1" :value="String(params['稳定次数'] ?? '')" placeholder="留空用通讯配置（默认 3）" @input="setSad350Param('稳定次数', numberOrEmpty($event))">
+        </label>
+        <label class="pilot-field">
+          <span>超时毫秒</span>
+          <input type="number" step="1" min="1" :value="String(params['超时毫秒'] ?? '')" placeholder="留空用通讯配置（默认 1500）" @input="setSad350Param('超时毫秒', numberOrEmpty($event))">
+        </label>
+        <label class="pilot-field">
+          <span>重试次数</span>
+          <input type="number" step="1" min="0" :value="String(params['重试次数'] ?? '')" placeholder="留空用通讯配置（默认 2）" @input="setSad350Param('重试次数', numberOrEmpty($event))">
+        </label>
+        <label v-if="sad350SingleRead" class="pilot-field">
+          <span>数值格式</span>
+          <select
+            :value="['decimal', 'raw'].includes(String(params['数值格式'])) ? String(params['数值格式']) : ''"
+            @change="setSad350Param('数值格式', selectValue($event))"
+          >
+            <option value="">跟随通讯配置</option>
+            <option value="decimal">小数显示（按状态字小数位，float）</option>
+            <option value="raw">原始整数</option>
+          </select>
+        </label>
+        <label v-if="sad350Operation.startsWith('清零')" class="pilot-field">
+          <span>清零回读校验</span>
+          <select
+            :value="params['回读校验'] === true ? '1' : params['回读校验'] === false ? '0' : ''"
+            @change="setSad350Param('回读校验', selectValue($event) === '' ? '' : selectValue($event) === '1')"
+          >
+            <option value="">跟随通讯配置</option>
+            <option value="1">是（回读坐标为 0 才算成功）</option>
+            <option value="0">否（只发送清零命令）</option>
+          </select>
+        </label>
+      </template>
     </template>
 
     <template v-if="protocol === 'jlink'">
@@ -511,7 +644,8 @@ function openPicker(spec: CarveraParamSpec) {
       </template>
       <label v-for="key in extraCarveraParamKeys" :key="`extra-${key}`" class="pilot-field">
         <span>{{ key }}（参数）</span>
-        <select v-if="typeof params[key] === 'boolean'" :value="params[key] ? '1' : '0'" @change="updateParam(key, inputValue($event) === '1')">
+        <JsonField v-if="params[key] !== null && typeof params[key] === 'object'" :value="params[key]" @change="(value) => updateParam(key, value)" />
+        <select v-else-if="typeof params[key] === 'boolean'" :value="params[key] ? '1' : '0'" @change="updateParam(key, inputValue($event) === '1')">
           <option value="1">是</option><option value="0">否</option>
         </select>
         <input v-else-if="typeof params[key] === 'number'" type="number" step="any" :value="String(params[key])" @input="updateParam(key, numberOrEmpty($event))">
@@ -548,12 +682,72 @@ function openPicker(spec: CarveraParamSpec) {
   <template v-if="action.type === 'set'">
     <label class="pilot-field"><span>变量名</span><input :value="String(action.variable ?? '')" @input="update({ variable: inputValue($event) })"></label>
     <label class="pilot-field">
-      <span>十进制数值 / 文本 / 变量</span>
+      <span>数值 / 文本 / JSON数组（如 [0,50,100]）/ ${变量}</span>
       <span class="pilot-token-wrap">
-        <input :value="String(action.value ?? '')" @input="update({ value: decimalOrText(inputValue($event)) })">
+        <input :value="Array.isArray(action.value) ? JSON.stringify(action.value) : String(action.value ?? '')" @input="setVarValue">
         <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ value: token })" />
       </span>
+      <small class="pilot-field-hint">配位置序列时直接写 [0,50,100] 数组；foreach 循环里引用其中的第 i 个用 ${变量名.i}（如 ${pos_list.1}）。</small>
     </label>
+    <label class="pilot-checkbox">
+      <input type="checkbox" :checked="action.append === true" @change="update({ append: ($event.target as HTMLInputElement).checked ? true : undefined })">
+      <span>追加到数组末尾（append，循环收集测量数据用）</span>
+    </label>
+  </template>
+
+  <template v-if="action.type === 'foreach'">
+    <div class="pilot-field-grid">
+      <label class="pilot-field">
+        <span>循环变量名</span>
+        <input :value="String(action.variable ?? 'item')" placeholder="item" @input="update({ variable: inputValue($event) })">
+      </label>
+      <label class="pilot-field">
+        <span>下标变量名（可选）</span>
+        <input :value="String(action.index_var ?? '')" placeholder="如 idx（从 0 开始）" @input="update({ index_var: inputValue($event) || undefined })">
+      </label>
+    </div>
+    <label class="pilot-field">
+      <span>遍历的点位列表（逗号分隔位置，或 ${数组变量}）</span>
+      <input
+        :value="Array.isArray(action.items) ? action.items.join(', ') : String(action.items ?? '')"
+        placeholder="0, 50, 100, 150 或 ${pos_list}"
+        @input="setForeachItems"
+      >
+      <small class="pilot-field-hint">循环体内用 ${循环变量名}（如 ${pos}）取当前位置值；循环变量改这里不影响点位内容。</small>
+    </label>
+    <label class="pilot-field">
+      <span>循环体动作（按点位逐个执行）</span>
+      <ForeachActionsEditor
+        :actions="foreachActions"
+        :protocol="protocol"
+        :comm="comm"
+        :simple="simple"
+        @change="(actions) => update({ actions })"
+      />
+    </label>
+  </template>
+
+  <template v-if="action.type === 'manual_jog'">
+    <label class="pilot-field">
+      <span>弹窗提示文字</span>
+      <input :value="String(action.message ?? '')" placeholder="请手动点动调整工装/光栅位置，完成后点继续" @input="update({ message: inputValue($event) })">
+    </label>
+    <label class="pilot-field">
+      <span>详细说明（折叠显示，可选）</span>
+      <input :value="String(action.detail ?? '')" placeholder="给员工看的补充说明（可选）" @input="update({ detail: inputValue($event) || undefined })">
+    </label>
+    <div class="pilot-field-grid">
+      <div class="pilot-field">
+        <span>允许点动的轴</span>
+        <span class="pilot-field-hint" style="display:flex;flex-wrap:wrap;gap:10px;padding-top:4px">
+          <label v-for="ax in ['X','Y','Z','A']" :key="ax" style="display:inline-flex;align-items:center;gap:3px;color:var(--text)">
+            <input type="checkbox" :checked="(Array.isArray(action.axes) ? action.axes : ['X','Y','Z']).includes(ax)" @change="toggleJogAxis(ax, ($event.target as HTMLInputElement).checked)"> {{ ax }}
+          </label>
+        </span>
+      </div>
+      <label class="pilot-field"><span>默认点动步距 mm（0.01~50）</span><input type="number" step="any" :value="String(action.step ?? 1)" @input="update({ step: numberOrEmpty($event) })"></label>
+      <label class="pilot-field"><span>默认点动进给 mm/min</span><input type="number" :value="String(action.feed ?? 600)" @input="update({ feed: numberOrEmpty($event) })"></label>
+    </div>
   </template>
 
   <template v-if="action.type === 'calc'">

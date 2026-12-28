@@ -18,7 +18,7 @@ from typing import Any, Iterator
 from . import config
 from .compiler import DEFAULT_SCRIPT, compile_script
 from .flasher import DEFAULT_FIRMWARE_COMPONENTS
-from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
+from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS, PRESET_COMM_ITEMS
 from .utils import json_dumps, new_id, utc_now
 
 
@@ -997,6 +997,17 @@ class Database:
                         "UPDATE protocol_configs SET config_json = ? WHERE name = ?",
                         (json_dumps(merged), name),
                     )
+            # 预置通讯项（如 Modbus 协议下的“光栅尺通讯”）：缺失时补建；已有配置保留，空显示名补默认名
+            for name, preset in PRESET_COMM_ITEMS.items():
+                connection.execute(
+                    "INSERT OR IGNORE INTO protocol_configs(name, config_json, updated_at, label, protocol) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (name, json_dumps(preset["config"]), now, preset["label"], preset["protocol"]),
+                )
+                connection.execute(
+                    "UPDATE protocol_configs SET label = ? WHERE name = ? AND (label IS NULL OR label = '')",
+                    (preset["label"], name),
+                )
             # 自定义通讯项：按各自的协议类型与默认值合并（新增字段同样自动获得默认值）
             for row in connection.execute(
                 f"SELECT name, protocol, config_json FROM protocol_configs WHERE name NOT IN ({','.join('?' * len(builtin_names))})",

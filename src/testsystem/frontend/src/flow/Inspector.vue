@@ -9,6 +9,7 @@ import ActionFields from "./ActionFields.vue";
 import AssertionFields from "./AssertionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
 import DiagnosticParamsPicker from "./DiagnosticParamsPicker.vue";
+import ChartsConfigEditor from "./ChartsConfigEditor.vue";
 import JsonField from "./JsonField.vue";
 import TypeAdder from "./TypeAdder.vue";
 import ClipboardPasteButton from "./ClipboardPasteButton.vue";
@@ -108,7 +109,7 @@ watch(() => props.path.join("."), () => {
 // 收尾清理动作：禁放交互弹窗（清理在中止/终止/重测/失败时自动执行，弹窗会卡住收尾）
 const activeCleanup = ref<number | null>(null);
 const cleanupActionLabels = Object.fromEntries(
-  Object.entries(actionLabels).filter(([key]) => !["confirm", "input", "camera_view", "flash", "ble_provision"].includes(key)),
+  Object.entries(actionLabels).filter(([key]) => !["confirm", "input", "camera_view", "manual_jog", "foreach", "flash", "ble_provision"].includes(key)),
 );
 
 function cleanupActions(node: FlowNode): Action[] {
@@ -295,6 +296,7 @@ function onProtocolChange(event: Event) {
         :value="node.diagnostic_params || []"
         @change="(diagnostic_params) => update({ diagnostic_params })"
       />
+      <ChartsConfigEditor :charts="node.charts" @change="(charts) => update({ charts })" />
       <div v-if="showTiming" class="pilot-field-grid">
         <label class="pilot-field"><span>超时 ms</span><input type="number" :value="node.timeout_ms" @input="update({ timeout_ms: Number(inputValue($event)) })"></label>
         <label class="pilot-field"><span>重试</span><input type="number" :value="node.retries" @input="update({ retries: Number(inputValue($event)) })"></label>
@@ -466,14 +468,15 @@ function onProtocolChange(event: Event) {
 /* 详情面板及其内部动作/断言/帧编辑器的公共样式。
    不 scoped：ActionFields 等子组件渲染在各自组件树里，pilot-* 前缀避免与页面样式冲突
    （原挂在画布 FlowEditor 的全局样式块里，画布移除后迁到这里）。 */
+.pilot-inspector-content { min-width: 0; max-width: 100%; box-sizing: border-box; container-type: inline-size; }
 .pilot-inspector-title { padding-bottom: 12px; margin-bottom: 13px; border-bottom: 1px solid var(--border); }
 .pilot-inspector-title > span { display: inline-block; margin-bottom: 6px; padding: 3px 7px; border-radius: 4px; color: var(--primary-strong); background: var(--primary-soft); font-size: 10px; font-weight: 700; }
 .pilot-inspector-title strong { display: block; font-size: 13.5px; }
 .pilot-inspector-title small { display: block; margin-top: 4px; color: var(--text-3); font: 10px var(--mono); overflow-wrap: anywhere; }
 .pilot-simple-note { margin: 0 0 12px; padding: 8px 10px; border: 1px dashed var(--border-strong); border-radius: 6px; color: var(--text-3); background: var(--surface-2); font-size: 10.5px; line-height: 1.6; }
-.pilot-field { display: block; margin-bottom: 10px; }
-.pilot-field > span { display: block; margin-bottom: 4px; color: var(--text-2); font-size: 11.5px; font-weight: 600; }
-.pilot-field input, .pilot-field select, .pilot-field textarea, .pilot-branch-editor input { width: 100%; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 12.5px; background: var(--surface-2); color: var(--text); outline: none; }
+.pilot-field { display: block; margin-bottom: 10px; min-width: 0; }
+.pilot-field > span { display: block; margin-bottom: 4px; color: var(--text-2); font-size: 11.5px; font-weight: 600; overflow-wrap: anywhere; }
+.pilot-field input, .pilot-field select, .pilot-field textarea, .pilot-branch-editor input { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 12.5px; background: var(--surface-2); color: var(--text); outline: none; }
 .pilot-field input:focus, .pilot-field select:focus, .pilot-field textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent); }
 .pilot-field textarea { font-family: var(--mono); font-size: 12px; line-height: 1.5; }
 .pilot-field textarea.invalid, .pilot-field input.invalid { border-color: var(--fail); background: var(--fail-soft); }
@@ -483,8 +486,9 @@ function onProtocolChange(event: Event) {
 .pilot-token-wrap > .variable-picker-trigger { position: absolute; right: 4px; top: 4px; z-index: 1; }
 .pilot-token-wrap > textarea + .variable-picker-trigger { top: 4px; }
 .pilot-field-hint { display: block; margin-top: 4px; color: var(--text-3); font-size: 10.5px; font-weight: 400; line-height: 1.5; }
-.pilot-field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-@media (max-width: 700px) { .pilot-field-grid { grid-template-columns: 1fr; } }
+.pilot-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+@media (max-width: 700px) { .pilot-field-grid { grid-template-columns: minmax(0, 1fr); } }
+@container (max-width: 280px) { .pilot-field-grid { grid-template-columns: minmax(0, 1fr); } }
 .pilot-inspector-section { padding-top: 12px; margin-top: 13px; border-top: 1px dashed var(--border); }
 .pilot-inspector-section > strong { display: block; margin-bottom: 10px; font-size: 12px; }
 .pilot-secondary-button { display: inline-block; margin: 0 5px 7px 0; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--primary-strong); background: var(--surface-2); font-size: 11.5px; }
@@ -520,11 +524,12 @@ function onProtocolChange(event: Event) {
 .pilot-action-insert:hover > .type-adder { opacity: 1; pointer-events: auto; }
 .pilot-action-insert:hover::before { background: var(--primary); opacity: 1; }
 .pilot-action-empty { padding: 6px 8px; color: var(--text-3); font-size: 11px; }
+.pilot-action-toolbar > div { flex: none; white-space: nowrap; }
 .pilot-action-toolbar button { width: 23px; height: 23px; margin-left: 3px; padding: 0; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-3); color: var(--text-2); }
 .pilot-action-toolbar button:disabled { opacity: .3; }
-.pilot-section-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.pilot-section-title { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; margin-bottom: 10px; min-width: 0; }
 .pilot-section-title strong { font-size: 12px; }
-.pilot-section-title span { color: var(--text-3); font-size: 10.5px; }
+.pilot-section-title span { color: var(--text-3); font-size: 10.5px; overflow-wrap: anywhere; }
 .pilot-nested-adder { display: flex; align-items: center; gap: 6px; margin: 7px 0; }
 .pilot-nested-adder select { flex: 1; min-width: 0; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 11.5px; background: var(--surface-2); color: var(--text); }
 .pilot-nested-adder .pilot-secondary-button { flex: 0 0 auto; margin: 0; }

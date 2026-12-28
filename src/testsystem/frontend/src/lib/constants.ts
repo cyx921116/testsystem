@@ -200,6 +200,7 @@ export const carveraOperations: Record<string, string> = {
   probe_charge_test: "无线探针充电开关测试（M841/M842 防滞环误判）",
   vcal_wait: "摄像头标定结果等待（VCalStatus 判定）",
   write_local_file: "写本地标定文本文件（x_calidata 目录）",
+  write_excel: "生成 Excel 表格块（合并单元格/增量写入 xlsx）",
   switch_transport: "切换通讯链路（WiFi）",
   config_set: "修改 Config 参数",
   config_get: "读取 Config 参数",
@@ -213,6 +214,28 @@ export const carveraOperations: Record<string, string> = {
   discover: "UDP 发现设备",
   raw: "原始指令",
   raw_frame: "原始帧直发（HEX 完整帧）",
+};
+
+/** 光栅尺 SAD350 中文设备操作（挂在 Modbus 协议类型下，通讯项“光栅尺通讯”；键与后端 SAD350_OPERATIONS 一致）。 */
+export const sad350Operations: Record<string, string> = {
+  "读取全部坐标（0x41 大端）": "读取全部坐标（0x41 大端，状态+X/Y/Z）",
+  "读取全部坐标（0x43 小端）": "读取全部坐标（0x43 小端，状态+X/Y/Z）",
+  "读取多轴坐标（0x45）": "读取多轴坐标（0x45，按设备返回轴数）",
+  "读取X轴坐标": "读取X轴坐标（十进制）",
+  "读取Y轴坐标": "读取Y轴坐标（十进制）",
+  "读取Z轴坐标": "读取Z轴坐标（十进制）",
+  "读取U轴坐标": "读取U轴坐标（十进制，0x45）",
+  "读取W轴坐标": "读取W轴坐标（十进制，0x45）",
+  "读取状态字": "读取状态字（十进制）",
+  "读取状态解码": "读取状态解码（单位/直径/各轴小数位）",
+  "读取单位": "读取单位（0=毫米，1=英寸）",
+  "读取直径标志": "读取直径标志（0=无，1=X轴直径）",
+  "读取各轴小数位": "读取各轴小数位（X/Y/Z/U/W）",
+  "清零X轴": "清零X轴（0x42 + 回读校验）",
+  "清零Y轴": "清零Y轴（0x42 + 回读校验）",
+  "清零Z轴": "清零Z轴（0x42 + 回读校验）",
+  "清零U轴": "清零U轴（0x42 + 回读校验）",
+  "清零W轴": "清零W轴（0x42 + 回读校验）",
 };
 
 /** 各 Carvera 操作的参数输入项规格：number 数字框、bool 是/否下拉、options 枚举下拉、picker 设备文件下拉、localPicker 工作站文件浏览。 */
@@ -439,6 +462,14 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   write_local_file: [
     { key: "path", label: "相对路径（存到 x_calidata 目录内，.txt）" },
     { key: "content", label: "写入的文本内容（支持 ${变量}）" },
+  ],
+  write_excel: [
+    { key: "path", label: "相对路径 .xlsx（存到数据目录 excel_tables 内，支持 ${sn}）", required: true },
+    { key: "sheet", label: "工作表名称（默认 机台号）" },
+    { key: "start_row", label: "起始行号（从 1 开始）", number: true },
+    { key: "start_col", label: "起始列号（1=A 列，4=D 列）", number: true },
+    { key: "title_row", label: "大标题所在绝对行号（可选，0 表示无）", number: true },
+    { key: "number_format", label: "浮点数显示格式（默认 0.0000）" },
   ],
   camera_snapshot: [
     { key: "host", label: "摄像头设备 IP（默认 192.168.4.1）" },

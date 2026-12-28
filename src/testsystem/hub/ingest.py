@@ -195,6 +195,40 @@ def _parse_run_images(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return decoded
 
 
+def _parse_run_attachments(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """校验并解码运行包顶层 ``attachments``（Excel 附件 .xlsx base64），在落文件前全部校验通过。"""
+    raw_list = _field_list(payload, "attachments")
+    if len(raw_list) > edge_ingest.MAX_RUN_ATTACHMENTS:
+        raise HTTPException(422, f"attachments 数量超过上限（最多 {edge_ingest.MAX_RUN_ATTACHMENTS} 个）")
+    decoded: list[dict[str, Any]] = []
+    total_bytes = 0
+    for entry in raw_list:
+        name = str(entry.get("name") or "data.xlsx").strip()[:120]
+        if not name or "/" in name or "\\" in name or Path(name).suffix.lower() not in edge_ingest.ATTACHMENT_EXTENSIONS:
+            raise HTTPException(422, f"attachments 附件文件名或格式不支持（只支持 .xlsx）：{name!r}")
+        data = entry.get("data")
+        if not isinstance(data, str) or not data:
+            raise HTTPException(422, "attachments[].data 必须是非空 base64 字符串")
+        try:
+            raw = base64.b64decode(data.encode("ascii"), validate=True)
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            raise HTTPException(422, "attachments[].data 不是有效的 base64") from None
+        if not raw or len(raw) > edge_ingest.MAX_ATTACHMENT_BYTES:
+            raise HTTPException(422, f"attachments 单个附件大小超出限制（最大 {edge_ingest.MAX_ATTACHMENT_BYTES} 字节）")
+        total_bytes += len(raw)
+        if total_bytes > edge_ingest.MAX_ATTACHMENTS_TOTAL_BYTES:
+            raise HTTPException(422, f"attachments 附件总大小超出限制（最大 {edge_ingest.MAX_ATTACHMENTS_TOTAL_BYTES} 字节）")
+        sha256 = hashlib.sha256(raw).hexdigest()
+        digest = entry.get("sha256")
+        if digest is not None and digest != "":
+            if not isinstance(digest, str) or sha256 != digest.lower():
+                raise HTTPException(422, "attachments 附件 sha256 与内容不一致")
+        decoded.append({
+            "item_id": str(entry.get("item_id") or "")[:128], "name": name, "raw": raw, "sha256": sha256,
+        })
+    return decoded
+
+
 def _field_int(value: Any, field: str, default: int = 0) -> int:
     """载荷里的整数字段：终端只发数字；发来别的类型按 422 拒收（带字段名），不让 ValueError 冒成 500。"""
     if value is None or value == "":
@@ -327,6 +361,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         report_duration_ms = _field_int(report.get("duration_ms") or run.get("duration_ms") or 0, "report.duration_ms")
         mes_attempts = _field_int(report.get("mes_attempts"), "report.mes_attempts")
         images = _parse_run_images(payload)
+        attachments = _parse_run_attachments(payload)
         _check_station(db, station, device)
 
         artifact_path = artifact_sha = ""
@@ -389,6 +424,8 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     artifact_path, artifact_sha, artifact_bytes = storage.save_report(report_no, report_json)
                     if images:
                         storage.save_report_images(artifact_path, images)
+                    if attachments:
+                        storage.save_report_attachments(artifact_path, attachments)
                 if journal is not None and journal.active:
                     try:
                         # 上报包以 run.id 为文件名，写在判重之后（同一个事务里）才不会被并发覆盖

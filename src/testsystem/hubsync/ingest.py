@@ -51,6 +51,11 @@ CAMERA_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
 MAX_RUN_IMAGES = 24
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGES_TOTAL_BYTES = 32 * 1024 * 1024
+#: 随运行包上行的报表附件（Excel 补偿数据表等）：按 SN 在 Hub 端下载追溯
+ATTACHMENT_EXTENSIONS = frozenset({".xlsx"})
+MAX_RUN_ATTACHMENTS = 8
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENTS_TOTAL_BYTES = 32 * 1024 * 1024
 #: 批次 kind → 服务器 /api/v1/ingest/ 下的路径（终端 → Hub 与 厂内 Hub → 云端 共用这一段发送代码）
 BATCH_PATHS = {
     "report.state": "report-state",
@@ -534,6 +539,90 @@ def collect_run_images(
     return images
 
 
+_ATTACH_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\r\n\"'，；<>（）()【】\[\]]+?\.xlsx", re.IGNORECASE)
+
+
+def _attachment_paths_from_value(value: Any) -> list[Path]:
+    candidates: list[str] = []
+    if isinstance(value, dict):
+        raw = value.get("path")
+        if isinstance(raw, str) and raw.lower().strip().endswith(".xlsx"):
+            candidates.append(raw.strip())
+    elif isinstance(value, str):
+        text = value.strip()
+        if text.lower().endswith(".xlsx"):
+            candidates.append(text)
+        candidates.extend(m.group(0) for m in _ATTACH_PATH_RE.finditer(text))
+    paths: list[Path] = []
+    for raw in candidates:
+        p = Path(raw)
+        if p.suffix.lower() in ATTACHMENT_EXTENSIONS and len(str(p)) < 260:
+            paths.append(p)
+    return paths
+
+
+def collect_run_attachments(
+    report_json: dict[str, Any] | None,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """收集测试项打印/实测里引用的 Excel 附件（如 write_excel 生成的 xlsx），读成 base64 附进运行包。
+
+    同一份多轴共用的 Excel 按绝对路径去重只上传一份；断网重发直接读 bundle，不依赖原路径仍存在。
+    """
+    raw_values: list[tuple[str, Any]] = []
+    report_items = report_json.get("items") if isinstance(report_json, dict) else None
+    if isinstance(report_items, list):
+        for entry in report_items:
+            if not isinstance(entry, dict):
+                continue
+            iid = str(entry.get("item_id") or "")
+            raw_values.append((iid, entry.get("actual")))
+            for pr in entry.get("prints") or []:
+                if isinstance(pr, dict):
+                    raw_values.append((iid, pr.get("value")))
+    for row in items:
+        iid = str(row.get("item_id") or "")
+        raw_values.append((iid, row.get("actual")))
+        try:
+            parsed = json.loads(row.get("prints_json") or "[]")
+        except (TypeError, ValueError):
+            parsed = []
+        for pr in parsed if isinstance(parsed, list) else []:
+            if isinstance(pr, dict):
+                raw_values.append((iid, pr.get("value")))
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for iid, value in raw_values:
+        for path in _attachment_paths_from_value(value):
+            try:
+                resolved = path.resolve()
+                key = os.path.normcase(str(resolved))
+                if key in seen:
+                    continue
+                seen.add(key)
+                if len(out) >= MAX_RUN_ATTACHMENTS:
+                    return out
+                size = resolved.stat().st_size
+                if size <= 0 or size > MAX_ATTACHMENT_BYTES or total_bytes + size > MAX_ATTACHMENTS_TOTAL_BYTES:
+                    continue
+                raw = resolved.read_bytes()
+                if not raw or len(raw) > MAX_ATTACHMENT_BYTES:
+                    continue
+                total_bytes += len(raw)
+                out.append({
+                    "item_id": iid[:128],
+                    "name": resolved.name[:120],
+                    "bytes": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "data": base64.b64encode(raw).decode("ascii"),
+                })
+            except OSError:
+                continue
+    return out
+
+
 def build_run_bundle(
     connection: sqlite3.Connection,
     run_id: str,
@@ -600,6 +689,7 @@ def build_run_bundle(
         },
         "items": item_dicts,
         "images": collect_run_images(report_json, item_dicts) if report_no else [],
+        "attachments": collect_run_attachments(report_json, item_dicts) if report_no else [],
         "controls": [dict(row) for row in controls],
         "flash_records": [dict(row) for row in flashes],
         "report": {

@@ -28,6 +28,7 @@ from .compiler import (
     _validate_action,
     _validate_comm,
     _validate_cleanup_actions,
+    _validate_charts,
     _validate_diagnostic_params,
     _validate_finish_actions,
 )
@@ -119,6 +120,7 @@ def _sequence(
             else:
                 errors.append(f"{node_path}.retry_ask 必须是布尔值（true 表示失败后询问操作员是否重测）")
             _validate_diagnostic_params(node, node_path, errors)
+            _validate_charts(node, node_path, errors)
             actions = node.get("actions")
             if not isinstance(actions, list) or not actions:
                 errors.append(f"{node_path}.actions 至少需要一个动作")

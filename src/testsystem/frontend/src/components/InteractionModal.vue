@@ -15,6 +15,7 @@
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import AppModal from "./AppModal.vue";
 import DeviceDiagnosticsPanel from "./DeviceDiagnosticsPanel.vue";
+import ManualJogPanel from "./ManualJogPanel.vue";
 import { ApiError, api } from "../lib/api";
 import { resolveInputMode } from "../lib/inputMode";
 import { formatPromptSegments } from "../lib/promptFormat";
@@ -50,10 +51,12 @@ const isText = computed(() => isInput.value && resolveInputMode(interaction.valu
 const isRetryAsk = computed(() => interaction.value?.kind === "retry_ask");
 /** 失败后询问是否继续后续测试（on_fail=stop 且生产执行台发起、未勾重测询问的测试项失败时） */
 const isContinueAsk = computed(() => interaction.value?.kind === "continue_ask");
+const isManualJog = computed(() => interaction.value?.kind === "manual_jog");
 const isFailureAsk = computed(() => isRetryAsk.value || isContinueAsk.value);
 /** retry_ask 里 on_fail=continue 时「不重测，继续」本来就会继续，不再重复显示「继续后续测试」 */
 const showContinue = computed(() => isContinueAsk.value || (isRetryAsk.value && interaction.value?.on_fail !== "continue"));
 const modalTitle = computed(() => {
+  if (isManualJog.value) return "手动点动调节（工装调整）";
   if (isRetryAsk.value) return "测试项失败，是否重测？";
   if (isContinueAsk.value) return "测试项失败，是否继续后续测试？";
   if (isYesNo.value) return "请选择是或否";
@@ -61,7 +64,7 @@ const modalTitle = computed(() => {
   return isInput.value ? "请输入数值" : "请确认后继续";
 });
 const modalEyebrow = computed(() => (
-  isFailureAsk.value ? "失败处理" : isYesNo.value ? "人工判断" : isText.value ? "人工输入文本" : isInput.value ? "人工输入数值" : "人工确认"
+  isManualJog.value ? "手动控制" : isFailureAsk.value ? "失败处理" : isYesNo.value ? "人工判断" : isText.value ? "人工输入文本" : isInput.value ? "人工输入数值" : "人工确认"
 ));
 const skipLabel = computed(() => {
   if (isContinueAsk.value) return "停止后续测试";
@@ -130,7 +133,7 @@ const remainingText = computed(() => {
 
 /** answer：「是 / 否」按钮点的那一个（是=1、否=0）；不传表示数值弹窗，取输入框里的数 */
 async function submit(
-  action: "confirm" | "input" | "abort" | "retry" | "retry_ask" | "skip" | "continue",
+  action: "confirm" | "input" | "manual_jog" | "abort" | "retry" | "retry_ask" | "skip" | "continue",
   answer?: number,
 ) {
   const current = interaction.value;
@@ -208,7 +211,7 @@ async function submit(
     :open="!!interaction"
     :title="modalTitle"
     :eyebrow="modalEyebrow"
-    :width="showDiagnostics ? '640px' : '480px'"
+    :width="isManualJog ? '700px' : (showDiagnostics ? '640px' : '480px')"
     mandatory
   >
     <p v-if="itemName" class="interaction-item">
@@ -229,6 +232,12 @@ async function submit(
       :key="interaction.id"
       :diagnostics="interaction.diagnostics!"
       :params="diagnosticsParams"
+    />
+    <ManualJogPanel
+      v-if="isManualJog && interaction && run"
+      :key="interaction.id"
+      :run="run"
+      :interaction="interaction"
     />
     <form v-if="isInput && !isYesNo" class="interaction-input-row" @submit.prevent="submit('input')">
       <input
@@ -275,6 +284,9 @@ async function submit(
       </template>
       <button v-else-if="isInput" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('input')">
         {{ submitting ? "提交中…" : (isText ? "提交并记录" : "提交数值") }}
+      </button>
+      <button v-else-if="isManualJog" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('manual_jog')">
+        {{ submitting ? "正在关闭…" : "完成调整，继续测试" }}
       </button>
       <button v-else-if="!isFailureAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
         {{ submitting ? "请稍候…" : "确认继续" }}

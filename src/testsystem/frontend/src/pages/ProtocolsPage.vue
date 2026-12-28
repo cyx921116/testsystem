@@ -130,10 +130,13 @@ onBeforeRouteLeave(async () => {
   });
 });
 
-/** 协议表单字段联动：depends_on 不满足时隐藏字段。 */
+/** 协议表单字段联动：depends_on 不满足时隐藏字段（支持单值 value 或多值 values）。 */
 function fieldVisible(field: any): boolean {
-  if (!field.depends_on?.key) return true;
-  return String(formValues[field.depends_on.key]) === String(field.depends_on.value);
+  const dep = field.depends_on;
+  if (!dep?.key) return true;
+  const current = String(formValues[dep.key]);
+  if (Array.isArray(dep.values)) return dep.values.map((item: any) => String(item)).includes(current);
+  return current === String(dep.value);
 }
 
 async function loadProtocols() {

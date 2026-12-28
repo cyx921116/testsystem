@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..compiler import ScriptValidationError, compile_script, iter_test_nodes
-from ..protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
+from ..protocol_definitions import DEFAULT_PROTOCOL_CONFIGS, PRESET_COMM_ITEMS
 from ..utils import flow_content_hash, json_dumps, sha256_json, utc_now
 from . import firmware as firmware_sync
 from . import outbox
@@ -817,11 +817,13 @@ def _ensure_comm_items(connection: sqlite3.Connection, definition: dict[str, Any
         protocol = node.get("protocol")
         if not comm or not protocol or comm in existing:
             continue
-        default = DEFAULT_PROTOCOL_CONFIGS.get(str(protocol), {})
+        preset = PRESET_COMM_ITEMS.get(comm)
+        default = preset["config"] if preset else DEFAULT_PROTOCOL_CONFIGS.get(str(protocol), {})
+        label = preset["label"] if preset else f"{comm}（来自主服务端）"
         connection.execute(
             "INSERT OR IGNORE INTO protocol_configs(name, config_json, updated_at, label, protocol) "
             "VALUES (?, ?, ?, ?, ?)",
-            (comm, json_dumps(default), utc_now(), f"{comm}（来自主服务端）", protocol),
+            (comm, json_dumps(default), utc_now(), label, protocol),
         )
         existing[comm] = str(protocol)
 

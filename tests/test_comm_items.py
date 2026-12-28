@@ -139,11 +139,12 @@ def test_create_list_rename_and_delete_custom_comm_items(admin: TestClient) -> N
 
 
 def test_comm_item_limit_is_enforced(admin: TestClient, monkeypatch) -> None:
-    monkeypatch.setattr(app_module, "MAX_COMM_ITEMS", 12)
+    existing = len(admin.get("/api/protocols").json())
+    monkeypatch.setattr(app_module, "MAX_COMM_ITEMS", existing + 2)
     assert admin.post("/api/protocols", json={"protocol": "serial", "label": "A"}).status_code == 201
     assert admin.post("/api/protocols", json={"protocol": "serial", "label": "B"}).status_code == 201
     third = admin.post("/api/protocols", json={"protocol": "serial", "label": "C"})
-    assert third.status_code == 422 and "最多 12 个" in third.json()["detail"]
+    assert third.status_code == 422 and f"最多 {existing + 2} 个" in third.json()["detail"]
 
 
 def test_delete_is_refused_while_an_enabled_script_uses_the_item(admin: TestClient) -> None:

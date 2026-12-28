@@ -93,6 +93,10 @@ body {
 h1, h2, h3, h4, p, dl, dd, figure { margin: 0; }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; }
 input, select, textarea { font: inherit; color: inherit; }
+/* 裸表单控件兜底深色底：全局只继承了文字颜色，若不指定背景，未套 .field/.pilot-field 的输入框会白底浅字；
+   选择器特异性最低（0,1,1 的类选择器 / scoped 类属性选择器均高于它），不会覆盖任何已有输入框样式 */
+input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="button"]):not([type="submit"]),
+select, textarea { background-color: var(--input-bg, rgba(0, 0, 0, .3)); border: 1px solid var(--border-strong, #363c46); border-radius: 6px; }
 a { color: var(--link); text-decoration: none; }
 [hidden] { display: none !important; }
 svg { flex: none; }

@@ -78,7 +78,7 @@ def resource_key(protocol: str, config: dict[str, Any]) -> str | None:
             return _tcp_key(config.get("host"), config.get("tcp_port"))
         return None
     if protocol == "modbus":
-        if str(config.get("mode", "tcp")).lower() == "rtu":
+        if str(config.get("mode", "tcp")).lower() in {"rtu", "sad350"}:
             return _serial_key(config.get("serial_port"))
         return None if config.get("allow_shared") else _tcp_key(config.get("host"), config.get("port"))
     if protocol == "can":

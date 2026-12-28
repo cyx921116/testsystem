@@ -429,3 +429,25 @@ def test_size_text(build: ModuleType, tmp_path: Path) -> None:
     path = tmp_path / "big.bin"
     path.write_bytes(b"\0" * (3 * 1024 * 1024 + 512 * 1024))
     assert build.size_text(path) == "3.5 MB"
+
+
+def test_verify_bundled_nc_files_and_spec_datas(build: ModuleType) -> None:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        release = Path(tmp) / "pkg"
+        internal = release / "testsystem" / "_internal"
+        target_nc = internal / "testsystem" / "nc"
+        target_nc.mkdir(parents=True)
+        expected = sorted(p.name for p in (ROOT / "src" / "data" / "nc").glob("*.nc"))
+        assert len(expected) >= 1
+        for name in expected:
+            (target_nc / name).write_text("G21\n", encoding="utf-8")
+        build.verify_bundled_nc_files(release)
+
+        (target_nc / "led-fatigue-test-a1s.nc").unlink()
+        with pytest.raises(SystemExit, match="内置 NC"):
+            build.verify_bundled_nc_files(release)
+
+    spec_text = (ROOT / "packaging" / "testsystem.spec").read_text(encoding="utf-8")
+    assert '"testsystem/nc"' in spec_text and "src" in spec_text and '"data" / "nc"' in spec_text

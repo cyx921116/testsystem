@@ -687,8 +687,19 @@ function buildMachine(scene, opts = {}) {
   const acc = new THREE.Color(opts.theme?.accent ?? DEFAULT_THEME.accent);
 
   // ---- merged static buckets ----
+  // Left X-end drive assembly (motor mount plate, NEMA17 body, bearing/coupler and mounting screws) sits on the frame,
+  // not on the moving carriage: its instances were tagged x.*, which pushed the bracket ~131 mm out through the left
+  // wall at X = -301. Route those instances into the matching fixed.* buckets (mirrors fixed.steel p=82 on the right).
+  const FIXED_X_END = new Set([109, 114, 115, 116, 117, 118, 119, 124, 125, 131, 132, 173, 174, 175, 176, 191, 192, 193, 207, 208, 209, 212]);
+  const fixedBucketByMat = new Map();
+  scene.buckets.forEach((b, bi) => { if (!b.dynamic && b.id.startsWith('fixed.')) fixedBucketByMat.set(b.id.slice(6), bi); });
   const byBucket = scene.buckets.map(() => []);
-  for (const it of scene.instances) byBucket[it.b].push(it);
+  scene.instances.forEach((it, ii) => {
+    let bi = it.b;
+    const b = scene.buckets[bi];
+    if (b && !b.dynamic && b.id.startsWith('x.') && FIXED_X_END.has(ii) && fixedBucketByMat.has(b.id.slice(2))) bi = fixedBucketByMat.get(b.id.slice(2));
+    byBucket[bi].push(it);
+  });
   const meshes = [];
   const m4 = new THREE.Matrix4();
   scene.buckets.forEach((b, bi) => {

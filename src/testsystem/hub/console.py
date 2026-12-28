@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 from ..compiler import ID_PATTERN, STATION_CODE_PATTERN, ScriptValidationError, compile_script, lint_script
 from ..data_codec import DataCodecError, build_frame
 from ..flow_table import FlowTableError, export_workbook, import_table, template_workbook
-from ..protocol_definitions import DEFAULT_PROTOCOL_CONFIGS
+from ..protocol_definitions import DEFAULT_PROTOCOL_CONFIGS, PRESET_COMM_ITEMS
 from ..protocols import protocol_type_info
 from ..utils import _utc_text, attachment_headers, json_dumps, new_id, utc_now
 from .config import utc_offset_minutes
@@ -731,8 +731,10 @@ def create_console_router(ctx: HubContext) -> APIRouter:
     # ---- 通讯项目录 ----
 
     def _comm_types(db: Any) -> dict[str, str]:
-        """通讯项名字 → 协议类型：内置协议项 + 目录里登记的（导入表格、流程校验时确认引用的名字存在）。"""
+        """通讯项名字 → 协议类型：内置协议项 + 预置通讯项 + 目录里登记的（导入表格、流程校验时确认引用的名字存在）。"""
         types = {key: key for key in DEFAULT_PROTOCOL_CONFIGS}
+        for name, preset in PRESET_COMM_ITEMS.items():
+            types[name] = str(preset["protocol"])
         for row in db.all("SELECT name, protocol FROM comm_items WHERE deleted_at IS NULL"):
             types[str(row["name"])] = str(row["protocol"] or row["name"])
         return types
@@ -740,6 +742,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
     def _comm_labels(db: Any) -> dict[str, str]:
         """通讯项显示名 → 名字：导入表格的「通讯项」列填显示名时据此换成名字（显示名重复时取先建的那个）。"""
         labels = {label: key for key, label in _BUILTIN_LABELS.items() if key in DEFAULT_PROTOCOL_CONFIGS}
+        for name, preset in PRESET_COMM_ITEMS.items():
+            labels.setdefault(str(preset["label"]), name)
         for row in db.all("SELECT name, label FROM comm_items WHERE deleted_at IS NULL AND label <> ''"):
             labels.setdefault(str(row["label"]), str(row["name"]))
         return labels
@@ -773,6 +777,11 @@ def create_console_router(ctx: HubContext) -> APIRouter:
                   "managed": False, "used_by": 0, "sites": []}
             for key in DEFAULT_PROTOCOL_CONFIGS
         }
+        for name, preset in PRESET_COMM_ITEMS.items():
+            items[name] = {
+                "name": name, "protocol": str(preset["protocol"]), "label": str(preset["label"]),
+                "builtin": False, "managed": False, "used_by": 0, "sites": [],
+            }
         for code, db, _storage in ctx.targets(site):
             for row in db.all("SELECT name, protocol, label FROM comm_items WHERE deleted_at IS NULL ORDER BY rowid"):
                 entry = items.setdefault(str(row["name"]), {
@@ -816,6 +825,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         """给自定义通讯项起名：``<协议类型>_2``、``_3``……（内置项的名字就是协议类型本身）。"""
         taken = {str(row["name"]) for row in db.all("SELECT name FROM comm_items")}
         taken.update(DEFAULT_PROTOCOL_CONFIGS)
+        taken.update(PRESET_COMM_ITEMS)
         index = 2
         while f"{protocol}_{index}" in taken:
             index += 1
@@ -833,7 +843,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         name = payload.name.strip() or next_comm_name(db, protocol)
         if not ID_PATTERN.fullmatch(name):
             raise HTTPException(422, "通讯项名字需以字母开头，仅含字母、数字、下划线或连字符，最长 40 位")
-        if name in DEFAULT_PROTOCOL_CONFIGS:
+        if name in DEFAULT_PROTOCOL_CONFIGS or name in PRESET_COMM_ITEMS:
             raise HTTPException(409, f"{name} 是内置通讯项的名字，请换一个")
         if db.one("SELECT 1 FROM comm_items WHERE name = ? AND deleted_at IS NULL", (name,)) is not None:
             raise HTTPException(409, f"通讯项 {name} 已存在")
@@ -1114,7 +1124,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         except (OSError, EOFError, ValueError) as exc:
             raise HTTPException(500, f"报告文件读取失败：{exc}") from exc
         images = storage.list_report_images(str(row["artifact_path"] or ""))
-        return {**report, **report_item(row, code, {}), "images": images}
+        attachments = storage.list_report_attachments(str(row["artifact_path"] or ""))
+        return {**report, **report_item(row, code, {}), "images": images, "attachments": attachments}
 
     @router.get("/reports/{report_no}/images/{filename}")
     def report_image(
@@ -1128,6 +1139,22 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             raise HTTPException(404, "图片不存在") from None
         media_type = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
         return FileResponse(path, media_type=media_type, headers={"Cache-Control": "private, max-age=3600"})
+
+    @router.get("/reports/{report_no}/attachments/{filename}")
+    def report_attachment(
+        report_no: str, filename: str, request: Request, site: str = Query(default="", max_length=64)
+    ) -> FileResponse:
+        """报告随附的 Excel 附件（.xlsx）：权限与报告详情一致，只发索引内真实存在的文件。"""
+        _code, _db, storage, row = locate_report(report_no, request, site)
+        try:
+            path = storage.report_attachment_file(str(row["artifact_path"] or ""), filename)
+        except ValueError:
+            raise HTTPException(404, "附件不存在") from None
+        return FileResponse(
+            path,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers=attachment_headers(path.name, "report-data.xlsx"),
+        )
 
     @router.get("/reports/{report_no}/download")
     def download_report(report_no: str, request: Request, site: str = Query(default="", max_length=64)) -> Response:

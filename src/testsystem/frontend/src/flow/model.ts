@@ -4,7 +4,7 @@
  * 所有编辑操作返回新对象（setAt 沿路径逐层浅拷贝），赋回响应式草稿即可触发重渲染；
  * Path 为从流程定义根到目标值的下标/键序列（如 ["steps", 0, "then", 1]）。
  */
-import { carveraParamSpecs } from "../lib/constants";
+import { carveraParamSpecs, sad350Operations } from "../lib/constants";
 import type { Action, FlowDefinition, FlowNode, NodeType, Path, SubflowDefinition } from "./types";
 
 /** 深拷贝（JSON 往返，流程定义均为纯数据）。 */
@@ -36,6 +36,7 @@ export function defaultExecuteParams(operation: string, protocol?: string): Reco
     return {};
   }
   if (protocol === "modbus") {
+    if (sad350Operations[operation]) return {};
     if (operation === "write_register" || operation === "write_coil") return { address: 0, value: 0 };
     return { address: 0, count: 1 };
   }
@@ -59,6 +60,8 @@ export function createAction(type: string, protocol?: string): Action {
     // 读取设备信号：先空着，编辑器里按通讯项的目录勾选；执行时写入 ${signals.键名}
     read_signals: { type, signals: [] },
     set: { type, variable: "expected_value", value: "PASS" },
+    foreach: { type: "foreach", items: [0, 50, 100], variable: "item", actions: [{ type: "set", variable: "loop_item", value: "${item}" }] },
+    manual_jog: { type: "manual_jog", message: "请手动点动调整工装/光栅位置，完成后点【完成调整，继续测试】", axes: ["X", "Y", "Z"], step: 1, feed: 600 },
     // 计算表达式：把变量代入纯数学算式（abs/min/max/round/sqrt 与 + - * /）算出结果存进变量
     calc: { type, variable: "calc_result", expression: "abs(${a} - ${b})" },
     // 文本提数：从最近一次应答里取第一个数字（圆括号里的内容）存进变量

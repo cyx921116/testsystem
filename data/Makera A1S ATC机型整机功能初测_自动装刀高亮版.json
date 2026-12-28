@@ -10651,7 +10651,7 @@
           "operation": "play",
           "params": {
             "path": "/sd/gcodes/led-fatigue-test-a1s.nc",
-            "local_path": "D:\\PythonPro\\PythonPro-test\\data\\nc\\led-fatigue-test-a1s.nc",
+            "local_path": "nc/led-fatigue-test-a1s.nc",
             "timeout_ms": 60000
           }
         },

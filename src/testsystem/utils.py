@@ -229,6 +229,9 @@ CALC_FUNCTIONS: dict[str, Any] = {
     "round": round,
     "sqrt": math.sqrt,
 }
+# 数组扩展函数（供逐点误差/回差等通用向量计算）：vsub(a,b) 对应元素相减；
+# abs/max/min/round 在传入数组时也支持逐项 abs/round 与整组求 max/min。
+CALC_FUNCTION_NAMES = frozenset({*CALC_FUNCTIONS.keys(), "vsub"})
 
 
 class CalcError(ValueError):
@@ -240,11 +243,35 @@ _CALC_MAX_BITS = 1024
 _CALC_MAX_EXPONENT = 1000
 
 
-def evaluate_calc(expression: str) -> int | float:
-    """安全求值“计算表达式”动作里的算式：只允许数字、四则运算/幂、括号与白名单数学函数。
+class _CalcSample(list):
+    """编译期校验用的样例值：既可当数组又可参与标量四则运算，长度/类型均不构成误判。"""
 
-    变量在调用前已经由模板渲染成数字文本；这里不依赖 eval，按 AST 白名单逐节点计算。
-    结果必须是有限的 int/float（布尔不算），否则抛 CalcError。
+    def __init__(self) -> None:
+        super().__init__([1.0])
+
+    def _other(self, v: Any) -> float:
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, list) else 1.0
+
+    def __add__(self, other: Any) -> float: return 1.0 + self._other(other)
+    def __radd__(self, other: Any) -> float: return self._other(other) + 1.0
+    def __sub__(self, other: Any) -> float: return 1.0 - self._other(other)
+    def __rsub__(self, other: Any) -> float: return self._other(other) - 1.0
+    def __mul__(self, other: Any) -> float: return 1.0 * self._other(other)
+    def __rmul__(self, other: Any) -> float: return self._other(other) * 1.0
+    def __truediv__(self, other: Any) -> float: return 1.0 / (self._other(other) or 1.0)
+    def __rtruediv__(self, other: Any) -> float: return self._other(other) / 1.0
+    def __floordiv__(self, other: Any) -> float: return 1.0 // (self._other(other) or 1.0)
+    def __rfloordiv__(self, other: Any) -> float: return self._other(other) // 1.0
+    def __mod__(self, other: Any) -> float: return 1.0 % (self._other(other) or 1.0)
+    def __rmod__(self, other: Any) -> float: return self._other(other) % 1.0
+    def __pow__(self, other: Any) -> float: return 1.0
+    def __rpow__(self, other: Any) -> float: return 1.0
+
+
+def evaluate_calc(expression: str, *, allow_sample: bool = False) -> Any:
+    """安全求值“计算表达式”动作里的算式：数字或一维数值数组、四则运算/幂、括号与白名单数学函数。
+
+    标量返回有限 int/float，数组返回有限数值列表（布尔不算）。支持数组 abs/max/min/round 与 vsub(a,b)。
     每个中间结果都限制在可表示的有限范围内：幂指数过大直接拒绝（如 9**9**9 会卡死解释器），
     大整数也不会在最后转 float 时抛原生 OverflowError。
     """
@@ -287,6 +314,15 @@ def evaluate_calc(expression: str) -> int | float:
             if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
                 raise CalcError("表达式里只能出现数字常量")
             return bounded(node.value)
+        if isinstance(node, ast.Name) and allow_sample and node.id.startswith("_csample"):
+            return _CalcSample()
+        if isinstance(node, ast.List):
+            items = [visit(el) for el in node.elts]
+            if allow_sample and any(isinstance(v, _CalcSample) for v in items):
+                items = [1.0 if isinstance(v, _CalcSample) else v for v in items]
+            if len(items) > 2000 or any(isinstance(v, list) for v in items):
+                raise CalcError("数组字面量只支持一维且最多 2000 个数值元素")
+            return list(items)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
             value = visit(node.operand)
             return bounded(value if isinstance(node.op, ast.UAdd) else -value)
@@ -303,16 +339,51 @@ def evaluate_calc(expression: str) -> int | float:
                     raise CalcError("计算结果超出可表示范围（绝对值不能超过约 1e308）")
             return bounded(left ** right)
         if isinstance(node, ast.Call):
-            if not isinstance(node.func, ast.Name) or node.func.id not in CALC_FUNCTIONS:
-                raise CalcError("表达式只支持函数 abs、min、max、round、sqrt")
+            if not isinstance(node.func, ast.Name) or node.func.id not in CALC_FUNCTION_NAMES:
+                raise CalcError("表达式只支持函数 abs、min、max、round、sqrt、vsub")
             if node.keywords:
                 raise CalcError("表达式函数不支持关键字参数")
+            fname = node.func.id
             args = [visit(arg) for arg in node.args]
-            return bounded(CALC_FUNCTIONS[node.func.id](*args))
-        raise CalcError("表达式只支持数字、+ - * / // % **、括号与函数 abs/min/max/round/sqrt；变量请写成 ${变量名}")
+            if allow_sample and any(isinstance(a, _CalcSample) for a in args):
+                if fname in {"abs", "round"} and args and isinstance(args[0], list):
+                    return args[0]
+                return 1.0
+            if fname == "vsub":
+                if len(args) != 2 or not isinstance(args[0], list) or not isinstance(args[1], list):
+                    raise CalcError("vsub(a, b) 需要两个等长的一维数组")
+                if isinstance(args[0], _CalcSample) or isinstance(args[1], _CalcSample):
+                    return [1.0, 1.0]
+                if len(args[0]) != len(args[1]):
+                    raise CalcError("vsub(a, b) 需要两个等长的一维数组")
+                return [bounded(a - b) for a, b in zip(args[0], args[1])]
+            if fname == "abs" and len(args) == 1 and isinstance(args[0], list):
+                return [bounded(abs(v)) for v in args[0]]
+            if fname in {"max", "min"} and len(args) == 1 and isinstance(args[0], list):
+                if not args[0]:
+                    raise CalcError(f"{fname} 统计的数组不能为空")
+                return bounded((max if fname == "max" else min)(args[0]))
+            if fname == "round" and args and isinstance(args[0], list):
+                if len(args) > 2 or (len(args) == 2 and isinstance(args[1], list)):
+                    raise CalcError("round 数组用法只支持 round(数组, 位数)")
+                digits = int(args[1]) if len(args) == 2 else 0
+                return [bounded(round(v, digits)) for v in args[0]]
+            if any(isinstance(a, list) for a in args):
+                raise CalcError(f"函数 {fname} 的该用法不支持数组参数")
+            return bounded(CALC_FUNCTIONS[fname](*args))
+        raise CalcError("表达式只支持数字/数组、+ - * / // % **、括号与函数 abs/min/max/round/sqrt/vsub；变量请写成 ${变量名}")
+
+    def bounded_result(value: Any) -> Any:
+        if isinstance(value, list):
+            if len(value) > 2000:
+                raise CalcError("结果数组不能超过 2000 个元素")
+            for item in value:
+                bounded(item)
+            return value
+        return bounded(value)
 
     try:
-        return bounded(visit(tree))
+        return bounded_result(visit(tree))
     except CalcError:
         raise
     except (ZeroDivisionError, ValueError, OverflowError, TypeError) as exc:
@@ -325,12 +396,19 @@ def calc_expression_error(expression: Any) -> str | None:
         return "不能为空（如 abs(${a} - ${b})）"
     if len(expression) > 500:
         return "不能超过 500 个字符"
-    sample = _TEMPLATE_PATTERN.sub("1", expression)
+    counter = 0
+
+    def repl(_m: re.Match[str]) -> str:
+        nonlocal counter
+        counter += 1
+        return f"_csample{counter}"
+
+    sample = _TEMPLATE_PATTERN.sub(repl, expression)
     try:
-        evaluate_calc(sample)
+        evaluate_calc(sample, allow_sample=True)
+        return None
     except CalcError as exc:
         return str(exc)
-    return None
 
 
 # 字符类别（\d、\w、\s 及其取反）里两两没有交集的组合：互为取反的三对，以及 \d 与 \s、\d 与 \W、\s 与 \w

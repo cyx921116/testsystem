@@ -39,7 +39,7 @@ SUPPORTED_PROTOCOLS = {
     "carvera",
 }
 # 动作类型：收发/执行设备操作/读取设备信号/变量赋值/计算表达式/文本提数/探针地址分配/断言/延时/固件烧录/打印变量/人工确认/人工输入/摄像头实时画面
-ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", "calc", "extract", "probe_alloc", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view", "ble_provision"}
+ACTION_TYPES = {"request", "send", "receive", "execute", "read_signals", "set", "calc", "extract", "probe_alloc", "assert", "sleep", "flash", "print", "confirm", "input", "camera_view", "ble_provision", "foreach", "manual_jog"}
 # 人工交互（confirm/input）超时上限：1 小时（等员工操作的等待不该受测试项 timeout_ms 那种短时限约束）
 INTERACTION_TIMEOUT_MAX_MS = 3600000
 #: “文本提数”存入变量的方式：auto 能转成数字的转数值、其余保持文本；number 必须是数值；text 一律保持文本
@@ -215,6 +215,71 @@ def _validate_diagnostic_params(step: dict[str, Any], path: str, errors: list[st
         step["diagnostic_params"] = cleaned
 
 
+def _validate_charts(step: dict[str, Any], path: str, errors: list[str]) -> None:
+    """通用测试项曲线配置：配置变量数组即可在测试项旁显示曲线图标并弹窗画折线图。"""
+    value = step.get("charts")
+    if value is None:
+        return
+    if not isinstance(value, list):
+        errors.append(f"{path}.charts 必须是曲线配置数组")
+        return
+    if not value:
+        step.pop("charts", None)
+        return
+    if len(value) > 8:
+        errors.append(f"{path}.charts 最多配置 8 组曲线")
+        return
+    for index, chart in enumerate(value):
+        cpath = f"{path}.charts[{index}]"
+        if not isinstance(chart, dict):
+            errors.append(f"{cpath} 必须是 JSON 对象")
+            continue
+        if chart.get("title") is not None and not isinstance(chart.get("title"), str):
+            errors.append(f"{cpath}.title 必须是字符串")
+        for key in ("y_unit", "x_title"):
+            if chart.get(key) is not None and not isinstance(chart.get(key), str):
+                errors.append(f"{cpath}.{key} 必须是字符串")
+        for key in ("x_labels",):
+            raw = chart.get(key)
+            if raw is not None and not isinstance(raw, (str, list)):
+                errors.append(f"{cpath}.{key} 必须是数组或变量引用字符串")
+        if chart.get("auto_open") is not None and not isinstance(chart.get("auto_open"), bool):
+            errors.append(f"{cpath}.auto_open 必须是布尔值")
+        lines = chart.get("ref_lines")
+        if lines is not None:
+            if not isinstance(lines, list) or len(lines) > 8:
+                errors.append(f"{cpath}.ref_lines 最多 8 条参考线（数组）")
+            else:
+                for l_idx, line in enumerate(lines):
+                    if isinstance(line, (int, float)) and not isinstance(line, bool):
+                        continue
+                    if isinstance(line, dict):
+                        val = line.get("value")
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            continue
+                    errors.append(f"{cpath}.ref_lines[{l_idx}] 必须是数字或含数值 value 的对象")
+        series = chart.get("series")
+        if not isinstance(series, list) or not series:
+            errors.append(f"{cpath}.series 至少配置一条曲线")
+            continue
+        if len(series) > 16:
+            errors.append(f"{cpath}.series 最多 16 条曲线")
+        for s_idx, item in enumerate(series):
+            spath = f"{cpath}.series[{s_idx}]"
+            if isinstance(item, str):
+                if not item.strip():
+                    errors.append(f"{spath} 变量名不能为空")
+            elif isinstance(item, dict):
+                vals = item.get("values", item.get("variable"))
+                ok_vals = (isinstance(vals, str) and bool(vals.strip())) or isinstance(vals, list)
+                if not ok_vals:
+                    errors.append(f"{spath}.values 必须是变量名/${{变量}} 引用或数值数组")
+                if item.get("name") is not None and not isinstance(item.get("name"), str):
+                    errors.append(f"{spath}.name 必须是字符串")
+            else:
+                errors.append(f"{spath} 必须是变量名字符串或 {{name, values}} 对象")
+
+
 def _validate_interaction_common(action: dict[str, Any], path: str, errors: list[str]) -> None:
     """人工交互动作（confirm/input）的公共字段校验：提示文案必填，timeout_ms 可选（留空一直等）。"""
     message = action.get("message")
@@ -370,7 +435,7 @@ def _validate_transfer(action: dict[str, Any], path: str, errors: list[str], pro
 
 
 #: 收尾清理里禁止放的交互弹窗动作类型：清理在中止/终止/重测/失败路径自动执行，放弹窗会把收尾卡死
-CLEANUP_FORBIDDEN_TYPES = frozenset({"confirm", "input", "camera_view"})
+CLEANUP_FORBIDDEN_TYPES = frozenset({"confirm", "input", "camera_view", "foreach", "manual_jog"})
 
 
 def _validate_cleanup_actions(
@@ -482,6 +547,7 @@ def _validate_action(
     comm: Any = None,
     comm_configs: dict[str, dict[str, Any]] | None = None,
     firmware_resolver: FirmwareResolver | None = None,
+    _allow_foreach: bool = True,
 ) -> None:
     """按动作类型逐项校验字段；path 为字段路径（如 steps[0].actions[1]），用于错误定位。
 
@@ -498,6 +564,43 @@ def _validate_action(
     action_type = action.get("type")
     if action_type not in ACTION_TYPES:
         errors.append(f"{path}.type 不支持：{action_type!r}")
+        return
+
+    if action.get("comm") not in (None, ""):
+        action_comm = action.get("comm")
+        if not isinstance(action_comm, str) or not ID_PATTERN.fullmatch(action_comm):
+            errors.append(f"{path}.comm 不是合法的通讯项名字：{action_comm!r}")
+        elif comm_configs is not None and action_comm not in comm_configs:
+            errors.append(f"{path}.comm 不存在：{action_comm}（请先在通讯配置页新建该通讯项）")
+    if action_type == "set" and action.get("append") is not None and not isinstance(action.get("append"), bool):
+        errors.append(f"{path}.append 必须是布尔值")
+    if action_type == "foreach":
+        if not _allow_foreach:
+            errors.append(f"{path} 暂不支持在 foreach 内再嵌套 foreach")
+            return
+        variable = action.get("variable", "item")
+        if not isinstance(variable, str) or not VARIABLE_PATTERN.fullmatch(variable):
+            errors.append(f"{path}.variable 循环变量名不合法：{variable!r}")
+        index_var = action.get("index_var")
+        if index_var not in (None, "") and (not isinstance(index_var, str) or not VARIABLE_PATTERN.fullmatch(index_var)):
+            errors.append(f"{path}.index_var 下标变量名不合法：{index_var!r}")
+        items = action.get("items")
+        if isinstance(items, list):
+            if not items or len(items) > 500:
+                errors.append(f"{path}.items 字面量数组长度必须在 1~500 之间")
+        elif not isinstance(items, str) or not items.strip():
+            errors.append(f"{path}.items 必须是数组、${{数组变量}} 引用或逗号分隔列表")
+        sub_actions = action.get("actions")
+        if not isinstance(sub_actions, list) or not sub_actions:
+            errors.append(f"{path}.actions 循环体至少需要一个动作")
+        else:
+            if len(sub_actions) > 50:
+                errors.append(f"{path}.actions 循环体最多 50 个动作")
+            for sub_index, sub_action in enumerate(sub_actions):
+                _validate_action(
+                    sub_action, f"{path}.actions[{sub_index}]", errors,
+                    protocol, comm, comm_configs, firmware_resolver, _allow_foreach=False,
+                )
         return
 
     if action_type in {"request", "send"}:
@@ -600,6 +703,14 @@ def _validate_action(
     elif action_type == "confirm":
         # 人工确认（弹窗）：运行到此处暂停，等员工在页面上点“确认继续”；timeout_ms 留空表示一直等
         _validate_interaction_common(action, path, errors)
+    elif action_type == "manual_jog":
+        _validate_interaction_common(action, path, errors)
+        axes = action.get("axes")
+        if axes is not None:
+            if not isinstance(axes, list) or not axes or len(axes) > 4 or any(a not in ("X", "Y", "Z", "A") for a in axes):
+                errors.append(f"{path}.axes 必须是 X/Y/Z/A 轴名数组（如 ['X','Y','Z']，最多 4 轴）")
+        _number(action.get("step", 1), f"{path}.step", errors, 0.001, 50)
+        _number(action.get("feed", 600), f"{path}.feed", errors, 1, 6000)
     elif action_type == "input":
         _validate_input_action(action, path, errors)
     elif action_type == "camera_view":
@@ -813,7 +924,7 @@ _LINT_WAITING_OPS = frozenset({
     "vcal_wait", "probe_charge_test", "probe_pair", "probe_address", "home", "change_tool", "drop_tool", "calibrate_tool",
 })
 #: 要等人操作 / 本身就很长的动作类型：经过它们设备早已落定
-_LINT_SLOW_ACTION_TYPES = frozenset({"confirm", "input", "camera_view", "flash", "ble_provision"})
+_LINT_SLOW_ACTION_TYPES = frozenset({"confirm", "input", "camera_view", "manual_jog", "flash", "ble_provision"})
 #: 原始指令里的运动 / 定位类指令头：G0~G3（前面可带 G20/G21/G90/G91 模式字，如 G91G0X10）、G28 回零、
 #: G92/G10 设坐标（回读滞后）、M496.x Goto、$H
 _LINT_RAW_MOTION_RE = re.compile(
@@ -861,6 +972,8 @@ def _lint_classify_text(text: str) -> LintKind:
 
 def _lint_classify(action: dict[str, Any]) -> LintKind:
     action_type = action.get("type")
+    if action_type == "foreach":
+        return "wait", "", ""
     if action_type == "sleep":
         try:
             duration = int(float(action.get("duration_ms") or 0))
@@ -1060,6 +1173,7 @@ def compile_script(
         else:
             errors.append(f"{path}.retry_ask 必须是布尔值（true 表示失败后询问操作员是否重测）")
         _validate_diagnostic_params(step, path, errors)
+        _validate_charts(step, path, errors)
         actions = step.get("actions")
         if not isinstance(actions, list) or not actions:
             errors.append(f"{path}.actions 至少需要一个动作")

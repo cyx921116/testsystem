@@ -8,8 +8,8 @@
    "wp_code": "",
    "machine_name_target": "",
    "wp_sn": "",
-   "machine_code7": "",
-   "camera_host": "192.168.4.1"
+   "camera_host": "192.168.4.1",
+   "machine_code6": ""
   },
   "steps": [
    {
@@ -45,11 +45,6 @@
       "operator": "equals",
       "expected": "Idle",
       "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
-     },
-     {
-      "type": "confirm",
-      "message": "请确认上盖闭合、急停旋起、主轴周围无障碍物。",
-      "detail": "【开机预检准备】请确认机器上盖已合上、急停旋钮已旋起复位、主轴转速已停且工作区无障碍物，然后点【继续】自动预检"
      },
      {
       "type": "execute",
@@ -122,11 +117,12 @@
    {
     "type": "test",
     "id": "mk1_fw_upgrade",
-    "name": "固件版本核验与在线升级（0.0.13.0.0.9）",
+    "name": "固件版本核验与按需在线升级（0.0.14.0.0.10）",
     "protocol": "carvera",
-    "timeout_ms": 600000,
+    "timeout_ms": 1800000,
     "retries": 0,
     "on_fail": "stop",
+    "retry_ask": true,
     "actions": [
      {
       "type": "execute",
@@ -161,15 +157,16 @@
      },
      {
       "type": "print",
-      "value": "当前固件版本：${fw_ver_before}；目标版本：0.0.13.0.0.9",
-      "label": "固件版本比对"
+      "value": "当前固件版本：${fw_ver_before}；目标版本：0.0.14.0.0.10（版本一致直接跳过升级，不一致才刷写）",
+      "label": "升级前版本校验"
      },
      {
       "type": "execute",
       "operation": "firmware_upgrade",
       "params": {
-       "target_version": "0.0.13.0.0.9",
-       "package_path": "D:\\PythonPro\\PythonPro-test\\src\\data\\firmware\\packages\\firmware-v0.0.13.0.0.9.bin",
+       "target_version": "0.0.14.0.0.10",
+       "firmware": "firmware-v0.0.14.0.0.10.bin@0.0.14.0.0.10",
+       "package_path": "D:\\烧录器\\A1SFirmware-v0.0.14.0.0.10\\firmware-v0.0.14.0.0.10.bin",
        "timeout_ms": 540000
       },
       "save_as": "fw_up"
@@ -183,7 +180,7 @@
       "type": "assert",
       "actual": "fw_up.ok",
       "operator": "truthy",
-      "expected": "固件在线升级未成功（原因见上方「固件在线升级结果」打印；可重测本项重试）"
+      "expected": "固件在线升级失败（原因见上方升级结果打印；可点【重测】重试）"
      },
      {
       "type": "execute",
@@ -193,15 +190,15 @@
      },
      {
       "type": "print",
-      "value": "${fw_ver_after}",
-      "label": "升级后版本回读"
+      "value": "升级后版本回读：${fw_ver_after}",
+      "label": "升级后独立复核"
      },
      {
       "type": "assert",
-      "actual": "${fw_ver_after}",
+      "actual": "fw_ver_after",
       "operator": "equals",
-      "expected": "0.0.13.0.0.9",
-      "message": "升级完成后固件版本与目标 0.0.13.0.0.9 不一致（详见上方版本回读）"
+      "expected": "0.0.14.0.0.10",
+      "message": "升级后固件版本应等于目标 0.0.14.0.0.10"
      },
      {
       "type": "execute",
@@ -223,8 +220,7 @@
       "expected": "Idle",
       "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
      }
-    ],
-    "retry_ask": true
+    ]
    },
    {
     "type": "test",

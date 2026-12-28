@@ -6,6 +6,8 @@
  */
 import { computed, inject, ref } from "vue";
 import Inspector from "./Inspector.vue";
+import ItemChartModal from "../components/ItemChartModal.vue";
+import type { ResolvedItemChart } from "../lib/itemCharts";
 import TimelineInsert from "./TimelineInsert.vue";
 import TimelinePalette from "./TimelinePalette.vue";
 import { createId, getAt, pathKey } from "./model";
@@ -117,6 +119,40 @@ function onLaneDrop(event: DragEvent, lane: Lane) {
   event.stopPropagation();
   ctl.dropAt(lane.stepsPath, lane.steps.length);
 }
+
+const chartPreviewOpen = ref(false);
+/** 编辑器内预览：按节点 charts 配置的曲线数与参考线生成示例波形展示弹窗样式；真实数值运行后在生产/调试/报告页看。 */
+const previewCharts = computed<ResolvedItemChart[]>(() =>
+  (props.node.charts || []).map((c, ci) => {
+    const rawSeries = Array.isArray(c.series) ? c.series : [];
+    const len = 8;
+    const palette = ["#ef4444", "#3b82f6", "#22c55e", "#d946ef", "#eab308", "#14b8a6"];
+    return {
+      title: `${c.title || `曲线 ${ci + 1}`}（示例预览）`,
+      y_unit: c.y_unit || "",
+      x_title: c.x_title || "",
+      auto_open: false,
+      x_labels: Array.from({ length: len }, (_, i) => String(i * 50)),
+      ref_lines: (Array.isArray(c.ref_lines) ? c.ref_lines : []).flatMap((l) => {
+        if (typeof l === "number") return [{ value: l, label: `${l}`, color: "#eab308" }];
+        if (l && typeof l === "object" && typeof (l as { value?: unknown }).value === "number") {
+          const v = (l as { value: number }).value;
+          return [{ value: v, label: `${v}`, color: "#eab308" }];
+        }
+        return [];
+      }),
+      series: rawSeries.slice(0, 6).map((s, si) => {
+        const name = typeof s === "string" ? s : String(s.name || s.values || `曲线${si + 1}`);
+        const color = typeof s === "string" ? palette[si % palette.length] : s.color || palette[si % palette.length];
+        return {
+          name,
+          color,
+          points: Array.from({ length: len }, (_, i) => Number((Math.sin(i * 0.7 + si) * (1 + si * 0.3)).toFixed(4))),
+        };
+      }),
+    };
+  }).filter((c) => c.series.length > 0),
+);
 </script>
 
 <template>
@@ -141,6 +177,16 @@ function onLaneDrop(event: DragEvent, lane: Lane) {
       <span v-if="node.retry_ask" class="flw-chip">失败询问</span>
       <span class="flw-chip type">{{ nodeLabels[type] }}</span>
       <div class="flw-ops" @click.stop>
+        <button
+          v-if="type === 'test' && (node.charts || []).length"
+          type="button"
+          class="node-chart-btn"
+          title="预览曲线图表弹窗（运行后显示实测曲线）"
+          aria-label="预览曲线图表弹窗"
+          @click.stop="chartPreviewOpen = true"
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 2v12h12M4.5 11l3-4 2.5 2 3.5-5" /></svg>
+        </button>
         <button type="button" title="上移" :disabled="index === 0" @click="ctl.move(path, -1)">↑</button>
         <button type="button" title="下移" :disabled="index >= siblingCount - 1" @click="ctl.move(path, 1)">↓</button>
         <button type="button" title="在本流程内复制（含分支内容）" @click="ctl.duplicate(path)">⧉</button>
@@ -194,10 +240,18 @@ function onLaneDrop(event: DragEvent, lane: Lane) {
       </div>
       <button v-if="type === 'parallel'" type="button" class="flw-branch-add" @click.stop="addBranch">＋ 添加分支</button>
     </div>
+    <ItemChartModal
+      :open="chartPreviewOpen"
+      :title="`${node.name || '测试项'} · 曲线预览`"
+      note="当前为流程编辑器预览（示例波形，示意弹窗样式）；真实曲线在运行 / 调试结束后于测试项旁点击曲线图标查看。曲线变量可在右侧「曲线图表」里修改。"
+      :charts="previewCharts"
+      @close="chartPreviewOpen = false"
+    />
   </div>
 </template>
 
 <style scoped>
+.node-chart-btn { display: inline-flex; align-items: center; justify-content: center; color: #22c55e !important; border-color: rgba(34, 197, 94, .4) !important; }
 .flw-card { position: relative; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); overflow: hidden; transition: border-color .12s, box-shadow .12s, background .12s; }
 .flw-card::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--rail, var(--border-strong)); }
 .flw-card:hover { border-color: var(--border-strong); }

@@ -206,7 +206,7 @@ CarveraProtocol（src/testsystem/protocols.py，保留流程所需的完整一�
 - **自动重连边界**：Makera Studio 30s 心跳超时后会主动断开并在 1s 后自动重连。当前手动会话如实上报 `heartbeat.ok=false` 并亮「心跳超时」徽标，不擅自断开用户正在排障的手动会话（TCP 断线重连底层 `CarveraProtocol` 原有机制仍保留）。
 - **`config.txt` 缓存与 `.VCal` 下载**：每次手动连接只下载一次 `/sd/config.txt`（A1S USB 实测约 0.5s），未做「MD5 相同取消下载用缓存」优化；相机视觉标定 `.VCal` 文件属于 CAM/视觉识别功能，手动页未自动下载。
 - **连续点动**：作为额外保留项（默认关闭），仍按进给速度分段下发 `move`（松手停止发新段，不主动发 0x18 急停）。Makera Studio 原生点动为步距式 `G91 G0`，建议日常使用步距模式。
-- **只读查询等锁而不是被拒**（2026-12-27）：`ManualCarveraSession.READ_OPS`（状态 / 诊断 / Config 读取 / 版本 / 机型 / SN / 时间 / 文件列表 / WiFi 与蓝牙扫描 / 发现 / 摄像头快照 / TF 卡检测，共 20 个只读操作）被另一条指令占着设备时等 `_cmd_lock` 最多 `READ_LOCK_TIMEOUT_S`（30 秒）再执行——设备诊断页的 2 秒轮询、机器配置页的整页读取不会再因为上一条指令（点动、回零、写入配置）还没回 ok 而满屏「设备忙」；会改设备的指令照旧立即 422 不排队，文件传输期间只读查询也立即 422。配套把机器配置页的整页读取改成逐条串行下发（`MachineConfigTab.vue`，此前 57 个 `config_get` 一次并发下发自己把自己挤成「设备忙」）。用例：`tests/test_debug_and_manual.py::test_manual_read_ops_wait_for_running_command_instead_of_rejecting`。
+- **只读查询等锁而不是被拒**（2026-12-27）：`ManualCarveraSession.READ_OPS`（状态 / 诊断 / Config 读取 / 版本 / 机型 / SN / 时间 / 文件列表 / WiFi 与蓝牙扫描 / 发现 / 摄像头快照 / TF 卡检测，共 19 个只读操作）被另一条指令占着设备时等 `_cmd_lock` 最多 `READ_LOCK_TIMEOUT_S`（30 秒）再执行——设备诊断页的 2 秒轮询、机器配置页的整页读取不会再因为上一条指令（点动、回零、写入配置）还没回 ok 而满屏「设备忙」；会改设备的指令照旧立即 422 不排队，文件传输期间只读查询也立即 422。配套把机器配置页的整页读取改成逐条串行下发（`MachineConfigTab.vue`，此前 57 个 `config_get` 一次并发下发自己把自己挤成「设备忙」）。用例：`tests/test_debug_and_manual.py::test_manual_read_ops_wait_for_running_command_instead_of_rejecting`。
 
 ## 6. 验证记录
 

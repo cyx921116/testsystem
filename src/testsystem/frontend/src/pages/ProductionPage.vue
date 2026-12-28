@@ -9,6 +9,8 @@ import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "..
 import { previewRunTestNodes } from "../flow/preview";
 import InteractionModal from "../components/InteractionModal.vue";
 import CameraLiveModal from "../components/CameraLiveModal.vue";
+import ItemChartModal from "../components/ItemChartModal.vue";
+import { extractItemCharts, visibleItemPrints, type ResolvedItemChart } from "../lib/itemCharts";
 import StatusBadge from "../components/StatusBadge.vue";
 import NavIcon from "../components/NavIcon.vue";
 import { data, loadMasterData, loadScripts, loadStationSettings, rememberFlow, rememberStation, savedFlow, savedStation } from "../stores/data";
@@ -27,6 +29,31 @@ import { toast, toastOnce } from "../stores/toast";
  */
 
 const dashboard = ref<DashboardData | null>(null);
+const chartModalState = ref<{ title: string; charts: ResolvedItemChart[] } | null>(null);
+const autoChartShown = new Set<string>();
+function itemChartsOf(item: RunItem): ResolvedItemChart[] {
+  return extractItemCharts(item);
+}
+function openItemCharts(item: RunItem) {
+  chartModalState.value = { title: `${item.name}（${item.status || ""}）`, charts: extractItemCharts(item) };
+}
+
+watch(() => run.value?.items, (items) => {
+  const currentRun = run.value;
+  if (!currentRun || !items?.length || chartModalState.value) return;
+  for (const item of items) {
+    if (!["PASS", "FAIL"].includes(item.status || "")) continue;
+    const charts = extractItemCharts(item);
+    const autoCharts = charts.filter((c) => c.auto_open);
+    if (!autoCharts.length) continue;
+    const sig = autoCharts.map((c) => `${c.title}:${c.series.map((s) => s.points.join(",")).join("|")}`).join("~");
+    const key = `${currentRun.id}:${item.item_id || item.name}:${sig}`;
+    if (autoChartShown.has(key)) continue;
+    autoChartShown.add(key);
+    chartModalState.value = { title: `${item.name} · 补偿后曲线`, charts: autoCharts };
+    break;
+  }
+}, { deep: true });
 const selectedProduct = ref<string | null>(null);
 const selectedStation = ref("");
 const selectedScriptId = ref<number | null>(null);
@@ -756,15 +783,22 @@ onUnmounted(() => {
               <td class="num">{{ String(index + 1).padStart(2, "0") }}</td>
               <td>
                 {{ item.name }}
+                <button
+                  v-if="itemChartsOf(item).length"
+                  type="button"
+                  class="lead-chart-btn"
+                  title="查看配置的变量曲线折线图"
+                  @click.stop="openItemCharts(item)"
+                ><NavIcon name="chart" /><span>曲线</span></button>
                 <!-- 长操作进行中：进度条 + 阶段说明（执行器把进度写在 message 里，形如「机器升级 45%：…」） -->
                 <span v-if="runningProgress(item)" class="item-progress">
                   <span class="item-progress-track" role="progressbar" aria-label="当前测试项进度" :aria-valuenow="runningProgress(item)!.percent" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: `${runningProgress(item)!.percent}%` }" /></span>
                   <span class="item-progress-text" :title="`${runningProgress(item)!.label} ${runningProgress(item)!.percent}% · ${runningProgress(item)!.detail}`">{{ runningProgress(item)!.label }} {{ runningProgress(item)!.percent }}% · {{ runningProgress(item)!.detail }}</span>
                 </span>
                 <span v-else-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message" :class="{ 'skip-message': item.status === 'SKIP' }">{{ item.message }}</span>
-                <details v-if="item.prints?.length" class="item-prints">
-                  <summary class="text-button">打印（{{ item.prints.length }} 条）</summary>
-                  <pre>{{ item.prints.map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
+                <details v-if="visibleItemPrints(item.prints).length" class="item-prints">
+                  <summary class="text-button">打印（{{ visibleItemPrints(item.prints).length }} 条）</summary>
+                  <pre>{{ visibleItemPrints(item.prints).map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
                 </details>
               </td>
               <td class="mono" :title="displayValue(item.actual)">{{ displayValue(item.actual) }}</td>
@@ -830,6 +864,13 @@ onUnmounted(() => {
     <InteractionModal :run="run" @done="refreshRun" />
     <!-- 流程里的摄像头实时画面动作：运行停在这类动作上时弹窗显示设备摄像头实时画面 -->
     <CameraLiveModal :run="run" @done="refreshRun" />
+    <!-- 通用测试项曲线弹窗（节点 charts 配置驱动） -->
+    <ItemChartModal
+      :open="!!chartModalState"
+      :title="chartModalState?.title"
+      :charts="chartModalState?.charts || []"
+      @close="chartModalState = null"
+    />
   </div>
 </template>
 
@@ -991,6 +1032,9 @@ onUnmounted(() => {
 .item-progress-text { display: block; margin-top: 2px; color: var(--text-3); font-size: 12px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* “打印变量”动作的输出：默认收起，点开看每条“显示名 = 值” */
 .item-prints pre { max-height: 160px; overflow: auto; margin: 6px 0 2px; padding: 6px 8px; background: var(--surface-3); border-radius: 6px; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
+.lead-chart-btn { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; padding: 1px 7px; border: 1px solid rgba(34, 197, 94, .45); border-radius: 5px; background: rgba(34, 197, 94, .1); color: #22c55e; font-size: 11px; line-height: 1.5; cursor: pointer; vertical-align: middle; }
+.lead-chart-btn:hover { background: rgba(34, 197, 94, .2); }
+.lead-chart-btn :deep(svg) { width: 13px; height: 13px; }
 /* 测试项行底色：结果语义色的淡淡一层 */
 .row-pass { background: color-mix(in srgb, var(--pass) 7%, transparent); }
 .row-skip { background: color-mix(in srgb, var(--warning) 6%, transparent); }

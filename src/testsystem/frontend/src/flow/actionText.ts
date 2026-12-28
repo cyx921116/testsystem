@@ -24,7 +24,13 @@ export function actionSummary(action: Record<string, any>): string {
       return keys.length ? `读取 ${keys.length} 个信号` : "未选择信号";
     }
     case "set":
+      if (action.append === true) return `${text(action.variable)} 追加 ${text(action.value)}`;
       return [text(action.variable), "=", text(action.value)].filter(Boolean).join(" ");
+    case "foreach": {
+      const cnt = Array.isArray(action.actions) ? action.actions.length : 0;
+      const items = Array.isArray(action.items) ? `[${action.items.join(", ")}]` : String(action.items ?? "");
+      return `遍历 ${text(items, 40)}（循环变量 ${text(action.variable || "item", 12)}，${cnt} 个动作）`;
+    }
     case "calc":
       return [text(action.variable), "=", text(action.expression)].filter(Boolean).join(" ");
     case "extract":
@@ -48,6 +54,8 @@ export function actionSummary(action: Record<string, any>): string {
     case "confirm":
     case "camera_view":
       return text(action.message);
+    case "manual_jog":
+      return `手动点动（轴 ${Array.isArray(action.axes) ? action.axes.join("/") : "X/Y/Z"}）· ${text(action.message, 36)}`;
     case "input": {
       // 是非题（弹窗是「是 / 否」按钮）在摘要里标出来：列表上一眼能看出哪些输入项不用填数
       const form = resolveInputMode(action);

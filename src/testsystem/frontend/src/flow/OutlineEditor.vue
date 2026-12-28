@@ -1559,11 +1559,11 @@ function onInspectorDuplicate() {
 .outline-empty p { margin: 0; max-width: 420px; line-height: 1.7; }
 
 .outline-select-hint { padding: 6px 12px; border-top: 1px solid var(--border); color: var(--text-3); font-size: 10.5px; text-align: center; background: var(--surface); }
-.outline-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+.outline-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--surface); }
 .outline-detail-head { display: flex; align-items: center; justify-content: space-between; flex: none; height: 32px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--border); color: var(--text-3); font-size: 11px; }
 .outline-detail-close { display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: none; border-radius: 5px; background: transparent; color: var(--text-3); font-size: 15px; line-height: 1; }
 .outline-detail-close:hover { background: var(--surface-3); color: var(--text); }
-.outline-detail :deep(.pilot-inspector-content) { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px 16px; }
+.outline-detail :deep(.pilot-inspector-content) { flex: 1; min-width: 0; max-width: 100%; min-height: 0; overflow-y: auto; overflow-x: hidden; box-sizing: border-box; padding: 12px 14px 16px; }
 @media (max-width: 700px) {
   .outline-search { width: 120px; }
   .outline-search:focus { width: 100%; }

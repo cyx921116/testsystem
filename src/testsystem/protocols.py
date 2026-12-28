@@ -84,6 +84,7 @@ from .data_codec import CODEC_OVERRIDE_KEYS, decode_payload, encode_payload
 from .flasher import jlink_interface
 from .hostwifi import HostAp, HostWifiError, connect_hotspot, find_network, strongest
 from .protocol_definitions import PROTOCOL_DEFINITIONS
+from .sad350 import SAD350_OPERATIONS, Sad350Error, Sad350Link
 from .serial_ports import describe_serial_error, resolve_carvera_port
 from .utils import log_exception, resolve_path
 
@@ -101,6 +102,14 @@ _SIM_CAMERA_JPEG_B64 = (
 def _local_basename(raw_path: str) -> str:
     """跨平台取文件名：Windows 反斜杠和 POSIX 斜杠都能正确取到末段（Linux 跑含 Windows 路径的流程配置也适用）。"""
     return str(raw_path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+
+
+def _bundled_nc_dir() -> Path:
+    """随程序分发的内置 NC 目录：PyInstaller 冻结版在 ``_MEIPASS/testsystem/nc``（即程序目录 _internal 下），源码运行用 ``src/data/nc``。"""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass) / "testsystem" / "nc"
+    return Path(__file__).resolve().parents[1] / "data" / "nc"
 
 
 def _missing_windows_drive(raw_path: str) -> bool:
@@ -844,14 +853,37 @@ class CanProtocol(BaseProtocol):
 
 
 class ModbusProtocol(BaseProtocol):
-    """Modbus（pymodbus）：TCP/RTU 两种模式，execute 提供寄存器/线圈读写。"""
+    """Modbus（pymodbus）：TCP/RTU 两种模式，execute 提供寄存器/线圈读写；
+    工作模式为 ``sad350`` 时改走 SAD350 光栅尺规约（中文操作名、CRC16-Modbus 帧）。"""
 
     def __init__(self, config: dict[str, Any]):
         super().__init__(config)
         self.client: Any = None
+        self.sad350: Sad350Link | None = None
+
+    def _is_sad350_mode(self) -> bool:
+        """当前通讯项是否配置为光栅尺模式。"""
+        return str(self.config.get("mode", "tcp")).strip().lower() == "sad350"
+
+    def _sad350_link(self) -> Sad350Link:
+        """懒创建 SAD350 串口链路（配置键复用 Modbus 的串口/波特率/设备 ID/超时）。"""
+        if self.sad350 is None:
+            try:
+                self.sad350 = Sad350Link(self.config)
+            except Sad350Error as exc:
+                raise ProtocolError(str(exc)) from exc
+        return self.sad350
 
     def connect(self) -> None:
-        """按 mode 建立 TCP 或 RTU 连接；失败抛 ProtocolError。"""
+        """按 mode 建立 TCP/RTU/光栅尺串口连接；失败抛 ProtocolError。"""
+        if self._is_sad350_mode():
+            link = self._sad350_link()
+            try:
+                link.open()
+            except Sad350Error as exc:
+                raise ProtocolError(str(exc)) from exc
+            self.connected = True
+            return
         if self.connected and self.client is not None:
             return
         try:
@@ -883,7 +915,21 @@ class ModbusProtocol(BaseProtocol):
         self.connected = True
 
     def execute(self, operation: str, params: dict[str, Any]) -> Any:
-        """执行 Modbus 操作：读保持/输入寄存器、读线圈/离散量、写单寄存器/线圈。"""
+        """执行 Modbus 操作；光栅尺模式走 SAD350 中文操作（读坐标/状态/单位、清零回读等）。"""
+        if operation in SAD350_OPERATIONS or self._is_sad350_mode():
+            if operation not in SAD350_OPERATIONS:
+                raise ProtocolError(
+                    f"当前通讯项是光栅尺模式（SAD350），不支持 Modbus 操作：{operation}；请选择中文光栅尺操作"
+                )
+            link = self._sad350_link()
+            try:
+                return link.run(operation, params or {})
+            except Sad350Error as exc:
+                self.close()
+                raise ProtocolError(str(exc)) from exc
+            except Exception as exc:
+                self.close()
+                raise ProtocolError(f"光栅尺操作失败（设备可能断联）：{exc}") from exc
         self.connect()
         client = self.client
         if client is None:
@@ -924,8 +970,33 @@ class ModbusProtocol(BaseProtocol):
             return result.bits[:count]
         return "OK"
 
+    def test_connection(self) -> dict[str, Any]:
+        """测试连接：光栅尺模式实际读取一次坐标并回显 X/Y/Z，普通 Modbus 验证连接。"""
+        if self._is_sad350_mode():
+            link = self._sad350_link()
+            try:
+                fields = link.probe()
+            except Sad350Error as exc:
+                self.close()
+                raise ProtocolError(str(exc)) from exc
+            return {
+                "ok": True,
+                "message": (
+                    f"光栅尺通讯正常：X轴={fields.get('X轴坐标')}，"
+                    f"Y轴={fields.get('Y轴坐标')}，Z轴={fields.get('Z轴坐标')}"
+                ),
+            }
+        self.connect()
+        return {"ok": True, "message": "Modbus 连接成功"}
+
     def close(self) -> None:
-        """关闭 Modbus 客户端并复位连接标记。"""
+        """关闭 Modbus 客户端/光栅尺串口并复位连接标记。"""
+        link, self.sad350 = self.sad350, None
+        if link is not None:
+            try:
+                link.close()
+            except Exception:
+                pass
         client, self.client = self.client, None
         if client is not None:
             try:
@@ -3779,6 +3850,14 @@ class CarveraProtocol(BaseProtocol):
             return self._raw_frame(params, timeout)
         if operation == "write_local_file":
             return self._write_local_file(params)
+        if operation == "write_excel":
+            from .excel_table import ExcelTableError, write_excel_file
+
+            base = Path(str(self.config.get("local_export_root") or (Path(__file__).resolve().parents[2] / "data")))
+            try:
+                return write_excel_file(params, base / "excel_tables")
+            except ExcelTableError as exc:
+                raise ProtocolError(str(exc)) from exc
         raise ProtocolError(f"不支持的 Carvera 操作：{operation}")
 
     def _write_local_file(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3934,18 +4013,21 @@ class CarveraProtocol(BaseProtocol):
 
     @staticmethod
     def _resolve_local_existing_file(raw_path: str, subdir: str | Path) -> Path:
-        """本地源文件（NC / 固件包）查找：优先用流程给的路径，不存在时按文件名到运行数据目录对应子目录找。
+        """本地源文件（NC / 固件包）查找：原路径 → <data_dir>/<subdir>/ → 发布包内置 NC 目录 → 旧兼容目录。
 
-        流程库里可能保存了开发机绝对路径（如 D:\\PythonPro\\...\\data\\nc\\x.nc），换到产线机器解压到其它盘符
-        或目录后原路径不存在；回退到 <data_dir>/<subdir>/<文件名> 后发布包开箱即用。都找不到时返回原路径，
-        由调用方原有的文件读取报错原样抛出。
+        流程推荐写相对路径 ``nc/<文件名>``：开发机源码运行命中 <data_dir>/nc/（默认 data/nc），产线全新电脑
+        数据目录为空时自动命中发布包内置 ``_internal/testsystem/nc/``。也兼容旧流程存下的开发机绝对路径
+        （原路径不存在时同样按文件名回退查找）。都找不到时返回原路径，由调用方原有报错抛出。
         """
         p = Path(str(raw_path))
         if p.is_file():
             return p
         rel = Path(str(subdir).replace("\\", "/")) / _local_basename(raw_path)
-        candidates = [
-            Path(data_dir()) / rel,
+        candidates = [Path(data_dir()) / rel]
+        subdir_name = Path(str(subdir).replace("\\", "/")).name
+        if subdir_name == "nc":
+            candidates.append(_bundled_nc_dir() / _local_basename(raw_path))
+        candidates += [
             Path(sys.executable).resolve().parent / "data" / rel,
             Path(__file__).resolve().parents[2] / "src" / "data" / rel,
         ]
@@ -4790,6 +4872,10 @@ class CarveraProtocol(BaseProtocol):
                 if candidate.is_file():
                     local_path = candidate
                     break
+        if not local_path.is_file():
+            bundled = _bundled_nc_dir() / _local_basename(local_raw)
+            if bundled.is_file():
+                local_path = bundled
         remote_path = self._required(params, "path")
         try:
             data = local_path.read_bytes()

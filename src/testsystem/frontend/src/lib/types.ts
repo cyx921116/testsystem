@@ -258,8 +258,12 @@ export interface RunInteraction {
   run_id: string;
   /** retry_ask：测试项勾了「失败后询问是否重测」，断言/执行失败后弹窗让操作员决定重测与否；
    *  continue_ask：测试项 on_fail=stop 且生产执行台开启失败询问，失败后弹窗让操作员决定是否继续后续测试 */
-  kind: "confirm" | "input" | "camera_view" | "retry_ask" | "continue_ask";
+  kind: "confirm" | "input" | "camera_view" | "manual_jog" | "retry_ask" | "continue_ask";
   message: string;
+  /** manual_jog 才有：允许点动的轴列表、默认步距与进给 */
+  axes?: string[];
+  step?: number;
+  feed?: number;
   /** 可选详细说明：弹窗里默认折叠在「查看详细说明」下，员工点开才看 */
   detail?: string;
   item_path: string;
@@ -337,7 +341,7 @@ export interface ProtocolField {
   placeholder?: string;
   help?: string;
   options?: { value: string; label: string }[];
-  depends_on?: { key: string; value: string };
+  depends_on?: { key: string; value?: string; values?: string[] };
 }
 
 /** 通讯项摘要：连接参数、下发转换、响应解析各一句话（不使用通用编解码的协议后两句为空串）。 */

@@ -426,6 +426,7 @@ class ControlFlowRunner:
                     ):
                         self._mark_continue(path)
                 break
+        self.service._emit_item_charts(step, context, item_prints, attempt)
         duration = max(0, round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"]))
         self.db.execute(
             "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "

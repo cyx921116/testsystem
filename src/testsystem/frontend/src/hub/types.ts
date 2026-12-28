@@ -818,6 +818,13 @@ export interface HubReport {
   deleted_by: string | null;
 }
 
+export interface HubReportAttachment {
+  filename: string;
+  name: string;
+  item_id?: string;
+  bytes?: number;
+}
+
 /** 报告详情：列表字段 + 完整报告 JSON（测试项、控制流、烧录记录） */
 export interface HubReportImage {
   filename: string;
@@ -829,6 +836,7 @@ export interface HubReportImage {
 export interface HubReportDetail extends HubReport {
   summary: { total?: number; passed?: number; failed?: number; skipped?: number } & Record<string, unknown>;
   images?: HubReportImage[];
+  attachments?: HubReportAttachment[];
   items: {
     item_id?: string;
     name: string;

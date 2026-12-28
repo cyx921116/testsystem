@@ -54,7 +54,8 @@ TFCARD_EXPECTED_FILES = 55
 TFCARD_EXPECTED_BYTES = 17556279
 LED_NC_NAME = "led-fatigue-test-a1s.nc"
 LED_NC_REMOTE = f"/sd/gcodes/{LED_NC_NAME}"
-LED_NC_LOCAL = str((ROOT / "data" / "nc" / LED_NC_NAME).resolve())
+#: 可移植相对路径：运行期依次解析 原相对路径 → <data_dir>/nc/ → 发布包内置 NC 目录（不绑定开发机盘符）
+LED_NC_LOCAL = f"nc/{LED_NC_NAME}"
 CAMERA_HOST = "192.168.4.1"
 
 

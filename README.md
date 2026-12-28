@@ -6,6 +6,8 @@
 
 - [新手开发指南](docs/BEGINNER_GUIDE.md)：面向有基础 Python、无前端经验的维护者，从跑起来到动手改代码的八个任务。
 - [用户使用手册](docs/USER_MANUAL.md)：按页面说明登录、生产测试、老化测试、流程编排（含流程下载 / 导入与 Excel 表格导入）、通讯配置、固件烧录、MES 集成、报告中心、系统设置（工位策略 / 数据备份 / 操作日志）与账号权限的日常操作。
+- [A1S TF 卡升级与目录机制](docs/A1S_TFCARD_UPGRADE.md)：A1S 空卡 / TF 卡整包、固件聚合包 OTA、目录与上传机制的固件反汇编实证与现场排查。
+- [SAD350 光栅尺通讯](docs/SAD350_GRATING.md)：封装在 Modbus 协议下的光栅尺通讯项（0x41/0x42/0x43/0x45、中文读写操作、稳定读取与清零回读校验）。
 - [部署手册](docs/DEPLOY.md)：构建 Windows / Linux 发布包、Windows 免安装与开机自启、Linux systemd 服务、配置文件与环境变量、自检命令、日志、升级、备份与迁移。
 - [主数据服务端控制台使用手册](docs/HUB_CONSOLE.md)：看板、统计、流程发布与下发、固件、维修、终端与账号；指标口径与常见问题。
 - [主数据服务端部署手册](docs/HUB_DEPLOY.md)：Windows / Linux / NAS（Docker）部署、让异地同事访问到的网络做法、两级部署与排障。
@@ -14,6 +16,9 @@
 - [接口参考](docs/API.md)：全部后端接口的地址、权限、请求 / 返回字段和错误码，以及每个接口的调用示例；对接或排查接口问题时查这一份。
 - [变更记录](docs/CHANGELOG.md)：每个版本改了什么、接口和流程格式有哪些变化、升级或对接时要改哪里。
 - [控制流与图形编辑器开发说明](docs/CONTROL_FLOW.md)：条件、并行、循环、子流程、v2 JSON、执行语义和前端构建。
+- [测试项收尾清理与立即中止机制](docs/TEST_ITEM_CLEANUP_AND_ABORT.md)：测试项 `cleanup_actions`、收尾屏障与操作员立即中止的行为、影响和脚本规范。
+- [手动控制交互说明](docs/MANUAL_INTERACTION.md)：手动控制 / 设备诊断 / 机器配置与 Carvera 的交互时序、只读等锁、点动预检和排障对照。
+- [终端调试模式](docs/DEV_DEBUG.md)：开发调试模式、环境隔离与“新终端默认关闭同步”的配置边界。
 - [机器 WiFi 双模式与通讯文档](docs/WIFI.md)：机器作为 STA 客户端（蓝牙配网/自动重连）与作为 SoftAP 被电脑连接（热点参数、UDP 广播、TCP 控制台）双模式并存的行为、测试流程中段切换 WiFi 通讯（`switch_transport`/`wifi_ap_info`）、通讯配置口径与注意事项排障表。
 - [蓝牙配网（BluFi）与蓝牙 BLE 通讯标准化文档](docs/BLUFI.md)：`ble_provision` 动作在流程里直接调用（配网不需要蓝牙通讯项）、协议正确语义（与规约差异以它为准）、真机踩坑全记录、故障排查表，以及「蓝牙 BLE」通讯项（通用 GATT 收发）的配置与两者选型对照。
 - [固件烧录框架开发说明](docs/FIRMWARE_FLASH.md)：固件仓、烧录后端、烧录记录和接入主系统的路线。
@@ -175,11 +180,11 @@ npm run build
 {"type": "extract", "source": "${reply}", "pattern": "V([\\d.]+)", "variable": "voltage"}
 ```
 
-有些项目要人参与：打开指示灯 / 蜂鸣器后得有人看到、听到才继续，校准时要按外部仪表的读数填一个数。用「人工确认」「人工输入数值」两个动作，流程运行到这里会**弹窗暂停**，员工处理后经 `POST /api/test-runs/{run_id}/interaction` 受理才往下走：
+有些项目要人参与：打开指示灯 / 蜂鸣器后得有人看到、听到才继续，校准时要按外部仪表的读数填一个数，或者要人看摄像头实时画面确认。用「人工确认」「人工输入数值」「摄像头实时画面」动作，流程运行到这里会**弹窗暂停**，员工处理后经 `POST /api/test-runs/{run_id}/interaction` 受理才往下走。提示文字和可选折叠详细说明（`detail`，弹窗里默认收在「查看详细说明」下）支持 `${变量}`，以及 `**强调**` 与 `[red]文字[/red]`（红 / 橙 / 黄 / 绿 / 青 / 蓝）高亮标记；输入支持数值、是 / 否按钮与文本输入框：
 
 ```json
 {"type": "send", "data": "AT+LED=RED,BUZZ=ON"},
-{"type": "confirm", "message": "红灯已亮、蜂鸣器已响，请确认后继续", "timeout_ms": 60000},
+{"type": "confirm", "message": "**红灯已亮、蜂鸣器已响**，请确认后继续", "detail": "目视红灯与蜂鸣器状态", "timeout_ms": 60000},
 {"type": "input", "message": "请输入外部仪表读到的电压", "variable": "cal_voltage", "unit": "V",
  "min": 0, "max": 100, "send_data": "AT+CAL=${cal_voltage}\r\n"}
 ```

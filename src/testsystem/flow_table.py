@@ -227,6 +227,8 @@ DETAIL_ACTION_LABELS: dict[str, str] = {
     "camera_view": "摄像头实时画面",
     "ble_provision": "蓝牙配网",
     "probe_alloc": "探针地址分配",
+    "foreach": "循环遍历",
+    "manual_jog": "手动点动调节",
 }
 DETAIL_ACTION_ALIASES = {
     **ACTION_ALIASES,
@@ -1618,6 +1620,8 @@ _ACTION_EXPORT_CORE_KEYS: dict[str, frozenset[str]] = {
     "camera_view": frozenset({"type", "message", "host"}),
     "ble_provision": frozenset({"type", "ssid", "password", "device_name", "device_address", "save_as"}),
     "probe_alloc": frozenset({"type"}),
+    "foreach": frozenset({"type"}),
+    "manual_jog": frozenset({"type", "message"}),
 }
 
 

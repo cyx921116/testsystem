@@ -102,7 +102,7 @@ from .flow_table import FlowTableError, export_workbook, import_table, template_
 from .maintenance import Maintenance
 from .mes import MESUploadError, MESUploadInProgress, MESUploader, build_payload
 from .mes_master import MESMasterConflictError, MESMasterData, MESMasterError, MESMasterMissingError, MESSyncError
-from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS, describe_comm_config
+from .protocol_definitions import DEFAULT_PROTOCOL_CONFIGS, PRESET_COMM_ITEMS, describe_comm_config
 from .protocols import ProtocolError, create_protocol, discover_carvera_devices, protocol_type_info
 from .signals import SignalError, normalize_signals, read_signals, signal_catalog
 from .updater import (
@@ -831,12 +831,24 @@ def _flow_comm_names(definition: dict[str, Any]) -> list[str]:
     屏蔽（disabled）的测试项不会执行，不占用通讯资源，也不该因为它们引用的硬件忙而拦住整次运行。
     """
     names: list[str] = []
+    def collect_action_comms(actions: Any) -> None:
+        for action in actions or []:
+            if not isinstance(action, dict):
+                continue
+            cname = action.get("comm")
+            if cname and isinstance(cname, str) and cname not in names:
+                names.append(cname)
+            if isinstance(action.get("actions"), list):
+                collect_action_comms(action["actions"])
+
     for node in iter_test_nodes(definition):
         if node.get("disabled"):
             continue
         name = str(node.get("comm") or node.get("protocol") or "")
         if name and name not in names:
             names.append(name)
+        collect_action_comms(node.get("actions"))
+        collect_action_comms(node.get("cleanup_actions"))
     return names
 
 
@@ -1531,7 +1543,7 @@ def _comm_item(row: sqlite3.Row) -> dict[str, Any]:
         "protocol": protocol_type,
         "protocol_label": info["label"],
         "label": row["label"] or info["label"],
-        "builtin": row["name"] == protocol_type,
+        "builtin": row["name"] == protocol_type or row["name"] in PRESET_COMM_ITEMS,
         "description": info["description"],
         "fields": info["fields"],
         "driver_available": info["driver_available"],
@@ -1618,7 +1630,7 @@ def rename_comm_item(name: str, payload: CommItemLabelPayload) -> dict[str, Any]
     if row is None:
         raise HTTPException(404, "通讯项不存在")
     protocol_type = row["protocol"] or row["name"]
-    if protocol_type == name:
+    if protocol_type == name or name in PRESET_COMM_ITEMS:
         raise HTTPException(409, "内置通讯项不能改名")
     label = payload.label.strip()
     if not label:
@@ -1656,7 +1668,7 @@ def delete_comm_item(name: str) -> dict[str, Any]:
     row = database.one("SELECT * FROM protocol_configs WHERE name = ?", (name,))
     if row is None:
         raise HTTPException(404, "通讯项不存在")
-    if (row["protocol"] or row["name"]) == name:
+    if (row["protocol"] or row["name"]) == name or name in PRESET_COMM_ITEMS:
         raise HTTPException(409, "内置通讯项不能删除")
     referencing = [
         script["name"]
@@ -3654,7 +3666,7 @@ class InteractionPayload(BaseModel):
     retry_ask 失败重测弹窗里选择重测 / skip 不重测按失败策略 / continue 本项失败后继续后续测试。"""
 
     interaction_id: str = Field(min_length=1, max_length=128)
-    action: str = Field(pattern="^(confirm|input|camera_view|abort|retry|skip|retry_ask|continue)$")
+    action: str = Field(pattern="^(confirm|input|camera_view|manual_jog|abort|retry|skip|retry_ask|continue)$")
     # input 时为员工输入的数值（整数保持整数：填 5 下发就是 5，不是 5.0）；input_mode=text 时为文本字符串
     # （编号类可含字母）；严格类型避免把数字模式下的文本 "12.5" 偷偷转成数值，confirm/abort 不带。
     value: StrictInt | StrictFloat | StrictStr | None = None
@@ -3676,6 +3688,31 @@ def respond_interaction(run_id: str, payload: InteractionPayload) -> dict[str, A
     if result == "invalid":
         raise HTTPException(422, detail)
     return _run(run_id)
+
+
+class JogCommandPayload(BaseModel):
+    """通用手动点动弹窗（manual_jog 交互）内的指令：status 状态 / move 点动 / unlock 解锁 / home 回零 / resume 恢复 / hold 暂停。"""
+
+    interaction_id: str = Field(min_length=1, max_length=128)
+    command: str = Field(pattern="^(status|move|unlock|home|resume|hold)$")
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post("/api/test-runs/{run_id}/jog")
+def run_manual_jog(run_id: str, payload: JogCommandPayload) -> dict[str, Any]:
+    """手动点动弹窗内的点动/状态/解锁/回零/恢复/暂停指令：通过本次运行自己的设备连接下发。
+
+    权限与 /interaction 相同（/api/test-runs 通配规则：生产测试或流程编排）；弹窗关闭后不可再下发。
+    """
+    from .protocols import ProtocolError
+
+    if database.one("SELECT 1 FROM test_runs WHERE id = ?", (run_id,)) is None:
+        raise HTTPException(404, "测试运行记录不存在")
+    try:
+        result = executor.manual_jog(run_id, payload.interaction_id, payload.command, payload.params)
+    except ProtocolError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"ok": True, "status": result}
 
 
 class CameraInspectFramePayload(BaseModel):

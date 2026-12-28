@@ -42,6 +42,9 @@ def load_frontend_maps() -> tuple[set[str], dict[str, set[str]]]:
     txt = CONSTANTS_TS.read_text(encoding="utf-8")
     ops_body = _extract_balanced(txt, "export const carveraOperations")
     fe_ops = {a or b for a, b in re.findall(r'^\s{2}(?:([A-Za-z_]\w*)|"([^"]+)")\s*:', ops_body, flags=re.M)}
+    # 光栅尺中文操作（挂在 Modbus 协议下）也属于 execute 操作下拉表
+    sad_body = _extract_balanced(txt, "export const sad350Operations")
+    fe_ops |= set(re.findall(r'^\s{2}"([^"]+)"\s*:', sad_body, flags=re.M))
 
     arrays: dict[str, str] = {}
     for m in re.finditer(r'(?:const|export const)\s+(\w+)\s*:[^=\n]*=\s*\[', txt):
@@ -251,9 +254,9 @@ def test_flow_editor_materializes_visible_defaults_and_jlink_default_op() -> Non
 
     af = ACTION_FIELDS_VUE.read_text(encoding="utf-8")
     change_fn = af[af.index("function onOperationChange"):af.index("function inputValue")]
-    assert "defaultExecuteParams(nextOp, props.protocol)" in change_fn
+    assert "defaultExecuteParams(nextOp, effectiveProtocol.value)" in change_fn
     assert "params: {}" not in change_fn
-    assert "...defaultExecuteParams(operation.value, props.protocol)" in af
+    assert "...defaultExecuteParams(operation.value, effectiveProtocol.value)" in af
 
 
 def test_carvera_manual_required_validation_and_negative_jog_defaults() -> None:

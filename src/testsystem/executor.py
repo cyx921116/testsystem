@@ -36,6 +36,7 @@ from .blufi import (
 from .compiler import resolve_finish_actions
 from .data_codec import CODEC_OVERRIDE_KEYS, DataCodecError, build_frame, parse_frame
 from .database import DEFAULT_FLASHER_CONFIG, Database
+from .item_charts import ITEM_CHART_PRINT_LABEL, resolve_item_charts
 from .flasher import (
     FlashError,
     build_flash_record,
@@ -44,7 +45,7 @@ from .flasher import (
     resolve_flasher_profile,
     with_serial_port,
 )
-from .protocols import BaseProtocol, CommandInterrupted, ProtocolError, create_protocol, discover_carvera_devices
+from .protocols import BaseProtocol, CarveraProtocol, CommandInterrupted, ProtocolError, create_protocol, discover_carvera_devices
 from .report_export import save_report_local
 from .signals import SignalError, read_signals
 from .utils import (
@@ -361,7 +362,7 @@ PRINT_MAX_CHARS = 4000
 #: 调试结束后仍保留最终调试状态（变量快照、打印输出）的运行个数，超出淘汰最早的
 DEBUG_HISTORY_LIMIT = 32
 # 人工交互超时文案的动词：按动作类型给“人工确认/人工输入/人工画面查看超时”
-_KIND_VERBS = {"confirm": "确认", "input": "输入", "camera_view": "画面查看"}
+_KIND_VERBS = {"confirm": "确认", "input": "输入", "camera_view": "画面查看", "manual_jog": "手动点动"}
 # 设备摄像头实时流的固定端口与 WebSocket 路径：A1S 主板（ESP32 模块）固件写死的常量
 CAMERA_PORT = 82
 # ${...} 占位符：与 utils.render_template 的模板语法一致
@@ -512,7 +513,12 @@ def _calc_value(action: dict[str, Any], context: dict[str, Any], assertions: lis
                 value = resolve_path(context, name)
             except KeyError:
                 raise StepFailure(f"计算表达式失败：未定义的变量 {name}", assertions=assertions) from None
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
+            if isinstance(value, list):
+                if len(value) > 2000 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in value):
+                    raise StepFailure(f"计算表达式失败：变量 {name} 的数组元素必须全部为有限数值", assertions=assertions)
+                replacements[name] = "[" + ", ".join(repr(float(v)) for v in value) + "]"
+                continue
+            elif isinstance(value, bool) or not isinstance(value, (int, float)):
                 if not isinstance(value, str) or not _CALC_NUMBER_TEXT.fullmatch(value.strip()):
                     raise StepFailure(
                         f"计算表达式失败：变量 {name} 的值不是数值（{value!r}）", assertions=assertions,
@@ -934,6 +940,7 @@ class TestExecutor:
         # 待处理的人工交互（interaction_id → 会话）：confirm/input 动作运行到这里时登记，
         # 员工在页面上确认/输入后由 API 线程受理唤醒
         self.interactions: dict[str, _Interaction] = {}
+        self._jog_handlers: dict[str, Callable[[str, dict[str, Any]], Any]] = {}
         # 已被操作员终止的运行（run_id 集合）：终止后这次运行里新登记的弹窗直接按终止退出，运行收尾时清除
         self.aborted_runs: set[str] = set()
         # 每次运行创建过的协议连接（含并行分支连接）：点停止/中止/弹窗终止时跨线程立即打断在途通讯
@@ -1199,6 +1206,86 @@ class TestExecutor:
                 if not interaction.closed and interaction.request["run_id"] == run_id
             ]
 
+    def manual_jog(self, run_id: str, interaction_id: str, command: str, params: dict[str, Any]) -> Any:
+        """通用手动点动弹窗（manual_jog 交互）期间的指令下发：走本次运行已建立的连接。
+
+        只允许当前处于打开状态的 manual_jog 弹窗调用；执行与关闭统一校验交互状态，弹窗关闭后句柄注销不可再用。
+        """
+        with self._interaction_lock:
+            interaction = self.interactions.get(interaction_id)
+            if (
+                interaction is None or interaction.closed or interaction.command is not None
+                or interaction.request.get("run_id") != run_id
+                or interaction.request.get("kind") != "manual_jog"
+            ):
+                raise ProtocolError("手动点动弹窗不存在或已关闭")
+            handler = self._jog_handlers.get(interaction_id)
+            if run_id in self.aborted_runs:
+                raise ProtocolError("本次测试正在终止，禁止继续手动点动")
+        if handler is None:
+            raise ProtocolError("手动点动通道未就绪")
+        try:
+            return handler(command, params)
+        except ProtocolError:
+            raise
+        except CommandInterrupted as exc:
+            raise ProtocolError(f"手动点动已被打断：{exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - 设备错误文案透传给弹窗操作员
+            raise ProtocolError(f"手动点动执行失败：{exc}") from exc
+
+    def _run_manual_jog_command(
+        self, protocol: BaseProtocol, command: str, params: dict[str, Any], allowed_axes: list[str]
+    ) -> dict[str, Any]:
+        def status() -> dict[str, Any]:
+            result = protocol.execute("status", {"timeout_ms": 8000})
+            return result if isinstance(result, dict) else {"state": str(result)}
+
+        if command == "status":
+            return status()
+        if command == "unlock":
+            protocol.execute("unlock", {"timeout_ms": 10000})
+            return status()
+        if command == "home":
+            protocol.execute("home", {"timeout_ms": 120000})
+            protocol.execute("wait_motion", {"timeout_ms": 120000, "settle_ms": 400, "poll_ms": 100})
+            return status()
+        if command == "resume":
+            protocol.execute("resume_hold", {"timeout_ms": 10000})
+            return status()
+        if command == "hold":
+            protocol.execute("hold", {"timeout_ms": 10000})
+            return status()
+        if command == "move":
+            axis = str(params.get("axis") or "").strip().upper()
+            if axis not in allowed_axes or axis not in ("X", "Y", "Z", "A"):
+                raise ProtocolError(f"轴 {axis!r} 不在本弹窗允许点动的轴范围 {allowed_axes} 内")
+            try:
+                distance = float(params.get("distance"))
+                feed = float(params.get("feed") or 600)
+            except (TypeError, ValueError):
+                raise ProtocolError("点动距离与进给必须是数值") from None
+            if not math.isfinite(distance) or distance == 0 or abs(distance) > 50:
+                raise ProtocolError("单次点动距离绝对值必须在 (0, 50] mm 之间")
+            if not math.isfinite(feed) or feed <= 0 or feed > 6000:
+                raise ProtocolError("点动进给必须在 1~6000 mm/min 之间")
+            before = status()
+            if str(before.get("state", "")).strip().upper() != "IDLE":
+                raise ProtocolError(f"设备当前状态为 {before.get('state')}，非 Idle：请先点【解锁】或【恢复】，或先【暂停】处理")
+            mpos = before.get("mpos")
+            index = {"X": 0, "Y": 1, "Z": 2, "A": 3}[axis]
+            if not isinstance(mpos, list) or len(mpos) <= index:
+                raise ProtocolError("机器状态缺少机械坐标 MPos，无法点动")
+            target = round(float(mpos[index]) + distance, 4)
+            if axis in CarveraProtocol.MACHINE_SOFT_LIMITS:
+                lo, hi = CarveraProtocol.MACHINE_SOFT_LIMITS[axis]
+                if not lo <= target <= hi:
+                    raise ProtocolError(f"目标机械坐标 {axis}={target:g} mm 超出软限位 [{lo:g}, {hi:g}]，已拒绝点动")
+            protocol.execute("move_machine", {
+                "axis": axis, "position": target, "feed": feed, "tolerance": 0.05, "poll_ms": 50, "timeout_ms": 60000,
+            })
+            return status()
+        raise ProtocolError(f"不支持的手动点动命令：{command!r}")
+
     def interaction_response(self, run_id: str, interaction_id: str, action: str, value: Any) -> tuple[str, str]:
         """受理员工在弹窗上的操作（confirm/input/abort），返回（结果码, 错误说明）。
 
@@ -1355,6 +1442,25 @@ class TestExecutor:
 
         return read
 
+    def _emit_item_charts(
+        self, step: dict[str, Any], context: dict[str, Any], item_prints: list[dict[str, Any]], attempt: int
+    ) -> None:
+        """按测试项通用 charts 配置解析变量曲线，写进打印输出供前端图标/弹窗展示；解析异常不影响判定落库。"""
+        if not step.get("charts"):
+            return
+        try:
+            charts = resolve_item_charts(step.get("charts"), context)
+        except Exception as exc:  # noqa: BLE001 - 图表只是展示，绝不影响测试结果保存
+            log_exception()
+            item_prints.append({"label": "曲线配置解析失败", "value": str(exc)[:200], "attempt": attempt})
+            return
+        for chart in charts:
+            item_prints.append({
+                "label": ITEM_CHART_PRINT_LABEL,
+                "value": json.dumps(chart, ensure_ascii=False, separators=(",", ":")),
+                "attempt": attempt,
+            })
+
     @staticmethod
     def _diagnostic_param_keys(step: dict[str, Any]) -> list[str]:
         """测试项里勾选的人工弹窗诊断参数（空列表 = 弹窗不显示设备诊断、不查询设备）。"""
@@ -1389,6 +1495,7 @@ class TestExecutor:
         extra: dict[str, Any] | None = None,
         diagnostics: Callable[[], dict[str, Any] | None] | None = None,
         diagnostic_params: list[str] | None = None,
+        jog_handler: Callable[[str, dict[str, Any]], Any] | None = None,
     ) -> tuple[Any, int]:
         """执行 confirm/input/camera_view 动作：登记交互 → 阻塞等员工操作 → 超时/终止/成功三分支。
 
@@ -1442,6 +1549,8 @@ class TestExecutor:
                 # 这次运行已被操作员终止（并行分支里别的弹窗点了终止）：不再登记等待，直接按终止退出
                 raise RunAborted("操作员终止了测试")
             self.interactions[interaction_id] = interaction
+            if jog_handler is not None:
+                self._jog_handlers[interaction_id] = jog_handler
         wait_started = time.monotonic()
         deadline = wait_started + int(timeout_ms) / 1000 if has_timeout else None
         outcome: Any = None
@@ -1475,9 +1584,9 @@ class TestExecutor:
                     label = "人工确认" if kind == "confirm" else ("摄像头画面" if kind == "camera_view" else "人工输入")
                     prints.append({"label": f"{label}·重测", "value": request["message"][:64], "attempt": attempt})
                 raise OperatorRetry("操作员要求重新测试此测试项")
-            if kind in {"confirm", "camera_view"}:
+            if kind in {"confirm", "camera_view", "manual_jog"}:
                 if prints is not None:
-                    label = "人工确认" if kind == "confirm" else "摄像头画面"
+                    label = "人工确认" if kind == "confirm" else ("摄像头画面" if kind == "camera_view" else "手动点动调节")
                     prints.append({"label": label, "value": request["message"][:64], "attempt": attempt})
             else:
                 # input：数值已由 interaction_response 按配置范围校验过，这里直接写入上下文
@@ -1491,6 +1600,7 @@ class TestExecutor:
             with self._interaction_lock:
                 interaction.closed = True
                 self.interactions.pop(interaction_id, None)
+                self._jog_handlers.pop(interaction_id, None)
             waited_ms = round((time.monotonic() - wait_started) * 1000)
             if timing is not None:
                 timing["paused_ms"] += waited_ms
@@ -2255,6 +2365,7 @@ class TestExecutor:
         abort: Callable[[], None] | None = None,
         debug_skip_first: bool = False,
         ignore_controls: bool = False,
+        loop_depth: int = 0,
     ) -> tuple[Any, Any, list[dict[str, Any]]]:
         """顺序执行一个测试项的全部动作，返回（最后值, 期望值, 断言明细）。
 
@@ -2293,7 +2404,7 @@ class TestExecutor:
                 if not ignore_controls and abort is not None:
                     abort()  # 按运行/调试各自语义抛 RunAborted 或 DebugAborted
                 raise RunCancelled("执行已被停止")
-        if session is not None and not ignore_controls:
+        if session is not None and not ignore_controls and loop_depth == 0:
             session.enter_item(step["id"], step["actions"])
         # 本次尝试里已执行动作的结果摘要（动作序号 → 文本），暂停时随调试状态带给面板
         action_results: dict[str, str] = {}
@@ -2355,7 +2466,7 @@ class TestExecutor:
                     )
                 _sleep(duration_ms / 1000, cancel, abort)
                 continue
-            if action_type in {"confirm", "input", "camera_view"}:
+            if action_type in {"confirm", "input", "camera_view", "manual_jog"}:
                 if action_type == "input" and action.get("optional_if_set") is True:
                     # 可选人工输入：前序动作已经算出/读到变量值时直接用，不再弹窗（如 SN 自动提取失败才人工补录）
                     variable = str(action.get("variable", ""))
@@ -2383,10 +2494,25 @@ class TestExecutor:
                         if rendered_inspect:
                             extra["inspect"] = rendered_inspect
                     paused_ms += int((time.monotonic() - camera_started) * 1000)
+                jog_handler: Callable[[str, dict[str, Any]], Any] | None = None
+                if action_type == "manual_jog":
+                    axes_cfg = list(action.get("axes") or ["X", "Y", "Z"])
+                    extra = {
+                        "axes": axes_cfg,
+                        "step": float(action.get("step") or 1),
+                        "feed": float(action.get("feed") or 600),
+                    }
+                    jog_comm = str(action.get("comm") or step.get("comm") or "carvera")
+
+                    def jog_handler(command: str, jparams: dict[str, Any], _cn: str = jog_comm, _ax: list[str] = axes_cfg) -> Any:
+                        proto = self._protocol(_cn, protocols, context)
+                        return self._run_manual_jog_command(proto, command, jparams or {}, _ax)
+
                 value, waited_ms = self._wait_interaction(
                     action, context, item_path, output, attempt, cancel, timing, extra,
                     self._diagnostics_reader(step, protocols, context) if action_type != "camera_view" else None,
                     diagnostic_params=self._diagnostic_param_keys(step),
+                    jog_handler=jog_handler,
                 )
                 paused_ms += waited_ms
                 if action_type == "input":
@@ -2491,12 +2617,79 @@ class TestExecutor:
                 if action.get("send_data"):
                     # 配了下发命令：把员工输入（${变量}）填进模板，经本测试项的通讯项下发。
                     # 下发格式/编码规则与「仅发送」动作一致（_send_plan 读 data 字段，这里把 send_data 映射过去）
-                    protocol = self._protocol(str(step.get("comm") or step["protocol"]), protocols, context)
+                    protocol = self._protocol(str(action.get("comm") or step.get("comm") or step["protocol"]), protocols, context)
                     data, encoding, options = _send_plan({**action, "data": action["send_data"]}, context)
                     _io_call(lambda: protocol.send(data, encoding, {**options, **_can_ids(action)}))
                 continue
+            if action_type == "foreach":
+                if loop_depth >= 2:
+                    raise StepFailure("foreach 嵌套层数超过上限（最多 1 层嵌套）", assertions=assertions)
+                raw_items = render_template(action.get("items"), context)
+                if isinstance(raw_items, str):
+                    parts = [p.strip() for p in raw_items.replace("，", ",").split(",") if p.strip()]
+                    items_list: list[Any] = []
+                    for part in parts:
+                        if _FLOAT_TEXT.fullmatch(part):
+                            items_list.append(float(part) if any(c in part for c in ".eE") else int(part))
+                        else:
+                            items_list.append(part)
+                elif isinstance(raw_items, (list, tuple)):
+                    items_list = list(raw_items)
+                else:
+                    raise StepFailure(
+                        f"foreach 的 items 必须是数组或逗号分隔列表，当前为 {type(raw_items).__name__}",
+                        assertions=assertions,
+                    )
+                if not items_list or len(items_list) > 500:
+                    raise StepFailure(f"foreach 单次循环元素数必须在 1~500 之间（当前 {len(items_list)}）", assertions=assertions)
+                var_name = str(action.get("variable") or "item")
+                index_var = str(action.get("index_var") or "").strip()
+                sub_step = {
+                    **step,
+                    "actions": list(action.get("actions") or []),
+                    "timeout_ms": max(1, int(remaining_ms)),
+                    "retries": 0,
+                }
+                for item_idx, item_val in enumerate(items_list):
+                    if not ignore_controls:
+                        if abort is not None:
+                            abort()
+                        if cancel is not None and cancel():
+                            raise RunCancelled("执行已被停止")
+                    context[var_name] = item_val
+                    if index_var:
+                        context[index_var] = item_idx
+                    try:
+                        sub_actual, sub_expected, sub_assertions = self._execute_actions_inner(
+                            sub_step, context, protocols, flashers, on_progress, item_path, output,
+                            attempt, cancel=cancel, timing=timing, abort=abort,
+                            debug_skip_first=True, ignore_controls=ignore_controls,
+                            loop_depth=loop_depth + 1,
+                        )
+                    except StepFailure as exc:
+                        raise StepFailure(
+                            f"循环第 {item_idx + 1}/{len(items_list)} 项（{var_name}={item_val}）失败：{exc}",
+                            actual=exc.actual, expected=exc.expected, assertions=exc.assertions or assertions,
+                        ) from exc
+                    last_value, last_expected = sub_actual, sub_expected
+                    if sub_actual is not None:
+                        context["last_response"] = sub_actual
+                    if len(sub_assertions) <= 64 and len(assertions) < 512:
+                        assertions.extend(sub_assertions)
+                continue
             if action_type == "set":
-                context[action["variable"]] = render_template(action.get("value"), context)
+                value = render_template(action.get("value"), context)
+                if action.get("append") is True:
+                    var_name = str(action["variable"])
+                    existing = context.get(var_name)
+                    if existing is None:
+                        context[var_name] = [value]
+                    elif isinstance(existing, list):
+                        existing.append(value)
+                    else:
+                        raise StepFailure(f"set 追加失败：变量 {var_name} 已有值但不是数组", assertions=assertions)
+                else:
+                    context[action["variable"]] = value
                 continue
             if action_type == "calc":
                 # 计算表达式：把 ${变量} 渲染成数值后按白名单算式求值，结果写进变量供断言/后续动作使用
@@ -2526,7 +2719,7 @@ class TestExecutor:
                 continue
             if action_type == "read_signals":
                 # 读取设备信号：按来源分组查询一次（status/diagnose/自定义指令），结果并入 signals 命名空间
-                comm_name = str(step.get("comm") or step["protocol"])
+                comm_name = str(action.get("comm") or step.get("comm") or step["protocol"])
                 protocol = self._protocol(comm_name, protocols, context)
                 protocol_type, comm_config = self._comm_config(comm_name)
                 try:
@@ -2570,8 +2763,8 @@ class TestExecutor:
                     context[action["save_as"]] = result
                 continue
 
-            # 通讯项：测试项指定了自定义通讯项（comm）就用它，否则用该协议的内置项
-            protocol = self._protocol(str(step.get("comm") or step["protocol"]), protocols, context)
+            # 通讯项：动作自带 comm 优先，其次测试项 comm，最后用该协议的内置项
+            protocol = self._protocol(str(action.get("comm") or step.get("comm") or step["protocol"]), protocols, context)
             if action_type == "request":
                 data, encoding, options = _send_plan(action, context)
                 # 请求超时取“测试项剩余预算”，避免单动作耗尽整个测试项时限
@@ -3044,6 +3237,7 @@ class TestExecutor:
                             ):
                                 force_continue = True
                         break  # 自动重试预算用完：按最后一次失败落库
+            self._emit_item_charts(step, context, item_prints, attempt)
             duration = round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"])
             self.db.execute(
                 "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "

@@ -202,7 +202,7 @@ class ArtifactStorage:
         return encoded
 
     def discard_report(self, relative_path: str) -> None:
-        """删除报告文件及其抓图目录（彻底删除报告时调用）；文件不存在不报错。"""
+        """删除报告文件及其抓图/附件目录（彻底删除报告时调用）；文件不存在不报错。"""
         try:
             self._resolve(relative_path).unlink(missing_ok=True)
         except (OSError, ValueError):
@@ -211,6 +211,126 @@ class ArtifactStorage:
             shutil.rmtree(self._images_dir(relative_path), ignore_errors=True)
         except (OSError, ValueError):
             pass
+        try:
+            shutil.rmtree(self._attachments_dir(relative_path), ignore_errors=True)
+        except (OSError, ValueError):
+            pass
+
+    # ---------- 报告附件（Excel 等 .xlsx 文件） ----------
+
+    def _attachments_dir(self, relative_path: str) -> Path:
+        report_file = self._resolve(relative_path)
+        name = report_file.name
+        base = name[:-len(".json.gz")] if name.endswith(".json.gz") else report_file.stem
+        directory = (report_file.parent / f"{base}_attachments").resolve()
+        if self.root.resolve() not in directory.parents:
+            raise ValueError("附件目录越界")
+        return directory
+
+    def _attachment_file(self, relative_path: str, filename: str) -> Path:
+        name = str(filename or "")
+        if not name or name in {".", ".."} or Path(name).name != name or "/" in name or "\\" in name:
+            raise ValueError("附件文件名不合法")
+        directory = self._attachments_dir(relative_path)
+        target = (directory / name).resolve()
+        if directory not in target.parents:
+            raise ValueError("附件路径越界")
+        return target
+
+    def save_report_attachments(self, relative_path: str, attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """保存校验过的报告附件（``raw`` 字节，仅 .xlsx）并写 ``index.json``；保留中文文件名主体。"""
+        if not attachments:
+            return []
+        directory = self._attachments_dir(relative_path)
+        directory.mkdir(parents=True, exist_ok=True)
+        entries: list[dict[str, Any]] = []
+        used: set[str] = set()
+        for item in attachments:
+            raw = item.get("raw")
+            if not isinstance(raw, (bytes, bytearray)) or not raw:
+                continue
+            raw = bytes(raw)
+            original_name = str(item.get("name") or "data.xlsx").strip()[:120]
+            stem_clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(original_name).stem).strip(". ")[:60] or "data"
+            suffix = ".xlsx"
+            candidate = f"{stem_clean}{suffix}"
+            counter = 2
+            while candidate.casefold() in used or (directory / candidate).exists():
+                candidate = f"{stem_clean}_{counter}{suffix}"
+                counter += 1
+            used.add(candidate.casefold())
+            target = self._attachment_file(relative_path, candidate)
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+            tmp.write_bytes(raw)
+            os.replace(tmp, target)
+            entries.append({
+                "filename": candidate,
+                "name": original_name or candidate,
+                "item_id": str(item.get("item_id") or "")[:128],
+                "bytes": len(raw),
+                "sha256": str(item.get("sha256") or hashlib.sha256(raw).hexdigest()),
+            })
+        index_path = directory / "index.json"
+        index_tmp = index_path.with_name(f".index.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        index_tmp.write_text(json_dumps(entries), encoding="utf-8")
+        os.replace(index_tmp, index_path)
+        return entries
+
+    def list_report_attachments(self, relative_path: str) -> list[dict[str, Any]]:
+        try:
+            index_path = self._attachments_dir(relative_path) / "index.json"
+            if not index_path.is_file():
+                return []
+            raw_index = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return []
+        if not isinstance(raw_index, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for entry in raw_index:
+            if not isinstance(entry, dict):
+                continue
+            filename = str(entry.get("filename") or "")
+            try:
+                p = self._attachment_file(relative_path, filename)
+                if not p.is_file():
+                    continue
+                size = p.stat().st_size
+            except (OSError, ValueError):
+                continue
+            out.append({
+                "filename": filename,
+                "name": str(entry.get("name") or filename),
+                "item_id": str(entry.get("item_id") or ""),
+                "bytes": size,
+                "sha256": str(entry.get("sha256") or ""),
+            })
+        return out
+
+    def report_attachment_file(self, relative_path: str, filename: str) -> Path:
+        allowed = {entry["filename"] for entry in self.list_report_attachments(relative_path)}
+        if filename not in allowed:
+            raise ValueError("附件不在报告索引中")
+        target = self._attachment_file(relative_path, filename)
+        if not target.is_file():
+            raise ValueError("附件文件不存在")
+        return target
+
+    def read_report_attachments(self, relative_path: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for entry in self.list_report_attachments(relative_path):
+            try:
+                raw = self._attachment_file(relative_path, entry["filename"]).read_bytes()
+            except (OSError, ValueError):
+                continue
+            out.append({
+                "item_id": entry["item_id"],
+                "name": entry["name"],
+                "bytes": len(raw),
+                "sha256": entry["sha256"],
+                "data": base64.b64encode(raw).decode("ascii"),
+            })
+        return out
 
     def exists(self, relative_path: str) -> bool:
         """相对路径对应的文件是否存在。"""

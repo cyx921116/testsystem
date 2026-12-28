@@ -21,7 +21,13 @@ const router = useRouter();
 
 const items = computed(() => commItemsFor(props.protocol));
 const custom = computed(() => items.value.filter((item) => !item.builtin));
-const builtin = computed(() => items.value.find((item) => item.builtin));
+const builtinItems = computed(() => items.value.filter((item) => item.builtin));
+/** 默认内置项：名字就是协议类型（如 modbus）；同协议下其它内置项（如预置的“光栅尺通讯”）也列入下拉。 */
+const builtin = computed(() => builtinItems.value.find((item) => item.name === props.protocol) || builtinItems.value[0]);
+const extraOptions = computed(() => [
+  ...builtinItems.value.filter((item) => item !== builtin.value),
+  ...custom.value,
+]);
 const selected = computed(() => (props.comm ? items.value.find((item) => item.name === props.comm) : undefined));
 /** 引用的通讯项已不在列表里（被删除，或类型不一致）：标红提示重新选择。 */
 const missing = computed(() => commItems.loaded && !!props.comm && !selected.value);
@@ -56,7 +62,7 @@ function createItem() {
       <span>通讯项</span>
       <select :value="comm || ''" @change="onChange">
         <option value="">{{ builtin ? `默认（${builtin.label}）` : "默认通讯项" }}</option>
-        <option v-for="item in custom" :key="item.name" :value="item.name">{{ item.label }}（{{ item.name }}）</option>
+        <option v-for="item in extraOptions" :key="item.name" :value="item.name">{{ item.label }}（{{ item.name }}）</option>
         <option v-if="missing" :value="comm">{{ comm }}（已不存在）</option>
       </select>
       <small class="pilot-field-hint">{{ hubMode.enabled ? "连接参数与信号点表在各终端「通讯配置」里填；这里选定流程引用的通讯项名字与协议。" : "同一种协议可以建多个通讯项（如两个串口），这里决定本测试项实际连哪一个。" }}</small>

@@ -10,6 +10,9 @@ import { actionSentence } from "../flow/sentence";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
 import AppModal from "../components/AppModal.vue";
+import NavIcon from "../components/NavIcon.vue";
+import ItemChartModal from "./ItemChartModal.vue";
+import { extractItemCharts, visibleItemPrints, type ResolvedItemChart } from "../lib/itemCharts";
 import InteractionModal from "../components/InteractionModal.vue";
 import CameraLiveModal from "../components/CameraLiveModal.vue";
 import StatusBadge from "../components/StatusBadge.vue";
@@ -357,9 +360,31 @@ const banner = computed<{ text: string; className: string; title?: string }>(() 
 const hasVariables = computed(() => Object.keys(debug.value.variables || {}).length > 0);
 
 /** 打印输出面板的文本：每行一条，前面标明所属测试项。 */
-const printLog = computed(() => (debug.value.prints || [])
+const printLog = computed(() => visibleItemPrints(debug.value.prints || [])
   .map((entry) => `[${entry.step || "打印"}] ${entry.label} = ${entry.value}`)
   .join("\n"));
+
+const chartModalState = ref<{ title: string; charts: ResolvedItemChart[] } | null>(null);
+const autoChartShown = new Set<string>();
+function openItemCharts(item: RunItem) {
+  chartModalState.value = { title: item.name, charts: extractItemCharts(item) };
+}
+
+watch(() => run.value?.items, (items) => {
+  const currentRun = run.value;
+  if (!props.open || !currentRun || !items?.length || chartModalState.value) return;
+  for (const item of items) {
+    if (!["PASS", "FAIL"].includes(item.status || "")) continue;
+    const charts = extractItemCharts(item).filter((c) => c.auto_open);
+    if (!charts.length) continue;
+    const sig = charts.map((c) => `${c.title}:${c.series.map((s) => s.points.join(",")).join("|")}`).join("~");
+    const key = `${currentRun.id}:${item.item_id || item.name}:${sig}`;
+    if (autoChartShown.has(key)) continue;
+    autoChartShown.add(key);
+    chartModalState.value = { title: `${item.name} · 曲线`, charts };
+    break;
+  }
+}, { deep: true });
 
 function toggleExpand(itemKey: string) {
   const next = new Set(expanded.value);
@@ -643,6 +668,13 @@ onUnmounted(() => {
               <div class="debug-step-body">
                 <div class="debug-step-head">
                   <span class="debug-step-name">{{ item.name }}</span>
+                  <button
+                    v-if="extractItemCharts(item).length"
+                    type="button"
+                    class="lead-chart-btn"
+                    title="查看测试项变量曲线折线图"
+                    @click.stop="openItemCharts(item)"
+                  ><NavIcon name="chart" /><span>曲线</span></button>
                   <StatusBadge :status="item.status" />
                   <small v-if="item.duration_ms">{{ formatDuration(item.duration_ms) }}</small>
                 </div>
@@ -662,8 +694,8 @@ onUnmounted(() => {
                   class="text-button debug-expand"
                   @click="toggleExpand(item.item_id || '')"
                 >{{ expanded.has(item.item_id || '') ? "收起" : "展开全部" }}</button>
-                <ul v-if="item.prints?.length" class="debug-prints">
-                  <li v-for="(entry, index) in item.prints" :key="index">
+                <ul v-if="visibleItemPrints(item.prints).length" class="debug-prints">
+                  <li v-for="(entry, index) in visibleItemPrints(item.prints)" :key="index">
                     <span class="debug-print-label">{{ entry.label }}</span> = <span class="debug-print-value">{{ entry.value }}</span>
                     <small v-if="(item.attempts || 0) > 1 && entry.attempt">第 {{ entry.attempt }} 次</small>
                   </li>
@@ -755,6 +787,12 @@ onUnmounted(() => {
       </div>
     </div>
   </AppModal>
+  <ItemChartModal
+    :open="!!chartModalState"
+    :title="chartModalState?.title"
+    :charts="chartModalState?.charts || []"
+    @close="chartModalState = null"
+  />
   <!-- 调试运行走到人工确认/人工输入动作：同样弹窗等操作（叠在调试窗口上面），处理完立刻刷新一次 -->
   <InteractionModal :run="run" @done="poll" />
   <!-- 调试运行走到摄像头实时画面动作：弹窗显示设备摄像头实时画面，确认后立刻刷新一次 -->
@@ -959,4 +997,7 @@ onUnmounted(() => {
 .debug-tab.active { border-color: var(--primary); color: var(--primary-strong); background: var(--primary-soft); font-weight: 600; }
 .debug-empty { margin: 0; padding: 10px 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius); color: var(--text-3); font-size: 12px; line-height: 1.6; }
 .debug-hint { display: block; margin-top: 6px; color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
+.lead-chart-btn { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border: 1px solid rgba(34, 197, 94, .45); border-radius: 5px; background: rgba(34, 197, 94, .1); color: #22c55e; font-size: 10.5px; line-height: 1.4; cursor: pointer; }
+.lead-chart-btn:hover { background: rgba(34, 197, 94, .2); }
+.lead-chart-btn :deep(svg) { width: 12px; height: 12px; }
 </style>

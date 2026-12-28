@@ -12,6 +12,9 @@ import { confirmDialog } from "../../stores/confirm";
 import { toast } from "../../stores/toast";
 import AppModal from "../../components/AppModal.vue";
 import StatusBadge from "../../components/StatusBadge.vue";
+import ItemChartModal from "../../components/ItemChartModal.vue";
+import GenericLineChart from "../../components/GenericLineChart.vue";
+import { extractItemCharts, visibleItemPrints, type ResolvedItemChart } from "../../lib/itemCharts";
 import { buildQuery } from "../stores/console";
 import type { HubReportDetail, HubReportImage } from "../types";
 
@@ -46,6 +49,63 @@ function printLine(entry: unknown): string {
 function imageUrl(filename: string): string {
   if (!report.value) return "";
   return `/api/reports/${encodeURIComponent(report.value.report_no)}/images/${encodeURIComponent(filename)}${buildQuery({ site: props.site })}`;
+}
+
+type ReportItemRow = HubReportDetail["items"][number];
+
+function printableList(item: ReportItemRow): Array<{ label?: unknown; value?: unknown }> {
+  return (item.prints || []).filter((p): p is { label?: unknown; value?: unknown } => !!p && typeof p === "object");
+}
+
+function cleanPrints(item: ReportItemRow) {
+  return visibleItemPrints(printableList(item));
+}
+
+function itemCharts(item: ReportItemRow): ResolvedItemChart[] {
+  return extractItemCharts({ prints: printableList(item) });
+}
+
+function mainChartOf(item: ReportItemRow): ResolvedItemChart | null {
+  const list = itemCharts(item);
+  return list.find((c) => c.auto_open) || list[0] || null;
+}
+
+function summaryPrintOf(item: ReportItemRow): string {
+  const hit = printableList(item).find((p) => String(p.label || "").includes("脉冲补偿结果"));
+  return hit ? String(hit.value ?? "") : "";
+}
+
+const allAttachments = computed(() => report.value?.attachments || []);
+
+function attachmentUrl(filename: string): string {
+  if (!report.value) return "";
+  return `/api/reports/${encodeURIComponent(report.value.report_no)}/attachments/${encodeURIComponent(filename)}${buildQuery({ site: props.site })}`;
+}
+
+function fmtSize(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes)) return "";
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(2)} MB` : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+const compSections = computed(() =>
+  (report.value?.items || [])
+    .map((item) => ({ item, chart: mainChartOf(item), summary: summaryPrintOf(item) }))
+    .filter((sec): sec is { item: ReportItemRow; chart: ResolvedItemChart; summary: string } => sec.chart !== null),
+);
+
+const curveModal = ref<{ title: string; charts: ResolvedItemChart[] } | null>(null);
+function openItemCharts(item: ReportItemRow) {
+  curveModal.value = {
+    title: `${item.name}${report.value ? ` · SN ${report.value.sn}` : ""}`,
+    charts: itemCharts(item),
+  };
+}
+
+function goSnHistory() {
+  if (!report.value) return;
+  const sn = report.value.sn;
+  emit("close");
+  void router.push({ path: "/reports", query: { sn } });
 }
 
 function itemImages(item: { item_id?: string }): HubReportImage[] {
@@ -187,7 +247,11 @@ function repair() {
                 <td>
                   <span class="sn-primary">{{ item.name }}</span>
                   <span v-if="item.message" class="sn-secondary">{{ item.message }}</span>
-                  <div v-for="(p, pi) in item.prints || []" :key="`p-${index}-${pi}`" class="sn-secondary">{{ printLine(p) }}</div>
+                  <div v-for="(p, pi) in cleanPrints(item)" :key="`p-${index}-${pi}`" class="sn-secondary">{{ printLine(p) }}</div>
+                  <div v-if="itemCharts(item).length" class="item-chart-links">
+                    <button type="button" class="btn btn-small btn-secondary" @click="openItemCharts(item)">误差曲线弹窗</button>
+                    <a v-if="allAttachments.length" class="text-button" :href="attachmentUrl(allAttachments[0].filename)" :download="allAttachments[0].name">下载 Excel</a>
+                  </div>
                   <details v-if="item.assertions?.length">
                     <summary class="text-button">断言明细</summary>
                     <pre class="assertion-detail">{{ JSON.stringify(item.assertions, null, 2) }}</pre>
@@ -215,6 +279,45 @@ function repair() {
             </tbody>
           </table>
         </div>
+
+        <!-- 丝杆导程补偿汇总展示：默认直接内嵌补偿前后误差对比折线图（不是只看单个最终误差值），
+             上方保留脉冲与最大误差摘要，可一键弹窗看大图/回差曲线或下载随附 Excel，按 SN 追溯历次补偿 -->
+        <template v-if="compSections.length">
+          <h3 class="report-section-title">丝杆导程补偿曲线追溯（{{ compSections.length }} 个测试项）</h3>
+          <p class="comp-hint">下方默认直接展示补偿前 2 轮（橙色系）与补偿后 2 轮（绿/青系）误差折线对比；点「弹窗看大图」可切换每点回差曲线与逐点数值表。按 SN 可回溯同一台机器历次补偿参数。</p>
+          <div v-for="(sec, si) in compSections" :key="`comp-${si}`" class="comp-card">
+            <div class="comp-card-head">
+              <div class="comp-card-title">
+                <strong>{{ sec.item.name }}</strong>
+                <StatusBadge :status="sec.item.status" />
+              </div>
+              <div class="comp-card-ops">
+                <button type="button" class="btn btn-small btn-secondary" @click="openItemCharts(sec.item)">弹窗看大图 / 回差曲线</button>
+                <a v-if="allAttachments.length" class="btn btn-small btn-primary" :href="attachmentUrl(allAttachments[0].filename)" :download="allAttachments[0].name">下载 Excel</a>
+                <button type="button" class="btn btn-small btn-ghost" @click="goSnHistory">该 SN 历次报告</button>
+              </div>
+            </div>
+            <p v-if="sec.summary" class="comp-summary mono">{{ sec.summary }}</p>
+            <p class="comp-summary">报告实测最大误差：<b class="mono">{{ displayValue(sec.item.actual) }}</b> mm · 判据 {{ displayValue(sec.item.expected) }} mm · 横轴为表格给定机械位置序列</p>
+            <GenericLineChart
+              :series="sec.chart.series"
+              :labels="sec.chart.x_labels"
+              :ref-lines="sec.chart.ref_lines"
+              :unit="sec.chart.y_unit"
+              :height="240"
+            />
+          </div>
+        </template>
+
+        <template v-if="allAttachments.length">
+          <h3 class="report-section-title">随报告同步的 Excel 附件（{{ allAttachments.length }}）</h3>
+          <div class="att-list">
+            <div v-for="att in allAttachments" :key="att.filename" class="att-item">
+              <span class="att-name">📄 {{ att.name }} <small>（{{ fmtSize(att.bytes) }}）</small></span>
+              <a class="btn btn-small btn-secondary" :href="attachmentUrl(att.filename)" :download="att.name">下载 .xlsx</a>
+            </div>
+          </div>
+        </template>
 
         <template v-if="extraImages.length">
           <h3 class="report-section-title">报告图片（{{ extraImages.length }}）</h3>
@@ -294,6 +397,12 @@ function repair() {
       <button class="btn" :class="canRepair && report.status === 'FAIL' ? 'btn-ghost' : 'btn-primary'" type="button" @click="emit('close')">关闭</button>
     </template>
   </AppModal>
+  <ItemChartModal
+    :open="!!curveModal"
+    :title="curveModal?.title"
+    :charts="curveModal?.charts || []"
+    @close="curveModal = null"
+  />
 </template>
 
 <style scoped>
@@ -321,5 +430,16 @@ function repair() {
 .item-image-link img { display: block; width: 132px; height: 100px; object-fit: contain; border: 1px solid var(--border); border-radius: 6px; background: #000; }
 .item-image-link span { margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .left { display: flex; gap: 8px; margin-right: auto; }
+.item-chart-links { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+.comp-hint { margin: 0 0 10px; font-size: 12px; color: var(--text-3); line-height: 1.5; }
+.comp-card { padding: 12px 14px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.comp-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; }
+.comp-card-title { display: flex; align-items: center; gap: 10px; font-size: 13.5px; }
+.comp-card-ops { display: flex; flex-wrap: wrap; gap: 8px; }
+.comp-summary { margin: 0 0 6px; font-size: 12px; color: var(--text-2); line-height: 1.5; word-break: break-word; }
+.att-list { display: grid; gap: 6px; }
+.att-item { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); }
+.att-name { font-size: 12.5px; color: var(--text); word-break: break-all; }
+.att-name small { color: var(--text-3); }
 @media (max-width: 800px) { .report-summary { grid-template-columns: repeat(2, 1fr); } }
 </style>

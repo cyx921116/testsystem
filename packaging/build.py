@@ -402,6 +402,24 @@ def verify_bundled_algorithms(release: Path, tag: str) -> None:
     print("==> 离线算法库打包自检通过：内置 numpy / OpenCV / 默认 profile 均可正常加载", flush=True)
 
 
+def verify_bundled_nc_files(release: Path) -> None:
+    """确认发布包内置了全部 NC 刀路文件（供流程里 ``nc/<文件名>`` 相对路径在全新电脑上解析到）。
+
+    源目录取已入 git 的 ``src/data/nc``（与仓库 ``data/nc`` 的 9 个文件内容一致，CI 检出同样齐全）。
+    """
+    program = release / "testsystem"
+    internal = program / "_internal" if (program / "_internal").is_dir() else program
+    source_nc = ROOT / "src" / "data" / "nc"
+    expected = sorted(p.name for p in source_nc.glob("*.nc"))
+    target_nc = internal / "testsystem" / "nc"
+    missing = [name for name in expected if not (target_nc / name).is_file()]
+    if not expected or missing or not (target_nc / "led-fatigue-test-a1s.nc").is_file():
+        raise SystemExit(
+            f"发布包缺少内置 NC 刀路文件（目录 {target_nc}，缺失 {missing}）：请检查 testsystem.spec 的 datas 是否包含 src/data/nc"
+        )
+    print(f"==> 内置 NC 刀路文件齐全（{len(expected)} 个，含 led-fatigue-test-a1s.nc）", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="构建 Pilot 生产测试系统的发布包")
     parser.add_argument("--allow-stale-frontend", action="store_true", help="前端源码比构建产物新时也照常打包")
@@ -416,6 +434,7 @@ def main() -> int:
     release = assemble(version, tag)
     check_release_is_clean(release)
     verify_bundled_algorithms(release, tag)
+    verify_bundled_nc_files(release)
     target = archive(release, tag)
     # 中间目录占空间：发布包目录和压缩包已经有了，PyInstaller 的原始输出不再保留
     shutil.rmtree(DIST / "testsystem", ignore_errors=True)

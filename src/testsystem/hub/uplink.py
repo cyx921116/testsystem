@@ -619,6 +619,7 @@ def rebuild_run_bundle(db: Any, storage: Any, run_id: str) -> dict[str, Any]:
         },
         "items": items,
         "images": storage.read_report_images(report["artifact_path"]),
+        "attachments": storage.read_report_attachments(report["artifact_path"]),
         "controls": controls,
         "flash_records": flashes,
         "report": {

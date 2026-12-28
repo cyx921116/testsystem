@@ -167,12 +167,49 @@ def _apply_colored_tags(flow: dict[str, Any]) -> None:
                 a["message"] = replacements[m]
 
 
+def _patch_led_fatigue(flow: dict[str, Any]) -> None:
+    """LED 灯条疲劳红灯一直亮到判定结束：
+    原流程 monitor_motion 到 120s 先自动 abort 停机并等回 Idle 才弹判定框，停机后红灯在收尾灭掉，提示却写仍亮红灯。
+    改为 monitor_motion(stop_at_end=False, exit_check_led=False) 只计时观测、不停机不关自检灯；
+    结束时补发一次幂等 check_led 确保红灯标志为开 → 弹人工判定（此时机器仍在跑、红灯仍亮）→
+    判定后才发 abort 停加工、等回 Idle、发 check_led off，最后再按判定计 PASS/FAIL（选否也已安全停机关灯）。
+    NC 文件为约 16 分钟纯 XY 轨迹且不含灯控指令，无需改动。
+    """
+    for step in flow["steps"]:
+        if step.get("id") != "mk2_led_fatigue":
+            continue
+        actions = step["actions"]
+        mon_idx = next(i for i, a in enumerate(actions) if a.get("operation") == "monitor_motion")
+        head = actions[:mon_idx]
+        mon_params = dict(actions[mon_idx]["params"])
+        mon_params["stop_at_end"] = False
+        mon_params["exit_check_led"] = False
+        step["actions"] = head + [
+            ref._exec("monitor_motion", mon_params, save_as="led_mon"),
+            ref._p("疲劳计时观测满 2 分钟结束（末次状态 ${led_mon.final_state}）：未发停机指令，运动与红灯自检继续保持", "LED 疲劳观测状态"),
+            ref._a("led_mon.ok", "truthy", "LED 疲劳 2 分钟观测中报警或未正常启动（停机码见打印记录，异常已由收尾自动停机关灯）"),
+            {"type": "send", "data": "check_led", "encoding": "text"},
+            {
+                "type": "input", "variable": "judge_led_fatigue", "input_mode": "yes_no",
+                "message": "2 分钟灯条老化全程亮红灯、显示是否正常？",
+                "detail": "[green]现在机器仍在运行疲劳轨迹，灯条仍保持红灯点亮[/green]。请结合这 2 分钟观察结果判定：全程一直亮红灯、无灭段/闪烁/卡死选【是】；曾出现灭灯/闪烁/异常选【否】。点选后脚本会自动发 abort 停机、等回 Idle、再发 check_led off 关红灯，最后记录判定结果。",
+            },
+            {"type": "send", "data": "abort", "encoding": "text"},
+            ref._wf("state", "equals", "Idle", timeout_ms=60000, poll_ms=200, save_as="led_ft_abort_idle"),
+            ref._a("led_ft_abort_idle.state", "equals", "Idle", "判定后发送 abort 停机未在 60 秒内回 Idle，请检查机器状态"),
+            {"type": "send", "data": "check_led off", "encoding": "text"},
+            ref._a("judge_led_fatigue", "equals", 1, "LED 灯条老化目视不合格（人工判定选为「否」，机器与红灯已安全关闭）"),
+        ]
+        assert len(step["actions"]) <= 50, len(step["actions"])
+
+
 def build_definition(raw: dict[str, Any]) -> dict[str, Any]:
     flow = base.build_definition(raw)
     steps = flow["steps"]
     idx = next(i for i, s in enumerate(steps) if s.get("id") == "mk2_tool_clamp")
     steps[idx:idx + 1] = build_tool_branch_nodes()
     _apply_colored_tags(flow)
+    _patch_led_fatigue(flow)
     return flow
 
 

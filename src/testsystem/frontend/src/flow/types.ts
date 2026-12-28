@@ -4,6 +4,8 @@
  */
 
 /** 控制流节点类型：测试项 / 条件 / 并行 / 循环 / 子流程调用。 */
+import type { ItemChartSpec } from "../lib/itemCharts";
+
 export type NodeType = "test" | "condition" | "parallel" | "loop" | "subflow";
 /** 路径：从流程定义根到目标值的键/下标序列（不可变更新用）。 */
 export type Path = Array<string | number>;
@@ -42,6 +44,8 @@ export interface FlowNode {
   retry_ask?: boolean;
   /** 人工弹窗显示的设备诊断参数 key（control:xxx / monitor:xxx / info:xxx）；不填 = 弹窗不显示设备诊断 */
   diagnostic_params?: string[];
+  /** 通用曲线图表配置：选变量/数组生成折线图，测试项旁显示通用曲线图标并弹窗（可设 auto_open 自动弹出） */
+  charts?: ItemChartSpec[];
   actions?: Action[];
   /** 测试项收尾清理动作：每次尝试通过/失败/重测/终止/调试中止/超时退出前都执行（禁交互弹窗，逐条限时且异常隔离）。 */
   cleanup_actions?: Action[];
@@ -127,6 +131,8 @@ export const actionLabels: Record<string, string> = {
   input: "人工输入数值（弹窗）",
   camera_view: "摄像头实时画面（弹窗）",
   ble_provision: "蓝牙配网",
+  foreach: "循环遍历",
+  manual_jog: "手动点动调节（弹窗）",
 };
 
 /** 断言操作符 → 中文名。 */

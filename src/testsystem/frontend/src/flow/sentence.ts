@@ -37,7 +37,11 @@ export function actionSentence(action: Record<string, any>): string {
       return keys.length ? `读取设备信号 ${text(keys.join("、"), 36)}` : "读取设备信号（尚未选择信号）";
     }
     case "set":
-      return `设置 ${text(action.variable, 20)} = ${text(action.value, 28)}`;
+      return action.append === true
+        ? `向数组 ${text(action.variable, 20)} 追加 ${text(action.value, 28)}`
+        : `设置 ${text(action.variable, 20)} = ${text(action.value, 28)}`;
+    case "foreach":
+      return `循环遍历 ${text(Array.isArray(action.items) ? action.items.join(",") : action.items, 32)}（变量 ${text(action.variable || "item", 12)}，${Array.isArray(action.actions) ? action.actions.length : 0} 个动作）`;
     case "calc":
       return `计算 ${text(action.variable, 20)} = ${text(action.expression, 36)}`;
     case "extract":
@@ -54,6 +58,8 @@ export function actionSentence(action: Record<string, any>): string {
       return `打印 ${action.label ? `${text(action.label, 16)}=` : ""}${text(action.value, 32)}`;
     case "confirm":
       return `弹窗确认：${text(action.message, 40) || "请确认后继续"}`;
+    case "manual_jog":
+      return `弹窗手动点动调节（可点动、回零、解锁、恢复），员工完成后继续：${text(action.message, 28)}`;
     case "input":
       // 是非题（弹窗是「是 / 否」按钮）说成“选择”，要填数的测量值说成“输入”
       return resolveInputMode(action) === "yes_no"

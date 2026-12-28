@@ -21,7 +21,7 @@ def field(
     placeholder: str = "",
     group: str = "connection",
     help: str = "",
-    depends_on: dict[str, str] | None = None,
+    depends_on: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构造一个表单字段描述：kind 支持 text/number/select/checkbox/password/json。"""
     return {
@@ -167,15 +167,56 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
     },
     "modbus": {
         "label": "Modbus",
-        "description": "支持 Modbus TCP/RTU，读写线圈、离散量和寄存器。",
+        "description": "支持 Modbus TCP/RTU 读写线圈、离散量和寄存器；工作模式选“光栅尺 SAD350”时按光栅尺规约（8N1、CRC16-Modbus）读写坐标与清零。",
         "fields": [
-            field("mode", "工作模式", "select", "tcp", options=[{"value": "tcp", "label": "Modbus TCP"}, {"value": "rtu", "label": "Modbus RTU"}]),
-            field("host", "TCP 地址", default="192.168.1.100"),
-            field("port", "TCP 端口", "number", 502),
-            field("serial_port", "RTU 串口", default="COM3"),
-            field("baudrate", "RTU 波特率", "number", 9600),
-            field("unit_id", "从站地址", "number", 1),
+            field("mode", "工作模式", "select", "tcp", options=[
+                {"value": "tcp", "label": "Modbus TCP"},
+                {"value": "rtu", "label": "Modbus RTU"},
+                {"value": "sad350", "label": "光栅尺 SAD350（8N1，CRC16-Modbus）"},
+            ]),
+            field("host", "TCP 地址", default="192.168.1.100", depends_on={"key": "mode", "values": ["tcp"]}),
+            field("port", "TCP 端口", "number", 502, depends_on={"key": "mode", "values": ["tcp"]}),
+            field(
+                "serial_port", "RTU / 光栅尺串口", default="COM3",
+                depends_on={"key": "mode", "values": ["rtu", "sad350"]},
+            ),
+            field(
+                "baudrate", "RTU / 光栅尺波特率", "number", 9600,
+                depends_on={"key": "mode", "values": ["rtu", "sad350"]},
+            ),
+            field("unit_id", "从站地址 / 光栅尺设备 ID（0~252）", "number", 1),
             field("timeout_ms", "通讯超时（毫秒）", "number", 1500),
+            field(
+                "retries", "失败重试次数（光栅尺）", "number", 2,
+                depends_on={"key": "mode", "value": "sad350"},
+                help="读/清零命令超时、CRC 错或写串口失败时重发的次数。",
+            ),
+            field(
+                "stable_reads", "稳定读取次数（光栅尺）", "number", 3,
+                depends_on={"key": "mode", "value": "sad350"},
+                help="连续读到 N 次完全相同的结果才返回，避免半帧/干扰造成跳变；1 表示不校验稳定。",
+            ),
+            field(
+                "read_value_mode", "单值读取格式（光栅尺）", "select", "decimal",
+                depends_on={"key": "mode", "value": "sad350"},
+                options=[
+                    {"value": "decimal", "label": "按状态字小数位显示（float，如 12.34）"},
+                    {"value": "raw", "label": "原始整数（如 1234）"},
+                ],
+                help="坐标原始值是 32 位整数，状态字里给出各轴小数位（0~7）：选“按状态字小数位显示”时，"
+                     "单值读取直接返回按原始值小数位换算后的小数（float），不用另配 float32/缩放系数；"
+                     "全量读取结果里同时有“X轴坐标”（原始整数）和“X轴显示值”（换算后小数）。",
+            ),
+            field(
+                "clear_readback", "清零后回读校验（光栅尺）", "checkbox", True,
+                depends_on={"key": "mode", "value": "sad350"},
+                help="发送清零命令后回读该轴坐标，确认为 0 才算成功；不为 0 会重试并报错。",
+            ),
+            field(
+                "frame_gap_ms", "帧间隔（毫秒，光栅尺）", "number", 10,
+                depends_on={"key": "mode", "value": "sad350"},
+                help="RS485 收发改向后的总线空闲等待时间。",
+            ),
             field(
                 "allow_shared", "允许多个连接共用", "checkbox", False,
                 help="模拟器、Modbus 网关这类支持多个客户端的服务端才勾选。真实设备一般只接受一个连接："
@@ -309,6 +350,16 @@ DEFAULT_PROTOCOL_CONFIGS = {
     for name, definition in PROTOCOL_DEFINITIONS.items()
 }
 
+# 预置通讯项：挂在已有协议类型下、开箱即用（数据库初始化时按名字补建，已有配置不覆盖）。
+# 光栅尺 SAD350 按需求封装在 Modbus 协议下，新建一个名为“光栅尺通讯”的通讯项。
+PRESET_COMM_ITEMS: dict[str, dict[str, Any]] = {
+    "sad350": {
+        "label": "光栅尺通讯",
+        "protocol": "modbus",
+        "config": {**DEFAULT_PROTOCOL_CONFIGS["modbus"], "mode": "sad350"},
+    },
+}
+
 
 # ---------- 通讯项摘要（流程编辑器展示用，不含密码等敏感值） ----------
 
@@ -388,8 +439,14 @@ def _describe_connection(protocol: str, config: dict[str, Any]) -> str:
         return address
     if protocol == "modbus":
         unit = f"从站 {config.get('unit_id', 1)}"
-        if str(config.get("mode", "tcp")) == "rtu":
+        mode = str(config.get("mode", "tcp"))
+        if mode == "rtu":
             return f"Modbus RTU {config.get('serial_port', '')} @ {config.get('baudrate', 9600)} · {unit}"
+        if mode == "sad350":
+            return (
+                f"光栅尺 SAD350 {config.get('serial_port', '')} @ {config.get('baudrate', 9600)}"
+                f" · 设备 ID {config.get('unit_id', 1)}"
+            )
         return f"Modbus TCP {config.get('host', '')}:{config.get('port', 502)} · {unit}"
     if protocol == "bluetooth":
         return f"BLE {config.get('address', '')}"

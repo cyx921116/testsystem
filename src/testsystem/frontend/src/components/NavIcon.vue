@@ -37,6 +37,8 @@ const icons: Record<string, string> = {
   search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l5 5",
   plus: "M12 5v14M5 12h14",
   check: "M5 12l5 5 9-10",
+  /* 折线统计图：丝杆补偿前后误差对比入口 */
+  chart: "M4 4v16h16M8 15l3-4 3 2 4-6",
 };
 void props;
 </script>

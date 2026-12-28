@@ -88,6 +88,8 @@ a = Analysis(
         (str(ROOT / "src" / "testsystem" / "hub" / "static"), "testsystem/hub/static"),
         # 摄像头图像算法内置默认 profile（JSON 判据配置）：现场覆盖放在数据目录 camera_profiles/
         (str(ROOT / "src" / "testsystem" / "camera_profiles"), "testsystem/camera_profiles"),
+        # 内置 NC 刀路文件：src/data/nc 与 data/nc 内容一致且 9 个全部已入 git（CI 检出也有），放 _internal 下避开发布包禁带 data 目录闸
+        (str(ROOT / "src" / "data" / "nc"), "testsystem/nc"),
         # 这两个包里的 DLL / 固件等不是 Python 扩展，静态分析发现不了，按数据文件收
         *collect_data_files("can", include_py_files=False),
         *collect_data_files("pylink", include_py_files=False),
