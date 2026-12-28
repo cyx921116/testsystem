@@ -13,7 +13,8 @@ from testsystem.carvera import CarveraDeviceSim
 from testsystem.compiler import compile_script
 from testsystem.database import Database
 
-OUT_JSON = Path(r"D:\烧录器\Makera A1S ATC机型整机功能初测_自动装刀高亮版.json")
+ROOT = Path(__file__).resolve().parents[1]
+OUT_JSON = ROOT / "data" / "Makera A1S ATC机型整机功能初测_自动装刀高亮版.json"
 
 
 def test_led_fatigue_flow_order() -> None:

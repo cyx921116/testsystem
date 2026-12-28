@@ -16,8 +16,9 @@ from testsystem.compiler import compile_script
 from testsystem.database import Database
 from testsystem.protocols import CarveraProtocol
 
-OUT_JSON = Path(r"D:\烧录器\Makera A1S QTC机型整机功能初测.json")
 ROOT = Path(__file__).resolve().parents[1]
+OUT_JSON = ROOT / "data" / "Makera A1S QTC机型整机功能初测.json"
+TF_A1S_ZIP = ROOT / "src" / "data" / "tfcard" / "A1S-TFcard-v0.0.14.0.0.10.zip"
 
 
 def _d() -> dict:
@@ -76,12 +77,14 @@ def test_qtc_structure_and_server_validate() -> None:
     # SD 同步源为 QTC 随包 TFcard/A1S（54 个文件，不含 ATC 的 kongpao-a1satc.nc）
     sd_sync_steps = [s for s in d["steps"] if str(s.get("id", "")).startswith("mk1_sd_sync_")]
     sd_uploads = [a["params"] for s in sd_sync_steps for a in s["actions"] if a.get("operation") == "upload_file"]
-    a1s_root = Path(r"D:\烧录器\A1SFirmware-v0.0.14.0.0.10\TFcard\A1S")
-    a1s_files = [p for p in a1s_root.rglob("*") if p.is_file()]
-    assert len(sd_uploads) == len(a1s_files) == 54
-    assert {p["path"] for p in sd_uploads} == {"/sd/" + p.relative_to(a1s_root).as_posix() for p in a1s_files}
+    import zipfile
+    with zipfile.ZipFile(TF_A1S_ZIP) as zf:
+        rels = sorted(i.filename for i in zf.infolist() if not i.is_dir())
+    assert len(sd_uploads) == len(rels) == 54
+    assert {p["path"] for p in sd_uploads} == {"/sd/" + r for r in rels}
     assert not any("kongpao-a1satc.nc" in p["path"] for p in sd_uploads)
-    assert all(p["local_path"].startswith("D:/烧录器/A1SFirmware-v0.0.14.0.0.10/TFcard/A1S/") for p in sd_uploads)
+    by_path = {p["path"]: p for p in sd_uploads}
+    assert all(by_path["/sd/" + r]["local_path"].replace("\\", "/").endswith("/" + r) for r in rels)
 
     assert "刚才" not in jstr
     for s in enabled_steps:
@@ -289,17 +292,31 @@ def test_qtc_wp_pair_no_sn_input_no_charge_voltage(qtc_sim) -> None:
 
 
 
-def test_qtc_sd_sync_uses_a1s_template(qtc_sim) -> None:
+def test_qtc_sd_sync_uses_a1s_template(qtc_sim, tmp_path) -> None:
+    import copy
     import re
+    import zipfile
     client, state = qtc_sim
-    a1s_root = Path(r"D:\烧录器\A1SFirmware-v0.0.14.0.0.10\TFcard\A1S")
+    a1s_root = tmp_path / "tfcard_a1s"
+    with zipfile.ZipFile(TF_A1S_ZIP) as zf:
+        for info in zf.infolist():
+            rel = Path(info.filename)
+            assert not rel.is_absolute() and ".." not in rel.parts
+            zf.extract(info, a1s_root)
     official = {"/sd/" + p.relative_to(a1s_root).as_posix(): p.read_bytes() for p in a1s_root.rglob("*") if p.is_file()}
     assert len(official) == 54
 
     d = _d()
-    sd_steps = [next(s for s in d["steps"] if s.get("id") == "mk1_sd_prepare")] + [
+    raw_steps = [next(s for s in d["steps"] if s.get("id") == "mk1_sd_prepare")] + [
         s for s in d["steps"] if str(s.get("id", "")).startswith("mk1_sd_sync_")
     ]
+    sd_steps = copy.deepcopy(raw_steps)
+    for st in sd_steps:
+        for a in st.get("actions") or []:
+            lp = str((a.get("params") or {}).get("local_path") or "").replace("\\", "/")
+            if a.get("operation") == "upload_file" and "/A1S/" in lp:
+                rel = lp.split("/A1S/", 1)[1]
+                a["params"]["local_path"] = str(a1s_root / rel)
 
     # 1. 全部一致 -> 0 上传
     state["seed_files"] = dict(official)
