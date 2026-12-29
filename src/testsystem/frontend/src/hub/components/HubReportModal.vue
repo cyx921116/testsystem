@@ -71,8 +71,18 @@ function mainChartOf(item: ReportItemRow): ResolvedItemChart | null {
 }
 
 function summaryPrintOf(item: ReportItemRow): string {
-  const hit = printableList(item).find((p) => String(p.label || "").includes("脉冲补偿结果"));
+  const hit = printableList(item).find((p) => String(p.label || "").includes("导程最小二乘拟合与脉冲"))
+    || printableList(item).find((p) => String(p.label || "").includes("脉冲补偿结果"));
   return hit ? String(hit.value ?? "") : "";
+}
+
+function detailSummaries(item: ReportItemRow): string[] {
+  return printableList(item)
+    .filter((p) => {
+      const label = String(p.label || "");
+      return label.includes("回差与局部鼓包") || label.includes("周期纹波表征");
+    })
+    .map((p) => String(p.value ?? ""));
 }
 
 const allAttachments = computed(() => report.value?.attachments || []);
@@ -284,7 +294,7 @@ function repair() {
              上方保留脉冲与最大误差摘要，可一键弹窗看大图/回差曲线或下载随附 Excel，按 SN 追溯历次补偿 -->
         <template v-if="compSections.length">
           <h3 class="report-section-title">丝杆导程补偿曲线追溯（{{ compSections.length }} 个测试项）</h3>
-          <p class="comp-hint">下方默认直接展示补偿前 2 轮（橙色系）与补偿后 2 轮（绿/青系）误差折线对比；点「弹窗看大图」可切换每点回差曲线与逐点数值表。按 SN 可回溯同一台机器历次补偿参数。</p>
+          <p class="comp-hint">下方默认直接内嵌各轴补偿前后 4 组误差折线（红 / 品红为补偿前两轮，绿 / 蓝为补偿后两轮，黄色虚线为 ±公差线）；点「弹窗看大图」可切换局部鼓包残差、周期纹波表征与光栅实测行程曲线。Excel 以本机 SN 命名（{{ report?.sn }}.xlsx）随报告保存，不同报告同名文件互不覆盖，可按 SN 回溯历次补偿参数。</p>
           <div v-for="(sec, si) in compSections" :key="`comp-${si}`" class="comp-card">
             <div class="comp-card-head">
               <div class="comp-card-title">
@@ -292,12 +302,13 @@ function repair() {
                 <StatusBadge :status="sec.item.status" />
               </div>
               <div class="comp-card-ops">
-                <button type="button" class="btn btn-small btn-secondary" @click="openItemCharts(sec.item)">弹窗看大图 / 回差曲线</button>
+                <button type="button" class="btn btn-small btn-secondary" @click="openItemCharts(sec.item)">弹窗看大图（残差 / 纹波）</button>
                 <a v-if="allAttachments.length" class="btn btn-small btn-primary" :href="attachmentUrl(allAttachments[0].filename)" :download="allAttachments[0].name">下载 Excel</a>
                 <button type="button" class="btn btn-small btn-ghost" @click="goSnHistory">该 SN 历次报告</button>
               </div>
             </div>
-            <p v-if="sec.summary" class="comp-summary mono">{{ sec.summary }}</p>
+            <p v-if="sec.summary" class="comp-summary">{{ sec.summary }}</p>
+            <p v-for="(line, li) in detailSummaries(sec.item)" :key="`ds-${si}-${li}`" class="comp-summary">{{ line }}</p>
             <p class="comp-summary">报告实测最大误差：<b class="mono">{{ displayValue(sec.item.actual) }}</b> mm · 判据 {{ displayValue(sec.item.expected) }} mm · 横轴为表格给定机械位置序列</p>
             <GenericLineChart
               :series="sec.chart.series"

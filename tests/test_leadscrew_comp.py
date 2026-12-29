@@ -850,3 +850,147 @@ def test_attachment_path_regex_supports_spaces_and_chinese_suffix(tmp_path: Path
     text = f"Excel 已生成（含原生折线图）并同步 Hub：{f}（含原生图）"
     paths = _attachment_paths_from_value(text)
     assert paths == [f], paths
+
+
+def test_hub_sn_named_excel_two_runs_no_overwrite_and_sn_indexed(tmp_path) -> None:
+    """同一 SN 两次补偿生成同名 `<SN>.xlsx`：本地第二次覆盖原文件后，Hub 两份报告各自留存首次/二次内容，
+    且可通过报告列表 SN 搜索、/api/hub/sn/{sn} 精确追溯、报告详情 attachments 索引与下载拿到对应数据。"""
+    from urllib.parse import quote
+
+    from testsystem.excel_table import write_excel_file
+
+    db = Database(tmp_path / "edge.db")
+    db.initialize()
+    export_root = tmp_path / "edge_exports"
+    sn = "A1S-SN-TRACE-001"
+
+    now = utc_now()
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO scripts(id, uid, name, product_model, station_code, version, enabled, definition_json, step_count, created_at, updated_at) "
+            "VALUES (30, 'flow_lead30_sn', ?, '05-MA_A1S', '', 18, 1, '{}', 3, ?, ?)",
+            (builder.SCRIPT_NAME, now, now),
+        )
+        conn.execute("INSERT INTO products(sn, product_model, first_seen_at) VALUES (?, '05-MA_A1S', ?)", (sn, now))
+        conn.execute(
+            "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
+            "station, operator, status, debug, ask_on_fail, started_at, finished_at) VALUES "
+            "('run_sn_1', ?, '05-MA_A1S', 30, 18, '{}', 'ST-HUB', 'op', 'PASS', 0, 0, ?, ?), "
+            "('run_sn_2', ?, '05-MA_A1S', 30, 18, '{}', 'ST-HUB', 'op', 'PASS', 0, 0, ?, ?)",
+            (sn, now, now, sn, now, now),
+        )
+
+    bundle_list = []
+    for run_idx in (1, 2):
+        # 两轮真实 write_excel 写到同一个本地 <SN>.xlsx 路径（模拟终端本地第二次覆盖第一次的文件）
+        out = write_excel_file(
+            {
+                "path": f"光栅尺数据/{sn}.xlsx",
+                "sheet": "X综合数据图表",
+                "start_row": 1, "start_col": 1, "title_row": 1,
+                "rows": [[f"{sn} · {builder.SCRIPT_NAME}"], ["机械位置", 0, 50, 100], [f"补偿后误差第{run_idx}次", 0.01 * run_idx, -0.02 * run_idx, 0.005 * run_idx]],
+            },
+            export_root / "excel_tables",
+        )
+        xlsx_path = Path(out["path"])
+        assert xlsx_path.name == f"{sn}.xlsx"
+
+        chart_cfg = [
+            {"title": f"${{sn}} · X补偿前后误差对比", "y_unit": "mm", "auto_open": True, "x_labels": [0, 50, 100],
+             "ref_lines": [{"value": 0.02, "label": "+0.02", "color": "#eab308"}],
+             "series": [{"name": "补偿后1", "values": "${err}", "color": "#22c55e"}]},
+        ]
+        resolved = resolve_item_charts(chart_cfg, {"sn": sn, "err": [0.001 * run_idx, -0.002 * run_idx, 0.003]})
+        assert resolved[0]["title"].startswith(f"{sn} · ")
+
+        run_id = f"run_sn_{run_idx}"
+        item_id = f"item_x_{run_idx}"
+        prints = [
+            {"label": "导程最小二乘拟合与脉冲", "value": f"第{run_idx}次脉冲拟合摘要"},
+            {"label": "回差与局部鼓包分析", "value": f"第{run_idx}次回差鼓包摘要"},
+            {"label": "周期纹波表征与附件", "value": f"纹波摘要。Excel 已保存：{xlsx_path}"},
+            {"label": ITEM_CHART_PRINT_LABEL, "value": json.dumps(resolved[0], ensure_ascii=False)},
+        ]
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO test_items(item_id, run_id, item_name, sequence, status, message, actual, expected, prints_json, started_at, finished_at) "
+                "VALUES (?, ?, 'X 轴丝杆导程精度补偿（复检 ≤0.02mm）', 1, 'PASS', '测试通过', ?, '0.02', ?, ?, ?)",
+                (item_id, run_id, str(0.003 * run_idx), json.dumps(prints, ensure_ascii=False), now, now),
+            )
+        report_no = f"RPT-SN-TRACE-{run_idx:04d}"
+        report_json = {
+            "report_no": report_no, "sn": sn, "status": "PASS",
+            "summary": {"total": 1, "passed": 1, "failed": 0},
+            "items": [{
+                "item_id": item_id, "name": "X 轴丝杆导程精度补偿（复检 ≤0.02mm）", "status": "PASS",
+                "actual": str(0.003 * run_idx), "expected": "0.02", "message": "测试通过", "prints": prints,
+            }],
+        }
+        conn = db.connect()
+        try:
+            bundle = edge_ingest.build_run_bundle(
+                conn, run_id, report_no=report_no, report_status="PASS",
+                summary={"total": 1, "passed": 1, "failed": 0}, report_json=report_json,
+            )
+        finally:
+            conn.close()
+        assert len(bundle["attachments"]) == 1
+        assert bundle["attachments"][0]["name"] == f"{sn}.xlsx"
+        bundle_list.append((bundle, xlsx_path.read_bytes()))
+
+    # 本地磁盘同名文件只保留最后一轮内容
+    assert xlsx_path.read_bytes() == bundle_list[1][1] != bundle_list[0][1]
+
+    hub_db = HubDatabase(tmp_path / "hub.db")
+    storage = ArtifactStorage(tmp_path / "hub_artifacts")
+    app = create_hub_app(hub_db, storage=storage)
+    with TestClient(app) as client:
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).status_code == 200
+        token = client.post("/api/hub/devices", json={"station_code": "ST-HUB"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.post(
+            "/api/v1/master/push", headers=headers,
+            json={"entity": "station", "key": "ST-HUB", "base_revision": 0,
+                  "payload": {"code": "ST-HUB", "name": "Hub工站", "enabled": True}},
+        ).status_code == 200
+        for bundle, _expected in bundle_list:
+            r = client.post("/api/v1/ingest/run", headers=headers, json=bundle)
+            assert r.status_code == 200, r.text
+
+        # 1) 按 SN 搜索报告列表：两次报告都能搜到
+        listed = client.get("/api/reports", params={"sn": sn}).json()
+        assert listed["total"] == 2, listed
+        rnos = {it["report_no"] for it in listed["items"]}
+        assert rnos == {"RPT-SN-TRACE-0001", "RPT-SN-TRACE-0002"}
+
+        # 2) 精确追溯接口 /api/hub/sn/{sn}：tests 列表含两次报告 report_no 与版本
+        tr = client.get(f"/api/hub/sn/{sn}")
+        assert tr.status_code == 200
+        tr_site = tr.json()["sites"][0]
+        assert {t["report_no"] for t in tr_site["tests"]} == rnos
+
+        # 3) 每份报告各自的附件独立留存：下载内容分别等于第 1 次和第 2 次的 xlsx，未被覆盖
+        for idx, (_bundle, expected_bytes) in enumerate(bundle_list, start=1):
+            rno = f"RPT-SN-TRACE-{idx:04d}"
+            detail = client.get(f"/api/reports/{rno}").json()
+            assert len(detail["attachments"]) == 1
+            att = detail["attachments"][0]
+            assert att["name"] == f"{sn}.xlsx" and att["filename"] == f"{sn}.xlsx"
+            fetched = client.get(f"/api/reports/{rno}/attachments/{quote(att['filename'])}")
+            assert fetched.status_code == 200 and fetched.content == expected_bytes
+            cd = fetched.headers["content-disposition"]
+            assert f"filename*=UTF-8''{quote(f'{sn}.xlsx')}" in cd
+
+            # 4) 补偿数据（误差、曲线、3 条诊断文本）在 Hub 详情里可直接读取，且曲线标题带 SN
+            items = detail["items"]
+            assert str(items[0]["actual"]) == str(0.003 * idx) or float(items[0]["actual"]) == pytest.approx(0.003 * idx)
+            item_prints = items[0]["prints"]
+            labels = [p["label"] for p in item_prints if p.get("label") != ITEM_CHART_PRINT_LABEL]
+            assert "导程最小二乘拟合与脉冲" in labels and "回差与局部鼓包分析" in labels
+            curves = [json.loads(p["value"]) for p in item_prints if p.get("label") == ITEM_CHART_PRINT_LABEL]
+            assert len(curves) == 1 and curves[0]["title"].startswith(f"{sn} · ")
+
+            # 5) Hub 向云端补传重建包时仍携带该次 SN 命名的 Excel
+            rebuilt = rebuild_run_bundle(hub_db, storage, f"run_sn_{idx}")
+            assert len(rebuilt["attachments"]) == 1
+            assert base64.b64decode(rebuilt["attachments"][0]["data"]) == expected_bytes
