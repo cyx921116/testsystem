@@ -11,6 +11,7 @@ import { downloadText, fileTimestamp, parseJsonField } from "../lib/format";
 import { protocolSymbols } from "../lib/constants";
 import type { CommLogEntry, ProtocolInfo } from "../lib/types";
 import NavIcon from "../components/NavIcon.vue";
+import NumericInput from "../components/NumericInput.vue";
 import SignalPointTable from "../components/SignalPointTable.vue";
 import { confirmDialog } from "../stores/confirm";
 import { invalidateCommSignals } from "../stores/commSignals";
@@ -150,9 +151,9 @@ async function loadProtocols() {
     loadFormValues();
     // 地址带 ?new=协议类型（流程编辑器的“+ 新建通讯项”跳转过来）：直接弹出新建
     const preset = String(route.query.new || "");
-    if (preset) {
+    if (preset && route.path === "/protocols") {
       openCreator(preset);
-      await router.replace({ query: { ...route.query, new: undefined } });
+      await router.replace({ path: "/protocols", query: { ...route.query, new: undefined } });
     }
   } catch (error) {
     toast((error as Error).message, "error");
@@ -241,7 +242,18 @@ function collectConfig(): Record<string, any> {
   (protocol.value?.fields || []).forEach((field) => {
     const value = formValues[field.key];
     if (field.type === "checkbox") config[field.key] = Boolean(value);
-    else if (field.type === "number") config[field.key] = Number(value);
+    else if (field.type === "number") {
+      if (value === "" || value === null || value === undefined || (typeof value === "string" && !value.trim())) {
+        delete config[field.key];
+        if (field.required && (field.default === undefined || field.default === null || field.default === "")) {
+          throw new Error(`${field.label}不能为空`);
+        }
+      } else {
+        const numeric = Number(value);
+        if (!Number.isFinite(numeric)) throw new Error(`${field.label}必须是有效数字`);
+        config[field.key] = numeric;
+      }
+    }
     else if (field.type === "json") config[field.key] = parseJsonField(value || "{}", field.key);
     else config[field.key] = value;
   });
@@ -446,11 +458,18 @@ onUnmounted(() => window.clearInterval(commTimer));
                 </div>
                 <div v-else v-show="fieldVisible(field)" class="field">
                   <label>{{ field.label }}{{ field.required ? " *" : "" }}</label>
+                  <NumericInput
+                    v-if="field.type === 'number'"
+                    :value="formValues[field.key] ?? ''"
+                    step="any"
+                    :placeholder="field.placeholder || ''"
+                    :aria-label="field.label"
+                    @input="formValues[field.key] = $event"
+                  />
                   <input
+                    v-else
                     v-model="formValues[field.key]"
-                    :type="['number', 'password'].includes(field.type) ? field.type : 'text'"
-                    :step="field.type === 'number' ? 'any' : undefined"
-                    :inputmode="field.type === 'number' ? 'decimal' : undefined"
+                    :type="field.type === 'password' ? 'password' : 'text'"
                     :placeholder="field.placeholder || ''"
                   >
                   <small v-if="field.help">{{ field.help }}</small>

@@ -22,13 +22,13 @@ const name = ref("");
 const command = ref("");
 const saveAs = ref("");
 const expected = ref("");
-const lower = ref("");
-const upper = ref("");
+const lower = ref<string | number>("");
+const upper = ref<string | number>("");
 const pattern = ref("([\\d.]+)");
 const valueVar = ref("value");
 const message = ref("");
 const variable = ref("");
-const delayMs = ref("1000");
+const delayMs = ref<string | number>("1000");
 const firmware = ref("");
 const operation = ref("");
 const error = ref("");
@@ -58,9 +58,10 @@ watch(() => [props.open, props.template?.id], ([open]) => {
   if (open) reset();
 });
 
-function numberField(text: string, label: string): number {
+function numberField(raw: unknown, label: string): number {
+  const text = String(raw ?? "").trim();
   const value = Number(text);
-  if (text.trim() === "" || !Number.isFinite(value)) throw new Error(`请填写有效的${label}`);
+  if (text === "" || !Number.isFinite(value)) throw new Error(`请填写有效的${label}`);
   return value;
 }
 

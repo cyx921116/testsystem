@@ -5,6 +5,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { ApiError, api } from "../lib/api";
 import { confirmDialog } from "../stores/confirm";
 import type { RunInteraction, TestRun } from "../lib/types";
+import NumericInput from "./NumericInput.vue";
 
 const props = defineProps<{ run: TestRun; interaction: RunInteraction }>();
 
@@ -13,6 +14,8 @@ interface StatusSnap {
   mpos?: number[];
   wpos?: number[];
   spindle?: { current?: number };
+  grating_x?: number;
+  grating_error?: string;
 }
 
 const AXES_INDEX: Record<string, number> = { X: 0, Y: 1, Z: 2, A: 3 };
@@ -22,8 +25,10 @@ const status = ref<StatusSnap | null>(null);
 const busy = ref(false);
 const statusInflight = ref(false);
 const jogError = ref("");
-const step = ref(Number(props.interaction.step) > 0 ? Number(props.interaction.step) : 1);
-const feed = ref(Number(props.interaction.feed) > 0 ? Number(props.interaction.feed) : 600);
+const gratingTip = ref("");
+const gratingComm = computed(() => String(props.interaction.grating_comm || "").trim());
+const step = ref<number | "">(Number(props.interaction.step) > 0 ? Number(props.interaction.step) : 1);
+const feed = ref<number | "">(Number(props.interaction.feed) > 0 ? Number(props.interaction.feed) : 600);
 
 const axes = computed(() => {
   const raw = props.interaction.axes;
@@ -34,7 +39,8 @@ const axes = computed(() => {
 let timer: ReturnType<typeof setInterval> | null = null;
 
 async function pollStatus() {
-  if (statusInflight.value || document.hidden || !props.run) return;
+  // 指令执行（点动/回零/清零）期间不并发轮询：与设备控制页一致，等当前指令返回最新状态后再刷新
+  if (busy.value || statusInflight.value || document.hidden || !props.run) return;
   statusInflight.value = true;
   try {
     const res = await api<{ ok: boolean; status?: StatusSnap }>(`/api/test-runs/${props.run.id}/jog`, {
@@ -53,9 +59,10 @@ async function pollStatus() {
   }
 }
 
-async function sendCmd(command: "move" | "unlock" | "home" | "resume" | "hold", params: Record<string, unknown> = {}) {
+async function sendCmd(command: "move" | "unlock" | "home" | "resume" | "hold" | "grating_clear", params: Record<string, unknown> = {}) {
   if (busy.value || !props.run) return;
   jogError.value = "";
+  gratingTip.value = "";
   busy.value = true;
   try {
     const res = await api<{ ok: boolean; status?: StatusSnap }>(`/api/test-runs/${props.run.id}/jog`, {
@@ -63,6 +70,7 @@ async function sendCmd(command: "move" | "unlock" | "home" | "resume" | "hold", 
       body: { interaction_id: props.interaction.id, command, params },
     });
     if (res.status) status.value = res.status;
+    if (command === "grating_clear") gratingTip.value = "光栅尺已清零并通过回读校验（以当前位置为零点）";
   } catch (err) {
     jogError.value = (err as Error).message;
     await pollStatus();
@@ -72,12 +80,13 @@ async function sendCmd(command: "move" | "unlock" | "home" | "resume" | "hold", 
 }
 
 function doJog(axis: string, sign: number) {
-  const s = Number(step.value);
+  if (busy.value) return;
+  const s = step.value === "" ? NaN : Number(step.value);
   if (!Number.isFinite(s) || s <= 0 || s > 50) {
     jogError.value = "点动步距必须在 (0, 50] mm 之间";
     return;
   }
-  const f = Number(feed.value);
+  const f = feed.value === "" ? NaN : Number(feed.value);
   if (!Number.isFinite(f) || f < 1 || f > 6000) {
     jogError.value = "点动进给必须在 1~6000 mm/min 之间";
     return;
@@ -150,29 +159,55 @@ onUnmounted(() => {
           :disabled="busy"
           @click="step = s"
         >{{ s }}</button>
-        <input
+        <NumericInput
           class="mj-num-input"
-          type="number"
+          :value="step"
           step="any"
-          min="0.01"
           max="50"
-          title="自定义步距 mm（0.01~50）"
-          :value="String(step)"
-          @input="step = Number(($event.target as HTMLInputElement).value)"
-        >
+          title="自定义步距 mm（(0, 50]）"
+          aria-label="自定义点动步距"
+          :disabled="busy"
+          @input="step = $event"
+        />
       </div>
       <label class="mj-feed-label">
         进给 F：
-        <input class="mj-feed-input" type="number" min="1" max="6000" :value="String(feed)" @input="feed = Number(($event.target as HTMLInputElement).value)" />
+        <NumericInput
+          class="mj-feed-input"
+          :value="feed"
+          step="any"
+          min="1"
+          max="6000"
+          title="点动进给 mm/min（1~6000）"
+          aria-label="点动进给"
+          :disabled="busy"
+          @input="feed = $event"
+        />
       </label>
     </div>
+
+    <div v-if="gratingComm" class="mj-grating-card">
+      <div class="mj-grating-info">
+        <span class="mj-grating-title">光栅尺读数（X 通道 · {{ gratingComm }}）</span>
+        <b class="mono mj-grating-val">{{ fmtPos(status?.grating_x) }} mm</b>
+        <span v-if="status?.grating_error" class="mj-grating-err">预览偶发超时（保留上次读数）：{{ status.grating_error }}</span>
+        <span v-else class="mj-sub">点动到位后由你决定是否清零；不清零时后续也会以关窗读数为基准</span>
+      </div>
+      <button
+        type="button"
+        class="btn btn-primary mj-grating-clear-btn"
+        :disabled="busy || String(status?.state || '').toUpperCase() !== 'IDLE'"
+        @click="sendCmd('grating_clear')"
+      >光栅尺清零</button>
+    </div>
+    <p v-if="gratingTip" class="mj-grating-ok">{{ gratingTip }}</p>
 
     <div class="mj-jog-rows">
       <div v-for="ax in axes" :key="`jog-${ax}`" class="mj-jog-row">
         <strong class="mj-jog-label">{{ ax }} 轴</strong>
-        <button type="button" class="btn btn-secondary mj-jog-btn" :disabled="busy" @click="doJog(ax, -1)">− {{ step }} mm</button>
+        <button type="button" class="btn btn-secondary mj-jog-btn" :disabled="busy" @click="doJog(ax, -1)">− {{ step === "" ? "—" : step }} mm</button>
         <span class="mono mj-jog-pos">{{ fmtPos(axisVal('mpos', ax)) }} mm</span>
-        <button type="button" class="btn btn-secondary mj-jog-btn" :disabled="busy" @click="doJog(ax, 1)">＋ {{ step }} mm</button>
+        <button type="button" class="btn btn-secondary mj-jog-btn" :disabled="busy" @click="doJog(ax, 1)">＋ {{ step === "" ? "—" : step }} mm</button>
       </div>
     </div>
 
@@ -210,6 +245,13 @@ onUnmounted(() => {
 .mj-num-input { width: 66px; height: 28px; padding: 2px 6px; background: var(--surface-3); color: var(--text); border: 1px solid var(--border-strong); border-radius: 5px; }
 .mj-feed-label { display: inline-flex; align-items: center; gap: 4px; }
 .mj-feed-input { width: 72px; height: 28px; padding: 2px 6px; background: var(--surface-3); color: var(--text); border: 1px solid var(--border-strong); border-radius: 5px; }
+.mj-grating-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--primary-border, #5c4b28); border-radius: 8px; background: var(--primary-soft, rgba(255, 210, 122, .08)); flex-wrap: wrap; }
+.mj-grating-info { display: grid; gap: 3px; min-width: 220px; flex: 1; }
+.mj-grating-title { font-size: 12px; font-weight: 600; color: var(--text-2); }
+.mj-grating-val { font-size: 22px; color: var(--primary-strong, #ffd27a); }
+.mj-grating-err { font-size: 11px; color: var(--fail, #f4646a); }
+.mj-grating-clear-btn { min-width: 128px; min-height: 38px; font-weight: 700; }
+.mj-grating-ok { margin: -4px 0 0; font-size: 12px; color: #3fd27f; }
 .mj-jog-rows { display: grid; gap: 6px; }
 .mj-jog-row { display: grid; grid-template-columns: 40px minmax(0, 1fr) minmax(0, 1.1fr) minmax(0, 1fr); align-items: center; gap: 8px; min-width: 0; }
 .mj-jog-label { font-size: 13px; }

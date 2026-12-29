@@ -6,11 +6,17 @@ import { ref, watch } from "vue";
 const props = defineProps<{ value: unknown; rows?: number }>();
 const emit = defineEmits<{ change: [value: unknown] }>();
 
-const serialized = () => JSON.stringify(props.value ?? {}, null, 2);
-const text = ref(serialized());
+const stringify = (value: unknown) => JSON.stringify(value ?? {}, null, 2);
+const text = ref(stringify(props.value));
 const valid = ref(true);
+let lastEmittedJson: string | null = null;
 
-watch(serialized, (next) => { text.value = next; });
+watch(() => JSON.stringify(props.value ?? {}), (nextJson) => {
+  if (nextJson === lastEmittedJson) return;
+  text.value = stringify(props.value);
+  valid.value = true;
+  lastEmittedJson = null;
+});
 
 function onInput(event: Event) {
   const next = (event.target as HTMLTextAreaElement).value;
@@ -18,7 +24,18 @@ function onInput(event: Event) {
   try {
     const parsed = JSON.parse(next) as unknown;
     valid.value = true;
+    lastEmittedJson = JSON.stringify(parsed);
     emit("change", parsed);
+  } catch {
+    valid.value = false;
+  }
+}
+
+function onBlur() {
+  try {
+    const parsed = JSON.parse(text.value) as unknown;
+    valid.value = true;
+    text.value = stringify(parsed);
   } catch {
     valid.value = false;
   }
@@ -26,5 +43,5 @@ function onInput(event: Event) {
 </script>
 
 <template>
-  <textarea :class="{ invalid: !valid }" :rows="rows || 4" :value="text" @input="onInput" />
+  <textarea :class="{ invalid: !valid }" :rows="rows || 4" :value="text" @input="onInput" @blur="onBlur" />
 </template>

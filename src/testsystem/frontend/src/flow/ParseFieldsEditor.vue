@@ -4,6 +4,7 @@
  * 位置留空表示紧接上一个字段。拆分结果是一个对象：断言里写 ${变量.字段名}，另有 ${变量.raw_hex}。
  */
 import { computed } from "vue";
+import NumericInput from "../components/NumericInput.vue";
 import { byteOrderOptions, checksumOptions, valueTypeOptions } from "../lib/constants";
 import type { ParseSpec } from "../lib/types";
 
@@ -39,16 +40,14 @@ function changePositionMode(event: Event) {
 }
 
 function patchChecksum(value: Partial<Checksum>) {
-  patch({ checksum: { ...(checksum.value || { algorithm: "sum8", from: 0, offset: -1, byte_order: "big" }), ...value } });
+  const next: Checksum = { ...(checksum.value || { algorithm: "sum8", from: 0, offset: -1, byte_order: "big" }), ...value };
+  if (next.offset === undefined) delete next.offset;
+  if (next.from === undefined) delete next.from;
+  patch({ checksum: next });
 }
 
 function updateField(index: number, value: Partial<ParseField>) {
   patch({ fields: fields.value.map((field, i) => (i === index ? { ...field, ...value } : field)) });
-}
-
-function numberValue(event: Event): number | string {
-  const text = (event.target as HTMLInputElement).value;
-  return text === "" ? "" : Number(text);
 }
 
 function addField() {
@@ -90,11 +89,11 @@ function removeField(index: number) {
         </label>
         <label v-if="(checksum?.offset ?? -1) !== -1" class="pilot-field">
           <span>字节位置（从 0 起）</span>
-          <input type="number" min="0" step="1" :value="String(checksum?.offset ?? 0)" @input="patchChecksum({ offset: numberValue($event) as number })">
+          <NumericInput integer :value="checksum?.offset" placeholder="-1" @input="patchChecksum({ offset: $event === '' ? undefined : $event })" />
         </label>
         <label class="pilot-field">
           <span>校验从第几字节算起</span>
-          <input type="number" min="0" step="1" :value="String(checksum?.from ?? 0)" @input="patchChecksum({ from: numberValue($event) as number })">
+          <NumericInput integer :value="checksum?.from" placeholder="0" @input="patchChecksum({ from: $event === '' ? undefined : $event })" />
         </label>
         <label v-if="checksum?.algorithm.startsWith('crc16')" class="pilot-field">
           <span>校验字节序</span>
@@ -131,7 +130,7 @@ function removeField(index: number) {
         </label>
         <label class="pilot-field">
           <span>字节位置（留空=紧接上一个）</span>
-          <input type="number" min="0" step="1" :value="String(field.offset ?? '')" @input="updateField(index, { offset: numberValue($event) })">
+          <NumericInput integer :value="field.offset" placeholder="自动" @input="updateField(index, { offset: $event === '' ? undefined : $event })" />
         </label>
         <label class="pilot-field">
           <span>字节序</span>
@@ -141,7 +140,7 @@ function removeField(index: number) {
         </label>
         <label class="pilot-field">
           <span>缩放系数</span>
-          <input type="number" step="any" :value="String(field.scale ?? 1)" @input="updateField(index, { scale: numberValue($event) })">
+          <NumericInput :value="field.scale" placeholder="1" @input="updateField(index, { scale: $event === '' ? undefined : $event })" />
         </label>
       </div>
     </div>

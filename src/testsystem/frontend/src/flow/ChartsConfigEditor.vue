@@ -1,5 +1,6 @@
 <script setup lang="ts">
 /** 测试节点通用曲线（charts）配置表单：填变量名/数组引用即可在测试项旁显示曲线图标并弹窗画折线图。 */
+import { reactive, watch } from "vue";
 import type { ItemChartSeriesConfig, ItemChartSpec } from "../lib/itemCharts";
 
 const props = defineProps<{ charts?: ItemChartSpec[] }>();
@@ -37,6 +38,7 @@ function updateChart(index: number, patch: Partial<ItemChartSpec>) {
 }
 
 function removeChart(index: number) {
+  resetRefDrafts();
   commit(list().filter((_, i) => i !== index));
 }
 
@@ -69,10 +71,60 @@ function refLinesText(c: ItemChartSpec): string {
     .join(", ");
 }
 
-function setRefLines(ci: number, text: string) {
-  const lines = text.split(/[,，]/).map((p) => p.trim()).filter(Boolean)
+interface RefLineDraft {
+  text: string;
+  focused: boolean;
+  emittedText: string;
+}
+
+const refDrafts = reactive<Record<number, RefLineDraft>>({});
+
+function resetRefDrafts() {
+  for (const key of Object.keys(refDrafts)) delete refDrafts[Number(key)];
+}
+
+function draftFor(ci: number): RefLineDraft {
+  const fallbackText = refLinesText(props.charts?.[ci] || {});
+  if (!refDrafts[ci]) refDrafts[ci] = { text: fallbackText, focused: false, emittedText: fallbackText };
+  return refDrafts[ci];
+}
+
+function parseRefLines(text: string): number[] {
+  return text.split(/[,，]/).map((p) => p.trim()).filter(Boolean)
     .map(Number).filter((n) => Number.isFinite(n));
+}
+
+watch(() => (props.charts || []).map((c) => JSON.stringify(c.ref_lines || [])), (nextList) => {
+  nextList.forEach((_, ci) => {
+    const externalText = refLinesText(props.charts?.[ci] || {});
+    const draft = refDrafts[ci];
+    if (!draft) refDrafts[ci] = { text: externalText, focused: false, emittedText: externalText };
+    else if (!draft.focused || externalText !== draft.emittedText) {
+      draft.text = externalText;
+      draft.emittedText = externalText;
+    }
+  });
+  for (const key of Object.keys(refDrafts)) if (Number(key) >= nextList.length) delete refDrafts[Number(key)];
+}, { immediate: true });
+
+function onRefLinesFocus(ci: number) {
+  draftFor(ci).focused = true;
+}
+
+function onRefLinesInput(ci: number, event: Event) {
+  const draft = draftFor(ci);
+  draft.text = (event.target as HTMLInputElement).value;
+  const lines = parseRefLines(draft.text);
+  draft.emittedText = lines.join(", ");
   updateChart(ci, { ref_lines: lines });
+}
+
+function onRefLinesBlur(ci: number) {
+  const draft = draftFor(ci);
+  draft.focused = false;
+  const externalText = refLinesText(props.charts?.[ci] || {});
+  draft.text = externalText;
+  draft.emittedText = externalText;
 }
 
 function setXLabels(ci: number, raw: string) {
@@ -96,7 +148,7 @@ function setXLabels(ci: number, raw: string) {
       <div class="cc-grid">
         <label class="cc-field"><span>纵轴单位</span><input :value="c.y_unit || ''" placeholder="如 mm / μm" @input="updateChart(ci, { y_unit: ($event.target as HTMLInputElement).value })" /></label>
         <label class="cc-field"><span>横轴标签变量</span><input :value="typeof c.x_labels === 'string' ? c.x_labels : ''" placeholder="可空，如 ${pos_labels}" @input="setXLabels(ci, ($event.target as HTMLInputElement).value)" /></label>
-        <label class="cc-field"><span>参考线数值（逗号分隔）</span><input :value="refLinesText(c)" placeholder="如 0.02, -0.02（公差线）" @input="setRefLines(ci, ($event.target as HTMLInputElement).value)" /></label>
+        <label class="cc-field"><span>参考线数值（逗号分隔）</span><input :value="draftFor(ci).text" placeholder="如 0.02, -0.02（公差线）" @focus="onRefLinesFocus(ci)" @input="onRefLinesInput(ci, $event)" @blur="onRefLinesBlur(ci)" /></label>
         <label class="cc-check">
           <input type="checkbox" :checked="c.auto_open === true" @change="updateChart(ci, { auto_open: ($event.target as HTMLInputElement).checked })" />
           <span>本项跑完自动弹出曲线</span>

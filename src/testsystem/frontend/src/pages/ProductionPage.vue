@@ -607,7 +607,8 @@ onMounted(async () => {
   try {
     // 多工位并行后活动运行是列表：只恢复当前选中工位的那一台，别的工位的运行与这台电脑无关
     const activeList = await api<TestRun[]>("/api/test-runs/active");
-    const mine = activeList.find((item) => (item.station || "") === (selectedStation.value || ""));
+    const effectiveStation = selectedStation.value || String(data.settings?.station_id || "");
+    const mine = activeList.find((item) => (item.station || "") === effectiveStation);
     if (mine) await resumeRun(mine.id);
   } catch { /* 无活动运行或探测失败均可忽略 */ }
   // 三级索引、流程提示都渲染完再量明细表的位置

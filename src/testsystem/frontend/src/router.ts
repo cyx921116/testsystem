@@ -6,6 +6,8 @@
  * 管理员才看的“系统”；组内顺序即侧边栏顺序。
  */
 import { createRouter, createWebHashHistory } from "vue-router";
+import { installChunkLoadRecovery } from "./lib/chunkRecovery";
+import { toast } from "./stores/toast";
 import { hasFeature, probeSession, session } from "./stores/session";
 import LoginPage from "./pages/LoginPage.vue";
 import ProductionPage from "./pages/ProductionPage.vue";
@@ -103,6 +105,8 @@ router.beforeEach(async (to) => {
   if (to.meta.feature && !hasFeature(to.meta.feature)) return firstAllowedPath();
   return true;
 });
+
+installChunkLoadRecovery(router, { onNotify: (msg) => toast(msg, "error") });
 
 /** 无权限访问时的回退落点：当前用户可见的第一个导航页；一个功能都没有时落到提示页。 */
 export function firstAllowedPath(): string {

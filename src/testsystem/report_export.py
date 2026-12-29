@@ -78,8 +78,8 @@ def _print_lines(item: dict[str, Any]) -> str:
     lines = []
     attempts = int(item.get("attempts") or 0)
     for entry in item.get("prints") or []:
-        if entry.get("label") == "__item_chart__":
-            continue  # 通用曲线 JSON 供前端图标弹窗展示，文本报告只导出可读打印
+        if entry.get("label") in ("__item_chart__", "误差曲线图"):
+            continue  # 曲线 JSON 与图片条目单独以曲线图区块呈现，明细打印区不重复刷屏
         line = f"{entry.get('label')} = {entry.get('value')}"
         if attempts > 1 and entry.get("attempt"):
             line += f"（第 {entry.get('attempt')} 次）"
@@ -263,6 +263,37 @@ def render_report_pdf(report: dict[str, Any]) -> bytes:
     )
     items_table.setStyle(item_style)
     story += [Paragraph("测试项与判定明细", heading_style), items_table]
+
+    # ---- 测试曲线图（按 SN 命名的 PNG 曲线图直接嵌入本地 PDF 报告）----
+    from reportlab.platypus import Image as RLImage, KeepTogether
+
+    chart_snaps: list[tuple[str, dict[str, Any]]] = []
+    for item in items:
+        for entry in item.get("prints") or []:
+            if not isinstance(entry, dict) or entry.get("label") != "误差曲线图":
+                continue
+            snap = entry.get("snapshot")
+            if isinstance(snap, dict) and snap.get("path"):
+                chart_snaps.append((str(item.get("name") or ""), snap))
+    if chart_snaps:
+        story.append(Paragraph("测试误差曲线图", heading_style))
+        max_w = A4[0] - 28 * mm
+        max_h = 115 * mm
+        for item_name, snap in chart_snaps:
+            p = Path(str(snap["path"]))
+            if not p.is_file():
+                continue
+            w_px = float(snap.get("width") or 1500)
+            h_px = float(snap.get("height") or 860)
+            w = max_w
+            h = w * h_px / w_px
+            if h > max_h:
+                h = max_h
+                w = h * w_px / h_px
+            caption = Paragraph(f"{esc(item_name)} · {esc(snap.get('title') or p.name)}", cell_style)
+            story.append(KeepTogether([
+                caption, Spacer(1, 4), RLImage(str(p), width=w, height=h), Spacer(1, 10),
+            ]))
 
     # ---- 控制流执行记录 ----
     controls = report.get("controls") or []

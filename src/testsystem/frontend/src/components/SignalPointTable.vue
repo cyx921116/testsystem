@@ -12,6 +12,7 @@ import { api } from "../lib/api";
 import type { SignalInfo } from "../lib/types";
 import { loadCommSignals } from "../stores/commSignals";
 import JsonField from "../flow/JsonField.vue";
+import NumericInput from "./NumericInput.vue";
 
 interface CustomSource {
   kind: "request" | "execute";
@@ -336,11 +337,11 @@ async function testSignal(key: string, custom?: CustomSignal) {
               </label>
               <label class="signal-field">
                 <span>捕获组</span>
-                <input
-                  type="number" min="0" step="1"
-                  :value="row.source.group ?? 1"
-                  @input="updateSource(index, { group: Number(($event.target as HTMLInputElement).value) })"
-                >
+                <NumericInput
+                  integer min="0"
+                  :value="row.source.group ?? ''"
+                  @input="(value: number | '') => updateSource(index, { group: value === '' ? undefined : value })"
+                />
                 <small>0 = 整个匹配；留空按第 1 个捕获组。</small>
               </label>
             </template>

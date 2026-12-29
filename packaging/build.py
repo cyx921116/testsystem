@@ -1,9 +1,18 @@
 """构建发布包：PyInstaller 目录式打包 + 各平台的部署脚本，产出一个压缩包。
 
+版本号策略（X.Y.Z = 大版本.次版本(小迭代).修订号）：
+- 本地非 CI 环境每次打包默认自动升修订号 Z（patch），且若 dist 下已存在同版本包会再往上加，保证每次包名不重复不覆盖；
+- 小版本迭代升 Y：加 --bump minor（如 0.17.3 → 0.18.0）；大版本迭代升 X：加 --bump major（如 0.17.3 → 1.0.0）；
+- 不升号重打：加 --no-bump（CI/GitHub Actions 环境默认不自动升号，保证 tag 版本与包名严格一致）。
+- 自动升号在 PyInstaller 打包前写入 version.py、pyproject.toml 并同步 uv.lock 中本项目版本，exe 内版本与压缩包名一致。
+
 用法（在 PythonPro-test 目录下；PyInstaller 不写进项目依赖，用 uv 的临时环境带上）：
-    uv run --extra hardware --with pyinstaller python packaging/build.py
+    uv run --extra hardware --with pyinstaller python packaging/build.py                       # 本地默认自动升 Z
+    uv run --extra hardware --with pyinstaller python packaging/build.py --bump minor          # 小版本迭代升 Y
+    uv run --extra hardware --with pyinstaller python packaging/build.py --bump major          # 大版本迭代升 X
+    uv run --extra hardware --with pyinstaller python packaging/build.py --no-bump             # 不升版本号重打同版本
     uv run --extra hardware --with pyinstaller python packaging/build.py --allow-stale-frontend   # 前端源码比构建产物新时也照常打包
-    uv run --extra hardware --with pyinstaller python packaging/build.py --skip-build             # 不重新打包，只把已有的 dist/testsystem 组装成发布包
+    uv run --extra hardware --with pyinstaller python packaging/build.py --skip-build --no-bump   # 不重新 PyInstaller，只组装发布包
 
 --extra hardware 不能省：发布包要带上全部硬件驱动（串口、CAN、Modbus、蓝牙、MQTT、J-Link），缺了构建脚本会直接报错。
 先构建前端（仓库根目录 npm run build），再运行本脚本。
@@ -76,6 +85,98 @@ def platform_tag() -> str:
         raise SystemExit(f"不支持的构建系统：{sys.platform}（目前支持在 Windows 和 Linux 上构建）")
     arch = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower(), platform.machine().lower())
     return f"{system}-{arch}"
+
+
+BUMP_PARTS = ("major", "minor", "patch")
+
+
+def bump_version(version: str, part: str) -> str:
+    """按 X.Y.Z 升号：major 升第一位 X（大版本迭代），minor 升第二位 Y（小版本迭代），patch 升第三位 Z。"""
+    if part not in BUMP_PARTS:
+        raise ValueError(f"不支持的升号级别 {part!r}，只能是 {BUMP_PARTS}")
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(version).strip())
+    if not m:
+        raise ValueError(f"版本号 {version!r} 不是 X.Y.Z 格式，无法自动升号")
+    x, y, z = (int(g) for g in m.groups())
+    if part == "major":
+        return f"{x + 1}.0.0"
+    if part == "minor":
+        return f"{x}.{y + 1}.0"
+    return f"{x}.{y}.{z + 1}"
+
+
+def _archive_exists(dist_dir: Path, version: str, tag: str) -> bool:
+    return (dist_dir / f"testsystem-{version}-{tag}.zip").exists() or (
+        dist_dir / f"testsystem-{version}-{tag}.tar.gz"
+    ).exists()
+
+
+def _write_project_version(version: str) -> None:
+    vp = ROOT / "src" / "testsystem" / "version.py"
+    text = vp.read_text(encoding="utf-8")
+    new_text, count = re.subn(r'(?m)^APP_VERSION = "[^"]+"', f'APP_VERSION = "{version}"', text, count=1)
+    if count != 1:
+        raise SystemExit(f"写入版本号失败：{vp} 里找不到 APP_VERSION 行")
+    vp.write_text(new_text, encoding="utf-8")
+
+    pp = ROOT / "pyproject.toml"
+    ptext = pp.read_text(encoding="utf-8")
+    new_ptext, pcount = re.subn(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{version}"', ptext, count=1)
+    if pcount != 1:
+        raise SystemExit(f"写入版本号失败：{pp} 里找不到 version 行")
+    pp.write_text(new_ptext, encoding="utf-8")
+
+    lock = ROOT / "uv.lock"
+    if lock.is_file():
+        ltext = lock.read_text(encoding="utf-8")
+        lnew, lcount = re.subn(
+            r'(?ms)(name = "testsystem"\n)version = "[^"]+"',
+            lambda m: f'{m.group(1)}version = "{version}"',
+            ltext,
+            count=1,
+        )
+        if lcount:
+            lock.write_text(lnew, encoding="utf-8")
+
+
+def prepare_version_for_build(
+    bump: str | None = None,
+    *,
+    no_bump: bool = False,
+    in_ci: bool | None = None,
+    write: bool = True,
+) -> tuple[str, str | None]:
+    """计算本次打包用的版本号并按需写入版本文件，返回 ``(目标版本, 原版本或None)``。
+
+    - CI 环境（``GITHUB_ACTIONS=true`` 或 ``CI=true``）默认不升号，除非显式传 ``--bump``；
+    - 本地环境默认升 ``patch``（修订号 Z），显式 ``--bump major/minor`` 升大/小版本；
+    - 本地升号时若 ``dist`` 下已存在同版本包名，继续往上加 patch 直到不重名（即使本地版本文件被 git 还原也不会覆盖旧 zip）。
+    """
+    current = app_version()
+    if no_bump and bump:
+        raise SystemExit("--no-bump 与 --bump 不能同时指定")
+    if in_ci is None:
+        in_ci = os.environ.get("GITHUB_ACTIONS", "").lower() == "true" or os.environ.get("CI", "").lower() == "true"
+
+    if no_bump or (bump is None and in_ci):
+        return current, None
+
+    part = bump or "patch"
+    try:
+        candidate = bump_version(current, part)
+        if not in_ci:
+            tag = platform_tag()
+            while _archive_exists(DIST, candidate, tag):
+                candidate = bump_version(candidate, "patch")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    if write:
+        _write_project_version(candidate)
+        verified = app_version()
+        if verified != candidate:
+            raise SystemExit(f"版本文件写入校验失败：期望 {candidate}，读到 {verified}")
+    return candidate, current
 
 
 def newest_mtime(directory: Path) -> float:
@@ -424,7 +525,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="构建 Pilot 生产测试系统的发布包")
     parser.add_argument("--allow-stale-frontend", action="store_true", help="前端源码比构建产物新时也照常打包")
     parser.add_argument("--skip-build", action="store_true", help="不运行 PyInstaller，只把已有的 dist/testsystem 组装成发布包")
+    parser.add_argument(
+        "--bump", choices=BUMP_PARTS, default=None,
+        help="手动指定升号级别：major=大版本 X、minor=小版本 Y、patch=修订号 Z（本地默认 patch，CI 默认不升号）",
+    )
+    parser.add_argument("--no-bump", action="store_true", help="本次打包不修改版本号（重打同版本或正式 tag 对齐时用）")
     arguments = parser.parse_args()
+
+    try:
+        resolved_version, old_version = prepare_version_for_build(arguments.bump, no_bump=arguments.no_bump)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if old_version and old_version != resolved_version:
+        print(f"==> 版本号已升级：{old_version} → {resolved_version}（已同步写入 version.py / pyproject.toml / uv.lock）", flush=True)
+    else:
+        print(f"==> 本次打包版本号保持不变：{resolved_version}", flush=True)
 
     version, tag = app_version(), platform_tag()
     check_frontend(arguments.allow_stale_frontend)

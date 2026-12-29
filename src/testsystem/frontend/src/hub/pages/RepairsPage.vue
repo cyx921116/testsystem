@@ -82,7 +82,7 @@ void router.replace({ query: { ...route.query, sn: undefined, report: undefined 
 
 const blank = () => ({
   sn: "", report_no: "", product_model: "", station_code: "", flow_uid: "", defect_code: "",
-  phenomenon: "", cause: "", action: "", parts: "", operator: "", result: "PENDING", minutes: 0, note: "",
+  phenomenon: "", cause: "", action: "", parts: "", operator: "", result: "PENDING", minutes: "" as number | "", note: "",
 });
 const editor = reactive({ open: false, saving: false, id: 0, form: blank() });
 
@@ -117,13 +117,19 @@ async function save() {
     toast("SN 不能为空", "error");
     return;
   }
+  const minutes = editor.form.minutes === "" ? NaN : Number(editor.form.minutes);
+  if (!Number.isFinite(minutes) || !Number.isInteger(minutes) || minutes <= 0 || minutes > 100000) {
+    toast("工时（分钟）必须填写 1~100000 的整数", "error");
+    return;
+  }
   editor.saving = true;
   try {
+    const body = { ...editor.form, minutes: Number(minutes) };
     if (editor.id) {
-      await api(`/api/repairs/${editor.id}`, { method: "PUT", body: { ...editor.form } });
+      await api(`/api/repairs/${editor.id}`, { method: "PUT", body });
       toast("维修登记已更新", "success");
     } else {
-      await api("/api/repairs", { method: "POST", body: { ...editor.form } });
+      await api("/api/repairs", { method: "POST", body });
       toast("已登记维修，正在同步到各终端", "success");
     }
     editor.open = false;
@@ -155,7 +161,7 @@ async function remove(item: Repair) {
 
 // ---------- 不良代码字典 ----------
 
-interface CodeRow { code: string; name: string; category: string; sort: number; in_use: number }
+interface CodeRow { code: string; name: string; category: string; sort: number | ""; in_use: number }
 const dictionary = reactive({ open: false, saving: false, rows: [] as CodeRow[] });
 
 function openDictionary() {
@@ -167,6 +173,8 @@ function codeError(row: CodeRow): string {
   if (!CODE_PATTERN.test(row.code.trim())) return "编码需以大写字母开头，仅含大写字母、数字、下划线";
   if (!row.name.trim()) return "名称不能为空";
   if (dictionary.rows.filter((item) => item.code.trim() === row.code.trim()).length > 1) return "编码重复";
+  const sort = row.sort === "" ? NaN : Number(row.sort);
+  if (!Number.isFinite(sort) || !Number.isInteger(sort) || sort < 0 || sort > 9999) return "排序必须是 0~9999 的整数";
   return "";
 }
 const dictionaryValid = computed(() => dictionary.rows.every((row) => !codeError(row)));
@@ -176,7 +184,7 @@ async function saveDictionary() {
   try {
     const result = await api<{ message: string }>("/api/repair-codes", {
       method: "PUT",
-      body: { items: dictionary.rows.map((row) => ({ code: row.code.trim().toUpperCase(), name: row.name.trim(), category: row.category.trim(), sort: Number(row.sort) || 0 })) },
+      body: { items: dictionary.rows.map((row) => ({ code: row.code.trim().toUpperCase(), name: row.name.trim(), category: row.category.trim(), sort: Number(row.sort) })) },
     });
     toast(result.message, "success");
     dictionary.open = false;
@@ -304,7 +312,7 @@ const siteName = (code: string) => (code ? hubConsole.sites.find((item) => item.
         </label>
         <label class="field">
           <span>工时（分钟）</span>
-          <input v-model.number="editor.form.minutes" class="input" type="number" min="0" max="100000" />
+          <input v-model.number="editor.form.minutes" class="input" type="number" min="1" max="100000" step="1" required placeholder="正整数分钟" />
         </label>
         <label class="field wide">
           <span>备注</span>

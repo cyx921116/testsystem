@@ -5,6 +5,7 @@ import { protocolLabels, protocolTypes } from "../lib/constants";
 import { actionLabels, nodeLabels } from "./types";
 import type { Action, FlowDefinition, FlowNode, NodeType, Path } from "./types";
 import { clone, createAction, createId, createNode, setAt } from "./model";
+import NumericInput from "../components/NumericInput.vue";
 import ActionFields from "./ActionFields.vue";
 import AssertionFields from "./AssertionFields.vue";
 import CommItemPicker from "./CommItemPicker.vue";
@@ -298,8 +299,8 @@ function onProtocolChange(event: Event) {
       />
       <ChartsConfigEditor :charts="node.charts" @change="(charts) => update({ charts })" />
       <div v-if="showTiming" class="pilot-field-grid">
-        <label class="pilot-field"><span>超时 ms</span><input type="number" :value="node.timeout_ms" @input="update({ timeout_ms: Number(inputValue($event)) })"></label>
-        <label class="pilot-field"><span>重试</span><input type="number" :value="node.retries" @input="update({ retries: Number(inputValue($event)) })"></label>
+        <label class="pilot-field"><span>超时 ms</span><NumericInput integer placeholder="5000" :value="node.timeout_ms" @input="update({ timeout_ms: $event === '' ? undefined : $event })" /></label>
+        <label class="pilot-field"><span>重试</span><NumericInput integer placeholder="0" :value="node.retries" @input="update({ retries: $event === '' ? undefined : $event })" /></label>
       </div>
       <label class="pilot-checkbox pilot-disabled-toggle">
         <input
@@ -399,7 +400,7 @@ function onProtocolChange(event: Event) {
     </template>
 
     <template v-if="node.type === 'parallel'">
-      <label class="pilot-field"><span>最大并行工作线程</span><input type="number" min="1" max="8" :value="node.max_workers" @input="update({ max_workers: Number(inputValue($event)) })"></label>
+      <label class="pilot-field"><span>最大并行工作线程</span><NumericInput integer placeholder="2" :value="node.max_workers" @input="update({ max_workers: $event === '' ? undefined : $event })" /></label>
       <div class="pilot-inspector-section">
         <strong>并行分支</strong>
         <div v-for="(branch, index) in node.branches" :key="index" class="pilot-branch-editor">
@@ -428,9 +429,9 @@ function onProtocolChange(event: Event) {
           <option value="count">固定次数</option><option value="while">条件 while</option>
         </select>
       </label>
-      <label v-if="node.mode === 'count'" class="pilot-field"><span>循环次数</span><input type="number" min="1" max="100" :value="node.count" @input="update({ count: Number(inputValue($event)) })"></label>
+      <label v-if="node.mode === 'count'" class="pilot-field"><span>循环次数</span><NumericInput integer placeholder="1" :value="node.count" @input="update({ count: $event === '' ? undefined : $event })" /></label>
       <AssertionFields v-else :value="node.condition!" @change="(condition) => update({ condition })" />
-      <label v-if="showMaxIterations" class="pilot-field"><span>最大迭代次数</span><input type="number" min="1" max="100" :value="node.max_iterations" @input="update({ max_iterations: Number(inputValue($event)) })"></label>
+      <label v-if="showMaxIterations" class="pilot-field"><span>最大迭代次数</span><NumericInput integer placeholder="20" :value="node.max_iterations" @input="update({ max_iterations: $event === '' ? undefined : $event })" /></label>
       <label class="pilot-checkbox"><input type="checkbox" :checked="node.break_on_fail" @change="update({ break_on_fail: ($event.target as HTMLInputElement).checked })">失败时中断循环</label>
       <div class="pilot-inspector-section">
         <strong>循环体</strong>

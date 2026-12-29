@@ -1,0 +1,2295 @@
+{
+  "schema_version": 2,
+  "name": "Makera A1S X轴丝杆误差补偿（操作员起点）",
+  "product_model": "05-MA_A1S",
+  "station_code": "",
+  "variables": {},
+  "subflows": {},
+  "max_retests": 10,
+  "steps": [
+    {
+      "type": "test",
+      "id": "lead_comp_x_pre",
+      "name": "X 轴丝杆补偿-补偿前测量与脉冲写入",
+      "protocol": "carvera",
+      "timeout_ms": 1800000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "set",
+          "variable": "pos_list_x",
+          "value": [
+            0,
+            50,
+            30,
+            50,
+            100,
+            150,
+            200,
+            250,
+            280,
+            280,
+            250,
+            200,
+            150,
+            100,
+            50,
+            0
+          ]
+        },
+        {
+          "type": "set",
+          "variable": "x_direction",
+          "value": -1
+        },
+        {
+          "type": "confirm",
+          "message": "补偿前第 1 步：请安装 X 轴工装与光栅尺（确认安装完成后点确认）",
+          "detail": "【补偿前】① 确认光栅尺牢固安装在 X 轴工装上并对准 X 轴方向，线缆接光栅读数器 X 通道；② 光栅读数器在按键上设为 mm、关闭直径模式、小数位 ≥2（建议 3 位，协议无串口写设置命令）；③ 表格行程序列由流程开头 pos_list_x 给定；目标 MPos = 本阶段起点MPos + x_direction × 表格行程（默认 x_direction=-1 向负方向走）。"
+        },
+        {
+          "type": "execute",
+          "operation": "读取全部坐标（0x41 大端）",
+          "params": {
+            "稳定次数": 5,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "b_gr_pre",
+          "comm": "sad350"
+        },
+        {
+          "type": "assert",
+          "actual": "${b_gr_pre.单位}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "补偿前开跑前光栅 0x41 状态字校验未通过：单位 bit0 != 0（非 mm），请先在光栅尺按键设为 mm 后重启测试"
+        },
+        {
+          "type": "assert",
+          "actual": "${b_gr_pre.直径}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "补偿前开跑前光栅 0x41 状态字校验未通过：直径模式 bit1 != 0（读数翻倍），请先在光栅尺按键关闭直径模式后重启测试"
+        },
+        {
+          "type": "assert",
+          "actual": "${b_gr_pre.X轴小数位}",
+          "operator": "between",
+          "expected": [
+            2,
+            7
+          ],
+          "message": "补偿前开跑前光栅 0x41 状态字校验未通过：X 小数位不在 2~7，请先在光栅尺按键设为 ≥2 位小数后重启测试"
+        },
+        {
+          "type": "execute",
+          "operation": "raw",
+          "params": {
+            "command": "config-get sd alpha_steps_per_mm",
+            "timeout_ms": 10000
+          },
+          "save_as": "b_ppm_raw"
+        },
+        {
+          "type": "extract",
+          "source": "${b_ppm_raw}",
+          "pattern": "is set to\\s+([0-9]+(?:\\.[0-9]+)?)",
+          "variable": "b_ppm",
+          "value_type": "number",
+          "default": 640
+        },
+        {
+          "type": "confirm",
+          "message": "光栅读数 ${b_gr_pre.X轴坐标} mm，alpha_steps_per_mm=${b_ppm}，请核对后确认进入手动调试",
+          "detail": "【补偿前】已按协议 0x41 校验状态字通过：单位 mm、直径关闭、X 小数位 ${b_gr_pre.X轴小数位}，当前光栅读数 ${b_gr_pre.X轴坐标} mm；当前机器 alpha_steps_per_mm = ${b_ppm} steps/mm（首次上电未写入补偿参数读不到时，补偿前自动按出厂默认值 640 steps/mm 计算）。请目视核对光栅显示屏读数与接线。确认后进入手动调试页面：可点动 X/Y/Z 调到本阶段测量起点，并按需点击【光栅尺清零】（协议 0x42，带线回读校验，清零与否由你决定）。"
+        },
+        {
+          "type": "manual_jog",
+          "message": "补偿前：请手动调试到 X 轴本阶段测量起点，并按需点击【光栅尺清零】，完成后点【完成调整，继续测试】",
+          "detail": "弹窗内实时显示机器 MPos/WPos 与光栅 X 通道读数。请把 X 轴调到预留行程充足的起点位置，需要清零时自己点【光栅尺清零】，不清零也可以。点【完成调整，继续测试】关窗后，脚本立即把当前机器 MPos 记为本阶段起点、当前光栅读数记为本阶段零点基准 g0，不再自动回零、不自动清零。",
+          "axes": [
+            "X",
+            "Y",
+            "Z"
+          ],
+          "step": 1,
+          "feed": 600,
+          "grating_comm": "sad350"
+        },
+        {
+          "type": "execute",
+          "operation": "status",
+          "params": {
+            "timeout_ms": 8000
+          },
+          "save_as": "b_start_st"
+        },
+        {
+          "type": "set",
+          "variable": "b_start_pos",
+          "value": "${b_start_st.mpos.0}"
+        },
+        {
+          "type": "execute",
+          "operation": "读取X轴坐标",
+          "params": {
+            "数值格式": "decimal",
+            "稳定次数": 3,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "b_gb1",
+          "comm": "sad350"
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 60
+        },
+        {
+          "type": "execute",
+          "operation": "读取X轴坐标",
+          "params": {
+            "数值格式": "decimal",
+            "稳定次数": 3,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "b_gb2",
+          "comm": "sad350"
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 60
+        },
+        {
+          "type": "execute",
+          "operation": "读取X轴坐标",
+          "params": {
+            "数值格式": "decimal",
+            "稳定次数": 3,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "b_gb3",
+          "comm": "sad350"
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 60
+        },
+        {
+          "type": "execute",
+          "operation": "读取X轴坐标",
+          "params": {
+            "数值格式": "decimal",
+            "稳定次数": 3,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "b_gb4",
+          "comm": "sad350"
+        },
+        {
+          "type": "calc",
+          "variable": "b_g0",
+          "expression": "round(((${b_gb1}+${b_gb2}+${b_gb3}+${b_gb4})-max([${b_gb1},${b_gb2},${b_gb3},${b_gb4}])-min([${b_gb1},${b_gb2},${b_gb3},${b_gb4}]))/2, 4)"
+        },
+        {
+          "type": "execute",
+          "operation": "读取状态解码",
+          "params": {
+            "稳定次数": 3,
+            "重试次数": 3
+          },
+          "save_as": "b_gr_st",
+          "comm": "sad350"
+        },
+        {
+          "type": "assert",
+          "actual": "${b_gr_st.单位}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "补偿前手动调试后光栅单位不是 mm（bit0!=0），疑似调试期间改动了光栅设置，已拒绝测量"
+        },
+        {
+          "type": "assert",
+          "actual": "${b_gr_st.直径}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "补偿前手动调试后光栅直径模式未关闭（bit1!=0，读数翻倍），已拒绝测量"
+        },
+        {
+          "type": "assert",
+          "actual": "${b_gr_st.X轴小数位}",
+          "operator": "between",
+          "expected": [
+            2,
+            7
+          ],
+          "message": "补偿前手动调试后光栅 X 轴小数位不在 2~7，疑似调试期间改动了光栅小数位设置，已拒绝测量"
+        },
+        {
+          "type": "calc",
+          "variable": "b_tm_min",
+          "expression": "min(${b_start_pos}+${x_direction}*min(${pos_list_x}),${b_start_pos}+${x_direction}*max(${pos_list_x}))"
+        },
+        {
+          "type": "calc",
+          "variable": "b_tm_max",
+          "expression": "max(${b_start_pos}+${x_direction}*min(${pos_list_x}),${b_start_pos}+${x_direction}*max(${pos_list_x}))"
+        },
+        {
+          "type": "assert",
+          "actual": "${b_tm_min}",
+          "operator": "between",
+          "expected": [
+            -302.0,
+            0.0
+          ],
+          "message": "补偿前起点叠加表格行程后超出 X 软限位下限 -302，请把起点往机械零位方向调或调整 x_direction"
+        },
+        {
+          "type": "assert",
+          "actual": "${b_tm_max}",
+          "operator": "between",
+          "expected": [
+            -302.0,
+            0.0
+          ],
+          "message": "补偿前起点叠加表格行程后超出 X 软限位上限 0，请调整起点或 x_direction"
+        },
+        {
+          "type": "print",
+          "label": "补偿前起点记录",
+          "value": "补偿前操作员起点 MPos X=${b_start_pos} mm（Y=${b_start_st.mpos.1}，Z=${b_start_st.mpos.2}），光栅零点基准读数 g0=${b_g0} mm（4 次采样去极值均值，脚本未自动清零，由员工决定是否清零），当前 alpha_steps_per_mm=${b_ppm}，方向系数=${x_direction}（后续目标 MPos = 起点 + 方向系数 × 表格行程）"
+        },
+        {
+          "type": "foreach",
+          "items": "${pos_list_x}",
+          "variable": "pos",
+          "index_var": "p_idx",
+          "actions": [
+            {
+              "type": "calc",
+              "variable": "bx_tm1",
+              "expression": "${b_start_pos} + ${x_direction} * ${pos}"
+            },
+            {
+              "type": "execute",
+              "operation": "move_machine",
+              "params": {
+                "axis": "X",
+                "position": "${bx_tm1}",
+                "feed": 800,
+                "tolerance": 0.05,
+                "poll_ms": 50,
+                "timeout_ms": 60000
+              },
+              "save_as": "mv_st"
+            },
+            {
+              "type": "execute",
+              "operation": "wait_motion",
+              "params": {
+                "timeout_ms": 60000,
+                "settle_ms": 500,
+                "poll_ms": 50,
+                "tolerance": 0.01
+              }
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 2000
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx1",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx2",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx3",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx4",
+              "comm": "sad350"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_sp1",
+              "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
+            },
+            {
+              "type": "assert",
+              "actual": "${bx_sp1}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "补偿前第1轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止防止噪声污染数据进入拟合"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_gm1",
+              "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_gp1",
+              "expression": "round(abs(${bx_gm1} - ${b_g0}), 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_dev1",
+              "expression": "round(abs(${bx_gp1} - ${pos}), 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_ev1",
+              "expression": "round(${pos} - ${bx_gp1}, 4)"
+            },
+            {
+              "type": "print",
+              "label": "X逐点走位记录",
+              "value": "补偿前第1轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，起点MPos=${b_start_pos} mm，目标MPos=${bx_tm1} mm，到位MPos=${mv_st.mpos.0} mm，光栅相对行程(4次去极值均值)=${bx_gp1} mm，4次采样噪声峰峰值=${bx_sp1} mm，误差=${bx_ev1} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${bx_dev1}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "补偿前第1轮光栅相对行程与表格行程偏差超过 5mm（具体目标MPos/到位MPos/光栅读数见紧邻上方 X逐点走位记录），已中止"
+            },
+            {
+              "type": "set",
+              "variable": "bx_data1",
+              "value": "${bx_gp1}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "bx_err1",
+              "value": "${bx_ev1}",
+              "append": true
+            }
+          ]
+        },
+        {
+          "type": "foreach",
+          "items": "${pos_list_x}",
+          "variable": "pos",
+          "index_var": "p_idx",
+          "actions": [
+            {
+              "type": "calc",
+              "variable": "bx_tm2",
+              "expression": "${b_start_pos} + ${x_direction} * ${pos}"
+            },
+            {
+              "type": "execute",
+              "operation": "move_machine",
+              "params": {
+                "axis": "X",
+                "position": "${bx_tm2}",
+                "feed": 800,
+                "tolerance": 0.05,
+                "poll_ms": 50,
+                "timeout_ms": 60000
+              },
+              "save_as": "mv_st"
+            },
+            {
+              "type": "execute",
+              "operation": "wait_motion",
+              "params": {
+                "timeout_ms": 60000,
+                "settle_ms": 500,
+                "poll_ms": 50,
+                "tolerance": 0.01
+              }
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 2000
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx1",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx2",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx3",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx4",
+              "comm": "sad350"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_sp2",
+              "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
+            },
+            {
+              "type": "assert",
+              "actual": "${bx_sp2}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "补偿前第2轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止防止噪声污染数据进入拟合"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_gm2",
+              "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_gp2",
+              "expression": "round(abs(${bx_gm2} - ${b_g0}), 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_dev2",
+              "expression": "round(abs(${bx_gp2} - ${pos}), 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "bx_ev2",
+              "expression": "round(${pos} - ${bx_gp2}, 4)"
+            },
+            {
+              "type": "print",
+              "label": "X逐点走位记录",
+              "value": "补偿前第2轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，起点MPos=${b_start_pos} mm，目标MPos=${bx_tm2} mm，到位MPos=${mv_st.mpos.0} mm，光栅相对行程(4次去极值均值)=${bx_gp2} mm，4次采样噪声峰峰值=${bx_sp2} mm，误差=${bx_ev2} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${bx_dev2}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "补偿前第2轮光栅相对行程与表格行程偏差超过 5mm（具体目标MPos/到位MPos/光栅读数见紧邻上方 X逐点走位记录），已中止"
+            },
+            {
+              "type": "set",
+              "variable": "bx_data2",
+              "value": "${bx_gp2}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "bx_err2",
+              "value": "${bx_ev2}",
+              "append": true
+            }
+          ]
+        },
+        {
+          "type": "calc",
+          "variable": "x_yf",
+          "expression": "round([((${bx_data1.3} + ${bx_data2.3}) / 2), ((${bx_data1.4} + ${bx_data2.4}) / 2), ((${bx_data1.5} + ${bx_data2.5}) / 2), ((${bx_data1.6} + ${bx_data2.6}) / 2), ((${bx_data1.7} + ${bx_data2.7}) / 2), ((${bx_data1.8} + ${bx_data2.8}) / 2)], 4)"
+        },
+        {
+          "type": "calc",
+          "variable": "x_sxx",
+          "expression": "round(${pos_list_x.3}**2+${pos_list_x.4}**2+${pos_list_x.5}**2+${pos_list_x.6}**2+${pos_list_x.7}**2+${pos_list_x.8}**2, 4)"
+        },
+        {
+          "type": "calc",
+          "variable": "x_sxy0",
+          "expression": "round(${pos_list_x.3}*${x_yf.0}+${pos_list_x.4}*${x_yf.1}+${pos_list_x.5}*${x_yf.2}+${pos_list_x.6}*${x_yf.3}+${pos_list_x.7}*${x_yf.4}+${pos_list_x.8}*${x_yf.5}, 6)"
+        },
+        {
+          "type": "calc",
+          "variable": "x_sl",
+          "expression": "round(${x_sxy0}/${x_sxx}, 8)"
+        },
+        {
+          "type": "calc",
+          "variable": "x_mean_off",
+          "expression": "round(((${x_yf.0}-${pos_list_x.3})+(${x_yf.1}-${pos_list_x.4})+(${x_yf.2}-${pos_list_x.5})+(${x_yf.3}-${pos_list_x.6})+(${x_yf.4}-${pos_list_x.7})+(${x_yf.5}-${pos_list_x.8}))/6, 4)"
+        },
+        {
+          "type": "assert",
+          "actual": "${x_sl}",
+          "operator": "between",
+          "expected": [
+            0.95,
+            1.05
+          ],
+          "message": "补偿前过原点导程拟合斜率超出合理范围 [0.95, 1.05]（疑似光栅打滑、未按起点读数或读错通道），已拒绝写入脉冲"
+        },
+        {
+          "type": "calc",
+          "variable": "x_ppm_new",
+          "expression": "round(${b_ppm} / ${x_sl}, 3)"
+        },
+        {
+          "type": "calc",
+          "variable": "x_pred_max",
+          "expression": "round(max(abs([(${pos_list_x.3}-${x_yf.0}*(${x_ppm_new}/${b_ppm})),(${pos_list_x.4}-${x_yf.1}*(${x_ppm_new}/${b_ppm})),(${pos_list_x.5}-${x_yf.2}*(${x_ppm_new}/${b_ppm})),(${pos_list_x.6}-${x_yf.3}*(${x_ppm_new}/${b_ppm})),(${pos_list_x.7}-${x_yf.4}*(${x_ppm_new}/${b_ppm})),(${pos_list_x.8}-${x_yf.5}*(${x_ppm_new}/${b_ppm}))])), 4)"
+        },
+        {
+          "type": "execute",
+          "operation": "config_set",
+          "params": {
+            "key": "alpha_steps_per_mm",
+            "value": "${x_ppm_new}",
+            "timeout_ms": 15000
+          }
+        },
+        {
+          "type": "confirm",
+          "message": "脉冲参数已写入，重启 MCU 前请先拆下 X 轴工装与光栅尺（确认拆好后点确认）",
+          "detail": "补偿值已写入机器配置，但 MCU 尚未重启、新参数尚未生效。由于重启 MCU 后机器必须回零（HOME），而当前工装仍夹着 Z 轴，直接回零会干涉/夹轴甚至触发电机报警。\n现在请手动拆下光栅尺与 X 轴工装并放到安全位置，确认 X/Y/Z 三轴回零路径完全无干涉后，再点【确认继续】。点确认后脚本才会 reset 重启 MCU、等待回 Idle 并执行 home 回零；回零完成后下一项会提示你重新安装工装。"
+        },
+        {
+          "type": "execute",
+          "operation": "reset",
+          "params": {
+            "timeout_ms": 15000
+          }
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 4500
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "expected": "Idle",
+            "timeout_ms": 120000,
+            "poll_ms": 200
+          },
+          "save_as": "x_rb_idle"
+        },
+        {
+          "type": "execute",
+          "operation": "home",
+          "params": {
+            "timeout_ms": 120000
+          }
+        },
+        {
+          "type": "execute",
+          "operation": "wait_motion",
+          "params": {
+            "timeout_ms": 120000,
+            "settle_ms": 500,
+            "poll_ms": 100
+          }
+        },
+        {
+          "type": "print",
+          "label": "补偿前完成与脉冲写入",
+          "value": "补偿前正向拟合段 6 点两轮均值过原点最小二乘（s0=Σxy/Σx²，无自由截距）：斜率 s0=${x_sl}，拟合段平均行程偏差=${x_mean_off} mm；alpha_steps_per_mm 由 ${b_ppm} 改为 ${x_ppm_new} steps/mm（已写入，拆工装确认后已 reset 重启并回零）。拟合段补偿后理论最大残差预估=${x_pred_max} mm（若预估值本身>0.02mm，说明误差以局部非线性/装夹特性为主，单靠改一个脉冲当量无法压到 0.02 以下，请勿盲目重复补偿）。"
+        }
+      ]
+    },
+    {
+      "type": "test",
+      "id": "lead_comp_x_after",
+      "name": "X 轴丝杆补偿-补偿后员工复调与复检",
+      "protocol": "carvera",
+      "timeout_ms": 1800000,
+      "retries": 0,
+      "on_fail": "stop",
+      "charts": [
+        {
+          "title": "${sn} · X补偿前后误差对比",
+          "y_unit": "mm",
+          "auto_open": true,
+          "x_labels": [
+            0,
+            50,
+            30,
+            50,
+            100,
+            150,
+            200,
+            250,
+            280,
+            "280（反向）",
+            250,
+            200,
+            150,
+            100,
+            50,
+            0
+          ],
+          "ref_lines": [
+            {
+              "value": 0.02,
+              "label": "+公差 0.02",
+              "color": "#eab308"
+            },
+            {
+              "value": -0.02,
+              "label": "-公差 0.02",
+              "color": "#eab308"
+            }
+          ],
+          "series": [
+            {
+              "name": "补偿前·第1次",
+              "values": "${bx_err1}",
+              "color": "#ef4444"
+            },
+            {
+              "name": "补偿前·第2次",
+              "values": "${bx_err2}",
+              "color": "#d946ef"
+            },
+            {
+              "name": "补偿后·第1次",
+              "values": "${ax_err1}",
+              "color": "#22c55e"
+            },
+            {
+              "name": "补偿后·第2次",
+              "values": "${ax_err2}",
+              "color": "#3b82f6"
+            }
+          ]
+        },
+        {
+          "title": "${sn} · X局部鼓包（去趋势残差）",
+          "y_unit": "mm",
+          "auto_open": false,
+          "x_labels": [
+            0,
+            50,
+            30,
+            50,
+            100,
+            150,
+            200,
+            250,
+            280,
+            "280（反向）",
+            250,
+            200,
+            150,
+            100,
+            50,
+            0
+          ],
+          "ref_lines": [
+            {
+              "value": 0.02,
+              "label": "+0.02",
+              "color": "#eab308"
+            },
+            {
+              "value": -0.02,
+              "label": "-0.02",
+              "color": "#eab308"
+            }
+          ],
+          "series": [
+            {
+              "name": "补偿前·残差1",
+              "values": "${x_stats.0.6}",
+              "color": "#ef4444"
+            },
+            {
+              "name": "补偿前·残差2",
+              "values": "${x_stats.1.6}",
+              "color": "#d946ef"
+            },
+            {
+              "name": "补偿后·残差1",
+              "values": "${x_stats.2.6}",
+              "color": "#22c55e"
+            },
+            {
+              "name": "补偿后·残差2",
+              "values": "${x_stats.3.6}",
+              "color": "#3b82f6"
+            }
+          ]
+        },
+        {
+          "title": "${sn} · X周期纹波表征",
+          "y_unit": "mm",
+          "auto_open": false,
+          "x_labels": [
+            0,
+            50,
+            30,
+            50,
+            100,
+            150,
+            200,
+            250,
+            280,
+            "280（反向）",
+            250,
+            200,
+            150,
+            100,
+            50,
+            0
+          ],
+          "series": [
+            {
+              "name": "补偿前·波动1",
+              "values": "${x_stats.0.7}",
+              "color": "#ef4444"
+            },
+            {
+              "name": "补偿前·波动2",
+              "values": "${x_stats.1.7}",
+              "color": "#d946ef"
+            },
+            {
+              "name": "补偿后·波动1",
+              "values": "${x_stats.2.7}",
+              "color": "#22c55e"
+            },
+            {
+              "name": "补偿后·波动2",
+              "values": "${x_stats.3.7}",
+              "color": "#3b82f6"
+            }
+          ]
+        },
+        {
+          "title": "${sn} · X光栅实测行程值（相对各自阶段起点）",
+          "y_unit": "mm",
+          "auto_open": false,
+          "x_labels": [
+            0,
+            50,
+            30,
+            50,
+            100,
+            150,
+            200,
+            250,
+            280,
+            "280（反向）",
+            250,
+            200,
+            150,
+            100,
+            50,
+            0
+          ],
+          "series": [
+            {
+              "name": "补偿前·第1次",
+              "values": "${bx_data1}",
+              "color": "#ef4444"
+            },
+            {
+              "name": "补偿前·第2次",
+              "values": "${bx_data2}",
+              "color": "#d946ef"
+            },
+            {
+              "name": "补偿后·第1次",
+              "values": "${ax_data1}",
+              "color": "#22c55e"
+            },
+            {
+              "name": "补偿后·第2次",
+              "values": "${ax_data2}",
+              "color": "#3b82f6"
+            }
+          ]
+        }
+      ],
+      "actions": [
+        {
+          "type": "confirm",
+          "message": "补偿后第 1 步：工装已在前一步拆下，请重新安装 X 轴工装与光栅尺（装好后点确认）",
+          "detail": "【补偿后复检】① 确认光栅尺牢固安装在 X 轴工装上并对准 X 轴方向，线缆接光栅读数器 X 通道；② 光栅读数器在按键上设为 mm、关闭直径模式、小数位 ≥2（建议 3 位，协议无串口写设置命令）；③ 表格行程序列由流程开头 pos_list_x 给定；目标 MPos = 本阶段起点MPos + x_direction × 表格行程（默认 x_direction=-1 向负方向走）。"
+        },
+        {
+          "type": "execute",
+          "operation": "读取全部坐标（0x41 大端）",
+          "params": {
+            "稳定次数": 5,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "a_gr_pre",
+          "comm": "sad350"
+        },
+        {
+          "type": "assert",
+          "actual": "${a_gr_pre.单位}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "补偿后复检开跑前光栅 0x41 状态字校验未通过：单位 bit0 != 0（非 mm），请先在光栅尺按键设为 mm 后重启测试"
+        },
+        {
+          "type": "assert",
+          "actual": "${a_gr_pre.直径}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "补偿后复检开跑前光栅 0x41 状态字校验未通过：直径模式 bit1 != 0（读数翻倍），请先在光栅尺按键关闭直径模式后重启测试"
+        },
+        {
+          "type": "assert",
+          "actual": "${a_gr_pre.X轴小数位}",
+          "operator": "between",
+          "expected": [
+            2,
+            7
+          ],
+          "message": "补偿后复检开跑前光栅 0x41 状态字校验未通过：X 小数位不在 2~7，请先在光栅尺按键设为 ≥2 位小数后重启测试"
+        },
+        {
+          "type": "execute",
+          "operation": "raw",
+          "params": {
+            "command": "config-get sd alpha_steps_per_mm",
+            "timeout_ms": 10000
+          },
+          "save_as": "a_ppm_raw"
+        },
+        {
+          "type": "extract",
+          "source": "${a_ppm_raw}",
+          "pattern": "is set to\\s+([0-9]+(?:\\.[0-9]+)?)",
+          "variable": "a_ppm",
+          "value_type": "number",
+          "default": "${x_ppm_new}"
+        },
+        {
+          "type": "confirm",
+          "message": "光栅读数 ${a_gr_pre.X轴坐标} mm，alpha_steps_per_mm=${a_ppm}，请核对后确认进入手动调试",
+          "detail": "【补偿后复检】已按协议 0x41 校验状态字通过：单位 mm、直径关闭、X 小数位 ${a_gr_pre.X轴小数位}，当前光栅读数 ${a_gr_pre.X轴坐标} mm；当前机器 alpha_steps_per_mm = ${a_ppm} steps/mm（首次上电未写入补偿参数读不到时，补偿前自动按出厂默认值 640 steps/mm 计算）。请目视核对光栅显示屏读数与接线。确认后进入手动调试页面：可点动 X/Y/Z 调到本阶段测量起点，并按需点击【光栅尺清零】（协议 0x42，带线回读校验，清零与否由你决定）。"
+        },
+        {
+          "type": "manual_jog",
+          "message": "补偿后复检：请手动调试到 X 轴本阶段测量起点，并按需点击【光栅尺清零】，完成后点【完成调整，继续测试】",
+          "detail": "弹窗内实时显示机器 MPos/WPos 与光栅 X 通道读数。请把 X 轴调到预留行程充足的起点位置，需要清零时自己点【光栅尺清零】，不清零也可以。点【完成调整，继续测试】关窗后，脚本立即把当前机器 MPos 记为本阶段起点、当前光栅读数记为本阶段零点基准 g0，不再自动回零、不自动清零。",
+          "axes": [
+            "X",
+            "Y",
+            "Z"
+          ],
+          "step": 1,
+          "feed": 600,
+          "grating_comm": "sad350"
+        },
+        {
+          "type": "execute",
+          "operation": "status",
+          "params": {
+            "timeout_ms": 8000
+          },
+          "save_as": "a_start_st"
+        },
+        {
+          "type": "set",
+          "variable": "a_start_pos",
+          "value": "${a_start_st.mpos.0}"
+        },
+        {
+          "type": "execute",
+          "operation": "读取X轴坐标",
+          "params": {
+            "数值格式": "decimal",
+            "稳定次数": 3,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "a_gb1",
+          "comm": "sad350"
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 60
+        },
+        {
+          "type": "execute",
+          "operation": "读取X轴坐标",
+          "params": {
+            "数值格式": "decimal",
+            "稳定次数": 3,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "a_gb2",
+          "comm": "sad350"
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 60
+        },
+        {
+          "type": "execute",
+          "operation": "读取X轴坐标",
+          "params": {
+            "数值格式": "decimal",
+            "稳定次数": 3,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "a_gb3",
+          "comm": "sad350"
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 60
+        },
+        {
+          "type": "execute",
+          "operation": "读取X轴坐标",
+          "params": {
+            "数值格式": "decimal",
+            "稳定次数": 3,
+            "超时毫秒": 2000,
+            "重试次数": 3
+          },
+          "save_as": "a_gb4",
+          "comm": "sad350"
+        },
+        {
+          "type": "calc",
+          "variable": "a_g0",
+          "expression": "round(((${a_gb1}+${a_gb2}+${a_gb3}+${a_gb4})-max([${a_gb1},${a_gb2},${a_gb3},${a_gb4}])-min([${a_gb1},${a_gb2},${a_gb3},${a_gb4}]))/2, 4)"
+        },
+        {
+          "type": "execute",
+          "operation": "读取状态解码",
+          "params": {
+            "稳定次数": 3,
+            "重试次数": 3
+          },
+          "save_as": "a_gr_st",
+          "comm": "sad350"
+        },
+        {
+          "type": "assert",
+          "actual": "${a_gr_st.单位}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "补偿后复检手动调试后光栅单位不是 mm（bit0!=0），疑似调试期间改动了光栅设置，已拒绝测量"
+        },
+        {
+          "type": "assert",
+          "actual": "${a_gr_st.直径}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "补偿后复检手动调试后光栅直径模式未关闭（bit1!=0，读数翻倍），已拒绝测量"
+        },
+        {
+          "type": "assert",
+          "actual": "${a_gr_st.X轴小数位}",
+          "operator": "between",
+          "expected": [
+            2,
+            7
+          ],
+          "message": "补偿后复检手动调试后光栅 X 轴小数位不在 2~7，疑似调试期间改动了光栅小数位设置，已拒绝测量"
+        },
+        {
+          "type": "calc",
+          "variable": "a_tm_min",
+          "expression": "min(${a_start_pos}+${x_direction}*min(${pos_list_x}),${a_start_pos}+${x_direction}*max(${pos_list_x}))"
+        },
+        {
+          "type": "calc",
+          "variable": "a_tm_max",
+          "expression": "max(${a_start_pos}+${x_direction}*min(${pos_list_x}),${a_start_pos}+${x_direction}*max(${pos_list_x}))"
+        },
+        {
+          "type": "assert",
+          "actual": "${a_tm_min}",
+          "operator": "between",
+          "expected": [
+            -302.0,
+            0.0
+          ],
+          "message": "补偿后复检起点叠加表格行程后超出 X 软限位下限 -302，请把起点往机械零位方向调或调整 x_direction"
+        },
+        {
+          "type": "assert",
+          "actual": "${a_tm_max}",
+          "operator": "between",
+          "expected": [
+            -302.0,
+            0.0
+          ],
+          "message": "补偿后复检起点叠加表格行程后超出 X 软限位上限 0，请调整起点或 x_direction"
+        },
+        {
+          "type": "print",
+          "label": "补偿后复检起点记录",
+          "value": "补偿后复检操作员起点 MPos X=${a_start_pos} mm（Y=${a_start_st.mpos.1}，Z=${a_start_st.mpos.2}），光栅零点基准读数 g0=${a_g0} mm（4 次采样去极值均值，脚本未自动清零，由员工决定是否清零），当前 alpha_steps_per_mm=${a_ppm}，方向系数=${x_direction}（后续目标 MPos = 起点 + 方向系数 × 表格行程）"
+        },
+        {
+          "type": "foreach",
+          "items": "${pos_list_x}",
+          "variable": "pos",
+          "index_var": "p_idx",
+          "actions": [
+            {
+              "type": "calc",
+              "variable": "ax_tm1",
+              "expression": "${a_start_pos} + ${x_direction} * ${pos}"
+            },
+            {
+              "type": "execute",
+              "operation": "move_machine",
+              "params": {
+                "axis": "X",
+                "position": "${ax_tm1}",
+                "feed": 800,
+                "tolerance": 0.05,
+                "poll_ms": 50,
+                "timeout_ms": 60000
+              },
+              "save_as": "mv_st"
+            },
+            {
+              "type": "execute",
+              "operation": "wait_motion",
+              "params": {
+                "timeout_ms": 60000,
+                "settle_ms": 500,
+                "poll_ms": 50,
+                "tolerance": 0.01
+              }
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 2000
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx1",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx2",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx3",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx4",
+              "comm": "sad350"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_sp1",
+              "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
+            },
+            {
+              "type": "assert",
+              "actual": "${ax_sp1}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "补偿后第1轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止防止噪声污染数据进入拟合"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_gm1",
+              "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_gp1",
+              "expression": "round(abs(${ax_gm1} - ${a_g0}), 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_dev1",
+              "expression": "round(abs(${ax_gp1} - ${pos}), 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_ev1",
+              "expression": "round(${pos} - ${ax_gp1}, 4)"
+            },
+            {
+              "type": "print",
+              "label": "X逐点走位记录",
+              "value": "补偿后第1轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，起点MPos=${a_start_pos} mm，目标MPos=${ax_tm1} mm，到位MPos=${mv_st.mpos.0} mm，光栅相对行程(4次去极值均值)=${ax_gp1} mm，4次采样噪声峰峰值=${ax_sp1} mm，误差=${ax_ev1} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${ax_dev1}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "补偿后第1轮光栅相对行程与表格行程偏差超过 5mm（具体目标MPos/到位MPos/光栅读数见紧邻上方 X逐点走位记录），已中止"
+            },
+            {
+              "type": "set",
+              "variable": "ax_data1",
+              "value": "${ax_gp1}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "ax_err1",
+              "value": "${ax_ev1}",
+              "append": true
+            }
+          ]
+        },
+        {
+          "type": "foreach",
+          "items": "${pos_list_x}",
+          "variable": "pos",
+          "index_var": "p_idx",
+          "actions": [
+            {
+              "type": "calc",
+              "variable": "ax_tm2",
+              "expression": "${a_start_pos} + ${x_direction} * ${pos}"
+            },
+            {
+              "type": "execute",
+              "operation": "move_machine",
+              "params": {
+                "axis": "X",
+                "position": "${ax_tm2}",
+                "feed": 800,
+                "tolerance": 0.05,
+                "poll_ms": 50,
+                "timeout_ms": 60000
+              },
+              "save_as": "mv_st"
+            },
+            {
+              "type": "execute",
+              "operation": "wait_motion",
+              "params": {
+                "timeout_ms": 60000,
+                "settle_ms": 500,
+                "poll_ms": 50,
+                "tolerance": 0.01
+              }
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 2000
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx1",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx2",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx3",
+              "comm": "sad350"
+            },
+            {
+              "type": "sleep",
+              "duration_ms": 60
+            },
+            {
+              "type": "execute",
+              "operation": "读取X轴坐标",
+              "params": {
+                "数值格式": "decimal",
+                "稳定次数": 3,
+                "超时毫秒": 2000,
+                "重试次数": 3
+              },
+              "save_as": "gx4",
+              "comm": "sad350"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_sp2",
+              "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
+            },
+            {
+              "type": "assert",
+              "actual": "${ax_sp2}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "补偿后第2轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止防止噪声污染数据进入拟合"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_gm2",
+              "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_gp2",
+              "expression": "round(abs(${ax_gm2} - ${a_g0}), 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_dev2",
+              "expression": "round(abs(${ax_gp2} - ${pos}), 4)"
+            },
+            {
+              "type": "calc",
+              "variable": "ax_ev2",
+              "expression": "round(${pos} - ${ax_gp2}, 4)"
+            },
+            {
+              "type": "print",
+              "label": "X逐点走位记录",
+              "value": "补偿后第2轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，起点MPos=${a_start_pos} mm，目标MPos=${ax_tm2} mm，到位MPos=${mv_st.mpos.0} mm，光栅相对行程(4次去极值均值)=${ax_gp2} mm，4次采样噪声峰峰值=${ax_sp2} mm，误差=${ax_ev2} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${ax_dev2}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "补偿后第2轮光栅相对行程与表格行程偏差超过 5mm（具体目标MPos/到位MPos/光栅读数见紧邻上方 X逐点走位记录），已中止"
+            },
+            {
+              "type": "set",
+              "variable": "ax_data2",
+              "value": "${ax_gp2}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "ax_err2",
+              "value": "${ax_ev2}",
+              "append": true
+            }
+          ]
+        },
+        {
+          "type": "set",
+          "variable": "x_stats",
+          "value": []
+        },
+        {
+          "type": "foreach",
+          "items": [
+            "${bx_err1}",
+            "${bx_err2}",
+            "${ax_err1}",
+            "${ax_err2}"
+          ],
+          "variable": "e",
+          "actions": [
+            {
+              "type": "calc",
+              "variable": "my",
+              "expression": "round((${e.3}+${e.4}+${e.5}+${e.6}+${e.7}+${e.8})/6,6)"
+            },
+            {
+              "type": "calc",
+              "variable": "sxy",
+              "expression": "-121.66666667*(${e.3}-${my})+-71.66666667*(${e.4}-${my})+-21.66666667*(${e.5}-${my})+28.33333333*(${e.6}-${my})+78.33333333*(${e.7}-${my})+108.33333333*(${e.8}-${my})"
+            },
+            {
+              "type": "calc",
+              "variable": "s",
+              "expression": "round(${sxy}/39083.33333333,8)"
+            },
+            {
+              "type": "calc",
+              "variable": "b",
+              "expression": "round(${my}-${s}*171.66666667,5)"
+            },
+            {
+              "type": "calc",
+              "variable": "bl",
+              "expression": "round(abs(vsub(${e},[${e.0},${e.1},${e.2},${e.3},${e.4},${e.5},${e.6},${e.7},${e.8},${e.8},${e.7},${e.6},${e.5},${e.4},${e.3},${e.0}])),4)"
+            },
+            {
+              "type": "calc",
+              "variable": "me",
+              "expression": "round(max(abs(${e})),4)"
+            },
+            {
+              "type": "calc",
+              "variable": "mb",
+              "expression": "round(max(${bl}),4)"
+            },
+            {
+              "type": "calc",
+              "variable": "tr",
+              "expression": "round([0*${s}+${b},50*${s}+${b},30*${s}+${b},50*${s}+${b},100*${s}+${b},150*${s}+${b},200*${s}+${b},250*${s}+${b},280*${s}+${b},280*${s}+${b},250*${s}+${b},200*${s}+${b},150*${s}+${b},100*${s}+${b},50*${s}+${b},0*${s}+${b}],4)"
+            },
+            {
+              "type": "calc",
+              "variable": "rl",
+              "expression": "round(vsub(${e},${tr}),4)"
+            },
+            {
+              "type": "calc",
+              "variable": "rd",
+              "expression": "[abs(${rl.0}-${rl.1}),abs(${rl.1}-${rl.2}),abs(${rl.2}-${rl.3}),abs(${rl.3}-${rl.4}),abs(${rl.4}-${rl.5}),abs(${rl.5}-${rl.6}),abs(${rl.6}-${rl.7}),abs(${rl.7}-${rl.8}),abs(${rl.8}-${rl.9}),abs(${rl.9}-${rl.10}),abs(${rl.10}-${rl.11}),abs(${rl.11}-${rl.12}),abs(${rl.12}-${rl.13}),abs(${rl.13}-${rl.14}),abs(${rl.14}-${rl.15}),abs(${rl.15}-${rl.14})]"
+            },
+            {
+              "type": "calc",
+              "variable": "lm",
+              "expression": "round(max(abs(${rl})),4)"
+            },
+            {
+              "type": "calc",
+              "variable": "lp",
+              "expression": "round(max(${rl})-min(${rl}),4)"
+            },
+            {
+              "type": "calc",
+              "variable": "ri",
+              "expression": "round((${rd.0}+${rd.1}+${rd.2}+${rd.3}+${rd.4}+${rd.5}+${rd.6}+${rd.7}+${rd.8}+${rd.9}+${rd.10}+${rd.11}+${rd.12}+${rd.13}+${rd.14})/15,4)"
+            },
+            {
+              "type": "set",
+              "variable": "x_stats",
+              "value": [
+                "${me}",
+                "${mb}",
+                "${lm}",
+                "${lp}",
+                "${ri}",
+                "${bl}",
+                "${rl}",
+                "${rd}",
+                "${tr}"
+              ],
+              "append": true
+            }
+          ]
+        },
+        {
+          "type": "calc",
+          "variable": "x_fmax",
+          "expression": "max(${x_stats.2.0}, ${x_stats.3.0})"
+        },
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "start_row": 1,
+            "start_col": 1,
+            "sheet": "机台号",
+            "title_row": 1,
+            "rows": [
+              [
+                "${sn} · Makera A1S X轴丝杆误差补偿（操作员起点）"
+              ],
+              [
+                "序号",
+                "内容",
+                "工具",
+                "具体数据",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "备注"
+              ],
+              [
+                1,
+                "三轴精度、重复定位精度",
+                "光栅尺",
+                "X轴相对起点行程",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "最大回差",
+                "最大误差",
+                "X 脉冲 ${b_ppm}→${x_ppm_new}\n过原点斜率s0=${x_sl} 平均偏差=${x_mean_off}\n拟合段理论最大残差预估=${x_pred_max}\n前误差 ${x_stats.0.0}/${x_stats.1.0}\n后误差 ${x_stats.2.0}/${x_stats.3.0} 后回差 ${x_stats.2.1}/${x_stats.3.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                "光栅尺数据",
+                "补偿前",
+                "第一次",
+                "${bx_data1}",
+                "${x_stats.0.1}",
+                "${x_stats.0.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${bx_data2}",
+                "${x_stats.1.1}",
+                "${x_stats.1.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${ax_data1}",
+                "${x_stats.2.1}",
+                "${x_stats.2.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${ax_data2}",
+                "${x_stats.3.1}",
+                "${x_stats.3.0}"
+              ]
+            ],
+            "merges": [
+              "A1:X1",
+              "D2:X2",
+              "A3:A17",
+              "B3:B17",
+              "C3:C17",
+              "D3:F3",
+              "D4:D7",
+              "E4:E5",
+              "E6:E7",
+              "Y3:Y7"
+            ],
+            "bold_rows": [
+              0,
+              1,
+              2
+            ],
+            "blue_cols": [
+              "G",
+              "H",
+              "I",
+              "J",
+              "K",
+              "L",
+              "M",
+              "N",
+              "O",
+              "P",
+              "Q",
+              "R",
+              "S",
+              "T",
+              "U",
+              "V"
+            ],
+            "widths": {
+              "A": 6,
+              "B": 14,
+              "C": 8,
+              "D": 17,
+              "E": 10,
+              "F": 10,
+              "Y": 38,
+              "G": 11.5,
+              "H": 11.5,
+              "I": 11.5,
+              "J": 11.5,
+              "K": 11.5,
+              "L": 11.5,
+              "M": 11.5,
+              "N": 11.5,
+              "O": 11.5,
+              "P": 11.5,
+              "Q": 11.5,
+              "R": 11.5,
+              "S": 11.5,
+              "T": 11.5,
+              "U": 11.5,
+              "V": 11.5,
+              "W": 11.5,
+              "X": 11.5
+            },
+            "number_format": "0.0000"
+          },
+          "save_as": "x_xlsx_main"
+        },
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "start_row": 1,
+            "start_col": 1,
+            "sheet": "X综合数据图表",
+            "title_row": 1,
+            "rows": [
+              [
+                "${sn} · Makera A1S 机型丝杆误差补偿 - X轴补偿综合数据（误差=表格机械位置−光栅读数，单位 mm）"
+              ],
+              [
+                null,
+                null,
+                null,
+                "机械位置/项目",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "最大差值/指标",
+                "最大回差"
+              ],
+              [
+                null,
+                null,
+                null,
+                "误差与拟合趋势",
+                "补偿前",
+                "第一次",
+                "${bx_err1}",
+                "${x_stats.0.0}",
+                "${x_stats.0.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${bx_err2}",
+                "${x_stats.1.0}",
+                "${x_stats.1.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "拟合趋势",
+                "前第1次LSQ",
+                "${x_stats.0.8}",
+                "过原点斜率${x_sl}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${ax_err1}",
+                "${x_stats.2.0}",
+                "${x_stats.2.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${ax_err2}",
+                "${x_stats.3.0}",
+                "${x_stats.3.1}"
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "每点回差值",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "最大回差",
+                "单位 mm"
+              ],
+              [
+                null,
+                null,
+                null,
+                "同位置返回差",
+                "补偿前",
+                "第一次",
+                "${x_stats.0.5}",
+                "${x_stats.0.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.1.5}",
+                "${x_stats.1.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${x_stats.2.5}",
+                "${x_stats.2.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.3.5}",
+                "${x_stats.3.1}",
+                ""
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "局部去趋势残差",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "残差峰谷",
+                "最大局部幅值"
+              ],
+              [
+                null,
+                null,
+                null,
+                "局部鼓包残差",
+                "补偿前",
+                "第一次",
+                "${x_stats.0.6}",
+                "${x_stats.0.3}",
+                "${x_stats.0.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.1.6}",
+                "${x_stats.1.3}",
+                "${x_stats.1.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${x_stats.2.6}",
+                "${x_stats.2.3}",
+                "${x_stats.2.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.3.6}",
+                "${x_stats.3.3}",
+                "${x_stats.3.2}"
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "相邻波动(纹波表征)",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "纹波指数",
+                "单位 mm"
+              ],
+              [
+                null,
+                null,
+                null,
+                "相邻点波动绝对值",
+                "补偿前",
+                "第一次",
+                "${x_stats.0.7}",
+                "${x_stats.0.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.1.7}",
+                "${x_stats.1.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${x_stats.2.7}",
+                "${x_stats.2.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.3.7}",
+                "${x_stats.3.4}",
+                ""
+              ]
+            ],
+            "merges": [
+              "A1:V1",
+              "D2:F2",
+              "D3:D7",
+              "E3:E4",
+              "E6:E7",
+              "D9:F9",
+              "D10:D13",
+              "E10:E11",
+              "E12:E13",
+              "D15:F15",
+              "D16:D19",
+              "E16:E17",
+              "E18:E19",
+              "D21:F21",
+              "D22:D25",
+              "E22:E23",
+              "E24:E25"
+            ],
+            "bold_rows": [
+              0,
+              1,
+              8,
+              14,
+              20
+            ],
+            "blue_cols": [
+              "G",
+              "H",
+              "I",
+              "J",
+              "K",
+              "L",
+              "M",
+              "N",
+              "O",
+              "P",
+              "Q",
+              "R",
+              "S",
+              "T",
+              "U",
+              "V"
+            ],
+            "widths": {
+              "A": 6,
+              "B": 14,
+              "C": 8,
+              "D": 17,
+              "E": 10,
+              "F": 10,
+              "Y": 38,
+              "G": 11.5,
+              "H": 11.5,
+              "I": 11.5,
+              "J": 11.5,
+              "K": 11.5,
+              "L": 11.5,
+              "M": 11.5,
+              "N": 11.5,
+              "O": 11.5,
+              "P": 11.5,
+              "Q": 11.5,
+              "R": 11.5,
+              "S": 11.5,
+              "T": 11.5,
+              "U": 11.5,
+              "V": 11.5,
+              "W": 11.5,
+              "X": 11.5
+            },
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · X补偿前后误差对比",
+                "y_title": "误差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B27",
+                "width": 30,
+                "height": 14,
+                "categories": "G2:V2",
+                "series": [
+                  {
+                    "title": "补偿前·第1次",
+                    "range": "G3:V3",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "补偿前·第2次",
+                    "range": "G4:V4",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "补偿前拟合趋势",
+                    "range": "G5:V5",
+                    "color": "94a3b8"
+                  },
+                  {
+                    "title": "补偿后·第1次",
+                    "range": "G6:V6",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "补偿后·第2次",
+                    "range": "G7:V7",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · X每点回差值",
+                "y_title": "回差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B58",
+                "width": 30,
+                "height": 14,
+                "categories": "G9:V9",
+                "series": [
+                  {
+                    "title": "回差·补偿前1",
+                    "range": "G10:V10",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "回差·补偿前2",
+                    "range": "G11:V11",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "回差·补偿后1",
+                    "range": "G12:V12",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "回差·补偿后2",
+                    "range": "G13:V13",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · X局部鼓包残差对比",
+                "y_title": "局部残差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B89",
+                "width": 30,
+                "height": 14,
+                "categories": "G15:V15",
+                "series": [
+                  {
+                    "title": "局部残差·补偿前1",
+                    "range": "G16:V16",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "局部残差·补偿前2",
+                    "range": "G17:V17",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "局部残差·补偿后1",
+                    "range": "G18:V18",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "局部残差·补偿后2",
+                    "range": "G19:V19",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · X周期纹波表征",
+                "y_title": "相邻波动 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B120",
+                "width": 30,
+                "height": 14,
+                "categories": "G21:V21",
+                "series": [
+                  {
+                    "title": "相邻波动·补偿前1",
+                    "range": "G22:V22",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "相邻波动·补偿前2",
+                    "range": "G23:V23",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "相邻波动·补偿后1",
+                    "range": "G24:V24",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "相邻波动·补偿后2",
+                    "range": "G25:V25",
+                    "color": "3b82f6"
+                  }
+                ]
+              }
+            ]
+          },
+          "save_as": "x_xlsx_comp"
+        },
+        {
+          "type": "print",
+          "label": "导程最小二乘拟合与脉冲",
+          "value": "起点均为各阶段员工手动调试决定：补偿前起点 MPos=${b_start_pos} mm / g0=${b_g0} mm，补偿后起点 MPos=${a_start_pos} mm / g0=${a_g0} mm；方向系数=${x_direction}。过原点最小二乘斜率 s0=${x_sl}（平均行程偏差 ${x_mean_off} mm），理论最大残差预估 ${x_pred_max} mm；alpha_steps_per_mm 由 ${b_ppm} 改为 ${x_ppm_new}（补偿后当前生效 ${a_ppm}）。补偿前两轮最大误差 ${x_stats.0.0} / ${x_stats.1.0} mm → 补偿后 ${x_stats.2.0} / ${x_stats.3.0} mm（判据 ≤0.02 mm）"
+        },
+        {
+          "type": "print",
+          "label": "回差与局部鼓包分析",
+          "value": "最大回差：补偿前 ${x_stats.0.1} / ${x_stats.1.1} mm，补偿后 ${x_stats.2.1} / ${x_stats.3.1} mm。局部鼓包（各行去自身拟合线残差最大幅值）：补偿前 ${x_stats.0.2} / ${x_stats.1.2} mm，补偿后 ${x_stats.2.2} / ${x_stats.3.2} mm；补偿后残差峰谷 ${x_stats.2.3} / ${x_stats.3.3} mm。回差与鼓包不参与脉冲拟合。"
+        },
+        {
+          "type": "print",
+          "label": "周期纹波表征与附件",
+          "value": "X 周期纹波表征：补偿前 ${x_stats.0.4} / ${x_stats.1.4} mm → 补偿后 ${x_stats.2.4} / ${x_stats.3.4} mm。Excel 已生成：${x_xlsx_main.path}"
+        },
+        {
+          "type": "assert",
+          "actual": "${x_fmax}",
+          "operator": "lte",
+          "expected": 0.02,
+          "message": "X 轴补偿后最大误差应 ≤ 0.02 mm（拟合、回差、鼓包、纹波数据已写入 Excel 与报告）"
+        }
+      ]
+    }
+  ]
+}

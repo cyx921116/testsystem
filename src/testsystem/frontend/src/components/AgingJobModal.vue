@@ -155,19 +155,35 @@ function addStopRule() {
   stopRules.value.push({ variable: "", operator: "gte", value: 0 });
 }
 
+function isBlankInput(value: unknown): boolean {
+  return value === "" || value === null || value === undefined;
+}
+
+function finiteNumber(value: unknown): number | null {
+  if (isBlankInput(value) || typeof value === "boolean") return null;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
 /** 整理停止条件：丢掉没填变量名的行；填了变量没填有效阈值的行报错。 */
 function stopConditionPayload(): { mode: "any" | "all"; cycles: number; rules: AgingStopRule[] } | null {
   const rules: AgingStopRule[] = [];
   for (const rule of stopRules.value) {
     const variable = rule.variable.trim();
     if (!variable) continue;
-    if (!Number.isFinite(rule.value)) {
+    const threshold = finiteNumber(rule.value);
+    if (threshold === null) {
       toast(`停止条件「${variable}」的阈值要填数字`, "error");
       return null;
     }
-    rules.push({ variable, operator: rule.operator, value: rule.value });
+    rules.push({ variable, operator: rule.operator, value: threshold });
   }
-  return { mode: stopMode.value, cycles: Math.max(1, Math.floor(stopCycles.value) || 1), rules };
+  const cycles = finiteNumber(stopCycles.value);
+  if (cycles === null || !Number.isInteger(cycles) || cycles < 1 || cycles > 10000) {
+    toast("连续满足轮数须为 1~10000 的整数", "error");
+    return null;
+  }
+  return { mode: stopMode.value, cycles, rules };
 }
 
 async function submit() {
@@ -175,19 +191,42 @@ async function submit() {
   if (!form.name.trim()) { toast("请填写任务名称", "error"); return; }
   if (!isEdit.value && !form.script_id) { toast("请选择要循环执行的测试流程", "error"); return; }
   if (preview.value && !preview.value.supported) { toast(preview.value.message, "error"); return; }
+  const channels = finiteNumber(form.channels);
+  const intervalS = finiteNumber(form.interval_s);
+  const durationMinutes = finiteNumber(form.duration_minutes);
+  const maxCycles = finiteNumber(form.max_cycles);
+  const failLimit = finiteNumber(form.fail_limit);
+  if (channels === null || !Number.isInteger(channels) || channels < 1 || channels > 64) {
+    toast("通道数须为 1~64 的整数", "error"); return;
+  }
+  if (intervalS === null || intervalS < 1 || intervalS > 3600) {
+    toast("循环间隔须为 1~3600 之间的数字", "error"); return;
+  }
+  if (durationMinutes === null || !Number.isInteger(durationMinutes) || durationMinutes < 0 || durationMinutes > 525600) {
+    toast("运行时长须为 0~525600 的整数", "error"); return;
+  }
+  if (maxCycles === null || !Number.isInteger(maxCycles) || maxCycles < 0 || maxCycles > 100000000) {
+    toast("循环次数须为 0~100000000 的整数", "error"); return;
+  }
+  if (failLimit !== null && (!Number.isInteger(failLimit) || failLimit < 0 || failLimit > 1000000)) {
+    toast("失败次数上限须为 0~1000000 的整数", "error"); return;
+  }
+  if (!isBlankInput(form.fail_limit) && failLimit === null) {
+    toast("失败次数上限要填数字", "error"); return;
+  }
   const stop = stopConditionPayload();
   if (!stop) return;
   submitting.value = true;
   try {
     const config = {
-      scan_mode: form.scan_mode, interval_s: form.interval_s, duration_minutes: form.duration_minutes,
-      max_cycles: form.max_cycles, fail_policy: form.fail_policy, fail_limit: form.fail_limit, metrics: metricNames(),
+      scan_mode: form.scan_mode, interval_s: intervalS, duration_minutes: durationMinutes,
+      max_cycles: maxCycles, fail_policy: form.fail_policy, fail_limit: failLimit ?? 0, metrics: metricNames(),
       stop_conditions: stop,
     };
     const saved = props.job
       ? await api<AgingJob>(`/api/aging/jobs/${props.job.id}`, { method: "PATCH", body: { name: form.name.trim(), config } })
       : await api<AgingJob>("/api/aging/jobs", {
-        method: "POST", body: { name: form.name.trim(), script_id: form.script_id, channels: form.channels, config },
+        method: "POST", body: { name: form.name.trim(), script_id: form.script_id, channels, config },
       });
     toast(props.job ? "任务参数已保存，对之后启动的通道生效" : `已新建老化任务“${saved.name}”，共 ${saved.channels.length} 个通道`, "success");
     emit("saved", saved);
@@ -283,7 +322,7 @@ async function submit() {
         </div>
         <div v-if="form.fail_policy === 'continue'" class="field">
           <label for="aging-limit">失败次数上限</label>
-          <input id="aging-limit" v-model.number="form.fail_limit" type="number" min="0" max="1000000" step="1">
+          <input id="aging-limit" v-model.number="form.fail_limit" type="number" min="0" max="1000000" step="1" placeholder="留空按 0（不限）">
           <small>0 = 不限，一直运行到结束</small>
         </div>
       </div>

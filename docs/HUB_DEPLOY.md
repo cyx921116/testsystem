@@ -2,7 +2,8 @@
 
 > 关联文档：[HUB_CONSOLE.md](HUB_CONSOLE.md)（控制台怎么用）、[HUB_ARCHITECTURE.md](HUB_ARCHITECTURE.md)（协议与数据模型）、
 > [CLOUD_HUB.md](CLOUD_HUB.md)（可选的两级部署：厂内 Hub + 云端汇总）、[API.md](API.md)（接口）、
-> [DEPLOY.md](DEPLOY.md)（测试终端的部署）、[DATA_ARCHITECTURE.md](DATA_ARCHITECTURE.md)（长期规划）
+> [DEPLOY.md](DEPLOY.md)（测试终端的部署）、[HUB_MIGRATE_WIN_TO_NAS.md](HUB_MIGRATE_WIN_TO_NAS.md)（Windows 上的 Hub 迁到 NAS 的完整步骤）、
+> [DATA_ARCHITECTURE.md](DATA_ARCHITECTURE.md)（长期规划）
 > 适用版本：0.9.0+
 
 Hub 与测试终端是同一个程序，只是启动参数不同：
@@ -232,6 +233,9 @@ hub.example.com {
 安全组放行对应端口。自签证书也能用，但每台终端的「数据同步」页要取消勾选“校验 HTTPS 证书”，浏览器也要手动信任一次。
 
 ## 4. NAS / 容器（Docker）
+
+> 已经在 Windows 上跑着 Hub、要整体搬到 NAS：一步步的迁移步骤（停旧 Hub、拷数据或备份恢复、NAS 上配置与启动、终端改地址、回滚）见
+> [HUB_MIGRATE_WIN_TO_NAS.md](HUB_MIGRATE_WIN_TO_NAS.md)。下面的第 4 节是通用的 NAS / Docker 部署说明。
 
 群晖、威联通等 NAS 的 Container Manager，以及任何装了 Docker 的 Linux 机器，都能跑同一个镜像。
 镜像相关文件在发布源码的 `packaging/docker/` 下：

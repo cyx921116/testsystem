@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import struct
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -295,6 +296,7 @@ class Sad350Link:
             )
         self.read_value_mode = read_mode
         self.serial: Any = None
+        self._lock = threading.RLock()
 
     # ---------- 串口连接 ----------
 
@@ -303,7 +305,12 @@ class Sad350Link:
         return self.serial is not None and bool(getattr(self.serial, "is_open", True))
 
     def open(self) -> None:
-        """打开 8N1 串口；已打开时直接返回，失败抛出带排查提示的 Sad350Error。"""
+        """打开 8N1 串口；已打开时直接返回，失败抛出带排查提示的 Sad350Error（全程串行锁保护）。"""
+        with self._lock:
+            self._open_locked()
+
+    def _open_locked(self) -> None:
+        """内部打开串口实现（调用方须持有 self._lock）。"""
         if self.is_open():
             return
         if not self.port:
@@ -331,7 +338,11 @@ class Sad350Link:
             raise Sad350Error(f"光栅尺串口 {self.port} 打开失败：{exc}{hint}") from exc
 
     def close(self) -> None:
-        """关闭串口句柄；重复关闭与关闭异常都忽略。"""
+        """关闭串口句柄；等待当前事务结束再关（可重入），重复关闭与关闭异常都忽略。"""
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
         handle, self.serial = self.serial, None
         if handle is not None:
             try:
@@ -467,7 +478,7 @@ class Sad350Link:
         last_error: Any = None
         for attempt in range(opts.retries + 1):
             try:
-                self.open()
+                self._open_locked()
                 self._flush_input()
                 if opts.frame_gap_s > 0:
                     time.sleep(opts.frame_gap_s)
@@ -480,7 +491,13 @@ class Sad350Link:
                 return split_frame(raw, device_id=self.device_id, command=command)
             except (OSError, Sad350Error) as exc:
                 last_error = exc
-                self.close()
+                # 仅真实串口 I/O 故障（或句柄已失效）才关闭重开；纯超时/CRC/残帧只清接收缓冲，
+                # 避免 USB-RS485 每次超时就重开串口触发 DTR 抖动、被误判成光栅断联
+                io_cause = exc if isinstance(exc, OSError) else getattr(exc, "__cause__", None)
+                if isinstance(io_cause, OSError) or not self.is_open():
+                    self._close_locked()
+                else:
+                    self._flush_input()
                 if attempt < opts.retries:
                     time.sleep(min(0.2, max(opts.frame_gap_s, 0.02)))
         raise Sad350Error(f"光栅尺{label}失败（已重试 {opts.retries} 次）：{last_error}")
@@ -491,7 +508,7 @@ class Sad350Link:
         last_error: Any = None
         for attempt in range(opts.retries + 1):
             try:
-                self.open()
+                self._open_locked()
                 self._flush_input()
                 if opts.frame_gap_s > 0:
                     time.sleep(opts.frame_gap_s)
@@ -506,26 +523,42 @@ class Sad350Link:
                 return
             except (OSError, Sad350Error) as exc:
                 last_error = exc
-                self.close()
+                io_cause = exc if isinstance(exc, OSError) else getattr(exc, "__cause__", None)
+                if isinstance(io_cause, OSError) or not self.is_open():
+                    self._close_locked()
                 if attempt < opts.retries:
                     time.sleep(min(0.2, max(opts.frame_gap_s, 0.02)))
         raise Sad350Error(f"光栅尺{label}失败（已重试 {opts.retries} 次）：{last_error}")
 
     # ---------- 读取/稳定性/清零 ----------
 
-    def _stable_reading(self, command: int, opts: _RunOptions, label: str) -> tuple[tuple[int, tuple[int, ...]], dict[str, Any]]:
-        """读取一条有效应答；连续 opts.stable_reads 次结果完全一致才返回，否则重读并在上限时失败。"""
+    def _stable_reading(
+        self, command: int, opts: _RunOptions, label: str, *, stable_axis: str | None = None
+    ) -> tuple[Any, dict[str, Any]]:
+        """读取一条有效应答；连续 opts.stable_reads 次目标值完全一致才返回，否则重读并在上限时失败。
+
+        指定 stable_axis（单轴读取/单轴清零回读）时只比较该轴原始值与其小数位（X 轴附带单位/直径位），
+        不比较未接尺的悬空 Y/Z 通道原始值，避免其他通道跳动拖垮 X 轴稳定判定。
+        """
         needed = max(1, opts.stable_reads)
         if needed == 1:
             payload = self._request(command, opts, label)
             return decode_payload(command, payload)
-        target_key: tuple[int, tuple[int, ...]] | None = None
+        target_key: Any = None
         target_fields: dict[str, Any] | None = None
         consecutive = 0
         max_attempts = needed * 3 + opts.retries
         for _ in range(max_attempts):
             payload = self._request(command, opts, label)
             key, fields = decode_payload(command, payload)
+            if stable_axis:
+                raw_key = f"{stable_axis}轴原始值"
+                if raw_key not in fields:
+                    raise Sad350Error(f"设备只返回 {fields.get('轴数', 0)} 个轴，不包含{stable_axis}轴")
+                if stable_axis == "X":
+                    key = (fields[raw_key], fields["X轴小数位"], fields["单位"], fields["直径"])
+                else:
+                    key = (fields[raw_key], fields[f"{stable_axis}轴小数位"])
             if target_key is not None and key == target_key:
                 consecutive += 1
                 target_fields = fields
@@ -547,7 +580,7 @@ class Sad350Link:
                 if not opts.clear_readback:
                     return {"清零成功": 1, "回读校验": 0, "尝试次数": attempt}
                 command = READ_MULTI if axis in ("U", "W") else READ_BIG
-                _, fields = self._stable_reading(command, opts, f"清零{axis}轴回读")
+                _, fields = self._stable_reading(command, opts, f"清零{axis}轴回读", stable_axis=axis)
                 raw_key = f"{axis}轴原始值"
                 if raw_key not in fields:
                     raise Sad350Error(
@@ -569,17 +602,23 @@ class Sad350Link:
         raise Sad350Error(f"清零{axis}轴失败（已尝试 {attempts} 次）：{last_error}")
 
     def probe(self) -> dict[str, Any]:
-        """测试连接用：按配置的稳定次数读取一次 0x41 坐标并返回解析结果。"""
-        opts = self._resolve_options({})
-        try:
-            _, fields = self._stable_reading(READ_BIG, opts, "测试连接读取坐标")
-        except Sad350Error:
-            self.close()
-            raise
-        return fields
+        """测试连接用：按配置的稳定次数读取一次 0x41 坐标并返回解析结果（串行锁保护）。"""
+        with self._lock:
+            opts = self._resolve_options({})
+            try:
+                _, fields = self._stable_reading(READ_BIG, opts, "测试连接读取坐标")
+            except Sad350Error:
+                self._close_locked()
+                raise
+            return fields
 
     def run(self, operation: str, options: dict[str, Any] | None = None) -> Any:
-        """执行一条中文光栅尺操作，返回十进制数值或中文键结果字典。"""
+        """执行一条中文光栅尺操作，返回十进制数值或中文键结果字典（整段事务串行锁，防多线程串口交错）。"""
+        with self._lock:
+            return self._run_locked(operation, options)
+
+    def _run_locked(self, operation: str, options: dict[str, Any] | None = None) -> Any:
+        """run 的无锁内部实现（调用方须持有 self._lock）。"""
         opts = self._resolve_options(options)
         try:
             if operation in (OP_READ_ALL_BIG, OP_READ_ALL_LITTLE, OP_READ_MULTI):
@@ -592,7 +631,7 @@ class Sad350Link:
             if operation in SAD350_SINGLE_READ_OPS:
                 axis = SAD350_SINGLE_READ_OPS[operation]
                 command = READ_MULTI if axis in ("U", "W") else READ_BIG
-                _, fields = self._stable_reading(command, opts, operation)
+                _, fields = self._stable_reading(command, opts, operation, stable_axis=axis)
                 raw_key = f"{axis}轴原始值"
                 if raw_key not in fields:
                     raise Sad350Error(

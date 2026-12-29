@@ -451,3 +451,62 @@ def test_verify_bundled_nc_files_and_spec_datas(build: ModuleType) -> None:
 
     spec_text = (ROOT / "packaging" / "testsystem.spec").read_text(encoding="utf-8")
     assert '"testsystem/nc"' in spec_text and "src" in spec_text and '"data" / "nc"' in spec_text
+
+
+
+def _fake_version_repo(build: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str = "0.17.2") -> Path:
+    fake_root = tmp_path / "repo"
+    (fake_root / "src" / "testsystem").mkdir(parents=True)
+    (fake_root / "src" / "testsystem" / "version.py").write_text(f'APP_VERSION = "{version}"\n', encoding="utf-8")
+    (fake_root / "pyproject.toml").write_text(f'[project]\nname = "x"\nversion = "{version}"\n', encoding="utf-8")
+    (fake_root / "uv.lock").write_text(
+        f'[[package]]\nname = "testsystem"\nversion = "{version}"\nsource = {{ editable = "." }}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(build, "ROOT", fake_root)
+    fake_dist = tmp_path / "dist"
+    fake_dist.mkdir(exist_ok=True)
+    monkeypatch.setattr(build, "DIST", fake_dist)
+    return fake_dist
+
+
+def test_version_bump_pure_and_three_files_sync(build: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert build.bump_version("0.17.2", "patch") == "0.17.3"
+    assert build.bump_version("0.17.2", "minor") == "0.18.0"
+    assert build.bump_version("0.17.2", "major") == "1.0.0"
+    with pytest.raises(ValueError):
+        build.bump_version("1.2", "patch")
+    with pytest.raises(ValueError):
+        build.bump_version("0.17.2", "other")
+
+    fake_dist = _fake_version_repo(build, tmp_path, monkeypatch, "0.17.2")
+    monkeypatch.setattr(build, "platform_tag", lambda: "windows-x64")
+    v, old = build.prepare_version_for_build("minor", in_ci=False)
+    assert (old, v) == ("0.17.2", "0.18.0")
+    assert build.app_version() == "0.18.0"
+    assert 'version = "0.18.0"' in (fake_dist.parent / "repo" / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.18.0"' in (fake_dist.parent / "repo" / "uv.lock").read_text(encoding="utf-8")
+
+
+def test_version_bump_default_policy_ci_local_collision_and_no_bump(build: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_dist = _fake_version_repo(build, tmp_path, monkeypatch, "0.17.2")
+    monkeypatch.setattr(build, "platform_tag", lambda: "windows-x64")
+
+    # CI 默认不升号
+    v_ci, old_ci = build.prepare_version_for_build(None, in_ci=True)
+    assert v_ci == "0.17.2" and old_ci is None
+
+    # 本地默认升 patch；若 dist 已有同名 zip（哪怕版本文件被还原）自动继续往上加
+    (fake_dist / "testsystem-0.17.3-windows-x64.zip").write_bytes(b"old zip")
+    (fake_dist / "testsystem-0.17.4-windows-x64.zip").write_bytes(b"old zip")
+    v_local, old_local = build.prepare_version_for_build(None, in_ci=False)
+    assert (old_local, v_local) == ("0.17.2", "0.17.5")
+
+    # --no-bump 不改文件
+    v_nb, old_nb = build.prepare_version_for_build(None, no_bump=True, in_ci=False)
+    assert v_nb == "0.17.5" and old_nb is None
+    assert build.app_version() == "0.17.5"
+
+    # 冲突参数拒绝
+    with pytest.raises(SystemExit):
+        build.prepare_version_for_build("minor", no_bump=True, in_ci=False)

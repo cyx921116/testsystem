@@ -4,6 +4,7 @@
  * 键名与通讯配置页的“下发编码 / 响应解析”字段一致，保存在动作的 codec 里，运行时覆盖通讯项配置。
  */
 import { byteOrderOptions, valueTypeOptions } from "../lib/constants";
+import NumericInput from "../components/NumericInput.vue";
 
 const props = defineProps<{ direction: "send" | "receive"; modelValue: Record<string, any> }>();
 const emit = defineEmits<{ "update:modelValue": [codec: Record<string, any>] }>();
@@ -12,14 +13,20 @@ function value(key: string, fallback: unknown): unknown {
   return props.modelValue[`${props.direction}_${key}`] ?? fallback;
 }
 
+function numValue(key: string): number | string | undefined {
+  return props.modelValue[`${props.direction}_${key}`] as number | string | undefined;
+}
+
 function set(key: string, event: Event) {
   const source = event.target as HTMLInputElement | HTMLSelectElement;
   emit("update:modelValue", { ...props.modelValue, [`${props.direction}_${key}`]: source.value });
 }
 
-function setNumber(key: string, event: Event) {
-  const text = (event.target as HTMLInputElement).value;
-  emit("update:modelValue", { ...props.modelValue, [`${props.direction}_${key}`]: text === "" ? "" : Number(text) });
+function setNumber(key: string, value: number | "") {
+  const next: Record<string, any> = { ...props.modelValue };
+  if (value === "") delete next[`${props.direction}_${key}`];
+  else next[`${props.direction}_${key}`] = value;
+  emit("update:modelValue", next);
 }
 </script>
 
@@ -40,22 +47,22 @@ function setNumber(key: string, event: Event) {
     <template v-if="direction === 'send'">
       <label class="pilot-field">
         <span>缩放系数</span>
-        <input type="number" step="any" :value="String(value('scale', 1))" @input="setNumber('scale', $event)">
+        <NumericInput :value="numValue('scale')" placeholder="1" @input="setNumber('scale', $event)" />
       </label>
       <small class="codec-note">实际写入设备的值 = 填写的十进制数 × 缩放系数（如 12.3 × 10 = 123，再按数值类型打包）。</small>
     </template>
     <template v-else>
       <label class="pilot-field">
         <span>起始字节偏移</span>
-        <input type="number" min="0" step="1" :value="String(value('offset', 0))" @input="setNumber('offset', $event)">
+        <NumericInput integer :value="numValue('offset')" placeholder="0" @input="setNumber('offset', $event)" />
       </label>
       <label class="pilot-field">
         <span>解析字节数</span>
-        <input type="number" min="0" step="1" :value="String(value('length', 0))" @input="setNumber('length', $event)">
+        <NumericInput integer :value="numValue('length')" placeholder="0" @input="setNumber('length', $event)" />
       </label>
       <label class="pilot-field">
         <span>缩放系数</span>
-        <input type="number" step="any" :value="String(value('scale', 1))" @input="setNumber('scale', $event)">
+        <NumericInput :value="numValue('scale')" placeholder="1" @input="setNumber('scale', $event)" />
       </label>
       <small class="codec-note">得到的数值 = 解析值 × 缩放系数（如原始值 1200 × 0.01 = 12.0）；字节数填 0 表示从偏移处解析到结尾。</small>
     </template>

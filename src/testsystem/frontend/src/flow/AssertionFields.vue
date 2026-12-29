@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /** 断言字段表单：配置判定操作符与期望值（单值/区间/列表），支持变量引用。 */
 import { computed } from "vue";
+import NumericInput from "../components/NumericInput.vue";
 import { operatorLabels } from "./types";
 import type { Assertion } from "./types";
 import VariablePicker from "./VariablePicker.vue";
@@ -21,27 +22,32 @@ function onOperatorChange(event: Event) {
   const operator = (event.target as HTMLSelectElement).value;
   const next: Assertion = { ...assertion.value, operator };
   if (operator === "between" && !Array.isArray(next.expected)) next.expected = [0, 1];
-  if (["gt", "gte", "lt", "lte"].includes(operator) && Array.isArray(next.expected)) next.expected = 0;
+  if (operator !== "between" && Array.isArray(next.expected)) next.expected = "";
+  if (["gt", "gte", "lt", "lte"].includes(operator)) {
+    const n = Number(next.expected);
+    if (next.expected === "" || next.expected == null || !Number.isFinite(n)) next.expected = 0;
+  }
   emit("change", next);
 }
 
-function updateBound(index: number, event: Event) {
-  const text = (event.target as HTMLInputElement).value;
+function updateBound(index: number, value: number | "") {
   const next = [...bounds.value];
-  next[index] = text === "" ? "" : Number(text);
+  next[index] = value;
   update({ expected: next });
 }
 
 /** 输入文本智能转型：纯十进制数字转 Number，其余保持字符串。 */
 function decimalOrText(text: string): unknown {
   const trimmed = text.trim();
-  return /^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : text;
+  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : text;
 }
 
-function onExpectedChange(event: Event) {
-  const text = (event.target as HTMLInputElement).value;
-  const expected = numeric.value ? (text === "" ? "" : Number(text)) : decimalOrText(text);
-  update({ expected });
+function onExpectedInput(event: Event) {
+  update({ expected: (event.target as HTMLInputElement).value });
+}
+
+function onExpectedCommit(event: Event) {
+  update({ expected: decimalOrText((event.target as HTMLInputElement).value) });
 }
 </script>
 
@@ -62,13 +68,14 @@ function onExpectedChange(event: Event) {
       </select>
     </label>
     <div v-if="assertion.operator === 'between'" class="pilot-field-grid">
-      <label class="pilot-field"><span>十进制下限</span><input type="number" step="any" :value="String(bounds[0] ?? '')" @input="updateBound(0, $event)"></label>
-      <label class="pilot-field"><span>十进制上限</span><input type="number" step="any" :value="String(bounds[1] ?? '')" @input="updateBound(1, $event)"></label>
+      <label class="pilot-field"><span>十进制下限</span><NumericInput :value="(bounds[0] as number | string | undefined)" placeholder="0" @input="updateBound(0, $event)" /></label>
+      <label class="pilot-field"><span>十进制上限</span><NumericInput :value="(bounds[1] as number | string | undefined)" placeholder="1" @input="updateBound(1, $event)" /></label>
     </div>
     <label v-if="!['truthy', 'exists', 'between'].includes(assertion.operator)" class="pilot-field">
       <span>{{ numeric ? "十进制期望值" : "期望值 / 变量" }}</span>
       <span class="pilot-token-wrap">
-        <input :type="numeric ? 'number' : 'text'" :step="numeric ? 'any' : undefined" :value="String(assertion.expected ?? '')" @input="onExpectedChange">
+        <NumericInput v-if="numeric" :value="(assertion.expected as number | string | null | undefined)" @input="update({ expected: $event })" />
+        <input v-else type="text" :value="String(assertion.expected ?? '')" @input="onExpectedInput" @change="onExpectedCommit">
         <VariablePicker v-if="!numeric" :protocol="protocol" :comm="comm" @pick="(token: string) => update({ expected: token })" />
       </span>
     </label>

@@ -4,7 +4,8 @@
  * 通讯类动作（发送并等待响应 / 仅发送 / 等待接收）可单独设置数据转换：下发格式、响应解析、CAN ID，
  * 不设置时沿用测试项所选通讯项的配置。
  */
-import { computed, onMounted } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
+import NumericInput from "../components/NumericInput.vue";
 import { carveraOperations, carveraParamSpecs, codecProtocols, receiveModeLabels, sad350Operations, sendModeLabels } from "../lib/constants";
 import type { CarveraParamSpec } from "../lib/constants";
 import { backendLabels } from "../lib/flashBackends";
@@ -64,7 +65,11 @@ function setActionComm(event: Event) {
 }
 
 function setVarValue(event: Event) {
-  const raw = (event.target as HTMLInputElement).value;
+  update({ value: inputValue(event) });
+}
+
+function commitVarValue(event: Event) {
+  const raw = inputValue(event);
   const text = raw.trim();
   if ((text.startsWith("[") && text.endsWith("]")) || (text.startsWith("{") && text.endsWith("}"))) {
     try {
@@ -84,19 +89,42 @@ function toggleJogAxis(axis: string, checked: boolean) {
   update({ axes: next.length ? next : undefined });
 }
 
-function setForeachItems(event: Event) {
-  const raw = (event.target as HTMLInputElement).value;
+function foreachItemsText(items: unknown): string {
+  return Array.isArray(items) ? items.join(", ") : String(items ?? "");
+}
+
+const foreachDraft = ref(foreachItemsText(props.action.items));
+const foreachFocused = ref(false);
+
+watch(() => props.action.items, (next) => {
+  if (!foreachFocused.value) foreachDraft.value = foreachItemsText(next);
+});
+
+function parseForeachItems(raw: string): unknown {
   const text = raw.trim();
-  if (text.includes("${")) {
-    update({ items: raw });
-    return;
-  }
+  if (text.includes("${")) return raw;
+  if (!text) return [];
   const parts = text.split(/[,，]/).map((p) => p.trim()).filter(Boolean);
   if (parts.length && parts.every((p) => /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(p))) {
-    update({ items: parts.map(Number) });
-  } else {
-    update({ items: text ? parts : [] });
+    return parts.map(Number);
   }
+  return parts;
+}
+
+function onForeachItemsFocus() {
+  foreachFocused.value = true;
+  foreachDraft.value = foreachItemsText(props.action.items);
+}
+
+function setForeachItems(event: Event) {
+  foreachDraft.value = inputValue(event);
+  update({ items: parseForeachItems(foreachDraft.value) });
+}
+
+function commitForeachItems() {
+  update({ items: parseForeachItems(foreachDraft.value) });
+  foreachFocused.value = false;
+  foreachDraft.value = foreachItemsText(props.action.items);
 }
 
 /** 变量下拉插入的文本：直接拼在字段现有内容后面（字段一般是空或 `${x}` 之类的小片段）。 */
@@ -221,14 +249,29 @@ const saveHint = computed(() => (receiveMode.value === "fields"
   ? "拆分结果是对象：断言里用 ${变量.字段名}（如 ${response.voltage}），原始数据的十六进制在 ${变量.raw_hex}"
   : "后续动作通过 ${变量名} 使用此响应"));
 
-/** 数据输入框的显示文本：JSON 格式下 data 可能是对象 / 数组。 */
-const dataText = computed(() => {
-  const value = props.action.data;
-  return value !== null && typeof value === "object" ? JSON.stringify(value) : String(value ?? "");
+/** 数据输入框的本地草稿：输入时保留原文，避免解析成对象后回显压缩 JSON 导致光标跳动。 */
+function serializeData(value: unknown): string {
+  return value !== null && typeof value === "object" ? JSON.stringify(value, null, 2) : String(value ?? "");
+}
+const dataDraft = ref(serializeData(props.action.data));
+const dataFocused = ref(false);
+watch(() => props.action.data, (next) => {
+  if (!dataFocused.value) dataDraft.value = serializeData(next);
 });
+const dataText = computed(() => dataDraft.value);
+
+function onDataFocus() {
+  dataFocused.value = true;
+}
+
+function onDataBlur() {
+  dataFocused.value = false;
+  dataDraft.value = serializeData(props.action.data);
+}
 
 function setData(event: Event) {
   const text = inputValue(event);
+  dataDraft.value = text;
   let value: unknown = text;
   // JSON 格式下，输入已是合法 JSON 对象 / 数组时按结构保存；其余（含输入到一半、${变量}）按文本
   if (sendMode.value === "json" && /^[[{]/.test(text.trim())) {
@@ -257,11 +300,21 @@ function updateFlasher(event: Event) {
 }
 
 /** 烧录超时：留空就删掉键，让后端按通道配置/固件大小自动估算；填了原样保存。 */
-function setFlashTimeout(event: Event) {
-  const value = numberOrEmpty(event);
+function setFlashTimeout(value: number | "") {
   const options = { ...((props.action.options || {}) as Record<string, unknown>) };
   if (value === "") delete options.timeout_ms;
   else options.timeout_ms = value;
+  update({ options });
+}
+
+const bleTimeoutDefaults: Record<string, number> = {
+  scan_timeout_ms: 10000, connect_timeout_ms: 10000, negotiate_timeout_ms: 10000, status_timeout_ms: 45000,
+};
+
+function setBleTimeout(key: string, value: number | "") {
+  const options = { ...((props.action.options || {}) as Record<string, unknown>) };
+  if (value === "") delete options[key];
+  else options[key] = value;
   update({ options });
 }
 
@@ -303,6 +356,25 @@ function updateParam(key: string, value: unknown) {
   update({ params: { ...defaultExecuteParams(operation.value, effectiveProtocol.value), ...params.value, [key]: value } });
 }
 
+function updateNumberParam(key: string, value: number | "") {
+  updateParam(key, value === "" ? undefined : value);
+}
+
+function updateActionNumber(key: string, value: number | "") {
+  update({ [key]: value === "" ? undefined : value });
+}
+
+const numericExtraKeys = reactive(new Set<string>());
+
+function isNumericExtra(key: string): boolean {
+  return typeof params.value[key] === "number" || numericExtraKeys.has(key);
+}
+
+function setExtraNumberParam(key: string, value: number | "") {
+  if (value === "") numericExtraKeys.add(key);
+  updateNumberParam(key, value);
+}
+
 /** 光栅尺操作参数：留空即删除该键，运行时使用通讯项配置（中文参数键与后端 sad350.py 一致）。 */
 function setSad350Param(key: string, value: unknown) {
   const next: Record<string, unknown> = { ...(params.value || {}) };
@@ -331,15 +403,10 @@ function inputValue(event: Event): string {
   return (event.target as HTMLInputElement).value;
 }
 
-function numberOrEmpty(event: Event): unknown {
-  const text = inputValue(event);
-  return text === "" ? "" : Number(text);
-}
-
 /** 输入文本智能转型：纯十进制数字转 Number，其余保持字符串。 */
 function decimalOrText(text: string): unknown {
   const trimmed = text.trim();
-  return /^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : text;
+  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : text;
 }
 
 /** 「文本提数」的捕获组：纯数字按序号存，其余按名称；清空则删掉这个键（留空 = 第 1 个捕获组）。 */
@@ -356,18 +423,21 @@ function setExtractValueType(value: string) {
 /** 「文本提数」没匹配到时存的值：清空 = 没匹配到判失败（删掉这个键）；输入像数字就按数字存。 */
 function setExtractDefault(event: Event) {
   const text = inputValue(event);
+  update({ default: text.trim() === "" ? undefined : text });
+}
+
+function commitExtractDefault(event: Event) {
+  const text = inputValue(event);
   update({ default: text.trim() === "" ? undefined : decimalOrText(text) });
 }
 
 /** 人工确认/输入的可选超时 ms：清空 = 一直等（删掉这个键）。 */
-function setInteractionTimeout(event: Event) {
-  const value = numberOrEmpty(event);
+function setInteractionTimeout(value: number | "") {
   update({ timeout_ms: value === "" ? undefined : value });
 }
 
 /** 人工输入的可选范围边界：清空 = 不限制（删掉这个键）。 */
-function setInputBound(key: "min" | "max", event: Event) {
-  const value = numberOrEmpty(event);
+function setInputBound(key: "min" | "max", value: number | "") {
   update({ [key]: value === "" ? undefined : value });
 }
 
@@ -478,7 +548,7 @@ function openPicker(spec: CarveraParamSpec) {
     <label v-if="sendMode !== 'frame'" class="pilot-field">
       <span>{{ dataLabel }}</span>
       <span class="pilot-token-wrap">
-        <textarea rows="2" inputmode="decimal" :value="dataText" @input="setData" />
+        <textarea rows="2" inputmode="decimal" :value="dataText" @focus="onDataFocus" @blur="onDataBlur" @input="setData" />
         <VariablePicker v-if="sendMode !== 'json'" :protocol="protocol" :comm="comm" @pick="(token: string) => update({ data: tokenValue(dataText, token) })" />
       </span>
       <small class="pilot-field-hint">{{ dataHint }}</small>
@@ -500,8 +570,8 @@ function openPicker(spec: CarveraParamSpec) {
   <template v-if="action.type === 'receive'">
     <label class="pilot-field"><span>响应保存为</span><input :value="String(action.save_as ?? '')" @input="update({ save_as: inputValue($event) })"></label>
     <div class="pilot-field-grid">
-      <label class="pilot-field"><span>超时 ms</span><input type="number" min="1" :value="Number(action.timeout_ms || 1000)" @input="update({ timeout_ms: Number(inputValue($event)) })"></label>
-      <label class="pilot-field"><span>字节数</span><input type="number" min="1" :value="Number(action.size || 4096)" @input="update({ size: Number(inputValue($event)) })"></label>
+      <label class="pilot-field"><span>超时 ms</span><NumericInput integer placeholder="1000" :value="(action.timeout_ms as number | undefined)" @input="updateActionNumber('timeout_ms', $event)" /></label>
+      <label class="pilot-field"><span>字节数</span><NumericInput integer placeholder="4096" :value="(action.size as number | undefined)" @input="updateActionNumber('size', $event)" /></label>
     </div>
   </template>
 
@@ -535,13 +605,13 @@ function openPicker(spec: CarveraParamSpec) {
 
     <template v-if="protocol === 'modbus'">
       <label v-if="['read_holding_registers', 'read_input_registers', 'read_coils', 'read_discrete_inputs', 'write_register', 'write_coil'].includes(operation)" class="pilot-field">
-        <span>寄存器地址（十进制）</span><input type="number" step="any" :value="String(params.address ?? '')" @input="updateParam('address', numberOrEmpty($event))">
+        <span>寄存器地址（十进制）</span><NumericInput integer :value="(params.address as number | undefined)" @input="updateParam('address', $event === '' ? undefined : $event)" />
       </label>
       <label v-if="['read_holding_registers', 'read_input_registers', 'read_coils', 'read_discrete_inputs'].includes(operation)" class="pilot-field">
-        <span>读取数量</span><input type="number" step="any" :value="String(params.count ?? '')" @input="updateParam('count', numberOrEmpty($event))">
+        <span>读取数量</span><NumericInput integer :value="(params.count as number | undefined)" @input="updateParam('count', $event === '' ? undefined : $event)" />
       </label>
       <label v-if="operation === 'write_register'" class="pilot-field">
-        <span>写入值（十进制）</span><input type="number" step="any" :value="String(params.value ?? '')" @input="updateParam('value', numberOrEmpty($event))">
+        <span>写入值（十进制）</span><NumericInput :value="(params.value as number | string | undefined)" @input="updateParam('value', $event === '' ? undefined : $event)" />
       </label>
       <label v-if="operation === 'write_coil'" class="pilot-field">
         <span>线圈值</span>
@@ -555,15 +625,15 @@ function openPicker(spec: CarveraParamSpec) {
         </p>
         <label class="pilot-field">
           <span>稳定次数</span>
-          <input type="number" step="1" min="1" :value="String(params['稳定次数'] ?? '')" placeholder="留空用通讯配置（默认 3）" @input="setSad350Param('稳定次数', numberOrEmpty($event))">
+          <NumericInput integer :value="(params['稳定次数'] as number | undefined)" placeholder="留空用通讯配置（默认 3）" @input="setSad350Param('稳定次数', $event === '' ? undefined : $event)" />
         </label>
         <label class="pilot-field">
           <span>超时毫秒</span>
-          <input type="number" step="1" min="1" :value="String(params['超时毫秒'] ?? '')" placeholder="留空用通讯配置（默认 1500）" @input="setSad350Param('超时毫秒', numberOrEmpty($event))">
+          <NumericInput integer :value="(params['超时毫秒'] as number | undefined)" placeholder="留空用通讯配置（默认 1500）" @input="setSad350Param('超时毫秒', $event === '' ? undefined : $event)" />
         </label>
         <label class="pilot-field">
           <span>重试次数</span>
-          <input type="number" step="1" min="0" :value="String(params['重试次数'] ?? '')" placeholder="留空用通讯配置（默认 2）" @input="setSad350Param('重试次数', numberOrEmpty($event))">
+          <NumericInput integer :value="(params['重试次数'] as number | undefined)" placeholder="留空用通讯配置（默认 2）" @input="setSad350Param('重试次数', $event === '' ? undefined : $event)" />
         </label>
         <label v-if="sad350SingleRead" class="pilot-field">
           <span>数值格式</span>
@@ -592,19 +662,19 @@ function openPicker(spec: CarveraParamSpec) {
 
     <template v-if="protocol === 'jlink'">
       <label v-if="['read_memory', 'write_memory'].includes(operation)" class="pilot-field">
-        <span>内存地址（十进制）</span><input type="number" step="any" :value="String(params.address ?? '')" @input="updateParam('address', numberOrEmpty($event))">
+        <span>内存地址（十进制）</span><NumericInput integer :value="(params.address as number | undefined)" @input="updateParam('address', $event === '' ? undefined : $event)" />
       </label>
       <label v-if="operation === 'read_memory'" class="pilot-field">
-        <span>读取字节数</span><input type="number" step="any" :value="String(params.size ?? '')" @input="updateParam('size', numberOrEmpty($event))">
+        <span>读取字节数</span><NumericInput integer :value="(params.size as number | undefined)" @input="updateParam('size', $event === '' ? undefined : $event)" />
       </label>
       <label v-if="operation === 'write_memory'" class="pilot-field">
         <span>写入字节（十进制）</span><DecimalListInput :value="params.data" @change="(value) => updateParam('data', value)" />
       </label>
       <label v-if="['read_register', 'write_register'].includes(operation)" class="pilot-field">
-        <span>寄存器编号（十进制）</span><input type="number" step="any" :value="String(params.register ?? '')" @input="updateParam('register', numberOrEmpty($event))">
+        <span>寄存器编号（十进制）</span><NumericInput integer :value="(params.register as number | undefined)" @input="updateParam('register', $event === '' ? undefined : $event)" />
       </label>
       <label v-if="operation === 'write_register'" class="pilot-field">
-        <span>写入值（十进制）</span><input type="number" step="any" :value="String(params.value ?? '')" @input="updateParam('value', numberOrEmpty($event))">
+        <span>写入值（十进制）</span><NumericInput :value="(params.value as number | string | undefined)" @input="updateParam('value', $event === '' ? undefined : $event)" />
       </label>
     </template>
 
@@ -612,7 +682,7 @@ function openPicker(spec: CarveraParamSpec) {
       <template v-for="spec in carveraParamSpecs[operation] || []" :key="spec.key">
         <label v-if="spec.number" class="pilot-field">
           <span>{{ spec.label }}<b v-if="spec.required" class="req-star"> *</b></span>
-          <input type="number" step="any" :value="String(params[spec.key] ?? '')" @input="updateParam(spec.key, numberOrEmpty($event))">
+          <NumericInput :value="(params[spec.key] as number | undefined)" @input="updateNumberParam(spec.key, $event)" />
         </label>
         <label v-else-if="spec.bool" class="pilot-field">
           <span>{{ spec.label }}</span>
@@ -648,7 +718,7 @@ function openPicker(spec: CarveraParamSpec) {
         <select v-else-if="typeof params[key] === 'boolean'" :value="params[key] ? '1' : '0'" @change="updateParam(key, inputValue($event) === '1')">
           <option value="1">是</option><option value="0">否</option>
         </select>
-        <input v-else-if="typeof params[key] === 'number'" type="number" step="any" :value="String(params[key])" @input="updateParam(key, numberOrEmpty($event))">
+        <NumericInput v-else-if="isNumericExtra(key)" :value="(params[key] as number | undefined)" @input="setExtraNumberParam(key, $event)" />
         <input v-else :value="String(params[key] ?? '')" @input="updateParam(key, inputValue($event))">
       </label>
       <label v-if="operation === 'list_files'" class="pilot-field">
@@ -684,7 +754,7 @@ function openPicker(spec: CarveraParamSpec) {
     <label class="pilot-field">
       <span>数值 / 文本 / JSON数组（如 [0,50,100]）/ ${变量}</span>
       <span class="pilot-token-wrap">
-        <input :value="Array.isArray(action.value) ? JSON.stringify(action.value) : String(action.value ?? '')" @input="setVarValue">
+        <input :value="action.value !== null && typeof action.value === 'object' ? JSON.stringify(action.value) : String(action.value ?? '')" @input="setVarValue" @change="commitVarValue">
         <VariablePicker :protocol="protocol" :comm="comm" @pick="(token: string) => update({ value: token })" />
       </span>
       <small class="pilot-field-hint">配位置序列时直接写 [0,50,100] 数组；foreach 循环里引用其中的第 i 个用 ${变量名.i}（如 ${pos_list.1}）。</small>
@@ -709,9 +779,11 @@ function openPicker(spec: CarveraParamSpec) {
     <label class="pilot-field">
       <span>遍历的点位列表（逗号分隔位置，或 ${数组变量}）</span>
       <input
-        :value="Array.isArray(action.items) ? action.items.join(', ') : String(action.items ?? '')"
+        :value="foreachDraft"
         placeholder="0, 50, 100, 150 或 ${pos_list}"
+        @focus="onForeachItemsFocus"
         @input="setForeachItems"
+        @blur="commitForeachItems"
       >
       <small class="pilot-field-hint">循环体内用 ${循环变量名}（如 ${pos}）取当前位置值；循环变量改这里不影响点位内容。</small>
     </label>
@@ -745,8 +817,13 @@ function openPicker(spec: CarveraParamSpec) {
           </label>
         </span>
       </div>
-      <label class="pilot-field"><span>默认点动步距 mm（0.01~50）</span><input type="number" step="any" :value="String(action.step ?? 1)" @input="update({ step: numberOrEmpty($event) })"></label>
-      <label class="pilot-field"><span>默认点动进给 mm/min</span><input type="number" :value="String(action.feed ?? 600)" @input="update({ feed: numberOrEmpty($event) })"></label>
+      <label class="pilot-field"><span>默认点动步距 mm（0.01~50）</span><NumericInput :value="(action.step as number | undefined)" placeholder="1" @input="updateActionNumber('step', $event)" /></label>
+      <label class="pilot-field"><span>默认点动进给 mm/min</span><NumericInput :value="(action.feed as number | undefined)" placeholder="600" @input="updateActionNumber('feed', $event)" /></label>
+      <label class="pilot-field">
+        <span>光栅尺通讯项（可选）</span>
+        <input :value="String(action.grating_comm ?? '')" placeholder="如 sad350；填写后弹窗显示光栅读数与清零按钮" @input="update({ grating_comm: inputValue($event) || undefined })">
+        <small class="pilot-field-hint">留空不显示光栅区；光栅固定接读数器 X 通道时填 sad350。</small>
+      </label>
     </div>
   </template>
 
@@ -823,7 +900,7 @@ function openPicker(spec: CarveraParamSpec) {
     </div>
     <label class="pilot-field">
       <span>没匹配到时存（可选）</span>
-      <input :value="String(action.default ?? '')" placeholder="不填 = 没匹配到判失败" @input="setExtractDefault($event)">
+      <input :value="String(action.default ?? '')" placeholder="不填 = 没匹配到判失败" @input="setExtractDefault($event)" @change="commitExtractDefault($event)">
       <small class="pilot-field-hint">提数失败会中断后面的动作；想看那一刻设备回了什么，在本动作前面加一个「打印变量」。</small>
     </label>
   </template>
@@ -832,7 +909,7 @@ function openPicker(spec: CarveraParamSpec) {
 
   <label v-if="action.type === 'sleep'" class="pilot-field">
     <span>延时 ms</span>
-    <input type="number" min="0" :value="Number(action.duration_ms || 0)" @input="update({ duration_ms: Number(inputValue($event)) })">
+    <NumericInput placeholder="500" :value="(action.duration_ms as number | undefined)" @input="updateActionNumber('duration_ms', $event)" />
   </label>
 
   <template v-if="action.type === 'confirm'">
@@ -850,7 +927,7 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
     <label class="pilot-field">
       <span>超时 ms（可选）</span>
-      <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
+      <NumericInput integer :value="(action.timeout_ms as number | undefined)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)" />
       <small class="pilot-field-hint">配置后员工超时未确认，本测试项按失败处理；等待时间不计入测试项自身的超时限制。</small>
     </label>
   </template>
@@ -892,11 +969,11 @@ function openPicker(spec: CarveraParamSpec) {
     <div class="pilot-field-grid">
       <label class="pilot-field">
         <span>最小值（可选）</span>
-        <input type="number" step="any" :value="action.min == null ? '' : Number(action.min)" placeholder="不限制" @input="setInputBound('min', $event)">
+        <NumericInput :value="(action.min as number | undefined)" placeholder="不限制" @input="setInputBound('min', $event)" />
       </label>
       <label class="pilot-field">
         <span>最大值（可选）</span>
-        <input type="number" step="any" :value="action.max == null ? '' : Number(action.max)" placeholder="不限制" @input="setInputBound('max', $event)">
+        <NumericInput :value="(action.max as number | undefined)" placeholder="不限制" @input="setInputBound('max', $event)" />
         <small class="pilot-field-hint">填了范围时，超出范围的输入不允许提交，需修改后重填。</small>
       </label>
     </div>
@@ -910,7 +987,7 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
     <label class="pilot-field">
       <span>超时 ms（可选）</span>
-      <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
+      <NumericInput integer :value="(action.timeout_ms as number | undefined)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)" />
       <small class="pilot-field-hint">配置后员工超时未输入，本测试项按失败处理。</small>
     </label>
     <label class="pilot-checkbox">
@@ -948,7 +1025,7 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
     <label class="pilot-field">
       <span>超时 ms（可选）</span>
-      <input type="number" min="1" :value="action.timeout_ms == null ? '' : Number(action.timeout_ms)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)">
+      <NumericInput integer :value="(action.timeout_ms as number | undefined)" placeholder="留空 = 一直等" @input="setInteractionTimeout($event)" />
       <small class="pilot-field-hint">配置后员工超时未确认，本测试项按失败处理；等待时间不计入测试项自身的超时限制。</small>
     </label>
   </template>
@@ -1004,7 +1081,7 @@ function openPicker(spec: CarveraParamSpec) {
     <div v-if="!simple || flashOptionsCustomized" class="pilot-field-grid">
       <label class="pilot-field">
         <span>烧录超时 ms（留空自动）</span>
-        <input type="number" min="1" :value="(action.options as Record<string, unknown>)?.timeout_ms == null ? '' : Number((action.options as Record<string, unknown>).timeout_ms)" placeholder="留空 = 按固件大小自动估算" @input="setFlashTimeout($event)">
+        <NumericInput integer :value="((action.options as Record<string, unknown>)?.timeout_ms as number | undefined)" placeholder="留空 = 按固件大小自动估算" @input="setFlashTimeout($event)" />
       </label>
       <label v-for="key in ['erase', 'verify', 'reset']" :key="key" class="pilot-field">
         <span>{{ { erase: '烧录前擦除', verify: '烧录后校验', reset: '烧录后复位' }[key] }}</span>
@@ -1071,12 +1148,12 @@ function openPicker(spec: CarveraParamSpec) {
         ['status_timeout_ms', '等待连上 WiFi ms'],
       ]" :key="stage[0]" class="pilot-field">
         <span>{{ stage[1] }}</span>
-        <input
-          type="number"
-          min="1000"
-          :value="Number(((action.options || {}) as Record<string, unknown>)[stage[0]] ?? ({ scan_timeout_ms: 10000, connect_timeout_ms: 10000, negotiate_timeout_ms: 10000, status_timeout_ms: 45000 } as Record<string, number>)[stage[0] as string])"
-          @input="update({ options: { ...((action.options || {}) as Record<string, unknown>), [stage[0]]: Number(inputValue($event)) } })"
-        >
+        <NumericInput
+          integer
+          :value="(((action.options || {}) as Record<string, unknown>)[stage[0]] as number | undefined)"
+          :placeholder="String(bleTimeoutDefaults[stage[0]])"
+          @input="setBleTimeout(stage[0], $event)"
+        />
       </label>
     </div>
     <small class="pilot-field-hint">总耗时受测试项超时限制：各阶段超时之和超过测试项时限时，按测试项时限提前判失败。</small>

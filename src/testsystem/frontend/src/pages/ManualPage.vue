@@ -155,7 +155,8 @@ async function jogOnce(axis: string, sign: 1 | -1) {
   if (jogBusy.value) return;
   jogBusy.value = key;
   try {
-    await execute("jog", { axis, distance: Number((jogStep.value * sign).toFixed(3)) }, { quiet: true, label: `点动 ${key} ${jogStep.value} mm` });
+    const unit = axis === "A" ? "°" : "mm";
+    await execute("jog", { axis, distance: Number((jogStep.value * sign).toFixed(3)) }, { quiet: true, label: `点动 ${key} ${jogStep.value} ${unit}` });
   } finally {
     if (jogBusy.value === key) jogBusy.value = null;
   }
@@ -400,8 +401,11 @@ function paramsOf(op: string): Record<string, any> {
 function onParamInput(op: string, spec: CarveraParamSpec, event: Event) {
   const target = event.target as HTMLInputElement;
   let value: any = target.value;
-  if (spec.number) value = value === "" ? "" : Number(value);
   if (spec.bool) value = value === "true";
+  paramsOf(op)[spec.key] = value;
+}
+
+function onParamValueUpdate(op: string, spec: CarveraParamSpec, value: string | number) {
   paramsOf(op)[spec.key] = value;
 }
 
@@ -429,12 +433,17 @@ function collectParams(op: string): Record<string, any> {
   (carveraParamSpecs[op] || []).forEach((spec) => {
     if (!specVisible(op, spec)) return;
     let value = source[spec.key];
-    if (value === undefined || value === "") {
+    if (value === undefined || value === null || value === "" || (typeof value === "string" && !value.trim())) {
       if (spec.bool) value = Boolean(spec.boolDefault);
       else if (spec.options) value = spec.options[0].value;
       else return;
     }
-    if (spec.number && value !== "") value = Number(value);
+    if (spec.number) {
+      value = Number(value);
+      if (!Number.isFinite(value)) {
+        throw new Error(`参数「${spec.label.replace(/（[^（）]*）/g, "").trim()}」必须是有效数字`);
+      }
+    }
     params[spec.key] = value;
   });
   return params;
@@ -448,7 +457,7 @@ function missingRequiredLabels(op: string, params: Record<string, any>): string[
     const needed = Boolean(spec.required) || Boolean(spec.requiredWhen && params[spec.requiredWhen]);
     if (!needed) continue;
     const v = params[spec.key];
-    if (v === undefined || v === null || v === "" || (typeof v === "number" && Number.isNaN(v))) {
+    if (v === undefined || v === null || v === "" || (spec.number && (typeof v !== "number" || !Number.isFinite(v)))) {
       labels.push(spec.label.replace(/（[^（）]*）/g, "").trim());
     }
   }
@@ -463,7 +472,15 @@ async function execute(op: string, params?: Record<string, any>, opts: { quiet?:
     return false;
   }
   const label = opts.label || carveraOperations[op] || op;
-  const finalParams = params ?? collectParams(op);
+  let finalParams: Record<string, any>;
+  try {
+    finalParams = params ?? collectParams(op);
+  } catch (error) {
+    const text = (error as Error).message;
+    latestResult.value = { label, text, kind: "error" };
+    toast(`${label}：${text}`, "error");
+    return false;
+  }
   const missing = missingRequiredLabels(op, finalParams);
   if (missing.length) {
     const text = `请填写必填参数：${missing.join("、")}`;
@@ -890,7 +907,7 @@ onUnmounted(() => {
           </section>
 
           <section class="mk-panel" aria-label="点动">
-            <div class="mk-ph"><span class="eb">JOG</span>点动<span class="sp" /><span class="mk-ph-hint">{{ softLimitsEnabled ? "软限位开" : "软限位关" }} · 步距 mm</span></div>
+            <div class="mk-ph"><span class="eb">JOG</span>点动<span class="sp" /><span class="mk-ph-hint">{{ softLimitsEnabled ? "软限位开" : "软限位关" }} · XYZ 步距 mm</span></div>
             <div class="mk-seg grow" role="group" aria-label="步距">
                 <button v-for="s in STEP_OPTIONS" :key="s" type="button" :class="{ on: !jogCont && jogStep === s }" @click="jogCont = false; jogStep = s">{{ s }}</button>
                 <button type="button" :class="{ on: jogCont }" title="按住持续移动（按进给速度分段走，松开即停，单次最多 30 mm）" @click="jogCont = !jogCont">连续</button>
@@ -916,15 +933,18 @@ onUnmounted(() => {
                   <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'Z-' }" :disabled="!connected" title="Z− · 下刀" @pointerdown="jogDown('Z', -1, $event)" @pointerup="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('Z', -1)"><b>Z−</b><small>下刀</small></button>
                 </div>
               </div>
-              <div class="mk-arow">
-                <span class="mk-range" style="flex: 1"><b>F <span>{{ jogFeed }}</span></b>
-                  <input v-model.number="jogFeed" type="range" min="100" max="3000" step="50" aria-label="连续点动进给 mm/min">
+              <div class="mk-arow mk-feed-row">
+                <span class="mk-range" style="flex: 1"><b>进给速度 F <span>{{ jogFeed }}</span></b>
+                  <input v-model.number="jogFeed" type="range" min="100" max="3000" step="50" aria-label="连续点动进给速度 mm/min">
                   <span>mm/min</span>
                 </span>
-                <span class="mk-ajog">
-                  <button type="button" :class="{ hold: jogBusy === 'A-' }" :disabled="!connected" title="A−" @click="jogOnce('A', -1)">−</button>
-                  <button type="button" :class="{ hold: jogBusy === 'A+' }" :disabled="!connected" title="A+" @click="jogOnce('A', 1)">＋</button>
-                </span>
+              </div>
+              <div class="mk-ajog-card" role="group" aria-label="A 轴旋转点动">
+                <div class="mk-ajog-head"><strong>A 轴旋转点动</strong><span>步距 {{ jogStep }}° · 单位：度</span></div>
+                <div class="mk-ajog">
+                  <button type="button" :class="{ hold: jogBusy === 'A-' }" :disabled="!connected" aria-label="A 轴负向旋转（A−）" title="A 轴负向旋转（单位：度，步距取上方档位）" @click="jogOnce('A', -1)"><b>A−</b><small>反转</small></button>
+                  <button type="button" :class="{ hold: jogBusy === 'A+' }" :disabled="!connected" aria-label="A 轴正向旋转（A+）" title="A 轴正向旋转（单位：度，步距取上方档位）" @click="jogOnce('A', 1)"><b>A＋</b><small>正转</small></button>
+                </div>
               </div>
               <div class="mk-orig">
                 <button type="button" class="btn btn-secondary btn-small" :disabled="!connected" @click="execute('goto', { target: 'clearance' })">回间隙位<small>G53</small></button>
@@ -1124,7 +1144,7 @@ onUnmounted(() => {
                     <button type="button" class="btn btn-primary op-play-go" :disabled="!connected || !String(paramsOf('play').path || '').trim() || sessionBusy" @click="execute('play')">执行所选文件</button>
                     <details class="op-adv">
                       <summary>从工作站选本地 G 代码上传后执行</summary>
-                      <OpParamFields :op="'play'" :specs="specsOf('play').filter((s) => s.key === 'local_path')" :values="paramsOf('play')" :disabled="!connected" @input="(s, e) => onParamInput('play', s, e)" @update-value="(s, v) => { paramsOf('play')[s.key] = v; }" @pick="(s) => openPicker('play', s)" />
+                      <OpParamFields :op="'play'" :specs="specsOf('play').filter((s) => s.key === 'local_path')" :values="paramsOf('play')" :disabled="!connected" @input="(s, e) => onParamInput('play', s, e)" @update-value="(s, v) => onParamValueUpdate('play', s, v)" @pick="(s) => openPicker('play', s)" />
                     </details>
                   </div>
                   <div v-else-if="section.kind === 'toggle'" class="op-toggle-list">
@@ -1132,7 +1152,7 @@ onUnmounted(() => {
                       <button type="button" class="op-toggle-btn" :disabled="!connected" :title="`${toggleByOn[op].label} ${toggleByOn[op].hint || ''}`" @click="runToggle(toggleByOn[op])">
                         <span>{{ toggleByOn[op].label }}</span><small v-if="toggleByOn[op].hint">{{ toggleByOn[op].hint }}</small><i class="sw" />
                       </button>
-                      <OpParamFields v-if="basicSpecs(op).length" :op="op" :specs="basicSpecs(op)" :values="paramsOf(op)" :disabled="!connected" @input="(s, e) => onParamInput(op, s, e)" @update-value="(s, v) => { paramsOf(op)[s.key] = v; }" @pick="(s) => openPicker(op, s)" />
+                      <OpParamFields v-if="basicSpecs(op).length" :op="op" :specs="basicSpecs(op)" :values="paramsOf(op)" :disabled="!connected" @input="(s, e) => onParamInput(op, s, e)" @update-value="(s, v) => onParamValueUpdate(op, s, v)" @pick="(s) => openPicker(op, s)" />
                     </div>
                   </div>
                   <div v-else-if="section.kind === 'button'" class="op-btn-grid">
@@ -1150,10 +1170,10 @@ onUnmounted(() => {
                           <button v-for="t in TOOL_PRESETS" :key="t.value" type="button" :disabled="!connected || sessionBusy" :title="`换刀到 ${t.label}`" @click="quickChangeTool(t.value)">{{ t.label }}</button>
                         </div>
                       </div>
-                      <OpParamFields v-if="basicSpecs(op).length" :op="op" :specs="basicSpecs(op)" :values="paramsOf(op)" :disabled="!connected" :picker-active="activeTab === group.title || !!filter.trim()" @input="(s, e) => onParamInput(op, s, e)" @update-value="(s, v) => { paramsOf(op)[s.key] = v; }" @pick="(s) => openPicker(op, s)" />
+                      <OpParamFields v-if="basicSpecs(op).length" :op="op" :specs="basicSpecs(op)" :values="paramsOf(op)" :disabled="!connected" :picker-active="activeTab === group.title || !!filter.trim()" @input="(s, e) => onParamInput(op, s, e)" @update-value="(s, v) => onParamValueUpdate(op, s, v)" @pick="(s) => openPicker(op, s)" />
                       <details v-if="advancedSpecs(op).length" class="op-adv">
                         <summary>高级参数（{{ advancedSpecs(op).length }}）</summary>
-                        <OpParamFields :op="op" :specs="advancedSpecs(op)" :values="paramsOf(op)" :disabled="!connected" @input="(s, e) => onParamInput(op, s, e)" @update-value="(s, v) => { paramsOf(op)[s.key] = v; }" @pick="(s) => openPicker(op, s)" />
+                        <OpParamFields :op="op" :specs="advancedSpecs(op)" :values="paramsOf(op)" :disabled="!connected" @input="(s, e) => onParamInput(op, s, e)" @update-value="(s, v) => onParamValueUpdate(op, s, v)" @pick="(s) => openPicker(op, s)" />
                       </details>
                     </div>
                   </div>
@@ -1279,13 +1299,20 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-zbar { position: relative; margin: 4px auto; width: 8px; border-radius: 4px; background: var(--surface-3); border: 1px solid var(--border); }
 .mk-zbar i { position: absolute; left: 50%; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; background: #35d6ff; box-shadow: 0 0 0 3px rgba(53, 214, 255, .22); transition: top .25s; }
 .mk-arow { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.mk-feed-row { padding: 6px 8px; border-radius: 7px; background: var(--surface-2); border: 1px solid var(--border); }
 .mk-range { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); min-width: 0; }
 .mk-range input { flex: 1; min-width: 0; accent-color: var(--primary); }
 .mk-range b { font: 600 12px var(--mono); color: var(--text); white-space: nowrap; }
-.mk-ajog { display: inline-flex; gap: 4px; }
-.mk-ajog button { width: 28px; height: 24px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text-2); font-size: 13px; line-height: 1; }
-.mk-ajog button:hover:not(:disabled) { border-color: var(--primary-border); background: var(--primary-soft); color: var(--primary-strong); }
-.mk-ajog button.hold { border-color: var(--primary); background: var(--primary-soft); }
+.mk-ajog-card { margin-top: 8px; padding: 8px; border-radius: 8px; border: 1px solid rgba(53, 214, 255, .38); border-bottom: 3px solid rgba(53, 214, 255, .72); background: linear-gradient(180deg, rgba(53, 214, 255, .09), rgba(53, 214, 255, .17)); }
+.mk-ajog-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; color: #8be8ff; font-size: 11.5px; }
+.mk-ajog-head strong { font-size: 12.5px; color: #b9f1ff; }
+.mk-ajog-head span { font-size: 10.5px; color: var(--text-2); }
+.mk-ajog { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.mk-ajog button { height: 34px; border: 1px solid rgba(53, 214, 255, .45); border-radius: 6px; background: rgba(18, 45, 56, .92); color: #d8f8ff; display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; }
+.mk-ajog button b { font: 700 14px/1 var(--mono); }
+.mk-ajog button small { font-size: 11px; color: #8be8ff; }
+.mk-ajog button:hover:not(:disabled) { border-color: #53dcff; background: rgba(29, 78, 94, .95); color: #fff; }
+.mk-ajog button.hold { border-color: #53dcff; background: rgba(53, 214, 255, .28); }
 .mk-ajog button:disabled { opacity: .45; cursor: not-allowed; }
 .mk-orig { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin-top: 6px; }
 .mk-orig .btn { height: 28px; gap: 4px; padding: 0 5px; font-size: 11.5px; }

@@ -264,6 +264,8 @@ export interface RunInteraction {
   axes?: string[];
   step?: number;
   feed?: number;
+  /** manual_jog 配置了光栅尺通讯项（如 sad350）时，弹窗显示光栅 X 通道读数与清零按钮 */
+  grating_comm?: string;
   /** 可选详细说明：弹窗里默认折叠在「查看详细说明」下，员工点开才看 */
   detail?: string;
   item_path: string;

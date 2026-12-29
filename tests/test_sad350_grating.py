@@ -251,7 +251,9 @@ def test_link_retries_after_bad_crc_then_succeeds(fake_serial) -> None:
     link = make_link(responder, retries=1)
     assert link.run("读取X轴坐标") == 1234
     assert state["count"] == 2
-    assert len(_FakeSerial.instances) >= 2  # CRC 错后关闭并重开串口
+    # CRC 错/超时不关闭重开 USB-RS485（避免重开 DTR 抖动断联），清缓冲原串口重试即可
+    assert len(_FakeSerial.instances) == 1
+    assert link.is_open() is True
     link.close()
 
 

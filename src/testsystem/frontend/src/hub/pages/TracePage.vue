@@ -3,7 +3,7 @@
  * SN 追溯：一颗 SN 的扫码、测试、烧录、老化、维修、调试全过程。
  * 左边是按时间倒序的时间线，右边是各类明细；云端不选站点时每个站点各出一块。
  */
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "../../lib/api";
 import { mesStatusText } from "../../lib/format";
@@ -44,23 +44,31 @@ function remember(value: string) {
   }
 }
 
+let searchSeq = 0;
+let disposed = false;
+onUnmounted(() => { disposed = true; });
+
 async function search(number = sn.value) {
   const target = number.trim();
   if (!target) return;
+  const seq = ++searchSeq;
   sn.value = target;
   searching.value = true;
   error.value = "";
   tab.value = "tests";
   try {
-    result.value = await api<Trace>(`/api/hub/sn/${encodeURIComponent(target)}${buildQuery({ site: siteParam() })}`);
+    const data = await api<Trace>(`/api/hub/sn/${encodeURIComponent(target)}${buildQuery({ site: siteParam() })}`);
+    if (disposed || seq !== searchSeq || route.path !== "/trace") return;
+    result.value = data;
     searchedAt.value = Date.now();
     remember(target);
-    void router.replace({ query: { ...route.query, sn: target } });
+    void router.replace({ path: route.path, query: { ...route.query, sn: target } });
   } catch (failure) {
+    if (disposed || seq !== searchSeq || route.path !== "/trace") return;
     result.value = null;
     error.value = (failure as Error).message || "查询失败";
   } finally {
-    searching.value = false;
+    if (!disposed && seq === searchSeq) searching.value = false;
   }
 }
 

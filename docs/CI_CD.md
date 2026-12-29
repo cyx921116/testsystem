@@ -47,24 +47,71 @@
 
 单人维护时直接在 main 上改也没问题；多人协作或大改动建议走 `test` / 功能分支 + 合并。
 
-### 3.2 版本号改哪里（两处由 CI 校验 + 一段文档 + tag）
+### 3.2 版本号规则与本地打包自动升号方案
 
-版本号遵循"主.次.修订"（如 `0.12.1`）：**修 bug 或小改进加修订号，新功能加次版本号，不兼容的接口/流程格式变化加主版本号**。
+版本号统一用 **三段式 `X.Y.Z`（大版本.次版本.修订号）**，与口语对应关系如下：
+
+| 段位 | 口语称呼 | 什么时候加 | 加号后形态（以当前 `0.17.2` 为例） | 命令参数 |
+| --- | --- | --- | --- | --- |
+| 第一位 `X` | **大版本号** | **大版本迭代**：架构/协议大改、不兼容的流程格式或接口变化、产线大批量切换；`1.0.0` 表示正式稳定大版本 | `0.17.2 → 1.0.0`（`Y`、`Z` 归零） | `--bump major` |
+| 第二位 `Y` | **次版本号（小版本迭代号）** | **小版本迭代**：新功能、新测试能力、较大的流程改进（向后兼容） | `0.17.2 → 0.18.0`（`Z` 归零） | `--bump minor` |
+| 第三位 `Z` | **修订号（补丁/构建号）** | **修 bug、小调整、以及每次本地打包出包**（默认每次本地打包自动加 `1`） | `0.17.2 → 0.17.3` | 默认自动，或显式 `--bump patch` |
+
+`0.x.y` 阶段约定沿用现有版本线（`0.17.x` 继续往上迭代），首次正式定版可升 `1.0.0`；后续正式产线版本同样按上表 X/Y/Z 递进。
+
+#### 本地打包每次自动升号（已落地在 `packaging/build.py`）
+
+| 场景 | 命令（在仓库根目录执行） | 版本号行为 |
+| --- | --- | --- |
+| **本地日常打包（默认）** | `uv run --extra hardware --with pyinstaller python packaging/build.py` | **自动升第三位 Z**（如 `0.17.2 → 0.17.3`） |
+| **小版本迭代打包** | `... python packaging/build.py --bump minor` | 升第二位 Y，Z 归零（如 `0.17.3 → 0.18.0`） |
+| **大版本迭代打包** | `... python packaging/build.py --bump major` | 升第一位 X，Y、Z 归零（如 `0.17.3 → 1.0.0`） |
+| **重打同版本（不升号）** | `... python packaging/build.py --no-bump` | 保持当前版本号不变 |
+| **CI / GitHub tag 自动打包** | CI 工作流里的 `packaging/build.py` | 自动识别 `GITHUB_ACTIONS=true`，**默认不升号**，保证包版本严格等于 tag |
+
+防呆与一致性细节（脚本已内置）：
+
+1. **升号发生在 PyInstaller 打包之前**：改完版本号再编译，保证 **exe 程序内显示的版本、自检 `--check` 版本与 zip 压缩包文件名完全一致**（不会出现包名新版本、程序里还是旧版本）。
+2. **多处同步写入**：自动写入 `src/testsystem/version.py`（`APP_VERSION`）和 `pyproject.toml`（`version`）这两处 CI 必查项，并同步 `uv.lock` 里本项目 `name = "testsystem"` 的 `version` 字段，避免后续 `uv run` 再改 `uv.lock` 造成额外脏改动。写完后立即重读校验两处一致，不一致直接报错中止。
+3. **绝不静默覆盖旧本地包**：本地升号时会检查 `dist/` 下是否已存在 `testsystem-<目标版本>-<平台>.zip` / `.tar.gz`，若已存在就继续往上加 `Z`，直到不重名。因此即使本地版本文件被 `git checkout` 还原了，下一次本地打包也不会覆盖已有的旧 zip。
+4. **本地打包后的 git 处理**：自动升号会改动 3 个版本文件（`version.py`、`pyproject.toml`、`uv.lock`）：
+   - 若这次本地包对应一个要保留的节点 → 建议一起提交（如 `git commit -m "chore(build): 本地包版本 0.17.3"`）；
+   - 若只是临时验证出包、不想保留版本号改动 → 可以 `git checkout -- src/testsystem/version.py pyproject.toml uv.lock` 还原，下一次打包脚本仍会靠 `dist/` 同名包检测自动往上加号，不会撞包名。
+
+`version.py` 与 `pyproject.toml` 这两处改齐是 CI 硬性检查项（不一致直接红）；CHANGELOG 与 tag 名是人工约定，CI 不校验。`build.py` 构建前也会核对版本一致。
 
 | 位置 | 内容 |
 | --- | --- |
-| `src/testsystem/version.py` | `APP_VERSION = "0.12.0"`（健康检查、自检、日志显示的版本） |
-| `pyproject.toml` | `version = "0.12.0"`（包元数据） |
-| `docs/CHANGELOG.md` | 顶部「未发布」一节改成正式版本号和日期：新增 / 变化 / 修复 / 升级注意（改了接口或流程格式必须写） |
-| tag | `v0.12.1`（打 tag 触发发版，见下一节） |
+| `src/testsystem/version.py` | `APP_VERSION`（健康检查、自检、日志显示的版本，程序内唯一真源） |
+| `pyproject.toml` | `version`（包元数据，CI 与 `build.py` 强制与 `version.py` 一致） |
+| `uv.lock` | 本项目 `testsystem` 条目的 `version`（`build.py` 自动同步） |
+| `docs/CHANGELOG.md` | **正式 tag 发版时必须**：把顶部「未发布」一节改成正式版本号和日期（日常本地 Z 自动升号不要求逐次写 CHANGELOG） |
+| tag | `vX.Y.Z`（正式发版打 tag 触发双平台 Release 包，见下一节） |
 
-`version.py` 与 `pyproject.toml` 这两处改齐才算改完——CI 里有一个专门的小步骤在管这两个文件，不一致直接红；CHANGELOG 与 tag 名是人工约定，CI 不校验。`build.py` 构建前也会核对两处版本号，不一致直接报错。
+### 3.3 本地验证包与正式发版步骤（照抄即可）
 
-### 3.3 发版步骤（照抄即可）
+**本地临时验证包**：直接用上面 3.2 的本地打包命令即可（每次自动升 `Z` 出独立 zip，包内同样不含任何数据库/现网数据/仿真文件）。
+
+**正式发版（打 tag 出 GitHub Release 双平台包）**：正式发版的版本号应是有计划的大/小版本，不靠本地默认的自动加 `Z` 连续刷号：
 
 ```bash
 # 1. 确认 main 是绿的（最近一次 push 的 CI 全部绿勾）
-# 2. 改版本号两处（version.py + pyproject.toml）+ 把 CHANGELOG「未发布」一节改成正式版本号和日期
+# 2. 手动把版本号调到计划正式版本（如 0.18.0 或 1.0.0），或用本地 build.py --bump minor/major --skip-build 辅助升号后核对
+#    同时把 docs/CHANGELOG.md「未发布」一节改成正式版本号和日期（整理本次迭代的新增/变化/修复/升级注意）
+# 3. 提交版本改动（本地打包加过号就确认 version.py 与 pyproject.toml 与目标 tag 版本完全一致）
+git add -A -- . ':(exclude).awb' ':(exclude).zcode'
+git commit -m "chore(release): v0.18.0"
+git push origin main
+#    （可选先 push 一次等 CI 绿再发 tag；也可在同一提交上直接打 tag，tag 的 CI 会先跑前端和双平台全量测试，过了才打包发布）
+# 4. 打 tag 并推送（tag 名 vX.Y.Z 必须与 version.py 的版本一致；CI 打包默认不自动升号，包名严格等于 tag）
+git tag v0.18.0
+git push origin v0.18.0
+# 5. 打开 GitHub → Actions，等 package + release 两个 job 变绿（tag 包同样先过全量 pytest 再打包）
+# 6. GitHub → Releases 页面：新 Release 下挂着 Windows zip 和 Linux tar.gz 两个包。
+#    包里只有程序（外加工站预置配置 station-config/ 和启动脚本），不带任何数据、数据库与现网配置：
+#    产线数据以主数据服务端为准，终端装好接入后自动同步。
+#    打包脚本的最后一道闸会检查产物里没有 data/、*.db、现网 *.conf，CI 出的包同样经过这道闸。
+```
 # 3. 提交
 git add -A -- . ':(exclude).awb' ':(exclude).zcode'
 git commit -m "chore(release): v0.12.1"

@@ -15,6 +15,7 @@ import { actionLabels, nodeLabels } from "./types";
 import type { Action, FlowNode, NodeType } from "./types";
 import { clone, createAction, duplicateFlowNode, insertActionAt, insertNode, insertNodeCopy, moveStep, prepareNodeForInsert, removeAction, removeStep, updateNode } from "./model";
 import ActionFields from "./ActionFields.vue";
+import NumericInput from "../components/NumericInput.vue";
 import CommItemPicker from "./CommItemPicker.vue";
 import DiagnosticParamsPicker from "./DiagnosticParamsPicker.vue";
 import TypeAdder from "./TypeAdder.vue";
@@ -372,8 +373,8 @@ function diagSummary(step: any): string {
                 <option v-for="protocol in protocolOptions" :key="protocol" :value="protocol">{{ protocolLabels[protocol] }}</option>
               </select>
             </div>
-            <div class="field"><label>超时 ms</label><input type="number" :value="step.timeout_ms" @input="updateStepField(si, 'timeout_ms', Number(inputValue($event)))"></div>
-            <div class="field"><label>失败重试</label><input type="number" min="0" max="10" :value="step.retries" @input="updateStepField(si, 'retries', Number(inputValue($event)))"></div>
+            <div class="field"><label>超时 ms</label><NumericInput integer placeholder="5000" :value="step.timeout_ms" @input="updateStepField(si, 'timeout_ms', $event === '' ? undefined : $event)" /></div>
+            <div class="field"><label>失败重试</label><NumericInput integer placeholder="0" :value="step.retries" @input="updateStepField(si, 'retries', $event === '' ? undefined : $event)" /></div>
             <div class="field">
               <label>失败策略</label>
               <select :value="step.on_fail" @change="updateStepField(si, 'on_fail', inputValue($event))">

@@ -7,6 +7,8 @@
 import { createRouter, createWebHashHistory } from "vue-router";
 import type { Component } from "vue";
 import { hasFeature, probeSession, session } from "../stores/session";
+import { toast } from "../stores/toast";
+import { installChunkLoadRecovery } from "../lib/chunkRecovery";
 import { hubConsole } from "./stores/console";
 
 declare module "vue-router" {
@@ -113,6 +115,8 @@ router.beforeEach(async (to) => {
   if (to.meta.feature && !hasFeature(to.meta.feature)) return firstAllowedPath();
   return true;
 });
+
+installChunkLoadRecovery(router, { onNotify: (msg) => toast(msg, "error") });
 
 /** 当前用户能不能看到某个导航页。 */
 export function canOpen(item: NavItem): boolean {

@@ -5,6 +5,7 @@
  * 与实际发送的字节一致。
  */
 import { computed, onUnmounted, reactive, ref, watch } from "vue";
+import NumericInput from "../components/NumericInput.vue";
 import { api } from "../lib/api";
 import { byteOrderOptions, checksumOptions, frameTypeOptions } from "../lib/constants";
 import type { FrameField, FrameSpec } from "../lib/types";
@@ -36,15 +37,19 @@ function changeType(index: number, event: Event) {
   replace(fields.value.map((field, i) => (i === index ? fieldDefaults((event.target as HTMLSelectElement).value) : field)));
 }
 
-/** 数值 / HEX 输入：纯十进制数字存为数值，其余（${变量}、HEX 文本）保持字符串。 */
+/** 数值 / HEX 输入：输入时保留原文，失焦（change）才把纯十进制数字存为数值。 */
 function setValue(index: number, event: Event) {
-  const text = (event.target as HTMLInputElement).value;
-  updateField(index, { value: /^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text.trim()) ? Number(text) : text });
+  updateField(index, { value: (event.target as HTMLInputElement).value });
 }
 
-function setNumber(index: number, key: "scale" | "from", event: Event) {
+function commitValue(index: number, event: Event) {
   const text = (event.target as HTMLInputElement).value;
-  updateField(index, { [key]: text === "" ? "" : Number(text) } as Partial<FrameField>);
+  const trimmed = text.trim();
+  updateField(index, { value: /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed) ? Number(trimmed) : text });
+}
+
+function setNumber(index: number, key: "scale" | "from", value: number | "") {
+  updateField(index, { [key]: value === "" ? undefined : value } as Partial<FrameField>);
 }
 
 /** 示例值输入框的标题：示例值：${变量名}。 */
@@ -151,6 +156,7 @@ onUnmounted(() => window.clearTimeout(timer));
             :inputmode="field.type === 'hex' ? 'text' : 'decimal'"
             :placeholder="field.type === 'hex' ? '如 AA 55' : '如 12.3 或 ${voltage}'"
             @input="setValue(index, $event)"
+            @change="commitValue(index, $event)"
           >
         </label>
         <label v-if="field.type !== 'hex' && field.type !== 'length'" class="pilot-field">
@@ -161,11 +167,11 @@ onUnmounted(() => window.clearTimeout(timer));
         </label>
         <label v-if="isNumeric(field.type)" class="pilot-field">
           <span>缩放系数</span>
-          <input type="number" step="any" :value="String(field.scale ?? 1)" @input="setNumber(index, 'scale', $event)">
+          <NumericInput :value="field.scale" placeholder="1" @input="setNumber(index, 'scale', $event)" />
         </label>
         <label v-if="field.type === 'checksum' || field.type === 'length'" class="pilot-field">
           <span>从第几字节算起</span>
-          <input type="number" min="0" step="1" :value="String(field.from ?? 0)" @input="setNumber(index, 'from', $event)">
+          <NumericInput integer :value="field.from" placeholder="0" @input="setNumber(index, 'from', $event)" />
         </label>
       </div>
       <small v-if="field.type === 'checksum'" class="frame-row-hint">自动计算它上方已生成的字节（从“第几字节算起”到它前一个字段），填入 1~2 个校验字节。</small>

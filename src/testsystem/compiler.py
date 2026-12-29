@@ -711,6 +711,12 @@ def _validate_action(
                 errors.append(f"{path}.axes 必须是 X/Y/Z/A 轴名数组（如 ['X','Y','Z']，最多 4 轴）")
         _number(action.get("step", 1), f"{path}.step", errors, 0.001, 50)
         _number(action.get("feed", 600), f"{path}.feed", errors, 1, 6000)
+        gr_comm = action.get("grating_comm")
+        if gr_comm not in (None, ""):
+            if not isinstance(gr_comm, str) or not ID_PATTERN.fullmatch(gr_comm):
+                errors.append(f"{path}.grating_comm 不是合法的通讯项名字：{gr_comm!r}")
+            elif comm_configs is not None and gr_comm not in comm_configs:
+                errors.append(f"{path}.grating_comm 通讯项不存在：{gr_comm}（请先在通讯配置页新建该通讯项）")
     elif action_type == "input":
         _validate_input_action(action, path, errors)
     elif action_type == "camera_view":

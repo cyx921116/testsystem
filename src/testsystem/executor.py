@@ -18,6 +18,7 @@ import math
 import re
 import secrets
 import threading
+from pathlib import Path
 import time
 import uuid
 from collections.abc import Callable
@@ -941,6 +942,8 @@ class TestExecutor:
         # 员工在页面上确认/输入后由 API 线程受理唤醒
         self.interactions: dict[str, _Interaction] = {}
         self._jog_handlers: dict[str, Callable[[str, dict[str, Any]], Any]] = {}
+        # 手动点动会话运行态（interaction_id → {lock, last}）：对齐 manual_session 的指令互斥与缓存快照轮询
+        self._jog_states: dict[str, dict[str, Any]] = {}
         # 已被操作员终止的运行（run_id 集合）：终止后这次运行里新登记的弹窗直接按终止退出，运行收尾时清除
         self.aborted_runs: set[str] = set()
         # 每次运行创建过的协议连接（含并行分支连接）：点停止/中止/弹窗终止时跨线程立即打断在途通讯
@@ -1222,10 +1225,36 @@ class TestExecutor:
             handler = self._jog_handlers.get(interaction_id)
             if run_id in self.aborted_runs:
                 raise ProtocolError("本次测试正在终止，禁止继续手动点动")
+            jstate = self._jog_states.setdefault(interaction_id, {"lock": threading.Lock(), "last": None})
         if handler is None:
             raise ProtocolError("手动点动通道未就绪")
+        jlock: threading.Lock = jstate["lock"]
         try:
-            return handler(command, params)
+            if command == "status":
+                # 对齐 manual_session 的 canPoll：指令执行中状态轮询不并发下发到硬件，直接秒回最近缓存快照
+                if not jlock.acquire(blocking=False):
+                    cached = jstate.get("last")
+                    if isinstance(cached, dict):
+                        return {**cached, "busy_cached": True}
+                    if not jlock.acquire(timeout=3.0):
+                        raise ProtocolError("手动点动通道忙，请稍后刷新状态")
+                try:
+                    result = handler(command, params)
+                finally:
+                    jlock.release()
+            else:
+                # 控制指令（点动/回零/清零等）串行排队执行，同一弹窗绝不重叠下发
+                with jlock:
+                    result = handler(command, params)
+            if isinstance(result, dict):
+                merged = dict(result)
+                prev = jstate.get("last")
+                if merged.get("grating_x") is None and isinstance(prev, dict) and prev.get("grating_x") is not None:
+                    # 本次光栅预览读数偶发失败时保留上一次有效读数显示，避免界面跳成空白误判断联
+                    merged["grating_x"] = prev["grating_x"]
+                jstate["last"] = merged
+                return merged
+            return result
         except ProtocolError:
             raise
         except CommandInterrupted as exc:
@@ -1234,14 +1263,48 @@ class TestExecutor:
             raise ProtocolError(f"手动点动执行失败：{exc}") from exc
 
     def _run_manual_jog_command(
-        self, protocol: BaseProtocol, command: str, params: dict[str, Any], allowed_axes: list[str]
+        self,
+        protocol: BaseProtocol,
+        command: str,
+        params: dict[str, Any],
+        allowed_axes: list[str],
+        grating_protocol: BaseProtocol | None = None,
     ) -> dict[str, Any]:
-        def status() -> dict[str, Any]:
-            result = protocol.execute("status", {"timeout_ms": 8000})
-            return result if isinstance(result, dict) else {"state": str(result)}
+        def read_grating() -> float:
+            # 弹窗实时预览只要 CRC 校验通过的一帧（不重复 3 次串口稳定采样），避免每次轮询占光栅串口几百毫秒
+            value = grating_protocol.execute("读取X轴坐标", {
+                "数值格式": "decimal", "稳定次数": 1, "超时毫秒": 800, "重试次数": 0,
+            })
+            return float(value)
+
+        def status(*, include_grating: bool = True, machine_timeout_ms: int = 3000) -> dict[str, Any]:
+            result = protocol.execute("status", {"timeout_ms": machine_timeout_ms})
+            snap: dict[str, Any] = dict(result) if isinstance(result, dict) else {"state": str(result)}
+            if include_grating and grating_protocol is not None:
+                try:
+                    snap["grating_x"] = read_grating()
+                    snap["grating_error"] = ""
+                except Exception as exc:  # noqa: BLE001 - 光栅偶发失败只记提示，外层保留上次有效读数显示
+                    snap["grating_error"] = str(exc)
+            return snap
 
         if command == "status":
             return status()
+        if command == "grating_clear":
+            if grating_protocol is None:
+                raise ProtocolError("本手动点动窗口未配置光栅尺通讯项（grating_comm），不能执行光栅清零")
+            before = status(include_grating=False)
+            if str(before.get("state", "")).strip().upper() != "IDLE":
+                raise ProtocolError(f"设备当前状态为 {before.get('state')}，非 Idle：运动中禁止清零光栅尺")
+            try:
+                grating_protocol.execute("清零X轴", {
+                    "回读校验": True, "稳定次数": 5, "超时毫秒": 2000, "重试次数": 3,
+                })
+            except Exception as exc:  # noqa: BLE001 - 清零回读失败原因透传给操作员
+                raise ProtocolError(f"光栅尺清零或回读校验失败：{exc}") from exc
+            snap = status()
+            snap["grating_cleared"] = True
+            return snap
         if command == "unlock":
             protocol.execute("unlock", {"timeout_ms": 10000})
             return status()
@@ -1268,7 +1331,7 @@ class TestExecutor:
                 raise ProtocolError("单次点动距离绝对值必须在 (0, 50] mm 之间")
             if not math.isfinite(feed) or feed <= 0 or feed > 6000:
                 raise ProtocolError("点动进给必须在 1~6000 mm/min 之间")
-            before = status()
+            before = status(include_grating=False)
             if str(before.get("state", "")).strip().upper() != "IDLE":
                 raise ProtocolError(f"设备当前状态为 {before.get('state')}，非 Idle：请先点【解锁】或【恢复】，或先【暂停】处理")
             mpos = before.get("mpos")
@@ -1460,6 +1523,23 @@ class TestExecutor:
                 "value": json.dumps(chart, ensure_ascii=False, separators=(",", ":")),
                 "attempt": attempt,
             })
+        # 同步把曲线渲染为按 SN 命名的 PNG 图片（<data_dir>/chart_images/<SN>/<SN>_01.png ...）：
+        # 通过打印条目的 snapshot 复用现有图片通道（images 上行 Hub + 本地 PDF 报告嵌图），失败不影响测试判定
+        if charts:
+            try:
+                from .chart_image import save_item_charts_png
+
+                base_dir = Path(self.db.path).resolve().parent
+                snapshots = save_item_charts_png(charts, context.get("sn"), base_dir)
+                for snap in snapshots:
+                    item_prints.append({
+                        "label": "误差曲线图",
+                        "value": f"{snap['title']}（{snap['filename']}）",
+                        "attempt": attempt,
+                        "snapshot": snap,
+                    })
+            except Exception:  # noqa: BLE001 - 图片渲染失败只记日志，曲线 JSON 与测试判定照常保存
+                log_exception()
 
     @staticmethod
     def _diagnostic_param_keys(step: dict[str, Any]) -> list[str]:
@@ -1601,6 +1681,7 @@ class TestExecutor:
                 interaction.closed = True
                 self.interactions.pop(interaction_id, None)
                 self._jog_handlers.pop(interaction_id, None)
+                self._jog_states.pop(interaction_id, None)
             waited_ms = round((time.monotonic() - wait_started) * 1000)
             if timing is not None:
                 timing["paused_ms"] += waited_ms
@@ -2497,20 +2578,33 @@ class TestExecutor:
                 jog_handler: Callable[[str, dict[str, Any]], Any] | None = None
                 if action_type == "manual_jog":
                     axes_cfg = list(action.get("axes") or ["X", "Y", "Z"])
+                    grating_comm = str(action.get("grating_comm") or "").strip()
                     extra = {
                         "axes": axes_cfg,
                         "step": float(action.get("step") or 1),
                         "feed": float(action.get("feed") or 600),
                     }
+                    if grating_comm:
+                        extra["grating_comm"] = grating_comm
                     jog_comm = str(action.get("comm") or step.get("comm") or "carvera")
 
-                    def jog_handler(command: str, jparams: dict[str, Any], _cn: str = jog_comm, _ax: list[str] = axes_cfg) -> Any:
+                    def jog_handler(
+                        command: str, jparams: dict[str, Any],
+                        _cn: str = jog_comm, _ax: list[str] = axes_cfg, _gc: str = grating_comm,
+                    ) -> Any:
                         proto = self._protocol(_cn, protocols, context)
-                        return self._run_manual_jog_command(proto, command, jparams or {}, _ax)
+                        gproto = self._protocol(_gc, protocols, context) if _gc else None
+                        return self._run_manual_jog_command(proto, command, jparams or {}, _ax, grating_protocol=gproto)
 
+                # manual_jog 面板自身经 /jog 轮询机器状态（且忙时读缓存快照），不再并发跑后台 ? + diagnose 诊断轮询，
+                # 与设备控制 manual_session 的单轮询所有者原则一致，避免多路轮询争抢设备串口/USB 通道
+                diag_reader = (
+                    self._diagnostics_reader(step, protocols, context)
+                    if action_type not in ("camera_view", "manual_jog") else None
+                )
                 value, waited_ms = self._wait_interaction(
                     action, context, item_path, output, attempt, cancel, timing, extra,
-                    self._diagnostics_reader(step, protocols, context) if action_type != "camera_view" else None,
+                    diag_reader,
                     diagnostic_params=self._diagnostic_param_keys(step),
                     jog_handler=jog_handler,
                 )

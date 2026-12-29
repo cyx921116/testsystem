@@ -3691,10 +3691,10 @@ def respond_interaction(run_id: str, payload: InteractionPayload) -> dict[str, A
 
 
 class JogCommandPayload(BaseModel):
-    """通用手动点动弹窗（manual_jog 交互）内的指令：status 状态 / move 点动 / unlock 解锁 / home 回零 / resume 恢复 / hold 暂停。"""
+    """通用手动点动弹窗（manual_jog 交互）内的指令：status 状态 / move 点动 / unlock 解锁 / home 回零 / resume 恢复 / hold 暂停 / grating_clear 光栅清零。"""
 
     interaction_id: str = Field(min_length=1, max_length=128)
-    command: str = Field(pattern="^(status|move|unlock|home|resume|hold)$")
+    command: str = Field(pattern="^(status|move|unlock|home|resume|hold|grating_clear)$")
     params: dict[str, Any] = Field(default_factory=dict)
 
 

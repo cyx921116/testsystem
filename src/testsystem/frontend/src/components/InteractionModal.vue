@@ -244,8 +244,7 @@ async function submit(
         ref="inputEl"
         class="input"
         :value="numberText"
-        :type="isText ? 'text' : 'number'"
-        :step="isText ? undefined : 'any'"
+        type="text"
         :inputmode="isText ? 'text' : 'decimal'"
         autocomplete="off"
         :placeholder="isText ? '请输入编号/文本（支持字母和数字）' : '请输入数值'"
@@ -307,9 +306,6 @@ async function submit(
 /* 沿用全局 .input 的深色底与聚焦描边；数值用等宽字体放大，产线上看得清 */
 .interaction-input-row .input { flex: 1; min-width: 0; height: 42px; font: 600 18px/1.3 var(--font-mono); color-scheme: dark; }
 .interaction-unit { flex: none; color: var(--text-2); font-size: 13px; }
-/* 去掉 number 输入框的上下微调按钮：读数靠键盘输入，按钮在深色主题下也难看 */
-.interaction-input-row .input::-webkit-inner-spin-button,
-.interaction-input-row .input::-webkit-outer-spin-button { appearance: none; margin: 0; }
 .interaction-input-row .input { appearance: textfield; }
 /* 是 / 否 两个按钮加宽一点，产线上好点 */
 .interaction-choice { min-width: 96px; }

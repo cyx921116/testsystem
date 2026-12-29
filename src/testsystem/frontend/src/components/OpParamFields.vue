@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { CarveraParamSpec } from "../lib/constants";
 import DeviceGcodeSelect from "./DeviceGcodeSelect.vue";
+import NumericInput from "./NumericInput.vue";
 
 const props = withDefaults(defineProps<{
   op: string;
@@ -12,7 +13,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   (event: "input", spec: CarveraParamSpec, ev: Event): void;
-  (event: "updateValue", spec: CarveraParamSpec, value: string): void;
+  (event: "updateValue", spec: CarveraParamSpec, value: string | number): void;
   (event: "pick", spec: CarveraParamSpec): void;
 }>();
 
@@ -58,7 +59,17 @@ function isRequired(spec: CarveraParamSpec): boolean {
         <input class="mk-ctl" type="text" :value="valueOf(spec, values)" :disabled="disabled" spellcheck="false" @input="emit('input', spec, $event)">
         <button type="button" class="btn btn-secondary btn-small" :disabled="disabled" @click="emit('pick', spec)">浏览…</button>
       </span>
-      <input v-else class="mk-ctl" :type="spec.number ? 'number' : 'text'" step="any" :title="spec.label" :value="valueOf(spec, values)" :disabled="disabled" @input="emit('input', spec, $event)">
+      <NumericInput
+        v-else-if="spec.number"
+        class="mk-ctl"
+        :value="values[spec.key] ?? ''"
+        step="any"
+        :title="spec.label"
+        :aria-label="shortLabel(spec)"
+        :disabled="disabled"
+        @input="emit('updateValue', spec, $event)"
+      />
+      <input v-else class="mk-ctl" type="text" :title="spec.label" :value="valueOf(spec, values)" :disabled="disabled" @input="emit('input', spec, $event)">
     </label>
   </div>
 </template>
