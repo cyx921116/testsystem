@@ -17,7 +17,7 @@
       "on_fail": "continue",
       "charts": [
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · X补偿前后误差对比",
+          "title": "${sn} · X补偿前后误差对比",
           "y_unit": "mm",
           "auto_open": true,
           "x_labels": [
@@ -74,7 +74,7 @@
           ]
         },
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · X局部鼓包（去趋势残差）",
+          "title": "${sn} · X局部鼓包（去趋势残差）",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -131,7 +131,7 @@
           ]
         },
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · X周期纹波表征",
+          "title": "${sn} · X周期纹波表征",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -176,7 +176,7 @@
           ]
         },
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · X光栅实测行程值",
+          "title": "${sn} · X光栅实测行程值",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -944,14 +944,14 @@
           "type": "execute",
           "operation": "write_excel",
           "params": {
-            "path": "光栅尺数据/Makera A1S 机型丝杆误差补偿_${sn}.xlsx",
+            "path": "光栅尺数据/${sn}.xlsx",
             "start_row": 1,
             "start_col": 1,
             "sheet": "机台号",
             "title_row": 1,
             "rows": [
               [
-                "Makera A1S 机型丝杆误差补偿"
+                "${sn} · Makera A1S 机型丝杆误差补偿"
               ],
               [
                 "序号",
@@ -1124,14 +1124,14 @@
           "type": "execute",
           "operation": "write_excel",
           "params": {
-            "path": "光栅尺数据/Makera A1S 机型丝杆误差补偿_${sn}.xlsx",
+            "path": "光栅尺数据/${sn}.xlsx",
             "start_row": 1,
             "start_col": 1,
             "sheet": "X综合数据图表",
             "title_row": 1,
             "rows": [
               [
-                "Makera A1S 机型丝杆误差补偿 - X 轴补偿综合数据（误差 = 表格机械位置 − 光栅读数，单位 mm）"
+                "${sn} · Makera A1S 机型丝杆误差补偿 - X轴补偿综合数据（误差=表格机械位置−光栅读数，单位 mm）"
               ],
               [
                 null,
@@ -1516,7 +1516,7 @@
             "number_format": "0.0000",
             "line_charts": [
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - X补偿前后误差对比",
+                "title": "${sn} · X补偿前后误差对比",
                 "y_title": "误差 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B27",
@@ -1552,7 +1552,7 @@
                 ]
               },
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - X每点回差值",
+                "title": "${sn} · X每点回差值",
                 "y_title": "回差 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B58",
@@ -1583,7 +1583,7 @@
                 ]
               },
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - X局部鼓包残差对比",
+                "title": "${sn} · X局部鼓包残差对比",
                 "y_title": "局部残差 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B89",
@@ -1614,7 +1614,7 @@
                 ]
               },
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - X周期纹波表征",
+                "title": "${sn} · X周期纹波表征",
                 "y_title": "相邻波动 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B120",
@@ -1682,7 +1682,7 @@
       "on_fail": "continue",
       "charts": [
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · Y补偿前后误差对比",
+          "title": "${sn} · Y补偿前后误差对比",
           "y_unit": "mm",
           "auto_open": true,
           "x_labels": [
@@ -1737,7 +1737,7 @@
           ]
         },
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · Y局部鼓包（去趋势残差）",
+          "title": "${sn} · Y局部鼓包（去趋势残差）",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -1792,7 +1792,7 @@
           ]
         },
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · Y周期纹波表征",
+          "title": "${sn} · Y周期纹波表征",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -1835,7 +1835,7 @@
           ]
         },
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · Y光栅实测行程值",
+          "title": "${sn} · Y光栅实测行程值",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -2599,14 +2599,14 @@
           "type": "execute",
           "operation": "write_excel",
           "params": {
-            "path": "光栅尺数据/Makera A1S 机型丝杆误差补偿_${sn}.xlsx",
+            "path": "光栅尺数据/${sn}.xlsx",
             "start_row": 1,
             "start_col": 1,
             "sheet": "机台号",
             "title_row": 1,
             "rows": [
               [
-                "Makera A1S 机型丝杆误差补偿"
+                "${sn} · Makera A1S 机型丝杆误差补偿"
               ],
               [
                 "序号",
@@ -2810,14 +2810,14 @@
           "type": "execute",
           "operation": "write_excel",
           "params": {
-            "path": "光栅尺数据/Makera A1S 机型丝杆误差补偿_${sn}.xlsx",
+            "path": "光栅尺数据/${sn}.xlsx",
             "start_row": 1,
             "start_col": 1,
             "sheet": "Y综合数据图表",
             "title_row": 1,
             "rows": [
               [
-                "Makera A1S 机型丝杆误差补偿 - Y 轴补偿综合数据（误差 = 表格机械位置 − 光栅读数，单位 mm）"
+                "${sn} · Makera A1S 机型丝杆误差补偿 - Y轴补偿综合数据（误差=表格机械位置−光栅读数，单位 mm）"
               ],
               [
                 null,
@@ -3234,7 +3234,7 @@
             "number_format": "0.0000",
             "line_charts": [
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - Y补偿前后误差对比",
+                "title": "${sn} · Y补偿前后误差对比",
                 "y_title": "误差 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B27",
@@ -3270,7 +3270,7 @@
                 ]
               },
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - Y每点回差值",
+                "title": "${sn} · Y每点回差值",
                 "y_title": "回差 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B58",
@@ -3301,7 +3301,7 @@
                 ]
               },
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - Y局部鼓包残差对比",
+                "title": "${sn} · Y局部鼓包残差对比",
                 "y_title": "局部残差 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B89",
@@ -3332,7 +3332,7 @@
                 ]
               },
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - Y周期纹波表征",
+                "title": "${sn} · Y周期纹波表征",
                 "y_title": "相邻波动 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B120",
@@ -3400,7 +3400,7 @@
       "on_fail": "continue",
       "charts": [
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · Z补偿前后误差对比",
+          "title": "${sn} · Z补偿前后误差对比",
           "y_unit": "mm",
           "auto_open": true,
           "x_labels": [
@@ -3455,7 +3455,7 @@
           ]
         },
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · Z局部鼓包（去趋势残差）",
+          "title": "${sn} · Z局部鼓包（去趋势残差）",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -3510,7 +3510,7 @@
           ]
         },
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · Z周期纹波表征",
+          "title": "${sn} · Z周期纹波表征",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -3553,7 +3553,7 @@
           ]
         },
         {
-          "title": "Makera A1S 机型丝杆误差补偿 · Z光栅实测行程值",
+          "title": "${sn} · Z光栅实测行程值",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -4306,14 +4306,14 @@
           "type": "execute",
           "operation": "write_excel",
           "params": {
-            "path": "光栅尺数据/Makera A1S 机型丝杆误差补偿_${sn}.xlsx",
+            "path": "光栅尺数据/${sn}.xlsx",
             "start_row": 1,
             "start_col": 1,
             "sheet": "机台号",
             "title_row": 1,
             "rows": [
               [
-                "Makera A1S 机型丝杆误差补偿"
+                "${sn} · Makera A1S 机型丝杆误差补偿"
               ],
               [
                 "序号",
@@ -4542,14 +4542,14 @@
           "type": "execute",
           "operation": "write_excel",
           "params": {
-            "path": "光栅尺数据/Makera A1S 机型丝杆误差补偿_${sn}.xlsx",
+            "path": "光栅尺数据/${sn}.xlsx",
             "start_row": 1,
             "start_col": 1,
             "sheet": "Z综合数据图表",
             "title_row": 1,
             "rows": [
               [
-                "Makera A1S 机型丝杆误差补偿 - Z 轴补偿综合数据（误差 = 表格机械位置 − 光栅读数，单位 mm）"
+                "${sn} · Makera A1S 机型丝杆误差补偿 - Z轴补偿综合数据（误差=表格机械位置−光栅读数，单位 mm）"
               ],
               [
                 null,
@@ -4966,7 +4966,7 @@
             "number_format": "0.0000",
             "line_charts": [
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - Z补偿前后误差对比",
+                "title": "${sn} · Z补偿前后误差对比",
                 "y_title": "误差 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B27",
@@ -5002,7 +5002,7 @@
                 ]
               },
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - Z每点回差值",
+                "title": "${sn} · Z每点回差值",
                 "y_title": "回差 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B58",
@@ -5033,7 +5033,7 @@
                 ]
               },
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - Z局部鼓包残差对比",
+                "title": "${sn} · Z局部鼓包残差对比",
                 "y_title": "局部残差 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B89",
@@ -5064,7 +5064,7 @@
                 ]
               },
               {
-                "title": "Makera A1S 机型丝杆误差补偿 - Z周期纹波表征",
+                "title": "${sn} · Z周期纹波表征",
                 "y_title": "相邻波动 mm",
                 "x_title": "机械位置 mm",
                 "anchor": "B120",

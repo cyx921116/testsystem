@@ -334,7 +334,9 @@ def test_script30_structure_lsq_pure_actions(tmp_path: Path) -> None:
         assert main_colors == ["#ef4444", "#d946ef", "#22c55e", "#3b82f6"]
         assert len(set(main_colors)) == 4
         assert st["charts"][0]["ref_lines"][0]["color"] == "#eab308"
-        assert all(c["title"].startswith("Makera A1S 机型丝杆误差补偿") for c in st["charts"])
+        assert all(c["title"].startswith("${sn}") for c in st["charts"])
+        assert wx[0]["params"]["path"] == "光栅尺数据/${sn}.xlsx"
+        assert all(c["title"].startswith("${sn}") for c in wx[1]["params"]["line_charts"])
 
         labels = [p for p in st["actions"] if p["type"] == "print"]
         labels_txt = "".join(p["label"] + str(p["value"]) for p in labels)
@@ -524,11 +526,13 @@ def test_script30_full_flow_lsq_popups_excel_report_and_hub(tmp_path, monkeypatc
         assert abs(boot_ppm[ax] - k_mech[ax]) < 0.2, (ax, boot_ppm[ax], k_mech[ax])
         assert boot_ppm[ax] != 640.0
 
-    xlsx_files = list(export_root.rglob(f"{builder.SCRIPT_NAME}_*.xlsx"))
+    xlsx_files = list(export_root.rglob(f"{sn}.xlsx"))
     assert len(xlsx_files) == 1
     xlsx_path = xlsx_files[0]
     wb = openpyxl.load_workbook(xlsx_path)
-    assert wb["机台号"]["A1"].value == builder.SCRIPT_NAME == "Makera A1S 机型丝杆误差补偿"
+    assert wb["机台号"]["A1"].value == f"{sn} · {builder.SCRIPT_NAME}"
+    assert builder.SCRIPT_NAME == "Makera A1S 机型丝杆误差补偿"
+    assert xlsx_path.name == f"{sn}.xlsx"
     assert wb["机台号"]["D3"].value == "X轴机械位置"
     assert wb["机台号"]["D8"].value == "Y轴机械位置"
     assert wb["机台号"]["D13"].value == "Z轴机械位置"
@@ -572,6 +576,7 @@ def test_script30_full_flow_lsq_popups_excel_report_and_hub(tmp_path, monkeypatc
         prints = json.loads(item["prints_json"])
         charts = [json.loads(e["value"]) for e in prints if e["label"] == ITEM_CHART_PRINT_LABEL]
         assert len(charts) == 4
+        assert all(c["title"].startswith(f"{sn} · ") for c in charts), [c["title"] for c in charts]
         main_c = next(c for c in charts if c["auto_open"])
         assert len(main_c["series"]) == 4
         for s in main_c["series"]:
@@ -695,7 +700,10 @@ def test_script30_full_flow_lsq_popups_excel_report_and_hub(tmp_path, monkeypatc
 
 def test_resolve_item_charts_supports_stats_nested_paths() -> None:
     flow = builder.build_flow()
-    chart_cfg = flow["steps"][0]["charts"]
+    chart_cfg = json.loads(json.dumps(flow["steps"][0]["charts"]))
+    chart_cfg[0]["title"] = "${sn} · X误差"
+    chart_cfg[0]["series"][0]["name"] = "${sn}-前1"
+    chart_cfg[0]["ref_lines"][0]["label"] = "SN=${sn} 公差"
     npts = 16
     ctx = {
         "bx_err1": [0.05] * npts, "bx_err2": [0.04] * npts,
@@ -705,11 +713,15 @@ def test_resolve_item_charts_supports_stats_nested_paths() -> None:
         "ax_data1": [float(p) for p in builder.AXIS_TABLE["X"]["positions"]],
         "ax_data2": [float(p) for p in builder.AXIS_TABLE["X"]["positions"]],
         "x_stats": [[0.05, 0.01, 0.01, 0.02, 0.003, [0.0] * npts, [0.01] * npts, [0.002] * npts]] * 4,
+        "sn": "SN123456",
     }
     resolved = resolve_item_charts(chart_cfg, ctx)
     assert len(resolved) == 4
     assert resolved[0]["auto_open"] is True
     assert resolved[0]["ref_lines"][0]["value"] == pytest.approx(0.02)
+    assert resolved[0]["title"] == "SN123456 · X误差"
+    assert resolved[0]["series"][0]["name"] == "SN123456-前1"
+    assert resolved[0]["ref_lines"][0]["label"] == "SN=SN123456 公差"
     for c in resolved:
         for s in c["series"]:
             assert len(s["points"]) == npts

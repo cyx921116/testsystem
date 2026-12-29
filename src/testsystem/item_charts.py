@@ -27,7 +27,8 @@ from .utils import render_template, resolve_value
 
 ITEM_CHART_PRINT_LABEL = "__item_chart__"
 
-CHART_PALETTE = ["#f59e0b", "#22c55e", "#38bdf8", "#a78bfa", "#f43f5e", "#14b8a6", "#eab308", "#f97316"]
+CHART_PALETTE = ["#ef4444", "#3b82f6", "#22c55e", "#d946ef", "#eab308", "#14b8a6", "#8b5cf6", "#f97316"]
+DEFAULT_REF_COLOR = "#eab308"
 
 
 def _to_number_list(value: Any) -> list[float | None]:
@@ -113,7 +114,7 @@ def resolve_item_charts(raw_charts: Any, context: dict[str, Any]) -> list[dict[s
             if not points or all(p is None for p in points):
                 continue
             series.append({
-                "name": name,
+                "name": str(render_template(name, context)),
                 "points": points,
                 "color": str(color) if color else CHART_PALETTE[len(series) % len(CHART_PALETTE)],
             })
@@ -139,7 +140,7 @@ def resolve_item_charts(raw_charts: Any, context: dict[str, Any]) -> list[dict[s
         ref_lines: list[dict[str, Any]] = []
         for line in spec.get("ref_lines") or []:
             if isinstance(line, (int, float)) and not isinstance(line, bool):
-                ref_lines.append({"value": float(line), "label": f"{line:g}", "color": "#22c55e"})
+                ref_lines.append({"value": float(line), "label": f"{line:g}", "color": DEFAULT_REF_COLOR})
             elif isinstance(line, dict):
                 try:
                     val = float(line.get("value"))
@@ -147,14 +148,14 @@ def resolve_item_charts(raw_charts: Any, context: dict[str, Any]) -> list[dict[s
                     continue
                 ref_lines.append({
                     "value": val,
-                    "label": str(line.get("label") or f"{val:g}"),
-                    "color": str(line.get("color") or "#22c55e"),
+                    "label": str(render_template(str(line.get("label") or f"{val:g}"), context)),
+                    "color": str(line.get("color") or DEFAULT_REF_COLOR),
                 })
 
         resolved.append({
-            "title": str(spec.get("title") or f"曲线 {idx + 1}"),
+            "title": str(render_template(str(spec.get("title") or f"曲线 {idx + 1}"), context)),
             "y_unit": str(spec.get("y_unit") or spec.get("unit") or ""),
-            "x_title": str(spec.get("x_title") or ""),
+            "x_title": str(render_template(str(spec.get("x_title") or ""), context)),
             "auto_open": bool(spec.get("auto_open", False)),
             "x_labels": x_labels,
             "ref_lines": ref_lines[:8],

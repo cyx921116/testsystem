@@ -263,7 +263,7 @@ def _workbook_blocks(axis: str, labels: list[Any]) -> dict[str, dict[str, Any]]:
     )
 
     main: list[list[Any]] = [[None] * 3 for _ in range(nrows_main)]
-    main[0] = [SCRIPT_NAME]
+    main[0] = [f"${{sn}} · {SCRIPT_NAME}"]
     main[1] = ["序号", "内容", "工具", "具体数据"] + [None] * 20 + ["备注"]
     main[hr - 1] = [None, None, None, f"{axis}轴机械位置", None, None, list(labels)] + [""] * pad_to_w + [
         "最大回差", "最大误差", note_val,
@@ -284,7 +284,7 @@ def _workbook_blocks(axis: str, labels: list[Any]) -> dict[str, dict[str, Any]]:
 
     st = lambda row_i, col_i: _t(f"{ax}_stats.{row_i}.{col_i}")  # noqa: E731
     comp: list[list[Any]] = [[None] * 3 for _ in range(25)]
-    comp[0] = [f"{SCRIPT_NAME} - {axis} 轴补偿综合数据（误差 = 表格机械位置 − 光栅读数，单位 mm）"]
+    comp[0] = [f"${{sn}} · {SCRIPT_NAME} - {axis}轴补偿综合数据（误差=表格机械位置−光栅读数，单位 mm）"]
     comp[1] = [None, None, None, "机械位置/项目", None, None, list(labels)] + [""] * pad_to_w + ["最大差值/指标", "最大回差"]
     comp[2] = [None, None, None, "误差与拟合趋势", "补偿前", "第一次", _t(f"b{ax}_err1")] + [""] * pad_to_w + [st(0, 0), st(0, 1)]
     comp[3] = [None, None, None, None, None, "第二次", _t(f"b{ax}_err2")] + [""] * pad_to_w + [st(1, 0), st(1, 1)]
@@ -319,7 +319,7 @@ def _workbook_blocks(axis: str, labels: list[Any]) -> dict[str, dict[str, Any]]:
     c_trend = "94a3b8"
     line_charts = [
         {
-            "title": f"{SCRIPT_NAME} - {axis}补偿前后误差对比",
+            "title": f"${{sn}} · {axis}补偿前后误差对比",
             "y_title": "误差 mm", "x_title": "机械位置 mm",
             "anchor": "B27", "width": 30, "height": 14,
             "categories": f"G2:{last_col}2",
@@ -332,7 +332,7 @@ def _workbook_blocks(axis: str, labels: list[Any]) -> dict[str, dict[str, Any]]:
             ],
         },
         {
-            "title": f"{SCRIPT_NAME} - {axis}每点回差值",
+            "title": f"${{sn}} · {axis}每点回差值",
             "y_title": "回差 mm", "x_title": "机械位置 mm",
             "anchor": "B58", "width": 30, "height": 14,
             "categories": f"G9:{last_col}9",
@@ -344,7 +344,7 @@ def _workbook_blocks(axis: str, labels: list[Any]) -> dict[str, dict[str, Any]]:
             ],
         },
         {
-            "title": f"{SCRIPT_NAME} - {axis}局部鼓包残差对比",
+            "title": f"${{sn}} · {axis}局部鼓包残差对比",
             "y_title": "局部残差 mm", "x_title": "机械位置 mm",
             "anchor": "B89", "width": 30, "height": 14,
             "categories": f"G15:{last_col}15",
@@ -356,7 +356,7 @@ def _workbook_blocks(axis: str, labels: list[Any]) -> dict[str, dict[str, Any]]:
             ],
         },
         {
-            "title": f"{SCRIPT_NAME} - {axis}周期纹波表征",
+            "title": f"${{sn}} · {axis}周期纹波表征",
             "y_title": "相邻波动 mm", "x_title": "机械位置 mm",
             "anchor": "B120", "width": 30, "height": 14,
             "categories": f"G21:{last_col}21",
@@ -468,7 +468,7 @@ def build_axis_step(axis: str, tolerance: float = 0.02, grating_comm: str = "sad
     ]
 
     blocks = _workbook_blocks(axis, labels)
-    xlsx_path = f"光栅尺数据/{SCRIPT_NAME}_${{sn}}.xlsx"
+    xlsx_path = "光栅尺数据/${sn}.xlsx"
     common_xlsx: dict[str, Any] = {"path": xlsx_path, "start_row": 1, "start_col": 1}
 
     actions += [
@@ -488,7 +488,7 @@ def build_axis_step(axis: str, tolerance: float = 0.02, grating_comm: str = "sad
     C_REF = "#eab308"
     charts = [
         {
-            "title": f"{SCRIPT_NAME} · {axis}补偿前后误差对比",
+            "title": f"${{sn}} · {axis}补偿前后误差对比",
             "y_unit": "mm", "auto_open": True, "x_labels": labels,
             "ref_lines": [
                 {"value": tolerance, "label": f"+公差 {tolerance:g}", "color": C_REF},
@@ -502,7 +502,7 @@ def build_axis_step(axis: str, tolerance: float = 0.02, grating_comm: str = "sad
             ],
         },
         {
-            "title": f"{SCRIPT_NAME} · {axis}局部鼓包（去趋势残差）",
+            "title": f"${{sn}} · {axis}局部鼓包（去趋势残差）",
             "y_unit": "mm", "auto_open": False, "x_labels": labels,
             "ref_lines": [
                 {"value": tolerance, "label": f"+{tolerance:g}", "color": C_REF},
@@ -516,7 +516,7 @@ def build_axis_step(axis: str, tolerance: float = 0.02, grating_comm: str = "sad
             ],
         },
         {
-            "title": f"{SCRIPT_NAME} · {axis}周期纹波表征",
+            "title": f"${{sn}} · {axis}周期纹波表征",
             "y_unit": "mm", "auto_open": False, "x_labels": labels,
             "series": [
                 {"name": "补偿前·波动1", "values": st_ref(0, 7), "color": C_PRE1},
@@ -526,7 +526,7 @@ def build_axis_step(axis: str, tolerance: float = 0.02, grating_comm: str = "sad
             ],
         },
         {
-            "title": f"{SCRIPT_NAME} · {axis}光栅实测行程值",
+            "title": f"${{sn}} · {axis}光栅实测行程值",
             "y_unit": "mm", "auto_open": False, "x_labels": labels,
             "series": [
                 {"name": "补偿前·第1次", "values": _t(f"b{ax}_data1"), "color": C_PRE1},
