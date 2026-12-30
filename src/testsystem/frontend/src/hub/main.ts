@@ -26,7 +26,7 @@ function applyHealth(health: Health) {
   setRole(health.role === "cloud" ? "cloud" : "hub");
   hubConsole.version = health.version || "";
   hubMode.cloud = hubConsole.cloud;
-  if (hubConsole.cloud) {
+  if (hubConsole.cloud && session.user) {
     void loadSites().finally(() => { hubConsole.scope += 1; });
   } else {
     hubConsole.scope += 1;
