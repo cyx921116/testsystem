@@ -158,7 +158,7 @@ def signal_flow(
 
 
 def make_script(admin: TestClient, definition: dict) -> dict:
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_full_business_flow"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     return created.json()
 
@@ -582,7 +582,7 @@ def test_tc12_operator_can_run_but_cannot_configure(admin: TestClient) -> None:
     login(operator, "op_signal", "op123456")
     assert operator.get(f"/api/comm-items/{comm}/signals").status_code == 403
     assert operator.put(f"/api/protocols/{comm}", json={"config": {}}).status_code == 403
-    assert operator.post("/api/scripts", json={"definition": signal_flow(comm)}).status_code == 403
+    assert operator.post("/api/scripts", headers={"X-Change-Note": "Regression: test_full_business_flow"}, json={"definition": signal_flow(comm)}).status_code == 403
 
     _, run = start_run(operator, script["id"], "SIG-E2E-OP-01")
     assert run["status"] == "PASS", run

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import threading
 import time
 
 import pytest
@@ -143,7 +144,7 @@ def create_simulator(admin: TestClient, label: str, voltage: object) -> str:
 
 
 def make_script(admin: TestClient, definition: dict) -> int:
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_aging"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     return created.json()["id"]
 
@@ -179,6 +180,38 @@ def wait_channel(admin: TestClient, job_id: str, predicate, number: int = 1, tim
 
 def finished(item: dict) -> bool:
     return not item["running"] and not item["pending"] and item["status"] != "RUNNING"
+
+
+@pytest.mark.parametrize("stop", ["channels/1/stop", "stop-all"])
+def test_cancel_during_spawn_only_shows_stopped_when_rescan_is_possible(admin, monkeypatch, stop):
+    """把启动卡在进程创建之前，确认 STOPPED 是能立刻重新扫码的承诺。"""
+    job = create_job(admin, make_script(admin, aging_definition()), scan_mode=True, max_cycles=1)
+    url = f"/api/aging/jobs/{job['id']}"
+    sn = {"sn": "AGE-RESUME-SPAWN"}
+    manager = app_module.aging_manager
+    entered, release = threading.Event(), threading.Event()
+    real_process = manager._ctx.Process
+
+    def delayed_process(**kwargs):
+        entered.set()
+        assert release.wait(10)
+        return real_process(**kwargs)
+
+    monkeypatch.setattr(manager._ctx, "Process", delayed_process)
+    try:
+        assert admin.post(f"{url}/scan", json=sn).status_code == 200
+        assert entered.wait(5)
+        stopped = admin.post(f"{url}/{stop}")
+        assert stopped.status_code == 200
+        item = stopped.json()["channels"][0]
+        assert item["status"] == "STOPPED" and finished(item), item
+        resumed = admin.post(f"{url}/scan", json=sn)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["channels"][0]["pending"]
+        assert admin.post(f"{url}/scan", json=sn).status_code == 409
+    finally:
+        release.set()
+    assert wait_channel(admin, job["id"], finished)["status"] == "PASS"
 
 
 def in_process_spec(

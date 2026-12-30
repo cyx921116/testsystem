@@ -637,7 +637,7 @@ def test_camera_and_laser_clamp_end_to_end_sim(atc_sim_client, tmp_path) -> None
         for a in step.get("actions") or []:
             if a.get("operation") == "camera_snapshot":
                 a["params"]["save_dir"] = str(tmp_path / "cam_imgs")
-    created = client.post("/api/scripts", json={"definition": {
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_atc_flow_update"}, json={"definition": {
         "schema_version": 2, "name": "ATC激光与摄像头仿真", "product_model": "MAKERA_A1S",
         "variables": patched["variables"], "steps": patched["steps"],
     }})
@@ -701,7 +701,7 @@ def test_interaction_detail_reaches_modal(tmp_path, monkeypatch) -> None:
     client = TestClient(app_module.app)
     login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
     assert login.status_code == 200
-    created = client.post("/api/scripts", json={"definition": flow})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_atc_flow_update"}, json={"definition": flow})
     assert created.status_code == 201, created.text
     sid = created.json()["id"]
     scan = client.post("/api/test-runs/scan", json={"sn": "DETAIL001", "script_id": sid})
@@ -795,7 +795,7 @@ def test_patched_steps_end_to_end_on_simulator(atc_sim_client, monkeypatch, tmp_
             if a.get("operation") == "upload_tfcard_bundle":
                 a["params"]["bundle"] = bundle
     selected = [s for s in patched["steps"] if s.get("id") in run_ids and not s.get("disabled")]
-    created = client.post("/api/scripts", json={"definition": {
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_atc_flow_update"}, json={"definition": {
         "schema_version": 1, "name": "ATC专项仿真", "product_model": "MAKERA_A1S", "steps": selected,
     }})
     assert created.status_code == 201, created.text
@@ -866,7 +866,7 @@ def test_led_fatigue_keeps_checkled_until_judge_answered(atc_sim_client, monkeyp
         return p
 
     monkeypatch.setattr(executor_module, "create_protocol", track_create)
-    created = client.post("/api/scripts", json={"definition": {
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_atc_flow_update"}, json={"definition": {
         "schema_version": 1, "name": "LED疲劳判后关灯测试", "product_model": "MAKERA_A1S", "steps": [step],
     }})
     assert created.status_code == 201, created.text
@@ -938,7 +938,7 @@ def test_laser_visual_judge_no_exits_laser_before_fail(atc_sim_client, monkeypat
 
     patched = atc.patch_atc_flow(definition)
     step = next(s for s in patched["steps"] if s["id"] == "mk4_laser_visual")
-    created = client.post("/api/scripts", json={"definition": {
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_atc_flow_update"}, json={"definition": {
         "schema_version": 1, "name": "激光判否测试", "product_model": "MAKERA_A1S", "steps": [step],
     }})
     assert created.status_code == 201, created.text

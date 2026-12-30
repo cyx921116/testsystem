@@ -85,7 +85,7 @@ def test_float_tolerance_in_real_test_run(api: TestClient) -> None:
             ],
         }],
     }
-    created = api.post("/api/scripts", json={"definition": definition})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_audit_fixes"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     config = {**DEFAULT_PROTOCOL_CONFIGS["simulator"], "latency_ms": 0, "responses": {"AT+VOLTAGE?": 12.300000001}}
     assert api.put("/api/protocols/simulator", json={"config": config}).status_code == 200
@@ -116,7 +116,7 @@ def make_aging_job(api: TestClient, name: str = "守卫任务") -> str:
             "on_fail": "stop", "actions": [{"type": "set", "variable": "ok", "value": 1}],
         }],
     }
-    created = api.post("/api/scripts", json={"definition": definition})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_audit_fixes"}, json={"definition": definition})
     payload = {"name": name, "script_id": created.json()["id"], "channels": 2,
                "config": {"scan_mode": False, "interval_s": 1, "max_cycles": 1}}
     job = api.post("/api/aging/jobs", json=payload)
@@ -166,7 +166,7 @@ def test_aging_config_rejects_nan_and_infinity(api: TestClient) -> None:
             "on_fail": "stop", "actions": [{"type": "set", "variable": "ok", "value": 1}],
         }],
     }
-    created = api.post("/api/scripts", json={"definition": definition})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_audit_fixes"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
 
@@ -196,7 +196,7 @@ def test_job_config_survives_boundary_values(api: TestClient) -> None:
             "on_fail": "stop", "actions": [{"type": "set", "variable": "ok", "value": 1}],
         }],
     }
-    created = api.post("/api/scripts", json={"definition": definition})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_audit_fixes"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     config = {
@@ -226,7 +226,7 @@ def test_concurrent_scan_same_sn_starts_exactly_one_channel(api: TestClient) -> 
             "on_fail": "stop", "actions": [{"type": "sleep", "duration_ms": 800}],
         }],
     }
-    created = api.post("/api/scripts", json={"definition": definition})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_audit_fixes"}, json={"definition": definition})
     job = api.post("/api/aging/jobs", json={
         "name": "并发扫码", "script_id": created.json()["id"], "channels": 2,
         "config": {"scan_mode": True, "interval_s": 1, "max_cycles": 0},

@@ -289,7 +289,7 @@ def test_camera_view_inspect_shows_profile_to_popup_and_saves_advice(tmp_path, m
             ],
         }],
     }
-    created = client.post("/api/scripts", json={"definition": script_def})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_camera_algorithm_advice"}, json={"definition": script_def})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     assert client.post("/api/test-runs/scan", json={"sn": "SN-ADV-00001", "script_id": script_id}).status_code == 200
@@ -362,7 +362,7 @@ def test_camera_inspect_execute_op_and_step6_snapshot_advice(tmp_path, monkeypat
             },
         ],
     }
-    created = client.post("/api/scripts", json={"definition": script_def})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_camera_algorithm_advice"}, json={"definition": script_def})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     assert client.post("/api/test-runs/scan", json={"sn": "SN1234567", "script_id": script_id}).status_code == 200
@@ -467,7 +467,7 @@ def test_six_camera_steps_from_json_produce_six_uploaded_images(tmp_path, monkey
     # 部分步骤带专用 comm 名：统一去掉 comm 用默认 carvera 仿真通讯项
     for st in script_def["steps"]:
         st.pop("comm", None)
-    created = client.post("/api/scripts", json={"definition": script_def})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_camera_algorithm_advice"}, json={"definition": script_def})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     assert client.post("/api/test-runs/scan", json={"sn": "SN-CAM6-0001", "script_id": script_id}).status_code == 200

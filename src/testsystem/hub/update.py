@@ -476,6 +476,9 @@ def create_update_console_router(ctx: HubContext) -> APIRouter:
         row = live_row(platform)
         if not updater.is_newer_version(str(row["version"]), APP_VERSION):
             raise HTTPException(409, f"已发布的包（v{row['version']}）不比当前版本（v{APP_VERSION}）新，无需安装")
+        if not updater.config.is_frozen():
+            # 源码环境没有可替换的发布目录，禁止先往项目上级目录解包再拒绝安装。
+            raise HTTPException(409, "当前是源码运行，不支持在线安装更新，请更新代码后重启服务")
         source = store.open_path(str(row["sha256"]))
         archive = updater.updates_dir() / str(row["filename"])
         try:

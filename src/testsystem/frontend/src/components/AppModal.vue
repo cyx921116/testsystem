@@ -1,3 +1,7 @@
+<script lang="ts">
+const modalPanels = new Map<symbol, HTMLElement>();
+</script>
+
 <script setup lang="ts">
 /**
  * 通用弹窗容器：遮罩 + 面板，按 Escape 或点遮罩关闭。
@@ -23,6 +27,7 @@ const id = Symbol("modal");
 /** 层叠层级：按打开顺序递增。弹窗都是同级的 fixed 层，不这样做的话谁在上面取决于挂载顺序而不是打开顺序。 */
 const zIndex = ref(100);
 let previousFocus: HTMLElement | null = null;
+let opened = false;
 
 function onBackdrop() {
   if (props.closeOnBackdrop !== false && !props.mandatory) emit("close");
@@ -31,9 +36,9 @@ function onBackdrop() {
 function onKeydown(event: KeyboardEvent) {
   if (modalStack[modalStack.length - 1] !== id) return; // 不是最上面的弹窗：不处理
   if (event.key === "Escape") {
-    if (props.mandatory) return; // 必须操作的弹窗：Escape 不能关（上面再开着确认框时由确认框自己处理）
     event.preventDefault();
     event.stopPropagation();
+    if (props.mandatory) return; // 必须操作的弹窗：吞掉 Escape 但不关闭
     emit("close");
     return;
   }
@@ -62,11 +67,15 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 async function onOpen() {
+  if (opened) return;
+  opened = true;
   zIndex.value = 100 + modalStack.length;
   modalStack.push(id);
   previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   window.addEventListener("keydown", onKeydown);
   await nextTick();
+  if (!opened || !props.open) return;
+  if (panel.value) modalPanels.set(id, panel.value);
   // 焦点落点：标了 autofocus 的控件 > 第一个输入框 > 弹窗面板本身
   const target = panel.value?.querySelector<HTMLElement>("[autofocus], input:not([type=checkbox]), select, textarea")
     ?? panel.value;
@@ -75,10 +84,24 @@ async function onOpen() {
 
 function onClose() {
   const index = modalStack.indexOf(id);
-  if (index >= 0) modalStack.splice(index, 1);
+  opened = false;
+  modalPanels.delete(id);
   window.removeEventListener("keydown", onKeydown);
-  if (previousFocus && document.contains(previousFocus)) previousFocus.focus();
+  if (index < 0) return;
+  const wasTop = index === modalStack.length - 1;
+  modalStack.splice(index, 1);
+  const restoreTarget = previousFocus;
   previousFocus = null;
+  if (!wasTop) return;
+  void nextTick(() => {
+    if (modalStack.length > 0) {
+      const topId = modalStack[modalStack.length - 1];
+      const target = modalPanels.get(topId) ?? Array.from(document.querySelectorAll<HTMLElement>('.modal-backdrop [role="dialog"]')).pop();
+      target?.focus();
+      return;
+    }
+    if (restoreTarget && document.contains(restoreTarget)) restoreTarget.focus();
+  });
 }
 
 watch(() => props.open, (open) => { if (open) void onOpen(); else onClose(); }, { immediate: true });

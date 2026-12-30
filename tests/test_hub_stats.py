@@ -619,6 +619,9 @@ def test_cloud_stats_merge_sites_and_filter_by_site(tmp_path):
         empty = client.get("/api/hub/stats/aging", params={"range": "30d"}).json()
         assert empty["summary"]["units"] == 0 and empty["by_job"] == [] and empty["trend"]["points"][0]["cycles"] == 0
         assert client.get("/api/hub/stats/items", params={"range": "30d"}).json()["items"] == []
+        terminal_only = get(client, "/api/hub/stats/audit", range="today", source="terminal")
+        assert terminal_only["summary"]["events"] == 0 and terminal_only["events"] == []
+        assert terminal_only["trend"]["points"] and all(p["total"] == 0 for p in terminal_only["trend"]["points"])
         assert client.get("/api/hub/stats/stations", params={"range": "30d"}).json()["activity_supported"] is False
         assert client.get("/api/hub/sn/SN-1").status_code == 404
 

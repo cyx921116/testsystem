@@ -200,7 +200,7 @@ def script(actions: list[dict], protocol: str = "tcp", timeout_ms: int = 3000) -
 
 
 def start_run(admin: TestClient, definition: dict, sn: str) -> str:
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_action_transfer"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scanned = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id})

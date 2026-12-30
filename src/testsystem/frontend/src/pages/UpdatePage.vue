@@ -8,6 +8,7 @@
  * 源码运行不支持安装。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { useRoute } from "vue-router";
 import { api, apiUpload } from "../lib/api";
 import { formatFileSize, formatTime } from "../lib/format";
 import {
@@ -48,6 +49,9 @@ const busy = ref("");
 /** 安装已触发，正在等新版本起来 */
 const waiting = ref(false);
 const waitingNote = ref("");
+const route = useRoute();
+let disposed = false;
+let waitController: AbortController | null = null;
 
 const lockUi = computed(() => busy.value !== "" || waiting.value);
 /** 现成就绪的包是不是本地上传的（这类包可以丢掉） */
@@ -138,25 +142,33 @@ async function install(): Promise<void> {
     busy.value = "";
     waiting.value = true;
     // 自动回滚了就不再干等：拿到失败记录直接显示原因
+    const controller = new AbortController();
+    waitController = controller;
     const failed = await waitForUpdatedService({
       target: result.target_version,
+      signal: controller.signal,
+      canReload: () => !disposed && route.path === "/update",
       note: (text) => {
         waitingNote.value = text;
+        if (disposed && text.includes("已更新到")) toast(text, "success");
       },
       lastInstall: async () => {
         try {
           const latest = await api<UpdateStatus>("/api/update/status");
-          status.value = latest;
+          if (!disposed) status.value = latest;
           return latest.last_install;
         } catch {
           return null;
         }
       },
     });
+    if (disposed || controller.signal.aborted) return;
     waiting.value = false;
+    if (waitController === controller) waitController = null;
     if (failed) toast(`安装没有成功：${updateFailureText(failed)}`, "error");
     await loadStatus();
   } catch (error) {
+    if (disposed || waitController?.signal.aborted) return;
     toast(error instanceof Error ? error.message : String(error), "error");
     busy.value = "";
     waiting.value = false;
@@ -246,13 +258,18 @@ async function removeLeftover(item: UpdateLeftover): Promise<void> {
 
 let timer: number | undefined;
 onMounted(async () => {
+  disposed = false;
   await loadAll();
+  if (disposed) return;
   timer = window.setInterval(() => {
     // 等重启期间不轮询状态（服务不在，轮询只会报连接失败）
     if (!waiting.value) void loadStatus();
   }, 5000);
 });
 onBeforeUnmount(() => {
+  disposed = true;
+  waitController?.abort();
+  waitController = null;
   if (timer !== undefined) window.clearInterval(timer);
 });
 </script>

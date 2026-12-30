@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import { askChangeNote } from "../../lib/changeNote";
 /**
  * 固件仓库：上传固件并释放到全部终端（上传即下发，各终端几秒内下载并校验 SHA-256），
  * 查看版本历史、大小、校验和与被哪些流程引用，校验文件完整性，删除版本或整个固件。
  * 同名固件重新上传 = 登记一个新版本并设为当前：旧版本的行与文件保留在历史里，随时可回滚。
  */
 import { computed, reactive, ref } from "vue";
-import { api } from "../../lib/api";
+import { api, apiUpload } from "../../lib/api";
 import { FIRMWARE_COMPONENTS } from "../../lib/constants";
 import { confirmDialog } from "../../stores/confirm";
 import { hasFeature } from "../../stores/session";
@@ -131,44 +132,21 @@ function reset() {
 }
 
 /** 带进度条的上传：请求体是固件原始字节，元信息走查询参数（与终端的上传接口同形） */
-function uploadFirmware(
+async function uploadFirmware(
   file: File, meta: typeof form, onProgress: (percent: number) => void,
 ): Promise<{ message: string }> {
   const query = new URLSearchParams({
     name: file.name, version: meta.version.trim(), product_model: meta.product_model, component: meta.component, description: meta.description.trim(),
     set_active: meta.set_active ? "true" : "false",
   });
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    request.open("POST", `/api/firmware/upload?${query.toString()}`);
-    request.upload.onprogress = (event) => {
-      if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
-    };
-    request.onerror = () => reject(new Error("上传中断：网络断开或服务重启，请重新上传"));
-    request.onload = () => {
-      let payload: { message?: string; detail?: unknown } | null = null;
-      try {
-        payload = JSON.parse(request.responseText);
-      } catch {
-        payload = null;
-      }
-      if (request.status >= 200 && request.status < 300) {
-        resolve({ message: payload?.message || "固件已释放" });
-        return;
-      }
-      if (request.status === 401) {
-        reject(new Error("登录已失效：请重新登录后再上传"));
-        return;
-      }
-      const detail = payload?.detail;
-      reject(new Error(
-        typeof detail === "string" ? detail
-          : Array.isArray(detail) ? detail.map((item: { msg?: string }) => item.msg ?? "").join("；")
-            : `上传失败（HTTP ${request.status}）`,
-      ));
-    };
-    request.send(file);
-  });
+  const note = await askChangeNote("上传固件", file.name + " · " + query.get("version"));
+  const result = await apiUpload<{ message?: string }>(
+    `/api/firmware/upload?${query.toString()}`,
+    file,
+    onProgress,
+    { headers: { "X-Change-Note": note } },
+  );
+  return { message: result?.message || "固件已释放" };
 }
 
 async function upload() {
@@ -208,7 +186,7 @@ async function verify(item: HubFirmware) {
 /** 把一个历史版本设回当前版本（回滚）：进变更日志，各终端随之把这一版重新下载为当前版本。 */
 async function activate(item: HubFirmware) {
   try {
-    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.id)}/activate`, { method: "POST" });
+    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.id)}/activate`, { method: "POST", changeTarget: item.name + " · " + item.version });
     toast(result.message, "success");
     await load();
   } catch (failure) {

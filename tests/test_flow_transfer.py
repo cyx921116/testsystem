@@ -107,7 +107,7 @@ def check_row(name: str, **cells: Any) -> list[Any]:
 
 def start_run(client: TestClient, definition: dict, sn: str) -> str:
     """保存流程、扫码并启动运行，返回运行 ID。"""
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_flow_transfer"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scanned = client.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id})
@@ -692,7 +692,7 @@ def test_detail_export_import_reports_row_and_column_errors() -> None:
 def test_export_table_endpoints(admin: TestClient) -> None:
     """导出接口：按已保存流程导出，或直接导出编辑器里的草稿；v2 / 校验失败 422；操作工不能 POST。"""
     definition = dict(import_table(template_workbook())["definition"], name="导出接口测试", product_model="PM-1")
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_flow_transfer"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     saved = admin.get(f"/api/scripts/{script_id}").json()["definition"]
@@ -712,7 +712,7 @@ def test_export_table_endpoints(admin: TestClient) -> None:
         "steps": [{"id": "t1", "name": "测试项", "type": "test", "on_fail": "stop", "protocol": "simulator",
                    "timeout_ms": 5000, "retries": 0, "actions": [{"type": "sleep", "duration_ms": 1}]}],
     }
-    v2_created = admin.post("/api/scripts", json={"definition": v2})
+    v2_created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_flow_transfer"}, json={"definition": v2})
     assert v2_created.status_code == 201, v2_created.text
     v2_export = admin.get(f"/api/scripts/{v2_created.json()['id']}/export-table")
     assert v2_export.status_code == 422 and "v1" in v2_export.json()["detail"]

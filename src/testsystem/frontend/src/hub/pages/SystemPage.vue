@@ -5,7 +5,7 @@
  * 云端角色按站点列出各厂的数据量与合计。
  */
 import { computed, reactive } from "vue";
-import { api } from "../../lib/api";
+import { api, apiDownload } from "../../lib/api";
 import { confirmDialog } from "../../stores/confirm";
 import { toast } from "../../stores/toast";
 import { fmtBytes, fmtInt, fmtTime } from "../format";
@@ -96,6 +96,14 @@ async function createBackup() {
     toast((failure as Error).message, "error");
   } finally {
     backups.creating = false;
+  }
+}
+
+async function downloadBackup(name: string) {
+  try {
+    await apiDownload(`/api/hub/backup/${encodeURIComponent(name)}/download`, name);
+  } catch (failure) {
+    toast((failure as Error).message, "error");
   }
 }
 
@@ -257,7 +265,7 @@ async function runPurge() {
                 <td class="num">{{ fmtBytes(item.db_bytes) }}</td>
                 <td class="num">{{ fmtInt(item.firmware_files) }}</td>
                 <td class="row-actions">
-                  <a class="btn btn-secondary btn-small" :href="`/api/hub/backup/${encodeURIComponent(item.name)}/download`" download>下载</a>
+                  <button type="button" class="btn btn-secondary btn-small" @click="downloadBackup(item.name)">下载</button>
                   <button class="btn btn-secondary btn-small" type="button" @click="removeBackup(item)">删除</button>
                 </td>
               </tr>

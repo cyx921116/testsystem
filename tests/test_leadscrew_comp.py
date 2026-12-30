@@ -852,6 +852,27 @@ def test_attachment_path_regex_supports_spaces_and_chinese_suffix(tmp_path: Path
     assert paths == [f], paths
 
 
+def test_attachment_path_from_ratio_prose_collects_real_xlsx(tmp_path: Path) -> None:
+    """现场打印里带 `0.0133 / 0.0131 mm` 比值斜杠时，不能把斜杠后的中文说明误当路径起点而漏掉 Excel。"""
+    f = tmp_path / "光栅尺数据" / "A1SA012602R020075.xlsx"
+    f.parent.mkdir(parents=True)
+    raw = b"real-xlsx-bytes"
+    f.write_bytes(raw)
+    text = (
+        "X 周期纹波表征：补偿前 0.0133 / 0.0131 mm → 补偿后 0.0118 / 0.0128 mm。"
+        f"Excel 已生成：{f}"
+    )
+    paths = edge_ingest._attachment_paths_from_value(text)
+    assert paths == [f], paths
+    bundle_atts = edge_ingest.collect_run_attachments(
+        {"items": [{"item_id": "it-x", "prints": [{"label": "周期纹波表征与附件", "value": text}]}]}, []
+    )
+    assert len(bundle_atts) == 1
+    assert bundle_atts[0]["item_id"] == "it-x"
+    assert bundle_atts[0]["name"] == f.name
+    assert base64.b64decode(bundle_atts[0]["data"]) == raw
+
+
 def test_hub_sn_named_excel_two_runs_no_overwrite_and_sn_indexed(tmp_path) -> None:
     """同一 SN 两次补偿生成同名 `<SN>.xlsx`：本地第二次覆盖原文件后，Hub 两份报告各自留存首次/二次内容，
     且可通过报告列表 SN 搜索、/api/hub/sn/{sn} 精确追溯、报告详情 attachments 索引与下载拿到对应数据。"""

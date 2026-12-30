@@ -25,8 +25,16 @@ const { data, loading, busy, error, updatedAt, refresh } = usePolling<StationSta
 
 const d = computed(() => data.value);
 const showSite = computed(() => hubConsole.cloud && !hubConsole.site);
-/** 有活动数据的工站里利用率最高的（明细表里的“最高利用率”） */
-const best = computed(() => Math.max(0, ...(d.value?.stations.map((item) => item.utilization ?? 0) ?? [])));
+/** 有活动数据的工站里利用率最高的（明细表里的“最高利用率”）；无心跳利用率数据时为 null 显示 “—” */
+const best = computed(() => {
+  if (!d.value?.activity_supported) return null;
+  let max: number | null = null;
+  for (const item of d.value.stations || []) {
+    if (typeof item.utilization !== "number" || !Number.isFinite(item.utilization)) continue;
+    if (max === null || item.utilization > max) max = item.utilization;
+  }
+  return max;
+});
 
 /** 分布：今日 / 近 24 小时按小时出点（字段 hour），更长的区间按天（字段 day） */
 const points = computed(() => d.value?.distribution.points ?? []);

@@ -264,7 +264,8 @@ def test_dashboard_daily_target_only_applies_to_today(hub):
     today = get(client, range="today")
     assert today["kpis"]["daily_target"] == 4
     # 今天 0 点之前测的那些不一定算在今日：达成率只跟本次响应里的产出一致
-    assert today["kpis"]["achievement"] == (round(today["kpis"]["units"] / 4 * 100, 1) if today["kpis"]["units"] else None)
+    # 即使午夜刚过产量为零，只要目标为正，达成率就为 0%。
+    assert today["kpis"]["achievement"] == round(today["kpis"]["units"] / 4 * 100, 1)
     assert len(today["trend"]["points"]) == 24 and today["trend"]["granularity"] == "hour"
     assert get(client, range="24h")["kpis"]["daily_target"] is None
     assert get(client, range="24h")["kpis"]["achievement"] is None

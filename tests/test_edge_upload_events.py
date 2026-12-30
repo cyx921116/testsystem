@@ -115,7 +115,7 @@ def env(tmp_path, monkeypatch):
 
 
 def create_script(client: TestClient, definition: dict) -> int:
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_edge_upload_events"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     return created.json()["id"]
 

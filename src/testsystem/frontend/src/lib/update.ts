@@ -96,6 +96,8 @@ export async function waitForUpdatedService(options: {
   /** 刷新后回到的地址（不含版本参数） */
   reloadTo?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
+  canReload?: () => boolean;
 }): Promise<LastInstall | null> {
   const target = options.target;
   const note = options.note;
@@ -103,32 +105,53 @@ export async function waitForUpdatedService(options: {
   // 旧服务在响应发出 1 秒后才开始停；过了这个时间还活着且不是目标版本，就是回滚后重新起来的旧版本
   const trustResultAfter = Date.now() + 15000;
   const reloadTo = options.reloadTo || "/#/update";
-  const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+  const signal = options.signal;
+  const aborted = () => Boolean(signal?.aborted);
+  const sleep = (ms: number) => new Promise<void>((resolve) => {
+    const timer = window.setTimeout(done, ms);
+    function done() {
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+    if (aborted()) done();
+  });
   note("服务正在重启，页面马上会自动恢复…");
   let wentDown = false;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !aborted()) {
     await sleep(2000);
+    if (aborted()) break;
     let version = "";
     try {
-      const response = await fetch(`/api/health?t=${Date.now()}`, { cache: "no-store" });
+      const response = await fetch(`/api/health?t=${Date.now()}`, { cache: "no-store", signal });
+      if (aborted()) break;
       if (!response.ok) continue;
       version = String(((await response.json()) as { version?: string }).version || "");
     } catch {
+      if (aborted()) break;
       wentDown = true;
       continue; // 服务还没起来
     }
+    if (aborted()) break;
     if (version === target) {
       note(`已更新到 v${target}，正在刷新页面…`);
       await sleep(1200);
+      if (aborted() || (options.canReload && !options.canReload())) {
+        note(`已更新到 v${target}，可手动刷新页面加载新版本`);
+        return null;
+      }
       window.location.href = `${reloadTo}${reloadTo.includes("?") ? "&" : "?"}v=${Date.now()}`;
       return null;
     }
     if (!wentDown && Date.now() < trustResultAfter) continue; // 旧服务还没停：这时读到的安装结果不可信
     note(`服务已恢复（v${version}），但还不是目标版本 ${target}：正在确认安装结果…`);
     const record = await options.lastInstall();
+    if (aborted()) break;
     if (record && record.status === "failed" && record.target === target) return record;
     note(`服务已恢复（v${version}），但还不是目标版本 ${target}：可能已自动回滚，稍后刷新本页查看安装结果`);
   }
+  if (aborted()) return null;
   note("等了 4 分钟还没看到新版本：服务可能在自动回滚，请刷新本页查看安装结果");
   return null;
 }

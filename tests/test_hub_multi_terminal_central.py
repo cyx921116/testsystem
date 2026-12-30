@@ -241,7 +241,7 @@ def _make_script(client: TestClient, name: str, actions: list[dict[str, Any]], s
         "station_code": station_code,
         "steps": [{"type": "test", "id": "s1", "name": "步骤1", "protocol": "carvera", "on_fail": "stop", "actions": actions}],
     }
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_multi_terminal_central"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     sid = int(created.json()["id"])
     uid_row = app_module.database.one("SELECT uid FROM scripts WHERE id = ?", (sid,))
@@ -386,6 +386,40 @@ def test_central_sn_guard_end_to_end_with_real_terminal(term_http, hub_env, monk
     assert s_allow.status_code == 200 and s_allow.json()["can_start"], s_allow.text
     st_allow = client.post("/api/test-runs", json={"sn": "SN-CENTRAL-100", "script_id": script_id, "station": "001"})
     assert st_allow.status_code == 201, st_allow.text
+
+
+def test_sn_lease_retry_and_finish_are_scoped_to_owner(hub_env):
+    http = hub_env.http
+    first = wire_client(enroll_pc(http, "001", "dev_retry_0001", "一号机")["token"], http)
+    second = wire_client(enroll_pc(http, "001", "dev_retry_0002", "二号机")["token"], http)
+    claim = {"sn": "SN-LEASE-ONLY", "run_id": "run_retry", "flow_uid": "flow_shared"}
+    assert first.sn_guard_claim(claim)["allowed"]
+    assert first.sn_guard_claim(claim)["idempotent"]
+    assert not second.sn_guard_check(claim)["allowed"]
+    assert not second.sn_guard_claim(claim)["allowed"]
+    assert not first.sn_guard_claim({**claim, "sn": "SN-OTHER"})["allowed"]
+    assert second.sn_guard_renew({"run_ids": ["run_retry"]})["renewed"] == 0
+    assert second.sn_guard_release(claim)["released"] == 0
+    assert first.sn_guard_renew({"run_ids": ["run_retry"]})["renewed"] == 1
+    stale = run_bundle("RPT-OTHER", station="001", sn="SN-OTHER", run_id="run_retry",
+                       flow_uid="flow_shared", operator="op2")
+    res = http.post("/api/v1/ingest/run", json=stale,
+                    headers={"Authorization": f"Bearer {second.token}"})
+    assert res.status_code == 409
+    assert first.sn_guard_release(claim)["released"] == 1
+    assert first.sn_guard_release(claim)["released"] == 0
+
+
+@pytest.mark.parametrize(("operation", "field"), [
+    ("check", "max_attempts"), ("claim", "lease_ttl_s"), ("renew", "lease_ttl_s"),
+])
+def test_sn_lease_invalid_limits_do_not_create_leases(hub_env, operation, field):
+    token = enroll_pc(hub_env.http, "001", "dev_limits_0001", "一号机")["token"]
+    result = hub_env.http.post(f"/api/v1/sn-guard/{operation}",
+        json={"sn": "SN-LIMITS", "run_id": "run_limits", "run_ids": ["run_limits"], field: "invalid"},
+        headers={"Authorization": f"Bearer {token}"})
+    assert result.status_code == 422 and field in result.text
+    assert hub_env.db.one("SELECT 1 FROM sn_test_leases") is None
 
 
 def test_sn_guard_retest_count_lease_renew_and_ttl_expiry(hub_env):
@@ -587,3 +621,96 @@ def test_bidirectional_user_flow_firmware_latest_wins(tmp_path, monkeypatch):
         push_all(mgr2, dir2)
         rev_after = int(hub_db.one("SELECT COALESCE(MAX(revision),0) AS r FROM firmware")["r"])
         assert rev_before == rev_after, "Hub 下发的固件不应被终端回推形成循环"
+
+
+def test_line_five_devices_reuse_local_ids(hub_env, tmp_path):
+    from testsystem.hub.database import HubDatabase
+
+    http = hub_env.http
+    hub_env.app.state.context.uplink.update_config(
+        {"enabled": True, "url": "http://127.0.0.1:9", "token": "test-site"}
+    )
+    expected = {f"line_pc_{i:05}": f"LSN{i}" for i in range(5)}
+    for i, (key, sn) in enumerate(expected.items()):
+        token = enroll_pc(http, "001", key, key)["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        for seq in (10 - i, 10 - i, 1):
+            for kind, body in [
+                ("flash", {"records": [{"id": 1, "sn": sn, "ok": True}],
+                           "job": {"id": 1, "status": "PASS" if seq > 1 else "OLD"}}),
+                ("aging", {"job": {"id": f"job{i}", "name": "load"},
+                           "cycles": [{"id": 1, "cycle_no": 1, "channel_no": 1, "sn": sn}]}),
+            ]:
+                res = http.post(f"/api/v1/ingest/{kind}", headers=headers, json={
+                    "station": "001", "device_key": "untrusted", "batch_id": f"{kind}-1",
+                    "seq": seq, **body})
+                assert res.status_code == 200, res.text
+    # 将真实发件箱载荷投递给云端站点账号。厂内同号批次不可在发件箱合并，也不可在云端互相覆盖。
+    sites = tmp_path / "sites"
+    _, app = make_hub(tmp_path / "cloud", role="cloud", sites_dir=sites, uplink_autostart=False)
+    with TestClient(app) as cloud:
+        login(cloud)
+        token = cloud.post("/api/hub/sites", json={"code": "line", "name": "line"}).json()["token"]
+        rows = hub_env.db.all("SELECT * FROM sync_outbox WHERE kind IN ('flash.batch','aging.batch')")
+        assert len(rows) == 20  # 5 台 × 2 类 × 2 个不同序号，同序号重试合并
+        for row in rows:
+            result = cloud.post("/api/v1/ingest/" + ingest.BATCH_PATHS[row["kind"]],
+                                headers={"Authorization": f"Bearer {token}"}, json=json.loads(row["payload_json"]))
+            assert result.status_code == 200, result.text
+    for db in (hub_env.db, HubDatabase(sites / "line" / "hub.db")):
+        _assert_line_data(db, expected)
+
+
+def _assert_line_data(db, expected):
+    for table in ("flash_records", "flash_jobs", "aging_cycles"):
+        rows = db.all(f"SELECT * FROM {table} WHERE local_id=1")
+        assert len(rows) == 5, table
+        assert {row["device_key"] for row in rows} == set(expected)
+        for row in rows:
+            if table == "flash_jobs":
+                assert row["status"] == "PASS"
+            else:
+                assert row["sn"] == expected[row["device_key"]]
+
+
+def test_line_forbid_unconfigured_and_disabled():
+    db = SimpleNamespace(setting=lambda k, default: {"sn_offline_policy": "forbid", "sn_hub_guard": False}.get(k, default))
+    assert sn_guard_mod.hub_guard_active(db)
+
+
+def test_line_report_collision_and_ownership(hub_env):
+    http = hub_env.http
+    a, b = [{"Authorization": "Bearer " + enroll_pc(http, "001", key, key)["token"]}
+            for key in ("line_user_0001", "line_user_0002")]
+    body = run_bundle("RPT-LINE", station="001", sn="sn1", run_id="run1", flow_uid="same", operator="op")
+    assert http.post("/api/v1/ingest/run", headers=a, json=body).status_code == 200
+    body["run"]["id"] = "run2"
+    assert http.post("/api/v1/ingest/run", headers=b, json=body).status_code == 409
+    event = {"report_no": "RPT-LINE", "action": "delete", "station": "001"}
+    assert http.post("/api/v1/ingest/report-state", headers=b, json=event).json()["ignored"] is True
+    assert hub_env.db.one("SELECT deleted_at FROM reports WHERE report_no='RPT-LINE'")[0] is None
+
+
+def test_line_migrate_v7_twice(tmp_path):
+    from testsystem.hub.database import HubDatabase, _pk_columns, _table_create_sql
+
+    db = HubDatabase(tmp_path / "hub.db")
+    fields = {
+        "flash_records": "sn, ok, finished_at",
+        "flash_jobs": "sn, seq, created_at",
+        "aging_cycles": "job_id, channel_no, cycle_no, status, started_at",
+    }
+    with db.session() as cn:
+        for table, cols in fields.items():
+            sql = _table_create_sql(table).replace("device_key TEXT NOT NULL DEFAULT '',", "").replace("device_key, ", "")
+            cn.execute(sql)
+            values = ("old", 1, 1, "PASS", "then") if table == "aging_cycles" else ("old", 1, "then")
+            cn.execute(f"INSERT INTO {table}(station_code, local_id, received_at, {cols}) "
+                       f"VALUES ('001',1,'then',{','.join('?' for _ in values)})", values)
+    for _ in range(2):
+        db.initialize(accounts=())
+        with db.session() as cn:
+            for table in fields:
+                assert _pk_columns(cn, table) == ["station_code", "device_key", "local_id"]
+                assert [tuple(r) for r in cn.execute(f"SELECT device_key, local_id FROM {table}")] == [("", 1)]
+            assert cn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"

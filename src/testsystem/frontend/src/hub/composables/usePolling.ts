@@ -17,12 +17,139 @@ export interface Polling<T> {
   refresh: () => Promise<void>;
 }
 
+export interface PollingLoopState {
+  loading: boolean;
+  busy: boolean;
+  error: string;
+  updatedAt: number;
+}
+
+export interface PollingLoopOptions {
+  onResult: (value: any) => void;
+  onState?: (state: PollingLoopState) => void;
+  isPaused?: () => boolean;
+  isHidden?: () => boolean;
+  setTimer?: (callback: () => void, delay: number) => any;
+  clearTimer?: (handle: any) => void;
+  now?: () => number;
+}
+
+/** 与 Vue 生命周期解耦的单飞轮询循环：kick 先清 timer，暂停/隐藏时不排定时器，旧票据也准确递减 inFlight。 */
+export class PollingLoop<T> {
+  private timer: any = null;
+  private sequence = 0;
+  private failures = 0;
+  private stopped = false;
+  private inFlight = 0;
+  private rerun = false;
+  private lastRun: Promise<void> = Promise.resolve();
+  private loading = true;
+  private busy = false;
+  private error = "";
+  private updatedAt = 0;
+  private readonly fetcher: () => Promise<T>;
+  private readonly intervalMs: number;
+  private readonly options: PollingLoopOptions;
+
+  constructor(fetcher: () => Promise<T>, intervalMs: number, options: PollingLoopOptions) {
+    this.fetcher = fetcher;
+    this.intervalMs = intervalMs;
+    this.options = options;
+  }
+
+  private canRun(): boolean {
+    return !this.stopped && !this.options.isPaused?.() && !this.options.isHidden?.();
+  }
+
+  private emit(): void {
+    this.options.onState?.({ loading: this.loading, busy: this.busy, error: this.error, updatedAt: this.updatedAt });
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) {
+      this.options.clearTimer?.(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private scheduleTimer(): void {
+    this.clearTimer();
+    if (!this.canRun() || this.inFlight > 0) return;
+    const delay = this.failures ? Math.max(this.intervalMs, ERROR_RETRY_MS) : this.intervalMs;
+    this.timer = this.options.setTimer?.(() => {
+      this.timer = null;
+      if (!this.canRun()) return;
+      void this.run();
+    }, delay);
+  }
+
+  private run(): Promise<void> {
+    const ticket = ++this.sequence;
+    this.inFlight += 1;
+    this.busy = true;
+    this.emit();
+    const promise = (async () => {
+      try {
+        const result = await this.fetcher();
+        if (this.stopped || ticket !== this.sequence || !this.canRun()) return;
+        this.options.onResult(result);
+        this.error = "";
+        this.updatedAt = this.options.now?.() ?? Date.now();
+        this.failures = 0;
+      } catch (failure) {
+        if (this.stopped || ticket !== this.sequence || !this.canRun()) return;
+        this.error = failure instanceof Error ? failure.message : String(failure);
+        this.failures += 1;
+      } finally {
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        this.busy = this.inFlight > 0;
+        if (ticket === this.sequence || this.inFlight === 0 || !this.canRun()) this.loading = false;
+        this.emit();
+        if (!this.canRun()) {
+          if (this.inFlight === 0) {
+            this.rerun = false;
+            this.clearTimer();
+          }
+          return;
+        }
+        if (this.inFlight > 0) return;
+        if (this.rerun) {
+          this.rerun = false;
+          void this.run();
+        } else {
+          this.scheduleTimer();
+        }
+      }
+    })();
+    this.lastRun = promise;
+    return promise;
+  }
+
+  kick(): Promise<void> {
+    this.clearTimer();
+    this.sequence += 1;
+    if (!this.canRun()) {
+      this.rerun = false;
+      return Promise.resolve();
+    }
+    if (this.inFlight > 0) {
+      this.rerun = true;
+      return this.lastRun;
+    }
+    return this.run();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.rerun = false;
+    this.sequence += 1;
+    this.clearTimer();
+  }
+}
+
 /**
  * 周期拉取一个接口：页面可见时按间隔刷新，切到后台时暂停（回来立刻刷一次），出错后退避重试。
- * 只认最后一次请求的结果：筛选条件连续变化时，先发后到的旧响应不会覆盖新数据。
- *
- * ``sources`` 变化（换了时间范围 / 产品 / 站点）时立刻重新拉取；``paused`` 为真时不发请求
- * （大屏挂着看的人按了“暂停刷新”），恢复后立刻刷一次。
+ * 只认最后一次请求的结果；paused 为真时不发请求，恢复后立刻刷一次。
  */
 export function usePolling<T>(
   fetcher: () => Promise<T>, intervalMs: number, sources: () => unknown, paused?: () => boolean,
@@ -32,68 +159,31 @@ export function usePolling<T>(
   const busy = ref(false);
   const error = ref("");
   const updatedAt = ref(0);
-  let timer = 0;
-  let sequence = 0;
-  let failures = 0;
-  let stopped = false;
 
-  async function refresh(): Promise<void> {
-    const ticket = ++sequence;
-    busy.value = true;
-    try {
-      const result = await fetcher();
-      if (ticket !== sequence) return;
-      data.value = result;
-      error.value = "";
-      updatedAt.value = Date.now();
-      failures = 0;
-    } catch (failure) {
-      if (ticket !== sequence) return;
-      error.value = failure instanceof Error ? failure.message : String(failure);
-      failures += 1;
-    } finally {
-      if (ticket === sequence) {
-        loading.value = false;
-        busy.value = false;
-      }
-    }
-  }
+  const loop = new PollingLoop<T>(fetcher, intervalMs, {
+    onResult: (value) => { data.value = value; },
+    onState: (state) => {
+      loading.value = state.loading;
+      busy.value = state.busy;
+      error.value = state.error;
+      updatedAt.value = state.updatedAt;
+    },
+    isPaused: paused,
+    isHidden: () => document.hidden,
+    setTimer: (callback, delay) => window.setTimeout(callback, delay),
+    clearTimer: (handle) => window.clearTimeout(handle),
+  });
 
-  function schedule() {
-    window.clearTimeout(timer);
-    if (stopped || document.hidden || paused?.()) return;
-    timer = window.setTimeout(async () => {
-      await refresh();
-      schedule();
-    }, failures ? Math.max(intervalMs, ERROR_RETRY_MS) : intervalMs);
-  }
-
-  /** 筛选条件变了 / 恢复刷新：立刻拉一次并重排下一次 */
-  function kick() {
-    sequence += 1;
-    if (paused?.()) return;
-    void refresh();
-    schedule();
-  }
-
-  function onVisibility() {
-    window.clearTimeout(timer);
-    if (!document.hidden && !stopped) {
-      void refresh();
-      schedule();
-    }
-  }
-
+  const onVisibility = () => { void loop.kick(); };
   document.addEventListener("visibilitychange", onVisibility);
   onBeforeUnmount(() => {
-    stopped = true;
-    window.clearTimeout(timer);
+    loop.stop();
     document.removeEventListener("visibilitychange", onVisibility);
   });
-  watch(sources, kick, { immediate: true });
-  if (paused) watch(paused, kick);
+  watch(sources, () => { void loop.kick(); }, { immediate: true });
+  if (paused) watch(paused, () => { void loop.kick(); });
 
-  return { data, loading, busy, error, updatedAt, refresh };
+  return { data, loading, busy, error, updatedAt, refresh: () => loop.kick() };
 }
 
 function prefersReducedMotion(): boolean {

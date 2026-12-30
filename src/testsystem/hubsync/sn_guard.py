@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .client import HubClient, HubError
+from .client import HubClient, HubError, HubResponseError
 from .hub_settings import load_config as load_hub_config
 
 
@@ -13,6 +13,8 @@ def offline_policy(db: Any) -> str:
 
 
 def hub_guard_active(db: Any) -> bool:
+    if offline_policy(db) == "forbid":
+        return True
     if not bool(db.setting("sn_hub_guard", True)):
         return False
     cfg = load_hub_config(db)
@@ -55,9 +57,13 @@ def remote_check(
             "repeat_guard": repeat_guard,
             "max_attempts": max_attempts,
         })
-        if not isinstance(res, dict) or "allowed" not in res:
+        if not isinstance(res, dict) or not isinstance(res.get("allowed"), bool):
             return "offline", None
         return "hub", res
+    except HubResponseError as exc:
+        if 400 <= exc.status < 500 and offline_policy(db) == "forbid":
+            return "hub", {"allowed": False, "reason": "hub_rejected", "message": f"Hub 拒绝请求（HTTP {exc.status}），请检查终端接入与配置"}
+        return "offline", None
     except (HubError, OSError):
         return "offline", None
 
@@ -90,9 +96,13 @@ def remote_claim(
             "max_attempts": max_attempts,
             "lease_ttl_s": lease_ttl_s,
         })
-        if not isinstance(res, dict) or "allowed" not in res:
+        if not isinstance(res, dict) or not isinstance(res.get("allowed"), bool):
             return "offline", None
         return "hub", res
+    except HubResponseError as exc:
+        if 400 <= exc.status < 500 and offline_policy(db) == "forbid":
+            return "hub", {"allowed": False, "reason": "hub_rejected", "message": f"Hub 拒绝请求（HTTP {exc.status}），请检查终端接入与配置"}
+        return "offline", None
     except (HubError, OSError):
         return "offline", None
 

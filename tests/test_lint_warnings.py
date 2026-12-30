@@ -168,7 +168,7 @@ def admin(tmp_path, monkeypatch):
     database = Database(tmp_path / "lint-warnings.db")
     database.initialize()
     monkeypatch.setattr(app_module, "database", database)
-    monkeypatch.setattr(app_module, "executor", "db", database)
+    monkeypatch.setattr(app_module.executor, "db", database)
     monkeypatch.setattr(app_module.auth_service, "db", database)
     client = TestClient(app_module.app)
     assert client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).status_code == 200
@@ -189,5 +189,5 @@ def test_validate_endpoint_returns_warnings_without_blocking(admin: TestClient) 
     assert broken["valid"] is False and "产品型号不能为空" in broken["errors"]
     assert len(broken["warnings"]) == 1  # 编译没过也照常给提醒，改流程时一并看
 
-    saved = admin.post("/api/scripts", json={"definition": risky})
+    saved = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_lint_warnings"}, json={"definition": risky})
     assert saved.status_code == 201, saved.text

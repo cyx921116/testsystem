@@ -286,7 +286,7 @@ def test_bug10_upload_firmware_with_max_length_name_is_rejected_readably(termina
     """报告 FLS-013：255 字符文件名加上暂存目录超过 Windows 路径上限，原来写盘时 500。"""
     client = terminal.client
     response = client.post(
-        "/api/firmware/upload", params={"name": "f" * 251 + ".bin", "version": "1.0.0"}, content=b"binary"
+        "/api/firmware/upload", headers={"X-Change-Note": "Regression: test_blackbox_report_fixes"}, params={"name": "f" * 251 + ".bin", "version": "1.0.0"}, content=b"binary"
     )
     assert response.status_code == 422 and "文件名过长" in response.json()["detail"]
     assert client.get("/api/firmware").json() == []
@@ -296,12 +296,12 @@ def test_bug11_upload_firmware_rejects_windows_illegal_names_without_leaving_gar
     """报告 FLS-016：冒号是 NTFS 交换数据流，原来 500 还在固件仓留下 0 字节宿主文件。"""
     client = terminal.client
     for bad in ("bb:bad.bin", "a<b.bin", "fw|g.bin", "fw?.bin", "fw\"g.bin", "fw.bin.", "CON.bin"):
-        response = client.post("/api/firmware/upload", params={"name": bad, "version": "1.0.0"}, content=b"d")
+        response = client.post("/api/firmware/upload", headers={"X-Change-Note": "Regression: test_blackbox_report_fixes"}, params={"name": bad, "version": "1.0.0"}, content=b"d")
         assert response.status_code == 422, bad
     assert not list(flasher.firmware_dir().glob("bb*")), "固件仓不能留下垃圾文件"
     assert client.get("/api/firmware").json() == []
     # 正常上传照常登记
-    ok = client.post("/api/firmware/upload", params={"name": "main.bin", "version": "1.0.0"}, content=b"\x00bin")
+    ok = client.post("/api/firmware/upload", headers={"X-Change-Note": "Regression: test_blackbox_report_fixes"}, params={"name": "main.bin", "version": "1.0.0"}, content=b"\x00bin")
     assert ok.status_code == 201 and flasher.find_firmware("main.bin")["name"] == "main.bin"
 
 

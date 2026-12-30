@@ -17,6 +17,13 @@ from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .report_item_format import (
+    format_item_expected,
+    format_report_actual,
+    item_print_sections,
+    summarize_assertions,
+)
+
 # Windows 文件名非法字符与路径分隔符：产品型号 / SN 里混入时替换成下划线
 _FILENAME_UNSAFE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 #: 断言 / 控制流明细进 PDF 的 JSON 上限：明细太长会把版面撑爆，截断并注明完整数据在系统里
@@ -74,7 +81,7 @@ def _display(value: Any) -> str:
 
 
 def _print_lines(item: dict[str, Any]) -> str:
-    """「打印变量」动作的输出：一行一条「显示名 = 值」，重试时注明第几次（与页面一致）。"""
+    """「打印变量」动作的输出：一行一条「显示名 = 值」，重试时注明第几次（曲线图条目除外）。"""
     lines = []
     attempts = int(item.get("attempts") or 0)
     for entry in item.get("prints") or []:
@@ -206,7 +213,7 @@ def render_report_pdf(report: dict[str, Any]) -> bytes:
         for label, value in zip(row[::2], row[1::2]):
             cells += [Paragraph(f"<b>{label}</b>", cell_label), Paragraph(str(value), cell_style)]
         info_data.append(cells)
-    info_table = Table(info_data, colWidths=[52, 204, 52, 204], hAlign="LEFT")
+    info_table = Table(info_data, colWidths=[52, 199, 52, 199], splitInRow=1, hAlign="LEFT")
     info_table.setStyle(TableStyle([
         ("GRID", (0, 0), (-1, -1), 0.5, line),
         ("BACKGROUND", (0, 0), (0, -1), head_bg),
@@ -240,25 +247,37 @@ def render_report_pdf(report: dict[str, Any]) -> bytes:
         parts = [f"<b>{esc(item.get('name'))}</b>"]
         if item.get("message"):
             parts.append(f'<font color="#71717a">{esc(item.get("message"))}</font>')
-        prints = _print_lines(item)
-        if prints:
-            parts.append(f'<font color="#0f766e">{esc(prints)}</font>')
-        if item.get("assertions"):
-            parts.append(f'<font size="7" color="#6b7280">断言: {esc(_json_preview(item.get("assertions")))}</font>')
+        for kind, title, block_lines in item_print_sections(item):
+            if kind == "summary":
+                body = "<br/>".join(esc(line) for line in block_lines)
+                parts.append(f'<font color="#0f766e"><b>{esc(title)}</b><br/>{body}</font>')
+            elif kind == "normal":
+                parts.append(f'<font color="#0f766e">{esc(block_lines[0])}</font>')
+            elif kind == "points":
+                body = "<br/>".join(esc(line) for line in block_lines)
+                parts.append(f'<font size="8" color="#115e59"><b>{esc(title)}</b><br/>{body}</font>')
+            else:
+                body = "<br/>".join(esc(line) for line in block_lines)
+                parts.append(f'<font size="7" color="#71717a">{esc(title)}<br/>{body}</font>')
+        assertion_lines = summarize_assertions(item.get("assertions"))
+        if assertion_lines:
+            body = "<br/>".join(esc(line) for line in assertion_lines)
+            parts.append(f'<font size="7" color="#4b5563"><b>断言判定（共 {len(item.get("assertions") or [])} 条）</b><br/>{body}</font>')
         badge_text, badge_color = _STATUS_COLORS.get(status_text, (status_text or "—", "#71717a"))
         item_rows.append([
             Paragraph(str(index), cell_style),
             paragraph_cell(parts),
-            Paragraph(esc(item.get("actual")), cell_style),
-            Paragraph(esc(item.get("expected")), cell_style),
+            Paragraph(esc(format_report_actual(item.get("actual"))), cell_style),
+            Paragraph(esc(format_item_expected(item) or "—"), cell_style),
             Paragraph(str(int(item.get("attempts") or 0)), cell_style),
             Paragraph("—" if status_text == "SKIP" else esc(_format_duration(item.get("duration_ms"))), cell_style),
             Paragraph(f'<font color="{badge_color}"><b>{esc(badge_text)}</b></font>', cell_style),
         ])
     items_table = Table(
         item_rows,
-        colWidths=[20, 228, 68, 68, 24, 53, 52],
+        colWidths=[20, 216, 68, 68, 26, 53, 52],
         repeatRows=1,
+        splitInRow=1,  # 单个测量项的逐点打印就可能超过一整页。
         hAlign="LEFT",
     )
     items_table.setStyle(item_style)
@@ -312,7 +331,7 @@ def render_report_pdf(report: dict[str, Any]) -> bytes:
                 Paragraph(f'<font color="{badge_color}"><b>{esc(badge_text)}</b></font>', cell_style),
                 Paragraph(f'<font size="7">{esc(_json_preview(control.get("details")))}</font>', cell_style),
             ])
-        control_table = Table(control_rows, colWidths=[95, 68, 118, 45, 187], repeatRows=1, hAlign="LEFT")
+        control_table = Table(control_rows, colWidths=[95, 68, 108, 45, 187], repeatRows=1, splitInRow=1, hAlign="LEFT")
         control_table.setStyle(item_style)
         story += [Paragraph("控制流执行记录", heading_style), control_table]
 
@@ -340,7 +359,7 @@ def render_report_pdf(report: dict[str, Any]) -> bytes:
                 Paragraph(esc(_format_duration(record.get("duration_ms"))), cell_style),
                 Paragraph(esc(_format_time(record.get("finished_at"))), cell_style),
             ])
-        flash_table = Table(flash_rows, colWidths=[128, 68, 68, 45, 58, 146], repeatRows=1, hAlign="LEFT")
+        flash_table = Table(flash_rows, colWidths=[128, 68, 68, 45, 58, 136], repeatRows=1, splitInRow=1, hAlign="LEFT")
         flash_table.setStyle(item_style)
         story += [Paragraph("固件烧录记录", heading_style), flash_table]
 

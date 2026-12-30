@@ -9,12 +9,28 @@ import { reactive } from "vue";
 
 const STORAGE_KEY = "pilot.sound";
 
+function readSoundPreference(): string | null {
+  try {
+    return localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeSoundPreference(value: string): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, value);
+  } catch {
+    // 存储被禁用时只影响本次内存开关
+  }
+}
+
 /** 声音开关（所有页面共用）。默认开启。 */
-export const sound = reactive({ enabled: localStorage.getItem(STORAGE_KEY) !== "off" });
+export const sound = reactive({ enabled: readSoundPreference() !== "off" });
 
 export function setSoundEnabled(value: boolean) {
   sound.enabled = value;
-  localStorage.setItem(STORAGE_KEY, value ? "on" : "off");
+  writeSoundPreference(value ? "on" : "off");
 }
 
 let context: AudioContext | null = null;

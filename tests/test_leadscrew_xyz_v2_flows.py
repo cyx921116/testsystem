@@ -85,14 +85,15 @@ def test_v2_six_scripts_static_structure_and_constraints(axis: str, alarm_guard:
         if a["type"] == "send" and str(a["data"]).startswith("G"):
             assert "G91G0" in a["data"] and "F" not in a["data"], a["data"]
 
-    # 2. 到位稳定时间在 1s 内：测量循环里没有 2s 静置，wait_motion settle=400 + sleep=300
+    # 2. 每个轴到位稳定 2s：wait_motion 停稳后有 sleep 2000ms；过冲点不单独采样
     for st in (pre1, pre2, verify):
         loops = [a for a in st["actions"] if a["type"] == "foreach" and a.get("variable") == "pos"]
-        assert len(loops) == (1 if st is verify else 1)  # pre1 1 轮、pre2 1 轮、verify 也只测 1 趟
+        assert len(loops) == 1
         lp = loops[0]
-        assert all(s["duration_ms"] != 2000 for s in lp["actions"] if s["type"] == "sleep")
-        assert any(a.get("operation") == "wait_motion" and a["params"]["settle_ms"] == 400 for a in lp["actions"])
-        assert any(a["type"] == "sleep" and a["duration_ms"] == 300 for a in lp["actions"])
+        assert any(a["type"] == "sleep" and a["duration_ms"] == 2000 for a in lp["actions"])
+        # 循环体内只读 4 次光栅（1 组去极值采样），辅助路点 wp1 不触发采样
+        assert len([a for a in lp["actions"] if a.get("operation") == f"读取{axis}轴坐标"]) == 4
+        assert any(a.get("variable") == "tm_wp1" for a in lp["actions"] if a["type"] == "calc")
 
     # 3. 光栅只读本轴通道：绝不对 Y 脚本出现 读取X轴坐标，manual_jog 配置 grating_axis
     gr_ops = [a["operation"] for a in _walk([act for st in compiled["steps"] for act in st["actions"]])
@@ -117,21 +118,45 @@ def test_v2_six_scripts_static_structure_and_constraints(axis: str, alarm_guard:
     lp1 = next(a for a in pre1["actions"] if a["type"] == "foreach" and a.get("variable") == "pos")
     lp2 = next(a for a in pre2["actions"] if a["type"] == "foreach" and a.get("variable") == "pos")
     l1, l2 = lp1["actions"], lp2["actions"]
-    s_l1 = json.dumps(l1, ensure_ascii=False).replace("b1_", "BX_").replace(f"b{ax}_data1", "DATA").replace(f"b{ax}_err1", "ERR")
-    s_l2 = json.dumps(l2, ensure_ascii=False).replace("b2_", "BX_").replace(f"b{ax}_data2", "DATA").replace(f"b{ax}_err2", "ERR")
+    s_l1 = json.dumps(l1, ensure_ascii=False).replace("b1_", "BX_").replace(f"b{ax}d1", "DATA").replace(f"b{ax}e1", "ERR")
+    s_l2 = json.dumps(l2, ensure_ascii=False).replace("b2_", "BX_").replace(f"b{ax}d2", "DATA").replace(f"b{ax}e2", "ERR")
     s_l1 = s_l1.replace("补偿前第1轮", "ROUND")
     s_l2 = s_l2.replace("补偿前第2轮", "ROUND")
     assert s_l1 == s_l2
 
-    # 5. 校验点为正反向等距点：X 16 点步距 40、Y 14 点步距 30、Z 12 点步距 20，只测一趟，判据最大误差 ≤0.02
+    # 校准前点位：图片正向前两格预压 20、10 与末列过冲 282/182/102 均不进测量数组；循环外有独立预压辅助走位
+    p_exp = builder.pre_measured_positions(axis)
+    assert pre1["actions"][0]["value"] == p_exp and pre2["actions"][0]["value"] == p_exp
+    assert 10 not in p_exp  # 预压回退点 10 不参与计算
+    assert p_exp[0] == 20 and p_exp[1] == 40  # 首个正式测量点是图片第 3 格的 20（起始预压 20 不记入）
+    max_p = max(builder.IMAGE_REVERSE[axis])
+    assert max_p + 2 not in p_exp  # 282/182/102 不参与计算
+    assert len(p_exp) == {"X": 29, "Y": 19, "Z": 11}[axis]
+    # 脉冲斜率拟合分子必须覆盖全部正、反向正式测点下标 0..N-1（反向点同样参与 LSQ 计算）
+    slope_calcs = [a["expression"] for a in pre2["actions"] if a["type"] == "calc" and a["variable"].startswith("sxy_c")]
+    slope_blob = "".join(slope_calcs)
+    d1_refs = {int(m.group(1)) for m in re.finditer(rf"\$\{{b{ax}d1\.(\d+)\}}", slope_blob)}
+    assert d1_refs == set(range(len(p_exp))), (sorted(d1_refs), len(p_exp))
+    for st in (pre1, pre2):
+        idx_lp = next(i for i, a in enumerate(st["actions"]) if a["type"] == "foreach" and a.get("variable") == "pos")
+        pre_moves = [a for a in st["actions"][:idx_lp] if a.get("operation") == "move_machine"]
+        pre_calcs = [a for a in st["actions"][:idx_lp] if a["type"] == "calc" and a.get("variable") in ("pre_pos_20", "pre_pos_10")]
+        # 循环前预压辅助动作：calc 算 20 与 10 两个目标 + 2 次 move_machine + 1 次停稳
+        assert len(pre_moves) == 2 and len(pre_calcs) == 2
+        assert pre_moves[0]["params"]["position"] == "${pre_pos_20}" and pre_moves[1]["params"]["position"] == "${pre_pos_10}"
+        assert "*20" in pre_calcs[0]["expression"] and "*10" in pre_calcs[1]["expression"]
+
+    # 5. 校验点按 ISO 全行程等间距目标点 + 一趟正反向循环：15/13/11 点，判据最大误差 ≤0.02
     v_pos, v_labels = builder.verify_table(axis)
     assert verify["actions"][0]["value"] == v_pos and len(v_pos) == len(v_labels)
     vlp = next(a for a in verify["actions"] if a["type"] == "foreach" and a.get("variable") == "pos")
-    assert vlp["items"] == "${" + f"v_pos_list_{ax}" + "}"
-    n_fwd = len(v_pos) // 2
-    fwd = v_pos[:n_fwd]
-    step = builder.VERIFY_STEP[axis]
-    assert fwd == [i * step for i in range(n_fwd)]
+    assert vlp["items"] == "${" + f"vpl_{ax}" + "}"
+    step = builder.ISO_VERIFY_STEP[axis]
+    # 直接核对正向段 = 0..max 等距，反向段 = 最大点前一位递减到 0
+    pos_max_idx = v_pos.index(max(v_pos))
+    assert v_pos[:pos_max_idx + 1] == list(range(0, max_p + 1, step))
+    assert v_pos[pos_max_idx + 1:] == list(range(max_p - step, -1, -step))
+    assert len(v_pos) == {"X": 15, "Y": 13, "Z": 11}[axis]
     assert len(verify["charts"]) == 3 and verify["charts"][0]["auto_open"] is True
     assert all(c["x_labels"] == v_labels for c in verify["charts"])
 
@@ -507,3 +532,85 @@ def test_x_alarm_guard_v2_recovers_both_alarm_types_with_g0(tmp_path: Path, monk
     v_pos, _ = builder.verify_table("X")
     assert len(main_c["series"][0]["points"]) == len(v_pos)
     assert max(abs(v) for v in main_c["series"][0]["points"]) <= 0.02
+
+
+def test_manual_jog_reset_mcu_command_unit_and_open_interaction(tmp_path: Path, monkeypatch) -> None:
+    from pydantic import ValidationError
+    from testsystem.app import JogCommandPayload
+
+    assert JogCommandPayload(interaction_id="i1", command="reset_mcu").command == "reset_mcu"
+    with pytest.raises(ValidationError):
+        JogCommandPayload(interaction_id="i1", command="reboot")
+
+    m_ops: list[tuple[str, dict[str, Any]]] = []
+
+    class Machine:
+        state = "Idle"
+        mpos = [-1.0, -2.0, -3.0]
+
+        def execute(self, op: str, params: dict[str, Any]):
+            m_ops.append((op, dict(params)))
+            if op == "reset":
+                return "Rebooting machine in 3 seconds..."
+            if op == "wait_for":
+                return {"state": "Idle", "mpos": list(self.mpos)}
+            return {"state": self.state, "mpos": list(self.mpos)}
+
+    monkeypatch.setattr(executor_module, "_sleep", lambda s, cancel=None, abort=None: None)
+    ex = ExecutorClass.__new__(ExecutorClass)
+    st = ex._run_manual_jog_command(Machine(), "reset_mcu", {}, ["X"])
+    assert st["mcu_reset"] is True and st["state"] == "Idle"
+    ops = [o for o, _ in m_ops]
+    assert ops[:2] == ["reset", "wait_for"] and m_ops[1][1]["expected"] == "Idle"
+
+    # 走真实 open manual_jog 交互闭包 + simulator 机器：确认通过 executor.manual_jog 下发 reset_mcu 能复位并回到 Idle
+    db_path = tmp_path / "jog_reset.db"
+    db = Database(db_path)
+    db.initialize()
+    row = db.one("SELECT config_json FROM protocol_configs WHERE name = 'carvera'")
+    cfg = json.loads(row["config_json"])
+    cfg["transport"] = "simulator"
+    with db.transaction() as conn:
+        conn.execute("UPDATE protocol_configs SET config_json = ? WHERE name = 'carvera'", (json_dumps(cfg),))
+    flow = {
+        "schema_version": 2, "name": "重启MCU弹窗测试", "product_model": "P", "variables": {}, "subflows": {},
+        "steps": [{"type": "test", "id": "j1", "name": "手调", "protocol": "carvera", "timeout_ms": 120000, "retries": 0,
+                   "actions": [{"type": "manual_jog", "message": "调试", "axes": ["X"], "grating_axis": "X"}]}],
+    }
+    compiled = compile_script(flow, comm_items={"carvera": "carvera"}, comm_configs={"carvera": {}})
+    now = utc_now()
+    with db.transaction() as conn:
+        cur = conn.execute(
+            "INSERT INTO scripts(uid, name, product_model, station_code, definition_json, step_count, created_at, updated_at) "
+            "VALUES (?, ?, 'P', '', ?, 1, ?, ?)", (new_id("flow"), compiled["name"], json_dumps(compiled), now, now),
+        )
+        sid = int(cur.lastrowid)
+        conn.execute("INSERT OR IGNORE INTO products(sn, product_model, first_seen_at) VALUES ('SNRST', 'P', ?)", (now,))
+        run_id = new_id("run")
+        conn.execute(
+            "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
+            "station, operator, status, debug, ask_on_fail, started_at) VALUES (?, 'SNRST', 'P', ?, 1, ?, 'ST', 'op', 'RUNNING', 1, 0, ?)",
+            (run_id, sid, json_dumps(compiled), now),
+        )
+    executor = ExecutorClass(db)
+    worker = threading.Thread(target=lambda: executor._run_safely(run_id), daemon=True)
+    worker.start()
+    try:
+        iid = None
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            jogs = [s for s in executor.interaction_states(run_id) if s["kind"] == "manual_jog"]
+            if jogs:
+                iid = jogs[0]["id"]
+                break
+            time.sleep(0.03)
+        assert iid is not None
+        st_after = executor.manual_jog(run_id, iid, "reset_mcu", {})
+        assert st_after["mcu_reset"] is True and st_after["state"] == "Idle"
+        assert executor.interaction_response(run_id, iid, "manual_jog", None)[0] == "ok"
+        worker.join(timeout=20)
+        assert not worker.is_alive()
+    finally:
+        if worker.is_alive():
+            executor.terminate_run(run_id)
+            worker.join(timeout=5)

@@ -23,6 +23,8 @@ export interface Assertion {
   actual: unknown;
   operator: string;
   expected?: unknown;
+  /** 断言检查项短名称（可选）：报告断言明细优先按它展示和分组 */
+  label?: string;
 }
 
 /** 控制流节点：公共字段 + 各类型专属字段（按 type 取用）。 */

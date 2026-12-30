@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import sqlite3
 import time
 import zipfile
 from pathlib import Path
@@ -34,7 +33,7 @@ builder = _load_builder()
 
 @pytest.fixture(scope="module")
 def v3_json(tmp_path_factory):
-    """用仓库种子库里的脚本 23 底稿 + 随库 TFcard zip / 固件 blob 现场生成，不依赖 D:\\烧录器 本地目录。"""
+    """用固定的脚本 23 旧版步骤 + 随库 TFcard zip / 固件 blob 现场生成，不依赖 D:\\烧录器 本地目录。"""
     source = tmp_path_factory.mktemp("tfcard_a1satc")
     with zipfile.ZipFile(TF_ZIP) as bundle:
         for info in bundle.infolist():
@@ -46,11 +45,9 @@ def v3_json(tmp_path_factory):
     builder.sd_flow.TF_SOURCE_ROOT = source
     builder.sd_flow.FW_LOCAL_PKG = str(FW_BLOB)
     try:
-        conn = sqlite3.connect(f"file:{SEED_DB}?mode=ro&immutable=1", uri=True)
-        row = conn.execute("SELECT definition_json FROM scripts WHERE id = 23").fetchone()
-        conn.close()
-        assert row is not None, "种子库里没有 scripts.id=23"
-        patched = builder.build_definition(json.loads(row[0]))
+        # f0186a1 的旧版手动夹刀、信号与机型步骤。当前库已改为自动判刀条件分支。
+        source_flow = Path(__file__).parent / "fixtures" / "a1s_script23_pre_auto.json"
+        patched = builder.build_definition(json.loads(source_flow.read_text(encoding="utf-8")))
         compiled = builder.ref.compile_for_db(str(SEED_DB), patched)
     finally:
         builder.sd_flow.TF_SOURCE_ROOT, builder.sd_flow.FW_LOCAL_PKG = old_root, old_pkg
@@ -147,7 +144,7 @@ def v3_sim_client(tmp_path, monkeypatch):
 
 def _run_steps(client: TestClient, steps: list[dict]) -> dict:
     flow = {"schema_version": 2, "name": "JSON局部仿真", "product_model": "05-MA_A1S", "variables": {}, "steps": steps}
-    created = client.post("/api/scripts", json={"definition": flow})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_script23_json_v3"}, json={"definition": flow})
     assert created.status_code == 201, created.text
     sid = created.json()["id"]
     sn = "A1SA012601R0100017"

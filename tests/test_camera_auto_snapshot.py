@@ -192,7 +192,7 @@ def test_six_camera_views_keep_2nd_and_3rd_even_when_first_attempt_fails(tmp_pat
             for i, sid in enumerate(step_ids, start=1)
         ],
     }
-    created = client.post("/api/scripts", json={"definition": script_def})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_camera_auto_snapshot"}, json={"definition": script_def})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     assert client.post("/api/test-runs/scan", json={"sn": "SN-CAM-0001", "script_id": script_id}).status_code == 200

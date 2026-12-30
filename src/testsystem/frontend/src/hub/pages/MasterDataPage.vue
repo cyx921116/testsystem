@@ -4,7 +4,7 @@
  * 编号是流程、报告、终端里的标识，创建后不能改；仍被流程或工站引用的不能删（服务端会拒绝并说明）。
  * 云端角色只读（要改请到对应厂的主服务端上）。
  */
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { api } from "../../lib/api";
 import { confirmDialog } from "../../stores/confirm";
 import { hasFeature } from "../../stores/session";
@@ -77,27 +77,38 @@ const counts = computed(() => ({
   stations: { total: stations.value.length, enabled: stations.value.filter((item) => item.enabled).length },
 }));
 
+let sequence = 0;
 async function load() {
+  const ticket = ++sequence;
   try {
     const [list, group] = await Promise.all([
       api<{ items: HubProduct[] }>(`/api/mes/products${buildQuery({ include_disabled: "true" })}`),
       api<{ items: HubStation[] }>(`/api/mes/stations${buildQuery({ include_disabled: "true" })}`),
     ]);
+    if (ticket !== sequence) return;
     products.value = list.items;
     stations.value = group.items;
     error.value = "";
   } catch (failure) {
+    if (ticket !== sequence) return;
     error.value = (failure as Error).message;
   } finally {
-    loading.value = false;
+    if (ticket === sequence) loading.value = false;
   }
+}
+
+function schedule() {
+  sequence++;
+  loading.value = true;
+  void load();
 }
 
 /** 增删改之后：刷新本页，也刷新各页面筛选下拉里的清单 */
 async function reload() {
   await Promise.all([load(), loadOptions(true)]);
 }
-watch(() => hubConsole.site, () => { loading.value = true; void load(); }, { immediate: true });
+watch(() => hubConsole.site, schedule, { immediate: true });
+onBeforeUnmount(() => { sequence++; });
 
 // ---------- 编辑 ----------
 

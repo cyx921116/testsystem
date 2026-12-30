@@ -8,7 +8,9 @@
  */
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { ApiError, api } from "../../lib/api";
+import { askChangeNote } from "../../lib/changeNote";
 import { downloadText } from "../../lib/format";
+import { draftStampOf, draftTokenFromError, overwriteFailureMessage, overwriteWithRebase } from "../../lib/flowChangeState";
 import type { ScriptInfo } from "../../lib/types";
 import { confirmDialog } from "../../stores/confirm";
 import { data, loadScripts } from "../../stores/data";
@@ -156,7 +158,7 @@ async function publish() {
   if (id === null || busy.value) return;
   busy.value = true;
   try {
-    const result = await api<{ message: string }>(`/api/scripts/${id}/publish`, { method: "POST" });
+    const result = await api<{ message: string }>(`/api/scripts/${id}/publish?expected_draft_at=${encodeURIComponent(hubMode.draftSavedAt)}`, { method: "POST", changeTarget: current.value?.name });
     toast(result.message, "success");
     distOpen.value = true;
     await afterWrite(id);
@@ -168,10 +170,27 @@ async function publish() {
   }
 }
 
-async function discard() {
-  const id = hubMode.flowId;
-  if (id === null || busy.value) return;
-  const flow = current.value;
+async function refreshLatestDraftStamp(id: number): Promise<void> {
+  try {
+    const full = await api<ScriptInfo>(`/api/scripts/${id}`);
+    const stamp = draftStampOf(full);
+    if (stamp && hubMode.flowId === id) hubMode.draftSavedAt = stamp;
+    if (stamp && conflict.id === id) {
+      conflict.draftAtToken = stamp;
+      conflict.draftAt = stamp;
+    }
+    await loadDraftMeta();
+  } catch {
+    // 拉取失败时保留现有提示，连通性由全局回调处理
+  }
+}
+
+async function discard(expectedDraftAt?: string, fromConflict = false): Promise<boolean> {
+  if (busy.value || (fromConflict && conflict.busy)) return false;
+  const id = fromConflict ? conflict.id : hubMode.flowId;
+  if (id === null || id === undefined) return false;
+  const flow = data.scripts.find((item) => item.id === id) ?? null;
+  const reviewedAt = typeof expectedDraftAt === "string" ? expectedDraftAt : hubMode.draftSavedAt;
   const unpublished = !flow || !flow.published || !Number(flow.version);
   const ok = await confirmDialog({
     title: unpublished ? "移除这份未发布草稿？" : "放弃这份草稿？",
@@ -181,16 +200,28 @@ async function discard() {
     confirmLabel: unpublished ? "移除草稿" : "放弃草稿",
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || busy.value) return false;
   busy.value = true;
+  if (fromConflict) conflict.busy = true;
   try {
-    await api(`/api/scripts/${id}/draft/discard`, { method: "POST" });
+    await api(`/api/scripts/${id}/draft/discard?expected_draft_at=${encodeURIComponent(reviewedAt)}`, { method: "POST" });
     toast(unpublished ? "未发布草稿已移除" : "草稿已放弃，正式版本不受影响", "success");
     await afterWrite(id);
+    if (fromConflict) conflict.open = false;
+    return true;
   } catch (failure) {
     toast((failure as Error).message, "error");
+    if (failure instanceof ApiError && failure.status === 409) {
+      // 草稿时间戳已被别人推进：重新同步列表、编辑器 draftSavedAt 与冲突框 token，避免下次还拿旧值撞 409
+      await afterWrite(id);
+      const token = draftTokenFromError(failure);
+      if (token && conflict.id === id) { conflict.draftAtToken = token; conflict.draftAt = token; }
+      await refreshLatestDraftStamp(id);
+    }
+    return false;
   } finally {
     busy.value = false;
+    if (fromConflict) conflict.busy = false;
   }
 }
 
@@ -201,7 +232,7 @@ const DIFF_LIMIT = 80;
 const DIFF_KIND_TEXT: Record<DiffRow["kind"], string> = { added: "新增", removed: "删除", changed: "修改" };
 
 const conflict = reactive({
-  open: false, busy: false, id: 0,
+  open: false, busy: false, id: 0, rebased: false,
   remoteVersion: 0, remoteName: "", remoteUpdatedAt: "",
   draftBy: "", draftAt: "", draftAtToken: "",
   publishedDefinition: null as unknown, draftDefinition: null as unknown,
@@ -272,7 +303,7 @@ async function onPublishConflict(id: number, failure: ApiError) {
     return;
   }
   Object.assign(conflict, {
-    id,
+    id, rebased: false,
     remoteVersion: currentFlow.version, remoteName: published.name || currentFlow.name, remoteUpdatedAt: currentFlow.updated_at,
     draftBy: currentFlow.draft.saved_by, draftAt: currentFlow.draft.saved_at, draftAtToken: currentFlow.draft.saved_at,
     publishedDefinition: published.definition, draftDefinition: currentFlow.draft.definition,
@@ -281,31 +312,53 @@ async function onPublishConflict(id: number, failure: ApiError) {
   conflict.open = true;
 }
 
-/** 「用草稿覆盖并发布」：把草稿的基线换成当前正式版本（rebase）后再发布，版本号接着正式版本往上加。 */
+/** 「用草稿覆盖并发布」：askChangeNote 只问一次，PUT rebase 与 publish 共用同一 note；PUT 后立刻回写新 token。 */
 async function overwrite() {
-  if (conflict.busy) return;
+  if (conflict.busy || busy.value) return;
   conflict.busy = true;
+  let note: string;
   try {
-    await api(`/api/scripts/${conflict.id}`, {
-      method: "PUT",
-      body: { definition: conflict.draftDefinition, rebase: true, expected_draft_at: conflict.draftAtToken || undefined },
+    note = await askChangeNote("用草稿覆盖并发布", conflict.remoteName || String(conflict.id));
+  } catch (failure) {
+    conflict.busy = false;
+    toast((failure as Error).message, "error");
+    return;
+  }
+  try {
+    const result = await overwriteWithRebase(conflict, note, {
+      put: (url, body, changeNote) => api<ScriptInfo>(url, { method: "PUT", body, changeNote, changeTarget: conflict.remoteName }),
+      publish: (url, changeNote, targetName) => api<{ message: string }>(url, {
+        method: "POST", changeNote, changeTarget: targetName || conflict.remoteName,
+      }),
+      onToken: (token) => {
+        conflict.draftAtToken = token;
+        conflict.draftAt = token;
+        if (hubMode.flowId === conflict.id) hubMode.draftSavedAt = token;
+        const summary = data.scripts.find((item) => item.id === conflict.id);
+        if (summary) { summary.has_draft = true; summary.draft_saved_at = token; }
+      },
     });
-    const result = await api<{ message: string }>(`/api/scripts/${conflict.id}/publish`, { method: "POST" });
     toast(result.message, "success");
     conflict.open = false;
     distOpen.value = true;
     await afterWrite(conflict.id);
   } catch (failure) {
-    toast((failure as Error).message, "error");
+    toast(overwriteFailureMessage(conflict.rebased, failure), "error");
+    if (conflict.rebased) {
+      // PUT 已落盘：保留对比框供直接重试发布（跳过重复 PUT），同时刷新本地列表与草稿信息
+      if (hubMode.flowId === conflict.id && conflict.draftAtToken) hubMode.draftSavedAt = conflict.draftAtToken;
+      await loadScripts().catch(() => undefined);
+      await loadDraftMeta();
+    }
   } finally {
     conflict.busy = false;
   }
 }
 
-/** 冲突框里选「放弃草稿」：关掉对比框，走和发布条上一样的放弃流程。 */
+/** 冲突框里选「放弃草稿」：放弃成功后才关对比框；失败保留冲突上下文并同步最新草稿时间戳。 */
 async function discardFromConflict() {
-  conflict.open = false;
-  await discard();
+  if (busy.value || conflict.busy) return;
+  await discard(conflict.draftAtToken, true);
 }
 
 function downloadPublished() {
@@ -379,10 +432,10 @@ onBeforeUnmount(() => window.clearInterval(listTimer));
           </div>
         </template>
         <div class="bar-actions">
-          <button v-if="current?.published && current.has_draft" class="btn btn-ghost btn-small" type="button" :disabled="busy" @click="discard">
+          <button v-if="current?.published && current.has_draft" class="btn btn-ghost btn-small" type="button" :disabled="busy || conflict.busy" @click="discard()">
             <Icon name="trash" />放弃草稿
           </button>
-          <button class="btn btn-primary btn-small" type="button" :disabled="!canPublish || busy" :title="publishHint" @click="publish">
+          <button class="btn btn-primary btn-small" type="button" :disabled="!canPublish || busy || conflict.busy" :title="publishHint" @click="publish">
             <Icon name="cloud-up" />{{ busy ? "处理中…" : "发布并下发" }}
           </button>
         </div>

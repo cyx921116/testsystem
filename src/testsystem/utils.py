@@ -22,6 +22,16 @@ from typing import Any
 from urllib.parse import quote
 
 
+def trash_revision(connection: Any) -> str:
+    """在列表读取或清空事务中计算回收站的版本，涵盖未显示的其他页。"""
+    digest = hashlib.sha256()
+    for row in connection.execute(
+        "SELECT report_no, run_id, deleted_at FROM reports WHERE deleted_at IS NOT NULL ORDER BY report_no"
+    ):
+        digest.update(json_dumps(list(row)).encode("utf-8"))
+    return digest.hexdigest()
+
+
 def utc_now() -> str:
     """返回 UTC 当前时间的 ISO-8601 字符串（毫秒精度，Z 后缀），全系统统一的时间格式。"""
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")

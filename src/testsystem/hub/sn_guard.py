@@ -22,6 +22,18 @@ from .devices import SITE_WIDE, device_dependency
 DEFAULT_LEASE_TTL_S = 1800
 
 
+def _limit(payload: dict[str, Any], key: str, default: int) -> int:
+    value = payload.get(key)
+    if value is None or value == "":
+        return default
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise ValueError
+        return int(value) or default
+    except ValueError as exc:
+        raise HTTPException(422, f"{key} 必须是整数") from exc
+
+
 def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -42,6 +54,7 @@ def _evaluate(
     params: dict[str, Any],
     *,
     now_iso: str,
+    device_id: str,
     run_id: str = "",
     is_claim: bool = False,
 ) -> dict[str, Any]:
@@ -49,7 +62,7 @@ def _evaluate(
     flow_uid = str(params.get("flow_uid") or "").strip()
     product_model = str(params.get("product_model") or "").strip()
     repeat_guard = bool(params.get("repeat_guard", True))
-    max_attempts = max(1, int(params.get("max_attempts") or 1)) if repeat_guard else 0
+    max_attempts = max(1, _limit(params, "max_attempts", 1)) if repeat_guard else 0
 
     if not sn:
         return {
@@ -75,7 +88,9 @@ def _evaluate(
     passed = bool(stats is not None and (stats["pass_n"] or 0) > 0)
 
     lease = _one(q, "SELECT * FROM sn_test_leases WHERE sn = ? AND expires_at > ?", (sn, now_iso))
-    if is_claim and lease is not None and run_id and str(lease["run_id"]) == str(run_id):
+    same_run = (lease is not None and bool(run_id) and lease["run_id"] == run_id
+                and lease["device_id"] == device_id and lease["flow_uid"] == flow_uid[:120])
+    if is_claim and same_run:
         return {
             "ok": True, "allowed": True, "reason": "ok", "message": "本运行已持有 SN 预占（幂等重试）",
             "passed": passed, "attempts": attempts, "server_time": now_iso, "idempotent": True,
@@ -94,12 +109,15 @@ def _evaluate(
     elif repeat_guard and max_attempts > 0 and attempts >= max_attempts:
         reason = "max_attempts"
         message = f"该 SN 在本流程复测次数已用完（Hub 全局已测 {attempts}/{max_attempts} 次），禁止重复测试"
-    elif lease is not None and (not run_id or str(lease["run_id"]) != str(run_id)):
+    elif lease is not None and not same_run:
         reason = "sn_busy"
         message = (
             f"该 SN 正在其它终端测试中（工站 {lease['station_code'] or '-'}，操作员 {lease['operator'] or '-'}），"
             "请等它结束再测"
         )
+    elif is_claim and _one(q, "SELECT 1 FROM sn_test_leases WHERE run_id = ? AND expires_at > ?", (run_id, now_iso)):
+        reason = "run_conflict"
+        message = "该运行编号已用于另一台产品，请重新扫码"
 
     return {
         "ok": True,
@@ -125,28 +143,28 @@ def create_sn_guard_router(ctx: Any) -> APIRouter:
     def check(payload: dict[str, Any] = Body(...), device: Any = Depends(require_device)) -> dict[str, Any]:
         db = _db_and_check(device)
         now_iso, _ = _clock(DEFAULT_LEASE_TTL_S)
-        return _evaluate(db, payload, now_iso=now_iso, run_id=str(payload.get("run_id") or ""), is_claim=False)
+        return _evaluate(db, payload, now_iso=now_iso, device_id=str(device["device_id"] or ""),
+                         run_id=str(payload.get("run_id") or "").strip())
 
     @router.post("/claim")
     def claim(payload: dict[str, Any] = Body(...), device: Any = Depends(require_device)) -> dict[str, Any]:
         db = _db_and_check(device)
         run_id = str(payload.get("run_id") or "").strip()
         sn = str(payload.get("sn") or "").strip()
+        device_id = str(device["device_id"] or "")
         if not run_id or len(run_id) > 80:
             raise HTTPException(422, "claim 需要有效的 run_id")
         if not sn:
             now_iso, _ = _clock(DEFAULT_LEASE_TTL_S)
-            return _evaluate(db, payload, now_iso=now_iso, run_id=run_id, is_claim=True)
+            return _evaluate(db, payload, now_iso=now_iso, device_id=device_id, run_id=run_id, is_claim=True)
 
-        ttl_raw = payload.get("lease_ttl_s")
-        ttl_s = max(300, min(int(ttl_raw or DEFAULT_LEASE_TTL_S), 86400))
+        ttl_s = max(300, min(_limit(payload, "lease_ttl_s", DEFAULT_LEASE_TTL_S), 86400))
         now_iso, expires_iso = _clock(ttl_s)
         with db.transaction() as connection:
             connection.execute("DELETE FROM sn_test_leases WHERE expires_at <= ?", (now_iso,))
-            verdict = _evaluate(connection, payload, now_iso=now_iso, run_id=run_id, is_claim=True)
+            verdict = _evaluate(connection, payload, now_iso=now_iso, device_id=device_id, run_id=run_id, is_claim=True)
             if not verdict.get("allowed"):
                 return verdict
-            device_id = str(device["device_id"] or "")
             connection.execute(
                 "INSERT INTO sn_test_leases(sn, flow_uid, run_id, device_id, operator, station_code, started_at, expires_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
@@ -156,7 +174,7 @@ def create_sn_guard_router(ctx: Any) -> APIRouter:
                 "ELSE excluded.started_at END, expires_at = excluded.expires_at",
                 (
                     sn,
-                    str(payload.get("flow_uid") or "")[:120],
+                    str(payload.get("flow_uid") or "").strip()[:120],
                     run_id,
                     device_id,
                     str(payload.get("operator") or "")[:64],
@@ -176,7 +194,8 @@ def create_sn_guard_router(ctx: Any) -> APIRouter:
         if not run_id:
             return {"ok": True, "released": 0}
         with db.transaction() as connection:
-            cur = connection.execute("DELETE FROM sn_test_leases WHERE run_id = ?", (run_id,))
+            cur = connection.execute("DELETE FROM sn_test_leases WHERE run_id = ? AND device_id = ?",
+                                     (run_id, str(device["device_id"] or "")))
             released = int(cur.rowcount or 0)
         return {"ok": True, "released": released}
 
@@ -187,14 +206,14 @@ def create_sn_guard_router(ctx: Any) -> APIRouter:
         run_ids = [str(item).strip() for item in raw_ids if str(item or "").strip()][:100]
         if not run_ids:
             return {"ok": True, "renewed": 0}
-        ttl_raw = payload.get("lease_ttl_s")
-        ttl_s = max(300, min(int(ttl_raw or DEFAULT_LEASE_TTL_S), 86400))
+        ttl_s = max(300, min(_limit(payload, "lease_ttl_s", DEFAULT_LEASE_TTL_S), 86400))
         now_iso, expires_iso = _clock(ttl_s)
         placeholders = ",".join("?" for _ in run_ids)
         with db.transaction() as connection:
             cur = connection.execute(
-                f"UPDATE sn_test_leases SET expires_at = ? WHERE run_id IN ({placeholders}) AND expires_at > ?",
-                (expires_iso, *run_ids, now_iso),
+                f"UPDATE sn_test_leases SET expires_at = ? WHERE run_id IN ({placeholders}) "
+                "AND device_id = ? AND expires_at > ?",
+                (expires_iso, *run_ids, str(device["device_id"] or ""), now_iso),
             )
             renewed = int(cur.rowcount or 0)
         return {"ok": True, "renewed": renewed}

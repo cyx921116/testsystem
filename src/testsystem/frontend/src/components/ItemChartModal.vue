@@ -39,12 +39,17 @@ const visibleBlocks = computed(() => {
   return activeTab.value >= 0 && activeTab.value < all.length ? [all[activeTab.value]] : [all[0]];
 });
 
+const MAX_TABLE_ROWS = 2000;
+
 const blocks = computed(() =>
-  props.charts.map((chart, ci) => ({
+  (props.charts || []).map((chart, ci) => ({
     raw: chart,
     ci,
-    visibleSeries: chart.series.filter((s) => !hiddenKeys.value.has(seriesKey(ci, s.name))),
-    maxLen: Math.max(0, ...chart.series.map((s) => s.points.length)),
+    visibleSeries: (chart.series || []).filter((s) => s && !hiddenKeys.value.has(seriesKey(ci, s.name))),
+    maxLen: (Array.isArray(chart.series) ? chart.series : []).reduce(
+      (max, s) => Math.max(max, s && Array.isArray(s.points) ? s.points.length : 0),
+      0,
+    ),
   })),
 );
 
@@ -94,17 +99,17 @@ function fmtVal(v: number | null | undefined): string {
         :height="310"
       />
       <details class="icm-table-wrap">
-        <summary>查看逐点数值表（{{ b.maxLen }} 个点）</summary>
+        <summary>查看逐点数值表（{{ b.maxLen }} 个点<template v-if="b.maxLen > MAX_TABLE_ROWS">，表格仅显示前 {{ MAX_TABLE_ROWS }} 个</template>）</summary>
         <div class="table-wrap">
           <table class="data-table icm-table">
             <thead>
               <tr><th>#</th><th>横轴点 / 位置</th><th v-for="s in b.raw.series" :key="s.name">{{ s.name }}</th></tr>
             </thead>
             <tbody>
-              <tr v-for="idx in b.maxLen" :key="idx">
+              <tr v-for="idx in Math.min(b.maxLen, MAX_TABLE_ROWS)" :key="idx">
                 <td class="num">{{ idx }}</td>
-                <td class="mono">{{ b.raw.x_labels[idx - 1] ?? idx }}</td>
-                <td v-for="s in b.raw.series" :key="s.name" class="mono">{{ fmtVal(s.points[idx - 1]) }}</td>
+                <td class="mono">{{ b.raw.x_labels?.[idx - 1] ?? idx }}</td>
+                <td v-for="s in b.raw.series" :key="s.name" class="mono">{{ fmtVal(s.points?.[idx - 1]) }}</td>
               </tr>
             </tbody>
           </table>

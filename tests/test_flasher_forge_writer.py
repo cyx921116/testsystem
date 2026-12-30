@@ -238,3 +238,55 @@ def test_log_watcher_catches_communication_error(tmp_path):
     finally:
         stop.set()
     assert captured and "USB communication lost" in captured[0]
+
+
+def test_usb_precheck_failure_leaves_no_heartbeat_thread(firmware_repo, tool_exe, monkeypatch):
+    import threading
+    import time
+
+    monkeypatch.setattr(forge_writer, "_present_fortior_devices", lambda vid: set())
+    real_thread = threading.Thread
+    created_names: list[str] = []
+
+    def capture_thread(*args, **kwargs):
+        created_names.append(str(kwargs.get("name") or ""))
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(forge_writer.threading, "Thread", capture_thread)
+    progress_calls: list[int] = []
+    flasher = ForgeWriterFlasher({"tool_path": str(tool_exe), "chip_index": 7})
+    with pytest.raises(FlashError, match="未检测到峰岹烧录器"):
+        flasher._run_tool(1, None, 5000,
+                          lambda percent, message: progress_calls.append(percent), "烧录")
+    time.sleep(0.05)
+    assert not [name for name in created_names if name.startswith("forge-") and name.endswith("-beat")]
+    assert not [t for t in threading.enumerate() if t.name.startswith("forge-") and t.name.endswith("-beat")]
+    time.sleep(2.1)
+    assert len(progress_calls) == 1
+
+
+def test_watcher_start_failure_stops_started_watchers_without_heartbeat(firmware_repo, tool_exe, monkeypatch):
+    import threading
+
+    dialog_stop = threading.Event()
+    monkeypatch.setattr(forge_writer, "_start_dialog_watcher", lambda tool: (dialog_stop, []))
+
+    def fail_log_watcher(tool, stall_seconds=60.0):
+        raise RuntimeError("watcher start failed")
+
+    monkeypatch.setattr(forge_writer, "_start_log_watcher", fail_log_watcher)
+    real_thread = threading.Thread
+    beat_names: list[str] = []
+
+    def capture_thread(*args, **kwargs):
+        name = str(kwargs.get("name") or "")
+        if name.endswith("-beat"):
+            beat_names.append(name)
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(forge_writer.threading, "Thread", capture_thread)
+    flasher = ForgeWriterFlasher({"tool_path": str(tool_exe), "chip_index": 7})
+    with pytest.raises(RuntimeError, match="watcher start failed"):
+        flasher._run_tool(1, None, 5000, None, "烧录")
+    assert dialog_stop.is_set()
+    assert beat_names == []

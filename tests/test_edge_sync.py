@@ -56,7 +56,7 @@ def test_script_create_update_delete_enqueues(sync_env):
     database = sync_env
     client = TestClient(app_module.app)
     login(client)
-    created = client.post("/api/scripts", json={"definition": script_definition("同步流程")})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_edge_sync"}, json={"definition": script_definition("同步流程")})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
 
@@ -68,7 +68,7 @@ def test_script_create_update_delete_enqueues(sync_env):
     assert queued[0]["op"] == "upsert"
     assert json.loads(queued[0]["payload_json"])["uid"] == row["uid"]
 
-    updated = client.put(f"/api/scripts/{script_id}", json={"definition": script_definition("同步流程改")})
+    updated = client.put(f"/api/scripts/{script_id}", headers={"X-Change-Note": "Regression: test_edge_sync"}, json={"definition": script_definition("同步流程改")})
     assert updated.status_code == 200, updated.text
     queued = pending_rows(database)
     assert len(queued) == 1, "同一实体未发送前的多次编辑应合并为一行"
@@ -205,7 +205,13 @@ def test_pull_passes_wait_and_remembers_latest_revision(sync_env):
     assert master.get_state(sync_env, "latest_revision", 0) == 7
 
 
-def test_run_bundle_enqueued_and_audit_flush(sync_env):
+@pytest.mark.parametrize("storage_error", [False, True])
+def test_run_bundle_enqueued_and_audit_flush(sync_env, monkeypatch, storage_error):
+    if storage_error:
+        def fail_write(*args):
+            raise OSError("temporary spool error")
+
+        monkeypatch.setattr(ingest, "write_bundle", fail_write)
     database = sync_env
     now = "2026-12-11T00:00:00.000Z"
     finished = "2026-12-11T00:01:00.000Z"
@@ -240,7 +246,17 @@ def test_run_bundle_enqueued_and_audit_flush(sync_env):
         )
     queued = pending_rows(database)
     run_row = next(row for row in queued if row["kind"] == "run")
-    bundle = ingest.read_bundle(database.path.parent, run_row["payload_path"])
+    if storage_error:
+        # 重新打开数据库，确认无需进程内状态即可恢复发送。
+        from types import SimpleNamespace
+        reopened = Database(database.path)
+        captured = []
+        claimed = outbox.claim_next(reopened, ("run",))
+        assert ingest.push_outbox_row(reopened, SimpleNamespace(send_run=captured.append), claimed, database.path.parent) == "ok"
+        assert not pending_rows(reopened)
+        bundle, = captured
+    else:
+        bundle = ingest.read_bundle(database.path.parent, run_row["payload_path"])
     assert bundle["run"]["id"] == "run_1"
     assert bundle["items"][0]["item_id"] == "i1"
     assert bundle["report"]["report_no"] == "RPT-TEST-1"
@@ -307,6 +323,9 @@ def test_finished_run_wakes_the_upload_thread_after_commit(sync_env):
             )
         assert pending_rows(database) == []
         assert app_module.executor._finalize("run_wake")
+        report = json.loads(database.one("SELECT report_json FROM reports WHERE run_id='run_wake'")[0])
+        assert report["device_id"] == database.one("SELECT device_id FROM device_profile")[0]
+        assert report["flow_uid"] == script["uid"]
         assert queued_when_woken == [1], "收尾后叫醒了一次，而且叫醒时运行包已经能被另一个连接看到"
         assert [row["kind"] for row in pending_rows(database)] == ["run"]
     finally:
@@ -349,6 +368,34 @@ def enqueue_cap_run(database, data_dir, run_id: str) -> str:
         relative = ingest.write_bundle(data_dir, run_id, {"run": {"id": run_id, "station": "STATION-01"}})
         outbox.enqueue_bundle(connection, "run", run_id, relative)
     return relative
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_outbox_keeps_bundle_and_rolls_back_error_when_ack_fails(sync_env, monkeypatch, rejected):
+    database = sync_env
+    data_dir = database.path.parent
+    relative = enqueue_cap_run(database, data_dir, "run_ack")
+    row = outbox.claim_next(database, ingest.INGEST_KINDS)
+
+    class Receiver:
+        def send_run(self, bundle):
+            if rejected:
+                raise HubResponseError(409, "报告冲突", {"code": "run_station_conflict"})
+
+    def interrupt_ack(*args):
+        raise RuntimeError("确认失败")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(outbox, "ack", interrupt_ack)
+        with pytest.raises(RuntimeError, match="确认失败"):
+            ingest.push_outbox_row(database, Receiver(), row, data_dir)
+    assert (data_dir / relative).exists()
+    assert not database.one("SELECT 1 FROM sync_errors")
+    assert outbox.pending_counts(database)["run"] == 1
+    assert ingest.push_outbox_row(database, Receiver(), row, data_dir) == ("error" if rejected else "ok")
+    assert not (data_dir / relative).exists()
+    assert database.one("SELECT COUNT(*) AS n FROM sync_errors")["n"] == int(rejected)
+    assert "run" not in outbox.pending_counts(database)
 
 
 def test_station_missing_retries_then_moves_to_errors(sync_env):
@@ -408,3 +455,24 @@ def test_last_error_kind_separates_unreachable_from_rejected(sync_env):
     # 拉取成功说明连接是通的：错误提示不再成立
     manager.pull_once(FakeClient())
     assert manager.status()["last_error"] == ""
+
+
+def test_line_concurrent_first_boot_has_one_identity(sync_env, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from testsystem.hubsync import hub_settings
+
+    sync_env.execute("DELETE FROM device_profile")
+    original = sync_env.one
+    barrier = threading.Barrier(5)
+
+    def read_once(sql, *args):
+        row = original(sql, *args)
+        if "FROM device_profile" in sql:
+            barrier.wait(timeout=10)
+        return row
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sync_env, "one", read_once)
+        with ThreadPoolExecutor(5) as pool:
+            values = list(pool.map(lambda _: hub_settings.device_id(sync_env), range(5)))
+    assert set(values) == {hub_settings.device_id(sync_env)}

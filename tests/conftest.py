@@ -27,7 +27,9 @@ def _no_lan_discovery():
 
 
 @pytest.fixture(autouse=True)
-def _wait_executor_threads_settle():
+def _wait_executor_threads_settle(monkeypatch):
+    # 显式依赖 monkeypatch，让这里先收尾，再由 pytest 恢复 executor.db 等单例。
+    # 否则刚出报告的线程还在读归档设置，数据库已被换回未初始化的默认库。
     yield
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and app_module.executor._run_threads:

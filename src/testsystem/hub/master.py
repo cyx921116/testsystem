@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -247,6 +248,21 @@ def _validate_repair(key: str, data: dict[str, Any]) -> dict[str, Any]:
 # ---------- 写入（统一入口） ----------
 
 
+def next_draft_stamp(previous: str) -> str:
+    now = utc_now()
+    if not previous or now > previous:
+        return now
+    value = datetime.fromisoformat(previous.replace("Z", "+00:00")) + timedelta(milliseconds=1)
+    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def checked_draft(connection: Any, uid: str, expected: str | None) -> Any:
+    draft = connection.execute("SELECT * FROM flow_drafts WHERE uid = ?", (uid,)).fetchone()
+    if expected is not None and (draft["saved_at"] if draft else "") != expected:
+        raise HTTPException(409, "草稿已被修改或发布，请重新打开并复核内容")
+    return draft
+
+
 def apply_change(
     db: Any,
     entity: str,
@@ -259,6 +275,8 @@ def apply_change(
     firmware: FirmwareResolver | None = None,
     store: FirmwareStore | None = None,
     notifier: Any = None,
+    publish_draft_at: str | None = None,
+    move_draft_at: str | None = None,
     merge_latest: bool = False,
 ) -> dict[str, Any]:
     """写入一条主数据变更并返回 ``{revision, entity, key, content_hash}``（删除时带 ``deleted``）。
@@ -304,6 +322,12 @@ def apply_change(
     changed = False
     discarded_hash = ""
     with db.transaction() as connection:
+        if entity == "flow" and publish_draft_at is not None:
+            # 消费经过复核的那份草稿。后续校验或写入失败会一起回滚，绝不清掉别人的新草稿。
+            if not connection.execute(
+                "DELETE FROM flow_drafts WHERE uid = ? AND saved_at = ?", (key, publish_draft_at)
+            ).rowcount:
+                raise HTTPException(409, "草稿已被修改或发布，请重新打开并复核内容")
         if entity == "repair" and int(key or 0) == 0:
             # 新建维修记录：id 在事务里分配（MAX + 1），不会与并发登记撞号
             key = str(_next_repair_id_conn(connection))
@@ -363,6 +387,21 @@ def apply_change(
                     _check_flow_version_conn(connection, key, current, normalized, content_hash)
                 revision = _start_change(connection, entity, key, "upsert")
                 _write_conn(connection, entity, key, normalized, content_hash, revision, actor)
+                if entity == "flow" and move_draft_at is not None:
+                    # 正式版、下发记录、草稿归属必须一起提交。不能把原本过期的草稿自动标成最新。
+                    draft = checked_draft(connection, key, move_draft_at)
+                    if draft is not None:
+                        if int(draft["base_revision"]) != int(base_revision):
+                            raise HTTPException(409, "草稿基线已过期，请先处理版本冲突再移动")
+                        definition = json.loads(draft["definition_json"])
+                        product, station = payload["product_model"], payload["station_code"]
+                        definition.update(product_model=product, station_code=station)
+                        connection.execute(
+                            "UPDATE flow_drafts SET product_model = ?, station_code = ?, definition_json = ?, "
+                            "base_revision = ?, saved_at = ?, saved_by = ? WHERE uid = ?",
+                            (product, station, json_dumps(definition), revision,
+                             next_draft_stamp(move_draft_at), actor, key),
+                        )
                 result = _accepted(entity, key, revision, content_hash)
                 changed = True
     if discarded_hash and store is not None:

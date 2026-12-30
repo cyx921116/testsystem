@@ -110,15 +110,28 @@ const text = (key: string, label: string): RecordColumn => ({ key, label });
 const badge = (key: string, label: string, format?: (value: unknown) => string): RecordColumn => ({ key, label, kind: "badge", format });
 const code = (value: unknown) => statusText(typeof value === "string" ? value : "");
 
+function liveTests(site: TraceSite) {
+  return (site.tests || []).filter((row) => !row.deleted);
+}
+function liveRepairs(site: TraceSite) {
+  return (site.repairs || []).filter((row) => row?.deleted !== true);
+}
+function testsTabLabel(site: TraceSite): string {
+  const list = liveTests(site);
+  const extra = (site as TraceSite & { tests_total?: number }).tests_total ?? (site.summary as { tests_total?: number }).tests_total;
+  if (typeof extra === "number" && Number.isFinite(extra) && extra > list.length) return `测试（最近 ${list.length} / 共 ${extra} 次）`;
+  return `测试（${list.length}）`;
+}
+
 const TABS: { key: string; label: (site: TraceSite) => string; columns: RecordColumn[] }[] = [
-  { key: "tests", label: (site) => `测试（${site.tests.length}）`, columns: [
+  { key: "tests", label: testsTabLabel, columns: [
     time("started_at", "开始时间"), text("station_name", "工站"), text("flow_name", "流程"), text("flow_version", "版本"),
     badge("status", "结果", code), { key: "duration_ms", label: "耗时", kind: "ms" }, badge("mes_status", "MES", (value) => mesStatusText(typeof value === "string" ? value : undefined)), text("report_no", "报告号"),
   ] },
   { key: "failed_items", label: (site) => `失败项（${site.failed_items.length}）`, columns: [
     text("item_name", "测试项"), badge("status", "结果", code), text("expected", "期望"), text("actual", "实际"), text("message", "信息"), text("attempts", "尝试"),
   ] },
-  { key: "repairs", label: (site) => `维修（${site.repairs.length}）`, columns: [
+  { key: "repairs", label: (site) => `维修（${liveRepairs(site).length}）`, columns: [
     time("created_at", "登记时间"), text("defect_name", "不良代码"), text("phenomenon", "现象"), text("cause", "原因"), text("action", "措施"),
     text("parts", "更换物料"), text("operator", "维修人"), badge("result", "结果", (value) => (typeof value === "string" ? REPAIR_RESULT_TEXT[value] : undefined) ?? code(value)), text("minutes", "工时(分)"),
   ] },
@@ -130,9 +143,9 @@ const TABS: { key: string; label: (site: TraceSite) => string; columns: RecordCo
 
 function rowsOf(site: TraceSite, key: string): Record<string, unknown>[] {
   switch (key) {
-    case "tests": return site.tests;
+    case "tests": return liveTests(site);
     case "failed_items": return site.failed_items;
-    case "repairs": return site.repairs;
+    case "repairs": return liveRepairs(site);
     case "scans": return site.scans;
     case "flash": return [...site.flash.records, ...site.flash.jobs].sort((left, right) => String(right.finished_at ?? right.started_at ?? "").localeCompare(String(left.finished_at ?? left.started_at ?? "")));
     case "aging": return [...site.aging.units, ...site.aging.cycles];

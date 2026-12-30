@@ -318,7 +318,7 @@ def test_esp32_channel_through_production_run(tmp_path, monkeypatch):
     client = TestClient(app_module.app)
     login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
     assert login.status_code == 200, login.text
-    script = client.post("/api/scripts", json={"definition": definition}).json()
+    script = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_flash_chip_backends_e2e"}, json={"definition": definition}).json()
     client.post("/api/test-runs/scan", json={"sn": "SN-RUN-1", "script_id": script["id"]})
     started = client.post("/api/test-runs", json={"sn": "SN-RUN-1", "script_id": script["id"]})
     assert started.status_code == 201, started.text

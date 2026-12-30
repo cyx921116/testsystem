@@ -4,7 +4,7 @@
  * 通讯类动作（发送并等待响应 / 仅发送 / 等待接收）可单独设置数据转换：下发格式、响应解析、CAN ID，
  * 不设置时沿用测试项所选通讯项的配置。
  */
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import NumericInput from "../components/NumericInput.vue";
 import { carveraOperations, carveraParamSpecs, codecProtocols, receiveModeLabels, sad350Operations, sendModeLabels } from "../lib/constants";
 import type { CarveraParamSpec } from "../lib/constants";
@@ -403,6 +403,30 @@ function inputValue(event: Event): string {
   return (event.target as HTMLInputElement).value;
 }
 
+// 聚焦加载设备文件路径做前端去抖 + 同参数短缓存（store/carveraFiles.ts 内部仍有目录回退与请求逻辑，不改 store）
+const CARVERA_FOCUS_DEBOUNCE_MS = 200;
+const CARVERA_FOCUS_CACHE_MS = 3000;
+let carveraFocusTimer: ReturnType<typeof setTimeout> | null = null;
+let lastCarveraFocusKey = "";
+let lastCarveraFocusAt = 0;
+
+function onCarveraPickerFocus(mode: "file" | "dir" | "any", event: Event) {
+  const current = inputValue(event);
+  const key = `${mode}|${current}`;
+  if (carveraFocusTimer !== null) clearTimeout(carveraFocusTimer);
+  if (key === lastCarveraFocusKey && Date.now() - lastCarveraFocusAt < CARVERA_FOCUS_CACHE_MS) return;
+  carveraFocusTimer = setTimeout(() => {
+    carveraFocusTimer = null;
+    lastCarveraFocusKey = key;
+    lastCarveraFocusAt = Date.now();
+    void loadCarveraFileOptions(mode, current);
+  }, CARVERA_FOCUS_DEBOUNCE_MS);
+}
+
+onBeforeUnmount(() => {
+  if (carveraFocusTimer !== null) clearTimeout(carveraFocusTimer);
+});
+
 /** 输入文本智能转型：纯十进制数字转 Number，其余保持字符串。 */
 function decimalOrText(text: string): unknown {
   const trimmed = text.trim();
@@ -706,7 +730,7 @@ function openPicker(spec: CarveraParamSpec) {
             v-else
             :list="spec.picker ? 'carvera-file-options' : undefined"
             :value="String(params[spec.key] ?? '')"
-            @focus="spec.picker && loadCarveraFileOptions(spec.picker, inputValue($event))"
+            @focus="spec.picker && onCarveraPickerFocus(spec.picker, $event)"
             @input="updateParam(spec.key, inputValue($event))"
           >
           <small v-if="spec.localPicker && hubMode.enabled" class="pilot-field-hint">填各终端电脑上的文件路径（流程在终端本机执行，不在 Hub 服务器上读取）。</small>
@@ -714,7 +738,7 @@ function openPicker(spec: CarveraParamSpec) {
       </template>
       <label v-for="key in extraCarveraParamKeys" :key="`extra-${key}`" class="pilot-field">
         <span>{{ key }}（参数）</span>
-        <JsonField v-if="params[key] !== null && typeof params[key] === 'object'" :value="params[key]" @change="(value) => updateParam(key, value)" />
+        <JsonField v-if="params[key] === null || typeof params[key] === 'object'" :value="params[key]" @change="(value) => updateParam(key, value)" />
         <select v-else-if="typeof params[key] === 'boolean'" :value="params[key] ? '1' : '0'" @change="updateParam(key, inputValue($event) === '1')">
           <option value="1">是</option><option value="0">否</option>
         </select>
@@ -916,7 +940,14 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
   </template>
 
-  <AssertionFields v-if="action.type === 'assert'" :value="assertion" :protocol="protocol" :comm="comm" @change="(value) => emit('change', { ...value, type: 'assert' })" />
+  <template v-if="action.type === 'assert'">
+    <label class="pilot-field">
+      <span>检查项名称（可选）</span>
+      <input :value="String(action.label ?? '')" placeholder="如：导程斜率 s0 / 最大误差 / 光栅单位" @input="update({ label: inputValue($event) || undefined })" />
+      <small class="pilot-field-hint">填了会显示在报告的断言明细里并作为分组依据；不填则显示失败提示或判定条件。</small>
+    </label>
+    <AssertionFields :value="assertion" :protocol="protocol" :comm="comm" @change="(value) => emit('change', { ...value, type: 'assert' })" />
+  </template>
 
   <label v-if="action.type === 'sleep'" class="pilot-field">
     <span>延时 ms</span>

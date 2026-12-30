@@ -19,7 +19,7 @@ import tempfile
 from pathlib import Path
 
 BB_DIR = Path(__file__).resolve().parent
-REPO = BB_DIR.parent
+REPO = next(root for root in BB_DIR.parents if (root / "src" / "main.py").is_file() and (root / "pyproject.toml").is_file())
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
 

@@ -49,7 +49,7 @@ def _filters(
     return "".join(clause), params
 
 
-def _raw(bounds: dict[str, Any]) -> dict[str, Any]:
+def empty_audit(bounds: dict[str, Any]) -> dict[str, Any]:
     """空的原始统计（一个来源的起点）。"""
     return {
         "summary": {"total": 0, "failed": 0}, "by_action": {}, "by_user": {}, "by_station": {}, "failures": {},
@@ -110,7 +110,7 @@ def compute_terminal(
     limit: int = 200, include_logins: bool = False
 ) -> dict[str, Any]:
     """一个站点库里终端上报的操作日志。"""
-    raw = _raw(bounds)
+    raw = empty_audit(bounds)
     window, window_params = window_clause("created_at", bounds, "a")
     filters, filter_params = _filters(username, action, q, "a", include_logins=include_logins)
     buckets, bucket_params = bucket_case(bounds, "a", "created_at")
@@ -145,7 +145,7 @@ def compute_console(
     include_logins: bool = False
 ) -> dict[str, Any]:
     """主服务端控制台上的操作日志（账号库；只有一份，不属于哪个站点）。"""
-    raw = _raw(bounds)
+    raw = empty_audit(bounds)
     window, window_params = window_clause("created_at", bounds, "a")
     filters, filter_params = _filters(username, action, q, "a", include_logins=include_logins)
     buckets, bucket_params = bucket_case(bounds, "a", "created_at")

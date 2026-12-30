@@ -43,7 +43,13 @@ const newInput = ref<HTMLInputElement | null>(null);
 const tasks = ref<UploadTask[]>([]);
 const fileInput = ref<HTMLInputElement | null>(null);
 const dragOver = ref(false);
-const uploading = computed(() => tasks.value.some((task) => task.state === "pending" || task.state === "uploading"));
+const batchActive = ref(false);
+const cancelRequested = ref(false);
+const uploading = computed(() => batchActive.value || tasks.value.some((task) => task.state === "pending" || task.state === "uploading"));
+let uploadController: AbortController | null = null;
+let uploadBatchSeq = 0;
+let unmounted = false;
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 const transferring = computed(() => sessionBusy.value && (currentOp.value === "upload_file" || currentOp.value === "download_file"));
 /** 上传前的准备（刷新目录、等覆盖确认）：这期间不能再发起一次上传或切目录 */
 const preparing = ref(false);
@@ -245,47 +251,87 @@ const BUSY_RETRIES = 20;
 function isBusyError(err: unknown): boolean {
   return err instanceof ApiError && /^(设备忙|设备正在传输文件)/.test(err.message);
 }
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(done, ms);
+    function done() {
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+    if (signal?.aborted) done();
+  });
 }
 
-async function uploadFiles(files: File[]) {
-  if (locked.value || !connected.value) return;
-  const directory = path.value;
-  preparing.value = true;
-  let allowed = files;
-  try {
-    // 覆盖提示以设备上此刻的名单为准：先刷新一次目录（页面上的列表可能是上次留下的，或设备被别的客户端改过）。
-    // 刷新失败就退回用刷新前的列表判断，不因为一次 ls 失败挡住上传
-    const shown = deviceFiles();
-    const existing = (await load(directory)) ? deviceFiles() : shown;
-    if (!connected.value || path.value !== directory) return;
-    const clashing = files.filter((file) => existing.has(nameKey(file.name)));
-    if (clashing.length) {
-      const lines = clashing.map((file) => {
-        const entry = existing.get(nameKey(file.name));
-        if (!entry) return file.name;
-        const sameSize = (entry.size || 0) === file.size;
-        return `${file.name}（设备上 ${formatFileSize(entry.size || 0)}${entry.date ? `，修改于 ${formatDate(entry.date)}` : ""}${sameSize ? "，大小与本次上传相同" : ""}）`;
-      });
-      const ok = await confirmDialog({
-        title: "覆盖同名文件？",
-        message: [
-          `设备上已有 ${clashing.length} 个同名文件，继续上传会直接覆盖：`,
-          ...lines,
-          `点「跳过」则不上传这些文件${files.length > clashing.length ? "，其余文件照常上传" : ""}。`,
-        ].join("\n"),
-        confirmLabel: "覆盖上传",
-        cancelLabel: "跳过同名文件",
-        danger: true,
-      });
-      if (!ok) allowed = files.filter((file) => !clashing.includes(file));
+function cancelUpload() {
+  cancelRequested.value = true;
+  uploadController?.abort();
+  for (const task of tasks.value) {
+    if (task.state === "pending" || task.state === "uploading") {
+      task.state = "skipped";
+      task.message = "已取消上传";
     }
-  } finally {
-    preparing.value = false;
   }
-  if (!connected.value || path.value !== directory) return;
-  tasks.value = files.map((file, index) => ({
+}
+
+async function uploadFiles(selectedFiles: File[]) {
+  if (locked.value || !connected.value) return;
+  const rejected: string[] = [];
+  const files = selectedFiles.filter((file) => {
+    if (file.size === 0) { rejected.push(`${file.name}（空文件）`); return false; }
+    if (file.size > MAX_UPLOAD_BYTES) { rejected.push(`${file.name}（超过 64 MiB 上限）`); return false; }
+    return true;
+  });
+  if (rejected.length) toast(`已拒绝上传：${rejected.slice(0, 4).join("、")}${rejected.length > 4 ? ` 等 ${rejected.length} 个文件` : ""}；文件须非空且不超过 64 MiB`, "error");
+  if (!files.length) return;
+
+  const batchId = ++uploadBatchSeq;
+  const controller = new AbortController();
+  uploadController = controller;
+  cancelRequested.value = false;
+  batchActive.value = true;
+  try {
+    const cancelled = () => controller.signal.aborted || cancelRequested.value || uploadBatchSeq !== batchId || unmounted;
+    const directory = path.value;
+    preparing.value = true;
+    let allowed = files;
+    try {
+      // 覆盖提示以设备上此刻的名单为准：先刷新一次目录（页面上的列表可能是上次留下的，或设备被别的客户端改过）。
+      // 刷新失败就退回用刷新前的列表判断，不因为一次 ls 失败挡住上传
+      const shown = deviceFiles();
+      const existing = (await load(directory)) ? deviceFiles() : shown;
+      if (cancelled() || !connected.value || path.value !== directory) return;
+      const clashing = files.filter((file) => existing.has(nameKey(file.name)));
+      if (clashing.length) {
+        const lines = clashing.map((file) => {
+          const entry = existing.get(nameKey(file.name));
+          if (!entry) return file.name;
+          const sameSize = (entry.size || 0) === file.size;
+          return `${file.name}（设备上 ${formatFileSize(entry.size || 0)}${entry.date ? `，修改于 ${formatDate(entry.date)}` : ""}${sameSize ? "，大小与本次上传相同" : ""}）`;
+        });
+        const ok = await confirmDialog({
+          title: "覆盖同名文件？",
+          message: [
+            `设备上已有 ${clashing.length} 个同名文件，继续上传会直接覆盖：`,
+            ...lines,
+            `点「跳过」则不上传这些文件${files.length > clashing.length ? "，其余文件照常上传" : ""}。`,
+          ].join("\n"),
+          confirmLabel: "覆盖上传",
+          cancelLabel: "跳过同名文件",
+          danger: true,
+        });
+        if (cancelled()) return;
+        if (!ok) allowed = files.filter((file) => !clashing.includes(file));
+      }
+  } finally {
+    if (uploadBatchSeq === batchId) preparing.value = false;
+  }
+  if (cancelled() || !connected.value || path.value !== directory) {
+    if (uploadBatchSeq === batchId) batchActive.value = false;
+    return;
+  }
+  const batchTasks: UploadTask[] = files.map((file, index) => ({
     id: index,
     name: file.name,
     size: file.size,
@@ -296,9 +342,11 @@ async function uploadFiles(files: File[]) {
     staleMessage: "",
     note: "",
   }));
+  tasks.value = batchTasks;
   let done = 0;
   let failed = 0;
-  for (const task of tasks.value) {
+  for (const task of batchTasks) {
+    if (cancelled()) break;
     if (task.state !== "pending") continue;
     const file = files[task.id];
     task.state = "uploading";
@@ -310,54 +358,68 @@ async function uploadFiles(files: File[]) {
         await apiUpload(
           `${FILES_API}/upload?path=${encodeURIComponent(directory)}&name=${encodeURIComponent(file.name)}`,
           file,
-          (percent) => { task.sent = percent; task.note = ""; },
+          (percent) => { if (!cancelled()) { task.sent = percent; task.note = ""; } },
+          { signal: controller.signal },
         );
+        if (cancelled()) { task.state = "skipped"; task.message = "已取消上传"; break; }
         task.state = "done";
         task.message = "已上传";
         done += 1;
         emit("log", `上传 ${file.name} → ${directory}/${file.name}（${formatFileSize(file.size)}）`, "ok");
         break;
       } catch (err) {
+        if (cancelled() || (err as { name?: string })?.name === "AbortError") {
+          task.state = "skipped";
+          task.message = "已取消上传";
+          break;
+        }
         if (isBusyError(err) && attempt < BUSY_RETRIES) {
           task.sent = 0;
           task.note = `设备忙，${BUSY_RETRY_MS / 1000} 秒后自动重试（${attempt}/${BUSY_RETRIES - 1}）`;
           if (attempt === 1) emit("log", `上传 ${file.name}\n→ 设备忙，自动等待重试：${(err as Error).message}`, "error");
-          await sleep(BUSY_RETRY_MS);
+          await sleep(BUSY_RETRY_MS, controller.signal);
+          if (cancelled()) break;
           if (connected.value) {
             task.staleMessage = deviceProgress()?.message ?? "";
             continue;
           }
         }
+        if (cancelled()) break;
         const message = connected.value ? describeError(err) : "连接已断开，未上传";
         task.state = "error";
         task.message = message;
         failed += 1;
         emit("log", `上传 ${file.name}\n→ 失败：${message}`, "error");
         if (isNotConnected(err) || !connected.value) {
-          for (const rest of tasks.value) {
+          for (const rest of batchTasks) {
             if (rest.state === "pending") { rest.state = "error"; rest.message = "连接已断开，未上传"; failed += 1; }
           }
         }
         break;
       }
     }
+    if (cancelled()) break;
   }
-  if (!done && !failed) { toast(`已跳过 ${tasks.value.length} 个同名文件，未上传`); return; }
-  if (!connected.value) { toast("连接已断开，上传已中断", "error"); return; }
+  if (cancelled()) {
+    if (uploadBatchSeq === batchId) batchActive.value = false;
+    return;
+  }
+  if (!done && !failed) { toast(`已跳过 ${batchTasks.length} 个同名文件，未上传`); batchActive.value = false; return; }
+  if (!connected.value) { toast("连接已断开，上传已中断", "error"); batchActive.value = false; return; }
   // 回读目录核对。后端会等设备回 upload success（文件真正落盘）才返回，正常一次就能看到；
   // 个别设备落盘慢时再试两次，不要急着判「目录里未找到」
   let onDevice: Map<string, CarveraFileEntry> | null = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (attempt) await sleep(400);
-    if (!connected.value) { onDevice = null; break; }
-    if (path.value !== directory) { onDevice = null; break; }
+  for (let attempt = 0; attempt < 3 && !cancelled(); attempt += 1) {
+    if (attempt) await sleep(400, controller.signal);
+    if (cancelled() || !connected.value || path.value !== directory) { onDevice = null; break; }
     if (!(await load())) break;
     const listedNow = deviceFiles();
     onDevice = listedNow;
-    if (tasks.value.every((task) => task.state !== "done" || listedNow.has(nameKey(task.name)))) break;
+    if (batchTasks.every((task) => task.state !== "done" || listedNow.has(nameKey(task.name)))) break;
   }
+  if (cancelled()) { batchActive.value = false; return; }
   if (onDevice) {
-    for (const task of tasks.value) {
+    for (const task of batchTasks) {
       if (task.state === "done" && !onDevice.has(nameKey(task.name))) {
         task.state = "error";
         task.message = "设备已确认接收，但目录里未找到该文件（文件名可能不被机器支持，或 SD 卡仍在写入），请刷新确认";
@@ -367,6 +429,13 @@ async function uploadFiles(files: File[]) {
     }
   }
   toast(failed ? `上传完成：${done} 个成功，${failed} 个未成功` : `已上传 ${done} 个文件`, failed ? "error" : "success");
+  } finally {
+    if (uploadBatchSeq === batchId) {
+      batchActive.value = false;
+      preparing.value = false;
+      if (uploadController === controller) uploadController = null;
+    }
+  }
 }
 
 function elapsedText(task: UploadTask): string {
@@ -408,7 +477,13 @@ watch(uploading, (busy) => {
   window.clearInterval(clock);
   if (busy) clock = window.setInterval(() => { now.value = Date.now(); }, 500);
 });
-onUnmounted(() => window.clearInterval(clock));
+onUnmounted(() => {
+  unmounted = true;
+  uploadBatchSeq += 1;
+  cancelUpload();
+  batchActive.value = false;
+  window.clearInterval(clock);
+});
 
 function setFeedback(text: string, kind: string, label: string) {
   feedback.value = { text, kind };
@@ -512,6 +587,8 @@ async function confirmDownload() {
 let lastConnection = "";
 watch([() => props.active, connected, () => connection.value.connected_at], ([active, isConnected]) => {
   if (!isConnected) {
+    cancelUpload();
+    batchActive.value = false;
     entries.value = [];
     clearSelection();
     tasks.value = [];
@@ -522,6 +599,8 @@ watch([() => props.active, connected, () => connection.value.connected_at], ([ac
   }
   const key = String(connection.value.connected_at || "");
   if (key !== lastConnection) {
+    cancelUpload();
+    batchActive.value = false;
     lastConnection = key;
     path.value = DEFAULT_DIR;
     tasks.value = [];
@@ -555,6 +634,7 @@ watch(transferring, (busy) => {
     <div class="fm-tools">
       <button type="button" class="btn btn-secondary btn-small" :disabled="!connected || locked" @click="startCreate">新建文件夹</button>
       <button type="button" class="btn btn-secondary btn-small" :disabled="!connected || locked" @click="pickFiles">上传文件</button>
+      <button v-if="batchActive" type="button" class="btn btn-danger-ghost btn-small" :disabled="cancelRequested" @click="cancelUpload">{{ cancelRequested ? "正在取消…" : "取消上传" }}</button>
       <span class="fm-count">{{ countText }}</span>
     </div>
 

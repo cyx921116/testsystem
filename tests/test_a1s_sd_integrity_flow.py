@@ -76,11 +76,17 @@ def test_patch_flow_structure_and_compile() -> None:
     assert len(check_ids) >= 5
     reload_idx = ids.index("mk1_sd_reload")
     sn_idx = ids.index("mk1_sn_write")
-    clamp_idx = ids.index("mk2_tool_clamp")
+    # 新版已由自动判刀条件分支取代手动夹刀。校验整块插入位置，不依赖后续刀具步骤的名字。
+    original = _script23_def()["steps"]
+    anchor = next(s["id"] for s in original[1:] if s["id"] not in {
+        "mk1_fw_precheck", "mk1_fw_upgrade", "mk1_fw_verify", "mk1_sn_write", "mk1_sd_dirs", "mk1_sd_reload",
+    } and not s["id"].startswith("mk1_sd_check_"))
+    after_block = ids.index(anchor)
+    assert after_block == sn_idx + 1
     assert ids[ids.index("mk1_sd_check_01"):reload_idx] == check_ids
-    assert reload_idx < sn_idx < clamp_idx
+    assert reload_idx < sn_idx < after_block
 
-    own_steps = [s for s in patched["steps"] if s["id"] != "mk1_precheck" and ids.index(s["id"]) < clamp_idx]
+    own_steps = [s for s in patched["steps"] if s["id"] != "mk1_precheck" and ids.index(s["id"]) < after_block]
     for s in own_steps:
         assert s["type"] == "test"
         assert len(s["actions"]) <= 50, (s["id"], len(s["actions"]))
@@ -143,7 +149,7 @@ def sd_sim_client(tmp_path, monkeypatch):
 
 def _run_sd_block(client: TestClient, steps: list[dict], run_sn: str = "A1SA012601R0100017") -> dict:
     flow = {"schema_version": 2, "name": "SD完整性仿真", "product_model": "05-MA_A1S", "variables": {}, "steps": steps}
-    created = client.post("/api/scripts", json={"definition": flow})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_sd_integrity_flow"}, json={"definition": flow})
     assert created.status_code == 201, created.text
     sid = created.json()["id"]
     scan = client.post("/api/test-runs/scan", json={"sn": run_sn, "script_id": sid})

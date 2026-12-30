@@ -62,19 +62,28 @@ export function fmtBytes(size: number | null | undefined): string {
   return `${size} B`;
 }
 
-/** ISO 时刻 → 本地时间（年-月-日 时:分:秒）；空值 “—”。 */
-export function fmtTime(value: string | null | undefined): string {
+function formatWithOffset(date: Date, offsetMinutes: number, withDate: boolean): string {
+  const shifted = new Date(date.getTime() + offsetMinutes * 60000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const clock = `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}`;
+  return withDate ? `${shifted.getUTCFullYear()}/${pad(shifted.getUTCMonth() + 1)}/${pad(shifted.getUTCDate())} ${clock}` : clock;
+}
+
+/** ISO 时刻 → 本地时间（年-月-日 时:分:秒）；给了 offsetMinutes 时按该产线时区偏移渲染；空值 “—”。 */
+export function fmtTime(value: string | null | undefined, offsetMinutes?: number | null): string {
   if (!value) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
+  if (typeof offsetMinutes === "number" && Number.isFinite(offsetMinutes)) return formatWithOffset(date, offsetMinutes, true);
   return date.toLocaleString("zh-CN", { hour12: false });
 }
 
 /** ISO 时刻 → 只留时分秒（实时列表、滚动结果用）。 */
-export function fmtClock(value: string | null | undefined): string {
+export function fmtClock(value: string | null | undefined, offsetMinutes?: number | null): string {
   if (!value) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
+  if (typeof offsetMinutes === "number" && Number.isFinite(offsetMinutes)) return formatWithOffset(date, offsetMinutes, false);
   return date.toLocaleTimeString("zh-CN", { hour12: false });
 }
 

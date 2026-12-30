@@ -4,7 +4,7 @@
  * 导出本通道 CSV。通道运行时曲线和记录跟着轮询刷新。
  */
 import { computed, onUnmounted, reactive, ref, watch } from "vue";
-import { api } from "../lib/api";
+import { api, apiDownload } from "../lib/api";
 import { metricColors } from "../lib/constants";
 import { displayValue, formatDuration, formatTime } from "../lib/format";
 import type { AgingCycle, AgingCycleDetail, AgingChannel, AgingJob, AgingStepResult, TrendSeries } from "../lib/types";
@@ -33,6 +33,9 @@ const chartRows = ref<AgingCycle[]>([]);
 const expanded = ref<number | null>(null);
 const details = reactive<Record<number, AgingStepResult[] | null>>({});
 let timer: number | undefined;
+let chartSeq = 0;
+let rowsSeq = 0;
+let disposed = false;
 
 /** 可选的监控变量：任务指定的 + 运行中记录到的 */
 const metricOptions = computed(() => {
@@ -72,26 +75,30 @@ const chartSeries = computed<TrendSeries[]>(() =>
 const chartLabels = computed(() => ordered.value.map((item) => timeOnly(item.started_at)));
 
 async function loadChart() {
+  const ticket = ++chartSeq;
   try {
     const data = await api<{ items: AgingCycle[] }>(`/api/aging/jobs/${props.job.id}/channels/${props.channel.channel_no}/cycles?limit=${CHART_LIMIT}`);
+    if (disposed || ticket !== chartSeq) return;
     chartRows.value = data.items;
   } catch { /* 轮询失败不打扰：下一轮再取 */ }
 }
 
 /** 拉一页轮次记录。轮询刷新（keepExpanded）时保留正在看的那一行；它翻出了本页才收起。 */
 async function loadRows(keepExpanded = false) {
+  const ticket = ++rowsSeq;
   const query = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(offset.value) });
   if (filter.value) query.set("status", filter.value);
   try {
     const data = await api<{ items: AgingCycle[]; total: number; failed: number }>(
       `/api/aging/jobs/${props.job.id}/channels/${props.channel.channel_no}/cycles?${query}`,
     );
+    if (disposed || ticket !== rowsSeq) return;
     rows.value = data.items;
     total.value = data.total;
     failedTotal.value = data.failed;
     if (!keepExpanded || !rows.value.some((row) => row.id === expanded.value)) expanded.value = null;
   } catch (error) {
-    toast((error as Error).message, "error");
+    if (!disposed && ticket === rowsSeq) toast((error as Error).message, "error");
   }
 }
 
@@ -126,16 +133,18 @@ function turnPage(page: number) {
   loadRows();
 }
 
-function exportChannel() {
-  const link = document.createElement("a");
-  link.href = `/api/aging/jobs/${props.job.id}/export?channel_no=${props.channel.channel_no}`;
-  link.download = `aging-channel${props.channel.channel_no}${props.channel.sn ? `-${props.channel.sn}` : ""}.csv`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
+async function exportChannel() {
+  const name = `aging-channel${props.channel.channel_no}${props.channel.sn ? `-${props.channel.sn}` : ""}.csv`;
+  try {
+    await apiDownload(`/api/aging/jobs/${props.job.id}/export?channel_no=${props.channel.channel_no}`, name);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
 }
 
 function reset() {
+  chartSeq += 1;
+  rowsSeq += 1;
   filter.value = "";
   offset.value = 0;
   expanded.value = null;
@@ -159,7 +168,12 @@ timer = window.setInterval(() => {
   if (props.channel.running) loadChart();
   if (props.channel.running && offset.value === 0) loadRows(true);
 }, 4000);
-onUnmounted(() => window.clearInterval(timer));
+onUnmounted(() => {
+  disposed = true;
+  chartSeq += 1;
+  rowsSeq += 1;
+  window.clearInterval(timer);
+});
 </script>
 
 <template>

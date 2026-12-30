@@ -16,7 +16,11 @@ const emit = defineEmits<{ close: []; saved: [job: AgingJob] }>();
 const scripts = ref<ScriptInfo[]>([]);
 const preview = ref<AgingFlowPreview | null>(null);
 const previewLoading = ref(false);
+const previewError = ref("");
+const previewScriptId = ref<number | null>(null);
 const submitting = ref(false);
+let openSeq = 0;
+let previewSeq = 0;
 /** 监控变量：勾选的候选变量 + 手工填写的其他变量（逗号分隔）；都不填 = 自动记录全部数值变量 */
 const checkedMetrics = ref<string[]>([]);
 const extraMetrics = ref("");
@@ -67,16 +71,19 @@ const scriptGroups = computed(() => {
 });
 /** 切换产品索引后，当前流程不属于该产品就清掉，避免选错产品的流程 */
 function onProductFilterChange() {
-  const wanted = productFilter.value.trim();
-  if (!form.script_id) return;
-  const match = enabledScripts.value.find((script) => script.id === form.script_id);
-  if (match && wanted && (match.product_model || "").trim() !== wanted) {
-    form.script_id = 0;
-    preview.value = null;
-  }
+  const available = scriptGroups.value.flatMap(group => group.list);
+  if (available.some(script => script.id === form.script_id)) return;
+  form.script_id = available[0]?.id ?? 0;
+  preview.value = null;
+  previewScriptId.value = null;
 }
 
 /** 停止条件变量名的候选：流程变量候选 + 勾选/手填的监控变量 + 已填的规则变量 */
+const canCreate = computed(() => Boolean(
+  form.script_id && !previewLoading.value && !previewError.value
+  && preview.value?.supported && previewScriptId.value === form.script_id,
+));
+
 const stopVarOptions = computed(() => {
   const names = [...(preview.value?.variables ?? []), ...checkedMetrics.value];
   for (const raw of extraMetrics.value.split(/[\s,，]+/)) {
@@ -87,14 +94,22 @@ const stopVarOptions = computed(() => {
   return [...new Set(names)];
 });
 
-watch(() => props.open, async (open) => {
+watch(() => props.open, async (open, _, onCleanup) => {
+  const ticket = ++openSeq;
+  previewSeq += 1;
+  let stale = false;
+  onCleanup(() => { stale = true; });
+  preview.value = null;
+  previewError.value = "";
+  previewLoading.value = false;
+  previewScriptId.value = null;
   if (!open) return;
   checkedMetrics.value = [];
   extraMetrics.value = "";
-  preview.value = null;
   stopRules.value = [];
   stopMode.value = "any";
   stopCycles.value = 1;
+  productFilter.value = "";
   if (props.job) {
     Object.assign(form, {
       name: props.job.name, script_id: props.job.script.id, channels: props.job.channels.length,
@@ -117,28 +132,52 @@ watch(() => props.open, async (open) => {
     name: `老化-${stamp}`, script_id: 0, channels: 4, scan_mode: true, interval_s: 5, duration_minutes: 60,
     max_cycles: 0, fail_policy: "stop", fail_limit: 0,
   });
-  scripts.value = await api<ScriptInfo[]>("/api/scripts");
+  try {
+    scripts.value = await api<ScriptInfo[]>("/api/scripts");
+  } catch (error) {
+    if (!stale && ticket === openSeq) {
+      scripts.value = [];
+      toast(`加载测试流程失败：${(error as Error).message}`, "error");
+    }
+  }
+  if (stale || ticket !== openSeq || !props.open) return;
   try {
     // 产品主数据（本地 + MES 云端）作为产品索引来源；拉不到时静默，用流程里的型号兜底
     const master = await api<{ items: { code: string }[] }>("/api/mes/products");
-    masterProducts.value = (master.items || []).map((item) => (item.code || "").trim()).filter(Boolean);
+    if (!stale && ticket === openSeq && props.open) {
+      masterProducts.value = (master.items || []).map((item) => (item.code || "").trim()).filter(Boolean);
+    }
   } catch {
-    masterProducts.value = [];
+    if (!stale && ticket === openSeq) masterProducts.value = [];
   }
-  form.script_id = enabledScripts.value[0]?.id ?? 0;
+  if (stale || ticket !== openSeq || !props.open) return;
+  form.script_id = scriptGroups.value.flatMap((group) => group.list)[0]?.id ?? 0;
 });
 
 // 新建时换流程 → 查它能否用于老化
-watch(() => (props.open && !isEdit.value ? form.script_id : 0), async (scriptId) => {
+watch(() => (props.open && !isEdit.value ? form.script_id : 0), async (scriptId, _, onCleanup) => {
+  const ticket = ++previewSeq;
+  let stale = false;
+  onCleanup(() => { stale = true; });
+  preview.value = null;
+  previewError.value = "";
+  previewScriptId.value = null;
+  previewLoading.value = false;
   if (!scriptId) return;
   previewLoading.value = true;
   try {
-    preview.value = await api<AgingFlowPreview>(`/api/aging/flow-preview?script_id=${scriptId}`);
+    const result = await api<AgingFlowPreview>(`/api/aging/flow-preview?script_id=${scriptId}`);
+    if (stale || ticket !== previewSeq || !props.open || form.script_id !== scriptId) return;
+    preview.value = result;
+    previewScriptId.value = scriptId;
   } catch (error) {
+    if (stale || ticket !== previewSeq || !props.open) return;
     preview.value = null;
-    toast((error as Error).message, "error");
+    previewScriptId.value = null;
+    previewError.value = (error as Error).message;
+    toast(previewError.value, "error");
   } finally {
-    previewLoading.value = false;
+    if (!stale && ticket === previewSeq) previewLoading.value = false;
   }
 });
 
@@ -190,7 +229,10 @@ async function submit() {
   if (submitting.value) return;
   if (!form.name.trim()) { toast("请填写任务名称", "error"); return; }
   if (!isEdit.value && !form.script_id) { toast("请选择要循环执行的测试流程", "error"); return; }
-  if (preview.value && !preview.value.supported) { toast(preview.value.message, "error"); return; }
+  if (!isEdit.value && (!preview.value?.supported || previewError.value || previewScriptId.value !== form.script_id)) {
+    toast(previewError.value || preview.value?.message || "请等待流程检查通过后再新建", "error");
+    return;
+  }
   const channels = finiteNumber(form.channels);
   const intervalS = finiteNumber(form.interval_s);
   const durationMinutes = finiteNumber(form.duration_minutes);
@@ -267,6 +309,7 @@ async function submit() {
         <label for="aging-script">测试流程</label>
         <select id="aging-script" v-model="form.script_id">
           <option v-if="!scriptGroups.length" :value="0">没有可选流程（当前产品下没有启用中的流程）</option>
+          <option v-if="scriptGroups.length && !form.script_id" :value="0" disabled>请选择测试流程</option>
           <optgroup v-for="group in scriptGroups" :key="group.model" :label="group.model">
             <option v-for="script in group.list" :key="script.id" :value="script.id">{{ script.name }} · v{{ script.version }}</option>
           </optgroup>
@@ -277,7 +320,9 @@ async function submit() {
       <div v-if="!isEdit" class="flow-preview" :class="{ unsupported: preview && !preview.supported }">
         <template v-if="previewLoading">正在检查流程…</template>
         <template v-else-if="!preview || !preview.supported">
-          <p v-if="preview?.message">{{ preview.message }}</p>
+          <p v-if="previewError">{{ previewError }}</p>
+          <p v-else-if="preview?.message">{{ preview.message }}</p>
+          <p v-else>正在等待流程检查…</p>
         </template>
         <template v-else-if="preview">
           <p>
@@ -368,7 +413,7 @@ async function submit() {
       </div>
 
       <div class="form-actions">
-        <button class="btn btn-primary" type="submit" :disabled="submitting || (!isEdit && (!form.script_id || previewLoading || (!!preview && !preview.supported)))">
+        <button class="btn btn-primary" type="submit" :disabled="submitting || (!isEdit && !canCreate)">
           {{ job ? "保存" : "新建" }}
         </button>
         <button class="btn btn-ghost" type="button" @click="emit('close')">取消</button>

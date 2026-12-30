@@ -37,21 +37,22 @@ def trace_sn(db: Any, sn: str, *, site: str = "") -> dict[str, Any] | None:
     """一个站点库里这个 SN 的全部记录；这个站点没有它的任何记录时返回 None。"""
     reports = [dict(row) for row in db.all(
         "SELECT report_no, run_id, station_code, product_model, flow_uid, flow_version, status, started_at, finished_at, "
-        "duration_ms, mes_status, deleted_at FROM reports WHERE sn = ? ORDER BY started_at, report_no LIMIT ?",
+        "duration_ms, mes_status, deleted_at FROM reports WHERE sn = ? AND deleted_at IS NULL "
+        "ORDER BY started_at DESC, report_no DESC LIMIT ?",
         (sn, LIST_LIMIT),
     )]
     scans = [dict(row) for row in db.all(
-        "SELECT station_code, flow_uid, script_name, username, can_start, reason, created_at FROM scan_events "
+        "SELECT station_code, device_key, flow_uid, script_name, username, can_start, reason, created_at FROM scan_events "
         "WHERE sn = ? ORDER BY created_at DESC, local_id DESC LIMIT ?",
         (sn, LIST_LIMIT),
     )]
     flash_records = [dict(row) for row in db.all(
-        "SELECT station_code, firmware_name, firmware_version, firmware_sha256, backend, operator, ok, message, duration_ms, "
+        "SELECT station_code, device_key, firmware_name, firmware_version, firmware_sha256, backend, operator, ok, message, duration_ms, "
         "finished_at FROM flash_records WHERE sn = ? ORDER BY finished_at DESC, local_id DESC LIMIT ?",
         (sn, LIST_LIMIT),
     )]
     flash_jobs = [dict(row) for row in db.all(
-        "SELECT station_code, local_id, firmware_name, firmware_version, backend, operator, status, message, duration_ms, "
+        "SELECT station_code, device_key, local_id, firmware_name, firmware_version, backend, operator, status, message, duration_ms, "
         "created_at, started_at, finished_at FROM flash_jobs WHERE sn = ? "
         "ORDER BY created_at DESC, local_id DESC LIMIT ?",
         (sn, LIST_LIMIT),
@@ -73,13 +74,13 @@ def trace_sn(db: Any, sn: str, *, site: str = "") -> dict[str, Any] | None:
         (sn,),
     )]
     recent_cycles = [dict(row) for row in db.all(
-        "SELECT station_code, job_id, channel_no, cycle_no, status, started_at, duration_ms, message, values_json "
+        "SELECT station_code, device_key, job_id, channel_no, cycle_no, status, started_at, duration_ms, message, values_json "
         "FROM aging_cycles WHERE sn = ? ORDER BY started_at DESC, cycle_no DESC LIMIT ?",
         (sn, RECENT_LIMIT),
     )]
     repairs = [dict(row) for row in db.all(
         "SELECT id, station_code, flow_uid, report_no, defect_code, phenomenon, cause, action, parts, operator, result, "
-        "minutes, note, created_by, created_at, updated_at, deleted_at FROM repairs WHERE sn = ? "
+        "minutes, note, created_by, created_at, updated_at, deleted_at FROM repairs WHERE sn = ? AND deleted_at IS NULL "
         "ORDER BY created_at DESC, id DESC LIMIT ?",
         (sn, LIST_LIMIT),
     )]
@@ -89,7 +90,6 @@ def trace_sn(db: Any, sn: str, *, site: str = "") -> dict[str, Any] | None:
         (sn, RECENT_LIMIT),
     )]
     registry = db.one("SELECT product_model, first_seen_at, last_seen_at, last_station_code FROM sn_registry WHERE sn = ?", (sn,))
-    live_reports = [row for row in reports if not row["deleted_at"]]
     live_repairs = [row for row in repairs if not row["deleted_at"]]
     if not any((reports, scans, flash_records, flash_jobs, segments, channels, cycle_groups, debug_runs, repairs, registry)):
         return None
@@ -114,13 +114,47 @@ def trace_sn(db: Any, sn: str, *, site: str = "") -> dict[str, Any] | None:
         code = str(code or "")
         return {"station_code": code, "station_name": stations.get(code, {}).get("name", "")}
 
-    # 最近一份不合格报告里失败的测试项（最想看的信息放最前面）
-    latest_fail = next((row for row in reversed(live_reports) if row["status"] != "PASS"), None)
-    failed_items = [dict(row) for row in db.all(
-        "SELECT item_name, status, expected, actual, message, attempts FROM test_items "
-        "WHERE run_id = ? AND status = 'FAIL' ORDER BY sequence LIMIT 200",
-        (latest_fail["run_id"],),
-    )] if latest_fail else []
+    # 全量未删报告统计（不受下方 200 条明细分页截断影响）；首末按 (started_at, report_no) 排
+    totals = db.one(
+        "SELECT COUNT(*) AS total, COALESCE(SUM(status = 'PASS'), 0) AS passed FROM reports "
+        "WHERE sn = ? AND deleted_at IS NULL",
+        (sn,),
+    )
+    first_row = db.one(
+        "SELECT report_no, status, started_at FROM reports WHERE sn = ? AND deleted_at IS NULL "
+        "ORDER BY started_at ASC, report_no ASC LIMIT 1",
+        (sn,),
+    )
+    last_row = db.one(
+        "SELECT status FROM reports WHERE sn = ? AND deleted_at IS NULL "
+        "ORDER BY started_at DESC, report_no DESC LIMIT 1",
+        (sn,),
+    )
+    later_pass = db.one(
+        "SELECT 1 AS ok FROM reports WHERE sn = ? AND deleted_at IS NULL AND status = 'PASS' "
+        "AND (started_at > ? OR (started_at = ? AND report_no > ?)) LIMIT 1",
+        (sn, first_row["started_at"], first_row["started_at"], first_row["report_no"]),
+    ) if first_row else None
+    tests_total = int(totals["total"] or 0) if totals else 0
+    passed = int(totals["passed"] or 0) if totals else 0
+    first = str(first_row["status"]) if first_row else ""
+
+    # 最近一份不合格报告里失败的测试项（最想看的信息放最前面，从全量未删报告里找）
+    fail_row = db.one(
+        "SELECT report_no, run_id, status, started_at, finished_at FROM reports "
+        "WHERE sn = ? AND deleted_at IS NULL AND status != 'PASS' "
+        "ORDER BY started_at DESC, report_no DESC LIMIT 1",
+        (sn,),
+    )
+    latest_fail = dict(fail_row) if fail_row else None
+    failed_items = [
+        {**dict(row), "report_no": latest_fail["report_no"]}
+        for row in db.all(
+            "SELECT item_name, status, expected, actual, message, attempts FROM test_items "
+            "WHERE run_id = ? AND status = 'FAIL' ORDER BY sequence LIMIT 200",
+            (latest_fail["run_id"],),
+        )
+    ] if latest_fail else []
 
     # 老化的“台”：归档的台，加上通道上还没换绑的当前这台
     archived = {(row["station_code"], row["job_id"], row["channel_no"]) for row in segments}
@@ -187,8 +221,6 @@ def trace_sn(db: Any, sn: str, *, site: str = "") -> dict[str, Any] | None:
         })
     timeline.sort(key=lambda event: (str(event["at"]), str(event["type"])), reverse=True)
 
-    passed = sum(1 for row in live_reports if row["status"] == "PASS")
-    first = str(live_reports[0]["status"]) if live_reports else ""
     aging_units = [{**row, "status": _aging_status(row["status"]) or "RUNNING", "job_name": jobs.get(str(row["job_id"]), "")}
                    for row in units]
     return {
@@ -198,14 +230,14 @@ def trace_sn(db: Any, sn: str, *, site: str = "") -> dict[str, Any] | None:
         "first_seen_at": registry["first_seen_at"] if registry else "",
         "last_seen_at": registry["last_seen_at"] if registry else "",
         "summary": {
-            "tests": len(live_reports),
+            "tests": tests_total,
             "passed": passed,
-            "failed": len(live_reports) - passed,
+            "failed": tests_total - passed,
             "first_status": first,
-            "last_status": str(live_reports[-1]["status"]) if live_reports else "",
-            "first_pass": first == "PASS" if live_reports else None,
-            "rework": bool(live_reports) and first != "PASS",
-            "fixed": any(row["status"] == "PASS" for row in live_reports[1:]),
+            "last_status": str(last_row["status"]) if last_row else "",
+            "first_pass": first == "PASS" if first_row else None,
+            "rework": bool(first_row) and first != "PASS",
+            "fixed": later_pass is not None,
             "scans": len(scans),
             "scans_blocked": sum(1 for row in scans if not row["can_start"]),
             "flash": len(flash_records),
@@ -217,9 +249,11 @@ def trace_sn(db: Any, sn: str, *, site: str = "") -> dict[str, Any] | None:
             "repair_result": str(live_repairs[0]["result"] or "") if live_repairs else "",
             "debug_runs": len(debug_runs),
         },
+        "tests_total": tests_total,
+        "latest_fail": latest_fail,
         "tests": [
             {**row, **station(row["station_code"]), "flow_name": flow_name(row["flow_uid"]), "deleted": bool(row["deleted_at"])}
-            for row in reversed(reports)
+            for row in reports
         ],
         "failed_items": failed_items,
         "scans": [

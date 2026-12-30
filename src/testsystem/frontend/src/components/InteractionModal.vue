@@ -56,7 +56,7 @@ const isFailureAsk = computed(() => isRetryAsk.value || isContinueAsk.value);
 /** retry_ask 里 on_fail=continue 时「不重测，继续」本来就会继续，不再重复显示「继续后续测试」 */
 const showContinue = computed(() => isContinueAsk.value || (isRetryAsk.value && interaction.value?.on_fail !== "continue"));
 const modalTitle = computed(() => {
-  if (isManualJog.value) return "手动点动调节（工装调整）";
+  if (isManualJog.value) return "手动点动调节：调好后点右下角绿色按钮";
   if (isRetryAsk.value) return "测试项失败，是否重测？";
   if (isContinueAsk.value) return "测试项失败，是否继续后续测试？";
   if (isYesNo.value) return "请选择是或否";
@@ -86,6 +86,8 @@ const rangeText = computed(() => {
 const numberText = ref("");
 const error = ref("");
 const submitting = ref(false);
+/** manual_jog 面板内有指令正在下发/运动时置真，禁止中途点「完成调整」或「终止」 */
+const jogBusy = ref(false);
 const remainingSeconds = ref<number | null>(null);
 const inputEl = ref<HTMLInputElement | null>(null);
 const messageEl = ref<HTMLElement | null>(null);
@@ -137,7 +139,7 @@ async function submit(
   answer?: number,
 ) {
   const current = interaction.value;
-  if (!current || submitting.value) return;
+  if (!current || submitting.value || (action === "manual_jog" && jogBusy.value)) return;
   let value: number | string | undefined;
   if (action === "input" && answer !== undefined) {
     value = answer;
@@ -211,7 +213,7 @@ async function submit(
     :open="!!interaction"
     :title="modalTitle"
     :eyebrow="modalEyebrow"
-    :width="isManualJog ? '700px' : (showDiagnostics ? '640px' : '480px')"
+    :width="isManualJog ? '820px' : (showDiagnostics ? '640px' : '480px')"
     mandatory
   >
     <p v-if="itemName" class="interaction-item">
@@ -238,6 +240,7 @@ async function submit(
       :key="interaction.id"
       :run="run"
       :interaction="interaction"
+      @update:busy="jogBusy = $event"
     />
     <form v-if="isInput && !isYesNo" class="interaction-input-row" @submit.prevent="submit('input')">
       <input
@@ -261,6 +264,16 @@ async function submit(
     <p v-if="remainingText" class="interaction-countdown">{{ remainingText }}</p>
 
     <template #footer>
+      <template v-if="isManualJog">
+        <div class="mj-fj-left">
+          <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting" @click="submit('abort')">终止测试</button>
+        </div>
+        <span class="note mj-fj-hint">{{ jogBusy ? "指令执行中仍可暂停运动或终止测试" : "起点已调好后点右侧按钮 →" }}</span>
+        <button class="btn mj-finish-btn" type="button" :disabled="submitting || jogBusy" @click="submit('manual_jog')">
+          {{ submitting ? "正在关闭…" : jogBusy ? "指令执行中…" : "完成调整，继续测试" }}
+        </button>
+      </template>
+      <template v-else>
       <div class="left">
         <button v-if="isRetryAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('retry_ask')">
           {{ submitting ? "请稍候…" : "重新测试此测试项" }}
@@ -284,12 +297,10 @@ async function submit(
       <button v-else-if="isInput" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('input')">
         {{ submitting ? "提交中…" : (isText ? "提交并记录" : "提交数值") }}
       </button>
-      <button v-else-if="isManualJog" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('manual_jog')">
-        {{ submitting ? "正在关闭…" : "完成调整，继续测试" }}
-      </button>
       <button v-else-if="!isFailureAsk" class="btn btn-primary" type="button" :disabled="submitting" @click="submit('confirm')">
         {{ submitting ? "请稍候…" : "确认继续" }}
       </button>
+      </template>
     </template>
   </AppModal>
 </template>
@@ -314,4 +325,12 @@ async function submit(
 .interaction-countdown { margin: 10px 0 0; color: var(--warning); font-size: 12.5px; }
 .interaction-abort { color: var(--fail); }
 .interaction-abort:hover:not(:disabled) { background: var(--fail-soft); }
+.mj-fj-left { margin-right: auto; display: flex; align-items: center; }
+.mj-fj-hint { margin-right: 12px; font-size: 13px; color: var(--text-2); font-weight: 600; }
+.mj-finish-btn {
+  min-width: 236px; min-height: 48px; font-size: 16px; font-weight: 800; letter-spacing: .5px;
+  background: #16a34a; border-color: #16a34a; color: #fff; box-shadow: 0 4px 14px rgba(22, 163, 74, .3);
+}
+.mj-finish-btn:hover:not(:disabled) { background: #15803d; border-color: #15803d; }
+.mj-finish-btn:disabled { opacity: .55; cursor: not-allowed; }
 </style>

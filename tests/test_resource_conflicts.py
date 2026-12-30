@@ -216,7 +216,7 @@ def test_stop_during_spawn_window_really_stops_channel(api: TestClient, monkeypa
     """
     manager = app_module.aging_manager
     monkeypatch.setattr(manager, "_ctx", _SlowContext(manager._ctx, 3.0))
-    created = api.post("/api/scripts", json={"definition": simulator_flow("慢启动老化")})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": simulator_flow("慢启动老化")})
     assert created.status_code == 201, created.text
     job_id = create_job(api, created.json()["id"], channels=4, name="慢启动老化")
 
@@ -250,7 +250,7 @@ def test_stop_during_spawn_window_really_stops_channel(api: TestClient, monkeypa
 def test_stop_single_channel_while_it_is_spawning(api: TestClient, monkeypatch) -> None:
     manager = app_module.aging_manager
     monkeypatch.setattr(manager, "_ctx", _SlowContext(manager._ctx, 1.0))
-    created = api.post("/api/scripts", json={"definition": simulator_flow("单通道慢启动")})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": simulator_flow("单通道慢启动")})
     job_id = create_job(api, created.json()["id"], channels=1)
     assert api.post(f"/api/aging/jobs/{job_id}/channels/1/start").status_code == 200
     wait_until(lambda: manager._spawning, timeout=20)  # CI 负载高时慢启动可能超过 10s，放宽
@@ -273,7 +273,7 @@ def test_restart_during_spawn_replaces_cancelled_child(api: TestClient, monkeypa
     """拉起中停止又立刻重启：旧进程被丢弃，新进程照常运行，状态不被旧进程的收尾覆盖。"""
     manager = app_module.aging_manager
     monkeypatch.setattr(manager, "_ctx", _SlowContext(manager._ctx, 1.0))
-    created = api.post("/api/scripts", json={"definition": simulator_flow("停了再启")})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": simulator_flow("停了再启")})
     job_id = create_job(api, created.json()["id"], channels=1)
     assert api.post(f"/api/aging/jobs/{job_id}/channels/1/start").status_code == 200
     wait_until(lambda: manager._spawning, timeout=20)  # CI 负载高时慢启动可能超过 10s，放宽
@@ -299,7 +299,7 @@ def test_aging_channel_blocks_production_test_manual_control_and_test_connection
     device = EchoDevice()
     try:
         comm = make_tcp_comm(api, device.port)
-        created = api.post("/api/scripts", json={"definition": tcp_flow("设备应答流程", comm)})
+        created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": tcp_flow("设备应答流程", comm)})
         script_id = created.json()["id"]
         job_id = create_job(api, script_id)
         assert api.post(f"/api/aging/jobs/{job_id}/channels/1/start").status_code == 200
@@ -352,7 +352,7 @@ def test_concurrent_channel_starts_on_same_device_refuse_the_second(api: TestCli
     device = EchoDevice()
     try:
         comm = make_tcp_comm(api, device.port)
-        created = api.post("/api/scripts", json={"definition": tcp_flow("并发启动流程", comm)})
+        created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": tcp_flow("并发启动流程", comm)})
         job_id = create_job(api, created.json()["id"], channels=2, name="并发启动")
         barrier = threading.Barrier(2)
         statuses: dict[int, int] = {}
@@ -382,7 +382,7 @@ def test_production_run_blocks_aging_and_releases_when_finished(api: TestClient)
     device = EchoDevice()
     try:
         comm = make_tcp_comm(api, device.port)
-        created = api.post("/api/scripts", json={"definition": tcp_flow("设备应答流程", comm)})
+        created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": tcp_flow("设备应答流程", comm)})
         script_id = created.json()["id"]
         job_id = create_job(api, script_id)
         resource = f"tcp:127.0.0.1:{device.port}"
@@ -419,7 +419,7 @@ def test_production_run_blocks_aging_and_releases_when_finished(api: TestClient)
 
 def test_simulator_is_not_an_exclusive_resource(api: TestClient) -> None:
     """内置仿真器谁都能同时用：生产测试和老化通道各跑各的，不互相拦。"""
-    created = api.post("/api/scripts", json={"definition": simulator_flow("仿真流程")})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": simulator_flow("仿真流程")})
     script_id = created.json()["id"]
     job_id = create_job(api, script_id)
     second = create_job(api, script_id, name="仿真老化 2")
@@ -466,7 +466,7 @@ def test_registry_is_all_or_nothing():
 
 def test_comm_item_used_by_aging_job_cannot_be_deleted(api: TestClient) -> None:
     comm = make_tcp_comm(api, free_port())
-    created = api.post("/api/scripts", json={"definition": tcp_flow("老化用流程", comm)})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": tcp_flow("老化用流程", comm)})
     job_id = create_job(api, created.json()["id"])
     # 流程还启用着：先被“流程引用”拦下（原有规则）
     refused = api.delete(f"/api/protocols/{comm}")
@@ -484,14 +484,14 @@ def test_comm_item_used_by_aging_job_cannot_be_deleted(api: TestClient) -> None:
     # 通道的通讯项映射指向它的也算引用
     flow_comm = make_tcp_comm(api, free_port(), "流程用")
     mapped = make_tcp_comm(api, free_port(), "通道顶替用")
-    created = api.post("/api/scripts", json={"definition": tcp_flow("映射流程", flow_comm)})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": tcp_flow("映射流程", flow_comm)})
     job_id = create_job(api, created.json()["id"], name="映射老化")
     assert api.put(f"/api/aging/jobs/{job_id}/channels/1/comm", json={"mapping": {flow_comm: mapped}}).status_code == 200
     assert api.delete(f"/api/protocols/{mapped}").status_code == 409
 
     # 通道自己另选的流程（设置时固化的快照）里用到它的也算引用
     channel_comm = make_tcp_comm(api, free_port(), "通道流程用")
-    created = api.post("/api/scripts", json={"definition": tcp_flow("通道流程", channel_comm)})
+    created = api.post("/api/scripts", headers={"X-Change-Note": "Regression: test_resource_conflicts"}, json={"definition": tcp_flow("通道流程", channel_comm)})
     other = created.json()["id"]
     job_id = create_job(api, other, name="通道流程老化")
     assert api.put(f"/api/aging/jobs/{job_id}/channels/1/script", json={"script_id": other}).status_code == 200

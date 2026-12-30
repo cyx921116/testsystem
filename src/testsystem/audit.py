@@ -177,7 +177,7 @@ class AuditLog:
             self.record(
                 action=ACTION_LABELS.get((method, template), f"{method} {template}"),
                 username=user.get("username", ""), role=user.get("role", ""), ip=client[0] if client else "",
-                target="，".join(names), detail={"params": params, **picked},
+                target="，".join(names), detail={"params": params, **picked, **(scope.get("state") or {}).get("change", {})},
                 status_code=status_code, success=200 <= status_code < 400,
             )
         except Exception:

@@ -51,6 +51,9 @@ const expanded = ref<Set<string>>(new Set());
 let timer = 0;
 // 会话序号：关闭弹窗/重新开始后，迟到的 stop 响应与轮询响应不再写回 run
 let sessionSeq = 0;
+let pollSeq = 0;
+let pollInFlightTicket = 0;
+let commandBusy = false;
 
 /** 候选测试项：v1 是全部步骤；v2 递归展开控制节点里的测试项（带层级说明）。 */
 const testNodes = computed(() => collectDebugTestNodes(props.draft));
@@ -455,39 +458,50 @@ async function start() {
 }
 
 async function poll() {
-  if (!run.value) return;
+  if (!run.value || pollInFlightTicket || commandBusy) return;
   const seq = sessionSeq;
+  const ticket = ++pollSeq;
   const runId = run.value.id;
+  pollInFlightTicket = ticket;
   try {
     const result = await api<TestRun>(`/api/test-runs/${runId}`);
-    if (seq !== sessionSeq) return;
+    if (seq !== sessionSeq || ticket !== pollSeq) return;
     run.value = result;
     if (result.status !== "RUNNING") {
       active.value = false;
       stopPolling();
     }
   } catch (error) {
-    if (seq !== sessionSeq) return;
+    if (seq !== sessionSeq || ticket !== pollSeq) return;
     stopPolling();
     toast((error as Error).message, "error");
+  } finally {
+    if (pollInFlightTicket === ticket) pollInFlightTicket = 0;
   }
 }
 
 function stopPolling() {
+  pollSeq += 1;
   window.clearInterval(timer);
   timer = 0;
 }
 
 /** 下发调试命令（继续 / 单步 / 单步（动作）/ 中止）；silent 用于关闭弹窗时的静默中止。 */
 async function command(cmd: DebugCommand, silent = false) {
-  if (!run.value) return;
+  if (!run.value || commandBusy) return;
   const seq = sessionSeq;
   const runId = run.value.id;
+  commandBusy = true;
+  pollSeq += 1;
   try {
     const result = await api<TestRun>(`/api/test-runs/${runId}/debug`, { method: "POST", body: { command: cmd } });
-    if (seq === sessionSeq) run.value = result;
+    pollSeq += 1;
+    if (seq === sessionSeq && run.value?.id === runId) run.value = result;
   } catch (error) {
+    pollSeq += 1;
     if (!silent && seq === sessionSeq) toast((error as Error).message, "error");
+  } finally {
+    commandBusy = false;
   }
 }
 

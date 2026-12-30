@@ -644,7 +644,7 @@ def test_end_to_end_flow_run_reads_and_clears_with_chinese_keys(admin: TestClien
             ],
         }],
     }
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_sad350_grating"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scanned = admin.post("/api/test-runs/scan", json={"sn": "SAD350-SN-1", "script_id": script_id})

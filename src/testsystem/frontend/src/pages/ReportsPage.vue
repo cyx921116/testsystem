@@ -5,7 +5,7 @@
  */
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
-import { api } from "../lib/api";
+import { api, apiDownload } from "../lib/api";
 import { formatDuration, formatTime, mesStatusText } from "../lib/format";
 import type { ReportFilters, ReportListResponse, ReportSummary } from "../lib/types";
 import Pager from "../components/Pager.vue";
@@ -13,7 +13,7 @@ import StatusBadge from "../components/StatusBadge.vue";
 import { confirmDialog } from "../stores/confirm";
 import { data, loadMasterData } from "../stores/data";
 import { openReport } from "../stores/modals";
-import { session } from "../stores/session";
+import { hasFeature, session } from "../stores/session";
 import { toast, toastOnce } from "../stores/toast";
 
 const isAdmin = computed(() => session.user?.role === "admin");
@@ -27,9 +27,10 @@ const filters = reactive<ReportFilters>({
 const reports = ref<ReportSummary[]>([]);
 const total = ref(0);
 const trashTotal = ref(0);
+const trashRevision = ref("");
 const page = ref(0);
 const loading = ref(false);
-const uploading = ref("");
+const uploading = reactive(new Set<string>());
 /** 行操作进行中的报告 id：同一行避免重复点击 */
 const busyId = ref("");
 // 请求序号：快速翻页/改筛选时，迟到的旧响应不得覆盖当前列表
@@ -62,6 +63,8 @@ async function loadReports() {
   const seq = ++loadSeq;
   const params = queryParams();
   if (view.value === "trash") params.set("deleted", "true");
+  if (view.value === "trash" && !hasFilters.value) params.set("include_revision", "true");
+  trashRevision.value = "";
   params.set("limit", String(PAGE_SIZE));
   params.set("offset", String(page.value * PAGE_SIZE));
   loading.value = true;
@@ -75,6 +78,8 @@ async function loadReports() {
       return;
     }
     reports.value = result.items;
+    trashRevision.value = result.trash_revision || "";
+    if (trashRevision.value) trashTotal.value = result.total;
     total.value = result.total;
   } catch (error) {
     if (seq !== loadSeq) return;
@@ -82,9 +87,10 @@ async function loadReports() {
   } finally {
     if (seq === loadSeq) loading.value = false;
   }
-  if (isAdmin.value) {
+  if (isAdmin.value && !trashRevision.value) {
     try {
-      trashTotal.value = (await api<ReportListResponse>("/api/reports?deleted=true&limit=1")).total;
+      const trash = await api<ReportListResponse>("/api/reports?deleted=true&limit=1");
+      if (seq === loadSeq) trashTotal.value = trash.total;
     } catch {
       // 回收站数量只是角标，取不到不影响列表
     }
@@ -102,10 +108,11 @@ function resetFilters() {
 }
 
 function switchView(next: ReportView) {
-  if (view.value === next) return;
+  if (view.value === next || !datesValid()) return;
   view.value = next;
   page.value = 0;
   reports.value = [];
+  total.value = 0;
   void loadReports();
 }
 
@@ -122,20 +129,33 @@ const stationOptions = computed(() =>
 
 /** 上传/重试上传报告到 MES。 */
 async function upload(report: ReportSummary) {
-  uploading.value = report.id;
+  if (uploading.has(report.id)) return;
+  uploading.add(report.id);
   try {
     await api(`/api/reports/${report.id}/upload`, { method: "POST" });
     toast("报告已成功上传 MES", "success");
-    await loadReports();
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
-    uploading.value = "";
+    uploading.delete(report.id);
+    await loadReports();
   }
 }
 
-function download(report: ReportSummary) {
-  window.location.href = `/api/reports/${report.id}/download`;
+async function download(report: ReportSummary) {
+  try {
+    await apiDownload(`/api/reports/${report.id}/download`, `${report.report_no}.json`);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+async function exportCsv() {
+  try {
+    await apiDownload(csvUrl.value);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
 }
 
 /** 发请求 → 提示 → 刷新列表；busyId 挡住同一行的重复点击。 */
@@ -180,22 +200,26 @@ async function purgeReport(report: ReportSummary) {
 }
 
 async function emptyTrash() {
+  const count = total.value;
+  const revision = trashRevision.value;
+  if (!count || !revision || hasFilters.value || loading.value || busyId.value) return;
   const ok = await confirmDialog({
     title: "清空回收站",
-    message: `彻底删除回收站里的全部 ${trashTotal.value} 份报告。此操作无法恢复。`,
+    message: `彻底删除回收站里的全部 ${count} 份报告。此操作无法恢复。`,
     confirmLabel: "清空回收站",
     danger: true,
   });
   if (!ok || busyId.value) return;
   busyId.value = "all";
   try {
-    toast((await api<{ message: string }>("/api/reports/empty-trash", { method: "POST" })).message, "success");
+    const url = `/api/reports/empty-trash?expected_count=${count}&expected_revision=${revision}`;
+    toast((await api<{ message: string }>(url, { method: "POST" })).message, "success");
     page.value = 0;
-    await loadReports();
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
     busyId.value = "";
+    await loadReports();
   }
 }
 
@@ -250,12 +274,13 @@ watch(() => route.query, () => {
         <p>每次测试各有一份报告，保留测试快照与完整 MES 上传记录；管理员删除的报告先进回收站。</p>
       </div>
       <div class="toolbar-actions">
-        <a v-if="view === 'active'" class="btn btn-secondary" :href="csvUrl" download>导出 CSV</a>
+        <button v-if="view === 'active'" type="button" class="btn btn-secondary" @click="exportCsv">导出 CSV</button>
         <button
           v-if="isAdmin && view === 'trash' && trashTotal"
           class="btn btn-danger-ghost"
           type="button"
-          :disabled="!!busyId"
+          :disabled="!!busyId || hasFilters || loading || !total || !trashRevision"
+          :title="hasFilters ? '清除筛选条件后才能清空整个回收站' : undefined"
           @click="emptyTrash"
         >清空回收站</button>
       </div>
@@ -367,21 +392,21 @@ watch(() => route.query, () => {
                   <button class="btn btn-small btn-secondary" @click="openReport(report.id)">详情</button>
                   <button v-if="view === 'active'" class="text-button" @click="download(report)">下载</button>
                   <button
-                    v-if="view === 'active' && isAdmin && report.mes_status !== 'SUCCESS'"
+                    v-if="view === 'active' && hasFeature('mes') && report.mes_status !== 'SUCCESS'"
                     class="text-button"
-                    :disabled="uploading === report.id"
+                    :disabled="uploading.has(report.id) || report.mes_status === 'UPLOADING' || busyId === report.id"
                     @click="upload(report)"
-                  >{{ uploading === report.id ? "上传中…" : "上传" }}</button>
+                  >{{ uploading.has(report.id) || report.mes_status === 'UPLOADING' ? "上传中…" : "上传" }}</button>
                   <button
                     v-if="view === 'trash'"
                     class="text-button"
-                    :disabled="busyId === report.id"
+                    :disabled="!!busyId"
                     @click="restore(report)"
                   >{{ busyId === report.id ? "处理中…" : "恢复" }}</button>
                   <button
                     v-if="isAdmin"
                     class="text-button danger"
-                    :disabled="busyId === report.id"
+                    :disabled="!!busyId || uploading.has(report.id) || report.mes_status === 'UPLOADING'"
                     @click="view === 'trash' ? purgeReport(report) : removeReport(report)"
                   >{{ view === "trash" ? "彻底删除" : "删除" }}</button>
                 </div>
@@ -391,7 +416,7 @@ watch(() => route.query, () => {
         </table>
         <div v-if="loading && !reports.length" class="skeleton">正在读取报告…</div>
         <div v-else-if="!reports.length" class="empty-state">
-          <b>{{ view === "trash" ? "回收站是空的" : "没有符合条件的报告" }}</b>
+          <b>{{ view === "trash" && !hasFilters ? "回收站是空的" : "没有符合条件的报告" }}</b>
           {{ view === "trash" ? "删除的报告会先放在这里，可以随时恢复" : "换一组筛选条件，或清空条件后再查" }}
         </div>
       </div>

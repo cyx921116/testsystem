@@ -304,7 +304,7 @@ def test_firmware_version_history_and_rollback_on_hub(tmp_path):
 
         # 回滚：把 1.0.0 设回当前版本 → 新变更日志 + 下载内容切回旧版
         old_id = db.one("SELECT id FROM firmware WHERE name = 'app_v1.hex' AND version = '1.0.0'")["id"]
-        activated = client.post(f"/api/firmware/{old_id}/activate")
+        activated = client.post(f"/api/firmware/{old_id}/activate", headers={"X-Change-Note": "Regression: test_hub_firmware"})
         assert activated.status_code == 200, activated.text
         rows = {row["version"]: int(row["active"]) for row in db.all("SELECT * FROM firmware WHERE name = 'app_v1.hex'")}
         assert rows == {"1.0.0": 1, "2.0.0": 0}
@@ -315,7 +315,7 @@ def test_firmware_version_history_and_rollback_on_hub(tmp_path):
 
         # 重复激活已是当前版本的行：幂等，不产生新变更
         revision_before = db.one("SELECT COALESCE(MAX(revision), 0) AS r FROM changes")["r"]
-        assert client.post(f"/api/firmware/{old_id}/activate").status_code == 200
+        assert client.post(f"/api/firmware/{old_id}/activate", headers={"X-Change-Note": "Regression: test_hub_firmware"}).status_code == 200
         assert db.one("SELECT COALESCE(MAX(revision), 0) AS r FROM changes")["r"] == revision_before
 
 

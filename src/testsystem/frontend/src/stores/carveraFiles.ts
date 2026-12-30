@@ -6,6 +6,7 @@ import { reactive } from "vue";
 import { api } from "../lib/api";
 import type { CarveraFileEntry } from "../lib/types";
 import { toast } from "./toast";
+import { LatestRequestGate } from "../lib/requestGate";
 
 /**
  * Carvera 设备文件下拉：所有带 picker 的文件参数输入框共用一个 datalist，
@@ -17,6 +18,7 @@ export const carveraFiles = reactive({
 });
 
 let lastError = "";
+const loadGate = new LatestRequestGate();
 
 async function fetchEntries(path: string): Promise<CarveraFileEntry[]> {
   const data = await api<{ entries: CarveraFileEntry[] }>(`/api/protocols/carvera/files?path=${encodeURIComponent(path)}`);
@@ -24,6 +26,7 @@ async function fetchEntries(path: string): Promise<CarveraFileEntry[]> {
 }
 
 export async function loadCarveraFileOptions(mode: "file" | "dir" | "any", current: string) {
+  const seq = loadGate.next();
   const fallback = mode === "dir" ? "/sd" : "/sd/gcodes";
   const parent = current.includes("/") ? current.slice(0, current.lastIndexOf("/")) || "/sd" : fallback;
   try {
@@ -33,11 +36,13 @@ export async function loadCarveraFileOptions(mode: "file" | "dir" | "any", curre
       try {
         entries = await fetchEntries(current);
       } catch {
+        if (!loadGate.isCurrent(seq)) return;
         entries = await fetchEntries(parent);
       }
     } else {
       entries = await fetchEntries(parent);
     }
+    if (!loadGate.isCurrent(seq)) return;
     carveraFiles.entries = mode === "dir"
       ? entries.filter((entry) => entry.directory)
       : mode === "file"
@@ -45,6 +50,7 @@ export async function loadCarveraFileOptions(mode: "file" | "dir" | "any", curre
         : entries;
     lastError = "";
   } catch (error) {
+    if (!loadGate.isCurrent(seq)) return;
     carveraFiles.entries = [];
     const message = (error as Error).message;
     if (lastError !== message) {

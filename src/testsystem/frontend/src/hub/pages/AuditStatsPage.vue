@@ -5,10 +5,10 @@
  */
 import { computed, ref, watch } from "vue";
 import { api } from "../../lib/api";
-import { periodText } from "../format";
+import { fmtTime, periodText } from "../format";
 import { usePolling } from "../composables/usePolling";
 import { useScope } from "../composables/useScope";
-import { buildQuery } from "../stores/console";
+import { buildQuery, hubConsole, siteParam } from "../stores/console";
 import { hubOptions } from "../stores/options";
 import type { AuditStats } from "../types";
 import HBarList from "../components/HBarList.vue";
@@ -26,7 +26,7 @@ const SOURCES: { key: Source; label: string }[] = [
 ];
 const ROLES: Record<string, string> = { admin: "管理员", engineer: "工程师", operator: "操作工" };
 
-const { range, product, station, key: scopeKey } = useScope();
+const { range, product, station } = useScope();
 const source = ref<Source>("all");
 const username = ref("");
 const action = ref("");
@@ -35,12 +35,19 @@ const logins = ref(false);
 
 const { data, loading, busy, error, updatedAt, refresh } = usePolling<AuditStats>(
   () => api<AuditStats>(`/api/hub/stats/audit${buildQuery({
-    range: range.value, source: source.value, username: username.value, action: action.value, q: keyword.value, logins: logins.value ? "true" : "", limit: 200,
+    range: range.value, source: source.value, username: username.value, action: action.value, q: keyword.value, logins: logins.value ? "true" : "", limit: 200, site: siteParam(),
   })}`),
-  30000, () => [scopeKey()[0], source.value, username.value, action.value, keyword.value, logins.value],
+  30000, () => [range.value, siteParam(), hubConsole.scope, source.value, username.value, action.value, keyword.value, logins.value],
 );
 
 const d = computed(() => data.value);
+const showSite = computed(() => hubConsole.cloud && !hubConsole.site);
+const utcOffset = computed(() => {
+  const raw = d.value as (AuditStats & { utc_offset_minutes?: unknown; meta?: { utc_offset_minutes?: unknown } }) | null;
+  const value = raw?.utc_offset_minutes ?? raw?.meta?.utc_offset_minutes;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+});
+const siteName = (code: string) => (code ? hubConsole.sites.find((item) => item.code === code)?.name || code : "—");
 const points = computed(() => d.value?.trend.points ?? []);
 const trendBars = computed(() => [
   { key: "ok", name: "成功", color: "var(--c-cyan)", values: points.value.map((point) => Math.max(point.total - point.failed, 0)) },
@@ -126,17 +133,18 @@ watch(() => d.value?.actions, (actions) => { if (actions?.length && action.value
         <template v-if="d">
           <div v-if="events.length" class="table-wrap scroll-big">
             <table class="data-table">
-              <thead><tr><th>时间</th><th>来源</th><th>账号</th><th>操作</th><th>对象</th><th>工站</th><th>来源地址</th><th>明细</th><th>结果</th></tr></thead>
+              <thead><tr><th v-if="showSite">站点</th><th>时间</th><th>来源</th><th>账号</th><th>操作</th><th>对象</th><th>工站</th><th>来源地址</th><th>明细</th><th>结果</th></tr></thead>
               <tbody>
                 <tr v-for="(event, index) in events" :key="index">
-                  <td class="mono">{{ new Date(event.created_at).toLocaleString("zh-CN", { hour12: false }) }}</td>
+                  <td v-if="showSite">{{ siteName(event.site || String((event as Record<string, unknown>).site_id || "")) }}</td>
+                  <td class="mono">{{ fmtTime(event.created_at, utcOffset) }}</td>
                   <td><span class="src" :class="event.source">{{ event.source === "console" ? "控制台" : "终端" }}</span></td>
                   <td><span class="cell-main">{{ event.username || "—" }}</span><span class="cell-sub">{{ ROLES[event.role] || event.role }}</span></td>
                   <td>{{ event.action }}</td>
                   <td><span class="cell-main" :title="event.target">{{ event.target || "—" }}</span></td>
                   <td>{{ event.station_code || "—" }}</td>
                   <td class="mono">{{ event.ip }}</td>
-                  <td><span class="cell-main detail" :title="brief(event.detail)">{{ brief(event.detail) || "—" }}</span></td>
+                  <td><span class="cell-main detail" :title="brief(event.detail)">{{ event.detail?.change_note || brief(event.detail) || "—" }}</span></td>
                   <td><span class="badge" :class="event.success ? 'badge-pass' : 'badge-fail'">{{ event.success ? "成功" : "被拒绝" }}</span></td>
                 </tr>
               </tbody>

@@ -145,6 +145,19 @@ def test_render_pdf_escapes_hostile_markup():
     assert len(_read_pdf(data).pages) >= 1
 
 
+def test_render_pdf_single_oversized_item_keeps_measurements():
+    """丝杆逐点测量会在一个测试项产生数页输出，归档必须保留首尾和后续项。"""
+    base = _report()["items"][0]
+    prints = [{"label": "位移", "value": f"POINT{i:03d} 目标位置与实测位置偏差 0.001 mm"}
+              for i in range(150)]
+    report = _report(items=[{**base, "prints": prints}, {**base, "name": "NEXTITEM"}])
+    pages = _read_pdf(render_report_pdf(report)).pages
+    assert len(pages) >= 3
+    text = "".join("".join(p.extract_text().split()) for p in pages)
+    assert all(text.count(f"POINT{i:03d}") == 1 for i in range(150))
+    assert text.index("POINT149") < text.index("NEXTITEM")
+
+
 def test_render_pdf_multi_page_and_sections():
     """长明细跨页（表头在每页重复），控制流与烧录记录两个附加区都渲染。"""
     base = _report()["items"][0]
@@ -267,7 +280,7 @@ def _admin_client(db: Database, monkeypatch) -> TestClient:
 
 
 def _start_run(client: TestClient, definition: dict, sn: str) -> str:
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_report_local_save"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scanned = client.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id})

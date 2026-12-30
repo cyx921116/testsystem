@@ -795,6 +795,8 @@ export interface RepairCode {
 // ---------- 报告 ----------
 
 export interface HubReport {
+  device_id?: string;
+  flow_uid?: string;
   id: string;
   report_no: string;
   run_id: string;

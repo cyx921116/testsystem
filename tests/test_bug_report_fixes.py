@@ -52,7 +52,7 @@ def simple_script(name: str, actions: list[dict], product_model: str = "REVIEW-1
 
 
 def run_to_completion(client: TestClient, definition: dict, sn: str) -> dict:
-    script_id = client.post("/api/scripts", json={"definition": definition}).json()["id"]
+    script_id = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_bug_report_fixes"}, json={"definition": definition}).json()["id"]
     assert client.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id}).json()["can_start"]
     run = client.post("/api/test-runs", json={"sn": sn, "script_id": script_id}).json()
     for _ in range(400):
@@ -83,10 +83,10 @@ def wait_finished(client: TestClient, run_id: str) -> None:
 def test_scan_never_rewrites_first_product_binding(env: Database) -> None:
     """H4：SN 与产品的绑定只写一次——被拒的扫码、另一个产品的流程、调试运行都不改写它。"""
     client = admin()
-    script_a = client.post("/api/scripts", json={"definition": simple_script("A 流程", [
+    script_a = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_bug_report_fixes"}, json={"definition": simple_script("A 流程", [
         {"type": "assert", "actual": "PASS", "operator": "equals", "expected": "PASS"},
     ], "MODEL-A")}).json()["id"]
-    script_b = client.post("/api/scripts", json={"definition": simple_script("B 流程", [
+    script_b = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_bug_report_fixes"}, json={"definition": simple_script("B 流程", [
         {"type": "assert", "actual": "PASS", "operator": "equals", "expected": "PASS"},
     ], "MODEL-B")}).json()["id"]
     sn = "SN-BIND-0001"
@@ -133,7 +133,7 @@ def test_production_runs_require_production_feature(env: Database) -> None:
         "password": "Passw0rd!x", "features": ["scripts"],
     })
     assert created.status_code == 201, created.text
-    script_id = client.post("/api/scripts", json={"definition": simple_script("权限流程", [
+    script_id = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_bug_report_fixes"}, json={"definition": simple_script("权限流程", [
         {"type": "assert", "actual": "PASS", "operator": "equals", "expected": "PASS"},
     ])}).json()["id"]
 
@@ -170,7 +170,7 @@ def test_auto_upload_does_not_block_next_run(env: Database, monkeypatch) -> None
     definition = simple_script("上传节拍", [
         {"type": "assert", "actual": "PASS", "operator": "equals", "expected": "PASS"},
     ])
-    script_id = client.post("/api/scripts", json={"definition": definition}).json()["id"]
+    script_id = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_bug_report_fixes"}, json={"definition": definition}).json()["id"]
     assert run_to_completion(client, definition, "SN-UPLOAD-0001")["status"] == "PASS"
 
     # 第二台先扫码再开始：开始接口要求 SN 已登记

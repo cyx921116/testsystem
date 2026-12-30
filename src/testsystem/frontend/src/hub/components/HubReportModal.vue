@@ -6,16 +6,18 @@
  */
 import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { api } from "../../lib/api";
-import { displayValue, formatDuration, formatTime, mesStatusText } from "../../lib/format";
+import { api, apiDownload } from "../../lib/api";
+import { formatDuration, formatTime, mesStatusText } from "../../lib/format";
+import { buildReportPrintBlocks, formatItemExpected, formatReportActual, formatReportExpected, isNumericValue, type ReportPrintBlock } from "../../lib/reportItemView";
 import { confirmDialog } from "../../stores/confirm";
 import { toast } from "../../stores/toast";
 import AppModal from "../../components/AppModal.vue";
 import StatusBadge from "../../components/StatusBadge.vue";
 import ItemChartModal from "../../components/ItemChartModal.vue";
 import GenericLineChart from "../../components/GenericLineChart.vue";
-import { extractItemCharts, visibleItemPrints, type ResolvedItemChart } from "../../lib/itemCharts";
-import { buildQuery } from "../stores/console";
+import ReportItemDetails from "../../components/ReportItemDetails.vue";
+import { extractItemCharts, type ResolvedItemChart } from "../../lib/itemCharts";
+import { buildQuery, hubConsole } from "../stores/console";
 import type { HubReportDetail, HubReportImage } from "../types";
 
 const props = defineProps<{
@@ -27,6 +29,8 @@ const props = defineProps<{
   isAdmin: boolean;
   /** 能登记维修（有报告与维修功能，且在厂内主服务端上） */
   canRepair: boolean;
+  /** 列表行摘要：详情 410 文件缺失或加载失败时兜底展示 SN / 型号 / 工站 / 结果等信息 */
+  summaryItem?: Record<string, any> | null;
 }>();
 const emit = defineEmits<{ close: []; changed: [] }>();
 
@@ -37,14 +41,6 @@ const error = ref("");
 /** 文件已经不在服务器上：只有列表信息 */
 const missing = ref(false);
 const busy = ref("");
-
-function printLine(entry: unknown): string {
-  if (entry && typeof entry === "object") {
-    const e = entry as { label?: unknown; value?: unknown };
-    return `${String(e.label ?? "实测")}：${String(e.value ?? "")}`;
-  }
-  return String(entry ?? "");
-}
 
 function imageUrl(filename: string): string {
   if (!report.value) return "";
@@ -57,12 +53,16 @@ function printableList(item: ReportItemRow): Array<{ label?: unknown; value?: un
   return (item.prints || []).filter((p): p is { label?: unknown; value?: unknown } => !!p && typeof p === "object");
 }
 
-function cleanPrints(item: ReportItemRow) {
-  return visibleItemPrints(printableList(item));
-}
+const itemChartMap = computed(() => {
+  const map = new Map<ReportItemRow, ResolvedItemChart[]>();
+  for (const item of report.value?.items || []) {
+    map.set(item, extractItemCharts({ prints: printableList(item) }));
+  }
+  return map;
+});
 
 function itemCharts(item: ReportItemRow): ResolvedItemChart[] {
-  return extractItemCharts({ prints: printableList(item) });
+  return itemChartMap.value.get(item) ?? [];
 }
 
 function mainChartOf(item: ReportItemRow): ResolvedItemChart | null {
@@ -70,22 +70,23 @@ function mainChartOf(item: ReportItemRow): ResolvedItemChart | null {
   return list.find((c) => c.auto_open) || list[0] || null;
 }
 
-function summaryPrintOf(item: ReportItemRow): string {
-  const hit = printableList(item).find((p) => String(p.label || "").includes("导程最小二乘拟合与脉冲"))
-    || printableList(item).find((p) => String(p.label || "").includes("脉冲补偿结果"));
-  return hit ? String(hit.value ?? "") : "";
+function compSummaryBlocks(item: ReportItemRow): ReportPrintBlock[] {
+  return buildReportPrintBlocks(printableList(item)).filter((b) => b.kind === "summary");
 }
 
-function detailSummaries(item: ReportItemRow): string[] {
-  return printableList(item)
-    .filter((p) => {
-      const label = String(p.label || "");
-      return label.includes("回差与局部鼓包") || label.includes("周期纹波表征");
-    })
-    .map((p) => String(p.value ?? ""));
+function maxErrorVerdictText(item: ReportItemRow): string {
+  if (!isNumericValue(item.actual) || !isNumericValue(item.expected)) return "";
+  return `报告实测最大误差：${formatReportActual(item.actual)} mm · 判据 ${formatReportExpected(item.expected)} mm`;
 }
 
 const allAttachments = computed(() => report.value?.attachments || []);
+
+function attachmentForItem(item: ReportItemRow) {
+  const atts = allAttachments.value;
+  if (!atts.length) return undefined;
+  const matched = item.item_id ? atts.find((att) => att.item_id === item.item_id) : undefined;
+  return matched || atts[0];
+}
 
 function attachmentUrl(filename: string): string {
   if (!report.value) return "";
@@ -99,8 +100,8 @@ function fmtSize(bytes?: number): string {
 
 const compSections = computed(() =>
   (report.value?.items || [])
-    .map((item) => ({ item, chart: mainChartOf(item), summary: summaryPrintOf(item) }))
-    .filter((sec): sec is { item: ReportItemRow; chart: ResolvedItemChart; summary: string } => sec.chart !== null),
+    .map((item) => ({ item, chart: mainChartOf(item), summaries: compSummaryBlocks(item), maxError: maxErrorVerdictText(item) }))
+    .filter((sec): sec is { item: ReportItemRow; chart: ResolvedItemChart; summaries: ReportPrintBlock[]; maxError: string } => sec.chart !== null),
 );
 
 const curveModal = ref<{ title: string; charts: ResolvedItemChart[] } | null>(null);
@@ -130,36 +131,80 @@ const extraImages = computed(() => {
   return detail.images.filter((img) => !img.item_id || !ids.has(img.item_id));
 });
 
+let sequence = 0;
+
 async function load() {
-  if (!props.reportNo) return;
+  const ticket = ++sequence;
+  const reportNo = props.reportNo;
+  const site = props.site;
+  if (!props.open || !reportNo) {
+    loading.value = false;
+    return;
+  }
+  const current = () => ticket === sequence && props.open && props.reportNo === reportNo && props.site === site;
   loading.value = true;
   error.value = "";
   missing.value = false;
   report.value = null;
   try {
-    report.value = await api<HubReportDetail>(`/api/reports/${encodeURIComponent(props.reportNo)}${buildQuery({ site: props.site })}`);
+    const detail = await api<HubReportDetail>(`/api/reports/${encodeURIComponent(reportNo)}${buildQuery({ site })}`);
+    if (!current()) return;
+    report.value = detail;
   } catch (failure) {
+    if (!current()) return;
     if ((failure as { status?: number }).status === 410) missing.value = true;
     error.value = (failure as Error).message;
   } finally {
-    loading.value = false;
+    if (current()) loading.value = false;
   }
 }
-watch(() => [props.open, props.reportNo], () => { if (props.open) void load(); }, { immediate: true });
+watch(() => [props.open, props.reportNo, props.site] as const, ([isOpen]) => {
+  sequence += 1;
+  if (isOpen) void load();
+  else {
+    loading.value = false;
+    report.value = null;
+    error.value = "";
+    missing.value = false;
+  }
+}, { immediate: true });
 
-const summary = computed(() => {
+const summarySn = computed(() => report.value?.sn || String(props.summaryItem?.sn ?? ""));
+const summaryReportNo = computed(() => report.value?.report_no || String(props.summaryItem?.report_no || props.reportNo || ""));
+const summaryStatus = computed(() => String(report.value?.status || props.summaryItem?.status || ""));
+const summaryDeletedAt = computed(() => report.value?.deleted_at || props.summaryItem?.deleted_at || null);
+const summaryDeletedBy = computed(() => report.value?.deleted_by || props.summaryItem?.deleted_by || "");
+
+const summary = computed((): string[][] => {
   const value = report.value;
-  if (!value) return [];
-  return [
-    ["产品型号", value.product_model || "—"],
-    ["工站", value.station_code || "—"],
-    ["流程", `${value.script_name || "—"}${value.script_version ? ` v${value.script_version}` : ""}`],
-    ["操作员", value.operator || "—"],
-    ["开始", formatTime(value.started_at)],
-    ["完成", formatTime(value.finished_at)],
-    ["耗时", formatDuration(value.duration_ms)],
-    ["MES", `${mesStatusText(value.mes_status)}（${value.mes_attempts} 次）`],
+  if (value) {
+    return [
+      ["产品型号", value.product_model || "—"],
+      ["工站", value.station_code || "—"],
+      ["上传终端", value.device_id || "未记录"],
+      ["流程标识", value.flow_uid || "未记录"],
+      ["流程", `${value.script_name || "—"}${value.script_version ? ` v${value.script_version}` : ""}`],
+      ["操作员", value.operator || "—"],
+      ["开始", formatTime(value.started_at)],
+      ["完成", formatTime(value.finished_at)],
+      ["耗时", formatDuration(value.duration_ms)],
+      ["MES", `${mesStatusText(value.mes_status)}（${value.mes_attempts} 次）`],
+    ];
+  }
+  const item = props.summaryItem;
+  if (!item) return [];
+  const rows: string[][] = [
+    ["产品型号", String(item.product_model || "—")],
+    ["工站", String(item.station_code || item.station || "—")],
   ];
+  if (item.device_id) rows.push(["上传终端", String(item.device_id)]);
+  if (item.flow_uid) rows.push(["流程标识", String(item.flow_uid)]);
+  if (item.script_name) rows.push(["流程", `${item.script_name}${item.script_version ? ` v${item.script_version}` : ""}`]);
+  if (item.operator) rows.push(["操作员", String(item.operator)]);
+  rows.push(["开始", formatTime(item.started_at)], ["完成", formatTime(item.finished_at || item.created_at)]);
+  if (item.duration_ms !== undefined && item.duration_ms !== null) rows.push(["耗时", formatDuration(item.duration_ms)]);
+  if (item.mes_status) rows.push(["MES", `${mesStatusText(String(item.mes_status))}${item.mes_attempts !== undefined ? `（${item.mes_attempts} 次）` : ""}`]);
+  return rows;
 });
 
 async function run(name: string, action: () => Promise<unknown>, message: string) {
@@ -177,38 +222,53 @@ async function run(name: string, action: () => Promise<unknown>, message: string
 }
 
 async function remove() {
-  if (!report.value) return;
+  const reportNo = props.reportNo || report.value?.report_no;
+  if (!reportNo) return;
   const ok = await confirmDialog({
     title: "删除报告",
-    message: `确定删除报告 ${report.value.report_no} 吗？\n会进回收站，可随时恢复；删除后不再计入复测次数与看板统计。`,
+    message: `确定删除报告 ${reportNo} 吗？\n会进回收站，可随时恢复；删除后不再计入复测次数与看板统计。`,
     confirmLabel: "移入回收站",
     danger: true,
   });
   if (!ok) return;
-  await run("delete", () => api(`/api/reports/${encodeURIComponent(report.value!.report_no)}${buildQuery({ site: props.site })}`, { method: "DELETE" }), "报告已移入回收站");
+  await run("delete", () => api(`/api/reports/${encodeURIComponent(reportNo)}${buildQuery({ site: props.site })}`, { method: "DELETE" }), "报告已移入回收站");
 }
 
 async function restore() {
-  if (!report.value) return;
-  await run("restore", () => api(`/api/reports/${encodeURIComponent(report.value!.report_no)}/restore${buildQuery({ site: props.site })}`, { method: "POST" }), "报告已恢复");
+  const reportNo = props.reportNo || report.value?.report_no;
+  if (!reportNo) return;
+  await run("restore", () => api(`/api/reports/${encodeURIComponent(reportNo)}/restore${buildQuery({ site: props.site })}`, { method: "POST" }), "报告已恢复");
 }
 
 async function purge() {
-  if (!report.value) return;
+  const reportNo = props.reportNo || report.value?.report_no;
+  if (!reportNo) return;
   const ok = await confirmDialog({
     title: "彻底删除报告",
-    message: `确定彻底删除报告 ${report.value.report_no} 吗？\n连同报告文件一起删除，不可恢复。谁删的哪份会留在操作日志里。`,
+    message: `确定彻底删除报告 ${reportNo} 吗？\n连同报告文件一起删除，不可恢复。谁删的哪份会留在操作日志里。`,
     confirmLabel: "彻底删除",
     danger: true,
   });
   if (!ok) return;
-  await run("purge", () => api(`/api/reports/${encodeURIComponent(report.value!.report_no)}/purge${buildQuery({ site: props.site })}`, { method: "DELETE" }), "报告已彻底删除");
+  await run("purge", () => api(`/api/reports/${encodeURIComponent(reportNo)}/purge${buildQuery({ site: props.site })}`, { method: "DELETE" }), "报告已彻底删除");
 }
 
-function download() {
-  if (!report.value) return;
-  // 同源地址带会话 Cookie：新开标签页触发浏览器的下载（服务端给的是附件响应）
-  window.open(`/api/reports/${encodeURIComponent(report.value.report_no)}/download${buildQuery({ site: props.site })}`, "_blank");
+async function download() {
+  const detail = report.value;
+  if (!detail) return;
+  try {
+    await apiDownload(`/api/reports/${encodeURIComponent(detail.report_no)}/download${buildQuery({ site: props.site })}`, `${detail.report_no}.json`);
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  }
+}
+
+async function downloadAttachment(filename: string, name?: string) {
+  try {
+    await apiDownload(attachmentUrl(filename), name || filename);
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  }
 }
 
 function repair() {
@@ -225,25 +285,25 @@ function repair() {
     <div v-else-if="missing" class="notice warning">
       报告文件已经不在服务器上（记录还在，文件可能在清理磁盘或迁移时丢失）。下面是列表里保存的信息，无法查看测试项明细。
     </div>
-    <template v-if="report">
-      <div v-if="report.deleted_at" class="notice warning trash-notice">
-        <span>这份报告在回收站里（{{ report.deleted_by || "—" }} 于 {{ formatTime(report.deleted_at) }} 删除），不再计入复测次数与看板统计。</span>
+    <template v-if="report || summaryItem">
+      <div v-if="summaryDeletedAt" class="notice warning trash-notice">
+        <span>这份报告在回收站里（{{ summaryDeletedBy || "—" }} 于 {{ formatTime(summaryDeletedAt) }} 删除），不再计入复测次数与看板统计。</span>
       </div>
       <div class="report-head">
         <div>
-          <span class="eyebrow">{{ report.report_no }}</span>
-          <div class="report-sn">SN <b class="mono">{{ report.sn }}</b></div>
+          <span class="eyebrow">{{ summaryReportNo }}</span>
+          <div class="report-sn">SN <b class="mono">{{ summarySn || "—" }}</b></div>
         </div>
-        <div v-if="!missing" class="report-verdict">
-          <StatusBadge :status="report.status" />
-          <strong :class="report.status === 'PASS' ? 'pass' : 'fail'">{{ report.status === "PASS" ? "合格" : "不合格" }}</strong>
+        <div v-if="summaryStatus" class="report-verdict">
+          <StatusBadge :status="summaryStatus" />
+          <strong :class="summaryStatus === 'PASS' ? 'pass' : 'fail'">{{ summaryStatus === "PASS" ? "合格" : "不合格" }}</strong>
         </div>
       </div>
       <div class="report-summary">
         <div v-for="[label, value] in summary" :key="label"><span>{{ label }}</span><strong>{{ value }}</strong></div>
       </div>
 
-      <template v-if="!missing">
+      <template v-if="report && !missing">
         <p class="report-line">
           共 {{ report.summary.total ?? report.items.length }} 项参与判定：{{ report.summary.passed }} 项通过，{{ report.summary.failed }} 项失败<template v-if="report.summary.skipped">；另有 {{ report.summary.skipped }} 项已屏蔽（不参与判定）</template>
         </p>
@@ -257,15 +317,11 @@ function repair() {
                 <td>
                   <span class="sn-primary">{{ item.name }}</span>
                   <span v-if="item.message" class="sn-secondary">{{ item.message }}</span>
-                  <div v-for="(p, pi) in cleanPrints(item)" :key="`p-${index}-${pi}`" class="sn-secondary">{{ printLine(p) }}</div>
+                  <ReportItemDetails :item="item" />
                   <div v-if="itemCharts(item).length" class="item-chart-links">
                     <button type="button" class="btn btn-small btn-secondary" @click="openItemCharts(item)">误差曲线弹窗</button>
-                    <a v-if="allAttachments.length" class="text-button" :href="attachmentUrl(allAttachments[0].filename)" :download="allAttachments[0].name">下载 Excel</a>
+                    <button v-if="attachmentForItem(item)" type="button" class="text-button" @click="downloadAttachment(attachmentForItem(item)!.filename, attachmentForItem(item)?.name)">下载 Excel</button>
                   </div>
-                  <details v-if="item.assertions?.length">
-                    <summary class="text-button">断言明细</summary>
-                    <pre class="assertion-detail">{{ JSON.stringify(item.assertions, null, 2) }}</pre>
-                  </details>
                   <div v-if="itemImages(item).length" class="item-images">
                     <a
                       v-for="img in itemImages(item)"
@@ -281,7 +337,7 @@ function repair() {
                     </a>
                   </div>
                 </td>
-                <td><span class="sn-primary">{{ displayValue(item.actual) }}</span><span class="sn-secondary">期望 {{ displayValue(item.expected) }}</span></td>
+                <td><span class="sn-primary report-actual">{{ formatReportActual(item.actual) }}</span><span v-if="formatItemExpected(item)" class="sn-secondary">期望 {{ formatItemExpected(item) }}</span></td>
                 <td class="num">{{ item.attempts || 0 }}</td>
                 <td class="num">{{ item.status === "SKIP" ? "—" : formatDuration(item.duration_ms) }}</td>
                 <td><StatusBadge :status="item.status" /></td>
@@ -303,13 +359,15 @@ function repair() {
               </div>
               <div class="comp-card-ops">
                 <button type="button" class="btn btn-small btn-secondary" @click="openItemCharts(sec.item)">弹窗看大图（残差 / 纹波）</button>
-                <a v-if="allAttachments.length" class="btn btn-small btn-primary" :href="attachmentUrl(allAttachments[0].filename)" :download="allAttachments[0].name">下载 Excel</a>
+                <button v-if="attachmentForItem(sec.item)" type="button" class="btn btn-small btn-primary" @click="downloadAttachment(attachmentForItem(sec.item)!.filename, attachmentForItem(sec.item)?.name)">下载 Excel</button>
                 <button type="button" class="btn btn-small btn-ghost" @click="goSnHistory">该 SN 历次报告</button>
               </div>
             </div>
-            <p v-if="sec.summary" class="comp-summary">{{ sec.summary }}</p>
-            <p v-for="(line, li) in detailSummaries(sec.item)" :key="`ds-${si}-${li}`" class="comp-summary">{{ line }}</p>
-            <p class="comp-summary">报告实测最大误差：<b class="mono">{{ displayValue(sec.item.actual) }}</b> mm · 判据 {{ displayValue(sec.item.expected) }} mm · 横轴为表格给定机械位置序列</p>
+            <div v-for="(blk, bi) in sec.summaries" :key="`cs-${si}-${bi}`" class="comp-summary">
+              <b class="comp-summary-title">{{ blk.title }}</b>
+              <div v-for="(line, li) in blk.lines" :key="li" class="comp-summary-line">{{ line }}</div>
+            </div>
+            <p v-if="sec.maxError" class="comp-summary">{{ sec.maxError }} · 横轴为表格给定机械位置序列</p>
             <GenericLineChart
               :series="sec.chart.series"
               :labels="sec.chart.x_labels"
@@ -325,7 +383,7 @@ function repair() {
           <div class="att-list">
             <div v-for="att in allAttachments" :key="att.filename" class="att-item">
               <span class="att-name">📄 {{ att.name }} <small>（{{ fmtSize(att.bytes) }}）</small></span>
-              <a class="btn btn-small btn-secondary" :href="attachmentUrl(att.filename)" :download="att.name">下载 .xlsx</a>
+              <button type="button" class="btn btn-small btn-secondary" @click="downloadAttachment(att.filename, att.name)">下载 .xlsx</button>
             </div>
           </div>
         </template>
@@ -394,18 +452,19 @@ function repair() {
       </template>
     </template>
 
-    <template v-if="report" #footer>
-      <div class="left">
-        <button v-if="isAdmin && !report.deleted_at" class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="remove">移入回收站</button>
-        <template v-if="isAdmin && report.deleted_at">
+    <template #footer>
+      <div v-if="report || summaryItem" class="left">
+        <button v-if="isAdmin && !hubConsole.cloud && !summaryDeletedAt" class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="remove">移入回收站</button>
+        <template v-if="isAdmin && !hubConsole.cloud && summaryDeletedAt">
           <button class="btn btn-secondary" type="button" :disabled="!!busy" @click="restore">恢复报告</button>
           <button class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="purge">彻底删除</button>
         </template>
       </div>
-      <button class="btn btn-ghost" type="button" @click="router.push({ path: '/trace', query: { sn: report.sn, site: site || undefined } }); emit('close')">追溯 SN</button>
-      <button class="btn btn-secondary" type="button" @click="download">下载 JSON</button>
-      <button v-if="canRepair && report.status === 'FAIL' && !report.deleted_at" class="btn btn-primary" type="button" @click="repair">登记维修</button>
-      <button class="btn" :class="canRepair && report.status === 'FAIL' ? 'btn-ghost' : 'btn-primary'" type="button" @click="emit('close')">关闭</button>
+      <button v-if="summarySn" class="btn btn-ghost" type="button" @click="router.push({ path: '/trace', query: { sn: summarySn, site: site || undefined } }); emit('close')">追溯 SN</button>
+      <button v-if="report && allAttachments.length && !missing" class="btn btn-secondary" type="button" :title="allAttachments[0].name" @click="downloadAttachment(allAttachments[0].filename, allAttachments[0].name)">下载 Excel</button>
+      <button v-if="report && !missing" class="btn btn-secondary" type="button" @click="download">下载 JSON</button>
+      <button v-if="report && canRepair && report.status === 'FAIL' && !report.deleted_at" class="btn btn-primary" type="button" @click="repair">登记维修</button>
+      <button class="btn" :class="report && canRepair && report.status === 'FAIL' ? 'btn-ghost' : 'btn-primary'" type="button" @click="emit('close')">关闭</button>
     </template>
   </AppModal>
   <ItemChartModal
@@ -435,7 +494,7 @@ function repair() {
 .report-mes-info { margin-top: 16px; padding: 11px 13px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); color: var(--text-2); font-size: 12.5px; }
 .sn-primary { display: block; }
 .sn-secondary { display: block; color: var(--text-3); font-size: 11.5px; word-break: break-all; }
-.assertion-detail { max-height: 200px; overflow: auto; margin: 6px 0 0; padding: 8px; border-radius: 6px; background: var(--surface-3); font: 11px/1.5 var(--font-mono); }
+.report-actual { white-space: normal; word-break: break-word; }
 .item-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .item-image-link { display: inline-flex; flex-direction: column; width: 132px; text-decoration: none; color: var(--text-2); font-size: 11px; }
 .item-image-link img { display: block; width: 132px; height: 100px; object-fit: contain; border: 1px solid var(--border); border-radius: 6px; background: #000; }
@@ -447,7 +506,10 @@ function repair() {
 .comp-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; }
 .comp-card-title { display: flex; align-items: center; gap: 10px; font-size: 13.5px; }
 .comp-card-ops { display: flex; flex-wrap: wrap; gap: 8px; }
-.comp-summary { margin: 0 0 6px; font-size: 12px; color: var(--text-2); line-height: 1.5; word-break: break-word; }
+.comp-summary { margin: 0 0 8px; font-size: 12px; color: var(--text-2); line-height: 1.5; word-break: break-word; }
+.comp-summary-title { display: block; margin-bottom: 2px; color: var(--text); }
+.comp-summary-line { padding-left: 10px; position: relative; }
+.comp-summary-line::before { content: "·"; position: absolute; left: 1px; color: #14b8a6; }
 .att-list { display: grid; gap: 6px; }
 .att-item { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); }
 .att-name { font-size: 12.5px; color: var(--text); word-break: break-all; }

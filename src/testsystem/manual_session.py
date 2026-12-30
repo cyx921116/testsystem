@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .carvera import CMD_ESTOP, CMD_STATUS, log_comm
+from .carvera import CMD_ESTOP, CMD_HOLD, CMD_RESUME_HOLD, CMD_STATUS, log_comm
 from .protocols import ProtocolError, find_busy_broadcast
 
 
@@ -370,6 +370,15 @@ class ManualCarveraSession:
             self._status_boost_until = time.monotonic() + 2.0
             self._next_status_due = 0.0
             return "急停指令已下发（0x18），设备进入 Alarm 后请先解锁 $X（必要时重新回零 $H）"
+
+        # 进给保持/恢复实时直通：! / ~ 固件接收层即时处理且不应答，不排 _cmd_lock（长 move 持锁数秒时也不报设备忙）
+        if operation in {"hold", "resume_hold"} and callable(getattr(self.protocol, "send_realtime", None)):
+            command = CMD_HOLD if operation == "hold" else CMD_RESUME_HOLD
+            self.protocol.send_realtime(command)
+            with self._meta_lock:
+                self._status_boost_until = time.monotonic() + 2.0
+                self._next_status_due = 0.0
+            return {"ok": True, "operation": operation, "command": command}
 
         if operation in self.READ_OPS and not self._transferring:
             # 只读查询：等占用设备的指令收尾再读（不排队堆积的规则只管会改设备的指令）；

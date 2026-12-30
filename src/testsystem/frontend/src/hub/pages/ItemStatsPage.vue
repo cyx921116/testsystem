@@ -3,7 +3,7 @@
  * 测试项分析：不选测试项时是全部测试项的通过率 / 耗时 / 重试率 / SPC 能力排行；
  * 点一个测试项看它的明细——每个规格序列的样本图（规格限、±3σ 带）、均值趋势、失败原因、失败分布。
  */
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "../../lib/api";
 import { fmtInt, fmtMs, fmtNum, fmtPct, periodText } from "../format";
@@ -26,6 +26,10 @@ const route = useRoute();
 const router = useRouter();
 /** 选中的测试项（空 = 看全部测试项）；记在地址栏里，刷新 / 分享链接后还在 */
 const item = ref(String(route.query.item || ""));
+watch(() => route.query.item, (value) => {
+  const next = String(value || "");
+  if (next !== item.value) item.value = next;
+});
 
 const { data, loading, busy, error, updatedAt, refresh } = usePolling<ItemStats>(
   () => api<ItemStats>(`/api/hub/stats/items${buildQuery({ range: range.value, product: product.value, station: station.value, item: item.value, site: siteParam() })}`),
@@ -34,6 +38,7 @@ const { data, loading, busy, error, updatedAt, refresh } = usePolling<ItemStats>
 
 const d = computed(() => data.value);
 const detail = computed(() => d.value?.item ?? null);
+const detailMatchesCurrent = computed(() => !!detail.value && detail.value.item === item.value);
 
 /** 切换测试项：地址栏里的 item 换掉，其余筛选条件（useScope 写进去的）原样留着 */
 function show(name: string) {
@@ -86,7 +91,7 @@ const seriesList = computed(() => detail.value?.series ?? []);
     </div>
 
     <div class="kpi-grid">
-      <template v-if="detail">
+      <template v-if="item && detail && !error && detailMatchesCurrent">
         <KpiCard label="执行次数" :value="detail.tests" unit="次" accent="var(--c-cyan)" :sub="`通过 ${fmtInt(detail.pass)} · 失败 ${fmtInt(detail.fail)} · 跳过 ${fmtInt(detail.skipped)}`" />
         <KpiCard label="通过率" :value="detail.pass_rate" :digits="1" unit="%" accent="var(--c-green)" sub="通过的次数 / 执行次数" />
         <KpiCard label="重试率" :value="detail.retry_rate" :digits="1" unit="%" accent="var(--c-amber)" :sub="`重试 ${fmtInt(detail.retries)} 次`" />
@@ -94,7 +99,7 @@ const seriesList = computed(() => detail.value?.series ?? []);
         <KpiCard label="均值 ± σ" :text="seriesList[0] ? `${fmtNum(seriesList[0].mean, 4)} ± ${fmtNum(seriesList[0].sigma, 4)}` : '—'" accent="var(--c-blue)" :sub="seriesList[0] ? `样本 ${fmtInt(seriesList[0].n)} · ${fmtNum(seriesList[0].min, 4)} ~ ${fmtNum(seriesList[0].max, 4)}` : '没有测量值'" />
         <KpiCard label="平均耗时" :text="fmtMs(detail.avg_duration_ms)" accent="var(--c-cyan)" sub="单次执行" />
       </template>
-      <template v-else>
+      <template v-else-if="!item && !error">
         <KpiCard label="测试项" :value="d?.summary.items" unit="个" :loading="loading" accent="var(--c-cyan)" :sub="d ? `带规格限、能算能力指数的 ${fmtInt(d.summary.spc_items)} 个` : ''" />
         <KpiCard label="执行次数" :value="d?.summary.tests" unit="次" :loading="loading" accent="var(--c-blue)" :sub="d ? `通过 ${fmtInt(d.summary.pass)} · 失败 ${fmtInt(d.summary.fail)} · 跳过 ${fmtInt(d.summary.skipped)}` : ''" />
         <KpiCard label="通过率" :value="d?.summary.pass_rate" :digits="1" unit="%" :loading="loading" accent="var(--c-green)" sub="通过的次数 / 执行次数" />
@@ -103,8 +108,13 @@ const seriesList = computed(() => detail.value?.series ?? []);
       </template>
     </div>
 
-    <div v-if="missing" class="notice warning">
-      统计区间内没有测试项「{{ item }}」的执行记录（可能是换了时间范围或筛选条件）。
+    <div v-if="item && error" class="notice" :class="missing ? 'warning' : 'danger'">
+      <template v-if="missing">统计区间内没有测试项「{{ item }}」的执行记录（可能是换了时间范围或筛选条件）。</template>
+      <template v-else>测试项「{{ item }}」的数据加载失败：{{ error }}</template>
+      <button class="text-button" type="button" @click="show('')">回到全部测试项</button>
+    </div>
+    <div v-else-if="item && !detailMatchesCurrent" class="notice warning">
+      {{ loading ? `正在读取测试项「${item}」的数据…` : `测试项「${item}」暂无可显示的数据。` }}
       <button class="text-button" type="button" @click="show('')">回到全部测试项</button>
     </div>
 
@@ -144,12 +154,12 @@ const seriesList = computed(() => detail.value?.series ?? []);
       </div>
     </template>
 
-    <!-- 单个测试项明细 -->
-    <template v-else>
+    <!-- 单个测试项明细：仅在无错误且返回明细属于当前 item 时渲染，避免旧筛选结果残留 -->
+    <template v-else-if="!error && detailMatchesCurrent">
       <div class="grid">
-        <Panel class="span-8" eyebrow="SPC" :title="`样本序列 · ${item}`" :loading="loading" :error="error" :keep-content="!!data" :busy="busy" @retry="refresh">
+        <Panel class="span-8" eyebrow="SPC" :title="`样本序列 · ${item}`" :loading="loading" :error="error" :keep-content="false" :busy="busy" @retry="refresh">
           <template #tools><span class="panel-note">红虚线：规格限 · 青色带：均值 ±3σ · 红点：超规格</span></template>
-          <template v-if="detail">
+          <template v-if="detail && detailMatchesCurrent">
             <div v-if="seriesList.length" class="series-list">
               <article v-for="series in seriesList" :key="series.label" class="series">
                 <header class="series-head">
@@ -170,7 +180,7 @@ const seriesList = computed(() => detail.value?.series ?? []);
         </Panel>
         <Panel class="span-4" eyebrow="MEAN TREND" title="均值趋势" :loading="loading" :error="error" :keep-content="!!data" :busy="busy" @retry="refresh">
           <template #tools><span class="panel-note">每个点的均值与 ±3σ</span></template>
-          <template v-if="detail">
+          <template v-if="detail && detailMatchesCurrent">
             <LineBandChart
               v-if="meanChart.values.length > 1" :points="meanChart.values" :labels="meanChart.labels" :lsl="meanChart.lsl" :usl="meanChart.usl"
               :bands="[{ lower: meanChart.lower, upper: meanChart.upper }]" :height="300"
