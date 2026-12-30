@@ -55,6 +55,13 @@ jobs:
           enable-cache: true
       - name: 安装依赖（含硬件驱动库）
         run: uv sync --extra hardware
+      # tests/test_frontend_runtime_regressions.py 等会在 Node 中直接 import 前端 .ts store，依赖其中的 vue 包
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: 安装 Node 依赖（供直接 import 前端 TS 模块的 pytest 用）
+        run: npm ci
       - name: 校验版本号三处一致（version.py / pyproject.toml）
         if: runner.os == 'Linux'
         run: |
