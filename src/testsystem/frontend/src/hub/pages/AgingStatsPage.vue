@@ -5,6 +5,7 @@
  */
 import { computed, ref } from "vue";
 import { api } from "../../lib/api";
+import { limitsOf } from "../../lib/agingLimits";
 import { fmtHours, fmtInt, fmtNum, fmtPct, periodText } from "../format";
 import { usePolling } from "../composables/usePolling";
 import { useScope } from "../composables/useScope";
@@ -48,16 +49,6 @@ const metrics = usePolling<AgingMetrics>(
   30000, () => [selected.value?.station, selected.value?.job, hubConsole.scope], () => !selected.value,
 );
 const detail = computed(() => metrics.data.value);
-/** 停机条件里针对这个变量的阈值：含 “<” 的当上限、含 “>” 的当下限 */
-function limitsOf(metric: { limits: { operator: string; value: number }[] }): { lsl: number | null; usl: number | null } {
-  let lsl: number | null = null;
-  let usl: number | null = null;
-  for (const limit of metric.limits ?? []) {
-    if (limit.operator.includes("<")) usl = usl === null ? limit.value : Math.min(usl, limit.value);
-    else if (limit.operator.includes(">")) lsl = lsl === null ? limit.value : Math.max(lsl, limit.value);
-  }
-  return { lsl, usl };
-}
 </script>
 
 <template>

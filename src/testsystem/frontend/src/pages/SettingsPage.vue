@@ -2,7 +2,7 @@
 /** 系统设置页（管理员）：工位策略、数据备份、操作日志三个分区，各分区按需加载。 */
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { onBeforeRouteLeave } from "vue-router";
-import { api } from "../lib/api";
+import { api, apiDownload } from "../lib/api";
 import { formatFileSize, formatTime, roleText } from "../lib/format";
 import type { AuditLogResponse, BackupInfo, MaintenanceResult, StationSettings } from "../lib/types";
 import { confirmDialog } from "../stores/confirm";
@@ -217,8 +217,12 @@ async function createBackup() {
   }
 }
 
-function downloadBackup(item: BackupInfo) {
-  window.location.href = `/api/backup/${encodeURIComponent(item.name)}/download`;
+async function downloadBackup(item: BackupInfo) {
+  try {
+    await apiDownload(`/api/backup/${encodeURIComponent(item.name)}/download`, item.name);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
 }
 
 async function deleteBackup(item: BackupInfo) {

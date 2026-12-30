@@ -142,12 +142,38 @@ export function chooseInitialBenchRows(
   remote: BenchSnapshotState,
 ): { rows: any[]; rowJobIds: unknown; source: "local" | "server" } {
   if (local?.rows.length && local.dirty) {
-    const sameClient = Boolean(remote.client_id && remote.client_id === local.clientId);
+    // clientId 存在 sessionStorage 中，只可能代表当前标签页；跨标签页的脏缓存不会被视为 sameClient。
+    const sameClient = Boolean(local.clientId && remote.client_id && remote.client_id === local.clientId);
     if (!remote.exists || local.baseRevision === remote.revision || sameClient) {
       return { rows: local.rows, rowJobIds: local.rowJobIds, source: "local" };
     }
   }
   return { rows: remote.rows, rowJobIds: remote.row_job_ids, source: "server" };
+}
+
+export function isActiveFlashJobStatus(status: unknown): boolean {
+  return status === "QUEUED" || status === "RUNNING";
+}
+
+/** 清除已结束历史时只解绑非活动绑定，并返回需要从 boundJobs 删除的任务 ID。 */
+export function retainActiveBindings(
+  rowJobIds: (number | null)[],
+  boundJobs: Record<string, { id: number; status?: string }>,
+  activeJobs: { id: number; status?: string }[],
+): { rowJobIds: (number | null)[]; removeJobIds: number[] } {
+  const activeIds = new Set<number>();
+  activeJobs.forEach((job) => {
+    if (isActiveFlashJobStatus(job.status)) activeIds.add(job.id);
+  });
+  Object.values(boundJobs || {}).forEach((job) => {
+    if (job && isActiveFlashJobStatus(job.status)) activeIds.add(job.id);
+  });
+  const nextIds = rowJobIds.map((id) => (id != null && activeIds.has(id) ? id : null));
+  const keepIds = new Set(nextIds.filter((id): id is number => id != null).map(String));
+  const removeJobIds = Object.keys(boundJobs || {})
+    .map(Number)
+    .filter((id) => Number.isInteger(id) && id > 0 && !keepIds.has(String(id)));
+  return { rowJobIds: nextIds, removeJobIds };
 }
 
 export function mergeBenchRowsOnConflict(

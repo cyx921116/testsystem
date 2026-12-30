@@ -84,7 +84,7 @@ export function isNumericValue(value: unknown): boolean {
   if (typeof value === "number") return Number.isFinite(value);
   if (typeof value !== "string") return false;
   const text = value.trim();
-  return text !== "" && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text);
+  return text !== "" && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text) && Number.isFinite(Number(text));
 }
 
 function formatShort(value: unknown): string {
@@ -308,10 +308,15 @@ export function groupItemAssertions(assertions: unknown[] | undefined): Assertio
   const rows: AssertionGroupRow[] = [];
   for (const group of groups.values()) {
     const row = group.row;
-    if (group.nums.length && group.allNumeric) {
-      const min = Math.min(...group.nums);
-      const max = Math.max(...group.nums);
-      row.actualRange = min !== max ? `${formatNum(min)} ~ ${formatNum(max)}` : formatNum(min);
+    if (group.nums.length) {
+      let min = group.nums[0];
+      let max = group.nums[0];
+      for (const n of group.nums) {
+        if (n < min) min = n;
+        if (n > max) max = n;
+      }
+      const numRange = min !== max ? `${formatNum(min)} ~ ${formatNum(max)}` : formatNum(min);
+      row.actualRange = group.allNumeric ? numRange : `${numRange}（另含非数值：${group.others.join(" / ")}）`;
     } else {
       row.actualRange = group.others.join(" / ") || "—";
     }

@@ -33,6 +33,7 @@ import sqlite3
 import string
 import tempfile
 import threading
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -1842,8 +1843,11 @@ def test_signals(name: str, payload: SignalTestPayload) -> dict[str, Any]:
 # ---- Carvera 手动控制与设备文件（管理员）：显式连接/断开，连接常驻复用，断开即释放串口 ----
 
 _manual_lock = threading.Lock()
-_manual_session: dict[str, Any] = {"protocol": None, "session": None, "config": None, "connected_at": None}
-#: 手动控制在资源占用登记里的名字
+_manual_session: dict[str, Any] = {
+    "protocol": None, "session": None, "config": None, "connected_at": None,
+    "resource_owner": None, "connect_attempt": None,
+}
+#: 手动控制在资源占用登记里的名字前缀（每次连接用唯一子 ID 预留，label 仍为“手动控制”）
 MANUAL_OWNER = "manual"
 
 #: 手动控制未连接时指令接口的应答（HTTP 409）：前端据此回到“未连接”状态
@@ -1953,41 +1957,77 @@ class ManualExecutePayload(BaseModel):
 
 @app.post("/api/manual/carvera/connect")
 def manual_carvera_connect(payload: ManualConnectPayload) -> dict[str, Any]:
-    """连接设备（串口 / WiFi / 内置仿真）：已有连接先释放，再建连并查询一次状态验证。
+    """连接设备（串口 / WiFi / 内置仿真）：先原子预留资源，再建连初始化，成功后发布并释放旧占用。
 
-    要连的串口/设备正被生产测试或老化通道占用时直接拒绝并说明是谁占着，
-    而不是等系统报“拒绝访问”。
+    要连的串口/设备正被生产测试、烧录或老化通道占用时直接返回 409 说明是谁占着。
+    慢初始化期间不持有 ``_manual_lock``，但全程持有 ``RESOURCES`` 预留（owner 为本次唯一 ID、
+    label 为“手动控制”），生产/烧录/其它手动连接都无法在窗口内绑定同一资源。
     """
     config = _manual_connect_config(payload)
+    key = resource_key("carvera", config)
+    keys = [key] if key else []
+    attempt_id = uuid.uuid4().hex
+    attempt_owner = f"{MANUAL_OWNER}:{attempt_id}"
+
     with _manual_lock:
-        conflict = _resource_conflict("carvera", config)
-        if conflict:
-            raise HTTPException(409, f"无法连接：{conflict}")
         previous = _manual_session["protocol"]
         previous_session = _manual_session.get("session")
-        _manual_session.update(protocol=None, session=None, config=None, connected_at=None)
-        if previous_session is not None and previous_session.protocol is previous:
+        previous_owner = _manual_session.get("resource_owner") or MANUAL_OWNER
+        _manual_session.update(
+            protocol=None, session=None, config=None, connected_at=None, resource_owner=None,
+        )
+        if previous_session is not None:
             previous_session.close()
         else:
             _release_protocol(previous)
+        RESOURCES.release(previous_owner)
         RESOURCES.release(MANUAL_OWNER)
-        protocol = None
-        session = None
-        try:
-            protocol = create_protocol("carvera", config)
-            # Makera Studio 式初始化：初始 ?（5s 窗口）→ 下载 /sd/config.txt 解析软限位 → 拉 model/version/sn 等身份
-            session = ManualCarveraSession(protocol, config)
-            status = session.initialize()
+        occupied = aging_manager.occupied_resources()
+        if not RESOURCES.try_bind(
+            attempt_owner, "手动控制", keys,
+            extra_check=lambda: not any(item in occupied for item in keys),
+        ):
+            holder = (RESOURCES.holder(key) if key else None) or (
+                aging_manager.occupied_resources().get(key) if key else None
+            )
+            detail = (
+                f"{resource_label(key)} 正被 {holder} 占用，请先停止后再试"
+                if holder else f"{_connection_label(config)} 正被占用，请先停止后再试"
+            )
+            raise HTTPException(409, f"无法连接：{detail}")
+        _manual_session["connect_attempt"] = attempt_id
+
+    protocol = None
+    session = None
+    published = False
+    try:
+        protocol = create_protocol("carvera", config)
+        # Makera Studio 式初始化：初始 ?（5s 窗口）→ 下载 /sd/config.txt 解析软限位 → 拉 model/version/sn 等身份
+        session = ManualCarveraSession(protocol, config)
+        status = session.initialize()
+        with _manual_lock:
+            still_owner = all(RESOURCES.owner_id(item) == attempt_owner for item in keys)
+            if _manual_session.get("connect_attempt") != attempt_id or not still_owner:
+                raise HTTPException(409, "无法连接：本次连接已被后续连接或断开操作取代")
             session.start()
-        except (ProtocolError, KeyError, ValueError, OSError) as exc:
+            _manual_session.update(
+                protocol=protocol, session=session, config=config, connected_at=utc_now(),
+                resource_owner=attempt_owner, connect_attempt=None,
+            )
+            published = True
+            state = _connection_snapshot()
+    except (ProtocolError, KeyError, ValueError, OSError) as exc:
+        raise HTTPException(422, f"连接失败：{exc}") from exc
+    finally:
+        if not published:
             if session is not None:
-                session.close()  # 连不上就不能留着占串口或留后台轮询线程
+                session.close()  # 连不上/被取消都不能留着占串口或留后台轮询线程
             else:
                 _release_protocol(protocol)
-            raise HTTPException(422, f"连接失败：{exc}") from exc
-        RESOURCES.bind(MANUAL_OWNER, "手动控制", [resource_key("carvera", config)])
-        _manual_session.update(protocol=protocol, session=session, config=config, connected_at=utc_now())
-        state = _connection_snapshot()
+            RESOURCES.release(attempt_owner)
+            with _manual_lock:
+                if _manual_session.get("connect_attempt") == attempt_id:
+                    _manual_session["connect_attempt"] = None
     return {
         "ok": True,
         "message": f"已连接 {_connection_label(config)}，当前状态：{status.get('state', '—')}",
@@ -1998,16 +2038,21 @@ def manual_carvera_connect(payload: ManualConnectPayload) -> dict[str, Any]:
 
 @app.post("/api/manual/carvera/disconnect")
 def manual_carvera_disconnect() -> dict[str, Any]:
-    """断开手动控制连接：立即释放串口/TCP 连接，之后的指令需要重新点「连接」。"""
+    """断开手动控制连接：立即释放串口/TCP 连接与本次预留，之后的指令需要重新点「连接」。"""
     with _manual_lock:
         session = _manual_session.get("session")
         protocol = _manual_session["protocol"]
         was_connected = protocol is not None and not getattr(protocol, "_released", False)
-        _manual_session.update(protocol=None, session=None, config=None, connected_at=None)
-        if session is not None and session.protocol is protocol:
+        resource_owner = _manual_session.get("resource_owner") or MANUAL_OWNER
+        _manual_session.update(
+            protocol=None, session=None, config=None, connected_at=None,
+            resource_owner=None, connect_attempt=None,
+        )
+        if session is not None:
             session.close()
         else:
             _release_protocol(protocol)
+        RESOURCES.release(resource_owner)
         RESOURCES.release(MANUAL_OWNER)
         state = _connection_snapshot()
     return {"message": "已断开连接，串口已释放" if was_connected else "当前没有连接", "connection": state}
@@ -2193,21 +2238,58 @@ def clear_carvera_comm_log() -> dict[str, Any]:
 def carvera_device_files(path: str = Query(default="/sd/gcodes", max_length=200)) -> dict[str, Any]:
     """列出 Carvera 设备文件（流程编辑器的文件下拉与手动控制文件管理共用）。
 
-    手动控制页已连接时用它的会话；未连接时用通讯配置页保存的 Carvera 配置临时建连，
-    列完立即释放——流程编辑器的文件下拉不依赖手动控制页是否开着。
+    手动控制页已连接时走会话的串行指令入口（``session.execute``，不绕过 ``_cmd_lock``）；
+    未连接时先原子预留资源再临时建连（短超时），列完立即释放——被生产/烧录/老化/手动占用时回 409，不抢设备。
     """
     path = path.strip() or "/sd/gcodes"
     if not path.startswith("/sd"):
         raise HTTPException(422, "设备路径必须以 /sd 开头")
-    protocol = _manual_protocol()
-    if protocol is not None:
-        entries = _device_entries(protocol, path)
-    else:
-        temporary = create_protocol("carvera", _carvera_saved_config())
+    with _manual_lock:
+        session = _manual_session_obj()
+    protocol: Any = None
+    runner: Any = None
+    if session is not None:
+        protocol, runner = session.protocol, session.execute
+    elif _manual_protocol() is not None:
+        protocol, runner = _manual_exec_context()
+    if runner is not None:
         try:
+            entries = runner("list_files", {"path": path, "detailed": True})
+        except ProtocolError as exc:
+            if str(exc) == protocol.RELEASED_MESSAGE:
+                raise HTTPException(409, MANUAL_NOT_CONNECTED) from exc
+            raise HTTPException(422, str(exc)) from exc
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+    else:
+        temp_config = dict(_carvera_saved_config())
+        try:
+            temp_config["timeout_ms"] = min(max(int(temp_config.get("timeout_ms") or 2000), 200), 5000)
+        except (TypeError, ValueError):
+            temp_config["timeout_ms"] = 2000
+        key = resource_key("carvera", temp_config)
+        keys = [key] if key else []
+        temp_owner = f"carvera-files:{uuid.uuid4().hex}"
+        occupied = aging_manager.occupied_resources()
+        if not RESOURCES.try_bind(
+            temp_owner, "设备文件临时读取", keys,
+            extra_check=lambda: not any(item in occupied for item in keys),
+        ):
+            holder = (RESOURCES.holder(key) if key else None) or (
+                aging_manager.occupied_resources().get(key) if key else None
+            )
+            detail = (
+                f"{resource_label(key)} 正被 {holder} 占用，请先停止后再试"
+                if holder else "目标设备正被占用，请先停止后再试"
+            )
+            raise HTTPException(409, f"无法读取设备文件：{detail}")
+        temporary = None
+        try:
+            temporary = create_protocol("carvera", temp_config)
             entries = _device_entries(temporary, path)
         finally:
             _release_protocol(temporary)
+            RESOURCES.release(temp_owner)
     base = path.rstrip("/")
     # 目录的 name 本身带末尾 /（parse_list_entry 约定），这里保留它让目录路径与文件路径一眼可辨
     return {
@@ -2216,7 +2298,7 @@ def carvera_device_files(path: str = Query(default="/sd/gcodes", max_length=200)
     }
 
 
-#: 手动页文件管理「上传」的单文件上限（文件内容先整体读进内存、再落临时盘传给设备）
+#: 手动页文件管理「上传」的单文件上限（分块累计到上限即拒绝，再落临时盘传给设备）
 MAX_MANUAL_UPLOAD_BYTES = 64 * 1024 * 1024
 #: 设备文件名里不允许的字符：路径分隔符、FAT/Windows 都不收的符号与控制字符
 _DEVICE_FILE_NAME_BAD_CHARS = re.compile(r'[/\\:<>"|?*\x00-\x1f\x7f]')
@@ -2297,23 +2379,28 @@ async def manual_carvera_upload(
 ) -> dict[str, Any]:
     """手动页文件管理「上传」：请求体是文件原始字节，存到当前手动连接设备的 ``path`` 目录、名为 ``name``。
 
-    与 ``/api/firmware/upload`` 同一种直传形式（不走 multipart，不新增依赖）。文件内容先整体读进内存、
-    落到临时目录，再用手动会话的 ``upload_file`` 传给设备（同名文件会被设备直接覆盖；设备忙、
-    目录不可写、Alarm 等沿用它的报错），传完即删临时文件。``timeout_ms`` 是握手/单帧的阶段超时：
-    手动会话默认的 2s 对文件传输不够，这里给 30s 起步。
+    与 ``/api/firmware/upload`` 同一种直传形式（不走 multipart，不新增依赖）。请求体分块读入并累计大小，
+    超过上限立即停止读取（413），不会先把超大请求整体缓冲进内存；正常文件落到临时目录后用手动会话的
+    ``upload_file`` 传给设备（同名文件会被设备直接覆盖；设备忙、目录不可写、Alarm 等沿用它的报错），传完即删临时文件。
+    ``timeout_ms`` 是握手/单帧的阶段超时：手动会话默认的 2s 对文件传输不够，这里给 30s 起步。
     """
     directory = _device_dir_path(path)
     file_name = _device_file_name(name)
     if _manual_protocol() is None:
         raise HTTPException(409, MANUAL_NOT_CONNECTED)
-    declared = request.headers.get("content-length", "")
+    declared = request.headers.get("content-length", "").strip()
     if declared.isdigit() and int(declared) > MAX_MANUAL_UPLOAD_BYTES:
         raise HTTPException(413, "文件超过 64 MB 上限")
-    data = await request.body()
+    buffer = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        buffer.extend(chunk)
+        if len(buffer) > MAX_MANUAL_UPLOAD_BYTES:
+            raise HTTPException(413, "文件超过 64 MB 上限")
+    data = bytes(buffer)
     if not data:
         raise HTTPException(422, "上传的文件是空的")
-    if len(data) > MAX_MANUAL_UPLOAD_BYTES:
-        raise HTTPException(413, "文件超过 64 MB 上限")
     remote_path = f"{directory}/{file_name}"
 
     def send_to_device() -> dict[str, Any]:
@@ -3983,11 +4070,12 @@ def export_reports(
     for row in rows:
         summary = json.loads(row["summary_json"])
         writer.writerow([
-            row["report_no"], row["sn"], row["product_model"], row["station"], row["operator"],
-            row["script_name"], row["script_version"], row["status"],
+            _csv_cell(row["report_no"]), _csv_cell(row["sn"]), _csv_cell(row["product_model"]),
+            _csv_cell(row["station"]), _csv_cell(row["operator"]), _csv_cell(row["script_name"]),
+            _csv_cell(row["script_version"]), _csv_cell(row["status"]),
             f"{summary.get('passed', 0)}/{summary.get('total', 0)}",
             local_time_text(row["started_at"]), local_time_text(row["finished_at"]), row["duration_ms"],
-            row["mes_status"], row["mes_attempts"],
+            _csv_cell(row["mes_status"]), row["mes_attempts"],
         ])
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     return PlainTextResponse(
@@ -4087,6 +4175,7 @@ def delete_report(report_id: str, request: Request) -> dict[str, Any]:
 @app.post("/api/reports/{report_id}/restore")
 def restore_report(report_id: str, request: Request) -> dict[str, Any]:
     """从回收站恢复报告（管理员）。"""
+    _require_admin(request, "只有管理员可以恢复回收站报告")
     row = _report_row(report_id, request)
     if not row["deleted_at"]:
         raise HTTPException(409, "报告不在回收站里")

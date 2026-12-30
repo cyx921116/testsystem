@@ -64,6 +64,8 @@ const scan = ref<ScanResult | null>(null);
 const scanFeedback = ref<{ kind: "" | "success" | "error"; message: string; reportId?: string }>({ kind: "", message: "" });
 // 清空、编辑、切换流程、离开页面或再次扫码均使在途预检失效。
 let scanSeq = 0;
+let initSeq = 0;
+let userInteracted = false;
 /** 停止已受理、运行还没落库：按钮转为「正在停止」，页面刷新后从运行详情的 aborting 恢复这个状态 */
 const stopping = ref(false);
 const snInput = ref<HTMLInputElement | null>(null);
@@ -363,9 +365,10 @@ async function loadDashboard() {
  * 那次只是按列表顺序收敛出“第一个产品 + 不限工站 + 第一条流程”的临时值，不是谁选的；
  * 当成已选中的流程保留下来，终端工站绑定的流程就永远轮不到。
  */
-async function initScripts(settingsReady: Promise<unknown> = Promise.resolve()) {
+async function initScripts(settingsReady: Promise<unknown> = Promise.resolve(), token = ++initSeq) {
   try {
     await Promise.all([loadScripts(), settingsReady]);
+    if (token !== initSeq || userInteracted) return;
     const list = candidates.value;
     const station = savedStation() || data.settings?.station_id || "";
     // 没有终端工站（station 为空）时，“绑定的”就是不限工站的流程
@@ -389,6 +392,7 @@ async function initScripts(settingsReady: Promise<unknown> = Promise.resolve()) 
 
 /** 把光标放回扫码框并选中已有内容：扫码枪打进来的字符直接替换掉上一台的 SN。 */
 function focusSn() {
+  if (modalStack.length > 0) return;
   const input = snInput.value;
   if (!input) return;
   input.focus();
@@ -396,6 +400,8 @@ function focusSn() {
 }
 
 function resetConsole() {
+  userInteracted = true;
+  initSeq += 1;
   scanSeq++;
   stopPolling();
   run.value = null;
@@ -407,6 +413,8 @@ function resetConsole() {
 }
 
 function editSn() {
+  userInteracted = true;
+  initSeq += 1;
   scanSeq++;
   if (!scan.value && !run.value) scanFeedback.value = { kind: "", message: "" };
 }
@@ -422,6 +430,8 @@ watch(sn, (value) => {
 
 /** 扫码预检：提交 SN、流程与所选工站，展示能否开始及原因；有活动运行时恢复该运行。 */
 async function scanSn() {
+  userInteracted = true;
+  initSeq += 1;
   if (running.value || starting.value) return;
   const value = sn.value.trim();
   const script = currentScript.value;
@@ -606,25 +616,25 @@ onMounted(async () => {
   stopPolling();
   // 工位策略先于默认选择就绪：终端默认工站以它为准，不能看哪个请求先回来
   const settingsReady = loadStationSettings().catch((error) => toast((error as Error).message, "error"));
-  await Promise.all([
-    settingsReady,
-    loadMasterData(),
-    initScripts(settingsReady).catch((error) => toast((error as Error).message, "error")),
-  ]);
+  const initPromise = initScripts(settingsReady).catch((error) => toast((error as Error).message, "error"));
+  const mountTicket = initSeq;
+  await Promise.all([settingsReady, loadMasterData(), initPromise]);
   loadDashboard();
-  // 恢复这台电脑上次用的工位：要在恢复活动运行之前做，恢复过滤按当前选中的工位来
-  const saved = savedStation();
-  if (saved && stationOptions.value.includes(saved)) {
-    selectedStation.value = saved;
+  if (mountTicket === initSeq && !userInteracted) {
+    // 恢复这台电脑上次用的工位：要在恢复活动运行之前做，恢复过滤按当前选中的工位来
+    const saved = savedStation();
+    if (saved && stationOptions.value.includes(saved)) {
+      selectedStation.value = saved;
+    }
+    const seq = scanSeq;
+    try {
+      // 多工位并行后活动运行是列表：只恢复当前选中工位的那一台，别的工位的运行与这台电脑无关
+      const activeList = await api<TestRun[]>("/api/test-runs/active");
+      const effectiveStation = selectedStation.value || String(data.settings?.station_id || "");
+      const mine = activeList.find((item) => (item.station || "") === effectiveStation);
+      if (mine && seq === scanSeq && mountTicket === initSeq && !userInteracted && !starting.value && !running.value) await resumeRun(mine.id, seq);
+    } catch { /* 无活动运行或探测失败均可忽略 */ }
   }
-  const seq = scanSeq;
-  try {
-    // 多工位并行后活动运行是列表：只恢复当前选中工位的那一台，别的工位的运行与这台电脑无关
-    const activeList = await api<TestRun[]>("/api/test-runs/active");
-    const effectiveStation = selectedStation.value || String(data.settings?.station_id || "");
-    const mine = activeList.find((item) => (item.station || "") === effectiveStation);
-    if (mine && seq === scanSeq && !starting.value && !running.value) await resumeRun(mine.id, seq);
-  } catch { /* 无活动运行或探测失败均可忽略 */ }
   // 三级索引、流程提示都渲染完再量明细表的位置
   await nextTick();
   fitTable();

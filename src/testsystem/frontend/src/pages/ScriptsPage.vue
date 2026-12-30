@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, provide, r
 import { onBeforeRouteLeave } from "vue-router";
 import { ApiError, api, apiBlob } from "../lib/api";
 import { clone, downloadBlob, downloadText, fileTimestamp } from "../lib/format";
+import { canApplyAsyncDraft, decideSaveWriteback, draftStampOf } from "../lib/flowChangeState";
 import type { MasterItem, ScriptInfo, TestRun } from "../lib/types";
 import { createAction, createNode, defaultExecuteParams, firstCarveraComm, retryAskStats, setAllRetryAsk } from "../flow/model";
 import { actionTitle } from "../flow/actionText";
@@ -83,6 +84,8 @@ const debugOpen = ref(false);
 const saving = ref(false);
 const importOpen = ref(false);
 const timelineRef = ref<InstanceType<typeof FlowTimelineEditor> | null>(null);
+const jsonEditorRef = ref<InstanceType<typeof JsonFlowEditor> | null>(null);
+let disposed = false;
 
 // ---------- 未保存更改跟踪 ----------
 // 修订号计数：任何编辑（草稿引用替换 / 元信息原地修改）递增 draftRevision，保存后 markSaved 对齐。
@@ -533,11 +536,22 @@ async function createFromModal() {
 async function duplicateScript(script: ScriptInfo) {
   if (readonly.value) return;
   if (!(await confirmDiscard())) return;
+  if (disposed) return;
+  const startKey = draftKey.value;
+  const startDraftId = draftId.value;
+  const startRevision = draftRevision.value;
+  const startOpenSeq = openSequence;
   let full: ScriptInfo;
   try {
     full = await api<ScriptInfo>(`/api/scripts/${script.id}`);
   } catch (error) {
     toast((error as Error).message, "error");
+    return;
+  }
+  if (disposed) return;
+  if (draftKey.value !== startKey || draftId.value !== startDraftId || draftRevision.value !== startRevision
+    || openSequence !== startOpenSeq || jsonDirty.value) {
+    toast("草稿已切换或期间有新编辑，已放弃复制覆盖当前草稿", "error");
     return;
   }
   closeFloatingMenus();
@@ -547,9 +561,11 @@ async function duplicateScript(script: ScriptInfo) {
   const copy = clone(full.definition);
   copy.name = `${script.name}（副本）`;
   draft.value = copy;
+  jsonDirty.value = false;
   draftKey.value += 1;
   validation.value = null;
   clearHistory();
+  markSaved();
   savedRevision.value = -1; // 副本尚未落库，立即视为未保存更改
   toast("已复制为新草稿，保存后生效", "success");
 }
@@ -937,7 +953,11 @@ async function validateScript(showSuccess = true, target?: unknown): Promise<boo
 /** 保存流程：先编译校验，再按 draftId 决定新建/更新；保存后刷新版本与列表。 */
 async function saveScript() {
   if (readonly.value || saving.value) return;
-  // JSON 里还有无法解析/尚未生效的内容：此刻的草稿是旧内容，保存等于把旧版本当新版本提交
+  // JSON 模式先把 300ms 防抖窗口内的合法输入立即结算：只有真正解析失败才拦截保存
+  if (mode.value === "json" && jsonEditorRef.value && !jsonEditorRef.value.flushNow()) {
+    toast("JSON 无法解析，请先修正 JSON 语法或结构错误再保存", "error");
+    return;
+  }
   if (jsonDirty.value) { toast("JSON 里还有无法解析的内容，请先修正（或切回流程图编辑）再保存", "error"); return; }
   saving.value = true;
   /** 保存被拒且用户选择「重新打开」时：等保存状态复位后重新取这份流程 */
@@ -945,6 +965,11 @@ async function saveScript() {
   try {
     // 目标与内容在进入时就固定：校验/请求往返期间切换流程不会把 A 的内容写进 B
     const targetId = draftId.value;
+    const startKey = draftKey.value;
+    const startRevision = draftRevision.value;
+    const startEditorVersion = jsonEditorRef.value?.getEditVersion() ?? 0;
+    const expectedVersion = draftVersion.value;
+    const expectedDraftAt = draftSavedAt.value;
     const submitted = JSON.stringify(draft.value);
     // 终端保存正式版本必须先编译通过；Hub 草稿允许不完整内容先落草稿，发布接口再完整校验
     if (!hubMode.enabled && !(await validateScript(false, JSON.parse(submitted)))) { toast("请先修正脚本校验错误", "error"); return; }
@@ -953,11 +978,26 @@ async function saveScript() {
       body: {
         definition: JSON.parse(submitted),
         // 主服务端上带着打开时的草稿保存时间：别人在这期间存过同一份草稿时服务端拒绝，不悄悄盖掉对方的修改
-        expected_version: targetId ? draftVersion.value ?? undefined : undefined,
-        expected_draft_at: hubMode.enabled && targetId ? draftSavedAt.value : undefined,
+        expected_version: targetId ? expectedVersion ?? undefined : undefined,
+        expected_draft_at: hubMode.enabled && targetId ? expectedDraftAt : undefined,
       },
     });
-    if (draftId.value !== targetId) {
+    if (disposed) return;
+    const writeback = decideSaveWriteback({
+      disposed,
+      startDraftId: targetId,
+      currentDraftId: draftId.value,
+      startKey,
+      currentKey: draftKey.value,
+      startRevision,
+      currentRevision: draftRevision.value,
+      jsonDirty: jsonDirty.value,
+      editorPending: mode.value === "json" && (jsonEditorRef.value?.isDirtyPending() ?? false),
+      startEditorVersion,
+      currentEditorVersion: jsonEditorRef.value?.getEditVersion() ?? startEditorVersion,
+      contentChanged: JSON.stringify(draft.value) !== submitted,
+    });
+    if (writeback === "draft-switched") {
       // 保存往返期间用户已切到别的流程：目标流程保存成功，但不打扰当前正在编辑的草稿
       toast(hubMode.enabled
         ? `「${saved.name}」的草稿已保存（保存期间切换了流程，当前编辑未受影响）`
@@ -965,19 +1005,20 @@ async function saveScript() {
       await loadScripts();
       return;
     }
+    // 无论期间是否有新输入，服务端已落盘的基线时间戳/版本都要跟上，下一次保存才不会与自己的保存撞 409
     draftId.value = saved.id;
     draftVersion.value = saved.version;
-    draftSavedAt.value = saved.draft?.saved_at ?? "";
-    if (JSON.stringify(draft.value) === submitted) {
+    draftSavedAt.value = draftStampOf(saved);
+    if (writeback === "apply-server") {
       // 保存往返期间草稿没有被继续编辑：用服务端规范化结果覆盖并清除脏标记
       replaceDraftSilently(clone(saved.definition));
       markSaved();
       toast(hubMode.enabled ? "草稿已保存：还没发布，终端看不到" : `流程已保存为 v${saved.version}`, "success");
     } else {
-      // 保存期间大纲/JSON 仍有新编辑：保留当前草稿（仍为未保存状态），不被服务端结果覆盖
+      // 保存期间大纲/JSON 仍有新输入（含 JSON 防抖未结算/非法输入）：不 markSaved、不覆盖编辑器当前文本
       toast(hubMode.enabled
-        ? "已保存提交时的草稿；保存期间的新编辑尚未保存，请再次保存"
-        : `已保存提交时的内容（v${saved.version}）；保存期间的新编辑尚未保存，请再次保存`, "error");
+        ? "已提交当时的草稿；保存期间的新输入尚未保存，请再次保存"
+        : `已保存提交时的内容（v${saved.version}）；保存期间的新输入尚未保存，请再次保存`, "error");
     }
     await loadScripts();
   } catch (error) {
@@ -1094,23 +1135,37 @@ async function exportAllScripts() {
 }
 
 /** 导入成功：关弹窗、刷新流程库；导入的是单个流程时在编辑器里打开它。 */
+function currentAsyncDraftContext() {
+  return { disposed, draftId: draftId.value, draftKey: draftKey.value, draftRevision: draftRevision.value, isDirty: isDirty.value || jsonDirty.value };
+}
+
 async function onImported(script: ScriptInfo) {
   importOpen.value = false;
+  const startDraftId = draftId.value;
+  const startKey = draftKey.value;
+  const startRevision = draftRevision.value;
   try {
     await loadScripts();
   } catch (error) {
     toast((error as Error).message, "error");
     return;
   }
+  if (disposed || draftId.value !== startDraftId || draftKey.value !== startKey) return;
   if (script.id !== draftId.value) {
     await openScript(script.id);
     return;
   }
-  // 替换的就是编辑器里正打开的流程：确认后用新版本刷新草稿
+  // 替换的就是编辑器里正打开的流程：确认后用新版本刷新草稿（确认前后都复核 draftId/revision 未变）
+  if (!canApplyAsyncDraft(currentAsyncDraftContext(), { targetId: startDraftId, draftKey: startKey, draftRevision: startRevision, allowDirty: true })) return;
   if (!(await confirmDiscard())) return;
+  if (!canApplyAsyncDraft(currentAsyncDraftContext(), { targetId: startDraftId, draftKey: startKey, draftRevision: startRevision, allowDirty: true })) {
+    if (!disposed) toast("当前草稿已切换或期间有新修改，未覆盖编辑器内容", "error");
+    return;
+  }
   draft.value = clone(script.definition);
   draftVersion.value = script.version;
-  draftSavedAt.value = script.draft?.saved_at ?? "";
+  draftSavedAt.value = draftStampOf(script);
+  draftKey.value += 1;
   validation.value = null;
   clearHistory();
   markSaved();
@@ -1118,29 +1173,39 @@ async function onImported(script: ScriptInfo) {
 
 /** 全部流程导入后刷新流程库；编辑器里正打开的流程被替换时，没有未保存修改就直接换成新版本。 */
 async function onScriptsChanged() {
+  const targetId = draftId.value;
+  const startKey = draftKey.value;
+  const startRevision = draftRevision.value;
   try {
     await loadScripts();
   } catch (error) {
     toast((error as Error).message, "error");
     return;
   }
-  const current = data.scripts.find((script) => script.id === draftId.value);
+  if (disposed || draftId.value !== targetId || draftKey.value !== startKey) return;
+  const current = data.scripts.find((script) => script.id === targetId);
   // Hub 批量导入写入的是草稿（不升 version），不能用 version 相等判断“没变化”
   if (!current || (!hubMode.enabled && current.version === draftVersion.value)) return;
-  if (isDirty.value) {
+  if (isDirty.value || jsonDirty.value) {
     toast("编辑器里打开的流程已被导入的新版本替换；当前草稿有未保存的修改，再保存会覆盖新版本", "error");
     return;
   }
   let full: ScriptInfo;
   try {
-    full = await api<ScriptInfo>(`/api/scripts/${current.id}`);
+    full = await api<ScriptInfo>(`/api/scripts/${targetId}`);
   } catch (error) {
     toast((error as Error).message, "error");
     return;
   }
+  // 详情迟到时绝不能装进另一个 draftId 或已有新编辑的草稿（否则 Ctrl+S 会把 A 内容写进 B）
+  if (!canApplyAsyncDraft(currentAsyncDraftContext(), { targetId, draftKey: startKey, draftRevision: startRevision })) {
+    if (!disposed && draftId.value === targetId) toast("当前草稿已有新修改，未用导入的新版本覆盖编辑器内容", "error");
+    return;
+  }
   draft.value = clone(full.definition);
-  draftVersion.value = current.version;
-  draftSavedAt.value = full.draft?.saved_at ?? "";
+  draftVersion.value = full.version;
+  draftSavedAt.value = draftStampOf(full);
+  draftKey.value += 1;
   validation.value = null;
   clearHistory();
   markSaved();
@@ -1235,9 +1300,11 @@ onMounted(async () => {
   suspendGroupWatch = false;
 });
 onBeforeUnmount(() => {
+  disposed = true;
   saveLibraryView();
 });
 onUnmounted(() => {
+  disposed = true;
   window.removeEventListener("keydown", onSaveShortcut);
   window.removeEventListener("beforeunload", onBeforeUnload);
   document.removeEventListener("click", closeFloatingMenus);
@@ -1640,7 +1707,7 @@ function onSaveShortcut(event: KeyboardEvent) {
             <OutlineEditor v-else-if="mode === 'outline'" :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" />
             <FlowTimelineEditor v-else-if="mode === 'timeline'" ref="timelineRef" :draft="draft" :flow-key="draftKey" :simple="simpleMode" @change="(next) => (draft = next)" />
             <FlowWorkbench v-else-if="mode === 'blocks'" :key="draftKey" :draft="draft" :readonly="readonly" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
-            <JsonFlowEditor v-else :key="draftKey" :readonly="readonly" :draft="draft" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
+            <JsonFlowEditor v-else ref="jsonEditorRef" :key="draftKey" :readonly="readonly" :draft="draft" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
           </div>
         </div>
       </template>

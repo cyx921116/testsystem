@@ -34,6 +34,7 @@ from .blufi import (
     BluFiError,
     provision_wifi,
 )
+from .carvera import CMD_HOLD
 from .compiler import resolve_finish_actions
 from .data_codec import CODEC_OVERRIDE_KEYS, DataCodecError, build_frame, parse_frame
 from .database import DEFAULT_FLASHER_CONFIG, Database
@@ -1238,33 +1239,53 @@ class TestExecutor:
             if run_id in self.aborted_runs:
                 raise ProtocolError("本次测试正在终止，禁止继续手动点动")
             jstate = self._jog_states.setdefault(interaction_id, {"lock": threading.Lock(), "last": None})
+            jstate.setdefault("cache_lock", threading.Lock())
         if handler is None:
             raise ProtocolError("手动点动通道未就绪")
         jlock: threading.Lock = jstate["lock"]
+        cache_lock: threading.Lock = jstate["cache_lock"]
         try:
             if command == "status":
-                # 对齐 manual_session 的 canPoll：指令执行中状态轮询不并发下发到硬件，直接秒回最近缓存快照
+                # 对齐 manual_session 的 canPoll：指令执行中状态轮询不并发下发到硬件，直接秒回最近缓存快照（不排队等 jlock）
                 if not jlock.acquire(blocking=False):
-                    cached = jstate.get("last")
-                    if isinstance(cached, dict):
-                        return {**cached, "busy_cached": True}
-                    if not jlock.acquire(timeout=3.0):
-                        raise ProtocolError("手动点动通道忙，请稍后刷新状态")
+                    with cache_lock:
+                        cached = dict(jstate["last"]) if isinstance(jstate.get("last"), dict) else None
+                    return {**cached, "busy_cached": True} if cached is not None else {"state": "", "busy_cached": True}
                 try:
                     result = handler(command, params)
                 finally:
                     jlock.release()
+            elif command == "hold":
+                # hold 不排 jlock（move_machine 最长持锁 60s、home 120s）：优先经 send_realtime 直发实时 !（不抢 _io_lock），
+                # 无 send_realtime 时也不持 jlock 调 handler 的 hold 分支，确保运动中暂停立即下发。
+                getter = getattr(handler, "_jog_protocol_getter", None)
+                protocol = getter() if callable(getter) else getattr(handler, "protocol", None)
+                send_realtime = getattr(protocol, "send_realtime", None) if protocol is not None else None
+                if callable(send_realtime):
+                    send_realtime(CMD_HOLD)
+                    with cache_lock:
+                        prev = dict(jstate["last"]) if isinstance(jstate.get("last"), dict) else {}
+                    result = {**prev, "state": "Hold"}
+                elif jlock.acquire(blocking=False):
+                    try:
+                        result = handler(command, params)
+                    finally:
+                        jlock.release()
+                else:
+                    result = handler(command, params)
             else:
                 # 控制指令（点动/回零/清零等）串行排队执行，同一弹窗绝不重叠下发
                 with jlock:
                     result = handler(command, params)
             if isinstance(result, dict):
                 merged = dict(result)
-                prev = jstate.get("last")
-                if merged.get("grating_x") is None and isinstance(prev, dict) and prev.get("grating_x") is not None:
+                with cache_lock:
+                    prev = dict(jstate["last"]) if isinstance(jstate.get("last"), dict) else None
+                if merged.get("grating_x") is None and prev is not None and prev.get("grating_x") is not None:
                     # 本次光栅预览读数偶发失败时保留上一次有效读数显示，避免界面跳成空白误判断联
                     merged["grating_x"] = prev["grating_x"]
-                jstate["last"] = merged
+                with cache_lock:
+                    jstate["last"] = dict(merged)
                 return merged
             return result
         except ProtocolError:
@@ -2635,6 +2656,10 @@ class TestExecutor:
                         return self._run_manual_jog_command(
                             proto, command, jparams or {}, _ax, grating_protocol=gproto, grating_axis=_gax,
                         )
+
+                    jog_handler._jog_protocol_getter = (  # type: ignore[attr-defined]
+                        lambda _cn=jog_comm: self._protocol(_cn, protocols, context)
+                    )
 
                 # manual_jog 面板自身经 /jog 轮询机器状态（且忙时读缓存快照），不再并发跑后台 ? + diagnose 诊断轮询，
                 # 与设备控制 manual_session 的单轮询所有者原则一致，避免多路轮询争抢设备串口/USB 通道

@@ -3,7 +3,7 @@ import { askChangeNote } from "../lib/changeNote";
 /** 固件管理页：固件仓（一行并排两列卡片，版本历史收进右侧抽屉）+ 烧录通道两个页签；登记走弹窗。 */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
-import { api } from "../lib/api";
+import { api, apiUpload } from "../lib/api";
 import { formatTime } from "../lib/format";
 import type { FirmwareItem } from "../lib/types";
 import { data, loadFirmware } from "../stores/data";
@@ -247,30 +247,15 @@ function browseSource() {
   openLocalFilePicker({ mode: "open", current: registerForm.source, onPick: (path) => { registerForm.source = path; } });
 }
 
-/** 文件上传走 XHR 以显示真实进度；错误消息提取与 api() 一致。 */
+/** 文件上传走 apiUpload（内部 XHR）显示真实进度；401/422/断网错误与 api() 一致。 */
 async function uploadFirmware(file: File, query: URLSearchParams): Promise<FirmwareItem> {
   const note = await askChangeNote("上传固件", file.name + " · " + query.get("version"));
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", `/api/firmware/upload?${query}`);
-    xhr.setRequestHeader("X-Change-Note", note);
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) uploadProgress.value = Math.round((event.loaded / event.total) * 100);
-    };
-    xhr.onload = () => {
-      let payload: any = null;
-      try { payload = JSON.parse(xhr.responseText); } catch { payload = xhr.responseText; }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(payload as FirmwareItem);
-        return;
-      }
-      let message = payload?.detail || payload?.message || `请求失败（HTTP ${xhr.status}）`;
-      if (typeof message === "object") message = message.message || JSON.stringify(message);
-      reject(new Error(message));
-    };
-    xhr.onerror = () => reject(new Error("无法连接后端服务：服务可能已重启或停止，请刷新页面重试"));
-    xhr.send(file);
-  });
+  return apiUpload<FirmwareItem>(
+    `/api/firmware/upload?${query.toString()}`,
+    file,
+    (percent) => { uploadProgress.value = percent; },
+    { headers: { "X-Change-Note": note } },
+  );
 }
 
 /** 登记固件：上传模式传选择的文件，路径模式按工作站本地路径入仓。

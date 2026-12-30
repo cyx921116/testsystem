@@ -504,7 +504,7 @@ Hub 侧的 `/api/v1/*` 设备接口使用 Bearer token，不在浏览器会话�
 | GET | `/api/hub/stats/flash` | 登录即可 | 同筛选 → `{summary, by_firmware, by_backend, by_target, by_product, by_station, by_operator, by_status, reasons, job_reasons, active_jobs, trend}` | 401；422 |
 | GET | `/api/hub/stats/items` | 登录即可 | 同筛选，另有 `?item=`（测试项名；给了就出该测试项的明细与 SPC 序列，否则是全部测试项的排行）→ `{summary, items, trend}` | 401；422 |
 | GET | `/api/hub/stats/stations` | 登录即可 | 同筛选 → `{summary, stations: [{在线 / 有活 / 在测 / 调试 / 老化 / 烧录时长, 利用率, 节拍, 测试量, 良率}], distribution, activity_supported}` | 401；422 |
-| GET | `/api/hub/stats/audit` | 登录即可 | `?range=&username=&action=&q=&source=(all\|terminal\|console)&logins=(是否含登录事件)&limit=(≤500)` → `{summary, by_action, by_user, by_station, failures, events, actions, users, trend}` | 401；422 |
+| GET | `/api/hub/stats/audit` | 登录即可 | `?range=&username=&action=&q=&site=(云端单站筛选)&source=(all\|terminal\|console)&logins=(是否含登录事件)&limit=(≤500)` → `{site, summary, by_action, by_user, by_station, failures, events, actions, users, trend}` | 401；404；422 |
 | GET | `/api/hub/audit` | 登录即可 | `?username=&action=&limit=&offset=` → `{total, items: [控制台操作日志], actions: [可筛选的操作名]}` | 401 |
 | GET | `/api/hub/sn/{sn}` | 登录即可 | `?site=` → 这个 SN 的扫码、测试、烧录、老化、维修、调试时间线与各类明细。云端不指定站点时逐站点查找 | 404 |
 

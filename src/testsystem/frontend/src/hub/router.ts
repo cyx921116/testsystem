@@ -9,6 +9,7 @@ import type { Component } from "vue";
 import { hasFeature, probeSession, session } from "../stores/session";
 import { toast } from "../stores/toast";
 import { installChunkLoadRecovery } from "../lib/chunkRecovery";
+import { resolveSafeLanding } from "../lib/redirectGuard";
 import { hubConsole } from "./stores/console";
 
 declare module "vue-router" {
@@ -108,7 +109,7 @@ export const router = createRouter({
 router.beforeEach(async (to) => {
   if (!session.probed) await probeSession();
   if (to.meta.public) return session.user ? landingPath(String(to.query.redirect || "/")) : true;
-  if (!session.user) return "/login";
+  if (!session.user) return { path: "/login", query: { redirect: to.fullPath } };
   if (to.meta.noAccess) return true;
   if (to.meta.adminOnly && session.user.role !== "admin") return firstAllowedPath();
   if ((to.meta.hubOnly && hubConsole.cloud) || (to.meta.cloudOnly && !hubConsole.cloud)) return firstAllowedPath();
@@ -131,9 +132,14 @@ export function firstAllowedPath(): string {
   return first ? first.path : "/no-access";
 }
 
-/** 首次进入时的落点：上次的地址还可见就回那里，否则落到看板。 */
+/** 首次进入时的落点：上次的地址是站内可见导航页才回那里，否则落到第一个可访问页面（拒绝外部 URL / 开放跳转）。 */
 export function landingPath(from: string): string {
-  const target = router.resolve(from);
-  const item = navItems.find((entry) => entry.path === target.path);
-  return item && canOpen(item) ? from : firstAllowedPath();
+  return resolveSafeLanding(from, {
+    resolve: (target) => router.resolve(target),
+    isAllowedPath: (path) => {
+      const item = navItems.find((entry) => entry.path === path);
+      return Boolean(item && canOpen(item));
+    },
+    fallback: firstAllowedPath(),
+  });
 }

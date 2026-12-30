@@ -11,7 +11,7 @@ import AgingChannelCard from "../components/AgingChannelCard.vue";
 import AgingChannelModal from "../components/AgingChannelModal.vue";
 import AgingJobModal from "../components/AgingJobModal.vue";
 import NavIcon from "../components/NavIcon.vue";
-import { api } from "../lib/api";
+import { api, apiDownload } from "../lib/api";
 import { agingBadgeClass, agingJobStatusLabels } from "../lib/constants";
 import { formatTime, formatUptime } from "../lib/format";
 import { playAlarm, playTick } from "../lib/sound";
@@ -36,6 +36,14 @@ const serialPorts = ref<{ device: string; description: string; hwid: string }[]>
 let previous = new Map<number, AgingChannel>();
 let jobTimer: number | undefined;
 let listTimer: number | undefined;
+let detailSeq = 0;
+let listSeq = 0;
+let selectionEpoch = 0;
+let disposed = false;
+interface ScanItem { jobId: string; sn: string; epoch: number }
+const scanQueue: ScanItem[] = [];
+let scanActive: ScanItem | null = null;
+let scanDraining = false;
 
 const detailChannel = computed(() => job.value?.channels.find((channel) => channel.channel_no === detailNo.value) ?? null);
 
@@ -94,8 +102,11 @@ function focusScan() {
 }
 
 async function loadJobs() {
+  const ticket = ++listSeq;
   try {
-    jobs.value = await api<AgingJobSummary[]>("/api/aging/jobs");
+    const list = await api<AgingJobSummary[]>("/api/aging/jobs");
+    if (disposed || ticket !== listSeq) return;
+    jobs.value = list;
     if (selectedId.value && !jobs.value.some((item) => item.id === selectedId.value)) select("");
     else if (!selectedId.value && jobs.value.length) select(jobs.value[0].id);
   } catch {
@@ -104,6 +115,9 @@ async function loadJobs() {
 }
 
 function select(id: string) {
+  detailSeq += 1;
+  selectionEpoch += 1;
+  scanQueue.length = 0;
   selectedId.value = id;
   job.value = null;
   previous = new Map();
@@ -112,22 +126,27 @@ function select(id: string) {
   adding.value = false;
   if (id) {
     void refreshJob();
-    api<ScriptInfo[]>("/api/scripts").then((list) => (scripts.value = list)).catch(() => { /* 失败不打扰，下次选中再取 */ });
+    api<ScriptInfo[]>("/api/scripts").then((list) => {
+      if (!disposed) scripts.value = list;
+    }).catch(() => { /* 失败不打扰，下次选中再取 */ });
   }
 }
 
 async function refreshJob() {
   const id = selectedId.value;
-  if (!id || document.visibilityState === "hidden") return;
+  if (!id || document.visibilityState === "hidden" || disposed) return;
+  const ticket = ++detailSeq;
   let latest: AgingJob;
   try {
     latest = await api<AgingJob>(`/api/aging/jobs/${id}`);
   } catch (error) {
-    toastOnce("aging-poll", `老化看板刷新失败：${(error as Error).message}`, "error");
+    if (!disposed && id === selectedId.value && ticket === detailSeq) {
+      toastOnce("aging-poll", `老化看板刷新失败：${(error as Error).message}`, "error");
+    }
     return;
   }
+  if (disposed || id !== selectedId.value || ticket !== detailSeq) return;
   clearToastKey("aging-poll");
-  if (id !== selectedId.value) return;
   // 状态变化提示：进入失败/异常（报警）或通过。按“状态变了”判断，启动后一个轮询间隔内就失败的通道也报得出来
   for (const channel of latest.channels) {
     const old = previous.get(channel.channel_no);
@@ -218,23 +237,48 @@ function bindSn(no: number, sn: string) {
   );
 }
 
-async function scan() {
-  const sn = scanText.value.trim();
-  if (!sn) return;
+async function drainScans() {
+  if (scanDraining) return;
+  scanDraining = true;
   try {
-    const latest = await api<AgingJob>(`/api/aging/jobs/${selectedId.value}/scan`, { method: "POST", body: { sn } });
-    const channel = latest.channels.find((item) => item.sn === sn);
-    job.value = latest;
-    previous = new Map(latest.channels.map((item) => [item.channel_no, item]));
-    scanText.value = "";
-    playTick();
-    scanFeedback.value = { kind: "ok", text: `${sn} 已上通道 ${channel?.channel_no ?? "?"}，开始老化` };
-    nextTick(() => scanInput.value?.focus());
-    void loadJobs();
-  } catch (error) {
-    scanFeedback.value = { kind: "bad", text: (error as Error).message };
-    scanInput.value?.select();
+    while (scanQueue.length && !disposed) {
+      const item = scanQueue.shift()!;
+      if (item.epoch !== selectionEpoch || item.jobId !== selectedId.value) continue;
+      scanActive = item;
+      try {
+        const latest = await api<AgingJob>(`/api/aging/jobs/${item.jobId}/scan`, { method: "POST", body: { sn: item.sn } });
+        if (disposed || item.epoch !== selectionEpoch || item.jobId !== selectedId.value) continue;
+        detailSeq += 1;
+        const channel = latest.channels.find((entry) => entry.sn === item.sn);
+        job.value = latest;
+        previous = new Map(latest.channels.map((entry) => [entry.channel_no, entry]));
+        if (scanText.value.trim() === item.sn) scanText.value = "";
+        playTick();
+        scanFeedback.value = { kind: "ok", text: `${item.sn} 已上通道 ${channel?.channel_no ?? "?"}，开始老化` };
+        nextTick(() => scanInput.value?.focus());
+        void loadJobs();
+      } catch (error) {
+        if (disposed || item.epoch !== selectionEpoch || item.jobId !== selectedId.value) continue;
+        scanFeedback.value = { kind: "bad", text: (error as Error).message };
+        scanInput.value?.select();
+      } finally {
+        scanActive = null;
+      }
+    }
+  } finally {
+    scanDraining = false;
   }
+}
+
+function scan() {
+  const sn = scanText.value.trim();
+  const jobId = selectedId.value;
+  if (!sn || !jobId) return;
+  const duplicate = (scanActive?.jobId === jobId && scanActive.sn === sn)
+    || scanQueue.some((item) => item.jobId === jobId && item.sn === sn);
+  if (duplicate) return;
+  scanQueue.push({ jobId, sn, epoch: selectionEpoch });
+  void drainScans();
 }
 
 async function startAll() {
@@ -292,13 +336,12 @@ async function removeJob(item: AgingJobSummary) {
   }, "老化任务已删除");
 }
 
-function exportJob() {
-  const link = document.createElement("a");
-  link.href = `/api/aging/jobs/${selectedId.value}/export`;
-  link.download = `aging-${job.value?.name ?? selectedId.value}.csv`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
+async function exportJob() {
+  try {
+    await apiDownload(`/api/aging/jobs/${selectedId.value}/export`, `aging-${job.value?.name ?? selectedId.value}.csv`);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
 }
 
 function openCreate() {
@@ -325,6 +368,11 @@ onMounted(() => {
   listTimer = window.setInterval(() => void loadJobs(), 8000);
 });
 onUnmounted(() => {
+  disposed = true;
+  detailSeq += 1;
+  listSeq += 1;
+  selectionEpoch += 1;
+  scanQueue.length = 0;
   window.clearInterval(jobTimer);
   window.clearInterval(listTimer);
 });

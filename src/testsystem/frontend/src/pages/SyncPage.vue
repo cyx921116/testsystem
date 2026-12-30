@@ -127,9 +127,16 @@ function kindLabel(kind: string): string {
   return kind;
 }
 
-async function loadStatus(): Promise<void> {
+let statusSeq = 0;
+let detailsSeq = 0;
+let allSeq = 0;
+let disposed = false;
+
+async function loadStatus(refreshDetails = true): Promise<void> {
+  const ticket = ++statusSeq;
   try {
     const data = await api<HubSyncStatus>("/api/hub/status");
+    if (disposed || ticket !== statusSeq) return;
     status.value = data;
     if (!formLoaded.value) {
       form.enabled = data.config.enabled;
@@ -143,20 +150,22 @@ async function loadStatus(): Promise<void> {
     }
     loadError.value = "";
     // 轮询发现冲突/失败数量变化时同步刷新明细，不用用户手动点刷新
-    if (data.conflicts !== conflicts.value.length || data.errors !== errors.value.length) {
+    if (refreshDetails && (data.conflicts !== conflicts.value.length || data.errors !== errors.value.length)) {
       void loadDetails();
     }
   } catch (error) {
-    loadError.value = error instanceof Error ? error.message : String(error);
+    if (!disposed && ticket === statusSeq) loadError.value = error instanceof Error ? error.message : String(error);
   }
 }
 
 async function loadDetails(): Promise<void> {
+  const ticket = ++detailsSeq;
   try {
     const [conflictList, errorList] = await Promise.all([
       api<SyncConflict[]>("/api/hub/conflicts?limit=500"),
       api<SyncError[]>("/api/hub/errors?limit=500"),
     ]);
+    if (disposed || ticket !== detailsSeq) return;
     conflicts.value = conflictList;
     errors.value = errorList;
   } catch {
@@ -165,9 +174,10 @@ async function loadDetails(): Promise<void> {
 }
 
 async function loadAll(): Promise<void> {
+  const ticket = ++allSeq;
   loading.value = true;
-  await Promise.all([loadStatus(), loadDetails()]);
-  loading.value = false;
+  await Promise.all([loadStatus(false), loadDetails()]);
+  if (!disposed && ticket === allSeq) loading.value = false;
 }
 
 async function saveConfig(): Promise<void> {
@@ -262,7 +272,11 @@ async function syncNow(): Promise<void> {
   try {
     await api("/api/hub/sync-now", { method: "POST" });
     toast("已触发同步，稍后刷新状态", "success");
-    window.setTimeout(loadAll, 1200);
+    if (syncRetryTimer !== undefined) window.clearTimeout(syncRetryTimer);
+    syncRetryTimer = window.setTimeout(() => {
+      syncRetryTimer = undefined;
+      if (!disposed) void loadAll();
+    }, 1200);
   } catch (error) {
     toast(error instanceof Error ? error.message : String(error), "error");
   } finally {
@@ -387,14 +401,22 @@ function summaryText(payload: Record<string, unknown>): string {
 }
 
 let timer: number | undefined;
+let syncRetryTimer: number | undefined;
 onMounted(async () => {
+  disposed = false;
   await loadAll();
+  if (disposed) return;
   timer = window.setInterval(() => {
     void loadStatus();
   }, 5000);
 });
 onBeforeUnmount(() => {
+  disposed = true;
+  statusSeq += 1;
+  detailsSeq += 1;
+  allSeq += 1;
   if (timer !== undefined) window.clearInterval(timer);
+  if (syncRetryTimer !== undefined) window.clearTimeout(syncRetryTimer);
 });
 </script>
 

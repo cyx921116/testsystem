@@ -57,7 +57,11 @@ const jsonErrors = ref<string[]>([]);
 const table = ref<TableImportResult | null>(null);
 const sheet = ref("");
 const entries = ref<BundleEntry[]>([]);
-const bundleFinished = ref(false);
+const failedCount = computed(() => entries.value.filter((entry) => entry.status === "failed").length);
+const bundleFinished = computed(() =>
+  entries.value.length > 0 && entries.value.every((entry) => entry.status === "done" || entry.status === "skipped"));
+const canImportBundle = computed(() =>
+  entries.value.some((entry) => entry.target !== "skip" && entry.status !== "done"));
 const form = ref({ name: "", product_model: "", station_code: "", max_retests: "" as string | number });
 const target = ref("create");
 let tableFile: File | null = null;
@@ -77,7 +81,6 @@ watch(() => props.open, (open) => {
   table.value = null;
   sheet.value = "";
   entries.value = [];
-  bundleFinished.value = false;
   tableFile = null;
   target.value = "create";
 });
@@ -285,25 +288,69 @@ async function saveDefinition(source: any, targetValue: string, changeNote?: str
   });
 }
 
+function onEntryTargetChange(entry: BundleEntry) {
+  if (entry.target === "skip") {
+    if (entry.status !== "done") { entry.status = "skipped"; entry.result = "已跳过"; }
+    return;
+  }
+  if (entry.status === "skipped") { entry.status = ""; entry.result = ""; }
+  if (entry.target.startsWith("update:")) {
+    const id = Number(entry.target.slice("update:".length));
+    if (!reviewed.has(id)) {
+      const script = data.scripts.find((item) => item.id === id);
+      if (script) reviewed.set(id, { version: script.version, stamp: script.draft_saved_at ?? script.draft?.saved_at ?? "" });
+    }
+  }
+}
+
+async function refreshFailedReviewedTargets(batch: BundleEntry[]): Promise<Set<number>> {
+  // 失败重试前先取目标流程最新 version / draft.saved_at：不能拿弹窗打开时的 reviewed 快照去撞 409
+  const staleIds = new Set<number>();
+  const updateIds = Array.from(new Set(batch
+    .filter((entry) => entry.status === "failed" && entry.target.startsWith("update:"))
+    .map((entry) => Number(entry.target.slice("update:".length)))));
+  for (const id of updateIds) {
+    try {
+      const full = await api<ScriptInfo>(`/api/scripts/${id}`);
+      reviewed.set(id, { version: full.version, stamp: full.draft?.saved_at ?? full.draft_saved_at ?? "" });
+      for (const entry of batch) {
+        if (entry.target === `update:${id}` && entry.match?.id === id) entry.match = { ...entry.match, version: full.version };
+      }
+    } catch (error) {
+      staleIds.add(id);
+      for (const entry of batch) {
+        if (entry.target === `update:${id}` && entry.status === "failed") {
+          entry.result = `刷新目标版本失败：${(error as Error).message}`;
+        }
+      }
+    }
+  }
+  return staleIds;
+}
+
 async function importBundle() {
   let succeeded = 0;
-  let failed = 0;
   busy.value = true;
   try {
-    const batch = entries.value.filter(entry => entry.target !== "skip");
-    if (!batch.length) { toast("请至少选择一条流程", "error"); return; }
+    // 已成功落库的行（done）不重复提交；跳过行只保留跳过状态
+    const batch = entries.value.filter(entry => entry.target !== "skip" && entry.status !== "done");
+    if (!batch.length) { toast("没有待导入的流程", "error"); return; }
     const targets = batch.map(entry => entry.target).filter(value => value.startsWith("update:"));
     if (new Set(targets).size !== targets.length) {
       toast("同一流程被选中替换多次，请将重复行改为跳过或新建", "error");
       return;
     }
     const note = await askChangeNote("导入流程", `共 ${batch.length} 条流程，逐条登记本次批量变更说明`);
+    const unrefreshedIds = await refreshFailedReviewedTargets(batch);
     for (const entry of entries.value) {
+      if (entry.status === "done") continue;
       if (entry.target === "skip") {
         entry.status = "skipped";
         entry.result = "已跳过";
         continue;
       }
+      if (entry.status === "failed" && entry.target.startsWith("update:")
+        && unrefreshedIds.has(Number(entry.target.slice("update:".length)))) continue;
       try {
         const saved = await saveDefinition(entry.definition, entry.target, note);
         entry.status = "done";
@@ -314,7 +361,6 @@ async function importBundle() {
       } catch (error) {
         entry.status = "failed";
         entry.result = (error as Error).message;
-        failed += 1;
       }
     }
   } catch (error) {
@@ -323,9 +369,10 @@ async function importBundle() {
   } finally {
     busy.value = false;
   }
-  toast(`导入完成：成功 ${succeeded} 个${failed ? `，失败 ${failed} 个` : ""}`, failed ? "error" : "success");
-  // 弹窗留着：逐条的结果（哪条新建、哪条替换、哪条失败及原因）要让人看完再关；流程库由页面自己刷新
-  bundleFinished.value = true;
+  const doneTotal = entries.value.filter(entry => entry.status === "done").length;
+  const failedTotal = entries.value.filter(entry => entry.status === "failed").length;
+  toast(`导入完成：成功 ${doneTotal} 个${failedTotal ? `，失败 ${failedTotal} 个（可原地重试失败项）` : ""}`, failedTotal ? "error" : "success");
+  // 弹窗留着：逐条的结果与失败重试入口都在这里；流程库由页面自己刷新
   if (succeeded) emit("changed");
 }
 
@@ -464,7 +511,7 @@ function requestClose() {
                 <td>{{ entry.product_model }} / {{ entry.station_code || "不限工站" }}</td>
                 <td class="num">{{ entry.testCount }}</td>
                 <td>
-                  <select v-model="entry.target" class="input" aria-label="导入为" :disabled="busy">
+                  <select v-model="entry.target" class="input" aria-label="导入为" :disabled="busy || entry.status === 'done'" @change="onEntryTargetChange(entry)">
                     <option value="create">新建流程</option>
                     <option v-if="entry.match" :value="`update:${entry.match.id}`">替换「{{ entry.match.name }}」（当前 v{{ entry.match.version }}）</option>
                     <option value="skip">跳过</option>
@@ -521,9 +568,9 @@ function requestClose() {
         v-if="mode === 'bundle'"
         class="btn btn-primary"
         type="button"
-        :disabled="busy || bundleFinished || !entries.length"
+        :disabled="busy || !canImportBundle"
         @click="importBundle"
-      >{{ busy ? "正在导入…" : bundleFinished ? "已导入" : "开始导入" }}</button>
+      >{{ busy ? "正在导入…" : failedCount ? "重试失败项（" + failedCount + "）" : bundleFinished ? "已导入" : "开始导入" }}</button>
       <button v-else class="btn btn-primary" type="button" :disabled="!showForm || saving" @click="saveOne">
         {{ saving ? "正在导入…" : "导入" }}
       </button>

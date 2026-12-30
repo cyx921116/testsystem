@@ -5,7 +5,7 @@
  * 流程里引用过但没登记的通讯项也会列出来（终端应用流程时自动按协议建默认配置）。
  * 云端角色只读（要改请到对应厂的主服务端上）。
  */
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { api } from "../../lib/api";
 import { confirmDialog } from "../../stores/confirm";
 import { hasFeature } from "../../stores/session";
@@ -44,17 +44,27 @@ const counts = computed(() => ({
   referenced: items.value.filter((item) => item.used_by > 0).length,
 }));
 
+let sequence = 0;
 async function load() {
+  const ticket = ++sequence;
   try {
-    items.value = await api<CommItem[]>(`/api/comm-items${buildQuery({})}`);
+    const list = await api<CommItem[]>(`/api/comm-items${buildQuery({})}`);
+    if (ticket !== sequence) return;
+    items.value = list;
     error.value = "";
   } catch (failure) {
+    if (ticket !== sequence) return;
     error.value = (failure as Error).message;
   } finally {
-    loading.value = false;
+    if (ticket === sequence) loading.value = false;
   }
 }
-watch(() => hubConsole.site, () => { loading.value = true; void load(); }, { immediate: true });
+watch(() => hubConsole.site, () => {
+  sequence++;
+  loading.value = true;
+  void load();
+}, { immediate: true });
+onBeforeUnmount(() => { sequence++; });
 
 function sourceText(item: CommItem): string {
   if (item.builtin) return "内置协议";

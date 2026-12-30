@@ -5,7 +5,7 @@
  */
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
-import { api } from "../lib/api";
+import { api, apiDownload } from "../lib/api";
 import { formatDuration, formatTime, mesStatusText } from "../lib/format";
 import type { ReportFilters, ReportListResponse, ReportSummary } from "../lib/types";
 import Pager from "../components/Pager.vue";
@@ -13,7 +13,7 @@ import StatusBadge from "../components/StatusBadge.vue";
 import { confirmDialog } from "../stores/confirm";
 import { data, loadMasterData } from "../stores/data";
 import { openReport } from "../stores/modals";
-import { session } from "../stores/session";
+import { hasFeature, session } from "../stores/session";
 import { toast, toastOnce } from "../stores/toast";
 
 const isAdmin = computed(() => session.user?.role === "admin");
@@ -142,8 +142,20 @@ async function upload(report: ReportSummary) {
   }
 }
 
-function download(report: ReportSummary) {
-  window.location.href = `/api/reports/${report.id}/download`;
+async function download(report: ReportSummary) {
+  try {
+    await apiDownload(`/api/reports/${report.id}/download`, `${report.report_no}.json`);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+async function exportCsv() {
+  try {
+    await apiDownload(csvUrl.value);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
 }
 
 /** 发请求 → 提示 → 刷新列表；busyId 挡住同一行的重复点击。 */
@@ -262,7 +274,7 @@ watch(() => route.query, () => {
         <p>每次测试各有一份报告，保留测试快照与完整 MES 上传记录；管理员删除的报告先进回收站。</p>
       </div>
       <div class="toolbar-actions">
-        <a v-if="view === 'active'" class="btn btn-secondary" :href="csvUrl" download>导出 CSV</a>
+        <button v-if="view === 'active'" type="button" class="btn btn-secondary" @click="exportCsv">导出 CSV</button>
         <button
           v-if="isAdmin && view === 'trash' && trashTotal"
           class="btn btn-danger-ghost"
@@ -380,7 +392,7 @@ watch(() => route.query, () => {
                   <button class="btn btn-small btn-secondary" @click="openReport(report.id)">详情</button>
                   <button v-if="view === 'active'" class="text-button" @click="download(report)">下载</button>
                   <button
-                    v-if="view === 'active' && isAdmin && report.mes_status !== 'SUCCESS'"
+                    v-if="view === 'active' && hasFeature('mes') && report.mes_status !== 'SUCCESS'"
                     class="text-button"
                     :disabled="uploading.has(report.id) || report.mes_status === 'UPLOADING' || busyId === report.id"
                     @click="upload(report)"

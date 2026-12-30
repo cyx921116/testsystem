@@ -12,6 +12,7 @@ import ClipboardPasteButton from "./ClipboardPasteButton.vue";
 import { flowClipboard } from "./clipboard";
 import { confirmDialog } from "../stores/confirm";
 import { toast } from "../stores/toast";
+import { modalStack } from "../stores/modals";
 import {
   clone,
   createId,
@@ -331,7 +332,7 @@ function onDocumentClick() {
   paletteKey.value = null;
 }
 function onKeydown(event: KeyboardEvent) {
-  if (event.key !== "Escape") return;
+  if (event.key !== "Escape" || modalStack.length > 0) return;
   if (paletteKey.value) paletteKey.value = null;
   else expandedKey.value = null;
 }

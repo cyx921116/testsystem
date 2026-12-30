@@ -22,18 +22,50 @@ import Stamp from "../components/Stamp.vue";
 const LIMIT = 50;
 const MES_BADGE: Record<string, string> = { SUCCESS: "badge-pass", FAILED: "badge-fail", UPLOADING: "badge-running", PENDING: "badge-pending" };
 
+type FilterKey = "sn" | "status" | "mes_status" | "product_model" | "station" | "date_from" | "date_to";
+const FILTER_KEYS: FilterKey[] = ["sn", "status", "mes_status", "product_model", "station", "date_from", "date_to"];
+const QUERY_FILTER_KEYS = [...FILTER_KEYS, "product"];
+const QUERY_CHOICES: Partial<Record<FilterKey, readonly string[]>> = {
+  status: ["PASS", "FAIL"],
+  mes_status: ["PENDING", "UPLOADING", "SUCCESS", "FAILED"],
+};
+
+function readQueryString(query: Record<string, unknown>, key: string): string {
+  const raw = query[key];
+  if (typeof raw === "string") return raw.trim().slice(0, 64);
+  if (Array.isArray(raw) && typeof raw[0] === "string") return raw[0].trim().slice(0, 64);
+  return "";
+}
+
+function filtersFromQuery(query: Record<string, unknown>): Record<FilterKey, string> {
+  const next: Record<FilterKey, string> = {
+    sn: "", status: "", mes_status: "", product_model: "", station: "", date_from: "", date_to: "",
+  };
+  for (const key of FILTER_KEYS) {
+    let value = readQueryString(query, key);
+    if (key === "product_model" && !value) value = readQueryString(query, "product");
+    const choices = QUERY_CHOICES[key];
+    if (choices ? !choices.includes(value) : !value) continue;
+    if (key.startsWith("date_") && !/^\d{4}-\d{2}-\d{2}$/.test(value)) continue;
+    next[key] = value;
+  }
+  return next;
+}
+
+function hasQueryFilters(query: Record<string, unknown>): boolean {
+  return QUERY_FILTER_KEYS.some((key) => readQueryString(query, key) !== "");
+}
+
+function cleanedQuery(query: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...query };
+  for (const key of QUERY_FILTER_KEYS) next[key] = undefined;
+  return next;
+}
+
 const route = useRoute();
 const router = useRouter();
 const view = ref<"active" | "trash">("active");
-const filters = reactive({
-  sn: String(route.query.sn || ""),
-  status: "",
-  mes_status: "",
-  product_model: "",
-  station: "",
-  date_from: "",
-  date_to: "",
-});
+const filters = reactive(filtersFromQuery(route.query));
 const page = ref(0);
 const total = ref(0);
 const items = ref<HubReport[]>([]);
@@ -57,18 +89,30 @@ const tally = computed(() => ({
 }));
 
 let sequence = 0;
-async function load(silent = false) {
+async function load(silent = false, allowRetry = true): Promise<void> {
   const ticket = ++sequence;
+  const offsetPage = page.value;
   if (!silent) loading.value = true;
   try {
     const result = await api<{ total: number; items: HubReport[]; trash_revision?: string }>(`/api/reports${buildQuery({
       include_revision: view.value === "trash" && !hubConsole.cloud && !hasFilters.value ? "true" : "",
-      ...filters, deleted: view.value === "trash" ? "true" : "", site: siteParam(), limit: LIMIT, offset: page.value * LIMIT,
+      ...filters, deleted: view.value === "trash" ? "true" : "", site: siteParam(), limit: LIMIT, offset: offsetPage * LIMIT,
     })}`);
     if (ticket !== sequence) return;
-    if (!result.items.length && page.value > 0) {
-      page.value = Math.max(0, Math.ceil(result.total / LIMIT) - 1);
-      return;
+    if (!result.items.length && result.total > 0) {
+      const target = Math.max(0, Math.ceil(result.total / LIMIT) - 1);
+      items.value = [];
+      total.value = result.total;
+      trashRevision.value = result.trash_revision || "";
+      if (target !== page.value) {
+        page.value = target;
+        schedule();
+        return;
+      }
+      if (allowRetry) {
+        await load(silent, false);
+        return;
+      }
     }
     items.value = result.items;
     trashRevision.value = result.trash_revision || "";
@@ -119,13 +163,31 @@ onBeforeUnmount(() => {
 
 void load();
 void loadOptions(true);
-// 从别的页面带着 SN 进来（看板点了 SN）：只看这个 SN 的报告，看完把地址栏清理掉
-if (route.query.sn) void router.replace({ query: { ...route.query, sn: undefined } });
+// 从别的页面带着筛选条件进来（看板 SN / 全部报告链接等）：套用后把已消费参数清出地址栏
+let cleaningQuery = false;
+async function cleanConsumedQuery() {
+  if (!hasQueryFilters(route.query)) return;
+  cleaningQuery = true;
+  try {
+    await router.replace({ query: cleanedQuery(route.query) as typeof route.query });
+  } finally {
+    cleaningQuery = false;
+  }
+}
+void cleanConsumedQuery();
+watch(() => route.query, (query) => {
+  if (route.path !== "/reports" || cleaningQuery || !hasQueryFilters(query as Record<string, unknown>)) return;
+  Object.assign(filters, filtersFromQuery(query as Record<string, unknown>));
+  void cleanConsumedQuery();
+});
 
-const modal = reactive({ open: false, no: "", site: "" });
+const modal = reactive<{ open: boolean; no: string; site: string; summary: Record<string, any> | null }>({
+  open: false, no: "", site: "", summary: null,
+});
 function open(item: HubReport) {
   modal.no = item.report_no;
   modal.site = item.site;
+  modal.summary = { ...item };
   modal.open = true;
 }
 
@@ -238,7 +300,7 @@ const siteName = (code: string) => (code ? hubConsole.sites.find((item) => item.
     </div>
 
     <HubReportModal
-      :open="modal.open" :report-no="modal.no" :site="modal.site" :is-admin="isAdmin" :can-repair="canRepair"
+      :open="modal.open" :report-no="modal.no" :site="modal.site" :is-admin="isAdmin" :can-repair="canRepair" :summary-item="modal.summary"
       @close="modal.open = false" @changed="load(true)"
     />
   </div>

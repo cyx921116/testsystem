@@ -5,7 +5,7 @@
  * 本地缓存与服务端乐观锁快照双重恢复，切页、刷新、重启后结果不会被静默清掉。
  */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { ApiError, api } from "../lib/api";
+import { ApiError, api, apiDownload } from "../lib/api";
 import { formatTime } from "../lib/format";
 import type { FirmwareItem, FlashJob, FlashRecordItem, FlasherInfo, SerialPortInfo } from "../lib/types";
 import { data, loadFlasherProfiles, loadFirmware, loadMasterData } from "../stores/data";
@@ -21,13 +21,13 @@ import type { BackendField } from "../lib/flashBackends";
 import {
   SingleFlightPoller,
   missingBoundJobIds,
+  retainActiveBindings,
   shouldClearSnOnJobOk,
 } from "../lib/flashBenchState";
 import {
   benchFreshJobIds,
   benchJobStatus,
   benchSubmittedSn,
-  clearAllBoundJobIds,
   createEmptyBenchRow,
   ensureFlashBenchLoaded,
   flashBench,
@@ -159,22 +159,42 @@ function recordSearchParams(): string {
 }
 
 const exportUrl = computed(() => `/api/flash-records/export.csv?${recordSearchParams()}`);
+let recordQuerySeq = 0;
 
 async function loadRecords() {
+  const ticket = ++recordQuerySeq;
   recordsLoading.value = true;
   try {
     const query = recordSearchParams();
     const result = await api<{ total: number; items: FlashRecordItem[] }>(
       `/api/flash-records?limit=100${query ? `&${query}` : ""}`,
     );
+    if (disposed || ticket !== recordQuerySeq) return;
     records.value = result.items;
     recordTotal.value = result.total;
     recordError.value = "";
   } catch (error) {
+    if (disposed || ticket !== recordQuerySeq) return;
     recordError.value = `烧录记录加载失败：${(error as Error).message}（服务没重启到新版本时没有这个接口）`;
     toast((error as Error).message, "error");
   } finally {
-    recordsLoading.value = false;
+    if (ticket === recordQuerySeq) recordsLoading.value = false;
+  }
+}
+
+async function exportRecords() {
+  try {
+    await apiDownload(exportUrl.value, "flash-records.csv");
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
+}
+
+async function downloadRecordLog(record: FlashRecordItem) {
+  try {
+    await apiDownload(`/api/flash-records/${record.id}/log`, `flash-record-${record.id}.log`);
+  } catch (error) {
+    toast((error as Error).message, "error");
   }
 }
 
@@ -281,15 +301,26 @@ const paramTesting = ref(false);
 const paramResult = reactive<{ kind: "" | "success" | "error"; text: string }>({ kind: "", text: "" });
 /** 本行的任务级烧录选项（与连接参数分开保存）：全默认时提交等价于不传 options。 */
 const paramOptions = reactive({ erase: true, verify: true, reset: true, timeout_ms: "" });
+let paramSessionSeq = 0;
 
 const paramRow = computed(() => (paramRowUid.value === null ? null : rows.find((row) => row.uid === paramRowUid.value) ?? null));
 const paramFields = computed<BackendField[]>(() => BACKEND_FIELDS[paramRow.value?.backend ?? ""] ?? []);
 const paramRowNumber = computed(() => Math.max(0, rows.findIndex((row) => row.uid === paramRowUid.value)) + 1);
 const paramHasAdvanced = computed(() => paramFields.value.some((field) => field.advanced));
 /** 打开某一行的“参数”弹窗：值从行内 config 取，主参数以行里当前选择为准。 */
+function closeRowParams() {
+  paramSessionSeq += 1;
+  paramRowUid.value = null;
+  paramTesting.value = false;
+  paramResult.kind = "";
+  paramResult.text = "";
+}
+
 function openRowParams(index: number) {
   const row = rows[index];
   if (!row) return;
+  paramSessionSeq += 1;
+  paramTesting.value = false;
   paramRowUid.value = row.uid;
   Object.keys(paramForm).forEach((key) => delete paramForm[key]);
   const source = { ...backendDefaults(row.backend), ...(row.config || {}) };
@@ -342,7 +373,7 @@ function saveRowParams() {
   }
   row.config = config;
   row.options = collectRowOptions();
-  paramRowUid.value = null;
+  closeRowParams();
   toast("本工位烧录参数已保存，提交时随任务下发", "success");
 }
 
@@ -363,6 +394,9 @@ function collectRowOptions(): Record<string, any> {
 async function testRowParams() {
   const row = paramRow.value;
   if (!row || paramTesting.value) return;
+  const uid = row.uid;
+  const session = paramSessionSeq;
+  const current = () => !disposed && paramSessionSeq === session && paramRowUid.value === uid;
   paramTesting.value = true;
   paramResult.kind = "";
   paramResult.text = "正在检查…";
@@ -371,13 +405,15 @@ async function testRowParams() {
       method: "POST",
       body: { backend: row.backend, config: { ...(row.config || {}), ...collectParamConfig() } },
     });
+    if (!current()) return;
     paramResult.kind = response.ok ? "success" : "error";
     paramResult.text = response.message;
   } catch (error) {
+    if (!current()) return;
     paramResult.kind = "error";
     paramResult.text = (error as Error).message;
   } finally {
-    paramTesting.value = false;
+    if (current()) paramTesting.value = false;
   }
 }
 
@@ -629,6 +665,8 @@ watch(recordQuery, saveRecordQuery, { deep: true });
 
 onUnmounted(() => {
   disposed = true;
+  recordQuerySeq += 1;
+  paramSessionSeq += 1;
   poller?.stop();
   poller = null;
   if (portTimer !== null) {
@@ -762,7 +800,7 @@ function removeRow(index: number) {
   flashBench.rowJobIds.splice(index, 1);
   delete infoOpen[row.uid];
   snRefs.splice(index, 1);
-  if (paramRowUid.value === row.uid) paramRowUid.value = null;
+  if (paramRowUid.value === row.uid) closeRowParams();
 }
 
 /** 校验单行并返回错误消息；通过返回空串。 */
@@ -852,9 +890,14 @@ async function clearHistory() {
   try {
     const result = await api<{ cleared: number; message: string }>("/api/flash-jobs", { method: "DELETE" });
     toast(result.message || `已清除 ${result.cleared} 条历史任务`, "success");
-    clearAllBoundJobIds();
-    void persistFlashBenchNow();
-    Object.keys(flashBench.boundJobs).forEach((key) => delete flashBench.boundJobs[key]);
+    const retained = retainActiveBindings(flashBench.rowJobIds, flashBench.boundJobs, activeJobs.value);
+    flashBench.rowJobIds.splice(0, flashBench.rowJobIds.length, ...retained.rowJobIds);
+    retained.removeJobIds.forEach((id) => {
+      delete flashBench.boundJobs[id];
+      benchFreshJobIds.delete(id);
+      benchSubmittedSn.delete(id);
+    });
+    await persistFlashBenchNow();
     await refresh();
   } catch (error) {
     toast((error as Error).message, "error");
@@ -1254,7 +1297,7 @@ function toolOutput(job: FlashJob): string {
       <div class="card-header">
         <div><span class="eyebrow">TRACEABILITY</span><h2>烧录记录</h2></div>
         <div class="records-actions">
-          <a class="btn btn-small btn-secondary" :href="exportUrl">导出 CSV</a>
+          <button class="btn btn-small btn-secondary" type="button" @click="exportRecords">导出 CSV</button>
           <button class="btn btn-small btn-ghost" type="button" :disabled="!records.length" @click="printRecords">打印</button>
           <button
             class="btn btn-small btn-ghost"
@@ -1304,7 +1347,7 @@ function toolOutput(job: FlashJob): string {
                 <span class="result-text" :title="record.message">{{ record.message }}</span>
               </td>
               <td>
-                <a v-if="record.has_log" class="btn btn-small btn-ghost" :href="`/api/flash-records/${record.id}/log`">下载日志</a>
+                <button v-if="record.has_log" type="button" class="btn btn-small btn-ghost" @click="downloadRecordLog(record)">下载日志</button>
                 <span v-else class="sn-secondary">—</span>
                 <button
                   class="btn btn-small btn-ghost history-delete"
@@ -1329,7 +1372,7 @@ function toolOutput(job: FlashJob): string {
       :title="paramRow ? `工位 ${paramRowNumber} · ${backendLabels[paramRow.backend] || paramRow.backend}` : ''"
       eyebrow="STATION PARAMETERS"
       width="720px"
-      @close="paramRowUid = null"
+      @close="closeRowParams"
     >
       <template v-if="paramRow">
         <p class="param-hint">
@@ -1366,7 +1409,7 @@ function toolOutput(job: FlashJob): string {
         <button class="btn btn-secondary" type="button" :disabled="paramTesting" @click="testRowParams">
           {{ paramTesting ? "检查中…" : "测试连接" }}
         </button>
-        <button class="btn btn-ghost" type="button" @click="paramRowUid = null">取消</button>
+        <button class="btn btn-ghost" type="button" @click="closeRowParams">取消</button>
         <button class="btn btn-primary" type="button" @click="saveRowParams">保存参数</button>
       </template>
     </AppModal>

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -46,8 +47,19 @@ def _is_num(value: Any) -> bool:
     if isinstance(value, bool):
         return False
     if isinstance(value, (int, float)):
-        return True
-    return isinstance(value, str) and bool(_NUM_TEXT.match(value.strip()))
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+    if isinstance(value, str):
+        text = value.strip()
+        if not _NUM_TEXT.match(text):
+            return False
+        try:
+            return math.isfinite(float(text))
+        except (ValueError, OverflowError):
+            return False
+    return False
 
 
 def _fmt_num(value: Any) -> str:
@@ -243,9 +255,10 @@ def summarize_assertions(assertions: Any) -> list[str]:
 
     lines = []
     for g in groups.values():
-        if g["nums"] and g["all_num"]:
+        if g["nums"]:
             lo, hi = min(g["nums"]), max(g["nums"])
-            actual_txt = _short(int(lo) if lo.is_integer() else lo) if lo == hi else f"{_short(round(lo, 6))} ~ {_short(round(hi, 6))}"
+            num_txt = _fmt_num(lo) if lo == hi else f"{_fmt_num(round(lo, 6))} ~ {_fmt_num(round(hi, 6))}"
+            actual_txt = num_txt if g["all_num"] else f"{num_txt}（另含非数值：{' / '.join(g['vals']) or '—'}）"
         else:
             actual_txt = " / ".join(g["vals"]) or "—"
         if g["n"] == 1:

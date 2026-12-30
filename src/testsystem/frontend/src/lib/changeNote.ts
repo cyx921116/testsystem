@@ -1,27 +1,33 @@
-import { createApp } from "vue";
+import { createApp, type App } from "vue";
 import ChangeNoteDialog from "../components/ChangeNoteDialog.vue";
+import { ChangeNoteQueue } from "./changeNoteQueue";
 
-let active = false;
-
-/** 只允许一次提交占用对话框，说明不跨操作保留。返回可直接放进请求头的 UTF-8 编码。 */
-export function askChangeNote(title: string, target = ""): Promise<string> {
-  if (active) return Promise.reject(new Error("请先完成当前变更登记"));
-  active = true;
-  return new Promise((resolve, reject) => {
-    const root = document.createElement("div");
+const queue = new ChangeNoteQueue((title, target, onFinish) => {
+  const root = document.createElement("div");
+  let app: App<Element> | null = null;
+  let appended = false;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try { app?.unmount(); } catch { /* 卸载异常也继续移除 DOM */ }
+    try { if (appended || root.parentNode) root.remove(); } catch { /* ignore */ }
+  };
+  try {
     document.body.appendChild(root);
-    const app = createApp(ChangeNoteDialog, {
-      title, target,
-      onFinish(note: string | null) {
-        app.unmount();
-        root.remove();
-        active = false;
-        if (note === null) reject(new Error("已取消操作，未提交变更"));
-        else resolve(encodeURIComponent(note));
-      },
-    });
+    appended = true;
+    app = createApp(ChangeNoteDialog, { title, target, onFinish });
     app.mount(root);
-  });
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return { close };
+});
+
+/** 变更说明按 FIFO 排队弹窗，不会与并发写入互相拒绝。返回可直接放进请求头的 UTF-8 百分号编码。 */
+export function askChangeNote(title: string, target = ""): Promise<string> {
+  return queue.ask(title, target);
 }
 
 export function changeAction(method: string, url: string) {

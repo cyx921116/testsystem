@@ -411,7 +411,7 @@ const latest = computed(() => (d.value?.latest ?? []).slice(0, 30));
     <!-- 最近结果 -->
     <div class="grid">
       <Panel class="span-12" eyebrow="LATEST RESULTS" title="最近测试结果" :loading="loading" :error="error" :keep-content="!!data" :busy="busy" @retry="refresh" :pad="false">
-        <template #tools><RouterLink class="text-button" :to="{ path: '/reports', query: { product: product || undefined, station: station || undefined } }">全部报告</RouterLink></template>
+        <template #tools><RouterLink class="text-button" :to="{ path: '/reports', query: { product_model: product || undefined, station: station || undefined } }">全部报告</RouterLink></template>
         <template v-if="d">
           <div v-if="latest.length" class="table-wrap">
             <table class="data-table">

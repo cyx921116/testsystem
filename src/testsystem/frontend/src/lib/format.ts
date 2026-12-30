@@ -95,16 +95,25 @@ export function downloadText(filename: string, text: string) {
   downloadBlob(filename, blob);
 }
 
-/** 下载二进制内容为文件（Excel 导出等）。 */
+/** 下载二进制内容为文件（Excel 导出等）：延迟回收临时 URL，避免浏览器还没开始下载就失效。 */
 export function downloadBlob(filename: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
+  link.href = url;
   link.download = filename;
-  link.click();
-  URL.revokeObjectURL(link.href);
+  link.style.display = "none";
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
 }
 
-/** 导出文件名用时间戳（carvera-comm-2026-01-01_12-00-00.log）。 */
+/** 导出文件名用本地时区时间戳（carvera-comm-2026-01-01-12-00-00.log，避免 UTC 与本地跨日错位）。 */
 export function fileTimestamp(): string {
-  return new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-");
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
 }

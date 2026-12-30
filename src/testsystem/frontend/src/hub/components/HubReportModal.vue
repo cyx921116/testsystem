@@ -6,7 +6,7 @@
  */
 import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { api } from "../../lib/api";
+import { api, apiDownload } from "../../lib/api";
 import { formatDuration, formatTime, mesStatusText } from "../../lib/format";
 import { buildReportPrintBlocks, formatItemExpected, formatReportActual, formatReportExpected, isNumericValue, type ReportPrintBlock } from "../../lib/reportItemView";
 import { confirmDialog } from "../../stores/confirm";
@@ -29,6 +29,8 @@ const props = defineProps<{
   isAdmin: boolean;
   /** 能登记维修（有报告与维修功能，且在厂内主服务端上） */
   canRepair: boolean;
+  /** 列表行摘要：详情 410 文件缺失或加载失败时兜底展示 SN / 型号 / 工站 / 结果等信息 */
+  summaryItem?: Record<string, any> | null;
 }>();
 const emit = defineEmits<{ close: []; changed: [] }>();
 
@@ -51,8 +53,16 @@ function printableList(item: ReportItemRow): Array<{ label?: unknown; value?: un
   return (item.prints || []).filter((p): p is { label?: unknown; value?: unknown } => !!p && typeof p === "object");
 }
 
+const itemChartMap = computed(() => {
+  const map = new Map<ReportItemRow, ResolvedItemChart[]>();
+  for (const item of report.value?.items || []) {
+    map.set(item, extractItemCharts({ prints: printableList(item) }));
+  }
+  return map;
+});
+
 function itemCharts(item: ReportItemRow): ResolvedItemChart[] {
-  return extractItemCharts({ prints: printableList(item) });
+  return itemChartMap.value.get(item) ?? [];
 }
 
 function mainChartOf(item: ReportItemRow): ResolvedItemChart | null {
@@ -121,38 +131,80 @@ const extraImages = computed(() => {
   return detail.images.filter((img) => !img.item_id || !ids.has(img.item_id));
 });
 
+let sequence = 0;
+
 async function load() {
-  if (!props.reportNo) return;
+  const ticket = ++sequence;
+  const reportNo = props.reportNo;
+  const site = props.site;
+  if (!props.open || !reportNo) {
+    loading.value = false;
+    return;
+  }
+  const current = () => ticket === sequence && props.open && props.reportNo === reportNo && props.site === site;
   loading.value = true;
   error.value = "";
   missing.value = false;
   report.value = null;
   try {
-    report.value = await api<HubReportDetail>(`/api/reports/${encodeURIComponent(props.reportNo)}${buildQuery({ site: props.site })}`);
+    const detail = await api<HubReportDetail>(`/api/reports/${encodeURIComponent(reportNo)}${buildQuery({ site })}`);
+    if (!current()) return;
+    report.value = detail;
   } catch (failure) {
+    if (!current()) return;
     if ((failure as { status?: number }).status === 410) missing.value = true;
     error.value = (failure as Error).message;
   } finally {
-    loading.value = false;
+    if (current()) loading.value = false;
   }
 }
-watch(() => [props.open, props.reportNo], () => { if (props.open) void load(); }, { immediate: true });
+watch(() => [props.open, props.reportNo, props.site] as const, ([isOpen]) => {
+  sequence += 1;
+  if (isOpen) void load();
+  else {
+    loading.value = false;
+    report.value = null;
+    error.value = "";
+    missing.value = false;
+  }
+}, { immediate: true });
 
-const summary = computed(() => {
+const summarySn = computed(() => report.value?.sn || String(props.summaryItem?.sn ?? ""));
+const summaryReportNo = computed(() => report.value?.report_no || String(props.summaryItem?.report_no || props.reportNo || ""));
+const summaryStatus = computed(() => String(report.value?.status || props.summaryItem?.status || ""));
+const summaryDeletedAt = computed(() => report.value?.deleted_at || props.summaryItem?.deleted_at || null);
+const summaryDeletedBy = computed(() => report.value?.deleted_by || props.summaryItem?.deleted_by || "");
+
+const summary = computed((): string[][] => {
   const value = report.value;
-  if (!value) return [];
-  return [
-    ["产品型号", value.product_model || "—"],
-    ["工站", value.station_code || "—"],
-    ["上传终端", value.device_id || "未记录"],
-    ["流程标识", value.flow_uid || "未记录"],
-    ["流程", `${value.script_name || "—"}${value.script_version ? ` v${value.script_version}` : ""}`],
-    ["操作员", value.operator || "—"],
-    ["开始", formatTime(value.started_at)],
-    ["完成", formatTime(value.finished_at)],
-    ["耗时", formatDuration(value.duration_ms)],
-    ["MES", `${mesStatusText(value.mes_status)}（${value.mes_attempts} 次）`],
+  if (value) {
+    return [
+      ["产品型号", value.product_model || "—"],
+      ["工站", value.station_code || "—"],
+      ["上传终端", value.device_id || "未记录"],
+      ["流程标识", value.flow_uid || "未记录"],
+      ["流程", `${value.script_name || "—"}${value.script_version ? ` v${value.script_version}` : ""}`],
+      ["操作员", value.operator || "—"],
+      ["开始", formatTime(value.started_at)],
+      ["完成", formatTime(value.finished_at)],
+      ["耗时", formatDuration(value.duration_ms)],
+      ["MES", `${mesStatusText(value.mes_status)}（${value.mes_attempts} 次）`],
+    ];
+  }
+  const item = props.summaryItem;
+  if (!item) return [];
+  const rows: string[][] = [
+    ["产品型号", String(item.product_model || "—")],
+    ["工站", String(item.station_code || item.station || "—")],
   ];
+  if (item.device_id) rows.push(["上传终端", String(item.device_id)]);
+  if (item.flow_uid) rows.push(["流程标识", String(item.flow_uid)]);
+  if (item.script_name) rows.push(["流程", `${item.script_name}${item.script_version ? ` v${item.script_version}` : ""}`]);
+  if (item.operator) rows.push(["操作员", String(item.operator)]);
+  rows.push(["开始", formatTime(item.started_at)], ["完成", formatTime(item.finished_at || item.created_at)]);
+  if (item.duration_ms !== undefined && item.duration_ms !== null) rows.push(["耗时", formatDuration(item.duration_ms)]);
+  if (item.mes_status) rows.push(["MES", `${mesStatusText(String(item.mes_status))}${item.mes_attempts !== undefined ? `（${item.mes_attempts} 次）` : ""}`]);
+  return rows;
 });
 
 async function run(name: string, action: () => Promise<unknown>, message: string) {
@@ -170,38 +222,53 @@ async function run(name: string, action: () => Promise<unknown>, message: string
 }
 
 async function remove() {
-  if (!report.value) return;
+  const reportNo = props.reportNo || report.value?.report_no;
+  if (!reportNo) return;
   const ok = await confirmDialog({
     title: "删除报告",
-    message: `确定删除报告 ${report.value.report_no} 吗？\n会进回收站，可随时恢复；删除后不再计入复测次数与看板统计。`,
+    message: `确定删除报告 ${reportNo} 吗？\n会进回收站，可随时恢复；删除后不再计入复测次数与看板统计。`,
     confirmLabel: "移入回收站",
     danger: true,
   });
   if (!ok) return;
-  await run("delete", () => api(`/api/reports/${encodeURIComponent(report.value!.report_no)}${buildQuery({ site: props.site })}`, { method: "DELETE" }), "报告已移入回收站");
+  await run("delete", () => api(`/api/reports/${encodeURIComponent(reportNo)}${buildQuery({ site: props.site })}`, { method: "DELETE" }), "报告已移入回收站");
 }
 
 async function restore() {
-  if (!report.value) return;
-  await run("restore", () => api(`/api/reports/${encodeURIComponent(report.value!.report_no)}/restore${buildQuery({ site: props.site })}`, { method: "POST" }), "报告已恢复");
+  const reportNo = props.reportNo || report.value?.report_no;
+  if (!reportNo) return;
+  await run("restore", () => api(`/api/reports/${encodeURIComponent(reportNo)}/restore${buildQuery({ site: props.site })}`, { method: "POST" }), "报告已恢复");
 }
 
 async function purge() {
-  if (!report.value) return;
+  const reportNo = props.reportNo || report.value?.report_no;
+  if (!reportNo) return;
   const ok = await confirmDialog({
     title: "彻底删除报告",
-    message: `确定彻底删除报告 ${report.value.report_no} 吗？\n连同报告文件一起删除，不可恢复。谁删的哪份会留在操作日志里。`,
+    message: `确定彻底删除报告 ${reportNo} 吗？\n连同报告文件一起删除，不可恢复。谁删的哪份会留在操作日志里。`,
     confirmLabel: "彻底删除",
     danger: true,
   });
   if (!ok) return;
-  await run("purge", () => api(`/api/reports/${encodeURIComponent(report.value!.report_no)}/purge${buildQuery({ site: props.site })}`, { method: "DELETE" }), "报告已彻底删除");
+  await run("purge", () => api(`/api/reports/${encodeURIComponent(reportNo)}/purge${buildQuery({ site: props.site })}`, { method: "DELETE" }), "报告已彻底删除");
 }
 
-function download() {
-  if (!report.value) return;
-  // 同源地址带会话 Cookie：新开标签页触发浏览器的下载（服务端给的是附件响应）
-  window.open(`/api/reports/${encodeURIComponent(report.value.report_no)}/download${buildQuery({ site: props.site })}`, "_blank");
+async function download() {
+  const detail = report.value;
+  if (!detail) return;
+  try {
+    await apiDownload(`/api/reports/${encodeURIComponent(detail.report_no)}/download${buildQuery({ site: props.site })}`, `${detail.report_no}.json`);
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  }
+}
+
+async function downloadAttachment(filename: string, name?: string) {
+  try {
+    await apiDownload(attachmentUrl(filename), name || filename);
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  }
 }
 
 function repair() {
@@ -218,25 +285,25 @@ function repair() {
     <div v-else-if="missing" class="notice warning">
       报告文件已经不在服务器上（记录还在，文件可能在清理磁盘或迁移时丢失）。下面是列表里保存的信息，无法查看测试项明细。
     </div>
-    <template v-if="report">
-      <div v-if="report.deleted_at" class="notice warning trash-notice">
-        <span>这份报告在回收站里（{{ report.deleted_by || "—" }} 于 {{ formatTime(report.deleted_at) }} 删除），不再计入复测次数与看板统计。</span>
+    <template v-if="report || summaryItem">
+      <div v-if="summaryDeletedAt" class="notice warning trash-notice">
+        <span>这份报告在回收站里（{{ summaryDeletedBy || "—" }} 于 {{ formatTime(summaryDeletedAt) }} 删除），不再计入复测次数与看板统计。</span>
       </div>
       <div class="report-head">
         <div>
-          <span class="eyebrow">{{ report.report_no }}</span>
-          <div class="report-sn">SN <b class="mono">{{ report.sn }}</b></div>
+          <span class="eyebrow">{{ summaryReportNo }}</span>
+          <div class="report-sn">SN <b class="mono">{{ summarySn || "—" }}</b></div>
         </div>
-        <div v-if="!missing" class="report-verdict">
-          <StatusBadge :status="report.status" />
-          <strong :class="report.status === 'PASS' ? 'pass' : 'fail'">{{ report.status === "PASS" ? "合格" : "不合格" }}</strong>
+        <div v-if="summaryStatus" class="report-verdict">
+          <StatusBadge :status="summaryStatus" />
+          <strong :class="summaryStatus === 'PASS' ? 'pass' : 'fail'">{{ summaryStatus === "PASS" ? "合格" : "不合格" }}</strong>
         </div>
       </div>
       <div class="report-summary">
         <div v-for="[label, value] in summary" :key="label"><span>{{ label }}</span><strong>{{ value }}</strong></div>
       </div>
 
-      <template v-if="!missing">
+      <template v-if="report && !missing">
         <p class="report-line">
           共 {{ report.summary.total ?? report.items.length }} 项参与判定：{{ report.summary.passed }} 项通过，{{ report.summary.failed }} 项失败<template v-if="report.summary.skipped">；另有 {{ report.summary.skipped }} 项已屏蔽（不参与判定）</template>
         </p>
@@ -253,7 +320,7 @@ function repair() {
                   <ReportItemDetails :item="item" />
                   <div v-if="itemCharts(item).length" class="item-chart-links">
                     <button type="button" class="btn btn-small btn-secondary" @click="openItemCharts(item)">误差曲线弹窗</button>
-                    <a v-if="attachmentForItem(item)" class="text-button" :href="attachmentUrl(attachmentForItem(item)?.filename || '')" :download="attachmentForItem(item)?.name">下载 Excel</a>
+                    <button v-if="attachmentForItem(item)" type="button" class="text-button" @click="downloadAttachment(attachmentForItem(item)!.filename, attachmentForItem(item)?.name)">下载 Excel</button>
                   </div>
                   <div v-if="itemImages(item).length" class="item-images">
                     <a
@@ -292,7 +359,7 @@ function repair() {
               </div>
               <div class="comp-card-ops">
                 <button type="button" class="btn btn-small btn-secondary" @click="openItemCharts(sec.item)">弹窗看大图（残差 / 纹波）</button>
-                <a v-if="attachmentForItem(sec.item)" class="btn btn-small btn-primary" :href="attachmentUrl(attachmentForItem(sec.item)?.filename || '')" :download="attachmentForItem(sec.item)?.name">下载 Excel</a>
+                <button v-if="attachmentForItem(sec.item)" type="button" class="btn btn-small btn-primary" @click="downloadAttachment(attachmentForItem(sec.item)!.filename, attachmentForItem(sec.item)?.name)">下载 Excel</button>
                 <button type="button" class="btn btn-small btn-ghost" @click="goSnHistory">该 SN 历次报告</button>
               </div>
             </div>
@@ -316,7 +383,7 @@ function repair() {
           <div class="att-list">
             <div v-for="att in allAttachments" :key="att.filename" class="att-item">
               <span class="att-name">📄 {{ att.name }} <small>（{{ fmtSize(att.bytes) }}）</small></span>
-              <a class="btn btn-small btn-secondary" :href="attachmentUrl(att.filename)" :download="att.name">下载 .xlsx</a>
+              <button type="button" class="btn btn-small btn-secondary" @click="downloadAttachment(att.filename, att.name)">下载 .xlsx</button>
             </div>
           </div>
         </template>
@@ -385,19 +452,19 @@ function repair() {
       </template>
     </template>
 
-    <template v-if="report" #footer>
-      <div class="left">
-        <button v-if="isAdmin && !hubConsole.cloud && !report.deleted_at" class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="remove">移入回收站</button>
-        <template v-if="isAdmin && !hubConsole.cloud && report.deleted_at">
+    <template #footer>
+      <div v-if="report || summaryItem" class="left">
+        <button v-if="isAdmin && !hubConsole.cloud && !summaryDeletedAt" class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="remove">移入回收站</button>
+        <template v-if="isAdmin && !hubConsole.cloud && summaryDeletedAt">
           <button class="btn btn-secondary" type="button" :disabled="!!busy" @click="restore">恢复报告</button>
           <button class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="purge">彻底删除</button>
         </template>
       </div>
-      <button class="btn btn-ghost" type="button" @click="router.push({ path: '/trace', query: { sn: report.sn, site: site || undefined } }); emit('close')">追溯 SN</button>
-      <a v-if="allAttachments.length && !missing" class="btn btn-secondary" :href="attachmentUrl(allAttachments[0].filename)" :download="allAttachments[0].name" :title="allAttachments[0].name">下载 Excel</a>
-      <button class="btn btn-secondary" type="button" @click="download">下载 JSON</button>
-      <button v-if="canRepair && report.status === 'FAIL' && !report.deleted_at" class="btn btn-primary" type="button" @click="repair">登记维修</button>
-      <button class="btn" :class="canRepair && report.status === 'FAIL' ? 'btn-ghost' : 'btn-primary'" type="button" @click="emit('close')">关闭</button>
+      <button v-if="summarySn" class="btn btn-ghost" type="button" @click="router.push({ path: '/trace', query: { sn: summarySn, site: site || undefined } }); emit('close')">追溯 SN</button>
+      <button v-if="report && allAttachments.length && !missing" class="btn btn-secondary" type="button" :title="allAttachments[0].name" @click="downloadAttachment(allAttachments[0].filename, allAttachments[0].name)">下载 Excel</button>
+      <button v-if="report && !missing" class="btn btn-secondary" type="button" @click="download">下载 JSON</button>
+      <button v-if="report && canRepair && report.status === 'FAIL' && !report.deleted_at" class="btn btn-primary" type="button" @click="repair">登记维修</button>
+      <button class="btn" :class="report && canRepair && report.status === 'FAIL' ? 'btn-ghost' : 'btn-primary'" type="button" @click="emit('close')">关闭</button>
     </template>
   </AppModal>
   <ItemChartModal

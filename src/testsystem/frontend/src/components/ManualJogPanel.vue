@@ -11,6 +11,7 @@ const props = defineProps<{ run: TestRun; interaction: RunInteraction }>();
 const emit = defineEmits<{ "update:busy": [value: boolean] }>();
 
 interface StatusSnap {
+  busy_cached?: boolean;
   state?: string;
   mpos?: number[];
   wpos?: number[];
@@ -26,6 +27,7 @@ const STEP_CHOICES = [10, 1, 0.1, 0.05];
 
 const status = ref<StatusSnap | null>(null);
 const busy = ref(false);
+const holdBusy = ref(false);
 const statusInflight = ref(false);
 const jogError = ref("");
 const actionTip = ref("");
@@ -46,17 +48,23 @@ const axes = computed(() => {
 });
 
 let timer: ReturnType<typeof setInterval> | null = null;
+let statusSeq = 0;
+let commandStatusSeq = 0;
+let disposed = false;
 
 async function pollStatus() {
-  if (busy.value || statusInflight.value || document.hidden || !props.run) return;
+  if (statusInflight.value || document.hidden || !props.run || disposed) return;
+  const ticket = ++statusSeq;
   statusInflight.value = true;
   try {
     const res = await api<{ ok: boolean; status?: StatusSnap }>(`/api/test-runs/${props.run.id}/jog`, {
       method: "POST",
       body: { interaction_id: props.interaction.id, command: "status", params: {} },
     });
-    if (res.status) status.value = res.status;
+    if (disposed || ticket < commandStatusSeq || !res.status) return;
+    if (!busy.value || res.status.busy_cached) status.value = res.status;
   } catch (err) {
+    if (disposed || ticket < commandStatusSeq) return;
     if (err instanceof ApiError && (err.status === 409 || err.status === 422)) {
       // 弹窗已被处理或关闭时静默
     } else {
@@ -68,25 +76,32 @@ async function pollStatus() {
 }
 
 async function sendCmd(command: "move" | "unlock" | "home" | "reset_mcu" | "resume" | "hold" | "grating_clear", params: Record<string, unknown> = {}) {
-  if (busy.value || !props.run) return;
+  const isHold = command === "hold";
+  if ((isHold ? holdBusy.value : busy.value) || !props.run) return;
   jogError.value = "";
   actionTip.value = "";
-  busy.value = true;
+  if (isHold) holdBusy.value = true;
+  else busy.value = true;
   try {
     const res = await api<{ ok: boolean; status?: StatusSnap }>(`/api/test-runs/${props.run.id}/jog`, {
       method: "POST",
       body: { interaction_id: props.interaction.id, command, params },
     });
-    if (res.status) status.value = res.status;
+    commandStatusSeq = ++statusSeq;
+    if (!disposed && res.status) status.value = res.status;
+    if (disposed) return;
     if (command === "grating_clear") actionTip.value = `光栅 ${gratingAxis.value} 通道已手动清零并通过回读校验`;
     if (command === "reset_mcu") actionTip.value = "MCU 已重启并回到 Idle，重启后请点【回零】找回原点，调好后再点右下角绿色按钮";
     if (command === "home") actionTip.value = "回零已完成，请继续把起点调到要求位置后点右下角绿色按钮";
     if (command === "unlock") actionTip.value = "已发送 $X 解锁，请确认上方设备状态已恢复 Idle 后再点动";
   } catch (err) {
-    jogError.value = (err as Error).message;
-    await pollStatus();
+    if (!disposed) jogError.value = (err as Error).message;
   } finally {
-    busy.value = false;
+    if (isHold) holdBusy.value = false;
+    else {
+      busy.value = false;
+      void pollStatus();
+    }
   }
 }
 
@@ -155,6 +170,8 @@ onMounted(() => {
   timer = setInterval(() => void pollStatus(), 1000);
 });
 onUnmounted(() => {
+  disposed = true;
+  statusSeq += 1;
   if (timer) clearInterval(timer);
 });
 </script>
@@ -179,7 +196,7 @@ onUnmounted(() => {
     <div class="mj-status-bar">
       <span class="mj-st-badge" :class="stateClass">{{ stateText }}</span>
       <span v-if="busy" class="mj-busy-note">正在执行指令，请稍候…</span>
-      <button type="button" class="mj-mini-btn" :disabled="busy || statusInflight" @click="pollStatus">刷新坐标</button>
+      <button type="button" class="mj-mini-btn" :disabled="statusInflight" @click="pollStatus">刷新坐标</button>
     </div>
 
     <!-- ① 正常操作区 -->
@@ -293,7 +310,7 @@ onUnmounted(() => {
         </button>
       </div>
       <div class="mj-hold-row">
-        <button type="button" class="mj-hold-btn" :disabled="busy" title="进给保持（暂停当前运动）" @click="sendCmd('hold')">暂停运动（Hold）</button>
+        <button type="button" class="mj-hold-btn" :disabled="holdBusy" title="进给保持（暂停当前运动，运动中也可下发）" @click="sendCmd('hold')">暂停运动（Hold）</button>
         <button type="button" class="mj-hold-btn" :disabled="busy" title="解除暂停恢复运动" @click="sendCmd('resume')">恢复运动（Resume）</button>
       </div>
     </section>

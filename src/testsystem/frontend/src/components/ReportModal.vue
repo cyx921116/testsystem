@@ -4,13 +4,13 @@
  * 管理员可在这里删除报告（进回收站）或恢复回收站里的报告；改动通过 changed 事件通知列表刷新。
  */
 import { computed, ref, watch } from "vue";
-import { api } from "../lib/api";
+import { api, apiDownload } from "../lib/api";
 import { formatDuration, formatTime, mesStatusText } from "../lib/format";
 import { formatItemExpected, formatReportActual } from "../lib/reportItemView";
 import type { ReportDetail, RunItem } from "../lib/types";
 import { confirmDialog } from "../stores/confirm";
 import { closeReport, modals } from "../stores/modals";
-import { session } from "../stores/session";
+import { hasFeature, session } from "../stores/session";
 import { toast } from "../stores/toast";
 import AppModal from "./AppModal.vue";
 import StatusBadge from "./StatusBadge.vue";
@@ -28,7 +28,10 @@ const emit = defineEmits<{ changed: [] }>();
 
 const isAdmin = computed(() => session.user?.role === "admin");
 const canUpload = computed(() =>
-  isAdmin.value && !!report.value && !report.value.deleted_at && report.value.mes_status !== "SUCCESS");
+  hasFeature("mes") && !!report.value && !report.value.deleted_at
+  && report.value.mes_status !== "SUCCESS" && report.value.mes_status !== "UPLOADING");
+const showUploading = computed(() =>
+  hasFeature("mes") && !!report.value && !report.value.deleted_at && report.value.mes_status === "UPLOADING");
 
 // 请求序号：弹窗快速切换报告时，迟到的旧响应不得覆盖当前报告
 let loadSeq = 0;
@@ -43,22 +46,31 @@ async function fetchReport(id: string): Promise<[ReportDetail, unknown[]]> {
 
 watch(() => modals.reportId, async (id) => {
   const seq = ++loadSeq;
-  if (!id) { report.value = null; logs.value = []; return; }
+  busy.value = "";
+  if (!id) { report.value = null; logs.value = []; loading.value = false; loadError.value = ""; return; }
   loading.value = true;
   loadError.value = "";
   report.value = null;
   try {
     const [detail, uploadLogs] = await fetchReport(id);
-    if (seq !== loadSeq) return;
+    if (seq !== loadSeq || modals.reportId !== id) return;
     report.value = detail;
     logs.value = uploadLogs;
   } catch (error) {
-    if (seq !== loadSeq) return;
+    if (seq !== loadSeq || modals.reportId !== id) return;
     loadError.value = (error as Error).message;
   } finally {
-    if (seq === loadSeq) loading.value = false;
+    if (seq === loadSeq && modals.reportId === id) loading.value = false;
   }
 });
+
+async function refreshAfterMutation(id: string): Promise<void> {
+  const seq = ++loadSeq;
+  const [detail, uploadLogs] = await fetchReport(id);
+  if (seq !== loadSeq || modals.reportId !== id) return;
+  report.value = detail;
+  logs.value = uploadLogs;
+}
 
 function summaryFields(r: ReportDetail): [string, string][] {
   return [
@@ -74,8 +86,16 @@ function summaryFields(r: ReportDetail): [string, string][] {
 }
 
 const chartModalState = ref<{ title: string; charts: ResolvedItemChart[] } | null>(null);
+const itemChartMap = computed(() => {
+  const map = new Map<RunItem, ResolvedItemChart[]>();
+  for (const item of report.value?.items || []) map.set(item, extractItemCharts(item));
+  return map;
+});
+function chartsOf(item: RunItem): ResolvedItemChart[] {
+  return itemChartMap.value.get(item) ?? [];
+}
 function openItemCharts(item: RunItem) {
-  chartModalState.value = { title: `${item.name}${report.value?.sn ? ` · SN ${report.value.sn}` : ""}`, charts: extractItemCharts(item) };
+  chartModalState.value = { title: `${item.name}${report.value?.sn ? ` · SN ${report.value.sn}` : ""}`, charts: chartsOf(item) };
 }
 
 /** 上传/重试上传报告到 MES，成功后刷新并通知列表。 */
@@ -85,15 +105,15 @@ async function upload() {
   busy.value = "upload";
   try {
     await api(`/api/reports/${id}/upload`, { method: "POST" });
-    // 弹窗已经切到别的报告时结果不再写回：迟到的响应不能把 A 的内容盖到 B 上
-    if (modals.reportId !== id) { emit("changed"); return; }
-    toast("报告已成功上传 MES", "success");
-    [report.value, logs.value] = await fetchReport(id);
     emit("changed");
+    // 弹窗已经切到别的报告时结果不再写回：迟到的响应不能把 A 的内容盖到 B 上
+    if (modals.reportId !== id) return;
+    toast("报告已成功上传 MES", "success");
+    await refreshAfterMutation(id);
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
-    busy.value = "";
+    if (modals.reportId === id) busy.value = "";
   }
 }
 
@@ -108,17 +128,17 @@ async function deleteReport() {
     confirmLabel: "移入回收站",
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || modals.reportId !== current.id) return;
   busy.value = "delete";
   try {
     toast((await api<{ message: string }>(`/api/reports/${current.id}`, { method: "DELETE" })).message, "success");
     emit("changed");
-    if (modals.reportId !== current.id) return; // 弹窗已切到别的报告：这次结果不再写回
-    [report.value, logs.value] = await fetchReport(current.id);
+    if (modals.reportId !== current.id) return;
+    await refreshAfterMutation(current.id);
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
-    busy.value = "";
+    if (modals.reportId === current.id) busy.value = "";
   }
 }
 
@@ -129,17 +149,23 @@ async function restoreReport() {
   try {
     toast((await api<{ message: string }>(`/api/reports/${current.id}/restore`, { method: "POST" })).message, "success");
     emit("changed");
-    if (modals.reportId !== current.id) return; // 弹窗已切到别的报告：这次结果不再写回
-    [report.value, logs.value] = await fetchReport(current.id);
+    if (modals.reportId !== current.id) return;
+    await refreshAfterMutation(current.id);
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
-    busy.value = "";
+    if (modals.reportId === current.id) busy.value = "";
   }
 }
 
-function download() {
-  if (report.value) window.location.href = `/api/reports/${report.value.id}/download`;
+async function download() {
+  const current = report.value;
+  if (!current) return;
+  try {
+    await apiDownload(`/api/reports/${current.id}/download`, `${current.report_no || current.id}.json`);
+  } catch (error) {
+    toast((error as Error).message, "error");
+  }
 }
 
 function printReport() {
@@ -191,7 +217,7 @@ function printReport() {
               <td>
                 <span class="sn-primary">{{ item.name }}</span>
                 <button
-                  v-if="extractItemCharts(item).length"
+                  v-if="chartsOf(item).length"
                   type="button"
                   class="lead-chart-btn"
                   title="查看测试项变量曲线折线图"
@@ -276,16 +302,16 @@ function printReport() {
     <template v-if="report && !loading && !loadError" #footer>
       <!-- 危险操作放最左、与其它按钮拉开距离；主操作（上传/关闭）在最右 -->
       <div class="left">
-        <button v-if="isAdmin && !report.deleted_at" class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="deleteReport">
+        <button v-if="isAdmin && !report.deleted_at" class="btn btn-danger-ghost" type="button" :disabled="!!busy || report.mes_status === 'UPLOADING'" @click="deleteReport">
           {{ busy === "delete" ? "删除中…" : "删除报告" }}
         </button>
       </div>
       <button class="btn btn-ghost" type="button" @click="printReport">打印报告</button>
       <button class="btn btn-secondary" type="button" @click="download">下载 JSON</button>
-      <button v-if="canUpload" class="btn btn-primary" type="button" :disabled="!!busy" @click="upload">
-        {{ busy === "upload" ? "上传中…" : report.mes_status === "FAILED" ? "重试上传" : "上传 MES" }}
+      <button v-if="canUpload || showUploading" class="btn btn-primary" type="button" :disabled="!!busy || showUploading" @click="upload">
+        {{ busy === "upload" || showUploading ? "上传中…" : report.mes_status === "FAILED" ? "重试上传" : "上传 MES" }}
       </button>
-      <button class="btn" :class="canUpload ? 'btn-ghost' : 'btn-primary'" type="button" @click="closeReport">关闭</button>
+      <button class="btn" :class="canUpload || showUploading ? 'btn-ghost' : 'btn-primary'" type="button" @click="closeReport">关闭</button>
     </template>
   </AppModal>
   <ItemChartModal

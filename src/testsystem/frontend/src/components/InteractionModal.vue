@@ -139,7 +139,7 @@ async function submit(
   answer?: number,
 ) {
   const current = interaction.value;
-  if (!current || submitting.value) return;
+  if (!current || submitting.value || (action === "manual_jog" && jogBusy.value)) return;
   let value: number | string | undefined;
   if (action === "input" && answer !== undefined) {
     value = answer;
@@ -266,9 +266,9 @@ async function submit(
     <template #footer>
       <template v-if="isManualJog">
         <div class="mj-fj-left">
-          <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting || jogBusy" @click="submit('abort')">终止测试</button>
+          <button class="btn btn-ghost interaction-abort" type="button" :disabled="submitting" @click="submit('abort')">终止测试</button>
         </div>
-        <span class="note mj-fj-hint">{{ jogBusy ? "机器正在执行点动/指令，请稍候…" : "起点已调好后点右侧按钮 →" }}</span>
+        <span class="note mj-fj-hint">{{ jogBusy ? "指令执行中仍可暂停运动或终止测试" : "起点已调好后点右侧按钮 →" }}</span>
         <button class="btn mj-finish-btn" type="button" :disabled="submitting || jogBusy" @click="submit('manual_jog')">
           {{ submitting ? "正在关闭…" : jogBusy ? "指令执行中…" : "完成调整，继续测试" }}
         </button>

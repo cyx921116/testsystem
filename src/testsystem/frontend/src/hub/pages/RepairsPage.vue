@@ -4,7 +4,7 @@
  * 可从失败报告一键登记（带上报告号，产品 / 工站 / 流程自动填）。登记即同步到各终端并上报云端。
  * 另有不代码字典（登记时选、看板按它排行）的全量维护。
  */
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "../../lib/api";
 import { confirmDialog } from "../../stores/confirm";
@@ -43,28 +43,37 @@ const writable = computed(() => !hubConsole.cloud && hasFeature("reports"));
 const showSite = computed(() => hubConsole.cloud && !hubConsole.site);
 const pages = computed(() => Math.max(1, Math.ceil(total.value / LIMIT)));
 
+let sequence = 0;
 async function load() {
+  const ticket = ++sequence;
   try {
     const [result, dictionary] = await Promise.all([
       api<{ total: number; items: Repair[] }>(`/api/repairs${buildQuery({ ...filters, site: siteParam(), limit: LIMIT, offset: page.value * LIMIT })}`),
       api<RepairCode[]>("/api/repair-codes"),
     ]);
+    if (ticket !== sequence) return;
     items.value = result.items;
     total.value = result.total;
     codes.value = dictionary;
     error.value = "";
   } catch (failure) {
+    if (ticket !== sequence) return;
     error.value = (failure as Error).message;
   } finally {
-    loading.value = false;
+    if (ticket === sequence) loading.value = false;
   }
 }
 
 let debounce = 0;
 function schedule() {
+  sequence++;
   window.clearTimeout(debounce);
   debounce = window.setTimeout(() => { void load(); }, 200);
 }
+onBeforeUnmount(() => {
+  sequence++;
+  window.clearTimeout(debounce);
+});
 /** 改筛选条件或换了站点：回到第一页再查；只是翻页时直接重新查 */
 function resetAndLoad() {
   if (page.value !== 0) page.value = 0;

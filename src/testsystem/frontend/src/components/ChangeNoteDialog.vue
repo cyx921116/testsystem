@@ -6,14 +6,27 @@ const emit = defineEmits<{ finish: [note: string | null] }>();
 const dialog = ref<HTMLDialogElement>();
 const note = ref("");
 const valid = computed(() => /[\p{L}\p{N}]/u.test(note.value) && note.value.trim().length <= 500);
-onMounted(() => dialog.value?.showModal());
+let finished = false;
+function finish(value: string | null) {
+  if (finished) return;
+  finished = true;
+  emit("finish", value);
+}
+onMounted(() => {
+  try {
+    dialog.value?.showModal();
+  } catch {
+    // showModal 抛异常时不能干等用户输入：按取消结束本次并释放队列
+    finish(null);
+  }
+});
 function confirm() {
-  if (valid.value) emit("finish", note.value.trim());
+  if (valid.value) finish(note.value.trim());
 }
 </script>
 
 <template>
-  <dialog ref="dialog" class="change-note" aria-labelledby="change-note-title" @cancel.prevent="emit('finish', null)"
+  <dialog ref="dialog" class="change-note" aria-labelledby="change-note-title" @cancel.prevent="finish(null)"
     @keydown.stop @keydown.ctrl.enter.prevent="confirm">
     <form @submit.prevent="confirm">
       <h2 id="change-note-title">{{ title }}</h2>
@@ -23,7 +36,7 @@ function confirm() {
         placeholder="例如：工单 513，将主轴电压上限改为 12.5 V，已用标准件复核。"></textarea>
       <div class="helper"><span>写入操作日志，请勿填写口令或令牌。</span><span>{{ note.length }} / 500</span></div>
       <footer>
-        <button type="button" @click="emit('finish', null)">取消</button>
+        <button type="button" @click="finish(null)">取消</button>
         <button type="submit" :disabled="!valid">记录并{{ title }}</button>
       </footer>
     </form>

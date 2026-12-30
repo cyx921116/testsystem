@@ -312,10 +312,17 @@ async function testProtocol() {
 const commLog = ref("");
 const commCollapsed = ref(false);
 let commTimer = 0;
+let commSeq = 0;
+let commInflight = false;
+let commDisposed = false;
 
-async function loadCommLog() {
+async function loadCommLog(force = false) {
+  if (commInflight && !force) return;
+  const ticket = ++commSeq;
+  commInflight = true;
   try {
     const data = await api<{ entries: CommLogEntry[] }>("/api/manual/carvera/comm-log?limit=200");
+    if (commDisposed || ticket !== commSeq) return;
     const lines = data.entries.slice().reverse().map((entry) => {
       const head = `[${entry.time}] ${String(entry.direction).padEnd(3)} ${entry.summary}`;
       return entry.detail ? `${head}\n      ${entry.detail}` : head;
@@ -323,6 +330,8 @@ async function loadCommLog() {
     commLog.value = lines.join("\n") || "暂无通讯记录：手动控制页执行指令或此处「测试连接」后，显示收发的帧与事件。";
   } catch {
     // 面板刷新失败静默处理，不打断操作
+  } finally {
+    if (ticket === commSeq) commInflight = false;
   }
 }
 
@@ -340,7 +349,8 @@ async function downloadCommLog() {
 async function clearCommLog() {
   try {
     await api("/api/manual/carvera/comm-log", { method: "DELETE" });
-    loadCommLog();
+    commSeq += 1;
+    await loadCommLog(true);
   } catch (error) {
     toast((error as Error).message, "error");
   }
@@ -365,12 +375,17 @@ async function loadSerialDetection() {
 }
 
 onMounted(() => {
+  commDisposed = false;
   loadProtocols();
   loadSerialDetection();
-  loadCommLog();
-  commTimer = window.setInterval(() => { if (!commCollapsed.value) loadCommLog(); }, 2000);
+  void loadCommLog();
+  commTimer = window.setInterval(() => { if (!commCollapsed.value) void loadCommLog(); }, 2000);
 });
-onUnmounted(() => window.clearInterval(commTimer));
+onUnmounted(() => {
+  commDisposed = true;
+  commSeq += 1;
+  window.clearInterval(commTimer);
+});
 </script>
 
 <template>
@@ -516,7 +531,7 @@ onUnmounted(() => window.clearInterval(commTimer));
       <div class="card-header">
         <div><span class="eyebrow">COMM DEBUG</span><h2>Carvera 通讯日志</h2></div>
         <div class="manual-log-actions">
-          <button class="text-button" @click="loadCommLog">刷新</button>
+          <button class="text-button" @click="loadCommLog(true)">刷新</button>
           <button class="text-button" @click="downloadCommLog">下载</button>
           <button class="text-button" @click="clearCommLog">清空</button>
           <button class="text-button" @click="commCollapsed = !commCollapsed">{{ commCollapsed ? "展开" : "收起" }}</button>

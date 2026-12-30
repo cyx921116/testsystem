@@ -79,7 +79,7 @@ const backendSpec: BenchBackendSpec = {
 
 function storage(): Storage | null {
   try {
-    return window.localStorage;
+    return window.sessionStorage;
   } catch {
     return null;
   }
@@ -98,14 +98,22 @@ function writeJson(key: string, value: unknown): void {
   try {
     storage()?.setItem(key, JSON.stringify(value));
   } catch {
-    // localStorage 被禁用或已满时，服务端保存仍照常工作
+    // sessionStorage 被禁用或已满时，服务端保存仍照常工作
   }
 }
 
+let fallbackClientId = "";
+
 function clientId(): string {
-  const existing = storage()?.getItem("pilot.flash.clientId");
-  if (existing) return existing;
+  try {
+    const existing = storage()?.getItem("pilot.flash.clientId");
+    if (existing) return existing;
+  } catch {
+    // 存储被禁用时退回当前模块实例内唯一 ID
+  }
+  if (fallbackClientId) return fallbackClientId;
   const created = newRowUid();
+  fallbackClientId = created;
   try {
     storage()?.setItem("pilot.flash.clientId", created);
   } catch {
@@ -159,7 +167,7 @@ function loadLocalMemory(): LocalBenchMemory | null {
     boundJobs: cachedJobs,
     baseRevision,
     dirty: Boolean(validMeta.dirty),
-    clientId: String(validMeta.clientId || storage()?.getItem("pilot.flash.clientId") || ""),
+    clientId: String(validMeta.clientId || flashBench.clientId || fallbackClientId || ""),
   };
 }
 

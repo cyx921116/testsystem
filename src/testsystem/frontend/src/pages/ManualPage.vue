@@ -11,6 +11,8 @@ import type { CarveraParamSpec } from "../lib/constants";
 import { downloadText, fileTimestamp, formatTime } from "../lib/format";
 import { openLocalFilePicker } from "../stores/modals";
 import { toast } from "../stores/toast";
+import { LatestRequestGate } from "../lib/requestGate";
+import { addJogDistance, continuousJogSegment } from "../lib/manualJogPolicy";
 import type { OfflineSnapshot } from "../lib/cncModel/offline";
 import CameraLiveView from "../components/CameraLiveView.vue";
 import DeviceFileManager from "../components/DeviceFileManager.vue";
@@ -149,12 +151,24 @@ const jogCont = ref(false);
 const jogFeed = ref(1000);
 const jogBusy = ref<string | null>(null);
 let holdStop: (() => void) | null = null;
+let holdStopPromise: Promise<boolean> | null = null;
+
+async function waitHoldSettled() {
+  const pending = holdStopPromise;
+  if (pending) await pending;
+  if (holdStopPromise === pending) holdStopPromise = null;
+}
 
 async function jogOnce(axis: string, sign: 1 | -1) {
   const key = `${axis}${sign > 0 ? "+" : "-"}`;
   if (jogBusy.value) return;
   jogBusy.value = key;
   try {
+    await waitHoldSettled();
+    if (resumeAfterHold) {
+      resumeAfterHold = false;
+      await execute("resume_hold", {}, { quiet: true, label: "点动前解除保持" });
+    }
     const unit = axis === "A" ? "°" : "mm";
     await execute("jog", { axis, distance: Number((jogStep.value * sign).toFixed(3)) }, { quiet: true, label: `点动 ${key} ${jogStep.value} ${unit}` });
   } finally {
@@ -162,25 +176,44 @@ async function jogOnce(axis: string, sign: 1 | -1) {
   }
 }
 
+let resumeAfterHold = false;
+
 function jogDown(axis: string, sign: 1 | -1, event: PointerEvent) {
   if (!jogCont.value || !connected.value || jogBusy.value) return;
   event.preventDefault();
   try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId); } catch { /* 忽略：不支持指针捕获时靠 pointerup 停 */ }
   const key = `${axis}${sign > 0 ? "+" : "-"}`;
   let held = true;
-  holdStop = () => { held = false; holdStop = null; };
+  const stopHold = () => {
+    if (!held) return;
+    held = false;
+    if (holdStop === stopHold) holdStop = null;
+    if (connected.value) {
+      resumeAfterHold = true;
+      holdStopPromise = execute("hold", {}, { quiet: true, label: `连续点动松开停止 ${key}` });
+    }
+  };
+  holdStop = stopHold;
   jogBusy.value = key;
   void (async () => {
-    // 每段行程 ≈ 250 ms 的进给距离（不小于 0.5 mm），按住期间顺序下发；单次按住最多走 30 mm
-    const seg = Math.max(0.5, Math.round(((jogFeed.value / 60) * 0.25) * 10) / 10);
     let sent = 0;
     while (held && sent < 30 && connected.value) {
-      const ok = await execute("move", { axis, distance: Number((sign * seg).toFixed(2)), feed: jogFeed.value }, { quiet: true, label: `连续点动 ${key}` });
-      sent += seg;
+      const stepLen = continuousJogSegment(jogFeed.value, sent);
+      if (stepLen <= 0) break;
+      await waitHoldSettled();
+      if (!held || !connected.value) break;
+      if (resumeAfterHold) {
+        resumeAfterHold = false;
+        await execute("resume_hold", {}, { quiet: true, label: "连续点动解除保持" });
+        if (!held || !connected.value) break;
+      }
+      const ok = await execute("move", { axis, distance: Number((sign * stepLen).toFixed(2)), feed: jogFeed.value }, { quiet: true, label: `连续点动 ${key}` });
+      sent = addJogDistance(sent, stepLen);
       if (!ok) break;
       await new Promise((resolve) => window.setTimeout(resolve, 40));
     }
     if (jogBusy.value === key) jogBusy.value = null;
+    if (holdStop === stopHold) holdStop = null;
   })();
 }
 
@@ -541,20 +574,26 @@ function clearSendPreview() {
 }
 
 /** 帧预览：输入变化后 300ms 调后端解析（只解析、不需要连接） */
+const previewGate = new LatestRequestGate();
+
 async function loadSendPreview() {
+  const ticket = previewGate.next();
+  const mode = sendMode.value;
   const data = sendText.value.trim();
   if (!data) {
     clearSendPreview();
     return;
   }
   try {
-    const info = await api<any>(`${CONNECT_API}/frame`, { method: "POST", body: { mode: sendMode.value, data } });
+    const info = await api<any>(`${CONNECT_API}/frame`, { method: "POST", body: { mode, data } });
+    if (!previewGate.isCurrent(ticket)) return;
     sendPreview.kind = "ok";
     sendPreview.detail = info;
-    sendPreview.text = sendMode.value === "text"
+    sendPreview.text = mode === "text"
       ? `将下发 ${info.length} 字节：${info.type_name}，按固件收包格式组帧`
       : `帧解析通过：${info.type_name}，负载 ${info.payload_text || info.payload_hex || "（空）"}`;
   } catch (error) {
+    if (!previewGate.isCurrent(ticket)) return;
     sendPreview.kind = "error";
     sendPreview.detail = null;
     sendPreview.text = (error as Error).message;
@@ -562,6 +601,7 @@ async function loadSendPreview() {
 }
 
 watch([sendMode, sendText], () => {
+  previewGate.invalidate();
   clearTimeout(sendPreviewTimer);
   sendPreviewTimer = window.setTimeout(loadSendPreview, 300);
 });
@@ -846,6 +886,8 @@ onMounted(() => {
   void bootstrap().then(() => { connectOpen.value = !connected.value; });
 });
 onUnmounted(() => {
+  jogUp();
+  previewGate.close();
   window.clearTimeout(sendPreviewTimer);
   window.clearTimeout(probeLaserTimer);
   window.removeEventListener("keydown", onPipKey);
@@ -916,21 +958,21 @@ onUnmounted(() => {
               <div class="mk-jog">
                 <div class="mk-pad">
                   <span />
-                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'Y+' }" :disabled="!connected" title="Y+ · 工作台前进（向操作者）" @pointerdown="jogDown('Y', 1, $event)" @pointerup="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('Y', 1)"><b>Y+</b><small>工作台前进</small></button>
+                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'Y+' }" :disabled="!connected" title="Y+ · 工作台前进（向操作者）" @pointerdown="jogDown('Y', 1, $event)" @pointerup="jogUp" @pointerleave="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('Y', 1)"><b>Y+</b><small>工作台前进</small></button>
                   <span />
-                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'X-' }" :disabled="!connected" title="X− · 刀架左移" @pointerdown="jogDown('X', -1, $event)" @pointerup="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('X', -1)"><b>X−</b><small>刀架左移</small></button>
+                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'X-' }" :disabled="!connected" title="X− · 刀架左移" @pointerdown="jogDown('X', -1, $event)" @pointerup="jogUp" @pointerleave="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('X', -1)"><b>X−</b><small>刀架左移</small></button>
                   <div class="mk-mini" title="俯视工件（原点右上后角）：亮点 = 刀具在工件上的位置">
                     <em>0</em><i :style="{ left: `${dotLeft}%`, top: `${dotTop}%` }" />
                   </div>
-                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'X+' }" :disabled="!connected" title="X+ · 刀架右移" @pointerdown="jogDown('X', 1, $event)" @pointerup="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('X', 1)"><b>X+</b><small>刀架右移</small></button>
+                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'X+' }" :disabled="!connected" title="X+ · 刀架右移" @pointerdown="jogDown('X', 1, $event)" @pointerup="jogUp" @pointerleave="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('X', 1)"><b>X+</b><small>刀架右移</small></button>
                   <span />
-                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'Y-' }" :disabled="!connected" title="Y− · 工作台后退（远离操作者）" @pointerdown="jogDown('Y', -1, $event)" @pointerup="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('Y', -1)"><b>Y−</b><small>工作台后退</small></button>
+                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'Y-' }" :disabled="!connected" title="Y− · 工作台后退（远离操作者）" @pointerdown="jogDown('Y', -1, $event)" @pointerup="jogUp" @pointerleave="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('Y', -1)"><b>Y−</b><small>工作台后退</small></button>
                   <span />
                 </div>
                 <div class="mk-zr">
-                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'Z+' }" :disabled="!connected" title="Z+ · 抬刀" @pointerdown="jogDown('Z', 1, $event)" @pointerup="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('Z', 1)"><b>Z+</b><small>抬刀</small></button>
+                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'Z+' }" :disabled="!connected" title="Z+ · 抬刀" @pointerdown="jogDown('Z', 1, $event)" @pointerup="jogUp" @pointerleave="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('Z', 1)"><b>Z+</b><small>抬刀</small></button>
                   <div class="mk-zbar" :title="`Z 行程 −${TRAVEL.z} ~ 0`"><i :style="{ top: `${zTop}%` }" /></div>
-                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'Z-' }" :disabled="!connected" title="Z− · 下刀" @pointerdown="jogDown('Z', -1, $event)" @pointerup="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('Z', -1)"><b>Z−</b><small>下刀</small></button>
+                  <button type="button" class="mk-jb" :class="{ hold: jogBusy === 'Z-' }" :disabled="!connected" title="Z− · 下刀" @pointerdown="jogDown('Z', -1, $event)" @pointerup="jogUp" @pointerleave="jogUp" @pointercancel="jogUp" @lostpointercapture="jogUp" @click="!jogCont && jogOnce('Z', -1)"><b>Z−</b><small>下刀</small></button>
                 </div>
               </div>
               <div class="mk-arow mk-feed-row">

@@ -63,8 +63,6 @@ _BUILTIN_LABELS = {
 _BUILTIN_ORDER = {key: index for index, key in enumerate(DEFAULT_PROTOCOL_CONFIGS)}
 #: 上传的导入表格大小上限（流程表格通常只有几十 KB）
 MAX_IMPORT_TABLE_BYTES = 5 * 1024 * 1024
-#: 报告列表跨站点合并时，每个站点最多取多少条再合并排序
-_REPORT_FETCH_CAP = 2000
 #: 报告列表用到的列（不含完整报告 JSON：详情走制品目录）
 _REPORT_COLUMNS = (
     "report_no, run_id, station_code, sn, product_model, flow_uid, flow_version, status, summary_json, "
@@ -1081,27 +1079,41 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         conditions, params = report_filters(sn, status, mes_status, product_model, station, date_from, date_to)
         conditions.append("deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL")
         clause = " AND ".join(conditions)
+        targets = list(ctx.targets(site))
         total = 0
         merged: list[tuple[str, Any]] = []
+        page: list[tuple[str, Any]] = []
         extra = {}
-        for code, db, _storage in ctx.targets(site):
+        for code, db, _storage in targets:
             with db.session() as connection:
                 connection.execute("BEGIN")
                 total += connection.execute(f"SELECT COUNT(*) FROM reports WHERE {clause}", tuple(params)).fetchone()[0]
-                merged.extend(
-                    (code, row)
-                    for row in connection.execute(
-                        f"SELECT {_REPORT_COLUMNS} FROM reports WHERE {clause} "
-                        "ORDER BY finished_at DESC, report_no DESC LIMIT ?",
-                        (*params, min(offset + limit, _REPORT_FETCH_CAP)),
+                if len(targets) == 1:
+                    page = [
+                        (code, row)
+                        for row in connection.execute(
+                            f"SELECT {_REPORT_COLUMNS} FROM reports WHERE {clause} "
+                            "ORDER BY finished_at DESC, report_no DESC LIMIT ? OFFSET ?",
+                            (*params, limit, offset),
+                        )
+                    ]
+                else:
+                    # 跨站点归并：每个站点各取前 offset+limit 行（不做 2000 硬封顶，否则深分页丢页）
+                    merged.extend(
+                        (code, row)
+                        for row in connection.execute(
+                            f"SELECT {_REPORT_COLUMNS} FROM reports WHERE {clause} "
+                            "ORDER BY finished_at DESC, report_no DESC LIMIT ?",
+                            (*params, offset + limit),
+                        )
                     )
-                )
                 if deleted and include_revision and not ctx.cloud and len(conditions) == 1:
                     extra["trash_revision"] = trash_revision(connection)
-        merged.sort(key=lambda pair: (str(pair[1]["finished_at"] or ""), str(pair[1]["report_no"])), reverse=True)
-        page = merged[offset : offset + limit]
+        if len(targets) != 1:
+            merged.sort(key=lambda pair: (str(pair[1]["finished_at"] or ""), str(pair[1]["report_no"])), reverse=True)
+            page = merged[offset : offset + limit]
         names: dict[str, dict[str, str]] = {}
-        for code, db, _storage in ctx.targets(site):
+        for code, db, _storage in targets:
             uids = sorted({str(row["flow_uid"]) for site_code, row in page if site_code == code and row["flow_uid"]})
             if uids:
                 names[code] = flow_names(db, uids)

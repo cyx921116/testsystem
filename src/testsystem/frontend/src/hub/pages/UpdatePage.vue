@@ -9,7 +9,8 @@
  * 「终端版本」列出每台终端握手时上报的程序版本，谁还在旧版一目了然（仅厂内主服务端）。
  */
 import { computed, reactive, ref, watch } from "vue";
-import { api } from "../../lib/api";
+import { api, apiUpload } from "../../lib/api";
+import { askChangeNote } from "../../lib/changeNote";
 import {
   discardUpdateLeftover,
   leftoverDeletable,
@@ -131,39 +132,16 @@ function resetFile() {
 }
 
 /** 带进度条的上传：请求体是包的原始字节，元信息走查询参数（与固件上传同形） */
-function uploadPackage(file: File, notes: string, onProgress: (percent: number) => void): Promise<{ message: string }> {
+async function uploadPackage(file: File, notes: string, onProgress: (percent: number) => void): Promise<{ message: string }> {
   const query = new URLSearchParams({ name: file.name, notes });
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    request.open("POST", `/api/update/upload?${query.toString()}`);
-    request.upload.onprogress = (event) => {
-      if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
-    };
-    request.onerror = () => reject(new Error("上传中断：网络断开或服务重启，请重新上传"));
-    request.onload = () => {
-      let payload: { message?: string; detail?: unknown } | null = null;
-      try {
-        payload = JSON.parse(request.responseText);
-      } catch {
-        payload = null;
-      }
-      if (request.status >= 200 && request.status < 300) {
-        resolve({ message: payload?.message || "更新包已发布" });
-        return;
-      }
-      if (request.status === 401) {
-        reject(new Error("登录已失效：请重新登录后再上传"));
-        return;
-      }
-      const detail = payload?.detail;
-      reject(new Error(
-        typeof detail === "string" ? detail
-          : Array.isArray(detail) ? detail.map((item: { msg?: string }) => item.msg ?? "").join("；")
-            : `上传失败（HTTP ${request.status}）`,
-      ));
-    };
-    request.send(file);
-  });
+  const note = await askChangeNote("上传更新包", `${file.name} · ${notes || "默认说明"}`);
+  const result = await apiUpload<{ message?: string }>(
+    `/api/update/upload?${query.toString()}`,
+    file,
+    onProgress,
+    { headers: { "X-Change-Note": note } },
+  );
+  return { message: result?.message || "更新包已发布" };
 }
 
 async function submitUpload() {

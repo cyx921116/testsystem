@@ -6,7 +6,7 @@ import { askChangeNote } from "../../lib/changeNote";
  * 同名固件重新上传 = 登记一个新版本并设为当前：旧版本的行与文件保留在历史里，随时可回滚。
  */
 import { computed, reactive, ref } from "vue";
-import { api } from "../../lib/api";
+import { api, apiUpload } from "../../lib/api";
 import { FIRMWARE_COMPONENTS } from "../../lib/constants";
 import { confirmDialog } from "../../stores/confirm";
 import { hasFeature } from "../../stores/session";
@@ -140,38 +140,13 @@ async function uploadFirmware(
     set_active: meta.set_active ? "true" : "false",
   });
   const note = await askChangeNote("上传固件", file.name + " · " + query.get("version"));
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    request.open("POST", `/api/firmware/upload?${query.toString()}`);
-    request.setRequestHeader("X-Change-Note", note);
-    request.upload.onprogress = (event) => {
-      if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
-    };
-    request.onerror = () => reject(new Error("上传中断：网络断开或服务重启，请重新上传"));
-    request.onload = () => {
-      let payload: { message?: string; detail?: unknown } | null = null;
-      try {
-        payload = JSON.parse(request.responseText);
-      } catch {
-        payload = null;
-      }
-      if (request.status >= 200 && request.status < 300) {
-        resolve({ message: payload?.message || "固件已释放" });
-        return;
-      }
-      if (request.status === 401) {
-        reject(new Error("登录已失效：请重新登录后再上传"));
-        return;
-      }
-      const detail = payload?.detail;
-      reject(new Error(
-        typeof detail === "string" ? detail
-          : Array.isArray(detail) ? detail.map((item: { msg?: string }) => item.msg ?? "").join("；")
-            : `上传失败（HTTP ${request.status}）`,
-      ));
-    };
-    request.send(file);
-  });
+  const result = await apiUpload<{ message?: string }>(
+    `/api/firmware/upload?${query.toString()}`,
+    file,
+    onProgress,
+    { headers: { "X-Change-Note": note } },
+  );
+  return { message: result?.message || "固件已释放" };
 }
 
 async function upload() {

@@ -218,27 +218,31 @@ def create_stats_router(ctx: HubContext) -> APIRouter:
         source: str = Query(default="all", pattern="^(all|terminal|console)$"),
         limit: int = Query(default=100, ge=1, le=500),
         logins: bool = False,
+        site: str = Query(default="", max_length=64),
     ) -> dict[str, Any]:
         """操作日志：终端上报的与控制台上的操作日志——次数、按操作 / 账号 / 工站、失败（被拒绝）排行、事件列表。
 
         登录成功的记录默认不计（``logins=true`` 才带上）；登录失败照算。
+        ``site`` 指定站点时（云端不存在的站点返回 404）：终端审计只统计该站点的日志；``console_audit`` 是不归属具体站点的
+        控制台全局日志，仅在未指定 ``site`` 且 ``source != "terminal"`` 时并入，指定 ``site`` 时返回的就是该站点范围的记录。
         """
-        range_name, _product, _station, _site, offset_minutes, bounds = scope(range, "", "", "")
+        range_name, _product, _station, site, offset_minutes, bounds = scope(range, "", "", site)
+        ctx.targets(site)  # 校验未知站点（云端不存在的 site 抛 404）
         username, action, keyword = username.strip(), action.strip(), q.strip()
-        key = ("audit", range_name, username, action, keyword, source, limit, offset_minutes, logins)
+        key = ("audit", site, range_name, username, action, keyword, source, limit, offset_minutes, logins)
         cached = cache.get(key)
         if cached is not None:
             return cached
         raw: dict[str, Any] = {}
         if source != "console":
             raw = merged(
-                "", empty_audit, bounds,
+                site, empty_audit, bounds,
                 lambda code, data: compute_terminal(
                     data, bounds, username=username, action=action, q=keyword, site=code, limit=limit,
                     include_logins=logins,
                 ),
             )
-        if source != "terminal":
+        if source != "terminal" and not site:
             merge_raw(
                 raw,
                 compute_console(
@@ -247,9 +251,10 @@ def create_stats_router(ctx: HubContext) -> APIRouter:
                 ),
             )
         result = render_audit(raw, bounds, offset_minutes, limit=limit)
+        result["site"] = site
         result["source"] = source
         result["logins"] = logins
-        return cache.put(key, meta(result, bounds, range=range_name, username=username, action=action, q=keyword))
+        return cache.put(key, meta(result, bounds, range=range_name, site=site, username=username, action=action, q=keyword))
 
     @router.get("/sn/{sn}")
     def trace(sn: str, site: str = Query(default="", max_length=64)) -> dict[str, Any]:

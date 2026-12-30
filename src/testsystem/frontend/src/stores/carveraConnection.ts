@@ -149,6 +149,7 @@ export function portLabel(item: CarveraSerialPort): string {
 
 /** 后端回“未连接”（连接被断开或被别的页面替换）：页面回到未连接状态，不再轮询。 */
 export function markDisconnected() {
+  stateInflightEpoch = null;
   connection.value = { connected: false };
   status.value = null;
   statusError.value = "";
@@ -184,10 +185,14 @@ function loadSettings(saved: Record<string, any>) {
 }
 
 export function saveSettings() {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify({
-    transport: transport.value, port: selectedPort.value, baudrate: baudrate.value,
-    host: wifiHost.value, tcpPort: wifiPort.value, product: selectedProduct.value,
-  }));
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+      transport: transport.value, port: selectedPort.value, baudrate: baudrate.value,
+      host: wifiHost.value, tcpPort: wifiPort.value, product: selectedProduct.value,
+    }));
+  } catch {
+    // 浏览器禁用本地存储时只保留本次会话内参数
+  }
 }
 
 async function loadSavedDefaults() {
@@ -198,7 +203,7 @@ async function loadSavedDefaults() {
     loadSettings({});
   }
   // 产品下拉读共享主数据缓存；本地为空时主动拉一次（拉不到则退回缓存里的固件/流程型号）
-  if (!data.master.products.length) await loadMasterData(true);
+  if (!data.master.products.length) await loadMasterData(true).catch(() => undefined);
 }
 
 export async function loadPorts() {
@@ -248,10 +253,33 @@ export async function scanDevices() {
 }
 
 /** 进页面先问后端当前连接状态：刷新页面或换了标签页后能接着显示已连接的会话（并提供断开）。 */
-async function restoreConnection() {
+let sessionEpoch = 0;
+let attemptSeq = 0;
+let released = false;
+let hasSessionIntent = false;
+let lifecycleListenersInstalled = false;
+let visitSeq = 1;
+let bootstrapVisit = 0;
+let bootstrapPromise: Promise<void> | null = null;
+let defaultsPromise: Promise<void> | null = null;
+
+async function disconnectBackendBestEffort(): Promise<void> {
+  try {
+    await api(`${CONNECT_API}/disconnect`, { method: "POST" });
+  } catch {
+    // 补偿断开失败不阻塞页面状态收敛
+  }
+}
+
+async function restoreConnection(epoch: number) {
   try {
     const state = await api<CarveraConnection>(`${CONNECT_API}/connection`);
-    if (!state.connected) return;
+    if (epoch !== sessionEpoch || released) return;
+    if (!state.connected) {
+      markDisconnected();
+      return;
+    }
+    hasSessionIntent = true;
     connection.value = state;
     if (state.transport === "serial") {
       transport.value = "serial";
@@ -265,10 +293,45 @@ async function restoreConnection() {
       wifiHost.value = state.host || wifiHost.value;
       wifiPort.value = state.tcp_port ?? wifiPort.value;
     }
-    await refreshState();
-    void refreshAll();
+    await refreshStateForEpoch(epoch);
+    if (epoch === sessionEpoch && !released) void refreshAllForEpoch(epoch);
   } catch (error) {
-    console.warn("恢复 Carvera 连接状态失败", error);
+    if (epoch === sessionEpoch) console.warn("恢复 Carvera 连接状态失败", error);
+  }
+}
+
+async function performConnect(body: Record<string, unknown>, persist: boolean): Promise<boolean> {
+  if (connecting.value) return false;
+  const epoch = ++sessionEpoch;
+  const ticket = ++attemptSeq;
+  released = false;
+  hasSessionIntent = true;
+  connecting.value = true;
+  connError.value = "";
+  try {
+    const data = await api<{ message: string; connection: CarveraConnection; status?: any }>(`${CONNECT_API}/connect`, { method: "POST", body });
+    if (ticket !== attemptSeq || epoch !== sessionEpoch || released) {
+      void disconnectBackendBestEffort();
+      return false;
+    }
+    connection.value = data.connection;
+    if (persist) saveSettings();
+    if (data.status) {
+      status.value = data.status;
+      statusError.value = "";
+      updatedAt.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+    }
+    void refreshStateForEpoch(epoch);
+    void refreshAllForEpoch(epoch);
+    return true;
+  } catch (error) {
+    if (ticket !== attemptSeq || epoch !== sessionEpoch || released) return false;
+    const message = (error as Error).message;
+    connError.value = message.startsWith("连接失败：") ? message : `连接失败：${message}`;
+    markDisconnected();
+    return false;
+  } finally {
+    if (ticket === attemptSeq) connecting.value = false;
   }
 }
 
@@ -281,103 +344,53 @@ export async function connect(): Promise<boolean> {
     : serial
       ? { transport: "serial", port: selectedPort.value, baudrate: Number(baudrate.value) }
       : { transport: "tcp", host: wifiHost.value.trim(), tcp_port: Number(wifiPort.value) };
-  connecting.value = true;
-  connError.value = "";
-  released = false;
-  try {
-    const data = await api<{ message: string; connection: CarveraConnection; status?: any }>(`${CONNECT_API}/connect`, { method: "POST", body });
-    connection.value = data.connection;
-    saveSettings();
-    if (released) {
-      // 连接还没返回页面就被离开了：立刻断开，别让串口占着没人管
-      void api(`${CONNECT_API}/disconnect`, { method: "POST" }).catch(() => undefined);
-      return false;
-    }
-    if (data.status) {
-      status.value = data.status;
-      statusError.value = "";
-      updatedAt.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
-    }
-    void refreshState();
-    void refreshAll();
-    return true;
-  } catch (error) {
-    const message = (error as Error).message;
-    connError.value = message.startsWith("连接失败：") ? message : `连接失败：${message}`;
-    connection.value = { connected: false };
-    return false;
-  } finally {
-    connecting.value = false;
-  }
+  return performConnect(body, true);
 }
 
 /** 没有设备时用内置仿真演示页面（不占串口，状态是虚拟的）。 */
 export async function connectSimulator(): Promise<boolean> {
-  if (connecting.value) return false;
-  connecting.value = true;
-  connError.value = "";
-  released = false;
-  try {
-    const data = await api<{ message: string; connection: CarveraConnection; status?: any }>(`${CONNECT_API}/connect`, {
-      method: "POST", body: { transport: "simulator" },
-    });
-    connection.value = data.connection;
-    if (data.status) {
-      status.value = data.status;
-      statusError.value = "";
-      updatedAt.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
-    }
-    void refreshState();
-    void refreshAll();
-    return true;
-  } catch (error) {
-    const message = (error as Error).message;
-    connError.value = message.startsWith("连接失败：") ? message : `连接失败：${message}`;
-    connection.value = { connected: false };
-    return false;
-  } finally {
-    connecting.value = false;
-  }
+  return performConnect({ transport: "simulator" }, false);
 }
 
 export async function disconnect() {
+  const epoch = ++sessionEpoch;
+  attemptSeq += 1;
+  released = false;
+  hasSessionIntent = false;
+  connecting.value = false;
+  markDisconnected();
   try {
     const data = await api<{ message: string; connection: CarveraConnection }>(`${CONNECT_API}/disconnect`, { method: "POST" });
-    connection.value = data.connection;
+    if (epoch === sessionEpoch) connection.value = { ...data.connection, connected: false };
   } catch (error) {
-    markDisconnected();
+    if (epoch === sessionEpoch) markDisconnected();
     throw error;
   }
-  status.value = null;
-  statusError.value = "";
-  updatedAt.value = "";
-  diag.value = null;
-  diagError.value = "";
-  diagUpdatedAt.value = "";
-  machineConfig.value = null;
-  deviceInfo.value = {};
-  sessionBusy.value = false;
-  currentOp.value = null;
-  currentOpElapsedMs.value = 0;
-  currentOpProgress.value = null;
-  heartbeat.value = null;
 }
 
 /** 离开两个页面或关闭标签页时释放连接（sendBeacon 保证页面卸载后请求仍会发出）。 */
-let released = false;
 export function release() {
-  if (released || !(connected.value || connecting.value)) return;
+  const shouldDisconnect = hasSessionIntent || connected.value || connecting.value;
+  sessionEpoch += 1;
+  attemptSeq += 1;
   released = true;
+  hasSessionIntent = false;
+  connecting.value = false;
+  markDisconnected();
+  if (!shouldDisconnect) return;
   const url = `${CONNECT_API}/disconnect`;
-  if (typeof navigator.sendBeacon !== "function" || !navigator.sendBeacon(url)) {
-    void fetch(url, { method: "POST", keepalive: true }).catch(() => undefined);
+  try {
+    if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function" && navigator.sendBeacon(url)) return;
+  } catch {
+    // 回退到 keepalive fetch
   }
+  void fetch(url, { method: "POST", keepalive: true }).catch(() => undefined);
 }
 
 // ---------- 轮询：后端会话负责与机器通讯（500ms ? / 700ms diagnose），前端只拉内存快照 ----------
 
 let pollTimer = 0;
-let statePending = false;
+let stateInflightEpoch: number | null = null;
 
 function beginUpdate(refValue: { value: string }) {
   refValue.value = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
@@ -388,6 +401,7 @@ function applySnapshot(data: any) {
     markDisconnected();
     return;
   }
+  hasSessionIntent = true;
   if (data.status) {
     status.value = data.status;
     if (data.status_updated_at) beginUpdate(updatedAt);
@@ -413,56 +427,71 @@ function applySnapshot(data: any) {
 /** 开关后台 diagnose 轮询（? 状态轮询不受影响）；关闭可减轻长指令或手动操作时的总线占用。 */
 export async function setDiagnosePolling(enabled: boolean): Promise<boolean> {
   if (!connected.value) return false;
+  const epoch = sessionEpoch;
   try {
     const data = await api<any>(`${CONNECT_API}/polling`, { method: "POST", body: { diagnose: enabled } });
+    if (epoch !== sessionEpoch || !connected.value) return false;
     if (data.diagnose_polling !== undefined) diagnosePolling.value = Boolean(data.diagnose_polling);
     else applySnapshot(data);
     return true;
   } catch (error) {
+    if (epoch !== sessionEpoch) return false;
     if (isNotConnected(error)) markDisconnected();
     toast((error as Error).message || "设置诊断轮询失败", "error");
     return false;
   }
 }
 
-/** 拉取后端会话缓存快照（纯内存读取，不向机器发帧）；上一次未返回时跳过。 */
-export async function refreshState() {
-  if (!connected.value || statePending) return;
-  statePending = true;
+/** 拉取后端会话缓存快照（纯内存读取，不向机器发帧）；同一 epoch 上一次未返回时跳过。 */
+async function refreshStateForEpoch(epoch: number) {
+  if (!connected.value || epoch !== sessionEpoch || stateInflightEpoch === epoch) return;
+  stateInflightEpoch = epoch;
   try {
     const data = await api<any>(`${CONNECT_API}/state`);
+    if (epoch !== sessionEpoch || !connected.value) return;
     applySnapshot(data);
   } catch (error) {
+    if (epoch !== sessionEpoch || !connected.value) return;
     if (isNotConnected(error)) {
       markDisconnected();
       return;
     }
     statusError.value = (error as Error).message;
   } finally {
-    statePending = false;
+    if (stateInflightEpoch === epoch) stateInflightEpoch = null;
   }
 }
 
 /** 兼容旧调用：立即同步后端最新缓存快照（状态由会话后台 500ms 轮询机器持续更新）。 */
-export async function refreshStatus() {
-  await refreshState();
+export async function refreshState(): Promise<void> {
+  await refreshStateForEpoch(sessionEpoch);
+}
+
+/** 兼容旧调用：立即同步后端最新缓存快照（状态由会话后台 500ms 轮询机器持续更新）。 */
+export async function refreshStatus(): Promise<void> {
+  await refreshStateForEpoch(sessionEpoch);
 }
 
 /** 兼容旧调用：同步最新诊断缓存（后台 diagnose 轮询持续更新）。 */
-export async function refreshDiag() {
-  await refreshState();
+export async function refreshDiag(): Promise<void> {
+  await refreshStateForEpoch(sessionEpoch);
 }
 
-/** 页面级手动「刷新」：让后端立即做一次 ? 与 diagnose 轮询并回写快照。 */
-export async function refreshAll() {
-  if (!connected.value) return;
+async function refreshAllForEpoch(epoch: number) {
+  if (!connected.value || epoch !== sessionEpoch) return;
   try {
     const data = await api<any>(`${CONNECT_API}/refresh`, { method: "POST", body: {} });
+    if (epoch !== sessionEpoch || !connected.value) return;
     applySnapshot(data);
   } catch (error) {
+    if (epoch !== sessionEpoch || !connected.value) return;
     if (isNotConnected(error)) markDisconnected();
     else statusError.value = (error as Error).message;
   }
+}
+
+export async function refreshAll(): Promise<void> {
+  await refreshAllForEpoch(sessionEpoch);
 }
 
 /**
@@ -472,11 +501,14 @@ export async function refreshAll() {
  */
 export async function executeOp(op: string, params: Record<string, any>): Promise<{ ok: boolean; result?: any; message?: string }> {
   if (!connected.value) return { ok: false, message: "设备未连接：请先连接设备" };
+  const epoch = sessionEpoch;
   try {
     const data = await api<{ result: any }>(`${CONNECT_API}/execute`, { method: "POST", body: { operation: op, params } });
-    void refreshState();
+    if (epoch !== sessionEpoch || !connected.value) return { ok: false, message: "连接会话已变化，本次结果已丢弃" };
+    void refreshStateForEpoch(epoch);
     return { ok: true, result: data.result };
   } catch (error) {
+    if (epoch !== sessionEpoch) return { ok: false, message: "连接会话已变化，本次结果已丢弃" };
     if (isNotConnected(error)) {
       markDisconnected();
       return { ok: false, message: "连接已断开，指令未执行" };
@@ -485,28 +517,48 @@ export async function executeOp(op: string, params: Record<string, any>): Promis
   }
 }
 
-// ---------- 生命周期：进页面引导（幂等）+ 离开释放 ----------
+// ---------- 生命周期：进页面引导（按路由访问去重）+ 离开释放 ----------
 
-let bootstrapped = false;
+function ensureDefaults(): Promise<void> {
+  if (!defaultsPromise) defaultsPromise = loadSavedDefaults().catch(() => undefined);
+  return defaultsPromise;
+}
 
-/**
- * 进任一共享页面时调用（幂等）：拉默认配置/串口列表、恢复已有连接并启动轮询。
- * 连接参数记忆、扫描结果在两个页面间共享，来回切换不用重填。
- */
-export async function bootstrap() {
+export async function bootstrap(): Promise<void> {
   ensurePolling();
-  if (bootstrapped) return;
-  bootstrapped = true;
-  if (typeof window !== "undefined") {
+  if (!lifecycleListenersInstalled && typeof window !== "undefined") {
+    lifecycleListenersInstalled = true;
     window.addEventListener("pagehide", release);
+    // 从设备操控离开到其他页面时释放连接（手动控制/设备诊断/机器配置已合并为一页的三个标签，
+    // 页内切换不走路由，连接自然保持；路由记录没有 name，按 path 判断）
+    router.afterEach((to, from) => {
+      const shared = new Set(["/device"]);
+      if (shared.has(from.path) && !shared.has(to.path)) release();
+      else if (!shared.has(from.path) && shared.has(to.path)) visitSeq += 1;
+    });
   }
-  // 从设备操控离开到其他页面时释放连接（手动控制/设备诊断/机器配置已合并为一页的三个标签，
-  // 页内切换不走路由，连接自然保持；路由记录没有 name，按 path 判断）
-  router.afterEach((to, from) => {
-    const shared = new Set(["/device"]);
-    if (shared.has(from.path) && !shared.has(to.path)) release();
+  if (bootstrapPromise && bootstrapVisit === visitSeq) return bootstrapPromise;
+  released = false;
+  const epoch = ++sessionEpoch;
+  const visit = visitSeq;
+  bootstrapVisit = visit;
+  let promise: Promise<void>;
+  promise = (async () => {
+    try {
+      await Promise.all([ensureDefaults(), loadPorts()]);
+      if (epoch !== sessionEpoch || released) return;
+      await restoreConnection(epoch);
+    } catch (error) {
+      if (epoch === sessionEpoch) {
+        connecting.value = false;
+        console.warn("初始化 Carvera 连接状态失败", error);
+      }
+    }
+  })().finally(() => {
+    if (bootstrapPromise === promise) bootstrapPromise = null;
   });
-  await Promise.all([loadSavedDefaults(), loadPorts(), restoreConnection()]);
+  bootstrapPromise = promise;
+  return promise;
 }
 
 function ensurePolling() {
