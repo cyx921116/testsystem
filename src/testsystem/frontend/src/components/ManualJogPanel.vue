@@ -15,6 +15,8 @@ interface StatusSnap {
   wpos?: number[];
   spindle?: { current?: number };
   grating_x?: number;
+  grating_value?: number;
+  grating_axis?: string;
   grating_error?: string;
 }
 
@@ -27,6 +29,10 @@ const statusInflight = ref(false);
 const jogError = ref("");
 const gratingTip = ref("");
 const gratingComm = computed(() => String(props.interaction.grating_comm || "").trim());
+const gratingAxis = computed(() => {
+  const raw = String(props.interaction.grating_axis || status.value?.grating_axis || "X").trim().toUpperCase();
+  return raw || "X";
+});
 const step = ref<number | "">(Number(props.interaction.step) > 0 ? Number(props.interaction.step) : 1);
 const feed = ref<number | "">(Number(props.interaction.feed) > 0 ? Number(props.interaction.feed) : 600);
 
@@ -70,7 +76,7 @@ async function sendCmd(command: "move" | "unlock" | "home" | "resume" | "hold" |
       body: { interaction_id: props.interaction.id, command, params },
     });
     if (res.status) status.value = res.status;
-    if (command === "grating_clear") gratingTip.value = "光栅尺已清零并通过回读校验（以当前位置为零点）";
+    if (command === "grating_clear") gratingTip.value = `光栅 ${gratingAxis.value} 通道已清零并通过回读校验（以当前位置为零点）`;
   } catch (err) {
     jogError.value = (err as Error).message;
     await pollStatus();
@@ -188,8 +194,8 @@ onUnmounted(() => {
 
     <div v-if="gratingComm" class="mj-grating-card">
       <div class="mj-grating-info">
-        <span class="mj-grating-title">光栅尺读数（X 通道 · {{ gratingComm }}）</span>
-        <b class="mono mj-grating-val">{{ fmtPos(status?.grating_x) }} mm</b>
+        <span class="mj-grating-title">光栅尺读数（{{ gratingAxis }} 通道 · {{ gratingComm }}）</span>
+        <b class="mono mj-grating-val">{{ fmtPos(status?.grating_value ?? status?.grating_x) }} mm</b>
         <span v-if="status?.grating_error" class="mj-grating-err">预览偶发超时（保留上次读数）：{{ status.grating_error }}</span>
         <span v-else class="mj-sub">点动到位后由你决定是否清零；不清零时后续也会以关窗读数为基准</span>
       </div>
@@ -197,8 +203,9 @@ onUnmounted(() => {
         type="button"
         class="btn btn-primary mj-grating-clear-btn"
         :disabled="busy || String(status?.state || '').toUpperCase() !== 'IDLE'"
+        :title="`清零光栅 ${gratingAxis} 通道（0x42，带线回读校验）`"
         @click="sendCmd('grating_clear')"
-      >光栅尺清零</button>
+      >光栅 {{ gratingAxis }} 通道清零</button>
     </div>
     <p v-if="gratingTip" class="mj-grating-ok">{{ gratingTip }}</p>
 

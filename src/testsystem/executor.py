@@ -966,7 +966,19 @@ class TestExecutor:
                 target=self._run_with_cleanup, args=(run_id,), name=f"production-test-{run_id}", daemon=False
             )
             self._run_threads[run_id] = thread
-        thread.start()
+            # shutdown 不能 join 尚未启动的线程。创建失败也不能留下一个永远不会清理的登记。
+            try:
+                thread.start()
+            except Exception:
+                self._run_threads.pop(run_id, None)
+                raise
+
+    def discard_unstarted(self, run_id: str) -> None:
+        """执行线程未能启动，没有 worker 的 finally 可做收尾。"""
+        with self._debug_lock:
+            self.debug_sessions.pop(run_id, None)
+        with self._interaction_lock:
+            self.aborted_runs.discard(run_id)
 
     def _run_with_cleanup(self, run_id: str) -> None:
         """线程入口：执行完（无论成败）把自己从登记表摘除。"""
@@ -1269,10 +1281,15 @@ class TestExecutor:
         params: dict[str, Any],
         allowed_axes: list[str],
         grating_protocol: BaseProtocol | None = None,
+        grating_axis: str = "X",
     ) -> dict[str, Any]:
+        gax = str(grating_axis or "X").strip().upper() or "X"
+        if gax not in ("X", "Y", "Z", "U", "W"):
+            raise ProtocolError(f"光栅通道 grating_axis 必须是 X/Y/Z/U/W 之一，当前为 {grating_axis!r}")
+
         def read_grating() -> float:
             # 弹窗实时预览只要 CRC 校验通过的一帧（不重复 3 次串口稳定采样），避免每次轮询占光栅串口几百毫秒
-            value = grating_protocol.execute("读取X轴坐标", {
+            value = grating_protocol.execute(f"读取{gax}轴坐标", {
                 "数值格式": "decimal", "稳定次数": 1, "超时毫秒": 800, "重试次数": 0,
             })
             return float(value)
@@ -1282,7 +1299,11 @@ class TestExecutor:
             snap: dict[str, Any] = dict(result) if isinstance(result, dict) else {"state": str(result)}
             if include_grating and grating_protocol is not None:
                 try:
-                    snap["grating_x"] = read_grating()
+                    val = read_grating()
+                    # grating_x 保留为兼容旧前端键，值即当前配置通道读数；新前端读 grating_value
+                    snap["grating_x"] = val
+                    snap["grating_value"] = val
+                    snap["grating_axis"] = gax
                     snap["grating_error"] = ""
                 except Exception as exc:  # noqa: BLE001 - 光栅偶发失败只记提示，外层保留上次有效读数显示
                     snap["grating_error"] = str(exc)
@@ -1297,11 +1318,11 @@ class TestExecutor:
             if str(before.get("state", "")).strip().upper() != "IDLE":
                 raise ProtocolError(f"设备当前状态为 {before.get('state')}，非 Idle：运动中禁止清零光栅尺")
             try:
-                grating_protocol.execute("清零X轴", {
+                grating_protocol.execute(f"清零{gax}轴", {
                     "回读校验": True, "稳定次数": 5, "超时毫秒": 2000, "重试次数": 3,
                 })
             except Exception as exc:  # noqa: BLE001 - 清零回读失败原因透传给操作员
-                raise ProtocolError(f"光栅尺清零或回读校验失败：{exc}") from exc
+                raise ProtocolError(f"光栅 {gax} 通道清零或回读校验失败：{exc}") from exc
             snap = status()
             snap["grating_cleared"] = True
             return snap
@@ -2579,10 +2600,12 @@ class TestExecutor:
                 if action_type == "manual_jog":
                     axes_cfg = list(action.get("axes") or ["X", "Y", "Z"])
                     grating_comm = str(action.get("grating_comm") or "").strip()
+                    grating_axis = str(action.get("grating_axis") or "X").strip().upper() or "X"
                     extra = {
                         "axes": axes_cfg,
                         "step": float(action.get("step") or 1),
                         "feed": float(action.get("feed") or 600),
+                        "grating_axis": grating_axis,
                     }
                     if grating_comm:
                         extra["grating_comm"] = grating_comm
@@ -2591,10 +2614,15 @@ class TestExecutor:
                     def jog_handler(
                         command: str, jparams: dict[str, Any],
                         _cn: str = jog_comm, _ax: list[str] = axes_cfg, _gc: str = grating_comm,
+                        _gax: str = grating_axis,
                     ) -> Any:
                         proto = self._protocol(_cn, protocols, context)
                         gproto = self._protocol(_gc, protocols, context) if _gc else None
-                        return self._run_manual_jog_command(proto, command, jparams or {}, _ax, grating_protocol=gproto)
+                        if _gax == "X":
+                            return self._run_manual_jog_command(proto, command, jparams or {}, _ax, grating_protocol=gproto)
+                        return self._run_manual_jog_command(
+                            proto, command, jparams or {}, _ax, grating_protocol=gproto, grating_axis=_gax,
+                        )
 
                 # manual_jog 面板自身经 /jog 轮询机器状态（且忙时读缓存快照），不再并发跑后台 ? + diagnose 诊断轮询，
                 # 与设备控制 manual_session 的单轮询所有者原则一致，避免多路轮询争抢设备串口/USB 通道

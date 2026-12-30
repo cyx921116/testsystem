@@ -822,7 +822,18 @@ function openPicker(spec: CarveraParamSpec) {
       <label class="pilot-field">
         <span>光栅尺通讯项（可选）</span>
         <input :value="String(action.grating_comm ?? '')" placeholder="如 sad350；填写后弹窗显示光栅读数与清零按钮" @input="update({ grating_comm: inputValue($event) || undefined })">
-        <small class="pilot-field-hint">留空不显示光栅区；光栅固定接读数器 X 通道时填 sad350。</small>
+        <small class="pilot-field-hint">留空不显示光栅区；填 sad350 后按下方的光栅通道显示读数与清零。</small>
+      </label>
+      <label class="pilot-field">
+        <span>光栅尺显示通道</span>
+        <select :value="String(action.grating_axis || 'X')" @change="update({ grating_axis: inputValue($event) === 'X' ? undefined : inputValue($event) })">
+          <option value="X">X 通道（默认）</option>
+          <option value="Y">Y 通道</option>
+          <option value="Z">Z 通道</option>
+          <option value="U">U 通道</option>
+          <option value="W">W 通道</option>
+        </select>
+        <small class="pilot-field-hint">控制弹窗内光栅实时读数与【清零】按钮作用的读数器通道。</small>
       </label>
     </div>
   </template>

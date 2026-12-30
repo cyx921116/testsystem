@@ -717,6 +717,13 @@ def _validate_action(
                 errors.append(f"{path}.grating_comm 不是合法的通讯项名字：{gr_comm!r}")
             elif comm_configs is not None and gr_comm not in comm_configs:
                 errors.append(f"{path}.grating_comm 通讯项不存在：{gr_comm}（请先在通讯配置页新建该通讯项）")
+        gr_axis = action.get("grating_axis")
+        if gr_axis in (None, ""):
+            action.pop("grating_axis", None)
+        elif not isinstance(gr_axis, str) or gr_axis.strip().upper() not in ("X", "Y", "Z", "U", "W"):
+            errors.append(f"{path}.grating_axis 必须是 X/Y/Z/U/W 之一（光栅读数通道，缺省为 X）")
+        else:
+            action["grating_axis"] = gr_axis.strip().upper()
     elif action_type == "input":
         _validate_input_action(action, path, errors)
     elif action_type == "camera_view":
