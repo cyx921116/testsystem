@@ -136,10 +136,10 @@ def compute_flash(db: Any, bounds: dict[str, Any], product: str, station: str) -
     job_window, job_window_params = window_clause("finished_at", bounds, "j")
     job_filters, job_filter_params = filter_clause(product, station, "j")
     for row in db.all(
-        "SELECT j.station_code, j.product_model, j.firmware_name, j.firmware_version, j.firmware_sha256, j.backend, "
+        "SELECT j.station_code, j.device_key, j.product_model, j.firmware_name, j.firmware_version, j.firmware_sha256, j.backend, "
         "j.operator, j.target, j.status, j.manual, j.message, j.duration_ms, j.created_at, j.started_at, j.finished_at "
         f"FROM flash_jobs j WHERE 1 = 1{job_window}{job_filters} "
-        "ORDER BY j.finished_at DESC, j.station_code, j.local_id LIMIT ?",
+        "ORDER BY j.finished_at DESC, j.station_code, j.device_key, j.local_id LIMIT ?",
         (*job_window_params, *job_filter_params, JOB_ROWS),
     ):
         status = str(row["status"] or "")
@@ -184,14 +184,14 @@ def compute_flash(db: Any, bounds: dict[str, Any], product: str, station: str) -
     )["n"])
     raw["active_jobs"] = [
         {
-            "site": "", "station_code": row["station_code"], "sn": row["sn"] or "",
+            "site": "", "station_code": row["station_code"], "device_key": row["device_key"], "sn": row["sn"] or "",
             "firmware_name": row["firmware_name"] or "", "firmware_version": row["firmware_version"] or "",
             "backend": row["backend"] or "", "product_model": row["product_model"] or "",
             "status": row["status"], "progress": int(row["progress"] or 0), "message": row["message"] or "",
             "operator": row["operator"] or "", "created_at": row["created_at"], "started_at": row["started_at"],
         }
         for row in db.all(
-            "SELECT j.station_code, j.sn, j.firmware_name, j.firmware_version, j.backend, j.product_model, j.status, "
+            "SELECT j.station_code, j.device_key, j.sn, j.firmware_name, j.firmware_version, j.backend, j.product_model, j.status, "
             "j.progress, j.message, j.operator, j.created_at, j.started_at "
             f"FROM flash_jobs j WHERE j.status IN ('QUEUED', 'RUNNING'){active_filters} "
             "ORDER BY j.created_at DESC LIMIT ?",

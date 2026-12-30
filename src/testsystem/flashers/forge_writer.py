@@ -404,18 +404,22 @@ class ForgeWriterFlasher(BaseFlasher):
             while not done.wait(2.0):
                 self._tick(on_progress, stage_percent, f"{stage}中… 已 {int(time.monotonic() - started)} 秒")
 
-        threading.Thread(target=heartbeat, name=f"forge-{stage}-beat", daemon=True).start()
-        vid = str(self.config.get("usb_vid") or "1B3F").strip().upper()
-        initial_devices = _present_fortior_devices(vid) if self.config.get("usb_check", True) else set()
-        if self.config.get("usb_check", True) and not initial_devices:
-            raise FlashError(
-                f"未检测到峰岹烧录器（USB VID_{vid}）——USB Debug Adapter 没插好、被拔出或驱动异常"
-            )
-        stall_seconds = float(self.config.get("tool_stall_s", 60) or 0)
-        dialog_stop, dialogs = _start_dialog_watcher(tool)
-        log_stop, log_errors = _start_log_watcher(tool, stall_seconds)
-        usb_stop, usb_events = _start_usb_watcher(initial_devices, vid)
+        stops: list[threading.Event] = []
         try:
+            vid = str(self.config.get("usb_vid") or "1B3F").strip().upper()
+            initial_devices = _present_fortior_devices(vid) if self.config.get("usb_check", True) else set()
+            if self.config.get("usb_check", True) and not initial_devices:
+                raise FlashError(
+                    f"未检测到峰岹烧录器（USB VID_{vid}）——USB Debug Adapter 没插好、被拔出或驱动异常"
+                )
+            stall_seconds = float(self.config.get("tool_stall_s", 60) or 0)
+            dialog_stop, dialogs = _start_dialog_watcher(tool)
+            stops.append(dialog_stop)
+            log_stop, log_errors = _start_log_watcher(tool, stall_seconds)
+            stops.append(log_stop)
+            usb_stop, usb_events = _start_usb_watcher(initial_devices, vid)
+            stops.append(usb_stop)
+            threading.Thread(target=heartbeat, name=f"forge-{stage}-beat", daemon=True).start()
             completed = subprocess.run(
                 line,
                 capture_output=True,
@@ -443,9 +447,8 @@ class ForgeWriterFlasher(BaseFlasher):
         except OSError as exc:
             raise FlashError(f"峰岹烧录工具启动失败：{exc}") from exc
         finally:
-            dialog_stop.set()
-            log_stop.set()
-            usb_stop.set()
+            for stop in stops:
+                stop.set()
             done.set()
         duration = int((time.monotonic() - started) * 1000)
         output = ((completed.stdout or "") + (completed.stderr or "")).strip()

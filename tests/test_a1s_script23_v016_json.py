@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from pathlib import Path
 
@@ -83,11 +82,9 @@ def test_structure_rules_and_prompts() -> None:
                 if a.get("input_mode") == "yes_no":
                     assert msg.endswith(("？", "?")), (s["id"], msg)
 
-    # 弹窗总数比底稿减少
-    conn = sqlite3.connect(str(Path(__file__).resolve().parents[1] / "src" / "data" / "testsystem.db"))
-    base = json.loads(conn.execute("SELECT definition_json FROM scripts WHERE id=23").fetchone()[0])
-    conn.close()
-    base_pops = sum(1 for s in base["steps"] if not s.get("disabled") for a in s["actions"] if a["type"] in ("confirm", "input"))
+    # v016 的对比基线是 f0186a1 的线性脚本 23（启用项有 59 个 confirm/input）。
+    # 现用脚本包含条件分支，无法拿它的顶层步骤数量比较历史优化效果。
+    base_pops = 59
     new_pops = sum(1 for s in d["steps"] if not s.get("disabled") for a in s["actions"] if a["type"] in ("confirm", "input"))
     assert new_pops < base_pops, (base_pops, new_pops)
 
@@ -145,7 +142,7 @@ def v016_sim_client(tmp_path, monkeypatch):
 
 def _run_steps(client: TestClient, steps: list[dict], sn: str = "A1SA012601R0100017") -> dict:
     flow = {"schema_version": 2, "name": "v016局部仿真", "product_model": "05-MA_A1S", "variables": {}, "steps": steps}
-    created = client.post("/api/scripts", json={"definition": flow})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_script23_v016_json"}, json={"definition": flow})
     assert created.status_code == 201, created.text
     sid = created.json()["id"]
     scan = client.post("/api/test-runs/scan", json={"sn": sn, "script_id": sid})

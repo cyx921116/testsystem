@@ -1,271 +1,107 @@
 <script setup lang="ts">
 /**
  * 烧录台：多工位并行手动烧录。
- * 每个工位一张卡片（连接 → 固件 → 身份三步），进度与结果直接显示在本工位卡片里：
- * 提交时记住任务 ID，轮询（700ms）按 ID 绑定；成功后自动清 SN 并聚焦，支持扫码连续作业。
- * 追溯记录（flash_records）在「烧录记录」页签，与流程烧录共用，报告中心按 SN 可查。
+ * 工位与任务绑定保存在跨路由存活的共享 store 中；卡片进度优先按任务 ID 精确解析，
+ * 本地缓存与服务端乐观锁快照双重恢复，切页、刷新、重启后结果不会被静默清掉。
  */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { api } from "../lib/api";
+import { ApiError, api } from "../lib/api";
 import { formatTime } from "../lib/format";
 import type { FirmwareItem, FlashJob, FlashRecordItem, FlasherInfo, SerialPortInfo } from "../lib/types";
 import { data, loadFlasherProfiles, loadFirmware, loadMasterData } from "../stores/data";
 import { productLabel, unifiedProductOptions } from "../lib/products";
 import { hasFeature } from "../stores/session";
-import { toast } from "../stores/toast";
+import { clearToastKey, toast, toastOnce } from "../stores/toast";
 import { confirmDialog } from "../stores/confirm";
 import StatusBadge from "../components/StatusBadge.vue";
 import AppModal from "../components/AppModal.vue";
 import FlashBackendFields from "../components/FlashBackendFields.vue";
 import { BACKEND_FIELDS, PRIMARY_FIELDS, backendDefaults, backendLabels } from "../lib/flashBackends";
 import type { BackendField } from "../lib/flashBackends";
-
-interface JobRow {
-  /** 烧录方式（后端名，如 flashmagic / esptool / forge_writer） */
-  backend: string;
-  /** 主连接参数：串口类为 COMx，pyocd 为目标器件，峰岹为芯片索引，jlink 为器件名 */
-  param: string;
-  /** 产品型号索引："" = 全部产品；选中后固件下拉只显示该产品（含通用固件） */
-  product: string;
-  firmware: string;
-  sn: string;
-  target: string;
-  /** 本行显式设置的连接参数（波特率、器件名、工具路径、校验开关等），提交时写入同名通道 */
-  config: Record<string, any>;
-  /** 本行的任务级烧录选项（擦除/校验/复位/超时），提交时随任务下发；空 = 全走后端默认 */
-  options: Record<string, any>;
-}
+import {
+  SingleFlightPoller,
+  missingBoundJobIds,
+  shouldClearSnOnJobOk,
+} from "../lib/flashBenchState";
+import {
+  benchFreshJobIds,
+  benchJobStatus,
+  benchSubmittedSn,
+  clearAllBoundJobIds,
+  createEmptyBenchRow,
+  ensureFlashBenchLoaded,
+  flashBench,
+  persistFlashBenchNow,
+  rememberBoundJob,
+  rememberBoundJobs,
+  releaseBoundJobBinding,
+  retryFlashBenchSync,
+} from "../stores/flashBench";
+import type { JobRow } from "../stores/flashBench";
 
 const tab = ref<"bench" | "records">("bench");
 const guideOpen = ref(false);
-
-const rows = reactive<JobRow[]>([emptyRow()]);
-/** 正在提交的行下标（各行互不影响：一行在提交，其他行照样能点烧录）。 */
-const submittingRows = ref<number[]>([]);
-/** 每个工位绑定的任务 ID：卡片内进度/结果按它绑定，随工作台状态持久化；
- *  切到别的页面再回来（或刷新页面）仍回到原工位卡片，不会掉到页面底部的「其他进行中任务」。 */
-const rowJobIds = ref<(number | null)[]>([null]);
-/** 切页/刷新后恢复绑定的任务：首次刷新时静默接管已完成的结果，不重复弹成功/失败提示。 */
-const restoredJobIds = new Set<number>();
-/** 工位卡片里的「烧录信息」（连接 / 固件）是否展开；默认收起，让底部进度条成为主角。 */
-const infoOpen = ref<boolean[]>([]);
-const lastStatusByJob = new Map<number, string>();
+const rows = flashBench.rows;
+const rowJobIds = computed(() => flashBench.rowJobIds);
+const benchReady = ref(false);
+const infoOpen = reactive<Record<string, boolean>>({});
+const submittingRowUids = ref<string[]>([]);
 const snRefs: (HTMLInputElement | null)[] = [];
 
 function isInfoOpen(index: number): boolean {
-  return infoOpen.value[index] ?? true;
+  const row = rows[index];
+  return row ? infoOpen[row.uid] ?? true : true;
 }
 
 function toggleInfo(index: number): void {
-  infoOpen.value[index] = !isInfoOpen(index);
+  const row = rows[index];
+  if (row) infoOpen[row.uid] = !isInfoOpen(index);
 }
 
 function isRowSubmitting(index: number): boolean {
-  return submittingRows.value.includes(index);
+  const uid = rows[index]?.uid;
+  return uid ? submittingRowUids.value.includes(uid) : false;
 }
 
-function setRowSubmitting(index: number, value: boolean): void {
-  const rest = submittingRows.value.filter((item) => item !== index);
-  submittingRows.value = value ? [...rest, index] : rest;
+function setRowSubmittingByUid(uid: string, value: boolean): void {
+  const rest = submittingRowUids.value.filter((item) => item !== uid);
+  submittingRowUids.value = value ? [...rest, uid] : rest;
 }
 
-/** 烧录台工作台状态接口：已选工位、连接/固件/SN/槽位与每行「参数」里保存的参数都落库，
- * 每次启动程序（即使换浏览器/清了站点存储）都能恢复上次状态。 */
-const BENCH_STATE_API = "/api/flash-bench";
-/** 浏览器本地缓存（离线兜底 / 首次迁移用），服务端不可用时仍能回填。 */
-const ROWS_MEMORY_KEY = "pilot.flash.rows";
-const JOBS_MEMORY_KEY = "pilot.flash.rowJobIds";
-let benchStateLoaded = false;
-let benchSaveTimer: number | null = null;
-
-interface BenchStateSnapshot {
-  rows: JobRow[];
-  rowJobIds: unknown;
+function isRowActiveOrQueued(index: number): boolean {
+  const status = boundJob(index)?.status;
+  return status === "RUNNING" || status === "QUEUED";
 }
 
-function saveRowsMemory() {
-  try {
-    window.localStorage.setItem(ROWS_MEMORY_KEY, JSON.stringify(rows));
-  } catch {
-    /* 存不进去就算了 */
-  }
+function canRemoveRow(index: number): boolean {
+  return benchReady.value && rows.length > 1 && !isRowSubmitting(index) && !isRowActiveOrQueued(index);
 }
 
-/** 工位绑定任务 ID 统一收成合法正整数或 null（服务端/旧缓存/异常数据都安全回退为空闲）。 */
-function normalizeJobIds(value: unknown, length: number): (number | null)[] {
-  const source = Array.isArray(value) ? value : [];
-  return Array.from({ length }, (_, index) => {
-    const id = source[index];
-    return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null;
-  });
+function removeRowHint(index: number): string {
+  if (isRowActiveOrQueued(index)) return "该工位任务正在排队或烧录，结束并收起后才能移除工位";
+  if (rows.length <= 1) return "烧录台至少保留一个工位";
+  return "移除这个工位（不影响其他工位）";
 }
-
-function rowJobIdsPayload(): (number | null)[] {
-  return rowJobIds.value.map((id) => (
-    typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null
-  ));
-}
-
-function saveJobIdsMemory() {
-  try {
-    window.localStorage.setItem(JOBS_MEMORY_KEY, JSON.stringify(rowJobIdsPayload()));
-  } catch {
-    /* 存不进去就算了 */
-  }
-}
-
-function restoreJobIdsMemory(): unknown {
-  try {
-    const raw = window.localStorage.getItem(JOBS_MEMORY_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-/** 只取需要持久化的字段（不把响应式代理/临时 UI 状态发给后端）。 */
-function rowsPayload(): Record<string, any>[] {
-  return rows.map((row) => ({
-    backend: row.backend,
-    param: row.param,
-    product: row.product,
-    firmware: row.firmware,
-    sn: row.sn,
-    target: row.target,
-    config: { ...(row.config || {}) },
-    options: { ...(row.options || {}) },
-  }));
-}
-
-function restoreStateFromServer(state: unknown): BenchStateSnapshot | null {
-  const source = state as { rows?: unknown; row_job_ids?: unknown } | null;
-  const list = source?.rows;
-  if (!Array.isArray(list) || !list.length) return null;
-  return {
-    rows: list.map((row) => rowFromMemory(row)),
-    rowJobIds: source?.row_job_ids,
-  };
-}
-
-/** 读取服务端保存的烧录台状态；接口不可用（旧后端/离线）时返回 null 走本地缓存。 */
-async function loadRowsState(): Promise<BenchStateSnapshot | null> {
-  try {
-    const state = await api<{ rows?: unknown[]; row_job_ids?: unknown[] }>(BENCH_STATE_API);
-    return restoreStateFromServer(state);
-  } catch {
-    return null;
-  }
-}
-
-async function persistRowsNow(keepalive = false): Promise<void> {
-  if (benchSaveTimer !== null) {
-    window.clearTimeout(benchSaveTimer);
-    benchSaveTimer = null;
-  }
-  if (!benchStateLoaded) return;
-  const body = { rows: rowsPayload(), row_job_ids: rowJobIdsPayload() };
-  try {
-    if (keepalive) {
-      // 页面关闭/切走时用 keepalive，尽量不丢最后一次改动
-      await fetch(BENCH_STATE_API, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        keepalive: true,
-      });
-    } else {
-      await api(BENCH_STATE_API, { method: "PUT", body });
-    }
-  } catch {
-    /* 服务端保存失败时 localStorage 兜底，下次改动再试 */
-  }
-}
-
-/** 防抖保存到服务端：连续输入 SN / 改下拉时合并请求。 */
-function scheduleRowsPersist(): void {
-  if (!benchStateLoaded) return;
-  if (benchSaveTimer !== null) window.clearTimeout(benchSaveTimer);
-  benchSaveTimer = window.setTimeout(() => {
-    benchSaveTimer = null;
-    void persistRowsNow();
-  }, 300);
-}
-
-function flushRowsOnHide(): void {
-  if (!benchStateLoaded) return;
-  void persistRowsNow(true);
-}
-
-/** 由记忆/旧通道还原一行：config 里只放“这行显式设置过”的参数，
- * 没设置过的项在提交时由 backendDefaults / 同名通道里的旧值补齐。 */
-function rowFromMemory(memory: any): JobRow {
-  const backend = memory?.backend && BACKEND_FIELDS[memory.backend] ? String(memory.backend) : "flashmagic";
-  const config = { ...(memory?.config || {}) };
-  const primary = PRIMARY_FIELDS[backend];
-  let param = String(memory?.param ?? "");
-  if (primary?.key) {
-    if (!param) {
-      const value = config[primary.key] ?? backendDefaults(backend)[primary.key];
-      param = value == null ? "" : String(value);
-    }
-    // 主参数由行里的选择负责，不重复存进 config
-    if (primary.key in config) delete config[primary.key];
-  }
-  return {
-    backend,
-    param,
-    // 记忆里的产品可能已从固件仓消失：onMounted 同步时清不到的选择由下拉兜底显示
-    product: String(memory?.product ?? ""),
-    firmware: String(memory?.firmware ?? ""),
-    sn: String(memory?.sn ?? ""),
-    target: String(memory?.target ?? ""),
-    config,
-    options: memory?.options && typeof memory.options === "object" ? { ...(memory.options as Record<string, any>) } : {},
-  };
-}
-
-function restoreMemoryState(): BenchStateSnapshot | null {
-  try {
-    const raw = window.localStorage.getItem(ROWS_MEMORY_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as any[];
-    if (!Array.isArray(parsed) || !parsed.length) return null;
-    const rows = parsed.map((row) => {
-      if (row.backend) return rowFromMemory(row);
-      // 旧版记忆存的是通道名：按通道配置还原成“烧录方式 + 主参数”
-      const profile = (data.flashProfiles?.profiles ?? []).find((entry) => entry.name === row.profile);
-      if (profile) {
-        return rowFromMemory({
-          backend: profile.backend,
-          config: profile.config,
-          firmware: row.firmware,
-          sn: row.sn,
-          target: row.target,
-        });
-      }
-      return rowFromMemory(row);
-    });
-    return { rows, rowJobIds: restoreJobIdsMemory() };
-  } catch {
-    return null;
-  }
-}
-
+const availableBackends = computed(() => flasherList.value.filter((item) => item.name !== "external_tool" || hasFeature("firmware")));
 const activeJobs = ref<FlashJob[]>([]);
 const history = ref<FlashJob[]>([]);
 
-/** 本工位绑定的任务：进行中在 active 里，结束后在 history 里（结果横幅继续显示直到「收起」）。 */
+/** 本工位绑定的任务：进行中在 active 里，结束后优先取精确查询/本地快照，历史列表只作展示补充。 */
 function boundJob(index: number): FlashJob | null {
   const id = rowJobIds.value[index];
   if (id == null) return null;
-  return activeJobs.value.find((job) => job.id === id) || history.value.find((job) => job.id === id) || null;
+  return activeJobs.value.find((job) => job.id === id)
+    || flashBench.boundJobs[id]
+    || history.value.find((job) => job.id === id)
+    || null;
 }
 
 /** 没绑定到任何工位的进行中任务（如刷新页面后仍在跑的任务）：单独一块卡片展示，不丢进度。 */
 const unboundActive = computed(() => activeJobs.value.filter((job) => !rowJobIds.value.includes(job.id)));
 
 function dismissResult(index: number) {
-  rowJobIds.value[index] = null;
+  releaseBoundJobBinding(index);
+  void persistFlashBenchNow();
 }
 
 function focusSn(index: number) {
@@ -350,7 +186,7 @@ async function printRecords() {
 }
 /** 历史/进行中任务的「详情」弹窗（查看完整消息与工具原始输出尾部）。 */
 const detailJob = ref<FlashJob | null>(null);
-let timer: number | null = null;
+let poller: SingleFlightPoller | null = null;
 
 const flasherList = ref<FlasherInfo[]>([]);
 const serialPorts = ref<SerialPortInfo[]>([]);
@@ -363,17 +199,7 @@ function defaultParam(backend: string): string {
 }
 
 function emptyRow(backend = "flashmagic"): JobRow {
-  return {
-    backend,
-    param: defaultParam(backend),
-    product: "",
-    firmware: "",
-    sn: "",
-    target: "",
-    // 只存用户改过的参数；默认值提交时由 backendDefaults 补齐
-    config: {},
-    options: {},
-  };
+  return createEmptyBenchRow(backend);
 }
 
 function primaryOf(backend: string) {
@@ -385,46 +211,40 @@ function onRowBackendChange(row: JobRow) {
   row.config = {};
 }
 
-/** 把最新串口列表应用到下拉，并清掉已经拔掉的串口选择（避免停留在上一台设备的状态）。 */
+/** 只更新串口下拉选项，绝不清空已选串口：烧录器复位/USB 重枚举时 COM 口会短暂消失。 */
 function applySerialPorts(ports: SerialPortInfo[]): void {
   serialPorts.value = ports;
-  const available = new Set(ports.map((port) => port.device));
-  rows.forEach((row) => {
-    if (primaryOf(row.backend).kind === "serialPort" && row.param && !available.has(row.param)) {
-      row.param = "";
-    }
-  });
-  // 行参数弹窗里正在编辑的串口字段也要跟着清
-  const primary = PRIMARY_FIELDS[paramRow.value?.backend ?? ""];
-  if (primary?.kind === "serialPort" && primary.key) {
-    const current = String(paramForm[primary.key] ?? "");
-    if (current && !available.has(current)) paramForm[primary.key] = "";
-  }
 }
 
-/** 后台轮询用：拉取失败（服务抖动）时保留现有列表，下一次再试，不能误清选择。 */
+let portSyncSeq = 0;
+
 async function syncSerialPorts(): Promise<void> {
+  const seq = ++portSyncSeq;
   try {
-    applySerialPorts(await api<SerialPortInfo[]>("/api/serial-ports"));
+    const ports = await api<SerialPortInfo[]>("/api/serial-ports");
+    if (!disposed && seq === portSyncSeq) applySerialPorts(ports);
   } catch {
     /* 下一次轮询再试 */
   }
 }
 
 async function refreshSerialPorts() {
+  const seq = ++portSyncSeq;
   try {
     const ports = await api<SerialPortInfo[]>("/api/serial-ports");
-    applySerialPorts(ports);
+    if (seq === portSyncSeq) applySerialPorts(ports);
     toast(`已刷新串口：${ports.length} 个`, "success");
   } catch (error) {
     toast((error as Error).message, "error");
   }
 }
 
-/** 串口实时刷新：每 1.5 秒同步一次本机串口（页面隐藏时跳过，回来后的下一次轮询立即补上）。 */
 let portTimer: number | null = null;
+let disposed = false;
 function schedulePortSync(): void {
+  if (disposed) return;
   portTimer = window.setTimeout(async () => {
+    if (disposed) return;
     if (!document.hidden) await syncSerialPorts();
     schedulePortSync();
   }, 1500);
@@ -454,7 +274,7 @@ function rowOptionsPayload(row: JobRow): Record<string, any> {
 }
 
 // ---------- 行内烧录参数（串口/波特率/探针等） ----------
-const paramRowIndex = ref<number | null>(null);
+const paramRowUid = ref<string | null>(null);
 const paramForm = reactive<Record<string, any>>({});
 const paramShowAdvanced = ref(false);
 const paramTesting = ref(false);
@@ -462,15 +282,15 @@ const paramResult = reactive<{ kind: "" | "success" | "error"; text: string }>({
 /** 本行的任务级烧录选项（与连接参数分开保存）：全默认时提交等价于不传 options。 */
 const paramOptions = reactive({ erase: true, verify: true, reset: true, timeout_ms: "" });
 
-const paramRow = computed(() => (paramRowIndex.value === null ? null : rows[paramRowIndex.value] ?? null));
+const paramRow = computed(() => (paramRowUid.value === null ? null : rows.find((row) => row.uid === paramRowUid.value) ?? null));
 const paramFields = computed<BackendField[]>(() => BACKEND_FIELDS[paramRow.value?.backend ?? ""] ?? []);
-const paramRowNumber = computed(() => (paramRowIndex.value ?? 0) + 1);
+const paramRowNumber = computed(() => Math.max(0, rows.findIndex((row) => row.uid === paramRowUid.value)) + 1);
 const paramHasAdvanced = computed(() => paramFields.value.some((field) => field.advanced));
 /** 打开某一行的“参数”弹窗：值从行内 config 取，主参数以行里当前选择为准。 */
 function openRowParams(index: number) {
   const row = rows[index];
   if (!row) return;
-  paramRowIndex.value = index;
+  paramRowUid.value = row.uid;
   Object.keys(paramForm).forEach((key) => delete paramForm[key]);
   const source = { ...backendDefaults(row.backend), ...(row.config || {}) };
   (BACKEND_FIELDS[row.backend] ?? []).forEach((field) => {
@@ -515,11 +335,14 @@ function saveRowParams() {
   Object.entries(row.config || {}).forEach(([key, value]) => {
     if (!fieldKeys.has(key)) config[key] = value;
   });
-  row.config = config;
   const primary = PRIMARY_FIELDS[row.backend];
-  if (primary?.key) row.param = paramForm[primary.key] == null ? "" : String(paramForm[primary.key]);
+  if (primary?.key) {
+    row.param = paramForm[primary.key] == null ? "" : String(paramForm[primary.key]);
+    delete config[primary.key];
+  }
+  row.config = config;
   row.options = collectRowOptions();
-  paramRowIndex.value = null;
+  paramRowUid.value = null;
   toast("本工位烧录参数已保存，提交时随任务下发", "success");
 }
 
@@ -546,7 +369,7 @@ async function testRowParams() {
   try {
     const response = await api<{ ok: boolean; message: string }>("/api/flasher/test", {
       method: "POST",
-      body: { backend: row.backend, config: collectParamConfig() },
+      body: { backend: row.backend, config: { ...(row.config || {}), ...collectParamConfig() } },
     });
     paramResult.kind = response.ok ? "success" : "error";
     paramResult.text = response.message;
@@ -574,7 +397,9 @@ function firmwareRole(item: FirmwareItem): "" | "引导程序" | "应用程序" 
 
 /** 行内固件选择的定位：值是条目 ID（提交即钉住这一版）；旧记忆里存的固件名也认（按名跟当前版本）。 */
 function firmwareByIdOrRef(ref: string): FirmwareItem | undefined {
-  return data.firmware.find((entry) => entry.id === ref || entry.name === ref);
+  return data.firmware.find((entry) => entry.id === ref)
+    || data.firmware.find((entry) => entry.name === ref && entry.active)
+    || data.firmware.find((entry) => entry.name === ref);
 }
 
 function firmwareRoleByName(name: string): string {
@@ -643,7 +468,7 @@ function jobStateText(index: number): string {
 function progressMessage(index: number): string {
   const job = boundJob(index);
   if (!job) return "扫描 SN 后回车或点「烧录」开始";
-  if (job.status === "QUEUED") return `${job.profile} 正被其他任务占用，排队等待空闲…`;
+  if (job.status === "QUEUED") return job.message || `${job.profile} 排队等待执行…`;
   if (job.status === "RUNNING") return job.message || "…";
   if (job.status === "OK") return `${job.sn || "—"} 烧录成功 · 耗时 ${durationText(job.details?.duration_ms)} · 可扫下一台`;
   if (job.status === "FAIL") return `${job.sn || "—"} 烧录失败：${job.message || "请查看详情"}`;
@@ -768,174 +593,220 @@ function roleHint(name: string): string {
 }
 
 onMounted(async () => {
+  disposed = false;
   await Promise.all([loadFlasherProfiles(false), loadFirmware()]);
-  // 产品主数据（本地 + MES 云端）作为产品索引来源之一；没权限/没配置时静默跳过
+  if (disposed) return;
   void loadMasterData().catch(() => undefined);
   try {
     const [flashers, ports] = await Promise.all([
       api<FlasherInfo[]>("/api/flashers"),
       api<SerialPortInfo[]>("/api/serial-ports").catch(() => [] as SerialPortInfo[]),
     ]);
+    if (disposed) return;
     flasherList.value = flashers;
     serialPorts.value = ports;
   } catch (error) {
-    toast((error as Error).message, "error");
+    if (!disposed) toast((error as Error).message, "error");
   }
-  // 程序启动/切页返回时优先恢复后端保存的上次状态（换浏览器/清缓存也不丢）；旧数据或服务端不可用时退回本地缓存
-  const serverState = await loadRowsState();
-  const remembered = serverState ?? restoreMemoryState();
-  if (remembered) {
-    rows.splice(0, rows.length, ...remembered.rows);
-    rowJobIds.value = normalizeJobIds(remembered.rowJobIds, remembered.rows.length);
-  } else {
-    rows.splice(0, rows.length, emptyRow());
-    rowJobIds.value = [null];
-  }
-  // 恢复出来的绑定任务交给首次刷新静默接管：进行中的继续在工位卡片显示进度，已完成的直接展示结果不重复弹提示
-  restoredJobIds.clear();
-  rowJobIds.value.forEach((id) => { if (id != null) restoredJobIds.add(id); });
-  // 已配置好的工位默认收起连接/固件配置（把空间留给进度）；缺项的新工位保持展开，方便直接补全
-  infoOpen.value = rows.map((row, index) => Boolean(rowValidationError(row, index)));
-  // 后端目录加载后兜底：记忆里的后端不存在（比如驱动没装/版本变化）就换成第一个可用后端
-  const available = new Set(flasherList.value.map((item) => item.name));
-  rows.forEach((row) => {
-    if (!row.backend || !available.has(row.backend)) {
-      row.backend = flasherList.value[0]?.name || "";
-      row.param = defaultParam(row.backend);
-      row.config = {};
-    }
+  await ensureFlashBenchLoaded();
+  if (disposed) return;
+  rows.forEach((row, index) => {
+    if (!(row.uid in infoOpen)) infoOpen[row.uid] = Boolean(rowValidationError(row, index));
   });
-  // 记忆里的串口可能已经不在了：先同步一次，再开始实时刷新
-  await syncSerialPorts();
-  schedulePortSync();
   restoreRecordQuery();
-  benchStateLoaded = true;
-  // 首次加载（含从旧版本 localStorage 迁移、或后端兜底修正后的结果）回写一份，保证两端一致
-  saveRowsMemory();
-  saveJobIdsMemory();
-  void persistRowsNow();
-  window.addEventListener("pagehide", flushRowsOnHide);
-  await Promise.all([refresh(), loadRecords()]);
+  schedulePortSync();
+  poller = new SingleFlightPoller(refreshSnapshot, () => (activeJobs.value.length ? 700 : 5000), {
+    onError: handlePollError,
+  });
+  poller.start();
+  await poller.whenIdle();
+  if (disposed) return;
+  benchReady.value = true;
+  void loadRecords();
 });
 
-watch(rows, () => {
-  saveRowsMemory();
-  scheduleRowsPersist();
-}, { deep: true });
-watch(rowJobIds, () => {
-  saveJobIdsMemory();
-  scheduleRowsPersist();
-}, { deep: true });
 watch(recordQuery, saveRecordQuery, { deep: true });
 
 onUnmounted(() => {
-  if (timer !== null) window.clearTimeout(timer);
-  if (portTimer !== null) window.clearTimeout(portTimer);
-  window.removeEventListener("pagehide", flushRowsOnHide);
-  // 切到其他页面时任务还在跑：把工位绑定的任务 ID 一起落库，回到烧录台还在原工位显示进度
-  if (benchStateLoaded) void persistRowsNow(true);
+  disposed = true;
+  poller?.stop();
+  poller = null;
+  if (portTimer !== null) {
+    window.clearTimeout(portTimer);
+    portTimer = null;
+  }
 });
 
-/** 轮询：有任务在跑 700ms 一查，空闲时放缓到 5s。
- *  顺带盯每个工位绑定任务的状态落点：成功清 SN 聚焦扫码、失败保留 SN 提示重试。 */
-async function refresh() {
-  try {
-    const [active, past] = await Promise.all([
-      api<FlashJob[]>("/api/flash-jobs/active"),
-      api<FlashJob[]>("/api/flash-jobs?limit=30"),
-    ]);
-    activeJobs.value = active;
-    history.value = past;
-    rows.forEach((row, index) => {
-      const jobId = rowJobIds.value[index];
-      if (jobId == null) return;
-      const job = active.find((item) => item.id === jobId) || past.find((item) => item.id === jobId);
-      if (!job) {
-        // 绑定的任务已不在进行中/最近历史里（历史被清除或太久远）：解除绑定，让工位回到空闲
-        rowJobIds.value[index] = null;
-        lastStatusByJob.delete(jobId);
-        restoredJobIds.delete(jobId);
-        return;
-      }
-      const previous = lastStatusByJob.get(job.id);
-      const restored = restoredJobIds.has(job.id);
-      if (job.status === "OK" && previous !== "OK") {
-        row.sn = "";
-        if (!restored) {
-          toast(`工位 ${index + 1} 烧录成功（${durationText(job.details?.duration_ms)}）—— SN 已清空，请扫码下一台`, "success");
-          focusSn(index);
-        }
-      } else if (job.status === "FAIL" && previous !== "FAIL") {
-        if (!restored) toast(`工位 ${index + 1} 烧录失败：${job.message || "详情见工位卡片"}`, "error");
-      } else if (job.status === "CANCELLED" && previous !== "CANCELLED") {
-        rowJobIds.value[index] = null;
-      }
-      lastStatusByJob.set(job.id, job.status);
-      restoredJobIds.delete(job.id);
-    });
-    if (previousActive > 0 && active.length === 0) void loadRecords();
-    previousActive = active.length;
-  } catch (error) {
-    toast((error as Error).message, "error");
+function handlePollError(error: unknown): boolean {
+  if (disposed) return false;
+  const status = error instanceof ApiError ? error.status : undefined;
+  if (status === 401 || status === 403) {
+    poller?.stop();
+    if (status === 403) toastOnce("flash-bench-poll-403", (error as Error).message || "没有烧录台访问权限", "error");
+    return false;
   }
-  timer = window.setTimeout(refresh, activeJobs.value.length ? 700 : 5000);
+  toastOnce("flash-bench-poll", (error as Error).message || "烧录任务刷新失败", "error");
+  return true;
+}
+
+async function refreshSnapshot(): Promise<void> {
+  const [active, past] = await Promise.all([
+    api<FlashJob[]>("/api/flash-jobs/active"),
+    api<FlashJob[]>("/api/flash-jobs?limit=30"),
+  ]);
+  if (disposed) return;
+  clearToastKey("flash-bench-poll");
+  activeJobs.value = active;
+  history.value = past;
+  const initialIds = flashBench.rowJobIds.slice();
+  const boundSet = new Set(initialIds.filter((id): id is number => id != null));
+  rememberBoundJobs(active.filter((job) => boundSet.has(job.id)).concat(past.filter((job) => boundSet.has(job.id))));
+
+  const missingIds = missingBoundJobIds(initialIds, active, past).filter((id) => {
+    const cached = flashBench.boundJobs[id];
+    return !cached || cached.status === "QUEUED" || cached.status === "RUNNING";
+  });
+  const fetched = new Map<number, FlashJob>();
+  const notFound = new Set<number>();
+  if (missingIds.length) {
+    const results = await Promise.all(missingIds.map(async (id) => {
+      try {
+        const job = await api<FlashJob>(`/api/flash-jobs/${id}`);
+        return { id, job, found: true };
+      } catch (error) {
+        return { id, job: null, found: false, notFound: error instanceof ApiError && error.status === 404 };
+      }
+    }));
+    results.forEach((item) => {
+      if (item.job) fetched.set(item.id, item.job);
+      else if (item.notFound) notFound.add(item.id);
+    });
+    if (fetched.size) rememberBoundJobs([...fetched.values()]);
+  }
+  if (disposed) return;
+
+  const entries = rows.map((row, index) => ({ uid: row.uid, jobId: flashBench.rowJobIds[index] }));
+  let completedChanged = false;
+  entries.forEach((entry) => {
+    const jobId = entry.jobId;
+    if (jobId == null) return;
+    const index = rows.findIndex((row) => row.uid === entry.uid);
+    if (index < 0 || flashBench.rowJobIds[index] !== jobId) return;
+    const job = active.find((job) => job.id === jobId)
+      || fetched.get(jobId)
+      || past.find((job) => job.id === jobId)
+      || null;
+    const row = rows[index];
+    if (!job) {
+      if (notFound.has(jobId) && !flashBench.boundJobs[jobId]) releaseBoundJobBinding(index);
+      return;
+    }
+    const hadStatus = benchJobStatus.has(job.id);
+    const freshSubmitted = benchFreshJobIds.has(job.id);
+    const previous = hadStatus ? benchJobStatus.get(job.id) : (freshSubmitted ? "QUEUED" : undefined);
+    benchJobStatus.set(job.id, job.status);
+    benchFreshJobIds.delete(job.id);
+    if (job.status === "OK" && previous !== "OK") {
+      completedChanged = true;
+      if (hadStatus || freshSubmitted) {
+        const clearSn = shouldClearSnOnJobOk(row.sn, job.sn, benchSubmittedSn.get(job.id));
+        if (clearSn) row.sn = "";
+        toast(
+          clearSn
+            ? `工位 ${index + 1} 烧录成功（${durationText(job.details?.duration_ms)}）—— SN 已清空，请扫码下一台`
+            : `工位 ${index + 1} 烧录成功（${durationText(job.details?.duration_ms)}），工位中预输入的新 SN 已保留`,
+          "success",
+        );
+        if (clearSn) focusSn(index);
+      }
+    } else if (job.status === "FAIL" && previous !== "FAIL") {
+      completedChanged = true;
+      if (hadStatus || freshSubmitted) toast(`工位 ${index + 1} 烧录失败：${job.message || "详情见工位卡片"}`, "error");
+    } else if (job.status === "CANCELLED" && previous !== "CANCELLED") {
+      completedChanged = true;
+      if (hadStatus || freshSubmitted) toast(`工位 ${index + 1} 排队任务已取消`, "");
+    }
+  });
+  if ((previousActive > 0 && active.length === 0) || completedChanged) void loadRecords();
+  previousActive = active.length;
+}
+
+async function refresh(): Promise<void> {
+  if (poller) {
+    await poller.trigger();
+  } else {
+    try {
+      await refreshSnapshot();
+    } catch (error) {
+      handlePollError(error);
+    }
+  }
 }
 
 function addRow() {
-  rows.push(emptyRow());
-  rowJobIds.value.push(null);
-  // 新工位还没配置：默认展开烧录信息
-  infoOpen.value.push(true);
+  if (!benchReady.value) return;
+  if (rows.length >= 64) {
+    toast("烧录台最多支持 64 个工位", "error");
+    return;
+  }
+  const row = emptyRow();
+  rows.push(row);
+  flashBench.rowJobIds.push(null);
+  infoOpen[row.uid] = true;
 }
 
 function removeRow(index: number) {
-  if (isRowSubmitting(index)) return;
+  const row = rows[index];
+  if (!row || !canRemoveRow(index)) return;
   rows.splice(index, 1);
-  rowJobIds.value.splice(index, 1);
-  infoOpen.value.splice(index, 1);
+  flashBench.rowJobIds.splice(index, 1);
+  delete infoOpen[row.uid];
   snRefs.splice(index, 1);
-  // 下标整体前移：正在提交的标记跟着挪一位
-  submittingRows.value = submittingRows.value
-    .filter((item) => item !== index)
-    .map((item) => (item > index ? item - 1 : item));
-  if (!rows.length) {
-    rows.push(emptyRow());
-    rowJobIds.value.push(null);
-    infoOpen.value.push(true);
-  }
+  if (paramRowUid.value === row.uid) paramRowUid.value = null;
 }
 
 /** 校验单行并返回错误消息；通过返回空串。 */
 function rowValidationError(row: JobRow, index: number): string {
   if (!row.backend) return `工位 ${index + 1} 没有选择烧录方式`;
+  if (row.backend === "external_tool" && !hasFeature("firmware")) return `工位 ${index + 1} 自定义外部命令烧录需要固件管理权限，请换烧录方式`;
+  if (flasherList.value.length && !flasherList.value.some((item) => item.name === row.backend)) {
+    return `工位 ${index + 1} 的烧录方式 ${row.backend} 当前不可用`;
+  }
   const primary = primaryOf(row.backend);
   if (primary.kind === "serialPort" && !row.param) return `工位 ${index + 1} 请选择烧录串口`;
   const requiredField = (BACKEND_FIELDS[row.backend] ?? []).find((field) => field.required && field.key === primary.key);
   if (requiredField && !String(row.param ?? "").trim()) return `工位 ${index + 1} 请填写${primary.label}`;
   if (!row.firmware) return `工位 ${index + 1} 没有选择固件`;
+  if (data.firmware.length && !firmwareByIdOrRef(row.firmware)) {
+    return `工位 ${index + 1} 选择的固件已不在固件仓，请重新选择`;
+  }
+  if (row.sn.trim().length > 64) return `工位 ${index + 1} SN 不能超过 64 个字符`;
+  if (row.target.trim().length > 64) return `工位 ${index + 1} 槽位不能超过 64 个字符`;
+  if (row.product.trim().length > 64) return `工位 ${index + 1} 产品型号不能超过 64 个字符`;
   return "";
 }
 
-/** 烧录单个工位：只提交这一行的任务，其他工位不受影响（并行上限与串口互斥由后台把关）。 */
+/** 烧录单个工位：按 uid 定位工位，提交期间其他工位增删也不会把任务绑到错卡片。 */
 async function flashRow(index: number) {
+  if (!benchReady.value) return;
   const row = rows[index];
   if (!row || isRowSubmitting(index)) return;
+  const rowUid = row.uid;
   const problem = rowValidationError(row, index);
   if (problem) {
-    infoOpen.value[index] = true;
+    infoOpen[row.uid] = true;
     toast(problem, "error");
     return;
   }
-  // 开始烧录后把连接/固件配置收起，卡片主要留给进度
-  infoOpen.value[index] = false;
-  setRowSubmitting(index, true);
+  infoOpen[row.uid] = false;
+  setRowSubmittingByUid(rowUid, true);
   try {
-    // 串口等参数随任务下发：烧录通道是流程用的预设，不再为这一行生成 / 改写通道
+    const inputSn = row.sn.trim();
     const item = {
       backend: row.backend,
       config: effectiveConfig(row),
       firmware: row.firmware.trim(),
-      sn: row.sn.trim(),
+      sn: inputSn,
       target: row.target.trim(),
       product_model: row.product.trim(),
       options: rowOptionsPayload(row),
@@ -943,19 +814,19 @@ async function flashRow(index: number) {
     const created = await api<FlashJob[]>("/api/flash-jobs", { method: "POST", body: { items: [item] } });
     const job = created[0];
     if (job) {
-      rowJobIds.value[index] = job.id;
-      lastStatusByJob.set(job.id, job.status);
-      saveJobIdsMemory();
+      const currentIndex = rows.findIndex((entry) => entry.uid === rowUid);
+      if (currentIndex >= 0) flashBench.rowJobIds[currentIndex] = job.id;
+      benchSubmittedSn.set(job.id, inputSn);
+      benchFreshJobIds.add(job.id);
+      rememberBoundJob(job);
+      toast(`工位 ${index + 1} 已提交（任务 #${job.id}）`, "success");
+      void persistFlashBenchNow();
+      await refresh();
     }
-    toast(`工位 ${index + 1} 已提交（任务 #${job?.id ?? "?"}）`, "success");
-    // 保留行内选择（烧录方式/串口/固件/SN/槽位），重复烧同一工位不用重选
-    saveRowsMemory();
-    void persistRowsNow();
-    await refresh();
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
-    setRowSubmitting(index, false);
+    setRowSubmittingByUid(rowUid, false);
   }
 }
 
@@ -981,14 +852,16 @@ async function clearHistory() {
   try {
     const result = await api<{ cleared: number; message: string }>("/api/flash-jobs", { method: "DELETE" });
     toast(result.message || `已清除 ${result.cleared} 条历史任务`, "success");
-    rowJobIds.value = rowJobIds.value.map(() => null);
+    clearAllBoundJobIds();
+    void persistFlashBenchNow();
+    Object.keys(flashBench.boundJobs).forEach((key) => delete flashBench.boundJobs[key]);
     await refresh();
   } catch (error) {
     toast((error as Error).message, "error");
   }
 }
 
-/** 删除单条历史任务行（追溯保留）。 */
+/** 删除单条历史任务行（追溯保留）；若该任务正钉在工位卡片上，卡片保留结果直到点「收起」。 */
 async function removeHistoryRow(job: FlashJob) {
   const ok = await confirmDialog({
     title: "删除这条历史任务？",
@@ -1107,15 +980,25 @@ function toolOutput(job: FlashJob): string {
         <span class="port-chip"><span class="port-dot" />已检测 {{ serialPorts.length }} 个串口</span>
         <button class="btn btn-small btn-ghost" type="button" @click="refreshSerialPorts">刷新串口</button>
         <span class="spacer" />
-        <button class="btn btn-secondary" type="button" @click="addRow">＋ 添加工位</button>
+        <button class="btn btn-secondary" type="button" :disabled="!benchReady" @click="addRow">＋ 添加工位</button>
       </div>
       <p v-if="!flasherList.length" class="empty-note error">没有可用的烧录后端（检查驱动是否安装）</p>
+      <p v-if="flashBench.serverLoadError" class="bench-state-warning" role="status">
+        <span>{{ flashBench.serverLoadError }}</span>
+        <button class="btn btn-small btn-secondary" type="button" @click="retryFlashBenchSync">重试同步</button>
+      </p>
+      <p v-if="flashBench.saveError" class="bench-state-warning" role="alert">
+        <span>{{ flashBench.saveError }}</span>
+        <button class="btn btn-small btn-secondary" type="button" @click="persistFlashBenchNow">立即重试</button>
+      </p>
+
+      <p v-if="!flashBench.loaded" class="empty-note">正在恢复烧录台工位…</p>
 
       <!-- 工位卡片：三步分组 + 卡片内进度/结果 -->
       <div class="stations">
         <article
           v-for="(row, index) in rows"
-          :key="index"
+          :key="row.uid"
           class="station"
           :class="{
             running: boundJob(index)?.status === 'RUNNING',
@@ -1135,8 +1018,8 @@ function toolOutput(job: FlashJob): string {
               :title="isInfoOpen(index) ? '收起连接与固件配置，突出烧录进度' : '展开连接与固件配置'"
               @click="toggleInfo(index)"
             >{{ isInfoOpen(index) ? "收起烧录信息 ▴" : "烧录信息 ▾" }}</button>
-            <button class="link-btn" type="button" :aria-label="`工位 ${index + 1} 烧录参数`" @click="openRowParams(index)">参数</button>
-            <button class="link-btn muted" type="button" :disabled="rows.length <= 1 || isRowSubmitting(index)" @click="removeRow(index)">移除</button>
+            <button class="link-btn" type="button" :disabled="!benchReady" :aria-label="`工位 ${index + 1} 烧录参数`" @click="openRowParams(index)">参数</button>
+            <button class="link-btn muted" type="button" :disabled="!canRemoveRow(index)" :title="removeRowHint(index)" @click="removeRow(index)">移除</button>
           </div>
 
           <!-- 收起后的一行摘要：连接方式/串口 + 当前固件，展开时看到完整下拉 -->
@@ -1145,7 +1028,7 @@ function toolOutput(job: FlashJob): string {
             <span class="summary-item" :title="rowFirmwareSummary(row)"><span class="summary-key">固件</span>{{ rowFirmwareSummary(row) }}</span>
           </div>
 
-          <div class="station-body">
+          <fieldset class="station-body bench-fieldset" :disabled="!benchReady">
             <div v-show="isInfoOpen(index)" class="station-info">
               <div class="step">
                 <span class="step-no">1</span>
@@ -1153,7 +1036,11 @@ function toolOutput(job: FlashJob): string {
                   <div class="step-l">连接</div>
                   <div class="step-row">
                     <select v-model="row.backend" :aria-label="`工位 ${index + 1} 烧录方式`" @change="onRowBackendChange(row)">
-                      <option v-for="item in flasherList" :key="item.name" :value="item.name">
+                      <option value="" disabled>选择烧录方式</option>
+                      <option v-if="row.backend && !availableBackends.some((item) => item.name === row.backend)" :value="row.backend">
+                        {{ backendLabels[row.backend] || row.backend }}（当前不可用）
+                      </option>
+                      <option v-for="item in availableBackends" :key="item.name" :value="item.name">
                         {{ backendLabels[item.name] || item.name }}{{ item.driver_available ? "" : "（驱动缺失）" }}
                       </option>
                     </select>
@@ -1238,7 +1125,7 @@ function toolOutput(job: FlashJob): string {
                 </div>
               </div>
             </div>
-          </div>
+          </fieldset>
 
           <div class="station-foot">
             <span class="scan-hint">{{ boundJob(index)?.status === "OK" ? "✓ 扫下一台的 SN 即可连续作业" : "SN 回车 = 直接烧录" }}</span>
@@ -1248,7 +1135,7 @@ function toolOutput(job: FlashJob): string {
               type="button"
               title="只烧录这个工位；其他工位互不影响（同串口一次只烧一台，不同串口可并行）"
               :aria-label="`工位 ${index + 1} 开始烧录`"
-              :disabled="isRowSubmitting(index) || !flasherList.length || !data.firmware.length || boundJob(index)?.status === 'RUNNING' || boundJob(index)?.status === 'QUEUED'"
+              :disabled="!benchReady || isRowSubmitting(index) || !flasherList.length || !data.firmware.length || boundJob(index)?.status === 'RUNNING' || boundJob(index)?.status === 'QUEUED'"
               @click="flashRow(index)"
             >
               {{ isRowSubmitting(index) ? "提交中…" : boundJob(index)?.status === "RUNNING" ? "烧录中…" : boundJob(index)?.status === "QUEUED" ? "排队中…" : boundJob(index)?.status === "FAIL" ? "重新烧录" : "烧 录" }}
@@ -1264,6 +1151,7 @@ function toolOutput(job: FlashJob): string {
               'state-running': boundJob(index)?.status === 'RUNNING',
               'state-ok': boundJob(index)?.status === 'OK',
               'state-fail': boundJob(index)?.status === 'FAIL',
+              'state-cancelled': boundJob(index)?.status === 'CANCELLED',
               'progress-stalled': isStalled(index),
             }"
           >
@@ -1273,8 +1161,8 @@ function toolOutput(job: FlashJob): string {
               <span v-if="boundJob(index)?.status === 'RUNNING'" class="progress-elapsed">已 {{ elapsedText(boundJob(index)!) }}</span>
               <span class="spacer" />
               <button v-if="boundJob(index)?.status === 'QUEUED'" class="btn btn-small btn-secondary" @click="cancel(boundJob(index)!)">取消排队</button>
-              <button v-if="boundJob(index)?.status === 'OK' || boundJob(index)?.status === 'FAIL'" class="btn btn-small btn-secondary" @click="detailJob = boundJob(index)">详情</button>
-              <button v-if="boundJob(index)?.status === 'OK' || boundJob(index)?.status === 'FAIL'" class="btn btn-small btn-ghost" @click="dismissResult(index)">收起</button>
+              <button v-if="boundJob(index)?.status === 'OK' || boundJob(index)?.status === 'FAIL' || boundJob(index)?.status === 'CANCELLED'" class="btn btn-small btn-secondary" @click="detailJob = boundJob(index)">详情</button>
+              <button v-if="boundJob(index)?.status === 'OK' || boundJob(index)?.status === 'FAIL' || boundJob(index)?.status === 'CANCELLED'" class="btn btn-small btn-ghost" @click="dismissResult(index)">收起</button>
             </div>
             <div class="progress-track station-progress-track" role="progressbar" :aria-valuenow="jobProgress(index)" aria-valuemin="0" aria-valuemax="100">
               <div class="progress-fill" :style="{ width: `${jobProgress(index)}%` }" />
@@ -1437,11 +1325,11 @@ function toolOutput(job: FlashJob): string {
 
     <!-- 工位烧录参数：波特率/器件名/工具路径/校验开关等，随任务下发 -->
     <AppModal
-      :open="paramRowIndex !== null"
+      :open="paramRowUid !== null"
       :title="paramRow ? `工位 ${paramRowNumber} · ${backendLabels[paramRow.backend] || paramRow.backend}` : ''"
       eyebrow="STATION PARAMETERS"
       width="720px"
-      @close="paramRowIndex = null"
+      @close="paramRowUid = null"
     >
       <template v-if="paramRow">
         <p class="param-hint">
@@ -1478,7 +1366,7 @@ function toolOutput(job: FlashJob): string {
         <button class="btn btn-secondary" type="button" :disabled="paramTesting" @click="testRowParams">
           {{ paramTesting ? "检查中…" : "测试连接" }}
         </button>
-        <button class="btn btn-ghost" type="button" @click="paramRowIndex = null">取消</button>
+        <button class="btn btn-ghost" type="button" @click="paramRowUid = null">取消</button>
         <button class="btn btn-primary" type="button" @click="saveRowParams">保存参数</button>
       </template>
     </AppModal>
@@ -1615,6 +1503,12 @@ function toolOutput(job: FlashJob): string {
 @keyframes station-config-pulse { 50% { border-color: var(--running); box-shadow: 0 0 0 2px color-mix(in srgb, var(--running) 15%, transparent), 0 0 24px color-mix(in srgb, var(--running) 24%, transparent); } }
 
 .station-body { padding: 12px 14px; display: grid; gap: 12px; }
+.bench-fieldset { margin: 0; border: 0; min-width: 0; }
+.bench-state-warning {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+  margin: 0 0 12px; padding: 9px 12px; border: 1px solid var(--warning); border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface)); color: var(--text-2); font-size: 12.5px;
+}
 .station-info { display: grid; gap: 12px; }
 .step { display: flex; gap: 10px; }
 .step-no {
@@ -1687,6 +1581,7 @@ function toolOutput(job: FlashJob): string {
 .station-progress.state-fail .progress-state,
 .station-progress.state-fail .progress-pct { color: var(--fail); }
 .station-progress.state-fail .progress-fill { background: var(--fail); }
+.station-progress.state-cancelled .progress-state, .station-progress.state-cancelled .progress-pct { color: var(--warning); }
 .station-progress.progress-stalled .progress-state,
 .station-progress.progress-stalled .progress-pct { color: var(--warning); }
 .station-progress.progress-stalled .progress-fill { background: var(--warning); animation: flash-pulse 1.2s ease-in-out infinite; }

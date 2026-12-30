@@ -155,7 +155,7 @@ def test_debug_mode_blocks_sync_manager(api) -> None:
 def test_debug_mode_skips_run_outbox(api) -> None:
     """调试模式开着时运行（含单步调试）不打包进发件箱；关掉后恢复入队——对照用例证明是开关在起作用。"""
     database, admin = api
-    script = admin.post("/api/scripts", json={"definition": one_step_script()})
+    script = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_debug_mode"}, json={"definition": one_step_script()})
     assert script.status_code == 201, script.text
     script_id = script.json()["id"]
 

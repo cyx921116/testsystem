@@ -142,25 +142,25 @@ def test_sync_disables_mes_rows_missing_from_response(isolated_api: Database, mo
 def test_script_binding_validation(isolated_api: Database) -> None:
     client = admin_client()
     # 主数据为空时保持自由文本（向后兼容）
-    free = client.post("/api/scripts", json={"definition": script_definition("WHATEVER-1")})
+    free = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("WHATEVER-1")})
     assert free.status_code == 201, free.text
 
     sync(client)
-    unknown = client.post("/api/scripts", json={"definition": script_definition("NOT-IN-MES")})
+    unknown = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("NOT-IN-MES")})
     assert unknown.status_code == 422
     client.put("/api/mes/products/SIM-300", json={"enabled": False})
-    rejected = client.post("/api/scripts", json={"definition": script_definition("SIM-300")})
+    rejected = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("SIM-300")})
     assert rejected.status_code == 422
     client.put("/api/mes/products/SIM-300", json={"enabled": True})
 
-    unknown_station = client.post("/api/scripts", json={"definition": script_definition("SIM-200", "NO-SUCH")})
+    unknown_station = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("SIM-200", "NO-SUCH")})
     assert unknown_station.status_code == 422
 
-    first = client.post("/api/scripts", json={"definition": script_definition("SIM-200", "ICT-01")})
+    first = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("SIM-200", "ICT-01")})
     assert first.status_code == 201, first.text
     assert first.json()["station_code"] == "ICT-01"
     # 同产品同工站可以绑定多个启用流程：执行台按「产品 + 工站」列出全部候选，由操作员选用哪个
-    second = client.post("/api/scripts", json={
+    second = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={
         "definition": dict(script_definition("SIM-200", "ICT-01"), name="ICT-01 第二流程"),
     })
     assert second.status_code == 201, second.text
@@ -168,41 +168,41 @@ def test_script_binding_validation(isolated_api: Database) -> None:
     bound = client.get("/api/scripts").json()
     assert {item["name"] for item in bound if item["station_code"] == "ICT-01"} == {"SIM-200 测试流程", "ICT-01 第二流程"}
     # 同产品不同工站可以各建流程
-    other_station = client.post("/api/scripts", json={"definition": script_definition("SIM-200", "STATION-01")})
+    other_station = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("SIM-200", "STATION-01")})
     assert other_station.status_code == 201
     # 未绑定工站的流程保持原有自由模式，允许同产品多个启用流程
-    unbound = client.post("/api/scripts", json={"definition": script_definition("SIM-200")})
+    unbound = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("SIM-200")})
     assert unbound.status_code == 201
-    duplicate_unbound = client.post("/api/scripts", json={"definition": script_definition("SIM-200")})
+    duplicate_unbound = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("SIM-200")})
     assert duplicate_unbound.status_code == 201
-    default_like = client.post("/api/scripts", json={"definition": script_definition("DEMO-100")})
+    default_like = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("DEMO-100")})
     assert default_like.status_code == 201
 
     # 更新流程：改名没有唯一性冲突；停用后重新启用（走保存通道）也不会被同工站的其他启用流程拦下
     script_id = first.json()["id"]
     renamed = dict(script_definition("SIM-200", "ICT-01"), name="ICT 流程 v2")
-    updated = client.put(f"/api/scripts/{script_id}", json={"definition": renamed})
+    updated = client.put(f"/api/scripts/{script_id}", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": renamed})
     assert updated.status_code == 200
     assert client.post(f"/api/scripts/{script_id}/disable").status_code == 200
-    reenabled = client.put(f"/api/scripts/{script_id}", json={"definition": renamed})
+    reenabled = client.put(f"/api/scripts/{script_id}", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": renamed})
     assert reenabled.status_code == 200 and reenabled.json()["enabled"] is True
 
     # 工站归属了产品时只能绑该产品的流程；通用工站（所属产品为空）不限
     owned = client.post("/api/mes/stations", json={"code": "A-ONLY", "name": "A 专用站", "product_model": "SIM-200"})
     assert owned.status_code == 201, owned.text
-    mismatch = client.post("/api/scripts", json={"definition": script_definition("SIM-300", "A-ONLY")})
+    mismatch = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("SIM-300", "A-ONLY")})
     assert mismatch.status_code == 422 and "不一致" in mismatch.json()["detail"]
-    matched = client.post("/api/scripts", json={"definition": script_definition("SIM-200", "A-ONLY")})
+    matched = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("SIM-200", "A-ONLY")})
     assert matched.status_code == 201, matched.text
     generic = client.post("/api/mes/stations", json={"code": "ANY-ST", "name": "通用站"})
     assert generic.status_code == 201
-    assert client.post("/api/scripts", json={"definition": script_definition("SIM-300", "ANY-ST")}).status_code == 201
+    assert client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("SIM-300", "ANY-ST")}).status_code == 201
 
 
 def test_start_test_rejects_station_mismatch(isolated_api: Database) -> None:
     admin = admin_client()
     sync(admin)
-    created = admin.post("/api/scripts", json={"definition": script_definition("DEMO-100", "ICT-01")})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("DEMO-100", "ICT-01")})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
 
@@ -222,6 +222,7 @@ def test_start_test_rejects_station_mismatch(isolated_api: Database) -> None:
     assert scan.json()["can_start"] is True
     started = operator.post("/api/test-runs", json={"sn": "SN-ICT-0001", "script_id": script_id})
     assert started.status_code == 201, started.text
+    assert wait_run_finished(operator, started.json()["id"])["status"] == "PASS"
 
 
 def wait_run_finished(client: TestClient, run_id: str) -> dict:
@@ -238,7 +239,7 @@ def test_start_test_with_selected_station(isolated_api: Database) -> None:
     """执行台选中的测试工站即执行工站：随扫码/开始传入，与流程绑定工站一致即可执行。"""
     admin = admin_client()
     sync(admin)
-    created = admin.post("/api/scripts", json={"definition": script_definition("DEMO-100", "ICT-01")})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": script_definition("DEMO-100", "ICT-01")})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
 
@@ -246,6 +247,8 @@ def test_start_test_with_selected_station(isolated_api: Database) -> None:
     # 所选工站与流程绑定工站不一致时拒绝执行（防止绕过前端直接构造请求）
     scan = operator.post("/api/test-runs/scan", json={"sn": "SN-ICT-1001", "script_id": script_id, "station": "STATION-01"})
     assert scan.status_code == 200, scan.text
+    assert scan.json()["can_start"] is False and "ICT-01" in scan.json()["message"]
+    assert isolated_api.one("SELECT sn FROM products WHERE sn = 'SN-ICT-1001'") is None
     mismatched = operator.post("/api/test-runs", json={"sn": "SN-ICT-1001", "script_id": script_id, "station": "STATION-01"})
     assert mismatched.status_code == 409
     assert "ICT-01" in mismatched.text and "STATION-01" in mismatched.text
@@ -266,7 +269,7 @@ def test_scan_active_run_is_scoped_to_selected_station(isolated_api: Database) -
     sync(admin)
     slow = script_definition("DEMO-100")
     slow["steps"][0]["actions"] = [{"type": "sleep", "duration_ms": 3000}]
-    created = admin.post("/api/scripts", json={"definition": slow})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_mes_master_data"}, json={"definition": slow})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
 

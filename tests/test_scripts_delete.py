@@ -37,7 +37,7 @@ def make_script(client: TestClient, name: str, product_model: str = "DEMO") -> d
             "actions": [{"type": "set", "variable": "v", "value": "1"}],
         }],
     }
-    saved = client.post("/api/scripts", json={"definition": definition})
+    saved = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_scripts_delete"}, json={"definition": definition})
     assert saved.status_code == 201, saved.text
     return saved.json()
 
@@ -53,7 +53,7 @@ def test_delete_script_removes_from_library(scripts_env):
     assert deleted.json()["ok"] is True
     assert all(script["name"] != "要删的流程" for script in client.get("/api/scripts").json())
     # 已删除的流程对更新/停用/再删除都不可见
-    assert client.put(f"/api/scripts/{created['id']}", json={"definition": {
+    assert client.put(f"/api/scripts/{created['id']}", headers={"X-Change-Note": "Regression: test_scripts_delete"}, json={"definition": {
         "schema_version": 1, "name": "x", "product_model": "DEMO", "variables": {}, "steps": [],
     }}).status_code == 404
     assert client.post(f"/api/scripts/{created['id']}/disable").status_code == 404
@@ -129,7 +129,7 @@ def test_delete_original_keeps_independent_copy_in_new_product(scripts_env):
     definition = dict(full["definition"])
     definition["product_model"] = "NEW-P"
     definition["name"] = "原产品流程（副本）"
-    copied = client.post("/api/scripts", json={"definition": definition})
+    copied = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_scripts_delete"}, json={"definition": definition})
     assert copied.status_code == 201, copied.text
     copy_info = copied.json()
     assert copy_info["id"] != original["id"]
@@ -170,7 +170,7 @@ def test_delete_master_product_station_blocked_when_referenced(scripts_env):
             "retries": 0, "on_fail": "stop", "actions": [{"type": "set", "variable": "v", "value": "1"}],
         }],
     }
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_scripts_delete"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
 
@@ -184,7 +184,7 @@ def test_delete_master_product_station_blocked_when_referenced(scripts_env):
     # 改走流程后：工站先可删（产品还被工站绑着也不能删产品），工站删完产品才可删
     definition["product_model"] = "P-FREE"
     definition["station_code"] = ""
-    updated = client.put(f"/api/scripts/{script_id}", json={"definition": definition})
+    updated = client.put(f"/api/scripts/{script_id}", headers={"X-Change-Note": "Regression: test_scripts_delete"}, json={"definition": definition})
     assert updated.status_code == 200, updated.text
     assert client.delete("/api/mes/products/P-DEL").status_code == 409  # 仍被 S-DEL 绑定
     assert client.delete("/api/mes/stations/S-DEL").status_code == 200

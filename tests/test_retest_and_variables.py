@@ -73,12 +73,12 @@ def test_failed_sn_can_retest_within_limit(isolated_api: Database) -> None:
     assert saved.status_code == 200, saved.text
     assert saved.json()["max_retests"] == 1
 
-    failing = admin.post("/api/scripts", json={"definition": simple_script("必失败流程", [
+    failing = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": simple_script("必失败流程", [
         {"type": "assert", "actual": "1", "operator": "equals", "expected": "2", "message": "故意失败"},
     ])})
     assert failing.status_code == 201, failing.text
     failing_id = failing.json()["id"]
-    passing = admin.post("/api/scripts", json={"definition": simple_script("必通过流程", [
+    passing = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": simple_script("必通过流程", [
         {"type": "assert", "actual": "PASS", "operator": "equals", "expected": "PASS"},
     ])})
     assert passing.status_code == 201, passing.text
@@ -134,7 +134,7 @@ def test_assert_accepts_bare_variable_names(isolated_api: Database) -> None:
         {"type": "assert", "actual": "sn", "operator": "exists"},
         {"type": "assert", "actual": "不存在的变量", "operator": "equals", "expected": "不存在的变量"},
     ])
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": definition})
     assert created.status_code == 201, created.text
 
     run = run_to_completion(admin, created.json()["id"], "SN-BARE-0001")
@@ -147,7 +147,7 @@ def test_assert_accepts_bare_variable_names(isolated_api: Database) -> None:
         {"type": "request", "data": "AT+VER?", "save_as": "response"},
         {"type": "assert", "actual": "response", "operator": "exists"},
     ])
-    created = admin.post("/api/scripts", json={"definition": nested})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": nested})
     assert created.status_code == 201, created.text
     run = run_to_completion(admin, created.json()["id"], "SN-BARE-0002")
     assert run["status"] == "PASS", run
@@ -182,8 +182,8 @@ def test_retest_limit_is_per_script(isolated_api: Database) -> None:
     admin = TestClient(app_module.app)
     login(admin, "admin", "admin123")
     _station_settings(admin, 1)
-    script_a = admin.post("/api/scripts", json={"definition": failing_definition("流程A")}).json()["id"]
-    script_b = admin.post("/api/scripts", json={"definition": failing_definition("流程B")}).json()["id"]
+    script_a = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": failing_definition("流程A")}).json()["id"]
+    script_b = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": failing_definition("流程B")}).json()["id"]
 
     sn = "SN-CROSS-0001"
     assert run_to_completion(admin, script_a, sn)["status"] == "FAIL"
@@ -213,8 +213,8 @@ def test_pass_is_judged_per_script(isolated_api: Database) -> None:
     """合格按「SN + 流程」判定：一个流程合格后同一台产品仍可以接着测别的流程，同一个流程不能重复测。"""
     admin = TestClient(app_module.app)
     login(admin, "admin", "admin123")
-    functional = admin.post("/api/scripts", json={"definition": passing_definition("功能测试")}).json()["id"]
-    fatigue = admin.post("/api/scripts", json={"definition": failing_definition("疲劳测试")}).json()["id"]
+    functional = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": passing_definition("功能测试")}).json()["id"]
+    fatigue = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": failing_definition("疲劳测试")}).json()["id"]
 
     sn = "SN-FLOW-0001"
     functional_report_id = run_to_completion(admin, functional, sn)["report_id"]
@@ -244,8 +244,8 @@ def test_repeat_test_guard_can_be_disabled(isolated_api: Database) -> None:
     admin = TestClient(app_module.app)
     login(admin, "admin", "admin123")
     _station_settings(admin, 0)
-    passing = admin.post("/api/scripts", json={"definition": passing_definition("通过的流程")}).json()["id"]
-    failing = admin.post("/api/scripts", json={"definition": failing_definition("失败的流程")}).json()["id"]
+    passing = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": passing_definition("通过的流程")}).json()["id"]
+    failing = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": failing_definition("失败的流程")}).json()["id"]
 
     sn = "SN-GUARD-0001"
     assert run_to_completion(admin, failing, sn)["status"] == "FAIL"
@@ -291,10 +291,10 @@ def test_script_level_max_retests_overrides_station_setting(isolated_api: Databa
         "sn_pattern": settings["sn_pattern"], "auto_upload": False, "max_retests": 3,
     })
     strict_id = admin.post(
-        "/api/scripts", json={"definition": failing_definition("禁止复测流程", max_retests=0)}
+        "/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": failing_definition("禁止复测流程", max_retests=0)}
     ).json()["id"]
     follow_id = admin.post(
-        "/api/scripts", json={"definition": failing_definition("跟随工位流程")}
+        "/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": failing_definition("跟随工位流程")}
     ).json()["id"]
 
     # 流程级 max_retests=0：失败一次即禁止复测（即使工位策略允许 3 次）
@@ -313,7 +313,7 @@ def test_script_level_max_retests_overrides_station_setting(isolated_api: Databa
 
     # 非法 max_retests 在编译校验阶段被拒绝
     bad = failing_definition("非法复测次数", max_retests=99)
-    assert admin.post("/api/scripts", json={"definition": bad}).status_code == 422
+    assert admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": bad}).status_code == 422
 
 
 def test_failure_reports_kept_and_uploaded_to_mes(isolated_api: Database, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -335,9 +335,9 @@ def test_failure_reports_kept_and_uploaded_to_mes(isolated_api: Database, monkey
         "station_id": "STATION-01", "operator": "OP-001",
         "sn_pattern": settings["sn_pattern"], "auto_upload": True, "max_retests": 3,
     })
-    failing_id = admin.post("/api/scripts", json={"definition": failing_definition("失败流程")}).json()["id"]
+    failing_id = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": failing_definition("失败流程")}).json()["id"]
     passing = simple_script("通过流程", [{"type": "assert", "actual": "PASS", "operator": "equals", "expected": "PASS"}])
-    passing_id = admin.post("/api/scripts", json={"definition": passing}).json()["id"]
+    passing_id = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_retest_and_variables"}, json={"definition": passing}).json()["id"]
 
     sn = "SN-KEEP-0001"
     assert run_to_completion(admin, failing_id, sn)["status"] == "FAIL"

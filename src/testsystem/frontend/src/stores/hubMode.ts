@@ -12,6 +12,7 @@ export const hubMode = reactive({
   flowId: null as number | null,
   /** 当前流程在编辑器里有未保存的修改：发布条提示先保存 */
   flowDirty: false,
+  draftSavedAt: "",
   /** 发布 / 放弃草稿之后 +1，流程编排页据此重新取当前流程 */
   flowReload: 0,
 });

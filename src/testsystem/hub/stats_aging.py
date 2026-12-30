@@ -323,7 +323,7 @@ def metric_series(
     if channel_no is not None:
         sql += " AND channel_no = ?"
         params.append(int(channel_no))
-    sql += " ORDER BY started_at DESC, cycle_no DESC LIMIT ?"
+    sql += " ORDER BY started_at DESC, cycle_no DESC, local_id DESC, device_key DESC LIMIT ?"
     params.append(max(1, min(20000, int(rows))))
     cycles = [dict(row) for row in reversed(db.all(sql, tuple(params)))]
 

@@ -8,7 +8,7 @@
 
 串口互斥：每个任务启动时按通道的资源标识（``serial:COM7`` 等）在
 comm_resources.RESOURCES 登记，与生产测试、手动控制、老化通道互相让路；
-同时段同通道只跑一个任务。
+同一串口被其他烧录台任务占用时排队等待，同时段同通道只跑一个任务。
 
 取消语义：只取消还在排队（QUEUED）的任务——串口烧录写到一半被打断会把芯片刷成
 半砖，RUNNING 的任务不支持中断，等它自己跑完（成功或失败）。
@@ -25,6 +25,7 @@ from typing import Any, Callable
 from .comm_resources import RESOURCES, resource_label
 from .flasher import (
     FlashError,
+    _insert_flash_record_on_connection,
     build_flash_record,
     create_flasher,
     find_firmware,
@@ -43,6 +44,8 @@ from .utils import json_dumps, log_exception, utc_now
 _PROGRESS_MIN_INTERVAL = 0.3
 #: 卡死判定的最小秒数（配置 flash_stall_timeout_s 不能低于它，测试里可 monkeypatch）
 _MIN_STALL_SECONDS = 30.0
+
+__all__ = ["FlashJobManager", "insert_flash_record"]
 
 
 def _manual_profile_label(backend: str, config: dict[str, Any]) -> str:
@@ -71,6 +74,21 @@ def _job_firmware_snapshot(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _config_timeout_seconds(config: dict[str, Any], label: str) -> float:
+    raw = config.get("timeout_ms")
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, bool):
+        raise FlashError(f"{label} 的 timeout_ms 必须是正数（毫秒）")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise FlashError(f"{label} 的 timeout_ms 必须是正数（毫秒）：{raw}") from exc
+    if value <= 0:
+        raise FlashError(f"{label} 的 timeout_ms 必须大于 0：{raw}")
+    return value / 1000
+
+
 class FlashJobManager:
     """烧录台任务：批量提交、并行执行、进度落库、排队取消、启动恢复。"""
 
@@ -89,6 +107,9 @@ class FlashJobManager:
         self._stopping = False
         #: 每个任务最近一次进度回调的时间（monotonic）：卡死看门狗据此判定
         self._last_progress: dict[int, float] = {}
+        self._tracked_jobs: set[int] = set()
+        self._waiting_keys: dict[int, tuple[str, ...]] = {}
+        self._deferred_owners: set[str] = set()
 
     # ---------- 上传（主数据服务端）----------
 
@@ -131,7 +152,8 @@ class FlashJobManager:
     def history(self, limit: int = 50) -> list[dict[str, Any]]:
         """最近结束的任务（含失败与取消）。"""
         rows = self._db.all(
-            "SELECT * FROM flash_jobs WHERE status NOT IN ('QUEUED', 'RUNNING') ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM flash_jobs WHERE status NOT IN ('QUEUED', 'RUNNING') "
+            "ORDER BY COALESCE(finished_at, updated_at) DESC, id DESC LIMIT ?",
             (max(1, min(int(limit), 200)),),
         )
         return [self._row_to_job(row) for row in rows]
@@ -140,20 +162,36 @@ class FlashJobManager:
 
     def recover(self) -> None:
         """服务启动时收尾上次中断的任务：排队/执行中都标记失败（进程没了，串口状态未知）。"""
+        self._stopping = False
         now = utc_now()
+        rows = self._db.all(
+            "SELECT * FROM flash_jobs WHERE status IN ('QUEUED', 'RUNNING')"
+        )
+        running_records: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            if row["status"] != "RUNNING":
+                continue
+            job = self._row_to_job(row)
+            record = self._trace_record(
+                job, False, "服务重启，任务中断", 0,
+                {"interrupted": True},
+            )
+            record["sn"] = str(record.get("sn") or "").strip() or next_auto_sn(self._db)
+            running_records[int(row["id"])] = record
         with self._db.transaction() as connection:
-            interrupted = [
-                int(row["id"])
-                for row in connection.execute(
-                    "SELECT id FROM flash_jobs WHERE status IN ('QUEUED', 'RUNNING')"
-                ).fetchall()
-            ]
+            active_rows = connection.execute(
+                "SELECT id FROM flash_jobs WHERE status IN ('QUEUED', 'RUNNING')"
+            ).fetchall()
+            active_ids = {int(row["id"]) for row in active_rows}
+            for job_id, record in running_records.items():
+                if job_id in active_ids and not self._record_exists(connection, job_id):
+                    _insert_flash_record_on_connection(connection, record, sn=record["sn"])
             connection.execute(
                 "UPDATE flash_jobs SET status = 'FAIL', message = '服务重启，任务中断', "
                 "finished_at = ?, updated_at = ? WHERE status IN ('QUEUED', 'RUNNING')",
                 (now, now),
             )
-            for job_id in interrupted:
+            for job_id in active_ids:
                 self._sync(connection, job_id)
 
     def shutdown(self, wait: bool = True) -> None:
@@ -163,8 +201,12 @@ class FlashJobManager:
             return
         with self._lock:
             threads = list(self._threads.values())
+        deadline = time.monotonic() + 15.0
         for thread in threads:
-            thread.join(timeout=15)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
 
     # ---------- 提交与取消 ----------
 
@@ -173,6 +215,7 @@ class FlashJobManager:
 
         提交前校验：通道存在、固件已登记（顺带取版本与 SHA-256）、目标资源没被
         生产测试/手动控制/老化通道占用、同一批次里没有两个任务挤同一通道。
+        其他烧录任务正在使用的资源允许入队，按任务先后排队执行。
         """
         if not items:
             raise FlashError("至少提交一条烧录任务")
@@ -202,6 +245,7 @@ class FlashJobManager:
                 display_name = _manual_profile_label(backend, manual_config)
                 backend_name = backend
                 channel_config = manual_config
+                _config_timeout_seconds(channel_config, f"第 {position} 条任务")
             else:
                 # 命名通道（测试流程复用）：通道本身不绑定串口，执行时按通道配置处理
                 if not profile:
@@ -209,6 +253,7 @@ class FlashJobManager:
                 if profiles is None:
                     raise FlashError("烧录通道未配置，请先在固件烧录页添加通道")
                 backend_name, channel_config, display_name = resolve_flasher_profile(profiles, profile)
+                _config_timeout_seconds(channel_config, f"通道 {display_name}")
                 if display_name in seen_profiles:
                     raise FlashError(
                         f"烧录通道 {display_name} 在这一批里被选了两次：同一个通道一次只能烧一台，"
@@ -225,13 +270,9 @@ class FlashJobManager:
                     "请到固件烧录页确认固件登记的产品型号，或选择对应产品的固件"
                 )
             request = validate_flash_request({
-                # 固件 ID 精确钉住提交时选中的版本：执行时按 ID 解析，
-                # 登记新版本/切换当前版本不再偷换排队任务的烧录内容
                 "firmware": str(firmware.get("id") or firmware["name"]),
                 "sn": str(raw.get("sn") or "").strip(),
                 "target": str(raw.get("target") or "").strip(),
-                # 行级烧录选项（擦除/校验/复位/超时）：与默认值合并后随任务保存，
-                # 排队/执行/失败留痕都用这一份
                 "options": raw.get("options"),
             })
             keys = create_flasher(backend_name, channel_config).resource_keys()
@@ -243,9 +284,20 @@ class FlashJobManager:
                         f"{resource_label(key)} 在这一批里被选了两次：同一个串口/探针一次只能烧一台，"
                         "请拆成两批或改用不同通道"
                     )
-                holder = RESOURCES.holder(key) or occupied.get(key)
-                if holder:
-                    raise FlashError(f"{resource_label(key)} 正被 {holder} 占用，请先停止后再提交")
+                if key in occupied:
+                    raise FlashError(
+                        f"{resource_label(key)} 正被 {occupied[key]} 占用，请先停止后再提交"
+                    )
+                self._release_stale_flash_owner(key)
+                owner = RESOURCES.owner_id(key)
+                if owner is not None:
+                    if owner.startswith("flashjob:") and self._is_live_flash_owner(owner):
+                        seen_keys.add(key)
+                        continue
+                    holder_label = RESOURCES.holder(key) or owner
+                    raise FlashError(
+                        f"{resource_label(key)} 正被 {holder_label} 占用，请先停止后再提交"
+                    )
                 seen_keys.add(key)
             prepared.append({
                 "profile": display_name,
@@ -263,7 +315,6 @@ class FlashJobManager:
         for item in prepared:
             firmware = item["firmware"]
             if not item["sn"]:
-                # 没填 SN：按实际提交顺序自动编号，任务与烧录记录用同一个编号
                 item["sn"] = next_auto_sn(self._db)
                 item["request"]["sn"] = item["sn"]
             with self._db.transaction() as connection:
@@ -313,7 +364,6 @@ class FlashJobManager:
             )
         now = utc_now()
         with self._db.transaction() as connection:
-            # 只改还在排队的行：读出来之后任务刚好轮到执行（已被改成 RUNNING）时一条都改不到
             changed = connection.execute(
                 "UPDATE flash_jobs SET status = 'CANCELLED', message = '排队中被取消', finished_at = ?, updated_at = ? "
                 "WHERE id = ? AND status = 'QUEUED'",
@@ -365,41 +415,137 @@ class FlashJobManager:
         backend, config, _ = resolve_flasher_profile(profiles, job["profile"])
         return backend, config
 
-    def _wait_slot(self, job_id: int) -> None:
-        """排队等并行槽位：按设置 ``flash_job_parallel`` 轮询（0.3s 一查，改配置即时生效）。
+    def _is_live_flash_owner(self, owner: str) -> bool:
+        try:
+            job_id = int(owner.split(":", 1)[1])
+        except (IndexError, ValueError):
+            return False
+        with self._lock:
+            if job_id in self._threads:
+                return True
+        row = self._db.one("SELECT status FROM flash_jobs WHERE id = ?", (job_id,))
+        return row is not None and row["status"] in ("QUEUED", "RUNNING")
 
-        排队期间任务被取消就不再等了：等到槽位也只是白占一个名额，调用方拿到异常后直接收尾。
-        """
-        while not self._stopping:
+    def _release_stale_flash_owner(self, key: str) -> bool:
+        owner = RESOURCES.owner_id(key)
+        if not owner or not owner.startswith("flashjob:"):
+            return False
+        try:
+            job_id = int(owner.split(":", 1)[1])
+        except (IndexError, ValueError):
+            return False
+        with self._lock:
+            if job_id in self._threads or owner in self._deferred_owners:
+                return False
+        if self._is_live_flash_owner(owner):
+            return False
+        RESOURCES.release(owner)
+        return True
+
+    def _update_queue_message(self, job_id: int, message: str) -> None:
+        now = utc_now()
+        with self._db.transaction() as connection:
+            changed = connection.execute(
+                "UPDATE flash_jobs SET message = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'QUEUED' AND message != ?",
+                (message, now, job_id, message),
+            ).rowcount
+            if changed:
+                self._sync(connection, job_id)
+
+    def _acquire_slot_and_resources(
+        self,
+        job_id: int,
+        job: dict[str, Any],
+        owner: str,
+        label: str,
+        keys: list[str],
+    ) -> bool:
+        """并行槽位与目标资源同时原子到手才返回 True；等同串口期间不占槽位。"""
+        last_wait_message = ""
+        while True:
+            if self._stopping:
+                self._finish(job_id, "CANCELLED", "服务正在停止，任务不再执行", {})
+                return False
             current = self.get(job_id)
             if current is None or current["status"] != "QUEUED":
-                raise FlashError(f"任务 #{job_id} 在排队期间已被取消")
+                return False
             limit = max(1, int(self._db.setting("flash_job_parallel", 4)))
+            occupied_now = self._occupied_resources()
+            bound = False
             with self._lock:
-                if self._active < limit:
-                    self._active += 1
-                    return
-            time.sleep(0.3)
-        raise FlashError("服务正在停止，任务不再执行")
+                self._waiting_keys[job_id] = tuple(keys)
+                older_waiting = any(
+                    other_id < job_id and set(other_keys) & set(keys)
+                    for other_id, other_keys in self._waiting_keys.items()
+                    if other_id != job_id
+                )
+                if (
+                    not self._stopping
+                    and not older_waiting
+                    and self._active < limit
+                    and not (set(keys) & occupied_now.keys())
+                ):
+                    if RESOURCES.try_bind(owner, label, keys):
+                        self._active += 1
+                        self._waiting_keys.pop(job_id, None)
+                        bound = True
+            if bound:
+                return True
+
+            cleaned_stale = False
+            for key in keys:
+                if self._release_stale_flash_owner(key):
+                    cleaned_stale = True
+            if cleaned_stale:
+                continue
+
+            for key in keys:
+                key_owner = RESOURCES.owner_id(key)
+                if key in occupied_now or (
+                    key_owner is not None
+                    and not key_owner.startswith("flashjob:")
+                ):
+                    holder_label = occupied_now.get(key) or RESOURCES.holder(key) or key_owner
+                    self._fail(
+                        job_id, job,
+                        f"{resource_label(key)} 正被 {holder_label} 占用",
+                        time.monotonic(), {},
+                    )
+                    return False
+
+            waiting_keys = [
+                key for key in keys
+                if (key_owner := RESOURCES.owner_id(key)) is not None and key_owner != owner
+            ]
+            if waiting_keys:
+                labels = "、".join(resource_label(key) for key in waiting_keys)
+                message = f"排队等待 {labels} 空闲…"
+                if message != last_wait_message:
+                    self._update_queue_message(job_id, message)
+                    last_wait_message = message
+            time.sleep(0.15)
 
     def _release_slot(self) -> None:
         with self._lock:
-            self._active -= 1
+            self._active = max(0, self._active - 1)
 
     def _progress_saver(self, job_id: int) -> Callable[[int, str], None]:
         last = {"percent": -1, "at": 0.0}
 
         def save(percent: int, message: str) -> None:
             now = time.monotonic()
-            self._last_progress[job_id] = now
+            with self._lock:
+                if job_id not in self._tracked_jobs:
+                    return
+                self._last_progress[job_id] = now
             if percent == last["percent"] and now - last["at"] < 2.0:
                 return
             if now - last["at"] < _PROGRESS_MIN_INTERVAL and percent not in (0, 100):
                 return
             last.update(percent=percent, at=now)
-            # 只更新还在执行的任务：卡死被判失败后，卡住的子线程可能又吐进度，不能把 FAIL 改成别的
             self._db.execute(
-                "UPDATE flash_jobs SET progress = ?, message = ?, updated_at = ? "
+                "UPDATE flash_jobs SET progress = MAX(progress, ?), message = ?, updated_at = ? "
                 "WHERE id = ? AND status = 'RUNNING'",
                 (max(0, min(int(percent), 100)), str(message)[:200], utc_now(), job_id),
             )
@@ -407,272 +553,343 @@ class FlashJobManager:
         return save
 
     def _worker(self, job_id: int) -> None:
-        """单个烧录任务：等槽位 → 占资源 → 烧录 → 留痕 → 释放；无论结果都更新状态。"""
+        """单个烧录任务：原子等槽位和资源 → 烧录 → 同事务留痕收尾 → 释放。"""
+        started = time.monotonic()
         try:
             job = self.get(job_id)
             if job is None or job["status"] == "CANCELLED":
                 return
+            self._run_job(job_id, job)
+        except Exception as exc:  # noqa: BLE001 - worker 的一切异常都要收尾并尽量留痕
+            log_exception()
             try:
-                self._wait_slot(job_id)
-            except FlashError as exc:
-                self._finish(job_id, "CANCELLED", str(exc), {})
-                return
-            try:
-                self._run_job(job_id, job)
-            finally:
-                self._release_slot()
-        except Exception as exc:  # 兜底：worker 里的一切异常都要把任务收尾，不能留 RUNNING
-            try:
-                self._finish(job_id, "FAIL", f"任务异常：{exc}", {})
+                current = self.get(job_id)
+                if current is not None and current["status"] in ("QUEUED", "RUNNING"):
+                    self._fail(job_id, current, f"任务异常：{exc}", started, {})
             except Exception:
-                pass
+                log_exception()
         finally:
-            self._last_progress.pop(job_id, None)
             with self._lock:
+                self._tracked_jobs.discard(job_id)
+                self._last_progress.pop(job_id, None)
+                self._waiting_keys.pop(job_id, None)
                 self._threads.pop(job_id, None)
 
     def _run_job(self, job_id: int, job: dict[str, Any]) -> None:
-        # 拿到槽位时任务可能已经被取消（取消落在最后一次排队检查之后）：不再往下走
         current = self.get(job_id)
         if current is None or current["status"] != "QUEUED":
             return
-        try:
-            backend, config = self._job_backend_config(job)
-        except FlashError as exc:
-            self._finish(job_id, "FAIL", str(exc), {})
-            return
-        owner = f"flashjob:{job_id}"
-        keys = create_flasher(backend, config).resource_keys()
-        occupied = self._occupied_resources()
-        for key in keys:
-            holder = RESOURCES.holder(key) or occupied.get(key)
-            if holder:
-                self._record_failure(job, job_id, f"{resource_label(key)} 正被 {holder} 占用", 0)
-                self._finish(job_id, "FAIL", f"{resource_label(key)} 正被 {holder} 占用", {})
-                return
-        conflict = RESOURCES.bind(owner, f"烧录台任务 #{job_id}（{job['sn'] or job['firmware_name']}）", keys)
-        if conflict:
-            message = f"{resource_label(keys[0]) if keys else '资源'} 正被 {conflict} 占用"
-            self._record_failure(job, job_id, message, 0)
-            self._finish(job_id, "FAIL", message, {})
+        if self._stopping:
+            self._finish(job_id, "CANCELLED", "服务正在停止，任务不再执行", {})
             return
         flasher = None
+        bound = False
+        slot_held = False
         stuck = False
         started = time.monotonic()
+        owner = f"flashjob:{job_id}"
+        stage_lines: list[str] = [
+            f"# 任务 #{job_id} · 固件 {job['firmware_name']} v{job['firmware_version'] or '?'}",
+            f"# SN {job['sn'] or '(自动编号)'} · 槽位 {job['target'] or '-'} · 工位 {job['station']} · 操作 {job['operator']}",
+            f"# 通道 {job['profile']} · 提交 {job['created_at']}",
+        ]
         try:
-            flasher = create_flasher(backend, config)
-            started_at = utc_now()
-            with self._db.transaction() as connection:
-                # 开始时间记在任务行的 details 里：排队等了多久 = 开始 − 提交，收尾时原样带上。
-                # 只把还在排队的行改成执行中：上面检查之后任务刚好被取消的话这里一行都改不到，那就不能开烧
-                claimed = connection.execute(
-                    "UPDATE flash_jobs SET status = 'RUNNING', progress = 0, message = '开始烧录', backend = ?, "
-                    "details_json = ?, updated_at = ? WHERE id = ? AND status = 'QUEUED'",
-                    (backend, json_dumps({"started_at": started_at}), started_at, job_id),
-                ).rowcount
+            try:
+                backend, config = self._job_backend_config(job)
+                channel_timeout_s = _config_timeout_seconds(config, f"任务 #{job_id}")
+                flasher = create_flasher(backend, config)
+                keys = flasher.resource_keys()
+            except Exception as exc:  # noqa: BLE001 - 资源/配置准备失败也写失败追溯
+                log_exception()
+                self._fail(job_id, job, str(exc), started, {})
+                return
+
+            stage_lines[0] = f"# 任务 #{job_id} · 烧录方式 {backend} · 固件 {job['firmware_name']} v{job['firmware_version'] or '?'}"
+            label = f"烧录台任务 #{job_id}（{job['sn'] or job['firmware_name']}）"
+            if not self._acquire_slot_and_resources(job_id, job, owner, label, keys):
+                return
+            bound = True
+            slot_held = True
+
+            try:
+                started_at = utc_now()
+                with self._db.transaction() as connection:
+                    claimed = connection.execute(
+                        "UPDATE flash_jobs SET status = 'RUNNING', progress = 0, message = '开始烧录', backend = ?, "
+                        "details_json = ?, updated_at = ? WHERE id = ? AND status = 'QUEUED'",
+                        (backend, json_dumps({"started_at": started_at}), started_at, job_id),
+                    ).rowcount
+                    if claimed:
+                        self._sync(connection, job_id)
                 if not claimed:
                     return
-                self._sync(connection, job_id)
-            request = {
-                # 优先按提交时钉住的固件 ID 解析（老任务没有 ID 按名称回退）：
-                # 排队期间登记了新版本也不偷换这一单要烧的内容
-                "firmware": str(job.get("firmware_id") or job["firmware_name"]),
-                "sn": job["sn"],
-                "target": job["target"],
-                # 提交时保存的行级烧录选项（老任务为空 = 全走后端默认）
-                "options": dict(job.get("options") or {}),
-                "variables": {},
-            }
-            # 阶段时间线：每次烧录落一份完整日志（logs/flash/<时间>-<烧录方式>-<固件>-*.log），
-            # 记录每个阶段的进度播报、结果与失败原因——成败都存，页面「详情」可下载
-            stage_lines: list[str] = [
-                f"# 任务 #{job_id} · 烧录方式 {backend} · 固件 {job['firmware_name']} v{job['firmware_version'] or '?'}",
-                f"# SN {job['sn'] or '(自动编号)'} · 槽位 {job['target'] or '-'} · 工位 {job['station']} · 操作 {job['operator']}",
-                f"# 通道 {job['profile']} · 提交 {job['created_at']}",
-            ]
-            saver = self._progress_saver(job_id)
+                with self._lock:
+                    self._tracked_jobs.add(job_id)
+                    self._last_progress[job_id] = time.monotonic()
+                started = time.monotonic()
+                request = {
+                    "firmware": str(job.get("firmware_id") or job["firmware_name"]),
+                    "sn": job["sn"],
+                    "target": job["target"],
+                    "options": dict(job.get("options") or {}),
+                    "variables": {},
+                }
+                saver = self._progress_saver(job_id)
 
-            def record_progress(percent: int, message: str) -> None:
-                stage_lines.append(f"{utc_now()} [{int(percent):3d}%] {message}")
-                saver(percent, message)
+                def record_progress(percent: int, message: str) -> None:
+                    stage_lines.append(f"{utc_now()} [{int(percent):3d}%] {message}")
+                    saver(percent, message)
 
-            # flash 放到子线程里跑：主线程每秒检查一次进度有没有更新。厂商库/工具卡死时
-            # 既不能一直占着工位，也不能让任务永远 RUNNING——超过 stall 秒没进度就断开。
-            result_box: dict[str, Any] = {}
-            error_box: dict[str, BaseException] = {}
-            done = threading.Event()
+                result_box: dict[str, Any] = {}
+                error_box: dict[str, BaseException] = {}
+                done = threading.Event()
 
-            def run_flash() -> None:
+                def run_flash() -> None:
+                    try:
+                        result_box["result"] = flasher.flash(request, on_progress=record_progress)
+                    except BaseException as exc:  # noqa: BLE001 - 带回主线程统一处理
+                        error_box["error"] = exc
+                    finally:
+                        done.set()
+
+                run_thread = threading.Thread(target=run_flash, name=f"flash-run-{job_id}", daemon=True)
+                run_thread.start()
                 try:
-                    result_box["result"] = flasher.flash(request, on_progress=record_progress)
-                except BaseException as exc:  # noqa: BLE001 - 带回主线程统一处理
-                    error_box["error"] = exc
-                finally:
-                    done.set()
-
-            self._last_progress[job_id] = time.monotonic()
-            run_thread = threading.Thread(target=run_flash, name=f"flash-run-{job_id}", daemon=True)
-            run_thread.start()
-            configured_stall = float(self._db.setting("flash_stall_timeout_s", 180) or 180)
-            # 通道自己配了更长的单步超时（如整片擦除 300s）：卡死阈值至少给它留出余量，
-            # 不能把“正在跑但工具不报进度”的正常操作误杀
-            channel_timeout_s = float(config.get("timeout_ms") or 0) / 1000
-            stall_seconds = max(_MIN_STALL_SECONDS, configured_stall,
-                                channel_timeout_s + 30 if channel_timeout_s else 0)
-            stuck = False
-            while not done.wait(timeout=1.0):
-                last_at = self._last_progress.get(job_id, started)
-                if time.monotonic() - last_at <= stall_seconds:
-                    continue
-                # 卡死：先尝试关掉串口/调试会话把子线程逼醒，再判失败
-                stuck = True
-                stage_lines.append(f"{utc_now()} [!! ] 烧录卡死：超过 {int(stall_seconds)} 秒没有进度更新，断开烧录器")
-                with contextlib.suppress(Exception):
-                    flasher.close()
-                done.wait(timeout=5.0)
-                raise FlashError(
-                    f"烧录卡死：{int(stall_seconds)} 秒没有进度更新，已断开烧录器并终止任务"
-                    "——检查设备是否掉线/厂商工具是否弹窗卡住，确认后重新提交"
+                    configured_stall = float(self._db.setting("flash_stall_timeout_s", 180) or 180)
+                except (TypeError, ValueError):
+                    configured_stall = 180.0
+                try:
+                    option_timeout_s = _config_timeout_seconds(
+                        {"timeout_ms": (job.get("options") or {}).get("timeout_ms")}, "任务选项"
+                    )
+                except FlashError:
+                    option_timeout_s = 0.0
+                timeout_s = max(option_timeout_s, channel_timeout_s)
+                stall_seconds = max(
+                    _MIN_STALL_SECONDS, configured_stall,
+                    timeout_s + 30 if timeout_s else 0.0,
                 )
-            if "error" in error_box:
-                raise error_box["error"]
-            current = self.get(job_id)
-            if current is None or current["status"] != "RUNNING":
-                # 卡死检测已把任务判失败（或任务被别处收尾）：迟到的成功结果不再写留痕
+                while not done.wait(timeout=1.0):
+                    last_at = self._last_progress.get(job_id, started)
+                    if time.monotonic() - last_at <= stall_seconds:
+                        continue
+                    stuck = True
+                    stage_lines.append(f"{utc_now()} [!! ] 烧录卡死：超过 {int(stall_seconds)} 秒没有进度更新，断开烧录器")
+                    with contextlib.suppress(Exception):
+                        flasher.close()
+                    done.wait(timeout=5.0)
+                    raise FlashError(
+                        f"烧录卡死：{int(stall_seconds)} 秒没有进度更新，已断开烧录器并终止任务"
+                        "——检查设备是否掉线/厂商工具是否弹窗卡住，确认后重新提交"
+                    )
+                if "error" in error_box:
+                    raise error_box["error"]
+                current = self.get(job_id)
+                if current is None or current["status"] != "RUNNING":
+                    return
+                result = result_box.get("result") or {}
+                if not isinstance(result, dict):
+                    result = {"ok": False, "message": f"烧录返回格式异常：{type(result).__name__}"}
+                details = dict(result.get("details") or {})
+                result["product_model"] = job.get("product_model", "")
+                ok = bool(result.get("ok"))
+                result_message = str(result.get("message") or ("烧录完成" if ok else "烧录失败"))
+                tag = "OK " if ok else "FAIL"
+                stage_lines.append(f"{utc_now()} [{tag}] {result_message}")
+                stage_lines.append(f"{utc_now()} [-- ] 产品 {job.get('product_model') or '通用（未指定）'} · SN {job.get('sn')}")
+                verified = details.get("verified")
+                if verified is True:
+                    stage_lines.append(f"{utc_now()} [OK ] 回读校验：通过（Flash 内容与固件一致）")
+                elif verified is False:
+                    stage_lines.append(f"{utc_now()} [!! ] 回读校验：未执行/未开启（verify 选项关闭或该固件类型不支持回读）")
+                else:
+                    stage_lines.append(f"{utc_now()} [?? ] 该烧录方式未上报回读校验结论（以工具返回码/成功标识判定）")
+                tool_log = details.get("log_file")
+                log_text = "\n".join(stage_lines)
+                if details.get("log_tail"):
+                    log_text += f"\n\n# —— 工具输出尾部 ——\n{details['log_tail']}"
+                stage_log = self._save_stage_log(log_text, job, backend)
+                if stage_log:
+                    details["log_file"] = stage_log
+                    if tool_log and tool_log != stage_log:
+                        details["tool_log_file"] = tool_log
+                result["details"] = details
+                duration_ms = int((time.monotonic() - started) * 1000)
+                if not ok:
+                    self._fail(job_id, job, result_message, started, details, result=result)
+                    return
+            except FlashError as exc:
+                fail_details = dict(getattr(exc, "details", None) or {})
+                stage_lines.append(f"{utc_now()} [FAIL] 烧录失败：{exc}")
+                log_text = "\n".join(stage_lines)
+                if fail_details.get("log_tail"):
+                    log_text += f"\n\n# —— 工具输出尾部 ——\n{fail_details['log_tail']}"
+                stage_log = self._save_stage_log(log_text, job, backend)
+                if stage_log:
+                    tool_log = fail_details.get("log_file")
+                    fail_details["log_file"] = stage_log
+                    if tool_log and tool_log != stage_log:
+                        fail_details["tool_log_file"] = tool_log
+                self._fail(job_id, job, str(exc), started, fail_details)
                 return
-            result = result_box["result"]
-            details = dict(result.get("details") or {})
-            result["product_model"] = job.get("product_model", "")
-            # 结果与校验结论写进时间线：每次烧录的日志里能直接看到“有没有烧成功、怎么确认的”
-            stage_lines.append(f"{utc_now()} [OK ] {result.get('message', '烧录完成')}")
-            stage_lines.append(f"{utc_now()} [-- ] 产品 {job.get('product_model') or '通用（未指定）'} · SN {job.get('sn')}")
-            verified = details.get("verified")
-            if verified is True:
-                stage_lines.append(f"{utc_now()} [OK ] 回读校验：通过（Flash 内容与固件一致）")
-            elif verified is False:
-                stage_lines.append(f"{utc_now()} [!! ] 回读校验：未执行/未开启（verify 选项关闭或该固件类型不支持回读）")
-            else:
-                stage_lines.append(f"{utc_now()} [?? ] 该烧录方式未上报回读校验结论（以工具返回码/成功标识判定）")
-            tool_log = details.get("log_file")
-            log_text = "\n".join(stage_lines)
-            if details.get("log_tail"):
-                log_text += f"\n\n# —— 工具输出尾部 ——\n{details['log_tail']}"
-            stage_log = self._save_stage_log(log_text, job, backend)
-            if stage_log:
-                details["log_file"] = stage_log  # 下载入口统一指向本次运行日志（含阶段时间线）
-                if tool_log and tool_log != stage_log:
-                    details["tool_log_file"] = tool_log  # 后端自己的工具完整输出另存一份
-            result["details"] = details
+            except Exception as exc:  # noqa: BLE001 - 烧录异常统一走失败收尾
+                stage_lines.append(f"{utc_now()} [FAIL] 烧录异常：{exc}")
+                stage_log = self._save_stage_log("\n".join(stage_lines), job, backend)
+                self._fail(job_id, job, f"烧录异常：{exc}", started, {"log_file": stage_log} if stage_log else None)
+                return
+
             context = {
                 "run_id": "",
                 "item": f"flash-job:{job_id}",
                 "station": job["station"],
                 "operator": job["operator"],
             }
-            insert_flash_record(self._db, build_flash_record(request, result, context))
-            self._finish(
-                job_id, "OK", result.get("message", "烧录完成"), details,
-                int((time.monotonic() - started) * 1000),
-            )
-        except FlashError as exc:
-            fail_details = dict(getattr(exc, "details", None) or {})
-            stage_lines.append(f"{utc_now()} [FAIL] 烧录失败：{exc}")
-            log_text = "\n".join(stage_lines)
-            if fail_details.get("log_tail"):
-                log_text += f"\n\n# —— 工具输出尾部 ——\n{fail_details['log_tail']}"
-            stage_log = self._save_stage_log(log_text, job, backend)
-            if stage_log:
-                tool_log = fail_details.get("log_file")
-                fail_details["log_file"] = stage_log
-                if tool_log and tool_log != stage_log:
-                    fail_details["tool_log_file"] = tool_log
-            self._fail(job_id, job, str(exc), started, fail_details)
-        except Exception as exc:
-            stage_lines.append(f"{utc_now()} [FAIL] 烧录异常：{exc}")
-            stage_log = self._save_stage_log("\n".join(stage_lines), job, backend)
-            self._fail(job_id, job, f"烧录异常：{exc}", started, {"log_file": stage_log} if stage_log else None)
+            if not result.get("firmware"):
+                result["firmware"] = _job_firmware_snapshot(job)
+            record = build_flash_record(request, result, context)
+            trace_error = ""
+            try:
+                finished = self._finish(
+                    job_id, "OK", result_message, details, duration_ms, record=record,
+                )
+            except Exception as exc:  # noqa: BLE001 - 硬件已成功，追溯写失败不能改判烧录失败
+                log_exception()
+                trace_error = f"烧录成功但追溯记录写入失败：{exc}"[:500]
+                finished = False
+            latest = self.get(job_id)
+            if not finished and latest is not None and latest["status"] in ("QUEUED", "RUNNING"):
+                fallback_details = {
+                    **details,
+                    "trace_error": trace_error or "烧录成功但追溯记录写入失败",
+                }
+                try:
+                    self._finish(
+                        job_id, "OK", result_message, fallback_details, duration_ms, record=None,
+                    )
+                except Exception:
+                    log_exception()
         finally:
             if flasher is not None:
                 try:
                     flasher.close()
                 except Exception:
                     pass
-            if stuck and "run_thread" in locals() and run_thread.is_alive():
-                # 子线程还卡着：先不释放资源，等它退出后再释放，避免同一串口被下一个任务抢去
+            deferred = stuck and bound and "run_thread" in locals() and run_thread.is_alive()
+            if deferred:
+                with self._lock:
+                    self._deferred_owners.add(owner)
+
+                def release_after_run_thread() -> None:
+                    try:
+                        run_thread.join()
+                    finally:
+                        RESOURCES.release(owner)
+                        with self._lock:
+                            self._deferred_owners.discard(owner)
+
                 threading.Thread(
-                    target=lambda: (run_thread.join(), RESOURCES.release(owner)),
+                    target=release_after_run_thread,
                     name=f"flash-release-{job_id}",
                     daemon=True,
                 ).start()
-            else:
+            elif bound:
                 RESOURCES.release(owner)
+            if slot_held:
+                self._release_slot()
 
     def _save_stage_log(self, text: str, job: dict[str, Any], backend: str) -> str:
         """落盘本次烧录的阶段时间线日志；磁盘写失败不遮蔽任务本身的结果。"""
         try:
             return save_flash_log(text, job["firmware_name"], backend)
         except Exception:
-            traceback.print_exc()  # 落盘失败要能从服务日志看到原因，不能无声吞掉
+            traceback.print_exc()
             return ""
 
-    def _record_failure(self, job: dict[str, Any], job_id: int, message: str, duration_ms: int) -> None:
-        """资源冲突等无工具输出的失败留痕：先落追溯记录，调用方再更新任务状态。"""
-        request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": dict(job.get("options") or {}), "variables": {}}
-        result = {
-            "ok": False,
-            "backend": job.get("backend", ""),
-            # 失败记录同样要能按固件追溯：任务行提交时就钉住了名称/版本/校验和，直接回填
-            "firmware": _job_firmware_snapshot(job),
+    def _trace_record(
+        self,
+        job: dict[str, Any],
+        ok: bool,
+        message: str,
+        duration_ms: int,
+        details: dict[str, Any],
+        result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        request = {
+            "firmware": str(job.get("firmware_id") or job.get("firmware_name") or ""),
+            "sn": job.get("sn", ""),
+            "target": job.get("target", ""),
+            "options": dict(job.get("options") or {}),
+            "variables": {},
+        }
+        payload = dict(result or {})
+        payload.update({
+            "ok": ok,
+            "backend": payload.get("backend") or job.get("backend", ""),
+            "firmware": payload.get("firmware") or _job_firmware_snapshot(job),
             "product_model": job.get("product_model", ""),
             "message": message,
             "duration_ms": duration_ms,
-            "details": {},
+            "details": details,
             "finished_at": utc_now(),
+        })
+        context = {
+            "run_id": "",
+            "item": f"flash-job:{job['id']}",
+            "station": job["station"],
+            "operator": job["operator"],
         }
-        context = {"run_id": "", "item": f"flash-job:{job_id}", "station": job["station"], "operator": job["operator"]}
+        return build_flash_record(request, payload, context)
+
+    def _record_exists(self, connection: Any, job_id: int) -> bool:
+        row = connection.execute(
+            "SELECT 1 FROM flash_records WHERE item_path = ? LIMIT 1",
+            (f"flash-job:{job_id}",),
+        ).fetchone()
+        return row is not None
+
+    def _record_failure(self, job: dict[str, Any], job_id: int, message: str, duration_ms: int) -> None:
+        """兼容旧调用：补一条尚不存在的追溯记录，不重复插、不改任务状态。"""
         try:
-            insert_flash_record(self._db, build_flash_record(request, result, context))
+            record = self._trace_record(job, False, message, duration_ms, {})
+            record["sn"] = str(record.get("sn") or "").strip() or next_auto_sn(self._db)
+            with self._db.transaction() as connection:
+                if not self._record_exists(connection, job_id):
+                    _insert_flash_record_on_connection(connection, record, sn=record["sn"])
         except Exception:
-            pass  # 留痕失败不遮蔽任务本身的失败原因
+            log_exception()
 
-    def _fail(self, job_id: int, job: dict[str, Any], message: str, started: float,
-              details: dict[str, Any] | None = None) -> None:
-        """失败收尾：更新任务状态 + 写一条失败的 flash_records（成败都要可追溯）。
-
-        details 带后端给的排错信息（工具输出尾部、返回码），页面「详情」可展开。
-        兜底：任何后端漏了摘要、消息里带多行的，这里压成一行并保留原始尾部——
-        烧录台历史的结果列不能被厂商工具的整段输出撑爆。
-        已经在别的路径收尾（例如卡死检测）的任务不重复写失败记录。"""
+    def _fail(
+        self,
+        job_id: int,
+        job: dict[str, Any],
+        message: str,
+        started: float,
+        details: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        """失败收尾：flash_records 与 flash_jobs 终态在同一事务写入，幂等。"""
         current = self.get(job_id)
         if current is None or current["status"] not in ("QUEUED", "RUNNING"):
             return
+        fail_details = dict(details or {})
         if "\n" in message or "\r" in message:
             raw = message
             summary = summarize_tool_error(raw)
             if summary:
                 message = summary
-            details = {"log_tail": raw[-2000:], **(details or {})}
+            fail_details = {"log_tail": raw[-2000:], **fail_details}
         duration_ms = int((time.monotonic() - started) * 1000)
-        request = {"firmware": job["firmware_name"], "sn": job["sn"], "target": job["target"], "options": dict(job.get("options") or {}), "variables": {}}
-        result = {
-            "ok": False,
-            "backend": job.get("backend", ""),
-            # 失败记录同样要能按固件追溯：任务行提交时就钉住了名称/版本/校验和，直接回填
-            # （BUG-22：原来这里硬编码空固件，失败记录丢失身份，Hub 按固件分组少计失败）
-            "firmware": _job_firmware_snapshot(job),
-            "product_model": job.get("product_model", ""),
-            "message": message,
-            "duration_ms": duration_ms,
-            "details": details or {},
-            "finished_at": utc_now(),
-        }
-        context = {"run_id": "", "item": f"flash-job:{job_id}", "station": job["station"], "operator": job["operator"]}
         try:
-            # 先落追溯记录再更新任务状态：调用方（测试/轮询）看到 FAIL 时记录必须已经可查
-            insert_flash_record(self._db, build_flash_record(request, result, context))
-        except Exception:
-            pass  # 留痕失败不遮蔽任务本身的失败原因
-        self._finish(job_id, "FAIL", message, details or {}, duration_ms)
+            record = self._trace_record(current, False, message, duration_ms, fail_details, result=result)
+            record["sn"] = str(record.get("sn") or "").strip() or next_auto_sn(self._db)
+            self._finish(job_id, "FAIL", message, fail_details, duration_ms, record=record)
+        except Exception as exc:  # noqa: BLE001 - 追溯异常也不能把任务留 RUNNING
+            log_exception()
+            fallback_details = {**fail_details, "trace_error": str(exc)[:500]}
+            try:
+                self._finish(job_id, "FAIL", message, fallback_details, duration_ms, record=None)
+            except Exception:
+                log_exception()
 
     def _finish(
         self,
@@ -681,17 +898,32 @@ class FlashJobManager:
         message: str,
         details: dict[str, Any],
         duration_ms: int | None = None,
-    ) -> None:
-        """收尾一个任务：更新状态与消息；details 与耗时存档（页面与追溯可见）。"""
+        record: dict[str, Any] | None = None,
+    ) -> bool:
+        """同事务写追溯记录（按 item_path 幂等）和任务终态（仅 QUEUED/RUNNING 可改）。"""
         now = utc_now()
-        current = self.get(job_id)
-        started_at = (current.get("details") or {}).get("started_at") if current is not None else None
-        # 开始执行时记下的开始时间带进存档（排队中被收尾的任务没有）
-        payload = {**({"started_at": started_at} if started_at else {}), **details}
-        if duration_ms is not None:
-            payload["duration_ms"] = duration_ms
-        progress = 100 if status == "OK" else self._progress_of(job_id)
+        record_sn = ""
+        if record is not None:
+            record_sn = str(record.get("sn") or "").strip()
+            if not record_sn:
+                record_sn = next_auto_sn(self._db)
         with self._db.transaction() as connection:
+            current = connection.execute(
+                "SELECT status, progress, details_json FROM flash_jobs WHERE id = ?", (job_id,),
+            ).fetchone()
+            if current is None or current["status"] not in ("QUEUED", "RUNNING"):
+                return False
+            try:
+                current_details = json.loads(current["details_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                current_details = {}
+            started_at = current_details.get("started_at") if isinstance(current_details, dict) else None
+            payload = {**({"started_at": started_at} if started_at else {}), **details}
+            if duration_ms is not None:
+                payload["duration_ms"] = duration_ms
+            if record is not None and not self._record_exists(connection, job_id):
+                _insert_flash_record_on_connection(connection, record, sn=record_sn)
+            progress = 100 if status == "OK" else int(current["progress"] or 0)
             changed = connection.execute(
                 "UPDATE flash_jobs SET status = ?, progress = ?, message = ?, details_json = ?, finished_at = ?, "
                 "updated_at = ? WHERE id = ? AND status IN ('QUEUED', 'RUNNING')",
@@ -699,6 +931,7 @@ class FlashJobManager:
             ).rowcount
             if changed:
                 self._sync(connection, job_id)
+            return bool(changed)
 
     def _progress_of(self, job_id: int) -> int:
         row = self._db.one("SELECT progress FROM flash_jobs WHERE id = ?", (job_id,))

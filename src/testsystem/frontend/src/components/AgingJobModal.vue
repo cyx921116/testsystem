@@ -67,13 +67,10 @@ const scriptGroups = computed(() => {
 });
 /** 切换产品索引后，当前流程不属于该产品就清掉，避免选错产品的流程 */
 function onProductFilterChange() {
-  const wanted = productFilter.value.trim();
-  if (!form.script_id) return;
-  const match = enabledScripts.value.find((script) => script.id === form.script_id);
-  if (match && wanted && (match.product_model || "").trim() !== wanted) {
-    form.script_id = 0;
-    preview.value = null;
-  }
+  const available = scriptGroups.value.flatMap(group => group.list);
+  if (available.some(script => script.id === form.script_id)) return;
+  form.script_id = available.length === 1 ? available[0].id : 0;
+  preview.value = null;
 }
 
 /** 停止条件变量名的候选：流程变量候选 + 勾选/手填的监控变量 + 已填的规则变量 */
@@ -267,6 +264,7 @@ async function submit() {
         <label for="aging-script">测试流程</label>
         <select id="aging-script" v-model="form.script_id">
           <option v-if="!scriptGroups.length" :value="0">没有可选流程（当前产品下没有启用中的流程）</option>
+          <option v-if="scriptGroups.length && !form.script_id" :value="0" disabled>请选择测试流程</option>
           <optgroup v-for="group in scriptGroups" :key="group.model" :label="group.model">
             <option v-for="script in group.list" :key="script.id" :value="script.id">{{ script.name }} · v{{ script.version }}</option>
           </optgroup>

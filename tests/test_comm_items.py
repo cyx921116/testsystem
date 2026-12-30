@@ -55,7 +55,7 @@ def script_with_comm(comm: str | None, *, protocol: str = "simulator", name: str
 
 
 def start_run(admin: TestClient, definition: dict, sn: str) -> str:
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_comm_items"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scanned = admin.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id})
@@ -149,7 +149,7 @@ def test_comm_item_limit_is_enforced(admin: TestClient, monkeypatch) -> None:
 
 def test_delete_is_refused_while_an_enabled_script_uses_the_item(admin: TestClient) -> None:
     name = create_simulator(admin, "仿真 B", "B")
-    created = admin.post("/api/scripts", json={"definition": script_with_comm(name)})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_comm_items"}, json={"definition": script_with_comm(name)})
     assert created.status_code == 201, created.text
     refused = admin.delete(f"/api/protocols/{name}")
     assert refused.status_code == 409
@@ -192,7 +192,7 @@ def test_saving_a_script_checks_comm_references(admin: TestClient) -> None:
     assert admin.post("/api/scripts/validate", json={"definition": script_with_comm("")}).json()["valid"] is True
     assert admin.post("/api/scripts/validate", json={"definition": script_with_comm(name)}).json()["valid"] is True
 
-    missing = admin.post("/api/scripts", json={"definition": script_with_comm("simulator_9")})
+    missing = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_comm_items"}, json={"definition": script_with_comm("simulator_9")})
     assert missing.status_code == 422
     assert missing.json()["detail"]["errors"] == ["steps[0].comm 不存在：simulator_9（请先在通讯配置页新建该通讯项）"]
 
@@ -232,7 +232,7 @@ def test_each_step_uses_its_own_comm_item(admin: TestClient) -> None:
 def test_missing_comm_item_fails_the_step_with_a_clear_message(admin: TestClient) -> None:
     """通讯项在流程保存后被删掉：运行时该测试项失败并提示重新选择，而不是整个运行崩溃。"""
     name = create_simulator(admin, "仿真 B", "B")
-    script_id = admin.post("/api/scripts", json={"definition": script_with_comm(name)}).json()["id"]
+    script_id = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_comm_items"}, json={"definition": script_with_comm(name)}).json()["id"]
     scanned = admin.post("/api/test-runs/scan", json={"sn": "CI-RUN-2", "script_id": script_id})
     assert scanned.status_code == 200 and scanned.json()["can_start"], scanned.text
     # 绕过接口的引用检查直接删库里的行（模拟先停用流程、删除、再启用的情况）

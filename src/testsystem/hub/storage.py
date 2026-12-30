@@ -105,8 +105,8 @@ class ArtifactStorage:
             return []
         directory = self._images_dir(relative_path)
         directory.mkdir(parents=True, exist_ok=True)
-        entries: list[dict[str, Any]] = []
-        used: set[str] = set()
+        entries: list[dict[str, Any]] = self.list_report_images(relative_path)
+        used: set[str] = {str(entry["filename"]).casefold() for entry in entries}
         for item in images:
             raw = item.get("raw")
             if not isinstance(raw, (bytes, bytearray)) or not raw:
@@ -243,8 +243,8 @@ class ArtifactStorage:
             return []
         directory = self._attachments_dir(relative_path)
         directory.mkdir(parents=True, exist_ok=True)
-        entries: list[dict[str, Any]] = []
-        used: set[str] = set()
+        entries: list[dict[str, Any]] = self.list_report_attachments(relative_path)
+        used: set[str] = {str(entry["filename"]).casefold() for entry in entries}
         for item in attachments:
             raw = item.get("raw")
             if not isinstance(raw, (bytes, bytearray)) or not raw:

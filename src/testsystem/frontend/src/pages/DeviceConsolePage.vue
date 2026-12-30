@@ -7,7 +7,7 @@
  * - 离开本页面时由连接 store 的路由守卫释放连接（与合并前行为一致）；
  * - /manual 与 /diagnostics 旧路径重定向到 /device?tab=…，老书签不断链。
  */
-import { onMounted, ref } from "vue";
+import { computed, onMounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import ManualPage from "./ManualPage.vue";
 import DiagnosticsPage from "./DiagnosticsPage.vue";
@@ -24,11 +24,10 @@ type TabKey = (typeof TABS)[number]["key"];
 const route = useRoute();
 const router = useRouter();
 const validTab = (value: unknown): value is TabKey => TABS.some((item) => item.key === value);
-const tab = ref<TabKey>(validTab(route.query.tab) ? route.query.tab : "manual");
+const tab = computed<TabKey>(() => validTab(route.query.tab) ? route.query.tab : "manual");
 
 function switchTab(key: TabKey) {
-  tab.value = key;
-  router.replace({ query: { ...route.query, tab: key } });
+  void router.replace({ query: { ...route.query, tab: key } });
 }
 
 onMounted(() => void bootstrap());

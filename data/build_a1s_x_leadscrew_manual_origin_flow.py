@@ -5,7 +5,8 @@
 1. lead_comp_x_pre（补偿前测量与脉冲写入）：
    - set pos_list_x / x_direction；
    - 与补偿后共用的 _operator_setup_actions("b") 员工调试序列（alpha_steps_per_mm 用 raw 指令容错读取，首次上电读不到按默认 640 计）；
-   - 补偿前测 2 轮（按 b_start_pos + x_direction*pos 走位、gp=abs(graw-b_g0)）→ LSQ 算新脉冲；
+   - 补偿前测 2 轮：第 1 轮按 b_start_pos + x_direction*pos、gp=abs(graw-b_g0)；最大正向点测完后插入一次「多走 2mm → 退回 2mm」消回差再测反向最大点（不增测点数）；
+     第 1 轮回到表格 0 点并记录后自动清零光栅（0x42 强制回读为 0）并实测 4 次去极值均值 b_g0_r2，第 2 轮用 b_g0_r2 作基准 → LSQ 算新脉冲；
    - 斜率/截距防呆通过后 config_set 写 alpha_steps_per_mm →【confirm 弹窗提示员工拆下工装（未拆会夹 Z 轴干涉回零）】
      → 员工确认拆好后 reset 重启 MCU → 等 Idle → home 回零 → wait_motion（此时工装已拆，回零安全）。
    - on_fail="stop"：补偿前或写参失败直接停止，不进入补偿后测量。
@@ -13,22 +14,22 @@
    - 与补偿前完全同构的 _operator_setup_actions("a")：重新弹窗提示重新安装工装并确认/0x41 状态字 → 读当前生效新脉冲并弹窗确认
      → manual_jog（带光栅清零按钮，清零由员工决定）→ 另存补偿后起点 a_start_pos 与光栅基准 a_g0（不覆盖补偿前值）
      → 状态字复核 → 新起点软限位预检 → 起点打印；
-   - 补偿后测 2 轮（按 a_start_pos + x_direction*pos、gp=abs(graw-a_g0)）→ 4 轮统计/回差/鼓包/纹波 → Excel → 4 组曲线 → 最终判据。
+   - 补偿后同样：第 1 轮 gp=abs(graw-a_g0)，第 1 轮回 0 记录后清零光栅并实测 a_g0_r2，第 2 轮按 a_g0_r2 计算 → 4 轮统计/回差/鼓包/纹波 → Excel → 4 组曲线 → 最终判据。
 
 算法与降噪优化（2026-12-29 按真实运行数据离线比选后落地）：
 - 脉冲计算改用「强制过原点最小二乘」：steps_per_mm 只有一个比例自由度，拟合模型 y = s0*x 不引入自由截距；
   s0 = Σ(x_k*y_k)/Σ(x_k²)，x_k 取正向拟合段运行时 pos_list 值，y_k 取两轮实测光栅行程均值，ppm_new = round(ppm_old/s0, 3)。
   避免自由截距把整体偏短丢进截距、斜率反号误减脉冲的问题（实测旧法 639.798 方向反了，新法在同组数据上为 639.909）。
 - 到位稳定加长：move_machine 后 wait_motion（settle_ms=500）+ sleep 2000ms 才开始读光栅。
-- 测量点降噪：4 次独立光栅采样（每次内部稳定 3 次，采样间隔 60ms），去掉最高/最低各 1 个取中间 2 个均值（去极值削顶均值）；
+- 测量点降噪：4 次独立光栅采样（每次内部稳定 3 次），去掉最高/最低各 1 个取中间 2 个均值（去极值削顶均值）；
   同时计算 4 次采样极差 span 并断言 ≤0.05mm，抑制现场振动/干扰离群值进入拟合，逐点打印 span 供观察噪声水平。
-- 共享零点基准 g0 同样采用 4 次去极值均值，降低基准噪声对整组曲线的整体平移污染。
+- 零点基准 g0 与清零后第 2 轮基准 g0_r2 均采用 4 次去极值均值实测值；起点软限位预检包含最大行程+2mm 过冲目标。
 - 新增 x_pred_max 诊断：按乘法模型预估补偿后拟合段理论最大残差（若 >0.02 说明剩余为局部非线性/装夹特性，单脉冲参数无法消除）。
 
 协议与防呆口径：
 - 光栅协议《英文485调试助手0x41_20240314》仅定义 0x41/0x43/0x45（读状态与坐标）与 0x42（主界面清零），
-  无串口写单位/直径/小数位命令；脚本在员工调试前后各做一次 0x41 状态字校验（mm、直径关、小数位 2~7），0x42 清零仅由员工点按钮触发。
-- 全程无补偿前自动回零/清零；唯一一次 home 在写参 reset 之后、补偿后员工调试之前，用于恢复控制器回零许可。
+  无串口写单位/直径/小数位命令；脚本在员工调试前后各做一次 0x41 状态字校验（mm、直径关、小数位 2~7）；0x42 清零在员工调试初始基准前仅由员工点按钮触发，自动清零固定发生在补偿前/补偿后各自第 1 轮回 0 记录完成之后。
+- 补偿前测量全程不自动回零；唯一一次补偿前 home 在写参 reset 之后、补偿后员工调试之前，用于恢复控制器回零许可。
 """
 from __future__ import annotations
 
@@ -65,6 +66,7 @@ CALC = base._calc
 GR_READ_PARAMS = base.GR_READ_PARAMS
 GR_SAMPLE_PARAMS = {"数值格式": "decimal", "稳定次数": 3, "超时毫秒": 2000, "重试次数": 3}
 DEFAULT_X_PPM = 640
+OVERSHOOT_MM = 2
 PPM_READ_PATTERN = r"is set to\s+([0-9]+(?:\.[0-9]+)?)"
 
 
@@ -91,7 +93,7 @@ def _ppm_read_actions(stage: str) -> list[dict[str, Any]]:
 
 
 def _operator_setup_actions(stage: str, grating_comm: str) -> list[dict[str, Any]]:
-    """补偿前（stage='b'）/补偿后（stage='a'）共用的同构员工手动调试与起点记录序列（28 个动作）。"""
+    """补偿前（stage='b'）/补偿后（stage='a'）共用的同构员工手动调试与起点记录序列（25 个动作）。"""
     label_word = "补偿前" if stage == "b" else "补偿后复检"
     confirm1_msg = (
         "补偿前第 1 步：请安装 X 轴工装与光栅尺（确认安装完成后点确认）"
@@ -102,7 +104,7 @@ def _operator_setup_actions(stage: str, grating_comm: str) -> list[dict[str, Any
     pos_list = "pos_list_x"
     direction = "x_direction"
     t1 = f"{T(st_pos)}+{T(direction)}*min({T(pos_list)})"
-    t2 = f"{T(st_pos)}+{T(direction)}*max({T(pos_list)})"
+    t2 = f"{T(st_pos)}+{T(direction)}*(max({T(pos_list)})+{OVERSHOOT_MM})"
     lo, hi = CarveraProtocol.MACHINE_SOFT_LIMITS["X"]
 
     return [
@@ -112,7 +114,9 @@ def _operator_setup_actions(stage: str, grating_comm: str) -> list[dict[str, Any
             "detail": (
                 f"【{label_word}】① 确认光栅尺牢固安装在 X 轴工装上并对准 X 轴方向，线缆接光栅读数器 X 通道；"
                 "② 光栅读数器在按键上设为 mm、关闭直径模式、小数位 ≥2（建议 3 位，协议无串口写设置命令）；"
-                f"③ 表格行程序列由流程开头 pos_list_x 给定；目标 MPos = 本阶段起点MPos + x_direction × 表格行程（默认 x_direction=-1 向负方向走）。"
+                f"③ 表格行程序列由流程开头 pos_list_x 给定；目标 MPos = 本阶段起点MPos + x_direction × 表格行程（默认 x_direction=-1 向负方向走）；"
+                f"④ 最大行程点测完后会多走 {OVERSHOOT_MM}mm 再退回 {OVERSHOOT_MM}mm 消回差，调起点时务必预留这 {OVERSHOOT_MM}mm 过冲余量；"
+                "第 1 轮回到 0 点记录完成后脚本会自动清零一次光栅尺并实测第 2 轮新零点基准，再跑第 2 轮。"
             ),
         },
         EXEC("读取全部坐标（0x41 大端）", {"稳定次数": 5, "超时毫秒": 2000, "重试次数": 3}, save_as=f"{stage}_gr_pre", comm=grating_comm),
@@ -140,7 +144,7 @@ def _operator_setup_actions(stage: str, grating_comm: str) -> list[dict[str, Any
             "detail": (
                 "弹窗内实时显示机器 MPos/WPos 与光栅 X 通道读数。请把 X 轴调到预留行程充足的起点位置，"
                 "需要清零时自己点【光栅尺清零】，不清零也可以。点【完成调整，继续测试】关窗后，脚本立即把当前机器 MPos 记为本阶段起点、"
-                "当前光栅读数记为本阶段零点基准 g0，不再自动回零、不自动清零。"
+                "当前光栅读数记为本阶段零点基准 g0（本步不自动回零、不自动清零；第 1 轮回 0 点记录后脚本会自动清零一次光栅再跑第 2 轮）。"
             ),
             "axes": ["X", "Y", "Z"],
             "step": 1,
@@ -150,11 +154,8 @@ def _operator_setup_actions(stage: str, grating_comm: str) -> list[dict[str, Any
         EXEC("status", {"timeout_ms": 8000}, save_as=f"{stage}_start_st"),
         SET(f"{stage}_start_pos", T(f"{stage}_start_st.mpos.0")),
         EXEC("读取X轴坐标", dict(GR_SAMPLE_PARAMS), save_as=f"{stage}_gb1", comm=grating_comm),
-        {"type": "sleep", "duration_ms": 60},
         EXEC("读取X轴坐标", dict(GR_SAMPLE_PARAMS), save_as=f"{stage}_gb2", comm=grating_comm),
-        {"type": "sleep", "duration_ms": 60},
         EXEC("读取X轴坐标", dict(GR_SAMPLE_PARAMS), save_as=f"{stage}_gb3", comm=grating_comm),
-        {"type": "sleep", "duration_ms": 60},
         EXEC("读取X轴坐标", dict(GR_SAMPLE_PARAMS), save_as=f"{stage}_gb4", comm=grating_comm),
         CALC(f"{stage}_g0", _trimmed4_expr([f"{stage}_gb1", f"{stage}_gb2", f"{stage}_gb3", f"{stage}_gb4"])),
         EXEC("读取状态解码", {"稳定次数": 3, "重试次数": 3}, save_as=f"{stage}_gr_st", comm=grating_comm),
@@ -167,7 +168,7 @@ def _operator_setup_actions(stage: str, grating_comm: str) -> list[dict[str, Any
         CALC(f"{stage}_tm_min", f"min({t1},{t2})"),
         CALC(f"{stage}_tm_max", f"max({t1},{t2})"),
         {"type": "assert", "actual": T(f"{stage}_tm_min"), "operator": "between", "expected": [lo, hi],
-         "message": f"{label_word}起点叠加表格行程后超出 X 软限位下限 {lo:g}，请把起点往机械零位方向调或调整 x_direction"},
+         "message": f"{label_word}起点叠加表格行程（含最大行程+2mm过冲）后超出 X 软限位下限 {lo:g}，请把起点往机械零位方向多调一点或调整 x_direction"},
         {"type": "assert", "actual": T(f"{stage}_tm_max"), "operator": "between", "expected": [lo, hi],
          "message": f"{label_word}起点叠加表格行程后超出 X 软限位上限 {hi:g}，请调整起点或 x_direction"},
         {
@@ -175,7 +176,7 @@ def _operator_setup_actions(stage: str, grating_comm: str) -> list[dict[str, Any
             "label": f"{label_word}起点记录",
             "value": (
                 f"{label_word}操作员起点 MPos X={T(f'{stage}_start_pos')} mm（Y={T(f'{stage}_start_st.mpos.1')}，Z={T(f'{stage}_start_st.mpos.2')}），"
-                f"光栅零点基准读数 g0={T(f'{stage}_g0')} mm（4 次采样去极值均值，脚本未自动清零，由员工决定是否清零），"
+                f"光栅零点基准读数 g0={T(f'{stage}_g0')} mm（4 次采样去极值均值，初始基准此处未自动清零，第 1 轮回 0 记录后脚本才自动清零一次），"
                 f"当前 alpha_steps_per_mm={T(f'{stage}_ppm')}，方向系数={T('x_direction')}（后续目标 MPos = 起点 + 方向系数 × 表格行程）"
             ),
         },
@@ -201,8 +202,19 @@ def _measure_body_x(
             samples_block.append({"type": "sleep", "duration_ms": 60})
         samples_block.append(EXEC("读取X轴坐标", dict(GR_SAMPLE_PARAMS), save_as=sv, comm=grating_comm))
     lit4 = "[" + ",".join(T(v) for v in sample_vars) + "]"
+    positions = list(base.AXIS_TABLE["X"]["positions"])
+    rev_idx = max(range(len(positions)), key=lambda i: positions[i]) + 1
     return [
         CALC(tm_var, T(start_var) + " + " + T("x_direction") + " * " + T("pos")),
+        CALC("is_rev_max", f"min(max(1 - abs({T('p_idx')} - {rev_idx}), 0), 1)"),
+        CALC("tm_over", f"{T(tm_var)} + {T('is_rev_max')} * {T('x_direction')} * {OVERSHOOT_MM}"),
+        EXEC("move_machine", {
+            "axis": "X", "position": T("tm_over"), "feed": 800,
+            "tolerance": 0.05, "poll_ms": 50, "timeout_ms": 60000,
+        }, save_as="ov_st"),
+        EXEC("wait_motion", {
+            "timeout_ms": 60000, "settle_ms": 300, "poll_ms": 50, "tolerance": 0.01,
+        }),
         EXEC("move_machine", {
             "axis": "X", "position": T(tm_var), "feed": 800,
             "tolerance": 0.05, "poll_ms": 50, "timeout_ms": 60000,
@@ -285,6 +297,19 @@ def _charts(tolerance: float, labels: list[Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _clear_grating_actions(stage: str, grating_comm: str) -> list[dict[str, Any]]:
+    """第 1 轮已回到 0 点并完成记录后调用：0x42 清零光栅（强制回读为 0 校验），再实测 4 次去极值均值作为第 2 轮新基准 g0_2。"""
+    reads = [
+        EXEC("读取X轴坐标", dict(GR_SAMPLE_PARAMS), save_as=f"{stage}_r2gb{i}", comm=grating_comm)
+        for i in (1, 2, 3, 4)
+    ]
+    return [
+        EXEC("清零X轴", {"回读校验": True, "稳定次数": 5, "超时毫秒": 2000, "重试次数": 3}, comm=grating_comm),
+        *reads,
+        CALC(f"{stage}_g0_r2", _trimmed4_expr([f"{stage}_r2gb{i}" for i in (1, 2, 3, 4)])),
+    ]
+
+
 def build_pre_step(grating_comm: str = "sad350") -> dict[str, Any]:
     positions = list(base.AXIS_TABLE["X"]["positions"])
     actions: list[dict[str, Any]] = [
@@ -295,8 +320,9 @@ def build_pre_step(grating_comm: str = "sad350") -> dict[str, Any]:
     actions += [
         {"type": "foreach", "items": T("pos_list_x"), "variable": "pos", "index_var": "p_idx",
          "actions": _measure_body_x("b", 1, "b_start_pos", "b_g0", grating_comm)},
+        *_clear_grating_actions("b", grating_comm),
         {"type": "foreach", "items": T("pos_list_x"), "variable": "pos", "index_var": "p_idx",
-         "actions": _measure_body_x("b", 2, "b_start_pos", "b_g0", grating_comm)},
+         "actions": _measure_body_x("b", 2, "b_start_pos", "b_g0_r2", grating_comm)},
     ]
     fit_idx = base._fit_indices(positions)
     m_fit = len(fit_idx)
@@ -310,9 +336,7 @@ def build_pre_step(grating_comm: str = "sad350") -> dict[str, Any]:
     )
     actions += [
         CALC("x_yf", f"round([{y_avg_items}], 4)"),
-        CALC("x_sxx", f"round({sxx_expr}, 4)"),
-        CALC("x_sxy0", f"round({sxy0_expr}, 6)"),
-        CALC("x_sl", f"round({T('x_sxy0')}/{T('x_sxx')}, 8)"),
+        CALC("x_sl", f"round(({sxy0_expr})/({sxx_expr}), 8)"),
         CALC("x_mean_off", f"round({mean_off_expr}, 4)"),
         {"type": "assert", "actual": T("x_sl"), "operator": "between", "expected": [0.95, 1.05],
          "message": "补偿前过原点导程拟合斜率超出合理范围 [0.95, 1.05]（疑似光栅打滑、未按起点读数或读错通道），已拒绝写入脉冲"},
@@ -330,7 +354,6 @@ def build_pre_step(grating_comm: str = "sad350") -> dict[str, Any]:
             ),
         },
         EXEC("reset", {"timeout_ms": 15000}),
-        {"type": "sleep", "duration_ms": 4500},
         EXEC("wait_for", {
             "source": "status", "path": "state", "operator": "equals", "expected": "Idle",
             "timeout_ms": 120000, "poll_ms": 200,
@@ -342,7 +365,8 @@ def build_pre_step(grating_comm: str = "sad350") -> dict[str, Any]:
             "label": "补偿前完成与脉冲写入",
             "value": (
                 f"补偿前正向拟合段 {len(fit_idx)} 点两轮均值过原点最小二乘（s0=Σxy/Σx²，无自由截距）：斜率 s0={T('x_sl')}，"
-                f"拟合段平均行程偏差={T('x_mean_off')} mm；alpha_steps_per_mm 由 {T('b_ppm')} 改为 {T('x_ppm_new')} steps/mm"
+                f"拟合段平均行程偏差={T('x_mean_off')} mm；第 1 轮回 0 后已清零光栅（第 2 轮实测基准 g0_2={T('b_g0_r2')} mm）；"
+                f"alpha_steps_per_mm 由 {T('b_ppm')} 改为 {T('x_ppm_new')} steps/mm"
                 f"（已写入，拆工装确认后已 reset 重启并回零）。拟合段补偿后理论最大残差预估={T('x_pred_max')} mm"
                 "（若预估值本身>0.02mm，说明误差以局部非线性/装夹特性为主，单靠改一个脉冲当量无法压到 0.02 以下，请勿盲目重复补偿）。"
             ),
@@ -374,8 +398,9 @@ def build_after_step(tolerance: float = 0.02, grating_comm: str = "sad350") -> d
     actions += [
         {"type": "foreach", "items": T("pos_list_x"), "variable": "pos", "index_var": "p_idx",
          "actions": _measure_body_x("a", 1, "a_start_pos", "a_g0", grating_comm)},
+        *_clear_grating_actions("a", grating_comm),
         {"type": "foreach", "items": T("pos_list_x"), "variable": "pos", "index_var": "p_idx",
-         "actions": _measure_body_x("a", 2, "a_start_pos", "a_g0", grating_comm)},
+         "actions": _measure_body_x("a", 2, "a_start_pos", "a_g0_r2", grating_comm)},
         SET("x_stats", []),
         {"type": "foreach", "items": [T("bx_err1"), T("bx_err2"), T("ax_err1"), T("ax_err2")],
          "variable": "e", "actions": base._stats_loop_actions("X", positions, fit_idx, refs)},
@@ -450,7 +475,10 @@ def _self_check(flow: dict[str, Any]) -> None:
         "gx1": 50.0, "gx2": 50.001, "gx3": 49.999, "gx4": 50.0,
         "b_gb1": 0.0, "b_gb2": 0.001, "b_gb3": -0.001, "b_gb4": 0.0,
         "a_gb1": 0.0, "a_gb2": 0.001, "a_gb3": -0.001, "a_gb4": 0.0,
-        "b_g0": 0.0, "a_g0": 0.0, "b_start_pos": -20.0, "a_start_pos": -25.0,
+        "b_r2gb1": 0.0, "b_r2gb2": 0.001, "b_r2gb3": -0.001, "b_r2gb4": 0.0,
+        "a_r2gb1": 0.0, "a_r2gb2": 0.001, "a_r2gb3": -0.001, "a_r2gb4": 0.0,
+        "b_g0": 0.0, "a_g0": 0.0, "b_g0_r2": 0.0, "a_g0_r2": 0.0, "b_start_pos": -20.0, "a_start_pos": -25.0,
+        "is_rev_max": 0, "tm_over": -70.0, "p_idx": 0,
         "e": [0.01] * len(positions), "pos": 50, "mv_st": {"mpos": [-70.0, -30.0, -15.0]},
         **{f"{tag}x_tm{p}": -70.0 for tag in "ba" for p in (1, 2)},
         **{f"{tag}x_gp{p}": 50.0 for tag in "ba" for p in (1, 2)},
@@ -480,7 +508,7 @@ def _self_check(flow: dict[str, Any]) -> None:
                 ctx["pos"] = 50
                 rendered = render_template(act["expression"], ctx)
                 assert len(rendered) <= 500, f"运行时 calc 超 500 字符：{act['variable']} ({len(rendered)})"
-        n_setup = 28
+        n_setup = 25
         setup_slice = st["actions"][2:2 + n_setup] if st["id"] == "lead_comp_x_pre" else st["actions"][:n_setup]
         setups.append([(a["type"], a.get("operation")) for a in setup_slice])
     assert setups[0] == setups[1], "补偿前与补偿后的员工手动调试序列结构不一致"

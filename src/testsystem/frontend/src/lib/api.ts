@@ -1,3 +1,4 @@
+import { askChangeNote, changeAction } from "./changeNote";
 /**
  * 后端请求封装：自动 JSON 序列化请求体、解析响应；
  * 非 2xx 时提取 FastAPI detail/编译错误并抛出带可读消息的 Error（error.status 附状态码）；
@@ -52,6 +53,8 @@ function scoped(url: string): string {
 interface ApiOptions {
   method?: string;
   body?: unknown;
+  changeNote?: string;
+  changeTarget?: string;
 }
 
 /** 常见参数校验错误按类型转成中文（后端 422 只保证 loc/msg/type/ctx，msg 本身是英文）。 */
@@ -124,7 +127,15 @@ async function fetchOrThrow(url: string, init: RequestInit): Promise<Response> {
 }
 
 export async function api<T = unknown>(url: string, options: ApiOptions = {}): Promise<T> {
-  const response = await fetchOrThrow(url, requestInit(options));
+  const init = requestInit(options);
+  const action = changeAction(init.method || "GET", url);
+  if (action) {
+    const body = options.body as { definition?: { name?: string }; source?: string } | undefined;
+    const target = options.changeTarget || body?.definition?.name || body?.source || url.split("?")[0];
+    const note = options.changeNote || await askChangeNote(action, target);
+    (init.headers as Record<string, string>)["X-Change-Note"] = note;
+  }
+  const response = await fetchOrThrow(url, init);
   const text = await response.text();
   if (!response.ok) throw buildApiError(response.status, text, url);
   let payload: any = null;

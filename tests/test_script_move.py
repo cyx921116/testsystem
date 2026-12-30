@@ -45,23 +45,23 @@ def test_terminal_move_preserves_enabled_and_validates_binding(terminal: TestCli
     assert client.post("/api/mes/stations", json={"code": "ST-OFF", "name": "停用站"}).status_code == 201
     assert client.put("/api/mes/stations/ST-OFF", json={"enabled": False}).status_code == 200
 
-    created = client.post("/api/scripts", json={"definition": _definition("移动测试", "PM-A", "ST-A1")})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_script_move"}, json={"definition": _definition("移动测试", "PM-A", "ST-A1")})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     assert client.post(f"/api/scripts/{script_id}/disable").status_code == 200
     version_before = client.get(f"/api/scripts/{script_id}").json()["version"]
 
     # 工站属于别的产品：拒绝
-    bad = client.post(f"/api/scripts/{script_id}/move", json={"product_model": "PM-A", "station_code": "ST-B1"})
+    bad = client.post(f"/api/scripts/{script_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PM-A", "station_code": "ST-B1"})
     assert bad.status_code == 422
     # 目标产品不在主数据：拒绝
-    unknown = client.post(f"/api/scripts/{script_id}/move", json={"product_model": "NOPE", "station_code": ""})
+    unknown = client.post(f"/api/scripts/{script_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "NOPE", "station_code": ""})
     assert unknown.status_code == 422
     # 目标工站已停用：拒绝
-    disabled_station = client.post(f"/api/scripts/{script_id}/move", json={"product_model": "PM-B", "station_code": "ST-OFF"})
+    disabled_station = client.post(f"/api/scripts/{script_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PM-B", "station_code": "ST-OFF"})
     assert disabled_station.status_code == 422
 
-    moved = client.post(f"/api/scripts/{script_id}/move", json={"product_model": "PM-B", "station_code": "ST-B1"})
+    moved = client.post(f"/api/scripts/{script_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PM-B", "station_code": "ST-B1"})
     assert moved.status_code == 200, moved.text
     body = moved.json()
     flow = body["flow"]
@@ -76,14 +76,14 @@ def test_terminal_move_preserves_enabled_and_validates_binding(terminal: TestCli
     assert (summary["product_model"], summary["station_code"], summary["enabled"]) == ("PM-B", "ST-B1", False)
 
     # 通用工站与不限工站都可绑定
-    generic = client.post(f"/api/scripts/{script_id}/move", json={"product_model": "PM-B", "station_code": "ST-B2"})
+    generic = client.post(f"/api/scripts/{script_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PM-B", "station_code": "ST-B2"})
     assert generic.status_code == 200, generic.text
-    none_station = client.post(f"/api/scripts/{script_id}/move", json={"product_model": "PM-B", "station_code": ""})
+    none_station = client.post(f"/api/scripts/{script_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PM-B", "station_code": ""})
     assert none_station.status_code == 200 and none_station.json()["flow"]["station_code"] == ""
 
-    same = client.post(f"/api/scripts/{script_id}/move", json={"product_model": "PM-B", "station_code": ""})
+    same = client.post(f"/api/scripts/{script_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PM-B", "station_code": ""})
     assert same.status_code == 200 and same.json()["changed"] is False
-    assert client.post("/api/scripts/999999/move", json={"product_model": "PM-B"}).status_code == 404
+    assert client.post("/api/scripts/999999/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PM-B"}).status_code == 404
 
 
 @pytest.fixture()
@@ -102,24 +102,66 @@ def hub(tmp_path):
         yield SimpleNamespace(db=db, app=app, client=client, headers=device_headers(token))
 
 
+@pytest.mark.parametrize("operation", ["publish", "move"])
+def test_hub_concurrent_save_during_validation_rolls_back_release(hub, monkeypatch, operation):
+    """模拟另一位工程师在校验结束与获取写锁之间提交，版本、同步日志都不能前进。"""
+    client, db = hub.client, hub.db
+    client.headers["X-Change-Note"] = "Test concurrent change"
+    doc = _definition("版本竞争", "PROD-1", "ST-A")
+    created = client.post("/api/scripts", json={"definition": doc})
+    assert created.status_code == 201
+    path = f"/api/scripts/{created.json()['id']}"
+    assert client.post(path + "/publish").status_code == 200
+    doc["steps"][0]["name"] = "复核中的修改"
+    saved = client.put(path, json={"definition": doc}).json()
+    stamp = saved["draft"]["saved_at"]
+    before = db.one("SELECT COUNT(*) AS n FROM changes")["n"]
+    cls = type(hub.app.state.context)
+    original = cls.apply
+
+    def before_commit(self, *args, **kwargs):
+        db.execute("UPDATE flow_drafts SET saved_by = 'peer', saved_at = ? WHERE uid = ?",
+                   ("2031-01-01T00:00:00.001Z", saved["uid"]))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(cls, "apply", before_commit)
+    if operation == "publish":
+        result = client.post(path + "/publish", params={"expected_draft_at": stamp})
+    else:
+        result = client.post(path + "/move", json={"product_model": "PROD-2", "station_code": "ST-B",
+                                                    "expected_draft_at": stamp})
+    assert result.status_code == 409, result.text
+    current = client.get(path).json()
+    assert current["draft"]["saved_by"] == "peer"
+    assert (current["product_model"], current["version"], current["revision"]) == ("PROD-1", 1, saved["revision"])
+    assert db.one("SELECT COUNT(*) AS n FROM changes")["n"] == before
+
+
 def test_hub_move_published_flow_pushes_and_keeps_draft_and_enabled(hub) -> None:
     client, db = hub.client, hub.db
-    created = client.post("/api/scripts", json={"definition": _definition("待移动流程", "PROD-1", "ST-A")})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_script_move"}, json={"definition": _definition("待移动流程", "PROD-1", "ST-A")})
     assert created.status_code == 201, created.text
     flow_id = created.json()["id"]
-    published = client.post(f"/api/scripts/{flow_id}/publish")
+    published = client.post(f"/api/scripts/{flow_id}/publish", headers={"X-Change-Note": "Regression: test_script_move"})
     assert published.status_code == 200, published.text
     assert client.post(f"/api/scripts/{flow_id}/disable").status_code == 200
 
     # 先保存一份草稿（改了测试项名称），移动后草稿内容仍在、归属跟着变、且不误判过期
     draft_doc = _definition("待移动流程", "PROD-1", "ST-A")
     draft_doc["steps"][0]["name"] = "草稿改过的测试项"
-    saved = client.put(f"/api/scripts/{flow_id}", json={"definition": draft_doc})
+    saved = client.put(f"/api/scripts/{flow_id}", headers={"X-Change-Note": "Regression: test_script_move"}, json={"definition": draft_doc})
     assert saved.status_code == 200, saved.text
     assert saved.json()["has_draft"] is True
 
+    # 移动时正式版与草稿必须同时成功；旧页面以为没有草稿，不得改动任何归属。
+    stale = client.post(f"/api/scripts/{flow_id}/move", headers={"X-Change-Note": "Regression: stale move"},
+                        json={"product_model": "PROD-2", "station_code": "ST-B", "expected_draft_at": ""})
+    assert stale.status_code == 409
+    current = client.get(f"/api/scripts/{flow_id}").json()
+    assert current["version"] == 1 and current["draft"] == saved.json()["draft"]
+
     since = client.get("/api/v1/master/changes", headers=hub.headers, params={"since": 0}).json()["next_since"]
-    moved = client.post(f"/api/scripts/{flow_id}/move", json={"product_model": "PROD-2", "station_code": "ST-B"})
+    moved = client.post(f"/api/scripts/{flow_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PROD-2", "station_code": "ST-B"})
     assert moved.status_code == 200, moved.text
     body = moved.json()
     flow = body["flow"]
@@ -140,17 +182,17 @@ def test_hub_move_published_flow_pushes_and_keeps_draft_and_enabled(hub) -> None
     assert flow_changes[-1]["payload"]["station_code"] == "ST-B"
 
     # 工站与产品不一致时拒绝
-    bad = client.post(f"/api/scripts/{flow_id}/move", json={"product_model": "PROD-1", "station_code": "ST-B"})
+    bad = client.post(f"/api/scripts/{flow_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PROD-1", "station_code": "ST-B"})
     assert bad.status_code == 422
 
 
 def test_hub_move_unpublished_flow_updates_draft_listing(hub) -> None:
     client, db = hub.client, hub.db
-    created = client.post("/api/scripts", json={"definition": _definition("未发布流程", "PROD-1", "ST-A")})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_script_move"}, json={"definition": _definition("未发布流程", "PROD-1", "ST-A")})
     assert created.status_code == 201
     flow_id = created.json()["id"]
 
-    moved = client.post(f"/api/scripts/{flow_id}/move", json={"product_model": "PROD-2", "station_code": "ST-B"})
+    moved = client.post(f"/api/scripts/{flow_id}/move", headers={"X-Change-Note": "Regression: test_script_move"}, json={"product_model": "PROD-2", "station_code": "ST-B"})
     assert moved.status_code == 200, moved.text
     flow = moved.json()["flow"]
     assert (flow["version"], flow["published"], flow["product_model"], flow["station_code"]) == (

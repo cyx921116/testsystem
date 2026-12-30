@@ -154,13 +154,20 @@ def device_id(db: Any) -> str:
     row = db.one("SELECT device_id FROM device_profile LIMIT 1")
     if row is not None and row["device_id"]:
         return str(row["device_id"])
-    value = new_id("dev")
-    now = utc_now()
     with db.transaction() as connection:
-        connection.execute("DELETE FROM device_profile")
-        connection.execute(
-            "INSERT INTO device_profile(device_id, station_code, created_at) VALUES (?, '', ?)", (value, now)
-        )
+        return ensure_device_id(connection)
+
+
+def ensure_device_id(connection: Any) -> str:
+    """在已有写事务里再查一次，避免首启时同步线程和状态轮询各生成一个不同身份。"""
+    row = connection.execute("SELECT device_id FROM device_profile LIMIT 1").fetchone()
+    if row is not None and row["device_id"]:
+        return str(row["device_id"])
+    value = new_id("dev")
+    connection.execute("DELETE FROM device_profile WHERE device_id = ''")
+    connection.execute(
+        "INSERT INTO device_profile(device_id, station_code, created_at) VALUES (?, '', ?)", (value, utc_now())
+    )
     return value
 
 

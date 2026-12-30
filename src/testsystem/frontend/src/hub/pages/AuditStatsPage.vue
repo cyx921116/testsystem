@@ -136,7 +136,7 @@ watch(() => d.value?.actions, (actions) => { if (actions?.length && action.value
                   <td><span class="cell-main" :title="event.target">{{ event.target || "—" }}</span></td>
                   <td>{{ event.station_code || "—" }}</td>
                   <td class="mono">{{ event.ip }}</td>
-                  <td><span class="cell-main detail" :title="brief(event.detail)">{{ brief(event.detail) || "—" }}</span></td>
+                  <td><span class="cell-main detail" :title="brief(event.detail)">{{ event.detail?.change_note || brief(event.detail) || "—" }}</span></td>
                   <td><span class="badge" :class="event.success ? 'badge-pass' : 'badge-fail'">{{ event.success ? "成功" : "被拒绝" }}</span></td>
                 </tr>
               </tbody>

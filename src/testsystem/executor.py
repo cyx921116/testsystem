@@ -1333,6 +1333,17 @@ class TestExecutor:
             protocol.execute("home", {"timeout_ms": 120000})
             protocol.execute("wait_motion", {"timeout_ms": 120000, "settle_ms": 400, "poll_ms": 100})
             return status()
+        if command == "reset_mcu":
+            # 重启 MCU：reset 返回固件回执后等待约 4.5s 完成重启，再轮询到 Idle 后回最新状态（重启后未回零由员工决定是否点【回零】）
+            protocol.execute("reset", {"timeout_ms": 15000})
+            _sleep(4.5)
+            protocol.execute("wait_for", {
+                "source": "status", "path": "state", "operator": "equals", "expected": "Idle",
+                "timeout_ms": 30000, "poll_ms": 200,
+            })
+            snap = status()
+            snap["mcu_reset"] = True
+            return snap
         if command == "resume":
             protocol.execute("resume_hold", {"timeout_ms": 10000})
             return status()
@@ -2575,6 +2586,7 @@ class TestExecutor:
                     existing = context.get(variable)
                     if existing is not None and existing != "":
                         last_value = existing
+                        last_expected = None
                         context["last_response"] = existing
                         output.append({
                             "label": f"{variable}（已有值，跳过弹窗）"[:64],
@@ -2641,6 +2653,7 @@ class TestExecutor:
                     # 输入的数值就是这一项的“实测值”（报告里能对照仪表读数）；
                     # confirm/camera_view 只是暂停，不改变任何变量与最后值
                     last_value = value
+                    last_expected = None
                     context["last_response"] = value
                 if action_type == "camera_view" and action.get("save_snapshot", True):
                     # 员工点确认后顺手抓一帧留存（不改变 camera_view 的人工判定语义、不改 last_value）。
@@ -2835,6 +2848,7 @@ class TestExecutor:
                 result = _probe_alloc_value(self.db, action, context)
                 context[action["variable"]] = result["value"]
                 last_value = result["value"]
+                last_expected = None
                 context["last_response"] = result
                 if action.get("save_as"):
                     context[action["save_as"]] = result
@@ -2862,6 +2876,7 @@ class TestExecutor:
                     context["signals"] = signals
                 signals.update(values)
                 last_value = dict(values)
+                last_expected = None
                 context["last_response"] = last_value
                 continue
             if action_type == "flash":
@@ -2870,6 +2885,7 @@ class TestExecutor:
                     max(1, int(remaining_ms)),
                 )
                 last_value = result["message"]
+                last_expected = None
                 context["last_response"] = result
                 if action.get("save_as"):
                     context[action["save_as"]] = result
@@ -2880,6 +2896,7 @@ class TestExecutor:
                     action, step, context, max(1, int(remaining_ms)),
                 )
                 last_value = result["message"]
+                last_expected = None
                 context["last_response"] = result
                 if action.get("save_as"):
                     context[action["save_as"]] = result
@@ -2902,6 +2919,7 @@ class TestExecutor:
                     if exc.actual is not None:
                         last_value = exc.actual
                     raise
+                last_expected = None
                 context["last_response"] = last_value
                 if action.get("save_as"):
                     context[action["save_as"]] = last_value
@@ -2924,6 +2942,7 @@ class TestExecutor:
                     if exc.actual is not None:
                         last_value = exc.actual
                     raise
+                last_expected = None
                 context["last_response"] = last_value
                 context[action["save_as"]] = last_value
             elif action_type == "execute":
@@ -2951,6 +2970,7 @@ class TestExecutor:
                 finally:
                     if reporter is not None:
                         protocol.set_progress_reporter(None)
+                last_expected = None
                 context["last_response"] = last_value
                 if action.get("save_as"):
                     context[action["save_as"]] = last_value
@@ -2976,6 +2996,12 @@ class TestExecutor:
                     "expected": expected,
                     "passed": passed,
                 }
+                if action.get("label"):
+                    detail["label"] = str(action["label"])[:120]
+                if action.get("message"):
+                    detail["message"] = str(action["message"])[:300]
+                if isinstance(action.get("actual"), str):
+                    detail["expr"] = str(action["actual"])[:80]
                 assertions.append(detail)
                 if not passed:
                     message = action.get("message") or f"断言失败：实际 {_text(actual)!r}，期望 {action['operator']} {_text(expected)!r}"
@@ -3509,7 +3535,7 @@ class TestExecutor:
             duration_ms = _elapsed_ms(run["started_at"])
             report_id = new_id("report")
             # 报告编号里的日期用本地日期：凌晨测试的报告编号不该是前一天
-            report_no = f"RPT-{datetime.now().astimezone():%Y%m%d}-{uuid.uuid4().hex[:8].upper()}"
+            report_no = f"RPT-{datetime.now().astimezone():%Y%m%d}-{uuid.uuid4().hex.upper()}"
             # total 只统计真正参与判定的项（passed + failed），屏蔽项单独计数：
             # 老页面/统计里的“通过 x/y”含义不变，报告页再补充显示“屏蔽 N 项”
             summary = {
@@ -3551,8 +3577,13 @@ class TestExecutor:
                     except Exception:  # noqa: BLE001 - 同步失败不能回滚运行
                         log_exception()
                 return ""
+            from .hubsync.hub_settings import ensure_device_id
+
+            script = connection.execute("SELECT uid FROM scripts WHERE id = ?", (run["script_id"],)).fetchone()
             report = {
                 "schema_version": "1.0",
+                "device_id": ensure_device_id(connection),
+                "flow_uid": script["uid"] if script is not None else "",
                 "id": report_id,
                 "report_no": report_no,
                 "sn": run["sn"],

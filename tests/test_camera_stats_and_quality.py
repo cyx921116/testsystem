@@ -274,7 +274,7 @@ def test_camera_view_auto_frame_end_to_end_to_hub(tmp_path, monkeypatch):
             ],
         }],
     }
-    created = client.post("/api/scripts", json={"definition": script_def})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_camera_stats_and_quality"}, json={"definition": script_def})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
 

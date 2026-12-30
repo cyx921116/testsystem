@@ -221,7 +221,7 @@ def _admin_client(db: Database, monkeypatch) -> TestClient:
 
 def _start_run(client: TestClient, definition: dict, sn: str) -> str:
     """保存流程、扫码（建产品并校验可启动）后启动运行，返回运行 ID。"""
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_probe_alloc"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scanned = client.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id})

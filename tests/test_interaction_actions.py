@@ -72,7 +72,7 @@ def v1_script(steps: list[dict], name: str = "人工交互演示流程") -> dict
 
 
 def create_script(client: TestClient, definition: dict) -> int:
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_interaction_actions"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     return created.json()["id"]
 
@@ -1601,7 +1601,7 @@ def test_diagnostic_params_validation_and_dedupe(admin: TestClient) -> None:
         }])
 
     for bad in ("monitor:estop", ["estop"], ["monitor:estop", "bad key"], ["monitor:estop", 1]):
-        response = admin.post("/api/scripts", json={"definition": definition(bad)})
+        response = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_interaction_actions"}, json={"definition": definition(bad)})
         assert response.status_code == 422, (bad, response.text)
         assert "diagnostic_params" in response.text
 

@@ -2124,7 +2124,7 @@ def test_full_run_with_carvera_operations(isolated_api: Database) -> None:
             },
         ],
     }
-    created = admin.post("/api/scripts", json={"definition": script})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_carvera_protocol"}, json={"definition": script})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scan = admin.post("/api/test-runs/scan", json={"sn": "SN-CARVERA-0001", "script_id": script_id})

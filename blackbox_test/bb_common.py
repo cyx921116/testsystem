@@ -24,9 +24,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-REPO = Path(__file__).resolve().parent.parent
+BB_DIR = Path(__file__).resolve().parent
+# run_suite.py 把本轮脚本和结果隔离在 results 下，仍启动同一工作区的服务。
+REPO = next(root for root in BB_DIR.parents if (root / "src" / "main.py").is_file() and (root / "pyproject.toml").is_file())
 PY = str(REPO / ".venv" / "Scripts" / "python.exe")
-BB_DIR = REPO / "blackbox_test"
 RESULTS_DIR = BB_DIR / "results"
 ENVS_DIR = BB_DIR / "envs"
 sys.path.insert(0, str(REPO / "tools"))
@@ -86,6 +87,8 @@ class Client:
         """返回 (status, body, headers)；body 尽量解析为 JSON，否则为文本。"""
         data = raw_body if raw_body is not None else (json.dumps(payload).encode() if payload is not None else None)
         req = urllib.request.Request(self.base_url + path, data=data, method=method.upper())
+        if method in ("POST", "PUT") and path.startswith(("/api/scripts", "/api/firmware")):
+            req.add_header("X-Change-Note", f"Regression-{self.module}")
         if data is not None:
             req.add_header("Content-Type", content_type)
         for key, value in (headers or {}).items():

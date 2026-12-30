@@ -501,7 +501,7 @@ def test_modified_steps_pass_end_to_end_on_simulator(carvera_sim_client):
         "schema_version": 1, "name": "功能初测改动项仿真验证", "product_model": "CARVERA",
         "variables": {}, "steps": selected,
     }
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_initial_flow_update"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
 

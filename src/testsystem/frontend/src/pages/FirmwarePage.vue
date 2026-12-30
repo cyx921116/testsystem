@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { askChangeNote } from "../lib/changeNote";
 /** 固件管理页：固件仓（一行并排两列卡片，版本历史收进右侧抽屉）+ 烧录通道两个页签；登记走弹窗。 */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
@@ -187,7 +188,7 @@ async function verify(item: FirmwareItem) {
 async function activate(item: FirmwareItem) {
   activating.value = item.id;
   try {
-    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.id)}/activate`, { method: "POST" });
+    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.id)}/activate`, { method: "POST", changeTarget: item.name + " · " + item.version });
     toast(result.message, "success");
     await loadFirmware();
   } catch (error) {
@@ -247,10 +248,12 @@ function browseSource() {
 }
 
 /** 文件上传走 XHR 以显示真实进度；错误消息提取与 api() 一致。 */
-function uploadFirmware(file: File, query: URLSearchParams): Promise<FirmwareItem> {
+async function uploadFirmware(file: File, query: URLSearchParams): Promise<FirmwareItem> {
+  const note = await askChangeNote("上传固件", file.name + " · " + query.get("version"));
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api/firmware/upload?${query}`);
+    xhr.setRequestHeader("X-Change-Note", note);
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) uploadProgress.value = Math.round((event.loaded / event.total) * 100);
     };

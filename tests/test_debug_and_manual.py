@@ -115,7 +115,7 @@ def step_script() -> dict:
 
 
 def create_script(admin: TestClient, definition: dict) -> int:
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_debug_and_manual"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     return created.json()["id"]
 
@@ -510,7 +510,7 @@ def test_comm_log_records_frames_and_clears(admin: TestClient) -> None:
 # ---------- 单步调试（断点 / 单步 / 中止） ----------
 
 
-def test_debug_run_step_and_breakpoint(admin: TestClient) -> None:
+def test_debug_run_step_and_breakpoint(admin: TestClient, monkeypatch) -> None:
     script_id = create_script(admin, step_script())
     started = admin.post("/api/test-runs", json={
         "sn": "DBG-STEP-1", "script_id": script_id, "debug": {"breakpoints": ["step2"]},
@@ -542,6 +542,13 @@ def test_debug_run_step_and_breakpoint(admin: TestClient) -> None:
     assert all(item["status"] == "PASS" for item in run["items"])
     # 调试运行不生成报告
     assert run["report_id"] is None
+    # 模拟读取内存快照后、建立数据库快照前，最后一个动作刚好结束。
+    original = app_module.executor.debug_state
+    stale = [{"finished": False, "paused_at": "step2"}]
+    monkeypatch.setattr(app_module.executor, "debug_state",
+                        lambda *a, **kw: stale.pop() if stale else original(*a, **kw))
+    final = admin.get(f"/api/test-runs/{run['id']}").json()
+    assert final["debug"]["finished"] and final["debug"]["paused_at"] is None
     reports = admin.get("/api/reports", params={"sn": "DBG-STEP-1"}).json()
     assert reports["total"] == 0
     assert reports["items"] == []

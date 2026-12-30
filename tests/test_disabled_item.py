@@ -102,7 +102,7 @@ def v2_definition(steps: list[dict]) -> dict:
 
 def start_run(admin: TestClient, definition: dict, sn: str, debug: dict | None = None) -> str:
     """保存流程并启动运行，返回运行 ID；正式运行先扫码绑定 SN（调试运行不需要）。"""
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_disabled_item"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     payload: dict = {"sn": sn, "script_id": script_id}

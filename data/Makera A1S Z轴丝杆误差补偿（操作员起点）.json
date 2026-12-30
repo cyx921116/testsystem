@@ -18,11 +18,8 @@
       "actions": [
         {
           "type": "set",
-          "variable": "pos_list_z",
+          "variable": "pl_z",
           "value": [
-            0,
-            20,
-            10,
             20,
             40,
             60,
@@ -44,7 +41,7 @@
         {
           "type": "confirm",
           "message": "补偿前第1轮准备：请确认光栅尺装夹方向对准 Z 轴、信号线插读数器 Z 通道（确认后点确认）",
-          "detail": "【补偿前第1轮】① 光栅尺本体安装在 Z 轴工装并对准 Z 轴运动方向，线缆接读数器 Z 通道（本脚本只读/清 Z 通道，勿插错通道）；② 读数器 Z 通道已设为 mm、关闭直径模式、小数位 ≥2（建议 3 位）；③ 本轮起点由你在下一步手动点动窗口里自己调；最大行程测完会多走 2mm 再退回 2mm 消回差，起点请预留最大行程 +2mm 过冲余量；关窗后脚本会自动清零一次本轴光栅并实测本轮零点基准。"
+          "detail": "【补偿前第1轮】① 光栅尺本体安装在 Z 轴工装并对准 Z 轴运动方向，线缆接读数器 Z 通道（本脚本只读/清 Z 通道，勿插错通道）；② 读数器 Z 通道已设为 mm、关闭直径模式、小数位 ≥2（建议 3 位）；③ 本轮起点由你在下一步手动点动窗口里自己调；最大行程测完会多走 2mm 再退回 2mm 消回差（过冲点不参与计算），起点请预留最大行程 +2mm 过冲余量；关窗后脚本会自动清零一次本轴光栅并实测本轮零点基准。"
         },
         {
           "type": "execute",
@@ -209,12 +206,12 @@
         {
           "type": "calc",
           "variable": "b1_tm_min",
-          "expression": "min(${b1_start_pos}+${z_direction}*min(${pos_list_z}),${b1_start_pos}+${z_direction}*(max(${pos_list_z})+2))"
+          "expression": "min(${b1_start_pos}+${z_direction}*min(${pl_z}),${b1_start_pos}+${z_direction}*(max(${pl_z})+2))"
         },
         {
           "type": "calc",
           "variable": "b1_tm_max",
-          "expression": "max(${b1_start_pos}+${z_direction}*min(${pos_list_z}),${b1_start_pos}+${z_direction}*(max(${pos_list_z})+2))"
+          "expression": "max(${b1_start_pos}+${z_direction}*min(${pl_z}),${b1_start_pos}+${z_direction}*(max(${pl_z})+2))"
         },
         {
           "type": "assert",
@@ -242,8 +239,52 @@
           "value": "补偿前第1轮本轮起点 MPos Z=${b1_start_pos} mm，光栅 Z 通道已清零后实测基准 g0=${b1_g0} mm（4 次去极值均值实测值），方向系数=${z_direction}（目标 MPos = 本轮起点 + 方向系数 × 行程）"
         },
         {
+          "type": "calc",
+          "variable": "pre_pos_20",
+          "expression": "round(${b1_start_pos}+${z_direction}*20,4)"
+        },
+        {
+          "type": "calc",
+          "variable": "pre_pos_10",
+          "expression": "round(${b1_start_pos}+${z_direction}*10,4)"
+        },
+        {
+          "type": "execute",
+          "operation": "move_machine",
+          "params": {
+            "axis": "Z",
+            "tolerance": 0.05,
+            "poll_ms": 50,
+            "timeout_ms": 60000,
+            "position": "${pre_pos_20}"
+          },
+          "save_as": "pre_mv_st"
+        },
+        {
+          "type": "execute",
+          "operation": "move_machine",
+          "params": {
+            "axis": "Z",
+            "tolerance": 0.05,
+            "poll_ms": 50,
+            "timeout_ms": 60000,
+            "position": "${pre_pos_10}"
+          },
+          "save_as": "pre_mv_st"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_motion",
+          "params": {
+            "timeout_ms": 60000,
+            "settle_ms": 500,
+            "poll_ms": 50,
+            "tolerance": 0.01
+          }
+        },
+        {
           "type": "foreach",
-          "items": "${pos_list_z}",
+          "items": "${pl_z}",
           "variable": "pos",
           "index_var": "p_idx",
           "actions": [
@@ -254,13 +295,13 @@
             },
             {
               "type": "calc",
-              "variable": "is_rev_max",
-              "expression": "min(max(1 - abs(${p_idx} - 8), 0), 1)"
+              "variable": "w_over",
+              "expression": "min(max(1 - abs(${p_idx} - 5), 0), 1)"
             },
             {
               "type": "calc",
-              "variable": "tm_over",
-              "expression": "${tm_cur} + ${is_rev_max} * ${z_direction} * 2"
+              "variable": "tm_wp1",
+              "expression": "round(${tm_cur}+${w_over}*${z_direction}*2,4)"
             },
             {
               "type": "execute",
@@ -270,7 +311,7 @@
                 "tolerance": 0.05,
                 "poll_ms": 50,
                 "timeout_ms": 60000,
-                "position": "${tm_over}"
+                "position": "${tm_wp1}"
               },
               "save_as": "ov_st"
             },
@@ -279,7 +320,7 @@
               "operation": "wait_motion",
               "params": {
                 "timeout_ms": 60000,
-                "settle_ms": 400,
+                "settle_ms": 500,
                 "poll_ms": 50,
                 "tolerance": 0.01
               }
@@ -301,14 +342,14 @@
               "operation": "wait_motion",
               "params": {
                 "timeout_ms": 60000,
-                "settle_ms": 400,
+                "settle_ms": 500,
                 "poll_ms": 50,
                 "tolerance": 0.01
               }
             },
             {
               "type": "sleep",
-              "duration_ms": 300
+              "duration_ms": 2000
             },
             {
               "type": "execute",
@@ -408,7 +449,7 @@
             {
               "type": "print",
               "label": "Z轴逐点走位记录",
-              "value": "补偿前第1轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程(4次去极值均值)=${gp_cur} mm，误差=${ev_cur} mm"
+              "value": "补偿前第1轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
             },
             {
               "type": "assert",
@@ -422,13 +463,13 @@
             },
             {
               "type": "set",
-              "variable": "bz_data1",
+              "variable": "bzd1",
               "value": "${gp_cur}",
               "append": true
             },
             {
               "type": "set",
-              "variable": "bz_err1",
+              "variable": "bze1",
               "value": "${ev_cur}",
               "append": true
             }
@@ -450,9 +491,6 @@
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
-            0,
-            20,
-            10,
             20,
             40,
             60,
@@ -480,12 +518,12 @@
           "series": [
             {
               "name": "补偿前第1轮误差",
-              "values": "${bz_err1}",
+              "values": "${bze1}",
               "color": "#ef4444"
             },
             {
               "name": "补偿前第2轮误差",
-              "values": "${bz_err2}",
+              "values": "${bze2}",
               "color": "#d946ef"
             }
           ]
@@ -494,11 +532,8 @@
       "actions": [
         {
           "type": "set",
-          "variable": "pos_list_z",
+          "variable": "pl_z",
           "value": [
-            0,
-            20,
-            10,
             20,
             40,
             60,
@@ -520,7 +555,7 @@
         {
           "type": "confirm",
           "message": "补偿前第2轮准备：请确认光栅尺装夹方向对准 Z 轴、信号线插读数器 Z 通道（确认后点确认）",
-          "detail": "【补偿前第2轮】① 光栅尺本体安装在 Z 轴工装并对准 Z 轴运动方向，线缆接读数器 Z 通道（本脚本只读/清 Z 通道，勿插错通道）；② 读数器 Z 通道已设为 mm、关闭直径模式、小数位 ≥2（建议 3 位）；③ 本轮起点由你在下一步手动点动窗口里自己调；最大行程测完会多走 2mm 再退回 2mm 消回差，起点请预留最大行程 +2mm 过冲余量；关窗后脚本会自动清零一次本轴光栅并实测本轮零点基准。"
+          "detail": "【补偿前第2轮】① 光栅尺本体安装在 Z 轴工装并对准 Z 轴运动方向，线缆接读数器 Z 通道（本脚本只读/清 Z 通道，勿插错通道）；② 读数器 Z 通道已设为 mm、关闭直径模式、小数位 ≥2（建议 3 位）；③ 本轮起点由你在下一步手动点动窗口里自己调；最大行程测完会多走 2mm 再退回 2mm 消回差（过冲点不参与计算），起点请预留最大行程 +2mm 过冲余量；关窗后脚本会自动清零一次本轴光栅并实测本轮零点基准。"
         },
         {
           "type": "execute",
@@ -685,12 +720,12 @@
         {
           "type": "calc",
           "variable": "b2_tm_min",
-          "expression": "min(${b2_start_pos}+${z_direction}*min(${pos_list_z}),${b2_start_pos}+${z_direction}*(max(${pos_list_z})+2))"
+          "expression": "min(${b2_start_pos}+${z_direction}*min(${pl_z}),${b2_start_pos}+${z_direction}*(max(${pl_z})+2))"
         },
         {
           "type": "calc",
           "variable": "b2_tm_max",
-          "expression": "max(${b2_start_pos}+${z_direction}*min(${pos_list_z}),${b2_start_pos}+${z_direction}*(max(${pos_list_z})+2))"
+          "expression": "max(${b2_start_pos}+${z_direction}*min(${pl_z}),${b2_start_pos}+${z_direction}*(max(${pl_z})+2))"
         },
         {
           "type": "assert",
@@ -718,8 +753,52 @@
           "value": "补偿前第2轮本轮起点 MPos Z=${b2_start_pos} mm，光栅 Z 通道已清零后实测基准 g0=${b2_g0} mm（4 次去极值均值实测值），方向系数=${z_direction}（目标 MPos = 本轮起点 + 方向系数 × 行程）"
         },
         {
+          "type": "calc",
+          "variable": "pre_pos_20",
+          "expression": "round(${b2_start_pos}+${z_direction}*20,4)"
+        },
+        {
+          "type": "calc",
+          "variable": "pre_pos_10",
+          "expression": "round(${b2_start_pos}+${z_direction}*10,4)"
+        },
+        {
+          "type": "execute",
+          "operation": "move_machine",
+          "params": {
+            "axis": "Z",
+            "tolerance": 0.05,
+            "poll_ms": 50,
+            "timeout_ms": 60000,
+            "position": "${pre_pos_20}"
+          },
+          "save_as": "pre_mv_st"
+        },
+        {
+          "type": "execute",
+          "operation": "move_machine",
+          "params": {
+            "axis": "Z",
+            "tolerance": 0.05,
+            "poll_ms": 50,
+            "timeout_ms": 60000,
+            "position": "${pre_pos_10}"
+          },
+          "save_as": "pre_mv_st"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_motion",
+          "params": {
+            "timeout_ms": 60000,
+            "settle_ms": 500,
+            "poll_ms": 50,
+            "tolerance": 0.01
+          }
+        },
+        {
           "type": "foreach",
-          "items": "${pos_list_z}",
+          "items": "${pl_z}",
           "variable": "pos",
           "index_var": "p_idx",
           "actions": [
@@ -730,13 +809,13 @@
             },
             {
               "type": "calc",
-              "variable": "is_rev_max",
-              "expression": "min(max(1 - abs(${p_idx} - 8), 0), 1)"
+              "variable": "w_over",
+              "expression": "min(max(1 - abs(${p_idx} - 5), 0), 1)"
             },
             {
               "type": "calc",
-              "variable": "tm_over",
-              "expression": "${tm_cur} + ${is_rev_max} * ${z_direction} * 2"
+              "variable": "tm_wp1",
+              "expression": "round(${tm_cur}+${w_over}*${z_direction}*2,4)"
             },
             {
               "type": "execute",
@@ -746,7 +825,7 @@
                 "tolerance": 0.05,
                 "poll_ms": 50,
                 "timeout_ms": 60000,
-                "position": "${tm_over}"
+                "position": "${tm_wp1}"
               },
               "save_as": "ov_st"
             },
@@ -755,7 +834,7 @@
               "operation": "wait_motion",
               "params": {
                 "timeout_ms": 60000,
-                "settle_ms": 400,
+                "settle_ms": 500,
                 "poll_ms": 50,
                 "tolerance": 0.01
               }
@@ -777,14 +856,14 @@
               "operation": "wait_motion",
               "params": {
                 "timeout_ms": 60000,
-                "settle_ms": 400,
+                "settle_ms": 500,
                 "poll_ms": 50,
                 "tolerance": 0.01
               }
             },
             {
               "type": "sleep",
-              "duration_ms": 300
+              "duration_ms": 2000
             },
             {
               "type": "execute",
@@ -884,7 +963,7 @@
             {
               "type": "print",
               "label": "Z轴逐点走位记录",
-              "value": "补偿前第2轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程(4次去极值均值)=${gp_cur} mm，误差=${ev_cur} mm"
+              "value": "补偿前第2轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
             },
             {
               "type": "assert",
@@ -898,13 +977,13 @@
             },
             {
               "type": "set",
-              "variable": "bz_data2",
+              "variable": "bzd2",
               "value": "${gp_cur}",
               "append": true
             },
             {
               "type": "set",
-              "variable": "bz_err2",
+              "variable": "bze2",
               "value": "${ev_cur}",
               "append": true
             }
@@ -929,13 +1008,13 @@
         },
         {
           "type": "calc",
-          "variable": "z_yf",
-          "expression": "round([((${bz_data1.3} + ${bz_data2.3}) / 2), ((${bz_data1.4} + ${bz_data2.4}) / 2), ((${bz_data1.5} + ${bz_data2.5}) / 2), ((${bz_data1.6} + ${bz_data2.6}) / 2), ((${bz_data1.7} + ${bz_data2.7}) / 2)], 4)"
+          "variable": "sxy_c0",
+          "expression": "20*(${bzd1.0}+${bzd2.0})+40*(${bzd1.1}+${bzd2.1})+60*(${bzd1.2}+${bzd2.2})+80*(${bzd1.3}+${bzd2.3})+100*(${bzd1.4}+${bzd2.4})+100*(${bzd1.5}+${bzd2.5})+80*(${bzd1.6}+${bzd2.6})+60*(${bzd1.7}+${bzd2.7})+40*(${bzd1.8}+${bzd2.8})+20*(${bzd1.9}+${bzd2.9})+0*(${bzd1.10}+${bzd2.10})"
         },
         {
           "type": "calc",
           "variable": "z_sl",
-          "expression": "round((${pos_list_z.3}*${z_yf.0}+${pos_list_z.4}*${z_yf.1}+${pos_list_z.5}*${z_yf.2}+${pos_list_z.6}*${z_yf.3}+${pos_list_z.7}*${z_yf.4})/(${pos_list_z.3}**2+${pos_list_z.4}**2+${pos_list_z.5}**2+${pos_list_z.6}**2+${pos_list_z.7}**2), 8)"
+          "expression": "round((${sxy_c0})/88000,8)"
         },
         {
           "type": "assert",
@@ -950,7 +1029,7 @@
         {
           "type": "calc",
           "variable": "z_ppm_new",
-          "expression": "round(${b_ppm} / ${z_sl}, 3)"
+          "expression": "round(${b_ppm}/${z_sl},3)"
         },
         {
           "type": "execute",
@@ -998,28 +1077,28 @@
           "operation": "wait_motion",
           "params": {
             "timeout_ms": 120000,
-            "settle_ms": 400,
+            "settle_ms": 500,
             "poll_ms": 100
           }
         },
         {
           "type": "print",
           "label": "补偿前两轮完成与脉冲写入",
-          "value": "Z 轴补偿前两轮（第1/第2轮各自独立手调起点并清零实测基准：第1轮起点=${b1_start_pos} g0=${b1_g0}，第2轮起点=${b2_start_pos} g0=${b2_g0}）；过原点 LSQ 斜率 s0=${z_sl}，gamma_steps_per_mm 由 ${b_ppm} 改为 ${z_ppm_new}（已写入并 reset 回零，供校准后校验使用）。"
+          "value": "Z 轴补偿前两轮（第1/2轮各自独立手调起点并清零实测基准：第1轮起点=${b1_start_pos} g0=${b1_g0}，第2轮起点=${b2_start_pos} g0=${b2_g0}）；正反向共 11 个正式测点两轮均值过原点 LSQ 斜率 s0=${z_sl}，gamma_steps_per_mm 由 ${b_ppm} 改为 ${z_ppm_new}（已写入并 reset 回零；过冲 2mm 未参与计算）。"
         }
       ]
     },
     {
       "type": "test",
       "id": "lead_comp_z_verify",
-      "name": "Z 轴丝杆补偿-校准后单次校验",
+      "name": "Z 轴丝杆补偿-校准后 ISO 单次校验",
       "protocol": "carvera",
       "timeout_ms": 1800000,
       "retries": 0,
       "on_fail": "stop",
       "charts": [
         {
-          "title": "${sn} · Z校准后校验误差（正向去反向回）",
+          "title": "${sn} · Z校准后 ISO 校验误差（正向趋近+反向趋近）",
           "y_unit": "mm",
           "auto_open": true,
           "x_labels": [
@@ -1029,12 +1108,11 @@
             60,
             80,
             100,
-            "100（反向）",
-            80,
-            60,
-            40,
-            20,
-            0
+            "80（反向）",
+            "60（反向）",
+            "40（反向）",
+            "20（反向）",
+            "0（反向）"
           ],
           "ref_lines": [
             {
@@ -1051,13 +1129,13 @@
           "series": [
             {
               "name": "校准后校验误差",
-              "values": "${vz_err}",
+              "values": "${ve_z}",
               "color": "#22c55e"
             }
           ]
         },
         {
-          "title": "${sn} · Z校验每点回差与局部残差",
+          "title": "${sn} · Z校验每点回差",
           "y_unit": "mm",
           "auto_open": false,
           "x_labels": [
@@ -1067,35 +1145,17 @@
             60,
             80,
             100,
-            "100（反向）",
-            80,
-            60,
-            40,
-            20,
-            0
-          ],
-          "ref_lines": [
-            {
-              "value": 0.02,
-              "label": "+0.02",
-              "color": "#eab308"
-            },
-            {
-              "value": -0.02,
-              "label": "-0.02",
-              "color": "#eab308"
-            }
+            "80（反向）",
+            "60（反向）",
+            "40（反向）",
+            "20（反向）",
+            "0（反向）"
           ],
           "series": [
             {
-              "name": "每点回差",
-              "values": "${z_vstats.0.5}",
+              "name": "每点回差 bl",
+              "values": "${vz_bl}",
               "color": "#3b82f6"
-            },
-            {
-              "name": "局部去趋势残差",
-              "values": "${z_vstats.0.6}",
-              "color": "#d946ef"
             }
           ]
         },
@@ -1110,17 +1170,16 @@
             60,
             80,
             100,
-            "100（反向）",
-            80,
-            60,
-            40,
-            20,
-            0
+            "80（反向）",
+            "60（反向）",
+            "40（反向）",
+            "20（反向）",
+            "0（反向）"
           ],
           "series": [
             {
               "name": "光栅相对行程 gp",
-              "values": "${vz_data}",
+              "values": "${vd_z}",
               "color": "#3b82f6"
             }
           ]
@@ -1129,14 +1188,13 @@
       "actions": [
         {
           "type": "set",
-          "variable": "v_pos_list_z",
+          "variable": "vpl_z",
           "value": [
             0,
             20,
             40,
             60,
             80,
-            100,
             100,
             80,
             60,
@@ -1153,7 +1211,7 @@
         {
           "type": "confirm",
           "message": "校准后校验准备：请确认光栅尺装夹方向对准 Z 轴、信号线插读数器 Z 通道（确认后点确认）",
-          "detail": "【校准后校验】① 光栅尺本体安装在 Z 轴工装并对准 Z 轴运动方向，线缆接读数器 Z 通道（本脚本只读/清 Z 通道，勿插错通道）；② 读数器 Z 通道已设为 mm、关闭直径模式、小数位 ≥2（建议 3 位）；③ 本轮起点由你在下一步手动点动窗口里自己调；最大行程测完会多走 2mm 再退回 2mm 消回差，起点请预留最大行程 +2mm 过冲余量；关窗后脚本会自动清零一次本轴光栅并实测本轮零点基准。"
+          "detail": "【校准后校验】① 光栅尺本体安装在 Z 轴工装并对准 Z 轴运动方向，线缆接读数器 Z 通道（本脚本只读/清 Z 通道，勿插错通道）；② 读数器 Z 通道已设为 mm、关闭直径模式、小数位 ≥2（建议 3 位）；③ 本轮起点由你在下一步手动点动窗口里自己调；最大行程测完会多走 2mm 再退回 2mm 消回差（过冲点不参与计算），起点请预留最大行程 +2mm 过冲余量；关窗后脚本会自动清零一次本轴光栅并实测本轮零点基准。"
         },
         {
           "type": "execute",
@@ -1318,12 +1376,12 @@
         {
           "type": "calc",
           "variable": "v_tm_min",
-          "expression": "min(${v_start_pos}+${z_direction}*min(${v_pos_list_z}),${v_start_pos}+${z_direction}*(max(${v_pos_list_z})+2))"
+          "expression": "min(${v_start_pos}+${z_direction}*min(${vpl_z}),${v_start_pos}+${z_direction}*(max(${vpl_z})+2))"
         },
         {
           "type": "calc",
           "variable": "v_tm_max",
-          "expression": "max(${v_start_pos}+${z_direction}*min(${v_pos_list_z}),${v_start_pos}+${z_direction}*(max(${v_pos_list_z})+2))"
+          "expression": "max(${v_start_pos}+${z_direction}*min(${vpl_z}),${v_start_pos}+${z_direction}*(max(${vpl_z})+2))"
         },
         {
           "type": "assert",
@@ -1352,7 +1410,7 @@
         },
         {
           "type": "foreach",
-          "items": "${v_pos_list_z}",
+          "items": "${vpl_z}",
           "variable": "pos",
           "index_var": "p_idx",
           "actions": [
@@ -1363,13 +1421,13 @@
             },
             {
               "type": "calc",
-              "variable": "is_rev_max",
-              "expression": "min(max(1 - abs(${p_idx} - 6), 0), 1)"
+              "variable": "w_over",
+              "expression": "min(max(1 - abs(${p_idx} - -1), 0), 1)"
             },
             {
               "type": "calc",
-              "variable": "tm_over",
-              "expression": "${tm_cur} + ${is_rev_max} * ${z_direction} * 2"
+              "variable": "tm_wp1",
+              "expression": "round(${tm_cur}+${w_over}*${z_direction}*2,4)"
             },
             {
               "type": "execute",
@@ -1379,7 +1437,7 @@
                 "tolerance": 0.05,
                 "poll_ms": 50,
                 "timeout_ms": 60000,
-                "position": "${tm_over}"
+                "position": "${tm_wp1}"
               },
               "save_as": "ov_st"
             },
@@ -1388,7 +1446,7 @@
               "operation": "wait_motion",
               "params": {
                 "timeout_ms": 60000,
-                "settle_ms": 400,
+                "settle_ms": 500,
                 "poll_ms": 50,
                 "tolerance": 0.01
               }
@@ -1410,14 +1468,14 @@
               "operation": "wait_motion",
               "params": {
                 "timeout_ms": 60000,
-                "settle_ms": 400,
+                "settle_ms": 500,
                 "poll_ms": 50,
                 "tolerance": 0.01
               }
             },
             {
               "type": "sleep",
-              "duration_ms": 300
+              "duration_ms": 2000
             },
             {
               "type": "execute",
@@ -1517,7 +1575,7 @@
             {
               "type": "print",
               "label": "Z轴逐点走位记录",
-              "value": "校准后校验 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程(4次去极值均值)=${gp_cur} mm，误差=${ev_cur} mm"
+              "value": "校准后校验 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
             },
             {
               "type": "assert",
@@ -1531,112 +1589,32 @@
             },
             {
               "type": "set",
-              "variable": "vz_data",
+              "variable": "vd_z",
               "value": "${gp_cur}",
               "append": true
             },
             {
               "type": "set",
-              "variable": "vz_err",
+              "variable": "ve_z",
               "value": "${ev_cur}",
               "append": true
             }
           ]
         },
         {
-          "type": "set",
-          "variable": "z_vstats",
-          "value": []
+          "type": "calc",
+          "variable": "vz_bl",
+          "expression": "round(abs(vsub(${ve_z},[${ve_z.0},${ve_z.1},${ve_z.2},${ve_z.3},${ve_z.4},${ve_z.5},${ve_z.4},${ve_z.3},${ve_z.2},${ve_z.1},${ve_z.0}])),4)"
         },
         {
-          "type": "foreach",
-          "items": [
-            "${vz_err}"
-          ],
-          "variable": "e",
-          "actions": [
-            {
-              "type": "calc",
-              "variable": "my",
-              "expression": "round((${e.0}+${e.1}+${e.2}+${e.3}+${e.4}+${e.5})/6,6)"
-            },
-            {
-              "type": "calc",
-              "variable": "sxy",
-              "expression": "-50.0*(${e.0}-${my})+-30.0*(${e.1}-${my})+-10.0*(${e.2}-${my})+10.0*(${e.3}-${my})+30.0*(${e.4}-${my})+50.0*(${e.5}-${my})"
-            },
-            {
-              "type": "calc",
-              "variable": "s",
-              "expression": "round(${sxy}/7000.0,8)"
-            },
-            {
-              "type": "calc",
-              "variable": "b",
-              "expression": "round(${my}-${s}*50.0,5)"
-            },
-            {
-              "type": "calc",
-              "variable": "bl",
-              "expression": "round(abs(vsub(${e},[${e.0},${e.1},${e.2},${e.3},${e.4},${e.5},${e.5},${e.4},${e.3},${e.2},${e.1},${e.0}])),4)"
-            },
-            {
-              "type": "calc",
-              "variable": "me",
-              "expression": "round(max(abs(${e})),4)"
-            },
-            {
-              "type": "calc",
-              "variable": "mb",
-              "expression": "round(max(${bl}),4)"
-            },
-            {
-              "type": "calc",
-              "variable": "tr",
-              "expression": "round([0*${s}+${b},20*${s}+${b},40*${s}+${b},60*${s}+${b},80*${s}+${b},100*${s}+${b},100*${s}+${b},80*${s}+${b},60*${s}+${b},40*${s}+${b},20*${s}+${b},0*${s}+${b}],4)"
-            },
-            {
-              "type": "calc",
-              "variable": "rl",
-              "expression": "round(vsub(${e},${tr}),4)"
-            },
-            {
-              "type": "calc",
-              "variable": "rd",
-              "expression": "[abs(${rl.0}-${rl.1}),abs(${rl.1}-${rl.2}),abs(${rl.2}-${rl.3}),abs(${rl.3}-${rl.4}),abs(${rl.4}-${rl.5}),abs(${rl.5}-${rl.6}),abs(${rl.6}-${rl.7}),abs(${rl.7}-${rl.8}),abs(${rl.8}-${rl.9}),abs(${rl.9}-${rl.10}),abs(${rl.10}-${rl.11}),abs(${rl.11}-${rl.10})]"
-            },
-            {
-              "type": "calc",
-              "variable": "lm",
-              "expression": "round(max(abs(${rl})),4)"
-            },
-            {
-              "type": "calc",
-              "variable": "lp",
-              "expression": "round(max(${rl})-min(${rl}),4)"
-            },
-            {
-              "type": "calc",
-              "variable": "ri",
-              "expression": "round((${rd.0}+${rd.1}+${rd.2}+${rd.3}+${rd.4}+${rd.5}+${rd.6}+${rd.7}+${rd.8}+${rd.9}+${rd.10})/11,4)"
-            },
-            {
-              "type": "set",
-              "variable": "z_vstats",
-              "value": [
-                "${me}",
-                "${mb}",
-                "${lm}",
-                "${lp}",
-                "${ri}",
-                "${bl}",
-                "${rl}",
-                "${rd}",
-                "${tr}"
-              ],
-              "append": true
-            }
-          ]
+          "type": "calc",
+          "variable": "vz_me",
+          "expression": "round(max(abs(${ve_z})),4)"
+        },
+        {
+          "type": "calc",
+          "variable": "vz_mb",
+          "expression": "round(max(${vz_bl}),4)"
         },
         {
           "type": "execute",
@@ -1656,22 +1634,17 @@
           "default": "${z_ppm_new}"
         },
         {
-          "type": "calc",
-          "variable": "z_fmax",
-          "expression": "${z_vstats.0.0}"
-        },
-        {
           "type": "execute",
           "operation": "write_excel",
           "params": {
             "path": "光栅尺数据/${sn}_Z轴丝杆.xlsx",
             "start_row": 1,
             "start_col": 1,
-            "sheet": "Z校验数据",
+            "sheet": "ZISO校验数据",
             "title_row": 1,
             "rows": [
               [
-                "${sn} · Z轴丝杆校准后单次校验（正向去反向回等距点）"
+                "${sn} · Z轴丝杆校准后 ISO 等间距单次校验（正向趋近+反向趋近）"
               ],
               [
                 "项目",
@@ -1681,80 +1654,61 @@
                 60,
                 80,
                 100,
-                "100（反向）",
-                80,
-                60,
-                40,
-                20,
-                0
+                "80（反向）",
+                "60（反向）",
+                "40（反向）",
+                "20（反向）",
+                "0（反向）"
               ],
               [
                 "光栅相对行程 gp",
-                "${vz_data.0}",
-                "${vz_data.1}",
-                "${vz_data.2}",
-                "${vz_data.3}",
-                "${vz_data.4}",
-                "${vz_data.5}",
-                "${vz_data.6}",
-                "${vz_data.7}",
-                "${vz_data.8}",
-                "${vz_data.9}",
-                "${vz_data.10}",
-                "${vz_data.11}"
+                "${vd_z.0}",
+                "${vd_z.1}",
+                "${vd_z.2}",
+                "${vd_z.3}",
+                "${vd_z.4}",
+                "${vd_z.5}",
+                "${vd_z.6}",
+                "${vd_z.7}",
+                "${vd_z.8}",
+                "${vd_z.9}",
+                "${vd_z.10}"
               ],
               [
                 "误差 err=pos-gp",
-                "${vz_err.0}",
-                "${vz_err.1}",
-                "${vz_err.2}",
-                "${vz_err.3}",
-                "${vz_err.4}",
-                "${vz_err.5}",
-                "${vz_err.6}",
-                "${vz_err.7}",
-                "${vz_err.8}",
-                "${vz_err.9}",
-                "${vz_err.10}",
-                "${vz_err.11}"
+                "${ve_z.0}",
+                "${ve_z.1}",
+                "${ve_z.2}",
+                "${ve_z.3}",
+                "${ve_z.4}",
+                "${ve_z.5}",
+                "${ve_z.6}",
+                "${ve_z.7}",
+                "${ve_z.8}",
+                "${ve_z.9}",
+                "${ve_z.10}"
               ],
               [
                 "每点回差 bl",
-                "${z_vstats.0.5.0}",
-                "${z_vstats.0.5.1}",
-                "${z_vstats.0.5.2}",
-                "${z_vstats.0.5.3}",
-                "${z_vstats.0.5.4}",
-                "${z_vstats.0.5.5}",
-                "${z_vstats.0.5.6}",
-                "${z_vstats.0.5.7}",
-                "${z_vstats.0.5.8}",
-                "${z_vstats.0.5.9}",
-                "${z_vstats.0.5.10}",
-                "${z_vstats.0.5.11}"
-              ],
-              [
-                "局部去趋势残差 loc",
-                "${z_vstats.0.6.0}",
-                "${z_vstats.0.6.1}",
-                "${z_vstats.0.6.2}",
-                "${z_vstats.0.6.3}",
-                "${z_vstats.0.6.4}",
-                "${z_vstats.0.6.5}",
-                "${z_vstats.0.6.6}",
-                "${z_vstats.0.6.7}",
-                "${z_vstats.0.6.8}",
-                "${z_vstats.0.6.9}",
-                "${z_vstats.0.6.10}",
-                "${z_vstats.0.6.11}"
+                "${vz_bl.0}",
+                "${vz_bl.1}",
+                "${vz_bl.2}",
+                "${vz_bl.3}",
+                "${vz_bl.4}",
+                "${vz_bl.5}",
+                "${vz_bl.6}",
+                "${vz_bl.7}",
+                "${vz_bl.8}",
+                "${vz_bl.9}",
+                "${vz_bl.10}"
               ],
               [
                 "最大误差(mm)",
-                "${z_vstats.0.0}",
+                "${vz_me}",
                 "公差(mm)",
                 0.02,
                 "最大回差(mm)",
-                "${z_vstats.0.1}"
+                "${vz_mb}"
               ]
             ],
             "merges": [],
@@ -1772,15 +1726,15 @@
         },
         {
           "type": "print",
-          "label": "校准后单次校验结果",
-          "value": "Z 轴校准后单次校验（正向去+反向回等间距布点共 12 点，最大行程处 +2mm 过冲退回，测量前已清零实测基准）：本轮起点 MPos=${v_start_pos} mm、基准 g0=${v_g0} mm，gamma_steps_per_mm 当前=${a_ppm} steps/mm；最大误差=${z_vstats.0.0} mm（判据 ≤0.02），最大回差=${z_vstats.0.1} mm，局部最大幅值=${z_vstats.0.2} mm，残差峰谷=${z_vstats.0.3} mm。Excel：${z_xlsx_verify.path}"
+          "label": "校准后单次 ISO 校验结果",
+          "value": "Z 轴校准后单次校验（ISO 全行程等间距步距 20mm、正反向共 11 点，测量前已清零实测基准）：本轮起点 MPos=${v_start_pos} mm、基准 g0=${v_g0} mm，gamma_steps_per_mm 当前=${a_ppm} steps/mm；最大误差=${vz_me} mm（判据 ≤0.02），最大回差=${vz_mb} mm。Excel：${z_xlsx_verify.path}"
         },
         {
           "type": "assert",
-          "actual": "${z_fmax}",
+          "actual": "${vz_me}",
           "operator": "lte",
           "expected": 0.02,
-          "message": "Z 轴校准后校验最大误差应 ≤ 0.02 mm（单趟校验结果已写入 Excel、曲线与报告）"
+          "message": "Z 轴校准后 ISO 校验最大误差应 ≤ 0.02 mm（单趟校验结果已写入 Excel、曲线与报告）"
         }
       ]
     }

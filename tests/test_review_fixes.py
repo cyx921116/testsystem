@@ -371,7 +371,7 @@ def test_firmware_api_rejects_index_name_and_bad_names(firmware_env) -> None:
     client = TestClient(app_module.app)
     assert client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).status_code == 200
     for bad in ("firmware.json", "..", "."):
-        response = client.post(f"/api/firmware/upload?name={bad}&version=1.0.0", content=b"binary")
+        response = client.post(f"/api/firmware/upload?name={bad}&version=1.0.0", headers={"X-Change-Note": "Regression: test_review_fixes"}, content=b"binary")
         assert response.status_code == 422, bad
     assert client.get("/api/firmware").json() == []
 
@@ -528,7 +528,7 @@ def test_codec_config_rejects_huge_numbers_readably() -> None:
 
 
 def _run_script(client: TestClient, definition: dict, sn: str) -> dict:
-    script_id = client.post("/api/scripts", json={"definition": definition}).json()["id"]
+    script_id = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_review_fixes"}, json={"definition": definition}).json()["id"]
     assert client.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id}).json()["can_start"]
     run = client.post("/api/test-runs", json={"sn": sn, "script_id": script_id}).json()
     for _ in range(400):

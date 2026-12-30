@@ -234,7 +234,7 @@ def test_report_state_events_carry_the_operator(terminal):
     """终端上谁把报告移入回收站，这个人的用户名随事件上报（服务器记在报告的 deleted_by 上）。"""
     client, database = terminal.client, terminal.db
     definition = v1_script([{"type": "set", "variable": "v", "value": "1"}, {"type": "assert", "actual": "${v}", "operator": "equals", "expected": "1"}])
-    script_id = client.post("/api/scripts", json={"definition": definition}).json()["id"]
+    script_id = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_bug_report_2026_12_12"}, json={"definition": definition}).json()["id"]
     assert client.post("/api/test-runs/scan", json={"sn": "SN-OP", "script_id": script_id}).json()["can_start"]
     run = client.post("/api/test-runs", json={"sn": "SN-OP", "script_id": script_id}).json()
     for _ in range(400):
@@ -436,7 +436,7 @@ def test_bug05_risky_assert_regex_cannot_be_saved(terminal, pattern, reason):
     validated = client.post("/api/scripts/validate", json={"definition": definition})
     assert validated.status_code == 200 and validated.json()["valid"] is False
     assert reason in validated.text
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_bug_report_2026_12_12"}, json={"definition": definition})
     assert created.status_code == 422 and reason in created.text
     assert terminal.db.one("SELECT COUNT(*) AS n FROM scripts WHERE name = ?", (definition["name"],))["n"] == 0
 

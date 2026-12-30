@@ -161,24 +161,24 @@ def definition(name: str, firmware: str = "", step_name: str = "") -> dict[str, 
 
 
 def release(hub: TestClient, name: str = "main.bin", content: bytes = FIRMWARE_BYTES, version: str = "2.0.0"):
-    response = hub.post("/api/firmware/upload", params={"name": name, "version": version}, content=content)
+    response = hub.post("/api/firmware/upload", headers={"X-Change-Note": "Regression: test_edge_hub_link"}, params={"name": name, "version": version}, content=content)
     assert response.status_code == 201, response.text
 
 
 def publish_flow(hub: TestClient, document: dict[str, Any]) -> dict[str, Any]:
     """在控制台上建一个流程并发布，返回流程详情。"""
-    created = hub.post("/api/scripts", json={"definition": document})
+    created = hub.post("/api/scripts", headers={"X-Change-Note": "Regression: test_edge_hub_link"}, json={"definition": document})
     assert created.status_code == 201, created.text
-    published = hub.post(f"/api/scripts/{created.json()['id']}/publish")
+    published = hub.post(f"/api/scripts/{created.json()['id']}/publish", headers={"X-Change-Note": "Regression: test_edge_hub_link"})
     assert published.status_code == 200, published.text
     return published.json()["flow"]
 
 
 def republish(hub: TestClient, flow: dict[str, Any], document: dict[str, Any]) -> None:
     """改一个已发布的流程（存草稿、发布）。"""
-    saved = hub.put(f"/api/scripts/{flow['id']}", json={"definition": document})
+    saved = hub.put(f"/api/scripts/{flow['id']}", headers={"X-Change-Note": "Regression: test_edge_hub_link"}, json={"definition": document})
     assert saved.status_code == 200, saved.text
-    published = hub.post(f"/api/scripts/{flow['id']}/publish")
+    published = hub.post(f"/api/scripts/{flow['id']}/publish", headers={"X-Change-Note": "Regression: test_edge_hub_link"})
     assert published.status_code == 200, published.text
 
 
@@ -643,7 +643,7 @@ def test_pinned_firmware_versions_sync_on_demand_without_flipping_current(link):
     release(link.hub, "pin.bin", content_v1, version="1.0.0")
     release(link.hub, "pin.bin", b"FIRMWARE-CONTENT-V2", version="2.0.0")
     staged_only = link.hub.post(
-        "/api/firmware/upload",
+        "/api/firmware/upload", headers={"X-Change-Note": "Regression: test_edge_hub_link"},
         params={"name": "pin.bin", "version": "1.5.0", "set_active": "false"},
         content=content_v15,
     )

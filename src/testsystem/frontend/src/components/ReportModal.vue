@@ -5,7 +5,8 @@
  */
 import { computed, ref, watch } from "vue";
 import { api } from "../lib/api";
-import { displayValue, formatDuration, formatTime, mesStatusText } from "../lib/format";
+import { formatDuration, formatTime, mesStatusText } from "../lib/format";
+import { formatItemExpected, formatReportActual } from "../lib/reportItemView";
 import type { ReportDetail, RunItem } from "../lib/types";
 import { confirmDialog } from "../stores/confirm";
 import { closeReport, modals } from "../stores/modals";
@@ -15,7 +16,8 @@ import AppModal from "./AppModal.vue";
 import StatusBadge from "./StatusBadge.vue";
 import NavIcon from "./NavIcon.vue";
 import ItemChartModal from "./ItemChartModal.vue";
-import { extractItemCharts, visibleItemPrints, type ResolvedItemChart } from "../lib/itemCharts";
+import ReportItemDetails from "./ReportItemDetails.vue";
+import { extractItemCharts, type ResolvedItemChart } from "../lib/itemCharts";
 
 const report = ref<ReportDetail | null>(null);
 const logs = ref<unknown[]>([]);
@@ -69,13 +71,6 @@ function summaryFields(r: ReportDetail): [string, string][] {
     ["总耗时", formatDuration(r.duration_ms)],
     ["结果统计", `${r.summary.passed} PASS / ${r.summary.failed} FAIL${r.summary.skipped ? ` / ${r.summary.skipped} SKIP` : ""}`],
   ];
-}
-
-/** “打印变量”动作的输出：一行一条“显示名 = 值”，重试时注明第几次（曲线 JSON 改走误差图弹窗）。 */
-function printLines(item: RunItem): string {
-  return visibleItemPrints(item.prints)
-    .map((entry) => `${entry.label} = ${entry.value}${(item.attempts || 0) > 1 && entry.attempt ? `（第 ${entry.attempt} 次）` : ""}`)
-    .join("\n");
 }
 
 const chartModalState = ref<{ title: string; charts: ResolvedItemChart[] } | null>(null);
@@ -203,15 +198,11 @@ function printReport() {
                   @click="openItemCharts(item)"
                 ><NavIcon name="chart" /><span>曲线</span></button>
                 <span v-if="item.message" class="sn-secondary">{{ item.message }}</span>
-                <pre v-if="printLines(item)" class="print-lines">{{ printLines(item) }}</pre>
-                <details v-if="item.assertions?.length">
-                  <summary class="text-button">断言明细</summary>
-                  <pre class="assertion-detail">{{ JSON.stringify(item.assertions, null, 2) }}</pre>
-                </details>
+                <ReportItemDetails :item="item" />
               </td>
               <td>
-                <span class="sn-primary">{{ displayValue(item.actual) }}</span>
-                <span class="sn-secondary">期望 {{ displayValue(item.expected) }}</span>
+                <span class="sn-primary report-actual">{{ formatReportActual(item.actual) }}</span>
+                <span v-if="formatItemExpected(item)" class="sn-secondary">期望 {{ formatItemExpected(item) }}</span>
               </td>
               <td>{{ item.attempts || 0 }}</td>
               <td>{{ item.status === "SKIP" ? "—" : formatDuration(item.duration_ms) }}</td>
@@ -326,7 +317,7 @@ function printReport() {
 .report-section-title { margin: 18px 0 10px; font-size: 13.5px; }
 .report-mes-info { margin-top: 16px; padding: 11px 13px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); font-size: 12.5px; color: var(--text-2); }
 .assertion-detail { max-height: 200px; overflow: auto; margin: 6px 0 0; padding: 8px; background: var(--surface-3); border-radius: 6px; font: 11px/1.5 var(--font-mono); }
-.print-lines { margin: 5px 0 0; padding: 6px 9px; background: var(--surface-3); border-radius: 6px; font: 11.5px/1.6 var(--font-mono); color: var(--text-2); white-space: pre-wrap; word-break: break-all; }
+.report-actual { white-space: normal; word-break: break-word; }
 .lead-chart-btn { display: inline-flex; align-items: center; gap: 3px; margin-left: 8px; padding: 1px 7px; border: 1px solid rgba(34, 197, 94, .45); border-radius: 5px; background: rgba(34, 197, 94, .1); color: #22c55e; font-size: 11px; line-height: 1.5; cursor: pointer; vertical-align: middle; }
 .lead-chart-btn:hover { background: rgba(34, 197, 94, .2); }
 .lead-chart-btn :deep(svg) { width: 13px; height: 13px; }

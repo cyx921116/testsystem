@@ -133,6 +133,7 @@ Testsystem/
 │   ├── A1S_TFCARD_UPGRADE.md  A1S 机载固件升级与 TF 卡机制（聚合包格式、OTA 状态机、空卡行为，固件反汇编摸底）
 │   ├── BLUFI.md               蓝牙配网（BluFi）标准化：ble_provision 动作、协议语义与真机踩坑
 │   ├── TROUBLESHOOTING.md     按现象查的故障排查手册
+│   ├── LOWER_MACHINE_PITFALLS.md 下位机与真机联调踩坑记录（丝杆首次缺参/配置覆盖/协议时序/光栅/烧录）
 │   ├── CI_CD.md               CI/CD 与版本管理（push 检查、tag 发版）
 │   ├── ROADMAP.md             现状能力边界与规划预留
 │   ├── DEPLOY_NO_CLOUD.md     无云服务器的产线部署操作手册

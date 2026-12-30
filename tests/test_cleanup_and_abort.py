@@ -95,7 +95,7 @@ def sim_client(tmp_path, monkeypatch):
 
 
 def _create_script(client: TestClient, steps: list[dict[str, Any]], name: str = "清理与中止测试") -> int:
-    created = client.post("/api/scripts", json={"definition": {
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_cleanup_and_abort"}, json={"definition": {
         "schema_version": 2, "name": name, "product_model": "MAKERA_A1S", "steps": steps,
     }})
     assert created.status_code == 201, created.text
@@ -416,7 +416,7 @@ def test_v1_script_cleanup_runs_on_failure(sim_client) -> None:
         ],
         "cleanup_actions": _cleanup_carvera_ops(),
     }
-    created_resp = client.post("/api/scripts", json={"definition": {
+    created_resp = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_cleanup_and_abort"}, json={"definition": {
         "schema_version": 1, "name": "v1清理测试", "product_model": "MAKERA_A1S", "steps": [v1_step],
     }})
     assert created_resp.status_code == 201, created_resp.text
@@ -554,7 +554,7 @@ def _settle_step(step_id: str, *, fail: bool = False) -> dict[str, Any]:
 
 
 def _create_script_with(client: TestClient, steps: list[dict[str, Any]], **extra: Any) -> int:
-    created = client.post("/api/scripts", json={"definition": {
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_cleanup_and_abort"}, json={"definition": {
         "schema_version": 2, "name": "运行收尾测试", "product_model": "MAKERA_A1S", "steps": steps, **extra,
     }})
     assert created.status_code == 201, created.text
@@ -727,7 +727,7 @@ def test_v1_flow_runs_default_finish_actions(sim_client, monkeypatch) -> None:
     client, database, created, _ = sim_client
     events, settles = _trace_protocol(monkeypatch)
     step = {key: value for key, value in _settle_step("v1_finish").items() if key != "type"}
-    created_resp = client.post("/api/scripts", json={"definition": {
+    created_resp = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_cleanup_and_abort"}, json={"definition": {
         "schema_version": 1, "name": "v1运行收尾", "product_model": "MAKERA_A1S", "steps": [step],
     }})
     assert created_resp.status_code == 201, created_resp.text

@@ -116,7 +116,7 @@ def _run_flow(client: TestClient, steps: list[dict]) -> tuple[dict, dict, int, l
         "schema_version": 2, "name": "自动判刀仿真", "product_model": "05-MA_A1S",
         "variables": {}, "steps": steps,
     }
-    created = client.post("/api/scripts", json={"definition": flow})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_script23_tool_auto_json"}, json={"definition": flow})
     assert created.status_code == 201, created.text
     sid = created.json()["id"]
     sn = "A1SA012601R0100017"

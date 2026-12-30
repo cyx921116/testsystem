@@ -64,7 +64,7 @@ def flow(name: str, *, sleep_ms: int) -> dict:
 
 
 def create_script(admin: TestClient, definition: dict) -> int:
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_multi_station"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     return created.json()["id"]
 
@@ -102,6 +102,25 @@ def wait_run_finished(client: TestClient, run_id: str, *, timeout: float = 10.0)
             return run
         time.sleep(0.05)
     raise AssertionError(f"运行未在预期时间内结束：{run}")
+
+
+@pytest.mark.parametrize("debug", [None, {"breakpoints": []}])
+def test_submit_rejected_does_not_lock_station_or_charge_retest(admin, monkeypatch, debug):
+    """服务停止接单的瞬间创建运行，执行器拒收后不应留下幽灵工位或调试会话。"""
+    script_id = create_script(admin, flow("拒收后重试", sleep_ms=10))
+    sn, station = "SN-SUBMIT-0001", "STATION-01"
+    assert scan_station(admin, script_id, sn, station)["can_start"]
+    with monkeypatch.context() as patch:
+        patch.setattr(app_module.executor, "_shutting_down", True)
+        rejected = post_start(admin, script_id, sn, station, debug=debug)
+    assert rejected.status_code == 503, rejected.text
+    assert admin.get("/api/test-runs/active").json() == []
+    assert admin.get("/api/test-runs/debug-active").json() is None
+    assert not app_module.executor.debug_sessions
+    assert admin.get("/api/reports", params={"sn": sn}).json()["total"] == 0
+    assert scan_station(admin, script_id, sn, station)["attempt"] == 1
+    created = start_station_run(admin, script_id, sn, station).json()
+    assert wait_run_finished(admin, created["id"])["status"] == "PASS"
 
 
 def wait_debug_paused(client: TestClient, run_id: str) -> dict:

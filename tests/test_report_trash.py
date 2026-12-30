@@ -65,7 +65,7 @@ def create_script(client: TestClient, steps: list[tuple[str, list[dict]]], name:
             for index, (title, actions) in enumerate(steps, 1)
         ],
     }
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_report_trash"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     return created.json()["id"]
 
@@ -117,6 +117,35 @@ def start_debug_paused(client: TestClient, script_id: int, sn: str, breakpoint: 
 # ---------- 回收站 ----------
 
 
+def test_delete_during_mes_upload_keeps_report_and_attempt_log(api, monkeypatch):
+    """MES 尚未应答时不允许将报告移入回收站，避免彻底删除后响应无法入账。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    def slow_send(self, payload, report, config):
+        entered.set()
+        assert release.wait(10)
+        return "ok"
+
+    monkeypatch.setattr(app_module.MESUploader, "_send", slow_send)
+    flow = create_script(api, [("判定", PASS)])
+    run = run_to_completion(api, flow, "SN-MES-DELETING")
+    url = f"/api/reports/{run['report_id']}"
+    with ThreadPoolExecutor(1) as pool:
+        response = pool.submit(api.post, url + "/upload")
+        try:
+            assert entered.wait(5)
+            assert api.delete(url).status_code == 409
+        finally:
+            release.set()
+        assert response.result().status_code == 200
+    assert api.get(url).json()["mes_status"] == "SUCCESS"
+    assert len(api.get(url + "/upload-logs").json()) == 1
+    assert api.delete(url).status_code == 200
+
+
 def test_admin_can_delete_restore_and_purge_reports(api: TestClient) -> None:
     failing = create_script(api, [("判定步骤", FAIL)])
     passing = create_script(api, [("判定步骤", PASS)])
@@ -134,7 +163,7 @@ def test_admin_can_delete_restore_and_purge_reports(api: TestClient) -> None:
     assert deleted.json()["mes_uploaded"] is False
     # 列表里看不到了，回收站里看得到（带删除人和时间）
     assert reports_of(api, sn) == []
-    trashed = api.get("/api/reports?deleted=true").json()
+    trashed = api.get("/api/reports?deleted=true&include_revision=true").json()
     assert [item["id"] for item in trashed["items"]] == [failed_report["id"]]
     assert trashed["items"][0]["deleted_by"] == "admin" and trashed["items"][0]["deleted_at"]
     # 管理员仍可打开回收站里的报告核对；重复删除 409；回收站里的报告不能再上传 MES
@@ -156,6 +185,10 @@ def test_admin_can_delete_restore_and_purge_reports(api: TestClient) -> None:
     # 彻底删除只能对回收站里的报告做；彻底删除后运行记录一起清掉
     assert api.delete(f"/api/reports/{passed_report['id']}/purge").status_code == 409
     assert api.delete(f"/api/reports/{passed_report['id']}").status_code == 200
+    # 第一份已恢复，另一份进了回收站。总数仍为一，但旧确认不能删除新成员。
+    assert api.post("/api/reports/empty-trash", params={
+        "expected_count": 1, "expected_revision": trashed["trash_revision"],
+    }).status_code == 409
     purged = api.delete(f"/api/reports/{passed_report['id']}/purge")
     assert purged.status_code == 200 and "彻底删除" in purged.json()["message"]
     assert api.get(f"/api/reports/{passed_report['id']}").status_code == 404
@@ -167,7 +200,10 @@ def test_admin_can_delete_restore_and_purge_reports(api: TestClient) -> None:
 
     # 清空回收站
     assert api.delete(f"/api/reports/{failed_report['id']}").status_code == 200
-    emptied = api.post("/api/reports/empty-trash")
+    assert api.post("/api/reports/empty-trash?expected_count=2").status_code == 409
+    assert api.get("/api/reports?deleted=true").json()["total"] == 1
+    revision = api.get("/api/reports?deleted=true&include_revision=true").json()["trash_revision"]
+    emptied = api.post("/api/reports/empty-trash", params={"expected_count": 1, "expected_revision": revision})
     assert emptied.status_code == 200 and emptied.json()["count"] == 1
     assert api.get("/api/reports?deleted=true").json()["total"] == 0
     assert app_module.database.one("SELECT COUNT(*) AS count FROM reports")["count"] == 0
@@ -316,7 +352,7 @@ def test_audit_log_records_writes_logins_and_denials(api: TestClient) -> None:
     assert stranger.post("/api/auth/login", json={"username": "nobody", "password": "wrong-pass-1"}).status_code == 401
     # 写请求：新建流程 → 带流程名
     script_id = create_script(api, [("判定步骤", PASS)], name="日志流程")
-    api.put(f"/api/scripts/{script_id}", json={"definition": {
+    api.put(f"/api/scripts/{script_id}", headers={"X-Change-Note": "Regression: test_report_trash"}, json={"definition": {
         "schema_version": 1, "name": "日志流程", "product_model": "TRASH-100", "variables": {},
         "steps": [{"id": "step1", "name": "判定步骤", "protocol": "simulator", "timeout_ms": 10000, "retries": 0,
                    "on_fail": "stop", "actions": PASS}],

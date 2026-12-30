@@ -38,13 +38,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, StrictFloat, StrictInt, StrictStr
 
+from .change_note import require_change_note
 from .aging import AgingError, AgingManager
 from .audit import AuditLog, AuditMiddleware
 from .auth import AuthService, create_auth_router
@@ -119,6 +120,7 @@ from .updater import (
 )
 from .utils import (
     attachment_headers,
+    trash_revision,
     json_dumps,
     local_date_bounds_utc,
     local_day_bounds_utc,
@@ -192,6 +194,7 @@ app = FastAPI(
 )
 app.include_router(create_auth_router(auth_service))
 # 操作日志压在认证中间件内侧（先注册的在里层）：这样记录时能拿到已解析的登录用户
+app.state.change_database = lambda: database
 app.add_middleware(AuditMiddleware, store=audit_log)
 
 
@@ -269,8 +272,7 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("GET", "/api/firmware", frozenset({"firmware", "flash"})),
     ("GET", "/api/flasher/profiles", frozenset({"firmware", "flash", "scripts"})),
     ("*", "/api/firmware", frozenset({"firmware"})),
-    # 烧录台行内直接选“烧录方式 + 串口”时会自动维护一条通道：读写通道配置与后端目录对 flash 放开
-    ("PUT", "/api/flasher/profiles", frozenset({"firmware", "flash"})),
+    # 烧录台行内参数随任务下发，不改写生产流程共用的命名通道；测试连接与后端目录对 flash 放开
     ("POST", "/api/flasher/test", frozenset({"firmware", "flash"})),
     ("GET", "/api/flashers", frozenset({"firmware", "flash"})),
     ("*", "/api/flasher", frozenset({"firmware"})),
@@ -279,6 +281,8 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("*", "/api/flash-bench", frozenset({"flash"})),
     # 烧录台（手动批量烧录、多工位并行）：烧录台功能
     ("*", "/api/flash-jobs", frozenset({"flash"})),
+    # 删除烧录追溯只允许烧录台功能；reports / firmware 角色只读查询与导出
+    ("DELETE", "/api/flash-records", frozenset({"flash"})),
     # 烧录记录（按 SN 追溯、导出 CSV、下载工具日志）：烧录台/报告中心/固件烧录均可查
     ("*", "/api/flash-records", frozenset({"flash", "reports", "firmware"})),
     # 串口列表给烧录通道/通讯配置/手动控制/老化通道的连接下拉用（只读枚举，不建立连接）
@@ -342,11 +346,14 @@ def _sn_pattern_risk(pattern: str) -> str:
 class ScriptPayload(BaseModel):
     """流程保存/校验请求体：definition 为低代码流程 JSON（v1 步骤式或 v2 控制流）。"""
 
+    expected_version: int | None = Field(default=None, ge=0)
     definition: dict[str, Any]
 
 
 class MoveScriptPayload(BaseModel):
     """流程移动请求体：只改归属的产品与工站，不动流程步骤内容。"""
+
+    expected_version: int | None = None
 
     product_model: str = Field(default="", max_length=64)
     station_code: str = Field(default="", max_length=64)
@@ -492,6 +499,7 @@ class FlashJobsPayload(BaseModel):
 
 class FlashBenchRowPayload(BaseModel):
     """烧录台一个工位的持久化状态（已选连接/固件/SN/槽位 + 该行已保存的烧录参数与烧录选项）。"""
+    uid: str = Field(default="", max_length=64)
     backend: str = Field(default="", max_length=64)
     param: str = Field(default="", max_length=500)
     product: str = Field(default="", max_length=128)
@@ -508,6 +516,8 @@ class FlashBenchStatePayload(BaseModel):
     rows: list[FlashBenchRowPayload] = Field(default_factory=list, max_length=64)
     # 每个工位当前绑定的任务 ID（null = 空闲）：切到别的页面再回来仍把进度显示在对应工位卡片里
     row_job_ids: list[int | None] = Field(default_factory=list, max_length=64)
+    base_revision: int | None = Field(default=None, ge=0)
+    client_id: str = Field(default="", max_length=64)
 
 
 class MasterSyncPayload(BaseModel):
@@ -945,20 +955,28 @@ def _run(run_id: str, debug_actions: bool = False) -> dict[str, Any]:
     debug_actions 为真时调试状态带上当前测试项的动作列表（流程定义内容）：只有流程编排权限的
     调用方才传 True，单步调试面板据此逐动作显示。
     """
-    row = database.one(
-        "SELECT id, sn, product_model, script_id, script_version, station, operator, status, current_item, "
-        "error, debug, started_at, finished_at FROM test_runs WHERE id = ?",
-        (run_id,),
-    )
-    if row is None:
-        raise HTTPException(404, "测试运行记录不存在")
-    items = database.all("SELECT * FROM test_items WHERE run_id = ? ORDER BY sequence", (run_id,))
-    # 这次运行的报告进了回收站就不再带出（非管理员本来也看不到它）
-    report = database.one(
-        "SELECT id, report_no, mes_status FROM reports WHERE run_id = ? AND deleted_at IS NULL", (run_id,)
-    )
-    controls = database.all("SELECT * FROM control_events WHERE run_id = ? ORDER BY id", (run_id,))
-    flash_records = database.all("SELECT * FROM flash_records WHERE run_id = ? ORDER BY id", (run_id,))
+    # 先取调试断点，再读同一份 SQLite 快照，避免显示新断点时上一项仍是 RUNNING。
+    debug = executor.debug_state(run_id, include_actions=debug_actions)
+    with database.session() as connection:
+        connection.execute("BEGIN")
+        row = connection.execute(
+            "SELECT id, sn, product_model, script_id, script_version, station, operator, status, current_item, "
+            "error, debug, started_at, finished_at FROM test_runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "测试运行记录不存在")
+        items = connection.execute(
+            "SELECT * FROM test_items WHERE run_id = ? ORDER BY sequence", (run_id,)
+        ).fetchall()
+        report = connection.execute(
+            "SELECT id, report_no, mes_status FROM reports WHERE run_id = ? AND deleted_at IS NULL", (run_id,)
+        ).fetchone()
+        controls = connection.execute("SELECT * FROM control_events WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+        flash_records = connection.execute("SELECT * FROM flash_records WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+    if row["debug"] and row["finished_at"] and debug and not debug.get("finished"):
+        # 调试结束与本次轮询交错时，最终变量已先于结束时间写入缓存。
+        debug = executor.debug_state(run_id, include_actions=debug_actions)
     return {
         "id": row["id"],
         "sn": row["sn"],
@@ -978,7 +996,7 @@ def _run(run_id: str, debug_actions: bool = False) -> dict[str, Any]:
         "debug_run": bool(row["debug"]),
         # 终止已受理、还没落库收尾（「停止测试」点过、当前动作还没返回）：前端据此显示“正在停止”
         "aborting": executor.is_aborting(run_id),
-        "debug": executor.debug_state(run_id, include_actions=debug_actions),
+        "debug": debug,
         # 待处理的人工交互（confirm/input 动作弹窗）：前端轮询到非空列表就弹窗等员工操作
         "interactions": executor.interaction_states(run_id),
         "items": [
@@ -1243,7 +1261,7 @@ def get_script(script_id: int) -> dict[str, Any]:
     return _script(_get_script(script_id, enabled_only=False))
 
 
-@app.post("/api/scripts", status_code=201)
+@app.post("/api/scripts", status_code=201, dependencies=[Depends(require_change_note)])
 def create_script(payload: ScriptPayload) -> dict[str, Any]:
     """新建流程：先编译校验，再校验产品/工站绑定（主数据非空时必须在主数据内）。"""
     try:
@@ -1265,7 +1283,7 @@ def create_script(payload: ScriptPayload) -> dict[str, Any]:
         script_id = cursor.lastrowid
         # 主数据同步：新建流程与 outbox 同一事务，断网/重启都不会漏
         hub_master.enqueue_flow(connection, script_id)
-    return _script(_get_script(script_id))
+        return _script(connection.execute("SELECT * FROM scripts WHERE id = ?", (script_id,)).fetchone())
 
 
 @app.post("/api/scripts/validate")
@@ -1368,7 +1386,7 @@ async def import_flow_table(request: Request, sheet: str | None = Query(default=
         raise HTTPException(422, str(exc)) from exc
 
 
-@app.put("/api/scripts/{script_id}")
+@app.put("/api/scripts/{script_id}", dependencies=[Depends(require_change_note)])
 def update_script(script_id: int, payload: ScriptPayload) -> dict[str, Any]:
     """更新流程：版本号 +1 并重新启用；历史报告仍引用各自的脚本快照。"""
     _get_script(script_id, enabled_only=False)
@@ -1378,6 +1396,13 @@ def update_script(script_id: int, payload: ScriptPayload) -> dict[str, Any]:
         raise HTTPException(422, {"message": "脚本校验失败", "errors": exc.errors}) from exc
     station_code = _validate_script_binding(definition)
     with database.transaction() as connection:
+        current = connection.execute(
+            "SELECT version FROM scripts WHERE id = ? AND deleted_at IS NULL", (script_id,)
+        ).fetchone()
+        if current is None:
+            raise HTTPException(404, "流程已删除，请刷新流程库")
+        if payload.expected_version is not None and payload.expected_version != current["version"]:
+            raise HTTPException(409, "流程已被更新，请先导出本地修改并重新打开最新版本")
         connection.execute(
             "UPDATE scripts SET name = ?, product_model = ?, station_code = ?, version = version + 1, enabled = 1, "
             "definition_json = ?, step_count = ?, updated_at = ? WHERE id = ?",
@@ -1392,10 +1417,10 @@ def update_script(script_id: int, payload: ScriptPayload) -> dict[str, Any]:
             ),
         )
         hub_master.enqueue_flow(connection, script_id)
-    return _script(_get_script(script_id))
+        return _script(connection.execute("SELECT * FROM scripts WHERE id = ?", (script_id,)).fetchone())
 
 
-@app.post("/api/scripts/{script_id}/move")
+@app.post("/api/scripts/{script_id}/move", dependencies=[Depends(require_change_note)])
 def move_script(script_id: int, payload: MoveScriptPayload) -> dict[str, Any]:
     """移动流程到其他产品/工站：只改归属，保留启用/停用状态（版本 +1），历史报告仍引用原快照。"""
     row = _get_script(script_id, enabled_only=False)
@@ -1403,6 +1428,8 @@ def move_script(script_id: int, payload: MoveScriptPayload) -> dict[str, Any]:
     station_code = payload.station_code.strip()
     if not product_model:
         raise HTTPException(422, "产品型号不能为空")
+    if payload.expected_version is not None and payload.expected_version != row["version"]:
+        raise HTTPException(409, "流程已被更新，请刷新后再移动")
     if product_model == row["product_model"] and station_code == (row["station_code"] or ""):
         return {"message": "流程归属未变化", "flow": _script(row), "changed": False}
     definition = json.loads(row["definition_json"])
@@ -1414,16 +1441,18 @@ def move_script(script_id: int, payload: MoveScriptPayload) -> dict[str, Any]:
         raise HTTPException(422, {"message": "脚本校验失败", "errors": exc.errors}) from exc
     station_code = _validate_script_binding(compiled)
     with database.transaction() as connection:
-        connection.execute(
+        moved = connection.execute(
             "UPDATE scripts SET product_model = ?, station_code = ?, version = version + 1, "
-            "definition_json = ?, step_count = ?, updated_at = ? WHERE id = ?",
+            "definition_json = ?, step_count = ?, updated_at = ? WHERE id = ? AND version = ? AND deleted_at IS NULL",
             (
                 compiled["product_model"], station_code, json_dumps(compiled),
-                len(compiled.get("steps") or []), utc_now(), script_id,
+                len(compiled.get("steps") or []), utc_now(), script_id, row["version"],
             ),
         )
+        if not moved.rowcount:
+            raise HTTPException(409, "流程已被更新，请刷新后再移动")
         hub_master.enqueue_flow(connection, script_id)
-    updated = _get_script(script_id, enabled_only=False)
+        updated = connection.execute("SELECT * FROM scripts WHERE id = ?", (script_id,)).fetchone()
     return {
         "message": f"流程「{compiled['name']}」已移动到 {compiled['product_model']} / {station_code or '不限工站'}",
         "flow": _script(updated),
@@ -2371,7 +2400,7 @@ def _check_firmware_component(component: str) -> str:
     return component
 
 
-@app.post("/api/firmware", status_code=201)
+@app.post("/api/firmware", status_code=201, dependencies=[Depends(require_change_note)])
 def register_firmware_api(payload: FirmwareRegisterPayload) -> dict[str, Any]:
     """按工作站本地路径登记固件入仓（同名固件登记为版本历史里的一条）。"""
     component = _check_firmware_component(payload.component)
@@ -2391,7 +2420,7 @@ def register_firmware_api(payload: FirmwareRegisterPayload) -> dict[str, Any]:
 MAX_FIRMWARE_UPLOAD_BYTES = 256 * 1024 * 1024
 
 
-@app.post("/api/firmware/upload", status_code=201)
+@app.post("/api/firmware/upload", status_code=201, dependencies=[Depends(require_change_note)])
 async def upload_firmware_api(
     request: Request,
     name: str = Query(min_length=1, max_length=255),
@@ -2459,7 +2488,7 @@ def verify_firmware(name: str) -> dict[str, Any]:
     }
 
 
-@app.post("/api/firmware/{entry_id}/activate")
+@app.post("/api/firmware/{entry_id}/activate", dependencies=[Depends(require_change_note)])
 def activate_firmware_api(entry_id: str) -> dict[str, Any]:
     """把指定固件版本（按条目 ID）设为其固件名的当前版本。
 
@@ -2761,37 +2790,80 @@ def list_serial_ports() -> list[dict[str, Any]]:
     ]
 
 
-@app.get("/api/flash-bench")
-def get_flash_bench_state() -> dict[str, Any]:
-    """读取烧录台上次保存的工位、参数与工位绑定的任务 ID（程序重启/浏览器存储被清后仍可恢复）。"""
-    stored = database.setting("flash_bench_state", None)
+def _flash_bench_state_view(stored: Any) -> dict[str, Any]:
     if isinstance(stored, dict) and isinstance(stored.get("rows"), list):
         state = dict(stored)
         if not isinstance(state.get("row_job_ids"), list):
-            state["row_job_ids"] = []  # 旧版状态没有这个字段：按没有绑定任务处理
+            state["row_job_ids"] = []
+        revision = state.get("revision")
+        state["revision"] = revision if isinstance(revision, int) and revision >= 0 else 0
+        state["client_id"] = str(state.get("client_id") or "")
+        state["exists"] = True
         return state
-    return {"rows": [], "row_job_ids": []}
+    return {"rows": [], "row_job_ids": [], "revision": 0, "client_id": "", "exists": False}
+
+
+@app.get("/api/flash-bench")
+def get_flash_bench_state() -> dict[str, Any]:
+    """读取烧录台上次保存的工位、参数与工位绑定的任务 ID（程序重启/浏览器存储被清后仍可恢复）。"""
+    return _flash_bench_state_view(database.setting("flash_bench_state", None))
 
 
 @app.put("/api/flash-bench")
 def save_flash_bench_state(payload: FlashBenchStatePayload) -> dict[str, Any]:
-    """保存烧录台已选工位、每行已保存参数与工位绑定任务（单终端共享一份，随程序重启保留）。"""
-    rows = [entry.model_dump() for entry in payload.rows]
+    """保存烧录台状态；带 base_revision 时做原子乐观锁比较，旧快照晚到返回 409 而不覆盖新状态。"""
+    rows = []
+    for entry in payload.rows:
+        item = entry.model_dump()
+        if not entry.uid:
+            item.pop("uid", None)
+        rows.append(item)
     row_job_ids = list(payload.row_job_ids)
     if len(json_dumps({"rows": rows, "row_job_ids": row_job_ids}).encode("utf-8")) > 64 * 1024:
         raise HTTPException(422, "烧录台状态过大（每行参数合计不能超过 64KB）")
-    state = {"rows": rows, "row_job_ids": row_job_ids, "updated_at": utc_now()}
-    database.save_setting("flash_bench_state", state)
-    return state
+    now = utc_now()
+    with database.transaction() as connection:
+        row = connection.execute("SELECT value_json FROM settings WHERE key = ?", ("flash_bench_state",)).fetchone()
+        try:
+            stored = json.loads(row["value_json"]) if row else None
+        except (TypeError, ValueError):
+            stored = None
+        current = _flash_bench_state_view(stored)
+        if payload.base_revision is not None and payload.base_revision != current["revision"]:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "flash_bench_conflict",
+                    "message": "烧录台工位已在其他页面更新，正在合并最新状态",
+                    "state": current,
+                },
+            )
+        state = {
+            "rows": rows,
+            "row_job_ids": row_job_ids,
+            "revision": current["revision"] + 1,
+            "client_id": payload.client_id,
+            "updated_at": now,
+        }
+        connection.execute(
+            "INSERT INTO settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            ("flash_bench_state", json_dumps(state), now),
+        )
+    return _flash_bench_state_view(state)
 
 
 @app.post("/api/flash-jobs", status_code=201)
 def submit_flash_jobs(payload: FlashJobsPayload, request: Request) -> list[dict[str, Any]]:
     """烧录台批量提交：每行一个任务独立执行，并行上限由系统设置 flash_job_parallel 控制。"""
+    user = request.state.user
+    if user["role"] != "admin" and "firmware" not in (user.get("features") or []):
+        if any(item.backend == "external_tool" for item in payload.items):
+            raise HTTPException(403, "手动自定义外部命令烧录需要固件管理权限，请使用预置的命名烧录通道")
     items = [entry.model_dump() for entry in payload.items]
     station = payload.station.strip() or _effective_station("")
     try:
-        return flash_jobs.submit(items, station, request.state.user["username"])
+        return flash_jobs.submit(items, station, user["username"])
     except FlashError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -2806,6 +2878,15 @@ def active_flash_jobs() -> list[dict[str, Any]]:
 def list_flash_jobs(limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, Any]]:
     """最近结束的烧录任务（含失败与取消）。"""
     return flash_jobs.history(limit)
+
+
+@app.get("/api/flash-jobs/{job_id}")
+def get_flash_job(job_id: int) -> dict[str, Any]:
+    """按 ID 精确查询一条烧录任务：绑定在工位卡片上的进度不受最近历史条数截断影响。"""
+    job = flash_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, f"烧录任务 #{job_id} 不存在")
+    return job
 
 
 @app.post("/api/flash-jobs/{job_id}/cancel")
@@ -2839,8 +2920,9 @@ def _flash_record_filters(sn: str, ok: str, product: str, date_from: str, date_t
     conditions: list[str] = []
     params: list[Any] = []
     if sn.strip():
-        conditions.append("sn LIKE ?")
-        params.append(f"%{sn.strip()}%")
+        literal = sn.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        conditions.append("sn LIKE ? ESCAPE '\\'")
+        params.append(f"%{literal}%")
     if product.strip():
         if product == "-":  # "-" = 通用（未指定产品，老数据/未选产品的记录）
             conditions.append("product_model = ''")
@@ -2911,6 +2993,13 @@ def list_flash_records(
     return {"total": total, "items": [_flash_record_item(row) for row in rows]}
 
 
+def _csv_cell(value: Any) -> Any:
+    """防止 SN/消息等外部文本在 Excel 里被当成公式执行。"""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{value}"
+    return value
+
+
 @app.get("/api/flash-records/export.csv")
 def export_flash_records(sn: str = "", ok: str = "", product: str = "", date_from: str = "", date_to: str = "") -> PlainTextResponse:
     """导出烧录记录为 CSV（当前筛选条件全部记录，带 BOM，Excel 可直接打开）。"""
@@ -2925,12 +3014,17 @@ def export_flash_records(sn: str = "", ok: str = "", product: str = "", date_fro
         "耗时(ms)", "完成时间", "日志文件", "消息",
     ])
     for row in rows:
-        details = json.loads(row["details_json"] or "{}")
+        try:
+            details = json.loads(row["details_json"] or "{}")
+        except (TypeError, ValueError):
+            details = {}
+        if not isinstance(details, dict):
+            details = {}
         writer.writerow([
-            row["id"], row["sn"], row["product_model"] or "通用", "成功" if row["ok"] else "失败",
-            row["firmware_name"], row["firmware_version"], row["firmware_sha256"],
-            row["backend"], row["station"], row["operator"], row["duration_ms"],
-            local_time_text(row["finished_at"]), details.get("log_file", ""), row["message"],
+            row["id"], _csv_cell(row["sn"]), _csv_cell(row["product_model"] or "通用"), "成功" if row["ok"] else "失败",
+            _csv_cell(row["firmware_name"]), _csv_cell(row["firmware_version"]), _csv_cell(row["firmware_sha256"]),
+            _csv_cell(row["backend"]), _csv_cell(row["station"]), _csv_cell(row["operator"]), row["duration_ms"],
+            local_time_text(row["finished_at"]), _csv_cell(details.get("log_file", "")), _csv_cell(row["message"]),
         ])
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     return PlainTextResponse(
@@ -2956,7 +3050,7 @@ def download_flash_log(record_id: int) -> FileResponse:
     logs_root = (data_root / "logs").resolve()
     path = (data_root / relative).resolve()
     # 只允许下载数据目录 logs/ 下的文件：details_json 是历史数据，不能当成任意路径读
-    if not str(path).startswith(str(logs_root)) or not path.is_file():
+    if not path.is_relative_to(logs_root) or path == logs_root or not path.is_file():
         raise HTTPException(404, "日志文件已不存在（可能被清理）")
     filename = f"{row['sn'] or 'record'}-{row['firmware_name'] or 'flash'}-{record_id}.log"
     return FileResponse(path, filename=filename, media_type="text/plain; charset=utf-8")
@@ -3005,6 +3099,10 @@ _REQUIRED_SETTING_LABELS = {"station_id": "终端工位", "operator": "默认操
 def save_settings(payload: SettingsPayload) -> dict[str, Any]:
     """保存系统设置（仅管理员）：只改请求里带上的项；SN 正则先做编译校验，并拦下会灾难性回溯的写法。"""
     changes = payload.model_dump(exclude_none=True)
+    if ("sn_hub_guard" in changes or "sn_offline_policy" in changes) and (
+        changes.get("sn_offline_policy", hub_sn_guard.offline_policy(database)) == "forbid"
+    ):
+        changes["sn_hub_guard"] = True
     if "sn_pattern" in changes:
         try:
             re.compile(changes["sn_pattern"])
@@ -3211,22 +3309,31 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
         raise HTTPException(403, "扫码测试需要生产测试功能权限")
     sn = _validate_sn(payload.sn)
     script = _get_script(payload.script_id)
+    station = _effective_station(payload.station)
+    bound_station = (script["station_code"] or "").strip()
+    if bound_station and bound_station != station:
+        _record_scan(sn, script, station, user, "station_mismatch")
+        return {
+            "sn": sn, "product_model": script["product_model"], "can_start": False,
+            "report": None, "active_run_id": None, "attempt": 0, "max_attempts": 0,
+            "message": f"该流程绑定工站 {bound_station}，与所选测试工站 {station} 不一致，禁止执行",
+        }
     now = utc_now()
     # SN 与产品型号的绑定只写一次：已存在的 SN 不因扫码被改绑，绑定不一致直接拒绝——
     # 被拒绝的操作不该留下副作用，否则追溯链里产品型号会被悄悄换掉
-    existing = database.one("SELECT product_model FROM products WHERE sn = ?", (sn,))
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO products(sn, product_model, first_seen_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(sn) DO NOTHING",
+            (sn, script["product_model"], now),
+        )
+        # 并发首扫由库中实际胜出的绑定决定，不能让两个不同型号同时预检通过。
+        existing = connection.execute("SELECT product_model FROM products WHERE sn = ?", (sn,)).fetchone()
     binding_conflict = (
         existing is not None
         and bool(existing["product_model"])
         and existing["product_model"] != script["product_model"]
     )
-    if existing is None:
-        with database.transaction() as connection:
-            connection.execute(
-                "INSERT INTO products(sn, product_model, first_seen_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(sn) DO NOTHING",
-                (sn, script["product_model"], now),
-            )
     # 合格 / 复测限制按「SN + 流程」判定；开关关闭时这两条不拦截，次数照常统计给执行台显示
     guard = _repeat_test_guard()
     passed = database.one(_PASSED_SQL, (sn, script["id"])) if guard else None
@@ -3237,7 +3344,6 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
         "ORDER BY finished_at DESC, rowid DESC LIMIT 1",
         (sn, script["id"]),
     )
-    station = _effective_station(payload.station)
     active = database.one(
         "SELECT id, sn FROM test_runs WHERE status = 'RUNNING' AND station = ? AND debug = 0",
         (station,),
@@ -3570,19 +3676,35 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
             hub_sn_guard.remote_release(database, run_id=run_id)
         RESOURCES.release(owner)
         raise
-    if debug_breakpoints is not None:
-        # 先注册调试会话再提交执行：断点模式（以及按动作粒度启动的直接执行模式）起步即暂停；
-        # 其余 only/from 直接按执行范围执行
-        executor.start_debug(
-            run_id, debug_breakpoints, debug_mode, debug_target,
-            step_unit=debug_step_unit, action_breakpoints=debug_action_breakpoints,
-        )
     try:
+        if debug_breakpoints is not None:
+            # 先注册调试会话再提交执行，起步即可暂停。
+            executor.start_debug(
+                run_id, debug_breakpoints, debug_mode, debug_target,
+                step_unit=debug_step_unit, action_breakpoints=debug_action_breakpoints,
+            )
         executor.submit(run_id)
-    except Exception:
-        if claimed_on_hub:
-            hub_sn_guard.remote_release(database, run_id=run_id)
-        raise
+    except Exception as exc:
+        # RUNNING 已提交，但没有线程会执行收尾。按中断留痕，不生成报告或扣复测次数。
+        log_exception()
+        message = "测试任务未能启动，请检查服务状态后重新扫码"
+        try:
+            with database.transaction() as connection:
+                finished = utc_now()
+                connection.execute(
+                    "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
+                    "WHERE run_id = ? AND status = 'PENDING' AND skipped = 0", (message, finished, run_id),
+                )
+                connection.execute(
+                    "UPDATE test_runs SET status = 'FAIL', error = ?, finished_at = ? "
+                    "WHERE id = ? AND status = 'RUNNING'", (message, finished, run_id),
+                )
+        finally:
+            executor.discard_unstarted(run_id)
+            RESOURCES.release(owner)
+            if claimed_on_hub:
+                hub_sn_guard.remote_release(database, run_id=run_id)
+        raise HTTPException(503, message) from exc
     return _run(run_id, debug_actions=debug_run)
 
 
@@ -3691,10 +3813,10 @@ def respond_interaction(run_id: str, payload: InteractionPayload) -> dict[str, A
 
 
 class JogCommandPayload(BaseModel):
-    """通用手动点动弹窗（manual_jog 交互）内的指令：status 状态 / move 点动 / unlock 解锁 / home 回零 / resume 恢复 / hold 暂停 / grating_clear 光栅清零。"""
+    """通用手动点动弹窗（manual_jog 交互）内的指令：status 状态 / move 点动 / unlock 解锁 / home 回零 / reset_mcu 重启 MCU / resume 恢复 / hold 暂停 / grating_clear 光栅清零。"""
 
     interaction_id: str = Field(min_length=1, max_length=128)
-    command: str = Field(pattern="^(status|move|unlock|home|resume|hold|grating_clear)$")
+    command: str = Field(pattern="^(status|move|unlock|home|reset_mcu|resume|hold|grating_clear)$")
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -3810,6 +3932,7 @@ def list_reports(
     date_from: str = "",
     date_to: str = "",
     deleted: bool = False,
+    include_revision: bool = False,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
@@ -3822,12 +3945,17 @@ def list_reports(
     conditions, params = _report_filters(sn, status, mes_status, product_model, station, date_from, date_to)
     conditions.append("deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL")
     where = f"WHERE {' AND '.join(conditions)}"
-    total = database.one(f"SELECT COUNT(*) AS count FROM reports {where}", tuple(params))["count"]
-    rows = database.all(
-        f"SELECT {_REPORT_LIST_COLUMNS} FROM reports {where} ORDER BY finished_at DESC LIMIT ? OFFSET ?",
-        (*params, limit, offset),
-    )
-    return {"total": total, "items": [_report_list_item(row) for row in rows]}
+    extra = {}
+    with database.session() as connection:
+        connection.execute("BEGIN")
+        total = connection.execute(f"SELECT COUNT(*) FROM reports {where}", tuple(params)).fetchone()[0]
+        rows = connection.execute(
+            f"SELECT {_REPORT_LIST_COLUMNS} FROM reports {where} ORDER BY finished_at DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+        if deleted and include_revision and len(conditions) == 1:
+            extra["trash_revision"] = trash_revision(connection)
+    return {"total": total, "items": [_report_list_item(row) for row in rows], **extra}
 
 
 @app.get("/api/reports/export.csv")
@@ -3938,17 +4066,21 @@ def delete_report(report_id: str, request: Request) -> dict[str, Any]:
     if row["deleted_at"]:
         raise HTTPException(409, "报告已经在回收站里")
     with database.transaction() as connection:
-        connection.execute(
-            "UPDATE reports SET deleted_at = ?, deleted_by = ? WHERE id = ?",
+        changed = connection.execute(
+            "UPDATE reports SET deleted_at = ?, deleted_by = ? WHERE id = ? "
+            "AND deleted_at IS NULL AND mes_status != 'UPLOADING'",
             (utc_now(), request.state.user["username"], report_id),
         )
+        if not changed.rowcount:
+            raise HTTPException(409, "报告正在上传 MES 或状态已变化，请稍后刷新再操作")
+        updated = connection.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
         hub_ingest.enqueue_report_state(
             connection, row["report_no"], "delete", row["run_id"], username=request.state.user["username"]
         )
     return {
         "message": f"报告 {row['report_no']} 已移入回收站",
-        "report": _report_list_item(database.one("SELECT * FROM reports WHERE id = ?", (report_id,))),
-        "mes_uploaded": row["mes_status"] == "SUCCESS",
+        "report": _report_list_item(updated),
+        "mes_uploaded": updated["mes_status"] == "SUCCESS",
     }
 
 
@@ -3959,21 +4091,30 @@ def restore_report(report_id: str, request: Request) -> dict[str, Any]:
     if not row["deleted_at"]:
         raise HTTPException(409, "报告不在回收站里")
     with database.transaction() as connection:
-        connection.execute("UPDATE reports SET deleted_at = NULL, deleted_by = NULL WHERE id = ?", (report_id,))
+        changed = connection.execute(
+            "UPDATE reports SET deleted_at = NULL, deleted_by = NULL WHERE id = ? AND deleted_at IS NOT NULL",
+            (report_id,),
+        )
+        if not changed.rowcount:
+            raise HTTPException(409, "报告状态已变化，请刷新后再操作")
+        updated = connection.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
         hub_ingest.enqueue_report_state(
             connection, row["report_no"], "restore", row["run_id"], username=request.state.user["username"]
         )
     return {
         "message": f"报告 {row['report_no']} 已恢复",
-        "report": _report_list_item(database.one("SELECT * FROM reports WHERE id = ?", (report_id,))),
+        "report": _report_list_item(updated),
     }
 
 
 def _purge_report(connection: sqlite3.Connection, report_id: str, username: str) -> None:
     """彻底删除一份报告及其运行记录；产品记录在没有别的引用时一并删除。"""
-    row = connection.execute("SELECT sn, run_id, report_no FROM reports WHERE id = ?", (report_id,)).fetchone()
+    row = connection.execute(
+        "SELECT sn, run_id, report_no FROM reports WHERE id = ? AND deleted_at IS NOT NULL AND mes_status != 'UPLOADING'",
+        (report_id,),
+    ).fetchone()
     if row is None:
-        return
+        raise HTTPException(409, "报告正在上传 MES 或已移出回收站，请刷新后再操作")
     # 先告诉 Hub 删除，再取消还没发出的运行包，避免 Hub 上“删了又出现”
     hub_ingest.enqueue_report_state(connection, row["report_no"], "purge", row["run_id"], username=username)
     hub_ingest.cancel_run(connection, config_data_dir(), row["run_id"])
@@ -4007,12 +4148,19 @@ def purge_report(report_id: str, request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/reports/empty-trash")
-def empty_trash(request: Request) -> dict[str, Any]:
+def empty_trash(
+    request: Request, expected_count: int | None = Query(default=None, ge=0),
+    expected_revision: str | None = Query(default=None, max_length=64),
+) -> dict[str, Any]:
     """清空回收站（管理员）：彻底删除全部已删除的报告。"""
     _require_admin(request, "只有管理员可以清空回收站")
     username = request.state.user["username"]
     with database.transaction() as connection:
         rows = connection.execute("SELECT id FROM reports WHERE deleted_at IS NOT NULL").fetchall()
+        if expected_revision is not None and expected_revision != trash_revision(connection):
+            raise HTTPException(409, "回收站内容已变化，请刷新并重新确认")
+        if expected_count is not None and len(rows) != expected_count:
+            raise HTTPException(409, "回收站报告数量已变化，请刷新并重新确认")
         for row in rows:
             _purge_report(connection, row["id"], username)
     return {"message": f"已彻底删除 {len(rows)} 份报告", "count": len(rows)}

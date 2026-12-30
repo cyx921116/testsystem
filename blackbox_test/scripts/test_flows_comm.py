@@ -1018,8 +1018,11 @@ def section_excel():
 def section_comm():
     s, b, _ = CLI.get("/api/protocols")
     builtins = [x for x in b if x.get("builtin")] if isinstance(b, list) else []
-    ok("COMM-001", "通讯项列表含 10 个内置项", s == 200 and len(builtins) == 10,
-       "10 个 builtin", f"HTTP {s}, builtin={len(builtins)}")
+    protocols = {"simulator", "serial", "can", "tcp", "wifi", "carvera", "modbus", "bluetooth", "mqtt", "jlink"}
+    expected = {**{key: key for key in protocols}, "sad350": "modbus"}
+    actual = {item["name"]: item["protocol"] for item in builtins}
+    ok("COMM-001", "内置通讯项包含各基础协议和 SAD350 光栅尺", s == 200 and actual == expected,
+       str(expected), f"HTTP {s}, builtin={actual}")
     # 创建 simulator / tcp 项
     s, b, _ = CLI.post("/api/protocols", {"protocol": "simulator", "label": "BB仿真"})
     sim_name = b.get("name") if isinstance(b, dict) else None

@@ -299,7 +299,7 @@ def test_delete_firmware_blocked_when_referenced(bench_env):
             "actions": [{"type": "flash", "firmware": "bench_v1.0.0.bin", "options": {}}],
         }],
     }
-    saved = client.post("/api/scripts", json={"definition": definition})
+    saved = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_flash_bench_api"}, json={"definition": definition})
     assert saved.status_code == 201, saved.text
     script_id = saved.json()["id"]
 
@@ -326,7 +326,7 @@ def test_firmware_version_history_api(bench_env):
 
     source = data_dir().parent / "bench_v1.0.0.bin"
     source.write_bytes(b"\x55\x66\x77\x88" * 32)
-    newer = client.post("/api/firmware", json={"source": str(source), "version": "2.0.0", "set_active": True})
+    newer = client.post("/api/firmware", headers={"X-Change-Note": "Regression: test_flash_bench_api"}, json={"source": str(source), "version": "2.0.0", "set_active": True})
     assert newer.status_code == 201, newer.text
     listing = client.get("/api/firmware").json()
     assert len(listing) == 2
@@ -338,7 +338,7 @@ def test_firmware_version_history_api(bench_env):
     assert pinned.status_code == 200 and pinned.json()["firmware"]["id"] == old["id"]
 
     # 激活路由回滚到旧版：裸名称解析跟着切回去
-    activated = client.post(f"/api/firmware/{old['id']}/activate")
+    activated = client.post(f"/api/firmware/{old['id']}/activate", headers={"X-Change-Note": "Regression: test_flash_bench_api"})
     assert activated.status_code == 200, activated.text
     assert client.post("/api/firmware/bench_v1.0.0.bin/verify").json()["firmware"]["id"] == old["id"]
 
@@ -365,7 +365,7 @@ def test_delete_firmware_guard_pinned_and_busy(bench_env):
             "actions": [{"type": "flash", "firmware": "bench_v1.0.0.bin@1.0.0", "options": {}}],
         }],
     }
-    saved = client.post("/api/scripts", json={"definition": definition})
+    saved = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_flash_bench_api"}, json={"definition": definition})
     assert saved.status_code == 201, saved.text
 
     blocked = client.delete(f"/api/firmware/{entry['id']}")
@@ -591,3 +591,167 @@ def test_purge_flash_records_by_filter(bench_env):
     assert bench_env.one("SELECT COUNT(*) AS c FROM flash_records")["c"] == 0
     history = client.get("/api/flash-jobs").json()
     assert any(job["sn"] == "SN-JOB" for job in history)
+
+
+
+def test_flash_bench_revision_cas_rejects_out_of_order_and_stale_writes(bench_env):
+    """带 base_revision 的旧保存晚到返回 409 且不覆盖新工位；不带版本号的旧调用方仍兼容。"""
+    client = TestClient(app_module.app)
+    login(client)
+    initial = client.get("/api/flash-bench").json()
+    assert initial["revision"] == 0 and initial["exists"] is False
+
+    row_old = {"backend": "simulator", "param": "", "product": "", "firmware": "bench_v1.0.0.bin",
+               "sn": "", "target": "", "config": {}, "options": {}}
+    first = client.put("/api/flash-bench", json={
+        "rows": [row_old], "row_job_ids": [None], "base_revision": 0, "client_id": "tab-a",
+    })
+    assert first.status_code == 200, first.text
+    assert first.json()["revision"] == 1
+
+    newer_rows = [row_old, {**row_old, "sn": "NEW-STATION-2"}, {**row_old, "sn": "NEW-STATION-3"}]
+    second = client.put("/api/flash-bench", json={
+        "rows": newer_rows, "row_job_ids": [None, None, 99], "base_revision": 1, "client_id": "tab-b",
+    })
+    assert second.status_code == 200, second.text
+    assert second.json()["revision"] == 2
+
+    stale = client.put("/api/flash-bench", json={
+        "rows": [row_old], "row_job_ids": [None], "base_revision": 1, "client_id": "tab-a",
+    })
+    assert stale.status_code == 409, stale.text
+    detail = stale.json()["detail"]
+    assert detail["code"] == "flash_bench_conflict" and detail["state"]["revision"] == 2
+    assert len(client.get("/api/flash-bench").json()["rows"]) == 3
+    assert client.get("/api/flash-bench").json()["row_job_ids"] == [None, None, 99]
+
+    concurrent_stale = client.put("/api/flash-bench", json={
+        "rows": [row_old], "row_job_ids": [], "base_revision": 0, "client_id": "old-unmount",
+    })
+    assert concurrent_stale.status_code == 409
+    assert len(bench_env.setting("flash_bench_state")["rows"]) == 3
+
+
+def test_get_flash_job_by_id_outside_recent_history_window(bench_env):
+    """掉出最近 30 条历史的已完成任务仍可精确查询并钉在工位上；未知任务明确 404。"""
+    from testsystem.utils import utc_now
+
+    client = TestClient(app_module.app)
+    login(client)
+    now = utc_now()
+    first_id = None
+    for index in range(35):
+        created = f"2026-12-{index + 1:02d}T00:00:00+00:00"
+        finished = f"2026-12-{index + 1:02d}T00:01:00+00:00"
+        job_id = bench_env.insert(
+            "INSERT INTO flash_jobs(profile, backend, firmware_name, sn, status, progress, message, details_json, "
+            "created_at, updated_at, finished_at) VALUES ('p', 'simulator', 'bench_v1.0.0.bin', ?, 'OK', 100, 'done', '{}', ?, ?, ?)",
+            (f"SN-{index}", created, finished, finished),
+        )
+        if index == 0:
+            first_id = job_id
+
+    recent = client.get("/api/flash-jobs", params={"limit": 30}).json()
+    assert len(recent) == 30 and all(job["id"] != first_id for job in recent)
+    got = client.get(f"/api/flash-jobs/{first_id}")
+    assert got.status_code == 200 and got.json()["id"] == first_id and got.json()["status"] == "OK"
+    assert client.get("/api/flash-jobs/999999").status_code == 404
+    assert now
+
+
+def _create_role_client(admin: TestClient, username: str, features: list[str]) -> TestClient:
+    created = admin.post("/api/auth/users", json={
+        "username": username, "display_name": username, "role": "operator",
+        "password": "Passw0rd!123", "features": features,
+    })
+    assert created.status_code == 201, created.text
+    user_client = TestClient(app_module.app)
+    response = user_client.post("/api/auth/login", json={"username": username, "password": "Passw0rd!123"})
+    assert response.status_code == 200, response.text
+    return user_client
+
+
+def test_flash_bench_permission_boundaries(bench_env, monkeypatch):
+    """reports / firmware 只能看追溯不能删；flash 角色能操作烧录台但不能改生产共用通道。"""
+    admin = TestClient(app_module.app)
+    login(admin)
+    reports_only = _create_role_client(admin, "rptviewonly", ["reports"])
+    firmware_only = _create_role_client(admin, "fwviewonly", ["firmware"])
+    flash_only = _create_role_client(admin, "flashonly", ["flash"])
+
+    for viewer in (reports_only, firmware_only):
+        assert viewer.get("/api/flash-records").status_code == 200
+        assert viewer.get("/api/flash-records/export.csv").status_code == 200
+        assert viewer.delete("/api/flash-records").status_code == 403
+        assert viewer.delete("/api/flash-records/1").status_code == 403
+        assert viewer.get("/api/flash-bench").status_code == 403
+
+    assert flash_only.get("/api/flash-bench").status_code == 200
+    assert flash_only.get("/api/flashers").status_code == 200
+    assert flash_only.get("/api/firmware").status_code == 200
+    assert flash_only.put("/api/flash-bench", json={"rows": [], "row_job_ids": []}).status_code == 200
+    before = bench_env.setting("flasher_profiles")
+    denied = flash_only.put("/api/flasher/profiles", json={
+        "default": "x", "profiles": [{"name": "x", "backend": "external_tool", "config": {"command": "calc"}}],
+    })
+    assert denied.status_code == 403
+    assert bench_env.setting("flasher_profiles") == before
+
+    import os
+    import sys
+
+    marker = Path(os.environ["TESTSYSTEM_DATA_DIR"]) / "should_not_execute.txt"
+    custom_cmd = f'{sys.executable} -c "import pathlib; pathlib.Path(\'{marker}\').write_text(\'x\')"'
+    blocked_cmd = flash_only.post("/api/flash-jobs", json={
+        "items": [{"backend": "external_tool", "config": {"command": custom_cmd}, "firmware": "bench_v1.0.0.bin"}],
+    })
+    assert blocked_cmd.status_code == 403 and not marker.exists()
+
+    # 同时具备固件管理与烧录权限的工程师仍可手动提交 external_tool
+    fw_engineer = _create_role_client(admin, "fwengineer", ["firmware", "flash"])
+    monkeypatch.setattr(app_module.flash_jobs, "submit", lambda items, station, operator: [{"id": 987, "items": len(items)}])
+    allowed = fw_engineer.post("/api/flash-jobs", json={
+        "items": [{"backend": "external_tool", "config": {"command": "preset-like-cmd"}, "firmware": "bench_v1.0.0.bin"}],
+    })
+    assert allowed.status_code == 201 and allowed.json()[0]["id"] == 987
+    assert not marker.exists()
+
+
+def test_flash_records_csv_injection_filter_and_log_path_boundary(bench_env):
+    import os
+
+    client = TestClient(app_module.app)
+    login(client)
+    data_root = Path(os.environ["TESTSYSTEM_DATA_DIR"])
+    evil_dir = data_root.parent / "logs_evil"
+    evil_dir.mkdir(parents=True, exist_ok=True)
+    evil_file = evil_dir / "keep.log"
+    evil_file.write_text("do not delete", encoding="utf-8")
+
+    rows = [
+        ("A%B_1", "=2+3", "{}"),
+        ("AXBY1", "+SUM(A1:A2)", "not-json"),
+        ("PLAIN", "normal", '{"log_file": "../logs_evil/keep.log"}'),
+    ]
+    ids = []
+    for sn, message, details in rows:
+        ids.append(bench_env.insert(
+            "INSERT INTO flash_records(run_id, item_path, sn, station, operator, product_model, firmware_name, "
+            "firmware_version, firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+            "VALUES (NULL, '', ?, '', '', '', 'fw.bin', '1', '', 'simulator', 1, ?, 10, ?, '2026-12-08T00:00:00Z')",
+            (sn, message, details),
+        ))
+
+    literal = client.get("/api/flash-records", params={"sn": "A%B"}).json()
+    assert literal["total"] == 1 and literal["items"][0]["sn"] == "A%B_1"
+    underscore = client.get("/api/flash-records", params={"sn": "B_"}).json()
+    assert underscore["total"] == 1
+
+    exported = client.get("/api/flash-records/export.csv")
+    assert exported.status_code == 200
+    assert "'=2+3" in exported.text and "'+SUM(A1:A2)" in exported.text
+
+    assert client.get(f"/api/flash-records/{ids[2]}/log").status_code == 404
+    deleted = client.delete(f"/api/flash-records/{ids[2]}")
+    assert deleted.status_code == 200
+    assert evil_file.read_text(encoding="utf-8") == "do not delete"

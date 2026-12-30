@@ -11,7 +11,7 @@ import { EditorView, basicSetup } from "codemirror";
 import { json } from "@codemirror/lang-json";
 import { oneDark } from "@codemirror/theme-one-dark";
 
-const props = defineProps<{ draft: any }>();
+const props = defineProps<{ draft: any; fragment?: boolean; variables?: boolean; readonly?: boolean }>();
 const emit = defineEmits<{ change: [draft: any]; dirty: [value: boolean] }>();
 
 const host = ref<HTMLDivElement | null>(null);
@@ -35,6 +35,7 @@ onMounted(() => {
     parent: host.value!,
     extensions: [
       basicSetup,
+      EditorView.editable.of(!props.readonly),
       json(),
       oneDark,
       EditorView.lineWrapping,
@@ -65,6 +66,22 @@ function lineOfError(message: string, text: string): number | null {
   return text.slice(0, Number(match[1])).split("\n").length;
 }
 
+// 只遍历编辑器会展开的结构，不限制变量、指令参数中的任意 JSON。
+function checkNode(node: any, path: string) {
+  if (!node || typeof node !== "object" || Array.isArray(node)) throw new Error(path + " 必须是对象");
+  for (const key of ["steps", "then", "else", "branches", "actions", "finish_actions"]) {
+    if (!(key in node)) continue;
+    const list = node[key];
+    if (!Array.isArray(list)) throw new Error(path + "." + key + " 必须是数组");
+    list.forEach((child, i) => {
+      const childPath = path + "." + key + "[" + i + "]";
+      if (key === "actions" || key === "finish_actions") {
+        if (!child || typeof child !== "object" || Array.isArray(child)) throw new Error(childPath + " 必须是对象");
+      } else checkNode(child, childPath);
+    });
+  }
+}
+
 function applyDoc() {
   if (!view) return;
   const text = view.state.doc.toString();
@@ -74,14 +91,18 @@ function applyDoc() {
       throw new Error("流程根节点必须是 JSON 对象");
     }
     // 结构兜底：steps 必须是数组、subflows 必须是对象，否则大纲/Inspector 会直接崩
-    if (!Array.isArray(parsed.steps)) throw new Error("流程的 steps 必须是数组");
-    if (parsed.subflows !== undefined
+    if (!props.fragment && !Array.isArray(parsed.steps)) throw new Error("流程的 steps 必须是数组");
+    if (!props.fragment && parsed.subflows !== undefined
       && (parsed.subflows === null || typeof parsed.subflows !== "object" || Array.isArray(parsed.subflows))) {
       throw new Error("流程的 subflows 必须是对象");
     }
+    if (!props.variables) checkNode(parsed, props.fragment ? "当前块" : "流程");
+    if (!props.fragment) {
+      for (const [name, sub] of Object.entries(parsed.subflows ?? {})) checkNode(sub, "subflows." + name);
+    }
     parseError.value = null;
     lastEmitted = parsed;
-    emit("change", parsed);
+    if (!props.readonly) emit("change", parsed);
     emit("dirty", false);
   } catch (error) {
     parseError.value = { message: (error as Error).message, line: lineOfError((error as Error).message, text) };
@@ -129,6 +150,8 @@ watch(() => props.draft, (next) => {
     <div v-if="parseError" class="json-flow-error">
       <template v-if="parseError.line">第 {{ parseError.line }} 行：</template>{{ parseError.message }}
     </div>
+    <div v-else-if="readonly" class="json-flow-hint">只读预览</div>
+    <div v-else-if="fragment" class="json-flow-hint">本块修改同步到草稿。Ctrl + F 块内查找，Ctrl + S 保存整个流程。</div>
     <div v-else class="json-flow-hint">JSON 合法，编辑实时生效；保存时仍由后端编译校验。</div>
   </div>
 </template>

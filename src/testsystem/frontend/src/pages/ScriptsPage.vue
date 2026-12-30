@@ -13,6 +13,7 @@ import FlowTimelineEditor from "../flow/FlowTimelineEditor.vue";
 import FinishActionsEditor from "../flow/FinishActionsEditor.vue";
 import StepListEditor from "../flow/StepListEditor.vue";
 import OutlineEditor from "../flow/OutlineEditor.vue";
+import FlowWorkbench from "../flow/FlowWorkbench.vue";
 import JsonFlowEditor from "../flow/JsonFlowEditor.vue";
 import AppModal from "../components/AppModal.vue";
 import DebugModal from "../components/DebugModal.vue";
@@ -44,7 +45,7 @@ const librarySummary = computed(() => {
   const enabled = data.scripts.filter((script) => script.enabled).length;
   return `共 ${total} 条流程 · ${enabled} 条启用`;
 });
-const mode = ref<"list" | "outline" | "timeline" | "json">("timeline");
+const mode = ref<"list" | "outline" | "timeline" | "json" | "blocks">("timeline");
 const validation = ref<{ valid: boolean; message?: string; errors?: string[]; warnings?: string[] } | null>(null);
 
 // 流程库视图记忆（sessionStorage，按标签页保存）：离开本页再回来恢复上次的分组展开、滚动位置、选中流程与筛选
@@ -227,8 +228,8 @@ watch(isV1, (v1) => {
 });
 
 /** 列表 / 大纲 / 流程图 / JSON 切换：从 JSON 切走时还有没解析回草稿的输入要先确认，避免静默丢掉。 */
-async function pickMode(next: "list" | "outline" | "timeline" | "json") {
-  if (mode.value === "json" && next !== "json" && jsonDirty.value) {
+async function pickMode(next: "list" | "outline" | "timeline" | "json" | "blocks") {
+  if (next !== mode.value && jsonDirty.value) {
     const ok = await confirmDialog({
       title: "JSON 还有未生效的修改",
       message: "JSON 里还有无法解析或尚未生效的内容，切换后会丢失。要继续吗？",
@@ -311,29 +312,44 @@ const groups = computed<ScriptGroup[]>(() => {  const byProduct = new Map<string
 });
 
 /** 搜索 + 状态筛选：匹配产品编号/名称时保留整组；否则按流程名/工站过滤组内流程。 */
+const stationFilter = ref("*");
+const libraryOrder = ref("recent");
+const pendingOnly = ref(false);
+const availableStations = computed(() => [...new Set(data.scripts.map(s => s.station_code || ""))].sort());
 const filteredGroups = computed<ScriptGroup[]>(() => {
-  const keyword = librarySearch.value.trim().toLowerCase();
-  const byStatus = (scripts: ScriptInfo[]) => scripts.filter((script) =>
-    statusFilter.value === "all" || (statusFilter.value === "enabled") === script.enabled);
-  if (!keyword) {
-    return groups.value
-      .map((group) => ({ ...group, scripts: byStatus(group.scripts) }))
-      .filter((group) => statusFilter.value === "all" || group.scripts.length);
-  }
-  return groups.value
-    .map((group) => {
-      const matched = group.code.toLowerCase().includes(keyword) || group.name.toLowerCase().includes(keyword);
-      const scripts = byStatus(matched ? group.scripts : group.scripts.filter((script) =>
-        script.name.toLowerCase().includes(keyword) || (script.station_code || "").toLowerCase().includes(keyword)));
-      return { ...group, scripts };
-    })
-    .filter((group) => group.scripts.length || (statusFilter.value === "all" && (group.code.toLowerCase().includes(keyword) || group.name.toLowerCase().includes(keyword))));
+  const words = librarySearch.value.trim().toLowerCase().split(/\s+/);
+  return groups.value.map(group => {
+    const scripts = group.scripts.filter(script => {
+      if (statusFilter.value !== "all" && (statusFilter.value === "enabled") !== script.enabled) return false;
+      if (stationFilter.value !== "*" && (script.station_code || "") !== stationFilter.value) return false;
+      if (pendingOnly.value && !script.has_draft && !(script.distribution && script.distribution.synced < script.distribution.total)) return false;
+      const text = [group.code, group.name, script.name, script.station_code, script.uid, "v" + script.version].join(" ").toLowerCase();
+      return words.every(w => text.includes(w));
+    });
+    if (libraryOrder.value === "name") scripts.sort((a,b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
+    if (libraryOrder.value === "size") scripts.sort((a,b) => (b.step_count || 0) - (a.step_count || 0));
+    if (libraryOrder.value === "recent") scripts.sort((a,b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
+    return { ...group, scripts };
+  }).filter(g => g.scripts.length || (!pendingOnly.value && stationFilter.value === "*" && statusFilter.value === "all"
+    && words.every(w => (g.code + " " + g.name).toLowerCase().includes(w))));
 });
+const matchesCount = computed(() => filteredGroups.value.reduce((sum,g) => sum + g.scripts.length, 0));
+function resetFilters() {
+  librarySearch.value = "";
+  stationFilter.value = "*";
+  statusFilter.value = "all";
+  pendingOnly.value = false;
+}
 
 /** 展开的组：可同时展开多个产品组方便对照；打开流程只补展开其所在组，不挤掉已展开的分组。 */
 const expandedGroups = ref<Set<string>>(new Set(initialLibraryView?.expanded ?? []));
 const scriptListEl = ref<HTMLElement | null>(null);
 
+watch([librarySearch, stationFilter, statusFilter, pendingOnly], () => {
+  if (librarySearch.value.trim() || stationFilter.value !== "*" || pendingOnly.value || statusFilter.value !== "all") {
+    expandedGroups.value = new Set(filteredGroups.value.map(g => g.code));
+  }
+});
 function isExpanded(group: ScriptGroup): boolean {
   return expandedGroups.value.has(group.code);
 }
@@ -398,7 +414,8 @@ watch(draftId, () => {
 /** 云端汇总是只读的：不能新建 / 保存 / 启停 / 删除，只能看 */
 const readonly = computed(() => hubMode.enabled && hubMode.cloud);
 
-watch([draftId, isDirty], ([id, dirty]) => {
+watch([draftId, isDirty, draftSavedAt], ([id, dirty, stamp]) => {
+  hubMode.draftSavedAt = stamp;
   hubMode.flowId = id;
   hubMode.flowDirty = dirty;
 }, { flush: "sync" });
@@ -411,8 +428,12 @@ watch(() => hubMode.flowReload, () => {
 
 /** ``force``：外层（发布 / 放弃草稿后）要求重新取当前流程，哪怕编辑器里打开的就是它。
  *  ``skipConfirm``：调用方已经确认过要丢弃当前修改（比如“别人刚保存过，重新打开”）。 */
+let openSequence = 0;
 async function openScript(scriptId: number, force = false, skipConfirm = false) {
   closeFloatingMenus();
+  const seq = ++openSequence;
+  const previousKey = draftKey.value;
+  const previousRevision = draftRevision.value;
   if (scriptId === draftId.value && !force) return;
   if (saving.value) { toast("正在保存流程，请等保存完成后再切换", "error"); return; }
   if (!skipConfirm && !(await confirmDiscard())) return;
@@ -426,6 +447,7 @@ async function openScript(scriptId: number, force = false, skipConfirm = false) 
     toast((error as Error).message, "error");
     return;
   }
+  if (seq !== openSequence || previousKey !== draftKey.value || previousRevision !== draftRevision.value) return;
   draftId.value = full.id;
   draftVersion.value = full.version;
   draftSavedAt.value = full.draft?.saved_at ?? "";
@@ -601,7 +623,11 @@ async function confirmMoveScript() {
   try {
     const result = await api<{ message: string }>(`/api/scripts/${target.id}/move`, {
       method: "POST",
-      body: { product_model: product, station_code: station },
+      body: {
+        product_model: product, station_code: station,
+        expected_version: target.version,
+        expected_draft_at: hubMode.enabled ? target.draft_saved_at ?? target.draft?.saved_at ?? "" : undefined,
+      },
     });
     moveOpen.value = false;
     toast(result.message, "success");
@@ -751,7 +777,7 @@ watchEffect(() => {
 function toggleAllRetryAsk(event: Event) {
   if (!draft.value || readonly.value) return;
   const input = event.target as HTMLInputElement;
-  if (mode.value === "json" && jsonDirty.value) {
+  if (jsonDirty.value) {
     input.checked = allRetryAsk.value;
     toast("JSON 里还有无法解析的内容，请先修正或切回流程图编辑再全局勾选", "error");
     return;
@@ -804,7 +830,7 @@ const finishReadonlyText = computed(() => ({
 
 function onFinishModeChange(event: Event) {
   if (!draft.value || readonly.value) return;
-  if (mode.value === "json" && jsonDirty.value) {
+  if (jsonDirty.value) {
     toast("JSON 里还有无法解析的内容，请先修正或切回流程图编辑再切换运行收尾", "error");
     return;
   }
@@ -927,7 +953,8 @@ async function saveScript() {
       body: {
         definition: JSON.parse(submitted),
         // 主服务端上带着打开时的草稿保存时间：别人在这期间存过同一份草稿时服务端拒绝，不悄悄盖掉对方的修改
-        expected_draft_at: hubMode.enabled && draftSavedAt.value ? draftSavedAt.value : undefined,
+        expected_version: targetId ? draftVersion.value ?? undefined : undefined,
+        expected_draft_at: hubMode.enabled && targetId ? draftSavedAt.value : undefined,
       },
     });
     if (draftId.value !== targetId) {
@@ -967,19 +994,18 @@ async function saveScript() {
 
 /**
  * 保存被拒（草稿被别人保存过）：确认要不要重新打开、载入对方的草稿。
- * 留在编辑器时清掉记着的草稿时间：下次保存以这次的为准，覆盖对方的草稿。
+ * 留在编辑器时保留并发校验标记，禁止下次保存时静默覆盖。
  */
 async function confirmDraftTakenOver(): Promise<boolean> {
   const reopen = await confirmDialog({
     title: "草稿刚被别人保存过",
     message: "这份流程的草稿在你打开之后被别人保存过，对方的修改已经在服务端上。\n\n"
       + "「重新打开」会丢掉你当前未保存的修改，载入对方保存的草稿；\n"
-      + "「继续编辑」留在本页，下次保存会以你的修改为准（覆盖对方的草稿）。",
+      + "「继续编辑」留在本页，请先导出本地修改，再重新打开对照合并。",
     confirmLabel: "重新打开",
     cancelLabel: "继续编辑",
     danger: true,
   });
-  if (!reopen) draftSavedAt.value = "";
   return reopen;
 }
 
@@ -1225,7 +1251,7 @@ onUnmounted(() => {
 // 不能用 inert：它连滚轮一起禁掉，长流程就看不完了。这里只拦“会改内容”的操作，展开 / 收起 / 选中 / 搜索 / 滚轮照常。
 
 /** 只读时也要能用的按钮和输入框：展开卡片 / 切换子任务 / 节点定位搜索 / 流程库搜索筛选 */
-const READONLY_USABLE = ".flw-h, .flw-caret, .flw-search, .flw-flow-select, .flw-head, .library-search, .library-filter, .library-tools .btn-ghost, .script-group-summary, .script-list-item, .script-more-btn, .step-caret, .step-link, .outline-toggle, .outline-toolbar .outline-link:not(.danger), .outline-help .outline-icon-btn, .outline-subflows select, .outline-search-wrap, .outline-search-menu, .outline-mode-seg button, .outline-summary-card .outline-link, .outline-detail-close, .action-copy-cross, .action-clip-copy-btn, .node-copy-cross";
+const READONLY_USABLE = ".workbench aside, .library-extra, .flw-h, .flw-caret, .flw-search, .flw-flow-select, .flw-head, .library-search, .library-filter, .library-tools .btn-ghost, .script-group-summary, .script-list-item, .script-more-btn, .step-caret, .step-link, .outline-toggle, .outline-toolbar .outline-link:not(.danger), .outline-help .outline-icon-btn, .outline-subflows select, .outline-search-wrap, .outline-search-menu, .outline-mode-seg button, .outline-summary-card .outline-link, .outline-detail-close, .action-copy-cross, .action-clip-copy-btn, .node-copy-cross";
 /** 只读可用的区域里照样要拦的：上移 / 下移 / 复制 / 删除 / 插入 / 添加分支 / 子任务增删 */
 const READONLY_MUTATING = ".flw-ops, .flw-add, .flw-lane-add, .flw-branch-add, .flw-pal, .flw-toolbar .flw-tool, .flw-empty-main button, .script-item-menu";
 /** 会改内容的控件 */
@@ -1448,6 +1474,7 @@ function onSaveShortcut(event: KeyboardEvent) {
               <button :class="{ active: mode === 'list' }" title="步骤列表：v1 逐条编辑测试项；v2 列出顶层节点，控制节点请到大纲或流程图编辑" @click="pickMode('list')">列表</button>
               <button :class="{ active: mode === 'outline' }" title="大纲：一行一个节点，控制流（条件/并行/循环/子任务）结构一目了然" @click="pickMode('outline')">大纲</button>
               <button :class="{ active: mode === 'timeline' }" title="流程时间线：垂直流程图，点击卡片就地编辑，分支泳道常显" @click="pickMode('timeline')">流程图</button>
+              <button :class="{ active: mode === 'blocks' }" title="检索深层节点、编辑局部 JSON 和批量替换" @click="pickMode('blocks')">分块编辑</button>
               <button :class="{ active: mode === 'json' }" title="JSON：直接编辑定义，适合批量调整与粘贴" @click="pickMode('json')">JSON</button>
             </div>
           </div>
@@ -1517,7 +1544,19 @@ function onSaveShortcut(event: KeyboardEvent) {
               </button>
             </div>
             <div class="library-search">
-              <input v-model="librarySearch" class="input" placeholder="搜索流程 / 工站 / 产品…" spellcheck="false" aria-label="搜索流程">
+              <input v-model="librarySearch" class="input" placeholder="产品、工站、名称、UID 或版本…" spellcheck="false" aria-label="搜索流程">
+              <div class="library-extra">
+                <select v-model="stationFilter" aria-label="按工站筛选">
+                  <option value="*">全部工站</option>
+                  <option v-for="code in availableStations" :key="code" :value="code">{{ code || "不限工站" }}</option>
+                </select>
+                <select v-model="libraryOrder" aria-label="流程排序">
+                  <option value="recent">最近修改</option><option value="name">名称排序</option><option value="size">步骤最多</option>
+                </select>
+                <label v-if="hubMode.enabled"><input type="checkbox" v-model="pendingOnly" /> 待处理</label>
+                <span>{{ matchesCount }} 条</span>
+                <button type="button" @click="resetFilters">重置筛选</button>
+              </div>
               <div class="library-filter" role="group" aria-label="流程状态筛选">
                 <button
                   v-for="option in [['all', '全部'], ['enabled', '启用'], ['disabled', '停用']] as const"
@@ -1591,7 +1630,7 @@ function onSaveShortcut(event: KeyboardEvent) {
                   <div v-if="!group.scripts.length" class="script-group-empty">该产品暂无流程</div>
                 </div>
               </div>
-              <div v-if="!filteredGroups.length" class="empty-row">暂无流程，请新建</div>
+              <div v-if="!filteredGroups.length" class="empty-row">没有匹配的流程，可重置筛选或新建</div>
             </div>
           </aside>
 
@@ -1600,7 +1639,8 @@ function onSaveShortcut(event: KeyboardEvent) {
             <StepListEditor v-if="mode === 'list'" :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" @open-outline="pickMode('outline')" />
             <OutlineEditor v-else-if="mode === 'outline'" :draft="draft" :flow-key="draftKey" @change="(next) => (draft = next)" />
             <FlowTimelineEditor v-else-if="mode === 'timeline'" ref="timelineRef" :draft="draft" :flow-key="draftKey" :simple="simpleMode" @change="(next) => (draft = next)" />
-            <JsonFlowEditor v-else :key="draftId ?? 'new'" :draft="draft" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
+            <FlowWorkbench v-else-if="mode === 'blocks'" :key="draftKey" :draft="draft" :readonly="readonly" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
+            <JsonFlowEditor v-else :key="draftKey" :readonly="readonly" :draft="draft" @change="(next) => (draft = next)" @dirty="(value) => (jsonDirty = value)" />
           </div>
         </div>
       </template>
@@ -1678,6 +1718,11 @@ function onSaveShortcut(event: KeyboardEvent) {
 </template>
 
 <style scoped>
+.library-extra { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:12px; color:var(--text-2); }
+.library-extra select { flex:1 1 42%; min-width:0; padding:5px; border-radius:6px; background:var(--surface); color:inherit; border:1px solid var(--border); }
+.library-extra button { margin-left:auto; padding:2px; background:none; border:0; cursor:pointer; color:var(--primary,#2563eb); }
+.library-extra label { display:flex; align-items:center; gap:4px; }
+
 /* 页头右侧概况 */
 .library-summary { color: var(--text-3); font-size: 12px; max-width: 100%; overflow-wrap: anywhere; }
 

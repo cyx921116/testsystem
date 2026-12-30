@@ -42,6 +42,11 @@ const error = ref("");
 const updatedAt = ref(0);
 const auto = ref(true);
 const isAdmin = computed(() => session.user?.role === "admin");
+const hasFilters = computed(() => Object.values(filters).some(Boolean));
+const clearing = ref(false);
+const trashRevision = ref("");
+const canEmpty = computed(() => isAdmin.value && !hubConsole.cloud && view.value === "trash"
+  && total.value > 0 && !!trashRevision.value && !hasFilters.value && !loading.value && !error.value && !clearing.value);
 const canRepair = computed(() => !hubConsole.cloud && hasFeature("reports"));
 const showSite = computed(() => hubConsole.cloud && !hubConsole.site);
 const pages = computed(() => Math.max(1, Math.ceil(total.value / LIMIT)));
@@ -51,25 +56,40 @@ const tally = computed(() => ({
   fail: items.value.filter((item) => item.status === "FAIL").length,
 }));
 
+let sequence = 0;
 async function load(silent = false) {
+  const ticket = ++sequence;
   if (!silent) loading.value = true;
   try {
-    const result = await api<{ total: number; items: HubReport[] }>(`/api/reports${buildQuery({
+    const result = await api<{ total: number; items: HubReport[]; trash_revision?: string }>(`/api/reports${buildQuery({
+      include_revision: view.value === "trash" && !hubConsole.cloud && !hasFilters.value ? "true" : "",
       ...filters, deleted: view.value === "trash" ? "true" : "", site: siteParam(), limit: LIMIT, offset: page.value * LIMIT,
     })}`);
+    if (ticket !== sequence) return;
+    if (!result.items.length && page.value > 0) {
+      page.value = Math.max(0, Math.ceil(result.total / LIMIT) - 1);
+      return;
+    }
     items.value = result.items;
+    trashRevision.value = result.trash_revision || "";
     total.value = result.total;
     error.value = "";
     updatedAt.value = Date.now();
   } catch (failure) {
+    if (ticket !== sequence) return;
     error.value = (failure as Error).message;
   } finally {
-    loading.value = false;
+    if (ticket === sequence) loading.value = false;
   }
 }
 
 let debounce = 0;
 function schedule() {
+  // 防抖窗口内也要拒绝上个站点/视图/筛选条件的响应。
+  sequence++;
+  loading.value = true;
+  items.value = [];
+  total.value = 0;
   window.clearTimeout(debounce);
   debounce = window.setTimeout(() => { void load(); }, 200);
 }
@@ -91,6 +111,8 @@ watch(auto, (enabled) => {
 }, { immediate: true });
 document.addEventListener("visibilitychange", onResume);
 onBeforeUnmount(() => {
+  sequence++;
+  window.clearTimeout(debounce);
   window.clearInterval(timer);
   document.removeEventListener("visibilitychange", onResume);
 });
@@ -112,19 +134,26 @@ function repair(item: HubReport) {
 }
 
 async function emptyTrash() {
+  if (!canEmpty.value) return;
+  const count = total.value;
+  const revision = trashRevision.value;
   const ok = await confirmDialog({
     title: "清空回收站",
-    message: `确定彻底删除回收站里的 ${total.value} 份报告吗？\n连同报告文件一起删除，不可恢复。`,
+    message: `确定彻底删除回收站里的全部 ${count} 份报告吗？\n连同报告文件一起删除，不可恢复。`,
     confirmLabel: "全部彻底删除",
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || !canEmpty.value) return;
+  clearing.value = true;
   try {
-    const result = await api<{ message: string }>(`/api/reports/empty-trash${buildQuery({ site: siteParam() })}`, { method: "POST" });
+    const url = `/api/reports/empty-trash?expected_count=${count}&expected_revision=${revision}`;
+    const result = await api<{ message: string }>(url, { method: "POST" });
     toast(result.message, "success");
-    await load();
   } catch (failure) {
     toast((failure as Error).message, "error");
+  } finally {
+    clearing.value = false;
+    await load();
   }
 }
 
@@ -146,7 +175,9 @@ const siteName = (code: string) => (code ? hubConsole.sites.find((item) => item.
         <button class="btn btn-secondary btn-small" type="button" :class="{ active: auto }" :title="auto ? '暂停自动刷新' : '开启自动刷新（每 10 秒）'" @click="auto = !auto">
           <Icon :name="auto ? 'pause' : 'play'" />{{ auto ? "自动刷新中" : "已暂停" }}
         </button>
-        <button v-if="isAdmin && view === 'trash' && total" class="btn btn-danger-ghost btn-small" type="button" @click="emptyTrash"><Icon name="trash" />清空回收站</button>
+        <button v-if="isAdmin && !hubConsole.cloud && view === 'trash'" class="btn btn-danger-ghost btn-small"
+          type="button" :disabled="!canEmpty" :title="hasFilters ? '清除筛选条件后才能清空整个回收站' : undefined"
+          @click="emptyTrash"><Icon name="trash" />清空回收站</button>
       </div>
     </div>
 
@@ -175,7 +206,10 @@ const siteName = (code: string) => (code ? hubConsole.sites.find((item) => item.
                 <td class="mono">{{ item.sn }}</td>
                 <td v-if="showSite">{{ siteName(item.site) }}</td>
                 <td>{{ item.product_model || "—" }}</td>
-                <td>{{ item.station_code || item.station }}</td>
+                <td>
+                  <span class="cell-main">{{ item.station_code || item.station }}</span>
+                  <span v-if="item.device_id" class="cell-sub mono" :title="item.device_id">终端 {{ item.device_id.slice(-8) }}</span>
+                </td>
                 <td><span class="cell-main">{{ item.script_name || "—" }}</span><span v-if="item.script_version" class="cell-sub">v{{ item.script_version }}</span></td>
                 <td><span class="badge" :class="item.status === 'PASS' ? 'badge-pass' : 'badge-fail'">{{ item.status === "PASS" ? "通过" : "失败" }}</span></td>
                 <td class="num">{{ fmtMs(item.duration_ms) }}</td>
@@ -197,7 +231,7 @@ const siteName = (code: string) => (code ? hubConsole.sites.find((item) => item.
           </div>
         </div>
         <div v-else class="panel-state state-empty">
-          <b>{{ view === "trash" ? "回收站是空的" : "没有符合条件的报告" }}</b>
+          <b>{{ view === "trash" && !hasFilters ? "回收站是空的" : "没有符合条件的报告" }}</b>
           <span>{{ view === "trash" ? "删除的报告会先放在这里，可以恢复" : "换个筛选条件，或等终端完成测试后上传" }}</span>
         </div>
       </Panel>

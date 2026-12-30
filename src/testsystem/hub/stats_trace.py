@@ -41,17 +41,17 @@ def trace_sn(db: Any, sn: str, *, site: str = "") -> dict[str, Any] | None:
         (sn, LIST_LIMIT),
     )]
     scans = [dict(row) for row in db.all(
-        "SELECT station_code, flow_uid, script_name, username, can_start, reason, created_at FROM scan_events "
+        "SELECT station_code, device_key, flow_uid, script_name, username, can_start, reason, created_at FROM scan_events "
         "WHERE sn = ? ORDER BY created_at DESC, local_id DESC LIMIT ?",
         (sn, LIST_LIMIT),
     )]
     flash_records = [dict(row) for row in db.all(
-        "SELECT station_code, firmware_name, firmware_version, firmware_sha256, backend, operator, ok, message, duration_ms, "
+        "SELECT station_code, device_key, firmware_name, firmware_version, firmware_sha256, backend, operator, ok, message, duration_ms, "
         "finished_at FROM flash_records WHERE sn = ? ORDER BY finished_at DESC, local_id DESC LIMIT ?",
         (sn, LIST_LIMIT),
     )]
     flash_jobs = [dict(row) for row in db.all(
-        "SELECT station_code, local_id, firmware_name, firmware_version, backend, operator, status, message, duration_ms, "
+        "SELECT station_code, device_key, local_id, firmware_name, firmware_version, backend, operator, status, message, duration_ms, "
         "created_at, started_at, finished_at FROM flash_jobs WHERE sn = ? "
         "ORDER BY created_at DESC, local_id DESC LIMIT ?",
         (sn, LIST_LIMIT),
@@ -73,7 +73,7 @@ def trace_sn(db: Any, sn: str, *, site: str = "") -> dict[str, Any] | None:
         (sn,),
     )]
     recent_cycles = [dict(row) for row in db.all(
-        "SELECT station_code, job_id, channel_no, cycle_no, status, started_at, duration_ms, message, values_json "
+        "SELECT station_code, device_key, job_id, channel_no, cycle_no, status, started_at, duration_ms, message, values_json "
         "FROM aging_cycles WHERE sn = ? ORDER BY started_at DESC, cycle_no DESC LIMIT ?",
         (sn, RECENT_LIMIT),
     )]

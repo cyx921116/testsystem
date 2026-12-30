@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { askChangeNote } from "../../lib/changeNote";
 /**
  * 固件仓库：上传固件并释放到全部终端（上传即下发，各终端几秒内下载并校验 SHA-256），
  * 查看版本历史、大小、校验和与被哪些流程引用，校验文件完整性，删除版本或整个固件。
@@ -131,16 +132,18 @@ function reset() {
 }
 
 /** 带进度条的上传：请求体是固件原始字节，元信息走查询参数（与终端的上传接口同形） */
-function uploadFirmware(
+async function uploadFirmware(
   file: File, meta: typeof form, onProgress: (percent: number) => void,
 ): Promise<{ message: string }> {
   const query = new URLSearchParams({
     name: file.name, version: meta.version.trim(), product_model: meta.product_model, component: meta.component, description: meta.description.trim(),
     set_active: meta.set_active ? "true" : "false",
   });
+  const note = await askChangeNote("上传固件", file.name + " · " + query.get("version"));
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open("POST", `/api/firmware/upload?${query.toString()}`);
+    request.setRequestHeader("X-Change-Note", note);
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
     };
@@ -208,7 +211,7 @@ async function verify(item: HubFirmware) {
 /** 把一个历史版本设回当前版本（回滚）：进变更日志，各终端随之把这一版重新下载为当前版本。 */
 async function activate(item: HubFirmware) {
   try {
-    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.id)}/activate`, { method: "POST" });
+    const result = await api<{ message: string }>(`/api/firmware/${encodeURIComponent(item.id)}/activate`, { method: "POST", changeTarget: item.name + " · " + item.version });
     toast(result.message, "success");
     await load();
   } catch (failure) {

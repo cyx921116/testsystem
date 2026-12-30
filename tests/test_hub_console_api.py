@@ -58,13 +58,13 @@ def definition(name: str = "整机测试", product: str = "PROD-1", station: str
 
 
 def create_flow(client: TestClient, document: dict) -> dict:
-    response = client.post("/api/scripts", json={"definition": document})
+    response = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": document})
     assert response.status_code == 201, response.text
     return response.json()
 
 
 def publish(client: TestClient, flow_id: int):
-    return client.post(f"/api/scripts/{flow_id}/publish")
+    return client.post(f"/api/scripts/{flow_id}/publish", headers={"X-Change-Note": "Regression: test_hub_console_api"})
 
 
 def feed(client: TestClient, headers: dict, since: int = 0) -> dict:
@@ -75,7 +75,7 @@ def feed(client: TestClient, headers: dict, since: int = 0) -> dict:
 
 
 def upload_firmware(client: TestClient, name: str = "main.bin", version: str = "1.0.0", content: bytes = FIRMWARE_BYTES):
-    return client.post("/api/firmware/upload", params={"name": name, "version": version}, content=content)
+    return client.post("/api/firmware/upload", headers={"X-Change-Note": "Regression: test_hub_console_api"}, params={"name": name, "version": version}, content=content)
 
 
 def login_as(app: Any, username: str, password: str) -> TestClient:
@@ -165,7 +165,7 @@ def test_flow_draft_publish_and_distribution(hub):
     """新建只是草稿（终端看不到）；发布才进变更日志；下发进度按终端拉到的主数据版本算。"""
     client, db = hub.client, hub.db
 
-    created = client.post("/api/scripts", json={"definition": definition()})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition()})
     assert created.status_code == 201, created.text
     flow = created.json()
     assert (flow["published"], flow["version"], flow["enabled"], flow["sync_state"], flow["has_draft"]) == (
@@ -178,7 +178,7 @@ def test_flow_draft_publish_and_distribution(hub):
     assert feed(client, hub.headers, since)["changes"] == [], "没发布的流程不下发"
 
     # 保存草稿：改名。还没发布过，所以列表里显示的就是草稿的名称
-    saved = client.put(f"/api/scripts/{flow['id']}", json={"definition": definition("整机测试 V2")})
+    saved = client.put(f"/api/scripts/{flow['id']}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition("整机测试 V2")})
     assert saved.status_code == 200, saved.text
     assert (saved.json()["name"], saved.json()["draft"]["saved_by"], saved.json()["published"]) == ("整机测试 V2", "admin", False)
     listing = client.get("/api/scripts").json()
@@ -213,7 +213,7 @@ def test_flow_draft_publish_and_distribution(hub):
 
     # 没有草稿时没有可发布的；放弃草稿后同理
     assert publish(client, flow["id"]).status_code == 409
-    client.put(f"/api/scripts/{flow['id']}", json={"definition": definition("又一版")})
+    client.put(f"/api/scripts/{flow['id']}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition("又一版")})
     assert client.get(f"/api/scripts/{flow['id']}").json()["has_draft"] is True
     discarded = client.post(f"/api/scripts/{flow['id']}/draft/discard")
     assert discarded.status_code == 200 and discarded.json()["flow"]["has_draft"] is False
@@ -224,8 +224,8 @@ def test_publish_validates_and_reports_errors(hub):
     """草稿允许不完整；发布前完整校验：产品 / 工站要在主数据里，烧录步骤引用的固件要先释放。"""
     client = hub.client
 
-    assert client.post("/api/scripts", json={"definition": {"steps": []}}).status_code == 422
-    assert client.post("/api/scripts", json={"definition": definition(station="bad station")}).status_code == 422
+    assert client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": {"steps": []}}).status_code == 422
+    assert client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition(station="bad station")}).status_code == 422
     unknown = create_flow(client, definition(product="NOPE"))
     refused = publish(client, unknown["id"])
     assert refused.status_code == 422
@@ -261,7 +261,7 @@ def test_publish_bumps_version_and_refuses_stale_draft(hub):
     # 改一处内容再发布 → v2
     edited = definition("整机测试")
     edited["steps"][0]["name"] += "（改）"
-    client.put(f"/api/scripts/{flow_id}", json={"definition": edited})
+    client.put(f"/api/scripts/{flow_id}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": edited})
     second = publish(client, flow_id).json()
     assert (second["flow"]["version"], second["changed"], second["flow"]["draft_outdated"]) == (2, True, False)
     assert client.get(f"/api/scripts/{flow_id}/distribution").json()["synced"] == 0, "新版本终端还没拉"
@@ -271,7 +271,7 @@ def test_publish_bumps_version_and_refuses_stale_draft(hub):
     draft_base = row["revision"]
     further = definition("整机测试")
     further["steps"][0]["name"] += "（改）（再改）"
-    saved = client.put(f"/api/scripts/{flow_id}", json={"definition": further}).json()
+    saved = client.put(f"/api/scripts/{flow_id}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": further}).json()
     assert saved["draft"]["base_revision"] == draft_base and saved["draft_outdated"] is False
     pushed = client.post("/api/v1/master/push", headers=hub.headers, json={
         "entity": "flow", "key": row["uid"], "base_revision": row["revision"],
@@ -294,24 +294,24 @@ def test_publish_bumps_version_and_refuses_stale_draft(hub):
     assert (published_now["name"], published_now["steps"][0]["name"]) == ("整机测试", definition()["steps"][0]["name"])
 
     # 确认要覆盖：带 rebase 重新保存，再发布 → v4
-    rebased = client.put(f"/api/scripts/{flow_id}", json={"definition": further, "rebase": True}).json()
+    rebased = client.put(f"/api/scripts/{flow_id}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": further, "rebase": True}).json()
     assert rebased["draft"]["base_revision"] == db.one("SELECT revision FROM flows WHERE id = ?", (flow_id,))["revision"]
     assert rebased["draft_outdated"] is False
     final = publish(client, flow_id).json()
     assert (final["flow"]["version"], final["changed"]) == (4, True)
 
     # 多人同时改一份草稿：拿着旧的保存时间来保存的被拒
-    first = client.put(f"/api/scripts/{flow_id}", json={"definition": definition("同事甲的改动")}).json()["draft"]
-    late = client.put(f"/api/scripts/{flow_id}", json={
+    first = client.put(f"/api/scripts/{flow_id}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition("同事甲的改动")}).json()["draft"]
+    late = client.put(f"/api/scripts/{flow_id}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={
         "definition": definition("同事乙的改动"), "expected_draft_at": "2000-01-01T00:00:00.000Z"})
     assert late.status_code == 409 and late.json()["detail"]["draft"]["definition"]["name"] == "同事甲的改动"
-    fresh = client.put(f"/api/scripts/{flow_id}", json={
+    fresh = client.put(f"/api/scripts/{flow_id}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={
         "definition": definition("同事乙的改动"), "expected_draft_at": first["saved_at"]})
     assert fresh.status_code == 200
 
     # 草稿与正式版本逐字相同：发布不产生新版本，只清掉草稿
     current = client.get(f"/api/scripts/{flow_id}", params={"view": "published"}).json()["definition"]
-    client.put(f"/api/scripts/{flow_id}", json={"definition": current})
+    client.put(f"/api/scripts/{flow_id}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": current})
     same = publish(client, flow_id).json()
     assert (same["changed"], same["flow"]["version"], same["flow"]["has_draft"]) == (False, 4, False)
     assert db.one("SELECT COUNT(*) AS count FROM flow_versions WHERE uid = ?", (row["uid"],))["count"] == 4
@@ -360,7 +360,7 @@ def test_flow_enable_disable_and_delete(hub):
     # 终端推送的删除同样把控制台上的草稿带走，不留孤儿草稿
     other = create_flow(client, definition())
     publish(client, other["id"])
-    client.put(f"/api/scripts/{other['id']}", json={"definition": definition("改了一半")})
+    client.put(f"/api/scripts/{other['id']}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition("改了一半")})
     row = db.one("SELECT * FROM flows WHERE id = ?", (other["id"],))
     pushed = client.post("/api/v1/master/push", headers=hub.headers, json={
         "entity": "flow", "key": row["uid"], "op": "delete", "base_revision": row["revision"], "payload": {},
@@ -386,7 +386,7 @@ def test_write_permissions_by_feature_and_audit_trail(hub):
     assert operator.get("/api/auth/me").json()["user"]["features"] == []
 
     # 工程师：能编排流程、释放固件、登记维修
-    assert engineer.post("/api/scripts", json={"definition": definition()}).status_code == 201
+    assert engineer.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition()}).status_code == 201
     assert upload_firmware(engineer).status_code == 201
     assert engineer.post("/api/repairs", json={"sn": "SN-1"}).status_code == 201
     # 但终端、账号、站点、上报配置、回收站这些管理类操作不行
@@ -401,7 +401,7 @@ def test_write_permissions_by_feature_and_audit_trail(hub):
     # 操作工：只读；改自己的密码可以
     assert operator.get("/api/scripts").status_code == 200 and operator.get("/api/repairs").status_code == 200
     assert operator.get("/api/hub/live").status_code == 200 and operator.get("/api/hub/audit").status_code == 200
-    assert operator.post("/api/scripts", json={"definition": definition()}).status_code == 403
+    assert operator.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition()}).status_code == 403
     assert upload_firmware(operator).status_code == 403
     assert operator.post("/api/repairs", json={"sn": "SN-2"}).status_code == 403
     assert operator.put("/api/mes/products/PROD-1", json={"enabled": False}).status_code == 403
@@ -423,7 +423,7 @@ def test_write_permissions_by_feature_and_audit_trail(hub):
     assert {row["target"] for row in denied if row["username"] == "op1"} >= {"DELETE /api/scripts/{script_id}",
                                                                             "POST /api/firmware/upload"}
     # 没成功的写操作也记，且标成失败
-    failed = engineer.post("/api/scripts", json={"definition": {"steps": []}})
+    failed = engineer.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": {"steps": []}})
     assert failed.status_code == 422
     entry = admin.get("/api/hub/audit", params={"username": "eng1", "action": "新建流程"}).json()["items"][0]
     assert entry["success"] is False and entry["ip"], "记录里带来源地址"
@@ -464,7 +464,7 @@ def test_firmware_upload_verify_and_delete(hub):
     sha = hashlib.sha256(FIRMWARE_BYTES).hexdigest()
 
     meta = {"product_model": "PROD-1", "component": "主控"}
-    uploaded = client.post("/api/firmware/upload", params={
+    uploaded = client.post("/api/firmware/upload", headers={"X-Change-Note": "Regression: test_hub_console_api"}, params={
         "name": "C:\\firmware\\main.bin", "version": "1.0.0", **meta,
     }, content=FIRMWARE_BYTES)
     assert uploaded.status_code == 201, uploaded.text
@@ -476,7 +476,7 @@ def test_firmware_upload_verify_and_delete(hub):
     assert [(row["name"], row["file_ok"], row["used_by"]) for row in listing] == [("main.bin", True, [])]
 
     # 同样的内容与元信息再传一次：幂等，不产生新版本
-    repeated = client.post("/api/firmware/upload", params={"name": "main.bin", "version": "1.0.0", **meta},
+    repeated = client.post("/api/firmware/upload", headers={"X-Change-Note": "Regression: test_hub_console_api"}, params={"name": "main.bin", "version": "1.0.0", **meta},
                            content=FIRMWARE_BYTES).json()
     assert repeated["revision"] == uploaded.json()["revision"]
 
@@ -674,6 +674,7 @@ def test_reports_trash_and_cloud_forwarding(hub):
     trashed = client.delete("/api/reports/RPT-A")
     assert trashed.status_code == 200 and trashed.json()["report"]["deleted_by"] == "admin"
     assert client.delete("/api/reports/RPT-A").status_code == 409
+    revision = client.get("/api/reports?deleted=true&include_revision=true").json()["trash_revision"]
     assert client.get("/api/reports").json()["total"] == 2
     assert [row["report_no"] for row in client.get("/api/reports", params={"deleted": "true"}).json()["items"]] == ["RPT-A"]
     # 回收站里的报告工程师看不到
@@ -697,6 +698,9 @@ def test_reports_trash_and_cloud_forwarding(hub):
     enabled = client.put("/api/hub/uplink/config", json={"enabled": True, "url": "http://127.0.0.1:9/cloud", "token": "tok"})
     assert enabled.status_code == 200, enabled.text
     client.delete("/api/reports/RPT-C")
+    assert client.post("/api/reports/empty-trash", params={
+        "expected_count": 1, "expected_revision": revision,
+    }).status_code == 409
     queued = db.all("SELECT kind, entity_key, payload_json, depends_on FROM sync_outbox WHERE kind = 'report.state' "
                     "ORDER BY id")
     assert [(row["entity_key"], row["depends_on"]) for row in queued] == [("RPT-C:delete", "run_RPT-C")]
@@ -708,6 +712,8 @@ def test_reports_trash_and_cloud_forwarding(hub):
     assert db.one("SELECT report_no FROM reports WHERE report_no = 'RPT-A'", ()) is None
     assert not storage.exists(storage.relative_path("RPT-A"))
     client.delete("/api/reports/RPT-B")
+    assert client.post("/api/reports/empty-trash?expected_count=2").status_code == 409
+    assert storage.exists(storage.relative_path("RPT-B"))
     emptied = client.post("/api/reports/empty-trash")
     assert emptied.json()["count"] == 1
     # 剩下的是恢复回来的 RPT-C
@@ -956,7 +962,7 @@ def test_discard_unpublished_draft_removes_shell_and_published_keeps_version(hub
     assert publish(client, pub["id"]).status_code == 200
     current_version = client.get(f"/api/scripts/{pub['id']}").json()["version"]
     modified = definition(name="已发布流程-草稿改动")
-    assert client.put(f"/api/scripts/{pub['id']}", json={"definition": modified}).status_code == 200
+    assert client.put(f"/api/scripts/{pub['id']}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": modified}).status_code == 200
     resp = client.post(f"/api/scripts/{pub['id']}/draft/discard")
     assert resp.status_code == 200 and resp.json()["flow"]["version"] == current_version
     assert client.get(f"/api/scripts/{pub['id']}").status_code == 200
@@ -968,8 +974,36 @@ def test_hub_draft_save_allows_incomplete_but_publish_validates(hub) -> None:
     flow = create_flow(hub.client, definition(name="草稿先存"))
     bad = definition(name="草稿先存-半成品")
     bad["steps"][0]["actions"].append({"type": "not_a_real_action"})
-    saved = hub.client.put(f"/api/scripts/{flow['id']}", json={"definition": bad})
+    saved = hub.client.put(f"/api/scripts/{flow['id']}", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": bad})
     assert saved.status_code == 200, saved.text
     assert hub.client.get(f"/api/scripts/{flow['id']}").json()["has_draft"] is True
     rejected = publish(hub.client, flow["id"])
     assert rejected.status_code == 422
+
+
+def test_firmware_in_use_cleanup_is_deferred_after_delete(hub, monkeypatch):
+    from pathlib import Path
+
+    upload = hub.client.post("/api/firmware/upload", headers={"X-Change-Note": "Regression: test_hub_console_api"}, params={
+        "name": "busy.bin", "version": "1", "product_model": "PROD-1", "component": "controller",
+    }, content=FIRMWARE_BYTES)
+    assert upload.status_code == 201
+    store = hub.ctx.firmware
+    sha = upload.json()["firmware"]["sha256"]
+    path = store.path_for(sha)
+    original = Path.unlink
+
+    def in_use(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("download in progress")
+        return original(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", in_use)
+        response = hub.client.delete("/api/firmware/busy.bin")
+        assert response.status_code == 200
+        assert response.json()["revision"] > upload.json()["revision"]
+        assert path.exists()
+        assert hub.client.get("/api/firmware").json() == []
+    assert store.sweep(set(), min_age_s=0) == 1
+    assert not path.exists()

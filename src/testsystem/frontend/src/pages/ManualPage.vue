@@ -943,7 +943,7 @@ onUnmounted(() => {
                 <div class="mk-ajog-head"><strong>A 轴旋转点动</strong><span>步距 {{ jogStep }}° · 单位：度</span></div>
                 <div class="mk-ajog">
                   <button type="button" :class="{ hold: jogBusy === 'A-' }" :disabled="!connected" aria-label="A 轴负向旋转（A−）" title="A 轴负向旋转（单位：度，步距取上方档位）" @click="jogOnce('A', -1)"><b>A−</b><small>反转</small></button>
-                  <button type="button" :class="{ hold: jogBusy === 'A+' }" :disabled="!connected" aria-label="A 轴正向旋转（A+）" title="A 轴正向旋转（单位：度，步距取上方档位）" @click="jogOnce('A', 1)"><b>A＋</b><small>正转</small></button>
+                  <button type="button" :class="{ hold: jogBusy === 'A+' }" :disabled="!connected" aria-label="A 轴正向旋转（A+）" title="A 轴正向旋转（单位：度，步距取上方档位）" @click="jogOnce('A', 1)"><b>A+</b><small>正转</small></button>
                 </div>
               </div>
               <div class="mk-orig">
@@ -1303,16 +1303,16 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-range { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); min-width: 0; }
 .mk-range input { flex: 1; min-width: 0; accent-color: var(--primary); }
 .mk-range b { font: 600 12px var(--mono); color: var(--text); white-space: nowrap; }
-.mk-ajog-card { margin-top: 8px; padding: 8px; border-radius: 8px; border: 1px solid rgba(53, 214, 255, .38); border-bottom: 3px solid rgba(53, 214, 255, .72); background: linear-gradient(180deg, rgba(53, 214, 255, .09), rgba(53, 214, 255, .17)); }
-.mk-ajog-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; color: #8be8ff; font-size: 11.5px; }
-.mk-ajog-head strong { font-size: 12.5px; color: #b9f1ff; }
-.mk-ajog-head span { font-size: 10.5px; color: var(--text-2); }
-.mk-ajog { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.mk-ajog button { height: 34px; border: 1px solid rgba(53, 214, 255, .45); border-radius: 6px; background: rgba(18, 45, 56, .92); color: #d8f8ff; display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; }
-.mk-ajog button b { font: 700 14px/1 var(--mono); }
-.mk-ajog button small { font-size: 11px; color: #8be8ff; }
-.mk-ajog button:hover:not(:disabled) { border-color: #53dcff; background: rgba(29, 78, 94, .95); color: #fff; }
-.mk-ajog button.hold { border-color: #53dcff; background: rgba(53, 214, 255, .28); }
+.mk-ajog-card { margin-top: 6px; padding: 7px 8px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); }
+.mk-ajog-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; font-size: 12px; }
+.mk-ajog-head strong { font-size: 12px; font-weight: 600; color: var(--text); }
+.mk-ajog-head span { font-size: 11px; color: var(--text-3); }
+.mk-ajog { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.mk-ajog button { height: 34px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); color: var(--text); display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; transition: border-color .12s, background .12s, color .12s; }
+.mk-ajog button b { font: 700 13px/1 var(--mono); }
+.mk-ajog button small { font-size: 11px; color: var(--text-3); }
+.mk-ajog button:hover:not(:disabled), .mk-ajog button.hold { border-color: var(--primary-border); background: var(--primary-soft); color: var(--primary-strong); }
+.mk-ajog button:hover:not(:disabled) small, .mk-ajog button.hold small { color: var(--primary-strong); }
 .mk-ajog button:disabled { opacity: .45; cursor: not-allowed; }
 .mk-orig { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin-top: 6px; }
 .mk-orig .btn { height: 28px; gap: 4px; padding: 0 5px; font-size: 11.5px; }
@@ -1384,13 +1384,11 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-acts { display: flex; justify-content: flex-end; gap: 8px; }
 
 /* ---------- 右：指令 ---------- */
-.mk-tabs { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 1px; padding: 5px 6px 0; flex: none; border-bottom: 1px solid var(--border); }
-.mk-tabs::-webkit-scrollbar { display: none; }
-.mk-tabs button { flex: 1 1 0; min-width: 31px; padding: 0 3px; height: 31px; border-radius: 6px 6px 0 0; color: var(--text-3); font-size: 12px; font-weight: 600; white-space: nowrap; position: relative; transition: color .12s, background .12s; }
-.mk-tabs button:hover { color: var(--text); background: var(--surface-2); }
-.mk-tabs button[aria-selected="true"] { color: var(--primary-strong); }
-.mk-tabs button[aria-selected="true"]::after { content: ""; position: absolute; left: 4px; right: 4px; bottom: -1px; border-bottom: 2px solid var(--primary); }
-.mk-filter-wrap { display: flex; align-items: center; gap: 6px; height: 29px; margin: 7px 10px 0; padding: 0 8px; flex: none; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--input-bg); }
+.mk-tabs { display: flex; flex-wrap: wrap; gap: 3px; margin: 8px 10px 0; padding: 3px; flex: none; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.mk-tabs button { flex: 1 1 52px; min-width: 0; padding: 0 6px; height: 27px; border-radius: 6px; color: var(--text-2); font-size: 12px; font-weight: 600; white-space: nowrap; transition: color .12s, background .12s, box-shadow .12s; }
+.mk-tabs button:hover { color: var(--text); background: var(--surface-3); }
+.mk-tabs button[aria-selected="true"] { color: var(--primary-strong); background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--primary-border); }
+.mk-filter-wrap { display: flex; align-items: center; gap: 6px; height: 30px; margin: 8px 10px 0; padding: 0 8px; flex: none; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--input-bg); }
 .mk-filter-wrap:focus-within { border-color: var(--primary); box-shadow: var(--glow-primary); }
 .mk-filter-ico { color: var(--text-3); font-size: 14px; line-height: 1; }
 .mk-filter { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--text); font-size: 12px; outline: none; }
@@ -1411,7 +1409,7 @@ button.mk-conn.warn i { background: var(--warning); }
 .mk-group-title { margin: 6px 2px 5px; font-size: 11.5px; font-weight: 700; color: var(--text-3); }
 
 .op-btn-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 7px; }
-.op-quick-btn { height: 32px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface-2); color: var(--text); font-size: 11.5px; font-weight: 600; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: border-color .12s, background .12s; }
+.op-quick-btn { height: 32px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2); color: var(--text); font-size: 12px; font-weight: 600; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: border-color .12s, background .12s, color .12s; }
 .op-quick-btn:hover:not(:disabled) { border-color: var(--primary-border); background: var(--primary-soft); color: var(--primary-strong); }
 .op-quick-btn.danger { color: var(--fail); }
 .op-quick-btn:disabled { opacity: .45; cursor: not-allowed; }

@@ -156,7 +156,7 @@ async function publish() {
   if (id === null || busy.value) return;
   busy.value = true;
   try {
-    const result = await api<{ message: string }>(`/api/scripts/${id}/publish`, { method: "POST" });
+    const result = await api<{ message: string }>(`/api/scripts/${id}/publish?expected_draft_at=${encodeURIComponent(hubMode.draftSavedAt)}`, { method: "POST", changeTarget: current.value?.name });
     toast(result.message, "success");
     distOpen.value = true;
     await afterWrite(id);
@@ -172,6 +172,7 @@ async function discard() {
   const id = hubMode.flowId;
   if (id === null || busy.value) return;
   const flow = current.value;
+  const reviewedAt = hubMode.draftSavedAt;
   const unpublished = !flow || !flow.published || !Number(flow.version);
   const ok = await confirmDialog({
     title: unpublished ? "移除这份未发布草稿？" : "放弃这份草稿？",
@@ -184,7 +185,7 @@ async function discard() {
   if (!ok) return;
   busy.value = true;
   try {
-    await api(`/api/scripts/${id}/draft/discard`, { method: "POST" });
+    await api(`/api/scripts/${id}/draft/discard?expected_draft_at=${encodeURIComponent(reviewedAt)}`, { method: "POST" });
     toast(unpublished ? "未发布草稿已移除" : "草稿已放弃，正式版本不受影响", "success");
     await afterWrite(id);
   } catch (failure) {
@@ -286,11 +287,11 @@ async function overwrite() {
   if (conflict.busy) return;
   conflict.busy = true;
   try {
-    await api(`/api/scripts/${conflict.id}`, {
+    const saved = await api<ScriptInfo>(`/api/scripts/${conflict.id}`, {
       method: "PUT",
       body: { definition: conflict.draftDefinition, rebase: true, expected_draft_at: conflict.draftAtToken || undefined },
     });
-    const result = await api<{ message: string }>(`/api/scripts/${conflict.id}/publish`, { method: "POST" });
+    const result = await api<{ message: string }>(`/api/scripts/${conflict.id}/publish?expected_draft_at=${encodeURIComponent(saved.draft?.saved_at || "")}`, { method: "POST", changeTarget: saved.name });
     toast(result.message, "success");
     conflict.open = false;
     distOpen.value = true;

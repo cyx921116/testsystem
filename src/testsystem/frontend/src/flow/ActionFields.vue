@@ -916,7 +916,14 @@ function openPicker(spec: CarveraParamSpec) {
     </label>
   </template>
 
-  <AssertionFields v-if="action.type === 'assert'" :value="assertion" :protocol="protocol" :comm="comm" @change="(value) => emit('change', { ...value, type: 'assert' })" />
+  <template v-if="action.type === 'assert'">
+    <label class="pilot-field">
+      <span>检查项名称（可选）</span>
+      <input :value="String(action.label ?? '')" placeholder="如：导程斜率 s0 / 最大误差 / 光栅单位" @input="update({ label: inputValue($event) || undefined })" />
+      <small class="pilot-field-hint">填了会显示在报告的断言明细里并作为分组依据；不填则显示失败提示或判定条件。</small>
+    </label>
+    <AssertionFields :value="assertion" :protocol="protocol" :comm="comm" @change="(value) => emit('change', { ...value, type: 'assert' })" />
+  </template>
 
   <label v-if="action.type === 'sleep'" class="pilot-field">
     <span>延时 ms</span>

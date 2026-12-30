@@ -72,13 +72,13 @@ def test_register_validates_against_configured_list(components_env):
     login(client)
     source = str(source)
 
-    rejected = client.post("/api/firmware", json={
+    rejected = client.post("/api/firmware", headers={"X-Change-Note": "Regression: test_firmware_components"}, json={
         "source": source, "version": "1.0.0", "component": "视觉模块",
     })
     assert rejected.status_code == 422 and "视觉模块" in rejected.json()["detail"]
 
     assert client.post("/api/firmware/components", json={"name": "视觉模块"}).status_code == 201
-    ok = client.post("/api/firmware", json={
+    ok = client.post("/api/firmware", headers={"X-Change-Note": "Regression: test_firmware_components"}, json={
         "source": source, "version": "1.0.0", "component": "视觉模块",
     })
     assert ok.status_code == 201, ok.text
@@ -93,7 +93,7 @@ def test_rename_updates_firmware_entries(components_env):
     database, source = components_env
     client = TestClient(app_module.app)
     login(client)
-    client.post("/api/firmware", json={"source": str(source), "version": "1.0.0", "component": "运控"})
+    client.post("/api/firmware", headers={"X-Change-Note": "Regression: test_firmware_components"}, json={"source": str(source), "version": "1.0.0", "component": "运控"})
 
     renamed = client.put("/api/firmware/components/运控", json={"name": "运动控制"})
     assert renamed.status_code == 200, renamed.text
@@ -113,7 +113,7 @@ def test_delete_blocked_while_referenced(components_env):
     database, source = components_env
     client = TestClient(app_module.app)
     login(client)
-    client.post("/api/firmware", json={"source": str(source), "version": "1.0.0", "component": "主控"})
+    client.post("/api/firmware", headers={"X-Change-Note": "Regression: test_firmware_components"}, json={"source": str(source), "version": "1.0.0", "component": "主控"})
 
     blocked = client.delete("/api/firmware/components/主控")
     assert blocked.status_code == 409

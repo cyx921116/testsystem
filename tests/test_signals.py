@@ -386,7 +386,7 @@ def test_read_signals_end_to_end_run(admin: TestClient) -> None:
         {"type": "read_signals", "signals": ["battery"]},
         {"type": "assert", "actual": "${signals.battery}", "operator": "between", "expected": [11, 13]},
     ])
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_signals"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scanned = admin.post("/api/test-runs/scan", json={"sn": "SIG-0001", "script_id": script_id})
@@ -410,7 +410,7 @@ def test_read_signals_end_to_end_run(admin: TestClient) -> None:
 def test_aging_flow_preview_lists_signal_candidates(admin: TestClient) -> None:
     _save_simulator_signals(admin)
     definition = _v1_script([{"type": "read_signals", "signals": ["battery"]}])
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_signals"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     preview = admin.get(f"/api/aging/flow-preview?script_id={created.json()['id']}")
     assert preview.status_code == 200, preview.text

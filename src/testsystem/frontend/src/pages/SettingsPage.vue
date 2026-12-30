@@ -75,7 +75,7 @@ function applySettings(settings: StationSettings) {
   policy.station = settings.station_id || "";
   policy.operator = settings.operator || "";
   policy.snPattern = settings.sn_pattern || "";
-  policy.snHubGuard = settings.sn_hub_guard ?? true;
+  policy.snHubGuard = settings.sn_offline_policy === "forbid" || (settings.sn_hub_guard ?? true);
   policy.snOfflinePolicy = settings.sn_offline_policy || "local";
   policy.debugMode = Boolean(settings.debug_mode);
   policy.maxRetests = settings.max_retests ?? 3;
@@ -364,7 +364,7 @@ onMounted(() => {
             </div>
             <div class="field">
               <label for="setting-sn-hub-guard">Hub 集中 SN 防重</label>
-              <select id="setting-sn-hub-guard" v-model="policy.snHubGuard">
+              <select id="setting-sn-hub-guard" v-model="policy.snHubGuard" :disabled="policy.snOfflinePolicy === 'forbid'">
                 <option :value="true">开启（连上 Hub 时已测 SN 与在测占用由 Hub 统一判定）</option>
                 <option :value="false">关闭（只按本机本地已测记录判定）</option>
               </select>
@@ -372,17 +372,18 @@ onMounted(() => {
             </div>
             <div class="field">
               <label for="setting-sn-offline-policy">未连接 Hub 时的 SN 策略</label>
-              <select id="setting-sn-offline-policy" v-model="policy.snOfflinePolicy">
+              <select id="setting-sn-offline-policy" v-model="policy.snOfflinePolicy"
+                @change="policy.snOfflinePolicy === 'forbid' && (policy.snHubGuard = true)">
                 <option value="local">按本机本地规则（默认）</option>
                 <option value="allow">断网放行（联网后记录自动补传 Hub）</option>
                 <option value="forbid">必须连接 Hub 才允许开测</option>
               </select>
-              <small>网线断开、Hub 关机或未接入 Hub 时由终端按此策略决定；恢复联网后本机测试记录会自动补传 Hub</small>
+              <small>多终端生产建议选“必须连接 Hub”，此时强制开启集中防重。断网期间禁止新开测，恢复后补传已有记录。</small>
             </div>
             <div class="field">
               <label for="setting-max-parallel">最大并行测试数（1–32）</label>
               <input id="setting-max-parallel" v-model.number="policy.maxParallelTests" type="number" min="1" max="32" step="1">
-              <small>全部工位同时测试的运行总数上限：不同工位的测试互不阻塞，超出台数的新测试要等空位</small>
+              <small>仅限制本机总并发。同一台电脑每个工站同时运行一个生产测试。同一工站可由多台独立终端同时测试不同 SN。</small>
             </div>
             <div class="field">
               <label for="setting-flash-parallel">烧录台并行数（1–16）</label>
@@ -559,7 +560,9 @@ onMounted(() => {
                   <span class="sn-secondary">{{ roleText(entry.role) }}</span>
                 </td>
                 <td>{{ entry.action }}</td>
-                <td><span class="sn-primary">{{ entry.target || "—" }}</span></td>
+                <td><span class="sn-primary">{{ entry.target || "—" }}</span>
+                  <span v-if="entry.detail?.change_note" class="sn-secondary" style="white-space:pre-wrap;overflow-wrap:anywhere">{{ entry.detail.change_note }}</span>
+                </td>
                 <td><span class="badge" :class="entry.success ? 'badge-pass' : 'badge-fail'">{{ entry.success ? "成功" : "失败" }} {{ entry.status_code }}</span></td>
                 <td class="num">{{ entry.ip || "—" }}</td>
                 <td>

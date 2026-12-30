@@ -95,6 +95,7 @@ class HubDatabase(Database):
             connection.execute("PRAGMA journal_mode = WAL")
             codes_fresh = not _columns(connection, "repair_codes")
             connection.executescript(SCHEMA)
+            connection.execute("BEGIN IMMEDIATE")
             self._migrate(connection)
             if codes_fresh:
                 # 只在第一次建表时预置不良代码：之后管理员删掉/改过的条目不会被启动时改回去
@@ -160,7 +161,9 @@ class HubDatabase(Database):
             },
         )
         #   aging_jobs：终端删除任务后留的墓碑
-        _add_columns(connection, "aging_jobs", {"deleted_at": "TEXT", "seq": "INTEGER NOT NULL DEFAULT 0"})
+        _add_columns(connection, "aging_jobs", {
+            "deleted_at": "TEXT", "seq": "INTEGER NOT NULL DEFAULT 0", "complete_seq": "INTEGER NOT NULL DEFAULT 0",
+        })
         #   aging_channels：通道的流程、起止时间、监控变量统计与最近数值
         _add_columns(
             connection,
@@ -281,6 +284,19 @@ class HubDatabase(Database):
             connection.execute(
                 f"INSERT OR IGNORE INTO {table}({', '.join(columns)}) SELECT {select_expr} FROM {legacy} AS legacy"
             )
+            connection.execute(f"DROP TABLE {legacy}")
+            for index_sql in _table_index_sqls(table):
+                connection.execute(index_sql)
+
+        # v8: 同站各终端独立计数。旧数据无可靠设备标识时保留空来源，禁止猜测归属。
+        for table in ("flash_records", "flash_jobs", "aging_cycles"):
+            if _pk_columns(connection, table) != ["station_code", "local_id"]:
+                continue
+            legacy = f"{table}_before_v8"
+            connection.execute(f"ALTER TABLE {table} RENAME TO {legacy}")
+            connection.execute(_table_create_sql(table))
+            fields = ", ".join(sorted(set(_columns(connection, legacy)) & set(_columns(connection, table))))
+            connection.execute(f"INSERT INTO {table}({fields}) SELECT {fields} FROM {legacy}")
             connection.execute(f"DROP TABLE {legacy}")
             for index_sql in _table_index_sqls(table):
                 connection.execute(index_sql)

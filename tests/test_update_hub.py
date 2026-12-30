@@ -197,9 +197,11 @@ def test_install_self_flow(hub, tmp_path, monkeypatch):
     client.delete(f"/api/update/{platform_tag()}")
     newer = make_package(tmp_path, version="9.9.9")
     upload(client, newer)
+    monkeypatch.setattr(config, "program_dir", lambda: tmp_path / "pilot" / "testsystem")
     response = client.post("/api/update/install-self")
     assert response.status_code == 409
     assert "源码运行" in response.json()["detail"]
+    assert not (tmp_path / "pilot" / ".update").exists()
 
 
 def test_leftover_dirs_listed_and_discarded(hub, tmp_path, monkeypatch):

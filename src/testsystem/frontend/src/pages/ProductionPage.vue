@@ -2,7 +2,8 @@
 /** 生产执行台：扫码开工、运行状态轮询与逐项结果展示的主操作页。 */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { api } from "../lib/api";
-import { displayValue, formatDuration, formatTime, mesStatusText, parseStepProgress, type StepProgress } from "../lib/format";
+import { formatDuration, formatTime, mesStatusText, parseStepProgress, type StepProgress } from "../lib/format";
+import { formatItemExpected, formatReportActual } from "../lib/reportItemView";
 import { playFail, playPass, playTick } from "../lib/sound";
 import { useScrollFollow } from "../lib/scrollFollow";
 import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "../lib/types";
@@ -30,6 +31,7 @@ import { toast, toastOnce } from "../stores/toast";
 
 const dashboard = ref<DashboardData | null>(null);
 const chartModalState = ref<{ title: string; charts: ResolvedItemChart[] } | null>(null);
+const run = ref<TestRun | null>(null);
 const autoChartShown = new Set<string>();
 function itemChartsOf(item: RunItem): ResolvedItemChart[] {
   return extractItemCharts(item);
@@ -60,7 +62,8 @@ const selectedScriptId = ref<number | null>(null);
 const sn = ref("");
 const scan = ref<ScanResult | null>(null);
 const scanFeedback = ref<{ kind: "" | "success" | "error"; message: string; reportId?: string }>({ kind: "", message: "" });
-const run = ref<TestRun | null>(null);
+// 清空、编辑、切换流程、离开页面或再次扫码均使在途预检失效。
+let scanSeq = 0;
 /** 停止已受理、运行还没落库：按钮转为「正在停止」，页面刷新后从运行详情的 aborting 恢复这个状态 */
 const stopping = ref(false);
 const snInput = ref<HTMLInputElement | null>(null);
@@ -194,24 +197,15 @@ const pickersDisabled = computed(() => running.value || starting.value);
 
 /** 当前流程的完整定义：列表接口只发摘要（大流程库时全量定义是几十 MB），选中哪个流程再取哪份定义。 */
 const currentDefinition = ref<any>(null);
-watch(() => currentScript.value?.id, async (scriptId) => {
+// 恢复活动运行时以运行的流程为准。切换后旧请求不能覆盖当前预览。
+watch(() => run.value?.script_id ?? currentScript.value?.id, async (scriptId, _, onCleanup) => {
   currentDefinition.value = null;
   if (scriptId == null) return;
-  try {
-    currentDefinition.value = (await api<ScriptInfo>(`/api/scripts/${scriptId}`)).definition ?? null;
-  } catch {
-    /* 预览暂时拿不到就先空着；开始测试走后端校验，不受影响 */
-  }
-}, { immediate: true });
-
-/** 运行中确保加载的是「运行里那条流程」的定义：刷新页面领养运行时，选区可能还没跟上来，
- *  全量测试项列表（run.items + 待测补齐）靠它打底，不能依赖选区。 */
-watch(() => run.value?.script_id, async (scriptId) => {
-  if (!scriptId || !run.value) return;
-  if (currentScript.value?.id === scriptId && currentDefinition.value) return;
+  let stale = false;
+  onCleanup(() => { stale = true; });
   try {
     const full = await api<ScriptInfo>(`/api/scripts/${scriptId}`);
-    if (run.value?.script_id === scriptId) currentDefinition.value = full.definition ?? null;
+    if (!stale) currentDefinition.value = full.definition ?? null;
   } catch {
     /* 拿不到就先按执行记录显示 */
   }
@@ -402,6 +396,7 @@ function focusSn() {
 }
 
 function resetConsole() {
+  scanSeq++;
   stopPolling();
   run.value = null;
   scan.value = null;
@@ -409,6 +404,11 @@ function resetConsole() {
   stopping.value = false;
   scanFeedback.value = { kind: "", message: "" };
   void nextTick(focusSn);
+}
+
+function editSn() {
+  scanSeq++;
+  if (!scan.value && !run.value) scanFeedback.value = { kind: "", message: "" };
 }
 
 // 扫码预检只对扫进去的那个 SN 有效：手工改了 SN（还没重新扫码）就作废预检结果，
@@ -421,19 +421,26 @@ watch(sn, (value) => {
 });
 
 /** 扫码预检：提交 SN、流程与所选工站，展示能否开始及原因；有活动运行时恢复该运行。 */
-async function scanSn() {  const value = sn.value.trim();
+async function scanSn() {
+  if (running.value || starting.value) return;
+  const value = sn.value.trim();
   const script = currentScript.value;
+  const station = selectedStation.value;
+  const seq = ++scanSeq;
+  const current = () => seq === scanSeq && value === sn.value.trim()
+    && script?.id === currentScript.value?.id && station === selectedStation.value;
+  scan.value = null;
   if (!value) { toast("请先扫描或输入 SN", "error"); return; }
   if (!script) { toast("没有可用的测试流程", "error"); return; }
-  if (running.value) return;
   scanFeedback.value = { kind: "", message: "正在校验 SN…" };
   try {
     const result = await api<ScanResult>("/api/test-runs/scan", {
       method: "POST",
       body: { sn: value, script_id: script.id, station: selectedStation.value || undefined },
     });
+    if (!current()) return;
     if (result.active_run_id) {
-      await resumeRun(result.active_run_id);
+      await resumeRun(result.active_run_id, seq);
       return;
     }
     // 上一台已经测完：扫到新 SN 就先把它的结果清掉，别让表格和横幅还停在上一台上
@@ -453,6 +460,7 @@ async function scanSn() {  const value = sn.value.trim();
       focusSn();
     }
   } catch (error) {
+    if (!current()) return;
     scan.value = null;
     scanFeedback.value = { kind: "error", message: (error as Error).message };
     playFail();
@@ -495,18 +503,23 @@ function stopPolling() {
  *  受理后立即打断在途设备指令并执行收尾清理（cleanup_actions），随后按人为终止落库。 */
 async function stopTest() {
   if (!run.value || run.value.status !== "RUNNING" || stopping.value) return;
+  const runId = run.value.id;
+  const token = pollToken;
+  const stillRunning = () => token === pollToken && run.value?.id === runId && running.value;
   const ok = await confirmDialog({
     title: "停止测试",
     message: `确定停止 ${run.value.sn} 的本次测试？将立即停止当前设备指令并执行收尾清理（关灯/停补发），本次测试按人为终止记为不合格。`,
     confirmLabel: "停止测试",
     danger: true,
   });
-  if (!ok) return;
+  if (!ok || !stillRunning()) return;
   stopping.value = true;
   try {
-    const result = await api<TestRun>(`/api/test-runs/${run.value.id}/stop`, { method: "POST" });
-    run.value = result;
+    await api<TestRun>(`/api/test-runs/${runId}/stop`, { method: "POST" });
+    // 停止响应可能晚于完成轮询或下一台扫码。终态只由轮询处理，避免回退到旧的运行。
+    if (stillRunning()) refreshRun();
   } catch (error) {
+    if (!stillRunning()) return;
     stopping.value = false;
     toastOnce("production-stop", `停止失败：${(error as Error).message}`, "error");
   }
@@ -558,11 +571,11 @@ async function pollRun() {
 }
 
 /** 恢复运行：页面刷新或扫码发现活动运行时，重建选中项与轮询。 */
-async function resumeRun(runId: string) {
+async function resumeRun(runId: string, seq: number) {
   stopPolling();
   const token = pollToken;
   const result = await api<TestRun>(`/api/test-runs/${runId}`);
-  if (token !== pollToken) return;
+  if (token !== pollToken || seq !== scanSeq) return;
   run.value = result;
   stopping.value = Boolean(result.aborting);
   selectedScriptId.value = result.script_id;
@@ -604,12 +617,13 @@ onMounted(async () => {
   if (saved && stationOptions.value.includes(saved)) {
     selectedStation.value = saved;
   }
+  const seq = scanSeq;
   try {
     // 多工位并行后活动运行是列表：只恢复当前选中工位的那一台，别的工位的运行与这台电脑无关
     const activeList = await api<TestRun[]>("/api/test-runs/active");
     const effectiveStation = selectedStation.value || String(data.settings?.station_id || "");
     const mine = activeList.find((item) => (item.station || "") === effectiveStation);
-    if (mine) await resumeRun(mine.id);
+    if (mine && seq === scanSeq && !starting.value && !running.value) await resumeRun(mine.id, seq);
   } catch { /* 无活动运行或探测失败均可忽略 */ }
   // 三级索引、流程提示都渲染完再量明细表的位置
   await nextTick();
@@ -618,6 +632,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  scanSeq++;
   window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("resize", fitTable);
   stopPolling();
@@ -727,6 +742,7 @@ onUnmounted(() => {
           id="sn-input"
           ref="snInput"
           v-model="sn"
+          @input="editSn"
           class="sn-input"
           autocomplete="off"
           spellcheck="false"
@@ -802,8 +818,8 @@ onUnmounted(() => {
                   <pre>{{ visibleItemPrints(item.prints).map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
                 </details>
               </td>
-              <td class="mono" :title="displayValue(item.actual)">{{ displayValue(item.actual) }}</td>
-              <td>{{ displayValue(item.expected) }}</td>
+              <td class="mono" style="white-space: normal; word-break: break-word" :title="formatReportActual(item.actual)">{{ formatReportActual(item.actual) }}</td>
+              <td style="white-space: normal; word-break: break-word">{{ formatItemExpected(item) || "—" }}</td>
               <td class="num">{{ ["PENDING", "SKIP"].includes(item.status) ? "—" : formatDuration(item.duration_ms) }}</td>
               <td><StatusBadge :status="item.status" /></td>
             </tr>

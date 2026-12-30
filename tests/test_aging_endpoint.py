@@ -46,7 +46,7 @@ def make_flow(admin: TestClient, protocol: str, name: str) -> int:
             ],
         }],
     }
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_aging_endpoint"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     return created.json()["id"]
 

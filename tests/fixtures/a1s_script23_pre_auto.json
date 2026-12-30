@@ -1,0 +1,1971 @@
+{
+  "schema_version": 2,
+  "name": "Makera A1S ATC机型整机功能初测",
+  "product_model": "05-MA_A1S",
+  "station_code": "001",
+  "variables": {
+    "wp_code": "",
+    "machine_name_target": "",
+    "wp_sn": "",
+    "machine_code7": "",
+    "camera_host": "192.168.4.1"
+  },
+  "steps": [
+    {
+      "type": "test",
+      "id": "mk1_precheck",
+      "name": "在线预检与解锁",
+      "protocol": "carvera",
+      "timeout_ms": 90000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_precheck_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_precheck_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "请确认上盖闭合、急停旋起、主轴周围无障碍物。",
+          "detail": "【开机预检准备】请确认机器上盖已合上、急停旋钮已旋起复位、主轴转速已停且工作区无障碍物，然后点【继续】自动预检"
+        },
+        {
+          "type": "execute",
+          "operation": "diagnose",
+          "params": {},
+          "save_as": "dg_boot"
+        },
+        {
+          "type": "assert",
+          "actual": "dg_boot.estop",
+          "operator": "equals",
+          "expected": 0,
+          "message": "预检失败：急停未复位（diagnose estop 应为 0）"
+        },
+        {
+          "type": "assert",
+          "actual": "dg_boot.limits.cover",
+          "operator": "equals",
+          "expected": 1,
+          "message": "预检失败：上盖未闭合（diagnose limits.cover 应为 1）"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "spindle.current",
+            "operator": "lte",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": 50
+          },
+          "save_as": "dg_boot_sp"
+        },
+        {
+          "type": "assert",
+          "actual": "${dg_boot_sp.spindle.current}",
+          "operator": "lte",
+          "expected": 50,
+          "message": "预检要求主轴实际转速低于 50 rpm"
+        },
+        {
+          "type": "print",
+          "value": "预检通过：estop=${dg_boot.estop}，上盖=${dg_boot.limits.cover}，主轴转速=${dg_boot_sp.spindle.current}",
+          "label": "开机预检"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_precheck_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_precheck_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true
+    },
+    {
+      "type": "test",
+      "id": "mk2_tool_clamp",
+      "name": "主轴夹刀：钨钢棒 T1",
+      "protocol": "carvera",
+      "timeout_ms": 300000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_tool_clamp_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_tool_clamp_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "spindle.current",
+            "operator": "lte",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": 50
+          },
+          "save_as": "mk2_tool_clamp_sp0"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_tool_clamp_sp0.spindle.current",
+          "operator": "lte",
+          "expected": 50,
+          "message": "操作前主轴实际转速应降到 50 rpm 以下"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_tool_clamp_sp0.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "操作前设备应处于 Idle"
+        },
+        {
+          "type": "confirm",
+          "message": "请确认夹头为空，装入钨钢棒 T1 并托稳，点【继续】夹刀。",
+          "detail": "前序固件版本核验已完成，主轴应为空夹头。若夹头内仍留有上次旧刀或旧探针，请先在机器上松刀取下再点继续；本项直接发 M490.1 夹紧并标记刀号 T1（不在夹头有旧件时强行二次夹紧）。"
+        },
+        {
+          "type": "execute",
+          "operation": "raw",
+          "params": {
+            "command": "M490.1",
+            "timeout_ms": 120000,
+            "include_info": true
+          },
+          "save_as": "mk2_tool_clamp_clamp_in"
+        },
+        {
+          "type": "print",
+          "value": "${mk2_tool_clamp_clamp_in}",
+          "label": "M490.1 回显"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk2_tool_clamp_clamp_in}",
+          "operator": "contains",
+          "expected": "ok",
+          "message": "M490.1 松/夹刀未应答 ok，请检查气压与打刀机构"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 30000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_tool_clamp_clamp_in_idle"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_tool_clamp_clamp_in_idle.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "M490.1 执行完成后应回到 Idle"
+        },
+        {
+          "type": "execute",
+          "operation": "set_tool_number",
+          "params": {
+            "tool": 1
+          }
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "tool.number",
+            "operator": "equals",
+            "timeout_ms": 8000,
+            "poll_ms": 40,
+            "expected": 1
+          },
+          "save_as": "mk2_tool_clamp_tool_chk"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_tool_clamp_tool_chk.tool.number",
+          "operator": "equals",
+          "expected": 1,
+          "message": "当前刀号回读应为 T1"
+        },
+        {
+          "type": "input",
+          "variable": "judge_tool_clamp",
+          "input_mode": "yes_no",
+          "message": "轻拉钨钢棒：是否拉不出且无松动异响？",
+          "detail": "M490.1 回显 ok 与刀号 T1 只是程序回读，机械夹紧必须人工核验。请轻拉一下钨钢棒：拉不出且无异响选【是】；拉得动、有松动或夹头异响选【否】（本项判失败，可在确认无危险后重测本项重新夹刀）。"
+        },
+        {
+          "type": "assert",
+          "actual": "judge_tool_clamp",
+          "operator": "equals",
+          "expected": 1,
+          "message": "钨钢棒 T1 夹紧人工拉拔核验不合格（选为「否」）"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_tool_clamp_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_tool_clamp_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true
+    },
+    {
+      "type": "test",
+      "id": "mk1_main_button",
+      "name": "主按钮手动停机信号（Alarm + H:1）",
+      "protocol": "carvera",
+      "timeout_ms": 120000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_main_button_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_main_button_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "execute",
+          "operation": "diagnose",
+          "params": {},
+          "save_as": "dg_btn_base"
+        },
+        {
+          "type": "assert",
+          "actual": "${dg_btn_base.estop}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "测试前急停引脚 I（diagnose.estop）应为 0（急停未按下）"
+        },
+        {
+          "type": "confirm",
+          "message": "请轻按主按钮约 0.5 秒松开（勿长按），脚本自动判定。",
+          "detail": "【主按钮手动停机测试】请轻按一下面板主按钮（短按约 0.5 秒即松开，切勿长按以防触发休眠/断电），机器进入告警后点【继续】。脚本自动判定主按钮真实信号：运行状态 Alarm + 停机原因码 H=1（MANUAL）"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 50,
+            "expected": "Alarm"
+          },
+          "save_as": "st_alarm"
+        },
+        {
+          "type": "assert",
+          "actual": "${st_alarm.state}",
+          "operator": "equals",
+          "expected": "Alarm",
+          "message": "短按主按钮后机器应进入 Alarm 状态"
+        },
+        {
+          "type": "assert",
+          "actual": "${st_alarm.halt_reason}",
+          "operator": "equals",
+          "expected": 1,
+          "message": "主按钮手动停机的真实停机原因码应为 H=1（固件 MANUAL=1，Studio 显示 Halt Manually）；若 H=13 是急停，H=11 是上盖"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "spindle.current",
+            "operator": "lte",
+            "timeout_ms": 10000,
+            "poll_ms": 50,
+            "expected": 50
+          },
+          "save_as": "st_btn_sp0"
+        },
+        {
+          "type": "assert",
+          "actual": "${st_btn_sp0.spindle.current}",
+          "operator": "lte",
+          "expected": 50,
+          "message": "主按钮停机后主轴转速应降到 50 rpm 以下"
+        },
+        {
+          "type": "execute",
+          "operation": "diagnose",
+          "params": {},
+          "save_as": "dg_btn_after"
+        },
+        {
+          "type": "assert",
+          "actual": "${dg_btn_after.estop}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "主按钮停机时急停引脚 I（diagnose.estop）应保持 0：若变为 1 说明读到的是急停开关信号而非主按钮"
+        },
+        {
+          "type": "print",
+          "value": "主按钮真实信号：state=${st_alarm.state}，H=${st_alarm.halt_reason}（1=MANUAL 主按钮停机），急停引脚 I=${dg_btn_after.estop}（保持 0），主轴=${st_btn_sp0.spindle.current} rpm",
+          "label": "主按钮信号判定"
+        },
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 50,
+            "expected": "Idle"
+          },
+          "save_as": "st_btn_recover"
+        },
+        {
+          "type": "assert",
+          "actual": "${st_btn_recover.state}",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "解锁恢复后机器应回到 Idle"
+        }
+      ],
+      "retry_ask": true,
+      "diagnostic_params": [
+        "monitor:main_button_halt",
+        "info:halt_reason",
+        "monitor:alarm_state"
+      ]
+    },
+    {
+      "type": "test",
+      "id": "mk1_signal_cover",
+      "name": "上盖信号（打开/闭合）",
+      "protocol": "carvera",
+      "timeout_ms": 90000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_signal_cover_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_signal_cover_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "点【继续】后打开上盖，再合上。",
+          "detail": "【判定说明】点一次继续后脚本连续监测本信号：先确认起始基线稳定，再自动抓取稳定触发（持续保持达标、无频繁抖动掉回）与松开/装回后的复位，全程记录信号切换次数。中途不需要再点任何确认弹窗。"
+        },
+        {
+          "type": "execute",
+          "operation": "signal_check",
+          "params": {
+            "path": "limits.cover",
+            "baseline": 1,
+            "active_value": 0,
+            "timeout_ms": 30000,
+            "poll_ms": 50,
+            "hold_ms": 200,
+            "label": "上盖"
+          },
+          "save_as": "sig"
+        },
+        {
+          "type": "print",
+          "value": "${sig.summary}",
+          "label": "上盖信号（打开0→合上1）"
+        },
+        {
+          "type": "assert",
+          "actual": "sig.ok",
+          "operator": "truthy",
+          "message": "上盖信号未通过检测：详见上方「上盖信号（打开0→合上1）」实测结论，可点重测本项"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_signal_cover_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_signal_cover_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true,
+      "diagnostic_params": [
+        "monitor:cover"
+      ]
+    },
+    {
+      "type": "test",
+      "id": "mk1_signal_probe",
+      "name": "有线探针信号（按压/松开）",
+      "protocol": "carvera",
+      "timeout_ms": 90000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_signal_probe_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_signal_probe_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "点【继续】后轻按主轴上的探针针尖一次，再松开。",
+          "detail": "【判定说明】点一次继续后脚本连续监测本信号：先确认起始基线稳定，再自动抓取稳定触发（持续保持达标、无频繁抖动掉回）与松开/装回后的复位，全程记录信号切换次数。中途不需要再点任何确认弹窗。有线探针 T0 当前已夹紧在主轴上，请用手指轻顶针尖使其微动触发后松开（固定判据 0→1→0）；测试期间请勿触碰旁边的无线探针，以免共用探针信号输入线造成误触发。同时拦截：不触发、保持不住与粘连不复位。"
+        },
+        {
+          "type": "execute",
+          "operation": "signal_check",
+          "params": {
+            "path": "probe.probe",
+            "baseline": 0,
+            "active_value": 1,
+            "timeout_ms": 30000,
+            "poll_ms": 50,
+            "hold_ms": 200,
+            "label": "有线探针"
+          },
+          "save_as": "sig"
+        },
+        {
+          "type": "print",
+          "value": "${sig.summary}",
+          "label": "有线探针信号（触发1→松开0）"
+        },
+        {
+          "type": "assert",
+          "actual": "sig.ok",
+          "operator": "truthy",
+          "message": "有线探针信号未通过检测：详见上方「有线探针信号（触发1→松开0）」实测结论，可点重测本项"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_signal_probe_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_signal_probe_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true,
+      "diagnostic_params": [
+        "monitor:probe"
+      ]
+    },
+    {
+      "type": "test",
+      "id": "mk1_signal_calib",
+      "name": "自动对刀器信号（按压/松开）",
+      "protocol": "carvera",
+      "timeout_ms": 90000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_signal_calib_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_signal_calib_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "点【继续】后按压自动对刀器顶面一次，再松开。",
+          "detail": "【判定说明】点一次继续后脚本连续监测本信号：先确认起始基线稳定，再自动抓取稳定触发（持续保持达标、无频繁抖动掉回）与松开/装回后的复位，全程记录信号切换次数。中途不需要再点任何确认弹窗。对刀器常开/常闭极性自适应：先读 600ms 未按压基线，再判信号翻转并保持、松开回到基线。"
+        },
+        {
+          "type": "execute",
+          "operation": "signal_check",
+          "params": {
+            "path": "probe.calib",
+            "timeout_ms": 30000,
+            "poll_ms": 50,
+            "hold_ms": 150,
+            "label": "对刀器"
+          },
+          "save_as": "sig"
+        },
+        {
+          "type": "print",
+          "value": "${sig.summary}",
+          "label": "自动对刀器信号翻转"
+        },
+        {
+          "type": "assert",
+          "actual": "sig.ok",
+          "operator": "truthy",
+          "message": "对刀器信号未通过检测：详见上方「自动对刀器信号翻转」实测结论，可点重测本项"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_signal_calib_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_signal_calib_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true,
+      "diagnostic_params": [
+        "monitor:calib"
+      ]
+    },
+    {
+      "type": "test",
+      "id": "mk1_signal_estop",
+      "name": "急停信号（按下/复位）",
+      "protocol": "carvera",
+      "timeout_ms": 120000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_signal_estop_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_signal_estop_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "点【继续】后按下急停按钮，再旋起复位。",
+          "detail": "【判定说明】点一次继续后脚本连续监测本信号：先确认起始基线稳定，再自动抓取稳定触发（持续保持达标、无频繁抖动掉回）与松开/装回后的复位，全程记录信号切换次数。中途不需要再点任何确认弹窗。急停按下时同时核对机器状态为 Alarm 且停机原因 H=13（防止把主按钮或其它开关误当急停），旋起复位后脚本自动下发 $X 解锁并确认回到 Idle。"
+        },
+        {
+          "type": "execute",
+          "operation": "signal_check",
+          "params": {
+            "path": "estop",
+            "baseline": 0,
+            "active_value": 1,
+            "timeout_ms": 35000,
+            "poll_ms": 50,
+            "hold_ms": 150,
+            "check_halt": true,
+            "expect_halt_reason": 13,
+            "label": "急停"
+          },
+          "save_as": "sig"
+        },
+        {
+          "type": "print",
+          "value": "${sig.summary}",
+          "label": "急停信号（按下1→复位0，H=13）"
+        },
+        {
+          "type": "assert",
+          "actual": "sig.ok",
+          "operator": "truthy",
+          "message": "急停信号未通过检测：详见上方「急停信号（按下1→复位0，H=13）」实测结论，可点重测本项"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk1_signal_estop_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk1_signal_estop_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true,
+      "diagnostic_params": [
+        "monitor:estop"
+      ]
+    },
+    {
+      "type": "test",
+      "id": "mk2_wp_address",
+      "name": "无线探针地址写入与回读",
+      "protocol": "carvera",
+      "timeout_ms": 90000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_wp_address_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_wp_address_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "probe_alloc",
+          "source": "${sn}",
+          "variable": "wp_code",
+          "save_as": "wp_alloc"
+        },
+        {
+          "type": "input",
+          "variable": "wp_code",
+          "message": "自动分配失败：请手动输入探针地址（1~65534）。",
+          "min": 1,
+          "max": 65534,
+          "optional_if_set": true,
+          "detail": "探针地址自动分配异常（仅 SN 为空时补录）：请输入 1~65534 的安全整数地址"
+        },
+        {
+          "type": "print",
+          "value": "${wp_alloc.summary}",
+          "label": "探针地址自动分配详情"
+        },
+        {
+          "type": "execute",
+          "operation": "probe_address",
+          "params": {
+            "address": "${wp_code}",
+            "timeout_ms": 10000,
+            "verify_receiver": true
+          },
+          "save_as": "wp_set"
+        },
+        {
+          "type": "print",
+          "value": "${wp_set.summary}",
+          "label": "探针地址写入与收发核对"
+        },
+        {
+          "type": "assert",
+          "actual": "${wp_set.address}",
+          "operator": "between",
+          "expected": [
+            1,
+            65534
+          ],
+          "message": "主板探针地址应在 1~65534"
+        },
+        {
+          "type": "assert",
+          "actual": "${wp_set.address}",
+          "operator": "equals",
+          "expected": "${wp_set.effective}",
+          "message": "主板地址应与写入有效地址一致"
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 800
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_wp_address_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_wp_address_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true
+    },
+    {
+      "type": "test",
+      "id": "mk2_wp_pair",
+      "name": "无线探针配对（M471）",
+      "protocol": "carvera",
+      "timeout_ms": 240000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_wp_pair_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_wp_pair_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "请长按无线探针至绿灯快闪后点【继续】配对（远离其它机器）。",
+          "detail": "先把无线探针拿到本机附近，远离其它正在配对或充电的机器。长按探针至绿灯快闪（进入配对模式）后点【继续】，脚本下发 M471 开启约 30 秒配对窗口。点完后可松手把探针放在手边静候，无需一直按住针尖，结果出来后会再提示按压针尖验证。"
+        },
+        {
+          "type": "execute",
+          "operation": "probe_pair",
+          "params": {},
+          "save_as": "pair_result"
+        },
+        {
+          "type": "assert",
+          "actual": "${pair_result}",
+          "operator": "contains",
+          "expected": "SUCCESS",
+          "message": "M471 窗口内未返回 SUCCESS：请确认探针已长按至绿灯快闪后再点【继续】、探针电量充足（可先充电 3~5 分钟）、附近没有其它机器或探针同时配对，然后点【重测】重新配对"
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 3000
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "wp_pair_after_idle"
+        },
+        {
+          "type": "assert",
+          "actual": "wp_pair_after_idle.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "配对完成并退出配对监听后机器应保持 Idle"
+        },
+        {
+          "type": "execute",
+          "operation": "probe_address",
+          "params": {
+            "timeout_ms": 8000
+          },
+          "save_as": "wp_pair_addr"
+        },
+        {
+          "type": "print",
+          "value": "配对后地址回读：${wp_pair_addr.address}（${wp_pair_addr.response}）",
+          "label": "配对后地址回读"
+        },
+        {
+          "type": "assert",
+          "actual": "${wp_pair_addr.address}",
+          "operator": "between",
+          "expected": [
+            1,
+            65534
+          ],
+          "message": "配对后主板地址回读应在 1~65534"
+        },
+        {
+          "type": "confirm",
+          "message": "配对成功。点【继续】后轻按探针针尖一次再松开。",
+          "detail": "配对成功且地址回读正常后，脚本自动监测一次按压→松开：确认触发信号变为 1 并稳定保持，松开后回到 0，中途无需再点确认。若按压不触发，说明探针未学到地址或附近其它探针被抢配，可点重测重新配对。"
+        },
+        {
+          "type": "execute",
+          "operation": "signal_check",
+          "params": {
+            "path": "probe.probe",
+            "baseline": 0,
+            "active_value": 1,
+            "timeout_ms": 30000,
+            "poll_ms": 50,
+            "hold_ms": 200,
+            "label": "无线探针"
+          },
+          "save_as": "sig"
+        },
+        {
+          "type": "print",
+          "value": "${sig.summary}",
+          "label": "配对后探针触发信号"
+        },
+        {
+          "type": "assert",
+          "actual": "sig.ok",
+          "operator": "truthy",
+          "message": "无线探针信号未通过检测：详见上方「配对后探针触发信号」实测结论，可点重测本项"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_wp_pair_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_wp_pair_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        },
+        {
+          "type": "input",
+          "variable": "wp_sn",
+          "input_mode": "text",
+          "label": "无线探针编号",
+          "message": "请输入探针底部刻字编号（含字母，如 WP10112601P03157）。",
+          "detail": "【记录无线探针编号】配对与触发验证已通过。请查看无线探针底部外圈的激光刻字编号（如 WP10112601P03157），完整输入字母和数字后点【提交并记录】，编号将自动写入本次测试报告并同步到 wp_id 变量"
+        },
+        {
+          "type": "set",
+          "variable": "wp_id",
+          "value": "${wp_sn}"
+        }
+      ],
+      "retry_ask": true
+    },
+    {
+      "type": "test",
+      "id": "mk2_wp_wireless_signal",
+      "name": "无线探针信号（按压/松开）",
+      "protocol": "carvera",
+      "timeout_ms": 90000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_wp_wireless_signal_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_wp_wireless_signal_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "点【继续】后轻按无线探针针尖一次，再松开。",
+          "detail": "【判定说明】点一次继续后脚本连续监测本信号：先确认起始基线稳定，再自动抓取稳定触发（持续保持达标、无频繁抖动掉回）与松开/装回后的复位，全程记录信号切换次数。中途不需要再点任何确认弹窗。同时拦截：不触发（断线/探针坏）、触发保持不住（触点抖动/行程不够）、松开后不复位（粘连/卡针）。"
+        },
+        {
+          "type": "execute",
+          "operation": "signal_check",
+          "params": {
+            "path": "probe.probe",
+            "baseline": 0,
+            "active_value": 1,
+            "timeout_ms": 30000,
+            "poll_ms": 50,
+            "hold_ms": 150,
+            "label": "无线探针"
+          },
+          "save_as": "sig"
+        },
+        {
+          "type": "print",
+          "value": "${sig.summary}",
+          "label": "无线探针信号（触发1→松开0）"
+        },
+        {
+          "type": "assert",
+          "actual": "sig.ok",
+          "operator": "truthy",
+          "message": "无线探针信号未通过检测：详见上方「无线探针信号（触发1→松开0）」实测结论，可点重测本项"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_wp_wireless_signal_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_wp_wireless_signal_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true,
+      "diagnostic_params": [
+        "monitor:probe"
+      ]
+    },
+    {
+      "type": "test",
+      "id": "mk2_ext_in",
+      "name": "集尘器扩展输入信号",
+      "protocol": "carvera",
+      "timeout_ms": 90000,
+      "retries": 0,
+      "on_fail": "continue",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_ext_in_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_ext_in_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "点【继续】后触发集尘器反馈信号（如取下滤芯），再恢复原位。",
+          "detail": "【判定说明】点一次继续后脚本连续监测本信号：先确认起始基线稳定，再自动抓取稳定触发（持续保持达标、无频繁抖动掉回）与松开/装回后的复位，全程记录信号切换次数。中途不需要再点任何确认弹窗。扩展输入（diagnose misc.ext_in）固定正常基线 0、触发值 1：若信号卡在 1 或极性反接，会在基线阶段直接判异常，不再自适应放行。"
+        },
+        {
+          "type": "execute",
+          "operation": "signal_check",
+          "params": {
+            "path": "misc.ext_in",
+            "baseline": 0,
+            "active_value": 1,
+            "timeout_ms": 30000,
+            "poll_ms": 50,
+            "hold_ms": 150,
+            "label": "集尘扩展输入"
+          },
+          "save_as": "sig"
+        },
+        {
+          "type": "print",
+          "value": "${sig.summary}",
+          "label": "集尘扩展输入信号变化与恢复"
+        },
+        {
+          "type": "assert",
+          "actual": "sig.ok",
+          "operator": "truthy",
+          "message": "集尘扩展输入信号未通过检测：详见上方「集尘扩展输入信号变化与恢复」实测结论，可点重测本项"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk2_ext_in_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk2_ext_in_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true,
+      "diagnostic_params": [
+        "monitor:ext_in"
+      ]
+    },
+    {
+      "type": "test",
+      "id": "mk4_laser_mode",
+      "name": "激光测试模式（进出检查）",
+      "protocol": "carvera",
+      "timeout_ms": 120000,
+      "retries": 0,
+      "on_fail": "continue",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk4_laser_mode_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_laser_mode_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "execute",
+          "operation": "set_tool_number",
+          "params": {
+            "tool": 8888
+          }
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "tool.number",
+            "operator": "equals",
+            "timeout_ms": 8000,
+            "poll_ms": 40,
+            "expected": 8888
+          },
+          "save_as": "mk4_laser_mode_tool_pre"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_laser_mode_tool_pre.tool.number",
+          "operator": "equals",
+          "expected": 8888,
+          "message": "当前刀号回读应为 T8888"
+        },
+        {
+          "type": "execute",
+          "operation": "laser_enter",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "laser_test_enter",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "laser.test",
+            "operator": "equals",
+            "timeout_ms": 5000,
+            "poll_ms": 40,
+            "expected": 1
+          },
+          "save_as": "mk4_laser_mode_st"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_laser_mode_st.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "激光测试模式下应保持 Idle"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_mode_st.laser.test}",
+          "operator": "equals",
+          "expected": 1,
+          "message": "激光测试模式回读 test 应为 1"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_mode_st.laser.mode}",
+          "operator": "equals",
+          "expected": 1,
+          "message": "激光模式回读 mode 应为 1"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_mode_st.laser.power}",
+          "operator": "gt",
+          "expected": 0,
+          "message": "激光测试模式弱光功率回读应大于 0（确认有测试输出）"
+        },
+        {
+          "type": "print",
+          "value": "mode=${mk4_laser_mode_st.laser.mode} test=${mk4_laser_mode_st.laser.test} power=${mk4_laser_mode_st.laser.power}%",
+          "label": "激光测试模式回读"
+        },
+        {
+          "type": "execute",
+          "operation": "laser_test_exit",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "laser.test",
+            "operator": "equals",
+            "timeout_ms": 5000,
+            "poll_ms": 40,
+            "expected": 0
+          },
+          "save_as": "mk4_laser_mode_t_off"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_mode_t_off.laser.test}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "退出激光测试模式后 test 应为 0"
+        },
+        {
+          "type": "execute",
+          "operation": "laser_exit",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "laser.mode",
+            "operator": "equals",
+            "timeout_ms": 5000,
+            "poll_ms": 40,
+            "expected": 0
+          },
+          "save_as": "mk4_laser_mode_off"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_mode_off.laser.mode}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "退出激光模式后 mode 应为 0"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk4_laser_mode_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_laser_mode_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true,
+      "diagnostic_params": [
+        "control:laser"
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "laser_test_exit",
+          "params": {
+            "timeout_ms": 5000
+          }
+        },
+        {
+          "type": "execute",
+          "operation": "laser_exit",
+          "params": {
+            "timeout_ms": 5000
+          }
+        }
+      ]
+    },
+    {
+      "type": "test",
+      "id": "mk4_laser_visual",
+      "name": "激光弱光目视",
+      "protocol": "carvera",
+      "timeout_ms": 240000,
+      "retries": 0,
+      "on_fail": "continue",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk4_laser_visual_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_laser_visual_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "execute",
+          "operation": "set_tool_number",
+          "params": {
+            "tool": 8888
+          }
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "tool.number",
+            "operator": "equals",
+            "timeout_ms": 8000,
+            "poll_ms": 40,
+            "expected": 8888
+          },
+          "save_as": "mk4_laser_visual_tool_pre"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_laser_visual_tool_pre.tool.number",
+          "operator": "equals",
+          "expected": 8888,
+          "message": "当前刀号回读应为 T8888"
+        },
+        {
+          "type": "execute",
+          "operation": "laser_enter",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "laser_test_enter",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "laser.test",
+            "operator": "equals",
+            "timeout_ms": 5000,
+            "poll_ms": 40,
+            "expected": 1
+          },
+          "save_as": "mk4_laser_visual_st"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_laser_visual_st.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "激光测试模式下应保持 Idle"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_visual_st.laser.test}",
+          "operator": "equals",
+          "expected": 1,
+          "message": "激光测试模式回读 test 应为 1"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_visual_st.laser.mode}",
+          "operator": "equals",
+          "expected": 1,
+          "message": "激光模式回读 mode 应为 1"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_visual_st.laser.power}",
+          "operator": "gt",
+          "expected": 0,
+          "message": "激光测试模式弱光功率回读应大于 0（确认有测试输出）"
+        },
+        {
+          "type": "print",
+          "value": "mode=${mk4_laser_visual_st.laser.mode} test=${mk4_laser_visual_st.laser.test} power=${mk4_laser_visual_st.laser.power}%",
+          "label": "激光测试模式回读"
+        },
+        {
+          "type": "confirm",
+          "message": "激光弱光已开启：请观察光点是否清晰、位置正常，看完点【继续】关激光。",
+          "detail": "当前进入激光测试模式（M321.2 + M323）按默认弱光输出并核验了功率>0，不发送 M325 调功率。无论光点正常与否都请点【继续】：脚本先执行 M324 退出测试模式、M322 退出激光模式并核验回读为 0，然后在下一步让您选【是/否】判定；这样即使选【否】判失败，激光也已经关闭。"
+        },
+        {
+          "type": "execute",
+          "operation": "laser_test_exit",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "laser.test",
+            "operator": "equals",
+            "timeout_ms": 5000,
+            "poll_ms": 40,
+            "expected": 0
+          },
+          "save_as": "mk4_laser_visual_t_off"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_visual_t_off.laser.test}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "退出激光测试模式后 test 应为 0"
+        },
+        {
+          "type": "execute",
+          "operation": "laser_exit",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "laser.mode",
+            "operator": "equals",
+            "timeout_ms": 5000,
+            "poll_ms": 40,
+            "expected": 0
+          },
+          "save_as": "mk4_laser_visual_off"
+        },
+        {
+          "type": "assert",
+          "actual": "${mk4_laser_visual_off.laser.mode}",
+          "operator": "equals",
+          "expected": 0,
+          "message": "退出激光模式后 mode 应为 0"
+        },
+        {
+          "type": "input",
+          "variable": "judge_laser_visual",
+          "input_mode": "yes_no",
+          "message": "刚才激光弱光光点是否清晰、位置正常？",
+          "detail": "激光模式与测试模式已退出（回读 test=0、mode=0）。刚才光点清晰可见且位置正常请选【是】；不亮、极暗看不清或位置异常请选【否】判不合格。"
+        },
+        {
+          "type": "assert",
+          "actual": "judge_laser_visual",
+          "operator": "equals",
+          "expected": 1,
+          "message": "激光弱光目视不合格（人工判定选为「否」，激光已退出）"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk4_laser_visual_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_laser_visual_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true,
+      "diagnostic_params": [
+        "control:laser"
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "laser_test_exit",
+          "params": {
+            "timeout_ms": 5000
+          }
+        },
+        {
+          "type": "execute",
+          "operation": "laser_exit",
+          "params": {
+            "timeout_ms": 5000
+          }
+        }
+      ]
+    },
+    {
+      "type": "test",
+      "id": "mk4_model_info",
+      "name": "机型与 SN 读取",
+      "protocol": "carvera",
+      "timeout_ms": 60000,
+      "retries": 0,
+      "on_fail": "continue",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk4_model_info_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_model_info_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "execute",
+          "operation": "model_info",
+          "params": {},
+          "save_as": "mi_cfg"
+        },
+        {
+          "type": "print",
+          "value": "机型=${mi_cfg.model}，探针地址=${mi_cfg.probe_address}，SN=${sn}",
+          "label": "机型与 SN"
+        },
+        {
+          "type": "assert",
+          "actual": "${mi_cfg.model}",
+          "operator": "exists",
+          "message": "未读到机型信息"
+        },
+        {
+          "type": "extract",
+          "source": "${sn}",
+          "pattern": "(\\d{7})\\s*$",
+          "variable": "machine_code7",
+          "value_type": "text",
+          "default": ""
+        },
+        {
+          "type": "assert",
+          "actual": "${machine_code7}",
+          "operator": "regex",
+          "expected": "^\\d{7}$",
+          "message": "SN 末尾应含至少 7 位数字以提取机器编号（与机器命名规则一致）"
+        },
+        {
+          "type": "print",
+          "value": "${machine_code7}",
+          "label": "机器编号（SN 末 7 位，与机器名一致）"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk4_model_info_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_model_info_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true
+    },
+    {
+      "type": "test",
+      "id": "mk4_machine_name",
+      "name": "机器命名",
+      "protocol": "carvera",
+      "timeout_ms": 300000,
+      "retries": 0,
+      "on_fail": "continue",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "unlock",
+          "params": {}
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 15000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk4_machine_name_ready"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_machine_name_ready.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "execute",
+          "operation": "set_machine_name",
+          "params": {
+            "sn": "${sn}",
+            "write": true,
+            "timeout_ms": 15000
+          },
+          "save_as": "mn_set"
+        },
+        {
+          "type": "print",
+          "value": "${mn_set.summary}",
+          "label": "机器命名写入结果"
+        },
+        {
+          "type": "assert",
+          "actual": "${mn_set.readback}",
+          "operator": "equals",
+          "expected": "${mn_set.name}",
+          "message": "config-set 后 SD 配置回读必须与目标机器名完全一致"
+        },
+        {
+          "type": "set",
+          "variable": "machine_name_target",
+          "value": "${mn_set.name}"
+        },
+        {
+          "type": "execute",
+          "operation": "softap_refresh",
+          "params": {
+            "timeout_ms": 8000,
+            "settle_ms": 600
+          },
+          "save_as": "mn_ap_refresh"
+        },
+        {
+          "type": "print",
+          "value": "${mn_ap_refresh.message}",
+          "label": "热点名免断电刷新"
+        },
+        {
+          "type": "assert",
+          "actual": "mn_ap_refresh.ok",
+          "operator": "truthy",
+          "expected": "机器热点 ap disable/enable 刷新失败"
+        },
+        {
+          "type": "print",
+          "value": "固件机制说明：WiFi 热点名已通过 ap 开关立即按新机器名刷新（无需断电）；但蓝牙广播名（MK_+机器名）只在开机 BluFi 初始化时读取一次并锁定，config-set 改配置不会改当前广播名，必须重启 ESP32 才会切到新名",
+          "label": "命名生效机制"
+        },
+        {
+          "type": "confirm",
+          "message": "请将整机断电 5 秒后重新上电（仿真器直接点【继续】）。",
+          "detail": "请给机器做整机断电重上电（关闭机器总电源 → 等约 5 秒 → 重新开机），让新蓝牙名 ${mn_set.ble_name} 生效：目标蓝牙广播名 MK_${mn_set.name}。注意软件 reset 只走 OTA 触发、LPC 软复位不重启 ESP32，都不能替代整机断电；待机器重新上电并启动后点【继续】（仿真器直接点【继续】）。点继续后脚本会自动扫蓝牙验证新广播名已出现，没断电假通过不了"
+        },
+        {
+          "type": "execute",
+          "operation": "ble_scan",
+          "params": {
+            "device_name": "${mn_set.name}",
+            "timeout_ms": 60000,
+            "scan_window_ms": 5000
+          },
+          "save_as": "mn_ble_verify"
+        },
+        {
+          "type": "print",
+          "value": "${mn_ble_verify.message}",
+          "label": "新蓝牙广播名实测"
+        },
+        {
+          "type": "assert",
+          "actual": "mn_ble_verify.found",
+          "operator": "truthy",
+          "expected": "断电重上电后电脑仍未搜到目标蓝牙名 MK_${mn_set.name}（附近蓝牙名见上一条打印，请确认确实整机断电重启过且机器名已写入）"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 120000,
+            "poll_ms": 50,
+            "expected": "Idle"
+          },
+          "save_as": "mn_reboot_idle"
+        },
+        {
+          "type": "assert",
+          "actual": "${mn_reboot_idle.state}",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "断电重启后机器通讯应在 120 秒内恢复并回 Idle（请确认已重新上电）"
+        },
+        {
+          "type": "execute",
+          "operation": "config_get",
+          "params": {
+            "key": "wifi.machine_name",
+            "timeout_ms": 15000
+          },
+          "save_as": "mn_after_reboot"
+        },
+        {
+          "type": "print",
+          "value": "重启后机器名回读：${mn_after_reboot}（目标 ${mn_set.name}）",
+          "label": "重启后机器名核验"
+        },
+        {
+          "type": "assert",
+          "actual": "${mn_after_reboot}",
+          "operator": "equals",
+          "expected": "${mn_set.name}",
+          "message": "重启后配置中的机器名与目标不一致（可能机器未真正重启加载或写入失败）"
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "timeout_ms": 10000,
+            "poll_ms": 40,
+            "expected": "Idle"
+          },
+          "save_as": "mk4_machine_name_end"
+        },
+        {
+          "type": "assert",
+          "actual": "mk4_machine_name_end.state",
+          "operator": "equals",
+          "expected": "Idle",
+          "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
+        }
+      ],
+      "retry_ask": true
+    }
+  ],
+  "subflows": {},
+  "max_retests": 10
+}

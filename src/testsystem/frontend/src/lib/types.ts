@@ -16,6 +16,7 @@ export interface User {
 }
 
 export interface ScriptInfo {
+  uid?: string;
   id: number;
   name: string;
   product_model: string;
@@ -31,6 +32,7 @@ export interface ScriptInfo {
   published?: boolean;
   /** 服务端上有待发布的草稿 */
   has_draft?: boolean;
+  draft_saved_at?: string;
   /** 草稿起草之后正式版本被更新过（发布时要先确认覆盖） */
   draft_outdated?: boolean;
   /** 已下发到几台终端 */
@@ -142,6 +144,7 @@ export interface ReportSummary {
 }
 
 export interface ReportListResponse {
+  trash_revision?: string;
   total: number;
   items: ReportSummary[];
 }

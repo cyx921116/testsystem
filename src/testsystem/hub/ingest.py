@@ -79,7 +79,17 @@ def _fresh_statistics(handler):
     return wrapper
 
 
-def _check_station(db: Any, station: str, device: Any) -> None:
+def _source_key(device: Any, record: dict[str, Any]) -> str:
+    # 只有站点转发账号能代传下游终端的身份。
+    if device["station_code"] == SITE_WIDE:
+        origin = record.get("device") if isinstance(record.get("device"), dict) else {}
+        key = str(record.get("device_key") or origin.get("device_id") or "").strip()[:64]
+        if key:
+            return key
+    return _device_key(device)
+
+
+def _check_station(db: Any, station: str, device: Any, payload: dict[str, Any]) -> None:
     """校验上传数据的工站：设备自己的工站直接放行；其他工站必须已存在于 Hub 主数据。
 
     一台服务器可以服务多个工位（各浏览器选不同工站），所以不强制工站必须等于设备 token 的工站；
@@ -89,7 +99,7 @@ def _check_station(db: Any, station: str, device: Any) -> None:
     云端的站点接入账号（工站编号为 ``*``）收到的数据是厂内 Hub 转发的，工站在厂内已经按
     厂内主数据校验过，这里不再校验——否则工站后来被删除时，补传的历史运行会在云端永远被拒。
     """
-    _CURRENT_DEVICE_KEY.set(_device_key(device))
+    _CURRENT_DEVICE_KEY.set(_source_key(device, payload))
     if not station:
         raise HTTPException(422, "缺少工站编号")
     if device["station_code"] == SITE_WIDE:
@@ -229,6 +239,46 @@ def _parse_run_attachments(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return decoded
 
 
+def _save_missing_report_media(
+    storage: Any,
+    relative_path: str,
+    images: list[dict[str, Any]],
+    attachments: list[dict[str, Any]],
+) -> None:
+    """报告正文已存在（判重命中）时，只补存此前没传上来的附件/曲线图片，不改动报告 JSON。
+
+    老版本终端可能先把不含附件/PNG 的报告传上来；升级后重发或补传历史数据时，靠这一步把随附文件补齐。
+    按 (item_id, sha256) 去重，重复执行幂等。
+    """
+    if not relative_path or (not images and not attachments):
+        return
+    try:
+        if images:
+            existing_images = {
+                (str(entry.get("item_id") or ""), str(entry.get("sha256") or ""))
+                for entry in storage.list_report_images(relative_path)
+            }
+            new_images = [
+                entry for entry in images
+                if (str(entry.get("item_id") or ""), str(entry.get("sha256") or "")) not in existing_images
+            ]
+            if new_images:
+                storage.save_report_images(relative_path, new_images)
+        if attachments:
+            existing_attachments = {
+                (str(entry.get("item_id") or ""), str(entry.get("sha256") or ""))
+                for entry in storage.list_report_attachments(relative_path)
+            }
+            new_attachments = [
+                entry for entry in attachments
+                if (str(entry.get("item_id") or ""), str(entry.get("sha256") or "")) not in existing_attachments
+            ]
+            if new_attachments:
+                storage.save_report_attachments(relative_path, new_attachments)
+    except (OSError, ValueError) as exc:
+        logger.warning("报告已存在，补存随附附件/图片失败（%s）：%s", relative_path, exc)
+
+
 def _field_int(value: Any, field: str, default: int = 0) -> int:
     """载荷里的整数字段：终端只发数字；发来别的类型按 422 拒收（带字段名），不让 ValueError 冒成 500。"""
     if value is None or value == "":
@@ -262,6 +312,9 @@ def _batch_key(station: str, payload: dict[str, Any], kind: str) -> str:
     batch_id = str(payload.get("batch_id") or "").strip()
     dev = _CURRENT_DEVICE_KEY.get("")
     prefix = f"{station}:{dev}" if dev else station
+    # 状态批次号会复用。旧快照晚到时不能把尚未发往云端的新状态合并掉。
+    if batch_id and kind in ("flash", "aging") and payload.get("seq"):
+        return f"{prefix}:{batch_id}:{payload['seq']}"
     return f"{prefix}:{batch_id}" if batch_id else f"{prefix}:{kind}:{uuid4().hex}"
 
 
@@ -269,19 +322,22 @@ def _report_managed_by(db: Any, row: Any, device: Any) -> bool:
     """这台设备能不能改这份报告的状态。
 
     站点接入账号（工站编号 ``*``）收到的数据是厂内 Hub 转发的，归属在厂内已经校验过。
-    普通终端 token 能动两类报告：本工站的（token 按工站签发，一个工站只有一台登记的终端），
-    以及这台终端自己传上来的——一台终端可以服务多个工位（各浏览器选不同工站），它替别的工站传的报告也归它管。
-    “自己传的”按运行包落库时记的设备 ID 认；没握手绑定设备 ID 的 token 认不出来，只能动本工站的。
+    同站多机按上传终端匹配。其他工站代传的报告仍归业务工站管理。
     """
     if device["station_code"] == SITE_WIDE:
         return True
-    if row["station_code"] == device["station_code"]:
-        return True
-    device_id = str(device["device_id"] or "")
-    if not device_id:
-        return False
     uploader = db.one("SELECT device_id FROM test_runs WHERE id = ?", (row["run_id"],))
-    return uploader is not None and str(uploader["device_id"] or "") == device_id
+    if uploader and uploader["device_id"] == _device_key(device):
+        return True
+    if row["station_code"] != device["station_code"]:
+        return False
+    if uploader and uploader["device_id"]:
+        registered = db.one("SELECT station_code FROM devices WHERE device_id = ?", (uploader["device_id"],))
+        if registered:
+            return registered["station_code"] != row["station_code"]
+        if device["device_id"]:
+            return False
+    return db.one("SELECT COUNT(*) FROM devices WHERE station_code = ?", (row["station_code"],))[0] == 1
 
 
 def _event_actor(payload: dict[str, Any], device: Any) -> str:
@@ -362,7 +418,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         mes_attempts = _field_int(report.get("mes_attempts"), "report.mes_attempts")
         images = _parse_run_images(payload)
         attachments = _parse_run_attachments(payload)
-        _check_station(db, station, device)
+        _check_station(db, station, device, payload)
 
         artifact_path = artifact_sha = ""
         artifact_bytes = 0
@@ -375,10 +431,16 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                 return {"ok": True, "duplicate": True, "run_id": run_id, "report_no": ""}
         else:
             artifact_sha = sha256_json(report_json)
-            existing = db.one("SELECT report_no, run_id, artifact_sha256 FROM reports WHERE report_no = ?", (report_no,))
-            if existing is not None and existing["artifact_sha256"] != artifact_sha:
+            existing = db.one(
+                "SELECT report_no, run_id, artifact_sha256, artifact_path FROM reports WHERE report_no = ?",
+                (report_no,),
+            )
+            if existing is not None and (existing["artifact_sha256"] != artifact_sha or existing["run_id"] != run_id):
                 raise HTTPException(409, f"报告 {report_no} 已存在且内容不同（报告不可修改）")
             if existing is not None:
+                _save_missing_report_media(
+                    storage, str(existing["artifact_path"] or ""), images, attachments
+                )
                 _touch_batch(db, station, payload, "run", 1)
                 return {"ok": True, "duplicate": True, "run_id": run_id, "report_no": report_no}
         # run.id 冲突的快路径：同样只是省写锁，权威结论在事务里
@@ -388,8 +450,8 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
 
         # 上报云端用原样载荷，只补上原始终端的设备 ID（test_runs.device_id 存的也是它）
         origin = payload.get("device") if isinstance(payload.get("device"), dict) else {}
-        origin_device = origin.get("device_id") or device["device_id"] or ""
-        relayed = {**payload, "device": {**origin, "device_id": origin_device, "station": station}}
+        origin_device = _CURRENT_DEVICE_KEY.get()
+        relayed = {**payload, "device_key": origin_device, "device": {**origin, "device_id": origin_device, "station": station}}
         relative: str | None = None
 
         now = utc_now()
@@ -402,11 +464,14 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                 # 新报告时，后到的事务在这里看到先到的提交，按幂等返回，不再撞唯一约束冒 500
                 if not debug:
                     stored = connection.execute(
-                        "SELECT artifact_sha256 FROM reports WHERE report_no = ?", (report_no,)
+                        "SELECT run_id, artifact_sha256, artifact_path FROM reports WHERE report_no = ?", (report_no,)
                     ).fetchone()
-                    if stored is not None and stored["artifact_sha256"] != artifact_sha:
+                    if stored is not None and (stored["artifact_sha256"] != artifact_sha or stored["run_id"] != run_id):
                         raise HTTPException(409, f"报告 {report_no} 已存在且内容不同（报告不可修改）")
                     if stored is not None:
+                        _save_missing_report_media(
+                            storage, str(stored["artifact_path"] or ""), images, attachments
+                        )
                         _touch_batch(db, station, payload, "run", 1)
                         return {"ok": True, "duplicate": True, "run_id": run_id, "report_no": report_no}
                 conflict = _run_conflict(
@@ -414,7 +479,16 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                 )
                 if conflict is not None:
                     raise conflict
-                connection.execute("DELETE FROM sn_test_leases WHERE run_id = ?", (run_id,))
+                lease = connection.execute(
+                    "SELECT sn, device_id, expires_at FROM sn_test_leases WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if lease is not None:
+                    if lease["expires_at"] > now and (
+                        lease["device_id"] != str(device["device_id"] or "")
+                        or lease["sn"] != str(run.get("sn") or "").strip() or debug
+                    ):
+                        raise HTTPException(409, "运行编号与进行中的终端测试不一致，请核对终端和 SN")
+                    connection.execute("DELETE FROM sn_test_leases WHERE run_id = ?", (run_id,))
                 if debug and connection.execute("SELECT 1 FROM test_runs WHERE id = ?", (run_id,)).fetchone() is not None:
                     # 调试运行的重复（同工站才会走到这里——别的工站已在上面被冲突检查拒掉）
                     _touch_batch(db, station, payload, "run", 1)
@@ -517,8 +591,8 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                 edge_ingest.drop_bundle(journal.data_dir, relative)
             if artifact_path:
                 discard_artifact(db, storage, artifact_path)
-            stored = db.one("SELECT artifact_sha256 FROM reports WHERE report_no = ?", (report_no,))
-            if stored is not None and stored["artifact_sha256"] == artifact_sha:
+            stored = db.one("SELECT run_id, artifact_sha256 FROM reports WHERE report_no = ?", (report_no,))
+            if stored is not None and stored["artifact_sha256"] == artifact_sha and stored["run_id"] == run_id:
                 _touch_batch(db, station, payload, "run", 1)
                 return {"ok": True, "duplicate": True, "run_id": run_id, "report_no": report_no}
             conflict = _run_conflict(db.one, run_id, station, report_no)
@@ -594,7 +668,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         """烧录记录与烧录台任务上行。"""
         db = ctx.data_for(device["site_code"])
         station = str(payload.get("station") or device["station_code"])
-        _check_station(db, station, device)
+        _check_station(db, station, device, payload)
         records = _field_list(payload, "records")
         job = payload.get("job")
         if job is not None and not isinstance(job, dict):
@@ -616,7 +690,8 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
             for item in jobs or []:
                 _upsert_flash_job(connection, station, item, now, seq)
             if journal is not None and journal.active and (records or job or jobs):
-                journal.record(connection, "flash.batch", _batch_key(station, payload, "flash"), payload)
+                journal.record(connection, "flash.batch", _batch_key(station, payload, "flash"),
+                               {**payload, "device_key": _CURRENT_DEVICE_KEY.get()})
         _touch_batch(db, station, payload, "flash", len(records) + (1 if job else 0) + len(jobs or []))
         return {"ok": True, "count": len(records) + len(jobs or [])}
 
@@ -625,7 +700,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
     def ingest_aging(payload: dict[str, Any] = Body(...), device: Any = Depends(require_device)) -> dict[str, Any]:
         """老化任务 / 通道 / 轮次上行。
 
-        - 轮次按 (工站, local_id) 幂等，重复上传不产生重复行；
+        - 轮次按 (工站, 终端, local_id) 幂等，重复上传不产生重复行；
         - 批次顶层的 ``seq``：任务 / 通道快照比已存的旧（终端重试造成的晚到）就丢弃；通道换绑了 SN 时，
           先把上一台的最终结果归档进 ``aging_segments``；
         - ``deleted`` 为真：终端删除了这个任务——打墓碑并清掉它的通道、台档案与轮次；
@@ -633,7 +708,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         """
         db = ctx.data_for(device["site_code"])
         station = str(payload.get("station") or device["station_code"])
-        _check_station(db, station, device)
+        _check_station(db, station, device, payload)
         now = utc_now()
         job = _field_object(payload, "job")
         channels = _field_list(payload, "channels")
@@ -674,23 +749,35 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                 job, channels, cycles = None, [], []
             if job:
                 dropped += _upsert_aging_job(connection, station, job, now, seq)
-                for channel in channels:
-                    dropped += _upsert_aging_channel(connection, station, job_id, channel, now, seq)
-                if payload.get("complete"):
-                    # 完整快照：终端删掉的通道（只能删从未启动过的）在这里跟着删
+                last = connection.execute(
+                    "SELECT complete_seq FROM aging_jobs WHERE station_code = ? AND job_id = ?", (station, job_id)
+                ).fetchone()
+                stale = last is not None and _is_stale(seq, last["complete_seq"])
+                if stale:
+                    dropped += len(channels)
+                else:
+                    for channel in channels:
+                        dropped += _upsert_aging_channel(connection, station, job_id, channel, now, seq)
+                if payload.get("complete") and not stale:
+                    # 全量列表只清理不比它新的行。列表为空时也要删除，不可用 NOT IN (NULL)。
                     numbers = [_field_int(item.get("channel_no"), "channels[].channel_no") for item in channels]
-                    placeholders = ",".join("?" for _ in numbers) if numbers else "NULL"
+                    missing = " AND channel_no NOT IN (" + ",".join("?" for _ in numbers) + ")" if numbers else ""
                     connection.execute(
                         "DELETE FROM aging_channels WHERE station_code = ? AND job_id = ? "
-                        f"AND channel_no NOT IN ({placeholders})",
-                        (station, job_id, *numbers),
+                        "AND (? = 0 OR seq <= ?)" + missing,
+                        (station, job_id, seq, seq, *numbers),
+                    )
+                    connection.execute(
+                        "UPDATE aging_jobs SET complete_seq = ? WHERE station_code = ? AND job_id = ?",
+                        (seq, station, job_id),
                     )
             for cycle in cycles:
                 _upsert_aging_cycle(connection, station, job_id, cycle, now)
             if job:
                 _refresh_aging_job(connection, station, job_id)
             if journal is not None and journal.active and relay:
-                journal.record(connection, "aging.batch", _batch_key(station, payload, "aging"), payload)
+                journal.record(connection, "aging.batch", _batch_key(station, payload, "aging"),
+                               {**payload, "device_key": _CURRENT_DEVICE_KEY.get()})
         _touch_batch(db, station, payload, "aging", len(channels) + len(cycles))
         return {"ok": True, "channels": len(channels), "cycles": len(cycles), "dropped": dropped}
 
@@ -700,7 +787,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         """扫码预检结果批量上行：每次扫码的放行 / 拦截结果与原因。"""
         db = ctx.data_for(device["site_code"])
         station = str(payload.get("station") or device["station_code"])
-        _check_station(db, station, device)
+        _check_station(db, station, device, payload)
         events = _field_list(payload, "events")
         now = utc_now()
         with db.transaction() as connection:
@@ -715,7 +802,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         station,
-                        (str(event.get("device_key") or "")[:64] or _CURRENT_DEVICE_KEY.get("") or _device_key(device)),
+                        _source_key(device, event),
                         local_id,
                         str(event.get("sn") or "")[:120],
                         str(event.get("product_model") or "")[:64],
@@ -741,11 +828,11 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     )
             if journal is not None and journal.active and events:
                 relay_events = [
-                    {**e, "device_key": (str(e.get("device_key") or "")[:64] or _CURRENT_DEVICE_KEY.get("") or _device_key(device))}
+                    {**e, "device_key": _source_key(device, e)}
                     if isinstance(e, dict) else e
                     for e in events
                 ]
-                journal.record(connection, "scan.batch", _batch_key(station, payload, "scan"), {**payload, "events": relay_events})
+                journal.record(connection, "scan.batch", _batch_key(station, payload, "scan"), {**payload, "device_key": _CURRENT_DEVICE_KEY.get(), "events": relay_events})
         _touch_batch(db, station, payload, "scan", len(events))
         return {"ok": True, "count": len(events)}
 
@@ -755,7 +842,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
         """审计日志批量上行。"""
         db = ctx.data_for(device["site_code"])
         station = str(payload.get("station") or device["station_code"])
-        _check_station(db, station, device)
+        _check_station(db, station, device, payload)
         records = _field_list(payload, "records")
         now = utc_now()
         with db.transaction() as connection:
@@ -766,7 +853,7 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         station,
-                        (str(record.get("device_key") or "")[:64] or _CURRENT_DEVICE_KEY.get("") or _device_key(device)),
+                        _source_key(device, record),
                         _field_int(record.get("id"), "records[].id") or _field_int(record.get("local_id"), "records[].local_id"),
                         str(record.get("created_at") or now),
                         str(record.get("username") or ""),
@@ -782,11 +869,11 @@ def create_ingest_router(ctx: HubContext) -> APIRouter:
                 )
             if journal is not None and journal.active and records:
                 relay_records = [
-                    {**r, "device_key": (str(r.get("device_key") or "")[:64] or _CURRENT_DEVICE_KEY.get("") or _device_key(device))}
+                    {**r, "device_key": _source_key(device, r)}
                     if isinstance(r, dict) else r
                     for r in records
                 ]
-                journal.record(connection, "audit.batch", _batch_key(station, payload, "audit"), {**payload, "records": relay_records})
+                journal.record(connection, "audit.batch", _batch_key(station, payload, "audit"), {**payload, "device_key": _CURRENT_DEVICE_KEY.get(), "records": relay_records})
         _touch_batch(db, station, payload, "audit", len(records))
         return {"ok": True, "count": len(records)}
 
@@ -841,11 +928,12 @@ def _upsert_control(connection: Any, run_id: str, control: dict[str, Any]) -> No
 
 def _upsert_flash(connection: Any, station: str, record: dict[str, Any], now: str) -> None:
     connection.execute(
-        "INSERT OR REPLACE INTO flash_records(station_code, local_id, run_id, item_path, sn, operator, product_model, "
+        "INSERT OR REPLACE INTO flash_records(station_code, device_key, local_id, run_id, item_path, sn, operator, product_model, "
         "firmware_name, firmware_version, firmware_sha256, backend, ok, message, duration_ms, details_json, "
-        "finished_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "finished_at, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             station,
+            _CURRENT_DEVICE_KEY.get(),
             _field_int(record.get("local_id"), "records[].local_id") or _field_int(record.get("id"), "records[].id"),
             record.get("run_id"),
             record.get("item_path"),
@@ -922,18 +1010,20 @@ def _upsert_flash_job(connection: Any, station: str, job: dict[str, Any], now: s
     if local_id <= 0:
         return
     previous = connection.execute(
-        "SELECT seq FROM flash_jobs WHERE station_code = ? AND local_id = ?", (station, local_id)
+        "SELECT seq FROM flash_jobs WHERE station_code = ? AND device_key = ? AND local_id = ?",
+        (station, _CURRENT_DEVICE_KEY.get(), local_id)
     ).fetchone()
     if previous is not None and _is_stale(seq, previous["seq"]):
         return
     details = job.get("details") if isinstance(job.get("details"), dict) else {}
     connection.execute(
-        "INSERT OR REPLACE INTO flash_jobs(station_code, local_id, profile, backend, manual, firmware_name, "
+        "INSERT OR REPLACE INTO flash_jobs(station_code, device_key, local_id, profile, backend, manual, firmware_name, "
         "firmware_version, firmware_sha256, sn, target, product_model, operator, status, progress, message, "
         "duration_ms, details_json, created_at, started_at, finished_at, received_at, seq) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             station,
+            _CURRENT_DEVICE_KEY.get(),
             local_id,
             str(job.get("profile") or "")[:64],
             str(job.get("backend") or "")[:32],
@@ -965,14 +1055,14 @@ def _upsert_aging_job(connection: Any, station: str, job: dict[str, Any], now: s
     if not job_id:
         return 0
     previous = connection.execute(
-        "SELECT seq FROM aging_jobs WHERE station_code = ? AND job_id = ?", (station, job_id)
+        "SELECT seq, complete_seq FROM aging_jobs WHERE station_code = ? AND job_id = ?", (station, job_id)
     ).fetchone()
     if previous is not None and _is_stale(seq, previous["seq"]):
         return 1
     connection.execute(
         "INSERT OR REPLACE INTO aging_jobs(station_code, job_id, name, product_model, script_name, "
-        "script_version, operator, config_json, created_at, ended_at, received_at, seq) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "script_version, operator, config_json, created_at, ended_at, received_at, seq, complete_seq) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             station,
             job_id,
@@ -986,6 +1076,7 @@ def _upsert_aging_job(connection: Any, station: str, job: dict[str, Any], now: s
             None,
             now,
             seq,
+            previous["complete_seq"] if previous else 0,
         ),
     )
     return 0
@@ -1074,11 +1165,12 @@ def _upsert_aging_channel(
 
 def _upsert_aging_cycle(connection: Any, station: str, job_id: str, cycle: dict[str, Any], now: str) -> None:
     connection.execute(
-        "INSERT OR REPLACE INTO aging_cycles(station_code, local_id, job_id, channel_no, cycle_no, sn, "
+        "INSERT OR REPLACE INTO aging_cycles(station_code, device_key, local_id, job_id, channel_no, cycle_no, sn, "
         "status, started_at, duration_ms, message, values_json, steps_json, script_name, script_version, received_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             station,
+            _CURRENT_DEVICE_KEY.get(),
             _field_int(cycle.get("id"), "cycles[].id") or _field_int(cycle.get("local_id"), "cycles[].local_id"),
             str(cycle.get("job_id") or job_id),
             _field_int(cycle.get("channel_no"), "cycles[].channel_no"),

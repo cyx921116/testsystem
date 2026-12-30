@@ -282,7 +282,7 @@ class ConsoleAuditLog:
                 role=str(user.get("role") or ""),
                 ip=client[0] if client else "",
                 target=f"{method} {template}" if denied else target,
-                detail={} if denied else {"params": params, **picked},
+                detail={} if denied else {"params": params, **picked, **(scope.get("state") or {}).get("change", {})},
                 success=200 <= status_code < 400,
             )
         except Exception:  # noqa: BLE001

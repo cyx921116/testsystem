@@ -24,22 +24,24 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import Depends, APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from ..change_note import require_change_note
 from ..compiler import ID_PATTERN, STATION_CODE_PATTERN, ScriptValidationError, compile_script, lint_script
 from ..data_codec import DataCodecError, build_frame
 from ..flow_table import FlowTableError, export_workbook, import_table, template_workbook
 from ..protocol_definitions import DEFAULT_PROTOCOL_CONFIGS, PRESET_COMM_ITEMS
 from ..protocols import protocol_type_info
-from ..utils import _utc_text, attachment_headers, json_dumps, new_id, utc_now
+from ..utils import _utc_text, attachment_headers, json_dumps, new_id, trash_revision, utc_now
 from .config import utc_offset_minutes
 from .context import HubContext
 from .devices import SITE_WIDE
 from .firmware import firmware_resolver
 from .live import OFFLINE_AFTER_S
 from .master import _comm_items as flow_comm_items
+from .master import checked_draft, next_draft_stamp
 from .master import _validate_flow, db_has_products, entity_payload, flow_step_count, next_flow_numeric_id
 from .stats_common import flow_names, note_data_changed
 from .storage import discard_artifact
@@ -67,7 +69,7 @@ _REPORT_FETCH_CAP = 2000
 _REPORT_COLUMNS = (
     "report_no, run_id, station_code, sn, product_model, flow_uid, flow_version, status, summary_json, "
     "started_at, finished_at, duration_ms, mes_status, mes_attempts, mes_response, uploaded_at, "
-    "deleted_at, deleted_by"
+    "deleted_at, deleted_by, (SELECT device_id FROM test_runs WHERE id = reports.run_id) AS device_id"
 )
 _MASTER = {
     # 路由名: (主数据实体, 中文名)
@@ -87,6 +89,7 @@ class DraftPayload(ScriptPayload):
     """保存草稿：``expected_draft_at`` 是打开时的草稿保存时间，别人在这期间保存过就拒绝（409）；
     ``rebase`` 表示已经和最新正式版本对比过，把草稿的基线换成当前正式版本。"""
 
+    expected_version: int | None = Field(default=None, ge=0)
     expected_draft_at: str | None = Field(default=None, max_length=64)
     rebase: bool = False
 
@@ -94,6 +97,8 @@ class DraftPayload(ScriptPayload):
 class MoveScriptPayload(BaseModel):
     """移动流程归属请求体：只改目标产品与工站。"""
 
+    expected_version: int | None = None
+    expected_draft_at: str | None = None
     product_model: str = Field(default="", max_length=64)
     station_code: str = Field(default="", max_length=64)
 
@@ -181,6 +186,7 @@ def _flow_view(row: Any, draft: dict[str, Any] | None, *, site: str, created_at:
         "revision": int(row["revision"]),
         "published": published,
         "has_draft": draft is not None,
+        "draft_saved_at": draft["saved_at"] if draft else "",
         "draft_outdated": outdated,
     }
 
@@ -246,10 +252,13 @@ def _locate(ctx: HubContext, script_id: int, site: str = "") -> tuple[str, Any, 
     return matches[0]
 
 
-def _detail(ctx: HubContext, site: str, db: Any, row: Any, *, view: str = "") -> dict[str, Any]:
+def _detail(ctx: HubContext, site: str, db: Any, row: Any, *, view: str = "", connection: Any = None) -> dict[str, Any]:
     """单个流程的完整输出：``definition`` 是编辑时该用的那份（有草稿用草稿，否则用正式版本）。"""
     uid = str(row["uid"])
-    draft = _draft_view(db.one("SELECT * FROM flow_drafts WHERE uid = ?", (uid,)))
+    if connection is None:
+        draft = _draft_view(db.one("SELECT * FROM flow_drafts WHERE uid = ?", (uid,)))
+    else:
+        draft = _draft_view(checked_draft(connection, uid, None))
     created = db.one("SELECT MIN(created_at) AS created_at FROM flow_versions WHERE uid = ?", (uid,))["created_at"]
     item = _flow_view(row, draft, site=site, created_at=created or "")
     published_definition = _loads(row["definition_json"]) if int(row["version"]) > 0 else {}
@@ -334,7 +343,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
                 items.append(item)
         return items
 
-    @router.post("/scripts", status_code=201)
+    @router.post("/scripts", status_code=201, dependencies=[Depends(require_change_note)])
     def create_script(payload: ScriptPayload, request: Request) -> dict[str, Any]:
         """新建流程：建一条还没发布过的流程和它的草稿。此时终端看不到，发布后才下发。"""
         require_writable(ctx)
@@ -358,7 +367,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
                 (uid, meta["name"], meta["product_model"], meta["station_code"],
                  json_dumps(payload.definition), _username(request), now),
             )
-        return _detail(ctx, "", db, _flow_row(db, flow_id))
+            saved = connection.execute("SELECT * FROM flows WHERE uid = ?", (uid,)).fetchone()
+            return _detail(ctx, "", db, saved, connection=connection)
 
     @router.post("/scripts/validate")
     def validate_script(payload: ScriptPayload) -> dict[str, Any]:
@@ -469,7 +479,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         code, db, row = _locate(ctx, script_id, site)
         return _detail(ctx, code, db, row, view=view)
 
-    @router.put("/scripts/{script_id}")
+    @router.put("/scripts/{script_id}", dependencies=[Depends(require_change_note)])
     def save_draft(script_id: int, payload: DraftPayload, request: Request) -> dict[str, Any]:
         """保存草稿：只写草稿表，不动正式版本、不下发。多人同时编辑同一份草稿时后保存的会被拒（409）。"""
         require_writable(ctx)
@@ -477,14 +487,21 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         row = _flow_row(db, script_id)
         uid = str(row["uid"])
         meta = _draft_meta(payload.definition)
-        draft = db.one("SELECT * FROM flow_drafts WHERE uid = ?", (uid,))
-        if draft is not None and payload.expected_draft_at and str(draft["saved_at"]) != payload.expected_draft_at:
-            raise HTTPException(409, {"message": "这份草稿刚被别人保存过，请重新打开后再改", "draft": _draft_view(draft)})
-        # 基线：接着现有草稿的基线走（它记的是起草时的正式版本）；第一次保存或明确 rebase 时取当前正式版本
-        base = int(row["revision"]) if draft is None or payload.rebase else int(draft["base_revision"])
-        now = utc_now()
         username = _username(request)
         with db.transaction() as connection:
+            # 版本比较和写入使用同一把 SQLite 写锁，包括从无草稿到第一次保存。
+            current = connection.execute("SELECT revision, version FROM flows WHERE uid = ? AND deleted_at IS NULL", (uid,)).fetchone()
+            if current is None:
+                raise HTTPException(404, "流程已删除")
+            draft = connection.execute("SELECT * FROM flow_drafts WHERE uid = ?", (uid,)).fetchone()
+            stamp = str(draft["saved_at"]) if draft is not None else ""
+            if payload.expected_draft_at is not None and stamp != payload.expected_draft_at:
+                raise HTTPException(409, {"message": "草稿已被更新或发布，请重新打开后再改", "draft": _draft_view(draft)})
+            if payload.expected_version is not None:
+                if current["version"] != payload.expected_version:
+                    raise HTTPException(409, "正式版本已变化，请先导出本地修改并重新打开流程")
+            base = int(current["revision"]) if draft is None or payload.rebase else int(draft["base_revision"])
+            now = next_draft_stamp(stamp)
             connection.execute(
                 "INSERT INTO flow_drafts(uid, name, product_model, station_code, definition_json, base_revision, "
                 "saved_by, saved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
@@ -503,7 +520,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
                 (meta["name"], meta["product_model"], meta["station_code"],
                  flow_step_count(payload.definition), now, uid),
             )
-        return _detail(ctx, "", db, _flow_row(db, script_id))
+            saved = connection.execute("SELECT * FROM flows WHERE uid = ?", (uid,)).fetchone()
+            return _detail(ctx, "", db, saved, connection=connection)
 
     def _check_move_target(product_model: str, station_code: str) -> None:
         """未发布流程移动时的主数据校验（草稿可能尚未编译通过，这里只查产品与工站绑定）。"""
@@ -520,7 +538,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             if station_product and station_product != product_model:
                 raise HTTPException(422, f"工站 {station_code} 属于产品 {station_product}，与流程产品不一致")
 
-    @router.post("/scripts/{script_id}/move")
+    @router.post("/scripts/{script_id}/move", dependencies=[Depends(require_change_note)])
     def move_script(script_id: int, payload: MoveScriptPayload, request: Request) -> dict[str, Any]:
         """移动流程到其他产品/工站：正式流程立即升版本下发（保留启用状态）；未发布流程直接改草稿归属。
 
@@ -534,29 +552,39 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         station_code = payload.station_code.strip()
         if not product_model:
             raise HTTPException(422, "流程必须绑定产品型号")
+        if payload.expected_version is not None and payload.expected_version != row["version"]:
+            raise HTTPException(409, "正式版本已变化，请刷新后再移动")
+        draft = db.one("SELECT * FROM flow_drafts WHERE uid = ?", (uid,))
+        stamp = str(draft["saved_at"]) if draft else ""
+        if payload.expected_draft_at is not None and payload.expected_draft_at != stamp:
+            raise HTTPException(409, "草稿已变更，请刷新后再移动")
         if product_model == str(row["product_model"] or "") and station_code == str(row["station_code"] or ""):
             return {
                 "message": "流程归属未变化", "flow": _detail(ctx, "", db, row),
                 "revision": int(row["revision"]), "changed": False,
             }
-        now = utc_now()
         if int(row["version"]) == 0:
-            draft = db.one("SELECT * FROM flow_drafts WHERE uid = ?", (uid,))
-            base_definition = _loads(draft["definition_json"]) if draft is not None else {}
+            if draft is None:
+                raise HTTPException(409, "未找到草稿，请刷新后再移动")
+            now = next_draft_stamp(stamp)
+            base_definition = _loads(draft["definition_json"])
             candidate = {**base_definition, "product_model": product_model, "station_code": station_code}
             meta = _draft_meta(candidate)
             _check_move_target(product_model, station_code)
             with db.transaction() as connection:
-                connection.execute(
-                    "UPDATE flows SET name = ?, product_model = ?, station_code = ?, updated_at = ? WHERE uid = ?",
+                checked_draft(connection, uid, stamp)
+                moved = connection.execute(
+                    "UPDATE flows SET name = ?, product_model = ?, station_code = ?, updated_at = ? "
+                    "WHERE uid = ? AND version = 0 AND deleted_at IS NULL",
                     (meta["name"], product_model, station_code, now, uid),
                 )
-                if draft is not None:
-                    connection.execute(
-                        "UPDATE flow_drafts SET name = ?, product_model = ?, station_code = ?, definition_json = ?, "
-                        "saved_at = ? WHERE uid = ?",
-                        (meta["name"], product_model, station_code, json_dumps(candidate), now, uid),
-                    )
+                if not moved.rowcount:
+                    raise HTTPException(409, "流程已变化，请刷新后再移动")
+                connection.execute(
+                    "UPDATE flow_drafts SET name = ?, product_model = ?, station_code = ?, definition_json = ?, "
+                    "saved_at = ?, saved_by = ? WHERE uid = ?",
+                    (meta["name"], product_model, station_code, json_dumps(candidate), now, _username(request), uid),
+                )
             updated = _flow_row(db, script_id)
             return {
                 "message": f"流程「{meta['name']}」已移动到 {product_model} / {station_code or '不限工站'}（草稿，发布后下发）",
@@ -578,27 +606,17 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             _validate_flow(db, uid, data, _resolver(ctx, db))
         except HTTPException as exc:
             raise HTTPException(exc.status_code, _validation_errors(exc)) from exc
-        result = ctx.apply(db, "flow", uid, "upsert", data, int(row["revision"]), actor=_username(request))
+        result = ctx.apply(db, "flow", uid, "upsert", data, int(row["revision"]),
+                           actor=_username(request), move_draft_at=stamp)
         new_revision = int(result["revision"])
-        draft = db.one("SELECT * FROM flow_drafts WHERE uid = ?", (uid,))
-        if draft is not None:
-            draft_definition = _loads(draft["definition_json"])
-            draft_definition["product_model"] = product_model
-            draft_definition["station_code"] = station_code
-            with db.transaction() as connection:
-                connection.execute(
-                    "UPDATE flow_drafts SET product_model = ?, station_code = ?, definition_json = ?, base_revision = ?, "
-                    "saved_at = ? WHERE uid = ?",
-                    (product_model, station_code, json_dumps(draft_definition), new_revision, now, uid),
-                )
         flow = _detail(ctx, "", db, _flow_row(db, script_id))
         return {
             "message": f"流程「{row['name']}」已移动到 {product_model} / {station_code or '不限工站'}（v{flow['version']}），正在下发到各终端",
             "flow": flow, "revision": new_revision, "changed": True,
         }
 
-    @router.post("/scripts/{script_id}/publish")
-    def publish_script(script_id: int, request: Request) -> dict[str, Any]:
+    @router.post("/scripts/{script_id}/publish", dependencies=[Depends(require_change_note)])
+    def publish_script(script_id: int, request: Request, expected_draft_at: str | None = Query(None, max_length=64)) -> dict[str, Any]:
         """发布：完整校验 → 内容变了版本 +1 并启用 → 写变更日志、唤醒终端的长轮询 → 清掉草稿。
 
         起草之后正式版本被更新过时拒绝（409，带正式版本的信息）；确认要覆盖就带 ``rebase`` 重新保存后再发布。
@@ -610,6 +628,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         draft = db.one("SELECT * FROM flow_drafts WHERE uid = ?", (uid,))
         if draft is None:
             raise HTTPException(409, "没有待发布的修改" if int(row["version"]) > 0 else "流程还没有内容：先保存草稿再发布")
+        if expected_draft_at is not None and expected_draft_at != str(draft["saved_at"]):
+            raise HTTPException(409, "待发布的草稿已改变，请重新打开并复核内容")
         current_version = int(row["version"])
         data = {
             "name": str(draft["name"]),
@@ -642,8 +662,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             )
         if not unchanged:
             data["version"] = current_version + 1
-        result = ctx.apply(db, "flow", uid, "upsert", data, int(row["revision"]), actor=_username(request))
-        db.execute("DELETE FROM flow_drafts WHERE uid = ?", (uid,))
+        result = ctx.apply(db, "flow", uid, "upsert", data, int(row["revision"]),
+                           actor=_username(request), publish_draft_at=str(draft["saved_at"]))
         flow = _detail(ctx, "", db, _flow_row(db, script_id))
         changed = not unchanged or not bool(row["enabled"])
         if unchanged and bool(row["enabled"]):
@@ -655,19 +675,22 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         return {"message": message, "flow": flow, "revision": int(result["revision"]), "changed": changed}
 
     @router.post("/scripts/{script_id}/draft/discard")
-    def discard_draft(script_id: int) -> dict[str, Any]:
+    def discard_draft(script_id: int, expected_draft_at: str | None = None) -> dict[str, Any]:
         """放弃草稿：已发布流程的正式版本不受影响；从没发布过的流程连同草稿行一起从流程库移除，不留空壳。"""
         require_writable(ctx)
         db = ctx.data_for("")
         row = _flow_row(db, script_id)
         uid = str(row["uid"])
-        if int(row["version"]) == 0:
-            with db.transaction() as connection:
-                connection.execute("DELETE FROM flow_drafts WHERE uid = ?", (uid,))
+        with db.transaction() as connection:
+            checked_draft(connection, uid, expected_draft_at)
+            current = connection.execute("SELECT * FROM flows WHERE uid = ? AND deleted_at IS NULL", (uid,)).fetchone()
+            if current is None or current["revision"] != row["revision"]:
+                raise HTTPException(409, "流程已变化，请重新打开后再操作")
+            connection.execute("DELETE FROM flow_drafts WHERE uid = ?", (uid,))
+            if int(current["version"]) == 0:
                 connection.execute("DELETE FROM flows WHERE uid = ? AND version = 0", (uid,))
-            return {"ok": True, "deleted": True, "id": script_id, "name": row["name"],
-                    "message": f"未发布草稿「{row['name']}」已移除"}
-        db.execute("DELETE FROM flow_drafts WHERE uid = ?", (uid,))
+                return {"ok": True, "deleted": True, "id": script_id, "name": current["name"],
+                        "message": f"未发布草稿「{current['name']}」已移除"}
         return {"ok": True, "flow": _detail(ctx, "", db, row)}
 
     def set_enabled(script_id: int, enabled: bool, request: Request) -> dict[str, Any]:
@@ -1015,6 +1038,8 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             "product_model": row["product_model"],
             "station": row["station_code"],
             "station_code": row["station_code"],
+            "device_id": row["device_id"] or "",
+            "flow_uid": row["flow_uid"],
             "script_name": names.get(str(row["flow_uid"] or ""), ""),
             "script_version": row["flow_version"],
             "status": row["status"],
@@ -1041,6 +1066,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         date_from: str = Query(default="", max_length=10),
         date_to: str = Query(default="", max_length=10),
         deleted: bool = False,
+        include_revision: bool = False,
         site: str = Query(default="", max_length=64),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
@@ -1057,24 +1083,29 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         clause = " AND ".join(conditions)
         total = 0
         merged: list[tuple[str, Any]] = []
+        extra = {}
         for code, db, _storage in ctx.targets(site):
-            total += int(db.one(f"SELECT COUNT(*) AS count FROM reports WHERE {clause}", tuple(params))["count"])
-            merged.extend(
-                (code, row)
-                for row in db.all(
-                    f"SELECT {_REPORT_COLUMNS} FROM reports WHERE {clause} "
-                    "ORDER BY finished_at DESC, report_no DESC LIMIT ?",
-                    (*params, min(offset + limit, _REPORT_FETCH_CAP)),
+            with db.session() as connection:
+                connection.execute("BEGIN")
+                total += connection.execute(f"SELECT COUNT(*) FROM reports WHERE {clause}", tuple(params)).fetchone()[0]
+                merged.extend(
+                    (code, row)
+                    for row in connection.execute(
+                        f"SELECT {_REPORT_COLUMNS} FROM reports WHERE {clause} "
+                        "ORDER BY finished_at DESC, report_no DESC LIMIT ?",
+                        (*params, min(offset + limit, _REPORT_FETCH_CAP)),
+                    )
                 )
-            )
+                if deleted and include_revision and not ctx.cloud and len(conditions) == 1:
+                    extra["trash_revision"] = trash_revision(connection)
         merged.sort(key=lambda pair: (str(pair[1]["finished_at"] or ""), str(pair[1]["report_no"])), reverse=True)
         page = merged[offset : offset + limit]
-        names: dict[str, str] = {}
+        names: dict[str, dict[str, str]] = {}
         for code, db, _storage in ctx.targets(site):
             uids = sorted({str(row["flow_uid"]) for site_code, row in page if site_code == code and row["flow_uid"]})
             if uids:
-                names.update(flow_names(db, uids))
-        return {"total": total, "items": [report_item(row, code, names) for code, row in page]}
+                names[code] = flow_names(db, uids)
+        return {"total": total, "items": [report_item(row, code, names.get(code, {})) for code, row in page], **extra}
 
     def locate_report(report_no: str, request: Request, site: str) -> tuple[str, Any, Any, Any]:
         """按报告号找报告：云端不指定站点时在各站点里找，只有一个站点有就返回它。回收站里的只有管理员能看。
@@ -1184,11 +1215,14 @@ def create_console_router(ctx: HubContext) -> APIRouter:
             raise HTTPException(409, "报告已经在回收站里")
         now = utc_now()
         with db.transaction() as connection:
-            connection.execute(
-                "UPDATE reports SET deleted_at = ?, deleted_by = ? WHERE report_no = ?", (now, _username(request), report_no)
+            changed = connection.execute(
+                "UPDATE reports SET deleted_at = ?, deleted_by = ? WHERE report_no = ? AND deleted_at IS NULL",
+                (now, _username(request), report_no),
             )
+            if not changed.rowcount:
+                raise HTTPException(409, "报告状态已变化，请刷新后再操作")
+            fresh = connection.execute(f"SELECT {_REPORT_COLUMNS} FROM reports WHERE report_no = ?", (report_no,)).fetchone()
             journal_state(connection, request, report_no, "delete", str(row["run_id"] or ""))
-        fresh = db.one(f"SELECT {_REPORT_COLUMNS} FROM reports WHERE report_no = ?", (report_no,))
         # 删除后这份报告不再计入统计：看板与统计页的缓存立即失效（恢复 / 彻底删除同理）
         note_data_changed()
         return {"message": f"报告 {report_no} 已移入回收站", "report": report_item(fresh, code, {})}
@@ -1201,11 +1235,14 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         if not row["deleted_at"]:
             raise HTTPException(409, "报告不在回收站里")
         with db.transaction() as connection:
-            connection.execute(
-                "UPDATE reports SET deleted_at = NULL, deleted_by = NULL WHERE report_no = ?", (report_no,)
+            changed = connection.execute(
+                "UPDATE reports SET deleted_at = NULL, deleted_by = NULL WHERE report_no = ? AND deleted_at IS NOT NULL",
+                (report_no,),
             )
+            if not changed.rowcount:
+                raise HTTPException(409, "报告状态已变化，请刷新后再操作")
+            fresh = connection.execute(f"SELECT {_REPORT_COLUMNS} FROM reports WHERE report_no = ?", (report_no,)).fetchone()
             journal_state(connection, request, report_no, "restore", str(row["run_id"] or ""))
-        fresh = db.one(f"SELECT {_REPORT_COLUMNS} FROM reports WHERE report_no = ?", (report_no,))
         note_data_changed()
         return {"message": f"报告 {report_no} 已恢复", "report": report_item(fresh, code, {})}
 
@@ -1220,22 +1257,34 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         if not row["deleted_at"]:
             raise HTTPException(409, "只能彻底删除回收站里的报告")
         with db.transaction() as connection:
-            connection.execute("DELETE FROM reports WHERE report_no = ?", (report_no,))
+            changed = connection.execute(
+                "DELETE FROM reports WHERE report_no = ? AND deleted_at IS NOT NULL", (report_no,)
+            )
+            if not changed.rowcount:
+                raise HTTPException(409, "报告已移出回收站，请刷新后再操作")
             journal_state(connection, request, report_no, "purge", str(row["run_id"] or ""))
         discard_artifact(db, storage, str(row["artifact_path"] or ""))
         note_data_changed()
         return {"ok": True, "report_no": report_no, "message": f"报告 {report_no} 已彻底删除"}
 
     @router.post("/reports/empty-trash")
-    def empty_trash(request: Request, site: str = Query(default="", max_length=64)) -> dict[str, Any]:
+    def empty_trash(
+        request: Request, site: str = Query(default="", max_length=64),
+        expected_count: int | None = Query(default=None, ge=0),
+        expected_revision: str | None = Query(default=None, max_length=64),
+    ) -> dict[str, Any]:
         """清空回收站（管理员）：彻底删除全部已删除的报告及其文件。"""
         require_writable(ctx)
         count = 0
         for code, db, storage in ctx.targets(site):
-            rows = db.all("SELECT report_no, run_id, artifact_path FROM reports WHERE deleted_at IS NOT NULL")
-            if not rows:
-                continue
             with db.transaction() as connection:
+                rows = connection.execute(
+                    "SELECT report_no, run_id, artifact_path FROM reports WHERE deleted_at IS NOT NULL"
+                ).fetchall()
+                if expected_revision is not None and expected_revision != trash_revision(connection):
+                    raise HTTPException(409, "回收站内容已变化，请刷新并重新确认")
+                if expected_count is not None and len(rows) != expected_count:
+                    raise HTTPException(409, "回收站报告数量已变化，请刷新并重新确认")
                 for row in rows:
                     connection.execute("DELETE FROM reports WHERE report_no = ?", (row["report_no"],))
                     journal_state(connection, request, str(row["report_no"]), "purge", str(row["run_id"] or ""))

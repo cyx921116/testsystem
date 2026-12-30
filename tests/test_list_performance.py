@@ -48,7 +48,7 @@ def make_flow(client: TestClient, name: str) -> dict:
             for index in range(1, 4)
         ],
     }
-    saved = client.post("/api/scripts", json={"definition": definition})
+    saved = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_list_performance"}, json={"definition": definition})
     assert saved.status_code == 201, saved.text
     return saved.json()
 
@@ -77,7 +77,7 @@ def test_script_list_returns_summary_with_step_count(isolated_api: Database) -> 
 
     # 保存新版本后 step_count 跟着更新（3 项 → 2 项）
     updated = dict(detail["definition"], steps=detail["definition"]["steps"][:2])
-    assert client.put(f"/api/scripts/{saved['id']}", json={"definition": updated}).json()["step_count"] == 2
+    assert client.put(f"/api/scripts/{saved['id']}", headers={"X-Change-Note": "Regression: test_list_performance"}, json={"definition": updated}).json()["step_count"] == 2
 
 
 def test_step_count_backfilled_for_legacy_rows(isolated_api: Database) -> None:

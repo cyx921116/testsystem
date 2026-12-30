@@ -388,7 +388,7 @@ def test_v2_run_writes_progress_onto_path_identified_item(tmp_path, monkeypatch)
             }],
         }],
     }
-    created = client.post("/api/scripts", json={"definition": flow})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_transfer_progress"}, json={"definition": flow})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scan = client.post("/api/test-runs/scan", json={"sn": "V2PROG0001", "script_id": script_id})

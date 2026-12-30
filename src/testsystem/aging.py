@@ -332,9 +332,13 @@ class AgingManager:
             self._thread.join(2)
         with self._lock:
             self._cancelled.clear()
-            leftovers = [*self._active.values(), *self._discarding]
-            self._active.clear()
+            leftovers = list(self._active.values())
+            discarded = list(self._discarding)
             self._discarding.clear()
+        for entry in discarded:
+            self._kill(entry)
+            entry.conn.close()
+            self._finish_cancelled(entry)
         for entry in leftovers:
             self._kill(entry)
             self._finish(entry, "STOPPED", "服务停止")
@@ -343,11 +347,14 @@ class AgingManager:
         """通道是否正在运行（含排队等待与正在拉起进程）。"""
         key = (job_id, channel_no)
         with self._lock:
-            return key in self._active or key in self._spawning or self._is_pending(job_id, channel_no)
+            return key in self._active or self._is_pending(job_id, channel_no)
 
     def _is_pending(self, job_id: str, channel_no: int) -> bool:
         key = (job_id, channel_no)
-        return any((item[0], item[1]) == key for item in self._pending) or key in self._spawning
+        # 被取消的旧进程只保留设备占用，不阻止同一通道重新排队（扫码和按钮一致）。
+        return any((item[0], item[1]) == key for item in self._pending) or (
+            key in self._spawning and key not in self._cancelled
+        )
 
     # ---------------------------------------------------------------- 监视线程
 
@@ -365,7 +372,9 @@ class AgingManager:
 
     def _poll_once(self) -> None:
         with self._lock:
-            pending, self._pending = self._pending, []
+            # 同一通道的重启可以立刻受理，但要等旧子进程回收完才能实际拉起。
+            pending = [item for item in self._pending if item[:2] not in self._spawning]
+            self._pending = [item for item in self._pending if item[:2] in self._spawning]
             # 取走的条目转到 _spawning：拉起进程期间对外的状态仍是“运行中”，停止请求能找到它
             for job_id, channel_no, spec in pending:
                 self._spawning[(job_id, channel_no)] = spec
@@ -417,7 +426,6 @@ class AgingManager:
                 cancelled = key in self._cancelled
                 self._cancelled.discard(key)
             if not cancelled:
-                # 拉起途中被停止过的通道，状态已由停止请求收尾，这里不再覆盖
                 self._finish_row(job_id, channel_no, "ERROR", f"通道进程启动失败：{exc}")
             return
         entry = _Running(
@@ -425,12 +433,12 @@ class AgingManager:
             watchdog_seconds(spec["steps"], float(spec["settings"]["interval_s"])), _spec_resources(spec),
         )
         with self._lock:
-            self._spawning.pop(key, None)
             cancelled = key in self._cancelled
-            self._cancelled.discard(key)
             if cancelled:
+                # 保留资源占用直到旧进程退出，下一轮监督循环才会拉起同通道的新任务。
                 self._discarding.append(entry)
             else:
+                self._spawning.pop(key, None)
                 self._active[key] = entry
         if cancelled:
             # 进程刚起来：直接发停止命令（它在第一轮开始前会先看停止标志），之后由 _reap_discarded 回收
@@ -441,20 +449,29 @@ class AgingManager:
             (process.pid, "通道运行中", job_id, channel_no),
         )
 
+    def _finish_cancelled(self, entry: _Running) -> None:
+        key = (entry.job_id, entry.channel_no)
+        with self._lock:
+            # 停止请求已写 STOPPED，不能覆盖随后已重新入队的 RUNNING。
+            self._spawning.pop(key, None)
+            self._cancelled.discard(key)
+
     def _reap_discarded(self) -> None:
         """回收“启动即取消”的子进程：自行退出的关管道；超过宽限期仍不退的强制结束。"""
         now = time.monotonic()
         with self._lock:
             remaining: list[_Running] = []
             for entry in self._discarding:
-                if entry.process is not None and entry.process.is_alive() and now - (entry.stop_at or now) < STOP_GRACE_S:
+                if entry.process is not None and entry.process.is_alive():
+                    if now - (entry.stop_at or now) >= STOP_GRACE_S:
+                        self._kill(entry)
                     remaining.append(entry)
-                    continue
-                self._kill(entry)
+                    continue  # 等实际退出后再允许重新占用设备
                 try:
                     entry.conn.close()
                 except OSError:
                     pass
+                self._finish_cancelled(entry)
             self._discarding = remaining
 
     def _drain(self, entry: _Running) -> None:
@@ -1413,11 +1430,11 @@ class AgingManager:
                 # 进程正在拉起：记下取消，进程一起来监视线程就让它退出（不会进入运行表）
                 self._cancelled.add(key)
                 cancelled = True
-        if cancelled:
-            self._finish_row(job_id, channel_no, "STOPPED", "启动已取消")
-        elif entry is not None:
+            if cancelled:
+                self._finish_row(job_id, channel_no, "STOPPED", "启动已取消")
+        if not cancelled and entry is not None:
             self._request_stop(entry)
-        else:
+        elif not cancelled:
             # 不在运行表里但库里是 RUNNING：残留状态，直接收尾
             self._finish_row(job_id, channel_no, "STOPPED", "通道未在运行，已停止")
         return self.get_job(job_id)
@@ -1430,15 +1447,16 @@ class AgingManager:
             entries = [self._active[key] for key in keys & set(self._active)]
             pending = [item for item in self._pending if item[0] == job_id]
             self._pending = [item for item in self._pending if item[0] != job_id]
+            cancelled = {item[1] for item in pending}
             for key in keys & set(self._spawning):
                 self._cancelled.add(key)
+                cancelled.add(key[1])
+            for number in cancelled:
+                self._finish_row(job_id, number, "STOPPED", "启动已取消")
             # 库里是 RUNNING、但既没在运行也没在启动的通道：残留状态，直接收尾
             stale = self.db.all(
                 "SELECT channel_no FROM aging_channels WHERE job_id = ? AND status = 'RUNNING'", (job_id,)
             )
-        cancelled = [item[1] for item in pending] + [key[1] for key in keys & set(self._spawning)]
-        for number in cancelled:
-            self._finish_row(job_id, number, "STOPPED", "启动已取消")
         for entry in entries:
             self._request_stop(entry)
         live = {key[1] for key in keys} | {item[1] for item in pending}

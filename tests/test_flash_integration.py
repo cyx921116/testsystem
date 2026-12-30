@@ -143,7 +143,7 @@ def test_firmware_and_flasher_api(flash_env) -> None:
     admin = TestClient(app_module.app)
     login(admin, "admin", "admin123")
 
-    created = admin.post("/api/firmware", json={"source": str(flash_env), "version": "1.0.0", "product_model": "FLASH-100"})
+    created = admin.post("/api/firmware", headers={"X-Change-Note": "Regression: test_flash_integration"}, json={"source": str(flash_env), "version": "1.0.0", "product_model": "FLASH-100"})
     assert created.status_code == 201, created.text
     entry = created.json()
     assert entry["name"] == "app_v1.bin"
@@ -181,7 +181,7 @@ def test_firmware_and_flasher_api(flash_env) -> None:
     operator = TestClient(app_module.app)
     login(operator, "operator", "operator123")
     assert operator.get("/api/firmware").status_code == 403
-    assert operator.post("/api/firmware", json={"source": "x", "version": "1"}).status_code == 403
+    assert operator.post("/api/firmware", headers={"X-Change-Note": "Regression: test_flash_integration"}, json={"source": "x", "version": "1"}).status_code == 403
     assert operator.get("/api/flasher/config").status_code == 403
 
 
@@ -191,7 +191,7 @@ def test_firmware_upload_api(flash_env) -> None:
 
     payload = b"\x10\x20\x30\x40" * 128
     uploaded = admin.post(
-        "/api/firmware/upload",
+        "/api/firmware/upload", headers={"X-Change-Note": "Regression: test_flash_integration"},
         params={"name": "upload_demo.bin", "version": "2.0.0", "product_model": "FLASH-100", "description": "页面上传入仓"},
         content=payload,
     )
@@ -208,28 +208,28 @@ def test_firmware_upload_api(flash_env) -> None:
     assert entry["active"] is True
 
     traversal = admin.post(
-        "/api/firmware/upload",
+        "/api/firmware/upload", headers={"X-Change-Note": "Regression: test_flash_integration"},
         params={"name": "..\\..\\evil.bin", "version": "1.0.0"},
         content=b"\x01",
     )
     assert traversal.status_code == 201, traversal.text
     assert traversal.json()["name"] == "evil.bin"
 
-    empty = admin.post("/api/firmware/upload", params={"name": "empty.bin", "version": "1.0.0"}, content=b"")
+    empty = admin.post("/api/firmware/upload", headers={"X-Change-Note": "Regression: test_flash_integration"}, params={"name": "empty.bin", "version": "1.0.0"}, content=b"")
     assert empty.status_code == 422
 
     operator = TestClient(app_module.app)
     login(operator, "operator", "operator123")
-    denied = operator.post("/api/firmware/upload", params={"name": "x.bin", "version": "1"}, content=b"\x01")
+    denied = operator.post("/api/firmware/upload", headers={"X-Change-Note": "Regression: test_flash_integration"}, params={"name": "x.bin", "version": "1"}, content=b"\x01")
     assert denied.status_code == 403
 
 
 def test_flash_run_end_to_end(flash_env) -> None:
     admin = TestClient(app_module.app)
     login(admin, "admin", "admin123")
-    assert admin.post("/api/firmware", json={"source": str(flash_env), "version": "1.0.0"}).status_code == 201
+    assert admin.post("/api/firmware", headers={"X-Change-Note": "Regression: test_flash_integration"}, json={"source": str(flash_env), "version": "1.0.0"}).status_code == 201
     assert admin.put("/api/flasher/config", json={"backend": "simulator", "config": {"step_delay_ms": 0}}).status_code == 200
-    created = admin.post("/api/scripts", json={"definition": flash_script("app_v1.bin")})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_flash_integration"}, json={"definition": flash_script("app_v1.bin")})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
 
@@ -254,10 +254,10 @@ def test_flash_run_end_to_end(flash_env) -> None:
 def test_flash_failure_marks_run_failed(flash_env) -> None:
     admin = TestClient(app_module.app)
     login(admin, "admin", "admin123")
-    assert admin.post("/api/firmware", json={"source": str(flash_env), "version": "1.0.0"}).status_code == 201
+    assert admin.post("/api/firmware", headers={"X-Change-Note": "Regression: test_flash_integration"}, json={"source": str(flash_env), "version": "1.0.0"}).status_code == 201
     failed_config = {"backend": "simulator", "config": {"step_delay_ms": 0, "fail_at_stage": "校验"}}
     assert admin.put("/api/flasher/config", json=failed_config).status_code == 200
-    created = admin.post("/api/scripts", json={"definition": flash_script("app_v1.bin")})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_flash_integration"}, json={"definition": flash_script("app_v1.bin")})
     assert created.status_code == 201, created.text
 
     run = run_to_completion(admin, created.json()["id"], "SN-FLASH-0002")
@@ -277,7 +277,7 @@ def test_flash_failure_marks_run_failed(flash_env) -> None:
 def test_control_flow_flash_run(flash_env) -> None:
     admin = TestClient(app_module.app)
     login(admin, "admin", "admin123")
-    assert admin.post("/api/firmware", json={"source": str(flash_env), "version": "1.0.0"}).status_code == 201
+    assert admin.post("/api/firmware", headers={"X-Change-Note": "Regression: test_flash_integration"}, json={"source": str(flash_env), "version": "1.0.0"}).status_code == 201
     assert admin.put("/api/flasher/config", json={"backend": "simulator", "config": {"step_delay_ms": 0}}).status_code == 200
     definition = {
         "schema_version": 2,
@@ -299,7 +299,7 @@ def test_control_flow_flash_run(flash_env) -> None:
         ],
         "subflows": {},
     }
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_flash_integration"}, json={"definition": definition})
     assert created.status_code == 201, created.text
 
     run = run_to_completion(admin, created.json()["id"], "SN-FLASH-0003")

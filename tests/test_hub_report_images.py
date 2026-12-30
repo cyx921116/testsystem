@@ -210,6 +210,54 @@ def test_hub_ingest_serves_images_and_cleans_up(hub):
     assert not image_dir.exists()
 
 
+def test_hub_duplicate_ingest_backfills_missing_excel_and_chart_images(hub):
+    """旧版本先把不含附件/PNG 的报告传上 Hub：升级后重发同一报告应补齐附件和图片，且不丢已有文件、不改报告正文。"""
+    client, db, storage, headers, _artifacts_root = hub
+    first_payload = _run_payload(REPORT_NO)
+    sent = client.post("/api/v1/ingest/run", headers=headers, json=first_payload)
+    assert sent.status_code == 200 and sent.json().get("duplicate") is not True
+
+    xlsx_bytes = b"PK\x03\x04-grating-excel-bytes"
+    png_bytes = b"\x89PNG\r\n\x1a\n-grating-chart-png"
+    attachment = {
+        "item_id": "i_chart",
+        "name": "SN-IMG-1234567.xlsx",
+        "bytes": len(xlsx_bytes),
+        "sha256": hashlib.sha256(xlsx_bytes).hexdigest(),
+        "data": base64.b64encode(xlsx_bytes).decode("ascii"),
+    }
+    chart_png = {
+        "item_id": "i_chart",
+        "name": "SN-IMG-1234567_01.png",
+        "bytes": len(png_bytes),
+        "sha256": hashlib.sha256(png_bytes).hexdigest(),
+        "data": base64.b64encode(png_bytes).decode("ascii"),
+    }
+    resend = {**first_payload, "images": [chart_png], "attachments": [attachment]}
+
+    dup = client.post("/api/v1/ingest/run", headers=headers, json=resend)
+    assert dup.status_code == 200 and dup.json()["duplicate"] is True
+
+    # 再重发一次验证幂等，不会重复追加同一份附件/图片
+    dup2 = client.post("/api/v1/ingest/run", headers=headers, json=resend)
+    assert dup2.status_code == 200 and dup2.json()["duplicate"] is True
+
+    detail = client.get(f"/api/reports/{REPORT_NO}").json()
+    assert len(detail["attachments"]) == 1
+    assert len(detail["images"]) == 2
+    att = detail["attachments"][0]
+    assert att["item_id"] == "i_chart" and att["name"] == "SN-IMG-1234567.xlsx"
+    fetched_att = client.get(f"/api/reports/{REPORT_NO}/attachments/{att['filename']}")
+    assert fetched_att.status_code == 200 and fetched_att.content == xlsx_bytes
+    chart_imgs = [img for img in detail["images"] if img["item_id"] == "i_chart"]
+    assert len(chart_imgs) == 1
+    fetched_img = client.get(f"/api/reports/{REPORT_NO}/images/{chart_imgs[0]['filename']}")
+    assert fetched_img.status_code == 200 and fetched_img.content == png_bytes
+
+    rebuilt = rebuild_run_bundle(db, storage, first_payload["run"]["id"])
+    assert len(rebuilt["attachments"]) == 1 and len(rebuilt["images"]) == 2
+
+
 @pytest.mark.parametrize("mutation", ["bad_b64", "bad_ext", "bad_sha", "too_many", "too_big"])
 def test_invalid_images_rejected_without_partial_files(hub, monkeypatch, mutation):
     client, db, _storage, headers, artifacts_root = hub

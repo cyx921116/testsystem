@@ -651,13 +651,19 @@ def phase_outbox():
 
     def err_entry():
         _, errs, _ = tadmin.get("/api/hub/errors")
-        return next((e for e in errs if e.get("entity") == "run"), None) if isinstance(errs, list) else None
+        return next((e for e in errs if e.get("entity") == "run" and e.get("entity_key") == run_id),
+                    None) if isinstance(errs, list) else None
     entry = poll(err_entry, 45, 0.5)
     _, status, _ = tadmin.get("/api/hub/status")
+    # 创建流程和上报运行包由不同线程处理。先检查当前运行不再待发，再限时等待主数据追平。
+    run_acked = isinstance(status.get("pending"), dict) and status["pending"].get("run", 0) == 0
+    drained = status.get("pending_total") == 0 or poll(
+        lambda: tadmin.get("/api/hub/status")[1].get("pending_total") == 0, 5, 0.2
+    )
     check("409 坏数据经真实同步 → 进 /api/hub/errors 且队列确认（pending 不涨）",
-          entry is not None and status.get("pending_total", -1) == 0,
-          "errors 含 run 条目且 pending_total=0",
-          f"entry={'有' if entry else '无'} pending={status.get('pending_total')} msg={str(entry.get('message'))[:120] if entry else ''}",
+          entry is not None and run_acked and drained,
+          "当前运行错误可查时 run 队列已确认，5 秒内 pending_total=0",
+          f"entry={'有' if entry else '无'} pending={status.get('pending')} drained={drained} msg={str(entry.get('message'))[:120] if entry else ''}",
           boundary=True)
     n_err0 = len(tadmin.get("/api/hub/errors")[1] or [])
     time.sleep(8)

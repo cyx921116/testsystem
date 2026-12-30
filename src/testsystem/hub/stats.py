@@ -20,7 +20,7 @@ from .dashboard import aging_keep_days
 from .stats_aging import compute_aging, empty_aging
 from .stats_aging import metric_series, prune_pass_cycles, render_aging
 from .stats_aging import prepare_for_merge as prepare_aging
-from .stats_audit import compute_console, compute_terminal, render_audit
+from .stats_audit import compute_console, compute_terminal, empty_audit, render_audit
 from .stats_camera import query_camera_rows, render_camera
 from .stats_common import ResultCache, merge_parts, merge_raw, range_bounds, valid_range
 from .stats_flash import compute_flash, empty_flash, render_flash
@@ -34,7 +34,7 @@ _EMPTY = {"aging": empty_aging, "flash": empty_flash, "items": empty_items}
 
 
 def _nothing(_bounds: dict[str, Any]) -> dict[str, Any]:
-    """一个站点都没有时的空统计：工站效率与操作日志的输出层对缺的键按 0 处理。"""
+    """一个站点都没有时的空统计：工站效率的输出层对缺的键按 0 处理。"""
     return {}
 
 
@@ -232,7 +232,7 @@ def create_stats_router(ctx: HubContext) -> APIRouter:
         raw: dict[str, Any] = {}
         if source != "console":
             raw = merged(
-                "", _nothing, bounds,
+                "", empty_audit, bounds,
                 lambda code, data: compute_terminal(
                     data, bounds, username=username, action=action, q=keyword, site=code, limit=limit,
                     include_logins=logins,

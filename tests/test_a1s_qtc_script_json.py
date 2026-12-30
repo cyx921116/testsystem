@@ -164,7 +164,7 @@ def qtc_sim(tmp_path, monkeypatch):
 
 def _run_steps(client: TestClient, steps: list[dict]) -> tuple[dict, dict, list[str], list[tuple[str, str]]]:
     flow = {"schema_version": 2, "name": "QTC局部仿真", "product_model": "05-MA_A1S", "station_code": "", "variables": {}, "steps": steps}
-    created = client.post("/api/scripts", json={"definition": flow})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_qtc_script_json"}, json={"definition": flow})
     assert created.status_code == 201, created.text
     sid = created.json()["id"]
     sn = "A1SA012601R0100017"

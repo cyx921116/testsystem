@@ -15,7 +15,7 @@ from __future__ import annotations
 #: v6：固件仓版本化——firmware 表 name 主键改 id、加 active（同名固件多版本并存，见 _migrate）
 #: v7：一个业务工站允许多台终端同时接入（devices.station_code 不再唯一），实时状态/活动时长/
 #: 审计/扫码按设备维度区分主键；新增 Hub 统一管理的终端账号表与 SN 测试预占租约表
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA = r"""
 -- 认证与键值配置：复用终端的 AuthService（users 表结构与终端保持一致）
@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS sites (
 --   厂内 Hub —— 管理员为每个工站创建设备并生成一次性 token，或者终端凭接入码自助登记（见 enroll_codes）；
 --                终端首次握手时绑定 device_id；
 --   云端     —— 每个站点一个接入账号，station_code 固定为 '*'（见 devices.SITE_WIDE），数据按 site_code 隔离。
--- 唯一性按 (site_code, station_code)：不同站点可以有同名工站。
+-- 同一站点的同一工站可登记多台终端，设备身份按 device_id 区分。
 CREATE TABLE IF NOT EXISTS devices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     station_code TEXT NOT NULL,
@@ -441,6 +441,7 @@ CREATE INDEX IF NOT EXISTS idx_hub_reports_finished ON reports(finished_at DESC)
 
 CREATE TABLE IF NOT EXISTS flash_records (
     station_code TEXT NOT NULL,
+    device_key TEXT NOT NULL DEFAULT '',
     local_id INTEGER NOT NULL,
     run_id TEXT,
     item_path TEXT,
@@ -457,7 +458,7 @@ CREATE TABLE IF NOT EXISTS flash_records (
     details_json TEXT NOT NULL DEFAULT '{}',
     finished_at TEXT NOT NULL,
     received_at TEXT NOT NULL,
-    PRIMARY KEY (station_code, local_id)
+    PRIMARY KEY (station_code, device_key, local_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_hub_flash_sn ON flash_records(sn, finished_at DESC);
@@ -467,6 +468,7 @@ CREATE INDEX IF NOT EXISTS idx_hub_flash_time ON flash_records(finished_at DESC)
 -- 所以“提交了多少、取消多少、资源占用失败多少”在服务器上都统计得到（烧录记录只有真正烧过的才有）
 CREATE TABLE IF NOT EXISTS flash_jobs (
     station_code TEXT NOT NULL,
+    device_key TEXT NOT NULL DEFAULT '',
     local_id INTEGER NOT NULL,
     profile TEXT NOT NULL DEFAULT '',
     backend TEXT NOT NULL DEFAULT '',
@@ -488,7 +490,7 @@ CREATE TABLE IF NOT EXISTS flash_jobs (
     finished_at TEXT,
     seq INTEGER NOT NULL DEFAULT 0,
     received_at TEXT NOT NULL,
-    PRIMARY KEY (station_code, local_id)
+    PRIMARY KEY (station_code, device_key, local_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_hub_flash_jobs_time ON flash_jobs(finished_at DESC);
@@ -509,6 +511,8 @@ CREATE TABLE IF NOT EXISTS aging_jobs (
     ended_at TEXT,
     -- 任务 / 通道快照的 seq（终端发件箱行号）：晚到的旧快照按它丢弃
     seq INTEGER NOT NULL DEFAULT 0,
+    -- 完整通道列表的版本。后续单通道快照不能抹掉已删除通道的版本边界。
+    complete_seq INTEGER NOT NULL DEFAULT 0,
     received_at TEXT NOT NULL,
     deleted_at TEXT,
     PRIMARY KEY (station_code, job_id)
@@ -569,6 +573,7 @@ CREATE INDEX IF NOT EXISTS idx_hub_aging_segments_sn ON aging_segments(sn);
 
 CREATE TABLE IF NOT EXISTS aging_cycles (
     station_code TEXT NOT NULL,
+    device_key TEXT NOT NULL DEFAULT '',
     local_id INTEGER NOT NULL,
     job_id TEXT NOT NULL,
     channel_no INTEGER NOT NULL,
@@ -584,7 +589,7 @@ CREATE TABLE IF NOT EXISTS aging_cycles (
     script_name TEXT,
     script_version INTEGER,
     received_at TEXT NOT NULL,
-    PRIMARY KEY (station_code, local_id)
+    PRIMARY KEY (station_code, device_key, local_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_hub_cycles_job ON aging_cycles(station_code, job_id, channel_no, cycle_no);

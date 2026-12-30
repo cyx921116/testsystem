@@ -63,7 +63,7 @@ def extract_action(**overrides) -> dict:
 
 def start_run(client: TestClient, definition: dict, sn: str) -> str:
     """保存流程、扫码并启动运行，返回运行 ID。"""
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_extract_action"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scanned = client.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id})
@@ -424,7 +424,7 @@ def test_aging_offers_and_records_the_extracted_variable(admin: TestClient) -> N
         {"type": "extract", "source": "${raw}", "pattern": r"([\d.]+)", "variable": "voltage"},
         {"type": "assert", "actual": "${voltage}", "operator": "between", "expected": [11.0, 12.5]},
     ])
-    created = admin.post("/api/scripts", json={"definition": definition})
+    created = admin.post("/api/scripts", headers={"X-Change-Note": "Regression: test_extract_action"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     preview = admin.get(f"/api/aging/flow-preview?script_id={created.json()['id']}").json()
     assert preview["supported"] is True

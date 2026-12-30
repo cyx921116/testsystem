@@ -82,6 +82,8 @@ class MESUploader:
             row = connection.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
             if row is None:
                 raise MESUploadError("报告不存在")
+            if row["deleted_at"]:
+                raise MESUploadInProgress("报告已在回收站里，请先恢复再上传 MES")
             if row["mes_status"] == "SUCCESS":
                 return {"status": "SUCCESS", "message": "报告已上传，无需重复上传"}
             if row["mes_status"] == "UPLOADING":

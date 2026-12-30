@@ -14,7 +14,7 @@ TCP 设备通常也只接受一个客户端，CAN 适配器、BLE、J-Link 同�
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from .serial_ports import resolve_carvera_port
@@ -122,6 +122,33 @@ class ResourceRegistry:
         with self._lock:
             owner = self._holders.get(key)
             return self._owners[owner][0] if owner else None
+
+    def owner_id(self, key: str) -> str | None:
+        """资源当前占用者的内部 ID（如 ``flashjob:12``）；空闲返回 None。"""
+        with self._lock:
+            return self._holders.get(key)
+
+    def try_bind(
+        self,
+        owner: str,
+        label: str,
+        keys: Iterable[str | None],
+        extra_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """原子尝试绑定全部资源；任一资源被别人占用或 extra_check 不通过则一个也不绑。"""
+        wanted = {key for key in keys if key}
+        with self._lock:
+            for key in wanted:
+                other = self._holders.get(key)
+                if other is not None and other != owner:
+                    return False
+            if extra_check is not None and not extra_check():
+                return False
+            self.release(owner)
+            self._owners[owner] = (label, wanted)
+            for key in wanted:
+                self._holders[key] = owner
+            return True
 
     def bind(self, owner: str, label: str, keys: Iterable[str | None]) -> str | None:
         """为占用者一次性占住一组资源。

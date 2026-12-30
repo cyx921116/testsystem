@@ -416,8 +416,8 @@ def enqueue_run(
 
     ``report_no`` 为空表示单步调试：不产生报告，只上传运行、测试项与控制事件（供统计调试次数与耗时）。
 
-    写 bundle 文件失败（磁盘满等）只记日志并返回 False：报告本身必须保留，下一轮
-    可以用“补传历史”重新入队。
+    独立文件写入失败时，仍在本次事务中记录重建任务。发送线程直接读取已提交的运行和报告，
+    后续 MES 或删除状态仍须等运行送达。
     """
     bundle = build_run_bundle(
         connection,
@@ -433,7 +433,8 @@ def enqueue_run(
     try:
         relative = write_bundle(data_dir, run_id, bundle)
     except OSError:
-        return False
+        outbox.enqueue_bundle(connection, "run", run_id, "", op="rebuild")
+        return True
     outbox.enqueue_bundle(connection, "run", run_id, relative)
     return True
 
@@ -539,7 +540,13 @@ def collect_run_images(
     return images
 
 
-_ATTACH_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\r\n\"'，；<>（）()【】\[\]]+?\.xlsx", re.IGNORECASE)
+#: Unix 路径分支要求 `/` 后紧跟非空白字符，避免把正文里的 `0.0133 / 0.0131` 比值斜杠当成路径起点，
+#: 否则会把斜杠到 .xlsx 之间的中文说明整段吞进“路径”里，真正的盘符路径反而匹配不出来
+_ATTACH_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|(?<![\w.])/(?!\s))[^\r\n\"'，；<>【】\[\]]+?\.xlsx",
+    re.IGNORECASE,
+)
+_WIN_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 def _attachment_paths_from_value(value: Any) -> list[Path]:
@@ -550,13 +557,21 @@ def _attachment_paths_from_value(value: Any) -> list[Path]:
             candidates.append(raw.strip())
     elif isinstance(value, str):
         text = value.strip()
-        if text.lower().endswith(".xlsx"):
+        if (
+            text.lower().endswith(".xlsx")
+            and len(text) < 260
+            and "\n" not in text
+            and (_WIN_ABS_PATH_RE.match(text) or text.startswith("/"))
+        ):
             candidates.append(text)
         candidates.extend(m.group(0) for m in _ATTACH_PATH_RE.finditer(text))
     paths: list[Path] = []
+    seen: set[str] = set()
     for raw in candidates:
-        p = Path(raw)
-        if p.suffix.lower() in ATTACHMENT_EXTENSIONS and len(str(p)) < 260:
+        cleaned = raw.strip().strip("\"'")
+        p = Path(cleaned)
+        if p.suffix.lower() in ATTACHMENT_EXTENSIONS and len(str(p)) < 260 and cleaned not in seen:
+            seen.add(cleaned)
             paths.append(p)
     return paths
 
@@ -800,6 +815,22 @@ def cancel_run(connection: sqlite3.Connection, data_dir: str | Path, run_id: str
         drop_bundle(data_dir, str(relative))
 
 
+def _rebuild_terminal_run(db: Any, run_id: str) -> dict[str, Any]:
+    """仅终端发件箱的 rebuild 行使用此路径。云端转发使用自己的制品存储。"""
+    with db.session() as connection:
+        connection.execute("BEGIN")
+        row = connection.execute("SELECT * FROM reports WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            if not connection.execute("SELECT 1 FROM test_runs WHERE id = ? AND debug = 1", (run_id,)).fetchone():
+                raise ValueError(f"找不到运行 {run_id} 的报告")
+            return build_run_bundle(connection, run_id)
+        return build_run_bundle(
+            connection, run_id, report_no=row["report_no"], report_status=row["status"],
+            summary=json.loads(row["summary_json"]), report_json=json.loads(row["report_json"]),
+            mes_status=row["mes_status"], mes_attempts=int(row["mes_attempts"]), uploaded_at=row["uploaded_at"],
+        )
+
+
 def push_outbox_row(db: Any, client: HubClient, row: Any, data_dir: str | Path) -> str:
     """发送一条测试数据 outbox；返回 ok/error/retry。
 
@@ -809,9 +840,11 @@ def push_outbox_row(db: Any, client: HubClient, row: Any, data_dir: str | Path) 
     try:
         if kind == "run":
             relative = str(row["payload_path"] or "")
-            bundle = read_bundle(data_dir, relative)
+            if not relative and row["op"] == "rebuild":
+                bundle = _rebuild_terminal_run(db, str(row["entity_key"]))
+            else:
+                bundle = read_bundle(data_dir, relative)
             client.send_run(bundle)
-            drop_bundle(data_dir, relative)
         elif kind in BATCH_PATHS:
             payload = json.loads(row["payload_json"] or "{}")
             client.send_batch(BATCH_PATHS[kind], payload)
@@ -824,8 +857,7 @@ def push_outbox_row(db: Any, client: HubClient, row: Any, data_dir: str | Path) 
             tries = int(row["attempts"] or 0) + 1
             if tries >= STATION_MISSING_MAX_TRIES:
                 message = f"{exc}；自动重试 {tries} 次未成功，已停止。在主服务端补建该工站后可点重试，或放弃这条数据"
-                _record_error(db, kind, str(row["entity_key"]), message, payload_json=_stopped_payload(row, kind))
-                outbox.ack(db, int(row["id"]))
+                _finish_error(db, row, message, payload_json=_stopped_payload(row, kind))
                 return "error"
             _retry_later(db, row, str(exc), kind="rejected")
             return "retry"
@@ -835,10 +867,9 @@ def push_outbox_row(db: Any, client: HubClient, row: Any, data_dir: str | Path) 
             _retry_later(db, row, str(exc), kind="rejected")
             return "retry"
         if exc.status in (400, 409, 422):
-            _record_error(db, kind, str(row["entity_key"]), str(exc))
+            _finish_error(db, row, str(exc))
             if kind == "run" and row["payload_path"]:
                 drop_bundle(data_dir, str(row["payload_path"]))
-            outbox.ack(db, int(row["id"]))
             return "error"
         _retry_later(db, row, str(exc), kind="rejected")
         return "retry"
@@ -846,25 +877,32 @@ def push_outbox_row(db: Any, client: HubClient, row: Any, data_dir: str | Path) 
         _retry_later(db, row, str(exc), kind="unreachable")
         return "retry"
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        _record_error(db, kind, str(row["entity_key"]), f"运行包读取失败：{exc}")
-        outbox.ack(db, int(row["id"]))
+        _finish_error(db, row, f"运行包读取失败：{exc}")
         return "error"
     outbox.ack(db, int(row["id"]))
+    if kind == "run" and relative:
+        # 确认落库后才能清理运行包。若提交中断，保留文件供下次幂等补传。
+        drop_bundle(data_dir, relative)
     return "ok"
 
 
-def _record_error(db: Any, entity: str, key: str, message: str, *, payload_json: str = "{}") -> None:
-    db.execute(
-        "INSERT INTO sync_errors(entity, entity_key, revision, message, payload_json, created_at) "
-        "VALUES (?, ?, 0, ?, ?, ?)",
-        (entity, key, str(message)[:1000], payload_json, utc_now()),
-    )
+def _finish_error(db: Any, row: Any, message: str, *, payload_json: str = "{}") -> None:
+    """永久失败的登记与原队列确认要么一起提交，要么保留原任务。"""
+    with db.transaction() as connection:
+        connection.execute(
+            "INSERT INTO sync_errors(entity, entity_key, revision, message, payload_json, created_at) "
+            "VALUES (?, ?, 0, ?, ?, ?)",
+            (row["kind"], row["entity_key"], str(message)[:1000], payload_json, utc_now()),
+        )
+        outbox.ack(connection, int(row["id"]))
 
 
 def _stopped_payload(row: Any, kind: str) -> str:
     """停止重试时留给「同步失败」的载荷：运行包记文件路径（文件保留，重试还要用），批次记原载荷。"""
     if kind == "run":
         relative = str(row["payload_path"] or "")
+        if not relative and row["op"] == "rebuild":
+            return json_dumps({"op": "rebuild"})
         return json_dumps({"payload_path": relative}) if relative else "{}"
     return str(row["payload_json"] or "{}")
 
@@ -873,6 +911,9 @@ def reenqueue(connection: sqlite3.Connection, entity: str, key: str, payload: di
     """把「同步失败」里的一条测试数据重新排回 outbox（人工点重试，同事务调用）。没有可重发内容的返回 False。"""
     if entity == "run":
         relative = str(payload.get("payload_path") or "")
+        if not relative and payload.get("op") == "rebuild":
+            outbox.enqueue_bundle(connection, "run", key, "", op="rebuild")
+            return True
         if not relative:
             return False
         outbox.enqueue_bundle(connection, "run", key, relative)

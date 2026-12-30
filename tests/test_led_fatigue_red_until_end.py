@@ -87,7 +87,7 @@ def led_sim(tmp_path, monkeypatch):
 
 def _run_fatigue(client: TestClient, devices: list, step: dict, judge_value: int) -> dict:
     flow = {"schema_version": 2, "name": "LED疲劳红灯测试", "product_model": "05-MA_A1S", "variables": {}, "steps": [step]}
-    sid = client.post("/api/scripts", json={"definition": flow}).json()["id"]
+    sid = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_led_fatigue_red_until_end"}, json={"definition": flow}).json()["id"]
     sn = "A1SA012601R0100017"
     client.post("/api/test-runs/scan", json={"sn": sn, "script_id": sid})
     started = client.post("/api/test-runs", json={"sn": sn, "script_id": sid})

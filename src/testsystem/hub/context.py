@@ -153,6 +153,8 @@ class HubContext:
         *,
         actor: str = "",
         merge_latest: bool = False,
+        publish_draft_at: str | None = None,
+        move_draft_at: str | None = None,
     ) -> dict[str, Any]:
         """写一条主数据变更（统一入口 ``master.apply_change``），带上本部署的固件仓库与长轮询通知。"""
         from .master import apply_change  # 延迟导入：master 为了类型标注导入本模块
@@ -169,6 +171,8 @@ class HubContext:
             store=self.firmware,
             notifier=self.notifier,
             merge_latest=merge_latest,
+            publish_draft_at=publish_draft_at,
+            move_draft_at=move_draft_at,
         )
 
     def apply_activate_firmware(self, db: HubDatabase, entry_id: str, *, actor: str = "") -> dict[str, Any]:

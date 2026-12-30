@@ -52,7 +52,7 @@ def v1_script(actions: list[dict], *, sn_source: bool = False) -> dict:
 
 
 def start_run(client: TestClient, definition: dict, sn: str) -> str:
-    created = client.post("/api/scripts", json={"definition": definition})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_calc_action"}, json={"definition": definition})
     assert created.status_code == 201, created.text
     script_id = created.json()["id"]
     scanned = client.post("/api/test-runs/scan", json={"sn": sn, "script_id": script_id})

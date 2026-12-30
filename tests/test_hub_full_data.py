@@ -514,3 +514,21 @@ def test_new_data_is_journaled_for_cloud_relay(hub):
     assert sent[3][1]["events"][0]["reason"] == "ok"
     assert sent[5][1]["mes"]["status"] == "FAILED"
     assert db.one("SELECT COUNT(*) AS n FROM reports WHERE cloud_synced_at IS NOT NULL")["n"] == 0, "云端确认标记由上报线程写"
+
+
+def test_line_late_complete_snapshot_preserves_new_channels_and_removals(hub):
+    db, _app, client, headers = hub
+
+    def send(body):
+        result = client.post("/api/v1/ingest/aging", headers=headers, json=body)
+        assert result.status_code == 200, result.text
+        return sorted(r["channel_no"] for r in db.all("SELECT channel_no FROM aging_channels"))
+
+    first = aging_state(10, [channel(1, None, "IDLE")])
+    second = aging_state(11, [channel(1, None, "IDLE"), channel(2, None, "IDLE")])
+    assert send(second) == [1, 2]
+    assert send(first) == [1, 2]
+    assert send(aging_state(12, [channel(1, None, "IDLE")])) == [1]
+    assert send(cycle_batch(1, 13)) == [1]
+    assert send(second) == [1]
+    assert send(aging_state(14, [])) == []

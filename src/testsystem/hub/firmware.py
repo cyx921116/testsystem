@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
+from ..change_note import require_change_note
 from .config import firmware_dir
 from .devices import device_dependency
 from ..utils import utc_now
@@ -132,6 +133,11 @@ class FirmwareStore:
             self.path_for(sha256).unlink()
             return True
         except FileNotFoundError:
+            return False
+        except OSError as exc:
+            # 删除清单已经提交，Windows 上正在下载的文件可能仍被占用。
+            # 交给后续孤儿清理重新检查引用，避免阻断变更通知或误删重新发布的同内容文件。
+            logger.warning("固件文件 %s 暂未清理，等待后续孤儿清理：%s", sha256[:12], exc)
             return False
 
     def sweep(self, live: set[str], *, min_age_s: int = 3600) -> int:
@@ -545,7 +551,7 @@ def create_firmware_console_router(ctx: HubContext) -> APIRouter:
             )
         ]
 
-    @router.post("/upload", status_code=201)
+    @router.post("/upload", status_code=201, dependencies=[Depends(require_change_note)])
     async def upload_firmware(
         request: Request,
         name: str = Query(min_length=1, max_length=255),
@@ -641,7 +647,7 @@ def create_firmware_console_router(ctx: HubContext) -> APIRouter:
             "firmware": _entry(row),
         }
 
-    @router.post("/{entry_id}/activate")
+    @router.post("/{entry_id}/activate", dependencies=[Depends(require_change_note)])
     def activate_firmware(entry_id: str, request: Request) -> dict[str, Any]:
         """把一个历史版本设回当前版本（回滚）：进变更日志，各终端随之把这一版重新下载为当前版本。"""
         ctx.apply_activate_firmware(

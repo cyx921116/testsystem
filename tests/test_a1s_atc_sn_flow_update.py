@@ -196,7 +196,7 @@ def sn_sim_client(tmp_path, monkeypatch):
 
 def _run_single_sn_step(client: TestClient, step: dict, run_sn: str) -> dict:
     flow = {"schema_version": 2, "name": "SN项仿真", "product_model": "05-MA_A1S", "variables": {}, "steps": [step]}
-    created = client.post("/api/scripts", json={"definition": flow})
+    created = client.post("/api/scripts", headers={"X-Change-Note": "Regression: test_a1s_atc_sn_flow_update"}, json={"definition": flow})
     assert created.status_code == 201, created.text
     sid = created.json()["id"]
     scan = client.post("/api/test-runs/scan", json={"sn": run_sn, "script_id": sid})

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { askChangeNote } from "../lib/changeNote";
 /**
  * 导入流程弹窗：两种文件来源，共用“预览 → 确认 → 导入”的流程。
  * - 流程文件（.json）：流程库里「下载」得到的单个流程定义，或「导出全部」得到的全部流程文件；
@@ -60,9 +61,15 @@ const bundleFinished = ref(false);
 const form = ref({ name: "", product_model: "", station_code: "", max_retests: "" as string | number });
 const target = ref("create");
 let tableFile: File | null = null;
+// 锁定打开弹窗时的版本。流程库后台刷新不能替用户确认另一位工程师的新改动。
+const reviewed = new Map<number, { version: number; stamp: string }>();
 
 watch(() => props.open, (open) => {
   if (!open) return;
+  reviewed.clear();
+  for (const script of data.scripts) {
+    reviewed.set(script.id, { version: script.version, stamp: script.draft_saved_at ?? script.draft?.saved_at ?? "" });
+  }
   mode.value = "pick";
   fileName.value = "";
   jsonDefinition.value = null;
@@ -264,10 +271,17 @@ function prepareBundle(definitions: unknown[]) {
   mode.value = "bundle";
 }
 
-async function saveDefinition(source: any, targetValue: string): Promise<ScriptInfo> {
+async function saveDefinition(source: any, targetValue: string, changeNote?: string): Promise<ScriptInfo> {
   const updating = targetValue.startsWith("update:");
-  return api<ScriptInfo>(updating ? `/api/scripts/${targetValue.slice("update:".length)}` : "/api/scripts", {
-    method: updating ? "PUT" : "POST", body: { definition: source },
+  const id = Number(targetValue.slice("update:".length));
+  const previous = updating ? reviewed.get(id) : undefined;
+  if (updating && !previous) throw new Error("目标流程已变更，请刷新流程库并重新确认导入目标");
+  return api<ScriptInfo>(updating ? `/api/scripts/${id}` : "/api/scripts", {
+    method: updating ? "PUT" : "POST", changeNote,
+    body: {
+      definition: source, expected_version: previous?.version,
+      expected_draft_at: hubMode.enabled ? previous?.stamp : undefined,
+    },
   });
 }
 
@@ -276,6 +290,14 @@ async function importBundle() {
   let failed = 0;
   busy.value = true;
   try {
+    const batch = entries.value.filter(entry => entry.target !== "skip");
+    if (!batch.length) { toast("请至少选择一条流程", "error"); return; }
+    const targets = batch.map(entry => entry.target).filter(value => value.startsWith("update:"));
+    if (new Set(targets).size !== targets.length) {
+      toast("同一流程被选中替换多次，请将重复行改为跳过或新建", "error");
+      return;
+    }
+    const note = await askChangeNote("导入流程", `共 ${batch.length} 条流程，逐条登记本次批量变更说明`);
     for (const entry of entries.value) {
       if (entry.target === "skip") {
         entry.status = "skipped";
@@ -283,7 +305,7 @@ async function importBundle() {
         continue;
       }
       try {
-        const saved = await saveDefinition(entry.definition, entry.target);
+        const saved = await saveDefinition(entry.definition, entry.target, note);
         entry.status = "done";
         entry.result = hubMode.enabled
           ? (entry.target === "create" ? "已新建草稿（待发布）" : "已保存到草稿（待发布）")
@@ -295,6 +317,9 @@ async function importBundle() {
         failed += 1;
       }
     }
+  } catch (error) {
+    toast((error as Error).message, "error");
+    return;
   } finally {
     busy.value = false;
   }

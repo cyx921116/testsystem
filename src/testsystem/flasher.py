@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -726,43 +727,55 @@ def save_flash_log(text: str, label: str, backend: str = "") -> str:
     return f"logs/flash/{name}"
 
 
+def _insert_flash_record_on_connection(
+    connection: Any,
+    record: dict[str, Any],
+    sn: str | None = None,
+) -> int:
+    """在给定写事务连接上插入 flash_records 并入队 Hub；sn 为空时不另开连接取号。"""
+    firmware = record.get("firmware") or {}
+    resolved_sn = str(record.get("sn") or sn or "").strip()
+    if not resolved_sn:
+        raise FlashError("烧录记录缺少 SN")
+    cursor = connection.execute(
+        "INSERT INTO flash_records(run_id, item_path, sn, station, operator, product_model, firmware_name, "
+        "firmware_version, firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            record.get("run_id") or None,
+            record.get("item", ""),
+            resolved_sn,
+            record.get("station", ""),
+            record.get("operator", ""),
+            str(record.get("product_model") or ""),
+            firmware.get("name", ""),
+            firmware.get("version", ""),
+            firmware.get("sha256", ""),
+            record.get("backend", ""),
+            int(record.get("ok", False)),
+            record.get("message", ""),
+            int(record.get("duration_ms", 0)),
+            json_dumps(record.get("details") or {}),
+            record.get("finished_at") or utc_now(),
+        ),
+    )
+    try:
+        from .hubsync import ingest as hub_ingest
+
+        hub_ingest.enqueue_flash(connection, {**record, "sn": resolved_sn}, int(cursor.lastrowid))
+    except Exception:  # noqa: BLE001 - 同步入队失败不能影响烧录记录落库
+        pass
+    return int(cursor.lastrowid)
+
+
 def insert_flash_record(db: Any, record: dict[str, Any]) -> None:
     """把 build_flash_record() 的结果写入 flash_records 表（流程烧录与烧录台共用）。
 
     run_id 为空（烧录台手动任务不关联测试运行）时存 NULL：该列带外键，空字符串会违约。
     """
-    firmware = record.get("firmware") or {}
     sn = str(record.get("sn") or "").strip() or next_auto_sn(db)
     with db.transaction() as connection:
-        cursor = connection.execute(
-            "INSERT INTO flash_records(run_id, item_path, sn, station, operator, product_model, firmware_name, "
-            "firmware_version, firmware_sha256, backend, ok, message, duration_ms, details_json, finished_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                record.get("run_id") or None,
-                record.get("item", ""),
-                sn,
-                record.get("station", ""),
-                record.get("operator", ""),
-                str(record.get("product_model") or ""),
-                firmware.get("name", ""),
-                firmware.get("version", ""),
-                firmware.get("sha256", ""),
-                record.get("backend", ""),
-                int(record.get("ok", False)),
-                record.get("message", ""),
-                int(record.get("duration_ms", 0)),
-                json_dumps(record.get("details") or {}),
-                record.get("finished_at") or utc_now(),
-            ),
-        )
-        # 烧录台手动任务（不关联运行）的追溯记录单独上行；运行内的记录随运行包一起发
-        try:
-            from .hubsync import ingest as hub_ingest
-
-            hub_ingest.enqueue_flash(connection, {**record, "sn": sn}, int(cursor.lastrowid))
-        except Exception:  # noqa: BLE001 - 同步入队失败不能影响烧录记录落库
-            pass
+        _insert_flash_record_on_connection(connection, record, sn=sn)
 
 
 def _record_log_paths(details_json: str) -> list[Path]:
@@ -781,7 +794,7 @@ def _record_log_paths(details_json: str) -> list[Path]:
     data_root = config_data_dir().resolve()
     logs_root = (data_root / "logs").resolve()
     path = (data_root / relative).resolve()
-    if not str(path).startswith(str(logs_root)):
+    if path == logs_root or not path.is_relative_to(logs_root):
         return []
     return [path]
 
@@ -1016,6 +1029,37 @@ class ExternalToolFlasher(BaseFlasher):
 
     name = "external_tool"
 
+    def __init__(self, config: dict[str, Any] | None = None):
+        super().__init__(config)
+        self._process: subprocess.Popen[str] | None = None
+        self._process_lock = threading.Lock()
+
+    @staticmethod
+    def _stop_process(process: subprocess.Popen[str]) -> None:
+        if process.poll() is not None:
+            return
+        with contextlib.suppress(Exception):
+            process.terminate()
+        try:
+            process.wait(timeout=3.0)
+        except Exception:
+            with contextlib.suppress(Exception):
+                process.kill()
+
+    def close(self) -> None:
+        with self._process_lock:
+            process = self._process
+        if process is not None:
+            self._stop_process(process)
+        super().close()
+
+    def resource_keys(self) -> list[str]:
+        from .comm_resources import serial_resource_key
+
+        port = self.config.get("serialport") or self.config.get("port")
+        key = serial_resource_key(port) if port else None
+        return [key] if key else []
+
     def probe(self) -> dict[str, Any]:
         """检查是否已配置烧录命令模板。"""
         if not str(self.config.get("command", "")).strip():
@@ -1040,33 +1084,47 @@ class ExternalToolFlasher(BaseFlasher):
         timeout_ms, timeout_source = resolve_flash_timeout_ms(self.config, request["options"], 120000)
         self._tick(on_progress, 10, "启动外部烧录工具")
         started = time.monotonic()
+        process: subprocess.Popen[str] | None = None
         try:
-            completed = subprocess.run(
+            process = subprocess.Popen(
                 _split_command(command),
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout_ms / 1000,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise FlashError(f"外部烧录工具超时（{timeout_ms} ms）") from exc
+            with self._process_lock:
+                self._process = process
+            try:
+                stdout, stderr = process.communicate(timeout=timeout_ms / 1000)
+            except subprocess.TimeoutExpired as exc:
+                self._stop_process(process)
+                process.communicate()
+                raise FlashError(f"外部烧录工具超时（{timeout_ms} ms）") from exc
+        except FlashError:
+            raise
         except OSError as exc:
             raise FlashError(f"外部烧录工具启动失败：{exc}") from exc
-        output = (completed.stdout or "") + (completed.stderr or "")
+        finally:
+            with self._process_lock:
+                if self._process is process:
+                    self._process = None
+        output = (stdout or "") + (stderr or "")
+        returncode = process.returncode
         success_text = str(self.config.get("success_text", ""))
         log_file = save_flash_log(output, firmware["name"], self.name) if output.strip() else ""
-        if completed.returncode != 0 or (success_text and success_text not in output):
+        if returncode != 0 or (success_text and success_text not in output):
             # 消息只放一行（历史表格不被厂商工具的整段输出撑爆），完整尾部进 details
             last_line = ""
             for raw in reversed(output.splitlines()):
                 if raw.strip():
                     last_line = raw.strip()[:160]
                     break
-            message = f"外部烧录工具失败（返回码 {completed.returncode}）"
+            message = f"外部烧录工具失败（返回码 {returncode}）"
             if last_line:
                 message += f"：{last_line}"
-            failure_details = {"returncode": completed.returncode,
+            failure_details = {"returncode": returncode,
                                "timeout_ms": timeout_ms, "timeout_source": timeout_source,
                                "output_tail": output.strip()[-2000:]}
             if log_file:
@@ -1078,7 +1136,7 @@ class ExternalToolFlasher(BaseFlasher):
             "firmware": firmware,
             "duration_ms": int((time.monotonic() - started) * 1000),
             "message": "外部烧录工具执行成功",
-            "details": {"returncode": completed.returncode, "timeout_ms": timeout_ms,
+            "details": {"returncode": returncode, "timeout_ms": timeout_ms,
                         "timeout_source": timeout_source, "output_tail": output.strip()[-500:],
                         **({"log_file": log_file} if log_file else {})},
             "finished_at": utc_now(),
