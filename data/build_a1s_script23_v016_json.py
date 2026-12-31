@@ -15,7 +15,7 @@
 - 主轴转速类操作前自动检测带刀（刀号 0~999、非空刀 -1/非激光刀 8888、laser.mode=0）再转主轴。
 - 探针地址全自动无人工输入：取 SN 后 5 位（第 5 位即万位不能为 0；若万位为 0 如 ...0000x 则往前多取一位直到万位非 0），
   再交 probe_alloc 派生安全字节 5 位候选并查台账防撞号（非空 source 自带哈希/全段兜底必出地址，删除人工输入框）。
-- SN 编号与机器名用 SN 末 6 位（机器名 Makera-A1SATC-<末6位>，config-set/config-get 写入回读，保留热点刷新与断电蓝牙验证）。
+- SN 编号与机器名用 SN 末 6 位（机器名 Makera_A1SATC_<末6位>，config-set/config-get 写入回读，保留热点刷新与断电蓝牙验证）。
 - 提示文案：去掉全部「刚才」字样，修正刀号强写等逻辑问题；v016 版保持纯文本提示（关键安全提示用换行与【】分行强调）；前端弹窗另支持 `**强调**` 与 `[颜色]文字[/颜色]` 高亮标记（见自动判刀高亮版 `build_a1s_script23_tool_auto_json.py`）。
 """
 from __future__ import annotations
@@ -41,7 +41,7 @@ FW_FIRMWARE_REF = "firmware-v0.0.14.0.0.10.bin@0.0.14.0.0.10"
 FW_LOCAL_PKG = r"D:\烧录器\A1SFirmware-v0.0.14.0.0.10\firmware-v0.0.14.0.0.10.bin"
 TF_SOURCE_ROOT = Path(r"D:\烧录器\A1SFirmware-v0.0.14.0.0.10\TFcard\A1SATC")
 TF_REMOTE_ROOT = "/sd"
-MACHINE_PREFIX = "Makera-A1SATC"
+MACHINE_PREFIX = "Makera_A1SATC"
 BATCH_FILES = 14
 
 SIGNAL_PROMPTS = {
@@ -362,9 +362,9 @@ def _machine_name_6(step: dict[str, Any]) -> dict[str, Any]:
                 {"type": "assert", "actual": "${machine_code6}", "operator": "regex", "expected": "^\\d{6}$",
                  "message": "机器命名需要 SN 末 6 位数字"},
                 {"type": "set", "variable": "mn_set", "value": {
-                    "name": f"{MACHINE_PREFIX}-${{machine_code6}}",
-                    "ble_name": f"MK_{MACHINE_PREFIX}-${{machine_code6}}",
-                    "summary": f"目标机器名 {MACHINE_PREFIX}-${{machine_code6}}（前缀 {MACHINE_PREFIX} + SN 末 6 位）",
+                    "name": f"{MACHINE_PREFIX}_${{machine_code6}}",
+                    "ble_name": f"MK_{MACHINE_PREFIX}_${{machine_code6}}",
+                    "summary": f"目标机器名 {MACHINE_PREFIX}_${{machine_code6}}（前缀 {MACHINE_PREFIX} + SN 末 6 位）",
                 }},
                 {"type": "execute", "operation": "config_set",
                  "params": {"key": "wifi.machine_name", "value": "${mn_set.name}", "timeout_ms": 15000}},
@@ -395,8 +395,8 @@ def _bt_config_6(step: dict[str, Any]) -> dict[str, Any]:
                 {"type": "assert", "actual": "${machine_code6}", "operator": "regex", "expected": "^\\d{6}$",
                  "message": "蓝牙配网目标机器名需 SN 末 6 位数字"},
                 {"type": "set", "variable": "bt_expected", "value": {
-                    "name": f"{MACHINE_PREFIX}-${{machine_code6}}",
-                    "ble_name": f"MK_{MACHINE_PREFIX}-${{machine_code6}}",
+                    "name": f"{MACHINE_PREFIX}_${{machine_code6}}",
+                    "ble_name": f"MK_{MACHINE_PREFIX}_${{machine_code6}}",
                 }},
             ])
             continue

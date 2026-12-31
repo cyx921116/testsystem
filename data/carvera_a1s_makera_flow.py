@@ -514,8 +514,8 @@ FUNCTIONAL_FLOW = {
             _p("${mi_cfg.model}", "机型信息"),
             _p("${sn}", "当前连接机器 SN"),
             *_j("judge_usb_conn", "1 USB 方式连接机器是否成功？（1=是，0=否）"),
-            _c("请在控制软件高级配置里修改机器名：Makera-A1SATC-机器编号后 6 位"
-               "（快速换刀机型为 Makera-A1SQTC-编号后 6 位），WiFi 名会自动同步，点继续"),
+            _c("请在控制软件高级配置里修改机器名：Makera_A1SATC_机器编号后 6 位"
+               "（快速换刀机型为 Makera_A1SQTC_编号后 6 位），WiFi 名会自动同步，点继续"),
             *_rec("machine_code6", "机器编号后 6 位记录", 0, 999999),
             *_j("judge_name_set", "3 机器名设置是否成功？（1=是，0=否）"),
             *_j("judge_wifi_name", "2 WiFi 名设置是否成功（与机器名相同）？（1=是，0=否）"),

@@ -41,8 +41,8 @@ def _rows() -> list[dict]:
     return [
         {"ssid": b"MakerA_Test", "rssi": -36, "quality": 95, "freq": 2462000, "cap": 0x0011, "phy": 10,
          "bssid": "b0:df:c1:20:b0:01", "ie": _ssid_ie(b"MakerA_Test") + _IE_RSN},
-        {"ssid": "Makera-A1SATC-0100017".encode(), "rssi": -41, "quality": 93, "freq": 2462000, "cap": 0x0001,
-         "phy": 7, "bssid": "38:44:be:c1:a4:21", "ie": _ssid_ie(b"Makera-A1SATC-0100017")},
+        {"ssid": "Makera_A1SATC_0100017".encode(), "rssi": -41, "quality": 93, "freq": 2462000, "cap": 0x0001,
+         "phy": 7, "bssid": "38:44:be:c1:a4:21", "ie": _ssid_ie(b"Makera_A1SATC_0100017")},
         {"ssid": "测试3".encode(), "rssi": -49, "quality": 88, "freq": 5180000, "cap": 0x0011, "phy": 10,
          "bssid": "32:f5:27:1a:69:8a", "ie": _ssid_ie("测试3".encode()) + _IE_WPA},
         # 隐藏 SSID + 网卡没给 RSSI（0）：按信号百分比折算
@@ -102,7 +102,7 @@ def test_parse_compact_layout_matches_real_win11_records() -> None:
     aps = parse_bss_list(compact_buffer(_rows()))
     assert [(ap.ssid, ap.rssi, ap.signal_pct, ap.channel, ap.band, ap.auth) for ap in aps] == [
         ("MakerA_Test", -36, 95, 11, "2.4G", "RSN"),
-        ("Makera-A1SATC-0100017", -41, 93, 11, "2.4G", "OPEN"),
+        ("Makera_A1SATC_0100017", -41, 93, 11, "2.4G", "OPEN"),
         ("测试3", -49, 88, 36, "5G", "WPA"),
         ("", -67, 66, 1, "6G", "OPEN"),
     ]
@@ -110,14 +110,14 @@ def test_parse_compact_layout_matches_real_win11_records() -> None:
     assert aps[1].phy_type == 7
     # 隐藏 SSID 且网卡没给 RSSI：按信号百分比折算并标注
     assert aps[3].rssi_estimated is True
-    assert aps[1].to_dict()["ssid"] == "Makera-A1SATC-0100017"
+    assert aps[1].to_dict()["ssid"] == "Makera_A1SATC_0100017"
 
 
 def test_parse_inline_layout_matches_legacy_records() -> None:
     aps = parse_bss_list(inline_buffer(_rows()))
     assert [(ap.ssid, ap.rssi, ap.signal_pct, ap.channel, ap.band, ap.auth) for ap in aps] == [
         ("MakerA_Test", -36, 95, 11, "2.4G", "RSN"),
-        ("Makera-A1SATC-0100017", -41, 93, 11, "2.4G", "OPEN"),
+        ("Makera_A1SATC_0100017", -41, 93, 11, "2.4G", "OPEN"),
         ("测试3", -49, 88, 36, "5G", "WPA"),
         ("", -67, 66, 1, "6G", "OPEN"),
     ]
@@ -126,7 +126,7 @@ def test_parse_inline_layout_matches_legacy_records() -> None:
 def test_parse_compact_layout_stride_is_discovered_not_hardcoded() -> None:
     """记录头长度不是 360（系统改了）也认得出：步长从数据自检出来。"""
     aps = parse_bss_list(compact_buffer(_rows()[:3], stride=368))
-    assert [ap.ssid for ap in aps] == ["MakerA_Test", "Makera-A1SATC-0100017", "测试3"]
+    assert [ap.ssid for ap in aps] == ["MakerA_Test", "Makera_A1SATC_0100017", "测试3"]
 
 
 def test_parse_empty_and_truncated_lists() -> None:
@@ -193,11 +193,11 @@ def _ap(ssid: str, rssi: int, pct: int = 90) -> HostAp:
 
 
 def test_strongest_picks_highest_rssi_among_same_ssid() -> None:
-    aps = [_ap("Makera-A1SATC-0100017", -60), _ap("MakerA_Test", -36), _ap("Makera-A1SATC-0100017", -41)]
-    assert strongest(aps, "Makera-A1SATC-0100017").rssi == -41
+    aps = [_ap("Makera_A1SATC_0100017", -60), _ap("MakerA_Test", -36), _ap("Makera_A1SATC_0100017", -41)]
+    assert strongest(aps, "Makera_A1SATC_0100017").rssi == -41
     assert strongest(aps, "NoSuchAp") is None
     # 名称精确匹配：前缀/后缀相近的热点不能顶替（产线里全是同前缀的机器热点）
-    assert strongest(aps, "Makera-A1SATC-010001") is None
+    assert strongest(aps, "Makera_A1SATC_010001") is None
 
 
 def test_find_network_scans_with_target_and_returns_all(monkeypatch) -> None:
@@ -205,12 +205,12 @@ def test_find_network_scans_with_target_and_returns_all(monkeypatch) -> None:
 
     def fake_scan(timeout_ms: int, target=None, **kwargs):
         seen.update(timeout_ms=timeout_ms, target=target)
-        return [_ap("Makera-A1SATC-0100017", -41), _ap("MakerA_Test", -36)]
+        return [_ap("Makera_A1SATC_0100017", -41), _ap("MakerA_Test", -36)]
 
     monkeypatch.setattr(hostwifi, "scan_networks", fake_scan)
-    best, aps = find_network("Makera-A1SATC-0100017", timeout_ms=12345)
-    assert seen == {"timeout_ms": 12345, "target": "Makera-A1SATC-0100017"}
-    assert best.ssid == "Makera-A1SATC-0100017" and best.rssi == -41 and len(aps) == 2
+    best, aps = find_network("Makera_A1SATC_0100017", timeout_ms=12345)
+    assert seen == {"timeout_ms": 12345, "target": "Makera_A1SATC_0100017"}
+    assert best.ssid == "Makera_A1SATC_0100017" and best.rssi == -41 and len(aps) == 2
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="电脑侧 WiFi 扫描只支持 Windows")

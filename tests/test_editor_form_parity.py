@@ -159,7 +159,7 @@ def test_backend_ops_all_in_frontend_dropdown_and_specs_valid() -> None:
 def test_key_ops_param_specs_complete() -> None:
     _, specs = load_frontend_maps()
     expected = {
-        "set_machine_name": {"sn", "write", "timeout_ms"},
+        "set_machine_name": {"sn", "write", "separator", "prefix", "timeout_ms"},
         "probe_charge_test": {"sample_ms", "attempts", "timeout_ms"},
         "firmware_upgrade": {"firmware", "target_version", "package_path", "timeout_ms"},
         "signal_check": {"path", "baseline", "active_value", "poll_ms", "hold_ms", "check_halt", "expect_halt_reason"},

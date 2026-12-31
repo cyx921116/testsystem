@@ -13,7 +13,7 @@ QTC 与 ATC 的差异（按现场要求）：
    - 主轴松 T1、装有线探针 T0、松 T0 装激光模块 T8888、松激光装 T1、收尾松 T1 等换刀项同步改为手动操作弹窗 + 刀号标记与回读核验。
 3. 其它规则与最新 ATC 完全一致：固件先校验版本按需升级（内置进度条）、SD 使用随包 TFcard/A1S 目录的 54 个文件核对按需同步（设备端 MD5 断言）、
    LED 疲劳红灯一直亮到判定后再停机关灯、取掉单独上盖信号项、探针地址后5位非零规则自动写入无人工输入、SN 与机器名取末 6 位
-   （QTC 机器名前缀 Makera-A1SQTC-，与原 _set_machine_name 的 QTC 命名前缀一致）、电脑自动连热点、弹窗彩色高亮。
+   （QTC 机器名前缀 Makera_A1SQTC_，与原 _set_machine_name 的 QTC 命名前缀一致）、电脑自动连热点、弹窗彩色高亮。
 """
 from __future__ import annotations
 
@@ -346,7 +346,7 @@ def build_qtc_definition(atc_def: dict[str, Any]) -> dict[str, Any]:
     kept_steps[sd_insert_idx:sd_insert_idx] = qtc_sd_steps
     flow["steps"] = kept_steps
 
-    # 机器名前缀改为 QTC：Makera-A1SQTC-<SN末6位>（含 mn_set / bt_expected / summary 等）
+    # 机器名前缀改为 QTC：Makera_A1SQTC_<SN末6位>（含 mn_set / bt_expected / summary 等）
     flow = _replace_prefix_strings(flow)
     return flow
 
@@ -357,7 +357,7 @@ def _replace_prefix_strings(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_replace_prefix_strings(v) for v in obj]
     if isinstance(obj, str):
-        return obj.replace("Makera-A1SATC-", "Makera-A1SQTC-").replace("MK_Makera-A1SATC-", "MK_Makera-A1SQTC-")
+        return obj.replace("Makera_A1SATC_", "Makera_A1SQTC_").replace("MK_Makera_A1SATC_", "MK_Makera_A1SQTC_")
     return obj
 
 

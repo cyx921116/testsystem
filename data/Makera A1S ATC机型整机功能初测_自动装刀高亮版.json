@@ -8585,9 +8585,9 @@
           "type": "set",
           "variable": "mn_set",
           "value": {
-            "name": "Makera-A1SATC-${machine_code6}",
-            "ble_name": "MK_Makera-A1SATC-${machine_code6}",
-            "summary": "目标机器名 Makera-A1SATC-${machine_code6}（前缀 Makera-A1SATC + SN 末 6 位）"
+            "name": "Makera_A1SATC_${machine_code6}",
+            "ble_name": "MK_Makera_A1SATC_${machine_code6}",
+            "summary": "目标机器名 Makera_A1SATC_${machine_code6}（前缀 Makera_A1SATC + SN 末 6 位）"
           }
         },
         {
@@ -8793,8 +8793,8 @@
           "type": "set",
           "variable": "bt_expected",
           "value": {
-            "name": "Makera-A1SATC-${machine_code6}",
-            "ble_name": "MK_Makera-A1SATC-${machine_code6}"
+            "name": "Makera_A1SATC_${machine_code6}",
+            "ble_name": "MK_Makera_A1SATC_${machine_code6}"
           }
         },
         {

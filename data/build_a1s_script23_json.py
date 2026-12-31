@@ -6,7 +6,7 @@
 - 信号检测防漏检参数与操作提示（缩基线等待、20ms 轮询、2 次连续读到即认触发、放宽窗口内重试/跳变容忍、提示保持约 1 秒）；
 - 去掉第一个夹刀项里的 M490.1 自动夹刀动作（改手动装夹确认 + 刀号/拉拔核验），去掉激光两项强写 8888 刀号（改为只读回读核验）；
 - SN 末 6 位编号；探针按旧版 last6_drop_zero 规则取后 6 位去一个 0 得 5 位地址（含安全字节过滤与空值人工补录）；
-  机器名改为 Makera-A1SATC-<SN后6位>（config-set 写入 + config-get 回读，保留原热点刷新/断电蓝牙验证链）。
+  机器名改为 Makera_A1SATC_<SN后6位>（config-set 写入 + config-get 回读，保留原热点刷新/断电蓝牙验证链）。
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ import update_a1s_initial_flow as ref  # noqa: E402
 import update_a1s_sd_integrity_flow as sd_flow  # noqa: E402
 
 DEFAULT_OUT = Path(r"D:\烧录器\Makera A1S ATC机型整机功能初测_含SD完整性核对.json")
-PREFIX = "Makera-A1SATC"
+PREFIX = "Makera_A1SATC"
 
 SIGNAL_PROMPTS = {
     "mk1_signal_cover": "先点【继续】，再打开上盖保持约1秒合上。",
@@ -206,9 +206,9 @@ def _machine_name_patch(step: dict[str, Any]) -> dict[str, Any]:
                 {"type": "assert", "actual": "${machine_code6}", "operator": "regex", "expected": "^\\d{6}$",
                  "message": "机器命名需提取 SN 末 6 位数字"},
                 {"type": "set", "variable": "mn_set", "value": {
-                    "name": f"{PREFIX}-${{machine_code6}}",
-                    "ble_name": f"MK_{PREFIX}-${{machine_code6}}",
-                    "summary": f"目标机器名 {PREFIX}-${{machine_code6}}（前缀 {PREFIX} + SN 末 6 位编号 ${{machine_code6}}）",
+                    "name": f"{PREFIX}_${{machine_code6}}",
+                    "ble_name": f"MK_{PREFIX}_${{machine_code6}}",
+                    "summary": f"目标机器名 {PREFIX}_${{machine_code6}}（前缀 {PREFIX} + SN 末 6 位编号 ${{machine_code6}}）",
                 }},
                 {"type": "execute", "operation": "config_set",
                  "params": {"key": "wifi.machine_name", "value": "${mn_set.name}", "timeout_ms": 15000}},
@@ -236,8 +236,8 @@ def _bt_config_patch(step: dict[str, Any]) -> dict[str, Any]:
                 {"type": "assert", "actual": "${machine_code6}", "operator": "regex", "expected": "^\\d{6}$",
                  "message": "蓝牙配网目标机器名校验需 SN 末 6 位数字"},
                 {"type": "set", "variable": "bt_expected", "value": {
-                    "name": f"{PREFIX}-${{machine_code6}}",
-                    "ble_name": f"MK_{PREFIX}-${{machine_code6}}",
+                    "name": f"{PREFIX}_${{machine_code6}}",
+                    "ble_name": f"MK_{PREFIX}_${{machine_code6}}",
                 }},
             ])
             continue

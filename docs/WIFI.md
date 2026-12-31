@@ -114,7 +114,7 @@ Makera 机器（A1S / A1SATC / MakeraZ1，固件 A1S v0.0.13.0.0.9 与 MakeraZ1 
 
 热点名（SSID）
 
-`wifi.machine_name`（机器命名项写入，产线即 `Makera-A1SATC-xxxxxx`）
+`wifi.machine_name`（机器命名项写入，产线即 `Makera_A1SATC_xxxxxx`）
 
 未配置回退 `Makera_XX_%02X%02X`（MAC 两字节）；改名后**热点名可免断电 `ap disable`→`ap enable` 立即刷新（`softap_refresh`），断电重启同样加载新名（见 §7 第 5 条）**
 
@@ -181,7 +181,7 @@ disable` 可配
 
 机器命名
 
-人工确认改名（ATC 机型 `Makera-A1SATC-${machine_code6}`、快换 `Makera-A1SQTC-…`）→ `config_get wifi.machine_name` 存 **`cfg_name`** → 断言含 `Makera-A1S` 与机器编号后 6 位
+人工确认改名（ATC 机型 `Makera_A1SATC_${machine_code6}`、快换 `Makera_A1SQTC_…`）→ `config_get wifi.machine_name` 存 **`cfg_name`** → 断言含 `Makera_A1S` 与机器编号后 6 位
 
 46
 
@@ -224,7 +224,7 @@ input 弹窗「请将电脑 WiFi 连接到机器热点：`${cfg_name}`，已连�
 
 ### 4.2 `host_wifi_ap_info` / `wifi_ap_info` 细节
 
-**机器扫不到自己的热点（2026-12-22 真机实测，推翻了早先「AP+STA 同射频能看到自己」的假设）**： 机器 `Makera-A1SATC-0100017` 自己 `wlan -e` 扫到 17 个热点里没有它自己，同一时刻电脑的 WiFi 列表里能扫到它。 原因在固件：扫描函数就是 `esp_wifi_scan_start` → `esp_wifi_scan_get_ap_records` 原样输出（A1S blob 字符串 `Failed to get AP records`、`%s,%d,%d,%d`）， ESP32 的 STA 收不到自己 SoftAP 发的 beacon；旧 1.0.9 `WifiProvider.cpp` 同理（M8266 STA 扫描结果直出）。 所以断言机器热点信号强度只能**电脑侧扫**：
+**机器扫不到自己的热点（2026-12-22 真机实测，推翻了早先「AP+STA 同射频能看到自己」的假设）**： 机器 `Makera_A1SATC_0100017` 自己 `wlan -e` 扫到 17 个热点里没有它自己，同一时刻电脑的 WiFi 列表里能扫到它。 原因在固件：扫描函数就是 `esp_wifi_scan_start` → `esp_wifi_scan_get_ap_records` 原样输出（A1S blob 字符串 `Failed to get AP records`、`%s,%d,%d,%d`）， ESP32 的 STA 收不到自己 SoftAP 发的 beacon；旧 1.0.9 `WifiProvider.cpp` 同理（M8266 STA 扫描结果直出）。 所以断言机器热点信号强度只能**电脑侧扫**：
 
 -   `host_wifi_ap_info`（`protocols.py _host_wifi_ap_info` + `hostwifi.py`）：走 Windows Native WiFi API（wlanapi，ctypes，无第三方依赖）—— 触发一次扫描并轮询到扫到该热点或超时（Windows 只在扫描后才填 BSS 列表，不触发扫描缓存里往往只有当前连着的那一个）， 按 `ssid` 精确匹配（支持 `${变量}`），同名多条取信号最强的；
 -   返回 `{ssid, found, rssi, rssi_estimated, signal_pct, bssid, channel, band, auth, scan_count, message}`， **`rssi` 是网卡给的真实 dBm**（网卡没给时按信号百分比折算并标 `rssi_estimated=true`），**找不到不抛错** （`found=False`，message 带电脑扫到的前 10 个热点名——现场一眼看出是「没扫到」还是「信号弱」）； 电脑没有无线网卡 / WLAN 服务没跑 / 非 Windows → 报「电脑侧 WiFi 扫描失败：…」测试项失败；
@@ -509,7 +509,7 @@ TCP 连接被拒「maximum number of client connections」
 
 -   CarveraFirmware 1.0.9（`D:downloadfeishudownloadCarveraFirmware-master`） `src/modules/utils/wifi/WifiProvider.cpp`：`tcp_port` 默认 2222、`udp_send_port` 3333、 `udp_recv_port` 4444、`tcp_timeout_s` 默认 10、`machine_name` 默认 CARVERA（112116 行）；每秒向 STA 网段（status==5 时）与 AP 网段各广播一份 `机器名,IP,端口,busy`（389427 行）；控制台 `streams->append_stream(this)` 多路并出（137~138 行）。
 -   A1S v0.0.13 ESP32 镜像 `src/data/firmware/blobs/692ab4ff….bin`（字符串偏移）： `192.168.4.255`@162652、`set_mode APSTA`/`esp_wifi_set_config AP`@161250~161300、 广播串 `%s,%s,%d,%d,%s`@159780、TCP 客户端上限提示@160862、`BLE broadcast name from config (wifi.machine_name)`@181632、SoftAP 默认名 `Makera_XX_%02X%02X`@161173； 扫描函数（`Failed to start WiFi scan` / `Failed to get AP count` / `Failed to get AP records` / `Ignoring duplicate SSID '%s'` / 输出格式 `%s,%d,%d,%d`@163296 附近）只输出 `esp_wifi_scan_get_ap_records` 的结果、不补自身热点——真机实测机器扫不到自己（§4.2）。
--   真机实测（2026-12-22，`Makera-A1SATC-0100017`）：机器 `wlan -e` 17 个热点无自身；电脑侧 wlanapi 扫描 3 次都在 3 秒内找到自身热点（-41/-39/-42 dBm、信号 93%、信道 9、2.4G、开放）。
+-   真机实测（2026-12-22，`Makera_A1SATC_0100017`）：机器 `wlan -e` 17 个热点无自身；电脑侧 wlanapi 扫描 3 次都在 3 秒内找到自身热点（-41/-39/-42 dBm、信号 93%、信道 9、2.4G、开放）。
 
 **上位机实现**
 

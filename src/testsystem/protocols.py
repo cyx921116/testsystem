@@ -2890,11 +2890,12 @@ class CarveraProtocol(BaseProtocol):
         return result
 
     def _set_machine_name(self, params: dict[str, Any]) -> dict[str, Any]:
-        """按产线规则计算/写入机器名：ATC = Makera-A1SATC-<SN末7位>，QTC = Makera-A1SQTC-<SN末7位>。
+        """按规则计算/写入机器名，默认 ATC = Makera_A1SATC_<SN末7位>、QTC = Makera_A1SQTC_<SN末7位>。
 
-        前缀优先看 config `atc.operating_mode`（LPC 内嵌注释：1 = A1SATC，0 = ATCQTC），读不到再按
-        model 字符串与 FuncSetting bit2（ATC 位）回退。蓝牙广播名 = "MK_" + 机器名，广播包名字段上限
-        29 字节，因此机器名限制 ≤26 字节。write=False 只计算不写配置（供蓝牙配网项独立核对目标名）。
+        分隔符用可选参数 separator（默认 "_"，传 "-" 即 Makera-A1SATC-<SN末7位>），prefix 可整体覆盖默认前缀，
+        脚本改命名风格只需传参，不必改后端。前缀优先看 config `atc.operating_mode`（LPC 内嵌注释：1 = A1SATC，
+        0 = ATCQTC），读不到再按 model 字符串与 FuncSetting bit2（ATC 位）回退。蓝牙广播名 = "MK_" + 机器名，
+        广播包名字段上限 29 字节，因此机器名限制 ≤26 字节。write=False 只计算不写配置（供蓝牙配网项独立核对目标名）。
         """
         timeout_ms = self._poll_timeout_ms(params)
         write_param = params.get("write", True)
@@ -2921,8 +2922,14 @@ class CarveraProtocol(BaseProtocol):
         else:
             func_bits = int(mi.get("config_code") or 0)
             atc = model_name.upper() == "A1SATC" or bool(func_bits & 4)
-        prefix = "Makera-A1SATC" if atc else "Makera-A1SQTC"
-        name = f"{prefix}-{code}"
+        sep = str(params.get("separator") or "_")
+        if any(ch.isspace() for ch in sep) or len(sep) > 4:
+            raise ProtocolError(f"机器名分隔符 separator 不能含空白且长度不超过 4 位（当前 {sep!r}）")
+        model_tag = "A1SATC" if atc else "A1SQTC"
+        prefix = str(params.get("prefix") or f"Makera{sep}{model_tag}").strip()
+        if not prefix or any(ch.isspace() for ch in prefix):
+            raise ProtocolError(f"机器名前缀 prefix 不能为空且不能含空白（当前 {prefix!r}）")
+        name = f"{prefix}{sep}{code}"
         if len(name.encode("utf-8")) > 26:
             raise ProtocolError(f"机器名 {name} 超过 26 字节，蓝牙 MK_ 前缀广播包放不下")
 
@@ -2941,7 +2948,7 @@ class CarveraProtocol(BaseProtocol):
                     f"机器名写入后 SD 配置回读不一致：目标 {name!r}，回读 {after_name!r}（旧名 {previous_name!r}）"
                 )
         summary = (
-            f"目标机器名 {name}（前缀 {prefix} + SN 末 7 位 {code}），原配置名 {previous_name or '无'}；"
+            f"目标机器名 {name}（前缀 {prefix}{sep} + SN 末 7 位 {code}），原配置名 {previous_name or '无'}；"
             f"SD 配置回读 {after_name}，广播名 MK_{name}。重启设备后 WiFi 热点名与蓝牙广播名加载新名字"
         )
         return {
@@ -2949,6 +2956,7 @@ class CarveraProtocol(BaseProtocol):
             "ble_name": f"MK_{name}",
             "code": code,
             "prefix": prefix,
+            "separator": sep,
             "model": model_name,
             "atc": atc,
             "previous_name": previous_name,

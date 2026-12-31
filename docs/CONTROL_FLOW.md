@@ -207,7 +207,7 @@ v2 使用递归结构，而不是允许用户任意画边。这样执行语义�
 | --- | --- | --- |
 | `ssid` | 是 | 要配的热点名，支持 `${变量}`；UTF-8 超 32 字节保存后运行时报错。与密码一样经协商密钥加密后才进 BLE 空口 |
 | `password` | 否 | 热点密码（开放网络留空）。密码错误报「四次握手超时 / 握手超时」，SSID 不存在报「未找到 AP」，均为失败 |
-| `device_name` / `device_address` | 否 | 按蓝牙名（精确）或 MAC 定位设备；都留空时自动扫描、取信号最强的 Makera 设备（蓝牙名前缀 `MK_`、`MAKERA_Z1_`、`Makera`，大小写不敏感）。填 MAC 跳过扫描直连。**广播名构成**（v0.0.13 固件，blob 扫串 + 真机核实）：`MK_` + config `wifi.machine_name`（产线机器名如 `Makera-A1SATC-0100017`，Windows 蓝牙列表显示 `MK_Makera-A1SATC-0100017`），未配置时回退默认名。精确名匹配按「广播名 = 目标名或以目标名结尾」判定——目标填配置机器名（不带 `MK_`）即可命中真机广播名；扫描不到时失败消息带上目标名 |
+| `device_name` / `device_address` | 否 | 按蓝牙名（精确）或 MAC 定位设备；都留空时自动扫描、取信号最强的 Makera 设备（蓝牙名前缀 `MK_`、`MAKERA_Z1_`、`Makera`，大小写不敏感）。填 MAC 跳过扫描直连。**广播名构成**（v0.0.13 固件，blob 扫串 + 真机核实）：`MK_` + config `wifi.machine_name`（产线机器名如 `Makera_A1SATC_0100017`，Windows 蓝牙列表显示 `MK_Makera_A1SATC_0100017`），未配置时回退默认名。精确名匹配按「广播名 = 目标名或以目标名结尾」判定——目标填配置机器名（不带 `MK_`）即可命中真机广播名；扫描不到时失败消息带上目标名 |
 | `save_as` | 否 | 配网结果对象存进变量：`ok`、`message`、`sta_conn`（0 成功获取 IP / 1 失败 / 2 连接中 / 3 无 IP）、`sta_conn_text`、`op_mode`、`negotiated`、`device`（name/address/rssi）、`wifi_list`（开启 `options.wifi_list` 时）、`elapsed_ms` |
 | `options.wifi_list` | 否 | 顺带让设备扫一遍热点列表放进结果（获取失败不拦配网） |
 | `options.*_timeout_ms` | 否 | 扫描 / 蓝牙连接 / 安全协商 / 等待连上 WiFi 四个阶段的超时（毫秒）；总耗时封顶在测试项 `timeout_ms` 内，BLE 卡死按总预算强制判失败 |

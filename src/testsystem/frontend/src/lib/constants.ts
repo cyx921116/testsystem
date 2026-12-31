@@ -436,6 +436,8 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
   set_machine_name: [
     { key: "sn", label: "机器 SN（支持 ${sn}）", required: true },
     { key: "write", label: "写入 SD 配置（否=仅计算目标机器名预览）", bool: true, boolDefault: true },
+    { key: "separator", label: "机器名分隔符（可选，默认 _；填 - 则生成 Makera-A1SATC-xxx）" },
+    { key: "prefix", label: "自定义机器名前缀（可选，默认 Makera+分隔符+A1SATC/A1SQTC）" },
     { key: "timeout_ms", label: "超时 ms（默认 15000）", number: true },
   ],
   write_sn: [

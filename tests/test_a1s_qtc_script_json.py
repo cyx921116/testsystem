@@ -59,8 +59,8 @@ def test_qtc_structure_and_server_validate() -> None:
 
     # 机器名前缀 QTC
     jstr = json.dumps(d, ensure_ascii=False)
-    assert "Makera-A1SQTC-" in jstr
-    assert "Makera-A1SATC-${machine_code6}" not in jstr
+    assert "Makera_A1SQTC_" in jstr
+    assert "Makera_A1SATC_${machine_code6}" not in jstr
 
     # LED 疲劳红灯保持到判定后再关规则保留
     led = next(s for s in all_steps if s["id"] == "mk2_led_fatigue")

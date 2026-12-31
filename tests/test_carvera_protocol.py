@@ -343,15 +343,15 @@ def test_host_wifi_ap_info_simulated(device: CarveraProtocol) -> None:
     missing = device.execute("host_wifi_ap_info", {"ssid": "NoSuchAp"})
     assert missing["found"] is False and missing["rssi"] is None and "MakeraOffice_2L" in missing["message"]
     # 固件实测：config-set 只改配置不改当前 SoftAP SSID；ap disable/enable（或重启）后才按新机器名出现
-    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera-A1SATC-123456"})
-    before_refresh = device.execute("host_wifi_ap_info", {"ssid": "Makera-A1SATC-123456"})
+    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera_A1SATC_123456"})
+    before_refresh = device.execute("host_wifi_ap_info", {"ssid": "Makera_A1SATC_123456"})
     assert before_refresh["found"] is False
     assert device.execute("host_wifi_ap_info", {"ssid": "Makera_A1S_01001"})["found"] is True
 
     refreshed = device.execute("softap_refresh", {"timeout_ms": 5000, "settle_ms": 0})
-    assert refreshed["ok"] is True and refreshed["ssid"] == "Makera-A1SATC-123456"
+    assert refreshed["ok"] is True and refreshed["ssid"] == "Makera_A1SATC_123456"
     assert "AP disabled" in refreshed["disable_reply"] and "AP enabled" in refreshed["enable_reply"]
-    renamed = device.execute("host_wifi_ap_info", {"ssid": "Makera-A1SATC-123456"})
+    renamed = device.execute("host_wifi_ap_info", {"ssid": "Makera_A1SATC_123456"})
     assert renamed["found"] is True and renamed["rssi"] == -42
     assert device.execute("host_wifi_ap_info", {"ssid": "Makera_A1S_01001"})["found"] is False
 
@@ -367,10 +367,10 @@ def test_ap_get_returns_firmware_reply_format(device: CarveraProtocol) -> None:
         "AP enable=1 ssid=Makera_A1S_01001 password=12345678 channel=9"
     )
     # config-set 只改配置不改当前生效热点名；softap_refresh 之后才跟着新名字
-    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera-A1SATC-123456"})
+    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera_A1SATC_123456"})
     assert "ssid=Makera_A1S_01001" in device.execute("raw", {"command": "ap get"})
     device.execute("softap_refresh", {"timeout_ms": 5000, "settle_ms": 0})
-    assert "ssid=Makera-A1SATC-123456" in device.execute("raw", {"command": "ap get"})
+    assert "ssid=Makera_A1SATC_123456" in device.execute("raw", {"command": "ap get"})
     device.execute("raw", {"command": "ap disable"})
     assert device.execute("raw", {"command": "ap get"}).startswith("AP enable=0 ")
 
@@ -381,16 +381,16 @@ def test_host_wifi_connect_simulated(device: CarveraProtocol) -> None:
     assert ok["connected"] is True and ok["already"] is False and ok["ip"] == "192.168.4.2"
     assert ok["simulated"] is True and "仿真" in ok["message"]
     with pytest.raises(ProtocolError, match="不一致"):
-        device.execute("host_wifi_connect", {"ssid": "Makera-A1SATC-9999999"})
-    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera-A1SATC-123456"})
+        device.execute("host_wifi_connect", {"ssid": "Makera_A1SATC_9999999"})
+    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera_A1SATC_123456"})
     # 改名后热点名还没刷新（未 softap_refresh）：仍按旧名匹配
     with pytest.raises(ProtocolError, match="不一致"):
-        device.execute("host_wifi_connect", {"ssid": "Makera-A1SATC-123456"})
+        device.execute("host_wifi_connect", {"ssid": "Makera_A1SATC_123456"})
     device.execute("softap_refresh", {"timeout_ms": 5000, "settle_ms": 0})
-    assert device.execute("host_wifi_connect", {"ssid": "Makera-A1SATC-123456"})["connected"] is True
+    assert device.execute("host_wifi_connect", {"ssid": "Makera_A1SATC_123456"})["connected"] is True
     device.execute("raw", {"command": "ap disable"})
     with pytest.raises(ProtocolError, match="热点未开启"):
-        device.execute("host_wifi_connect", {"ssid": "Makera-A1SATC-123456"})
+        device.execute("host_wifi_connect", {"ssid": "Makera_A1SATC_123456"})
 
 
 def test_host_wifi_connect_real_transport(device: CarveraProtocol, monkeypatch) -> None:
@@ -403,10 +403,10 @@ def test_host_wifi_connect_real_transport(device: CarveraProtocol, monkeypatch) 
         return {"connected": True, "ssid": ssid, "ip": "192.168.4.2", "message": "ok"}
 
     monkeypatch.setattr(protocol_module, "connect_hotspot", fake_connect)
-    result = device._host_wifi_connect({"ssid": "Makera-A1SATC-0100017", "password": "12345678", "timeout_ms": 5000})
+    result = device._host_wifi_connect({"ssid": "Makera_A1SATC_0100017", "password": "12345678", "timeout_ms": 5000})
     assert result["connected"] is True
     assert seen == {
-        "ssid": "Makera-A1SATC-0100017", "password": "12345678", "timeout_ms": 5000,
+        "ssid": "Makera_A1SATC_0100017", "password": "12345678", "timeout_ms": 5000,
         "interface": None, "ip_prefix": "192.168.4.",
     }
 
@@ -415,9 +415,9 @@ def test_host_wifi_connect_real_transport(device: CarveraProtocol, monkeypatch) 
 
     monkeypatch.setattr(protocol_module, "connect_hotspot", timeout_connect)
     with pytest.raises(ProtocolError, match="电脑连接 WiFi 热点失败.*未连上热点"):
-        device._host_wifi_connect({"ssid": "Makera-A1SATC-0100017"})
+        device._host_wifi_connect({"ssid": "Makera_A1SATC_0100017"})
     with pytest.raises(ProtocolError, match="ip_prefix"):
-        device._host_wifi_connect({"ssid": "Makera-A1SATC-0100017", "ip_prefix": "192.168.4"})
+        device._host_wifi_connect({"ssid": "Makera_A1SATC_0100017", "ip_prefix": "192.168.4"})
 
 
 def test_softap_refresh_rejects_tcp_link(device: CarveraProtocol) -> None:
@@ -434,8 +434,8 @@ def test_ble_scan_sim_and_stale_ble_name(device: CarveraProtocol) -> None:
 
     sim = device._io.device
     sim.ble_fixed_name = "MK_Makera_A1S_01001"
-    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera-A1SATC-9999999"})
-    stale = device.execute("ble_scan", {"device_name": "Makera-A1SATC-9999999", "timeout_ms": 1000})
+    device.execute("config_set", {"key": "wifi.machine_name", "value": "Makera_A1SATC_9999999"})
+    stale = device.execute("ble_scan", {"device_name": "Makera_A1SATC_9999999", "timeout_ms": 1000})
     assert stale["found"] is False and stale["address"] == ""
     assert "MK_Makera_A1S_01001" in stale["nearby_names"] and "断电" in stale["message"]
 
@@ -451,19 +451,19 @@ def test_ble_scan_real_transport_uses_pc_radio(device: CarveraProtocol, monkeypa
     def fake_scan(**kwargs):
         calls.append(kwargs)
         return [
-            {"name": "MK_Makera-A1SATC-0100010", "address": "AA:BB:CC:DD:EE:10", "rssi": -61},
-            {"name": "MK_Makera-A1SATC-0100017", "address": "AA:BB:CC:DD:EE:17", "rssi": -48},
-        ] if len(calls) >= 2 else [{"name": "MK_Makera-A1SATC-0100010", "address": "AA:BB:CC:DD:EE:10", "rssi": -61}]
+            {"name": "MK_Makera_A1SATC_0100010", "address": "AA:BB:CC:DD:EE:10", "rssi": -61},
+            {"name": "MK_Makera_A1SATC_0100017", "address": "AA:BB:CC:DD:EE:17", "rssi": -48},
+        ] if len(calls) >= 2 else [{"name": "MK_Makera_A1SATC_0100010", "address": "AA:BB:CC:DD:EE:10", "rssi": -61}]
 
     monkeypatch.setattr(blufi_module, "scan_devices", fake_scan)
-    hit = device.execute("ble_scan", {"device_name": "Makera-A1SATC-0100017", "timeout_ms": 5000, "scan_window_ms": 1000, "poll_ms": 0})
+    hit = device.execute("ble_scan", {"device_name": "Makera_A1SATC_0100017", "timeout_ms": 5000, "scan_window_ms": 1000, "poll_ms": 0})
     assert hit["found"] is True and hit["address"] == "AA:BB:CC:DD:EE:17" and len(calls) == 2
 
     monkeypatch.setattr(blufi_module, "scan_devices", lambda **kw: [
-        {"name": "MK_Makera-A1SATC-0100010", "address": "AA:BB:CC:DD:EE:10", "rssi": -61},
+        {"name": "MK_Makera_A1SATC_0100010", "address": "AA:BB:CC:DD:EE:10", "rssi": -61},
     ])
-    miss = device.execute("ble_scan", {"device_name": "Makera-A1SATC-9999999", "timeout_ms": 1200, "scan_window_ms": 1000, "poll_ms": 0})
-    assert miss["found"] is False and "MK_Makera-A1SATC-0100010" in miss["nearby_names"]
+    miss = device.execute("ble_scan", {"device_name": "Makera_A1SATC_9999999", "timeout_ms": 1200, "scan_window_ms": 1000, "poll_ms": 0})
+    assert miss["found"] is False and "MK_Makera_A1SATC_0100010" in miss["nearby_names"]
 
 
 def test_host_wifi_ap_info_real_transport(device: CarveraProtocol, monkeypatch) -> None:
@@ -473,7 +473,7 @@ def test_host_wifi_ap_info_real_transport(device: CarveraProtocol, monkeypatch) 
     """
     monkeypatch.setitem(device.config, "transport", "tcp")
     monkeypatch.setattr(protocol_module, "find_network", lambda ssid, timeout_ms: (None, []))
-    missing = device._host_wifi_ap_info({"ssid": "Makera-A1SATC-0100017"}, 15000)
+    missing = device._host_wifi_ap_info({"ssid": "Makera_A1SATC_0100017"}, 15000)
     assert missing["found"] is False and missing["rssi"] is None and "没有热点" in missing["message"]
 
     def no_adapter(ssid: str, timeout_ms: int) -> None:
@@ -481,7 +481,7 @@ def test_host_wifi_ap_info_real_transport(device: CarveraProtocol, monkeypatch) 
 
     monkeypatch.setattr(protocol_module, "find_network", no_adapter)
     with pytest.raises(ProtocolError, match="电脑侧 WiFi 扫描失败.*无线网卡"):
-        device._host_wifi_ap_info({"ssid": "Makera-A1SATC-0100017"}, 15000)
+        device._host_wifi_ap_info({"ssid": "Makera_A1SATC_0100017"}, 15000)
     # ssid 引用的变量未定义（null）：按缺失报错，不拿 "None" 去扫
     with pytest.raises(ProtocolError, match="ssid.*null"):
         device._host_wifi_ap_info({"ssid": None}, 15000)
@@ -501,12 +501,12 @@ def test_wifi_ap_info_skips_firmware_status_line(device: CarveraProtocol, monkey
             "正在扫描WiFi网\x8d", "MakerA_Test,1,-40,1", "CARVERA_WIFI_015702,0,-59,0",
         ],
     )
-    missing = device.execute("wifi_ap_info", {"ssid": "Makera-A1SATC-0100017"})
+    missing = device.execute("wifi_ap_info", {"ssid": "Makera_A1SATC_0100017"})
     assert missing["found"] is False and missing["scan_count"] == 2
     assert "正在扫描" not in missing["message"] and "MakerA_Test" in missing["message"]
     # 没装 WiFi 模块的板子只回一行文字：一个热点行都没有时把固件原话带出来
     monkeypatch.setattr(device, "request", lambda *args, **kwargs: ["No wlan detected"])
-    empty = device.execute("wifi_ap_info", {"ssid": "Makera-A1SATC-0100017"})
+    empty = device.execute("wifi_ap_info", {"ssid": "Makera_A1SATC_0100017"})
     assert empty["scan_count"] == 0 and "No wlan detected" in empty["message"]
 
 
@@ -530,19 +530,19 @@ def test_switch_transport_match_name_and_fallback(monkeypatch) -> None:
         device.connected = True
         return device
 
-    others = [{"name": "Makera-A1SATC-111111", "ip": "10.0.0.8", "port": 2222, "busy": False}]
-    ours = {"name": "Makera-A1SATC-123456", "ip": "192.168.4.1", "port": 2222, "busy": False}
+    others = [{"name": "Makera_A1SATC_111111", "ip": "10.0.0.8", "port": 2222, "busy": False}]
+    ours = {"name": "Makera_A1SATC_123456", "ip": "192.168.4.1", "port": 2222, "busy": False}
     with_name = lambda *args, **kwargs: others + [ours]  # noqa: E731
     without_ours = lambda *args, **kwargs: others  # noqa: E731
 
     # 广播里有同名的本机 → 用广播地址（即使配置里是别的地址）
     monkeypatch.setattr(protocols_module, "discover_carvera_devices", with_name)
-    result = make_device().execute("switch_transport", {"match_name": "Makera-A1SATC-123456"})
+    result = make_device().execute("switch_transport", {"match_name": "Makera_A1SATC_123456"})
     assert result["host"] == "192.168.4.1"
 
     # 广播里没有本机（比如电脑没连机器热点、只听到工厂网其它机器）→ 退回配置地址，不连别家
     monkeypatch.setattr(protocols_module, "discover_carvera_devices", without_ours)
-    result = make_device().execute("switch_transport", {"match_name": "Makera-A1SATC-123456"})
+    result = make_device().execute("switch_transport", {"match_name": "Makera_A1SATC_123456"})
     assert result["host"] == "10.9.9.9"
 
     # 不给 match_name 且发现多台 → 报错要求明确 host（不猜）
@@ -1883,33 +1883,61 @@ def test_wait_for_fast_poll_skips_repeated_20ms_drain() -> None:
 
 
 def test_set_machine_name_atc_qtc_and_preview() -> None:
-    """set_machine_name：ATC=Q1 用 Makera-A1SATC + SN 末 7 位；QTC(mode=0) 用 Makera-A1SQTC；write=False 不改配置。"""
+    """set_machine_name：ATC=Q1 用 Makera_A1SATC + SN 末 7 位；QTC(mode=0) 用 Makera_A1SQTC；write=False 不改配置。"""
     atc = create_protocol("carvera", {
         "transport": "simulator", "timeout_ms": 1000, "model": "A1SATC",
-        "config_store": {"atc.operating_mode": "1", "wifi.machine_name": "Makera-A1SATC-0100017"},
+        "config_store": {"atc.operating_mode": "1", "wifi.machine_name": "Makera_A1SATC_0100017"},
     })
     try:
         atc.connect()
         r = atc.execute("set_machine_name", {"sn": "A1SA012601R0100019", "timeout_ms": 1000})
-        assert r["name"] == "Makera-A1SATC-0100019" and r["ble_name"] == "MK_Makera-A1SATC-0100019"
-        assert r["code"] == "0100019" and r["previous_name"] == "Makera-A1SATC-0100017"
-        assert atc.execute("config_get", {"key": "wifi.machine_name"}) == "Makera-A1SATC-0100019"
+        assert r["name"] == "Makera_A1SATC_0100019" and r["ble_name"] == "MK_Makera_A1SATC_0100019"
+        assert r["code"] == "0100019" and r["previous_name"] == "Makera_A1SATC_0100017"
+        assert atc.execute("config_get", {"key": "wifi.machine_name"}) == "Makera_A1SATC_0100019"
     finally:
         atc.close()
 
     qtc = create_protocol("carvera", {
         "transport": "simulator", "timeout_ms": 1000, "model": "A1S",
-        "config_store": {"atc.operating_mode": "0", "wifi.machine_name": "Makera-A1SQTC-0000001"},
+        "config_store": {"atc.operating_mode": "0", "wifi.machine_name": "Makera_A1SQTC_0000001"},
     })
     try:
         qtc.connect()
         prev = qtc.execute("set_machine_name", {"sn": "A1SA012601R0100019", "write": False, "timeout_ms": 1000})
-        assert prev["name"] == "Makera-A1SQTC-0100019" and prev["applied"] is False
-        assert qtc.execute("config_get", {"key": "wifi.machine_name"}) == "Makera-A1SQTC-0000001"
+        assert prev["name"] == "Makera_A1SQTC_0100019" and prev["applied"] is False
+        assert qtc.execute("config_get", {"key": "wifi.machine_name"}) == "Makera_A1SQTC_0000001"
         with pytest.raises(ProtocolError, match="数字"):
             qtc.execute("set_machine_name", {"sn": "NO-DIGITS", "timeout_ms": 1000})
     finally:
         qtc.close()
+
+
+def test_set_machine_name_custom_separator_and_prefix() -> None:
+    """set_machine_name 通用化：脚本用 separator/prefix 参数即可切换 - 等风格，默认仍是下划线。"""
+    p = create_protocol("carvera", {
+        "transport": "simulator", "timeout_ms": 1000, "model": "A1SATC",
+        "config_store": {"atc.operating_mode": "1"},
+    })
+    p.connect()
+    try:
+        dash = p.execute("set_machine_name", {"sn": "A1SA012601R0100019", "separator": "-", "timeout_ms": 1000})
+        assert dash["name"] == "Makera-A1SATC-0100019" and dash["ble_name"] == "MK_Makera-A1SATC-0100019"
+        assert p.execute("config_get", {"key": "wifi.machine_name"}) == "Makera-A1SATC-0100019"
+
+        preview = p.execute("set_machine_name", {
+            "sn": "A1SA012601R0100019", "separator": "-", "prefix": "Custom", "write": False,
+        })
+        assert preview["name"] == "Custom-0100019" and preview["applied"] is False
+
+        again_default = p.execute("set_machine_name", {"sn": "A1SA012601R0100019", "write": False})
+        assert again_default["name"] == "Makera_A1SATC_0100019"
+
+        with pytest.raises(ProtocolError, match="separator"):
+            p.execute("set_machine_name", {"sn": "A1SA012601R0100019", "separator": " ", "write": False})
+        with pytest.raises(ProtocolError, match="prefix"):
+            p.execute("set_machine_name", {"sn": "A1SA012601R0100019", "prefix": "a b", "write": False})
+    finally:
+        p.close()
 
 
 def test_sim_wireless_probe_signal_and_charge_diagnostics() -> None:

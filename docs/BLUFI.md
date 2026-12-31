@@ -13,7 +13,7 @@ Makera 机器的蓝牙配网（BluFi）功能已标准化封装：协议栈在 `
 - 流程动作：`ble_provision`（executor `_execute_ble_provision` → `provision_wifi`）
 - 前端：流程编排「添加动作 → 蓝牙配网」（`constants.ts` / `ActionFields.vue` 已有表单）
 - 测试：`tests/test_blufi_provision.py`（33 项：协议层 + 假设备端到端 + 流程接入）
-- 真机验证：2026-12-21 于 A1S v0.0.13.0.0.9（MK_Makera-A1SATC-0100017，MTU 517）全链路打通，
+- 真机验证：2026-12-21 于 A1S v0.0.13.0.0.9（MK_Makera_A1SATC_0100017，MTU 517）全链路打通，
   配网 MakerA_Test 成功（RSSI -36、IP 192.168.0.114）
 
 ## 1. 流程里直接调用
@@ -90,7 +90,7 @@ Makera 机器的蓝牙配网（BluFi）功能已标准化封装：协议栈在 `
 ### 2.2 设备名与广播
 
 - **广播名 = `MK_` + config `wifi.machine_name`**（A1S v0.0.13.0.0.9 固件，真机核实：
-  产线机器名 `Makera-A1SATC-0100017` 在 Windows 蓝牙列表显示为 `MK_Makera-A1SATC-0100017`）；
+  产线机器名 `Makera_A1SATC_0100017` 在 Windows 蓝牙列表显示为 `MK_Makera_A1SATC_0100017`）；
   未配置时回退默认名 `Makera_XX_XXXX`（末 4 位为 MAC 两字节）。旧固件直接广播 `MAKERA_Z1_` 前缀。
 - 扫描过滤前缀 `MK_` / `MAKERA_Z1_` / `Makera`，**大小写不敏感**；指定 `device_name`
   按「广播名 = 目标名或以目标名结尾」匹配（目标填配置机器名、不带 `MK_` 即可）。
@@ -98,7 +98,7 @@ Makera 机器的蓝牙配网（BluFi）功能已标准化封装：协议栈在 `
 
 ## 3. 踩坑全记录（现象 → 根因 → 修复 → 验证）
 
-以下坑全部在 A1S v0.0.13.0.0.9 真机（MK_Makera-A1SATC-0100017，BLE MTU 517）上逐帧抓包定位，
+以下坑全部在 A1S v0.0.13.0.0.9 真机（MK_Makera_A1SATC_0100017，BLE MTU 517）上逐帧抓包定位，
 修复后均通过真机回归；`blufi.py` 内的注释与本文档同步。
 
 1. **首帧序列号从 1 起报「序列号错误（ESP_BLUFI_SEQUENCE_ERROR，错误码 0）」**
@@ -128,7 +128,7 @@ Makera 机器的蓝牙配网（BluFi）功能已标准化封装：协议栈在 `
    修复：先检查后清零。验证：单测 `test_provision_wifi_no_ap_found`。
 7. **扫描按机器名找不到设备**：广播名带 `MK_` 前缀且大小写随固件变化。
    修复：前缀过滤加 `Makera`、匹配不分大小写；`device_name` 按「广播名 = 目标名或以目标名结尾」。
-   验证：真机扫描 `MK_Makera-A1SATC-0100017` 命中配置名 `Makera-A1SATC-0100017`。
+   验证：真机扫描 `MK_Makera_A1SATC_0100017` 命中配置名 `Makera_A1SATC_0100017`。
 8. **重跑流程时配网失败**：已配网机器开机自动重连（NVS 配置），BluFi 连接请求在
    已连接状态下被固件拒绝。修复：配网前先 `wifi_disconnect`（重复执行安全）。
 9. **v2（控制流）流程没有 raw 动作**：断开 STA 不能用 raw 写 `wlan -d`，

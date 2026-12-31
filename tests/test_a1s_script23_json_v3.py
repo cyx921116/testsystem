@@ -209,4 +209,4 @@ def test_v3_key_steps_sim_end_to_end(v3_sim_client, v3_json) -> None:
     mn["actions"] = actions
     run4 = _run_steps(client, [by["mk4_model_info"], mn])
     assert run4["status"] == "PASS", [(i["name"], i.get("message"), i.get("prints")) for i in run4["items"]]
-    assert any(dev.config_store.get("wifi.machine_name") == "Makera-A1SATC-100017" for dev in devices)
+    assert any(dev.config_store.get("wifi.machine_name") == "Makera_A1SATC_100017" for dev in devices)

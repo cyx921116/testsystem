@@ -265,16 +265,16 @@ def test_filter_scan_results() -> None:
 def test_filter_scan_results_a1s_names() -> None:
     """A1S v0.0.13.0.0.9 广播名：固件在配置机器名前拼 MK_ 前缀（真机 Windows 列表核实）。
 
-    机器名 Makera-A1SATC-*、默认名 Makera_XX_* 都按前缀命中；精确名匹配要求
+    机器名 Makera_A1SATC_*、默认名 Makera_XX_* 都按前缀命中；精确名匹配要求
     广播名等于目标名或以目标名结尾（剥掉固件拼的 MK_ 前缀后相等），大小写不敏感。
     """
     results = [
         # 产线机器名经固件广播后的形态：MK_ + wifi.machine_name
-        {"name": "MK_Makera-A1SATC-0100017", "address": "AA:BB:CC:DD:EE:10", "rssi": -40, "service_uuids": []},
+        {"name": "MK_Makera_A1SATC_0100017", "address": "AA:BB:CC:DD:EE:10", "rssi": -40, "service_uuids": []},
         # 固件默认名（wifi.machine_name 未配置时）同样带 MK_ 前缀
         {"name": "MK_Makera_XX_30AB", "address": "AA:BB:CC:DD:EE:11", "rssi": -55, "service_uuids": []},
         # 不带前缀的裸机器名（部分系统回缓存名）也要命中
-        {"name": "Makera-A1SATC-0100018", "address": "AA:BB:CC:DD:EE:12", "rssi": -60, "service_uuids": []},
+        {"name": "Makera_A1SATC_0100018", "address": "AA:BB:CC:DD:EE:12", "rssi": -60, "service_uuids": []},
         {"name": "makera-unknown-gadget", "address": "AA:BB:CC:DD:EE:13", "rssi": -45, "service_uuids": []},
         {"name": "Makera-blufi", "address": "AA:BB:CC:DD:EE:14", "rssi": -70, "service_uuids": []},
     ]
@@ -283,12 +283,12 @@ def test_filter_scan_results_a1s_names() -> None:
     # Makera 前缀（大小写不敏感）全部命中
     assert {"AA:BB:CC:DD:EE:10", "AA:BB:CC:DD:EE:11", "AA:BB:CC:DD:EE:12", "AA:BB:CC:DD:EE:13", "AA:BB:CC:DD:EE:14"} <= addresses
     # 精确名：目标填配置机器名（不含 MK_），广播名带 MK_ 前缀照样命中
-    by_name = filter_scan_results(results, name_exact="Makera-A1SATC-0100017")
+    by_name = filter_scan_results(results, name_exact="Makera_A1SATC_0100017")
     assert [item["address"] for item in by_name] == ["AA:BB:CC:DD:EE:10"]
     # 大小写不敏感；目标名带 MK_ 前缀也能匹配（老草稿里直接填广播名的写法）
-    assert [item["address"] for item in filter_scan_results(results, name_exact="mk_makera-a1satc-0100017")] == ["AA:BB:CC:DD:EE:10"]
+    assert [item["address"] for item in filter_scan_results(results, name_exact="mk_makera_a1satc_0100017")] == ["AA:BB:CC:DD:EE:10"]
     # 相邻 SN 的机器不能被误配（尾号不同的完整名不做后缀包含）
-    assert filter_scan_results(results, name_exact="Makera-A1SATC-010001") == []
+    assert filter_scan_results(results, name_exact="Makera_A1SATC_010001") == []
     assert [item["address"] for item in filter_scan_results(results, name_exact="MK_Makera_XX_30AB")] == ["AA:BB:CC:DD:EE:11"]
 
 
@@ -299,16 +299,16 @@ def test_provision_wifi_named_device_not_found(monkeypatch) -> None:
     device = FakeBlufiDevice()
 
     async def fake_scan(**kwargs):
-        assert kwargs.get("name_exact") == "Makera-A1SATC-01001"
+        assert kwargs.get("name_exact") == "Makera_A1SATC_01001"
         return []
 
     monkeypatch.setattr(blufi_module, "scan_devices_async", fake_scan)
     result = provision_wifi(
-        "测试一下", "12345678", device_name="Makera-A1SATC-01001", key_size=512,
+        "测试一下", "12345678", device_name="Makera_A1SATC_01001", key_size=512,
         link_factory=lambda: FakeGattLink(device), scan_timeout_s=0.5,
     )
     assert result["ok"] is False
-    assert "Makera-A1SATC-01001" in result["message"] and "未发现名为" in result["message"]
+    assert "Makera_A1SATC_01001" in result["message"] and "未发现名为" in result["message"]
     assert device.closed is False
 
 
@@ -522,9 +522,9 @@ def test_provision_wifi_by_address_keeps_reported_name(monkeypatch) -> None:
         raise AssertionError("device_address 直连不应再次扫描蓝牙")
 
     monkeypatch.setattr(blufi_module, "scan_devices_async", forbidden_scan)
-    result = run_provision(FakeBlufiDevice(), device_name="MK_Makera-A1SATC-0100017")
+    result = run_provision(FakeBlufiDevice(), device_name="MK_Makera_A1SATC_0100017")
     assert result["ok"] is True
-    assert result["device"]["name"] == "MK_Makera-A1SATC-0100017"
+    assert result["device"]["name"] == "MK_Makera_A1SATC_0100017"
     assert result["device"]["address"] == "AA:BB:CC:DD:EE:FF"
 
 
@@ -1019,12 +1019,12 @@ def test_executor_ble_provision_skips_real_radio_on_carvera_simulator(tmp_path, 
     ex = executor_module.TestExecutor(database)
     action = {
         "type": "ble_provision", "ssid": "MakerA_Test", "password": "12345678",
-        "device_name": "Makera-A1SATC-0100019", "save_as": "bt",
+        "device_name": "Makera_A1SATC_0100019", "save_as": "bt",
     }
     step = {"id": "mk4_bt_config", "protocol": "carvera", "comm": "carvera", "actions": [action]}
     result = ex._execute_ble_provision(action, step, {"run_id": "r-sim", "device_name": ""}, budget_ms=60000)
     assert result["ok"] is True and result["simulated"] is True
-    assert result["sta_conn"] == 0 and result["device"]["name"] == "MK_Makera-A1SATC-0100019"
+    assert result["sta_conn"] == 0 and result["device"]["name"] == "MK_Makera_A1SATC_0100019"
 
     # 真机 usb 通讯仍会走原配网函数（由它报错说明确实进入了真实路径）
     cfg["transport"] = "usb"

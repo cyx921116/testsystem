@@ -32,8 +32,8 @@ BLUFI_NOTIFY_CHAR_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"  # 通知特征�
 
 # 4.4.2 蓝牙设备过滤：
 # - Z1/A1S v0.0.13 固件广播名 = "MK_" + 名称（blob 扫串 + 真机 Windows 蓝牙列表核实）：
-#   名称优先取 config wifi.machine_name（产线写成 Makera-A1SATC-xxxxxx 这类机器名，
-#   即 Windows 列表里的 MK_Makera-A1SATC-xxxxxx），未配置时回退默认名 Makera_XX_XXXX；
+#   名称优先取 config wifi.machine_name（产线写成 Makera_A1SATC_xxxxxx 这类机器名，
+#   即 Windows 列表里的 MK_Makera_A1SATC_xxxxxx），未配置时回退默认名 Makera_XX_XXXX；
 # - 旧固件直接广播 MAKERA_Z1_ 前缀名。前缀匹配统一不区分大小写。
 DEVICE_NAME_PREFIXES = ("MAKERA_Z1_", "MK_", "Makera")
 
@@ -575,7 +575,7 @@ def filter_scan_results(
     设备名前缀与精确名都不区分大小写（不同固件代际广播名大小写不统一）。
     name_exact 按「广播名 = 目标名或目标名后带前缀的形态」匹配：A1S/Z1 v0.0.13 固件
     在配置机器名（wifi.machine_name）前面固定拼 "MK_" 前缀再广播（blob 扫串核实，
-    Windows 蓝牙列表见 MK_Makera-A1SATC-0100017），所以广播名以目标名结尾即命中。
+    Windows 蓝牙列表见 MK_Makera_A1SATC_0100017），所以广播名以目标名结尾即命中。
     """
     matched: list[dict[str, Any]] = []
     target = name_exact.strip().lower()
