@@ -15,13 +15,7 @@ from testsystem.compiler import compile_script
 from testsystem.database import Database
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT_JSON = Path(r"D:\烧录器\Makera A1S ATC机型整机功能初测_自动装刀高亮版.json")
-
-if not OUT_JSON.is_file():
-    pytest.skip(
-        "本机没有 D:\\烧录器\\自动装刀高亮版.json，跳过（本机生成后才跑；CI 不生成这份本地 JSON）",
-        allow_module_level=True,
-    )
+OUT_JSON = ROOT / "data" / "Makera A1S ATC机型整机功能初测_自动装刀高亮版.json"
 
 
 def _d() -> dict:
@@ -54,11 +48,17 @@ def test_structure_compile_and_highlight_rules() -> None:
             plain = msg.replace("**", "")
             assert plain.endswith(("？", "?")), (sid, msg)
 
-    # 探针地址无人工输入，SD 文件核对完整 55 项
+    # 探针地址无人工输入，SD 文件核对为包内 machine_files/A1SATC 全部 62 项
     assert not any(
         a.get("type") == "input" and a.get("variable") == "wp_code"
         for s in d["steps"] for a in s.get("actions") or []
     )
+    uploads = [
+        a["params"] for s in d["steps"] if str(s.get("id", "")).startswith("mk1_sd_sync_")
+        for a in s.get("actions") or [] if a.get("operation") == "upload_file"
+    ]
+    assert len(uploads) == 62
+    assert all(p["local_path"] == f"machine_files/A1SATC/{p['path'][4:]}" for p in uploads)
 
 
 @pytest.fixture()

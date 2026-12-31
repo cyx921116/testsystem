@@ -75,7 +75,7 @@ def test_atc_safety_idempotent_structure_and_prompt_rules():
     assert again == stored, "脚本 23 已增强定义再次应用安全 pass 应完全幂等"
 
     assert again["name"] == "Makera A1S ATC机型整机功能初测"
-    assert len(again["steps"]) == len(stored["steps"]) == 69
+    assert len(again["steps"]) == len(stored["steps"]) == 70
     assert [s["id"] for s in again["steps"]] == [s["id"] for s in stored["steps"]]
     assert [s["name"] for s in again["steps"]] == [s["name"] for s in stored["steps"]]
     assert [bool(s.get("disabled")) for s in again["steps"]] == [bool(s.get("disabled")) for s in stored["steps"]]

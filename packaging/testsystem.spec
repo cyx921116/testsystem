@@ -90,6 +90,8 @@ a = Analysis(
         (str(ROOT / "src" / "testsystem" / "camera_profiles"), "testsystem/camera_profiles"),
         # 内置 NC 刀路文件：src/data/nc 与 data/nc 内容一致且 9 个全部已入 git（CI 检出也有），放 _internal 下避开发布包禁带 data 目录闸
         (str(ROOT / "src" / "data" / "nc"), "testsystem/nc"),
+        # 机器文件目录（TF 卡源文件 A1SATC/A1S 与聚合固件包）：随发布包与每次在线更新包一起分发，安装后在程序内置目录读取上传
+        (str(ROOT / "machine_files"), "testsystem/machine_files"),
         # 这两个包里的 DLL / 固件等不是 Python 扩展，静态分析发现不了，按数据文件收
         *collect_data_files("can", include_py_files=False),
         *collect_data_files("pylink", include_py_files=False),

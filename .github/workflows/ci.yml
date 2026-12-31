@@ -110,8 +110,9 @@ jobs:
           npm run build
       - name: 打包发布包（PyInstaller 目录式打包 + 部署脚本）
         run: uv run --extra hardware --with pyinstaller python packaging/build.py
-      # 发布包不带任何现网数据与配置（账号、流程、固件、数据库都不进包；build.py 组装完会过一道闸）：
-      # 终端的流程 / 产品 / 工站 / 固件从 Hub 同步，Hub 的数据用 Hub 备份恢复。所以打包之后不再有
+      # 发布包不带任何现网数据与配置（账号、流程、数据库都不进包；build.py 组装完会过一道闸；
+      # 内置的 NC 刀路与 machine_files 机器文件目录属于程序自带资源，随包分发并在每次更新时刷新）：
+      # 终端的流程 / 产品 / 工站 / 固件登记从 Hub 同步，Hub 的数据用 Hub 备份恢复。所以打包之后不再有
       # 「注入 src/data」「注入干净 Hub 主库」这两步，Hub 控制台从 Release 拉到的包与这里的完全一样。
       - name: 收集产物
         shell: bash

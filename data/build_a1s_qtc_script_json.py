@@ -11,7 +11,7 @@ QTC 与 ATC 的差异（按现场要求）：
      * 空刀（-1）：先弹窗请员工手动装入 T1 并手动夹紧 → 点继续后脚本仅标刀号 1 + 回读核验 + 轻拉确认；
      * 非 T1 带刀：先退激光模式 → 弹窗请员工手动松刀取下当前刀/模块 → 标 -1 → 弹窗请员工手动装 T1 夹紧 → 标 1 + 回读 + 轻拉确认。
    - 主轴松 T1、装有线探针 T0、松 T0 装激光模块 T8888、松激光装 T1、收尾松 T1 等换刀项同步改为手动操作弹窗 + 刀号标记与回读核验。
-3. 其它规则与最新 ATC 完全一致：固件先校验版本按需升级（内置进度条）、SD 使用随包 TFcard/A1S 目录的 54 个文件核对按需同步（设备端 MD5 断言）、
+3. 其它规则与最新 ATC 完全一致：固件先校验版本按需升级（内置进度条）、SD 使用包内 machine_files/A1S（12.31 版 59 个文件）核对按需同步（设备端 MD5 断言）、
    LED 疲劳红灯一直亮到判定后再停机关灯、取掉单独上盖信号项、探针地址后5位非零规则自动写入无人工输入、SN 与机器名取末 6 位
    （QTC 机器名前缀 Makera_A1SQTC_，与原 _set_machine_name 的 QTC 命名前缀一致）、电脑自动连热点、弹窗彩色高亮。
 """
@@ -21,6 +21,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -32,13 +33,13 @@ sys.path.insert(0, str(ROOT / "data"))
 import update_a1s_initial_flow as ref  # noqa: E402
 
 
-TF_SOURCE_ROOT = Path(r"D:\烧录器\A1SFirmware-v0.0.14.0.0.10\TFcard\A1S")
+TF_SOURCE_ROOT = Path(os.environ.get("A1S_QTC_TF_SOURCE_ROOT", str(ROOT / "machine_files" / "A1S")))
 TF_REMOTE_ROOT = "/sd"
 QTC_SD_BATCH_FILES = 14
 
 
 def build_qtc_sd_steps() -> list[dict[str, Any]]:
-    """QTC 使用随包 TFcard/A1S 目录的 54 个文件映射到机器 /sd（非 .md5 文件先传，.md5 最后写）。"""
+    """QTC 使用 machine_files/A1S 源目录的全部文件（12.31 版为 59 个）映射到机器 /sd（非 .md5 文件先传，.md5 最后写）。"""
     root = TF_SOURCE_ROOT
     if not root.is_dir():
         raise SystemExit(f"找不到 QTC TFcard 源目录：{root}")
@@ -50,7 +51,7 @@ def build_qtc_sd_steps() -> list[dict[str, Any]]:
         data = f.read_bytes()
         manifest.append({
             "rel": rel,
-            "local_path": str(f.resolve()).replace("\\", "/"),
+            "local_path": f"machine_files/{root.name}/{rel}",
             "remote_path": f"{TF_REMOTE_ROOT}/{rel}",
             "size": len(data),
             "md5": hashlib.md5(data).hexdigest(),
@@ -330,7 +331,7 @@ def build_qtc_definition(atc_def: dict[str, Any]) -> dict[str, Any]:
         if a.get("type") == "assert" and a.get("actual") == "sp_tool_branch_msg":
             a["expected"] = "已带 T1：直接核验通过"
 
-    # SD 卡核对与按需同步改用 QTC 随包 TFcard/A1S 目录的 54 个文件
+    # SD 卡核对与按需同步改用 QTC 的 machine_files/A1S 源目录（12.31 版 59 个文件）
     qtc_sd_steps = build_qtc_sd_steps()
     kept_steps: list[dict[str, Any]] = []
     sd_insert_idx = None

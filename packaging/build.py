@@ -521,6 +521,35 @@ def verify_bundled_nc_files(release: Path) -> None:
     print(f"==> 内置 NC 刀路文件齐全（{len(expected)} 个，含 led-fatigue-test-a1s.nc）", flush=True)
 
 
+def verify_bundled_machine_files(release: Path) -> None:
+    """确认发布包内置 machine_files 目录（TF 卡 A1SATC/A1S 全部源文件与机器聚合固件包）齐全且字节一致。"""
+    import hashlib
+
+    program = release / "testsystem"
+    internal = program / "_internal" if (program / "_internal").is_dir() else program
+    source_root = ROOT / "machine_files"
+    target_root = internal / "testsystem" / "machine_files"
+    if not source_root.is_dir():
+        raise SystemExit(f"仓库根目录缺少 machine_files 机器文件目录：{source_root}")
+    expected = [p for p in source_root.rglob("*") if p.is_file()]
+    bad = []
+    for p in expected:
+        rel = p.relative_to(source_root)
+        t = target_root / rel
+        if not t.is_file() or hashlib.md5(t.read_bytes()).digest() != hashlib.md5(p.read_bytes()).digest():
+            bad.append(rel.as_posix())
+    agg = target_root / "firmware-v0.0.14.0.0.10.bin"
+    for sub in ("A1SATC", "A1S"):
+        if not (target_root / sub).is_dir():
+            bad.append(f"{sub}/（目录缺失）")
+    if bad or not agg.is_file():
+        raise SystemExit(
+            f"发布包缺少内置 machine_files 机器文件（目录 {target_root}，异常 {bad[:10]}，聚合包存在={agg.is_file()}）："
+            "请检查 testsystem.spec 的 datas 是否包含 machine_files"
+        )
+    print(f"==> 内置 machine_files 机器文件齐全（{len(expected)} 个文件，含 A1SATC/A1S 与聚合固件包）", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="构建 Pilot 生产测试系统的发布包")
     parser.add_argument("--allow-stale-frontend", action="store_true", help="前端源码比构建产物新时也照常打包")
@@ -550,13 +579,14 @@ def main() -> int:
     check_release_is_clean(release)
     verify_bundled_algorithms(release, tag)
     verify_bundled_nc_files(release)
+    verify_bundled_machine_files(release)
     target = archive(release, tag)
     # 中间目录占空间：发布包目录和压缩包已经有了，PyInstaller 的原始输出不再保留
     shutil.rmtree(DIST / "testsystem", ignore_errors=True)
     print()
     print(f"发布包：{target}（{size_text(target)}）")
     print(f"解压后的目录：{release.name}/")
-    print("发布包只含程序与配置样例，不带任何现网数据：首次启动自己建空库，终端从 Hub 同步流程 / 产品 / 固件，Hub 用备份恢复数据。")
+    print("发布包不含现网数据与配置（内置 NC 与 machine_files 机器文件目录随包分发）：首次启动自己建空库，终端从 Hub 同步流程 / 产品 / 固件登记，或导入包内更新流程 JSON。")
     if tag.startswith("windows"):
         print("Windows：解压后双击「启动.bat」运行；需要开机自启就再运行「安装开机自启.bat」。")
         print("        配置文件放在解压目录下（与 testsystem 文件夹并列）：把 testsystem\\testsystem.conf.example 复制过去、改名为 testsystem.conf。")

@@ -74,17 +74,29 @@ def test_qtc_structure_and_server_validate() -> None:
     pair_step = next(s for s in all_steps if s["id"] == "mk2_wp_pair")
     assert not any(a.get("type") == "input" and a.get("input_mode") == "text" for a in pair_step["actions"])
 
-    # SD 同步源为 QTC 随包 TFcard/A1S（54 个文件，不含 ATC 的 kongpao-a1satc.nc）
+    # SD 同步源为包内 machine_files/A1S（12.31 版 59 个文件：去掉 2 个 ATC 专用非 md5 文件，新增 Tests_A1SQ 7 个）
     sd_sync_steps = [s for s in d["steps"] if str(s.get("id", "")).startswith("mk1_sd_sync_")]
     sd_uploads = [a["params"] for s in sd_sync_steps for a in s["actions"] if a.get("operation") == "upload_file"]
     import zipfile
     with zipfile.ZipFile(TF_A1S_ZIP) as zf:
-        rels = sorted(i.filename for i in zf.infolist() if not i.is_dir())
-    assert len(sd_uploads) == len(rels) == 54
+        zip_rels = {i.filename for i in zf.infolist() if not i.is_dir()}
+    removed = {"gcodes/Examples/Tests/atc-fatigue-test.nc", "gcodes/Examples/Tests/atc-test.nc"}
+    added = {
+        "gcodes/Examples/Tests_A1SQ/4th-test-A1S.nc",
+        "gcodes/Examples/Tests_A1SQ/LED_TEST_A1S.nc",
+        "gcodes/Examples/Tests_A1SQ/alu-test-A1S.NC",
+        "gcodes/Examples/Tests_A1SQ/fatigue-test-A1SQ.nc",
+        "gcodes/Examples/Tests_A1SQ/huandao_1time_A1SA.nc",
+        "gcodes/Examples/Tests_A1SQ/laser-test-A1S.nc",
+        "gcodes/Examples/Tests_A1SQ/pcb-test-A1S.nc",
+    }
+    rels = sorted((zip_rels - removed) | added)
+    assert len(sd_uploads) == len(rels) == 59
     assert {p["path"] for p in sd_uploads} == {"/sd/" + r for r in rels}
     assert not any("kongpao-a1satc.nc" in p["path"] for p in sd_uploads)
-    by_path = {p["path"]: p for p in sd_uploads}
-    assert all(by_path["/sd/" + r]["local_path"].replace("\\", "/").endswith("/" + r) for r in rels)
+    assert all(p["local_path"] == f"machine_files/A1S/{p['path'][4:]}" for p in sd_uploads)
+    prep = next(s for s in d["steps"] if s.get("id") == "mk1_sd_prepare")
+    assert any(a.get("data") == "mkdir /sd/gcodes/Examples/Tests_A1SQ" for a in prep["actions"])
 
     assert "刚才" not in jstr
     for s in enabled_steps:
@@ -292,19 +304,14 @@ def test_qtc_wp_pair_no_sn_input_no_charge_voltage(qtc_sim) -> None:
 
 
 
-def test_qtc_sd_sync_uses_a1s_template(qtc_sim, tmp_path) -> None:
+def test_qtc_sd_sync_uses_a1s_template(qtc_sim) -> None:
     import copy
-    import re
-    import zipfile
     client, state = qtc_sim
-    a1s_root = tmp_path / "tfcard_a1s"
-    with zipfile.ZipFile(TF_A1S_ZIP) as zf:
-        for info in zf.infolist():
-            rel = Path(info.filename)
-            assert not rel.is_absolute() and ".." not in rel.parts
-            zf.extract(info, a1s_root)
+    a1s_root = Path(os.environ.get("A1S_QTC_TF_SOURCE_ROOT", str(ROOT / "machine_files" / "A1S")))
+    if not a1s_root.is_dir():
+        pytest.skip(f"本机没有 QTC TFcard 源目录：{a1s_root}")
     official = {"/sd/" + p.relative_to(a1s_root).as_posix(): p.read_bytes() for p in a1s_root.rglob("*") if p.is_file()}
-    assert len(official) == 54
+    assert len(official) == 59
 
     d = _d()
     raw_steps = [next(s for s in d["steps"] if s.get("id") == "mk1_sd_prepare")] + [
@@ -313,9 +320,8 @@ def test_qtc_sd_sync_uses_a1s_template(qtc_sim, tmp_path) -> None:
     sd_steps = copy.deepcopy(raw_steps)
     for st in sd_steps:
         for a in st.get("actions") or []:
-            lp = str((a.get("params") or {}).get("local_path") or "").replace("\\", "/")
-            if a.get("operation") == "upload_file" and "/A1S/" in lp:
-                rel = lp.split("/A1S/", 1)[1]
+            if a.get("operation") == "upload_file":
+                rel = a["params"]["path"][len("/sd/"):]
                 a["params"]["local_path"] = str(a1s_root / rel)
 
     # 1. 全部一致 -> 0 上传
@@ -326,7 +332,7 @@ def test_qtc_sd_sync_uses_a1s_template(qtc_sim, tmp_path) -> None:
     details1 = [str(p["value"]) for i in run1["items"] for p in (i.get("prints") or []) if p.get("label") == "文件核对与同步明细"]
     trues = sum(v.count(":True") for v in details1)
     falses = sum(v.count(":False") for v in details1)
-    assert trues == 54 and falses == 0, (trues, falses)
+    assert trues == len(official) == 59 and falses == 0, (trues, falses)
 
     # 2. 缺 2 + 坏 1 -> 只补 3 个，最终 54 个全部与 A1S 源目录一致
     seed = dict(official)

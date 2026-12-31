@@ -4,7 +4,8 @@
 要点：
 - v0.16.0 内置进度条：firmware_upgrade / upload_file 自动把百分比进度写进测试项 message，生产页直接画进度条。
 - 固件升级项：先读 version 校验比对，再调 firmware_upgrade（版本一致内部直接跳过，不一致才升级），升级后独立 version 复核。
-- SD 文件同步：源目录 TFcard/A1SATC 全部 55 个文件（非 .md5 文件在前、.md5 旁路记录最后写，避免与固件自动旁路记录打架），
+- SD 文件同步：源目录取项目内置 machine_files/A1SATC（12.31 新版 TFcard，62 个文件；可用 A1SATC_TF_SOURCE_ROOT 指定磁盘源目录），
+  流程 local_path 写相对路径 machine_files/A1SATC/...，安装或在线更新后直接从包内 _internal/testsystem/machine_files 读取上传。非 .md5 文件在前、.md5 旁路记录最后写（避免与固件自动旁路记录打架），
   先用 tfcard_check 验挂载与可读、补齐父目录，再用现有 upload_file(skip_same=true, verify_md5=true) 按设备 md5sum 比对：
   卡内文件 MD5 与源一致就跳过不上传（全一致时 0 上传）；缺失/少文件/内容不一致才上传并用 verify_md5 复核，
   每步断言设备端 device_md5 等于源文件 MD5 与字节数，保证卡上内容与源文件夹一模一样。
@@ -24,6 +25,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -39,7 +41,7 @@ import update_a1s_atc_sn_flow as sn_mod  # noqa: E402
 FW_TARGET_VERSION = "0.0.14.0.0.10"
 FW_FIRMWARE_REF = "firmware-v0.0.14.0.0.10.bin@0.0.14.0.0.10"
 FW_LOCAL_PKG = r"D:\烧录器\A1SFirmware-v0.0.14.0.0.10\firmware-v0.0.14.0.0.10.bin"
-TF_SOURCE_ROOT = Path(r"D:\烧录器\A1SFirmware-v0.0.14.0.0.10\TFcard\A1SATC")
+TF_SOURCE_ROOT = Path(os.environ.get("A1SATC_TF_SOURCE_ROOT", str(ROOT / "machine_files" / "A1SATC")))
 TF_REMOTE_ROOT = "/sd"
 MACHINE_PREFIX = "Makera_A1SATC"
 BATCH_FILES = 14
@@ -82,7 +84,7 @@ def collect_sd_manifest() -> list[dict[str, Any]]:
         data = p.read_bytes()
         out.append({
             "rel": rel,
-            "local_path": str(p.resolve()).replace("\\", "/"),
+            "local_path": f"machine_files/{root.name}/{rel}",
             "remote_path": f"{TF_REMOTE_ROOT}/{rel}",
             "size": len(data),
             "md5": hashlib.md5(data).hexdigest(),

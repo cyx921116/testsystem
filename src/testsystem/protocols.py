@@ -112,6 +112,48 @@ def _bundled_nc_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "data" / "nc"
 
 
+def _bundled_machine_files_dir() -> Path:
+    """随程序分发的机器文件目录（TF 卡源文件与聚合固件包）：冻结版在 ``_MEIPASS/testsystem/machine_files``，源码在仓库根 ``machine_files``。"""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass) / "testsystem" / "machine_files"
+    return Path(__file__).resolve().parents[2] / "machine_files"
+
+
+def _machine_files_rel(raw_path: str) -> str | None:
+    """把 ``machine_files/...``、``A1SATC/...`` 或旧 TFcard 绝对路径归一成 machine_files 下的相对路径。"""
+    norm = str(raw_path).strip().replace("\\", "/")
+    if "/TFcard/" in norm:
+        rel = norm.split("/TFcard/", 1)[1]
+    else:
+        clean = norm
+        while clean.startswith("./"):
+            clean = clean[2:]
+        if clean.startswith("machine_files/"):
+            rel = clean[len("machine_files/"):]
+        else:
+            m = re.match(r"^(?:[A-Za-z]:/)?(A1SATC|A1S)/(.+)$", clean)
+            if not m:
+                return None
+            rel = f"{m.group(1)}/{m.group(2)}"
+    parts = [part for part in rel.split("/") if part]
+    if not parts or ".." in parts:
+        return None
+    return "/".join(parts)
+
+
+def _resolve_machine_files_path(raw_path: str) -> Path | None:
+    """按 machine_files 相对路径找源文件：运行数据目录 machine_files/（现场覆盖）优先，其次程序内置 machine_files。"""
+    rel = _machine_files_rel(raw_path)
+    if not rel:
+        return None
+    for root in (Path(data_dir()) / "machine_files", _bundled_machine_files_dir()):
+        candidate = root / rel
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _missing_windows_drive(raw_path: str) -> bool:
     """形如 X:/ 或 X:\\ 的 Windows 盘符路径：在 Windows 上判断该盘是否存在；在非 Windows 系统上视为不存在该盘。"""
     m = re.match(r"^\s*([A-Za-z]):[\\/]", str(raw_path))
@@ -4023,10 +4065,14 @@ class CarveraProtocol(BaseProtocol):
     def _resolve_local_existing_file(raw_path: str, subdir: str | Path) -> Path:
         """本地源文件（NC / 固件包）查找：原路径 → <data_dir>/<subdir>/ → 发布包内置 NC 目录 → 旧兼容目录。
 
+        机器 TF 卡源文件与聚合包推荐写 ``machine_files/...`` 相对路径，从程序内置 machine_files 目录解析。
         流程推荐写相对路径 ``nc/<文件名>``：开发机源码运行命中 <data_dir>/nc/（默认 data/nc），产线全新电脑
         数据目录为空时自动命中发布包内置 ``_internal/testsystem/nc/``。也兼容旧流程存下的开发机绝对路径
         （原路径不存在时同样按文件名回退查找）。都找不到时返回原路径，由调用方原有报错抛出。
         """
+        machine_file = _resolve_machine_files_path(raw_path)
+        if machine_file is not None:
+            return machine_file
         p = Path(str(raw_path))
         if p.is_file():
             return p
@@ -4035,6 +4081,8 @@ class CarveraProtocol(BaseProtocol):
         subdir_name = Path(str(subdir).replace("\\", "/")).name
         if subdir_name == "nc":
             candidates.append(_bundled_nc_dir() / _local_basename(raw_path))
+        elif subdir_name == "packages":
+            candidates.append(_bundled_machine_files_dir() / _local_basename(raw_path))
         candidates += [
             Path(sys.executable).resolve().parent / "data" / rel,
             Path(__file__).resolve().parents[2] / "src" / "data" / rel,
@@ -4871,7 +4919,8 @@ class CarveraProtocol(BaseProtocol):
         上位机照发即可；机器 busy 或建不了文件时设备回 0xB5 取消帧。
         """
         local_raw = self._required(params, "local_path")
-        local_path = Path(local_raw)
+        machine_file = _resolve_machine_files_path(local_raw)
+        local_path = machine_file if machine_file is not None else Path(local_raw)
         if not local_path.is_file():
             subdirs = [str(params["fallback_subdir"])] if params.get("fallback_subdir") else []
             subdirs += ["nc", str(Path("firmware") / "packages")]
@@ -5370,7 +5419,8 @@ class CarveraProtocol(BaseProtocol):
         """固件版本在线升级：版本一致直接返回；不一致则上传聚合包到 /sd/firmware.bin、发 upgrade 并跨重启轮询复核版本。
 
         固件来源优先级：firmware（固件仓登记引用：名称 / 名称@版本 / fw_ ID，走 find_firmware 校验 SHA-256 后取 blob）
-        > package_path（本地聚合包路径，兼容旧写法；运行数据目录 firmware/packages 下同名文件回退查找）。
+        > package_path（本地聚合包路径；推荐 ``machine_files/firmware-v*.bin`` 从程序内置机器文件目录解析，也支持运行数据目录 firmware/packages 回退）。
+        固件仓未登记 fw_ref 但 package_path 能解析到包内聚合包时，自动回退用 package_path 升级。
 
         依据 A1S v0.0.13 / v0.0.14 ESP32 二进制（app_upgrade / cmd_router）：
         - upload /sd/firmware.bin 完成后仅对 v3(头长40) 包自动触发；v2 包（头长 32、magic ee73514d）
@@ -5415,13 +5465,17 @@ class CarveraProtocol(BaseProtocol):
             try:
                 fw_entry = find_firmware(fw_ref)
             except FlashError as exc:
-                return {
-                    "ok": False, "before_version": before_version, "after_version": before_version,
-                    "upgraded": False, "simulated": False,
-                    "reason": f"固件仓调取失败：{exc}",
-                    "summary": f"固件升级失败：固件仓未找到或校验失败（{fw_ref}）：{exc}",
-                    "firmware_ref": fw_ref,
-                }
+                pkg_param = str(params.get("package_path") or "").strip()
+                fallback_pkg = self._resolve_local_existing_file(pkg_param, Path("firmware") / "packages") if pkg_param else None
+                if fallback_pkg is None or not fallback_pkg.is_file():
+                    return {
+                        "ok": False, "before_version": before_version, "after_version": before_version,
+                        "upgraded": False, "simulated": False,
+                        "reason": f"固件仓调取失败：{exc}",
+                        "summary": f"固件升级失败：固件仓未找到或校验失败（{fw_ref}）：{exc}；内置机器文件目录也未找到可用聚合包 {pkg_param}",
+                        "firmware_ref": fw_ref,
+                    }
+                log_comm("EVT", f"固件仓未登记 {fw_ref}（{exc}），改用包内 machine_files 聚合包：{fallback_pkg}")
         target_version = str(
             params.get("target_version") or (fw_entry.get("version") if fw_entry else "") or "0.0.13.0.0.9"
         ).strip()
