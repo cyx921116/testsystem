@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import logging
 import struct
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -123,8 +124,18 @@ DEFAULT_MTU = 23
 # （上一条连接刚断、设备正被别的中心设备连着、信号临界），隔几秒再连往往就成功。
 CONNECT_UNREACHABLE_RETRIES = 2
 CONNECT_UNREACHABLE_RETRY_DELAY_S = 2.0
+# 单次 GATT 写 / 订阅通知的兜底超时：没有上限时一次 WinRT 写入卡死会拖住整个配网线程
+BLE_WRITE_TIMEOUT_S = 8.0
+BLE_NOTIFY_TIMEOUT_S = 12.0
+# 完整会话（连接→协商→下发）在链路波动（连上后断链、协商超时、Unreachable 耗尽）时的自动重连次数上限
+PROVISION_MAX_ATTEMPTS = 3
+SESSION_RETRY_DELAY_S = 3.0
+# 前一次扫描刚结束时蓝牙射频可能还没完全退出扫描态，稍作停顿再建链
+PRE_CONNECT_SETTLE_S = 0.5
 
 logger = logging.getLogger(__name__)
+# 同一台电脑同一时刻只允许一路蓝牙配网占用适配器：避免前一路超时未退净时，后一路重测又去抢链路
+_PROVISION_LOCK = threading.Lock()
 
 
 class BluFiError(Exception):
@@ -465,6 +476,53 @@ def is_ble_unreachable(exc: BaseException) -> bool:
     return "unreachable" in str(exc).lower()
 
 
+_BLE_LINK_DROP_MARKERS = (
+    "not connected",
+    "unreachable",
+    "-2147023673",
+    "操作已被用户取消",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "session closed",
+)
+
+
+def is_ble_link_dropped(exc: BaseException) -> bool:
+    """是否为 BLE 链路已断开类错误（含 WinRT 断链时取消未完成写入的 WinError -2147023673）。"""
+    if isinstance(exc, ConnectionError):
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in _BLE_LINK_DROP_MARKERS)
+
+
+def is_transient_session_error(exc: BaseException) -> bool:
+    """判断配网失败是否属于「换一条新蓝牙会话重试有价值」的瞬态链路故障。
+
+    沿 __cause__/__context__ 链找原始错误：带设备错误码（WiFi 密码错、未找到 AP、DH 参数错误等）
+    的 BluFiError 属于确定性业务/协议结果，不重试；超时、链路断开、Unreachable、写帧断链等重试。
+    """
+    chain: list[BaseException] = []
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen and len(chain) < 10:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+
+    for item in chain:
+        code = getattr(item, "code", None)
+        if isinstance(item, BluFiError) and code is not None:
+            return False
+    for item in chain:
+        if isinstance(item, (asyncio.TimeoutError, TimeoutError)) or is_ble_link_dropped(item):
+            return True
+        text = str(item)
+        if any(k in text for k in ("安全协商超时", "订阅蓝牙通知超时", "蓝牙写入超时", "连接已断开", "已取消或超时")):
+            return True
+    return False
+
+
 def describe_ble_error(address: str, exc: BaseException, *, timeout_s: float | None = None, retries: int = 0) -> str:
     """把 bleak（Windows 蓝牙栈）连接阶段的原生英文异常翻成带排查方向的中文说明。
 
@@ -493,31 +551,102 @@ def describe_ble_error(address: str, exc: BaseException, *, timeout_s: float | N
             "上一条连接刚断开、电脑蓝牙适配器异常；确认后等几秒重试，或把电脑蓝牙关开一次"
             f"（原始报错：{text}）"
         )
+    if is_ble_link_dropped(exc):
+        return (
+            f"蓝牙连接设备 {address} 时连接被中断（{text}）——设备蓝牙可能刚断开上一条连接或被占用，"
+            "稍后重新连接通常可恢复"
+        )
     return f"蓝牙设备 {address} 连接/通讯失败：{text}。确认电脑蓝牙适配器正常、设备在接收范围内后重试"
 
 
 class BleakGattLink:
     """真实 BLE GATT 链路（bleak）：连接、订阅 ff02 通知、写 ff01 特征值。"""
 
-    def __init__(self, on_retry: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        on_retry: Callable[[str], None] | None = None,
+        *,
+        write_timeout_s: float = BLE_WRITE_TIMEOUT_S,
+        notify_timeout_s: float = BLE_NOTIFY_TIMEOUT_S,
+    ) -> None:
         self._client: Any = None
+        self._closing = False
+        self._write_timeout_s = max(1.0, float(write_timeout_s))
+        self._notify_timeout_s = max(1.0, float(notify_timeout_s))
         # 连接自动重试时回调一句进度（配网会话把它写进测试项 message，前端轮询可见）
         self._on_retry = on_retry
+
+    def _new_client(self, bleak: Any, address: str, timeout_s: float) -> Any:
+        kwargs: dict[str, Any] = {
+            "timeout": max(1.0, float(timeout_s)),
+            "disconnected_callback": self._handle_disconnected,
+        }
+        if sys.platform == "win32":
+            # 关闭 Windows GATT 服务缓存，避免固件重开蓝牙后沿用旧服务句柄
+            kwargs["winrt"] = {"use_cached_services": False}
+        try:
+            return bleak.BleakClient(address, **kwargs)
+        except TypeError:
+            return bleak.BleakClient(address, timeout=max(1.0, float(timeout_s)))
+
+    def _handle_disconnected(self, client: Any) -> None:
+        if not self._closing:
+            logger.warning("蓝牙 GATT 连接意外断开（地址 %s）", getattr(client, "address", ""))
+
+    async def _dispose_client(self, client: Any) -> None:
+        """尽力断开并释放 client；bleak WinRT disconnect 内部断言失败时兜底关闭底层会话句柄。"""
+        if client is None:
+            return
+        disconnected = False
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
+            disconnected = True
+        except Exception:
+            disconnected = False
+        if not disconnected:
+            backend = getattr(client, "_backend", None)
+            for attr in ("_session", "_requester"):
+                obj = getattr(backend, attr, None) if backend is not None else None
+                if obj is not None:
+                    with contextlib.suppress(Exception):
+                        obj.close()
+        self._client = None
 
     async def connect(self, address: str, timeout_s: float = 10.0) -> dict[str, Any]:
         """建立 GATT 连接，返回设备地址与协商后的 MTU。
 
-        连接失败一律抛带排查方向的中文 BluFiError（上层按普通配网失败处理）。设备广播扫得到
-        但连不上（Unreachable）多为瞬时，隔几秒自动重试 CONNECT_UNREACHABLE_RETRIES 次。
+        每次重试都新建独立 BleakClient，并在失败/重试前把上一只 client 断干净，避免半开的
+        WinRT GATT 会话残留占用设备蓝牙。单只 client 的 connect 额外加 wait_for 硬超时，
+        防止 GattSession 建立阶段绕过 bleak 内部超时而卡死。
         """
         bleak = _import_bleak()
-        client = bleak.BleakClient(address, timeout=max(1.0, float(timeout_s)))
         attempts = CONNECT_UNREACHABLE_RETRIES + 1
+        connect_cap_s = max(1.0, float(timeout_s)) + 8.0
         for attempt in range(1, attempts + 1):
+            self._closing = False
+            client = self._new_client(bleak, address, timeout_s)
             try:
-                await client.connect()
-                break
+                await asyncio.wait_for(client.connect(), timeout=connect_cap_s)
+                if not client.is_connected:
+                    raise BluFiError(f"蓝牙设备 {address} 连接失败（电脑蓝牙未能与设备建立连接）")
+                try:
+                    mtu = int(getattr(client, "mtu_size", DEFAULT_MTU) or DEFAULT_MTU)
+                except Exception:
+                    mtu = DEFAULT_MTU
+                if mtu < DEFAULT_MTU or mtu > 517:
+                    mtu = DEFAULT_MTU
+                self._client = client
+                return {
+                    "address": str(getattr(client, "address", address)),
+                    "mtu": mtu,
+                }
+            except asyncio.CancelledError:
+                await self._dispose_client(client)
+                raise
             except Exception as exc:  # noqa: BLE001 - bleak 的原生异常在这里统一翻译
+                await self._dispose_client(client)
+                if isinstance(exc, BluFiError):
+                    raise
                 if not is_ble_unreachable(exc) or attempt == attempts:
                     raise BluFiError(
                         describe_ble_error(address, exc, timeout_s=timeout_s, retries=attempt - 1)
@@ -529,36 +658,52 @@ class BleakGattLink:
                             f"（第 {attempt}/{CONNECT_UNREACHABLE_RETRIES} 次）"
                         )
                 await asyncio.sleep(CONNECT_UNREACHABLE_RETRY_DELAY_S)
-        if not client.is_connected:
-            raise BluFiError(f"蓝牙设备 {address} 连接失败（电脑蓝牙未能与设备建立连接）")
-        self._client = client
-        return {
-            "address": str(getattr(client, "address", address)),
-            # pyBluFi 同款：包长上限取协商 MTU-4（帧头 4 字节）
-            "mtu": int(getattr(client, "mtu_size", DEFAULT_MTU) or DEFAULT_MTU),
-        }
+        raise BluFiError(f"蓝牙设备 {address} 连接失败（电脑蓝牙未能与设备建立连接）")
 
     async def start_notify(self, callback: Callable[[bytes], None]) -> None:
-        """订阅通知特征值（会自动写 0x2902 描述符启用通知）。"""
-        if self._client is None:
-            raise BluFiError("BLE 尚未连接")
-        await self._client.start_notify(BLUFI_NOTIFY_CHAR_UUID, lambda _char, data: callback(bytes(data)))
-
-    async def write(self, data: bytes) -> None:
-        """写命令特征值：优先带响应写，个别固件只开无响应写时自动降级重试。"""
-        if self._client is None:
+        """订阅通知特征值（会自动写 0x2902 描述符启用通知），带超时与连接存活核对。"""
+        client = self._client
+        if client is None:
             raise BluFiError("BLE 尚未连接")
         try:
-            await self._client.write_gatt_char(BLUFI_WRITE_CHAR_UUID, data, response=True)
-        except Exception:  # noqa: BLE001 - bleak 对“只支持无响应写”的特征值抛 BLEAK_ERROR
-            await self._client.write_gatt_char(BLUFI_WRITE_CHAR_UUID, data, response=False)
+            await asyncio.wait_for(
+                client.start_notify(BLUFI_NOTIFY_CHAR_UUID, lambda _char, data: callback(bytes(data))),
+                timeout=self._notify_timeout_s,
+            )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise BluFiError(f"订阅蓝牙通知超时（{self._notify_timeout_s:.0f} 秒内未完成）") from exc
+        if not getattr(client, "is_connected", True):
+            raise BluFiError("订阅蓝牙通知时蓝牙连接已断开（Not connected）")
+
+    async def write(self, data: bytes) -> None:
+        """写命令特征值：优先带响应写并加超时；断链/超时直接报错交给上层重连，不盲目降级再写一次。"""
+        client = self._client
+        if client is None:
+            raise BluFiError("BLE 尚未连接（Not connected）")
+        try:
+            await asyncio.wait_for(
+                client.write_gatt_char(BLUFI_WRITE_CHAR_UUID, data, response=True),
+                timeout=self._write_timeout_s,
+            )
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            raise BluFiError(f"蓝牙写入超时（{self._write_timeout_s:.0f} 秒内未完成）") from exc
+        except Exception as exc:  # noqa: BLE001 - 只响应写不被固件支持时才降级无响应写
+            if is_ble_link_dropped(exc):
+                raise BluFiError(f"蓝牙写入时连接已断开（{exc}）") from exc
+            try:
+                await asyncio.wait_for(
+                    client.write_gatt_char(BLUFI_WRITE_CHAR_UUID, data, response=False),
+                    timeout=self._write_timeout_s,
+                )
+            except Exception:
+                raise exc from None
 
     async def close(self) -> None:
-        """断开 GATT 连接。"""
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.disconnect()
-            self._client = None
+        """断开 GATT 连接（幂等，尽力发完释放）。"""
+        client = self._client
+        self._client = None
+        self._closing = True
+        await self._dispose_client(client)
 
 
 def filter_scan_results(
@@ -672,10 +817,12 @@ class BluFiSession:
         *,
         key_size: int = 2048,
         on_progress: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.link = link
         self.key_size = key_size
         self.on_progress = on_progress
+        self._cancel_event = cancel_event
         self.mtu = DEFAULT_MTU
         self.device: dict[str, Any] = {}
         self.device_name = ""
@@ -714,13 +861,19 @@ class BluFiSession:
         """建立 GATT 连接并订阅通知特征值（规约 4.5 步骤 1）。"""
         info = await self.link.connect(address, timeout_s=timeout_s)
         self.device = {"address": info.get("address", address)}
-        self.mtu = int(info.get("mtu") or DEFAULT_MTU)
+        try:
+            mtu = int(info.get("mtu") or DEFAULT_MTU)
+        except (TypeError, ValueError):
+            mtu = DEFAULT_MTU
+        self.mtu = mtu if DEFAULT_MTU <= mtu <= 517 else DEFAULT_MTU
         await self.link.start_notify(self._handle_notify)
         return self.device
 
     async def _send_frames(self, frames: list[bytes]) -> None:
-        """逐帧写入命令特征值（帧间小间隔，给固件留出处理时间）。"""
+        """逐帧写入命令特征值（帧间小间隔，给固件留出处理时间）；外部取消时尽快停发。"""
         for frame in frames:
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                raise BluFiError("蓝牙配网已取消或超时")
             await self.link.write(frame)
             await asyncio.sleep(0.05)
 
@@ -947,12 +1100,15 @@ class BluFiSession:
             await asyncio.sleep(min(interval_s, max(0.1, remaining)))
 
     async def close(self) -> None:
-        """关闭会话：已协商时尽力发 CTRL 0x08 关连接报文，再断开 BLE。"""
-        if self.negotiated:
+        """关闭会话：已协商时尽力发 CTRL 0x08 关连接报文（限时 2 秒），再断开 BLE（限时 6 秒）。"""
+        try:
+            if self.negotiated:
+                self.negotiated = False
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._send(PKG_CTRL, CTRL_CLOSE_CONNECTION), timeout=2.0)
+        finally:
             with contextlib.suppress(Exception):
-                await self._send(PKG_CTRL, CTRL_CLOSE_CONNECTION)
-        with contextlib.suppress(Exception):
-            await self.link.close()
+                await asyncio.wait_for(self.link.close(), timeout=6.0)
 
     def _check_security_ready(self) -> None:
         """未完成安全协商就收发 SSID/密码：设备端会报 ESP_BLUFI_INIT_SECURITY_ERROR（规约错误码 4）。"""
@@ -988,6 +1144,43 @@ def parse_wifi_list(data: bytes) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+async def _cancel_watcher(cancel_event: threading.Event) -> None:
+    while not cancel_event.is_set():
+        await asyncio.sleep(0.05)
+
+
+async def _run_guarded(coro: Any, *, timeout_s: float | None, cancel_event: threading.Event | None) -> Any:
+    """跑一段协程：受阶段超时与外部 cancel_event 双重约束；取消/超时时取消底层任务，让其清理现场。"""
+    task = asyncio.create_task(coro)
+    stop_task = asyncio.create_task(_cancel_watcher(cancel_event)) if cancel_event is not None else None
+    try:
+        tasks = {task} | ({stop_task} if stop_task is not None else set())
+        done, _pending = await asyncio.wait(tasks, timeout=timeout_s, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            return task.result()
+        task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+        if stop_task is not None and stop_task in done:
+            raise BluFiError("蓝牙配网已取消")
+        raise BluFiError(f"蓝牙配网阶段超时（{timeout_s:.0f} 秒内未完成）") from TimeoutError()
+    finally:
+        for pending in (task, stop_task):
+            if pending is not None and not pending.done():
+                pending.cancel()
+
+
+async def _sleep_cancellable(seconds: float, cancel_event: threading.Event | None) -> None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise BluFiError("蓝牙配网已取消")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        await asyncio.sleep(min(0.1, left))
+
+
 def provision_wifi(
     ssid: str,
     password: str = "",
@@ -1003,41 +1196,61 @@ def provision_wifi(
     min_rssi: int = -100,
     link_factory: Callable[[], Any] | None = None,
     on_progress: Callable[[str], None] | None = None,
+    max_attempts: int = PROVISION_MAX_ATTEMPTS,
+    budget_s: float | None = None,
+    cancel_event: threading.Event | None = None,
+    pre_connect_settle_s: float = PRE_CONNECT_SETTLE_S,
 ) -> dict[str, Any]:
     """给 Makera 设备配 WiFi（同步一步到位接口）。
 
-    流程（规约 4.5）：扫描过滤 → GATT 连接 → DH 安全协商 → 下发 SSID/密码 →
-    设置 STA 模式 → 触发连接 → 轮询状态。任一步失败抛 BluFiError（中文原因）。
+    流程（规约 4.5）：定位设备（MAC 或扫描）→ GATT 连接 + 订阅通知 → DH 安全协商 →
+    下发 SSID/密码 → 触发连接 → 轮询状态。
+    加固语义：
+    - 每次会话独立建链，任何失败/取消都在下一次重连前 close 会话，绝不留半开 GATT 占用设备；
+    - 瞬态链路故障（连上后断链、Unreachable、写入/订阅超时、安全协商超时等）自动整会话重连，
+      最多 ``max_attempts`` 次；设备明确返回业务错误码（密码错/未找到 AP 等）不重试；
+    - ``budget_s`` 为软总预算（内部各阶段留足收尾时间主动退出），``cancel_event`` 置位可立即打断；
+    - 进程内互斥：同时只允许一路配网占用蓝牙适配器，后一路会等前一路把连接释放干净再开始。
 
-    设备定位：device_address（MAC）优先，其次 device_name（精确名），
-    都不填则扫描后取信号最强的 Makera 设备。wifi_list=True 时附带返回扫描到的热点。
     key_size 用 1024：A1S v0.0.13.0.0.9 真机 DHM 上限 128 字节（模数），2048 位会被
     设备以 DH_PARAM_ERROR 拒绝（真机实测，规约写的 2048 位与固件不符）。
-    link_factory 供测试注入假链路；返回结果字典见 ``_build_result``。
     """
     started = time.monotonic()
+    base_result: dict[str, Any] = {
+        "ok": False,
+        "message": "",
+        "device": None,
+        "negotiated": False,
+        "wifi_list": None,
+        "sta_conn": None,
+        "sta_conn_text": None,
+        "op_mode": None,
+        "error_code": None,
+        "attempts": 0,
+    }
 
     async def run() -> dict[str, Any]:
-        """完整的配网异步流程。"""
-        result: dict[str, Any] = {
-            "ok": False,
-            "message": "",
-            "device": None,
-            "negotiated": False,
-            "wifi_list": None,
-            "sta_conn": None,
-            "sta_conn_text": None,
-            "op_mode": None,
-            "error_code": None,
-        }
+        result = dict(base_result)
+        deadline = (started + float(budget_s)) if budget_s is not None else None
+        session: BluFiSession | None = None
+
+        def remaining_s(cap_s: float) -> float:
+            if deadline is None:
+                return max(0.5, float(cap_s))
+            left = deadline - time.monotonic()
+            if left <= 0.2:
+                raise BluFiError("蓝牙配网超出总时间预算")
+            return max(0.2, min(float(cap_s), left))
 
         async def finish(ok: bool, message: str) -> dict[str, Any]:
-            """汇总结果（状态/设备信息已写进 result）。"""
             result["ok"] = ok
             result["message"] = message
             result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
-            if session is not None:
-                result["device"] = {**session.device, "name": session.device_name or None}
+            if session is not None and session.device:
+                merged_device = dict(result.get("device") or {})
+                merged_device.update(session.device)
+                merged_device["name"] = session.device_name or session.device.get("name") or merged_device.get("name")
+                result["device"] = merged_device
                 result["negotiated"] = session.negotiated
                 if session.wifi_state:
                     code = session.wifi_state.get("sta_conn")
@@ -1048,68 +1261,134 @@ def provision_wifi(
                     result["wifi_list"] = session.ssid_list
             return result
 
-        session: BluFiSession | None = None
         try:
-            # 1) 定位设备
             address = device_address.strip()
             if address:
-                # 已知 MAC 直连：跳过二次扫描，用调用方已扫得的广播名（device_name）回填设备信息供核对与报告展示
                 result["device"] = {"name": device_name.strip() or None, "address": address, "rssi": None}
             if not address:
-                # 异步流程里必须用异步扫描（scan_devices 内部 asyncio.run，嵌套事件循环会炸）
                 if device_name.strip():
                     found = await scan_devices_async(name_exact=device_name.strip(), min_rssi=min_rssi, timeout_s=scan_timeout_s)
                 else:
                     found = await scan_devices_async(min_rssi=min_rssi, timeout_s=scan_timeout_s)
                 if not found:
                     if device_name.strip():
-                        return await finish(
-                            False,
+                        msg = (
                             f"蓝牙扫描未发现名为「{device_name.strip()}」的配网设备（扫描 {scan_timeout_s:.0f} 秒；"
                             "固件广播名 = MK_ + wifi.machine_name，确认机器名已写入且蓝牙广播已生效、"
-                            "设备通电处于配网模式、蓝牙适配器能收到该设备的广播）",
+                            "设备通电处于配网模式、蓝牙适配器能收到该设备的广播）"
                         )
-                    return await finish(
-                        False,
-                        f"蓝牙扫描未发现 Makera 配网设备（前缀 {'/'.join(DEVICE_NAME_PREFIXES)}，确认设备已通电并处于配网模式）",
-                    )
-                # 取信号最强的一台（扫描结果已按 RSSI 降序，这里再兜一次底防未排序输入）
+                    else:
+                        msg = f"蓝牙扫描未发现 Makera 配网设备（前缀 {'/'.join(DEVICE_NAME_PREFIXES)}，确认设备已通电并处于配网模式）"
+                    logger.warning("蓝牙配网失败：%s", msg)
+                    return await finish(False, msg)
                 best = max(found, key=lambda item: item.get("rssi") if isinstance(item.get("rssi"), int) else -999)
                 address = str(best["address"])
                 result["device"] = {"name": best.get("name"), "address": address, "rssi": best.get("rssi")}
 
-            # 2) 连接 + 安全协商 + 下发配置
-            link = link_factory() if link_factory else BleakGattLink(on_retry=on_progress)
-            session = BluFiSession(link, key_size=key_size, on_progress=on_progress)
-            if result["device"]:
-                session.device_name = str(result["device"].get("name") or "")
-            await session.open(address, timeout_s=connect_timeout_s)
-            if result["device"]:
-                # 扫描到的广播信息（名称/RSSI）并入设备信息，连接地址以 GATT 实际为准
-                session.device.update(
-                    {key: value for key, value in result["device"].items() if key != "address"}
-                )
-            try:
-                await session.negotiate_security(timeout_s=negotiate_timeout_s)
-                if wifi_list:
+            total_attempts = max(1, int(max_attempts))
+            for attempt in range(1, total_attempts + 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    logger.warning("蓝牙配网已取消（外部停止信号）：设备 %s", result.get("device"))
+                    return await finish(False, "蓝牙配网已取消")
+                try:
+                    remaining_s(2.0)
+                except BluFiError:
+                    logger.warning("蓝牙配网超出总时间预算（%s 秒）", budget_s)
+                    return await finish(False, f"蓝牙配网失败：总时间预算（{budget_s:.0f} 秒）耗尽，已断开蓝牙连接")
+                result["attempts"] = attempt
+                try:
+                    if attempt == 1 and pre_connect_settle_s > 0:
+                        await _sleep_cancellable(pre_connect_settle_s, cancel_event)
+                    elif attempt > 1:
+                        await _sleep_cancellable(SESSION_RETRY_DELAY_S, cancel_event)
+
+                    link = link_factory() if link_factory else BleakGattLink(on_retry=on_progress)
+                    session = BluFiSession(link, key_size=key_size, on_progress=on_progress, cancel_event=cancel_event)
+                    active_session = session
+                    if result["device"]:
+                        active_session.device_name = str(result["device"].get("name") or "")
+
+                    async def send_credentials() -> None:
+                        await active_session.set_op_mode_sta()
+                        await active_session.send_sta_credentials(ssid, password)
+                        await active_session.connect_wifi()
+
                     try:
-                        result["wifi_list"] = await session.request_wifi_list()
-                    except BluFiError:
-                        pass  # 列表只是附带信息，失败不拦配网
-                await session.set_op_mode_sta()
-                await session.send_sta_credentials(ssid, password)
-                await session.connect_wifi()
-                # 3) 轮询连接状态
-                state = await session.wait_wifi_connected(timeout_s=status_timeout_s)
-                return await finish(True, f"配网成功：{STA_CONN_TEXTS.get(state.get('sta_conn'), ('', '连接成功'))[1]}（{ssid}）")
-            finally:
-                await session.close()
+                        open_cap = remaining_s(
+                            connect_timeout_s * (CONNECT_UNREACHABLE_RETRIES + 1)
+                            + CONNECT_UNREACHABLE_RETRIES * CONNECT_UNREACHABLE_RETRY_DELAY_S
+                            + 20.0
+                        )
+                        await _run_guarded(active_session.open(address, timeout_s=connect_timeout_s), timeout_s=open_cap, cancel_event=cancel_event)
+                        if result["device"]:
+                            active_session.device.update({key: value for key, value in result["device"].items() if key != "address"})
+
+                        neg_cap = remaining_s(negotiate_timeout_s + 20.0)
+                        await _run_guarded(active_session.negotiate_security(timeout_s=negotiate_timeout_s), timeout_s=neg_cap, cancel_event=cancel_event)
+                        if wifi_list:
+                            try:
+                                result["wifi_list"] = await active_session.request_wifi_list()
+                            except BluFiError:
+                                pass  # 列表只是附带信息，失败不拦配网
+                        await _run_guarded(send_credentials(), timeout_s=remaining_s(negotiate_timeout_s + 10.0), cancel_event=cancel_event)
+                        state = await _run_guarded(
+                            active_session.wait_wifi_connected(timeout_s=status_timeout_s),
+                            timeout_s=remaining_s(status_timeout_s + 5.0),
+                            cancel_event=cancel_event,
+                        )
+                        msg = f"配网成功：{STA_CONN_TEXTS.get(state.get('sta_conn'), ('', '连接成功'))[1]}（{ssid}）"
+                        logger.info("蓝牙配网成功（设备 %s，第 %d 次尝试）：%s", result.get("device"), attempt, msg)
+                        return await finish(True, msg)
+                    finally:
+                        await session.close()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 统一在这里决定重连或收尾判失败
+                    if cancel_event is not None and cancel_event.is_set():
+                        logger.warning("蓝牙配网已取消（外部停止信号，已断开连接）：设备 %s", result.get("device"))
+                        return await finish(False, "蓝牙配网已取消")
+                    can_retry = (
+                        attempt < total_attempts
+                        and is_transient_session_error(exc)
+                        and (deadline is None or (deadline - time.monotonic()) > SESSION_RETRY_DELAY_S + 3.0)
+                    )
+                    if can_retry:
+                        logger.info(
+                            "蓝牙配网第 %d/%d 次尝试遇瞬态链路故障，清理旧连接后 %.0f 秒自动重连：%s",
+                            attempt, total_attempts, SESSION_RETRY_DELAY_S, exc,
+                        )
+                        if on_progress is not None:
+                            with contextlib.suppress(Exception):
+                                on_progress(f"蓝牙链路波动，{SESSION_RETRY_DELAY_S:.0f} 秒后自动重连（第 {attempt}/{total_attempts} 次）")
+                        continue
+                    if isinstance(exc, BluFiError):
+                        result["error_code"] = exc.code
+                        logger.warning("蓝牙配网失败（设备 %s，共尝试 %d 次）：%s", result.get("device"), attempt, exc)
+                        return await finish(False, str(exc))
+                    logger.exception("蓝牙配网链路异常（设备 %s，第 %d 次尝试）", result.get("device"), attempt)
+                    return await finish(False, f"蓝牙链路异常（配网过程中连接中断或特征值不可用）：{exc}")
+
+            return await finish(False, "蓝牙配网失败：多次重连仍未成功，请确认设备后重试")
         except BluFiError as exc:
             result["error_code"] = exc.code
+            logger.warning("蓝牙配网失败：%s", exc)
             return await finish(False, str(exc))
-        except Exception as exc:  # noqa: BLE001 - 蓝牙链路的原生异常也只算本次配网失败，不外泄
-            # 连上之后中途断链、特征值不可用等 bleak 原生异常：完整调用栈进日志，操作员看到一句中文
-            logger.exception("蓝牙配网链路异常（设备 %s）", result.get("device"))
-            return await finish(False, f"蓝牙链路异常（配网过程中连接中断或特征值不可用）：{exc}")
 
-    return asyncio.run(run())
+    lock_timeout_s = max(5.0, float(connect_timeout_s) + 10.0)
+    if budget_s is not None:
+        lock_timeout_s = min(lock_timeout_s, max(0.5, float(budget_s)))
+
+    def rejected_result(message: str) -> dict[str, Any]:
+        result = dict(base_result)
+        result.update({"message": message, "elapsed_ms": int((time.monotonic() - started) * 1000)})
+        return result
+
+    if cancel_event is not None and cancel_event.is_set():
+        return rejected_result("蓝牙配网已取消")
+    if not _PROVISION_LOCK.acquire(timeout=lock_timeout_s):
+        logger.warning("蓝牙配网未执行：另一路配网尚未释放蓝牙适配器（等待 %.0f 秒超时）", lock_timeout_s)
+        return rejected_result("上一路蓝牙配网尚未释放电脑蓝牙（连接仍在收尾），请几秒后重试")
+    try:
+        return asyncio.run(run())
+    finally:
+        _PROVISION_LOCK.release()

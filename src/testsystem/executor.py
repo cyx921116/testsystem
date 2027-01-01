@@ -29,6 +29,8 @@ from typing import Any
 from .blufi import (
     CONNECT_UNREACHABLE_RETRIES,
     CONNECT_UNREACHABLE_RETRY_DELAY_S,
+    PROVISION_MAX_ATTEMPTS,
+    SESSION_RETRY_DELAY_S,
     STA_CONN_SUCCESS,
     STA_CONN_TEXTS,
     BluFiError,
@@ -2358,10 +2360,21 @@ class TestExecutor:
                 value = int(default)
             stages[key] = value
             total += value
-        # 设备广播扫得到但连不上（Unreachable）时链路层会自动重试 CONNECT_UNREACHABLE_RETRIES 次，
-        # 每次重新计时：这部分计入总预算，免得重试挤掉后面「等 WiFi 连上」的时间、最后以总超时收场
-        total += CONNECT_UNREACHABLE_RETRIES * (
-            stages["connect_timeout_ms"] + int(CONNECT_UNREACHABLE_RETRY_DELAY_S * 1000)
+        try:
+            max_attempts = int(options.get("max_attempts", PROVISION_MAX_ATTEMPTS))
+        except (TypeError, ValueError):
+            max_attempts = PROVISION_MAX_ATTEMPTS
+        max_attempts = max(1, min(5, max_attempts))
+        # 单次完整会话连接阶段预算：包含链路层 Unreachable 自动重试（CONNECT_UNREACHABLE_RETRIES 次，每次重新计时）
+        session_connect_ms = (
+            stages["connect_timeout_ms"] * (1 + CONNECT_UNREACHABLE_RETRIES)
+            + CONNECT_UNREACHABLE_RETRIES * int(CONNECT_UNREACHABLE_RETRY_DELAY_S * 1000)
+        )
+        # 整会话在瞬态断链/协商超时后会断开重连，最多 max_attempts 次；扫描只在未给 MAC 时做一次
+        total = (
+            stages["scan_timeout_ms"]
+            + max_attempts * (session_connect_ms + stages["negotiate_timeout_ms"] + stages["status_timeout_ms"])
+            + (max_attempts - 1) * int(SESSION_RETRY_DELAY_S * 1000)
         )
         total_ms = min(total, budget_ms)
 
@@ -2385,6 +2398,7 @@ class TestExecutor:
             "negotiate_timeout_s": stages["negotiate_timeout_ms"] / 1000,
             "status_timeout_s": max(1.0, min(stages["status_timeout_ms"], total_ms) / 1000),
             "wifi_list": bool(options.get("wifi_list", False)),
+            "max_attempts": max_attempts,
         }
         # 内置仿真通讯下没有真实蓝牙外设：若仍去扫电脑周围真蓝牙，改名写在仿真机内存里，真机广播名对不上必超时失败。
         # 仿真通讯直接模拟配网成功返回，使流程在纯仿真联调与真机联调中都能闭环。
@@ -2415,7 +2429,7 @@ class TestExecutor:
             raise StepFailure(f"蓝牙配网失败：{exc}", actual={"ssid": request["ssid"]}) from exc
         except TimeoutError as exc:
             raise StepFailure(
-                f"蓝牙配网失败：{total_ms} ms 内没有完成（蓝牙适配器/设备可能无响应），确认后重试",
+                f"蓝牙配网失败：{total_ms} ms 内没有完成（蓝牙适配器/设备可能无响应；已通知后台断开残留蓝牙连接），确认后重试",
                 actual={"ssid": request["ssid"]},
             ) from exc
         except Exception as exc:  # noqa: BLE001 - 蓝牙链路的任何异常都只判本项失败，不让整场运行以「测试执行异常」收场
@@ -2426,12 +2440,15 @@ class TestExecutor:
     ) -> dict[str, Any]:
         """在子线程里跑配网并强制超时：BLE 链路卡住时测试流程不会永远挂着。
 
-        超时后线程只能等它自己退出（asyncio/bleak 内部有各自超时兜底），
-        这里先判失败让流程继续，不再等卡住的蓝牙适配器。
+        内部软预算（提前一点时间留给收尾）+ cancel_event 让后台线程在超时前主动断开 GATT；
+        万一仍拖到外层硬超时，置位 cancel_event 并留短暂宽限让它释放蓝牙连接，避免僵尸线程占着设备。
         """
         result_box: dict[str, Any] = {}
         error_box: dict[str, BaseException] = {}
         done = threading.Event()
+        cancel_event = threading.Event()
+        timeout_ms_int = max(1, int(timeout_ms))
+        margin_ms = min(2000, max(150, int(timeout_ms_int * 0.15)))
 
         def run() -> None:
             try:
@@ -2446,6 +2463,9 @@ class TestExecutor:
                     status_timeout_s=request["status_timeout_s"],
                     wifi_list=request["wifi_list"],
                     on_progress=on_progress,
+                    max_attempts=int(request.get("max_attempts", PROVISION_MAX_ATTEMPTS)),
+                    budget_s=max(0.2, (timeout_ms_int - margin_ms) / 1000.0),
+                    cancel_event=cancel_event,
                 )
             except BaseException as exc:  # noqa: BLE001 - 带回主线程统一处理
                 error_box["error"] = exc
@@ -2453,15 +2473,17 @@ class TestExecutor:
                 done.set()
 
         threading.Thread(target=run, name="flow-ble-provision", daemon=True).start()
-        if not done.wait(timeout=max(1, int(timeout_ms)) / 1000):
+        if not done.wait(timeout=timeout_ms_int / 1000):
+            cancel_event.set()
+            done.wait(timeout=0.5)
             raise TimeoutError(
-                f"蓝牙配网超时（卡死）：{int(timeout_ms)} ms 内没有完成"
+                f"蓝牙配网超时（卡死）：{timeout_ms_int} ms 内没有完成，已通知后台断开蓝牙连接"
             )
         if "error" in error_box:
             raise error_box["error"]
         result = result_box["result"]
         if not result.get("ok"):
-            raise BluFiError(str(result.get("message") or "配网失败"))
+            raise BluFiError(str(result.get("message") or "配网失败"), result.get("error_code"))
         return result
 
     def _execute_actions(

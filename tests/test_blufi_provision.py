@@ -509,6 +509,7 @@ def run_provision(device: FakeBlufiDevice, **overrides) -> dict:
         "connect_timeout_s": 5,
         "negotiate_timeout_s": 5,
         "status_timeout_s": 10,
+        "pre_connect_settle_s": 0,
     }
     defaults.update(overrides)
     return provision_wifi("TestWiFi-5G", "p@ss1234", link_factory=lambda: FakeGattLink(device), **defaults)
@@ -898,7 +899,9 @@ def test_executor_provision_native_exception_becomes_step_failure(tmp_path, monk
 
 
 def test_executor_provision_budget_includes_unreachable_retries(tmp_path, monkeypatch) -> None:
-    """总预算 = 四个阶段之和 + 不可达重试余量（次数 ×（连接超时 + 间隔）），并封顶测试项剩余时限。"""
+    """总预算 = 单次扫描 + max_attempts ×（含不可达重试的连接预算 + 协商 + 状态）+ 会话间退避，并封顶剩余时限。"""
+    from testsystem.blufi import PROVISION_MAX_ATTEMPTS, SESSION_RETRY_DELAY_S
+
     database = Database(tmp_path / "blufi-executor-budget.db")
     database.initialize()
     ex = executor_module.TestExecutor(database)
@@ -909,10 +912,25 @@ def test_executor_provision_budget_includes_unreachable_retries(tmp_path, monkey
         return {"ok": True, "message": "配网成功"}
 
     monkeypatch.setattr(ex, "_run_provision_with_timeout", capture)
-    step = {"id": "net", "timeout_ms": 120000, "actions": [provision_action(options={"connect_timeout_ms": 1000})]}
-    # 扫描 10 + 连接 1 + 协商 10 + 状态 45（秒），外加 2 ×（连接 1 秒 + 间隔 2 秒）
+    monkeypatch.setattr(executor_module, "SESSION_RETRY_DELAY_S", SESSION_RETRY_DELAY_S)
+    single_session_ms = (1000 * (1 + CONNECT_UNREACHABLE_RETRIES)
+                         + int(executor_module.CONNECT_UNREACHABLE_RETRY_DELAY_S * 1000) * CONNECT_UNREACHABLE_RETRIES
+                         + 10000 + 45000)
+    step = {"id": "net", "timeout_ms": 600000, "actions": [provision_action(options={"connect_timeout_ms": 1000})]}
     ex._execute_actions(step, {"run_id": "r1"}, {})
-    assert seen["timeout_ms"] == 10000 + 1000 + 10000 + 45000 + 2 * (1000 + 2000)
+    expected_default = (
+        10000
+        + PROVISION_MAX_ATTEMPTS * single_session_ms
+        + (PROVISION_MAX_ATTEMPTS - 1) * int(SESSION_RETRY_DELAY_S * 1000)
+    )
+    assert seen["timeout_ms"] == expected_default
+
+    # max_attempts=1 退化为单次完整会话预算（连接 1s×3 次 + 2 次间隔 2s）
+    single_step = {"id": "net", "timeout_ms": 600000, "actions": [
+        provision_action(options={"connect_timeout_ms": 1000, "max_attempts": 1})
+    ]}
+    ex._execute_actions(single_step, {"run_id": "r1"}, {})
+    assert seen["timeout_ms"] == 10000 + 1000 * 3 + 2 * 2000 + 10000 + 45000
     ex._execute_ble_provision(step["actions"][0], step, {"run_id": "r1"}, budget_ms=50000)
     assert seen["timeout_ms"] == 50000
 
@@ -991,7 +1009,8 @@ def test_executor_provision_hard_timeout(tmp_path, monkeypatch) -> None:
     # 重试间隔按 0 计：总预算 = 扫描 0.25 + 连接 0.25×3 + 协商 0.25 + 状态 0.25 = 1.5 秒
     monkeypatch.setattr(executor_module, "CONNECT_UNREACHABLE_RETRY_DELAY_S", 0.0)
     action = provision_action(options={"scan_timeout_ms": 250, "connect_timeout_ms": 250,
-                                       "negotiate_timeout_ms": 250, "status_timeout_ms": 250})
+                                       "negotiate_timeout_ms": 250, "status_timeout_ms": 250,
+                                       "max_attempts": 1})
     step = {"id": "net", "timeout_ms": 60000, "actions": [action]}
     started = time.monotonic()
     with pytest.raises(Exception) as exc:
@@ -1083,3 +1102,275 @@ def test_bluetooth_protocol_errors_are_translated(monkeypatch) -> None:
 
     outcomes[:] = []  # 连得上时行为不变
     assert protocol.test_connection() == {"ok": True, "message": "BLE GATT 连接成功"}
+
+
+
+# ---------------------------------------------------------------------------
+# 加固回归：断链自动整会话重连、半开会话清理、写超时、外部取消与锁释放
+# ---------------------------------------------------------------------------
+
+
+class CountingFakeLink(FakeGattLink):
+    def __init__(self, device: FakeBlufiDevice) -> None:
+        super().__init__(device)
+        self.close_calls = 0
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        await super().close()
+
+
+def test_provision_open_notify_failure_closes_link_and_reconnects(monkeypatch) -> None:
+    """订阅通知阶段断链（open 未完成）：finally 也必须关掉半开连接，下次重试换全新链路成功。"""
+    from testsystem import blufi as blufi_module
+
+    monkeypatch.setattr(blufi_module, "SESSION_RETRY_DELAY_S", 0)
+    device = FakeBlufiDevice()
+    created: list[CountingFakeLink] = []
+
+    class NotifyFailOnceLink(CountingFakeLink):
+        async def start_notify(self, callback) -> None:
+            raise FakeBleakError("Could not start notify on 0000ff02: Unreachable")
+
+    def factory() -> CountingFakeLink:
+        link = CountingFakeLink(device) if len(created) else NotifyFailOnceLink(device)
+        created.append(link)
+        return link
+
+    result = provision_wifi(
+        "TestWiFi-5G", "p@ss1234", device_address="AA:BB:CC:DD:EE:FF", key_size=512,
+        link_factory=factory, connect_timeout_s=2, negotiate_timeout_s=3, status_timeout_s=5,
+        max_attempts=2, pre_connect_settle_s=0,
+    )
+    assert result["ok"] is True and result["attempts"] == 2
+    assert len(created) == 2 and created[0].close_calls >= 1 and created[0].address == ""
+
+
+def test_provision_mid_negotiation_disconnect_auto_reconnects(monkeypatch) -> None:
+    """复现现场 WinError -2147023673（断链取消写入）→ 自动断开清理、隔时整会话重连成功。"""
+    from testsystem import blufi as blufi_module
+
+    monkeypatch.setattr(blufi_module, "SESSION_RETRY_DELAY_S", 0)
+    device = FakeBlufiDevice()
+    first_link: list[CountingFakeLink] = []
+
+    class DhDropLink(CountingFakeLink):
+        def __init__(self, dev: FakeBlufiDevice) -> None:
+            super().__init__(dev)
+            self.writes = 0
+
+        async def write(self, data: bytes) -> None:
+            self.writes += 1
+            if self.writes >= 2:
+                raise OSError(-2147023673, "操作已被用户取消。")
+            await super().write(data)
+
+    def factory() -> CountingFakeLink:
+        if not first_link:
+            link: CountingFakeLink = DhDropLink(device)
+            first_link.append(link)
+            return link
+        link = CountingFakeLink(device)
+        created.append(link)
+        return link
+
+    created: list[CountingFakeLink] = []
+    result = provision_wifi(
+        "TestWiFi-5G", "p@ss1234", device_address="AA:BB:CC:DD:EE:FF", key_size=512,
+        link_factory=factory, connect_timeout_s=2, negotiate_timeout_s=3, status_timeout_s=5,
+        max_attempts=3, pre_connect_settle_s=0,
+    )
+    assert result["ok"] is True and result["attempts"] == 2, result
+    assert first_link[0].close_calls >= 1 and first_link[0].address == ""
+    assert created[0].close_calls >= 1  # 成功后 close 会话收尾也执行
+
+
+def test_provision_business_error_code_not_retried(monkeypatch) -> None:
+    """设备明确回报业务错误码（如未找到 AP 201）不触发整会话重试，且保留 error_code。"""
+    from testsystem import blufi as blufi_module
+
+    monkeypatch.setattr(blufi_module, "SESSION_RETRY_DELAY_S", 0)
+    device = FakeBlufiDevice(connect_error=201)
+    created: list[CountingFakeLink] = []
+
+    def factory() -> CountingFakeLink:
+        link = CountingFakeLink(device)
+        created.append(link)
+        return link
+
+    result = provision_wifi(
+        "TestWiFi-5G", "wrong-password", device_address="AA:BB:CC:DD:EE:FF", key_size=512,
+        link_factory=factory, connect_timeout_s=2, negotiate_timeout_s=3, status_timeout_s=1,
+        max_attempts=3, pre_connect_settle_s=0,
+    )
+    assert result["ok"] is False and result["error_code"] == 201
+    assert result["attempts"] == 1 and len(created) == 1
+
+
+def test_provision_blufi_error_written_to_log(caplog, monkeypatch) -> None:
+    """BluFiError（含 Unreachable）失败也要写进 testsystem.log，不能只弹窗不留痕。"""
+    import logging
+
+    class UnreachableLink(FakeGattLink):
+        async def connect(self, address: str, timeout_s: float = 10.0) -> dict:
+            raise BluFiError(f"蓝牙已扫到设备 {address} 的广播，但连接不上。原始：Could not get GATT services: Unreachable")
+
+    with caplog.at_level(logging.WARNING, logger="testsystem.blufi"):
+        result = provision_wifi(
+            "TestWiFi", "pwd", device_address="AA:BB:CC:DD:EE:FF",
+            link_factory=lambda: UnreachableLink(FakeBlufiDevice()), max_attempts=1, pre_connect_settle_s=0,
+        )
+    assert result["ok"] is False
+    assert any("蓝牙配网失败" in record.getMessage() and "Unreachable" in record.getMessage() for record in caplog.records)
+
+
+def test_gatt_link_fresh_client_and_dispose_fallback(monkeypatch) -> None:
+    """连接重试不复用脏 client；disconnect 内部异常时兜底关闭底层 WinRT session/requester。"""
+    from types import SimpleNamespace
+    from testsystem import blufi as blufi_module
+
+    instances: list = []
+
+    class FlakyClient:
+        def __init__(self, address, timeout=10.0, **kwargs):
+            self.address = address
+            self.timeout = timeout
+            self.is_connected = False
+            self.mtu_size = 23
+            self.disconnect_calls = 0
+            self.session_closed = False
+            self.requester_closed = False
+            self._backend = SimpleNamespace(
+                _session=SimpleNamespace(close=self._close_session),
+                _requester=SimpleNamespace(close=self._close_requester),
+            )
+            instances.append(self)
+
+        def _close_session(self):
+            self.session_closed = True
+
+        def _close_requester(self):
+            self.requester_closed = True
+
+        async def connect(self):
+            if len(instances) == 1:
+                raise FakeBleakError("Could not get GATT services: Unreachable")
+            self.is_connected = True
+
+        async def disconnect(self):
+            self.disconnect_calls += 1
+            if len(instances) == 1 and self.disconnect_calls == 1:
+                # 模拟 bleak WinRT 在 connect 半途失败时 assert self.services 触发 AssertionError
+                raise AssertionError("no services")
+
+    monkeypatch.setattr(blufi_module, "_import_bleak", lambda: SimpleNamespace(BleakClient=FlakyClient))
+    monkeypatch.setattr(blufi_module, "CONNECT_UNREACHABLE_RETRY_DELAY_S", 0)
+    info = asyncio.run(BleakGattLink().connect("AA:BB:CC:DD:EE:FF", timeout_s=5))
+    assert info["mtu"] == DEFAULT_MTU_TEST
+    assert len(instances) == 2 and instances[0] is not instances[1]
+    assert instances[0].disconnect_calls >= 1 and instances[0].session_closed and instances[0].requester_closed
+
+
+DEFAULT_MTU_TEST = 23
+
+
+def test_gatt_link_write_drop_no_fallback_and_timeout() -> None:
+    """断链写入不盲目降级无响应写（不掩盖原始错误）；卡死写入受 write_timeout_s 约束。"""
+    import time as time_module
+
+    class WriteClient:
+        def __init__(self, mode: str):
+            self.mode = mode
+            self.is_connected = True
+            self.calls: list[bool] = []
+
+        async def write_gatt_char(self, uuid, data, response=True):
+            self.calls.append(response)
+            if self.mode == "drop":
+                raise FakeBleakError("Not connected")
+            if self.mode == "hang":
+                await asyncio.sleep(60)
+
+    drop_client = WriteClient("drop")
+    link = BleakGattLink(write_timeout_s=0.5)
+    link._client = drop_client
+    with pytest.raises(BluFiError) as exc:
+        asyncio.run(link.write(b"\x01\x02"))
+    assert len(drop_client.calls) == 1  # 不做第二次无响应写
+    assert "Not connected" in str(exc.value) and "连接已断开" in str(exc.value)
+    from testsystem.blufi import is_transient_session_error
+    assert is_transient_session_error(exc.value) is True
+
+    hang_client = WriteClient("hang")
+    link._client = hang_client
+    started = time_module.monotonic()
+    with pytest.raises(BluFiError) as exc:
+        asyncio.run(link.write(b"\x01"))
+    assert time_module.monotonic() - started < 2.0 and "写入超时" in str(exc.value)
+    assert is_transient_session_error(exc.value) is True
+
+
+def test_provision_cancel_event_aborts_hung_stage_and_releases_lock(monkeypatch) -> None:
+    """外部 cancel_event 置位：正在卡死的阶段立即被取消、连接关闭、进程互斥锁释放可供下一次调用。"""
+    import threading
+    import time as time_module
+
+    class HungLink(CountingFakeLink):
+        async def write(self, data: bytes) -> None:
+            await asyncio.sleep(60)
+
+    device = FakeBlufiDevice()
+    hung = HungLink(device)
+    cancel_event = threading.Event()
+    timer = threading.Timer(0.4, cancel_event.set)
+    started = time_module.monotonic()
+    timer.start()
+    try:
+        result = provision_wifi(
+            "TestWiFi", "pwd", device_address="AA:BB:CC:DD:EE:FF", key_size=512,
+            link_factory=lambda: hung, max_attempts=3, budget_s=30, pre_connect_settle_s=0,
+            cancel_event=cancel_event, negotiate_timeout_s=20,
+        )
+    finally:
+        timer.cancel()
+    elapsed = time_module.monotonic() - started
+    assert result["ok"] is False and ("取消" in result["message"] or "超时" in result["message"])
+    assert elapsed < 5.0 and hung.close_calls >= 1 and hung.address == ""
+
+    # 互斥锁已释放：紧接着的新一次配网可立即正常执行并成功
+    assert run_provision(FakeBlufiDevice())["ok"] is True
+
+
+def test_executor_hard_timeout_sets_cancel_event(tmp_path, monkeypatch) -> None:
+    """执行器外层硬超时到点会置位 cancel_event，让后台配网线程尽快退出并释放蓝牙。"""
+    import threading
+    import time as time_module
+
+    database = Database(tmp_path / "blufi-executor-cancel.db")
+    database.initialize()
+    ex = executor_module.TestExecutor(database)
+    observed: dict = {"cancelled": False, "budget_s": None}
+
+    def slow_fake(ssid, password, **kwargs):
+        ev = kwargs["cancel_event"]
+        observed["budget_s"] = kwargs["budget_s"]
+        for _ in range(100):
+            if ev.is_set():
+                observed["cancelled"] = True
+                return {"ok": False, "message": "蓝牙配网已取消"}
+            time_module.sleep(0.02)
+        return {"ok": False, "message": "超时前未收到取消信号"}
+
+    monkeypatch.setattr(executor_module, "provision_wifi", slow_fake)
+    request = {
+        "ssid": "s", "password": "p", "device_name": "", "device_address": "AA:BB:CC:DD:EE:FF",
+        "scan_timeout_s": 1.0, "connect_timeout_s": 1.0, "negotiate_timeout_s": 1.0,
+        "status_timeout_s": 1.0, "wifi_list": False, "max_attempts": 3,
+    }
+    started = time_module.monotonic()
+    with pytest.raises(TimeoutError) as exc:
+        ex._run_provision_with_timeout(request, None, 600)
+    elapsed = time_module.monotonic() - started
+    assert "已通知后台断开蓝牙连接" in str(exc.value)
+    assert observed["cancelled"] is True and observed["budget_s"] is not None and observed["budget_s"] < 0.6
+    assert elapsed < 2.0
