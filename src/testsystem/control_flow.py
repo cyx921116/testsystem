@@ -26,6 +26,12 @@ from .executor import (
     _record_debug_state,
     _text,
 )
+from .partial_retest import (
+    context_snapshot,
+    inject_inherited_context,
+    scope_filter_for_run,
+    scope_from_run,
+)
 from .protocols import BaseProtocol, ProtocolError
 from .utils import json_dumps, log_exception, render_template, resolve_value, utc_now
 
@@ -58,6 +64,9 @@ class ControlFlowRunner:
         # 不再按 on_fail=stop 中断（并行分支并发读写，用锁保护）
         self.continue_overrides: set[str] = set()
         self._override_lock = threading.Lock()
+        self.partial_scope_filter = scope_filter_for_run(run)
+        run_kind = run["run_kind"] if "run_kind" in run.keys() else "FULL"
+        self.partial_scope = scope_from_run(run) if run_kind == "PARTIAL" else {}
 
     def execute(self) -> None:
         """执行入口：构造初始上下文（流程变量 + 内置变量），从主流程根节点开始。
@@ -75,6 +84,8 @@ class ControlFlowRunner:
             "branches": {},
             "subflows": {},
         }
+        if self.partial_scope_filter is not None:
+            inject_inherited_context(context, self.partial_scope)
         session = self.service.debug_sessions.get(self.run["id"])
         if session is not None and session.start_mode == "only":
             self._execute_only_target(session, context)
@@ -297,6 +308,8 @@ class ControlFlowRunner:
         if session is not None:
             if session.start_mode == "from" and session.should_skip(step["id"]):
                 return True
+        if self.partial_scope_filter is not None and not self.partial_scope_filter.should_run(step["id"], path):
+            return True
         if step.get("disabled"):
             # 流程里屏蔽的测试项：不执行动作、不暂停，也不参与成败判定；
             # 仍然登记一行（skipped=1）让报告能看出“这一项被屏蔽了”。
@@ -330,7 +343,7 @@ class ControlFlowRunner:
             "attempts, details_json, started_at, node_id, path, iteration) "
             "VALUES (?, ?, ?, ?, 'RUNNING', NULL, NULL, ?, 0, '[]', ?, ?, ?, ?) "
             "ON CONFLICT(run_id, item_id) DO UPDATE SET status = 'RUNNING', started_at = excluded.started_at, "
-            "message = excluded.message",
+            "message = excluded.message, carried_forward = 0",
             (
                 self.run["id"],
                 path,
@@ -430,7 +443,8 @@ class ControlFlowRunner:
         duration = max(0, round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"]))
         self.db.execute(
             "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "
-            "details_json = ?, finished_at = ?, duration_ms = ?, prints_json = ? WHERE run_id = ? AND item_id = ?",
+            "details_json = ?, finished_at = ?, duration_ms = ?, prints_json = ?, context_json = ? "
+            "WHERE run_id = ? AND item_id = ?",
             (
                 final_status,
                 _text(expected),
@@ -441,6 +455,7 @@ class ControlFlowRunner:
                 utc_now(),
                 duration,
                 json_dumps(item_prints),
+                json_dumps(context_snapshot(context)),
                 self.run["id"],
                 path,
             ),

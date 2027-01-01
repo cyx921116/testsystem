@@ -252,6 +252,145 @@ export interface TestRun {
     details?: { branch?: string; [key: string]: unknown } | null;
     finished_at?: string | null;
   }>;
+  run_kind?: "FULL" | "PARTIAL" | string;
+  chain_root_run_id?: string | null;
+  chain_seq?: number;
+  scope?: {
+    mode?: string;
+    target_item_id?: string | null;
+    resolved_item_ids?: string[];
+    resolved_node_ids?: string[];
+    prerequisite_item_ids?: string[];
+    reason?: string;
+    [key: string]: unknown;
+  } | null;
+  chain?: ChainInfo | null;
+}
+
+export interface ChainRunSummary {
+  run_id: string;
+  chain_seq: number;
+  run_kind: "FULL" | "PARTIAL" | string;
+  status: string;
+  report_id?: string | null;
+  report_no?: string | null;
+  report_kind?: string | null;
+  report_status?: string | null;
+  mes_status?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  scope_label?: string;
+  executed_count: number;
+  passed_count: number;
+  failed_count: number;
+  reason?: string;
+}
+
+export interface ChainItem {
+  item_id: string;
+  node_id: string;
+  path?: string;
+  iteration?: number | null;
+  name: string;
+  sequence: number;
+  status: string;
+  untested: boolean;
+  in_scope_current: boolean;
+  actual?: unknown;
+  expected?: unknown;
+  message?: string;
+  duration_ms?: number;
+  assertions?: RunItem["assertions"];
+  prints?: RunItem["prints"];
+  source_run_id?: string;
+  source_run_kind?: string;
+  source_chain_seq?: number;
+  source_report_id?: string | null;
+  execution_count?: number;
+  attempts?: number;
+}
+
+export interface ChainInfo {
+  root_run_id: string;
+  chain_root_run_id: string;
+  sn: string;
+  station: string;
+  operator: string;
+  script_id: number;
+  script_name: string;
+  script_version: number;
+  root_status: string;
+  root_report_id?: string | null;
+  root_report_no?: string | null;
+  closed_at?: string | null;
+  effective_status: "PASS" | "FAIL" | "INCOMPLETE" | "RUNNING" | string;
+  latest_run_status: string;
+  latest_run_kind: string;
+  active_run_id?: string | null;
+  partial_count: number;
+  total_required: number;
+  passed: number;
+  failed: number;
+  untested: number;
+  skipped: number;
+  runs: ChainRunSummary[];
+  items: ChainItem[];
+}
+
+export type PartialPlanMode = "only" | "from" | "selected";
+
+export interface PartialPlanItem {
+  item_id: string;
+  node_id: string;
+  name: string;
+  sequence: number;
+  index: number;
+  origin: "target" | "range" | "selected" | "prerequisite";
+  effective_status: string;
+}
+
+export interface PartialMissingVariable {
+  variable: string;
+  producer_item_id: string;
+  producer_item_ids: string[];
+  producer_name: string;
+  message: string;
+}
+
+export interface PartialInheritCandidate {
+  variable: string;
+  value: unknown;
+  source_run_id: string;
+  source_item_id: string;
+  source_time: string;
+}
+
+export interface PartialPlan {
+  chain_root_run_id: string;
+  mode: string;
+  target_item_id: string | null;
+  target_node_id: string | null;
+  target_name: string;
+  target_index: number;
+  items: PartialPlanItem[];
+  resolved_item_ids: string[];
+  resolved_node_ids: string[];
+  prerequisite_item_ids: string[];
+  prerequisite_names: string[];
+  skipped_count: number;
+  missing_variables: PartialMissingVariable[];
+  inherit_candidates: PartialInheritCandidate[];
+  inherited_variables: string[];
+  passed_rerun_count: number;
+  out_of_scope_untested_count: number;
+  closing_item_missing: boolean;
+  warnings: Array<{ code: string; message: string }>;
+  hardware_checks: Array<{ code: string; ok: boolean | null; blocking: boolean; message: string }>;
+  before_summary: { pass: number; fail: number; untested: number; skipped: number };
+  after_if_pass: { pass: number; fail: number; untested: number; skipped: number; status: string };
+  can_start: boolean;
+  block_reasons: string[];
 }
 
 /** 一次人工交互的弹窗描述：kind=confirm 只等确认；kind=input 要输入数值（可选范围校验）；

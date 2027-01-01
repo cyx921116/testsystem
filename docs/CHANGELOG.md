@@ -4,6 +4,18 @@
 
 写法约定：一个版本分四块——**新增**、**变化**（行为或接口变了，老用法可能要改）、**修复**、**升级注意**。接口有增删改时同步更新 `docs/API.md`（有测试守着，漏了会失败）。
 
+## 0.18.0（2027-01-01）
+
+### 新增
+
+- **生产测试局部补测（从当前项往后测 / 只测选中项）**：生产执行台失败或未闭环时提供“当前项”点选焦点（独立于自动滚动光标）、失败横幅 `从当前项继续`、当前项工具条与行内 `往后测` / `只测此项`（方案 A，操作员具备“生产测试”权限即可执行全部三种范围，含自定义 `selected`）。所有入口统一进入补测预检确认弹窗：范围顺序与前置项标记、已 PASS 项重跑提醒与一键只测未通过/未测项、前序变量缺失检查（推荐自动补齐生产者前置闭包，或确认后继承服务端记录的历史上下文值）、设备只读状态检查与强制工装安全确认。
+- **正式补测子运行与链级有效结论**：局部补测以 `debug=0`、`run_kind='PARTIAL'` 新建运行，复用根运行流程快照并关联 `chain_root_run_id`；只执行范围内测试项并照常执行 `cleanup_actions` / `finish_actions`，原报告永不改写。链有效结论按每项最新真实执行结果汇总：任一失败为 `FAIL`，无失败但仍有应测项从未执行为 `INCOMPLETE`（界面“尚未闭环”，不误报整机 PASS），全部通过才闭环为 `PASS`。新增预检计划 `POST /api/test-runs/{run_id}/partial-plan`、创建补测 `POST /api/test-runs/{run_id}/partial`、链查询 `GET /api/test-runs/{run_id}/chain` 三个接口，以及生产页补测确认弹窗与链记录弹窗。
+- **报告、MES 与统计口径隔离**：中间局部范围报告（`PARTIAL`）只统计本次范围，不单独自动上传 MES、不提前同步 Hub 报告包，也不计入复测次数、一次通过率（FPY）与失败排行；当链首次闭环为 `PASS` 时，最后一次补运行生成包含完整链有效结果的合并报告（`report_kind='CHAIN'`），沿用现有整机复测 PASS 报告的 MES 上传（受 `auto_upload` 控制）、本地 PDF 归档与 Hub 同步链路，并保留 `supersedes_report_nos` 追溯来源。局部补测次数默认每条链上限 10 次（设置键 `partial_retest_limit`），不消耗整机 `max_retests` 次数。
+
+### 升级注意
+
+- 数据库启动迁移自动为 `test_runs`（`run_kind`、`chain_root_run_id`、`chain_seq`、`scope_json`、`chain_closed_at`）、`reports`（`report_kind`、`chain_root_run_id`、`scope_json`）与 `test_items`（`context_json`、`carried_forward`）补列并回填历史数据，无需手工改库；升级时需同步更新前端静态构建产物。
+
 ## 0.17.8（2026-12-31）
 
 ### 本轮安全、并发与前端深度修复

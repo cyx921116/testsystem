@@ -84,6 +84,8 @@ class MESUploader:
                 raise MESUploadError("报告不存在")
             if row["deleted_at"]:
                 raise MESUploadInProgress("报告已在回收站里，请先恢复再上传 MES")
+            if "report_kind" in row.keys() and (row["report_kind"] or "FULL") == "PARTIAL":
+                raise MESUploadError("局部范围报告不能单独上传 MES，请上传闭环后的链报告")
             if row["mes_status"] == "SUCCESS":
                 return {"status": "SUCCESS", "message": "报告已上传，无需重复上传"}
             if row["mes_status"] == "UPLOADING":

@@ -21,12 +21,11 @@ export function previewTestNodes(definition: FlowDefinition | any): FlowNode[] {
   return collect(definition?.steps);
 }
 
-/** 运行态生产页预览：在 previewTestNodes 基础上剔除「已判定完成的条件节点中未走分支」下的测试节点，
- *  避免原生 condition 分支跳过项在明细表残留英文 PENDING 行；正在执行或尚未判定分支的节点全部保留。 */
-export function previewRunTestNodes(
+/** 与 previewRunTestNodes 同一过滤规则，额外返回每个测试项的稳定展开路径（v2 item_id 即该路径）。 */
+export function previewRunTestEntries(
   definition: FlowDefinition | any,
   controls?: Array<{ type?: string; path?: string; details?: { branch?: string } | null }> | null,
-): FlowNode[] {
+): Array<{ node: FlowNode; path: string }> {
   const untakenPrefixes: string[] = [];
   for (const c of controls || []) {
     if (!c || c.type !== "condition" || !c.path) continue;
@@ -57,7 +56,14 @@ export function previewRunTestNodes(
     }
   }
   collect(definition?.steps, "root");
-  return entries
-    .filter((entry) => !untakenPrefixes.some((prefix) => entry.path.startsWith(prefix)))
-    .map((entry) => entry.node);
+  return entries.filter((entry) => !untakenPrefixes.some((prefix) => entry.path.startsWith(prefix)));
+}
+
+/** 运行态生产页预览：在 previewTestNodes 基础上剔除「已判定完成的条件节点中未走分支」下的测试节点，
+ *  避免原生 condition 分支跳过项在明细表残留英文 PENDING 行；正在执行或尚未判定分支的节点全部保留。 */
+export function previewRunTestNodes(
+  definition: FlowDefinition | any,
+  controls?: Array<{ type?: string; path?: string; details?: { branch?: string } | null }> | null,
+): FlowNode[] {
+  return previewRunTestEntries(definition, controls).map((entry) => entry.node);
 }

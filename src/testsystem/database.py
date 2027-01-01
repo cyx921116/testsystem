@@ -161,6 +161,11 @@ CREATE TABLE IF NOT EXISTS test_runs (
     error TEXT,
     debug INTEGER NOT NULL DEFAULT 0,
     ask_on_fail INTEGER NOT NULL DEFAULT 0,
+    run_kind TEXT NOT NULL DEFAULT 'FULL',
+    chain_root_run_id TEXT,
+    chain_seq INTEGER NOT NULL DEFAULT 1,
+    scope_json TEXT,
+    chain_closed_at TEXT,
     started_at TEXT NOT NULL,
     finished_at TEXT,
     FOREIGN KEY(sn) REFERENCES products(sn),
@@ -194,6 +199,8 @@ CREATE TABLE IF NOT EXISTS test_items (
     duration_ms INTEGER NOT NULL DEFAULT 0,
     -- 流程里把该测试项设为屏蔽（disabled）时置 1：没有执行，也不计入报告的通过/失败
     skipped INTEGER NOT NULL DEFAULT 0,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    carried_forward INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(run_id) REFERENCES test_runs(id) ON DELETE CASCADE,
     UNIQUE(run_id, item_id)
 );
@@ -246,6 +253,9 @@ CREATE TABLE IF NOT EXISTS reports (
     -- 已删除的报告不计入复测次数、看板统计与 MES 预览，彻底删除后才真正移除
     deleted_at TEXT,
     deleted_by TEXT,
+    report_kind TEXT NOT NULL DEFAULT 'FULL',
+    chain_root_run_id TEXT,
+    scope_json TEXT,
     FOREIGN KEY(sn) REFERENCES products(sn),
     FOREIGN KEY(run_id) REFERENCES test_runs(id)
 );
@@ -622,6 +632,7 @@ DEFAULT_SETTINGS = {
     # 按「产品型号_SN_完成时间」命名，分 PASS / FAIL 子目录存放；相对路径按数据目录解析，空 = 关闭
     "report_save_dir": "reports",
     "max_retests": 3,
+    "partial_retest_limit": 10,
     # 多工位并行上限：全部工位同时 RUNNING 的运行总数（含调试）。
     # 不同工位的测试并行执行、互不阻塞；同一工位同时仍只有一台在测
     "max_parallel_tests": 8,
@@ -806,6 +817,8 @@ class Database:
                 "iteration": "INTEGER",
                 "prints_json": "TEXT NOT NULL DEFAULT '[]'",
                 "skipped": "INTEGER NOT NULL DEFAULT 0",
+                "context_json": "TEXT NOT NULL DEFAULT '{}'",
+                "carried_forward": "INTEGER NOT NULL DEFAULT 0",
             }.items():
                 if name not in item_columns:
                     connection.execute(f"ALTER TABLE test_items ADD COLUMN {name} {definition}")
@@ -824,6 +837,18 @@ class Database:
             # 失败项排行用的小字段：老库报告没有它，排行按需解析 report_json 后回填（见 app._fail_ranking）
             if "fail_names_json" not in report_columns:
                 connection.execute("ALTER TABLE reports ADD COLUMN fail_names_json TEXT NOT NULL DEFAULT ''")
+            for name, definition in {
+                "report_kind": "TEXT NOT NULL DEFAULT 'FULL'",
+                "chain_root_run_id": "TEXT",
+                "scope_json": "TEXT",
+            }.items():
+                if name not in report_columns:
+                    connection.execute(f"ALTER TABLE reports ADD COLUMN {name} {definition}")
+            connection.execute(
+                "UPDATE reports SET chain_root_run_id = COALESCE(("
+                "  SELECT r.id FROM test_runs r WHERE r.id = reports.run_id"
+                "), run_id) WHERE chain_root_run_id IS NULL OR chain_root_run_id = ''"
+            )
             # reports 补 script_id：合格 / 复测按「SN + 流程」判定，报告要能稳定归到流程上。
             # 老数据从 test_runs.script_id 回填（同一次运行写入的就是它；快照里没有流程 ID 的老报告留空，
             # 不计入任何流程）。回填每次启动都做：列存在但仍有 NULL（升级后跑过旧版本、异常中断等）也能补上；
@@ -889,6 +914,29 @@ class Database:
                 connection.execute(
                     "ALTER TABLE test_runs ADD COLUMN ask_on_fail INTEGER NOT NULL DEFAULT 0"
                 )
+            for name, definition in {
+                "run_kind": "TEXT NOT NULL DEFAULT 'FULL'",
+                "chain_root_run_id": "TEXT",
+                "chain_seq": "INTEGER NOT NULL DEFAULT 1",
+                "scope_json": "TEXT",
+                "chain_closed_at": "TEXT",
+            }.items():
+                if name not in run_columns:
+                    connection.execute(f"ALTER TABLE test_runs ADD COLUMN {name} {definition}")
+            connection.execute(
+                "UPDATE test_runs SET chain_root_run_id = id WHERE chain_root_run_id IS NULL OR chain_root_run_id = ''"
+            )
+            connection.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_active_chain "
+                "ON test_runs(chain_root_run_id) WHERE status = 'RUNNING'"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_test_runs_chain_seq "
+                "ON test_runs(chain_root_run_id, chain_seq)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_reports_chain_root ON reports(chain_root_run_id)"
+            )
             # flash_jobs 为烧录台“串口只在提交时选”补 config_json 列：手动任务的连接参数
             # 随任务保存，通道配置本身不再绑定串口（老任务该列为空，仍按通道名解析）
             job_columns = {

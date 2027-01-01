@@ -39,6 +39,14 @@ from .compiler import resolve_finish_actions
 from .data_codec import CODEC_OVERRIDE_KEYS, DataCodecError, build_frame, parse_frame
 from .database import DEFAULT_FLASHER_CONFIG, Database
 from .item_charts import ITEM_CHART_PRINT_LABEL, resolve_item_charts
+from .partial_retest import (
+    build_chain_info,
+    context_snapshot,
+    inject_inherited_context,
+    merge_chain_into_run_items,
+    scope_filter_for_run,
+    scope_from_run,
+)
 from .flasher import (
     FlashError,
     build_flash_record,
@@ -3189,6 +3197,13 @@ class TestExecutor:
                 ("报告生成失败，请联系管理员", utc_now(), run_id),
             )
         else:
+            report_row = (
+                self.db.one("SELECT report_kind FROM reports WHERE id = ?", (report_id,))
+                if report_id else None
+            )
+            report_kind = (report_row["report_kind"] if report_row else "") or "FULL"
+            if report_kind not in {"FULL", "CHAIN"}:
+                return
             if report_id and self.db.setting("auto_upload", False):
                 # 上传投递给独立线程：执行器立刻空出来跑下一台，MES 慢/超时不阻塞产线
                 self._submit_background(self.upload_pool, self._upload_report, report_id)
@@ -3247,11 +3262,23 @@ class TestExecutor:
         if run is None or run["status"] != "RUNNING":
             return
         script = json.loads(run["script_snapshot_json"])
+        partial_filter = scope_filter_for_run(run)
         if script.get("schema_version") == 2:
             from .control_flow import ControlFlowRunner
 
             ControlFlowRunner(self, run, script, protocols, flashers).execute()
             session = self.debug_sessions.get(run_id)
+            if partial_filter is not None:
+                executed_count = self.db.one(
+                    "SELECT COUNT(*) AS count FROM test_items "
+                    "WHERE run_id = ? AND skipped = 0 AND status IN ('PASS', 'FAIL')",
+                    (run_id,),
+                )["count"]
+                if int(executed_count or 0) == 0:
+                    self.db.execute(
+                        "UPDATE test_runs SET error = ? WHERE id = ?",
+                        ("本次补测目标未执行（可能位于未走到的条件分支或循环未触发）", run_id),
+                    )
             if session is not None and session.start_mode in {"only", "from"} and not session.target_done:
                 # 目标藏在未走到的条件分支/未被调用的子流程里：让人知道这次什么都没测
                 self.db.execute(
@@ -3267,6 +3294,8 @@ class TestExecutor:
             "run_id": run_id,
             "product_model": run["product_model"],
         }
+        if partial_filter is not None:
+            inject_inherited_context(context, scope_from_run(run))
         ask_on_fail = bool(run["ask_on_fail"])
         session = self.debug_sessions.get(run_id)
         debug_mode = session.start_mode if session is not None else None
@@ -3283,6 +3312,8 @@ class TestExecutor:
         abort_guard = self._run_abort_guard(run_id, session)
         for index, step in enumerate(script["steps"]):
             abort_guard()
+            if partial_filter is not None and not partial_filter.should_run(step["id"], step["id"]):
+                continue
             if session is not None and debug_mode == "only" and (only_done or step["id"] != session.target):
                 self._mark_debug_skipped(run_id, step, "未执行（调试：只执行选中的测试项）")
                 continue
@@ -3414,7 +3445,8 @@ class TestExecutor:
             duration = round((time.monotonic() - monotonic_start) * 1000 - timing["paused_ms"])
             self.db.execute(
                 "UPDATE test_items SET status = ?, expected = ?, actual = ?, message = ?, attempts = ?, "
-                "details_json = ?, finished_at = ?, duration_ms = ?, prints_json = ? WHERE run_id = ? AND item_id = ?",
+                "details_json = ?, finished_at = ?, duration_ms = ?, prints_json = ?, context_json = ? "
+                "WHERE run_id = ? AND item_id = ?",
                 (
                     final_status,
                     _text(expected),
@@ -3425,6 +3457,7 @@ class TestExecutor:
                     utc_now(),
                     max(0, duration),
                     json_dumps(item_prints),
+                    json_dumps(context_snapshot(context)),
                     run_id,
                     step["id"],
                 ),
@@ -3602,6 +3635,73 @@ class TestExecutor:
                     except Exception:  # noqa: BLE001 - 同步失败不能回滚运行
                         log_exception()
                 return ""
+            connection.execute(
+                "UPDATE test_runs SET status = ?, current_item = NULL, finished_at = ? WHERE id = ?",
+                (status, finished_at, run_id),
+            )
+            run_kind = run["run_kind"] or "FULL"
+            report_kind = "FULL" if run_kind == "FULL" else "PARTIAL"
+            chain_root_id = run["chain_root_run_id"] or run_id
+            partial_scope_items: list[dict[str, Any]] = []
+            supersedes_report_nos: list[str] = []
+            chain_summary: dict[str, Any] | None = None
+            if run_kind == "PARTIAL":
+                chain = build_chain_info(connection, run_id)
+                root_row = connection.execute(
+                    "SELECT id, chain_closed_at, script_snapshot_json FROM test_runs WHERE id = ?",
+                    (chain_root_id,),
+                ).fetchone()
+                if chain is not None and root_row is not None:
+                    chain_root_id = root_row["id"]
+                    if chain["effective_status"] == "PASS" and not root_row["chain_closed_at"]:
+                        items, partial_scope_items = merge_chain_into_run_items(
+                            connection,
+                            run_id,
+                            chain,
+                            json.loads(root_row["script_snapshot_json"]),
+                        )
+                        report_kind = "CHAIN"
+                        status = "PASS"
+                        summary = {
+                            "total": chain["total_required"],
+                            "passed": chain["passed"],
+                            "failed": chain["failed"],
+                            "skipped": chain["skipped"],
+                            "untested": chain["untested"],
+                        }
+                        chain["closed_at"] = finished_at
+                        chain_summary = {
+                            "effective_status": "PASS",
+                            "total_required": chain["total_required"],
+                            "passed": chain["passed"],
+                            "failed": chain["failed"],
+                            "untested": chain["untested"],
+                            "skipped": chain["skipped"],
+                            "closed_at": finished_at,
+                        }
+                        supersedes_report_nos = [
+                            row["report_no"]
+                            for row in connection.execute(
+                                "SELECT report_no FROM reports WHERE chain_root_run_id = ? AND run_id != ? "
+                                "ORDER BY finished_at, rowid",
+                                (chain_root_id, run_id),
+                            ).fetchall()
+                        ]
+                        fail_names = []
+                        connection.execute(
+                            "UPDATE test_runs SET chain_closed_at = ? WHERE id = ? AND "
+                            "(chain_closed_at IS NULL OR chain_closed_at = '')",
+                            (finished_at, chain_root_id),
+                        )
+                        connection.execute(
+                            "UPDATE test_runs SET status = 'PASS', error = NULL WHERE id = ?",
+                            (run_id,),
+                        )
+            fail_names = fail_names if report_kind == "CHAIN" else [
+                item["name"]
+                for item in items
+                if item["status"] == "FAIL" and "未执行" not in str(item.get("message") or "")
+            ]
             from .hubsync.hub_settings import ensure_device_id
 
             script = connection.execute("SELECT uid FROM scripts WHERE id = ?", (run["script_id"],)).fetchone()
@@ -3622,6 +3722,10 @@ class TestExecutor:
                     "version": run["script_version"],
                 },
                 "status": status,
+                "report_kind": report_kind,
+                "chain_root_run_id": chain_root_id,
+                "scope_json": run["scope_json"] if report_kind != "FULL" else None,
+                "scope": json.loads(run["scope_json"]) if run["scope_json"] else None,
                 "started_at": run["started_at"],
                 "finished_at": finished_at,
                 "duration_ms": duration_ms,
@@ -3640,6 +3744,11 @@ class TestExecutor:
                     }
                     for control in controls
                 ],
+                **({
+                    "partial_scope_items": partial_scope_items,
+                    "supersedes_report_nos": supersedes_report_nos,
+                    "chain_summary": chain_summary,
+                } if report_kind == "CHAIN" else {}),
                 "flash_records": [
                     {
                         "item_path": record["item_path"],
@@ -3671,8 +3780,9 @@ class TestExecutor:
             # 并各自等待上传 MES，保证失败追溯数据完整。script_id 让合格 / 复测能按「SN + 流程」判定。
             connection.execute(
                 "INSERT INTO reports(id, report_no, sn, run_id, product_model, station, operator, script_name, "
-                "script_version, script_id, status, summary_json, fail_names_json, report_json, started_at, finished_at, duration_ms) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "script_version, script_id, status, summary_json, fail_names_json, report_json, started_at, finished_at, "
+                "duration_ms, report_kind, chain_root_run_id, scope_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     report_id,
                     report_no,
@@ -3691,12 +3801,15 @@ class TestExecutor:
                     run["started_at"],
                     finished_at,
                     duration_ms,
+                    report_kind,
+                    chain_root_id,
+                    run["scope_json"] if report_kind != "FULL" else None,
                 ),
             )
             # 主数据服务端：报告落库的同一事务里把运行包排进 outbox。
             # 打包/磁盘异常不能影响报告本身，因此单独兜底；未入队的运行可以用“补传历史”补上。
             # 终端「调试模式」开着时不入队：这台终端上的调试数据不出本机，切回正式模式也不会补传
-            if not bool(self.db.setting("debug_mode", False)):
+            if not bool(self.db.setting("debug_mode", False)) and report_kind != "PARTIAL":
                 try:
                     from .hubsync import ingest as hub_ingest
 

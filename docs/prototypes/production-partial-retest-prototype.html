@@ -1,0 +1,2993 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pilot 局部补测交互原型 · 从当前项往后测 / 只测选中项</title>
+<style>
+:root {
+  --bg: #0b0c0f;
+  --surface: #121418;
+  --surface-2: #171a1f;
+  --surface-3: #1f232a;
+  --surface-glass: rgba(18, 20, 24, .88);
+  --border: #262a31;
+  --border-strong: #363c46;
+  --text: #f1efe9;
+  --text-2: #b3b0a7;
+  --text-3: #8c8981;
+  --text-4: #66645e;
+  --input-bg: rgba(0, 0, 0, .3);
+  --primary: #f5b94b;
+  --primary-strong: #ffd27a;
+  --primary-soft: rgba(245, 185, 75, .12);
+  --primary-border: rgba(245, 185, 75, .40);
+  --on-primary: #241804;
+  --grad-primary: linear-gradient(180deg, #ffc766, #f0a93c);
+  --link: #8cc2f0;
+  --link-soft: rgba(140, 194, 240, .12);
+  --pass: #3fd27f;
+  --pass-soft: rgba(63, 210, 127, .13);
+  --fail: #f4646a;
+  --fail-soft: rgba(244, 100, 106, .13);
+  --running: #58b5e8;
+  --running-soft: rgba(88, 181, 232, .15);
+  --pending: #8d94a0;
+  --pending-soft: rgba(141, 148, 160, .16);
+  --warning: #f5c044;
+  --warning-soft: rgba(245, 192, 68, .13);
+  --proto-border: rgba(88, 181, 232, .38);
+  --proto-accent: #7ec4f0;
+  --radius: 8px;
+  --radius-lg: 12px;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .4);
+  --shadow-lg: 0 18px 44px rgba(0, 0, 0, .55);
+  --font-sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, "SF Mono", "Courier New", monospace;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background:
+    radial-gradient(900px 420px at 0% -8%, rgba(245, 185, 75, .05), transparent 60%),
+    var(--bg);
+  background-attachment: fixed;
+  color: var(--text);
+  font: 14px/1.55 var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, h4, p, dl, dd { margin: 0; }
+ul, ol { margin: 0; padding: 0; list-style: none; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; }
+input, select { font: inherit; color: inherit; }
+select, input[type="text"] {
+  color-scheme: dark;
+  background-color: var(--input-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  color: var(--text);
+}
+select option { background: var(--surface-2); color: var(--text); }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); width: 16px; height: 16px; margin: 0; flex: none; }
+fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+legend { padding: 0; color: var(--text-2); font-size: 12.5px; font-weight: 600; }
+code, kbd, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.num, .data-table { font-variant-numeric: tabular-nums; }
+.sp { flex: 1; }
+[hidden] { display: none !important; }
+svg { flex: none; }
+
+:where(button, a, input, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+input[type="text"]:focus-visible, select:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+  border-color: var(--primary);
+}
+input:disabled, select:disabled { cursor: not-allowed; opacity: .6; }
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0 0 0 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* ---------- 通用组件 ---------- */
+.card {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  height: 36px;
+  padding: 0 13px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background .12s, border-color .12s, color .12s, filter .12s, transform .06s;
+}
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.btn:disabled { opacity: .44; cursor: not-allowed; }
+.btn-primary {
+  height: 38px;
+  min-height: 38px;
+  padding: 0 16px;
+  background: var(--grad-primary);
+  color: var(--on-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .28), 0 1px 2px rgba(0, 0, 0, .35);
+}
+.btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+.btn-lg { height: 42px; min-height: 42px; font-size: 14px; padding: 0 20px; }
+.btn-secondary { background: var(--surface-2); border-color: var(--border-strong); color: var(--text); }
+.btn-secondary:hover:not(:disabled) { border-color: var(--text-3); background: var(--surface-3); }
+.btn-blue { background: var(--running-soft); border-color: rgba(88, 181, 232, .38); color: #9ad3f6; }
+.btn-blue:hover:not(:disabled) { background: rgba(88, 181, 232, .24); border-color: rgba(88, 181, 232, .6); }
+.btn-ghost { background: transparent; color: var(--text-2); }
+.btn-ghost:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+.btn-danger { background: #c62f38; color: #fff; }
+.btn-danger:hover:not(:disabled) { background: #ae252d; }
+.btn-sm { height: 32px; min-height: 30px; padding: 0 11px; font-size: 12.5px; border-radius: 7px; }
+.btn-row { height: 30px; min-height: 30px; padding: 0 10px; font-size: 12px; border-radius: 6px; }
+.btn kbd {
+  padding: 1px 6px;
+  border: 1px solid rgba(0, 0, 0, .32);
+  border-radius: 4px;
+  font: 11px var(--font-mono);
+}
+.btn-secondary kbd { border-color: var(--border-strong); color: var(--text-2); }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: .03em;
+  background: var(--pending-soft);
+  color: var(--pending);
+  white-space: nowrap;
+}
+.badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.badge-pass { background: var(--pass-soft); color: var(--pass); }
+.badge-fail { background: var(--fail-soft); color: var(--fail); }
+.badge-running { background: var(--running-soft); color: var(--running); }
+.badge-pending { background: var(--pending-soft); color: #b4bac4; }
+.badge-warning { background: var(--warning-soft); color: var(--warning); }
+
+.chip-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface-3);
+  color: var(--text-2);
+  border: 1px solid var(--border-strong);
+}
+.chip-tag.blue { background: var(--running-soft); color: var(--running); border-color: rgba(88, 181, 232, .35); }
+.chip-tag.amber { background: var(--primary-soft); color: var(--primary-strong); border-color: var(--primary-border); }
+.chip-tag.green { background: var(--pass-soft); color: var(--pass); border-color: rgba(63, 210, 127, .35); }
+
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.notice.warning { border-color: rgba(245, 192, 68, .42); background: var(--warning-soft); color: var(--text); }
+.notice.danger { border-color: rgba(244, 100, 106, .45); background: var(--fail-soft); color: var(--text); }
+.notice.info { border-color: rgba(88, 181, 232, .38); background: var(--running-soft); color: var(--text); }
+.notice.ok { border-color: rgba(63, 210, 127, .38); background: var(--pass-soft); color: var(--text); }
+
+.field label { color: var(--text-2); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.field select, select.proto-select {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 28px 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background-color: var(--input-bg);
+  font-size: 13px;
+  outline: none;
+}
+
+/* 表格 */
+.table-wrap { overflow-x: auto; max-width: 100%; }
+.data-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+.data-table thead th {
+  padding: 9px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+}
+.data-table tbody td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.data-table tbody tr { transition: background .12s, opacity .12s; }
+.data-table tbody tr:hover { background: rgba(31, 35, 42, .55); }
+
+/* ---------- 原生 Modal 规则（modern-web-guidance） ---------- */
+dialog {
+  margin: auto;
+  width: min(820px, calc(100vw - 28px));
+  max-width: calc(100vw - 28px);
+  max-height: 88vh;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface-2);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+  overflow: auto;
+}
+dialog#recordsDialog { width: min(980px, calc(100vw - 28px)); }
+dialog[open] { animation: modal-in .16s ease-out; }
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(6,7,9,.74);
+  backdrop-filter: blur(3px);
+}
+@keyframes modal-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+
+.dlg-header {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px 13px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+.dlg-header h2 { font-size: 18px; font-weight: 700; }
+.dlg-header p { margin-top: 3px; color: var(--text-3); font-size: 12.5px; }
+.icon-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 20px;
+  line-height: 1;
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+}
+.icon-close:hover { color: var(--text); border-color: var(--text-3); }
+.dlg-body { padding: 16px 20px 8px; display: flex; flex-direction: column; gap: 14px; }
+.dlg-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 20px;
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+}
+.dlg-footer .foot-note { margin-right: auto; color: var(--text-3); font-size: 12.5px; max-width: 52ch; }
+.dlg-footer .foot-note.err { color: var(--fail); }
+
+/* ---------- 顶部原型控制台 ---------- */
+.proto-console {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: rgba(19, 25, 33, .96);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--proto-border);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .38);
+}
+.proto-console-inner { padding: 9px 20px 8px; display: flex; flex-direction: column; gap: 7px; }
+.proto-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; }
+.proto-brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.proto-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(88, 181, 232, .15);
+  border: 1px solid rgba(88, 181, 232, .45);
+  color: #a8dcff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .02em;
+}
+.proto-flag::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #58b5e8; }
+.proto-title { color: #d5e6f5; font-size: 13px; font-weight: 600; }
+.proto-tabs { display: flex; gap: 4px; background: rgba(0, 0, 0, .28); padding: 3px; border-radius: 10px; border: 1px solid rgba(88, 181, 232, .2); }
+.proto-tab { min-height: 32px; height: 32px; padding: 0 14px; border-radius: 7px; color: #b8cce0; font-size: 12.5px; font-weight: 600; }
+.proto-tab:hover { background: rgba(88, 181, 232, .12); color: #eaf5ff; }
+.proto-tab[aria-pressed="true"] { background: rgba(88, 181, 232, .22); color: #d8efff; box-shadow: inset 0 0 0 1px rgba(88, 181, 232, .4); }
+
+.proto-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; font-size: 12.5px; }
+.proto-inline { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.proto-inline > label, .proto-inline .group-caption { color: #9fb7cc; font-weight: 600; font-size: 12px; white-space: nowrap; }
+.proto-select { height: 32px; min-height: 32px; font-size: 12.5px; border-color: rgba(88, 181, 232, .32); background: rgba(0, 0, 0, .35); }
+.scheme-group { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.scheme-group legend { float: left; margin-right: 6px; color: #9fb7cc; font-size: 12px; line-height: 30px; }
+.scheme-btn {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(88, 181, 232, .26);
+  background: rgba(18, 24, 32, .85);
+  color: #c1d5e6;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.scheme-btn:hover { border-color: rgba(88, 181, 232, .55); color: #fff; }
+.scheme-btn[aria-pressed="true"] { background: rgba(245, 185, 75, .16); border-color: rgba(245, 185, 75, .58); color: #ffd88a; }
+.perm-group { border: 1px dashed rgba(88, 181, 232, .26); border-radius: 8px; padding: 3px 9px 3px 7px; }
+.perm-group legend { float: left; margin-right: 5px; font-size: 11px; color: #8ea8bf; line-height: 26px; }
+.perm-check-label { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; font-size: 12px; color: #d5e6f5; cursor: pointer; white-space: nowrap; }
+.proto-reset { height: 32px; min-height: 32px; font-size: 12px; border-color: rgba(88, 181, 232, .35); background: rgba(88, 181, 232, .1); color: #cbe7fb; }
+.proto-hint { color: #93b0c9; font-size: 12px; line-height: 1.4; }
+.proto-hint b { color: #d3e8fa; font-weight: 600; }
+
+/* ---------- Pilot 外壳 ---------- */
+.pilot-shell { display: grid; grid-template-columns: 210px minmax(0, 1fr); min-height: calc(100vh - 150px); }
+.sidebar {
+  background: var(--surface-glass);
+  border-right: 1px solid var(--border);
+  padding: 14px 10px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.brand { display: flex; align-items: center; gap: 9px; padding: 2px 8px 14px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--grad-primary);
+  color: #241804;
+  font-weight: 800;
+  font-size: 15px;
+  flex: none;
+}
+.brand-text strong { display: block; font-size: 14.5px; letter-spacing: .8px; line-height: 1.2; }
+.brand-text small { display: block; color: var(--text-3); font-size: 10.5px; margin-top: 2px; white-space: nowrap; }
+.nav-group-label { margin: 8px 8px 6px; color: var(--text-4); font-size: 10.5px; letter-spacing: 2px; }
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  margin-bottom: 3px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  text-align: left;
+  position: relative;
+  white-space: nowrap;
+}
+.nav-item svg { width: 17px; height: 17px; }
+.nav-item:hover { background: var(--surface-2); color: var(--text); }
+.nav-item.active { background: var(--primary-soft); border-color: rgba(245, 185, 75, .28); color: var(--primary-strong); font-weight: 600; }
+.nav-item.active::before { content: ""; position: absolute; left: -10px; top: 8px; bottom: 8px; width: 3px; border-radius: 0 3px 3px 0; background: var(--primary); }
+.side-bottom { margin-top: auto; padding: 12px 8px 2px; border-top: 1px solid var(--border); color: var(--text-3); font-size: 11.5px; line-height: 1.6; }
+.side-bottom b { display: block; color: var(--text-2); font-family: var(--font-mono); font-size: 12px; }
+
+.main-col { min-width: 0; display: flex; flex-direction: column; }
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 50px;
+  padding: 0 20px;
+  background: rgba(23, 26, 31, .75);
+  border-bottom: 1px solid var(--border);
+}
+.crumb { color: var(--text-3); font-size: 12.5px; }
+.crumb b { color: var(--text); font-weight: 600; }
+.topbar-right { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--text-2); }
+.station-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 12px;
+}
+.station-chip i { width: 7px; height: 7px; border-radius: 50%; background: var(--pass); box-shadow: 0 0 6px var(--pass); }
+.user-pill { display: inline-flex; align-items: center; gap: 7px; }
+.avatar { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--surface-3); border: 1px solid var(--border-strong); color: var(--primary-strong); font-size: 11px; font-weight: 700; }
+
+.page-body { padding: 14px 20px 28px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.page-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 18px; }
+.page-toolbar h1 { font-size: 21px; font-weight: 650; line-height: 1.25; }
+.page-toolbar .desc { color: var(--text-3); font-size: 12.5px; margin-top: 3px; }
+.fpy-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.stat-pill {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.stat-pill b { color: var(--text); font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.stat-pill.pass b { color: var(--pass); }
+.stat-pill.fail b { color: var(--fail); }
+
+/* 控制台卡片 */
+.pickers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+.pickers .field { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
+.pickers select { width: 100%; }
+
+.result-banner {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 78px;
+  margin: 10px 14px 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+.banner-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--surface-3);
+  color: var(--text-3);
+  flex: none;
+}
+.banner-icon svg { width: 24px; height: 24px; }
+.banner-text { flex: 1; min-width: 0; }
+.banner-text strong.verdict { display: block; font-size: 26px; font-weight: 750; letter-spacing: 1.5px; line-height: 1.15; }
+.banner-text strong.verdict small { margin-left: 8px; font-family: var(--font-mono); font-size: 16px; letter-spacing: 1.5px; opacity: .9; }
+.banner-text strong.mid-title { display: block; font-size: 16px; font-weight: 700; color: var(--text); }
+.banner-text .sub { display: block; margin-top: 4px; color: var(--text-2); font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.banner-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; flex: 0 1 auto; max-width: 560px; }
+.result-banner.pass { background: var(--pass-soft); border-color: rgba(63, 210, 127, .55); }
+.result-banner.pass .verdict { color: var(--pass); }
+.result-banner.pass .banner-icon { background: rgba(63, 210, 127, .2); color: var(--pass); }
+.result-banner.fail { background: var(--fail-soft); border-color: rgba(244, 100, 106, .55); }
+.result-banner.fail .verdict { color: var(--fail); }
+.result-banner.fail .banner-icon { background: rgba(244, 100, 106, .2); color: var(--fail); }
+.result-banner.blocked { background: var(--warning-soft); border-color: rgba(245, 192, 68, .52); }
+.result-banner.blocked .mid-title { color: #ffd97a; font-size: 20px; }
+.result-banner.blocked .banner-icon { background: rgba(245, 192, 68, .2); color: var(--warning); }
+.result-banner.running { background: var(--running-soft); border-color: rgba(88, 181, 232, .58); }
+.result-banner.running .mid-title { color: var(--running); font-size: 18px; }
+.result-banner.running .banner-icon { background: rgba(88, 181, 232, .22); color: var(--running); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .5; } }
+
+.scan-row { display: flex; align-items: center; gap: 8px; padding: 0 14px 10px; flex-wrap: nowrap; }
+.scan-label { color: var(--text-3); font-size: 12px; flex: none; }
+.sn-input {
+  flex: 1;
+  min-width: 120px;
+  height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--input-bg);
+  font: 600 16px var(--font-mono);
+  letter-spacing: .5px;
+  color: var(--text-2);
+}
+.scan-note { padding: 0 14px 8px; color: var(--text-3); font-size: 11.5px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+
+/* 当前项与范围工具条 */
+.focus-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin: 0 14px;
+  padding: 8px 12px;
+  border: 1px solid rgba(88, 181, 232, .26);
+  border-radius: 10px;
+  background: rgba(88, 181, 232, .06);
+}
+.focus-left { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
+.focus-main { font-size: 13px; color: var(--text-2); }
+.focus-main b { color: var(--text); font-weight: 650; }
+.focus-explain { color: var(--text-3); font-size: 11.5px; }
+.focus-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.perm-inline-note { color: var(--warning); font-size: 11.5px; }
+
+.table-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 10px 14px 6px; }
+.table-head-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.table-head h3 { font-size: 14px; font-weight: 600; }
+.table-head .sub { color: var(--text-3); font-size: 11.5px; }
+.table-head-side { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.item-total { padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-2); font-size: 11px; }
+.item-total.fail-total { color: var(--fail); border-color: rgba(244, 100, 106, .4); }
+.progress-track { height: 4px; margin: 0 14px 8px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
+.progress-track i { display: block; height: 100%; background: var(--primary); transition: width .25s; }
+.progress-track i.failed { background: var(--fail); }
+.progress-track i.partial { background: var(--running); }
+
+.var-risk-alert { margin: 0 14px 8px; }
+.table-wrap.test-table-wrap { margin: 0 14px; border: 1px solid var(--border); border-radius: 10px; overflow: auto; max-height: 430px; }
+.test-table { min-width: 780px; }
+.test-table thead th { position: sticky; top: 0; z-index: 2; background: #1b1f26; }
+.test-table td:first-child { position: relative; }
+.test-table tr.row-pass { background: rgba(63, 210, 127, .055); }
+.test-table tr.row-fail { background: rgba(244, 100, 106, .075); }
+.test-table tr.row-running { background: rgba(88, 181, 232, .15); }
+.test-table tbody tr:hover { background: rgba(255, 255, 255, .035); }
+.test-table tr.is-focus td:first-child { box-shadow: inset 3px 0 0 var(--running); }
+.test-table tr.is-focus { outline: 1px solid rgba(88, 181, 232, .38); outline-offset: -1px; }
+.test-table tr.out-of-scope { opacity: .5; }
+.test-table tr.out-of-scope:hover { opacity: .78; }
+.item-name { font-weight: 600; color: var(--text); display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.item-sub { display: block; margin-top: 3px; color: var(--text-3); font-size: 11.5px; font-weight: 400; line-height: 1.4; }
+.item-sub .node-id { font-family: var(--font-mono); color: #98a3b3; margin-right: 6px; }
+.item-sub.fail-msg { color: #ff9da2; }
+.cell-sub { display: block; margin-top: 3px; color: var(--text-3); font-size: 10.5px; line-height: 1.3; }
+.actual-val { font-family: var(--font-mono); font-size: 12.5px; white-space: normal; word-break: break-word; }
+.table-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 9px 14px 11px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+.col-check { width: 42px; text-align: center !important; }
+.col-check input { vertical-align: middle; }
+.col-ops { width: 170px; white-space: nowrap; }
+.row-ops { display: flex; gap: 6px; flex-wrap: nowrap; }
+
+/* ---------- 右侧非模态抽屉 ---------- */
+.retest-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 70;
+  width: min(410px, 94vw);
+  background: var(--surface-2);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: -18px 0 48px rgba(0, 0, 0, .55);
+  display: flex;
+  flex-direction: column;
+}
+.drawer-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 16px 18px 12px; border-bottom: 1px solid var(--border); }
+.drawer-header h2 { font-size: 17px; }
+.drawer-header p { margin-top: 3px; color: var(--text-3); font-size: 12px; }
+.drawer-body { flex: 1; overflow-y: auto; padding: 14px 18px; display: flex; flex-direction: column; gap: 14px; }
+.drawer-footer { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; background: var(--surface-2); }
+.drawer-footer .btn { width: 100%; }
+.drawer-fieldset legend { font-size: 13px; margin-bottom: 8px; color: var(--text); }
+.drawer-radio-row { display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px; background: var(--surface); cursor: pointer; }
+.drawer-radio-row:has(input:checked) { border-color: var(--primary-border); background: var(--primary-soft); }
+.drawer-radio-row input { margin-top: 2px; }
+.drawer-radio-row label { flex: 1; cursor: pointer; font-size: 13px; }
+.drawer-radio-row label small { display: block; color: var(--text-3); font-size: 11.5px; margin-top: 2px; }
+.drawer-item-list { display: flex; flex-direction: column; gap: 5px; max-height: 340px; overflow-y: auto; padding-right: 2px; }
+.drawer-item-opt { display: flex; align-items: flex-start; gap: 8px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.drawer-item-opt:has(input:checked) { border-color: var(--primary-border); background: var(--primary-soft); }
+.drawer-item-opt input { margin-top: 4px; }
+.drawer-item-opt label { flex: 1; cursor: pointer; font-size: 12.5px; min-width: 0; }
+.drawer-item-opt .opt-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.drawer-item-opt .opt-meta { color: var(--text-3); font-size: 11px; font-family: var(--font-mono); margin-top: 2px; }
+
+/* ---------- 确认弹窗内容 ---------- */
+.dlg-section { display: flex; flex-direction: column; gap: 10px; }
+.dlg-section > legend, .section-title { font-size: 13.5px; font-weight: 700; color: var(--text); margin-bottom: 8px; }
+.dlg-fieldset { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: rgba(18, 20, 24, .45); }
+.dlg-fieldset > legend { font-size: 13px; font-weight: 700; color: var(--text); padding: 0 6px; }
+.scope-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.scope-card { display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); cursor: pointer; }
+.scope-card:has(input:checked) { border-color: var(--primary); background: var(--primary-soft); box-shadow: 0 0 0 1px rgba(245, 185, 75, .2); }
+.scope-card input { margin-top: 3px; }
+.scope-card label { flex: 1; cursor: pointer; font-size: 12.5px; font-weight: 600; line-height: 1.35; }
+.scope-card label small { display: block; margin-top: 3px; color: var(--text-3); font-weight: 400; font-size: 11px; }
+.scope-card.is-disabled { opacity: .5; cursor: not-allowed; }
+.scope-card.is-disabled label { cursor: not-allowed; }
+.scope-meta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; font-size: 12.5px; color: var(--text-2); }
+.scope-quick { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips-flow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.seq-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 7px; background: var(--surface-3); border: 1px solid var(--border-strong); font-size: 12px; color: var(--text); }
+.seq-chip .seq { font-family: var(--font-mono); color: var(--text-3); font-size: 11px; }
+.seq-chip.is-pre { border-color: rgba(245, 185, 75, .55); background: var(--primary-soft); }
+.pre-tag { font-size: 10.5px; font-weight: 700; color: var(--primary-strong); background: rgba(245, 185, 75, .18); border-radius: 4px; padding: 0 5px; }
+
+.precheck-card { border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.precheck-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.precheck-head h4 { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.status-ico { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 12px; font-weight: 800; }
+.status-ico.ok { background: var(--pass-soft); color: var(--pass); }
+.status-ico.err { background: var(--fail-soft); color: var(--fail); }
+.status-ico.warn { background: var(--warning-soft); color: var(--warning); }
+.precheck-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; color: var(--text-2); }
+.dep-fieldset { border: 1px dashed var(--border-strong); border-radius: 8px; padding: 8px 10px; }
+.dep-fieldset legend { font-size: 12px; color: var(--text-2); padding: 0 5px; }
+.dep-option { display: flex; align-items: flex-start; gap: 8px; padding: 5px 2px; }
+.dep-option input { margin-top: 3px; }
+.dep-option label { cursor: pointer; font-size: 12.5px; line-height: 1.45; }
+.dep-option.is-disabled label { color: var(--text-4); cursor: not-allowed; }
+.sub-confirm { margin: 4px 0 4px 24px; padding: 7px 10px; border-radius: 7px; background: var(--warning-soft); border: 1px solid rgba(245, 192, 68, .35); }
+.sub-confirm label { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: var(--text); cursor: pointer; line-height: 1.45; }
+.sub-confirm input { margin-top: 2px; }
+.hw-check-line { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--primary-border); background: var(--primary-soft); cursor: pointer; }
+.hw-check-line input { margin-top: 2px; }
+.hw-check-line label { font-size: 12.5px; font-weight: 600; color: var(--text); cursor: pointer; line-height: 1.45; }
+.rule-box { border-radius: 8px; border: 1px solid rgba(88, 181, 232, .28); background: rgba(88, 181, 232, .07); padding: 10px 12px; font-size: 12.5px; line-height: 1.6; color: var(--text-2); }
+.rule-box h5 { font-size: 12.5px; color: #a8dcff; margin: 0 0 4px; }
+.compare-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 7px; font-family: var(--font-mono); font-size: 12px; }
+.reason-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.reason-row input[type="text"] { flex: 1; min-width: 200px; height: 36px; padding: 0 11px; font-size: 13px; }
+
+/* 记录弹窗 */
+.records-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--surface); }
+.timeline { display: flex; flex-direction: column; gap: 6px; }
+.tl-card { border: 1px solid var(--border-strong); border-radius: 9px; padding: 9px 12px; background: var(--surface); }
+.tl-card.is-root { border-left: 3px solid var(--fail); }
+.tl-card.is-pass { border-left: 3px solid var(--pass); }
+.tl-card.is-fail { border-left: 3px solid var(--fail); }
+.tl-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.tl-top strong { font-size: 13px; }
+.tl-meta { margin-top: 4px; color: var(--text-3); font-size: 11.5px; display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.tl-reason { margin-top: 4px; color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+.tl-arrow { color: var(--text-4); text-align: left; padding-left: 20px; font-size: 12px; line-height: 1; }
+.view-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-top: 4px; }
+.seg-group { display: flex; gap: 3px; padding: 3px; background: rgba(0, 0, 0, .28); border-radius: 9px; border: 1px solid var(--border); }
+.seg-btn { min-height: 30px; height: 30px; padding: 0 11px; border-radius: 6px; font-size: 12px; color: var(--text-2); font-weight: 600; }
+.seg-btn[aria-pressed="true"] { background: var(--surface-3); color: var(--primary-strong); box-shadow: inset 0 0 0 1px var(--primary-border); }
+
+/* ---------- 方案对比 / 规则 Tab ---------- */
+.doc-page { padding: 22px 24px 44px; max-width: 1380px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+.doc-head h1 { font-size: 22px; font-weight: 700; }
+.doc-head p { margin-top: 5px; color: var(--text-3); font-size: 13px; max-width: 90ch; }
+.scheme-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.scheme-card { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.scheme-card.recommended { border-color: var(--primary-border); background: linear-gradient(180deg, rgba(245, 185, 75, .05), var(--surface)); }
+.scheme-card h2 { font-size: 16px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.scheme-card ul { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--text-2); }
+.scheme-card ul li { padding-left: 14px; position: relative; }
+.scheme-card ul li::before { content: "·"; position: absolute; left: 3px; color: var(--primary); font-weight: 800; }
+.scheme-card .btn { margin-top: auto; align-self: flex-start; }
+.route-table-wrap { border-radius: 12px; overflow: auto; border: 1px solid var(--border); }
+.route-table { min-width: 860px; background: var(--surface); }
+.flow-strip { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
+.flow-step { flex: 1 1 160px; padding: 10px 12px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--border-strong); font-size: 12.5px; position: relative; }
+.flow-step b { display: block; color: var(--primary-strong); font-size: 11.5px; margin-bottom: 3px; font-family: var(--font-mono); }
+.flow-step span { color: var(--text); font-weight: 600; }
+
+/* Toast */
+.toast-container {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(420px, calc(100vw - 36px));
+  pointer-events: none;
+}
+.toast {
+  padding: 11px 15px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--running);
+  background: #1d2129;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: var(--shadow-lg);
+  animation: toast-in .18s ease-out;
+  word-break: break-word;
+}
+.toast.success { border-left-color: var(--pass); }
+.toast.error { border-left-color: var(--fail); }
+.toast.warning { border-left-color: var(--warning); }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+@media (max-width: 1240px) {
+  .banner-actions { max-width: 480px; }
+  .scheme-btn { font-size: 11.5px; padding: 0 8px; }
+}
+@media (max-width: 1080px) {
+  .pilot-shell { grid-template-columns: 64px minmax(0, 1fr); }
+  .sidebar { padding: 12px 7px; }
+  .brand { justify-content: center; padding: 2px 0 12px; }
+  .brand-text, .nav-group-label, .nav-text, .side-bottom { display: none; }
+  .nav-item { justify-content: center; padding: 8px 0; }
+  .nav-item.active::before { left: -7px; }
+  .scheme-cards { grid-template-columns: 1fr; }
+  .scope-cards { grid-template-columns: 1fr; }
+}
+@media (max-width: 820px) {
+  .pickers { grid-template-columns: 1fr; }
+  .result-banner { flex-wrap: wrap; }
+  .banner-actions { max-width: 100%; width: 100%; justify-content: flex-start; }
+  .scan-row { flex-wrap: wrap; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+</style>
+</head>
+<body>
+
+<!-- A. 原型演示控制台 -->
+<header class="proto-console" aria-label="原型演示控制台">
+  <div class="proto-console-inner">
+    <div class="proto-top">
+      <div class="proto-brand">
+        <span class="proto-flag">交互原型 · 模拟数据，不连接设备</span>
+        <span class="proto-title">Pilot 生产测试 · 局部补测（从当前项往后测 / 只测选中项）</span>
+      </div>
+      <nav class="proto-tabs" aria-label="原型顶层视图">
+        <button type="button" class="proto-tab" id="tabBtnPrototype" aria-pressed="true" aria-controls="panel-prototype">产品界面预览</button>
+        <button type="button" class="proto-tab" id="tabBtnCompare" aria-pressed="false" aria-controls="panel-compare">方案对比</button>
+        <button type="button" class="proto-tab" id="tabBtnRules" aria-pressed="false" aria-controls="panel-rules">数据与判定规则</button>
+      </nav>
+    </div>
+
+    <div id="protoControls">
+      <div class="proto-controls">
+        <div class="proto-inline">
+          <label for="scenarioSelect">演示场景</label>
+          <select id="scenarioSelect" class="proto-select">
+            <option value="fail-stop">场景 1：第 08 项失败停止，后续未测</option>
+            <option value="var-risk">场景 2：变量风险 · 点选第 09 项（缺 load_vibration）</option>
+            <option value="continue-pass">场景 3：失败后曾点“继续后续” · 仅第 05 项 FAIL</option>
+          </select>
+        </div>
+
+        <fieldset class="scheme-group">
+          <legend>入口方案</legend>
+          <button type="button" class="scheme-btn" id="schemeBtnA" data-scheme="scheme-a" aria-pressed="true">方案 A · 推荐：当前项焦点＋行内按钮</button>
+          <button type="button" class="scheme-btn" id="schemeBtnB" data-scheme="scheme-b" aria-pressed="false">方案 B：常驻勾选框批量选择</button>
+          <button type="button" class="scheme-btn" id="schemeBtnC" data-scheme="scheme-c" aria-pressed="false">方案 C：集中补测抽屉</button>
+        </fieldset>
+
+        <fieldset class="perm-group">
+          <legend>权限</legend>
+          <label class="perm-check-label" for="engineerToggle">
+            <input type="checkbox" id="engineerToggle" checked>
+            <span>工程师权限（允许只测/任意跳选）</span>
+          </label>
+        </fieldset>
+
+        <div class="proto-inline">
+          <label for="outcomeSelect">补测结果模拟</label>
+          <select id="outcomeSelect" class="proto-select">
+            <option value="pass">本次范围内全部通过</option>
+            <option value="fail-first">本次范围首项失败后停止</option>
+          </select>
+        </div>
+
+        <button type="button" class="btn btn-secondary proto-reset" id="resetScenarioBtn">重置场景</button>
+      </div>
+    </div>
+    <p class="proto-hint" id="protoHint"></p>
+  </div>
+</header>
+
+<main id="mainContent">
+<!-- B. 产品界面预览 -->
+<section id="panel-prototype" aria-labelledby="tabBtnPrototype">
+  <div class="pilot-shell">
+    <aside class="sidebar" aria-label="Pilot 侧边导航">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">P</span>
+        <div class="brand-text">
+          <strong>Pilot</strong>
+          <small>生产测试系统</small>
+        </div>
+      </div>
+      <div class="nav-group-label">生产执行</div>
+      <nav aria-label="主导航">
+        <ul>
+          <li>
+            <button type="button" class="nav-item active" aria-current="page" data-nav="生产测试" title="生产测试">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/><path d="m9 15 9-9-3-3-9 9v3h3z"/></svg>
+              <span class="nav-text">生产测试</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-nav="报告查询" title="报告查询">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
+              <span class="nav-text">报告查询</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-nav="流程编排" title="流程编排">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/><path d="M6 9v6a3 3 0 0 0 3 3h6"/></svg>
+              <span class="nav-text">流程编排</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-nav="数据看板" title="数据看板">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+              <span class="nav-text">数据看板</span>
+            </button>
+          </li>
+        </ul>
+        <div class="nav-group-label">系统</div>
+        <ul>
+          <li>
+            <button type="button" class="nav-item" data-nav="系统设置" title="系统设置">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span class="nav-text">系统设置</span>
+            </button>
+          </li>
+        </ul>
+      </nav>
+      <div class="side-bottom">工站终端<b>ST-02</b></div>
+    </aside>
+
+    <div class="main-col">
+      <div class="topbar">
+        <div class="crumb">生产执行 / <b>生产测试</b></div>
+        <div class="topbar-right">
+          <span class="station-chip"><i aria-hidden="true"></i>工站 ST-02 在线</span>
+          <span class="user-pill"><span class="avatar" aria-hidden="true">张</span><span>张工</span><span class="chip-tag blue" id="roleBadge">工程师</span></span>
+        </div>
+      </div>
+
+      <div class="page-body">
+        <div class="page-toolbar">
+          <div>
+            <h1>生产测试</h1>
+            <p class="desc">选好产品与流程，扫描 SN 后开始测试；每次测试生成一份报告。</p>
+          </div>
+          <div class="fpy-strip" aria-label="今日生产统计（一次通过率按首轮报告统计，不因补测回改）">
+            <span class="stat-pill">今日 <b>46</b></span>
+            <span class="stat-pill pass">通过 <b>43</b></span>
+            <span class="stat-pill fail">不合格 <b>3</b></span>
+            <span class="stat-pill" title="FPY 按首轮正式报告统计，补测不回改">一次通过率 <b>93.5%</b></span>
+          </div>
+        </div>
+
+        <article class="card console" aria-label="测试执行控制台">
+          <div class="pickers">
+            <div class="field">
+              <label for="productSelect">产品型号</label>
+              <select id="productSelect" data-picker="product">
+                <option value="Makera A1S" selected>Makera A1S</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="stationSelect">测试工站</label>
+              <select id="stationSelect" data-picker="station">
+                <option value="ST-02" selected>ST-02 · 整机组装二站</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="flowSelect">测试流程</label>
+              <select id="flowSelect" data-picker="flow">
+                <option value="v18" selected>A1S 整机功能终检 · v18</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="resultBanner" class="result-banner fail" aria-live="polite"></div>
+
+          <div id="scanArea">
+            <form class="scan-row" id="scanForm">
+              <span class="scan-label">扫码 SN</span>
+              <label class="visually-hidden" for="snInput">产品序列号（SN）</label>
+              <input type="text" id="snInput" class="sn-input" value="A1S-20270101-0042" disabled autocomplete="off" spellcheck="false" title="该 SN 已完成首轮测试，不可直接整机重跑">
+              <button type="submit" class="btn btn-primary btn-lg" id="fullStartBtn" disabled title="已测 SN 不可直接整机开始；局部补测请使用横幅右侧主入口">整机开始测试 <kbd>F2</kbd></button>
+              <button type="button" class="btn btn-blue btn-lg" id="retestOptionsBtn">补测 / 重测选项</button>
+            </form>
+            <div class="scan-note">
+              <span>已测 SN（A1S-20270101-0042）不可直接点“整机开始测试”；局部补测主入口位于上方结果横幅右侧。</span>
+              <span id="snChainHint" class="mono"></span>
+            </div>
+          </div>
+
+          <div class="focus-bar" id="focusToolbar"></div>
+
+          <div class="table-head">
+            <div class="table-head-left">
+              <h3 id="tableTitle">测试项明细</h3>
+              <span class="sub mono">A1S-20270101-0042 · ST-02 · 流程 A1S-FT-V18</span>
+            </div>
+            <div class="table-head-side" id="tableHeadSide"></div>
+          </div>
+          <div class="progress-track" aria-hidden="true"><i id="progressBarFill" style="width: 58.3%"></i></div>
+
+          <div class="notice warning var-risk-alert" id="varRiskAlert" hidden>
+            <span>变量风险提示：当前已自动点选第 09 项「振动补偿参数写入与校验」为当前项。点击「只测当前项」跳过第 08 项会缺少 <code>load_vibration</code>，确认弹窗的预检会演示拦截与两种处理方案（此处不自动弹窗）。</span>
+          </div>
+
+          <div class="table-wrap test-table-wrap">
+            <table class="data-table test-table" id="testItemsTable">
+              <caption class="visually-hidden">A1S 整机功能终检测试项明细，点击非按钮行可切换当前项</caption>
+              <thead id="testTableHead"></thead>
+              <tbody id="testTableBody"></tbody>
+            </table>
+          </div>
+          <div class="table-legend">
+            <span>PENDING=尚未执行（不等于合格） · SKIP 仅用于流程设置屏蔽 · 补测不会改写历史报告</span>
+            <span id="legendCounts" class="mono"></span>
+          </div>
+        </article>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- F. 方案对比 -->
+<section id="panel-compare" hidden aria-labelledby="tabBtnCompare">
+  <div class="doc-page">
+    <div class="doc-head">
+      <h1>交互入口与后端实现路线对比</h1>
+      <p>上半部分对比三种操作入口（可直接应用到当前产品界面预览）；下半部分对比三种后端/结果实现路线，说明为什么正式补测必须独立于 debug 模式。</p>
+    </div>
+
+    <div class="scheme-cards">
+      <article class="card scheme-card recommended">
+        <h2>方案 A · 当前项焦点＋行内按钮 <span class="chip-tag amber">推荐</span></h2>
+        <ul>
+          <li><b>交互：</b>点行选当前项（与滚动光标分离）＋ 行内「往后测」「只测此项」＋ 失败横幅一键继续；缺项时弹预检确认框。</li>
+          <li><b>优点：</b>少一步勾选、语义直观、表格不乱，操作工一眼看到目标项。</li>
+          <li><b>代价 / 边界：</b>批量多选不是默认形态，但可开启非默认「多选」开关临时叠加勾选列。</li>
+          <li><b>适用：</b>产线操作工日常失败恢复、单步复测或从断点继续。</li>
+        </ul>
+        <button type="button" class="btn btn-primary" data-try-scheme="scheme-a">在原型中试用方案 A</button>
+      </article>
+
+      <article class="card scheme-card">
+        <h2>方案 B · 常驻勾选框批量选择 <span class="chip-tag">批量多选</span></h2>
+        <ul>
+          <li><b>交互：</b>表格常驻 checkbox 列，上方批量条显示「已勾选 N 项」，支持只测已选 / 从最早勾选往后测。</li>
+          <li><b>优点：</b>多选自由，适合跨段挑选若干项重跑。</li>
+          <li><b>代价 / 风险：</b>勾选集与当前项容易混淆；表头全选可能误选全机；勾选列让表格更挤。</li>
+          <li><b>适用：</b>工程师排障、多模块交叉验证。</li>
+        </ul>
+        <button type="button" class="btn btn-primary" data-try-scheme="scheme-b">在原型中试用方案 B</button>
+      </article>
+
+      <article class="card scheme-card">
+        <h2>方案 C · 集中补测抽屉 <span class="chip-tag blue">零侵入</span></h2>
+        <ul>
+          <li><b>交互：</b>表格无行按钮、无勾选框，集中由右侧抽屉选择执行方式（only / from）和目标项。</li>
+          <li><b>优点：</b>对现有表格零侵入，列宽与现有界面完全一致。</li>
+          <li><b>代价 / 风险：</b>路径多一步（开抽屉 → 选模式与项 → 下一步预检）；抽屉打开时遮挡部分表格上下文。</li>
+          <li><b>适用：</b>流程复杂、测试项行数特别多或屏幕较窄的场景。</li>
+        </ul>
+        <button type="button" class="btn btn-primary" data-try-scheme="scheme-c">在原型中试用方案 C</button>
+      </article>
+    </div>
+
+    <article class="card">
+      <div class="card-header" style="padding:12px 16px;border-bottom:1px solid var(--border)">
+        <div>
+          <span class="eyebrow" style="color:var(--text-3);font-size:11px;letter-spacing:.08em">BACKEND ROUTES</span>
+          <h2 style="font-size:16px;margin-top:2px">三种后端 / 结果实现路线对比</h2>
+        </div>
+      </div>
+      <div class="table-wrap route-table-wrap" style="border:0">
+        <table class="data-table route-table">
+          <caption class="visually-hidden">局部补测三种后端实现路线对比</caption>
+          <thead>
+            <tr>
+              <th scope="col">实现路线</th>
+              <th scope="col">核心做法</th>
+              <th scope="col">优势</th>
+              <th scope="col">关键局限与风险</th>
+              <th scope="col">定位结论</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><b>路线 1：直接开放调试 <code>debug=1</code> 的 only / from</b></td>
+              <td>把现有调试模式的只测/往后测入口直接暴露给生产台。</td>
+              <td>改动最小、上线最快，复用现有执行分支。</td>
+              <td>不生成正式报告、不计复测、不上传 MES；v2 only 绕过 condition / loop 外层控制，且存在上下文变量缺失问题。</td>
+              <td><span class="chip-tag amber">仅限调试验证</span><br><small style="color:var(--text-3)">只适合保留为“调试验证”，不能替代正式补测</small></td>
+            </tr>
+            <tr>
+              <td><b>路线 2：临时设 <code>disabled=true</code> 跑普通流程</b></td>
+              <td>把未选测试项临时改成 disabled，按普通正式流程执行。</td>
+              <td>复用正式执行器与报告生成链路。</td>
+              <td>skipped / SKIP 被排除在 total 之外：只测一项且 PASS 就可能生成“整机 PASS”正式报告！条件变量与上下文缺失问题依旧存在。</td>
+              <td><span class="badge badge-fail">不推荐</span><br><small style="color:var(--text-3)">有误判整机合格的严重风险</small></td>
+            </tr>
+            <tr>
+              <td><b>路线 3：正式补测子运行＋范围计划＋链级有效结果</b></td>
+              <td>新建子运行关联 <code>root_run_id</code>，独立 <code>scope_json</code>，链上按项取最新已完成结果。</td>
+              <td>原 FAIL 报告不可变；scope 独立于 debug；原生支持 only / from / selected、变量与硬件预检、上下文策略及工位互斥。</td>
+              <td>需要新增范围计划、链聚合查询与 MES 结案上报策略，前端表格改为按 item_id/path 匹配。</td>
+              <td><span class="badge badge-pass">推荐</span><br><small style="color:var(--text-3)">本原型演示的正是这条路线</small></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+  </div>
+</section>
+
+<!-- G. 数据与判定规则 -->
+<section id="panel-rules" hidden aria-labelledby="tabBtnRules">
+  <div class="doc-page">
+    <div class="doc-head">
+      <h1>数据模型、接口与整机有效结论规则</h1>
+      <p>正式补测以“子运行链”组织：原报告不可变，整机有效结论按每个非屏蔽应测项在补测链中的最新已完成结果汇总；一次通过率 FPY 仍按首轮报告统计。</p>
+    </div>
+
+    <article class="card" style="padding:16px">
+      <h2 style="font-size:15px;margin-bottom:12px">推荐链路流程</h2>
+      <ol class="flow-strip">
+        <li class="flow-step"><b>STEP 01</b><span>选择目标</span></li>
+        <li class="flow-step"><b>STEP 02</b><span>生成范围计划 / 预检</span></li>
+        <li class="flow-step"><b>STEP 03</b><span>确认安全与上下文</span></li>
+        <li class="flow-step"><b>STEP 04</b><span>创建子运行（原快照、chain_root_run_id、scope_json）</span></li>
+        <li class="flow-step"><b>STEP 05</b><span>仅执行 scope 项并跑 cleanup / finish</span></li>
+        <li class="flow-step"><b>STEP 06</b><span>保存子报告＋计算链有效结果</span></li>
+        <li class="flow-step"><b>STEP 07</b><span>闭环后按 MES 策略上报</span></li>
+      </ol>
+    </article>
+
+    <div class="scheme-cards" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)">
+      <article class="card">
+        <div style="padding:12px 16px;border-bottom:1px solid var(--border)"><h2 style="font-size:15px">链级有效结论判定规则</h2></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption class="visually-hidden">链级有效结论伪规则表</caption>
+            <thead><tr><th scope="col">判定条件（按优先级）</th><th scope="col">链结论</th><th scope="col">界面表现</th></tr></thead>
+            <tbody>
+              <tr><td>任一非屏蔽测试项的最新已完成结果为 <code>FAIL</code></td><td><code>FAIL</code></td><td><span class="badge badge-fail">不合格 FAIL</span> 并展示失败项</td></tr>
+              <tr><td>无 FAIL，但存在非屏蔽应测项从未测 / 未闭环</td><td><code>INCOMPLETE</code></td><td><span class="chip-tag amber">尚未闭环</span> 不能判定整机合格</td></tr>
+              <tr><td>所有非屏蔽应测项的最新结果均为 <code>PASS</code></td><td><code>PASS</code></td><td><span class="badge badge-pass">合格 PASS</span> 可结案上报</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="card">
+        <div style="padding:12px 16px;border-bottom:1px solid var(--border)"><h2 style="font-size:15px">数据库字段变更简表</h2></div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <caption class="visually-hidden">数据库新增字段简表</caption>
+            <thead><tr><th scope="col">表</th><th scope="col">新增字段</th><th scope="col">说明</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">test_runs</td><td class="mono">chain_root_run_id<br>run_kind · chain_seq · scope_json</td><td>run_kind 取 FULL / PARTIAL；chain_seq 首轮 root=1、补测递增；scope_json 记录模式与项清单</td></tr>
+              <tr><td class="mono">reports</td><td class="mono">report_kind<br>chain_root_run_id · scope_json</td><td>报告区分首轮 FULL 与子运行 PARTIAL，并关联同一根运行</td></tr>
+              <tr><td class="mono">test_items</td><td class="mono">context_json（可选）</td><td>记录该项完成时关键上下文快照；也可在运行级存上下文快照</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+
+    <article class="card">
+      <div style="padding:12px 16px;border-bottom:1px solid var(--border)"><h2 style="font-size:15px">核心 API 契约与前端适配点</h2></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <caption class="visually-hidden">局部补测 API 接口简表</caption>
+          <thead><tr><th scope="col">方法与路径</th><th scope="col">职责</th><th scope="col">关键校验 / 返回</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">POST /api/test-runs/{run_id}/partial-plan</td><td>预检与范围计划生成</td><td>解析 only / from / selected 范围，检测跨项变量依赖（如 load_vibration）与前置状态，返回计划与短时有效的 plan_token</td></tr>
+            <tr><td class="mono">POST /api/test-runs/{run_id}/partial</td><td>创建并执行正式补测子运行</td><td>服务端校验权限、plan_token、工位互斥锁与硬件安全预检；写入 chain_root_run_id 与 scope_json</td></tr>
+            <tr><td class="mono">GET /api/test-runs/{root_run_id}/chain</td><td>查询链时间线与整机有效结果</td><td>返回 root 与各 partial 子运行摘要，以及按项聚合的最新有效结果与 INCOMPLETE / PASS / FAIL 结论</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div style="padding:0 16px 14px">
+        <div class="notice warning">
+          <span><b>前端现有实现注意：</b>ProductionPage.vue 中 <code>tableItems</code> 目前按 <code>name</code> 匹配执行记录（约 ProductionPage.vue:230），重名或改名会导致错配，需改为按 <code>item_id</code> / <code>path</code> 匹配；操作员点选的当前项目标（<code>focusId</code>）必须独立于自动滚动光标 <code>cursorIndex</code>，不能依赖滚动位置推断目标。</span>
+        </div>
+      </div>
+    </article>
+  </div>
+</section>
+</main>
+
+<!-- C. 右侧“补测面板”抽屉（非模态 fixed aside） -->
+<aside id="retestDrawer" class="retest-drawer" aria-labelledby="drawerTitle" hidden>
+  <div class="drawer-header">
+    <div>
+      <h2 id="drawerTitle">补测面板</h2>
+      <p>非模态抽屉：关闭后仍可点选表格 · 与行内选择共用预检确认</p>
+    </div>
+    <button type="button" class="icon-close" id="closeDrawerBtn">×<span class="visually-hidden">关闭补测面板</span></button>
+  </div>
+  <div class="drawer-body">
+    <fieldset class="drawer-fieldset">
+      <legend>选择执行方式</legend>
+      <div class="drawer-radio-row">
+        <input type="radio" name="drawerMode" id="drawerModeOnly" value="only">
+        <label for="drawerModeOnly">只测选中项
+          <small>仅执行选定的一项（需工程师权限）</small>
+        </label>
+      </div>
+      <div class="drawer-radio-row">
+        <input type="radio" name="drawerMode" id="drawerModeFrom" value="from">
+        <label for="drawerModeFrom">从选中项往后测
+          <small>从选中项执行到流程末尾（操作员可用）</small>
+        </label>
+      </div>
+    </fieldset>
+
+    <fieldset class="drawer-fieldset">
+      <legend>选择目标测试项</legend>
+      <div class="drawer-item-list" id="drawerItemList"></div>
+    </fieldset>
+  </div>
+  <div class="drawer-footer">
+    <span style="font-size:11.5px;color:var(--text-3)" id="drawerFootHint"></span>
+    <button type="button" class="btn btn-primary" id="drawerNextBtn">下一步：预检确认</button>
+  </div>
+</aside>
+
+<!-- D. 局部补测预检确认 Modal -->
+<dialog id="confirmDialog" aria-labelledby="confirmDialogTitle">
+  <div class="dlg-header">
+    <div>
+      <h2 id="confirmDialogTitle">确认局部补测</h2>
+      <p>正式补测 · 新建子运行并关联原报告（非 debug 运行） · SN A1S-20270101-0042</p>
+    </div>
+    <button type="button" class="icon-close" data-close-dialog="confirmDialog">×<span class="visually-hidden">关闭确认局部补测对话框</span></button>
+  </div>
+
+  <div class="dlg-body">
+    <fieldset class="dlg-fieldset">
+      <legend>补测范围</legend>
+      <div class="scope-cards">
+        <div class="scope-card" id="scopeCardOnly">
+          <input type="radio" name="scopeMode" id="scopeModeOnly" value="only">
+          <label for="scopeModeOnly">只测选中项 <span id="scopeOnlyCount" class="mono"></span>
+            <small id="scopeOnlySub">仅执行基准项本身</small>
+          </label>
+        </div>
+        <div class="scope-card" id="scopeCardFrom">
+          <input type="radio" name="scopeMode" id="scopeModeFrom" value="from">
+          <label for="scopeModeFrom">从选中项往后测 <span id="scopeFromCount" class="mono"></span>
+            <small id="scopeFromSub">执行到流程末尾</small>
+          </label>
+        </div>
+        <div class="scope-card" id="scopeCardSelected">
+          <input type="radio" name="scopeMode" id="scopeModeSelected" value="selected">
+          <label for="scopeModeSelected">自定义范围 <span id="scopeSelectedCount" class="mono"></span>
+            <small>按下方动作或组合勾选生成</small>
+          </label>
+        </div>
+      </div>
+
+      <div class="scope-meta">
+        <span id="confirmTargetInfo"></span>
+        <div class="scope-quick">
+          <button type="button" class="btn btn-secondary btn-sm" id="scopeQuickFail" title="将当前所有有效结果为 FAIL 的项设为自定义范围">只测失败项</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="scopeQuickDep" title="把第 08 项加入自定义范围（前置补齐）">加入前置项（第08项）</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="scopeQuickTail" title="把第 12 项安全恢复加入自定义范围">只勾收尾项组合</button>
+        </div>
+      </div>
+
+      <div style="margin-top:8px;font-size:12px;color:var(--text-3)">执行项顺序（按原流程序号；自动补齐项标 <span class="chip-tag amber" style="font-size:10px;padding:0 5px">前置</span> 标签）：</div>
+      <div class="chips-flow" id="scopeChips"></div>
+    </fieldset>
+
+    <div class="notice warning" id="fromOptNotice" hidden>
+      <div style="flex:1">
+        <div id="fromOptText"></div>
+        <div style="margin-top:7px">
+          <button type="button" class="btn btn-secondary btn-sm" id="optOnlyNonPassBtn">只测范围内的未通过/未测项</button>
+        </div>
+      </div>
+    </div>
+
+    <section class="dlg-section" aria-label="执行前预检">
+      <div class="section-title">执行前预检（正式补测 · 模拟实时检查）</div>
+
+      <!-- 1. 变量与上下文 -->
+      <div class="precheck-card">
+        <div class="precheck-head">
+          <h4><span class="status-ico ok" id="varStatusIco" aria-hidden="true">✓</span>1. 变量与上下文检查</h4>
+          <span class="chip-tag" id="varStatusChip">通过</span>
+        </div>
+        <div class="precheck-body">
+          <div id="varOkLine">本次范围不涉及缺失的跨项变量依赖。</div>
+
+          <div id="depMissingSection" hidden>
+            <div class="notice danger" id="varErrorNotice">
+              <span>缺少前序变量 <code>load_vibration</code>（由第 08 项产出）。直接开始会因上下文未初始化或取到默认值而出错。</span>
+            </div>
+            <div class="notice ok" id="varIncludeResolvedNotice" hidden>
+              <span>已把第 08 项加入本次范围（前置补齐后按原顺序先测），变量 <code>load_vibration</code> 将由本次实测产出，缺变量阻断已消除。</span>
+            </div>
+            <fieldset class="dep-fieldset">
+              <legend>选择缺变量处理方案</legend>
+              <div class="dep-option">
+                <input type="radio" name="depResolution" id="depResInclude" value="include">
+                <label for="depResInclude"><b>（推荐）把第 08 项加入本次范围（前置补齐后按原顺序先测）</b></label>
+              </div>
+              <div class="dep-option" id="depInheritOption">
+                <input type="radio" name="depResolution" id="depResInherit" value="inherit">
+                <label for="depResInherit">继承原轮次第 08 项的测量值 <code>load_vibration = 1.46 mm/s</code>
+                  <small style="display:block;color:var(--text-3)" id="inheritPermHint">原轮次第 08 项虽然断言 FAIL，但已 save_as 产出 load_vibration；此操作需工程师权限。</small>
+                </label>
+              </div>
+            </fieldset>
+            <div class="sub-confirm" id="inheritConfirmRow" hidden>
+              <label for="inheritConfirm">
+                <input type="checkbox" id="inheritConfirm">
+                <span>我了解该值来自上一次失败运行（14:32:10），确认本次补偿计算适用</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. 设备与前置状态 -->
+      <div class="precheck-card">
+        <div class="precheck-head">
+          <h4><span class="status-ico ok" id="hwStatusIco" aria-hidden="true">✓</span>2. 设备与前置状态检查</h4>
+          <span class="chip-tag green">设备预检通过</span>
+        </div>
+        <div class="precheck-body">
+          <div class="notice ok">设备在线 · 无 Alarm · 三轴已回零 · 当前 ATC 屏蔽参数 operating_mode=0（实时读取正常）</div>
+          <div class="notice info" id="atcPassNotice" hidden>
+            <span>第05项原轮次已 PASS，实时状态确认 ATC 仍处于屏蔽态</span>
+          </div>
+          <div class="notice warning" id="atcWarnNotice" hidden>
+            <div style="flex:1">
+              <span id="atcWarnText"></span>
+              <div style="margin-top:6px">
+                <button type="button" class="btn btn-secondary btn-sm" id="addItem5Btn">把第05项加入范围</button>
+              </div>
+            </div>
+          </div>
+          <div class="hw-check-line">
+            <input type="checkbox" id="hwConfirm">
+            <label for="hwConfirm">我已确认工装夹持、刀具/主轴周边安全，允许直接执行上述补测范围</label>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. 收尾与结果记录 -->
+      <div class="precheck-card">
+        <div class="precheck-head">
+          <h4><span class="status-ico ok" aria-hidden="true">i</span>3. 收尾与结果记录</h4>
+          <span class="chip-tag blue">原报告不可变</span>
+        </div>
+        <div class="precheck-body">
+          <div class="notice warning" id="finishRestoreNotice" hidden>
+            <div style="flex:1">
+              <span>第12项含安全参数恢复；系统仍会执行流程 finish_actions，但测试项内的专用恢复不会自动执行。</span>
+              <div style="margin-top:6px">
+                <button type="button" class="btn btn-secondary btn-sm" id="addItem12Btn">把第12项加入范围</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="rule-box">
+            <h5>结果如何记录（固定规则，无需选择）</h5>
+            <div>新建一条补测子运行（关联原运行根 ID），原 FAIL 报告不可变保留；整台“有效结论”按每个测试项在补测链中的最新已完成结果汇总。只测一项通过但其它应测项从未执行时，整机状态为“尚未闭环”，不会误报 PASS。</div>
+            <div class="compare-line" id="expectedCompare"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="dlg-section">
+      <label for="reasonInput" style="font-size:13px;font-weight:600">补测备注（写入审计记录）</label>
+      <div class="reason-row">
+        <input type="text" id="reasonInput" maxlength="120" autocomplete="off">
+        <button type="button" class="btn btn-secondary btn-sm" data-reason="振动复测">振动复测</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-reason="紧固后复测">紧固后复测</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-reason="参数调整后复测">参数调整后复测</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="dlg-footer">
+    <span class="foot-note err" id="startBlockNote"></span>
+    <button type="button" class="btn btn-secondary" data-close-dialog="confirmDialog">取消</button>
+    <button type="button" class="btn btn-primary btn-lg" id="startPartialBtn">开始局部补测</button>
+  </div>
+</dialog>
+
+<!-- E. 补测记录与报告 Modal -->
+<dialog id="recordsDialog" aria-labelledby="recordsDialogTitle">
+  <div class="dlg-header">
+    <div>
+      <h2 id="recordsDialogTitle">补测链记录与测试报告</h2>
+      <p>SN A1S-20270101-0042 · 原报告不可变 · 补测子运行关联同一 chain_root_run_id</p>
+    </div>
+    <button type="button" class="icon-close" data-close-dialog="recordsDialog">×<span class="visually-hidden">关闭补测链记录对话框</span></button>
+  </div>
+
+  <div class="dlg-body">
+    <section class="dlg-section" aria-label="补测链时间线">
+      <div class="section-title">补测链时间线</div>
+      <div class="timeline" id="chainTimeline"></div>
+    </section>
+
+    <div class="view-bar">
+      <div class="seg-group" role="group" aria-label="记录视图切换">
+        <button type="button" class="seg-btn" id="viewEffectiveBtn" aria-pressed="true">整机有效结果（按项取最新）</button>
+        <button type="button" class="seg-btn" id="viewRawBtn" aria-pressed="false">单次运行原始记录</button>
+      </div>
+      <div class="proto-inline" id="rawRunPickerWrap" hidden>
+        <label for="rawRunSelect" style="color:var(--text-2);font-size:12px">选择单次运行</label>
+        <select id="rawRunSelect" class="proto-select" style="min-width:270px"></select>
+      </div>
+    </div>
+
+    <section id="effectiveRecordSection" class="dlg-section" aria-label="整机有效结果表">
+      <div class="records-summary" id="chainSummaryBar"></div>
+      <p style="font-size:12px;color:var(--text-3)">只读聚合视图，不覆盖原报告：每个测试项取补测链中最新一次已完成结果；从未执行的应测项显示 PENDING 并判为“尚未闭环”。</p>
+      <div class="table-wrap" style="border:1px solid var(--border);border-radius:10px">
+        <table class="data-table">
+          <caption class="visually-hidden">整机有效结果聚合表</caption>
+          <thead>
+            <tr>
+              <th scope="col">#</th>
+              <th scope="col">测试项</th>
+              <th scope="col">有效结果</th>
+              <th scope="col">实测值</th>
+              <th scope="col">说明</th>
+              <th scope="col">来源</th>
+            </tr>
+          </thead>
+          <tbody id="effectiveTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="rawRecordSection" class="dlg-section" hidden aria-label="单次运行原始记录表">
+      <p style="font-size:12px;color:var(--text-3)" id="rawSnapshotNote"></p>
+      <div class="table-wrap" style="border:1px solid var(--border);border-radius:10px">
+        <table class="data-table">
+          <caption class="visually-hidden">单次运行原始结果快照表</caption>
+          <thead>
+            <tr>
+              <th scope="col">#</th>
+              <th scope="col">测试项</th>
+              <th scope="col">本次结果</th>
+              <th scope="col">实测值</th>
+              <th scope="col">耗时</th>
+              <th scope="col">本次说明</th>
+            </tr>
+          </thead>
+          <tbody id="rawTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="rule-box">
+      <h5>MES 策略建议</h5>
+      <div>补测中间过程不逐条上传整机 PASS；链闭环或人工结案后，按 MES 规则上传最终合并结论并携带原报告号 / supersedes 关联。一次通过率 FPY 仍按首轮报告统计，不因补测回改（因此页面右上角始终保持一次通过率 93.5%）。</div>
+    </div>
+  </div>
+
+  <div class="dlg-footer">
+    <span class="foot-note">首轮报告 RPT-20270101-ST02-001 为不可变快照；所有补测备注仅作为审计文本展示。</span>
+    <button type="button" class="btn btn-secondary" data-close-dialog="recordsDialog">关闭</button>
+  </div>
+</dialog>
+
+<div class="toast-container" id="toastContainer" role="status" aria-label="系统通知"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const SN = 'A1S-20270101-0042';
+
+  const ITEMS = [
+    { id: 'power_self_check', num: 1, name: '上电自检与急停回路检查', expected: 'DC 24V ± 0.5V', passActual: '24.12 V', passDurationMs: 1820, passMessage: '母线电压正常，急停回路闭合' },
+    { id: 'firmware_param_check', num: 2, name: '固件版本与参数区校验', expected: '固件 ≥ v1.2.0', passActual: 'v1.2.4 · 一致', passDurationMs: 960, passMessage: '固件版本与参数区 CRC 校验一致' },
+    { id: 'axis_home_limit', num: 3, name: '三轴回零与限位开关检查', expected: '原点偏差 ≤ 0.05 mm', passActual: '0.02 mm', passDurationMs: 6420, passMessage: 'X/Y/Z 回零与硬限位动作正常' },
+    { id: 'spindle_no_load_rpm', num: 4, name: '主轴空载转速与电流检测', expected: '12000 ± 300 rpm', passActual: '12012 rpm / 1.8 A', passDurationMs: 8230, passMessage: '空载转速与电流稳定' },
+    { id: 'atc_shield_confirm', num: 5, name: 'ATC 屏蔽确认', expected: 'operating_mode = 0', passActual: 'operating_mode = 0', passDurationMs: 1240, passMessage: 'ATC 已处于屏蔽态' },
+    { id: 'gantry_square_check', num: 6, name: '龙门垂直度与运动干涉检查', expected: '偏差 ≤ 0.05 mm', passActual: '0.03 mm', passDurationMs: 5140, passMessage: '龙门垂直度与全行程无干涉' },
+    { id: 'spindle_idle_vib', num: 7, name: '主轴空载振动基线测试', expected: '≤ 0.60 mm/s', passActual: '0.42 mm/s', passDurationMs: 12600, passMessage: '空载振动基线正常' },
+    { id: 'spindle_vibration', num: 8, name: '主轴负载振动检测', expected: '≤ 0.80 mm/s', passActual: '0.58 mm/s', passDurationMs: 9840, passMessage: '负载振动在合格范围内', produces: 'load_vibration' },
+    { id: 'param_write_verify', num: 9, name: '振动补偿参数写入与校验', expected: '写入回读一致', passActual: '系数 0.84 · 一致', passDurationMs: 2160, passMessage: '补偿参数写入与回读校验一致', requires: ['load_vibration'] },
+    { id: 'atc_tool_change', num: 10, name: '自动换刀（ATC）验证', expected: '连续换刀 3 次到位', passActual: '3/3 次成功', passDurationMs: 15300, passMessage: '自动换刀 3 次全部到位，无卡滞' },
+    { id: 'cutting_trace_verify', num: 11, name: '试切轮廓精度抽检', expected: '误差 ≤ 0.03 mm', passActual: '0.018 mm', passDurationMs: 22400, passMessage: '试切轮廓尺寸误差在公差内' },
+    { id: 'safe_restore', num: 12, name: '安全参数恢复与收尾', expected: 'operating_mode = 1', passActual: 'operating_mode = 1', passDurationMs: 2480, passMessage: 'ATC 参数恢复与安全态收尾完成' }
+  ];
+
+  const ITEM_BY_ID = Object.fromEntries(ITEMS.map((item) => [item.id, item]));
+  const ID8 = ITEMS[7].id;
+  const ID9 = ITEMS[8].id;
+  const ID5 = ITEMS[4].id;
+  const ID10 = ITEMS[9].id;
+  const ID12 = ITEMS[11].id;
+
+  const ROOT_META = {
+    id: 'run-root-20270101-001',
+    reportNo: 'RPT-20270101-ST02-001',
+    chainSeq: 1,
+    partialNo: 0,
+    startedAt: '2027-01-01 14:31:42',
+    finishedAt: '2027-01-01 14:32:10'
+  };
+
+  const MODE_LABELS = {
+    only: '只测选中项（only）',
+    from: '从选中项往后测（from）',
+    selected: '自定义范围（selected）'
+  };
+
+  const ICONS = {
+    pass: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>',
+    fail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5h.01"/></svg>',
+    running: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>',
+    warning: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 3 2.5 20h19L12 3z"/><path d="M12 10v4M12 17h.01"/></svg>'
+  };
+
+  const SCHEME_HINTS = {
+    'scheme-a': '怎么试：① 点击任意测试行（非按钮区）切换「当前项」，或直接点行内「往后测 / 只测此项」；② 在弹窗中体验缺变量预检、安全勾选与只测失败项优化。场景 2 专门演示跳过第 08 项缺 load_vibration 的拦截。',
+    'scheme-b': '怎么试：① 勾选表格左侧复选框（勾选集与当前项相互独立；也可勾选表头全选观察 indeterminate 半选态）；② 在工具条点「只测已选项 (N)」或「从最早勾选项往后测」。切到场景 3 可演示只补测第 05 项失败项。',
+    'scheme-c': '怎么试：① 点横幅右侧「补测 / 选择范围」、工具条「打开补测面板」或扫码行「补测 / 重测选项」打开右侧抽屉；② 在抽屉中选执行方式与目标项，点「下一步：预检确认」进入同一个确认弹窗。'
+  };
+
+  const state = {
+    tab: 'prototype',
+    scenario: 'fail-stop',
+    scheme: 'scheme-a',
+    engineer: true,
+    outcome: 'pass',
+    focusId: ID8,
+    selectedIds: [],
+    aMultiSelect: false,
+    rootItemResults: {},
+    partialRuns: [],
+    running: null,
+    drawerOpen: false,
+    drawerMode: 'only',
+    drawerTargetId: ID8,
+    confirm: {
+      mode: 'only',
+      targetId: ID8,
+      selectedIds: [],
+      depResolution: 'include',
+      inheritConfirmed: false,
+      hwConfirm: false,
+      reason: ''
+    },
+    records: {
+      view: 'effective',
+      rawRunId: 'root'
+    }
+  };
+
+  let simTimers = [];
+
+  function scheduleSim(fn, ms) {
+    const handle = setTimeout(() => {
+      simTimers = simTimers.filter((h) => h !== handle);
+      fn();
+    }, ms);
+    simTimers.push(handle);
+    return handle;
+  }
+
+  function clearSimTimers() {
+    simTimers.forEach((h) => clearTimeout(h));
+    simTimers = [];
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function nowDateTime() {
+    return '2027-01-01 ' + new Date().toTimeString().slice(0, 8);
+  }
+
+  function formatSeconds(ms) {
+    return (ms / 1000).toFixed(1) + ' s';
+  }
+
+  function uniqueSortedIds(ids) {
+    const set = new Set(ids);
+    return ITEMS.filter((i) => set.has(i.id)).map((i) => i.id);
+  }
+
+  function rangeIdsFrom(targetId) {
+    const target = ITEM_BY_ID[targetId];
+    if (!target) return [];
+    return ITEMS.filter((i) => i.num >= target.num).map((i) => i.id);
+  }
+
+  function makeStatusBadge(status, label) {
+    const map = {
+      PASS: ['badge badge-pass', 'PASS'],
+      FAIL: ['badge badge-fail', 'FAIL'],
+      RUNNING: ['badge badge-running', 'RUNNING'],
+      PENDING: ['badge badge-pending', 'PENDING']
+    };
+    const pair = map[status] || map.PENDING;
+    return el('span', pair[0], label || pair[1]);
+  }
+
+  function toast(message, type) {
+    const container = $('toastContainer');
+    const item = el('div', 'toast' + (type ? ' ' + type : ''), message);
+    container.appendChild(item);
+    while (container.children.length > 4) container.removeChild(container.firstElementChild);
+    setTimeout(() => {
+      if (item.parentNode) item.parentNode.removeChild(item);
+    }, 3000);
+  }
+
+  /* ---------- 补测链有效结果计算 ---------- */
+  function getEffectiveResults() {
+    const out = {};
+    for (const item of ITEMS) {
+      const rootRes = state.rootItemResults[item.id];
+      out[item.id] = Object.assign({}, rootRes, {
+        sourceSeq: 1,
+        sourcePartialNo: 0,
+        sourceLabel: '首轮报告'
+      });
+    }
+    for (const run of state.partialRuns) {
+      for (const id of Object.keys(run.itemResults)) {
+        out[id] = Object.assign({}, run.itemResults[id], {
+          sourceSeq: run.chainSeq,
+          sourcePartialNo: run.partialNo,
+          sourceLabel: '补测 #' + run.partialNo
+        });
+      }
+    }
+    return out;
+  }
+
+  function getChainStats(eff) {
+    let pass = 0;
+    let fail = 0;
+    let pending = 0;
+    const failItems = [];
+    const pendingItems = [];
+    for (const item of ITEMS) {
+      const st = eff[item.id].status;
+      if (st === 'PASS') pass++;
+      else if (st === 'FAIL') { fail++; failItems.push(item); }
+      else { pending++; pendingItems.push(item); }
+    }
+    return {
+      pass, fail, pending, failItems, pendingItems,
+      verdict: fail > 0 ? 'FAIL' : (pending > 0 ? 'INCOMPLETE' : 'PASS')
+    };
+  }
+
+  function rootOverallStatus() {
+    return ITEMS.some((i) => state.rootItemResults[i.id].status === 'FAIL') ? 'FAIL' : 'PASS';
+  }
+
+  /* ---------- 范围计划与预检计算 ---------- */
+  function baseRequestedIds() {
+    const c = state.confirm;
+    if (c.mode === 'only') return [c.targetId];
+    if (c.mode === 'from') return rangeIdsFrom(c.targetId);
+    return uniqueSortedIds(c.selectedIds);
+  }
+
+  function defaultCustomIds(targetId) {
+    const eff = getEffectiveResults();
+    const nonPass = rangeIdsFrom(targetId).filter((id) => eff[id].status !== 'PASS');
+    return nonPass.length ? nonPass : [targetId];
+  }
+
+  function computePlan() {
+    const baseIds = baseRequestedIds();
+    const depMissing = baseIds.includes(ID9) && !baseIds.includes(ID8);
+    let effectiveIds = baseIds.slice();
+    if (depMissing && state.confirm.depResolution === 'include') {
+      effectiveIds = uniqueSortedIds(baseIds.concat([ID8]));
+    }
+    const addedIds = effectiveIds.filter((id) => !baseIds.includes(id));
+    const varResolved =
+      !depMissing ||
+      state.confirm.depResolution === 'include' ||
+      (state.confirm.depResolution === 'inherit' && state.engineer && state.confirm.inheritConfirmed);
+    return { baseIds, effectiveIds, addedIds, depMissing, varResolved };
+  }
+
+  function resetConfirmChecks(resetHw) {
+    state.confirm.inheritConfirmed = false;
+    $('inheritConfirm').checked = false;
+    if (resetHw) {
+      state.confirm.hwConfirm = false;
+      $('hwConfirm').checked = false;
+    }
+  }
+
+  /* ---------- 结果横幅 ---------- */
+  function renderBanner() {
+    const banner = $('resultBanner');
+    banner.replaceChildren();
+    const iconWrap = el('span', 'banner-icon');
+    iconWrap.setAttribute('aria-hidden', 'true');
+    const textWrap = el('div', 'banner-text');
+    const actions = el('div', 'banner-actions');
+
+    const addRecordsButtons = () => {
+      const recBtn = el('button', 'btn btn-secondary btn-sm', '补测记录 (' + state.partialRuns.length + ')');
+      recBtn.type = 'button';
+      recBtn.addEventListener('click', () => openRecordsDialog('effective'));
+      const reportBtn = el('button', 'btn btn-secondary btn-sm', '查看报告');
+      reportBtn.type = 'button';
+      reportBtn.addEventListener('click', () => openRecordsDialog('raw', 'root'));
+      actions.appendChild(recBtn);
+      actions.appendChild(reportBtn);
+    };
+
+    const addNextUnitButton = () => {
+      const nextBtn = el('button', 'btn btn-ghost btn-sm', '下一台（原型提示）');
+      nextBtn.type = 'button';
+      nextBtn.addEventListener('click', handleNextUnit);
+      actions.appendChild(nextBtn);
+    };
+
+    if (state.running) {
+      const run = state.running;
+      banner.className = 'result-banner running';
+      iconWrap.innerHTML = ICONS.running;
+      const idx = Math.max(0, run.scopeIds.indexOf(run.currentItemId));
+      const currentItem = run.currentItemId ? ITEM_BY_ID[run.currentItemId] : null;
+      const title = el('strong', 'mid-title');
+      title.appendChild(document.createTextNode('局部补测中 '));
+      title.appendChild(el('small', '', '第 ' + (currentItem ? idx + 1 : Math.min(idx + 1, run.scopeIds.length)) + '/' + run.scopeIds.length + ' 项' + (currentItem ? '：' + currentItem.name : '')));
+      const sub = el('span', 'sub', '正式补测子运行 chain_seq=' + run.chainSeq + '（' + MODE_LABELS[run.mode] + '，共 ' + run.scopeIds.length + ' 项） · 范围外项目保留原有效结果');
+      textWrap.appendChild(title);
+      textWrap.appendChild(sub);
+
+      const stopBtn = el('button', 'btn btn-danger btn-lg', '停止补测');
+      stopBtn.type = 'button';
+      stopBtn.addEventListener('click', stopPartial);
+      actions.appendChild(stopBtn);
+    } else {
+      const eff = getEffectiveResults();
+      const stats = getChainStats(eff);
+
+      if (stats.verdict === 'PASS') {
+        banner.className = 'result-banner pass';
+        iconWrap.innerHTML = ICONS.pass;
+        const v = el('strong', 'verdict');
+        v.appendChild(document.createTextNode('合格 '));
+        v.appendChild(el('small', '', 'PASS'));
+        textWrap.appendChild(v);
+        textWrap.appendChild(el('span', 'sub', '经局部补测闭环 · 原 FAIL 报告保留 · 有效结论已更新'));
+        addRecordsButtons();
+        addNextUnitButton();
+      } else if (stats.verdict === 'INCOMPLETE' && state.partialRuns.length > 0) {
+        banner.className = 'result-banner blocked';
+        iconWrap.innerHTML = ICONS.warning;
+        textWrap.appendChild(el('strong', 'mid-title', '本次补测通过 · 整机尚未闭环'));
+        textWrap.appendChild(el('span', 'sub', '仍有 ' + stats.pending + ' 项从未执行，不能判定整机合格'));
+        const firstUn = stats.pendingItems[0];
+        const contBtn = el('button', 'btn btn-primary', '从未测首项继续（第 ' + pad2(firstUn.num) + ' 项 · ' + stats.pending + ' 项）');
+        contBtn.type = 'button';
+        contBtn.addEventListener('click', () => openConfirm({ mode: 'from', targetId: firstUn.id }));
+        actions.appendChild(contBtn);
+        addRecordsButtons();
+        addNextUnitButton();
+      } else {
+        banner.className = 'result-banner fail';
+        iconWrap.innerHTML = ICONS.fail;
+        const firstFail = stats.failItems[0];
+        const v = el('strong', 'verdict');
+        if (state.partialRuns.length === 0) {
+          v.appendChild(document.createTextNode('不合格 '));
+          v.appendChild(el('small', '', 'FAIL'));
+          textWrap.appendChild(v);
+          textWrap.appendChild(el('span', 'sub', SN + ' · ' + firstFail.name + '：' + eff[firstFail.id].message));
+        } else {
+          v.appendChild(document.createTextNode('补测未通过 '));
+          v.appendChild(el('small', '', 'FAIL'));
+          textWrap.appendChild(v);
+          textWrap.appendChild(el('span', 'sub', '不合格 FAIL · ' + firstFail.name + '：' + eff[firstFail.id].message + '（当前实测 ' + eff[firstFail.id].actual + '） · 链上仍有 ' + stats.fail + ' 项 FAIL'));
+        }
+
+        if (state.scheme !== 'scheme-c') {
+          const focusItem = ITEM_BY_ID[state.focusId] || ITEMS[0];
+          const n = ITEMS.length - focusItem.num + 1;
+          const fromBtn = el('button', 'btn btn-primary', '从当前项继续（第 ' + pad2(focusItem.num) + ' 项起 · ' + n + ' 项）');
+          fromBtn.type = 'button';
+          fromBtn.addEventListener('click', () => openConfirm({ mode: 'from', targetId: state.focusId }));
+          actions.appendChild(fromBtn);
+        } else {
+          const openC = el('button', 'btn btn-primary', '补测 / 选择范围');
+          openC.type = 'button';
+          openC.addEventListener('click', openDrawer);
+          actions.appendChild(openC);
+        }
+        addRecordsButtons();
+        addNextUnitButton();
+      }
+    }
+
+    banner.appendChild(iconWrap);
+    banner.appendChild(textWrap);
+    banner.appendChild(actions);
+  }
+
+  /* ---------- 当前项与范围工具条 ---------- */
+  function renderFocusToolbar() {
+    const bar = $('focusToolbar');
+    bar.replaceChildren();
+    const left = el('div', 'focus-left');
+    const focusItem = ITEM_BY_ID[state.focusId] || ITEMS[0];
+    const main = el('span', 'focus-main');
+    main.appendChild(document.createTextNode('当前项：'));
+    main.appendChild(el('b', '', '第 ' + pad2(focusItem.num) + ' 项「' + focusItem.name + '」'));
+    left.appendChild(main);
+    left.appendChild(el('span', 'chip-tag blue', '点击任意行切换'));
+    left.appendChild(el('span', 'focus-explain', '当前项是操作员点选的目标，不随自动滚动改变'));
+
+    const right = el('div', 'focus-actions');
+    const isRunning = !!state.running;
+
+    if (state.scheme === 'scheme-a') {
+      const multiWrap = el('label', 'perm-check-label');
+      multiWrap.htmlFor = 'aMultiToggle';
+      multiWrap.style.color = 'var(--text-2)';
+      const multiCb = document.createElement('input');
+      multiCb.type = 'checkbox';
+      multiCb.id = 'aMultiToggle';
+      multiCb.checked = state.aMultiSelect;
+      multiCb.disabled = isRunning;
+      multiCb.addEventListener('change', () => {
+        state.aMultiSelect = multiCb.checked;
+        if (!state.aMultiSelect) state.selectedIds = [];
+        renderTableHead();
+        renderTableBody();
+        renderFocusToolbar();
+      });
+      multiWrap.appendChild(multiCb);
+      multiWrap.appendChild(el('span', '', '显示多选'));
+      right.appendChild(multiWrap);
+
+      const onlyBtn = el('button', 'btn btn-secondary', '只测当前项');
+      onlyBtn.type = 'button';
+      onlyBtn.disabled = !state.engineer || isRunning;
+      onlyBtn.title = !state.engineer ? '需工程师权限' : (isRunning ? '局部补测运行中' : '仅重测第 ' + pad2(focusItem.num) + ' 项');
+      onlyBtn.addEventListener('click', () => openConfirm({ mode: 'only', targetId: state.focusId }));
+      right.appendChild(onlyBtn);
+
+      const fromBtn = el('button', 'btn btn-secondary', '从当前项往后测');
+      fromBtn.type = 'button';
+      fromBtn.disabled = isRunning;
+      fromBtn.title = isRunning ? '局部补测运行中' : '从第 ' + pad2(focusItem.num) + ' 项往后测到流程末尾';
+      fromBtn.addEventListener('click', () => openConfirm({ mode: 'from', targetId: state.focusId }));
+      right.appendChild(fromBtn);
+
+      if (!state.engineer) right.appendChild(el('span', 'perm-inline-note', '操作员权限：只测当前项需工程师权限'));
+      if (state.aMultiSelect && state.selectedIds.length > 0) {
+        const selBtn = el('button', 'btn btn-blue btn-sm', '只测已勾选 (' + state.selectedIds.length + ')');
+        selBtn.type = 'button';
+        selBtn.disabled = !state.engineer || isRunning;
+        selBtn.title = !state.engineer ? '需工程师权限' : '';
+        selBtn.addEventListener('click', () => openConfirm({
+          mode: 'selected',
+          targetId: state.selectedIds[0],
+          selectedIds: state.selectedIds.slice()
+        }));
+        right.appendChild(selBtn);
+      }
+    } else if (state.scheme === 'scheme-b') {
+      const n = state.selectedIds.length;
+      left.appendChild(el('span', 'chip-tag amber', '勾选集与当前项独立'));
+      const countSpan = el('span', 'focus-main');
+      countSpan.appendChild(document.createTextNode('已勾选 '));
+      countSpan.appendChild(el('b', '', String(n)));
+      countSpan.appendChild(document.createTextNode(' 项'));
+      right.appendChild(countSpan);
+
+      const onlySelBtn = el('button', 'btn btn-secondary', '只测已选项 (' + n + ')');
+      onlySelBtn.type = 'button';
+      onlySelBtn.disabled = !state.engineer || n === 0 || isRunning;
+      onlySelBtn.title = !state.engineer ? '需工程师权限' : (n === 0 ? '请先勾选测试项' : '仅执行勾选的 ' + n + ' 项');
+      onlySelBtn.addEventListener('click', () => {
+        const sorted = uniqueSortedIds(state.selectedIds);
+        openConfirm({ mode: 'selected', targetId: sorted[0] || state.focusId, selectedIds: sorted });
+      });
+      right.appendChild(onlySelBtn);
+
+      const earliest = state.selectedIds.length ? ITEM_BY_ID[uniqueSortedIds(state.selectedIds)[0]] : null;
+      const fromEarliestBtn = el('button', 'btn btn-secondary', '从最早勾选项往后测');
+      fromEarliestBtn.type = 'button';
+      fromEarliestBtn.disabled = n === 0 || isRunning;
+      fromEarliestBtn.title = n === 0 ? '请先勾选至少一项' : (earliest ? '从第 ' + pad2(earliest.num) + ' 项往后测（操作员可用）' : '');
+      fromEarliestBtn.addEventListener('click', () => {
+        const sorted = uniqueSortedIds(state.selectedIds);
+        if (sorted.length) openConfirm({ mode: 'from', targetId: sorted[0] });
+      });
+      right.appendChild(fromEarliestBtn);
+
+      const clearBtn = el('button', 'btn btn-ghost btn-sm', '清空勾选');
+      clearBtn.type = 'button';
+      clearBtn.disabled = n === 0 || isRunning;
+      clearBtn.addEventListener('click', () => {
+        state.selectedIds = [];
+        syncSelectAllCheckbox();
+        renderTableBody();
+        renderFocusToolbar();
+      });
+      right.appendChild(clearBtn);
+
+      if (!state.engineer) right.appendChild(el('span', 'perm-inline-note', '操作员权限：自定义勾选补测需工程师权限'));
+    } else {
+      right.appendChild(el('span', 'focus-explain', '通过补测面板集中选择执行方式与起始项，表格保持无勾选框、无行按钮'));
+      const openBtn = el('button', 'btn btn-blue', '打开补测面板');
+      openBtn.type = 'button';
+      openBtn.disabled = isRunning;
+      openBtn.addEventListener('click', openDrawer);
+      right.appendChild(openBtn);
+    }
+
+    bar.appendChild(left);
+    bar.appendChild(right);
+  }
+
+  /* ---------- 测试项明细表 ---------- */
+  function renderTableHead() {
+    const thead = $('testTableHead');
+    thead.replaceChildren();
+    const tr = document.createElement('tr');
+    const showChecks = state.scheme === 'scheme-b' || (state.scheme === 'scheme-a' && state.aMultiSelect);
+
+    if (showChecks) {
+      const th = el('th', 'col-check');
+      th.scope = 'col';
+      const label = el('label', 'visually-hidden', '全选所有测试项');
+      label.htmlFor = 'selectAllCheck';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.id = 'selectAllCheck';
+      cb.disabled = !!state.running;
+      cb.title = '全选 / 取消全选（勾选集与当前项独立）';
+      cb.addEventListener('change', () => {
+        state.selectedIds = cb.checked ? ITEMS.map((i) => i.id) : [];
+        const rowCbs = document.querySelectorAll('.row-check');
+        rowCbs.forEach((rc) => { rc.checked = cb.checked; });
+        syncSelectAllCheckbox();
+        renderFocusToolbar();
+      });
+      th.appendChild(label);
+      th.appendChild(cb);
+      tr.appendChild(th);
+    }
+
+    const headers = ['#', '测试项', '实测值', '判定条件', '耗时', '结果'];
+    for (const h of headers) {
+      const th = el('th', '', h);
+      th.scope = 'col';
+      tr.appendChild(th);
+    }
+    if (state.scheme === 'scheme-a') {
+      const th = el('th', 'col-ops', '操作');
+      th.scope = 'col';
+      tr.appendChild(th);
+    }
+    thead.appendChild(tr);
+    syncSelectAllCheckbox();
+  }
+
+  function syncSelectAllCheckbox() {
+    const cb = $('selectAllCheck');
+    if (!cb) return;
+    const total = ITEMS.length;
+    const n = state.selectedIds.length;
+    cb.checked = n === total && total > 0;
+    cb.indeterminate = n > 0 && n < total;
+  }
+
+  function renderTableBody() {
+    const tbody = $('testTableBody');
+    tbody.replaceChildren();
+    const eff = getEffectiveResults();
+    const showChecks = state.scheme === 'scheme-b' || (state.scheme === 'scheme-a' && state.aMultiSelect);
+    const showOps = state.scheme === 'scheme-a';
+    const run = state.running;
+
+    for (const item of ITEMS) {
+      const base = eff[item.id];
+      const tr = document.createElement('tr');
+      tr.dataset.itemId = item.id;
+      const isFocus = state.focusId === item.id;
+      const inScope = run ? run.scopeIds.includes(item.id) : true;
+      let displayStatus = base.status;
+      let displayActual = base.actual;
+      let displayDurationMs = base.durationMs;
+      let displayMessage = base.message;
+      let attempts = base.attempts || 0;
+      let subResultText = '';
+
+      if (run) {
+        if (!inScope) {
+          subResultText = '本次范围外 · 保留原结果';
+        } else if (run.itemResults[item.id]) {
+          displayStatus = run.itemResults[item.id].status;
+          displayActual = run.itemResults[item.id].actual;
+          displayDurationMs = run.itemResults[item.id].durationMs;
+          attempts = run.itemResults[item.id].attempts;
+          subResultText = displayStatus === 'FAIL' ? '本次刚更新（FAIL）' : '本次刚更新';
+        } else if (run.currentItemId === item.id) {
+          displayStatus = 'RUNNING';
+          subResultText = '正在测量…';
+        } else {
+          subResultText = '本次范围内 · 待执行';
+        }
+      } else {
+        if (displayStatus === 'PENDING') subResultText = '未执行';
+        else if (base.sourceSeq > 1) subResultText = '补测第 ' + base.sourcePartialNo + ' 次更新';
+        else if (state.partialRuns.length > 0) subResultText = '原轮次';
+        else subResultText = '首轮报告';
+      }
+      const cls = ['row-' + displayStatus.toLowerCase()];
+      if (isFocus) cls.push('is-focus');
+      if (run && !inScope) cls.push('out-of-scope');
+      tr.className = cls.join(' ');
+
+      if (showChecks) {
+        const td = el('td', 'col-check');
+        const cbId = 'rc-' + item.id;
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.className = 'row-check';
+        cb.id = cbId;
+        cb.dataset.itemId = item.id;
+        cb.checked = state.selectedIds.includes(item.id);
+        cb.disabled = !!run;
+        cb.title = run ? '局部补测运行中不可修改勾选' : '勾选第 ' + pad2(item.num) + ' 项（不改变当前项）';
+        cb.addEventListener('change', () => {
+          const set = new Set(state.selectedIds);
+          if (cb.checked) set.add(item.id); else set.delete(item.id);
+          state.selectedIds = Array.from(set);
+          syncSelectAllCheckbox();
+          renderFocusToolbar();
+        });
+        const label = el('label', 'visually-hidden', '勾选第 ' + pad2(item.num) + ' 项 ' + item.name);
+        label.htmlFor = cbId;
+        td.appendChild(cb);
+        td.appendChild(label);
+        tr.appendChild(td);
+      }
+
+      tr.appendChild(el('td', 'num', pad2(item.num)));
+
+      const nameTd = document.createElement('td');
+      const nameWrap = el('div', 'item-name');
+      nameWrap.appendChild(document.createTextNode(item.name));
+      if (isFocus) nameWrap.appendChild(el('span', 'chip-tag blue', '当前项'));
+      nameTd.appendChild(nameWrap);
+
+      const sub = el('span', 'item-sub' + (displayStatus === 'FAIL' && displayMessage ? ' fail-msg' : ''));
+      sub.appendChild(el('span', 'node-id', item.id));
+      let extraText = displayStatus === 'PENDING' ? '尚未执行' : (displayMessage || '');
+      if (item.produces) extraText += (extraText ? ' · ' : '') + 'save_as: ' + item.produces;
+      if (item.requires) extraText += (extraText ? ' · ' : '') + 'requires: ' + item.requires.join(',');
+      if (subResultText === '本次范围外 · 保留原结果' && extraText) {
+        // 实测值与状态列保留，名称副行也明确标注范围外
+        extraText = '本次范围外 · ' + extraText;
+      }
+      sub.appendChild(document.createTextNode(extraText));
+      nameTd.appendChild(sub);
+      tr.appendChild(nameTd);
+
+      const actualTd = document.createElement('td');
+      actualTd.appendChild(el('span', 'actual-val', displayStatus === 'PENDING' && !run ? '—' : displayActual));
+      if (attempts > 1) actualTd.appendChild(el('span', 'cell-sub', '累计测量 ' + attempts + ' 次'));
+      tr.appendChild(actualTd);
+
+      tr.appendChild(el('td', '', item.expected));
+      tr.appendChild(el('td', 'num', (displayStatus === 'PENDING' || (displayStatus === 'RUNNING' && run && !run.itemResults[item.id])) ? '—' : formatSeconds(displayDurationMs)));
+
+      const resTd = document.createElement('td');
+      resTd.appendChild(makeStatusBadge(displayStatus));
+      if (subResultText) {
+        const subSpan = el('span', 'cell-sub', subResultText);
+        if (subResultText === '本次范围外 · 保留原结果') subSpan.style.color = 'var(--running)';
+        if (displayStatus === 'FAIL' && subResultText.indexOf('FAIL') !== -1) subSpan.style.color = 'var(--fail)';
+        resTd.appendChild(subSpan);
+      }
+      tr.appendChild(resTd);
+
+      if (showOps) {
+        const opTd = el('td', 'col-ops');
+        const opsWrap = el('div', 'row-ops');
+
+        const fromBtn = el('button', 'btn btn-secondary btn-row');
+        fromBtn.type = 'button';
+        fromBtn.disabled = !!run;
+        fromBtn.title = run ? '局部补测运行中' : '从第 ' + pad2(item.num) + ' 项「' + item.name + '」往后测';
+        fromBtn.appendChild(document.createTextNode('往后测'));
+        fromBtn.appendChild(el('span', 'visually-hidden', '：第' + pad2(item.num) + '项 ' + item.name));
+        fromBtn.addEventListener('click', () => {
+          state.focusId = item.id;
+          openConfirm({ mode: 'from', targetId: item.id });
+        });
+
+        const onlyBtn = el('button', 'btn btn-secondary btn-row');
+        onlyBtn.type = 'button';
+        onlyBtn.disabled = !!run || !state.engineer;
+        onlyBtn.title = !state.engineer ? '需工程师权限' : (run ? '局部补测运行中' : '只测第 ' + pad2(item.num) + ' 项「' + item.name + '」');
+        onlyBtn.appendChild(document.createTextNode('只测此项'));
+        onlyBtn.appendChild(el('span', 'visually-hidden', '：第' + pad2(item.num) + '项 ' + item.name));
+        onlyBtn.addEventListener('click', () => {
+          state.focusId = item.id;
+          openConfirm({ mode: 'only', targetId: item.id });
+        });
+
+        opsWrap.appendChild(fromBtn);
+        opsWrap.appendChild(onlyBtn);
+        opTd.appendChild(opsWrap);
+        tr.appendChild(opTd);
+      }
+
+      tbody.appendChild(tr);
+    }
+
+    const stats = getChainStats(eff);
+    $('legendCounts').textContent = '链有效状态：' + stats.pass + ' PASS / ' + stats.fail + ' FAIL / ' + stats.pending + ' 未测';
+    $('snChainHint').textContent = '补测子运行 ' + state.partialRuns.length + ' 次 · 链状态 ' + stats.verdict;
+
+    const failCount = ITEMS.filter((i) => eff[i.id].status === 'FAIL').length;
+    const headSide = $('tableHeadSide');
+    headSide.replaceChildren();
+    if (failCount > 0) headSide.appendChild(el('span', 'item-total fail-total', '失败 ' + failCount));
+    headSide.appendChild(el('span', 'item-total', '共 ' + ITEMS.length + ' 项'));
+    if (run) {
+      headSide.appendChild(el('span', 'chip-tag blue', '局部补测中 · 范围 ' + run.scopeIds.length + ' 项'));
+      const bar = $('progressBarFill');
+      const doneCount = Object.keys(run.itemResults).length;
+      bar.style.width = ((doneCount / run.scopeIds.length) * 100).toFixed(1) + '%';
+      bar.className = 'partial';
+    } else {
+      const bar = $('progressBarFill');
+      bar.style.width = (((stats.pass + stats.fail) / ITEMS.length) * 100).toFixed(1) + '%';
+      bar.className = stats.fail > 0 ? 'failed' : '';
+      headSide.appendChild(makeStatusBadge(stats.verdict === 'PASS' ? 'PASS' : (stats.verdict === 'FAIL' ? 'FAIL' : 'PENDING'), stats.verdict === 'INCOMPLETE' ? '尚未闭环' : undefined));
+    }
+  }
+
+  function renderMainMeta() {
+    const isRunning = !!state.running;
+    document.querySelectorAll('select[data-picker]').forEach((s) => { s.disabled = isRunning; });
+    $('retestOptionsBtn').disabled = isRunning;
+    $('retestOptionsBtn').title = isRunning ? '局部补测运行中，请先停止或等待完成' : '打开补测面板（抽屉）选择模式与范围';
+    $('roleBadge').textContent = state.engineer ? '工程师' : '操作员';
+    $('roleBadge').className = state.engineer ? 'chip-tag blue' : 'chip-tag green';
+    $('engineerToggle').checked = state.engineer;
+    $('outcomeSelect').value = state.outcome;
+    $('scenarioSelect').value = state.scenario;
+    $('varRiskAlert').hidden = state.scenario !== 'var-risk';
+  }
+
+  function renderAll() {
+    renderMainMeta();
+    renderBanner();
+    renderFocusToolbar();
+    renderTableBody();
+    if (state.drawerOpen) syncDrawerSelection();
+    if ($('confirmDialog').open) updateConfirmDialog();
+    if ($('recordsDialog').open) renderRecordsDialog();
+  }
+
+  /* ---------- 右侧抽屉（方案 C） ---------- */
+  function renderDrawer() {
+    const drawer = $('retestDrawer');
+    drawer.hidden = !state.drawerOpen;
+    if (!state.drawerOpen) return;
+
+    $('drawerModeOnly').checked = state.drawerMode === 'only';
+    $('drawerModeFrom').checked = state.drawerMode === 'from';
+    $('drawerModeOnly').disabled = !state.engineer;
+
+    const list = $('drawerItemList');
+    list.replaceChildren();
+    const eff = getEffectiveResults();
+    for (const item of ITEMS) {
+      const wrap = el('div', 'drawer-item-opt');
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'drawerItem';
+      input.id = 'drawerItem-' + item.id;
+      input.value = item.id;
+      input.checked = state.drawerTargetId === item.id;
+      const label = el('label');
+      label.htmlFor = input.id;
+      const top = el('div', 'opt-top');
+      top.appendChild(el('span', '', '第 ' + pad2(item.num) + ' 项 · ' + item.name));
+      top.appendChild(makeStatusBadge(eff[item.id].status));
+      label.appendChild(top);
+      label.appendChild(el('div', 'opt-meta', item.id + ' · 当前有效实测：' + eff[item.id].actual));
+      wrap.appendChild(input);
+      wrap.appendChild(label);
+      list.appendChild(wrap);
+    }
+    syncDrawerFooter();
+  }
+
+  function syncDrawerSelection() {
+    $('drawerModeOnly').checked = state.drawerMode === 'only';
+    $('drawerModeFrom').checked = state.drawerMode === 'from';
+    $('drawerModeOnly').disabled = !state.engineer;
+    const radios = document.querySelectorAll('input[name="drawerItem"]');
+    radios.forEach((r) => { r.checked = r.value === state.drawerTargetId; });
+    syncDrawerFooter();
+  }
+
+  function syncDrawerFooter() {
+    const onlyNotAllowed = state.drawerMode === 'only' && !state.engineer;
+    $('drawerNextBtn').disabled = !!state.running || onlyNotAllowed;
+    $('drawerNextBtn').title = onlyNotAllowed ? '需工程师权限' : '';
+    $('drawerFootHint').textContent = onlyNotAllowed
+      ? '当前为操作员权限：只测选中项需工程师权限，可改用「从选中项往后测」。'
+      : '下一步将关闭抽屉并弹出正式补测预检确认框（会重置安全确认勾选）。';
+  }
+
+  function openDrawer() {
+    if (state.running) {
+      toast('局部补测运行中，请先停止或等待本次补测完成后再发起新范围', 'warning');
+      return;
+    }
+    if (state.drawerMode === 'only' && !state.engineer) state.drawerMode = 'from';
+    state.drawerTargetId = state.focusId;
+    state.drawerOpen = true;
+    renderDrawer();
+    const checkedMode = state.drawerMode === 'only' ? $('drawerModeOnly') : $('drawerModeFrom');
+    checkedMode.focus();
+  }
+
+  function closeDrawer() {
+    state.drawerOpen = false;
+    $('retestDrawer').hidden = true;
+  }
+
+  /* ---------- 确认弹窗（预检确认） ---------- */
+  function openConfirm(opts) {
+    if (state.running) {
+      toast('局部补测正在执行中，不能重复发起补测', 'warning');
+      return;
+    }
+    const c = state.confirm;
+    c.mode = opts.mode;
+    c.targetId = opts.targetId || state.focusId;
+    if (Array.isArray(opts.selectedIds)) {
+      c.selectedIds = uniqueSortedIds(opts.selectedIds);
+    } else if (opts.mode === 'selected') {
+      c.selectedIds = state.selectedIds.length ? uniqueSortedIds(state.selectedIds) : defaultCustomIds(c.targetId);
+    } else {
+      c.selectedIds = c.mode === 'only' ? [c.targetId] : rangeIdsFrom(c.targetId);
+    }
+    c.depResolution = 'include';
+    c.inheritConfirmed = false;
+    c.hwConfirm = false;
+    c.reason = '';
+
+    closeDrawer();
+
+    $('scopeModeOnly').checked = c.mode === 'only';
+    $('scopeModeFrom').checked = c.mode === 'from';
+    $('scopeModeSelected').checked = c.mode === 'selected';
+    $('depResInclude').checked = true;
+    $('depResInherit').checked = false;
+    $('inheritConfirm').checked = false;
+    $('hwConfirm').checked = false;
+    $('reasonInput').value = '';
+    $('reasonInput').placeholder = '例如：紧固主轴座后复测负载振动（也可点右侧快捷标签）';
+
+    updateConfirmDialog();
+    const dlg = $('confirmDialog');
+    if (!dlg.open) dlg.showModal();
+  }
+
+  function updateConfirmDialog() {
+    const c = state.confirm;
+    const plan = computePlan();
+    const target = ITEM_BY_ID[c.targetId] || ITEMS[0];
+    const eff = getEffectiveResults();
+
+    const onlyRadio = $('scopeModeOnly');
+    const selRadio = $('scopeModeSelected');
+    onlyRadio.disabled = !state.engineer;
+    selRadio.disabled = !state.engineer;
+    onlyRadio.checked = c.mode === 'only';
+    $('scopeModeFrom').checked = c.mode === 'from';
+    selRadio.checked = c.mode === 'selected';
+
+    $('scopeCardOnly').classList.toggle('is-disabled', !state.engineer);
+    $('scopeCardSelected').classList.toggle('is-disabled', !state.engineer);
+    $('scopeOnlyCount').textContent = '· 1 项';
+    $('scopeFromCount').textContent = '· ' + rangeIdsFrom(c.targetId).length + ' 项';
+    $('scopeSelectedCount').textContent = '· ' + c.selectedIds.length + ' 项';
+    $('scopeOnlySub').textContent = state.engineer ? '仅执行基准项本身' : '需工程师权限（当前为操作员）';
+
+    $('confirmTargetInfo').textContent = '当前基准项：第 ' + pad2(target.num) + ' 项「' + target.name + '」（' + target.id + '）';
+
+    $('scopeQuickFail').disabled = !state.engineer;
+    $('scopeQuickDep').disabled = !state.engineer;
+    $('scopeQuickTail').disabled = !state.engineer;
+    if (!state.engineer) {
+      $('scopeQuickFail').title = '需工程师权限';
+      $('scopeQuickDep').title = '需工程师权限';
+      $('scopeQuickTail').title = '需工程师权限';
+    } else {
+      $('scopeQuickFail').title = '仅勾选当前有效结果为 FAIL 的测试项';
+      $('scopeQuickDep').title = '把第 08 项并入当前范围并切为自定义范围';
+      $('scopeQuickTail').title = '只选第 10–12 项收尾段（自定义范围）';
+    }
+
+    const chipsBox = $('scopeChips');
+    chipsBox.replaceChildren();
+    if (!plan.effectiveIds.length) {
+      chipsBox.appendChild(el('span', '', '（自定义范围为空，请至少加入一项）'));
+    }
+    for (const id of plan.effectiveIds) {
+      const item = ITEM_BY_ID[id];
+      const isPre = plan.addedIds.includes(id);
+      const chip = el('span', 'seq-chip' + (isPre ? ' is-pre' : ''));
+      chip.appendChild(el('span', 'seq', '#' + pad2(item.num)));
+      chip.appendChild(document.createTextNode(item.name));
+      if (isPre) chip.appendChild(el('span', 'pre-tag', '前置'));
+      chipsBox.appendChild(chip);
+    }
+
+    // “往后测”包含已 PASS 项的优化提示
+    const fromPassItems = c.mode === 'from'
+      ? rangeIdsFrom(c.targetId).filter((id) => eff[id].status === 'PASS')
+      : [];
+    $('fromOptNotice').hidden = !(c.mode === 'from' && fromPassItems.length > 0);
+    $('fromOptText').textContent = '本次“往后测”将连同重跑其中 ' + fromPassItems.length + ' 项已 PASS 的测试项（第 ' +
+      fromPassItems.map((id) => pad2(ITEM_BY_ID[id].num)).join('、') + ' 项）。';
+    $('optOnlyNonPassBtn').disabled = !state.engineer;
+    $('optOnlyNonPassBtn').title = !state.engineer ? '需工程师权限（自定义范围）' : '把模式切为自定义范围，只保留基准项起有效状态非 PASS 的项';
+
+    // 1. 变量与上下文预检
+    const varIco = $('varStatusIco');
+    varIco.className = 'status-ico ' + (plan.varResolved ? 'ok' : 'err');
+    varIco.textContent = plan.varResolved ? '✓' : '!';
+    $('varStatusChip').className = plan.varResolved ? 'badge badge-pass' : 'badge badge-fail';
+    $('varStatusChip').textContent = plan.varResolved ? (plan.depMissing ? '阻断已消除' : '通过') : '未解决阻断';
+
+    $('varOkLine').hidden = plan.depMissing;
+    if (!plan.depMissing) {
+      $('varOkLine').textContent = plan.baseIds.includes(ID9)
+        ? '本次范围包含第 09 项且同时包含第 08 项：load_vibration 由第 08 项现场 save_as 产出（按原顺序先测第 08 项），上下文就绪。'
+        : '本次范围不涉及缺失的跨项变量依赖（第 09 项依赖的 load_vibration 由第 08 项产出，未在本次同时单独执行第 09 项）。';
+    }
+    $('depMissingSection').hidden = !plan.depMissing;
+    if (plan.depMissing) {
+      $('varErrorNotice').hidden = false;
+      $('varIncludeResolvedNotice').hidden = c.depResolution !== 'include';
+      $('varStatusChip').className = plan.varResolved ? 'badge badge-pass' : 'badge badge-fail';
+      $('varStatusChip').textContent = plan.varResolved ? (c.depResolution === 'include' ? '前置已补齐' : '继承已确认') : '未解决阻断';
+      $('depResInclude').checked = c.depResolution === 'include';
+      $('depResInherit').checked = c.depResolution === 'inherit';
+      $('depResInherit').disabled = !state.engineer;
+      $('depInheritOption').classList.toggle('is-disabled', !state.engineer);
+      $('inheritPermHint').textContent = state.engineer
+        ? '第 08 项即使断言 FAIL 也已产出变量（save_as: load_vibration = 1.46 mm/s）。'
+        : '需工程师权限：操作员不可直接继承上次测量值，请改用上方前置补齐方案。';
+      $('inheritConfirmRow').hidden = c.depResolution !== 'inherit';
+    }
+
+    // 2. ATC 前置状态提示
+    const showAtcCheck = plan.effectiveIds.includes(ID10) && !plan.effectiveIds.includes(ID5);
+    $('atcPassNotice').hidden = !(showAtcCheck && eff[ID5].status === 'PASS');
+    $('atcWarnNotice').hidden = !(showAtcCheck && eff[ID5].status !== 'PASS');
+    if (showAtcCheck && eff[ID5].status !== 'PASS') {
+      $('atcWarnText').textContent = '本次范围包含第10项自动换刀但未包含第05项 ATC 屏蔽确认：第05项当前有效结果为 ' + eff[ID5].status + '（非 PASS），换刀前请确认屏蔽态或把第05项加入范围。';
+    }
+
+    // 3. 收尾提示与结果预期对比
+    $('finishRestoreNotice').hidden = plan.effectiveIds.includes(ID12);
+
+    let p = 0, f = 0, u = 0;
+    let np = 0, nf = 0, nu = 0;
+    for (const item of ITEMS) {
+      const cur = eff[item.id].status;
+      const after = plan.effectiveIds.includes(item.id) ? 'PASS' : cur;
+      if (cur === 'PASS') p++; else if (cur === 'FAIL') f++; else u++;
+      if (after === 'PASS') np++; else if (after === 'FAIL') nf++; else nu++;
+    }
+    const cmp = $('expectedCompare');
+    cmp.replaceChildren();
+    cmp.appendChild(el('span', '', '当前：' + p + ' PASS / ' + f + ' FAIL / ' + u + ' 未测'));
+    cmp.appendChild(el('b', '', '→'));
+    if (nu === 0 && nf === 0) {
+      cmp.appendChild(el('span', 'chip-tag green', '全部通过后：12 PASS'));
+    } else {
+      cmp.appendChild(el('span', 'chip-tag amber', '若本次全通过：' + np + ' PASS / ' + nf + ' FAIL / ' + nu + ' 未测'));
+      const changedIds = plan.effectiveIds.filter((id) => eff[id].status !== 'PASS');
+      if (changedIds.length === 1 && nu > 0) {
+        cmp.appendChild(el('span', '', '仅第' + pad2(ITEM_BY_ID[changedIds[0]].num) + '项变为 PASS，其余 ' + nu + ' 项仍未测'));
+      } else if (nu > 0) {
+        cmp.appendChild(el('span', '', '仍有 ' + nu + ' 项未测，整机保持“尚未闭环”'));
+      }
+    }
+
+    // 开始按钮可用性与原因提示
+    const modePermDenied = (c.mode === 'only' || c.mode === 'selected') && !state.engineer;
+    const canStart = !state.running && !modePermDenied && plan.varResolved && c.hwConfirm && plan.effectiveIds.length > 0;
+    const startBtn = $('startPartialBtn');
+    startBtn.disabled = !canStart;
+    const note = $('startBlockNote');
+    note.className = canStart ? 'foot-note' : 'foot-note err';
+    note.style.color = canStart ? 'var(--pass)' : '';
+    if (state.running) note.textContent = '局部补测运行中，请先停止或等待完成。';
+    else if (modePermDenied) note.textContent = '需工程师权限：操作员仅可执行「从选中项往后测」。';
+    else if (plan.effectiveIds.length === 0) note.textContent = '执行范围为空，请选择至少一项。';
+    else if (!plan.varResolved) note.textContent = '变量预检未通过：请默认选择前置补齐第 08 项，或完成继承值的确认勾选。';
+    else if (!c.hwConfirm) note.textContent = '请勾选第 2 项底部的人工安全确认后，才能开始局部补测。';
+    else note.textContent = '预检全部通过 · 将新建 chain_seq=' + (state.partialRuns.length + 2) + ' 的补测子运行并关联原报告';
+  }
+
+  function applyCustomScope(ids) {
+    state.confirm.mode = 'selected';
+    state.confirm.selectedIds = uniqueSortedIds(ids);
+    state.confirm.hwConfirm = false;
+    $('hwConfirm').checked = false;
+    resetConfirmChecks(false);
+    updateConfirmDialog();
+  }
+
+  /* ---------- 补测模拟执行 ---------- */
+  function startPartialRun() {
+    const plan = computePlan();
+    const c = state.confirm;
+    const modePermDenied = (c.mode === 'only' || c.mode === 'selected') && !state.engineer;
+    if (state.running || !c.hwConfirm || !plan.varResolved || modePermDenied || !plan.effectiveIds.length) return;
+
+    const partialNo = state.partialRuns.length + 1;
+    state.running = {
+      id: 'run-partial-' + partialNo + '-' + Date.now(),
+      reportNo: 'RPT-20270101-PART-' + String(partialNo).padStart(4, '0'),
+      chainSeq: partialNo + 1,
+      partialNo,
+      mode: c.mode,
+      scopeIds: plan.effectiveIds.slice(),
+      itemResults: {},
+      startedAt: nowDateTime(),
+      finishedAt: null,
+      runStatus: null,
+      reason: c.reason,
+      outcomeMode: state.outcome,
+      inheritedVar: plan.depMissing && c.depResolution === 'inherit',
+      currentItemId: null
+    };
+
+    const dlg = $('confirmDialog');
+    if (dlg.open) dlg.close();
+    closeDrawer();
+    toast('已创建补测子运行 #' + partialNo + '（chain_seq=' + (partialNo + 1) + '，' + MODE_LABELS[c.mode] + '），开始执行 ' + plan.effectiveIds.length + ' 项', 'success');
+    renderAll();
+    startNextSimItem();
+  }
+
+  function startNextSimItem() {
+    const run = state.running;
+    if (!run) return;
+    const nextId = run.scopeIds.find((id) => !Object.prototype.hasOwnProperty.call(run.itemResults, id));
+    if (!nextId) {
+      finishPartialRun('PASS', false);
+      return;
+    }
+    run.currentItemId = nextId;
+    renderAll();
+    scheduleSim(() => completeSimItem(nextId), 450);
+  }
+
+  function completeSimItem(id) {
+    const run = state.running;
+    if (!run) return;
+    const item = ITEM_BY_ID[id];
+    const effBefore = getEffectiveResults();
+    const prevAttempts = effBefore[id].attempts || 0;
+    const failNow = run.outcomeMode === 'fail-first' && Object.keys(run.itemResults).length === 0;
+
+    if (failNow) {
+      run.itemResults[id] = {
+        status: 'FAIL',
+        actual: item.num === 8 ? '1.52 mm/s' : '1.52',
+        message: '复测仍超出上限',
+        durationMs: 1960 + item.num * 31,
+        attempts: prevAttempts + 1
+      };
+    } else {
+      run.itemResults[id] = {
+        status: 'PASS',
+        actual: item.passActual,
+        message: item.passMessage,
+        durationMs: item.passDurationMs,
+        attempts: prevAttempts + 1
+      };
+    }
+    run.currentItemId = null;
+
+    if (failNow) {
+      finishPartialRun('FAIL', false);
+    } else {
+      renderAll();
+      scheduleSim(startNextSimItem, 400);
+    }
+  }
+
+  function finishPartialRun(runStatus, stopped) {
+    clearSimTimers();
+    const run = state.running;
+    if (!run) return;
+    run.finishedAt = nowDateTime();
+    run.runStatus = runStatus;
+    run.executedIds = run.scopeIds.filter((id) => Object.prototype.hasOwnProperty.call(run.itemResults, id));
+    run.currentItemId = null;
+    state.partialRuns.push(run);
+    state.running = null;
+    renderAll();
+
+    if (stopped) {
+      toast('补测已停止：当前 RUNNING 项记为 FAIL（操作员终止补测）并更新链最新有效结果；已执行 cleanup_actions / finish_actions', 'error');
+    } else if (runStatus === 'FAIL') {
+      toast('本次补测首项失败后停止（FAIL，未执行的范围项保留链上旧结果）；已执行 cleanup_actions / finish_actions', 'error');
+    } else {
+      const stats = getChainStats(getEffectiveResults());
+      if (stats.verdict === 'PASS') {
+        toast('局部补测范围全部 PASS：整机有效结论已闭环为 PASS（原报告保留，FPY 仍 93.5%）；已执行 finish_actions', 'success');
+      } else {
+        toast('本次补测全部 PASS，但整机仍有 ' + stats.pending + ' 项从未执行，整机尚未闭环；已执行 finish_actions', 'warning');
+      }
+    }
+  }
+
+  function stopPartial() {
+    const run = state.running;
+    if (!run) return;
+    clearSimTimers();
+    if (run.currentItemId) {
+      const id = run.currentItemId;
+      const effBefore = getEffectiveResults();
+      const prevAttempts = effBefore[id].attempts || 0;
+      run.itemResults[id] = {
+        status: 'FAIL',
+        actual: effBefore[id].status === 'PENDING' ? '—' : effBefore[id].actual,
+        message: '操作员终止补测',
+        durationMs: 450,
+        attempts: prevAttempts + 1
+      };
+      run.currentItemId = null;
+    }
+    finishPartialRun('FAIL', true);
+  }
+
+  function handleNextUnit() {
+    const hadRunning = !!state.running;
+    clearSimTimers();
+    state.running = null;
+    closeDrawer();
+    closeAllDialogs();
+    renderAll();
+    toast('生产中点击「下一台」需重新扫描新 SN 才能开始；原型保留当前测试链供继续体验' + (hadRunning ? '（已清除未完成模拟计时器）' : ''), 'warning');
+  }
+
+  /* ---------- 场景 / 方案切换 ---------- */
+  function buildRootResults(scenario) {
+    const map = {};
+    for (const item of ITEMS) {
+      map[item.id] = {
+        status: 'PASS',
+        actual: item.passActual,
+        message: '测试通过',
+        durationMs: item.passDurationMs,
+        attempts: 1
+      };
+    }
+    if (scenario === 'continue-pass') {
+      map[ID5] = {
+        status: 'FAIL',
+        actual: 'operating_mode = 1',
+        message: 'operating_mode 读取为 1，未处于屏蔽态',
+        durationMs: 1340,
+        attempts: 1
+      };
+      map[ID8].actual = '0.56 mm/s';
+    } else {
+      for (const item of ITEMS.slice(8)) {
+        map[item.id] = { status: 'PENDING', actual: '—', message: '尚未执行', durationMs: 0, attempts: 0 };
+      }
+      map[ID8] = {
+        status: 'FAIL',
+        actual: '1.46 mm/s',
+        message: '实测 1.46 mm/s，超出上限 0.80 mm/s',
+        durationMs: 9840,
+        attempts: 1
+      };
+    }
+    return map;
+  }
+
+  function applyScenario(name) {
+    clearSimTimers();
+    closeAllDialogs();
+    closeDrawer();
+
+    state.scenario = name;
+    state.partialRuns = [];
+    state.running = null;
+    state.selectedIds = [];
+    state.aMultiSelect = false;
+    state.rootItemResults = buildRootResults(name);
+
+    if (name === 'var-risk') {
+      state.focusId = ID9;
+      state.drawerMode = 'only';
+    } else if (name === 'continue-pass') {
+      state.focusId = ID5;
+      state.drawerMode = 'from';
+    } else {
+      state.focusId = ID8;
+      state.drawerMode = 'only';
+    }
+    state.drawerTargetId = state.focusId;
+
+    $('scenarioSelect').value = name;
+    renderTableHead();
+    renderAll();
+  }
+
+  function applyScheme(scheme) {
+    state.scheme = scheme;
+    state.selectedIds = [];
+    closeDrawer();
+    document.querySelectorAll('.scheme-btn[data-scheme]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', btn.dataset.scheme === scheme ? 'true' : 'false');
+    });
+    $('protoHint').textContent = SCHEME_HINTS[scheme];
+    renderTableHead();
+    renderBanner();
+    renderFocusToolbar();
+    renderTableBody();
+  }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    const map = [
+      ['prototype', 'tabBtnPrototype', 'panel-prototype'],
+      ['compare', 'tabBtnCompare', 'panel-compare'],
+      ['rules', 'tabBtnRules', 'panel-rules']
+    ];
+    for (const [key, btnId, panelId] of map) {
+      $(btnId).setAttribute('aria-pressed', key === tab ? 'true' : 'false');
+      $(panelId).hidden = key !== tab;
+    }
+    const isProto = tab === 'prototype';
+    $('protoControls').hidden = !isProto;
+    $('protoHint').hidden = !isProto;
+    if (!isProto) closeDrawer();
+  }
+
+  /* ---------- 补测记录与报告弹窗 ---------- */
+  function rawRunOptions() {
+    const opts = [{ key: 'root', label: '首轮正式报告 · ' + ROOT_META.reportNo + '（chain_seq=1）' }];
+    for (const run of state.partialRuns) {
+      opts.push({ key: run.id, label: '补测 #' + run.partialNo + ' · ' + run.reportNo + '（chain_seq=' + run.chainSeq + '）' });
+    }
+    return opts;
+  }
+
+  function openRecordsDialog(view, rawRunId) {
+    state.records.view = view || 'effective';
+    if (rawRunId) state.records.rawRunId = rawRunId;
+    renderRecordsDialog();
+    const dlg = $('recordsDialog');
+    if (!dlg.open) dlg.showModal();
+  }
+
+  function renderRecordsDialog() {
+    // 时间线
+    const timeline = $('chainTimeline');
+    timeline.replaceChildren();
+
+    const rootStatsItems = Object.keys(state.rootItemResults);
+    const rootPass = rootStatsItems.filter((id) => state.rootItemResults[id].status === 'PASS').length;
+    const rootFail = rootStatsItems.filter((id) => state.rootItemResults[id].status === 'FAIL').length;
+    const rootPending = rootStatsItems.filter((id) => state.rootItemResults[id].status === 'PENDING').length;
+
+    const rootCard = el('div', 'tl-card is-root');
+    const rootTop = el('div', 'tl-top');
+    rootTop.appendChild(el('strong', '', '首轮正式报告（root）'));
+    rootTop.appendChild(el('span', 'mono', ROOT_META.reportNo));
+    rootTop.appendChild(makeStatusBadge(rootOverallStatus()));
+    rootTop.appendChild(el('span', 'chip-tag amber', '不可变原报告'));
+    rootTop.appendChild(el('span', 'chip-tag', 'chain_seq = 1'));
+    rootCard.appendChild(rootTop);
+    rootCard.appendChild(el('div', 'tl-meta', ''));
+    rootCard.lastElementChild.textContent = '时间：' + ROOT_META.startedAt + ' → ' + ROOT_META.finishedAt + ' · 结果分布：' + rootPass + ' PASS / ' + rootFail + ' FAIL / ' + rootPending + ' 未测 · 根运行 ID：' + ROOT_META.id;
+    timeline.appendChild(rootCard);
+
+    if (!state.partialRuns.length) {
+      timeline.appendChild(el('div', 'tl-arrow', '↓ 尚未产生补测子运行（完成一次局部补测后在此追加）'));
+    } else {
+      state.partialRuns.forEach((run) => {
+        timeline.appendChild(el('div', 'tl-arrow', '↓ 关联同一 chain_root_run_id · chain_seq = ' + run.chainSeq));
+        const card = el('div', 'tl-card ' + (run.runStatus === 'PASS' ? 'is-pass' : 'is-fail'));
+        const top = el('div', 'tl-top');
+        top.appendChild(el('strong', '', '补测子运行 #' + run.partialNo));
+        top.appendChild(el('span', 'mono', run.reportNo));
+        top.appendChild(makeStatusBadge(run.runStatus));
+        top.appendChild(el('span', 'chip-tag blue', MODE_LABELS[run.mode]));
+        top.appendChild(el('span', 'chip-tag', 'chain_seq = ' + run.chainSeq));
+        card.appendChild(top);
+        card.appendChild(el('div', 'tl-meta', '时间：' + run.startedAt + ' → ' + (run.finishedAt || '—') + ' · 实际执行项数：' + run.executedIds.length + ' / 计划范围 ' + run.scopeIds.length + ' 项' + (run.inheritedVar ? ' · 继承变量 load_vibration=1.46 mm/s' : '')));
+        card.appendChild(el('div', 'tl-reason', '备注：' + (run.reason ? run.reason : '（未填写补测备注）')));
+        timeline.appendChild(card);
+      });
+    }
+
+    // 视图切换与下拉
+    const isEff = state.records.view === 'effective';
+    $('viewEffectiveBtn').setAttribute('aria-pressed', isEff ? 'true' : 'false');
+    $('viewRawBtn').setAttribute('aria-pressed', isEff ? 'false' : 'true');
+    $('effectiveRecordSection').hidden = !isEff;
+    $('rawRecordSection').hidden = isEff;
+    $('rawRunPickerWrap').hidden = isEff;
+
+    const opts = rawRunOptions();
+    if (!opts.some((o) => o.key === state.records.rawRunId)) state.records.rawRunId = 'root';
+    const select = $('rawRunSelect');
+    select.replaceChildren();
+    for (const o of opts) {
+      const option = el('option', '', o.label);
+      option.value = o.key;
+      select.appendChild(option);
+    }
+    select.value = state.records.rawRunId;
+
+    // 有效结果表
+    const eff = getEffectiveResults();
+    const stats = getChainStats(eff);
+    const summaryBar = $('chainSummaryBar');
+    summaryBar.replaceChildren();
+    if (stats.verdict === 'PASS') {
+      summaryBar.appendChild(el('span', 'badge badge-pass', '整机 PASS'));
+    } else if (stats.verdict === 'FAIL') {
+      summaryBar.appendChild(el('span', 'badge badge-fail', '链结论 FAIL'));
+    } else {
+      summaryBar.appendChild(el('span', 'chip-tag amber', '尚未闭环 INCOMPLETE'));
+    }
+    summaryBar.appendChild(el('b', 'mono', stats.pass + ' PASS / ' + stats.fail + ' FAIL / ' + stats.pending + ' 未执行'));
+    summaryBar.appendChild(el('span', '', 'FPY 仍按首轮报告统计为 93.5%（当前页头部胶囊不随补测变为 100%）'));
+
+    const effBody = $('effectiveTableBody');
+    effBody.replaceChildren();
+    for (const item of ITEMS) {
+      const r = eff[item.id];
+      const tr = document.createElement('tr');
+      tr.appendChild(el('td', 'num', pad2(item.num)));
+      tr.appendChild(el('td', '', item.name));
+      const stTd = document.createElement('td');
+      stTd.appendChild(makeStatusBadge(r.status));
+      tr.appendChild(stTd);
+      tr.appendChild(el('td', 'mono', r.status === 'PENDING' ? '—' : r.actual));
+      tr.appendChild(el('td', '', r.status === 'PENDING' ? '未执行（PENDING 不等于合格）' : r.message + ' · 第 ' + r.attempts + ' 次测量'));
+      tr.appendChild(el('td', '', r.sourceSeq === 1 ? '首轮报告' : '补测 #' + r.sourcePartialNo + '（chain_seq=' + r.sourceSeq + '）'));
+      effBody.appendChild(tr);
+    }
+
+    // 单次运行原始快照表
+    const rawBody = $('rawTableBody');
+    rawBody.replaceChildren();
+    const rawNote = $('rawSnapshotNote');
+    if (state.records.rawRunId === 'root') {
+      rawNote.textContent = '不可变原始快照：首轮正式报告 ' + ROOT_META.reportNo + '（root · chain_seq=1）完整列出已执行与 PENDING 未执行项，后续补测不会改写此记录。';
+      for (const item of ITEMS) {
+        const r = state.rootItemResults[item.id];
+        const tr = document.createElement('tr');
+        tr.appendChild(el('td', 'num', pad2(item.num)));
+        tr.appendChild(el('td', '', item.name));
+        const stTd = document.createElement('td');
+        stTd.appendChild(makeStatusBadge(r.status));
+        tr.appendChild(stTd);
+        tr.appendChild(el('td', 'mono', r.status === 'PENDING' ? '—' : r.actual));
+        tr.appendChild(el('td', 'num', r.status === 'PENDING' ? '—' : formatSeconds(r.durationMs)));
+        tr.appendChild(el('td', '', r.status === 'PENDING' ? '首轮失败停止后未执行' : r.message));
+        rawBody.appendChild(tr);
+      }
+    } else {
+      const run = state.partialRuns.find((r) => r.id === state.records.rawRunId);
+      if (run) {
+        rawNote.textContent = '不可变原始快照：补测 #' + run.partialNo + '（' + run.reportNo + '，chain_seq=' + run.chainSeq + '，runStatus=' + run.runStatus + '）只列出本次实际执行并产生结果的 ' + run.executedIds.length + ' 项；备注：' + (run.reason || '（无）');
+        for (const id of run.executedIds) {
+          const item = ITEM_BY_ID[id];
+          const r = run.itemResults[id];
+          const tr = document.createElement('tr');
+          tr.appendChild(el('td', 'num', pad2(item.num)));
+          tr.appendChild(el('td', '', item.name));
+          const stTd = document.createElement('td');
+          stTd.appendChild(makeStatusBadge(r.status));
+          tr.appendChild(stTd);
+          tr.appendChild(el('td', 'mono', r.actual));
+          tr.appendChild(el('td', 'num', formatSeconds(r.durationMs)));
+          tr.appendChild(el('td', '', r.message + '（第 ' + r.attempts + ' 次测量）'));
+          rawBody.appendChild(tr);
+        }
+      }
+    }
+  }
+
+  function closeAllDialogs() {
+    for (const id of ['confirmDialog', 'recordsDialog']) {
+      const dlg = $(id);
+      if (dlg.open) dlg.close();
+    }
+  }
+
+  /* ---------- 事件绑定 ---------- */
+  function bindEvents() {
+    $('tabBtnPrototype').addEventListener('click', () => switchTab('prototype'));
+    $('tabBtnCompare').addEventListener('click', () => switchTab('compare'));
+    $('tabBtnRules').addEventListener('click', () => switchTab('rules'));
+
+    document.querySelectorAll('.scheme-btn[data-scheme]').forEach((btn) => {
+      btn.addEventListener('click', () => applyScheme(btn.dataset.scheme));
+    });
+
+    $('scenarioSelect').addEventListener('change', (e) => {
+      applyScenario(e.target.value);
+      toast('已切换演示场景并重置补测链（计时器已清空）', 'success');
+    });
+
+    $('resetScenarioBtn').addEventListener('click', () => {
+      applyScenario(state.scenario);
+      toast('场景已重置为初始数据，所有模拟计时器已清除', 'success');
+    });
+
+    $('engineerToggle').addEventListener('change', (e) => {
+      state.engineer = e.target.checked;
+      if (!state.engineer) {
+        if (state.drawerMode === 'only') state.drawerMode = 'from';
+        state.confirm.depResolution = state.confirm.depResolution === 'inherit' ? 'include' : state.confirm.depResolution;
+      }
+      renderAll();
+      toast(state.engineer ? '已开启工程师权限：允许只测与自定义勾选补测' : '已切换为操作员视角：仅可使用「从当前项往后测」，只测/自定义按钮已禁用（需工程师权限）', state.engineer ? 'success' : 'warning');
+    });
+
+    $('outcomeSelect').addEventListener('change', (e) => {
+      state.outcome = e.target.value;
+      toast(state.outcome === 'pass' ? '补测结果模拟：本次范围内全部通过' : '补测结果模拟：本次范围首项失败后停止（FAIL）', 'warning');
+    });
+
+    $('scanForm').addEventListener('submit', (e) => e.preventDefault());
+    $('fullStartBtn').title = '已测 SN 不可直接整机开始；如需复测请使用上方横幅局部补测主入口';
+    $('retestOptionsBtn').addEventListener('click', openDrawer);
+
+    document.querySelectorAll('[data-nav]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.nav !== '生产测试') toast('原型聚焦「生产测试」局部补测流程，「' + btn.dataset.nav + '」仅展示导航外观', 'warning');
+      });
+    });
+
+    $('testTableBody').addEventListener('click', (e) => {
+      if (e.target.closest('button, input, label, a')) return;
+      const tr = e.target.closest('tr[data-item-id]');
+      if (!tr) return;
+      state.focusId = tr.dataset.itemId;
+      renderBanner();
+      renderFocusToolbar();
+      renderTableBody();
+    });
+
+    $('closeDrawerBtn').addEventListener('click', closeDrawer);
+    $('drawerModeOnly').addEventListener('change', (e) => {
+      if (e.target.checked) { state.drawerMode = 'only'; syncDrawerFooter(); }
+    });
+    $('drawerModeFrom').addEventListener('change', (e) => {
+      if (e.target.checked) { state.drawerMode = 'from'; syncDrawerFooter(); }
+    });
+    $('drawerItemList').addEventListener('change', (e) => {
+      if (e.target.name === 'drawerItem' && e.target.checked) {
+        state.drawerTargetId = e.target.value;
+        state.focusId = e.target.value;
+        renderBanner();
+        renderFocusToolbar();
+        renderTableBody();
+      }
+    });
+    $('drawerNextBtn').addEventListener('click', () => {
+      if (state.drawerMode === 'only' && !state.engineer) {
+        toast('需工程师权限', 'error');
+        return;
+      }
+      openConfirm({ mode: state.drawerMode, targetId: state.drawerTargetId });
+    });
+
+    // 确认弹窗内部
+    document.querySelectorAll('input[name="scopeMode"]').forEach((radio) => {
+      radio.addEventListener('change', (e) => {
+        if (!e.target.checked) return;
+        const mode = e.target.value;
+        if ((mode === 'only' || mode === 'selected') && !state.engineer) {
+          toast('需工程师权限', 'error');
+          $('scopeModeFrom').checked = state.confirm.mode === 'from';
+          updateConfirmDialog();
+          return;
+        }
+        state.confirm.mode = mode;
+        if (mode === 'selected' && !state.confirm.selectedIds.length) {
+          state.confirm.selectedIds = defaultCustomIds(state.confirm.targetId);
+        }
+        resetConfirmChecks(true);
+        updateConfirmDialog();
+      });
+    });
+
+    $('scopeQuickFail').addEventListener('click', () => {
+      const eff = getEffectiveResults();
+      const failIds = ITEMS.filter((i) => eff[i.id].status === 'FAIL').map((i) => i.id);
+      if (!failIds.length) {
+        toast('当前链上没有有效结果为 FAIL 的测试项', 'warning');
+        return;
+      }
+      applyCustomScope(failIds);
+      toast('已生成自定义范围：仅勾选 ' + failIds.length + ' 个 FAIL 项，跳过重跑已 PASS 项', 'success');
+    });
+    $('scopeQuickDep').addEventListener('click', () => {
+      applyCustomScope(baseRequestedIds().concat([ID8]));
+    });
+    $('scopeQuickTail').addEventListener('click', () => {
+      applyCustomScope(ITEMS.slice(9).map((i) => i.id));
+    });
+    $('optOnlyNonPassBtn').addEventListener('click', () => {
+      if (!state.engineer) return;
+      const eff = getEffectiveResults();
+      const ids = rangeIdsFrom(state.confirm.targetId).filter((id) => eff[id].status !== 'PASS');
+      applyCustomScope(ids.length ? ids : [state.confirm.targetId]);
+      toast('已切为自定义范围：只保留范围内未通过/未测项，预检已重新计算', 'success');
+    });
+    $('addItem5Btn').addEventListener('click', () => {
+      applyCustomScope(baseRequestedIds().concat([ID5]));
+    });
+    $('addItem12Btn').addEventListener('click', () => {
+      applyCustomScope(baseRequestedIds().concat([ID12]));
+    });
+
+    $('depResInclude').addEventListener('change', (e) => {
+      if (e.target.checked) {
+        state.confirm.depResolution = 'include';
+        resetConfirmChecks(false);
+        updateConfirmDialog();
+      }
+    });
+    $('depResInherit').addEventListener('change', (e) => {
+      if (e.target.checked) {
+        if (!state.engineer) {
+          toast('需工程师权限', 'error');
+          $('depResInclude').checked = true;
+          return;
+        }
+        state.confirm.depResolution = 'inherit';
+        resetConfirmChecks(false);
+        updateConfirmDialog();
+      }
+    });
+    $('inheritConfirm').addEventListener('change', (e) => {
+      state.confirm.inheritConfirmed = e.target.checked;
+      updateConfirmDialog();
+    });
+    $('hwConfirm').addEventListener('change', (e) => {
+      state.confirm.hwConfirm = e.target.checked;
+      updateConfirmDialog();
+    });
+    $('reasonInput').addEventListener('input', (e) => {
+      state.confirm.reason = e.target.value;
+    });
+    document.querySelectorAll('[data-reason]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.confirm.reason = btn.dataset.reason;
+        $('reasonInput').value = state.confirm.reason;
+      });
+    });
+    $('startPartialBtn').addEventListener('click', startPartialRun);
+
+    // 记录弹窗
+    $('viewEffectiveBtn').addEventListener('click', () => {
+      state.records.view = 'effective';
+      renderRecordsDialog();
+    });
+    $('viewRawBtn').addEventListener('click', () => {
+      state.records.view = 'raw';
+      renderRecordsDialog();
+    });
+    $('rawRunSelect').addEventListener('change', (e) => {
+      state.records.rawRunId = e.target.value;
+      renderRecordsDialog();
+    });
+
+    // 所有关闭按钮统一 type="button" 调 .close()（Esc 由原生 dialog 默认处理）
+    document.querySelectorAll('[data-close-dialog]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dlg = $(btn.dataset.closeDialog);
+        if (dlg && dlg.open) dlg.close();
+      });
+    });
+
+    document.querySelectorAll('[data-try-scheme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        applyScheme(btn.dataset.tryScheme);
+        switchTab('prototype');
+        toast('已切换到产品界面预览并应用 ' + btn.textContent.replace('在原型中试用', '') + '，场景数据保持不变', 'success');
+      });
+    });
+  }
+
+  bindEvents();
+  applyScenario('fail-stop');
+  applyScheme('scheme-a');
+  switchTab('prototype');
+})();
+</script>
+</body>
+</html>

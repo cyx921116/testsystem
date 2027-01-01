@@ -70,6 +70,7 @@ from .config import static_dir
 from .data_codec import DataCodecError, build_frame, validate_codec_config
 from .database import DEFAULT_FLASHER_CONFIG, DEFAULT_MES_CONFIG, DEFAULT_SETTINGS, Database
 from .executor import TestExecutor
+from .partial_retest import build_chain_info, build_partial_plan
 from .manual_session import ManualCarveraSession
 from .serial_ports import describe_serial_error, detection_snapshot, resolve_carvera_port
 from .flash_jobs import FlashJobManager
@@ -381,6 +382,18 @@ class StartPayload(SNPayload):
     # 生产执行台发起时打开：on_fail=stop 的测试项失败后弹窗询问操作员「继续后续测试 / 停止」；
     # 未勾选失败后询问重测的测试项也适用（勾了重测的弹窗自带「继续后续测试」按钮）
     ask_on_fail: bool = False
+
+
+class PartialRetestPayload(BaseModel):
+    """正式局部补测范围请求；变量继承只传变量名，取值由服务端从链快照读取。"""
+
+    mode: str
+    target_item_id: str | None = None
+    item_ids: list[str] = Field(default_factory=list)
+    include_prerequisites: bool = False
+    inherit_variables: list[str] = Field(default_factory=list)
+    confirm_hardware: bool = False
+    reason: str = Field(default="", max_length=500)
 
 
 class ConfigPayload(BaseModel):
@@ -819,10 +832,12 @@ def _effective_max_parallel() -> int:
 # 互不影响，同一流程合格后仍禁止重复测。一次测试对应一份报告；服务重启被打断、报告生成失败的运行没有报告，
 # 不算这台产品的测试次数；进了回收站的报告也不算。script_id 为空的老报告（快照里没有流程 ID）不计入任何流程。
 _ATTEMPTS_SQL = (
-    "SELECT COUNT(*) AS count FROM reports WHERE sn = ? AND script_id = ? AND deleted_at IS NULL"
+    "SELECT COUNT(*) AS count FROM reports WHERE sn = ? AND script_id = ? AND deleted_at IS NULL "
+    "AND COALESCE(report_kind, 'FULL') = 'FULL'"
 )
 _PASSED_SQL = (
-    "SELECT 1 FROM reports WHERE sn = ? AND script_id = ? AND status = 'PASS' AND deleted_at IS NULL LIMIT 1"
+    "SELECT 1 FROM reports WHERE sn = ? AND script_id = ? AND status = 'PASS' AND deleted_at IS NULL "
+    "AND COALESCE(report_kind, 'FULL') != 'PARTIAL' LIMIT 1"
 )
 
 
@@ -962,7 +977,8 @@ def _run(run_id: str, debug_actions: bool = False) -> dict[str, Any]:
         connection.execute("BEGIN")
         row = connection.execute(
             "SELECT id, sn, product_model, script_id, script_version, station, operator, status, current_item, "
-            "error, debug, started_at, finished_at FROM test_runs WHERE id = ?",
+            "error, debug, started_at, finished_at, run_kind, chain_root_run_id, chain_seq, scope_json "
+            "FROM test_runs WHERE id = ?",
             (run_id,),
         ).fetchone()
         if row is None:
@@ -975,6 +991,22 @@ def _run(run_id: str, debug_actions: bool = False) -> dict[str, Any]:
         ).fetchone()
         controls = connection.execute("SELECT * FROM control_events WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
         flash_records = connection.execute("SELECT * FROM flash_records WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+        run_kind = row["run_kind"] or "FULL"
+        scope_data: dict[str, Any] = {}
+        if row["scope_json"]:
+            try:
+                parsed_scope = json.loads(row["scope_json"])
+                if isinstance(parsed_scope, dict):
+                    scope_data = parsed_scope
+            except (TypeError, ValueError):
+                scope_data = {}
+        chain_data = None
+        if run_kind == "PARTIAL":
+            scope_ids = set(scope_data.get("resolved_item_ids") or [])
+            chain_data = build_chain_info(connection, run_id, scope_ids)
+    inherited_context = scope_data.pop("inherited_context", None)
+    if isinstance(inherited_context, dict) and "inherited_variables" not in scope_data:
+        scope_data["inherited_variables"] = list(inherited_context.keys())
     if row["debug"] and row["finished_at"] and debug and not debug.get("finished"):
         # 调试结束与本次轮询交错时，最终变量已先于结束时间写入缓存。
         debug = executor.debug_state(run_id, include_actions=debug_actions)
@@ -995,6 +1027,11 @@ def _run(run_id: str, debug_actions: bool = False) -> dict[str, Any]:
         "report_no": report["report_no"] if report else None,
         "mes_status": report["mes_status"] if report else None,
         "debug_run": bool(row["debug"]),
+        "run_kind": run_kind,
+        "chain_root_run_id": row["chain_root_run_id"] or row["id"],
+        "chain_seq": int(row["chain_seq"] or 1),
+        "scope": scope_data if run_kind == "PARTIAL" else None,
+        "chain": chain_data,
         # 终止已受理、还没落库收尾（「停止测试」点过、当前动作还没返回）：前端据此显示“正在停止”
         "aborting": executor.is_aborting(run_id),
         "debug": debug,
@@ -1058,12 +1095,20 @@ def _run(run_id: str, debug_actions: bool = False) -> dict[str, Any]:
 _REPORT_LIST_COLUMNS = (
     "id, report_no, run_id, sn, product_model, station, operator, script_name, script_version, script_id, "
     "status, summary_json, started_at, finished_at, duration_ms, mes_status, mes_attempts, mes_response, "
-    "uploaded_at, deleted_at, deleted_by"
+    "uploaded_at, deleted_at, deleted_by, report_kind, chain_root_run_id, scope_json"
 )
 
 
 def _report_list_item(row: sqlite3.Row) -> dict[str, Any]:
     """reports 行 → 列表项输出（不含完整 report_json，详情走 /api/reports/{id}）。"""
+    scope_data = None
+    if row["scope_json"]:
+        try:
+            parsed = json.loads(row["scope_json"])
+            if isinstance(parsed, dict):
+                scope_data = {k: v for k, v in parsed.items() if k != "inherited_context"}
+        except (TypeError, ValueError):
+            scope_data = None
     return {
         "id": row["id"],
         "report_no": row["report_no"],
@@ -1085,6 +1130,9 @@ def _report_list_item(row: sqlite3.Row) -> dict[str, Any]:
         "uploaded_at": row["uploaded_at"],
         "deleted_at": row["deleted_at"],
         "deleted_by": row["deleted_by"],
+        "report_kind": row["report_kind"] or "FULL",
+        "chain_root_run_id": row["chain_root_run_id"],
+        "scope": scope_data,
     }
 
 
@@ -1170,7 +1218,7 @@ def _fail_ranking(since: str) -> list[dict[str, Any]]:
     backfill: list[tuple[str, str]] = []
     for row in database.iter_rows(
         "SELECT id, product_model, fail_names_json, report_json FROM reports "
-        "WHERE deleted_at IS NULL AND status = 'FAIL' AND finished_at >= ?",
+        "WHERE deleted_at IS NULL AND COALESCE(report_kind, 'FULL') = 'FULL' AND status = 'FAIL' AND finished_at >= ?",
         (since,),
     ):
         if row["fail_names_json"]:
@@ -1206,15 +1254,17 @@ def dashboard() -> dict[str, Any]:
     today_start, today_end = local_day_bounds_utc()
     totals = database.one(
         "SELECT COUNT(*) AS total, SUM(status = 'PASS') AS passed, SUM(status = 'FAIL') AS failed "
-        "FROM reports WHERE deleted_at IS NULL"
+        "FROM reports WHERE deleted_at IS NULL AND COALESCE(report_kind, 'FULL') = 'FULL'"
     )
     today = database.one(
         "SELECT COUNT(*) AS total, SUM(status = 'PASS') AS passed, SUM(status = 'FAIL') AS failed "
-        "FROM reports WHERE deleted_at IS NULL AND finished_at >= ? AND finished_at < ?",
+        "FROM reports WHERE deleted_at IS NULL AND COALESCE(report_kind, 'FULL') = 'FULL' "
+        "AND finished_at >= ? AND finished_at < ?",
         (today_start, today_end),
     )
     recent = database.all(
-        f"SELECT {_REPORT_LIST_COLUMNS} FROM reports WHERE deleted_at IS NULL ORDER BY finished_at DESC LIMIT 8"
+        f"SELECT {_REPORT_LIST_COLUMNS} FROM reports WHERE deleted_at IS NULL "
+        "AND COALESCE(report_kind, 'FULL') = 'FULL' ORDER BY finished_at DESC LIMIT 8"
     )
     # 单步调试不算“工位正在测试”（调试不占工位、也不会在执行台上恢复）
     active = database.one(
@@ -3237,7 +3287,8 @@ def save_mes_config(payload: ConfigPayload) -> dict[str, Any]:
 def preview_mes_payload() -> dict[str, Any]:
     """报文预览：用最新一份报告（没有则用内置示例）渲染实际发送结构，不发起网络请求。"""
     row = database.one(
-        "SELECT report_json FROM reports WHERE deleted_at IS NULL ORDER BY finished_at DESC LIMIT 1"
+        "SELECT report_json FROM reports WHERE deleted_at IS NULL AND COALESCE(report_kind, 'FULL') != 'PARTIAL' "
+        "ORDER BY finished_at DESC LIMIT 1"
     )
     if row:
         report = json.loads(row["report_json"])
@@ -3428,7 +3479,7 @@ def scan_sn(payload: SNPayload, request: Request) -> dict[str, Any]:
     # 和上面两条一样只看本流程的：判定按「SN + 流程」，链接指到别的流程的报告会让人以为本流程测过
     latest_report = database.one(
         "SELECT id, report_no, status FROM reports WHERE sn = ? AND script_id = ? AND deleted_at IS NULL "
-        "ORDER BY finished_at DESC, rowid DESC LIMIT 1",
+        "AND COALESCE(report_kind, 'FULL') != 'PARTIAL' ORDER BY finished_at DESC, rowid DESC LIMIT 1",
         (sn, script["id"]),
     )
     active = database.one(
@@ -3722,8 +3773,8 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                 )
             connection.execute(
                 "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
-                "station, operator, status, debug, ask_on_fail, started_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?)",
+                "station, operator, status, debug, ask_on_fail, started_at, chain_root_run_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?)",
                 (
                     run_id,
                     sn,
@@ -3736,6 +3787,7 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                     1 if debug_run else 0,
                     1 if (payload.ask_on_fail and not debug_run) else 0,
                     started_at,
+                    run_id,
                 ),
             )
             if definition.get("schema_version", 1) == 1:
@@ -3793,6 +3845,247 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                 hub_sn_guard.remote_release(database, run_id=run_id)
         raise HTTPException(503, message) from exc
     return _run(run_id, debug_actions=debug_run)
+
+
+def _require_partial_permission(request: Request) -> None:
+    user = request.state.user
+    if user["role"] != "admin" and "production" not in user["features"]:
+        raise HTTPException(403, "局部补测需要生产测试功能权限")
+
+
+def _partial_root_row(connection: sqlite3.Connection, run_id: str) -> sqlite3.Row:
+    anchor = connection.execute("SELECT * FROM test_runs WHERE id = ?", (run_id,)).fetchone()
+    if anchor is None:
+        raise HTTPException(404, "测试运行记录不存在")
+    root_id = anchor["chain_root_run_id"] or anchor["id"]
+    root = connection.execute("SELECT * FROM test_runs WHERE id = ?", (root_id,)).fetchone()
+    if root is None:
+        raise HTTPException(404, "链根测试运行不存在")
+    return root
+
+
+def _validate_partial_chain_state(connection: sqlite3.Connection, root_id: str) -> tuple[sqlite3.Row, dict[str, Any]]:
+    root = connection.execute("SELECT * FROM test_runs WHERE id = ?", (root_id,)).fetchone()
+    if root is None:
+        raise HTTPException(404, "链根测试运行不存在")
+    if root["debug"]:
+        raise HTTPException(422, "调试运行不能发起正式局部补测")
+    chain = build_chain_info(connection, root_id)
+    assert chain is not None
+    if root["chain_closed_at"] or (chain["effective_status"] == "PASS" and chain["partial_count"] > 0):
+        raise HTTPException(409, "该补测链已闭环，如需重测请走整机复测")
+    if root["status"] == "PASS" and chain["partial_count"] == 0:
+        raise HTTPException(422, "根运行已测试合格且未形成补测链，请使用整机复测")
+    return root, chain
+
+
+def _check_partial_plan_scope(plan: dict[str, Any]) -> None:
+    if not plan["resolved_item_ids"]:
+        raise HTTPException(422, "局部补测范围为空，请选择有效的测试项")
+    if plan["missing_variables"]:
+        names = "、".join(item["variable"] for item in plan["missing_variables"])
+        raise HTTPException(422, f"存在未解决的前序变量依赖：{names}，请补齐前置测试或继承变量")
+    blocking = [
+        item["message"] for item in plan["hardware_checks"]
+        if item.get("blocking") and item.get("ok") is False
+    ]
+    if blocking:
+        raise HTTPException(409, "硬件只读预检未通过：" + "；".join(blocking))
+
+
+def _compute_partial_plan(
+    connection: sqlite3.Connection,
+    root: sqlite3.Row,
+    payload: PartialRetestPayload,
+    hardware_checks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    definition = json.loads(root["script_snapshot_json"])
+    try:
+        plan = build_partial_plan(
+            connection,
+            root["id"],
+            payload.model_dump(),
+            resource_conflict="" if hardware_checks is not None else _flow_resource_conflict(definition),
+            hardware_checks=hardware_checks,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return plan
+
+
+@app.post("/api/test-runs/{run_id}/partial-plan")
+def partial_retest_plan(run_id: str, payload: PartialRetestPayload, request: Request) -> dict[str, Any]:
+    """计算局部补测范围、前置依赖、变量继承与设备只读预检（不改任何运行状态）。"""
+    _require_partial_permission(request)
+    with database.session() as connection:
+        root = _partial_root_row(connection, run_id)
+        plan = _compute_partial_plan(connection, root, payload)
+    return {key: value for key, value in plan.items() if not key.startswith("_")}
+
+
+@app.post("/api/test-runs/{run_id}/partial", status_code=201)
+def start_partial_retest(run_id: str, payload: PartialRetestPayload, request: Request) -> dict[str, Any]:
+    """启动正式局部补测：以根运行快照执行服务端重新解析的范围。"""
+    _require_partial_permission(request)
+    with database.session() as connection:
+        initial_root = _partial_root_row(connection, run_id)
+        _validate_partial_chain_state(connection, initial_root["id"])
+        if not payload.confirm_hardware:
+            raise HTTPException(422, "请先确认补测设备状态并勾选 confirm_hardware")
+        plan = _compute_partial_plan(connection, initial_root, payload)
+        _check_partial_plan_scope(plan)
+
+    root_id = initial_root["id"]
+    definition = json.loads(initial_root["script_snapshot_json"])
+    new_run_id = new_id("run")
+    owner = f"run:{new_run_id}"
+    conflict = _flow_resource_conflict(definition) or RESOURCES.bind(
+        owner,
+        f"局部补测（SN {initial_root['sn']}）",
+        _flow_resource_keys(definition),
+    )
+    if conflict:
+        RESOURCES.release(owner)
+        raise HTTPException(409, f"无法开始局部补测：{conflict}")
+
+    try:
+        with database.transaction() as connection:
+            root, chain = _validate_partial_chain_state(connection, root_id)
+            chain_running = connection.execute(
+                "SELECT id FROM test_runs WHERE (chain_root_run_id = ? OR id = ?) AND status = 'RUNNING' LIMIT 1",
+                (root_id, root_id),
+            ).fetchone()
+            if chain_running is not None:
+                raise HTTPException(409, "补测链内有正在执行的运行，请等待完成后再试")
+            limit = int(database.setting("partial_retest_limit", 10) or 0)
+            partial_count = connection.execute(
+                "SELECT COUNT(*) AS count FROM test_runs WHERE (chain_root_run_id = ? OR id = ?) AND run_kind = 'PARTIAL'",
+                (root_id, root_id),
+            ).fetchone()["count"]
+            if limit >= 0 and partial_count >= limit:
+                raise HTTPException(409, f"该补测链局部补测次数已达上限（{partial_count}/{limit}）")
+
+            fresh_plan = _compute_partial_plan(connection, root, payload, plan["hardware_checks"])
+            _check_partial_plan_scope(fresh_plan)
+            station = root["station"]
+            sn = root["sn"]
+            blocking = connection.execute(
+                "SELECT debug FROM test_runs WHERE station = ? AND status = 'RUNNING' LIMIT 1", (station,),
+            ).fetchone()
+            if blocking is not None:
+                raise HTTPException(409, "当前工位有测试或调试正在执行")
+            sn_running = connection.execute(
+                "SELECT station FROM test_runs WHERE status = 'RUNNING' AND sn = ? AND station != ?",
+                (sn, station),
+            ).fetchone()
+            if sn_running is not None:
+                raise HTTPException(409, f"该 SN 正在其他工位（{sn_running['station']}）测试中")
+            max_parallel = _effective_max_parallel()
+            running_count = connection.execute(
+                "SELECT COUNT(*) AS count FROM test_runs WHERE status = 'RUNNING'"
+            ).fetchone()["count"]
+            if running_count >= max_parallel:
+                raise HTTPException(409, f"已达最大并行测试数（{running_count}/{max_parallel}）")
+            existing_product = connection.execute(
+                "SELECT product_model FROM products WHERE sn = ?", (sn,),
+            ).fetchone()
+            started_at = utc_now()
+            if existing_product is None:
+                connection.execute(
+                    "INSERT INTO products(sn, product_model, first_seen_at) VALUES (?, ?, ?)",
+                    (sn, root["product_model"], started_at),
+                )
+            elif existing_product["product_model"] and existing_product["product_model"] != root["product_model"]:
+                raise HTTPException(409, "该 SN 已绑定其它产品型号，与根运行不一致")
+            elif not existing_product["product_model"]:
+                connection.execute(
+                    "UPDATE products SET product_model = ? WHERE sn = ?", (root["product_model"], sn),
+                )
+
+            next_seq_row = connection.execute(
+                "SELECT COALESCE(MAX(chain_seq), 1) + 1 AS next_seq FROM test_runs WHERE chain_root_run_id = ? OR id = ?",
+                (root_id, root_id),
+            ).fetchone()
+            next_seq = int(next_seq_row["next_seq"] or 2)
+            scope = {
+                "mode": fresh_plan["mode"],
+                "target_item_id": fresh_plan["target_item_id"],
+                "target_node_id": fresh_plan["target_node_id"],
+                "item_ids": list(payload.item_ids),
+                "resolved_item_ids": fresh_plan["resolved_item_ids"],
+                "resolved_node_ids": fresh_plan["resolved_node_ids"],
+                "prerequisite_item_ids": fresh_plan["prerequisite_item_ids"],
+                "inherited_context": fresh_plan["_inherited_context"],
+                "inherited_variables": fresh_plan["inherited_variables"],
+                "inherit_sources": fresh_plan["_inherit_sources"],
+                "reason": payload.reason,
+                "confirmed_checks": fresh_plan["hardware_checks"],
+            }
+            scope_text = json_dumps(scope)
+            connection.execute(
+                "INSERT INTO test_runs(id, sn, product_model, script_id, script_version, script_snapshot_json, "
+                "station, operator, status, debug, ask_on_fail, started_at, run_kind, chain_root_run_id, chain_seq, scope_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 0, 0, ?, 'PARTIAL', ?, ?, ?)",
+                (
+                    new_run_id, sn, root["product_model"], root["script_id"], root["script_version"],
+                    root["script_snapshot_json"], station, request.state.user["username"], started_at,
+                    root_id, next_seq, scope_text,
+                ),
+            )
+            if definition.get("schema_version", 1) == 1:
+                resolved_ids = set(fresh_plan["resolved_item_ids"])
+                for sequence, step in enumerate(definition.get("steps") or []):
+                    if step.get("disabled") or step["id"] not in resolved_ids:
+                        continue
+                    connection.execute(
+                        "INSERT INTO test_items(run_id, item_id, node_id, path, item_name, sequence, status) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'PENDING')",
+                        (new_run_id, step["id"], step["id"], step["id"], step["name"], sequence),
+                    )
+    except sqlite3.IntegrityError as exc:
+        RESOURCES.release(owner)
+        raise HTTPException(409, "补测链或工位状态冲突，请刷新后重试") from exc
+    except Exception:
+        RESOURCES.release(owner)
+        raise
+
+    try:
+        executor.submit(new_run_id)
+    except Exception as exc:
+        log_exception()
+        message = "局部补测任务未能启动，请稍后重试"
+        try:
+            with database.transaction() as connection:
+                finished = utc_now()
+                connection.execute(
+                    "UPDATE test_items SET status = 'FAIL', message = ?, finished_at = ? "
+                    "WHERE run_id = ? AND status = 'PENDING' AND skipped = 0",
+                    (message, finished, new_run_id),
+                )
+                connection.execute(
+                    "UPDATE test_runs SET status = 'FAIL', error = ?, finished_at = ? "
+                    "WHERE id = ? AND status = 'RUNNING'",
+                    (message, finished, new_run_id),
+                )
+        finally:
+            executor.discard_unstarted(new_run_id)
+            RESOURCES.release(owner)
+        raise HTTPException(503, message) from exc
+    return _run(new_run_id)
+
+
+@app.get("/api/test-runs/{run_id}/chain")
+def get_test_run_chain(run_id: str, request: Request) -> dict[str, Any]:
+    """查询补测链完整有效结果；路径参数可传链内任意 run id。"""
+    _require_partial_permission(request)
+    with database.session() as connection:
+        root = _partial_root_row(connection, run_id)
+        chain = build_chain_info(connection, root["id"])
+    if chain is None:
+        raise HTTPException(404, "补测链不存在")
+    return chain
 
 
 @app.get("/api/test-runs/active")
@@ -3973,11 +4266,19 @@ def _require_admin(request: Request, message: str) -> None:
 
 def _report_filters(
     sn: str = "", status: str = "", mes_status: str = "", product_model: str = "", station: str = "",
-    date_from: str = "", date_to: str = "",
+    date_from: str = "", date_to: str = "", include_partial: bool = False, report_kind: str = "",
 ) -> tuple[list[str], list[Any]]:
     """报告列表/导出共用的筛选条件（SQL 片段列表与参数）。"""
     conditions: list[str] = []
     params: list[Any] = []
+    kind_filter = report_kind.strip().upper()
+    if kind_filter:
+        if kind_filter not in {"FULL", "PARTIAL", "CHAIN"}:
+            raise HTTPException(422, "report_kind 只能是 FULL / PARTIAL / CHAIN")
+        conditions.append("COALESCE(report_kind, 'FULL') = ?")
+        params.append(kind_filter)
+    elif not include_partial:
+        conditions.append("COALESCE(report_kind, 'FULL') != 'PARTIAL'")
     if sn.strip():
         conditions.append("sn LIKE ?")
         params.append(f"%{sn.strip()}%")
@@ -4020,6 +4321,8 @@ def list_reports(
     date_to: str = "",
     deleted: bool = False,
     include_revision: bool = False,
+    include_partial: bool = False,
+    report_kind: str = "",
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
@@ -4029,7 +4332,9 @@ def list_reports(
     """
     if deleted:
         _require_admin(request, "只有管理员可以查看回收站")
-    conditions, params = _report_filters(sn, status, mes_status, product_model, station, date_from, date_to)
+    conditions, params = _report_filters(
+        sn, status, mes_status, product_model, station, date_from, date_to, include_partial, report_kind,
+    )
     conditions.append("deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL")
     where = f"WHERE {' AND '.join(conditions)}"
     extra = {}
@@ -4040,7 +4345,7 @@ def list_reports(
             f"SELECT {_REPORT_LIST_COLUMNS} FROM reports {where} ORDER BY finished_at DESC LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
-        if deleted and include_revision and len(conditions) == 1:
+        if deleted and include_revision:
             extra["trash_revision"] = trash_revision(connection)
     return {"total": total, "items": [_report_list_item(row) for row in rows], **extra}
 
@@ -4054,9 +4359,13 @@ def export_reports(
     station: str = "",
     date_from: str = "",
     date_to: str = "",
+    include_partial: bool = False,
+    report_kind: str = "",
 ) -> PlainTextResponse:
     """导出报告列表为 CSV（当前筛选条件下的全部报告，每份报告一行，带 BOM，Excel 可直接打开）。"""
-    conditions, params = _report_filters(sn, status, mes_status, product_model, station, date_from, date_to)
+    conditions, params = _report_filters(
+        sn, status, mes_status, product_model, station, date_from, date_to, include_partial, report_kind,
+    )
     conditions.append("deleted_at IS NULL")
     where = f"WHERE {' AND '.join(conditions)}"
     rows = database.iter_rows(f"SELECT {_REPORT_LIST_COLUMNS} FROM reports {where} ORDER BY finished_at DESC", tuple(params))
@@ -4134,8 +4443,13 @@ def get_upload_logs(report_id: str, request: Request) -> list[dict[str, Any]]:
 def upload_report(report_id: str, request: Request) -> dict[str, Any]:
     """手动上传/重试上传报告到 MES；报告不存在 404、正在上传 409、失败 502 并保留响应原文。"""
     row = _report_row(report_id, request)
+    user = request.state.user
+    if user["role"] != "admin" and "mes" not in user["features"]:
+        raise HTTPException(403, "报告重传 MES 需要 MES 操作权限")
     if row["deleted_at"]:
         raise HTTPException(409, "报告已在回收站里，请先恢复再上传 MES")
+    if (row["report_kind"] or "FULL") == "PARTIAL":
+        raise HTTPException(422, "局部范围报告不能单独上传 MES，请使用补测闭环后的链报告")
     try:
         return MESUploader(database).upload(report_id)
     except MESUploadInProgress as exc:
@@ -4763,12 +5077,14 @@ def hub_backfill_data(payload: HubBackfillPayload, request: Request) -> dict[str
         params.append(until_end)
     clause = " AND ".join(where)
     total = database.one(
-        f"SELECT COUNT(*) AS count FROM reports JOIN test_runs r ON r.id = reports.run_id WHERE {clause}",
+        f"SELECT COUNT(*) AS count FROM reports JOIN test_runs r ON r.id = reports.run_id "
+        f"WHERE {clause} AND COALESCE(reports.report_kind, 'FULL') != 'PARTIAL'",
         tuple(params),
     )["count"]
     rows = database.all(
         f"SELECT reports.* FROM reports JOIN test_runs r ON r.id = reports.run_id "
-        f"WHERE {clause} ORDER BY reports.finished_at LIMIT 2000",
+        f"WHERE {clause} AND COALESCE(reports.report_kind, 'FULL') != 'PARTIAL' "
+        "ORDER BY reports.finished_at LIMIT 2000",
         tuple(params),
     )
     queued = 0

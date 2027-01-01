@@ -6,11 +6,14 @@ import { formatDuration, formatTime, mesStatusText, parseStepProgress, type Step
 import { formatItemExpected, formatReportActual } from "../lib/reportItemView";
 import { playFail, playPass, playTick } from "../lib/sound";
 import { useScrollFollow } from "../lib/scrollFollow";
-import type { DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "../lib/types";
-import { previewRunTestNodes } from "../flow/preview";
+import type { ChainInfo, ChainItem, DashboardData, RunItem, ScanResult, ScriptInfo, TestRun } from "../lib/types";
+import { previewRunTestEntries } from "../flow/preview";
+import { defaultFocusItemId, fromNonSkipCount, rowIdentity, type PartialTargetOption } from "../lib/partialRetest";
 import InteractionModal from "../components/InteractionModal.vue";
 import CameraLiveModal from "../components/CameraLiveModal.vue";
 import ItemChartModal from "../components/ItemChartModal.vue";
+import PartialRetestModal from "../components/PartialRetestModal.vue";
+import ChainRecordsModal from "../components/ChainRecordsModal.vue";
 import { extractItemCharts, visibleItemPrints, type ResolvedItemChart } from "../lib/itemCharts";
 import StatusBadge from "../components/StatusBadge.vue";
 import NavIcon from "../components/NavIcon.vue";
@@ -32,6 +35,13 @@ import { toast, toastOnce } from "../stores/toast";
 const dashboard = ref<DashboardData | null>(null);
 const chartModalState = ref<{ title: string; charts: ResolvedItemChart[] } | null>(null);
 const run = ref<TestRun | null>(null);
+const chain = ref<ChainInfo | null>(null);
+const focusItemId = ref("");
+let focusManual = false;
+const partialModalOpen = ref(false);
+const partialModalMode = ref<"from" | "only" | "selected">("from");
+const partialModalItemId = ref("");
+const chainModalOpen = ref(false);
 const autoChartShown = new Set<string>();
 function itemChartsOf(item: RunItem): ResolvedItemChart[] {
   return extractItemCharts(item);
@@ -213,32 +223,222 @@ watch(() => run.value?.script_id ?? currentScript.value?.id, async (scriptId, _,
   }
 }, { immediate: true });
 
-/** 测试项列表：始终显示流程里的全部测试项。
- *  未运行时是 PENDING 预览（屏蔽项 SKIP）；运行中/结束后把执行记录按名字叠到定义上——
- *  终止/失败提前收场时 run.items 只登记了执行到的项，剩余项按「待测」补齐，员工能拉到底看还有哪些没测。 */
+const chainViewActive = computed(() => Boolean(chain.value && (chain.value.partial_count > 0 || run.value?.run_kind === "PARTIAL")));
+const chainMap = computed(() => {
+  const map = new Map<string, ChainItem>();
+  for (const item of chain.value?.items || []) map.set(item.item_id, item);
+  return map;
+});
+
+function chainItemStatus(item: ChainItem): string {
+  return item.status === "SKIP" ? "SKIP" : item.untested ? "PENDING" : item.status;
+}
+
+function chainItemToRunItem(item: ChainItem): RunItem {
+  return {
+    item_id: item.item_id,
+    node_id: item.node_id,
+    path: item.path || item.item_id,
+    name: item.name,
+    status: chainItemStatus(item),
+    actual: item.actual,
+    expected: item.expected,
+    message: item.message || (item.untested && item.status !== "SKIP" ? "尚未执行（从未在本次运行或补测链中执行）" : undefined),
+    duration_ms: item.duration_ms,
+    assertions: item.assertions,
+    prints: item.prints,
+    iteration: item.iteration ?? undefined,
+  };
+}
+
+/** 测试项列表：普通运行把执行记录按 item_id/path 优先、名字兜底叠到流程定义上；
+ *  局部补测链视图直接使用链上最新有效快照，保留每项原结果并补齐未测范围。 */
 const tableItems = computed<RunItem[]>(() => {
+  if (chainViewActive.value && chain.value?.items.length) return chain.value.items.map(chainItemToRunItem);
   if (!currentDefinition.value) return run.value?.items ?? [];
-  const full = previewRunTestNodes(currentDefinition.value, run.value?.controls);
-  const pendingItem = (step: { name: string; disabled?: boolean; actions?: { type: string; expected?: any }[] }): RunItem => ({
+  const isV1 = Number(currentDefinition.value?.schema_version || 1) === 1;
+  const entries = previewRunTestEntries(currentDefinition.value, run.value?.controls);
+  const pendingItem = (
+    step: { id: string; name: string; disabled?: boolean; actions?: { type: string; expected?: any }[] },
+    path: string,
+  ): RunItem => ({
+    item_id: isV1 ? step.id : path,
+    node_id: step.id,
+    path,
     name: step.name,
     status: step.disabled ? "SKIP" : "PENDING",
     message: step.disabled ? "已屏蔽（流程设置）" : undefined,
     expected: step.actions?.find((action) => action.type === "assert")?.expected,
   });
-  if (!run.value) return full.map(pendingItem);
+  if (!run.value) return entries.map((entry) => pendingItem(entry.node, entry.path));
   const remaining = [...run.value.items];
-  const rows = full.map((step) => {
-    const index = remaining.findIndex((item) => item.name === step.name);
-    if (index === -1) return pendingItem(step);
-    const [matched] = remaining.splice(index, 1);
-    return matched;
+  const takeMatch = (index: number): RunItem | null => index >= 0 ? (remaining.splice(index, 1)[0] ?? null) : null;
+  const rows = entries.map((entry) => {
+    const expectedId = isV1 ? entry.node.id : entry.path;
+    let index = remaining.findIndex((item) => Boolean(item.item_id) && item.item_id === expectedId);
+    if (index === -1) index = remaining.findIndex((item) => Boolean(item.path) && item.path === entry.path);
+    if (index === -1) index = remaining.findIndex((item) => Boolean(item.item_id) && item.item_id === entry.path);
+    if (index === -1) index = remaining.findIndex((item) => item.name === entry.node.name);
+    return takeMatch(index) || pendingItem(entry.node, entry.path);
   });
-  // 执行记录里有、当前流程定义里对不上号的（历史运行改名等）：补在末尾，不丢记录
   return [...rows, ...remaining];
 });
 
+const canPartialRetest = computed(() => {
+  const current = run.value;
+  if (!current || current.status === "RUNNING") return false;
+  if (chain.value) return chain.value.effective_status !== "PASS";
+  if (current.status === "PASS") return false;
+  return current.status === "FAIL" || tableItems.value.some((item) => item.status === "PENDING");
+});
+
+const partialMode = computed(() => Boolean(
+  run.value && (run.value.run_kind === "PARTIAL" || (chain.value && chain.value.partial_count > 0)),
+));
+
+type PartialBannerKind = "partial-running" | "partial-pass" | "partial-incomplete" | "partial-fail";
+const partialBannerKind = computed<PartialBannerKind | null>(() => {
+  const current = run.value;
+  if (!current || !partialMode.value) return null;
+  if (current.status === "RUNNING") return "partial-running";
+  if (chain.value?.effective_status === "PASS") return "partial-pass";
+  if (chain.value?.effective_status === "INCOMPLETE" && current.status === "PASS") return "partial-incomplete";
+  return "partial-fail";
+});
+
+const rootReportId = computed(() =>
+  chain.value?.root_report_id || chain.value?.runs.find((entry) => entry.report_id)?.report_id || "");
+
+const focusRowIndex = computed(() => tableItems.value.findIndex((item) => rowIdentity(item) === focusItemId.value));
+const effectiveFocusIndex = computed(() => focusRowIndex.value >= 0 ? focusRowIndex.value : 0);
+const focusItem = computed(() => tableItems.value[effectiveFocusIndex.value] || null);
+const focusSeqLabel = computed(() => String(effectiveFocusIndex.value + 1).padStart(2, "0"));
+const focusFromCount = computed(() => fromNonSkipCount(tableItems.value, effectiveFocusIndex.value));
+
+const firstUntestedIndex = computed(() => tableItems.value.findIndex((item) => {
+  const chainItem = chainMap.value.get(rowIdentity(item));
+  return chainItem ? chainItem.untested && chainItem.status !== "SKIP" : item.status === "PENDING";
+}));
+const untestedTargetIndex = computed(() => firstUntestedIndex.value >= 0 ? firstUntestedIndex.value : effectiveFocusIndex.value);
+const untestedSeqLabel = computed(() => String(untestedTargetIndex.value + 1).padStart(2, "0"));
+const untestedFromCount = computed(() => fromNonSkipCount(tableItems.value, untestedTargetIndex.value));
+const untestedTargetItemId = computed(() => {
+  const item = tableItems.value[untestedTargetIndex.value];
+  return item ? rowIdentity(item) : focusItemId.value;
+});
+
+const currentScopeIds = computed(() => {
+  const ids = new Set<string>();
+  const resolved = run.value?.scope?.resolved_item_ids;
+  if (resolved?.length) {
+    for (const id of resolved) ids.add(id);
+    return ids;
+  }
+  for (const item of chain.value?.items || []) {
+    if (item.in_scope_current) ids.add(item.item_id);
+  }
+  if (ids.size) return ids;
+  for (const item of run.value?.items || []) ids.add(item.item_id || rowIdentity(item));
+  return ids;
+});
+const partialScopeCount = computed(() => currentScopeIds.value.size || run.value?.items.length || 0);
+
+function isRowOutOfScope(item: RunItem): boolean {
+  if (run.value?.status !== "RUNNING" || run.value.run_kind !== "PARTIAL") return false;
+  return !currentScopeIds.value.has(rowIdentity(item));
+}
+
+function partialSourceLabel(item: RunItem): string {
+  const chainItem = chainMap.value.get(rowIdentity(item));
+  if (!chainItem || chainItem.source_run_kind !== "PARTIAL") return "";
+  return `补测更新 · 第 ${chainItem.source_chain_seq || chainItem.execution_count || 1} 次`;
+}
+
+function onRowClick(event: MouseEvent, item: RunItem) {
+  const target = event.target as HTMLElement | null;
+  if (target?.closest("button, a, details, summary, input, select, textarea")) return;
+  focusManual = true;
+  focusItemId.value = rowIdentity(item);
+}
+
+function openPartialModal(nextMode: "from" | "only" | "selected", itemId: string) {
+  if (!run.value) return;
+  partialModalMode.value = nextMode;
+  partialModalItemId.value = itemId || (focusItem.value ? rowIdentity(focusItem.value) : "");
+  partialModalOpen.value = true;
+}
+
+function openPartialFromFocus() {
+  if (!focusItem.value) return;
+  openPartialModal("from", rowIdentity(focusItem.value));
+}
+
+function openPartialOnlyFocus() {
+  if (!focusItem.value) return;
+  openPartialModal("only", rowIdentity(focusItem.value));
+}
+
+function openChainRecords() {
+  chainModalOpen.value = true;
+}
+
+const chainModalRunId = computed(() => run.value?.id || chain.value?.root_run_id || "");
+const partialTargetOptions = computed<PartialTargetOption[]>(() => {
+  const source = chain.value?.items?.length
+    ? chain.value.items.map((item) => ({
+      item_id: item.item_id,
+      node_id: item.node_id,
+      name: item.name,
+      status: chainItemStatus(item),
+    }))
+    : tableItems.value.map((item) => ({
+      item_id: rowIdentity(item),
+      node_id: item.node_id,
+      name: item.name,
+      status: item.status,
+    }));
+  return source.map((option, index) => ({ ...option, index }));
+});
+
+async function refreshChain(runId: string): Promise<void> {
+  try {
+    const info = await api<ChainInfo>(`/api/test-runs/${runId}/chain`);
+    const current = run.value;
+    if (!current) return;
+    if (current.id === runId || info.runs.some((entry) => entry.run_id === current.id)) {
+      chain.value = info;
+      if (!focusManual) focusItemId.value = currentDefaultFocus();
+    }
+  } catch {
+    /* 链信息暂不可用时保留当前执行记录视图 */
+  }
+}
+
+function onPartialStarted(created: TestRun) {
+  partialModalOpen.value = false;
+  stopPolling();
+  run.value = created;
+  scan.value = null;
+  stopping.value = false;
+  focusManual = false;
+  if (created.chain) chain.value = created.chain;
+  scanFeedback.value = { kind: "", message: `正在局部补测 ${created.sn}，请勿断开产品连接` };
+  focusItemId.value = currentDefaultFocus();
+  void refreshChain(created.id);
+  void pollRun();
+}
+
+
+
 const progress = computed(() => {
   if (!run.value) return 0;
+  if (run.value.run_kind === "PARTIAL" && chain.value?.items.length) {
+    const scoped = chain.value.items.filter((item) => currentScopeIds.value.has(item.item_id));
+    if (scoped.length) {
+      const completed = scoped.filter((item) => !item.untested && ["PASS", "FAIL", "SKIP"].includes(item.status)).length;
+      return (completed / scoped.length) * 100;
+    }
+  }
   // SKIP 也是“这一项已经处理完”（屏蔽项不执行），进度条不能停在半截
   const completed = run.value.items.filter((item) => ["PASS", "FAIL", "SKIP"].includes(item.status)).length;
   return run.value.items.length ? (completed / run.value.items.length) * 100 : 0;
@@ -249,11 +449,22 @@ const overallBadge = computed(() => {
   return scan.value ? "BOUND" : "READY";
 });
 
-/** 结果横幅的状态：等待扫码 / 已绑定可开始 / 已绑定但不能开始 / 测试中 / 合格 / 不合格。 */
+/** 结果横幅的状态：等待扫码 / 已绑定可开始 / 已绑定但不能开始 / 测试中 / 合格 / 不合格 / 补测未闭环。 */
 const resultState = computed(() => {
+  if (partialBannerKind.value === "partial-running") return "running";
+  if (partialBannerKind.value === "partial-pass") return "pass";
+  if (partialBannerKind.value === "partial-incomplete") return "incomplete";
+  if (partialBannerKind.value === "partial-fail") return "fail";
   if (run.value) return run.value.status === "RUNNING" ? "running" : run.value.status.toLowerCase();
   if (scan.value) return scan.value.can_start ? "ready" : "blocked";
   return "idle";
+});
+
+const bannerIcon = computed(() => {
+  if (partialBannerKind.value === "partial-running") return "refresh";
+  if (resultState.value === "pass") return "check-circle";
+  if (resultState.value === "fail" || resultState.value === "blocked" || resultState.value === "incomplete") return "alert";
+  return "scan";
 });
 
 /** 正在执行的测试项（横幅里显示当前走到哪一步）。 */
@@ -267,6 +478,27 @@ const currentStepProgress = computed(() => runningProgress(currentItem.value));
 /** 第一条自己失败的测试项（“前序测试失败，本项未执行”的不算）：横幅里直接告诉操作员坏在哪。 */
 const firstFailure = computed(() =>
   run.value?.items.find((item) => item.status === "FAIL" && !String(item.message || "").includes("未执行")) || null);
+
+function currentDefaultFocus(): string {
+  return defaultFocusItemId({
+    firstFailureId: firstFailure.value ? rowIdentity(firstFailure.value) : "",
+    chainItems: chainViewActive.value ? chain.value?.items : null,
+    fallbackIdentities: tableItems.value.map((item) => rowIdentity(item)),
+  });
+}
+
+watch(() => run.value?.id, (id, previousId) => {
+  if (id && id !== previousId) {
+    focusManual = false;
+    focusItemId.value = currentDefaultFocus();
+  }
+});
+watch(tableItems, (rows) => {
+  if (!rows.length) return;
+  if (!focusItemId.value || !rows.some((item) => rowIdentity(item) === focusItemId.value)) {
+    focusItemId.value = currentDefaultFocus();
+  }
+});
 
 /** 失败 / 异常的测试项数：表头直接给操作员一个数，不用逐行找。 */
 const failedCount = computed(() =>
@@ -405,6 +637,10 @@ function resetConsole() {
   scanSeq++;
   stopPolling();
   run.value = null;
+  chain.value = null;
+  focusItemId.value = "";
+  focusManual = false;
+  partialModalOpen.value = false;
   scan.value = null;
   sn.value = "";
   stopping.value = false;
@@ -456,6 +692,9 @@ async function scanSn() {
     // 上一台已经测完：扫到新 SN 就先把它的结果清掉，别让表格和横幅还停在上一台上
     if (run.value) stopPolling();
     run.value = null;
+    chain.value = null;
+    focusItemId.value = "";
+    focusManual = false;
     scan.value = result;
     sn.value = result.sn;
     scanFeedback.value = result.can_start
@@ -492,6 +731,9 @@ async function startTest() {
       body: { sn: scan.value.sn, script_id: script.id, station: selectedStation.value || undefined, ask_on_fail: true },
     });
     if (token !== pollToken) return; // 请求期间执行台已被清空
+    chain.value = null;
+    focusItemId.value = "";
+    focusManual = false;
     run.value = created;
     scanFeedback.value = { kind: "", message: `正在测试 ${created.sn}，请勿断开产品连接` };
     pollRun();
@@ -516,10 +758,13 @@ async function stopTest() {
   const runId = run.value.id;
   const token = pollToken;
   const stillRunning = () => token === pollToken && run.value?.id === runId && running.value;
+  const isPartial = run.value.run_kind === "PARTIAL" || partialMode.value;
   const ok = await confirmDialog({
-    title: "停止测试",
-    message: `确定停止 ${run.value.sn} 的本次测试？将立即停止当前设备指令并执行收尾清理（关灯/停补发），本次测试按人为终止记为不合格。`,
-    confirmLabel: "停止测试",
+    title: isPartial ? "停止局部补测" : "停止测试",
+    message: isPartial
+      ? `确定停止 ${run.value.sn} 的本次局部补测？将立即停止当前设备指令并执行收尾清理，本次局部补测按人为终止记为失败，补测链已确认的原结果仍保留。`
+      : `确定停止 ${run.value.sn} 的本次测试？将立即停止当前设备指令并执行收尾清理（关灯/停补发），本次测试按人为终止记为不合格。`,
+    confirmLabel: isPartial ? "停止补测" : "停止测试",
     danger: true,
   });
   if (!ok || !stillRunning()) return;
@@ -551,23 +796,41 @@ async function pollRun() {
     const result = await api<TestRun>(`/api/test-runs/${runId}`);
     if (token !== pollToken) return;
     run.value = result;
+    if (result.chain) chain.value = result.chain;
     if (result.status === "RUNNING") {
       // 停止受理后 run.aborting 会带过来：本地 stopping 与它对齐（页面刷新恢复后也一致）
       stopping.value = Boolean(result.aborting);
-      scanFeedback.value = { kind: "", message: `正在测试 ${result.sn}，请勿断开产品连接` };
+      scanFeedback.value = {
+        kind: "",
+        message: result.run_kind === "PARTIAL" ? `正在局部补测 ${result.sn}，请勿断开产品连接` : `正在测试 ${result.sn}，请勿断开产品连接`,
+      };
       pollTimer = window.setTimeout(pollRun, 450);
     } else {
       // 一台测完：清掉扫码预检，开始按钮回到不可用——下一台要重新扫码，不能凭旧预检直接开测
       stopping.value = false;
       scan.value = null;
+      const isPartialRun = result.run_kind === "PARTIAL" || Boolean(partialMode.value);
+      const effectiveStatus = result.chain?.effective_status || chain.value?.effective_status || "";
       scanFeedback.value = {
-        kind: result.status === "PASS" ? "success" : "error",
-        message: result.report_no ? `报告 ${result.report_no} 已生成` : "测试结束，报告尚未生成",
+        kind: isPartialRun ? (effectiveStatus === "PASS" ? "success" : "error") : (result.status === "PASS" ? "success" : "error"),
+        message: isPartialRun && effectiveStatus !== "PASS" && result.status === "PASS"
+          ? "本次局部补测通过，整机仍有未测项尚未闭环"
+          : (result.report_no ? `报告 ${result.report_no} 已生成` : (isPartialRun ? "局部补测结束" : "测试结束，报告尚未生成")),
         reportId: result.report_id || undefined,
       };
-      // 声音 + 看板刷新 + 焦点回到扫码框：操作员不看屏幕也知道结果，直接扫下一台
-      if (result.status === "PASS") playPass();
-      else playFail();
+      if (isPartialRun) {
+        if (effectiveStatus === "PASS") playPass();
+        else if (result.status === "PASS") playTick();
+        else playFail();
+        await refreshChain(result.id);
+        if (token !== pollToken) return;
+        focusItemId.value = currentDefaultFocus();
+        void nextTick(revealCursor);
+      } else {
+        if (result.status === "PASS") playPass();
+        else playFail();
+        focusItemId.value = currentDefaultFocus();
+      }
       data.reportsVersion += 1;
       loadDashboard();
       // 等界面更新完再聚焦：此刻扫码框还是禁用状态（测试中禁用），同步调用 focus() 不会生效
@@ -587,6 +850,9 @@ async function resumeRun(runId: string, seq: number) {
   const result = await api<TestRun>(`/api/test-runs/${runId}`);
   if (token !== pollToken || seq !== scanSeq) return;
   run.value = result;
+  chain.value = result.chain || null;
+  focusManual = false;
+  focusItemId.value = "";
   stopping.value = Boolean(result.aborting);
   selectedScriptId.value = result.script_id;
   const boundScript = data.scripts.find((item) => item.id === result.script_id);
@@ -597,8 +863,10 @@ async function resumeRun(runId: string, seq: number) {
   sn.value = result.sn;
   scan.value = { sn: result.sn, can_start: false, message: "", report: null } as ScanResult;
   scanFeedback.value = result.status === "RUNNING"
-    ? { kind: "", message: `正在测试 ${result.sn}，请勿断开产品连接` }
+    ? { kind: "", message: result.run_kind === "PARTIAL" ? `正在局部补测 ${result.sn}，请勿断开产品连接` : `正在测试 ${result.sn}，请勿断开产品连接` }
     : { kind: result.status === "PASS" ? "success" : "error", message: `报告 ${result.report_no || ""} 已与 ${result.sn} 绑定`, reportId: result.report_id || undefined };
+  if (result.run_kind === "PARTIAL" || result.chain || result.status !== "RUNNING") await refreshChain(result.id);
+  if (token !== pollToken || seq !== scanSeq || run.value?.id !== result.id) return;
   if (result.status === "RUNNING") pollRun();
 }
 
@@ -705,10 +973,27 @@ onUnmounted(() => {
       <!-- 结果横幅：通栏大字，隔几米也看得出合格 / 不合格 -->
       <div class="result-banner" :class="resultState" aria-live="polite">
         <span class="banner-icon">
-          <NavIcon :name="resultState === 'pass' ? 'check-circle' : resultState === 'fail' || resultState === 'blocked' ? 'alert' : 'scan'" />
+          <NavIcon :name="bannerIcon" />
         </span>
         <div class="banner-text">
-          <template v-if="resultState === 'idle'">
+          <template v-if="partialBannerKind === 'partial-running'">
+            <strong>局部补测中 <small>{{ run?.sn }}</small></strong>
+            <span v-if="stopping">正在立即停止设备指令并执行收尾清理…</span>
+            <span v-else>正在执行：{{ currentItem?.name || "准备中" }} · 本次范围 {{ partialScopeCount }} 项</span>
+          </template>
+          <template v-else-if="partialBannerKind === 'partial-pass'">
+            <strong class="verdict">合格 <small>PASS</small></strong>
+            <span>经局部补测闭环 · 原报告保留 · 整台有效结果已全部合格</span>
+          </template>
+          <template v-else-if="partialBannerKind === 'partial-incomplete'">
+            <strong class="incomplete-title">本次补测通过 · 整机尚未闭环</strong>
+            <span>仍有 {{ chain?.untested ?? 0 }} 项从未执行，不能判定整机合格</span>
+          </template>
+          <template v-else-if="partialBannerKind === 'partial-fail'">
+            <strong class="verdict">不合格 <small>FAIL</small></strong>
+            <span>局部补测未通过：{{ firstFailure ? `${firstFailure.name}：${firstFailure.message || "判定失败"}` : (chain?.failed ? `当前仍有 ${chain.failed} 项不合格` : "请查看下方失败项") }}</span>
+          </template>
+          <template v-else-if="resultState === 'idle'">
             <strong>等待扫码</strong>
             <span>{{ currentScript ? `当前流程：${currentScript.name}（v${currentScript.version}）` : "该产品在当前工站下没有绑定的测试流程" }}</span>
           </template>
@@ -735,12 +1020,35 @@ onUnmounted(() => {
           </template>
         </div>
         <div class="banner-actions">
-          <!-- 停止测试：设备动作异常时操作员手动终止；人工弹窗里另有「终止测试」，两者同一套机制 -->
-          <button v-if="running" class="btn btn-danger btn-small" type="button" :disabled="stopping" @click="stopTest">
-            {{ stopping ? "正在停止…" : "停止测试" }}
-          </button>
-          <button v-if="scanFeedback.reportId" class="btn btn-secondary btn-small" type="button" @click="openReport(scanFeedback.reportId!)">查看报告</button>
-          <button v-if="resultState === 'pass' || resultState === 'fail'" class="btn btn-secondary btn-small" type="button" @click="resetConsole">下一台</button>
+          <template v-if="partialBannerKind === 'partial-running'">
+            <button class="btn btn-danger btn-small" type="button" :disabled="stopping" @click="stopTest">
+              {{ stopping ? "正在停止…" : "停止补测" }}
+            </button>
+          </template>
+          <template v-else-if="partialBannerKind === 'partial-pass'">
+            <button type="button" class="btn btn-primary btn-small" @click="openChainRecords">补测记录 ({{ chain?.partial_count || 0 }})</button>
+            <button type="button" class="btn btn-secondary btn-small" @click="run?.report_id ? openReport(run.report_id) : openChainRecords()">查看闭环报告</button>
+            <button type="button" class="btn btn-secondary btn-small" @click="resetConsole">下一台</button>
+          </template>
+          <template v-else-if="partialBannerKind === 'partial-incomplete'">
+            <button type="button" class="btn btn-primary btn-small" @click="openPartialModal('from', untestedTargetItemId)">从未测首项继续（第 {{ untestedSeqLabel }} 项 · {{ untestedFromCount }} 项）</button>
+            <button type="button" class="btn btn-secondary btn-small" @click="openChainRecords">补测记录</button>
+            <button type="button" class="btn btn-secondary btn-small" @click="resetConsole">下一台</button>
+          </template>
+          <template v-else-if="partialBannerKind === 'partial-fail'">
+            <button type="button" class="btn btn-primary btn-small" @click="openPartialFromFocus">从当前项继续（第 {{ focusSeqLabel }} 项起 · {{ focusFromCount }} 项）</button>
+            <button type="button" class="btn btn-secondary btn-small" @click="openChainRecords">补测记录</button>
+            <button v-if="rootReportId || run?.report_id" type="button" class="btn btn-secondary btn-small" @click="openReport(rootReportId || run!.report_id!)">查看原报告</button>
+            <button type="button" class="btn btn-secondary btn-small" @click="resetConsole">下一台</button>
+          </template>
+          <template v-else>
+            <button v-if="running" class="btn btn-danger btn-small" type="button" :disabled="stopping" @click="stopTest">
+              {{ stopping ? "正在停止…" : "停止测试" }}
+            </button>
+            <button v-if="canPartialRetest" class="btn btn-primary btn-small" type="button" @click="openPartialFromFocus">从当前项继续（第 {{ focusSeqLabel }} 项起 · {{ focusFromCount }} 项）</button>
+            <button v-if="scanFeedback.reportId" class="btn btn-secondary btn-small" type="button" @click="openReport(scanFeedback.reportId!)">查看报告</button>
+            <button v-if="resultState === 'pass' || resultState === 'fail'" class="btn btn-secondary btn-small" type="button" @click="resetConsole">下一台</button>
+          </template>
         </div>
       </div>
 
@@ -777,6 +1085,23 @@ onUnmounted(() => {
         <button v-if="scanFeedback.reportId && resultState !== 'pass' && resultState !== 'fail'" class="text-button" type="button" @click="openReport(scanFeedback.reportId!)">查看已有报告</button>
       </p>
 
+      <div v-if="canPartialRetest" class="focus-toolbar">
+        <div class="focus-toolbar-text">
+          <strong>当前项：第 {{ focusSeqLabel }} 项「{{ focusItem?.name || "—" }}」</strong>
+          <small>点击任意行切换目标，不随自动滚动改变</small>
+        </div>
+        <div class="focus-toolbar-actions">
+          <button
+            type="button"
+            class="btn btn-secondary btn-small"
+            :disabled="!focusItem || focusItem.status === 'SKIP'"
+            :title="focusItem?.status === 'SKIP' ? '流程已屏蔽项不参与补测' : ''"
+            @click="openPartialOnlyFocus"
+          >只测当前项</button>
+          <button type="button" class="btn btn-primary btn-small" :disabled="!focusItem" @click="openPartialFromFocus">从当前项往后测</button>
+        </div>
+      </div>
+
       <!-- 测试项明细：光标跟着正在执行的测试项走，列表自动滚到它 -->
       <div class="table-head">
         <div :title="run?.id">
@@ -804,12 +1129,19 @@ onUnmounted(() => {
         @pointerdown="onPointerDown"
       >
         <table class="data-table test-table">
-          <thead><tr><th>#</th><th>测试项</th><th>实测值</th><th>判定条件</th><th>耗时</th><th>结果</th></tr></thead>
+          <thead><tr><th>#</th><th>测试项</th><th>实测值</th><th>判定条件</th><th>耗时</th><th>结果</th><th v-if="canPartialRetest">操作</th></tr></thead>
           <tbody>
-            <tr v-for="(item, index) in tableItems" :key="index" :data-test-item-index="index" :class="[`row-${(item.status || 'PENDING').toLowerCase()}`, { 'row-current': index === cursorIndex }]">
+            <tr
+              v-for="(item, index) in tableItems"
+              :key="`${rowIdentity(item)}-${index}`"
+              :data-test-item-index="index"
+              :class="[`row-${(item.status || 'PENDING').toLowerCase()}`, { 'row-current': index === cursorIndex, 'row-focused': Boolean(focusItemId) && rowIdentity(item) === focusItemId, 'row-out-of-scope': isRowOutOfScope(item) }]"
+              @click="onRowClick($event, item)"
+            >
               <td class="num">{{ String(index + 1).padStart(2, "0") }}</td>
               <td>
                 {{ item.name }}
+                <span v-if="focusItemId && rowIdentity(item) === focusItemId" class="focus-pill">当前项</span>
                 <button
                   v-if="itemChartsOf(item).length"
                   type="button"
@@ -817,13 +1149,14 @@ onUnmounted(() => {
                   title="查看配置的变量曲线折线图"
                   @click.stop="openItemCharts(item)"
                 ><NavIcon name="chart" /><span>曲线</span></button>
+                <span v-if="isRowOutOfScope(item)" class="out-of-scope-note">本次范围外 · 保留原结果</span>
                 <!-- 长操作进行中：进度条 + 阶段说明（执行器把进度写在 message 里，形如「机器升级 45%：…」） -->
                 <span v-if="runningProgress(item)" class="item-progress">
                   <span class="item-progress-track" role="progressbar" aria-label="当前测试项进度" :aria-valuenow="runningProgress(item)!.percent" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: `${runningProgress(item)!.percent}%` }" /></span>
                   <span class="item-progress-text" :title="`${runningProgress(item)!.label} ${runningProgress(item)!.percent}% · ${runningProgress(item)!.detail}`">{{ runningProgress(item)!.label }} {{ runningProgress(item)!.percent }}% · {{ runningProgress(item)!.detail }}</span>
                 </span>
-                <span v-else-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message" :class="{ 'skip-message': item.status === 'SKIP' }">{{ item.message }}</span>
-                <details v-if="visibleItemPrints(item.prints).length" class="item-prints">
+                <span v-else-if="item.message && !['测试通过', '正在测试'].includes(item.message)" class="item-message" :class="{ 'skip-message': item.status === 'SKIP', 'pending-message': item.status === 'PENDING' }">{{ item.message }}</span>
+                <details v-if="visibleItemPrints(item.prints).length" class="item-prints" @click.stop>
                   <summary class="text-button">打印（{{ visibleItemPrints(item.prints).length }} 条）</summary>
                   <pre>{{ visibleItemPrints(item.prints).map((entry) => `${entry.label} = ${entry.value}`).join("\n") }}</pre>
                 </details>
@@ -831,9 +1164,30 @@ onUnmounted(() => {
               <td class="mono" style="white-space: normal; word-break: break-word" :title="formatReportActual(item.actual)">{{ formatReportActual(item.actual) }}</td>
               <td style="white-space: normal; word-break: break-word">{{ formatItemExpected(item) || "—" }}</td>
               <td class="num">{{ ["PENDING", "SKIP"].includes(item.status) ? "—" : formatDuration(item.duration_ms) }}</td>
-              <td><StatusBadge :status="item.status" /></td>
+              <td class="result-cell">
+                <StatusBadge :status="item.status" />
+                <small v-if="partialSourceLabel(item)" class="partial-source-note">{{ partialSourceLabel(item) }}</small>
+              </td>
+              <td v-if="canPartialRetest" class="row-action-cell" @click.stop>
+                <div class="row-action-btns">
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-small"
+                    :disabled="item.status === 'SKIP'"
+                    :title="item.status === 'SKIP' ? '流程已屏蔽项不参与补测' : '从该项往后补测'"
+                    @click.stop="openPartialModal('from', rowIdentity(item))"
+                  >往后测</button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-small"
+                    :disabled="item.status === 'SKIP'"
+                    :title="item.status === 'SKIP' ? '流程已屏蔽项不参与补测' : '只补测这一项'"
+                    @click.stop="openPartialModal('only', rowIdentity(item))"
+                  >只测此项</button>
+                </div>
+              </td>
             </tr>
-            <tr v-if="!tableItems.length"><td colspan="6" class="empty-row">请选择测试流程</td></tr>
+            <tr v-if="!tableItems.length"><td :colspan="canPartialRetest ? 7 : 6" class="empty-row">请选择测试流程</td></tr>
           </tbody>
         </table>
       </div>
@@ -897,6 +1251,21 @@ onUnmounted(() => {
       :title="chartModalState?.title"
       :charts="chartModalState?.charts || []"
       @close="chartModalState = null"
+    />
+    <PartialRetestModal
+      :open="partialModalOpen"
+      :run="run"
+      :initial-mode="partialModalMode"
+      :initial-item-id="partialModalItemId"
+      :target-options="partialTargetOptions"
+      @close="partialModalOpen = false"
+      @started="onPartialStarted"
+    />
+    <ChainRecordsModal
+      :open="chainModalOpen"
+      :run-id="chainModalRunId"
+      :current-run-id="run?.id"
+      @close="chainModalOpen = false"
     />
   </div>
 </template>
@@ -978,7 +1347,7 @@ onUnmounted(() => {
 .result-banner.pass, .result-banner.fail { min-height: 68px; }
 .banner-text .verdict { font-size: 28px; font-weight: 700; letter-spacing: 3px; line-height: 1.1; }
 .banner-text .verdict small { font-size: 16px; letter-spacing: 2px; }
-.banner-actions { display: flex; gap: 8px; flex: none; }
+.banner-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; flex: none; }
 
 .result-banner.ready { background: var(--running-soft); border-color: color-mix(in srgb, var(--running) 40%, transparent); }
 .result-banner.ready .banner-icon { background: color-mix(in srgb, var(--running) 18%, transparent); color: var(--running); }
@@ -990,8 +1359,10 @@ onUnmounted(() => {
 .result-banner.fail { background: var(--fail-soft); border-color: color-mix(in srgb, var(--fail) 55%, transparent); }
 .result-banner.fail .verdict { color: var(--fail); }
 .result-banner.fail .banner-icon { background: color-mix(in srgb, var(--fail) 18%, transparent); color: var(--fail); }
-.result-banner.blocked { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 50%, transparent); }
-.result-banner.blocked .banner-icon { background: color-mix(in srgb, var(--warning) 18%, transparent); color: var(--warning); }
+.result-banner.blocked, .result-banner.incomplete { background: var(--warning-soft); border-color: color-mix(in srgb, var(--warning) 55%, transparent); }
+.result-banner.blocked .banner-icon, .result-banner.incomplete .banner-icon { background: color-mix(in srgb, var(--warning) 18%, transparent); color: var(--warning); }
+.result-banner.incomplete { min-height: 68px; }
+.banner-text .incomplete-title { color: var(--warning); font-size: 22px; font-weight: 700; letter-spacing: 1px; }
 @keyframes pulse { 50% { opacity: .45; } }
 
 /* 扫码排：图标 + SN 输入框 + 开始（主操作）+ 清空 */
@@ -1053,6 +1424,42 @@ onUnmounted(() => {
 .test-table td:nth-child(3) { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-message { display: block; margin-top: 2px; color: var(--fail); font-size: 12px; }
 .item-message.skip-message { color: var(--warning); }
+.item-message.pending-message { color: var(--text-2); }
+.out-of-scope-note { display: block; margin-top: 3px; color: var(--text-2); font-size: 11.5px; }
+.partial-source-note { display: block; margin-top: 3px; color: var(--running); font-size: 11px; white-space: nowrap; }
+.result-cell .badge { margin-left: 0; }
+.test-table tbody tr.row-out-of-scope { opacity: .55; }
+.test-table tbody tr.row-out-of-scope.row-focused { opacity: .85; }
+
+.focus-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin: 0 14px 6px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--primary) 7%, var(--surface));
+}
+.focus-toolbar-text { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; min-width: 0; }
+.focus-toolbar-text strong { font-size: 13px; color: var(--text); }
+.focus-toolbar-text small { color: var(--text-3); font-size: 11.5px; }
+.focus-toolbar-actions { display: flex; gap: 8px; flex: none; }
+.focus-pill {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--primary) 20%, transparent);
+  color: var(--primary);
+  font-size: 10.5px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+.row-action-btns { display: flex; flex-wrap: nowrap; gap: 5px; white-space: nowrap; }
+.row-action-btns .btn-small { padding-left: 8px; padding-right: 8px; }
 .item-progress { display: block; max-width: 600px; margin-top: 4px; }
 .item-progress-track { display: block; height: 3px; background: var(--surface-3); border-radius: 2px; overflow: hidden; }
 .item-progress-track i { display: block; height: 100%; background: var(--primary); border-radius: 2px; transition: width .25s; }
@@ -1086,6 +1493,9 @@ onUnmounted(() => {
 /* 测完不合格：光标停在第一条失败项上，箭头与底色换成红色 */
 .test-table tbody tr.row-current.row-fail { background: color-mix(in srgb, var(--fail) 12%, transparent); }
 .test-table tbody tr.row-current.row-fail td:first-child::before { background: var(--fail); }
+/* 操作员选定的补测焦点：左侧竖条高亮，与自动滚动光标 row-current 区分 */
+.test-table tbody tr.row-focused { box-shadow: inset 3px 0 0 var(--primary); }
+.test-table tbody tr.row-focused.row-fail { box-shadow: inset 3px 0 0 var(--primary); }
 
 /* 底部辅助信息默认折叠，需要查报告或失败统计时再展开 */
 /* 页面纵向 flex：撑满 main-content，「测试辅助信息」不足一屏时也贴到页面最底 */
