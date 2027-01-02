@@ -23,6 +23,7 @@ import {
   type UpdateStaged,
 } from "../lib/update";
 import { confirmDialog } from "../stores/confirm";
+import { session } from "../stores/session";
 import { toast } from "../stores/toast";
 
 interface UpdateStatus {
@@ -179,6 +180,8 @@ async function install(): Promise<void> {
 
 const file = ref<File | null>(null);
 const fileField = ref<HTMLInputElement | null>(null);
+// 非管理员（操作员自助更新）：隐藏本地上传包 / 残留清理 / 自动检查开关这些管理动作
+const isAdmin = computed(() => session.user?.role === "admin");
 const uploadPercent = ref<number | null>(null);
 
 function pickFile(event: Event): void {
@@ -333,12 +336,13 @@ onBeforeUnmount(() => {
           <span class="metric-sub">
             <label class="check-inline">
               <input
+                v-if="isAdmin"
                 type="checkbox"
                 :checked="status.auto_check"
                 :disabled="lockUi"
                 @change="toggleAutoCheck"
               />
-              自动检查（每 30 分钟）
+              <template v-if="isAdmin">自动检查（每 30 分钟）</template>
             </label>
           </span>
         </div>
@@ -403,7 +407,7 @@ onBeforeUnmount(() => {
         没有接入主服务端时，在下面「本地上传更新包」。
       </div>
 
-      <div v-if="status.frozen" class="card">
+      <div v-if="status.frozen && isAdmin" class="card">
         <div class="card-head">
           <h3>本地上传更新包</h3>
           <span class="badge" :class="isLocal ? 'badge-success' : 'badge-muted'">{{ isLocal ? "已上传，可以安装" : "可选" }}</span>
@@ -442,7 +446,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="status.leftovers.length" class="card">
+      <div v-if="isAdmin && status.leftovers.length" class="card">
         <div class="card-head">
           <h3>更新留下的目录</h3>
           <span class="muted">在程序目录旁边，确认用不着了再删</span>

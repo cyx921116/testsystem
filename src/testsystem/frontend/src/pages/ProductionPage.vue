@@ -104,6 +104,50 @@ function defaultStation(): string {
   return savedStation() || data.settings?.station_id || "";
 }
 
+// ---------- 操作员自助更新（P4）：有新版本出横幅，空闲时一键更新并重启 ----------
+const updateAvailable = ref<{ version: string } | null>(null);
+const updateBusy = ref(false);
+const updateNote = ref("");
+
+async function checkUpdateBanner() {
+  try {
+    const status = await api<{ available: { version: string } | null }>("/api/update/status");
+    updateAvailable.value = status.available ? { version: String(status.available.version) } : null;
+  } catch {
+    // 没有软件更新功能（接口 403）或服务未运行：不出横幅
+    updateAvailable.value = null;
+  }
+}
+
+async function installNow() {
+  if (updateBusy.value || !updateAvailable.value) return;
+  const ok = await confirmDialog({
+    title: `更新到 v${updateAvailable.value.version}？`,
+    message: "安装会重启终端服务（约 2 分钟；安装前自动快照，失败自动回滚）。\n测试 / 烧录 / 老化进行中时会被拒绝——请等它们结束再点。",
+    confirmLabel: "立即更新并重启",
+    danger: true,
+  });
+  if (!ok) return;
+  updateBusy.value = true;
+  updateNote.value = "正在安装…服务将自动重启，完成后本页自动恢复";
+  try {
+    await api("/api/update/install", { method: "POST" });
+    updateNote.value = "安装完成：服务重启后这里会恢复，无需手动操作";
+    toast("更新安装已启动，服务重启后自动恢复", "success");
+  } catch (error) {
+    updateNote.value = "";
+    toast((error as Error).message, "error");
+  } finally {
+    updateBusy.value = false;
+  }
+}
+
+void checkUpdateBanner();
+const updateBannerTimer = window.setInterval(() => {
+  if (!document.hidden) void checkUpdateBanner();
+}, 60000);
+onUnmounted(() => window.clearInterval(updateBannerTimer));
+
 // ---------- 索引候选 ----------
 
 const candidates = computed(() => data.scripts.filter((script) => script.enabled));
@@ -937,6 +981,15 @@ onUnmounted(() => {
 
 <template>
   <div class="production-page">
+    <!-- 软件更新横幅（操作员自助更新）：主服务端发布新包后出现，空闲时可一键更新 -->
+    <div v-if="updateAvailable" class="update-banner">
+      <span class="ub-ico">⭮</span>
+      <span class="ub-text">
+        终端软件可更新：<b>v{{ updateAvailable.version }}</b> · 约 2 分钟，安装时自动重启
+        <small v-if="updateNote">{{ updateNote }}</small>
+      </span>
+      <button class="btn btn-primary btn-small" type="button" :disabled="updateBusy" @click="installNow">立即更新</button>
+    </div>
     <!-- 页头：标题说明 + 今日/累计数字（一行，不占首屏） -->
     <div class="page-toolbar">
       <div>
@@ -1517,6 +1570,17 @@ onUnmounted(() => {
 
 /* 底部辅助信息默认折叠，需要查报告或失败统计时再展开 */
 /* 页面纵向 flex：撑满 main-content，「测试辅助信息」不足一屏时也贴到页面最底 */
+/* 软件更新横幅（操作员自助更新） */
+.update-banner {
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 12px; padding: 9px 14px;
+  border: 1px solid rgba(63, 210, 127, .35); border-radius: var(--radius-lg);
+  background: rgba(63, 210, 127, .08); color: #6ee7b7; font-size: 12.5px;
+}
+.update-banner .ub-ico { flex: none; font-size: 15px; }
+.update-banner .ub-text { flex: 1; min-width: 0; line-height: 1.5; }
+.update-banner .ub-text small { display: block; color: var(--text-3); }
+
 .production-page { flex: 1; display: flex; flex-direction: column; }
 .bottom-details { margin-top: auto; position: sticky; bottom: 0; z-index: 20; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: 0 -6px 18px rgba(0, 0, 0, .35); }
 .bottom-details > summary { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 14px; cursor: pointer; color: var(--text-2); list-style: none; }
