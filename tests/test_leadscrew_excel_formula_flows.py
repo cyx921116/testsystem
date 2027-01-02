@@ -74,10 +74,13 @@ def test_excel_formula_static_structure_and_exported_json(axis: str, alarm_guard
     assert compiled["product_model"] == "05-MA_A1S"
     assert lint_script(compiled) == []
 
+    # dist/ 不入库：本机有导出目录时才核对「导出的 JSON == 当场编译结果」；CI 的干净 checkout 没有 dist/，只跑结构校验
     out_path = builder.DEFAULT_OUT_DIR / f"{compiled['name']}.json"
-    assert out_path.exists()
-    saved = json.loads(out_path.read_text(encoding="utf-8"))
-    assert saved == compiled and saved["name"] == out_path.stem and compiled["name"] == out_path.stem
+    assert compiled["name"] == out_path.stem
+    if builder.DEFAULT_OUT_DIR.is_dir():
+        assert out_path.exists()
+        saved = json.loads(out_path.read_text(encoding="utf-8"))
+        assert saved == compiled and saved["name"] == out_path.stem
 
     by_step = {s["id"]: s for s in compiled["steps"] if s.get("type") == "test"}
     pre1 = by_step[f"lead_comp_{ax}_pre1"]

@@ -35,10 +35,13 @@ def test_qtc_static_structure_naming_and_no_toolrack_param(axis: str, alarm_guar
     assert compiled["name"].startswith(f"Makera A1S QTC机型{axis}轴丝杆误差补偿（")
     assert qtc_builder.DEFAULT_OUT_DIR == ef_tests.builder.DEFAULT_OUT_DIR
 
+    # dist/ 不入库：本机有导出目录时才核对「导出的 JSON == 当场编译结果」；CI 的干净 checkout 没有 dist/，只跑结构校验
     out_path = qtc_builder.DEFAULT_OUT_DIR / f"{compiled['name']}.json"
-    assert out_path.exists()
-    saved = json.loads(out_path.read_text(encoding="utf-8"))
-    assert saved == compiled and saved["name"] == out_path.stem
+    assert compiled["name"] == out_path.stem
+    if qtc_builder.DEFAULT_OUT_DIR.is_dir():
+        assert out_path.exists()
+        saved = json.loads(out_path.read_text(encoding="utf-8"))
+        assert saved == compiled and saved["name"] == out_path.stem
 
     from testsystem.compiler import lint_script
     assert lint_script(compiled) == []
