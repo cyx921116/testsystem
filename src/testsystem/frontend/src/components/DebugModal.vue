@@ -26,7 +26,7 @@ import VarSnapshot from "../components/VarSnapshot.vue";
  *  停在测试项边界时，这两个按钮都在第 1 个动作之前——所以进入测试项内部不会多停一次。
  *  v1 步骤式与 v2 控制流都支持：v2 的断点/目标按测试节点 ID 匹配，嵌套在条件/循环/分支/子任务里的
  *  测试项同样可用；暂停位置（paused_at）是节点 ID，运行明细里则用 node_id 对应。 */
-const props = defineProps<{ open: boolean; draftId: number | null; draft: any }>();
+const props = defineProps<{ open: boolean; draftId: number | null; draft: any; copyId?: number }>();
 const emit = defineEmits<{ close: [] }>();
 
 type DebugMode = "breakpoint" | "only" | "from";
@@ -431,6 +431,7 @@ async function start() {
       body: {
         sn: value,
         script_id: props.draftId,
+        copy_id: props.copyId || 0,
         debug: {
           mode: startMode.value,
           target: breakpointMode ? undefined : target.value,
@@ -552,7 +553,7 @@ onUnmounted(() => {
     </div>
 
     <div v-if="!inSession" class="debug-setup">
-      <p class="debug-tip debug-tip-lead">以当前<b>已保存</b>的流程版本运行 · 不生成报告、不计复测次数；v2 控制流里嵌套的测试项同样可用。</p>
+      <p class="debug-tip debug-tip-lead">{{ props.copyId ? "以<b>调试副本</b>运行 · 不生成报告、不计复测次数；" : "以当前<b>已保存</b>的流程版本运行 · 不生成报告、不计复测次数；" }}v2 控制流里嵌套的测试项同样可用。</p>
       <div class="debug-setup-grid">
         <div class="debug-setup-left">
           <div class="field"><label for="debug-sn">调试 SN</label><input id="debug-sn" v-model="sn" placeholder="DEBUG-001" maxlength="128"></div>

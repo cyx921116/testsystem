@@ -344,6 +344,18 @@ class HubClient:
         finally:
             shutil.rmtree(folder, ignore_errors=True)
 
+    def push_flow_draft(self, flow_uid: str, definition: dict[str, Any], base_revision: int, saved_by: str) -> dict[str, Any]:
+        """把调试副本提交为 Hub 草稿：写 flow_drafts（不进 changes 流，不影响生产版本与全厂下发）。"""
+        return self.request(
+            "POST",
+            f"/api/v1/flows/{quote(flow_uid, safe='')}/draft",
+            {"definition": definition, "base_revision": int(base_revision), "saved_by": saved_by},
+        )
+
+    def discard_flow_draft(self, flow_uid: str) -> dict[str, Any]:
+        """撤回已提交的调试草稿（放弃已提交副本时调用）。"""
+        return self.request("DELETE", f"/api/v1/flows/{quote(flow_uid, safe='')}/draft")
+
     def latest_update(self, platform: str) -> dict[str, Any] | None:
         """询问 Hub 当前发布给指定平台的更新包；没有发布过返回 None。
 

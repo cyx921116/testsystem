@@ -244,6 +244,8 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("*", "/api/hub", frozenset({"sync"})),
     ("GET", "/api/scripts", None),
     ("*", "/api/scripts", frozenset({"scripts"})),
+    # 调试副本：编辑/提交/放弃走流程编排功能（单步调试跑副本也在这里面）
+    ("*", "/api/script-copies", frozenset({"scripts"})),
     ("GET", "/api/mes/products", None),
     ("GET", "/api/mes/stations", None),
     ("*", "/api/mes", frozenset({"mes"})),
@@ -352,6 +354,12 @@ class ScriptPayload(BaseModel):
     definition: dict[str, Any]
 
 
+class CopyCreatePayload(BaseModel):
+    """调试副本创建请求：从哪条已发布流程复制（每流程同时只保留一份副本）。"""
+
+    script_id: int
+
+
 class MoveScriptPayload(BaseModel):
     """流程移动请求体：只改归属的产品与工站，不动流程步骤内容。"""
 
@@ -382,6 +390,8 @@ class StartPayload(SNPayload):
     # 生产执行台发起时打开：on_fail=stop 的测试项失败后弹窗询问操作员「继续后续测试 / 停止」；
     # 未勾选失败后询问重测的测试项也适用（勾了重测的弹窗自带「继续后续测试」按钮）
     ask_on_fail: bool = False
+    # 单步调试跑调试副本：给出副本 id 时定义取 script_debug_copies（副本编辑不影响生产脚本）
+    copy_id: int = 0
 
 
 class PartialRetestPayload(BaseModel):
@@ -1547,6 +1557,170 @@ def delete_script(script_id: int) -> dict[str, Any]:
         connection.execute("UPDATE scripts SET deleted_at = ?, enabled = 0, updated_at = ? WHERE id = ?", (now, now, script_id))
         hub_master.enqueue_flow(connection, script_id, op="delete")
     return {"ok": True, "message": f"流程「{script['name']}」已删除；历史报告保留脚本快照，不受影响"}
+
+
+# ---- 调试副本（终端上编辑调试用：每流程一份，单步调试跑副本；提交后作为草稿写到 Hub，由 Hub 发布）----
+
+def _copy_summary(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "flow_uid": row["flow_uid"],
+        "name": row["name"],
+        "base_version": row["base_version"],
+        "base_hub_revision": row["base_hub_revision"],
+        "step_count": row["step_count"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "submitted_at": row["submitted_at"],
+        "state": "submitted" if row["submitted_at"] else "editing",
+    }
+
+
+@app.get("/api/script-copies")
+def list_script_copies(flow_uid: str = "") -> list[dict[str, Any]]:
+    """调试副本列表（摘要，不含定义）：按流程 uid 过滤时用于编辑器挂副本条。"""
+    if flow_uid:
+        rows = database.all("SELECT * FROM script_debug_copies WHERE flow_uid = ? ORDER BY updated_at DESC", (flow_uid,))
+    else:
+        rows = database.all("SELECT * FROM script_debug_copies ORDER BY updated_at DESC")
+    return [_copy_summary(row) for row in rows]
+
+
+@app.get("/api/script-copies/{copy_id}")
+def get_script_copy(copy_id: int) -> dict[str, Any]:
+    """调试副本详情（含完整定义）：编辑器打开副本时取这一个。"""
+    row = database.one("SELECT * FROM script_debug_copies WHERE id = ?", (copy_id,))
+    if row is None:
+        raise HTTPException(404, "调试副本不存在")
+    result = _copy_summary(row)
+    result["definition"] = json.loads(row["definition_json"])
+    return result
+
+
+@app.post("/api/script-copies", status_code=201)
+def create_script_copy(payload: CopyCreatePayload) -> dict[str, Any]:
+    """从已发布流程创建调试副本：每流程一份（已存在返回 409），内容取该流程当前定义。"""
+    script = _get_script(payload.script_id, enabled_only=False)
+    flow_uid = script["uid"] or f"local-{script['id']}"
+    existing = database.one("SELECT id FROM script_debug_copies WHERE flow_uid = ?", (flow_uid,))
+    if existing is not None:
+        raise HTTPException(409, "这条流程已有调试副本：每份流程同时只保留一个副本，可继续编辑或放弃后重建")
+    definition = compile_script(json.loads(script["definition_json"]), _comm_item_types(), _comm_item_configs())
+    now = utc_now()
+    with database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO script_debug_copies(flow_uid, name, base_version, base_hub_revision, definition_json, "
+            "step_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                flow_uid,
+                script["name"],
+                int(script["version"]),
+                int(script["hub_revision"] or 0),
+                json_dumps(definition),
+                int(script["step_count"] or 0),
+                now,
+                now,
+            ),
+        )
+    row = database.one("SELECT * FROM script_debug_copies WHERE flow_uid = ?", (flow_uid,))
+    toast_copy = _copy_summary(row)
+    toast_copy["definition"] = definition
+    return toast_copy
+
+
+@app.put("/api/script-copies/{copy_id}")
+def save_script_copy(copy_id: int, payload: ScriptPayload) -> dict[str, Any]:
+    """保存调试副本：编译校验后写副本行（不升版本、不推送、不影响生产脚本）。已提交的副本仍可继续编辑。"""
+    row = database.one("SELECT * FROM script_debug_copies WHERE id = ?", (copy_id,))
+    if row is None:
+        raise HTTPException(404, "调试副本不存在")
+    try:
+        definition = compile_script(payload.definition, _comm_item_types(), _comm_item_configs())
+    except ScriptValidationError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    now = utc_now()
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE script_debug_copies SET definition_json = ?, step_count = ?, updated_at = ? WHERE id = ?",
+            (json_dumps(definition), len(_debug_test_nodes(definition)), now, copy_id),
+        )
+    refreshed = database.one("SELECT * FROM script_debug_copies WHERE id = ?", (copy_id,))
+    result = _copy_summary(refreshed)
+    result["definition"] = definition
+    return result
+
+
+@app.delete("/api/script-copies/{copy_id}")
+def delete_script_copy(copy_id: int) -> dict[str, Any]:
+    """放弃调试副本（已提交的相当于撤回提交：Hub 上的草稿删除，未发布的修改不再可取）。"""
+    row = database.one("SELECT * FROM script_debug_copies WHERE id = ?", (copy_id,))
+    if row is None:
+        raise HTTPException(404, "调试副本不存在")
+    if row["submitted_at"]:
+        _discard_hub_draft(row["flow_uid"])
+    with database.transaction() as connection:
+        connection.execute("DELETE FROM script_debug_copies WHERE id = ?", (copy_id,))
+    return {"ok": True, "message": "调试副本已放弃" + ("，已同步撤回 Hub 上的草稿" if row["submitted_at"] else "")}
+
+
+@app.post("/api/script-copies/{copy_id}/submit")
+def submit_script_copy(copy_id: int) -> dict[str, Any]:
+    """把调试副本提交为 Hub 草稿：写 Hub 的 flow_drafts（saved_by=本终端），由 Hub 侧「发布并下发」生效。
+
+    副本所基于的 hub_revision 落后于 Hub 当前 revision 时照样接收，但响应里 outdated=true——
+    发布时 Hub 会要求先对比覆盖（与控制台草稿同一套守卫）。
+    """
+    row = database.one("SELECT * FROM script_debug_copies WHERE id = ?", (copy_id,))
+    if row is None:
+        raise HTTPException(404, "调试副本不存在")
+    if not row["flow_uid"] or row["flow_uid"].startswith("local-"):
+        raise HTTPException(422, "本地新建的流程还没有同步到 Hub，无法提交草稿；请先在主服务端上创建该流程")
+    client = _hub_client_for_sync()
+    if client is None:
+        raise HTTPException(409, "尚未连接主服务端：提交草稿需要在线（副本内容已保存在本机，连上后再提交）")
+    definition = json.loads(row["definition_json"])
+    saved_by = _effective_station(None) or "终端"
+    try:
+        result = client.push_flow_draft(row["flow_uid"], definition, int(row["base_hub_revision"] or 0), saved_by)
+    except Exception as error:  # HubUnreachable/HubResponseError：副本留在本机，连上/解决后可再提交
+        raise HTTPException(502, f"提交草稿失败：{error}") from error
+    now = utc_now()
+    with database.transaction() as connection:
+        connection.execute("UPDATE script_debug_copies SET submitted_at = ? WHERE id = ?", (now, copy_id))
+    message = "已提交为 Hub 草稿：等主服务端「发布并下发」后，新版本几秒内到达全部终端"
+    if result.get("outdated"):
+        message += "（副本基于的版本已落后：发布前主服务端会让你先对比覆盖）"
+    refreshed = database.one("SELECT * FROM script_debug_copies WHERE id = ?", (copy_id,))
+    summary = _copy_summary(refreshed)
+    summary.update({"ok": True, "message": message, "outdated": bool(result.get("outdated")), "hub_revision": result.get("revision")})
+    return summary
+
+
+def _hub_client_for_sync():
+    """按数据同步配置现取现用构造 Hub 客户端；未接入/缺 token 返回 None（调用方给用户明确提示）。"""
+    from .hubsync import hub_settings
+    from .hubsync.client import HubClient
+
+    config_map = hub_settings.load_config(database.path)
+    if not config_map.get("enabled") or not config_map.get("url") or not config_map.get("token"):
+        return None
+    return HubClient(
+        str(config_map["url"]),
+        str(config_map["token"]),
+        timeout=float(config_map.get("timeout_seconds") or 15),
+        verify_tls=bool(config_map.get("verify_tls", True)),
+        ca_cert=str(config_map.get("ca_cert") or "") or None,
+    )
+
+
+def _discard_hub_draft(flow_uid: str) -> None:
+    """撤回已提交到 Hub 的草稿（放弃已提交副本时调用）；失败不抛——本地删除为主，Hub 侧可由控制台放弃。"""
+    try:
+        client = _hub_client_for_sync()
+        if client is not None:
+            client.discard_flow_draft(flow_uid)
+    except Exception:  # noqa: BLE001 - 撤回失败不阻塞本地放弃；Hub 侧草稿可在控制台上放弃
+        log_exception()
 
 
 # ---- 通讯项（内置协议项 + 自定义通讯项）----
@@ -3614,6 +3788,16 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
     station = _effective_station(payload.station)
     operator = request.state.user["username"]
     definition = json.loads(script["definition_json"])
+    # 单步调试可跑调试副本：定义与快照都换成副本内容（副本基于哪一版记在 test_runs.script_version 里，
+    # 生产脚本与全厂下发不受影响；md5sum/资源占用等守卫照常生效）
+    if payload.copy_id:
+        copy_row = database.one(
+            "SELECT * FROM script_debug_copies WHERE id = ? AND flow_uid = ?",
+            (payload.copy_id, script["uid"] or ""),
+        )
+        if copy_row is None:
+            raise HTTPException(404, "调试副本不存在（可能已被删除或属于别的流程）")
+        definition = json.loads(copy_row["definition_json"])
     debug_breakpoints: list[str] | None = None
     debug_mode = "breakpoint"
     debug_target: str | None = None
@@ -3781,7 +3965,8 @@ def start_test(payload: StartPayload, request: Request) -> dict[str, Any]:
                     script["product_model"],
                     script["id"],
                     script["version"],
-                    script["definition_json"],
+                    # 调试副本：快照写副本内容（执行器从快照取定义），生产脚本不动
+                    json.dumps(definition, ensure_ascii=False) if payload.copy_id else script["definition_json"],
                     station,
                     operator,
                     1 if debug_run else 0,

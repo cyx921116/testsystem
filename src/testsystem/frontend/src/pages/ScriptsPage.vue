@@ -5,7 +5,7 @@ import { onBeforeRouteLeave } from "vue-router";
 import { ApiError, api, apiBlob } from "../lib/api";
 import { clone, downloadBlob, downloadText, fileTimestamp } from "../lib/format";
 import { canApplyAsyncDraft, decideSaveWriteback, draftStampOf } from "../lib/flowChangeState";
-import type { MasterItem, ScriptInfo, TestRun } from "../lib/types";
+import type { MasterItem, ScriptCopyInfo, ScriptInfo, TestRun } from "../lib/types";
 import { createAction, createNode, defaultExecuteParams, firstCarveraComm, retryAskStats, setAllRetryAsk } from "../flow/model";
 import { actionTitle } from "../flow/actionText";
 import type { Action } from "../flow/types";
@@ -423,7 +423,12 @@ watch(draftId, () => {
 // 这套页面在主服务端上行为略有不同：保存 = 存草稿（不升版本、不下发），发布由外层的发布条做；
 // 没有单步调试。当前打开哪个流程、有没有未保存的修改交给外层，外层发布 / 放弃草稿后让这里重新取一遍。
 /** 云端汇总是只读的：不能新建 / 保存 / 启停 / 删除，只能看 */
-const readonly = computed(() => hubMode.enabled && hubMode.cloud);
+// ---------- 调试副本（终端）：编辑/单步调试都跑副本，生产脚本只读 ----------
+// 每流程一份副本；「新建调试副本」后编辑器绑定副本内容，保存/提交都走副本接口。
+const copyInfo = ref<ScriptCopyInfo | null>(null);
+const copyLoading = ref(false);
+/** 终端上：没有打开调试副本时生产脚本只读（Hub 云端只读维持原样） */
+const readonly = computed(() => (hubMode.enabled && hubMode.cloud) || (!hubMode.enabled && copyInfo.value === null));
 
 watch([draftId, isDirty, draftSavedAt], ([id, dirty, stamp]) => {
   hubMode.draftSavedAt = stamp;
@@ -471,6 +476,11 @@ async function openScript(scriptId: number, force = false, skipConfirm = false) 
   validation.value = null;
   clearHistory();
   markSaved();
+  // 终端：打开已同步流程后挂上它的调试副本（如有）
+  if (!hubMode.enabled) {
+    if (full.uid) void loadCopyFor(full.uid);
+    else copyInfo.value = null;
+  }
 }
 
 function resetRemovedDraft() {
@@ -482,6 +492,7 @@ function resetRemovedDraft() {
   validation.value = null;
   clearHistory();
   markSaved();
+  copyInfo.value = null;
 }
 
 function newScriptDraft(productCode = ""): any {
@@ -541,6 +552,7 @@ async function createFromModal() {
   validation.value = null;
   clearHistory();
   markSaved();
+  copyInfo.value = null;
   newFlowOpen.value = false;
 }
 
@@ -965,6 +977,12 @@ async function validateScript(showSuccess = true, target?: unknown): Promise<boo
 /** 保存流程：先编译校验，再按 draftId 决定新建/更新；保存后刷新版本与列表。 */
 async function saveScript() {
   if (readonly.value || saving.value) return;
+  // 终端：生产脚本只读，保存一律落到调试副本（提交后由 Hub 发布）
+  if (!hubMode.enabled && copyInfo.value) return saveCopy();
+  if (!hubMode.enabled) {
+    toast("生产脚本只读：请新建调试副本后编辑（副本可提交为 Hub 草稿，由主服务端发布）", "error");
+    return;
+  }
   // JSON 模式先把 300ms 防抖窗口内的合法输入立即结算：只有真正解析失败才拦截保存
   if (mode.value === "json" && jsonEditorRef.value && !jsonEditorRef.value.flushNow()) {
     toast("JSON 无法解析，请先修正 JSON 语法或结构错误再保存", "error");
@@ -1221,6 +1239,100 @@ async function onScriptsChanged() {
   validation.value = null;
   clearHistory();
   markSaved();
+}
+
+// ---------- 调试副本：创建 / 保存 / 提交 / 放弃 ----------
+
+async function loadCopyFor(flowUid: string) {
+  copyLoading.value = true;
+  try {
+    const copies = await api<ScriptCopyInfo[]>(`/api/script-copies?flow_uid=${encodeURIComponent(flowUid)}`);
+    copyInfo.value = copies[0] ?? null;
+  } catch {
+    copyInfo.value = null;
+  } finally {
+    copyLoading.value = false;
+  }
+}
+
+/** 从当前已发布流程创建调试副本（每流程一份），并把编辑器绑到副本内容上。 */
+async function createCopy() {
+  if (!draftId.value || !draft.value || copyLoading.value) return;
+  if (isDirty.value) {
+    toast("编辑器里有未保存的修改：先 Ctrl+S 保存，再创建调试副本", "error");
+    return;
+  }
+  copyLoading.value = true;
+  try {
+    const saved = await api<ScriptCopyInfo>("/api/script-copies", { method: "POST", body: { script_id: draftId.value } });
+    copyInfo.value = saved;
+    draft.value = clone(saved.definition);
+    draftKey.value += 1;
+    validation.value = null;
+    clearHistory();
+    markSaved();
+    toast(`已创建调试副本（基于 v${saved.base_version}）：现在可以编辑，单步调试跑这份副本`, "success");
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    copyLoading.value = false;
+  }
+}
+
+/** 保存调试副本：编译校验后写副本行，不升版本、不推送、不影响生产脚本。 */
+async function saveCopy() {
+  if (!copyInfo.value || saving.value) return;
+  saving.value = true;
+  try {
+    const saved = await api<ScriptCopyInfo>(`/api/script-copies/${copyInfo.value.id}`, {
+      method: "PUT",
+      body: { definition: JSON.parse(JSON.stringify(draft.value)) },
+    });
+    copyInfo.value = { ...saved, definition: undefined };
+    markSaved();
+    toast("调试副本已保存（不影响生产脚本与全厂下发）", "success");
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    saving.value = false;
+  }
+}
+
+/** 提交调试副本为 Hub 草稿（saved_by=本终端），发布由主服务端控制台完成。 */
+async function submitCopy() {
+  if (!copyInfo.value || saving.value) return;
+  saving.value = true;
+  try {
+    const result = await api<{ ok: boolean; message: string }>(`/api/script-copies/${copyInfo.value.id}/submit`, { method: "POST" });
+    copyInfo.value = { ...copyInfo.value, state: "submitted", submitted_at: new Date().toISOString() };
+    toast(result.message, "success");
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    saving.value = false;
+  }
+}
+
+/** 放弃调试副本（已提交的会同步撤回 Hub 草稿），编辑器回到已发布版本。 */
+async function discardCopy() {
+  if (!copyInfo.value || saving.value) return;
+  const submittedNote = copyInfo.value.state === "submitted" ? "\n已提交到 Hub 的草稿会一并撤回。" : "";
+  const ok = await confirmDialog({
+    title: "放弃调试副本？",
+    message: `副本里未提交的修改会丢失。${submittedNote}\n生产脚本不受影响。此操作不可撤销。`,
+    confirmLabel: "放弃副本",
+    danger: true,
+  });
+  if (!ok) return;
+  saving.value = true;
+  try {
+    if (draftId.value !== null) await openScript(draftId.value, true, true);
+    toast("已放弃调试副本，编辑器回到已发布版本", "success");
+  } catch (error) {
+    toast((error as Error).message, "error");
+  } finally {
+    saving.value = false;
+  }
 }
 
 // ---------- 单步调试 ----------
@@ -1559,6 +1671,40 @@ function onSaveShortcut(event: KeyboardEvent) {
           </div>
         </header>
 
+        <!-- 调试副本条（终端）：编辑/单步调试都跑副本，生产脚本只读 -->
+        <div v-if="!hubMode.enabled" class="copy-bar" :class="{ active: !!copyInfo }">
+          <template v-if="copyInfo">
+            <span class="copy-badge" :class="copyInfo.state === 'submitted' ? 'submitted' : 'editing'">调试副本</span>
+            <span class="copy-text">
+              基于 <b>v{{ copyInfo.base_version }}</b> 的本地副本 ·
+              <b>{{ copyInfo.state === "submitted" ? "已提交 Hub，等待发布" : "编辑中（未提交）" }}</b>
+              <small class="mono">hub_revision {{ copyInfo.base_hub_revision }}</small>
+            </span>
+            <span class="copy-actions">
+              <button class="btn btn-small" type="button" :disabled="saving" @click="saveCopy">{{ saving ? "保存中…" : "保存副本" }}</button>
+              <button
+                class="btn btn-primary btn-small"
+                type="button"
+                :disabled="saving || copyInfo.state === 'submitted'"
+                :title="copyInfo.state === 'submitted' ? '已提交，等主服务端发布；发布后可放弃副本重建' : '把副本提交为主服务端的草稿，发布后全厂生效'"
+                @click="submitCopy"
+              >{{ copyInfo.state === "submitted" ? "已提交（等待发布）" : "提交到 Hub" }}</button>
+              <button class="btn btn-danger-ghost btn-small" type="button" :disabled="saving" @click="discardCopy">放弃副本</button>
+            </span>
+          </template>
+          <template v-else>
+            <span class="copy-badge muted">生产只读</span>
+            <span class="copy-text">
+              终端上不直接修改生产脚本：新建调试副本后编辑，单步调试跑副本，满意后提交为主服务端草稿
+            </span>
+            <span class="copy-actions">
+              <button class="btn btn-secondary btn-small" type="button" :disabled="!draftId || copyLoading" @click="createCopy">
+                ＋ 新建调试副本（基于 v{{ draftVersion ?? "…" }}）
+              </button>
+            </span>
+          </template>
+        </div>
+
         <div v-if="validation" class="validation-area">
           <div v-if="validation.valid" class="validation success">{{ validation.message }}，脚本可保存并由后端执行。</div>
           <div v-else class="validation error">
@@ -1791,7 +1937,7 @@ function onSaveShortcut(event: KeyboardEvent) {
       </template>
     </AppModal>
 
-    <DebugModal v-if="!hubMode.enabled" :open="debugOpen" :draft-id="draftId" :draft="draft" @close="debugOpen = false; refreshActiveDebug()" />
+    <DebugModal v-if="!hubMode.enabled" :open="debugOpen" :draft-id="draftId" :draft="draft" :copy-id="copyInfo?.id ?? 0" @close="debugOpen = false; refreshActiveDebug()" />
     <ScriptImportModal :open="importOpen" @close="importOpen = false" @imported="onImported" @changed="onScriptsChanged" />
   </div>
 </template>
@@ -1890,6 +2036,22 @@ function onSaveShortcut(event: KeyboardEvent) {
 .btn-attention { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 30%, transparent); }
 
 /* 视图条：流程设置（浮层）+ 简易专家开关 + 模式切换；元信息字段收进浮层，头栏不再拥挤 */
+/* 调试副本条（终端）：编辑/单步调试跑副本，生产脚本只读 */
+.copy-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+  padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--surface-2);
+}
+.copy-bar.active { background: color-mix(in srgb, var(--warning) 8%, var(--surface-2)); }
+.copy-badge {
+  flex: none; display: inline-flex; align-items: center; height: 22px; padding: 0 10px;
+  border-radius: 6px; font-size: 11px; font-weight: 700;
+}
+.copy-badge.editing { background: rgba(245, 185, 75, .14); color: var(--primary-strong); }
+.copy-badge.submitted { background: rgba(63, 210, 127, .14); color: #6ee7b7; }
+.copy-badge.muted { background: var(--surface-3); color: var(--text-3); }
+.copy-text { flex: 1 1 260px; min-width: 0; color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.copy-text small { color: var(--text-4); margin-left: 6px; }
+.copy-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .editor-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 10px; padding: 6px 14px; border-top: 1px solid var(--border); background: var(--surface-2); }
 .editor-tool-btn.framed { display: inline-flex; align-items: center; gap: 7px; padding: 4px 9px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); }
 .editor-tool-btn.framed:hover:not(:disabled) { border-color: var(--primary-border); background: var(--surface-3); }

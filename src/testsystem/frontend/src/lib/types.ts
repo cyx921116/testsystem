@@ -47,6 +47,21 @@ export interface ScriptInfo {
   draft?: { definition: unknown; saved_by: string; saved_at: string; base_revision: number; step_count: number } | null;
 }
 
+/** 调试副本（终端）：某条已发布流程的本地编辑副本（每流程一份），提交后为 Hub 草稿 */
+export interface ScriptCopyInfo {
+  id: number;
+  flow_uid: string;
+  name: string;
+  base_version: number;
+  base_hub_revision: number;
+  step_count?: number;
+  created_at: string;
+  updated_at: string;
+  submitted_at?: string;
+  state: 'editing' | 'submitted';
+  definition?: any;
+}
+
 export interface MasterItem {
   code: string;
   name: string;

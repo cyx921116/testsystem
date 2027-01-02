@@ -53,7 +53,7 @@ from .firmware import create_firmware_console_router, create_firmware_router
 from .ingest import create_ingest_router
 from .live import create_live_router
 from .maintenance import Maintenance
-from .master import create_master_router
+from .master import create_flow_draft_router, create_master_router
 from .relay import create_relay_router
 from .repairs import create_repairs_router
 from .stats import create_stats_router
@@ -310,6 +310,7 @@ def create_app(
     # 终端自助接入（不需要 token：凭接入码或开放接入）——云端不提供，路由里直接 403
     hub.include_router(create_enroll_router(ctx, throttle))
     hub.include_router(create_master_router(ctx))
+    hub.include_router(create_flow_draft_router(ctx))
     hub.include_router(create_relay_router(ctx))
     hub.include_router(create_ingest_router(ctx))
     # 实时状态与看板统计：云端本期不转发终端心跳，实时接口在那里只返回“不支持”

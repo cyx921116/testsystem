@@ -81,6 +81,22 @@ CREATE TABLE IF NOT EXISTS scripts (
     content_hash TEXT NOT NULL DEFAULT ''
 );
 
+-- 调试副本：终端上对某条已发布流程的本地编辑副本（每流程一份），单步调试跑副本内容；
+-- 提交后作为草稿写到 Hub 的 flow_drafts（由 Hub 侧发布），不直接改变生产脚本与全厂下发。
+CREATE TABLE IF NOT EXISTS script_debug_copies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    flow_uid TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    base_version INTEGER NOT NULL DEFAULT 0,
+    base_hub_revision INTEGER NOT NULL DEFAULT 0,
+    definition_json TEXT NOT NULL,
+    step_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    submitted_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_script_copies_flow ON script_debug_copies(flow_uid);
+
 CREATE TABLE IF NOT EXISTS mes_products (
     code TEXT PRIMARY KEY,
     name TEXT NOT NULL,
