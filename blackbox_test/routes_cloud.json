@@ -68,6 +68,30 @@
   "methods": "POST"
  },
  {
+  "path": "/api/exports",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/exports",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/exports/types",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/exports/{task_id}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/exports/{task_id}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/exports/{task_id}/download",
+  "methods": "GET"
+ },
+ {
   "path": "/api/health",
   "methods": "GET"
  },
@@ -160,6 +184,10 @@
   "methods": "GET"
  },
  {
+  "path": "/api/hub/stats/sn-duration",
+  "methods": "GET"
+ },
+ {
   "path": "/api/hub/stats/stations",
   "methods": "GET"
  },
@@ -237,6 +265,10 @@
  },
  {
   "path": "/api/reports/{report_no}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/reports/{report_no}/attachments/{filename}",
   "methods": "GET"
  },
  {
@@ -353,6 +385,14 @@
  },
  {
   "path": "/api/v1/enroll",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/v1/flows/{flow_uid}/draft",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/v1/flows/{flow_uid}/draft",
   "methods": "POST"
  },
  {

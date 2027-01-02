@@ -26,8 +26,9 @@ const props = defineProps<{
   reportNo: string;
   /** 云端“全部站点”时，报告所在站点（同号报告可能出现在多个站点） */
   site?: string;
-  isAdmin: boolean;
-  /** 能登记维修（有报告与维修功能，且在厂内主服务端上） */
+  /** 能管理回收站（有「报告回收站与删除」功能） */
+  canTrash: boolean;
+  /** 能登记维修（有「维修登记」功能，且在厂内主服务端上） */
   canRepair: boolean;
   /** 列表行摘要：详情 410 文件缺失或加载失败时兜底展示 SN / 型号 / 工站 / 结果等信息 */
   summaryItem?: Record<string, any> | null;
@@ -454,8 +455,8 @@ function repair() {
 
     <template #footer>
       <div v-if="report || summaryItem" class="left">
-        <button v-if="isAdmin && !hubConsole.cloud && !summaryDeletedAt" class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="remove">移入回收站</button>
-        <template v-if="isAdmin && !hubConsole.cloud && summaryDeletedAt">
+        <button v-if="canTrash && !hubConsole.cloud && !summaryDeletedAt" class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="remove">移入回收站</button>
+        <template v-if="canTrash && !hubConsole.cloud && summaryDeletedAt">
           <button class="btn btn-secondary" type="button" :disabled="!!busy" @click="restore">恢复报告</button>
           <button class="btn btn-danger-ghost" type="button" :disabled="!!busy" @click="purge">彻底删除</button>
         </template>

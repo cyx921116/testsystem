@@ -461,7 +461,7 @@ def create_dashboard_router(ctx: HubContext) -> APIRouter:
 
     @router.put("/dashboard/settings")
     def put_settings(payload: DashboardSettingsPayload) -> dict[str, Any]:
-        """保存看板设置（管理员；非管理员的写请求在鉴权中间件里就被拦下）。"""
+        """保存看板设置（需 ``system`` 功能；未授权的请求在鉴权中间件里就被拦下）。"""
         result = save_dashboard_settings(ctx.identity, payload.model_dump(exclude_none=True))
         cache.clear()
         return result

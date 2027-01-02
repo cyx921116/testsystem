@@ -11,8 +11,9 @@ QTC 与 ATC 的差异（按现场要求）：
      * 空刀（-1）：先弹窗请员工手动装入 T1 并手动夹紧 → 点继续后脚本仅标刀号 1 + 回读核验 + 轻拉确认；
      * 非 T1 带刀：先退激光模式 → 弹窗请员工手动松刀取下当前刀/模块 → 标 -1 → 弹窗请员工手动装 T1 夹紧 → 标 1 + 回读 + 轻拉确认。
    - 主轴松 T1、装有线探针 T0、松 T0 装激光模块 T8888、松激光装 T1、收尾松 T1 等换刀项同步改为手动操作弹窗 + 刀号标记与回读核验。
-3. 其它规则与最新 ATC 完全一致：固件先校验版本按需升级（内置进度条）、SD 使用包内 machine_files/A1S（12.31 版 59 个文件）核对按需同步（设备端 MD5 断言）、
-   LED 疲劳红灯一直亮到判定后再停机关灯、取掉单独上盖信号项、探针地址后5位非零规则自动写入无人工输入、SN 与机器名取末 6 位
+3. 其它规则与最新 ATC 完全一致：固件先校验版本按需升级（内置进度条）、SD 使用包内 machine_files/A1S（01.02 版 61 个文件，
+   Tests_A1SQ 含新增 TANZHEN.nc 与 led-fatigue-test-a1s.nc）核对按需同步（设备端 MD5 断言）、
+   LED 疲劳红灯一直亮到判定后再停机关灯（NC 由 SD 同步步骤上传到 /sd/gcodes/Examples/Tests_A1SQ/，play 用包内相对路径兜底）、取掉单独上盖信号项、探针地址后5位非零规则自动写入无人工输入、SN 与机器名取末 6 位
    （QTC 机器名前缀 Makera_A1SQTC_，与原 _set_machine_name 的 QTC 命名前缀一致）、电脑自动连热点、弹窗彩色高亮。
 """
 from __future__ import annotations
@@ -36,10 +37,15 @@ import update_a1s_initial_flow as ref  # noqa: E402
 TF_SOURCE_ROOT = Path(os.environ.get("A1S_QTC_TF_SOURCE_ROOT", str(ROOT / "machine_files" / "A1S")))
 TF_REMOTE_ROOT = "/sd"
 QTC_SD_BATCH_FILES = 14
+#: LED 疲劳 NC 在 QTC 源树 machine_files/A1S 的 Tests_A1SQ 下（对应 ATC 的 Tests_A1SA），设备端路径 = SD 同步步骤的上传目标
+LED_NC_NAME = "led-fatigue-test-a1s.nc"
+QTC_LED_NC_DIR = "gcodes/Examples/Tests_A1SQ"
+QTC_LED_NC_REMOTE = f"{TF_REMOTE_ROOT}/{QTC_LED_NC_DIR}/{LED_NC_NAME}"
+QTC_LED_NC_LOCAL = f"machine_files/{TF_SOURCE_ROOT.name}/{QTC_LED_NC_DIR}/{LED_NC_NAME}"
 
 
 def build_qtc_sd_steps() -> list[dict[str, Any]]:
-    """QTC 使用 machine_files/A1S 源目录的全部文件（12.31 版为 59 个）映射到机器 /sd（非 .md5 文件先传，.md5 最后写）。"""
+    """QTC 使用 machine_files/A1S 源目录的全部文件（01.02 版为 61 个）映射到机器 /sd（非 .md5 文件先传，.md5 最后写）。"""
     root = TF_SOURCE_ROOT
     if not root.is_dir():
         raise SystemExit(f"找不到 QTC TFcard 源目录：{root}")
@@ -110,8 +116,8 @@ def build_qtc_sd_steps() -> list[dict[str, Any]]:
     return steps
 
 
-DEFAULT_IN = Path(r"D:\烧录器\Makera A1S ATC机型整机功能初测_自动装刀高亮版.json")
-DEFAULT_OUT = Path(r"D:\烧录器\Makera A1S QTC机型整机功能初测.json")
+DEFAULT_DB = ROOT / "src" / "data" / "testsystem.db"
+DEFAULT_OUT = ROOT / "data" / "Makera A1S QTC机型整机功能初测.json"
 
 
 def _pre(sid: str, spindle_stop: bool = True) -> list[dict[str, Any]]:
@@ -159,7 +165,7 @@ def _test_step(sid: str, name: str, actions: list[dict[str, Any]], timeout_ms: i
 def _manual_loose_confirm(text: str, detail_extra: str = "") -> dict[str, Any]:
     return _confirm(
         text,
-        f"[yellow]QTC 为手动快换机型，脚本不会自动发 自动松刀指令[/yellow]，请员工自行手动操作松刀并取下刀具/模块。"
+        "[yellow]QTC 为手动快换机型，脚本不执行自动松刀[/yellow]，请员工自行手动操作松刀并取下刀具/模块。"
         f"{detail_extra}完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。",
     )
 
@@ -167,7 +173,7 @@ def _manual_loose_confirm(text: str, detail_extra: str = "") -> dict[str, Any]:
 def _manual_clamp_confirm(text: str, detail_extra: str = "") -> dict[str, Any]:
     return _confirm(
         text,
-        f"[yellow]QTC 为手动快换机型，脚本不会自动发 自动夹刀指令[/yellow]，请员工自行手动装入并手动夹紧。"
+        "[yellow]QTC 为手动快换机型，脚本不执行自动夹刀[/yellow]，请员工自行手动装入并手动夹紧。"
         f"{detail_extra}确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。",
     )
 
@@ -331,7 +337,7 @@ def build_qtc_definition(atc_def: dict[str, Any]) -> dict[str, Any]:
         if a.get("type") == "assert" and a.get("actual") == "sp_tool_branch_msg":
             a["expected"] = "已带 T1：直接核验通过"
 
-    # SD 卡核对与按需同步改用 QTC 的 machine_files/A1S 源目录（12.31 版 59 个文件）
+    # SD 卡核对与按需同步改用 QTC 的 machine_files/A1S 源目录（01.02 版 61 个文件）
     qtc_sd_steps = build_qtc_sd_steps()
     kept_steps: list[dict[str, Any]] = []
     sd_insert_idx = None
@@ -347,9 +353,29 @@ def build_qtc_definition(atc_def: dict[str, Any]) -> dict[str, Any]:
     kept_steps[sd_insert_idx:sd_insert_idx] = qtc_sd_steps
     flow["steps"] = kept_steps
 
+    # LED 疲劳 play 跟着 TF 卡源树改指 QTC 的 Tests_A1SQ（ATC 底稿指向 Tests_A1SA）
+    _retarget_led_nc_to_qtc(flow)
+
     # 机器名前缀改为 QTC：Makera_A1SQTC_<SN末6位>（含 mn_set / bt_expected / summary 等）
     flow = _replace_prefix_strings(flow)
     return flow
+
+
+def _retarget_led_nc_to_qtc(flow: dict[str, Any]) -> None:
+    """LED 疲劳 play 的设备路径与 local_path 改为 QTC 源树 Tests_A1SQ 下的同名文件（幂等，其它参数保持原值）。
+
+    led-fatigue-test-a1s.nc 随 machine_files/A1S/gcodes/Examples/Tests_A1SQ 内置进包，mk1_sd_sync_* 按 MD5 同步到
+    /sd/gcodes/Examples/Tests_A1SQ/；全流程由同步步骤保证文件在卡上，局部补测只跑本项时 play 按 local_path 从包内补传。
+    """
+    for step in flow["steps"]:
+        if step.get("id") != "mk2_led_fatigue":
+            continue
+        for a in step["actions"]:
+            if a.get("operation") == "play":
+                params = dict(a.get("params") or {})
+                params["path"] = QTC_LED_NC_REMOTE
+                params["local_path"] = QTC_LED_NC_LOCAL
+                a["params"] = params
 
 
 def _replace_prefix_strings(obj: Any) -> Any:
@@ -358,23 +384,39 @@ def _replace_prefix_strings(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_replace_prefix_strings(v) for v in obj]
     if isinstance(obj, str):
-        return obj.replace("Makera_A1SATC_", "Makera_A1SQTC_").replace("MK_Makera_A1SATC_", "MK_Makera_A1SQTC_")
+        return obj.replace("Makera_A1SATC", "Makera_A1SQTC")
     return obj
 
 
+def load_unified_atc_from_db(db_path: str | Path) -> dict[str, Any]:
+    import build_a1s_script23_tool_auto_json as atc_auto
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        row = conn.execute("SELECT definition_json FROM scripts WHERE id = 23").fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise SystemExit(f"数据库 {db_path} 没有脚本 23 作为 ATC 统一母版")
+    return atc_auto.build_definition(json.loads(row[0]))
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="生成 QTC 手动换刀流程 JSON（不写库）")
-    parser.add_argument("--in-json", default=str(DEFAULT_IN), help="底稿最新 ATC JSON 路径")
+    parser = argparse.ArgumentParser(description="基于 ATC 统一母版（默认数据库脚本 23）生成 QTC 手动换刀同步流程 JSON（不写库）")
+    parser.add_argument("--db", default=str(DEFAULT_DB), help="读取 ATC 脚本 23 的数据库路径")
+    parser.add_argument("--in-json", default=None, help="可选：指定 ATC 底稿 JSON 路径；不填则直接读数据库脚本 23")
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="输出 QTC JSON 路径")
     args = parser.parse_args()
 
-    atc_def = json.loads(Path(args.in_json).read_text(encoding="utf-8"))
+    if args.in_json:
+        atc_def = json.loads(Path(args.in_json).read_text(encoding="utf-8"))
+    else:
+        atc_def = load_unified_atc_from_db(args.db)
     qtc = build_qtc_definition(atc_def)
-    from testsystem.compiler import compile_script
-    compiled = compile_script(qtc)
-    # 保存名称与元信息以编译结果为准，再确保 name 为 QTC
+    compiled = ref.compile_for_db(args.db, qtc)
     compiled["name"] = qtc["name"]
     out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(compiled, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")

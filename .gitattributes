@@ -29,5 +29,8 @@ vendor/** -text
 # 随包分发的机器文件（TF 卡源文件与聚合固件包）：流程断言按字节 MD5 与大小核对，禁止 git 换行转换
 machine_files/** -text
 
+# machine_files 里 NC 文件的生成器源文件（与 machine_files 拷贝逐字节一致，CI 上有断言）
+data/nc/** -text
+
 # SQLite 数据库文件按二进制原样存储，禁止任何换行转换
 *.db binary

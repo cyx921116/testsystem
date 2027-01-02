@@ -23,6 +23,7 @@ from .stats_aging import prepare_for_merge as prepare_aging
 from .stats_audit import compute_console, compute_terminal, empty_audit, render_audit
 from .stats_camera import query_camera_rows, render_camera
 from .stats_common import ResultCache, merge_parts, merge_raw, range_bounds, valid_range
+from .stats_duration import merge_duration_parts, query_duration, render_duration
 from .stats_flash import compute_flash, empty_flash, render_flash
 from .stats_flash import prepare_for_merge as prepare_flash
 from .stats_items import compute_items, empty_items, render_items
@@ -152,6 +153,35 @@ def create_stats_router(ctx: HubContext) -> APIRouter:
         result = render_items(raw, bounds, offset_minutes, name)
         result["site"] = site
         return cache.put(key, meta(result, bounds, range=range_name, product=product, station=station))
+
+    @router.get("/stats/sn-duration")
+    def sn_duration(
+        range: str = Query(default="today", max_length=8),
+        product: str = Query(default="", max_length=64),
+        station: str = Query(default="", max_length=64),
+        site: str = Query(default="", max_length=64),
+        flow_uid: str = Query(default="", max_length=128),
+    ) -> dict[str, Any]:
+        """整机时长统计：区间内把全部测试项完整跑完的 SN 机器的整机耗时、时长分布、按流程与按 SN 汇总。
+
+        复用 ``测试项分析``（items）功能权限；可另传 ``flow_uid`` 只看某一套测试流程。
+        """
+        range_name, product, station, site, offset_minutes, bounds = scope(range, product, station, site)
+        flow = flow_uid.strip()
+        key = ("sn-duration", range_name, product, station, site, flow, offset_minutes)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        parts = [
+            query_duration(data, bounds, product, station, code)
+            for code, data, _storage in ctx.targets(site)
+        ]
+        raw = merge_duration_parts(parts)
+        result = render_duration(raw["flow_names"], raw["rows"], flow, truncated=raw["truncated"])
+        result["site"] = site
+        return cache.put(
+            key, meta(result, bounds, range=range_name, product=product, station=station, flow_uid=flow)
+        )
 
     @router.get("/stats/camera")
     def camera(

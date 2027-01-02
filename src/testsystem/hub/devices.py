@@ -174,6 +174,31 @@ def set_enabled(
     return _public_device(row)
 
 
+def update_identity(
+    db: Any,
+    station_code: str,
+    site_code: str = "default",
+    *,
+    device_pk: int | None = None,
+    device_id: str | None = None,
+    new_station_code: str,
+    name: str,
+    flow_scope: str = "all",
+) -> dict[str, Any]:
+    """指派终端身份：改绑定工站 / 别名 / 脚本下发范围（终端在下一个心跳拿到指派）。"""
+    if flow_scope not in ("all", "station"):
+        raise ValueError("flow_scope 仅支持 all / station")
+    target = _resolve_device_row(db, station_code, site_code, device_pk=device_pk, device_id=device_id)
+    if target is None:
+        raise LookupError(f"工站 {station_code} 没有注册设备")
+    db.execute(
+        "UPDATE devices SET station_code = ?, name = ?, flow_scope = ? WHERE id = ?",
+        (new_station_code, name, flow_scope, int(target["id"])),
+    )
+    row = db.one("SELECT * FROM devices WHERE id = ?", (int(target["id"]),))
+    return _public_device(row)
+
+
 def find_device(db: Any, station_code: str, site_code: str = "default") -> Any | None:
     """按（站点, 工站编号）取设备行。"""
     return db.one("SELECT * FROM devices WHERE site_code = ? AND station_code = ?", (_site(site_code), station_code))

@@ -1513,8 +1513,13 @@ class CarveraDeviceSim:
             if "/" in rest:
                 subdirs.add(rest.split("/", 1)[0])
                 continue
+            # 真机固件 ls 对点前缀名直接跳过（SimpleShell.cpp:435）——.md5/.VCal 等在真机 ls 里不可见，
+            # 校验这类文件要用 md5sum/download（按精确路径，无过滤）
+            if rest.startswith("."):
+                continue
             files.append((rest, len(content)))
         subdirs.update(item[len(prefix):] for item in self.dirs if item.startswith(prefix) and "/" not in item[len(prefix):])
+        subdirs = {name for name in subdirs if not name.startswith(".")}
         if not subdirs and not files:
             if path.rstrip("/") in self.dirs:
                 return self._finish()  # 显式建过的空目录：只有结束帧（协议层按空目录处理）

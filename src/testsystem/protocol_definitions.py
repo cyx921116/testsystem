@@ -179,6 +179,7 @@ PROTOCOL_DEFINITIONS: dict[str, dict[str, Any]] = {
             field(
                 "serial_port", "RTU / 光栅尺串口", default="COM3",
                 depends_on={"key": "mode", "values": ["rtu", "sad350"]},
+                help="光栅尺 SAD350 可填 auto（或留空）自动扫描串口握手识别；填具体 COM 口打不开时也会自动扫本机其它串口找设备。",
             ),
             field(
                 "baudrate", "RTU / 光栅尺波特率", "number", 9600,
@@ -356,7 +357,7 @@ PRESET_COMM_ITEMS: dict[str, dict[str, Any]] = {
     "sad350": {
         "label": "光栅尺通讯",
         "protocol": "modbus",
-        "config": {**DEFAULT_PROTOCOL_CONFIGS["modbus"], "mode": "sad350"},
+        "config": {**DEFAULT_PROTOCOL_CONFIGS["modbus"], "mode": "sad350", "serial_port": "auto"},
     },
 }
 

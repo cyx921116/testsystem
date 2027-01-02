@@ -1,0 +1,1774 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>脚本库 · 工站部署 改版原型 — Pilot</title>
+<style>
+/* ========== Hub 主题 tokens（对齐 hub.css） ========== */
+:root{
+  --bg:#03060e;
+  --surface:#070d1a; --surface-2:#0b1426; --surface-3:#111d36;
+  --border:rgba(84,132,214,.17); --border-strong:rgba(96,156,255,.38);
+  --text:#e8f1ff; --text-2:#aebfda; --text-3:#8397b6; --text-4:#5a6b8f;
+  --input-bg:rgba(2,6,16,.55);
+  --primary:#22d3ee; --primary-strong:#7defff;
+  --primary-soft:rgba(34,211,238,.12); --primary-border:rgba(34,211,238,.45);
+  --on-primary:#032229;
+  --grad-primary:linear-gradient(180deg,#4ee9f5,#14b8d4);
+  --accent:#3b82f6; --link:#8ecbff;
+  --pass:#34d399; --fail:#fb7185; --running:#38bdf8; --pending:#8397b6; --warning:#fbbf24;
+  --violet:#8b5cf6;
+  --radius:6px; --radius-lg:8px;
+  --panel-bg:linear-gradient(180deg, rgba(13,23,44,.78), rgba(6,11,22,.92));
+  --sidebar-w:216px; --topbar-h:54px;
+  --font-sans:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;
+  --font-mono:"Cascadia Mono","JetBrains Mono",Consolas,"SF Mono","Courier New",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  font:13.5px/1.55 var(--font-sans); color:var(--text); background:var(--bg);
+  background-image:
+    radial-gradient(900px 500px at 8% -10%, rgba(34,211,238,.08), transparent 60%),
+    radial-gradient(1000px 600px at 100% 0%, rgba(59,130,246,.11), transparent 55%),
+    radial-gradient(800px 600px at 50% 110%, rgba(139,92,246,.07), transparent 60%);
+  background-attachment:fixed;
+}
+.mono{font-family:var(--font-mono)}
+.num{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:rgba(96,156,255,.22);border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:rgba(96,156,255,.35)}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ========== 骨架 ========== */
+.console-shell{display:flex;min-height:100vh}
+.console-sidebar{
+  width:var(--sidebar-w);flex:none;position:sticky;top:0;height:100vh;overflow-y:auto;
+  background:linear-gradient(180deg, rgba(9,16,32,.96), rgba(5,10,20,.96));
+  border-right:1px solid var(--border);
+  display:flex;flex-direction:column;
+}
+.console-brand{height:var(--topbar-h);display:flex;align-items:center;gap:10px;padding:0 16px;border-bottom:1px solid var(--border);flex:none}
+.brand-mark{width:26px;height:26px;border-radius:50%;border:2px solid var(--primary);position:relative;box-shadow:0 0 12px rgba(34,211,238,.5)}
+.brand-mark::after{content:"";position:absolute;top:-3px;right:-3px;width:8px;height:8px;border-radius:50%;background:var(--primary);box-shadow:0 0 8px var(--primary)}
+.brand-text b{font-size:15px;letter-spacing:.14em;display:block;line-height:1.1}
+.brand-text small{font-size:8.5px;color:var(--text-3);letter-spacing:.22em}
+.console-nav{padding:10px 0 16px;flex:1}
+.nav-group-label{font-size:10px;letter-spacing:.18em;color:var(--text-4);padding:12px 18px 5px}
+.nav-item{display:flex;align-items:center;gap:9px;margin:1px 8px;padding:7px 10px;border-radius:var(--radius);color:var(--text-2);font-size:12.5px;cursor:pointer;border:none;background:none;width:calc(100% - 16px);text-align:left;position:relative}
+.nav-item:hover{background:rgba(96,156,255,.08);color:var(--text)}
+.nav-item.active{color:var(--primary-strong);background:linear-gradient(90deg,var(--primary-soft),transparent)}
+.nav-item.active::before{content:"";position:absolute;left:-8px;top:6px;bottom:6px;width:3px;border-radius:2px;background:var(--primary)}
+.nav-item .ico{width:15px;text-align:center;color:var(--text-3);flex:none}
+.nav-item.active .ico{color:var(--primary)}
+.nav-tag{font-size:9px;padding:1px 5px;border-radius:4px;background:rgba(139,92,246,.18);color:#c4b5fd;border:1px solid rgba(139,92,246,.4);margin-left:auto}
+.console-user{padding:12px 14px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px}
+.avatar{width:30px;height:30px;border-radius:50%;background:var(--primary-soft);border:1px solid var(--primary-border);color:var(--primary-strong);display:grid;place-items:center;font-size:12px;font-weight:700}
+.console-user b{font-size:12px;display:block}
+.console-user small{font-size:10.5px;color:var(--text-3)}
+
+.main-col{flex:1;min-width:0;display:flex;flex-direction:column}
+.console-topbar{height:var(--topbar-h);flex:none;display:flex;align-items:center;gap:14px;padding:0 20px;border-bottom:1px solid var(--border);background:rgba(5,10,20,.6);backdrop-filter:blur(8px);position:sticky;top:0;z-index:40}
+.topbar-title{font-size:15px;font-weight:700}
+.topbar-sub{font-size:11.5px;color:var(--text-3)}
+.topbar-right{margin-left:auto;display:flex;align-items:center;gap:10px}
+.topbar-stat{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--pending);flex:none}
+.dot.pass{background:var(--pass);box-shadow:0 0 6px rgba(52,211,153,.6)}
+.dot.fail{background:var(--fail)}
+.dot.warn{background:var(--warning)}
+.dot.run{background:var(--running)}
+.clock{font-family:var(--font-mono);font-size:12px;color:var(--text-3)}
+.role-chip{font-size:11px;padding:3px 10px;border-radius:999px;background:var(--primary-soft);border:1px solid var(--primary-border);color:var(--primary-strong);font-weight:600}
+
+.content{padding:18px 22px 60px;max-width:1720px;width:100%}
+
+/* 原型页签 */
+.proto-tabs{display:flex;gap:6px;padding:12px 22px 0;max-width:1720px}
+.proto-tab{padding:7px 16px;border-radius:8px 8px 0 0;border:1px solid var(--border);border-bottom:none;background:rgba(7,13,26,.7);color:var(--text-3);font-size:12.5px;cursor:pointer}
+.proto-tab:hover{color:var(--text)}
+.proto-tab.active{color:var(--primary-strong);background:var(--surface-2);border-color:var(--border-strong);font-weight:600}
+.proto-note{position:fixed;right:14px;bottom:14px;z-index:90;font-size:11px;color:var(--text-3);background:rgba(7,13,26,.9);border:1px dashed var(--border-strong);padding:6px 12px;border-radius:8px}
+.view{display:none}
+.view.active{display:block}
+.anno{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;color:#c4b5fd;border:1px dashed rgba(139,92,246,.5);border-radius:5px;padding:1px 7px;vertical-align:middle}
+
+/* ========== 通用组件（对齐 main.css 组件语义） ========== */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:32px;padding:0 14px;border-radius:8px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:var(--primary-border);color:var(--primary-strong)}
+.btn-primary{background:var(--grad-primary);border-color:transparent;color:var(--on-primary)}
+.btn-primary:hover{color:var(--on-primary);filter:brightness(1.08)}
+.btn-ghost{background:transparent;border-color:transparent;color:var(--text-2)}
+.btn-ghost:hover{color:var(--text);background:rgba(96,156,255,.08)}
+.btn-danger-ghost{background:transparent;border-color:transparent;color:var(--fail)}
+.btn-small{height:27px;padding:0 11px;font-size:12px;border-radius:6px}
+.btn kbd{font-family:var(--font-mono);font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(0,0,0,.3);border:1px solid var(--border)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.text-button{background:none;border:none;color:var(--link);font-size:12px;cursor:pointer;padding:0}
+.text-button:hover{color:var(--primary-strong)}
+
+.badge{display:inline-flex;align-items:center;gap:5px;height:20px;padding:0 8px;border-radius:6px;font-size:11px;font-weight:700;background:var(--surface-3);color:var(--text-2);white-space:nowrap}
+.badge::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--pending)}
+.badge.pass{background:rgba(52,211,153,.13);color:#6ee7b7}.badge.pass::before{background:var(--pass)}
+.badge.fail{background:rgba(251,113,133,.13);color:#fda4af}.badge.fail::before{background:var(--fail)}
+.badge.run{background:rgba(56,189,248,.13);color:#7dd3fc}.badge.run::before{background:var(--running)}
+.badge.warn{background:rgba(251,191,36,.13);color:#fcd34d}.badge.warn::before{background:var(--warning)}
+.badge.dim{color:var(--text-4)}
+.badge.draft{background:rgba(139,92,246,.14);color:#c4b5fd}.badge.draft::before{background:var(--violet)}
+
+.chip{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 9px;border-radius:6px;background:var(--input-bg);border:1px solid var(--border);font-size:11.5px;color:var(--text-2);white-space:nowrap}
+.chip .mono{color:var(--text)}
+
+.input,.select{height:32px;background:var(--input-bg);border:1px solid var(--border-strong);border-radius:8px;color:var(--text);font:inherit;font-size:12.5px;padding:0 10px;outline:none}
+.input:focus,.select:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(34,211,238,.16)}
+.select{padding-right:26px;appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--text-3) 50%),linear-gradient(135deg,var(--text-3) 50%,transparent 50%);background-position:calc(100% - 13px) 14px,calc(100% - 8px) 14px;background-size:5px 5px;background-repeat:no-repeat}
+.input-sm,.select-sm{height:28px;font-size:12px;border-radius:6px}
+
+.seg{display:inline-flex;background:var(--input-bg);border:1px solid var(--border-strong);border-radius:8px;padding:2px;gap:2px}
+.seg button{border:none;background:transparent;color:var(--text-3);font:inherit;font-size:12px;font-weight:600;padding:4px 14px;border-radius:6px;cursor:pointer}
+.seg button.active{background:var(--surface);color:var(--primary-strong);box-shadow:0 1px 3px rgba(0,0,0,.4)}
+
+.panel{background:var(--panel-bg);border:1px solid var(--border);border-radius:var(--radius-lg);position:relative}
+.panel .corner{position:absolute;width:9px;height:9px;border-color:var(--primary);border-style:solid;opacity:.7}
+.corner.tl{top:-1px;left:-1px;border-width:2px 0 0 2px}
+.corner.tr{top:-1px;right:-1px;border-width:2px 2px 0 0}
+.corner.bl{bottom:-1px;left:-1px;border-width:0 0 2px 2px}
+.corner.br{bottom:-1px;right:-1px;border-width:0 2px 2px 0}
+.panel-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);min-height:46px}
+.panel-eyebrow{font-size:10px;letter-spacing:.2em;color:var(--primary);font-weight:700}
+.panel-body{padding:14px 16px}
+
+.progress{width:76px;height:4px;border-radius:3px;background:rgba(96,156,255,.14);overflow:hidden;flex:none}
+.progress i{display:block;height:100%;border-radius:3px;background:linear-gradient(90deg,var(--primary),var(--accent))}
+.progress.warn i{background:linear-gradient(90deg,var(--warning),var(--fail))}
+
+/* ========== ① 脚本库 ========== */
+.page-head{display:flex;align-items:flex-end;gap:14px;margin-bottom:14px;flex-wrap:wrap}
+.page-head h2{font-size:18px}
+.page-head .sub{font-size:12px;color:var(--text-3)}
+.page-actions{margin-left:auto;display:flex;gap:8px}
+.stat-strip{display:flex;gap:22px;padding:12px 18px;margin-bottom:14px;flex-wrap:wrap}
+.stat{display:flex;flex-direction:column;gap:2px}
+.stat b{font-family:var(--font-mono);font-size:20px;line-height:1}
+.stat b.cyan{color:var(--primary-strong)}
+.stat b.amber{color:var(--warning)}
+.stat b.violet{color:#c4b5fd}
+.stat small{font-size:11px;color:var(--text-3)}
+.stat-sep{width:1px;background:var(--border)}
+
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+.toolbar .search{flex:1;min-width:220px;max-width:380px}
+.spacer{flex:1}
+
+.lib-table{width:100%;border-collapse:collapse}
+.lib-table th{font-size:11px;font-weight:600;color:var(--text-3);text-align:left;padding:8px 12px;background:rgba(11,20,38,.6);border-bottom:1px solid var(--border);white-space:nowrap}
+.lib-table td{padding:9px 12px;border-bottom:1px solid var(--border);font-size:12.5px;vertical-align:middle}
+.lib-table tr.flow-row:hover td{background:rgba(96,156,255,.05)}
+.lib-table tr.flow-row.disabled td{opacity:.42}
+.lib-table tr.flow-row.hl td{background:rgba(52,211,153,.08)}
+.flow-name{font-weight:600;cursor:pointer}
+.flow-name:hover{color:var(--primary-strong)}
+.flow-uid{font-size:10.5px;color:var(--text-4);font-family:var(--font-mono)}
+.group-row td{background:rgba(11,20,38,.85);padding:7px 12px;border-bottom:1px solid var(--border)}
+.group-row .g-head{display:flex;align-items:center;gap:9px;cursor:pointer;user-select:none}
+.group-row .g-chev{color:var(--text-3);transition:transform .15s;display:inline-block;font-size:10px}
+.group-row .g-chev.open{transform:rotate(90deg)}
+.g-code{font-family:var(--font-mono);font-weight:700;font-size:12.5px;color:var(--primary-strong)}
+.g-name{font-size:12px;color:var(--text-2)}
+.count-badge{font-family:var(--font-mono);font-size:10.5px;background:var(--surface-3);border-radius:999px;padding:1px 8px;color:var(--text-3)}
+.dist-cell{display:flex;align-items:center;gap:8px}
+.ops{display:flex;gap:4px;justify-content:flex-end}
+.updated{color:var(--text-3);font-size:11.5px;white-space:nowrap}
+
+/* 上传弹窗 */
+.modal-backdrop{position:fixed;inset:0;background:rgba(3,6,10,.72);backdrop-filter:blur(3px);z-index:100;display:none;align-items:flex-start;justify-content:center;padding-top:8vh}
+.modal-backdrop.open{display:flex}
+.modal{width:720px;max-width:94vw;max-height:82vh;display:flex;flex-direction:column;background:var(--surface-2);border:1px solid var(--border-strong);border-radius:12px;box-shadow:0 16px 40px rgba(0,0,0,.55)}
+.modal-head{display:flex;align-items:center;gap:10px;padding:14px 18px;border-bottom:1px solid var(--border)}
+.modal-head h3{font-size:14.5px}
+.modal-body{padding:16px 18px;overflow-y:auto}
+.modal-foot{display:flex;align-items:center;gap:8px;padding:12px 18px;border-top:1px solid var(--border)}
+.modal-foot .left{margin-right:auto;font-size:12px;color:var(--text-3)}
+.dropzone{border:1.5px dashed var(--border-strong);border-radius:10px;padding:22px;display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center;color:var(--text-3);cursor:pointer;margin-bottom:12px}
+.dropzone:hover{border-color:var(--primary-border);color:var(--text-2)}
+.dz-ico{font-size:24px;color:var(--primary);opacity:.8}
+.file-row{display:grid;grid-template-columns:200px 1fr 190px 30px;gap:10px;align-items:center;padding:9px 12px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;background:rgba(7,13,26,.5)}
+.file-row.ok{border-color:rgba(52,211,153,.4)}
+.file-name{font-family:var(--font-mono);font-size:11.5px;word-break:break-all}
+.file-parse{font-size:11.5px;color:var(--text-2)}
+.file-parse b{color:var(--text)}
+.file-parse .meta{color:var(--text-4);font-size:10.5px}
+.file-action{display:flex;flex-direction:column;gap:4px}
+.file-action label{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-2);cursor:pointer}
+.file-action input{accent-color:var(--primary)}
+.file-skip{font-size:10.5px;color:var(--text-4)}
+.file-x{background:none;border:none;color:var(--text-4);cursor:pointer;font-size:14px}
+.file-x:hover{color:var(--fail)}
+
+/* ========== ② 工站部署 ========== */
+.station-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:14px}
+.station-card{padding:0;display:flex;flex-direction:column}
+.sc-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border)}
+.sc-code{font-family:var(--font-mono);font-weight:800;font-size:17px;color:var(--primary-strong)}
+.sc-title{font-weight:700;font-size:13.5px}
+.sc-sub{font-size:11px;color:var(--text-3)}
+.sc-right{margin-left:auto;text-align:right}
+.sc-flows{padding:6px 16px 4px;display:flex;flex-direction:column;gap:2px}
+.sc-flow{display:flex;align-items:center;gap:9px;padding:6px 0;border-bottom:1px dashed rgba(84,132,214,.14);font-size:12.5px}
+.sc-flow:last-child{border-bottom:none}
+.sc-flow .fname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sc-terms{display:flex;align-items:center;gap:6px;padding:10px 16px;flex-wrap:wrap}
+.t-dot{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;font-size:10px;font-family:var(--font-mono);cursor:default;border:1px solid}
+.t-dot.ok{background:rgba(52,211,153,.12);color:#6ee7b7;border-color:rgba(52,211,153,.4)}
+.t-dot.pull{background:rgba(56,189,248,.12);color:#7dd3fc;border-color:rgba(56,189,248,.4)}
+.t-dot.off{background:rgba(251,191,36,.1);color:#fcd34d;border-color:rgba(251,191,36,.35);opacity:.75}
+.sc-foot{display:flex;align-items:center;gap:8px;padding:10px 16px;border-top:1px solid var(--border)}
+.sc-foot .sum{font-size:11.5px;color:var(--text-3)}
+
+.flow-dist-table{width:100%;border-collapse:collapse}
+.flow-dist-table th{font-size:11px;color:var(--text-3);text-align:left;padding:8px 12px;background:rgba(11,20,38,.6);border-bottom:1px solid var(--border)}
+.flow-dist-table td{padding:9px 12px;border-bottom:1px solid var(--border);font-size:12.5px}
+.uncell{display:flex;gap:5px;flex-wrap:wrap}
+.u-chip{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;padding:2px 8px;border-radius:5px;border:1px solid;cursor:default}
+.u-chip.pull{color:#7dd3fc;border-color:rgba(56,189,248,.4);background:rgba(56,189,248,.08)}
+.u-chip.off{color:#fcd34d;border-color:rgba(251,191,36,.35);background:rgba(251,191,36,.07)}
+
+/* ========== ⑦ TF 卡同步 ========== */
+.tfc-grid{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,6fr);gap:14px;align-items:start}
+@media(max-width:1400px){.tfc-grid{grid-template-columns:1fr}}
+
+/* ========== ⑥ 数据导出 ========== */
+.exp-grid{display:grid;grid-template-columns:300px minmax(0,1fr);gap:14px;align-items:start}
+@media(max-width:1300px){.exp-grid{grid-template-columns:1fr}}
+.exp-types{display:flex;flex-direction:column;gap:8px}
+.exp-type{display:flex;gap:10px;align-items:flex-start;padding:11px 14px;border:1px solid var(--border);border-radius:10px;background:var(--panel-bg);cursor:pointer;text-align:left}
+.exp-type:hover{border-color:var(--border-strong)}
+.exp-type.active{border-color:var(--primary-border);background:linear-gradient(90deg,var(--primary-soft),transparent)}
+.exp-type .et-ico{font-size:17px;color:var(--primary);flex:none;margin-top:1px}
+.exp-type b{font-size:13px;display:block}
+.exp-type small{font-size:11px;color:var(--text-3);line-height:1.5;display:block;margin-top:2px}
+.frow{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.frow>label{font-size:12px;color:var(--text-2);font-weight:600;min-width:62px;flex:none}
+.task-row{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;background:rgba(7,13,26,.5)}
+.task-row .tn{flex:1;min-width:0}
+.task-row .tn b{font-size:12.5px;display:block}
+.task-row .tn small{font-size:10.5px;color:var(--text-4)}
+/* PDF 报告单预览（浅色纸面） */
+.paper{background:#f5f6f8;color:#1a2233;border-radius:8px;padding:18px 22px;font-size:12px;line-height:1.6;box-shadow:0 4px 16px rgba(0,0,0,.4)}
+.p-head{display:flex;align-items:baseline;gap:12px;border-bottom:2px solid #1a2233;padding-bottom:8px;margin-bottom:10px}
+.p-head b{font-size:15px}
+.p-head span{margin-left:auto;font-size:10.5px;color:#5a6577}
+.p-kv{display:grid;grid-template-columns:1fr 1fr 1fr;gap:2px 14px;font-size:11px;color:#3a4557;margin-bottom:10px}
+.p-verdict{display:inline-block;padding:3px 12px;border-radius:5px;font-weight:700;font-size:12px;margin-bottom:10px}
+.p-verdict.pass{background:#e3f7ec;color:#0b7a43;border:1px solid #9adcb8}
+.p-tbl{width:100%;border-collapse:collapse;font-size:11px}
+.p-tbl th{background:#e8ebf0;text-align:left;padding:5px 8px;border:1px solid #ccd3dd}
+.p-tbl td{padding:5px 8px;border:1px solid #dde3ea}
+.p-tbl td.ok{color:#0b7a43;font-weight:700}
+.p-foot{margin-top:10px;font-size:10px;color:#8a94a6;border-top:1px solid #dde3ea;padding-top:6px}
+
+/* ========== ⑤ 架构归属 ========== */
+.arch-cols{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+@media(max-width:1400px){.arch-cols{grid-template-columns:1fr}}
+.lib-table td.c{text-align:center;font-size:14px;color:var(--pass);font-weight:700}
+.lib-table td.c small{display:block;font-size:10px;font-weight:400;color:var(--text-3)}
+.lib-table td.c.dim{color:var(--text-4)}
+.upd-banner{display:flex;align-items:center;gap:10px;padding:9px 14px;border-radius:8px;background:rgba(63,210,127,.08);border:1px solid rgba(63,210,127,.35);color:#6ee7b7;font-size:12.5px;margin-bottom:14px}
+.upd-banner button{background:var(--grad-primary);border:none;color:var(--on-primary);font-weight:700;font-size:12px;padding:5px 12px;border-radius:6px;cursor:pointer}
+.upd-banner button:disabled{opacity:.5;cursor:not-allowed}
+.upd-progress{flex:1;height:4px;border-radius:3px;background:rgba(0,0,0,.3);overflow:hidden;display:none}
+.upd-progress i{display:block;height:100%;width:0;background:var(--grad-primary);transition:width .4s}
+
+/* ========== ④ 工位策略 ========== */
+.policy-grid{display:grid;grid-template-columns:minmax(0,1fr) 560px;gap:14px;align-items:start}
+@media(max-width:1560px){.policy-grid{grid-template-columns:1fr}}
+.id-card{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:14px}
+.id-card.overridden{border-color:rgba(245,185,75,.55);box-shadow:0 0 0 1px rgba(245,185,75,.25) inset}
+.id-head{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+.id-head b{font-size:13px}
+.id-grid{display:grid;grid-template-columns:1.4fr 1.2fr .8fr;gap:10px}
+.id-grid small{display:block;font-size:10.5px;color:var(--text-3);margin-bottom:2px}
+.id-grid b{font-size:13px}
+.id-note{font-size:10.5px;color:var(--text-4);margin-top:10px;border-top:1px dashed var(--border);padding-top:8px}
+.switch-wrap{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--text-2);cursor:pointer}
+.switch-wrap input{accent-color:var(--warning)}
+.policy-block{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+.pb-title{font-size:12.5px;font-weight:700;margin-bottom:10px}
+.pfield{margin-bottom:10px;min-width:0}
+.pfield label{display:block;font-size:11.5px;color:var(--text-2);margin-bottom:4px;font-weight:600}
+.pfield .input,.pfield .select{width:100%}
+.pfield small{display:block;font-size:10px;color:var(--text-4);margin-top:3px;line-height:1.5}
+.pfield2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+
+/* 抽屉 */
+.drawer-backdrop{position:fixed;inset:0;background:rgba(3,6,10,.6);z-index:110;display:none}
+.drawer-backdrop.open{display:block}
+.drawer{position:fixed;top:0;right:-560px;width:540px;max-width:92vw;height:100vh;background:var(--surface-2);border-left:1px solid var(--border-strong);z-index:120;transition:right .22s ease;display:flex;flex-direction:column}
+.drawer.open{right:0}
+@media (prefers-reduced-motion: reduce){.drawer{transition:none}}
+.drawer-head{padding:14px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px}
+.drawer-body{padding:14px 18px;overflow-y:auto;flex:1}
+.drawer h4{font-size:12px;color:var(--text-3);margin:14px 0 8px;letter-spacing:.08em}
+.kv{display:grid;grid-template-columns:92px 1fr;row-gap:6px;font-size:12.5px}
+.kv .k{color:var(--text-3)}
+.term-row{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--border);border-radius:8px;margin-bottom:7px;background:rgba(7,13,26,.5)}
+.term-row .tn{flex:1;min-width:0}
+.term-row .tn b{font-size:12.5px;display:block}
+.term-row .tn small{font-size:10.5px;color:var(--text-4);font-family:var(--font-mono)}
+.term-row .ts{font-size:11px;color:var(--text-3);text-align:right;white-space:nowrap}
+
+/* ========== ③ 终端侧 ========== */
+.term-wrap{display:flex;justify-content:center;padding:6px 0 20px}
+.term-frame{width:1000px;max-width:100%;border-radius:16px;border:1px solid rgba(245,185,75,.25);box-shadow:0 0 0 1px rgba(0,0,0,.6),0 20px 60px rgba(0,0,0,.5);overflow:hidden;background:#0b0c0f;
+  --surface:#121418;--surface-2:#171a1f;--surface-3:#1f232a;
+  --border:#262a31;--border-strong:#363c46;
+  --text:#f1efe9;--text-2:#b3b0a7;--text-3:#8c8981;--text-4:#66645e;
+  --primary:#f5b94b;--primary-strong:#ffd27a;--primary-soft:rgba(245,185,75,.12);--primary-border:rgba(245,185,75,.4);--on-primary:#241804;
+  --grad-primary:linear-gradient(180deg,#ffc766,#f0a93c);
+  --pass:#3fd27f;--fail:#f4646a;--running:#58b5e8;--warning:#f5c044;--pending:#8d94a0;
+  --input-bg:rgba(0,0,0,.3);--accent:#e9903f;--link:#8cc2f0;
+}
+.term-topbar{height:48px;display:flex;align-items:center;gap:10px;padding:0 16px;background:var(--surface);border-bottom:1px solid var(--border)}
+.station-chip{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 12px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border-strong);font-size:12px}
+.station-chip i{width:7px;height:7px;border-radius:50%;background:var(--pass);display:inline-block}
+.station-chip b{font-size:12px}
+.station-chip em{font-style:normal;font-size:10.5px;color:var(--pass)}
+.term-body{padding:16px 18px 20px}
+.hub-push{display:flex;align-items:center;gap:10px;padding:9px 14px;border-radius:8px;background:rgba(245,185,75,.08);border:1px solid rgba(245,185,75,.35);color:var(--primary-strong);font-size:12.5px;margin-bottom:14px}
+.hub-push .x{margin-left:auto;background:none;border:none;color:var(--text-3);cursor:pointer;font-size:14px}
+.ctx-cards{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px}
+.ctx-card{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:10px 14px}
+.ctx-card small{display:block;font-size:10.5px;color:var(--text-3);letter-spacing:.06em}
+.ctx-card b{font-size:14px}
+.ctx-card .mono{font-size:13px}
+.tflow-row{display:flex;align-items:center;gap:12px;padding:12px 14px;background:var(--surface-2);border:1px solid var(--border);border-radius:10px;margin-bottom:9px}
+.tflow-row.active-flow{border-color:rgba(245,185,75,.45)}
+.tflow-main{flex:1;min-width:0}
+.tflow-main b{font-size:13.5px}
+.tflow-meta{display:flex;gap:8px;margin-top:3px;flex-wrap:wrap}
+.tbadge{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:700;padding:1px 8px;border-radius:5px}
+.tbadge.pass{background:rgba(63,210,127,.12);color:#6ee7b7}
+.tbadge.dim{background:var(--surface-3);color:var(--text-3)}
+.tbadge.warn2{background:rgba(245,192,68,.14);color:#fcd34d}
+.dbg-node{display:flex;align-items:center;gap:8px;padding:7px 10px;border:1px solid var(--border);border-radius:8px;background:rgba(7,13,26,.5);font-size:12px;margin-bottom:5px}
+.lifecycle{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:10.5px;margin-top:10px;color:var(--text-4)}
+.lc{border:1px solid var(--border);border-radius:5px;padding:2px 8px;background:var(--surface-2);color:var(--text-2)}
+.lc.ok{border-color:rgba(63,210,127,.4);color:#6ee7b7;background:rgba(63,210,127,.07)}
+
+/* ========== ⓪ 方案总览 ========== */
+.ov-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:14px;margin-bottom:16px}
+.ov-card .panel-body{font-size:12.5px}
+.ov-card h3{font-size:13.5px;margin-bottom:8px;display:flex;align-items:center;gap:8px}
+.ov-num{width:22px;height:22px;border-radius:6px;background:var(--primary-soft);border:1px solid var(--primary-border);color:var(--primary-strong);display:grid;place-items:center;font-family:var(--font-mono);font-size:12px;font-weight:700;flex:none}
+.ov-li{display:flex;gap:8px;margin-bottom:7px}
+.ov-li .tag{flex:none;font-size:10px;font-weight:700;padding:1px 6px;border-radius:4px;margin-top:2px}
+.tag.bad{background:rgba(251,113,133,.13);color:#fda4af}
+.tag.good{background:rgba(52,211,153,.13);color:#6ee7b7}
+.ov-li p{color:var(--text-2)}
+.ov-li p b{color:var(--text)}
+.arch{display:flex;gap:0;align-items:stretch;margin:6px 0 4px}
+.arch-box{flex:1;border:1px solid var(--border-strong);border-radius:10px;padding:12px 14px;background:rgba(11,20,38,.6);min-width:0}
+.arch-box h5{font-size:12.5px;color:var(--primary-strong);margin-bottom:6px}
+.arch-box ul{list-style:none;font-size:11.5px;color:var(--text-2)}
+.arch-box li{padding:2px 0 2px 14px;position:relative}
+.arch-box li::before{content:"·";position:absolute;left:2px;color:var(--primary)}
+.arch-arrow{display:grid;place-items:center;padding:0 10px;color:var(--text-4);font-size:16px;flex:none}
+</style>
+</head>
+<body>
+<div class="proto-note">原型演示 · 数据为静态模拟 · 交互仅作示意</div>
+
+<div class="console-shell">
+  <!-- ===== 侧栏（照搬 hub 现有结构） ===== -->
+  <aside class="console-sidebar">
+    <div class="console-brand">
+      <div class="brand-mark"></div>
+      <div class="brand-text"><b>PILOT</b><small>TEST DATA CLOUD</small></div>
+    </div>
+    <nav class="console-nav">
+      <div class="nav-group-label">数据</div>
+      <button class="nav-item inert"><span class="ico">▦</span>生产看板</button>
+      <button class="nav-item inert"><span class="ico">◷</span>老化统计</button>
+      <button class="nav-item inert"><span class="ico">⚡</span>烧录统计</button>
+      <button class="nav-item inert"><span class="ico">≡</span>测试项分析</button>
+      <button class="nav-item inert"><span class="ico">◉</span>摄像头统计</button>
+      <button class="nav-item inert"><span class="ico">▮</span>工站效率</button>
+      <button class="nav-item inert"><span class="ico">▤</span>操作日志</button>
+      <button class="nav-item inert"><span class="ico">⌕</span>SN 追溯</button>
+      <button class="nav-item" data-nav="export"><span class="ico">⇩</span>数据导出<span class="nav-tag">新</span></button>
+      <button class="nav-item inert"><span class="ico">▣</span>TF 卡同步<span class="nav-tag">新</span></button>
+      <button class="nav-item inert"><span class="ico">▦</span>工站效率</button>
+      <div class="nav-group-label">工程</div>
+      <button class="nav-item active" data-nav="library"><span class="ico">❏</span>脚本库<span class="nav-tag">改</span></button>
+      <button class="nav-item" data-nav="deploy"><span class="ico">⌗</span>工站部署<span class="nav-tag">新</span></button>
+      <button class="nav-item inert"><span class="ico"> ⌸</span>产品与工站</button>
+      <button class="nav-item inert"><span class="ico">⇄</span>通讯项目录</button>
+      <button class="nav-item inert"><span class="ico">⛁</span>固件仓库</button>
+      <button class="nav-item" data-nav="mfiles"><span class="ico">⌂</span>机器文件库<span class="nav-tag">新</span></button>
+      <button class="nav-item inert"><span class="ico">✎</span>维修登记</button>
+      <button class="nav-item inert"><span class="ico">▧</span>测试报告</button>
+      <div class="nav-group-label">系统</div>
+      <button class="nav-item inert"><span class="ico">☰</span>终端管理</button>
+      <button class="nav-item inert"><span class="ico">◍</span>账号权限</button>
+      <button class="nav-item inert"><span class="ico">↻</span>系统更新</button>
+    </nav>
+    <div class="console-user">
+      <div class="avatar">系</div>
+      <div><b>系统管理员</b><small>管理员 · admin</small></div>
+    </div>
+  </aside>
+
+  <div class="main-col">
+    <!-- ===== 顶栏 ===== -->
+    <header class="console-topbar">
+      <div>
+        <div class="topbar-title" id="tbTitle">脚本库</div>
+        <div class="topbar-sub" id="tbSub">流程脚本资产管理：上传、版本与编辑入口</div>
+      </div>
+      <div class="topbar-right">
+        <span class="topbar-stat"><span class="dot pass"></span>服务正常</span>
+        <span class="clock" id="clock">--:--:--</span>
+        <button class="btn btn-small inert">⛶ 大屏</button>
+        <span class="role-chip">主服务端</span>
+      </div>
+    </header>
+
+    <div class="proto-tabs">
+      <button class="proto-tab active" data-view="overview">⓪ 方案总览</button>
+      <button class="proto-tab" data-view="library">① 脚本库（Hub）</button>
+      <button class="proto-tab" data-view="deploy">② 工站部署（Hub）</button>
+      <button class="proto-tab" data-view="terminal">③ 终端侧 · 我的工站</button>
+      <button class="proto-tab" data-view="policy">④ 工位策略 · 身份与策略</button>
+      <button class="proto-tab" data-view="arch">⑤ 架构归属 · 权限与更新</button>
+      <button class="proto-tab" data-view="export">⑥ 数据导出中心</button>
+      <button class="proto-tab" data-view="tfcard">⑦ TF 卡出货同步</button>
+      <button class="proto-tab" data-view="mfiles">⑧ 机器文件库（Hub）</button>
+    </div>
+
+    <main class="content">
+
+      <!-- ============ ⓪ 方案总览 ============ -->
+      <section class="view active" id="view-overview">
+        <div class="ov-grid">
+          <div class="panel ov-card"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-body">
+              <h3><span class="ov-num">1</span>终端身份混乱 → 身份规范化</h3>
+              <div class="ov-li"><span class="tag bad">现状</span><p>工位号没配就回退 <b>STATION-01</b>，11 台里 10 台显示同名；显示名直接用主机名（DESKTOP-4800AOI），看不出是产线哪台设备。</p></div>
+              <div class="ov-li"><span class="tag good">改后</span><p><b>接入身份（绑定工站 / 终端别名）由 Hub「终端管理」统一指派并随主数据下发</b>，终端只读展示（保留断网应急的本地覆盖，带黄标）；生产页本机记忆降级为「临时切换」并标注；SN 规则/复测/防重/并行/默认操作员等执行策略留终端本机。</p></div>
+            </div>
+          </div>
+          <div class="panel ov-card"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-body">
+              <h3><span class="ov-num">2</span>下发视图混乱 → 按工站聚合 + 双视角</h3>
+              <div class="ov-li"><span class="tag bad">现状</span><p>选中一条流程才看到 11 台终端平铺两列，离线/已同步/App 版本混在一起；看不出「哪个工位缺哪个版本」。</p></div>
+              <div class="ov-li"><span class="tag good">改后</span><p>独立<b>工站部署</b>页：以工站为卡片聚合流程与终端；<b>按工站 / 按流程</b>双视角切换；下发明细进抽屉，不再平铺。</p></div>
+            </div>
+          </div>
+          <div class="panel ov-card"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-body">
+              <h3><span class="ov-num">3</span>库列表与上传乱 → 表格化 + 统一上传</h3>
+              <div class="ov-li"><span class="tag bad">现状</span><p>左侧树一行塞「工站·N项·版本·有草稿·已下发 n/m·已停用」，长名截断成谜语；导入是独立弹窗文件选择器，冲突策略不直观。</p></div>
+              <div class="ov-li"><span class="tag good">改后</span><p><b>脚本库表格</b>：名称/工站/版本/项数/下发/修改时间各自成列；<b>上传脚本统一入口</b>：拖拽多文件 → 自动解析 → 冲突逐条选择替换/新建/跳过。</p></div>
+            </div>
+          </div>
+          <div class="panel ov-card"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-body">
+              <h3><span class="ov-num">4</span>终端调试改动直冲生产 → 调试副本分离</h3>
+              <div class="ov-li"><span class="tag bad">现状</span><p>终端上保存脚本 = 版本 +1 并立刻推上 Hub，<b>全厂终端几秒内拉到新「生产版本」</b>；而单步调试只能跑已保存版本 —— 调试改个阈值就动了全厂在用脚本。</p></div>
+              <div class="ov-li"><span class="tag good">改后</span><p>工程师在终端建<b>调试副本</b>（仅本机）随意改 + 单步调试（不进报告/不占 SN，机制现成），满意后提交 → Hub 草稿 → 发布下发。生产永远只跑发布版（见页签③工程师视角）。</p></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:16px"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+          <div class="panel-head"><span class="panel-eyebrow">INFORMATION ARCHITECTURE</span><b>信息架构：把「流程编排」拆成三块</b><span class="anno">Hub 拆两个入口，终端独立一页</span></div>
+          <div class="panel-body">
+            <div class="arch">
+              <div class="arch-box">
+                <h5>① 脚本库 <small style="color:var(--text-4)">Hub · 管内容</small></h5>
+                <ul>
+                  <li>表格化管理全部流程脚本</li>
+                  <li>上传/导入统一入口 + 冲突策略</li>
+                  <li>版本状态：正式 vN / Hub 草稿 / 终端草稿 / 未发布</li>
+                  <li>终端调试副本提交后从这里发布</li>
+                </ul>
+              </div>
+              <div class="arch-arrow">➜</div>
+              <div class="arch-box">
+                <h5>② 工站部署 <small style="color:var(--text-4)">Hub · 管下发</small></h5>
+                <ul>
+                  <li>工站卡片 = 流程 + 终端聚合</li>
+                  <li>按工站 / 按流程双视角</li>
+                  <li>发布中心：待发布草稿批量下发</li>
+                  <li>终端明细抽屉（含离线补齐说明）</li>
+                </ul>
+              </div>
+              <div class="arch-arrow">➜</div>
+              <div class="arch-box">
+                <h5>③ 我的工站 <small style="color:var(--text-4)">终端 · 管执行</small></h5>
+                <ul>
+                  <li>顶部锁定本机工位/产品</li>
+                  <li>本工站流程列表 + 版本 + 同步态</li>
+                  <li>Hub 下发新版本横幅提示</li>
+                  <li>与 Hub 同一套视觉语言</li>
+                </ul>
+              </div>
+            </div>
+            <p style="margin-top:10px;font-size:11.5px;color:var(--text-3)">现有流程编辑器（列表/大纲/流程图/分块/JSON）保持不动，只把「库 + 下发」从编辑页里剥离出去，编辑页回归纯工作台。</p>
+          </div>
+        </div>
+
+        <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+          <div class="panel-head"><span class="panel-eyebrow">ROADMAP</span><b>落地顺序建议</b></div>
+          <div class="panel-body" style="font-size:12.5px;color:var(--text-2);display:flex;gap:12px;flex-wrap:wrap">
+            <span class="chip">P1 脚本库表格化 + 上传统一入口（纯前端为主）</span>
+            <span class="chip">P2 工站部署页（复用 distribution 接口聚合）</span>
+            <span class="chip">P2+ 终端调试副本 + Hub 草稿提交通道（见页签③工程师视角）</span>
+            <span class="chip">P3 身份上收 Hub 指派 + 策略模板下发（见页签④⑤）</span>
+            <span class="chip">P4 权限×页面重排 + 操作员自助更新（见页签⑤）</span>
+            <span class="chip">P5 终端「我的工站」页 + 策略页改版</span>
+            <span class="chip">P6 Hub 数据导出中心（见页签⑥）</span>
+            <span class="chip">P7 tfcard_sync/verify 清单驱动 + 仿真器点过滤修正（见页签⑦）</span>
+            <span class="chip">P8 Hub 机器文件库（文件集权威分发，见页签⑧）</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ ① 脚本库 ============ -->
+      <section class="view" id="view-library">
+        <div class="page-head">
+          <div>
+            <h2>脚本库</h2>
+            <div class="sub">全部测试流程脚本 · 上传导入、版本与编辑入口统一管理 <span class="anno">原「流程编排」拆出的资产视图</span></div>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-primary" onclick="openUpload()">⬆ 上传脚本</button>
+            <button class="btn" onclick="toast('原型示意：新建流程弹窗与现状一致')">＋ 新建流程</button>
+            <button class="btn btn-ghost" onclick="toast('原型示意：导出全部 → testsystem-flows-<ts>.json')">导出全部</button>
+          </div>
+        </div>
+
+        <div class="panel stat-strip"><span class="corner tl"></span><span class="corner tr"></span>
+          <div class="stat"><b>15</b><small>脚本总数</small></div>
+          <div class="stat-sep"></div>
+          <div class="stat"><b class="cyan">14</b><small>启用中</small></div>
+          <div class="stat-sep"></div>
+          <div class="stat"><b class="violet" id="statDraft">2</b><small>草稿待发布</small></div>
+          <div class="stat-sep"></div>
+          <div class="stat"><b class="amber" id="statUnpub">2</b><small>未发布</small></div>
+          <div class="stat-sep"></div>
+          <div class="stat"><b>4</b><small>覆盖工站</small></div>
+          <div class="stat-sep"></div>
+          <div class="stat"><b class="cyan">7<small style="font-size:12px;color:var(--text-3)"> / 11</small></b><small>终端已同步最新</small></div>
+        </div>
+
+        <div class="toolbar">
+          <input class="input search" id="libSearch" placeholder="搜索名称 / 工站 / UID…" oninput="renderLibrary()">
+          <select class="select select-sm" id="fProduct" onchange="renderLibrary()">
+            <option value="">全部产品</option>
+            <option>01-CAR · CARVERA</option>
+            <option>02-CAR_AIR · CARVERA AIR</option>
+            <option>03-MA_Z1 · MAKERA Z1</option>
+            <option>04-MA_Z1P · MAKERA Z1 PRO</option>
+            <option selected>05-MA_A1S · MAKERA A1S</option>
+          </select>
+          <select class="select select-sm" id="fStation" onchange="renderLibrary()">
+            <option value="">全部工站</option>
+            <option>001</option><option>002</option><option>003</option><option>004</option>
+          </select>
+          <div class="seg" id="fStatus">
+            <button class="active" data-v="">全部</button>
+            <button data-v="on">启用</button>
+            <button data-v="off">停用</button>
+            <button data-v="draft">有草稿</button>
+          </div>
+          <span class="spacer"></span>
+          <select class="select select-sm"><option>最近修改</option><option>名称</option><option>下发进度</option></select>
+        </div>
+
+        <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+          <table class="lib-table" id="libTable">
+            <thead><tr>
+              <th style="width:34%">流程名称</th><th>工站</th><th>版本状态</th><th class="num">项数</th>
+              <th>下发进度</th><th>最近修改</th><th style="text-align:right">操作</th>
+            </tr></thead>
+            <tbody id="libBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============ ② 工站部署 ============ -->
+      <section class="view" id="view-deploy">
+        <div class="page-head">
+          <div>
+            <h2>工站部署</h2>
+            <div class="sub">每个工站绑定哪些流程、哪些终端已同步，一目了然 <span class="anno">原发布条/下发平铺整块重构</span></div>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-primary" onclick="openPublish()">🚀 发布中心 <span class="badge draft" style="margin-left:4px">2</span></button>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="seg" id="distSeg">
+            <button class="active" data-v="station">按工站</button>
+            <button data-v="flow">按流程</button>
+          </div>
+          <span class="spacer"></span>
+          <span class="topbar-stat"><span class="dot pass"></span>11 台终端 · <b class="num" style="color:var(--pass)">8</b> 在线 · <b class="num" style="color:var(--pass)">7</b> 已同步最新</span>
+        </div>
+
+        <!-- 按工站 -->
+        <div id="deployByStation" class="station-grid"></div>
+
+        <!-- 按流程 -->
+        <div id="deployByFlow" class="panel" style="display:none"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+          <table class="flow-dist-table">
+            <thead><tr><th style="width:26%">流程</th><th>目标版本</th><th>绑定工站</th><th>下发进度</th><th>未同步终端</th></tr></thead>
+            <tbody id="flowDistBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- ============ ③ 终端侧 ============ -->
+      <section class="view" id="view-terminal">
+        <div class="page-head">
+          <div>
+            <h2>终端侧 · 我的工站</h2>
+            <div class="sub">终端「生产测试」页改版示意：工位锁定、本工站流程、下发同步态 <span class="anno">琥珀色 = 终端主题，与 Hub 青色区分身份</span></div>
+          </div>
+        </div>
+        <div class="toolbar">
+          <div class="seg" id="termViewSeg">
+            <button class="active" data-v="op">操作员 · 我的工站</button>
+            <button data-v="eng">工程师 · 调试工作台</button>
+          </div>
+          <span style="font-size:11.5px;color:var(--text-3)">工程师视角演示「发布版 vs 调试副本」如何解耦（操作员永远只跑发布版）</span>
+        </div>
+        <div class="term-wrap" id="termOp">
+          <div class="term-frame">
+            <div class="term-topbar">
+              <span class="station-chip"><i></i><b>工位 002 · 精度校准标定</b><em>就绪</em></span>
+              <span class="mono" id="tclock" style="margin-left:auto;font-size:12px">--:--</span>
+            </div>
+            <div class="term-body">
+              <div class="upd-banner" id="updBanner">
+                <span>⭮</span>
+                <span>终端软件可更新：<b>v0.17.13 → v0.18.2</b>（新增蓝牙配网加固）· 约 2 分钟，自动重启</span>
+                <button id="updBtn" onclick="runUpdate()">立即更新</button>
+                <div class="upd-progress" id="updProg"><i></i></div>
+              </div>
+              <div class="hub-push" id="hubPush">
+                <span>⬇</span>
+                <span>Hub 已下发新版本：<b>A1S QTC机型校准标定 v4</b>（变更：丝杆补偿阈值 0.03→0.02）· 已自动同步</span>
+                <button class="text-button" onclick="toast('原型示意：查看版本变更 diff')">查看变更</button>
+                <button class="x" onclick="document.getElementById('hubPush').style.display='none'">✕</button>
+              </div>
+              <div class="ctx-cards">
+                <div class="ctx-card"><small>当前产品</small><b class="mono">05-MA_A1S · MAKERA A1S</b></div>
+                <div class="ctx-card"><small>测试工站（本机绑定）</small><b>002 · 精度校准标定工位</b></div>
+                <div class="ctx-card"><small>脚本同步</small><b style="color:var(--pass)">4 / 4 已是最新</b></div>
+              </div>
+              <div id="tflowList">
+                <div class="tflow-row active-flow">
+                  <div class="tflow-main">
+                    <b>A1S QTC机型校准标定</b>
+                    <div class="tflow-meta"><span class="tbadge pass">v4 · 已同步</span><span class="tbadge dim">70 项 · 复测上限 10</span></div>
+                  </div>
+                  <button class="btn btn-primary" onclick="toast('原型示意：扫码/开始测试')">开始测试</button>
+                </div>
+                <div class="tflow-row">
+                  <div class="tflow-main">
+                    <b>A1S X轴丝杆误差补偿</b>
+                    <div class="tflow-meta"><span class="tbadge pass">v14 · 已同步</span><span class="tbadge dim">5 项</span></div>
+                  </div>
+                  <button class="btn" onclick="toast('原型示意：扫码/开始测试')">开始测试</button>
+                </div>
+                <div class="tflow-row">
+                  <div class="tflow-main">
+                    <b>A1S Y轴丝杆误差补偿</b>
+                    <div class="tflow-meta"><span class="tbadge pass">v11 · 已同步</span><span class="tbadge dim">7 项</span></div>
+                  </div>
+                  <button class="btn" onclick="toast('原型示意：扫码/开始测试')">开始测试</button>
+                </div>
+                <div class="tflow-row">
+                  <div class="tflow-main">
+                    <b>A1S Z轴丝杆误差补偿</b>
+                    <div class="tflow-meta"><span class="tbadge dim">v10 · 本机版本</span><span class="tbadge dim">4 项</span></div>
+                  </div>
+                  <button class="btn" onclick="toast('原型示意：扫码/开始测试')">开始测试</button>
+                </div>
+              </div>
+              <p style="font-size:11px;color:var(--text-4);margin-top:6px">下拉不再罗列全库流程：只列本工站绑定的流程；多流程时按上/下键或点击切换，默认记住上次选择。</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- 工程师 · 调试工作台 -->
+        <div class="term-wrap" id="termEng" style="display:none">
+          <div class="term-frame">
+            <div class="term-topbar">
+              <span class="station-chip"><i style="background:var(--violet,#c4b5fd)"></i><b>工程师 · 调试工作台</b><em id="engState">调试中</em></span>
+              <span class="mono" id="tclock3" style="margin-left:auto;font-size:12px;color:var(--text-3)">--:--</span>
+            </div>
+            <div class="term-body">
+              <div class="hub-push" style="background:rgba(139,92,246,.07);border-color:rgba(139,92,246,.4);color:#c4b5fd">
+                <span>⑂</span>
+                <span>调试副本：<b>A1S X轴丝杆误差补偿</b>（基于发布版 <b>v14</b> 复制 · 仅本机）· 单步调试<b>不生成报告、不占 SN 防重/复测</b>，全厂生产照常跑发布版 v14</span>
+              </div>
+              <div class="ctx-cards">
+                <div class="ctx-card"><small>副本状态</small><b id="copyState">已修改 · 未提交</b></div>
+                <div class="ctx-card"><small>基于发布版</small><b class="mono">v14（hub_revision 2401）</b></div>
+                <div class="ctx-card"><small>上次单步调试</small><b style="color:var(--pass)">3 项全部通过 · 已中止可恢复</b></div>
+              </div>
+              <div class="tflow-row" style="flex-direction:column;align-items:stretch;gap:6px">
+                <div style="font-size:12px;color:var(--text-3);font-weight:700">副本节点（示意）</div>
+                <div class="dbg-node"><span>① 免写阈值判断</span><span class="tbadge dim" style="margin-left:auto">未改</span></div>
+                <div class="dbg-node"><span>② 补偿脉冲写参 + reset 重启回零</span><span class="tbadge warn2" style="margin-left:auto">已改：阈值 0.03 → 0.02</span></div>
+                <div class="dbg-node"><span>③ verify 只记录数据与图表</span><span class="tbadge dim" style="margin-left:auto">未改</span></div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:4px">
+                <button class="btn btn-primary" onclick="toast('原型示意：单步调试运行副本（断点/步进/变量快照/中止，全部沿用现有机制，跑的就是这份副本）')">▶ 单步调试（真机）</button>
+                <button class="btn" id="submitDraftBtn" onclick="submitDraft()">提交到 Hub（生成草稿）</button>
+                <button class="btn btn-ghost" onclick="toast('原型示意：对照发布版 v14 逐节点 diff')">对照发布版</button>
+                <button class="btn btn-danger-ghost" onclick="toast('原型示意：放弃副本，恢复只读发布版')">放弃副本</button>
+              </div>
+              <div class="lifecycle">
+                <span class="lc ok">发布版 v14 · 全厂生产</span>➜<span class="lc">复制调试副本（仅本机）</span>➜<span class="lc">单步调试</span>➜<span class="lc">提交草稿</span>➜<span class="lc">Hub 编译校验</span>➜<span class="lc ok">发布 v15 · 秒级下发全厂</span>
+              </div>
+              <p style="font-size:11px;color:var(--text-4);margin-top:8px">提交后 Hub 脚本库该流程出现「终端草稿」徽标（来源：本终端）；若发布版刚被别人更新会 409 出 diff，可 rebase 或覆盖。紧急热修 = 提交 + Hub 一键发布，长轮询秒级到达 —— <b>不做终端旁路发布，保全厂版本一致</b>。</p>
+              <div style="border-top:1px dashed var(--border);margin-top:8px;padding-top:8px;font-size:10.5px;color:var(--text-4);line-height:1.7">
+                <b style="color:var(--text-3)">同步通道细节（落地口径）</b><br>
+                ① 提交上行：终端本地编译校验通过 → <span class="mono">POST /api/v1/flows/{uid}/draft</span>（device token 鉴权，与握手/心跳同源）→ 写 Hub flow_drafts（saved_by=本终端，base_revision=副本所基于的 hub_revision）。<b>不走 changes 流</b>，草稿不同步给任何终端，生产无感知。<br>
+                ② 发布下行：Hub 脚本库「终端草稿」→ 编辑/校验 →「发布并下发」（现有 publish）→ 写 flows+changes → 长轮询唤醒全厂拉取 v15；本终端副本自动标记「已随 v15 发布」。<br>
+                ③ 配套收窄：终端 <span class="mono">PUT /api/scripts</span> 改为只保存本地副本，<b>不再走 outbox 直推生产版本</b>（旁路关闭）；提交动作要求在线，离线时按钮禁用提示（副本在本地不会丢）。
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ ④ 工位策略 ============ -->
+      <section class="view" id="view-policy">
+        <div class="page-head">
+          <div>
+            <h2>工位策略 · 身份与策略拆分</h2>
+            <div class="sub">身份（绑定工站 / 终端别名）由 Hub 统一指派下发；执行策略（SN 规则 / 复测 / 防重 / 并行）与默认操作员留终端本机 <span class="anno">消除「顶栏工位 ≠ 策略页工位」多源矛盾</span></div>
+          </div>
+        </div>
+        <div class="policy-grid">
+          <!-- 左：Hub 侧 -->
+          <div style="display:flex;flex-direction:column;gap:14px;min-width:0">
+          <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-head"><span class="panel-eyebrow">HUB · 终端管理</span><b>终端身份指派（唯一可信来源）</b><span class="spacer"></span><span class="topbar-stat"><span class="dot pass"></span>指派后随主数据下发，终端上线即生效</span></div>
+            <div class="panel-body" style="max-height:560px;overflow-y:auto">
+              <table class="lib-table">
+                <thead><tr><th style="width:26%">终端别名</th><th>主机</th><th>绑定工站（接入身份）</th><th style="text-align:right">操作</th></tr></thead>
+                <tbody id="idBody"></tbody>
+              </table>
+              <p style="font-size:11.5px;color:var(--text-4);margin-top:10px">保存时校验工站绑定合法性（工站存在且产品匹配）；同一工站允许多台终端。终端保留「本地临时覆盖」应急口子，覆盖中带黄标，恢复联网后以 Hub 为准。</p>
+            </div>
+          </div>
+          <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-head"><span class="panel-eyebrow">HUB · 策略模板</span><b>执行策略默认值（下发）</b><span class="spacer"></span><span class="topbar-stat"><span class="dot run"></span>终端工程师可本机覆盖</span></div>
+            <div class="panel-body">
+              <table class="lib-table">
+                <thead><tr><th style="width:30%">策略项</th><th>模板值</th><th>当前 11 台状态</th></tr></thead>
+                <tbody>
+                  <tr><td>SN 正则校验规则</td><td class="mono" style="font-size:11.5px">^[A-Za-z0-9][A-Za-z0-9-._]{3,63}$</td><td><span class="badge pass">11/11 跟随</span></td></tr>
+                  <tr><td>失败复测默认</td><td class="num">3</td><td><span class="badge pass">10/11 跟随</span> <span class="badge warn">1 台本机覆盖</span></td></tr>
+                  <tr><td>离线 SN 策略</td><td>按本机本地规则</td><td><span class="badge pass">11/11 跟随</span></td></tr>
+                  <tr><td>Hub 集中 SN 防重</td><td>开启</td><td><span class="badge pass">11/11 跟随</span></td></tr>
+                  <tr><td>最大并行数默认</td><td class="num">8</td><td><span class="badge pass">9/11 跟随</span> <span class="badge warn">2 台本机覆盖</span></td></tr>
+                </tbody>
+              </table>
+              <div style="display:flex;gap:10px;margin-top:10px;align-items:center;flex-wrap:wrap">
+                <button class="btn btn-primary btn-small" onclick="toast('原型示意：策略模板已保存并下发（终端工程师侧可覆盖）')">保存并下发模板</button>
+                <span style="font-size:11px;color:var(--text-4)">新增 policy 同步实体走现成 changes 通道；操作员不开放本页；覆盖在终端按字段级标注来源</span>
+              </div>
+            </div>
+          </div>
+          </div>
+          <!-- 右：终端侧系统设置改版 -->
+          <div class="term-frame policy-term">
+            <div class="term-topbar"><span class="station-chip"><i></i><b>系统设置 · 工位策略</b><em id="termReady">就绪</em></span><span class="mono" style="margin-left:auto;font-size:12px;color:var(--text-3)" id="tclock2">--:--</span></div>
+            <div class="term-body">
+              <div class="id-card" id="idCard">
+                <div class="id-head"><b>本机身份</b><span class="tbadge" id="idSrcBadge">来自 Hub 指派</span><label class="switch-wrap" style="margin-left:auto"><input type="checkbox" id="ovSwitch" onchange="toggleOverride(this.checked)"><span>本地临时覆盖</span></label></div>
+                <div class="id-grid" style="grid-template-columns:1.5fr 1fr">
+                  <div><small>绑定工站（接入身份）</small><b id="idStation">002 · 精度校准标定工位</b></div>
+                  <div><small>终端别名</small><b id="idAlias">产线A·校准1号</b></div>
+                </div>
+                <div class="id-note" id="idNote">绑定工站与别名在 Hub「终端管理」指派，本页只读；「数据同步·工站编号」同源改为只读。生产页仍可临时选别的工站干活（本机记忆，顶栏标注「临时」），接入身份始终以 Hub 为准。</div>
+              </div>
+              <div class="policy-block">
+                <div class="pb-title">执行策略（本机配置）<span class="tbadge dim" style="margin-left:8px">默认值来自 Hub 策略模板 · 工程师可覆盖 · 操作员无此页</span></div>
+                <div class="pfield"><label>SN 正则校验规则 <span class="tbadge dim" style="margin-left:6px">Hub 模板</span></label><input class="input" value="^[A-Za-z0-9][A-Za-z0-9-._]{3,63}$" onfocus="this.select()"><small>扫码 SN 必须匹配该规则才会放行；默认字母数字开头，4~64 位</small></div>
+                <div class="pfield2">
+                  <div class="pfield"><label>失败复测次数上限（0–20） <span class="tbadge dim" style="margin-left:6px">Hub 模板</span></label><input class="input" value="3"><small id="retestHint">来源链：流程内未设置 → 站点默认 3；0 = 禁止复测</small></div>
+                  <div class="pfield"><label>最大并行测试数（1–32） <span class="tbadge warn2" style="margin-left:6px">本机覆盖</span></label><input class="input" value="8"><small>同机多通道并行跑测的上限</small></div>
+                </div>
+                <div class="pfield2">
+                  <div class="pfield"><label>Hub 集中 SN 防重 <span class="tbadge dim" style="margin-left:6px">Hub 模板</span></label><select class="select" style="width:100%"><option selected>开启（已测 SN 与在测占用由 Hub 统一判定）</option><option>关闭</option></select><small>多台电脑同测不同机器建议开启</small></div>
+                  <div class="pfield"><label>未连接 Hub 时的 SN 策略 <span class="tbadge dim" style="margin-left:6px">Hub 模板</span></label><select class="select" style="width:100%"><option selected>按本机本地规则（默认）</option><option>暂停测试（保守）</option></select><small>断 Hub 时的兜底行为</small></div>
+                </div>
+                <div class="pfield2">
+                  <div class="pfield"><label>默认操作员 <span class="tbadge dim" style="margin-left:6px">本机</span></label><input class="input" value="OP-001"><small>仅 MES 报文预览等未登录场景；正式测试记录一律用登录账号</small></div>
+                  <div class="pfield"></div>
+                </div>
+                <div style="display:flex;gap:8px;margin-top:4px"><button class="btn btn-primary" onclick="toast('原型示意：已保存到本机设置')">保存本机策略</button><span style="font-size:11px;color:var(--text-4);align-self:center">复测上限若被流程内 max_retests 覆盖，行内会标注实际来源</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ ⑤ 架构归属 ============ -->
+      <section class="view" id="view-arch">
+        <div class="page-head">
+          <div>
+            <h2>架构归属 · Hub 管什么，终端管什么</h2>
+            <div class="sub">先梳理现状，再给出目标归属与下发通道；角色×页面矩阵与操作员自助更新一并定稿 <span class="anno">本页是方案文档，不是功能页</span></div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:14px"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+          <div class="panel-head"><span class="panel-eyebrow">OWNERSHIP</span><b>配置与数据归属矩阵（现状 → 目标）</b></div>
+          <div class="panel-body" style="padding:0">
+            <table class="lib-table">
+              <thead><tr><th style="width:15%">条目</th><th style="width:24%">现状归属</th><th style="width:24%">现状问题</th><th>目标归属与通道</th></tr></thead>
+              <tbody>
+                <tr><td><b>账号与权限</b></td><td>Hub 建/改 → 同步下发</td><td><span class="badge pass">已闭环</span></td><td>Hub 唯一权威，终端只读（现有 user 实体）</td></tr>
+                <tr><td><b>产品 / 工站主数据</b></td><td>Hub 建/改 → 同步下发</td><td><span class="badge pass">已闭环</span></td><td>Hub 唯一权威（现有 station/product 实体）</td></tr>
+                <tr><td><b>流程脚本</b></td><td>Hub 草稿→发布下发；<b>终端直改 = 版本+1 立刻推上 Hub，全厂几秒内变成新生产版本</b></td><td><span class="badge fail">调试改动直冲生产</span></td><td><b>Hub 管发布版</b>（草稿→发布→下发）；终端工程师建<b>调试副本</b>（仅本机）编辑 + 单步调试（现有 debug 机制：不进报告/不占 SN），满意后提交 → Hub 草稿 → 发布下发；紧急热修 = 提交 + 一键发布秒级到达，<b>不做终端旁路发布</b></td></tr>
+                <tr><td><b>终端接入身份</b><br><small style="color:var(--text-4)">工站绑定 / 别名</small></td><td>终端自报工站号，Hub 接入后改不了，无查重；四个来源并存</td><td><span class="badge fail">多源矛盾（002 vs 001 / 满屏 STATION-01）</span></td><td><b>Hub「终端管理」指派 → 新增 device 实体下发</b>；终端只读 + 断网应急本地覆盖</td></tr>
+                <tr><td><b>工位执行策略</b><br><small style="color:var(--text-4)">SN 正则 / 复测默认 / 离线策略 / 防重 / 并行 / 默认操作员</small></td><td>终端本地 settings，工程师在系统设置配；操作员不可见本页</td><td><span class="badge warn">多台各配各的，容易漂移</span></td><td><b>Hub「策略模板」下发默认值（新增 policy 实体）</b>；终端工程师可本机覆盖（带来源标注）；操作员无感</td></tr>
+                <tr><td><b>通讯配置</b></td><td>终端本地（protocols）</td><td><span class="badge dim">多台可能漂移（暂可接受）</span></td><td>远期可选：Hub 模板化下发；先维持本地</td></tr>
+                <tr><td><b>固件仓库</b></td><td>Hub 仓库 + 终端本地双层</td><td><span class="badge pass">已闭环</span></td><td>Hub 发布 → 终端按需拉取（现有 firmware 实体）</td></tr>
+                <tr><td><b>软件更新</b></td><td>Hub 发布包 → 终端拉取；入口在管理员页</td><td><span class="badge fail">操作员无法自助更新</span></td><td><b>更新入口对操作员开放（生产页横幅 + 侧栏单项）</b>，测试/烧录/老化运行中禁装；Hub 可批量催更</td></tr>
+                <tr><td><b>SN 防重判定</b></td><td>Hub 集中判定（开启时）</td><td><span class="badge pass">已闭环</span></td><td>维持；策略开关在终端，判定在 Hub</td></tr>
+                <tr><td><b>数据导出</b> <span class="nav-tag">新</span></td><td>Hub 汇聚了报告/测试项/图像，但<b>没有成体系的导出能力</b></td><td><span class="badge fail">要数据只能逐条翻页面</span></td><td><b>Hub「数据导出中心」</b>：报告包 / 明细表 / 校准表 / 图像 / 烧录老化记录，多维筛选 + 后台任务打包下载（见页签⑥）</td></tr>
+                <tr><td><b>出货 TF 机器文件</b> <span class="nav-tag">新</span></td><td>随发布包分发 + 终端本地目录；变更只能跟发版节奏或手动拷</td><td><span class="badge warn">文件变更等发版，不灵活</span></td><td><b>Hub「机器文件库」权威分发</b>：上传自动清单+diff，终端按 SHA 拉取（复用固件管线）；发布包仍兜底（见页签⑧）</td></tr>
+                <tr><td><b>测试数据 / 报告 / 烧录 / 老化记录</b></td><td>终端产生 → 上行 Hub</td><td><span class="badge pass">已闭环</span></td><td>维持上行汇聚</td></tr>
+                <tr><td><b>生产页本机记忆</b><br><small style="color:var(--text-4)">上次选的工站/流程</small></td><td>浏览器 localStorage，与接入身份并存</td><td><span class="badge warn">被当成身份，顶栏 002 vs 策略页 001</span></td><td>降级为「临时切换」并标注；接入身份始终以 Hub 指派为准</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="arch-cols">
+          <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-head"><span class="panel-eyebrow">ROLES × PAGES</span><b>角色 × 可见页面（目标）</b></div>
+            <div class="panel-body" style="padding:0">
+              <table class="lib-table">
+                <thead><tr><th>页面</th><th style="text-align:center">操作员</th><th style="text-align:center">工程师</th><th style="text-align:center">管理员</th></tr></thead>
+                <tbody>
+                  <tr><td><b>我的工站</b>（生产测试）</td><td class="c">●</td><td class="c">●</td><td class="c">●</td></tr>
+                  <tr><td><b>软件更新</b> <span class="nav-tag">新</span><br><small style="color:var(--text-4)">运行中禁装（后端已有 409 防护），空闲自更新</small></td><td class="c ok">● <small>自助</small></td><td class="c ok">●</td><td class="c ok">●</td></tr>
+                  <tr><td>报告中心 / 老化测试（本机）</td><td class="c">●</td><td class="c">●</td><td class="c">●</td></tr>
+                  <tr><td>烧录台 / 设备操控 / 通讯配置 / 固件烧录</td><td class="c dim">—</td><td class="c">●</td><td class="c">●</td></tr>
+                  <tr><td>脚本库（发布版只读；<b>调试副本</b>可编辑/单步调试，提交走 Hub 草稿）</td><td class="c dim">—</td><td class="c">●<small>调试副本</small></td><td class="c">●</td></tr>
+                  <tr><td>本机策略（原系统设置·工位策略）</td><td class="c dim">—</td><td class="c">● 可覆盖 Hub 模板</td><td class="c">●</td></tr>
+                  <tr><td>MES 集成 / 数据同步（只读）</td><td class="c dim">—</td><td class="c">●</td><td class="c">●</td></tr>
+                  <tr><td>账号权限 / 调试模式</td><td class="c dim">—</td><td class="c dim">—</td><td class="c">●</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-head"><span class="panel-eyebrow">SELF UPDATE</span><b>操作员自助更新 · 规则</b></div>
+            <div class="panel-body" style="font-size:12.5px;color:var(--text-2)">
+              <div class="ov-li"><span class="tag good">入口</span><p>生产页顶部横幅（有新版本时出现）+ 侧栏独立「软件更新」项（对操作员开放，不进入系统设置）。</p></div>
+              <div class="ov-li"><span class="tag bad">禁更</span><p><b>测试 / 烧录 / 老化任一进行中 → 安装按钮禁用</b>，提示「完成当前任务后可更新」；空闲时一键「更新并重启」（自动快照，失败自动回滚，现有机制保留）。</p></div>
+              <div class="ov-li"><span class="tag good">催更</span><p>Hub 发布更新包后全厂终端出横幅；管理员可在 Hub 看各台版本与更新进度（沿用下发矩阵的聚合方式）。</p></div>
+              <div class="ov-li"><span class="tag good">底子</span><p><b>运行中禁装后端已实现</b>（测试/烧录/老化进行中 → 409 带中文原因；安装前自动快照、失败自动回滚），且后台每 30 分钟自动检查下载就绪 —— 本次只是放开授权 + 加入口，改动小、风险低。</p></div>
+              <div style="border:1px solid rgba(245,185,75,.4);border-radius:8px;padding:10px 12px;margin-top:10px;background:rgba(245,185,75,.07)">
+                <div style="display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--warning)"><span class="dot warn"></span>测试进行中 · 2 台设备测试未完成</div>
+                <div style="font-size:11.5px;color:var(--text-3);margin-top:4px">可更新 v0.18.2 —— 完成当前任务后即可安装，预计 2 分钟</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ ⑥ 数据导出中心 ============ -->
+      <section class="view" id="view-export">
+        <div class="page-head">
+          <div>
+            <h2>数据导出中心</h2>
+            <div class="sub">报告 / 测试项明细 / 校准表 / 图像按条件打包导出 · 大批量走后台任务，完成后下载 <span class="anno">文件保留 7 天自动清理</span></div>
+          </div>
+          <div class="page-actions"><button class="btn btn-ghost inert" onclick="toast('原型示意：查看历史导出任务全部列表')">历史任务</button></div>
+        </div>
+
+        <div class="exp-grid">
+          <!-- 左：导出类型 -->
+          <div class="exp-types" id="expTypes"></div>
+
+          <!-- 右：筛选 + 任务 -->
+          <div style="min-width:0;display:flex;flex-direction:column;gap:14px">
+            <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+              <div class="panel-head"><span class="panel-eyebrow">FILTERS</span><b>筛选条件</b><span class="spacer"></span><span class="text-button" onclick="toast('原型示意：已重置筛选')">重置</span></div>
+              <div class="panel-body">
+                <div class="frow"><label>时间范围</label>
+                  <div class="seg" id="expRange">
+                    <button data-v="today">今天</button><button class="active" data-v="7d">近 7 天</button><button data-v="30d">近 30 天</button><button data-v="all">全部</button><button data-v="custom">自定义</button>
+                  </div>
+                  <input class="input input-sm" style="width:130px" placeholder="2026-12-01" disabled id="dFrom"><span style="color:var(--text-4)">→</span><input class="input input-sm" style="width:130px" placeholder="2027-01-02" disabled id="dTo">
+                </div>
+                <div class="frow">
+                  <label>产品</label><select class="select select-sm" style="width:170px"><option>05-MA_A1S · MAKERA A1S</option><option>01-CAR · CARVERA</option><option>03-MA_Z1 · MAKERA Z1</option><option>全部产品</option></select>
+                  <label>工站</label><select class="select select-sm" style="width:150px"><option>全部工站</option><option>001 · 整机功能初测</option><option>002 · 精度校准标定</option><option>003 · 老化测试</option><option>004 · 出货终检</option></select>
+                  <label>流程</label><select class="select select-sm" style="width:190px"><option>全部流程</option><option>A1S 整机功能初测</option><option>A1S X轴丝杆误差补偿</option><option>A1S QTC机型校准标定</option></select>
+                </div>
+                <div class="frow">
+                  <label>终端</label><select class="select select-sm" style="width:160px"><option>全部终端</option><option>产线A·初测1号</option><option>产线A·校准1号</option><option>产线B·终检1号</option></select>
+                  <label>SN</label><input class="input input-sm" style="width:170px" placeholder="精确或前缀，如 A1S2412">
+                  <label>判定</label>
+                  <div class="seg" id="expVerdict"><button class="active" data-v="all">全部</button><button data-v="pass">仅合格</button><button data-v="fail">仅不合格</button></div>
+                  <label style="display:inline-flex;align-items:center;gap:6px;margin-left:8px;font-size:12px;color:var(--text-2);cursor:pointer"><input type="checkbox" style="accent-color:var(--primary)"> 包含调试运行</label>
+                </div>
+                <div class="frow">
+                  <label>输出格式</label>
+                  <div class="seg" id="expFormat"><button class="active" data-v="xlsx">Excel (xlsx)</button><button data-v="csv">CSV</button><button data-v="zip">ZIP 数据包</button></div>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer"><input type="checkbox" checked style="accent-color:var(--primary)" id="incImages"> 包含图像附件</label>
+                </div>
+                <div style="display:flex;align-items:center;gap:12px;margin-top:4px;flex-wrap:wrap">
+                  <span class="chip" id="expHit" style="height:26px">预估命中 <b class="num" style="color:var(--primary-strong)">1,284</b> 条报告 · <b class="num" style="color:var(--primary-strong)">39,117</b> 个测试项 · <b class="num" style="color:var(--primary-strong)">856</b> 张图像</span>
+                  <button class="btn btn-primary" onclick="createTask()">⬇ 生成导出任务</button>
+                  <span style="font-size:11px;color:var(--text-4)">大批量自动转后台任务，不阻塞页面</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel" id="pdfPrev" style="display:none"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+              <div class="panel-head"><span class="panel-eyebrow">PDF TEMPLATE</span><b>报告单模板预览</b><span class="spacer"></span><span class="text-button" onclick="toast('原型示意：模板可配置标题/Logo/字段列')">模板设置</span></div>
+              <div class="panel-body">
+                <div class="paper">
+                  <div class="p-head"><b>MAKERA A1S 整机功能检测报告</b><span>报告编号 RPT-20261230-0117</span></div>
+                  <div class="p-kv">
+                    <span>产品：05-MA_A1S · MAKERA A1S</span><span>SN：A1S24120037</span><span>工站：002 · 精度校准标定</span>
+                    <span>流程：A1S 整机功能初测 v29</span><span>操作员：engineer</span><span>日期：2026-12-30 14:22</span>
+                  </div>
+                  <div class="p-verdict pass">测试结论：合格（PASS） · 70/70 项通过 · 总耗时 12 分 38 秒</div>
+                  <table class="p-tbl">
+                    <tr><th>测试项</th><th>标准 / 范围</th><th>实测</th><th>判定</th></tr>
+                    <tr><td>X轴丝杆全行程误差</td><td>≤ 0.030 mm</td><td>0.012 mm</td><td class="ok">PASS</td></tr>
+                    <tr><td>主轴径向跳动</td><td>≤ 0.020 mm</td><td>0.008 mm</td><td class="ok">PASS</td></tr>
+                    <tr><td>WiFi 信号强度（MakerA_Test）</td><td>−70 ~ −20 dBm</td><td>−41 dBm</td><td class="ok">PASS</td></tr>
+                    <tr><td>示教器按键自检</td><td>全部响应</td><td>14/14</td><td class="ok">PASS</td></tr>
+                  </table>
+                  <div class="p-foot">Pilot 生产测试系统 · 数据来源：002 精度校准标定工位（产线A·校准1号） · 第 1/3 页</div>
+                </div>
+                <p style="font-size:11px;color:var(--text-4);margin-top:8px">逐份 PDF 打包 zip（文件名 SN_日期.pdf），可选合并为单个带书签 PDF；批量汇编时首页自动加批次汇总（总数 / 合格率 / 不合格清单）。失败项红色标注，图像嵌入对应测试项下方。</p>
+              </div>
+            </div>
+
+            <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+              <div class="panel-head"><span class="panel-eyebrow">TASKS</span><b>导出任务</b><span class="spacer"></span><span style="font-size:11.5px;color:var(--text-4)">文件保留 7 天，到期自动清理</span></div>
+              <div class="panel-body" id="taskList">
+                <div class="task-row">
+                  <span class="dot run"></span>
+                  <div class="tn"><b>测试项明细表 · 05-MA_A1S · 近 30 天 · xlsx</b><small>12-28 14:02 发起 · 39,117 行 · 预计 2 分钟</small></div>
+                  <div class="progress" style="width:160px"><i style="width:67%"></i></div>
+                  <span class="num" style="font-size:11.5px;color:var(--running)">67%</span>
+                </div>
+                <div class="task-row">
+                  <span class="dot pass"></span>
+                  <div class="tn"><b>校准数据表 · 丝杆补偿/精度校准 · 12 月 · xlsx（3 个 sheet）</b><small>12-31 09:41 完成 · 412 KB · 剩余 5 天</small></div>
+                  <button class="btn btn-small" onclick="toast('原型示意：开始下载 export-calib-202612.xlsx')">下载</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ ⑦ TF 卡出货同步 ============ -->
+      <section class="view" id="view-tfcard">
+        <div class="page-head">
+          <div>
+            <h2>TF 卡出货同步</h2>
+            <div class="sub">出货卡文件清单（manifest）驱动：文件集变更只更新目录与清单，脚本零改动；逐文件校验统一走 md5sum（点前缀文件同样可校验） <span class="anno">替代现状 ATC 流程 64 条 / QTC 61 条手工 upload 动作</span></div>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-ghost" onclick="toast('原型示意：扫描 machine_files/A1SATC 重新生成 manifest.json（构建时自动）')">重新生成清单</button>
+            <button class="btn btn-primary" onclick="runSyncDemo()">▶ 同步演示</button>
+          </div>
+        </div>
+
+        <div class="tfc-grid">
+          <!-- 左：manifest 清单 -->
+          <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-head"><span class="panel-eyebrow">MANIFEST</span><b>出货卡清单</b><span class="spacer"></span><span class="chip"><span class="mono">55 文件</span>· 17.56 MB</span></div>
+            <div class="panel-body" style="max-height:520px;overflow-y:auto;padding:0">
+              <table class="lib-table">
+                <thead><tr><th>卡内路径</th><th>大小</th><th>SHA-256</th><th>可见性</th><th>校验手段</th></tr></thead>
+                <tbody>
+                  <tr><td class="mono" style="font-size:11px">gcodes/fatigue-test-a1s.nc</td><td class="num">3.97 MB</td><td class="mono" style="font-size:10.5px">a3f1c209…</td><td><span class="badge pass">ls 可见</span></td><td>md5sum 读回比对</td></tr>
+                  <tr><td class="mono" style="font-size:11px">gcodes/Examples/Tests_A1SA/led-fatigue.nc</td><td class="num">212 KB</td><td class="mono" style="font-size:10.5px">77be01d4…</td><td><span class="badge pass">ls 可见</span></td><td>md5sum 读回比对</td></tr>
+                  <tr><td class="mono" style="font-size:11px">.VCal/VCalInput.json</td><td class="num">6 KB</td><td class="mono" style="font-size:10.5px">2e77b301…</td><td><span class="badge warn">ls 不可见（点前缀）</span></td><td>md5sum 读回 ✓（产线已在用）</td></tr>
+                  <tr><td class="mono" style="font-size:11px">.md5/gcodes/**.md5（固件记录）</td><td class="num">32 B ×26</td><td class="mono" style="font-size:10.5px">—</td><td><span class="badge warn">ls 不可见（点前缀）</span></td><td>随主文件 md5sum 覆盖</td></tr>
+                  <tr><td class="mono" style="font-size:11px">config.txt</td><td class="num">2.1 KB</td><td class="mono" style="font-size:10.5px">5d0e9a33…</td><td><span class="badge pass">ls 可见</span></td><td>md5sum + config_get 关键键回读</td></tr>
+                  <tr><td class="mono" style="font-size:11px">factory.ini / config.default</td><td class="num">1.4 / 1.9 KB</td><td class="mono" style="font-size:10.5px">90cc47ab…</td><td><span class="badge pass">ls 可见</span></td><td>md5sum 读回比对</td></tr>
+                  <tr><td class="mono" style="font-size:11px">firmware.bin</td><td class="num">4.86 MB</td><td class="mono" style="font-size:10.5px">ee73514d…</td><td><span class="badge pass">ls 可见</span></td><td>magic 头 + md5sum</td></tr>
+                </tbody>
+              </table>
+              <div style="padding:10px 12px;font-size:11px;color:var(--text-4)">清单 manifest.json 由构建脚本扫描 <span class="mono">machine_files/A1SATC/</span> 自动生成（相对路径 + 字节数 + SHA-256 + 可见性标记），随发布包分发并做字节一致性校验（现有打包闸已有）。</div>
+            </div>
+          </div>
+
+          <!-- 右：流程对比 + 同步报告 -->
+          <div style="min-width:0;display:flex;flex-direction:column;gap:14px">
+            <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+              <div class="panel-head"><span class="panel-eyebrow">FLOW</span><b>脚本编排：64 条手工动作 → 2 条清单驱动动作</b></div>
+              <div class="panel-body">
+                <div style="display:flex;gap:14px;align-items:stretch;flex-wrap:wrap">
+                  <div class="arch-box" style="border-color:rgba(251,113,133,.4)">
+                    <h5 style="color:var(--fail)">现状</h5>
+                    <ul><li>ATC 流程 <b>64 条 upload_file 动作</b>（QTC 61 条），每文件再配 2 条硬编码断言（MD5+大小）</li><li>加一个文件 = 两条流程各插 3 个动作 + 重编号 + 改标签，<b>纯手工</b></li><li>md5 是写死在脚本里的，文件一变就全线过期</li></ul>
+                  </div>
+                  <div class="arch-arrow">➜</div>
+                  <div class="arch-box">
+                    <h5>新编排</h5>
+                    <ul>
+                      <li><span class="mono">firmware_upgrade</span> → <span class="mono">tfcard_check</span>（现有）</li>
+                      <li><span class="mono" style="color:var(--primary-strong)">tfcard_sync</span>：运行时扫描 machine_files/机型/ 生成清单 → 逐文件设备端 md5sum 比对 → 差异上传（建目录/覆盖/跳过，上传后 md5 复核）</li>
+                      <li><span class="mono" style="color:var(--primary-strong)">tfcard_verify</span>：全量 md5 兜底核对，逐文件结果进报告（点前缀文件同样可校验）</li>
+                      <li>文件集变更 = 更新 machine_files 目录，<b>脚本零改动</b></li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+              <div class="panel-head"><span class="panel-eyebrow">REPORT</span><b>同步报告（tfcard_sync + tfcard_verify 输出）</b><span class="spacer"></span><span class="badge" id="tfSum"><span style="width:5px;height:5px;border-radius:50%;background:var(--pending);display:inline-block;margin-right:5px"></span>待演示</span></div>
+              <div class="panel-body" id="tfReport" style="max-height:300px;overflow-y:auto">
+                <div style="font-size:12px;color:var(--text-4);padding:14px;text-align:center">点右上「同步演示」查看逐文件结果</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top:14px"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+          <div class="panel-head"><span class="panel-eyebrow">WORKFLOW</span><b>以后文件变更时，谁在哪儿做什么</b><span class="spacer"></span><span style="font-size:11.5px;color:var(--text-4)">脚本一次编排好，之后不再碰</span></div>
+          <div class="panel-body">
+            <div class="lifecycle" style="margin:0 0 12px">
+              <span class="lc" style="border-color:var(--primary-border);color:var(--primary-strong)">① 工程师：Hub·机器文件库上传新版文件集（自动清单+diff）</span>➜
+              <span class="lc">② 终端按 SHA 自动拉取（在线即时，离线上线补）</span>➜
+              <span class="lc ok">③ 产线扫码开测 → tfcard_sync/verify 自动同步+校验，无人手动点</span>
+            </div>
+            <table class="lib-table">
+              <thead><tr><th style="width:18%">场景</th><th>在哪操作</th><th>做什么</th></tr></thead>
+              <tbody>
+                <tr><td><b>常规变更</b></td><td>Hub「机器文件库」→ 上传新版文件集</td><td>自动生成清单与差异 → 终端自动拉取 → 下次开测生效。<b>不碰脚本、不等发版、不点任何同步按钮</b></td></tr>
+                <tr><td><b>紧急单卡验证</b></td><td>终端「设备操控」页 / 流程单步调试</td><td>手动执行一次 <span class="mono">tfcard_sync</span>（表单入口，与 upload_tfcard_bundle 同组）或调试模式只跑同步/校验节点</td></tr>
+                <tr><td><b>离线新终端 / 装机兜底</b></td><td>发布包自带 machine_files 兜底</td><td>发布包仍带一份文件集（版本可能旧）——终端接入文件库后自动补齐到最新；终极应急仍可手动拷 <span class="mono">data/machine_files/</span></td></tr>
+              </tbody>
+            </table>
+            <p style="font-size:11px;color:var(--text-4);margin-top:8px">已定案：机器文件库为主分发通道（见页签⑧）；发布包仍自带一份兜底——两者版本不一致时以文件库为准并在 ⑦ 同步报告中提示。</p>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top:14px"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+          <div class="panel-head"><span class="panel-eyebrow">FIRMWARE</span><b>固件可见性结论（读不到的文件为什么读不到、怎么校验）</b><span class="spacer"></span><span class="badge pass">已按固件源码/blob 核实</span></div>
+          <div class="panel-body" id="fwMatrix">
+            <table class="lib-table">
+              <thead><tr><th style="width:26%">文件类别</th><th style="width:15%">ls 可见？</th><th style="width:17%">download / md5sum 可读？</th><th>固件证据</th></tr></thead>
+              <tbody>
+                <tr><td>普通名文件（*.nc / config.txt / factory.ini / config.default）</td><td><span class="badge pass">可见</span></td><td><span class="badge pass">可读</span></td><td style="font-size:11.5px">旧代源码 SimpleShell.cpp 的 ls 无扩展名白名单、无数量上限；A1S blob 的 ls 格式串与该实现逐字节同源</td></tr>
+                <tr><td><b>点前缀名 / 点目录</b>（.md5 / .lz / .VCal / .logs）</td><td><span class="badge fail">不可见</span></td><td><span class="badge pass">可读</span></td><td style="font-size:11.5px"><b>根因：ls 枚举时对点前缀名直接 <span class="mono">continue</span></b>（1.0.9/master 源码实证；A1S blob 为同一代码移植，格式串一致）——这就是「配置文件放进卡里读不到」的原因</td></tr>
+                <tr><td>FAT「隐藏」属性文件（AM_HID，非点名）</td><td><span class="badge pass">可见</span></td><td><span class="badge pass">可读</span></td><td style="font-size:11.5px">固件 readdir 只看目录位、从不读隐藏位——Windows 里标隐藏再拷进卡不影响</td></tr>
+                <tr><td>目录（非点）</td><td><span class="badge pass">列出 name/</span></td><td>—</td><td style="font-size:11.5px">ls 非递归、无数量上限；空格名转 0x01 传输；<span class="mono">-s</span> 输出 名称 大小 时间</td></tr>
+              </tbody>
+            </table>
+            <div style="padding:10px 12px;font-size:12px;color:var(--text-2);line-height:1.7">
+              <b style="color:var(--primary-strong)">结论：</b>逐文件校验<b>统一走 md5sum / download（按精确路径，无任何过滤）</b>——点前缀文件同样可校验，产线流程已经在用 md5sum 验证 .VCal/.md5 内容；ls 只承担「卡已挂载 / 目录存在」粗检（现有 tfcard_check）。⚠ 顺带修复：内置仿真器的 ls 没建模点过滤（仿真能看到 .md5、真机看不到），落地时同步修正，避免仿真/真机语义不一致。
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ ⑧ 机器文件库 ============ -->
+      <section class="view" id="view-mfiles">
+        <div class="page-head">
+          <div>
+            <h2>机器文件库</h2>
+            <div class="sub">出货 TF 卡文件集的 Hub 权威分发：上传新版自动生成清单与差异，终端按 SHA 拉取、tfcard_sync 直接可用 <span class="anno">复用固件仓库分发管线 · 不走 changes 流</span></div>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-primary" onclick="openMfUpload()">⬆ 上传新版文件集</button>
+            <button class="btn btn-ghost" onclick="toast('原型示意：下载当前清单 manifest.json')">下载清单</button>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="seg"><button class="active">A1SATC</button><button>A1S</button><button>A1S QTC</button></div>
+          <span class="spacer"></span>
+          <span class="topbar-stat"><span class="dot pass"></span>11 台终端 · <b class="num" style="color:var(--pass)">9</b> 已同步 v12 · <b class="num" style="color:var(--warning)">2</b> 待拉取</span>
+        </div>
+
+        <div class="arch-cols">
+          <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-head"><span class="panel-eyebrow">VERSIONS</span><b>版本历史（A1SATC）</b></div>
+            <div class="panel-body">
+              <div style="border:1px solid var(--primary-border);border-radius:8px;padding:10px 14px;margin-bottom:8px;background:rgba(34,211,238,.07)">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><b>v12 · 当前</b><span class="badge pass">9/11 已同步</span><span class="chip" style="margin-left:auto"><span class="mono">55 文件 · 17.56 MB</span></span></div>
+                <div style="font-size:11px;color:var(--text-3);margin-top:4px">2027-01-02 11:02 · 上传 engineer · 汇总 SHA <span class="mono">9f2c41ab…</span> · 差异：新增 2 · 修改 1 · 删除 0</div>
+              </div>
+              <div style="border:1px solid var(--border);border-radius:8px;padding:10px 14px">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><b>v11</b><span class="badge dim">已归档</span><span class="chip" style="margin-left:auto"><span class="mono">53 文件 · 17.31 MB</span></span></div>
+                <div style="font-size:11px;color:var(--text-3);margin-top:4px">2026-12-24 · 固件 v0.0.14.0.0.10 配套 · <button class="text-button" onclick="toast('原型示意：回滚到 v11（终端下次检查拉取旧版）')">回滚到此版</button></div>
+              </div>
+              <p style="font-size:11px;color:var(--text-4);margin-top:8px">保留最近 5 版可回滚；清单自动生成（相对路径 + 字节数 + MD5），文件体按 SHA 去重存储（与固件仓库同机制）。</p>
+            </div>
+          </div>
+          <div class="panel"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+            <div class="panel-head"><span class="panel-eyebrow">DIFF</span><b>v11 → v12 变更</b></div>
+            <div class="panel-body" style="padding:0">
+              <table class="lib-table">
+                <thead><tr><th style="width:90px">变更</th><th>卡内路径</th><th style="width:90px">大小</th></tr></thead>
+                <tbody>
+                  <tr><td><span class="badge pass">新增</span></td><td class="mono" style="font-size:11px">gcodes/Examples/Tests_A1SA/led-fatigue.nc</td><td class="num">212 KB</td></tr>
+                  <tr><td><span class="badge pass">新增</span></td><td class="mono" style="font-size:11px">gcodes/axis-check-a1s.nc</td><td class="num">88 KB</td></tr>
+                  <tr><td><span class="badge warn">修改</span></td><td class="mono" style="font-size:11px">config.txt</td><td class="num">2.1 KB</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top:14px"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+          <div class="panel-head"><span class="panel-eyebrow">TERMINALS</span><b>终端覆盖状态</b><span class="spacer"></span><span class="text-button" onclick="toast('原型示意：对在线待拉取终端立即触发检查')">催拉取</span></div>
+          <div class="panel-body" style="padding:0">
+            <table class="lib-table">
+              <thead><tr><th style="width:22%">终端</th><th>绑定工站</th><th>文件集版本</th><th>状态</th><th>上次检查</th><th style="text-align:right"></th></tr></thead>
+              <tbody id="mfTermBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <p style="font-size:11.5px;color:var(--text-4);margin-top:10px">机制：上传后 Hub 生成新清单版本并唤醒终端检查 → 终端按 SHA 差异下载落到 <span class="mono">data/machine_files/&lt;机型&gt;/</span>（SHA 校验，断点续传）→ tfcard_sync 开测时即用新文件；发布包仍自带一份 machine_files 兜底（离线装机/新终端初始化用）。发布包与文件库版本不一致时，以文件库为准并在 ⑦ 报告中提示。</p>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<!-- ===== 上传脚本弹窗 ===== -->
+<div class="modal-backdrop" id="uploadModal">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>上传脚本</h3>
+      <span class="anno">统一入口：JSON / Excel · 多文件 · 冲突逐条决策</span>
+      <button class="btn btn-ghost btn-small" style="margin-left:auto" onclick="closeUpload()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="dropzone" onclick="addFakeFiles()">
+        <div class="dz-ico">⇪</div>
+        <div>拖拽 <b>.json</b> / <b>.xlsx</b> 到此处，或点击选择文件（支持多选）</div>
+        <div style="font-size:11px">※ 原型演示：点击此处模拟选择 3 个文件</div>
+      </div>
+      <div id="fileList"></div>
+      <p style="font-size:11px;color:var(--text-4)">冲突策略说明：同名流程已存在正式版本时，默认「替换为新版本（生成草稿，发布后才生效）」；也可另存为新流程或跳过。</p>
+    </div>
+    <div class="modal-foot">
+      <span class="left" id="uploadSummary">未选择文件</span>
+      <button class="text-button" onclick="closeUpload()">取消</button>
+      <button class="btn btn-primary" id="importBtn" disabled onclick="doImport()">导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 发布中心弹窗 ===== -->
+<div class="modal-backdrop" id="publishModal">
+  <div class="modal" style="width:640px">
+    <div class="modal-head"><h3>发布中心</h3><span class="sub" style="font-size:12px;color:var(--text-3)">2 条草稿待发布</span><button class="btn btn-ghost btn-small" style="margin-left:auto" onclick="closeModal('publishModal')">✕</button></div>
+    <div class="modal-body">
+      <div style="border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:10px">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><b>A1S LED 疲劳点亮 NC</b><span class="badge dim">v1 正式</span>➜<span class="badge draft">草稿 v2</span><span class="chip" style="margin-left:auto">工站 002</span></div>
+        <div style="font-size:11.5px;color:var(--text-3)">变更：内置 LED 疲劳 NC 程序（machine_files）· 节拍 120s→90s</div>
+      </div>
+      <div style="border:1px solid var(--border);border-radius:8px;padding:12px 14px">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><b>A1S 出货终检 · 拍照增强</b><span class="badge dim">未发布</span>➜<span class="badge draft">草稿 v1</span><span class="chip" style="margin-left:auto">工站 004</span></div>
+        <div style="font-size:11.5px;color:var(--text-3)">新建流程：拍照判合格 · 12 项</div>
+      </div>
+      <div style="margin-top:12px;font-size:12px;color:var(--text-2)">发布范围：绑定产品的全部启用终端（<b class="num">11</b> 台），离线终端上线后自动补齐。</div>
+    </div>
+    <div class="modal-foot">
+      <span class="left">发布后版本号 +1，草稿转为正式版本</span>
+      <button class="text-button" onclick="closeModal('publishModal')">仅保存草稿</button>
+      <button class="btn btn-primary" onclick="doPublish()">发布并下发 2 条</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 机器文件库上传弹窗 ===== -->
+<div class="modal-backdrop" id="mfUploadModal">
+  <div class="modal" style="width:660px">
+    <div class="modal-head"><h3>上传新版文件集（A1SATC）</h3><span class="anno">zip 或文件夹 · 自动生成清单与差异</span><button class="btn btn-ghost btn-small" style="margin-left:auto" onclick="closeModal('mfUploadModal')">✕</button></div>
+    <div class="modal-body">
+      <div class="dropzone" style="padding:16px" onclick="toast('原型示意：选择 machine_files/A1SATC 新版目录/zip')">
+        <div class="dz-ico">⇪</div>
+        <div>拖拽 <b>zip 包</b> 或 <b>文件夹</b> 到此处（※ 原型演示：点此模拟上传）</div>
+      </div>
+      <div style="border:1px solid var(--border);border-radius:8px;padding:10px 14px;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><b>解析完成</b><span class="badge pass">56 文件 · 17.78 MB</span><span class="chip" style="margin-left:auto">对照 v12：新增 2 · 修改 1 · 删除 0</span></div>
+        <div style="font-size:11px;color:var(--text-3);margin-top:4px">新增 <span class="mono" style="font-size:10.5px">gcodes/axis-check-a1s.nc</span> · <span class="mono" style="font-size:10.5px">gcodes/led-fatigue.nc</span>；修改 <span class="mono" style="font-size:10.5px">config.txt</span>。发布后 v13 立即对全部终端生效。</div>
+      </div>
+      <div class="pfield"><label>版本说明（可选）</label><input class="input" style="width:100%" placeholder="如：新增轴检测程序 · config 阈值更新" value="新增轴检测程序"></div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2)"><input type="checkbox" checked style="accent-color:var(--primary)"> 发布后立即唤醒在线终端拉取（离线终端上线自动补）</label>
+    </div>
+    <div class="modal-foot">
+      <span class="left">发布后 tfcard_sync 下次开测即用新文件</span>
+      <button class="text-button" onclick="closeModal('mfUploadModal')">取消</button>
+      <button class="btn btn-primary" onclick="closeModal('mfUploadModal');toast('原型示意：v13 已发布 · 9 台在线终端开始拉取')">发布 v13</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 终端身份指派弹窗 ===== -->
+<div class="modal-backdrop" id="identityModal">
+  <div class="modal" style="width:560px">
+    <div class="modal-head"><h3>终端身份指派</h3><span class="anno">保存后随主数据下发</span><button class="btn btn-ghost btn-small" style="margin-left:auto" onclick="closeModal('identityModal')">✕</button></div>
+    <div class="modal-body">
+      <div class="kv" style="margin-bottom:12px"><span class="k">终端</span><b id="imHost">—</b></div>
+      <div class="pfield"><label>绑定工站</label>
+        <select class="select" style="width:100%" id="imStation">
+          <option value="001">001 · 整机功能初测工位（05-MA_A1S）</option>
+          <option value="002">002 · 精度校准标定工位（05-MA_A1S）</option>
+          <option value="003">003 · 老化测试工位（05-MA_A1S）</option>
+          <option value="004">004 · 出货终检工位（05-MA_A1S）</option>
+        </select>
+        <small>仅列出已启用且产品匹配的工站；同一工站可绑多台终端。改动经接入握手校验后生效，避免「token 属于工站 X」冲突</small>
+      </div>
+      <div class="pfield"><label>终端别名</label><input class="input" style="width:100%" id="imAlias" placeholder="如：产线A·校准1号"><small>产线看板、下发明细、终端顶栏均显示此别名；主机名降级为次要信息</small></div>
+      <label class="switch-wrap" style="font-size:12px"><input type="checkbox" id="imClearOverride"> 同时清除该终端的本地覆盖，恢复以 Hub 为准</label>
+    </div>
+    <div class="modal-foot">
+      <span class="left">绑定与别名以 Hub 为唯一权威；执行策略留终端本机</span>
+      <button class="text-button" onclick="closeModal('identityModal')">取消</button>
+      <button class="btn btn-primary" onclick="saveIdentity()">保存并下发</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 工站明细抽屉 ===== -->
+<div class="drawer-backdrop" id="drawerBackdrop" onclick="closeDrawer()"></div>
+<div class="drawer" id="drawer">
+  <div class="drawer-head">
+    <span class="sc-code" id="dCode">002</span>
+    <div><div class="sc-title" id="dName">A1S 精度校准标定工位</div><div class="sc-sub" id="dSub">05-MA_A1S · 产线A/B · 4 台终端</div></div>
+    <button class="btn btn-ghost btn-small" style="margin-left:auto" onclick="closeDrawer()">✕</button>
+  </div>
+  <div class="drawer-body" id="drawerBody"></div>
+</div>
+
+<div class="toast-stack" id="toasts" style="position:fixed;right:16px;bottom:52px;display:flex;flex-direction:column;gap:8px;z-index:200"></div>
+
+<script>
+/* ================= 数据（静态模拟） ================= */
+const PRODUCTS = {
+  "01-CAR":"CARVERA","02-CAR_AIR":"CARVERA AIR","03-MA_Z1":"MAKERA Z1","04-MA_Z1P":"MAKERA Z1 PRO","05-MA_A1S":"MAKERA A1S"
+};
+const STATIONS = {
+  "001":{name:"整机功能初测工位",product:"05-MA_A1S",line:"产线A / 产线B"},
+  "002":{name:"精度校准标定工位",product:"05-MA_A1S",line:"产线A / 产线B"},
+  "003":{name:"老化测试工位",product:"05-MA_A1S",line:"产线A / 产线B"},
+  "004":{name:"出货终检工位",product:"05-MA_A1S",line:"产线A / 产线B"},
+};
+const FLOWS = [
+  {id:1, name:"A1S 整机功能初测", uid:"f_a1s_ft", station:"001", product:"05-MA_A1S", version:29, items:89, dist:[8,11], updated:"2 小时前", on:true, group:"05-MA_A1S"},
+  {id:2, name:"A1S 功能测试·自动判定增强", uid:"f_a1s_ft2", station:"001", product:"05-MA_A1S", version:41, items:89, dist:[7,11], updated:"昨天", on:true, group:"05-MA_A1S"},
+  {id:3, name:"A1S X轴丝杆误差补偿", uid:"f_a1s_lsx", station:"002", product:"05-MA_A1S", version:14, items:5, dist:[7,11], updated:"3 天前", on:true, group:"05-MA_A1S"},
+  {id:4, name:"A1S Y轴丝杆误差补偿", uid:"f_a1s_lsy", station:"002", product:"05-MA_A1S", version:11, items:7, dist:[8,11], updated:"3 天前", on:true, group:"05-MA_A1S"},
+  {id:5, name:"A1S Z轴丝杆误差补偿", uid:"f_a1s_lsz", station:"002", product:"05-MA_A1S", version:10, items:4, dist:[7,11], updated:"3 天前", on:true, group:"05-MA_A1S"},
+  {id:6, name:"A1S QTC机型校准标定", uid:"f_a1s_qtc", station:"002", product:"05-MA_A1S", version:3, items:70, dist:[7,11], updated:"5 小时前", on:true, group:"05-MA_A1S", draft:{note:"阈值 0.03→0.02"}},
+  {id:7, name:"A1S LED 疲劳点亮 NC", uid:"f_a1s_led", station:"002", product:"05-MA_A1S", version:1, items:6, dist:[6,11], updated:"1 小时前", on:true, group:"05-MA_A1S", draft:{note:"内置 NC 程序 · 节拍 120s→90s"}},
+  {id:8, name:"A1S 老化测试", uid:"f_a1s_ag", station:"003", product:"05-MA_A1S", version:5, items:12, dist:[8,11], updated:"12-28", on:true, group:"05-MA_A1S"},
+  {id:9, name:"A1S 出货终检", uid:"f_a1s_fqc", station:"004", product:"05-MA_A1S", version:6, items:9, dist:[7,11], updated:"12-30", on:true, group:"05-MA_A1S"},
+  {id:10, name:"A1S 出货终检·拍照增强", uid:"f_a1s_fqc2", station:"004", product:"05-MA_A1S", version:null, items:12, dist:[0,11], updated:"刚刚", on:true, group:"05-MA_A1S", draft:{note:"新建流程"}},
+  {id:11, name:"CAR 整机功能测试", uid:"f_car_ft", station:"001", product:"01-CAR", version:12, items:64, dist:[1,1], updated:"12-20", on:true, group:"01-CAR"},
+  {id:12, name:"CAR_AIR 出厂校准", uid:"f_air_cal", station:"001", product:"02-CAR_AIR", version:4, items:31, dist:[1,1], updated:"12-18", on:true, group:"02-CAR_AIR"},
+  {id:13, name:"Z1 功能初测", uid:"f_z1_ft", station:"001", product:"03-MA_Z1", version:8, items:55, dist:[2,2], updated:"12-22", on:true, group:"03-MA_Z1"},
+  {id:14, name:"Z1P 出货测试", uid:"f_z1p_fqc", station:"002", product:"04-MA_Z1P", version:3, items:18, dist:[0,1], updated:"12-10", on:false, group:"04-MA_Z1P"},
+  {id:15, name:"A1S 摄像头标定", uid:"f_a1s_cam", station:"002", product:"05-MA_A1S", version:7, items:8, dist:[8,11], updated:"12-26", on:true, group:"05-MA_A1S"},
+];
+const TERMINALS = [
+  {alias:"产线A·初测1号", host:"DESKTOP-4800AOI", station:"001", op:"OP-001", online:true,  ver:"v0.18.2",  synced:true,  seen:"刚刚"},
+  {alias:"产线A·初测2号", host:"DESKTOP-OT9OB7R", station:"001", op:"OP-002", online:true,  ver:"v0.17.13", synced:true,  seen:"12 分钟前"},
+  {alias:"产线B·初测1号", host:"DESKTOP-J6I8L7K", station:"001", op:"OP-003", online:false, ver:"v0.17.12", synced:false, seen:"3 天前在线"},
+  {alias:"产线A·校准1号", host:"DESKTOP-FLMQT7G", station:"002", op:"OP-001", online:true,  ver:"v0.17.13", synced:true,  seen:"刚刚"},
+  {alias:"产线A·校准2号", host:"DESKTOP-03BI1TT", station:"002", op:"OP-001", online:true,  ver:"v0.17.13", synced:true,  seen:"刚刚"},
+  {alias:"产线A·校准3号", host:"DESKTOP-C709RLU", station:"002", op:"OP-004", online:true,  ver:"v0.17.13", synced:true,  seen:"刚刚"},
+  {alias:"产线B·校准1号", host:"DESKTOP-VQEF089", station:"002", op:"OP-001", online:true,  ver:"v0.18.2",  synced:true,  seen:"刚刚"},
+  {alias:"产线A·老化1号", host:"DESKTOP-7K2M91A", station:"003", op:"OP-005", online:true,  ver:"v0.17.13", synced:true,  seen:"刚刚"},
+  {alias:"产线B·老化1号", host:"DESKTOP-QW88T2C", station:"003", op:"OP-005", online:false, ver:"v0.17.8",  synced:false, seen:"118 小时前在线"},
+  {alias:"产线A·终检1号", host:"Admin",           station:"004", op:"OP-006", online:true,  ver:"v0.18.2",  synced:false, seen:"5 分钟前"},
+  {alias:"产线B·终检1号", host:"DESKTOP-K3M2X7Q", station:"004", op:"OP-006", online:false, ver:"v0.17.13", synced:false, seen:"138 小时前在线"},
+];
+
+/* ================= 视图切换 ================= */
+const TITLES = {
+  overview:["方案总览","脚本与终端工站管理改版 · 三块结构与落地顺序"],
+  library:["脚本库","流程脚本资产管理：上传、版本与编辑入口"],
+  deploy:["工站部署","流程下发与终端同步状态 · 按工站聚合"],
+  terminal:["终端侧 · 我的工站","终端生产测试页改版示意"],
+  policy:["工位策略 · 身份与策略","身份（工位绑定/别名）由 Hub 指派下发；执行策略与默认操作员留终端本机"],
+  arch:["架构归属 · 权限与更新","Hub 管什么 / 终端管什么 · 角色×页面矩阵 · 操作员自助更新"],
+  export:["数据导出中心","报告 / 明细 / 校准表 / 图像 · 筛选导出 + 后台任务"],
+  tfcard:["TF 卡出货同步","manifest 清单驱动 · 文件变更零脚本改动 · 分层校验"],
+  mfiles:["机器文件库","出货 TF 文件集的 Hub 权威分发：上传自动清单 + 终端按 SHA 拉取"],
+};
+function show(view){
+  document.querySelectorAll(".view").forEach(v=>v.classList.remove("active"));
+  document.getElementById("view-"+view).classList.add("active");
+  document.querySelectorAll(".proto-tab").forEach(t=>t.classList.toggle("active",t.dataset.view===view));
+  document.querySelectorAll(".console-nav .nav-item").forEach(n=>n.classList.remove("active"));
+  const nav=document.querySelector(`.nav-item[data-nav="${view}"]`); if(nav) nav.classList.add("active");
+  document.getElementById("tbTitle").textContent=TITLES[view][0];
+  document.getElementById("tbSub").textContent=TITLES[view][1];
+}
+document.querySelectorAll(".proto-tab").forEach(t=>t.onclick=()=>show(t.dataset.view));
+document.querySelectorAll(".console-nav .nav-item").forEach(n=>{
+  n.addEventListener("click",()=>{ if(n.dataset.nav) show(n.dataset.nav); else if(n.classList.contains("inert")) toast("原型示意：该页面未包含在本原型"); });
+});
+
+/* ================= ① 脚本库 ================= */
+let libCollapsed={};
+function versionCell(f){
+  if(f.version==null) return `<span class="badge draft">未发布</span> <span class="badge dim">草稿编辑中</span>`;
+  let s=`<span class="badge pass">v${f.version} 正式</span>`;
+  if(f.draft) s+=` <span class="badge draft">草稿待发布</span>`;
+  if(f.terminalDraft) s+=` <span class="badge draft" title="终端提交的调试副本草稿（来源：产线A·校准1号）">终端草稿</span>`;
+  return s;
+}
+function renderLibrary(){
+  const q=(document.getElementById("libSearch").value||"").toLowerCase();
+  const fp=document.getElementById("fProduct").value, fs=document.getElementById("fStation").value;
+  const st=document.querySelector("#fStatus .active").dataset.v;
+  const rows=FLOWS.filter(f=>{
+    if(fp && !fp.startsWith(f.product)) return false;
+    if(fs && f.station!==fs) return false;
+    if(st==="on"&&!f.on) return false;
+    if(st==="off"&&f.on) return false;
+    if(st==="draft"&&!f.draft) return false;
+    if(q && !(f.name.toLowerCase().includes(q)||f.uid.includes(q)||(f.station||"").includes(q))) return false;
+    return true;
+  });
+  const groups={};
+  rows.forEach(f=>{(groups[f.group]=groups[f.group]||[]).push(f)});
+  let html="";
+  for(const [code,list] of Object.entries(groups)){
+    const collapsed=libCollapsed[code];
+    html+=`<tr class="group-row"><td colspan="7"><div class="g-head" onclick="libCollapsed['${code}']=!libCollapsed['${code}'];renderLibrary()">
+      <span class="g-chev ${collapsed?"":"open"}">▶</span><span class="g-code">${code}</span><span class="g-name">${PRODUCTS[code]||"未关联产品"}</span>
+      <span class="count-badge">${list.length} 条</span>
+      ${list.some(f=>f.draft)?`<span class="badge draft">${list.filter(f=>f.draft).length} 条有草稿</span>`:""}
+    </div></td></tr>`;
+    if(collapsed) continue;
+    for(const f of list){
+      const [s,t]=f.dist;
+      html+=`<tr class="flow-row ${f.on?"":"disabled"}" id="flow-${f.id}">
+        <td><span class="flow-name" onclick="toast('原型示意：进入编辑工作台（现有编辑器不动）')">${f.name}</span> <span class="flow-uid">${f.uid}</span></td>
+        <td><span class="chip"><span class="mono">${f.station||"—"}</span>${f.station?STATIONS[f.station]?.name||f.station:"不限工站"}</span></td>
+        <td>${versionCell(f)}</td>
+        <td class="num">${f.items}</td>
+        <td><div class="dist-cell"><span class="num" style="font-size:11.5px">${s}/${t}</span><div class="progress ${s<t?"warn":""}"><i style="width:${t?Math.round(s/t*100):0}%"></i></div></div></td>
+        <td class="updated">${f.updated}</td>
+        <td><div class="ops">
+          <button class="btn btn-small" onclick="toast('原型示意：进入编辑工作台')">编辑</button>
+          <button class="btn btn-small btn-ghost" onclick="toast('原型示意：下载 JSON / 导出 Excel / 复制 / 移动 / 停用 / 删除')">⋯</button>
+        </div></td>
+      </tr>`;
+    }
+  }
+  document.getElementById("libBody").innerHTML=html||`<tr><td colspan="7" style="text-align:center;color:var(--text-4);padding:30px">无匹配流程</td></tr>`;
+}
+document.querySelectorAll("#fStatus button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("#fStatus button").forEach(x=>x.classList.remove("active"));
+  b.classList.add("active");renderLibrary();
+});
+
+/* ---- 上传弹窗 ---- */
+const FAKE_FILES=[
+  {name:"Makera A1S QTC机型校准标定.json", parse:{name:"A1S QTC机型校准标定",station:"002",items:70,ver:"文件无版本号"}, conflict:"exists", exist:"库内已有：v3 正式 · 上次修改 5 小时前"},
+  {name:"Makera A1S LED疲劳点亮NC.json", parse:{name:"A1S LED 疲劳点亮 NC",station:"002",items:6,ver:"文件无版本号"}, conflict:"exists", exist:"库内已有：v1 正式 · 上次修改 1 小时前"},
+  {name:"A1S 出货终检·拍照增强.json", parse:{name:"A1S 出货终检·拍照增强",station:"004",items:12,ver:"新流程"}, conflict:"new"},
+];
+let picked=[];
+function openUpload(){picked=[];document.getElementById("fileList").innerHTML="";updateUploadFoot();document.getElementById("uploadModal").classList.add("open")}
+function closeUpload(){document.getElementById("uploadModal").classList.remove("open")}
+function addFakeFiles(){
+  picked=FAKE_FILES.map(f=>({...f,choice:f.conflict==="exists"?"replace":"create"}));
+  renderFiles();
+}
+function renderFiles(){
+  const el=document.getElementById("fileList");
+  el.innerHTML=picked.map((f,i)=>{
+    let acts;
+    if(f.conflict==="exists"){
+      acts=`<label><input type="radio" name="c${i}" ${f.choice==="replace"?"checked":""} onchange="picked[${i}].choice='replace';updateUploadFoot()"> 替换为新版本（草稿）</label>
+            <label><input type="radio" name="c${i}" ${f.choice==="create"?"checked":""} onchange="picked[${i}].choice='create';updateUploadFoot()"> 另存为新流程</label>
+            <label><input type="radio" name="c${i}" ${f.choice==="skip"?"checked":""} onchange="picked[${i}].choice='skip';updateUploadFoot()"> 跳过</label>
+            <div class="file-skip">${f.exist||"库内已有同名流程"}</div>`;
+    }else{
+      acts=`<label><input type="radio" name="c${i}" checked onchange="picked[${i}].choice='create';updateUploadFoot()"> 新建流程</label>
+            <label><input type="radio" name="c${i}" onchange="picked[${i}].choice='skip';updateUploadFoot()"> 跳过</label>`;
+    }
+    return `<div class="file-row" id="fr${i}">
+      <div class="file-name">${f.name}</div>
+      <div class="file-parse">解析：<b>${f.parse.name}</b><br><span class="meta">工站 ${f.parse.station} · ${f.parse.items} 项 · ${f.parse.ver} · 校验 ✓</span></div>
+      <div class="file-action">${acts}</div>
+      <button class="file-x" onclick="picked.splice(${i},1);renderFiles()">✕</button>
+    </div>`;
+  }).join("");
+  updateUploadFoot();
+}
+function updateUploadFoot(){
+  const n=picked.filter(f=>f.choice!=="skip").length;
+  const r=picked.filter(f=>f.choice==="replace").length,c=picked.filter(f=>f.choice==="create").length;
+  document.getElementById("importBtn").disabled=n===0;
+  document.getElementById("importBtn").textContent=`导入 ${n} 条`;
+  document.getElementById("uploadSummary").textContent=picked.length?`共 ${picked.length} 个文件：替换 ${r} · 新建 ${c} · 跳过 ${picked.length-n}`:"未选择文件";
+}
+function doImport(){
+  picked.forEach((f,i)=>{
+    const row=document.getElementById("fr"+i);
+    if(row&&f.choice!=="skip"){row.classList.add("ok");}
+    if(f.choice==="replace"&&f.name.includes("QTC机型校准标定")){const tr=document.getElementById("flow-6");tr&&tr.classList.add("hl");}
+    if(f.choice==="replace"&&f.name.includes("LED疲劳")){const tr=document.getElementById("flow-7");tr&&tr.classList.add("hl");}
+  });
+  const n=picked.filter(f=>f.choice!=="skip").length;
+  toast(`已导入 ${n} 条：替换为草稿 ${picked.filter(f=>f.choice==="replace").length} · 新建 ${picked.filter(f=>f.choice==="create").length}（发布后下发）`);
+  setTimeout(closeUpload,600);
+}
+
+/* ================= ② 工站部署 ================= */
+function stTerminals(code){return TERMINALS.filter(t=>t.station===code)}
+function stFlows(code){return FLOWS.filter(f=>f.station===code&&f.on&&f.product==="05-MA_A1S")}
+function renderStations(){
+  const el=document.getElementById("deployByStation");
+  el.innerHTML=Object.entries(STATIONS).map(([code,st])=>{
+    const ts=stTerminals(code),fs=stFlows(code);
+    const ok=ts.filter(t=>t.synced).length,onl=ts.filter(t=>t.online).length;
+    const dots=ts.map(t=>`<span class="t-dot ${t.synced?"ok":t.online?"pull":"off"}" title="${t.alias}（${t.host}）· ${t.ver} · ${t.synced?"已同步":t.online?"待拉取":"离线，上线自动补齐"}">${t.alias.slice(-2)}</span>`).join("");
+    const flows=fs.map(f=>{
+      // 站内已同步台数 = 该站终端中「已同步最新」的数量（草稿只影响待发布徽标）
+      const local=ts.filter(t=>t.synced).length;
+      return `<div class="sc-flow">
+        <span class="fname" title="${f.name}">${f.name}</span>
+        ${f.version==null?`<span class="badge draft">未发布</span>`:`<span class="badge pass">v${f.version}</span>`}
+        ${f.draft?`<span class="badge draft">草稿</span>`:""}
+        <span class="num" style="font-size:11px;color:var(--text-3)">${local}/${ts.length}</span>
+        <div class="progress ${local<ts.length?"warn":""}" style="width:56px"><i style="width:${Math.round(local/ts.length*100)}%"></i></div>
+      </div>`;
+    }).join("")||`<div style="font-size:12px;color:var(--text-4);padding:8px 0">该工站暂无绑定流程</div>`;
+    return `<div class="panel station-card"><span class="corner tl"></span><span class="corner tr"></span><span class="corner bl"></span><span class="corner br"></span>
+      <div class="sc-head">
+        <span class="sc-code">${code}</span>
+        <div><div class="sc-title">${st.name}</div><div class="sc-sub">${st.product} · ${st.line}</div></div>
+        <div class="sc-right"><div class="num" style="font-size:13px"><span style="color:${onl===ts.length?"var(--pass)":"var(--warning)"}">${onl}</span><span style="color:var(--text-4)">/${ts.length}</span> 在线</div><div style="font-size:10.5px;color:var(--text-4)">已同步最新 ${ok}/${ts.length}</div></div>
+      </div>
+      <div class="sc-flows">${flows}</div>
+      <div class="sc-terms">${dots}</div>
+      <div class="sc-foot">
+        <span class="sum">${ok===ts.length?"✔ 全部终端已是最新":`${ts.length-ok} 台待同步${ts.length-onl>0?`（${ts.length-onl} 台离线，上线自动补齐）`:""}`}</span>
+        <button class="btn btn-small btn-ghost" style="margin-left:auto" onclick="openDrawer('${code}')">明细 ›</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+document.querySelectorAll("#distSeg button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("#distSeg button").forEach(x=>x.classList.remove("active"));
+  b.classList.add("active");
+  const byStation=b.dataset.v==="station";
+  document.getElementById("deployByStation").style.display=byStation?"grid":"none";
+  document.getElementById("deployByFlow").style.display=byStation?"none":"block";
+});
+function renderFlowDist(){
+  document.getElementById("flowDistBody").innerHTML=FLOWS.filter(f=>f.product==="05-MA_A1S"&&f.on).map(f=>{
+    const [s,t]=f.dist;
+    const bad=TERMINALS.filter(x=>!x.synced).map(x=>`<span class="u-chip ${x.online?"pull":"off"}" title="${x.host}">${x.alias} ${x.online?"· 待拉取":"· 离线"}</span>`).join("");
+    return `<tr>
+      <td><b>${f.name}</b><div class="flow-uid">${f.uid}</div></td>
+      <td>${f.version==null?`<span class="badge draft">未发布</span>`:`<span class="badge pass">v${f.version}</span>`}${f.draft?` <span class="badge draft">草稿待发布</span>`:""}</td>
+      <td><span class="chip mono">${f.station}</span> ${STATIONS[f.station]?.name||f.station}</td>
+      <td><div class="dist-cell"><span class="num" style="font-size:12px">${s}/${t}</span><div class="progress ${s<t?"warn":""}" style="width:110px"><i style="width:${Math.round(s/t*100)}%"></i></div></div></td>
+      <td><div class="uncell">${s<t?bad:`<span style="color:var(--pass);font-size:12px">✔ 全部已同步</span>`}</div></td>
+    </tr>`;
+  }).join("");
+}
+/* ---- 抽屉 ---- */
+function openDrawer(code){
+  const st=STATIONS[code],ts=stTerminals(code),fs=stFlows(code);
+  document.getElementById("dCode").textContent=code;
+  document.getElementById("dName").textContent=st.name;
+  document.getElementById("dSub").textContent=`${st.product} · ${st.line} · ${ts.length} 台终端`;
+  document.getElementById("drawerBody").innerHTML=`
+    <h4>绑定流程（${fs.length}）</h4>
+    ${fs.map(f=>`<div class="term-row"><div class="tn"><b>${f.name}</b><small>目标 ${f.version==null?"未发布":"v"+f.version}${f.draft?" · 有草稿":""}</small></div>
+      <span class="ts">${ts.filter(t=>t.synced).length}/${ts.length} 已同步</span></div>`).join("")}
+    <h4>终端（${ts.length}）</h4>
+    ${ts.map(t=>`<div class="term-row">
+      <span class="dot ${t.synced?"pass":t.online?"run":"warn"}"></span>
+      <div class="tn"><b>${t.alias}</b><small>${t.host} · ${t.ver}</small></div>
+      <span class="ts">${t.synced?`<span style="color:var(--pass)">✔ 已同步</span>`:t.online?`<span style="color:var(--running)">待拉取</span>`:`离线 · ${t.seen}`}</span>
+    </div>`).join("")}
+    <p style="font-size:11px;color:var(--text-4);margin-top:10px">说明：同步状态 = 终端主数据游标 ≥ 流程版本号；离线终端在下次上线时自动拉取补齐。</p>`;
+  document.getElementById("drawer").classList.add("open");
+  document.getElementById("drawerBackdrop").classList.add("open");
+}
+function closeDrawer(){
+  document.getElementById("drawer").classList.remove("open");
+  document.getElementById("drawerBackdrop").classList.remove("open");
+}
+/* ---- 发布中心 ---- */
+function openPublish(){document.getElementById("publishModal").classList.add("open")}
+function closeModal(id){document.getElementById(id).classList.remove("open")}
+function doPublish(){
+  closeModal("publishModal");
+  toast("已发布 2 条并下发：LED 疲劳点亮 NC v2 · 出货终检·拍照增强 v1（离线终端上线后自动补齐）");
+  FLOWS.forEach(f=>{if(f.id===7){f.version=2;f.draft=null}if(f.id===10){f.version=1;f.draft=null}});
+  renderLibrary();renderStations();renderFlowDist();
+  document.getElementById("statDraft").textContent="0";
+  document.getElementById("statUnpub").textContent="0";
+}
+
+/* ================= 通用 ================= */
+function toast(msg){
+  const el=document.createElement("div");
+  el.className="toast";
+  el.style.cssText="background:var(--surface-2);border:1px solid var(--border-strong);border-left:3px solid var(--primary);border-radius:8px;padding:10px 14px;font-size:12.5px;color:var(--text);box-shadow:0 8px 24px rgba(0,0,0,.5);max-width:420px";
+  el.textContent=msg;
+  document.getElementById("toasts").appendChild(el);
+  setTimeout(()=>{el.style.transition="opacity .3s";el.style.opacity="0";setTimeout(()=>el.remove(),320)},3400);
+}
+function tick(){
+  const n=new Date();
+  const p=x=>String(x).padStart(2,"0");
+  const s=`${n.getFullYear()}/${p(n.getMonth()+1)}/${p(n.getDate())} ${p(n.getHours())}:${p(n.getMinutes())}:${p(n.getSeconds())}`;
+  document.getElementById("clock").textContent=s;
+  const t=document.getElementById("tclock"); if(t) t.textContent=`${p(n.getHours())}:${p(n.getMinutes())}`;
+  const t2=document.getElementById("tclock2"); if(t2) t2.textContent=s.split(" ")[1];
+  const t3=document.getElementById("tclock3"); if(t3) t3.textContent=s.split(" ")[1];
+}
+
+/* 终端视角切换（操作员/工程师） */
+document.querySelectorAll("#termViewSeg button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("#termViewSeg button").forEach(x=>x.classList.remove("active"));
+  b.classList.add("active");
+  const eng=b.dataset.v==="eng";
+  document.getElementById("termOp").style.display=eng?"none":"flex";
+  document.getElementById("termEng").style.display=eng?"flex":"none";
+});
+/* ================= ⑥ 数据导出 ================= */
+const EXP_TYPES=[
+  {id:"reports", ico:"▧", name:"测试报告包", desc:"选中报告的完整数据包（zip：报告 JSON + 测试项明细 + 图像附件），可按报告逐条勾选或按筛选批量"},
+  {id:"pdf",     ico:"▤", name:"正式报告 PDF", desc:"按报告生成正式检测报告单（表头/结论/测试项表/嵌入图像），逐份 PDF 打包 zip，可选合并为单个带书签 PDF —— 汇报/交付/存档用"},
+  {id:"items",   ico:"≡", name:"测试项明细表", desc:"一行一个测试项的大表：SN / 产品 / 工站 / 流程 / 项名 / 测量值 / 单位 / 判定 / 耗时 / 终端"},
+  {id:"calib",   ico:"∨", name:"校准数据表", desc:"按校准类流程（丝杆补偿 / 精度校准标定）聚合：从测试项数值重建标准表格，终端已生成附件的直接打包"},
+  {id:"images",  ico:"◉", name:"图像资料", desc:"报告内嵌图像与摄像头抓拍，按筛选打包为 zip，目录按 日期/工站/SN 归档"},
+  {id:"flash",   ico:"⚡", name:"烧录 / 老化记录", desc:"烧录任务结果与老化批次记录汇总表（工位 / 固件版本 / 结果 / 时长）"},
+];
+let expType="items";
+function renderExpTypes(){
+  document.getElementById("expTypes").innerHTML=EXP_TYPES.map(t=>`
+    <button class="exp-type ${t.id===expType?"active":""}" onclick="setExpType('${t.id}')">
+      <span class="et-ico">${t.ico}</span>
+      <span><b>${t.name}</b><small>${t.desc}</small></span>
+    </button>`).join("");
+  const hit={reports:"1,284 条报告 · 856 张图像",pdf:"1,284 份报告 · 逐份 PDF 或汇编",items:"1,284 条报告 · 39,117 个测试项",calib:"96 场校准 · 2,304 个测量点",images:"856 张图像 · 2.1 GB",flash:"517 条烧录 · 96 个老化批次"}[expType];
+  document.getElementById("expHit").innerHTML=`预估命中 <b class="num" style="color:var(--primary-strong)">${hit}</b>`;
+  document.getElementById("pdfPrev").style.display=expType==="pdf"?"block":"none";
+  const f=document.getElementById("expFormat");
+  const zipOnly=expType==="reports"||expType==="images"||expType==="pdf";
+  f.querySelectorAll("button").forEach(b=>{
+    const isZip=b.dataset.v==="zip";
+    b.disabled=zipOnly?!isZip:(expType==="calib"&&b.dataset.v==="csv");
+    b.classList.toggle("active",zipOnly?isZip:b.classList.contains("active")&&!b.disabled);
+  });
+  document.getElementById("incImages").disabled=!(expType==="reports"||expType==="images");
+}
+function setExpType(id){expType=id;renderExpTypes()}
+document.querySelectorAll("#expRange button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("#expRange button").forEach(x=>x.classList.remove("active"));
+  b.classList.add("active");
+  const custom=b.dataset.v==="custom";
+  document.getElementById("dFrom").disabled=!custom;document.getElementById("dTo").disabled=!custom;
+});
+document.querySelectorAll("#expVerdict button").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("#expVerdict button").forEach(x=>x.classList.remove("active"));
+  b.classList.add("active");
+});
+let taskSeq=0;
+function createTask(){
+  const t=EXP_TYPES.find(x=>x.id===expType);
+  const row=document.createElement("div");
+  row.className="task-row";
+  row.innerHTML=`<span class="dot run"></span>
+    <div class="tn"><b>${t.name} · 后台生成中</b><small>刚刚发起 · 队列第 1 位</small></div>
+    <div class="progress" style="width:160px"><i style="width:0%"></i></div>
+    <span class="num ts-pct" style="font-size:11.5px;color:var(--running)">0%</span>`;
+  document.getElementById("taskList").prepend(row);
+  const bar=row.querySelector("i"),pct=row.querySelector(".ts-pct");
+  let w=0;
+  const timer=setInterval(()=>{
+    w+=Math.random()*14+6;
+    bar.style.width=Math.min(w,100)+"%";pct.textContent=Math.min(Math.round(w),100)+"%";
+    if(w>=100){
+      clearInterval(timer);
+      row.querySelector(".dot").className="dot pass";
+      row.querySelector(".tn").innerHTML=`<b>${t.name} · 已完成</b><small>导出文件 export-${expType}-20270102.xlsx · 2.4 MB · 剩余 7 天</small>`;
+      pct.remove();
+      const dl=document.createElement("button");dl.className="btn btn-small";dl.textContent="下载";
+      dl.onclick=()=>toast("原型示意：开始下载导出文件");
+      row.appendChild(dl);
+      toast("导出任务完成，可在任务列表下载（文件保留 7 天）");
+    }
+  },320);
+}
+
+/* ================= ⑧ 机器文件库 ================= */
+function openMfUpload(){document.getElementById("mfUploadModal").classList.add("open")}
+const MF_TERMS=[
+  {a:"产线A·初测1号", st:"001", v:"v12", ok:1, seen:"2 分钟前"},
+  {a:"产线A·初测2号", st:"001", v:"v12", ok:1, seen:"2 分钟前"},
+  {a:"产线B·初测1号", st:"001", v:"v11", ok:0, seen:"3 天前在线"},
+  {a:"产线A·校准1号", st:"002", v:"v12", ok:1, seen:"刚刚"},
+  {a:"产线A·校准2号", st:"002", v:"v12", ok:1, seen:"刚刚"},
+  {a:"产线A·校准3号", st:"002", v:"v12", ok:1, seen:"刚刚"},
+  {a:"产线B·校准1号", st:"002", v:"v12", ok:1, seen:"刚刚"},
+  {a:"产线A·老化1号", st:"003", v:"v12", ok:1, seen:"刚刚"},
+  {a:"产线B·老化1号", st:"003", v:"v11", ok:0, seen:"118 小时前在线"},
+  {a:"产线A·终检1号", st:"004", v:"拉取中 64%", ok:2, seen:"5 分钟前"},
+  {a:"产线B·终检1号", st:"004", v:"v11", ok:0, seen:"138 小时前在线"},
+];
+function renderMfTerms(){
+  document.getElementById("mfTermBody").innerHTML=MF_TERMS.map(t=>{
+    const badge=t.ok===1?`<span class="badge pass">已同步 ${t.v}</span>`:t.ok===2?`<span class="badge run">拉取中 · ${t.v}</span>`:`<span class="badge warn">离线 · 上线补 ${t.v}</span>`;
+    return `<tr><td><b>${t.a}</b></td><td><span class="chip mono">${t.st}</span></td><td class="num">${t.ok===2?"v12":t.v}</td><td>${badge}</td><td class="updated">${t.seen}</td><td></td></tr>`;
+  }).join("");
+}
+
+function submitDraft(){
+  FLOWS[2].terminalDraft=true;renderLibrary();
+  const st=document.getElementById("copyState");
+  st.textContent="已提交 Hub 草稿 · 等待发布";st.style.color="var(--pass)";
+  const btn=document.getElementById("submitDraftBtn");
+  btn.disabled=true;btn.textContent="已提交（等待 Hub 发布）";
+  document.getElementById("engState").textContent="已提交";
+  toast("已提交到 Hub 草稿：A1S X轴丝杆误差补偿（来源 产线A·校准1号）——Hub 发布 v15 后秒级下发全厂");
+}
+
+/* ================= ④ 工位策略 ================= */
+let idEditIdx=-1;
+function renderIdentity(){
+  document.getElementById("idBody").innerHTML=TERMINALS.map((t,i)=>`<tr>
+    <td><b>${t.alias}</b>${t.override?` <span class="badge warn">本地覆盖中</span>`:""}</td>
+    <td class="mono" style="font-size:11.5px;color:var(--text-3)">${t.host}</td>
+    <td><span class="chip mono">${t.station}</span> ${STATIONS[t.station]?.name||t.station}</td>
+    <td><div class="ops"><button class="btn btn-small" onclick="openIdentity(${i})">指派</button></div></td>
+  </tr>`).join("");
+}
+function openIdentity(i){
+  idEditIdx=i;const t=TERMINALS[i];
+  document.getElementById("imHost").textContent=`${t.alias}（${t.host} · ${t.ver}）`;
+  document.getElementById("imStation").value=t.station;
+  document.getElementById("imAlias").value=t.alias;
+  document.getElementById("imClearOverride").checked=false;
+  document.getElementById("identityModal").classList.add("open");
+}
+function saveIdentity(){
+  if(idEditIdx<0) return;
+  const t=TERMINALS[idEditIdx];
+  const st=document.getElementById("imStation").value;
+  const alias=document.getElementById("imAlias").value.trim()||t.alias;
+  const cleared=document.getElementById("imClearOverride").checked;
+  t.station=st;t.alias=alias; if(cleared) t.override=false;
+  closeModal("identityModal");
+  renderIdentity();renderStations();
+  const sameMachine=TERMINALS[idEditIdx];
+  document.getElementById("idStation").textContent=`${sameMachine.station} · ${STATIONS[sameMachine.station]?.name||""}`;
+  document.getElementById("idAlias").textContent=sameMachine.alias;
+  toast(`已指派并下发：${sameMachine.alias} → 工位 ${sameMachine.station}（终端在线即时生效，离线上线后补齐）`);
+}
+/* ================= ⑦ TF 卡同步演示 ================= */
+const TF_ROWS=[
+  {p:"gcodes/fatigue-test-a1s.nc", s:"3.97 MB", st:"skip", note:"hash 一致 · 跳过"},
+  {p:"gcodes/Examples/Tests_A1SA/led-fatigue.nc", s:"212 KB", st:"new", note:"缺失 · 已上传"},
+  {p:"config.txt", s:"2.1 KB", st:"upd", note:"内容不符 · 已覆盖"},
+  {p:"factory.ini", s:"1.4 KB", st:"skip", note:"hash 一致 · 跳过"},
+  {p:"firmware.bin", s:"4.86 MB", st:"ok", note:"已上传 · magic/大小校验通过"},
+];
+function runSyncDemo(){
+  const sum=document.getElementById("tfSum");sum.className="badge draft";sum.textContent="同步中…";
+  const el=document.getElementById("tfReport");
+  el.innerHTML=TF_ROWS.map((r,i)=>`<div class="task-row" id="tfr${i}"><span class="dot run"></span><div class="tn"><b class="mono" style="font-size:11.5px">${r.p}</b><small>${r.s}</small></div><span class="num" style="font-size:11px;color:var(--text-3)">…</span></div>`).join("");
+  let i=0;
+  const t=setInterval(()=>{
+    if(i>=TF_ROWS.length){
+      clearInterval(t);
+      sum.className="badge pass";sum.textContent="55 文件 · 52 已最新 · 3 变更已同步 · 0 失败 · 2m31s";
+      el.insertAdjacentHTML("afterbegin",`<div style="font-size:12px;margin-bottom:8px;color:var(--pass)">✔ tfcard_verify 通过：全部 55 个文件 md5sum 逐项核对完成（点前缀文件同样可校验，ls 只做挂载/目录粗检）</div>`);
+      return;
+    }
+    const r=TF_ROWS[i];const row=document.getElementById("tfr"+i);
+    const dot=row.querySelector(".dot"),note=row.querySelector(".num");
+    const map={skip:["pass","✓ "+r.note],new:["run","↑ "+r.note],upd:["warn","↑ "+r.note],ok:["pass","✓ "+r.note]};
+    const st=map[r.st];
+    dot.className="dot "+(st[0]==="warn"?"warn":st[0]);
+    note.textContent=st[1];note.style.color=st[0]==="warn"?"var(--warning)":"var(--text-2)";
+    i++;
+  },350);
+}
+
+/* ================= 自助更新演示 ================= */
+function runUpdate(){
+  const b=document.getElementById("updBtn"),p=document.getElementById("updProg"),bar=p.querySelector("i");
+  if(!b||b.dataset.busy)return;
+  b.dataset.busy="1";b.disabled=true;b.textContent="下载中…";p.style.display="block";
+  let w=0;
+  const t=setInterval(()=>{
+    w+=Math.random()*16+8; bar.style.width=Math.min(w,100)+"%";
+    if(w>=100){
+      clearInterval(t);b.textContent="校验完成 · 重启中…";
+      setTimeout(()=>{
+        document.getElementById("updBanner").innerHTML='<span>✔</span><span>已更新到 <b>v0.18.2</b> · 服务已重启，数据与配置完好（安装前自动快照，失败自动回滚）</span>';
+        toast("原型示意：终端已更新并重启");
+      },900);
+    } else b.textContent="安装中 "+Math.min(Math.round(w),100)+"%";
+  },280);
+}
+
+function toggleOverride(on){
+  document.getElementById("idCard").classList.toggle("overridden",on);
+  const badge=document.getElementById("idSrcBadge");
+  badge.className="tbadge "+(on?"warn2":"");
+  badge.textContent=on?"本地覆盖中 · 仅本机生效":"来自 Hub 指派";
+  document.getElementById("idNote").textContent=on
+    ?"覆盖期间：本页字段可临时修改，仅作用于本机；顶栏与生产测试页同步使用覆盖值。Hub 重新指派或清除覆盖后恢复。"
+    :"工位绑定、别名与操作员在 Hub「终端管理」指派，本页只读；顶栏工位与生产测试页均使用同一来源。";
+  document.getElementById("termReady").textContent=on?"已覆盖":"就绪";
+}
+
+setInterval(tick,1000);tick();
+renderLibrary();renderStations();renderFlowDist();renderIdentity();renderExpTypes();renderMfTerms();
+/* 支持 #view=library&upload=1&files=1 / #view=deploy&publish=1&drawer=002&mode=flow / #view=policy&identity=3 直达 */
+const H=location.hash;
+const vm=H.match(/view=(\w+)/); if(vm&&TITLES[vm[1]]) show(vm[1]);
+if(/files=1/.test(H)) setTimeout(()=>{openUpload();addFakeFiles();},250);
+else if(/upload=1/.test(H)) setTimeout(openUpload,250);
+if(/publish=1/.test(H)) setTimeout(openPublish,250);
+const dm=H.match(/drawer=(\w+)/); if(dm) setTimeout(()=>openDrawer(dm[1]),250);
+if(/mode=flow/.test(H)) setTimeout(()=>{const b=document.querySelector('#distSeg button[data-v="flow"]'); b&&b.click();},100);
+const im=H.match(/identity=(\d+)/); if(im) setTimeout(()=>openIdentity(+im[1]),250);
+if(/mode=eng/.test(H)) setTimeout(()=>{const b=document.querySelector('#termViewSeg button[data-v="eng"]'); b&&b.click();},100);
+if(/submit=1/.test(H)) setTimeout(submitDraft,400);
+const et=H.match(/type=(\w+)/); if(et) setTimeout(()=>setExpType(et[1]),100);
+if(/mfup=1/.test(H)) setTimeout(openMfUpload,250);
+</script>
+</body>
+</html>

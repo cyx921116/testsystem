@@ -9,7 +9,7 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { ApiError, api } from "../../lib/api";
 import { askChangeNote } from "../../lib/changeNote";
-import { downloadText } from "../../lib/format";
+import { downloadText, fileTimestamp } from "../../lib/format";
 import { draftStampOf, draftTokenFromError, overwriteFailureMessage, overwriteWithRebase } from "../../lib/flowChangeState";
 import type { ScriptInfo } from "../../lib/types";
 import { confirmDialog } from "../../stores/confirm";
@@ -17,9 +17,11 @@ import { data, loadScripts } from "../../stores/data";
 import { hubMode } from "../../stores/hubMode";
 import { toast } from "../../stores/toast";
 import AppModal from "../../components/AppModal.vue";
+import ScriptImportModal from "../../components/ScriptImportModal.vue";
 import ScriptsPage from "../../pages/ScriptsPage.vue";
 import Icon from "../Icon.vue";
 import Panel from "../components/Panel.vue";
+import ScriptLibraryTable from "../components/ScriptLibraryTable.vue";
 import { usePolling } from "../composables/usePolling";
 import { clip, fmtAgo, fmtTime } from "../format";
 import { hubConsole, setSite } from "../stores/console";
@@ -37,6 +39,93 @@ const library = computed(() => ({
   pending: data.scripts.filter((item) => item.has_draft).length,
   unpublished: data.scripts.filter((item) => item.published === false).length,
 }));
+
+// ---------- 库视图 / 编辑器视图 ----------
+// 库视图（表格化管理）与编辑器视图在同一页切换：编辑器保持挂载，来回切换不丢未保存的草稿。
+
+const view = ref<"library" | "editor">("library");
+const importOpen = ref(false);
+const exportAllBusy = ref(false);
+
+/** 表格里点「编辑」：有未保存修改时先确认（编辑器保持挂载其实丢不了，但切到别人的流程还是问一声）。 */
+async function openFromLibrary(script: ScriptInfo) {
+  if (hubMode.flowDirty && hubMode.flowId !== script.id) {
+    const ok = await confirmDialog({
+      title: "切换到别的流程？",
+      message: `编辑器里有未保存的草稿修改。\n\n打开「${script.name}」后这些修改仍在编辑器里保留，但会被标记为未保存状态，注意别把 A 的内容存进 B。`,
+      confirmLabel: "打开",
+    });
+    if (!ok) return;
+  }
+  hubMode.flowId = script.id;
+  view.value = "editor";
+}
+
+function backToLibrary() {
+  view.value = "library";
+}
+
+/** 新建流程：清空为一份空白草稿（v2），产品/工站/名称在编辑器头栏里填，保存后进入脚本库。 */
+async function newFlow() {
+  if (hubMode.flowDirty) {
+    const ok = await confirmDialog({
+      title: "放弃当前未保存的修改？",
+      message: "编辑器里有未保存的草稿修改，新建流程会丢弃它们。\n此操作不可撤销。",
+      confirmLabel: "放弃并新建",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  hubMode.flowId = null;
+  hubMode.flowReload += 1;
+  view.value = "editor";
+}
+
+/** 导出全部启用中的流程为一个 JSON 文件（整体备份 / 搬到另一台机器）。 */
+async function exportAllScripts() {
+  const count = data.scripts.filter((script) => script.enabled).length;
+  if (!count) {
+    toast("流程库里没有启用中的流程", "error");
+    return;
+  }
+  exportAllBusy.value = true;
+  try {
+    const scripts = (await api<ScriptInfo[]>("/api/scripts?include=definition")).filter((script) => script.enabled);
+    const bundle = {
+      format: "testsystem-flows",
+      exported_at: new Date().toISOString(),
+      scripts: scripts.map((script) => script.definition),
+    };
+    downloadText(`testsystem-flows-${fileTimestamp()}.json`, JSON.stringify(bundle, null, 2));
+    toast(`已导出 ${scripts.length} 个流程`, "success");
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  } finally {
+    exportAllBusy.value = false;
+  }
+}
+
+/** 上传弹窗导入单个流程成功：打开进编辑器继续完善。 */
+async function onImported(script: ScriptInfo) {
+  importOpen.value = false;
+  try {
+    await loadScripts();
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+    return;
+  }
+  hubMode.flowId = script.id;
+  view.value = "editor";
+}
+
+/** 批量导入 / 上传后刷新流程库摘要（留在库视图里看结果）。 */
+async function onLibraryChanged() {
+  try {
+    await loadScripts();
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  }
+}
 
 type Tone = "ok" | "warn" | "fail" | "muted";
 const TONE_COLOR: Record<Tone, string> = { ok: "var(--pass)", warn: "var(--warning)", fail: "var(--fail)", muted: "var(--text-4)" };
@@ -392,66 +481,96 @@ onBeforeUnmount(() => window.clearInterval(listTimer));
       </div>
     </Panel>
 
-    <template v-else>
-      <div v-if="readonly" class="readonly-bar">
+    <template v-else-if="readonly">
+      <div class="readonly-bar">
         <Icon name="info" />
         <span>这里是只读的：查看「{{ siteName }}」已发布到各终端的流程。要修改，请到该厂的主服务端上编辑并发布。</span>
       </div>
-
-      <div v-else class="publish-bar">
-        <div class="bar-block bar-library" :title="`${library.unpublished} 条还没发布过，${library.pending} 条有草稿待发布`">
-          <span class="bar-label">流程库</span>
-          <span class="bar-figure"><b class="num">{{ library.total }}</b> 条 · 启用 <b class="num">{{ library.enabled }}</b></span>
-          <span v-if="library.pending" class="badge badge-warning">{{ library.pending }} 条待发布</span>
-        </div>
-        <span class="bar-sep" />
-        <div class="bar-block bar-state">
-          <span class="dot" :class="{ pulse: state.tone === 'warn' }" :style="{ '--dot': TONE_COLOR[state.tone] }" />
-          <div class="bar-flow">
-            <span class="bar-title">{{ current?.name ?? (hubMode.flowId === null ? "新流程" : "…") }}</span>
-            <span class="bar-sub">
-              {{ state.text }}<template v-if="state.hint"> · {{ state.hint }}</template>
-              <template v-if="draftText && current?.has_draft && !hubMode.flowDirty"> · 草稿 {{ draftText }}</template>
-            </span>
-          </div>
-        </div>
-        <template v-if="current?.published">
-          <span class="bar-sep" />
-          <div class="bar-block bar-dist">
-            <template v-if="distNow">
-              <template v-if="distNow.total">
-                <span class="bar-label">已下发</span>
-                <span class="bar-figure"><b class="num">{{ distNow.synced }}</b> / {{ distNow.total }} 台</span>
-                <span class="progress" :class="{ bad: distWaitingOffline }"><i :style="barStyle" /></span>
-                <span v-if="distWaitingOffline" class="bar-note">未同步的终端离线中</span>
-                <button class="text-button" type="button" @click="distOpen = !distOpen">{{ distOpen ? "收起" : "明细" }}</button>
-              </template>
-              <span v-else class="bar-note">还没有登记终端</span>
-            </template>
-            <span v-else-if="dist.error.value" class="bar-note text-fail">{{ dist.error.value }}</span>
-          </div>
-        </template>
-        <div class="bar-actions">
-          <button v-if="current?.published && current.has_draft" class="btn btn-ghost btn-small" type="button" :disabled="busy || conflict.busy" @click="discard()">
-            <Icon name="trash" />放弃草稿
-          </button>
-          <button class="btn btn-primary btn-small" type="button" :disabled="!canPublish || busy || conflict.busy" :title="publishHint" @click="publish">
-            <Icon name="cloud-up" />{{ busy ? "处理中…" : "发布并下发" }}
-          </button>
-        </div>
-      </div>
-
-      <div v-if="distOpen && distNow?.devices.length" class="dist-devices">
-        <div v-for="device in distNow.devices" :key="device.station_code" class="dist-device">
-          <span class="dot" :style="{ '--dot': device.synced ? 'var(--pass)' : device.online ? 'var(--running)' : 'var(--warning)' }" />
-          <span class="mono dist-code">{{ device.station_code }}</span>
-          <span class="dist-name">{{ device.name || "—" }}</span>
-          <span class="badge" :class="deviceState(device).badge">{{ deviceState(device).text }}</span>
-          <span class="bar-note">{{ deviceState(device).note }}</span>
-        </div>
-      </div>
-
       <ScriptsPage :key="hubConsole.scope" />
+    </template>
+
+    <template v-else>
+      <!-- 库视图：表格化管理（编辑点「编辑」进入下方编辑器工作台） -->
+      <div v-show="view === 'library'" class="library-view">
+        <div class="lib-head-row">
+          <div class="bar-block bar-library" :title="`${library.unpublished} 条还没发布过，${library.pending} 条有草稿待发布`">
+            <span class="bar-label">脚本库</span>
+            <span class="bar-figure"><b class="num">{{ library.total }}</b> 条 · 启用 <b class="num">{{ library.enabled }}</b></span>
+            <span v-if="library.pending" class="badge badge-warning">{{ library.pending }} 条草稿待发布</span>
+            <span v-if="library.unpublished" class="badge badge-pending">{{ library.unpublished }} 条未发布</span>
+          </div>
+          <div class="bar-actions">
+            <button class="btn btn-primary btn-small" type="button" @click="importOpen = true">
+              <Icon name="upload" />上传脚本
+            </button>
+            <button class="btn btn-secondary btn-small" type="button" @click="newFlow">
+              <Icon name="plus" />新建流程
+            </button>
+            <button class="btn btn-ghost btn-small" type="button" :disabled="exportAllBusy" title="把流程库里全部启用中的流程导出成一个 JSON 文件" @click="exportAllScripts">
+              <Icon name="download" />{{ exportAllBusy ? "正在导出…" : "导出全部" }}
+            </button>
+          </div>
+        </div>
+        <ScriptLibraryTable @open="openFromLibrary" />
+      </div>
+
+      <!-- 编辑器视图：发布条 + 编辑工作台（库视图切换间保持挂载，未保存草稿不丢） -->
+      <div v-show="view === 'editor'" class="editor-view">
+        <div class="editor-nav-row">
+          <button class="text-button back-lib" type="button" @click="backToLibrary">← 返回脚本库</button>
+          <span class="editor-nav-note">编辑改动先「保存草稿」，发布用右侧「发布并下发」；返回脚本库不会丢失未保存的修改</span>
+        </div>
+        <div class="publish-bar">
+          <div class="bar-block bar-state">
+            <span class="dot" :class="{ pulse: state.tone === 'warn' }" :style="{ '--dot': TONE_COLOR[state.tone] }" />
+            <div class="bar-flow">
+              <span class="bar-title">{{ current?.name ?? (hubMode.flowId === null ? "新流程" : "…") }}</span>
+              <span class="bar-sub">
+                {{ state.text }}<template v-if="state.hint"> · {{ state.hint }}</template>
+                <template v-if="draftText && current?.has_draft && !hubMode.flowDirty"> · 草稿 {{ draftText }}</template>
+              </span>
+            </div>
+          </div>
+          <template v-if="current?.published">
+            <span class="bar-sep" />
+            <div class="bar-block bar-dist">
+              <template v-if="distNow">
+                <template v-if="distNow.total">
+                  <span class="bar-label">已下发</span>
+                  <span class="bar-figure"><b class="num">{{ distNow.synced }}</b> / {{ distNow.total }} 台</span>
+                  <span class="progress" :class="{ bad: distWaitingOffline }"><i :style="barStyle" /></span>
+                  <span v-if="distWaitingOffline" class="bar-note">未同步的终端离线中</span>
+                  <button class="text-button" type="button" @click="distOpen = !distOpen">{{ distOpen ? "收起" : "明细" }}</button>
+                </template>
+                <span v-else class="bar-note">还没有登记终端</span>
+              </template>
+              <span v-else-if="dist.error.value" class="bar-note text-fail">{{ dist.error.value }}</span>
+            </div>
+          </template>
+          <div class="bar-actions">
+            <button v-if="current?.published && current.has_draft" class="btn btn-ghost btn-small" type="button" :disabled="busy || conflict.busy" @click="discard()">
+              <Icon name="trash" />放弃草稿
+            </button>
+            <button class="btn btn-primary btn-small" type="button" :disabled="!canPublish || busy || conflict.busy" :title="publishHint" @click="publish">
+              <Icon name="cloud-up" />{{ busy ? "处理中…" : "发布并下发" }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="distOpen && distNow?.devices.length" class="dist-devices">
+          <div v-for="device in distNow.devices" :key="device.station_code" class="dist-device">
+            <span class="dot" :style="{ '--dot': device.synced ? 'var(--pass)' : device.online ? 'var(--running)' : 'var(--warning)' }" />
+            <span class="mono dist-code">{{ device.station_code }}</span>
+            <span class="dist-name">{{ device.name || "—" }}</span>
+            <span class="badge" :class="deviceState(device).badge">{{ deviceState(device).text }}</span>
+            <span class="bar-note">{{ deviceState(device).note }}</span>
+          </div>
+        </div>
+
+        <ScriptsPage :key="hubConsole.scope" hide-library />
+      </div>
+
+      <ScriptImportModal :open="importOpen" @close="importOpen = false" @imported="onImported" @changed="onLibraryChanged" />
     </template>
 
     <AppModal :open="conflict.open" title="正式版本被更新过" eyebrow="CONFLICT" width="820px" @close="!conflict.busy && (conflict.open = false)">
@@ -574,4 +693,18 @@ td.muted { color: var(--text-4); }
   .bar-actions { width: 100%; margin-left: 0; }
   .bar-actions .btn-primary { flex: 1; }
 }
+
+/* 库视图 / 编辑器视图切换 */
+.library-view { display: flex; flex-direction: column; gap: 12px; }
+.lib-head-row {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid var(--border); border-radius: var(--radius-lg);
+  background: var(--panel-bg, var(--surface));
+}
+.lib-head-row .bar-actions { margin-left: auto; }
+.editor-view { display: flex; flex-direction: column; }
+.editor-nav-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.back-lib { font-size: 12.5px; }
+.editor-nav-note { color: var(--text-4); font-size: 11.5px; }
 </style>

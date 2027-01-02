@@ -558,7 +558,8 @@ def test_main_refuses_unwritable_data_dir_before_starting_server(tmp_path, monke
     blocked.write_text("x", encoding="utf-8")
     fake_server_run(monkeypatch, {}, fail="数据目录不可写时不应启动服务")
     port = str(free_port())
-    roles = ((["--hub"], "主数据服务端（Hub）", "启动主服务端.bat"), ([], "测试终端", "启动.bat"), (["--cloud"], "云端汇总服务（Cloud）", "启动云端服务.bat"))
+    # Hub / 云端已迁到 NAS 容器部署，发布包不再附带其启动脚本：没有随包脚本的角色（launcher=None）提示改成命令行方式
+    roles = ((["--hub"], "主数据服务端（Hub）", None), ([], "测试终端", "启动.bat"), (["--cloud"], "云端汇总服务（Cloud）", None))
     for arguments, label, launcher in roles:
         with pytest.raises(SystemExit) as excinfo:
             testsystem.main([*arguments, "--data-dir", str(blocked), "--port", port])
@@ -568,7 +569,11 @@ def test_main_refuses_unwritable_data_dir_before_starting_server(tmp_path, monke
         assert "--data-dir" in message and "新目录是空库" in message
         if os.name == "nt":
             assert "C:\\Program Files" in message and "C:\\Pilot\\" in message  # 只有 C 盘的电脑也照着做得到
-            assert f"右键「{launcher}」选「以管理员身份运行」" in message
+            if launcher:
+                assert f"右键「{launcher}」选「以管理员身份运行」" in message
+            else:
+                assert "以管理员身份打开命令提示符" in message
+                assert "启动主服务端.bat" not in message and "启动云端服务.bat" not in message
         assert testsystem_config._ACTIVE is None  # type: ignore[attr-defined]  # 提前退出也要撤掉登记的配置
 
 

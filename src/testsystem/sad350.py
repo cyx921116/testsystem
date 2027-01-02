@@ -27,6 +27,7 @@ from typing import Any
 
 from .carvera import crc16
 from .data_codec import DataCodecError, build_frame
+from .serial_ports import AUTO_VALUES, list_serial_ports
 
 
 class Sad350Error(RuntimeError):
@@ -272,12 +273,30 @@ class _RunOptions:
     raw_value: bool
 
 
+_DETECTED_PORT_CACHE: dict[tuple[int, int], str] = {}
+
+
+def _sad350_port_sort_key(item: dict[str, str]) -> tuple[int, str]:
+    text = f"{item.get('description', '')} {item.get('hwid', '')}".lower()
+    if any(k in text for k in ("makera", "carvera")):
+        rank = 2
+    elif any(k in text for k in ("usb", "rs485", "ch340", "ch341", "ftdi", "cp210", "pl2303", "serial")):
+        rank = 0
+    else:
+        rank = 1
+    return rank, str(item.get("device") or "")
+
+
 class Sad350Link:
     """SAD350 串口链路：打开串口、按帧收发、解析并执行全部中文操作。"""
 
     def __init__(self, config: dict[str, Any]):
         self.config = config or {}
-        self.port = str(self.config.get("serial_port") or self.config.get("port") or "COM3").strip()
+        raw_port = str(self.config.get("serial_port", self.config.get("port", "COM3")) or "").strip()
+        self.auto_port = raw_port.lower() in AUTO_VALUES
+        self.port = "" if self.auto_port else raw_port
+        self._detected_port: str | None = None
+        self._reprobe_next = False
         self.baudrate = _int_value(self.config.get("baudrate", 9600), "波特率", minimum=1)
         raw_id = self.config.get("unit_id", self.config.get("device_id", 1))
         self.device_id = _int_value(raw_id, "光栅尺设备 ID")
@@ -309,33 +328,90 @@ class Sad350Link:
         with self._lock:
             self._open_locked()
 
-    def _open_locked(self) -> None:
-        """内部打开串口实现（调用方须持有 self._lock）。"""
-        if self.is_open():
+    def _open_locked(self, force_probe: bool = False) -> None:
+        """内部打开串口实现（调用方须持有 self._lock）；auto 模式或配置口失效时扫描串口握手 SAD350。"""
+        if self.is_open() and not force_probe:
             return
-        if not self.port:
-            raise Sad350Error("光栅尺串口号未配置，请在通讯配置里填写串口")
+        if force_probe:
+            self._close_locked()
+        reprobe = self._reprobe_next
+        self._reprobe_next = False
         try:
             import serial
         except ImportError as exc:
             raise Sad350Error("缺少 pyserial，请执行 uv sync --extra hardware") from exc
+        open_kwargs = dict(
+            baudrate=self.baudrate, bytesize=8, parity="N", stopbits=1,
+            timeout=0, write_timeout=self.timeout_ms / 1000,
+        )
+        if self.auto_port or reprobe:
+            self._scan_sad350_locked(serial, open_kwargs)
+            return
+        if not self.port:
+            raise Sad350Error("光栅尺串口号未配置，请在通讯配置里填写串口或填 auto 自动识别")
         try:
-            self.serial = serial.Serial(
-                port=self.port,
-                baudrate=self.baudrate,
-                bytesize=8,
-                parity="N",
-                stopbits=1,
-                timeout=0,
-                write_timeout=self.timeout_ms / 1000,
-            )
-        except Exception as exc:
+            self.serial = serial.Serial(port=self.port, **open_kwargs)
+        except Exception as first_exc:
             self.serial = None
-            text = str(exc)
-            hint = "（串口可能被其他程序、手动控制或老化通道占用）" if (
-                "permission" in text.lower() or "access" in text.lower() or "拒绝" in text
-            ) else ""
-            raise Sad350Error(f"光栅尺串口 {self.port} 打开失败：{exc}{hint}") from exc
+            try:
+                self._scan_sad350_locked(serial, open_kwargs)
+            except Sad350Error as scan_exc:
+                text = str(first_exc)
+                hint = "（串口可能被其他程序、手动控制或老化通道占用）" if (
+                    "permission" in text.lower() or "access" in text.lower() or "拒绝" in text
+                ) else ""
+                raise Sad350Error(f"光栅尺串口 {self.port} 打开失败：{first_exc}{hint}；{scan_exc}") from first_exc
+
+    def _scan_sad350_locked(self, serial_module: Any, open_kwargs: dict[str, Any]) -> None:
+        """枚举本机串口发只读 0x41 握手，匹配设备 ID 与 CRC 的端口即锁定为当前光栅串口。"""
+        ports = list_serial_ports()
+        by_dev = {str(p.get("device") or "").strip(): p for p in ports if p.get("device")}
+        candidates: list[str] = []
+
+        def add(dev: str | None) -> None:
+            text = str(dev or "").strip()
+            if text and text in by_dev and all(d.upper() != text.upper() for d in candidates):
+                candidates.append(text)
+
+        add(self.port)
+        add(_DETECTED_PORT_CACHE.get((self.baudrate, self.device_id)))
+        for p in sorted(by_dev.values(), key=_sad350_port_sort_key):
+            add(str(p["device"]).strip())
+        if not candidates:
+            raise Sad350Error("自动识别光栅尺串口失败：本机未检测到任何可用串口（请检查光栅尺 USB-RS485 是否已插上）")
+
+        timeout_s = min(0.35, max(0.12, self.timeout_ms / 1000))
+        frame_gap_s = max(self.frame_gap_ms / 1000, 0.01)
+        frame = build_request(self.device_id, READ_BIG, INDEX_MAIN)
+        errors: list[str] = []
+        tried = candidates[:32]
+        for dev in tried:
+            handle = None
+            try:
+                handle = serial_module.Serial(port=dev, **open_kwargs)
+                self.serial = handle
+                self._flush_input()
+                time.sleep(frame_gap_s)
+                handle.write(frame)
+                handle.flush()
+                raw = self._read_frame(READ_BIG, timeout_s)
+                split_frame(raw, device_id=self.device_id, command=READ_BIG)
+                _DETECTED_PORT_CACHE[(self.baudrate, self.device_id)] = dev
+                self._detected_port = dev
+                self.port = dev
+                return
+            except Exception as exc:  # noqa: BLE001 - 非光栅口/占用/噪声统一跳过试下一个
+                errors.append(f"{dev}（{str(exc)[:50]}）")
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except Exception:
+                        pass
+                self.serial = None
+        raise Sad350Error(
+            f"自动识别光栅尺串口失败：候选 {len(tried)} 个串口均未收到设备 ID={self.device_id} 的合法 0x41 应答"
+            f"（已试 {'、'.join(tried[:8])}；{'；'.join(errors[:2])}）"
+        )
 
     def close(self) -> None:
         """关闭串口句柄；等待当前事务结束再关（可重入），重复关闭与关闭异常都忽略。"""
@@ -499,6 +575,9 @@ class Sad350Link:
                 else:
                     self._flush_input()
                 if attempt < opts.retries:
+                    if self.auto_port or self._detected_port is not None:
+                        self._close_locked()
+                        self._reprobe_next = True
                     time.sleep(min(0.2, max(opts.frame_gap_s, 0.02)))
         raise Sad350Error(f"光栅尺{label}失败（已重试 {opts.retries} 次）：{last_error}")
 

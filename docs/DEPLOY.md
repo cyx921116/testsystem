@@ -40,14 +40,13 @@ uv run --extra hardware --with pyinstaller python packaging/build.py
 
 ```
 Pilot\                                  ← 解压出来的目录（名字随意）
-  启动.bat  安装开机自启.bat  取消开机自启.bat  选择本机工站.bat      终端的启动脚本
-  启动主服务端.bat  启动主服务端常驻.bat  启动云端服务.bat  …          主服务端 / 云端的启动脚本
+  启动.bat  安装开机自启.bat  取消开机自启.bat  选择本机工站.bat      终端的启动脚本（发布包只带终端脚本）
   DEPLOY.md                             说明文档
   station-config\                       工站预置配置（testsystem-001.conf ~ 004.conf）
   testsystem\                           程序目录（在线更新时整个换掉）
     testsystem.exe                      程序
     _internal\  vendor\                 运行库与随包的烧录工具（不要动）
-    testsystem.conf.example  …          配置样例
+    testsystem.conf.example             配置样例（只有终端的）
   data\                                 数据目录（第一次启动自动创建）：数据库、固件仓、备份、日志
   testsystem.conf                       配置文件（从样例复制，或由「选择本机工站.bat」生成）
 ```
@@ -286,7 +285,7 @@ location / {
 
 要在多台测试终端之间共享流程、产品、工站，汇总测试数据并远程管理，在一台常开的电脑 / 服务器 / NAS 上启动主数据服务端（同一个程序，换一个启动参数）：
 
-- Windows：发布包根目录的 `启动主服务端.bat`，或命令行 `testsystem --hub`（默认 8100 端口、`hub-data/` 数据目录）；NAS / Linux / 云主机也可以用 Docker（源码包的 `packaging/docker/`）；
+- 主数据服务端已迁到 **NAS 上的 Docker 容器**里运行（源码包的 `packaging/docker/`，迁移步骤见 [HUB_MIGRATE_WIN_TO_NAS.md](HUB_MIGRATE_WIN_TO_NAS.md)）。发布包**只带终端的启动脚本**：不再附带 Hub / 云端的启动脚本、配置样例与说明文档，需要手动起 Hub 时用命令行 `testsystem --hub`（默认 8100 端口、`hub-data/` 数据目录）；
 - 浏览器打开 `http://<服务端 IP>:8100` 就是它的控制台：生产看板、各统计页、流程编排（发布后几秒内下发到全部终端）、产品与工站、固件仓库、维修登记、终端与账号管理；
 - 终端在「数据同步」页填接入码就能自己接入（服务端是「开放接入 + 自动发现」时什么都不用填；见 HUB 部署手册 2.4 节），再点一次「首次上传现有主数据」；
 - 终端仍保留本地 SQLite，断网可继续测试，恢复后自动补传；主数据的冲突按“服务端为准 + 本地另存副本”处理。

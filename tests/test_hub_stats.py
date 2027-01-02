@@ -711,3 +711,83 @@ def test_cloud_stats_merge_sites_and_filter_by_site(tmp_path):
         metrics = client.get("/api/hub/stats/aging/metrics", params={"site": "shenzhen", "station": "ST-A", "job": "aging_job_shenzhen"})
         assert metrics.status_code == 200 and metrics.json()["site"] == "shenzhen"
         assert client.get("/api/hub/stats/aging/metrics", params={"site": "nope", "station": "ST-A", "job": "x"}).status_code == 404
+
+
+# ---------- 整机时长统计 ----------
+
+
+def test_sn_duration_counts_fully_completed_runs(hub):
+    db, _app, client, _headers = hub
+    seed_flow(db, "flow_1", "A1S 功能测试")
+    seed_flow(db, "flow_2", "丝杆补偿")
+
+    a1 = ago(minutes=40)
+    a2 = ago(minutes=30)
+    a3 = ago(minutes=20)
+    a4 = ago(minutes=10)
+    # 4 次有效：SN1 两轮 60s / 90s；SN2 一轮 120s（含失败项但全部项都测了）；SN3 一轮 60s（含被屏蔽项）
+    seed_report(db, "RPT-D1", "SN-D1", finished_at=a1, flow="flow_1", duration_ms=60000,
+                items=[item("A", duration_ms=20000), item("B", sequence=2, duration_ms=20000)])
+    seed_report(db, "RPT-D2", "SN-D1", finished_at=a2, flow="flow_1", duration_ms=90000,
+                items=[item("A"), item("B", sequence=2)])
+    seed_report(db, "RPT-D3", "SN-D2", "FAIL", finished_at=a3, flow="flow_1", duration_ms=120000,
+                items=[item("A"), item("B", "FAIL", sequence=2, message="超差")])
+    seed_report(db, "RPT-D4", "SN-D3", finished_at=a4, flow="flow_2", duration_ms=60000,
+                items=[item("A"), item("屏蔽项", "PENDING", sequence=2, skipped=True, message="已屏蔽（流程设置）")])
+
+    # 不计入：有未执行项、人为终止（error 非空）、残留 PENDING 项、全部屏蔽、时长为 0、调试运行、回收站报告
+    seed_report(db, "RPT-D5", "SN-BAD1", "FAIL", finished_at=a4, duration_ms=30000,
+                items=[item("A", "FAIL", message="坏"), item("B", "FAIL", sequence=2, message="前序测试失败，本项未执行")])
+    seed_report(db, "RPT-D6", "SN-BAD2", "FAIL", finished_at=a4, duration_ms=30000, error="操作员终止了测试",
+                items=[item("A", "FAIL", message="操作员终止测试"), item("B", "FAIL", sequence=2, message="操作员终止测试")])
+    seed_report(db, "RPT-D7", "SN-BAD3", "FAIL", finished_at=a4, duration_ms=30000,
+                items=[item("A", "FAIL", message="x"), item("B", "PENDING", sequence=2)])
+    seed_report(db, "RPT-D8", "SN-BAD4", "FAIL", finished_at=a4, duration_ms=60000,
+                items=[item("A", "PENDING", skipped=True), item("B", "PENDING", sequence=2, skipped=True)])
+    seed_report(db, "RPT-D9", "SN-BAD5", finished_at=a4, duration_ms=0, items=[item("A")])
+    seed_report(db, "RPT-D10", "SN-BAD6", finished_at=a4, debug=True, duration_ms=50000, items=[item("A")])
+    seed_report(db, "RPT-D11", "SN-D1", finished_at=a4, deleted=True, duration_ms=999999, items=[item("A")])
+
+    data = get(client, "/api/hub/stats/sn-duration", range="24h")
+    s = data["summary"]
+    assert (s["runs"], s["sns"], s["flows"], s["pass"], s["pass_rate"]) == (4, 3, 2, 3, 75.0)
+    assert (s["avg_ms"], s["min_ms"], s["max_ms"], s["p50_ms"]) == (82500, 60000, 120000, 75000)
+    assert s["min_ms"] <= s["p50_ms"] <= s["p90_ms"] <= s["max_ms"]
+    assert sum(row["count"] for row in data["histogram"]) == 4
+
+    by_sn = {(row["sn"], row["flow_uid"]): row for row in data["sns"]}
+    assert set(by_sn) == {("SN-D1", "flow_1"), ("SN-D2", "flow_1"), ("SN-D3", "flow_2")}
+    r1 = by_sn[("SN-D1", "flow_1")]
+    assert (r1["runs"], r1["avg_ms"], r1["min_ms"], r1["max_ms"], r1["last_ms"]) == (2, 75000, 60000, 90000, 90000)
+    assert r1["last_report_no"] == "RPT-D2" and r1["last_finished_at"] == a2
+    assert by_sn[("SN-D2", "flow_1")]["pass_rate"] == 0.0 and by_sn[("SN-D2", "flow_1")]["pass"] == 0
+    assert {opt["flow_uid"]: opt["flow_name"] for opt in data["flow_options"]} == {
+        "flow_1": "A1S 功能测试", "flow_2": "丝杆补偿",
+    }
+
+    only_second = get(client, "/api/hub/stats/sn-duration", range="24h", flow_uid="flow_2")
+    assert only_second["summary"]["runs"] == 1 and only_second["summary"]["flows"] == 1
+    assert {opt["flow_uid"] for opt in only_second["flow_options"]} == {"flow_1", "flow_2"}
+
+    empty = get(client, "/api/hub/stats/sn-duration", range="24h", product="NOPE")
+    assert empty["summary"]["runs"] == 0 and empty["summary"]["avg_ms"] is None
+    assert empty["sns"] == [] and empty["histogram"] == []
+    assert client.get("/api/hub/stats/sn-duration", params={"range": "week"}).status_code == 422
+
+
+def test_sn_duration_cloud_merge_by_site(tmp_path):
+    with make_cloud(tmp_path) as (client, ctx):
+        assert add_site(client, "site_a", "甲厂") and add_site(client, "site_b", "乙厂")
+        db_a, db_b = ctx.data_for("site_a"), ctx.data_for("site_b")
+        seed_flow(db_a, "flow_1", "功能测试")
+        seed_flow(db_b, "flow_1", "功能测试")
+        for index in range(2):
+            seed_report(db_a, f"RPT-A{index}", f"SN-A{index}", duration_ms=60000, items=[item("A")])
+        seed_report(db_b, "RPT-B0", "SN-B0", duration_ms=120000, items=[item("A")])
+
+        body = get(client, "/api/hub/stats/sn-duration", range="24h")
+        assert body["summary"]["runs"] == 3 and body["summary"]["avg_ms"] == 80000
+        assert body["summary"]["sns"] == 3 and body["summary"]["flows"] == 1
+        one_site = get(client, "/api/hub/stats/sn-duration", range="24h", site="site_b")
+        assert one_site["summary"]["runs"] == 1 and one_site["summary"]["avg_ms"] == 120000
+        assert one_site["site"] == "site_b"

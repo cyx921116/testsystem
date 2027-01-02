@@ -537,6 +537,23 @@ def build_axis_step(axis: str, tolerance: float = 0.02, grating_comm: str = "sad
         },
     ]
 
+    cleanup_actions = [
+        _exec(
+            "write_excel",
+            {**common_xlsx, **blocks["main"]},
+            save_as=f"{ax}_xlsx_fb_main",
+        ),
+        _exec(
+            "write_excel",
+            {**common_xlsx, **blocks["comp"]},
+            save_as=f"{ax}_xlsx_fb_comp",
+        ),
+        {
+            "type": "print",
+            "label": f"{axis}轴Excel表格已生成",
+            "value": f"{axis} 轴已测数据已收尾写入 Excel（成功/失败/中止均保留已测数据）：{_t(f'{ax}_xlsx_fb_main.path')}",
+        },
+    ]
     return {
         "type": "test",
         "id": f"lead_comp_{ax}",
@@ -548,6 +565,7 @@ def build_axis_step(axis: str, tolerance: float = 0.02, grating_comm: str = "sad
         "on_fail": "continue",
         "charts": charts,
         "actions": actions,
+        "cleanup_actions": cleanup_actions,
     }
 
 

@@ -735,9 +735,22 @@ input::placeholder, textarea::placeholder { color: var(--text-4); }
   align-items: center;
   justify-content: flex-end;
   flex-wrap: wrap;
+  flex-shrink: 0;
   gap: 10px;
   padding: 12px 18px;
   border-top: 1px solid var(--border);
+}
+.modal-footer .btn {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 34px;
+  padding-top: 7px;
+  padding-bottom: 7px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+  line-height: 1.4;
 }
 .modal-footer .note { margin-right: auto; color: var(--text-3); font-size: 12.5px; }
 .modal-footer .left { margin-right: auto; display: flex; flex-wrap: wrap; gap: 8px; }

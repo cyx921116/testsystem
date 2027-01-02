@@ -33,6 +33,8 @@ interface TableImportResult {
 interface BundleEntry {
   definition: any;
   name: string;
+  /** 来源文件名：多文件上传时展示（单 bundle 文件可为空） */
+  fileName?: string;
   product_model: string;
   station_code: string;
   testCount: number;
@@ -90,24 +92,78 @@ watch(() => props.open, (open) => {
 function pickFile(accept: string) {
   if (!fileInput.value || busy.value) return;
   fileInput.value.accept = accept;
+  // JSON 支持一次选多个文件：逐个解析后并入批量冲突表（xlsx 保持单选，一次一个表格）
+  fileInput.value.multiple = accept === ".json";
   fileInput.value.click();
 }
 
 async function onFileChange(event: Event) {
   const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
+  const files = Array.from(input.files ?? []);
   input.value = ""; // 清掉已选项：同一个文件改完再选也能触发 change
-  if (!file) return;
+  if (!files.length) return;
   busy.value = true;
   try {
-    fileName.value = file.name;
-    if (/\.xlsx$/i.test(file.name)) await loadTable(file, "");
-    else await loadJson(file);
+    const xlsx = files.find((file) => /\.xlsx$/i.test(file.name));
+    const jsonFiles = files.filter((file) => !/\.xlsx$/i.test(file.name));
+    if (xlsx && !jsonFiles.length) {
+      if (files.length > 1) { toast("一次只能导入一个 Excel 表格；多个流程请用 JSON 文件", "error"); return; }
+      fileName.value = xlsx.name;
+      await loadTable(xlsx, "");
+      return;
+    }
+    if (jsonFiles.length === 1 && files.length === 1) {
+      fileName.value = jsonFiles[0].name;
+      await loadJson(jsonFiles[0]);
+      return;
+    }
+    await loadJsonBundleMulti(jsonFiles, !!xlsx);
   } catch (error) {
     toast((error as Error).message, "error");
   } finally {
     busy.value = false;
   }
+}
+
+/**
+ * 多个 .json 文件：逐个解析 + 编译校验后并入批量冲突表（「导出全部」的 bundle 文件同样逐条展开）。
+ * 解析/校验失败的文件以失败行出现在表里（不可导入、可删除文件重选），不阻塞其余文件。
+ */
+async function loadJsonBundleMulti(files: File[], withXlsx: boolean) {
+  const definitions: { definition: any; fileName: string }[] = [];
+  const failures: { fileName: string; message: string }[] = [];
+  for (const file of files) {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(await file.text());
+    } catch (error) {
+      failures.push({ fileName: file.name, message: `不是合法的 JSON：${(error as Error).message}` });
+      continue;
+    }
+    if (Array.isArray(parsed?.scripts)) {
+      for (const definition of parsed.scripts) definitions.push({ definition, fileName: file.name });
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.steps)) {
+      failures.push({ fileName: file.name, message: "文件里没有流程定义" });
+      continue;
+    }
+    try {
+      const checked = await api<{ valid: boolean; errors?: string[] }>("/api/scripts/validate", {
+        method: "POST", body: { definition: parsed },
+      });
+      if (!checked.valid) failures.push({ fileName: file.name, message: `校验未通过：${(checked.errors || []).join("；")}` });
+      else definitions.push({ definition: parsed, fileName: file.name });
+    } catch (error) {
+      failures.push({ fileName: file.name, message: (error as Error).message });
+    }
+  }
+  if (!definitions.length) {
+    throw new Error(failures.map((item) => `${item.fileName}：${item.message}`).join("\n"));
+  }
+  if (withXlsx) toast("Excel 文件已忽略：多文件批量导入只支持 JSON", "error");
+  fileName.value = `${files.length} 个文件`;
+  prepareBundle(definitions.map((item) => item.definition), definitions.map((item) => item.fileName), failures);
 }
 
 function startForm(meta: { name?: unknown; product_model?: unknown; station_code?: unknown; max_retests?: unknown }) {
@@ -254,14 +310,15 @@ function errorText(error: { row: number | null; column: string; message: string 
 
 // ---------- 导入 ----------
 
-function prepareBundle(definitions: unknown[]) {
-  entries.value = definitions
+function prepareBundle(definitions: unknown[], fileNames?: string[], failures?: { fileName: string; message: string }[]) {
+  const list: BundleEntry[] = definitions
     .filter((definition): definition is Record<string, any> => !!definition && typeof definition === "object")
-    .map((definition) => {
+    .map((definition, index): BundleEntry => {
       const match = findMatch(definition.product_model || "", definition.station_code || "", definition.name || "");
       return {
         definition,
         name: definition.name || "（未命名）",
+        fileName: fileNames?.[index],
         product_model: definition.product_model || "",
         station_code: definition.station_code || "",
         testCount: previewTestNodes(definition).length,
@@ -271,6 +328,22 @@ function prepareBundle(definitions: unknown[]) {
         result: "",
       };
     });
+  // 解析/校验失败的文件也进表：占一行说明原因，让用户看见而不是悄悄丢掉
+  for (const failure of failures ?? []) {
+    list.push({
+      definition: null,
+      name: failure.fileName,
+      fileName: failure.fileName,
+      product_model: "",
+      station_code: "",
+      testCount: 0,
+      match: null,
+      target: "skip",
+      status: "failed",
+      result: failure.message,
+    });
+  }
+  entries.value = list;
   mode.value = "bundle";
 }
 
@@ -344,6 +417,7 @@ async function importBundle() {
     const unrefreshedIds = await refreshFailedReviewedTargets(batch);
     for (const entry of entries.value) {
       if (entry.status === "done") continue;
+      if (!entry.definition) { entry.status = "failed"; entry.result = entry.result || "文件解析失败"; continue; }
       if (entry.target === "skip") {
         entry.status = "skipped";
         entry.result = "已跳过";
@@ -506,8 +580,11 @@ function requestClose() {
           <table class="data-table">
             <thead><tr><th>流程</th><th>型号 / 工站</th><th>测试项</th><th>导入为</th><th>结果</th></tr></thead>
             <tbody>
-              <tr v-for="(entry, index) in entries" :key="index">
-                <td>{{ entry.name }}</td>
+              <tr v-for="(entry, index) in entries" :key="index" :class="{ 'is-broken': !entry.definition }">
+                <td>
+                  {{ entry.name }}
+                  <small v-if="entry.fileName && entry.fileName !== entry.name" class="entry-file">{{ entry.fileName }}</small>
+                </td>
                 <td>{{ entry.product_model }} / {{ entry.station_code || "不限工站" }}</td>
                 <td class="num">{{ entry.testCount }}</td>
                 <td>
@@ -640,6 +717,8 @@ function requestClose() {
 .import-result.done { color: var(--pass); }
 .import-result.failed { color: var(--fail); }
 .import-result.skipped { color: var(--text-3); }
+.entry-file { display: block; color: var(--text-4); font-size: 10.5px; font-family: var(--font-mono); }
+tr.is-broken td { opacity: .75; }
 .footer-note { margin-right: auto; color: var(--text-3); font-size: 12.5px; }
 
 @media (max-width: 900px) {

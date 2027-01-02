@@ -58,7 +58,7 @@ export const navItems = [
   { path: "/mes", name: "mes", title: "MES 集成", subtitle: "配置报告报文与接口，维护产品/工站主数据", icon: "mes", glyph: "☁", feature: "mes", adminOnly: false, group: "system" },
   { path: "/sync", name: "sync", title: "数据同步", subtitle: "主数据汇聚与终端分发：连接主服务端，查看队列、冲突与失败", icon: "sync", glyph: "⟳", feature: "sync", adminOnly: false, group: "system" },
   { path: "/settings", name: "settings", title: "系统设置", subtitle: "工位策略、数据备份与操作日志", icon: "settings", glyph: "⚙", feature: "", adminOnly: true, group: "system" },
-  { path: "/update", name: "update", title: "系统更新", subtitle: "检查并安装主服务端发布的新版本，自动下载校验、一键安装重启", icon: "download", glyph: "↓", feature: "", adminOnly: true, group: "system" },
+  { path: "/update", name: "update", title: "软件更新", subtitle: "自助更新终端软件：运行中禁装，空闲时一键更新并重启", icon: "download", glyph: "↓", feature: "update", adminOnly: false, group: "system" },
   { path: "/users", name: "users", title: "账号权限", subtitle: "管理登录账号、角色与功能分配", icon: "users", glyph: "👤", feature: "", adminOnly: true, group: "system" },
 ] as const;
 

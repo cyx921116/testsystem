@@ -296,6 +296,7 @@ def _alarm_recovery_prefix(axis: str, tm_var: str, wp1_var: str) -> list[dict[st
 def _measure_body(
     axis: str, start_var: str, g0_var: str, data_var: str, err_var: str,
     positions: list[Any], grating_comm: str, alarm_guard: bool, round_label: str,
+    mpos_var: str, sp_var: str,
 ) -> list[dict[str, Any]]:
     tm_var = "tm_cur"
     wp1_var = "tm_wp1"
@@ -328,12 +329,14 @@ def _measure_body(
         {"type": "sleep", "duration_ms": STABLE_SLEEP_MS},
         *samples_block,
         CALC("sp_cur", f"round(max({lit4})-min({lit4}), 4)"),
-        {"type": "assert", "actual": T("sp_cur"), "operator": "between", "expected": [0, 0.05],
-         "message": f"{round_label}单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止"},
         CALC("gm_cur", _trimmed4_expr(sample_vars)),
         CALC("gp_cur", "round(abs(" + T("gm_cur") + " - " + T(g0_var) + "), 4)"),
         CALC("dev_cur", "round(abs(" + T("gp_cur") + " - " + T("pos") + "), 4)"),
         CALC("ev_cur", "round(" + T("pos") + " - " + T("gp_cur") + ", 4)"),
+        SET(data_var, T("gp_cur"), append=True),
+        SET(err_var, T("ev_cur"), append=True),
+        SET(mpos_var, T(f"mv_st.mpos.{mi}"), append=True),
+        SET(sp_var, T("sp_cur"), append=True),
         {
             "type": "print",
             "label": f"{axis}轴逐点走位记录",
@@ -342,10 +345,10 @@ def _measure_body(
                 f"到位MPos={T(f'mv_st.mpos.{mi}')} mm，光栅相对行程={T('gp_cur')} mm，误差=${{ev_cur}} mm"
             ),
         },
+        {"type": "assert", "actual": T("sp_cur"), "operator": "between", "expected": [0, 0.05],
+         "message": f"{round_label}单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止（该点已计入 Excel）"},
         {"type": "assert", "actual": T("dev_cur"), "operator": "between", "expected": [0, 5.0],
-         "message": f"{round_label}光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止"},
-        SET(data_var, T("gp_cur"), append=True),
-        SET(err_var, T("ev_cur"), append=True),
+         "message": f"{round_label}光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止（该点已计入 Excel）"},
     ]
     assert len(body) <= 50, f"{axis} 循环体动作数 {len(body)} 超 50"
     return body
@@ -370,19 +373,96 @@ def _test_step(step_id: str, name: str, actions: list[dict[str, Any]], charts: l
     }
 
 
+def _col_letter(col_1based: int) -> str:
+    out = ""
+    n = col_1based
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(ord("A") + rem) + out
+    return out
+
+
+def _excel_cleanup(
+    axis: str, sheet: str, title: str, positions: list[Any],
+    data_var: str, err_var: str, mpos_var: str, sp_var: str, g0_var: str,
+    save_as: str, color: str,
+    extra_row: list[Any] | None = None, summary_row: list[Any] | None = None,
+    extra_series_row: int | None = None,
+) -> list[dict[str, Any]]:
+    n = len(positions)
+    end_col = _col_letter(n + 1)
+    rows = [
+        [title],
+        ["目标行程(mm)"] + list(positions),
+        ["光栅相对行程gp(mm)", T(data_var)],
+        ["误差err=pos-gp(mm)", T(err_var)],
+        ["到位MPos(mm)", T(mpos_var)],
+        ["4次采样极差(mm)", T(sp_var)],
+        extra_row or ["本轮光栅清零基准g0(mm)", T(g0_var)],
+        summary_row or ["说明", "失败/中止时已测点全部保留；空白列表示尚未测到"],
+    ]
+    series = [{"title": f"{axis}误差(mm)", "range": f"B4:{end_col}4", "color": color}]
+    if extra_series_row is not None:
+        series.append({"title": f"{axis}第1轮误差", "range": f"B{extra_series_row}:{end_col}{extra_series_row}", "color": "#ef4444"})
+    params = {
+        "path": "光栅尺数据/${sn}.xlsx",
+        "sheet": sheet,
+        "start_row": 1,
+        "start_col": 1,
+        "clear_range": f"A1:{end_col}40",
+        "rows": rows,
+        "merges": [f"A1:{end_col}1"],
+        "title_row": 1,
+        "bold_rows": [1],
+        "widths": {"A": 24},
+        "number_format": "0.0000",
+        "line_charts": [
+            {
+                "title": f"${{sn}} · {title}误差曲线",
+                "y_title": "误差(mm)",
+                "x_title": "目标行程(mm)",
+                "categories": f"B2:{end_col}2",
+                "anchor": "B11",
+                "width": 30,
+                "height": 14,
+                "series": series,
+            },
+        ],
+    }
+    return [
+        EXEC("write_excel", params, save_as=save_as),
+        {
+            "type": "print",
+            "label": f"{axis}轴Excel表格已生成",
+            "value": f"{title}（成功/失败/中止均已落盘已测数据，工作表：{sheet}）。Excel：${{{save_as}.path}}",
+        },
+    ]
+
+
 def build_pre1_step(axis: str, alarm_guard: bool) -> dict[str, Any]:
     ax = axis.lower()
     positions = pre_measured_positions(axis)
     pos_list = f"pl_{ax}"
+    data1, err1 = f"b{ax}d1", f"b{ax}e1"
+    mpos1, sp1 = "b1_mpos", "b1_sp"
     actions: list[dict[str, Any]] = [SET(pos_list, positions), SET(f"{ax}_direction", -1)]
     prep = _round_prep_actions(axis, "b1", "补偿前第1轮", pos_list, "sad350")
+    array_init = [SET(v, []) for v in (data1, err1, mpos1, sp1)]
     loop = {
         "type": "foreach", "items": T(pos_list), "variable": "pos", "index_var": "p_idx",
-        "actions": _measure_body(axis, "b1_start_pos", "b1_g0", f"b{ax}d1", f"b{ax}e1", positions, "sad350", alarm_guard, "补偿前第1轮"),
+        "actions": _measure_body(axis, "b1_start_pos", "b1_g0", data1, err1, positions, "sad350", alarm_guard, "补偿前第1轮", mpos1, sp1),
     }
     counter_init = [SET("alarm_total", 0), SET("hard_rec_total", 0)] if alarm_guard else []
     preload = _preload_moves(axis, "b1_start_pos")
-    return _test_step(f"lead_comp_{ax}_pre1", f"{axis} 轴丝杆补偿-校准前第1轮测试", actions + prep + counter_init + preload + [loop])
+    step = _test_step(
+        f"lead_comp_{ax}_pre1", f"{axis} 轴丝杆补偿-校准前第1轮测试",
+        actions + prep + array_init + counter_init + preload + [loop],
+    )
+    step["cleanup_actions"] = _excel_cleanup(
+        axis, f"{axis}校准前第1轮", f"{axis}轴补偿前第1轮实测数据", positions,
+        data1, err1, mpos1, sp1, "b1_g0", f"xlsx_b1_{ax}", "#ef4444",
+    )
+    return step
 
 
 def build_pre2_step(axis: str, alarm_guard: bool, tolerance: float = 0.02) -> dict[str, Any]:
@@ -394,11 +474,14 @@ def build_pre2_step(axis: str, alarm_guard: bool, tolerance: float = 0.02) -> di
     fit_idx = list(range(len(positions)))
     m_fit = len(fit_idx)
     sl_v, ppm_new_v = f"{ax}_sl", f"{ax}_ppm_new"
+    data2, err2 = f"b{ax}d2", f"b{ax}e2"
+    mpos2, sp2 = "b2_mpos", "b2_sp"
     init = [SET(pos_list, positions), SET(f"{ax}_direction", -1)]
     prep = _round_prep_actions(axis, "b2", "补偿前第2轮", pos_list, "sad350")
+    array_init = [SET(v, []) for v in (data2, err2, mpos2, sp2)]
     loop = {
         "type": "foreach", "items": T(pos_list), "variable": "pos", "index_var": "p_idx",
-        "actions": _measure_body(axis, "b2_start_pos", "b2_g0", f"b{ax}d2", f"b{ax}e2", positions, "sad350", alarm_guard, "补偿前第2轮"),
+        "actions": _measure_body(axis, "b2_start_pos", "b2_g0", data2, err2, positions, "sad350", alarm_guard, "补偿前第2轮", mpos2, sp2),
     }
     # 两轮行程均值 y_k = (d1_k + d2_k)/2，过原点 s0 = Σ(x_k*y_k)/Σ(x_k²) = Σ x_k*(d1_k+d2_k) / (2*Σ x_k²)。
     # 分子按 ≤380 字符拆段求和，避免超过单条 calc 的 500 字符上限。
@@ -465,8 +548,16 @@ def build_pre2_step(axis: str, alarm_guard: bool, tolerance: float = 0.02) -> di
             ],
         },
     ]
-    return _test_step(f"lead_comp_{ax}_pre2", f"{axis} 轴丝杆补偿-校准前第2轮测试与脉冲写入",
-                      init + prep + _preload_moves(axis, "b2_start_pos") + [loop] + tail, charts=charts)
+    step = _test_step(f"lead_comp_{ax}_pre2", f"{axis} 轴丝杆补偿-校准前第2轮测试与脉冲写入",
+                      init + prep + array_init + _preload_moves(axis, "b2_start_pos") + [loop] + tail, charts=charts)
+    step["cleanup_actions"] = _excel_cleanup(
+        axis, f"{axis}校准前第2轮", f"{axis}轴补偿前第2轮实测与脉冲记录", positions,
+        data2, err2, mpos2, sp2, "b2_g0", f"xlsx_b2_{ax}", "#d946ef",
+        extra_row=["补偿前第1轮误差(mm)", T(f"b{ax}e1")],
+        summary_row=["第2轮光栅清零基准g0(mm)", T("b2_g0")],
+        extra_series_row=7,
+    )
+    return step
 
 
 def _excel_scalar_cells(var: str, n: int) -> list[str]:
@@ -482,31 +573,19 @@ def build_verify_step(axis: str, tolerance: float = 0.02, alarm_guard: bool = Fa
     data_v, err_v = f"vd_{ax}", f"ve_{ax}"
     vpfx = f"v{ax}"
 
+    mpos_v, sp_v = "v_mpos", "v_sp"
     init = [SET(pos_list, v_pos), SET(f"{ax}_direction", -1)]
     prep = _round_prep_actions(axis, "v", "校准后校验", pos_list, "sad350")
+    array_init = [SET(v, []) for v in (data_v, err_v, mpos_v, sp_v)]
     loop = {
         "type": "foreach", "items": T(pos_list), "variable": "pos", "index_var": "p_idx",
-        "actions": _measure_body(axis, "v_start_pos", "v_g0", data_v, err_v, v_pos, "sad350", alarm_guard, "校准后校验"),
+        "actions": _measure_body(axis, "v_start_pos", "v_g0", data_v, err_v, v_pos, "sad350", alarm_guard, "校准后校验", mpos_v, sp_v),
     }
     n = len(v_labels)
-    rows = [
-        [f"${{sn}} · {axis}轴丝杆校准后 ISO 等间距单次校验（正向趋近+反向趋近）"],
-        ["项目"] + list(v_labels),
-        ["光栅相对行程 gp"] + _excel_scalar_cells(data_v, n),
-        ["误差 err=pos-gp"] + _excel_scalar_cells(err_v, n),
-        ["每点回差 bl"] + _excel_scalar_cells(f"{vpfx}_bl", n),
-        ["最大误差(mm)", T(f"{vpfx}_me"), "公差(mm)", tolerance, "最大回差(mm)", T(f"{vpfx}_mb")],
-    ]
-    excel_block: dict[str, Any] = {
-        "sheet": f"{axis}ISO校验数据", "title_row": 1, "rows": rows, "merges": [],
-        "bold_rows": [0, 1], "blue_cols": [], "widths": {"A": 22}, "number_format": "0.0000",
-    }
-    common_xlsx: dict[str, Any] = {"path": f"光栅尺数据/${{sn}}_{axis}轴丝杆.xlsx", "start_row": 1, "start_col": 1}
 
     tail = [
         *_backlash_calc_actions(err_v, refs, vpfx),
         *_ppm_read_actions("a", ppm_key, T(f"{ax}_ppm_new")),
-        EXEC("write_excel", {**common_xlsx, **excel_block}, save_as=f"{ax}_xlsx_verify"),
         {
             "type": "print",
             "label": "校准后单次 ISO 校验结果",
@@ -514,7 +593,7 @@ def build_verify_step(axis: str, tolerance: float = 0.02, alarm_guard: bool = Fa
                 f"{axis} 轴校准后单次校验（ISO 全行程等间距步距 {ISO_VERIFY_STEP[axis]}mm、正反向共 {n} 点，测量前已清零实测基准）："
                 f"本轮起点 MPos={T('v_start_pos')} mm、基准 g0={T('v_g0')} mm，{ppm_key} 当前={T('a_ppm')} steps/mm；"
                 f"最大误差={T(f'{vpfx}_me')} mm（判据 ≤{tolerance:g}），最大回差={T(f'{vpfx}_mb')} mm。"
-                f"Excel：{T(f'{ax}_xlsx_verify.path')}"
+                f"Excel 收尾自动写入：光栅尺数据/{T('sn')}.xlsx"
             ),
         },
         {"type": "assert", "actual": T(f"{vpfx}_me"), "operator": "lte", "expected": tolerance,
@@ -541,8 +620,67 @@ def build_verify_step(axis: str, tolerance: float = 0.02, alarm_guard: bool = Fa
             "series": [{"name": "光栅相对行程 gp", "values": T(data_v), "color": "#3b82f6"}],
         },
     ]
-    return _test_step(f"lead_comp_{ax}_verify", f"{axis} 轴丝杆补偿-校准后 ISO 单次校验",
-                      init + prep + [loop] + tail, charts=charts)
+    step = _test_step(f"lead_comp_{ax}_verify", f"{axis} 轴丝杆补偿-校准后 ISO 单次校验",
+                      init + prep + array_init + [loop] + tail, charts=charts)
+    step["cleanup_actions"] = _excel_cleanup(
+        axis, f"{axis}校准后ISO校验", f"{axis}轴校准后ISO校验实测数据", v_pos,
+        data_v, err_v, mpos_v, sp_v, "v_g0", f"xlsx_v_{ax}", "#22c55e",
+        extra_row=["每点回差bl(mm)", T(f"{vpfx}_bl")],
+        summary_row=["最大误差(mm)", T(f"{vpfx}_me"), "公差(mm)", tolerance, "最大回差(mm)", T(f"{vpfx}_mb")],
+    )
+    return step
+
+
+def build_atc_off_step(axis: str) -> dict[str, Any]:
+    ax = axis.lower()
+    actions = [
+        EXEC("config_set", {"key": "atc.operating_mode", "value": 0, "timeout_ms": 15000}, save_as=f"{ax}_atc_off_set"),
+        EXEC("reset", {"timeout_ms": 15000}),
+        {"type": "sleep", "duration_ms": 4500},
+        EXEC("wait_for", {"source": "status", "path": "state", "operator": "equals", "expected": "Idle",
+                          "timeout_ms": 120000, "poll_ms": 200}, save_as=f"{ax}_atc_off_idle"),
+        EXEC("home", {"timeout_ms": 120000}),
+        EXEC("wait_motion", {"timeout_ms": 120000, "settle_ms": 500, "poll_ms": 100}),
+        {
+            "type": "print",
+            "label": "ATC运行模式已关闭并重启回零",
+            "value": f"已执行 config-set sd atc.operating_mode 0 并重启回零（下发结果 {T(f'{ax}_atc_off_set')}），开始 {axis} 轴丝杆补偿",
+        },
+    ]
+    return _test_step(f"lead_comp_{ax}_atc_off", f"{axis} 轴补偿前关闭 ATC 模式并重启", actions)
+
+
+def build_atc_restore_step(axis: str) -> dict[str, Any]:
+    ax = axis.lower()
+    raw_var, val_var = f"{ax}_atc_mode_raw", f"{ax}_atc_mode_val"
+    actions = [
+        EXEC("config_set", {"key": "atc.operating_mode", "value": 1, "timeout_ms": 15000}, save_as=f"{ax}_atc_on_set"),
+        EXEC("raw", {"command": "config-get sd atc.operating_mode", "timeout_ms": 10000}, save_as=raw_var),
+        {
+            "type": "extract",
+            "source": T(raw_var),
+            "pattern": r"atc\.operating_mode\s+is set to\s+(-?\d+)",
+            "variable": val_var,
+            "value_type": "number",
+        },
+        {"type": "assert", "actual": T(raw_var), "operator": "contains", "expected": "sd: atc.operating_mode is set to 1",
+         "message": f"config-get 回显应包含 sd: atc.operating_mode is set to 1（实际回显 {raw_var}）"},
+        {"type": "assert", "actual": T(val_var), "operator": "equals", "expected": 1,
+         "message": "ATC 运行模式恢复后回读值必须为 1"},
+        {
+            "type": "confirm",
+            "message": (
+                f"{axis} 轴丝杆补偿与校准后校验已完成，ATC 运行模式已恢复为 1（sd: atc.operating_mode is set to 1）。\n"
+                "请确认现场无干涉后点击【确认】，并将机器拉走离开工位。"
+            ),
+        },
+        {
+            "type": "print",
+            "label": "ATC运行模式恢复与拉走确认",
+            "value": f"config-get sd atc.operating_mode 回显：{T(raw_var)}（已核对为 1，员工已确认拉走机器）",
+        },
+    ]
+    return _test_step(f"lead_comp_{ax}_atc_restore", f"{axis} 轴补偿后恢复 ATC 模式并确认拉走", actions)
 
 
 def build_flow(
@@ -551,8 +689,14 @@ def build_flow(
 ) -> dict[str, Any]:
     if axis not in ("X", "Y", "Z"):
         raise ValueError(axis)
-    steps = [build_pre1_step(axis, alarm_guard), build_pre2_step(axis, alarm_guard, tolerance=tolerance),
-             build_verify_step(axis, tolerance=tolerance, alarm_guard=alarm_guard)]
+    pre1 = build_pre1_step(axis, alarm_guard)
+    pre2 = build_pre2_step(axis, alarm_guard, tolerance=tolerance)
+    verify = build_verify_step(axis, tolerance=tolerance, alarm_guard=alarm_guard)
+    if axis == "Y":
+        verify["cleanup_actions"].append(EXEC("config_set", {"key": "atc.operating_mode", "value": 1, "timeout_ms": 10000}))
+        steps = [build_atc_off_step(axis), pre1, pre2, verify, build_atc_restore_step(axis)]
+    else:
+        steps = [pre1, pre2, verify]
     flow = {
         "schema_version": 2, "name": script_name_for(axis, alarm_guard),
         "product_model": product_model, "station_code": station_code,
@@ -573,7 +717,15 @@ def _self_check(flow: dict[str, Any], axis: str) -> None:
     from testsystem.utils import calc_expression_error, render_template
 
     ax = axis.lower()
-    pre1, pre2, verify = flow["steps"]
+    by_id = {s["id"]: s for s in flow["steps"]}
+    pre1 = by_id[f"lead_comp_{ax}_pre1"]
+    pre2 = by_id[f"lead_comp_{ax}_pre2"]
+    verify = by_id[f"lead_comp_{ax}_verify"]
+    all_steps = flow["steps"]
+    if axis == "Y":
+        assert [s["id"] for s in all_steps] == [
+            "lead_comp_y_atc_off", "lead_comp_y_pre1", "lead_comp_y_pre2", "lead_comp_y_verify", "lead_comp_y_atc_restore",
+        ]
     plen = len(pre_measured_positions(axis))
     vlen = len(verify_table(axis)[0])
     m_fit = len(base._fit_indices(pre_measured_positions(axis)))
@@ -604,7 +756,7 @@ def _self_check(flow: dict[str, Any], axis: str) -> None:
     sample_ctx["b2_tm_min"], sample_ctx["b2_tm_max"] = -280.0, -20.0
     sample_ctx["v_tm_min"], sample_ctx["v_tm_max"] = -280.0, -20.0
 
-    for st in (pre1, pre2, verify):
+    for st in all_steps:
         assert len(st["actions"]) <= 50
         for a in st["actions"]:
             if a["type"] == "foreach":

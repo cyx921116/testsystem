@@ -539,7 +539,7 @@ onBeforeUnmount(() => {
             <div class="field">
               <label for="hub-station">工站编号</label>
               <input id="hub-station" v-model="form.station_code" placeholder="留空使用系统设置里的工位编号" :disabled="!isAdmin || managedKeys.has('station_code')" />
-              <small>每台终端要不一样；重复了主服务端不让接入，会在这里提示</small>
+              <small>同一工站允许多台终端共用（主服务端不做唯一校验）；接入身份建议在主服务端「终端管理 → 指派」里统一维护，改动会随心跳自动同步到这里</small>
             </div>
             <div class="field">
               <label for="hub-interval">同步间隔（秒）</label>

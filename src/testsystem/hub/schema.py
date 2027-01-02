@@ -67,7 +67,9 @@ CREATE TABLE IF NOT EXISTS devices (
     app_version TEXT NOT NULL DEFAULT '',
     last_seen_at TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    -- 脚本下发范围：all=全量（默认）/ station=仅落地绑定本工站的流程（P4b 双模式）
+    flow_scope TEXT NOT NULL DEFAULT 'all'
 );
 
 CREATE INDEX IF NOT EXISTS idx_hub_devices_site ON devices(site_code, station_code);

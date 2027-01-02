@@ -17,7 +17,7 @@ import threading
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from .serial_ports import resolve_carvera_port
+from .serial_ports import AUTO_VALUES, resolve_carvera_port
 
 #: 通讯项配置里指向同一类资源的键
 RESOURCE_LABELS: dict[str, str] = {
@@ -79,7 +79,10 @@ def resource_key(protocol: str, config: dict[str, Any]) -> str | None:
         return None
     if protocol == "modbus":
         if str(config.get("mode", "tcp")).lower() in {"rtu", "sad350"}:
-            return _serial_key(config.get("serial_port"))
+            port = config.get("serial_port")
+            if str(config.get("mode", "tcp")).lower() == "sad350" and str(port or "").strip().lower() in AUTO_VALUES:
+                return "serial:sad350-auto"
+            return _serial_key(port)
         return None if config.get("allow_shared") else _tcp_key(config.get("host"), config.get("port"))
     if protocol == "can":
         interface = str(config.get("interface") or "").strip().lower()

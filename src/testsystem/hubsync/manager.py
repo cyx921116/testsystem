@@ -22,14 +22,20 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ..config import data_dir
 from ..utils import json_dumps, new_id, utc_now, log_exception
 from . import discovery, firmware as firmware_sync
-from . import firmware_push, hub_settings, ingest, master, outbox, status
+from . import firmware_push, hub_settings, ingest, machine_files, master, outbox, status
 from . import sn_guard as sn_guard_sync
 from .client import HubClient, HubError, HubResponseError, HubUnreachable
+
+import logging
+
+logger = logging.getLogger(__name__)
 
 #: 握手缓存时间：Hub 用 last_seen_at 判断在线，60 秒刷新一次足够
 HANDSHAKE_TTL_S = 60.0
@@ -165,6 +171,59 @@ class SyncManager:
         executor 收尾处的入队判断负责——两条都断，调试期间的数据才真正出不去。
         """
         return bool(self.db.setting("debug_mode", False))
+
+    def _apply_heartbeat_identity(self, reply: dict) -> None:
+        """Hub 指派的本机身份（绑定工站 / 下发范围）与本地不一致时，按指派更新本地。
+
+        工位默认值（settings.station_id）只在操作员没在本机显式设置过（source != local）时跟随指派；
+        显式设置过的视为本机覆盖。接入配置里的工站编号同步更新（下次握手即一致，不再 409）。
+        """
+        identity = reply.get("identity")
+        if not isinstance(identity, dict):
+            return
+        assigned_station = str(identity.get("station_code") or "")
+        flow_scope = str(identity.get("flow_scope") or "all")
+        if not assigned_station:
+            return
+        changed: list[str] = []
+        try:
+            config = hub_settings.load_config(self.db)
+            if str(config.get("station_code") or "") != assigned_station:
+                config["station_code"] = assigned_station
+                hub_settings.save_config(self.db, config)
+                changed.append(f"接入工站 {assigned_station}")
+        except Exception:  # noqa: BLE001 - 配置文件托管（managed keys）时改不动：跳过，握手仍以 Hub 为准
+            logger.info("接入配置由配置文件托管，跳过更新接入工站编号")
+        if str(self.db.setting("station_id_source") or "") != "local" and str(self.db.setting("station_id") or "") != assigned_station:
+            self.db.save_setting("station_id", assigned_station)
+            self.db.save_setting("station_id_source", "hub")
+            changed.append(f"默认工站 {assigned_station}")
+        if flow_scope != str(self.db.setting("device_flow_scope") or "all"):
+            self.db.save_setting("device_flow_scope", flow_scope)
+            self.db.save_setting("device_flow_scope_source", "hub")
+            changed.append("脚本下发范围=" + ("仅本工站" if flow_scope == "station" else "全部流程"))
+        if changed:
+            logger.info("已按主服务端指派更新本机：%s", "、".join(changed))
+
+    def _apply_policy_template(self, reply: dict) -> None:
+        """全局策略模板：revision 比本地新时把模板值写入设置（来源=hub，不再覆盖本机显式值）。"""
+        revision = int(reply.get("policy_revision") or 0)
+        template = reply.get("policy_template")
+        if not isinstance(template, dict) or not template:
+            return
+        if revision <= int(self.db.setting("hub_policy_revision") or 0):
+            return
+        applied: list[str] = []
+        for key, value in template.items():
+            source = str(self.db.setting(f"policy_source_{key}") or "")
+            if source == "local":
+                continue
+            self.db.save_setting(key, value)
+            self.db.save_setting(f"policy_source_{key}", "hub")
+            applied.append(key)
+        self.db.save_setting("hub_policy_revision", revision)
+        if applied:
+            logger.info("已同步主服务端策略模板：%s（本机覆盖的项不受影响）", "、".join(applied))
 
     def _prepare(self, *, force_handshake: bool = False) -> HubClient | None:
         """读取配置并（按需）握手；返回可用客户端，没启用或没填地址时返回 None。
@@ -333,6 +392,12 @@ class SyncManager:
             if count == 0:
                 break
         self.sync_firmware(client)
+        if hasattr(client, "get_machine_files_manifest"):
+            try:
+                machine_files.apply_snapshot(self.db, client, Path(data_dir()) / "machine_files")
+            except (HubError, OSError, ValueError) as exc:
+                # 机器文件不是流程等待链的一环：失败只记日志，下一轮同步再试
+                logger.info("机器文件库同步暂缓：%.120s", exc)
         # 正常返回（哪怕没有变更）也说明连接是通的：之前“连不上”的提示不再成立。
         # 只在拉到东西时才清的话，主服务端恢复后空闲的终端会一直挂着旧错误
         self._clear_error()
@@ -480,6 +545,9 @@ class SyncManager:
                     latest = int(reply.get("latest_revision") or 0)
                     if latest > int(payload["master_cursor"]):
                         self.wake()
+                    # Hub 指派身份与全局策略模板随心跳捎带：不一致时按指派更新本地（P3/P4b）
+                    self._apply_heartbeat_identity(reply)
+                    self._apply_policy_template(reply)
             except HubUnreachable as exc:
                 self._mark_error(str(exc), "unreachable")
                 self._sleep(RETRY_S)

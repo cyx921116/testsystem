@@ -344,6 +344,87 @@ class HubClient:
         finally:
             shutil.rmtree(folder, ignore_errors=True)
 
+    def push_flow_draft(self, flow_uid: str, definition: dict[str, Any], base_revision: int, saved_by: str) -> dict[str, Any]:
+        """把调试副本提交为 Hub 草稿：写 flow_drafts（不进 changes 流，不影响生产版本与全厂下发）。"""
+        return self.request(
+            "POST",
+            f"/api/v1/flows/{quote(flow_uid, safe='')}/draft",
+            {"definition": definition, "base_revision": int(base_revision), "saved_by": saved_by},
+        )
+
+    def discard_flow_draft(self, flow_uid: str) -> dict[str, Any]:
+        """撤回已提交的调试草稿（放弃已提交副本时调用）。"""
+        return self.request("DELETE", f"/api/v1/flows/{quote(flow_uid, safe='')}/draft")
+
+    @staticmethod
+    def _checked_rel_path(raw: str) -> str:
+        """把机器文件相对路径清洗成 ``a/b.txt`` 形式：拒绝精确的当前/上级段、盘符与反斜杠（点开头文件名如 .md5 允许）。"""
+        parts = [part for part in str(raw or "").replace("\\", "/").split("/") if part]
+        if not parts or any(part in {".", ".."} for part in parts) or any(":" in part for part in parts):
+            raise ValueError(f"机器文件路径不合法：{raw}")
+        return "/".join(parts)
+
+    def get_machine_files_manifest(self) -> dict[str, Any]:
+        """拉取清单（设备 token 认证）：终端按 sha256 比对只拉缺失或不一致的文件。"""
+        return self.request("GET", "/api/v1/machine-files/manifest")
+
+    @contextmanager
+    def download_machine_file(self, model: str, path: str, sha256: str, size: int) -> Iterator[Path]:
+        """下载库内一个文件到临时目录，校验通过交出路径，用完自动清理（同固件下载的边收边算哈希）。"""
+        expected_sha = str(sha256 or "").strip().lower()
+        expected_size = max(0, int(size or 0))
+        safe_model = self._checked_rel_path(model)
+        safe_path = self._checked_rel_path(path)
+        folder = Path(tempfile.mkdtemp(prefix="testsystem-machine-file-"))
+        try:
+            # 临时目录扁平名：斜杠替换成下划线；resolve + 父目录校验确保落在临时目录内
+            flat = str(safe_path).replace("/", "_").replace("\\", "_")
+            target = (folder / flat).resolve()
+            if folder.resolve() not in target.parents:
+                raise FirmwareChecksumError("机器文件临时路径越界")
+            suffix = f"?{urlencode({'model': safe_model, 'path': safe_path})}"
+            url = urljoin(f"{self.base_url}/", f"/api/v1/machine-files/file{suffix}")
+            request = urllib.request.Request(
+                url,
+                headers={
+                    "Accept": "application/octet-stream",
+                    "User-Agent": f"testsystem/{APP_VERSION}",
+                    **({"Authorization": f"Bearer {self.token}"} if self.token else {}),
+                },
+                method="GET",
+            )
+            digest = hashlib.sha256()
+            received = 0
+            with self._open(request, max(self.timeout, _DOWNLOAD_TIMEOUT_S)) as response:
+                if not expected_sha:
+                    expected_sha = str(response.headers.get("X-Machine-File-Sha256") or "").strip().lower()
+                if expected_size <= 0:
+                    try:
+                        expected_size = max(0, int(response.headers.get("X-Machine-File-Size") or 0))
+                    except (TypeError, ValueError):
+                        expected_size = 0
+                if not expected_sha or expected_size <= 0:
+                    raise FirmwareChecksumError(f"机器文件 {safe_model}/{safe_path} 服务端响应缺少 sha256 / size 清单头")
+                with target.open("wb") as handle:
+                    while True:
+                        chunk = response.read(_DOWNLOAD_CHUNK)
+                        if not chunk:
+                            break
+                        received += len(chunk)
+                        if received > expected_size:
+                            raise FirmwareChecksumError(f"机器文件 {safe_model}/{safe_path} 收到的内容比清单登记的大")
+                        digest.update(chunk)
+                        handle.write(chunk)
+            actual = digest.hexdigest()
+            if received != expected_size or actual != expected_sha:
+                raise FirmwareChecksumError(
+                    f"机器文件 {safe_model}/{safe_path} 校验不一致：清单登记 {expected_size} 字节 / {expected_sha[:12]}…，"
+                    f"实际收到 {received} 字节 / {actual[:12]}…"
+                )
+            yield target
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
     def latest_update(self, platform: str) -> dict[str, Any] | None:
         """询问 Hub 当前发布给指定平台的更新包；没有发布过返回 None。
 

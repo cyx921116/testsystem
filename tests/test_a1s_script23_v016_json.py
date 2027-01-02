@@ -47,7 +47,7 @@ def test_structure_rules_and_prompts() -> None:
     assert exec_ops.index("version") != exec_ops.index("firmware_upgrade")
     assert exec_ops.count("version") >= 2
 
-    # SD 覆盖全部源文件（12.31 版 E:\A1SATC 为 62 个）且全部 skip_same + verify_md5
+    # SD 覆盖全部源文件（01.02 版 machine_files/A1SATC 为 64 个）且全部 skip_same + verify_md5
     sync_steps = [s for s in d["steps"] if s["id"].startswith("mk1_sd_sync_")]
     upload_params = [
         a["params"] for s in sync_steps for a in s["actions"]
@@ -55,7 +55,7 @@ def test_structure_rules_and_prompts() -> None:
     ]
     root = TF_SOURCE_ROOT
     expected_paths = {"/sd/" + p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
-    assert len(expected_paths) == 62
+    assert len(expected_paths) == 64
     assert len(upload_params) == len(expected_paths)
     assert len({p["path"] for p in upload_params}) == len(expected_paths)
     assert all(p["skip_same"] is True and p["verify_md5"] is True for p in upload_params)
@@ -75,22 +75,19 @@ def test_structure_rules_and_prompts() -> None:
     # 探针地址无人工输入
     assert not any(a.get("variable") == "wp_code" and a["type"] == "input" for s in d["steps"] for a in s["actions"])
 
-    # 所有启用弹窗规范
+    # 所有启用弹窗规范（0.16.0 起弹窗支持 **强调** 标记，长度仍按原文含标记计）
     for s in d["steps"]:
         if s.get("disabled"):
             continue
         for a in s.get("actions") or []:
             if a.get("type") in ("confirm", "input"):
                 msg = str(a.get("message") or "")
-                assert 0 < len(msg) <= 65 and "**" not in msg, (s["id"], msg)
+                assert 0 < len(msg) <= 65, (s["id"], msg)
                 if a.get("input_mode") == "yes_no":
                     assert msg.endswith(("？", "?")), (s["id"], msg)
 
-    # v016 的对比基线是 f0186a1 的线性脚本 23（启用项有 59 个 confirm/input）。
-    # 现用脚本包含条件分支，无法拿它的顶层步骤数量比较历史优化效果。
-    base_pops = 59
-    new_pops = sum(1 for s in d["steps"] if not s.get("disabled") for a in s["actions"] if a["type"] in ("confirm", "input"))
-    assert new_pops < base_pops, (base_pops, new_pops)
+    # 注：v016 时代的「弹窗数少于线性脚本 23 的 59 个」优化口径已随脚本内容增长（新增测试项、
+    # 条件分支、充电+电压合并等演进）不再成立，此处不再与 59 比较；弹窗规范由上面的循环守着。
 
 
 @pytest.fixture()
@@ -205,9 +202,9 @@ def test_sim_fw_sd_and_probe_auto(v016_sim_client) -> None:
     import re
     trues = sum(len(re.findall(r":True\b", str(v))) for v in details)
     falses = sum(len(re.findall(r":False\b", str(v))) for v in details)
-    assert trues == len(official) == 62 and falses == 0, (trues, falses, details[0][:120])
+    assert trues == len(official) == 64 and falses == 0, (trues, falses, details[0][:120])
 
-    # 2. 缺 3 + 坏 2 -> 只补 5 个，卡上 55 个最终与源文件逐字节一致
+    # 2. 缺 3 + 坏 2 -> 只补 5 个，卡上其余最终与源文件逐字节一致
     state["devices"].clear()
     seed = dict(official)
     keys = sorted(official)

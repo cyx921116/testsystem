@@ -73,6 +73,14 @@ class MasterPushPayload(BaseModel):
     merge_latest: bool = Field(default=False)
 
 
+class FlowDraftPushPayload(BaseModel):
+    """终端提交调试副本为 Hub 草稿：definition + 副本所基于的 revision + 来源（终端名/工站）。"""
+
+    definition: dict[str, Any]
+    base_revision: int = Field(default=0, ge=0)
+    saved_by: str = Field(default="", max_length=120)
+
+
 # ---------- 校验 ----------
 
 
@@ -1001,6 +1009,65 @@ def create_master_router(ctx: HubContext) -> APIRouter:
                 device_pk=int(device["id"]),
             )
         return result
+
+    return router
+
+
+def create_flow_draft_router(ctx: HubContext) -> APIRouter:
+    """终端提交/撤回调试副本草稿：写 flow_drafts（与控制台草稿同一张表，发布守卫同一套）。
+
+    草稿不进 changes 流：各终端看不到别人的草稿，生产版本不受任何影响；
+    发布仍走控制台「发布并下发」（expected_draft_at / base_revision 守卫 + diff 确认）。
+    """
+    router = APIRouter(prefix="/api/v1/flows", tags=["Hub 主数据"])
+    require_device = device_dependency(ctx.identity)
+
+    @router.post("/{flow_uid}/draft")
+    def push_flow_draft(flow_uid: str, payload: FlowDraftPushPayload, device: Any = Depends(require_device)) -> dict[str, Any]:
+        """接收终端调试副本：写入/覆盖该流程的草稿（每流程一份，控制台可见来源）。
+
+        副本所基于的 revision 落后于当前 revision 时照样接收并返回 ``outdated=true``——
+        发布时与控制台草稿同一套 409 diff 守卫，由发布人决定覆盖或 rebase。
+        """
+        db = ctx.data_for(device["site_code"])
+        flow = db.one(
+            "SELECT uid, name, product_model, station_code, revision FROM flows WHERE uid = ? AND deleted_at IS NULL",
+            (flow_uid,),
+        )
+        if flow is None:
+            raise HTTPException(404, "流程在主服务端上不存在（可能已删除）")
+        definition = payload.definition
+        if not isinstance(definition, dict) or "steps" not in definition:
+            raise HTTPException(422, "definition 不是合法的流程定义（缺 steps）")
+        outdated = int(payload.base_revision) != int(flow["revision"])
+        saved_by = str(payload.saved_by or device["name"] or device["station_code"] or "终端")
+        db.execute(
+            "INSERT INTO flow_drafts(uid, name, product_model, station_code, definition_json, base_revision, saved_by, saved_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(uid) DO UPDATE SET definition_json = excluded.definition_json, base_revision = excluded.base_revision, "
+            "saved_by = excluded.saved_by, saved_at = excluded.saved_at",
+            (
+                flow["uid"],
+                flow["name"],
+                flow["product_model"],
+                flow["station_code"],
+                json_dumps(definition),
+                int(payload.base_revision),
+                saved_by,
+                utc_now(),
+            ),
+        )
+        return {"ok": True, "revision": int(flow["revision"]), "outdated": outdated}
+
+    @router.delete("/{flow_uid}/draft")
+    def discard_flow_draft(flow_uid: str, device: Any = Depends(require_device)) -> dict[str, Any]:
+        """终端撤回已提交的草稿（放弃调试副本时调用）；草稿本来就不进 changes 流，撤回无下发副作用。"""
+        db = ctx.data_for(device["site_code"])
+        row = db.one("SELECT uid FROM flow_drafts WHERE uid = ?", (flow_uid,))
+        if row is None:
+            raise HTTPException(404, "这份流程没有已提交的草稿")
+        db.execute("DELETE FROM flow_drafts WHERE uid = ?", (flow_uid,))
+        return {"ok": True, "message": "已撤回提交的草稿"}
 
     return router
 

@@ -68,6 +68,30 @@
   "methods": "POST"
  },
  {
+  "path": "/api/exports",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/exports",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/exports/types",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/exports/{task_id}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/exports/{task_id}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/exports/{task_id}/download",
+  "methods": "GET"
+ },
+ {
   "path": "/api/firmware",
   "methods": "GET"
  },
@@ -156,6 +180,10 @@
   "methods": "PUT"
  },
  {
+  "path": "/api/hub/devices/{station_code}/identity",
+  "methods": "PUT"
+ },
+ {
   "path": "/api/hub/devices/{station_code}/token",
   "methods": "POST"
  },
@@ -188,6 +216,30 @@
   "methods": "GET"
  },
  {
+  "path": "/api/hub/machine-files",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/machine-files/{model}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/hub/machine-files/{model}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/machine-files/{model}/file",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/hub/machine-files/{model}/file",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/hub/machine-files/{model}/zip",
+  "methods": "POST"
+ },
+ {
   "path": "/api/hub/maintenance/purge",
   "methods": "POST"
  },
@@ -198,6 +250,14 @@
  {
   "path": "/api/hub/overview",
   "methods": "GET"
+ },
+ {
+  "path": "/api/hub/policy-template",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/policy-template",
+  "methods": "PUT"
  },
  {
   "path": "/api/hub/reports",
@@ -233,6 +293,10 @@
  },
  {
   "path": "/api/hub/stats/items",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/hub/stats/sn-duration",
   "methods": "GET"
  },
  {
@@ -372,6 +436,10 @@
   "methods": "GET"
  },
  {
+  "path": "/api/reports/{report_no}/attachments/{filename}",
+  "methods": "GET"
+ },
+ {
   "path": "/api/reports/{report_no}/download",
   "methods": "GET"
  },
@@ -508,6 +576,14 @@
   "methods": "GET"
  },
  {
+  "path": "/api/v1/flows/{flow_uid}/draft",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/v1/flows/{flow_uid}/draft",
+  "methods": "POST"
+ },
+ {
   "path": "/api/v1/handshake",
   "methods": "POST"
  },
@@ -534,6 +610,14 @@
  {
   "path": "/api/v1/ingest/scan",
   "methods": "POST"
+ },
+ {
+  "path": "/api/v1/machine-files/file",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/v1/machine-files/manifest",
+  "methods": "GET"
  },
  {
   "path": "/api/v1/master/changes",

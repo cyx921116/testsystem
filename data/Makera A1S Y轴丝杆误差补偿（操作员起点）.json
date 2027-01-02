@@ -9,6 +9,72 @@
   "steps": [
     {
       "type": "test",
+      "id": "lead_comp_y_atc_off",
+      "name": "Y 轴补偿前关闭 ATC 模式并重启",
+      "protocol": "carvera",
+      "timeout_ms": 1800000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "config_set",
+          "params": {
+            "key": "atc.operating_mode",
+            "value": 0,
+            "timeout_ms": 15000
+          },
+          "save_as": "y_atc_off_set"
+        },
+        {
+          "type": "execute",
+          "operation": "reset",
+          "params": {
+            "timeout_ms": 15000
+          }
+        },
+        {
+          "type": "sleep",
+          "duration_ms": 4500
+        },
+        {
+          "type": "execute",
+          "operation": "wait_for",
+          "params": {
+            "source": "status",
+            "path": "state",
+            "operator": "equals",
+            "expected": "Idle",
+            "timeout_ms": 120000,
+            "poll_ms": 200
+          },
+          "save_as": "y_atc_off_idle"
+        },
+        {
+          "type": "execute",
+          "operation": "home",
+          "params": {
+            "timeout_ms": 120000
+          }
+        },
+        {
+          "type": "execute",
+          "operation": "wait_motion",
+          "params": {
+            "timeout_ms": 120000,
+            "settle_ms": 500,
+            "poll_ms": 100
+          }
+        },
+        {
+          "type": "print",
+          "label": "ATC运行模式已关闭并重启回零",
+          "value": "已执行 config-set sd atc.operating_mode 0 并重启回零（下发结果 ${y_atc_off_set}），开始 Y 轴丝杆补偿"
+        }
+      ]
+    },
+    {
+      "type": "test",
       "id": "lead_comp_y_pre1",
       "name": "Y 轴丝杆补偿-校准前第1轮测试",
       "protocol": "carvera",
@@ -247,6 +313,26 @@
           "value": "补偿前第1轮本轮起点 MPos Y=${b1_start_pos} mm，光栅 Y 通道已清零后实测基准 g0=${b1_g0} mm（4 次去极值均值实测值），方向系数=${y_direction}（目标 MPos = 本轮起点 + 方向系数 × 行程）"
         },
         {
+          "type": "set",
+          "variable": "byd1",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "bye1",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "b1_mpos",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "b1_sp",
+          "value": []
+        },
+        {
           "type": "calc",
           "variable": "pre_pos_20",
           "expression": "round(${b1_start_pos}+${y_direction}*20,4)"
@@ -425,16 +511,6 @@
               "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
             },
             {
-              "type": "assert",
-              "actual": "${sp_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                0.05
-              ],
-              "message": "补偿前第1轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止"
-            },
-            {
               "type": "calc",
               "variable": "gm_cur",
               "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
@@ -455,21 +531,6 @@
               "expression": "round(${pos} - ${gp_cur}, 4)"
             },
             {
-              "type": "print",
-              "label": "Y轴逐点走位记录",
-              "value": "补偿前第1轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.1} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
-            },
-            {
-              "type": "assert",
-              "actual": "${dev_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                5.0
-              ],
-              "message": "补偿前第1轮光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止"
-            },
-            {
               "type": "set",
               "variable": "byd1",
               "value": "${gp_cur}",
@@ -480,8 +541,144 @@
               "variable": "bye1",
               "value": "${ev_cur}",
               "append": true
+            },
+            {
+              "type": "set",
+              "variable": "b1_mpos",
+              "value": "${mv_st.mpos.1}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "b1_sp",
+              "value": "${sp_cur}",
+              "append": true
+            },
+            {
+              "type": "print",
+              "label": "Y轴逐点走位记录",
+              "value": "补偿前第1轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.1} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${sp_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "补偿前第1轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止（该点已计入 Excel）"
+            },
+            {
+              "type": "assert",
+              "actual": "${dev_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "补偿前第1轮光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止（该点已计入 Excel）"
             }
           ]
+        }
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "sheet": "Y校准前第1轮",
+            "start_row": 1,
+            "start_col": 1,
+            "clear_range": "A1:T40",
+            "rows": [
+              [
+                "Y轴补偿前第1轮实测数据"
+              ],
+              [
+                "目标行程(mm)",
+                20,
+                40,
+                60,
+                80,
+                100,
+                120,
+                140,
+                160,
+                180,
+                180,
+                160,
+                140,
+                120,
+                100,
+                80,
+                60,
+                40,
+                20,
+                0
+              ],
+              [
+                "光栅相对行程gp(mm)",
+                "${byd1}"
+              ],
+              [
+                "误差err=pos-gp(mm)",
+                "${bye1}"
+              ],
+              [
+                "到位MPos(mm)",
+                "${b1_mpos}"
+              ],
+              [
+                "4次采样极差(mm)",
+                "${b1_sp}"
+              ],
+              [
+                "本轮光栅清零基准g0(mm)",
+                "${b1_g0}"
+              ],
+              [
+                "说明",
+                "失败/中止时已测点全部保留；空白列表示尚未测到"
+              ]
+            ],
+            "merges": [
+              "A1:T1"
+            ],
+            "title_row": 1,
+            "bold_rows": [
+              1
+            ],
+            "widths": {
+              "A": 24
+            },
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · Y轴补偿前第1轮实测数据误差曲线",
+                "y_title": "误差(mm)",
+                "x_title": "目标行程(mm)",
+                "categories": "B2:T2",
+                "anchor": "B11",
+                "width": 30,
+                "height": 14,
+                "series": [
+                  {
+                    "title": "Y误差(mm)",
+                    "range": "B4:T4",
+                    "color": "#ef4444"
+                  }
+                ]
+              }
+            ]
+          },
+          "save_as": "xlsx_b1_y"
+        },
+        {
+          "type": "print",
+          "label": "Y轴Excel表格已生成",
+          "value": "Y轴补偿前第1轮实测数据（成功/失败/中止均已落盘已测数据，工作表：Y校准前第1轮）。Excel：${xlsx_b1_y.path}"
         }
       ]
     },
@@ -777,6 +974,26 @@
           "value": "补偿前第2轮本轮起点 MPos Y=${b2_start_pos} mm，光栅 Y 通道已清零后实测基准 g0=${b2_g0} mm（4 次去极值均值实测值），方向系数=${y_direction}（目标 MPos = 本轮起点 + 方向系数 × 行程）"
         },
         {
+          "type": "set",
+          "variable": "byd2",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "bye2",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "b2_mpos",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "b2_sp",
+          "value": []
+        },
+        {
           "type": "calc",
           "variable": "pre_pos_20",
           "expression": "round(${b2_start_pos}+${y_direction}*20,4)"
@@ -955,16 +1172,6 @@
               "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
             },
             {
-              "type": "assert",
-              "actual": "${sp_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                0.05
-              ],
-              "message": "补偿前第2轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止"
-            },
-            {
               "type": "calc",
               "variable": "gm_cur",
               "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
@@ -985,21 +1192,6 @@
               "expression": "round(${pos} - ${gp_cur}, 4)"
             },
             {
-              "type": "print",
-              "label": "Y轴逐点走位记录",
-              "value": "补偿前第2轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.1} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
-            },
-            {
-              "type": "assert",
-              "actual": "${dev_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                5.0
-              ],
-              "message": "补偿前第2轮光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止"
-            },
-            {
               "type": "set",
               "variable": "byd2",
               "value": "${gp_cur}",
@@ -1010,6 +1202,43 @@
               "variable": "bye2",
               "value": "${ev_cur}",
               "append": true
+            },
+            {
+              "type": "set",
+              "variable": "b2_mpos",
+              "value": "${mv_st.mpos.1}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "b2_sp",
+              "value": "${sp_cur}",
+              "append": true
+            },
+            {
+              "type": "print",
+              "label": "Y轴逐点走位记录",
+              "value": "补偿前第2轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.1} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${sp_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "补偿前第2轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止（该点已计入 Excel）"
+            },
+            {
+              "type": "assert",
+              "actual": "${dev_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "补偿前第2轮光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止（该点已计入 Excel）"
             }
           ]
         },
@@ -1114,6 +1343,110 @@
           "type": "print",
           "label": "补偿前两轮完成与脉冲写入",
           "value": "Y 轴补偿前两轮（第1/2轮各自独立手调起点并清零实测基准：第1轮起点=${b1_start_pos} g0=${b1_g0}，第2轮起点=${b2_start_pos} g0=${b2_g0}）；正反向共 19 个正式测点两轮均值过原点 LSQ 斜率 s0=${y_sl}，beta_steps_per_mm 由 ${b_ppm} 改为 ${y_ppm_new}（已写入并 reset 回零；过冲 2mm 未参与计算）。"
+        }
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "sheet": "Y校准前第2轮",
+            "start_row": 1,
+            "start_col": 1,
+            "clear_range": "A1:T40",
+            "rows": [
+              [
+                "Y轴补偿前第2轮实测与脉冲记录"
+              ],
+              [
+                "目标行程(mm)",
+                20,
+                40,
+                60,
+                80,
+                100,
+                120,
+                140,
+                160,
+                180,
+                180,
+                160,
+                140,
+                120,
+                100,
+                80,
+                60,
+                40,
+                20,
+                0
+              ],
+              [
+                "光栅相对行程gp(mm)",
+                "${byd2}"
+              ],
+              [
+                "误差err=pos-gp(mm)",
+                "${bye2}"
+              ],
+              [
+                "到位MPos(mm)",
+                "${b2_mpos}"
+              ],
+              [
+                "4次采样极差(mm)",
+                "${b2_sp}"
+              ],
+              [
+                "补偿前第1轮误差(mm)",
+                "${bye1}"
+              ],
+              [
+                "第2轮光栅清零基准g0(mm)",
+                "${b2_g0}"
+              ]
+            ],
+            "merges": [
+              "A1:T1"
+            ],
+            "title_row": 1,
+            "bold_rows": [
+              1
+            ],
+            "widths": {
+              "A": 24
+            },
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · Y轴补偿前第2轮实测与脉冲记录误差曲线",
+                "y_title": "误差(mm)",
+                "x_title": "目标行程(mm)",
+                "categories": "B2:T2",
+                "anchor": "B11",
+                "width": 30,
+                "height": 14,
+                "series": [
+                  {
+                    "title": "Y误差(mm)",
+                    "range": "B4:T4",
+                    "color": "#d946ef"
+                  },
+                  {
+                    "title": "Y第1轮误差",
+                    "range": "B7:T7",
+                    "color": "#ef4444"
+                  }
+                ]
+              }
+            ]
+          },
+          "save_as": "xlsx_b2_y"
+        },
+        {
+          "type": "print",
+          "label": "Y轴Excel表格已生成",
+          "value": "Y轴补偿前第2轮实测与脉冲记录（成功/失败/中止均已落盘已测数据，工作表：Y校准前第2轮）。Excel：${xlsx_b2_y.path}"
         }
       ]
     },
@@ -1446,6 +1779,26 @@
           "value": "校准后校验本轮起点 MPos Y=${v_start_pos} mm，光栅 Y 通道已清零后实测基准 g0=${v_g0} mm（4 次去极值均值实测值），方向系数=${y_direction}（目标 MPos = 本轮起点 + 方向系数 × 行程）"
         },
         {
+          "type": "set",
+          "variable": "vd_y",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "ve_y",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "v_mpos",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "v_sp",
+          "value": []
+        },
+        {
           "type": "foreach",
           "items": "${vpl_y}",
           "variable": "pos",
@@ -1580,16 +1933,6 @@
               "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
             },
             {
-              "type": "assert",
-              "actual": "${sp_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                0.05
-              ],
-              "message": "校准后校验单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止"
-            },
-            {
               "type": "calc",
               "variable": "gm_cur",
               "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
@@ -1610,21 +1953,6 @@
               "expression": "round(${pos} - ${gp_cur}, 4)"
             },
             {
-              "type": "print",
-              "label": "Y轴逐点走位记录",
-              "value": "校准后校验 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.1} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
-            },
-            {
-              "type": "assert",
-              "actual": "${dev_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                5.0
-              ],
-              "message": "校准后校验光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止"
-            },
-            {
               "type": "set",
               "variable": "vd_y",
               "value": "${gp_cur}",
@@ -1635,6 +1963,43 @@
               "variable": "ve_y",
               "value": "${ev_cur}",
               "append": true
+            },
+            {
+              "type": "set",
+              "variable": "v_mpos",
+              "value": "${mv_st.mpos.1}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "v_sp",
+              "value": "${sp_cur}",
+              "append": true
+            },
+            {
+              "type": "print",
+              "label": "Y轴逐点走位记录",
+              "value": "校准后校验 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.1} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${sp_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "校准后校验单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止（该点已计入 Excel）"
+            },
+            {
+              "type": "assert",
+              "actual": "${dev_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "校准后校验光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止（该点已计入 Excel）"
             }
           ]
         },
@@ -1671,20 +2036,34 @@
           "default": "${y_ppm_new}"
         },
         {
+          "type": "print",
+          "label": "校准后单次 ISO 校验结果",
+          "value": "Y 轴校准后单次校验（ISO 全行程等间距步距 30mm、正反向共 13 点，测量前已清零实测基准）：本轮起点 MPos=${v_start_pos} mm、基准 g0=${v_g0} mm，beta_steps_per_mm 当前=${a_ppm} steps/mm；最大误差=${vy_me} mm（判据 ≤0.02），最大回差=${vy_mb} mm。Excel 收尾自动写入：光栅尺数据/${sn}.xlsx"
+        },
+        {
+          "type": "assert",
+          "actual": "${vy_me}",
+          "operator": "lte",
+          "expected": 0.02,
+          "message": "Y 轴校准后 ISO 校验最大误差应 ≤ 0.02 mm（单趟校验结果已写入 Excel、曲线与报告）"
+        }
+      ],
+      "cleanup_actions": [
+        {
           "type": "execute",
           "operation": "write_excel",
           "params": {
-            "path": "光栅尺数据/${sn}_Y轴丝杆.xlsx",
+            "path": "光栅尺数据/${sn}.xlsx",
+            "sheet": "Y校准后ISO校验",
             "start_row": 1,
             "start_col": 1,
-            "sheet": "YISO校验数据",
-            "title_row": 1,
+            "clear_range": "A1:N40",
             "rows": [
               [
-                "${sn} · Y轴丝杆校准后 ISO 等间距单次校验（正向趋近+反向趋近）"
+                "Y轴校准后ISO校验实测数据"
               ],
               [
-                "项目",
+                "目标行程(mm)",
                 0,
                 30,
                 60,
@@ -1692,60 +2071,32 @@
                 120,
                 150,
                 180,
-                "150（反向）",
-                "120（反向）",
-                "90（反向）",
-                "60（反向）",
-                "30（反向）",
-                "0（反向）"
+                150,
+                120,
+                90,
+                60,
+                30,
+                0
               ],
               [
-                "光栅相对行程 gp",
-                "${vd_y.0}",
-                "${vd_y.1}",
-                "${vd_y.2}",
-                "${vd_y.3}",
-                "${vd_y.4}",
-                "${vd_y.5}",
-                "${vd_y.6}",
-                "${vd_y.7}",
-                "${vd_y.8}",
-                "${vd_y.9}",
-                "${vd_y.10}",
-                "${vd_y.11}",
-                "${vd_y.12}"
+                "光栅相对行程gp(mm)",
+                "${vd_y}"
               ],
               [
-                "误差 err=pos-gp",
-                "${ve_y.0}",
-                "${ve_y.1}",
-                "${ve_y.2}",
-                "${ve_y.3}",
-                "${ve_y.4}",
-                "${ve_y.5}",
-                "${ve_y.6}",
-                "${ve_y.7}",
-                "${ve_y.8}",
-                "${ve_y.9}",
-                "${ve_y.10}",
-                "${ve_y.11}",
-                "${ve_y.12}"
+                "误差err=pos-gp(mm)",
+                "${ve_y}"
               ],
               [
-                "每点回差 bl",
-                "${vy_bl.0}",
-                "${vy_bl.1}",
-                "${vy_bl.2}",
-                "${vy_bl.3}",
-                "${vy_bl.4}",
-                "${vy_bl.5}",
-                "${vy_bl.6}",
-                "${vy_bl.7}",
-                "${vy_bl.8}",
-                "${vy_bl.9}",
-                "${vy_bl.10}",
-                "${vy_bl.11}",
-                "${vy_bl.12}"
+                "到位MPos(mm)",
+                "${v_mpos}"
+              ],
+              [
+                "4次采样极差(mm)",
+                "${v_sp}"
+              ],
+              [
+                "每点回差bl(mm)",
+                "${vy_bl}"
               ],
               [
                 "最大误差(mm)",
@@ -1756,30 +2107,111 @@
                 "${vy_mb}"
               ]
             ],
-            "merges": [],
+            "merges": [
+              "A1:N1"
+            ],
+            "title_row": 1,
             "bold_rows": [
-              0,
               1
             ],
-            "blue_cols": [],
             "widths": {
-              "A": 22
+              "A": 24
             },
-            "number_format": "0.0000"
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · Y轴校准后ISO校验实测数据误差曲线",
+                "y_title": "误差(mm)",
+                "x_title": "目标行程(mm)",
+                "categories": "B2:N2",
+                "anchor": "B11",
+                "width": 30,
+                "height": 14,
+                "series": [
+                  {
+                    "title": "Y误差(mm)",
+                    "range": "B4:N4",
+                    "color": "#22c55e"
+                  }
+                ]
+              }
+            ]
           },
-          "save_as": "y_xlsx_verify"
+          "save_as": "xlsx_v_y"
         },
         {
           "type": "print",
-          "label": "校准后单次 ISO 校验结果",
-          "value": "Y 轴校准后单次校验（ISO 全行程等间距步距 30mm、正反向共 13 点，测量前已清零实测基准）：本轮起点 MPos=${v_start_pos} mm、基准 g0=${v_g0} mm，beta_steps_per_mm 当前=${a_ppm} steps/mm；最大误差=${vy_me} mm（判据 ≤0.02），最大回差=${vy_mb} mm。Excel：${y_xlsx_verify.path}"
+          "label": "Y轴Excel表格已生成",
+          "value": "Y轴校准后ISO校验实测数据（成功/失败/中止均已落盘已测数据，工作表：Y校准后ISO校验）。Excel：${xlsx_v_y.path}"
+        },
+        {
+          "type": "execute",
+          "operation": "config_set",
+          "params": {
+            "key": "atc.operating_mode",
+            "value": 1,
+            "timeout_ms": 10000
+          }
+        }
+      ]
+    },
+    {
+      "type": "test",
+      "id": "lead_comp_y_atc_restore",
+      "name": "Y 轴补偿后恢复 ATC 模式并确认拉走",
+      "protocol": "carvera",
+      "timeout_ms": 1800000,
+      "retries": 0,
+      "on_fail": "stop",
+      "actions": [
+        {
+          "type": "execute",
+          "operation": "config_set",
+          "params": {
+            "key": "atc.operating_mode",
+            "value": 1,
+            "timeout_ms": 15000
+          },
+          "save_as": "y_atc_on_set"
+        },
+        {
+          "type": "execute",
+          "operation": "raw",
+          "params": {
+            "command": "config-get sd atc.operating_mode",
+            "timeout_ms": 10000
+          },
+          "save_as": "y_atc_mode_raw"
+        },
+        {
+          "type": "extract",
+          "source": "${y_atc_mode_raw}",
+          "pattern": "atc\\.operating_mode\\s+is set to\\s+(-?\\d+)",
+          "variable": "y_atc_mode_val",
+          "value_type": "number"
         },
         {
           "type": "assert",
-          "actual": "${vy_me}",
-          "operator": "lte",
-          "expected": 0.02,
-          "message": "Y 轴校准后 ISO 校验最大误差应 ≤ 0.02 mm（单趟校验结果已写入 Excel、曲线与报告）"
+          "actual": "${y_atc_mode_raw}",
+          "operator": "contains",
+          "expected": "sd: atc.operating_mode is set to 1",
+          "message": "config-get 回显应包含 sd: atc.operating_mode is set to 1（实际回显 y_atc_mode_raw）"
+        },
+        {
+          "type": "assert",
+          "actual": "${y_atc_mode_val}",
+          "operator": "equals",
+          "expected": 1,
+          "message": "ATC 运行模式恢复后回读值必须为 1"
+        },
+        {
+          "type": "confirm",
+          "message": "Y 轴丝杆补偿与校准后校验已完成，ATC 运行模式已恢复为 1（sd: atc.operating_mode is set to 1）。\n请确认现场无干涉后点击【确认】，并将机器拉走离开工位。"
+        },
+        {
+          "type": "print",
+          "label": "ATC运行模式恢复与拉走确认",
+          "value": "config-get sd atc.operating_mode 回显：${y_atc_mode_raw}（已核对为 1，员工已确认拉走机器）"
         }
       ]
     }

@@ -977,8 +977,8 @@ def test_update_check_finds_version(env, monkeypatch):
     assert "源码运行" in install.json()["detail"]
 
 
-def test_update_endpoints_admin_only(env, monkeypatch):
-    """更新接口不进功能表 = 默认仅管理员；操作工连看都不行，越权尝试留在操作日志里。"""
+def test_update_endpoints_split_by_feature(env, monkeypatch):
+    """自助更新（P4）：查看/检查/安装放开给 update 功能键（操作工默认有）；上传包/清理残留/自动检查开关仍仅管理员。"""
     client = _client(env, monkeypatch)
     assert client.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).status_code == 200
     assert client.post(
@@ -987,9 +987,9 @@ def test_update_endpoints_admin_only(env, monkeypatch):
     ).status_code == 201
     client.post("/api/auth/logout")
     assert client.post("/api/auth/login", json={"username": "op1", "password": "Passw0rd!x"}).status_code == 200
-    assert client.get("/api/update/status").status_code == 403
-    assert client.post("/api/update/check").status_code == 403
-    assert client.post("/api/update/install").status_code == 403
+    assert client.get("/api/update/status").status_code == 200
+    assert client.post("/api/update/check").status_code in (200, 409, 502)  # 无 Hub/无包时允许业务失败，但不是 403
+    assert client.post("/api/update/install").status_code in (200, 409)  # 没有就绪的更新包是业务结果，不是 403
     assert client.put("/api/update/config", json={"auto_check": False}).status_code == 403
     assert client.post("/api/update/upload", params={"name": "x.zip"}, content=b"x").status_code == 403
     assert client.delete("/api/update/local").status_code == 403

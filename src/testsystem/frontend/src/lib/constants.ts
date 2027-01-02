@@ -210,6 +210,8 @@ export const carveraOperations: Record<string, string> = {
   download_file: "下载设备文件",
   upload_file: "上传文件到设备",
   upload_tfcard_bundle: "TF卡文件包覆盖上传（整包替换到 SD 卡）",
+  tfcard_sync: "TF 卡清单同步（扫描 machine_files/<机型>/ 逐文件 md5 比对，差异才上传）",
+  tfcard_verify: "TF 卡全量校验（清单内逐文件 md5sum 读回比对，不做任何写入）",
   tfcard_check: "TF 卡快速检测（ls 验证卡已挂载可读，空卡也算通过）",
   discover: "UDP 发现设备",
   raw: "原始指令",
@@ -519,6 +521,19 @@ export const carveraParamSpecs: Record<string, CarveraParamSpec[]> = {
     { key: "path", label: "检测目录（默认 /sd；对它发 ls，可读即通过）" },
     { key: "label", label: "检测标签（写入结果原因文案，默认「TF 卡检测」，可填「升级前检测」等）" },
     { key: "timeout_ms", label: "检测超时 ms（默认 8000，卡未挂载时按此超时快速失败）", number: true },
+  ],
+  tfcard_sync: [
+    { key: "variant", label: "机型（machine_files 下的子目录名，默认 A1SATC）" },
+    { key: "source_dir", label: "源目录覆盖（默认留空：数据目录 machine_files/<机型>/ 优先，其次程序内置）" },
+    { key: "remote_root", label: "卡上目标根目录（默认 /sd）" },
+    { key: "timeout_ms", label: "总预算 ms（默认 1500000）", number: true },
+    { key: "per_file_timeout_ms", label: "单文件超时 ms（默认 180000）", number: true },
+  ],
+  tfcard_verify: [
+    { key: "variant", label: "机型（machine_files 下的子目录名，默认 A1SATC）" },
+    { key: "source_dir", label: "源目录覆盖（默认留空）" },
+    { key: "remote_root", label: "卡上目标根目录（默认 /sd）" },
+    { key: "per_file_timeout_ms", label: "单文件校验超时 ms（默认 60000）", number: true },
   ],
   discover: [{ key: "timeout_ms", label: "监听时长 ms（默认 3000）", number: true }, { key: "udp_port", label: "UDP 广播端口（默认 3333）", number: true }],
   raw: [

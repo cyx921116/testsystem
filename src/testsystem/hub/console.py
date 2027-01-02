@@ -11,8 +11,8 @@
 - **产品 / 工站**保存即下发：每条改动都是一条主数据变更。
 - **通讯项目录**只是主服务端上的名字表（名称 → 协议类型 / 显示名），不进变更日志：终端应用流程时会按
   流程里引用的通讯项自行补建，端口等本机配置仍由工程师在终端上填。
-- **报告**：查询所有登录用户可用；移入回收站 / 恢复 / 彻底删除 / 清空回收站仅管理员（在中间件里裁决），
-  状态变化随上行日志同步到云端。
+- **报告**：查询需 ``reports`` 功能；查看回收站与移入回收站 / 恢复 / 彻底删除 / 清空回收站需
+  ``reports_trash`` 功能（默认仅管理员，可由管理员分配），状态变化随上行日志同步到云端。
 
 权限在 app 的中间件里按功能裁决（见 features.py），操作日志由中间件统一记（见 audit.py）；这里只管业务。
 云端汇总服务是只读的：查询接口按站点可用，写接口一律 403。
@@ -38,6 +38,7 @@ from ..utils import _utc_text, attachment_headers, json_dumps, new_id, trash_rev
 from .config import utc_offset_minutes
 from .context import HubContext
 from .devices import SITE_WIDE
+from .features import has_feature
 from .firmware import firmware_resolver
 from .live import OFFLINE_AFTER_S
 from .master import _comm_items as flow_comm_items
@@ -1071,11 +1072,13 @@ def create_console_router(ctx: HubContext) -> APIRouter:
     ) -> dict[str, Any]:
         """报告列表：SN 模糊搜索 + 结果 / MES 状态 / 型号 / 工站 / 日期筛选，按完成时间倒序分页。
 
-        ``deleted=true`` 查回收站（仅管理员）。云端不指定站点时跨全部站点查询：各站点各取前 ``offset + limit``
-        条，合并后再排序分页。
+        ``deleted=true`` 查回收站（需 ``reports_trash`` 功能）。云端不指定站点时跨全部站点查询：各站点各取前
+        ``offset + limit`` 条，合并后再排序分页。
         """
-        if deleted and request.state.user["role"] != "admin":
-            raise HTTPException(403, "只有管理员可以查看回收站")
+        if deleted and not has_feature(request.state.user, "reports_trash"):
+            raise HTTPException(403, "没有报告回收站的访问权限，请联系管理员分配")
+        if not deleted and not has_feature(request.state.user, "reports"):
+            raise HTTPException(403, "没有测试报告的访问权限，请联系管理员分配")
         conditions, params = report_filters(sn, status, mes_status, product_model, station, date_from, date_to)
         conditions.append("deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL")
         clause = " AND ".join(conditions)
@@ -1120,7 +1123,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         return {"total": total, "items": [report_item(row, code, names.get(code, {})) for code, row in page], **extra}
 
     def locate_report(report_no: str, request: Request, site: str) -> tuple[str, Any, Any, Any]:
-        """按报告号找报告：云端不指定站点时在各站点里找，只有一个站点有就返回它。回收站里的只有管理员能看。
+        """按报告号找报告：云端不指定站点时在各站点里找，只有一个站点有就返回它。回收站里的需 ``reports_trash`` 功能。
 
         行里带 ``artifact_path``：读报告文件按库里存的路径走，不按报告号重新拼。
         """
@@ -1134,7 +1137,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         if len(matches) > 1:
             raise HTTPException(409, f"多个站点都有报告 {report_no}，请指定站点（?site=站点编号）")
         code, db, storage, row = matches[0]
-        if row["deleted_at"] and request.state.user["role"] != "admin":
+        if row["deleted_at"] and not has_feature(request.state.user, "reports_trash"):
             raise HTTPException(404, "报告不存在")
         return code, db, storage, row
 
@@ -1217,7 +1220,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
 
     @router.delete("/reports/{report_no}")
     def delete_report(report_no: str, request: Request, site: str = Query(default="", max_length=64)) -> dict[str, Any]:
-        """删除报告（管理员）：进回收站而不是直接抹掉，可随时恢复。
+        """删除报告（需 ``reports_trash`` 功能）：进回收站而不是直接抹掉，可随时恢复。
 
         删除后这份报告不再计入复测次数、看板统计；已经上传到 MES 的数据不受影响。
         """
@@ -1241,7 +1244,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
 
     @router.post("/reports/{report_no}/restore")
     def restore_report(report_no: str, request: Request, site: str = Query(default="", max_length=64)) -> dict[str, Any]:
-        """从回收站恢复报告（管理员）。"""
+        """从回收站恢复报告（需 ``reports_trash`` 功能）。"""
         require_writable(ctx)
         code, db, _storage, row = locate_report(report_no, request, site)
         if not row["deleted_at"]:
@@ -1260,7 +1263,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
 
     @router.delete("/reports/{report_no}/purge")
     def purge_report(report_no: str, request: Request, site: str = Query(default="", max_length=64)) -> dict[str, Any]:
-        """彻底删除回收站里的报告（管理员）：连同报告文件一起删除，不可恢复。
+        """彻底删除回收站里的报告（需 ``reports_trash`` 功能）：连同报告文件一起删除，不可恢复。
 
         只能对回收站里的报告执行（移入回收站是第一步确认，这里是第二步）；谁删的哪份会留在操作日志里。
         """
@@ -1285,7 +1288,7 @@ def create_console_router(ctx: HubContext) -> APIRouter:
         expected_count: int | None = Query(default=None, ge=0),
         expected_revision: str | None = Query(default=None, max_length=64),
     ) -> dict[str, Any]:
-        """清空回收站（管理员）：彻底删除全部已删除的报告及其文件。"""
+        """清空回收站（需 ``reports_trash`` 功能）：彻底删除全部已删除的报告及其文件。"""
         require_writable(ctx)
         count = 0
         for code, db, storage in ctx.targets(site):

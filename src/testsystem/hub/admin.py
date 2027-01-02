@@ -1,8 +1,7 @@
 """Hub 管理接口：总览、设备/站点管理、报告查询、主数据列表、云端上报。
 
-这些接口只给浏览器用户用（会话 Cookie，由 Hub 中间件统一校验），与设备侧 /api/v1 的
-Bearer token 完全分开。查询类接口所有登录用户可用（工程师、查看者只需要看）；
-增删改仅管理员。
+这些接口只给浏览器用户用（会话 Cookie，由 Hub 中间件统一按功能目录裁决，见 features.py），
+与设备侧 /api/v1 的 Bearer token 完全分开；管理员可把所有非账号管理类权限分配给工程师或操作工。
 
 厂内 Hub 与云端汇总服务共用：查询类接口在云端多一个 ``?site=`` 参数，省略表示扫全部站点；
 设备管理只属于厂内 Hub，站点管理只属于云端，云端上报的配置接口只属于厂内 Hub。
@@ -20,9 +19,12 @@ from ..backup import BackupError
 from ..hubsync.client import HubError
 from ..utils import _utc_text, attachment_headers
 from ..version import APP_VERSION
+import json
+import re
 from . import devices as device_service
 from .config import site_code
 from .devices import SITE_WIDE
+from .features import has_feature
 from .storage import ArtifactStorage
 
 
@@ -31,6 +33,20 @@ class DevicePayload(BaseModel):
 
     station_code: str = Field(min_length=1, max_length=64)
     name: str = Field(default="", max_length=120)
+
+
+class DeviceIdentityPayload(BaseModel):
+    """指派终端身份：绑定工站 / 别名 / 脚本下发范围（all=全量 / station=仅本工站）。"""
+
+    station_code: str = Field(min_length=1, max_length=64)
+    name: str = Field(default="", max_length=120)
+    flow_scope: str = Field(default="all", pattern="^(all|station)$")
+
+
+class PolicyTemplatePayload(BaseModel):
+    """全局策略模板：Hub 下发给终端的执行策略默认值（终端工程师可本机覆盖）。"""
+
+    template: dict[str, Any] = Field(default_factory=dict)
 
 
 class EnabledPayload(BaseModel):
@@ -235,6 +251,81 @@ def create_admin_router(ctx: Any) -> APIRouter:
                 raise HTTPException(422, str(exc)) from exc
             return {"device": device, "token": token}
 
+        @router.put("/devices/{station_code}/identity")
+        def update_device_identity(
+            station_code: str,
+            payload: DeviceIdentityPayload,
+            device_pk: int | None = Query(default=None, gt=0),
+            device_id: str = Query(default="", max_length=64),
+        ) -> dict[str, Any]:
+            """指派终端身份：绑定工站 / 终端别名 / 脚本下发范围。
+
+            工站必须在主数据里且启用（同工站可绑多台终端）；改动即生效——
+            终端在下一个心跳（≤15 秒）拿到指派，断链的终端重连握手时对齐。
+            """
+            master = ctx.data_for(site_code())
+            station = master.one("SELECT code, enabled FROM stations WHERE code = ?", (payload.station_code,))
+            if station is None or not station["enabled"]:
+                raise HTTPException(422, f"目标工站 {payload.station_code} 不存在或已停用：先到「产品与工站」登记并启用")
+            try:
+                device = device_service.update_identity(
+                    ctx.identity,
+                    station_code,
+                    site_code(),
+                    device_pk=device_pk,
+                    device_id=device_id,
+                    new_station_code=payload.station_code,
+                    name=payload.name,
+                    flow_scope=payload.flow_scope,
+                )
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return device
+
+        @router.get("/policy-template")
+        def get_policy_template() -> dict[str, Any]:
+            """全局策略模板：Hub 下发给终端的执行策略默认值。"""
+            raw = ctx.identity.setting("policy_template")
+            template = json.loads(raw) if raw else {}
+            return {"template": template, "revision": int(ctx.identity.setting("policy_template_revision") or 0)}
+
+        @router.put("/policy-template")
+        def save_policy_template(payload: PolicyTemplatePayload) -> dict[str, Any]:
+            """保存全局策略模板：值逐项校验（与终端本机设置同一套约束），保存即在下个心跳下发。"""
+            allowed = {"sn_pattern", "max_retests", "sn_hub_guard", "sn_offline_policy", "max_parallel_tests"}
+            template = {key: payload.template[key] for key in allowed if key in payload.template}
+            if "sn_pattern" in template:
+                try:
+                    re.compile(str(template["sn_pattern"]))
+                except re.error as exc:
+                    raise HTTPException(422, f"SN 正则表达式无效：{exc}") from exc
+            if "max_retests" in template:
+                try:
+                    value = int(template["max_retests"])
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(422, "失败复测次数上限必须是 0–20 的整数") from exc
+                if not 0 <= value <= 20:
+                    raise HTTPException(422, "失败复测次数上限必须是 0–20 的整数")
+                template["max_retests"] = value
+            if "max_parallel_tests" in template:
+                try:
+                    value = int(template["max_parallel_tests"])
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(422, "最大并行测试数必须是 1–32 的整数") from exc
+                if not 1 <= value <= 32:
+                    raise HTTPException(422, "最大并行测试数必须是 1–32 的整数")
+                template["max_parallel_tests"] = value
+            if "sn_offline_policy" in template and template["sn_offline_policy"] not in ("local", "allow", "forbid"):
+                raise HTTPException(422, "离线 SN 策略仅支持 local / allow / forbid")
+            if "sn_hub_guard" in template:
+                template["sn_hub_guard"] = bool(template["sn_hub_guard"])
+            revision = int(ctx.identity.setting("policy_template_revision") or 0) + 1
+            ctx.identity.save_setting("policy_template", json.dumps(template, ensure_ascii=False))
+            ctx.identity.save_setting("policy_template_revision", revision)
+            return {"ok": True, "template": template, "revision": revision}
+
         @router.post("/devices/{station_code}/token")
         def rotate_token(
             station_code: str,
@@ -365,14 +456,14 @@ def create_admin_router(ctx: Any) -> APIRouter:
         """下载完整报告 JSON（从 artifacts 解压后返回）。
 
         云端不指定站点时在各站点里找：只有一个站点有就返回它，多个站点都有同一个报告号
-        则要求带上 ``?site=``（列表里的下载链接都带）。回收站里的报告只有管理员能下载（与控制台一致），
-        其他用户当它不存在。报告文件按库里存的 ``artifact_path`` 读。
+        则要求带上 ``?site=``（列表里的下载链接都带）。回收站里的报告只有具备 ``reports_trash``
+        功能的账号能下载（与控制台一致），其他用户当它不存在。报告文件按库里存的 ``artifact_path`` 读。
         """
-        admin = request.state.user["role"] == "admin"
+        can_trash = has_feature(request.state.user, "reports_trash")
         matches: list[tuple[str, ArtifactStorage, str]] = []
         for code, database, storage in ctx.targets(site):
             row = database.one("SELECT artifact_path, deleted_at FROM reports WHERE report_no = ?", (report_no,))
-            if row is not None and (admin or not row["deleted_at"]):
+            if row is not None and (can_trash or not row["deleted_at"]):
                 matches.append((code, storage, str(row["artifact_path"] or "")))
         if not matches:
             raise HTTPException(404, "报告不存在")
@@ -481,7 +572,7 @@ def create_admin_router(ctx: Any) -> APIRouter:
                 raise HTTPException(404, "上报失败记录不存在（可能已被忽略或已清理）")
             return {"message": "已忽略"}
 
-        # ---------- 数据维护：备份 / 立即清理（终端同款能力；写操作默认仅管理员） ----------
+        # ---------- 数据维护：备份 / 立即清理（终端同款能力；需 system 功能，默认仅管理员、可由管理员分配） ----------
 
         @router.get("/backup")
         def list_backups() -> list[dict[str, Any]]:

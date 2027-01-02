@@ -152,6 +152,10 @@
   "methods": "GET"
  },
  {
+  "path": "/api/camera-inspect-frame",
+  "methods": "POST"
+ },
+ {
   "path": "/api/comm-items",
   "methods": "GET"
  },
@@ -234,6 +238,10 @@
  {
   "path": "/api/flash-jobs/{job_id}",
   "methods": "DELETE"
+ },
+ {
+  "path": "/api/flash-jobs/{job_id}",
+  "methods": "GET"
  },
  {
   "path": "/api/flash-jobs/{job_id}/cancel",
@@ -444,6 +452,10 @@
   "methods": "POST"
  },
  {
+  "path": "/api/policy-sources",
+  "methods": "GET"
+ },
+ {
   "path": "/api/protocols",
   "methods": "GET"
  },
@@ -514,6 +526,30 @@
  {
   "path": "/api/reports/{report_id}/upload-logs",
   "methods": "GET"
+ },
+ {
+  "path": "/api/script-copies",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/script-copies",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/script-copies/{copy_id}",
+  "methods": "DELETE"
+ },
+ {
+  "path": "/api/script-copies/{copy_id}",
+  "methods": "GET"
+ },
+ {
+  "path": "/api/script-copies/{copy_id}",
+  "methods": "PUT"
+ },
+ {
+  "path": "/api/script-copies/{copy_id}/submit",
+  "methods": "POST"
  },
  {
   "path": "/api/scripts",
@@ -596,11 +632,27 @@
   "methods": "GET"
  },
  {
+  "path": "/api/test-runs/{run_id}/chain",
+  "methods": "GET"
+ },
+ {
   "path": "/api/test-runs/{run_id}/debug",
   "methods": "POST"
  },
  {
   "path": "/api/test-runs/{run_id}/interaction",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/test-runs/{run_id}/jog",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/test-runs/{run_id}/partial",
+  "methods": "POST"
+ },
+ {
+  "path": "/api/test-runs/{run_id}/partial-plan",
   "methods": "POST"
  },
  {

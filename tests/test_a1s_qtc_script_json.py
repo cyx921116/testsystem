@@ -74,7 +74,7 @@ def test_qtc_structure_and_server_validate() -> None:
     pair_step = next(s for s in all_steps if s["id"] == "mk2_wp_pair")
     assert not any(a.get("type") == "input" and a.get("input_mode") == "text" for a in pair_step["actions"])
 
-    # SD 同步源为包内 machine_files/A1S（12.31 版 59 个文件：去掉 2 个 ATC 专用非 md5 文件，新增 Tests_A1SQ 7 个）
+    # SD 同步源为包内 machine_files/A1S（01.02 版 61 个文件：去掉 2 个 ATC 专用非 md5 文件，新增 Tests_A1SQ 9 个，含 TANZHEN 与 LED 疲劳 NC）
     sd_sync_steps = [s for s in d["steps"] if str(s.get("id", "")).startswith("mk1_sd_sync_")]
     sd_uploads = [a["params"] for s in sd_sync_steps for a in s["actions"] if a.get("operation") == "upload_file"]
     import zipfile
@@ -89,9 +89,11 @@ def test_qtc_structure_and_server_validate() -> None:
         "gcodes/Examples/Tests_A1SQ/huandao_1time_A1SA.nc",
         "gcodes/Examples/Tests_A1SQ/laser-test-A1S.nc",
         "gcodes/Examples/Tests_A1SQ/pcb-test-A1S.nc",
+        "gcodes/Examples/Tests_A1SQ/TANZHEN.nc",
+        "gcodes/Examples/Tests_A1SQ/led-fatigue-test-a1s.nc",
     }
     rels = sorted((zip_rels - removed) | added)
-    assert len(sd_uploads) == len(rels) == 59
+    assert len(sd_uploads) == len(rels) == 61
     assert {p["path"] for p in sd_uploads} == {"/sd/" + r for r in rels}
     assert not any("kongpao-a1satc.nc" in p["path"] for p in sd_uploads)
     assert all(p["local_path"] == f"machine_files/A1S/{p['path'][4:]}" for p in sd_uploads)
@@ -267,9 +269,10 @@ def test_qtc_manual_tool_chain_sim(qtc_sim) -> None:
 @pytest.mark.parametrize(
     "tool_no,branch_item,expect_pops",
     [
-        (1, "T1 已在主轴：免松刀免夹刀核验", 0),
-        (-1, "空刀手动装 T1（提示后员工夹紧）", 2),
-        (0, "非 T1 手动换刀（手动松旧刀装 T1）", 3),
+        # expect_pops 含附带的主轴 5000 转项红色高速旋转警示 confirm（+1）
+        (1, "T1 已在主轴：免松刀免夹刀核验", 1),
+        (-1, "空刀手动装 T1（提示后员工夹紧）", 3),
+        (0, "非 T1 手动换刀（手动松旧刀装 T1）", 4),
     ],
 )
 def test_qtc_spindle_auto_branch_manual_clamp_sim(qtc_sim, tool_no, branch_item, expect_pops) -> None:
@@ -311,7 +314,7 @@ def test_qtc_sd_sync_uses_a1s_template(qtc_sim) -> None:
     if not a1s_root.is_dir():
         pytest.skip(f"本机没有 QTC TFcard 源目录：{a1s_root}")
     official = {"/sd/" + p.relative_to(a1s_root).as_posix(): p.read_bytes() for p in a1s_root.rglob("*") if p.is_file()}
-    assert len(official) == 59
+    assert len(official) == 61
 
     d = _d()
     raw_steps = [next(s for s in d["steps"] if s.get("id") == "mk1_sd_prepare")] + [
@@ -332,9 +335,9 @@ def test_qtc_sd_sync_uses_a1s_template(qtc_sim) -> None:
     details1 = [str(p["value"]) for i in run1["items"] for p in (i.get("prints") or []) if p.get("label") == "文件核对与同步明细"]
     trues = sum(v.count(":True") for v in details1)
     falses = sum(v.count(":False") for v in details1)
-    assert trues == len(official) == 59 and falses == 0, (trues, falses)
+    assert trues == len(official) == 61 and falses == 0, (trues, falses)
 
-    # 2. 缺 2 + 坏 1 -> 只补 3 个，最终 54 个全部与 A1S 源目录一致
+    # 2. 缺 2 + 坏 1 -> 只补 3 个，最终全部与 A1S 源目录逐字节一致
     seed = dict(official)
     keys = sorted(official)
     for k in keys[:2]:

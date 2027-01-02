@@ -23,6 +23,10 @@ from . import firmware as firmware_sync
 from . import outbox
 from .client import HubClient, HubResponseError, HubUnreachable
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 MASTER_KINDS = ("master.product", "master.station", "master.flow", "master.user")
 _ENTITY_ORDER = {"firmware": 0, "product": 1, "station": 2, "user": 3, "flow": 4, "repair": 5}
 #: 维修登记里逐字同步的字段（与主服务端 hub.master._REPAIR_FIELDS 一致）
@@ -720,7 +724,30 @@ def _apply_station(connection: sqlite3.Connection, code: str, payload: dict[str,
         )
 
 
+def _setting_text(connection: sqlite3.Connection, key: str, default: str = "") -> str:
+    """事务内读 settings 表的字符串值（value_json 是 JSON 编码的）。"""
+    row = connection.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return default
+    try:
+        value = json.loads(row["value_json"])
+    except (ValueError, TypeError):
+        return default
+    return default if value is None else str(value)
+
+
 def _apply_flow(connection: sqlite3.Connection, uid: str, payload: dict[str, Any], revision: int, op: str) -> None:
+    # 下发范围（P4b）：station 模式下，非本工站绑定的流程不在本终端落地——
+    # 换工位的机器跑不了别的工站的流程（防呆）；范围与工站由心跳里的指派写进 settings。
+    if _setting_text(connection, "device_flow_scope", "all") == "station":
+        my_station = _setting_text(connection, "station_id")
+        flow_station = str(payload.get("station_code") or "")
+        if flow_station and my_station and flow_station != my_station:
+            logger.info(
+                "按工站过滤下发：流程 %s 绑定工站 %s，不属于本机工站 %s，跳过落地",
+                uid, flow_station, my_station,
+            )
+            return
     row = connection.execute("SELECT * FROM scripts WHERE uid = ?", (uid,)).fetchone()
     if row is not None and row["sync_state"] == "pending":
         local = _flow_payload(row)

@@ -81,6 +81,22 @@ CREATE TABLE IF NOT EXISTS scripts (
     content_hash TEXT NOT NULL DEFAULT ''
 );
 
+-- 调试副本：终端上对某条已发布流程的本地编辑副本（每流程一份），单步调试跑副本内容；
+-- 提交后作为草稿写到 Hub 的 flow_drafts（由 Hub 侧发布），不直接改变生产脚本与全厂下发。
+CREATE TABLE IF NOT EXISTS script_debug_copies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    flow_uid TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    base_version INTEGER NOT NULL DEFAULT 0,
+    base_hub_revision INTEGER NOT NULL DEFAULT 0,
+    definition_json TEXT NOT NULL,
+    step_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    submitted_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_script_copies_flow ON script_debug_copies(flow_uid);
+
 CREATE TABLE IF NOT EXISTS mes_products (
     code TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -1056,6 +1072,21 @@ class Database:
                     "UPDATE protocol_configs SET label = ? WHERE name = ? AND (label IS NULL OR label = '')",
                     (preset["label"], name),
                 )
+            # 软件更新（P4 自助更新，存量迁移）：操作员/工程师账号的显式功能列表补 update；
+            # features 为 NULL 的账号走角色默认（默认列表里已含 update），不用动
+            for user_row in connection.execute("SELECT username, role, features FROM users").fetchall():
+                if user_row["role"] not in ("operator", "engineer") or not user_row["features"]:
+                    continue
+                try:
+                    granted = json.loads(user_row["features"])
+                except ValueError:
+                    continue
+                if isinstance(granted, list) and granted and "update" not in granted:
+                    granted.append("update")
+                    connection.execute(
+                        "UPDATE users SET features = ? WHERE username = ?",
+                        (json.dumps(granted), user_row["username"]),
+                    )
             # 自定义通讯项：按各自的协议类型与默认值合并（新增字段同样自动获得默认值）
             for row in connection.execute(
                 f"SELECT name, protocol, config_json FROM protocol_configs WHERE name NOT IN ({','.join('?' * len(builtin_names))})",

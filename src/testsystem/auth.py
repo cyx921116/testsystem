@@ -51,13 +51,15 @@ FEATURES: dict[str, str] = {
     "reports": "报告中心",
     "aging": "老化测试",
     "sync": "数据同步",
+    # 软件更新：自助更新入口对操作员/工程师开放（运行中禁装；接口粒度见 app._FEATURE_RULES）
+    "update": "软件更新",
 }
 
 #: 各角色的默认功能（users.features 为 NULL 时生效）：操作工保持最小生产闭环
 #: （生产测试与老化测试都是产线执行类功能），工程师默认开放技术调试类功能（不含 MES 集成与账号管理）
 ROLE_DEFAULT_FEATURES: dict[str, list[str]] = {
-    "operator": ["production", "reports", "aging"],
-    "engineer": ["production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash", "sync"],
+    "operator": ["production", "reports", "aging", "update"],
+    "engineer": ["production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash", "sync", "update"],
 }
 
 #: 默认账号：(用户名, 显示名, 角色, 初始密码环境变量名, 初始密码)。初始化时写入；

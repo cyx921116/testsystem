@@ -1,6 +1,6 @@
 """主数据服务端的数据备份与维护（对齐终端的同款能力）。
 
-覆盖：备份的建 / 列 / 下 / 删与权限（工程师只读）、维护清理真正消费看板设置的
+覆盖：备份的建 / 列 / 下 / 删与权限（默认仅管理员，分配 ``system`` 后开放）、维护清理真正消费看板设置的
 ``aging_pass_keep_days``（此前只有设置没有清理逻辑）、自动备份的 24 小时节奏、
 云端角色没有这组接口、恢复的按角色校验（终端备份与 hub 备份互不通用）。
 """
@@ -57,8 +57,8 @@ def test_backup_create_list_download_delete(tmp_path) -> None:
     assert client.get("/api/hub/backup/../secret/download").status_code == 404
 
 
-def test_backup_permissions_engineer_readonly(tmp_path) -> None:
-    """查询登录即可；建 / 删 / 清理是管理员（写接口默认收紧）。"""
+def test_backup_permissions_by_system_feature(tmp_path) -> None:
+    """备份与维护归 system 功能：默认仅管理员；管理员分配给工程师后可查、建、删，收回后恢复拒绝。"""
     db, app = make_hub(tmp_path)
     login(admin := TestClient(app))
     assert admin.post("/api/auth/users", json={
@@ -67,13 +67,22 @@ def test_backup_permissions_engineer_readonly(tmp_path) -> None:
     engineer = TestClient(app)
     login(engineer, "eng1", "engineer123")
 
-    assert engineer.get("/api/hub/backup").status_code == 200
+    assert engineer.get("/api/hub/backup").status_code == 403
     assert engineer.post("/api/hub/backup").status_code == 403
     assert engineer.post("/api/hub/maintenance/purge").status_code == 403
+
+    current = engineer.get("/api/auth/me").json()["user"]["features"]
+    assert admin.put("/api/auth/users/eng1/features", json={"features": current + ["system"]}).status_code == 200
+    assert engineer.get("/api/hub/backup").status_code == 200
+    assert engineer.post("/api/hub/backup").status_code == 201
     assert admin.post("/api/hub/backup").status_code == 201
     name = admin.get("/api/hub/backup").json()[0]["name"]
-    assert engineer.delete(f"/api/hub/backup/{name}").status_code == 403
-    assert admin.delete(f"/api/hub/backup/{name}").status_code == 200
+    assert engineer.delete(f"/api/hub/backup/{name}").status_code == 200
+
+    assert admin.put("/api/auth/users/eng1/features", json={"features": current}).status_code == 200
+    assert engineer.get("/api/hub/backup").status_code == 403
+    assert name not in [item["name"] for item in admin.get("/api/hub/backup").json()]
+    assert admin.post("/api/hub/backup").status_code == 201
 
 
 def test_maintenance_purge_consumes_aging_keep_days(tmp_path) -> None:

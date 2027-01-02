@@ -221,6 +221,11 @@ def test_flash_page_wiring_guards_against_regressions() -> None:
     assert "rowJobIds.value = [null]" not in text
     assert 'if (job.status === "QUEUED") return job.message ||' in text
 
+    # 烧录结束提示音：成功/失败跃迁处必须接到声音库（顶栏喇叭开关统一控制），取消不响
+    assert 'import { playFail, playPass } from "../lib/sound";' in text
+    assert 'if (finishedSound === "fail") playFail();' in text
+    assert 'else if (finishedSound === "pass") playPass();' in text
+
     start = text.index("function applySerialPorts(")
     end = text.index("let portSyncSeq", start)
     serial_fn = text[start:end]

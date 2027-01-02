@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# 不用 "# syntax=docker/dockerfile:1"：用 BuildKit 内置前端即可，避免构建前还要从 Docker Hub 拉 dockerfile 前端镜像
 # Pilot 生产测试系统 —— 主数据服务端（Hub）/ 云端汇总服务（Cloud）的 Linux 镜像（amd64 / arm64 通用）
 #
 # 同一个镜像、两种角色，靠启动参数区分（和 Windows / Linux 安装包是同一个程序）：

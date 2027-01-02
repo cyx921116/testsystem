@@ -239,6 +239,26 @@
           "value": "补偿前第1轮本轮起点 MPos Z=${b1_start_pos} mm，光栅 Z 通道已清零后实测基准 g0=${b1_g0} mm（4 次去极值均值实测值），方向系数=${z_direction}（目标 MPos = 本轮起点 + 方向系数 × 行程）"
         },
         {
+          "type": "set",
+          "variable": "bzd1",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "bze1",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "b1_mpos",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "b1_sp",
+          "value": []
+        },
+        {
           "type": "calc",
           "variable": "pre_pos_20",
           "expression": "round(${b1_start_pos}+${z_direction}*20,4)"
@@ -417,16 +437,6 @@
               "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
             },
             {
-              "type": "assert",
-              "actual": "${sp_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                0.05
-              ],
-              "message": "补偿前第1轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止"
-            },
-            {
               "type": "calc",
               "variable": "gm_cur",
               "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
@@ -447,21 +457,6 @@
               "expression": "round(${pos} - ${gp_cur}, 4)"
             },
             {
-              "type": "print",
-              "label": "Z轴逐点走位记录",
-              "value": "补偿前第1轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
-            },
-            {
-              "type": "assert",
-              "actual": "${dev_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                5.0
-              ],
-              "message": "补偿前第1轮光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止"
-            },
-            {
               "type": "set",
               "variable": "bzd1",
               "value": "${gp_cur}",
@@ -472,8 +467,136 @@
               "variable": "bze1",
               "value": "${ev_cur}",
               "append": true
+            },
+            {
+              "type": "set",
+              "variable": "b1_mpos",
+              "value": "${mv_st.mpos.2}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "b1_sp",
+              "value": "${sp_cur}",
+              "append": true
+            },
+            {
+              "type": "print",
+              "label": "Z轴逐点走位记录",
+              "value": "补偿前第1轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${sp_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "补偿前第1轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止（该点已计入 Excel）"
+            },
+            {
+              "type": "assert",
+              "actual": "${dev_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "补偿前第1轮光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止（该点已计入 Excel）"
             }
           ]
+        }
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "sheet": "Z校准前第1轮",
+            "start_row": 1,
+            "start_col": 1,
+            "clear_range": "A1:L40",
+            "rows": [
+              [
+                "Z轴补偿前第1轮实测数据"
+              ],
+              [
+                "目标行程(mm)",
+                20,
+                40,
+                60,
+                80,
+                100,
+                100,
+                80,
+                60,
+                40,
+                20,
+                0
+              ],
+              [
+                "光栅相对行程gp(mm)",
+                "${bzd1}"
+              ],
+              [
+                "误差err=pos-gp(mm)",
+                "${bze1}"
+              ],
+              [
+                "到位MPos(mm)",
+                "${b1_mpos}"
+              ],
+              [
+                "4次采样极差(mm)",
+                "${b1_sp}"
+              ],
+              [
+                "本轮光栅清零基准g0(mm)",
+                "${b1_g0}"
+              ],
+              [
+                "说明",
+                "失败/中止时已测点全部保留；空白列表示尚未测到"
+              ]
+            ],
+            "merges": [
+              "A1:L1"
+            ],
+            "title_row": 1,
+            "bold_rows": [
+              1
+            ],
+            "widths": {
+              "A": 24
+            },
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · Z轴补偿前第1轮实测数据误差曲线",
+                "y_title": "误差(mm)",
+                "x_title": "目标行程(mm)",
+                "categories": "B2:L2",
+                "anchor": "B11",
+                "width": 30,
+                "height": 14,
+                "series": [
+                  {
+                    "title": "Z误差(mm)",
+                    "range": "B4:L4",
+                    "color": "#ef4444"
+                  }
+                ]
+              }
+            ]
+          },
+          "save_as": "xlsx_b1_z"
+        },
+        {
+          "type": "print",
+          "label": "Z轴Excel表格已生成",
+          "value": "Z轴补偿前第1轮实测数据（成功/失败/中止均已落盘已测数据，工作表：Z校准前第1轮）。Excel：${xlsx_b1_z.path}"
         }
       ]
     },
@@ -753,6 +876,26 @@
           "value": "补偿前第2轮本轮起点 MPos Z=${b2_start_pos} mm，光栅 Z 通道已清零后实测基准 g0=${b2_g0} mm（4 次去极值均值实测值），方向系数=${z_direction}（目标 MPos = 本轮起点 + 方向系数 × 行程）"
         },
         {
+          "type": "set",
+          "variable": "bzd2",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "bze2",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "b2_mpos",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "b2_sp",
+          "value": []
+        },
+        {
           "type": "calc",
           "variable": "pre_pos_20",
           "expression": "round(${b2_start_pos}+${z_direction}*20,4)"
@@ -931,16 +1074,6 @@
               "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
             },
             {
-              "type": "assert",
-              "actual": "${sp_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                0.05
-              ],
-              "message": "补偿前第2轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止"
-            },
-            {
               "type": "calc",
               "variable": "gm_cur",
               "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
@@ -961,21 +1094,6 @@
               "expression": "round(${pos} - ${gp_cur}, 4)"
             },
             {
-              "type": "print",
-              "label": "Z轴逐点走位记录",
-              "value": "补偿前第2轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
-            },
-            {
-              "type": "assert",
-              "actual": "${dev_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                5.0
-              ],
-              "message": "补偿前第2轮光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止"
-            },
-            {
               "type": "set",
               "variable": "bzd2",
               "value": "${gp_cur}",
@@ -986,6 +1104,43 @@
               "variable": "bze2",
               "value": "${ev_cur}",
               "append": true
+            },
+            {
+              "type": "set",
+              "variable": "b2_mpos",
+              "value": "${mv_st.mpos.2}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "b2_sp",
+              "value": "${sp_cur}",
+              "append": true
+            },
+            {
+              "type": "print",
+              "label": "Z轴逐点走位记录",
+              "value": "补偿前第2轮 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${sp_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "补偿前第2轮单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止（该点已计入 Excel）"
+            },
+            {
+              "type": "assert",
+              "actual": "${dev_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "补偿前第2轮光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止（该点已计入 Excel）"
             }
           ]
         },
@@ -1085,6 +1240,102 @@
           "type": "print",
           "label": "补偿前两轮完成与脉冲写入",
           "value": "Z 轴补偿前两轮（第1/2轮各自独立手调起点并清零实测基准：第1轮起点=${b1_start_pos} g0=${b1_g0}，第2轮起点=${b2_start_pos} g0=${b2_g0}）；正反向共 11 个正式测点两轮均值过原点 LSQ 斜率 s0=${z_sl}，gamma_steps_per_mm 由 ${b_ppm} 改为 ${z_ppm_new}（已写入并 reset 回零；过冲 2mm 未参与计算）。"
+        }
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "sheet": "Z校准前第2轮",
+            "start_row": 1,
+            "start_col": 1,
+            "clear_range": "A1:L40",
+            "rows": [
+              [
+                "Z轴补偿前第2轮实测与脉冲记录"
+              ],
+              [
+                "目标行程(mm)",
+                20,
+                40,
+                60,
+                80,
+                100,
+                100,
+                80,
+                60,
+                40,
+                20,
+                0
+              ],
+              [
+                "光栅相对行程gp(mm)",
+                "${bzd2}"
+              ],
+              [
+                "误差err=pos-gp(mm)",
+                "${bze2}"
+              ],
+              [
+                "到位MPos(mm)",
+                "${b2_mpos}"
+              ],
+              [
+                "4次采样极差(mm)",
+                "${b2_sp}"
+              ],
+              [
+                "补偿前第1轮误差(mm)",
+                "${bze1}"
+              ],
+              [
+                "第2轮光栅清零基准g0(mm)",
+                "${b2_g0}"
+              ]
+            ],
+            "merges": [
+              "A1:L1"
+            ],
+            "title_row": 1,
+            "bold_rows": [
+              1
+            ],
+            "widths": {
+              "A": 24
+            },
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · Z轴补偿前第2轮实测与脉冲记录误差曲线",
+                "y_title": "误差(mm)",
+                "x_title": "目标行程(mm)",
+                "categories": "B2:L2",
+                "anchor": "B11",
+                "width": 30,
+                "height": 14,
+                "series": [
+                  {
+                    "title": "Z误差(mm)",
+                    "range": "B4:L4",
+                    "color": "#d946ef"
+                  },
+                  {
+                    "title": "Z第1轮误差",
+                    "range": "B7:L7",
+                    "color": "#ef4444"
+                  }
+                ]
+              }
+            ]
+          },
+          "save_as": "xlsx_b2_z"
+        },
+        {
+          "type": "print",
+          "label": "Z轴Excel表格已生成",
+          "value": "Z轴补偿前第2轮实测与脉冲记录（成功/失败/中止均已落盘已测数据，工作表：Z校准前第2轮）。Excel：${xlsx_b2_z.path}"
         }
       ]
     },
@@ -1409,6 +1660,26 @@
           "value": "校准后校验本轮起点 MPos Z=${v_start_pos} mm，光栅 Z 通道已清零后实测基准 g0=${v_g0} mm（4 次去极值均值实测值），方向系数=${z_direction}（目标 MPos = 本轮起点 + 方向系数 × 行程）"
         },
         {
+          "type": "set",
+          "variable": "vd_z",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "ve_z",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "v_mpos",
+          "value": []
+        },
+        {
+          "type": "set",
+          "variable": "v_sp",
+          "value": []
+        },
+        {
           "type": "foreach",
           "items": "${vpl_z}",
           "variable": "pos",
@@ -1543,16 +1814,6 @@
               "expression": "round(max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]), 4)"
             },
             {
-              "type": "assert",
-              "actual": "${sp_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                0.05
-              ],
-              "message": "校准后校验单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止"
-            },
-            {
               "type": "calc",
               "variable": "gm_cur",
               "expression": "round(((${gx1}+${gx2}+${gx3}+${gx4})-max([${gx1},${gx2},${gx3},${gx4}])-min([${gx1},${gx2},${gx3},${gx4}]))/2, 4)"
@@ -1573,21 +1834,6 @@
               "expression": "round(${pos} - ${gp_cur}, 4)"
             },
             {
-              "type": "print",
-              "label": "Z轴逐点走位记录",
-              "value": "校准后校验 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
-            },
-            {
-              "type": "assert",
-              "actual": "${dev_cur}",
-              "operator": "between",
-              "expected": [
-                0,
-                5.0
-              ],
-              "message": "校准后校验光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止"
-            },
-            {
               "type": "set",
               "variable": "vd_z",
               "value": "${gp_cur}",
@@ -1598,6 +1844,43 @@
               "variable": "ve_z",
               "value": "${ev_cur}",
               "append": true
+            },
+            {
+              "type": "set",
+              "variable": "v_mpos",
+              "value": "${mv_st.mpos.2}",
+              "append": true
+            },
+            {
+              "type": "set",
+              "variable": "v_sp",
+              "value": "${sp_cur}",
+              "append": true
+            },
+            {
+              "type": "print",
+              "label": "Z轴逐点走位记录",
+              "value": "校准后校验 序号(从0起)=${p_idx}：表格行程=${pos} mm，目标MPos=${tm_cur} mm，到位MPos=${mv_st.mpos.2} mm，光栅相对行程=${gp_cur} mm，误差=${ev_cur} mm"
+            },
+            {
+              "type": "assert",
+              "actual": "${sp_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                0.05
+              ],
+              "message": "校准后校验单点 4 次光栅采样极差超过 0.05mm（现场振动/干扰噪声过大），已中止（该点已计入 Excel）"
+            },
+            {
+              "type": "assert",
+              "actual": "${dev_cur}",
+              "operator": "between",
+              "expected": [
+                0,
+                5.0
+              ],
+              "message": "校准后校验光栅相对行程与表格行程偏差超过 5mm（见紧邻上方逐点走位记录），已中止（该点已计入 Excel）"
             }
           ]
         },
@@ -1634,73 +1917,65 @@
           "default": "${z_ppm_new}"
         },
         {
+          "type": "print",
+          "label": "校准后单次 ISO 校验结果",
+          "value": "Z 轴校准后单次校验（ISO 全行程等间距步距 20mm、正反向共 11 点，测量前已清零实测基准）：本轮起点 MPos=${v_start_pos} mm、基准 g0=${v_g0} mm，gamma_steps_per_mm 当前=${a_ppm} steps/mm；最大误差=${vz_me} mm（判据 ≤0.02），最大回差=${vz_mb} mm。Excel 收尾自动写入：光栅尺数据/${sn}.xlsx"
+        },
+        {
+          "type": "assert",
+          "actual": "${vz_me}",
+          "operator": "lte",
+          "expected": 0.02,
+          "message": "Z 轴校准后 ISO 校验最大误差应 ≤ 0.02 mm（单趟校验结果已写入 Excel、曲线与报告）"
+        }
+      ],
+      "cleanup_actions": [
+        {
           "type": "execute",
           "operation": "write_excel",
           "params": {
-            "path": "光栅尺数据/${sn}_Z轴丝杆.xlsx",
+            "path": "光栅尺数据/${sn}.xlsx",
+            "sheet": "Z校准后ISO校验",
             "start_row": 1,
             "start_col": 1,
-            "sheet": "ZISO校验数据",
-            "title_row": 1,
+            "clear_range": "A1:L40",
             "rows": [
               [
-                "${sn} · Z轴丝杆校准后 ISO 等间距单次校验（正向趋近+反向趋近）"
+                "Z轴校准后ISO校验实测数据"
               ],
               [
-                "项目",
+                "目标行程(mm)",
                 0,
                 20,
                 40,
                 60,
                 80,
                 100,
-                "80（反向）",
-                "60（反向）",
-                "40（反向）",
-                "20（反向）",
-                "0（反向）"
+                80,
+                60,
+                40,
+                20,
+                0
               ],
               [
-                "光栅相对行程 gp",
-                "${vd_z.0}",
-                "${vd_z.1}",
-                "${vd_z.2}",
-                "${vd_z.3}",
-                "${vd_z.4}",
-                "${vd_z.5}",
-                "${vd_z.6}",
-                "${vd_z.7}",
-                "${vd_z.8}",
-                "${vd_z.9}",
-                "${vd_z.10}"
+                "光栅相对行程gp(mm)",
+                "${vd_z}"
               ],
               [
-                "误差 err=pos-gp",
-                "${ve_z.0}",
-                "${ve_z.1}",
-                "${ve_z.2}",
-                "${ve_z.3}",
-                "${ve_z.4}",
-                "${ve_z.5}",
-                "${ve_z.6}",
-                "${ve_z.7}",
-                "${ve_z.8}",
-                "${ve_z.9}",
-                "${ve_z.10}"
+                "误差err=pos-gp(mm)",
+                "${ve_z}"
               ],
               [
-                "每点回差 bl",
-                "${vz_bl.0}",
-                "${vz_bl.1}",
-                "${vz_bl.2}",
-                "${vz_bl.3}",
-                "${vz_bl.4}",
-                "${vz_bl.5}",
-                "${vz_bl.6}",
-                "${vz_bl.7}",
-                "${vz_bl.8}",
-                "${vz_bl.9}",
-                "${vz_bl.10}"
+                "到位MPos(mm)",
+                "${v_mpos}"
+              ],
+              [
+                "4次采样极差(mm)",
+                "${v_sp}"
+              ],
+              [
+                "每点回差bl(mm)",
+                "${vz_bl}"
               ],
               [
                 "最大误差(mm)",
@@ -1711,30 +1986,42 @@
                 "${vz_mb}"
               ]
             ],
-            "merges": [],
+            "merges": [
+              "A1:L1"
+            ],
+            "title_row": 1,
             "bold_rows": [
-              0,
               1
             ],
-            "blue_cols": [],
             "widths": {
-              "A": 22
+              "A": 24
             },
-            "number_format": "0.0000"
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · Z轴校准后ISO校验实测数据误差曲线",
+                "y_title": "误差(mm)",
+                "x_title": "目标行程(mm)",
+                "categories": "B2:L2",
+                "anchor": "B11",
+                "width": 30,
+                "height": 14,
+                "series": [
+                  {
+                    "title": "Z误差(mm)",
+                    "range": "B4:L4",
+                    "color": "#22c55e"
+                  }
+                ]
+              }
+            ]
           },
-          "save_as": "z_xlsx_verify"
+          "save_as": "xlsx_v_z"
         },
         {
           "type": "print",
-          "label": "校准后单次 ISO 校验结果",
-          "value": "Z 轴校准后单次校验（ISO 全行程等间距步距 20mm、正反向共 11 点，测量前已清零实测基准）：本轮起点 MPos=${v_start_pos} mm、基准 g0=${v_g0} mm，gamma_steps_per_mm 当前=${a_ppm} steps/mm；最大误差=${vz_me} mm（判据 ≤0.02），最大回差=${vz_mb} mm。Excel：${z_xlsx_verify.path}"
-        },
-        {
-          "type": "assert",
-          "actual": "${vz_me}",
-          "operator": "lte",
-          "expected": 0.02,
-          "message": "Z 轴校准后 ISO 校验最大误差应 ≤ 0.02 mm（单趟校验结果已写入 Excel、曲线与报告）"
+          "label": "Z轴Excel表格已生成",
+          "value": "Z轴校准后ISO校验实测数据（成功/失败/中止均已落盘已测数据，工作表：Z校准后ISO校验）。Excel：${xlsx_v_z.path}"
         }
       ]
     }

@@ -57,15 +57,19 @@ def test_v2_six_scripts_static_structure_and_constraints(axis: str, alarm_guard:
     db_path = ROOT / "src" / "data" / "testsystem.db"
     flow = builder.build_flow(axis, alarm_guard=alarm_guard)
     compiled = builder.compile_for_db(db_path, flow)
-    assert [s["id"] for s in compiled["steps"]] == [
-        f"lead_comp_{ax}_pre1", f"lead_comp_{ax}_pre2", f"lead_comp_{ax}_verify",
-    ]
+    expected_ids = [f"lead_comp_{ax}_pre1", f"lead_comp_{ax}_pre2", f"lead_comp_{ax}_verify"]
+    if axis == "Y":
+        expected_ids = [f"lead_comp_{ax}_atc_off", *expected_ids, f"lead_comp_{ax}_atc_restore"]
+    assert [s["id"] for s in compiled["steps"]] == expected_ids
     out_path = ROOT / "data" / f"{compiled['name']}.json"
     assert out_path.exists()
     assert json.loads(out_path.read_text(encoding="utf-8")) == compiled
 
-    pre1, pre2, verify = compiled["steps"]
-    for st in (pre1, pre2, verify):
+    by_step = {s["id"]: s for s in compiled["steps"]}
+    pre1 = by_step[f"lead_comp_{ax}_pre1"]
+    pre2 = by_step[f"lead_comp_{ax}_pre2"]
+    verify = by_step[f"lead_comp_{ax}_verify"]
+    for st in compiled["steps"]:
         assert len(st["actions"]) <= 50 and st["retries"] == 0 and st["on_fail"] == "stop"
         for lp in [a for a in st["actions"] if a["type"] == "foreach"]:
             assert len(lp["actions"]) <= 50
@@ -163,8 +167,29 @@ def test_v2_six_scripts_static_structure_and_constraints(axis: str, alarm_guard:
     # 6. 全程无 config_get（raw+extract 容错），脉冲只在 pre2 写一次且键名正确
     all_exec = [a for a in _walk([act for st in compiled["steps"] for act in st["actions"]]) if a["type"] == "execute"]
     assert all(a["operation"] != "config_get" for a in all_exec)
-    sets = [a for a in all_exec if a["operation"] == "config_set"]
+    sets = [a for a in all_exec if a["operation"] == "config_set" and a["params"].get("key") == PPM_KEYS[axis]]
     assert len(sets) == 1 and sets[0]["params"]["key"] == PPM_KEYS[axis]
+
+    if axis == "Y":
+        atc_off = by_step["lead_comp_y_atc_off"]
+        atc_restore = by_step["lead_comp_y_atc_restore"]
+        off_set = next(a for a in atc_off["actions"] if a.get("operation") == "config_set")
+        off_idx = next(i for i, a in enumerate(atc_off["actions"]) if a.get("operation") == "config_set")
+        reset_idx = next(i for i, a in enumerate(atc_off["actions"]) if a.get("operation") == "reset")
+        home_idx = next(i for i, a in enumerate(atc_off["actions"]) if a.get("operation") == "home")
+        assert off_set["params"]["key"] == "atc.operating_mode" and str(off_set["params"]["value"]) == "0"
+        assert off_idx < reset_idx < home_idx
+        assert atc_off is compiled["steps"][0] and atc_restore is compiled["steps"][-1]
+
+        restore_ops = [(a.get("operation"), a.get("params") or {}) for a in atc_restore["actions"] if a["type"] == "execute"]
+        assert restore_ops[0][0] == "config_set" and restore_ops[0][1]["key"] == "atc.operating_mode" and str(restore_ops[0][1]["value"]) == "1"
+        assert restore_ops[1] == ("raw", {"command": "config-get sd atc.operating_mode", "timeout_ms": 10000})
+        raw_str = json.dumps(atc_restore["actions"], ensure_ascii=False)
+        assert "sd: atc.operating_mode is set to 1" in raw_str and "拉走" in raw_str
+        assert any(a["type"] == "confirm" and "拉走" in a["message"] for a in atc_restore["actions"])
+        assert any(a.get("operation") == "config_set" and str(a["params"]["value"]) == "1" for a in verify["cleanup_actions"])
+    else:
+        assert compiled["steps"][0]["id"] == f"lead_comp_{ax}_pre1"
 
 
 def test_manual_jog_grating_axis_unit_and_compiler() -> None:
@@ -479,7 +504,8 @@ def _run_v2_sim(
 
 def _assert_common_v2_run(res: dict[str, Any], axis: str) -> None:
     assert res["run_status"] == "PASS", [(i["item_name"], i["status"], i["message"]) for i in res["items"]]
-    assert len(res["items"]) == 3 and all(i["status"] == "PASS" for i in res["items"])
+    expected_count = 5 if axis == "Y" else 3
+    assert len(res["items"]) == expected_count and all(i["status"] == "PASS" for i in res["items"])
     # wire 级运动指令全部 G91G0 且不带 F（速度用固件默认 seek_rate）
     assert res["gcode_moves"], "未捕获到流程运动 G 代码"
     assert all(cmd.startswith("G91G0") and "F" not in cmd for cmd in res["gcode_moves"]), res["gcode_moves"][:10]
@@ -496,7 +522,13 @@ def _assert_common_v2_run(res: dict[str, Any], axis: str) -> None:
     assert res["gr_calls"].count(f"清零{axis}轴") == 3
     # 首次上电无脉冲参数：全程不调用 config_get，只在补偿后写一次本轴脉冲参数
     assert res["config_get_calls"] == []
-    assert len(res["ppm_set_calls"]) == 1 and res["ppm_set_calls"][0]["key"] == PPM_KEYS[axis]
+    ppm_sets = [c for c in res["ppm_set_calls"] if c["key"] == PPM_KEYS[axis]]
+    assert len(ppm_sets) == 1 and ppm_sets[0]["key"] == PPM_KEYS[axis]
+    atc_vals = [str(c["value"]) for c in res["ppm_set_calls"] if c["key"] == "atc.operating_mode"]
+    if axis == "Y":
+        assert atc_vals[0] == "0" and len(atc_vals) >= 2 and all(v == "1" for v in atc_vals[1:])
+    else:
+        assert atc_vals == []
 
 
 def test_x_plain_v2_full_sim_g0_default_speed_and_own_channel(tmp_path: Path, monkeypatch) -> None:

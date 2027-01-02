@@ -313,7 +313,14 @@ def build_from_database(db_path: str | Path = ROOT / "src" / "data" / "testsyste
         raise SystemExit("数据库缺少脚本 id=22 或 id=23")
     raw22 = json.loads(row22[0])
     raw23 = json.loads(row23[0])
-    atc_transformed = atc_cal.transform_flow(raw22, raw23)
+    atc_json_path = ROOT / "data" / f"{ATC_FLOW_NAME}.json"
+    if raw22.get("name") == ATC_FLOW_NAME:
+        atc_source = raw22
+    elif atc_json_path.is_file():
+        atc_source = json.loads(atc_json_path.read_text(encoding="utf-8"))
+    else:
+        atc_source = raw22
+    atc_transformed = atc_cal.transform_flow(atc_source, raw23)
     qtc_flow = build_qtc_calibration_flow(atc_transformed)
     compiled = atc_cal.compile_for_db(db_path, qtc_flow)
     return compiled, qtc_flow
@@ -323,11 +330,92 @@ def write_json(compiled: dict, path: str | Path = DEFAULT_JSON_OUT) -> str:
     return atc_cal.write_json_script(compiled, path)
 
 
+def update_database(
+    db_path: str | Path = ROOT / "src" / "data" / "testsystem.db",
+    script_id: int = 22,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """把指定脚本（默认 id=22 原校准标定）原地升级为 QTC 手动快换校准标定，保留 uid/工站并入队 Hub 同步。"""
+    from testsystem.compiler import lint_script
+    from testsystem.hubsync import master as hub_master
+
+    db_path = Path(db_path).resolve()
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute("SELECT * FROM scripts WHERE id = ?", (script_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise SystemExit(f"数据库 {db_path} 中不存在 scripts.id={script_id}")
+
+    pm = row["product_model"] or "05-MA_A1S"
+    sc = row["station_code"] or ""
+    atc_json_path = ROOT / "data" / f"{ATC_FLOW_NAME}.json"
+    raw22_now = json.loads(row["definition_json"])
+    if raw22_now.get("name") == ATC_FLOW_NAME:
+        atc_source = raw22_now
+    elif atc_json_path.is_file():
+        atc_source = json.loads(atc_json_path.read_text(encoding="utf-8"))
+    else:
+        atc_source = raw22_now
+    conn = sqlite3.connect(str(db_path))
+    try:
+        raw23 = conn.execute("SELECT definition_json FROM scripts WHERE id = 23").fetchone()[0]
+    finally:
+        conn.close()
+    flow = build_qtc_calibration_flow(atc_cal.transform_flow(atc_source, json.loads(raw23)))
+    flow["product_model"], flow["station_code"] = pm, sc
+    compiled = atc_cal.compile_for_db(db_path, flow)
+    warnings = lint_script(compiled)
+
+    info = {
+        "script_id": script_id, "name": compiled["name"], "product_model": pm, "station_code": sc,
+        "old_version": int(row["version"]), "new_version": int(row["version"]) + 1,
+        "step_count": len(compiled["steps"]), "lint_warnings": warnings, "dry_run": dry_run,
+    }
+    if dry_run:
+        return info
+
+    from testsystem.utils import utc_now
+
+    now = utc_now()
+    backup_dir = db_path.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = now.replace(":", "").replace("-", "").replace(".", "")
+    backup_path = backup_dir / f"script{script_id}-v{row['version']}-before-qtc-cal-{stamp}.json"
+    backup_path.write_text(
+        json.dumps({
+            "id": script_id, "name": row["name"], "version": row["version"], "backed_up_at": now,
+            "definition": json.loads(row["definition_json"]),
+        }, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    info["backup"] = str(backup_path)
+
+    with __import__("testsystem.database", fromlist=["Database"]).Database(db_path).transaction() as tconn:
+        tconn.execute(
+            "UPDATE scripts SET name = ?, product_model = ?, station_code = ?, version = version + 1, enabled = 1, "
+            "definition_json = ?, step_count = ?, updated_at = ? WHERE id = ?",
+            (compiled["name"], pm, sc, json.dumps(compiled, ensure_ascii=False), len(compiled["steps"]), now, script_id),
+        )
+        hub_master.enqueue_flow(tconn, script_id)
+    info["json_out"] = write_json(compiled, DEFAULT_JSON_OUT)
+    return info
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="由 ATC 校准标定生成 QTC 手动换刀版校准标定 JSON（不改数据库）")
+    parser = argparse.ArgumentParser(description="由 ATC 校准标定生成 QTC 手动换刀版校准标定 JSON；--apply-db 原地更新数据库校准脚本")
     parser.add_argument("--db", default=str(ROOT / "src" / "data" / "testsystem.db"))
     parser.add_argument("--json-out", default=str(DEFAULT_JSON_OUT))
+    parser.add_argument("--apply-db", action="store_true", help="把数据库中指定脚本原地更新为 QTC 校准标定")
+    parser.add_argument("--script-id", type=int, default=22, help="--apply-db 要原地更新的脚本 id（默认 22）")
+    parser.add_argument("--dry-run", action="store_true", help="配合 --apply-db 只校验不落库")
     args = parser.parse_args()
+    if args.apply_db:
+        print(json.dumps(update_database(args.db, args.script_id, dry_run=args.dry_run), ensure_ascii=False, indent=2))
+        return
     compiled, _ = build_from_database(args.db)
     out = write_json(compiled, args.json_out)
     from testsystem.compiler import lint_script

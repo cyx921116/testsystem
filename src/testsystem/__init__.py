@@ -13,7 +13,8 @@ cloud-data/ 数据目录、testsystem-cloud.conf 配置）；``--restore <备份
 ``--log-level`` 临时覆盖配置（优先级见 config.py）。
 
 三种角色是同一个程序、同一套启动流程，差别只在配置文件名、默认端口、默认数据目录、PID 文件名、
-健康检查里报的服务名和随包的启动脚本名（见 ``_ROLE_MODES``）。
+健康检查里报的服务名和随包的启动脚本名（见 ``_ROLE_MODES``）。发布包只带终端的启动脚本：Hub / 云端已迁到
+NAS 容器部署（packaging/docker/），``--hub`` / ``--cloud`` 仍可手动运行，但 ``launcher`` 为 None、没有随包脚本。
 
 目录布局（打包版）：程序在 ``<发布包目录>/testsystem/``，数据目录（``data/``、``hub-data/``、``cloud-data/``）
 与配置文件放在发布包目录下、与程序目录并列——在线更新只换程序目录，数据原地不动。0.15.1 及更早的版本
@@ -46,7 +47,8 @@ _STILL_ACTIVE = 259  # Windows GetExitCodeProcess 的“仍在运行”退出码
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 #: 三种运行角色的差异项：配置文件名、默认端口、默认数据目录名、PID 文件名、健康检查里的服务名、
-#: 随包的启动脚本名（启动失败时提示用）、数据库文件名（判断数据目录里有没有数据用）
+#: 随包的启动脚本名（启动失败时提示用；Hub / 云端已迁到 NAS 容器部署、发布包不带其启动脚本，为 None）、
+#: 数据库文件名（判断数据目录里有没有数据用）
 _ROLE_MODES = {
     "terminal": {
         "flag": None,
@@ -67,7 +69,7 @@ _ROLE_MODES = {
         "pid": "testsystem-hub.pid",
         "service": "hub",
         "label": "主数据服务端（Hub）",
-        "launcher": "启动主服务端.bat",
+        "launcher": None,
         "db": "hub.db",
     },
     "cloud": {
@@ -78,7 +80,7 @@ _ROLE_MODES = {
         "pid": "testsystem-cloud.pid",
         "service": "hub",
         "label": "云端汇总服务（Cloud）",
-        "launcher": "启动云端服务.bat",
+        "launcher": None,
         "db": "hub.db",
     },
 }
@@ -658,10 +660,15 @@ def _require_writable_data_dir(settings: config.Settings, mode: dict[str, object
         return
     if os.name == "nt":
         cause = "常见原因：程序放在 C:\\Program Files 这类受保护目录下，又没有用管理员身份运行。"
+        launcher = mode["launcher"]
+        run_as_admin = (
+            f"  2. 右键「{launcher}」选「以管理员身份运行」；" if launcher
+            else "  2. 以管理员身份打开命令提示符后再运行本命令（Hub / 云端已改为 NAS 容器部署，发布包不再附带其启动脚本）；"
+        )
         options = [
             "  1. 把整个发布包拷到当前登录用户可写的普通目录再启动——推荐，数据目录会跟着一起走"
             "（比如在 C 盘根目录新建 C:\\Pilot\\，或放 C:\\Users\\Public\\ 下面）；",
-            f"  2. 右键「{mode['launcher']}」选「以管理员身份运行」；",
+            run_as_admin,
             "  3. 程序留在原处，启动时加 --data-dir <可写目录>（或改配置文件 [paths] 里的 data_dir）；"
             "新目录是空库，原数据目录里的内容要先拷过去。",
         ]

@@ -433,7 +433,7 @@ def create_device_router(ctx: Any, throttle: Any = None) -> APIRouter:
 
 
 def create_console_router(ctx: Any) -> APIRouter:
-    """控制台的管理接口（仅厂内 Hub；写操作默认只有管理员能用）。"""
+    """控制台的管理接口（仅厂内 Hub；需 ``terminals`` 功能，默认仅管理员、可由管理员分配）。"""
     router = APIRouter(prefix="/api/hub/enrollment", tags=["Hub 终端自助接入"])
     db = ctx.identity
 

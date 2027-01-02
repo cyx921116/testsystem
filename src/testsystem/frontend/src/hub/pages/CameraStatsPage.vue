@@ -7,7 +7,7 @@ import { computed, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "../../lib/api";
 import { formatTime } from "../../lib/format";
-import { hasFeature, session } from "../../stores/session";
+import { hasFeature } from "../../stores/session";
 import { fmtInt, fmtMs, fmtNum, fmtPct, periodText } from "../format";
 import { usePolling } from "../composables/usePolling";
 import { useScope } from "../composables/useScope";
@@ -47,8 +47,8 @@ const { data, loading, busy, error, updatedAt, refresh } = usePolling<CameraStat
 
 const summary = computed(() => data.value?.summary ?? null);
 const steps = computed(() => data.value?.steps ?? []);
-const isAdmin = computed(() => session.user?.role === "admin");
-const canRepair = computed(() => !hubConsole.cloud && hasFeature("reports"));
+const canTrash = computed(() => hasFeature("reports_trash"));
+const canRepair = computed(() => !hubConsole.cloud && hasFeature("repairs"));
 const modal = reactive({ open: false, no: "", site: "" });
 
 function applyPrefix() {
@@ -275,7 +275,7 @@ function openReport(entry: CameraFailureItem) {
     </div>
 
     <HubReportModal
-      :open="modal.open" :report-no="modal.no" :site="modal.site" :is-admin="isAdmin" :can-repair="canRepair"
+      :open="modal.open" :report-no="modal.no" :site="modal.site" :can-trash="canTrash" :can-repair="canRepair"
       @close="modal.open = false" @changed="refresh"
     />
   </div>
