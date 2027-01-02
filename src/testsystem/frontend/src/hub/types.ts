@@ -875,6 +875,8 @@ export interface Device {
   last_seen_at: string | null;
   enabled: boolean;
   created_at: string;
+  /** 脚本下发范围：all=全量 / station=仅本工站 */
+  flow_scope?: string;
 }
 
 /** 终端自助接入的接入方式：关闭（只能手动登记）/ 开放接入（不用码）/ 接入码 */

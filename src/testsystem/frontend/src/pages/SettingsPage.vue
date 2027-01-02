@@ -70,7 +70,18 @@ onBeforeRouteLeave(async () => {
 });
 
 /** 把后端返回的设置填进两张表单，并记下“已保存”的样子（用来提示有没有没保存的修改）。 */
+const policySources = ref<Record<string, string>>({});
+
+async function loadPolicySources() {
+  try {
+    policySources.value = await api<Record<string, string>>("/api/policy-sources");
+  } catch {
+    policySources.value = {};
+  }
+}
+
 function applySettings(settings: StationSettings) {
+  void loadPolicySources();
   data.settings = settings;
   policy.station = settings.station_id || "";
   policy.operator = settings.operator || "";
@@ -342,6 +353,7 @@ onMounted(() => {
           <div class="config-grid">
             <div class="field">
               <label for="setting-station">工位编号</label>
+              <span class="src-badge" :class="'src-' + (policySources['station_id'] || 'default')" :title="policySources['station_id'] === 'hub' ? '值来自主服务端策略模板（本机未覆盖）' : policySources['station_id'] === 'local' ? '本机覆盖：主服务端模板不再自动改这个值' : '使用内置默认值'">{ policySources['station_id'] === 'hub' ? 'Hub 模板' : policySources['station_id'] === 'local' ? '本机覆盖' : '默认' }</span>
               <select id="setting-station" v-model="policy.station" required>
                 <option v-for="option in stationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
               </select>
@@ -358,16 +370,19 @@ onMounted(() => {
           <div class="config-grid">
             <div class="field span-2">
               <label for="setting-sn-pattern">SN 正则校验规则</label>
+              <span class="src-badge" :class="'src-' + (policySources['sn_pattern'] || 'default')" :title="policySources['sn_pattern'] === 'hub' ? '值来自主服务端策略模板（本机未覆盖）' : policySources['sn_pattern'] === 'local' ? '本机覆盖：主服务端模板不再自动改这个值' : '使用内置默认值'">{ policySources['sn_pattern'] === 'hub' ? 'Hub 模板' : policySources['sn_pattern'] === 'local' ? '本机覆盖' : '默认' }</span>
               <input id="setting-sn-pattern" v-model="policy.snPattern" class="mono" required spellcheck="false">
               <small>扫到的 SN 必须匹配该规则才会放行。默认：字母或数字开头，4~64 位，可含 . _ -</small>
             </div>
             <div class="field">
               <label for="setting-max-retests">失败复测次数上限（0–20）</label>
+              <span class="src-badge" :class="'src-' + (policySources['max_retests'] || 'default')">{{ policySources['max_retests'] === 'hub' ? 'Hub 模板' : policySources['max_retests'] === 'local' ? '本机覆盖' : '默认' }}</span>
               <input id="setting-max-retests" v-model.number="policy.maxRetests" type="number" min="0" max="20" step="1">
               <small>测试失败的 SN 允许复测的次数，0 表示失败后禁止复测；已合格的 SN 始终禁止重复测试</small>
             </div>
             <div class="field">
               <label for="setting-sn-hub-guard">Hub 集中 SN 防重</label>
+              <span class="src-badge" :class="'src-' + (policySources['sn_hub_guard'] || 'default')">{{ policySources['sn_hub_guard'] === 'hub' ? 'Hub 模板' : policySources['sn_hub_guard'] === 'local' ? '本机覆盖' : '默认' }}</span>
               <select id="setting-sn-hub-guard" v-model="policy.snHubGuard" :disabled="policy.snOfflinePolicy === 'forbid'">
                 <option :value="true">开启（连上 Hub 时已测 SN 与在测占用由 Hub 统一判定）</option>
                 <option :value="false">关闭（只按本机本地已测记录判定）</option>
@@ -376,6 +391,7 @@ onMounted(() => {
             </div>
             <div class="field">
               <label for="setting-sn-offline-policy">未连接 Hub 时的 SN 策略</label>
+              <span class="src-badge" :class="'src-' + (policySources['sn_offline_policy'] || 'default')">{{ policySources['sn_offline_policy'] === 'hub' ? 'Hub 模板' : policySources['sn_offline_policy'] === 'local' ? '本机覆盖' : '默认' }}</span>
               <select id="setting-sn-offline-policy" v-model="policy.snOfflinePolicy"
                 @change="policy.snOfflinePolicy === 'forbid' && (policy.snHubGuard = true)">
                 <option value="local">按本机本地规则（默认）</option>
@@ -386,6 +402,7 @@ onMounted(() => {
             </div>
             <div class="field">
               <label for="setting-max-parallel">最大并行测试数（1–32）</label>
+              <span class="src-badge" :class="'src-' + (policySources['max_parallel_tests'] || 'default')">{{ policySources['max_parallel_tests'] === 'hub' ? 'Hub 模板' : policySources['max_parallel_tests'] === 'local' ? '本机覆盖' : '默认' }}</span>
               <input id="setting-max-parallel" v-model.number="policy.maxParallelTests" type="number" min="1" max="32" step="1">
               <small>仅限制本机总并发。同一台电脑每个工站同时运行一个生产测试。同一工站可由多台独立终端同时测试不同 SN。</small>
             </div>
@@ -614,4 +631,12 @@ onMounted(() => {
 
 .audit-filter { padding: 14px 18px; border-bottom: 1px solid var(--border); }
 @media (max-width: 720px) { .audit-filter { padding: 12px 14px; } }
+/* 策略来源徽标：Hub 模板 / 本机覆盖 / 默认 */
+.src-badge {
+  display: inline-flex; align-items: center; margin-left: 8px; padding: 0 8px; height: 18px;
+  border-radius: 5px; font-size: 10.5px; font-weight: 700; vertical-align: middle;
+}
+.src-badge.src-hub { background: var(--primary-soft); color: var(--primary-strong); border: 1px solid var(--primary-border); }
+.src-badge.src-local { background: rgba(63, 210, 127, .12); color: #6ee7b7; border: 1px solid rgba(63, 210, 127, .35); }
+.src-badge.src-default { background: var(--surface-3); color: var(--text-3); }
 </style>

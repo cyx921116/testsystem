@@ -403,7 +403,25 @@ def create_live_router(ctx: HubContext) -> APIRouter:
             )
             # 在同一个写事务里读：心跳返回的版本一定不早于这次心跳之前提交的任何变更
             latest = int(connection.execute("SELECT COALESCE(MAX(revision), 0) FROM changes").fetchone()[0])
-        return {"ok": True, "server_time": now, "latest_revision": latest}
+        identity = {
+            "station_code": device["station_code"],
+            "name": device["name"],
+            "flow_scope": device["flow_scope"] if "flow_scope" in device.keys() else "all",
+        }
+        template_raw = ctx.identity.setting("policy_template")
+        try:
+            template = json.loads(template_raw) if template_raw else None
+        except ValueError:
+            template = None
+        return {
+            "ok": True,
+            "server_time": now,
+            "latest_revision": latest,
+            # 指派身份与全局策略模板随心跳捎带：终端不一致时按这里的内容更新本地（P3）
+            "identity": identity,
+            "policy_template": template,
+            "policy_revision": int(ctx.identity.setting("policy_template_revision") or 0),
+        }
 
     @router.get("/api/hub/live")
     def live() -> dict[str, Any]:

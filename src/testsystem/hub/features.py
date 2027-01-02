@@ -105,6 +105,9 @@ _PATH_RULES: tuple[tuple[frozenset[str], str, frozenset[str]], ...] = (
     # 终端管理与自助接入（设备列表 GET 也给系统更新页读取终端版本用；写只给 terminals）
     (_WRITE_METHODS, "/api/hub/devices", frozenset({"terminals"})),
     (_READ_METHODS, "/api/hub/devices", frozenset({"terminals", "update"})),
+    # 全局策略模板（Hub → 终端下发执行策略默认值）：管理与查看同终端管理
+    (_WRITE_METHODS, "/api/hub/policy-template", frozenset({"terminals"})),
+    (_READ_METHODS, "/api/hub/policy-template", frozenset({"terminals"})),
     (_ALL_METHODS, "/api/hub/enrollment", frozenset({"terminals"})),
 
     # 站点（站点清单 GET 留给云端顶栏站点切换下拉，登录即可读；增删改需 sites）、上报、更新、系统维护

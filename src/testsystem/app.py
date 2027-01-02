@@ -246,6 +246,8 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("*", "/api/scripts", frozenset({"scripts"})),
     # 调试副本：编辑/提交/放弃走流程编排功能（单步调试跑副本也在这里面）
     ("*", "/api/script-copies", frozenset({"scripts"})),
+    # 策略来源（本机覆盖 vs Hub 模板）：登录即可读，编辑器/设置页都用来标注
+    ("GET", "/api/policy-sources", None),
     ("GET", "/api/mes/products", None),
     ("GET", "/api/mes/stations", None),
     ("*", "/api/mes", frozenset({"mes"})),
@@ -3404,6 +3406,8 @@ def get_settings() -> dict[str, Any]:
 
 #: 这几项是工位策略的必填项：纯空白 strip 后会变成空串落库，SN 校验失效后所有扫码预检都被拦，生产直接阻断
 _REQUIRED_SETTING_LABELS = {"station_id": "终端工位", "operator": "默认操作员", "sn_pattern": "SN 校验规则"}
+# 策略类设置项：Hub「策略模板」可下发默认值；本机显式保存过的项标记 source=local，模板不再自动覆盖
+POLICY_SETTING_KEYS = ("sn_pattern", "max_retests", "sn_hub_guard", "sn_offline_policy", "max_parallel_tests", "station_id")
 
 
 @app.put("/api/settings")
@@ -3429,10 +3433,18 @@ def save_settings(payload: SettingsPayload) -> dict[str, Any]:
             if not value and key in _REQUIRED_SETTING_LABELS:
                 raise HTTPException(422, f"{_REQUIRED_SETTING_LABELS[key]}不能为空")
         database.save_setting(key, value)
+        if key in POLICY_SETTING_KEYS:
+            database.save_setting(f"policy_source_{key}", "local")
     if "debug_mode" in changes:
         # 调试模式开关立刻作用于同步后台线程：开了就停推停拉停查找，关了马上恢复（不等下一轮轮询）
         sync_manager.config_changed()
     return get_settings()
+
+
+@app.get("/api/policy-sources")
+def get_policy_sources() -> dict[str, str]:
+    """各策略项的来源：default（内置默认）/ hub（Hub 模板下发）/ local（本机显式设置）。"""
+    return {key: (database.setting(f"policy_source_{key}") or "default") for key in POLICY_SETTING_KEYS}
 
 
 @app.get("/api/mes/config")

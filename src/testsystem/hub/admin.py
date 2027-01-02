@@ -19,6 +19,8 @@ from ..backup import BackupError
 from ..hubsync.client import HubError
 from ..utils import _utc_text, attachment_headers
 from ..version import APP_VERSION
+import json
+import re
 from . import devices as device_service
 from .config import site_code
 from .devices import SITE_WIDE
@@ -31,6 +33,20 @@ class DevicePayload(BaseModel):
 
     station_code: str = Field(min_length=1, max_length=64)
     name: str = Field(default="", max_length=120)
+
+
+class DeviceIdentityPayload(BaseModel):
+    """指派终端身份：绑定工站 / 别名 / 脚本下发范围（all=全量 / station=仅本工站）。"""
+
+    station_code: str = Field(min_length=1, max_length=64)
+    name: str = Field(default="", max_length=120)
+    flow_scope: str = Field(default="all", pattern="^(all|station)$")
+
+
+class PolicyTemplatePayload(BaseModel):
+    """全局策略模板：Hub 下发给终端的执行策略默认值（终端工程师可本机覆盖）。"""
+
+    template: dict[str, Any] = Field(default_factory=dict)
 
 
 class EnabledPayload(BaseModel):
@@ -234,6 +250,81 @@ def create_admin_router(ctx: Any) -> APIRouter:
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
             return {"device": device, "token": token}
+
+        @router.put("/devices/{station_code}/identity")
+        def update_device_identity(
+            station_code: str,
+            payload: DeviceIdentityPayload,
+            device_pk: int | None = Query(default=None, gt=0),
+            device_id: str = Query(default="", max_length=64),
+        ) -> dict[str, Any]:
+            """指派终端身份：绑定工站 / 终端别名 / 脚本下发范围。
+
+            工站必须在主数据里且启用（同工站可绑多台终端）；改动即生效——
+            终端在下一个心跳（≤15 秒）拿到指派，断链的终端重连握手时对齐。
+            """
+            master = ctx.data_for(site_code())
+            station = master.one("SELECT code, enabled FROM stations WHERE code = ?", (payload.station_code,))
+            if station is None or not station["enabled"]:
+                raise HTTPException(422, f"目标工站 {payload.station_code} 不存在或已停用：先到「产品与工站」登记并启用")
+            try:
+                device = device_service.update_identity(
+                    ctx.identity,
+                    station_code,
+                    site_code(),
+                    device_pk=device_pk,
+                    device_id=device_id,
+                    new_station_code=payload.station_code,
+                    name=payload.name,
+                    flow_scope=payload.flow_scope,
+                )
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            return device
+
+        @router.get("/policy-template")
+        def get_policy_template() -> dict[str, Any]:
+            """全局策略模板：Hub 下发给终端的执行策略默认值。"""
+            raw = ctx.identity.setting("policy_template")
+            template = json.loads(raw) if raw else {}
+            return {"template": template, "revision": int(ctx.identity.setting("policy_template_revision") or 0)}
+
+        @router.put("/policy-template")
+        def save_policy_template(payload: PolicyTemplatePayload) -> dict[str, Any]:
+            """保存全局策略模板：值逐项校验（与终端本机设置同一套约束），保存即在下个心跳下发。"""
+            allowed = {"sn_pattern", "max_retests", "sn_hub_guard", "sn_offline_policy", "max_parallel_tests"}
+            template = {key: payload.template[key] for key in allowed if key in payload.template}
+            if "sn_pattern" in template:
+                try:
+                    re.compile(str(template["sn_pattern"]))
+                except re.error as exc:
+                    raise HTTPException(422, f"SN 正则表达式无效：{exc}") from exc
+            if "max_retests" in template:
+                try:
+                    value = int(template["max_retests"])
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(422, "失败复测次数上限必须是 0–20 的整数") from exc
+                if not 0 <= value <= 20:
+                    raise HTTPException(422, "失败复测次数上限必须是 0–20 的整数")
+                template["max_retests"] = value
+            if "max_parallel_tests" in template:
+                try:
+                    value = int(template["max_parallel_tests"])
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(422, "最大并行测试数必须是 1–32 的整数") from exc
+                if not 1 <= value <= 32:
+                    raise HTTPException(422, "最大并行测试数必须是 1–32 的整数")
+                template["max_parallel_tests"] = value
+            if "sn_offline_policy" in template and template["sn_offline_policy"] not in ("local", "allow", "forbid"):
+                raise HTTPException(422, "离线 SN 策略仅支持 local / allow / forbid")
+            if "sn_hub_guard" in template:
+                template["sn_hub_guard"] = bool(template["sn_hub_guard"])
+            revision = int(ctx.identity.setting("policy_template_revision") or 0) + 1
+            ctx.identity.save_setting("policy_template", json.dumps(template, ensure_ascii=False))
+            ctx.identity.save_setting("policy_template_revision", revision)
+            return {"ok": True, "template": template, "revision": revision}
 
         @router.post("/devices/{station_code}/token")
         def rotate_token(

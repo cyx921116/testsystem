@@ -11,6 +11,7 @@ import { toast } from "../../stores/toast";
 import { STATE_TEXT, fmtAgo, fmtTime } from "../format";
 import { usePolling } from "../composables/usePolling";
 import { hubOptions, loadOptions } from "../stores/options";
+import { data, loadMasterData } from "../../stores/data";
 import type { Device, EnrollmentCode, EnrollmentMode, EnrollmentSettings, Live, Terminal, TerminalState } from "../types";
 import Icon from "../Icon.vue";
 import Panel from "../components/Panel.vue";
@@ -35,6 +36,45 @@ const MODES: { value: EnrollmentMode; label: string; text: string }[] = [
 ];
 
 const devices = ref<Device[]>([]);
+
+// ---------- 指派终端身份：绑定工站 / 别名 / 脚本下发范围（P3/P4b） ----------
+const assignOpen = ref(false);
+const assignBusy = ref(false);
+const assignTarget = ref<Device | null>(null);
+const assignStation = ref("");
+const assignName = ref("");
+const assignScope = ref<"all" | "station">("all");
+
+function openAssign(item: Device) {
+  assignTarget.value = item;
+  assignStation.value = item.station_code;
+  assignName.value = item.name || "";
+  assignScope.value = item.flow_scope === "station" ? "station" : "all";
+  void loadMasterData();
+  assignOpen.value = true;
+}
+
+const assignStationOptions = computed(() =>
+  data.master.stations.filter((item) => item.enabled).map((item) => ({ value: item.code, label: `${item.code} · ${item.name}` })));
+
+async function saveAssign() {
+  const target = assignTarget.value;
+  if (!target || assignBusy.value) return;
+  assignBusy.value = true;
+  try {
+    const saved = await api<Device>(
+      `/api/hub/devices/${encodeURIComponent(target.station_code)}/identity?device_pk=${target.id}`,
+      { method: "PUT", body: { station_code: assignStation.value, name: assignName.value, flow_scope: assignScope.value } },
+    );
+    assignOpen.value = false;
+    toast(`已指派：${saved.name || saved.station_code} → 工站 ${saved.station_code}（终端心跳即拿到指派）`, "success");
+    await load();
+  } catch (failure) {
+    toast((failure as Error).message, "error");
+  } finally {
+    assignBusy.value = false;
+  }
+}
 const loading = ref(true);
 const error = ref("");
 const form = reactive({ station_code: "", name: "" });
@@ -432,6 +472,7 @@ function lastSeen(seconds: number | null | undefined, fallback: string | null): 
                 <td>{{ lastSeen(stateOf(item)?.last_seen_s, item.last_seen_at) }}</td>
                 <td><span class="badge" :class="item.enabled ? 'badge-pass' : 'badge-pending'">{{ item.enabled ? "启用" : "停用" }}</span></td>
                 <td class="num actions">
+                  <button class="text-button" type="button" @click="openAssign(item)">指派</button>
                   <button class="text-button" type="button" @click="rotate(item)">重置 token</button>
                   <button class="text-button" :class="{ danger: item.enabled }" type="button" @click="toggle(item)">{{ item.enabled ? "停用" : "启用" }}</button>
                 </td>
@@ -444,6 +485,41 @@ function lastSeen(seconds: number | null | undefined, fallback: string | null): 
     </div>
 
     <TokenModal :open="token.open" :kind="token.kind" :code="token.code" :token="token.value" @close="token.open = false" />
+
+    <!-- 指派终端身份：绑定工站 / 别名 / 下发范围 -->
+    <div v-if="assignOpen" class="assign-scrim" @click="!assignBusy && (assignOpen = false)">
+      <div class="assign-card" @click.stop>
+        <h3>指派终端身份</h3>
+        <p class="assign-sub">
+          {{ assignTarget?.name || assignTarget?.device_id || "终端" }} 当前绑定：{{ assignTarget?.station_code }}
+          <template v-if="assignTarget?.flow_scope"> · 下发范围 {{ assignTarget.flow_scope === "station" ? "仅本工站" : "全部流程" }}</template>
+        </p>
+        <div class="field">
+          <label for="assign-station">绑定工站</label>
+          <select id="assign-station" v-model="assignStation" class="input">
+            <option v-for="option in assignStationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+          </select>
+          <small>仅列出已启用的工站；同一工站可绑多台终端。终端在线时下一个心跳即拿到指派</small>
+        </div>
+        <div class="field">
+          <label for="assign-name">终端别名</label>
+          <input id="assign-name" v-model="assignName" class="input" maxlength="120" placeholder="如：产线A·校准1号">
+          <small>看板、下发明细、终端顶栏均显示此别名；主机名降级为次要信息</small>
+        </div>
+        <div class="field">
+          <label for="assign-scope">脚本下发范围</label>
+          <select id="assign-scope" v-model="assignScope" class="input">
+            <option value="all">全部流程（默认：终端收全库）</option>
+            <option value="station">仅本工站（防呆：别的工站的流程不落地）</option>
+          </select>
+          <small>按工站过滤时，绑定其他工站的流程不会同步到这台终端</small>
+        </div>
+        <div class="assign-actions">
+          <button class="btn btn-ghost" type="button" :disabled="assignBusy" @click="assignOpen = false">取消</button>
+          <button class="btn btn-primary" type="button" :disabled="assignBusy" @click="saveAssign">{{ assignBusy ? "保存中…" : "保存指派" }}</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -470,4 +546,13 @@ td.actions { white-space: nowrap; }
   .enroll-codes .form-grid { grid-template-columns: 1fr; }
   .enroll-codes .form-actions .btn { width: 100%; }
 }
+/* 指派终端身份弹窗 */
+.assign-scrim { position: fixed; inset: 0; z-index: 120; background: rgba(3, 6, 10, .7); backdrop-filter: blur(3px); display: flex; align-items: flex-start; justify-content: center; padding-top: 12vh; }
+.assign-card { width: 500px; max-width: 94vw; background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: 12px; padding: 18px 20px; box-shadow: 0 16px 40px rgba(0, 0, 0, .55); }
+.assign-card h3 { font-size: 14.5px; margin-bottom: 4px; }
+.assign-sub { color: var(--text-3); font-size: 12px; margin: 0 0 12px; }
+.assign-card .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+.assign-card .field label { font-size: 12px; color: var(--text-2); font-weight: 600; }
+.assign-card .field small { font-size: 10.5px; color: var(--text-4); line-height: 1.5; }
+.assign-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 </style>

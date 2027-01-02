@@ -148,6 +148,10 @@ class HubDatabase(Database):
                 except ValueError:
                     count = 0
                 connection.execute("UPDATE flows SET step_count = ? WHERE uid = ?", (count, row["uid"]))
+        # devices 补 flow_scope（脚本下发范围：all=全量 / station=仅本工站）
+        device_columns = _columns(connection, "devices")
+        if device_columns and "flow_scope" not in device_columns:
+            connection.execute("ALTER TABLE devices ADD COLUMN flow_scope TEXT NOT NULL DEFAULT 'all'")
         # v3：全量数据上行补的列（新表由 SCHEMA 直接建，这里只给已有表加列）
         #   reports：MES 上传结果（尝试次数 / 成功时间 / 响应摘要）
         _add_columns(

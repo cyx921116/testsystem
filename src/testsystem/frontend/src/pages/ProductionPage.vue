@@ -94,6 +94,16 @@ watch(selectedStation, (value) => {
   if (!priming) rememberStation(value || "");
 });
 
+/**
+ * 默认工站：主服务端指派（station_id_source=hub）时锁定指派工站，不再沿用本机记忆；
+ * 操作员仍可临时切换（rememberStation 只在本机，重启/重开回默认）。没有指派时走原三级回退。
+ */
+function defaultStation(): string {
+  const settings = data.settings as Record<string, unknown> | undefined;
+  if (settings?.station_id_source === "hub" && settings.station_id) return String(settings.station_id);
+  return savedStation() || data.settings?.station_id || "";
+}
+
 // ---------- 索引候选 ----------
 
 const candidates = computed(() => data.scripts.filter((script) => script.enabled));
@@ -163,7 +173,7 @@ function ensureSelection() {
   const stations = stationOptions.value;
   if (!stations.includes(selectedStation.value || "")) {
     // 工位记忆优先：这台电脑上次用的工位，其次才是工位策略的终端默认工站
-    const preferred = savedStation() || data.settings?.station_id || "";
+    const preferred = defaultStation();
     selectedStation.value = stations.includes(preferred) ? preferred : (stations[0] || "");
     selectedScriptId.value = null;
   }
@@ -181,7 +191,7 @@ watch([productOptions, stationOptions, matches], ensureSelection);
 
 function onProductChange() {
   const stations = stationOptions.value;
-  const preferredStation = savedStation() || data.settings?.station_id || "";
+  const preferredStation = defaultStation();
   const preferred = preferredStation && stations.includes(preferredStation) ? preferredStation : stations[0] || "";
   if (!stations.includes(selectedStation.value)) selectedStation.value = preferred;
   ensureSelection();
@@ -602,7 +612,7 @@ async function initScripts(settingsReady: Promise<unknown> = Promise.resolve(), 
     await Promise.all([loadScripts(), settingsReady]);
     if (token !== initSeq || userInteracted) return;
     const list = candidates.value;
-    const station = savedStation() || data.settings?.station_id || "";
+    const station = defaultStation();
     // 没有终端工站（station 为空）时，“绑定的”就是不限工站的流程
     const bound = list.filter((item) => (item.station_code || "") === station);
     // 终端工站绑定了多个流程时，按「产品 + 工站」记住的那条认领，不按列表顺序随手取第一条
@@ -890,9 +900,17 @@ onMounted(async () => {
   loadDashboard();
   if (mountTicket === initSeq && !userInteracted) {
     // 恢复这台电脑上次用的工位：要在恢复活动运行之前做，恢复过滤按当前选中的工位来
-    const saved = savedStation();
-    if (saved && stationOptions.value.includes(saved)) {
-      selectedStation.value = saved;
+    const assigned = (data.settings as Record<string, unknown> | undefined)?.station_id_source === "hub"
+      ? String((data.settings as Record<string, unknown> | undefined)?.station_id || "")
+      : "";
+    if (assigned && stationOptions.value.includes(assigned)) {
+      // 主服务端指派的工站：默认锁定（本机记忆只算临时切换）
+      selectedStation.value = assigned;
+    } else {
+      const saved = savedStation();
+      if (saved && stationOptions.value.includes(saved)) {
+        selectedStation.value = saved;
+      }
     }
     const seq = scanSeq;
     try {

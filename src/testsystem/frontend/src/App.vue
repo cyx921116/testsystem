@@ -149,6 +149,11 @@ const groups = computed(() =>
 );
 /** 顶栏工位号：这台电脑执行台记住的工位优先（多工位并行时各电脑各测各的），否则用工位策略默认工站。 */
 const stationCode = computed(() => data.rememberedStation || data.settings?.station_id || "STATION-01");
+/** 主服务端指派工站后，操作员临时切到别的工位干活时在顶栏标注「临时」 */
+const stationIsTemporary = computed(() => {
+  const settings = data.settings as Record<string, unknown> | undefined;
+  return settings?.station_id_source === "hub" && !!data.rememberedStation && data.rememberedStation !== settings.station_id;
+});
 /** 工站全名：主数据里该工位号对应的工站名称（与生产页「测试工站」下拉的显示一致）；主数据没有这个工位号时为空，顶栏只显示工位号。 */
 const stationName = computed(() => data.master.stations.find((item) => item.code === stationCode.value)?.name || "");
 
@@ -248,6 +253,7 @@ watch(() => session.user, (user) => {
           >
             <i :class="{ offline: !serverOk }" />
             <b>工位 {{ stationCode }}<span v-if="stationName" class="st-name"> · {{ stationName }}</span></b>
+            <span v-if="stationIsTemporary" class="st-temp" title="本机临时切换的工位；接入身份以主服务端指派为准">临时</span>
             <em :class="{ offline: !serverOk }">{{ serverOk ? "就绪" : "服务断开" }}</em>
           </span>
         </div>
