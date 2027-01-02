@@ -195,6 +195,10 @@ def create_app(
     auth.cookie_name = "pilot_hub_session" if role == "hub" else "pilot_cloud_session"
     artifacts = storage or ArtifactStorage(artifacts_dir())
     ctx = HubContext(db, artifacts, role=role, sites_dir=sites_dir, firmware_root=firmware_root, update_root=update_root)
+    # 数据导出中心（P6）：后台任务管理器，导出文件落在数据目录 exports/<task_id>/
+    from .export_center import ExportManager, create_export_router
+
+    ctx.exports = ExportManager(db, artifacts, hub_config.artifacts_dir().parent / "exports")
     if role == "hub":
         ctx.uplink = UplinkManager(db, db.path.parent, artifacts)
         ctx.journal = ctx.uplink.journal
@@ -311,6 +315,7 @@ def create_app(
     hub.include_router(create_enroll_router(ctx, throttle))
     hub.include_router(create_master_router(ctx))
     hub.include_router(create_flow_draft_router(ctx))
+    hub.include_router(create_export_router(ctx))
     hub.include_router(create_relay_router(ctx))
     hub.include_router(create_ingest_router(ctx))
     # 实时状态与看板统计：云端本期不转发终端心跳，实时接口在那里只返回“不支持”

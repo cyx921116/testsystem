@@ -108,6 +108,9 @@ _PATH_RULES: tuple[tuple[frozenset[str], str, frozenset[str]], ...] = (
     # 全局策略模板（Hub → 终端下发执行策略默认值）：管理与查看同终端管理
     (_WRITE_METHODS, "/api/hub/policy-template", frozenset({"terminals"})),
     (_READ_METHODS, "/api/hub/policy-template", frozenset({"terminals"})),
+    # 数据导出中心（P6）：建任务/下载/删除给报告功能持有者（拍板：工程师可导）
+    (_WRITE_METHODS, "/api/exports", frozenset({"reports"})),
+    (_READ_METHODS, "/api/exports", frozenset({"reports"})),
     (_ALL_METHODS, "/api/hub/enrollment", frozenset({"terminals"})),
 
     # 站点（站点清单 GET 留给云端顶栏站点切换下拉，登录即可读；增删改需 sites）、上报、更新、系统维护
