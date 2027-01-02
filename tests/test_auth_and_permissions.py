@@ -119,8 +119,8 @@ def test_engineer_role_and_feature_assignment(isolated_api: Database) -> None:
 
     catalog = admin.get("/api/auth/features").json()
     assert {item["key"] for item in catalog["features"]} >= {"production", "scripts", "mes", "reports", "aging"}
-    # 操作工与工程师的默认功能都含老化测试（产线执行类功能）
-    assert catalog["role_defaults"]["operator"] == ["production", "reports", "aging"]
+    # 操作工与工程师的默认功能都含老化测试（产线执行类功能）与自助软件更新（生产空闲时可自更）
+    assert catalog["role_defaults"]["operator"] == ["production", "reports", "aging", "update"]
 
     created = admin.post("/api/auth/users", json={
         "username": "eng1",
@@ -130,7 +130,7 @@ def test_engineer_role_and_feature_assignment(isolated_api: Database) -> None:
     })
     assert created.status_code == 201, created.text
     assert set(created.json()["features"]) == {
-        "production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash", "sync",
+        "production", "reports", "aging", "scripts", "protocols", "manual", "firmware", "flash", "sync", "update",
     }
 
     engineer = TestClient(app_module.app)
