@@ -3869,6 +3869,12 @@ class CarveraProtocol(BaseProtocol):
         if operation == "upload_tfcard_bundle":
             self._require_not_halted(timeout, "TF 卡整包上传（upload）", self.SILENT_HINTS["upload"])
             return self._upload_tfcard_bundle(params, timeout)
+        if operation == "tfcard_sync":
+            self._require_not_halted(timeout, "TF 卡清单同步（sync）", self.SILENT_HINTS["upload"])
+            return self._tfcard_sync(params, timeout)
+        if operation == "tfcard_verify":
+            self._require_not_halted(timeout, "TF 卡校验（verify）", self.SILENT_HINTS["upload"])
+            return self._tfcard_verify(params, timeout)
         if operation == "tfcard_check":
             return self._tfcard_check(params)
         if operation == "discover":
@@ -4908,6 +4914,223 @@ class CarveraProtocol(BaseProtocol):
             "files": uploaded,
             "bytes": uploaded_bytes,
             "summary": f"TF 卡文件包已覆盖上传到 {remote_root}：{uploaded}/{len(files)} 个文件全部成功，共 {uploaded_bytes} 字节（卡上同名文件已直接替换）",
+        }
+
+    # ---- 出货 TF 卡清单同步/校验（P7）：machine_files/<机型>/ 为唯一事实源，逐文件 md5sum 比对 ----
+    # 固件实证（docs/A1S_TFCARD_UPGRADE.md + 1.0.9/master 源码 SimpleShell.cpp:435）：ls 对点前缀名
+    # 直接跳过（.md5/.lz/.VCal 等永远不可见），而 md5sum/download 按精确路径无任何过滤——所以逐文件
+    # 校验统一走 md5sum（点前缀文件同样可校验），ls 只承担「卡已挂载」粗检（tfcard_check）。
+
+    def _tfcard_manifest(self, variant: str, source_dir_raw: str) -> list[tuple[str, Path, int, str]]:
+        """扫描出货卡源目录生成清单：[(相对路径, 本地路径, 字节数, md5)]。"""
+        import hashlib
+
+        if source_dir_raw:
+            root = Path(source_dir_raw)
+        else:
+            # machine_files/<机型>/ 下取机型子目录；现场覆盖目录（data/machine_files）优先
+            root = None
+            for base in (Path(data_dir()) / "machine_files", _bundled_machine_files_dir()):
+                candidate = base / variant
+                if candidate.is_dir():
+                    root = candidate
+                    break
+            if root is None:
+                raise ProtocolError(
+                    f"找不到出货 TF 卡源目录 machine_files/{variant}（数据目录与程序内置都没有）；"
+                    "把文件放到该目录后重试"
+                )
+        if not root.is_dir():
+            raise ProtocolError(f"出货 TF 卡源目录不存在：{root}")
+        manifest: list[tuple[str, Path, int, str]] = []
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                continue
+            data = path.read_bytes()
+            manifest.append((rel, path, len(data), hashlib.md5(data).hexdigest()))
+        if not manifest:
+            raise ProtocolError(f"出货 TF 卡源目录为空：{root}")
+        return manifest
+
+    def _tfcard_sync(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
+        """出货 TF 卡清单同步：扫描 machine_files/<机型>/，逐文件与卡上 md5sum 比对，差异才上传。
+
+        只增改不删（卡上多余的文件原样保留并计入报告的 extra 提示），重复执行幂等——
+        同一套流程既用于空卡初始化也用于复测。逐文件校验走 md5sum（点前缀文件同样可校验）；
+        进度按文件数上报。卡未挂载时直接给出 tfcard_check 的明确原因。
+        """
+        import time as _time
+
+        variant = str(params.get("variant") or "A1SATC").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", variant):
+            raise ProtocolError(f"TF 卡变体名称非法：{variant!r}")
+        remote_root = str(params.get("remote_root") or "/sd").strip().rstrip("/")
+        if not remote_root.startswith("/") or remote_root == "/" or ".." in remote_root.split("/"):
+            raise ProtocolError(f"TF 卡目标根目录非法：{remote_root!r}")
+        self._path_arg(remote_root)
+        source_dir = str(params.get("source_dir") or "").strip()
+        manifest = self._tfcard_manifest(variant, source_dir)
+        total_bytes = sum(size for _, _, size, _ in manifest)
+
+        probe = self._tfcard_check({"path": remote_root, "label": "TF 卡清单同步前检测", "timeout_ms": 8000})
+        if not probe.get("ok"):
+            raise ProtocolError(f"TF 卡清单同步中止：{probe.get('reason')}")
+
+        per_ms = int(params.get("per_file_timeout_ms") or 180000)
+        budget_ms = int(params.get("timeout_ms") or max(timeout_ms, 1500000))
+        deadline = _time.monotonic() + budget_ms / 1000.0
+        dirs_ready: set[str] = set()
+        results: list[dict[str, Any]] = []
+        uploaded = skipped = failed = 0
+        uploaded_bytes = 0
+        log_comm("EVT", f"开始 TF 卡清单同步 machine_files/{variant} → {remote_root}（{len(manifest)} 个文件）")
+        self.report_progress(0, f"共 {len(manifest)} 个文件，开始逐文件比对")
+
+        for index, (rel, local_path, size, md5) in enumerate(manifest):
+            remaining_ms = int((deadline - _time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                results.append({"path": rel, "action": "failed", "detail": f"超总预算 {budget_ms} ms，剩余文件未处理"})
+                failed += 1
+                break
+            target = f"{remote_root}/{rel}"
+            label = f"（{index + 1}/{len(manifest)}）{rel}"
+            self.report_progress(int(index * 100 / len(manifest)), f"{label}：比对中")
+            action = "uploaded"
+            detail = ""
+            try:
+                remote_md5, _text = self._remote_md5_hex(target, min(per_ms, max(5000, remaining_ms)))
+                if remote_md5 == md5:
+                    action = "skipped"
+                    detail = "md5 一致"
+                else:
+                    detail = "md5 不一致" if remote_md5 else "卡上不存在"
+            except ProtocolError as exc:
+                # md5sum 读不出来（文件不存在/目录还没建）视为需要上传；其他错误记失败。
+                # 文案两代固件/仿真器不同：file not found（仿真）· open file failed[P0]（真机）
+                text = str(exc)
+                lower = text.lower()
+                if "not exist" not in lower and "no such" not in lower and "file not found" not in lower and "open file failed" not in lower:
+                    results.append({"path": rel, "action": "failed", "detail": f"md5sum 失败：{text}"})
+                    failed += 1
+                    continue
+                remote_md5 = None
+                detail = "卡上不存在"
+            if action == "skipped":
+                results.append({"path": rel, "action": "skipped", "detail": "md5 一致，跳过"})
+                skipped += 1
+                continue
+            # 需要上传：父目录按深度补建（同一轮只建一次）
+            parts = rel.split("/")[:-1]
+            for idx in range(1, len(parts) + 1):
+                d = "/".join(parts[:idx])
+                if d not in dirs_ready:
+                    try:
+                        self.request(
+                            f"mkdir {self._path_arg(f'{remote_root}/{d}')}",
+                            timeout_ms=min(8000, max(1000, int((deadline - _time.monotonic()) * 1000))),
+                        )
+                    except ProtocolError as exc:
+                        if str(exc).startswith(self.TIMEOUT_MESSAGE):
+                            raise ProtocolError(f"TF 卡清单同步建目录失败（{d}）：{exc}") from exc
+                    dirs_ready.add(d)
+            progress_state = {"size": size, "label": label}
+
+            def file_progress(percent: int, message: str) -> tuple[int, str]:
+                overall = int((index + percent / 100) * 100 / len(manifest))
+                return min(99, overall), f"{label}：{message}"
+
+            try:
+                with self._remap_progress(file_progress):
+                    res = self._upload_file(
+                        {
+                            "local_path": str(local_path),
+                            "path": target,
+                            "skip_same": False,
+                            "timeout_ms": per_ms,
+                        },
+                        max(30000, min(per_ms, int((deadline - _time.monotonic()) * 1000))),
+                    )
+            except ProtocolError as exc:
+                results.append({"path": rel, "action": "failed", "detail": f"上传失败：{exc}"})
+                failed += 1
+                continue
+            got_size = int(res.get("size") or 0)
+            verify_md5, _ = self._remote_md5_hex(target, min(per_ms, max(5000, int((deadline - _time.monotonic()) * 1000))))
+            if got_size != size or (verify_md5 and verify_md5 != md5):
+                results.append({"path": rel, "action": "failed", "detail": "上传后复核不一致"})
+                failed += 1
+                continue
+            uploaded += 1
+            uploaded_bytes += size
+            results.append({"path": rel, "action": "uploaded", "detail": f"{detail}，已上传并复核"})
+
+        ok = failed == 0
+        summary = (
+            f"TF 卡清单同步完成：共 {len(manifest)} 个文件，新传/覆盖 {uploaded}，一致跳过 {skipped}"
+            + (f"，失败 {failed}" if failed else "")
+            + f"（源 machine_files/{variant}，共 {total_bytes} 字节）"
+        )
+        log_comm("EVT", f"TF 卡清单同步收尾 {summary}")
+        self.report_progress(100, summary)
+        return {
+            "ok": ok,
+            "variant": variant,
+            "remote_root": remote_root,
+            "total": len(manifest),
+            "uploaded": uploaded,
+            "skipped": skipped,
+            "failed": failed,
+            "bytes": uploaded_bytes,
+            "results": results,
+            "summary": summary,
+        }
+
+    def _tfcard_verify(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
+        """出货 TF 卡全量校验：对清单内每个文件做 md5sum 读回比对（兜底留证，不做任何写入）。"""
+        variant = str(params.get("variant") or "A1SATC").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", variant):
+            raise ProtocolError(f"TF 卡变体名称非法：{variant!r}")
+        remote_root = str(params.get("remote_root") or "/sd").strip().rstrip("/")
+        if not remote_root.startswith("/") or remote_root == "/" or ".." in remote_root.split("/"):
+            raise ProtocolError(f"TF 卡目标根目录非法：{remote_root!r}")
+        self._path_arg(remote_root)
+        source_dir = str(params.get("source_dir") or "").strip()
+        manifest = self._tfcard_manifest(variant, source_dir)
+        per_ms = int(params.get("per_file_timeout_ms") or 60000)
+        rows: list[dict[str, Any]] = []
+        mismatch: list[str] = []
+        for index, (rel, _local_path, size, md5) in enumerate(manifest):
+            self.report_progress(int(index * 100 / len(manifest)), f"校验（{index + 1}/{len(manifest)}）{rel}")
+            target = f"{remote_root}/{rel}"
+            try:
+                remote_md5, _text = self._remote_md5_hex(target, per_ms)
+            except ProtocolError as exc:
+                rows.append({"path": rel, "ok": False, "detail": f"读取失败：{exc}"})
+                mismatch.append(rel)
+                continue
+            if remote_md5 == md5:
+                rows.append({"path": rel, "ok": True, "detail": "md5 一致"})
+            else:
+                rows.append({"path": rel, "ok": False, "detail": f"md5 不一致（卡上 {remote_md5 or "—"}）"})
+                mismatch.append(rel)
+        ok = not mismatch
+        summary = (
+            f"TF 卡校验完成：{len(manifest) - len(mismatch)}/{len(manifest)} 个文件一致"
+            if ok
+            else f"TF 卡校验不一致：{len(mismatch)} 个文件异常（{'、'.join(mismatch[:5])}{'…' if len(mismatch) > 5 else ''}）"
+        )
+        self.report_progress(100, summary)
+        return {
+            "ok": ok,
+            "variant": variant,
+            "remote_root": remote_root,
+            "total": len(manifest),
+            "mismatch": mismatch,
+            "rows": rows,
+            "summary": summary,
         }
 
     def _upload_file(self, params: dict[str, Any], timeout_ms: int) -> dict[str, Any]:
