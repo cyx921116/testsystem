@@ -392,11 +392,12 @@ class SyncManager:
             if count == 0:
                 break
         self.sync_firmware(client)
-        try:
-            machine_files.apply_snapshot(self.db, client, Path(data_dir()) / "machine_files")
-        except (HubError, OSError, ValueError) as exc:
-            # 机器文件不是流程等待链的一环：失败只记日志，下一轮同步再试
-            logger.info("机器文件库同步暂缓：%.120s", exc)
+        if hasattr(client, "get_machine_files_manifest"):
+            try:
+                machine_files.apply_snapshot(self.db, client, Path(data_dir()) / "machine_files")
+            except (HubError, OSError, ValueError) as exc:
+                # 机器文件不是流程等待链的一环：失败只记日志，下一轮同步再试
+                logger.info("机器文件库同步暂缓：%.120s", exc)
         # 正常返回（哪怕没有变更）也说明连接是通的：之前“连不上”的提示不再成立。
         # 只在拉到东西时才清的话，主服务端恢复后空闲的终端会一直挂着旧错误
         self._clear_error()
