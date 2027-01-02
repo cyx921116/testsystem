@@ -31,6 +31,10 @@ import { toast } from "../stores/toast";
  * 主体左侧流程库（按产品分组，可搜索/筛选，可整栏收起）+ 右侧流程时间线 / JSON（共享同一份草稿，保存时后端编译固化版本）。
  */
 
+// 主服务端控制台的「脚本库」表格视图接管了流程库：外层传 hideLibrary 时本页只当编辑工作台（流程库整栏收起、开关隐藏），
+// 流程的选择由外层设置 hubMode.flowId，这里通过下面的 watch 打开对应流程。
+const props = defineProps<{ hideLibrary?: boolean }>();
+
 const draft = ref<any>(null);
 // 变量下拉（VariablePicker）从草稿收集流程变量与已读取信号；子组件通过 inject 读取
 provide("flowDefinition", draft);
@@ -278,7 +282,11 @@ function setSimpleMode(value: boolean) {
 
 // ---------- 流程库折叠 ----------
 // 头栏「流程库」按钮整栏收起 / 展开，给编辑器让出宽度；状态记忆在 localStorage。
-const libraryCollapsed = ref(storedFlag("pilot.scriptLibraryCollapsed"));
+// Hub 表格视图（hideLibrary）下强制收起且不显示开关。
+const libraryCollapsed = ref(storedFlag("pilot.scriptLibraryCollapsed") || !!props.hideLibrary);
+watch(() => props.hideLibrary, (hide) => {
+  if (hide) libraryCollapsed.value = true;
+});
 
 function toggleLibrary() {
   libraryCollapsed.value = !libraryCollapsed.value;
@@ -425,6 +433,10 @@ watch([draftId, isDirty, draftSavedAt], ([id, dirty, stamp]) => {
 watch(() => hubMode.flowReload, () => {
   if (hubMode.flowId !== null) void openScript(hubMode.flowId, true);
   else if (hubMode.enabled) resetRemovedDraft();
+});
+// Hub 脚本库表格（外层）选中流程时从外部打开：丢弃未保存修改的确认由外层做过，这里直接打开目标
+watch(() => hubMode.flowId, (id) => {
+  if (hubMode.enabled && id !== null && id !== draftId.value && !disposed) void openScript(id, false, true);
 });
 
 // ---------- 草稿打开/新建/复制/启停 ----------
@@ -1429,7 +1441,7 @@ function onSaveShortcut(event: KeyboardEvent) {
       <template v-if="draft">
         <header class="editor-head">
           <div class="editor-head-row">
-            <button class="lib-toggle" :class="{ active: !libraryCollapsed }" type="button" :title="libraryCollapsed ? '展开流程库' : '收起流程库，给编辑器让出宽度'" @click="toggleLibrary">
+            <button v-if="!hideLibrary" class="lib-toggle" :class="{ active: !libraryCollapsed }" type="button" :title="libraryCollapsed ? '展开流程库' : '收起流程库，给编辑器让出宽度'" @click="toggleLibrary">
               流程库 <span class="count-badge">{{ data.scripts.length }}</span>
             </button>
             <input class="editor-title" :value="draft.name || ''" placeholder="流程名称" aria-label="流程名称" spellcheck="false" @input="onMetaInput('name', $event)">

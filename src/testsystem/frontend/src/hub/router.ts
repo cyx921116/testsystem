@@ -54,7 +54,7 @@ export const navItems: readonly NavItem[] = [
   { path: "/stats/stations", name: "stations", title: "工站效率", subtitle: "在线、利用率、各状态时长、测试量与节拍", icon: "station-stats", feature: "stations", adminOnly: false, group: "data" },
   { path: "/stats/audit", name: "audit", title: "操作日志", subtitle: "终端与控制台上的操作：谁、在哪台、做了什么", icon: "audit", feature: "audit", adminOnly: false, group: "data" },
   { path: "/trace", name: "trace", title: "SN 追溯", subtitle: "一颗 SN 的扫码、测试、烧录、老化、维修全过程", icon: "search", feature: "trace", adminOnly: false, group: "data" },
-  { path: "/flows", name: "flows", title: "流程编排", subtitle: "编辑测试流程，发布后几秒内下发到全部终端", icon: "flow", feature: "scripts", adminOnly: false, group: "engineer" },
+  { path: "/flows", name: "flows", title: "脚本库", subtitle: "流程脚本资产管理：上传导入、版本与编辑入口统一管理", icon: "flow", feature: "scripts", adminOnly: false, group: "engineer" },
   { path: "/master", name: "master", title: "产品与工站", subtitle: "维护产品型号与工站主数据，保存即下发", icon: "factory", feature: "scripts", adminOnly: false, group: "engineer" },
   { path: "/comm-items", name: "comm-items", title: "通讯项目录", subtitle: "登记流程引用的通讯项（名字 / 协议 / 显示名）；连接参数在终端上填", icon: "signal", feature: "scripts", adminOnly: false, group: "engineer" },
   { path: "/firmware", name: "firmware", title: "固件仓库", subtitle: "上传固件并释放到全部终端，查看校验和与引用", icon: "chip", feature: "firmware", adminOnly: false, hubOnly: true, group: "engineer" },
