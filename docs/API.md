@@ -984,3 +984,61 @@ curl -s -b cookie.txt -H "Content-Type: application/json" \
 - 测试项收尾清理（`cleanup_actions`）之前的收尾屏障：测试项没通过（超时 / 断言失败 / 操作员终止 / 调试中止）时先等设备落定再执行清理动作；只在归零 / 换刀脚本进行中、或上一条指令没回 ok 且状态仍忙时等。
 - `warnings` 的判定口径：动作类指令 = Carvera 的 `goto` / `home` / `jog` / `config_and_run` 与开关量操作（`light_*`、`beep_*`、`air_blow_*`、`vacuum_*`、`*_fan_*`、`ext_out_*`、`tool_sensor_power_*`、`wp_change_power_*`、`set_aux_mode`、`set_work_position` 等），以及原始指令里的 `G0`~`G3`（可带 `G90`/`G91`/`G20`/`G21` 前缀）、`G28`、`G92`/`G10`、`M496.x`、`$H`、`M7xx`/`M8xx`（不含 `M89x`）、`M494.x`、`M322`~`M325`；读状态 = `status` / `diagnose` / `config_get` / `read_signals`，以及原始指令 `?` / `diagnose` / `config-get`；等待动作 = `wait_for` / `wait_motion` / `move` / `move_machine` / 换刀对刀探测类（驱动内部等到完成）/ `confirm` / `input` 等人工弹窗，延时 ≥ 0.5 秒只认可开关量、≥ 2 秒都认可。换刀 / 对刀 / `play` 这类驱动内部已等待完成的操作不当作动作类指令。
 
+## 29. 0.18.0 之后的改动（未发布，feat/flow-station-redesign 分支）
+
+流程脚本资产管理（P1）、工站部署页（P2）、终端调试副本（P2+）、身份与策略模板（P3/P4b）、自助更新（P4）、导出中心（P6）、机器文件库（P8）与 TF 卡清单同步动作（P7）的接口变化。功能叙述见 [CHANGELOG](CHANGELOG.md) 的「未发布」节。
+
+**新增接口（主服务端控制台，浏览器会话鉴权）**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/hub/policy-template` | 读全局策略模板（`{template, revision}`）：Hub 下发的执行策略默认值（SN 正则 / 复测上限 / 防重 / 离线策略 / 并行数），PUT 走同路径 |
+| PUT | `/api/hub/policy-template` | `{template}` 保存并推进 revision；校验 SN 正则可编译、复测 0~20、并行 1~32、离线策略枚举；权限同终端管理（terminals） |
+| PUT | `/api/hub/devices/{station_code}/identity` | 终端身份指派：`{station_code, name, flow_scope}`（`all`=全量下发 / `station`=仅本工站流程）；要求主工站存在且启用 |
+| GET | `/api/exports/types` | 数据导出中心支持的类型键 → 展示文案（report-zip / report-pdf / items / calibration / images / flash / aging） |
+| GET | `/api/exports` | 导出任务清单（新→旧，含进行中的进度；文件保留 7 天自动清理） |
+| POST | `/api/exports` | `{type, filters}` 创建导出任务（后台生成；filters：date_from/date_to/sn 前缀/status/include_debug/format）；未知类型 422；云端 403；权限挂 reports 功能 |
+| GET | `/api/exports/{task_id}` | 任务详情（status: queued/running/done/failed/expired + progress + result） |
+| GET | `/api/exports/{task_id}/download` | 下载产物（仅 done 状态有文件，未完成 404） |
+| DELETE | `/api/exports/{task_id}` | 删除任务与产物目录 |
+| GET | `/api/hub/machine-files` | 机器文件库全部机型清单（`[{model, revision, updated_at, files: [{path, sha256, bytes}]}]`） |
+| GET | `/api/hub/machine-files/{model}` | 单个机型库清单；不存在 404 |
+| PUT | `/api/hub/machine-files/{model}/file` | 上传单个文件：`?path=<库内相对路径>`，请求体是文件原始字节（与固件上传同形）；超过 512 MB 413 |
+| POST | `/api/hub/machine-files/{model}/zip` | 上传 zip 压缩包（请求体原始字节），成员路径逐个清洗后解包进库 |
+| DELETE | `/api/hub/machine-files/{model}` | 删除整个机型库 |
+| DELETE | `/api/hub/machine-files/{model}/file` | `?path=` 删除单文件并重建清单 |
+
+**新增接口（终端 ↔ 主服务端，设备 token）**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/v1/flows/{flow_uid}/draft` | 终端调试副本提交为 Hub 草稿：`{definition, base_revision, saved_by}` 写 `flow_drafts`（不进 changes 流）；base_revision 与当前不符 409（过时） |
+| DELETE | `/api/v1/flows/{flow_uid}/draft` | 撤回已提交的调试草稿 |
+| GET | `/api/v1/machine-files/manifest` | 全部机型库清单（终端按 sha256 比对只拉缺失/不一致） |
+| GET | `/api/v1/machine-files/file` | `?model=&path=` 下载库内一个文件；路径必须在清单内（防借道读任意文件），响应头 `X-Machine-File-Sha256` / `X-Machine-File-Size` |
+
+**新增接口（终端本机，浏览器会话鉴权）**
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/script-copies` | 调试副本列表（摘要，`?flow_uid=` 按流程过滤） |
+| POST | `/api/script-copies` | `{flow_uid, name}` 建副本（每流程唯一，重复 409）；Hub 离线 409 |
+| GET | `/api/script-copies/{copy_id}` | 副本详情（含 definition_json） |
+| PUT | `/api/script-copies/{copy_id}` | 保存副本内容（不动生产脚本） |
+| DELETE | `/api/script-copies/{copy_id}` | 放弃副本（已提交的先撤回 Hub 草稿） |
+| POST | `/api/script-copies/{copy_id}/submit` | 提交副本为 Hub 草稿（在线才能提交，离线 409） |
+| GET | `/api/policy-sources` | 六个工位策略字段的来源标注（`hub` 模板下发 / `local` 本机覆盖），登录即可读 |
+
+**变化的接口**
+
+| 接口 | 变化 |
+| --- | --- |
+| `POST /api/v1/status`（心跳） | 回包新增 `identity`（工站编号 / 名称 / `flow_scope`）与 `policy_template` / `policy_revision`；终端据此更新本机工站标识与策略默认值（本机覆盖过的字段不受模板影响） |
+| `PUT /api/settings`（终端） | 写入时按字段记录来源标记（`policy_source_<key>` = hub/local），`GET /api/settings` 原样返回 |
+| `POST /api/scripts/{id}/start` | 负载新增 `copy_id`：调试副本运行（executor 读副本 `script_snapshot_json`，不落生产脚本版本） |
+| `GET /api/update/status`、`POST /api/update/check`、`POST /api/update/install` | 权限从「仅管理员」放宽为 `update` 功能键（操作员 / 工程师默认都有；上传包 / 清理残留 / 自动检查开关仍仅管理员） |
+
+**黑盒路由表**
+
+- `blackbox_test/routes_main.json` 172 个接口、`routes_hub.json` 166 个、`routes_cloud.json` 111 个（`blackbox_test/export_routes.py` 重导）。
+
