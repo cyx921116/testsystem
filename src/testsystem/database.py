@@ -1072,6 +1072,21 @@ class Database:
                     "UPDATE protocol_configs SET label = ? WHERE name = ? AND (label IS NULL OR label = '')",
                     (preset["label"], name),
                 )
+            # 软件更新（P4 自助更新，存量迁移）：操作员/工程师账号的显式功能列表补 update；
+            # features 为 NULL 的账号走角色默认（默认列表里已含 update），不用动
+            for user_row in connection.execute("SELECT username, role, features FROM users").fetchall():
+                if user_row["role"] not in ("operator", "engineer") or not user_row["features"]:
+                    continue
+                try:
+                    granted = json.loads(user_row["features"])
+                except ValueError:
+                    continue
+                if isinstance(granted, list) and granted and "update" not in granted:
+                    granted.append("update")
+                    connection.execute(
+                        "UPDATE users SET features = ? WHERE username = ?",
+                        (json.dumps(granted), user_row["username"]),
+                    )
             # 自定义通讯项：按各自的协议类型与默认值合并（新增字段同样自动获得默认值）
             for row in connection.execute(
                 f"SELECT name, protocol, config_json FROM protocol_configs WHERE name NOT IN ({','.join('?' * len(builtin_names))})",
