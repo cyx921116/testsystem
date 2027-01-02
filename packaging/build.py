@@ -57,10 +57,10 @@ STATIC = ROOT / "src" / "testsystem" / "static"
 FRONTEND_SRC = ROOT / "src" / "testsystem" / "frontend" / "src"
 #: 前端源码比构建产物新出这么多秒才认定“忘了重新构建”（刚 git checkout 完时两者时间几乎相同，不算）
 STALE_TOLERANCE_SECONDS = 60
-WINDOWS_SCRIPTS = (
-    "启动.bat", "启动主服务端.bat", "启动云端服务.bat", "安装开机自启.bat", "取消开机自启.bat",
-    "启动主服务端常驻.bat", "安装Hub开机自启.bat", "取消Hub开机自启.bat", "配置Hub防火墙端口.bat", "选择本机工站.bat",
-)
+#: 随 Windows 发布包分发的启动脚本——只有终端的。Hub 已迁到 NAS（Docker，见 packaging/docker/），
+#: 云端同理：发布包不再带 Hub / 云端的任何启动脚本（启动主服务端*.bat、启动云端服务.bat、
+#: 安装/取消Hub开机自启.bat、配置Hub防火墙端口.bat 已从仓库删除），以后打包也不要再加回来。
+WINDOWS_SCRIPTS = ("启动.bat", "安装开机自启.bat", "取消开机自启.bat", "选择本机工站.bat")
 LINUX_FILES = ("install.sh", "uninstall.sh", "testsystem.service")
 
 
@@ -397,8 +397,9 @@ def assemble(version: str, tag: str) -> Path:
     built_executable = program / ("testsystem.exe" if tag.startswith("windows") else "testsystem")
     if not built_executable.is_file():
         raise SystemExit(f"找不到 {built_executable}：PyInstaller 没有产出程序目录，请看上面的打包输出")
-    # 随包附带的说明：终端部署步骤（DEPLOY）、主数据服务端的部署与操作（HUB_DEPLOY、HUB_CONSOLE）、云端汇总（CLOUD_HUB）
-    bundled_docs = ("DEPLOY.md", "HUB_DEPLOY.md", "CLOUD_HUB.md", "HUB_CONSOLE.md")
+    # 随包附带的说明只有终端部署步骤（DEPLOY）：Hub / 云端已迁到 NAS 容器部署，相关说明（HUB_DEPLOY、HUB_CONSOLE、
+    # CLOUD_HUB）与启动脚本、配置样例一样不再进包
+    bundled_docs = ("DEPLOY.md",)
     for name in bundled_docs:
         if not (ROOT / "docs" / name).is_file():
             raise SystemExit(f"找不到 docs/{name}：发布包里要附带部署说明")
@@ -408,8 +409,9 @@ def assemble(version: str, tag: str) -> Path:
         # 上次包里的 vendor 工具可能带只读属性（厂商文件原样拷贝）：遇到删不动的先清只读位再删
         _rmtree_force(release)
     shutil.copytree(program, release / "testsystem")
-    # 配置样例随程序走：用的时候复制到发布包目录下（与 testsystem 文件夹并列），改名为 testsystem.conf 才生效
-    for name in ("testsystem.conf.example", "testsystem-hub.conf.example", "testsystem-cloud.conf.example"):
+    # 配置样例随程序走：用的时候复制到发布包目录下（与 testsystem 文件夹并列），改名为 testsystem.conf 才生效。
+    # Hub / 云端的配置样例不进包（NAS 容器部署时从仓库 packaging/ 目录取）
+    for name in ("testsystem.conf.example",):
         copy_text(PACKAGING / name, release / "testsystem" / name, "\n")
     for name in bundled_docs:
         shutil.copy2(ROOT / "docs" / name, release / name)

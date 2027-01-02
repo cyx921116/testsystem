@@ -23,9 +23,10 @@ build/
 .DS_Store
 Thumbs.db
 
-# ZCode 工具目录：与本仓库无关，不跟踪
+# ZCode / Codex 工具目录：与本仓库无关，不跟踪
 .awb/
 .zcode/
+.codex/
 
 # Mimosa 安全扫描器的本地状态（工具自建，与代码无关）
 .mimosa/

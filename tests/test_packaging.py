@@ -21,12 +21,18 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 LINUX_SCRIPTS = ("install.sh", "uninstall.sh", "testsystem.service")
-WINDOWS_SCRIPTS = (
-    "启动.bat", "启动主服务端.bat", "启动云端服务.bat", "安装开机自启.bat", "取消开机自启.bat",
-    "启动主服务端常驻.bat", "安装Hub开机自启.bat", "取消Hub开机自启.bat", "配置Hub防火墙端口.bat", "选择本机工站.bat",
+#: 发布包只带终端的启动脚本（Hub 已迁到 NAS 容器部署，云端同理）：这 4 个之外一个都不许再进包
+WINDOWS_SCRIPTS = ("启动.bat", "安装开机自启.bat", "取消开机自启.bat", "选择本机工站.bat")
+HUB_CLOUD_SCRIPTS = (
+    "启动主服务端.bat", "启动主服务端常驻.bat", "启动云端服务.bat",
+    "安装Hub开机自启.bat", "取消Hub开机自启.bat", "配置Hub防火墙端口.bat",
 )
-#: 发布包根目录附带的说明文档（build.py 缺一份就报错）
-BUNDLED_DOCS = ("DEPLOY.md", "HUB_DEPLOY.md", "CLOUD_HUB.md", "HUB_CONSOLE.md")
+#: 发布包根目录附带的说明文档（build.py 缺一份就报错）：只有终端部署步骤，Hub / 云端文档不进包
+BUNDLED_DOCS = ("DEPLOY.md",)
+HUB_CLOUD_DOCS = ("HUB_DEPLOY.md", "CLOUD_HUB.md", "HUB_CONSOLE.md")
+#: 随程序走的配置样例：只有终端的；Hub / 云端的配置样例留给 NAS 容器部署从仓库取
+BUNDLED_CONF_EXAMPLES = ("testsystem.conf.example",)
+HUB_CLOUD_CONF_EXAMPLES = ("testsystem-hub.conf.example", "testsystem-cloud.conf.example")
 #: 随 Windows 包分发的工站预置配置（只是配置模板：Hub 地址、工站编号）
 STATION_PRESETS = tuple(f"testsystem-00{index}.conf" for index in range(1, 5))
 
@@ -91,6 +97,17 @@ def fake_program(dist: Path, tag: str) -> None:
     (program / name).write_bytes(b"MZ fake executable")
     (program / "_internal").mkdir()
     (program / "_internal" / "python312.dll").write_bytes(b"\0\0")
+
+
+def assert_release_is_terminal_only(release: Path) -> None:
+    """发布包只有终端的东西：Hub 已迁到 NAS 容器部署，Hub / 云端的启动脚本、配置样例、说明文档一个都不进包。"""
+    names = {path.relative_to(release).as_posix() for path in release.rglob("*") if path.is_file()}
+    for script in HUB_CLOUD_SCRIPTS:
+        assert script not in names, f"Hub / 云端启动脚本 {script} 不应进包"
+    for name in HUB_CLOUD_CONF_EXAMPLES:
+        assert f"testsystem/{name}" not in names, f"Hub / 云端配置样例 {name} 不应进包"
+    for doc in HUB_CLOUD_DOCS:
+        assert doc not in names, f"Hub / 云端说明 {doc} 不应进包"
 
 
 # ---------- 版本与平台 ----------
@@ -172,12 +189,13 @@ def test_windows_scripts_are_gbk_with_crlf(build: ModuleType, tmp_path: Path) ->
 
 
 def test_role_launchers_pass_their_flag() -> None:
-    """三种角色共用一个 exe：启动脚本之间的区别只有启动参数。"""
+    """发布包只带终端启动脚本：启动.bat 不带 --hub / --cloud；Hub / 云端的启动脚本已从仓库删除，不许再回到包里。"""
     packaging = ROOT / "packaging" / "windows"
-    assert b"--hub" in (packaging / "启动主服务端.bat").read_bytes()
-    assert b"--cloud" in (packaging / "启动云端服务.bat").read_bytes()
     terminal = (packaging / "启动.bat").read_text(encoding="utf-8")
     assert "--hub" not in terminal and "--cloud" not in terminal
+    for name in HUB_CLOUD_SCRIPTS:
+        assert not (packaging / name).exists(), f"{name} 是 Hub / 云端的启动脚本，Hub 已迁到 NAS，不应再随包分发"
+    assert set(WINDOWS_SCRIPTS) == {path.name for path in packaging.glob("*.bat")}
 
 
 def test_windows_launchers_keep_config_next_to_the_package_root() -> None:
@@ -186,11 +204,9 @@ def test_windows_launchers_keep_config_next_to_the_package_root() -> None:
     selector = (packaging / "选择本机工站.bat").read_text(encoding="utf-8")
     assert 'copy /y "%CFG_DIR%\\testsystem-%STATION%.conf" "%~dp0testsystem.conf"' in selector
     assert "testsystem\\testsystem.conf" not in selector
-    for name in ("启动主服务端.bat", "启动云端服务.bat"):
-        hint = (packaging / name).read_text(encoding="utf-8")
-        assert "与 testsystem 文件夹并列" in hint, name  # 样例复制到发布包目录下才生效
-        assert "testsystem\\testsystem-" not in hint.replace("testsystem\\testsystem-hub.conf.example", "").replace(
-            "testsystem\\testsystem-cloud.conf.example", ""), name
+    launcher = (packaging / "启动.bat").read_text(encoding="utf-8")
+    assert "与 testsystem 文件夹并列" in launcher  # 样例复制到发布包目录下才生效
+    assert "testsystem\\testsystem-hub.conf" not in launcher and "testsystem\\testsystem-cloud.conf" not in launcher
 
 
 def test_spec_collects_hub_modules_automatically() -> None:
@@ -240,10 +256,9 @@ def test_assemble_linux_release(build: ModuleType, workspace: Path) -> None:
         assert payload.startswith(b"#!/usr/bin/env bash") or name.endswith(".service")
     conf = (release / "testsystem" / "testsystem.conf.example").read_bytes()
     assert b"\r" not in conf and b"data_dir" in conf
-    assert (release / "testsystem" / "testsystem-hub.conf.example").is_file()
-    assert (release / "testsystem" / "testsystem-cloud.conf.example").is_file()
     for name in BUNDLED_DOCS:
         assert (release / name).is_file(), f"发布包里要附带 {name}"
+    assert_release_is_terminal_only(release)
     assert (release / "testsystem" / "testsystem").is_file()
     assert not list(release.glob("*.bat")), "Linux 包里不该有 Windows 脚本"
     assert not (release / "testsystem" / "vendor").exists(), "Linux 包不带峰岹烧录工具（仅 Windows 可跑）"
@@ -278,11 +293,11 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
         with pytest.raises(UnicodeDecodeError):
             payload.decode("utf-8")
     assert (release / "testsystem" / "testsystem.exe").is_file()
-    assert (release / "testsystem" / "testsystem.conf.example").is_file()
-    assert (release / "testsystem" / "testsystem-hub.conf.example").is_file()
-    assert (release / "testsystem" / "testsystem-cloud.conf.example").is_file()
+    for name in BUNDLED_CONF_EXAMPLES:
+        assert (release / "testsystem" / name).is_file(), name
     for name in BUNDLED_DOCS:
         assert (release / name).is_file(), f"发布包里要附带 {name}"
+    assert_release_is_terminal_only(release)
     assert not any((release / name).exists() for name in LINUX_SCRIPTS), "Windows 包里不该有 Linux 脚本"
     # 工站预置配置随包（只是配置模板），「选择本机工站.bat」把它复制成发布包目录下的 testsystem.conf
     assert tuple(sorted(path.name for path in (release / "station-config").glob("*.conf"))) == STATION_PRESETS
@@ -302,7 +317,8 @@ def test_assemble_windows_release(build: ModuleType, workspace: Path) -> None:
     with zipfile.ZipFile(target) as bundle:
         names = bundle.namelist()
     assert "testsystem-9.9.9-windows-x64/启动.bat" in names
-    assert "testsystem-9.9.9-windows-x64/启动云端服务.bat" in names
+    assert "testsystem-9.9.9-windows-x64/安装开机自启.bat" in names
+    assert not any(name.rsplit("/", 1)[-1] in HUB_CLOUD_SCRIPTS for name in names), "Hub / 云端启动脚本不进包"
     assert "testsystem-9.9.9-windows-x64/testsystem/testsystem.exe" in names
     assert "testsystem-9.9.9-windows-x64/testsystem/vendor/jlink/JLink_Windows_V9999_x86_64.exe" in names
     assert "testsystem-9.9.9-windows-x64/testsystem/vendor/st_link/STM32_ST-LINK_Utility_v4.6.0_setup.exe" in names
@@ -411,7 +427,7 @@ def test_assemble_needs_pyinstaller_output_and_deploy_doc(build: ModuleType, wor
 
 
 def test_assemble_needs_every_bundled_doc(build: ModuleType, workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """随包的说明少一份（比如新写了 HUB_CONSOLE.md 却没建文件）就拦下，不让缺说明的包流出去。"""
+    """随包的说明缺一份就拦下，不让缺说明的包流出去（现在只有终端的 DEPLOY.md；Hub / 云端文档不进包）。"""
     fake_program(workspace, "windows-x64")
     docs = workspace.parent / "docs"
     docs.mkdir()
@@ -420,9 +436,10 @@ def test_assemble_needs_every_bundled_doc(build: ModuleType, workspace: Path, mo
     monkeypatch.setattr(build, "ROOT", workspace.parent)
     with pytest.raises(SystemExit, match=f"docs/{BUNDLED_DOCS[-1]}"):
         build.assemble("9.9.9", "windows-x64")
-    (docs / BUNDLED_DOCS[-1]).write_text("# 控制台\n", encoding="utf-8")
+    (docs / BUNDLED_DOCS[-1]).write_text("# 部署\n", encoding="utf-8")
     release = build.assemble("9.9.9", "windows-x64")
-    assert (release / BUNDLED_DOCS[-1]).read_text(encoding="utf-8") == "# 控制台\n"
+    assert (release / BUNDLED_DOCS[-1]).read_text(encoding="utf-8") == "# 部署\n"
+    assert_release_is_terminal_only(release)
 
 
 def test_size_text(build: ModuleType, tmp_path: Path) -> None:

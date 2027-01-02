@@ -288,7 +288,7 @@ def create_update_device_router(ctx: HubContext) -> APIRouter:
 
 
 def create_update_console_router(ctx: HubContext) -> APIRouter:
-    """构建控制台的更新管理路由（``/api/update``；浏览器用户，写操作仅管理员，由中间件裁决）。"""
+    """构建控制台的更新管理路由（``/api/update``；浏览器用户，需 ``update`` 功能，由中间件裁决）。"""
     router = APIRouter(prefix="/api/update", tags=["更新管理"])
     store = ctx.updates
 
@@ -369,7 +369,7 @@ def create_update_console_router(ctx: HubContext) -> APIRouter:
 
     @router.delete("/leftovers")
     def discard_leftover_dir(path: str = Query(min_length=1, max_length=1000)) -> dict[str, Any]:
-        """删除一个更新留下的目录（仅管理员）：``path`` 要与总览列出的残留目录一致。
+        """删除一个更新留下的目录（需 ``update`` 功能）：``path`` 要与总览列出的残留目录一致。
 
         只删不带现网数据的两类——上一版程序目录（.old）与启动失败已回滚的那一版（.failed-*）；
         含数据或配置的旧目录（.old-kept-*）不在这里删，要人核对过数据再手工删。

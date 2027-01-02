@@ -1282,8 +1282,8 @@
           "type": "execute",
           "operation": "upload_file",
           "params": {
-            "local_path": "machine_files/A1SATC/gcodes/Examples/Tests_A1SA/alu-test-A1S.NC",
-            "path": "/sd/gcodes/Examples/Tests_A1SA/alu-test-A1S.NC",
+            "local_path": "machine_files/A1SATC/gcodes/Examples/Tests_A1SA/TANZHEN.nc",
+            "path": "/sd/gcodes/Examples/Tests_A1SA/TANZHEN.nc",
             "skip_same": true,
             "verify_md5": true,
             "timeout_ms": 60000
@@ -1294,12 +1294,38 @@
           "type": "assert",
           "actual": "${sd_u5.device_md5}",
           "operator": "equals",
+          "expected": "98b9cadab22417f6d0ef3b01cc017a11",
+          "message": "gcodes/Examples/Tests_A1SA/TANZHEN.nc 设备端回读 MD5 与源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u5.size",
+          "operator": "equals",
+          "expected": 119,
+          "message": "gcodes/Examples/Tests_A1SA/TANZHEN.nc 文件字节数与源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1SATC/gcodes/Examples/Tests_A1SA/alu-test-A1S.NC",
+            "path": "/sd/gcodes/Examples/Tests_A1SA/alu-test-A1S.NC",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u6"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u6.device_md5}",
+          "operator": "equals",
           "expected": "7254f97771ae854e7df12a9344996fdf",
           "message": "gcodes/Examples/Tests_A1SA/alu-test-A1S.NC 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u5.size",
+          "actual": "sd_u6.size",
           "operator": "equals",
           "expected": 7926,
           "message": "gcodes/Examples/Tests_A1SA/alu-test-A1S.NC 文件字节数与源文件不一致"
@@ -1314,18 +1340,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u6"
+          "save_as": "sd_u7"
         },
         {
           "type": "assert",
-          "actual": "${sd_u6.device_md5}",
+          "actual": "${sd_u7.device_md5}",
           "operator": "equals",
           "expected": "1a54664b5ec8b87c273814c9e7f8ed2e",
           "message": "gcodes/Examples/Tests_A1SA/huandao_1time_A1SA.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u6.size",
+          "actual": "sd_u7.size",
           "operator": "equals",
           "expected": 88,
           "message": "gcodes/Examples/Tests_A1SA/huandao_1time_A1SA.nc 文件字节数与源文件不一致"
@@ -1340,18 +1366,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u7"
+          "save_as": "sd_u8"
         },
         {
           "type": "assert",
-          "actual": "${sd_u7.device_md5}",
+          "actual": "${sd_u8.device_md5}",
           "operator": "equals",
           "expected": "46ce91c00d387a6c8bba5e731ff06c64",
           "message": "gcodes/Examples/Tests_A1SA/kongpao_A1SA.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u7.size",
+          "actual": "sd_u8.size",
           "operator": "equals",
           "expected": 4305481,
           "message": "gcodes/Examples/Tests_A1SA/kongpao_A1SA.nc 文件字节数与源文件不一致"
@@ -1366,21 +1392,47 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u8"
+          "save_as": "sd_u9"
         },
         {
           "type": "assert",
-          "actual": "${sd_u8.device_md5}",
+          "actual": "${sd_u9.device_md5}",
           "operator": "equals",
           "expected": "38e049cd9dc41daff48be4df8f46e4df",
           "message": "gcodes/Examples/Tests_A1SA/laser-test-A1S.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u8.size",
+          "actual": "sd_u9.size",
           "operator": "equals",
           "expected": 14772,
           "message": "gcodes/Examples/Tests_A1SA/laser-test-A1S.nc 文件字节数与源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1SATC/gcodes/Examples/Tests_A1SA/led-fatigue-test-a1s.nc",
+            "path": "/sd/gcodes/Examples/Tests_A1SA/led-fatigue-test-a1s.nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u10"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u10.device_md5}",
+          "operator": "equals",
+          "expected": "417ce9bab54ba6b91f31c9dd11408ad0",
+          "message": "gcodes/Examples/Tests_A1SA/led-fatigue-test-a1s.nc 设备端回读 MD5 与源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u10.size",
+          "operator": "equals",
+          "expected": 46508,
+          "message": "gcodes/Examples/Tests_A1SA/led-fatigue-test-a1s.nc 文件字节数与源文件不一致"
         },
         {
           "type": "execute",
@@ -1392,18 +1444,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u9"
+          "save_as": "sd_u11"
         },
         {
           "type": "assert",
-          "actual": "${sd_u9.device_md5}",
+          "actual": "${sd_u11.device_md5}",
           "operator": "equals",
           "expected": "ed87b2a6f8552065ef8b67b8e6e0e567",
           "message": "gcodes/Examples/Tests_A1SA/pcb-test-A1S.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u9.size",
+          "actual": "sd_u11.size",
           "operator": "equals",
           "expected": 135844,
           "message": "gcodes/Examples/Tests_A1SA/pcb-test-A1S.nc 文件字节数与源文件不一致"
@@ -1418,18 +1470,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u10"
+          "save_as": "sd_u12"
         },
         {
           "type": "assert",
-          "actual": "${sd_u10.device_md5}",
+          "actual": "${sd_u12.device_md5}",
           "operator": "equals",
           "expected": "d9e5743b9ab6d3036d7fc9dcd510696f",
           "message": "gcodes/.md5/Examples/LED/ABS-Base.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u10.size",
+          "actual": "sd_u12.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/ABS-Base.nc 文件字节数与源文件不一致"
@@ -1444,18 +1496,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u11"
+          "save_as": "sd_u13"
         },
         {
           "type": "assert",
-          "actual": "${sd_u11.device_md5}",
+          "actual": "${sd_u13.device_md5}",
           "operator": "equals",
           "expected": "e31c67a4420b4a66718875660efaefcb",
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-Balloon.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u11.size",
+          "actual": "sd_u13.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-Balloon.nc 文件字节数与源文件不一致"
@@ -1470,77 +1522,25 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u12"
-        },
-        {
-          "type": "assert",
-          "actual": "${sd_u12.device_md5}",
-          "operator": "equals",
-          "expected": "5576f6e45fc3c9828f284a3e442e3299",
-          "message": "gcodes/.md5/Examples/LED/ACRYLIC-Carvera.nc 设备端回读 MD5 与源文件不一致"
-        },
-        {
-          "type": "assert",
-          "actual": "sd_u12.size",
-          "operator": "equals",
-          "expected": 32,
-          "message": "gcodes/.md5/Examples/LED/ACRYLIC-Carvera.nc 文件字节数与源文件不一致"
-        },
-        {
-          "type": "execute",
-          "operation": "upload_file",
-          "params": {
-            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/LED/ACRYLIC-Face.nc",
-            "path": "/sd/gcodes/.md5/Examples/LED/ACRYLIC-Face.nc",
-            "skip_same": true,
-            "verify_md5": true,
-            "timeout_ms": 60000
-          },
-          "save_as": "sd_u13"
-        },
-        {
-          "type": "assert",
-          "actual": "${sd_u13.device_md5}",
-          "operator": "equals",
-          "expected": "1acbcc4c307f2a8767a671ba5a6641ef",
-          "message": "gcodes/.md5/Examples/LED/ACRYLIC-Face.nc 设备端回读 MD5 与源文件不一致"
-        },
-        {
-          "type": "assert",
-          "actual": "sd_u13.size",
-          "operator": "equals",
-          "expected": 32,
-          "message": "gcodes/.md5/Examples/LED/ACRYLIC-Face.nc 文件字节数与源文件不一致"
-        },
-        {
-          "type": "execute",
-          "operation": "upload_file",
-          "params": {
-            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc",
-            "path": "/sd/gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc",
-            "skip_same": true,
-            "verify_md5": true,
-            "timeout_ms": 60000
-          },
           "save_as": "sd_u14"
         },
         {
           "type": "assert",
           "actual": "${sd_u14.device_md5}",
           "operator": "equals",
-          "expected": "4f3d26098e16b61ed1586bda43cff215",
-          "message": "gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc 设备端回读 MD5 与源文件不一致"
+          "expected": "5576f6e45fc3c9828f284a3e442e3299",
+          "message": "gcodes/.md5/Examples/LED/ACRYLIC-Carvera.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
           "actual": "sd_u14.size",
           "operator": "equals",
           "expected": 32,
-          "message": "gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc 文件字节数与源文件不一致"
+          "message": "gcodes/.md5/Examples/LED/ACRYLIC-Carvera.nc 文件字节数与源文件不一致"
         },
         {
           "type": "print",
-          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）laser-test-air.nc:${sd_u1.skipped}；pcb-test-air.nc:${sd_u2.skipped}；4th-test-A1S.nc:${sd_u3.skipped}；LED_TEST_A1S.nc:${sd_u4.skipped}；alu-test-A1S.NC:${sd_u5.skipped}；huandao_1time_A1SA.nc:${sd_u6.skipped}；kongpao_A1SA.nc:${sd_u7.skipped}；laser-test-A1S.nc:${sd_u8.skipped}；pcb-test-A1S.nc:${sd_u9.skipped}；ABS-Base.nc:${sd_u10.skipped}；ACRYLIC-Balloon.nc:${sd_u11.skipped}；ACRYLIC-Carvera.nc:${sd_u12.skipped}；ACRYLIC-Face.nc:${sd_u13.skipped}；ACRYLIC-R2D2.nc:${sd_u14.skipped}",
+          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）laser-test-air.nc:${sd_u1.skipped}；pcb-test-air.nc:${sd_u2.skipped}；4th-test-A1S.nc:${sd_u3.skipped}；LED_TEST_A1S.nc:${sd_u4.skipped}；TANZHEN.nc:${sd_u5.skipped}；alu-test-A1S.NC:${sd_u6.skipped}；huandao_1time_A1SA.nc:${sd_u7.skipped}；kongpao_A1SA.nc:${sd_u8.skipped}；laser-test-A1S.nc:${sd_u9.skipped}；led-fatigue-test-a1s.nc:${sd_u10.skipped}；pcb-test-A1S.nc:${sd_u11.skipped}；ABS-Base.nc:${sd_u12.skipped}；ACRYLIC-Balloon.nc:${sd_u13.skipped}；ACRYLIC-Carvera.nc:${sd_u14.skipped}",
           "label": "文件核对与同步明细"
         },
         {
@@ -1571,8 +1571,8 @@
           "type": "execute",
           "operation": "upload_file",
           "params": {
-            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc",
-            "path": "/sd/gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc",
+            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/LED/ACRYLIC-Face.nc",
+            "path": "/sd/gcodes/.md5/Examples/LED/ACRYLIC-Face.nc",
             "skip_same": true,
             "verify_md5": true,
             "timeout_ms": 60000
@@ -1583,12 +1583,64 @@
           "type": "assert",
           "actual": "${sd_u1.device_md5}",
           "operator": "equals",
+          "expected": "1acbcc4c307f2a8767a671ba5a6641ef",
+          "message": "gcodes/.md5/Examples/LED/ACRYLIC-Face.nc 设备端回读 MD5 与源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u1.size",
+          "operator": "equals",
+          "expected": 32,
+          "message": "gcodes/.md5/Examples/LED/ACRYLIC-Face.nc 文件字节数与源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc",
+            "path": "/sd/gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u2"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u2.device_md5}",
+          "operator": "equals",
+          "expected": "4f3d26098e16b61ed1586bda43cff215",
+          "message": "gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc 设备端回读 MD5 与源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u2.size",
+          "operator": "equals",
+          "expected": 32,
+          "message": "gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc 文件字节数与源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc",
+            "path": "/sd/gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u3"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u3.device_md5}",
+          "operator": "equals",
           "expected": "674f3a044d356103012a86298dfa3bae",
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u1.size",
+          "actual": "sd_u3.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc 文件字节数与源文件不一致"
@@ -1603,18 +1655,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u2"
+          "save_as": "sd_u4"
         },
         {
           "type": "assert",
-          "actual": "${sd_u2.device_md5}",
+          "actual": "${sd_u4.device_md5}",
           "operator": "equals",
           "expected": "0a727bdff7c0435d71c7e0fb99087374",
           "message": "gcodes/.md5/Examples/LED/ALUMINUM-Button.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u2.size",
+          "actual": "sd_u4.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/ALUMINUM-Button.nc 文件字节数与源文件不一致"
@@ -1629,18 +1681,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u3"
+          "save_as": "sd_u5"
         },
         {
           "type": "assert",
-          "actual": "${sd_u3.device_md5}",
+          "actual": "${sd_u5.device_md5}",
           "operator": "equals",
           "expected": "c52616b77834d2165ff37167c0269f1a",
           "message": "gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u3.size",
+          "actual": "sd_u5.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc 文件字节数与源文件不一致"
@@ -1655,18 +1707,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u4"
+          "save_as": "sd_u6"
         },
         {
           "type": "assert",
-          "actual": "${sd_u4.device_md5}",
+          "actual": "${sd_u6.device_md5}",
           "operator": "equals",
           "expected": "46d45c5b138fe4805d3714c2d9a4a837",
           "message": "gcodes/.md5/Examples/LED/PCB-UV-MASK(PART1).nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u4.size",
+          "actual": "sd_u6.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/PCB-UV-MASK(PART1).nc 文件字节数与源文件不一致"
@@ -1681,18 +1733,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u5"
+          "save_as": "sd_u7"
         },
         {
           "type": "assert",
-          "actual": "${sd_u5.device_md5}",
+          "actual": "${sd_u7.device_md5}",
           "operator": "equals",
           "expected": "b44505aa78d38a758ad71adbb8af1b74",
           "message": "gcodes/.md5/Examples/LED/PCB-UV-MASK(PART2).nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u5.size",
+          "actual": "sd_u7.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/PCB-UV-MASK(PART2).nc 文件字节数与源文件不一致"
@@ -1707,18 +1759,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u6"
+          "save_as": "sd_u8"
         },
         {
           "type": "assert",
-          "actual": "${sd_u6.device_md5}",
+          "actual": "${sd_u8.device_md5}",
           "operator": "equals",
           "expected": "87ec93781acf2930b528e6553e5ea2b8",
           "message": "gcodes/.md5/Examples/Laser/AudreyHepburn.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u6.size",
+          "actual": "sd_u8.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Laser/AudreyHepburn.nc 文件字节数与源文件不一致"
@@ -1733,18 +1785,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u7"
+          "save_as": "sd_u9"
         },
         {
           "type": "assert",
-          "actual": "${sd_u7.device_md5}",
+          "actual": "${sd_u9.device_md5}",
           "operator": "equals",
           "expected": "d73e9dd8ef39e0b2e3ea9a77697681c3",
           "message": "gcodes/.md5/Examples/Laser/AudreyHepburnSmall.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u7.size",
+          "actual": "sd_u9.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Laser/AudreyHepburnSmall.nc 文件字节数与源文件不一致"
@@ -1759,18 +1811,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u8"
+          "save_as": "sd_u10"
         },
         {
           "type": "assert",
-          "actual": "${sd_u8.device_md5}",
+          "actual": "${sd_u10.device_md5}",
           "operator": "equals",
           "expected": "95972b0419fde274a1ae980c839b7d2f",
           "message": "gcodes/.md5/Examples/Relief/PirateShip.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u8.size",
+          "actual": "sd_u10.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Relief/PirateShip.nc 文件字节数与源文件不一致"
@@ -1785,18 +1837,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u9"
+          "save_as": "sd_u11"
         },
         {
           "type": "assert",
-          "actual": "${sd_u9.device_md5}",
+          "actual": "${sd_u11.device_md5}",
           "operator": "equals",
           "expected": "fa8e99403925b20adf07e1b64ff93851",
           "message": "gcodes/.md5/Examples/Rotation/NefertitiFinish.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u9.size",
+          "actual": "sd_u11.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Rotation/NefertitiFinish.nc 文件字节数与源文件不一致"
@@ -1811,18 +1863,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u10"
+          "save_as": "sd_u12"
         },
         {
           "type": "assert",
-          "actual": "${sd_u10.device_md5}",
+          "actual": "${sd_u12.device_md5}",
           "operator": "equals",
           "expected": "bd925f221cce8efc6ec69c1cc257323b",
           "message": "gcodes/.md5/Examples/Rotation/NefertitiRough.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u10.size",
+          "actual": "sd_u12.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Rotation/NefertitiRough.nc 文件字节数与源文件不一致"
@@ -1837,18 +1889,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u11"
+          "save_as": "sd_u13"
         },
         {
           "type": "assert",
-          "actual": "${sd_u11.device_md5}",
+          "actual": "${sd_u13.device_md5}",
           "operator": "equals",
           "expected": "a09d49771a53d388b2a8bb009c62d93b",
           "message": "gcodes/.md5/Examples/Tests/4th-test-air.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u11.size",
+          "actual": "sd_u13.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/4th-test-air.nc 文件字节数与源文件不一致"
@@ -1863,77 +1915,25 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u12"
-        },
-        {
-          "type": "assert",
-          "actual": "${sd_u12.device_md5}",
-          "operator": "equals",
-          "expected": "6e1255502fd3554f58cc5b92a16c1465",
-          "message": "gcodes/.md5/Examples/Tests/atc-fatigue-test.nc 设备端回读 MD5 与源文件不一致"
-        },
-        {
-          "type": "assert",
-          "actual": "sd_u12.size",
-          "operator": "equals",
-          "expected": 32,
-          "message": "gcodes/.md5/Examples/Tests/atc-fatigue-test.nc 文件字节数与源文件不一致"
-        },
-        {
-          "type": "execute",
-          "operation": "upload_file",
-          "params": {
-            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/Tests/atc-test.nc",
-            "path": "/sd/gcodes/.md5/Examples/Tests/atc-test.nc",
-            "skip_same": true,
-            "verify_md5": true,
-            "timeout_ms": 60000
-          },
-          "save_as": "sd_u13"
-        },
-        {
-          "type": "assert",
-          "actual": "${sd_u13.device_md5}",
-          "operator": "equals",
-          "expected": "26f26742dc05925482c05688323a9adf",
-          "message": "gcodes/.md5/Examples/Tests/atc-test.nc 设备端回读 MD5 与源文件不一致"
-        },
-        {
-          "type": "assert",
-          "actual": "sd_u13.size",
-          "operator": "equals",
-          "expected": 32,
-          "message": "gcodes/.md5/Examples/Tests/atc-test.nc 文件字节数与源文件不一致"
-        },
-        {
-          "type": "execute",
-          "operation": "upload_file",
-          "params": {
-            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/Tests/board-test.nc",
-            "path": "/sd/gcodes/.md5/Examples/Tests/board-test.nc",
-            "skip_same": true,
-            "verify_md5": true,
-            "timeout_ms": 60000
-          },
           "save_as": "sd_u14"
         },
         {
           "type": "assert",
           "actual": "${sd_u14.device_md5}",
           "operator": "equals",
-          "expected": "0cc64d79fff80abefe2a52a076e99520",
-          "message": "gcodes/.md5/Examples/Tests/board-test.nc 设备端回读 MD5 与源文件不一致"
+          "expected": "6e1255502fd3554f58cc5b92a16c1465",
+          "message": "gcodes/.md5/Examples/Tests/atc-fatigue-test.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
           "actual": "sd_u14.size",
           "operator": "equals",
           "expected": 32,
-          "message": "gcodes/.md5/Examples/Tests/board-test.nc 文件字节数与源文件不一致"
+          "message": "gcodes/.md5/Examples/Tests/atc-fatigue-test.nc 文件字节数与源文件不一致"
         },
         {
           "type": "print",
-          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）ACRYLIC-SpiderMan.nc:${sd_u1.skipped}；ALUMINUM-Button.nc:${sd_u2.skipped}；PCB-NO-UV-MASK.nc:${sd_u3.skipped}；PCB-UV-MASK(PART1).nc:${sd_u4.skipped}；PCB-UV-MASK(PART2).nc:${sd_u5.skipped}；AudreyHepburn.nc:${sd_u6.skipped}；AudreyHepburnSmall.nc:${sd_u7.skipped}；PirateShip.nc:${sd_u8.skipped}；NefertitiFinish.nc:${sd_u9.skipped}；NefertitiRough.nc:${sd_u10.skipped}；4th-test-air.nc:${sd_u11.skipped}；atc-fatigue-test.nc:${sd_u12.skipped}；atc-test.nc:${sd_u13.skipped}；board-test.nc:${sd_u14.skipped}",
+          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）ACRYLIC-Face.nc:${sd_u1.skipped}；ACRYLIC-R2D2.nc:${sd_u2.skipped}；ACRYLIC-SpiderMan.nc:${sd_u3.skipped}；ALUMINUM-Button.nc:${sd_u4.skipped}；PCB-NO-UV-MASK.nc:${sd_u5.skipped}；PCB-UV-MASK(PART1).nc:${sd_u6.skipped}；PCB-UV-MASK(PART2).nc:${sd_u7.skipped}；AudreyHepburn.nc:${sd_u8.skipped}；AudreyHepburnSmall.nc:${sd_u9.skipped}；PirateShip.nc:${sd_u10.skipped}；NefertitiFinish.nc:${sd_u11.skipped}；NefertitiRough.nc:${sd_u12.skipped}；4th-test-air.nc:${sd_u13.skipped}；atc-fatigue-test.nc:${sd_u14.skipped}",
           "label": "文件核对与同步明细"
         },
         {
@@ -1964,8 +1964,8 @@
           "type": "execute",
           "operation": "upload_file",
           "params": {
-            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/Tests/fatigue-test-air.nc",
-            "path": "/sd/gcodes/.md5/Examples/Tests/fatigue-test-air.nc",
+            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/Tests/atc-test.nc",
+            "path": "/sd/gcodes/.md5/Examples/Tests/atc-test.nc",
             "skip_same": true,
             "verify_md5": true,
             "timeout_ms": 60000
@@ -1976,12 +1976,64 @@
           "type": "assert",
           "actual": "${sd_u1.device_md5}",
           "operator": "equals",
+          "expected": "26f26742dc05925482c05688323a9adf",
+          "message": "gcodes/.md5/Examples/Tests/atc-test.nc 设备端回读 MD5 与源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u1.size",
+          "operator": "equals",
+          "expected": 32,
+          "message": "gcodes/.md5/Examples/Tests/atc-test.nc 文件字节数与源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/Tests/board-test.nc",
+            "path": "/sd/gcodes/.md5/Examples/Tests/board-test.nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u2"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u2.device_md5}",
+          "operator": "equals",
+          "expected": "0cc64d79fff80abefe2a52a076e99520",
+          "message": "gcodes/.md5/Examples/Tests/board-test.nc 设备端回读 MD5 与源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u2.size",
+          "operator": "equals",
+          "expected": 32,
+          "message": "gcodes/.md5/Examples/Tests/board-test.nc 文件字节数与源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1SATC/gcodes/.md5/Examples/Tests/fatigue-test-air.nc",
+            "path": "/sd/gcodes/.md5/Examples/Tests/fatigue-test-air.nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u3"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u3.device_md5}",
+          "operator": "equals",
           "expected": "0aa82d77a32c779f4fd543ac2a2a6ad5",
           "message": "gcodes/.md5/Examples/Tests/fatigue-test-air.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u1.size",
+          "actual": "sd_u3.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/fatigue-test-air.nc 文件字节数与源文件不一致"
@@ -1996,18 +2048,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u2"
+          "save_as": "sd_u4"
         },
         {
           "type": "assert",
-          "actual": "${sd_u2.device_md5}",
+          "actual": "${sd_u4.device_md5}",
           "operator": "equals",
           "expected": "243dda35be8e714b99bd52d894166956",
           "message": "gcodes/.md5/Examples/Tests/fatigue-test.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u2.size",
+          "actual": "sd_u4.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/fatigue-test.nc 文件字节数与源文件不一致"
@@ -2022,18 +2074,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u3"
+          "save_as": "sd_u5"
         },
         {
           "type": "assert",
-          "actual": "${sd_u3.device_md5}",
+          "actual": "${sd_u5.device_md5}",
           "operator": "equals",
           "expected": "c3b4d0844eaba03dbd9262b366110891",
           "message": "gcodes/.md5/Examples/Tests/flatness-test-air.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u3.size",
+          "actual": "sd_u5.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/flatness-test-air.nc 文件字节数与源文件不一致"
@@ -2048,18 +2100,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u4"
+          "save_as": "sd_u6"
         },
         {
           "type": "assert",
-          "actual": "${sd_u4.device_md5}",
+          "actual": "${sd_u6.device_md5}",
           "operator": "equals",
           "expected": "99dd42ddcc6d5e56a05deaabf590297b",
           "message": "gcodes/.md5/Examples/Tests/goto-pack-pos.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u4.size",
+          "actual": "sd_u6.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/goto-pack-pos.nc 文件字节数与源文件不一致"
@@ -2074,18 +2126,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u5"
+          "save_as": "sd_u7"
         },
         {
           "type": "assert",
-          "actual": "${sd_u5.device_md5}",
+          "actual": "${sd_u7.device_md5}",
           "operator": "equals",
           "expected": "8eae4138a3cba3e2e9bf80826e0d8a85",
           "message": "gcodes/.md5/Examples/Tests/laser-test-air.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u5.size",
+          "actual": "sd_u7.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/laser-test-air.nc 文件字节数与源文件不一致"
@@ -2100,37 +2152,37 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u6"
+          "save_as": "sd_u8"
         },
         {
           "type": "assert",
-          "actual": "${sd_u6.device_md5}",
+          "actual": "${sd_u8.device_md5}",
           "operator": "equals",
           "expected": "b05dbba256ff8f08b57578f924067481",
           "message": "gcodes/.md5/Examples/Tests/pcb-test-air.nc 设备端回读 MD5 与源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u6.size",
+          "actual": "sd_u8.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/pcb-test-air.nc 文件字节数与源文件不一致"
         },
         {
           "type": "print",
-          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）fatigue-test-air.nc:${sd_u1.skipped}；fatigue-test.nc:${sd_u2.skipped}；flatness-test-air.nc:${sd_u3.skipped}；goto-pack-pos.nc:${sd_u4.skipped}；laser-test-air.nc:${sd_u5.skipped}；pcb-test-air.nc:${sd_u6.skipped}",
+          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）atc-test.nc:${sd_u1.skipped}；board-test.nc:${sd_u2.skipped}；fatigue-test-air.nc:${sd_u3.skipped}；fatigue-test.nc:${sd_u4.skipped}；flatness-test-air.nc:${sd_u5.skipped}；goto-pack-pos.nc:${sd_u6.skipped}；laser-test-air.nc:${sd_u7.skipped}；pcb-test-air.nc:${sd_u8.skipped}",
           "label": "文件核对与同步明细"
         },
         {
           "type": "set",
           "variable": "sd_batch_ok",
-          "value": "6个文件MD5与源一致"
+          "value": "8个文件MD5与源一致"
         },
         {
           "type": "assert",
           "actual": "sd_batch_ok",
           "operator": "equals",
-          "expected": "6个文件MD5与源一致",
+          "expected": "8个文件MD5与源一致",
           "message": "SD 文件同步第 5 批核对失败"
         }
       ]
@@ -9662,7 +9714,8 @@
           "type": "camera_view",
           "host": "${camera_host}",
           "timeout_ms": 180000,
-          "message": "查看摄像头实时画面（或浏览器打开 ${camera_host}），确认清晰度后点【确认】。"
+          "message": "查看摄像头实时画面（或浏览器打开 ${camera_host}），确认清晰度后点【确认】。",
+          "inspect": "a1s_cam_1_clear"
         },
         {
           "type": "input",
@@ -9766,7 +9819,8 @@
           "type": "camera_view",
           "host": "${camera_host}",
           "timeout_ms": 180000,
-          "message": "补光灯已关闭（M822）：观察画面是否有条纹，看完点【确认】重新开灯。"
+          "message": "补光灯已关闭（M822）：观察画面是否有条纹，看完点【确认】重新开灯。",
+          "inspect": "a1s_cam_2_stripe"
         },
         {
           "type": "execute",
@@ -9979,7 +10033,8 @@
           "type": "camera_view",
           "host": "${camera_host}",
           "timeout_ms": 180000,
-          "message": "已到位 G53 G0 X-2 Y-80 Z-2：观察能否看全台面和刀架，看完点【确认】。"
+          "message": "已到位 G53 G0 X-2 Y-80 Z-2：观察能否看全台面和刀架，看完点【确认】。",
+          "inspect": "a1s_cam_3_table_rack"
         },
         {
           "type": "input",
@@ -10108,7 +10163,8 @@
           "type": "camera_view",
           "host": "${camera_host}",
           "timeout_ms": 180000,
-          "message": "已到位 G53 G0 X-5 Y-7 Z-3：观察刀架是否完整、倾斜角度是否小于 30°，看完点【确认】。"
+          "message": "已到位 G53 G0 X-5 Y-7 Z-3：观察刀架是否完整、倾斜角度是否小于 30°，看完点【确认】。",
+          "inspect": "a1s_cam_4_rack_angle"
         },
         {
           "type": "input",
@@ -10259,7 +10315,8 @@
           "type": "camera_view",
           "host": "${camera_host}",
           "timeout_ms": 180000,
-          "message": "观察实时画面：能否清晰看到刀架前端标尺与图形。看完点【确认】。"
+          "message": "观察实时画面：能否清晰看到刀架前端标尺与图形。看完点【确认】。",
+          "inspect": "a1s_cam_5_scale"
         },
         {
           "type": "input",
@@ -10341,7 +10398,8 @@
             "sn": "${sn}",
             "timeout_ms": 20000,
             "skip_frames": 1,
-            "open_file": true
+            "open_file": true,
+            "inspect": "a1s_cam_6_chart"
           },
           "save_as": "cam_snapshot"
         },
@@ -11110,8 +11168,8 @@
           "type": "execute",
           "operation": "play",
           "params": {
-            "path": "/sd/gcodes/led-fatigue-test-a1s.nc",
-            "local_path": "D:\\PythonPro\\PythonPro-test\\data\\nc\\led-fatigue-test-a1s.nc",
+            "path": "/sd/gcodes/Examples/Tests_A1SA/led-fatigue-test-a1s.nc",
+            "local_path": "machine_files/A1SATC/gcodes/Examples/Tests_A1SA/led-fatigue-test-a1s.nc",
             "timeout_ms": 60000
           }
         },

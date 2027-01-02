@@ -1,8 +1,8 @@
 """Hub FastAPI 应用：管理员/工程师会话 + 设备 Bearer 两套鉴权，控制台接口与设备侧接口分开。
 
 - ``/api/hub/*``、``/api/scripts*``、``/api/mes/*``、``/api/firmware*``、``/api/repairs*``、``/api/reports*``：
-  浏览器用户（会话 Cookie）。查询所有登录用户可用；改数据按功能授权（见 features.py）——
-  流程编排、固件管理、报告与维修可以放给工程师，账号 / 终端 / 站点 / 上报配置仅 admin；
+  浏览器用户（会话 Cookie）。按功能授权（见 features.py）：数据查询、流程、固件、维修、
+  回收站、终端、站点、上报、更新、系统维护等都由管理员按账号勾选分配；账号权限管理仅 admin；
 - ``/api/v1/*``：测试终端 / 厂内 Hub（Bearer 设备 token，由各路由的依赖校验）；
 - ``/api/auth/*``：复用终端的登录/改密/账号接口；
 - ``/`` 与 ``/static/*``：控制台页面（Vue 构建，厂内主服务端与云端共用；没有构建产物时回退到 ``/legacy``
@@ -48,7 +48,7 @@ from .devices import create_v1_router, instance_id
 from .discovery import DiscoveryService
 from .enrollment import create_console_router as create_enrollment_router
 from .enrollment import create_device_router as create_enroll_router
-from .features import FEATURES, ROLE_DEFAULTS, allowed, required_features
+from .features import FEATURES, ROLE_DEFAULTS, allowed, denied_detail
 from .firmware import create_firmware_console_router, create_firmware_router
 from .ingest import create_ingest_router
 from .live import create_live_router
@@ -189,7 +189,7 @@ def create_app(
     if role not in ROLES:
         raise ValueError(f"未知的运行角色：{role!r}（只能是 {' / '.join(ROLES)}）")
     db = database or HubDatabase()
-    # 没有单独传账号服务时用主服务端的功能目录（流程编排 / 固件管理 / 报告与维修），不是终端那套
+    # 没有单独传账号服务时用主服务端的功能目录（看板统计 / 流程 / 固件 / 维修 / 系统管理等），不是终端那套
     auth = auth_service or AuthService(db, features=FEATURES, role_defaults=ROLE_DEFAULTS)
     # 与终端区分会话 Cookie 名（浏览器 Cookie 不分端口），Hub / 云端也各自独立
     auth.cookie_name = "pilot_hub_session" if role == "hub" else "pilot_cloud_session"
@@ -266,7 +266,7 @@ def create_app(
 
     @hub.middleware("http")
     async def authenticate_request(request: Request, call_next: Any) -> Any:
-        """会话鉴权：/api/v1 走 Bearer，其余 /api 必须登录；改数据按功能授权（账号 / 终端 / 站点这些仅管理员）。"""
+        """会话鉴权：/api/v1 走 Bearer，其余 /api 必须登录；按功能授权（仅账号权限管理固定仅管理员）。"""
         path = request.url.path
         if path.startswith("/api/v1/"):
             return await call_next(request)
@@ -283,10 +283,9 @@ def create_app(
         request.state.user = user
         if not allowed(user, request.method, path):
             # 越权尝试由外侧的操作日志中间件记下（“越权访问（已拒绝）”）
-            admin_only = not required_features(path)
             return JSONResponse(
                 status_code=403,
-                content={"detail": "该操作为管理员权限" if admin_only else "没有该功能的访问权限，请联系管理员分配"},
+                content={"detail": denied_detail(request.method, path)},
             )
         return await call_next(request)
 

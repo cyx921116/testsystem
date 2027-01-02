@@ -1113,3 +1113,54 @@ export interface CameraStats {
   period: { since: string; until: string };
   generated_at: string;
 }
+
+/** 整机时长统计：区间内完整跑完全部测试项的 SN 机器的整机耗时与汇总 */
+export interface SnDurationStats extends Scope {
+  summary: {
+    runs: number;
+    sns: number;
+    flows: number;
+    pass: number;
+    pass_rate: number | null;
+    avg_ms: number | null;
+    p50_ms: number | null;
+    p90_ms: number | null;
+    min_ms: number | null;
+    max_ms: number | null;
+  };
+  histogram: { name: string; count: number; sub: string; from_ms: number; to_ms: number }[];
+  flow_options: { flow_uid: string; flow_name: string }[];
+  flows: {
+    flow_uid: string;
+    flow_name: string;
+    sns: number;
+    runs: number;
+    pass: number;
+    pass_rate: number | null;
+    avg_ms: number | null;
+    p50_ms: number | null;
+    min_ms: number | null;
+    max_ms: number | null;
+  }[];
+  sns: {
+    sn: string;
+    site: string;
+    flow_uid: string;
+    flow_name: string;
+    product_model: string;
+    station_code: string;
+    last_ms: number;
+    last_status: string;
+    last_finished_at: string;
+    last_report_no: string;
+    runs: number;
+    pass: number;
+    pass_rate: number | null;
+    avg_ms: number | null;
+    p50_ms: number | null;
+    min_ms: number | null;
+    max_ms: number | null;
+  }[];
+  sn_total: number;
+  truncated: boolean;
+}

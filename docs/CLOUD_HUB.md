@@ -150,7 +150,7 @@ cloud-data/
 4. 配置 HTTPS（见第 6 节），启动 `testsystem --cloud`（Linux 用 systemd，单元文件见 HUB_DEPLOY.md 第 3 节，把 `--hub` 换成 `--cloud`）；
 5. 浏览器打开云端地址，用 `admin / admin123` 登录，**立刻修改密码**；
 6. **站点管理** → 新增站点（工厂）：站点编号 `huaibei`、名称「淮北工厂」→ **创建并生成接入 token**，复制 token（只显示一次）；
-7. **账号权限** → 给深圳、北京的同事建账号（角色选工程师或操作工，在云端都只能查看）。
+7. **账号权限** → 给深圳、北京的同事建账号（角色选工程师或操作工，在云端都只能查看；默认能看数据与报告，也可由管理员勾选「站点管理」等其它非账号权限）。
 
    用 Docker 部署云端时，把 `packaging/docker/docker-compose.two-tier.yml` 里的 `cloud` 段单独拿出来用即可（见 HUB_DEPLOY 第 4 节）。
 

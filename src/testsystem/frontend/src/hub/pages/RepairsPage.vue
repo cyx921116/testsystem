@@ -39,7 +39,7 @@ const items = ref<Repair[]>([]);
 const codes = ref<RepairCode[]>([]);
 const loading = ref(true);
 const error = ref("");
-const writable = computed(() => !hubConsole.cloud && hasFeature("reports"));
+const writable = computed(() => !hubConsole.cloud && hasFeature("repairs"));
 const showSite = computed(() => hubConsole.cloud && !hubConsole.site);
 const pages = computed(() => Math.max(1, Math.ceil(total.value / LIMIT)));
 

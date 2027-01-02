@@ -373,7 +373,9 @@ def test_flow_enable_disable_and_delete(hub):
 
 
 def test_write_permissions_by_feature_and_audit_trail(hub):
-    """查询对所有登录用户开放；改数据按功能授权；越权尝试和每次写操作都进控制台操作日志。"""
+    """按功能目录授权：未分配的管理权限默认拒绝、可由管理员分配；越权尝试和每次写操作都进操作日志。"""
+    from testsystem.hub.features import ROLE_DEFAULTS
+
     admin, app, db = hub.client, hub.app, hub.db
     for payload in (
         {"username": "eng1", "display_name": "工程师", "role": "engineer", "password": PASSWORD},
@@ -382,14 +384,14 @@ def test_write_permissions_by_feature_and_audit_trail(hub):
         assert admin.post("/api/auth/users", json=payload).status_code == 201
     engineer = login_as(app, "eng1", PASSWORD)
     operator = login_as(app, "op1", PASSWORD)
-    assert set(engineer.get("/api/auth/me").json()["user"]["features"]) == {"scripts", "firmware", "reports"}
-    assert operator.get("/api/auth/me").json()["user"]["features"] == []
+    assert set(engineer.get("/api/auth/me").json()["user"]["features"]) == set(ROLE_DEFAULTS["engineer"])
+    assert operator.get("/api/auth/me").json()["user"]["features"] == ROLE_DEFAULTS["operator"]
 
     # 工程师：能编排流程、释放固件、登记维修
     assert engineer.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition()}).status_code == 201
     assert upload_firmware(engineer).status_code == 201
     assert engineer.post("/api/repairs", json={"sn": "SN-1"}).status_code == 201
-    # 但终端、账号、站点、上报配置、回收站这些管理类操作不行
+    # 但终端、账号、上报配置、回收站这些未分配权限不行（管理员可另行分配）
     assert engineer.post("/api/hub/devices", json={"station_code": "ST-9"}).status_code == 403
     assert engineer.get("/api/auth/users").status_code == 403
     assert engineer.post("/api/auth/users", json={"username": "x1", "display_name": "x", "role": "operator",
@@ -398,8 +400,16 @@ def test_write_permissions_by_feature_and_audit_trail(hub):
     assert engineer.post("/api/reports/RPT-X/restore").status_code == 403
     assert engineer.post("/api/hub/uplink/sync").status_code == 403
 
-    # 操作工：只读；改自己的密码可以
-    assert operator.get("/api/scripts").status_code == 200 and operator.get("/api/repairs").status_code == 200
+    # 管理员把「终端管理」分配给工程师后立即生效，收回后又立即失效
+    granted = set(ROLE_DEFAULTS["engineer"]) | {"terminals"}
+    assert admin.put("/api/auth/users/eng1/features", json={"features": sorted(granted)}).status_code == 200
+    assert engineer.post("/api/hub/devices", json={"station_code": "ST-9"}).status_code == 201
+    assert admin.put("/api/auth/users/eng1/features", json={"features": list(ROLE_DEFAULTS["engineer"])}).status_code == 200
+    assert engineer.post("/api/hub/devices", json={"station_code": "ST-8"}).status_code == 403
+
+    # 操作工：默认只能查看数据与报告；改自己的密码可以
+    assert operator.get("/api/hub/dashboard").status_code == 200 and operator.get("/api/reports").status_code == 200
+    assert operator.get("/api/scripts").status_code == 403 and operator.get("/api/repairs").status_code == 403
     assert operator.get("/api/hub/live").status_code == 200 and operator.get("/api/hub/audit").status_code == 200
     assert operator.post("/api/scripts", headers={"X-Change-Note": "Regression: test_hub_console_api"}, json={"definition": definition()}).status_code == 403
     assert upload_firmware(operator).status_code == 403

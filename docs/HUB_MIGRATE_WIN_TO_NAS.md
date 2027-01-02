@@ -5,7 +5,8 @@
 >
 > 关联文档：[HUB_DEPLOY.md](HUB_DEPLOY.md)（Hub 部署总览：第 4 节 NAS / Docker、第 5 节异地访问、第 6 节备份恢复、第 7 节升级）、
 > [HUB_CONSOLE.md](HUB_CONSOLE.md)（控制台使用）、[HUB_ARCHITECTURE.md](HUB_ARCHITECTURE.md)（协议与数据模型）、
-> [DEPLOY.md](DEPLOY.md)（终端部署）、[CLOUD_HUB.md](CLOUD_HUB.md)（两级部署）
+> [DEPLOY.md](DEPLOY.md)（终端部署）、[CLOUD_HUB.md](CLOUD_HUB.md)（两级部署）、
+> [NAS_ONE_CLICK.md](NAS_ONE_CLICK.md)（搬完以后的日常升级：一键脚本 `publish-nas.sh` / `deploy-nas.sh`，含升级前备份与回滚）
 
 迁移本质上只搬三样东西：**数据目录 `hub-data`**（或它的控制台备份 zip）、**配置文件 `testsystem-hub.conf`**、
 **终端连接的地址**。账号、流程、产品与工站、固件、报告、终端列表和每台终端的 token 都在数据目录的 `hub.db` 里，

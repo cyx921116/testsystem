@@ -484,7 +484,7 @@ def test_six_camera_steps_from_json_produce_six_uploaded_images(tmp_path, monkey
         for popup in run.get("interactions") or []:
             if popup["id"] in answered:
                 continue
-            if popup["kind"] in ("confirm", "camera_view"):
+            if popup["kind"] in ("confirm", "camera_view", "manual_jog"):
                 body = {"interaction_id": popup["id"], "action": popup["kind"], "value": None}
             elif popup["kind"] == "input":
                 body = {"interaction_id": popup["id"], "action": "input", "value": 1}

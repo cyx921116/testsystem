@@ -48,7 +48,7 @@ def test_structure_compile_and_highlight_rules() -> None:
             plain = msg.replace("**", "")
             assert plain.endswith(("？", "?")), (sid, msg)
 
-    # 探针地址无人工输入，SD 文件核对为包内 machine_files/A1SATC 全部 62 项
+    # 探针地址无人工输入，SD 文件核对为包内 machine_files/A1SATC 全部 64 项（01.02 起 Tests_A1SA 含 TANZHEN.nc 与 led-fatigue-test-a1s.nc）
     assert not any(
         a.get("type") == "input" and a.get("variable") == "wp_code"
         for s in d["steps"] for a in s.get("actions") or []
@@ -57,7 +57,7 @@ def test_structure_compile_and_highlight_rules() -> None:
         a["params"] for s in d["steps"] if str(s.get("id", "")).startswith("mk1_sd_sync_")
         for a in s.get("actions") or [] if a.get("operation") == "upload_file"
     ]
-    assert len(uploads) == 62
+    assert len(uploads) == 64
     assert all(p["local_path"] == f"machine_files/A1SATC/{p['path'][4:]}" for p in uploads)
 
 
@@ -191,10 +191,11 @@ def _tool_test_steps(d: dict) -> list[dict]:
 @pytest.mark.parametrize(
     "tool_no,expected_item,expect_m4902,min_pops",
     [
-        (1, "T1 已在主轴：免打刀免拉刀核验", False, 0),
-        (-1, "空刀装 T1：先提示再拉刀夹紧", False, 2),
-        (0, "非 T1 已带刀：先松刀再换 T1 拉刀", True, 3),
-        (8888, "非 T1 已带刀：先松刀再换 T1 拉刀", True, 3),
+        # 弹窗数含安全增强红框警示 confirm：空刀/换刀分支各 +1，且用例附带主轴 5000 转项（高速旋转警示 +1）
+        (1, "T1 已在主轴：免打刀免拉刀核验", False, 1),
+        (-1, "空刀装 T1：先提示再拉刀夹紧", False, 4),
+        (0, "非 T1 已带刀：先松刀再换 T1 拉刀", True, 5),
+        (8888, "非 T1 已带刀：先松刀再换 T1 拉刀", True, 5),
     ],
 )
 def test_spindle_tool_auto_branches_sim(auto_tool_sim, tool_no, expected_item, expect_m4902, min_pops) -> None:

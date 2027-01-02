@@ -9,10 +9,14 @@
 - 与后续全流程打刀/拉刀链核对：T1 贯穿 5k/10k/20k/24k/声音后由 mk2_tool_loose 松刀取下 → mk1_probe_install 拉刀装 T0 →
   mk4_laser_tool 松 T0 装激光拉刀标 8888 → 激光测试不打刀拉刀 → mk2_led_tool 松激光拉刀装 T1 → 收尾松 T1，无连续空松/重复拉刀。
 - 彩色高亮：弹窗提示支持 **文字**（暖黄高亮）与 [red]/[orange]/[yellow]/[green]/[cyan]/[blue]...[/颜色] 标签，前端安全分段渲染。
+- LED 疲劳 NC 随包内置：led-fatigue-test-a1s.nc 放在 machine_files/A1SATC/gcodes/Examples/Tests_A1SA（与 TANZHEN 等测试文件
+  同目录），由 mk1_sd_sync_* 按 MD5 同步到机器 /sd/gcodes/Examples/Tests_A1SA/ 后再 play；play 的 local_path 用包内相对路径
+  兜底（局部补测只跑本项也能补传），不再依赖开发机绝对路径或人工预置到 SD 卡根目录。
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sqlite3
 import sys
@@ -26,7 +30,13 @@ sys.path.insert(0, str(ROOT / "data"))
 import update_a1s_initial_flow as ref  # noqa: E402
 import build_a1s_script23_v016_json as base  # noqa: E402
 
-DEFAULT_OUT = Path(r"D:\烧录器\Makera A1S ATC机型整机功能初测_自动装刀高亮版.json")
+DEFAULT_OUT = ROOT / "data" / "Makera A1S ATC机型整机功能初测_自动装刀高亮版.json"
+
+#: LED 疲劳 NC 随 machine_files 内置进包（Tests_A1SA 与 TANZHEN 等测试文件同目录），设备端路径 = TF 卡同步步骤的上传目标
+LED_NC_NAME = "led-fatigue-test-a1s.nc"
+LED_NC_DIR = "gcodes/Examples/Tests_A1SA"
+LED_NC_REMOTE = f"/sd/{LED_NC_DIR}/{LED_NC_NAME}"
+LED_NC_LOCAL = f"machine_files/A1SATC/{LED_NC_DIR}/{LED_NC_NAME}"
 
 
 def _m490_exec(command: str, save_as: str) -> list[dict[str, Any]]:
@@ -167,6 +177,24 @@ def _apply_colored_tags(flow: dict[str, Any]) -> None:
                 a["message"] = replacements[m]
 
 
+def _patch_led_nc_bundled(flow: dict[str, Any]) -> None:
+    """LED 疲劳 play 改用包内 machine_files 的 Tests_A1SA 路径（幂等）。
+
+    led-fatigue-test-a1s.nc 已随 machine_files/A1SATC/gcodes/Examples/Tests_A1SA 内置进包，mk1_sd_sync_* 会把它按 MD5
+    同步到 /sd/gcodes/Examples/Tests_A1SA/；play 的设备路径与 local_path 都指到同一位置：全流程由同步步骤保证文件在卡上，
+    局部补测只跑本项时 play 也会按 local_path 从包内补传。其它参数（如 timeout_ms）保持原值。
+    """
+    for step in flow["steps"]:
+        if step.get("id") != "mk2_led_fatigue":
+            continue
+        for a in step["actions"]:
+            if a.get("operation") == "play":
+                params = dict(a.get("params") or {})
+                params["path"] = LED_NC_REMOTE
+                params["local_path"] = LED_NC_LOCAL
+                a["params"] = params
+
+
 def _patch_led_fatigue(flow: dict[str, Any]) -> None:
     """LED 灯条疲劳红灯一直亮到判定结束：
     原流程 monitor_motion 到 120s 先自动 abort 停机并等回 Idle 才弹判定框，停机后红灯在收尾灭掉，提示却写仍亮红灯。
@@ -203,14 +231,57 @@ def _patch_led_fatigue(flow: dict[str, Any]) -> None:
         assert len(step["actions"]) <= 50, len(step["actions"])
 
 
+def _apply_camera_inspect(flow: dict[str, Any]) -> None:
+    from testsystem.camera_inspect import CAMERA_STEP_INSPECT_PROFILES
+
+    by_id = {s.get("id"): s for s in flow.get("steps") or []}
+    for sid, profile in CAMERA_STEP_INSPECT_PROFILES.items():
+        st = by_id.get(sid)
+        if not st:
+            continue
+        for a in st.get("actions") or []:
+            if a.get("type") == "camera_view":
+                a["inspect"] = profile
+            elif a.get("operation") == "camera_snapshot":
+                a.setdefault("params", {})["inspect"] = profile
+
+
+def _refresh_sd_steps(flow: dict[str, Any]) -> None:
+    """已建母版的 SD 同步步骤按当前 machine_files/A1SATC 目录重新生成（幂等）。
+
+    母版里保留的 mk1_sd_prepare / mk1_sd_sync_* 是上次生成时的文件清单，之后往 machine_files 新增文件
+    （如 01.02 的 TANZHEN.nc 与 led-fatigue-test-a1s.nc）必须靠这里刷进来，否则只跑统一生成器不会同步新文件。
+    与 update_a1s_tf_upload_sources.patch_atc_flow 同口径：只替换这两个前缀的步骤，流程自己的 mk1_sd_reload 保留。
+    """
+    fresh = base.build_sd_steps()[:-1]  # 末尾的 mk1_sd_reload 不用，流程里已有自己的
+    indices = [
+        i for i, s in enumerate(flow["steps"])
+        if str(s.get("id") or "") == "mk1_sd_prepare" or str(s.get("id") or "").startswith("mk1_sd_sync_")
+    ]
+    if not indices:
+        return
+    insert_at = indices[0]
+    kept = [s for i, s in enumerate(flow["steps"]) if i not in set(indices)]
+    flow["steps"] = kept[:insert_at] + fresh + kept[insert_at:]
+
+
 def build_definition(raw: dict[str, Any]) -> dict[str, Any]:
-    flow = base.build_definition(raw)
-    steps = flow["steps"]
-    idx = next(i for i, s in enumerate(steps) if s.get("id") == "mk2_tool_clamp")
-    steps[idx:idx + 1] = build_tool_branch_nodes()
+    from a1s_safety_warnings import apply_safety_to_atc
+
+    ids = {s.get("id") for s in raw.get("steps", [])}
+    if "cond_spindle_is_t1" in ids and "mk2_tool_clamp" not in ids:
+        flow = copy.deepcopy(raw)
+        _refresh_sd_steps(flow)
+    else:
+        flow = base.build_definition(raw)
+        steps = flow["steps"]
+        idx = next(i for i, s in enumerate(steps) if s.get("id") == "mk2_tool_clamp")
+        steps[idx:idx + 1] = build_tool_branch_nodes()
     _apply_colored_tags(flow)
+    _patch_led_nc_bundled(flow)
     _patch_led_fatigue(flow)
-    return flow
+    _apply_camera_inspect(flow)
+    return apply_safety_to_atc(flow)
 
 
 def main() -> None:

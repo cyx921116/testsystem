@@ -159,6 +159,11 @@
           "label": "升级前版本校验"
         },
         {
+          "type": "confirm",
+          "message": "[red]【固件刷写警示】升级过程禁断电拔 USB[/red]\n刷写重启时勿伸手入机，确认机内无杂物",
+          "detail": "本项自动核验固件版本，版本不符时在线刷写目标固件（刷写过程设备会 OTA 重启并短时断线自动重连）。刷写与重启阶段严禁断电或拔 USB 线（会导致固件变砖）；等待重连期间由软件自动轮询恢复，人员勿进机内触碰主轴与运动部件。"
+        },
+        {
           "type": "execute",
           "operation": "firmware_upgrade",
           "params": {
@@ -1197,8 +1202,8 @@
           "type": "execute",
           "operation": "upload_file",
           "params": {
-            "local_path": "machine_files/A1S/gcodes/Examples/Tests_A1SQ/alu-test-A1S.NC",
-            "path": "/sd/gcodes/Examples/Tests_A1SQ/alu-test-A1S.NC",
+            "local_path": "machine_files/A1S/gcodes/Examples/Tests_A1SQ/TANZHEN.nc",
+            "path": "/sd/gcodes/Examples/Tests_A1SQ/TANZHEN.nc",
             "skip_same": true,
             "verify_md5": true,
             "timeout_ms": 60000
@@ -1209,12 +1214,38 @@
           "type": "assert",
           "actual": "${sd_u2.device_md5}",
           "operator": "equals",
+          "expected": "98b9cadab22417f6d0ef3b01cc017a11",
+          "message": "gcodes/Examples/Tests_A1SQ/TANZHEN.nc 设备端回读 MD5 与 QTC 源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u2.size",
+          "operator": "equals",
+          "expected": 119,
+          "message": "gcodes/Examples/Tests_A1SQ/TANZHEN.nc 文件字节数与 QTC 源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1S/gcodes/Examples/Tests_A1SQ/alu-test-A1S.NC",
+            "path": "/sd/gcodes/Examples/Tests_A1SQ/alu-test-A1S.NC",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u3"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u3.device_md5}",
+          "operator": "equals",
           "expected": "7254f97771ae854e7df12a9344996fdf",
           "message": "gcodes/Examples/Tests_A1SQ/alu-test-A1S.NC 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u2.size",
+          "actual": "sd_u3.size",
           "operator": "equals",
           "expected": 7926,
           "message": "gcodes/Examples/Tests_A1SQ/alu-test-A1S.NC 文件字节数与 QTC 源文件不一致"
@@ -1229,18 +1260,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u3"
+          "save_as": "sd_u4"
         },
         {
           "type": "assert",
-          "actual": "${sd_u3.device_md5}",
+          "actual": "${sd_u4.device_md5}",
           "operator": "equals",
           "expected": "bfd09355675862e4b9aad71425f0a920",
           "message": "gcodes/Examples/Tests_A1SQ/fatigue-test-A1SQ.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u3.size",
+          "actual": "sd_u4.size",
           "operator": "equals",
           "expected": 142228,
           "message": "gcodes/Examples/Tests_A1SQ/fatigue-test-A1SQ.nc 文件字节数与 QTC 源文件不一致"
@@ -1255,18 +1286,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u4"
+          "save_as": "sd_u5"
         },
         {
           "type": "assert",
-          "actual": "${sd_u4.device_md5}",
+          "actual": "${sd_u5.device_md5}",
           "operator": "equals",
           "expected": "1a54664b5ec8b87c273814c9e7f8ed2e",
           "message": "gcodes/Examples/Tests_A1SQ/huandao_1time_A1SA.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u4.size",
+          "actual": "sd_u5.size",
           "operator": "equals",
           "expected": 88,
           "message": "gcodes/Examples/Tests_A1SQ/huandao_1time_A1SA.nc 文件字节数与 QTC 源文件不一致"
@@ -1281,21 +1312,47 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u5"
+          "save_as": "sd_u6"
         },
         {
           "type": "assert",
-          "actual": "${sd_u5.device_md5}",
+          "actual": "${sd_u6.device_md5}",
           "operator": "equals",
           "expected": "38e049cd9dc41daff48be4df8f46e4df",
           "message": "gcodes/Examples/Tests_A1SQ/laser-test-A1S.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u5.size",
+          "actual": "sd_u6.size",
           "operator": "equals",
           "expected": 14772,
           "message": "gcodes/Examples/Tests_A1SQ/laser-test-A1S.nc 文件字节数与 QTC 源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1S/gcodes/Examples/Tests_A1SQ/led-fatigue-test-a1s.nc",
+            "path": "/sd/gcodes/Examples/Tests_A1SQ/led-fatigue-test-a1s.nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u7"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u7.device_md5}",
+          "operator": "equals",
+          "expected": "417ce9bab54ba6b91f31c9dd11408ad0",
+          "message": "gcodes/Examples/Tests_A1SQ/led-fatigue-test-a1s.nc 设备端回读 MD5 与 QTC 源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u7.size",
+          "operator": "equals",
+          "expected": 46508,
+          "message": "gcodes/Examples/Tests_A1SQ/led-fatigue-test-a1s.nc 文件字节数与 QTC 源文件不一致"
         },
         {
           "type": "execute",
@@ -1307,18 +1364,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u6"
+          "save_as": "sd_u8"
         },
         {
           "type": "assert",
-          "actual": "${sd_u6.device_md5}",
+          "actual": "${sd_u8.device_md5}",
           "operator": "equals",
           "expected": "ed87b2a6f8552065ef8b67b8e6e0e567",
           "message": "gcodes/Examples/Tests_A1SQ/pcb-test-A1S.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u6.size",
+          "actual": "sd_u8.size",
           "operator": "equals",
           "expected": 135844,
           "message": "gcodes/Examples/Tests_A1SQ/pcb-test-A1S.nc 文件字节数与 QTC 源文件不一致"
@@ -1333,18 +1390,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u7"
+          "save_as": "sd_u9"
         },
         {
           "type": "assert",
-          "actual": "${sd_u7.device_md5}",
+          "actual": "${sd_u9.device_md5}",
           "operator": "equals",
           "expected": "d9e5743b9ab6d3036d7fc9dcd510696f",
           "message": "gcodes/.md5/Examples/LED/ABS-Base.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u7.size",
+          "actual": "sd_u9.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/ABS-Base.nc 文件字节数与 QTC 源文件不一致"
@@ -1359,18 +1416,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u8"
+          "save_as": "sd_u10"
         },
         {
           "type": "assert",
-          "actual": "${sd_u8.device_md5}",
+          "actual": "${sd_u10.device_md5}",
           "operator": "equals",
           "expected": "e31c67a4420b4a66718875660efaefcb",
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-Balloon.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u8.size",
+          "actual": "sd_u10.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-Balloon.nc 文件字节数与 QTC 源文件不一致"
@@ -1385,18 +1442,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u9"
+          "save_as": "sd_u11"
         },
         {
           "type": "assert",
-          "actual": "${sd_u9.device_md5}",
+          "actual": "${sd_u11.device_md5}",
           "operator": "equals",
           "expected": "5576f6e45fc3c9828f284a3e442e3299",
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-Carvera.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u9.size",
+          "actual": "sd_u11.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-Carvera.nc 文件字节数与 QTC 源文件不一致"
@@ -1411,18 +1468,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u10"
+          "save_as": "sd_u12"
         },
         {
           "type": "assert",
-          "actual": "${sd_u10.device_md5}",
+          "actual": "${sd_u12.device_md5}",
           "operator": "equals",
           "expected": "1acbcc4c307f2a8767a671ba5a6641ef",
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-Face.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u10.size",
+          "actual": "sd_u12.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-Face.nc 文件字节数与 QTC 源文件不一致"
@@ -1437,18 +1494,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u11"
+          "save_as": "sd_u13"
         },
         {
           "type": "assert",
-          "actual": "${sd_u11.device_md5}",
+          "actual": "${sd_u13.device_md5}",
           "operator": "equals",
           "expected": "4f3d26098e16b61ed1586bda43cff215",
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u11.size",
+          "actual": "sd_u13.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/ACRYLIC-R2D2.nc 文件字节数与 QTC 源文件不一致"
@@ -1463,77 +1520,25 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u12"
-        },
-        {
-          "type": "assert",
-          "actual": "${sd_u12.device_md5}",
-          "operator": "equals",
-          "expected": "674f3a044d356103012a86298dfa3bae",
-          "message": "gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc 设备端回读 MD5 与 QTC 源文件不一致"
-        },
-        {
-          "type": "assert",
-          "actual": "sd_u12.size",
-          "operator": "equals",
-          "expected": 32,
-          "message": "gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc 文件字节数与 QTC 源文件不一致"
-        },
-        {
-          "type": "execute",
-          "operation": "upload_file",
-          "params": {
-            "local_path": "machine_files/A1S/gcodes/.md5/Examples/LED/ALUMINUM-Button.nc",
-            "path": "/sd/gcodes/.md5/Examples/LED/ALUMINUM-Button.nc",
-            "skip_same": true,
-            "verify_md5": true,
-            "timeout_ms": 60000
-          },
-          "save_as": "sd_u13"
-        },
-        {
-          "type": "assert",
-          "actual": "${sd_u13.device_md5}",
-          "operator": "equals",
-          "expected": "0a727bdff7c0435d71c7e0fb99087374",
-          "message": "gcodes/.md5/Examples/LED/ALUMINUM-Button.nc 设备端回读 MD5 与 QTC 源文件不一致"
-        },
-        {
-          "type": "assert",
-          "actual": "sd_u13.size",
-          "operator": "equals",
-          "expected": 32,
-          "message": "gcodes/.md5/Examples/LED/ALUMINUM-Button.nc 文件字节数与 QTC 源文件不一致"
-        },
-        {
-          "type": "execute",
-          "operation": "upload_file",
-          "params": {
-            "local_path": "machine_files/A1S/gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc",
-            "path": "/sd/gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc",
-            "skip_same": true,
-            "verify_md5": true,
-            "timeout_ms": 60000
-          },
           "save_as": "sd_u14"
         },
         {
           "type": "assert",
           "actual": "${sd_u14.device_md5}",
           "operator": "equals",
-          "expected": "c52616b77834d2165ff37167c0269f1a",
-          "message": "gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc 设备端回读 MD5 与 QTC 源文件不一致"
+          "expected": "674f3a044d356103012a86298dfa3bae",
+          "message": "gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
           "actual": "sd_u14.size",
           "operator": "equals",
           "expected": 32,
-          "message": "gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc 文件字节数与 QTC 源文件不一致"
+          "message": "gcodes/.md5/Examples/LED/ACRYLIC-SpiderMan.nc 文件字节数与 QTC 源文件不一致"
         },
         {
           "type": "print",
-          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）LED_TEST_A1S.nc:${sd_u1.skipped}；alu-test-A1S.NC:${sd_u2.skipped}；fatigue-test-A1SQ.nc:${sd_u3.skipped}；huandao_1time_A1SA.nc:${sd_u4.skipped}；laser-test-A1S.nc:${sd_u5.skipped}；pcb-test-A1S.nc:${sd_u6.skipped}；ABS-Base.nc:${sd_u7.skipped}；ACRYLIC-Balloon.nc:${sd_u8.skipped}；ACRYLIC-Carvera.nc:${sd_u9.skipped}；ACRYLIC-Face.nc:${sd_u10.skipped}；ACRYLIC-R2D2.nc:${sd_u11.skipped}；ACRYLIC-SpiderMan.nc:${sd_u12.skipped}；ALUMINUM-Button.nc:${sd_u13.skipped}；PCB-NO-UV-MASK.nc:${sd_u14.skipped}",
+          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）LED_TEST_A1S.nc:${sd_u1.skipped}；TANZHEN.nc:${sd_u2.skipped}；alu-test-A1S.NC:${sd_u3.skipped}；fatigue-test-A1SQ.nc:${sd_u4.skipped}；huandao_1time_A1SA.nc:${sd_u5.skipped}；laser-test-A1S.nc:${sd_u6.skipped}；led-fatigue-test-a1s.nc:${sd_u7.skipped}；pcb-test-A1S.nc:${sd_u8.skipped}；ABS-Base.nc:${sd_u9.skipped}；ACRYLIC-Balloon.nc:${sd_u10.skipped}；ACRYLIC-Carvera.nc:${sd_u11.skipped}；ACRYLIC-Face.nc:${sd_u12.skipped}；ACRYLIC-R2D2.nc:${sd_u13.skipped}；ACRYLIC-SpiderMan.nc:${sd_u14.skipped}",
           "label": "文件核对与同步明细"
         },
         {
@@ -1564,8 +1569,8 @@
           "type": "execute",
           "operation": "upload_file",
           "params": {
-            "local_path": "machine_files/A1S/gcodes/.md5/Examples/LED/PCB-UV-MASK(PART1).nc",
-            "path": "/sd/gcodes/.md5/Examples/LED/PCB-UV-MASK(PART1).nc",
+            "local_path": "machine_files/A1S/gcodes/.md5/Examples/LED/ALUMINUM-Button.nc",
+            "path": "/sd/gcodes/.md5/Examples/LED/ALUMINUM-Button.nc",
             "skip_same": true,
             "verify_md5": true,
             "timeout_ms": 60000
@@ -1576,12 +1581,64 @@
           "type": "assert",
           "actual": "${sd_u1.device_md5}",
           "operator": "equals",
+          "expected": "0a727bdff7c0435d71c7e0fb99087374",
+          "message": "gcodes/.md5/Examples/LED/ALUMINUM-Button.nc 设备端回读 MD5 与 QTC 源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u1.size",
+          "operator": "equals",
+          "expected": 32,
+          "message": "gcodes/.md5/Examples/LED/ALUMINUM-Button.nc 文件字节数与 QTC 源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1S/gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc",
+            "path": "/sd/gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u2"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u2.device_md5}",
+          "operator": "equals",
+          "expected": "c52616b77834d2165ff37167c0269f1a",
+          "message": "gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc 设备端回读 MD5 与 QTC 源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u2.size",
+          "operator": "equals",
+          "expected": 32,
+          "message": "gcodes/.md5/Examples/LED/PCB-NO-UV-MASK.nc 文件字节数与 QTC 源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1S/gcodes/.md5/Examples/LED/PCB-UV-MASK(PART1).nc",
+            "path": "/sd/gcodes/.md5/Examples/LED/PCB-UV-MASK(PART1).nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u3"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u3.device_md5}",
+          "operator": "equals",
           "expected": "46d45c5b138fe4805d3714c2d9a4a837",
           "message": "gcodes/.md5/Examples/LED/PCB-UV-MASK(PART1).nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u1.size",
+          "actual": "sd_u3.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/PCB-UV-MASK(PART1).nc 文件字节数与 QTC 源文件不一致"
@@ -1596,18 +1653,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u2"
+          "save_as": "sd_u4"
         },
         {
           "type": "assert",
-          "actual": "${sd_u2.device_md5}",
+          "actual": "${sd_u4.device_md5}",
           "operator": "equals",
           "expected": "b44505aa78d38a758ad71adbb8af1b74",
           "message": "gcodes/.md5/Examples/LED/PCB-UV-MASK(PART2).nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u2.size",
+          "actual": "sd_u4.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/LED/PCB-UV-MASK(PART2).nc 文件字节数与 QTC 源文件不一致"
@@ -1622,18 +1679,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u3"
+          "save_as": "sd_u5"
         },
         {
           "type": "assert",
-          "actual": "${sd_u3.device_md5}",
+          "actual": "${sd_u5.device_md5}",
           "operator": "equals",
           "expected": "87ec93781acf2930b528e6553e5ea2b8",
           "message": "gcodes/.md5/Examples/Laser/AudreyHepburn.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u3.size",
+          "actual": "sd_u5.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Laser/AudreyHepburn.nc 文件字节数与 QTC 源文件不一致"
@@ -1648,18 +1705,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u4"
+          "save_as": "sd_u6"
         },
         {
           "type": "assert",
-          "actual": "${sd_u4.device_md5}",
+          "actual": "${sd_u6.device_md5}",
           "operator": "equals",
           "expected": "d73e9dd8ef39e0b2e3ea9a77697681c3",
           "message": "gcodes/.md5/Examples/Laser/AudreyHepburnSmall.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u4.size",
+          "actual": "sd_u6.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Laser/AudreyHepburnSmall.nc 文件字节数与 QTC 源文件不一致"
@@ -1674,18 +1731,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u5"
+          "save_as": "sd_u7"
         },
         {
           "type": "assert",
-          "actual": "${sd_u5.device_md5}",
+          "actual": "${sd_u7.device_md5}",
           "operator": "equals",
           "expected": "95972b0419fde274a1ae980c839b7d2f",
           "message": "gcodes/.md5/Examples/Relief/PirateShip.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u5.size",
+          "actual": "sd_u7.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Relief/PirateShip.nc 文件字节数与 QTC 源文件不一致"
@@ -1700,18 +1757,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u6"
+          "save_as": "sd_u8"
         },
         {
           "type": "assert",
-          "actual": "${sd_u6.device_md5}",
+          "actual": "${sd_u8.device_md5}",
           "operator": "equals",
           "expected": "fa8e99403925b20adf07e1b64ff93851",
           "message": "gcodes/.md5/Examples/Rotation/NefertitiFinish.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u6.size",
+          "actual": "sd_u8.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Rotation/NefertitiFinish.nc 文件字节数与 QTC 源文件不一致"
@@ -1726,18 +1783,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u7"
+          "save_as": "sd_u9"
         },
         {
           "type": "assert",
-          "actual": "${sd_u7.device_md5}",
+          "actual": "${sd_u9.device_md5}",
           "operator": "equals",
           "expected": "bd925f221cce8efc6ec69c1cc257323b",
           "message": "gcodes/.md5/Examples/Rotation/NefertitiRough.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u7.size",
+          "actual": "sd_u9.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Rotation/NefertitiRough.nc 文件字节数与 QTC 源文件不一致"
@@ -1752,18 +1809,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u8"
+          "save_as": "sd_u10"
         },
         {
           "type": "assert",
-          "actual": "${sd_u8.device_md5}",
+          "actual": "${sd_u10.device_md5}",
           "operator": "equals",
           "expected": "a09d49771a53d388b2a8bb009c62d93b",
           "message": "gcodes/.md5/Examples/Tests/4th-test-air.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u8.size",
+          "actual": "sd_u10.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/4th-test-air.nc 文件字节数与 QTC 源文件不一致"
@@ -1778,18 +1835,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u9"
+          "save_as": "sd_u11"
         },
         {
           "type": "assert",
-          "actual": "${sd_u9.device_md5}",
+          "actual": "${sd_u11.device_md5}",
           "operator": "equals",
           "expected": "6e1255502fd3554f58cc5b92a16c1465",
           "message": "gcodes/.md5/Examples/Tests/atc-fatigue-test.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u9.size",
+          "actual": "sd_u11.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/atc-fatigue-test.nc 文件字节数与 QTC 源文件不一致"
@@ -1804,18 +1861,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u10"
+          "save_as": "sd_u12"
         },
         {
           "type": "assert",
-          "actual": "${sd_u10.device_md5}",
+          "actual": "${sd_u12.device_md5}",
           "operator": "equals",
           "expected": "26f26742dc05925482c05688323a9adf",
           "message": "gcodes/.md5/Examples/Tests/atc-test.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u10.size",
+          "actual": "sd_u12.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/atc-test.nc 文件字节数与 QTC 源文件不一致"
@@ -1830,18 +1887,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u11"
+          "save_as": "sd_u13"
         },
         {
           "type": "assert",
-          "actual": "${sd_u11.device_md5}",
+          "actual": "${sd_u13.device_md5}",
           "operator": "equals",
           "expected": "0cc64d79fff80abefe2a52a076e99520",
           "message": "gcodes/.md5/Examples/Tests/board-test.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u11.size",
+          "actual": "sd_u13.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/board-test.nc 文件字节数与 QTC 源文件不一致"
@@ -1856,77 +1913,25 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u12"
-        },
-        {
-          "type": "assert",
-          "actual": "${sd_u12.device_md5}",
-          "operator": "equals",
-          "expected": "0aa82d77a32c779f4fd543ac2a2a6ad5",
-          "message": "gcodes/.md5/Examples/Tests/fatigue-test-air.nc 设备端回读 MD5 与 QTC 源文件不一致"
-        },
-        {
-          "type": "assert",
-          "actual": "sd_u12.size",
-          "operator": "equals",
-          "expected": 32,
-          "message": "gcodes/.md5/Examples/Tests/fatigue-test-air.nc 文件字节数与 QTC 源文件不一致"
-        },
-        {
-          "type": "execute",
-          "operation": "upload_file",
-          "params": {
-            "local_path": "machine_files/A1S/gcodes/.md5/Examples/Tests/fatigue-test.nc",
-            "path": "/sd/gcodes/.md5/Examples/Tests/fatigue-test.nc",
-            "skip_same": true,
-            "verify_md5": true,
-            "timeout_ms": 60000
-          },
-          "save_as": "sd_u13"
-        },
-        {
-          "type": "assert",
-          "actual": "${sd_u13.device_md5}",
-          "operator": "equals",
-          "expected": "243dda35be8e714b99bd52d894166956",
-          "message": "gcodes/.md5/Examples/Tests/fatigue-test.nc 设备端回读 MD5 与 QTC 源文件不一致"
-        },
-        {
-          "type": "assert",
-          "actual": "sd_u13.size",
-          "operator": "equals",
-          "expected": 32,
-          "message": "gcodes/.md5/Examples/Tests/fatigue-test.nc 文件字节数与 QTC 源文件不一致"
-        },
-        {
-          "type": "execute",
-          "operation": "upload_file",
-          "params": {
-            "local_path": "machine_files/A1S/gcodes/.md5/Examples/Tests/flatness-test-air.nc",
-            "path": "/sd/gcodes/.md5/Examples/Tests/flatness-test-air.nc",
-            "skip_same": true,
-            "verify_md5": true,
-            "timeout_ms": 60000
-          },
           "save_as": "sd_u14"
         },
         {
           "type": "assert",
           "actual": "${sd_u14.device_md5}",
           "operator": "equals",
-          "expected": "c3b4d0844eaba03dbd9262b366110891",
-          "message": "gcodes/.md5/Examples/Tests/flatness-test-air.nc 设备端回读 MD5 与 QTC 源文件不一致"
+          "expected": "0aa82d77a32c779f4fd543ac2a2a6ad5",
+          "message": "gcodes/.md5/Examples/Tests/fatigue-test-air.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
           "actual": "sd_u14.size",
           "operator": "equals",
           "expected": 32,
-          "message": "gcodes/.md5/Examples/Tests/flatness-test-air.nc 文件字节数与 QTC 源文件不一致"
+          "message": "gcodes/.md5/Examples/Tests/fatigue-test-air.nc 文件字节数与 QTC 源文件不一致"
         },
         {
           "type": "print",
-          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）PCB-UV-MASK(PART1).nc:${sd_u1.skipped}；PCB-UV-MASK(PART2).nc:${sd_u2.skipped}；AudreyHepburn.nc:${sd_u3.skipped}；AudreyHepburnSmall.nc:${sd_u4.skipped}；PirateShip.nc:${sd_u5.skipped}；NefertitiFinish.nc:${sd_u6.skipped}；NefertitiRough.nc:${sd_u7.skipped}；4th-test-air.nc:${sd_u8.skipped}；atc-fatigue-test.nc:${sd_u9.skipped}；atc-test.nc:${sd_u10.skipped}；board-test.nc:${sd_u11.skipped}；fatigue-test-air.nc:${sd_u12.skipped}；fatigue-test.nc:${sd_u13.skipped}；flatness-test-air.nc:${sd_u14.skipped}",
+          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）ALUMINUM-Button.nc:${sd_u1.skipped}；PCB-NO-UV-MASK.nc:${sd_u2.skipped}；PCB-UV-MASK(PART1).nc:${sd_u3.skipped}；PCB-UV-MASK(PART2).nc:${sd_u4.skipped}；AudreyHepburn.nc:${sd_u5.skipped}；AudreyHepburnSmall.nc:${sd_u6.skipped}；PirateShip.nc:${sd_u7.skipped}；NefertitiFinish.nc:${sd_u8.skipped}；NefertitiRough.nc:${sd_u9.skipped}；4th-test-air.nc:${sd_u10.skipped}；atc-fatigue-test.nc:${sd_u11.skipped}；atc-test.nc:${sd_u12.skipped}；board-test.nc:${sd_u13.skipped}；fatigue-test-air.nc:${sd_u14.skipped}",
           "label": "文件核对与同步明细"
         },
         {
@@ -1957,8 +1962,8 @@
           "type": "execute",
           "operation": "upload_file",
           "params": {
-            "local_path": "machine_files/A1S/gcodes/.md5/Examples/Tests/goto-pack-pos.nc",
-            "path": "/sd/gcodes/.md5/Examples/Tests/goto-pack-pos.nc",
+            "local_path": "machine_files/A1S/gcodes/.md5/Examples/Tests/fatigue-test.nc",
+            "path": "/sd/gcodes/.md5/Examples/Tests/fatigue-test.nc",
             "skip_same": true,
             "verify_md5": true,
             "timeout_ms": 60000
@@ -1969,12 +1974,64 @@
           "type": "assert",
           "actual": "${sd_u1.device_md5}",
           "operator": "equals",
+          "expected": "243dda35be8e714b99bd52d894166956",
+          "message": "gcodes/.md5/Examples/Tests/fatigue-test.nc 设备端回读 MD5 与 QTC 源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u1.size",
+          "operator": "equals",
+          "expected": 32,
+          "message": "gcodes/.md5/Examples/Tests/fatigue-test.nc 文件字节数与 QTC 源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1S/gcodes/.md5/Examples/Tests/flatness-test-air.nc",
+            "path": "/sd/gcodes/.md5/Examples/Tests/flatness-test-air.nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u2"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u2.device_md5}",
+          "operator": "equals",
+          "expected": "c3b4d0844eaba03dbd9262b366110891",
+          "message": "gcodes/.md5/Examples/Tests/flatness-test-air.nc 设备端回读 MD5 与 QTC 源文件不一致"
+        },
+        {
+          "type": "assert",
+          "actual": "sd_u2.size",
+          "operator": "equals",
+          "expected": 32,
+          "message": "gcodes/.md5/Examples/Tests/flatness-test-air.nc 文件字节数与 QTC 源文件不一致"
+        },
+        {
+          "type": "execute",
+          "operation": "upload_file",
+          "params": {
+            "local_path": "machine_files/A1S/gcodes/.md5/Examples/Tests/goto-pack-pos.nc",
+            "path": "/sd/gcodes/.md5/Examples/Tests/goto-pack-pos.nc",
+            "skip_same": true,
+            "verify_md5": true,
+            "timeout_ms": 60000
+          },
+          "save_as": "sd_u3"
+        },
+        {
+          "type": "assert",
+          "actual": "${sd_u3.device_md5}",
+          "operator": "equals",
           "expected": "99dd42ddcc6d5e56a05deaabf590297b",
           "message": "gcodes/.md5/Examples/Tests/goto-pack-pos.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u1.size",
+          "actual": "sd_u3.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/goto-pack-pos.nc 文件字节数与 QTC 源文件不一致"
@@ -1989,18 +2046,18 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u2"
+          "save_as": "sd_u4"
         },
         {
           "type": "assert",
-          "actual": "${sd_u2.device_md5}",
+          "actual": "${sd_u4.device_md5}",
           "operator": "equals",
           "expected": "8eae4138a3cba3e2e9bf80826e0d8a85",
           "message": "gcodes/.md5/Examples/Tests/laser-test-air.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u2.size",
+          "actual": "sd_u4.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/laser-test-air.nc 文件字节数与 QTC 源文件不一致"
@@ -2015,37 +2072,37 @@
             "verify_md5": true,
             "timeout_ms": 60000
           },
-          "save_as": "sd_u3"
+          "save_as": "sd_u5"
         },
         {
           "type": "assert",
-          "actual": "${sd_u3.device_md5}",
+          "actual": "${sd_u5.device_md5}",
           "operator": "equals",
           "expected": "b05dbba256ff8f08b57578f924067481",
           "message": "gcodes/.md5/Examples/Tests/pcb-test-air.nc 设备端回读 MD5 与 QTC 源文件不一致"
         },
         {
           "type": "assert",
-          "actual": "sd_u3.size",
+          "actual": "sd_u5.size",
           "operator": "equals",
           "expected": 32,
           "message": "gcodes/.md5/Examples/Tests/pcb-test-air.nc 文件字节数与 QTC 源文件不一致"
         },
         {
           "type": "print",
-          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）goto-pack-pos.nc:${sd_u1.skipped}；laser-test-air.nc:${sd_u2.skipped}；pcb-test-air.nc:${sd_u3.skipped}",
+          "value": "（True=卡内已有且MD5一致未上传，False=缺失或不一致已上传并复核）fatigue-test.nc:${sd_u1.skipped}；flatness-test-air.nc:${sd_u2.skipped}；goto-pack-pos.nc:${sd_u3.skipped}；laser-test-air.nc:${sd_u4.skipped}；pcb-test-air.nc:${sd_u5.skipped}",
           "label": "文件核对与同步明细"
         },
         {
           "type": "set",
           "variable": "sd_batch_ok",
-          "value": "3个文件MD5与QTC源一致"
+          "value": "5个文件MD5与QTC源一致"
         },
         {
           "type": "assert",
           "actual": "sd_batch_ok",
           "operator": "equals",
-          "expected": "3个文件MD5与QTC源一致",
+          "expected": "5个文件MD5与QTC源一致",
           "message": "QTC SD 文件同步第 5 批核对失败"
         }
       ],
@@ -2061,6 +2118,11 @@
       "on_fail": "stop",
       "retry_ask": true,
       "actions": [
+        {
+          "type": "confirm",
+          "message": "[red]【重载重启回零警示】重启后三轴自动归零[/red]\n确认工作区无人手与工具再复位启动",
+          "detail": "本项下发 reset 重启 MCU 使新上传的 TF 卡配置生效，重启完成后自动 HOME 归零。回零时三轴会快速移动寻找零点开关，请在点继续前确认机内无人手伸入、主轴下方无垫块/工具未取走。"
+        },
         {
           "type": "execute",
           "operation": "reset",
@@ -2433,7 +2495,7 @@
                 {
                   "type": "confirm",
                   "message": "**主轴当前为空刀（刀号-1）：请手动装入 T1**\n手动夹紧后点【继续】（脚本不自动夹刀）",
-                  "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动夹刀指令[/yellow]，请员工自行手动装入并手动夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
+                  "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动夹刀[/yellow]，请员工自行手动装入并手动夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
                 },
                 {
                   "type": "execute",
@@ -2545,7 +2607,7 @@
                 {
                   "type": "confirm",
                   "message": "**主轴上不是 T1：请手动松刀取下当前刀具**\n取下后点【继续】",
-                  "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动松刀指令[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
+                  "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动松刀[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
                 },
                 {
                   "type": "execute",
@@ -2577,7 +2639,7 @@
                 {
                   "type": "confirm",
                   "message": "**请手动装入钨钢棒 T1 并手动夹紧**\n夹紧后点【继续】",
-                  "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动夹刀指令[/yellow]，请员工自行手动装入并手动夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
+                  "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动夹刀[/yellow]，请员工自行手动装入并手动夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
                 },
                 {
                   "type": "execute",
@@ -2950,6 +3012,11 @@
           "message": "主轴启动前 laser.mode 应为 0（非激光模式）"
         },
         {
+          "type": "confirm",
+          "message": "[red]【高速旋转警示】主轴即将升速高速运转[/red]\n长发衣袖收拢扎好，手严禁伸入机内碰刀具",
+          "detail": "本流程后续连续进行 5000/10000/20000/24000 转转速测试。开主轴前确认：① 钨钢棒 T1 已拉刀夹紧且刀号非空刀/非激光；② 台面无松动工装与杂物；③ 长发扎起、不穿宽松袖口/戴手套靠近主轴；④ 主轴运转中严禁用手触碰主轴、刀具或表架。"
+        },
+        {
           "type": "execute",
           "operation": "spindle_speed",
           "params": {
@@ -3040,6 +3107,15 @@
       "retry_ask": true,
       "diagnostic_params": [
         "control:spindle"
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "spindle_off",
+          "params": {
+            "timeout_ms": 10000
+          }
+        }
       ]
     },
     {
@@ -3217,6 +3293,15 @@
       "retry_ask": true,
       "diagnostic_params": [
         "control:spindle"
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "spindle_off",
+          "params": {
+            "timeout_ms": 10000
+          }
+        }
       ]
     },
     {
@@ -3394,6 +3479,15 @@
       "retry_ask": true,
       "diagnostic_params": [
         "control:spindle"
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "spindle_off",
+          "params": {
+            "timeout_ms": 10000
+          }
+        }
       ]
     },
     {
@@ -3479,6 +3573,11 @@
           "operator": "equals",
           "expected": 0,
           "message": "主轴启动前 laser.mode 应为 0（非激光模式）"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【24000 转超速警示】高转速离心力与振动大[/red]\n确认上盖防护闭合，人员勿贴近主轴正面",
+          "detail": "24000 rpm 属本机最高转速档，刀具/套环如未插到底或有微小裂纹存在飞出风险。升速前确认刀具插到底并拉紧、主轴周围无易卷入物；升速观察期间站在侧面安全位置，出现异常振动异响立即点终止测试或按急停。"
         },
         {
           "type": "execute",
@@ -3601,6 +3700,15 @@
       "retry_ask": true,
       "diagnostic_params": [
         "control:spindle"
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "spindle_off",
+          "params": {
+            "timeout_ms": 10000
+          }
+        }
       ]
     },
     {
@@ -3717,8 +3825,8 @@
         },
         {
           "type": "confirm",
-          "message": "主轴正以 10000 转运行：请听异响并看电源接头，看完点【继续】停主轴。",
-          "detail": "主轴正在 10000 转旋转：请站在安全距离听运转声音是否正常（有无尖锐啸叫、周期性撞击/摩擦声），并目视电源接头是否牢固无松动打火。切勿伸手触碰旋转刀具或接头。无论正常与否都请点【继续】让脚本先停主轴（M5）并等转速降到 ≤50 rpm，再在下一步选【是/否】判定。"
+          "message": "[red]【高速警示】主轴 10000 转禁手拉电源线[/red]\n只准目视接头与听异响，看完点【继续】停主轴",
+          "detail": "【人身安全重申】主轴正以 10000 转高速旋转，严禁在旋转中用手来回拉扯主轴电源线、触碰主轴或刀头（防卷入、触电与夹伤）；本项只做远距离目视接头外观和耳听异响，如需检查接头插拔必须在主轴完全停转后进行。\n\n主轴正在 10000 转旋转：请站在安全距离听运转声音是否正常（有无尖锐啸叫、周期性撞击/摩擦声），并目视电源接头是否牢固无松动打火。切勿伸手触碰旋转刀具或接头。无论正常与否都请点【继续】让脚本先停主轴（M5）并等转速降到 ≤50 rpm，再在下一步选【是/否】判定。"
         },
         {
           "type": "execute",
@@ -3951,7 +4059,7 @@
         {
           "type": "confirm",
           "message": "**请手动松刀并取下钨钢棒 T1**\n取下后点【继续】（脚本不自动松刀）",
-          "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动松刀指令[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
+          "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动松刀[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
         },
         {
           "type": "execute",
@@ -4060,7 +4168,7 @@
         {
           "type": "confirm",
           "message": "**请手动装入有线探针 T0 并手动夹紧**\n夹紧后点【继续】（脚本不自动夹刀）",
-          "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动夹刀指令[/yellow]，请员工自行手动装入并手动夹紧。探针插到底后再夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
+          "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动夹刀[/yellow]，请员工自行手动装入并手动夹紧。探针插到底后再夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
         },
         {
           "type": "execute",
@@ -4289,6 +4397,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发，请排查后重试"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【上电归零警示】三轴高速找限位开关[/red]\n严禁手扶主轴箱或伸进机内看限位",
+          "detail": "上电归零时三轴按回零方向快速移动并碰限位开关再回撤，限速与惯性下仍有夹碰力。员工只需站在侧面看状态与指示灯由黄变蓝，严禁用手伸到轴端帮忙碰限位或扶住主轴箱感觉位置。"
         },
         {
           "type": "execute",
@@ -4863,6 +4976,11 @@
         },
         {
           "type": "confirm",
+          "message": "[red]【探针针尖警示】针尖尖锐防刺伤防压弯[/red]\n指腹沿轴向轻压测头，勿斜推猛戳针尖",
+          "detail": "按压有线探针测试信号时，请用指腹正对测头活动部位沿轴向轻压；严禁拿镊子/工具硬刺针尖，也不要侧向扳动针尖，防针尖折断或刺伤手指。"
+        },
+        {
+          "type": "confirm",
           "message": "**先点【继续】**，再按探针针尖 [yellow]保持约1秒[/yellow]后松开。",
           "detail": "【为什么要点继续后再操作并保持约 1 秒】机器物理触发后，信号要经过通讯链路传到电脑才会被读取到，单次 diagnose 查询本身也有通讯往返延时；若手太快操作完就松，信号还没被采样到就会漏检。\n本项已把进监测前的基线等待缩到最短、轮询加密到 20ms、连续读到 2 次即认触发，并放宽窗口内重试/跳变容忍，45 秒窗口内可重复做动作，脚本会自动判触发与复位。"
         },
@@ -4954,6 +5072,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【探针激光护目警示】即将点亮探针激光[/red]\n激光严禁射向人眼，侧方观察看完即关",
+          "detail": "有线探针内置激光指示光为可见激光束，切勿手持探针把激光口对准自己或旁人眼睛（含反光镜片/亮面金属反射）。请把探针激光口朝下或朝安全暗色面固定好再点亮。"
         },
         {
           "type": "execute",
@@ -5102,6 +5225,11 @@
         },
         {
           "type": "confirm",
+          "message": "[red]【对刀器防夹警示】手指勿伸入压头缝隙[/red]\n指腹垂直轻压触头中心，触发后松开",
+          "detail": "自动对刀器为弹性顶杆结构，按压时只用指腹放在顶面中心向下压，手指不要抠在顶面与底座之间的环形缝隙里，防松手回弹夹手。"
+        },
+        {
+          "type": "confirm",
           "message": "**先点【继续】**，再按压对刀器 [yellow]保持约1秒[/yellow]后松开。",
           "detail": "【为什么要点继续后再操作并保持约 1 秒】机器物理触发后，信号要经过通讯链路传到电脑才会被读取到，单次 diagnose 查询本身也有通讯往返延时；若手太快操作完就松，信号还没被采样到就会漏检。\n本项已把进监测前的基线等待缩到最短、轮询加密到 20ms、连续读到 2 次即认触发，并放宽窗口内重试/跳变容忍，45 秒窗口内可重复做动作，脚本会自动判触发与复位。"
         },
@@ -5191,6 +5319,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【急停断动力警示】按下立即切动力报警[/red]\n确认主轴无负载外力，测完旋开复位",
+          "detail": "按下急停会使驱动器立即断动力、主轴断电停转并触发声光报警；若主轴或三轴此时正承受外力（如压着工装/探针），突然卸力可能弹开。确认无受力后再按下并保持约 1 秒，随后顺时针旋开复位。"
         },
         {
           "type": "confirm",
@@ -5287,6 +5420,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【风扇卷夹警示】风扇高速转，手指勿入护网[/red]\n长发袖口远离进风口，只在外围感受风力",
+          "detail": "主轴风扇 50%/100% 档位吹出的风压与转速较高，绝不可为了「感受最大风力」把手伸进护网或对着叶片吹气，袖口、工牌挂绳与长发远离旋转风扇。"
         },
         {
           "type": "confirm",
@@ -5446,6 +5584,15 @@
       "retry_ask": true,
       "diagnostic_params": [
         "control:spindle_fan"
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "spindle_fan_off",
+          "params": {
+            "timeout_ms": 10000
+          }
+        }
       ]
     },
     {
@@ -5481,6 +5628,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【风机负压警示】电源/集尘风机吸力很强[/red]\n手与衣物远离风口网罩，勿堵住出风口",
+          "detail": "电源风扇（流程按 M801/M802 测试）与集尘气流通道产生较强负压，切勿用手或纸张贴近/封堵进风口测试吸力，防负压夹吸手指或纸片卷入。"
         },
         {
           "type": "confirm",
@@ -5640,6 +5792,15 @@
       "retry_ask": true,
       "diagnostic_params": [
         "control:vacuum"
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "vacuum_off",
+          "params": {
+            "timeout_ms": 10000
+          }
+        }
       ]
     },
     {
@@ -5768,6 +5929,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【机箱风扇警示】扇叶转动中勿伸手入风口[/red]\n站在外部出风口旁感受风力变化",
+          "detail": "机舱风扇测试时会依次输出 50% 与 100% 风力，只需站在机箱出风口外侧用手心感受气流变化，严禁打开护网或把手伸到风扇叶片平面上方。"
         },
         {
           "type": "confirm",
@@ -5924,7 +6090,16 @@
           "message": "本项结束后设备应保持 Idle（出现 Alarm 说明有未处理报警）"
         }
       ],
-      "retry_ask": true
+      "retry_ask": true,
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "machine_fan_off",
+          "params": {
+            "timeout_ms": 10000
+          }
+        }
+      ]
     },
     {
       "type": "test",
@@ -6518,6 +6693,11 @@
         },
         {
           "type": "confirm",
+          "message": "[red]【无线探针针尖警示】按压防刺伤压弯[/red]\n手持外壳沿轴向轻按，勿用硬物顶刺",
+          "detail": "无线探针同样为精密测头，手持金属外壳中部，用另一只手指腹轻压测头触发端，勿将针尖顶在硬桌面或金属板上用力按压。"
+        },
+        {
+          "type": "confirm",
           "message": "**先点【继续】**，再按无线探针 [yellow]保持约1秒[/yellow]后松开。",
           "detail": "【为什么要点继续后再操作并保持约 1 秒】机器物理触发后，信号要经过通讯链路传到电脑才会被读取到，单次 diagnose 查询本身也有通讯往返延时；若手太快操作完就松，信号还没被采样到就会漏检。\n本项已把进监测前的基线等待缩到最短、轮询加密到 20ms、连续读到 2 次即认触发，并放宽窗口内重试/跳变容忍，45 秒窗口内可重复做动作，脚本会自动判触发与复位。"
         },
@@ -6614,6 +6794,11 @@
           "type": "confirm",
           "message": "请手持无线探针保持唤醒、激光口朝安全方向，点【继续】点亮。",
           "detail": "请把无线探针从充电座取出拿在手上（或放在接收器附近平稳位置），确保探针已唤醒、不要用充电座遮挡激光口，激光口勿对人和眼睛。点【继续】后下发 M494.0，主板每秒补发一次点亮指令维持激光（最长约 120 秒）。"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【无线激光护目警示】将点亮探针激光[/red]\n激光口朝下安全方向，严禁直视激光束",
+          "detail": "手持无线探针点亮激光（M494.0）时，先用腕带/手法固定激光口朝向（朝下或朝非镜面安全靶面），人员眼睛不要位于激光出射轴线上；观察弹窗看完点继续后脚本先停补发，但探针自身超时熄灭有几秒延迟，期间仍勿把激光口对人。"
         },
         {
           "type": "execute",
@@ -6732,6 +6917,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【集尘负压警示】集尘器通电将自动启停[/red]\n手衣物远离吸口软管，线缆理顺防绊倒",
+          "detail": "集尘器接上扩展输出后测试 50%/100% 吸力并切换 Auto 联动，设备可能随时自行启动。确认集尘器放在平稳处、软管吸口不对向人，电源线与信号线不横跨走道防绊倒。"
         },
         {
           "type": "confirm",
@@ -6976,6 +7166,15 @@
       "retry_ask": true,
       "diagnostic_params": [
         "control:ext_out"
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "ext_out_off",
+          "params": {
+            "timeout_ms": 10000
+          }
+        }
       ]
     },
     {
@@ -7011,6 +7210,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【拆滤芯粉尘警示】拆滤芯有粉尘外逸[/red]\n戴口罩手套轻拆，防金属边缘割伤",
+          "detail": "人为拿掉集尘器滤芯触发扩展输入告警时，滤芯表面积聚木屑/金属粉尘，拆卸易扬尘并被金属滤网边缘割手；请佩戴口罩和手套，在通风处轻拿轻放。"
         },
         {
           "type": "confirm",
@@ -7129,7 +7333,7 @@
         {
           "type": "confirm",
           "message": "**请手动松刀并取下有线探针 T0**\n取下后点【继续】",
-          "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动松刀指令[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
+          "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动松刀[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
         },
         {
           "type": "execute",
@@ -7161,7 +7365,7 @@
         {
           "type": "confirm",
           "message": "**请手动装入激光模块并手动夹紧**\n夹紧后点【继续】（标记 T8888）",
-          "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动夹刀指令[/yellow]，请员工自行手动装入并手动夹紧。激光模块插到底后手动夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
+          "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动夹刀[/yellow]，请员工自行手动装入并手动夹紧。激光模块插到底后手动夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
         },
         {
           "type": "execute",
@@ -7295,6 +7499,11 @@
           "operator": "equals",
           "expected": 8888,
           "message": "当前刀号回读应为 T8888"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【激光伤眼高危警示】即将进入激光模式[/red]\n必戴激光护目镜！防铝台面反光入眼",
+          "detail": "进入激光模式（M321.2/M323）后激光模块处于出光测试态。即使测试功率不高，铝合金台面或金属刀架的镜面/漫反射光也可能造成视网膜灼伤。必须确认：① 佩戴与激光波长匹配的激光护目镜；② 激光头下方无酒精、纸张、美纹纸、塑料膜等易燃物；③ 周围人员知晓并已退开；④ 身体任何部位不进入激光出射下方光路。"
         },
         {
           "type": "execute",
@@ -7499,6 +7708,11 @@
           "message": "当前刀号回读应为 T8888"
         },
         {
+          "type": "confirm",
+          "message": "[red]【激光目视伤眼警示】弱光激光也伤眼[/red]\n戴护目镜侧视散射光，严禁正对光点看",
+          "detail": "弱光目视用于检查激光点清晰度与位置，不是让人凑近直视光源。请佩戴激光护目镜，站在侧后方通过漫反射/散射光斑判断光点状态；若看不清禁止俯身到主轴正下方凑近看，先点继续关闭激光再排查角度。"
+        },
+        {
           "type": "execute",
           "operation": "laser_enter",
           "params": {}
@@ -7701,6 +7915,11 @@
         },
         {
           "type": "confirm",
+          "message": "[red]【高压气喷警示】气流吹起碎屑会伤眼[/red]\n戴护目镜，出气嘴严禁对人勿对人吹",
+          "detail": "压缩空气喷出高速气流会吹起台面铝屑/粉尘入眼，且出气嘴或接头松脱会像鞭子甩动。测试前戴护目镜，手握稳出气嘴使其朝向安全空地，严禁对人吹气或嬉戏。"
+        },
+        {
+          "type": "confirm",
           "message": "请将出气嘴朝安全方向（勿对人），随后自动吹气 3 秒。",
           "detail": "【吹气回显测试】请将出气嘴朝安全方向（勿对人/易吹飞物），点【继续】后脚本自动吹气保持 3 秒再关闭"
         },
@@ -7836,6 +8055,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【高压气甩管警示】气管未插紧会甩脱[/red]\n接头确认锁紧再开气，出气嘴朝安全处",
+          "detail": "接气路时先确认供气压力稳定、快插接头插到底并轻拉不掉；观察漏气时手勿去拧带压气管螺纹或硬按漏气点，发现严重漏气先关气阀再处理。"
         },
         {
           "type": "confirm",
@@ -8175,7 +8399,7 @@
           "value": {
             "name": "Makera_A1SQTC_${machine_code6}",
             "ble_name": "MK_Makera_A1SQTC_${machine_code6}",
-            "summary": "目标机器名 Makera_A1SQTC_${machine_code6}（前缀 Makera_A1SATC + SN 末 6 位）"
+            "summary": "目标机器名 Makera_A1SQTC_${machine_code6}（前缀 Makera_A1SQTC + SN 末 6 位）"
           }
         },
         {
@@ -8237,6 +8461,22 @@
           "type": "print",
           "value": "固件机制说明：WiFi 热点名已通过 ap 开关立即按新机器名刷新（无需断电）；但蓝牙广播名（MK_+机器名）只在开机 BluFi 初始化时读取一次并锁定，config-set 改配置不会改当前广播名，必须重启 ESP32 才会切到新名",
           "label": "命名生效机制"
+        },
+        {
+          "type": "input",
+          "variable": "saf_atc_reboot_pwr",
+          "message": "[red]【断电上电警示】重上电机器会自动回零[/red]\n先确认主轴停稳再断电，手离开机内再送电？",
+          "input_mode": "yes_no",
+          "min": 0,
+          "max": 1,
+          "detail": "本项要求整机断电 5 秒再重新上电以生效蓝牙广播名。断电前先确认主轴已停止旋转，拔插电源线手握插头本体勿拽电线防触电/拉断线；重新上电后固件初始化完成可能自动回零，送电前务必确认手、工具和零散线缆已全部离开工作区。确认已理解并准备好选【是】（未准备好选【否】）。"
+        },
+        {
+          "type": "assert",
+          "actual": "saf_atc_reboot_pwr",
+          "operator": "equals",
+          "expected": 1,
+          "message": "安全警示确认未选择「是」，人员未授权继续该项风险操作"
         },
         {
           "type": "confirm",
@@ -9048,6 +9288,11 @@
           "message": "回零前请合上机器上盖（cover=1），防止开盖保护停机"
         },
         {
+          "type": "confirm",
+          "message": "[red]【自动回零移位警示】主轴将自动回零移位[/red]\n须合上上盖，运动中严禁开盖伸手",
+          "detail": "摄像头视野检查会自动 HOME 并执行 G53 移动到指定机位。运动全程机盖闭合保护（脚本会断言 cover=1），如需进机内调整请等测试项结束且机器完全停稳。"
+        },
+        {
           "type": "execute",
           "operation": "home",
           "params": {
@@ -9393,6 +9638,23 @@
         },
         {
           "type": "confirm",
+          "message": "[red]【刀架近距移位警示】主轴移到刀架近旁[/red]\n合上盖防碰，机床停稳后再放图卡",
+          "detail": "G53 G0 X-2 Y-145 Z-2 机位靠近刀架前端，自动移动前确认台面上无超高杂物、量具未架在刀架附近；必须等脚本走完 wait_motion 弹出后续对位窗口（机床 Idle 停稳）再靠近放图卡。"
+        },
+        {
+          "type": "manual_jog",
+          "message": "[green]取景微调（可选）[/green] **如需微调标尺取景可小幅点动**，调好点【完成调整，继续测试】",
+          "detail": "机床已自动走到 G53 G0 X-2 Y-145 Z-2 规定机位并停稳。一般情况下请保持规定坐标不动，直接点【完成调整，继续测试】进入放图卡步骤；仅当实时画面里刀架前端标尺略偏出画面时，才在下方手动控制页面以 0.5mm 小步距小幅微调 X/Y/Z 让标尺居中清晰（弹窗内可看 MPos/WPos）。\n\n安全提醒：主轴与刀架就在近旁，点动前双手离开主轴/刀架活动部位，严禁大幅点动撞向刀架；手动调位时先别急着把图卡贴上去。关窗后机床保持当前坐标不再移动，随后按原提示反向放置测试图卡并贴紧刀架，下一项下载图像将继续沿用此机位。",
+          "axes": [
+            "X",
+            "Y",
+            "Z"
+          ],
+          "step": 0.5,
+          "feed": 300
+        },
+        {
+          "type": "confirm",
           "message": "已到位：请将测试图卡反向放置并贴紧刀架，放好后点【继续】。",
           "detail": "机器已停在 G53 G0 X-2 Y-145 Z-2。请将测试图卡反向放置并贴紧刀架后点【继续】观察画面；从现在起到第 6 项下载图像判定结束，不要再移动机器或图卡。"
         },
@@ -9576,6 +9838,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "进入本项前设备应处于 Idle：超时说明仍有 Alarm/急停/上盖/限位触发"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【自动标定防夹警示】标定自动移位两次[/red]\n取出图卡杂物、合上上盖后再运行",
+          "detail": "VCalStart 启动后机器自动移动两次位置进行拍照标定，行程中途不等人。开跑前确认：① 测试图卡已撤走；② 标定板用销钉插牢固定且平整；③ 上盖完全合上（脚本会强制断言 cover=1）；④ 台面密度板无散落螺钉/工具。标定中听到异响立即按急停，勿开盖扑上去。"
         },
         {
           "type": "confirm",
@@ -9787,7 +10054,7 @@
         {
           "type": "confirm",
           "message": "**请手动松刀并取下激光模块**（收好电源线）\n取下后点【继续】",
-          "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动松刀指令[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
+          "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动松刀[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
         },
         {
           "type": "execute",
@@ -9819,7 +10086,7 @@
         {
           "type": "confirm",
           "message": "**请手动装入钨钢棒 T1 并手动夹紧**\n夹紧后点【继续】",
-          "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动夹刀指令[/yellow]，请员工自行手动装入并手动夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
+          "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动夹刀[/yellow]，请员工自行手动装入并手动夹紧。确认已夹紧后再点【继续】，脚本只同步标记刀号并回读核验。"
         },
         {
           "type": "execute",
@@ -10146,11 +10413,16 @@
           "duration_ms": 800
         },
         {
+          "type": "confirm",
+          "message": "[red]【2 分钟连续运行警示】带刀自动跑轨迹[/red]\n主轴带 T1 全程运动，合好护盖严禁伸手",
+          "detail": "LED 灯条疲劳观测 2 分钟内主轴夹着刀具连续沿 NC 轨迹高速移动，且亮红灯自检。开跑前确认：① T1 钨钢棒已夹牢；② 台面无遗留工具/探针；③ 防护上盖已合上（脚本强制断言 cover=1）；④ 观察期间如需离岗保持上盖关闭，任何人不得打开上盖或伸手入机内取物；若出现异常撞击/火花/剧烈异响立即拍急停，或在电脑上点「终止测试」。"
+        },
+        {
           "type": "execute",
           "operation": "play",
           "params": {
-            "path": "/sd/gcodes/led-fatigue-test-a1s.nc",
-            "local_path": "nc/led-fatigue-test-a1s.nc",
+            "path": "/sd/gcodes/Examples/Tests_A1SQ/led-fatigue-test-a1s.nc",
+            "local_path": "machine_files/A1S/gcodes/Examples/Tests_A1SQ/led-fatigue-test-a1s.nc",
             "timeout_ms": 60000
           }
         },
@@ -10414,7 +10686,7 @@
         {
           "type": "confirm",
           "message": "**请手动松刀并取下主轴上的钨钢棒 T1**\n取下后点【继续】",
-          "detail": "[yellow]QTC 为手动快换机型，脚本不会自动发 自动松刀指令[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
+          "detail": "[yellow]QTC 为手动快换机型，脚本不执行自动松刀[/yellow]，请员工自行手动操作松刀并取下刀具/模块。完成取下动作后再点【继续】，脚本只同步标记刀号并回读核验。"
         },
         {
           "type": "execute",
@@ -10499,6 +10771,11 @@
           "operator": "equals",
           "expected": "Idle",
           "message": "收尾归零前设备应处于 Idle"
+        },
+        {
+          "type": "confirm",
+          "message": "[red]【收尾自动归零警示】确认人已退机外[/red]\n钣金断电装好，回零时严禁开盖伸手",
+          "detail": "收尾项会自动执行 HOME 归零并回间隙位。归零前确认主轴刀具已取下、5 轴驱动拆卸与背板安装已在断电下完成且螺钉无遗漏在机内，人员退到机外安全位置。"
         },
         {
           "type": "confirm",

@@ -8,7 +8,7 @@ import { useRoute, useRouter } from "vue-router";
 import { api } from "../../lib/api";
 import { mesStatusText } from "../../lib/format";
 import { confirmDialog } from "../../stores/confirm";
-import { hasFeature, session } from "../../stores/session";
+import { hasFeature } from "../../stores/session";
 import { toast } from "../../stores/toast";
 import { fmtMs, fmtTime } from "../format";
 import { buildQuery, hubConsole, siteParam } from "../stores/console";
@@ -73,13 +73,13 @@ const loading = ref(true);
 const error = ref("");
 const updatedAt = ref(0);
 const auto = ref(true);
-const isAdmin = computed(() => session.user?.role === "admin");
+const canTrash = computed(() => hasFeature("reports_trash"));
 const hasFilters = computed(() => Object.values(filters).some(Boolean));
 const clearing = ref(false);
 const trashRevision = ref("");
-const canEmpty = computed(() => isAdmin.value && !hubConsole.cloud && view.value === "trash"
+const canEmpty = computed(() => canTrash.value && !hubConsole.cloud && view.value === "trash"
   && total.value > 0 && !!trashRevision.value && !hasFilters.value && !loading.value && !error.value && !clearing.value);
-const canRepair = computed(() => !hubConsole.cloud && hasFeature("reports"));
+const canRepair = computed(() => !hubConsole.cloud && hasFeature("repairs"));
 const showSite = computed(() => hubConsole.cloud && !hubConsole.site);
 const pages = computed(() => Math.max(1, Math.ceil(total.value / LIMIT)));
 /** 这一页里通过 / 失败各多少（只统计当前筛选结果里已加载的这一页） */
@@ -232,12 +232,12 @@ const siteName = (code: string) => (code ? hubConsole.sites.find((item) => item.
       <div class="toolbar-actions">
         <div class="seg" role="group" aria-label="视图">
           <button type="button" :class="{ active: view === 'active' }" @click="view = 'active'">报告</button>
-          <button v-if="isAdmin" type="button" :class="{ active: view === 'trash' }" @click="view = 'trash'">回收站</button>
+          <button v-if="canTrash" type="button" :class="{ active: view === 'trash' }" @click="view = 'trash'">回收站</button>
         </div>
         <button class="btn btn-secondary btn-small" type="button" :class="{ active: auto }" :title="auto ? '暂停自动刷新' : '开启自动刷新（每 10 秒）'" @click="auto = !auto">
           <Icon :name="auto ? 'pause' : 'play'" />{{ auto ? "自动刷新中" : "已暂停" }}
         </button>
-        <button v-if="isAdmin && !hubConsole.cloud && view === 'trash'" class="btn btn-danger-ghost btn-small"
+        <button v-if="canTrash && !hubConsole.cloud && view === 'trash'" class="btn btn-danger-ghost btn-small"
           type="button" :disabled="!canEmpty" :title="hasFilters ? '清除筛选条件后才能清空整个回收站' : undefined"
           @click="emptyTrash"><Icon name="trash" />清空回收站</button>
       </div>
@@ -300,7 +300,7 @@ const siteName = (code: string) => (code ? hubConsole.sites.find((item) => item.
     </div>
 
     <HubReportModal
-      :open="modal.open" :report-no="modal.no" :site="modal.site" :is-admin="isAdmin" :can-repair="canRepair" :summary-item="modal.summary"
+      :open="modal.open" :report-no="modal.no" :site="modal.site" :can-trash="canTrash" :can-repair="canRepair" :summary-item="modal.summary"
       @close="modal.open = false" @changed="load(true)"
     />
   </div>

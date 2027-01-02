@@ -1670,6 +1670,721 @@
           "expected": 0.02,
           "message": "X 轴补偿后最大误差应 ≤ 0.02 mm（拟合、回差、鼓包、纹波数据已写入 Excel 与报告）"
         }
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "start_row": 1,
+            "start_col": 1,
+            "sheet": "机台号",
+            "title_row": 1,
+            "rows": [
+              [
+                "${sn} · Makera A1S 机型丝杆误差补偿"
+              ],
+              [
+                "序号",
+                "内容",
+                "工具",
+                "具体数据",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "备注"
+              ],
+              [
+                1,
+                "三轴精度、重复定位精度",
+                "光栅尺",
+                "X轴机械位置",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "最大回差",
+                "最大误差",
+                "X 脉冲 ${x_ppm_old}→${x_ppm_new}\nLSQ斜率a=${x_sl} 截距b=${x_ib}\n前误差 ${x_stats.0.0}/${x_stats.1.0}\n后误差 ${x_stats.2.0}/${x_stats.3.0}\n后回差 ${x_stats.2.1}/${x_stats.3.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                "光栅尺数据",
+                "补偿前",
+                "第一次",
+                "${bx_data1}",
+                "${x_stats.0.1}",
+                "${x_stats.0.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${bx_data2}",
+                "${x_stats.1.1}",
+                "${x_stats.1.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${ax_data1}",
+                "${x_stats.2.1}",
+                "${x_stats.2.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${ax_data2}",
+                "${x_stats.3.1}",
+                "${x_stats.3.0}"
+              ]
+            ],
+            "merges": [
+              "A1:X1",
+              "D2:X2",
+              "A3:A17",
+              "B3:B17",
+              "C3:C17",
+              "D3:F3",
+              "D4:D7",
+              "E4:E5",
+              "E6:E7",
+              "Y3:Y7"
+            ],
+            "bold_rows": [
+              0,
+              1,
+              2
+            ],
+            "blue_cols": [
+              "G",
+              "H",
+              "I",
+              "J",
+              "K",
+              "L",
+              "M",
+              "N",
+              "O",
+              "P",
+              "Q",
+              "R",
+              "S",
+              "T",
+              "U",
+              "V"
+            ],
+            "widths": {
+              "A": 6,
+              "B": 14,
+              "C": 8,
+              "D": 17,
+              "E": 10,
+              "F": 10,
+              "Y": 38,
+              "G": 11.5,
+              "H": 11.5,
+              "I": 11.5,
+              "J": 11.5,
+              "K": 11.5,
+              "L": 11.5,
+              "M": 11.5,
+              "N": 11.5,
+              "O": 11.5,
+              "P": 11.5,
+              "Q": 11.5,
+              "R": 11.5,
+              "S": 11.5,
+              "T": 11.5,
+              "U": 11.5,
+              "V": 11.5,
+              "W": 11.5,
+              "X": 11.5
+            },
+            "number_format": "0.0000"
+          },
+          "save_as": "x_xlsx_fb_main"
+        },
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "start_row": 1,
+            "start_col": 1,
+            "sheet": "X综合数据图表",
+            "title_row": 1,
+            "rows": [
+              [
+                "${sn} · Makera A1S 机型丝杆误差补偿 - X轴补偿综合数据（误差=表格机械位置−光栅读数，单位 mm）"
+              ],
+              [
+                null,
+                null,
+                null,
+                "机械位置/项目",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "最大差值/指标",
+                "最大回差"
+              ],
+              [
+                null,
+                null,
+                null,
+                "误差与拟合趋势",
+                "补偿前",
+                "第一次",
+                "${bx_err1}",
+                "${x_stats.0.0}",
+                "${x_stats.0.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${bx_err2}",
+                "${x_stats.1.0}",
+                "${x_stats.1.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "拟合趋势",
+                "前第1次LSQ",
+                "${x_stats.0.8}",
+                "LSQ斜率${x_sl}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${ax_err1}",
+                "${x_stats.2.0}",
+                "${x_stats.2.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${ax_err2}",
+                "${x_stats.3.0}",
+                "${x_stats.3.1}"
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "每点回差值",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "最大回差",
+                "单位 mm"
+              ],
+              [
+                null,
+                null,
+                null,
+                "同位置返回差",
+                "补偿前",
+                "第一次",
+                "${x_stats.0.5}",
+                "${x_stats.0.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.1.5}",
+                "${x_stats.1.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${x_stats.2.5}",
+                "${x_stats.2.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.3.5}",
+                "${x_stats.3.1}",
+                ""
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "局部去趋势残差",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "残差峰谷",
+                "最大局部幅值"
+              ],
+              [
+                null,
+                null,
+                null,
+                "局部鼓包残差",
+                "补偿前",
+                "第一次",
+                "${x_stats.0.6}",
+                "${x_stats.0.3}",
+                "${x_stats.0.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.1.6}",
+                "${x_stats.1.3}",
+                "${x_stats.1.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${x_stats.2.6}",
+                "${x_stats.2.3}",
+                "${x_stats.2.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.3.6}",
+                "${x_stats.3.3}",
+                "${x_stats.3.2}"
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "相邻波动(纹波表征)",
+                null,
+                null,
+                [
+                  0,
+                  50,
+                  30,
+                  50,
+                  100,
+                  150,
+                  200,
+                  250,
+                  280,
+                  "280（反向）",
+                  250,
+                  200,
+                  150,
+                  100,
+                  50,
+                  0
+                ],
+                "纹波指数",
+                "单位 mm"
+              ],
+              [
+                null,
+                null,
+                null,
+                "相邻点波动绝对值",
+                "补偿前",
+                "第一次",
+                "${x_stats.0.7}",
+                "${x_stats.0.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.1.7}",
+                "${x_stats.1.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${x_stats.2.7}",
+                "${x_stats.2.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${x_stats.3.7}",
+                "${x_stats.3.4}",
+                ""
+              ]
+            ],
+            "merges": [
+              "A1:V1",
+              "D2:F2",
+              "D3:D7",
+              "E3:E4",
+              "E6:E7",
+              "D9:F9",
+              "D10:D13",
+              "E10:E11",
+              "E12:E13",
+              "D15:F15",
+              "D16:D19",
+              "E16:E17",
+              "E18:E19",
+              "D21:F21",
+              "D22:D25",
+              "E22:E23",
+              "E24:E25"
+            ],
+            "bold_rows": [
+              0,
+              1,
+              8,
+              14,
+              20
+            ],
+            "blue_cols": [
+              "G",
+              "H",
+              "I",
+              "J",
+              "K",
+              "L",
+              "M",
+              "N",
+              "O",
+              "P",
+              "Q",
+              "R",
+              "S",
+              "T",
+              "U",
+              "V"
+            ],
+            "widths": {
+              "A": 6,
+              "B": 14,
+              "C": 8,
+              "D": 17,
+              "E": 10,
+              "F": 10,
+              "Y": 38,
+              "G": 11.5,
+              "H": 11.5,
+              "I": 11.5,
+              "J": 11.5,
+              "K": 11.5,
+              "L": 11.5,
+              "M": 11.5,
+              "N": 11.5,
+              "O": 11.5,
+              "P": 11.5,
+              "Q": 11.5,
+              "R": 11.5,
+              "S": 11.5,
+              "T": 11.5,
+              "U": 11.5,
+              "V": 11.5,
+              "W": 11.5,
+              "X": 11.5
+            },
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · X补偿前后误差对比",
+                "y_title": "误差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B27",
+                "width": 30,
+                "height": 14,
+                "categories": "G2:V2",
+                "series": [
+                  {
+                    "title": "补偿前·第1次",
+                    "range": "G3:V3",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "补偿前·第2次",
+                    "range": "G4:V4",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "补偿前拟合趋势",
+                    "range": "G5:V5",
+                    "color": "94a3b8"
+                  },
+                  {
+                    "title": "补偿后·第1次",
+                    "range": "G6:V6",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "补偿后·第2次",
+                    "range": "G7:V7",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · X每点回差值",
+                "y_title": "回差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B58",
+                "width": 30,
+                "height": 14,
+                "categories": "G9:V9",
+                "series": [
+                  {
+                    "title": "回差·补偿前1",
+                    "range": "G10:V10",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "回差·补偿前2",
+                    "range": "G11:V11",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "回差·补偿后1",
+                    "range": "G12:V12",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "回差·补偿后2",
+                    "range": "G13:V13",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · X局部鼓包残差对比",
+                "y_title": "局部残差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B89",
+                "width": 30,
+                "height": 14,
+                "categories": "G15:V15",
+                "series": [
+                  {
+                    "title": "局部残差·补偿前1",
+                    "range": "G16:V16",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "局部残差·补偿前2",
+                    "range": "G17:V17",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "局部残差·补偿后1",
+                    "range": "G18:V18",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "局部残差·补偿后2",
+                    "range": "G19:V19",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · X周期纹波表征",
+                "y_title": "相邻波动 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B120",
+                "width": 30,
+                "height": 14,
+                "categories": "G21:V21",
+                "series": [
+                  {
+                    "title": "相邻波动·补偿前1",
+                    "range": "G22:V22",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "相邻波动·补偿前2",
+                    "range": "G23:V23",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "相邻波动·补偿后1",
+                    "range": "G24:V24",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "相邻波动·补偿后2",
+                    "range": "G25:V25",
+                    "color": "3b82f6"
+                  }
+                ]
+              }
+            ]
+          },
+          "save_as": "x_xlsx_fb_comp"
+        },
+        {
+          "type": "print",
+          "label": "X轴Excel表格已生成",
+          "value": "X 轴已测数据已收尾写入 Excel（成功/失败/中止均保留已测数据）：${x_xlsx_fb_main.path}"
+        }
       ]
     },
     {
@@ -3387,6 +4102,784 @@
           "operator": "lte",
           "expected": 0.02,
           "message": "Y 轴补偿后最大误差应 ≤ 0.02 mm（拟合、回差、鼓包、纹波数据已写入 Excel 与报告）"
+        }
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "start_row": 1,
+            "start_col": 1,
+            "sheet": "机台号",
+            "title_row": 1,
+            "rows": [
+              [
+                "${sn} · Makera A1S 机型丝杆误差补偿"
+              ],
+              [
+                "序号",
+                "内容",
+                "工具",
+                "具体数据",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "备注"
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null,
+                "Y轴机械位置",
+                null,
+                null,
+                [
+                  0,
+                  40,
+                  20,
+                  40,
+                  80,
+                  120,
+                  160,
+                  180,
+                  "180（反向）",
+                  160,
+                  120,
+                  80,
+                  40,
+                  0
+                ],
+                "",
+                "",
+                "最大回差",
+                "最大误差",
+                "Y 脉冲 ${y_ppm_old}→${y_ppm_new}\nLSQ斜率a=${y_sl} 截距b=${y_ib}\n前误差 ${y_stats.0.0}/${y_stats.1.0}\n后误差 ${y_stats.2.0}/${y_stats.3.0}\n后回差 ${y_stats.2.1}/${y_stats.3.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                "光栅尺数据",
+                "补偿前",
+                "第一次",
+                "${by_data1}",
+                "",
+                "",
+                "${y_stats.0.1}",
+                "${y_stats.0.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${by_data2}",
+                "",
+                "",
+                "${y_stats.1.1}",
+                "${y_stats.1.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${ay_data1}",
+                "",
+                "",
+                "${y_stats.2.1}",
+                "${y_stats.2.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${ay_data2}",
+                "",
+                "",
+                "${y_stats.3.1}",
+                "${y_stats.3.0}"
+              ]
+            ],
+            "merges": [
+              "A1:X1",
+              "D2:X2",
+              "A3:A17",
+              "B3:B17",
+              "C3:C17",
+              "D8:F8",
+              "D9:D12",
+              "E9:E10",
+              "E11:E12",
+              "Y8:Y12"
+            ],
+            "bold_rows": [
+              0,
+              1,
+              7
+            ],
+            "blue_cols": [
+              "G",
+              "H",
+              "I",
+              "J",
+              "K",
+              "L",
+              "M",
+              "N",
+              "O",
+              "P",
+              "Q",
+              "R",
+              "S",
+              "T"
+            ],
+            "widths": {
+              "A": 6,
+              "B": 14,
+              "C": 8,
+              "D": 17,
+              "E": 10,
+              "F": 10,
+              "Y": 38,
+              "G": 11.5,
+              "H": 11.5,
+              "I": 11.5,
+              "J": 11.5,
+              "K": 11.5,
+              "L": 11.5,
+              "M": 11.5,
+              "N": 11.5,
+              "O": 11.5,
+              "P": 11.5,
+              "Q": 11.5,
+              "R": 11.5,
+              "S": 11.5,
+              "T": 11.5,
+              "U": 11.5,
+              "V": 11.5,
+              "W": 11.5,
+              "X": 11.5
+            },
+            "number_format": "0.0000"
+          },
+          "save_as": "y_xlsx_fb_main"
+        },
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "start_row": 1,
+            "start_col": 1,
+            "sheet": "Y综合数据图表",
+            "title_row": 1,
+            "rows": [
+              [
+                "${sn} · Makera A1S 机型丝杆误差补偿 - Y轴补偿综合数据（误差=表格机械位置−光栅读数，单位 mm）"
+              ],
+              [
+                null,
+                null,
+                null,
+                "机械位置/项目",
+                null,
+                null,
+                [
+                  0,
+                  40,
+                  20,
+                  40,
+                  80,
+                  120,
+                  160,
+                  180,
+                  "180（反向）",
+                  160,
+                  120,
+                  80,
+                  40,
+                  0
+                ],
+                "",
+                "",
+                "最大差值/指标",
+                "最大回差"
+              ],
+              [
+                null,
+                null,
+                null,
+                "误差与拟合趋势",
+                "补偿前",
+                "第一次",
+                "${by_err1}",
+                "",
+                "",
+                "${y_stats.0.0}",
+                "${y_stats.0.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${by_err2}",
+                "",
+                "",
+                "${y_stats.1.0}",
+                "${y_stats.1.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "拟合趋势",
+                "前第1次LSQ",
+                "${y_stats.0.8}",
+                "",
+                "",
+                "LSQ斜率${y_sl}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${ay_err1}",
+                "",
+                "",
+                "${y_stats.2.0}",
+                "${y_stats.2.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${ay_err2}",
+                "",
+                "",
+                "${y_stats.3.0}",
+                "${y_stats.3.1}"
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "每点回差值",
+                null,
+                null,
+                [
+                  0,
+                  40,
+                  20,
+                  40,
+                  80,
+                  120,
+                  160,
+                  180,
+                  "180（反向）",
+                  160,
+                  120,
+                  80,
+                  40,
+                  0
+                ],
+                "",
+                "",
+                "最大回差",
+                "单位 mm"
+              ],
+              [
+                null,
+                null,
+                null,
+                "同位置返回差",
+                "补偿前",
+                "第一次",
+                "${y_stats.0.5}",
+                "",
+                "",
+                "${y_stats.0.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${y_stats.1.5}",
+                "",
+                "",
+                "${y_stats.1.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${y_stats.2.5}",
+                "",
+                "",
+                "${y_stats.2.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${y_stats.3.5}",
+                "",
+                "",
+                "${y_stats.3.1}",
+                ""
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "局部去趋势残差",
+                null,
+                null,
+                [
+                  0,
+                  40,
+                  20,
+                  40,
+                  80,
+                  120,
+                  160,
+                  180,
+                  "180（反向）",
+                  160,
+                  120,
+                  80,
+                  40,
+                  0
+                ],
+                "",
+                "",
+                "残差峰谷",
+                "最大局部幅值"
+              ],
+              [
+                null,
+                null,
+                null,
+                "局部鼓包残差",
+                "补偿前",
+                "第一次",
+                "${y_stats.0.6}",
+                "",
+                "",
+                "${y_stats.0.3}",
+                "${y_stats.0.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${y_stats.1.6}",
+                "",
+                "",
+                "${y_stats.1.3}",
+                "${y_stats.1.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${y_stats.2.6}",
+                "",
+                "",
+                "${y_stats.2.3}",
+                "${y_stats.2.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${y_stats.3.6}",
+                "",
+                "",
+                "${y_stats.3.3}",
+                "${y_stats.3.2}"
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "相邻波动(纹波表征)",
+                null,
+                null,
+                [
+                  0,
+                  40,
+                  20,
+                  40,
+                  80,
+                  120,
+                  160,
+                  180,
+                  "180（反向）",
+                  160,
+                  120,
+                  80,
+                  40,
+                  0
+                ],
+                "",
+                "",
+                "纹波指数",
+                "单位 mm"
+              ],
+              [
+                null,
+                null,
+                null,
+                "相邻点波动绝对值",
+                "补偿前",
+                "第一次",
+                "${y_stats.0.7}",
+                "",
+                "",
+                "${y_stats.0.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${y_stats.1.7}",
+                "",
+                "",
+                "${y_stats.1.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${y_stats.2.7}",
+                "",
+                "",
+                "${y_stats.2.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${y_stats.3.7}",
+                "",
+                "",
+                "${y_stats.3.4}",
+                ""
+              ]
+            ],
+            "merges": [
+              "A1:T1",
+              "D2:F2",
+              "D3:D7",
+              "E3:E4",
+              "E6:E7",
+              "D9:F9",
+              "D10:D13",
+              "E10:E11",
+              "E12:E13",
+              "D15:F15",
+              "D16:D19",
+              "E16:E17",
+              "E18:E19",
+              "D21:F21",
+              "D22:D25",
+              "E22:E23",
+              "E24:E25"
+            ],
+            "bold_rows": [
+              0,
+              1,
+              8,
+              14,
+              20
+            ],
+            "blue_cols": [
+              "G",
+              "H",
+              "I",
+              "J",
+              "K",
+              "L",
+              "M",
+              "N",
+              "O",
+              "P",
+              "Q",
+              "R",
+              "S",
+              "T"
+            ],
+            "widths": {
+              "A": 6,
+              "B": 14,
+              "C": 8,
+              "D": 17,
+              "E": 10,
+              "F": 10,
+              "Y": 38,
+              "G": 11.5,
+              "H": 11.5,
+              "I": 11.5,
+              "J": 11.5,
+              "K": 11.5,
+              "L": 11.5,
+              "M": 11.5,
+              "N": 11.5,
+              "O": 11.5,
+              "P": 11.5,
+              "Q": 11.5,
+              "R": 11.5,
+              "S": 11.5,
+              "T": 11.5,
+              "U": 11.5,
+              "V": 11.5,
+              "W": 11.5,
+              "X": 11.5
+            },
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · Y补偿前后误差对比",
+                "y_title": "误差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B27",
+                "width": 30,
+                "height": 14,
+                "categories": "G2:T2",
+                "series": [
+                  {
+                    "title": "补偿前·第1次",
+                    "range": "G3:T3",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "补偿前·第2次",
+                    "range": "G4:T4",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "补偿前拟合趋势",
+                    "range": "G5:T5",
+                    "color": "94a3b8"
+                  },
+                  {
+                    "title": "补偿后·第1次",
+                    "range": "G6:T6",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "补偿后·第2次",
+                    "range": "G7:T7",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · Y每点回差值",
+                "y_title": "回差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B58",
+                "width": 30,
+                "height": 14,
+                "categories": "G9:T9",
+                "series": [
+                  {
+                    "title": "回差·补偿前1",
+                    "range": "G10:T10",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "回差·补偿前2",
+                    "range": "G11:T11",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "回差·补偿后1",
+                    "range": "G12:T12",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "回差·补偿后2",
+                    "range": "G13:T13",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · Y局部鼓包残差对比",
+                "y_title": "局部残差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B89",
+                "width": 30,
+                "height": 14,
+                "categories": "G15:T15",
+                "series": [
+                  {
+                    "title": "局部残差·补偿前1",
+                    "range": "G16:T16",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "局部残差·补偿前2",
+                    "range": "G17:T17",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "局部残差·补偿后1",
+                    "range": "G18:T18",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "局部残差·补偿后2",
+                    "range": "G19:T19",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · Y周期纹波表征",
+                "y_title": "相邻波动 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B120",
+                "width": 30,
+                "height": 14,
+                "categories": "G21:T21",
+                "series": [
+                  {
+                    "title": "相邻波动·补偿前1",
+                    "range": "G22:T22",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "相邻波动·补偿前2",
+                    "range": "G23:T23",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "相邻波动·补偿后1",
+                    "range": "G24:T24",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "相邻波动·补偿后2",
+                    "range": "G25:T25",
+                    "color": "3b82f6"
+                  }
+                ]
+              }
+            ]
+          },
+          "save_as": "y_xlsx_fb_comp"
+        },
+        {
+          "type": "print",
+          "label": "Y轴Excel表格已生成",
+          "value": "Y 轴已测数据已收尾写入 Excel（成功/失败/中止均保留已测数据）：${y_xlsx_fb_main.path}"
         }
       ]
     },
@@ -5119,6 +6612,809 @@
           "operator": "lte",
           "expected": 0.02,
           "message": "Z 轴补偿后最大误差应 ≤ 0.02 mm（拟合、回差、鼓包、纹波数据已写入 Excel 与报告）"
+        }
+      ],
+      "cleanup_actions": [
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "start_row": 1,
+            "start_col": 1,
+            "sheet": "机台号",
+            "title_row": 1,
+            "rows": [
+              [
+                "${sn} · Makera A1S 机型丝杆误差补偿"
+              ],
+              [
+                "序号",
+                "内容",
+                "工具",
+                "具体数据",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "备注"
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null
+              ],
+              [
+                null,
+                null,
+                null,
+                "Z轴机械位置",
+                null,
+                null,
+                [
+                  0,
+                  20,
+                  10,
+                  20,
+                  40,
+                  60,
+                  80,
+                  100,
+                  "100（反向）",
+                  80,
+                  60,
+                  40,
+                  20,
+                  0
+                ],
+                "",
+                "",
+                "最大回差",
+                "最大误差",
+                "Z 脉冲 ${z_ppm_old}→${z_ppm_new}\nLSQ斜率a=${z_sl} 截距b=${z_ib}\n前误差 ${z_stats.0.0}/${z_stats.1.0}\n后误差 ${z_stats.2.0}/${z_stats.3.0}\n后回差 ${z_stats.2.1}/${z_stats.3.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                "光栅尺数据",
+                "补偿前",
+                "第一次",
+                "${bz_data1}",
+                "",
+                "",
+                "${z_stats.0.1}",
+                "${z_stats.0.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${bz_data2}",
+                "",
+                "",
+                "${z_stats.1.1}",
+                "${z_stats.1.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${az_data1}",
+                "",
+                "",
+                "${z_stats.2.1}",
+                "${z_stats.2.0}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${az_data2}",
+                "",
+                "",
+                "${z_stats.3.1}",
+                "${z_stats.3.0}"
+              ]
+            ],
+            "merges": [
+              "A1:X1",
+              "D2:X2",
+              "A3:A17",
+              "B3:B17",
+              "C3:C17",
+              "D13:F13",
+              "D14:D17",
+              "E14:E15",
+              "E16:E17",
+              "Y13:Y17"
+            ],
+            "bold_rows": [
+              0,
+              1,
+              12
+            ],
+            "blue_cols": [
+              "G",
+              "H",
+              "I",
+              "J",
+              "K",
+              "L",
+              "M",
+              "N",
+              "O",
+              "P",
+              "Q",
+              "R",
+              "S",
+              "T"
+            ],
+            "widths": {
+              "A": 6,
+              "B": 14,
+              "C": 8,
+              "D": 17,
+              "E": 10,
+              "F": 10,
+              "Y": 38,
+              "G": 11.5,
+              "H": 11.5,
+              "I": 11.5,
+              "J": 11.5,
+              "K": 11.5,
+              "L": 11.5,
+              "M": 11.5,
+              "N": 11.5,
+              "O": 11.5,
+              "P": 11.5,
+              "Q": 11.5,
+              "R": 11.5,
+              "S": 11.5,
+              "T": 11.5,
+              "U": 11.5,
+              "V": 11.5,
+              "W": 11.5,
+              "X": 11.5
+            },
+            "number_format": "0.0000"
+          },
+          "save_as": "z_xlsx_fb_main"
+        },
+        {
+          "type": "execute",
+          "operation": "write_excel",
+          "params": {
+            "path": "光栅尺数据/${sn}.xlsx",
+            "start_row": 1,
+            "start_col": 1,
+            "sheet": "Z综合数据图表",
+            "title_row": 1,
+            "rows": [
+              [
+                "${sn} · Makera A1S 机型丝杆误差补偿 - Z轴补偿综合数据（误差=表格机械位置−光栅读数，单位 mm）"
+              ],
+              [
+                null,
+                null,
+                null,
+                "机械位置/项目",
+                null,
+                null,
+                [
+                  0,
+                  20,
+                  10,
+                  20,
+                  40,
+                  60,
+                  80,
+                  100,
+                  "100（反向）",
+                  80,
+                  60,
+                  40,
+                  20,
+                  0
+                ],
+                "",
+                "",
+                "最大差值/指标",
+                "最大回差"
+              ],
+              [
+                null,
+                null,
+                null,
+                "误差与拟合趋势",
+                "补偿前",
+                "第一次",
+                "${bz_err1}",
+                "",
+                "",
+                "${z_stats.0.0}",
+                "${z_stats.0.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${bz_err2}",
+                "",
+                "",
+                "${z_stats.1.0}",
+                "${z_stats.1.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "拟合趋势",
+                "前第1次LSQ",
+                "${z_stats.0.8}",
+                "",
+                "",
+                "LSQ斜率${z_sl}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${az_err1}",
+                "",
+                "",
+                "${z_stats.2.0}",
+                "${z_stats.2.1}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${az_err2}",
+                "",
+                "",
+                "${z_stats.3.0}",
+                "${z_stats.3.1}"
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "每点回差值",
+                null,
+                null,
+                [
+                  0,
+                  20,
+                  10,
+                  20,
+                  40,
+                  60,
+                  80,
+                  100,
+                  "100（反向）",
+                  80,
+                  60,
+                  40,
+                  20,
+                  0
+                ],
+                "",
+                "",
+                "最大回差",
+                "单位 mm"
+              ],
+              [
+                null,
+                null,
+                null,
+                "同位置返回差",
+                "补偿前",
+                "第一次",
+                "${z_stats.0.5}",
+                "",
+                "",
+                "${z_stats.0.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${z_stats.1.5}",
+                "",
+                "",
+                "${z_stats.1.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${z_stats.2.5}",
+                "",
+                "",
+                "${z_stats.2.1}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${z_stats.3.5}",
+                "",
+                "",
+                "${z_stats.3.1}",
+                ""
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "局部去趋势残差",
+                null,
+                null,
+                [
+                  0,
+                  20,
+                  10,
+                  20,
+                  40,
+                  60,
+                  80,
+                  100,
+                  "100（反向）",
+                  80,
+                  60,
+                  40,
+                  20,
+                  0
+                ],
+                "",
+                "",
+                "残差峰谷",
+                "最大局部幅值"
+              ],
+              [
+                null,
+                null,
+                null,
+                "局部鼓包残差",
+                "补偿前",
+                "第一次",
+                "${z_stats.0.6}",
+                "",
+                "",
+                "${z_stats.0.3}",
+                "${z_stats.0.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${z_stats.1.6}",
+                "",
+                "",
+                "${z_stats.1.3}",
+                "${z_stats.1.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${z_stats.2.6}",
+                "",
+                "",
+                "${z_stats.2.3}",
+                "${z_stats.2.2}"
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${z_stats.3.6}",
+                "",
+                "",
+                "${z_stats.3.3}",
+                "${z_stats.3.2}"
+              ],
+              [
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                "相邻波动(纹波表征)",
+                null,
+                null,
+                [
+                  0,
+                  20,
+                  10,
+                  20,
+                  40,
+                  60,
+                  80,
+                  100,
+                  "100（反向）",
+                  80,
+                  60,
+                  40,
+                  20,
+                  0
+                ],
+                "",
+                "",
+                "纹波指数",
+                "单位 mm"
+              ],
+              [
+                null,
+                null,
+                null,
+                "相邻点波动绝对值",
+                "补偿前",
+                "第一次",
+                "${z_stats.0.7}",
+                "",
+                "",
+                "${z_stats.0.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${z_stats.1.7}",
+                "",
+                "",
+                "${z_stats.1.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                "补偿后",
+                "第一次",
+                "${z_stats.2.7}",
+                "",
+                "",
+                "${z_stats.2.4}",
+                ""
+              ],
+              [
+                null,
+                null,
+                null,
+                null,
+                null,
+                "第二次",
+                "${z_stats.3.7}",
+                "",
+                "",
+                "${z_stats.3.4}",
+                ""
+              ]
+            ],
+            "merges": [
+              "A1:T1",
+              "D2:F2",
+              "D3:D7",
+              "E3:E4",
+              "E6:E7",
+              "D9:F9",
+              "D10:D13",
+              "E10:E11",
+              "E12:E13",
+              "D15:F15",
+              "D16:D19",
+              "E16:E17",
+              "E18:E19",
+              "D21:F21",
+              "D22:D25",
+              "E22:E23",
+              "E24:E25"
+            ],
+            "bold_rows": [
+              0,
+              1,
+              8,
+              14,
+              20
+            ],
+            "blue_cols": [
+              "G",
+              "H",
+              "I",
+              "J",
+              "K",
+              "L",
+              "M",
+              "N",
+              "O",
+              "P",
+              "Q",
+              "R",
+              "S",
+              "T"
+            ],
+            "widths": {
+              "A": 6,
+              "B": 14,
+              "C": 8,
+              "D": 17,
+              "E": 10,
+              "F": 10,
+              "Y": 38,
+              "G": 11.5,
+              "H": 11.5,
+              "I": 11.5,
+              "J": 11.5,
+              "K": 11.5,
+              "L": 11.5,
+              "M": 11.5,
+              "N": 11.5,
+              "O": 11.5,
+              "P": 11.5,
+              "Q": 11.5,
+              "R": 11.5,
+              "S": 11.5,
+              "T": 11.5,
+              "U": 11.5,
+              "V": 11.5,
+              "W": 11.5,
+              "X": 11.5
+            },
+            "number_format": "0.0000",
+            "line_charts": [
+              {
+                "title": "${sn} · Z补偿前后误差对比",
+                "y_title": "误差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B27",
+                "width": 30,
+                "height": 14,
+                "categories": "G2:T2",
+                "series": [
+                  {
+                    "title": "补偿前·第1次",
+                    "range": "G3:T3",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "补偿前·第2次",
+                    "range": "G4:T4",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "补偿前拟合趋势",
+                    "range": "G5:T5",
+                    "color": "94a3b8"
+                  },
+                  {
+                    "title": "补偿后·第1次",
+                    "range": "G6:T6",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "补偿后·第2次",
+                    "range": "G7:T7",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · Z每点回差值",
+                "y_title": "回差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B58",
+                "width": 30,
+                "height": 14,
+                "categories": "G9:T9",
+                "series": [
+                  {
+                    "title": "回差·补偿前1",
+                    "range": "G10:T10",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "回差·补偿前2",
+                    "range": "G11:T11",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "回差·补偿后1",
+                    "range": "G12:T12",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "回差·补偿后2",
+                    "range": "G13:T13",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · Z局部鼓包残差对比",
+                "y_title": "局部残差 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B89",
+                "width": 30,
+                "height": 14,
+                "categories": "G15:T15",
+                "series": [
+                  {
+                    "title": "局部残差·补偿前1",
+                    "range": "G16:T16",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "局部残差·补偿前2",
+                    "range": "G17:T17",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "局部残差·补偿后1",
+                    "range": "G18:T18",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "局部残差·补偿后2",
+                    "range": "G19:T19",
+                    "color": "3b82f6"
+                  }
+                ]
+              },
+              {
+                "title": "${sn} · Z周期纹波表征",
+                "y_title": "相邻波动 mm",
+                "x_title": "机械位置 mm",
+                "anchor": "B120",
+                "width": 30,
+                "height": 14,
+                "categories": "G21:T21",
+                "series": [
+                  {
+                    "title": "相邻波动·补偿前1",
+                    "range": "G22:T22",
+                    "color": "ef4444"
+                  },
+                  {
+                    "title": "相邻波动·补偿前2",
+                    "range": "G23:T23",
+                    "color": "d946ef"
+                  },
+                  {
+                    "title": "相邻波动·补偿后1",
+                    "range": "G24:T24",
+                    "color": "22c55e"
+                  },
+                  {
+                    "title": "相邻波动·补偿后2",
+                    "range": "G25:T25",
+                    "color": "3b82f6"
+                  }
+                ]
+              }
+            ]
+          },
+          "save_as": "z_xlsx_fb_comp"
+        },
+        {
+          "type": "print",
+          "label": "Z轴Excel表格已生成",
+          "value": "Z 轴已测数据已收尾写入 Excel（成功/失败/中止均保留已测数据）：${z_xlsx_fb_main.path}"
         }
       ]
     }

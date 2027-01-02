@@ -75,20 +75,22 @@ def _parse_segments_join(text: str) -> str:
     return "".join(out)
 
 
-def test_atc_db_renamed_and_qtc_json_matches_atc_non_tool_parts():
+def test_db_qtc_calibration_installed_and_qtc_json_matches_atc_non_tool_parts():
     conn = sqlite3.connect(f"file:{SEED_DB.as_posix()}?mode=ro&immutable=1", uri=True)
     try:
         r22 = conn.execute("SELECT name, station_code, definition_json FROM scripts WHERE id = 22").fetchone()
         names = [r[0] for r in conn.execute("SELECT name FROM scripts WHERE deleted_at IS NULL").fetchall()]
     finally:
         conn.close()
-    assert r22 is not None and r22[0] == "Makera A1S ATC机型校准标定"
-    assert r22[1] == "002" and names.count("Makera A1S ATC机型校准标定") == 1
-    assert json.loads(r22[2])["name"] == "Makera A1S ATC机型校准标定"
+    assert r22 is not None and r22[0] == "Makera A1S QTC机型校准标定"
+    assert r22[1] == "002" and names.count("Makera A1S QTC机型校准标定") == 1
+    assert "Makera A1S ATC机型校准标定" not in names
+    assert json.loads(r22[2])["name"] == "Makera A1S QTC机型校准标定"
 
     assert ATC_JSON.is_file() and QTC_JSON.is_file()
     atc = json.loads(ATC_JSON.read_text(encoding="utf-8"))
     qtc = json.loads(QTC_JSON.read_text(encoding="utf-8"))
+    assert json.loads(r22[2]) == qtc
     assert "steps" in qtc and "definition" not in qtc
     assert qtc["name"] == "Makera A1S QTC机型校准标定"
     assert atc["name"] == "Makera A1S ATC机型校准标定"

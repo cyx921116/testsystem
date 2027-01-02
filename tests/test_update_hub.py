@@ -244,17 +244,17 @@ def test_cloud_console_update_works(cloud):
     assert cloud.get("/api/v1/update/latest", params={"platform": entry["platform"]}).status_code == 404
 
 
-def test_update_endpoints_admin_only(hub):
-    """更新接口只有管理员能改；工程师看得到总览但上传被拒，越权尝试留在操作日志里。"""
-    client = hub["client"]
-    assert client.post(
+def test_update_endpoints_assignable_by_admin(hub):
+    """更新接口默认仅管理员（含查询）；管理员分配 update 功能后工程师可查可传，收回后恢复拒绝；越权留在日志里。"""
+    admin_client = hub["client"]
+    assert admin_client.post(
         "/api/auth/users",
         json={"username": "eng1", "display_name": "工程师", "role": "engineer", "password": "Passw0rd!x"},
     ).status_code == 201
-    client.post("/api/auth/logout")
+    client = TestClient(admin_client.app)
     assert client.post("/api/auth/login", json={"username": "eng1", "password": "Passw0rd!x"}).status_code == 200
-    assert client.get("/api/update").status_code == 200  # 查询登录即可
-    fake = tmp_package = io.BytesIO()
+    assert client.get("/api/update").status_code == 403  # 默认未分配 update
+    fake = io.BytesIO()
     with zipfile.ZipFile(fake, "w") as bundle:
         bundle.writestr(f"testsystem-9.9.9-{platform_tag()}/testsystem/x", b"x")
     archive = hub["ctx"].updates.root.parent / "eng.zip"
@@ -264,9 +264,14 @@ def test_update_endpoints_admin_only(hub):
     assert client.post("/api/update/github/pull", json={}).status_code == 403
     assert client.put("/api/update/github/config", json={"repo": "a/b"}).status_code == 403
     assert client.delete("/api/update/leftovers", params={"path": "x"}).status_code == 403
-    # 越权尝试留在操作日志里（动作记为「越权访问（已拒绝）」、对象是请求路径；日志仅管理员能看）
-    client.post("/api/auth/logout")
-    login(client)
-    logs = client.get("/api/hub/audit")
+
+    assert admin_client.put("/api/auth/users/eng1/features", json={"features": ["update"]}).status_code == 200
+    assert client.get("/api/update").status_code == 200
+    assert client.post("/api/update/github/pull", json={}).status_code != 403
+    assert admin_client.put("/api/auth/users/eng1/features", json={"features": []}).status_code == 200
+    assert client.get("/api/update").status_code == 403
+
+    # 越权尝试留在操作日志里（动作记为「越权访问（已拒绝）」、对象是请求路径）
+    logs = admin_client.get("/api/hub/audit")
     denied_rows = [row for row in logs.json()["items"] if row["action"] == "越权访问（已拒绝）"]
     assert any("POST /api/update/upload" in str(row["target"]) for row in denied_rows)

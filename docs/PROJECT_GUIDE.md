@@ -149,9 +149,9 @@ Testsystem/
 │   ├── entry.py               打包入口（调用 testsystem.main）
 │   ├── testsystem.conf.example 终端运行配置示例（随包放在程序旁边）
 │   ├── testsystem-hub.conf.example 主数据服务端配置示例（随包放在程序旁边）
-│   ├── testsystem-cloud.conf.example 云端汇总服务配置示例（随包放在程序旁边）
+│   ├── testsystem-cloud.conf.example 云端汇总服务配置示例（给 NAS 容器部署用，不随发布包分发）
 │   ├── docker/               主数据服务端 / 云端的容器镜像：Dockerfile、两份 compose、健康检查脚本
-│   ├── windows/               启动.bat、启动主服务端.bat、启动云端服务.bat、安装 / 取消开机自启.bat（仓库里是 UTF-8，打包时转成 GBK + CRLF）
+│   ├── windows/               终端启动脚本：启动.bat、安装 / 取消开机自启.bat、选择本机工站.bat（仓库里是 UTF-8，打包时转成 GBK + CRLF）；Hub / 云端的启动脚本已删除（Hub 在 NAS 容器里跑，发布包只带终端脚本）
 │   └── linux/                 install.sh、uninstall.sh、testsystem.service（systemd）
 ├── tests/                    自动化测试（pytest，`uv run pytest`）
 ├── tools/

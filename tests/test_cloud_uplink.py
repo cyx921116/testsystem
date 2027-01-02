@@ -645,7 +645,7 @@ def test_disabling_uplink_stops_journaling_but_keeps_queued_data(world):
 # ---------- 权限与登录限流 ----------
 
 
-def test_engineer_can_read_but_not_write_on_hub_and_cloud(world):
+def test_engineer_permissions_assigned_by_admin_on_hub_and_cloud(world):
     for client, label in ((world.hub, "hub"), (world.cloud, "cloud")):
         created = client.post(
             "/api/auth/users",
@@ -654,18 +654,25 @@ def test_engineer_can_read_but_not_write_on_hub_and_cloud(world):
         assert created.status_code == 201, label
         viewer = TestClient(client.app)
         login(viewer, "viewer", "viewer123")
-        assert viewer.get("/api/hub/overview").status_code == 200
+        # 默认工程师：有数据与报告/主数据读取权限；系统概览与上报未分配，默认拒绝
+        assert viewer.get("/api/hub/overview").status_code == 403
         assert viewer.get("/api/hub/reports").status_code == 200
         assert viewer.get("/api/hub/master").status_code == 200
         assert viewer.post("/api/hub/devices", json={"station_code": "X"}).status_code == 403
-        assert viewer.post("/api/hub/sites", json={"code": "x"}).status_code in {403, 404}
-        assert viewer.put("/api/hub/uplink/config", json={"enabled": False}).status_code in {403, 404}
+        assert viewer.post("/api/hub/sites", json={"code": "x"}).status_code == 403
+        assert viewer.put("/api/hub/uplink/config", json={"enabled": False}).status_code == 403
         assert viewer.post("/api/auth/users", json={"username": "z", "display_name": "z", "role": "engineer", "password": "zzz12345"}).status_code == 403
-        # 上报状态只读可见且不含 token；云端没有这个接口
+
+        # 管理员分配 system、uplink、terminals 后立即可读；写权限同样按分配生效
+        current = viewer.get("/api/auth/me").json()["user"]["features"]
+        assert client.put("/api/auth/users/viewer/features", json={"features": current + ["system", "uplink", "terminals"]}).status_code == 200
+        assert viewer.get("/api/hub/overview").status_code == 200
         uplink = viewer.get("/api/hub/uplink")
         assert uplink.status_code == (200 if label == "hub" else 404)
         if label == "hub":
             assert set(uplink.json()["config"]) == {"enabled", "url", "interval_seconds", "timeout_seconds", "verify_tls", "has_token"}
+            # 未分配 sites 写权限时仍不能增站点；写权限同样按功能严格裁决
+            assert viewer.post("/api/hub/sites", json={"code": "x"}).status_code == 403
         viewer.close()
 
 

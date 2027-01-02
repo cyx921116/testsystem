@@ -3,8 +3,8 @@
 
 只替换流程里的 ``mk1_sd_prepare`` 与 ``mk1_sd_sync_*`` 步骤并把 ``firmware_upgrade.package_path`` 指向包内聚合包，
 保留现有 ``mk1_sd_reload`` 及所有后续测试项不变：
-- ATC 源文件：``machine_files/A1SATC``（62 个文件，含 Tests_A1SA 7 个），流程写相对路径 ``machine_files/A1SATC/...``
-- QTC 源文件：``machine_files/A1S``（59 个文件，含 Tests_A1SQ 7 个、无 2 个 ATC 专用 atc-test 文件），流程写 ``machine_files/A1S/...``
+- ATC 源文件：``machine_files/A1SATC``（64 个文件，含 Tests_A1SA 9 个），流程写相对路径 ``machine_files/A1SATC/...``
+- QTC 源文件：``machine_files/A1S``（61 个文件，含 Tests_A1SQ 9 个、无 2 个 ATC 专用 atc-test 文件），流程写 ``machine_files/A1S/...``
 - 聚合包：``machine_files/firmware-v0.0.14.0.0.10.bin``
 
 用法：

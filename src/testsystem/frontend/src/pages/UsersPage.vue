@@ -9,19 +9,49 @@ import AppModal from "../components/AppModal.vue";
 import PasswordInput from "../components/PasswordInput.vue";
 import { confirmDialog } from "../stores/confirm";
 import { session } from "../stores/session";
+import { hubMode } from "../stores/hubMode";
 import { toast } from "../stores/toast";
 
+const isHub = hubMode.enabled;
 const users = ref<User[]>([]);
 const featureCatalog = ref<{ key: string; label: string }[]>([]);
 const roleDefaults = ref<Record<string, string[]>>({});
 const search = ref("");
 
-/** 三种角色的职责速览（与 auth.py 的 ROLE_DEFAULT_FEATURES 对应）。 */
-const roleNotes: { role: string; short: string; note: string }[] = [
-  { role: "admin", short: "AD", note: "拥有全部功能，含账号管理、系统设置与删除报告。" },
-  { role: "engineer", short: "EN", note: "默认开放生产、老化、报告、流程编排、通讯配置、手动控制与固件烧录（不含 MES 集成），可按账号调整。" },
-  { role: "operator", short: "OP", note: "默认开放生产测试、老化测试与报告中心：扫码执行测试，不可修改任何配置。" },
+/** 三种角色的职责速览（Hub 与终端各自的功能目录不同，说明分开写）。 */
+const roleNotes: { role: string; short: string; note: string }[] = isHub
+  ? [
+    { role: "admin", short: "AD", note: "拥有 Hub 全部功能与账号权限管理；所有权限都只能由管理员分配。" },
+    { role: "engineer", short: "EN", note: "默认可看数据与报告、维护流程 / 固件 / 维修；回收站、终端、更新等权限可由管理员勾选。" },
+    { role: "operator", short: "OP", note: "默认可查看数据看板、统计与测试报告；任何功能和系统管理权限都可由管理员按账号分配。" },
+  ]
+  : [
+    { role: "admin", short: "AD", note: "拥有全部功能，含账号管理、系统设置与删除报告。" },
+    { role: "engineer", short: "EN", note: "默认开放生产、老化、报告、流程编排、通讯配置、手动控制与固件烧录（不含 MES 集成），可按账号调整。" },
+    { role: "operator", short: "OP", note: "默认开放生产测试、老化测试与报告中心：扫码执行测试，不可修改任何配置。" },
+  ];
+
+/** Hub 功能较多，按用途分组展示勾选项（键与 hub/features.py 的 FEATURES 对应）。 */
+const hubFeatureGroups: { label: string; keys: string[] }[] = [
+  { label: "数据查询", keys: ["dashboard", "aging", "flash", "items", "camera", "stations", "audit", "trace", "reports"] },
+  { label: "工程与报告维护", keys: ["scripts", "firmware", "repairs", "reports_trash"] },
+  { label: "系统管理", keys: ["terminals", "sites", "uplink", "update", "system"] },
 ];
+
+const featureGroups = computed(() => {
+  if (!isHub) return [] as { label: string; items: { key: string; label: string }[] }[];
+  const byKey = new Map(featureCatalog.value.map((item) => [item.key, item]));
+  const groups = hubFeatureGroups
+    .map((group) => ({
+      label: group.label,
+      items: group.keys.map((key) => byKey.get(key)).filter((item): item is { key: string; label: string } => Boolean(item)),
+    }))
+    .filter((group) => group.items.length > 0);
+  const groupedKeys = new Set(groups.flatMap((group) => group.items.map((item) => item.key)));
+  const rest = featureCatalog.value.filter((item) => !groupedKeys.has(item.key));
+  if (rest.length) groups.push({ label: "其他功能", items: rest });
+  return groups;
+});
 
 const filteredUsers = computed(() => {
   const keyword = search.value.trim().toLowerCase();
@@ -228,7 +258,8 @@ onMounted(() => {
     <div class="page-toolbar">
       <div>
         <h2>账号与角色权限</h2>
-        <p>管理员拥有全部功能；工程师与操作工的功能按账号分配。本地与 Hub 双向同步：任一端修改后自动上传到 Hub 并分发到其它终端，同名账号冲突时以最后修改的最新版本为准。</p>
+        <p v-if="isHub">管理员拥有全部功能；工程师与操作工的所有权限（数据查询、流程固件、维修、报告回收站、终端、上报、更新、系统维护等）都由管理员在此按账号勾选分配，保存后立即生效。只有管理员能进入本页分配权限。</p>
+        <p v-else>管理员拥有全部功能；工程师与操作工的功能按账号分配。本地与 Hub 双向同步：任一端修改后自动上传到 Hub 并分发到其它终端，同名账号冲突时以最后修改的最新版本为准。</p>
       </div>
       <button class="btn btn-primary" type="button" @click="openCreate"><NavIcon name="plus" />新建账号</button>
     </div>
@@ -325,7 +356,17 @@ onMounted(() => {
         </div>
         <div v-if="createForm.role !== 'admin'" class="field span-2">
           <label>可用功能（已按角色默认勾选，可调整）</label>
-          <div class="feature-checks">
+          <div v-if="featureGroups.length" class="feature-groups">
+            <div v-for="group in featureGroups" :key="group.label" class="feature-group">
+              <div class="feature-group-title">{{ group.label }}</div>
+              <div class="feature-checks">
+                <label v-for="item in group.items" :key="item.key" class="checkbox-card" :class="{ checked: createForm.features.includes(item.key) }">
+                  <input v-model="createForm.features" type="checkbox" :value="item.key">{{ item.label }}
+                </label>
+              </div>
+            </div>
+          </div>
+          <div v-else class="feature-checks">
             <label v-for="item in featureCatalog" :key="item.key" class="checkbox-card" :class="{ checked: createForm.features.includes(item.key) }">
               <input v-model="createForm.features" type="checkbox" :value="item.key">{{ item.label }}
             </label>
@@ -358,9 +399,23 @@ onMounted(() => {
     </AppModal>
 
     <!-- 分配功能 -->
-    <AppModal :open="!!assignTarget" title="分配功能" :eyebrow="assignTarget ? `${assignTarget.display_name} · ${assignTarget.username}` : ''" width="560px" @close="assignTarget = null">
+    <AppModal :open="!!assignTarget" title="分配功能" :eyebrow="assignTarget ? `${assignTarget.display_name} · ${assignTarget.username}` : ''" width="640px" @close="assignTarget = null">
       <p class="form-tip">勾选 {{ assignTarget?.username }}（{{ roleText(assignTarget?.role) }}）可以使用的功能，保存后立即生效。</p>
-      <div class="feature-checks">
+      <div v-if="featureGroups.length" class="assign-toolbar">
+        <button class="btn btn-ghost btn-small" type="button" @click="assignFeatures = featureCatalog.map((item) => item.key)">全选</button>
+        <button class="btn btn-ghost btn-small" type="button" @click="assignFeatures = []">清空</button>
+      </div>
+      <div v-if="featureGroups.length" class="feature-groups">
+        <div v-for="group in featureGroups" :key="group.label" class="feature-group">
+          <div class="feature-group-title">{{ group.label }}</div>
+          <div class="feature-checks">
+            <label v-for="item in group.items" :key="item.key" class="checkbox-card" :class="{ checked: assignFeatures.includes(item.key) }">
+              <input v-model="assignFeatures" type="checkbox" :value="item.key">{{ item.label }}
+            </label>
+          </div>
+        </div>
+      </div>
+      <div v-else class="feature-checks">
         <label v-for="item in featureCatalog" :key="item.key" class="checkbox-card" :class="{ checked: assignFeatures.includes(item.key) }">
           <input v-model="assignFeatures" type="checkbox" :value="item.key">{{ item.label }}
         </label>
@@ -412,6 +467,9 @@ onMounted(() => {
 .feature-chip { display: inline-block; margin: 1px 4px 1px 0; padding: 2px 8px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
 
 /* 功能勾选：两列的描边小卡，勾上后高亮 */
+.feature-groups { display: flex; flex-direction: column; gap: 14px; }
+.feature-group-title { margin-bottom: 6px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.assign-toolbar { display: flex; justify-content: flex-end; gap: 6px; margin: -6px 0 12px; }
 .feature-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .checkbox-card {
   display: flex;

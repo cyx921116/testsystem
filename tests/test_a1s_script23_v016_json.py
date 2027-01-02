@@ -47,7 +47,7 @@ def test_structure_rules_and_prompts() -> None:
     assert exec_ops.index("version") != exec_ops.index("firmware_upgrade")
     assert exec_ops.count("version") >= 2
 
-    # SD 覆盖全部源文件（12.31 版 E:\A1SATC 为 62 个）且全部 skip_same + verify_md5
+    # SD 覆盖全部源文件（01.02 版 machine_files/A1SATC 为 64 个）且全部 skip_same + verify_md5
     sync_steps = [s for s in d["steps"] if s["id"].startswith("mk1_sd_sync_")]
     upload_params = [
         a["params"] for s in sync_steps for a in s["actions"]
@@ -55,7 +55,7 @@ def test_structure_rules_and_prompts() -> None:
     ]
     root = TF_SOURCE_ROOT
     expected_paths = {"/sd/" + p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
-    assert len(expected_paths) == 62
+    assert len(expected_paths) == 64
     assert len(upload_params) == len(expected_paths)
     assert len({p["path"] for p in upload_params}) == len(expected_paths)
     assert all(p["skip_same"] is True and p["verify_md5"] is True for p in upload_params)
@@ -205,9 +205,9 @@ def test_sim_fw_sd_and_probe_auto(v016_sim_client) -> None:
     import re
     trues = sum(len(re.findall(r":True\b", str(v))) for v in details)
     falses = sum(len(re.findall(r":False\b", str(v))) for v in details)
-    assert trues == len(official) == 62 and falses == 0, (trues, falses, details[0][:120])
+    assert trues == len(official) == 64 and falses == 0, (trues, falses, details[0][:120])
 
-    # 2. 缺 3 + 坏 2 -> 只补 5 个，卡上 55 个最终与源文件逐字节一致
+    # 2. 缺 3 + 坏 2 -> 只补 5 个，卡上其余最终与源文件逐字节一致
     state["devices"].clear()
     seed = dict(official)
     keys = sorted(official)

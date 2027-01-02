@@ -262,7 +262,7 @@ Hub 上的报告文件缺失时下载接口返回 410，页面给出明确提示
 | `/api/reports…` | 报告查询、详情、下载、回收站 |
 | `GET /api/hub/dashboard`、`GET/PUT /api/hub/dashboard/settings` | 看板、看板设置 |
 | `GET /api/hub/live` | 终端实时状态（云端返回“不支持”） |
-| `GET /api/hub/stats/aging` `/aging/metrics` `/flash` `/items` `/stations` `/audit`、`/api/hub/sn/{sn}` | 各统计页、SN 追溯 |
+| `GET /api/hub/stats/aging` `/aging/metrics` `/flash` `/items` `/sn-duration` `/stations` `/audit`、`/api/hub/sn/{sn}` | 各统计页（含整机时长统计）、SN 追溯 |
 | `GET /api/hub/overview`、`/master`、`/batches` | 系统概览、主数据、最近收到的批次 |
 | `/api/hub/devices…`（仅 Hub）、`/api/hub/sites…`（仅云端） | 终端管理、站点管理 |
 | `/api/hub/enrollment…`（仅 Hub） | 终端自助接入：接入方式（关闭 / 开放接入 / 接入码）、自动发现开关、通用 / 专属接入码 |

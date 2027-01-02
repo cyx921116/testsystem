@@ -1,8 +1,7 @@
 """Hub 管理接口：总览、设备/站点管理、报告查询、主数据列表、云端上报。
 
-这些接口只给浏览器用户用（会话 Cookie，由 Hub 中间件统一校验），与设备侧 /api/v1 的
-Bearer token 完全分开。查询类接口所有登录用户可用（工程师、查看者只需要看）；
-增删改仅管理员。
+这些接口只给浏览器用户用（会话 Cookie，由 Hub 中间件统一按功能目录裁决，见 features.py），
+与设备侧 /api/v1 的 Bearer token 完全分开；管理员可把所有非账号管理类权限分配给工程师或操作工。
 
 厂内 Hub 与云端汇总服务共用：查询类接口在云端多一个 ``?site=`` 参数，省略表示扫全部站点；
 设备管理只属于厂内 Hub，站点管理只属于云端，云端上报的配置接口只属于厂内 Hub。
@@ -23,6 +22,7 @@ from ..version import APP_VERSION
 from . import devices as device_service
 from .config import site_code
 from .devices import SITE_WIDE
+from .features import has_feature
 from .storage import ArtifactStorage
 
 
@@ -365,14 +365,14 @@ def create_admin_router(ctx: Any) -> APIRouter:
         """下载完整报告 JSON（从 artifacts 解压后返回）。
 
         云端不指定站点时在各站点里找：只有一个站点有就返回它，多个站点都有同一个报告号
-        则要求带上 ``?site=``（列表里的下载链接都带）。回收站里的报告只有管理员能下载（与控制台一致），
-        其他用户当它不存在。报告文件按库里存的 ``artifact_path`` 读。
+        则要求带上 ``?site=``（列表里的下载链接都带）。回收站里的报告只有具备 ``reports_trash``
+        功能的账号能下载（与控制台一致），其他用户当它不存在。报告文件按库里存的 ``artifact_path`` 读。
         """
-        admin = request.state.user["role"] == "admin"
+        can_trash = has_feature(request.state.user, "reports_trash")
         matches: list[tuple[str, ArtifactStorage, str]] = []
         for code, database, storage in ctx.targets(site):
             row = database.one("SELECT artifact_path, deleted_at FROM reports WHERE report_no = ?", (report_no,))
-            if row is not None and (admin or not row["deleted_at"]):
+            if row is not None and (can_trash or not row["deleted_at"]):
                 matches.append((code, storage, str(row["artifact_path"] or "")))
         if not matches:
             raise HTTPException(404, "报告不存在")
@@ -481,7 +481,7 @@ def create_admin_router(ctx: Any) -> APIRouter:
                 raise HTTPException(404, "上报失败记录不存在（可能已被忽略或已清理）")
             return {"message": "已忽略"}
 
-        # ---------- 数据维护：备份 / 立即清理（终端同款能力；写操作默认仅管理员） ----------
+        # ---------- 数据维护：备份 / 立即清理（终端同款能力；需 system 功能，默认仅管理员、可由管理员分配） ----------
 
         @router.get("/backup")
         def list_backups() -> list[dict[str, Any]]:

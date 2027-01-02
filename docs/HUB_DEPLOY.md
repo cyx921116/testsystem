@@ -3,6 +3,7 @@
 > 关联文档：[HUB_CONSOLE.md](HUB_CONSOLE.md)（控制台怎么用）、[HUB_ARCHITECTURE.md](HUB_ARCHITECTURE.md)（协议与数据模型）、
 > [CLOUD_HUB.md](CLOUD_HUB.md)（可选的两级部署：厂内 Hub + 云端汇总）、[API.md](API.md)（接口）、
 > [DEPLOY.md](DEPLOY.md)（测试终端的部署）、[HUB_MIGRATE_WIN_TO_NAS.md](HUB_MIGRATE_WIN_TO_NAS.md)（Windows 上的 Hub 迁到 NAS 的完整步骤）、
+> [NAS_ONE_CLICK.md](NAS_ONE_CLICK.md)（NAS 一键部署 / 升级 / 回滚脚本：`packaging/docker/publish-nas.sh` + `deploy-nas.sh`）、
 > [DATA_ARCHITECTURE.md](DATA_ARCHITECTURE.md)（长期规划）
 > 适用版本：0.9.0+
 
@@ -16,8 +17,9 @@ testsystem-hub        等价于 testsystem --hub（源码 / 容器里用的入�
 testsystem-cloud      等价于 testsystem --cloud
 ```
 
-同一台电脑可以同时运行终端和 Hub，端口与数据目录互不冲突。发布包（Windows）根目录下的 `启动主服务端.bat`、
-`启动云端服务.bat` 就是带好参数的启动脚本。
+同一台电脑可以同时运行终端和 Hub，端口与数据目录互不冲突。**Hub 现已部署在 NAS 的 Docker 容器里**（迁移步骤见
+[HUB_MIGRATE_WIN_TO_NAS.md](HUB_MIGRATE_WIN_TO_NAS.md)）；发布包只带终端的启动脚本，不再附带 Hub / 云端的启动脚本与
+配置样例。下文提到在 Windows 上双击脚本启动 Hub / 云端的地方仅作历史参考，手动起 Hub 请用命令行 `testsystem --hub`。
 
 ## 1. 选哪种部署方式
 
@@ -281,7 +283,9 @@ docker compose up -d --build
 - 想把数据放在宿主机的某个目录：把卷挂载换成 `- /volume1/docker/testsystem-hub:/data`，并给服务加
   `user: "<目录属主的数字 UID>:<数字 GID>"`（容器默认以 UID 10001 运行，对别人名下的目录没有写权限）；
 - 容器带健康检查（每 30 秒请求一次 `/api/health`），`docker ps` 的 STATUS 列会显示 `healthy`；
-- 升级：换新代码后重新 `docker compose up -d --build`，数据保留；
+- 升级：换新代码后重新 `docker compose up -d --build`，数据保留；**已在 NAS 上跑着的生产 Hub 建议用一键脚本升级**
+  （`bash packaging/docker/publish-nas.sh`，自动做升级前备份、只改 compose 的镜像标签、起不来自动回滚并清理构建产物，
+  见 [NAS_ONE_CLICK.md](NAS_ONE_CLICK.md)）；
 - 备份：停掉容器后把整个数据卷拷出来（`docker cp <容器名>:/data ./hub-data`），恢复时拷回挂载的目录再启动。
 
 ### 4.3 两级（厂内 Hub + 云端汇总）

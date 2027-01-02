@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MACHINE_FILES = ROOT / "machine_files"
 AGG_BIN = "firmware-v0.0.14.0.0.10.bin"
 AGG_SHA256 = "d06f158ce49bedd4d4c887256be26b0338e4ae7e41f73d472a0c0d448377613a"
+LED_NC_NAME = "led-fatigue-test-a1s.nc"
 
 
 @pytest.fixture(scope="module")
@@ -33,10 +34,18 @@ def build() -> ModuleType:
 def test_machine_files_source_folder_complete_and_byte_exact() -> None:
     atc_files = [p for p in (MACHINE_FILES / "A1SATC").rglob("*") if p.is_file()]
     qtc_files = [p for p in (MACHINE_FILES / "A1S").rglob("*") if p.is_file()]
-    assert len(atc_files) == 62 and len(qtc_files) == 59
+    # 01.02：Tests_A1SA / Tests_A1SQ 各新增 TANZHEN.nc 与 led-fatigue-test-a1s.nc（ATC 62→64，QTC 59→61）
+    assert len(atc_files) == 64 and len(qtc_files) == 61
     assert not list((MACHINE_FILES / "A1S" / "gcodes" / "Examples" / "Tests").glob("atc-test.nc"))
     assert (MACHINE_FILES / "A1SATC" / "gcodes" / "Examples" / "Tests_A1SA").is_dir()
     assert (MACHINE_FILES / "A1S" / "gcodes" / "Examples" / "Tests_A1SQ").is_dir()
+    bundled_led = {}
+    for tree, folder in (("A1SATC", "Tests_A1SA"), ("A1S", "Tests_A1SQ")):
+        for name in ("TANZHEN.nc", LED_NC_NAME):
+            assert (MACHINE_FILES / tree / "gcodes" / "Examples" / folder / name).is_file(), (tree, name)
+        bundled_led[tree] = (MACHINE_FILES / tree / "gcodes" / "Examples" / folder / LED_NC_NAME).read_bytes()
+    # 两棵源树里的 LED 疲劳 NC 与生成器源文件 data/nc 逐字节一致
+    assert bundled_led["A1SATC"] == bundled_led["A1S"] == (ROOT / "data" / "nc" / LED_NC_NAME).read_bytes()
 
     agg = MACHINE_FILES / AGG_BIN
     assert agg.is_file()
@@ -135,13 +144,32 @@ def _check_flow_uploads(flow: dict, expected_count: int, root_prefix: str) -> No
     assert resolved_pkg.is_file() and resolved_pkg.read_bytes() == (MACHINE_FILES / AGG_BIN).read_bytes()
 
 
+def _check_led_play_uses_synced_bundled_nc(flow: dict, root_prefix: str, folder: str) -> None:
+    """LED 疲劳 play 必须指向 TF 卡同步步骤已按 MD5 核对上传的包内 Tests_A1Sx 文件（不写开发机绝对路径）。"""
+    rel = f"gcodes/Examples/{folder}/{LED_NC_NAME}"
+    step = next(s for s in flow["steps"] if s.get("id") == "mk2_led_fatigue")
+    play = next(a["params"] for a in step["actions"] if a.get("operation") == "play")
+    assert play["path"] == f"/sd/{rel}", play
+    assert play["local_path"] == f"{root_prefix}/{rel}", play
+    synced = {
+        a["params"]["path"]
+        for s in flow["steps"] if str(s.get("id", "")).startswith("mk1_sd_sync_")
+        for a in s.get("actions") or [] if a.get("operation") == "upload_file"
+    }
+    assert play["path"] in synced, "LED 疲劳 NC 不在 TF 卡同步清单里"
+    assert not str(play["local_path"]).replace("\\", "/").startswith(("C:/", "D:/"))
+
+
 def test_repo_flows_and_seed_db_use_bundled_machine_files() -> None:
     atc_json = json.loads((ROOT / "data" / "Makera A1S ATC机型整机功能初测.json").read_text(encoding="utf-8"))
     atc_auto_json = json.loads((ROOT / "data" / "Makera A1S ATC机型整机功能初测_自动装刀高亮版.json").read_text(encoding="utf-8"))
     qtc_json = json.loads((ROOT / "data" / "Makera A1S QTC机型整机功能初测.json").read_text(encoding="utf-8"))
-    _check_flow_uploads(atc_json, 62, "machine_files/A1SATC")
-    _check_flow_uploads(atc_auto_json, 62, "machine_files/A1SATC")
-    _check_flow_uploads(qtc_json, 59, "machine_files/A1S")
+    _check_flow_uploads(atc_json, 64, "machine_files/A1SATC")
+    _check_flow_uploads(atc_auto_json, 64, "machine_files/A1SATC")
+    _check_flow_uploads(qtc_json, 61, "machine_files/A1S")
+    _check_led_play_uses_synced_bundled_nc(atc_json, "machine_files/A1SATC", "Tests_A1SA")
+    _check_led_play_uses_synced_bundled_nc(atc_auto_json, "machine_files/A1SATC", "Tests_A1SA")
+    _check_led_play_uses_synced_bundled_nc(qtc_json, "machine_files/A1S", "Tests_A1SQ")
 
     conn = sqlite3.connect(f"file:{ROOT / 'src' / 'data' / 'testsystem.db'}?mode=ro", uri=True)
     try:

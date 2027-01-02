@@ -12,6 +12,7 @@ import { data, loadFlasherProfiles, loadFirmware, loadMasterData } from "../stor
 import { productLabel, unifiedProductOptions } from "../lib/products";
 import { hasFeature } from "../stores/session";
 import { clearToastKey, toast, toastOnce } from "../stores/toast";
+import { playFail, playPass } from "../lib/sound";
 import { confirmDialog } from "../stores/confirm";
 import StatusBadge from "../components/StatusBadge.vue";
 import AppModal from "../components/AppModal.vue";
@@ -725,6 +726,10 @@ async function refreshSnapshot(): Promise<void> {
 
   const entries = rows.map((row, index) => ({ uid: row.uid, jobId: flashBench.rowJobIds[index] }));
   let completedChanged = false;
+  // 本轮轮询里刚结束的任务：响一声提示音（操作员常不看屏幕）。多个工位同一轮完成只响一声，
+  // 且失败优先于成功——错误比成功更需要被听见。只在真正"看着它跑完"时响，与 toast 的守卫一致。
+  // （断言成联合类型：TS 不会因为 forEach 回调里的赋值而放宽 let 的字面量收窄）
+  let finishedSound = "" as "pass" | "fail" | "";
   entries.forEach((entry) => {
     const jobId = entry.jobId;
     if (jobId == null) return;
@@ -747,6 +752,7 @@ async function refreshSnapshot(): Promise<void> {
     if (job.status === "OK" && previous !== "OK") {
       completedChanged = true;
       if (hadStatus || freshSubmitted) {
+        if (!finishedSound) finishedSound = "pass";
         const clearSn = shouldClearSnOnJobOk(row.sn, job.sn, benchSubmittedSn.get(job.id));
         if (clearSn) row.sn = "";
         toast(
@@ -759,12 +765,17 @@ async function refreshSnapshot(): Promise<void> {
       }
     } else if (job.status === "FAIL" && previous !== "FAIL") {
       completedChanged = true;
-      if (hadStatus || freshSubmitted) toast(`工位 ${index + 1} 烧录失败：${job.message || "详情见工位卡片"}`, "error");
+      if (hadStatus || freshSubmitted) {
+        finishedSound = "fail";
+        toast(`工位 ${index + 1} 烧录失败：${job.message || "详情见工位卡片"}`, "error");
+      }
     } else if (job.status === "CANCELLED" && previous !== "CANCELLED") {
       completedChanged = true;
       if (hadStatus || freshSubmitted) toast(`工位 ${index + 1} 排队任务已取消`, "");
     }
   });
+  if (finishedSound === "fail") playFail();
+  else if (finishedSound === "pass") playPass();
   if ((previousActive > 0 && active.length === 0) || completedChanged) void loadRecords();
   previousActive = active.length;
 }

@@ -742,7 +742,7 @@ async function deleteScript(script: ScriptInfo) {
     title: "删除测试流程？",
     message: `所属产品：${productCode || "未关联产品"}\n流程名称：${script.name}\n`
       + "删除后将从流程库移除，执行台/老化无法再选用它（历史运行与报告保留脚本快照，不受影响）。此操作不可撤销。",
-    confirmLabel: `删除「${script.name}」`,
+    confirmLabel: "确认删除",
     danger: true,
   });
   if (!ok) return;

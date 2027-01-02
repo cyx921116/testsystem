@@ -4,6 +4,12 @@
 
 写法约定：一个版本分四块——**新增**、**变化**（行为或接口变了，老用法可能要改）、**修复**、**升级注意**。接口有增删改时同步更新 `docs/API.md`（有测试守着，漏了会失败）。
 
+## 未发布
+
+### 新增
+
+- **NAS 一键部署 / 升级 / 回滚脚本**（`packaging/docker/`）：开发机执行 `bash packaging/docker/publish-nas.sh [--target prod|debug|all]`（Windows 可用 `publish-nas.bat`）一条命令完成构建前端 → 打工作区源码包 → 上传 → NAS 上构建镜像 → 升级前备份 → 切换 → 等健康检查，`--status` 看现状、`--dry-run` 看计划、`--rollback` 回滚。NAS 侧 `deploy-nas.sh` 升级时用程序自带的 `BackupManager` 做升级前备份（`hub-data/backups/testsystem-pre-update-*.zip`）、已有 compose 只改 `image` 一行、新版本起不来自动回滚（旧镜像 + 升级前备份）、同版本号重打时旧镜像另存 `-prev-<时间>` 标签、临时 buildx / 源码 / 构建缓存成功后自动清理。详见 [NAS_ONE_CLICK.md](NAS_ONE_CLICK.md)；真实 NAS 上尚未执行过这一版脚本，首次请按文档先 `--status`、`--dry-run`。
+
 ## 0.18.0（2027-01-01）
 
 ### 新增

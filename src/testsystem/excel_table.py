@@ -117,6 +117,25 @@ def write_excel_file(params: dict[str, Any], base_dir: Path) -> dict[str, Any]:
 
         from openpyxl.cell.cell import MergedCell
 
+        clear_range = str(params.get("clear_range") or "").strip().upper()
+        if clear_range:
+            from openpyxl.utils.cell import range_boundaries
+
+            if not _RANGE_RE.fullmatch(clear_range):
+                raise ExcelTableError(f"write_excel clear_range 格式不正确：{clear_range!r}（示例 A1:AD30）")
+            min_c, min_r, max_c, max_r = range_boundaries(clear_range)
+            if (max_r - min_r + 1) * (max_c - min_c + 1) > 20000 or max_r > 100000:
+                raise ExcelTableError("write_excel clear_range 范围过大（最多 20000 格）")
+            for existing in list(ws.merged_cells.ranges):
+                if not (
+                    existing.max_col < min_c or existing.min_col > max_c
+                    or existing.max_row < min_r or existing.min_row > max_r
+                ):
+                    ws.unmerge_cells(str(existing))
+            for rr in range(min_r, max_r + 1):
+                for cc in range(min_c, max_c + 1):
+                    ws.cell(row=rr, column=cc).value = None
+
         thin = Side(style="thin", color="FF9CA3AF")
         border = Border(left=thin, right=thin, top=thin, bottom=thin)
         align = Alignment(horizontal="center", vertical="center", wrap_text=True)

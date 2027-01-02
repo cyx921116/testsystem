@@ -4,7 +4,7 @@
 要点：
 - v0.16.0 内置进度条：firmware_upgrade / upload_file 自动把百分比进度写进测试项 message，生产页直接画进度条。
 - 固件升级项：先读 version 校验比对，再调 firmware_upgrade（版本一致内部直接跳过，不一致才升级），升级后独立 version 复核。
-- SD 文件同步：源目录取项目内置 machine_files/A1SATC（12.31 新版 TFcard，62 个文件；可用 A1SATC_TF_SOURCE_ROOT 指定磁盘源目录），
+- SD 文件同步：源目录取项目内置 machine_files/A1SATC（01.02 新版 TFcard，64 个文件；可用 A1SATC_TF_SOURCE_ROOT 指定磁盘源目录），
   流程 local_path 写相对路径 machine_files/A1SATC/...，安装或在线更新后直接从包内 _internal/testsystem/machine_files 读取上传。非 .md5 文件在前、.md5 旁路记录最后写（避免与固件自动旁路记录打架），
   先用 tfcard_check 验挂载与可读、补齐父目录，再用现有 upload_file(skip_same=true, verify_md5=true) 按设备 md5sum 比对：
   卡内文件 MD5 与源一致就跳过不上传（全一致时 0 上传）；缺失/少文件/内容不一致才上传并用 verify_md5 复核，
