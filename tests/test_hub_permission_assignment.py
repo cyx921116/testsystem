@@ -277,7 +277,8 @@ def test_frontend_hub_routes_and_feature_catalog_stay_in_sync() -> None:
     text = (root / "src" / "testsystem" / "frontend" / "src" / "hub" / "router.ts").read_text(encoding="utf-8")
     block = text.split("export const navItems")[1].split("\n];")[0]
     entries = re.findall(r'\{ path: "[^"]+".*?\}', block)
-    assert len(entries) == 21
+    # 24 项：脚本库/工站部署/机器文件库并入后新增 deploy、exports、machine-files 三个导航
+    assert len(entries) == 24
     names = []
     for entry in entries:
         name = re.search(r'name: "([^"]+)"', entry).group(1)
