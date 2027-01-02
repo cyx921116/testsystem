@@ -248,6 +248,11 @@ _FEATURE_RULES: tuple[tuple[str, str, frozenset[str] | None], ...] = (
     ("*", "/api/script-copies", frozenset({"scripts"})),
     # 策略来源（本机覆盖 vs Hub 模板）：登录即可读，编辑器/设置页都用来标注
     ("GET", "/api/policy-sources", None),
+    # 软件更新（P4 自助更新，按接口粒度开放）：查看/检查/安装给 update 功能（操作员/工程师默认都有）；
+    # 上传包 / 清理残留 / 自动检查开关不加规则，仍仅管理员（默认拒绝）
+    ("GET", "/api/update/status", frozenset({"update"})),
+    ("POST", "/api/update/check", frozenset({"update"})),
+    ("POST", "/api/update/install", frozenset({"update"})),
     ("GET", "/api/mes/products", None),
     ("GET", "/api/mes/stations", None),
     ("*", "/api/mes", frozenset({"mes"})),
