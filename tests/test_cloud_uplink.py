@@ -718,7 +718,11 @@ def test_old_hub_database_is_migrated(tmp_path):
             " site_code TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL DEFAULT '', device_id TEXT,"
             " token_hash TEXT NOT NULL UNIQUE, app_version TEXT NOT NULL DEFAULT '', last_seen_at TEXT,"
             " enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);"
-            "INSERT INTO devices_v1 SELECT * FROM devices; DROP TABLE devices; ALTER TABLE devices_v1 RENAME TO devices;"
+            # 显式列出 v1 的 10 列（devices 表后来加了 flow_scope，SELECT * 会列数不匹配）
+            "INSERT INTO devices_v1 (id, station_code, site_code, name, device_id, token_hash, app_version, "
+            "last_seen_at, enabled, created_at) SELECT id, station_code, site_code, name, device_id, token_hash, "
+            "app_version, last_seen_at, enabled, created_at FROM devices; "
+            "DROP TABLE devices; ALTER TABLE devices_v1 RENAME TO devices;"
             "UPDATE schema_meta SET value = '1' WHERE key = 'schema_version';"
         )
         connection.execute("ALTER TABLE reports DROP COLUMN cloud_synced_at")
