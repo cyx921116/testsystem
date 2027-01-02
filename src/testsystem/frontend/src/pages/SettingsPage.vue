@@ -353,11 +353,11 @@ onMounted(() => {
           <div class="config-grid">
             <div class="field">
               <label for="setting-station">工位编号</label>
-              <span class="src-badge" :class="'src-' + (policySources['station_id'] || 'default')" :title="policySources['station_id'] === 'hub' ? '值来自主服务端策略模板（本机未覆盖）' : policySources['station_id'] === 'local' ? '本机覆盖：主服务端模板不再自动改这个值' : '使用内置默认值'">{ policySources['station_id'] === 'hub' ? 'Hub 模板' : policySources['station_id'] === 'local' ? '本机覆盖' : '默认' }</span>
+              <span class="src-badge" :class="'src-' + (policySources['station_id'] || 'default')" :title="policySources['station_id'] === 'hub' ? '值来自主服务端策略模板（本机未覆盖）' : policySources['station_id'] === 'local' ? '本机覆盖：主服务端模板不再自动改这个值' : '使用内置默认值'">{{ policySources['station_id'] === 'hub' ? 'Hub 模板' : policySources['station_id'] === 'local' ? '本机覆盖' : '默认' }}</span>
               <select id="setting-station" v-model="policy.station" required>
                 <option v-for="option in stationOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
               </select>
-              <small>候选来自工站主数据，可在「MES 集成」页同步或本地添加</small>
+              <small>候选来自工站主数据，可在「MES 集成」页同步或本地添加；主服务端指派工站后，此处只作本机默认兜底</small>
             </div>
             <div class="field">
               <label for="setting-operator">默认操作员</label>
