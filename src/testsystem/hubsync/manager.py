@@ -22,12 +22,14 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ..config import data_dir
 from ..utils import json_dumps, new_id, utc_now, log_exception
 from . import discovery, firmware as firmware_sync
-from . import firmware_push, hub_settings, ingest, master, outbox, status
+from . import firmware_push, hub_settings, ingest, machine_files, master, outbox, status
 from . import sn_guard as sn_guard_sync
 from .client import HubClient, HubError, HubResponseError, HubUnreachable
 
@@ -390,6 +392,11 @@ class SyncManager:
             if count == 0:
                 break
         self.sync_firmware(client)
+        try:
+            machine_files.apply_snapshot(self.db, client, Path(data_dir()) / "machine_files")
+        except (HubError, OSError, ValueError) as exc:
+            # 机器文件不是流程等待链的一环：失败只记日志，下一轮同步再试
+            logger.info("机器文件库同步暂缓：%.120s", exc)
         # 正常返回（哪怕没有变更）也说明连接是通的：之前“连不上”的提示不再成立。
         # 只在拉到东西时才清的话，主服务端恢复后空闲的终端会一直挂着旧错误
         self._clear_error()

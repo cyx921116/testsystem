@@ -85,6 +85,10 @@ _PATH_RULES: tuple[tuple[frozenset[str], str, frozenset[str]], ...] = (
     (_WRITE_METHODS, "/api/firmware", frozenset({"firmware"})),
     (_READ_METHODS, "/api/firmware", frozenset({"firmware", "scripts"})),
 
+    # 机器文件库（P8）：出厂 TF 卡源文件总库，归流程编排（scripts）——上传/删除/清单都给流程编排功能
+    (_WRITE_METHODS, "/api/hub/machine-files", frozenset({"scripts"})),
+    (_READ_METHODS, "/api/hub/machine-files", frozenset({"scripts"})),
+
     # 看板与系统概览设置：PUT /dashboard/settings 在系统概览页改，归 system
     (_WRITE_METHODS, "/api/hub/dashboard/settings", frozenset({"system"})),
     (_READ_METHODS, "/api/hub/dashboard/settings", frozenset({"dashboard", "system"})),

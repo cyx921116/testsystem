@@ -52,6 +52,7 @@ from .features import FEATURES, ROLE_DEFAULTS, allowed, denied_detail
 from .firmware import create_firmware_console_router, create_firmware_router
 from .ingest import create_ingest_router
 from .live import create_live_router
+from .machine_files import create_machine_files_master_router, create_machine_files_router
 from .maintenance import Maintenance
 from .master import create_flow_draft_router, create_master_router
 from .relay import create_relay_router
@@ -173,6 +174,8 @@ def create_app(
     sites_dir: Any = None,
     firmware_root: Any = None,
     update_root: Any = None,
+    exports_dir: Any = None,
+    machine_files_root: Any = None,
     uplink_autostart: bool = True,
     discovery_port: int | None = None,
 ) -> FastAPI:
@@ -182,6 +185,8 @@ def create_app(
     ``sites_dir`` 是云端各站点数据目录的根（默认数据目录下的 sites/）；
     ``firmware_root`` 是固件仓库目录（默认数据目录下的 firmware/，测试传临时目录）；
     ``update_root`` 是在线更新包仓库目录（默认数据目录下的 updates/，测试传临时目录）；
+    ``exports_dir`` 是数据导出任务的产物目录（默认数据目录下的 exports/，测试传临时目录）；
+    ``machine_files_root`` 是机器文件库根目录（默认数据目录下的 machine_files/，测试传临时目录）；
     ``uplink_autostart=False`` 时不启动上报线程（测试里手动驱动 ``run_once``）；
     ``discovery_port`` 是终端自动发现用的 UDP 端口，缺省取 ``[hub] discovery_port``（再缺省与网页端口同号），
     传 0 表示不提供自动发现（单元测试用它，免得在真实的 UDP 端口上监听）。
@@ -198,8 +203,12 @@ def create_app(
     # 数据导出中心（P6）：后台任务管理器，导出文件落在数据目录 exports/<task_id>/
     from .export_center import ExportManager, create_export_router
 
-    ctx.exports = ExportManager(db, artifacts, hub_config.artifacts_dir().parent / "exports")
+    ctx.exports = ExportManager(db, artifacts, exports_dir or hub_config.artifacts_dir().parent / "exports")
     if role == "hub":
+        # 机器文件库（P8）：出厂 TF 卡源文件总库，按机型分目录落在数据目录 machine_files/<机型>/
+        from .machine_files import MachineFilesManager
+
+        ctx.machine_files = MachineFilesManager(machine_files_root or hub_config.artifacts_dir().parent / "machine_files")
         ctx.uplink = UplinkManager(db, db.path.parent, artifacts)
         ctx.journal = ctx.uplink.journal
         # 数据备份（在线备份 hub.db + 固件仓，与终端同一个 BackupManager）与后台维护
@@ -332,6 +341,9 @@ def create_app(
         # 固件只在厂内 Hub 上保存与分发：设备侧下载 + 控制台的上传 / 校验 / 删除
         hub.include_router(create_firmware_router(ctx))
         hub.include_router(create_firmware_console_router(ctx))
+        # 机器文件库（P8）：出厂 TF 卡源文件总库，控制台上传管理 + 终端按 sha256 差异拉取
+        hub.include_router(create_machine_files_router(ctx))
+        hub.include_router(create_machine_files_master_router(ctx))
         from .sn_guard import create_sn_guard_router
         hub.include_router(create_sn_guard_router(ctx))
         # 在线更新：设备侧的清单与文件下载（终端来拉），控制台的上传 / GitHub 拉取 / 自安装

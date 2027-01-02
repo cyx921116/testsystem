@@ -35,6 +35,8 @@ def make_hub(tmp_path: Path, **kwargs: Any) -> tuple[HubDatabase, Any]:
         db,
         storage=ArtifactStorage(tmp_path / "artifacts"),
         firmware_root=tmp_path / "firmware",
+        exports_dir=tmp_path / "exports",
+        machine_files_root=tmp_path / "machine_files",
         **kwargs,
     )
     return db, app
