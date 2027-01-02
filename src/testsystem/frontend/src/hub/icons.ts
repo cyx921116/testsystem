@@ -1,6 +1,7 @@
 /** 控制台图标：name → SVG path（24×24，描边风格，stroke=currentColor）。与终端的 NavIcon 分开，互不影响。 */
 export const ICONS: Record<string, string> = {
   // 数据
+  deploy: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6zM21 7l-3 3-2-2",
   dashboard: "M3 3h8v6H3zM13 3h8v10h-8zM3 13h8v8H3zM13 17h8v4h-8z",
   trend: "M3 3v18h18M7 14l4-5 3 3 5-7",
   gauge: "M12 15l4.5-6.5M4.9 18a8.5 8.5 0 1 1 14.2 0",
